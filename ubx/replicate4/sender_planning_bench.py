@@ -46,8 +46,8 @@ def main(args):
     results = []
     with ThreadPoolExecutor(2) as pool:
         for bs in args["batch_sizes"]:
-            if args.get("stats_only"):
-                path = case_path(destination, bs, args["revision"]) / "summary.json"
+            path = case_path(destination, bs, args["revision"]) / "summary.json"
+            if args.get("stats_only") or (args.get("resume") and path.is_file()):
                 report = json.loads(path.read_text(encoding="utf-8"))
             else:
                 run = f"full-bs{bs}-f50-" + args["run_tag"]

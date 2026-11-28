@@ -71,8 +71,12 @@ for rank in range(first, first + 16):
                 count = core['profile']['count']
                 raw_events = raw.read(count * 16)
                 assert len(raw_events) == count * 16
-                events = {packed & 0xffff: stamp for packed, stamp in struct.iter_unpack('<QQ', raw_events)
-                          if packed & 0xffff in event_ids}
+                events = {}
+                for packed, stamp in struct.iter_unpack('<QQ', raw_events):
+                    event = packed & 0xffff
+                    if event in event_ids:
+                        # 同核随后接收机内数据，接收规划复用 12/13。取首次发送规划。
+                        events.setdefault(event, stamp)
                 assert events[12] <= events[13]
                 metrics['planning'][i].append(events[13] - events[12])
                 if 34 not in events:
