@@ -22,6 +22,7 @@ from token_matrix_completion_stats import summarize_case, write_report
 
 HOSTS = ['90.90.93.83', '90.90.93.86']
 REMOTE_ROOT = '/root/ubx-token-merge-matrix-d23ffa56'
+ROOTS = [REMOTE_ROOT, '/root/ubx-token-matrix-completion-b62d45ee']
 REVISION = '5dad797c1711f4208f5ac2ec873b1943f7d39be9'
 
 
@@ -38,10 +39,15 @@ class Matrix:
         assert os.name == 'nt', 'Run this entry in the green Windows Bridge'
         self.settings = settings
         self.output = Path(settings['output_dir'])
-        self.output.mkdir(parents=True, exist_ok=False)
+        resume = settings.get('resume_preparation', False)
+        self.output.mkdir(parents=True, exist_ok=resume)
+        if resume:
+            previous = json.loads((self.output / 'matrix-state.json').read_text(encoding='utf-8'))
+            assert previous['status'] == 'STOPPED' and all(c['state'] == 'PENDING' and 'run_id' not in c for c in previous['cases'])
+            shutil.copyfile(self.output / 'matrix-state.json', self.output / ('preparation-state-' + uuid.uuid4().hex[:10] + '.json'))
         assert shutil.disk_usage(self.output).free > 8 * 1024**3, 'Need 8 GiB of local free space'
         for name in ['archives', 'cases', 'receipts']:
-            (self.output / name).mkdir()
+            (self.output / name).mkdir(exist_ok=resume)
         key = Path.home() / '.ssh/id_ed25519_deploy'
         assert key.is_file(), 'Configured deploy private key is missing'
         self.ssh_prefix = ['ssh', '-i', str(key), '-o', 'IdentitiesOnly=yes', '-o', 'BatchMode=yes',
@@ -78,7 +84,7 @@ class Matrix:
         return self.ssh_prefix + ['root@' + HOSTS[node], command]
 
     def remote(self, node, config):
-        config = dict(config, node=node, root=REMOTE_ROOT, coordinator=HOSTS[0], gid_index=2 if node == 0 else 1)
+        config = dict(config, node=node, root=ROOTS[node], coordinator=HOSTS[0], gid_index=2 if node == 0 else 1)
         command = 'python3 - ' + shlex.quote(json.dumps(config))
         label = config.get('run_id', config['action']) + '-node%d' % node
         try:
@@ -98,6 +104,7 @@ class Matrix:
     def python(self, node, source, timeout=90):
         result = subprocess.run(self.command(node, 'python3 -'), input=source, capture_output=True,
                                 text=True, timeout=timeout)
+        (self.output / 'receipts' / ('setup-node%d-' % node + uuid.uuid4().hex[:8] + '.stderr')).write_text(result.stderr)
         assert result.returncode == 0, 'Remote setup failed on ' + HOSTS[node]
         return json.loads(result.stdout)
 
@@ -113,17 +120,17 @@ if root.exists():
  o.update(verified=True,revision=receipt['revision'],artifact_count=len(receipt['artifacts']),routes=receipt['routes'])
 print(json.dumps(o))
 '''
-        prefix = 'ROOT=' + repr(REMOTE_ROOT) + '\nREV=' + repr(REVISION) + '\n'
-        source = self.python(0, prefix + inventory)
+        prefixes = ['ROOT=' + repr(path) + '\nREV=' + repr(REVISION) + '\n' for path in ROOTS]
+        source = self.python(0, prefixes[0] + inventory)
         assert source.get('verified'), 'Source deployment must already exist and be verified'
-        target = self.python(1, prefix + inventory)
+        target = self.python(1, prefixes[1] + inventory)
         if not target['exists']:
             package = self.output / 'archives/deployment.tar.gz'
             command = 'tar -czf - -C ' + shlex.quote(REMOTE_ROOT) + ' off on inputs build-receipt.json'
             with package.open('xb') as stream:
                 result = subprocess.run(self.command(0, command), stdout=stream, stderr=subprocess.PIPE, timeout=240)
             assert result.returncode == 0 and package.stat().st_size > 0, 'Deployment archive creation failed'
-            staging = REMOTE_ROOT + '.incoming-' + uuid.uuid4().hex[:12]
+            staging = ROOTS[1] + '.incoming-' + uuid.uuid4().hex[:12]
             self.python(1, 'from pathlib import Path;import json;p=Path(' + repr(staging) + ');p.mkdir();print(json.dumps({"created":True}))')
             with package.open('rb') as stream:
                 result = subprocess.run(self.command(1, 'tar -xzf - -C ' + shlex.quote(staging)),
@@ -131,9 +138,9 @@ print(json.dumps(o))
             assert result.returncode == 0, 'Deployment extraction failed; staging preserved'
             staged = self.python(1, 'ROOT=' + repr(staging) + '\nREV=' + repr(REVISION) + '\n' + inventory)
             assert staged.get('verified')
-            move = 'from pathlib import Path;import json;s=Path(' + repr(staging) + ');d=Path(' + repr(REMOTE_ROOT) + ');assert not d.exists();s.rename(d);print(json.dumps({"published":True}))'
+            move = 'from pathlib import Path;import json;s=Path(' + repr(staging) + ');d=Path(' + repr(ROOTS[1]) + ');assert not d.exists();s.rename(d);print(json.dumps({"published":True}))'
             self.python(1, move)
-            target = self.python(1, prefix + inventory)
+            target = self.python(1, prefixes[1] + inventory)
         assert target.get('verified') and source['routes'] == target['routes']
         self.state['deployment'] = [source, target]
         self.state['status'] = 'RUNNING'

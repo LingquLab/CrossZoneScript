@@ -28,7 +28,7 @@ def main(c):
         cards = occupancy()
         return {'ready': all(cards), 'unavailable': [DEVICES[i] for i, free in enumerate(cards) if not free]}
     root = Path(c['root'])
-    assert root == Path('/root/ubx-token-merge-matrix-d23ffa56')
+    assert root in [Path('/root/ubx-token-merge-matrix-d23ffa56'), Path('/root/ubx-token-matrix-completion-b62d45ee')]
     if c['action'] == 'export':
         import tarfile
         case = root / c['run_id']
