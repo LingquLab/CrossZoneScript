@@ -1,4 +1,4 @@
-"""汇总 EP32 正式矩阵；保留 Event 含 sleep 与设备内跨度的口径区别。
+"""汇总 EP32 正式矩阵；Dispatch Event 排除 sleep，设备内跨度按同一rank计算。
 
 Summarize validated rank/round records without subtracting clocks across ranks.
 """
@@ -82,7 +82,7 @@ def summarize_case(directory, config):
     assert len(measured) == 320
     result = dict(bs=config['bs'], max_tokens=config['mt'], profiling=config['profile'],
                   status='PASS', ranks=32, warmup=5, measured_rounds=10, measured_rank_rounds=320,
-                  event_rank_round_mean_us=statistics.mean(r['event_us'] for r in measured))
+                  event_rank_round_mean_us=statistics.mean(r['event_us'] for r in measured), failure_reason=None)
     rank_means = [statistics.mean(r['event_us'] for r in measured if r['rank'] == rank) for rank in range(32)]
     result.update(event_rank_mean_min_us=min(rank_means), event_rank_mean_median_us=statistics.median(rank_means),
                   event_rank_mean_max_us=max(rank_means))
@@ -105,7 +105,7 @@ def summarize_case(directory, config):
 
 def write_report(output, state, all_rows):
     output = Path(output)
-    summaries = [c['summary'] for c in state['cases'] if c.get('state') == 'PASS']
+    summaries = [c['summary'] for c in state['cases'] if c.get('summary')]
     write_csv(output / 'summary.csv', summaries)
     write_csv(output / 'all-rank-rounds.csv', all_rows)
     (output / 'summary.json').write_text(json.dumps(summaries, indent=2), encoding='utf-8')
@@ -119,10 +119,14 @@ def write_report(output, state, all_rows):
              '|---:|---:|:---:|---:|---:|:---:|']
     for row in summaries:
         span = row['device_span_us_per_round_slowest_mean']
-        lines.append('| %d | %d | %s | %.3f | %s | PASS |' % (
+        event = row['event_us_per_round_slowest_mean']
+        lines.append('| %d | %d | %s | %s | %s | %s |' % (
             row['bs'], row['max_tokens'], row['profiling'].upper(),
-            row['event_us_per_round_slowest_mean'], '未采集' if span is None else '%.3f' % span))
-    lines.extend(['', '完成项：%d / 18。状态：%s。' % (len(summaries), state['status']), '',
+            '无有效结果' if event is None else '%.3f' % event,
+            '未采集' if span is None and row['status'] == 'PASS' else '无有效结果' if span is None else '%.3f' % span,
+            row['status']))
+    lines.extend(['', '已记录：%d / 18；通过：%d。状态：%s。' % (
+        len(summaries), sum(r['status'] == 'PASS' for r in summaries), state['status']), '',
                   'cases/ 保存每项双方 result.json、全部 summary/clock 数据与 profiling ON 原始二进制记录；',
                   'archives/ 保存从服务器复制并校验 SHA-256 的结果归档。',
                   '本次运行不修改服务器 sysctl、驱动或源码。'])

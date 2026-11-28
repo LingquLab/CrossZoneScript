@@ -39,11 +39,15 @@ class Matrix:
         assert os.name == 'nt', 'Run this entry in the green Windows Bridge'
         self.settings = settings
         self.output = Path(settings['output_dir'])
-        resume = settings.get('resume_preparation', False)
+        resume = settings.get('resume_preparation', False) or settings.get('resume', False)
         self.output.mkdir(parents=True, exist_ok=resume)
         if resume:
             previous = json.loads((self.output / 'matrix-state.json').read_text(encoding='utf-8'))
-            assert previous['status'] == 'STOPPED' and all(c['state'] == 'PENDING' and 'run_id' not in c for c in previous['cases'])
+            assert previous['status'] == 'STOPPED' and previous['hosts'] == HOSTS and previous['revision'] == REVISION
+            if settings.get('resume_preparation'):
+                assert all(c['state'] == 'PENDING' and 'run_id' not in c for c in previous['cases'])
+            else:
+                assert all(c['state'] in ['PENDING', 'PASS', 'FAIL'] for c in previous['cases'])
             shutil.copyfile(self.output / 'matrix-state.json', self.output / ('preparation-state-' + uuid.uuid4().hex[:10] + '.json'))
         assert shutil.disk_usage(self.output).free > 8 * 1024**3, 'Need 8 GiB of local free space'
         for name in ['archives', 'cases', 'receipts']:
@@ -64,6 +68,16 @@ class Matrix:
             for mt in [1, 2, 4]:
                 for profile in (['off', 'on'] if mt != 2 else ['on', 'off']):
                     self.state['cases'].append(dict(bs=bs, mt=mt, profile=profile, state='PENDING'))
+        if settings.get('resume'):
+            self.state = previous
+            self.state.update(status='PREPARING', event_includes_sleep=False)
+            self.state.pop('error', None)
+            self.state.pop('error_type', None)
+            for case in self.state['cases']:
+                if case['state'] == 'PASS':
+                    summary, rows = summarize_case(case['local_case_directory'], case['config'])
+                    case['summary'] = summary
+                    self.rows.extend(rows)
         pointer = Path.cwd() / 'ubx-token-matrix-completion-progress.json'
         pointer.write_text(json.dumps({'output_dir': str(self.output), 'state_file': str(self.output / 'matrix-state.json')}))
         self.save()
@@ -241,26 +255,78 @@ print(json.dumps(o))
         self.save()
         write_report(self.output, self.state, self.rows)
 
+    def collect_failure(self, case):
+        results = case.get('host_results', [])
+        assert len(results) == 2 and all(len(r.get('ranks', [])) == 16 for r in results)
+        assert all(rank.get('exit') is not None for result in results for rank in result['ranks']), 'Unknown worker termination'
+        if not case.get('local_case_directory'):
+            destination = self.download_case(case['config'])
+            case['local_case_directory'] = str(destination)
+        template = next(c['summary'] for c in self.state['cases'] if c['state'] == 'PASS')
+        summary = {key: None for key in template}
+        summary.update(bs=case['bs'], max_tokens=case['mt'], profiling=case['profile'],
+                       status='TIMEOUT' if any(r.get('timed_out') for r in results) else 'FAIL',
+                       ranks=32, warmup=5, measured_rounds=10, measured_rank_rounds=0,
+                       failure_reason='No complete validated measurement set; see retained worker logs')
+        case['summary'] = summary
+        self.save()
+        write_report(self.output, self.state, self.rows)
+
+    def positive_control(self):
+        control = dict(bs=32, mt=1, profile='off', rounds=4, warmup=2, timeout=120,
+                       state='PENDING', diagnostic_only=True)
+        self.state.setdefault('positive_controls', []).append(control)
+        self.wait_resources(control)
+        try:
+            config = self.run_case(control)
+        except RuntimeError:
+            if all(row.get('ranks') for row in control.get('host_results', [])):
+                control['local_case_directory'] = str(self.download_case(control['config']))
+            self.save()
+            raise RuntimeError('Previously passing BS32 positive control failed; remaining cases not launched')
+        control['local_case_directory'] = str(self.download_case(config))
+        control['state'] = 'PASS'
+        self.event('POSITIVE_CONTROL_PASSED', run_id=config['run_id'])
+        self.save()
+
     def run(self):
         try:
             self.prepare()
+            if self.settings.get('positive_control'):
+                self.positive_control()
             for case in self.state['cases']:
+                if case['state'] == 'PASS':
+                    continue
+                if case['state'] == 'FAIL':
+                    self.collect_failure(case)
+                    continue
                 self.wait_resources(case)
-                config = self.run_case(case)
+                try:
+                    config = self.run_case(case)
+                except RuntimeError:
+                    if not self.settings.get('continue_after_case_failure') or case['state'] != 'FAIL':
+                        raise
+                    self.collect_failure(case)
+                    self.positive_control()
+                    continue
                 self.collect(case, config)
-            assert len(self.rows) == 8640 and all(c['state'] == 'PASS' for c in self.state['cases'])
-            self.state['status'] = 'COMPLETE'
+            assert all(c['state'] in ['PASS', 'FAIL'] and c.get('summary') for c in self.state['cases'])
+            passed = sum(c['state'] == 'PASS' for c in self.state['cases'])
+            assert len(self.rows) == passed * 480
+            self.state['status'] = 'COMPLETE' if passed == 18 else 'COMPLETE_WITH_FAILURES'
             self.save()
             write_report(self.output, self.state, self.rows)
             compact = [[c['bs'], c['mt'], c['profile'],
-                        round(c['summary']['event_us_per_round_slowest_mean'], 3),
+                        None if c['summary']['event_us_per_round_slowest_mean'] is None else round(c['summary']['event_us_per_round_slowest_mean'], 3),
                         None if c['summary']['device_span_us_per_round_slowest_mean'] is None else round(c['summary']['device_span_us_per_round_slowest_mean'], 3)]
                        for c in self.state['cases']]
-            print(json.dumps(dict(status='PASS', cases=18, correct_rank_rounds=len(self.rows), hosts=HOSTS,
+            print(json.dumps(dict(status='PASS' if passed == 18 else 'FAIL', cases_attempted=18, cases_passed=passed, correct_rank_rounds=len(self.rows), hosts=HOSTS,
                                   output_dir=str(self.output), csv=str(self.output / 'summary.csv'),
                                   report=str(self.output / 'README.md'),
                                   columns=['BS', 'maxTokens', 'profiling', 'slowest_rank_event_mean_us', 'slowest_rank_device_span_mean_us'],
                                   rows=compact)))
+            if passed != 18:
+                raise SystemExit(1)
         except Exception as exc:
             self.state.update(status='STOPPED', error_type=type(exc).__name__, error=str(exc))
             self.save()
