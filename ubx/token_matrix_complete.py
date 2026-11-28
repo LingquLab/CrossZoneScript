@@ -163,7 +163,7 @@ print(json.dumps(o))
     def run_case(self, case):
         config = dict(action='run', profile=case['profile'], gated=True, capture=uuid.uuid4().hex,
                       run_id='completion-b%d-mt%d-%s-%s' % (case['bs'], case['mt'], case['profile'], uuid.uuid4().hex[:12]),
-                      bs=case['bs'], mt=case['mt'], rounds=case.get('rounds', 15), warmup=case.get('warmup', 5), timeout=case.get('timeout', 560), stage_log=case.get('stage_log', False),
+                      bs=case['bs'], mt=case['mt'], rounds=case.get('rounds', 15), warmup=case.get('warmup', 5), timeout=case.get('timeout', 560), stage_log=case.get('stage_log', False), diagnostic=case.get('diagnostic', False),
                       port=24000 + int(uuid.uuid4().hex[:4], 16) % 10000)
         case.update(state='RUNNING', run_id=config['run_id'], config=config)
         self.state['status'] = 'RUNNING'

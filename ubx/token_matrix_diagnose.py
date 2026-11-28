@@ -33,8 +33,8 @@ def main():
     (Path.cwd() / 'ubx-token-matrix-diagnostic-progress.json').write_text(pointer.read_text())
     if previous_pointer is not None:
         pointer.write_bytes(previous_pointer)
-    case = dict(bs=64, mt=1, profile='off', rounds=4, warmup=2, timeout=90,
-                stage_log=True, state='PENDING', diagnostic_only=True)
+    case = dict(bs=settings.get('bs', 64), mt=settings.get('mt', 1), profile=settings.get('profile', 'off'), rounds=4, warmup=2, timeout=90,
+                stage_log=True, diagnostic=settings.get('sync_stages', False), state='PENDING', diagnostic_only=True)
     matrix.state['cases'] = [case]
     matrix.state['diagnostic_only'] = True
     matrix.save()
