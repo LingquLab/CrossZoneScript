@@ -41,14 +41,20 @@ for output in reversed(runs):
 else:
     raise RuntimeError('No matching saved full-profile run')
 
-metrics = {key: [[] for _ in range(50)] for key in ('submit', 'cq_wait', 'doorbell_to_cq', 'rank_span')}
-blocks = 0
-event_ids = {34, 35, 38, 39, 108}
+metrics = {key: [[] for _ in range(50)] for key in (
+    'planning', 'wqe_metadata', 'submit', 'cq_wait', 'doorbell_to_cq', 'rank_span')}
+tokens = 0
+event_ids = {12, 13, 34, 35, 38, 39, 108, 115, 116}
 for rank in range(first, first + 16):
     directory = output / f'rank{rank}'
     queues = json.loads((directory / 'rdma-queues.json').read_text())
     assert len(queues) == 16 and all(q['error'] == 0 and q['producer'] == q['completed'] for q in queues)
-    blocks += sum(q['producer'] for q in queues)
+    for q in queues:
+        if 'payload_tokens' in q:
+            tokens += q['payload_tokens']
+        else:
+            assert q['producer'] % 2 == 0
+            tokens += q['producer'] // 2
     rows = (directory / 'rounds.jsonl').read_text().splitlines()
     assert len(rows) == 60
     with (directory / 'events.bin').open('rb') as raw:
@@ -67,15 +73,20 @@ for rank in range(first, first + 16):
                 assert len(raw_events) == count * 16
                 events = {packed & 0xffff: stamp for packed, stamp in struct.iter_unpack('<QQ', raw_events)
                           if packed & 0xffff in event_ids}
-                if not events:
+                assert events[12] <= events[13]
+                metrics['planning'][i].append(events[13] - events[12])
+                if 34 not in events:
+                    assert set(events) == {12, 13}
                     continue
                 assert set(events) == event_ids
-                assert events[34] <= events[108] <= events[35] <= events[38] <= events[39]
+                assert events[13] <= events[34] <= events[115] <= events[116] <= events[108]
+                assert events[108] <= events[35] <= events[38] <= events[39]
+                metrics['wqe_metadata'][i].append(events[116] - events[115])
                 metrics['submit'][i].append(events[35] - events[34])
                 metrics['cq_wait'][i].append(events[39] - events[38])
                 metrics['doorbell_to_cq'][i].append(events[39] - events[108])
-assert blocks % 120 == 0
-print(json.dumps(dict(run=output.name, tokens=blocks // 120, metrics=metrics), separators=(',', ':')))
+assert tokens % 60 == 0
+print(json.dumps(dict(run=output.name, tokens=tokens // 60, metrics=metrics), separators=(',', ':')))
 """
 
 
