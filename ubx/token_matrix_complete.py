@@ -59,7 +59,7 @@ class Matrix:
         self.state = dict(status='PREPARING', hosts=HOSTS, revision=REVISION,
                           source_worker_sha256=hashlib.sha256(self.worker.encode()).hexdigest(),
                           created_utc=datetime.datetime.now(datetime.timezone.utc).isoformat(),
-                          output_dir=str(self.output), event_includes_sleep=True, cases=[])
+                          output_dir=str(self.output), event_includes_sleep=False, cases=[])
         for bs in [32, 64, 128]:
             for mt in [1, 2, 4]:
                 for profile in (['off', 'on'] if mt != 2 else ['on', 'off']):
@@ -163,7 +163,7 @@ print(json.dumps(o))
     def run_case(self, case):
         config = dict(action='run', profile=case['profile'], gated=True, capture=uuid.uuid4().hex,
                       run_id='completion-b%d-mt%d-%s-%s' % (case['bs'], case['mt'], case['profile'], uuid.uuid4().hex[:12]),
-                      bs=case['bs'], mt=case['mt'], rounds=15, warmup=5, timeout=560,
+                      bs=case['bs'], mt=case['mt'], rounds=case.get('rounds', 15), warmup=case.get('warmup', 5), timeout=case.get('timeout', 560), stage_log=case.get('stage_log', False),
                       port=24000 + int(uuid.uuid4().hex[:4], 16) % 10000)
         case.update(state='RUNNING', run_id=config['run_id'], config=config)
         self.state['status'] = 'RUNNING'
@@ -201,7 +201,7 @@ print(json.dumps(o))
         self.save()
         return config
 
-    def collect(self, case, config):
+    def download_case(self, config):
         destination = self.output / 'cases' / config['run_id']
         destination.mkdir(exist_ok=False)
         with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
@@ -230,6 +230,10 @@ print(json.dumps(o))
                     with tar.extractfile(member) as source, output.open('xb') as sink:
                         shutil.copyfileobj(source, sink)
             (destination / ('archive-node%d.json' % node)).write_text(json.dumps(receipt, indent=2))
+        return destination
+
+    def collect(self, case, config):
+        destination = self.download_case(config)
         summary, rows = summarize_case(destination, config)
         self.rows.extend(rows)
         case.update(state='PASS', summary=summary, local_case_directory=str(destination))

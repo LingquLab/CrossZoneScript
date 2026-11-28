@@ -70,7 +70,7 @@ def summarize_case(directory, config):
                 row = dict(bs=config['bs'], max_tokens=config['mt'], profiling=config['profile'],
                            rank=rank, node=node, round=summary['round'], warmup=bool(summary['warmup']),
                            correctness=True, event_us=summary['dispatch_event_us'],
-                           event_includes_sleep=True, device_span_us=None, max_core_us=None)
+                           event_includes_sleep=False, device_span_us=None, max_core_us=None)
                 if config['profile'] == 'on':
                     stem = str(by_round[summary['round']])[:-len('.summary.json')]
                     clock = json.loads(Path(stem + '.clock.json').read_text())
@@ -112,7 +112,7 @@ def write_report(output, state, all_rows):
     lines = ['# UBX EP32 BS32/64/128 × maxTokens 1/2/4 × profiling OFF/ON', '',
              '服务器：90.90.93.83 + 90.90.93.86；代码版本：5dad797c1711f4208f5ac2ec873b1943f7d39be9。',
              'FP8 e4m3、H=3584、TopK=8、384 专家；路由 seed=20261127；每项预热5轮、正式10轮。', '',
-             'Event 计时沿用原实验，包含 device sleep-at，不应直接等同于纯 dispatch kernel 耗时。',
+             'Event 使用 dispatch_start 到 dispatch_end，排除前置 device sleep-at 和后置轮间 barrier。',
              'Device span 仅在 profiling ON 时由同一 rank 的56核起止记录计算，不跨设备相减绝对时钟。',
              '主表统计每轮最慢 rank，再对10个正式轮求均值；原始逐 rank/逐轮数据另存 CSV。', '',
              '| BS | maxTokens | profiling | Event μs | Device span μs | 正确性 |',
