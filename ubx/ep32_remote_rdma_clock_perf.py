@@ -93,7 +93,7 @@ for rankdir in sorted(out.glob('rank*'), key=lambda path: int(path.name[4:])):
         durations = [(core['profile']['end'] - core['profile']['start']) / 1000 for core in row['cores']]
         assert min(durations) > 0
         entry_lag = float((min(starts) - row['clock_target']) / 1000)
-        assert entry_lag >= 0 and (row['warmup'] or entry_lag < 250), 'Corrected measured entry misses shared target'
+        assert 0 <= entry_lag < 250, 'Corrected entry misses shared target'
         rounds.setdefault(row['round'], []).append({
             'rank': row['rank'], 'target': row['clock_target'], 'start': str(min(starts)),
             'end': str(max(ends)), 'core_max_us': max(durations),

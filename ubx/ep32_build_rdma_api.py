@@ -6,7 +6,7 @@ import subprocess
 from ssh_login import ssh_options
 import tempfile
 
-REVISION = 'bb2b603dcb4595831aa3282b81066c7a084aefc1'
+REVISION = 'f1b6195ca4095e513c8d4d126310ffd4261dd947'
 HOSTS = ['90.90.93.86', '90.90.93.83']
 REMOTE_ROOT = '/root/deepep-rdma-' + REVISION[:12]
 root = pathlib.Path(tempfile.mkdtemp(prefix='ep32-candidate-', dir='.')).resolve()

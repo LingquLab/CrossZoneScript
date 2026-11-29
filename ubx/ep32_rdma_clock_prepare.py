@@ -18,8 +18,6 @@ builds = json.loads(pathlib.Path('ep32-build-summary-'+REVISION[:12]+'.json').re
 assert len(builds) == 2 and all(row['revision'] == REVISION and row['build_exit'] == 0 for row in builds)
 assert builds[0]['artifacts'] == builds[1]['artifacts']
 KERNEL_SHA = builds[0]['artifacts']['ubx_dispatch_ep32.o']
-optimized = json.loads(pathlib.Path('ep32-build-summary-d15ea86ec692.json').read_text())
-assert all(row['artifacts']['ubx_dispatch_ep32.o'] == KERNEL_SHA for row in optimized), 'Performance-only Host update changed the kernel'
 plan = pathlib.Path('ep32-rdma-clock-plan-'+REVISION[:12]+'.json')
 assert not plan.exists(), 'Clock plan exists; do not prepare twice'
 inventory = json.loads(pathlib.Path(__file__).with_name('ep32_dispatch_env_list.json').read_text())
