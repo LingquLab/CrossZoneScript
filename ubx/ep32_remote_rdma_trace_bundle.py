@@ -6,7 +6,7 @@ import pathlib
 import sys
 import tarfile
 
-REVISION = 'd15ea86ec692d53a0d856ec5786355f8d2513bf3'
+REVISION = 'bb2b603dcb4595831aa3282b81066c7a084aefc1'
 root = pathlib.Path('/root/deepep-rdma-' + REVISION[:12])
 index = int(sys.argv[1])
 assert index in (0, 1)

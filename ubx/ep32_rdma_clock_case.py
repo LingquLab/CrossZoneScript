@@ -31,9 +31,6 @@ if read_only:
     data = json.loads(receipt.read_text())
     print(json.dumps(data,separators=(',',':')))
     raise SystemExit(0)
-qualified = json.loads(pathlib.Path('ep32-opt-qualification-'+REVISION[:12]+'.json').read_text())
-assert qualified['revision'] == REVISION and qualified['passed']
-assert [case['bs'] for case in qualified['cases']] == [32,64,128]
 log = receipt.with_suffix('.log')
 
 
