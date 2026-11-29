@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 import pathlib
+import re
 import shlex
 import signal
 import socket
@@ -59,7 +60,7 @@ else:
  result['same_targets']=False
 pass_marker=any('"status": "PASS"' in line and '"hccl_correct": true' in line for line in lines)
 result['hccl_correct']=pass_marker
-result['closed_ranks']=sorted({int(line.split('CLOCK_PACER_CLOSED rank=')[1].split()[0]) for line in lines if 'CLOCK_PACER_CLOSED rank=' in line})
+result['closed_ranks']=sorted({int(rank) for rank in re.findall(r'CLOCK_PACER_CLOSED rank=(\d+)', '\n'.join(lines))})
 passed=code==0 and not timed_out and len(traces)==8 and result['same_targets'] and pass_marker and result['closed_ranks']==list(range(8))
 result['status']='PASS' if passed else 'FAIL'
 if not passed: result['tail']=[line[:1400] for line in lines[-55:]]
