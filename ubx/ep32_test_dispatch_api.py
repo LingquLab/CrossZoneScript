@@ -6,7 +6,7 @@ import pathlib
 import subprocess
 from ssh_login import ssh_options
 
-REVISION = '94bfba5abf655f1a7cb7ea2918151515fd51cbd3'
+REVISION = 'dcc780d406c0a24cda3f9cd50e0972c04cf3d8e7'
 ROOT = '/root/deepep-rdma-' + REVISION[:12]
 HOSTS = ['90.90.93.86', '90.90.93.83']
 NICS = [

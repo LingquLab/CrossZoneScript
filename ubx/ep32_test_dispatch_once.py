@@ -8,7 +8,7 @@ import ep32_test_dispatch_api as dispatch
 
 dispatch.MEASURED = 1
 with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
-    futures = [pool.submit(dispatch.run, index, 32, 'dispatch-deepep-rdma-bs32-03', 21300)
+    futures = [pool.submit(dispatch.run, index, 32, 'dispatch-deepep-rdma-bs32-04', 18300)
                for index in range(2)]
     results = [future.result() for future in futures]
 assert all(result['passed'] for result in results)
