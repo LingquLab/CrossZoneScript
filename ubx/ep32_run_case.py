@@ -1,0 +1,48 @@
+"""Launch both controllers once; each controller owns and cleans up its workers."""
+import concurrent.futures
+import json
+import os
+import pathlib
+import subprocess
+
+REVISION = '6863d3b1017e7870a10f69a937488ca13b5481fd'
+ROOT = '/root/deepep-ep32-' + REVISION[:12]
+HOSTS = ['90.90.93.86', '90.90.93.83']
+NICS = [
+    [0, 0, 1, 1, 2, 2, 3, 3, 7, 7, 6, 6, 5, 5, 4, 4],
+    [3, 3, 2, 2, 1, 1, 0, 0, 7, 7, 6, 6, 5, 5, 4, 4],
+]
+BS, MEASURED, PROFILE, LABEL, PORT = 32, 1, 'none', 'smoke-bs32-native-01', 50200
+
+
+def run(index):
+    host = HOSTS[index]
+    cfg = {'root': ROOT, 'revision': REVISION, 'index': index, 'coordinator': HOSTS[0],
+           'bs': BS, 'measured': MEASURED, 'profile': PROFILE,
+           'label': LABEL + '-host' + str(index), 'port': PORT,
+           'nics': ['hrn5_' + str(n) for n in NICS[index]]}
+    config = pathlib.Path('ep32-case-' + str(index) + '.json')
+    config.write_text(json.dumps(cfg), encoding='utf-8')
+    entry = pathlib.Path(__file__).with_name('ep32_remote_case.py')
+    for local, remote in [(entry, 'run_case.py'), (config, 'case.json')]:
+        source = pathlib.Path(os.path.relpath(local.resolve(), pathlib.Path.cwd())).as_posix()
+        p = subprocess.run(['scp', '-o', 'BatchMode=yes', source,
+            'root@' + host + ':' + ROOT + '/' + remote], capture_output=True, timeout=40)
+        assert p.returncode == 0, 'Operational helper SCP failed'
+    script = '''set -e
+task_root="$1"
+. /usr/local/Ascend/ascend-toolkit/latest/set_env.sh
+export LD_LIBRARY_PATH="$task_root/build/experiments/ubx_dispatch:${LD_LIBRARY_PATH:-}"
+exec python3 "$task_root/run_case.py" "$task_root/case.json"
+'''
+    p = subprocess.run(['ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10', 'root@' + host,
+        'bash', '-s', '--', ROOT], input=script.encode('utf-8'), capture_output=True, timeout=340)
+    pathlib.Path('ep32-case-' + str(index) + '-ssh.log').write_bytes(p.stdout + p.stderr)
+    assert p.returncode == 0, 'Remote case failed on ' + host
+    return json.loads(p.stdout.decode('utf-8'))
+
+
+with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+    results = list(pool.map(run, range(2)))
+assert all(r['passed'] for r in results)
+print(json.dumps({'revision': REVISION, 'ep_size': 32, 'passed': True, 'hosts': results}))
