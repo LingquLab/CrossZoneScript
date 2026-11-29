@@ -31,7 +31,12 @@ log=root/'dispatch-deepep-rdma-bs32-02-host0-controller.log'
 if log.exists():
  selected=[line.strip() for line in log.read_text(errors='replace').splitlines() if line.startswith(('AssertionError:','RuntimeError:','OSError:','ValueError:'))]
  if selected:controller=selected[-1][:100]
-print(json.dumps({'hist':[[list(k),v] for k,v in counts.most_common(2)],'sample':samples[:1],'worker':worker,'controller':controller}))
+tails=[]
+for rank in ('rank0','rank1'):
+ path=base/rank/'worker.log'
+ lines=path.read_text(errors='replace').splitlines() if path.exists() else []
+ tails.append({'rank':rank,'tail':[line[-90:] for line in lines[-2:]]})
+print(json.dumps({'tails':tails,'controller':controller}))
 '''
 p = subprocess.run(['ssh', *ssh_options(), 'root@90.90.93.86', 'python3', '-',
                     '/root/deepep-rdma-' + REVISION[:12]], input=remote.encode(), capture_output=True, timeout=40)
