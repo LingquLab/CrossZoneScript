@@ -18,9 +18,11 @@ ROOT = remote.root
 REPO = HERE / "source"
 RESUME = sys.argv[1:] == ["resume"]
 AB = sys.argv[1:] == ["ab"]
+HISTORICAL = sys.argv[1:] == ["historical"]
 PREVIOUS = ROOT.parent / "ht-intra-57848da6-1795964544"
 BUILD = (PREVIOUS if RESUME else ROOT) / "build"
 PINNED = ("1a619bd8c4e7df7d267b555a06de77b6304bf005" if AB else
+          "4d37ae67cf2f6baa06b3efbe65c71649a6f24203" if HISTORICAL else
           "57848da6ff1f2e6e1b7034ce9ba8fd0d7020abe1")
 RESULT = {"revision": PINNED, "log_dir": str(ROOT)}
 
@@ -28,7 +30,7 @@ RESULT = {"revision": PINNED, "log_dir": str(ROOT)}
 
 def retained_hccl():
     log = ROOT.parent / "ht-4d37ae67-ep8-hccl-1795860540/hccl-aiv-only/launch.log"
-    if AB:
+    if AB or HISTORICAL:
         existing = sorted(ROOT.parent.glob("*/hccl-aiv-only/launch.log"))
         completed = BASELINE_RESULT = None
         if not existing:
@@ -98,9 +100,12 @@ def instrument():
     mark('Check(TileXRMoonEpCombineHTPrepare(&c, workspace.data', "prepared")
     mark('            launch();', "kernel_submitted")
     mark('Check(aclrtSynchronizeStream(stream), "complete");', "stream_complete")
-    source = source.replace("        Fixture fixture(c, experts, routeFile);",
+    ctor = "Fixture fixture(c);" if HISTORICAL else "Fixture fixture(c, experts, routeFile);"
+    if ctor not in source:
+        raise ValueError("fixture constructor missing")
+    source = source.replace("        " + ctor,
                             '        std::cerr << "HT_STAGE fixture_begin" << std::endl;\n'
-                            '        Fixture fixture(c, experts, routeFile);\n'
+                            + "        " + ctor + '\n'
                             '        std::cerr << "HT_STAGE fixture_ready" << std::endl;')
     fixture.write_text(source)
 
@@ -200,21 +205,26 @@ def run():
     if AB:
         local_return_ab(env)
     rows = RESULT["gather"] = {}
-    for world, mode, total in [(8, "fused", 32), (64, "reduce", 32), (64, "send", 32),
-                                (64, "fused", 32), (64, "fused", 39)]:
-        name = f"w{world}-{mode}-q{total}"
+    if HISTORICAL:
+        cases = [(64, "fused", 39, 32, 8, 4), (64, "fused", 48, 256, 4, 4)]
+    else:
+        cases = [(world, mode, total, 32, 8, 1) for world, mode, total in
+                 [(8, "fused", 32), (64, "reduce", 32), (64, "send", 32),
+                  (64, "fused", 32), (64, "fused", 39)]]
+    for world, mode, total, tokens, cores, rounds in cases:
+        name = f"w{world}-{mode}-q{total}-t{tokens}-a{cores}"
         ranks = [0] if mode == "reduce" else list(range(8))
         def args(rank):
             return [executable, "--mode", mode, "--world", str(world), "--rank", str(rank),
-                    "--device", str(rank), "--local-comm", "1", "--tokens", "32", "--hidden", "128",
+                    "--device", str(rank), "--local-comm", "1", "--tokens", str(tokens), "--hidden", "128",
                     "--topk", "4", "--chunk", "32", "--splits", "4", "--reduce-begin", "8",
-                    "--intra-cores", "8", "--reducers", "16", "--iterations", "1", "--domain", "0"]
-        logs, row = run_group(name, args, ranks, dict(env, TILEXR_UDMA_SHARED_QP_COUNT=str(total)), 35)
+                    "--intra-cores", str(cores), "--reducers", "16", "--iterations", str(rounds), "--domain", "0"]
+        logs, row = run_group(name, args, ranks, dict(env, TILEXR_UDMA_SHARED_QP_COUNT=str(total)), 60 if HISTORICAL else 35)
         rows[name] = row
         if logs:
             stages = [(re.findall(r"^HT_STAGE (\w+)", log, re.M) or ["none"])[-1] for log in logs]
             row["last_stages"] = dict(Counter(stages))
-            row["checked_ranks"] = sum("correctness=pass" in log for log in logs)
+            row["checked_rounds"] = sum(log.count("correctness=pass") for log in logs)
 
 
 try:
