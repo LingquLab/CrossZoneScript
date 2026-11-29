@@ -21,7 +21,7 @@ states=[]
 for device in range(16):
  p=subprocess.run(['npu-smi','info','-t','proc-mem','-i',str(device)],text=True,capture_output=True,timeout=12)
  states.append({'device':device,'exit':p.returncode,'idle':p.returncode==0 and 'No process in device.' in p.stdout})
-print(json.dumps({'log_count':len(logs),'logs':logs[:8],'matching_processes':processes[-12:],'occupancy':states}))
+print(json.dumps({'log_count':len(logs),'logs':logs[:33],'matching_processes':processes[-12:],'occupancy':states}))
 '''
 
 
