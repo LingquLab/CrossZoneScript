@@ -6,7 +6,7 @@ import pathlib
 import subprocess
 from ssh_login import ssh_options
 
-REVISION = '13eee615ad759cc3174e44ebb61c64e0fd681294'
+REVISION = 'b776d5d27f4fd394860e0aa2c8a238d2ae2b8fbe'
 ROOT = '/root/deepep-rdma-' + REVISION[:12]
 HOSTS = ['90.90.93.86', '90.90.93.83']
 NICS = [
@@ -15,7 +15,7 @@ NICS = [
 ]
 # Qualified by all 256 device/NIC bootstrap MR registrations, not PCI proximity.
 MEASURED, PROFILE = 50, 'none'
-BUILD_DIRECTORY, CAPTURE_VIEW = 'build', True
+BUILD_DIRECTORY, CAPTURE_VIEW = 'build', False
 LABEL_PREFIX, CASE_SUFFIX, PORT_BASE = 'dispatch-deepep-rdma-bs', '02', 29300
 
 

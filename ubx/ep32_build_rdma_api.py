@@ -6,7 +6,7 @@ import subprocess
 from ssh_login import ssh_options
 import tempfile
 
-REVISION = '13eee615ad759cc3174e44ebb61c64e0fd681294'
+REVISION = 'b776d5d27f4fd394860e0aa2c8a238d2ae2b8fbe'
 HOSTS = ['90.90.93.86', '90.90.93.83']
 REMOTE_ROOT = '/root/deepep-rdma-' + REVISION[:12]
 root = pathlib.Path(tempfile.mkdtemp(prefix='ep32-candidate-', dir='.')).resolve()
@@ -34,8 +34,8 @@ mkdir -p "$task_root/source"
 exec >"$task_root/setup.log" 2>&1
 tar -xzf "$task_root/source.tar.gz" -C "$task_root/source"
 . /usr/local/Ascend/ascend-toolkit/latest/set_env.sh
-cmake -S "$task_root/source" -B "$task_root/build" -DDEEPEP_BUILD_UBX_DISPATCH_ONLY=ON -DUBX_BUILD_HARDWARE_TESTS=ON -DUBX_USE_DEEPEP_RDMA=ON -DUBX_RDMA_CAPTURE_VIEW=ON -DASCEND_DRIVER_PATH=/usr/local/Ascend/driver -DCMAKE_BUILD_TYPE=Release -DUBX_SHMEM_ROOT=/root/deepep-shmem-b41a8fa560b0/source/install/shmem >"$task_root/configure.log" 2>&1
-cmake --build "$task_root/build" --target deepep_rdma_hardware ubx_dispatch_hardware_ep32 deepep_rdma_view_hardware -j4 >"$task_root/build.log" 2>&1
+cmake -S "$task_root/source" -B "$task_root/build" -DDEEPEP_BUILD_UBX_DISPATCH_ONLY=ON -DUBX_BUILD_HARDWARE_TESTS=ON -DUBX_USE_DEEPEP_RDMA=ON -DUBX_RDMA_CAPTURE_VIEW=OFF -DASCEND_DRIVER_PATH=/usr/local/Ascend/driver -DCMAKE_BUILD_TYPE=Release -DUBX_SHMEM_ROOT=/root/deepep-shmem-b41a8fa560b0/source/install/shmem >"$task_root/configure.log" 2>&1
+cmake --build "$task_root/build" --target deepep_rdma_hardware ubx_dispatch_hardware_ep32 -j4 >"$task_root/build.log" 2>&1
 '''
 topology_script = r"""
 import json, pathlib, xml.etree.ElementTree as ET
