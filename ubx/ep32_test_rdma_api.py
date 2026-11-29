@@ -3,6 +3,7 @@ import concurrent.futures
 import json
 import pathlib
 import subprocess
+from ssh_login import ssh_options
 
 REVISION = '8b56c85ab0ec85f254f8f3f490bf4a7098825ed7'
 ROOT = '/root/deepep-rdma-' + REVISION[:12]
@@ -65,7 +66,7 @@ print(json.dumps(result))
 
 
 def ssh(host, script, args, timeout):
-    return subprocess.run(['ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10',
+    return subprocess.run(['ssh', *ssh_options(),
         'root@' + host, 'bash', '-s', '--', *args], input=script.encode(), capture_output=True, timeout=timeout)
 
 

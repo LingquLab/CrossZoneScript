@@ -3,6 +3,7 @@ import concurrent.futures
 import json
 import pathlib
 import subprocess
+from ssh_login import ssh_options
 import tempfile
 
 REVISION = '8b56c85ab0ec85f254f8f3f490bf4a7098825ed7'
@@ -54,9 +55,9 @@ print(json.dumps(out))
 
 
 def deploy(host):
-    ssh = ['ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10', 'root@' + host]
+    ssh = ['ssh', *ssh_options(), 'root@' + host]
     subprocess.run(ssh + ['mkdir', '-p', REMOTE_ROOT], capture_output=True, check=True, timeout=25)
-    p = subprocess.run(['scp', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10', archive.relative_to(pathlib.Path.cwd()).as_posix(),
+    p = subprocess.run(['scp', *ssh_options(), archive.relative_to(pathlib.Path.cwd()).as_posix(),
         'root@' + host + ':' + REMOTE_ROOT + '/source.tar.gz'], capture_output=True, timeout=120)
     assert p.returncode == 0, 'SCP failed on ' + host
     p = subprocess.run(ssh + ['bash', '-s', '--', REMOTE_ROOT], input=BUILD.encode('utf-8'),

@@ -4,6 +4,7 @@ import json
 import os
 import pathlib
 import subprocess
+from ssh_login import ssh_options
 
 REVISION = '8b56c85ab0ec85f254f8f3f490bf4a7098825ed7'
 ROOT = '/root/deepep-rdma-' + REVISION[:12]
@@ -27,7 +28,7 @@ def run(index, bs, label, port):
     entry = pathlib.Path(__file__).with_name('ep32_remote_dispatch_api_case.py')
     for local, remote in [(entry, 'run_case.py'), (config, 'case.json')]:
         source = pathlib.Path(os.path.relpath(local.resolve(), pathlib.Path.cwd())).as_posix()
-        p = subprocess.run(['scp', '-o', 'BatchMode=yes', source,
+        p = subprocess.run(['scp', *ssh_options(), source,
             'root@' + host + ':' + ROOT + '/' + remote], capture_output=True, timeout=40)
         assert p.returncode == 0, 'Operational helper SCP failed'
     script = '''set -e
@@ -37,7 +38,7 @@ export LD_LIBRARY_PATH="$task_root/build/experiments/ubx_dispatch:${LD_LIBRARY_P
 export TILEXR_RDMA_GID_INDEX="$2"
 exec python3 "$task_root/run_case.py" "$task_root/case.json"
 '''
-    p = subprocess.run(['ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10', 'root@' + host,
+    p = subprocess.run(['ssh', *ssh_options(), 'root@' + host,
         'bash', '-s', '--', ROOT, str([1, 2][index])], input=script.encode('utf-8'), capture_output=True, timeout=340)
     pathlib.Path('ep32-case-bs' + str(bs) + '-' + str(index) + '-ssh.log').write_bytes(p.stdout + p.stderr)
     assert p.returncode == 0, 'Remote case failed on ' + host
