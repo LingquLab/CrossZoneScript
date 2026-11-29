@@ -97,7 +97,7 @@ print(json.dumps(dict(exit=p.returncode, idle=idle, n950=text.count('Ascend950DT
             rows.append(dict(profile=index + 1, **outcome))
         print(json.dumps(dict(capacity=rows), ensure_ascii=True))
         raise SystemExit(0)
-    if options.get("intra_ab") or options.get("intra_decode") or options.get("intra_local_variants") or options.get("intra_historical"):
+    if options.get("intra_ab") or options.get("intra_decode") or options.get("intra_local_variants") or options.get("intra_historical") or options.get("intra_fixture_order"):
         args = connection(list(profiles())[2], temp)
     elif options.get("alternate_diagnostics") or options.get("intra_evidence") or options.get("intra_repro"):
         for profile in profiles():
@@ -126,7 +126,17 @@ print(json.dumps(dict(exit=p.returncode, idle=idle, n950=text.count('Ascend950DT
         entry = "profile_read.py"
     if options.get("matrix_status"):
         entry = "matrix_status.py"
-    if options.get("intra_local_variants"):
+    if options.get("intra_fixture_order"):
+        buffer = io.BytesIO()
+        with tarfile.open(fileobj=buffer, mode="w:gz") as archive:
+            for file in ("intra_fixture_order.py", "remote.py", "matrix.py"):
+                archive.add(here / file, arcname=file)
+        command = ('umask 077; d=$(mktemp -d /tmp/tilexr-intra-fixture.XXXXXXXX) && '
+                   'tar -xzf - -C "$d" && python3 "$d/intra_fixture_order.py"')
+        keepalive = ["-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3"]
+        proc = subprocess.run(args[:1] + keepalive + args[1:-2] + [command],
+                              input=buffer.getvalue(), capture_output=True, timeout=360)
+    elif options.get("intra_local_variants"):
         buffer = io.BytesIO()
         with tarfile.open(fileobj=buffer, mode="w:gz") as archive:
             for file in ("intra_local_variants.py", "remote.py", "matrix.py", "multi_jetty_modules.cpp"):
