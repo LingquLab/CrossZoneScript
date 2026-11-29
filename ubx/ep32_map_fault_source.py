@@ -14,8 +14,15 @@ root=pathlib.Path('/root/deepep-rdma-3ca6e034ae01')
 assert (root/'validation-owner').read_text().startswith('6280c6319e67')
 build=root/'build/experiments/ubx_dispatch'
 make=(build/'CMakeFiles/ubx_dispatch_kernel.dir/build.make').read_text()
-compile_command=next(shlex.split(line.strip()) for line in make.splitlines() if '/kernel/dispatch.cpp' in line and ' -c ' in line and ' -o ' in line)
-link_command=next(shlex.split(line.strip()) for line in make.splitlines() if ' --static ' in line and 'ubx_dispatch_ep32_rel.o' in line)
+def argv(line):
+ tokens=shlex.split(line.strip())
+ if tokens[0]=='cd':
+  assert tokens[2]=='&&'
+  tokens=tokens[3:]
+ assert not any(token in ('&&',';','|') for token in tokens)
+ return tokens
+compile_command=next(argv(line) for line in make.splitlines() if '/kernel/dispatch.cpp' in line and ' -c ' in line and ' -o ' in line)
+link_command=next(argv(line) for line in make.splitlines() if ' --static ' in line and 'ubx_dispatch_ep32_rel.o' in line)
 rel=build/'ubx_dispatch_fault_lines_rel.o'; elf=build/'ubx_dispatch_fault_lines.o'
 assert not rel.exists() and not elf.exists(), 'Saved debug build exists; do not rebuild'
 old_rel=compile_command[compile_command.index('-o')+1]
@@ -24,12 +31,12 @@ compile_command.insert(1,'-gline-tables-only')
 link_command=[str(rel) if arg==old_rel else arg for arg in link_command]
 link_command[link_command.index('-o')+1]=str(elf)
 result={'stage':'compile'}
-with (root/'fault-lines-build.log').open('xb') as log:
- p=subprocess.run(compile_command,stdout=log,stderr=subprocess.STDOUT,timeout=300)
+with (root/'fault-lines-build-02.log').open('xb') as log:
+ p=subprocess.run(compile_command,cwd=build,stdout=log,stderr=subprocess.STDOUT,timeout=300)
  result['exit']=p.returncode
  if p.returncode==0:
   result['stage']='link'
-  p=subprocess.run(link_command,stdout=log,stderr=subprocess.STDOUT,timeout=60)
+  p=subprocess.run(link_command,cwd=build,stdout=log,stderr=subprocess.STDOUT,timeout=60)
   result['exit']=p.returncode
 if result['exit']==0:
  def code_sections(path):
