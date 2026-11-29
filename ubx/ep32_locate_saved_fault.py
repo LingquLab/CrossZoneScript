@@ -47,23 +47,11 @@ if tool.is_file():
   for line in dumped.stdout.splitlines():
    match=re.match(r'\s*([0-9a-f]+):',line)
    if match:rows.append((int(match.group(1),16),line.strip()))
-  target=entry+offset
+  target=entry+0x4c
   index=next((i for i,(address,_) in enumerate(rows) if address>=target),None)
   result['target']=hex(target)
   if index is not None:
-   definitions={}
-   for _,line in reversed(rows[:index]):
-    line=' '.join(re.sub(r'^([0-9a-f]+):\s+[0-9a-f]{8}\s+',r'\1: ',line).split())
-    parts=line.split(None,2)
-    if len(parts)!=3:continue
-    opcode=parts[1]
-    if opcode.startswith(('ST','B','SET','WAIT','DCCI')):continue
-    operands=parts[2].split('[')[0]
-    dests=re.findall(r'X\d+',operands)[:2 if opcode.startswith('LDP') else 1]
-    for reg in ('X18','X13','X15','X30'):
-     if reg in dests and reg not in definitions:definitions[reg]=line[:85]
-    if len(definitions)==4:break
-   result={'target':hex(target),'definitions':definitions}
+   result={'prologue_target':hex(target),'site':[' '.join(re.sub(r'^([0-9a-f]+):\s+[0-9a-f]{8}\s+',r'\1: ',line).split())[:60] for _,line in rows[max(0,index-6):index+1]]}
 print(json.dumps(result,separators=(',',':')))
 '''
 completed = subprocess.run(['ssh', *ssh_options(), 'root@90.90.93.86', 'python3', '-'],
