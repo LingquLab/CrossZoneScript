@@ -43,6 +43,8 @@ for rank in range(first, first + 16):
                 max(core["profile"]["end"] for core in cores) -
                 min(core["profile"]["start"] for core in cores)
             )
+            if not row["route_sync_detail_enabled"]:
+                continue
             for core in cores[24:]:
                 lane = core["core"]
                 profile = core["profile"]
@@ -89,11 +91,12 @@ def route_metrics(pool, bs, summary):
     halves = list(pool.map(read, range(2)))
     stats = {}
     for name in halves[0]:
-        rounds = [left + right for left, right in zip(halves[0][name], halves[1][name])]
-        stats[name] = {
-            "all": benchmark.timings([ticks / 1000 for values in rounds for ticks in values]),
-            "round_max": benchmark.timings([max(values) / 1000 for values in rounds]),
-        }
+        rounds = [left + right for left, right in zip(halves[0][name], halves[1][name])
+                  if left or right]
+        assert len(rounds) == (50 if name == "rank_span" else 1)
+        stats[name] = {"all": benchmark.timings([ticks / 1000 for values in rounds for ticks in values])}
+        if name == "rank_span":
+            stats[name]["round_max"] = benchmark.timings([max(values) / 1000 for values in rounds])
     report = dict(summary, route_bytes_per_copy=bs * 16 + 32, route_timing=stats)
     path = Path(summary["local_results"]) / "compact-route-performance.json"
     path.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
@@ -115,6 +118,9 @@ def main(args):
     rows = []
     with ThreadPoolExecutor(2) as pool:
         for bs in sizes:
+            local_case = destination / f"replicate4-rdma-two-groups-bs{bs}-{REVISION[:7]}-83-86"
+            saved = local_case / "summary.json"
+            mode = "collect" if saved.is_file() else args.get("mode", "initial")
             summary = retest_two_groups.main(dict(
                 bs=bs, hosts=HOSTS, gid_indexes={HOSTS[0]: 2, HOSTS[1]: 1},
                 revision=REVISION, ports=ports[bs], idle_wait=180,
@@ -122,7 +128,7 @@ def main(args):
                 route_mode="replicate4", route_blocks_per_round=1,
                 destination=str(destination), verify_trace_identity=False,
                 output_layout="receiver_global_expert_order_v1",
-                mode=args.get("mode", "initial"),
+                mode=mode, saved_summary=saved if saved.is_file() else None,
             ))
             assert summary["passed"] and summary["route_qps_verified"] == 128
             stats = route_metrics(pool, bs, summary)
@@ -139,7 +145,8 @@ def main(args):
                 traces=summary["trace_count"], slowest=summary["slowest"],
             ))
     print(json.dumps(dict(revision=REVISION, hosts=HOSTS, clock_aligned=True,
-                          warmup=10, measured=50, timing_columns=["mean_us", "p95_us"],
+                          warmup=10, measured=50, route_timing_round=59,
+                          timing_columns=["mean_us", "p95_us"],
                           cases=rows, green_results=str(destination)), separators=(",", ":")))
 
 

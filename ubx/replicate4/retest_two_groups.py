@@ -230,6 +230,10 @@ def main(args):
     run_name = args.get("run_name", f"full-bs{bs}-f50")
     assert re.fullmatch(rf"full-bs{bs}-f50(?:-[a-z0-9-]+)?", run_name)
     benchmark.OUTPUT = ROOT / run_name
+    if args.get("saved_summary"):
+        summary = json.loads(Path(args["saved_summary"]).read_text(encoding="utf-8"))
+        assert summary["revision"] == REVISION and summary["bs"] == bs
+        return summary
     with ThreadPoolExecutor(max_workers=2) as pool:
         if args.get("mode", "initial") == "initial":
             prepare(pool)
