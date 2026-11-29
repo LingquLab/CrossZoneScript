@@ -4,7 +4,7 @@ import subprocess,os,sys,json,fcntl,socket,time,signal,re,hashlib
 ROOT=Path('/home/ma-user/work/pr252-b12d6fac/ma-0')
 name,variant,transport,rows,samples=sys.argv[1:]
 rows=int(rows);samples=int(samples)
-assert variant in ('baseline','candidate') and transport in ('udma','ccu')
+assert variant in ('baseline','candidate','candidate-trace') and transport in ('udma','ccu')
 assert rows in (256,4096) and 1<=samples<=16
 work=ROOT/'runs'/name;work.mkdir(parents=True,exist_ok=False)
 result={'case':name,'variant':variant,'transport':transport,'rows':rows,'samples':samples,'devices':list(range(8)),'deviceTestsRun':False,'cleanupConfirmed':False}
@@ -56,6 +56,7 @@ try:
         ASCEND_PROCESS_LOG_PATH=str(work/'plog'))
     env['LD_LIBRARY_PATH']=str(ROOT/(variant+'-install/lib'))+':'+str(ROOT/(variant+'-install/lib64'))+':'+env.get('LD_LIBRARY_PATH','')
     for key in ('MOONEP_CCU_PHASE_TRACE','MOONEP_CCU_SHUFFLE_ROUTES','MOONEP_CCU_MIXED_ROUTES','LD_PRELOAD'):env.pop(key,None)
+    if os.environ.get('PR252_PHASE_TRACE')=='1':env['MOONEP_CCU_PHASE_TRACE']='1'
     (work/'environment.json').write_text(json.dumps({k:v for k,v in env.items() if k.startswith(('TILEXR_','MOONEP_CCU_','LD_'))},indent=2))
     for rank in range(8):
         output=(work/('rank%d.log'%rank)).open('w');outputs.append(output)
