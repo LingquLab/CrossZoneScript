@@ -13,6 +13,8 @@ parser.add_argument('--args-file', required=True)
 args = json.loads(pathlib.Path(parser.parse_args().args_file).read_text())
 read_only = args.get('read', False)
 assert type(read_only) is bool
+attempt = args.get('attempt', 1)
+assert type(attempt) is int and 1 <= attempt <= 10
 if not is_selected_green():
     print('{"selected":false}')
     raise SystemExit(0)
@@ -21,9 +23,10 @@ assert inventory['version'] == 1 and inventory['defaults']['devices'] == list(ra
 assert [entry['host'] for entry in inventory['environments']] == ['90.90.93.86', '90.90.93.83']
 remote = r'''
 import json,os,pathlib,re,signal,subprocess,sys,time
-root=pathlib.Path(sys.argv[1]); read_only=sys.argv[2]=='read'
-record=root/'authorized-npu-cleanup-01.json'; claim=root/'authorized-npu-cleanup-01.claim'
-devices=list(map(int,sys.argv[3:])); assert devices==list(range(16))
+root=pathlib.Path(sys.argv[1]); read_only=sys.argv[2]=='read'; attempt=int(sys.argv[3])
+label='authorized-npu-cleanup-'+format(attempt,'02d')
+record=root/(label+'.json'); claim=root/(label+'.claim')
+devices=list(map(int,sys.argv[4:])); assert devices==list(range(16))
 if read_only:
  print(record.read_text()); raise SystemExit(0)
 with claim.open('x') as stream:stream.write('Explicit user authorization: clear other NPU workloads for EP32 tests.\n')
@@ -85,20 +88,22 @@ left_details=[value for pid in left if (value:=identity(pid)) is not None]
 full.update({'after':after,'remaining':left_details,'stable_idle':stable==2})
 record.write_text(json.dumps(full))
 summary={'term':len(full['term']),'kill':len(full['kill']),'idle':sum(row['known'] and not row['pids'] for row in after),'unknown':sum(not row['known'] for row in after),'protected':len(blocked),'remaining':len(left),'stable_idle':stable==2,'left':[[p['pid'],p['name'][:35]] for p in left_details[:2]]}
-(root/'authorized-npu-cleanup-01-summary.json').write_text(json.dumps(summary,separators=(',',':')))
+(root/(label+'-summary.json')).write_text(json.dumps(summary,separators=(',',':')))
 print(json.dumps(summary,separators=(',',':')))
 '''
 # Reading the compact receipt never sends a signal, even after a failed cleanup.
 remote = remote.replace("print(record.read_text()); raise SystemExit(0)",
-                        "print((root/'authorized-npu-cleanup-01-summary.json').read_text()); raise SystemExit(0)")
+                        "print((root/(label+'-summary.json')).read_text()); raise SystemExit(0)")
 
 
 def run(entry):
     host = entry['host']
-    p = subprocess.run(['ssh', *ssh_options(), 'root@' + host, 'python3', '-',
-                        '/root/deepep-rdma-' + REVISION[:12], 'read' if read_only else 'clean',
+    shell = '. /usr/local/Ascend/ascend-toolkit/latest/set_env.sh\n'
+    shell += "python3 - \"$@\" <<'PY'\n" + remote + '\nPY\n'
+    p = subprocess.run(['ssh', *ssh_options(), 'root@' + host, 'bash', '-s', '--',
+                        '/root/deepep-rdma-' + REVISION[:12], 'read' if read_only else 'clean', str(attempt),
                         *map(str, inventory['defaults']['devices'])],
-                       input=remote.encode(), capture_output=True, timeout=240)
+                       input=shell.encode(), capture_output=True, timeout=240)
     pathlib.Path('ep32-authorized-cleanup-' + host + ('-read' if read_only else '') + '.log').write_bytes(p.stdout + p.stderr)
     assert p.returncode == 0, 'Read saved cleanup evidence; do not replay signals'
     return {'host':host, **json.loads(p.stdout)}
