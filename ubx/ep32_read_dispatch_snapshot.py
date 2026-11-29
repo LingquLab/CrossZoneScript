@@ -31,7 +31,7 @@ for directory in sorted(root.glob('results/dispatch-deepep-rdma-bs32-02-host*/ra
   if selected:worker=selected[-1][-80:]
 result={'snapshots':len(rows),'hist':[[list(k),v] for k,v in hist.most_common(2)],
  'first_bad':first,'worker':worker}
-if part=='wire':
+if part in ('wire','values'):
  result={'wire_found':wire is not None}
  if wire is not None:
   result['copies']=[wire['cq_copy_error'],wire['sq_copy_error']]
@@ -56,6 +56,13 @@ if part=='wire':
      'local_ok':all(bounds),'keys_ok':all(keys),'lkey_high':wire['local_key']>>30,'sge_flags':flags,
      'remote_ok':wire['remote_base']<=address and address+word(5)<=wire['remote_base']+wire['remote_bytes'],
      'rkey_ok':word(10)==wire['remote_key']})
+    if part=='values':
+     source=(word(12)<<32)|word(13)
+     result={'cq_op':cq[1]>>27,'rkey':[word(10),wire['remote_key']],
+      'sge_key':[word(15)&0x3fffffff,wire['local_key']&0x3fffffff],
+      'va_hi':[word(12),wire['local_base']>>32,word(8),wire['remote_base']>>32],
+      'va_delta':[source-wire['local_base'],address-wire['remote_base']],
+      'rkey_native_ok':sq[offset+10]==wire['remote_key']}
 print(json.dumps(result))
 '''
 
