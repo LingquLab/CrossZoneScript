@@ -38,7 +38,7 @@ if baseline.is_file():
 if paths:
     stamps = [p.stat().st_mtime for p in paths]
     first, last = min(stamps), max(stamps)
-    pcs, diagnoses = Counter(), Counter()
+    pcs, diagnoses, registers, layouts = Counter(), Counter(), Counter(), Counter()
     groups = ("debug/plog", "run/plog", "plog")
     needles = [
         r"MTE[123]?\s*(?:read|write|load|store)?[ _-]*(?:instruction|address|addr|engine|error|exception)",
@@ -60,12 +60,28 @@ if paths:
                 for needle in needles:
                     for match in re.findall(needle, line, re.I):
                         diagnoses[match.lower()] += 1
-                base = re.search(r"(?:start|base)[ _-]*pc\s*[:=]\s*(0x[0-9a-f]+)", line, re.I)
-                current = re.search(r"(?:current|exception|err)[ _-]*pc\s*[:=]\s*(0x[0-9a-f]+)", line, re.I)
+                fields = ("start pc", "pc start", "current pc", "pc current", "current", "pc err", "error pc",
+                          "err pc", "MTE error info", "vec error info", "error code", "MTE error", "UB addr")
+                values = {}
+                for field in fields:
+                    match = re.search(r"(?<!\w)" + re.escape(field) + r"\s*[:=]\s*(0x[0-9a-f]+)", line, re.I)
+                    if match:
+                        values[field] = match[1]
+                if values:
+                    layouts[tuple(values)] += 1
+                for field in ("MTE error info", "vec error info", "error code", "MTE error", "UB addr"):
+                    if field in values:
+                        registers[(field, values[field])] += 1
+                base = next((values[tag] for tag in ("start pc", "pc start") if tag in values), None)
+                current = next((values[tag] for tag in
+                                ("current pc", "pc current", "current", "pc err", "error pc", "err pc")
+                                if tag in values), None)
                 if base and current:
-                    delta = int(current[1], 16) - int(base[1], 16)
+                    delta = int(current, 16) - int(base, 16)
                     if 0 <= delta < 2**20:
                         pcs[hex(delta)] += 1
     result["pc_offsets"] = pcs.most_common(12)
     result["device_signatures"] = diagnoses.most_common(18)
+    result["error_registers"] = registers.most_common(18)
+    result["register_log_fields"] = layouts.most_common(8)
 print("TILEXR_RESULT " + json.dumps(result, ensure_ascii=True, separators=(",", ":")))
