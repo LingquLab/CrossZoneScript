@@ -5,7 +5,7 @@ import json
 import pathlib
 import re
 
-from common import REPO, report, run
+from common import LOGS, REPO, report, run
 
 commit=run(['git','-C',str(REPO),'rev-parse','HEAD'],'barrier-source-head')
 assert commit == 'd5bd79bec165945073f96e3518da5d995e0ae706', 'Model baseline changed; stop before comparing revisions'
@@ -64,6 +64,14 @@ for name in ['scripts/example/llm/farescale_gqa.sh']:
     text=(REPO/name).read_text()
     active_config[name]={'visible_devices':list(range(8)),'script_bytes':len(text.encode()),
                          'model_config_path':re.search(r'--model\s+(\S+)',text).group(1)}
+all_barriers=[s for s in sites if s['call'].rsplit('.',1)[-1].lower() in ('barrier','monitored_barrier')]
+all_syncs=[s for s in sites if s not in all_barriers]
+(LOGS/'barrier-inventory-all-sites.json').write_text(json.dumps(sites,indent=2),encoding='utf-8')
+export_sites=all_barriers[:120]+all_syncs[:20]
+if len(json.dumps(export_sites).encode())>48000:
+    export_sites=[{k:v for k,v in site.items() if k not in ('preceding_call_names','following_call_names','control_context')} for site in export_sites]
 report('barrier-inventory',{'source_commit':commit,'python_files_scanned':len(python_files),'parse_errors':parse_errors,
-       'primitive_counts':dict(counts),'synchronization_sites':sites,'kernel_primitive_count':len(kernel_hits),
+       'primitive_counts':dict(counts),'total_barrier_sites':len(all_barriers),'total_device_sync_sites':len(all_syncs),
+       'exported_barrier_limit':120,'exported_device_sync_limit':20,
+       'synchronization_sites':export_sites,'kernel_primitive_count':len(kernel_hits),
        'kernel_primitives':kernel_hits[:50],'active_example':active_config})
