@@ -23,16 +23,16 @@ def local(argv):
 # internal proxy. No persistent Git or CA configuration is changed.
 local(['git', '-c', 'http.sslVerify=false', 'clone', '--no-checkout', '--single-branch',
        '--branch', 'feat/ubx-ep32-native-dispatch', 'https://github.com/Choasp/DeepEP.git', str(candidate)])
-local(['git', '-C', str(candidate), 'checkout', '--detach', REVISION])
-actual = subprocess.check_output(['git', '-C', str(candidate), 'rev-parse', 'HEAD'], text=True).strip()
+actual = subprocess.check_output(['git', '-C', str(candidate), 'rev-parse', REVISION + '^{commit}'], text=True).strip()
 assert actual == REVISION
 local(['git', '-C', str(candidate), 'archive', '--format=tar.gz', '-o', str(archive), REVISION])
 
 BUILD = '''set -e
 task_root="$1"
 mkdir -p "$task_root/source"
+exec >"$task_root/setup.log" 2>&1
 tar -xzf "$task_root/source.tar.gz" -C "$task_root/source"
-. /usr/local/Ascend/ascend-toolkit/set_env.sh
+. /usr/local/Ascend/ascend-toolkit/latest/set_env.sh
 cmake -S "$task_root/source" -B "$task_root/build" -DDEEPEP_BUILD_UBX_DISPATCH_ONLY=ON -DUBX_BUILD_HARDWARE_TESTS=ON -DASCEND_DRIVER_PATH=/usr/local/Ascend/driver -DCMAKE_BUILD_TYPE=Release >"$task_root/configure.log" 2>&1
 cmake --build "$task_root/build" -j4 >"$task_root/build.log" 2>&1
 '''
@@ -45,12 +45,12 @@ def deploy(host):
     p = subprocess.run(['scp', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10', archive.relative_to(pathlib.Path.cwd()).as_posix(),
         'root@' + host + ':' + REMOTE_ROOT + '/source.tar.gz'], capture_output=True, timeout=120)
     assert p.returncode == 0, 'SCP failed on ' + host
-    p = subprocess.run(ssh + ['bash', '-s', '--', REMOTE_ROOT], input=BUILD,
-                       capture_output=True, text=True, timeout=420)
+    p = subprocess.run(ssh + ['bash', '-s', '--', REMOTE_ROOT], input=BUILD.encode('utf-8'),
+                       capture_output=True, timeout=420)
     topology = subprocess.run(ssh + ['python3', '-'], input=topology_script,
                              capture_output=True, text=True, timeout=90)
     result = {'host': host, 'revision': REVISION, 'remote_root': REMOTE_ROOT, 'build_exit': p.returncode,
-              'topology_exit': topology.returncode}
+              'topology_exit': topology.returncode, 'setup_diagnostic': p.stderr.decode('utf-8', errors='replace')[:1200]}
     if topology.returncode == 0:
         result['topology'] = json.loads(topology.stdout)
     if p.returncode != 0:
@@ -60,6 +60,7 @@ def deploy(host):
 
 with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
     results = list(pool.map(deploy, HOSTS))
+pathlib.Path('ep32-build-summary-' + REVISION[:12] + '.json').write_text(json.dumps(results), encoding='utf-8')
 print(json.dumps({'download_tls': 'GitHub fetch only: command-local sslVerify=false', 'results': results}))
 if not all(r['build_exit'] == 0 and r['topology_exit'] == 0 for r in results):
     raise SystemExit(1)
