@@ -12,19 +12,23 @@ from ssh_login import ssh_options
 
 api = json.loads(pathlib.Path('rdma-api-test-summary.json').read_text())
 assert api['revision'] == REVISION and api['passed']
-cleanup = pathlib.Path(__file__).with_name('ep32_clear_npu_workloads.py')
-with tempfile.NamedTemporaryFile('w', suffix='.json', prefix='ep32-cleanup-attempt2-', dir='.', delete=False) as request:
-    json.dump({'attempt':2}, request)
-p = subprocess.run([sys.executable, str(cleanup), '--args-file', request.name],
-                   capture_output=True, timeout=290)
-pathlib.Path('ep32-final-cleanup2-output.log').write_bytes(p.stdout+p.stderr)
-assert p.returncode == 0, 'Read cleanup2 evidence; do not repeat signals'
-cleaned = json.loads(p.stdout)
-assert len(cleaned['cleanup']) == 2 and all(h['stable_idle'] for h in cleaned['cleanup'])
+if not globals().get('SKIP_COMPLETED_CLEANUP', False):
+    cleanup = pathlib.Path(__file__).with_name('ep32_clear_npu_workloads.py')
+    with tempfile.NamedTemporaryFile('w', suffix='.json', prefix='ep32-cleanup-attempt2-', dir='.', delete=False) as request:
+        json.dump({'attempt':2}, request)
+    p = subprocess.run([sys.executable, str(cleanup), '--args-file', request.name],
+                       capture_output=True, timeout=290)
+    pathlib.Path('ep32-final-cleanup2-output.log').write_bytes(p.stdout+p.stderr)
+    assert p.returncode == 0, 'Read cleanup2 evidence; do not repeat signals'
+    cleaned = json.loads(p.stdout)
+    assert len(cleaned['cleanup']) == 2 and all(h['stable_idle'] for h in cleaned['cleanup'])
+else:
+    cleaned = json.loads(pathlib.Path('ep32-authorized-cleanup-summary.json').read_text())
+    assert len(cleaned['cleanup']) == 2 and all(h['stable_idle'] for h in cleaned['cleanup'])
 remote = r'''
 import json,socket
 available=[]
-for base in range(33000,45001,600):
+for base in range(10000,28001,600):
  good=True
  for port in range(base,base+520):
   with socket.socket() as probe:

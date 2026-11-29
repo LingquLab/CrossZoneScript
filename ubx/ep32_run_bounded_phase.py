@@ -18,6 +18,7 @@ PHASES = {
     'final_verify': 'ep32_verify_final.py',
     'final_cases': 'ep32_verify_final_cases.py',
     'final_resources': 'ep32_verify_final_resources.py',
+    'final_ports': 'ep32_verify_final_port_recovery.py',
     'production_build': 'ep32_build_production.py',
     'production_dispatch': 'ep32_test_dispatch_production.py',
     'api': 'ep32_test_rdma_api_ready.py',
