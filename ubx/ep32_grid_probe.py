@@ -35,12 +35,12 @@ def idle():
  return p.returncode==0 and 'No process in device.' in p.stdout
 build=root/'build/experiments/ubx_dispatch'
 result={'device':1,'passed':False,'cases':[]}
-for cores in (1,56):
- label='metadata-device1-cores'+str(cores)
+for mode,cores in ((3,1),(3,56),(4,1),(4,56)):
+ label='metadata-device1-mode'+str(mode)+'-cores'+str(cores)
  log=root/(label+'.log')
  assert not log.exists(), 'Prior grid case exists; do not replay'
  if not idle():result['blocked_before_cores']=cores;break
- command=[str(build/'deepep_rdma_view_hardware'),'1','3',str(build/'deepep_rdma_view_probe.o'),str(cores)]
+ command=[str(build/'deepep_rdma_view_hardware'),'1',str(mode),str(build/'deepep_rdma_view_probe.o'),str(cores)]
  started=time.time()
  with log.open('xb') as output:
   try: code=subprocess.run(command,stdout=output,stderr=subprocess.STDOUT,timeout=80).returncode
@@ -52,13 +52,15 @@ for cores in (1,56):
    except json.JSONDecodeError:pass
  state=records[-1] if records else {}
  after=idle()
- passed=code==0 and after and state.get('metadata_only') is True and state.get('cores')==cores and state.get('kernel_status')==0 and state.get('copy_status')==0 and state.get('completed')==7 and state.get('bad_cores')==0 and state.get('wire_matches') is True
- case={'cores':cores,'exit':code,'kernel':state.get('kernel_status'),'completed':state.get('completed'),'bad':state.get('bad_cores'),'first_bad':state.get('first_bad_core'),'wire':state.get('wire_matches'),'idle':after,'passed':passed}
+ passed=code==0 and after and state.get('metadata_only') is True and state.get('cores')==cores and state.get('kernel_status')==0 and state.get('copy_status')==0 and state.get('completed')==7 and state.get('bad_cores')==0 and state.get('wire_matches') is True and (mode!=4 or state.get('epoch_matches') is True)
+ case={'mode':mode,'cores':cores,'exit':code,'kernel':state.get('kernel_status'),'bad':state.get('bad_cores'),'wire':state.get('wire_matches'),'idle':after,'passed':passed}
+ if mode==4:case['epoch']=state.get('epoch_matches')
+ if not passed:case.update({'completed':state.get('completed'),'first_bad':state.get('first_bad_core')})
  result['cases'].append(case)
  (root/(label+'-time.json')).write_text(json.dumps({'started':started,'ended':time.time()}))
  receipt.write_text(json.dumps(result,separators=(',',':')))
  if not passed:break
-result['passed']=len(result['cases'])==2 and all(case['passed'] for case in result['cases'])
+result['passed']=len(result['cases'])==4 and all(case['passed'] for case in result['cases'])
 receipt.write_text(json.dumps(result,separators=(',',':')))
 print(receipt.read_text())
 '''
@@ -71,6 +73,6 @@ pathlib.Path('ep32-' + REVISION[:12] + '-grid' + ('-read' if read_only else '') 
 assert completed.returncode == 0, 'Inspect saved grid evidence; no automatic replay'
 result = json.loads(completed.stdout)
 output = json.dumps(result, separators=(',', ':'))
-assert len(output.encode()) <= 450
+assert len(output.encode()) <= 500
 print(output)
 raise SystemExit(0 if read_only or result['passed'] else 1)
