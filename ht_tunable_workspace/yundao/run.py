@@ -80,7 +80,7 @@ def available_alternative(temp):
 
 
 with tempfile.TemporaryDirectory(prefix="tilexr-public-fp8-") as temp:
-    if options.get("alternate_diagnostics"):
+    if options.get("alternate_diagnostics") or options.get("intra_evidence"):
         for profile in profiles():
             if profile[0] == "30527":
                 continue
@@ -107,7 +107,10 @@ with tempfile.TemporaryDirectory(prefix="tilexr-public-fp8-") as temp:
         entry = "profile_read.py"
     if options.get("matrix_status"):
         entry = "matrix_status.py"
-    if options.get("alternate_diagnostics"):
+    if options.get("intra_evidence"):
+        proc = subprocess.run(args, input=(here / "intra_evidence.py").read_bytes(),
+                              capture_output=True, timeout=80)
+    elif options.get("alternate_diagnostics"):
         buffer = io.BytesIO()
         with tarfile.open(fileobj=buffer, mode="w:gz") as archive:
             for name in ("multi_jetty_diagnostics.py", "hccl_baseline.py", "remote.py", "matrix.py"):
