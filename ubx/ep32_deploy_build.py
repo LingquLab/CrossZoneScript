@@ -28,7 +28,7 @@ actual = subprocess.check_output(['git', '-C', str(candidate), 'rev-parse', 'HEA
 assert actual == REVISION
 local(['git', '-C', str(candidate), 'archive', '--format=tar.gz', '-o', str(archive), REVISION])
 
-BUILD = '''set -eu
+BUILD = '''set -e
 task_root="$1"
 mkdir -p "$task_root/source"
 tar -xzf "$task_root/source.tar.gz" -C "$task_root/source"
@@ -42,7 +42,7 @@ topology_script = pathlib.Path(__file__).with_name('ep32_remote_topology.py').re
 def deploy(host):
     ssh = ['ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10', 'root@' + host]
     subprocess.run(ssh + ['mkdir', '-p', REMOTE_ROOT], capture_output=True, check=True, timeout=25)
-    p = subprocess.run(['scp', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10', str(archive),
+    p = subprocess.run(['scp', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10', archive.relative_to(pathlib.Path.cwd()).as_posix(),
         'root@' + host + ':' + REMOTE_ROOT + '/source.tar.gz'], capture_output=True, timeout=120)
     assert p.returncode == 0, 'SCP failed on ' + host
     p = subprocess.run(ssh + ['bash', '-s', '--', REMOTE_ROOT], input=BUILD,
