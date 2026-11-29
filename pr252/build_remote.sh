@@ -2,13 +2,37 @@
 set -euo pipefail
 cd /home/ma-user/work/pr252-b12d6fac/ma-2
 source /usr/local/Ascend/ascend-toolkit/set_env.sh
-export TILEXR_SOC_NAME=Ascend950DT ASCEND_DRIVER_PATH=/usr/local/Ascend/driver
+export TILEXR_SOC_NAME=Ascend950DT
+# The public driver headers/libraries are available to ma-user; kernel/inc is
+# restricted. Keep that optional search directory local without fabricating any
+# headers, and resolve headers/libraries against the installed public locations.
+mkdir -p driver-public/kernel/inc
+test -e driver-public/include || ln -s /usr/local/Ascend/driver/include driver-public/include
+test -e driver-public/lib64 || ln -s /usr/local/Ascend/driver/lib64 driver-public/lib64
+export ASCEND_DRIVER_PATH="$PWD/driver-public"
 export ARCH=aarch64
 for variant in baseline candidate; do
-  test ! -e "$variant-source"
-  mkdir "$variant-source"
-  tar -xzf "$variant.tar.gz" -C "$variant-source"
-  tar -xzf dependencies.tar.gz -C "$variant-source"
+  if [[ ! -e "$variant-source" ]]; then
+    mkdir "$variant-source"
+    tar -xzf "$variant.tar.gz" -C "$variant-source"
+    tar -xzf dependencies.tar.gz -C "$variant-source"
+  else
+    python3 - "$variant" <<'PY'
+from pathlib import Path
+import sys,tarfile
+variant=sys.argv[1];root=Path(variant+'-source')
+for name in (variant+'.tar.gz','dependencies.tar.gz'):
+ with tarfile.open(name) as archive:
+  for member in archive.getmembers():
+   if member.isfile():assert (root/member.name).read_bytes()==archive.extractfile(member).read(),member.name
+print('EXISTING_SOURCE_MATCHES_ARCHIVES',variant)
+PY
+  fi
+  for phase in configure build; do
+    if [[ -f "$variant-$phase.log" && ! -e "$variant-$phase.initial.log" ]]; then
+      cp "$variant-$phase.log" "$variant-$phase.initial.log"
+    fi
+  done
   if ! cmake -S "$variant-source" -B "$variant-build" -DCMAKE_BUILD_TYPE=Release \
     -DCMAKE_INSTALL_PREFIX="$PWD/$variant-install" -DASCEND_HOME_PATH="$ASCEND_HOME_PATH" \
     -DASCEND_DRIVER_PATH="$ASCEND_DRIVER_PATH" -DARCH=aarch64 -DTILEXR_BUILD_UNITEST=OFF \
