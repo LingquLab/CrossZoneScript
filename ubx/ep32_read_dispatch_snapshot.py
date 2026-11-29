@@ -31,7 +31,7 @@ for directory in sorted(root.glob('results/dispatch-deepep-rdma-bs32-02-host*/ra
   if selected:worker=selected[-1][-80:]
 result={'snapshots':len(rows),'hist':[[list(k),v] for k,v in hist.most_common(2)],
  'first_bad':first,'worker':worker}
-if part in ('wire','values'):
+if part in ('wire','values','inputs'):
  result={'wire_found':wire is not None}
  if wire is not None:
   result['copies']=[wire['cq_copy_error'],wire['sq_copy_error']]
@@ -63,6 +63,16 @@ if part in ('wire','values'):
       'va_hi':[word(12),wire['local_base']>>32,word(8),wire['remote_base']>>32],
       'va_delta':[source-wire['local_base'],address-wire['remote_base']],
       'rkey_native_ok':sq[offset+10]==wire['remote_key']}
+    if part=='inputs':
+     loaded=wire.get('loaded_keys',0)
+     result={'capture_error':wire.get('capture_copy_error'),
+      'view_local_ok':wire.get('loaded_local')==wire['local_base'],
+      'view_lkey_ok':loaded>>32==wire['local_key'],
+      'view_rkey_ok':loaded&0xffffffff==wire['remote_key'],
+      'encoded_lkey_matches_view':word(15)&0x3fffffff==(loaded>>32)&0x3fffffff,
+      'encoded_rkey_matches_view':word(10)==loaded&0xffffffff,
+      'encoded_local_hi_matches_view':word(12)==wire.get('loaded_local',0)>>32,
+      'cq_op':cq[1]>>27,'syndrome':cq[7]&255}
 print(json.dumps(result))
 '''
 
