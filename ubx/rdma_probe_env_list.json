@@ -1,0 +1,8 @@
+{
+  "version": 1,
+  "defaults": {"user": "root", "port": 22, "devices": [0]},
+  "environments": [
+    {"name": "node86", "host": "90.90.93.86"},
+    {"name": "node83", "host": "90.90.93.83"}
+  ]
+}
