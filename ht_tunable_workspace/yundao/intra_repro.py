@@ -5,6 +5,8 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import sys
+import time
 
 HERE = Path(__file__).resolve().parent
 os.environ["TILEXR_VALIDATION_RUN_LABEL"] = "ht-intra-57848da6"
@@ -13,8 +15,12 @@ from matrix import run_group, SHELL
 
 ROOT = remote.root
 REPO = HERE / "source"
-BUILD = ROOT / "build"
-RESULT = {"revision": (HERE / "revision.txt").read_text().strip(), "log_dir": str(ROOT)}
+RESUME = sys.argv[1:] == ["resume"]
+PREVIOUS = ROOT.parent / "ht-intra-57848da6-1795964544"
+BUILD = (PREVIOUS if RESUME else ROOT) / "build"
+PINNED = "57848da6ff1f2e6e1b7034ce9ba8fd0d7020abe1"
+RESULT = {"revision": PINNED, "log_dir": str(ROOT)}
+
 
 
 def retained_hccl():
@@ -79,8 +85,9 @@ def instrument():
     fixture.write_text(source)
 
 
-def run():
-    retained_hccl()
+def build_new():
+    if (HERE / "revision.txt").read_text().strip() != PINNED:
+        raise ValueError("unexpected candidate revision")
     instrument()
     driver = ROOT / "driver-link"
     (driver / "lib64").mkdir(parents=True)
@@ -96,12 +103,29 @@ def run():
         if not remote.command(name, SHELL + args, timeout):
             RESULT.update(stage=name, failure=remote.result.get("failure_kind"),
                           first_errors=remote.result.get("first_errors", []))
-            return
-    RESULT["build"] = "pass"
-    occupancy = remote.device_status()
-    RESULT["devices"] = occupancy
-    if occupancy["idle_devices"] != list(range(8)):
+            return False
+    return True
+
+
+def run():
+    retained_hccl()
+    if RESUME:
+        snapshot = json.loads((PREVIOUS / "result.json").read_text())
+        if snapshot.get("revision") != PINNED or snapshot.get("build") != "pass":
+            raise ValueError("unexpected retained build")
+    elif not build_new():
         return
+    RESULT["build"] = "pass"
+    deadline = time.monotonic() + (240 if RESUME else 0)
+    while True:
+        occupancy = remote.device_status()
+        RESULT["devices"] = occupancy
+        if occupancy["idle_devices"] == list(range(8)):
+            break
+        if time.monotonic() >= deadline:
+            return
+        print("Waiting for free NPU devices", flush=True)
+        time.sleep(10)
     rootinfo = remote.write_eid_rootinfo()
     env = dict(os.environ, TILEXR_UDMA_ROOTINFO_PATH=str(rootinfo),
                TILEXR_UDMA_SHARED_QP_SIX_PORT_COUNT="16")

@@ -108,17 +108,25 @@ with tempfile.TemporaryDirectory(prefix="tilexr-public-fp8-") as temp:
     if options.get("matrix_status"):
         entry = "matrix_status.py"
     if options.get("intra_repro"):
-        from source_bundle import prepare
         files = ("intra_repro.py", "matrix.py")
-        packed, status = prepare(here / "remote.py", Path(temp),
-                                 revision="57848da6ff1f2e6e1b7034ce9ba8fd0d7020abe1",
-                                 branch="codex/combine-ht-multi-jetty",
-                                 support=[here / file for file in files])
-        if packed is None:
-            print(json.dumps(status, ensure_ascii=True, separators=(",", ":")))
-            raise SystemExit(0)
         command = ('umask 077; d=$(mktemp -d /tmp/tilexr-intra-repro.XXXXXXXX) && '
                    'tar -xzf - -C "$d" && python3 "$d/intra_repro.py"')
+        if options.get("resume"):
+            buffer = io.BytesIO()
+            with tarfile.open(fileobj=buffer, mode="w:gz") as archive:
+                for file in (*files, "remote.py"):
+                    archive.add(here / file, arcname=file)
+            packed = buffer.getvalue()
+            command += " resume"
+        else:
+            from source_bundle import prepare
+            packed, status = prepare(here / "remote.py", Path(temp),
+                                     revision="57848da6ff1f2e6e1b7034ce9ba8fd0d7020abe1",
+                                     branch="codex/combine-ht-multi-jetty",
+                                     support=[here / file for file in files])
+            if packed is None:
+                print(json.dumps(status, ensure_ascii=True, separators=(",", ":")))
+                raise SystemExit(0)
         keepalive = ["-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3"]
         proc = subprocess.run(args[:1] + keepalive + args[1:-2] + [command],
                               input=packed, capture_output=True, timeout=765)
