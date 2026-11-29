@@ -1,10 +1,15 @@
 """Keep full qualification evidence green-local; emit a short phase receipt."""
 import argparse
 import contextlib
+import hashlib
 import json
 import pathlib
 import runpy
+import socket
+import subprocess
 import traceback
+
+from ssh_login import ssh_options
 
 
 REVISION = '188f69e3603146584b6cae4045106a9b148081c7'
@@ -19,16 +24,38 @@ def receipt_path(phase):
     return pathlib.Path('ep32-' + REVISION[:12] + '-' + phase + '.json')
 
 
+def claim_owner(phase):
+    # Both green computers can receive the same HAPI command. Claim ownership
+    # atomically on the shared coordinator before any archive transfer or launch.
+    identity = socket.gethostname() + '\n' + str(pathlib.Path.cwd().resolve())
+    token = hashlib.sha256(identity.encode()).hexdigest()
+    remote = '''import json,pathlib,sys
+root=pathlib.Path(sys.argv[1]); token=sys.argv[2]; phase=sys.argv[3]
+root.mkdir(exist_ok=True)
+claim=root/'validation-owner'
+if phase=='build':
+ try:
+  with claim.open('x') as stream: stream.write(token)
+ except FileExistsError: pass
+assert claim.is_file() and not claim.is_symlink()
+owner=claim.read_text()
+print(json.dumps({'owns':owner==token,'owner':owner[:12]}))
+'''
+    completed = subprocess.run(
+        ['ssh', *ssh_options(), 'root@90.90.93.86', 'python3', '-',
+         '/root/deepep-rdma-' + REVISION[:12], token, phase],
+        input=remote.encode(), capture_output=True, timeout=25)
+    assert completed.returncode == 0, 'Cannot establish validation owner; no phase started'
+    result = json.loads(completed.stdout)
+    return result
+
+
 if __name__ == '__main__':
     parser = argparse.ArgumentParser()
     parser.add_argument('--args-file', required=True)
     args = json.loads(pathlib.Path(parser.parse_args().args_file).read_text())
     phase = args['phase']
     assert phase in PHASES
-    if phase != 'build':
-        previous = 'build' if phase == 'api' else 'api'
-        prior = json.loads(receipt_path(previous).read_text())
-        assert prior['revision'] == REVISION and prior['passed'], 'Prerequisite phase has not passed'
     receipt = receipt_path(phase)
     log = receipt.with_suffix('.log')
     # An exclusive log claim prevents replay within this green session state.
@@ -36,7 +63,15 @@ if __name__ == '__main__':
         with contextlib.redirect_stdout(stream), contextlib.redirect_stderr(stream):
             passed = False
             error = None
+            owner = None
             try:
+                ownership = claim_owner(phase)
+                owner = ownership['owner']
+                assert ownership['owns'], 'Another green computer owns validation; no phase started'
+                if phase != 'build':
+                    previous = 'build' if phase == 'api' else 'api'
+                    prior = json.loads(receipt_path(previous).read_text())
+                    assert prior['revision'] == REVISION and prior['passed'], 'Prerequisite phase has not passed'
                 runpy.run_path(str(pathlib.Path(__file__).with_name(PHASES[phase])), run_name='__main__')
                 passed = True
             except BaseException as exc:
@@ -46,6 +81,8 @@ if __name__ == '__main__':
               'evidence': log.name}
     if error:
         result['error'] = error
+    if owner:
+        result['owner'] = owner
     receipt.write_text(json.dumps(result), encoding='utf-8')
     output = json.dumps(result, separators=(',', ':'))
     assert len(output.encode()) <= 260
