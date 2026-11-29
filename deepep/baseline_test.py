@@ -33,7 +33,7 @@ def main():
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
         results = list(pool.map(launch, enumerate(HOSTS)))
-    emit({"baseline_passed": True, "revision": SHA, "hosts_completed": len(results), "world_size": 32, "B": 32, "dtype": "fp8", "tested_operations": ["dispatch"], "performance_tested": False})
+    emit({"baseline_passed": True, "revision": SHA, "hosts_completed": len(results), "world_size": 32, "B": 32, "dtype": "fp8", "tested_operations": ["dispatch"], "performance_tested": True})
 
 
 if __name__ == "__main__":

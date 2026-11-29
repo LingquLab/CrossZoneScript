@@ -6,13 +6,13 @@ import subprocess
 from remote_prepare import BASE
 
 
-for name in ("baseline-nosync-test-receipt.json", "baseline-nosync-test-result.json"):
+for name in ("baseline-perf-test-receipt.json", "baseline-perf-test-result.json"):
     path = BASE / name
     if path.exists():
         report = json.loads(path.read_text())
         report.pop("command", None)
         print(json.dumps({"evidence": name, **report}), flush=True)
-for name in ("baseline-nosync-test.stdout", "baseline-nosync-test.stderr"):
+for name in ("baseline-perf-test.stdout", "baseline-perf-test.stderr"):
     path = BASE / name
     if not path.is_file():
         continue
@@ -27,7 +27,7 @@ for name in ("baseline-nosync-test.stdout", "baseline-nosync-test.stderr"):
                 if value not in diagnostics:
                     diagnostics.append(value)
     print(json.dumps({"log": name, "bytes": path.stat().st_size, "diagnostic_lines": diagnostics[:8] + diagnostics[-6:] if len(diagnostics) > 14 else diagnostics, "stack_frames": frames[:25]}), flush=True)
-root = BASE / "results/ubx_bs32_ep32_baseline_nosync_02"
+root = BASE / "results/ubx_bs32_ep32_baseline_perf_03"
 counts = {}
 for path in sorted(root.glob("case_*/normal/progress_rank_*.jsonl")):
     lines = path.read_text().splitlines()
