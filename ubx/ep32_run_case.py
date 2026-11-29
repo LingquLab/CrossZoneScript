@@ -13,16 +13,16 @@ NICS = [
     [0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7],
 ]
 # Qualified by all 256 device/NIC bootstrap MR registrations, not PCI proximity.
-BS, MEASURED, PROFILE, LABEL, PORT = 32, 1, 'none', 'smoke-bs32-native-04', 52000
+MEASURED, PROFILE = 50, 'none'
 
 
-def run(index):
+def run(index, bs, label, port):
     host = HOSTS[index]
     cfg = {'root': ROOT, 'revision': REVISION, 'index': index, 'coordinator': HOSTS[0],
-           'bs': BS, 'measured': MEASURED, 'profile': PROFILE,
-           'label': LABEL + '-host' + str(index), 'port': PORT,
+           'bs': bs, 'measured': MEASURED, 'profile': PROFILE,
+           'label': label + '-host' + str(index), 'port': port,
            'nics': ['hrn5_' + str(n) for n in NICS[index]]}
-    config = pathlib.Path('ep32-case-' + str(index) + '.json')
+    config = pathlib.Path('ep32-case-bs' + str(bs) + '-' + str(index) + '.json')
     config.write_text(json.dumps(cfg), encoding='utf-8')
     entry = pathlib.Path(__file__).with_name('ep32_remote_case.py')
     for local, remote in [(entry, 'run_case.py'), (config, 'case.json')]:
@@ -39,12 +39,18 @@ exec python3 "$task_root/run_case.py" "$task_root/case.json"
 '''
     p = subprocess.run(['ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10', 'root@' + host,
         'bash', '-s', '--', ROOT, str([1, 2][index])], input=script.encode('utf-8'), capture_output=True, timeout=340)
-    pathlib.Path('ep32-case-' + str(index) + '-ssh.log').write_bytes(p.stdout + p.stderr)
+    pathlib.Path('ep32-case-bs' + str(bs) + '-' + str(index) + '-ssh.log').write_bytes(p.stdout + p.stderr)
     assert p.returncode == 0, 'Remote case failed on ' + host
     return json.loads(p.stdout.decode('utf-8').strip().splitlines()[-1])
 
 
-with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
-    results = list(pool.map(run, range(2)))
-assert all(r['passed'] for r in results)
-print(json.dumps({'revision': REVISION, 'ep_size': 32, 'passed': True, 'hosts': results}))
+suite = []
+for case_index, bs in enumerate((32, 64, 128)):
+    label, port = 'validation-bs' + str(bs) + '-native-01', 52600 + 600 * case_index
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+        futures = [pool.submit(run, index, bs, label, port) for index in range(2)]
+        results = [future.result() for future in futures]
+    assert all(r['passed'] for r in results)
+    suite.append({'bs': bs, 'hosts': results})
+    pathlib.Path('ep32-validation-summary.json').write_text(json.dumps(suite), encoding='utf-8')
+print(json.dumps({'revision': REVISION, 'ep_size': 32, 'passed': True, 'cases': suite}))
