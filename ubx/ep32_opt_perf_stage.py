@@ -8,6 +8,7 @@ if not is_selected_green():
     print('{"selected":false}')
     raise SystemExit(0)
 prefix = 'ep32-perf-start-'+REVISION[:12]
+if pathlib.Path(prefix+'-recover.log').exists():prefix += '-recover'
 path = pathlib.Path(prefix+'.log')
 stages = []
 if path.exists():
@@ -18,7 +19,7 @@ if path.exists():
 prefixes = ('AssertionError','RuntimeError','OSError:','ValueError:','FileNotFoundError:',
             'TimeoutError:','subprocess.CalledProcessError:')
 errors = {}
-names = ['ep32-'+REVISION[:12]+'-'+phase+'.log' for phase in ('build','prepare')]
+names = ['ep32-'+REVISION[:12]+'-'+phase+'.log' for phase in (('build_recover','prepare') if prefix.endswith('-recover') else ('build','prepare'))]
 names += ['ep32-rdma-clock-'+REVISION[:12]+'-bs32-receipt.log']
 for name in names:
     path = pathlib.Path(name)

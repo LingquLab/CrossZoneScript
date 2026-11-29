@@ -15,6 +15,7 @@ from ssh_login import is_selected_green, ssh_options
 REVISION = 'bb2b603dcb4595831aa3282b81066c7a084aefc1'
 PHASES = {
     'build': 'ep32_build_rdma_api.py',
+    'build_recover': 'ep32_build_rdma_api.py',
     'prepare': 'ep32_rdma_clock_prepare.py',
     'prepare_api': 'ep32_opt_prepare_api.py',
     'qualify': 'ep32_opt_qualify.py',
@@ -85,12 +86,18 @@ if __name__ == '__main__':
                 ownership = claim_owner(phase)
                 owner = ownership['owner']
                 assert ownership['owns'], 'Another green computer owns validation; no phase started'
-                if phase != 'build':
-                    previous = ('api_retry' if receipt_path('api_retry').exists() else 'api') if phase == 'dispatch' else 'build'
+                if phase == 'build_recover':
+                    previous = json.loads(receipt_path('build').read_text())
+                    assert previous['revision'] == REVISION and not previous['passed']
+                    assert previous['error'] == 'CalledProcessError'
+                    assert "'clone'" in receipt_path('build').with_suffix('.log').read_text()
+                elif phase != 'build':
+                    built = 'build_recover' if receipt_path('build_recover').exists() else 'build'
+                    previous = ('api_retry' if receipt_path('api_retry').exists() else 'api') if phase == 'dispatch' else built
                     prior = json.loads(receipt_path(previous).read_text())
                     assert prior['revision'] == REVISION and prior['passed'], 'Prerequisite phase has not passed'
                 runpy.run_path(str(pathlib.Path(__file__).with_name(PHASES[phase])), run_name='__main__')
-                if phase == 'build':
+                if phase in ('build', 'build_recover'):
                     runpy.run_path(str(pathlib.Path(__file__).with_name('ep32_dispatch_occupancy.py')), run_name='__main__')
                     availability = json.loads(pathlib.Path('ep32-dispatch-occupancy.json').read_text())
                 passed = True

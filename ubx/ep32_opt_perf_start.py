@@ -1,4 +1,5 @@
 """Build the performance-only Host fix, prepare clocks, and measure BS32 once."""
+import argparse
 import json
 import pathlib
 import subprocess
@@ -6,12 +7,19 @@ import sys
 from ep32_run_bounded_phase import REVISION
 from ssh_login import is_selected_green
 
+parser = argparse.ArgumentParser()
+parser.add_argument('--args-file',required=True)
+args = json.loads(pathlib.Path(parser.parse_args().args_file).read_text())
+recover = args.get('recover_build',False)
+assert type(recover) is bool
 if not is_selected_green():
     print('{"selected":false}')
     raise SystemExit(0)
 prefix = 'ep32-perf-start-'+REVISION[:12]
+if recover:prefix += '-recover'
 directory = pathlib.Path(__file__).parent
-steps = [('build','ep32_run_bounded_phase.py',{'phase':'build'},800),
+build_phase = 'build_recover' if recover else 'build'
+steps = [(build_phase,'ep32_run_bounded_phase.py',{'phase':build_phase},800),
          ('prepare','ep32_run_bounded_phase.py',{'phase':'prepare'},400),
          ('bs32','ep32_rdma_clock_case.py',{'bs':32},850)]
 with pathlib.Path(prefix+'.log').open('x',encoding='utf-8') as log:

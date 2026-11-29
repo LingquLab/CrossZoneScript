@@ -10,7 +10,6 @@ REVISION = 'bb2b603dcb4595831aa3282b81066c7a084aefc1'
 HOSTS = ['90.90.93.86', '90.90.93.83']
 REMOTE_ROOT = '/root/deepep-rdma-' + REVISION[:12]
 root = pathlib.Path(tempfile.mkdtemp(prefix='ep32-candidate-', dir='.')).resolve()
-candidate = root / 'source'
 archive = root / 'source.tar.gz'
 log = root / 'git.log'
 
@@ -20,10 +19,25 @@ def local(argv):
         subprocess.run(argv, stdout=f, stderr=f, check=True, timeout=120)
 
 
-# Command-local TLS bypass is authorized for green GitHub downloads through its
-# internal proxy. No persistent Git or CA configuration is changed.
-local(['git', '-c', 'http.sslVerify=false', 'clone', '--no-checkout', '--single-branch',
-       '--branch', 'feat/ubx-ep32-native-dispatch', 'https://github.com/Choasp/DeepEP.git', str(candidate)])
+# Reuse a task-owned green cache with the already-built optimization commit.
+# Fetch/archive still run on green; the lab servers receive only the tarball.
+candidate = None
+for path in pathlib.Path.cwd().glob('ep32-candidate-*/source'):
+    if not (path / '.git').is_dir():
+        continue
+    origin = subprocess.run(['git','-C',str(path),'remote','get-url','origin'],
+                            capture_output=True,text=True,timeout=15)
+    known = subprocess.run(['git','-C',str(path),'rev-parse','--verify',
+                            'd15ea86ec692d53a0d856ec5786355f8d2513bf3^{commit}'],
+                           capture_output=True,text=True,timeout=15)
+    if origin.returncode == known.returncode == 0 and origin.stdout.strip() == 'https://github.com/Choasp/DeepEP.git':
+        candidate = path.resolve()
+        break
+assert candidate is not None, 'Existing green optimization source cache is missing'
+# Command-local TLS bypass is authorized for these GitHub downloads.
+local(['git','-C',str(candidate),'-c','http.sslVerify=false',
+       '-c','http.lowSpeedLimit=1','-c','http.lowSpeedTime=25',
+       'fetch','--no-tags','origin','feat/ubx-ep32-native-dispatch'])
 actual = subprocess.check_output(['git', '-C', str(candidate), 'rev-parse', REVISION + '^{commit}'], text=True).strip()
 assert actual == REVISION
 local(['git', '-C', str(candidate), 'archive', '--format=tar.gz', '-o', str(archive), REVISION])
