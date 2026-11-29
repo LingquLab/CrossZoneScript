@@ -6,8 +6,8 @@ import pathlib
 from common import ARTIFACTS, BASE, HOSTS, SHA, SSH_OPTIONS, digest, emit, remote_python, run, scp, ssh
 
 
-def main():
-    scripts = pathlib.Path(__file__).parent
+def main(script_directory=None):
+    scripts = pathlib.Path(script_directory) if script_directory else pathlib.Path(__file__).parent
     for host in HOSTS:
         suffix = host.rsplit(".", 1)[1]
         for name in ("remote_prepare.py", "remote_build.py", "remote_install.py", "remote_evidence.py"):
