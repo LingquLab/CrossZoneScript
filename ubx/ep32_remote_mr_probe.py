@@ -16,6 +16,7 @@ idle()
 acl = c.CDLL('libascendcl.so', use_errno=True)
 hal = c.CDLL('libascend_hal.so', use_errno=True)
 verbs = c.CDLL('libibverbs.so.1', use_errno=True)
+extend = c.CDLL('libibv_extend.so', use_errno=True)
 
 
 def bind(lib, name, result, *args):
@@ -39,10 +40,19 @@ dealloc_pd = bind(verbs, 'ibv_dealloc_pd', c.c_int, c.c_void_p)
 register = bind(verbs, 'ibv_reg_mr', c.c_void_p, c.c_void_p, c.c_void_p, c.c_size_t, c.c_int)
 deregister = bind(verbs, 'ibv_dereg_mr', c.c_int, c.c_void_p)
 free_devices = bind(verbs, 'ibv_free_device_list', None, c.POINTER(c.c_void_p))
-header = pathlib.Path('/usr/local/Ascend/ascend-toolkit/latest/include/acl/acl_rt.h').read_text()
-match = re.search(r'ACL_MEM_MALLOC_HUGE_ONLY\s*=\s*(\d+)', header)
-assert match, 'Need installed allocation policy declaration'
-policy = int(match.group(1))
+open_extend = bind(extend, 'ibv_open_extend', c.c_void_p, c.c_void_p)
+close_extend = bind(extend, 'ibv_close_extend', c.c_int, c.c_void_p)
+probe_root = pathlib.Path(__file__).parent
+source = probe_root / 'mr_policy.cpp'
+binary = probe_root / 'mr_policy'
+source.write_text('#include <acl/acl.h>\n#include <cstdio>\n'
+                  'int main() { std::printf("%d", int(ACL_MEM_MALLOC_HUGE_ONLY)); }\n')
+p = subprocess.run(['g++', '-I/usr/local/Ascend/ascend-toolkit/latest/include',
+                    str(source), '-o', str(binary)], capture_output=True, timeout=30)
+assert p.returncode == 0, p.stderr.decode(errors='replace')[:500]
+p = subprocess.run([str(binary)], capture_output=True, text=True, timeout=10)
+assert p.returncode == 0
+policy = int(p.stdout)
 assert init(None) == 0 and select(0) == 0
 memory = c.c_void_p()
 assert allocate(c.byref(memory), 2 * 1024 * 1024, policy) == 0
@@ -57,6 +67,8 @@ for index in range(count.value):
         continue
     context = open_device(listing[index])
     assert context
+    extended = open_extend(context)
+    assert extended
     pd = alloc_pd(context)
     assert pd
     c.set_errno(0)
@@ -64,7 +76,7 @@ for index in range(count.value):
     results.append({'nic': nic, 'registered': bool(mr), 'errno': c.get_errno()})
     if mr:
         assert deregister(mr) == 0
-    assert dealloc_pd(pd) == 0 and close_device(context) == 0
+    assert dealloc_pd(pd) == 0 and close_extend(extended) == 0 and close_device(context) == 0
 free_devices(listing)
 assert unsegment(0, memory.value) == 0 and release(memory) == 0
 assert bind(acl, 'aclrtResetDevice', c.c_int, c.c_int)(0) == 0
