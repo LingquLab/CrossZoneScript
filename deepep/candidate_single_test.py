@@ -22,7 +22,7 @@ def main():
     code = template.replace("ubx_bs32_ep32_baseline_perf_03", RUN_NAME).replace("baseline-perf", "candidate-single")
     code = code.replace('"--dispatch-only", "--warmup", "10", "--num-iters", "100", "--perf-tail", "50",', '"--dispatch-only", "--skip-perf-test", "--warmup", "0", "--num-iters", "1", "--perf-tail", "0", "--trace-ops",')
     code = code.replace('"--skip-perf-test" not in command', '"--skip-perf-test" in command')
-    code = code.replace('"performance_tested": False, "dispatch_calls_per_rank": 1', '"performance_tested": False')
+    code = code.replace('"performance_tested": True', '"performance_tested": False')
     begin = code.index('        for case in results:\n')
     end = code.index('        report.update(world_size=32, cases=', begin)
     code = code[:begin] + code[end:]
