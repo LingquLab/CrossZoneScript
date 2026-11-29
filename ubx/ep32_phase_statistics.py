@@ -53,7 +53,7 @@ for bs in ('32', '64', '128'):
 last = json.loads(pathlib.Path('ep32-clock-phase-comparison.json').read_text())
 report['last_round_trace'] = last
 pathlib.Path('ep32-phase-statistics.json').write_text(json.dumps(report), encoding='utf-8')
-names = ['plan', 'qp_issue', 'qp_finish', 'submit', 'publish', 'retire', 'wait', 'after_wait_to_join']
+names = ['plan', 'receive_plan', 'qp_issue', 'qp_finish', 'submit', 'publish', 'retire', 'wait', 'after_wait_to_join']
 rows = []
 for bs in ('32', '64', '128'):
     rows.append([int(bs), *[round(report[bs]['new'][name]['mean']-report[bs]['old'][name]['mean'], 3)

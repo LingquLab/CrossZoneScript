@@ -13,7 +13,8 @@ variants = {
     'new': ('/root/deepep-rdma-b776d5d27f4f', 'rdma-clock-full',
             'b776d5d27f4fd394860e0aa2c8a238d2ae2b8fbe'),
 }
-pairs = {'plan': (12, 13), 'qp_issue': (1230, 1231), 'qp_finish': (1232, 1233),
+pairs = {'plan': (12, 13), 'receive_plan': (12, 13),
+         'qp_issue': (1230, 1231), 'qp_finish': (1232, 1233),
          'prepare': (32, 33), 'submit': (34, 35), 'wait': (38, 39),
          'retire': (111, 112), 'encode_setup': (1208, 1209), 'encode_drain': (1214, 1215),
          'before_encode': (34, 1208), 'publish': (1215, 35),
@@ -55,12 +56,20 @@ for label, (root, prefix, revision) in variants.items():
                                 assert profile['start'] <= tick <= profile['end']
                                 points[event].append(tick)
                         for name, (begin, end) in pairs.items():
-                            if len(points[begin]) == len(points[end]) == 1:
+                            # Sender AIVs also receive local payloads after
+                            # submitting RDMA. Both plans reuse events 12/13.
+                            if name in ('plan', 'receive_plan'):
+                                assert len(points[begin]) == len(points[end]) == 2, (r, item['core'], name)
+                                which = int(name == 'receive_plan')
+                                duration = (points[end][which]-points[begin][which])*scale
+                            elif len(points[begin]) == len(points[end]) == 1:
                                 duration = (points[end][0]-points[begin][0])*scale
-                                assert duration >= 0
-                                samples[name].append([r, duration])
+                            else:
+                                continue
+                            assert duration >= 0, (r, item['core'], name, 'negative duration')
+                            samples[name].append([r, duration])
         assert len(routes) == 1
-        for name in ('plan', 'qp_issue', 'qp_finish', 'submit', 'entry_to_join'):
+        for name in ('plan', 'receive_plan', 'qp_issue', 'qp_finish', 'submit', 'entry_to_join'):
             assert len(samples[name]) == 16*16*30, name
         aggregates = {}
         for name, values in samples.items():
