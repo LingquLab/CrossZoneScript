@@ -25,9 +25,9 @@ for path in sorted(paths,key=lambda p:p.stat().st_mtime,reverse=True)[:64]:
  for line in lines:
   if '[ERROR]' not in line:continue
   if not any(word in line.lower() for word in ('peer','ipc','507899','drv','memory','memcpy','memset','malloc')):continue
-  text=re.sub(r'^.*?\[[a-zA-Z_]+\.cc:\d+\]', '', line).strip()
+  text=line.rsplit('>',1)[-1].strip() if '<errno:' in line else re.sub(r'^.*?\[[a-zA-Z_]+\.cc:\d+\]\d*\s*', '', line).strip()
   text=re.sub(r'\b\d{5,}\b','N',text)
-  if text[:150] not in errors:errors.append(text[:150])
+  if text[:160] not in errors:errors.append(text[:160])
 print(json.dumps({'runtime_logs':files,'errors':errors[:2]},separators=(',',':')))
 '''
 p = subprocess.run(['ssh', *ssh_options(), 'root@90.90.93.86', 'python3', '-',
