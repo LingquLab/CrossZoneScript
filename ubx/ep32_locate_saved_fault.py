@@ -50,7 +50,8 @@ if tool.is_file():
   target=entry+offset
   index=next((i for i,(address,_) in enumerate(rows) if address>=target),None)
   result['target']=hex(target)
-  if index is not None:result['site']=[line[:100] for _,line in rows[max(0,index-1):index+2]]
+  if index is not None:
+   result={'target':hex(target),'site':[' '.join(re.sub(r'^([0-9a-f]+):\s+[0-9a-f]{8}\s+',r'\1: ',line).split())[:65] for _,line in rows[max(0,index-5):index+1]]}
 print(json.dumps(result,separators=(',',':')))
 '''
 completed = subprocess.run(['ssh', *ssh_options(), 'root@90.90.93.86', 'python3', '-'],
