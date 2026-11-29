@@ -10,7 +10,7 @@ import time
 
 os.environ["TILEXR_VALIDATION_RUN_LABEL"] = "ht-intra-local-variants"
 import remote
-from matrix import SHELL, timed_module
+from matrix import SHELL, compile_fixture, run_group, timed_module
 
 ROOT = remote.root
 ORIGINAL = ROOT.parent / "ht-intra-57848da6-1795965403"
@@ -20,20 +20,45 @@ RESULT = {"log_dir": str(ROOT), "source_revision": "1a619bd8c4e7df7d267b555a06de
 
 
 def variants(original):
-    start = original.index("        constexpr uint32_t depth", original.index("    __aicore__ void PostBatch"))
-    end = original.index("        head += rows;", start)
-    common = original[:start] + "        TileXR::UDMAPublishWqe(scratch, sq, head, rows);\n" + original[end:]
-    scratch = "        pipe.InitBuffer(wqe_, kReturnBatchRows * kReturnWqeBytes);\n"
-    early = original.replace(scratch, "", 1).replace(
-        "        pipe.InitBuffer(metadata_, kSlotBytes);\n", scratch +
-        "        pipe.InitBuffer(metadata_, kSlotBytes);\n", 1)
-    # Split MTE3 publication without changing WQE construction or ringing more
-    # doorbells. Both segments keep the same batch-tail CQE contract.
-    split = original[:start] + """        for (uint32_t row = 0; row < rows; ++row) {
-            TileXR::UDMAPublishWqe(scratch[row * kReturnWqeBytes], sq, head + row, 1U);
+    post = original.index("    __aicore__ void PostBatch")
+    start = original.index("        constexpr uint32_t depth", post)
+    after = original.index("        head += rows;", start)
+    before_sync = original.index("        Sync<HardEvent::MTE3_S>();", start)
+    tag = """        auto *diag = reinterpret_cast<__gm__ uint32_t *>(
+            a.status + uint64_t(localPeer_) * kFinalReduceStatusStride * sizeof(uint32_t));
+        st_dev(1U, diag + 1, 0);
+        st_dev(rows, diag + 2, 0);
+        st_dev(uint32_t(scratch.GetPhyAddr()), diag + 3, 0);
+        st_dev(head, diag + 4, 0);
+        st_dev(uint32_t(sq->bufAddr % 512), diag + 5, 0);
+"""
+    timed = original[:start] + tag + original[start:after] + "        st_dev(2U, diag + 1, 0);\n" + original[after:]
+    redirect = original[:start] + tag + """
+        TileXR::UDMAMte3CopyToSq(scratch, 0U,
+            reinterpret_cast<__gm__ uint8_t *>(a.workspace + signalOffset_), rows * kReturnWqeBytes);
+        Sync<HardEvent::MTE3_S>();
+        st_dev(2U, diag + 1, 0);
+""" + original[original.index("    }\n#endif", after):]
+    method = original.index("        auto header", post)
+    reference = original[:method] + """
+        auto records = records_.Get<uint64_t>();
+        for (uint32_t row = 0; row < rows; ++row) {
+            const uint64_t source = Signal ? localBase : localBase + records.GetValue(row * kReturnDescriptorWords);
+            const uint64_t target = Signal ? remoteBase : remoteBase + records.GetValue(row * kReturnDescriptorWords + 1);
+            const uint32_t flag = Signal ? TileXR::TILEXR_UDMA_SQE_FLAG_ORDERED_COMPLETION :
+                TileXR::TILEXR_UDMA_SQE_FLAG_COMPLETION;
+            const auto ret = TileXR::UDMAPostSend<TileXR::UDMAOpcode::WRITE, true>(udmaInfo_, scratch,
+                reinterpret_cast<GM_ADDR>(target), reinterpret_cast<GM_ADDR>(source), commPeer_, qp_, bytes,
+                nullptr, flag, queue_);
+            if (ret != TileXR::TILEXR_UDMA_STATUS_SUCCESS) {
+                Store<uint32_t>(a.status + uint64_t(localPeer_) * kFinalReduceStatusStride * sizeof(uint32_t), ret);
+                break;
+            }
         }
-""" + original[end:]
-    return [("common_publish", common), ("early_scratch", early), ("one_bb", split)]
+        head = queue_.Load(sq->headAddr);
+        wqeCnt_[localPeer_] = queue_.Load(sq->wqeCntAddr);
+""" + original[original.index("    }\n#endif", after):]
+    return [("sq_trace", timed), ("workspace_trace", redirect), ("post_send_reference", reference)]
 
 
 def build_variants(source):
@@ -97,17 +122,45 @@ def run():
     base_env = dict(os.environ, TILEXR_UDMA_ROOTINFO_PATH=str(rootinfo),
                     TILEXR_UDMA_SHARED_QP_COUNT="32", TILEXR_UDMA_SHARED_QP_SIX_PORT_COUNT="16")
     fixture = ORIGINAL / "multi_jetty_modules"
+    diagnostic_source = ROOT / "multi_jetty_modules.cpp"
+    fixture_source = (Path(__file__).resolve().parent / diagnostic_source.name).read_text()
+    guard = '        Check(aclrtSynchronizeStream(stream), "LocalReturn synchronize");'
+    fixture_source = fixture_source.replace(guard, """        const auto syncRc = aclrtSynchronizeStream(stream);
+        const auto copied = aclrtMemcpy(codes.data(), status.size, status.ptr, status.size, ACL_MEMCPY_DEVICE_TO_HOST);
+        std::cout << "HT_DIAG " << syncRc << ' ' << copied;
+        if (copied == ACL_SUCCESS) {
+            for (auto value : codes) {
+                std::cout << ' ' << value;
+            }
+        }
+        std::cout << std::endl;
+        return;""", 1)
+    diagnostic_source.write_text(fixture_source)
+    import matrix
+    matrix.HERE = ROOT
+    diag_fixture = compile_fixture("diag_fixture", diagnostic_source.name, source, BUILD, EP,
+        "tilexr-ep-ht-local-return", ("-ltilexr-ep-ht-final-reduce", "-L" + str(BUILD / "src/comm"),
+                                    "-Wl,-rpath," + str(BUILD / "src/comm"), "-ltile-comm"))
     rows = RESULT["cases"] = {}
     for name, library in built:
         env = dict(base_env, LD_LIBRARY_PATH=os.pathsep.join(filter(None,
                                       (str(library), os.environ.get("LD_LIBRARY_PATH", "")))))
-        rows[name] = timed_module("run-" + name, lambda rank: [str(fixture), "return", str(rank),
-                                                    "32", "32", "1", "8"], env)
-        if rows[name]["status"] == "pass":
-            for tokens, chunk, cores in [(32, 32, 4), (256, 64, 8)]:
-                label = f"{name}-{tokens}-a{cores}"
-                rows[label] = timed_module("run-" + label, lambda rank: [str(fixture), "return", str(rank),
-                                        str(tokens), str(chunk), "4", str(cores)], env)
+        resolved = subprocess.run(SHELL + ["ldd", str(fixture)], env=env, capture_output=True, text=True, timeout=15)
+        selected = re.search(r"libtilexr-ep-ht-local-return.so => (\S+)", resolved.stdout)
+        if not selected or Path(selected[1]).parent != library:
+            rows[name] = {"status": "host_library_mismatch"}
+            continue
+        if name == "post_send_reference":
+            rows[name] = timed_module("run-" + name, lambda rank:
+                [str(fixture), "return", str(rank), "32", "32", "1", "8"], env)
+        elif diag_fixture:
+            logs, row = run_group("run-" + name, lambda rank:
+                [str(diag_fixture), "return", str(rank), "32", "32", "1", "8"], range(8), env, 30, barriers=True)
+            rows[name] = row
+            diagnostic = [list(map(int, m[1].split())) for log in (logs or []) if (m := re.search(r"^HT_DIAG (.*)$", log, re.M))]
+            row["runtime_codes"] = [values[:2] for values in diagnostic]
+            row["rank0_sample"] = [diagnostic[0][i:i + 6] for i in range(2, len(diagnostic[0]), 8)] if diagnostic else []
+
 
 
 try:

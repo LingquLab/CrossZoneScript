@@ -129,7 +129,7 @@ print(json.dumps(dict(exit=p.returncode, idle=idle, n950=text.count('Ascend950DT
     if options.get("intra_local_variants"):
         buffer = io.BytesIO()
         with tarfile.open(fileobj=buffer, mode="w:gz") as archive:
-            for file in ("intra_local_variants.py", "remote.py", "matrix.py"):
+            for file in ("intra_local_variants.py", "remote.py", "matrix.py", "multi_jetty_modules.cpp"):
                 archive.add(here / file, arcname=file)
         command = ('umask 077; d=$(mktemp -d /tmp/tilexr-intra-variants.XXXXXXXX) && '
                    'tar -xzf - -C "$d" && python3 "$d/intra_local_variants.py"')
