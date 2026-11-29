@@ -17,7 +17,7 @@ def main():
     python = BASE / ".venv/bin/python"
     with (BASE / "install-wheel.stdout").open("wb") as out, (BASE / "install-wheel.stderr").open("wb") as err:
         subprocess.run([str(python), "-m", "pip", "install", "--no-index", "--no-deps", "--force-reinstall", str(wheel)], cwd=BASE, stdout=out, stderr=err, timeout=120, check=True)
-    code = """import hashlib,json,pathlib,deep_ep
+    code = """import hashlib,json,pathlib,torch,torch_npu,deep_ep
 from deep_ep._native import require_native
 native=require_native('RDMA dispatch-only preflight')
 directory=pathlib.Path(deep_ep.__file__).parent
