@@ -1,0 +1,132 @@
+"""Build a marked test driver and isolate the EP64 intra-host failure."""
+from collections import Counter
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+
+HERE = Path(__file__).resolve().parent
+os.environ["TILEXR_VALIDATION_RUN_LABEL"] = "ht-intra-57848da6"
+import remote
+from matrix import run_group, SHELL
+
+ROOT = remote.root
+REPO = HERE / "source"
+BUILD = ROOT / "build"
+RESULT = {"revision": (HERE / "revision.txt").read_text().strip(), "log_dir": str(ROOT)}
+
+
+def retained_hccl():
+    log = ROOT.parent / "ht-4d37ae67-ep8-hccl-1795860540/hccl-aiv-only/launch.log"
+    lines = log.read_text(errors="replace").splitlines()
+    success = [int(m[1]) for line in lines
+               if (m := re.search(r"(?:^|<stdout>:)\s*(\d+)\s*\|.*\|\s*success\s*$", line, re.I))]
+    # Match the exact component and source line in green-local evidence; the
+    # source file used by the official test is available on the host.
+    locations = Counter()
+    proc_ids = set()
+    for i, line in enumerate(lines):
+        if "Exec failed, ret(-1)." not in line:
+            continue
+        for nearby in lines[i:i + 2]:
+            match = re.search(r"\[([A-Za-z_][A-Za-z0-9_.-]+),(149|385)\]", nearby)
+            if match:
+                locations[tuple(match.groups())] += 1
+        pid = re.search(r"\[PID\s+(\d+)\]", line, re.I)
+        if pid:
+            proc_ids.add(pid[1])
+    known_files = {}
+    sdk = Path(remote.TOOLKIT)
+    for name, line in locations:
+        hits = list((sdk / "tools/hccl_test").rglob(name))
+        if hits:
+            text = hits[0].read_text(errors="replace").splitlines()
+            if len(text) >= int(line):
+                excerpt = " ".join(text[max(0, int(line) - 4):int(line) + 4])
+                tags = [tag for tag in ("gettid", "readlink", "dmesg", "npu-smi", "exec", "popen",
+                                         "gethostname", "setenv", "fork", "save", "GetHccl",
+                                         "all_reduce", "HcclAllReduce", "hal", "Device")
+                        if re.search(re.escape(tag), excerpt, re.I)]
+                known_files[line] = tags
+    # Raw log lines, process IDs and host paths remain green-local.
+    RESULT["hccl"] = dict(success_sizes=success, locations=[list(loc) + [n]
+        for loc, n in locations.items()], source_tags=known_files)
+    if success != [8192, 16384, 32768, 65536]:
+        raise ValueError("retained HCCL numerical check failed")
+
+
+def instrument():
+    fixture = REPO / "tests/moonep_combine_ht/integration.cpp"
+    source = fixture.read_text()
+    def mark(target, name, before=False):
+        nonlocal source
+        start = source.index("void RunDevice(")
+        pos = source.index(target, start)
+        at = pos if before else source.index("\n", pos) + 1
+        source = source[:at] + 'std::cerr << "HT_STAGE ' + name + '" << std::endl;\n' + source[at:]
+    mark('Check(aclInit(nullptr), "aclInit");', "acl_init")
+    mark('Check(aclrtCreateStream(&stream), "stream");', "stream")
+    mark('Check(TileXRCommInitRankWithSharedQpDomain(domain, commWorld, commRank, &comm)', "communicator")
+    mark('Check(TileXRUDMARegister(comm, static_cast<GM_ADDR>(workspace.data)', "registered")
+    mark('Check(TileXRMoonEpCombineHTPrepare(&c, workspace.data', "prepared")
+    mark('            launch();', "kernel_submitted")
+    mark('Check(aclrtSynchronizeStream(stream), "complete");', "stream_complete")
+    source = source.replace("        Fixture fixture(c, experts, routeFile);",
+                            '        std::cerr << "HT_STAGE fixture_begin" << std::endl;\n'
+                            '        Fixture fixture(c, experts, routeFile);\n'
+                            '        std::cerr << "HT_STAGE fixture_ready" << std::endl;')
+    fixture.write_text(source)
+
+
+def run():
+    retained_hccl()
+    instrument()
+    driver = ROOT / "driver-link"
+    (driver / "lib64").mkdir(parents=True)
+    (driver / "lib64/driver").symlink_to("/usr/local/Ascend/driver/lib64/driver", target_is_directory=True)
+    steps = (
+        ("configure", ["cmake", "-S", str(REPO), "-B", str(BUILD), "-DCMAKE_BUILD_TYPE=Release",
+                       "-DBUILD_TESTING=ON", "-DTILEXR_BUILD_COMBINE_HT=ON", "-DTILEXR_BUILD_UNITEST=OFF",
+                       "-DTILEXR_COMBINE_HT_SIM_SEND=OFF", "-DTILEXR_COMBINE_HT_SST_FP32=OFF",
+                       "-DASCEND_DRIVER_PATH=" + str(driver)], 65),
+        ("build", ["cmake", "--build", str(BUILD), "--target", "tilexr_combine_ht_test", "-j6"], 420),
+    )
+    for name, args, timeout in steps:
+        if not remote.command(name, SHELL + args, timeout):
+            RESULT.update(stage=name, failure=remote.result.get("failure_kind"),
+                          first_errors=remote.result.get("first_errors", []))
+            return
+    RESULT["build"] = "pass"
+    occupancy = remote.device_status()
+    RESULT["devices"] = occupancy
+    if occupancy["idle_devices"] != list(range(8)):
+        return
+    rootinfo = remote.write_eid_rootinfo()
+    env = dict(os.environ, TILEXR_UDMA_ROOTINFO_PATH=str(rootinfo),
+               TILEXR_UDMA_SHARED_QP_SIX_PORT_COUNT="16")
+    executable = str(BUILD / "src/moonep/combine_ht/tilexr_combine_ht_test")
+    rows = RESULT["gather"] = {}
+    for world, mode, total in [(8, "fused", 32), (64, "reduce", 32), (64, "send", 32),
+                                (64, "fused", 32), (64, "fused", 39)]:
+        name = f"w{world}-{mode}-q{total}"
+        ranks = [0] if mode == "reduce" else list(range(8))
+        def args(rank):
+            return [executable, "--mode", mode, "--world", str(world), "--rank", str(rank),
+                    "--device", str(rank), "--local-comm", "1", "--tokens", "32", "--hidden", "128",
+                    "--topk", "4", "--chunk", "32", "--splits", "4", "--reduce-begin", "8",
+                    "--intra-cores", "8", "--reducers", "16", "--iterations", "1", "--domain", "0"]
+        logs, row = run_group(name, args, ranks, dict(env, TILEXR_UDMA_SHARED_QP_COUNT=str(total)), 35)
+        rows[name] = row
+        if logs:
+            stages = [(re.findall(r"^HT_STAGE (\w+)", log, re.M) or ["none"])[-1] for log in logs]
+            row["last_stages"] = dict(Counter(stages))
+            row["checked_ranks"] = sum("correctness=pass" in log for log in logs)
+
+
+try:
+    run()
+except (OSError, ValueError, subprocess.SubprocessError) as error:
+    RESULT["error_type"] = type(error).__name__
+(ROOT / "result.json").write_text(json.dumps(RESULT, indent=2) + "\n")
+print("TILEXR_RESULT " + json.dumps(RESULT, ensure_ascii=True, separators=(",", ":")))

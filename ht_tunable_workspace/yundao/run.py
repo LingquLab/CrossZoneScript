@@ -80,7 +80,7 @@ def available_alternative(temp):
 
 
 with tempfile.TemporaryDirectory(prefix="tilexr-public-fp8-") as temp:
-    if options.get("alternate_diagnostics") or options.get("intra_evidence"):
+    if options.get("alternate_diagnostics") or options.get("intra_evidence") or options.get("intra_repro"):
         for profile in profiles():
             if profile[0] == "30527":
                 continue
@@ -107,7 +107,22 @@ with tempfile.TemporaryDirectory(prefix="tilexr-public-fp8-") as temp:
         entry = "profile_read.py"
     if options.get("matrix_status"):
         entry = "matrix_status.py"
-    if options.get("intra_evidence"):
+    if options.get("intra_repro"):
+        from source_bundle import prepare
+        files = ("intra_repro.py", "matrix.py")
+        packed, status = prepare(here / "remote.py", Path(temp),
+                                 revision="57848da6ff1f2e6e1b7034ce9ba8fd0d7020abe1",
+                                 branch="codex/combine-ht-multi-jetty",
+                                 support=[here / file for file in files])
+        if packed is None:
+            print(json.dumps(status, ensure_ascii=True, separators=(",", ":")))
+            raise SystemExit(0)
+        command = ('umask 077; d=$(mktemp -d /tmp/tilexr-intra-repro.XXXXXXXX) && '
+                   'tar -xzf - -C "$d" && python3 "$d/intra_repro.py"')
+        keepalive = ["-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3"]
+        proc = subprocess.run(args[:1] + keepalive + args[1:-2] + [command],
+                              input=packed, capture_output=True, timeout=765)
+    elif options.get("intra_evidence"):
         proc = subprocess.run(args, input=(here / "intra_evidence.py").read_bytes(),
                               capture_output=True, timeout=80)
     elif options.get("alternate_diagnostics"):
