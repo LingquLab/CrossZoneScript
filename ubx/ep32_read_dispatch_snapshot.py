@@ -5,12 +5,13 @@ import pathlib
 import subprocess
 
 from ep32_run_bounded_phase import REVISION, claim_owner
-from ssh_login import ssh_options
+from ssh_login import is_selected_green, ssh_options
 
 
 REMOTE = r'''
 import collections,json,pathlib,sys
 root=pathlib.Path(sys.argv[1]); rows=[]; hist=collections.Counter(); first=None; worker=''
+part=sys.argv[2]; packet=int(sys.argv[3]); wire=None
 for directory in sorted(root.glob('results/dispatch-deepep-rdma-bs32-02-host*/rank*')):
  path=directory/'failure-flags.json'
  if path.exists():
@@ -21,13 +22,41 @@ for directory in sorted(root.glob('results/dispatch-deepep-rdma-bs32-02-host*/ra
     first={'rank':directory.name,'aiv':q.get('aiv'),'copy':q.get('state_copy_error'),
      'error':q.get('error'),'syndrome':q.get('syndrome'),'producer':q.get('producer'),
      'completed':q.get('completed'),'cq':q.get('cq_consumer')}
+   if wire is None and q.get('queue')=='sender' and q.get('error') and q.get('wire'):
+    wire=q['wire']
  log=directory/'worker.log'
  if not worker and log.exists():
   lines=log.read_text(errors='replace').splitlines()
   selected=[line for line in lines if 'completion:' in line or line.startswith('ERROR')]
   if selected:worker=selected[-1][-80:]
-print(json.dumps({'snapshots':len(rows),'hist':[[list(k),v] for k,v in hist.most_common(2)],
- 'first_bad':first,'worker':worker}))
+result={'snapshots':len(rows),'hist':[[list(k),v] for k,v in hist.most_common(2)],
+ 'first_bad':first,'worker':worker}
+if part=='wire':
+ result={'wire_found':wire is not None}
+ if wire is not None:
+  result['copies']=[wire['cq_copy_error'],wire['sq_copy_error']]
+  if not any(result['copies']):
+   cq=wire['cq_words']; sq=wire['sq_words']
+   def be(value): return int.from_bytes(value.to_bytes(4,'little'),'big')
+   offset=packet*32
+   word=lambda index:be(sq[offset+index])
+   count=(word(0)&255)//2
+   result['cq']={'op':cq[1]>>27,'syndrome':cq[7]&255,'wr':cq[7]>>16,'qpn_ok':(cq[0]&0xfffff)==wire['qpn']}
+   result['sges']=count
+   if 1<=count<=4:
+    lengths=[]; flags=[]; bounds=[]; keys=[]
+    for index in range(count):
+     pos=12+index*4; address=(word(pos)<<32)|word(pos+1); size=word(pos+2); key=word(pos+3)
+     lengths.append(size); flags.append(key>>30)
+     bounds.append(wire['local_base']<=address and address+size<=wire['local_base']+wire['local_bytes'])
+     keys.append((key&0x3fffffff)==(wire['local_key']&0x3fffffff))
+    address=(word(8)<<32)|word(9)
+    result.update({'packet':packet,'owner':word(0)>>24,'msn':(word(0)>>12)&3,
+     'signaled':bool(word(4)&(1<<29)),'bytes':word(5),'length_ok':sum(lengths)==word(5),
+     'local_ok':all(bounds),'keys_ok':all(keys),'lkey_high':wire['local_key']>>30,'sge_flags':flags,
+     'remote_ok':wire['remote_base']<=address and address+word(5)<=wire['remote_base']+wire['remote_bytes'],
+     'rkey_ok':word(10)==wire['remote_key']})
+print(json.dumps(result))
 '''
 
 
@@ -35,18 +64,21 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser()
     parser.add_argument('--args-file', required=True)
     args = json.loads(pathlib.Path(parser.parse_args().args_file).read_text())
-    ownership = claim_owner('dispatch')
-    result = {'owns': ownership['owns']}
-    if ownership['owns']:
+    result = {'selected': is_selected_green()}
+    if result['selected']:
+        ownership = claim_owner('snapshot')
+        assert ownership['owns'], 'Selected computer does not own this candidate'
         index = args.get('host', 0)
         host = ['90.90.93.86', '90.90.93.83'][index]
         completed = subprocess.run(
             ['ssh', *ssh_options(), 'root@' + host, 'python3', '-',
-             '/root/deepep-rdma-' + REVISION[:12]],
+             '/root/deepep-rdma-' + REVISION[:12], args.get('part', 'queues'), str(args.get('packet', 0))],
             input=REMOTE.encode(), capture_output=True, timeout=40)
         assert completed.returncode == 0, 'Saved snapshot read failed; no launch attempted'
         result.update(json.loads(completed.stdout))
-        pathlib.Path('ep32-fixed-snapshot-host' + str(index) + '.json').write_text(json.dumps(result))
+        saved = ('ep32-' + REVISION[:12] + '-snapshot-host' + str(index) + '-' +
+                 args.get('part', 'queues') + '-' + str(args.get('packet', 0)) + '.json')
+        pathlib.Path(saved).write_text(json.dumps(result))
     output = json.dumps(result, separators=(',', ':'), ensure_ascii=True)
     assert len(output.encode()) <= 400
     print(output)
