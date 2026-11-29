@@ -16,8 +16,9 @@ REVISION = '13eee615ad759cc3174e44ebb61c64e0fd681294'
 PHASES = {
     'build': 'ep32_build_rdma_api.py',
     'api': 'ep32_test_rdma_api_ready.py',
+    'api_retry': 'ep32_test_rdma_api_after_cleanup.py',
     'dispatch': 'ep32_test_dispatch_api.py',
-    'snapshot': 'ep32_test_dispatch_once.py',
+    'snapshot': 'ep32_test_dispatch_ready.py',
     'snapshot_retry': 'ep32_test_dispatch_once.py',
 }
 
@@ -76,7 +77,7 @@ if __name__ == '__main__':
                 owner = ownership['owner']
                 assert ownership['owns'], 'Another green computer owns validation; no phase started'
                 if phase != 'build':
-                    previous = 'api' if phase == 'dispatch' else 'build'
+                    previous = ('api_retry' if receipt_path('api_retry').exists() else 'api') if phase == 'dispatch' else 'build'
                     prior = json.loads(receipt_path(previous).read_text())
                     assert prior['revision'] == REVISION and prior['passed'], 'Prerequisite phase has not passed'
                 runpy.run_path(str(pathlib.Path(__file__).with_name(PHASES[phase])), run_name='__main__')
