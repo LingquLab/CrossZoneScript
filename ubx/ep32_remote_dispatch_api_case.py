@@ -28,10 +28,9 @@ def assert_idle():
 
 cache=(root/'build/CMakeCache.txt').read_text()
 assert 'UBX_USE_DEEPEP_RDMA:BOOL=ON' in cache, 'Wrong device RDMA backend'
-assert 'UBX_ASCEND_ADDR_TRANSFORM:BOOL=OFF' in cache, 'Wrong compiler comparison mode'
 commands=(build/'CMakeFiles/ubx_dispatch_kernel.dir/build.make').read_text()
 assert '-DUBX_DEEPEP_RDMA=1' in commands, 'DeepEP RDMA kernel was not selected'
-assert '-cce-aicore-addr-transform' not in commands, 'Address-transform pass was not disabled'
+assert '-cce-aicore-addr-transform' in commands, 'Original compiler configuration was not restored'
 assert_idle()
 # Reserve no ports persistently; fail before launching if this range is occupied.
 for port in range(cfg['port'], cfg['port'] + 520):

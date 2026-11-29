@@ -12,7 +12,7 @@ import traceback
 from ssh_login import is_selected_green, ssh_options
 
 
-REVISION = 'dcc780d406c0a24cda3f9cd50e0972c04cf3d8e7'
+REVISION = 'eec8f3339a85aba2f4004ac31aafc0bdc7144321'
 PHASES = {
     'build': 'ep32_build_rdma_api.py',
     'api': 'ep32_test_rdma_api.py',
@@ -59,6 +59,9 @@ if __name__ == '__main__':
     args = json.loads(pathlib.Path(parser.parse_args().args_file).read_text())
     phase = args['phase']
     assert phase in PHASES
+    if not is_selected_green():
+        print(json.dumps({'selected': False, 'phase': phase}, separators=(',', ':')))
+        raise SystemExit(0)
     receipt = receipt_path(phase)
     log = receipt.with_suffix('.log')
     # An exclusive log claim prevents replay within this green session state.
