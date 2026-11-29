@@ -17,7 +17,7 @@ def run(host):
     command = '. /usr/local/Ascend/ascend-toolkit/latest/set_env.sh\npython3 ' + root + '/mr_probe.py\n'
     p = subprocess.run(['ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10',
                         'root@' + host, 'bash -s'], input=command.encode(),
-                       capture_output=True, timeout=100)
+                       capture_output=True, timeout=260)
     pathlib.Path('mr-probe-' + host + '.log').write_bytes(p.stdout + p.stderr)
     assert p.returncode == 0, 'Probe failed; inspect saved evidence for ' + host
     return {'host': host, 'evidence': json.loads(p.stdout.decode().splitlines()[-1])}
