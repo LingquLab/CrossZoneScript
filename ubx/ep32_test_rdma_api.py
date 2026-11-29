@@ -4,19 +4,25 @@ import json
 import pathlib
 import subprocess
 
-REVISION = '1471197bb8edcf61b97591f4bd7591d54b64fef1'
+REVISION = '2256ea4f6bdc29adc092c8b929383c0562b84a66'
 ROOT = '/root/deepep-rdma-' + REVISION[:12]
 SDK = '/root/deepep-shmem-b41a8fa560b0/source/install/shmem'
-LABEL = 'rdma-single-sgl-02'
-PORT = 23640
+LABEL = 'rdma-single-sgl-03'
+PORT = 23660
 inventory = json.loads(pathlib.Path(__file__).with_name('rdma_probe_env_list.json').read_text())
 assert inventory['version'] == 1 and inventory['defaults']['devices'] == [0]
 HOSTS = [entry['host'] for entry in inventory['environments']]
+GID_INDICES = [entry['gid_index'] for entry in inventory['environments']]
 
 PREFLIGHT = r'''
-import hashlib,json,pathlib,socket,subprocess,sys
+import hashlib,ipaddress,json,pathlib,socket,subprocess,sys
 root=pathlib.Path(sys.argv[1]); port=int(sys.argv[2]); label=sys.argv[3]
 assert not (root/(label+'.log')).exists(), 'Existing test evidence; do not replay'
+gid_index=int(sys.argv[4]); expected_ip=ipaddress.IPv4Address(sys.argv[5])
+gid_root=pathlib.Path('/sys/class/infiniband/hrn5_0/ports/1')
+gid=ipaddress.IPv6Address((gid_root/'gids'/str(gid_index)).read_text().strip())
+assert gid.ipv4_mapped==expected_ip, 'GID does not match the QP IPv4 address'
+assert (gid_root/'gid_attrs/types'/str(gid_index)).read_text().strip()=='RoCE v2'
 p=subprocess.run(['npu-smi','info','-t','proc-mem','-i','0'],capture_output=True,text=True,timeout=15)
 assert p.returncode==0 and 'No process in device.' in p.stdout, 'Device0 busy or indeterminate'
 with socket.socket() as probe:
@@ -25,16 +31,16 @@ build=root/'build/experiments/ubx_dispatch'
 artifacts={name:hashlib.sha256((build/name).read_bytes()).hexdigest() for name in ['deepep_rdma_probe.o','deepep_rdma_hardware']}
 p=subprocess.run(['ldd',str(build/'deepep_rdma_hardware')],capture_output=True,text=True,timeout=15)
 assert p.returncode==0 and 'not found' not in p.stdout, 'Unresolved probe dependency'
-print(json.dumps({'device':0,'idle':True,'artifacts':artifacts}))
+print(json.dumps({'device':0,'idle':True,'gid_index':gid_index,'rdma_ip':str(expected_ip),'artifacts':artifacts}))
 '''
 
 REMOTE = r'''
 import json,os,pathlib,subprocess,sys,time
-root=pathlib.Path(sys.argv[1]); rank=int(sys.argv[2]); endpoint=sys.argv[3]; label=sys.argv[4]
+root=pathlib.Path(sys.argv[1]); rank=int(sys.argv[2]); endpoint=sys.argv[3]; label=sys.argv[4]; gid_index=sys.argv[5]
 log=root/(label+'.log'); receipt=root/(label+'.json')
 assert not log.exists() and not receipt.exists(), 'Prior test evidence exists'
 build=root/'build/experiments/ubx_dispatch'
-command=[str(build/'deepep_rdma_hardware'),str(rank),'0',endpoint,str(build/'deepep_rdma_probe.o')]
+command=[str(build/'deepep_rdma_hardware'),str(rank),'0',gid_index,endpoint,str(build/'deepep_rdma_probe.o')]
 os.environ['SHMEM_LOG_PATH']=str(root/(label+'-sdk'))
 os.environ['SHMEM_LOG_LEVEL']='INFO'
 started=time.time()
@@ -67,7 +73,8 @@ def prepare(host):
     shell = '. /usr/local/Ascend/ascend-toolkit/latest/set_env.sh\n'
     shell += 'export LD_LIBRARY_PATH="' + SDK + '/lib:${LD_LIBRARY_PATH:-}"\n'
     shell += "python3 - \"$@\" <<'PY'\n" + PREFLIGHT + '\nPY\n'
-    p = ssh(host, shell, [ROOT, str(PORT), LABEL], 60)
+    entry = next(e for e in inventory['environments'] if e['host'] == host)
+    p = ssh(host, shell, [ROOT, str(PORT), LABEL, str(entry['gid_index']), entry['rdma_ip']], 60)
     pathlib.Path('rdma-api-preflight-' + host + '.log').write_bytes(p.stdout + p.stderr)
     assert p.returncode == 0, 'Preflight failed on ' + host
     return json.loads(p.stdout)
@@ -82,7 +89,7 @@ def run(index):
     shell = '. /usr/local/Ascend/ascend-toolkit/latest/set_env.sh\n'
     shell += 'export LD_LIBRARY_PATH="' + SDK + '/lib:${LD_LIBRARY_PATH:-}"\n'
     shell += "python3 - \"$@\" <<'PY'\n" + REMOTE + '\nPY\n'
-    p = ssh(HOSTS[index], shell, [ROOT, str(index), 'tcp://' + HOSTS[0] + ':' + str(PORT), LABEL], 285)
+    p = ssh(HOSTS[index], shell, [ROOT, str(index), 'tcp://' + HOSTS[0] + ':' + str(PORT), LABEL, str(GID_INDICES[index])], 285)
     pathlib.Path('rdma-api-test-' + str(index) + '-ssh.log').write_bytes(p.stdout + p.stderr)
     assert p.returncode == 0, 'Test helper failed on ' + HOSTS[index]
     return json.loads(p.stdout)
