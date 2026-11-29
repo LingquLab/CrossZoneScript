@@ -12,6 +12,8 @@ parser.add_argument('--args-file', required=True)
 args = json.loads(pathlib.Path(parser.parse_args().args_file).read_text())
 read_only = args.get('read', False)
 assert type(read_only) is bool
+attempt = args.get('attempt', 2)
+assert type(attempt) is int and 2 <= attempt <= 10
 if not is_selected_green():
     print('{"selected":false}')
     raise SystemExit(0)
@@ -24,15 +26,17 @@ host = inventory['environments'][0]['host']
 assert host == '90.90.93.86'
 remote = r'''
 import json,pathlib,subprocess,sys,time
-root=pathlib.Path(sys.argv[1]); read_only=sys.argv[2]=='read'
-receipt=root/'metadata-grid-available-02.json'
+root=pathlib.Path(sys.argv[1]); read_only=sys.argv[2]=='read'; attempt=int(sys.argv[3])
+label_prefix='metadata-available'+format(attempt,'02d')
+receipt=root/('metadata-grid-available-'+format(attempt,'02d')+'.json')
 if read_only:
  print(receipt.read_text())
  raise SystemExit(0)
 assert not receipt.exists(), 'Grid sequence already recorded; do not replay'
-previous=json.loads((root/'metadata-device1-grid.json').read_text())
-assert previous['cases']==[] and previous.get('blocked_before_cores')==1, 'Prior grid sequence was launched; do not repeat'
-devices=list(map(int,sys.argv[3:])); assert devices==list(range(16))
+previous_path=root/('metadata-device1-grid.json' if attempt==2 else 'metadata-grid-available-'+format(attempt-1,'02d')+'.json')
+previous=json.loads(previous_path.read_text())
+assert previous['cases']==[] and (previous.get('blocked_before_cores')==1 or previous.get('blocked_reason')=='no_idle_device'), 'Prior grid sequence was launched; do not repeat'
+devices=list(map(int,sys.argv[4:])); assert devices==list(range(16))
 def idle(device):
  try:
   p=subprocess.run(['npu-smi','info','-t','proc-mem','-i',str(device)],capture_output=True,text=True,timeout=15)
@@ -44,7 +48,7 @@ result={'device':device,'passed':False,'cases':[]}
 if device is None:result['blocked_reason']='no_idle_device'
 for mode,cores in ((3,1),(3,56),(4,1),(4,56)):
  if device is None:break
- label='metadata-available02-device'+str(device)+'-mode'+str(mode)+'-cores'+str(cores)
+ label=label_prefix+'-device'+str(device)+'-mode'+str(mode)+'-cores'+str(cores)
  log=root/(label+'.log')
  assert not log.exists(), 'Prior grid case exists; do not replay'
  if not idle(device):result['blocked_before_cores']=cores;break
@@ -76,8 +80,8 @@ root = '/root/deepep-rdma-' + REVISION[:12]
 shell = '. /usr/local/Ascend/ascend-toolkit/latest/set_env.sh\n'
 shell += "python3 - \"$@\" <<'PY'\n" + remote + '\nPY\n'
 completed = subprocess.run(['ssh', *ssh_options(), 'root@' + host, 'bash', '-s', '--', root,
-                            'read' if read_only else 'run', *map(str, inventory['defaults']['devices'])], input=shell.encode(), capture_output=True, timeout=400)
-pathlib.Path('ep32-' + REVISION[:12] + '-grid-available02' + ('-read' if read_only else '') + '.log').write_bytes(completed.stdout + completed.stderr)
+                            'read' if read_only else 'run', str(attempt), *map(str, inventory['defaults']['devices'])], input=shell.encode(), capture_output=True, timeout=400)
+pathlib.Path('ep32-' + REVISION[:12] + '-grid-available' + str(attempt) + ('-read' if read_only else '') + '.log').write_bytes(completed.stdout + completed.stderr)
 assert completed.returncode == 0, 'Inspect saved grid evidence; no automatic replay'
 result = json.loads(completed.stdout)
 output = json.dumps(result, separators=(',', ':'))
