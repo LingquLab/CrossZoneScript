@@ -12,7 +12,7 @@ import traceback
 from ssh_login import is_selected_green, ssh_options
 
 
-REVISION = 'eec8f3339a85aba2f4004ac31aafc0bdc7144321'
+REVISION = '3ca6e034ae01ce105504f89d97f4ed7d7d9371b6'
 PHASES = {
     'build': 'ep32_build_rdma_api.py',
     'api': 'ep32_test_rdma_api.py',
