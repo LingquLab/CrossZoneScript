@@ -22,6 +22,8 @@ PORT = 32500
 DEFAULT_HOSTS = HOSTS
 GID_INDEXES = {}
 VERIFY_TRACE_IDENTITY = True
+ROUTE_MODE = "replicate4"
+ROUTE_BLOCKS_PER_ROUND = 2
 HERE = Path(__file__).resolve().parent
 TOOLKIT = "/usr/local/Ascend/cann-9.2.T101/set_env.sh"
 
@@ -85,7 +87,7 @@ def verify_runtime_receipt(host):
 def controller(index, action):
     command = shlex.join([
         "python3", "-", action, str(index), str(PORT), benchmark.OUTPUT.name,
-        str(benchmark.RUNTIME_INSTALL), build.RUNTIME, str(ROOT), REVISION, "replicate4", "require-ok",
+        str(benchmark.RUNTIME_INSTALL), build.RUNTIME, str(ROOT), REVISION, ROUTE_MODE, "require-ok",
         "verify-trace-identity" if VERIFY_TRACE_IDENTITY else "skip-trace-identity",
     ])
     if action == "run":
@@ -98,6 +100,11 @@ def controller(index, action):
                               f'export LD_LIBRARY_PATH={shlex.quote(lib)}:"${{LD_LIBRARY_PATH:-}}" && exec {command}'])
     rounds = (HERE / "round_count.py").read_text().split('if __name__ == "__main__":', 1)[0]
     remote = (HERE / "run_remote.py").read_text().replace('"90.90.93.188"', f'"{HOSTS[0]}"')
+    if ROUTE_BLOCKS_PER_ROUND != 2:
+        remote = remote.replace("target_lane=group, producer=120,",
+                                f"target_lane=group, producer={60 * ROUTE_BLOCKS_PER_ROUND},")
+        remote = remote.replace("completed=120, cq_consumer=60,",
+                                f"completed={60 * ROUTE_BLOCKS_PER_ROUND}, cq_consumer=60,")
     payload = (rounds + "\n" + remote).encode()
     timeouts = {"run": 740, "preflight": 215, "preflight-cleanup": 420}
     return json.loads(benchmark.ssh(HOSTS[index], command, payload=payload,
@@ -110,7 +117,7 @@ import sys
 
 base = int(sys.argv[1])
 try:
-    for port in range(base, base + 514):
+    for port in range(base, base + int(sys.argv[2])):
         with socket.socket() as probe:
             probe.bind(("0.0.0.0", port))
 except OSError:
@@ -121,9 +128,10 @@ else:
 
 
 def select_port(pool, ports):
+    port_count = 1282 if ROUTE_MODE == "replicate16" else 514
     for port in ports:
-        assert 1024 <= port <= 65535 - 513
-        command = shlex.join(["python3", "-", str(port)])
+        assert 1024 <= port <= 65536 - port_count
+        command = shlex.join(["python3", "-", str(port), str(port_count)])
         free = list(pool.map(lambda host: json.loads(
             benchmark.ssh(host, command, payload=PORT_CHECK.encode())), HOSTS))
         if all(free):
@@ -180,7 +188,7 @@ def collect(pool, destination, output_layout=None, bs=32):
         route_hash, = route_hashes
         us, rank, core = final_peak
         summary.update(payload_distribution="rank_group_8", profile_mode="full",
-                       route_distribution="replicate4", route_qps_verified=128,
+                       route_distribution=ROUTE_MODE, route_qps_verified=32 * benchmark.ROUTE_QPS_PER_RANK[ROUTE_MODE],
                        coordinator_port=PORT, hosts=list(HOSTS), runtime_revision=build.RUNTIME,
                        rdma_gid_indexes=GID_INDEXES, route_sha256=route_hash, core_total_samples=32*50*56, local_results=str(result),
                        trace_count=32+int(summary["slowest"]["round"] != 59),
@@ -196,8 +204,11 @@ def collect(pool, destination, output_layout=None, bs=32):
 
 
 def main(args):
-    global HOSTS, LABEL, PORT, GID_INDEXES, REVISION, ROOT, VERIFY_TRACE_IDENTITY
+    global HOSTS, LABEL, PORT, GID_INDEXES, REVISION, ROOT, VERIFY_TRACE_IDENTITY, ROUTE_MODE, ROUTE_BLOCKS_PER_ROUND
     VERIFY_TRACE_IDENTITY = args.get("verify_trace_identity", True)
+    ROUTE_MODE = args.get("route_mode", "replicate4")
+    ROUTE_BLOCKS_PER_ROUND = int(args.get("route_blocks_per_round", 2))
+    assert ROUTE_MODE in ("replicate4", "replicate16") and ROUTE_BLOCKS_PER_ROUND in (1, 2)
     bs = int(args.get("bs", 32))
     assert bs in (32, 64, 128)
     HOSTS = tuple(args.get("hosts", DEFAULT_HOSTS))
@@ -227,7 +238,7 @@ def main(args):
             PORT = select_port(pool, args.get("ports", [PORT]))
             preflight = wait_idle(pool, int(args.get("idle_wait", 240)), args.get("cleanup", False))
             results = list(pool.map(lambda index: controller(index, "run"), range(2)))
-            assert all(result["passed"] and result["route_qps_verified"] == 64 for result in results)
+            assert all(result["passed"] and result["route_qps_verified"] == 16 * benchmark.ROUTE_QPS_PER_RANK[ROUTE_MODE] for result in results)
         summary = collect(pool, Path(args["destination"]), args.get("output_layout"), bs)
         if args.get("mode") != "collect" and args.get("cleanup", False):
             summary["cleanup"] = [
