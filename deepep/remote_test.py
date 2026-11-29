@@ -13,8 +13,8 @@ from remote_prepare import BASE, REPO, SHA, head
 
 GROUP_BACKEND = os.environ.get("DEEPEP_TEST_GROUP_BACKEND", "tcpstore")
 ATTEMPT = os.environ.get("DEEPEP_TEST_ATTEMPT", "001")
-assert (GROUP_BACKEND, ATTEMPT) in (("tcpstore", "001"), ("gloo", "002"))
-PREFIX = "dispatch-test" if GROUP_BACKEND == "tcpstore" else "dispatch-gloo-test"
+assert (GROUP_BACKEND, ATTEMPT) in (("tcpstore", "001"), ("gloo", "002"), ("hccl", "003"))
+PREFIX = {"tcpstore": "dispatch-test", "gloo": "dispatch-gloo-test", "hccl": "dispatch-hccl-test"}[GROUP_BACKEND]
 RUN = BASE / ("results/ep32-dispatch-" + ATTEMPT + "/bf16-b16")
 MASTER_PORT = 39271
 SHMEM_PORT = 39272
