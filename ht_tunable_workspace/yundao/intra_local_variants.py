@@ -20,29 +20,20 @@ RESULT = {"log_dir": str(ROOT), "source_revision": "1a619bd8c4e7df7d267b555a06de
 
 
 def variants(original):
-    wider = original.replace("LAUNCH_BOUND(kReturnBatchRows)", "LAUNCH_BOUND(128)", 1)
-    wider = wider.replace("Simt::Dim3 {kReturnBatchRows, 1, 1}", "Simt::Dim3 {128, 1, 1}", 1)
-    assert wider != original and "LAUNCH_BOUND(128)" in wider and "Simt::Dim3 {128, 1, 1}" in wider
-
-    scalar = original.replace("#ifdef TILEXR_EP_HT_USE_SST_SEND\n    __aicore__ void FillWqeFromHeader",
-                              "    __aicore__ void FillWqeFromHeader", 1)
-    scalar = scalar.replace("    __aicore__ void PublishWqeSegment",
-                            "#ifdef TILEXR_EP_HT_USE_SST_SEND\n    __aicore__ void PublishWqeSegment", 1)
-    start = scalar.index("        auto header = headers_.Get<uint64_t>()[localPeer_ * kReturnWqeWords];")
-    end = scalar.index("        constexpr uint32_t depth", start)
-    scalar = scalar[:start] + '''        auto *wqes = reinterpret_cast<__ubuf__ uint64_t *>(scratch.GetPhyAddr());
-        auto records = records_.Get<uint64_t>();
-        for (uint32_t row = 0; row < rows; ++row) {
-            const uint32_t descriptor = row * kReturnDescriptorWords;
-            const uint64_t src = Signal ? localBase : localBase + records.GetValue(descriptor);
-            const uint64_t dst = Signal ? remoteBase : remoteBase + records.GetValue(descriptor + 1);
-            const uint32_t flag = Signal ? TileXR::TILEXR_UDMA_SQE_FLAG_ORDERED_COMPLETION :
-                (row + 1 == rows ? TileXR::TILEXR_UDMA_SQE_FLAG_COMPLETION : 0);
-            FillWqeFromHeader(wqes + row * kReturnWqeWords, localPeer_, head + row, flag, src, dst, bytes);
+    start = original.index("        constexpr uint32_t depth", original.index("    __aicore__ void PostBatch"))
+    end = original.index("        head += rows;", start)
+    common = original[:start] + "        TileXR::UDMAPublishWqe(scratch, sq, head, rows);\n" + original[end:]
+    scratch = "        pipe.InitBuffer(wqe_, kReturnBatchRows * kReturnWqeBytes);\n"
+    early = original.replace(scratch, "", 1).replace(
+        "        pipe.InitBuffer(metadata_, kSlotBytes);\n", scratch +
+        "        pipe.InitBuffer(metadata_, kSlotBytes);\n", 1)
+    # Split MTE3 publication without changing WQE construction or ringing more
+    # doorbells. Both segments keep the same batch-tail CQE contract.
+    split = original[:start] + """        for (uint32_t row = 0; row < rows; ++row) {
+            TileXR::UDMAPublishWqe(scratch[row * kReturnWqeBytes], sq, head + row, 1U);
         }
-        Sync<HardEvent::S_MTE3>();
-''' + scalar[end:]
-    return [("simt128", wider), ("scalar", scalar)]
+""" + original[end:]
+    return [("common_publish", common), ("early_scratch", early), ("one_bb", split)]
 
 
 def build_variants(source):
