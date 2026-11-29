@@ -5,7 +5,7 @@ import pathlib
 import subprocess
 import tempfile
 
-REVISION = 'da219ae4524c133cddf18fa8ff70011ed037fc6e'
+REVISION = 'f5e1d0d609d98680a100fb6f1e24ba718905de41'
 HOSTS = ['90.90.93.86', '90.90.93.83']
 REMOTE_ROOT = '/root/deepep-rdma-' + REVISION[:12]
 root = pathlib.Path(tempfile.mkdtemp(prefix='ep32-candidate-', dir='.')).resolve()
@@ -48,7 +48,7 @@ p = pathlib.Path('/var/run/ascend-topologyd/virtualTopology.xml')
 out['virtual_topology_exists'] = p.exists()
 if p.exists():
     data = ET.fromstring(p.read_text())
-    out['devices'] = [{'type': n.tag, 'attributes': {k:v for k,v in n.attrib.items() if k.lower() in ('name', 'chipphyid', 'bdf', 'type')}} for n in data.iter() if n.tag.lower() in ('npu', 'nic', 'hca')][:64]
+    out['devices'] = [{'type': n.tag, 'attributes': {k:v for k,v in n.attrib.items() if k.lower() in ('name', 'chipphyid', 'bdf', 'type', 'devname', 'netdev', 'id')}} for n in data.iter() if n.tag.lower() in ('npu', 'nic', 'hca')][:64]
 print(json.dumps(out))
 """
 
