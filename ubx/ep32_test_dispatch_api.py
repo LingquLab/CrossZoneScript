@@ -6,7 +6,7 @@ import pathlib
 import subprocess
 from ssh_login import ssh_options
 
-REVISION = '188f69e3603146584b6cae4045106a9b148081c7'
+REVISION = '2ae055f02cf0841d37cded458b281338ddcade26'
 ROOT = '/root/deepep-rdma-' + REVISION[:12]
 HOSTS = ['90.90.93.86', '90.90.93.83']
 NICS = [
@@ -45,13 +45,18 @@ exec python3 "$task_root/run_case.py" "$task_root/case.json"
     return json.loads(p.stdout.decode('utf-8').strip().splitlines()[-1])
 
 
-suite = []
-for case_index, bs in enumerate((32, 64, 128)):
-    label, port = 'dispatch-deepep-rdma-bs' + str(bs) + '-02', 29300 + 600 * case_index
-    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
-        futures = [pool.submit(run, index, bs, label, port) for index in range(2)]
-        results = [future.result() for future in futures]
-    assert all(r['passed'] for r in results)
-    suite.append({'bs': bs, 'hosts': results})
-    pathlib.Path('ep32-deepep-rdma-validation-summary.json').write_text(json.dumps(suite), encoding='utf-8')
-print(json.dumps({'revision': REVISION, 'ep_size': 32, 'device_rdma_api': 'deep_ep::rdma', 'host_resources': 'native_verbs', 'passed': True, 'cases': suite}))
+def main():
+    suite = []
+    for case_index, bs in enumerate((32, 64, 128)):
+        label, port = 'dispatch-deepep-rdma-bs' + str(bs) + '-02', 29300 + 600 * case_index
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            futures = [pool.submit(run, index, bs, label, port) for index in range(2)]
+            results = [future.result() for future in futures]
+        assert all(r['passed'] for r in results)
+        suite.append({'bs': bs, 'hosts': results})
+        pathlib.Path('ep32-deepep-rdma-validation-summary.json').write_text(json.dumps(suite), encoding='utf-8')
+    print(json.dumps({'revision': REVISION, 'ep_size': 32, 'device_rdma_api': 'deep_ep::rdma', 'host_resources': 'native_verbs', 'passed': True, 'cases': suite}))
+
+
+if __name__ == '__main__':
+    main()

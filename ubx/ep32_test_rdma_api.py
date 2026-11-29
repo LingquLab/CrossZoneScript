@@ -5,7 +5,7 @@ import pathlib
 import subprocess
 from ssh_login import ssh_options
 
-REVISION = '188f69e3603146584b6cae4045106a9b148081c7'
+REVISION = '2ae055f02cf0841d37cded458b281338ddcade26'
 ROOT = '/root/deepep-rdma-' + REVISION[:12]
 SDK = '/root/deepep-shmem-b41a8fa560b0/source/install/shmem'
 LABEL = 'rdma-single-sgl-05'

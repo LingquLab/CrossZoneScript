@@ -12,11 +12,12 @@ import traceback
 from ssh_login import is_selected_green, ssh_options
 
 
-REVISION = '188f69e3603146584b6cae4045106a9b148081c7'
+REVISION = '2ae055f02cf0841d37cded458b281338ddcade26'
 PHASES = {
     'build': 'ep32_build_rdma_api.py',
     'api': 'ep32_test_rdma_api.py',
     'dispatch': 'ep32_test_dispatch_api.py',
+    'snapshot': 'ep32_test_dispatch_once.py',
 }
 
 
@@ -70,7 +71,7 @@ if __name__ == '__main__':
                 owner = ownership['owner']
                 assert ownership['owns'], 'Another green computer owns validation; no phase started'
                 if phase != 'build':
-                    previous = 'build' if phase == 'api' else 'api'
+                    previous = 'api' if phase == 'dispatch' else 'build'
                     prior = json.loads(receipt_path(previous).read_text())
                     assert prior['revision'] == REVISION and prior['passed'], 'Prerequisite phase has not passed'
                 runpy.run_path(str(pathlib.Path(__file__).with_name(PHASES[phase])), run_name='__main__')
