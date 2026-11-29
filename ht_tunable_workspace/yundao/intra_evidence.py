@@ -39,6 +39,7 @@ if paths:
     stamps = [p.stat().st_mtime for p in paths]
     first, last = min(stamps), max(stamps)
     pcs, diagnoses, registers, layouts = Counter(), Counter(), Counter(), Counter()
+    extended, member_pcs = Counter(), Counter()
     groups = ("debug/plog", "run/plog", "plog")
     needles = [
         r"MTE[123]?\s*(?:read|write|load|store)?[ _-]*(?:instruction|address|addr|engine|error|exception)",
@@ -55,6 +56,9 @@ if paths:
                 stream.seek(max(0, path.stat().st_size - 1024 * 1024))
                 lines = stream.read().decode(errors="replace").splitlines()
             for line in lines:
+                err = re.search(r"The extend info:\s*errcode:\s*\((0x[0-9a-f]+),\s*(0x[0-9a-f]+),\s*(0x[0-9a-f]+)\)", line, re.I)
+                if err:
+                    extended[err.groups()] += 1
                 if not re.search(r"\b(?:AIC|AIV|MTE[123]?|UB|PC|vector\s+core)\b", line, re.I):
                     continue
                 for needle in needles:
@@ -77,11 +81,16 @@ if paths:
                                 ("current pc", "pc current", "current", "pc err", "error pc", "err pc")
                                 if tag in values), None)
                 if base and current:
-                    delta = int(current, 16) - int(base, 16)
-                    if 0 <= delta < 2**20:
-                        pcs[hex(delta)] += 1
+                    pc_mask = (1 << 20) - 1
+                    delta = (int(current, 16) - int(base, 16)) & pc_mask
+                    pcs[hex(delta)] += 1
+                    signature = re.search(r"error code\s*=\s*(0x[0-9a-f]+|0)\b", line, re.I)
+                    bits = signature[1].lower() if signature else None
+                    member_pcs[(hex(delta), bits)] += 1
     result["pc_offsets"] = pcs.most_common(12)
     result["device_signatures"] = diagnoses.most_common(18)
     result["error_registers"] = registers.most_common(18)
     result["register_log_fields"] = layouts.most_common(8)
+    result["extended_errors"] = extended.most_common(8)
+    result["aiv_fault_pcs"] = member_pcs.most_common(12)
 print("TILEXR_RESULT " + json.dumps(result, ensure_ascii=True, separators=(",", ":")))
