@@ -21,8 +21,10 @@ print(json.dumps({'idle':p.returncode==0 and 'No process in device.' in p.stdout
 
 def idle(host):
     try:
-        p = subprocess.run(['ssh', *ssh_options(), 'root@' + host, 'python3', '-'],
-                           input=remote.encode(), capture_output=True, timeout=20)
+        shell = '. /usr/local/Ascend/ascend-toolkit/latest/set_env.sh\n'
+        shell += "python3 - <<'PY'\n" + remote + '\nPY\n'
+        p = subprocess.run(['ssh', *ssh_options(), 'root@' + host, 'bash', '-s'],
+                           input=shell.encode(), capture_output=True, timeout=20)
         return p.returncode == 0 and json.loads(p.stdout)['idle'] is True
     except (subprocess.TimeoutExpired, json.JSONDecodeError):
         return False
