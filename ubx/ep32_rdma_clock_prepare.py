@@ -14,8 +14,11 @@ if not is_selected_green():
     raise SystemExit(0)
 assert claim_owner('clock_perf')['owns']
 ROOT = '/root/deepep-rdma-' + REVISION[:12]
-KERNEL_SHA = '625048bddb6521ff1cf91bfb7c183ee00cf03b6c9c24988dfc6b331587f5778d'
-plan = pathlib.Path('ep32-rdma-clock-plan.json')
+builds = json.loads(pathlib.Path('ep32-build-summary-'+REVISION[:12]+'.json').read_text())
+assert len(builds) == 2 and all(row['revision'] == REVISION and row['build_exit'] == 0 for row in builds)
+assert builds[0]['artifacts'] == builds[1]['artifacts']
+KERNEL_SHA = builds[0]['artifacts']['ubx_dispatch_ep32.o']
+plan = pathlib.Path('ep32-rdma-clock-plan-'+REVISION[:12]+'.json')
 assert not plan.exists(), 'Clock plan exists; do not prepare twice'
 inventory = json.loads(pathlib.Path(__file__).with_name('ep32_dispatch_env_list.json').read_text())
 assert inventory['version'] == 1 and inventory['defaults']['devices'] == list(range(16))
@@ -24,6 +27,7 @@ assert hosts == ['90.90.93.86','90.90.93.83']
 remote = r'''
 import hashlib,json,pathlib,re,subprocess,sys
 root=pathlib.Path(sys.argv[1]); build=root/'build/experiments/ubx_dispatch'
+assert (root/'source-revision').read_text().strip()==sys.argv[3]
 clock=pathlib.Path('/root/ep32-clock-3c7195b5fc8b')
 assert (clock/'runtime/.ubx-clock-revision').read_text().strip()=='3c7195b5fc8bc1584fcb05f891bc32d07e359dff'
 assert all((clock/'tools'/name).is_file() for name in ('ubx_clock_calibrate','ubx_clock_wait.o'))
@@ -46,7 +50,7 @@ print(json.dumps(result))
 def query(host):
     shell = '. /usr/local/Ascend/ascend-toolkit/latest/set_env.sh\n'
     shell += "python3 - \"$@\" <<'PY'\n" + remote + '\nPY\n'
-    p = subprocess.run(['ssh', *ssh_options(), 'root@'+host, 'bash', '-s', '--', ROOT, KERNEL_SHA],
+    p = subprocess.run(['ssh', *ssh_options(), 'root@'+host, 'bash', '-s', '--', ROOT, KERNEL_SHA, REVISION],
                        input=shell.encode(), capture_output=True, timeout=280)
     pathlib.Path('ep32-rdma-clock-preflight-'+host+'.log').write_bytes(p.stdout+p.stderr)
     assert p.returncode == 0, 'Read saved clock preflight logs; no calibration launched'
@@ -56,15 +60,16 @@ def query(host):
 with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
     checked = list(pool.map(query, hosts))
 assert checked[0]['artifacts'] == checked[1]['artifacts']
+assert checked[0]['artifacts'] == builds[0]['artifacts']
 assert not any(row['unknown'] for row in checked), 'Occupancy indeterminate; no test or cleanup'
 if any(row['busy'] for row in checked):
     # Existing explicit authorization covers clearing NPU workloads for our tests.
-    with tempfile.NamedTemporaryFile('w', suffix='.json', dir='.', prefix='ep32-clock-cleanup3-', delete=False) as request:
-        json.dump({'attempt':3}, request)
+    with tempfile.NamedTemporaryFile('w', suffix='.json', dir='.', prefix='ep32-opt-cleanup1-', delete=False) as request:
+        json.dump({'attempt':1}, request)
     p = subprocess.run([sys.executable, str(pathlib.Path(__file__).with_name('ep32_clear_npu_workloads.py')),
                         '--args-file', request.name], capture_output=True, timeout=290)
     pathlib.Path('ep32-rdma-clock-cleanup.log').write_bytes(p.stdout+p.stderr)
-    assert p.returncode == 0, 'Inspect saved cleanup3 evidence; do not repeat signals'
+    assert p.returncode == 0, 'Inspect saved candidate cleanup evidence; do not repeat signals'
     cleaned = json.loads(p.stdout)
     assert len(cleaned['cleanup']) == 2 and all(row['stable_idle'] for row in cleaned['cleanup'])
 ports_remote = r'''
@@ -91,10 +96,12 @@ def ports(host):
 with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
     available = list(pool.map(ports, hosts))
 common = sorted(available[0] & available[1])
-assert len(common) >= 3, 'Three common free port ranges required; no calibration launched'
+assert len(common) >= 7, 'Separate API, qualification and clock port ranges required; no test launched'
 result = {'revision':REVISION,'root':ROOT,'kernel_sha256':KERNEL_SHA,'artifacts':checked[0]['artifacts'],
           'clock_sdk':'3c7195b5fc8bc1584fcb05f891bc32d07e359dff',
-          'cases':{str(bs):{'port':port,'label':'rdma-clock-full-bs'+str(bs)+'-01'} for bs,port in zip((32,64,128),common[:3])}}
+          'api_port':common[6],
+          'qualification_ports':dict(zip(('32','64','128'),common[:3])),
+          'cases':{str(bs):{'port':port,'label':'rdma-clock-full-bs'+str(bs)+'-01'} for bs,port in zip((32,64,128),common[3:6])}}
 with plan.open('x') as output:
     json.dump(result,output)
 print(json.dumps({'revision':REVISION,'ready':True,'ep_size':32,'clock_sdk':result['clock_sdk'],'batches':[32,64,128]},separators=(',',':')))

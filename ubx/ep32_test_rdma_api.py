@@ -5,11 +5,11 @@ import pathlib
 import subprocess
 from ssh_login import ssh_options
 
-REVISION = 'b776d5d27f4fd394860e0aa2c8a238d2ae2b8fbe'
+REVISION = 'd15ea86ec692d53a0d856ec5786355f8d2513bf3'
 ROOT = '/root/deepep-rdma-' + REVISION[:12]
 SDK = '/root/deepep-shmem-b41a8fa560b0/source/install/shmem'
-LABEL = 'rdma-single-sgl-06'
-PORT = 22480
+LABEL = 'rdma-single-sgl-01'
+PORT = json.loads(pathlib.Path('ep32-rdma-clock-plan-'+REVISION[:12]+'.json').read_text())['api_port']
 inventory = json.loads(pathlib.Path(__file__).with_name('rdma_probe_env_list.json').read_text())
 assert inventory['version'] == 1 and inventory['defaults']['devices'] == [0]
 HOSTS = [entry['host'] for entry in inventory['environments']]

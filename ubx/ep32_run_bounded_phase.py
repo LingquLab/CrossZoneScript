@@ -15,6 +15,9 @@ from ssh_login import is_selected_green, ssh_options
 REVISION = 'd15ea86ec692d53a0d856ec5786355f8d2513bf3'
 PHASES = {
     'build': 'ep32_build_rdma_api.py',
+    'prepare': 'ep32_rdma_clock_prepare.py',
+    'prepare_api': 'ep32_opt_prepare_api.py',
+    'qualify': 'ep32_opt_qualify.py',
     'final_verify': 'ep32_verify_final.py',
     'final_cases': 'ep32_verify_final_cases.py',
     'final_resources': 'ep32_verify_final_resources.py',

@@ -11,6 +11,7 @@ import subprocess
 import traceback
 
 from ssh_login import is_selected_green, ssh_options
+from ep32_run_bounded_phase import REVISION
 
 parser = argparse.ArgumentParser()
 parser.add_argument('--args-file', required=True)
@@ -20,14 +21,19 @@ assert type(bs) is int and bs in (32,64,128) and type(read_only) is bool
 if not is_selected_green():
     print('{"selected":false}')
     raise SystemExit(0)
-plan = json.loads(pathlib.Path('ep32-rdma-clock-plan.json').read_text())
-REVISION, ROOT = plan['revision'], plan['root']
+plan = json.loads(pathlib.Path('ep32-rdma-clock-plan-'+REVISION[:12]+'.json').read_text())
+assert plan['revision'] == REVISION
+ROOT = plan['root']
+PREFIX = 'ep32-rdma-clock-'+REVISION[:12]+'-bs'
 HOSTS = ['90.90.93.86','90.90.93.83']
-receipt = pathlib.Path('ep32-rdma-clock-bs'+str(bs)+'-receipt.json')
+receipt = pathlib.Path(PREFIX+str(bs)+'-receipt.json')
 if read_only:
     data = json.loads(receipt.read_text())
     print(json.dumps(data,separators=(',',':')))
     raise SystemExit(0)
+qualified = json.loads(pathlib.Path('ep32-opt-qualification-'+REVISION[:12]+'.json').read_text())
+assert qualified['revision'] == REVISION and qualified['passed']
+assert [case['bs'] for case in qualified['cases']] == [32,64,128]
 log = receipt.with_suffix('.log')
 
 
@@ -37,7 +43,7 @@ def run(index):
            'revision':REVISION,'kernel_sha256':plan['kernel_sha256'],'index':index,'coordinator':HOSTS[0],
            'bs':bs,'label':plan['cases'][str(bs)]['label']+'-host'+str(index),
            'port':plan['cases'][str(bs)]['port'],'nics':['hrn5_'+str(device//2) for device in range(16)]}
-    config = pathlib.Path('ep32-rdma-clock-bs'+str(bs)+'-host'+str(index)+'.json')
+    config = pathlib.Path(PREFIX+str(bs)+'-host'+str(index)+'.json')
     config.write_text(json.dumps(cfg))
     entry = pathlib.Path(__file__).with_name('ep32_remote_rdma_clock_perf.py')
     for local,remote_name in ((entry,'run_rdma_clock_perf.py'),(config,'rdma_clock_case.json')):
@@ -53,7 +59,7 @@ exec python3 "$task_root/run_rdma_clock_perf.py" "$task_root/rdma_clock_case.jso
 '''
     p = subprocess.run(['ssh',*ssh_options(),'root@'+HOSTS[index],'bash','-s','--',ROOT,str([1,2][index])],
                        input=shell.encode(),capture_output=True,timeout=760)
-    pathlib.Path('ep32-rdma-clock-bs'+str(bs)+'-host'+str(index)+'-ssh.log').write_bytes(p.stdout+p.stderr)
+    pathlib.Path(PREFIX+str(bs)+'-host'+str(index)+'-ssh.log').write_bytes(p.stdout+p.stderr)
     assert p.returncode == 0, 'Read saved clock controller/calibration evidence on '+HOSTS[index]
     return json.loads(p.stdout.decode().splitlines()[-1])
 
@@ -91,7 +97,7 @@ with log.open('x',encoding='utf-8') as evidence:
                 'entry_lag':stats(lags),'trace_count':sum(len(h['traces']) for h in hosts),
                 'outputs':[h['output'] for h in hosts],'route_sha256':hosts[0]['route_sha256'],
                 'clock_sdk':plan['clock_sdk'],'kernel_sha256':plan['kernel_sha256']}
-        pathlib.Path('ep32-rdma-clock-bs'+str(bs)+'-full-summary.json').write_text(json.dumps(result))
+        pathlib.Path(PREFIX+str(bs)+'-full-summary.json').write_text(json.dumps(result))
         compact={'revision':REVISION[:12],'bs':bs,'passed':True,'clock_aligned':True,'rounds':30,
                  'span_us':result['aligned_global_span'],'entry_spread_mean_us':result['rank_entry_spread']['mean_us'],
                  'event_mean_us':result['max_rank_event_duration']['mean_us'],'traces':result['trace_count']}

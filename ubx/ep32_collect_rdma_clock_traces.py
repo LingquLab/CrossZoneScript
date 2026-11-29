@@ -12,7 +12,7 @@ if not is_selected_green():
     raise SystemExit(0)
 
 HOSTS = ['90.90.93.86', '90.90.93.83']
-destination = pathlib.Path.cwd() / 'artifacts' / 'ep32-rdma-clock-full-b776d5d'
+destination = pathlib.Path.cwd() / 'artifacts' / 'ep32-rdma-clock-full-d15ea86'
 destination.mkdir(parents=True, exist_ok=False)
 downloads = destination / 'archives'
 downloads.mkdir()
@@ -41,7 +41,7 @@ def collect(index):
     with tarfile.open(local, 'r:gz') as archive:
         manifest_name = 'manifests/host' + str(index) + '.json'
         manifest = json.load(archive.extractfile(manifest_name))
-        assert manifest['revision'] == 'b776d5d27f4fd394860e0aa2c8a238d2ae2b8fbe'
+        assert manifest['revision'] == 'd15ea86ec692d53a0d856ec5786355f8d2513bf3'
         assert manifest['host_index'] == index and len(manifest['files']) == 150
         expected = {entry['file']: entry for entry in manifest['files']}
         assert len(expected) == 150
