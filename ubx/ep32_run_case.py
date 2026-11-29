@@ -12,7 +12,7 @@ NICS = [
     [0, 0, 1, 1, 2, 2, 3, 3, 7, 7, 6, 6, 5, 5, 4, 4],
     [3, 3, 2, 2, 1, 1, 0, 0, 7, 7, 6, 6, 5, 5, 4, 4],
 ]
-BS, MEASURED, PROFILE, LABEL, PORT = 32, 1, 'none', 'smoke-bs32-native-01', 50200
+BS, MEASURED, PROFILE, LABEL, PORT = 32, 1, 'none', 'smoke-bs32-native-02', 50800
 
 
 def run(index):

@@ -1,5 +1,4 @@
 """Run one bounded EP32 case with its existing independent correctness oracle."""
-import concurrent.futures
 import hashlib
 import json
 import pathlib
@@ -18,12 +17,19 @@ assert not out.exists(), 'Result directory already exists; inspect prior effects
 def idle(device):
     p = subprocess.run(['npu-smi', 'info', '-t', 'proc-mem', '-i', str(device)],
                        text=True, capture_output=True, timeout=12)
-    return p.returncode == 0 and not re.search(r'Process id\s*:', p.stdout) and bool(
-        re.search(r'NPU ID\s*:\s*' + str(device) + r'(?:\s|$)', p.stdout))
+    return {'device': device, 'idle': p.returncode == 0 and
+            not re.search(r'Process id\s*:', p.stdout) and bool(
+                re.search(r'NPU ID\s*:\s*' + str(device) + r'(?:\s|$)', p.stdout)),
+            'exit': p.returncode, 'diagnostic': (p.stdout + p.stderr)[:850]}
 
 
-with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
-    assert all(pool.map(idle, range(16))), 'Devices busy or occupancy query indeterminate'
+def assert_idle():
+    # Query serially: concurrent npu-smi calls did not yield reliable results here.
+    states = [idle(device) for device in range(16)]
+    assert all(s['idle'] for s in states), json.dumps([s for s in states if not s['idle']])
+
+
+assert_idle()
 # Reserve no ports persistently; fail before launching if this range is occupied.
 for port in range(cfg['port'], cfg['port'] + 520):
     with socket.socket() as probe:
@@ -49,8 +55,7 @@ assert p.returncode == 0, 'Controller failed; inspect this task root controller/
 result = json.loads((out / 'host-result.json').read_text())
 assert result['passed'] and result['revision'] == cfg['revision'] and len(result['ranks']) == 16
 assert all(r['verified'] and r['verified_rounds'] == 10 + cfg['measured'] for r in result['ranks'])
-with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
-    assert all(pool.map(idle, range(16))), 'Device processes remain after the bounded test'
+assert_idle()
 print(json.dumps({'host_index': cfg['index'], 'revision': cfg['revision'], 'bs': cfg['bs'],
     'profile': cfg['profile'], 'measured': cfg['measured'], 'passed': True, 'verified_ranks': 16,
     'verified_rank_rounds': 16 * (10 + cfg['measured']), 'output': str(out),
