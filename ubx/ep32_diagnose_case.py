@@ -7,7 +7,7 @@ import subprocess
 REMOTE = r'''
 import json,pathlib,re,subprocess
 root=pathlib.Path('/root/deepep-ep32-6863d3b1017e')
-label='smoke-bs32-native-02'
+label='smoke-bs32-native-03'
 paths=list(root.glob(label+'-host*-controller.log'))
 paths+=list(root.glob('results/'+label+'-host*/rank*/worker.log'))
 logs=[]

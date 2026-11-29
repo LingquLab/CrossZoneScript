@@ -9,10 +9,11 @@ REVISION = '6863d3b1017e7870a10f69a937488ca13b5481fd'
 ROOT = '/root/deepep-ep32-' + REVISION[:12]
 HOSTS = ['90.90.93.86', '90.90.93.83']
 NICS = [
-    [0, 0, 1, 1, 2, 2, 3, 3, 7, 7, 6, 6, 5, 5, 4, 4],
-    [3, 3, 2, 2, 1, 1, 0, 0, 7, 7, 6, 6, 5, 5, 4, 4],
+    [0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7],
+    [0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7],
 ]
-BS, MEASURED, PROFILE, LABEL, PORT = 32, 1, 'none', 'smoke-bs32-native-02', 50800
+# Qualified by all 256 device/NIC bootstrap MR registrations, not PCI proximity.
+BS, MEASURED, PROFILE, LABEL, PORT = 32, 1, 'none', 'smoke-bs32-native-03', 51400
 
 
 def run(index):
