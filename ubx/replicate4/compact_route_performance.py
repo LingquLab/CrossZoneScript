@@ -78,10 +78,10 @@ print(json.dumps(metrics))
 """
 
 
-def route_metrics(pool, bs, summary):
+def route_metrics(pool, bs, summary, revision):
     def read(index):
         command = shlex.join([
-            "python3", "-", str(benchmark.OUTPUT), REVISION, str(index * 16), str(bs),
+            "python3", "-", str(benchmark.OUTPUT), revision, str(index * 16), str(bs),
         ])
         return json.loads(benchmark.ssh(
             HOSTS[index], command, payload=READ_METRICS.encode(), timeout=240,
@@ -108,6 +108,7 @@ def mean_p95(stats):
 
 
 def main(args):
+    revision = args.get("revision", REVISION)
     destination = Path(args["destination"])
     assert destination.is_absolute()
     destination.mkdir(parents=True, exist_ok=True)
@@ -116,22 +117,24 @@ def main(args):
     ports = {32: [28900, 31000, 34000], 64: [30000, 32000, 35000],
              128: [31100, 33000, 36000]}
     rows = []
+    extra_ports = args.get("extra_ports", [])
+    run_tag = args.get("run_tag", "compact-route")
     with ThreadPoolExecutor(2) as pool:
         for bs in sizes:
-            local_case = destination / f"replicate4-rdma-two-groups-bs{bs}-{REVISION[:7]}-83-86"
+            local_case = destination / f"replicate4-rdma-two-groups-bs{bs}-{revision[:7]}-83-86"
             saved = local_case / "summary.json"
             mode = "collect" if saved.is_file() else args.get("mode", "initial")
             summary = retest_two_groups.main(dict(
                 bs=bs, hosts=HOSTS, gid_indexes={HOSTS[0]: 2, HOSTS[1]: 1},
-                revision=REVISION, ports=ports[bs], idle_wait=180,
-                run_name=f"full-bs{bs}-f50-compact-route",
+                revision=revision, ports=ports[bs] + extra_ports, idle_wait=180,
+                run_name=f"full-bs{bs}-f50-{run_tag}",
                 route_mode="replicate4", route_blocks_per_round=1,
                 destination=str(destination), verify_trace_identity=False,
                 output_layout="receiver_global_expert_order_v1",
                 mode=mode, saved_summary=saved if saved.is_file() else None,
             ))
             assert summary["passed"] and summary["route_qps_verified"] == 128
-            stats = route_metrics(pool, bs, summary)
+            stats = route_metrics(pool, bs, summary, revision)
             rows.append(dict(
                 bs=bs, bytes_per_route=bs * 16 + 32, ranks=summary["verified_ranks"],
                 core_mean=round(summary["core_mean_us"], 3),
@@ -144,7 +147,7 @@ def main(args):
                 receiver_load=mean_p95(stats["receiver_load"]["all"]),
                 traces=summary["trace_count"], slowest=summary["slowest"],
             ))
-    print(json.dumps(dict(revision=REVISION, hosts=HOSTS, clock_aligned=True,
+    print(json.dumps(dict(revision=revision, hosts=HOSTS, clock_aligned=True,
                           warmup=10, measured=50, route_timing_round=59,
                           timing_columns=["mean_us", "p95_us"],
                           cases=rows, green_results=str(destination)), separators=(",", ":")))
