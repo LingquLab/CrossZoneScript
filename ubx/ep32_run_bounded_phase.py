@@ -12,7 +12,7 @@ import traceback
 from ssh_login import is_selected_green, ssh_options
 
 
-REVISION = '716b2968fb6d1047dca9cd4ec4ad1812318718e7'
+REVISION = '36255c0fc4840be5bf697197b976b2dd695c1454'
 PHASES = {
     'build': 'ep32_build_rdma_api.py',
     'api': 'ep32_test_rdma_api.py',
@@ -70,6 +70,7 @@ if __name__ == '__main__':
             passed = False
             error = None
             owner = None
+            availability = None
             try:
                 ownership = claim_owner(phase)
                 owner = ownership['owner']
@@ -79,12 +80,17 @@ if __name__ == '__main__':
                     prior = json.loads(receipt_path(previous).read_text())
                     assert prior['revision'] == REVISION and prior['passed'], 'Prerequisite phase has not passed'
                 runpy.run_path(str(pathlib.Path(__file__).with_name(PHASES[phase])), run_name='__main__')
+                if phase == 'build':
+                    runpy.run_path(str(pathlib.Path(__file__).with_name('ep32_dispatch_occupancy.py')), run_name='__main__')
+                    availability = json.loads(pathlib.Path('ep32-dispatch-occupancy.json').read_text())
                 passed = True
             except BaseException as exc:
                 error = type(exc).__name__
                 traceback.print_exc()
     result = {'revision': REVISION, 'phase': phase, 'passed': passed,
               'evidence': log.name}
+    if availability is not None:
+        result['devices_idle'] = all(host['idle'] == 16 and not host['busy'] and not host['unknown'] for host in availability['hosts'])
     if error:
         result['error'] = error
     if owner:
