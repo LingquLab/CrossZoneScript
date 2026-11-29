@@ -33,6 +33,8 @@ for mode in ('baseline','sleepat'):
  body=(profile/'run_farescale_gqa_offline.sh').read_text()
  assert str(base) in body
  body=body.replace(str(base),str(repo))
+ body,count=re.subn(r'(?m)^profile_dir=.*$',lambda m:'profile_dir='+shlex.quote(str(profile)),body)
+ assert count==1
  body,count=re.subn(r'(?m)^run_log=.*$',lambda m:'run_log='+shlex.quote(str(run_dir)),body)
  assert count==1
  prefix='set -eo pipefail\nsource '+shlex.quote(str(native/'TileXR/scripts/common_env.sh'))+'\n'
