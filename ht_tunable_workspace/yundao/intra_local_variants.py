@@ -96,6 +96,16 @@ def build_variants(source):
     finally:
         source.write_text(original)
     RESULT["original_kernel"] = sha256(artifact.read_bytes()).hexdigest()
+    for run, names in [
+            ("1795965931", ("simt128", "scalar")),
+            ("1795966131", ("common_publish", "early_scratch", "one_bb"))]:
+        old = ROOT.parent / ("ht-intra-local-variants-" + run)
+        for name in names:
+            directory = old / name
+            artifact_path = directory / "tilexr/kernels" / filename
+            if artifact_path.is_file():
+                built.append((name, directory))
+                RESULT.setdefault("kernels", {})[name] = sha256(artifact_path.read_bytes()).hexdigest()
     return built
 
 
@@ -142,20 +152,32 @@ def run():
         "tilexr-ep-ht-local-return", ("-ltilexr-ep-ht-final-reduce", "-L" + str(BUILD / "src/comm"),
                                     "-Wl,-rpath," + str(BUILD / "src/comm"), "-ltile-comm"))
     rows = RESULT["cases"] = {}
-    for name, library in built:
+    builtin = [("ub_only", ORIGINAL / "variants/candidate")]
+    for name, library in builtin + built:
         env = dict(base_env, LD_LIBRARY_PATH=os.pathsep.join(filter(None,
                                       (str(library), os.environ.get("LD_LIBRARY_PATH", "")))))
-        resolved = subprocess.run(SHELL + ["ldd", str(fixture)], env=env, capture_output=True, text=True, timeout=15)
+        lib = library / "libtilexr-ep-ht-local-return.so"
+        preload = ["env", "LD_PRELOAD=" + str(lib)]
+        resolved = subprocess.run(SHELL + preload + ["ldd", str(fixture)], env=env,
+                                  capture_output=True, text=True, timeout=15)
         selected = re.search(r"libtilexr-ep-ht-local-return.so => (\S+)", resolved.stdout)
-        if not selected or Path(selected[1]).parent != library:
-            rows[name] = {"status": "host_library_mismatch"}
+        if str(lib) not in resolved.stdout:
+            rows[name] = {"status": "host_library_mismatch", "ldd_exit": resolved.returncode,
+                          "found_local_library": bool(selected)}
             continue
-        if name == "post_send_reference":
+        if name not in ("sq_trace", "workspace_trace"):
             rows[name] = timed_module("run-" + name, lambda rank:
-                [str(fixture), "return", str(rank), "32", "32", "1", "8"], env)
+                preload + [str(fixture), "return", str(rank), "32", "32", "1", "8"], env)
+            rows[name]["provenance"] = "preload_verified"
+            if rows[name]["status"] == "pass":
+                for tokens, chunk, cores in [(32, 32, 4), (256, 64, 8)]:
+                    label = f"{name}-{tokens}-a{cores}"
+                    rows[label] = timed_module("run-" + label, lambda rank: preload + [
+                        str(fixture), "return", str(rank), str(tokens), str(chunk), "4", str(cores)], env)
+                return
         elif diag_fixture:
             logs, row = run_group("run-" + name, lambda rank:
-                [str(diag_fixture), "return", str(rank), "32", "32", "1", "8"], range(8), env, 30, barriers=True)
+                preload + [str(diag_fixture), "return", str(rank), "32", "32", "1", "8"], range(8), env, 30, barriers=True)
             rows[name] = row
             diagnostic = [list(map(int, m[1].split())) for log in (logs or []) if (m := re.search(r"^HT_DIAG (.*)$", log, re.M))]
             row["runtime_codes"] = [values[:2] for values in diagnostic]
