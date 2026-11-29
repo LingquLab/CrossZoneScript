@@ -17,6 +17,17 @@ assert type(read_only) is bool
 if not is_selected_green():
     print('{"selected":false}')
     raise SystemExit(0)
+if args.get('local', False):
+    errors = []
+    for suffix in ('', '-read'):
+        path = pathlib.Path('ep32-' + REVISION[:12] + '-metadata-' + str(mode) + suffix + '.log')
+        lines = path.read_text(errors='replace').splitlines() if path.exists() else []
+        selected = [line for line in lines if line.startswith(('AssertionError:', 'RuntimeError:', 'OSError:', 'FileNotFoundError:', 'TimeoutError:'))]
+        errors.append((selected[-1] if selected else 'No selected exception in saved SSH output')[:140])
+    output = json.dumps({'mode': mode, 'saved_errors': errors}, separators=(',', ':'))
+    assert len(output.encode()) <= 400
+    print(output)
+    raise SystemExit(0)
 assert claim_owner('metadata')['owns']
 prior = json.loads(receipt_path('build').read_text())
 assert prior['revision'] == REVISION and prior['passed']
