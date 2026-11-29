@@ -24,6 +24,7 @@ for path in paths:
  with path.open('rb') as stream:
   stream.seek(max(0,path.stat().st_size-2*1024*1024))
   lines=stream.read().decode(errors='replace').splitlines()
+ if not any('[ERROR]' in line and 'kernel_name=' in line and 'ubx_dispatch' in line for line in lines):continue
  for line in lines:
   if '[ERROR]' not in line:continue
   if 'kernel_name=' in line and 'ubx_dispatch' in line:
