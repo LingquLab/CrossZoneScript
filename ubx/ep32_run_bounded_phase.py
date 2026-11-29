@@ -9,7 +9,7 @@ import socket
 import subprocess
 import traceback
 
-from ssh_login import ssh_options
+from ssh_login import is_selected_green, ssh_options
 
 
 REVISION = '188f69e3603146584b6cae4045106a9b148081c7'
@@ -27,6 +27,7 @@ def receipt_path(phase):
 def claim_owner(phase):
     # Both green computers can receive the same HAPI command. Claim ownership
     # atomically on the shared coordinator before any archive transfer or launch.
+    assert is_selected_green(), 'Only the user-selected original green computer may execute phases'
     identity = socket.gethostname() + '\n' + str(pathlib.Path.cwd().resolve())
     token = hashlib.sha256(identity.encode()).hexdigest()
     remote = '''import json,pathlib,sys
