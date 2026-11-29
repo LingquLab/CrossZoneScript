@@ -10,7 +10,7 @@ import subprocess
 
 from remote_prepare import BASE, REPO, SHA, head
 
-RUN_NAME = "ubx_bs32_ep32_baseline_01"
+RUN_NAME = "ubx_bs32_ep32_baseline_nosync_02"
 RUN = BASE / "results" / RUN_NAME
 PYTHON = BASE / ".venv/bin/python"
 
@@ -19,13 +19,13 @@ def preflight():
     assert head(REPO) == SHA
     subprocess.run(["git", "diff", "--exit-code", "--ignore-submodules=untracked", "HEAD"], cwd=REPO, capture_output=True, check=True, timeout=20)
     status = subprocess.run(["npu-smi", "info"], capture_output=True, text=True, timeout=30, check=True)
-    (BASE / "baseline-pretest-npu.log").write_text(status.stdout)
+    (BASE / "baseline-nosync-pretest-npu.log").write_text(status.stdout)
     idle = sorted({int(value) for value in re.findall(r"No running processes found in NPU\s+(\d+)", status.stdout)})
     assert idle == list(range(16)), "test devices occupied; stop"
     for port in (19090, 19091):
         with socket.socket() as probe:
             probe.bind(("0.0.0.0", port))
-    assert not RUN.exists() and not (BASE / "baseline-test-receipt.json").exists(), "attempt exists; do not replay"
+    assert not RUN.exists() and not (BASE / "baseline-nosync-test-receipt.json").exists(), "attempt exists; do not replay"
     return {"ready": True, "revision": SHA, "idle_npu_ids": idle, "ports_available": [19090, 19091]}
 
 
@@ -40,13 +40,13 @@ def test(node):
     for name in ("RANK", "WORLD_SIZE", "LOCAL_RANK", "LOCAL_WORLD_SIZE", "TORCHELASTIC_RUN_ID", "PYTHONPATH", "SHMEM_ROOT"):
         environment.pop(name, None)
     environment["PATH"] = str(PYTHON.parent) + os.pathsep + environment.get("PATH", "")
-    command = [str(PYTHON), str(REPO / "tests/elastic/test_ep_low_latency.py"), "--backend", "rdma", "--num-nodes", "2", "--num-processes", "16", "--node-rank", str(node), "--master-addr", "90.90.93.83", "--master-port", "19090", "--shmem-ip-port", "tcp://90.90.93.83:19091", "--num-tokens", "32", "--num-max-tokens-per-rank", "32", "--hidden", "3584", "--num-topk", "8", "--num-experts", "384", "--dtype", "fp8", "--fp8-scale-dtype", "int32", "--route", "normal", "--seed", "20261128", "--do-cpu-sync", "1", "--correctness-repeats", "1", "--dispatch-only", "--skip-perf-test", "--run-name", RUN_NAME, "--output-dir", str(RUN.parent)]
+    command = [str(PYTHON), str(REPO / "tests/elastic/test_ep_low_latency.py"), "--backend", "rdma", "--num-nodes", "2", "--num-processes", "16", "--node-rank", str(node), "--master-addr", "90.90.93.83", "--master-port", "19090", "--shmem-ip-port", "tcp://90.90.93.83:19091", "--num-tokens", "32", "--num-max-tokens-per-rank", "32", "--hidden", "3584", "--num-topk", "8", "--num-experts", "384", "--dtype", "fp8", "--fp8-scale-dtype", "int32", "--route", "normal", "--seed", "20261128", "--do-cpu-sync", "0", "--correctness-repeats", "1", "--dispatch-only", "--skip-perf-test", "--run-name", RUN_NAME, "--output-dir", str(RUN.parent)]
     assert "--dispatch-only" in command and "--skip-perf-test" in command and "--skip-check" not in command
     receipt = {"revision": SHA, "node_rank": node, "command": command, "run_directory": str(RUN)}
-    with (BASE / "baseline-test.stdout").open("wb") as out, (BASE / "baseline-test.stderr").open("wb") as err:
+    with (BASE / "baseline-nosync-test.stdout").open("wb") as out, (BASE / "baseline-nosync-test.stderr").open("wb") as err:
         process = subprocess.Popen(command, cwd=BASE, env=environment, stdout=out, stderr=err, start_new_session=True)
         receipt["launcher_pid"] = process.pid
-        (BASE / "baseline-test-receipt.json").write_text(json.dumps(receipt))
+        (BASE / "baseline-nosync-test-receipt.json").write_text(json.dumps(receipt))
         try:
             receipt["exit_code"] = process.wait(timeout=900)
         except subprocess.TimeoutExpired:
@@ -58,16 +58,17 @@ def test(node):
                 os.killpg(process.pid, signal.SIGKILL)
                 process.wait(timeout=20)
             receipt["exit_code"] = process.returncode
-    (BASE / "baseline-test-result.json").write_text(json.dumps(receipt))
+    (BASE / "baseline-nosync-test-result.json").write_text(json.dumps(receipt))
     assert receipt["exit_code"] == 0 and not receipt.get("timed_out"), "baseline test failed; inspect saved receipt and error evidence"
     audits = sorted(RUN.glob("loaded_rank_*.json"))
     assert len(audits) == 16, "local-rank audit incomplete"
-    report = {"node_rank": node, "revision": SHA, "exit_code": 0, "local_rank_audits": len(audits), "run_directory": str(RUN), "performance_tested": False}
+    report = {"node_rank": node, "revision": SHA, "exit_code": 0, "local_rank_audits": len(audits), "run_directory": str(RUN), "performance_tested": False, "do_cpu_sync": False}
     if node == 0:
         summary = json.loads((RUN / "summary.json").read_text())
         assert summary["status"] == "completed" and summary["world_size"] == 32
         assert summary["case_count"] == 1 and summary["result_count"] == 1
         results = summary["results"]
+        assert all(case["config"]["do_cpu_sync"] is False for case in results)
         assert all(case["correctness"] == "passed" and case["tested_operations"] == ["dispatch"] and "combine" not in case for case in results)
         report.update(world_size=32, cases=[{"correctness": case["correctness"], "tested_operations": case["tested_operations"], "config": case["config"], "comparison": case.get("comparison")} for case in results])
     print(json.dumps(report), flush=True)
