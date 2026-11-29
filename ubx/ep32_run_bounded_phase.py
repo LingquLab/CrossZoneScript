@@ -18,6 +18,7 @@ PHASES = {
     'api': 'ep32_test_rdma_api.py',
     'dispatch': 'ep32_test_dispatch_api.py',
     'snapshot': 'ep32_test_dispatch_once.py',
+    'snapshot_retry': 'ep32_test_dispatch_once.py',
 }
 
 

@@ -12,7 +12,7 @@ REMOTE = r'''
 import collections,json,pathlib,sys
 root=pathlib.Path(sys.argv[1]); rows=[]; hist=collections.Counter(); first=None; worker=''
 part=sys.argv[2]; packet=int(sys.argv[3]); wire=None
-for directory in sorted(root.glob('results/dispatch-deepep-rdma-bs32-02-host*/rank*')):
+for directory in sorted(root.glob('results/dispatch-deepep-rdma-bs32-*-host*/rank*')):
  path=directory/'failure-flags.json'
  if path.exists():
   data=json.loads(path.read_text()); rows.append(data)
