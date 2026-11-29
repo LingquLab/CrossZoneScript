@@ -97,7 +97,9 @@ print(json.dumps(dict(exit=p.returncode, idle=idle, n950=text.count('Ascend950DT
             rows.append(dict(profile=index + 1, **outcome))
         print(json.dumps(dict(capacity=rows), ensure_ascii=True))
         raise SystemExit(0)
-    if options.get("alternate_diagnostics") or options.get("intra_evidence") or options.get("intra_repro"):
+    if options.get("intra_ab"):
+        args = connection(list(profiles())[2], temp)
+    elif options.get("alternate_diagnostics") or options.get("intra_evidence") or options.get("intra_repro"):
         for profile in profiles():
             if profile[0] == "30527":
                 continue
@@ -124,8 +126,9 @@ print(json.dumps(dict(exit=p.returncode, idle=idle, n950=text.count('Ascend950DT
         entry = "profile_read.py"
     if options.get("matrix_status"):
         entry = "matrix_status.py"
-    if options.get("intra_repro"):
-        files = ("intra_repro.py", "matrix.py")
+    if options.get("intra_repro") or options.get("intra_ab"):
+        files = ("intra_repro.py", "matrix.py", "hccl_baseline.py", "multi_jetty_modules.cpp")
+        ab = bool(options.get("intra_ab"))
         command = ('umask 077; d=$(mktemp -d /tmp/tilexr-intra-repro.XXXXXXXX) && '
                    'tar -xzf - -C "$d" && python3 "$d/intra_repro.py"')
         if options.get("resume"):
@@ -138,15 +141,19 @@ print(json.dumps(dict(exit=p.returncode, idle=idle, n950=text.count('Ascend950DT
         else:
             from source_bundle import prepare
             packed, status = prepare(here / "remote.py", Path(temp),
-                                     revision="57848da6ff1f2e6e1b7034ce9ba8fd0d7020abe1",
-                                     branch="codex/combine-ht-multi-jetty",
+                                     revision=("1a619bd8c4e7df7d267b555a06de77b6304bf005" if ab else
+                                               "57848da6ff1f2e6e1b7034ce9ba8fd0d7020abe1"),
+                                     branch=("codex/combine-ht-local-return-ub" if ab else
+                                             "codex/combine-ht-multi-jetty"),
                                      support=[here / file for file in files])
+            if ab:
+                command += " ab"
             if packed is None:
                 print(json.dumps(status, ensure_ascii=True, separators=(",", ":")))
                 raise SystemExit(0)
         keepalive = ["-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3"]
         proc = subprocess.run(args[:1] + keepalive + args[1:-2] + [command],
-                              input=packed, capture_output=True, timeout=765)
+                              input=packed, capture_output=True, timeout=1300 if ab else 765)
     elif options.get("intra_evidence"):
         proc = subprocess.run(args, input=(here / "intra_evidence.py").read_bytes(),
                               capture_output=True, timeout=80)

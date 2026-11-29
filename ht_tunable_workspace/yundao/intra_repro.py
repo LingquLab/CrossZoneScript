@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 import time
@@ -11,20 +12,39 @@ import time
 HERE = Path(__file__).resolve().parent
 os.environ["TILEXR_VALIDATION_RUN_LABEL"] = "ht-intra-57848da6"
 import remote
-from matrix import run_group, SHELL
+from matrix import compile_fixture, run_group, timed_module, SHELL
 
 ROOT = remote.root
 REPO = HERE / "source"
 RESUME = sys.argv[1:] == ["resume"]
+AB = sys.argv[1:] == ["ab"]
 PREVIOUS = ROOT.parent / "ht-intra-57848da6-1795964544"
 BUILD = (PREVIOUS if RESUME else ROOT) / "build"
-PINNED = "57848da6ff1f2e6e1b7034ce9ba8fd0d7020abe1"
+PINNED = ("1a619bd8c4e7df7d267b555a06de77b6304bf005" if AB else
+          "57848da6ff1f2e6e1b7034ce9ba8fd0d7020abe1")
 RESULT = {"revision": PINNED, "log_dir": str(ROOT)}
 
 
 
 def retained_hccl():
     log = ROOT.parent / "ht-4d37ae67-ep8-hccl-1795860540/hccl-aiv-only/launch.log"
+    if AB:
+        existing = sorted(ROOT.parent.glob("*/hccl-aiv-only/launch.log"))
+        completed = BASELINE_RESULT = None
+        if not existing:
+            completed = subprocess.run([sys.executable, str(HERE / "hccl_baseline.py")],
+                env=dict(os.environ, TILEXR_VALIDATION_RUN_LABEL="ht-intra-hccl"), capture_output=True, timeout=460)
+            message = next((line.removeprefix("TILEXR_RESULT ")
+                            for line in completed.stdout.decode(errors="replace").splitlines()
+                            if line.startswith("TILEXR_RESULT ")), None)
+            BASELINE_RESULT = json.loads(message) if message else {"exit": completed.returncode}
+            if BASELINE_RESULT.get("log_dir"):
+                log = Path(BASELINE_RESULT["log_dir"]) / "hccl-aiv-only/launch.log"
+        else:
+            log = existing[-1]
+        if not log.is_file():
+            RESULT["hccl"] = BASELINE_RESULT
+            raise ValueError("matching HCCL log unavailable")
     lines = log.read_text(errors="replace").splitlines()
     success = [int(m[1]) for line in lines
                if (m := re.search(r"(?:^|<stdout>:)\s*(\d+)\s*\|.*\|\s*success\s*$", line, re.I))]
@@ -107,8 +127,54 @@ def build_new():
     return True
 
 
+def local_return_ab(env):
+    ep = BUILD / "src/ep/combine_ht"
+    comm = BUILD / "src/comm"
+    target = ["cmake", "--build", str(BUILD), "--target", "tilexr-ep-ht-local-return",
+              "tilexr-ep-ht-final-reduce", "-j4"]
+    if not remote.command("local_build_candidate", SHELL + target, 110):
+        RESULT["local_ab"] = {"stage": "candidate_build", "first_errors": remote.result.get("first_errors")}
+        return
+    fixture = compile_fixture("multi_jetty_modules", "multi_jetty_modules.cpp", REPO, BUILD, ep,
+        "tilexr-ep-ht-local-return", ("-ltilexr-ep-ht-final-reduce", "-L" + str(comm),
+                                    "-Wl,-rpath," + str(comm), "-ltile-comm"))
+    if not fixture:
+        RESULT["local_ab"] = {"stage": "fixture_build", "first_errors": remote.result.get("first_errors")}
+        return
+    variants = ROOT / "variants"
+    variants.mkdir()
+    candidate = variants / "candidate"
+    candidate.mkdir()
+    for name in ("libtilexr-ep-ht-local-return.so",):
+        shutil.copy2(ep / name, candidate / name)
+    (candidate / "tilexr").symlink_to(ep / "tilexr", target_is_directory=True)
+    source = REPO / "src/ep/combine_ht/local_return_host.cpp"
+    original = source.read_text()
+    fix = ('#if !defined(TILEXR_COMBINE_HT_SIM_SEND) || TILEXR_COMBINE_HT_SIM_SEND == 0\n'
+           '    // Match the A5 HT pipeline\'s dynamic UB budget for the SIMT WQE builder and MTE3.\n'
+           '    task.localMemorySize = kInterSendUbBytes;\n#endif\n')
+    if original.count(fix) != 1:
+        raise ValueError("expected single launch-config patch")
+    source.write_text(original.replace(fix, "", 1))
+    try:
+        ok = remote.command("local_build_baseline", SHELL + target, 70)
+    finally:
+        source.write_text(original)
+    if not ok:
+        RESULT["local_ab"] = {"stage": "baseline_build", "first_errors": remote.result.get("first_errors")}
+        return
+    rows = RESULT["local_ab"] = {}
+    libraries = os.environ.get("LD_LIBRARY_PATH", "")
+    for name, library, tokens, splits in [
+            ("baseline_bs32", ep, 32, 1), ("candidate_bs32", candidate, 32, 1),
+            ("candidate_bs256", candidate, 256, 4)]:
+        case_env = dict(env, TILEXR_UDMA_SHARED_QP_COUNT="32",
+                        LD_LIBRARY_PATH=os.pathsep.join(filter(None, (str(library), libraries))))
+        rows[name] = timed_module(name, lambda rank: [
+            str(fixture), "return", str(rank), str(tokens), "64" if splits == 4 else "32", str(splits), "8"],
+            case_env)
+
 def run():
-    retained_hccl()
     if RESUME:
         snapshot = json.loads((PREVIOUS / "result.json").read_text())
         if snapshot.get("revision") != PINNED or snapshot.get("build") != "pass":
@@ -126,10 +192,13 @@ def run():
             return
         print("Waiting for free NPU devices", flush=True)
         time.sleep(10)
+    retained_hccl()
     rootinfo = remote.write_eid_rootinfo()
     env = dict(os.environ, TILEXR_UDMA_ROOTINFO_PATH=str(rootinfo),
                TILEXR_UDMA_SHARED_QP_SIX_PORT_COUNT="16")
     executable = str(BUILD / "src/moonep/combine_ht/tilexr_combine_ht_test")
+    if AB:
+        local_return_ab(env)
     rows = RESULT["gather"] = {}
     for world, mode, total in [(8, "fused", 32), (64, "reduce", 32), (64, "send", 32),
                                 (64, "fused", 32), (64, "fused", 39)]:
