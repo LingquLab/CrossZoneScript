@@ -1,24 +1,27 @@
 """Read task test receipts, terminal diagnostics and last per-rank progress."""
 import json
+import os
 import re
 import subprocess
 
 from remote_prepare import BASE
 
 
-for name in ("dispatch-test-receipt.json", "dispatch-test-result.json"):
+prefix = os.environ.get("DEEPEP_TEST_LOG_PREFIX", "dispatch-test")
+attempt = os.environ.get("DEEPEP_TEST_ATTEMPT", "001")
+for name in (prefix + "-receipt.json", prefix + "-result.json"):
     path = BASE / name
     if path.exists():
         value = json.loads(path.read_text())
         value.pop("command", None)
         print(json.dumps({"evidence": name, **value}), flush=True)
 for suffix in ("stdout", "stderr"):
-    path = BASE / ("dispatch-test." + suffix)
+    path = BASE / (prefix + "." + suffix)
     if path.exists():
         with path.open(errors="replace") as stream:
             lines = [line.strip()[:700] for line in stream if re.search(r"^RuntimeError:|^AssertionError:|^ImportError:|^ValueError:|^NotImplementedError:|error:|fatal error:|^\[ERROR\]", line)]
         print(json.dumps({"log": path.name, "bytes": path.stat().st_size, "diagnostic_lines": lines[-8:]}), flush=True)
-root = BASE / "results/ep32-dispatch-001/bf16-b16"
+root = BASE / ("results/ep32-dispatch-" + attempt + "/bf16-b16")
 phases = {}
 for path in sorted(root.glob("case_*/normal/progress_rank_*.jsonl")):
     lines = path.read_text().splitlines()
