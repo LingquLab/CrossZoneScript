@@ -97,7 +97,7 @@ print(json.dumps(dict(exit=p.returncode, idle=idle, n950=text.count('Ascend950DT
             rows.append(dict(profile=index + 1, **outcome))
         print(json.dumps(dict(capacity=rows), ensure_ascii=True))
         raise SystemExit(0)
-    if options.get("intra_ab"):
+    if options.get("intra_ab") or options.get("intra_decode"):
         args = connection(list(profiles())[2], temp)
     elif options.get("alternate_diagnostics") or options.get("intra_evidence") or options.get("intra_repro"):
         for profile in profiles():
@@ -126,7 +126,17 @@ print(json.dumps(dict(exit=p.returncode, idle=idle, n950=text.count('Ascend950DT
         entry = "profile_read.py"
     if options.get("matrix_status"):
         entry = "matrix_status.py"
-    if options.get("intra_repro") or options.get("intra_ab"):
+    if options.get("intra_decode"):
+        buffer = io.BytesIO()
+        with tarfile.open(fileobj=buffer, mode="w:gz") as archive:
+            for file in ("intra_decode.py", "remote.py", "matrix.py"):
+                archive.add(here / file, arcname=file)
+        command = ('umask 077; d=$(mktemp -d /tmp/tilexr-intra-decode.XXXXXXXX) && '
+                   'tar -xzf - -C "$d" && python3 "$d/intra_decode.py"')
+        keepalive = ["-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3"]
+        proc = subprocess.run(args[:1] + keepalive + args[1:-2] + [command],
+                              input=buffer.getvalue(), capture_output=True, timeout=420)
+    elif options.get("intra_repro") or options.get("intra_ab"):
         files = ("intra_repro.py", "matrix.py", "hccl_baseline.py", "multi_jetty_modules.cpp")
         ab = bool(options.get("intra_ab"))
         command = ('umask 077; d=$(mktemp -d /tmp/tilexr-intra-repro.XXXXXXXX) && '
