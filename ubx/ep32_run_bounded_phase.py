@@ -16,6 +16,7 @@ REVISION = 'b776d5d27f4fd394860e0aa2c8a238d2ae2b8fbe'
 PHASES = {
     'build': 'ep32_build_rdma_api.py',
     'final_verify': 'ep32_verify_final.py',
+    'final_cases': 'ep32_verify_final_cases.py',
     'production_build': 'ep32_build_production.py',
     'production_dispatch': 'ep32_test_dispatch_production.py',
     'api': 'ep32_test_rdma_api_ready.py',
