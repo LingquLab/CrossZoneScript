@@ -5,11 +5,11 @@ import pathlib
 import subprocess
 from ssh_login import ssh_options
 
-REVISION = '8b56c85ab0ec85f254f8f3f490bf4a7098825ed7'
+REVISION = '188f69e3603146584b6cae4045106a9b148081c7'
 ROOT = '/root/deepep-rdma-' + REVISION[:12]
 SDK = '/root/deepep-shmem-b41a8fa560b0/source/install/shmem'
-LABEL = 'rdma-single-sgl-04'
-PORT = 23680
+LABEL = 'rdma-single-sgl-05'
+PORT = 27680
 inventory = json.loads(pathlib.Path(__file__).with_name('rdma_probe_env_list.json').read_text())
 assert inventory['version'] == 1 and inventory['defaults']['devices'] == [0]
 HOSTS = [entry['host'] for entry in inventory['environments']]

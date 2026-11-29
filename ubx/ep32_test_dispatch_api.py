@@ -6,7 +6,7 @@ import pathlib
 import subprocess
 from ssh_login import ssh_options
 
-REVISION = '8b56c85ab0ec85f254f8f3f490bf4a7098825ed7'
+REVISION = '188f69e3603146584b6cae4045106a9b148081c7'
 ROOT = '/root/deepep-rdma-' + REVISION[:12]
 HOSTS = ['90.90.93.86', '90.90.93.83']
 NICS = [
@@ -47,7 +47,7 @@ exec python3 "$task_root/run_case.py" "$task_root/case.json"
 
 suite = []
 for case_index, bs in enumerate((32, 64, 128)):
-    label, port = 'dispatch-deepep-rdma-bs' + str(bs) + '-01', 24300 + 600 * case_index
+    label, port = 'dispatch-deepep-rdma-bs' + str(bs) + '-02', 29300 + 600 * case_index
     with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
         futures = [pool.submit(run, index, bs, label, port) for index in range(2)]
         results = [future.result() for future in futures]
