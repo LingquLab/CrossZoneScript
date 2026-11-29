@@ -4,6 +4,7 @@ import pathlib
 import common
 
 SHA = "a83011cb7e8a705d6cf815ca4fbda091851b04cf"
+GIDS = {"90.90.93.83": 2, "90.90.93.86": 1}
 OLD_SHA = common.SHA
 OLD_BASE = common.BASE
 OLD_ARTIFACTS = common.ARTIFACTS
