@@ -46,8 +46,9 @@ try:
     assert all(s['exitCode']==0 and s['recognized'] and not s['pids'] for s in result['preOccupancy']),'devices busy or unknown'
     with socket.socket() as sock:sock.bind(('127.0.0.1',0));port=sock.getsockname()[1]
     env=dict(os.environ)
+    rootinfo=os.environ.get('PR252_ROOTINFO_PATH','/etc/hccl_rootinfo.json')
     env.update(TILEXR_COMM_ID='127.0.0.1:%d'%port,TILEXR_MOONEP_DISPATCH_AIV_CORE_COUNT='8',
-        TILEXR_CCU_HCCL_ROOT_INFO_PATH='/etc/hccl_rootinfo.json',TILEXR_UDMA_ROOTINFO_PATH='/etc/hccl_rootinfo.json',
+        TILEXR_CCU_HCCL_ROOT_INFO_PATH=rootinfo,TILEXR_UDMA_ROOTINFO_PATH=rootinfo,
         TILEXR_ENABLE_IPC='1',TILEXR_UDMA_USE_PEER_MEM='0',TILEXR_ENABLE_CREDIT_IPC='0',TILEXR_ENABLE_SDMA='0',
         TILEXR_CCU_DIRECT_RESOURCE_WINDOW_REGISTRATION_MODE='ra_ctx',TILEXR_CCU_DIRECT_FORCE_PEER_ENDPOINTS='1',
         TILEXR_CCU_DIRECT_LOWER_LAYER_PFE_OFFSET_SOURCE='hcomm_die',TILEXR_CCU_DIRECT_LOWER_LAYER_PFE_PARTITION='hcomm',
