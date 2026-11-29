@@ -12,7 +12,7 @@ import sys
 import time
 
 commit=sys.argv[1]
-assert commit=='5b04cb65ec5b4b600f26527cd9b2f29b68855f99'
+assert commit=='da39297137e81be147aa340584c98da7bb66b9d3'
 work=pathlib.Path.home()/'work'
 repo=work/'pangu_sophon_pytorch/ma-2'/commit
 assert json.loads((repo/'.cross-zone-deployment.json').read_text())['commit']==commit

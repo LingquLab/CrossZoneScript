@@ -5,7 +5,7 @@ import shutil
 from common import HERE,report,run,sha256,ssh_script
 import npu_status
 
-commit='5b04cb65ec5b4b600f26527cd9b2f29b68855f99'
+commit='da39297137e81be147aa340584c98da7bb66b9d3'
 worktree=pathlib.Path('D:/cross_zone/pangu_sophon_pytorch-pr228-profile')
 assert run(['git','-C',str(worktree),'rev-parse','HEAD'],'pr228-capture-head')==commit
 assert not run(['git','-C',str(worktree),'status','--porcelain'],'pr228-capture-clean')
