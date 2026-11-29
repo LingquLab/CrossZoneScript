@@ -93,6 +93,14 @@ if __name__ == '__main__':
             input=REMOTE.encode(), capture_output=True, timeout=40)
         assert completed.returncode == 0, 'Saved snapshot read failed; no launch attempted'
         result.update(json.loads(completed.stdout))
+        if result.get('wire_found') is False:
+            errors = []
+            for host_index in range(2):
+                path = pathlib.Path('ep32-case-bs32-' + str(host_index) + '-ssh.log')
+                lines = path.read_text(errors='replace').splitlines() if path.exists() else []
+                selected = [line for line in lines if line.startswith(('AssertionError:', 'RuntimeError:', 'OSError:'))]
+                errors.append((selected[-1] if selected else 'No exception line')[:70])
+            result['startup_errors'] = errors
         saved = ('ep32-' + REVISION[:12] + '-snapshot-host' + str(index) + '-' +
                  args.get('part', 'queues') + '-' + str(args.get('packet', 0)) + '.json')
         pathlib.Path(saved).write_text(json.dumps(result))
