@@ -19,8 +19,19 @@ for suffix in ("stdout", "stderr"):
     path = BASE / (prefix + "." + suffix)
     if path.exists():
         with path.open(errors="replace") as stream:
-            lines = [line.strip()[:700] for line in stream if re.search(r"^RuntimeError:|^AssertionError:|^ImportError:|^ValueError:|^NotImplementedError:|error:|fatal error:|^\[ERROR\]", line)]
-        print(json.dumps({"log": path.name, "bytes": path.stat().st_size, "diagnostic_lines": lines[-8:]}), flush=True)
+            text = stream.read()
+        selected = []
+        frames = []
+        for line in text.splitlines():
+            frame = re.search(r'File "[^"]+", line \d+.*', line)
+            if frame and frame.group() not in frames:
+                frames.append(frame.group()[:350])
+            if re.search(r"\b\w*(?:Error|Exception)\b|\bSIG[A-Z]+\b|[Hh][Cc][Cc][Ll]|\bE[0-9]{5}\b|exitcode|[Tt]imed?\s*out", line):
+                value = line.strip()[:900]
+                if value not in selected:
+                    selected.append(value)
+        diagnostics = selected if len(selected) <= 20 else selected[:12] + selected[-8:]
+        print(json.dumps({"log": path.name, "bytes": path.stat().st_size, "diagnostic_lines": diagnostics, "stack_frames": frames[:18]}), flush=True)
 root = BASE / ("results/ep32-dispatch-" + attempt + "/bf16-b16")
 phases = {}
 for path in sorted(root.glob("case_*/normal/progress_rank_*.jsonl")):
