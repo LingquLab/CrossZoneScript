@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
-cd /home/ma-user/work/pr252-b12d6fac/ma-2
+cd /home/ma-user/work/pr252-b12d6fac/ma-0
 source /usr/local/Ascend/ascend-toolkit/set_env.sh
 export TILEXR_SOC_NAME=Ascend950DT
 # The public driver headers/libraries are available to ma-user; kernel/inc is
