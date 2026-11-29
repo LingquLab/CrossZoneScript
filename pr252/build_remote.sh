@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
-cd /home/ma-user/work/pr252-b12d6fac/ma-0
+cd /home/ma-user/work/pr252-b12d6fac/ma-2
 source /usr/local/Ascend/ascend-toolkit/set_env.sh
 export TILEXR_SOC_NAME=Ascend950DT ASCEND_DRIVER_PATH=/usr/local/Ascend/driver
 export ARCH=aarch64
@@ -8,6 +8,7 @@ for variant in baseline candidate; do
   test ! -e "$variant-source"
   mkdir "$variant-source"
   tar -xzf "$variant.tar.gz" -C "$variant-source"
+  tar -xzf dependencies.tar.gz -C "$variant-source"
   if ! cmake -S "$variant-source" -B "$variant-build" -DCMAKE_BUILD_TYPE=Release \
     -DCMAKE_INSTALL_PREFIX="$PWD/$variant-install" -DASCEND_HOME_PATH="$ASCEND_HOME_PATH" \
     -DASCEND_DRIVER_PATH="$ASCEND_DRIVER_PATH" -DARCH=aarch64 -DTILEXR_BUILD_UNITEST=OFF \
