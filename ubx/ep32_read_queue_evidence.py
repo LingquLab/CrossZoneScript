@@ -7,7 +7,12 @@ import pathlib
 from ep32_compact_outbox import decode
 
 
-ARCHIVE = 'e19d8ab289bd6876b7085f772e8c1c8cd1517488e82ab1da10f1fbb6fb3fe928.txt'
+ARCHIVES = {
+    'e19d8ab289bd6876b7085f772e8c1c8cd1517488e82ab1da10f1fbb6fb3fe928.txt':
+        'ep32-dispatch-queue-diagnosis',
+    '03eba86acb13a06032fc6b86fd67aa6f8200897d0c9df92c069e487ea4255e7d.txt':
+        'ep32-deploy-key-queue-diagnosis',
+}
 
 
 def select(evidence, host_index, section, index=0):
@@ -44,8 +49,10 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser()
     parser.add_argument('--args-file', required=True)
     args = json.loads(pathlib.Path(parser.parse_args().args_file).read_text())
-    original = decode((pathlib.Path('outbox-originals') / ARCHIVE).read_text())
-    assert original['task_id'] == 'ep32-dispatch-queue-diagnosis'
+    archives = pathlib.Path('outbox-originals')
+    archive = next(name for name in ARCHIVES if (archives / name).is_file())
+    original = decode((archives / archive).read_text())
+    assert original['task_id'] == ARCHIVES[archive]
     summary = original['summary']
     evidence = json.loads(summary[summary.index('{'):])
     result = select(evidence, args.get('host', 0), args.get('section', 'queues'),
