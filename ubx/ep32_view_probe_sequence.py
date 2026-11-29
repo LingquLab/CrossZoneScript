@@ -37,7 +37,7 @@ def idle():
 assert idle(), 'Selected NPU busy or occupancy indeterminate; no kernel launched'
 build=root/'build/experiments/ubx_dispatch'
 result={'device':device,'passed':False,'cases':[]}
-for mode in range(3):
+for mode in range(4):
  label='metadata-device'+str(device)+'-mode'+str(mode)
  log=root/(label+'.log'); timing=root/(label+'-time.json')
  assert not log.exists(), 'Prior mode exists; do not replay'
@@ -58,12 +58,13 @@ for mode in range(3):
  after=idle()
  bits=''.join('1' if x else '0' for x in state.get('matches',[]))
  case={'mode':mode,'exit':code,'kernel':state.get('kernel_status'),'completed':state.get('completed'),'matches':bits,'idle':after}
+ if mode==3:case['wire']=state.get('wire_matches')
  result['cases'].append(case)
  timing.write_text(json.dumps({'started':started,'ended':time.time()}))
  # Preserve a partial receipt after each actual launch, including failures.
  receipt.write_text(json.dumps(result,separators=(',',':')))
- if code or not after or bits!='1111111' or state.get('copy_status')!=0:break
-result['passed']=len(result['cases'])==3 and all(c['exit']==0 and c['idle'] and c['matches']=='1111111' for c in result['cases'])
+ if code or not after or bits!='1111111' or state.get('copy_status')!=0 or (mode==3 and not case['wire']):break
+result['passed']=len(result['cases'])==4 and all(c['exit']==0 and c['idle'] and c['matches']=='1111111' and c.get('wire',True) for c in result['cases'])
 receipt.write_text(json.dumps(result,separators=(',',':')))
 print(receipt.read_text())
 '''
