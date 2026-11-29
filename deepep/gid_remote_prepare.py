@@ -35,10 +35,14 @@ def main(gid):
     assert wheel.parent == ORIGINAL / "wheels"
     assert digest(wheel) == provenance["wheel_sha256"] == "6a04902ab4437937f864ef0ba4ab15ab0f88e1efc914a7766e7c82dd140304ca"
     venv = BASE / ".venv"
-    assert not venv.exists(), "new venv already exists; inspect previous effects"
-    step([sys.executable, "-m", "venv", "--system-site-packages", venv], "create-gid-venv", 60)
+    if venv.exists():
+        previous = BASE / "install-gid-wheel.stdout"
+        assert previous.is_file() and "already installed" in previous.read_text(), "unexpected existing venv; inspect previous effects"
+        assert not (venv / "lib/python3.11/site-packages/deep_ep").exists(), "local package already installed; inspect before repeating"
+    else:
+        step([sys.executable, "-m", "venv", "--system-site-packages", venv], "create-gid-venv", 60)
     python = venv / "bin/python"
-    step([python, "-m", "pip", "install", "--no-index", "--no-deps", wheel], "install-gid-wheel", 120)
+    step([python, "-m", "pip", "install", "--no-index", "--no-deps", "--ignore-installed", wheel], "install-gid-wheel", 120)
     package = venv / "lib/python3.11/site-packages/deep_ep"
     metadata = json.loads((package / "_build_info.json").read_text())
     assert metadata["source_sha256"] == "6f6e821c0e5624fe9955c1163da5b9523a69fac5ba547c3b3b42742767376558"
