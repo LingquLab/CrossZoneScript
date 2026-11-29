@@ -10,7 +10,7 @@ parser = argparse.ArgumentParser()
 parser.add_argument('--args-file', required=True)
 args = json.loads(pathlib.Path(parser.parse_args().args_file).read_text())
 phase = args['phase']
-assert phase in ('build', 'api', 'snapshot', 'dispatch')
+assert phase in ('build', 'api', 'snapshot', 'dispatch', 'final_verify')
 if not is_selected_green():
     print('{"selected":false}')
     raise SystemExit(0)
@@ -22,7 +22,7 @@ prefixes = ('AssertionError:', 'RuntimeError:', 'OSError:', 'FileNotFoundError:'
 errors = [line for line in lines if line.startswith(prefixes)]
 result = {'revision': REVISION[:12], 'phase': phase, 'passed': record['passed'],
           'error': record.get('error'), 'last_error': (errors[-1] if errors else '')[:160]}
-if phase == 'api':
+if phase in ('api', 'final_verify'):
     observations = pathlib.Path('ep32-api-idle-observations.json')
     if observations.exists():
         data = json.loads(observations.read_text())
@@ -35,6 +35,11 @@ if phase == 'api':
         if result['test_summary_current']:
             result['test_passed'] = data.get('passed')
             result['worker_exits'] = [host['exit'] for host in data.get('hosts', [])]
+if phase == 'final_verify':
+    summary = pathlib.Path('ep32-deepep-rdma-validation-summary.json')
+    if summary.exists():
+        cases = json.loads(summary.read_text())
+        result['completed_bs'] = [case['bs'] for case in cases if all(h['revision'] == REVISION and h['passed'] for h in case['hosts'])]
 output = json.dumps(result, separators=(',', ':'))
 assert len(output.encode()) <= 500
 print(output)
