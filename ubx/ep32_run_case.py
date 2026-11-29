@@ -13,7 +13,7 @@ NICS = [
     [0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7],
 ]
 # Qualified by all 256 device/NIC bootstrap MR registrations, not PCI proximity.
-BS, MEASURED, PROFILE, LABEL, PORT = 32, 1, 'none', 'smoke-bs32-native-03', 51400
+BS, MEASURED, PROFILE, LABEL, PORT = 32, 1, 'none', 'smoke-bs32-native-04', 52000
 
 
 def run(index):
@@ -34,10 +34,11 @@ def run(index):
 task_root="$1"
 . /usr/local/Ascend/ascend-toolkit/latest/set_env.sh
 export LD_LIBRARY_PATH="$task_root/build/experiments/ubx_dispatch:${LD_LIBRARY_PATH:-}"
+export TILEXR_RDMA_GID_INDEX="$2"
 exec python3 "$task_root/run_case.py" "$task_root/case.json"
 '''
     p = subprocess.run(['ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10', 'root@' + host,
-        'bash', '-s', '--', ROOT], input=script.encode('utf-8'), capture_output=True, timeout=340)
+        'bash', '-s', '--', ROOT, str([1, 2][index])], input=script.encode('utf-8'), capture_output=True, timeout=340)
     pathlib.Path('ep32-case-' + str(index) + '-ssh.log').write_bytes(p.stdout + p.stderr)
     assert p.returncode == 0, 'Remote case failed on ' + host
     return json.loads(p.stdout.decode('utf-8').strip().splitlines()[-1])
