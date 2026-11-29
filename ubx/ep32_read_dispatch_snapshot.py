@@ -11,7 +11,7 @@ from ssh_login import is_selected_green, ssh_options
 REMOTE = r'''
 import collections,json,pathlib,sys
 root=pathlib.Path(sys.argv[1]); rows=[]; hist=collections.Counter(); first=None; worker=''
-part=sys.argv[2]; packet=int(sys.argv[3]); wire=None
+part=sys.argv[2]; packet=int(sys.argv[3]); wire=None; sample=None; wire_state=None
 for directory in sorted(root.glob('results/dispatch-deepep-rdma-bs32-*-host*/rank*')):
  path=directory/'failure-flags.json'
  if path.exists():
@@ -22,15 +22,17 @@ for directory in sorted(root.glob('results/dispatch-deepep-rdma-bs32-*-host*/ran
     first={'rank':directory.name,'aiv':q.get('aiv'),'copy':q.get('state_copy_error'),
      'error':q.get('error'),'syndrome':q.get('syndrome'),'producer':q.get('producer'),
      'completed':q.get('completed'),'cq':q.get('cq_consumer')}
-   if wire is None and q.get('queue')=='sender' and q.get('error') and q.get('wire'):
-    wire=q['wire']
+   if sample is None and q.get('queue')=='sender':
+    sample=[q.get(k) for k in ['producer','completed','cq_consumer','pending_wrs']]
+   if wire is None and q.get('queue')=='sender' and q.get('producer') and q.get('wire'):
+    wire=q['wire']; wire_state=[q.get(k) for k in ['producer','completed','cq_consumer','pending_wrs','error']]
  log=directory/'worker.log'
  if not worker and log.exists():
   lines=log.read_text(errors='replace').splitlines()
   selected=[line for line in lines if 'completion:' in line or line.startswith('ERROR')]
   if selected:worker=selected[-1][-80:]
 result={'snapshots':len(rows),'hist':[[list(k),v] for k,v in hist.most_common(2)],
- 'first_bad':first,'worker':worker}
+ 'first_bad':first,'sample':sample,'worker':worker}
 if part in ('wire','values','inputs'):
  result={'wire_found':wire is not None}
  if wire is not None:
@@ -72,7 +74,7 @@ if part in ('wire','values','inputs'):
       'encoded_lkey_matches_view':word(15)&0x3fffffff==(loaded>>32)&0x3fffffff,
       'encoded_rkey_matches_view':word(10)==loaded&0xffffffff,
       'encoded_local_hi_matches_view':word(12)==wire.get('loaded_local',0)>>32,
-      'cq_op':cq[1]>>27,'syndrome':cq[7]&255}
+      'cq_op':cq[1]>>27,'syndrome':cq[7]&255,'queue_state':wire_state}
 print(json.dumps(result))
 '''
 
