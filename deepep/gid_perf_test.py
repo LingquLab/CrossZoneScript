@@ -42,7 +42,7 @@ JIT_AUDIT = '''    fix = json.loads((BASE / 'gid-fix.json').read_text())
 def remote_code():
     template = pathlib.Path(__file__).with_name("baseline_remote_test.py").read_text(encoding="utf-8")
     code = template.replace("ubx_bs32_ep32_baseline_perf_03", RUN_NAME).replace("baseline-perf", "gid-perf")
-    code = code.replace("import argparse\n", "import argparse\nimport hashlib\n")
+    code = code.replace("import argparse\n", "import argparse\nimport hashlib\nimport pathlib\n")
     code = code.replace("    assert head(REPO) == SHA\n", "    assert head(REPO) == SHA\n" + GID_PREFLIGHT)
     code = code.replace('    environment["PATH"] =', "    fix = json.loads((BASE / 'gid-fix.json').read_text())\n    environment['EP_JIT_CACHE_DIR'] = fix['jit_cache']\n    environment['EP_JIT_PRINT_COMPILER_COMMAND'] = '1'\n    environment[\"PATH\"] =")
     code = code.replace('    print(json.dumps(report), flush=True)', JIT_AUDIT + '    print(json.dumps(report), flush=True)')
