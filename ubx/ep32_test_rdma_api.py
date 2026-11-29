@@ -4,11 +4,11 @@ import json
 import pathlib
 import subprocess
 
-REVISION = 'c98e546ec613e2bf54d2ee0351073f3c0d5faaf3'
+REVISION = '1471197bb8edcf61b97591f4bd7591d54b64fef1'
 ROOT = '/root/deepep-rdma-' + REVISION[:12]
 SDK = '/root/deepep-shmem-b41a8fa560b0/source/install/shmem'
-LABEL = 'rdma-single-sgl-01'
-PORT = 23620
+LABEL = 'rdma-single-sgl-02'
+PORT = 23640
 inventory = json.loads(pathlib.Path(__file__).with_name('rdma_probe_env_list.json').read_text())
 assert inventory['version'] == 1 and inventory['defaults']['devices'] == [0]
 HOSTS = [entry['host'] for entry in inventory['environments']]
@@ -29,12 +29,15 @@ print(json.dumps({'device':0,'idle':True,'artifacts':artifacts}))
 '''
 
 REMOTE = r'''
-import json,pathlib,subprocess,sys
+import json,os,pathlib,subprocess,sys,time
 root=pathlib.Path(sys.argv[1]); rank=int(sys.argv[2]); endpoint=sys.argv[3]; label=sys.argv[4]
 log=root/(label+'.log'); receipt=root/(label+'.json')
 assert not log.exists() and not receipt.exists(), 'Prior test evidence exists'
 build=root/'build/experiments/ubx_dispatch'
 command=[str(build/'deepep_rdma_hardware'),str(rank),'0',endpoint,str(build/'deepep_rdma_probe.o')]
+os.environ['SHMEM_LOG_PATH']=str(root/(label+'-sdk'))
+os.environ['SHMEM_LOG_LEVEL']='INFO'
+started=time.time()
 with log.open('xb') as output:
  try:
   p=subprocess.run(command,stdout=output,stderr=subprocess.STDOUT,timeout=240)
@@ -49,7 +52,7 @@ for line in log.read_text(errors='replace').splitlines():
 p=subprocess.run(['npu-smi','info','-t','proc-mem','-i','0'],capture_output=True,text=True,timeout=15)
 idle=p.returncode==0 and 'No process in device.' in p.stdout
 passed=code==0 and idle and len(stages)==2 and {s.get('sges') for s in stages}=={1,4} and all(s.get('passed') and s.get('rank')==rank and s.get('writes')==32 for s in stages)
-result={'rank':rank,'exit':code,'passed':passed,'device0_idle_after':idle,'stages':stages,'log':str(log)}
+result={'started_at':started,'ended_at':time.time(),'rank':rank,'exit':code,'passed':passed,'device0_idle_after':idle,'stages':stages,'log':str(log)}
 receipt.write_text(json.dumps(result))
 print(json.dumps(result))
 '''
@@ -89,7 +92,7 @@ with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
     results = list(pool.map(run, range(2)))
 summary = {'revision': REVISION, 'passed': all(r['passed'] for r in results),
            'preflight': preflight, 'hosts': results,
-           'scope': 'QP0 reserved for SDK; DeepEP-owned single/SGL sends and completion on QP1/QP2'}
+           'scope': 'Host bootstrap synchronization; no SDK device send/poll/quiet/barrier call; own QP1/QP2 sends'}
 pathlib.Path('rdma-api-test-summary.json').write_text(json.dumps(summary), encoding='utf-8')
 print(json.dumps(summary))
 assert summary['passed'], 'Inspect saved test logs; no automatic replay'

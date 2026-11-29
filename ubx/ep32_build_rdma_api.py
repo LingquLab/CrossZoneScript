@@ -5,7 +5,7 @@ import pathlib
 import subprocess
 import tempfile
 
-REVISION = 'c98e546ec613e2bf54d2ee0351073f3c0d5faaf3'
+REVISION = '1471197bb8edcf61b97591f4bd7591d54b64fef1'
 HOSTS = ['90.90.93.86', '90.90.93.83']
 REMOTE_ROOT = '/root/deepep-rdma-' + REVISION[:12]
 root = pathlib.Path(tempfile.mkdtemp(prefix='ep32-candidate-', dir='.')).resolve()
