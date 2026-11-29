@@ -1,0 +1,5 @@
+{
+  "version": 1,
+  "defaults": {"devices": [1]},
+  "environments": [{"host": "90.90.93.86"}]
+}
