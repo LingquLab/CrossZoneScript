@@ -80,6 +80,23 @@ def available_alternative(temp):
 
 
 with tempfile.TemporaryDirectory(prefix="tilexr-public-fp8-") as temp:
+    if options.get("intra_capacity"):
+        rows = []
+        for index, profile in enumerate(profiles()):
+            try:
+                candidate = connection(profile, temp)
+                checked = subprocess.run(candidate, input=b"""import json, subprocess, re
+p = subprocess.run(['npu-smi', 'info'], capture_output=True, timeout=12)
+text = p.stdout.decode(errors='replace')
+idle = sorted({int(n) for n in re.findall(r'No running processes found in NPU\\s+(\\d+)', text)})
+print(json.dumps(dict(exit=p.returncode, idle=idle, n950=text.count('Ascend950DT'))))
+""", capture_output=True, timeout=24)
+                outcome = json.loads(checked.stdout) if checked.returncode == 0 else {"ssh_exit": checked.returncode}
+            except (StopIteration, OSError, subprocess.TimeoutExpired, ValueError) as error:
+                outcome = {"probe_error": type(error).__name__}
+            rows.append(dict(profile=index + 1, **outcome))
+        print(json.dumps(dict(capacity=rows), ensure_ascii=True))
+        raise SystemExit(0)
     if options.get("alternate_diagnostics") or options.get("intra_evidence") or options.get("intra_repro"):
         for profile in profiles():
             if profile[0] == "30527":
