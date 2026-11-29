@@ -8,7 +8,9 @@ import sys
 
 cfg = json.loads(pathlib.Path(sys.argv[1]).read_text())
 root = pathlib.Path(cfg['root'])
-build = root / 'build/experiments/ubx_dispatch'
+build_directory = cfg.get('build_directory', 'build')
+assert build_directory in ('build', 'build-production')
+build = root / build_directory / 'experiments/ubx_dispatch'
 out = root / 'results' / cfg['label']
 assert not out.exists(), 'Result directory already exists; inspect prior effects instead of replaying'
 
@@ -26,9 +28,13 @@ def assert_idle():
     assert all(s['idle'] for s in states), json.dumps([s for s in states if not s['idle']])
 
 
-cache=(root/'build/CMakeCache.txt').read_text()
+cache=(root/build_directory/'CMakeCache.txt').read_text()
+expected_capture = cfg.get('capture_view', True)
+assert type(expected_capture) is bool
+assert ('UBX_RDMA_CAPTURE_VIEW:BOOL=' + ('ON' if expected_capture else 'OFF')) in cache
 assert 'UBX_USE_DEEPEP_RDMA:BOOL=ON' in cache, 'Wrong device RDMA backend'
 commands=(build/'CMakeFiles/ubx_dispatch_kernel.dir/build.make').read_text()
+assert ('-DUBX_RDMA_CAPTURE_VIEW=1' in commands) == expected_capture
 assert '-DUBX_DEEPEP_RDMA=1' in commands, 'DeepEP RDMA kernel was not selected'
 assert '-cce-aicore-addr-transform' in commands, 'Original compiler configuration was not restored'
 assert_idle()
@@ -64,4 +70,4 @@ assert_idle()
 print(json.dumps({'host_index': cfg['index'], 'revision': cfg['revision'], 'bs': cfg['bs'],
     'profile': cfg['profile'], 'measured': cfg['measured'], 'passed': True, 'verified_ranks': 16,
     'verified_rank_rounds': 16 * (10 + cfg['measured']), 'output': str(out),
-    'artifacts': artifacts, 'external_tilexr_library': False, 'device_rdma_api': 'deep_ep::rdma', 'host_resources': 'native_verbs'}))
+    'artifacts': artifacts, 'external_tilexr_library': False, 'device_rdma_api': 'deep_ep::rdma', 'host_resources': 'native_verbs', 'capture_view': expected_capture}))

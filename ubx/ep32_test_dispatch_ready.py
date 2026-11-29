@@ -51,4 +51,6 @@ with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
         time.sleep(min(5, max(0, deadline-time.monotonic())))
 pathlib.Path('ep32-smoke-idle-observations.json').write_text(json.dumps(observations))
 assert stable == 2, 'EP32 devices did not become stably idle within the bounded wait; no kernel launched'
-runpy.run_path(str(pathlib.Path(__file__).with_name('ep32_test_dispatch_once.py')), run_name='__main__')
+case_entry = globals().get('CASE_ENTRY', 'ep32_test_dispatch_once.py')
+assert case_entry in ('ep32_test_dispatch_once.py', 'ep32_test_dispatch_production_cases.py')
+runpy.run_path(str(pathlib.Path(__file__).with_name(case_entry)), run_name='__main__')
