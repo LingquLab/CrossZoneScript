@@ -33,7 +33,10 @@ assert_idle()
 # Reserve no ports persistently; fail before launching if this range is occupied.
 for port in range(cfg['port'], cfg['port'] + 520):
     with socket.socket() as probe:
-        probe.bind(('0.0.0.0', port))
+        try:
+            probe.bind(('0.0.0.0', port))
+        except OSError as error:
+            raise RuntimeError('Preflight port ' + str(port) + ': ' + str(error)) from error
 artifacts = {}
 for name in ['libdeepep_ep32_transport.so', 'libubx_dispatch_host.so',
              'ubx_dispatch_hardware_ep32', 'ubx_dispatch_ep32.o', 'ubx_dispatch_round_barrier.o']:

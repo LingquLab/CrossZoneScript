@@ -46,7 +46,7 @@ exec python3 "$task_root/run_case.py" "$task_root/case.json"
 
 suite = []
 for case_index, bs in enumerate((32, 64, 128)):
-    label, port = 'validation-bs' + str(bs) + '-native-01', 52600 + 600 * case_index
+    label, port = 'validation-bs' + str(bs) + '-native-02', 18000 + 600 * case_index
     with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
         futures = [pool.submit(run, index, bs, label, port) for index in range(2)]
         results = [future.result() for future in futures]
