@@ -76,6 +76,7 @@ def main(args):
                 mode='collect' if saved.is_file() else args.get('mode', 'initial'),
                 saved_summary=saved if saved.is_file() else None,
                 reuse_staged=args.get('reuse_staged', False), payload_landing=policy,
+                cleanup=args.get('cleanup', False),
             ))
             assert summary['passed'] and summary['verified_ranks'] == 32
             assert summary['clock_aligned'] and summary['route_qps_verified'] == 128
