@@ -76,10 +76,15 @@ def run(profiles, connection, temp, resume=None, workspace_base=False):
     inventory = probe()
     result["preflight"] = summarized(inventory)
     if resume:
-        previous_logs = Path(resume[0]) / "retry-fresh-port" if workspace_base else resume[0]
+        previous_logs = resume[0] + ("/retry-workspace-base" if workspace_base == "kernel" else
+                                    "/retry-fresh-port" if workspace_base else "")
         result["previous_rank0"] = query(1, "diagnose", str(previous_logs).replace("\\", "/"))
         marker = "workspace" if workspace_base else "socket_bind"
-        if marker not in result["previous_rank0"].get("markers", []):
+        if workspace_base == "kernel":
+            diag = result["previous_rank0"]
+            if diag.get("pipeline_codes") != [-1] or "object_missing" not in dict(diag.get("diagnostics", [])):
+                return dict(result, stage="previous_launch_diagnosis")
+        elif marker not in result["previous_rank0"].get("markers", []):
             return dict(result, stage="previous_launch_diagnosis")
     available = [host for host, row in inventory.items() if row.get("exit") == 0 and row.get("cann")
                  and row.get("cards") == 8 and row.get("eids", 0) >= 8 and row.get("addresses")]
@@ -136,7 +141,13 @@ def run(profiles, connection, temp, resume=None, workspace_base=False):
     result["builds"] = builds
     if any(row.get("stage") != "built" for row in builds):
         return dict(result, stage="build")
-    if workspace_base:
+    if workspace_base == "kernel":
+        with ThreadPoolExecutor(2) as pool:
+            result["objects"] = list(pool.map(lambda item: query(item[0], "stage_object", item[1]["log_dir"]),
+                                              zip(pair, builds)))
+        if any(row.get("stage") not in ("object_staged", "already_staged") for row in result["objects"]):
+            return dict(result, stage="pipeline_object")
+    elif workspace_base:
         with ThreadPoolExecutor(2) as pool:
             result["fixture_builds"] = list(pool.map(lambda item: query(item[0], "rebuild_fixture",
                                                          item[1]["log_dir"], timeout=145), zip(pair, builds)))
@@ -156,7 +167,8 @@ def run(profiles, connection, temp, resume=None, workspace_base=False):
         return dict(result, stage="control_port_unavailable")
     endpoint = f"{address}:{port}"
     with ThreadPoolExecutor(2) as pool:
-        attempt = "retry-workspace-base" if workspace_base else "retry-fresh-port" if resume else "first"
+        attempt = ("retry-object" if workspace_base == "kernel" else "retry-workspace-base" if workspace_base
+                   else "retry-fresh-port" if resume else "first")
         pending = [pool.submit(query, host, "launch", row["log_dir"], node, endpoint, attempt, timeout=125)
                    for node, (host, row) in enumerate(zip(pair, builds))]
         result["runs"] = [future.result() for future in pending]

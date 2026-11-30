@@ -107,6 +107,21 @@ def rebuild_fixture(path):
         source.write_text(original)
 
 
+def stage_pipeline_object(path):
+    name = "tilexr_moonep_combine_ht_kernel.o"
+    source = path / "build/src/moonep/combine_ht/tilexr/kernels" / name
+    target = path / "build/src/ep/combine_ht/tilexr/kernels" / name
+    content = source.read_bytes()
+    digest = hashlib.sha256(content).hexdigest()
+    if target.exists():
+        return {"stage": "already_staged" if target.read_bytes() == content else "object_hash_mismatch",
+                "sha256": digest}
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with target.open("xb") as stream:
+        stream.write(content)
+    return {"stage": "object_staged", "sha256": digest}
+
+
 def launch(path, node, endpoint, attempt):
     document, eids = rootinfo()
     assert len(eids) >= 8
@@ -171,7 +186,7 @@ def diagnose(path):
         ("fullmesh_unavailable", r"fullmesh registration unavailable|fullmesh.*not support"),
         ("kernel_registration", r"register(?:ing|ed)? (?:kernel|function)|rtDevBinaryRegister|rtFunctionRegister"),
         ("launch_runtime", r"rtKernelLaunchWithFlagV2 failed"),
-        ("object_missing", r"kernel (?:object|binary).*not found|cannot open.*kernel"),
+        ("object_missing", r"kernel (?:object|binary).*not found|cannot open.*kernel|failed to open kernel binary"),
         ("runtime_failed", r"rtKernelLaunchWithFlagV2 failed, ret=\d+"))]
     return {"markers": [name for name, pattern in patterns.items() if re.search(pattern, text, re.I)],
             "pipeline_codes": list(map(int, pipeline)), "diagnostics": [item for item in diagnostic if item[1]],
@@ -206,6 +221,8 @@ else:
             result = build(Path(args[0]))
         elif action == "rebuild_fixture":
             result = rebuild_fixture(Path(args[0]))
+        elif action == "stage_object":
+            result = stage_pipeline_object(Path(args[0]))
         else:
             result = launch(Path(args[0]), int(args[1]), args[2], args[3])
         print(json.dumps(result, separators=(",", ":")))
