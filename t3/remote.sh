@@ -6,42 +6,57 @@ export LC_ALL=C
 run="$PWD"
 stage=source
 trap 'rc=$?; printf "%s rc=%s at %s\n" "$stage" "$rc" "$(date -u +%FT%TZ)" >>"$run/status.log"' EXIT
-printf '%s  source.tar.gz\n' "$1" | sha256sum -c >source.log
-mkdir src
-tar -xzf source.tar.gz -C src
+previous=${3:-}
+build_root="$run"
+suite_command=(python3 -u)
+if [[ -n "$previous" ]]; then
+    build_root="$HOME/.cache/$previous"
+    [[ $(tail -n 1 "$build_root/status.log") == "suite rc=1 "* ]]
+    grep -qE '^subprocess.TimeoutExpired:.*npu-smi' "$build_root/suite.log"
+    test -z "$(find "$build_root/results" -name 'rank-*.log' -print -quit)"
+    printf '%s  %s\n' "$1" "$build_root/source.tar.gz" | sha256sum -c >source.log
+    suite_command+=("$run/retry_idle.py")
+else
+    printf '%s  source.tar.gz\n' "$1" | sha256sum -c >source.log
+    mkdir src
+    tar -xzf source.tar.gz -C src
+    python3 rootinfo.py >rootinfo.log 2>&1
+fi
 stage=environment
-python3 rootinfo.py >rootinfo.log 2>&1
-cd src
+cd "$build_root/src"
 source /usr/local/Ascend/cann/set_env.sh >"$run/environment.log" 2>&1
 source scripts/common_env.sh >>"$run/environment.log" 2>&1
 unset ASCEND_RT_VISIBLE_DEVICES
-export TILEXR_UDMA_ROOTINFO_PATH="$run/udma-rootinfo.json"
+export TILEXR_UDMA_ROOTINFO_PATH="$build_root/udma-rootinfo.json"
 export PYTHONPATH="$PWD/tools/profiling/python"
 npu-smi info -l >"$run/devices.log"
 command -v msprof >>"$run/environment.log"
 export ASCEND_PROCESS_LOG_PATH="$run/plog"
 mkdir -p "$ASCEND_PROCESS_LOG_PATH"
 
-for mode in OFF ON; do
-    stage="build-$mode"
-    printf '%s %s\n' "$stage" "$(date -u +%FT%TZ)" >>"$run/status.log"
-    build="$run/build-$mode"
-    {
-        cmake -S . -B "$build" -DCMAKE_BUILD_TYPE=Release -DTILEXR_BUILD_COMBINE_HT=ON \
-            -DTILEXR_BUILD_UNITEST=OFF -DBUILD_TESTING=ON -DTILEXR_COMBINE_HT_SIM_SEND=OFF \
-            -DTILEXR_COMBINE_HT_SST_FP32=OFF -DTILEXR_ENABLE_PROFILING="$mode"
-        timeout --kill-after=10 1200 cmake --build "$build" --target tilexr_combine_ht_test -j8
-        ctest --test-dir "$build" -N -R '^tilexr_combine_ht_contract$' >"$run/contract-$mode.log"
-        grep -qE 'Total Tests: [1-9]' "$run/contract-$mode.log"
-        ctest --test-dir "$build" -R '^tilexr_combine_ht_contract$' --output-on-failure
-    } >"$run/build-$mode.log" 2>&1
-done
+if [[ -z "$previous" ]]; then
+    for mode in OFF ON; do
+        stage="build-$mode"
+        printf '%s %s\n' "$stage" "$(date -u +%FT%TZ)" >>"$run/status.log"
+        build="$run/build-$mode"
+        {
+            cmake -S . -B "$build" -DCMAKE_BUILD_TYPE=Release -DTILEXR_BUILD_COMBINE_HT=ON \
+                -DTILEXR_BUILD_UNITEST=OFF -DBUILD_TESTING=ON -DTILEXR_COMBINE_HT_SIM_SEND=OFF \
+                -DTILEXR_COMBINE_HT_SST_FP32=OFF -DTILEXR_ENABLE_PROFILING="$mode"
+            timeout --kill-after=10 1200 cmake --build "$build" --target tilexr_combine_ht_test -j8
+            ctest --test-dir "$build" -N -R '^tilexr_combine_ht_contract$' >"$run/contract-$mode.log"
+            grep -qE 'Total Tests: [1-9]' "$run/contract-$mode.log"
+            ctest --test-dir "$build" -R '^tilexr_combine_ht_contract$' --output-on-failure
+        } >"$run/build-$mode.log" 2>&1
+    done
+
+fi
 
 stage=suite
 printf '%s %s\n' "$stage" "$(date -u +%FT%TZ)" >>"$run/status.log"
 target=src/moonep/combine_ht/tilexr_combine_ht_test
-python3 -u tests/moonep_combine_ht/perf_suite/T3_intra_policy/run.py \
-    --binary "$run/build-OFF/$target" --profile-binary "$run/build-ON/$target" \
+"${suite_command[@]}" tests/moonep_combine_ht/perf_suite/T3_intra_policy/run.py \
+    --binary "$build_root/build-OFF/$target" --profile-binary "$build_root/build-ON/$target" \
     --server 0 --devices 0 1 2 3 4 5 6 7 --cycles-per-us 1000 \
     --case-timeout 300 --idle-timeout "$2" --output "$run/results" >"$run/suite.log" 2>&1
 

@@ -109,18 +109,32 @@ def main():
     directory.mkdir(parents=True, exist_ok=False)
     root = f'"$HOME/.cache/{run}"'
     ssh = SSH + [host]
-    with TemporaryDirectory() as staging:
-        archive, submodules = bundle(revision, Path(staging), directory / "source.log")
-        source_digest = digest(archive)
-        with archive.open("rb") as source, (directory / "transfer.log").open("ab") as errors:
-            subprocess.run(ssh + [f'umask 077 && mkdir -p "$HOME/.cache" && mkdir {root} && cat > {root}/source.tar.gz'],
-                           stdin=source, stdout=errors, stderr=errors, check=True, timeout=600)
-    prepare = Path(__file__).with_name("rootinfo.py").read_bytes()
+    previous = args.get("resume_from")
     with (directory / "transfer.log").open("ab") as errors:
-        subprocess.run(ssh + [f'cat > {root}/rootinfo.py'], input=prepare,
-                       stdout=errors, stderr=errors, check=True, timeout=60)
+        if previous:
+            if not re.fullmatch(r"tilexr-t3-[0-9a-f-]+", previous):
+                raise ValueError("invalid previous run directory")
+            previous_root = f'"$HOME/.cache/{previous}"'
+            reply = subprocess.check_output(ssh + [f'sha256sum {previous_root}/source.tar.gz'],
+                                            stderr=errors, timeout=90)
+            source_digest = reply.decode().split()[0]
+            submodules = args["submodules"]
+            subprocess.run(ssh + [f'umask 077 && mkdir {root}'], stdout=errors, stderr=errors,
+                           check=True, timeout=30)
+        else:
+            with TemporaryDirectory() as staging:
+                archive, submodules = bundle(revision, Path(staging), directory / "source.log")
+                source_digest = digest(archive)
+                with archive.open("rb") as source:
+                    subprocess.run(ssh + [f'umask 077 && mkdir -p "$HOME/.cache" && mkdir {root} && cat > {root}/source.tar.gz'],
+                                   stdin=source, stdout=errors, stderr=errors, check=True, timeout=600)
+        names = ["retry_idle.py"] if previous else ["rootinfo.py"]
+        for name in names:
+            payload = Path(__file__).with_name(name).read_bytes()
+            subprocess.run(ssh + [f'cat > {root}/{name}'], input=payload,
+                           stdout=errors, stderr=errors, check=True, timeout=60)
     script = Path(__file__).with_name("remote.sh").read_bytes()
-    remote_args = shlex.join((source_digest, str(wait_seconds)))
+    remote_args = shlex.join((source_digest, str(wait_seconds), previous or ""))
     with (directory / "remote.stdout").open("wb") as output, (directory / "remote.stderr").open("wb") as errors:
         command = ssh + [f'cd {root} && cat > remote.sh && timeout --kill-after=30 72000 bash remote.sh {remote_args}']
         subprocess.run(command, input=script, stdout=output, stderr=errors, check=True, timeout=72200)
