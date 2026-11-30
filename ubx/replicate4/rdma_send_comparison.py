@@ -19,9 +19,10 @@ import struct
 import sys
 from pathlib import Path
 
-revision, bs, first, route_hash, name, policy_arg = sys.argv[1:]
+revision, bs, first, route_hash, name, policy_arg, ordered_arg = sys.argv[1:]
 bs, first = int(bs), int(first)
 policy = json.loads(policy_arg)
+ordered_landing = json.loads(ordered_arg)
 root = Path('/root/ubx-replicate4-rdma-two-groups-bs32-' + revision[:7])
 prefix = f'full-bs{bs}-f50'
 runs = [root / name] if name != '-' else sorted(root.glob(prefix + '*'))
@@ -57,21 +58,31 @@ def expected_batches(directory, rank):
         hits.append(mask)
     direct = hits.copy()
     home_bit = 1 << (rank % 16 // 8)
-    paired_both = paired_single = 0
+    eligible = ([], [])
     token = 0
     while token < bs:
         mask = hits[token]
         length = 1 + (mask != 0 and token + 1 < bs and hits[token + 1] == mask)
         if mask == 3:
-            salt = rank * 128 + token
-            bucket = ((salt ^ (salt >> 7)) * 0x9e3779b9) & 0xffffffff
-            bucket = (bucket ^ (bucket >> 16)) % 100
-            use_single = bucket >= policy[length - 1]
-            paired_both += length == 2
-            paired_single += length == 2 and use_single
-            if use_single:
-                direct[token:token + length] = [home_bit] * length
+            eligible[length - 1].append(token)
         token += length
+    paired_both = len(eligible[1])
+    paired_single = 0
+    for length, heads in enumerate(eligible, 1):
+        percent = policy[length - 1]
+        if ordered_landing:
+            selected = heads[:len(heads) * (100 - percent) // 100]
+        else:
+            selected = []
+            for head in heads:
+                salt = rank * 128 + head
+                bucket = ((salt ^ (salt >> 7)) * 0x9e3779b9) & 0xffffffff
+                if (bucket ^ (bucket >> 16)) % 100 >= percent:
+                    selected.append(head)
+        if length == 2:
+            paired_single = len(selected)
+        for head in selected:
+            direct[head:head + length] = [home_bit] * length
     mirrors = [a != b for a, b in zip(hits, direct)]
     batches = []
     for bit in (1, 2):
@@ -180,10 +191,10 @@ print(json.dumps(dict(run=output.name, tokens=tokens // 60, metrics=metrics,
 """
 
 
-def sender_stats(pool, revision, bs, route_hash, run_name, verify_landing=None):
+def sender_stats(pool, revision, bs, route_hash, run_name, verify_landing=None, ordered_landing=False):
     def read(index):
         command = shlex.join(["python3", "-", revision, str(bs), str(index * 16), route_hash, run_name,
-                              json.dumps(verify_landing, separators=(',', ':'))])
+                              json.dumps(verify_landing, separators=(',', ':')), json.dumps(ordered_landing)])
         return json.loads(benchmark.ssh(HOSTS[index], command, payload=READ_TIMINGS.encode(),
                                         timeout=180, stage=f"BS{bs} send timing"))
 

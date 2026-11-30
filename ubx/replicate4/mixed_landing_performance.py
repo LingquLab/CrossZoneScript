@@ -72,7 +72,8 @@ def main(args):
             assert summary['passed'] and summary['verified_ranks'] == 32
             assert summary['clock_aligned'] and summary['route_qps_verified'] == 128
             stats = rdma_send_comparison.sender_stats(pool, revision, bs, summary['route_sha256'],
-                                                      run_name, verify_landing)
+                                                      run_name, verify_landing,
+                                                      ordered_landing=args.get('ordered_landing', False))
 
             def read_traffic(index):
                 command = shlex.join(['python3', '-', str(benchmark.OUTPUT), str(16 * index), *(str(p) for p in policy)])
