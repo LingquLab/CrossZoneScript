@@ -71,6 +71,8 @@ def run(profiles, connection, temp, resume=None, workspace_base=False):
         return {host: {key: row[key] for key in ("exit", "cards", "idle", "eids", "cann", "ssh_exit", "error")
                        if key in row} for host, row in inventory.items()}
 
+    if workspace_base == "diagnose":
+        return {"revision": REVISION, "diagnosis": query(1, "diagnose", resume[0] + "/retry-workspace-base")}
     inventory = probe()
     result["preflight"] = summarized(inventory)
     if resume:

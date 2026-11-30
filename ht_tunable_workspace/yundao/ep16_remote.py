@@ -166,7 +166,15 @@ def diagnose(path):
                 "rootinfo": r"RootInfo preparation failed", "udma_init": r"UDMA init failed",
                 "udma_qp": r"(?:jetty|QP).*(?:failed|error)", "workspace": r"workspace registration",
                 "communicator": r"\bcommunicator\b"}
+    pipeline = re.findall(r"(?m)^complete pipeline:\s*(-?\d+)\s*$", text)
+    diagnostic = [(label, len(re.findall(pattern, text, re.I))) for label, pattern in (
+        ("fullmesh_unavailable", r"fullmesh registration unavailable|fullmesh.*not support"),
+        ("kernel_registration", r"register(?:ing|ed)? (?:kernel|function)|rtDevBinaryRegister|rtFunctionRegister"),
+        ("launch_runtime", r"rtKernelLaunchWithFlagV2 failed"),
+        ("object_missing", r"kernel (?:object|binary).*not found|cannot open.*kernel"),
+        ("runtime_failed", r"rtKernelLaunchWithFlagV2 failed, ret=\d+"))]
     return {"markers": [name for name, pattern in patterns.items() if re.search(pattern, text, re.I)],
+            "pipeline_codes": list(map(int, pipeline)), "diagnostics": [item for item in diagnostic if item[1]],
             "return_codes": [int(value) for value in re.findall(r"(?:ret|code)\s*[:=]\s*(-\d+)", text)][-6:]}
 
 
