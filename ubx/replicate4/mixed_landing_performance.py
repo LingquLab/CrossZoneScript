@@ -52,10 +52,12 @@ def main(args):
             assert bs in (64, 128)
             saved = destination / f'replicate4-rdma-two-groups-bs{bs}-{revision[:7]}-83-86' / 'summary.json'
             run_name = f'full-bs{bs}-f50-{run_suffix}'
+            default_ports = [32200, 34000, 35500, 37000, 39000] if bs == 64 else [
+                33200, 34550, 36050, 38000, 40200,
+            ]
             summary = retest_two_groups.main(dict(
                 bs=bs, hosts=HOSTS, gid_indexes=gid_indexes,
-                revision=revision, ports=[32200, 34000, 35500, 37000, 39000] if bs == 64 else
-                [33200, 34550, 36050, 38000, 40200], idle_wait=120,
+                revision=revision, ports=args.get('ports', default_ports), idle_wait=120,
                 run_name=run_name, route_mode='replicate4', route_blocks_per_round=1,
                 destination=str(destination), verify_trace_identity=False,
                 output_layout='receiver_global_expert_order_v1',
