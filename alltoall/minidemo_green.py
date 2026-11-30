@@ -15,7 +15,8 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--args-file", type=Path, required=True)
     request = json.loads(parser.parse_args().args_file.read_text(encoding="utf-8"))
-    files = ("sst_green_image.py", "minidemo_remote.py", "minidemo_probe_case.py", "minidemo_aicore.cpp")
+    files = ("sst_green_image.py", "minidemo_remote.py", "minidemo_probe_case.py", "minidemo_aicore.cpp",
+             "minidemo_check.py")
     payload = io.BytesIO()
     with tarfile.open(fileobj=payload, mode="w") as archive:
         for name in files:

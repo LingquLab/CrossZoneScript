@@ -1,0 +1,59 @@
+"""Validate fixed TileXR probe outputs by physical GM address."""
+
+import json
+from pathlib import Path
+import re
+import struct
+import sys
+
+
+def read_output(directory, name, address, size, rank=0):
+    choices = {}
+    pattern = re.compile(rf"david_{rank}_die([12])_{re.escape(name)}\.bin")
+    for path in directory.glob(f"*{name}.bin"):
+        match = pattern.fullmatch(path.name)
+        if match is None:
+            continue
+        die = int(match[1])
+        with path.open("rb") as source:
+            for record in iter(lambda: source.read(520), b""):
+                if len(record) != 520:
+                    raise ValueError(f"Bad record length in {path}")
+                start = struct.unpack_from("<Q", record)[0]
+                owner = 1 + (((start >> 9) ^ (start >> 16) ^ (start >> 23)) & 1)
+                if owner == die:
+                    choices[start] = record[8:]
+    start = address & ~511
+    pages = b"".join(choices[page] for page in range(start, address + size, 512))
+    return pages[address - start:address - start + size]
+
+
+def observe(case, expected):
+    kind = expected["kind"]
+    raw = read_output(case / "bin", "probeResult", 0x100000200,
+                      2048 if kind == "jetty" else 4 if kind == "sdma" else 16,
+                      1 if kind == "udma" else 0)
+    if kind == "jetty":
+        return [i for i in range(32) if raw[i * 64:(i + 1) * 64] != bytes([0xa5]) * 64]
+    words = list(struct.unpack("<" + "I" * (len(raw) // 4), raw))
+    if kind != "udma":
+        return words
+    golden = (case / "payload.golden").read_bytes()
+    payload = read_output(case / "bin", "peerPayload", 0x200002604, len(golden))
+    mismatch = next((i for i, (actual, want) in enumerate(zip(payload, golden)) if actual != want), None)
+    return {"status": words, "first_mismatch": mismatch,
+            "actual": payload[mismatch] if mismatch is not None else None,
+            "golden": golden[mismatch] if mismatch is not None else None}
+
+
+def main():
+    case = Path(__file__).resolve().parent
+    expected = json.loads((case / "expected.json").read_text())
+    observed = observe(case, expected)
+    match = observed == expected["observed"]
+    print(json.dumps({"observed": observed, "expected": expected["observed"], "matches": match}))
+    return 0 if match else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -128,7 +128,7 @@ extern "C" __global__ __aicore__ void tilexr_sst_minidemo()
     const auto input = reinterpret_cast<const __gm__ uint8_t *>(0x200000000ULL);
     AscendC::TPipe pipe;
     AscendC::TBuf<AscendC::TPosition::VECCALC> wqe, read, write, output;
-    pipe.InitBuffer(wqe, 64U);
+    pipe.InitBuffer(wqe, TILEXR_UDMA_WQE_SCRATCH_BYTES);
     pipe.InitBuffer(read, 64U);
     pipe.InitBuffer(write, 64U);
     pipe.InitBuffer(output, 32U);

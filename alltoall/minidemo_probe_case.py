@@ -13,6 +13,7 @@ from zipfile import ZipFile
 import yaml
 
 from minidemo_remote import ARCHIVE, manifest_levels, prepare_case, write_json
+from minidemo_check import observe
 from sst_green_image import run_image
 
 
@@ -160,7 +161,12 @@ def run_probe(name):
         command = ["/bin/bash", "-lc", "source /opt/sim/cann-env.sh && source /opt/sim/sst-env.sh && "
                    "cd /work/case && exec sst -n 8 ./test_UBusSim.py"]
         result["exit"], result["launcher"] = run_image(work, command, suite / "sim.log", 130)
-        result["observed"] = analyze(suite, report_size)
+        semantic = {1: "queue", 2: "jetty", 3: "sdma", 4: "udma"}[kind]
+        try:
+            result["observed"] = observe(suite, {"kind": semantic})
+        except KeyError as missing:
+            result["missing_dump_address"] = str(missing)
+            result["observed"] = analyze(suite, report_size)
         if result["exit"]:
             result["tail"] = (suite / "sim.log").read_text(errors="replace").splitlines()[-3:]
     except (ValueError, OSError, subprocess.SubprocessError) as error:
