@@ -21,6 +21,7 @@ ROOT = PurePosixPath("/root/ubx-" + LABEL)
 PORT = 32500
 DEFAULT_HOSTS = HOSTS
 GID_INDEXES = {}
+PAYLOAD_LANDING = None
 VERIFY_TRACE_IDENTITY = True
 ROUTE_MODE = "replicate4"
 ROUTE_BLOCKS_PER_ROUND = 2
@@ -112,8 +113,13 @@ def controller(index, action):
             benchmark.RUNTIME_INSTALL / "lib", benchmark.RUNTIME_INSTALL / "lib64", ROOT / "dispatch-build"))
         gid = GID_INDEXES.get(HOSTS[index])
         gid_env = f"export TILEXR_RDMA_GID_INDEX={gid} && " if gid is not None else ""
+        landing_env = ""
+        if PAYLOAD_LANDING is not None:
+            single, double = PAYLOAD_LANDING
+            landing_env = (f"export UBX_SINGLE_PACKET_DUAL_PERCENT={single} "
+                           f"UBX_DOUBLE_PACKET_DUAL_PERCENT={double} && ")
         command = shlex.join(["bash", "-lc",
-                              f"source {TOOLKIT} >/dev/null && {gid_env}"
+                              f"source {TOOLKIT} >/dev/null && {gid_env}{landing_env}"
                               f'export LD_LIBRARY_PATH={shlex.quote(lib)}:"${{LD_LIBRARY_PATH:-}}" && exec {command}'])
     rounds = (HERE / "round_count.py").read_text().split('if __name__ == "__main__":', 1)[0]
     remote = (HERE / "run_remote.py").read_text().replace('"90.90.93.188"', f'"{HOSTS[0]}"')
@@ -222,6 +228,10 @@ def collect(pool, destination, output_layout=None, bs=32):
 
 def main(args):
     global HOSTS, LABEL, PORT, GID_INDEXES, REVISION, ROOT, VERIFY_TRACE_IDENTITY, ROUTE_MODE, ROUTE_BLOCKS_PER_ROUND
+    global PAYLOAD_LANDING
+    PAYLOAD_LANDING = args.get("payload_landing")
+    if PAYLOAD_LANDING is not None:
+        assert len(PAYLOAD_LANDING) == 2 and all(type(p) is int and 0 <= p <= 100 for p in PAYLOAD_LANDING)
     VERIFY_TRACE_IDENTITY = args.get("verify_trace_identity", True)
     ROUTE_MODE = args.get("route_mode", "replicate4")
     ROUTE_BLOCKS_PER_ROUND = int(args.get("route_blocks_per_round", 2))

@@ -19,8 +19,9 @@ import struct
 import sys
 from pathlib import Path
 
-revision, bs, first, route_hash, name = sys.argv[1:]
+revision, bs, first, route_hash, name, policy_arg = sys.argv[1:]
 bs, first = int(bs), int(first)
+policy = json.loads(policy_arg)
 root = Path('/root/ubx-replicate4-rdma-two-groups-bs32-' + revision[:7])
 prefix = f'full-bs{bs}-f50'
 runs = [root / name] if name != '-' else sorted(root.glob(prefix + '*'))
@@ -41,13 +42,70 @@ for output in reversed(runs):
 else:
     raise RuntimeError('No matching saved full-profile run')
 
+def expected_batches(directory, rank):
+    # Rebuild first-round packets from this rank's slice of the verified route fixture.
+    with (directory / 'expert_ids.bin').open('rb') as routes:
+        routes.seek(rank * bs * 8 * 4)
+        experts = struct.unpack(f'<{bs * 8}I', routes.read(bs * 8 * 4))
+    hits = []
+    for start in range(0, len(experts), 8):
+        mask = 0
+        for expert in experts[start:start + 8]:
+            group = expert // 96
+            if group < 4 and group // 2 != rank // 16:
+                mask |= 1 << (group % 2)
+        hits.append(mask)
+    direct = hits.copy()
+    home_bit = 1 << (rank % 16 // 8)
+    paired_both = paired_single = 0
+    token = 0
+    while token < bs:
+        mask = hits[token]
+        length = 1 + (mask != 0 and token + 1 < bs and hits[token + 1] == mask)
+        if mask == 3:
+            salt = rank * 128 + token
+            bucket = ((salt ^ (salt >> 7)) * 0x9e3779b9) & 0xffffffff
+            bucket = (bucket ^ (bucket >> 16)) % 100
+            use_single = bucket >= policy[length - 1]
+            paired_both += length == 2
+            paired_single += length == 2 and use_single
+            if use_single:
+                direct[token:token + length] = [home_bit] * length
+        token += length
+    mirrors = [a != b for a, b in zip(hits, direct)]
+    batches = []
+    for bit in (1, 2):
+        packets = []
+        token = 0
+        while token < bs:
+            if not direct[token] & bit:
+                token += 1
+                continue
+            length = 1 + (token + 1 < bs and bool(direct[token + 1] & bit))
+            packets.append((length, any(mirrors[token:token + length])))
+            token += length
+        width, remainder = divmod(len(packets), 8)
+        for owner in range(8):
+            start = owner * width + min(owner, remainder)
+            part = packets[start:start + width + (owner < remainder)]
+            first = [length for length, mirror in part if mirror]
+            second = [length for length, mirror in part if not mirror]
+            batches.append([(len(batch), sum(batch)) for batch in (first, second) if batch])
+    return batches, (paired_both, paired_single, sum(mirrors))
+
+
 metrics = {key: [[] for _ in range(50)] for key in (
     'planning', 'relay_planning', 'wqe_metadata', 'submit', 'cq_wait', 'doorbell_to_cq', 'rank_span',
     'entry_first_doorbell', 'entry_last_doorbell', 'split_entry_first_doorbell', 'split_doorbell_gap')}
 tokens = 0
+landing_counts = [0, 0, 0]
+verified_priority_batches = 0
 event_ids = {12, 13, 34, 35, 38, 39, 108, 115, 116}
 for rank in range(first, first + 16):
     directory = output / f'rank{rank}'
+    if policy is not None:
+        expected, ranks_counts = expected_batches(directory, rank)
+        landing_counts = [a + b for a, b in zip(landing_counts, ranks_counts)]
     queues = json.loads((directory / 'rdma-queues.json').read_text())
     assert len(queues) == 16 and all(q['error'] == 0 and q['producer'] == q['completed'] for q in queues)
     for q in queues:
@@ -83,13 +141,19 @@ for rank in range(first, first + 16):
                 assert len(raw_events) == count * 16
                 events = {}
                 doorbells = []
+                batches = []
                 for packed, stamp in struct.iter_unpack('<QQ', raw_events):
                     event = packed & 0xffff
                     if event == 108:
                         doorbells.append(stamp)
+                    if event == 114 and policy is not None:
+                        batches.append(((packed >> 16) & 0xffff, (packed >> 32) & 0xffff))
                     if event in event_ids:
                         # 同核随后接收机内数据，接收规划复用 12/13。取首次发送规划。
                         events.setdefault(event, stamp)
+                if policy is not None:
+                    assert batches == expected[core['core']] and len(doorbells) == len(batches), (rank, i, core['core'])
+                    verified_priority_batches += len(batches) == 2
                 assert events[12] <= events[13]
                 metrics['planning'][i].append(events[13] - events[12])
                 if 34 not in events:
@@ -110,19 +174,24 @@ for rank in range(first, first + 16):
                 metrics['cq_wait'][i].append(events[39] - events[38])
                 metrics['doorbell_to_cq'][i].append(events[39] - events[108])
 assert tokens % 60 == 0
-print(json.dumps(dict(run=output.name, tokens=tokens // 60, metrics=metrics), separators=(',', ':')))
+print(json.dumps(dict(run=output.name, tokens=tokens // 60, metrics=metrics,
+    landing_counts=landing_counts, verified_priority_batches=verified_priority_batches), separators=(',', ':')))
 """
 
 
-def sender_stats(pool, revision, bs, route_hash, run_name):
+def sender_stats(pool, revision, bs, route_hash, run_name, verify_landing=None):
     def read(index):
-        command = shlex.join(["python3", "-", revision, str(bs), str(index * 16), route_hash, run_name])
+        command = shlex.join(["python3", "-", revision, str(bs), str(index * 16), route_hash, run_name,
+                              json.dumps(verify_landing, separators=(',', ':'))])
         return json.loads(benchmark.ssh(HOSTS[index], command, payload=READ_TIMINGS.encode(),
                                         timeout=180, stage=f"BS{bs} send timing"))
 
     halves = list(pool.map(read, range(2)))
     assert halves[0]["run"] == halves[1]["run"]
     result = {"run": halves[0]["run"], "tokens_per_host": [host["tokens"] for host in halves]}
+    if verify_landing is not None:
+        result["landing_counts"] = [sum(values) for values in zip(*(host["landing_counts"] for host in halves))]
+        result["verified_priority_batches"] = sum(host["verified_priority_batches"] for host in halves)
     for metric in halves[0]["metrics"]:
         rounds = [a + b for a, b in zip(*(host["metrics"][metric] for host in halves))]
         rounds = [samples for samples in rounds if samples]

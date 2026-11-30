@@ -16,12 +16,13 @@ from pathlib import Path
 import sys
 
 output, first = Path(sys.argv[1]), int(sys.argv[2])
+policy = tuple(map(int, sys.argv[3:]))
 stats = dict(rdma_bytes=0, rdma_wqes=0, mirror_bytes=0, mirror_tokens=0,
              single_packets=0, double_packets=0)
 for rank in range(first, first + 16):
     directory = output / f'rank{rank}'
     row = json.loads((directory / 'rounds.jsonl').read_text().splitlines()[-1])
-    assert (row['single_dual_percent'], row['double_dual_percent']) == (0, 100)
+    assert (row['single_dual_percent'], row['double_dual_percent']) == policy
     queues = json.loads((directory / 'rdma-queues.json').read_text())
     assert len(queues) == 16 and all(q['error'] == 0 for q in queues)
     for key in ('payload_bytes', 'payload_wqes'):
@@ -43,6 +44,9 @@ def main(args):
     assert destination.is_absolute()
     destination.mkdir(parents=True, exist_ok=True)
     revision = args['revision']
+    policy = args.get('policy', [0, 100])
+    assert len(policy) == 2 and all(type(p) is int and 0 <= p <= 100 for p in policy)
+    verify_landing = policy if args.get('verify_landing') else None
     retest_two_groups.TOOLKIT = '/usr/local/Ascend/cann-9.3.0/set_env.sh'
     gid_indexes = args.get('gid_indexes', {HOSTS[0]: 2, HOSTS[1]: 1})
     run_suffix = args.get('run_suffix', 'mixed-landing')
@@ -63,14 +67,15 @@ def main(args):
                 output_layout='receiver_global_expert_order_v1',
                 mode='collect' if saved.is_file() else args.get('mode', 'initial'),
                 saved_summary=saved if saved.is_file() else None,
-                reuse_staged=args.get('reuse_staged', False),
+                reuse_staged=args.get('reuse_staged', False), payload_landing=policy,
             ))
             assert summary['passed'] and summary['verified_ranks'] == 32
             assert summary['clock_aligned'] and summary['route_qps_verified'] == 128
-            stats = rdma_send_comparison.sender_stats(pool, revision, bs, summary['route_sha256'], run_name)
+            stats = rdma_send_comparison.sender_stats(pool, revision, bs, summary['route_sha256'],
+                                                      run_name, verify_landing)
 
             def read_traffic(index):
-                command = shlex.join(['python3', '-', str(benchmark.OUTPUT), str(16 * index)])
+                command = shlex.join(['python3', '-', str(benchmark.OUTPUT), str(16 * index), *(str(p) for p in policy)])
                 return json.loads(benchmark.ssh(
                     HOSTS[index], command, payload=READ_TRAFFIC.encode(), timeout=45,
                     stage=f'BS{bs} traffic accounting',
@@ -83,7 +88,14 @@ def main(args):
                 split_stats = stats.get('split_doorbell_gap')
                 split_samples = split_stats['all']['samples'] if split_stats else 0
                 assert split_samples == 50 * args['expected_split_qps'][str(bs)]
-            report = dict(summary, sender_timing=stats, traffic_per_round_by_host=traffic)
+            landing_evidence = {}
+            if verify_landing is not None:
+                paired, single, mirrors = stats['landing_counts']
+                assert mirrors == sum(item['mirror_tokens'] for item in traffic)
+                landing_evidence = dict(dual_group_pairs=paired, pairs_sent_single=single,
+                                        verified_priority_batches=stats['verified_priority_batches'])
+            report = dict(summary, sender_timing=stats, traffic_per_round_by_host=traffic,
+                          policy=policy, **landing_evidence)
             (saved.parent / 'mixed-landing-performance.json').write_text(
                 json.dumps(report, indent=2) + '\n', encoding='utf-8')
             results[bs] = dict(
@@ -102,10 +114,10 @@ def main(args):
                     timing(stats, 'split_entry_first_doorbell'), timing(stats, 'split_doorbell_gap')]
                     if 'split_doorbell_gap' in stats else None),
                 rdma_tokens=stats['tokens_per_host'],
-                traffic=traffic, traces=summary['trace_count'],
+                traffic=traffic, traces=summary['trace_count'], **landing_evidence,
             )
     print(json.dumps(dict(revision=revision, clock_aligned=True, ranks=32, warmup=10, measured=50,
-                          policy=[0, 100], cases=results, green_results=str(destination)),
+                          policy=policy, cases=results, green_results=str(destination)),
                      separators=(',', ':')))
 
 
