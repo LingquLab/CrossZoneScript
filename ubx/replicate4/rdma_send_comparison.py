@@ -19,10 +19,12 @@ import struct
 import sys
 from pathlib import Path
 
-revision, bs, first, route_hash, name, policy_arg, ordered_arg = sys.argv[1:]
+revision, bs, first, route_hash, name, policy_arg, ordered_arg, offload_arg = sys.argv[1:]
 bs, first = int(bs), int(first)
 policy = json.loads(policy_arg)
 ordered_landing = json.loads(ordered_arg)
+offloaded = json.loads(offload_arg)
+sender_cores = list(range(16)) + (list(range(28, 40)) if offloaded else [])
 root = Path('/root/ubx-replicate4-rdma-two-groups-bs32-' + revision[:7])
 prefix = f'full-bs{bs}-f50'
 runs = [root / name] if name != '-' else sorted(root.glob(prefix + '*'))
@@ -85,6 +87,8 @@ def expected_batches(directory, rank):
             direct[head:head + length] = [home_bit] * length
     mirrors = [a != b for a, b in zip(hits, direct)]
     batches = []
+    forwarding = []
+    forward_slots = set()
     for bit in (1, 2):
         packets = []
         token = 0
@@ -93,7 +97,13 @@ def expected_batches(directory, rank):
                 token += 1
                 continue
             length = 1 + (token + 1 < bs and bool(direct[token + 1] & bit))
-            packets.append((length, any(mirrors[token:token + length])))
+            forward = bit == home_bit and any(mirrors[token:token + length])
+            if forward:
+                forward_slots.update(token + slot for slot in range(length))
+            if offloaded and forward:
+                forwarding.append(length)
+            else:
+                packets.append((length, forward))
             token += length
         width, remainder = divmod(len(packets), 8)
         for owner in range(8):
@@ -102,23 +112,41 @@ def expected_batches(directory, rank):
             first = [length for length, mirror in part if mirror]
             second = [length for length, mirror in part if not mirror]
             batches.append([(len(batch), sum(batch)) for batch in (first, second) if batch])
-    return batches, (paired_both, paired_single, sum(mirrors))
+    if offloaded:
+        width, remainder = divmod(len(forwarding), 12)
+        for owner in range(12):
+            start = owner * width + min(owner, remainder)
+            part = forwarding[start:start + width + (owner < remainder)]
+            batches.append([(len(part), sum(part))] if part else [])
+    return batches, (paired_both, paired_single, sum(mirrors)), forward_slots
 
 
 metrics = {key: [[] for _ in range(50)] for key in (
     'planning', 'relay_planning', 'wqe_metadata', 'submit', 'cq_wait', 'doorbell_to_cq', 'rank_span',
-    'entry_first_doorbell', 'entry_last_doorbell', 'split_entry_first_doorbell', 'split_doorbell_gap')}
+        'entry_first_doorbell', 'entry_last_doorbell', 'split_entry_first_doorbell', 'split_doorbell_gap',
+    'forward_planning', 'forward_submit', 'forward_first_doorbell', 'forward_first_relay_load',
+    'forward_first_relay_load_rank_entry')}
 tokens = 0
 landing_counts = [0, 0, 0]
 verified_priority_batches = 0
+verified_forward_batches = 0
+forward_wqes = 0
 event_ids = {12, 13, 34, 35, 38, 39, 108, 115, 116}
 for rank in range(first, first + 16):
     directory = output / f'rank{rank}'
     if policy is not None:
-        expected, ranks_counts = expected_batches(directory, rank)
+        batches, ranks_counts, _ = expected_batches(directory, rank)
+        assert len(batches) == len(sender_cores)
+        expected = dict(zip(sender_cores, batches))
         landing_counts = [a + b for a, b in zip(landing_counts, ranks_counts)]
+        if offloaded:
+            forward_wqes += sum(count for core in sender_cores[16:] for count, _ in expected[core])
+    if offloaded:
+        _, _, source_slots = expected_batches(directory, rank ^ 16)
+        incoming = {slot + (rank % 16 // 8) * bs for slot in source_slots}
     queues = json.loads((directory / 'rdma-queues.json').read_text())
-    assert len(queues) == 16 and all(q['error'] == 0 and q['producer'] == q['completed'] for q in queues)
+    assert [q['sender_core'] for q in queues] == sender_cores
+    assert all(q['error'] == 0 and q['producer'] == q['completed'] for q in queues)
     for q in queues:
         if 'payload_tokens' in q:
             tokens += q['payload_tokens']
@@ -134,8 +162,9 @@ for rank in range(first, first + 16):
                 rank, bs, i + 10, route_hash, 1000000000)
             cores = row['cores']
             assert [c['core'] for c in cores] == list(range(56))
-            metrics['rank_span'][i].append(max(c['profile']['end'] for c in cores) -
-                                            min(c['profile']['start'] for c in cores))
+            rank_entry = min(c['profile']['start'] for c in cores)
+            metrics['rank_span'][i].append(max(c['profile']['end'] for c in cores) - rank_entry)
+            forward_loads = []
             for core in cores[16:40]:
                 raw.seek(core['event_offset'])
                 count = core['profile']['count']
@@ -145,7 +174,21 @@ for rank in range(first, first + 16):
                         if packed & 0xffff in (12, 13)]
                 assert len(plan) == 2 and plan[0] <= plan[1]
                 metrics['relay_planning'][i].append(plan[1] - plan[0])
-            for core in cores[:16]:
+                if offloaded and incoming:
+                    decoded = list(struct.iter_unpack('<QQ', data))
+                    watch = next((stamp for packed, stamp in decoded if packed & 0xffff == 1004), None)
+                    if watch is not None:
+                        arrival = next((stamp for packed, stamp in decoded if packed & 0xffff == 62
+                                        and (packed >> 16) & 0xffff in incoming and stamp >= watch), None)
+                        if arrival is not None:
+                            forward_loads.append((arrival, watch))
+            if forward_loads:
+                arrival, watch = min(forward_loads)
+                metrics['forward_first_relay_load'][i].append(arrival - watch)
+                metrics['forward_first_relay_load_rank_entry'][i].append(arrival - rank_entry)
+            forward_doorbells = []
+            for core_id in sender_cores:
+                core = cores[core_id]
                 raw.seek(core['event_offset'])
                 count = core['profile']['count']
                 raw_events = raw.read(count * 16)
@@ -159,13 +202,25 @@ for rank in range(first, first + 16):
                         doorbells.append(stamp)
                     if event == 114 and policy is not None:
                         batches.append(((packed >> 16) & 0xffff, (packed >> 32) & 0xff))
-                    if event in event_ids:
+                    if event in event_ids or (core_id >= 28 and event in (1552, 1553, 1554, 1555)):
                         # 同核随后接收机内数据，接收规划复用 12/13。取首次发送规划。
                         events.setdefault(event, stamp)
                 if policy is not None:
                     assert batches == expected[core['core']] and len(doorbells) == len(batches), (
                         rank, i + 10, core['core'], batches, expected[core['core']], len(doorbells))
                     verified_priority_batches += len(batches) == 2
+                if core_id >= 28:
+                    assert 1552 in events and events[1552] <= events[1553]
+                    metrics['forward_planning'][i].append(events[1553] - events[1552])
+                    if doorbells:
+                        assert len(doorbells) == 1
+                        assert events[1553] <= events[1554] <= doorbells[0] <= events[1555]
+                        metrics['forward_submit'][i].append(events[1555] - events[1554])
+                        forward_doorbells.append(doorbells[0] - rank_entry)
+                        verified_forward_batches += 1
+                    else:
+                        assert 1554 not in events and 1555 not in events
+                    continue
                 assert events[12] <= events[13]
                 metrics['planning'][i].append(events[13] - events[12])
                 if 34 not in events:
@@ -185,16 +240,22 @@ for rank in range(first, first + 16):
                 metrics['submit'][i].append(events[35] - events[34])
                 metrics['cq_wait'][i].append(events[39] - events[38])
                 metrics['doorbell_to_cq'][i].append(events[39] - events[108])
+            if forward_doorbells:
+                metrics['forward_first_doorbell'][i].append(min(forward_doorbells))
+            if offloaded and incoming:
+                assert forward_loads, (rank, i)
 assert tokens % 60 == 0
 print(json.dumps(dict(run=output.name, tokens=tokens // 60, metrics=metrics,
-    landing_counts=landing_counts, verified_priority_batches=verified_priority_batches), separators=(',', ':')))
+    landing_counts=landing_counts, verified_priority_batches=verified_priority_batches,
+    verified_forward_batches=verified_forward_batches, forward_wqes=forward_wqes), separators=(',', ':')))
 """
 
 
-def sender_stats(pool, revision, bs, route_hash, run_name, verify_landing=None, ordered_landing=False):
+def sender_stats(pool, revision, bs, route_hash, run_name, verify_landing=None, ordered_landing=False, offloaded=False):
     def read(index):
         command = shlex.join(["python3", "-", revision, str(bs), str(index * 16), route_hash, run_name,
-                              json.dumps(verify_landing, separators=(',', ':')), json.dumps(ordered_landing)])
+                              json.dumps(verify_landing, separators=(',', ':')), json.dumps(ordered_landing),
+                              json.dumps(offloaded)])
         return json.loads(benchmark.ssh(HOSTS[index], command, payload=READ_TIMINGS.encode(),
                                         timeout=180, stage=f"BS{bs} send timing"))
 
@@ -204,6 +265,9 @@ def sender_stats(pool, revision, bs, route_hash, run_name, verify_landing=None, 
     if verify_landing is not None:
         result["landing_counts"] = [sum(values) for values in zip(*(host["landing_counts"] for host in halves))]
         result["verified_priority_batches"] = sum(host["verified_priority_batches"] for host in halves)
+    if offloaded:
+        for key in ('verified_forward_batches', 'forward_wqes'):
+            result[key] = sum(host[key] for host in halves)
     for metric in halves[0]["metrics"]:
         rounds = [a + b for a, b in zip(*(host["metrics"][metric] for host in halves))]
         rounds = [samples for samples in rounds if samples]

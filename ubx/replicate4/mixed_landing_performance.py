@@ -16,7 +16,9 @@ from pathlib import Path
 import sys
 
 output, first = Path(sys.argv[1]), int(sys.argv[2])
-policy = tuple(map(int, sys.argv[3:]))
+policy = tuple(map(int, sys.argv[3:5]))
+offloaded = json.loads(sys.argv[5])
+sender_cores = list(range(16)) + (list(range(28, 40)) if offloaded else [])
 stats = dict(rdma_bytes=0, rdma_wqes=0, mirror_bytes=0, mirror_tokens=0,
              single_packets=0, double_packets=0)
 for rank in range(first, first + 16):
@@ -24,7 +26,11 @@ for rank in range(first, first + 16):
     row = json.loads((directory / 'rounds.jsonl').read_text().splitlines()[-1])
     assert (row['single_dual_percent'], row['double_dual_percent']) == policy
     queues = json.loads((directory / 'rdma-queues.json').read_text())
-    assert len(queues) == 16 and all(q['error'] == 0 for q in queues)
+    assert [q['sender_core'] for q in queues] == sender_cores and all(q['error'] == 0 for q in queues)
+    if offloaded:
+        forwarded = sum(q['payload_wqes'] for q in queues[16:])
+        assert forwarded % 60 == 0
+        stats['forward_wqes'] = stats.get('forward_wqes', 0) + forwarded // 60
     for key in ('payload_bytes', 'payload_wqes'):
         total = sum(q[key] for q in queues)
         assert total % 60 == 0
@@ -46,7 +52,9 @@ def main(args):
     revision = args['revision']
     policy = args.get('policy', [0, 100])
     assert len(policy) == 2 and all(type(p) is int and 0 <= p <= 100 for p in policy)
+    offloaded = args.get('offloaded_forwarding', False)
     verify_landing = policy if args.get('verify_landing') else None
+    assert not offloaded or verify_landing is not None
     retest_two_groups.TOOLKIT = '/usr/local/Ascend/cann-9.3.0/set_env.sh'
     gid_indexes = args.get('gid_indexes', {HOSTS[0]: 2, HOSTS[1]: 1})
     run_suffix = args.get('run_suffix', 'mixed-landing')
@@ -73,10 +81,10 @@ def main(args):
             assert summary['clock_aligned'] and summary['route_qps_verified'] == 128
             stats = rdma_send_comparison.sender_stats(pool, revision, bs, summary['route_sha256'],
                                                       run_name, verify_landing,
-                                                      ordered_landing=args.get('ordered_landing', False))
+                                                      ordered_landing=args.get('ordered_landing', False), offloaded=offloaded)
 
             def read_traffic(index):
-                command = shlex.join(['python3', '-', str(benchmark.OUTPUT), str(16 * index), *(str(p) for p in policy)])
+                command = shlex.join(['python3', '-', str(benchmark.OUTPUT), str(16 * index), *(str(p) for p in policy), json.dumps(offloaded)])
                 return json.loads(benchmark.ssh(
                     HOSTS[index], command, payload=READ_TRAFFIC.encode(), timeout=45,
                     stage=f'BS{bs} traffic accounting',
@@ -95,6 +103,12 @@ def main(args):
                 assert mirrors == sum(item['mirror_tokens'] for item in traffic)
                 landing_evidence = dict(dual_group_pairs=paired, pairs_sent_single=single,
                                         verified_priority_batches=stats['verified_priority_batches'])
+            if offloaded:
+                assert stats['forward_wqes'] == sum(item['forward_wqes'] for item in traffic)
+                assert stats['forward_wqes'] == args['expected_forward_wqes'][str(bs)]
+                assert stats['verified_priority_batches'] == 0
+                landing_evidence.update(forward_wqes=stats['forward_wqes'],
+                                        verified_forward_batches=stats['verified_forward_batches'])
             report = dict(summary, sender_timing=stats, traffic_per_round_by_host=traffic,
                           policy=policy, **landing_evidence)
             (saved.parent / 'mixed-landing-performance.json').write_text(
@@ -117,6 +131,10 @@ def main(args):
                 rdma_tokens=stats['tokens_per_host'],
                 traffic=traffic, traces=summary['trace_count'], **landing_evidence,
             )
+            if offloaded:
+                results[bs]['forward_us'] = {key: timing(stats, key) for key in (
+                    'forward_planning', 'forward_submit', 'forward_first_doorbell',
+                    'forward_first_relay_load_rank_entry')}
     print(json.dumps(dict(revision=revision, clock_aligned=True, ranks=32, warmup=10, measured=50,
                           policy=policy, cases=results, green_results=str(destination)),
                      separators=(',', ':')))
