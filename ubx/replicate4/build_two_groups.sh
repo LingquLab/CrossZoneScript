@@ -9,7 +9,7 @@ trap 'code=$?; printf "%s %s\n" "$phase" "$code" > "$root/build-status.txt"; exi
 
 runtime_revision=0797410beab1da40800611affc9c512cd42525ba
 clock_revision=3c7195b5fc8bc1584fcb05f891bc32d07e359dff
-toolkit=/usr/local/Ascend/cann-9.2.T101/set_env.sh
+toolkit=${4:-/usr/local/Ascend/cann-9.2.T101/set_env.sh}
 set +u
 source "$toolkit"
 set -u
@@ -17,6 +17,13 @@ set -u
 phase=verify-staged-sources
 printf '%s  %s\n' "$source_digest" "$root/staged-input/sources.tar" | sha256sum --check --status
 tar -xf "$root/staged-input/sources.tar" -C "$root"
+python3 - "$root/source.tar.gz" "$revision" <<'PY_ARCHIVE'
+import sys
+import tarfile
+
+with tarfile.open(sys.argv[1], "r:gz") as archive:
+    assert archive.pax_headers.get("comment") == sys.argv[2], "staged operator revision"
+PY_ARCHIVE
 for source_dir in source runtime-source clock-source; do
     mkdir -p "$root/$source_dir"
     tar -xzf "$root/$source_dir.tar.gz" -C "$root/$source_dir"

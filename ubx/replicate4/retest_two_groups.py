@@ -52,24 +52,40 @@ def build_host(host, bundle, digest):
     build.remote(host, build.SSH, peer, f"mkdir -p {ROOT} && mkdir {staging}")
     build.remote(host, build.SSH.with_name("scp.exe"), str(bundle),
                  f"{peer}:{staging}/sources.tar", timeout=300)
+    return build_staged(host, digest)
+
+
+def build_staged(host, digest):
     script = (HERE / "build_two_groups.sh").read_bytes().replace(b"\r\n", b"\n")
-    command = shlex.join(["bash", "-s", "--", str(ROOT), REVISION, digest])
+    command = shlex.join(["bash", "-s", "--", str(ROOT), REVISION, digest, TOOLKIT])
     receipt = json.loads(benchmark.ssh(host, command, payload=script, timeout=1000, stage="build"))
     assert (receipt["built"], receipt["revision"], receipt["runtime_revision"], receipt["clock_revision"]) == (
         True, REVISION, build.RUNTIME, build.CLOCK)
     return receipt
 
 
-def prepare(pool):
+def prepare(pool, reuse_staged=False):
     builds = dict(zip(HOSTS, pool.map(read_build, HOSTS)))
     missing = [host for host, receipt in builds.items() if receipt is None]
     if not missing:
         assert len({receipt["fixture_sha256"] for receipt in builds.values()}) == 1
         return
-    with tempfile.TemporaryDirectory(prefix="ubx-two-groups-", dir=Path.cwd()) as temporary:
-        bundle = build.prepare(Path(temporary).resolve())
-        digest = hashlib.sha256(bundle.read_bytes()).hexdigest()
-        builds.update(zip(missing, pool.map(lambda host: build_host(host, bundle, digest), missing)))
+    if reuse_staged:
+        def staged_digest(host):
+            archive = ROOT / "staged-input/sources.tar"
+            command = (f"test \"$(cat {ROOT}/build-status.txt)\" = 'setup 1' && "
+                       f"test ! -e {ROOT}/source && sha256sum {archive}")
+            value = benchmark.ssh(host, command, stage="read staged source digest").split()[0]
+            assert re.fullmatch(r"[0-9a-f]{64}", value)
+            return value
+
+        digest, = set(pool.map(staged_digest, missing))
+        builds.update(zip(missing, pool.map(lambda host: build_staged(host, digest), missing)))
+    else:
+        with tempfile.TemporaryDirectory(prefix="ubx-two-groups-", dir=Path.cwd()) as temporary:
+            bundle = build.prepare(Path(temporary).resolve())
+            digest = hashlib.sha256(bundle.read_bytes()).hexdigest()
+            builds.update(zip(missing, pool.map(lambda host: build_host(host, bundle, digest), missing)))
     assert len({receipt["fixture_sha256"] for receipt in builds.values()}) == 1
 
 
@@ -236,7 +252,7 @@ def main(args):
         return summary
     with ThreadPoolExecutor(max_workers=2) as pool:
         if args.get("mode", "initial") == "initial":
-            prepare(pool)
+            prepare(pool, reuse_staged=args.get("reuse_staged", False))
         if args.get("mode") != "collect":
             list(pool.map(verify_runtime_receipt, HOSTS))
             PORT = select_port(pool, args.get("ports", [PORT]))

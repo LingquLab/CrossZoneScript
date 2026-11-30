@@ -43,6 +43,7 @@ def main(args):
     assert destination.is_absolute()
     destination.mkdir(parents=True, exist_ok=True)
     revision = args['revision']
+    retest_two_groups.TOOLKIT = '/usr/local/Ascend/cann-9.3.0/set_env.sh'
     results = {}
     with ThreadPoolExecutor(2) as pool:
         for bs in args.get('batch_sizes', [64, 128]):
@@ -58,6 +59,7 @@ def main(args):
                 output_layout='receiver_global_expert_order_v1',
                 mode='collect' if saved.is_file() else args.get('mode', 'initial'),
                 saved_summary=saved if saved.is_file() else None,
+                reuse_staged=args.get('reuse_staged', False),
             ))
             assert summary['passed'] and summary['verified_ranks'] == 32
             assert summary['clock_aligned'] and summary['route_qps_verified'] == 128
