@@ -34,7 +34,7 @@ do
 done
 mkdir "$root/dev/shm"
 mount -t tmpfs -o mode=1777,size=256m,nosuid,nodev tmpfs "$root/dev/shm"
-exec chroot "$root" /usr/bin/setpriv --bounding-set=-all --inh-caps=-all +    --ambient-caps=-all --no-new-privs /usr/bin/env -i "$@"
+exec chroot "$root" /usr/bin/setpriv --bounding-set=-all --inh-caps=-all --ambient-caps=-all --no-new-privs /usr/bin/env -i "$@"
 """
 
 
