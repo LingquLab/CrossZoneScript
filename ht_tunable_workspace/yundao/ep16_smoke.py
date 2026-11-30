@@ -26,7 +26,8 @@ finally:
 
 
 def run(profiles, connection, temp, resume=None, workspace_base=False):
-    profiled = workspace_base == "timing-bs64-profile"
+    compare = workspace_base == "timing-bs64-profile-check"
+    profiled = compare or workspace_base == "timing-bs64-profile"
     timed = profiled or workspace_base in ("timing", "timing-bs64")
     code = (HERE / "ep16_remote.py").read_bytes()
     tokens = 64 if profiled or workspace_base == "timing-bs64" else 4
@@ -164,7 +165,8 @@ def run(profiles, connection, temp, resume=None, workspace_base=False):
     if any(row.get("stage") != "built" for row in builds):
         return dict(result, stage="build")
     if workspace_base and workspace_base != "kernel":
-        fixture_options = ["timing", "profile"] if profiled else ["timing"] if timed else []
+        fixture_options = (["timing", "profile", "compare"] if compare else ["timing", "profile"] if profiled
+                           else ["timing"] if timed else [])
         with ThreadPoolExecutor(2) as pool:
             result["fixture_builds"] = list(pool.map(lambda item: query(item[0], "rebuild_fixture",
                                                          item[1]["log_dir"], *fixture_options,
@@ -195,6 +197,19 @@ def run(profiles, connection, temp, resume=None, workspace_base=False):
         result["runs"] = [future.result() for future in pending]
     ranks = [rank for row in result["runs"] for rank in row.get("ranks", [])]
     result["rank_pass"] = sum(rank["passed"] for rank in ranks)
+    if compare and result["rank_pass"] == 16:
+        comparison = {"off": [], "on": []}
+        for round_ in range(4, 12):
+            slowest = max(ranks, key=lambda rank: rank["us"][round_])
+            index, active, prepare, kernel, fence = slowest["segments"][round_]
+            total = slowest["us"][round_]
+            assert int(index) == round_ and abs(total - prepare - kernel - fence) < 0.2
+            assert all(rank["segments"][round_][:2] == [index, active] for rank in ranks)
+            comparison["on" if active else "off"].append([round_, slowest["rank"], total, prepare, kernel, fence])
+        result["comparison"] = comparison
+        for run in result["runs"]:
+            run.pop("ranks")
+        return dict(result, stage="complete")
     if timed and result["rank_pass"] == 16:
         samples = [rank["us"][1:] for rank in ranks]
         slowest = [max(values) for values in zip(*samples)]

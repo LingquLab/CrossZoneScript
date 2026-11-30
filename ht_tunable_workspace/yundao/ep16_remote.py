@@ -109,7 +109,35 @@ def build(path, output="build", profile=False):
     return {"stage": "built", "log_dir": str(path)}
 
 
-def rebuild_fixture(path, timed=False, profiled=False):
+def instrument_host(original):
+    signature = 'extern "C" int TileXRMoonEpCombineHTPipelineWithOptions('
+    preamble = '''#include <acl/acl_rt.h>
+namespace {
+thread_local aclrtEvent prepareEnd = nullptr;
+thread_local aclrtEvent kernelEnd = nullptr;
+}
+extern "C" void TileXRTestPipelineEvents(aclrtEvent prepare, aclrtEvent kernel)
+{
+    prepareEnd = prepare;
+    kernelEnd = kernel;
+}
+'''
+    assert original.count(signature) == 1
+    source = original.replace(signature, preamble + signature, 1)
+    begin = '    static TileXRMoonEp::KernelRegistrationState combined;'
+    end = '    return ret ? ret : LaunchFence(*layout, *b, comm, stream);'
+    assert source.count(begin) == source.count(end) == 1
+    source = source.replace(begin, '''    if (prepareEnd && aclrtRecordEvent(prepareEnd, static_cast<aclrtStream>(stream)) != ACL_SUCCESS) {
+        return TileXR::TILEXR_ERROR_MKIRT;
+    }
+''' + begin, 1)
+    return source.replace(end, '''    if (!ret && kernelEnd && aclrtRecordEvent(kernelEnd, static_cast<aclrtStream>(stream)) != ACL_SUCCESS) {
+        return TileXR::TILEXR_ERROR_MKIRT;
+    }
+''' + end, 1)
+
+
+def rebuild_fixture(path, timed=False, profiled=False, compare=False):
     source = path / "source/tests/moonep_combine_ht/pipeline_integration.h"
     original = source.read_text()
     edits = (("workspace(layout.workspace_bytes + 1024)", "workspace(layout.workspace_bytes + 512)"),
@@ -168,19 +196,52 @@ def rebuild_fixture(path, timed=False, profiled=False):
 """
         assert candidate.count(before) == 1
         candidate = candidate.replace(before, extra + before, 1)
+    if compare:
+        edits = (('#pragma once', '#pragma once\n\nextern "C" void TileXRTestPipelineEvents(aclrtEvent, aclrtEvent);'),
+                 ('        for (uint32_t round = 0;', '''        aclrtEvent prepareEnd = nullptr, kernelEnd = nullptr;
+        Check(aclrtCreateEvent(&prepareEnd), "prepare end event");
+        Check(aclrtCreateEvent(&kernelEnd), "kernel end event");
+        TileXRTestPipelineEvents(prepareEnd, kernelEnd);
+        for (uint32_t round = 0;'''),
+                 ('            b.profiling = capture.DeviceArgs();', '''            const bool profiling = round % 4 == 1 || round % 4 == 2;
+            b.profiling = profiling ? capture.DeviceArgs() : nullptr;'''),
+                 ('            const std::string file = ', '''            float prepareMs = 0.0F, kernelMs = 0.0F, fenceMs = 0.0F;
+            Check(aclrtEventElapsedTime(&prepareMs, start, prepareEnd), "prepare elapsed");
+            Check(aclrtEventElapsedTime(&kernelMs, prepareEnd, kernelEnd), "kernel elapsed");
+            Check(aclrtEventElapsedTime(&fenceMs, kernelEnd, stop), "fence elapsed");
+            std::cout << "pipeline_segments " << round << ' ' << profiling << ' ' << prepareMs * 1000.0F
+                      << ' ' << kernelMs * 1000.0F << ' ' << fenceMs * 1000.0F << '\\n';
+            const std::string file = '''),
+                 ('            const std::string file = std::string(std::getenv("TILEXR_TEST_PROFILE_DIR")) + "/rank-" +\n'
+                  '                std::to_string(c.rank) + ".round-" + std::to_string(round) + ".records";\n'
+                  '            Require(bool(capture.Save(file)), "pipeline capture save");\n', ''),
+                 ('        Check(aclrtDestroyEvent(start),', '''        TileXRTestPipelineEvents(nullptr, nullptr);
+        Check(aclrtDestroyEvent(prepareEnd), "prepare end event destroy");
+        Check(aclrtDestroyEvent(kernelEnd), "kernel end event destroy");
+        Check(aclrtDestroyEvent(start),'''))
+        for before, after in edits:
+            assert candidate.count(before) == 1
+            candidate = candidate.replace(before, after, 1)
     source.write_text(candidate)
     try:
         if profiled:
             kernel = path / "source/src/moonep/combine_ht/kernels/combine_ht_kernel.h"
             content = kernel.read_text()
+            host = path / "source/src/moonep/combine_ht/host/combine_ht_pipeline.cpp"
+            host_content = host.read_text()
+            output = "profile-comparison-build" if compare else "profile-build"
             kernel.write_text(instrument_kernel(content))
             try:
-                compiled = build(path, "profile-build", profile=True)
+                if compare:
+                    host.write_text(instrument_host(host_content))
+                compiled = build(path, output, profile=True)
                 if compiled["stage"] != "built":
                     return compiled
-                return stage_pipeline_object(path, "profile-build")
+                return stage_pipeline_object(path, output)
             finally:
                 kernel.write_text(content)
+                if compare:
+                    host.write_text(host_content)
         with (path / "build-workspace-base.log").open("w") as log:
             proc = subprocess.run(["bash", "-c", 'source /usr/local/Ascend/cann-9.2.2/set_env.sh && exec "$@"', "--",
                                    "cmake", "--build", str(path / "build"), "--target", "tilexr_combine_ht_test", "-j2"],
@@ -216,8 +277,9 @@ def launch(path, node, endpoint, attempt):
     env = dict(os.environ, TILEXR_COMM_ID=endpoint, TILEXR_UDMA_ROOTINFO_PATH=str(info),
                TILEXR_UDMA_SHARED_QP_COUNT="32", TILEXR_UDMA_SHARED_QP_SIX_PORT_COUNT="16")
     profiled = attempt == "timing-bs64-profile"
+    compare = attempt == "timing-bs64-profile-check"
     env["TILEXR_TEST_PROFILE_DIR"] = str(logs)
-    output = "profile-build" if profiled else "build"
+    output = "profile-comparison-build" if compare else "profile-build" if profiled else "build"
     executable = path / output / "src/moonep/combine_ht/tilexr_combine_ht_test"
     timed = attempt.startswith("timing")
     tokens = "64" if attempt.startswith("timing-bs64") else "4"
@@ -227,7 +289,7 @@ def launch(path, node, endpoint, attempt):
         args = [str(executable), "--mode", "pipeline", "--world", "16", "--rank", str(rank), "--device", str(device),
                 "--tokens", tokens, "--hidden", "128", "--topk", "4", "--chunk", tokens, "--splits", "1",
                 "--intra-cores", "8", "--inter-cores", "8", "--reducers", "8", "--final-reduce-pipeline", "1",
-                "--final-blocks", "8", "--iterations", "6" if timed else "1", "--domain", "0"]
+                "--final-blocks", "8", "--iterations", "12" if compare else "6" if timed else "1", "--domain", "0"]
         log_path = logs / f"rank-{rank}.log"
         with log_path.open("w") as log:
             try:
@@ -244,7 +306,11 @@ def launch(path, node, endpoint, attempt):
                   "markers": [marker for marker in known if marker in text]}
         if timed:
             result["us"] = [float(value) for value in re.findall(r"pipeline_us=([\d.eE+\-]+) correctness=pass", text)]
-            result["passed"] = result["passed"] and len(result["us"]) == 6 and all(v > 0 for v in result["us"])
+            result["passed"] = result["passed"] and len(result["us"]) == (12 if compare else 6) and all(v > 0 for v in result["us"])
+        if compare:
+            result["segments"] = [[float(value) for value in row.split()] for row in
+                                  re.findall(r"(?m)^pipeline_segments ([\d.eE+\- ]+)$", text)]
+            result["passed"] = result["passed"] and len(result["segments"]) == 12
         return result
 
     with ThreadPoolExecutor(8) as executor:
@@ -372,7 +438,7 @@ else:
         elif action == "build":
             result = build(Path(args[0]))
         elif action == "rebuild_fixture":
-            result = rebuild_fixture(Path(args[0]), "timing" in args[1:], "profile" in args[1:])
+            result = rebuild_fixture(Path(args[0]), "timing" in args[1:], "profile" in args[1:], "compare" in args[1:])
         elif action == "stage_object":
             result = stage_pipeline_object(Path(args[0]))
         elif action == "profile_envelopes":
