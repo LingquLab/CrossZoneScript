@@ -11,6 +11,32 @@ import subprocess
 import sys
 
 
+def instrument_kernel(original):
+    boundaries = (
+        ("result = gather.StepPeers(", "send.config.waitIterations, writer, local.profiling != nullptr);"),
+        ("const uint32_t sent = drainGatherFirst ?", "writer, local.profiling != nullptr);"),
+        ("result = TileXREpHt::ReturnLocalChunkPeers(", "chunk, back);"),
+        ("const uint32_t drained = back.DrainPeers(", "begin, end);"),
+        ("TileXREpHt::InterServerSendDevice::Run(", "core - intraCores, pipe, writer);"),
+        ("const uint32_t result = GatewayReduce::Run(view, pipe, writer, local.profiling != nullptr);", ";"),
+        ("TileXREpHt::FinalReduceDevice::Run(", "finalBlocks, pipe, writer);"),
+    )
+    lower = original.index("inline void RunPipelineProducer(")
+    upper = original.index("inline void RunPipelineFence(")
+    body = original[lower:upper]
+    for index, (start, stop) in enumerate(boundaries):
+        assert body.count(start) == 1
+        begin = body.index(start)
+        end = begin + len(start) if start.endswith(";") else body.index(stop, begin) + len(stop)
+        marker = 700000 + index * 2
+        line_start = body.rfind("\n", 0, begin) + 1
+        indent = body[line_start:begin]
+        assert not indent.strip()
+        body = (body[:begin] + f"writer.RecordAt({marker}, GetSystemCycle());\n{indent}" + body[begin:end] +
+                f"\n{indent}writer.RecordAt({marker+1}, GetSystemCycle());" + body[end:])
+    return original[:lower] + body + original[upper:]
+
+
 def rootinfo():
     original = Path(os.environ.get("TILEXR_UDMA_ROOTINFO_PATH") or "/etc/hccl_rootinfo.json")
     document = json.loads(original.read_text())
@@ -59,20 +85,23 @@ def inventory():
             "cann": Path("/usr/local/Ascend/cann-9.2.2/set_env.sh").is_file()}
 
 
-def build(path):
+def build(path, output="build", profile=False):
     revision = (path / "revision.txt").read_text().strip()
     assert revision == "57848da6ff1f2e6e1b7034ce9ba8fd0d7020abe1"
     driver = path / "driver-link/lib64"
-    driver.mkdir(parents=True)
-    (driver / "driver").symlink_to("/usr/local/Ascend/driver/lib64/driver", target_is_directory=True)
-    cmake = ["cmake", "-S", str(path / "source"), "-B", str(path / "build"),
+    if not driver.is_dir():
+        driver.mkdir(parents=True)
+        (driver / "driver").symlink_to("/usr/local/Ascend/driver/lib64/driver", target_is_directory=True)
+    cmake = ["cmake", "-S", str(path / "source"), "-B", str(path / output),
              "-DCMAKE_BUILD_TYPE=Release", "-DBUILD_TESTING=ON", "-DTILEXR_BUILD_UNITEST=OFF",
              "-DTILEXR_BUILD_COMBINE_HT=ON", "-DTILEXR_COMBINE_HT_SIM_SEND=OFF",
              "-DTILEXR_COMBINE_HT_SST_FP32=OFF", "-DASCEND_DRIVER_PATH=" + str(driver.parent)]
-    commands = [("configure", cmake, 80), ("build", ["cmake", "--build", str(path / "build"), "--target",
+    if profile:
+        cmake.append("-DTILEXR_ENABLE_PROFILING=ON")
+    commands = [("configure", cmake, 80), ("build", ["cmake", "--build", str(path / output), "--target",
                                                     "tilexr_combine_ht_test", "-j6"], 390)]
     for stage, command, deadline in commands:
-        with (path / (stage + ".log")).open("w") as log:
+        with (path / (("profile-" if profile else "") + stage + ".log")).open("w") as log:
             proc = subprocess.run(["bash", "-c", 'source /usr/local/Ascend/cann-9.2.2/set_env.sh && exec "$@"', "--",
                                    *command], stdout=log, stderr=subprocess.STDOUT, timeout=deadline)
         if proc.returncode:
@@ -80,7 +109,7 @@ def build(path):
     return {"stage": "built", "log_dir": str(path)}
 
 
-def rebuild_fixture(path, timed=False):
+def rebuild_fixture(path, timed=False, profiled=False):
     source = path / "source/tests/moonep_combine_ht/pipeline_integration.h"
     original = source.read_text()
     edits = (("workspace(layout.workspace_bytes + 1024)", "workspace(layout.workspace_bytes + 512)"),
@@ -119,8 +148,39 @@ def rebuild_fixture(path, timed=False):
         for before, after in timer_edits:
             assert candidate.count(before) == 1
             candidate = candidate.replace(before, after, 1)
+    if profiled:
+        before = "            Check(aclrtRecordEvent(start, stream), \"start event record\");"
+        extra = """            TileXR::Profiling::AclCapture capture;
+            TileXR::Profiling::CaptureConfig captureConfig;
+            captureConfig.rank = c.rank;
+            captureConfig.logicalStreamCount = mainBlocks;
+            captureConfig.recordsPerStream = 8192;
+            Require(bool(capture.Initialize(captureConfig, stream)), "pipeline capture initialize");
+            b.profiling = capture.DeviceArgs();
+"""
+        assert candidate.count(before) == 1
+        candidate = candidate.replace(before, extra + before, 1)
+        before = '            std::cout << "world="'
+        extra = """            const std::string file = std::string(std::getenv("TILEXR_TEST_PROFILE_DIR")) + "/rank-" +
+                std::to_string(c.rank) + ".round-" + std::to_string(round) + ".records";
+            Require(bool(capture.Save(file)), "pipeline capture save");
+            Require(bool(capture.Close()), "pipeline capture close");
+"""
+        assert candidate.count(before) == 1
+        candidate = candidate.replace(before, extra + before, 1)
     source.write_text(candidate)
     try:
+        if profiled:
+            kernel = path / "source/src/moonep/combine_ht/kernels/combine_ht_kernel.h"
+            content = kernel.read_text()
+            kernel.write_text(instrument_kernel(content))
+            try:
+                compiled = build(path, "profile-build", profile=True)
+                if compiled["stage"] != "built":
+                    return compiled
+                return stage_pipeline_object(path, "profile-build")
+            finally:
+                kernel.write_text(content)
         with (path / "build-workspace-base.log").open("w") as log:
             proc = subprocess.run(["bash", "-c", 'source /usr/local/Ascend/cann-9.2.2/set_env.sh && exec "$@"', "--",
                                    "cmake", "--build", str(path / "build"), "--target", "tilexr_combine_ht_test", "-j2"],
@@ -130,10 +190,10 @@ def rebuild_fixture(path, timed=False):
         source.write_text(original)
 
 
-def stage_pipeline_object(path):
+def stage_pipeline_object(path, output="build"):
     name = "tilexr_moonep_combine_ht_kernel.o"
-    source = path / "build/src/moonep/combine_ht/tilexr/kernels" / name
-    target = path / "build/src/ep/combine_ht/tilexr/kernels" / name
+    source = path / output / "src/moonep/combine_ht/tilexr/kernels" / name
+    target = path / output / "src/ep/combine_ht/tilexr/kernels" / name
     content = source.read_bytes()
     digest = hashlib.sha256(content).hexdigest()
     if target.exists():
@@ -155,7 +215,10 @@ def launch(path, node, endpoint, attempt):
         json.dump(document, stream)
     env = dict(os.environ, TILEXR_COMM_ID=endpoint, TILEXR_UDMA_ROOTINFO_PATH=str(info),
                TILEXR_UDMA_SHARED_QP_COUNT="32", TILEXR_UDMA_SHARED_QP_SIX_PORT_COUNT="16")
-    executable = path / "build/src/moonep/combine_ht/tilexr_combine_ht_test"
+    profiled = attempt == "timing-bs64-profile"
+    env["TILEXR_TEST_PROFILE_DIR"] = str(logs)
+    output = "profile-build" if profiled else "build"
+    executable = path / output / "src/moonep/combine_ht/tilexr_combine_ht_test"
     timed = attempt.startswith("timing")
     tokens = "64" if attempt.startswith("timing-bs64") else "4"
 
@@ -185,7 +248,38 @@ def launch(path, node, endpoint, attempt):
         return result
 
     with ThreadPoolExecutor(8) as executor:
-        return {"log_dir": str(logs), "ranks": list(executor.map(run_rank, range(8)))}
+        result = {"log_dir": str(logs), "ranks": list(executor.map(run_rank, range(8)))}
+    if profiled and all(rank["passed"] for rank in result["ranks"]):
+        result["profile"] = read_profile(path, logs, node)
+    return result
+
+
+def read_profile(path, logs, node):
+    sys.path.insert(0, str(path / "source/tools/profiling/python"))
+    from tilexr_profiling.records import load_record_files
+
+    stage_lanes = {"gather": (0, 8, (0, 1)), "local_return": (0, 8, (2, 3)),
+                   "inter_server_send": (8, 16, (4,)), "gateway_reduce": (16, 24, (5,)),
+                   "final_reduce": (24, 32, (6,))}
+    rounds = {stage: [] for stage in stage_lanes}
+    for iteration in range(1, 6):
+        samples = {stage: [] for stage in rounds}
+        for rank in range(node * 8, node * 8 + 8):
+            (capture,) = load_record_files([logs / f"rank-{rank}.round-{iteration}.records"])
+            assert len(capture.streams) == 32
+            for stream in capture.streams:
+                assert stream.complete and not stream.overflow and stream.dropped_count == 0
+                lane = stream.id & 0xffff
+                marks = {record.event_id: record.timestamp for record in stream.records if 700000 <= record.event_id < 700014}
+                for stage, (first, last, indices) in stage_lanes.items():
+                    if first <= lane < last:
+                        durations = [marks[700001 + 2*i] - marks[700000 + 2*i] for i in indices]
+                        assert all(value > 0 for value in durations)
+                        samples[stage].append(sum(durations))
+        for stage, values in samples.items():
+            assert len(values) == 64
+            rounds[stage].append(max(values))
+    return rounds
 
 
 def listen():
@@ -249,7 +343,7 @@ else:
         elif action == "build":
             result = build(Path(args[0]))
         elif action == "rebuild_fixture":
-            result = rebuild_fixture(Path(args[0]), "timing" in args[1:])
+            result = rebuild_fixture(Path(args[0]), "timing" in args[1:], "profile" in args[1:])
         elif action == "stage_object":
             result = stage_pipeline_object(Path(args[0]))
         else:

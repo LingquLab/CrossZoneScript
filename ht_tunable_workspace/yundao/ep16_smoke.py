@@ -26,9 +26,10 @@ finally:
 
 
 def run(profiles, connection, temp, resume=None, workspace_base=False):
-    timed = workspace_base in ("timing", "timing-bs64")
+    profiled = workspace_base == "timing-bs64-profile"
+    timed = profiled or workspace_base in ("timing", "timing-bs64")
     code = (HERE / "ep16_remote.py").read_bytes()
-    tokens = 64 if workspace_base == "timing-bs64" else 4
+    tokens = 64 if profiled or workspace_base == "timing-bs64" else 4
     result = {"revision": REVISION, "config": f"EP16 BS{tokens} H128 BF16 16:16 8+8+8+8 AIV"}
     targets = {}
     for index, profile in enumerate(profiles, 1):
@@ -155,12 +156,16 @@ def run(profiles, connection, temp, resume=None, workspace_base=False):
     if any(row.get("stage") != "built" for row in builds):
         return dict(result, stage="build")
     if workspace_base and workspace_base != "kernel":
-        fixture_options = ["timing"] if timed else []
+        fixture_options = ["timing", "profile"] if profiled else ["timing"] if timed else []
         with ThreadPoolExecutor(2) as pool:
             result["fixture_builds"] = list(pool.map(lambda item: query(item[0], "rebuild_fixture",
-                                                         item[1]["log_dir"], *fixture_options, timeout=145), zip(pair, builds)))
-        if any(row.get("stage") != "fixture_built" for row in result["fixture_builds"]):
+                                                         item[1]["log_dir"], *fixture_options,
+                                                         timeout=495 if profiled else 145), zip(pair, builds)))
+        valid_builds = ("object_staged", "already_staged") if profiled else ("fixture_built",)
+        if any(row.get("stage") not in valid_builds for row in result["fixture_builds"]):
             return dict(result, stage="fixture_build")
+        if profiled and len({row["sha256"] for row in result["fixture_builds"]}) != 1:
+            return dict(result, stage="profile_object_mismatch")
 
     inventory = probe()
     result["before_launch"] = summarized(inventory)
@@ -188,4 +193,11 @@ def run(profiles, connection, temp, resume=None, workspace_base=False):
         result["timing"] = {"samples": sum(map(len, samples)), "warmup_round_slowest_us": max(rank["us"][0] for rank in ranks),
                             "round_slowest_us": slowest, "round_slowest_median_us": median(slowest),
                             "rank_median_us": median(value for rank in samples for value in rank)}
+        if profiled:
+            left, right = (run["profile"] for run in result["runs"])
+            result["profile_max_ticks_by_round"] = {
+                stage: [max(a, b) for a, b in zip(values, right[stage])] for stage, values in left.items()}
+            for run in result["runs"]:
+                run.pop("profile")
+                run.pop("ranks")
     return dict(result, stage="complete" if result["rank_pass"] == 16 else "pipeline")
