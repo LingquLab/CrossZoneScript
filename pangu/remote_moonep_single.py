@@ -18,6 +18,7 @@ directory=root/('dispatch-single-'+datetime.datetime.now().strftime('%Y%m%d-%H%M
 directory.mkdir()
 output=directory/'output'
 settings={'TILEXR_INSTALL_PREFIX':str(prefix),'TILEXR_MOONEP_CONDA_ENV':sys.prefix,
+ 'TILEXR_CANN_HOME':'/usr/local/Ascend/ascend-toolkit/latest',
  'TILEXR_MOONEP_OUTPUT_DIR':str(output),'TILEXR_MOONEP_TIMEOUT_SEC':'240',
  'TILEXR_MOONEP_DISPATCH_PEER_MODE':'group_credit','TILEXR_MOONEP_DISPATCH_GROUP_WIDTH':'16',
  'ASCEND_RT_VISIBLE_DEVICES':'0,1,2,3,4,5,6,7','OMP_NUM_THREADS':'1'}
