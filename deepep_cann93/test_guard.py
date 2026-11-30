@@ -22,6 +22,11 @@ class GuardTests(unittest.TestCase):
                                       '| 1 | 234 | python |'), [234])
         self.assertEqual(process_pids('No process in device.'), [])
 
+    def test_actual_inline_process_memory_record(self):
+        self.assertEqual(process_pids('\tNPU ID : 0\n\tProcess id:128372  '
+                                      'Process name:alltoall_test     Process memory(MB):25276\n'),
+                         [128372])
+
     def test_owned_cleanup_does_not_signal_unrelated_process(self):
         nonce = uuid.uuid4().hex
         own = subprocess.Popen([sys.executable, '-c', 'import time;time.sleep(60)'],

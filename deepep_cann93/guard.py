@@ -137,7 +137,7 @@ class OwnedSession:
 
 def process_pids(text):
     pids = {int(p) for p in re.findall(
-        r'(?im)^\s*(?:Process\s*ID|PID)\s*:\s*(\d+)\s*$', text)}
+        r'(?im)^\s*(?:Process\s*ID|PID)\s*:\s*(\d+)\b', text)}
     column = None
     for line in text.splitlines():
         cells = [s.strip() for s in line.strip().strip('|').split('|')]
@@ -202,9 +202,11 @@ def snapshot(owner=None, budget=8):
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
         rows = list(pool.map(one, cards))
+    reason = ('foreign_device_process' if any(r['foreign_pids'] for r in rows)
+              else 'health_or_probe_unverifiable' if any(not r['verified'] for r in rows)
+              else 'verified')
     return dict(available=all(r['verified'] and not r['foreign_pids'] for r in rows),
-                reason='foreign_occupation_or_health_or_probe_failure' if any(
-                    not r['verified'] or r['foreign_pids'] for r in rows) else 'verified',
+                reason=reason,
                 card_ids=cards, cards=rows, elapsed=time.monotonic()-began)
 
 

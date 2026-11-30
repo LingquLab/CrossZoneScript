@@ -71,7 +71,7 @@ def main():
         results = list(pool.map(one, module['HOSTS']))
     ok = all(r['result']['status'] == 'GUARD_DEPLOYED_LOADER_PASS' for r in results)
     policy.update(monitor_state='DEPLOYED_PREVALIDATED' if ok else 'DEPLOYMENT_BLOCKED',
-                  monitor_guard_sha256=digest, monitor_cpu_regressions=8,
+                  monitor_guard_sha256=digest, monitor_cpu_regressions=9,
                   waiting_interval_seconds=30, running_interval_seconds=2,
                   probe_budget_seconds=8, heartbeat_interval_seconds=1,
                   heartbeat_timeout_seconds=8, term_grace_seconds=3,
