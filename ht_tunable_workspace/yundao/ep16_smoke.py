@@ -103,6 +103,13 @@ def run(profiles, connection, temp, resume=None, workspace_base=False):
     if not reachable:
         return dict(result, stage="control_path_unavailable" if pairs else "two_distinct_hosts_unavailable")
 
+    if workspace_base == "kernel":
+        with ThreadPoolExecutor(2) as pool:
+            result["objects"] = list(pool.map(lambda item: query(item[0], "stage_object", item[1]),
+                                              zip((1, 3), resume)))
+        if any(row.get("stage") not in ("object_staged", "already_staged") for row in result["objects"]):
+            return dict(result, stage="pipeline_object")
+
     def pick(fresh):
         return next((pair for pair in reachable if all(fresh.get(host, {}).get("exit") == 0 and
                      fresh[host].get("idle") == DEVICES for host in pair)), None)
@@ -141,13 +148,7 @@ def run(profiles, connection, temp, resume=None, workspace_base=False):
     result["builds"] = builds
     if any(row.get("stage") != "built" for row in builds):
         return dict(result, stage="build")
-    if workspace_base == "kernel":
-        with ThreadPoolExecutor(2) as pool:
-            result["objects"] = list(pool.map(lambda item: query(item[0], "stage_object", item[1]["log_dir"]),
-                                              zip(pair, builds)))
-        if any(row.get("stage") not in ("object_staged", "already_staged") for row in result["objects"]):
-            return dict(result, stage="pipeline_object")
-    elif workspace_base:
+    if workspace_base and workspace_base != "kernel":
         with ThreadPoolExecutor(2) as pool:
             result["fixture_builds"] = list(pool.map(lambda item: query(item[0], "rebuild_fixture",
                                                          item[1]["log_dir"], timeout=145), zip(pair, builds)))
