@@ -189,7 +189,8 @@ def wait_idle(pool, idle_wait, cleanup=False):
 
 
 def collect(pool, destination, output_layout=None, bs=32):
-    segments = {"receiver_server_segments_v1": 2, "receiver_global_expert_order_v1": 1}
+    segments = {"receiver_source_segments_v3": 32, "receiver_server_segments_v1": 2,
+                "receiver_global_expert_order_v1": 1}
     output_segments = segments[output_layout] if output_layout else None
     result = destination / LABEL
     assert destination.is_absolute() and destination.is_dir() and not result.exists()

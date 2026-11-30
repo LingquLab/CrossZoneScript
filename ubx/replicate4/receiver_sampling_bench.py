@@ -82,7 +82,8 @@ def main(args):
                 summary = retest_two_groups.main(dict(
                     args, revision=revision, bs=bs, hosts=HOSTS, destination=str(target), run_name=run_name,
                     route_mode='replicate4', route_blocks_per_round=1, verify_trace_identity=False,
-                    output_layout='receiver_global_expert_order_v1', saved_summary=saved if saved.is_file() else None,
+                    output_layout=args.get('output_layout', 'receiver_global_expert_order_v1'),
+                    saved_summary=saved if saved.is_file() else None,
                     mode=args.get('mode', 'initial'),
                 ))
                 metrics = read_metrics(benchmark.OUTPUT, bs)
