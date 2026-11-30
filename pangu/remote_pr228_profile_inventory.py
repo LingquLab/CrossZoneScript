@@ -6,7 +6,15 @@ import pathlib
 root=pathlib.Path.home()/'work/pangu_pr228_clock/ma-2/deebdd77e64624c16719b6745fce90d7e8b6ba04'
 captures=sorted(root.glob('model-profile-*'))
 capture=captures[-1]
-out={'read_only':True,'capture_root':str(capture),'modes':[]}
+owned=[]
+for proc in pathlib.Path('/proc').iterdir():
+ if not proc.name.isdigit(): continue
+ try:
+  cmd=(proc/'cmdline').read_bytes().replace(b'\0',b' ').decode(errors='replace')
+  if ('model-profile-' in cmd and 'pangu_pr228_clock' in cmd) or 'pangu_sophon_pytorch/ma-2/da39297137e81be147aa340584c98da7bb66b9d3' in cmd:
+   owned.append({'pid':int(proc.name),'role':'profiler-analysis' if 'profiler' in cmd else 'capture-or-training'})
+ except (FileNotFoundError,PermissionError,ProcessLookupError): pass
+out={'read_only':True,'capture_root':str(capture),'matching_active_processes':owned,'modes':[]}
 for mode in ('barrier','clock'):
  directory=capture/mode
  files=sorted((directory/'profiler').rglob('trace_view.json'))
