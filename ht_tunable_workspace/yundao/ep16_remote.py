@@ -80,10 +80,12 @@ def build(path):
     return {"stage": "built", "log_dir": str(path)}
 
 
-def launch(path, node, endpoint):
+def launch(path, node, endpoint, retry):
     document, eids = rootinfo()
     assert len(eids) >= 8
-    info = path / "rootinfo-eid.json"
+    logs = path / "retry-fresh-port" if retry else path
+    logs.mkdir(exist_ok=not retry)
+    info = logs / "rootinfo-eid.json"
     with os.fdopen(os.open(info, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as stream:
         json.dump(document, stream)
     env = dict(os.environ, TILEXR_COMM_ID=endpoint, TILEXR_UDMA_ROOTINFO_PATH=str(info),
@@ -96,7 +98,7 @@ def launch(path, node, endpoint):
                 "--tokens", "4", "--hidden", "128", "--topk", "4", "--chunk", "4", "--splits", "1",
                 "--intra-cores", "8", "--inter-cores", "8", "--reducers", "8", "--final-reduce-pipeline", "1",
                 "--final-blocks", "8", "--iterations", "1", "--domain", "0"]
-        log_path = path / f"rank-{rank}.log"
+        log_path = logs / f"rank-{rank}.log"
         with log_path.open("w") as log:
             try:
                 proc = subprocess.run(["bash", "-c", 'source /usr/local/Ascend/cann-9.2.2/set_env.sh && exec "$@"',
@@ -112,7 +114,7 @@ def launch(path, node, endpoint):
                 "markers": [marker for marker in known if marker in text]}
 
     with ThreadPoolExecutor(8) as executor:
-        return {"log_dir": str(path), "ranks": list(executor.map(run_rank, range(8)))}
+        return {"log_dir": str(logs), "ranks": list(executor.map(run_rank, range(8)))}
 
 
 def listen():
@@ -130,6 +132,17 @@ def listen():
                     return
 
 
+def diagnose(path):
+    text = (path / "rank-0.log").read_text(errors="replace")
+    patterns = {"socket_bind": r"Server side bind \d+ failed", "socket_listen": r"Server side listen \d+ failed",
+                "socket_accept": r"Accept Failed", "connection": r"Connection refused|connect failed",
+                "rootinfo": r"RootInfo preparation failed", "udma_init": r"UDMA init failed",
+                "udma_qp": r"(?:jetty|QP).*(?:failed|error)", "workspace": r"workspace registration",
+                "communicator": r"\bcommunicator\b"}
+    return {"markers": [name for name, pattern in patterns.items() if re.search(pattern, text, re.I)],
+            "return_codes": [int(value) for value in re.findall(r"(?:ret|code)\s*[:=]\s*(-\d+)", text)][-6:]}
+
+
 action, *args = sys.argv[1:]
 if action == "listen":
     listen()
@@ -144,10 +157,16 @@ elif action == "connect":
                     break
         except OSError:
             continue
+elif action == "port":
+    with socket.socket() as connection:
+        connection.bind((args[0], 0))
+        print(json.dumps({"port": connection.getsockname()[1]}))
+elif action == "diagnose":
+    print(json.dumps(diagnose(Path(args[0]))))
 else:
     try:
         result = inventory() if action == "probe" else build(Path(args[0])) if action == "build" else launch(
-            Path(args[0]), int(args[1]), args[2])
+            Path(args[0]), int(args[1]), args[2], args[3] == "retry")
         print(json.dumps(result, separators=(",", ":")))
     except (OSError, ValueError, AssertionError, subprocess.TimeoutExpired) as error:
         print(json.dumps({"stage": action, "error": type(error).__name__}))

@@ -23,7 +23,7 @@ finally:
     sys.path[:] = original_path
 
 
-def run(profiles, connection, temp):
+def run(profiles, connection, temp, resume=None):
     code = (HERE / "ep16_remote.py").read_bytes()
     result = {"revision": REVISION, "config": "EP16 BS4 H128 BF16 16:16 8+8+8+8 AIV"}
     targets = {}
@@ -73,16 +73,22 @@ def run(profiles, connection, temp):
 
     inventory = probe()
     result["preflight"] = summarized(inventory)
+    if resume:
+        result["previous_rank0"] = query(1, "diagnose", resume[0])
+        if "socket_bind" not in result["previous_rank0"].get("markers", []):
+            return dict(result, stage="previous_launch_diagnosis")
     available = [host for host, row in inventory.items() if row.get("exit") == 0 and row.get("cann")
                  and row.get("cards") == 8 and row.get("eids", 0) >= 8 and row.get("addresses")]
     pairs = [(a, b) for a, b in combinations(available, 2) if inventory[a]["boot"] != inventory[b]["boot"]
              and inventory[a]["eid_digest"] != inventory[b]["eid_digest"]]
+    if resume:
+        pairs = [pair for pair in pairs if pair == (1, 3)]
     pairs.sort(key=lambda pair: sum(len(inventory[host]["idle"]) for host in pair), reverse=True)
     reachable = []
     for a, b in pairs:
         if tcp(a, b, inventory[a]["addresses"]):
             reachable.append((a, b))
-        elif tcp(b, a, inventory[b]["addresses"]):
+        elif not resume and tcp(b, a, inventory[b]["addresses"]):
             reachable.append((b, a))
     result["tcp_pairs"] = reachable
     if not reachable:
@@ -104,10 +110,6 @@ def run(profiles, connection, temp):
         return dict(result, stage="devices_busy")
     result["hosts"] = pair
 
-    bundle, detail = prepare(HERE / "remote.py", temp, revision=REVISION, branch=BRANCH)
-    if bundle is None:
-        return dict(result, source=detail, stage="source_preparation")
-
     def stage_and_build(host):
         staging = 'umask 077; d=$(mktemp -d "$HOME/tilexr-validation/ht-ep16-57848da6.XXXXXXXX") && tar -xzf - -C "$d" && printf "%s\\n" "$d"'
         try:
@@ -119,8 +121,14 @@ def run(profiles, connection, temp):
         except (OSError, ValueError, subprocess.TimeoutExpired) as error:
             return {"stage": "source_transfer", "error": type(error).__name__}
 
-    with ThreadPoolExecutor(2) as pool:
-        builds = list(pool.map(stage_and_build, pair))
+    if resume:
+        builds = [{"stage": "built", "log_dir": path} for path in resume]
+    else:
+        bundle, detail = prepare(HERE / "remote.py", temp, revision=REVISION, branch=BRANCH)
+        if bundle is None:
+            return dict(result, source=detail, stage="source_preparation")
+        with ThreadPoolExecutor(2) as pool:
+            builds = list(pool.map(stage_and_build, pair))
     result["builds"] = builds
     if any(row.get("stage") != "built" for row in builds):
         return dict(result, stage="build")
@@ -129,11 +137,17 @@ def run(profiles, connection, temp):
     result["before_launch"] = summarized(inventory)
     if not all(inventory[host].get("exit") == 0 and inventory[host].get("idle") == DEVICES for host in pair):
         return dict(result, stage="devices_became_busy")
-    endpoint = tcp(*pair, inventory[pair[0]]["addresses"])
-    if not endpoint:
+    verified = tcp(*pair, inventory[pair[0]]["addresses"])
+    if not verified:
         return dict(result, stage="control_path_lost")
+    address, _ = verified.split(":", 1)
+    port = query(pair[0], "port", address).get("port")
+    if not port:
+        return dict(result, stage="control_port_unavailable")
+    endpoint = f"{address}:{port}"
     with ThreadPoolExecutor(2) as pool:
-        pending = [pool.submit(query, host, "launch", row["log_dir"], node, endpoint, timeout=125)
+        pending = [pool.submit(query, host, "launch", row["log_dir"], node, endpoint,
+                               "retry" if resume else "first", timeout=125)
                    for node, (host, row) in enumerate(zip(pair, builds))]
         result["runs"] = [future.result() for future in pending]
     ranks = [rank for row in result["runs"] for rank in row.get("ranks", [])]

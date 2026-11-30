@@ -83,7 +83,8 @@ with tempfile.TemporaryDirectory(prefix="tilexr-public-fp8-") as temp:
     if options.get("ep16_smoke"):
         from ep16_smoke import run as run_ep16
 
-        print(json.dumps(run_ep16(list(profiles()), connection, Path(temp)), separators=(",", ":")))
+        print(json.dumps(run_ep16(list(profiles()), connection, Path(temp), options.get("ep16_resume")),
+                         separators=(",", ":")))
         raise SystemExit(0)
     if options.get("multi_jetty_report"):
         source = (here / "multi_jetty_report.py").read_bytes()
