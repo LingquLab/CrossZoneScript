@@ -58,7 +58,7 @@ assert check.returncode == 0, 'Runtime CPU preflight failed; log retained'
 assert 'not found' not in (directory / (alias + '-cpu-preflight.log')).read_text()
 
 settings_file = directory / 'settings.private.json'
-endpoint = '172.16.7.115'
+endpoint = '4.30.87.23'
 ports = []
 listeners = []
 if alias == 'ma-0':
