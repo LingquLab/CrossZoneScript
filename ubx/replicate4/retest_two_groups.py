@@ -239,12 +239,13 @@ def collect(pool, destination, output_layout=None, bs=32):
     return summary
 
 
-def collect_core_total(pool, collection, bs):
+def collect_core_total(pool, collection, bs, profile_mode="core-total"):
     verifier = benchmark.read_verifier()
     list(pool.map(lambda index: benchmark.collect(index, collection, VERIFY_TRACE_IDENTITY), range(2)))
     verified = verifier.analyze(collection, REVISION, bs, list(HOSTS))
     assert verified["passed"] and verified["clock_aligned"]
-    assert verified["profile_mode"] == "core-total" and not verified["stage_details_enabled"]
+    assert verified["profile_mode"] == profile_mode
+    assert verified["stage_details_enabled"] == (profile_mode == "full")
     rank_spans = [[] for _ in range(50)]
     for rank in range(32):
         directory = collection / f"rank{rank}"

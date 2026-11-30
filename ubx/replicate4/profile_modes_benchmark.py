@@ -1,0 +1,69 @@
+"""Compare complete instrumentation and core entry/exit timing on one EP32 commit."""
+import argparse
+from concurrent.futures import ThreadPoolExecutor
+import json
+from pathlib import Path
+import tempfile
+
+import retest_two_groups
+
+
+def main(args):
+    destination = Path(args["destination"])
+    assert destination.is_absolute()
+    revision = args["revision"]
+    retest_two_groups.TOOLKIT = "/usr/local/Ascend/cann-9.3.0/set_env.sh"
+    cases = {}
+    for bs in args["batch_sizes"]:
+        modes = {}
+        for mode in ("core-total", "full"):
+            folder = destination / mode
+            folder.mkdir(parents=True, exist_ok=True)
+            run_name = f"full-bs{bs}-f50-{args['run_suffix']}-{mode}"
+            saved = folder / f"replicate4-rdma-two-groups-bs{bs}-{revision[:7]}-83-86" / "summary.json"
+            metrics_path = saved.with_name("profile-mode-metrics.json")
+            if metrics_path.is_file():
+                metrics = json.loads(metrics_path.read_text(encoding="utf-8"))
+            else:
+                report = retest_two_groups.main(dict(
+                    args, bs=bs, run_name=run_name, profile_mode=mode, route_mode="replicate4",
+                    route_blocks_per_round=1, destination=str(folder),
+                    saved_summary=saved if saved.is_file() else None,
+                ))
+                totals = report
+                if mode == "full":
+                    with tempfile.TemporaryDirectory(prefix=".aligned-totals-", dir=folder) as temp:
+                        with ThreadPoolExecutor(2) as pool:
+                            totals = retest_two_groups.collect_core_total(pool, Path(temp), bs, profile_mode=mode)
+                    assert totals["route_sha256"] == report["route_sha256"]
+                assert report["revision"] == totals["revision"] == revision
+                assert report["bs"] == totals["bs"] == bs
+                assert totals["passed"] and totals["clock_aligned"] and totals["shared_targets_verified"]
+                assert totals["verified_ranks"] == 32 and totals["warmup"] == 10 and totals["measured"] == 50
+                assert totals["profile_mode"] == mode and totals["stage_details_enabled"] == (mode == "full")
+                metrics = dict(
+                    revision=revision, bs=bs, mode=mode, route_sha256=totals["route_sha256"],
+                    core_mean=round(totals["group_stats"]["all"]["mean_us"], 3),
+                    rank_mean=round(totals["rank_span"]["mean_us"], 3),
+                    rank_p95=round(totals["rank_span"]["p95_us"], 3),
+                    round_max_mean=round(totals["round_rank_max"]["mean_us"], 3),
+                    round_max_p95=round(totals["round_rank_max"]["p95_us"], 3),
+                    round_max=round(totals["round_rank_max"]["max_us"], 3),
+                    traces=report["trace_count"],
+                )
+                temporary_metrics = metrics_path.with_suffix(".tmp")
+                temporary_metrics.write_text(json.dumps(metrics, indent=2), encoding="utf-8")
+                temporary_metrics.replace(metrics_path)
+            assert (metrics["revision"], metrics["bs"], metrics["mode"]) == (revision, bs, mode)
+            modes[mode] = metrics
+        assert modes["core-total"]["route_sha256"] == modes["full"]["route_sha256"]
+        columns = ("core_mean", "rank_mean", "rank_p95", "round_max_mean", "round_max_p95", "round_max", "traces")
+        cases[bs] = {mode: [metrics[key] for key in columns] for mode, metrics in modes.items()}
+    print(json.dumps(dict(revision=revision, clock_aligned=True, ranks=32, warmup=10, measured=50,
+                          columns=columns, cases=cases, green_results=str(destination)), separators=(",", ":")))
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--args-file", type=Path, required=True)
+    main(json.loads(parser.parse_args().args_file.read_text(encoding="utf-8")))
