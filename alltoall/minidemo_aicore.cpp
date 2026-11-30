@@ -110,4 +110,53 @@ extern "C" __global__ __aicore__ void tilexr_sst_minidemo()
     TileXRGrouped::StoreQueueState(reinterpret_cast<__gm__ uint32_t *>(ResultAddress),
                                    prewarm ? 0U : 7U, report.Get<uint32_t>());
 }
+
+#elif PROBE_KIND == 4
+#include "alltoall_a5_common.h"
+#include "alltoall_a5_udma_mte.h"
+
+extern "C" __global__ __aicore__ void tilexr_sst_minidemo()
+{
+    using namespace TileXR;
+    using namespace TileXRGrouped;
+    const auto comm = reinterpret_cast<const __gm__ CommArgs *>(0x2ff000000ULL);
+    if (comm->rank != 1) {
+        return;
+    }
+    auto info = reinterpret_cast<__gm__ UDMAInfo *>(0x300050000ULL);
+    const auto registry = reinterpret_cast<const __gm__ TileXRUDMAProfileRegistry *>(0x300060000ULL);
+    const auto input = reinterpret_cast<const __gm__ uint8_t *>(0x200000000ULL);
+    AscendC::TPipe pipe;
+    AscendC::TBuf<AscendC::TPosition::VECCALC> wqe, read, write, output;
+    pipe.InitBuffer(wqe, 64U);
+    pipe.InitBuffer(read, 64U);
+    pipe.InitBuffer(write, 64U);
+    pipe.InitBuffer(output, 32U);
+    UDMAMteTransport transport(read.Get<uint32_t>(), write.Get<uint32_t>());
+    constexpr uint32_t peer = 0U;
+    const uint32_t qp = DirectQp(1U, peer, kDirectSharedQpCount);
+    const uint32_t post = transport.PostPayloadDeferred(comm, info, registry, wqe.Get<uint8_t>(),
+        peer, qp, input, kWorkspaceRegion, kWorkspaceRegion, 516U, 516U,
+        TILEXR_UDMA_SQE_FLAG_COMPLETION);
+    uint32_t frontier = 0;
+    uint32_t flush = UINT32_MAX;
+    uint32_t quiet = UINT32_MAX;
+    if (post == TILEXR_UDMA_STATUS_SUCCESS) {
+        flush = transport.Flush(info, peer, qp, frontier);
+        if (flush == TILEXR_UDMA_STATUS_SUCCESS) {
+            quiet = transport.QuietPublished(info, peer, qp, frontier);
+        }
+    }
+    auto result = output.Get<uint32_t>();
+    result.SetValue(0, post);
+    result.SetValue(1, flush);
+    result.SetValue(2, quiet);
+    result.SetValue(3, frontier);
+    AscendC::GlobalTensor<uint32_t> gm;
+    gm.SetGlobalBuffer(reinterpret_cast<__gm__ uint32_t *>(ResultAddress), 8U);
+    const AscendC::DataCopyExtParams copy {1U, 16U, 0U, 0U, 0U};
+    StateEvent<AscendC::HardEvent::S_MTE3>();
+    AscendC::DataCopyPad(gm, result, copy);
+    StateEvent<AscendC::HardEvent::MTE3_S>();
+}
 #endif

@@ -3,12 +3,14 @@
 import hashlib
 import json
 from pathlib import Path
+import re
 import shutil
 import struct
 import subprocess
 import sys
 import tempfile
 from zipfile import ZipFile
+import yaml
 
 from minidemo_remote import ARCHIVE, manifest_levels, prepare_case, write_json
 from sst_green_image import run_image
@@ -20,9 +22,13 @@ PROBES = {
     "jetty-32": (2, 0, 2048),
     "jetty-2": (2, 1, 2048),
     "sdma-disabled": (3, 1, 4),
+    "write-unsplit": (4, 0, 16),
+    "write-split": (4, 1, 16),
+    "cq-gm": (4, 2, 16),
 }
 RESULT_ADDRESS = 0x100000200
 STATE_ADDRESS = 0x1B0005000
+PEER_WINDOW = 0x200002600
 
 
 def compile_object(work, kind, mode):
@@ -41,8 +47,11 @@ def compile_object(work, kind, mode):
     source_index = compiler.index("-c") + 1
     compiler[source_index] = "/work/minidemo_aicore.cpp"
     compiler[compiler.index("-o") + 1] = "/work/probe.rel.o"
-    compiler.extend([f"-DPROBE_KIND={kind}", f"-DPROBE_MODE={mode}",
-                     f"-DTILEXR_ALLTOALL_A5_SIM_MTE_QUEUE_STATE={mode}"])
+    compiler.extend([f"-DPROBE_KIND={kind}", f"-DPROBE_MODE={0 if kind == 4 else mode}",
+                     f"-DTILEXR_ALLTOALL_A5_SIM_MTE_QUEUE_STATE={1 if kind == 4 else mode}"])
+    if kind == 4:
+        compiler.extend([f"-DTILEXR_ALLTOALL_A5_SIM_SPLIT_UDMA_WRITES={int(mode != 0)}",
+                         f"-DTILEXR_ALLTOALL_A5_SIM_CQ_GM_DOORBELL={int(mode == 2)}"])
     linker = ["/work/probe.rel.o" if arg.endswith("_sst_rel.o") else arg for arg in linker]
     linker[linker.index("-o") + 1] = "/work/case/probe.o"
     write_json(work / "compile.json", {"compiler": compiler, "linker": linker})
@@ -58,15 +67,12 @@ def materialize(work, kind, report_size):
         prepare_case(archive, {"name": "split-write-1"}, "8p-suite", work)
     (work / "8p-suite").rename(suite)
     manifest_levels(suite)
-    config = json.loads((work / "8p-environment/environment.json").read_text())
-    for path in suite.rglob("*.yml"):
-        relative = path.relative_to(suite)
-        if relative.parts[0] == "v310_config":
-            import re
-            text = path.read_text()
-            text = re.sub(r"(?m)^(\s*chip_num:[ \t]*)[0-9]+", r"\g<1>1", text)
-            path.write_text(text)
-    shutil.rmtree(suite / "input_bin")
+    chips = 2 if kind == 4 else 1
+    for path in (suite / "v310_config").rglob("*.yml"):
+        updated = re.sub(r"(?m)^(\s*chip_num:[ \t]*)[0-9]+", rf"\g<1>{chips}", path.read_text())
+        path.write_text(updated)
+    if chips == 1:
+        shutil.rmtree(suite / "input_bin")
     shutil.rmtree(suite / "kernel")
     shutil.rmtree(suite / "golden")
     layout = {
@@ -90,15 +96,34 @@ def materialize(work, kind, report_size):
             "input_bin": f"/work/case/{name}.bin",
         }
     workload = {"workload_config": {"chip0": layout}}
+    if kind == 4:
+        original = yaml.safe_load((suite / "workload.yml").read_text())["workload_config"]
+        workload["workload_config"] = {}
+        for rank in range(chips):
+            name = f"chip{rank}"
+            config = {**original[name], **layout}
+            config["kernel_param"] = {
+                key: {**value, "input_bin": value["input_bin"].replace("/work/8p-suite/", "/work/case/")}
+                for key, value in original[name]["kernel_param"].items()
+                if "input_bin" in value
+            }
+            next_offset = max(int(value["param_offset"]) for value in config["kernel_param"].values()) + 8
+            config["kernel_param"]["load_initial_result"] = {
+                **layout["kernel_param"]["load_initial_result"], "param_offset": str(next_offset)
+            }
+            if rank == 0:
+                config["output_param"] = {"peerPayload": {"addr": PEER_WINDOW, "size": 1024}}
+            workload["workload_config"][name] = config
+        for rank in range(chips, len(original)):
+            shutil.rmtree(suite / "input_bin" / f"rank{rank}", ignore_errors=True)
+        fixed_input = Path(workload["workload_config"]["chip1"]["kernel_param"]["inputGM"]["input_bin"])
+        (suite / "payload.golden").write_bytes((suite / fixed_input.relative_to("/work/case")).read_bytes()[:516])
     for path in (suite / "workload.yml", suite / "v310_config/workload_config.yml"):
         write_json(path, workload)
     for filename in ("case_tools.py", "execution_adapter.py", "manifest.json", "scenario.json",
                      "production_provenance.json", "validation_summary.json", "queue_state_probe.py"):
         (suite / filename).unlink(missing_ok=True)
-    snapshot_path = suite / "environment.snapshot.json"
-    snapshot = json.loads(snapshot_path.read_text())
-    write_json(snapshot_path, snapshot)
-    return suite, config
+    return suite
 
 
 def analyze(suite, report_size):
@@ -125,10 +150,11 @@ def analyze(suite, report_size):
 
 def run_probe(name):
     work = Path(tempfile.mkdtemp(prefix=f"tilexr-sst-demo-{name}-", dir="/opt"))
-    result = {"name": name, "bind": str(work), "chips": 1}
+    result = {"name": name, "bind": str(work)}
     try:
         kind, mode, report_size = PROBES[name]
-        suite, _ = materialize(work, kind, report_size)
+        result["chips"] = 2 if kind == 4 else 1
+        suite = materialize(work, kind, report_size)
         compile_object(work, kind, mode)
         result["object_sha256"] = hashlib.sha256((suite / "probe.o").read_bytes()).hexdigest()
         command = ["/bin/bash", "-lc", "source /opt/sim/cann-env.sh && source /opt/sim/sst-env.sh && "
