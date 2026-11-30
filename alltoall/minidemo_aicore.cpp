@@ -111,7 +111,7 @@ extern "C" __global__ __aicore__ void tilexr_sst_minidemo()
                                    prewarm ? 0U : 7U, report.Get<uint32_t>());
 }
 
-#elif PROBE_KIND == 4
+#elif PROBE_KIND == 4 || PROBE_KIND == 5
 #include "alltoall_a5_common.h"
 #include "alltoall_a5_udma_mte.h"
 
@@ -121,7 +121,9 @@ extern "C" __global__ __aicore__ void tilexr_sst_minidemo(
     using namespace TileXR;
     using namespace TileXRGrouped;
     const auto comm = reinterpret_cast<const __gm__ CommArgs *>(commGM);
-    if (comm->rank != 1) {
+    constexpr uint32_t sender = PROBE_KIND == 4 ? 1U : 0U;
+    constexpr uint32_t peer = 1U - sender;
+    if (comm->rank != sender) {
         return;
     }
     auto info = reinterpret_cast<__gm__ UDMAInfo *>(infoGM);
@@ -134,28 +136,49 @@ extern "C" __global__ __aicore__ void tilexr_sst_minidemo(
     pipe.InitBuffer(write, 64U);
     pipe.InitBuffer(output, 32U);
     UDMAMteTransport transport(read.Get<uint32_t>(), write.Get<uint32_t>());
-    constexpr uint32_t peer = 0U;
-    const uint32_t qp = DirectQp(1U, peer, kDirectSharedQpCount);
-    const uint32_t post = transport.PostPayloadDeferred(comm, info, registry, wqe.Get<uint8_t>(),
-        peer, qp, input, kWorkspaceRegion, kWorkspaceRegion, 516U, 516U,
-        TILEXR_UDMA_SQE_FLAG_COMPLETION);
+    const uint32_t qp = DirectQp(sender, peer, kDirectSharedQpCount);
     uint32_t frontier = 0;
     uint32_t flush = UINT32_MAX;
     uint32_t quiet = UINT32_MAX;
+#if PROBE_KIND == 4
+    const uint32_t post = transport.PostPayloadDeferred(comm, info, registry, wqe.Get<uint8_t>(),
+        peer, qp, input, kWorkspaceRegion, kWorkspaceRegion, 516U, 516U,
+        TILEXR_UDMA_SQE_FLAG_COMPLETION);
     if (post == TILEXR_UDMA_STATUS_SUCCESS) {
         flush = transport.Flush(info, peer, qp, frontier);
         if (flush == TILEXR_UDMA_STATUS_SUCCESS) {
             quiet = transport.QuietPublished(info, peer, qp, frontier);
         }
     }
+#else
+    uint32_t post = TILEXR_UDMA_STATUS_SUCCESS;
+    const auto queue = UDMAGetWQCtx(info, peer, qp);
+    const uint32_t sqByteOffset = queue->bufAddr & 511U;
+    const uint32_t first = (512U - sqByteOffset) / 64U;
+    for (uint32_t i = 0; i < 5U; ++i) {
+        post = transport.PostRawDeferred(comm, info, registry, wqe.Get<uint8_t>(),
+            peer, qp, input + 8U * i, kWorkspaceRegion, kWorkspaceRegion, 64U + 8U * i, 8U,
+            TILEXR_UDMA_SQE_FLAG_COMPLETION);
+        if (post != TILEXR_UDMA_STATUS_SUCCESS) break;
+        if (i == 4U || (TILEXR_ALLTOALL_A5_SIM_SPLIT_SQ_FETCH && i + 1U == first)) {
+            flush = transport.Flush(info, peer, qp, frontier);
+            if (flush != TILEXR_UDMA_STATUS_SUCCESS) break;
+            quiet = transport.QuietPublished(info, peer, qp, frontier);
+            if (quiet != TILEXR_UDMA_STATUS_SUCCESS) break;
+        }
+    }
+#endif
     auto result = output.Get<uint32_t>();
     result.SetValue(0, post);
     result.SetValue(1, flush);
     result.SetValue(2, quiet);
     result.SetValue(3, frontier);
     AscendC::GlobalTensor<uint32_t> gm;
-    gm.SetGlobalBuffer(reinterpret_cast<__gm__ uint32_t *>(0x2000000000ULL + ResultAddress), 8U);
-    const AscendC::DataCopyExtParams copy {1U, 16U, 0U, 0U, 0U};
+    gm.SetGlobalBuffer(reinterpret_cast<__gm__ uint32_t *>(sender * 0x2000000000ULL + ResultAddress), 8U);
+#if PROBE_KIND == 5
+    result.SetValue(4, sqByteOffset);
+#endif
+    const AscendC::DataCopyExtParams copy {1U, PROBE_KIND == 4 ? 16U : 20U, 0U, 0U, 0U};
     StateEvent<AscendC::HardEvent::S_MTE3>();
     AscendC::DataCopyPad(gm, result, copy);
     StateEvent<AscendC::HardEvent::MTE3_S>();
