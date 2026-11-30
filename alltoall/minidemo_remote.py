@@ -1,6 +1,7 @@
 """Replay the archived 0/1 operators with the requested simulator log levels."""
 
 import hashlib
+from concurrent.futures import ThreadPoolExecutor
 import json
 from pathlib import Path
 import re
@@ -121,6 +122,11 @@ def main():
             command = ["/bin/bash", "-lc", "source /opt/sim/sst-env.sh && sst --version"]
             code, launcher = run_image(work, command, log, 35)
             result = {"exit": code, "launcher": launcher, "tail": log.read_text(errors="replace").splitlines()[-3:]}
+    elif "batch" in request:
+        entries = request["batch"]
+        with ThreadPoolExecutor(max_workers=min(3, len(entries))) as pool:
+            jobs = [pool.submit(run_case, item["group"], item["suite"], item.get("timeout")) for item in entries]
+            result = [job.result() for job in jobs]
     else:
         result = run_case(request["group"], request["suite"], request.get("timeout"))
     print(json.dumps(result, separators=(",", ":")))
