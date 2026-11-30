@@ -6,7 +6,10 @@ series' immutable plan; the guard does not substitute code or relax validation.
 `coordinator.py` holds one session-wide OS lock. It starts two foreground SSH
 guard channels, requires both recent arm receipts before releasing either
 launcher, and sends heartbeats every second. Initial unavailability retries at
-30-second intervals without device processes. A failure after launch stops the
+30-second intervals without device processes. Both hosts must then remain idle
+for thirty seconds, with five-second checks, before the final arm checks. This
+avoids repeatedly launching into gaps between another user's benchmark cases.
+A failure after launch stops the
 series; interrupted samples cannot be accepted.
 
 `guard.py` enumerates the actual 16 NPU selectors, checks process occupancy,

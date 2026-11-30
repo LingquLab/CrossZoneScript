@@ -308,7 +308,14 @@ class Guard:
             return result
         self.event('ready')
         armed = None
+        last_wait_probe = time.monotonic()
         while not self.abort.is_set():
+            if armed is None and time.monotonic() - last_wait_probe >= 5:
+                waiting_check = self.check()
+                last_wait_probe = time.monotonic()
+                if not waiting_check['available']:
+                    self.stop('waiting_idle_window_lost:' + waiting_check.get('reason', 'unknown'))
+                    break
             try:
                 command = self.commands.get(timeout=.1)
             except queue.Empty:

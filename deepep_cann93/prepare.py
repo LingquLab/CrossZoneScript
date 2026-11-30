@@ -14,6 +14,9 @@ import runpy
 import subprocess
 import sys
 import tarfile
+import uuid
+
+from coordinator import wait_then_run
 
 
 REVISIONS = [
@@ -69,10 +72,10 @@ sdk=pathlib.Path('/home/z00825995/DeepEP-private/third-party/shmem/install/shmem
 sdk_lib=sdk/'lib/libshmem.so';sdk_before=hashlib.sha256(sdk_lib.read_bytes()).hexdigest()
 env=dict(os.environ)
 for k in list(env):
- if k.startswith('DEEPEP_') or k in ['ASCEND_RT_VISIBLE_DEVICES','ASCEND_VISIBLE_DEVICES']:env.pop(k,None)
+ if k.startswith('DEEPEP_') and k!='DEEPEP_CANN93_EXPERIMENT' or k in ['ASCEND_RT_VISIBLE_DEVICES','ASCEND_VISIBLE_DEVICES']:env.pop(k,None)
 for k in ['PATH','LD_LIBRARY_PATH','PYTHONPATH']:
  if k in env:env[k]=':'.join(s for s in env[k].split(':') if '9.2' not in s)
-env.update(SHMEM_ROOT=str(sdk),DEEPEP_LL_REFERENCE_PROFILE='OFF',DEEPEP_BUILD_TYPE='Release',MAX_JOBS='8',PYTHONDONTWRITEBYTECODE='1')
+env.update(SHMEM_ROOT=str(sdk),DEEPEP_LL_REFERENCE_PROFILE='OFF',DEEPEP_BUILD_TYPE='Release',MAX_JOBS='8',PYTHONDONTWRITEBYTECODE='1',TORCH_DEVICE_BACKEND_AUTOLOAD='0')
 probe=r"""import importlib.util,pathlib,json,os,subprocess
 root=pathlib.Path('/usr/local/Ascend/cann-9.3.0').resolve();home=pathlib.Path(os.environ['ASCEND_HOME_PATH']).resolve();assert home==root or root in home.parents
 dirs=[str(pathlib.Path(next(iter(importlib.util.find_spec(p).submodule_search_locations)))/'lib') for p in ['torch','torch_npu']]
@@ -122,6 +125,8 @@ def main():
     assert policy['TileXR_enabled'] is False
     assert policy.get('foundation_status') == 'PASS', 'Guarded Torch/NPU foundation must pass before building'
     module = runpy.run_path(str(base / 'productfa10-performance-driver.py'))
+    deployments = {r['host']: r['result'] for r in json.loads(
+        (archive / 'monitor-deployment.json').read_text())}
     roots = []
     failure = None
     with (archive / 'source-git.log').open('w', encoding='utf-8') as log:
@@ -137,7 +142,7 @@ def main():
             digest = hashlib.sha256(bundle.read_bytes()).hexdigest()
             root = '/root/deepep-build-validation/' + location['series'] + '-' + label
 
-            def run(host):
+            def transfer(host):
                 try:
                     create = ('import pathlib,json\np=pathlib.Path(' + repr(root) +
                               ");p.mkdir();(p/'source').mkdir();print(json.dumps({'created':str(p)}))")
@@ -149,16 +154,56 @@ def main():
                     assert r.returncode == 0, 'Source transfer failed'
                     prefix = ('ROOT=' + repr(root) + '\nREVISION=' + repr(revision) +
                               '\nBUNDLE_SHA=' + repr(digest) + '\n')
-                    result = module['remote'](host, prefix + REMOTE_BUILD, 1020)
-                    return dict(host=host, result=result)
+                    body = prefix + REMOTE_BUILD
+                    compile(body, 'fresh-wheel-build-worker', 'exec')
+                    code = ('import pathlib,json,hashlib\np=pathlib.Path(' + repr(root) +
+                            ")/'build-worker.py';p.write_text(" + repr(body) +
+                            ",encoding='utf-8');print(json.dumps({'sha256':hashlib.sha256(p.read_bytes()).hexdigest()}))")
+                    proof = module['remote'](host, code, 30)
+                    assert proof['sha256'] == hashlib.sha256(body.encode()).hexdigest()
+                    return dict(host=host, prepared=True, root=root)
                 except Exception as e:
-                    return dict(host=host, result=dict(status='PREPARATION_FAILED',
+                    return dict(host=host, prepared=False, result=dict(status='PREPARATION_FAILED',
                                 first_error=(type(e).__name__ + ': ' + str(e))[-600:], root=root))
 
             with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
-                hosts = list(pool.map(run, module['HOSTS']))
+                prepared = list(pool.map(transfer, module['HOSTS']))
+            execution = None
+            if all(r['prepared'] for r in prepared):
+                nonce = uuid.uuid4().hex
+                configs = {host: dict(
+                    argv=[deployments[host]['agent_python'], root + '/build-worker.py'],
+                    cwd=root, environment={}, nonce=nonce,
+                    agent_python=deployments[host]['agent_python'], evidence_root=root + '/guard',
+                    launch_ledger=root + '/build-launch-once.json', launcher_timeout=1050,
+                    run_interval=2, probe_budget=8, heartbeat_timeout=8, term_grace=3)
+                    for host in module['HOSTS']}
+                agents = {host: deployments[host]['guard'] for host in module['HOSTS']}
+                execution = wait_then_run(module['PRE'], module['HOSTS'], agents, configs,
+                                          archive / ('guarded-build-' + label),
+                                          base / 'cann93-deepep-experiment.lock', wait_seconds=900)
+                (archive / (label + '-build-guard-execution.json')).write_text(json.dumps(execution, indent=2))
+
+                def harvest(host):
+                    code = ('import pathlib,json\np=pathlib.Path(' + repr(root) +
+                            ")/'build-receipt.json';print(p.read_text() if p.is_file() else "
+                            "json.dumps({'status':'NO_BUILD_RECEIPT','root':str(p.parent)}))")
+                    try:
+                        result = module['remote'](host, code, 30)
+                    except Exception as e:
+                        result = dict(status='HARVEST_FAILED', first_error=str(e)[-400:])
+                    if not execution['process_execution_accepted']:
+                        result['status'] = 'INTERRUPTED_OR_UNACCEPTED_BUILD'
+                        result['first_error'] = execution.get('reason')
+                    return dict(host=host, result=result)
+
+                with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+                    hosts = list(pool.map(harvest, module['HOSTS']))
+            else:
+                hosts = [dict(host=r['host'], result=r.get('result', dict(
+                    status='NOT_STARTED_PEER_PREPARATION_FAILED'))) for r in prepared]
             entry = dict(label=label, revision=revision, root=root, hosts=hosts,
-                         source_bundle_sha256=digest)
+                         source_bundle_sha256=digest, guard_execution=execution)
             roots.append(entry)
             (archive / 'fresh-build-results.json').write_text(json.dumps(roots, indent=2))
             if not all(h['result']['status'] == 'WHEEL_AND_ISOLATED_INSTALL_PASS' for h in hosts):

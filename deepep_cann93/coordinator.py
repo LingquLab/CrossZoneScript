@@ -109,6 +109,7 @@ def run_attempt(pre, hosts, agent_paths, configs, archive, timeout=700):
     began = time.monotonic()
     heartbeat = 0
     arm_sent = False
+    all_ready_since = None
     journal = archive / 'coordinator.jsonl'
 
     def event(kind, **fields):
@@ -129,6 +130,12 @@ def run_attempt(pre, hosts, agent_paths, configs, archive, timeout=700):
             peers[host] = Peer(pre, host, agent_paths[host], configs[host], archive, inbox)
         while len(finished) < len(hosts):
             now = time.monotonic()
+            if (all_ready_since is not None and not arm_sent and reason is None
+                    and now - all_ready_since >= 30):
+                arm_sent = True
+                event('stable_idle_window_admitted', duration_seconds=now-all_ready_since)
+                for peer in peers.values():
+                    peer.send(dict(action='arm'))
             if now - heartbeat >= 1:
                 heartbeat = now
                 for peer in peers.values():
@@ -145,10 +152,9 @@ def run_attempt(pre, hosts, agent_paths, configs, archive, timeout=700):
             kind = row.get('event')
             if kind == 'ready':
                 ready.add(host)
-                if ready == set(hosts) and not arm_sent:
-                    arm_sent = True
-                    for p in peers.values():
-                        p.send(dict(action='arm'))
+                if ready == set(hosts) and all_ready_since is None:
+                    all_ready_since = time.monotonic()
+                    event('stable_idle_window_started', required_seconds=30)
             elif kind == 'armed':
                 armed[host] = time.monotonic()
                 if set(armed) == set(hosts) and not launched:
