@@ -80,11 +80,38 @@ def build(path):
     return {"stage": "built", "log_dir": str(path)}
 
 
-def launch(path, node, endpoint, retry):
+def rebuild_fixture(path):
+    source = path / "source/tests/moonep_combine_ht/pipeline_integration.h"
+    original = source.read_text()
+    edits = (("workspace(layout.workspace_bytes + 1024)", "workspace(layout.workspace_bytes + 512)"),
+             ("static_cast<uint8_t *>(workspace.data) + 512,", "static_cast<uint8_t *>(workspace.data),"),
+             ("std::fill(image.begin() + 512,", "std::fill(image.begin(),"),
+             ("auto *registeredBase = image.data() + 512;", "auto *registeredBase = image.data();"),
+             ("Require(std::all_of(bytes->begin(), bytes->begin() + 512, [](uint8_t v) { return v == 0xa5; }),",
+              "Require(bytes == &actualWorkspace || std::all_of(bytes->begin(), bytes->begin() + 512, "
+              "[](uint8_t v) { return v == 0xa5; }),"))
+    candidate = original
+    for before, after in edits:
+        assert candidate.count(before) == 1
+        candidate = candidate.replace(before, after, 1)
+    assert candidate.count("actualWorkspace.data() + 512 + ") == 3
+    candidate = candidate.replace("actualWorkspace.data() + 512 + ", "actualWorkspace.data() + ")
+    source.write_text(candidate)
+    try:
+        with (path / "build-workspace-base.log").open("w") as log:
+            proc = subprocess.run(["bash", "-c", 'source /usr/local/Ascend/cann-9.2.2/set_env.sh && exec "$@"', "--",
+                                   "cmake", "--build", str(path / "build"), "--target", "tilexr_combine_ht_test", "-j2"],
+                                  stdout=log, stderr=subprocess.STDOUT, timeout=130)
+        return {"stage": "fixture_built" if proc.returncode == 0 else "fixture_build", "exit": proc.returncode}
+    finally:
+        source.write_text(original)
+
+
+def launch(path, node, endpoint, attempt):
     document, eids = rootinfo()
     assert len(eids) >= 8
-    logs = path / "retry-fresh-port" if retry else path
-    logs.mkdir(exist_ok=not retry)
+    logs = path if attempt == "first" else path / attempt
+    logs.mkdir(exist_ok=attempt == "first")
     info = logs / "rootinfo-eid.json"
     with os.fdopen(os.open(info, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as stream:
         json.dump(document, stream)
@@ -165,8 +192,14 @@ elif action == "diagnose":
     print(json.dumps(diagnose(Path(args[0]))))
 else:
     try:
-        result = inventory() if action == "probe" else build(Path(args[0])) if action == "build" else launch(
-            Path(args[0]), int(args[1]), args[2], args[3] == "retry")
+        if action == "probe":
+            result = inventory()
+        elif action == "build":
+            result = build(Path(args[0]))
+        elif action == "rebuild_fixture":
+            result = rebuild_fixture(Path(args[0]))
+        else:
+            result = launch(Path(args[0]), int(args[1]), args[2], args[3])
         print(json.dumps(result, separators=(",", ":")))
     except (OSError, ValueError, AssertionError, subprocess.TimeoutExpired) as error:
         print(json.dumps({"stage": action, "error": type(error).__name__}))

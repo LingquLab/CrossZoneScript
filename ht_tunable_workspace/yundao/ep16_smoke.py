@@ -23,7 +23,7 @@ finally:
     sys.path[:] = original_path
 
 
-def run(profiles, connection, temp, resume=None):
+def run(profiles, connection, temp, resume=None, workspace_base=False):
     code = (HERE / "ep16_remote.py").read_bytes()
     result = {"revision": REVISION, "config": "EP16 BS4 H128 BF16 16:16 8+8+8+8 AIV"}
     targets = {}
@@ -74,8 +74,10 @@ def run(profiles, connection, temp, resume=None):
     inventory = probe()
     result["preflight"] = summarized(inventory)
     if resume:
-        result["previous_rank0"] = query(1, "diagnose", resume[0])
-        if "socket_bind" not in result["previous_rank0"].get("markers", []):
+        previous_logs = Path(resume[0]) / "retry-fresh-port" if workspace_base else resume[0]
+        result["previous_rank0"] = query(1, "diagnose", str(previous_logs).replace("\\", "/"))
+        marker = "workspace" if workspace_base else "socket_bind"
+        if marker not in result["previous_rank0"].get("markers", []):
             return dict(result, stage="previous_launch_diagnosis")
     available = [host for host, row in inventory.items() if row.get("exit") == 0 and row.get("cann")
                  and row.get("cards") == 8 and row.get("eids", 0) >= 8 and row.get("addresses")]
@@ -132,6 +134,12 @@ def run(profiles, connection, temp, resume=None):
     result["builds"] = builds
     if any(row.get("stage") != "built" for row in builds):
         return dict(result, stage="build")
+    if workspace_base:
+        with ThreadPoolExecutor(2) as pool:
+            result["fixture_builds"] = list(pool.map(lambda item: query(item[0], "rebuild_fixture",
+                                                         item[1]["log_dir"], timeout=145), zip(pair, builds)))
+        if any(row.get("stage") != "fixture_built" for row in result["fixture_builds"]):
+            return dict(result, stage="fixture_build")
 
     inventory = probe()
     result["before_launch"] = summarized(inventory)
@@ -146,8 +154,8 @@ def run(profiles, connection, temp, resume=None):
         return dict(result, stage="control_port_unavailable")
     endpoint = f"{address}:{port}"
     with ThreadPoolExecutor(2) as pool:
-        pending = [pool.submit(query, host, "launch", row["log_dir"], node, endpoint,
-                               "retry" if resume else "first", timeout=125)
+        attempt = "retry-workspace-base" if workspace_base else "retry-fresh-port" if resume else "first"
+        pending = [pool.submit(query, host, "launch", row["log_dir"], node, endpoint, attempt, timeout=125)
                    for node, (host, row) in enumerate(zip(pair, builds))]
         result["runs"] = [future.result() for future in pending]
     ranks = [rank for row in result["runs"] for rank in row.get("ranks", [])]
