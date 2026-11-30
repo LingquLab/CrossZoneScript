@@ -47,7 +47,11 @@ def run(profiles, connection, temp, resume=None, workspace_base=False):
         try:
             proc = raw(host, action, *args, timeout=timeout)
             if proc.returncode != 0:
-                return {"ssh_exit": proc.returncode}
+                error = proc.stderr.decode(errors="replace").lower()
+                reason = next((value for value in ("connection timed out", "connection reset", "connection refused",
+                              "connection closed", "permission denied", "host key verification failed",
+                              "could not resolve", "no route to host") if value in error), None)
+                return {"ssh_exit": proc.returncode, "ssh_reason": reason}
             return json.loads(proc.stdout)
         except (OSError, ValueError, subprocess.TimeoutExpired) as error:
             return {"error": type(error).__name__}
@@ -74,7 +78,7 @@ def run(profiles, connection, temp, resume=None, workspace_base=False):
                     server.terminate()
 
     def summarized(inventory):
-        return {host: {key: row[key] for key in ("exit", "cards", "idle", "eids", "cann", "ssh_exit", "error")
+        return {host: {key: row[key] for key in ("exit", "cards", "idle", "eids", "cann", "ssh_exit", "ssh_reason", "error")
                        if key in row} for host, row in inventory.items()}
 
     if workspace_base == "diagnose":
@@ -89,6 +93,12 @@ def run(profiles, connection, temp, resume=None, workspace_base=False):
         return {"revision": REVISION, "slowest_ranks": rows}
     inventory = probe()
     result["preflight"] = summarized(inventory)
+    if compare and resume and all(inventory.get(host, {}).get("exit") == 0 for host in (1, 3)):
+        with ThreadPoolExecutor(2) as pool:
+            origins = list(pool.map(lambda item: query(item[0], "profile_envelopes", item[1], item[2]),
+                                    zip((1, 3), resume, range(2))))
+        if all(isinstance(origin, list) and len(origin) == 5 for origin in origins):
+            result["historical_slowest_ranks"] = [max(round_, key=lambda row: row["acl_us"]) for round_ in zip(*origins)]
     if resume and not timed:
         previous_logs = resume[0] + ("/retry-workspace-base" if workspace_base == "kernel" else
                                     "/retry-fresh-port" if workspace_base else "")
