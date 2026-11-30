@@ -236,7 +236,10 @@ def main(args):
     if "revision" in args:
         REVISION = args["revision"]
         assert len(REVISION) == 40 and all(c in "0123456789abcdef" for c in REVISION)
-    ROOT = PurePosixPath("/root/ubx-replicate4-rdma-two-groups-bs32-" + REVISION[:7])
+    build_tag = args.get("build_tag", "")
+    assert not build_tag or re.fullmatch(r"[a-z0-9-]+", build_tag)
+    root_name = "ubx-replicate4-rdma-two-groups-bs32-" + REVISION[:7]
+    ROOT = PurePosixPath("/root") / (f"{root_name}-{build_tag}" if build_tag else root_name)
     label = f"replicate4-rdma-two-groups-bs{bs}-" + REVISION[:7]
     build.CANDIDATE = benchmark.REVISION = REVISION
     benchmark.ROOT = ROOT

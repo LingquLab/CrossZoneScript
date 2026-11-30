@@ -118,15 +118,18 @@ def main(args):
              128: [31100, 33000, 36000]}
     rows = []
     extra_ports = args.get("extra_ports", [])
+    gid_indexes = args.get("gid_indexes", {HOSTS[0]: 2, HOSTS[1]: 1})
     run_tag = args.get("run_tag", "compact-route")
+    retest_two_groups.TOOLKIT = args.get("toolkit", retest_two_groups.TOOLKIT)
     with ThreadPoolExecutor(2) as pool:
         for bs in sizes:
             local_case = destination / f"replicate4-rdma-two-groups-bs{bs}-{revision[:7]}-83-86"
             saved = local_case / "summary.json"
             mode = "collect" if saved.is_file() else args.get("mode", "initial")
             summary = retest_two_groups.main(dict(
-                bs=bs, hosts=HOSTS, gid_indexes={HOSTS[0]: 2, HOSTS[1]: 1},
-                revision=revision, ports=ports[bs] + extra_ports, idle_wait=180,
+                bs=bs, hosts=HOSTS, gid_indexes=gid_indexes,
+                revision=revision, ports=ports[bs] + extra_ports, idle_wait=120,
+                build_tag=args.get("build_tag", ""),
                 run_name=f"full-bs{bs}-f50-{run_tag}",
                 route_mode="replicate4", route_blocks_per_round=1,
                 destination=str(destination), verify_trace_identity=False,
