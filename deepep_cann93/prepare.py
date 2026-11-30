@@ -75,7 +75,7 @@ for k in list(env):
  if k.startswith('DEEPEP_') and k!='DEEPEP_CANN93_EXPERIMENT' or k in ['ASCEND_RT_VISIBLE_DEVICES','ASCEND_VISIBLE_DEVICES']:env.pop(k,None)
 for k in ['PATH','LD_LIBRARY_PATH','PYTHONPATH']:
  if k in env:env[k]=':'.join(s for s in env[k].split(':') if '9.2' not in s)
-env.update(SHMEM_ROOT=str(sdk),DEEPEP_LL_REFERENCE_PROFILE='OFF',DEEPEP_BUILD_TYPE='Release',MAX_JOBS='8',PYTHONDONTWRITEBYTECODE='1',TORCH_DEVICE_BACKEND_AUTOLOAD='0')
+env.update(SHMEM_ROOT=str(sdk),DEEPEP_NPU_ARCH='Ascend950',DEEPEP_LL_REFERENCE_PROFILE='OFF',DEEPEP_BUILD_TYPE='Release',MAX_JOBS='8',PYTHONDONTWRITEBYTECODE='1',TORCH_DEVICE_BACKEND_AUTOLOAD='0')
 probe=r"""import importlib.util,pathlib,json,os,subprocess
 root=pathlib.Path('/usr/local/Ascend/cann-9.3.0').resolve();home=pathlib.Path(os.environ['ASCEND_HOME_PATH']).resolve();assert home==root or root in home.parents
 dirs=[str(pathlib.Path(next(iter(importlib.util.find_spec(p).submodule_search_locations)))/'lib') for p in ['torch','torch_npu']]
@@ -95,7 +95,7 @@ config={'revision':REVISION,'CANN_root':str(home),'setup':str(setup),'SHMEM_ROOT
 with (root/'wheel-build.log').open('w') as log:
  p=subprocess.run(prefix+[py,'-m','pip','wheel','--no-deps','--no-build-isolation','--wheel-dir',str(wheels),str(source)],cwd=source,env=env,stdout=log,stderr=subprocess.STDOUT,timeout=900)
 if p.returncode:
- lines=(root/'wheel-build.log').read_text(errors='replace').splitlines();hits=[{'line':i+1,'text':s[:400]} for i,s in enumerate(lines) if re.search(r'fatal error:|error:|CMake Error|RuntimeError:|FAILED:',s)]
+ lines=(root/'wheel-build.log').read_text(errors='replace').splitlines();hits=[{'line':i+1,'text':s[:400]} for i,s in enumerate(lines) if re.search(r'fatal error:|CMake Error|RuntimeError:|ImportError:|ModuleNotFoundError:|FAILED:',s)]
  result=dict(config,status='BUILD_FAILED',exit_code=p.returncode,first_error=hits[0] if hits else {'text':'See wheel-build.log'})
 else:
  found=list(wheels.glob('*.whl'));assert len(found)==1
@@ -129,6 +129,11 @@ def main():
         (archive / 'monitor-deployment.json').read_text())}
     roots = []
     failure = None
+    build_attempt = uuid.uuid4().hex[:8]
+    for name in ['fresh-build-results.json', 'build-summary.json']:
+        previous = archive / name
+        if previous.is_file():
+            (archive / (previous.stem + '-before-' + build_attempt + '.json')).write_bytes(previous.read_bytes())
     with (archive / 'source-git.log').open('w', encoding='utf-8') as log:
         dependencies = [(name, git_archive(archive / ('dep-' + name.rsplit('/', 1)[1] + '.git'),
                                             url, revision, log))
@@ -136,11 +141,11 @@ def main():
         for label, revision in REVISIONS:
             source = git_archive(archive / 'source.git', 'https://github.com/qizhiliu0639/DeepEP.git',
                                  revision, log)
-            bundle = archive / (label + '-source.tar.gz')
+            bundle = archive / (label + '-source-' + build_attempt + '.tar.gz')
             assert not bundle.exists(), 'Do not replay source preparation'
             merge_archive(bundle, [('', source)] + dependencies)
             digest = hashlib.sha256(bundle.read_bytes()).hexdigest()
-            root = '/root/deepep-build-validation/' + location['series'] + '-' + label
+            root = '/root/deepep-build-validation/' + location['series'] + '-' + label + '-' + build_attempt
 
             def transfer(host):
                 try:
@@ -180,9 +185,9 @@ def main():
                     for host in module['HOSTS']}
                 agents = {host: deployments[host]['guard'] for host in module['HOSTS']}
                 execution = wait_then_run(module['PRE'], module['HOSTS'], agents, configs,
-                                          archive / ('guarded-build-' + label),
+                                          archive / ('guarded-build-' + label + '-' + build_attempt),
                                           base / 'cann93-deepep-experiment.lock', wait_seconds=900)
-                (archive / (label + '-build-guard-execution.json')).write_text(json.dumps(execution, indent=2))
+                (archive / (label + '-build-guard-execution-' + build_attempt + '.json')).write_text(json.dumps(execution, indent=2))
 
                 def harvest(host):
                     code = ('import pathlib,json\np=pathlib.Path(' + repr(root) +
