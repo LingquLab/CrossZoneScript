@@ -75,9 +75,10 @@ def prepare(pool, reuse_staged=False):
             archive = ROOT / "staged-input/sources.tar"
             command = (f"test \"$(cat {ROOT}/build-status.txt)\" = 'setup 1' && "
                        f"test ! -e {ROOT}/source && sha256sum {archive}")
-            value = benchmark.ssh(host, command, stage="read staged source digest").split()[0]
-            assert re.fullmatch(r"[0-9a-f]{64}", value)
-            return value
+            output = benchmark.ssh(host, command, stage="read staged source digest").decode("ascii")
+            digest = output.partition(" ")[0]
+            assert re.fullmatch(r"[0-9a-f]{64}", digest), f"{host}: invalid staged source digest"
+            return digest
 
         digest, = set(pool.map(staged_digest, missing))
         builds.update(zip(missing, pool.map(lambda host: build_staged(host, digest), missing)))
