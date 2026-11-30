@@ -12,7 +12,7 @@ import traceback
 from ssh_login import is_selected_green, ssh_options
 
 
-REVISION = 'f1b6195ca4095e513c8d4d126310ffd4261dd947'
+REVISION = 'bb044335ad4ca2133c1858523a624f8e5f2792ff'
 PHASES = {
     'build': 'ep32_build_rdma_api.py',
     'build_recover': 'ep32_build_rdma_api.py',
@@ -90,7 +90,8 @@ if __name__ == '__main__':
                     previous = json.loads(receipt_path('build').read_text())
                     assert previous['revision'] == REVISION and not previous['passed']
                     assert previous['error'] == 'CalledProcessError'
-                    assert "'clone'" in receipt_path('build').with_suffix('.log').read_text()
+                    failed = receipt_path('build').with_suffix('.log').read_text()
+                    assert "'clone'" in failed or "'fetch'" in failed
                 elif phase != 'build':
                     built = 'build_recover' if receipt_path('build_recover').exists() else 'build'
                     previous = ('api_retry' if receipt_path('api_retry').exists() else 'api') if phase == 'dispatch' else built
