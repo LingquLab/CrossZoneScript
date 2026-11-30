@@ -3,6 +3,7 @@ from itertools import combinations
 import json
 from pathlib import Path
 import shlex
+from statistics import median
 import subprocess
 import sys
 import time
@@ -13,6 +14,7 @@ REVISION = "57848da6ff1f2e6e1b7034ce9ba8fd0d7020abe1"
 BRANCH = "codex/combine-ht-multi-jetty"
 HERE = Path(__file__).resolve().parent
 DEVICES = list(range(8))
+TIMED_OBJECT_SHA = "401eaf2270919592f0a7b846ea7964e1963dec3f06e8c6ea3f3638a9de1d2c9e"
 
 # Keep the sibling inspect.py out of the standard library's import path.
 original_path = sys.path[:]
@@ -24,6 +26,7 @@ finally:
 
 
 def run(profiles, connection, temp, resume=None, workspace_base=False):
+    timed = workspace_base == "timing"
     code = (HERE / "ep16_remote.py").read_bytes()
     result = {"revision": REVISION, "config": "EP16 BS4 H128 BF16 16:16 8+8+8+8 AIV"}
     targets = {}
@@ -75,7 +78,7 @@ def run(profiles, connection, temp, resume=None, workspace_base=False):
         return {"revision": REVISION, "diagnosis": query(1, "diagnose", resume[0] + "/retry-workspace-base")}
     inventory = probe()
     result["preflight"] = summarized(inventory)
-    if resume:
+    if resume and not timed:
         previous_logs = resume[0] + ("/retry-workspace-base" if workspace_base == "kernel" else
                                     "/retry-fresh-port" if workspace_base else "")
         result["previous_rank0"] = query(1, "diagnose", str(previous_logs).replace("\\", "/"))
@@ -103,12 +106,14 @@ def run(profiles, connection, temp, resume=None, workspace_base=False):
     if not reachable:
         return dict(result, stage="control_path_unavailable" if pairs else "two_distinct_hosts_unavailable")
 
-    if workspace_base == "kernel":
+    if workspace_base == "kernel" or timed:
         with ThreadPoolExecutor(2) as pool:
             result["objects"] = list(pool.map(lambda item: query(item[0], "stage_object", item[1]),
                                               zip((1, 3), resume)))
         if any(row.get("stage") not in ("object_staged", "already_staged") for row in result["objects"]):
             return dict(result, stage="pipeline_object")
+        if timed and any(row.get("sha256") != TIMED_OBJECT_SHA for row in result["objects"]):
+            return dict(result, stage="timing_object_mismatch")
 
     def pick(fresh):
         return next((pair for pair in reachable if all(fresh.get(host, {}).get("exit") == 0 and
@@ -149,9 +154,10 @@ def run(profiles, connection, temp, resume=None, workspace_base=False):
     if any(row.get("stage") != "built" for row in builds):
         return dict(result, stage="build")
     if workspace_base and workspace_base != "kernel":
+        fixture_options = ["timing"] if timed else []
         with ThreadPoolExecutor(2) as pool:
             result["fixture_builds"] = list(pool.map(lambda item: query(item[0], "rebuild_fixture",
-                                                         item[1]["log_dir"], timeout=145), zip(pair, builds)))
+                                                         item[1]["log_dir"], *fixture_options, timeout=145), zip(pair, builds)))
         if any(row.get("stage") != "fixture_built" for row in result["fixture_builds"]):
             return dict(result, stage="fixture_build")
 
@@ -168,11 +174,17 @@ def run(profiles, connection, temp, resume=None, workspace_base=False):
         return dict(result, stage="control_port_unavailable")
     endpoint = f"{address}:{port}"
     with ThreadPoolExecutor(2) as pool:
-        attempt = ("retry-object" if workspace_base == "kernel" else "retry-workspace-base" if workspace_base
+        attempt = ("timing" if timed else "retry-object" if workspace_base == "kernel" else "retry-workspace-base" if workspace_base
                    else "retry-fresh-port" if resume else "first")
         pending = [pool.submit(query, host, "launch", row["log_dir"], node, endpoint, attempt, timeout=125)
                    for node, (host, row) in enumerate(zip(pair, builds))]
         result["runs"] = [future.result() for future in pending]
     ranks = [rank for row in result["runs"] for rank in row.get("ranks", [])]
     result["rank_pass"] = sum(rank["passed"] for rank in ranks)
+    if timed and result["rank_pass"] == 16:
+        samples = [rank["us"][1:] for rank in ranks]
+        slowest = [max(values) for values in zip(*samples)]
+        result["timing"] = {"samples": sum(map(len, samples)), "warmup_round_slowest_us": max(rank["us"][0] for rank in ranks),
+                            "round_slowest_us": slowest, "round_slowest_median_us": median(slowest),
+                            "rank_median_us": median(value for rank in samples for value in rank)}
     return dict(result, stage="complete" if result["rank_pass"] == 16 else "pipeline")

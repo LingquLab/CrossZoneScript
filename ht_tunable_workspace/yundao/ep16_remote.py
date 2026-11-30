@@ -80,7 +80,7 @@ def build(path):
     return {"stage": "built", "log_dir": str(path)}
 
 
-def rebuild_fixture(path):
+def rebuild_fixture(path, timed=False):
     source = path / "source/tests/moonep_combine_ht/pipeline_integration.h"
     original = source.read_text()
     edits = (("workspace(layout.workspace_bytes + 1024)", "workspace(layout.workspace_bytes + 512)"),
@@ -96,6 +96,29 @@ def rebuild_fixture(path):
         candidate = candidate.replace(before, after, 1)
     assert candidate.count("actualWorkspace.data() + 512 + ") == 3
     candidate = candidate.replace("actualWorkspace.data() + 512 + ", "actualWorkspace.data() + ")
+    if timed:
+        timer_edits = (("        for (uint32_t round = 0; round < iterations; ++round) {",
+                        "        aclrtEvent start = nullptr, stop = nullptr;\n"
+                        "        Check(aclrtCreateEvent(&start), \"start event\");\n"
+                        "        Check(aclrtCreateEvent(&stop), \"stop event\");\n"
+                        "        for (uint32_t round = 0; round < iterations; ++round) {"),
+                       ("            if (complete) {\n                Check(TileXRMoonEpCombineHTPipelineWithOptions",
+                        "            Check(aclrtRecordEvent(start, stream), \"start event record\");\n"
+                        "            if (complete) {\n                Check(TileXRMoonEpCombineHTPipelineWithOptions"),
+                       ("            Check(aclrtSynchronizeStream(stream), \"pipeline completion\");",
+                        "            Check(aclrtRecordEvent(stop, stream), \"stop event record\");\n"
+                        "            Check(aclrtSynchronizeStream(stream), \"pipeline completion\");\n"
+                        "            float elapsedMs = 0.0F;\n"
+                        "            Check(aclrtEventElapsedTime(&elapsedMs, start, stop), \"pipeline elapsed\");"),
+                       (' << finalPipeline << " correctness=pass\\n";',
+                        ' << finalPipeline << " pipeline_us=" << elapsedMs * 1000.0F << " correctness=pass\\n";'),
+                       ("        Check(TileXRUDMAUnregister(comm, registration), \"workspace unregister\");",
+                        "        Check(aclrtDestroyEvent(start), \"start event destroy\");\n"
+                        "        Check(aclrtDestroyEvent(stop), \"stop event destroy\");\n"
+                        "        Check(TileXRUDMAUnregister(comm, registration), \"workspace unregister\");"))
+        for before, after in timer_edits:
+            assert candidate.count(before) == 1
+            candidate = candidate.replace(before, after, 1)
     source.write_text(candidate)
     try:
         with (path / "build-workspace-base.log").open("w") as log:
@@ -133,13 +156,14 @@ def launch(path, node, endpoint, attempt):
     env = dict(os.environ, TILEXR_COMM_ID=endpoint, TILEXR_UDMA_ROOTINFO_PATH=str(info),
                TILEXR_UDMA_SHARED_QP_COUNT="32", TILEXR_UDMA_SHARED_QP_SIX_PORT_COUNT="16")
     executable = path / "build/src/moonep/combine_ht/tilexr_combine_ht_test"
+    timed = attempt == "timing"
 
     def run_rank(device):
         rank = node * 8 + device
         args = [str(executable), "--mode", "pipeline", "--world", "16", "--rank", str(rank), "--device", str(device),
                 "--tokens", "4", "--hidden", "128", "--topk", "4", "--chunk", "4", "--splits", "1",
                 "--intra-cores", "8", "--inter-cores", "8", "--reducers", "8", "--final-reduce-pipeline", "1",
-                "--final-blocks", "8", "--iterations", "1", "--domain", "0"]
+                "--final-blocks", "8", "--iterations", "6" if timed else "1", "--domain", "0"]
         log_path = logs / f"rank-{rank}.log"
         with log_path.open("w") as log:
             try:
@@ -151,9 +175,13 @@ def launch(path, node, endpoint, attempt):
         text = log_path.read_text(errors="replace")
         known = ("communicator", "RootInfo", "workspace registration", "complete pipeline", "pipeline completion",
                  "pipeline stage status", "gateway status", "pipeline partial", "returned payload", "pipeline output",
-                 "gateway source group/order", "leading guard", "trailing guard", "507035")
-        return {"rank": rank, "exit": status, "passed": status == 0 and "correctness=pass" in text,
-                "markers": [marker for marker in known if marker in text]}
+                 "gateway source group/order", "leading guard", "trailing guard", "507035", "pipeline elapsed")
+        result = {"rank": rank, "exit": status, "passed": status == 0 and "correctness=pass" in text,
+                  "markers": [marker for marker in known if marker in text]}
+        if timed:
+            result["us"] = [float(value) for value in re.findall(r"pipeline_us=([\d.eE+\-]+) correctness=pass", text)]
+            result["passed"] = result["passed"] and len(result["us"]) == 6 and all(v > 0 for v in result["us"])
+        return result
 
     with ThreadPoolExecutor(8) as executor:
         return {"log_dir": str(logs), "ranks": list(executor.map(run_rank, range(8)))}
@@ -220,7 +248,7 @@ else:
         elif action == "build":
             result = build(Path(args[0]))
         elif action == "rebuild_fixture":
-            result = rebuild_fixture(Path(args[0]))
+            result = rebuild_fixture(Path(args[0]), "timing" in args[1:])
         elif action == "stage_object":
             result = stage_pipeline_object(Path(args[0]))
         else:
