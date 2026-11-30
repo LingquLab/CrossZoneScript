@@ -30,9 +30,11 @@ def read_output(directory, name, address, size, rank=0):
 
 def observe(case, expected):
     kind = expected["kind"]
-    raw = read_output(case / "bin", "probeResult", 0x100000200,
+    rank = 1 if kind == "udma" else 0
+    address = 0x100000200 + rank * 0x2000000000
+    raw = read_output(case / "bin", "probeResult", address,
                       2048 if kind == "jetty" else 4 if kind == "sdma" else 16,
-                      1 if kind == "udma" else 0)
+                      rank)
     if kind == "jetty":
         return [i for i in range(32) if raw[i * 64:(i + 1) * 64] != bytes([0xa5]) * 64]
     words = list(struct.unpack("<" + "I" * (len(raw) // 4), raw))

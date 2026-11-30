@@ -30,6 +30,7 @@ PROBES = {
 RESULT_ADDRESS = 0x100000200
 STATE_ADDRESS = 0x1B0005000
 PEER_WINDOW = 0x200002600
+CHIP_STRIDE = 0x2000000000
 
 
 def compile_object(work, kind, mode):
@@ -110,10 +111,13 @@ def materialize(work, kind, report_size):
             }
             next_offset = max(int(value["param_offset"]) for value in config["kernel_param"].values()) + 8
             config["kernel_param"]["load_initial_result"] = {
-                **layout["kernel_param"]["load_initial_result"], "param_offset": str(next_offset)
+                **layout["kernel_param"]["load_initial_result"], "param_offset": str(next_offset),
+                "value": rank * CHIP_STRIDE + RESULT_ADDRESS
             }
             if rank == 0:
                 config["output_param"] = {"peerPayload": {"addr": PEER_WINDOW, "size": 1024}}
+            else:
+                config["output_param"] = {"probeResult": {"addr": CHIP_STRIDE + RESULT_ADDRESS, "size": 512}}
             workload["workload_config"][name] = config
         for rank in range(chips, len(original)):
             shutil.rmtree(suite / "input_bin" / f"rank{rank}", ignore_errors=True)

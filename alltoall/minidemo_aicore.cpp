@@ -115,17 +115,18 @@ extern "C" __global__ __aicore__ void tilexr_sst_minidemo()
 #include "alltoall_a5_common.h"
 #include "alltoall_a5_udma_mte.h"
 
-extern "C" __global__ __aicore__ void tilexr_sst_minidemo()
+extern "C" __global__ __aicore__ void tilexr_sst_minidemo(
+    GM_ADDR commGM, GM_ADDR infoGM, GM_ADDR registryGM, GM_ADDR inputGM)
 {
     using namespace TileXR;
     using namespace TileXRGrouped;
-    const auto comm = reinterpret_cast<const __gm__ CommArgs *>(0x2ff000000ULL);
+    const auto comm = reinterpret_cast<const __gm__ CommArgs *>(commGM);
     if (comm->rank != 1) {
         return;
     }
-    auto info = reinterpret_cast<__gm__ UDMAInfo *>(0x300050000ULL);
-    const auto registry = reinterpret_cast<const __gm__ TileXRUDMAProfileRegistry *>(0x300060000ULL);
-    const auto input = reinterpret_cast<const __gm__ uint8_t *>(0x200000000ULL);
+    auto info = reinterpret_cast<__gm__ UDMAInfo *>(infoGM);
+    const auto registry = reinterpret_cast<const __gm__ TileXRUDMAProfileRegistry *>(registryGM);
+    const auto input = reinterpret_cast<const __gm__ uint8_t *>(inputGM);
     AscendC::TPipe pipe;
     AscendC::TBuf<AscendC::TPosition::VECCALC> wqe, read, write, output;
     pipe.InitBuffer(wqe, TILEXR_UDMA_WQE_SCRATCH_BYTES);
@@ -153,7 +154,7 @@ extern "C" __global__ __aicore__ void tilexr_sst_minidemo()
     result.SetValue(2, quiet);
     result.SetValue(3, frontier);
     AscendC::GlobalTensor<uint32_t> gm;
-    gm.SetGlobalBuffer(reinterpret_cast<__gm__ uint32_t *>(ResultAddress), 8U);
+    gm.SetGlobalBuffer(reinterpret_cast<__gm__ uint32_t *>(0x2000000000ULL + ResultAddress), 8U);
     const AscendC::DataCopyExtParams copy {1U, 16U, 0U, 0U, 0U};
     StateEvent<AscendC::HardEvent::S_MTE3>();
     AscendC::DataCopyPad(gm, result, copy);

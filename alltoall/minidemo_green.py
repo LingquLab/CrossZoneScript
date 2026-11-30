@@ -16,7 +16,7 @@ def main():
     parser.add_argument("--args-file", type=Path, required=True)
     request = json.loads(parser.parse_args().args_file.read_text(encoding="utf-8"))
     files = ("sst_green_image.py", "minidemo_remote.py", "minidemo_probe_case.py", "minidemo_aicore.cpp",
-             "minidemo_check.py")
+             "minidemo_check.py", "minidemo_pack.py", "minidemo_README.md")
     payload = io.BytesIO()
     with tarfile.open(fileobj=payload, mode="w") as archive:
         for name in files:
@@ -25,7 +25,12 @@ def main():
         item = tarfile.TarInfo("request.json")
         item.size = len(data)
         archive.addfile(item, io.BytesIO(data))
-    remote_entry = "minidemo_probe_case.py" if "probe" in request else "minidemo_remote.py"
+    if "probes" in request:
+        remote_entry = "minidemo_pack.py"
+    elif "probe" in request:
+        remote_entry = "minidemo_probe_case.py"
+    else:
+        remote_entry = "minidemo_remote.py"
     command = """set -euo pipefail
 stage=$(mktemp -d /opt/tilexr-sst-minidemo-code.XXXXXXXX)
 trap 'rm -rf -- "$stage"' EXIT

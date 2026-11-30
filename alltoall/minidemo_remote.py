@@ -15,7 +15,7 @@ from sst_green_image import IMAGE_ID, copy_layers, run_image
 
 
 ARCHIVE = Path("/opt/tilexr-alltoall-sst-replay-bhfh4gi1/alltoall-sst-replay.zip")
-LOG_LEVEL = re.compile(r"(?m)^(\s*(?:log_level|verbose):[ \t]*)[0-9]+(?=[ \t]*(?:#|$))")
+LOG_LEVEL = re.compile(r"(?m)^([ \t]*(?:log_level|verbose):[ \t]*(?:&\w+[ \t]+)?)[0-9]+(?=[ \t]*(?:#|$))")
 OUTPUT_NAMES = frozenset(("bin", "OUTPUT", "dumps", "runs", "execution.json", "runner.log",
                           "library_load_observations.json", "queue_end_state.json", "sdma-loader-status.json",
                           "run-started.json", ".run.lock", ".execution.lock"))
