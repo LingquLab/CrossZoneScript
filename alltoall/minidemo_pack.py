@@ -35,7 +35,11 @@ def digest(path):
 def package_probe(root, specification):
     source = Path(specification["bind"])
     result = json.loads((source / "probe-result.json").read_text())
-    if result.get("exit") != 0:
+    expected_timeout = specification.get("timeout")
+    if expected_timeout:
+        if "timed out after" not in result.get("error", "") or (source / "case/sim.log").stat().st_size == 0:
+            raise ValueError(f"No timeout evidence in {source.name}")
+    elif result.get("exit") != 0:
         raise ValueError(f"Probe did not exit cleanly: {source.name}")
     name = result["name"]
     case = root / "cases" / specification["problem"] / "demo" / name
@@ -43,9 +47,11 @@ def package_probe(root, specification):
     for name in ("compile.json", "compile.log", "link.log", "minidemo_aicore.cpp", "probe-result.json"):
         shutil.copyfile(source / name, case / name)
     shutil.copyfile(SCRIPTS / "minidemo_check.py", case / "check.py")
-    expected = {"kind": specification["kind"], "observed": specification["observed"],
+    expected = {"kind": specification["kind"], "observed": specification.get("observed"),
                 "correct_behavior": specification["correct_behavior"]}
-    actual = observe(case, expected)
+    if expected_timeout:
+        expected["timeout"] = expected_timeout
+    actual = None if expected_timeout else observe(case, expected)
     if actual != expected["observed"]:
         raise ValueError(f"Stored dump disagrees with expected observation in {case.name}: {actual}")
     if digest(case / "probe.o") != result["object_sha256"]:
@@ -58,7 +64,8 @@ def package_probe(root, specification):
         "for output in bin OUTPUT dumps; do\n"
         "  if [[ -e $output ]]; then mv -- \"$output\" \"replay/${output}.$(date +%s%N)\"; fi\n"
         "done\n"
-        "sst -n 8 ./test_UBusSim.py > replay/sim.log 2>&1\n"
+        f"rc=0\ntimeout --kill-after=10s {expected_timeout or 130}s sst -n 8 ./test_UBusSim.py > replay/sim.log 2>&1 || rc=$?\n"
+        "printf '%s\\n' \"$rc\" > replay/exit-code\n"
         "python3 check.py\n",
         encoding="utf-8",
     )

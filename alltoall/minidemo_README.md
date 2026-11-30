@@ -9,9 +9,9 @@
 | `MTE_QUEUE_STATE` | LR8 16P 关闭超时，开启通过 | 单卡 `queue-native` 固定写 GM `0x1b0005000`，两次 `ld_dev` 返回旧值，末次 MTE 读到新值。`queue-mte` 对照读回 `[0,1,2,2]`。 |
 | Shared Jetty | 8P 32 writer lane 对照 2 writer lane | 单卡 `jetty-32` 和 `jetty-2` 跑同一个 `VF_CALL<BuildJettyPeersBatch>`，看首批 32 个 UB WQE slot 的写入。这两个 demo 不提交 UDMA。 |
 | `MTE_COPY` / SDMA | LR8 8P 使用现有 loader，0 侧 golden 失败，1 侧通过 | 单卡 `sdma-disabled` 直接调用 `SDMAPrewarmSqPages`，固定 `CommArgs.extraFlag=0` 和空 SDMA workspace，返回状态 7。真 SDMA SQE 提交、完成记录和 copyout 需要有效 SDMA loader。 |
-| `SPLIT_UDMA_WRITES` | LR8 8P，516 B/peer，关闭后 golden 在 rank 0 失败，开启通过 | 对齐源和目的地址的低 9 位，看 WRITE WQE 长度以及 512 B 边界后的数据。|
-| `SPLIT_SQ_FETCH` | Clos 4+8 16P，关闭超时，开启通过 | 检查 rank 0→1、逻辑 QP 32 的预期首批跨界 SQ fetch。保留开关两侧的模型日志和失败侧可用的指令 dump。 |
-| `CQ_GM_DOORBELL` | LR8 16P 两侧均通过 | 现有结果覆盖 CQE 完成以及队列最终状态。CQ 容量回收仍需要填满后回绕并验证下一轮提交。 |
+| `SPLIT_UDMA_WRITES` | LR8 8P，516 B/peer，关闭后 golden 在 rank 0 失败，开启通过 | 双卡只运行 rank 1→0 的一段 516 B payload。0 侧提交 1 条 WQE，首个错误在偏移 508，实际 `0x00`，期望 `0x4c`。1 侧提交 3 条 WQE，516 B 全部匹配。|
+| `SPLIT_SQ_FETCH` | Clos 4+8 16P，关闭超时，开启通过 | 双卡固定 rank 0→1 和 5 条 8 B WRITE。SQ 首地址低 9 位为 448，一次发布 5 条超时，按 1+4 发布通过，接收的 40 B 与 golden 一致。 |
+| `CQ_GM_DOORBELL` | LR8 16P 两侧均通过 | 双卡复用同一段 516 B payload，`cq-mmio` 和 `cq-gm` 均提交并完成 3 条 WQE。CQ 容量回收仍需要填满后回绕并验证下一轮提交。 |
 | Memory No-Gate | 64P，历史有一次 SST 退出 −11，随后同对象通过 | 保留失败现场和对照。失败现场只写出了模型日志及进程回执。 |
 
 ## 运行 demo
@@ -27,7 +27,7 @@ docker run --rm --network none --runtime=ascend \
   bash /work/case/run.sh
 ```
 
-每个目录的 `probe.o`、`workload.yml` 和 `*.bin` 固定设备入口、GM 地址和输入，无需 Host 输入生成。原始运行的日志在 `sim.log`，已有输出在 `bin/`，重跑日志在 `replay/sim.log`。也可以直接对归档里的 dump 执行 `python3 check.py`。`matches=true` 表示重现了 `expected.json` 中指定的观察值，正确行为同时记录在 `correct_behavior` 字段中。
+每个目录的 `probe.o`、`workload.yml` 和 `*.bin` 固定设备入口、GM 地址和输入，无需 Host 输入生成。双卡 demo 沿用对应原算子的两份固定 loader 上下文。原始运行的日志在 `sim.log`，已有输出在 `bin/`，重跑日志在 `replay/sim.log`。也可以直接对归档里的 dump 执行 `python3 check.py`。`matches=true` 表示重现了 `expected.json` 中指定的观察值，正确行为同时记录在 `correct_behavior` 字段中。SQ 超时侧保留截止超时前的日志和可用 dump，重跑以退出码 124 检查超时。
 
 `check.py` 按每个 512 B 页的归属 die 取数据，使用部署中的 `bit9 ^ bit16 ^ bit23` 规则。Shared Jetty 用定值覆盖整个 UB，再按 64 B WQE 比较 sentinel。
 

@@ -52,9 +52,19 @@ def observe(case, expected):
 def main():
     case = Path(__file__).resolve().parent
     expected = json.loads((case / "expected.json").read_text())
-    observed = observe(case, expected)
-    match = observed == expected["observed"]
-    print(json.dumps({"observed": observed, "expected": expected["observed"], "matches": match}))
+    exit_path = case / "replay/exit-code"
+    running = exit_path.is_file()
+    if expected.get("timeout"):
+        observed = int(exit_path.read_text()) if running else None
+        target = 124 if running else None
+    elif running and int(exit_path.read_text()) != 0:
+        observed = {"sst_exit": int(exit_path.read_text())}
+        target = expected["observed"]
+    else:
+        observed = observe(case, expected)
+        target = expected["observed"]
+    match = observed == target
+    print(json.dumps({"observed": observed, "expected": target, "matches": match}))
     return 0 if match else 1
 
 
