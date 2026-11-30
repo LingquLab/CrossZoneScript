@@ -74,16 +74,22 @@ def main(args):
         for bs in args.get('batch_sizes', [32, 64, 128]):
             run_name = f'full-bs{bs}-f50-{args.get("run_suffix", "receiver-sample8")}'
             saved = target / f'replicate4-rdma-two-groups-bs{bs}-{revision[:7]}-83-86' / 'summary.json'
-            summary = retest_two_groups.main(dict(
-                args, revision=revision, bs=bs, hosts=HOSTS, destination=str(target), run_name=run_name,
-                route_mode='replicate4', route_blocks_per_round=1, verify_trace_identity=False,
-                output_layout='receiver_global_expert_order_v1', saved_summary=saved if saved.is_file() else None,
-                mode=args.get('mode', 'initial'),
-            ))
+            report_path = saved.with_name('receiver-sampling-performance.json')
+            if report_path.is_file():
+                summary = json.loads(report_path.read_text(encoding='utf-8'))
+                metrics = summary['receiver_sampling_metrics']
+            else:
+                summary = retest_two_groups.main(dict(
+                    args, revision=revision, bs=bs, hosts=HOSTS, destination=str(target), run_name=run_name,
+                    route_mode='replicate4', route_blocks_per_round=1, verify_trace_identity=False,
+                    output_layout='receiver_global_expert_order_v1', saved_summary=saved if saved.is_file() else None,
+                    mode=args.get('mode', 'initial'),
+                ))
+                metrics = read_metrics(benchmark.OUTPUT, bs)
+                report = dict(summary, receiver_sampling_metrics=metrics)
+                report_path.write_text(json.dumps(report, indent=2) + '\n', encoding='utf-8')
+            assert summary['revision'] == revision and summary['bs'] == bs
             assert summary['passed'] and summary['verified_ranks'] == 32 and summary['clock_aligned']
-            metrics = read_metrics(benchmark.OUTPUT, bs)
-            report = dict(summary, receiver_sampling_metrics=metrics)
-            saved.with_name('receiver-sampling-performance.json').write_text(json.dumps(report, indent=2) + '\n', encoding='utf-8')
             rows[bs] = dict(core=round(summary['core_mean_us'], 3), traces=summary['trace_count'],
                             **{key: [round(stat[field], 3) for field in ('mean_us', 'p95_us')]
                                for key, stat in metrics.items()})
