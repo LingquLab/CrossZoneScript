@@ -1,5 +1,6 @@
 """Run the existing eight-rank Dispatch-only correctness smoke with bounded owned-process cleanup."""
 import datetime
+import hashlib
 import json
 import os
 import pathlib
@@ -14,11 +15,18 @@ root=pathlib.Path.home()/'work/tilexr_moonep_validation/ma-2'/commit
 source=root/'TileXR'
 prefix=root/'install'
 assert json.loads((root/'build-result.json').read_text())['status']=='PASS'
+config_directory=root/'rootinfo-config-v1'
+config_result=json.loads((config_directory/'result.json').read_text())
+config=config_directory/'rootinfo-eid-only.json'
+assert config_result['status']=='PASS' and config_result['alias']=='ma-2'
+assert hashlib.sha256(config.read_bytes()).hexdigest()==config_result['config_sha256']
+assert hashlib.sha256(pathlib.Path('/etc/hccl_rootinfo.json').read_bytes()).hexdigest()==config_result['original_sha256']
 directory=root/('dispatch-single-'+datetime.datetime.now().strftime('%Y%m%d-%H%M%S'))
 directory.mkdir()
 output=directory/'output'
 settings={'TILEXR_INSTALL_PREFIX':str(prefix),'TILEXR_MOONEP_CONDA_ENV':sys.prefix,
  'TILEXR_CANN_HOME':'/usr/local/Ascend/ascend-toolkit/latest',
+ 'TILEXR_UDMA_ROOTINFO_PATH':str(config),
  'TILEXR_MOONEP_OUTPUT_DIR':str(output),'TILEXR_MOONEP_TIMEOUT_SEC':'240',
  'TILEXR_MOONEP_DISPATCH_PEER_MODE':'group_credit','TILEXR_MOONEP_DISPATCH_GROUP_WIDTH':'16',
  'ASCEND_RT_VISIBLE_DEVICES':'0,1,2,3,4,5,6,7','OMP_NUM_THREADS':'1'}
@@ -56,6 +64,7 @@ passed=code==0 and not timed_out and termination_confirmed and len(ranks)==8
 passed=passed and all(r['status']=='passed' and r['validation']['passed'] for r in ranks)
 result={'status':'PASS' if passed else 'FAIL','exit_code':code,'timed_out':timed_out,
  'termination_confirmed':termination_confirmed,'source_commit':commit,'run_directory':str(directory),'launcher':str(wrapper),
+ 'rootinfo_config':str(config),'rootinfo_sha256':config_result['config_sha256'],
  'case':case,'shape':{'S':4096,'K':8,'E':32,'H':7168,'B':4,'ranks':8,'nodes':1,'devices':list(range(8))},
  'ranks':ranks,'summary_present':(output/case/'summary.json').is_file(),'formal_benchmark':False}
 if not passed:
