@@ -42,7 +42,7 @@ else:
     raise RuntimeError('No matching saved full-profile run')
 
 metrics = {key: [[] for _ in range(50)] for key in (
-    'planning', 'wqe_metadata', 'submit', 'cq_wait', 'doorbell_to_cq', 'rank_span')}
+    'planning', 'relay_planning', 'wqe_metadata', 'submit', 'cq_wait', 'doorbell_to_cq', 'rank_span')}
 tokens = 0
 event_ids = {12, 13, 34, 35, 38, 39, 108, 115, 116}
 for rank in range(first, first + 16):
@@ -66,6 +66,15 @@ for rank in range(first, first + 16):
             assert [c['core'] for c in cores] == list(range(56))
             metrics['rank_span'][i].append(max(c['profile']['end'] for c in cores) -
                                             min(c['profile']['start'] for c in cores))
+            for core in cores[16:40]:
+                raw.seek(core['event_offset'])
+                count = core['profile']['count']
+                data = raw.read(count * 16)
+                assert len(data) == count * 16
+                plan = [stamp for packed, stamp in struct.iter_unpack('<QQ', data)
+                        if packed & 0xffff in (12, 13)]
+                assert len(plan) == 2 and plan[0] <= plan[1]
+                metrics['relay_planning'][i].append(plan[1] - plan[0])
             for core in cores[:16]:
                 raw.seek(core['event_offset'])
                 count = core['profile']['count']

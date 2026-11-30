@@ -86,6 +86,7 @@ def main(args):
                 round_rank_max_us=[round(stats['rank_span']['round_max'][key], 3)
                                    for key in ('mean_us', 'p95_us', 'max_us')],
                 planning_mean_us=timing(stats, 'planning'),
+                relay_planning_mean_us=timing(stats, 'relay_planning'),
                 doorbell_to_cq_mean_us=timing(stats, 'doorbell_to_cq'),
                 rdma_tokens=stats['tokens_per_host'],
                 traffic=traffic, traces=summary['trace_count'],
