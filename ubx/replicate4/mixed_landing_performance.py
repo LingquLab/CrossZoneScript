@@ -1,0 +1,95 @@
+"""Measure EP32 mixed payload landing and save timing and traffic evidence in green."""
+import argparse
+from concurrent.futures import ThreadPoolExecutor
+import json
+from pathlib import Path
+import shlex
+
+import benchmark
+import rdma_send_comparison
+import retest_two_groups
+
+HOSTS = ("90.90.93.83", "90.90.93.86")
+READ_TRAFFIC = """
+import json
+from pathlib import Path
+import sys
+
+output, first = Path(sys.argv[1]), int(sys.argv[2])
+stats = dict(rdma_bytes=0, rdma_wqes=0, mirror_bytes=0, mirror_tokens=0,
+             single_packets=0, double_packets=0)
+for rank in range(first, first + 16):
+    directory = output / f'rank{rank}'
+    row = json.loads((directory / 'rounds.jsonl').read_text().splitlines()[-1])
+    assert (row['single_dual_percent'], row['double_dual_percent']) == (0, 100)
+    queues = json.loads((directory / 'rdma-queues.json').read_text())
+    assert len(queues) == 16 and all(q['error'] == 0 for q in queues)
+    for key in ('payload_bytes', 'payload_wqes'):
+        total = sum(q[key] for q in queues)
+        assert total % 60 == 0
+        stats[key.replace('payload', 'rdma')] += total // 60
+    for key in ('mirror_bytes', 'mirror_tokens', 'single_packets', 'double_packets'):
+        stats[key] += row[key]
+print(json.dumps(stats))
+"""
+
+
+def timing(stats, metric, field='mean_us'):
+    return round(stats[metric]['all'][field], 3)
+
+
+def main(args):
+    destination = Path(args['destination'])
+    assert destination.is_absolute()
+    destination.mkdir(parents=True, exist_ok=True)
+    revision = args['revision']
+    results = {}
+    with ThreadPoolExecutor(2) as pool:
+        for bs in args.get('batch_sizes', [64, 128]):
+            assert bs in (64, 128)
+            saved = destination / f'replicate4-rdma-two-groups-bs{bs}-{revision[:7]}-83-86' / 'summary.json'
+            run_name = f'full-bs{bs}-f50-mixed-landing'
+            summary = retest_two_groups.main(dict(
+                bs=bs, hosts=HOSTS, gid_indexes={HOSTS[0]: 2, HOSTS[1]: 1},
+                revision=revision, ports=[32200, 34000, 35500, 37000, 39000] if bs == 64 else
+                [33200, 34550, 36050, 38000, 40200], idle_wait=120,
+                run_name=run_name, route_mode='replicate4', route_blocks_per_round=1,
+                destination=str(destination), verify_trace_identity=False,
+                output_layout='receiver_global_expert_order_v1',
+                mode='collect' if saved.is_file() else args.get('mode', 'initial'),
+                saved_summary=saved if saved.is_file() else None,
+            ))
+            assert summary['passed'] and summary['verified_ranks'] == 32
+            assert summary['clock_aligned'] and summary['route_qps_verified'] == 128
+            stats = rdma_send_comparison.sender_stats(pool, revision, bs, summary['route_sha256'], run_name)
+
+            def read_traffic(index):
+                command = shlex.join(['python3', '-', str(benchmark.OUTPUT), str(16 * index)])
+                return json.loads(benchmark.ssh(
+                    HOSTS[index], command, payload=READ_TRAFFIC.encode(), timeout=45,
+                    stage=f'BS{bs} traffic accounting',
+                ))
+
+            traffic = list(pool.map(read_traffic, range(2)))
+            report = dict(summary, sender_timing=stats, traffic_per_round_by_host=traffic)
+            (saved.parent / 'mixed-landing-performance.json').write_text(
+                json.dumps(report, indent=2) + '\n', encoding='utf-8')
+            results[bs] = dict(
+                core_mean_us=round(summary['core_mean_us'], 3),
+                rank_mean_us=timing(stats, 'rank_span'),
+                round_rank_max_us=[round(stats['rank_span']['round_max'][key], 3)
+                                   for key in ('mean_us', 'p95_us', 'max_us')],
+                planning_mean_us=timing(stats, 'planning'),
+                doorbell_to_cq_mean_us=timing(stats, 'doorbell_to_cq'),
+                rdma_tokens=stats['tokens_per_host'],
+                traffic=traffic, traces=summary['trace_count'],
+            )
+    print(json.dumps(dict(revision=revision, clock_aligned=True, ranks=32, warmup=10, measured=50,
+                          policy=[0, 100], cases=results, green_results=str(destination)),
+                     separators=(',', ':')))
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--args-file', type=Path, required=True)
+    main(json.loads(parser.parse_args().args_file.read_text(encoding='utf-8')))
