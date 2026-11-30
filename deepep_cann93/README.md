@@ -1,0 +1,35 @@
+# CANN 9.3 isolated DeepEP series
+
+TileXR is excluded. Candidate revisions and launcher argv come from the green
+series' immutable plan; the guard does not substitute code or relax validation.
+
+`coordinator.py` holds one session-wide OS lock. It starts two foreground SSH
+guard channels, requires both recent arm receipts before releasing either
+launcher, and sends heartbeats every second. Initial unavailability retries at
+30-second intervals without device processes. A failure after launch stops the
+series; interrupted samples cannot be accepted.
+
+`guard.py` enumerates the actual 16 NPU selectors, checks process occupancy,
+health and current faults, and treats missing/unparsed/failed probes as
+unavailable. The run interval is two seconds after a probe; the probe has an
+eight-second budget. These are software scheduling budgets, not hard realtime
+or an atomic reservation against other users. All probe and signal timestamps
+are retained to report actual latency. Cross-host arm receipts must be at most
+one second old; each remote launch requires an arm at most two seconds old.
+
+Foreign device PIDs, unknown ownership, probe failures, heartbeat loss or stdin
+EOF request cancellation. The local watchdog checks every 100 ms; TERM targets
+only pidfds captured for the created launcher or descendants carrying its unique
+environment nonce and compatible start time. Their actual PID/PPID/PGID/session
+and start ticks are recorded. An unrelated PID is never signaled. After three
+seconds, still-live verified owned processes receive KILL; unresolved cleanup
+blocks acceptance and subsequent experiments. Unknown session members are
+recorded and not signaled. The heartbeat timeout is eight seconds.
+
+No SDK changes, reset or broad process cleanup are implemented. New wheels,
+native libraries and JIT caches must identify the actual CANN 9.3 toolchain;
+pre-existing SHMEM runtime hashes remain explicit external dependency identity.
+
+CPU-only regressions exercise peer admission, serialization, foreign occupation,
+probe failure, control disconnect, peer cancellation and unrelated-process
+preservation. Passing them is guard evidence, not NPU compatibility evidence.
