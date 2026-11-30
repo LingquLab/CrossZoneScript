@@ -49,8 +49,11 @@ class Peer:
         self.host, self.config = host, config
         self.archive, self.inbox = archive, inbox
         self.stderr = (archive / (host + '.ssh.stderr')).open('wb')
+        interpreter = config['agent_python']
+        if not interpreter.startswith('/'):
+            raise ValueError('Guard requires its explicitly verified absolute interpreter')
         self.process = subprocess.Popen(
-            pre + ['root@' + host, 'python3 -u ' + shlex.quote(agent_path)],
+            pre + ['root@' + host, shlex.quote(interpreter) + ' -u ' + shlex.quote(agent_path)],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=self.stderr,
             text=True, encoding='utf-8', bufsize=1)
         self.closed = False

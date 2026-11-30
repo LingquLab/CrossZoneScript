@@ -96,6 +96,7 @@ def main():
                 'exec "$@"',
                 'bash', '/home/z00825995/envs/py311_zzh/bin/python', root + '/foundation-smoke.py']
         configurations[host] = dict(argv=argv, cwd=root, environment=env, nonce=nonce,
+                                    agent_python=dep['agent_python'],
                                     evidence_root=root + '/guard', launch_ledger=root + '/launch-once.json',
                                     launcher_timeout=300, run_interval=2, probe_budget=8,
                                     heartbeat_timeout=8, term_grace=3)
