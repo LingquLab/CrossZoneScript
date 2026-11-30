@@ -10,7 +10,7 @@ import sys
 import tempfile
 from zipfile import ZipFile
 
-from sst_green_image import IMAGE_ID, run_image
+from sst_green_image import IMAGE_ID, copy_layers, run_image
 
 
 ARCHIVE = Path("/opt/tilexr-alltoall-sst-replay-bhfh4gi1/alltoall-sst-replay.zip")
@@ -113,6 +113,8 @@ def run_case(name, suite_name, timeout_override=None):
 def main():
     request = json.loads(Path(sys.argv[1]).read_text())
     if request.get("check"):
+        if request.get("copy_image"):
+            copy_layers()
         with tempfile.TemporaryDirectory(prefix="tilexr-sst-minidemo-test-", dir="/opt") as path:
             work = Path(path)
             log = work / "test.log"

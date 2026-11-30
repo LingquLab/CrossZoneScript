@@ -2,15 +2,18 @@
 
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import shutil
+import stat
 import subprocess
 import tempfile
 
 
 IMAGE_ID = "19e063d4eebab9785ad24b175ee1567dfb24c1180698f67fe0ab32a731a19cd5"
 STORE = Path("/var/lib/docker")
+CACHED_ROOT = Path("/opt/tilexr-sst-minidemo-rootfs-19e063d4")
 
 PRIVATE_ROOT = r"""
 set -euo pipefail
@@ -62,6 +65,58 @@ def image_layers():
     return layers, spec["config"]["Env"]
 
 
+def remove(path):
+    if path.is_dir() and not path.is_symlink():
+        shutil.rmtree(path)
+    else:
+        path.unlink(missing_ok=True)
+
+
+def copy_layers():
+    layers, _ = image_layers()
+    if (CACHED_ROOT / "ready").is_file():
+        return str(CACHED_ROOT / "image")
+    staging = Path(tempfile.mkdtemp(prefix="tilexr-sst-rootfs-copy-", dir="/opt"))
+    merged = staging / "image"
+    merged.mkdir()
+    try:
+        for layer in map(Path, reversed(layers)):
+            whiteouts = []
+            for directory, directories, files in os.walk(layer, followlinks=False):
+                folder = Path(directory)
+                target = merged / folder.relative_to(layer)
+                if target.is_symlink() or target.exists() and not target.is_dir():
+                    remove(target)
+                target.mkdir(exist_ok=True)
+                if any(key.endswith((".opaque", ".redirect", ".metacopy")) for key in os.listxattr(folder)):
+                    raise ValueError(f"Image contains unsupported overlay metadata at {folder.relative_to(layer)}")
+                for name in [*directories, *files]:
+                    original = folder / name
+                    mode = original.lstat()
+                    dest = target / name
+                    if stat.S_ISCHR(mode.st_mode) and mode.st_rdev == 0:
+                        if name in directories:
+                            raise ValueError("Whiteout recorded as directory")
+                        whiteouts.append(dest)
+                    elif stat.S_ISDIR(mode.st_mode):
+                        if dest.is_symlink() or dest.exists() and not dest.is_dir():
+                            remove(dest)
+                    elif dest.is_dir() and not dest.is_symlink():
+                        remove(dest)
+            subprocess.run(["cp", "-a", "--remove-destination", "--reflink=auto", str(layer) + "/.", str(merged)],
+                           capture_output=True, check=True, timeout=650)
+            for target in whiteouts:
+                remove(target)
+        for path in ("work", "proc", "dev"):
+            (merged / path).mkdir(exist_ok=True)
+        (staging / "ready").write_text(IMAGE_ID + "\n")
+        staging.rename(CACHED_ROOT)
+    except BaseException:
+        shutil.rmtree(staging)
+        raise
+    return str(CACHED_ROOT / "image")
+
+
 def run_image(work, args, log, timeout):
     image = "sha256:" + IMAGE_ID
     with log.open("wb") as output:
@@ -78,7 +133,9 @@ def run_image(work, args, log, timeout):
             root = Path(temporary)
             for name in ("root", "upper", "scratch"):
                 (root / name).mkdir()
-            options = f"lowerdir={':'.join(layers)},upperdir={root}/upper,workdir={root}/scratch"
+            cached = CACHED_ROOT / "image"
+            lower = str(cached) if (CACHED_ROOT / "ready").is_file() else ":".join(layers)
+            options = f"lowerdir={lower},upperdir={root}/upper,workdir={root}/scratch"
             command = ["unshare", "--mount", "--net", "--ipc", "--uts", "--pid", "--fork", "--kill-child",
                        "bash", "-c", PRIVATE_ROOT, "sst", str(root / "root"), str(work), options,
                        "HOME=/root", "LANG=C.UTF-8", *env, *args]
