@@ -8,14 +8,13 @@ stage=source
 trap 'rc=$?; printf "%s rc=%s at %s\n" "$stage" "$rc" "$(date -u +%FT%TZ)" >>"$run/status.log"' EXIT
 previous=${3:-}
 build_root="$run"
-suite_command=(python3 -u)
+suite_command=(python3 -u "$run/retry_idle.py")
 if [[ -n "$previous" ]]; then
     build_root="$HOME/.cache/$previous"
     [[ $(tail -n 1 "$build_root/status.log") == "suite rc=1 "* ]]
     grep -qE '^subprocess.TimeoutExpired:.*npu-smi' "$build_root/suite.log"
     test -z "$(find "$build_root/results" -name 'rank-*.log' -print -quit)"
     printf '%s  %s\n' "$1" "$build_root/source.tar.gz" | sha256sum -c >source.log
-    suite_command+=("$run/retry_idle.py")
 else
     printf '%s  source.tar.gz\n' "$1" | sha256sum -c >source.log
     mkdir src

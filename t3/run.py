@@ -128,7 +128,7 @@ def main():
                 with archive.open("rb") as source:
                     subprocess.run(ssh + [f'umask 077 && mkdir -p "$HOME/.cache" && mkdir {root} && cat > {root}/source.tar.gz'],
                                    stdin=source, stdout=errors, stderr=errors, check=True, timeout=600)
-        names = ["retry_idle.py"] if previous else ["rootinfo.py"]
+        names = ["retry_idle.py"] if previous else ["rootinfo.py", "retry_idle.py"]
         for name in names:
             payload = Path(__file__).with_name(name).read_bytes()
             subprocess.run(ssh + [f'cat > {root}/{name}'], input=payload,
