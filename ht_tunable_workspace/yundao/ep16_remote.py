@@ -156,12 +156,13 @@ def launch(path, node, endpoint, attempt):
     env = dict(os.environ, TILEXR_COMM_ID=endpoint, TILEXR_UDMA_ROOTINFO_PATH=str(info),
                TILEXR_UDMA_SHARED_QP_COUNT="32", TILEXR_UDMA_SHARED_QP_SIX_PORT_COUNT="16")
     executable = path / "build/src/moonep/combine_ht/tilexr_combine_ht_test"
-    timed = attempt == "timing"
+    timed = attempt.startswith("timing")
+    tokens = "64" if attempt.startswith("timing-bs64") else "4"
 
     def run_rank(device):
         rank = node * 8 + device
         args = [str(executable), "--mode", "pipeline", "--world", "16", "--rank", str(rank), "--device", str(device),
-                "--tokens", "4", "--hidden", "128", "--topk", "4", "--chunk", "4", "--splits", "1",
+                "--tokens", tokens, "--hidden", "128", "--topk", "4", "--chunk", tokens, "--splits", "1",
                 "--intra-cores", "8", "--inter-cores", "8", "--reducers", "8", "--final-reduce-pipeline", "1",
                 "--final-blocks", "8", "--iterations", "6" if timed else "1", "--domain", "0"]
         log_path = logs / f"rank-{rank}.log"

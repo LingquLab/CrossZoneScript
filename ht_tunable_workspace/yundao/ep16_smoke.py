@@ -26,9 +26,10 @@ finally:
 
 
 def run(profiles, connection, temp, resume=None, workspace_base=False):
-    timed = workspace_base == "timing"
+    timed = workspace_base in ("timing", "timing-bs64")
     code = (HERE / "ep16_remote.py").read_bytes()
-    result = {"revision": REVISION, "config": "EP16 BS4 H128 BF16 16:16 8+8+8+8 AIV"}
+    tokens = 64 if workspace_base == "timing-bs64" else 4
+    result = {"revision": REVISION, "config": f"EP16 BS{tokens} H128 BF16 16:16 8+8+8+8 AIV"}
     targets = {}
     for index, profile in enumerate(profiles, 1):
         try:
@@ -174,7 +175,7 @@ def run(profiles, connection, temp, resume=None, workspace_base=False):
         return dict(result, stage="control_port_unavailable")
     endpoint = f"{address}:{port}"
     with ThreadPoolExecutor(2) as pool:
-        attempt = ("timing" if timed else "retry-object" if workspace_base == "kernel" else "retry-workspace-base" if workspace_base
+        attempt = (workspace_base if timed else "retry-object" if workspace_base == "kernel" else "retry-workspace-base" if workspace_base
                    else "retry-fresh-port" if resume else "first")
         pending = [pool.submit(query, host, "launch", row["log_dir"], node, endpoint, attempt, timeout=125)
                    for node, (host, row) in enumerate(zip(pair, builds))]
