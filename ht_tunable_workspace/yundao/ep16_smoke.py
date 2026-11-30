@@ -1,10 +1,10 @@
 """Select and test two known public_fp8 hosts for the pinned EP16 smoke."""
-from concurrent.futures import ThreadPoolExecutor
 from itertools import combinations
 import json
 from pathlib import Path
 import shlex
 import subprocess
+import sys
 import time
 
 from source_bundle import prepare
@@ -13,6 +13,14 @@ REVISION = "57848da6ff1f2e6e1b7034ce9ba8fd0d7020abe1"
 BRANCH = "codex/combine-ht-multi-jetty"
 HERE = Path(__file__).resolve().parent
 DEVICES = list(range(8))
+
+# Keep the sibling inspect.py out of the standard library's import path.
+original_path = sys.path[:]
+try:
+    sys.path[:] = [entry for entry in original_path if Path(entry).resolve() != HERE]
+    from concurrent.futures import ThreadPoolExecutor
+finally:
+    sys.path[:] = original_path
 
 
 def run(profiles, connection, temp):
