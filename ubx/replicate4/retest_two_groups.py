@@ -22,6 +22,7 @@ PORT = 32500
 DEFAULT_HOSTS = HOSTS
 GID_INDEXES = {}
 PAYLOAD_LANDING = None
+DIRECT_EXPERT_WRITES = None
 VERIFY_TRACE_IDENTITY = True
 ROUTE_MODE = "replicate4"
 ROUTE_BLOCKS_PER_ROUND = 2
@@ -118,6 +119,8 @@ def controller(index, action):
             single, double = PAYLOAD_LANDING
             landing_env = (f"export UBX_SINGLE_PACKET_DUAL_PERCENT={single} "
                            f"UBX_DOUBLE_PACKET_DUAL_PERCENT={double} && ")
+        if DIRECT_EXPERT_WRITES is not None:
+            landing_env += f"export UBX_DIRECT_EXPERT_WRITES={int(DIRECT_EXPERT_WRITES)} && "
         command = shlex.join(["bash", "-lc",
                               f"source {TOOLKIT} >/dev/null && {gid_env}{landing_env}"
                               f'export LD_LIBRARY_PATH={shlex.quote(lib)}:"${{LD_LIBRARY_PATH:-}}" && exec {command}'])
@@ -228,8 +231,10 @@ def collect(pool, destination, output_layout=None, bs=32):
 
 def main(args):
     global HOSTS, LABEL, PORT, GID_INDEXES, REVISION, ROOT, VERIFY_TRACE_IDENTITY, ROUTE_MODE, ROUTE_BLOCKS_PER_ROUND
-    global PAYLOAD_LANDING
+    global PAYLOAD_LANDING, DIRECT_EXPERT_WRITES
     PAYLOAD_LANDING = args.get("payload_landing")
+    DIRECT_EXPERT_WRITES = args.get("direct_expert_writes")
+    assert DIRECT_EXPERT_WRITES is None or type(DIRECT_EXPERT_WRITES) is bool
     if PAYLOAD_LANDING is not None:
         assert len(PAYLOAD_LANDING) == 2 and all(type(p) is int and 0 <= p <= 100 for p in PAYLOAD_LANDING)
     VERIFY_TRACE_IDENTITY = args.get("verify_trace_identity", True)

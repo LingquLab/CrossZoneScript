@@ -18,6 +18,7 @@ import sys
 output, first = Path(sys.argv[1]), int(sys.argv[2])
 policy = tuple(map(int, sys.argv[3:5]))
 offloaded = json.loads(sys.argv[5])
+direct = json.loads(sys.argv[6])
 sender_cores = list(range(16)) + (list(range(28, 40)) if offloaded else [])
 stats = dict(rdma_bytes=0, rdma_wqes=0, mirror_bytes=0, mirror_tokens=0,
              single_packets=0, double_packets=0)
@@ -37,6 +38,11 @@ for rank in range(first, first + 16):
         stats[key.replace('payload', 'rdma')] += total // 60
     for key in ('mirror_bytes', 'mirror_tokens', 'single_packets', 'double_packets'):
         stats[key] += row[key]
+    if direct is not None:
+        assert row['direct_expert_writes'] is direct
+        assert row['mirror_tokens'] == (0 if direct else row['forward_tokens'])
+        for key in ('forward_tokens', 'cross_group_experts', 'cross_group_bytes'):
+            stats[key] = stats.get(key, 0) + row[key]
 print(json.dumps(stats))
 """
 
@@ -45,7 +51,7 @@ def timing(stats, metric, field='mean_us'):
     return round(stats[metric]['all'][field], 3)
 
 
-def main(args):
+def run(args):
     destination = Path(args['destination'])
     assert destination.is_absolute()
     destination.mkdir(parents=True, exist_ok=True)
@@ -53,6 +59,7 @@ def main(args):
     policy = args.get('policy', [0, 100])
     assert len(policy) == 2 and all(type(p) is int and 0 <= p <= 100 for p in policy)
     offloaded = args.get('offloaded_forwarding', False)
+    direct = args.get('direct_expert_writes')
     verify_landing = policy if args.get('verify_landing') else None
     assert not offloaded or verify_landing is not None
     retest_two_groups.TOOLKIT = '/usr/local/Ascend/cann-9.3.0/set_env.sh'
@@ -76,7 +83,7 @@ def main(args):
                 mode='collect' if saved.is_file() else args.get('mode', 'initial'),
                 saved_summary=saved if saved.is_file() else None,
                 reuse_staged=args.get('reuse_staged', False), payload_landing=policy,
-                cleanup=args.get('cleanup', False),
+                cleanup=args.get('cleanup', False), direct_expert_writes=direct,
             ))
             assert summary['passed'] and summary['verified_ranks'] == 32
             assert summary['clock_aligned'] and summary['route_qps_verified'] == 128
@@ -85,7 +92,8 @@ def main(args):
                                                       ordered_landing=args.get('ordered_landing', False), offloaded=offloaded)
 
             def read_traffic(index):
-                command = shlex.join(['python3', '-', str(benchmark.OUTPUT), str(16 * index), *(str(p) for p in policy), json.dumps(offloaded)])
+                command = shlex.join(['python3', '-', str(benchmark.OUTPUT), str(16 * index),
+                                      *(str(p) for p in policy), json.dumps(offloaded), json.dumps(direct)])
                 return json.loads(benchmark.ssh(
                     HOSTS[index], command, payload=READ_TRAFFIC.encode(), timeout=45,
                     stage=f'BS{bs} traffic accounting',
@@ -101,7 +109,8 @@ def main(args):
             landing_evidence = {}
             if verify_landing is not None:
                 paired, single, mirrors = stats['landing_counts']
-                assert mirrors == sum(item['mirror_tokens'] for item in traffic)
+                token_key = 'forward_tokens' if direct is not None else 'mirror_tokens'
+                assert mirrors == sum(item[token_key] for item in traffic)
                 landing_evidence = dict(dual_group_pairs=paired, pairs_sent_single=single,
                                         verified_priority_batches=stats['verified_priority_batches'])
             if offloaded:
@@ -136,12 +145,12 @@ def main(args):
                 results[bs]['forward_us'] = {key: timing(stats, key) for key in (
                     'forward_planning', 'forward_submit', 'forward_first_doorbell',
                     'forward_first_relay_load_rank_entry')}
-    print(json.dumps(dict(revision=revision, clock_aligned=True, ranks=32, warmup=10, measured=50,
-                          policy=policy, cases=results, green_results=str(destination)),
-                     separators=(',', ':')))
+    return dict(revision=revision, clock_aligned=True, ranks=32, warmup=10, measured=50,
+                policy=policy, cases=results, green_results=str(destination))
 
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser()
     parser.add_argument('--args-file', type=Path, required=True)
-    main(json.loads(parser.parse_args().args_file.read_text(encoding='utf-8')))
+    result = run(json.loads(parser.parse_args().args_file.read_text(encoding='utf-8')))
+    print(json.dumps(result, separators=(',', ':')))
