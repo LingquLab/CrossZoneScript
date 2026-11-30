@@ -24,6 +24,7 @@ GID_INDEXES = {}
 PAYLOAD_LANDING = None
 DIRECT_EXPERT_WRITES = None
 VERIFY_TRACE_IDENTITY = True
+PROFILE_MODE = "full"
 ROUTE_MODE = "replicate4"
 ROUTE_BLOCKS_PER_ROUND = 2
 HERE = Path(__file__).resolve().parent
@@ -108,6 +109,7 @@ def controller(index, action):
         "python3", "-", action, str(index), str(PORT), benchmark.OUTPUT.name,
         str(benchmark.RUNTIME_INSTALL), build.RUNTIME, str(ROOT), REVISION, ROUTE_MODE, "require-ok",
         "verify-trace-identity" if VERIFY_TRACE_IDENTITY else "skip-trace-identity",
+        PROFILE_MODE,
     ])
     if action == "run":
         lib = ":".join(str(path) for path in (
@@ -197,6 +199,13 @@ def collect(pool, destination, output_layout=None, bs=32):
     with tempfile.TemporaryDirectory(prefix=".ubx-two-groups-", dir=destination) as temporary:
         collection = Path(temporary) / "verified"
         collection.mkdir()
+        if PROFILE_MODE == "core-total":
+            assert output_layout is None
+            summary = collect_core_total(pool, collection, bs)
+            summary["local_results"] = str(result)
+            (collection / "summary.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+            collection.rename(result)
+            return summary
         summary = relay24_traces.collect(pool, collection, bs, VERIFY_TRACE_IDENTITY)
         route_hashes = set()
         totals = []
@@ -230,15 +239,36 @@ def collect(pool, destination, output_layout=None, bs=32):
     return summary
 
 
+def collect_core_total(pool, collection, bs):
+    verifier = benchmark.read_verifier()
+    list(pool.map(lambda index: benchmark.collect(index, collection, VERIFY_TRACE_IDENTITY), range(2)))
+    verified = verifier.analyze(collection, REVISION, bs, list(HOSTS))
+    assert verified["passed"] and verified["clock_aligned"]
+    assert verified["profile_mode"] == "core-total" and not verified["stage_details_enabled"]
+    rank_spans = [[] for _ in range(50)]
+    for rank in range(32):
+        directory = collection / f"rank{rank}"
+        rows = json.loads((directory / "core-total-records.json").read_text(encoding="utf-8"))
+        for timings, row in zip(rank_spans, rows[10:]):
+            cores = row["cores"]
+            timings.append((max(c["end"] for c in cores) - min(c["start"] for c in cores)) / 1000)
+    assert all(len(row) == 32 for row in rank_spans)
+    return dict(verified, coordinator_port=PORT, trace_count=32, rdma_gid_indexes=GID_INDEXES,
+                rank_span=benchmark.timings([span for row in rank_spans for span in row]),
+                round_rank_max=benchmark.timings([max(row) for row in rank_spans]))
+
+
 def main(args):
     global HOSTS, LABEL, PORT, GID_INDEXES, REVISION, ROOT, VERIFY_TRACE_IDENTITY, ROUTE_MODE, ROUTE_BLOCKS_PER_ROUND
-    global PAYLOAD_LANDING, DIRECT_EXPERT_WRITES
+    global PAYLOAD_LANDING, DIRECT_EXPERT_WRITES, PROFILE_MODE
     PAYLOAD_LANDING = args.get("payload_landing")
     DIRECT_EXPERT_WRITES = args.get("direct_expert_writes")
     assert DIRECT_EXPERT_WRITES is None or type(DIRECT_EXPERT_WRITES) is bool
     if PAYLOAD_LANDING is not None:
         assert len(PAYLOAD_LANDING) == 2 and all(type(p) is int and 0 <= p <= 100 for p in PAYLOAD_LANDING)
     VERIFY_TRACE_IDENTITY = args.get("verify_trace_identity", True)
+    PROFILE_MODE = args.get("profile_mode", "full")
+    assert PROFILE_MODE in ("full", "core-total")
     ROUTE_MODE = args.get("route_mode", "replicate4")
     ROUTE_BLOCKS_PER_ROUND = int(args.get("route_blocks_per_round", 2))
     assert ROUTE_MODE in ("replicate4", "replicate16") and ROUTE_BLOCKS_PER_ROUND in (1, 2)

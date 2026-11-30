@@ -72,7 +72,7 @@ def controller(index, action, payload, port, allow_alarm=False):
     return json.loads(result)
 
 
-def collect(index, collection):
+def collect(index, collection, verify_trace_identity=True):
     members = {
         f"rank{rank}/{name}"
         for rank in range(index * 16, (index + 1) * 16)
@@ -91,9 +91,10 @@ def collect(index, collection):
             with output.open("xb") as handle:
                 handle.write(bundle.extractfile(entry).read())
     receipt = json.loads((collection / f"host{index}-result.json").read_text())
-    for rank in receipt["ranks"]:
-        trace = collection / f"rank{rank['rank']}/dispatch.last.trace.json"
-        assert hashlib.sha256(trace.read_bytes()).hexdigest() == rank["trace_sha256"]
+    if verify_trace_identity:
+        for rank in receipt["ranks"]:
+            trace = collection / f"rank{rank['rank']}/dispatch.last.trace.json"
+            assert hashlib.sha256(trace.read_bytes()).hexdigest() == rank["trace_sha256"]
 
 
 def timings(values):

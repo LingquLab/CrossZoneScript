@@ -25,6 +25,7 @@ ROUTE_MODE = "replicate4"
 ALLOW_ALARM = False
 BS = 32
 VERIFY_TRACE_IDENTITY = True
+PROFILE_MODE = "full"
 
 
 def load_json(path):
@@ -143,7 +144,7 @@ def run(index):
                 "--port", str(PORT), "--build", str(BUILD), "--output", str(OUTPUT), "--bs", str(BS),
                 "--nics", *NICS, "--tick-hz", "1000000000", "--revision", REVISION,
                 "--measured", "50", "--no-stats", "--clock-install", str(ROOT / "clock-install"),
-                "--profile-mode", "full",
+                "--profile-mode", PROFILE_MODE,
             ]
             try:
                 run_dispatch_node.main()
@@ -153,7 +154,8 @@ def run(index):
     receipt = load_json(OUTPUT / "host-result.json")
     assert receipt["passed"] and receipt["clock_aligned"] and receipt["revision"] == REVISION
     assert receipt["warmup"] == 10 and receipt["measured"] == 50
-    assert receipt["profile_mode"] == "full" and receipt["stage_details_enabled"]
+    assert receipt["profile_mode"] == PROFILE_MODE
+    assert receipt["stage_details_enabled"] == (PROFILE_MODE == "full")
     assert not receipt["statistics_enabled"] and receipt.get("route_distribution", "same_lane") == ROUTE_MODE
     assert len(receipt["ranks"]) == 16 and len(load_json(OUTPUT / "archive-members.json")) == 49
     route_qps = {"same_lane": 1, "replicate4": 4, "replicate16": 16}[ROUTE_MODE]
@@ -161,6 +163,8 @@ def run(index):
         node = rank["rank"]
         assert rank["verified"] and rank["verified_rounds"] == 60
         directory = OUTPUT / f"rank{node}"
+        if PROFILE_MODE == "core-total":
+            assert not (directory / "events.bin").exists()
         trace = directory / "dispatch.last.trace.json"
         if VERIFY_TRACE_IDENTITY:
             assert hashlib.sha256(trace.read_bytes()).hexdigest() == rank["trace_sha256"]
@@ -187,6 +191,8 @@ if __name__ == "__main__":
     assert match
     BS = int(match.group(1))
     VERIFY_TRACE_IDENTITY = len(sys.argv) <= 11 or sys.argv[11] != "skip-trace-identity"
+    PROFILE_MODE = sys.argv[12] if len(sys.argv) > 12 else "full"
+    assert PROFILE_MODE in ("full", "core-total")
     if len(sys.argv) > 5:
         RUNTIME_INSTALL = Path(sys.argv[5])
         RUNTIME_REVISION = sys.argv[6]
