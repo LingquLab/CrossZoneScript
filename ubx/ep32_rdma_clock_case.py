@@ -18,6 +18,8 @@ parser.add_argument('--args-file', required=True)
 args = json.loads(pathlib.Path(parser.parse_args().args_file).read_text())
 bs, read_only = args['bs'], args.get('read',False)
 assert type(bs) is int and bs in (32,64,128) and type(read_only) is bool
+recover = args.get('recover',False)
+assert type(recover) is bool
 if not is_selected_green():
     print('{"selected":false}')
     raise SystemExit(0)
@@ -43,7 +45,8 @@ def run(index):
            'runner':ROOT+'/source/experiments/ubx_dispatch/tests/hardware/run_dispatch_node.py',
            'revision':REVISION,'kernel_sha256':plan['kernel_sha256'],'index':index,'coordinator':HOSTS[0],
            'bs':bs,'label':plan['cases'][str(bs)]['label']+'-host'+str(index),
-           'port':plan['cases'][str(bs)]['port'],'nics':['hrn5_'+str(device//2) for device in range(16)]}
+           'port':plan['cases'][str(bs)]['port'],'nics':['hrn5_'+str(device//2) for device in range(16)],
+           'read_only':recover}
     config = pathlib.Path(PREFIX+str(bs)+'-host'+str(index)+'.json')
     config.write_text(json.dumps(cfg))
     entry = pathlib.Path(__file__).with_name('ep32_remote_rdma_clock_perf.py')

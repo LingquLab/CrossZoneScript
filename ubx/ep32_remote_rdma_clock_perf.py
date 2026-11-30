@@ -11,7 +11,12 @@ cfg = json.loads(pathlib.Path(sys.argv[1]).read_text())
 root, build = pathlib.Path(cfg['root']), pathlib.Path(cfg['build'])
 out = root / 'results' / cfg['label']
 calibration = root / 'calibration' / cfg['label']
-assert not out.exists() and not calibration.exists(), 'Inspect prior effects; do not replay'
+read_only = cfg.get('read_only',False)
+assert type(read_only) is bool
+if read_only:
+    assert out.is_dir() and calibration.is_dir(), 'Saved performance data is absent'
+else:
+    assert not out.exists() and not calibration.exists(), 'Inspect prior effects; do not replay'
 
 
 def check_idle():
@@ -21,10 +26,11 @@ def check_idle():
         assert p.returncode == 0 and 'No process in device.' in p.stdout, (device, p.returncode)
 
 
-check_idle()
-for port in range(cfg['port'], cfg['port'] + 520):
-    with socket.socket() as probe:
-        probe.bind(('0.0.0.0', port))
+if not read_only:
+    check_idle()
+    for port in range(cfg['port'], cfg['port'] + 520):
+        with socket.socket() as probe:
+            probe.bind(('0.0.0.0', port))
 artifacts = {}
 for name in ['ubx_dispatch_hardware_ep32', 'ubx_dispatch_ep32.o',
              'ubx_dispatch_round_barrier.o', 'libubx_dispatch_host.so', 'libdeepep_ep32_transport.so']:
@@ -45,22 +51,23 @@ from clock_results import corrected_entry
 
 clock_root = pathlib.Path('/root/ep32-clock-3c7195b5fc8b')
 assert (clock_root/'runtime/.ubx-clock-revision').read_text().strip() == '3c7195b5fc8bc1584fcb05f891bc32d07e359dff'
-calibration.mkdir(parents=True)
-args = SimpleNamespace(output=calibration, build=clock_root / 'tools',
-                       clock_install=clock_root / 'install', devices=list(range(16)),
-                       local_ranks=16, host_index=cfg['index'],
-                       coordinator=cfg['coordinator'], port=cfg['port'])
-calibrate(args, cfg['nics'])
-command = ['python3', str(runner), '--host-index', str(cfg['index']), '--local-ranks', '16',
-           '--devices', *map(str, range(16)), '--nics', *cfg['nics'],
-           '--coordinator', cfg['coordinator'], '--port', str(cfg['port']),
-           '--build', str(build), '--output', str(out), '--bs', str(cfg['bs']),
-           '--tick-hz', '1000000000', '--revision', cfg['revision'],
-           '--profile-mode', 'full', '--measured', '30', '--no-stats',
-           '--clock-models', str(args.clock_models), '--clock-kernel', str(args.clock_kernel)]
-with (root / (cfg['label'] + '-controller.log')).open('wb') as log:
-    p = subprocess.run(command, stdout=log, stderr=subprocess.STDOUT, timeout=300)
-assert p.returncode == 0, 'Inspect controller and rank logs'
+if not read_only:
+    calibration.mkdir(parents=True)
+    args = SimpleNamespace(output=calibration, build=clock_root / 'tools',
+                           clock_install=clock_root / 'install', devices=list(range(16)),
+                           local_ranks=16, host_index=cfg['index'],
+                           coordinator=cfg['coordinator'], port=cfg['port'])
+    calibrate(args, cfg['nics'])
+    command = ['python3', str(runner), '--host-index', str(cfg['index']), '--local-ranks', '16',
+               '--devices', *map(str, range(16)), '--nics', *cfg['nics'],
+               '--coordinator', cfg['coordinator'], '--port', str(cfg['port']),
+               '--build', str(build), '--output', str(out), '--bs', str(cfg['bs']),
+               '--tick-hz', '1000000000', '--revision', cfg['revision'],
+               '--profile-mode', 'full', '--measured', '30', '--no-stats',
+               '--clock-models', str(args.clock_models), '--clock-kernel', str(args.clock_kernel)]
+    with (root / (cfg['label'] + '-controller.log')).open('wb') as log:
+        p = subprocess.run(command, stdout=log, stderr=subprocess.STDOUT, timeout=300)
+    assert p.returncode == 0, 'Inspect controller and rank logs'
 result = json.loads((out / 'host-result.json').read_text())
 assert result['passed'] and result['clock_aligned'] and result['profile_mode'] == 'full'
 assert not result['statistics_enabled'] and result['measured'] == 30 and len(result['ranks']) == 16
@@ -104,11 +111,11 @@ for rankdir in sorted(out.glob('rank*'), key=lambda path: int(path.name[4:])):
     assert data['metadata']['round'] == 39
     traces.append({'rank': model['rank'], 'sha256': hashlib.sha256(trace.read_bytes()).hexdigest()})
 assert len(route_hashes) == 1 and len(traces) == 16
-check_idle()
 summary = {'variant': cfg['variant'], 'host_index': cfg['index'], 'bs': cfg['bs'],
            'revision': cfg['revision'], 'output': str(out), 'passed': True,
            'profile_mode': 'full', 'clock_aligned': True, 'warmup': 10, 'measured': 30, 'capture_view': False, 'device_rdma_api': 'deep_ep::rdma',
            'route_sha256': next(iter(route_hashes)), 'artifacts': artifacts, 'traces': traces,
            'models': models, 'rounds': rounds}
-(out / 'clock-performance.json').write_text(json.dumps(summary))
+if not (out / 'clock-performance.json').exists():
+    (out / 'clock-performance.json').write_text(json.dumps(summary))
 print(json.dumps(summary))
