@@ -1,0 +1,133 @@
+"""Select and test two known public_fp8 hosts for the pinned EP16 smoke."""
+from concurrent.futures import ThreadPoolExecutor
+from itertools import combinations
+import json
+from pathlib import Path
+import shlex
+import subprocess
+import time
+
+from source_bundle import prepare
+
+REVISION = "57848da6ff1f2e6e1b7034ce9ba8fd0d7020abe1"
+BRANCH = "codex/combine-ht-multi-jetty"
+HERE = Path(__file__).resolve().parent
+DEVICES = list(range(8))
+
+
+def run(profiles, connection, temp):
+    code = (HERE / "ep16_remote.py").read_bytes()
+    result = {"revision": REVISION, "config": "EP16 BS4 H128 BF16 16:16 8+8+8+8 AIV"}
+    targets = {}
+    for index, profile in enumerate(profiles, 1):
+        try:
+            targets[index] = connection(profile, temp)[:-2]
+        except (OSError, StopIteration, ValueError):
+            continue
+
+    def raw(host, action, *args, timeout=24):
+        command = shlex.join(["python3", "-", action, *map(str, args)])
+        return subprocess.run(targets[host] + [command], input=code, capture_output=True, timeout=timeout)
+
+    def query(host, action, *args, timeout=24):
+        try:
+            proc = raw(host, action, *args, timeout=timeout)
+            if proc.returncode != 0:
+                return {"ssh_exit": proc.returncode}
+            return json.loads(proc.stdout)
+        except (OSError, ValueError, subprocess.TimeoutExpired) as error:
+            return {"error": type(error).__name__}
+
+    def probe():
+        with ThreadPoolExecutor(max_workers=max(1, len(targets))) as pool:
+            return dict(zip(targets, pool.map(lambda host: query(host, "probe"), targets)))
+
+    def tcp(primary, secondary, addresses):
+        with subprocess.Popen(targets[primary] + ["python3 - listen"], stdin=subprocess.PIPE,
+                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as server:
+            try:
+                server.stdin.write(code)
+                server.stdin.close()
+                port = int(server.stdout.readline())
+                reply = raw(secondary, "connect", port, *addresses, timeout=19)
+                address = reply.stdout.decode().strip()
+                if reply.returncode == 0 and address in addresses:
+                    return f"{address}:{port}"
+            except (OSError, ValueError, subprocess.TimeoutExpired):
+                pass
+            finally:
+                if server.poll() is None:
+                    server.terminate()
+
+    def summarized(inventory):
+        return {host: {key: row[key] for key in ("exit", "cards", "idle", "eids", "cann", "ssh_exit", "error")
+                       if key in row} for host, row in inventory.items()}
+
+    inventory = probe()
+    result["preflight"] = summarized(inventory)
+    available = [host for host, row in inventory.items() if row.get("exit") == 0 and row.get("cann")
+                 and row.get("cards") == 8 and row.get("eids", 0) >= 8 and row.get("addresses")]
+    pairs = [(a, b) for a, b in combinations(available, 2) if inventory[a]["boot"] != inventory[b]["boot"]
+             and inventory[a]["eid_digest"] != inventory[b]["eid_digest"]]
+    pairs.sort(key=lambda pair: sum(len(inventory[host]["idle"]) for host in pair), reverse=True)
+    reachable = []
+    for a, b in pairs:
+        if tcp(a, b, inventory[a]["addresses"]):
+            reachable.append((a, b))
+        elif tcp(b, a, inventory[b]["addresses"]):
+            reachable.append((b, a))
+    result["tcp_pairs"] = reachable
+    if not reachable:
+        return dict(result, stage="control_path_unavailable" if pairs else "two_distinct_hosts_unavailable")
+
+    def pick(fresh):
+        return next((pair for pair in reachable if all(fresh.get(host, {}).get("exit") == 0 and
+                     fresh[host].get("idle") == DEVICES for host in pair)), None)
+
+    deadline = time.monotonic() + 105
+    while True:
+        inventory = probe()
+        pair = pick(inventory)
+        if pair or time.monotonic() >= deadline:
+            break
+        time.sleep(12)
+    result["occupancy"] = summarized(inventory)
+    if not pair:
+        return dict(result, stage="devices_busy")
+    result["hosts"] = pair
+
+    bundle, detail = prepare(HERE / "remote.py", temp, revision=REVISION, branch=BRANCH)
+    if bundle is None:
+        return dict(result, source=detail, stage="source_preparation")
+
+    def stage_and_build(host):
+        staging = 'umask 077; d=$(mktemp -d "$HOME/tilexr-validation/ht-ep16-57848da6.XXXXXXXX") && tar -xzf - -C "$d" && printf "%s\\n" "$d"'
+        try:
+            proc = subprocess.run(targets[host] + [staging], input=bundle, capture_output=True, timeout=60)
+            path = proc.stdout.decode().strip()
+            if proc.returncode or not path.startswith("/") or "\n" in path:
+                return {"stage": "source_transfer", "exit": proc.returncode}
+            return query(host, "build", path, timeout=495)
+        except (OSError, ValueError, subprocess.TimeoutExpired) as error:
+            return {"stage": "source_transfer", "error": type(error).__name__}
+
+    with ThreadPoolExecutor(2) as pool:
+        builds = list(pool.map(stage_and_build, pair))
+    result["builds"] = builds
+    if any(row.get("stage") != "built" for row in builds):
+        return dict(result, stage="build")
+
+    inventory = probe()
+    result["before_launch"] = summarized(inventory)
+    if not all(inventory[host].get("exit") == 0 and inventory[host].get("idle") == DEVICES for host in pair):
+        return dict(result, stage="devices_became_busy")
+    endpoint = tcp(*pair, inventory[pair[0]]["addresses"])
+    if not endpoint:
+        return dict(result, stage="control_path_lost")
+    with ThreadPoolExecutor(2) as pool:
+        pending = [pool.submit(query, host, "launch", row["log_dir"], node, endpoint, timeout=125)
+                   for node, (host, row) in enumerate(zip(pair, builds))]
+        result["runs"] = [future.result() for future in pending]
+    ranks = [rank for row in result["runs"] for rank in row.get("ranks", [])]
+    result["rank_pass"] = sum(rank["passed"] for rank in ranks)
+    return dict(result, stage="complete" if result["rank_pass"] == 16 else "pipeline")

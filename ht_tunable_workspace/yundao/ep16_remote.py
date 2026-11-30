@@ -1,0 +1,153 @@
+"""Remote components of the minimal EP16 hardware test."""
+from concurrent.futures import ThreadPoolExecutor
+import hashlib
+import ipaddress
+import json
+import os
+from pathlib import Path
+import re
+import socket
+import subprocess
+import sys
+
+
+def rootinfo():
+    original = Path(os.environ.get("TILEXR_UDMA_ROOTINFO_PATH") or "/etc/hccl_rootinfo.json")
+    document = json.loads(original.read_text())
+    eids = []
+
+    def filter_legacy_addresses(node):
+        if isinstance(node, list):
+            kept = []
+            for value in node:
+                if isinstance(value, dict) and "backup_addr" in value and value.get("addr_type") != "EID":
+                    if ipaddress.ip_address(value["addr"]).version == 4:
+                        continue
+                filter_legacy_addresses(value)
+                kept.append(value)
+            node[:] = kept
+        elif isinstance(node, dict):
+            if isinstance(node.get("addr"), str) and re.fullmatch(r"[0-9a-fA-F]{32}", node["addr"]):
+                eids.append(node["addr"].lower())
+            for child in node.values():
+                filter_legacy_addresses(child)
+
+    filter_legacy_addresses(document)
+    return document, sorted(set(eids))
+
+
+def inventory():
+    proc = subprocess.run(["npu-smi", "info"], capture_output=True, text=True, timeout=12)
+    text = proc.stdout
+    idle = sorted(set(map(int, re.findall(r"No running processes found in NPU\s+(\d+)", text))))
+    addresses = []
+    endpoint = os.environ.get("SSH_CONNECTION", "").split()
+    if len(endpoint) == 4 and ipaddress.ip_address(endpoint[2]).version == 4:
+        addresses.append(endpoint[2])
+    ip = subprocess.run(["ip", "-j", "-4", "addr", "show", "scope", "global"],
+                        capture_output=True, text=True, timeout=4)
+    if ip.returncode == 0:
+        addresses += [address["local"] for item in json.loads(ip.stdout) for address in item["addr_info"]]
+    try:
+        _, eids = rootinfo()
+    except (OSError, ValueError, KeyError):
+        eids = []
+    return {"exit": proc.returncode, "cards": text.count("Ascend950DT"), "idle": idle,
+            "addresses": list(dict.fromkeys(addresses))[:5], "eids": len(eids),
+            "eid_digest": hashlib.sha256(" ".join(eids).encode()).hexdigest() if eids else None,
+            "boot": Path("/proc/sys/kernel/random/boot_id").read_text().strip(),
+            "cann": Path("/usr/local/Ascend/cann-9.2.2/set_env.sh").is_file()}
+
+
+def build(path):
+    revision = (path / "revision.txt").read_text().strip()
+    assert revision == "57848da6ff1f2e6e1b7034ce9ba8fd0d7020abe1"
+    driver = path / "driver-link/lib64"
+    driver.mkdir(parents=True)
+    (driver / "driver").symlink_to("/usr/local/Ascend/driver/lib64/driver", target_is_directory=True)
+    cmake = ["cmake", "-S", str(path / "source"), "-B", str(path / "build"),
+             "-DCMAKE_BUILD_TYPE=Release", "-DBUILD_TESTING=ON", "-DTILEXR_BUILD_UNITEST=OFF",
+             "-DTILEXR_BUILD_COMBINE_HT=ON", "-DTILEXR_COMBINE_HT_SIM_SEND=OFF",
+             "-DTILEXR_COMBINE_HT_SST_FP32=OFF", "-DASCEND_DRIVER_PATH=" + str(driver.parent)]
+    commands = [("configure", cmake, 80), ("build", ["cmake", "--build", str(path / "build"), "--target",
+                                                    "tilexr_combine_ht_test", "-j6"], 390)]
+    for stage, command, deadline in commands:
+        with (path / (stage + ".log")).open("w") as log:
+            proc = subprocess.run(["bash", "-c", 'source /usr/local/Ascend/cann-9.2.2/set_env.sh && exec "$@"', "--",
+                                   *command], stdout=log, stderr=subprocess.STDOUT, timeout=deadline)
+        if proc.returncode:
+            return {"stage": stage, "exit": proc.returncode, "log_dir": str(path)}
+    return {"stage": "built", "log_dir": str(path)}
+
+
+def launch(path, node, endpoint):
+    document, eids = rootinfo()
+    assert len(eids) >= 8
+    info = path / "rootinfo-eid.json"
+    with os.fdopen(os.open(info, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as stream:
+        json.dump(document, stream)
+    env = dict(os.environ, TILEXR_COMM_ID=endpoint, TILEXR_UDMA_ROOTINFO_PATH=str(info),
+               TILEXR_UDMA_SHARED_QP_COUNT="32", TILEXR_UDMA_SHARED_QP_SIX_PORT_COUNT="16")
+    executable = path / "build/src/moonep/combine_ht/tilexr_combine_ht_test"
+
+    def run_rank(device):
+        rank = node * 8 + device
+        args = [str(executable), "--mode", "pipeline", "--world", "16", "--rank", str(rank), "--device", str(device),
+                "--tokens", "4", "--hidden", "128", "--topk", "4", "--chunk", "4", "--splits", "1",
+                "--intra-cores", "8", "--inter-cores", "8", "--reducers", "8", "--final-reduce-pipeline", "1",
+                "--final-blocks", "8", "--iterations", "1", "--domain", "0"]
+        log_path = path / f"rank-{rank}.log"
+        with log_path.open("w") as log:
+            try:
+                proc = subprocess.run(["bash", "-c", 'source /usr/local/Ascend/cann-9.2.2/set_env.sh && exec "$@"',
+                                       "--", *args], env=env, stdout=log, stderr=subprocess.STDOUT, timeout=100)
+                status = proc.returncode
+            except subprocess.TimeoutExpired:
+                status = "timeout"
+        text = log_path.read_text(errors="replace")
+        known = ("communicator", "RootInfo", "workspace registration", "complete pipeline", "pipeline completion",
+                 "pipeline stage status", "gateway status", "pipeline partial", "returned payload", "pipeline output",
+                 "gateway source group/order", "leading guard", "trailing guard", "507035")
+        return {"rank": rank, "exit": status, "passed": status == 0 and "correctness=pass" in text,
+                "markers": [marker for marker in known if marker in text]}
+
+    with ThreadPoolExecutor(8) as executor:
+        return {"log_dir": str(path), "ranks": list(executor.map(run_rank, range(8)))}
+
+
+def listen():
+    with socket.socket() as connection:
+        connection.bind(("0.0.0.0", 0))
+        connection.listen(3)
+        connection.settimeout(23)
+        print(connection.getsockname()[1], flush=True)
+        while True:
+            client, _ = connection.accept()
+            with client:
+                client.settimeout(2)
+                if client.recv(8) == b"tilexr16":
+                    client.sendall(b"ok")
+                    return
+
+
+action, *args = sys.argv[1:]
+if action == "listen":
+    listen()
+elif action == "connect":
+    port, *addresses = args
+    for address in addresses:
+        try:
+            with socket.create_connection((address, int(port)), timeout=2) as connection:
+                connection.sendall(b"tilexr16")
+                if connection.recv(2) == b"ok":
+                    print(address)
+                    break
+        except OSError:
+            continue
+else:
+    try:
+        result = inventory() if action == "probe" else build(Path(args[0])) if action == "build" else launch(
+            Path(args[0]), int(args[1]), args[2])
+        print(json.dumps(result, separators=(",", ":")))
+    except (OSError, ValueError, AssertionError, subprocess.TimeoutExpired) as error:
+        print(json.dumps({"stage": action, "error": type(error).__name__}))
