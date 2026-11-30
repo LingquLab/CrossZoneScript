@@ -42,7 +42,8 @@ else:
     raise RuntimeError('No matching saved full-profile run')
 
 metrics = {key: [[] for _ in range(50)] for key in (
-    'planning', 'relay_planning', 'wqe_metadata', 'submit', 'cq_wait', 'doorbell_to_cq', 'rank_span')}
+    'planning', 'relay_planning', 'wqe_metadata', 'submit', 'cq_wait', 'doorbell_to_cq', 'rank_span',
+    'entry_first_doorbell', 'entry_last_doorbell', 'split_entry_first_doorbell', 'split_doorbell_gap')}
 tokens = 0
 event_ids = {12, 13, 34, 35, 38, 39, 108, 115, 116}
 for rank in range(first, first + 16):
@@ -81,8 +82,11 @@ for rank in range(first, first + 16):
                 raw_events = raw.read(count * 16)
                 assert len(raw_events) == count * 16
                 events = {}
+                doorbells = []
                 for packed, stamp in struct.iter_unpack('<QQ', raw_events):
                     event = packed & 0xffff
+                    if event == 108:
+                        doorbells.append(stamp)
                     if event in event_ids:
                         # 同核随后接收机内数据，接收规划复用 12/13。取首次发送规划。
                         events.setdefault(event, stamp)
@@ -93,7 +97,14 @@ for rank in range(first, first + 16):
                     continue
                 assert set(events) == event_ids
                 assert events[13] <= events[34] <= events[115] <= events[116] <= events[108]
-                assert events[108] <= events[35] <= events[38] <= events[39]
+                assert 1 <= len(doorbells) <= 2
+                assert events[108] == doorbells[0] <= doorbells[-1] <= events[35] <= events[38] <= events[39]
+                entry = core['profile']['start']
+                metrics['entry_first_doorbell'][i].append(doorbells[0] - entry)
+                metrics['entry_last_doorbell'][i].append(doorbells[-1] - entry)
+                if len(doorbells) == 2:
+                    metrics['split_entry_first_doorbell'][i].append(doorbells[0] - entry)
+                    metrics['split_doorbell_gap'][i].append(doorbells[-1] - doorbells[0])
                 metrics['wqe_metadata'][i].append(events[116] - events[115])
                 metrics['submit'][i].append(events[35] - events[34])
                 metrics['cq_wait'][i].append(events[39] - events[38])
@@ -114,6 +125,9 @@ def sender_stats(pool, revision, bs, route_hash, run_name):
     result = {"run": halves[0]["run"], "tokens_per_host": [host["tokens"] for host in halves]}
     for metric in halves[0]["metrics"]:
         rounds = [a + b for a, b in zip(*(host["metrics"][metric] for host in halves))]
+        rounds = [samples for samples in rounds if samples]
+        if not rounds:
+            continue
         result[metric] = {
             "all": benchmark.timings([ns / 1000 for samples in rounds for ns in samples]),
             "round_max": benchmark.timings([max(samples) / 1000 for samples in rounds]),

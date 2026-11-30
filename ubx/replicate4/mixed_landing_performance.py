@@ -57,7 +57,7 @@ def main(args):
             ]
             summary = retest_two_groups.main(dict(
                 bs=bs, hosts=HOSTS, gid_indexes=gid_indexes,
-                revision=revision, ports=args.get('ports', default_ports), idle_wait=120,
+                revision=revision, ports=args.get('ports', default_ports), idle_wait=args.get('idle_wait', 120),
                 run_name=run_name, route_mode='replicate4', route_blocks_per_round=1,
                 destination=str(destination), verify_trace_identity=False,
                 output_layout='receiver_global_expert_order_v1',
@@ -77,6 +77,9 @@ def main(args):
                 ))
 
             traffic = list(pool.map(read_traffic, range(2)))
+            if 'expected_wqes' in args:
+                assert sum(item['rdma_wqes'] for item in traffic) == args['expected_wqes'][str(bs)]
+                assert stats['split_doorbell_gap']['all']['samples'] == 50 * args['expected_split_qps'][str(bs)]
             report = dict(summary, sender_timing=stats, traffic_per_round_by_host=traffic)
             (saved.parent / 'mixed-landing-performance.json').write_text(
                 json.dumps(report, indent=2) + '\n', encoding='utf-8')
@@ -88,6 +91,12 @@ def main(args):
                 planning_mean_us=timing(stats, 'planning'),
                 relay_planning_mean_us=timing(stats, 'relay_planning'),
                 doorbell_to_cq_mean_us=timing(stats, 'doorbell_to_cq'),
+                submit_mean_us=timing(stats, 'submit'),
+                first_last_doorbell_mean_us=[timing(stats, name) for name in (
+                    'entry_first_doorbell', 'entry_last_doorbell')],
+                split_doorbell=([stats['split_doorbell_gap']['all']['samples'],
+                    timing(stats, 'split_entry_first_doorbell'), timing(stats, 'split_doorbell_gap')]
+                    if 'split_doorbell_gap' in stats else None),
                 rdma_tokens=stats['tokens_per_host'],
                 traffic=traffic, traces=summary['trace_count'],
             )
