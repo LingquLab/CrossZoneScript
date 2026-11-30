@@ -44,14 +44,16 @@ def main(args):
     destination.mkdir(parents=True, exist_ok=True)
     revision = args['revision']
     retest_two_groups.TOOLKIT = '/usr/local/Ascend/cann-9.3.0/set_env.sh'
+    gid_indexes = args.get('gid_indexes', {HOSTS[0]: 2, HOSTS[1]: 1})
+    run_suffix = args.get('run_suffix', 'mixed-landing')
     results = {}
     with ThreadPoolExecutor(2) as pool:
         for bs in args.get('batch_sizes', [64, 128]):
             assert bs in (64, 128)
             saved = destination / f'replicate4-rdma-two-groups-bs{bs}-{revision[:7]}-83-86' / 'summary.json'
-            run_name = f'full-bs{bs}-f50-mixed-landing'
+            run_name = f'full-bs{bs}-f50-{run_suffix}'
             summary = retest_two_groups.main(dict(
-                bs=bs, hosts=HOSTS, gid_indexes={HOSTS[0]: 2, HOSTS[1]: 1},
+                bs=bs, hosts=HOSTS, gid_indexes=gid_indexes,
                 revision=revision, ports=[32200, 34000, 35500, 37000, 39000] if bs == 64 else
                 [33200, 34550, 36050, 38000, 40200], idle_wait=120,
                 run_name=run_name, route_mode='replicate4', route_blocks_per_round=1,
