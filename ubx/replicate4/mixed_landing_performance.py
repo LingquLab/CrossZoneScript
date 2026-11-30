@@ -79,7 +79,10 @@ def main(args):
             traffic = list(pool.map(read_traffic, range(2)))
             if 'expected_wqes' in args:
                 assert sum(item['rdma_wqes'] for item in traffic) == args['expected_wqes'][str(bs)]
-                assert stats['split_doorbell_gap']['all']['samples'] == 50 * args['expected_split_qps'][str(bs)]
+            if 'expected_split_qps' in args:
+                split_stats = stats.get('split_doorbell_gap')
+                split_samples = split_stats['all']['samples'] if split_stats else 0
+                assert split_samples == 50 * args['expected_split_qps'][str(bs)]
             report = dict(summary, sender_timing=stats, traffic_per_round_by_host=traffic)
             (saved.parent / 'mixed-landing-performance.json').write_text(
                 json.dumps(report, indent=2) + '\n', encoding='utf-8')
@@ -92,6 +95,7 @@ def main(args):
                 relay_planning_mean_us=timing(stats, 'relay_planning'),
                 doorbell_to_cq_mean_us=timing(stats, 'doorbell_to_cq'),
                 submit_mean_us=timing(stats, 'submit'),
+                cq_wait_mean_us=timing(stats, 'cq_wait'),
                 first_last_doorbell_mean_us=[timing(stats, name) for name in (
                     'entry_first_doorbell', 'entry_last_doorbell')],
                 split_doorbell=([stats['split_doorbell_gap']['all']['samples'],
