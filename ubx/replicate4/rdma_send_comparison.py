@@ -147,12 +147,13 @@ for rank in range(first, first + 16):
                     if event == 108:
                         doorbells.append(stamp)
                     if event == 114 and policy is not None:
-                        batches.append(((packed >> 16) & 0xffff, (packed >> 32) & 0xffff))
+                        batches.append(((packed >> 16) & 0xffff, (packed >> 32) & 0xff))
                     if event in event_ids:
                         # 同核随后接收机内数据，接收规划复用 12/13。取首次发送规划。
                         events.setdefault(event, stamp)
                 if policy is not None:
-                    assert batches == expected[core['core']] and len(doorbells) == len(batches), (rank, i, core['core'])
+                    assert batches == expected[core['core']] and len(doorbells) == len(batches), (
+                        rank, i + 10, core['core'], batches, expected[core['core']], len(doorbells))
                     verified_priority_batches += len(batches) == 2
                 assert events[12] <= events[13]
                 metrics['planning'][i].append(events[13] - events[12])
