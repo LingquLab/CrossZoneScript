@@ -81,7 +81,6 @@ def copy_layers():
     merged.mkdir()
     try:
         for layer in map(Path, reversed(layers)):
-            whiteouts = []
             for directory, directories, files in os.walk(layer, followlinks=False):
                 folder = Path(directory)
                 target = merged / folder.relative_to(layer)
@@ -95,18 +94,19 @@ def copy_layers():
                     mode = original.lstat()
                     dest = target / name
                     if stat.S_ISCHR(mode.st_mode) and mode.st_rdev == 0:
-                        if name in directories:
-                            raise ValueError("Whiteout recorded as directory")
-                        whiteouts.append(dest)
+                        remove(dest)
                     elif stat.S_ISDIR(mode.st_mode):
                         if dest.is_symlink() or dest.exists() and not dest.is_dir():
                             remove(dest)
-                    elif dest.is_dir() and not dest.is_symlink():
+                    else:
                         remove(dest)
-            subprocess.run(["cp", "-a", "--remove-destination", "--reflink=auto", str(layer) + "/.", str(merged)],
-                           capture_output=True, check=True, timeout=650)
-            for target in whiteouts:
-                remove(target)
+                        if stat.S_ISLNK(mode.st_mode):
+                            dest.symlink_to(os.readlink(original))
+                        elif stat.S_ISREG(mode.st_mode):
+                            shutil.copyfile(original, dest)
+                            dest.chmod(stat.S_IMODE(mode.st_mode) & 0o777)
+                        else:
+                            raise ValueError(f"Unexpected image entry {original.relative_to(layer)}")
         for path in ("work", "proc", "dev"):
             (merged / path).mkdir(exist_ok=True)
         (staging / "ready").write_text(IMAGE_ID + "\n")
