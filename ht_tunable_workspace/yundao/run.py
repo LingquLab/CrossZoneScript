@@ -80,6 +80,19 @@ def available_alternative(temp):
 
 
 with tempfile.TemporaryDirectory(prefix="tilexr-public-fp8-") as temp:
+    if options.get("multi_jetty_report"):
+        source = (here / "multi_jetty_report.py").read_bytes()
+        found = {}
+        for profile in list(profiles())[1:]:
+            try:
+                cmd = connection(profile, temp)
+                proc = subprocess.run(cmd, input=source, capture_output=True, timeout=25)
+                if proc.returncode == 0:
+                    found.update(json.loads(proc.stdout))
+            except (OSError, StopIteration, subprocess.TimeoutExpired, ValueError):
+                continue
+        print(json.dumps({"retained": found}, ensure_ascii=True, separators=(",", ":")))
+        raise SystemExit(0)
     if options.get("intra_capacity"):
         rows = []
         for index, profile in enumerate(profiles()):
