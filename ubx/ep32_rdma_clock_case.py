@@ -21,10 +21,14 @@ assert type(bs) is int and bs in (32,64,128) and type(read_only) is bool
 if not is_selected_green():
     print('{"selected":false}')
     raise SystemExit(0)
-plan = json.loads(pathlib.Path('ep32-rdma-clock-plan-'+REVISION[:12]+'.json').read_text())
-assert plan['revision'] == REVISION
+plan = globals().get('PERFORMANCE_PLAN')
+if plan is None:
+    plan = json.loads(pathlib.Path('ep32-rdma-clock-plan-'+REVISION[:12]+'.json').read_text())
+    assert plan['revision'] == REVISION
+else:
+    REVISION = plan['revision']
 ROOT = plan['root']
-PREFIX = 'ep32-rdma-clock-'+REVISION[:12]+'-bs'
+PREFIX = globals().get('PERFORMANCE_PREFIX','ep32-rdma-clock-'+REVISION[:12]+'-bs')
 HOSTS = ['90.90.93.86','90.90.93.83']
 receipt = pathlib.Path(PREFIX+str(bs)+'-receipt.json')
 if read_only:
