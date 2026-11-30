@@ -18,6 +18,7 @@ CACHED_ROOT = Path("/opt/tilexr-sst-minidemo-rootfs-19e063d4")
 PRIVATE_ROOT = r"""
 set -euo pipefail
 mount --make-rprivate /
+ip link set dev lo up
 root=$1
 work=$2
 options=$3
