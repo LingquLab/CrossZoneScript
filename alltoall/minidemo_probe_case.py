@@ -103,7 +103,8 @@ def materialize(work, kind, report_size):
         workload["workload_config"] = {}
         for rank in range(chips):
             name = f"chip{rank}"
-            config = {**original[name], **layout}
+            config = {**original[name], "kernel_file": layout["kernel_file"], "vec_func": layout["vec_func"],
+                      "block_dim": 1, "subblock_dim": 1}
             config["kernel_param"] = {
                 key: {**value, "input_bin": value["input_bin"].replace("/work/8p-suite/", "/work/case/")}
                 for key, value in original[name]["kernel_param"].items()

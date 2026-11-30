@@ -31,8 +31,7 @@ def read_output(directory, name, address, size, rank=0):
 def observe(case, expected):
     kind = expected["kind"]
     rank = 1 if kind == "udma" else 0
-    address = 0x100000200 + rank * 0x2000000000
-    raw = read_output(case / "bin", "probeResult", address,
+    raw = read_output(case / "bin", "probeResult", 0x100000200,
                       2048 if kind == "jetty" else 4 if kind == "sdma" else 16,
                       rank)
     if kind == "jetty":
