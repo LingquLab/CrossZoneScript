@@ -78,6 +78,14 @@ def run(profiles, connection, temp, resume=None, workspace_base=False):
 
     if workspace_base == "diagnose":
         return {"revision": REVISION, "diagnosis": query(1, "diagnose", resume[0] + "/retry-workspace-base")}
+    if workspace_base == "profile-envelope":
+        with ThreadPoolExecutor(2) as pool:
+            origins = list(pool.map(lambda item: query(item[0], "profile_envelopes", item[1], item[2]),
+                                    zip((1, 3), resume, range(2))))
+        if not all(isinstance(origin, list) and len(origin) == 5 for origin in origins):
+            return {"revision": REVISION, "hosts": origins, "stage": "read_profile"}
+        rows = [max(round_, key=lambda row: row["acl_us"]) for round_ in zip(*origins)]
+        return {"revision": REVISION, "slowest_ranks": rows}
     inventory = probe()
     result["preflight"] = summarized(inventory)
     if resume and not timed:

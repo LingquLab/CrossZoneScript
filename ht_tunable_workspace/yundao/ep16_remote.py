@@ -282,6 +282,35 @@ def read_profile(path, logs, node):
     return rounds
 
 
+def profile_envelopes(path, node):
+    """Match each saved rank's ACL elapsed time to its own device markers."""
+    sys.path.insert(0, str(path / "source/tools/profiling/python"))
+    from tilexr_profiling.records import load_record_files
+
+    logs = path / "timing-bs64-profile"
+    rows = [[] for _ in range(5)]
+    for rank in range(node * 8, node * 8 + 8):
+        text = (logs / f"rank-{rank}.log").read_text(errors="replace")
+        times = re.findall(r"round=(\d+) .*?pipeline_us=([\d.eE+\-]+) correctness=pass", text)
+        assert [int(round_) for round_, _ in times] == list(range(6))
+        for iteration, elapsed in times[1:]:
+            (capture,) = load_record_files([logs / f"rank-{rank}.round-{iteration}.records"])
+            assert len(capture.streams) == 32
+            marker_ranges = []
+            for stream in capture.streams:
+                assert stream.complete and not stream.overflow and stream.dropped_count == 0
+                lane = stream.id & 0xffff
+                indices = (0, 1, 2, 3) if lane < 8 else (4,) if lane < 16 else (5,) if lane < 24 else (6,)
+                marks = {record.event_id: record.timestamp for record in stream.records}
+                for index in indices:
+                    start, stop = marks[700000 + 2*index], marks[700001 + 2*index]
+                    assert stop >= start
+                    marker_ranges.append((start, stop))
+            rows[int(iteration) - 1].append({"rank": rank, "acl_us": float(elapsed), "marker_span_ticks":
+                                            max(stop for _, stop in marker_ranges) - min(start for start, _ in marker_ranges)})
+    return [max(round_, key=lambda row: row["acl_us"]) for round_ in rows]
+
+
 def listen():
     with socket.socket() as connection:
         connection.bind(("0.0.0.0", 0))
@@ -346,6 +375,8 @@ else:
             result = rebuild_fixture(Path(args[0]), "timing" in args[1:], "profile" in args[1:])
         elif action == "stage_object":
             result = stage_pipeline_object(Path(args[0]))
+        elif action == "profile_envelopes":
+            result = profile_envelopes(Path(args[0]), int(args[1]))
         else:
             result = launch(Path(args[0]), int(args[1]), args[2], args[3])
         print(json.dumps(result, separators=(",", ":")))
