@@ -120,6 +120,7 @@ def main():
     archive = Path(location['archive'])
     policy = json.loads((archive / 'authorization-and-policy.json').read_text())
     assert policy['TileXR_enabled'] is False
+    assert policy.get('foundation_status') == 'PASS', 'Guarded Torch/NPU foundation must pass before building'
     module = runpy.run_path(str(base / 'productfa10-performance-driver.py'))
     roots = []
     failure = None

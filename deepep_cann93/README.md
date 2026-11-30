@@ -30,6 +30,14 @@ No SDK changes, reset or broad process cleanup are implemented. New wheels,
 native libraries and JIT caches must identify the actual CANN 9.3 toolchain;
 pre-existing SHMEM runtime hashes remain explicit external dependency identity.
 
+`foundation.py` runs before wheel/JIT work. Under the same joint guard, it checks
+the installed Torch/Torch-NPU imports and all sixteen runtime devices per host
+with H2D/D2H, FP32 add/matmul, BF16 conversion and synchronization. Versions and
+actually loaded libraries are recorded. A missing result, interruption, numerical
+failure or non-9.3 library closure keeps `prepare.py` blocked. Passing these basic
+checks does not establish RDMA, collective correctness or performance, and does
+not silently upgrade the user's Python packages.
+
 CPU-only regressions exercise peer admission, serialization, foreign occupation,
 probe failure, control disconnect, peer cancellation and unrelated-process
 preservation. Passing them is guard evidence, not NPU compatibility evidence.
