@@ -14,7 +14,7 @@ def main():
  patch=patch[:start]+"(pkg/'include/deep_ep/impls/ep/ubx_dispatch.hpp').write_text(FUSION_HEADERS['ubx_dispatch.hpp'])\n(pkg/'include/deep_ep/comm/rdma_batch_encode.hpp').write_text(FUSION_HEADERS['rdma_batch_encode.hpp'])\nchanges.append('O1+O3+O4+O5 fusion; 4 WR batch, 2 vector encoder calls, final QP-list CQE')\n"+patch[end:]
  patch=patch.replace("p=pkg/'include/deep_ep/comm/rdma_wire.hpp';t=p.read_text();","p=pkg/'include/deep_ep/comm/rdma_wire.hpp';p.write_text(FUSION_HEADERS['rdma_wire_tail.hpp']);t=p.read_text();").replace("old='DEEPEP_RDMA_INLINE uint32_t wqe_blocks(uint32_t count)'","old='DEEPEP_RDMA_INLINE constexpr uint32_t wqe_blocks(uint32_t count)'")
  template.PREP+='\nFUSION_HEADERS='+repr(headers)+'\n'+patch
- source=(HERE/'diagnose_dcd_mtu.py').read_text().replace('dcd-mtu-6473-once.json','ubx-fusion-tail-mtu-once.json').replace('dcd-mtu-preparation.json','ubx-fusion-tail-preparation.json').replace('dcd-mtu-restoration.json','ubx-fusion-tail-restoration.json').replace('dcd-mtu-aligned-run','ubx-fusion-tail-run').replace('/dcd-mtu-aligned-','/ubx-fusion-tail-')
+ source=(HERE/'diagnose_dcd_mtu.py').read_text().replace('dcd-mtu-6473-once.json','ubx-fusion-tail-v2-mtu-once.json').replace('dcd-mtu-preparation.json','ubx-fusion-tail-v2-preparation.json').replace('dcd-mtu-restoration.json','ubx-fusion-tail-v2-restoration.json').replace('dcd-mtu-aligned-run','ubx-fusion-tail-v2-run').replace('/dcd-mtu-aligned-','/ubx-fusion-tail-v2-')
  source=source.replace('for label,rev in specs.SPECS[:1]:','for label,rev in specs.SPECS[6:7]:')
  ns={'__name__':'fusion','__file__':str(HERE/'diagnose_dcd_mtu.py')};exec(compile(source,'fusion.py','exec'),ns);ns['main']()
 

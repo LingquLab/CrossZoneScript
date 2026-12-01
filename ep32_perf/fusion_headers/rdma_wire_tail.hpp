@@ -200,16 +200,18 @@ DEEPEP_RDMA_INLINE Status post_send(const Queue& queue, QueueState& state, IO& i
     return post_send_sgl(queue, state, io, remote_offset, &sge, 1, scratch_offset);
 }
 
-// A nonblocking poll consumes one proven completion boundary, or returns pending.
-// An error poisons the queue without claiming completion for its outstanding WRs.
+// Consume one proven boundary without publishing tails, or return pending.
+// The caller publishes proven progress before returning to a queue producer.
+// An error poisons the queue without claiming its outstanding WRs completed.
 template <class IO>
-DEEPEP_RDMA_INLINE Status poll_completion(const Queue& queue, QueueState& state, IO& io)
+DEEPEP_RDMA_INLINE Status consume_completion(const Queue& queue, QueueState& state, IO& io)
 {
     if (state.error != Status::success) return state.error;
     if (state.cq_completed == state.cq_head)
         return state.wr_completed == state.wr_head ? Status::success : Status::pending;
     const uint32_t slot = state.cq_completed & (queue.cq_depth - 1U);
-    io.read_cqe(queue.cq + uint64_t(slot) * queue.cqe_bytes);
+    io.read_cqe(queue.cq + uint64_t(slot) * queue.cqe_bytes,
+                uint32_t((state.cq_completed & queue.cq_depth) != 0));
     const uint32_t identity = io.cqe_word(0), opcode = io.cqe_word(1) >> 27;
     if (opcode == 31U || (identity >> 31) != uint32_t((state.cq_completed & queue.cq_depth) != 0))
         return Status::pending;
@@ -227,24 +229,39 @@ DEEPEP_RDMA_INLINE Status poll_completion(const Queue& queue, QueueState& state,
     state.sq_completed = pending.sq_end;
     state.wr_completed = pending.wr_end;
     ++state.cq_completed;
-    io.publish_completion(queue, state.sq_completed, state.cq_completed);
     return Status::success;
+}
+
+// Public nonblocking polling publishes each proven boundary immediately.
+template <class IO>
+DEEPEP_RDMA_INLINE Status poll_completion(const Queue& queue, QueueState& state, IO& io)
+{
+    const uint32_t before = state.cq_completed;
+    const Status result = consume_completion(queue, state, io);
+    if (state.cq_completed != before) io.publish_completion(queue, state.sq_completed, state.cq_completed);
+    return result;
 }
 
 template <class IO>
 DEEPEP_RDMA_INLINE Status quiet(const Queue& queue, QueueState& state, IO& io, uint32_t max_polls)
 {
     if (state.error != Status::success) return state.error;
+    const uint32_t before = state.cq_completed;
     uint32_t polls = 0;
     while (state.cq_completed != state.cq_head) {
-        if (polls++ == max_polls) return state.error = Status::timeout;
-        const Status status = poll_completion(queue, state, io);
-        if (status != Status::success && status != Status::pending) return status;
+        if (polls++ == max_polls) {
+            state.error = Status::timeout;
+            break;
+        }
+        const Status status = consume_completion(queue, state, io);
+        if (status != Status::success && status != Status::pending) break;
     }
-    // An unsignaled suffix has no completion proof. Never let an omitted
-    // final fence make its source storage appear reusable.
-    if (state.wr_completed != state.wr_head) return state.error = Status::protocol_error;
-    return Status::success;
+    // No new WRs are posted while draining. Publish only proven progress,
+    // including the successful prefix before a timeout or an error CQE.
+    if (state.cq_completed != before) io.publish_completion(queue, state.sq_completed, state.cq_completed);
+    if (state.error == Status::success && state.wr_completed != state.wr_head)
+        state.error = Status::protocol_error;
+    return state.error;
 }
 
 }  // namespace rdma
