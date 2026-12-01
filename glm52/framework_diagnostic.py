@@ -1,5 +1,5 @@
 # Copyright (c) 2026 TileXR Project.
-# Read retained framework attempt 2 failure and current independent download progress.
+# Read retained framework attempt 3 failure and current independent download progress.
 import ast
 import base64
 import hashlib
@@ -15,12 +15,12 @@ from source_check import BASE, CONTROLLER_SHA
 
 def main():
     result = {'read_only': True, 'kernel_launch_requested': False}
-    p = BASE / 'glm52-prefill-framework-base-2.json'
+    p = BASE / 'glm52-prefill-framework-base-3.json'
     if p.is_file():
         assert p.stat().st_size < 40000
         saved = json.loads(p.read_text())
         result['framework_result'] = {k: saved[k] for k in ['task_id', 'iteration', 'ssh_exit_code', 'installation'] if k in saved}
-    p = BASE / 'glm52-prefill-framework-base-2.stderr'
+    p = BASE / 'glm52-prefill-framework-base-3.stderr'
     if p.is_file():
         saved = p.read_bytes()[-12000:].decode(errors='replace')
         result['controller_stderr_bytes'] = p.stat().st_size
@@ -40,9 +40,9 @@ def main():
     code = Path(__file__).with_name('framework_diagnostic_remote.py').read_bytes()
     launcher = 'import base64,zlib;exec(zlib.decompress(base64.b64decode(' + repr(base64.b64encode(zlib.compress(code, 9)).decode()) + ')))'
     process = subprocess.run(['ssh', '-T', '-n', '-o', 'BatchMode=yes', '-o', 'IdentitiesOnly=yes', '-o', 'StrictHostKeyChecking=no', '-o', 'ConnectTimeout=10', '-i', settings['KEY'], '-p', '31815', settings['HOST'], 'python3 -c ' + shlex.quote(launcher)], capture_output=True, text=True, timeout=90)
-    (BASE / 'glm52-framework-diagnostic-1.stderr').write_text(process.stderr)
+    (BASE / 'glm52-framework-diagnostic-2.stderr').write_text(process.stderr)
     result['remote'] = json.loads(process.stdout) if process.returncode == 0 else {'status': 'UNKNOWN', 'ssh_exit_code': process.returncode}
-    (BASE / 'glm52-framework-diagnostic-1.json').write_text(json.dumps(result))
+    (BASE / 'glm52-framework-diagnostic-2.json').write_text(json.dumps(result))
     print(json.dumps(result))
     return 0 if process.returncode == 0 else 1
 

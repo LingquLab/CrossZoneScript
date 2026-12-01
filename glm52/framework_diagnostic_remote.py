@@ -1,5 +1,5 @@
 # Copyright (c) 2026 TileXR Project.
-# Read retained framework attempt 2 evidence without repeating installation.
+# Read retained framework attempt 3 evidence without repeating installation.
 import importlib.metadata
 import json
 from pathlib import Path
@@ -10,14 +10,14 @@ ROOT = Path('/home/ma-user/work/GLM')
 WORK = ROOT / '.deployment-f0e03742'
 ENV = ROOT / 'envs/glm52-v030'
 result = {'read_only': True, 'kernel_launch_requested': False, 'records': {}, 'logs': []}
-for name in ['framework-base-2-receipt.json', 'framework-base-2.json']:
+for name in ['framework-base-3-receipt.json', 'framework-base-3.json']:
     path = WORK / name
     item = {'exists': path.is_file()}
     if path.is_file():
         assert path.stat().st_size < 20000
         item['saved_result'] = json.loads(path.read_text())
     result['records'][name] = item
-for name in ['ensurepip-2.log', 'framework-base-2.log']:
+for name in ['ensurepip-3.log', 'framework-base-3.log']:
     path = WORK / name
     item = {'name': name, 'exists': path.is_file()}
     if path.is_file():
@@ -39,7 +39,7 @@ process = subprocess.run([str(ENV / 'bin/python'), '-c', probe], capture_output=
 result['metadata_exit_code'] = process.returncode
 if process.returncode == 0:
     result['installed_packages'] = json.loads(process.stdout)
-receipt = result['records']['framework-base-2-receipt.json'].get('saved_result', {})
+receipt = result['records']['framework-base-3-receipt.json'].get('saved_result', {})
 pid = receipt.get('pid')
 result['recorded_pid_present'] = bool(pid and Path('/proc', str(pid)).exists())
 print(json.dumps(result))
