@@ -127,6 +127,10 @@ def case_activity(root, case, revision):
                       last_cq_cycle=int(cq[-1]) if cq else None,
                       completion=list(complete.groups()) if complete else None,
                       lsu_low_address=int(low_address[-1]) if low_address else None)
+        if report.get('returncode') == 255:
+            lines = [line.strip() for line in tail.splitlines()
+                     if re.search(r'\b(?:fatal|error|assert(?:ion)?)\b', line, re.IGNORECASE)]
+            report['fatal_diagnostic'] = [re.sub(r'[^ -~]', '?', line)[:280] for line in lines[-5:]]
     return report
 
 
