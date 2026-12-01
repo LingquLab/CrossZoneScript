@@ -13,11 +13,13 @@ from pathlib import Path
 root=Path(sys.argv[1])
 p=subprocess.run(['pgrep','-f',str(root/'build/ubx_forward_worker')],capture_output=True,timeout=10)
 assert p.returncode==1,'previous benchmark workers still exist'
-partial=root/'results/world13/run2'
-if partial.is_dir() and not (partial/'summary.json').is_file():
-    target=partial.with_name('run2.interrupted-'+str(time.time_ns()))
-    partial.rename(target)
-    print(json.dumps({'archived_interrupted_cohort':str(target)}))
+for world in range(8,17):
+    for repeat in (1,2,3):
+        partial=root/'results'/('world'+str(world))/('run'+str(repeat))
+        if partial.is_dir() and not (partial/'summary.json').is_file():
+            target=partial.with_name(partial.name+'.interrupted-'+str(time.time_ns()))
+            partial.rename(target)
+            print(json.dumps({'archived_interrupted_cohort':str(target)}))
 PY
 python3 "$alltoall_root/remote_sweep.py" "$alltoall_root" "$alltoall_revision" >"$alltoall_root/resume-sweep.stdout.log" 2>"$alltoall_root/resume-sweep.stderr.log"
 python3 - "$alltoall_root" <<'PY'
