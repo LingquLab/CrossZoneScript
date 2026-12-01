@@ -119,9 +119,10 @@ try:
     report['packages']=json.loads(process.stdout)
     assert report['packages']['torch'].split('+')[0]=='2.10.0' and report['packages']['torch-npu']=='2.10.0.post7' and report['packages']['numpy']=='1.26.4'
     report['runtime_configuration']={'load_format':'auto','input_modality':'text_token_ids','ARCTIC_INFERENCE_ENABLED':'0'}
-    (ROOT/'deployment-profile-glm52-text-1.json').write_text(json.dumps(report))
+    assert report['packages']['vllm']=='0.30.0+empty' and report['packages']['vllm-ascend']=='0.30.0' and report['packages']['triton-ascend']=='3.6.0.post2' and report['packages']['transformers']=='5.14.1'
     report['status']='TEXT_PREFILL_DEPENDENCIES_CONFIGURED'
     report['phase']='finished'
+    (ROOT/'deployment-profile-glm52-text-1.json').write_text(json.dumps(report))
 except Exception as error:
     report['error_class']=type(error).__name__
     if isinstance(error,subprocess.TimeoutExpired):report['timeout_seconds']=error.timeout
