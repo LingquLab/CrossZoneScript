@@ -11,7 +11,7 @@ import sys
 import time
 
 alias, launch_id = sys.argv[1:]
-assert alias in ('ma-0', 'ma-1')
+assert alias in ('ma-0', 'ma-1', 'ma-2')
 assert re.fullmatch(r'pair-[0-9a-f]{16}', launch_id)
 commit = '24db130f6d8e22595d6a71eb0455e1943e793be0'
 base = pathlib.Path.home() / 'work/tilexr_moonep_validation'
@@ -94,7 +94,13 @@ if alias == 'ma-0':
         for listener in listeners:
             with listener.accept()[0] as client:
                 client.settimeout(5)
-                assert client.recv(128) == launch_id.encode()
+                expected = launch_id.encode()
+                received = bytearray()
+                while len(received) < len(expected):
+                    chunk = client.recv(len(expected) - len(received))
+                    assert chunk, 'TCP probe client closed before sending its task token'
+                    received.extend(chunk)
+                assert received == expected
                 client.sendall(b'ok')
     finally:
         for listener in listeners:

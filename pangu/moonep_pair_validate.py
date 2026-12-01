@@ -4,10 +4,10 @@ import secrets
 import time
 from common import LOGS, report, ssh_script
 
-aliases = ('ma-0', 'ma-1')
+aliases = ('ma-0', 'ma-2')
 launch_id = 'pair-' + secrets.token_hex(8)
 (LOGS / 'moonep-pair-latest-id.txt').write_text(launch_id, encoding='utf-8')
-state = {'launch_id': launch_id, 'status': 'PREPARING', 'workload_launched': False}
+state = {'launch_id': launch_id, 'aliases': list(aliases), 'status': 'PREPARING', 'workload_launched': False}
 report('moonep-pair-validation', state)
 with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
     prepared = {alias: pool.submit(ssh_script, alias, 'remote_moonep_pair_prepare.py',

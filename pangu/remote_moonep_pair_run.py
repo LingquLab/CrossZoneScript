@@ -11,7 +11,7 @@ import sys
 import time
 
 alias, launch_id = sys.argv[1:]
-assert alias in ('ma-0', 'ma-1') and re.fullmatch(r'pair-[0-9a-f]{16}', launch_id)
+assert alias in ('ma-0', 'ma-1', 'ma-2') and re.fullmatch(r'pair-[0-9a-f]{16}', launch_id)
 node_rank = 0 if alias == 'ma-0' else 1
 commit = '24db130f6d8e22595d6a71eb0455e1943e793be0'
 base = pathlib.Path.home() / 'work/tilexr_moonep_validation'
@@ -106,6 +106,10 @@ passed = passed and len(ranks) == 8 and [r['rank'] for r in ranks] == list(range
 passed = passed and all(r['status'] == 'passed' and r['failure_reason'] is None
     and r['validation']['passed'] and r['validation']['dispatch_hidden_exact']
     and all(r['validation']['checks'].values()) and r['launch_id'] == launch_id for r in ranks)
+passed = passed and all(r['topology']['global_world_size'] == 16
+    and r['topology']['node_count'] == 2 and r['topology']['node_rank'] == node_rank
+    and r['topology']['local_world_size'] == 8 and r['topology']['ranks_per_device'] == 1
+    and not r['topology']['oversubscribed'] for r in ranks)
 complete_file = output / f'node_{node_rank}_complete.json'
 passed = passed and complete_file.exists()
 result = {'status': 'PASS' if passed else 'FAIL', 'alias': alias, 'launch_id': launch_id,
