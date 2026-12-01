@@ -1,9 +1,13 @@
 {
   "read_started_guard_remote.py": "f81c7de0747a04852159b471ee350f854a79da256085d55c2847bc6437f01dbc",
+  "wheel_hashes.json": "603af1d02ad86d2555a2e4421237bfdf1c69aad71965341c86d1efae4714cfd5",
+  "candidate_correctness.py": "96a34529bd774e52a4d60fb043fc26a2fa6904fe0903c22bbadcaaceaf1f379c",
   "build.py": "de6a2a94d96674835a674d0b9bebfbfc5b72c45c5b6d3af4638fcb89acece07d",
+  "candidate_cpu_identity.py": "ef0f34e2a7d6942a3a327c57a87cc0f09cb5c7e97ebc34251d4cd3d5c5dc5fd2",
   "README.md": "db9b3c9c279042461a32f99206780bcea5dc86bead303db69e3e44bf7ef7d5f0",
   "read2609.py": "06613d742a1e28f63602e13ff346e793ed2a9b75c5f2e7836267e554fce4705a",
   "pins.json": "1e140fb3d9de3ef7711192b44c60871ada459e8f939cbf0156776cecf3bbef6f",
+  "candidate_prepare_remote.py": "96f3341c2140a563852fc2db7d3d1a6601e4bdcd31f6223b64c5a6cf05a06cf6",
   "build_cpu_remote.py": "321b3e9d62c6fc9e8687285e919d566f842cf54b796b03722211a2a6bb7f22cd",
   "cpu_probe.py": "23ae244350a86359085de3dd240be2cfbc19e48f9fcd1455b03e6ec189ee662e",
   "test_cpu_identity.py": "4fb02d19846c188d51de44c6e17120095ea13740e840d7d02b0fdd469a1cca39",
