@@ -8,7 +8,8 @@ from pathlib import Path
 
 SESSION='04b8bc2f-2c41-4b7e-b8a4-16ea70621bfb'
 REVISIONS = {'46979feb': '46979feb87abe2e412684bb86dc20ab5bb052ba5',
-             'd4cab652': 'd4cab6525722271a53044f29a598b2a251525a98'}
+             'd4cab652': 'd4cab6525722271a53044f29a598b2a251525a98',
+             '286ea416': '286ea4169367801ca3b77baa878cb066374a2a60'}
 
 
 def source_request(candidate, revision, logs):

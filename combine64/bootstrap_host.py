@@ -14,7 +14,8 @@ SESSION = '04b8bc2f-2c41-4b7e-b8a4-16ea70621bfb'
 IMAGE = 'sha256:19e063d4eebab9785ad24b175ee1567dfb24c1180698f67fe0ab32a731a19cd5'
 SESSION_ROOT = Path('/mnt/share/tilexr-sim-jobs') / SESSION
 REVISIONS = {'46979feb': '46979feb87abe2e412684bb86dc20ab5bb052ba5',
-             'd4cab652': 'd4cab6525722271a53044f29a598b2a251525a98'}
+             'd4cab652': 'd4cab6525722271a53044f29a598b2a251525a98',
+             '286ea416': '286ea4169367801ca3b77baa878cb066374a2a60'}
 
 
 def execute(argv, timeout=20):

@@ -11,7 +11,8 @@ import time
 
 SESSION = '04b8bc2f-2c41-4b7e-b8a4-16ea70621bfb'
 REVISIONS = {'46979feb': '46979feb87abe2e412684bb86dc20ab5bb052ba5',
-             'd4cab652': 'd4cab6525722271a53044f29a598b2a251525a98'}
+             'd4cab652': 'd4cab6525722271a53044f29a598b2a251525a98',
+             '286ea416': '286ea4169367801ca3b77baa878cb066374a2a60'}
 SESSION_ROOT = Path(f'/mnt/share/tilexr-sim-jobs/{SESSION}')
 TEMPLATE = Path('/mnt/share/tilexr-sim-jobs/b4f4660a-6144-453c-99f7-339b40f56c54/inter-server-native/t4-sst-mte-bulk-forward-hotpath-1a2f3549')
 IMAGE = 'sha256:19e063d4eebab9785ad24b175ee1567dfb24c1180698f67fe0ab32a731a19cd5'
@@ -242,7 +243,7 @@ def main(request):
     case = f't{bs}-joint-final-a{attempt}'
     log_dir = root / 'logs'
     if request['action'] == 'stop-stalled':
-        known_stalls = {1: 1764271000, 3: 1764271000, 4: 1766032000}
+        known_stalls = {1: 1764271000, 3: 1764271000, 4: 1766032000, 5: 2059378000}
         assert candidate == '46979feb' and bs == 128
         assert request['last_cq_cycle'] == known_stalls[attempt]
         cid = task_container(root, revision)
