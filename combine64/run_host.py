@@ -319,6 +319,14 @@ def main(request):
     chunk_tokens = request.get('chunk_tokens')
     if chunk_tokens is not None:
         assert type(chunk_tokens) is int and 0 < chunk_tokens <= bs and bs % chunk_tokens == 0
+        if (candidate, bs, attempt) == ('46979feb', 128, 5):
+            previous = root / 'cases/t128-joint-final-a4/phase-result.json'
+            deadline = time.monotonic() + 180
+            while not previous.is_file() and time.monotonic() < deadline:
+                time.sleep(2)
+            prior = json_file(previous)
+            assert prior['status'] in ('interrupted', 'timed_out', 'failed')
+            assert prior['candidate_commit'] == revision and prior['local_return_qp_base'] == 8
         config['chunk_tokens'] = chunk_tokens
     if request['action'] == 'snapshot':
         assert bs == 128 and attempt > 1 and 1800 <= request['stop_at_us'] <= 2100
