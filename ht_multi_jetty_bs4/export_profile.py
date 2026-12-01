@@ -39,7 +39,11 @@ print(json.dumps(result, separators=(',', ':')))
 '''))
 compile(script, '<bs4-profile-export>', 'exec')
 options = json.loads(Path(sys.argv[2]).read_text()) if sys.argv[1:2] == ['--args-file'] else {}
-if options.get('analyze_wait'):
+if options.get('so_times'):
+    script = '\n'.join((prefix, (here/'so_times.py').read_text(),
+                        f'print(json.dumps(inspect_so_times(MOUNT / {case!r}, {revision!r}, {digest!r})))'))
+    compile(script, '<bs4-so-times>', 'exec')
+elif options.get('analyze_wait'):
     analysis = (here/'profile_wait_cause.py').read_text()
     script = '\n'.join((prefix, analysis, f'''
 profile = MOUNT / {case!r}
