@@ -24,7 +24,11 @@ prefix = (root / 'inter_server/run_mte_t4_remote.py').read_text().rsplit('if __n
 phase = (root / 'ht_four_stage/local_phases.py').read_text()
 phase = phase.replace('"--timeout", "540"', f'"--timeout", "{timeout}"').replace(
     'timeout=600)', f'timeout={timeout + 90})')
-if options.get('status'):
+if options.get('diagnose_cq'):
+    source = '\n'.join((prefix, (here / 'cq_diagnose.py').read_text(),
+                        f'case = MOUNT / {case!r}',
+                        "print(json.dumps(audit(case), separators=(',', ':')))"))
+elif options.get('status'):
     source = prefix + phase + f'''
 case = MOUNT / {case!r}
 result = summarize(case)
@@ -147,7 +151,7 @@ ssh = ['ssh', '-T', '-o', 'StrictHostKeyChecking=yes', '-o', 'ConnectTimeout=10'
        'PreferredAuthentications=password', '-o', 'PubkeyAuthentication=no', HOST, 'python3', '-']
 with askpass_environment() as env:
     result = subprocess.run(ssh, input=source.encode(), env=env, capture_output=True,
-                            timeout=90 if options.get('status') else timeout + 250)
+                            timeout=360 if options.get('diagnose_cq') else 90 if options.get('status') else timeout + 250)
 if result.returncode:
     print(json.dumps({'ssh_exit': result.returncode, 'stderr_bytes': len(result.stderr)}))
 else:
