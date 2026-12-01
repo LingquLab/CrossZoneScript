@@ -12,7 +12,8 @@ def main():
     parser.add_argument("--args-file", required=True)
     options = parser.parse_args()
     args = json.loads(Path(options.args_file).read_text(encoding="utf-8"))
-    assert args == {"attempt": 2}, "only the inspected second attempt is authorized"
+    assert args in ({"attempt": 2}, {"attempt": 3}), "uninspected attempt"
+    attempt = args["attempt"]
     remote = Path(__file__).with_name("retest_ma0_send_remote.py").read_text(encoding="utf-8")
     payload = base64.b64encode(json.dumps(args).encode()).decode("ascii")
     command = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "ma-0",
@@ -23,8 +24,8 @@ def main():
     except subprocess.TimeoutExpired:
         sys.stderr.write("ma-0 SSH deadline reached; inspect remote effects before retry\n")
         return 1
-    Path("ma0-ccu-retest-r2.stdout.log").write_text(result.stdout, encoding="utf-8")
-    Path("ma0-ccu-retest-r2.stderr.log").write_text(result.stderr, encoding="utf-8")
+    Path("ma0-ccu-retest-r%d.stdout.log" % attempt).write_text(result.stdout, encoding="utf-8")
+    Path("ma0-ccu-retest-r%d.stderr.log" % attempt).write_text(result.stderr, encoding="utf-8")
     try:
         evidence = json.loads(result.stdout)
     except (ValueError, TypeError):

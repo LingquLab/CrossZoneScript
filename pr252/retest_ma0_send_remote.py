@@ -111,10 +111,11 @@ def validate(data, entry):
 
 def main():
     args = json.loads(base64.b64decode(sys.argv[1]))
-    assert args == {'attempt': 2}
+    assert args in ({'attempt': 2}, {'attempt': 3})
+    attempt = args['attempt']
     for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
         signal.signal(sig, stop_owned)
-    report = ROOT / 'ccu-send-retest-20261201-r2.json'
+    report = ROOT / ('ccu-send-retest-20261201-r%d.json' % attempt)
     assert not report.exists(), 'attempt already has evidence; do not replay'
     result = {'host': 'ma-0', 'status': 'failed', 'devices': list(range(8)),
               'purpose': 'CCU real data transmission correctness retest',
@@ -125,6 +126,9 @@ def main():
     try:
         old = json.loads((ROOT / 'runs/ccu-retest-20261201-small-r1/result.json').read_text())
         assert old['deviceTestsRun'] is False and not old.get('ownedPids'), 'prior effects need inspection'
+        if attempt == 3:
+            previous = json.loads((ROOT / 'ccu-send-retest-20261201-r2.json').read_text())
+            assert previous['deviceTestsRun'] is False and not previous['runs'], 'second attempt effects need inspection'
         runner = ROOT / 'dispatch_remote.py'
         assert hashlib.sha256(runner.read_bytes()).hexdigest() == RUNNER_SHA
         manifest = json.loads((ROOT / 'overlap-regression-r1.json').read_text())
@@ -137,8 +141,8 @@ def main():
             assert hashlib.sha256(path.read_bytes()).hexdigest() == digest, 'reference artifact changed'
         result.update(runnerSha256=RUNNER_SHA, artifacts=artifacts)
         assert (ROOT / 'rootinfo-eid-only.json').is_file()
-        cases = [('ccu-retest-20261201-small-r2', 256, 256),
-                 ('ccu-retest-20261201-p512-r2', 4096, 512)]
+        cases = [('ccu-retest-20261201-small-r%d' % attempt, 256, 256),
+                 ('ccu-retest-20261201-p512-r%d' % attempt, 4096, 512)]
         assert all(not (ROOT / 'runs' / name).exists() for name, rows, packet in cases)
         result['initialOccupancy'] = occupancy()
         assert all(s['idle'] for s in result['initialOccupancy']), 'devices busy or indeterminate'
