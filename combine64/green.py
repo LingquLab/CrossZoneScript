@@ -97,6 +97,9 @@ def dispatch(paramiko, args, action, candidate, logs):
             request['live_probe'] = args.get('live_probe', False)
             if request['live_probe']:
                 seconds += 40
+            if args.get('snapshot_evidence'):
+                request['snapshot_evidence'] = (HERE / 'snapshot_evidence.py').read_text(encoding='utf-8')
+                request['decoder_source'] = (HERE / 'addressed_exports.py').read_text(encoding='utf-8')
         if action in ('run', 'snapshot'):
             request['timeout'] = args['timeout']
             request['sst_threads'] = args.get('sst_threads', 8)

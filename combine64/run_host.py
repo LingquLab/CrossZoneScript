@@ -251,6 +251,15 @@ def main(request):
             time.sleep(min(20, remaining))
         report = summary(root, case)
         report['activity'] = case_activity(root, case, REVISION)
+        if request.get('snapshot_evidence'):
+            assert report['status'] == 'diagnostic_snapshot'
+            cid = task_container(root, REVISION)
+            code = request['decoder_source'] + '\n' + request['snapshot_evidence']
+            code = code.replace('if __name__ == "__main__":', 'if False:', 1)
+            result = subprocess.check_output(
+                ['docker', 'exec', cid, 'python3', '-c', code, f'/work/cases/{case}'],
+                timeout=30)
+            report['snapshot_evidence'] = json.loads(result)
         if request.get('live_probe') and report['activity'].get('process_state'):
             cid = task_container(root, REVISION)
             result = subprocess.run(
