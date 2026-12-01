@@ -34,3 +34,24 @@ UNKNOWN; a measured mismatch fails. All worker setup explicitly sets FD65536.
 Blue checks: syntax for every resource, 30 CPU regressions; mock remote prepare
 including private copy, SHA/AST tests and generated shell bash-n; real coordinator
 string-agent-path dry call using fake subprocess pipes (no SSH/NPU).
+
+Admission recovery entry: recovery.py (new task/claim only).
+It reads the previous private-guard-all93-1ce0fc3a1ce2 claim without changing it,
+records coordinator intent separately from started events, and audits exact remote
+ledgers, ownership/start events, zero worker samples, unused cache and no live
+matching processes. A real started event, any contradictory evidence or unknown
+state blocks recovery. Historical NO_ACTIVE_OWNER observations are returned with
+card/PID/recorded process identity and timestamps, not inferred from later exits.
+
+The private coordinator_recovery.py changes scheduling only. A negative snapshot
+revokes readiness and arm state. Actual started_hosts still requires guard started
+events. A launch intent rejected by both guards can be classified for waiting,
+but a fresh attempt requires an independent positive remote no-launch proof.
+No positive proof means no retry. The deadline caps further admission attempts.
+The candidate guard8173, OwnedSession, product, launcher parameters and cleanup
+implementation remain unchanged. New root/nonce/cache/ledger and recovery claims
+are independent of all previous runs. No actual baseline launch repeats.
+
+CPU validation now totals41: prior30 +5 coordinator scheduling +6 no-launch-proof
+fixture tests. Green Windows repeats11 scheduling/proof tests, and each green
+server repeats30 guard/admission tests before any device admission.
