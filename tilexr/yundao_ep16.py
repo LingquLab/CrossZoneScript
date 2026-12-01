@@ -202,8 +202,8 @@ def prepare(nodes, settings, work, pool, report):
     ]
     build_only = settings.get("build_only_node")
     if build_only is not None:
-        if type(build_only) is not int or build_only - 1 not in idle:
-            return emit({**report, "status": "build_node_not_idle"}, False)
+        if type(build_only) is not int or not 1 <= build_only <= len(nodes):
+            return emit({**report, "status": "invalid_build_node"}, False)
         results = build_nodes(nodes, settings, work, pool, [build_only - 1])
         ready = results[0]["exit"] == 0 and results[0].get("prepared") == settings["revision"]
         report.update(status="built_one_node" if ready else "prepare_failed", builds=results)

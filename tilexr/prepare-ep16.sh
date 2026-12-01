@@ -64,7 +64,7 @@ timeout 45 cmake -S . -B "$run_dir/build" \
     -DTILEXR_COMBINE_HT_SIM_SEND=OFF -DTILEXR_COMBINE_HT_SST_FP32=OFF \
     -DTILEXR_ENABLE_PROFILING=OFF
 stage=build
-timeout --kill-after=10 485 cmake --build "$run_dir/build" -j 8
+timeout --kill-after=10 485 nice -n 10 cmake --build "$run_dir/build" -j 4
 stage=install
 timeout 35 cmake --install "$run_dir/build"
 stage=host_contract
