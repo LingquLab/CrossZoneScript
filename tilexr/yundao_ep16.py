@@ -13,6 +13,7 @@ import shutil
 import subprocess
 import tarfile
 from tempfile import TemporaryDirectory
+import time
 
 
 def load_nodes(root):
@@ -193,6 +194,26 @@ def build_nodes(nodes, settings, work, pool, indices):
     return list(pool.map(build, indices))
 
 
+def find_pair(nodes, inspected, idle):
+    for first, second in combinations(idle, 2):
+        a, b = inspected[first][1], inspected[second][1]
+        addresses = list(dict.fromkeys(str(left.ip) for left in a for right in b
+                                       if left.network == right.network and left.ip != right.ip))
+        for address in addresses[:5]:
+            code, _ = ssh(nodes[second], "timeout 4 ping -n -c 1 -W 1 \"$1\" >/dev/null 2>&1\n", 13, (address,))
+            if code == 0:
+                break
+        else:
+            continue
+        return (first, second), address
+    return None
+
+
+def save_pair(settings, work, pair, address):
+    state = {"indices": pair, "bootstrap_ip": address, "revision": settings["revision"], "work": work}
+    Path(settings["run_id"] + "-state.json").write_text(json.dumps(state), encoding="utf-8")
+
+
 def prepare(nodes, settings, work, pool, report):
     inspected = list(pool.map(inspect, nodes))
     report["occupancy"] = [details for details, _ in inspected]
@@ -208,23 +229,12 @@ def prepare(nodes, settings, work, pool, report):
         ready = results[0]["exit"] == 0 and results[0].get("prepared") == settings["revision"]
         report.update(status="built_one_node" if ready else "prepare_failed", builds=results)
         return emit(report, ready)
-    for first, second in combinations(idle, 2):
-        a, b = inspected[first][1], inspected[second][1]
-        addresses = list(dict.fromkeys(str(left.ip) for left in a for right in b
-                                       if left.network == right.network and left.ip != right.ip))
-        for address in addresses[:5]:
-            code, _ = ssh(nodes[second], "timeout 4 ping -n -c 1 -W 1 \"$1\" >/dev/null 2>&1\n", 13, (address,))
-            if code == 0:
-                break
-        else:
-            continue
-        break
-    else:
+    selected = find_pair(nodes, inspected, idle)
+    if selected is None:
         return emit({**report, "status": "no_idle_reachable_pair"}, False)
-    pair = (first, second)
+    pair, address = selected
     report["nodes"] = [index + 1 for index in pair]
-    state = {"indices": pair, "bootstrap_ip": address, "revision": settings["revision"], "work": work}
-    Path(settings["run_id"] + "-state.json").write_text(json.dumps(state), encoding="utf-8")
+    save_pair(settings, work, pair, address)
     results = build_nodes(nodes, settings, work, pool, pair)
     ready = all(item["exit"] == 0 and item.get("prepared") == settings["revision"] for item in results)
     report.update(status="prepared" if ready else "prepare_failed", builds=results)
@@ -292,6 +302,34 @@ PY
     report.update(status="passed" if ready else "pipeline_failed", results=results)
     return emit(report, ready)
 
+def finish_test(nodes, settings, work, pool, report):
+    prepared = settings["already_prepared_node"] - 1
+    if prepared not in range(len(nodes)):
+        return emit({**report, "status": "invalid_build_node"}, False)
+    build_results = build_nodes(nodes, settings, work, pool, [i for i in range(len(nodes)) if i != prepared])
+    report["builds"] = build_results
+    runnable = {prepared}
+    runnable.update(item["node"] - 1 for item in build_results
+                    if item["exit"] == 0 and item.get("prepared") == settings["revision"])
+    if len(runnable) < 2:
+        return emit({**report, "status": "prepare_failed"}, False)
+
+    deadline = time.monotonic() + 480
+    while True:
+        inspected = list(pool.map(inspect, nodes))
+        report["occupancy"] = [details for details, _ in inspected]
+        idle = [index for index, (details, _) in enumerate(inspected) if index in runnable
+                and details["exit"] == 0 and details["covered"] == list(range(8)) and not details["busy"]]
+        selected = find_pair(nodes, inspected, idle)
+        if selected is not None:
+            pair, address = selected
+            save_pair(settings, work, pair, address)
+            return run_pipeline(nodes, settings, work, pool, report)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return emit({**report, "status": "no_idle_reachable_pair"}, False)
+        time.sleep(min(30, remaining))
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--args-file", type=Path, required=True)
@@ -305,6 +343,8 @@ def main():
     work = "/tmp/tilexr-ep16-" + settings["run_id"]
     with ThreadPoolExecutor(max_workers=3) as pool:
         report = {"revision": settings["revision"]}
+        if settings.get("phase") == "finish":
+            return finish_test(nodes, settings, work, pool, report)
         if settings.get("phase", "prepare") == "pipeline":
             return run_pipeline(nodes, settings, work, pool, report)
         return prepare(nodes, settings, work, pool, report)
