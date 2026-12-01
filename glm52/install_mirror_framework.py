@@ -34,7 +34,7 @@ def main():
     def run(port):
         result = {'port': port, 'status': 'FAIL'}
         try:
-            process = subprocess.run(['ssh', '-T', '-n', '-o', 'BatchMode=yes', '-o', 'IdentitiesOnly=yes', '-o', 'StrictHostKeyChecking=no', '-o', 'ConnectTimeout=10', '-o', 'ServerAliveInterval=10', '-o', 'ServerAliveCountMax=3', '-i', settings['KEY'], '-p', str(port), settings['HOST'], 'python3 -c ' + shlex.quote(launcher) + ' ' + shlex.quote(json.dumps(wheels))], capture_output=True, text=True, timeout=3600)
+            process = subprocess.run(['ssh', '-T', '-n', '-o', 'BatchMode=yes', '-o', 'IdentitiesOnly=yes', '-o', 'StrictHostKeyChecking=no', '-o', 'ConnectTimeout=10', '-o', 'ServerAliveInterval=10', '-o', 'ServerAliveCountMax=3', '-i', settings['KEY'], '-p', str(port), settings['HOST'], 'python3 -c ' + shlex.quote(launcher) + ' ' + shlex.quote(json.dumps(wheels))], capture_output=True, text=True, timeout=3900)
             (BASE / (TASK + '-1-' + str(port) + '.stdout')).write_text(process.stdout)
             (BASE / (TASK + '-1-' + str(port) + '.stderr')).write_text(process.stderr)
             result['ssh_exit_code'] = process.returncode
