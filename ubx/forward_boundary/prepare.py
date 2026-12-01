@@ -7,9 +7,7 @@ import sys
 import tempfile
 
 REVISION = 'aebbbdff8495557db896c9e78eddb6ec30447b0e'
-args = json.loads(sys.argv[1]) if len(sys.argv) > 1 else {}
-host = args.get('host', '90.90.93.83')
-assert host == '90.90.93.83'
+host = '90.90.93.83'
 root = '/root/ubx-intra-forward-' + REVISION[:12]
 work = Path(tempfile.mkdtemp(prefix='forward-build-', dir='.')).resolve()
 log = work / 'prepare.log'
