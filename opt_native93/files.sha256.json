@@ -1,7 +1,10 @@
 {
   "build.py": "de6a2a94d96674835a674d0b9bebfbfc5b72c45c5b6d3af4638fcb89acece07d",
-  "README.md": "9a8f3cf3cf813be6857ffcd7871992ea81f6e524e8a1c880f53211527eb4be80",
+  "README.md": "db9b3c9c279042461a32f99206780bcea5dc86bead303db69e3e44bf7ef7d5f0",
   "pins.json": "1e140fb3d9de3ef7711192b44c60871ada459e8f939cbf0156776cecf3bbef6f",
   "build_cpu_remote.py": "321b3e9d62c6fc9e8687285e919d566f842cf54b796b03722211a2a6bb7f22cd",
-  "cpu_probe.py": "23ae244350a86359085de3dd240be2cfbc19e48f9fcd1455b03e6ec189ee662e"
+  "cpu_probe.py": "23ae244350a86359085de3dd240be2cfbc19e48f9fcd1455b03e6ec189ee662e",
+  "test_cpu_identity.py": "4fb02d19846c188d51de44c6e17120095ea13740e840d7d02b0fdd469a1cca39",
+  "test_prepare_remote.py": "957e16d78287c3aff8fcabd15829a42753a0cf770e0dc9f90821a2f8eb913300",
+  "test2609.py": "6ccd1b1193b14241e29b1fabb761c5b593f2c1e5b8edeb7872e2d36bd9182c45"
 }

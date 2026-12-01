@@ -34,3 +34,12 @@ Correctness uses --skip-perf-test. Performance uses no --trace-ops and no
 cross-rank makespan or clock alignment. Each device invocation requires verified
 32-card stable idle and unchanged identity-safe cleanup. Failed checks stop later
 performance work. No device invocation is performed by build.py.
+
+First device entry: test2609.py, correctness only (no performance).
+It reads the actual results path from the CPU_BUILD_COMPLETE marker, checks path
+containment under its archive, validates the exact b60180fa95c0 root, both2609 wheel
+hashes and fresh native/SDK identities, then uses the existing fixed guard and
+coordinator for a single new run. No previous guard-recovery task is a prerequisite.
+Thirty guard CPU regressions, string-agent schema dry call and generated launch
+shell checks precede the new32-card stable-idle admission. Both candidates807/2dac
+and performance remain subsequent work; this entry cannot claim they ran.
