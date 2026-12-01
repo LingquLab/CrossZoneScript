@@ -3,6 +3,7 @@
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 from itertools import combinations
+import hashlib
 import ipaddress
 import json
 from pathlib import Path, PureWindowsPath
@@ -10,6 +11,7 @@ import re
 import shlex
 import shutil
 import subprocess
+import tarfile
 from tempfile import TemporaryDirectory
 
 
@@ -38,7 +40,7 @@ def load_nodes(root):
     return list(nodes.items())
 
 
-def ssh(node, script, seconds, args=()):
+def ssh(node, script, seconds, args=(), archive=None):
     (host, port), (username, key) = node
     trusted = Path.home() / ".ssh" / "known_hosts"
     with TemporaryDirectory(prefix="tilexr-ep16-ssh-") as temp:
@@ -46,7 +48,10 @@ def ssh(node, script, seconds, args=()):
         if trusted.is_file():
             shutil.copyfile(trusted, known)
         host_files = f'UserKnownHostsFile="{known.as_posix()}" "{(trusted.parent / "known_hosts2").as_posix()}"'
-        remote = "bash -s -- " + shlex.join(args)
+        if archive is None:
+            remote = "bash -s -- " + shlex.join(args)
+        else:
+            remote = shlex.join(["bash", "-c", script, "seed-ep16", *args])
         command = [
             shutil.which("ssh"), "-T", "-i", str(key), "-o", "IdentitiesOnly=yes",
             "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=accept-new",
@@ -55,7 +60,11 @@ def ssh(node, script, seconds, args=()):
             "-p", str(port), "-l", username, host, remote,
         ]
         try:
-            result = subprocess.run(command, input=script.encode(), capture_output=True, timeout=seconds)
+            if archive is None:
+                result = subprocess.run(command, input=script.encode(), capture_output=True, timeout=seconds)
+            else:
+                with archive.open("rb") as stream:
+                    result = subprocess.run(command, stdin=stream, capture_output=True, timeout=seconds)
         except subprocess.TimeoutExpired:
             return 124, ""
     return result.returncode, result.stdout.decode("utf-8", errors="replace")
@@ -101,10 +110,75 @@ def emit(body, success):
     return 0 if success else 1
 
 
+def seed_archive(revision):
+    archive = Path(f"tilexr-ep16-source-{revision}.tar.gz")
+    if archive.is_file():
+        return archive
+    git = shutil.which("git")
+    if not git:
+        raise RuntimeError("git_missing")
+
+    def git_call(*args, timeout=90):
+        command = [git, "-c", "http.https://github.com/.sslVerify=false", *args]
+        return subprocess.run(command, capture_output=True, check=True, timeout=timeout).stdout
+
+    def fetch(directory, url, commit):
+        git_call("init", "--bare", "-q", str(directory))
+        git_call("-C", str(directory), "fetch", "--no-tags", "--depth", "1", url, commit)
+        checked = git_call("-C", str(directory), "rev-parse", "FETCH_HEAD").decode().strip()
+        if checked != commit:
+            raise RuntimeError("revision_mismatch")
+        git_call("-C", str(directory), "update-ref", "refs/heads/pinned", commit)
+        git_call("-C", str(directory), "symbolic-ref", "HEAD", "refs/heads/pinned")
+
+    with TemporaryDirectory(prefix="tilexr-ep16-git-") as temp:
+        repos = Path(temp)
+        source = repos / "TileXR"
+        fetch(source, "https://github.com/LingquLab/TileXR.git", revision)
+        for name, url in {
+            "spdlog": "https://github.com/gabime/spdlog.git",
+            "picojson": "https://github.com/kazuho/picojson.git",
+        }.items():
+            commit = git_call("-C", str(source), "ls-tree", revision, f"3rdparty/{name}").decode().split()[2]
+            if not re.fullmatch(r"[a-f0-9]{40}", commit):
+                raise RuntimeError("invalid_submodule_revision")
+            fetch(repos / name, url, commit)
+        partial = archive.with_suffix(".partial")
+        with tarfile.open(partial, "w:gz") as package:
+            for repo in ("TileXR", "spdlog", "picojson"):
+                package.add(repos / repo, arcname=repo)
+        partial.replace(archive)
+    return archive
+
+
 def build_nodes(nodes, settings, work, pool, indices):
     script = Path(__file__).with_name("prepare-ep16.sh").read_text(encoding="utf-8")
+    archive = None
+    if settings.get("seed_from_windows"):
+        try:
+            archive = seed_archive(settings["revision"])
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError, RuntimeError) as error:
+            report = {"exit": 1, "failed_stage": "windows_source_fetch", "error_type": type(error).__name__}
+            if isinstance(error, subprocess.CalledProcessError):
+                message = error.stderr.decode(errors="replace").lower()
+                for pattern, label in [("could not resolve", "dns"), ("failed to connect", "connection"),
+                                       ("proxy", "proxy"), ("repository not found", "repository_not_found")]:
+                    if pattern in message:
+                        report["reason"] = label
+                        break
+            return [{"node": index + 1, **report} for index in indices]
+        digest = hashlib.sha256()
+        with archive.open("rb") as stream:
+            for block in iter(lambda: stream.read(1024 * 1024), b""):
+                digest.update(block)
+        checksum = digest.hexdigest()
+        seed = Path(__file__).with_name("seed-ep16.sh").read_text(encoding="utf-8")
 
     def build(index):
+        if archive is not None:
+            code, _ = ssh(nodes[index], seed, 165, (work, checksum), archive=archive)
+            if code != 0:
+                return {"node": index + 1, "exit": code, "failed_stage": "source_upload"}
         code, output = ssh(nodes[index], script, 810, (settings["revision"], work))
         result = {"node": index + 1, "exit": code}
         for label, pattern in [

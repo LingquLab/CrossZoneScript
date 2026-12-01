@@ -22,6 +22,11 @@ finish() {
 }
 trap finish EXIT
 
+seed="$run_dir/source-seed"
+if [[ -d "$seed/TileXR" ]] && ! git -C "$run_dir/src" cat-file -e "$revision^{commit}" 2>/dev/null; then
+    if [[ -d "$run_dir/src" ]]; then mv "$run_dir/src" "$run_dir/src-direct-fetch"; fi
+    git clone -q --local "$seed/TileXR" "$run_dir/src"
+fi
 if [[ ! -d "$run_dir/src/.git" ]]; then
     git init -q "$run_dir/src"
     git -C "$run_dir/src" remote add origin https://github.com/LingquLab/TileXR.git
@@ -33,7 +38,13 @@ fi
 git checkout --detach -q "$revision"
 test "$(git rev-parse HEAD)" = "$revision"
 stage=submodules
-timeout 100 git -c http.https://github.com/.sslVerify=false submodule update --init --depth 1 -- 3rdparty/spdlog 3rdparty/picojson
+if [[ -d "$seed/spdlog" && -d "$seed/picojson" ]]; then
+    for module in spdlog picojson; do
+        git config "submodule.3rdparty/$module.url" "$seed/$module"
+    done
+fi
+timeout 100 git -c protocol.file.allow=always -c http.https://github.com/.sslVerify=false \
+    submodule update --init --depth 1 -- 3rdparty/spdlog 3rdparty/picojson
 
 stage=cann
 for env_file in "${ASCEND_HOME_PATH:-/nonexistent}/set_env.sh" /usr/local/Ascend/ascend-toolkit/set_env.sh /usr/local/Ascend/ascend-toolkit/latest/set_env.sh /usr/local/Ascend/cann/set_env.sh; do
