@@ -34,7 +34,7 @@ try:
     assert digest_file(plugin) == 'ce7dc778fe84687eeb0886362cf26427e6e935b6501677d88caee750e63c2cd6'
     assert digest_file(triton) == '97dc8bfeefae48583c09b13e0d7ee67fd398b1e956ccce0680c566fcf652bbf5'
     with zipfile.ZipFile(vllm) as package:
-        assert 'vllm/model_executor/models/glm_moe_dsa.py' in package.namelist()
+        assert b'GlmMoeDsaForCausalLM' in package.read('vllm/model_executor/models/registry.py')
     environment = {k:v for k,v in os.environ.items() if not k.startswith('PIP_')}
     proxy = 'http://proxyuk.huawei.com:8080'
     environment.update({'HTTP_PROXY':proxy,'HTTPS_PROXY':proxy,'http_proxy':proxy,'https_proxy':proxy,'NO_PROXY':'','no_proxy':'','PIP_CONFIG_FILE':os.devnull,'PIP_CACHE_DIR':str(ROOT/'pip-cache'),'PIP_DISABLE_PIP_VERSION_CHECK':'1','TORCH_DEVICE_BACKEND_AUTOLOAD':'0'})
