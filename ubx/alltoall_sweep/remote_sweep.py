@@ -42,12 +42,24 @@ def port_pair():
     raise RuntimeError('no free control/bootstrap ports')
 
 
+def emit(world, repeat, summary, reused):
+    cases=[{'tokens':c['tokens_per_peer'],'latency_us':c['slowest_rank_receive_us'],
+            'rank_median_us':c['rank_median_receive_us'],'slot_GBps':c['aggregate_slot_GBps'],
+            'payload_GBps':c['aggregate_payload_GBps']} for c in summary['cases']]
+    print(json.dumps({'world':world,'repeat':repeat,'verified_rank_rounds':world*240,
+                      'reused_completed':reused,'cases':cases}),flush=True)
+
+
 for world in range(8,17):
     for repeat in range(1,4):
+        output=root/'results'/('world'+str(world))/('run'+str(repeat))
+        if (output/'summary.json').is_file():
+            summary=benchmark.summarize(output,10,50,1000000000,world)
+            emit(world,repeat,summary,True)
+            continue
         with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
             devices=list(pool.map(probe,range(16)))
         assert all(d['idle'] for d in devices),'NPU occupancy before sweep cohort: '+json.dumps(devices)
-        output=root/'results'/('world'+str(world))/('run'+str(repeat))
         output.mkdir(parents=True,exist_ok=False)
         port=port_pair()
         provenance={'revision':revision,'hashes':hashes,'world':world,'aiv_per_rank':1,'tick_hz':1000000000,
@@ -78,7 +90,4 @@ for world in range(8,17):
                 server.shutdown();thread.join()
         summary=benchmark.summarize(output,10,50,1000000000,world)
         (output/'summary.json').write_text(json.dumps(summary,indent=2))
-        cases=[{'tokens':c['tokens_per_peer'],'latency_us':c['slowest_rank_receive_us'],
-                'rank_median_us':c['rank_median_receive_us'],'slot_GBps':c['aggregate_slot_GBps'],
-                'payload_GBps':c['aggregate_payload_GBps']} for c in summary['cases']]
-        print(json.dumps({'world':world,'repeat':repeat,'verified_rank_rounds':world*240,'cases':cases}),flush=True)
+        emit(world,repeat,summary,False)
