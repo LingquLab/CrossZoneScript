@@ -1,6 +1,8 @@
 {
+  "read_started_guard_remote.py": "f81c7de0747a04852159b471ee350f854a79da256085d55c2847bc6437f01dbc",
   "build.py": "de6a2a94d96674835a674d0b9bebfbfc5b72c45c5b6d3af4638fcb89acece07d",
   "README.md": "db9b3c9c279042461a32f99206780bcea5dc86bead303db69e3e44bf7ef7d5f0",
+  "read2609.py": "06613d742a1e28f63602e13ff346e793ed2a9b75c5f2e7836267e554fce4705a",
   "pins.json": "1e140fb3d9de3ef7711192b44c60871ada459e8f939cbf0156776cecf3bbef6f",
   "build_cpu_remote.py": "321b3e9d62c6fc9e8687285e919d566f842cf54b796b03722211a2a6bb7f22cd",
   "cpu_probe.py": "23ae244350a86359085de3dd240be2cfbc19e48f9fcd1455b03e6ec189ee662e",
