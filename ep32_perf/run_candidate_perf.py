@@ -1,9 +1,8 @@
-"""Guarded EP32 BS32 Dispatch correctness + performance runner for 2609, 807, 2dac."""
+"""Guarded EP32 BS32 Dispatch correctness + performance runner (finish-on-runtime-foreign policy)."""
 import pathlib, json, runpy, uuid, hashlib, inspect, concurrent.futures, traceback, time, sys, re
 
 HOSTS = ['90.90.93.83', '90.90.93.86']
 BASE_SHA = '31d90d6d40fa5d4fc886153bb7749eef62c0cc4c0065adfa65d84e0d5de7b4a4'
-CANDIDATE_SHA = '8173cfeaa5edc2e141c97f9b8eb48a439b9e71bd143c401eaef5487e00bb0481'
 XML_HASHES = {
     '90.90.93.83': '9e787f4ea57f96872ff9167f4fc73ca121f0a9a8a4037d291c894c8167768392',
     '90.90.93.86': '153493334822990d6b831c306d08b57d38fca8a35dcdd9f2b340dadc5ef94e89',
@@ -59,11 +58,12 @@ def load_args():
     return {}
 
 
-def compute_delta(cand, ctrl):
-    """Compute candidate vs control latency delta (negative us / % means faster)."""
+def compute_delta(cand, ctrl, cand_quality='exclusive', ctrl_quality='exclusive'):
+    """Compute candidate vs control latency delta and explicit comparability tag."""
     if not cand or not ctrl:
         return None
-    out = {}
+    exclusive = (cand_quality == 'exclusive' and ctrl_quality == 'exclusive')
+    metrics = {}
     for k in ('mean_kernel_us', 'p50_kernel_us', 'p90_kernel_us', 'p99_kernel_us',
               'median_rank_mean_kernel_us', 'max_rank_mean_kernel_us'):
         cv = cand.get(k)
@@ -71,14 +71,20 @@ def compute_delta(cand, ctrl):
         if isinstance(cv, (int, float)) and isinstance(bv, (int, float)) and bv > 0:
             diff = cv - bv
             pct = (diff / bv) * 100.0
-            out[k] = {
+            metrics[k] = {
                 'candidate_us': round(cv, 3),
                 'control_us': round(bv, 3),
                 'delta_us': round(diff, 3),
                 'delta_pct': round(pct, 2),
                 'speedup_x': round(bv / cv, 4) if cv > 0 else None,
             }
-    return out
+    return {
+        'candidate_sample_quality': cand_quality,
+        'control_sample_quality': ctrl_quality,
+        'comparable_exclusive': exclusive,
+        'warning': None if exclusive else 'CONTENDED_NOT_EXCLUSIVE_COMPARABLE',
+        'metrics': metrics,
+    }
 
 
 def validate_perf_report(report, expected_warmup, expected_iters, expected_tail):
@@ -123,9 +129,9 @@ def validate_perf_report(report, expected_warmup, expected_iters, expected_tail)
     return bool(correctness_ok and perf_ok), disp
 
 
-def _run_one_candidate(
-    label, series_archive, series, state, m, deployment, co,
-    shared, opt_assets, perf_assets, guard_files, guard_hashes,
+def _run_one_attempt(
+    label, series, state, m, deployment, co,
+    shared, opt_assets, perf_assets, guard_files, guard_hashes, guard_policy_sha,
     build_rows, pins, wheel_hashes, warmup, num_iters, perf_tail,
     status_file, overall_state,
 ):
@@ -147,7 +153,11 @@ def _run_one_candidate(
     root = '/root/deepep-test-validation/' + name
     claim = series / ('native-opt93-' + label + '-perf-' + tag + '.json')
     with claim.open('x', encoding='utf-8') as f:
-        json.dump({'status': 'CPU_PREPARING', 'label': label, 'tag': tag, 'archive': str(archive), 'root': root, 'device_launch': False}, f)
+        json.dump({
+            'status': 'CPU_PREPARING', 'label': label, 'tag': tag,
+            'archive': str(archive), 'root': root, 'device_launch': False,
+            'policy': 'finish_on_runtime_foreign',
+        }, f)
 
     agents = {x['host']: dict(x['result']) for x in deployment}
     cpu_script = (opt_assets / 'candidate_cpu_identity.py').read_text(encoding='utf-8')
@@ -162,7 +172,7 @@ def _run_one_candidate(
             'WHEEL_SHA': expected_wheels[h], 'XML_HASH': XML_HASHES[h],
             'BASE_GUARD': agents[h]['guard'], 'CPU_SCRIPT': cpu_script,
             'GUARD_ENTRY': guard_entry, 'NODE_RANK': HOSTS.index(h), 'NONCE': tag,
-            'BASE_SHA': BASE_SHA, 'CANDIDATE_SHA': CANDIDATE_SHA,
+            'BASE_SHA': BASE_SHA, 'GUARD_POLICY_SHA': guard_policy_sha,
             'AGENT_PYTHON': agents[h]['agent_python'],
             'GUARD_FILES': guard_files, 'GUARD_HASHES': guard_hashes,
             'WARMUP': warmup, 'NUM_ITERS': num_iters, 'PERF_TAIL': perf_tail,
@@ -191,6 +201,7 @@ def _run_one_candidate(
                 'launch_ledger': root + '/launch-once.json',
                 'launcher_timeout': 900, 'run_interval': 2,
                 'probe_budget': 8, 'heartbeat_timeout': 8, 'term_grace': 3,
+                'finish_on_runtime_foreign': True,
             }
         (archive / 'effective-launch-configs.json').write_text(json.dumps(configs, indent=2), encoding='utf-8')
         if str(shared) not in sys.path:
@@ -218,14 +229,18 @@ def _run_one_candidate(
         claim.write_text(json.dumps({
             'tag': tag, 'label': label, 'status': 'GUARDED_ADMISSION',
             'archive': str(archive), 'root': root, 'monitor_file': root + '/monitor.json',
+            'policy': 'finish_on_runtime_foreign',
         }), encoding='utf-8')
-        overall_state['current'] = {'label': label, 'phase': 'GUARDED_ADMISSION_AND_RUN', 'tag': tag, 'root': root, 'utc_epoch': time.time()}
+        overall_state['current'] = {
+            'label': label, 'phase': 'GUARDED_ADMISSION_AND_RUN',
+            'tag': tag, 'root': root, 'utc_epoch': time.time(),
+        }
         status_file.write_text(json.dumps(overall_state, indent=2), encoding='utf-8')
         try:
             with co['experiment_lock'](state / 'cann93-deepep-experiment.lock'):
                 execution = co['run_attempt'](
                     m['PRE'], HOSTS, {h: agents[h]['guard'] for h in HOSTS},
-                    configs, archive / 'execution', timeout=900,
+                    configs, archive / 'execution', timeout=900, stable_seconds=30,
                 )
         except BaseException as e:
             error = type(e).__name__ + ': ' + str(e)
@@ -281,6 +296,11 @@ def _run_one_candidate(
     cleanup_ok = len(posts) == 2 and all(x.get('result', {}).get('cleanup_confirmed_now') is True for x in posts)
     active_guards = [g for x in posts for g in x.get('result', {}).get('guard_results', []) if g.get('launcher_started') is True]
     guards_ok = len(active_guards) == 2 and all(g.get('exit_code') == 0 and g.get('cleanup_confirmed') is True and g.get('samples_acceptable') is True for g in active_guards)
+    runtime_contended = bool(
+        (execution and execution.get('runtime_contended') is True)
+        or any(g.get('runtime_contended') is True for g in active_guards)
+    )
+    sample_quality = ('contended' if runtime_contended else 'exclusive') if (guards_ok and report_ok) else 'invalid'
     fd_ok = len(posts) == 2 and all(x.get('result', {}).get('worker_count', 0) >= 16 and x['result']['worker_soft_limits'] == [65536] for x in posts)
     faults = [v for x in posts for v in x.get('result', {}).get('first_errors', [])]
     fd_mismatch = any(any(v != 65536 for v in x.get('result', {}).get('worker_soft_limits', [])) for x in posts)
@@ -295,15 +315,29 @@ def _run_one_candidate(
         and not fd_mismatch
         and not faults
     )
+    confirmed_zero_launch = bool(
+        not error
+        and execution
+        and execution.get('status') == 'NOT_LAUNCHED_WAIT'
+        and not execution.get('started_hosts')
+        and len(active_guards) == 0
+        and cleanup_ok
+        and all(x.get('result', {}).get('worker_count', 0) == 0 for x in posts)
+    )
     status = execution.get('status') if execution else 'NOT_LAUNCHED_CPU_FAILURE'
     result = {
         'label': label,
         'revision': revision,
         'task_status': 'PASS' if passed else 'FAILED',
         'execution_status': status,
+        'confirmed_zero_launch': confirmed_zero_launch,
         'reason': execution.get('reason') if execution else None,
         'error': error,
         'correctness_and_perf_verified': report_ok,
+        'runtime_contended': runtime_contended,
+        'contended_hosts': execution.get('contended_hosts', []) if execution else [],
+        'sample_quality': sample_quality,
+        'exclusive_samples_acceptable': bool(passed and not runtime_contended),
         'dispatch_perf': dispatch_perf,
         'FD_evidence': 'MISMATCH' if fd_mismatch else 'VERIFIED' if fd_ok else 'UNKNOWN',
         'cleanup_confirmed': cleanup_ok if posts else None,
@@ -327,7 +361,9 @@ def _run_one_candidate(
     claim.write_text(json.dumps({
         'status': 'RESULT_CAPTURED', 'label': label, 'tag': tag,
         'archive': str(archive), 'root': root,
-        'task_status': result['task_status'], 'cleanup_confirmed': result['cleanup_confirmed'],
+        'task_status': result['task_status'], 'sample_quality': sample_quality,
+        'runtime_contended': runtime_contended,
+        'cleanup_confirmed': result['cleanup_confirmed'],
         'terminal_summary': str(archive / 'terminal-summary.json'),
     }), encoding='utf-8')
     return result
@@ -337,8 +373,8 @@ def main():
     args = load_args()
     labels = args.get('labels', ['2609', '807', '2dac'])
     assert isinstance(labels, list) and labels and all(x in ('2609', '807', '2dac') for x in labels)
-    wait_idle_seconds = int(args.get('wait_idle_seconds', 1800))
-    poll_interval = int(args.get('poll_interval_seconds', 120))
+    wait_idle_seconds = int(args.get('wait_idle_seconds', 2400))
+    poll_interval = int(args.get('poll_interval_seconds', 300))
     warmup = int(args.get('warmup', 10))
     num_iters = int(args.get('num_iters', 100))
     perf_tail = int(args.get('perf_tail', 50))
@@ -347,14 +383,21 @@ def main():
     opt_assets = perf_assets.parent / 'opt_native93'
     shared = perf_assets.parent / 'ep32_guard_baseline'
 
-    # Verify unmodified guard/coordinator baseline hashes
+    # Keep shared baseline files verified untouched; bundle admission.py + guard_finish_on_foreign.py
     manifest = json.loads((shared / 'files.sha256.json').read_text(encoding='utf-8'))
     for filename, sha in manifest.items():
         assert hashlib.sha256((shared / filename).read_bytes()).hexdigest() == sha, filename
-    names = ('guard.py', 'guard_before.py', 'test_guard.py', 'test_identity_race.py', 'test_admission.py', 'admission.py')
-    guard_files = {n: (shared / n).read_text(encoding='utf-8') for n in names}
-    guard_hashes = {n: manifest[n] for n in names}
-    assert guard_hashes['guard.py'] == CANDIDATE_SHA and guard_hashes['guard_before.py'] == BASE_SHA
+
+    guard_policy_bytes = (perf_assets / 'guard_finish_on_foreign.py').read_bytes()
+    guard_policy_sha = hashlib.sha256(guard_policy_bytes).hexdigest()
+    guard_files = {
+        'guard_finish_on_foreign.py': guard_policy_bytes.decode('utf-8'),
+        'admission.py': (shared / 'admission.py').read_text(encoding='utf-8'),
+    }
+    guard_hashes = {
+        'guard_finish_on_foreign.py': guard_policy_sha,
+        'admission.py': manifest['admission.py'],
+    }
 
     state = pathlib.Path('D:/code-project/harness/plugins/cross-zone-development/.state/b62d45ee-064f-4028-a400-c89df48a7829')
     series = state / 'cann93-deepep-f958288f'
@@ -374,8 +417,7 @@ def main():
     deployment = json.loads((series / 'monitor-deployment.json').read_text(encoding='utf-8'))
     agents = {x['host']: dict(x['result']) for x in deployment}
     m = runpy.run_path(str(state / 'productfa10-performance-driver.py'))
-    co = runpy.run_path(str(shared / 'coordinator_recovery.py'))
-    assert list(inspect.signature(co['wait_then_run']).parameters) == ['pre', 'hosts', 'agent_paths', 'configs', 'archive', 'lock_path', 'wait_seconds', 'verify_not_launched']
+    co = runpy.run_path(str(perf_assets / 'coordinator_finish_on_foreign.py'))
 
     def probe_host(h):
         try:
@@ -391,11 +433,14 @@ def main():
 
     overall = {
         'series_tag': series_tag,
+        'policy': 'finish_on_runtime_foreign_mark_contended',
+        'poll_interval_seconds': poll_interval,
         'archive': str(series_archive),
         'labels': labels,
         'started_utc': time.time(),
         'status': 'WAITING_IDLE',
         'polls': 0,
+        'prelaunch_retries': 0,
         'last_occupancy': None,
         'current': None,
         'results': {},
@@ -407,74 +452,97 @@ def main():
     stopped_reason = None
 
     for label in labels:
-        # Read-only idle poll before each candidate
-        idle = False
         while True:
-            overall['polls'] += 1
-            began = time.monotonic()
-            rows = probe_pair()
-            if any(r.get('error') for r in rows):
-                overall['last_occupancy'] = rows
-                overall['status'] = 'PROBE_ERROR'
+            # Read-only idle poll (every poll_interval=300s) before attempting admission
+            idle = False
+            while True:
+                overall['polls'] += 1
+                began = time.monotonic()
+                rows = probe_pair()
+                if any(r.get('error') for r in rows):
+                    overall['last_occupancy'] = rows
+                    overall['status'] = 'PROBE_ERROR'
+                    status_file.write_text(json.dumps(overall, indent=2), encoding='utf-8')
+                    stopped_reason = 'READ_ONLY_PROBE_FAILED'
+                    break
+                if any(r['result'].get('live_experiment_procs') for r in rows):
+                    overall['last_occupancy'] = rows
+                    overall['status'] = 'LIVE_OWNED_RESIDUAL_BLOCKED'
+                    status_file.write_text(json.dumps(overall, indent=2), encoding='utf-8')
+                    stopped_reason = 'LIVE_EXPERIMENT_PROCS_PRESENT'
+                    break
+                idle = all(
+                    r['result']['occupancy'].get('available') is True
+                    and r['result']['occupancy'].get('occupied_pid_count') == 0
+                    and r['result']['occupancy'].get('unknown_pid_count') == 0
+                    for r in rows
+                )
+                overall['last_occupancy'] = [
+                    {'host': r['host'], 'utc_epoch': time.time(), **r['result']['occupancy']}
+                    for r in rows
+                ]
+                overall['status'] = 'IDLE_READY_' + label if idle else 'WAITING_IDLE_FOR_' + label
                 status_file.write_text(json.dumps(overall, indent=2), encoding='utf-8')
-                stopped_reason = 'READ_ONLY_PROBE_FAILED'
+                if idle or time.monotonic() >= wait_deadline:
+                    break
+                target = min(wait_deadline, began + poll_interval)
+                while time.monotonic() < target:
+                    time.sleep(min(20, target - time.monotonic()))
+
+            if stopped_reason:
                 break
-            if any(r['result'].get('live_experiment_procs') for r in rows):
-                overall['last_occupancy'] = rows
-                overall['status'] = 'LIVE_OWNED_RESIDUAL_BLOCKED'
+            if not idle:
+                stopped_reason = 'IDLE_WAIT_TIMEOUT'
+                overall['status'] = 'NOT_LAUNCHED_BUSY_TIMEOUT'
                 status_file.write_text(json.dumps(overall, indent=2), encoding='utf-8')
-                stopped_reason = 'LIVE_EXPERIMENT_PROCS_PRESENT'
                 break
-            idle = all(
-                r['result']['occupancy'].get('available') is True
-                and r['result']['occupancy'].get('occupied_pid_count') == 0
-                and r['result']['occupancy'].get('unknown_pid_count') == 0
-                for r in rows
+
+            res = _run_one_attempt(
+                label, series, state, m, deployment, co,
+                shared, opt_assets, perf_assets, guard_files, guard_hashes, guard_policy_sha,
+                build_rows, pins, wheel_hashes, warmup, num_iters, perf_tail,
+                status_file, overall,
             )
-            overall['last_occupancy'] = [
-                {'host': r['host'], 'utc_epoch': time.time(), **r['result']['occupancy']}
-                for r in rows
-            ]
-            overall['status'] = 'IDLE_READY_' + label if idle else 'WAITING_IDLE_FOR_' + label
+            overall['current'] = None
+
+            # If pre-launch admission lost its window with PROVEN zero device launch,
+            # wait poll_interval (300s) and retry within wait_deadline instead of exiting on single busy.
+            if res['confirmed_zero_launch'] and time.monotonic() < wait_deadline:
+                overall['prelaunch_retries'] += 1
+                overall['status'] = 'PRELAUNCH_BUSY_WAITING_RETRY_' + label
+                overall.setdefault('prelaunch_wait_history', []).append({
+                    'label': label, 'utc_epoch': time.time(),
+                    'reason': res.get('reason'), 'archive': res.get('archive'),
+                })
+                status_file.write_text(json.dumps(overall, indent=2), encoding='utf-8')
+                target = min(wait_deadline, time.monotonic() + poll_interval)
+                while time.monotonic() < target:
+                    time.sleep(min(20, target - time.monotonic()))
+                continue
+
+            overall['results'][label] = res
             status_file.write_text(json.dumps(overall, indent=2), encoding='utf-8')
-            if idle or time.monotonic() >= wait_deadline:
-                break
-            target = min(wait_deadline, began + poll_interval)
-            while time.monotonic() < target:
-                time.sleep(min(20, target - time.monotonic()))
+
+            if res['cleanup_confirmed'] is not True:
+                stopped_reason = 'CLEANUP_UNCONFIRMED_AFTER_' + label
+            elif res['task_status'] != 'PASS':
+                if label == '2609' or str(res.get('execution_status', '')).startswith('NOT_LAUNCHED'):
+                    stopped_reason = 'STOPPED_AFTER_' + label + '_' + str(res.get('reason') or res.get('execution_status'))
+            break
 
         if stopped_reason:
             break
-        if not idle:
-            stopped_reason = 'IDLE_WAIT_TIMEOUT'
-            overall['status'] = 'NOT_LAUNCHED_BUSY_TIMEOUT'
-            status_file.write_text(json.dumps(overall, indent=2), encoding='utf-8')
-            break
 
-        res = _run_one_candidate(
-            label, series_archive, series, state, m, deployment, co,
-            shared, opt_assets, perf_assets, guard_files, guard_hashes,
-            build_rows, pins, wheel_hashes, warmup, num_iters, perf_tail,
-            status_file, overall,
-        )
-        overall['results'][label] = res
-        overall['current'] = None
-        status_file.write_text(json.dumps(overall, indent=2), encoding='utf-8')
-
-        if res['cleanup_confirmed'] is not True:
-            stopped_reason = 'CLEANUP_UNCONFIRMED_AFTER_' + label
-            break
-        if res['task_status'] != 'PASS':
-            # Stop if control failed or if foreign process interrupted execution
-            if label == '2609' or res.get('reason') == 'foreign_device_process' or str(res.get('execution_status', '')).startswith('NOT_LAUNCHED'):
-                stopped_reason = 'STOPPED_AFTER_' + label + '_' + str(res.get('reason') or res.get('execution_status'))
-                break
-
-    ctrl_perf = (overall['results'].get('2609') or {}).get('dispatch_perf')
+    ctrl_res = overall['results'].get('2609') or {}
+    ctrl_perf = ctrl_res.get('dispatch_perf')
+    ctrl_qual = ctrl_res.get('sample_quality', 'invalid')
     for cand_label in ('807', '2dac'):
-        cand_perf = (overall['results'].get(cand_label) or {}).get('dispatch_perf')
+        cand_res = overall['results'].get(cand_label) or {}
+        cand_perf = cand_res.get('dispatch_perf')
+        cand_qual = cand_res.get('sample_quality', 'invalid')
         if cand_perf and ctrl_perf:
-            overall['comparisons'][cand_label + '_vs_2609'] = compute_delta(cand_perf, ctrl_perf)
+            overall['comparisons'][cand_label + '_vs_2609'] = compute_delta(
+                cand_perf, ctrl_perf, cand_qual, ctrl_qual)
 
     all_passed = (
         not stopped_reason

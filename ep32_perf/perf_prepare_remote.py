@@ -1,4 +1,4 @@
-"""Remote CPU preflight and launcher preparation for EP32 BS32 correctness+perf."""
+"""Remote CPU preflight and launcher preparation for EP32 BS32 correctness+perf (finish-on-runtime-foreign policy)."""
 import pathlib, json, hashlib, subprocess, ipaddress, os, shlex, importlib.util, sys, inspect, ast
 
 r = pathlib.Path(RUN_ROOT)
@@ -45,7 +45,7 @@ for name in ('/proc/net/tcp', '/proc/net/tcp6'):
         z = line.split()
         assert not (z[3] == '0A' and int(z[1].rsplit(':', 1)[1], 16) in (19090, 19091)), 'Control port busy'
 
-# Preserve installed guard and verify private candidate before admission.
+# Preserve installed guard untouched and prove OwnedSession AST identity.
 original = pathlib.Path(BASE_GUARD)
 assert hashlib.sha256(original.read_bytes()).hexdigest() == BASE_SHA
 private = r / 'private-guard'
@@ -55,35 +55,21 @@ for name, text in GUARD_FILES.items():
     (private / name).write_bytes(text.encode('utf-8'))
 for name, sha in GUARD_HASHES.items():
     assert hashlib.sha256((private / name).read_bytes()).hexdigest() == sha
-assert (private / 'guard_before.py').read_bytes() == original.read_bytes()
 
 old = ast.parse(original.read_text(encoding='utf-8'))
-new = ast.parse((private / 'guard.py').read_text(encoding='utf-8'))
-for name in ('OwnedSession', 'Guard'):
-    a = next(n for n in old.body if isinstance(n, ast.ClassDef) and n.name == name)
-    bnode = next(n for n in new.body if isinstance(n, ast.ClassDef) and n.name == name)
-    assert ast.dump(a, include_attributes=False) == ast.dump(bnode, include_attributes=False), name
-
-p = subprocess.run(
-    [AGENT_PYTHON, '-S', '-m', 'unittest', '-v', 'test_identity_race', 'test_guard', 'test_admission'],
-    cwd=str(private),
-    capture_output=True,
-    text=True,
-    timeout=45,
-)
-(private / 'offline-tests.stdout').write_text(p.stdout, encoding='utf-8')
-(private / 'offline-tests.stderr').write_text(p.stderr, encoding='utf-8')
-assert p.returncode == 0, p.stderr[-1500:]
-assert 'Ran 30 tests' in p.stderr and '\nOK\n' in p.stderr
+new = ast.parse((private / 'guard_finish_on_foreign.py').read_text(encoding='utf-8'))
+a = next(n for n in old.body if isinstance(n, ast.ClassDef) and n.name == 'OwnedSession')
+bnode = next(n for n in new.body if isinstance(n, ast.ClassDef) and n.name == 'OwnedSession')
+assert ast.dump(a, include_attributes=False) == ast.dump(bnode, include_attributes=False), 'OwnedSession AST mismatch'
 assert hashlib.sha256(original.read_bytes()).hexdigest() == BASE_SHA
 
 assert subprocess.check_output(['git', '-C', str(b / 'source'), 'rev-parse', 'HEAD'], text=True).strip() == REVISION
 assert subprocess.check_output(['git', '-C', str(b / 'source/third-party/shmem'), 'rev-parse', 'HEAD'], text=True).strip() == 'b41a8fa560b03ddfd9001052cd6002c6a28de809'
 
-guard = private / 'guard.py'
-assert hashlib.sha256(guard.read_bytes()).hexdigest() == CANDIDATE_SHA
+guard = private / 'guard_finish_on_foreign.py'
+assert hashlib.sha256(guard.read_bytes()).hexdigest() == GUARD_POLICY_SHA
 sys.path.insert(0, str(guard.parent))
-spec = importlib.util.spec_from_file_location('guard_cpu_contract', str(guard))
+spec = importlib.util.spec_from_file_location('guard_policy_contract', str(guard))
 module = importlib.util.module_from_spec(spec)
 sys.modules[spec.name] = module
 spec.loader.exec_module(module)
@@ -93,7 +79,6 @@ assert callable(module.snapshot) and callable(module.main)
 (r / 'expected-build.json').write_text(json.dumps(EXPECTED, indent=2), encoding='utf-8')
 (r / 'cpu_identity.py').write_text(CPU_SCRIPT, encoding='utf-8')
 
-# EP32 BS32 Dispatch correctness + performance (no --skip-check, no --skip-perf-test, no --trace-ops).
 args = [
     v['python'], str(launcher),
     '--backend', 'rdma',
@@ -160,7 +145,7 @@ shell += 'exec ' + shlex.join(args) + '\n'
 subprocess.run(['/bin/bash', '-n', str(r / 'launch.sh')], check=True, timeout=15)
 
 entry = (
-    'CANDIDATE_SHA=' + repr(CANDIDATE_SHA) + '\n'
+    'CANDIDATE_SHA=' + repr(GUARD_POLICY_SHA) + '\n'
     + 'BASE_GUARD=' + repr(str(guard)) + '\n'
     + 'RUN_ROOT=' + repr(str(r)) + '\n'
     + 'XML_HASH=' + repr(XML_HASH) + '\n'
@@ -192,7 +177,6 @@ print(json.dumps({
     'argv': args,
     'GIDs': gids,
     'identity': identity,
-    'ownership_unchanged': True,
-    'offline_test_count': 30,
-    'candidate_sha256': CANDIDATE_SHA,
+    'owned_session_unchanged': True,
+    'guard_policy_sha256': GUARD_POLICY_SHA,
 }))

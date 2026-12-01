@@ -8,7 +8,6 @@ first_errors = []
 addresses = []
 fallback = []
 
-# Scan log/jsonl files under run root excluding profiler trace trees under results/
 files = []
 for sub in (r, r / 'logs', r / 'guard-active-once', r / 'guard-evidence'):
     if not sub.is_dir():
@@ -40,12 +39,17 @@ for p in dict.fromkeys(files):
         if 'fallback success' in line.lower() and 'rootinfo' in line.lower() and len(fallback) < 2:
             fallback.append(line[:450])
 
+GUARD_FIELDS = (
+    'status', 'exit_code', 'cleanup_confirmed', 'samples_acceptable',
+    'exclusive_samples_acceptable', 'runtime_contended', 'contention_sample_count',
+    'sample_quality', 'reason', 'launcher_started',
+)
 for sub in (r / 'guard-active-once', r / 'guard-evidence'):
     if sub.is_dir():
         for p in sub.rglob('guard-result.json'):
             try:
                 v = json.loads(p.read_text(encoding='utf-8'))
-                guards.append({k: v.get(k) for k in ('status', 'exit_code', 'cleanup_confirmed', 'samples_acceptable', 'reason', 'launcher_started')})
+                guards.append({k: v.get(k) for k in GUARD_FIELDS})
             except ValueError:
                 pass
 
@@ -132,7 +136,7 @@ out = {
     'live_before': before,
     'live_after': after,
     'unknown_live_not_signaled': list(after),
-    'ownership_signatures': {'signals': 'unchanged guard/coordinator only; reporter sends no signals'},
+    'ownership_signatures': {'signals': 'unchanged OwnedSession pidfd cleanup only; reporter sends no signals'},
 }
 (r / 'post-result-evidence.json').write_text(json.dumps(out, indent=2), encoding='utf-8')
 print(json.dumps(out))
