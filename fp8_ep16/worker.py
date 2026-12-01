@@ -10,6 +10,7 @@ from pathlib import Path
 import re
 import shlex
 import signal
+import shutil
 import socket
 import subprocess
 import tarfile
@@ -103,6 +104,43 @@ def filter_eids(value):
     return value
 
 
+def ensure_source(source, archive):
+    """Reuse an extracted candidate only after comparing it with its pinned archive."""
+    if not source.exists():
+        source.mkdir()
+        with tarfile.open(archive) as tf:
+            for member in tf.getmembers():
+                if not (source / member.name).resolve().is_relative_to(source.resolve()):
+                    raise RuntimeError('archive path escape')
+            tf.extractall(source)
+        return
+    with tarfile.open(archive) as tf:
+        expected = set()
+        for member in tf.getmembers():
+            path = source / member.name
+            if member.isdir():
+                continue
+            expected.add(member.name.replace('\\', '/'))
+            if member.issym():
+                if not path.is_symlink() or os.readlink(path) != member.linkname:
+                    raise RuntimeError('extracted source symlink differs from pinned archive')
+            elif member.isfile():
+                if not path.is_file() or path.is_symlink() or path.stat().st_size != member.size:
+                    raise RuntimeError('extracted source differs from pinned archive')
+                h = hashlib.sha256()
+                with tf.extractfile(member) as stream:
+                    for block in iter(lambda: stream.read(1024 * 1024), b''):
+                        h.update(block)
+                if digest(path) != h.hexdigest():
+                    raise RuntimeError('extracted source checksum differs from pinned archive')
+            else:
+                raise RuntimeError('unsupported archive member')
+        actual = {path.relative_to(source).as_posix() for path in source.rglob('*')
+                  if path.is_file() or path.is_symlink()}
+        if actual != expected:
+            raise RuntimeError('extracted source has missing or additional files')
+
+
 def prepare(base, cfg):
     base.mkdir(parents=True, exist_ok=True)
     env = environment(base)
@@ -126,13 +164,7 @@ def prepare(base, cfg):
         archive = base / (variant + '.tar.gz')
         if digest(archive) != cfg['archives'][variant]['sha256']:
             raise RuntimeError('source archive checksum mismatch')
-        source.mkdir(exist_ok=False)
-        with tarfile.open(archive) as tf:
-            for member in tf.getmembers():
-                target = (source / member.name).resolve()
-                if not target.is_relative_to(source.resolve()):
-                    raise RuntimeError('archive path escape')
-            tf.extractall(source)
+        ensure_source(source, archive)
         build, install = base / ('build-' + variant), base / ('install-' + variant)
         commands = [
             ['cmake', '-S', str(source), '-B', str(build), '-DCMAKE_BUILD_TYPE=Release',
@@ -143,7 +175,7 @@ def prepare(base, cfg):
              '-DBUILD_TESTING=ON'],
             ['cmake', '--build', str(build), '--target', 'tilexr_combine_ht_test',
              'tilexr_combine_ht_prefill_contract', 'tilexr_ht_return_flow_contract',
-             'tilexr_ht_prefill_contract', '-j', '8'],
+             'tilexr_ht_prefill_contract', 'test_tilexr_data_as_flag_header_compile', '-j', '8'],
             # The single branch's derived aggregate fixture requires C++17.
             # Compile this Host-only contract separately, without changing candidate sources.
             ['c++', '-std=c++17', '-O2', '-I' + str(source / 'include'),
@@ -159,7 +191,10 @@ def prepare(base, cfg):
              'tilexr_(combine_ht_contract|combine_ht_prefill_contract|ht_return_flow_contract|ht_prefill_contract)$'],
             ['cmake', '--install', str(build)],
         ]
-        with (base / ('build-' + variant + '.log')).open('wb') as log:
+        log_path = base / ('build-' + variant + '.log')
+        if log_path.exists():
+            shutil.copy2(log_path, log_path.with_name(log_path.name + '.' + time.strftime('%Y%m%d-%H%M%S')))
+        with log_path.open('wb') as log:
             for command in commands:
                 log.write((shlex.join(command) + '\n').encode()); log.flush()
                 subprocess.run(command, env=env, stdout=log, stderr=subprocess.STDOUT,
