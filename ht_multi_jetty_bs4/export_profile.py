@@ -39,7 +39,12 @@ print(json.dumps(result, separators=(',', ':')))
 '''))
 compile(script, '<bs4-profile-export>', 'exec')
 options = json.loads(Path(sys.argv[2]).read_text()) if sys.argv[1:2] == ['--args-file'] else {}
-if options.get('send_aivs'):
+if options.get('rank10_reclaim'):
+    script = '\n'.join((prefix, (root/'ht_tunable_workspace/runtime.py').read_text(),
+                        (here/'so_times.py').read_text(), (here/'rank10_reclaim.py').read_text(),
+                        f'print(json.dumps(inspect_reclaim(MOUNT / {case!r}, {revision!r}, {digest!r})))'))
+    compile(script, '<bs4-rank10-reclaim>', 'exec')
+elif options.get('send_aivs'):
     script = '\n'.join((prefix, (here/'so_times.py').read_text(),
                         f'print(json.dumps(inspect_sender_aivs(MOUNT / {case!r}, {revision!r}, {digest!r})))'))
     compile(script, '<bs4-send-aivs>', 'exec')
