@@ -1,0 +1,34 @@
+[
+  {
+    "package": "torch",
+    "version": "2.10.0",
+    "path": "packages/torch-2.10.0-cp311-cp311-manylinux_2_28_aarch64.whl",
+    "url": "https://files.pythonhosted.org/packages/78/89/f5554b13ebd71e05c0b002f95148033e730d3f7067f67423026cc9c69410/torch-2.10.0-cp311-cp311-manylinux_2_28_aarch64.whl",
+    "bytes": 145992610,
+    "sha256": "3282d9febd1e4e476630a099692b44fdc214ee9bf8ee5377732d9d9dfe5712e4"
+  },
+  {
+    "package": "torch-npu",
+    "version": "2.10.0.post7",
+    "path": "packages/torch_npu-2.10.0.post7-cp311-cp311-manylinux_2_28_aarch64.whl",
+    "url": "https://files.pythonhosted.org/packages/b5/39/7bca1a524f1dadb607eb79edcbc73b97e69b73db5f84258e388d10abc788/torch_npu-2.10.0.post7-cp311-cp311-manylinux_2_28_aarch64.whl",
+    "bytes": 39607796,
+    "sha256": "2e007ed9d0893ff823bf29559c12c45892b06024ff93a894516a72d5fec29e6d"
+  },
+  {
+    "package": "torchvision",
+    "version": "0.25.0",
+    "path": "packages/torchvision-0.25.0-cp311-cp311-manylinux_2_28_aarch64.whl",
+    "url": "https://files.pythonhosted.org/packages/ae/e9/f143cd71232430de1f547ceab840f68c55e127d72558b1061a71d0b193cd/torchvision-0.25.0-cp311-cp311-manylinux_2_28_aarch64.whl",
+    "bytes": 2344808,
+    "sha256": "f49964f96644dbac2506dffe1a0a7ec0f2bf8cf7a588c3319fed26e6329ffdf3"
+  },
+  {
+    "package": "torchaudio",
+    "version": "2.10.0",
+    "path": "packages/torchaudio-2.10.0-cp311-cp311-manylinux_2_28_aarch64.whl",
+    "url": "https://files.pythonhosted.org/packages/6f/b7/c66dc34a27441d78997e20d0ffe2f5ad73db9f7b1267511be255bb94ac9b/torchaudio-2.10.0-cp311-cp311-manylinux_2_28_aarch64.whl",
+    "bytes": 391843,
+    "sha256": "87c841a21e82703ebd4a29170c4e60c25a2b47312dc212930087ad58965ac0c8"
+  }
+]
