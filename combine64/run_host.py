@@ -90,6 +90,8 @@ def summary(root, case):
             'blocks', 'port_jetties', 'routes_sha256', 'source_object_sha256', 'kernel_sha256',
             'model_config', 'checked_ranks', 'checked_bytes', 'guards',
             'sst_threads',
+            'stop_at_us', 'diagnostic_only', 'ready_markers', 'joint_status',
+            'gather_done', 'outstanding_sq', 'outstanding_sq_examples', 'probe_missing_ranks',
             'platform_simulated_us', 'sst_wall_seconds', 'runner_wall_seconds',
             'returncode', 'error') if key in result}
     progress = root / 'progress.json'
@@ -263,7 +265,7 @@ def main(request):
             report['runner_log_bytes'] = log.stat().st_size
         print(json.dumps(report, separators=(',', ':')))
         return 0
-    assert request['action'] == 'run'
+    assert request['action'] in ('run', 'snapshot')
     seconds = request['timeout']
     assert isinstance(seconds, int) and 120 <= seconds <= 10800
     threads = request['sst_threads']
@@ -281,6 +283,10 @@ def main(request):
     config = {'action': 'joint-final', 'tokens': bs, 'attempt': attempt, 'timeout': seconds,
               'revision': REVISION, 'platform_sha256': platform, 'sst_threads': threads,
               'intra_cores': 8, 'peer_slots': 1}
+    if request['action'] == 'snapshot':
+        assert bs == 128 and attempt > 1 and 1800 <= request['stop_at_us'] <= 2100
+        config['snapshot_from'] = 't128-joint-final-a1'
+        config['diagnostic_stop_us'] = request['stop_at_us']
     entry = '/work/' + str(tools.relative_to(root) / 'sim_case.py')
     overhead = 1500 if bs == 128 else 600
     with (log_dir / f'{case}.log').open('xb') as log:
@@ -289,4 +295,5 @@ def main(request):
         proc = subprocess.run(command, stdout=log, stderr=subprocess.STDOUT, timeout=seconds + overhead + 40)
     report = summary(root, case)
     print(json.dumps(report, separators=(',', ':')))
-    return proc.returncode or (0 if report['status'] == 'sst_and_checker_passed' else 1)
+    expected = 'diagnostic_snapshot' if request['action'] == 'snapshot' else 'sst_and_checker_passed'
+    return proc.returncode or (0 if report['status'] == expected else 1)

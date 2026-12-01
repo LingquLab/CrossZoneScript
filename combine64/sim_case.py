@@ -348,7 +348,9 @@ def observe_joint(case, environment, intra_cores, joint_probe=False, inter_probe
         base = row['sys_va_base_addr']
         data = {}
         names = (*flags, 'sq_head', 'sq_tail', 'status')
-        for name in (*names, 'gather_done') if joint_probe else names:
+        if 'gather_done' in row['exports']:
+            names += ('gather_done',)
+        for name in names:
             segment = row['exports'][name]
             paths = [case / 'bin' / f'david_{rank}_die{die}_{name}.bin' for die in (1, 2)]
             try:
@@ -372,7 +374,8 @@ def observe_joint(case, environment, intra_cores, joint_probe=False, inter_probe
                                             peer=(stamp >> 8) & 255, qp=stamp & 255))
             for role, offset, count, stride in (
                 ('intra', 0, intra_cores, 4), ('return', STRIPE, 8, 32),
-                ('inter', 2 * STRIPE, 16, 32), ('gateway', (intra_cores + 16) * 4, REDUCERS, 4),
+                ('inter', 2 * STRIPE, fixture.INTER_CORES, 32),
+                ('gateway', (intra_cores + fixture.INTER_CORES) * 4, REDUCERS, 4),
                 ('final', 3 * STRIPE, FINAL_CORES, 32),
             ):
                 status[role].update(struct.unpack_from('<I', data['status'], offset + lane * stride)[0]
@@ -410,6 +413,8 @@ def observe_joint(case, environment, intra_cores, joint_probe=False, inter_probe
                     samples.append(dict(rank=rank, peer=peer, slot=slot, head=head, tail=tail))
     result = dict(joint_status=status, ready_markers=flags, outstanding_sq=pending,
                   outstanding_sq_examples=samples, probe_missing_ranks=missing)
+    if gathered_flags:
+        result['gather_done'] = gathered_flags
     if joint_probe:
         result['joint_trace'] = dict(phases=phases, lanes=lanes, gather_done=gathered_flags)
     if inter_probe:
@@ -519,6 +524,8 @@ def main(config):
         kernel_build = read_json(ROOT / 'inter-probe-build/build-summary.json')
     case = ROOT / 'cases' / f't{tokens}-{action}-a{attempt}'
     assert not case.exists(), 'case_already_exists'
+    if 'snapshot_from' in config:
+        return snapshot_case(case, config)
     record = {'candidate_commit': revision, 'stage': action, 'tokens': tokens, 'attempt': attempt,
               'world': WORLD, 'hidden': HIDDEN, 'topk': TOPK, 'experts': 256, 'dtype': 'fp32', 'sim_send': True,
               'profiling_enabled': use_profile, 'blocks': blocks, 'intra_cores': intra_cores, 'peer_slots': peer_slots,
@@ -599,6 +606,50 @@ def main(config):
         write_json(case / 'run.json', record)
     write_json(ROOT / 'progress.json', {'stage': record['status'], 'case': case.name, 'updated_unix': time.time()})
     return 0 if record['status'] in ('sst_and_checker_passed', 'diagnostic_snapshot') else 1
+
+
+def snapshot_case(case, config):
+    source = case.parent / config['snapshot_from']
+    baseline = read_json(source / 'phase-result.json')
+    assert baseline['status'] in ('timed_out', 'interrupted')
+    assert baseline['candidate_commit'] == config['revision'] and baseline['tokens'] == config['tokens']
+    assert digest(source / 'kernel/inter_server_send.o') == baseline['kernel_sha256']
+    case.mkdir()
+    for name in ('input_bin', 'fixture-data'):
+        (case / name).symlink_to(source / name, target_is_directory=True)
+    names = {'status', 'gateway_ready', 'completed', 'local_ready'}
+    layout = read_json(source / 'export-layout.json')
+    workload = read_json(source / 'workload.yml')
+    for row in layout['ranks']:
+        row['exports'] = {name: row['exports'][name] for name in sorted(names)}
+        row['guards'] = []
+        workload['workload_config'][f"chip{row['rank']}"]['output_param'] = row['exports']
+    write_json(case / 'export-layout.json', layout)
+    write_json(case / 'workload.yml', workload)
+    bind_return_probe(case, cq_probe=True, joint_probe=True)
+    record = {name: baseline[name] for name in ('candidate_commit', 'stage', 'tokens', 'world', 'hidden',
+              'topk', 'experts', 'blocks', 'port_jetties', 'routes_sha256', 'kernel_sha256',
+              'source_object_sha256', 'model_config')}
+    record.update(attempt=config['attempt'], diagnostic_only=True, stop_at_us=config['diagnostic_stop_us'],
+                  sst_threads=config['sst_threads'])
+    started = time.monotonic()
+    try:
+        environment = stage_platform(case, config['platform_sha256'])
+        write_json(ROOT / 'progress.json', {'stage': 'sst', 'case': case.name, 'updated_unix': time.time()})
+        run_sst(case, environment, config['timeout'], record, record['stop_at_us'], config['sst_threads'])
+        record.update(observe_joint(case, environment, config['intra_cores']))
+        record['status'] = 'diagnostic_snapshot'
+    except BaseException as error:
+        if record.get('status') not in ('timed_out', 'interrupted'):
+            record['status'] = 'failed'
+        record['error'] = (type(error).__name__ + ': ' + str(error))[:320]
+        traceback.print_exc()
+    record['runner_wall_seconds'] = round(time.monotonic() - started, 3)
+    write_json(case / 'phase-result.json', record)
+    if (case / 'run.json').is_file():
+        write_json(case / 'run.json', record)
+    write_json(ROOT / 'progress.json', {'stage': record['status'], 'case': case.name, 'updated_unix': time.time()})
+    return 0 if record['status'] == 'diagnostic_snapshot' else 1
 
 
 if __name__ == '__main__':

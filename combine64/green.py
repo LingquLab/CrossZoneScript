@@ -82,7 +82,7 @@ def dispatch(paramiko, args, action, candidate, logs):
         request = source_request(candidate, REVISIONS[candidate], logs)
         request['host'] = 'host-94-26'
         entry, seconds = 'bootstrap_host.py', 1450
-    elif action in ('run', 'status', 'stop-stalled'):
+    elif action in ('run', 'status', 'stop-stalled', 'snapshot'):
         request = {'action': action, 'bs': args['bs'], 'attempt': args['attempt'],
                    'revision': REVISIONS[candidate]}
         entry, seconds = 'run_host.py', 45
@@ -97,9 +97,11 @@ def dispatch(paramiko, args, action, candidate, logs):
             request['live_probe'] = args.get('live_probe', False)
             if request['live_probe']:
                 seconds += 40
-        if action == 'run':
+        if action in ('run', 'snapshot'):
             request['timeout'] = args['timeout']
             request['sst_threads'] = args.get('sst_threads', 8)
+            if action == 'snapshot':
+                request['stop_at_us'] = args['stop_at_us']
             seconds = args['timeout'] + (1590 if args['bs'] == 128 else 690)
             request['files'] = {name: (HERE / name).read_text(encoding='utf-8') for name in (
                 'fixture.py', 'prefill.cpp', 'sim_case.py', 'return_case.py', 'addressed_exports.py')}
