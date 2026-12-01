@@ -276,7 +276,7 @@ def main(request):
         return 0
     assert request['action'] in ('run', 'snapshot')
     seconds = request['timeout']
-    assert isinstance(seconds, int) and 120 <= seconds <= 10800
+    assert isinstance(seconds, int) and 120 <= seconds <= 14400
     threads = request['sst_threads']
     assert threads in (8, 16)
     cid = task_container(root, REVISION)
