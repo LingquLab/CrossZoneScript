@@ -20,20 +20,23 @@ import zlib
 from source_check import BASE, CONTROLLER_SHA
 
 TASK = 'glm52-prefill-download-weights'
+ITERATION = 2
 MANIFEST_SHA = '59a7f5081d976ade82d339b288acdd25047c37e8f5406c0266e13efdaf3ce4f3'
 MODEL = '/home/ma-user/work/GLM/models/GLM-5.2-w4a4c8-mxfp4'
 
 
 def main():
-    proof_path = BASE / 'glm52-prefill-prepare-download-1.json'
+    proof_path = BASE / 'glm52-prefill-prepare-download-2.json'
     if not proof_path.is_file():
         print(json.dumps({'task_id': TASK, 'status': 'BLOCKED', 'reason': 'prepare-download result not yet available', 'kernel_launch_requested': False}))
         return 3
     proof = json.loads(proof_path.read_text())
-    if proof.get('native', {}).get('status') != 'PREPARED' or proof.get('windows', {}).get('status') != 'PASS':
-        print(json.dumps({'task_id': TASK, 'status': 'BLOCKED', 'reason': 'shared environment or Windows transfer prerequisite not passed', 'kernel_launch_requested': False}))
+    assert proof['task_id'] == 'glm52-prefill-prepare-download' and proof['iteration'] == 2 and proof['kernel_launch_requested'] is False
+    if proof.get('windows', {}).get('status') != 'PASS':
+        print(json.dumps({'task_id': TASK, 'status': 'BLOCKED', 'reason': 'Windows transfer prerequisite not passed', 'kernel_launch_requested': False}))
         return 3
-    receipt = BASE / (TASK + '-1-receipt.json')
+    assert not (BASE / (TASK + '-1-receipt.json')).exists(), 'earlier weight download receipt appeared; inspect first'
+    receipt = BASE / (TASK + '-2-receipt.json')
     assert not receipt.exists(), 'inspect existing download task rather than replay'
     manifest = (BASE / 'glm52-route-modelscope_api.metadata').read_bytes()
     assert hashlib.sha256(manifest).hexdigest() == MANIFEST_SHA
@@ -51,17 +54,17 @@ def main():
                 if isinstance(target, ast.Name) and target.id in ('HOST', 'KEY'):
                     settings[target.id] = ast.literal_eval(node.value)
     ssh = ['ssh', '-T', '-o', 'BatchMode=yes', '-o', 'IdentitiesOnly=yes', '-o', 'StrictHostKeyChecking=no', '-o', 'ConnectTimeout=10', '-o', 'ServerAliveInterval=10', '-o', 'ServerAliveCountMax=3', '-i', settings['KEY'], '-p', '31815', settings['HOST']]
-    cache = BASE / 'glm52-weight-cache-1'
+    cache = BASE / 'glm52-weight-cache-2'
     cache.mkdir(exist_ok=True)
     largest = sorted((e['Size'] for e in entries), reverse=True)[:2]
     assert shutil.disk_usage(cache).free > sum(largest) + 8 * 2**30, 'insufficient bounded relay cache space'
     started = time.time()
     deadline = time.monotonic() + 7200
-    receipt.write_text(json.dumps({'task_id': TASK, 'pid': os.getpid(), 'started_unix': started, 'deadline_unix': started + 7200, 'manifest_sha256': MANIFEST_SHA, 'kernel_launch_requested': False}))
-    state = {'task_id': TASK, 'status': 'RUNNING', 'kernel_launch_requested': False, 'expected_files': len(entries), 'expected_bytes': sum(e['Size'] for e in entries), 'verified_files': 0, 'verified_bytes': 0, 'active': {}, 'failures': []}
+    receipt.write_text(json.dumps({'task_id': TASK, 'iteration': ITERATION, 'pid': os.getpid(), 'started_unix': started, 'deadline_unix': started + 7200, 'manifest_sha256': MANIFEST_SHA, 'kernel_launch_requested': False}))
+    state = {'task_id': TASK, 'iteration': ITERATION, 'status': 'RUNNING', 'kernel_launch_requested': False, 'expected_files': len(entries), 'expected_bytes': sum(e['Size'] for e in entries), 'verified_files': 0, 'verified_bytes': 0, 'active': {}, 'failures': []}
     lock = threading.Lock()
     stopped = threading.Event()
-    statefile = BASE / (TASK + '-1.json')
+    statefile = BASE / (TASK + '-2.json')
 
     def save():
         state['updated_unix'] = time.time()
