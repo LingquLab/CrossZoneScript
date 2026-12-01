@@ -81,6 +81,7 @@ assert callable(module.snapshot) and callable(module.main)
 (r / 'expected-build.json').write_text(json.dumps(EXPECTED, indent=2), encoding='utf-8')
 (r / 'cpu_identity.py').write_text(CPU_SCRIPT, encoding='utf-8')
 
+num_tokens = int(globals().get('NUM_TOKENS', 32))
 args = [
     v['python'], str(launcher),
     '--backend', 'rdma',
@@ -91,8 +92,8 @@ args = [
     '--master-addr', '90.90.93.83',
     '--master-port', '19090',
     '--shmem-ip-port', 'tcp://90.90.93.83:19091',
-    '--num-tokens', '32',
-    '--num-max-tokens-per-rank', '32',
+    '--num-tokens', str(num_tokens),
+    '--num-max-tokens-per-rank', str(num_tokens),
     '--hidden', '3584',
     '--num-topk', '8',
     '--num-experts', '384',
@@ -108,7 +109,7 @@ args = [
     '--perf-tail', str(PERF_TAIL),
     '--output', str(r / 'perf-result.json'),
     '--output-dir', str(r / 'results'),
-    '--run-name', 'perf-' + LABEL + '-' + NONCE,
+    '--run-name', 'perf-' + LABEL + '-b' + str(num_tokens) + '-' + NONCE,
 ]
 
 shell = (

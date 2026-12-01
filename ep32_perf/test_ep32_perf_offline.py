@@ -17,6 +17,8 @@ import guard_finish_on_foreign as gff
 import coordinator_finish_on_foreign as cff
 import build_o1o5_candidate as boc
 import run_o1_vs_o1o5_perf as rpaired
+import build_multi_candidates as bmc
+import run_o1_vs_candidates_perf as rmat
 
 
 def _make_pipe_stdin():
@@ -352,6 +354,83 @@ class Ep32PerfOfflineTests(unittest.TestCase):
             (cand_arch / 'full-build-results.json').write_text(json.dumps(cand_rows), encoding='utf-8')
             with self.assertRaises(AssertionError):
                 rpaired._load_target_specs(series, opt_assets, cfg)
+
+    def test_multi_candidate_build_and_multi_shape_matrix_validation(self):
+        r3, r4, rcq = '1' * 40, '2' * 40, '3' * 40
+        mb = bmc.validate_multi_build_args({
+            'candidates': [
+                {'label': 'o3', 'revision': r3},
+                {'label': 'o4', 'revision': r4},
+                {'label': 'cq_tail', 'revision': rcq},
+            ]
+        })
+        self.assertEqual([c['label'] for c in mb['candidates']], ['o3', 'o4', 'cq_tail'])
+        with self.assertRaises(AssertionError):
+            bmc.validate_multi_build_args({'candidates': [{'label': 'o3', 'revision': r3}, {'label': 'o3', 'revision': r4}]})
+
+        mcfg = rmat.validate_matrix_args({
+            'candidates': {
+                'o3': {'build_marker': 'm-o3.json', 'revision': r3},
+                'o4': {'build_marker': 'm-o4.json', 'revision': r4},
+                'cq_tail': {'build_marker': 'm-cq.json', 'revision': rcq},
+            },
+            'plan': [
+                {'label': '807', 'num_tokens': 32},
+                {'label': 'o3', 'num_tokens': 32},
+                {'label': 'o4', 'num_tokens': 32},
+                {'label': 'cq_tail', 'num_tokens': 32},
+                {'label': '807', 'num_tokens': 64},
+                {'label': 'o4', 'num_tokens': 64},
+                {'label': '807', 'num_tokens': 128},
+                {'label': 'o4', 'num_tokens': 128},
+            ],
+        })
+        self.assertEqual(len(mcfg['plan']), 8)
+        self.assertEqual(mcfg['poll_interval_seconds'], 300)
+
+        # Reject candidate shape without matching same-shape 807 control
+        with self.assertRaises(AssertionError):
+            rmat.validate_matrix_args({
+                'candidates': {'o4': {'build_marker': 'm-o4.json', 'revision': r4}},
+                'plan': [{'label': '807', 'num_tokens': 32}, {'label': 'o4', 'num_tokens': 64}],
+            })
+
+    def test_validate_perf_report_b64_and_same_shape_comparisons(self):
+        sha64 = 'a' * 64
+        rep64 = {
+            'status': 'completed', 'world_size': 32, 'case_count': 1, 'result_count': 1,
+            'all_results_explicitly_passed': True, 'skip_check': False, 'skip_perf_test': False,
+            'trace_ops': False, 'seed': 20261128,
+            'results': [{
+                'route': 'normal', 'correctness': 'passed',
+                'config': {'B': 64, 'M': 64, 'H': 3584, 'num_topk': 8, 'num_experts': 384, 'dtype': 'fp8', 'fp8_scale_dtype': 'int32'},
+                'route_sha256': sha64,
+                'perf_enabled': True, 'warmup': 10, 'num_iters': 100, 'perf_tail': 50,
+                'dispatch': {'measurement': 'kernel_duration_us', 'kernel_samples': 1600, 'mean_kernel_us': 55.0},
+            }],
+        }
+        ok, disp = rcp.validate_perf_report(rep64, 10, 100, 50, expected_num_tokens=64)
+        self.assertTrue(ok)
+        self.assertEqual(disp['mean_kernel_us'], 55.0)
+        # M!=B must fail
+        rep64['results'][0]['config']['M'] = 32
+        ok_bad, _ = rcp.validate_perf_report(rep64, 10, 100, 50, expected_num_tokens=64)
+        self.assertFalse(ok_bad)
+
+        latest = {
+            '807@B64': {'label': '807', 'num_tokens': 64, 'route_sha256': sha64, 'sample_quality': 'exclusive', 'dispatch_perf': {'mean_kernel_us': 60.0}},
+            'o4@B64': {'label': 'o4', 'num_tokens': 64, 'route_sha256': sha64, 'sample_quality': 'exclusive', 'dispatch_perf': {'mean_kernel_us': 54.0}},
+        }
+        comps = rmat.compute_same_shape_comparisons(latest)
+        self.assertTrue(comps['o4_vs_807@B64']['comparable_exclusive'])
+        self.assertTrue(comps['o4_vs_807@B64']['route_sha256_match'])
+        self.assertEqual(comps['o4_vs_807@B64']['metrics']['mean_kernel_us']['delta_pct'], -10.0)
+
+        # Mismatched route_sha256 must disable comparable_exclusive
+        latest['o4@B64']['route_sha256'] = 'b' * 64
+        comps_bad = rmat.compute_same_shape_comparisons(latest)
+        self.assertFalse(comps_bad['o4_vs_807@B64']['comparable_exclusive'])
+        self.assertEqual(comps_bad['o4_vs_807@B64']['warning'], 'ROUTE_SHA256_MISMATCH')
 
 
 if __name__ == '__main__':

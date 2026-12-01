@@ -87,8 +87,8 @@ def compute_delta(cand, ctrl, cand_quality='exclusive', ctrl_quality='exclusive'
     }
 
 
-def validate_perf_report(report, expected_warmup, expected_iters, expected_tail):
-    """Strictly verify correctness + performance contract for one rank-0 report."""
+def validate_perf_report(report, expected_warmup, expected_iters, expected_tail, expected_num_tokens=32):
+    """Strictly verify correctness + performance contract for one rank-0 report (M=B=expected_num_tokens)."""
     if not isinstance(report, dict):
         return False, None
     results = report.get('results') or []
@@ -107,11 +107,17 @@ def validate_perf_report(report, expected_warmup, expected_iters, expected_tail)
         return False, None
     row = results[0]
     cfg = row.get('config') or {}
+    required = dict(REQUIRED_CONFIG, B=expected_num_tokens, M=expected_num_tokens)
+    route_sha = row.get('route_sha256')
+    if expected_num_tokens == 32:
+        route_ok = route_sha == EXPECTED_ROUTE_SHA
+    else:
+        route_ok = isinstance(route_sha, str) and bool(re.fullmatch(r'[0-9a-f]{64}', route_sha))
     correctness_ok = (
         row.get('route') == 'normal'
         and row.get('correctness') == 'passed'
-        and all(cfg.get(k) == val for k, val in REQUIRED_CONFIG.items())
-        and row.get('route_sha256') == EXPECTED_ROUTE_SHA
+        and all(cfg.get(k) == val for k, val in required.items())
+        and route_ok
         and row.get('perf_enabled') is True
         and row.get('warmup') == expected_warmup
         and row.get('num_iters') == expected_iters
