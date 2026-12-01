@@ -85,6 +85,7 @@ def main():
         def one(host):
             values = {
                 'ROOT': root,
+                'SOURCE_BUNDLE': boc.load_args().get('source_bundles', {}).get(label),
                 'LABEL': label,
                 'REVISION': cfg['revision'],
                 'REPOSITORY': cfg['repository'],

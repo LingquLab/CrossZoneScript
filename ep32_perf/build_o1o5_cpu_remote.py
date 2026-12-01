@@ -191,16 +191,22 @@ try:
 
     # Fetch exact commit (or fall back to branch ref if commit fetch is disallowed, still pinned to rev)
     fetch_target = REF if REF else rev
-    run(label + '-source-fetch', [
-        'git', '-c', 'http.version=HTTP/1.1', '-c', 'http.sslVerify=false',
-        '--git-dir', cache_repo, 'fetch', '--no-tags', '--depth=16',
-        REPOSITORY, fetch_target,
-    ], 180)
+    if globals().get('SOURCE_BUNDLE'):
+        run(label + '-bundle-verify', ['git', '--git-dir', cache_repo, 'bundle', 'verify', SOURCE_BUNDLE], 60)
+        run(label + '-source-fetch', ['git', '--git-dir', cache_repo, 'fetch', SOURCE_BUNDLE, 'refs/heads/' + label], 180)
+    else:
+        run(label + '-source-fetch', [
+            'git', '-c', 'http.version=HTTP/1.1', '-c', 'http.sslVerify=false',
+            '--git-dir', cache_repo, 'fetch', '--no-tags', '--depth=16',
+            REPOSITORY, fetch_target,
+        ], 180)
     run(label + '-source-ref', ['git', '--git-dir', cache_repo, 'update-ref', 'refs/heads/candidate-' + label, rev], 30)
     run(label + '-source-clone', ['git', 'clone', '--quiet', '--no-hardlinks', '--no-checkout', cache_repo, src], 60)
     run(label + '-source-checkout', ['git', '-C', src, 'checkout', '--quiet', '--detach', rev], 45)
     assert query(src, 'rev-parse', '--show-toplevel') == str(src) and query(src, 'rev-parse', 'HEAD') == rev
     parent_sha = query(src, 'rev-parse', 'HEAD^')
+    if globals().get('SOURCE_BUNDLE'):
+        assert parent_sha == EXPECTED_ANCESTOR
     if EXPECTED_ANCESTOR:
         anc = subprocess.run(['git', '-C', str(src), 'merge-base', '--is-ancestor', EXPECTED_ANCESTOR, 'HEAD'], env=clean, timeout=30)
         assert anc.returncode == 0, 'Expected ancestor ' + EXPECTED_ANCESTOR + ' not found in HEAD history'
