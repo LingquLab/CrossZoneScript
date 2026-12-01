@@ -136,6 +136,15 @@ def main(request):
     case = f't{bs}-joint-final-a{attempt}'
     log_dir = root / 'logs'
     if request['action'] == 'status':
+        wait_seconds = request.get('wait_seconds', 0)
+        assert type(wait_seconds) is int and 0 <= wait_seconds <= 900
+        deadline = time.monotonic() + wait_seconds
+        terminal = root / 'cases' / case / 'phase-result.json'
+        while not terminal.is_file():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            time.sleep(min(20, remaining))
         report = summary(root, case)
         report['activity'] = case_activity(root, case, REVISION)
         report['host_resources'] = {'logical_cpus': len(os.sched_getaffinity(0)),

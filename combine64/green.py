@@ -86,6 +86,11 @@ def dispatch(paramiko, args, action, candidate, logs):
         request = {'action': action, 'bs': args['bs'], 'attempt': args['attempt'],
                    'revision': REVISIONS[candidate]}
         entry, seconds = 'run_host.py', 45
+        if action == 'status':
+            wait_seconds = args.get('wait_seconds', 0)
+            assert type(wait_seconds) is int and 0 <= wait_seconds <= 900
+            request['wait_seconds'] = wait_seconds
+            seconds += wait_seconds
         if action == 'run':
             request['timeout'] = args['timeout']
             request['sst_threads'] = args.get('sst_threads', 8)
