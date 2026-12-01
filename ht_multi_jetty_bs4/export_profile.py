@@ -39,6 +39,14 @@ print(json.dumps(result, separators=(',', ':')))
 '''))
 compile(script, '<bs4-profile-export>', 'exec')
 options = json.loads(Path(sys.argv[2]).read_text()) if sys.argv[1:2] == ['--args-file'] else {}
+if options.get('analyze_wait'):
+    analysis = (here/'profile_wait_cause.py').read_text()
+    script = '\n'.join((prefix, analysis, f'''
+profile = MOUNT / {case!r}
+baseline = MOUNT / 'ht-multi-jetty-5aa7882e-ep64-bs4-fp32-poll-ab'
+print(json.dumps(analyze(profile, baseline), separators=(',', ':')))
+'''))
+    compile(script, '<bs4-profile-wait-analysis>', 'exec')
 if options.get('check_only'):
     print(json.dumps(dict(case=case, revision=revision, kernel_sha256=digest)))
     raise SystemExit
@@ -49,7 +57,7 @@ with askpass_environment() as environment:
         print(json.dumps(dict(status='remote_render_failed', ssh_exit=process.returncode)))
         raise SystemExit
     result = json.loads(process.stdout)
-    if result['status'] == 'rendered':
+    if result.get('status') == 'rendered':
         output = Path('D:/project/tilexr-inter-server-sst')/case
         output.mkdir(parents=True, exist_ok=True)
         remote_dir = result.pop('remote_dir')
@@ -64,6 +72,6 @@ with askpass_environment() as environment:
                 result.update(status='copy_failed', copy_failed_on=name)
                 break
             temporary.replace(target)
-        if result['status'] == 'rendered':
+        if result.get('status') == 'rendered':
             result['artifact_dir'] = str(output)
 print(json.dumps(result, separators=(',', ':')))
