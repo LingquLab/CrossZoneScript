@@ -7,6 +7,10 @@
   "build_cpu_remote.py": "321b3e9d62c6fc9e8687285e919d566f842cf54b796b03722211a2a6bb7f22cd",
   "cpu_probe.py": "23ae244350a86359085de3dd240be2cfbc19e48f9fcd1455b03e6ec189ee662e",
   "test_cpu_identity.py": "4fb02d19846c188d51de44c6e17120095ea13740e840d7d02b0fdd469a1cca39",
+  "test_cleanup_contract.py": "64e9d998b113573e5b574df88d39d4aebacd92bfdc0260df0cd00b6bd0b6219a",
   "test_prepare_remote.py": "957e16d78287c3aff8fcabd15829a42753a0cf770e0dc9f90821a2f8eb913300",
-  "test2609.py": "6ccd1b1193b14241e29b1fabb761c5b593f2c1e5b8edeb7872e2d36bd9182c45"
+  "test2609.py": "6ccd1b1193b14241e29b1fabb761c5b593f2c1e5b8edeb7872e2d36bd9182c45",
+  "cleanup_and_idle_remote.py": "94ceb52f8c8bd17dd888fd85d6b92fe8abf00868756af8b73d2b1b6df1fbffda",
+  "resume2609_run.py": "9f4a903ad7e11776e7b31fbe61ad8888b0ee94442eb627f5ba6403af5cb43f16",
+  "resume2609.py": "47e82c4b70204d4f43ce63ac7af047ef57ff41aeed66247fc66cc088096cea93"
 }
