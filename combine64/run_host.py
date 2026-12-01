@@ -3,6 +3,7 @@
 import hashlib
 import json
 from pathlib import Path, PurePosixPath
+import re
 import shutil
 import subprocess
 import time
@@ -93,6 +94,37 @@ def summary(root, case):
     return {'status': 'report_pending', 'progress': json_file(progress) if progress.is_file() else None}
 
 
+def case_activity(root, case, revision):
+    directory = root / 'cases' / case
+    run_path = directory / 'run.json'
+    report = {}
+    if run_path.is_file():
+        run = json_file(run_path)
+        report.update({key: run[key] for key in ('status', 'returncode', 'sst_wall_seconds') if key in run})
+        report['elapsed_seconds'] = round(time.time() - run['started_unix'], 1)
+        if run['status'] == 'running' and run.get('returncode') is None:
+            container = task_container(root, revision)
+            process = subprocess.run(['docker', 'exec', container, 'cat', f"/proc/{run['pid']}/stat"],
+                                     capture_output=True, timeout=10)
+            if process.returncode == 0:
+                fields = process.stdout.decode().rsplit(')', 1)[1].split()
+                report.update(process_state=fields[0], cpu_ticks=int(fields[11]) + int(fields[12]))
+    log = directory / 'sim.log'
+    if log.is_file():
+        info = log.stat()
+        with log.open('rb') as stream:
+            stream.seek(max(0, info.st_size - 524288))
+            tail = stream.read().decode(errors='replace')
+        cq = re.findall(r'Sim: ([0-9]+)[(]cycle[)][^\n]*WrCQEResp', tail)
+        complete = re.search(r'Simulation is complete, simulated time: ([0-9.]+) (ns|us|ms|s)', tail)
+        low_address = re.findall(r'Unknown low level mem to access!\[addr=\s*([0-9]+)\]', tail)
+        report.update(sim_log_bytes=info.st_size, log_idle_seconds=round(time.time() - info.st_mtime, 1),
+                      last_cq_cycle=int(cq[-1]) if cq else None,
+                      completion=list(complete.groups()) if complete else None,
+                      lsu_low_address=int(low_address[-1]) if low_address else None)
+    return report
+
+
 def main(request):
     host = subprocess.check_output(['hostname', '-s'], timeout=10).decode().strip()
     assert host == 'host-94-26' and request['revision'] == REVISION
@@ -103,6 +135,7 @@ def main(request):
     log_dir = root / 'logs'
     if request['action'] == 'status':
         report = summary(root, case)
+        report['activity'] = case_activity(root, case, REVISION)
         log = log_dir / f'{case}.log'
         if log.is_file():
             report['runner_log_bytes'] = log.stat().st_size
