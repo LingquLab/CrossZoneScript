@@ -1,0 +1,126 @@
+# Copyright (c) 2026 TileXR Project.
+"""Prepare and run one Combine-HT SST case on the task-owned container."""
+import hashlib
+import json
+from pathlib import Path, PurePosixPath
+import shutil
+import subprocess
+import time
+
+SESSION = '04b8bc2f-2c41-4b7e-b8a4-16ea70621bfb'
+REVISION = '46979feb87abe2e412684bb86dc20ab5bb052ba5'
+SESSION_ROOT = Path(f'/mnt/share/tilexr-sim-jobs/{SESSION}')
+TEMPLATE = Path('/mnt/share/tilexr-sim-jobs/b4f4660a-6144-453c-99f7-339b40f56c54/inter-server-native/t4-sst-mte-bulk-forward-hotpath-1a2f3549')
+IMAGE = 'sha256:19e063d4eebab9785ad24b175ee1567dfb24c1180698f67fe0ab32a731a19cd5'
+PLATFORM_FILES = {'test_UBusSim.py', 'sst-environment.json', 'environment.snapshot.json', 'installed_model.py'}
+
+def json_file(path):
+    return json.loads(path.read_text())
+
+
+def digest(path):
+    with path.open('rb') as stream:
+        value = hashlib.sha256()
+        for chunk in iter(lambda: stream.read(1024 * 1024), b''):
+            value.update(chunk)
+        return value.hexdigest()
+
+
+def task_container(root, revision):
+    identity = json_file(root / 'identity.json')
+    assert identity['revision'] == revision and identity['image'] == IMAGE
+    cid = identity['container_id']
+    info = json.loads(subprocess.check_output(['docker', 'inspect', cid], timeout=20))[0]
+    assert info['Id'] == cid and info['Image'] == IMAGE
+    assert info['HostConfig']['NetworkMode'] == 'none'
+    assert info['Config']['Labels']['crosszone.session'] == SESSION
+    assert info['State']['Running']
+    mounts = {m['Destination']: m for m in info['Mounts']}
+    assert mounts['/work']['Source'] == str(root)
+    assert mounts['/work/source']['Source'] == str(root / 'source')
+    assert mounts['/work/source']['RW'] is False
+    return cid
+
+
+def stage_tools(root, files):
+    key = hashlib.sha256(json.dumps(files, sort_keys=True).encode()).hexdigest()[:16]
+    tools = root / 'tools' / key
+    tools.mkdir(parents=True, exist_ok=True)
+    assert files.keys() == {'fixture.py', 'prefill.cpp', 'sim_case.py', 'return_case.py', 'addressed_exports.py'}
+    for name, content in files.items():
+        path = tools / name
+        if path.exists():
+            assert path.read_bytes() == content.encode()
+        else:
+            path.write_bytes(content.encode())
+    platform = root / 'platform'
+    platform.mkdir(exist_ok=True)
+    assert json_file(TEMPLATE / 'run.json')['status'] == 'sst_and_checker_passed'
+    pinned = json_file(TEMPLATE / 'case-manifest.json')['files']
+    selected = {}
+    for name, expected in pinned.items():
+        relative = PurePosixPath(name)
+        assert not relative.is_absolute() and '..' not in relative.parts
+        if name not in PLATFORM_FILES and relative.parts[0] not in {'v310_config', 'UBusSim_config'}:
+            continue
+        if name == 'v310_config/workload_config.yml':
+            continue
+        assert digest(TEMPLATE / name) == expected, name
+        path = platform / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if not path.exists():
+            shutil.copyfile(TEMPLATE / name, path)
+        assert digest(path) == expected, name
+        selected[name] = expected
+    assert PLATFORM_FILES <= selected.keys(), 'platform_files_missing'
+    assert all(any(name.startswith(prefix + '/') for name in selected)
+               for prefix in ('v310_config', 'UBusSim_config'))
+    return tools, selected
+
+
+
+def summary(root, case):
+    path = root / 'cases' / case / 'phase-result.json'
+    if path.is_file():
+        result = json_file(path)
+        return {key: result[key] for key in (
+            'candidate_commit', 'stage', 'tokens', 'status', 'world', 'hidden', 'topk', 'experts',
+            'blocks', 'port_jetties', 'routes_sha256', 'source_object_sha256', 'kernel_sha256',
+            'model_config', 'checked_ranks', 'checked_bytes', 'guards',
+            'platform_simulated_us', 'sst_wall_seconds', 'runner_wall_seconds',
+            'returncode', 'error') if key in result}
+    progress = root / 'progress.json'
+    return {'status': 'report_pending', 'progress': json_file(progress) if progress.is_file() else None}
+
+
+def main(request):
+    host = subprocess.check_output(['hostname', '-s'], timeout=10).decode().strip()
+    assert host == 'host-94-26' and request['revision'] == REVISION
+    bs, attempt = request['bs'], request['attempt']
+    assert bs in (4, 16, 32, 128) and isinstance(attempt, int) and 1 <= attempt <= 10
+    root = SESSION_ROOT / 'run-46979feb-a1'
+    case = f't{bs}-joint-final-a{attempt}'
+    log_dir = root / 'logs'
+    if request['action'] == 'status':
+        report = summary(root, case)
+        log = log_dir / f'{case}.log'
+        if log.is_file():
+            report['runner_log_bytes'] = log.stat().st_size
+        print(json.dumps(report, separators=(',', ':')))
+        return 0
+    assert request['action'] == 'run'
+    seconds = request['timeout']
+    assert isinstance(seconds, int) and 120 <= seconds <= 7200
+    cid = task_container(root, REVISION)
+    tools, platform = stage_tools(root, request['files'])
+    config = {'action': 'joint-final', 'tokens': bs, 'attempt': attempt, 'timeout': seconds,
+              'revision': REVISION, 'platform_sha256': platform, 'sst_threads': 8,
+              'intra_cores': 8, 'peer_slots': 1}
+    entry = '/work/' + str(tools.relative_to(root) / 'sim_case.py')
+    with (log_dir / f'{case}.log').open('xb') as log:
+        command = ['docker', 'exec', cid, 'timeout', '--kill-after=25', str(seconds + 600),
+                   'python3', entry, json.dumps(config, separators=(',', ':'))]
+        proc = subprocess.run(command, stdout=log, stderr=subprocess.STDOUT, timeout=seconds + 640)
+    report = summary(root, case)
+    print(json.dumps(report, separators=(',', ':')))
+    return proc.returncode or (0 if report['status'] == 'sst_and_checker_passed' else 1)
