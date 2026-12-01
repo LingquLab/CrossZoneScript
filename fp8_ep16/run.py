@@ -236,6 +236,20 @@ class Controller:
         self.wait_budget = args.get('wait_seconds', 21600)
         self.state = dict(status='PREPARING', session=SESSION, revisions=REVISIONS, remote=self.remote,
                           green_output=str(root), completed_cases=[], traces=[], cases=make_cases())
+        if args.get('resume_prepare'):
+            previous = json.loads((root / 'state.json').read_text(encoding='utf-8'))
+            if (previous.get('session') != SESSION or previous.get('revisions') != REVISIONS or
+                    previous.get('status') != 'STOPPED' or previous.get('completed_cases') or
+                    previous.get('traces') or list(root.glob('*.claimed.json'))):
+                raise RuntimeError('prepare-only recovery cannot resume claimed or completed NPU work')
+            evidence = root / ('recovery-evidence-' + time.strftime('%Y%m%d-%H%M%S'))
+            evidence.mkdir()
+            shutil.copy2(root / 'state.json', evidence / 'state.json')
+            for log in root.glob('*-prepare-setup.log'):
+                shutil.copy2(log, evidence / log.name)
+            self.state = previous
+            self.state['status'] = 'PREPARING'
+            self.state['recovery_evidence'] = str(evidence)
         self.save()
 
     def save(self):
@@ -363,12 +377,20 @@ class Controller:
         self.save()
 
     def main(self):
-        self.state['archives'] = {variant: source_archive(self.root, variant) for variant in REVISIONS}
-        rng = random.Random(20261201)
-        with (self.root / 'routes.u8').open('wb') as stream:
-            for _ in range(16 * 8192):
-                stream.write(bytes(rng.sample(range(256), 6)))
-        self.state['routes_sha256'] = sha(self.root / 'routes.u8'); self.save()
+        if self.args.get('resume_prepare'):
+            for variant in REVISIONS:
+                if sha(self.root / (variant + '.tar.gz')) != self.state['archives'][variant]['sha256']:
+                    raise ValueError('saved source archive changed')
+            if sha(self.root / 'routes.u8') != self.state['routes_sha256']:
+                raise ValueError('saved route fixture changed')
+        else:
+            self.state['archives'] = {variant: source_archive(self.root, variant) for variant in REVISIONS}
+            rng = random.Random(20261201)
+            with (self.root / 'routes.u8').open('wb') as stream:
+                for _ in range(16 * 8192):
+                    stream.write(bytes(rng.sample(range(256), 6)))
+            self.state['routes_sha256'] = sha(self.root / 'routes.u8')
+        self.save()
         prepared, failures = {}, {}
         with futures.ThreadPoolExecutor(max_workers=3) as pool:
             jobs = {pool.submit(self.deploy, host): host for host in HOSTS}
@@ -424,8 +446,16 @@ def main():
     # Some callers provide a wrapper; Bridge normally supplies execution.args itself.
     if 'args' in args and isinstance(args['args'], dict):
         args = args['args']
-    root = Path.cwd() / ('fp8-ep16-' + time.strftime('%Y%m%d-%H%M%S'))
-    root.mkdir(exist_ok=False)
+    if args.get('resume_prepare'):
+        name = args['resume_prepare']
+        if not re.fullmatch(r'fp8-ep16-\d{8}-\d{6}', name):
+            raise ValueError('invalid prepare recovery directory')
+        root = Path.cwd() / name
+        if not root.is_dir():
+            raise ValueError('prepare recovery directory missing')
+    else:
+        root = Path.cwd() / ('fp8-ep16-' + time.strftime('%Y%m%d-%H%M%S'))
+        root.mkdir(exist_ok=False)
     controller = Controller(root, args)
     try:
         controller.main()

@@ -45,6 +45,13 @@ def occupancy():
     return dict(devices=states, all_idle=states == ['IDLE'] * 8)
 
 
+def accessible_directory(path):
+    try:
+        return path.is_dir() and os.access(path, os.R_OK | os.X_OK)
+    except OSError:
+        return False
+
+
 def environment(base):
     # Source CANN in a child shell and retain its environment only locally.
     candidates = [Path('/usr/local/Ascend/cann-9.2.2/set_env.sh'),
@@ -68,9 +75,9 @@ def environment(base):
     cann = Path(env['ASCEND_HOME_PATH'])
     driver = Path('/usr/local/Ascend/driver')
     shim = base / 'driver-shim'
-    if not (driver / 'kernel/inc').is_dir():
+    if not accessible_directory(driver / 'kernel/inc'):
         include = cann / 'aarch64-linux/include/driver'
-        if include.is_dir():
+        if accessible_directory(include):
             (shim / 'kernel').mkdir(parents=True, exist_ok=True)
             (shim / 'lib64').mkdir(exist_ok=True)
             for dest, src in ((shim / 'kernel/inc', include),
