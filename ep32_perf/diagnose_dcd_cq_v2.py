@@ -23,7 +23,9 @@ subprocess.run([d['python'],'-m','venv','--system-site-packages',str(venv)],chec
 diagpy=venv/'bin/python'
 site=pathlib.Path(subprocess.check_output([str(diagpy),'-c',"import sysconfig;print(sysconfig.get_path('purelib'))"],text=True).strip())
 shutil.copytree(overlay/'deep_ep',site/'deep_ep')
-probe=subprocess.run([str(diagpy),'-c',"import deep_ep,pathlib; assert pathlib.Path(deep_ep.__file__).resolve().is_relative_to(pathlib.Path("+repr(str(site))+")); print(deep_ep.__file__)"],capture_output=True,text=True,timeout=30)
+cann_env=dict(x.split('=',1) for x in subprocess.check_output(['bash','-c','source /usr/local/Ascend/cann-9.3.0/set_env.sh >/dev/null; env -0']).decode().split('\0') if '=' in x)
+cann_env['LD_LIBRARY_PATH']=str(site/'deep_ep/.libs')+':'+cann_env.get('LD_LIBRARY_PATH','')
+probe=subprocess.run([str(diagpy),'-c',"import deep_ep,pathlib; assert pathlib.Path(deep_ep.__file__).resolve().is_relative_to(pathlib.Path("+repr(str(site))+")); print(deep_ep.__file__)"],capture_output=True,text=True,timeout=30,env=cann_env)
 assert probe.returncode==0,'Diagnostic package not loaded'
 # Compile only, validating that diagnostics reach the generated device binary.
 import os
