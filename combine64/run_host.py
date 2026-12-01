@@ -144,6 +144,8 @@ import sys
 import time
 
 case = Path(sys.argv[1])
+components = sys.argv[2] == 'components'
+signal_number = signal.SIGUSR2 if components else signal.SIGUSR1
 run = json.loads((case / 'run.json').read_text())
 pid = run['pid']
 proc = Path('/proc') / str(pid)
@@ -158,26 +160,34 @@ try:
     status = proc_fields('status')
     assert run['status'] == 'running' and run.get('returncode') is None
     assert status['Name'].strip() == 'sstsim.x' and str(case / 'test_UBusSim.py') in argv
-    bare_signal = not any(arg.startswith(('--sigusr1', '--disable-signal-handlers')) for arg in argv)
-    default_action = bare_signal and 'sigusr1' not in (case / 'test_UBusSim.py').read_text().lower()
-    installed = bool(int(status['SigCgt'], 16) & (1 << (signal.SIGUSR1 - 1)))
+    flag = 'sigusr2' if components else 'sigusr1'
+    bare_signal = not any(arg.startswith(('--' + flag, '--disable-signal-handlers')) for arg in argv)
+    default_action = bare_signal and flag not in (case / 'test_UBusSim.py').read_text().lower()
+    installed = bool(int(status['SigCgt'], 16) & (1 << (signal_number - 1)))
     report.update(threads=int(status['Threads']), rss_kib=int(status['VmRSS'].split()[0]),
                   status_signal_enabled=installed and default_action)
     report['samples'] = []
-    for _ in range(2):
+    for _ in range(1 if components else 2):
         offset = log.stat().st_size
         if installed and default_action:
-            os.kill(pid, signal.SIGUSR1)
+            os.kill(pid, signal_number)
         time.sleep(9)
         with log.open('rb') as stream:
             stream.seek(offset)
-            suffix = stream.read(65536).decode(errors='replace')
+            suffix = stream.read(2 * 1024 * 1024 if components else 65536).decode(errors='replace')
         cycles = [int(t) for t in re.findall(r'CurrentSimCycle[^0-9\n]*([0-9]+)', suffix)]
         io = proc_fields('io')
         files = [entry.stat() for entry in (case / 'bin').glob('david_*.bin')]
         report['samples'].append({'cycles': sorted(set(cycles)), 'cycle_reports': len(cycles),
                                   'wchar': int(io['wchar']), 'dump_files': len(files),
                                   'dump_bytes': sum(entry.st_size for entry in files)})
+        if components:
+            pc = re.findall(r'(?i)\b(?:pc|program counter)\s*[:=]\s*(0x[0-9a-f]+|[0-9]+)', suffix)
+            report['component_report_bytes'] = log.stat().st_size - offset
+            report['pc_reports'] = len(pc)
+            report['pc_samples'] = sorted(set(pc))[:16]
+            report['component_labels'] = {label: suffix.lower().count(label)
+                                          for label in ('aicore', 'aiv', 'lsul1', 'pending', 'program counter')}
 except (FileNotFoundError, ProcessLookupError):
     report['observed_process_exit'] = True
 print(json.dumps(report, separators=(',', ':')))
@@ -271,7 +281,8 @@ def main(request):
         if request.get('live_probe') and report['activity'].get('process_state'):
             cid = task_container(root, revision)
             result = subprocess.run(
-                ['docker', 'exec', cid, 'python3', '-c', LIVE_PROBE, f'/work/cases/{case}'],
+                ['docker', 'exec', cid, 'python3', '-c', LIVE_PROBE, f'/work/cases/{case}',
+                 'components' if request.get('component_status') else 'core'],
                 capture_output=True, timeout=30)
             report['live_probe'] = json.loads(result.stdout) if result.returncode == 0 else {'probe_exit': result.returncode}
         report['host_resources'] = {'logical_cpus': len(os.sched_getaffinity(0)),

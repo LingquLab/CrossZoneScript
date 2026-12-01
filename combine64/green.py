@@ -97,6 +97,7 @@ def dispatch(paramiko, args, action, candidate, logs):
             request['live_probe'] = args.get('live_probe', False)
             if request['live_probe']:
                 seconds += 40
+                request['component_status'] = args.get('component_status', False)
             if args.get('snapshot_evidence'):
                 request['snapshot_evidence'] = (HERE / 'snapshot_evidence.py').read_text(encoding='utf-8')
                 request['decoder_source'] = (HERE / 'addressed_exports.py').read_text(encoding='utf-8')
