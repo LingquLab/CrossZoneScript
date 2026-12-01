@@ -98,16 +98,35 @@ def main():
             'CPU_PROBE': cpu_probe_src,
         }
         code = ''.join(k + '=' + repr(v) + '\n' for k, v in values.items()) + remote_src
-        outer = 'import subprocess\np=subprocess.run([' + repr(deployment[host]['agent_python']) + ',"-S","-c",' + repr(code) + '],capture_output=True,text=True,timeout=2400)\nassert p.returncode==0,"rc=%s stderr=%s" % (p.returncode, p.stderr[-1200:])\nprint(p.stdout)\n'
+        outer = (
+            'import subprocess, time, json\n'
+            'p = subprocess.Popen([' + repr(deployment[host]['agent_python']) + ', "-S", "-c", ' + repr(code) + '], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)\n'
+            'began = time.monotonic()\n'
+            'beat = 0\n'
+            'while p.poll() is None:\n'
+            '    if time.monotonic() - began > 2400:\n'
+            '        p.kill(); break\n'
+            '    beat += 1\n'
+            '    print(json.dumps({"heartbeat": beat, "elapsed": round(time.monotonic() - began, 1)}), flush=True)\n'
+            '    try:\n'
+            '        p.wait(timeout=5)\n'
+            '    except subprocess.TimeoutExpired:\n'
+            '        pass\n'
+            'out_s, err_s = p.communicate(timeout=30)\n'
+            'assert p.returncode == 0, "rc=%s stderr=%s" % (p.returncode, err_s[-1200:])\n'
+            'print(out_s.strip().splitlines()[-1], flush=True)\n'
+        )
         try:
             cmd = list(m['PRE']) + [
-                '-o', 'ServerAliveInterval=15',
+                '-o', 'ServerAliveInterval=10',
                 '-o', 'ServerAliveCountMax=6',
-                'root@' + host, 'python3 -',
+                '-o', 'TCPKeepAlive=yes',
+                'root@' + host, 'python3 -u -',
             ]
             proc = subprocess.run(cmd, input=outer, capture_output=True, text=True, timeout=2500)
             assert proc.returncode == 0, 'ssh_rc=%s stderr=%s stdout_tail=%s' % (proc.returncode, proc.stderr[-800:], proc.stdout[-300:])
-            return {'host': host, 'result': json.loads(proc.stdout)}
+            lines = [l for l in proc.stdout.splitlines() if l.strip()]
+            return {'host': host, 'result': json.loads(lines[-1])}
         except Exception as exc:
             return {'host': host, 'transport_error': type(exc).__name__ + ': ' + str(exc)[-600:], 'root': root, 'replay_allowed': False}
 
