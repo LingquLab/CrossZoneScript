@@ -17,15 +17,19 @@ from ssh_transport import HOST
 
 options = json.loads(Path(sys.argv[2]).read_text()) if sys.argv[1:2] == ['--args-file'] else {}
 poll_ab = options.get('poll_ab', False)
-queue_probe = bool(options.get('queue_probe'))
+probe_v2 = bool(options.get('queue_probe_v2'))
+queue_probe = bool(options.get('queue_probe')) or probe_v2
+probe_name = 'rank10-probe-v2' if probe_v2 else 'rank10-probe'
 profile = bool(options.get('profile')) or queue_probe
-manifest_name = 'rank10-probe.json' if queue_probe else (
+manifest_name = f'{probe_name}.json' if queue_probe else (
     'latest-profile.json' if profile else 'poll-ab.json' if poll_ab else 'identity.json')
 identity = json.loads((here / manifest_name).read_text())
 if profile:
     case = f"ht-multi-jetty-{identity['revision'][:8]}-ep64-bs4-fp32-profile"
     if queue_probe:
         case += '-rank10-cq-probe'
+        if probe_v2:
+            case += '-v2'
 else:
     case = 'ht-multi-jetty-5aa7882e-ep64-bs4-fp32-poll-ab' if poll_ab else 'ht-multi-jetty-5aa7882e-ep64-bs4-fp32-run2'
 entry = 'tilexr_ht_pipeline_sst'
@@ -74,7 +78,7 @@ for name in ('unified-result.json', 'phase-summary.json', 'stage-error.json'):
 print(json.dumps(result, separators=(',', ':')))
 '''
 else:
-    object_name = 'rank10-probe.o.gz' if queue_probe else ('poll-ab.o.gz' if poll_ab or profile else 'pipeline.o.gz')
+    object_name = f'{probe_name}.o.gz' if queue_probe else ('poll-ab.o.gz' if poll_ab or profile else 'pipeline.o.gz')
     data = (here / object_name).read_bytes()
     plans = (here / 'plans.zip').read_bytes()
     assert hashlib.sha256(gzip.decompress(data)).hexdigest() == identity['kernel_sha256']

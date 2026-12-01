@@ -1,0 +1,7 @@
+{
+  "revision": "dd876f34eb8a76e9fccc3681828f24733c68309f",
+  "kernel_sha256": "e7ec832e27d815e01b7d800ce75a65d5792bc092410bd1d55b8a25ccd3688497",
+  "plans_sha256": "898e85090af02a509b8be22c4a55f3501d76e2ad3d5236d7800ffaa6c49e495d",
+  "variant": "Rank 10 SST send and drain boundary timings",
+  "source_diff_sha256": "25e8f2fbc67818983b419eb7000c9e2fbbe6e9ede964683a9a43a8b123346493"
+}
