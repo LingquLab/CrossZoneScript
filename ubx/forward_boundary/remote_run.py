@@ -25,7 +25,7 @@ results.mkdir(exist_ok=True)
 def probe(device):
     p = subprocess.run(['npu-smi', 'info', '-t', 'proc-mem', '-i', str(device)], capture_output=True, text=True, timeout=12)
     idle = p.returncode == 0 and not re.search(r'Process id\s*:', p.stdout) and bool(re.search(r'NPU ID\s*:\s*'+str(device)+r'(?:\s|$)', p.stdout))
-    return {'device': device, 'idle': idle}
+    return {'device': device, 'idle': idle, 'query_exit': p.returncode}
 
 
 def free_port():
@@ -48,7 +48,7 @@ def free_port():
 for repeat in range(1, 4):
     with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
         devices = list(pool.map(probe, range(16)))
-    assert all(d['idle'] for d in devices), 'NPU occupancy check did not confirm all devices idle'
+    assert all(d['idle'] for d in devices), 'NPU occupancy check did not confirm all devices idle: '+json.dumps(devices)
     output = results / ('run' + str(repeat))
     output.mkdir(exist_ok=False)
     port = free_port()
