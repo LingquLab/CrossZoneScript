@@ -53,7 +53,7 @@ def main():
  # Keep transport summary small. Full reports stay green-local.
  brief=[];passed=True
  for row in posts:
-  d=row['evidence'];results=d.get('results',[]);passed=passed and bool(results) and all(x.get('correctness')=='passed' for x in results) and bool(d['guards']) and all(x.get('exit_code')==0 and x.get('cleanup_confirmed') is True for x in d['guards'])
+  d=row['evidence'];results=d.get('results',[]);passed=passed and (row['host']!=hosts[0] or (bool(results) and all(x.get('correctness')=='passed' and len(x.get('dispatch',{}).get('ranks',[]))==32 for x in results))) and bool(d['guards']) and all(x.get('exit_code')==0 and x.get('cleanup_confirmed') is True for x in d['guards'])
   brief.append({'host':row['host'],'report_exists':d['report_exists'],'guards':d['guards'],'case_count':len(results),'correctness_values':[x.get('correctness') for x in results],'first_errors':d['first_errors']})
  print(json.dumps({'root':root,'archive':str(archive.resolve()),'execution_status':execution.get('status'),'hosts':brief,'baseline_pass':passed,'optimization_started':False}))
  if not passed:raise SystemExit(1)
