@@ -127,6 +127,56 @@ def case_activity(root, case, revision):
     return report
 
 
+LIVE_PROBE = r'''
+import json
+import os
+from pathlib import Path
+import re
+import signal
+import sys
+import time
+
+case = Path(sys.argv[1])
+run = json.loads((case / 'run.json').read_text())
+pid = run['pid']
+proc = Path('/proc') / str(pid)
+log = case / 'sim.log'
+report = {'run_status': run['status']}
+
+def proc_fields(name):
+    return dict(line.split(':', 1) for line in (proc / name).read_text().splitlines() if ':' in line)
+
+try:
+    argv = (proc / 'cmdline').read_bytes().decode().split(chr(0))
+    status = proc_fields('status')
+    assert run['status'] == 'running' and run.get('returncode') is None
+    assert status['Name'].strip() == 'sstsim.x' and str(case / 'test_UBusSim.py') in argv
+    bare_signal = not any(arg.startswith(('--sigusr1', '--disable-signal-handlers')) for arg in argv)
+    default_action = bare_signal and 'sigusr1' not in (case / 'test_UBusSim.py').read_text().lower()
+    installed = bool(int(status['SigCgt'], 16) & (1 << (signal.SIGUSR1 - 1)))
+    report.update(threads=int(status['Threads']), rss_kib=int(status['VmRSS'].split()[0]),
+                  status_signal_enabled=installed and default_action)
+    report['samples'] = []
+    for _ in range(2):
+        offset = log.stat().st_size
+        if installed and default_action:
+            os.kill(pid, signal.SIGUSR1)
+        time.sleep(9)
+        with log.open('rb') as stream:
+            stream.seek(offset)
+            suffix = stream.read(65536).decode(errors='replace')
+        cycles = [int(t) for t in re.findall(r'CurrentSimCycle[^0-9\n]*([0-9]+)', suffix)]
+        io = proc_fields('io')
+        files = [entry.stat() for entry in (case / 'bin').glob('david_*.bin')]
+        report['samples'].append({'cycles': sorted(set(cycles)), 'cycle_reports': len(cycles),
+                                  'wchar': int(io['wchar']), 'dump_files': len(files),
+                                  'dump_bytes': sum(entry.st_size for entry in files)})
+except (FileNotFoundError, ProcessLookupError):
+    report['observed_process_exit'] = True
+print(json.dumps(report, separators=(',', ':')))
+'''
+
+
 def main(request):
     host = subprocess.check_output(['hostname', '-s'], timeout=10).decode().strip()
     assert host == 'host-94-26' and request['revision'] == REVISION
@@ -147,6 +197,12 @@ def main(request):
             time.sleep(min(20, remaining))
         report = summary(root, case)
         report['activity'] = case_activity(root, case, REVISION)
+        if request.get('live_probe') and report['activity'].get('process_state'):
+            cid = task_container(root, REVISION)
+            result = subprocess.run(
+                ['docker', 'exec', cid, 'python3', '-c', LIVE_PROBE, f'/work/cases/{case}'],
+                capture_output=True, timeout=30)
+            report['live_probe'] = json.loads(result.stdout) if result.returncode == 0 else {'probe_exit': result.returncode}
         report['host_resources'] = {'logical_cpus': len(os.sched_getaffinity(0)),
                                     'load_5min': round(os.getloadavg()[1], 1),
                                     'share_free_gib': round(shutil.disk_usage(SESSION_ROOT).free / 2**30, 1)}

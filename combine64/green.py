@@ -91,6 +91,9 @@ def dispatch(paramiko, args, action, candidate, logs):
             assert type(wait_seconds) is int and 0 <= wait_seconds <= 900
             request['wait_seconds'] = wait_seconds
             seconds += wait_seconds
+            request['live_probe'] = args.get('live_probe', False)
+            if request['live_probe']:
+                seconds += 40
         if action == 'run':
             request['timeout'] = args['timeout']
             request['sst_threads'] = args.get('sst_threads', 8)
