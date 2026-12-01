@@ -15,6 +15,8 @@ sys.path.insert(0, str(ROOT))
 import run_candidate_perf as rcp
 import guard_finish_on_foreign as gff
 import coordinator_finish_on_foreign as cff
+import build_o1o5_candidate as boc
+import run_o1_vs_o1o5_perf as rpaired
 
 
 def _make_pipe_stdin():
@@ -266,6 +268,90 @@ class Ep32PerfOfflineTests(unittest.TestCase):
             self.assertEqual(res['sample_quality'], 'contended')
             self.assertFalse(res['exclusive_samples_acceptable'])
             self.assertEqual(res['contended_hosts'], ['h1', 'h2'])
+
+    def test_validate_build_args_and_paired_args(self):
+        rev = 'a' * 40
+        bcfg = boc.validate_build_args({'revision': rev, 'ref': 'personal/l00826879-ubx-o1-o5'})
+        self.assertEqual(bcfg['label'], 'o1o5')
+        self.assertEqual(bcfg['expected_ancestor'], boc.DEFAULT_ANCESTOR)
+        with self.assertRaises(AssertionError):
+            boc.validate_build_args({'revision': 'short'})
+        with self.assertRaises(AssertionError):
+            boc.validate_build_args({'revision': rev, 'label': '807'})
+
+        pcfg = rpaired.validate_paired_args({
+            'candidate_build_marker': 'cann93-o1o5-1234567890ab-active.json',
+            'candidate_revision': rev,
+        })
+        self.assertEqual(pcfg['order'], ['807', 'o1o5'])
+        self.assertEqual(pcfg['poll_interval_seconds'], 300)
+        with self.assertRaises(AssertionError):
+            rpaired.validate_paired_args({'candidate_build_marker': '../escape.json', 'candidate_revision': rev})
+        with self.assertRaises(AssertionError):
+            rpaired.validate_paired_args({'candidate_build_marker': 'm.json', 'candidate_revision': rev, 'order': ['o1o5', 'o1o5']})
+
+    def test_load_target_specs_verifies_sdk_parity_and_wheel_hashes(self):
+        rev = 'b' * 40
+        sdk_libs = {'liba.so': '1' * 64, 'libb.so': '2' * 64, 'libc.so': '3' * 64, 'libd.so': '4' * 64}
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            series = root / 'series'
+            series.mkdir()
+            opt_assets = root / 'opt'
+            opt_assets.mkdir()
+            o1_arch = series / 'o1-arch'
+            o1_arch.mkdir()
+            cand_arch = series / 'cand-arch'
+            cand_arch.mkdir()
+
+            o1_w = {'90.90.93.83': 'c' * 64, '90.90.93.86': 'd' * 64}
+            cand_w = {'90.90.93.83': 'e' * 64, '90.90.93.86': 'f' * 64}
+            (opt_assets / 'wheel_hashes.json').write_text(json.dumps({'807': o1_w}), encoding='utf-8')
+            o1_rows = [
+                {'host': h, 'result': {'status': 'ALL_THREE_FRESH_CANN93_CPU_PASS', 'protected_state_unchanged': True,
+                                       'candidates': [{'label': '807', 'revision': rpaired.O1_REVISION, 'wheel_sha256': o1_w[h],
+                                                       'status': 'FRESH_CANN93_NATIVE_RUNTIME_CPU_PASS', 'CPU': {'bundled_libraries': sdk_libs}}]}}
+                for h in rpaired.HOSTS
+            ]
+            (o1_arch / 'full-build-results.json').write_text(json.dumps(o1_rows), encoding='utf-8')
+            (series / 'cann93-native-opt-three-active.json').write_text(json.dumps({
+                'status': 'CPU_BUILD_COMPLETE',
+                'root': '/root/deepep-build-validation/cann93-native-opt-three-b60180fa95c0',
+                'archive': str(o1_arch),
+                'results': str(o1_arch / 'full-build-results.json'),
+            }), encoding='utf-8')
+
+            cand_rows = [
+                {'host': h, 'result': {'status': 'SINGLE_CANDIDATE_FRESH_CANN93_CPU_PASS', 'protected_state_unchanged': True,
+                                       'candidates': [{'label': 'o1o5', 'revision': rev, 'wheel_sha256': cand_w[h],
+                                                       'status': 'FRESH_CANN93_NATIVE_RUNTIME_CPU_PASS', 'CPU': {'bundled_libraries': sdk_libs}}]}}
+                for h in rpaired.HOSTS
+            ]
+            (cand_arch / 'full-build-results.json').write_text(json.dumps(cand_rows), encoding='utf-8')
+            (series / 'cann93-o1o5-test-active.json').write_text(json.dumps({
+                'status': 'CPU_BUILD_COMPLETE',
+                'label': 'o1o5',
+                'revision': rev,
+                'root': '/root/deepep-build-validation/cann93-o1o5-test',
+                'archive': str(cand_arch),
+                'results': str(cand_arch / 'full-build-results.json'),
+            }), encoding='utf-8')
+
+            cfg = rpaired.validate_paired_args({
+                'candidate_build_marker': 'cann93-o1o5-test-active.json',
+                'candidate_revision': rev,
+                'candidate_wheel_hashes': cand_w,
+            })
+            specs = rpaired._load_target_specs(series, opt_assets, cfg)
+            self.assertTrue(specs['807']['reused_build_artifact'])
+            self.assertFalse(specs['o1o5']['reused_build_artifact'])
+            self.assertEqual(specs['o1o5']['wheel_hashes'], cand_w)
+
+            # SDK mismatch must fail closed
+            cand_rows[0]['result']['candidates'][0]['CPU']['bundled_libraries'] = {'liba.so': '9' * 64}
+            (cand_arch / 'full-build-results.json').write_text(json.dumps(cand_rows), encoding='utf-8')
+            with self.assertRaises(AssertionError):
+                rpaired._load_target_specs(series, opt_assets, cfg)
 
 
 if __name__ == '__main__':

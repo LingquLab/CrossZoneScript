@@ -7,7 +7,8 @@ for n in ('jit-cache', 'logs/ascend', 'logs/shmem', 'guard-evidence'):
     (r / n).mkdir(parents=True, exist_ok=True)
 
 b = pathlib.Path(EXPECTED['root'])
-assert b.resolve() == (pathlib.Path('/root/deepep-build-validation/cann93-native-opt-three-b60180fa95c0') / LABEL).resolve()
+expected_parent_root = globals().get('BUILD_ROOT_BASE', '/root/deepep-build-validation/cann93-native-opt-three-b60180fa95c0')
+assert b.resolve() == (pathlib.Path(expected_parent_root) / LABEL).resolve()
 v = json.loads((b / 'build-result.json').read_text(encoding='utf-8'))
 assert v['status'] == 'FRESH_CANN93_NATIVE_RUNTIME_CPU_PASS' and v['wheel_sha256'] == WHEEL_SHA
 assert hashlib.sha256(pathlib.Path(v['wheel']).read_bytes()).hexdigest() == WHEEL_SHA
@@ -21,7 +22,8 @@ x = pathlib.Path('/var/run/ascend-topologyd/virtualTopology.xml')
 assert hashlib.sha256(x.read_bytes()).hexdigest() == XML_HASH
 
 launcher = b / 'source/tests/elastic/test_ep_low_latency.py'
-assert hashlib.sha256(launcher.read_bytes()).hexdigest() == '9e526dc5e2ae84e46520bfb45ba880e83ba8359cde8a86c54273beaa7143e482'
+expected_launcher_sha = globals().get('LAUNCHER_SHA', '9e526dc5e2ae84e46520bfb45ba880e83ba8359cde8a86c54273beaa7143e482')
+assert hashlib.sha256(launcher.read_bytes()).hexdigest() == expected_launcher_sha
 
 gids = []
 for hca in sorted(pathlib.Path('/sys/class/infiniband').glob('hrn5*')):
