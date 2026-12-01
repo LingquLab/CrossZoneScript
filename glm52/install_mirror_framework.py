@@ -1,0 +1,58 @@
+# Copyright (c) 2026 TileXR Project.
+# Run independent local framework installations using verified Huawei mirror wheels.
+import ast
+import base64
+import concurrent.futures
+import hashlib
+import json
+import os
+from pathlib import Path
+import shlex
+import subprocess
+import time
+import zlib
+from source_check import BASE, CONTROLLER_SHA
+TASK = 'glm52-prefill-local-mirror-framework'
+
+def main():
+    previous = json.loads((BASE / 'glm52-prefill-local-framework-2.json').read_text())
+    assert previous['status'] == 'FAIL' and all(h['owned_tunnel_retired'] and h['result']['artifacts'] == [] for h in previous['hosts'])
+    receipt = BASE / (TASK + '-1-receipt.json')
+    assert not receipt.exists(), 'inspect existing mirror task before replay'
+    source = (BASE / 'profile50_0b522264_controller_v1.py').read_bytes()
+    assert hashlib.sha256(source).hexdigest() == CONTROLLER_SHA
+    settings = {}
+    for statement in ast.parse(source).body:
+        if isinstance(statement, ast.Assign):
+            for target in statement.targets:
+                if isinstance(target, ast.Name) and target.id in ('HOST', 'KEY'):
+                    settings[target.id] = ast.literal_eval(statement.value)
+    receipt.write_text(json.dumps({'pid': os.getpid(), 'started_unix': time.time()}))
+    code = Path(__file__).with_name('install_mirror_framework_remote.py').read_bytes()
+    launcher = 'import base64,zlib;exec(zlib.decompress(base64.b64decode(' + repr(base64.b64encode(zlib.compress(code, 9)).decode()) + ')))'
+    wheels = json.loads(Path(__file__).with_name('framework_wheels.json').read_text())
+    def run(port):
+        result = {'port': port, 'status': 'FAIL'}
+        try:
+            process = subprocess.run(['ssh', '-T', '-n', '-o', 'BatchMode=yes', '-o', 'IdentitiesOnly=yes', '-o', 'StrictHostKeyChecking=no', '-o', 'ConnectTimeout=10', '-o', 'ServerAliveInterval=10', '-o', 'ServerAliveCountMax=3', '-i', settings['KEY'], '-p', str(port), settings['HOST'], 'python3 -c ' + shlex.quote(launcher) + ' ' + shlex.quote(json.dumps(wheels))], capture_output=True, text=True, timeout=3600)
+            (BASE / (TASK + '-1-' + str(port) + '.stdout')).write_text(process.stdout)
+            (BASE / (TASK + '-1-' + str(port) + '.stderr')).write_text(process.stderr)
+            result['ssh_exit_code'] = process.returncode
+            try:
+                result['result'] = json.loads(process.stdout)
+            except ValueError:
+                result['result'] = {'status': 'UNKNOWN'}
+            if process.returncode == 0 and result['result'].get('status') == 'LOCAL_FRAMEWORK_INSTALLED':
+                result['status'] = 'PASS'
+        except Exception as error:
+            result['error_class'] = type(error).__name__
+        (BASE / (TASK + '-1-' + str(port) + '.json')).write_text(json.dumps(result))
+        return result
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+        hosts = list(pool.map(run, [31815, 31414]))
+    result = {'task_id': TASK, 'kernel_launch_requested': False, 'hosts': hosts, 'status': 'PASS' if all(h['status'] == 'PASS' for h in hosts) else 'FAIL'}
+    (BASE / (TASK + '-1.json')).write_text(json.dumps(result))
+    print(json.dumps(result))
+    return 0 if result['status'] == 'PASS' else 1
+if __name__ == '__main__':
+    raise SystemExit(main())
