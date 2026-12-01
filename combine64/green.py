@@ -82,10 +82,13 @@ def dispatch(paramiko, args, action, candidate, logs):
         request = source_request(candidate, REVISIONS[candidate], logs)
         request['host'] = 'host-94-26'
         entry, seconds = 'bootstrap_host.py', 1450
-    elif action in ('run', 'status'):
+    elif action in ('run', 'status', 'stop-stalled'):
         request = {'action': action, 'bs': args['bs'], 'attempt': args['attempt'],
                    'revision': REVISIONS[candidate]}
         entry, seconds = 'run_host.py', 45
+        if action == 'stop-stalled':
+            request['last_cq_cycle'] = args['last_cq_cycle']
+            seconds = 90
         if action == 'status':
             wait_seconds = args.get('wait_seconds', 0)
             assert type(wait_seconds) is int and 0 <= wait_seconds <= 900

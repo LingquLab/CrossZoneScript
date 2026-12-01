@@ -177,6 +177,42 @@ print(json.dumps(report, separators=(',', ':')))
 '''
 
 
+STOP_STALLED = r'''
+import json
+import os
+from pathlib import Path
+import re
+import signal
+import sys
+
+case = Path(sys.argv[1])
+expected_cq = int(sys.argv[2])
+record = json.loads((case / 'run.json').read_text())
+result = {'stopped': False}
+log = case / 'sim.log'
+try:
+    with log.open('rb') as stream:
+        stream.seek(max(0, log.stat().st_size - 524288))
+        tail = stream.read().decode(errors='replace')
+    last_cq = re.findall(r'Sim: ([0-9]+)[(]cycle[)][^\n]*WrCQEResp', tail)
+    if record['status'] == 'running' and record.get('returncode') is None and last_cq and int(last_cq[-1]) == expected_cq:
+        process = Path('/proc') / str(record['pid'])
+        cmdline = (process / 'cmdline').read_bytes().decode().rstrip(chr(0)).split(chr(0))
+        assert Path(cmdline[0]).name == 'sstsim.x' and str(case / 'test_UBusSim.py') in cmdline
+        parent = int((process / 'stat').read_text().rsplit(')', 1)[1].split()[1])
+        controller = (Path('/proc') / str(parent) / 'cmdline').read_bytes().decode().rstrip(chr(0)).split(chr(0))
+        config = json.loads(controller[-1])
+        assert Path(controller[0]).name == 'python3' and Path(controller[1]).name == 'sim_case.py'
+        assert (config['action'], config['tokens'], config['attempt'], config['revision']) == (
+            record['stage'], record['tokens'], record['attempt'], record['candidate_commit'])
+        os.kill(parent, signal.SIGTERM)
+        result['stopped'] = True
+except (FileNotFoundError, ProcessLookupError):
+    result['observed_exit'] = True
+print(json.dumps(result))
+'''
+
+
 def main(request):
     host = subprocess.check_output(['hostname', '-s'], timeout=10).decode().strip()
     assert host == 'host-94-26' and request['revision'] == REVISION
@@ -185,6 +221,21 @@ def main(request):
     root = SESSION_ROOT / 'run-46979feb-a1'
     case = f't{bs}-joint-final-a{attempt}'
     log_dir = root / 'logs'
+    if request['action'] == 'stop-stalled':
+        assert (bs, attempt, request['last_cq_cycle']) == (128, 1, 1764271000)
+        cid = task_container(root, REVISION)
+        stopped = subprocess.check_output(
+            ['docker', 'exec', cid, 'python3', '-c', STOP_STALLED, f'/work/cases/{case}',
+             str(request['last_cq_cycle'])], timeout=20)
+        report = json.loads(stopped)
+        terminal = root / 'cases' / case / 'phase-result.json'
+        deadline = time.monotonic() + 45
+        while report['stopped'] and not terminal.is_file() and time.monotonic() < deadline:
+            time.sleep(1)
+        report['summary'] = summary(root, case)
+        report['activity'] = case_activity(root, case, REVISION)
+        print(json.dumps(report, separators=(',', ':')))
+        return 0
     if request['action'] == 'status':
         wait_seconds = request.get('wait_seconds', 0)
         assert type(wait_seconds) is int and 0 <= wait_seconds <= 900
