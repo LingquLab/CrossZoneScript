@@ -1,0 +1,268 @@
+#!/usr/bin/env python3
+"""Prepare task-local HT builds and run eight owned ranks in the foreground."""
+import argparse
+import concurrent.futures
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shlex
+import signal
+import socket
+import subprocess
+import tarfile
+import time
+
+
+def write(path, value):
+    Path(path).write_text(json.dumps(value, indent=2) + '\n')
+
+
+def digest(path):
+    h = hashlib.sha256()
+    with open(path, 'rb') as f:
+        for block in iter(lambda: f.read(1024 * 1024), b''):
+            h.update(block)
+    return h.hexdigest()
+
+
+def occupancy():
+    def device(d):
+        try:
+            p = subprocess.run(['npu-smi', 'info', '-t', 'proc-mem', '-i', str(d)],
+                               capture_output=True, text=True, timeout=12)
+            if p.returncode:
+                return 'UNKNOWN'
+            if 'Process id:' in p.stdout:
+                return 'BUSY'
+            return 'IDLE' if 'No process in device' in p.stdout else 'UNKNOWN'
+        except (OSError, subprocess.TimeoutExpired):
+            return 'UNKNOWN'
+    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+        states = list(pool.map(device, range(8)))
+    return dict(devices=states, all_idle=states == ['IDLE'] * 8)
+
+
+def environment(base):
+    # Source CANN in a child shell and retain its environment only locally.
+    candidates = [Path('/usr/local/Ascend/cann-9.2.2/set_env.sh'),
+                  Path('/usr/local/Ascend/ascend-toolkit/set_env.sh'),
+                  Path('/usr/local/Ascend/ascend-toolkit/latest/set_env.sh')]
+    setup = next((p for p in candidates if p.is_file()), None)
+    command = ('source ' + shlex.quote(str(setup)) + ' >/dev/null 2>&1; ') if setup else ''
+    p = subprocess.run(['bash', '-c', command + 'env -0'], capture_output=True, check=True, timeout=30)
+    inherited = dict(item.split('=', 1) for item in p.stdout.decode().split('\0') if '=' in item)
+    allowed = {'PATH', 'LD_LIBRARY_PATH', 'ASCEND_HOME_PATH', 'ASCEND_TOOLKIT_HOME',
+               'ASCEND_OPP_PATH', 'ASCEND_AICPU_PATH', 'TOOLCHAIN_HOME', 'TBE_IMPL_PATH',
+               'PYTHONPATH', 'LANG', 'LC_ALL', 'HOME', 'USER', 'LOGNAME',
+               'TILEXR_UDMA_ROOTINFO_PATH', 'TILEXR_PROFILING_CYCLES_PER_US',
+               'TILEXR_PROFILING_CLOCK_BASIS'}
+    env = {key: value for key, value in inherited.items() if key in allowed}
+    if not env.get('ASCEND_HOME_PATH'):
+        for p in ('/usr/local/Ascend/cann-9.2.2', '/usr/local/Ascend/ascend-toolkit/latest'):
+            if Path(p).is_dir():
+                env['ASCEND_HOME_PATH'] = p
+                break
+    cann = Path(env['ASCEND_HOME_PATH'])
+    driver = Path('/usr/local/Ascend/driver')
+    shim = base / 'driver-shim'
+    if not (driver / 'kernel/inc').is_dir():
+        include = cann / 'aarch64-linux/include/driver'
+        if include.is_dir():
+            (shim / 'kernel').mkdir(parents=True, exist_ok=True)
+            (shim / 'lib64').mkdir(exist_ok=True)
+            for dest, src in ((shim / 'kernel/inc', include),
+                              (shim / 'lib64/driver', driver / 'lib64/driver'),
+                              (shim / 'lib64/common', driver / 'lib64/common')):
+                if src.exists() and not dest.exists():
+                    dest.symlink_to(src, target_is_directory=True)
+            env['ASCEND_DRIVER_PATH'] = str(shim)
+    env['LD_LIBRARY_PATH'] = ':'.join([str(driver / 'lib64/driver'), str(driver / 'lib64/common'),
+                                     str(cann / 'aarch64-linux/lib64'), env.get('LD_LIBRARY_PATH', '')])
+    env['ASCEND_GLOBAL_LOG_LEVEL'] = '3'
+    env['ASCEND_PROCESS_LOG_PATH'] = str(base / 'plog')
+    return env
+
+
+def filter_eids(value):
+    if isinstance(value, list):
+        return [filter_eids(item) for item in value if not (
+            isinstance(item, dict) and 'addr' in item and
+            not re.fullmatch('[0-9a-fA-F]{32}', str(item['addr'])))]
+    if isinstance(value, dict):
+        return {key: filter_eids(item) for key, item in value.items()}
+    return value
+
+
+def prepare(base, cfg):
+    base.mkdir(parents=True, exist_ok=True)
+    env = environment(base)
+    root = Path(env.get('TILEXR_UDMA_ROOTINFO_PATH') or '/etc/hccl_rootinfo.json')
+    if not root.is_file():
+        raise RuntimeError('RootInfo missing: ' + str(root))
+    # The task copy excludes IPv4 entries; the shared system file is untouched.
+    write(base / 'rootinfo-eid.json', filter_eids(json.loads(root.read_text())))
+    env['TILEXR_UDMA_ROOTINFO_PATH'] = str(base / 'rootinfo-eid.json')
+    write(base / 'runtime-env.json', env)
+    manifest = dict(hostname=socket.gethostname(), rootinfo_source=str(root),
+                    rootinfo_sha256=digest(base / 'rootinfo-eid.json'), builds={})
+    manifest['cann_root'] = env['ASCEND_HOME_PATH']
+    version_file = Path('/usr/local/Ascend/driver/version.info')
+    manifest['driver_version'] = next((line.split('=', 1)[1] for line in version_file.read_text().splitlines()
+                                       if line.startswith('Version=')), 'unknown') if version_file.is_file() else 'unknown'
+    device_info = subprocess.run(['npu-smi', 'info', '-l'], capture_output=True, text=True, timeout=15, check=True)
+    write(base / 'device-list.json', dict(stdout=device_info.stdout))
+    for variant in ('multi', 'single'):
+        source = base / ('source-' + variant)
+        archive = base / (variant + '.tar.gz')
+        if digest(archive) != cfg['archives'][variant]['sha256']:
+            raise RuntimeError('source archive checksum mismatch')
+        source.mkdir(exist_ok=False)
+        with tarfile.open(archive) as tf:
+            for member in tf.getmembers():
+                target = (source / member.name).resolve()
+                if not target.is_relative_to(source.resolve()):
+                    raise RuntimeError('archive path escape')
+            tf.extractall(source)
+        build, install = base / ('build-' + variant), base / ('install-' + variant)
+        commands = [
+            ['cmake', '-S', str(source), '-B', str(build), '-DCMAKE_BUILD_TYPE=Release',
+             '-DCMAKE_INSTALL_PREFIX=' + str(install), '-DCMAKE_INSTALL_LIBDIR=lib',
+             '-DTILEXR_BUILD_UNITEST=OFF', '-DTILEXR_BUILD_RDMA=OFF',
+             '-DTILEXR_BUILD_COMBINE_HT=ON', '-DTILEXR_ENABLE_PROFILING=ON',
+             '-DTILEXR_COMBINE_HT_SIM_SEND=OFF', '-DTILEXR_COMBINE_HT_SST_FP32=OFF',
+             '-DBUILD_TESTING=ON'],
+            ['cmake', '--build', str(build), '-j', '8'],
+            ['ctest', '--test-dir', str(build), '--output-on-failure', '-R',
+             'tilexr_(combine_ht_contract|combine_ht_prefill_contract|ht_return_flow_contract|ht_prefill_contract|ht_send_visit_order)$'],
+            ['cmake', '--install', str(build)],
+        ]
+        with (base / ('build-' + variant + '.log')).open('wb') as log:
+            for command in commands:
+                log.write((shlex.join(command) + '\n').encode()); log.flush()
+                subprocess.run(command, env=env, stdout=log, stderr=subprocess.STDOUT,
+                               check=True, timeout=1800)
+        binary = install / 'bin/tilexr_combine_ht_test'
+        if not binary.is_file():
+            raise RuntimeError('installed test binary missing')
+        manifest['builds'][variant] = dict(revision=cfg['revisions'][variant],
+                                          binary_sha256=digest(binary), commands=commands)
+    ips = subprocess.run(['hostname', '-I'], capture_output=True, text=True, check=True, timeout=10).stdout.split()
+    manifest['ipv4'] = [ip for ip in ips if re.fullmatch(r'\d+\.\d+\.\d+\.\d+', ip)]
+    manifest['clock_cycles_per_us'] = env.get('TILEXR_PROFILING_CYCLES_PER_US')
+    manifest['clock_basis'] = env.get('TILEXR_PROFILING_CLOCK_BASIS')
+    write(base / 'prepared.json', manifest)
+    print('RESULT_JSON=' + json.dumps(dict(status='PREPARED', **manifest)), flush=True)
+
+
+def stop_owned(children):
+    for p in children:
+        if p.poll() is None:
+            try:
+                os.killpg(p.pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+    deadline = time.monotonic() + 10
+    while any(p.poll() is None for p in children) and time.monotonic() < deadline:
+        time.sleep(.2)
+    for p in children:
+        if p.poll() is None:
+            try:
+                os.killpg(p.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+    for p in children:
+        p.wait(timeout=10)
+
+
+def run_case(base, cfg):
+    env = json.loads((base / 'runtime-env.json').read_text())
+    case = cfg['case']
+    directory = base / 'runs' / cfg['run_id']
+    directory.mkdir(parents=True, exist_ok=False)
+    lock = (base.parent / 'ep16-device.lock').open('a+')
+    fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    state = occupancy()
+    write(directory / 'occupancy-before.json', state)
+    if not state['all_idle']:
+        print('RESULT_JSON=' + json.dumps(dict(status='NOT_STARTED_BUSY', **state)))
+        return
+    env.update(TILEXR_COMM_ID=cfg['comm_id'], TILEXR_ENABLE_UDMA='1',
+               TILEXR_UDMA_SHARED_QP_COUNT='24', TILEXR_UDMA_SHARED_QP_SIX_PORT_COUNT='16')
+    install = base / ('install-' + case['variant'])
+    env['LD_LIBRARY_PATH'] = str(install / 'lib') + ':' + env.get('LD_LIBRARY_PATH', '')
+    children, logs = [], []
+    deadline = time.monotonic() + cfg['case_timeout']
+    try:
+        for device in range(8):
+            rank = cfg['rank_start'] + device
+            rank_dir = directory / ('rank-' + str(rank))
+            rank_dir.mkdir()
+            command = [str(install / 'bin/tilexr_combine_ht_test'), '--mode', 'pipeline',
+                       '--world', '16', '--rank', str(rank), '--device', str(device),
+                       '--domain', str(cfg['domain']), '--tokens', '8192', '--hidden', '7168',
+                       '--topk', '6', '--experts', '256', '--routes', str(base / 'routes.u8'),
+                       '--iterations', str(cfg['iterations']), '--intra-cores', '4', '--inter-cores', '4',
+                       '--reducers', '32', '--peer-slots', '2', '--port0-jetties', '2',
+                       '--port1-jetties', '1', '--batch-rounds', '1', '--visit-policy', '0',
+                       '--rotate-start-by-chunk', '0', '--wait', '0', '--splits', '1',
+                       '--chunk', str(case['chunk']), '--final-blocks', str(case['final_blocks']),
+                       '--final-reduce-pipeline', str(case['dedicated'])]
+            if cfg['profile']:
+                command += ['--profile', str(rank_dir / 'capture')]
+            write(rank_dir / 'meta.json', dict(command=command, rank=rank, device=device,
+                                              revision=cfg['revision'], hostname=socket.gethostname()))
+            log = (rank_dir / 'stdout.log').open('wb'); logs.append(log)
+            children.append(subprocess.Popen(command, env=env, stdout=log,
+                                             stderr=subprocess.STDOUT, start_new_session=True))
+        write(directory / 'receipt.json', dict(status='RUNNING', pids=[p.pid for p in children], config=cfg))
+        while any(p.poll() is None for p in children):
+            if any(p.poll() not in (None, 0) for p in children):
+                raise RuntimeError('rank failure; inspect task-local rank logs')
+            if time.monotonic() > deadline:
+                raise TimeoutError('case deadline')
+            time.sleep(.5)
+        if any(p.returncode for p in children):
+            raise RuntimeError('rank exit failure')
+    finally:
+        stop_owned(children)
+        for log in logs:
+            log.close()
+        write(directory / 'receipt.json', dict(status='EXITED', exit_codes=[p.returncode for p in children], config=cfg))
+        lock.close()
+    print('RESULT_JSON=' + json.dumps(dict(status='COMPLETE', run_id=cfg['run_id'], ranks=8)), flush=True)
+
+
+def pack(base, cfg):
+    run = base / 'runs' / cfg['run_id']
+    archive = base / (cfg['run_id'] + '.tar.gz')
+    with tarfile.open(archive, 'w:gz', compresslevel=1) as tf:
+        for path in sorted(run.rglob('*')):
+            if not path.is_file():
+                continue
+            if path.suffix == '.records':
+                if cfg.get('selected_iteration') is None or not path.name.endswith(
+                        '.round' + str(cfg['selected_iteration']) + '.records'):
+                    continue
+            tf.add(path, arcname=str(Path(run.name) / path.relative_to(run)))
+    print('RESULT_JSON=' + json.dumps(dict(path=str(archive), sha256=digest(archive), bytes=archive.stat().st_size)))
+
+
+def main():
+    os.umask(0o077)
+    parser = argparse.ArgumentParser()
+    parser.add_argument('action', choices=['prepare', 'occupancy', 'run', 'pack'])
+    parser.add_argument('--base', type=Path, required=True)
+    parser.add_argument('--config', type=Path)
+    args = parser.parse_args()
+    cfg = json.loads(args.config.read_text()) if args.config else {}
+    if args.action == 'occupancy':
+        print('RESULT_JSON=' + json.dumps(occupancy()))
+    else:
+        {'prepare': prepare, 'run': run_case, 'pack': pack}[args.action](args.base, cfg)
+
+
+if __name__ == '__main__':
+    main()
