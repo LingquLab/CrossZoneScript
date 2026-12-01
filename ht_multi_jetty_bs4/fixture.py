@@ -24,7 +24,7 @@ shared_fixture.TOKENS = TOKENS
 
 
 
-def build_rank(rank, abi, raw, prefill, modules, schedule):
+def build_rank(rank, abi, raw, prefill, modules, schedule, profiling=False):
     _, runtime = modules
     base = rank * runtime.GM_BYTES
     addresses = {name: base + address for name, address in (runtime.BASES | config.EXTRA).items()}
@@ -91,6 +91,10 @@ def build_rank(rank, abi, raw, prefill, modules, schedule):
         'serverMask': addresses['server_mask'], 'output': addresses['output'],
         'finalStatus': status_addr + 1024,
     }
+    if profiling:
+        addresses['profile'] = base + PROFILE_ADDRESS
+        images['profile'] = profile_binding(addresses['profile'], BLOCKS)
+        pointers['local.profiling'] = addresses['profile']
     assert pointers.keys() <= values.keys()
     for field in fields:
         if field['name'] in pointers:
@@ -121,6 +125,8 @@ def build_rank(rank, abi, raw, prefill, modules, schedule):
         assert name == 'status' or not any(workspace[offset:offset + size]), (rank, name)
         exports[name] = dict(addr=workspace_address + offset, size=size)
     exports['output'] = dict(addr=addresses['output'], size=len(golden['output']))
+    if profiling:
+        exports['profile'] = dict(addr=addresses['profile'], size=len(images['profile']))
     memory = [dict(name=name, addr=addresses[name], data=image) for name, image in images.items()]
     guards = []
     for name in ('workspace', 'output'):

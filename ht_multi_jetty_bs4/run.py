@@ -17,10 +17,15 @@ from ssh_transport import HOST
 
 options = json.loads(Path(sys.argv[2]).read_text()) if sys.argv[1:2] == ['--args-file'] else {}
 poll_ab = options.get('poll_ab', False)
-identity = json.loads((here / ('poll-ab.json' if poll_ab else 'identity.json')).read_text())
-case = 'ht-multi-jetty-5aa7882e-ep64-bs4-fp32-poll-ab' if poll_ab else 'ht-multi-jetty-5aa7882e-ep64-bs4-fp32-run2'
+profile = bool(options.get('profile'))
+manifest_name = 'latest-profile.json' if profile else 'poll-ab.json' if poll_ab else 'identity.json'
+identity = json.loads((here / manifest_name).read_text())
+if profile:
+    case = f"ht-multi-jetty-{identity['revision'][:8]}-ep64-bs4-fp32-profile"
+else:
+    case = 'ht-multi-jetty-5aa7882e-ep64-bs4-fp32-poll-ab' if poll_ab else 'ht-multi-jetty-5aa7882e-ep64-bs4-fp32-run2'
 entry = 'tilexr_ht_pipeline_sst'
-timeout = 1800
+timeout = 3600 if profile else 1800
 prefix = (root / 'inter_server/run_mte_t4_remote.py').read_text().rsplit('if __name__ == ', 1)[0]
 phase = (root / 'ht_four_stage/local_phases.py').read_text()
 phase = phase.replace('"--timeout", "540"', f'"--timeout", "{timeout}"').replace(
@@ -61,19 +66,25 @@ for name in ('unified-result.json', 'phase-summary.json', 'stage-error.json'):
 print(json.dumps(result, separators=(',', ':')))
 '''
 else:
-    data = (here / ('poll-ab.o.gz' if poll_ab else 'pipeline.o.gz')).read_bytes()
+    data = (here / ('poll-ab.o.gz' if poll_ab or profile else 'pipeline.o.gz')).read_bytes()
     plans = (here / 'plans.zip').read_bytes()
     assert hashlib.sha256(gzip.decompress(data)).hexdigest() == identity['kernel_sha256']
     assert hashlib.sha256(plans).hexdigest() == identity['plans_sha256']
     fields = ('gather', 'gather_ready', 'partial', 'ready', 'local_ready', 'returned', 'completed', 'output', 'status')
+    export_fields = fields + ('profile',) if profile else fields
     exports = (support / 'exports.py').read_text().replace(
         '("returned", "completed", "status", "output")', repr(fields)).replace(
-        '{"returned", "completed", "status", "output"}', repr(set(fields)))
+        '{"returned", "completed", "status", "output"}', repr(set(export_fields)))
+    if profile:
+        loop = '        for name, target in row["exports"].items():'
+        assert exports.count(loop) == 1
+        exports = exports.replace(loop, loop + '\n            if name == "profile":\n                continue')
     checker = (shared / 'check.py').read_text().replace('reduce=(32,8,4)', 'reduce=(96,8,4)')
     request = dict(revision=identity['revision'], object=base64.b64encode(data).decode(),
                    plans=base64.b64encode(plans).decode(), plans_sha256=identity['plans_sha256'],
                    exports=exports, checker=checker, loader=(root / 'ht_shared_ready/loader.py').read_text())
     request['variant'] = identity.get('variant')
+    request['profiling'] = profile
     request['source_diff_sha256'] = identity.get('source_diff_sha256')
     prepare = (support / 'prepare.py').read_text().replace(
         '"tilexr_moonep_combine_ht_kernel"}', f'"{entry}"}}').replace('chip["block_dim"] == 16', 'chip["block_dim"] == 48')
@@ -98,15 +109,16 @@ else:
     fixture = (here / 'fixture.py').read_text()
     fixture = fixture[fixture.index('ENTRY = '):]
     green = (shared / 'green.py').read_text().split('\ndef main(', 1)[0].replace('    import runtime\n','')
-    green = green.replace('(native,runtime))', "(native,runtime),plans.read(f'{rank}/schedule'))")
+    green = green.replace('(native,runtime))', "(native,runtime),plans.read(f'{rank}/schedule'), PROFILE)")
     source = '\n'.join((
         prefix, prepare, phase,
         f'for name, body in {modules!r}.items():\n'
         '    module = type(sys)(name)\n'
         '    exec(compile(body, name, "exec"), module.__dict__)\n'
         '    globals()[name] = module\n',
+        (root / 'ht_tunable_workspace/profile.py').read_text() if profile else '',
         fixture, f'CASE = {case!r}\nKERNEL_SHA256 = {identity["kernel_sha256"]!r}\n'
-        'TOKENS = 4\nHIDDEN = 128\nCHUNKS = 4\n', green,
+        f'TOKENS = 4\nHIDDEN = 128\nCHUNKS = 4\nPROFILE = {profile!r}\n', green,
         (here / 'cq_diagnose.py').read_text() if poll_ab else '',
         '''
 from time import monotonic
@@ -133,12 +145,12 @@ def run(request):
                     break
         result.update(revision=request['revision'], tokens=TOKENS, hidden=HIDDEN, chunks=CHUNKS,
                       blocks=BLOCKS, physical_qps_per_port=16, jetties_per_owner_per_port=1,
-                      send_policy='Natural', local_source_first=False, profiling=False)
+                      send_policy='Natural', local_source_first=False, profiling=request['profiling'])
         if request['variant']:
             result.update(variant=request['variant'], source_diff_sha256=request['source_diff_sha256'],
                           plans_sha256=request['plans_sha256'])
         write_json(case / 'unified-result.json', result)
-        if request['variant']:
+        if request['variant'] and not request['profiling']:
             try:
                 counts = audit(case, KERNEL_SHA256)
                 result['cq_analysis'] = {k: counts[k] for k in ('inventory', 'cq', 'by_chunk', 'missing_patterns')}
