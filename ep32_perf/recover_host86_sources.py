@@ -25,6 +25,7 @@ def main():
  env=dict(os.environ);env['GIT_TERMINAL_PROMPT']='0'
  def git(args):
   r=subprocess.run(['git']+list(map(str,args)),capture_output=True,timeout=180,env=env)
+  with (work/'git-operations.log').open('ab') as log: log.write(r.stdout+r.stderr)
   assert r.returncode==0,'controller Git operation failed (see local recovery log)'
   return r.stdout.decode().strip()
  git(['init','--bare',repo])
