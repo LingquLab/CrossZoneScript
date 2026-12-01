@@ -250,6 +250,7 @@ class Controller:
             self.state = previous
             self.state['status'] = 'PREPARING'
             self.state['recovery_evidence'] = str(evidence)
+            self.state['remote'] = self.remote
         self.save()
 
     def save(self):
@@ -258,25 +259,32 @@ class Controller:
     def log(self, name):
         return self.root / (name + '.log')
 
+    def remote_for(self, host):
+        if host not in HOSTS:
+            raise ValueError('host outside authorized inventory')
+        return self.remote + '/hosts/' + host
+
     def scp_to(self, host, path, dest):
         execute(SCP + [str(path), host + ':' + dest], self.log('upload-' + host + '-' + Path(path).name), 300)
 
     def worker_call(self, host, action, config=None, timeout=60):
         # Use unique names under parallel calls; callers provide a per-host/action/run identity.
         tag = host + '-' + action + '-' + (config or {}).get('run_id', 'setup')
-        command = ['python3', self.remote + '/worker.py', action, '--base', self.remote]
+        base = self.remote_for(host)
+        command = ['python3', base + '/worker.py', action, '--base', base]
         if config is not None:
             local = self.root / (tag + '.json'); dump(local, config)
-            remote = self.remote + '/' + tag + '.json'; self.scp_to(host, local, remote)
+            remote = base + '/' + tag + '.json'; self.scp_to(host, local, remote)
             command += ['--config', remote]
         output = execute(SSH + [host, shlex.join(command)], self.log(tag), timeout)
         return json_result(output)
 
     def deploy(self, host):
-        execute(SSH + [host, 'mkdir -p ' + shlex.quote(self.remote)], self.log('mkdir-' + host), 30)
+        base = self.remote_for(host)
+        execute(SSH + [host, 'mkdir -p ' + shlex.quote(base)], self.log('mkdir-' + host), 30)
         for name in ('multi.tar.gz', 'single.tar.gz', 'routes.u8'):
-            self.scp_to(host, self.root / name, self.remote + '/' + name)
-        self.scp_to(host, self.worker, self.remote + '/worker.py')
+            self.scp_to(host, self.root / name, base + '/' + name)
+        self.scp_to(host, self.worker, base + '/worker.py')
         cfg = dict(revisions=REVISIONS, archives=self.state['archives'])
         return self.worker_call(host, 'prepare', cfg, timeout=7600)
 

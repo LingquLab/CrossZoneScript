@@ -83,7 +83,7 @@ def environment(base):
             for dest, src in ((shim / 'kernel/inc', include),
                               (shim / 'lib64/driver', driver / 'lib64/driver'),
                               (shim / 'lib64/common', driver / 'lib64/common')):
-                if src.exists() and not dest.exists():
+                if src.exists() and not os.path.lexists(dest):
                     dest.symlink_to(src, target_is_directory=True)
             env['ASCEND_DRIVER_PATH'] = str(shim)
     env['LD_LIBRARY_PATH'] = ':'.join([str(driver / 'lib64/driver'), str(driver / 'lib64/common'),
@@ -141,9 +141,22 @@ def prepare(base, cfg):
              '-DTILEXR_BUILD_COMBINE_HT=ON', '-DTILEXR_ENABLE_PROFILING=ON',
              '-DTILEXR_COMBINE_HT_SIM_SEND=OFF', '-DTILEXR_COMBINE_HT_SST_FP32=OFF',
              '-DBUILD_TESTING=ON'],
-            ['cmake', '--build', str(build), '-j', '8'],
+            ['cmake', '--build', str(build), '--target', 'tilexr_combine_ht_test',
+             'tilexr_combine_ht_prefill_contract', 'tilexr_ht_return_flow_contract',
+             'tilexr_ht_prefill_contract', '-j', '8'],
+            # The single branch's derived aggregate fixture requires C++17.
+            # Compile this Host-only contract separately, without changing candidate sources.
+            ['c++', '-std=c++17', '-O2', '-I' + str(source / 'include'),
+             '-I' + str(source / 'src/ep/combine_ht'),
+             str(source / 'tests/ep/ht_send_visit_order.cpp'),
+             '-o', str(build / 'ht-send-visit-order-cxx17')],
+            [str(build / 'ht-send-visit-order-cxx17')],
+            [env.get('CXX', 'c++'), '-std=c++17', '-I' + str(source / 'include'),
+             '-I' + str(source / 'src/ep/combine_ht'),
+             str(source / 'tests/ep/ht_send_visit_order.cpp'), '-o', str(build / 'ht_send_visit_order_cxx17')],
+            [str(build / 'ht_send_visit_order_cxx17')],
             ['ctest', '--test-dir', str(build), '--output-on-failure', '-R',
-             'tilexr_(combine_ht_contract|combine_ht_prefill_contract|ht_return_flow_contract|ht_prefill_contract|ht_send_visit_order)$'],
+             'tilexr_(combine_ht_contract|combine_ht_prefill_contract|ht_return_flow_contract|ht_prefill_contract)$'],
             ['cmake', '--install', str(build)],
         ]
         with (base / ('build-' + variant + '.log')).open('wb') as log:
@@ -189,7 +202,7 @@ def run_case(base, cfg):
     case = cfg['case']
     directory = base / 'runs' / cfg['run_id']
     directory.mkdir(parents=True, exist_ok=False)
-    lock = (base.parent / 'ep16-device.lock').open('a+')
+    lock = (base / 'ep16-device.lock').open('a+')
     fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
     state = occupancy()
     write(directory / 'occupancy-before.json', state)
