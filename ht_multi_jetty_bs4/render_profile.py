@@ -18,7 +18,7 @@ FINAL = 13 << 28
 INTER = (15 << 28) | (1 << 27)
 INTER_MASK = (1 << 22) - 1
 STAGE_NOTES = {
-    'Gather': 'First ChunkSendBegin to last ChunkSendEnd, before the final Gather CQ drain.',
+    'Gather': 'First ChunkSendBegin to last ChunkSendEnd, before the final Gather CQ drain. The self lane has no Gather sends.',
     'GatewayReduce': 'ReduceBegin to last GatewayReadyPublished, including dependency checks and writes.',
     'LocalReturn': 'First ReturnWaitBegin to ReturnDrainEnd, including waits, sends and CQ drain.',
     'InterServerSend': 'InterSendBegin to InterSendEnd, including waits, sends and CQ drain.',
@@ -113,22 +113,25 @@ def paired(lane, start, end, by_payload=False):
 
 
 def envelope(tags, start, end):
+    assert tags[start] and tags[end], (start, end, len(tags[start]), len(tags[end]))
     begin = tags[start][0]
     finish = tags[end][-1]
     assert begin[0] <= finish[0], (start, end)
     return begin[0], finish[0], begin[1], finish[1], {}
 
 
-def lane_intervals(aiv, lane):
+def lane_intervals(rank, aiv, lane):
     tags = defaultdict(list)
     for tick, event in lane:
         tags[marker(event)[0]].append((tick, event))
     result = []
     if aiv < 8:
-        result.append(('Gather', envelope(tags, 'ChunkSendBegin', 'ChunkSendEnd')))
         result.append(('LocalReturn', envelope(tags, 'ReturnWaitBegin', 'ReturnDrainEnd')))
         chunks = paired(lane, 'ChunkSendBegin', 'ChunkSendEnd')
-        assert len(chunks) == CHUNKS, (aiv, len(chunks))
+        expected_chunks = 0 if aiv == rank % 8 else CHUNKS
+        assert len(chunks) == expected_chunks, (rank, aiv, len(chunks), expected_chunks)
+        if chunks:
+            result.append(('Gather', envelope(tags, 'ChunkSendBegin', 'ChunkSendEnd')))
         for chunk, (start, end, first, last, _) in enumerate(chunks):
             result.append(('Gather chunk', (start, end, first, last, {'chunk': chunk})))
         result.extend(('LocalReturn wait for GatewayReduce', interval) for interval in
@@ -181,13 +184,18 @@ def render_profile(case, revision, digest):
         sectors += count
         missing += len(missing_states)
         for aiv, lane in records(image, missing_states):
-            slices = lane_intervals(aiv, lane)
+            try:
+                slices = lane_intervals(rank, aiv, lane)
+            except AssertionError as error:
+                raise AssertionError((rank, aiv, error.args[0] if error.args else 'missing markers')) from error
             lanes.append((rank, aiv, lane, slices))
             for name, (start, end, first, last, detail) in slices:
                 stage_samples[name].append((start, end, rank, aiv, first, last, detail))
     assert len(lanes) == WORLD * BLOCKS
-    assert {name: len(stage_samples[name]) for name in STAGE_NOTES} == {
-        'Gather': 512, 'GatewayReduce': 512, 'LocalReturn': 512, 'InterServerSend': 1024, 'FinalReduce': 64}
+    sample_counts = {name: len(stage_samples[name]) for name in STAGE_NOTES}
+    assert sample_counts == {
+        'Gather': 448, 'GatewayReduce': 512, 'LocalReturn': 512, 'InterServerSend': 1024, 'FinalReduce': 64}, (
+            'stage sample counts', sample_counts)
     origin = min(lane[0][0] for _, _, lane, _ in lanes)
     output = case/'profile-export'
     output.mkdir(exist_ok=True)
