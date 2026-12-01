@@ -68,6 +68,17 @@ def clean_label(value):
     return ''
 
 
+def address_word(value):
+    if type(value) is int:
+        return value
+    if isinstance(value, str):
+        try:
+            return int(value, 16 if value.lower().startswith('0x') else 10)
+        except ValueError:
+            pass
+    return None
+
+
 def trace_for(lane):
     path = ba_traces[lane['rank']]
     size = path.stat().st_size
@@ -78,9 +89,12 @@ def trace_for(lane):
     except (UnicodeDecodeError, json.JSONDecodeError):
         return {'bytes': size, 'json_complete': False}
     events = event_list(doc)
-    sample = next((event for event in events if isinstance(event, dict)), {})
     matches = Counter()
     names = Counter()
+    fields_seen = Counter()
+    address_hits = Counter()
+    cq_offset = 0x1A00000000 + (lane['peer'] * 40 + lane['slot']) * 16384 * 64 + lane['cq_tail'] * 64
+    cq_addresses = {cq_offset, lane['rank'] * 0x2000000000 + cq_offset}
     for event in events:
         if not isinstance(event, dict):
             continue
@@ -91,11 +105,18 @@ def trace_for(lane):
         if not isinstance(fields, dict):
             continue
         for key, value in fields.items():
+            if clean_label(key):
+                fields_seen[key] += 1
+            if re.search(r'addr', key, re.IGNORECASE):
+                address = address_word(value)
+                if address in cq_addresses:
+                    address_hits[label] += 1
             if re.search(r'(?i)(wq|qp|sq|cq).*?(n|id|num|idx)$', key) and str(value) == str(lane['wqn']):
                 matches[label] += 1
-    return {'bytes': size, 'events': len(events), 'event_keys': sorted(filter(None, map(clean_label, sample))),
+    return {'bytes': size, 'events': len(events), 'arg_keys': fields_seen.most_common(20),
             'doc_keys': sorted(filter(None, map(clean_label, doc)))[:12] if isinstance(doc, dict) else [],
-            'event_names': names.most_common(8), 'wqn_event_names': matches.most_common(8)}
+            'event_names': names.most_common(8), 'wqn_event_names': matches.most_common(8),
+            'next_cqe_address_hits': address_hits.most_common(8)}
 
 
 pending = [lane for lane in lanes if lane.get('sq_head', 0) > lane.get('sq_tail', 0)]
