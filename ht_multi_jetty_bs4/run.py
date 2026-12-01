@@ -34,7 +34,11 @@ prefix = (root / 'inter_server/run_mte_t4_remote.py').read_text().rsplit('if __n
 phase = (root / 'ht_four_stage/local_phases.py').read_text()
 phase = phase.replace('"--timeout", "540"', f'"--timeout", "{timeout}"').replace(
     'timeout=600)', f'timeout={timeout + 90})')
-if options.get('return_tail'):
+if options.get('crash_evidence'):
+    assert queue_probe
+    source = '\n'.join((prefix, (here / 'crash_evidence.py').read_text(),
+                        f'print(json.dumps(inspect_crash(MOUNT / {case!r}, {identity["kernel_sha256"]!r})))'))
+elif options.get('return_tail'):
     source = '\n'.join((prefix, (here / 'tail_diagnose.py').read_text(),
                         f'inspect_return_tail(MOUNT / {case!r})'))
 elif options.get('diagnose_cq'):
@@ -193,7 +197,8 @@ ssh = ['ssh', '-T', '-o', 'StrictHostKeyChecking=yes', '-o', 'ConnectTimeout=10'
        'PreferredAuthentications=password', '-o', 'PubkeyAuthentication=no', HOST, 'python3', '-']
 with askpass_environment() as env:
     result = subprocess.run(ssh, input=source.encode(), env=env, capture_output=True,
-                            timeout=360 if options.get('diagnose_cq') or options.get('return_tail') else 90 if options.get('status') else timeout + 250)
+                            timeout=360 if options.get('diagnose_cq') or options.get('return_tail')
+                            else 90 if options.get('status') or options.get('crash_evidence') else timeout + 250)
 if result.returncode:
     print(json.dumps({'ssh_exit': result.returncode, 'stderr_bytes': len(result.stderr)}))
 else:
