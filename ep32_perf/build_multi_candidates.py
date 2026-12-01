@@ -21,29 +21,39 @@ def validate_multi_build_args(args):
         assert cfg['label'] not in seen_labels, 'duplicate label: ' + cfg['label']
         seen_labels.add(cfg['label'])
         normalized.append(cfg)
-    return {'candidates': normalized}
+    hosts = args.get('hosts', HOSTS)
+    assert isinstance(hosts, list) and hosts and len(set(hosts)) == len(hosts)
+    assert all(h in HOSTS for h in hosts)
+    return {'candidates': normalized, 'hosts': hosts}
 
 
 def main():
     parsed = validate_multi_build_args(boc.load_args())
+    hosts = parsed['hosts']
     perf_assets = pathlib.Path(__file__).resolve().parent
     opt_assets = perf_assets.parent / 'opt_native93'
     pins = json.loads((opt_assets / 'pins.json').read_text(encoding='utf-8'))
 
     state = pathlib.Path('D:/code-project/harness/plugins/cross-zone-development/.state/b62d45ee-064f-4028-a400-c89df48a7829')
     series = state / 'cann93-deepep-f958288f'
+    receipt_id = boc.load_args().get('receipt_id')
+    assert isinstance(receipt_id, str) and re.fullmatch(r'[a-z0-9_-]{1,70}', receipt_id)
+    once = series / (receipt_id + '-once.json')
+    with once.open('x', encoding='utf-8') as f:
+        json.dump({'hosts': hosts, 'candidates': parsed['candidates'], 'status': 'CLAIMED'}, f)
     batch_tag = uuid.uuid4().hex[:10]
     batch_name = 'cann93-multi-' + batch_tag
     batch_archive = series / batch_name
     batch_archive.mkdir()
     batch_marker_name = batch_name + '-active.json'
     batch_marker = series / batch_marker_name
+    once.write_text(json.dumps({'hosts': hosts, 'batch_marker': str(batch_marker), 'status': 'CLAIMED'}), encoding='utf-8')
 
     rows = json.loads((series / 'cann93-all-source-5ce4548d/server86-source-resume-results-45ab0392.json').read_text(encoding='utf-8'))
     byhost = {x['host']: x['result'] for x in rows}
-    assert all(byhost[h]['status'] == 'FRESH_CANN93_SHMEM_NATIVE_RUNTIME_CPU_PASS' and byhost[h]['CPU']['CANN']['version'] == '9.3.0' for h in HOSTS)
-    expected_libs = byhost[HOSTS[0]]['CPU']['bundled_libraries']
-    assert len(expected_libs) == 4 and expected_libs == byhost[HOSTS[1]]['CPU']['bundled_libraries']
+    assert all(byhost[h]['status'] == 'FRESH_CANN93_SHMEM_NATIVE_RUNTIME_CPU_PASS' and byhost[h]['CPU']['CANN']['version'] == '9.3.0' for h in hosts)
+    expected_libs = byhost[hosts[0]]['CPU']['bundled_libraries']
+    assert len(expected_libs) == 4 and all(expected_libs == byhost[h]['CPU']['bundled_libraries'] for h in hosts)
 
     deployment = {x['host']: x['result'] for x in json.loads((series / 'monitor-deployment.json').read_text(encoding='utf-8'))}
     m = runpy.run_path(str(state / 'productfa10-performance-driver.py'))
@@ -121,11 +131,11 @@ def main():
                 return {'host': host, 'transport_error': type(exc).__name__ + ': ' + str(exc)[-600:], 'root': root, 'replay_allowed': False}
 
         with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
-            results = list(pool.map(one, HOSTS))
+            results = list(pool.map(one, hosts))
 
         results_file = archive / 'full-build-results.json'
         results_file.write_text(json.dumps(results, indent=2), encoding='utf-8')
-        passed = len(results) == 2 and all(
+        passed = len(results) == len(hosts) and all(
             x.get('result', {}).get('status') == 'SINGLE_CANDIDATE_FRESH_CANN93_CPU_PASS'
             and x.get('result', {}).get('protected_state_unchanged') is True
             for x in results
