@@ -236,12 +236,16 @@ class Controller:
         self.wait_budget = args.get('wait_seconds', 21600)
         self.state = dict(status='PREPARING', session=SESSION, revisions=REVISIONS, remote=self.remote,
                           green_output=str(root), completed_cases=[], traces=[], cases=make_cases())
-        if args.get('resume_prepare'):
+        if args.get('resume_prepare') or args.get('resume_wait'):
             previous = json.loads((root / 'state.json').read_text(encoding='utf-8'))
             if (previous.get('session') != SESSION or previous.get('revisions') != REVISIONS or
                     previous.get('status') != 'STOPPED' or previous.get('completed_cases') or
                     previous.get('traces') or list(root.glob('*.claimed.json'))):
                 raise RuntimeError('prepare-only recovery cannot resume claimed or completed NPU work')
+            if args.get('resume_wait') and (previous.get('error_type') != 'TimeoutError' or
+                    previous.get('detail') != 'waiting for two fully idle eight-device hosts' or
+                    len(previous.get('prepared', {})) < 2):
+                raise RuntimeError('wait recovery requires a confirmed idle-wait timeout and ready builds')
             evidence = root / ('recovery-evidence-' + time.strftime('%Y%m%d-%H%M%S'))
             evidence.mkdir()
             shutil.copy2(root / 'state.json', evidence / 'state.json')
@@ -251,6 +255,8 @@ class Controller:
             self.state['status'] = 'PREPARING'
             self.state['recovery_evidence'] = str(evidence)
             self.state['remote'] = self.remote
+            self.state.pop('error_type', None)
+            self.state.pop('detail', None)
         self.save()
 
     def save(self):
@@ -287,6 +293,11 @@ class Controller:
         self.scp_to(host, self.worker, base + '/worker.py')
         cfg = dict(revisions=REVISIONS, archives=self.state['archives'])
         return self.worker_call(host, 'prepare', cfg, timeout=7600)
+
+    def validate_prepared(self, host, expected):
+        self.scp_to(host, self.worker, self.remote_for(host) + '/worker.py')
+        return self.worker_call(host, 'validate', dict(expected=expected, revisions=REVISIONS,
+                                archives=self.state['archives'], routes_sha256=self.state['routes_sha256']), timeout=300)
 
     def idle_hosts(self, hosts):
         def query(host):
@@ -385,7 +396,7 @@ class Controller:
         self.save()
 
     def main(self):
-        if self.args.get('resume_prepare'):
+        if self.args.get('resume_prepare') or self.args.get('resume_wait'):
             for variant in REVISIONS:
                 if sha(self.root / (variant + '.tar.gz')) != self.state['archives'][variant]['sha256']:
                     raise ValueError('saved source archive changed')
@@ -401,7 +412,12 @@ class Controller:
         self.save()
         prepared, failures = {}, {}
         with futures.ThreadPoolExecutor(max_workers=3) as pool:
-            jobs = {pool.submit(self.deploy, host): host for host in HOSTS}
+            if self.args.get('resume_wait'):
+                saved = dict(self.state['prepared'])
+                jobs = {pool.submit(self.validate_prepared, host, saved[host]): host
+                        for host in HOSTS if host in saved}
+            else:
+                jobs = {pool.submit(self.deploy, host): host for host in HOSTS}
             for job in futures.as_completed(jobs):
                 host = jobs[job]
                 try:
@@ -454,8 +470,8 @@ def main():
     # Some callers provide a wrapper; Bridge normally supplies execution.args itself.
     if 'args' in args and isinstance(args['args'], dict):
         args = args['args']
-    if args.get('resume_prepare'):
-        name = args['resume_prepare']
+    if args.get('resume_prepare') or args.get('resume_wait'):
+        name = args.get('resume_prepare') or args['resume_wait']
         if not re.fullmatch(r'fp8-ep16-\d{8}-\d{6}', name):
             raise ValueError('invalid prepare recovery directory')
         root = Path.cwd() / name

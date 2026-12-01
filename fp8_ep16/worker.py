@@ -212,6 +212,30 @@ def prepare(base, cfg):
     print('RESULT_JSON=' + json.dumps(dict(status='PREPARED', **manifest)), flush=True)
 
 
+def validate(base, cfg):
+    manifest = json.loads((base / 'prepared.json').read_text())
+    if manifest != {key: value for key, value in cfg['expected'].items() if key != 'status'}:
+        raise RuntimeError('prepared manifest differs from saved controller evidence')
+    if manifest['hostname'] != socket.gethostname() or list((base / 'runs').glob('*')):
+        raise RuntimeError('host identity changed or NPU run directory already exists')
+    if digest(base / 'routes.u8') != cfg['routes_sha256']:
+        raise RuntimeError('saved routes changed')
+    if digest(base / 'rootinfo-eid.json') != manifest['rootinfo_sha256']:
+        raise RuntimeError('saved RootInfo changed')
+    actual_rootinfo = filter_eids(json.loads(Path(manifest['rootinfo_source']).read_text()))
+    if actual_rootinfo != json.loads((base / 'rootinfo-eid.json').read_text()):
+        raise RuntimeError('current host RootInfo no longer matches prepared environment')
+    for variant in ('multi', 'single'):
+        archive = base / (variant + '.tar.gz')
+        binary = base / ('install-' + variant) / 'bin/tilexr_combine_ht_test'
+        if (manifest['builds'][variant]['revision'] != cfg['revisions'][variant] or
+                digest(binary) != manifest['builds'][variant]['binary_sha256'] or
+                digest(archive) != cfg['archives'][variant]['sha256']):
+            raise RuntimeError('prepared candidate identity changed')
+        ensure_source(base / ('source-' + variant), archive)
+    print('RESULT_JSON=' + json.dumps(dict(status='PREPARED', **manifest)), flush=True)
+
+
 def stop_owned(children):
     for p in children:
         if p.poll() is None:
@@ -308,7 +332,7 @@ def pack(base, cfg):
 def main():
     os.umask(0o077)
     parser = argparse.ArgumentParser()
-    parser.add_argument('action', choices=['prepare', 'occupancy', 'run', 'pack'])
+    parser.add_argument('action', choices=['prepare', 'validate', 'occupancy', 'run', 'pack'])
     parser.add_argument('--base', type=Path, required=True)
     parser.add_argument('--config', type=Path)
     args = parser.parse_args()
@@ -316,7 +340,7 @@ def main():
     if args.action == 'occupancy':
         print('RESULT_JSON=' + json.dumps(occupancy()))
     else:
-        {'prepare': prepare, 'run': run_case, 'pack': pack}[args.action](args.base, cfg)
+        {'prepare': prepare, 'validate': validate, 'run': run_case, 'pack': pack}[args.action](args.base, cfg)
 
 
 if __name__ == '__main__':
