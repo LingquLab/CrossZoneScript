@@ -12,7 +12,7 @@ def main():
     parser.add_argument("--args-file", required=True)
     options = parser.parse_args()
     args = json.loads(Path(options.args_file).read_text(encoding="utf-8"))
-    assert args in ({"attempt": 2}, {"attempt": 3}), "uninspected attempt"
+    assert args in ({"attempt": 2}, {"attempt": 3}, {"attempt": 4}), "uninspected attempt"
     attempt = args["attempt"]
     remote = Path(__file__).with_name("retest_ma0_send_remote.py").read_text(encoding="utf-8")
     payload = base64.b64encode(json.dumps(args).encode()).decode("ascii")

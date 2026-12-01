@@ -1,5 +1,6 @@
 """Restore absent advisory lock files, then run two retained CCU send cases."""
 from pathlib import Path
+from concurrent.futures import ThreadPoolExecutor
 import base64
 import fcntl
 import hashlib
@@ -10,11 +11,13 @@ import signal
 import stat
 import subprocess
 import sys
+import time
 
 ROOT = Path('/home/ma-user/work/pr252-b12d6fac/ma-0')
 RUNNER_SHA = 'f4b9100253256d2b0de827131b3e7fc5a952ef7d35d460886869f41a7bb5b09c'
 process = None
 interrupted = False
+active_runner = ROOT / 'dispatch_remote.py'
 
 
 def stop_owned(sig, frame):
@@ -27,17 +30,27 @@ def stop_owned(sig, frame):
             pass
 
 
-def occupancy():
-    states = []
-    for device in range(8):
-        query = subprocess.run(['npu-smi', 'info', '-t', 'proc-mem', '-i', str(device)],
-                               capture_output=True, text=True, timeout=15)
+def query_is_idle(device, code, text):
+    has_header = bool(re.search(r'^\s*NPU ID\s*:\s*' + str(device) + r'\s*$', text, re.M))
+    has_process = bool(re.search(r'Process id\s*:\s*\d+', text))
+    has_error = bool(re.search(r'\b(error|failed|invalid|unsupported)\b', text, re.I))
+    return code == 0 and has_header and not has_process and not has_error
+
+
+def occupancy(deadline=None):
+    def query(device):
+        timeout = 15 if deadline is None else max(0.1, min(15, deadline - time.monotonic()))
+        try:
+            query = subprocess.run(['npu-smi', 'info', '-t', 'proc-mem', '-i', str(device)],
+                                   capture_output=True, text=True, timeout=timeout)
+        except subprocess.TimeoutExpired:
+            return {'device': device, 'idle': False, 'queryTimedOut': True}
         pids = re.findall(r'Process id\s*:\s*(\d+)', query.stdout)
-        states.append({'device': device, 'exitCode': query.returncode,
-                       'idle': query.returncode == 0 and not pids and
-                               'No process in device.' in query.stdout,
-                       'processCount': len(pids)})
-    return states
+        return {'device': device, 'exitCode': query.returncode,
+                'idle': query_is_idle(device, query.returncode, query.stdout),
+                'processCount': len(pids)}
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        return list(pool.map(query, range(8)))
 
 
 def prepare_locks():
@@ -74,7 +87,7 @@ def run_case(name, rows, packet):
                PR252_PACKET_TOKENS=str(packet))
     command = ['bash', '-c',
                'source /usr/local/Ascend/ascend-toolkit/set_env.sh >/dev/null 2>&1 && exec python3 "$@"',
-               'ccu-retest', str(ROOT / 'dispatch_remote.py'), name,
+               'ccu-retest', str(active_runner), name,
                'pipeline-reference', 'ccu', str(rows), '2']
     with (ROOT / (name + '.stdout')).open('x') as out, (ROOT / (name + '.stderr')).open('x') as err:
         process = subprocess.Popen(command, stdout=out, stderr=err, env=env, start_new_session=True)
@@ -110,8 +123,9 @@ def validate(data, entry):
 
 
 def main():
+    global active_runner
     args = json.loads(base64.b64decode(sys.argv[1]))
-    assert args in ({'attempt': 2}, {'attempt': 3})
+    assert args in ({'attempt': 2}, {'attempt': 3}, {'attempt': 4})
     attempt = args['attempt']
     for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
         signal.signal(sig, stop_owned)
@@ -126,9 +140,9 @@ def main():
     try:
         old = json.loads((ROOT / 'runs/ccu-retest-20261201-small-r1/result.json').read_text())
         assert old['deviceTestsRun'] is False and not old.get('ownedPids'), 'prior effects need inspection'
-        if attempt == 3:
-            previous = json.loads((ROOT / 'ccu-send-retest-20261201-r2.json').read_text())
-            assert previous['deviceTestsRun'] is False and not previous['runs'], 'second attempt effects need inspection'
+        for previous_attempt in range(2, attempt):
+            previous = json.loads((ROOT / ('ccu-send-retest-20261201-r%d.json' % previous_attempt)).read_text())
+            assert previous['deviceTestsRun'] is False and not previous['runs'], 'prior attempt effects need inspection'
         runner = ROOT / 'dispatch_remote.py'
         assert hashlib.sha256(runner.read_bytes()).hexdigest() == RUNNER_SHA
         manifest = json.loads((ROOT / 'overlap-regression-r1.json').read_text())
@@ -145,8 +159,38 @@ def main():
                  ('ccu-retest-20261201-p512-r%d' % attempt, 4096, 512)]
         assert all(not (ROOT / 'runs' / name).exists() for name, rows, packet in cases)
         result['initialOccupancy'] = occupancy()
-        assert all(s['idle'] for s in result['initialOccupancy']), 'devices busy or indeterminate'
+        current = result['initialOccupancy']
+        started = time.monotonic()
+        deadline = started + (120 if attempt == 4 else 0)
+        result['occupancyObservations'] = [current]
+        while not all(s['idle'] for s in current) and time.monotonic() < deadline and not interrupted:
+            time.sleep(min(5, max(0, deadline - time.monotonic())))
+            if time.monotonic() >= deadline:
+                break
+            current = occupancy(deadline)
+            result['occupancyObservations'].append(current)
+            report.write_text(json.dumps(result, indent=2))
+        result['resourceWaitSeconds'] = round(time.monotonic() - started, 1)
+        assert not interrupted, 'interrupted while waiting for resources'
+        assert all(s['idle'] for s in current), 'devices remain busy or indeterminate after bounded wait'
         result['standardLocks'] = prepare_locks()
+        if attempt == 4:
+            # Match the status skill's exact-device-header idle format. The
+            # retained binary and its resource teardown remain unchanged.
+            source = runner.read_text()
+            old_line = "recognized=bool(pids) or 'No process in device.' in p.stdout"
+            new_line = ("recognized=bool(pids) or (bool(re.search(r'^\\s*NPU ID\\s*:\\s*'+str(device)+r'\\s*$',p.stdout,re.M)) "
+                        "and not re.search(r'\\b(error|failed|invalid|unsupported)\\b',p.stdout,re.I))")
+            assert source.count(old_line) == 1
+            isolated = ROOT / 'ccu-retest-harness-20261201-r4'
+            isolated.mkdir()
+            active_runner = isolated / 'dispatch_remote.py'
+            patched = source.replace(old_line, new_line)
+            compile(patched, str(active_runner), 'exec')
+            with active_runner.open('x') as output:
+                output.write(patched)
+            result['effectiveRunnerSha256'] = hashlib.sha256(active_runner.read_bytes()).hexdigest()
+            result['occupancyParserAdaptation'] = 'exact NPU header, successful query, no error and no process; historical runner preserved'
         for name, rows, packet in cases:
             assert not interrupted, 'interrupted before new submission'
             # If no result is recovered after launch, execution is unknown.
