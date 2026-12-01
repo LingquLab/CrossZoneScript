@@ -2,6 +2,7 @@
 """Relate incomplete intra-server lanes to their queue state in the saved snapshot."""
 
 from collections import Counter
+import re
 import struct
 import sys
 
@@ -42,10 +43,63 @@ for row in layout['ranks']:
 
 patterns = ('ba_layer_trace', 'ta_layer_trace', 'instruction_trace', 'stat_trace')
 trace_counts = Counter()
+ba_traces = {}
 for path in case.rglob('*'):
     if path.is_file():
         for pattern in patterns:
             if pattern in path.name:
                 trace_counts[pattern] += 1
+        match = re.fullmatch(r'Host(\d+)_ba_layer_trace.json', path.name)
+        if match:
+            ba_traces[int(match[1])] = path
 
-print(json.dumps({'incomplete_lanes': lanes, 'trace_counts': trace_counts}, separators=(',', ':')))
+
+def event_list(value):
+    if isinstance(value, list):
+        return value
+    if isinstance(value, dict) and isinstance(value.get('traceEvents'), list):
+        return value['traceEvents']
+    return []
+
+
+def clean_label(value):
+    if isinstance(value, str) and re.fullmatch(r'[A-Za-z0-9 ._/-]{1,64}', value):
+        return value
+    return ''
+
+
+def trace_for(lane):
+    path = ba_traces[lane['rank']]
+    size = path.stat().st_size
+    if size > 64 * 1024 * 1024:
+        return {'bytes': size, 'skipped': True}
+    try:
+        doc = json.loads(path.read_text())
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return {'bytes': size, 'json_complete': False}
+    events = event_list(doc)
+    sample = next((event for event in events if isinstance(event, dict)), {})
+    matches = Counter()
+    names = Counter()
+    for event in events:
+        if not isinstance(event, dict):
+            continue
+        label = clean_label(event.get('name'))
+        if label:
+            names[label] += 1
+        fields = event.get('args', {})
+        if not isinstance(fields, dict):
+            continue
+        for key, value in fields.items():
+            if re.search(r'(?i)(wq|qp|sq|cq).*?(n|id|num|idx)$', key) and str(value) == str(lane['wqn']):
+                matches[label] += 1
+    return {'bytes': size, 'events': len(events), 'event_keys': sorted(filter(None, map(clean_label, sample))),
+            'doc_keys': sorted(filter(None, map(clean_label, doc)))[:12] if isinstance(doc, dict) else [],
+            'event_names': names.most_common(8), 'wqn_event_names': matches.most_common(8)}
+
+
+pending = [lane for lane in lanes if lane.get('sq_head', 0) > lane.get('sq_tail', 0)]
+trace_summaries = [{'rank': lane['rank'], **trace_for(lane)} for lane in pending if lane['rank'] in ba_traces]
+
+print(json.dumps({'incomplete_lanes': lanes, 'trace_counts': trace_counts,
+                  'pending_trace_summaries': trace_summaries}, separators=(',', ':')))
