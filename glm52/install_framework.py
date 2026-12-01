@@ -12,7 +12,7 @@ import zlib
 from source_check import BASE, CONTROLLER_SHA
 
 TASK = 'glm52-prefill-framework-base'
-ITERATION = 2
+ITERATION = 3
 
 
 def main():
@@ -41,8 +41,8 @@ def main():
     launcher = 'import base64,zlib;exec(zlib.decompress(base64.b64decode(' + repr(base64.b64encode(zlib.compress(code, 9)).decode()) + ')))'
     command = ['ssh', '-T', '-n', '-o', 'BatchMode=yes', '-o', 'IdentitiesOnly=yes', '-o', 'StrictHostKeyChecking=no', '-o', 'ConnectTimeout=10', '-o', 'ServerAliveInterval=10', '-o', 'ServerAliveCountMax=3', '-i', settings['KEY'], '-p', '31815', settings['HOST'], 'python3 -c ' + shlex.quote(launcher)]
     process = subprocess.run(command, capture_output=True, text=True, timeout=2250)
-    (BASE / (TASK + '-2.stdout')).write_text(process.stdout)
-    (BASE / (TASK + '-2.stderr')).write_text(process.stderr)
+    (BASE / (TASK + '-3.stdout')).write_text(process.stdout)
+    (BASE / (TASK + '-3.stderr')).write_text(process.stderr)
     marker = 'GLM_FRAMEWORK_JSON='
     offset = process.stdout.rfind(marker)
     result['ssh_exit_code'] = process.returncode
@@ -57,7 +57,7 @@ def main():
             result['glm52-prefill-download-weights-2.json'] = json.loads(progress.read_text())
         except (ValueError, OSError):
             result['glm52-prefill-download-weights-2.json'] = {'status': 'READ_INCOMPLETE'}
-    (BASE / (TASK + '-2.json')).write_text(json.dumps(result))
+    (BASE / (TASK + '-3.json')).write_text(json.dumps(result))
     print(json.dumps(result))
     return 0 if process.returncode == 0 and result['installation'].get('status') == 'FRAMEWORK_BASE_INSTALLED' else 1
 

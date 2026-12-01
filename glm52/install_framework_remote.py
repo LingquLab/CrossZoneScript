@@ -12,7 +12,11 @@ ENV = ROOT / 'envs/glm52-v030'
 WORK = ROOT / '.deployment-f0e03742'
 assert (ENV / 'pyvenv.cfg').is_file() and 'include-system-site-packages = false' in (ENV / 'pyvenv.cfg').read_text()
 assert not (WORK / 'framework-base-1-receipt.json').exists(), 'earlier installation receipt appeared; inspect first'
-receipt = WORK / 'framework-base-2-receipt.json'
+previous = json.loads((WORK / 'framework-base-2.json').read_text())
+assert previous.get('status') == 'FAIL' and 'initial_pip_exit_code' not in previous, 'unexpected earlier installation effects'
+previous_receipt = json.loads((WORK / 'framework-base-2-receipt.json').read_text())
+assert not Path('/proc', str(previous_receipt['pid'])).exists(), 'earlier framework controller still present'
+receipt = WORK / 'framework-base-3-receipt.json'
 assert not receipt.exists(), 'inspect the existing framework installation before replay'
 receipt.write_text(json.dumps({'pid': os.getpid(), 'started_unix': time.time(), 'kernel_launch_requested': False}))
 requirements = '''torch==2.10.0 --hash=sha256:3282d9febd1e4e476630a099692b44fdc214ee9bf8ee5377732d9d9dfe5712e4
@@ -22,7 +26,7 @@ torchaudio==2.10.0 --hash=sha256:87c841a21e82703ebd4a29170c4e60c25a2b47312dc2129
 '''
 req = WORK / 'framework-base-pinned.txt'
 req.write_text(requirements)
-log = WORK / 'framework-base-2.log'
+log = WORK / 'framework-base-3.log'
 environment = {k: v for k, v in os.environ.items() if not k.startswith('PIP_')}
 environment.update({'HTTP_PROXY': 'http://proxyuk.huawei.com:8080', 'HTTPS_PROXY': 'http://proxyuk.huawei.com:8080', 'PIP_CONFIG_FILE': os.devnull, 'PIP_DISABLE_PIP_VERSION_CHECK': '1'})
 report = {'status': 'FAIL', 'kernel_launch_requested': False, 'environment': str(ENV), 'pip_log': str(log), 'runtime_import_tested': False}
@@ -50,7 +54,7 @@ try:
     probe = subprocess.run([str(ENV / 'bin/python'), '-m', 'pip', '--version'], capture_output=True, text=True, timeout=30)
     report['initial_pip_exit_code'] = probe.returncode
     if probe.returncode != 0:
-        with (WORK / 'ensurepip-2.log').open('wb') as handle:
+        with (WORK / 'ensurepip-3.log').open('wb') as handle:
             bootstrap = subprocess.run([str(ENV / 'bin/python'), '-m', 'ensurepip', '--upgrade'], stdout=handle, stderr=subprocess.STDOUT, timeout=600)
         report['ensurepip_exit_code'] = bootstrap.returncode
         assert bootstrap.returncode == 0, 'inspect ensurepip log before continuing'
@@ -67,6 +71,6 @@ try:
     report['status'] = 'FRAMEWORK_BASE_INSTALLED'
 except Exception as error:
     report['error_class'] = type(error).__name__
-(WORK / 'framework-base-2.json').write_text(json.dumps(report))
+(WORK / 'framework-base-3.json').write_text(json.dumps(report))
 print('GLM_FRAMEWORK_JSON=' + json.dumps(report))
 raise SystemExit(0 if report['status'] == 'FRAMEWORK_BASE_INSTALLED' else 1)
