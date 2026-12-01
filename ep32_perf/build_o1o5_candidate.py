@@ -1,5 +1,5 @@
 """Parameterized CPU-only build entry for O1+O5 (or any 807-descendant commit) against verified fresh CANN 9.3.0 SDK."""
-import pathlib, json, hashlib, runpy, uuid, concurrent.futures, re, sys
+import pathlib, json, hashlib, runpy, uuid, concurrent.futures, re, sys, subprocess
 
 HOSTS = ['90.90.93.83', '90.90.93.86']
 DEFAULT_REPO = 'https://github.com/qizhiliu0639/DeepEP.git'
@@ -98,9 +98,16 @@ def main():
             'CPU_PROBE': cpu_probe_src,
         }
         code = ''.join(k + '=' + repr(v) + '\n' for k, v in values.items()) + remote_src
-        outer = 'import subprocess\np=subprocess.run([' + repr(deployment[host]['agent_python']) + ',"-S","-c",' + repr(code) + '],capture_output=True,text=True,timeout=2400)\nassert p.returncode==0,p.stderr[-1200:]\nprint(p.stdout)\n'
+        outer = 'import subprocess\np=subprocess.run([' + repr(deployment[host]['agent_python']) + ',"-S","-c",' + repr(code) + '],capture_output=True,text=True,timeout=2400)\nassert p.returncode==0,"rc=%s stderr=%s" % (p.returncode, p.stderr[-1200:])\nprint(p.stdout)\n'
         try:
-            return {'host': host, 'result': m['remote'](host, outer, 2500)}
+            cmd = list(m['PRE']) + [
+                '-o', 'ServerAliveInterval=15',
+                '-o', 'ServerAliveCountMax=6',
+                'root@' + host, 'python3 -',
+            ]
+            proc = subprocess.run(cmd, input=outer, capture_output=True, text=True, timeout=2500)
+            assert proc.returncode == 0, 'ssh_rc=%s stderr=%s stdout_tail=%s' % (proc.returncode, proc.stderr[-800:], proc.stdout[-300:])
+            return {'host': host, 'result': json.loads(proc.stdout)}
         except Exception as exc:
             return {'host': host, 'transport_error': type(exc).__name__ + ': ' + str(exc)[-600:], 'root': root, 'replay_allowed': False}
 
