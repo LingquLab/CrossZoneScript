@@ -1,0 +1,7 @@
+{
+  "revision": "5aa7882e652e8299d2c59a95cd18ae4f7139721a",
+  "kernel_sha256": "4ea3d381b6522a61b1a9cedf5244a7f289fa592b96f49f53b923a851a654a067",
+  "plans_sha256": "898e85090af02a509b8be22c4a55f3501d76e2ad3d5236d7800ffaa6c49e495d",
+  "source_diff_sha256": "ce6d495ce583672d81ac4f661eaccc9e012efb2ed95eadf49661fd95675de2c8",
+  "variant": "LocalReturn synchronous CQ reclaim before SO"
+}

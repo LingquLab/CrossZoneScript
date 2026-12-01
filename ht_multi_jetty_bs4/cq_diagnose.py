@@ -51,11 +51,11 @@ def entries_for(rank, layout):
     return queues
 
 
-def audit(case):
+def audit(case, kernel_sha='0556fba34ee09e3dcbc99be267f718d0bd895f75821539c0763949b675591c20'):
     run = json.loads((case / 'unified-result.json').read_text())
     assert (run['revision'], run['kernel_sha256'], run['tokens'], run['chunks'], run['send_policy']) == (
         '5aa7882e652e8299d2c59a95cd18ae4f7139721a',
-        '0556fba34ee09e3dcbc99be267f718d0bd895f75821539c0763949b675591c20', 4, 4, 'Natural')
+        kernel_sha, 4, 4, 'Natural')
     layout = json.loads((case / 'fixture-data/trace-offsets.json').read_text())
     assert len(layout) == WORLD
     rank_queues = [entries_for(rank, layout) for rank in range(WORLD)]
