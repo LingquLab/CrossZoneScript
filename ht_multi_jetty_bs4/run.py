@@ -29,7 +29,25 @@ if options.get('status'):
 case = MOUNT / {case!r}
 result = summarize(case)
 result['exists'] = case.is_dir()
-for name in ('unified-result.json', 'stage-error.json'):
+record_path = case / 'run.json'
+if record_path.is_file():
+    record = json.loads(record_path.read_text())
+    result['timing'] = {{key: record[key] for key in ('sst_wall_seconds', 'timeout_seconds', 'returncode')
+                        if key in record}}
+for name in ('sim.log', 'check.log', 'native-runner.log'):
+    path = case / name
+    if path.is_file():
+        state = path.stat()
+        result.setdefault('logs', {{}})[name] = {{'bytes': state.st_size, 'modified': state.st_mtime}}
+if (case / 'sim.log').is_file():
+    stamps = re.findall(rb'Sim: *([0-9]+)[^\\n]*WrCQEResp', (case / 'sim.log').read_bytes())
+    result['last_cqe_stamp'] = int(stamps[-1]) if stamps else None
+listing = subprocess.run(['docker', 'ps', '--no-trunc', '--format', '{{{{.Command}}}}'],
+                         capture_output=True, timeout=15)
+result['docker_check_exit'] = listing.returncode
+needle = ('/work/inter-server-native/' + case.name + '/adapter/run.py').encode()
+result['container_running'] = any(needle in row for row in listing.stdout.splitlines()) if not listing.returncode else None
+for name in ('unified-result.json', 'phase-summary.json', 'stage-error.json'):
     if (case / name).exists():
         result[name] = json.loads((case / name).read_text())
 print(json.dumps(result, separators=(',', ':')))
