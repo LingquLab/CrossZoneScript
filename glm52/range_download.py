@@ -32,7 +32,7 @@ def retryable(error):
         return error.http_status in (408,429,500,502,503,504)
     return error.category in ('URLError','TimeoutError','IncompleteRead','ConnectionResetError',
                               'ConnectionAbortedError','RemoteDisconnected','SSLEOFError',
-                              'truncated_or_excess_range')
+                              'truncated_or_excess_range','all_download_routes_unavailable')
 
 def resume_with_retries(url,entry,path,record,stop,deadline,progress=lambda value:None,
                         retry_progress=lambda value:None,*,backoff_seconds=15,**options):
@@ -71,7 +71,7 @@ def sha_file(path):
     return digest.hexdigest()
 
 def resume_file(url, entry, path, record, stop, deadline, progress=lambda value:None,
-                *, workers=8, chunk_bytes=16777216, request_timeout=45):
+                *, workers=8, chunk_bytes=16777216, request_timeout=45, open_url=None):
     size = entry['Size']
     expected = entry['Sha256'].lower()
     total = math.ceil(size / chunk_bytes)
@@ -133,8 +133,10 @@ def resume_file(url, entry, path, record, stop, deadline, progress=lambda value:
             try:
                 request = urllib.request.Request(url, headers={'Range':f'bytes={start}-{end}',
                                                                'Accept-Encoding':'identity'})
-                with urllib.request.urlopen(request, context=ssl._create_unverified_context(),
-                                            timeout=request_timeout) as response:
+                response = (open_url(request,timeout=request_timeout) if open_url else
+                            urllib.request.urlopen(request,context=ssl._create_unverified_context(),
+                                                   timeout=request_timeout))
+                with response:
                     content_range = response.headers.get('Content-Range')
                     if response.status != 206 or content_range != f'bytes {start}-{end}/{size}':
                         if not (start == 0 and wanted == size and response.status == 200):

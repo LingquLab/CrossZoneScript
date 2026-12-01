@@ -10,6 +10,9 @@ import threading
 import time
 import unittest
 from unittest.mock import patch
+import urllib.error
+import urllib.request
+from download_routes import DownloadRoutes
 from range_download import RangeError, resume_file, resume_with_retries, retryable
 
 class RangeTests(unittest.TestCase):
@@ -101,5 +104,27 @@ class RangeTests(unittest.TestCase):
         self.assertEqual(caught.exception.category,'full_manifest_hash_mismatch')
         self.assertEqual(self.path.read_bytes(),self.data)
         self.assertTrue(self.record.is_file())
+    def test_proxy_407_switches_to_direct_and_still_checks_file_hash(self):
+        class RejectedProxy:
+            def open(self,*args,**kwargs):
+                raise urllib.error.URLError(OSError('Tunnel connection failed: 407 Proxy Authentication Required'))
+        routes=DownloadRoutes(factories={'configured_proxy':RejectedProxy,
+            'direct':lambda:urllib.request.build_opener(urllib.request.ProxyHandler({}))})
+        result=resume_file(self.url,self.entry,self.path,self.record,threading.Event(),
+                           time.monotonic()+20,workers=3,chunk_bytes=256,request_timeout=2,
+                           open_url=routes.open)
+        self.assertTrue(result['verified'])
+        self.assertEqual(routes.snapshot()['selected'],'direct')
+        self.assertGreater(routes.snapshot()['failures']['configured_proxy'],0)
+        self.assertGreater(routes.snapshot()['successes']['direct'],0)
+        self.assertEqual(self.path.read_bytes(),self.data)
+    def test_all_routes_unavailable_is_retryable_and_contains_only_error_types(self):
+        class RejectedRoute:
+            def open(self,*args,**kwargs):raise urllib.error.URLError(TimeoutError())
+        routes=DownloadRoutes(factories={'configured_proxy':RejectedRoute,'direct':RejectedRoute})
+        with self.assertRaises(RangeError) as caught:
+            routes.open(urllib.request.Request(self.url),timeout=1)
+        self.assertTrue(retryable(caught.exception))
+        self.assertEqual(len(caught.exception.details['routes']),2)
 
 if __name__=='__main__':unittest.main()

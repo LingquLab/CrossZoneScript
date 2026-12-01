@@ -14,7 +14,7 @@ assert re.fullmatch('[0-9a-fA-F]{64}', entry['Sha256']) and entry['Size'] > 0
 root = Path('/home/ma-user/work/GLM/models/GLM-5.2-w4a4c8-mxfp4')
 target = root / str(relative)
 target.parent.mkdir(parents=True, exist_ok=True)
-partial = target.with_name(target.name + '.ranges4-f0e03742.partial')
+partial = target.with_name(target.name + '.ranges5-f0e03742.partial')
 assert not target.exists() and not partial.exists(), 'inspect existing artifact before replay'
 digest = hashlib.sha256()
 count = 0
