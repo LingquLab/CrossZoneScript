@@ -8,6 +8,14 @@ exec 3>&1
 exec >>"$run_dir/build.log" 2>&1
 
 stage=source
+prepared="$run_dir/prepared"
+binary="$run_dir/install/bin/tilexr_combine_ht_test"
+if [[ -r "$prepared" && -x "$binary" ]] && [[ $(cat "$prepared") == "$revision" ]] &&
+   [[ $(git -C "$run_dir/src" rev-parse HEAD) == "$revision" ]]; then
+    sha256sum "$binary" | awk '{print "binary_sha256=" $1}' >&3
+    printf 'prepared=%s\n' "$revision" >&3
+    exit 0
+fi
 finish() {
     rc=$?
     if (( rc != 0 )); then printf 'failed_stage=%s\nexit=%s\n' "$stage" "$rc" >&3; fi
@@ -50,5 +58,6 @@ stage=install
 timeout 35 cmake --install "$run_dir/build"
 stage=host_contract
 timeout 15 "$run_dir/install/bin/tilexr_combine_ht_test" --mode host --world 16 --tokens 33 --hidden 256 --topk 4
-sha256sum "$run_dir/install/bin/tilexr_combine_ht_test" | awk '{print "binary_sha256=" $1}' >&3
+printf '%s\n' "$revision" >"$prepared"
+sha256sum "$binary" | awk '{print "binary_sha256=" $1}' >&3
 printf 'prepared=%s\n' "$revision" >&3

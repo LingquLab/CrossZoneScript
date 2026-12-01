@@ -101,6 +101,24 @@ def emit(body, success):
     return 0 if success else 1
 
 
+def build_nodes(nodes, settings, work, pool, indices):
+    script = Path(__file__).with_name("prepare-ep16.sh").read_text(encoding="utf-8")
+
+    def build(index):
+        code, output = ssh(nodes[index], script, 810, (settings["revision"], work))
+        result = {"node": index + 1, "exit": code}
+        for label, pattern in [
+            ("failed_stage", r"[a-z_]+"), ("prepared", r"[a-f0-9]{40}"),
+            ("binary_sha256", r"[a-f0-9]{64}"),
+        ]:
+            found = re.search(rf"^{label}=({pattern})$", output, re.M)
+            if found:
+                result[label] = found[1]
+        return result
+
+    return list(pool.map(build, indices))
+
+
 def prepare(nodes, settings, work, pool, report):
     inspected = list(pool.map(inspect, nodes))
     report["occupancy"] = [details for details, _ in inspected]
@@ -108,6 +126,14 @@ def prepare(nodes, settings, work, pool, report):
         index for index, (details, _) in enumerate(inspected)
         if details["exit"] == 0 and set(details["covered"]) >= set(range(8)) and not details["busy"]
     ]
+    build_only = settings.get("build_only_node")
+    if build_only is not None:
+        if type(build_only) is not int or build_only - 1 not in idle:
+            return emit({**report, "status": "build_node_not_idle"}, False)
+        results = build_nodes(nodes, settings, work, pool, [build_only - 1])
+        ready = results[0]["exit"] == 0 and results[0].get("prepared") == settings["revision"]
+        report.update(status="built_one_node" if ready else "prepare_failed", builds=results)
+        return emit(report, ready)
     for first, second in combinations(idle, 2):
         a, b = inspected[first][1], inspected[second][1]
         addresses = list(dict.fromkeys(str(left.ip) for left in a for right in b
@@ -125,21 +151,7 @@ def prepare(nodes, settings, work, pool, report):
     report["nodes"] = [index + 1 for index in pair]
     state = {"indices": pair, "bootstrap_ip": address, "revision": settings["revision"], "work": work}
     Path(settings["run_id"] + "-state.json").write_text(json.dumps(state), encoding="utf-8")
-    script = Path(__file__).with_name("prepare-ep16.sh").read_text(encoding="utf-8")
-
-    def build(index):
-        code, output = ssh(nodes[index], script, 810, (settings["revision"], work))
-        result = {"node": index + 1, "exit": code}
-        for label, pattern in [
-            ("failed_stage", r"[a-z_]+"), ("prepared", r"[a-f0-9]{40}"),
-            ("binary_sha256", r"[a-f0-9]{64}"),
-        ]:
-            found = re.search(rf"^{label}=({pattern})$", output, re.M)
-            if found:
-                result[label] = found[1]
-        return result
-
-    results = list(pool.map(build, pair))
+    results = build_nodes(nodes, settings, work, pool, pair)
     ready = all(item["exit"] == 0 and item.get("prepared") == settings["revision"] for item in results)
     report.update(status="prepared" if ready else "prepare_failed", builds=results)
     return emit(report, ready)
