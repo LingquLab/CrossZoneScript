@@ -16,7 +16,7 @@ from green_auth import askpass_environment
 from ssh_transport import HOST
 
 identity = json.loads((here / 'identity.json').read_text())
-case = 'ht-multi-jetty-5aa7882e-ep64-bs4-fp32'
+case = 'ht-multi-jetty-5aa7882e-ep64-bs4-fp32-run2'
 entry = 'tilexr_ht_pipeline_sst'
 timeout = 1800
 options = json.loads(Path(sys.argv[2]).read_text()) if sys.argv[1:2] == ['--args-file'] else {}
@@ -49,6 +49,10 @@ else:
                    exports=exports, checker=checker, loader=(root / 'ht_shared_ready/loader.py').read_text())
     prepare = (support / 'prepare.py').read_text().replace(
         '"tilexr_moonep_combine_ht_kernel"}', f'"{entry}"}}').replace('chip["block_dim"] == 16', 'chip["block_dim"] == 48')
+    # The generated workload sizes the mapping from the candidate ELF.
+    template_size_check = 'assert source.stat().st_size == len(binary)'
+    assert prepare.count(template_size_check) == 1
+    prepare = prepare.replace(template_size_check, 'assert hashlib.sha256(binary).hexdigest() == build["kernel_sha256"]')
     original_write = 'target.write_text(original.replace(old_entry, \'manifest["entry"] != \' + json.dumps(build["entry"])))'
     assert prepare.count(original_write) == 1
     prepare = prepare.replace(original_write,
