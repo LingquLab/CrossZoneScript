@@ -4,6 +4,7 @@ from pathlib import Path
 import datetime
 import fcntl
 import hashlib
+import ipaddress
 import json
 import math
 import os
@@ -21,6 +22,125 @@ RUNNER_SHA = 'f4b9100253256d2b0de827131b3e7fc5a952ef7d35d460886869f41a7bb5b09c'
 locks = []
 process = None
 interrupted = False
+active_rootinfo = ROOT / 'rootinfo-eid-only.json'
+
+
+def objects(value):
+    if isinstance(value, dict):
+        yield value
+        for child in value.values():
+            yield from objects(child)
+    elif isinstance(value, list):
+        for child in value:
+            yield from objects(child)
+
+
+def check_previous_resource_release():
+    previous = ROOT / 'send-performance-20261201-r1' / 'runs/send-perf-smoke'
+    data = json.loads((previous / 'result.json').read_text())
+    assert data['deviceTestsRun'] and data['exitCodes'] == [1] * 8, 'unexpected previous outcome'
+    assert not data.get('forcedExit') and not data.get('incompleteExecution')
+    assert not data.get('terminationUnconfirmed') and not data.get('remainingOwnedPids')
+    assert all(not Path('/proc', str(pid)).exists() for pid in data['ownedPids']), 'previous owned process still visible'
+    assert len(data['postOccupancy']) == 8 and all(
+        s['exitCode'] == 0 and s['recognized'] and not s['pids'] for s in data['postOccupancy'])
+    proof = []
+    for rank in range(8):
+        text = (previous / ('rank%d.log' % rank)).read_text(errors='replace')
+        contexts = re.findall(r'^dispatch_context_cleanup confirmed=(\d+) original=(-?\d+)$', text, re.M)
+        cleanups = re.findall(r'^(?:dispatch_cleanup name=\S+|ccu_send_cleanup rank=\d+ name=\S+|ccu_runtime_cleanup name=\S+) ret=(-?\d+)$', text, re.M)
+        exits = re.findall(r'^dispatch_exit rank=' + str(rank) + r' original=(-?\d+) cleanup=(-?\d+) expectedFailure=(\d+)$', text, re.M)
+        assert contexts and all(confirmed == '1' for confirmed, original in contexts), 'previous context release unconfirmed'
+        assert cleanups and all(int(code) == 0 for code in cleanups), 'previous cleanup API failed'
+        assert exits and all(cleanup == '0' for original, cleanup, expected in exits), 'previous final cleanup failed'
+        assert 'dispatch_sample ' not in text, 'unexpected previous transmission sample'
+        proof.append({'rank': rank, 'contextConfirmed': True, 'cleanupCalls': len(cleanups),
+                      'cleanupCallsPassed': True, 'finalCleanupPassed': True, 'samples': 0})
+    return proof
+
+
+def normalize_current_topology():
+    source = Path('/etc/hccl_rootinfo.json')
+    original = source.read_bytes()
+    data = json.loads(original)
+    assert isinstance(data, dict) and len(data.get('rank_list', [])) == 8
+    topology_path = Path(data['topo_file_path'])
+    if not topology_path.is_absolute():
+        topology_path = source.parent / topology_path
+    topology_bytes = topology_path.read_bytes()
+    topology = json.loads(topology_bytes)
+    original_rank_list = json.loads(original)['rank_list']
+    omitted = 0
+    for item in objects(data):
+        if 'rank_addr_list' not in item:
+            continue
+        kept = []
+        for entry in item['rank_addr_list']:
+            address = str(entry['addr'])
+            if re.fullmatch(r'[0-9a-fA-F]{32}', address):
+                kept.append(entry)
+            elif ipaddress.ip_address(address).version == 4:
+                omitted += 1
+            else:
+                kept.append(entry)
+        item['rank_addr_list'] = kept
+    counts, ports = [], {}
+    for rank in data['rank_list']:
+        device = int(rank['device_id'])
+        old_rank = next(item for item in original_rank_list if int(item['device_id']) == device)
+        before = []
+        for entry in objects(old_rank):
+            if 'addr' not in entry:
+                continue
+            address = str(entry['addr'])
+            if re.fullmatch(r'[0-9a-fA-F]{32}', address):
+                value = bytes.fromhex(address)
+            else:
+                parsed = ipaddress.ip_address(address)
+                if parsed.version == 4:
+                    continue
+                value = parsed.packed
+            before.append((value, [str(port) for port in entry['ports']]))
+        after = []
+        for entry in objects(rank):
+            if 'addr' not in entry:
+                continue
+            address = str(entry['addr'])
+            entry['addr'] = address.lower() if re.fullmatch(r'[0-9a-fA-F]{32}', address) else ipaddress.IPv6Address(address).packed.hex()
+            assert re.fullmatch(r'[0-9a-f]{32}', entry['addr']) and isinstance(entry['ports'], list)
+            entry['ports'] = [str(port) for port in entry['ports']]
+            after.append((bytes.fromhex(entry['addr']), entry['ports']))
+        assert before == after and after, 'EID or port loss during private normalization'
+        local = int(rank['local_id'])
+        assert local not in ports
+        ports[local] = {port for value, route_ports in after for port in route_ports}
+        counts.append({'device': device, 'localId': local, 'eidCount': len(after)})
+    assert {entry['device'] for entry in counts} == set(range(8))
+    pairs = set()
+    for edge in objects(topology):
+        if 'local_a' not in edge or 'local_b' not in edge:
+            continue
+        a, b = int(edge['local_a']), int(edge['local_b'])
+        if a in ports and b in ports and a != b:
+            assert {str(p) for p in edge['local_a_ports']} <= ports[a]
+            assert {str(p) for p in edge['local_b_ports']} <= ports[b]
+            pairs.add(tuple(sorted((a, b))))
+    assert len(pairs) == 28, 'current topology does not cover eight-rank fullmesh'
+    folder = WORK / 'topology'
+    folder.mkdir()
+    copied_topology = folder / 'topology.json'
+    with copied_topology.open('xb') as output:
+        output.write(topology_bytes)
+    data['topo_file_path'] = str(copied_topology)
+    destination = folder / 'rootinfo-eid-only.json'
+    with destination.open('x') as output:
+        json.dump(data, output, indent=2)
+    assert source.read_bytes() == original and topology_path.read_bytes() == topology_bytes, 'platform configuration changed during snapshot'
+    return destination, {'source': str(source), 'sourceSha256': hashlib.sha256(original).hexdigest(),
+                         'topologySha256': hashlib.sha256(topology_bytes).hexdigest(),
+                         'destination': str(destination), 'devices': counts, 'pairsCovered': len(pairs),
+                         'ipv4EntriesOmitted': omitted, 'allEidsAndPortsPreserved': True,
+                         'sourceUnchanged': True}
 
 
 def stop_owned(sig, frame):
@@ -148,7 +268,7 @@ def run_case(name, transport, rows, packet, count):
     global process
     env = {k: v for k, v in os.environ.items()
            if not k.startswith(('PR252_', 'MOONEP_CCU_', 'TILEXR_', 'ASCEND_PROCESS_LOG_')) and k != 'LD_PRELOAD'}
-    env.update(PR252_ROOTINFO_PATH=str(ROOT / 'rootinfo-eid-only.json'), PR252_PACKET_TOKENS=str(packet),
+    env.update(PR252_ROOTINFO_PATH=str(active_rootinfo), PR252_PACKET_TOKENS=str(packet),
                CCU_RETEST_LEASE_FDS=json.dumps(locks), CCU_RETEST_OUTPUT=str(WORK))
     command = ['bash', '-c',
                'source /usr/local/Ascend/ascend-toolkit/set_env.sh >/dev/null 2>&1 && exec python3 "$@"',
@@ -225,6 +345,10 @@ def summarize(retained):
 
 
 def main():
+    global WORK, active_rootinfo
+    run = sys.argv[1]
+    assert run in ('20261201-r1', '20261201-r2')
+    WORK = ROOT / ('send-performance-' + run)
     for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
         signal.signal(sig, stop_owned)
     WORK.mkdir(exist_ok=False)
@@ -245,6 +369,8 @@ def main():
               'tickFrequencyHz': None, 'retainedRuns': []}
     report.write_text(json.dumps(result, indent=2))
     try:
+        if run == '20261201-r2':
+            result['previousNativeReleaseEvidence'] = check_previous_resource_release()
         for attempt in (1, 2, 3, 4):
             previous = json.loads((ROOT / ('ccu-send-retest-20261201-r%d.json' % attempt)).read_text())
             assert previous['deviceTestsRun'] is False, 'prior device effects need inspection'
@@ -261,6 +387,9 @@ def main():
         rootinfo = ROOT / 'rootinfo-eid-only.json'
         result.update(artifacts=artifacts, historicalRunnerSha256=RUNNER_SHA,
                       rootinfoSha256=hashlib.sha256(rootinfo.read_bytes()).hexdigest())
+        if run == '20261201-r2':
+            active_rootinfo, result['privateTopologySnapshot'] = normalize_current_topology()
+            result['rootinfoSha256'] = hashlib.sha256(active_rootinfo.read_bytes()).hexdigest()
         result['versionMetadata'] = {}
         for filename in ('/usr/local/Ascend/ascend-toolkit/latest/version.cfg',
                          '/usr/local/Ascend/ascend-toolkit/latest/aarch64-linux/ascend_toolkit_install.info',

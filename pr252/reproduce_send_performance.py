@@ -10,10 +10,12 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--args-file', required=True)
     options = parser.parse_args()
-    assert json.loads(Path(options.args_file).read_text(encoding='utf-8')) == {'run': '20261201-r1'}
+    args = json.loads(Path(options.args_file).read_text(encoding='utf-8'))
+    assert args in ({'run': '20261201-r1'}, {'run': '20261201-r2'})
+    run = args['run']
     source = Path(__file__).with_name('reproduce_send_performance_remote.py').read_text(encoding='utf-8')
     command = ['ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10',
-               'ma-0', 'python3', '-']
+               'ma-0', 'python3', '-', run]
     try:
         completed = subprocess.run(command, input=source, capture_output=True, text=True,
                                    encoding='utf-8', errors='replace', timeout=5350)
@@ -21,7 +23,7 @@ def main():
         sys.stderr.write('ma-0 performance SSH deadline: inspect effects before another attempt\n')
         return 1
     for label, text in [('stdout', completed.stdout), ('stderr', completed.stderr)]:
-        with Path('ma0-send-performance-20261201-r1.' + label).open('x', encoding='utf-8') as output:
+        with Path('ma0-send-performance-' + run + '.' + label).open('x', encoding='utf-8') as output:
             output.write(text)
     try:
         evidence = json.loads(completed.stdout)
