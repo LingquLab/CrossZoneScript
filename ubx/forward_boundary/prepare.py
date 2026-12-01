@@ -39,7 +39,9 @@ command(ssh + ['mkdir', '-p', root], 30)
 for archive in archives:
     command(['scp', '-o', 'BatchMode=yes', str(archive), 'root@' + host + ':' + root + '/'], 180)
 script = Path(__file__).with_name('remote_build.sh').read_text()
-p = subprocess.run(ssh + ['bash', '-s', '--', root, REVISION], input=script, text=True, capture_output=True, timeout=900)
+p = subprocess.run(ssh + ['bash', '-s', '--', root, REVISION], input=script.encode(), capture_output=True, timeout=900)
+p.stdout = p.stdout.decode(errors="replace")
+p.stderr = p.stderr.decode(errors="replace")
 (work / 'remote-build.stdout').write_text(p.stdout)
 (work / 'remote-build.stderr').write_text(p.stderr)
 print(json.dumps({'host': host, 'revision': REVISION, 'remote_root': root, 'build_exit': p.returncode,
