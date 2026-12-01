@@ -7,7 +7,8 @@ import tempfile
 from pathlib import Path
 
 SESSION='04b8bc2f-2c41-4b7e-b8a4-16ea70621bfb'
-REVISIONS = {'46979feb': '46979feb87abe2e412684bb86dc20ab5bb052ba5'}
+REVISIONS = {'46979feb': '46979feb87abe2e412684bb86dc20ab5bb052ba5',
+             'd4cab652': 'd4cab6525722271a53044f29a598b2a251525a98'}
 
 
 def source_request(candidate, revision, logs):

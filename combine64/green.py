@@ -83,7 +83,7 @@ def dispatch(paramiko, args, action, candidate, logs):
         request['host'] = 'host-94-26'
         entry, seconds = 'bootstrap_host.py', 1450
     elif action in ('run', 'status', 'stop-stalled', 'snapshot'):
-        request = {'action': action, 'bs': args['bs'], 'attempt': args['attempt'],
+        request = {'action': action, 'bs': args['bs'], 'attempt': args['attempt'], 'candidate': candidate,
                    'revision': REVISIONS[candidate]}
         entry, seconds = 'run_host.py', 45
         if action == 'stop-stalled':

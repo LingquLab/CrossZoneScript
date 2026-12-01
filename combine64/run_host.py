@@ -10,7 +10,8 @@ import subprocess
 import time
 
 SESSION = '04b8bc2f-2c41-4b7e-b8a4-16ea70621bfb'
-REVISION = '46979feb87abe2e412684bb86dc20ab5bb052ba5'
+REVISIONS = {'46979feb': '46979feb87abe2e412684bb86dc20ab5bb052ba5',
+             'd4cab652': 'd4cab6525722271a53044f29a598b2a251525a98'}
 SESSION_ROOT = Path(f'/mnt/share/tilexr-sim-jobs/{SESSION}')
 TEMPLATE = Path('/mnt/share/tilexr-sim-jobs/b4f4660a-6144-453c-99f7-339b40f56c54/inter-server-native/t4-sst-mte-bulk-forward-hotpath-1a2f3549')
 IMAGE = 'sha256:19e063d4eebab9785ad24b175ee1567dfb24c1180698f67fe0ab32a731a19cd5'
@@ -218,15 +219,18 @@ print(json.dumps(result))
 
 def main(request):
     host = subprocess.check_output(['hostname', '-s'], timeout=10).decode().strip()
-    assert host == 'host-94-26' and request['revision'] == REVISION
+    candidate = request['candidate']
+    revision = REVISIONS[candidate]
+    assert host == 'host-94-26' and request['revision'] == revision
     bs, attempt = request['bs'], request['attempt']
     assert bs in (4, 16, 32, 128) and isinstance(attempt, int) and 1 <= attempt <= 10
-    root = SESSION_ROOT / 'run-46979feb-a1'
+    root = SESSION_ROOT / f'run-{candidate}-a1'
     case = f't{bs}-joint-final-a{attempt}'
     log_dir = root / 'logs'
     if request['action'] == 'stop-stalled':
-        assert (bs, attempt, request['last_cq_cycle']) == (128, 1, 1764271000)
-        cid = task_container(root, REVISION)
+        assert candidate == '46979feb' and bs == 128 and attempt in (1, 3)
+        assert request['last_cq_cycle'] == 1764271000
+        cid = task_container(root, revision)
         stopped = subprocess.check_output(
             ['docker', 'exec', cid, 'python3', '-c', STOP_STALLED, f'/work/cases/{case}',
              str(request['last_cq_cycle'])], timeout=20)
@@ -236,7 +240,7 @@ def main(request):
         while report['stopped'] and not terminal.is_file() and time.monotonic() < deadline:
             time.sleep(1)
         report['summary'] = summary(root, case)
-        report['activity'] = case_activity(root, case, REVISION)
+        report['activity'] = case_activity(root, case, revision)
         print(json.dumps(report, separators=(',', ':')))
         return 0
     if request['action'] == 'status':
@@ -250,10 +254,10 @@ def main(request):
                 break
             time.sleep(min(20, remaining))
         report = summary(root, case)
-        report['activity'] = case_activity(root, case, REVISION)
+        report['activity'] = case_activity(root, case, revision)
         if request.get('snapshot_evidence'):
             assert report['status'] == 'diagnostic_snapshot'
-            cid = task_container(root, REVISION)
+            cid = task_container(root, revision)
             code = request['decoder_source'] + '\n' + request['snapshot_evidence']
             code = code.replace('if __name__ == "__main__":', 'if False:', 1)
             result = subprocess.check_output(
@@ -261,7 +265,7 @@ def main(request):
                 timeout=30)
             report['snapshot_evidence'] = json.loads(result)
         if request.get('live_probe') and report['activity'].get('process_state'):
-            cid = task_container(root, REVISION)
+            cid = task_container(root, revision)
             result = subprocess.run(
                 ['docker', 'exec', cid, 'python3', '-c', LIVE_PROBE, f'/work/cases/{case}'],
                 capture_output=True, timeout=30)
@@ -279,7 +283,7 @@ def main(request):
     assert isinstance(seconds, int) and 120 <= seconds <= 14400
     threads = request['sst_threads']
     assert threads in (8, 16)
-    cid = task_container(root, REVISION)
+    cid = task_container(root, revision)
     if threads == 16:
         assert len(os.sched_getaffinity(0)) >= threads
         subprocess.run(['docker', 'update', '--cpus', str(threads), cid],
@@ -290,7 +294,7 @@ def main(request):
         assert int(quota) == threads * 10**9
     tools, platform = stage_tools(root, request['files'])
     config = {'action': 'joint-final', 'tokens': bs, 'attempt': attempt, 'timeout': seconds,
-              'revision': REVISION, 'platform_sha256': platform, 'sst_threads': threads,
+              'revision': revision, 'platform_sha256': platform, 'sst_threads': threads,
               'intra_cores': 8, 'peer_slots': 1}
     if request['action'] == 'snapshot':
         assert bs == 128 and attempt > 1 and 1800 <= request['stop_at_us'] <= 2100
