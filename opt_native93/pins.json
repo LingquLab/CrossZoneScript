@@ -1,0 +1,20 @@
+{
+  "repository": "https://github.com/qizhiliu0639/DeepEP.git",
+  "base_product": "433ecd2a25a34c82fd4f77668c4f722dace03cfe",
+  "ubx_success_ancestor": "dcd2752567d0b6611ce43ba4802f639b2f3b4b82",
+  "documented_success": "2cc9e6f9269a38a510eec3a398047d87522ea140",
+  "candidates": [
+    {"label":"2609", "revision":"2609f150a05239855738bdce48bc07e73ba44c64", "parent":"2cc9e6f9269a38a510eec3a398047d87522ea140", "change":"registered four-SGE native UBX dispatch; control for the next two candidates"},
+    {"label":"807", "revision":"807f9349393606511390db7a35f004517ab34116", "parent":"2609f150a05239855738bdce48bc07e73ba44c64", "change":"publish receiver readiness before product count conversion"},
+    {"label":"2dac", "revision":"2dac8205db33a5c8dec778db4982f041ad429014", "parent":"2609f150a05239855738bdce48bc07e73ba44c64", "change":"batch contiguous staged packets using single-SGE writes"}
+  ],
+  "dependencies": {
+    "shmem":"b41a8fa560b03ddfd9001052cd6002c6a28de809",
+    "deep_jit":"65f513952b8771408a19202f65e36398522db6db",
+    "fmt":"40626af88bd7df9a5fb80be7b25ac85b122d6c21",
+    "catlass":"2b4bd7cbf7e67ebab23d7d5a99d472c83f90d9a1"
+  },
+  "sdk_build_root":"/root/deepep-build-validation/cann93-all-source-5ce4548d",
+  "launcher_sha256":"9e526dc5e2ae84e46520bfb45ba880e83ba8359cde8a86c54273beaa7143e482",
+  "route_sha256":"06c289d08a9baa2c92ede587578a66862c25ab2fdddb836c5837d3bca95fda25"
+}

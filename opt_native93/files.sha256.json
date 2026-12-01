@@ -1,0 +1,7 @@
+{
+  "build.py": "de6a2a94d96674835a674d0b9bebfbfc5b72c45c5b6d3af4638fcb89acece07d",
+  "README.md": "9a8f3cf3cf813be6857ffcd7871992ea81f6e524e8a1c880f53211527eb4be80",
+  "pins.json": "1e140fb3d9de3ef7711192b44c60871ada459e8f939cbf0156776cecf3bbef6f",
+  "build_cpu_remote.py": "321b3e9d62c6fc9e8687285e919d566f842cf54b796b03722211a2a6bb7f22cd",
+  "cpu_probe.py": "23ae244350a86359085de3dd240be2cfbc19e48f9fcd1455b03e6ec189ee662e"
+}
