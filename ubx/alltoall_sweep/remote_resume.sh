@@ -7,6 +7,18 @@ alltoall_revision=$2
 export LD_LIBRARY_PATH=/root/ubx-intra-forward-aebbbdff8495/install/lib:/root/ubx-intra-forward-aebbbdff8495/install/lib64:${LD_LIBRARY_PATH:-}
 python3 "$alltoall_root/stop_observed_launcher.py" "$alltoall_root"
 python3 "$alltoall_root/remote_cleanup.py" "$alltoall_root" >"$alltoall_root/resume-cleanup.stdout.log" 2>"$alltoall_root/resume-cleanup.stderr.log"
+python3 - "$alltoall_root" <<'PY'
+import json,subprocess,sys,time
+from pathlib import Path
+root=Path(sys.argv[1])
+p=subprocess.run(['pgrep','-f',str(root/'build/ubx_forward_worker')],capture_output=True,timeout=10)
+assert p.returncode==1,'previous benchmark workers still exist'
+partial=root/'results/world13/run2'
+if partial.is_dir() and not (partial/'summary.json').is_file():
+    target=partial.with_name('run2.interrupted-'+str(time.time_ns()))
+    partial.rename(target)
+    print(json.dumps({'archived_interrupted_cohort':str(target)}))
+PY
 python3 "$alltoall_root/remote_sweep.py" "$alltoall_root" "$alltoall_revision" >"$alltoall_root/resume-sweep.stdout.log" 2>"$alltoall_root/resume-sweep.stderr.log"
 python3 - "$alltoall_root" <<'PY'
 import json,sys

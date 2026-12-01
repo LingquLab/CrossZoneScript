@@ -7,7 +7,7 @@ import sys
 import time
 
 # These identities came from the preceding read-only occupant process-tree capture.
-expected=[(2476761,'36792028','pt_elastic'),(2476756,'36792027','bash')]
+expected=[(2509262,'36826198','pt_elastic'),(2509257,'36826198','bash')]
 result=[]
 for pid,starttime,comm in expected:
     base=Path('/proc')/str(pid)
