@@ -1,0 +1,75 @@
+# Copyright (c) 2026 TileXR Project.
+# Exercise actual HTTP range truncation, out-of-order resume and cache corruption recovery.
+import hashlib
+import http.server
+import json
+from pathlib import Path
+import re
+import tempfile
+import threading
+import time
+import unittest
+from range_download import RangeError, resume_file
+
+class RangeTests(unittest.TestCase):
+    def setUp(self):
+        self.data = bytes(range(251)) * 17
+        self.requests = []
+        self.truncate_once = True
+        self.bad_range = False
+        test = self
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self,*args):pass
+            def do_GET(self):
+                match = re.fullmatch(r'bytes=(\d+)-(\d+)', self.headers['Range'])
+                start,end = map(int,match.groups())
+                test.requests.append((start,end))
+                body = test.data[start:end+1]
+                self.send_response(206)
+                self.send_header('Content-Length', str(len(body)))
+                offset = start + 1 if test.bad_range else start
+                self.send_header('Content-Range',f'bytes {offset}-{end}/{len(test.data)}')
+                self.end_headers()
+                if test.truncate_once and start == 512:
+                    test.truncate_once = False
+                    self.wfile.write(body[:20])
+                    self.close_connection = True
+                else:self.wfile.write(body)
+        self.server = http.server.ThreadingHTTPServer(('127.0.0.1',0),Handler)
+        self.thread = threading.Thread(target=self.server.serve_forever,daemon=True)
+        self.thread.start()
+        self.url = f'http://127.0.0.1:{self.server.server_port}/weights'
+        self.temp = tempfile.TemporaryDirectory()
+        self.path = Path(self.temp.name)/'weights.partial'
+        self.record = Path(self.temp.name)/'record.json'
+        self.entry = {'Path':'weights','Revision':'a'*40,'Size':len(self.data),
+                      'Sha256':hashlib.sha256(self.data).hexdigest()}
+    def tearDown(self):
+        self.server.shutdown();self.server.server_close();self.thread.join()
+        self.temp.cleanup()
+    def run_download(self):
+        return resume_file(self.url,self.entry,self.path,self.record,threading.Event(),
+                           time.monotonic()+20,workers=3,chunk_bytes=256,request_timeout=2)
+    def test_adopt_prefix_and_retry_truncated_range(self):
+        self.path.write_bytes(self.data[:300])
+        result = self.run_download()
+        self.assertTrue(result['verified'])
+        self.assertEqual(self.path.read_bytes(),self.data)
+        self.assertEqual(result['adopted_prefix_bytes'],300)
+        self.assertNotIn((0,255),self.requests)
+        self.assertEqual(self.requests.count((512,767)),2)
+    def test_recheck_a_corrupt_completed_chunk(self):
+        self.run_download()
+        with self.path.open('r+b') as handle:handle.seek(1024);handle.write(b'wrong')
+        self.requests.clear()
+        self.run_download()
+        self.assertEqual(self.requests,[(1024,1279)])
+        self.assertEqual(self.path.read_bytes(),self.data)
+    def test_reject_wrong_content_range_without_publishing(self):
+        self.bad_range = True
+        self.truncate_once = False
+        with self.assertRaises(RangeError) as caught:self.run_download()
+        self.assertEqual(caught.exception.category,'content_range_mismatch')
+        self.assertEqual(json.loads(self.record.read_text())['chunks'],{})
+
+if __name__=='__main__':unittest.main()
