@@ -101,7 +101,7 @@ try:
     constraints.write_text((ROOT/'framework-constraints.txt').read_text()+'numpy==1.26.4\ntriton-ascend==3.6.0.post2\nvllm==0.30.0+empty\nvllm-ascend==0.30.0\n')
     report['phase']='align-api-stack-with-vllm-requirements'
     save()
-    command=python+['-m','pip','install','--upgrade','--only-binary=:all:','--index-url','https://mirrors.huaweicloud.com/repository/pypi/simple','--trusted-host','mirrors.huaweicloud.com','--constraint',str(constraints),'--timeout','40','--retries','1','--report',str(ROOT/'text-profile-api-1-report.json'),'fastapi[standard]>=0.133.0,<0.137.0','starlette>=1.0.1,<2.0']
+    command=python+['-m','pip','install','--upgrade','--only-binary=:all:','--index-url','https://mirrors.huaweicloud.com/repository/pypi/simple','--trusted-host','mirrors.huaweicloud.com','--constraint',str(constraints),'--timeout','40','--retries','1','--report',str(ROOT/'text-profile-api-1-report.json'),'fastapi[standard]>=0.133.0,<0.137.0','starlette>=1.0.1,<2.0','opencv-python-headless==4.11.0.86']
     with (ROOT/'text-profile-api-1.log').open('wb') as handle:
         process=subprocess.run(command,env=environment,stdout=handle,stderr=subprocess.STDOUT,timeout=600)
     report['api_pip_exit_code']=process.returncode
@@ -113,11 +113,18 @@ try:
     report['pip_check_exit_code']=process.returncode
     report['dependency_check_lines']=[line[:400] for line in process.stdout.splitlines() if len(line)<500][:12]
     assert process.returncode==0
-    probe="import importlib.metadata as m,json;ns=['torch','torch-npu','vllm','vllm-ascend','triton-ascend','transformers','numpy','fastapi','starlette'];print(json.dumps({n:m.version(n) for n in ns}))"
+    probe="import importlib.metadata as m,json;ns=['torch','torch-npu','vllm','vllm-ascend','triton-ascend','transformers','numpy','fastapi','starlette','opencv-python-headless'];print(json.dumps({n:m.version(n) for n in ns}))"
     process=subprocess.run(python+['-c',probe],env=environment,capture_output=True,text=True,timeout=30)
     assert process.returncode==0
     report['packages']=json.loads(process.stdout)
     assert report['packages']['torch'].split('+')[0]=='2.10.0' and report['packages']['torch-npu']=='2.10.0.post7' and report['packages']['numpy']=='1.26.4'
+    assert report['packages']['opencv-python-headless']=='4.11.0.86'
+    utilities="import cv2,numpy,fastapi,json;print(json.dumps({'opencv':cv2.__version__,'numpy':numpy.__version__,'fastapi':fastapi.__version__}))"
+    process=subprocess.run(python+['-c',utilities],env=environment,capture_output=True,text=True,timeout=45)
+    (ROOT/'text-profile-cpu-imports-1.stderr').write_text(process.stderr)
+    report['cpu_utility_import_exit_code']=process.returncode
+    assert process.returncode==0
+    report['cpu_utility_imports']=json.loads(process.stdout)
     report['runtime_configuration']={'load_format':'auto','input_modality':'text_token_ids','ARCTIC_INFERENCE_ENABLED':'0'}
     assert report['packages']['vllm']=='0.30.0+empty' and report['packages']['vllm-ascend']=='0.30.0' and report['packages']['triton-ascend']=='3.6.0.post2' and report['packages']['transformers']=='5.14.1'
     report['status']='TEXT_PREFILL_DEPENDENCIES_CONFIGURED'
