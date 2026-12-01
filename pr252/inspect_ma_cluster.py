@@ -101,12 +101,6 @@ result = {'host': sys.argv[1], 'inspectionStatus': 'observed',
           'systemMemory': mem, 'standardCcuHostLock': lock_state('/tmp/tilexr-ccu-host.lock')}
 for state in ('idle', 'busy', 'indeterminate'):
     result[state + 'Devices'] = [row['device'] for row in devices if row['state'] == state]
-if sys.argv[1] == 'ma-0':
-    path = Path('/home/ma-user/work/pr252-b12d6fac/ma-0/runs/ccu-retest-20261201-small-r4/result.json')
-    if path.is_file():
-        saved = json.loads(path.read_text())
-        result['savedAttempt4'] = {key: saved[key] for key in
-                                  ('deviceTestsRun', 'errorClass', 'detail', 'preOccupancy') if key in saved}
 print(json.dumps(result))
 '''
 
@@ -154,17 +148,22 @@ def main():
     options = parser.parse_args()
     assert json.loads(Path(options.args_file).read_text(encoding='utf-8')) == {}
     check_parser()
+    started = datetime.datetime.now(datetime.timezone.utc)
+    prefix = 'ma-cluster-occupancy-' + started.strftime('%Y%m%dT%H%M%S%fZ')
     hosts = ['ma-0', 'ma-1', 'ma-2']
     inventory = {'version': 1, 'defaults': {'devices': list(range(8))},
                  'environments': [{'name': host, 'host': host} for host in hosts]}
-    Path('ma-cluster-occupancy-r2-env-list.json').write_text(json.dumps(inventory), encoding='utf-8')
+    with Path(prefix + '-env-list.json').open('x', encoding='utf-8') as output:
+        json.dump(inventory, output)
     with ThreadPoolExecutor(max_workers=3) as pool:
         results = list(pool.map(inspect_host, hosts))
     assert [result['host'] for result in results] == hosts
-    report = {'operation': 'corrected read-only three-host occupancy inspection',
+    report = {'operation': 'read-only three-host occupancy inspection',
               'parserChecksPassed': 9, 'deviceTestsRun': False,
-              'results': results, 'supersedesPriorOccupancySummary': True}
-    Path('ma-cluster-occupancy-r2-result.json').write_text(json.dumps(report, indent=2), encoding='utf-8')
+              'startedAtUtc': started.isoformat(), 'results': results,
+              'savedReport': prefix + '-result.json'}
+    with Path(report['savedReport']).open('x', encoding='utf-8') as output:
+        json.dump(report, output, indent=2)
     print(json.dumps(report))
 
 
