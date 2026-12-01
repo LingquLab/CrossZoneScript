@@ -242,8 +242,9 @@ def main(request):
     case = f't{bs}-joint-final-a{attempt}'
     log_dir = root / 'logs'
     if request['action'] == 'stop-stalled':
-        assert candidate == '46979feb' and bs == 128 and attempt in (1, 3)
-        assert request['last_cq_cycle'] == 1764271000
+        known_stalls = {1: 1764271000, 3: 1764271000, 4: 1766032000}
+        assert candidate == '46979feb' and bs == 128
+        assert request['last_cq_cycle'] == known_stalls[attempt]
         cid = task_container(root, revision)
         stopped = subprocess.check_output(
             ['docker', 'exec', cid, 'python3', '-c', STOP_STALLED, f'/work/cases/{case}',
