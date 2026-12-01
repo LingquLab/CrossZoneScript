@@ -7,7 +7,7 @@ import tempfile
 from pathlib import Path
 
 SESSION='a8846f22-61b3-4bc4-b689-8be5f30720b4'
-REVISIONS = {'46979fe': '46979feb87abe2e412684bb86dc20ab5bb052ba5'}
+REVISIONS = {'46979feb': '46979feb87abe2e412684bb86dc20ab5bb052ba5'}
 
 
 def source_request(candidate, revision, logs):
@@ -33,4 +33,3 @@ def source_request(candidate, revision, logs):
         'source': base64.b64encode(archive).decode(),
         'build_script': (directory/'build.sh').read_text(encoding='utf-8'),
     }
-

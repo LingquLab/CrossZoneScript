@@ -66,15 +66,29 @@ def main():
     logs = (Path(os.environ['LOCALAPPDATA']) / 'CrossZone' / 'tilexr' / SESSION /
             f'{action}-{time.time_ns()}')
     logs.mkdir(parents=True)
+    try:
+        return dispatch(paramiko, action, candidate, logs)
+    except Exception as exc:
+        stage = ('remote_execution' if (logs / 'ssh-ready.json').is_file() else
+                 'ssh_connection' if (logs / 'source-ready.json').is_file() else 'source_fetch')
+        report = {'stage': stage, 'error_class': type(exc).__name__}
+        (logs / 'wrapper-error.json').write_text(json.dumps(report), encoding='utf-8')
+        print(json.dumps(report), file=sys.stderr)
+        return 1
+
+
+def dispatch(paramiko, action, candidate, logs):
     if action == 'build':
         request = source_request(candidate, REVISIONS[candidate], logs)
         request['host'] = 'host-94-26'
         entry, seconds = 'bootstrap_host.py', 1450
     else:
         raise ValueError('unsupported_action')
+    (logs / 'source-ready.json').write_text(json.dumps({'revision': request['revision']}), encoding='utf-8')
     with paramiko.SSHClient() as client:
         client.set_missing_host_key_policy(paramiko.RejectPolicy())
         connect(client)
+        (logs / 'ssh-ready.json').write_text(json.dumps({'connected': True}), encoding='utf-8')
         status, report = run_remote(client, entry, request, seconds, logs)
     if status:
         print(json.dumps(report, separators=(',', ':'))[:3000], file=sys.stderr)
