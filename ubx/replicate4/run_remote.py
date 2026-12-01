@@ -187,7 +187,7 @@ if __name__ == "__main__":
     action = sys.argv[1]
     PORT = int(sys.argv[3])
     run_name = sys.argv[4]
-    match = re.fullmatch(r"full-bs(32|64|128)-f50(?:-[a-z0-9-]+)?", run_name)
+    match = re.fullmatch(r"full-bs(32|64|128|256)-f50(?:-[a-z0-9-]+)?", run_name)
     assert match
     BS = int(match.group(1))
     VERIFY_TRACE_IDENTITY = len(sys.argv) <= 11 or sys.argv[11] != "skip-trace-identity"

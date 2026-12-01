@@ -274,7 +274,7 @@ def main(args):
     ROUTE_BLOCKS_PER_ROUND = int(args.get("route_blocks_per_round", 2))
     assert ROUTE_MODE in ("replicate4", "replicate16") and ROUTE_BLOCKS_PER_ROUND in (1, 2)
     bs = int(args.get("bs", 32))
-    assert bs in (32, 64, 128)
+    assert bs in (32, 64, 128, 256)
     HOSTS = tuple(args.get("hosts", DEFAULT_HOSTS))
     assert HOSTS in (DEFAULT_HOSTS, ("90.90.93.83", "90.90.93.86"))
     benchmark.HOSTS = HOSTS

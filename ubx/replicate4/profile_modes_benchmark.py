@@ -14,12 +14,17 @@ def main(args):
     revision = args["revision"]
     retest_two_groups.TOOLKIT = "/usr/local/Ascend/cann-9.3.0/set_env.sh"
     cases = {}
+    columns = ("core_mean", "rank_mean", "rank_p95", "round_max_mean", "round_max_p95", "round_max", "traces")
     for bs in args["batch_sizes"]:
         modes = {}
-        for mode in ("core-total", "full"):
+        default_modes = ["core-total", "full"]
+        requested_modes = args.get("modes_by_batch", {}).get(str(bs), default_modes)
+        assert requested_modes and set(requested_modes) <= set(default_modes)
+        suffix = args.get("suffix_by_batch", {}).get(str(bs), args["run_suffix"])
+        for mode in requested_modes:
             folder = destination / mode
             folder.mkdir(parents=True, exist_ok=True)
-            run_name = f"full-bs{bs}-f50-{args['run_suffix']}-{mode}"
+            run_name = f"full-bs{bs}-f50-{suffix}-{mode}"
             saved = folder / f"replicate4-rdma-two-groups-bs{bs}-{revision[:7]}-83-86" / "summary.json"
             metrics_path = saved.with_name("profile-mode-metrics.json")
             if metrics_path.is_file():
@@ -56,8 +61,7 @@ def main(args):
                 temporary_metrics.replace(metrics_path)
             assert (metrics["revision"], metrics["bs"], metrics["mode"]) == (revision, bs, mode)
             modes[mode] = metrics
-        assert modes["core-total"]["route_sha256"] == modes["full"]["route_sha256"]
-        columns = ("core_mean", "rank_mean", "rank_p95", "round_max_mean", "round_max_p95", "round_max", "traces")
+        assert len({metrics["route_sha256"] for metrics in modes.values()}) == 1
         cases[bs] = {mode: [metrics[key] for key in columns] for mode, metrics in modes.items()}
     print(json.dumps(dict(revision=revision, clock_aligned=True, ranks=32, warmup=10, measured=50,
                           columns=columns, cases=cases, green_results=str(destination)), separators=(",", ":")))
