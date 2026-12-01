@@ -1,0 +1,132 @@
+"""Run the full pinned EP64 BS4 FP32 pipeline on the SST server."""
+import base64
+import gzip
+import hashlib
+import json
+from pathlib import Path
+import subprocess
+import sys
+
+here = Path(__file__).resolve().parent
+root = here.parent
+shared = root / 'ht_parallel_unified'
+support = root / 'ht_t32_e2e'
+sys.path[:0] = [str(support), str(root / 'alltoall')]
+from green_auth import askpass_environment
+from ssh_transport import HOST
+
+identity = json.loads((here / 'identity.json').read_text())
+case = 'ht-multi-jetty-5aa7882e-ep64-bs4-fp32'
+entry = 'tilexr_ht_pipeline_sst'
+timeout = 1800
+options = json.loads(Path(sys.argv[2]).read_text()) if sys.argv[1:2] == ['--args-file'] else {}
+prefix = (root / 'inter_server/run_mte_t4_remote.py').read_text().rsplit('if __name__ == ', 1)[0]
+phase = (root / 'ht_four_stage/local_phases.py').read_text()
+phase = phase.replace('"--timeout", "540"', f'"--timeout", "{timeout}"').replace(
+    'timeout=600)', f'timeout={timeout + 90})')
+if options.get('status'):
+    source = prefix + phase + f'''
+case = MOUNT / {case!r}
+result = summarize(case)
+result['exists'] = case.is_dir()
+for name in ('unified-result.json', 'stage-error.json'):
+    if (case / name).exists():
+        result[name] = json.loads((case / name).read_text())
+print(json.dumps(result, separators=(',', ':')))
+'''
+else:
+    data = (here / 'pipeline.o.gz').read_bytes()
+    plans = (here / 'plans.zip').read_bytes()
+    assert hashlib.sha256(gzip.decompress(data)).hexdigest() == identity['kernel_sha256']
+    assert hashlib.sha256(plans).hexdigest() == identity['plans_sha256']
+    fields = ('gather', 'gather_ready', 'partial', 'ready', 'local_ready', 'returned', 'completed', 'output', 'status')
+    exports = (support / 'exports.py').read_text().replace(
+        '("returned", "completed", "status", "output")', repr(fields)).replace(
+        '{"returned", "completed", "status", "output"}', repr(set(fields)))
+    checker = (shared / 'check.py').read_text().replace('reduce=(32,8,4)', 'reduce=(96,8,4)')
+    request = dict(revision=identity['revision'], object=base64.b64encode(data).decode(),
+                   plans=base64.b64encode(plans).decode(), plans_sha256=identity['plans_sha256'],
+                   exports=exports, checker=checker, loader=(root / 'ht_shared_ready/loader.py').read_text())
+    prepare = (support / 'prepare.py').read_text().replace(
+        '"tilexr_moonep_combine_ht_kernel"}', f'"{entry}"}}').replace('chip["block_dim"] == 16', 'chip["block_dim"] == 48')
+    original_write = 'target.write_text(original.replace(old_entry, \'manifest["entry"] != \' + json.dumps(build["entry"])))'
+    assert prepare.count(original_write) == 1
+    prepare = prepare.replace(original_write,
+        '''runner = original.replace(old_entry, 'manifest["entry"] != ' + json.dumps(build["entry"]))
+            before = "            child = subprocess.Popen("
+            after = "            code = child.wait(timeout=timeout)"
+            assert runner.count(before) == runner.count(after) == 1
+            runner = runner.replace(before, "            from time import monotonic\\n            sst_started = monotonic()\\n" + before)
+            runner = runner.replace(after, after + "\\n            record['sst_wall_seconds'] = monotonic() - sst_started")
+            compile(runner, '<timed-sst-adapter>', 'exec')
+            target.write_text(runner)''')
+    modules = {'config': (shared / 'config.py').read_text(), 'route': (shared / 'route.py').read_text(),
+               'shared_fixture': (shared / 'fixture.py').read_text(),
+               'runtime': (root / 'ht_tunable_workspace/runtime.py').read_text()}
+    fixture = (here / 'fixture.py').read_text()
+    fixture = fixture[fixture.index('ENTRY = '):]
+    green = (shared / 'green.py').read_text().split('\ndef main(', 1)[0].replace('    import runtime\n','')
+    green = green.replace('(native,runtime))', "(native,runtime),plans.read(f'{rank}/schedule'))")
+    source = '\n'.join((
+        prefix, prepare, phase,
+        f'for name, body in {modules!r}.items():\n'
+        '    module = type(sys)(name)\n'
+        '    exec(compile(body, name, "exec"), module.__dict__)\n'
+        '    globals()[name] = module\n',
+        fixture, f'CASE = {case!r}\nKERNEL_SHA256 = {identity["kernel_sha256"]!r}\n'
+        'TOKENS = 4\nHIDDEN = 128\nCHUNKS = 4\n', green,
+        '''
+from time import monotonic
+import traceback
+
+def run(request):
+    case = MOUNT / CASE
+    if case.exists():
+        return {'case': CASE, 'status': 'existing_case', 'run_record': (case / 'run.json').exists()}
+    try:
+        support = MOUNT.parent / BUILD / 'source/tools/unitest/simulator/experiments/inter_server_send/sst'
+        prepare(request, case, support)
+        started = monotonic()
+        result = execute_phase(case)
+        result['runner_wall_seconds'] = round(monotonic() - started, 3)
+        if (case / 'run.json').is_file():
+            record = json.loads((case / 'run.json').read_text())
+            if 'sst_wall_seconds' in record:
+                result['sst_wall_seconds'] = round(record['sst_wall_seconds'], 3)
+        if 'checked' not in result and (case / 'check.log').is_file():
+            for line in (case / 'check.log').read_text(errors='replace').splitlines():
+                if line.startswith('{"ranks":'):
+                    result['checked'] = json.loads(line)
+                    break
+        result.update(revision=request['revision'], tokens=TOKENS, hidden=HIDDEN, chunks=CHUNKS,
+                      blocks=BLOCKS, physical_qps_per_port=16, jetties_per_owner_per_port=1,
+                      send_policy='Natural', local_source_first=False, profiling=False)
+        write_json(case / 'unified-result.json', result)
+        return result
+    except Exception as exc:
+        frames = traceback.extract_tb(exc.__traceback__)
+        frame = frames[-1]
+        report = dict(case=CASE, status='runner_error', error_type=type(exc).__name__,
+                      function=frame.name, line=frame.lineno, kernel_sha256=KERNEL_SHA256)
+        if case.is_dir():
+            write_json(case / 'stage-error.json', report)
+            (case / 'runner-exception.log').write_text(traceback.format_exc())
+        return report
+''',
+        f"print(json.dumps(run({request!r}), separators=(',', ':')))"))
+
+compile(source, '<multi-jetty-bs4>', 'exec')
+if options.get('check_only'):
+    print(json.dumps(dict(case=case, source_bytes=len(source), **identity)))
+    raise SystemExit
+
+ssh = ['ssh', '-T', '-o', 'StrictHostKeyChecking=yes', '-o', 'ConnectTimeout=10', '-o',
+       'BatchMode=no', '-o', 'NumberOfPasswordPrompts=1', '-o',
+       'PreferredAuthentications=password', '-o', 'PubkeyAuthentication=no', HOST, 'python3', '-']
+with askpass_environment() as env:
+    result = subprocess.run(ssh, input=source.encode(), env=env, capture_output=True,
+                            timeout=90 if options.get('status') else timeout + 250)
+if result.returncode:
+    print(json.dumps({'ssh_exit': result.returncode, 'stderr_bytes': len(result.stderr)}))
+else:
+    print(json.dumps(json.loads(result.stdout), separators=(',', ':')))
