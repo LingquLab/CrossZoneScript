@@ -18,10 +18,12 @@ import zlib
 from source_check import BASE, CONTROLLER_SHA
 
 TASK = 'glm52-prefill-prepare-download'
+ITERATION = 2
 
 
 def main():
-    receipt = BASE / (TASK + '-1-receipt.json')
+    assert not (BASE / (TASK + '-1-receipt.json')).exists(), 'earlier receipt appeared; inspect before continuing'
+    receipt = BASE / (TASK + '-2-receipt.json')
     assert not receipt.exists(), 'inspect existing task receipt before replay'
     code = (BASE / 'profile50_0b522264_controller_v1.py').read_bytes()
     assert hashlib.sha256(code).hexdigest() == CONTROLLER_SHA
@@ -31,14 +33,14 @@ def main():
             for target in statement.targets:
                 if isinstance(target, ast.Name) and target.id in ('HOST', 'KEY'):
                     settings[target.id] = ast.literal_eval(statement.value)
-    receipt.write_text(json.dumps({'task_id': TASK, 'pid': os.getpid(), 'started_unix': time.time()}))
+    receipt.write_text(json.dumps({'task_id': TASK, 'iteration': ITERATION, 'pid': os.getpid(), 'started_unix': time.time()}))
     ssh = ['ssh', '-T', '-o', 'BatchMode=yes', '-o', 'IdentitiesOnly=yes', '-o', 'StrictHostKeyChecking=no', '-o', 'ConnectTimeout=10', '-i', settings['KEY'], '-p', '31815', settings['HOST']]
 
     def remote(script, body=None, timeout=150):
         encoded = base64.b64encode(zlib.compress(script.encode(), 9)).decode()
         launcher = 'import base64,zlib;exec(zlib.decompress(base64.b64decode(' + repr(encoded) + ')))'
         process = subprocess.run(ssh + ['python3 -c ' + shlex.quote(launcher)], input=body, capture_output=True, timeout=timeout)
-        (BASE / (TASK + '-remote.stderr')).write_bytes(process.stderr)
+        (BASE / (TASK + '-2-remote.stderr')).write_bytes(process.stderr)
         if process.returncode:
             return {'status': 'UNKNOWN', 'ssh_exit_code': process.returncode}
         return json.loads(process.stdout)
@@ -57,7 +59,7 @@ def main():
             assert len(body) == 16777216 and result['http_status'] == 206 and result['content_range'] == 'bytes 0-16777215/' + str(entry['Size'])
             result['download_seconds'] = round(time.monotonic() - started, 3)
             digest = hashlib.sha256(body).hexdigest()
-            receiver = "import hashlib,json,pathlib,sys;p=pathlib.Path('/home/ma-user/work/GLM/.deployment-f0e03742/windows-weight-range.bin');data=sys.stdin.buffer.read(16777217);assert len(data)==16777216 and hashlib.sha256(data).hexdigest()==" + repr(digest) + ";p.write_bytes(data);print(json.dumps({'verified':True,'bytes':len(data),'sha256':hashlib.sha256(data).hexdigest()}))"
+            receiver = "import hashlib,json,pathlib,sys;p=pathlib.Path('/home/ma-user/work/GLM/.deployment-f0e03742/windows-weight-range-2.bin');data=sys.stdin.buffer.read(16777217);assert len(data)==16777216 and hashlib.sha256(data).hexdigest()==" + repr(digest) + ";p.write_bytes(data);print(json.dumps({'verified':True,'bytes':len(data),'sha256':hashlib.sha256(data).hexdigest()}))"
             started = time.monotonic()
             result['transfer'] = remote(receiver, body, 90)
             result['upload_seconds'] = round(time.monotonic() - started, 3)
@@ -70,8 +72,8 @@ def main():
     with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
         native = pool.submit(remote, Path(__file__).with_name('prepare_remote.py').read_text())
         relay = pool.submit(windows)
-        result = {'task_id': TASK, 'kernel_launch_requested': False, 'native': native.result(), 'windows': relay.result()}
-    (BASE / (TASK + '-1.json')).write_text(json.dumps(result))
+        result = {'task_id': TASK, 'iteration': ITERATION, 'kernel_launch_requested': False, 'native': native.result(), 'windows': relay.result()}
+    (BASE / (TASK + '-2.json')).write_text(json.dumps(result))
     print(json.dumps(result))
     return 0 if result['native'].get('status') == 'PREPARED' and (result['native'].get('native_range_status') == 'PASS' or result['windows'].get('status') == 'PASS') else 1
 

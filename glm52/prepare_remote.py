@@ -18,6 +18,9 @@ entries = [e for e in json.loads(manifest)['Data']['Files'] if e.get('Type') == 
 entry = min((e for e in entries if e['Path'].endswith('.safetensors') and e['Size'] > 16777216), key=lambda e: e['Size'])
 report = {'kernel_launch_requested': False, 'status': 'FAIL', 'range_file': entry['Path'], 'file_bytes': entry['Size']}
 env = ROOT / 'envs/glm52-v030'
+receipt = ROOT / '.deployment-f0e03742/prepare-2-receipt.json'
+assert not receipt.exists(), 'inspect the existing setup attempt before replay'
+receipt.write_text(json.dumps({'pid': __import__('os').getpid(), 'started_unix': time.time(), 'kernel_launch_requested': False}))
 if not env.exists():
     env.parent.mkdir(parents=True, exist_ok=True)
     subprocess.run([sys.executable, '-m', 'venv', str(env)], check=True, capture_output=True, timeout=90)
@@ -33,11 +36,11 @@ try:
         report.update({'http_status': response.status, 'content_range': response.headers.get('Content-Range')})
         body = response.read(16777217)
     assert len(body) == 16777216 and report['http_status'] == 206 and report['content_range'] == 'bytes 0-16777215/' + str(entry['Size'])
-    target = ROOT / '.deployment-f0e03742/native-weight-range.bin'
+    target = ROOT / '.deployment-f0e03742/native-weight-range-2.bin'
     target.write_bytes(body)
     report.update({'native_range_status': 'PASS', 'range_sha256': hashlib.sha256(body).hexdigest(), 'download_seconds': round(time.monotonic() - started, 3)})
 except Exception as error:
     report.update({'native_range_status': 'FAIL', 'error_class': type(error).__name__, 'http_status': getattr(error, 'code', report.get('http_status'))})
 report['status'] = 'PREPARED'
-(ROOT / '.deployment-f0e03742/prepare-result-1.json').write_text(json.dumps(report))
+(ROOT / '.deployment-f0e03742/prepare-result-2.json').write_text(json.dumps(report))
 print(json.dumps(report))
