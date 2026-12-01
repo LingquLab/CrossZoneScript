@@ -38,7 +38,8 @@ class DiskImages:
             payload=path.read_bytes();assert len(payload)==size
             yield dict(name=name,addr=address,data=payload)
 
-def prepare(source, output, world, tokens, kernel,disk_backed=False, revision=None, intra_cores=8, peer_slots=1):
+def prepare(source, output, world, tokens, kernel, disk_backed=False, revision=None, intra_cores=8, peer_slots=1,
+            chunk_tokens=None):
     source,output,kernel=map(Path,(source,output,kernel))
     output.mkdir(parents=True,exist_ok=False)
     support=source/'tools/unitest/simulator/experiments/inter_server_send/sst'
@@ -54,9 +55,10 @@ def prepare(source, output, world, tokens, kernel,disk_backed=False, revision=No
     hidden,topk,experts=HIDDEN,6,256
     capacity=tokens*topk
     rows=world*capacity
-    chunks = min(tokens, 4)
-    assert tokens % chunks == 0
-    chunk_tokens = tokens // chunks
+    if chunk_tokens is None:
+        chunk_tokens = tokens // min(tokens, 4)
+    assert 0 < chunk_tokens <= tokens and tokens % chunk_tokens == 0
+    chunks = tokens // chunk_tokens
     owner_cores = INTER_CORES
     port0, port1 = jetty_counts(peer_slots)
     assert intra_cores in (4, 8) and peer_slots in (1, 2)
@@ -225,6 +227,7 @@ if __name__=='__main__':
     p.add_argument('--intra-cores',type=int,choices=(4,8),default=8)
     p.add_argument('--peer-slots',type=int,choices=(1,2),default=1)
     p.add_argument('--disk-backed-images',action='store_true')
+    p.add_argument('--chunk-tokens', type=int)
     a=p.parse_args()
     prepare(a.source,a.output,a.world,a.tokens,a.kernel,a.disk_backed_images,
-            intra_cores=a.intra_cores,peer_slots=a.peer_slots)
+            intra_cores=a.intra_cores,peer_slots=a.peer_slots,chunk_tokens=a.chunk_tokens)

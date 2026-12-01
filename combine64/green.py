@@ -106,6 +106,7 @@ def dispatch(paramiko, args, action, candidate, logs):
             request['sst_threads'] = args.get('sst_threads', 8)
             if action == 'run':
                 request['return_qp_base'] = args.get('return_qp_base', 0)
+                request['chunk_tokens'] = args.get('chunk_tokens')
             if action == 'snapshot':
                 request['stop_at_us'] = args['stop_at_us']
             seconds = args['timeout'] + (1590 if args['bs'] == 128 else 690)

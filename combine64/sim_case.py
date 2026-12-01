@@ -76,21 +76,26 @@ def object_for(entry, build):
     return path
 
 
-def ensure_asset(tokens, binary, revision, intra_cores, peer_slots):
+def ensure_asset(tokens, binary, revision, intra_cores, peer_slots, chunk_tokens=None):
     variant = '' if (intra_cores, peer_slots) == (8, 1) else f'-intra{intra_cores}-peer{peer_slots}'
+    default_chunk_tokens = tokens // min(tokens, 4)
+    chunk_tokens = default_chunk_tokens if chunk_tokens is None else chunk_tokens
+    if chunk_tokens != default_chunk_tokens:
+        variant += f'-chunk{chunk_tokens}'
     asset = ROOT / 'assets' / f't{tokens}{variant}'
     if not (asset / 'identity.json').is_file():
         assert not asset.exists(), 'incomplete_fixture_assets'
         asset.parent.mkdir(exist_ok=True)
         try:
             fixture.prepare(SOURCE, asset, WORLD, tokens, binary, disk_backed=True, revision=revision,
-                            intra_cores=intra_cores, peer_slots=peer_slots)
+                            intra_cores=intra_cores, peer_slots=peer_slots, chunk_tokens=chunk_tokens)
         except Exception:
             asset.rename(asset.with_name(asset.name + f'-failed-{time.time_ns()}'))
             raise
     identity = read_json(asset / 'identity.json')
     assert identity['candidate_commit'] == revision
     assert (identity.get('intra_cores', 8), identity.get('peer_slots', 1)) == (intra_cores, peer_slots)
+    assert identity['chunks'] * chunk_tokens == tokens
     return asset
 
 
@@ -539,7 +544,10 @@ def main(config):
     started = time.monotonic()
     write_json(ROOT / 'progress.json', {'stage': 'prepare_case', 'case': case.name, 'updated_unix': time.time()})
     try:
-        asset = ensure_asset(tokens, object_for(LOCAL_ENTRY, build), revision, intra_cores, peer_slots)
+        asset = ensure_asset(tokens, object_for(LOCAL_ENTRY, build), revision, intra_cores, peer_slots,
+                             config.get('chunk_tokens'))
+        record['chunks'] = read_json(asset / 'identity.json')['chunks']
+        record['chunk_tokens'] = tokens // record['chunks']
         record['routes_sha256'] = digest(asset / 'routes.json')
         if action in ('local-send', 'gateway-reduce'):
             local_phase(case, asset, action)
