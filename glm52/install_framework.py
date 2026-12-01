@@ -45,6 +45,13 @@ def main():
         result['installation'] = json.JSONDecoder().raw_decode(process.stdout[offset + len(marker):])[0]
     else:
         result['installation'] = {'status': 'UNKNOWN', 'reason': 'inspect retained task receipts before retry'}
+    progress = BASE / 'glm52-prefill-download-weights-1.json'
+    if progress.is_file():
+        try:
+            assert progress.stat().st_size < 40000
+            result['glm52-prefill-download-weights-1.json'] = json.loads(progress.read_text())
+        except (ValueError, OSError):
+            result['glm52-prefill-download-weights-1.json'] = {'status': 'READ_INCOMPLETE'}
     (BASE / (TASK + '-1.json')).write_text(json.dumps(result))
     print(json.dumps(result))
     return 0 if process.returncode == 0 and result['installation'].get('status') == 'FRAMEWORK_BASE_INSTALLED' else 1
