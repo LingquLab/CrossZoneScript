@@ -2,6 +2,7 @@
 """Prepare and run one Combine-HT SST case on the task-owned container."""
 import hashlib
 import json
+import os
 from pathlib import Path, PurePosixPath
 import re
 import shutil
@@ -88,6 +89,7 @@ def summary(root, case):
             'candidate_commit', 'stage', 'tokens', 'status', 'world', 'hidden', 'topk', 'experts',
             'blocks', 'port_jetties', 'routes_sha256', 'source_object_sha256', 'kernel_sha256',
             'model_config', 'checked_ranks', 'checked_bytes', 'guards',
+            'sst_threads',
             'platform_simulated_us', 'sst_wall_seconds', 'runner_wall_seconds',
             'returncode', 'error') if key in result}
     progress = root / 'progress.json'
@@ -118,7 +120,7 @@ def case_activity(root, case, revision):
         cq = re.findall(r'Sim: ([0-9]+)[(]cycle[)][^\n]*WrCQEResp', tail)
         complete = re.search(r'Simulation is complete, simulated time: ([0-9.]+) (ns|us|ms|s)', tail)
         low_address = re.findall(r'Unknown low level mem to access!\[addr=\s*([0-9]+)\]', tail)
-        report.update(sim_log_bytes=info.st_size, log_idle_seconds=round(time.time() - info.st_mtime, 1),
+        report.update(sim_log_bytes=info.st_size, sim_log_mtime_unix=info.st_mtime,
                       last_cq_cycle=int(cq[-1]) if cq else None,
                       completion=list(complete.groups()) if complete else None,
                       lsu_low_address=int(low_address[-1]) if low_address else None)
@@ -136,6 +138,9 @@ def main(request):
     if request['action'] == 'status':
         report = summary(root, case)
         report['activity'] = case_activity(root, case, REVISION)
+        report['host_resources'] = {'logical_cpus': len(os.sched_getaffinity(0)),
+                                    'load_5min': round(os.getloadavg()[1], 1),
+                                    'share_free_gib': round(shutil.disk_usage(SESSION_ROOT).free / 2**30, 1)}
         log = log_dir / f'{case}.log'
         if log.is_file():
             report['runner_log_bytes'] = log.stat().st_size
@@ -144,16 +149,27 @@ def main(request):
     assert request['action'] == 'run'
     seconds = request['timeout']
     assert isinstance(seconds, int) and 120 <= seconds <= 7200
+    threads = request['sst_threads']
+    assert threads in (8, 16)
     cid = task_container(root, REVISION)
+    if threads == 16:
+        assert len(os.sched_getaffinity(0)) >= threads
+        subprocess.run(['docker', 'update', '--cpus', str(threads), cid],
+                       check=True, capture_output=True, timeout=30)
+        quota = subprocess.check_output(
+            ['docker', 'inspect', '--format', '{{.HostConfig.NanoCpus}}', cid],
+            timeout=20)
+        assert int(quota) == threads * 10**9
     tools, platform = stage_tools(root, request['files'])
     config = {'action': 'joint-final', 'tokens': bs, 'attempt': attempt, 'timeout': seconds,
-              'revision': REVISION, 'platform_sha256': platform, 'sst_threads': 8,
+              'revision': REVISION, 'platform_sha256': platform, 'sst_threads': threads,
               'intra_cores': 8, 'peer_slots': 1}
     entry = '/work/' + str(tools.relative_to(root) / 'sim_case.py')
+    overhead = 1500 if bs == 128 else 600
     with (log_dir / f'{case}.log').open('xb') as log:
-        command = ['docker', 'exec', cid, 'timeout', '--kill-after=25', str(seconds + 600),
+        command = ['docker', 'exec', cid, 'timeout', '--kill-after=25', str(seconds + overhead),
                    'python3', entry, json.dumps(config, separators=(',', ':'))]
-        proc = subprocess.run(command, stdout=log, stderr=subprocess.STDOUT, timeout=seconds + 640)
+        proc = subprocess.run(command, stdout=log, stderr=subprocess.STDOUT, timeout=seconds + overhead + 40)
     report = summary(root, case)
     print(json.dumps(report, separators=(',', ':')))
     return proc.returncode or (0 if report['status'] == 'sst_and_checker_passed' else 1)

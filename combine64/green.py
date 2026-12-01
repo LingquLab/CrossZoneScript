@@ -88,7 +88,8 @@ def dispatch(paramiko, args, action, candidate, logs):
         entry, seconds = 'run_host.py', 45
         if action == 'run':
             request['timeout'] = args['timeout']
-            seconds = args['timeout'] + 690
+            request['sst_threads'] = args.get('sst_threads', 8)
+            seconds = args['timeout'] + (1590 if args['bs'] == 128 else 690)
             request['files'] = {name: (HERE / name).read_text(encoding='utf-8') for name in (
                 'fixture.py', 'prefill.cpp', 'sim_case.py', 'return_case.py', 'addressed_exports.py')}
     else:
