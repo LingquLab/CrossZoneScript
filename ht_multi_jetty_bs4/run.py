@@ -17,11 +17,15 @@ from ssh_transport import HOST
 
 options = json.loads(Path(sys.argv[2]).read_text()) if sys.argv[1:2] == ['--args-file'] else {}
 poll_ab = options.get('poll_ab', False)
-profile = bool(options.get('profile'))
-manifest_name = 'latest-profile.json' if profile else 'poll-ab.json' if poll_ab else 'identity.json'
+queue_probe = bool(options.get('queue_probe'))
+profile = bool(options.get('profile')) or queue_probe
+manifest_name = 'rank10-probe.json' if queue_probe else (
+    'latest-profile.json' if profile else 'poll-ab.json' if poll_ab else 'identity.json')
 identity = json.loads((here / manifest_name).read_text())
 if profile:
     case = f"ht-multi-jetty-{identity['revision'][:8]}-ep64-bs4-fp32-profile"
+    if queue_probe:
+        case += '-rank10-cq-probe'
 else:
     case = 'ht-multi-jetty-5aa7882e-ep64-bs4-fp32-poll-ab' if poll_ab else 'ht-multi-jetty-5aa7882e-ep64-bs4-fp32-run2'
 entry = 'tilexr_ht_pipeline_sst'
@@ -66,7 +70,8 @@ for name in ('unified-result.json', 'phase-summary.json', 'stage-error.json'):
 print(json.dumps(result, separators=(',', ':')))
 '''
 else:
-    data = (here / ('poll-ab.o.gz' if poll_ab or profile else 'pipeline.o.gz')).read_bytes()
+    object_name = 'rank10-probe.o.gz' if queue_probe else ('poll-ab.o.gz' if poll_ab or profile else 'pipeline.o.gz')
+    data = (here / object_name).read_bytes()
     plans = (here / 'plans.zip').read_bytes()
     assert hashlib.sha256(gzip.decompress(data)).hexdigest() == identity['kernel_sha256']
     assert hashlib.sha256(plans).hexdigest() == identity['plans_sha256']
@@ -85,6 +90,7 @@ else:
                    exports=exports, checker=checker, loader=(root / 'ht_shared_ready/loader.py').read_text())
     request['variant'] = identity.get('variant')
     request['profiling'] = profile
+    request['queue_probe'] = queue_probe
     request['source_diff_sha256'] = identity.get('source_diff_sha256')
     prepare = (support / 'prepare.py').read_text().replace(
         '"tilexr_moonep_combine_ht_kernel"}', f'"{entry}"}}').replace('chip["block_dim"] == 16', 'chip["block_dim"] == 48')
@@ -120,6 +126,7 @@ else:
         fixture, f'CASE = {case!r}\nKERNEL_SHA256 = {identity["kernel_sha256"]!r}\n'
         f'TOKENS = 4\nHIDDEN = 128\nCHUNKS = 4\nPROFILE = {profile!r}\n', green,
         (here / 'cq_diagnose.py').read_text() if poll_ab else '',
+        (here / 'queue_probe.py').read_text() if queue_probe else '',
         '''
 from time import monotonic
 import traceback
@@ -149,6 +156,12 @@ def run(request):
         if request['variant']:
             result.update(variant=request['variant'], source_diff_sha256=request['source_diff_sha256'],
                           plans_sha256=request['plans_sha256'])
+        if request['queue_probe'] and result.get('status') == 'sst_and_checker_passed':
+            try:
+                result['rank10_probe'] = summarize_queue_probe(case)
+            except (AssertionError, KeyError, ValueError, OSError) as exc:
+                frame = traceback.extract_tb(exc.__traceback__)[-1]
+                result['rank10_probe_error'] = [type(exc).__name__, frame.name, frame.lineno]
         write_json(case / 'unified-result.json', result)
         if request['variant'] and not request['profiling']:
             try:
