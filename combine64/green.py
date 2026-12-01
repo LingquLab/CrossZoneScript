@@ -67,7 +67,7 @@ def main():
             f'{action}-{time.time_ns()}')
     logs.mkdir(parents=True)
     try:
-        return dispatch(paramiko, action, candidate, logs)
+        return dispatch(paramiko, args, action, candidate, logs)
     except Exception as exc:
         stage = ('remote_execution' if (logs / 'ssh-ready.json').is_file() else
                  'ssh_connection' if (logs / 'source-ready.json').is_file() else 'source_fetch')
@@ -77,11 +77,20 @@ def main():
         return 1
 
 
-def dispatch(paramiko, action, candidate, logs):
+def dispatch(paramiko, args, action, candidate, logs):
     if action == 'build':
         request = source_request(candidate, REVISIONS[candidate], logs)
         request['host'] = 'host-94-26'
         entry, seconds = 'bootstrap_host.py', 1450
+    elif action in ('run', 'status'):
+        request = {'action': action, 'bs': args['bs'], 'attempt': args['attempt'],
+                   'revision': REVISIONS[candidate]}
+        entry, seconds = 'run_host.py', 45
+        if action == 'run':
+            request['timeout'] = args['timeout']
+            seconds = args['timeout'] + 690
+            request['files'] = {name: (HERE / name).read_text(encoding='utf-8') for name in (
+                'fixture.py', 'prefill.cpp', 'sim_case.py', 'return_case.py', 'addressed_exports.py')}
     else:
         raise ValueError('unsupported_action')
     (logs / 'source-ready.json').write_text(json.dumps({'revision': request['revision']}), encoding='utf-8')
