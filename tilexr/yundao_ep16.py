@@ -145,6 +145,67 @@ def prepare(nodes, settings, work, pool, report):
     return emit(report, ready)
 
 
+
+def run_pipeline(nodes, settings, work, pool, report):
+    state = json.loads(Path(settings["run_id"] + "-state.json").read_text(encoding="utf-8"))
+    if state["revision"] != settings["revision"] or state["work"] != work:
+        return emit({**report, "status": "prepared_revision_mismatch"}, False)
+    attempt = settings.get("attempt", "pipeline-1")
+    shape = settings.get("shape", "routed")
+    if not re.fullmatch(r"pipeline-[0-9]{1,3}", attempt) or shape not in {"routed", "small"}:
+        return emit({**report, "status": "invalid_pipeline_options"}, False)
+    pair = state["indices"]
+    report.update(nodes=[index + 1 for index in pair], shape=shape, iterations=3)
+    observations = list(pool.map(inspect, [nodes[index] for index in pair]))
+    report["occupancy"] = [details for details, _ in observations]
+    if any(details["exit"] or set(details["covered"]) != set(range(8)) or details["busy"]
+           for details, _ in observations):
+        return emit({**report, "status": "selected_pair_not_idle"}, False)
+
+    address = str(ipaddress.IPv4Address(state["bootstrap_ip"]))
+    reserve_port = """python3 - "$1" <<'PY'
+import socket
+import sys
+with socket.socket() as sock:
+    sock.bind((sys.argv[1], 0))
+    print(sock.getsockname()[1])
+PY
+"""
+    code, output = ssh(nodes[pair[0]], reserve_port, 15, (address,))
+    if code or not re.fullmatch(r"\d{4,5}", output.strip()):
+        return emit({**report, "status": "cannot_select_bootstrap_port"}, False)
+    bootstrap = f"{address}:{int(output.strip()) - 209}"
+    script = Path(__file__).with_name("run-ep16.sh").read_text(encoding="utf-8")
+
+    def run_node(item):
+        slot, index = item
+        args = (settings["revision"], work, str(slot * 8), bootstrap, attempt, shape)
+        code, output = ssh(nodes[index], script, 158, args)
+        exits = {int(k): int(v) for k, v in re.findall(r"^rank_exit=(\d{1,2}),(\d{1,3})$", output, re.M)}
+        issues = {int(k): v for k, v in re.findall(r"^rank_issue=(\d{1,2}),([a-z_]+)$", output, re.M)}
+        rounds = {}
+        for line in output.splitlines():
+            if not line.startswith("world=16 ") or not line.endswith("correctness=pass"):
+                continue
+            fields = dict(cell.split("=", 1) for cell in line.split() if "=" in cell)
+            if (fields.get("mode") != "pipeline" or fields.get("dtype") != "bf16"
+                    or fields.get("native") != "true" or fields.get("final_reduce_pipeline") != "1"):
+                continue
+            rank, round_id = int(fields["rank"]), int(fields["round"])
+            rounds.setdefault(rank, set()).add(round_id)
+        expected = set(range(slot * 8, slot * 8 + 8))
+        passed_ranks = sorted(rank for rank in expected if exits.get(rank) == 0 and rounds.get(rank) == {0, 1, 2})
+        return {
+            "node": index + 1, "controller_exit": code, "rank_exits": exits, "issues": issues,
+            "passed_ranks": passed_ranks,
+            "rounds_by_rank": {rank: sorted(values) for rank, values in rounds.items()},
+        }
+
+    results = list(pool.map(run_node, enumerate(pair)))
+    ready = all(item["controller_exit"] == 0 and len(item["passed_ranks"]) == 8 for item in results)
+    report.update(status="passed" if ready else "pipeline_failed", results=results)
+    return emit(report, ready)
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--args-file", type=Path, required=True)
@@ -157,7 +218,10 @@ def main():
     nodes = load_nodes(Path(settings["inventory"]))
     work = "/tmp/tilexr-ep16-" + settings["run_id"]
     with ThreadPoolExecutor(max_workers=3) as pool:
-        return prepare(nodes, settings, work, pool, {"revision": settings["revision"]})
+        report = {"revision": settings["revision"]}
+        if settings.get("phase", "prepare") == "pipeline":
+            return run_pipeline(nodes, settings, work, pool, report)
+        return prepare(nodes, settings, work, pool, report)
 
 
 if __name__ == "__main__":
