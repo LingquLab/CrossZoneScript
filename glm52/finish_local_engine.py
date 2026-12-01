@@ -71,6 +71,14 @@ def main():
                 except subprocess.TimeoutExpired:
                     process.kill()
                     process.wait(timeout=5)
+    progress = BASE / 'glm52-prefill-download-weights-2.json'
+    if progress.is_file():
+        try:
+            assert progress.stat().st_size < 40000
+            observed = json.loads(progress.read_text())
+            result['weight_download_progress'] = {k:observed[k] for k in ['status','verified_files','verified_bytes','active','failures','updated_unix'] if k in observed}
+        except (ValueError,OSError):
+            result['weight_download_progress'] = {'status':'READ_INCOMPLETE'}
     state.write_text(json.dumps(result))
     print(json.dumps(result))
     return 0 if result['status'] == 'PASS' else 1
