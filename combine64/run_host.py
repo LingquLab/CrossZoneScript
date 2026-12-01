@@ -198,7 +198,8 @@ try:
     if record['status'] == 'running' and record.get('returncode') is None and last_cq and int(last_cq[-1]) == expected_cq:
         process = Path('/proc') / str(record['pid'])
         cmdline = (process / 'cmdline').read_bytes().decode().rstrip(chr(0)).split(chr(0))
-        assert Path(cmdline[0]).name == 'sstsim.x' and str(case / 'test_UBusSim.py') in cmdline
+        assert (process / 'comm').read_text().strip() == 'sstsim.x'
+        assert str(case / 'test_UBusSim.py') in cmdline
         parent = int((process / 'stat').read_text().rsplit(')', 1)[1].split()[1])
         controller = (Path('/proc') / str(parent) / 'cmdline').read_bytes().decode().rstrip(chr(0)).split(chr(0))
         config = json.loads(controller[-1])
