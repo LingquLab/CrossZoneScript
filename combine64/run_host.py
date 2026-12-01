@@ -90,7 +90,7 @@ def summary(root, case):
             'candidate_commit', 'stage', 'tokens', 'status', 'world', 'hidden', 'topk', 'experts',
             'blocks', 'port_jetties', 'routes_sha256', 'source_object_sha256', 'kernel_sha256',
             'model_config', 'checked_ranks', 'checked_bytes', 'guards',
-            'sst_threads',
+            'sst_threads', 'local_return_qp_base',
             'stop_at_us', 'diagnostic_only', 'ready_markers', 'joint_status',
             'gather_done', 'outstanding_sq', 'outstanding_sq_examples', 'probe_missing_ranks',
             'platform_simulated_us', 'sst_wall_seconds', 'runner_wall_seconds',
@@ -300,6 +300,10 @@ def main(request):
     config = {'action': 'joint-final', 'tokens': bs, 'attempt': attempt, 'timeout': seconds,
               'revision': revision, 'platform_sha256': platform, 'sst_threads': threads,
               'intra_cores': 8, 'peer_slots': 1}
+    return_qp_base = request.get('return_qp_base', 0)
+    assert type(return_qp_base) is int and return_qp_base in (0, 8)
+    if return_qp_base:
+        config['return_qp_base'] = return_qp_base
     if request['action'] == 'snapshot':
         assert bs == 128 and attempt > 1 and 1800 <= request['stop_at_us'] <= 2100
         config['snapshot_from'] = 't128-joint-final-a1'
