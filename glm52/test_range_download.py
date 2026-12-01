@@ -9,7 +9,8 @@ import tempfile
 import threading
 import time
 import unittest
-from range_download import RangeError, resume_file
+from unittest.mock import patch
+from range_download import RangeError, resume_file, resume_with_retries, retryable
 
 class RangeTests(unittest.TestCase):
     def setUp(self):
@@ -71,5 +72,34 @@ class RangeTests(unittest.TestCase):
         with self.assertRaises(RangeError) as caught:self.run_download()
         self.assertEqual(caught.exception.category,'content_range_mismatch')
         self.assertEqual(json.loads(self.record.read_text())['chunks'],{})
+    def test_network_failure_after_checkpoint_resumes_missing_chunks(self):
+        original=resume_file
+        calls=[]
+        def interrupted(*args,**kwargs):
+            calls.append(1)
+            if len(calls)==1:
+                self.path.write_bytes(self.data[:512])
+                raise RangeError('URLError',details={'reason_class':'TimeoutError'})
+            return original(*args,**kwargs)
+        events=[]
+        with patch('range_download.resume_file',side_effect=interrupted):
+            result=resume_with_retries(self.url,self.entry,self.path,self.record,threading.Event(),
+                                      time.monotonic()+20,retry_progress=events.append,
+                                      backoff_seconds=0,workers=2,chunk_bytes=256,request_timeout=2)
+        self.assertTrue(result['verified'])
+        self.assertEqual(len(events),1)
+        self.assertNotIn((0,255),self.requests)
+        self.assertNotIn((256,511),self.requests)
+    def test_integrity_and_authentication_failures_are_not_retried(self):
+        for error in [RangeError('full_manifest_hash_mismatch'),RangeError('content_range_mismatch',http_status=206),
+                      RangeError('URLError',details={'tunnel_status':407}),RangeError('HTTPError',http_status=403)]:
+            self.assertFalse(retryable(error))
+        self.assertTrue(retryable(RangeError('HTTPError',http_status=503)))
+    def test_full_manifest_mismatch_preserves_cache_and_fails(self):
+        self.entry['Sha256']='0'*64
+        with self.assertRaises(RangeError) as caught:self.run_download()
+        self.assertEqual(caught.exception.category,'full_manifest_hash_mismatch')
+        self.assertEqual(self.path.read_bytes(),self.data)
+        self.assertTrue(self.record.is_file())
 
 if __name__=='__main__':unittest.main()
