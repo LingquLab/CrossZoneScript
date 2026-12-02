@@ -12,7 +12,8 @@ def main(args):
     destination = Path(args["destination"])
     assert destination.is_absolute()
     revision = args["revision"]
-    retest_two_groups.TOOLKIT = "/usr/local/Ascend/cann-9.3.0/set_env.sh"
+    hosts = tuple(args.get("hosts", retest_two_groups.DEFAULT_HOSTS))
+    retest_two_groups.TOOLKIT = args.get("toolkit", "/usr/local/Ascend/cann-9.3.0/set_env.sh")
     cases = {}
     columns = ("core_mean", "rank_mean", "rank_p95", "round_max_mean", "round_max_p95", "round_max", "traces")
     for bs in args["batch_sizes"]:
@@ -25,7 +26,7 @@ def main(args):
             folder = destination / mode
             folder.mkdir(parents=True, exist_ok=True)
             run_name = f"full-bs{bs}-f50-{suffix}-{mode}"
-            saved = folder / f"replicate4-rdma-two-groups-bs{bs}-{revision[:7]}-83-86" / "summary.json"
+            saved = folder / retest_two_groups.result_label(bs, revision, hosts) / "summary.json"
             metrics_path = saved.with_name("profile-mode-metrics.json")
             if metrics_path.is_file():
                 metrics = json.loads(metrics_path.read_text(encoding="utf-8"))

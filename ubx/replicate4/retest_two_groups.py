@@ -20,6 +20,16 @@ LABEL = "replicate4-rdma-two-groups-bs32-" + REVISION[:7]
 ROOT = PurePosixPath("/root/ubx-" + LABEL)
 PORT = 32500
 DEFAULT_HOSTS = HOSTS
+SUPPORTED_HOST_PAIRS = (DEFAULT_HOSTS, ("90.90.93.83", "90.90.93.86"), ("90.90.93.81", "90.90.93.86"))
+
+
+def result_label(bs, revision, hosts):
+    label = f"replicate4-rdma-two-groups-bs{bs}-{revision[:7]}"
+    if hosts == DEFAULT_HOSTS:
+        return label
+    return "-".join((label, *(host.rsplit(".", 1)[-1] for host in hosts)))
+
+
 GID_INDEXES = {}
 PAYLOAD_LANDING = None
 DIRECT_EXPERT_WRITES = None
@@ -276,7 +286,7 @@ def main(args):
     bs = int(args.get("bs", 32))
     assert bs in (32, 64, 128, 256)
     HOSTS = tuple(args.get("hosts", DEFAULT_HOSTS))
-    assert HOSTS in (DEFAULT_HOSTS, ("90.90.93.83", "90.90.93.86"))
+    assert HOSTS in SUPPORTED_HOST_PAIRS
     benchmark.HOSTS = HOSTS
     GID_INDEXES = {host: int(index) for host, index in args.get("gid_indexes", {}).items()}
     assert set(GID_INDEXES) <= set(HOSTS) and all(0 <= index <= 255 for index in GID_INDEXES.values())
@@ -287,12 +297,11 @@ def main(args):
     assert not build_tag or re.fullmatch(r"[a-z0-9-]+", build_tag)
     root_name = "ubx-replicate4-rdma-two-groups-bs32-" + REVISION[:7]
     ROOT = PurePosixPath("/root") / (f"{root_name}-{build_tag}" if build_tag else root_name)
-    label = f"replicate4-rdma-two-groups-bs{bs}-" + REVISION[:7]
     build.CANDIDATE = benchmark.REVISION = REVISION
     benchmark.ROOT = ROOT
     benchmark.HARDWARE = ROOT / "source/dispatch/dispatch-release/tests/hardware"
     benchmark.RUNTIME_INSTALL = ROOT / "runtime-install"
-    LABEL = label if HOSTS == DEFAULT_HOSTS else label + "-83-86"
+    LABEL = result_label(bs, REVISION, HOSTS)
     PORT = int(args.get("port", 32500))
     run_name = args.get("run_name", f"full-bs{bs}-f50")
     assert re.fullmatch(rf"full-bs{bs}-f50(?:-[a-z0-9-]+)?", run_name)
