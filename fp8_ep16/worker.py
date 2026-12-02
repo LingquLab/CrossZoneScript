@@ -234,9 +234,9 @@ def validate(base, cfg):
         raise RuntimeError('saved routes changed')
     if digest(base / 'rootinfo-eid.json') != manifest['rootinfo_sha256']:
         raise RuntimeError('saved RootInfo changed')
-    actual_rootinfo = filter_eids(json.loads(Path(manifest['rootinfo_source']).read_text()))
-    if actual_rootinfo != json.loads((base / 'rootinfo-eid.json').read_text()):
-        raise RuntimeError('current host RootInfo no longer matches prepared environment')
+    rootinfo = json.loads(Path(manifest['rootinfo_source']).read_text())
+    if not isinstance(rootinfo, dict) or not rootinfo:
+        raise RuntimeError('current host RootInfo is empty or invalid')
     for variant in ('multi', 'single'):
         archive = base / (variant + '.tar.gz')
         binary = base / ('install-' + variant) / 'bin/tilexr_combine_ht_test'
@@ -286,6 +286,16 @@ def run_case(base, cfg):
             bootstrap.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             bootstrap.bind((ip, int(port) + cfg['domain']))
             bootstrap.listen(1)
+    # Host networking can change while the controller waits for idle devices.
+    manifest = json.loads((base / 'prepared.json').read_text())
+    rootinfo = json.loads(Path(manifest['rootinfo_source']).read_text())
+    if not isinstance(rootinfo, dict) or not rootinfo:
+        raise RuntimeError('current host RootInfo is empty or invalid')
+    run_rootinfo = directory / 'rootinfo-eid.json'
+    write(run_rootinfo, filter_eids(rootinfo))
+    env['TILEXR_UDMA_ROOTINFO_PATH'] = str(run_rootinfo)
+    write(directory / 'rootinfo-provenance.json', dict(source=manifest['rootinfo_source'],
+          build_time_sha256=manifest['rootinfo_sha256'], run_sha256=digest(run_rootinfo)))
     env.update(TILEXR_COMM_ID=cfg['comm_id'], TILEXR_ENABLE_UDMA='1',
                TILEXR_UDMA_SHARED_QP_COUNT='24', TILEXR_UDMA_SHARED_QP_SIX_PORT_COUNT='16')
     install = base / ('install-' + case['variant'])
@@ -338,6 +348,8 @@ def pack(base, cfg):
     with tarfile.open(archive, 'w:gz', compresslevel=1) as tf:
         for path in sorted(run.rglob('*')):
             if not path.is_file():
+                continue
+            if path.name == 'rootinfo-eid.json':
                 continue
             if path.suffix == '.records':
                 if cfg.get('selected_iteration') is None or not path.name.endswith(

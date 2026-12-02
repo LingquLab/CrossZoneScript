@@ -252,6 +252,15 @@ class Controller:
                 raise RuntimeError('prepare-only recovery cannot resume claimed or completed NPU work')
             timed_out = (previous.get('error_type') == 'TimeoutError' and
                          previous.get('detail') == 'waiting for two fully idle eight-device hosts')
+            if retry_smoke and len(previous.get('prepared', {})) < 2:
+                # A failed validation may have removed the hosts from the ready set.
+                for path in sorted(root.glob('recovery-evidence-*/state.json'), reverse=True):
+                    archived = json.loads(path.read_text(encoding='utf-8'))
+                    identity = ('session', 'revisions', 'remote', 'archives', 'routes_sha256', 'pair', 'current_run')
+                    if (all(archived.get(key) == previous.get(key) for key in identity) and
+                            all(host in archived.get('prepared', {}) for host in previous['pair'])):
+                        previous['prepared'] = archived['prepared']
+                        break
             if args.get('resume_wait') and (not (timed_out or retry_smoke) or len(previous.get('prepared', {})) < 2):
                 raise RuntimeError('wait recovery requires an idle-wait timeout or failed smoke and ready builds')
             if self.bootstrap_retry:
