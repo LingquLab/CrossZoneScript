@@ -4,20 +4,22 @@ import argparse
 from concurrent.futures import ThreadPoolExecutor
 import json
 from pathlib import Path
+import re
 
 from run import Controller, REVISIONS, SESSION, dump, make_cases
 
 
-PAIR = ('public_fp8', 'public_fp8_2')
+ORIGINAL_PAIR = ('public_fp8', 'public_fp8_1')
+ALTERNATE_PAIR = ('public_fp8', 'public_fp8_2')
 
 
-def run_alternate(controller, original, manifests):
+def validate_and_run(controller, original, manifests, pair):
     smoke = 'smoke-multi-dedicated24-chunk512'
     finished = [smoke, smoke + '-bootstrap-retry', smoke + '-stage-diagnostic',
                 smoke + '-stage-diagnostic-installed', 'native-udma-16rank-24qp']
 
     def prepare(host):
-        prior = finished if host == PAIR[0] else []
+        prior = finished if host in ORIGINAL_PAIR else []
         controller.scp_to(host, controller.worker, controller.remote_for(host) + '/worker.py')
         manifest = controller.worker_call(host, 'validate', dict(
             expected=manifests[host], revisions=REVISIONS, archives=original['archives'],
@@ -31,14 +33,41 @@ def run_alternate(controller, original, manifests):
         return manifest, demo['sha256']
 
     with ThreadPoolExecutor(max_workers=2) as pool:
-        builds = dict(zip(PAIR, pool.map(prepare, PAIR)))
+        builds = dict(zip(pair, pool.map(prepare, pair)))
     controller.state.update(status='WAITING_FOR_PAIR', prepared={host: build[0] for host, build in builds.items()})
     controller.save()
-    controller.wait_idle(list(PAIR), controller.wait_budget)
+    configurations = [(24, 16, 214), (2, 1, 215)] if pair == ORIGINAL_PAIR else [(24, 16, 213)]
+    suffix = '-retest-fp8-1' if pair == ORIGINAL_PAIR else '-fp8-2'
+    summaries = {}
+    for qp_count, six_port_count, domain in configurations:
+        outcomes = run_demo(controller, builds, pair, qp_count, six_port_count, domain, suffix)
+        summaries[str(qp_count)] = {
+            host: {'rank_pass': sum(rank['correct'] and rank['exit_code'] == 0 for rank in result['ranks']),
+                   'exit_codes': [rank['exit_code'] for rank in result['ranks']],
+                   'cq_status': sorted({int(word) for rank in result['ranks'] for line in rank['evidence']
+                                        if 'debug words:' in line
+                                        for word in re.findall(r'\bd(?:[6-9]|[12][0-9])=(\d+)', line)})}
+            for host, result in outcomes.items()}
+        controller.state['native_udma_comparison'] = summaries
+        controller.save()
+        if qp_count == 24 and all(row['rank_pass'] == 8 for row in summaries['24'].values()):
+            controller.state['native_udma'] = 'PASS'
+            controller.save()
+            controller.run_matrix(suffix=suffix)
+            return
+    controller.state.update(status='STOPPED', native_udma='FAIL', detail='24-QP native payload validation failed')
+    controller.save()
+    print(json.dumps(dict(status='UDMA_FAILED', pair=pair, comparison=summaries, completed_cases=0, traces=0)))
 
-    run_id = 'native-udma-16rank-24qp-fp8-2'
+
+def run_demo(controller, builds, pair, qp_count, six_port_count, domain, suffix):
+    controller.state['status'] = 'WAITING_FOR_PAIR'
+    controller.save()
+    controller.wait_idle(list(pair), controller.wait_budget)
+    run_id = f'native-udma-16rank-{qp_count}qp{suffix}'
     config = dict(case=make_cases()[0], run_id=run_id, profile=False, iterations=1, case_timeout=300,
-                  comm_id=original['bootstrap'], domain=213, revision=REVISIONS['multi'], udma_demo=True)
+                  comm_id=controller.state['bootstrap'], domain=domain, revision=REVISIONS['multi'],
+                  udma_demo=True, demo_qps=[qp_count, six_port_count])
     dump(controller.root / (run_id + '.claimed.json'), config)
     controller.state.update(status='RUNNING', current_run=run_id)
     controller.save()
@@ -49,19 +78,17 @@ def run_alternate(controller, original, manifests):
                                       diagnostic_sha256=builds[host][1]), timeout=360)
 
     with ThreadPoolExecutor(max_workers=2) as pool:
-        outcomes = dict(zip(PAIR, pool.map(launch, enumerate(PAIR))))
-    controller.state['native_udma_outcomes'] = outcomes
+        outcomes = dict(zip(pair, pool.map(launch, enumerate(pair))))
+    controller.state.setdefault('native_udma_outcomes', {})[str(qp_count)] = outcomes
     controller.save()
-    for index, host in enumerate(PAIR):
+    for index, host in enumerate(pair):
         result = outcomes[host]
         ranks = result.get('ranks', [])
         if (result['status'] != 'DIAGNOSTIC_COMPLETE' or
                 [rank['rank'] for rank in ranks] != list(range(index * 8, index * 8 + 8)) or
-                any(rank['exit_code'] != 0 or not rank['correct'] for rank in ranks)):
-            raise RuntimeError('native UDMA payload verification failed on the alternate pair')
-    controller.state['native_udma'] = 'PASS'
-    controller.save()
-    controller.run_matrix(suffix='-fp8-2')
+                any(type(rank['exit_code']) is not int for rank in ranks)):
+            raise RuntimeError('native UDMA rank exits incomplete on ' + host)
+    return outcomes
 
 
 def main():
@@ -69,6 +96,7 @@ def main():
     parser.add_argument('--args-file', type=Path, required=True)
     args = json.loads(parser.parse_args().args_file.read_text(encoding='utf-8'))
     args = args.get('args', args)
+    pair = ORIGINAL_PAIR if args.get('retest_original_pair') else ALTERNATE_PAIR
     root = Path.cwd() / 'fp8-ep16-20261201-205335'
     original = json.loads((root / 'state.json').read_text(encoding='utf-8'))
     native = json.loads((root / 'native-udma-demo/state.json').read_text(encoding='utf-8'))
@@ -82,28 +110,29 @@ def main():
         raise RuntimeError('expected completed native UDMA failures on the original pair')
 
     manifests = dict(original['prepared'])
-    for path in sorted(root.glob('recovery-evidence-*/state.json'), reverse=True):
-        saved = json.loads(path.read_text(encoding='utf-8'))
-        identity = ('session', 'revisions', 'remote', 'archives', 'routes_sha256')
-        if all(saved.get(key) == original[key] for key in identity) and PAIR[1] in saved.get('prepared', {}):
-            manifests[PAIR[1]] = saved['prepared'][PAIR[1]]
-            break
-    if any(host not in manifests for host in PAIR):
-        raise RuntimeError('saved build manifest missing for alternate pair')
-    if manifests[PAIR[0]]['hostname'] == manifests[PAIR[1]]['hostname']:
-        raise RuntimeError('alternate pair must be two distinct hosts')
+    if pair == ALTERNATE_PAIR:
+        for path in sorted(root.glob('recovery-evidence-*/state.json'), reverse=True):
+            saved = json.loads(path.read_text(encoding='utf-8'))
+            identity = ('session', 'revisions', 'remote', 'archives', 'routes_sha256')
+            if all(saved.get(key) == original[key] for key in identity) and pair[1] in saved.get('prepared', {}):
+                manifests[pair[1]] = saved['prepared'][pair[1]]
+                break
+    if any(host not in manifests for host in pair):
+        raise RuntimeError('saved build manifest missing for selected pair')
+    if manifests[pair[0]]['hostname'] == manifests[pair[1]]['hostname']:
+        raise RuntimeError('selected pair must consist of two distinct hosts')
 
-    directory = root / 'alternate-fp8-2'
+    directory = root / ('retest-fp8-1' if pair == ORIGINAL_PAIR else 'alternate-fp8-2')
     directory.mkdir()
     controller = Controller(directory, {'wait_seconds': args.get('wait_seconds', 86400)})
     controller.source_root = root
     controller.remote = original['remote']
-    controller.state.update(remote=controller.remote, pair=list(PAIR), bootstrap=original['bootstrap'],
+    controller.state.update(remote=controller.remote, pair=list(pair), bootstrap=original['bootstrap'],
                             routes_sha256=original['routes_sha256'],
-                            rank_mapping={PAIR[0]: list(range(8)), PAIR[1]: list(range(8, 16))})
+                            rank_mapping={pair[0]: list(range(8)), pair[1]: list(range(8, 16))})
     controller.save()
     try:
-        run_alternate(controller, original, manifests)
+        validate_and_run(controller, original, manifests, pair)
     except Exception as error:
         controller.state.update(status='STOPPED', error_type=type(error).__name__, detail=str(error))
         controller.save()

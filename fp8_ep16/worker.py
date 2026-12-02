@@ -426,7 +426,11 @@ def run_case(base, cfg):
     if udma_demo:
         binary = base / 'native-udma-demo/tilexr_udma_demo'
         library_path = str(binary.parent) + ':' + library_path
-        env.update(TILEXR_DEMO_EXPECT_QP_COUNT='24', TILEXR_DEMO_SHARED_QP_DOMAIN=str(cfg['domain']),
+        qp_count, six_port_count = cfg.get('demo_qps', (24, 16))
+        if (qp_count, six_port_count) not in ((24, 16), (2, 1)):
+            raise ValueError('unsupported diagnostic QP configuration')
+        env.update(TILEXR_UDMA_SHARED_QP_COUNT=str(qp_count), TILEXR_UDMA_SHARED_QP_SIX_PORT_COUNT=str(six_port_count),
+                   TILEXR_DEMO_EXPECT_QP_COUNT=str(qp_count), TILEXR_DEMO_SHARED_QP_DOMAIN=str(cfg['domain']),
                    TILEXR_DEMO_EXPECT_UDMA='1', TILEXR_DEMO_REREGISTER='0')
     if diagnostic_sha and digest(binary) != diagnostic_sha:
         raise RuntimeError('diagnostic binary identity changed')
