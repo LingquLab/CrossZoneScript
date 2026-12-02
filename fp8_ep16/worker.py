@@ -220,14 +220,16 @@ def validate(base, cfg):
         raise RuntimeError('host identity changed')
     prior_runs = {path.name for path in (base / 'runs').glob('*')}
     old_smoke = cfg.get('old_smoke')
-    if old_smoke:
-        if prior_runs != {old_smoke}:
+    finished_runs = cfg.get('finished_runs', [old_smoke] if old_smoke else [])
+    if finished_runs:
+        if prior_runs != set(finished_runs):
             raise RuntimeError('unexpected NPU run directories')
-        receipt = json.loads((base / 'runs' / old_smoke / 'receipt.json').read_text())
-        exits = receipt.get('exit_codes', [])
-        if (receipt.get('status') != 'EXITED' or receipt.get('config', {}).get('run_id') != old_smoke or
-                len(exits) != 8 or any(type(code) is not int for code in exits) or not any(exits)):
-            raise RuntimeError('prior smoke does not have eight confirmed exits and a failure')
+        for name in finished_runs:
+            receipt = json.loads((base / 'runs' / name / 'receipt.json').read_text())
+            exits = receipt.get('exit_codes', [])
+            if (receipt.get('status') != 'EXITED' or receipt.get('config', {}).get('run_id') != name or
+                    len(exits) != 8 or any(type(code) is not int for code in exits) or (old_smoke and not any(exits))):
+                raise RuntimeError('prior run does not have the expected eight confirmed exits')
     elif prior_runs:
         raise RuntimeError('NPU run directory already exists')
     if digest(base / 'routes.u8') != cfg['routes_sha256']:
@@ -263,7 +265,7 @@ def prepare_stage_diagnostic(base, cfg):
     if digest(archive) != cfg['archive_sha256']:
         raise RuntimeError('diagnostic source archive checksum mismatch')
     if cfg.get('udma_demo'):
-        prepare_udma_demo(base)
+        prepare_udma_demo(base, reuse=cfg.get('reuse_udma_demo', False))
         return
     diagnostic = base / 'stage-diagnostic'
     build = diagnostic / 'build'
@@ -342,18 +344,19 @@ def verify_stage_diagnostic(diagnostic, env):
     print('RESULT_JSON=' + json.dumps(dict(status='DIAGNOSTIC_READY', sha256=digest(binary))), flush=True)
 
 
-def prepare_udma_demo(base):
+def prepare_udma_demo(base, reuse=False):
     source = base / 'source-multi'
     ensure_source(source, base / 'multi.tar.gz')
     build = base / 'native-udma-demo'
-    build.mkdir()
     lib = base / 'install-multi/lib'
     env = json.loads((base / 'runtime-env.json').read_text())
     configure = ['cmake', '-S', str(source / 'tests/udma'), '-B', str(build),
                  '-DBUILD_TILEXR_UDMA_DEMO=ON', '-DTILEXR_LIB=' + str(lib / 'libtile-comm.so')]
-    with (build / 'build.log').open('wb') as log:
-        for command in (configure, ['cmake', '--build', str(build), '--target', 'tilexr_udma_demo', '-j', '4']):
-            subprocess.run(command, env=env, stdout=log, stderr=subprocess.STDOUT, check=True, timeout=600)
+    if not reuse:
+        build.mkdir()
+        with (build / 'build.log').open('wb') as log:
+            for command in (configure, ['cmake', '--build', str(build), '--target', 'tilexr_udma_demo', '-j', '4']):
+                subprocess.run(command, env=env, stdout=log, stderr=subprocess.STDOUT, check=True, timeout=600)
     binary = build / 'tilexr_udma_demo'
     runtime = dict(env, LD_LIBRARY_PATH=f'{build}:{lib}:' + env.get('LD_LIBRARY_PATH', ''))
     dependencies = subprocess.check_output(['ldd', str(binary)], env=runtime, text=True, timeout=15)

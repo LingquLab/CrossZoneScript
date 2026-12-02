@@ -232,6 +232,7 @@ def export_trace(root, directory, case, summary, clock):
 class Controller:
     def __init__(self, root, args):
         self.root, self.args = root, args
+        self.source_root = root
         self.remote = '/home/ma-user/work/tilexr-cross-zone/' + SESSION + '/' + root.name
         self.worker = Path(__file__).with_name('worker.py')
         self.wait_budget = args.get('wait_seconds', 21600)
@@ -366,12 +367,12 @@ class Controller:
             tf.extractall(destination)
         return dict(path=str(archive), bytes=archive.stat().st_size, sha256=index['sha256'])
 
-    def run(self, case, profile=False, smoke=False):
+    def run(self, case, profile=False, smoke=False, suffix=''):
         pair = self.state['pair']
         self.state['status'] = 'WAITING_BEFORE_CASE'; self.state['current_case'] = case['id']; self.save()
         self.wait_idle(pair, self.args.get('wait_seconds', 21600))
         kind = 'smoke' if smoke else ('profile' if profile else 'performance')
-        run_id = kind + '-' + case['id']
+        run_id = kind + '-' + case['id'] + suffix
         if smoke and self.bootstrap_retry:
             run_id += '-bootstrap-retry'
         cfg = dict(case=case, run_id=run_id, profile=profile, iterations=1 if smoke else 25,
@@ -414,7 +415,7 @@ class Controller:
                         {item['clock_cycles_per_us'] for item in evidence}) == 1:
                     clock = dict(cycles_per_us=float(evidence[0]['clock_cycles_per_us']),
                                  basis=[item['clock_basis'] for item in evidence])
-            trace = export_trace(self.root, directory, case, summary, clock)
+            trace = export_trace(self.source_root, directory, case, summary, clock)
             self.state['traces'].append(dict(case=case, summary=summary, trace=trace, archives=archives))
         else:
             self.state['completed_cases'].append(dict(case=case, summary=summary, archives=archives))
@@ -462,12 +463,15 @@ class Controller:
         ip = self.bootstrap_retry or prepared[pair[0]]['ipv4'][0]
         self.state.update(pair=pair, bootstrap=ip + ':29600', rank_mapping={pair[0]: list(range(8)), pair[1]: list(range(8,16))})
         self.save()
-        self.run(make_cases()[0], smoke=True)
+        self.run_matrix()
+
+    def run_matrix(self, suffix=''):
+        self.run(make_cases()[0], smoke=True, suffix=suffix)
         for case in make_cases():
-            self.run(case)
+            self.run(case, suffix=suffix)
         for case in make_cases():
             if case['chunk'] == 512:
-                self.run(case, profile=True)
+                self.run(case, profile=True, suffix=suffix)
         if len(self.state['completed_cases']) != 6 or len(self.state['traces']) != 3:
             raise ValueError('incomplete matrix or trace set')
         self.state['status'] = 'COMPLETE'; self.save()
@@ -483,7 +487,7 @@ class Controller:
         for trace in self.state['traces']:
             lines += [json.dumps(trace['trace'])]
         report.write_text('\n'.join(lines)+'\n', encoding='utf-8')
-        print(json.dumps(dict(status='COMPLETE', pair=pair, green_output=str(self.root), remote=self.remote,
+        print(json.dumps(dict(status='COMPLETE', pair=self.state['pair'], green_output=str(self.root), remote=self.remote,
                               revisions=REVISIONS, route_sha256=self.state['routes_sha256'],
                               cases=[item['summary'] for item in self.state['completed_cases']],
                               traces=[item['trace'] for item in self.state['traces']]), ensure_ascii=True), flush=True)
