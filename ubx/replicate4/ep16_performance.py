@@ -82,7 +82,7 @@ for _ in range(8):
     pids = occupants()
     if not pids:
         break
-    for key, count in clear_occupants(pids).items():
+    for key, count in clear_occupants(pids, follow_original_pids=True).items():
         counts[key] += count
 remaining = occupants()
 (root / f'{destination.name}-npu-cleanup.json').write_text(json.dumps(counts))

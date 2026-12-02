@@ -56,13 +56,15 @@ def start_time(pid):
     return stat.rsplit(") ", 1)[1].split()[19]
 
 
-def clear_occupants(pids):
+def clear_occupants(pids, follow_original_pids=False):
     assert all(pid > 1 and pid not in (os.getpid(), os.getppid()) for pid in pids)
     original = {pid: start_time(pid) for pid in pids}
     report = {}
     for sig, name in ((signal.SIGTERM, "term_sent"), (signal.SIGKILL, "kill_sent")):
         report[name] = 0
-        for pid in sorted(occupants() & original.keys()):
+        # A transient NPU process sample can omit a surviving process.
+        candidates = original.keys() if follow_original_pids else occupants() & original.keys()
+        for pid in sorted(candidates):
             identity = original[pid]
             if identity is None or start_time(pid) != identity:
                 continue
