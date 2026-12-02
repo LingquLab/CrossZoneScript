@@ -12,6 +12,7 @@ import profile_modes_benchmark
 from ub_copy_profile_modes import TOOLKITS, inventory
 
 HOSTS = ("90.90.93.188", "90.90.93.79")
+REPLACEMENT_HOSTS = ("90.90.93.81", "90.90.93.188")
 REVISION = "bc995a149e159ef3f3380cb9a1fe8c83c5224e0d"
 BATCH_SIZES = (32, 64, 128)
 REMOTE_CLEANUP = r'''
@@ -66,14 +67,14 @@ def release_occupancy(args):
     print(json.dumps({'hosts': results}, separators=(',', ':')))
 
 
-def run(args):
+def run(args, hosts):
     with ThreadPoolExecutor(2) as pool:
-        inventories = dict(zip(HOSTS, pool.map(inventory, HOSTS)))
+        inventories = dict(zip(hosts, pool.map(inventory, hosts)))
     destination = Path(args["destination"])
     assert destination.is_absolute()
     destination.mkdir(parents=True, exist_ok=True)
     environment = destination / "benchmark-environment.json"
-    environment.write_text(json.dumps({"hosts": HOSTS, "inventory": inventories}), encoding="utf-8")
+    environment.write_text(json.dumps({"hosts": hosts, "inventory": inventories}), encoding="utf-8")
 
     unavailable = {host: info["occupancy"] for host, info in inventories.items()
                    if info["occupancy"]["unknown"]}
@@ -88,16 +89,16 @@ def run(args):
         if None not in indexes.values():
             break
     if not toolkit or None in indexes.values():
-        print(json.dumps(dict(status="no_common_runtime_or_roce_gid", hosts=HOSTS,
+        print(json.dumps(dict(status="no_common_runtime_or_roce_gid", hosts=hosts,
                               toolkits=[info["toolkits"] for info in inventories.values()],
                               gids=[info["gids"] for info in inventories.values()])))
         return
-    environment.write_text(json.dumps(dict(hosts=HOSTS, inventory=inventories, toolkit=toolkit,
+    environment.write_text(json.dumps(dict(hosts=hosts, inventory=inventories, toolkit=toolkit,
                                           gid_indexes=indexes, family=family)), encoding="utf-8")
 
     batches = args.get("batch_sizes", BATCH_SIZES)
     assert batches and set(batches) <= set(BATCH_SIZES)
-    settings = dict(args, destination=str(destination), revision=REVISION, hosts=HOSTS,
+    settings = dict(args, destination=str(destination), revision=REVISION, hosts=hosts,
                     toolkit=toolkit, gid_indexes=indexes, cleanup=args.get('cleanup', False), batch_sizes=batches,
                     modes_by_batch={str(bs): ["core-total"] for bs in batches},
                     ports=list(range(12000, 47000, 700)))
@@ -106,6 +107,12 @@ def run(args):
 
 
 def main(args):
+    hosts = tuple(args.get("hosts", HOSTS))
+    assert hosts in (HOSTS, REPLACEMENT_HOSTS)
+    if hosts == REPLACEMENT_HOSTS:
+        assert not args.get('cleanup_only', False)
+        run(args, hosts)
+        return
     with tempfile.TemporaryDirectory(prefix="ubx-ep32-ssh-") as folder:
         known = Path(folder) / "known_hosts"
         prior = [Path.home() / ".ssh" / name for name in ("known_hosts", "known_hosts2")]
@@ -118,7 +125,7 @@ def main(args):
             if args.get('cleanup_only', False):
                 release_occupancy(args)
             else:
-                run(args)
+                run(args, hosts)
         finally:
             build.SSH_HOST_OPTIONS.pop(HOSTS[1])
 
