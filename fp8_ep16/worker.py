@@ -216,8 +216,20 @@ def validate(base, cfg):
     manifest = json.loads((base / 'prepared.json').read_text())
     if manifest != {key: value for key, value in cfg['expected'].items() if key != 'status'}:
         raise RuntimeError('prepared manifest differs from saved controller evidence')
-    if manifest['hostname'] != socket.gethostname() or list((base / 'runs').glob('*')):
-        raise RuntimeError('host identity changed or NPU run directory already exists')
+    if manifest['hostname'] != socket.gethostname():
+        raise RuntimeError('host identity changed')
+    prior_runs = {path.name for path in (base / 'runs').glob('*')}
+    old_smoke = cfg.get('old_smoke')
+    if old_smoke:
+        if prior_runs != {old_smoke}:
+            raise RuntimeError('unexpected NPU run directories')
+        receipt = json.loads((base / 'runs' / old_smoke / 'receipt.json').read_text())
+        exits = receipt.get('exit_codes', [])
+        if (receipt.get('status') != 'EXITED' or receipt.get('config', {}).get('run_id') != old_smoke or
+                len(exits) != 8 or any(type(code) is not int for code in exits) or not any(exits)):
+            raise RuntimeError('prior smoke does not have eight confirmed exits and a failure')
+    elif prior_runs:
+        raise RuntimeError('NPU run directory already exists')
     if digest(base / 'routes.u8') != cfg['routes_sha256']:
         raise RuntimeError('saved routes changed')
     if digest(base / 'rootinfo-eid.json') != manifest['rootinfo_sha256']:
@@ -268,6 +280,12 @@ def run_case(base, cfg):
     if not state['all_idle']:
         print('RESULT_JSON=' + json.dumps(dict(status='NOT_STARTED_BUSY', **state)))
         return
+    if cfg['rank_start'] == 0:
+        ip, port = cfg['comm_id'].rsplit(':', 1)
+        with socket.socket() as bootstrap:
+            bootstrap.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            bootstrap.bind((ip, int(port) + cfg['domain']))
+            bootstrap.listen(1)
     env.update(TILEXR_COMM_ID=cfg['comm_id'], TILEXR_ENABLE_UDMA='1',
                TILEXR_UDMA_SHARED_QP_COUNT='24', TILEXR_UDMA_SHARED_QP_SIX_PORT_COUNT='16')
     install = base / ('install-' + case['variant'])

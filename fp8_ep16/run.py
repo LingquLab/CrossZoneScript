@@ -9,6 +9,7 @@ import concurrent.futures as futures
 import csv
 import hashlib
 import importlib.util
+import ipaddress
 import json
 import math
 import os
@@ -234,18 +235,29 @@ class Controller:
         self.remote = '/home/ma-user/work/tilexr-cross-zone/' + SESSION + '/' + root.name
         self.worker = Path(__file__).with_name('worker.py')
         self.wait_budget = args.get('wait_seconds', 21600)
+        self.bootstrap_retry = args.get('bootstrap_ipv4')
         self.state = dict(status='PREPARING', session=SESSION, revisions=REVISIONS, remote=self.remote,
                           green_output=str(root), completed_cases=[], traces=[], cases=make_cases())
         if args.get('resume_prepare') or args.get('resume_wait'):
             previous = json.loads((root / 'state.json').read_text(encoding='utf-8'))
+            claims = {path.name for path in root.glob('*.claimed.json')}
+            failed_smoke = 'smoke-multi-dedicated24-chunk512'
+            retry_smoke = (self.bootstrap_retry and args.get('resume_wait') and
+                           previous.get('current_run') == failed_smoke and
+                           previous.get('pair') == ['public_fp8', 'public_fp8_1'] and
+                           claims == {failed_smoke + '.claimed.json'})
             if (previous.get('session') != SESSION or previous.get('revisions') != REVISIONS or
                     previous.get('status') != 'STOPPED' or previous.get('completed_cases') or
-                    previous.get('traces') or list(root.glob('*.claimed.json'))):
+                    previous.get('traces') or (claims and not retry_smoke)):
                 raise RuntimeError('prepare-only recovery cannot resume claimed or completed NPU work')
-            if args.get('resume_wait') and (previous.get('error_type') != 'TimeoutError' or
-                    previous.get('detail') != 'waiting for two fully idle eight-device hosts' or
-                    len(previous.get('prepared', {})) < 2):
-                raise RuntimeError('wait recovery requires a confirmed idle-wait timeout and ready builds')
+            timed_out = (previous.get('error_type') == 'TimeoutError' and
+                         previous.get('detail') == 'waiting for two fully idle eight-device hosts')
+            if args.get('resume_wait') and (not (timed_out or retry_smoke) or len(previous.get('prepared', {})) < 2):
+                raise RuntimeError('wait recovery requires an idle-wait timeout or failed smoke and ready builds')
+            if self.bootstrap_retry:
+                if not retry_smoke:
+                    raise RuntimeError('bootstrap override requires the recorded failed smoke')
+                self.bootstrap_retry = str(ipaddress.IPv4Address(self.bootstrap_retry))
             evidence = root / ('recovery-evidence-' + time.strftime('%Y%m%d-%H%M%S'))
             evidence.mkdir()
             shutil.copy2(root / 'state.json', evidence / 'state.json')
@@ -296,8 +308,10 @@ class Controller:
 
     def validate_prepared(self, host, expected):
         self.scp_to(host, self.worker, self.remote_for(host) + '/worker.py')
+        old_smoke = self.state['current_run'] if self.bootstrap_retry else None
         return self.worker_call(host, 'validate', dict(expected=expected, revisions=REVISIONS,
-                                archives=self.state['archives'], routes_sha256=self.state['routes_sha256']), timeout=300)
+                                archives=self.state['archives'], routes_sha256=self.state['routes_sha256'],
+                                old_smoke=old_smoke), timeout=300)
 
     def idle_hosts(self, hosts):
         def query(host):
@@ -349,6 +363,8 @@ class Controller:
         self.wait_idle(pair, self.args.get('wait_seconds', 21600))
         kind = 'smoke' if smoke else ('profile' if profile else 'performance')
         run_id = kind + '-' + case['id']
+        if smoke and self.bootstrap_retry:
+            run_id += '-bootstrap-retry'
         cfg = dict(case=case, run_id=run_id, profile=profile, iterations=1 if smoke else 25,
                    case_timeout=1800, comm_id=self.state['bootstrap'], domain=209,
                    revision=REVISIONS[case['variant']])
@@ -414,8 +430,9 @@ class Controller:
         with futures.ThreadPoolExecutor(max_workers=3) as pool:
             if self.args.get('resume_wait'):
                 saved = dict(self.state['prepared'])
+                hosts = self.state['pair'] if self.bootstrap_retry else HOSTS
                 jobs = {pool.submit(self.validate_prepared, host, saved[host]): host
-                        for host in HOSTS if host in saved}
+                        for host in hosts if host in saved}
             else:
                 jobs = {pool.submit(self.deploy, host): host for host in HOSTS}
             for job in futures.as_completed(jobs):
@@ -433,7 +450,7 @@ class Controller:
         if (prepared[pair[0]].get('ipv4') == prepared[pair[1]].get('ipv4') or
                 prepared[pair[0]]['hostname'] == prepared[pair[1]]['hostname']):
             raise ValueError('aliases do not identify distinct hosts')
-        ip = prepared[pair[0]]['ipv4'][0]
+        ip = self.bootstrap_retry or prepared[pair[0]]['ipv4'][0]
         self.state.update(pair=pair, bootstrap=ip + ':29600', rank_mapping={pair[0]: list(range(8)), pair[1]: list(range(8,16))})
         self.save()
         self.run(make_cases()[0], smoke=True)
