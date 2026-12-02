@@ -1,10 +1,13 @@
 """Run a chosen pair range in foreground and return only the compact saved result."""
+import argparse
 import json
 from pathlib import Path
 import subprocess
 import sys
 
-args=json.loads(Path(sys.argv[1]).read_text())
+parser=argparse.ArgumentParser(description=__doc__)
+parser.add_argument('--args-file',type=Path,required=True)
+args=json.loads(parser.parse_args().args_file.read_text())
 start,stop=int(args['start']),int(args['stop'])
 assert 0<=start<stop<=16
 root='/root/ubx-fanin-2de658b73a4b'
