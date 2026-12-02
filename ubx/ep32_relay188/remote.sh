@@ -75,7 +75,7 @@ root, cann = Path(sys.argv[1]), Path(sys.argv[2])
 batches = []
 case_keys = ('mode', 'direct_writes', 'first_hop_writes', 'second_hop_writes',
              'rank_rounds', 'payload_checked_rank_rounds')
-fields = ('route_read_us', 'route_compute_us', 'planning_us', 'forwarding_us',
+fields = ('planning_data_prepare_us', 'planning_compute_us', 'planning_us', 'forwarding_us',
           'planning_and_forwarding_us', 'round_us')
 modes = ('single-direct', 'ab-local-first-dedup', 'ab-local-first-copy',
          'ab-cross-first-dedup', 'ab-cross-first-copy', 'dual-prefix')
@@ -87,7 +87,7 @@ for bs in map(int, sys.argv[3:]):
     assert result['warmup'] == 10 and result['measured'] == 50
     assert tuple(row['mode'] for row in result['cases']) == modes
     assert result['final_writes'] > 0 and not result['rdma_launched'] and not result['hccl_launched']
-    assert not result['clock_synchronization']
+    assert result['profiling'] == 'tilexr_profiling_records.v1' and not result['clock_synchronization']
     cases = []
     for row in result['cases']:
         assert row['rank_rounds'] == 960 and row['payload_checked_rank_rounds'] == 48

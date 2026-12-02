@@ -53,7 +53,9 @@ try:
                             'dispatch/dispatch-release/cmake/AscendToolchain.cmake',
                             'dispatch/dispatch-release/testcase/generate_cases.py',
                             'dispatch/dispatch-release/tests/hardware/control.h',
-                            'dispatch/dispatch-release/tests/hardware/control_plane.py'], 30)
+                            'dispatch/dispatch-release/tests/hardware/control_plane.py',
+                            'dispatch/dispatch-release/third_party/TileXR/include/tilexr',
+                            'tools/profiling/python/tilexr_profiling'], 30)
     root = command('mkdir', ssh + ['mktemp -d /root/ubx-ep32-relay-' + revision[:12] + '.XXXXXXXX'], 20).decode().strip()
     if not re.fullmatch(r'/root/ubx-ep32-relay-[0-9a-f]{12}\.[a-zA-Z0-9]{8}', root):
         raise ValueError('unexpected server directory')
@@ -67,6 +69,11 @@ try:
     remote_args = ' '.join([root, cleanup_option, *map(str, batches)])
     result = command('remote', ssh + ['bash -s -- ' + remote_args], 230 + 590 * len(batches), script)
     summary = json.loads(result)
+    if args.get('trace_destination'):
+        state['stage'] = 'download-traces'
+        (work / 'state.json').write_text(json.dumps(state), encoding='utf-8')
+        from download_traces import download
+        summary['green_traces'] = download(ssh, root, revision, batches, Path(args['trace_destination']), work)
     print(json.dumps({**state, **summary}, separators=(',', ':')))
 except (OSError, ValueError, subprocess.SubprocessError) as exc:
     print(json.dumps({**state, 'green_evidence': str(work),
