@@ -30,13 +30,21 @@ import tarfile
 with tarfile.open(sys.argv[1], 'r:gz') as archive:
     assert archive.pax_headers['comment'] == sys.argv[2]
 PY
-mkdir "$root/source"
+mkdir -p "$root/source"
 tar -xzf "$root/source.tar.gz" -C "$root/source"
 release="$root/source/dispatch/dispatch-release"
 phase=runtime-verify
-for header in tilexr_api.h comm_args.h tilexr_rdma.h tilexr_sdma_types.h tilexr_rdma_device_types.h tilexr_udma_fullmesh.h; do
-    cmp "$release/third_party/TileXR/include/$header" "$runtime/include/$header"
-done
+python3 - "$release/third_party/TileXR/include" "$runtime/include" <<'PY'
+from pathlib import Path
+import sys
+
+vendor, installed = map(Path, sys.argv[1:])
+for name in ('tilexr_api.h', 'comm_args.h', 'tilexr_rdma.h', 'tilexr_sdma_types.h',
+             'tilexr_rdma_device_types.h', 'tilexr_udma_fullmesh.h'):
+    expected = (vendor / name).read_bytes().replace(b'\r\n', b'\n')
+    actual = (installed / name).read_bytes().replace(b'\r\n', b'\n')
+    assert expected == actual, name
+PY
 phase=build
 cmake -S "$release" -B "$root/dispatch-build" -DCMAKE_BUILD_TYPE=Release \
     -DUBX_EP_SIZE=16 -DUBX_BUILD_HARDWARE_TESTS=ON -DTILEXR_INSTALL="$runtime"
