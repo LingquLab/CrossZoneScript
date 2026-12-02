@@ -62,10 +62,11 @@ try:
         command('git-archive', ['git', '-C', str(repo), 'archive', '--format=tar.gz', '-o', str(archive), revision,
                                 'experiments/intra_server_forward',
                                 'dispatch/dispatch-release/cmake/AscendToolchain.cmake',
+                                'dispatch/dispatch-release/include/ubx',
                                 'dispatch/dispatch-release/testcase/generate_cases.py',
                                 'dispatch/dispatch-release/tests/hardware/control.h',
                                 'dispatch/dispatch-release/tests/hardware/control_plane.py',
-                                'dispatch/dispatch-release/third_party/TileXR/include/tilexr',
+                                'dispatch/dispatch-release/third_party/TileXR/include',
                                 'tools/profiling/python/tilexr_profiling'], 30)
         root = command('mkdir', ssh + ['mktemp -d /root/ubx-ep32-relay-' + revision[:12] + '.XXXXXXXX'], 20).decode().strip()
         if not re.fullmatch(root_pattern, root):
@@ -89,6 +90,11 @@ try:
         (work / 'state.json').write_text(json.dumps(state), encoding='utf-8')
         from download_traces import download
         summary['green_traces'] = download(ssh, root, revision, batches, Path(args['trace_destination']), work)
+    report_modes = args.get('report_modes')
+    if report_modes is not None:
+        for batch in summary['measurements']:
+            modes = {row['mode']: row for row in batch['modes']}
+            batch['modes'] = [modes[mode] for mode in report_modes]
     print(json.dumps({**state, **summary}, separators=(',', ':')))
 except (OSError, ValueError, subprocess.SubprocessError) as exc:
     print(json.dumps({**state, 'green_evidence': str(work),
