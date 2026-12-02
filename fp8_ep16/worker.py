@@ -265,6 +265,9 @@ def prepare_stage_diagnostic(base, cfg):
     diagnostic = base / 'stage-diagnostic'
     build = diagnostic / 'build'
     env = json.loads((base / 'runtime-env.json').read_text())
+    if cfg.get('reuse_install'):
+        verify_stage_diagnostic(diagnostic, env)
+        return
     if cfg.get('install_existing'):
         install_stage_diagnostic(diagnostic, build, env)
         return
@@ -304,12 +307,17 @@ def prepare_stage_diagnostic(base, cfg):
 
 def install_stage_diagnostic(diagnostic, build, env):
     install = diagnostic / 'install'
-    lib = install / 'lib'
-    binary = install / 'bin/tilexr_combine_ht_test'
     with (diagnostic / 'install.log').open('wb') as log:
         for command in (['cmake', '--build', str(build), '--target', 'test_tilexr_data_as_flag_header_compile', '-j', '4'],
                         ['cmake', '--install', str(build), '--prefix', str(install)]):
             subprocess.run(command, env=env, stdout=log, stderr=subprocess.STDOUT, check=True, timeout=600)
+    verify_stage_diagnostic(diagnostic, env)
+
+
+def verify_stage_diagnostic(diagnostic, env):
+    install = diagnostic / 'install'
+    lib = install / 'lib'
+    binary = install / 'bin/tilexr_combine_ht_test'
     kernel_dir = lib / 'tilexr/kernels'
     for name in ('tilexr_moonep_combine_ht_kernel.o', 'tilexr_ep_ht_local_return_kernel.o',
                  'tilexr_ep_ht_inter_server_send_kernel.o', 'tilexr_ep_ht_final_reduce_kernel.o'):
@@ -318,7 +326,15 @@ def install_stage_diagnostic(diagnostic, build, env):
     runtime = dict(env, LD_LIBRARY_PATH=str(lib) + ':' + env.get('LD_LIBRARY_PATH', ''))
     dependencies = subprocess.check_output(['ldd', str(binary)], env=runtime, text=True, timeout=15)
     (diagnostic / 'ldd.log').write_text(dependencies)
-    if 'not found' in dependencies or f'=> {lib}/libtilexr-moonep-combine-ht-pipeline.so ' not in dependencies:
+    if 'not found' in dependencies:
+        raise RuntimeError('diagnostic runtime has unresolved dependencies')
+    tilexr_libraries = {}
+    for line in dependencies.splitlines():
+        match = re.match(r'\s*(libtile(?:xr|-comm)[^\s]*)\s+=>\s+(.+)\s+\(0x[\da-fA-F]+\)\s*$', line)
+        if match:
+            tilexr_libraries[match[1]] = Path(match[2]).resolve(strict=True)
+    if ('libtilexr-moonep-combine-ht-pipeline.so' not in tilexr_libraries or
+            any(path != (lib / name).resolve(strict=True) for name, path in tilexr_libraries.items())):
         raise RuntimeError('diagnostic runtime dependencies do not resolve to the installed prefix')
     print('RESULT_JSON=' + json.dumps(dict(status='DIAGNOSTIC_READY', sha256=digest(binary))), flush=True)
 

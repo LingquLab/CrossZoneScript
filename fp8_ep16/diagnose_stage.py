@@ -25,7 +25,7 @@ def main():
         raise RuntimeError('expected the terminated multi dedicated smoke with no benchmark samples')
 
     first_diagnostic = 'smoke-multi-dedicated24-chunk512-stage-diagnostic'
-    directory = root / 'stage-diagnostic-installed'
+    directory = root / 'stage-diagnostic-verified'
     directory.mkdir()
     controller = Controller(directory, {'wait_seconds': args.get('wait_seconds', 21600)})
     controller.remote = state['remote']
@@ -34,7 +34,7 @@ def main():
         controller.scp_to(host, controller.worker, controller.remote_for(host) + '/worker.py')
         return controller.worker_call(host, 'prepare-stage-diagnostic', {
             'expected': state['prepared'][host], 'prior_smokes': [previous_smoke, retry, first_diagnostic],
-            'install_existing': True,
+            'reuse_install': True,
             'archive_sha256': state['archives']['multi']['sha256'],
             'routes_sha256': state['routes_sha256'],
         }, timeout=3700)
