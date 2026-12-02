@@ -76,8 +76,12 @@ def inspect(directory, bs):
                 peak=[round(peak[0], 3), *peak[1:]])
 
 
-cases = {bs: inspect(root / directory, bs) for bs, directory in (
-    (32, "bs32-full-retry1"), (64, "bs64-full-retry1"), (128, "bs128-full-retry2"))}
+runs = {
+    "77b763748a4fd4b07db0ba2d9341c2fe2623637c": (
+        (32, "bs32-full-retry1"), (64, "bs64-full-retry1"), (128, "bs128-full-retry2")),
+    "98bdc4318abb15c655f9da5100dba9bece1b70a6": ((256, "bs256-full"),),
+}
+cases = {bs: inspect(root / directory, bs) for bs, directory in runs[revision]}
 print(json.dumps(dict(revision=revision, warmup=10, measured=50, columns=["mean", "p95", "max"],
                       cases=cases), separators=(",", ":")))
 '''
@@ -88,8 +92,11 @@ def main():
     parser.add_argument("--args-file", type=Path, required=True)
     args = json.loads(parser.parse_args().args_file.read_text(encoding="utf-8"))
     revision = args["revision"]
-    assert revision == "77b763748a4fd4b07db0ba2d9341c2fe2623637c"
-    command = shlex.join(["python3", "-", "/root/ubx-ep16-full-77b7637", revision])
+    assert revision in {
+        "77b763748a4fd4b07db0ba2d9341c2fe2623637c",
+        "98bdc4318abb15c655f9da5100dba9bece1b70a6",
+    }
+    command = shlex.join(["python3", "-", f"/root/ubx-ep16-full-{revision[:7]}", revision])
     result = benchmark.ssh("90.90.93.188", command, payload=READ.encode(), timeout=95,
                            stage="EP16 forward and receive drain analysis")
     print(json.dumps(json.loads(result), separators=(",", ":")))
