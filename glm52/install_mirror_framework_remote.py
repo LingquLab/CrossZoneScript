@@ -15,10 +15,11 @@ ROOT = Path('/home/ma-user/.cache/glm52-prefill-f0e03742')
 ENV = ROOT / 'env'
 wheels = json.loads(sys.argv[1])
 assert len(wheels) == 4
-previous = json.loads((ROOT / 'framework-2.json').read_text())
-assert previous['status'] == 'FAIL' and previous.get('phase') == 'verify-download-route' and previous.get('artifacts') == []
-previous_receipt = json.loads((ROOT / 'framework-2-receipt.json').read_text())
-assert not Path('/proc', str(previous_receipt['pid'])).exists(), 'previous local worker still present'
+if len(sys.argv) < 3 or sys.argv[2] != '--fresh-node':
+    previous = json.loads((ROOT / 'framework-2.json').read_text())
+    assert previous['status'] == 'FAIL' and previous.get('phase') == 'verify-download-route' and previous.get('artifacts') == []
+    previous_receipt = json.loads((ROOT / 'framework-2-receipt.json').read_text())
+    assert not Path('/proc', str(previous_receipt['pid'])).exists(), 'previous local worker still present'
 receipt = ROOT / 'mirror-framework-1-receipt.json'
 assert not receipt.exists(), 'inspect prior mirror installation before replay'
 receipt.write_text(json.dumps({'pid': os.getpid(), 'started_unix': time.time(), 'kernel_launch_requested': False}))
