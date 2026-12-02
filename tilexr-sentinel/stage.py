@@ -2,14 +2,14 @@
 import concurrent.futures
 import os
 from pathlib import Path
-import shutil
 import subprocess
 import sys
 import tarfile
 import tempfile
 
 REVISION = "e20a1fde39caac4100d35ff5a9cb915557abd13c"
-BRANCH = "codex/alltoall-mem-16p-32kib"
+SOURCE = "https://github.com/LingquLab/TileXR.git"
+BRANCH = "refs/heads/codex/alltoall-mem-16p-32kib"
 REPO = Path("D:/workspace/TileXR")
 WORKTREE = REPO / ".worktrees" / "sentinel-e20a1fde"
 KEY = Path("C:/Users/h30059441/public_huabei3_fp8.pem")
@@ -21,7 +21,8 @@ OPTIONS = ["-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=no",
            "-o", "ServerAliveCountMax=2", "-i", str(KEY)]
 
 def run(command, *, cwd=None, stdin=None, timeout=75):
-    return subprocess.run(command, cwd=cwd, input=stdin, capture_output=True,
+    env = dict(os.environ, GIT_TERMINAL_PROMPT="0", GCM_INTERACTIVE="never")
+    return subprocess.run(command, cwd=cwd, input=stdin, capture_output=True, env=env,
                           timeout=timeout, check=True).stdout
 
 def ssh(port, command, *, stdin=None, timeout=75):
@@ -69,9 +70,13 @@ printf 'BUILD_OK\n'
 '''
 
 def main():
-    stage = "worktree"
+    stage = "fetch"
     try:
-        run(["git", "-C", str(REPO), "fetch", "--no-tags", "origin", BRANCH], timeout=90)
+        run(["git", "-C", str(REPO), "fetch", "--no-tags", "--no-recurse-submodules", SOURCE, BRANCH], timeout=90)
+        fetched = run(["git", "-C", str(REPO), "rev-parse", "FETCH_HEAD"]).decode().strip()
+        if fetched != REVISION:
+            raise RuntimeError("unexpected fetched revision")
+        stage = "worktree"
         if not WORKTREE.exists():
             run(["git", "-C", str(REPO), "worktree", "add", "--detach", str(WORKTREE), REVISION], timeout=90)
         head = run(["git", "-C", str(WORKTREE), "rev-parse", "HEAD"]).decode().strip()
