@@ -70,8 +70,13 @@ for nic in range(8):
         except (OSError, ValueError):
             # Drivers can enumerate empty GID slots that return EINVAL on read.
             continue
-        if not address.is_unspecified and not address.is_link_local:
-            usable.add((4 if address.ipv4_mapped else 6, int(attr.name)))
+        if address.is_unspecified:
+            continue
+        if address.is_link_local:
+            family = "link-local"
+        else:
+            family = "ipv4" if address.ipv4_mapped else "ipv6"
+        usable.add((family, int(attr.name)))
     common = usable if common is None else common & usable
 print(json.dumps({'toolkits':toolkits,'gids':sorted(common or ()),'occupancy':occupancy,'unknown_devices':unknown}))
 """
@@ -95,7 +100,10 @@ def select_pair(inventories, cleanup_host=None):
                         if all(inventories[host]["toolkits"][version] for host in hosts)), None)
         if toolkit is None:
             continue
-        for family in (6, 4):
+        families = ("ipv6", "ipv4")
+        if hosts == CLEANUP_PAIR and cleanup_host == CLEANUP_PAIR[1]:
+            families += ("link-local",)
+        for family in families:
             gid_indexes = {
                 host: next((index for ip, index in inventories[host]["gids"] if ip == family), None)
                 for host in hosts
