@@ -24,6 +24,7 @@ import json
 from pathlib import Path
 import re
 import subprocess
+import sys
 
 
 def device_status(device):
@@ -43,10 +44,11 @@ def device_status(device):
     return "unknown", "unrecognized_output"
 
 
-with ThreadPoolExecutor(4) as pool:
+workers = int(sys.argv[1])
+with ThreadPoolExecutor(workers) as pool:
     devices = list(pool.map(device_status, range(16)))
 unresolved = [device for device, (state, _) in enumerate(devices) if state == "unknown"]
-with ThreadPoolExecutor(2) as pool:
+with ThreadPoolExecutor(min(2, workers)) as pool:
     for device, status in zip(unresolved, pool.map(device_status, unresolved)):
         devices[device] = status
 occupancy = {state: sum(item[0] == state for item in devices) for state in ("idle", "busy", "unknown")}
@@ -76,9 +78,10 @@ print(json.dumps({'toolkits':toolkits,'gids':sorted(common or ()),'occupancy':oc
 
 
 def inventory(host):
+    workers = 1 if host == CLEANUP_PAIR[0] else 4
     try:
         return json.loads(benchmark.ssh(
-            host, "python3 -", payload=PROBE.encode(), timeout=145, stage="benchmark prerequisites"))
+            host, f"python3 - {workers}", payload=PROBE.encode(), timeout=345, stage="benchmark prerequisites"))
     except (RuntimeError, ValueError, TimeoutExpired):
         return dict(occupancy=dict(idle=0, busy=0, unknown=16), error="prerequisites_probe_failed")
 

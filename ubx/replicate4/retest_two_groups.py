@@ -142,6 +142,9 @@ def controller(index, action):
                               f'export LD_LIBRARY_PATH={shlex.quote(lib)}:"${{LD_LIBRARY_PATH:-}}" && exec {command}'])
     rounds = (HERE / "round_count.py").read_text().split('if __name__ == "__main__":', 1)[0]
     remote = (HERE / "run_remote.py").read_text().replace('"90.90.93.188"', f'"{HOSTS[0]}"')
+    if HOSTS[index] == "90.90.93.81":
+        remote = remote.replace("def occupants():\n    with ThreadPoolExecutor(max_workers=8)",
+                                "def occupants():\n    with ThreadPoolExecutor(max_workers=1)")
     if ROUTE_BLOCKS_PER_ROUND != 2:
         remote = remote.replace("target_lane=group, producer=120,",
                                 f"target_lane=group, producer={60 * ROUTE_BLOCKS_PER_ROUND},")
