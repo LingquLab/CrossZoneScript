@@ -24,7 +24,8 @@ def main():
             pair != ['public_fp8', 'public_fp8_1'] or state['completed_cases'] or state['traces']):
         raise RuntimeError('expected the terminated multi dedicated smoke with no benchmark samples')
 
-    directory = root / 'stage-diagnostic'
+    first_diagnostic = 'smoke-multi-dedicated24-chunk512-stage-diagnostic'
+    directory = root / 'stage-diagnostic-installed'
     directory.mkdir()
     controller = Controller(directory, {'wait_seconds': args.get('wait_seconds', 21600)})
     controller.remote = state['remote']
@@ -32,7 +33,8 @@ def main():
     def prepare(host):
         controller.scp_to(host, controller.worker, controller.remote_for(host) + '/worker.py')
         return controller.worker_call(host, 'prepare-stage-diagnostic', {
-            'expected': state['prepared'][host], 'prior_smokes': [previous_smoke, retry],
+            'expected': state['prepared'][host], 'prior_smokes': [previous_smoke, retry, first_diagnostic],
+            'install_existing': True,
             'archive_sha256': state['archives']['multi']['sha256'],
             'routes_sha256': state['routes_sha256'],
         }, timeout=3700)
@@ -45,7 +47,7 @@ def main():
     controller.state['status'] = 'WAITING_FOR_PAIR'
     controller.save()
     controller.wait_idle(pair, controller.wait_budget)
-    config = dict(case=case, run_id='smoke-multi-dedicated24-chunk512-stage-diagnostic',
+    config = dict(case=case, run_id=first_diagnostic + '-installed',
                   profile=False, iterations=1, case_timeout=300, comm_id=state['bootstrap'],
                   domain=209, revision=REVISIONS['multi'])
 
@@ -63,6 +65,8 @@ def main():
     print(json.dumps(outcomes, separators=(',', ':')))
     if any(result['status'] != 'DIAGNOSTIC_COMPLETE' for result in outcomes.values()):
         raise RuntimeError('diagnostic smoke did not launch on both hosts')
+    if not all(rank['stages'] for result in outcomes.values() for rank in result['ranks']):
+        raise RuntimeError('one or more ranks exited before producing stage status')
 
 
 if __name__ == '__main__':

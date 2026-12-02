@@ -263,9 +263,13 @@ def prepare_stage_diagnostic(base, cfg):
     if digest(archive) != cfg['archive_sha256']:
         raise RuntimeError('diagnostic source archive checksum mismatch')
     diagnostic = base / 'stage-diagnostic'
+    build = diagnostic / 'build'
+    env = json.loads((base / 'runtime-env.json').read_text())
+    if cfg.get('install_existing'):
+        install_stage_diagnostic(diagnostic, build, env)
+        return
     diagnostic.mkdir()
     source = diagnostic / 'source'
-    build = diagnostic / 'build'
     ensure_source(source, archive)
     fixture = source / 'tests/moonep_combine_ht/pipeline_integration.h'
     original = fixture.read_text()
@@ -292,15 +296,30 @@ def prepare_stage_diagnostic(base, cfg):
     configure = list(original_config)
     configure[configure.index('-S') + 1] = str(source)
     configure[configure.index('-B') + 1] = str(build)
-    env = json.loads((base / 'runtime-env.json').read_text())
     with (diagnostic / 'build.log').open('wb') as log:
         for command in (configure, ['cmake', '--build', str(build), '--target', 'tilexr_combine_ht_test', '-j', '8']):
             subprocess.run(command, env=env, stdout=log, stderr=subprocess.STDOUT, check=True, timeout=1800)
-    binaries = list(build.rglob('tilexr_combine_ht_test'))
-    if len(binaries) != 1 or not binaries[0].is_file():
-        raise RuntimeError('diagnostic binary missing or ambiguous')
-    binary = diagnostic / 'tilexr_combine_ht_test'
-    shutil.copy2(binaries[0], binary)
+    install_stage_diagnostic(diagnostic, build, env)
+
+
+def install_stage_diagnostic(diagnostic, build, env):
+    install = diagnostic / 'install'
+    lib = install / 'lib'
+    binary = install / 'bin/tilexr_combine_ht_test'
+    with (diagnostic / 'install.log').open('wb') as log:
+        for command in (['cmake', '--build', str(build), '--target', 'test_tilexr_data_as_flag_header_compile', '-j', '4'],
+                        ['cmake', '--install', str(build), '--prefix', str(install)]):
+            subprocess.run(command, env=env, stdout=log, stderr=subprocess.STDOUT, check=True, timeout=600)
+    kernel_dir = lib / 'tilexr/kernels'
+    for name in ('tilexr_moonep_combine_ht_kernel.o', 'tilexr_ep_ht_local_return_kernel.o',
+                 'tilexr_ep_ht_inter_server_send_kernel.o', 'tilexr_ep_ht_final_reduce_kernel.o'):
+        if not (kernel_dir / name).is_file():
+            raise RuntimeError('diagnostic kernel missing from install: ' + name)
+    runtime = dict(env, LD_LIBRARY_PATH=str(lib) + ':' + env.get('LD_LIBRARY_PATH', ''))
+    dependencies = subprocess.check_output(['ldd', str(binary)], env=runtime, text=True, timeout=15)
+    (diagnostic / 'ldd.log').write_text(dependencies)
+    if 'not found' in dependencies or f'=> {lib}/libtilexr-moonep-combine-ht-pipeline.so ' not in dependencies:
+        raise RuntimeError('diagnostic runtime dependencies do not resolve to the installed prefix')
     print('RESULT_JSON=' + json.dumps(dict(status='DIAGNOSTIC_READY', sha256=digest(binary))), flush=True)
 
 
@@ -355,13 +374,13 @@ def run_case(base, cfg):
     env.update(TILEXR_COMM_ID=cfg['comm_id'], TILEXR_ENABLE_UDMA='1',
                TILEXR_UDMA_SHARED_QP_COUNT='24', TILEXR_UDMA_SHARED_QP_SIX_PORT_COUNT='16')
     install = base / ('install-' + case['variant'])
-    env['LD_LIBRARY_PATH'] = str(install / 'lib') + ':' + env.get('LD_LIBRARY_PATH', '')
     diagnostic_sha = cfg.get('diagnostic_sha256')
-    binary = install / 'bin/tilexr_combine_ht_test'
     if diagnostic_sha:
-        binary = base / 'stage-diagnostic/tilexr_combine_ht_test'
-        if digest(binary) != diagnostic_sha:
-            raise RuntimeError('diagnostic binary identity changed')
+        install = base / 'stage-diagnostic/install'
+    binary = install / 'bin/tilexr_combine_ht_test'
+    if diagnostic_sha and digest(binary) != diagnostic_sha:
+        raise RuntimeError('diagnostic binary identity changed')
+    env['LD_LIBRARY_PATH'] = str(install / 'lib') + ':' + env.get('LD_LIBRARY_PATH', '')
     children, logs = [], []
     deadline = time.monotonic() + cfg['case_timeout']
     try:
@@ -415,7 +434,10 @@ def run_case(base, cfg):
                     nonzero = [(i, int(word)) for i, word in enumerate(words) if int(word) != 0]
                     stages[stage] = dict(nonzero_count=len(nonzero), first=nonzero[:16])
             ranks.append(dict(rank=rank, exit_code=child.returncode, stages=stages,
-                              correct=any('correctness=pass' in line for line in lines)))
+                              correct=any('correctness=pass' in line for line in lines),
+                              error=next((line[:350] for line in reversed(lines)
+                                          if not stages and re.search(r'(?i)error|fail|not found|timeout|invalid', line)
+                                          and not re.search(r'(?i)token|password|secret|credential|https?://', line)), None)))
         print('RESULT_JSON=' + json.dumps(dict(status='DIAGNOSTIC_COMPLETE', ranks=ranks)), flush=True)
         return
     print('RESULT_JSON=' + json.dumps(dict(status='COMPLETE', run_id=cfg['run_id'], ranks=8)), flush=True)
