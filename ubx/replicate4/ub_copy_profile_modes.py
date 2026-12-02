@@ -13,6 +13,7 @@ import profile_modes_benchmark
 
 HOSTS = ("90.90.93.81", "90.90.93.86")
 CANDIDATE_HOSTS = ("90.90.93.81", "90.90.93.188", "90.90.93.79")
+CLEANUP_PAIR = ("90.90.93.81", "90.90.93.79")
 REVISION = "0efc056f17edb84aaa9975cc354e9bcf53dcec90"
 TOOLKITS = ("/usr/local/Ascend/cann-9.3.0/set_env.sh",
             "/usr/local/Ascend/cann-9.2.T101/set_env.sh")
@@ -75,8 +76,10 @@ def inventory(host):
         return dict(occupancy=dict(idle=0, busy=0, unknown=16), error="prerequisites_probe_failed")
 
 
-def select_pair(inventories):
-    available = [host for host, item in inventories.items() if item["occupancy"]["idle"] == 16]
+def select_pair(inventories, cleanup_host=None):
+    available = [host for host, item in inventories.items()
+                 if item["occupancy"]["idle"] == 16 or (
+                     host == cleanup_host and item["occupancy"]["idle"] + item["occupancy"]["busy"] == 16)]
     for hosts in combinations(available, 2):
         toolkit = next((version for version in TOOLKITS
                         if all(inventories[host]["toolkits"][version] for host in hosts)), None)
@@ -92,12 +95,28 @@ def select_pair(inventories):
     return None
 
 
-def run(args, candidates):
+def clear_target_occupants():
+    remote = (Path(__file__).with_name("run_remote.py")).read_text(encoding="utf-8")
+    helpers = remote.partition("def preflight(")[0]
+    cleanup = """
+from tempfile import TemporaryDirectory
+with TemporaryDirectory(prefix="ubx-npu-cleanup-", dir="/root") as folder:
+    ROOT = Path(folder)
+    initial = occupants()
+    report = clear_occupants(initial)
+    remaining = occupants()
+print(json.dumps(dict(initial=len(initial), remaining=len(remaining), **report)))
+"""
+    return json.loads(benchmark.ssh(CLEANUP_PAIR[1], "python3 -",
+        payload=(helpers + cleanup).encode(), timeout=100, stage="clear target NPU occupants"))
+
+
+def run(args, candidates, cleanup_host=None):
     with ThreadPoolExecutor(len(candidates)) as pool:
         inventories = dict(zip(candidates, pool.map(inventory, candidates)))
     occupancy = {host: {**item["occupancy"], **({"error": item["error"]} if "error" in item else {})}
                  for host, item in inventories.items()}
-    selection = select_pair(inventories)
+    selection = select_pair(inventories, cleanup_host)
     environment = {"occupancy": occupancy}
     if selection is not None:
         hosts, toolkit, gid_indexes, family = selection
@@ -105,22 +124,32 @@ def run(args, candidates):
     destination = Path(args["destination"])
     assert destination.is_absolute()
     destination.mkdir(parents=True, exist_ok=True)
-    (destination / "benchmark-environment.json").write_text(json.dumps(environment), encoding="utf-8")
+    environment_file = destination / "benchmark-environment.json"
+    environment_file.write_text(json.dumps(environment), encoding="utf-8")
     if selection is None:
         print(json.dumps(dict(status="no_compatible_idle_pair", **environment), separators=(",", ":")))
         return
+    if cleanup_host is not None:
+        cleanup = clear_target_occupants()
+        environment["cleanup"] = {cleanup_host: cleanup}
+        environment_file.write_text(json.dumps(environment), encoding="utf-8")
+        if cleanup["remaining"]:
+            print(json.dumps(dict(status="npu_cleanup_incomplete", **environment), separators=(",", ":")))
+            return
     settings = dict(args, hosts=hosts, revision=REVISION, toolkit=toolkit, gid_indexes=gid_indexes,
                     cleanup=False, ports=list(range(12000, 47000, 600)))
-    if args.get("auto_select"):
+    if args.get("auto_select") or cleanup_host is not None:
         suffix = "-".join(host.rsplit(".", 1)[-1] for host in hosts)
         settings["build_tag"] = args["build_tag"] + "-" + suffix
         settings["run_suffix"] = args["run_suffix"] + "-" + suffix
     result = profile_modes_benchmark.main(settings, emit=False)
-    print(json.dumps(dict(status="complete", **result, occupancy=occupancy), separators=(",", ":")))
+    print(json.dumps(dict(status="complete", **result, occupancy=occupancy,
+                          cleanup=environment.get("cleanup")), separators=(",", ":")))
 
 
 def main(args):
-    if not args.get("auto_select"):
+    cleanup_pair = args.get("clear_79_occupants", False)
+    if not args.get("auto_select") and not cleanup_pair:
         run(args, HOSTS)
         return
     with tempfile.TemporaryDirectory(prefix="ubx-ep32-ssh-") as folder:
@@ -133,7 +162,10 @@ def main(args):
             "-o", f'UserKnownHostsFile="{known_hosts.as_posix()}"',
         ]
         try:
-            run(args, CANDIDATE_HOSTS)
+            if cleanup_pair:
+                run(args, CLEANUP_PAIR, cleanup_host=CLEANUP_PAIR[1])
+            else:
+                run(args, CANDIDATE_HOSTS)
         finally:
             build.SSH_HOST_OPTIONS.pop(host)
 
