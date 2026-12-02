@@ -44,6 +44,7 @@ ROUTE_MODE = "replicate4"
 ROUTE_BLOCKS_PER_ROUND = 2
 HERE = Path(__file__).resolve().parent
 TOOLKIT = "/usr/local/Ascend/cann-9.2.T101/set_env.sh"
+TOOLKIT_BY_HOST = {}
 
 build.CANDIDATE = REVISION
 benchmark.HOSTS = HOSTS
@@ -75,7 +76,7 @@ def build_host(host, bundle, digest):
 
 def build_staged(host, digest):
     script = (HERE / "build_two_groups.sh").read_bytes().replace(b"\r\n", b"\n")
-    command = shlex.join(["bash", "-s", "--", str(ROOT), REVISION, digest, TOOLKIT])
+    command = shlex.join(["bash", "-s", "--", str(ROOT), REVISION, digest, TOOLKIT_BY_HOST.get(host, TOOLKIT)])
     receipt = json.loads(benchmark.ssh(host, command, payload=script, timeout=1000, stage="build"))
     assert (receipt["built"], receipt["revision"], receipt["runtime_revision"], receipt["clock_revision"]) == (
         True, REVISION, build.RUNTIME, build.CLOCK)
@@ -139,8 +140,9 @@ def controller(index, action):
                            f"UBX_DOUBLE_PACKET_DUAL_PERCENT={double} && ")
         if DIRECT_EXPERT_WRITES is not None:
             landing_env += f"export UBX_DIRECT_EXPERT_WRITES={int(DIRECT_EXPERT_WRITES)} && "
+        toolkit = shlex.quote(TOOLKIT_BY_HOST.get(HOSTS[index], TOOLKIT))
         command = shlex.join(["bash", "-lc",
-                              f"source {TOOLKIT} >/dev/null && {gid_env}{landing_env}"
+                              f"source {toolkit} >/dev/null && {gid_env}{landing_env}"
                               f'export LD_LIBRARY_PATH={shlex.quote(lib)}:"${{LD_LIBRARY_PATH:-}}" && exec {command}'])
     rounds = (HERE / "round_count.py").read_text().split('if __name__ == "__main__":', 1)[0]
     remote = (HERE / "run_remote.py").read_text().replace('"90.90.93.188"', f'"{HOSTS[0]}"')
@@ -308,6 +310,7 @@ def collect_core_total(pool, collection, bs, profile_mode="core-total"):
 def main(args):
     global HOSTS, LABEL, PORT, GID_INDEXES, REVISION, ROOT, VERIFY_TRACE_IDENTITY, ROUTE_MODE, ROUTE_BLOCKS_PER_ROUND
     global PAYLOAD_LANDING, DIRECT_EXPERT_WRITES, PROFILE_MODE, CLOCK_ALIGNED
+    global TOOLKIT_BY_HOST
     CLOCK_ALIGNED = args.get("clock_aligned", True)
     PAYLOAD_LANDING = args.get("payload_landing")
     DIRECT_EXPERT_WRITES = args.get("direct_expert_writes")
@@ -325,6 +328,8 @@ def main(args):
     assert bs in (32, 64, 128, 256)
     HOSTS = tuple(args.get("hosts", DEFAULT_HOSTS))
     assert HOSTS in SUPPORTED_HOST_PAIRS
+    TOOLKIT_BY_HOST = args.get("toolkit_by_host", {})
+    assert set(TOOLKIT_BY_HOST) <= set(HOSTS)
     benchmark.HOSTS = HOSTS
     GID_INDEXES = {host: int(index) for host, index in args.get("gid_indexes", {}).items()}
     assert set(GID_INDEXES) <= set(HOSTS) and all(0 <= index <= 255 for index in GID_INDEXES.values())

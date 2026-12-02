@@ -82,28 +82,32 @@ def run(args, hosts):
         print(json.dumps(dict(status="device_occupancy_unknown", hosts=unavailable)))
         return
 
-    toolkit = next((path for path in TOOLKITS if all(info["toolkits"][path] for info in inventories.values())), None)
+    common_toolkit = next((path for path in TOOLKITS
+                           if all(info["toolkits"][path] for info in inventories.values())), None)
+    toolkits = {host: common_toolkit or next((path for path in TOOLKITS if info["toolkits"][path]), None)
+                for host, info in inventories.items()}
     for family in ("ipv4", "ipv6", "link-local"):
         indexes = {host: next((index for kind, index in info["gids"] if kind == family), None)
                    for host, info in inventories.items()}
         if None not in indexes.values():
             break
-    if not toolkit or None in indexes.values():
-        print(json.dumps(dict(status="no_common_runtime_or_roce_gid", hosts=hosts,
+    if None in toolkits.values() or None in indexes.values():
+        print(json.dumps(dict(status="runtime_or_common_roce_gid_unavailable", hosts=hosts,
                               toolkits=[info["toolkits"] for info in inventories.values()],
                               gids=[info["gids"] for info in inventories.values()])))
         return
-    environment.write_text(json.dumps(dict(hosts=hosts, inventory=inventories, toolkit=toolkit,
+    environment.write_text(json.dumps(dict(hosts=hosts, inventory=inventories, toolkit_by_host=toolkits,
                                           gid_indexes=indexes, family=family)), encoding="utf-8")
 
     batches = args.get("batch_sizes", BATCH_SIZES)
     assert batches and set(batches) <= set(BATCH_SIZES)
     settings = dict(args, destination=str(destination), revision=REVISION, hosts=hosts,
-                    toolkit=toolkit, gid_indexes=indexes, cleanup=args.get('cleanup', False), batch_sizes=batches,
+                    toolkit_by_host=toolkits, gid_indexes=indexes, cleanup=args.get('cleanup', False), batch_sizes=batches,
                     modes_by_batch={str(bs): ["core-total"] for bs in batches},
                     ports=list(range(12000, 47000, 700)))
     result = profile_modes_benchmark.main(settings, emit=False)
-    print(json.dumps(dict(result, toolkit=Path(toolkit).parent.name, gid_indexes=indexes), separators=(",", ":")))
+    toolkit_versions = {host: Path(path).parent.name for host, path in toolkits.items()}
+    print(json.dumps(dict(result, toolkit_by_host=toolkit_versions, gid_indexes=indexes), separators=(",", ":")))
 
 
 def main(args):
