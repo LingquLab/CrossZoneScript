@@ -20,7 +20,11 @@ LABEL = "replicate4-rdma-two-groups-bs32-" + REVISION[:7]
 ROOT = PurePosixPath("/root/ubx-" + LABEL)
 PORT = 32500
 DEFAULT_HOSTS = HOSTS
-SUPPORTED_HOST_PAIRS = (DEFAULT_HOSTS, ("90.90.93.83", "90.90.93.86"), ("90.90.93.81", "90.90.93.86"))
+SUPPORTED_HOST_PAIRS = (
+    DEFAULT_HOSTS, ("90.90.93.83", "90.90.93.86"), ("90.90.93.81", "90.90.93.86"),
+    ("90.90.93.81", "90.90.93.188"), ("90.90.93.81", "90.90.93.79"),
+    ("90.90.93.188", "90.90.93.79"),
+)
 
 
 def result_label(bs, revision, hosts):

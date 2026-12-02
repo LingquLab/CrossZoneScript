@@ -13,6 +13,7 @@ HOSTS = ("90.90.93.188", "90.90.93.84")
 SSH = Path(os.environ.get("WINDIR", "C:/Windows")) / "System32/OpenSSH/ssh.exe"
 SSH_OPTIONS = ["-o", "ConnectTimeout=12", "-o", "BatchMode=yes",
                "-o", "StrictHostKeyChecking=yes"]
+SSH_HOST_OPTIONS = {}
 ROOT = "/root/ubx-replicate4-e172cd2-bs32-f50"
 TILEXR = "https://github.com/LingquLab/TileXR.git"
 CANDIDATE = "e172cd211889e6da70e35da315771508a1a92c47"
@@ -84,9 +85,13 @@ def prepare(work):
     return bundle
 
 
+def ssh_options(host):
+    return [*SSH_HOST_OPTIONS.get(host, ()), *SSH_OPTIONS]
+
+
 def remote(host, executable, *args, timeout=90, payload=None):
     result = subprocess.run(
-        [str(executable), *SSH_OPTIONS, *args], input=payload, capture_output=True, timeout=timeout,
+        [str(executable), *ssh_options(host), *args], input=payload, capture_output=True, timeout=timeout,
     )
     if result.returncode:
         raise RuntimeError(f"{host}: {executable.stem} exited {result.returncode}")

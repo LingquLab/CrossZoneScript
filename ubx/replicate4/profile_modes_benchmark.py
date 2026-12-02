@@ -8,7 +8,7 @@ import tempfile
 import retest_two_groups
 
 
-def main(args):
+def main(args, *, emit=True):
     destination = Path(args["destination"])
     assert destination.is_absolute()
     revision = args["revision"]
@@ -64,8 +64,11 @@ def main(args):
             modes[mode] = metrics
         assert len({metrics["route_sha256"] for metrics in modes.values()}) == 1
         cases[bs] = {mode: [metrics[key] for key in columns] for mode, metrics in modes.items()}
-    print(json.dumps(dict(revision=revision, clock_aligned=True, ranks=32, warmup=10, measured=50,
-                          columns=columns, cases=cases, green_results=str(destination)), separators=(",", ":")))
+    result = dict(revision=revision, hosts=hosts, clock_aligned=True, ranks=32, warmup=10, measured=50,
+                  columns=columns, cases=cases, green_results=str(destination))
+    if emit:
+        print(json.dumps(result, separators=(",", ":")))
+    return result
 
 
 if __name__ == "__main__":

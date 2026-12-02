@@ -12,7 +12,7 @@ import tarfile
 import tempfile
 import time
 
-from build import CANDIDATE as REVISION, HOSTS, ROOT as SERVER_ROOT, SSH
+from build import CANDIDATE as REVISION, HOSTS, ROOT as SERVER_ROOT, SSH, ssh_options
 from round_count import load_clock_results
 
 ROOT = PurePosixPath(SERVER_ROOT)
@@ -26,8 +26,7 @@ ROUTE_QPS_PER_RANK = {"same_lane": 1, "replicate4": 4, "replicate16": 16}
 
 def ssh(host, command, *, payload=None, timeout=60, stage="SSH"):
     result = subprocess.run(
-        [str(SSH), "-o", "ConnectTimeout=12", "-o", "BatchMode=yes",
-         "-o", "StrictHostKeyChecking=yes", "root@" + host, command],
+        [str(SSH), *ssh_options(host), "root@" + host, command],
         input=payload, capture_output=True, timeout=timeout,
     )
     if result.returncode:
