@@ -38,6 +38,6 @@ def main():
     assert hashlib.sha256(target.read_bytes()).hexdigest()==package['sha256']
     print(json.dumps({'task_id':'glm52-deliver-share-zip','status':'PASS','path':str(target),
                       'bytes':target.stat().st_size,'sha256':package['sha256'],'verified':True,
-                      'reused':reused,'kernel_launch_requested':False},ensure_ascii=False))
+                      'reused':reused,'kernel_launch_requested':False}))
 
 if __name__=='__main__':main()
