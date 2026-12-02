@@ -47,9 +47,11 @@ for repeat,modes in enumerate(orders,1):
         output=root/'results'/('run'+str(repeat))/mode
         label='run'+str(repeat)+'-'+mode
         if not (output/'summary.json').is_file():
-            with (root/(label+'-cleanup.stdout.log')).open('wb') as out,(root/(label+'-cleanup.stderr.log')).open('wb') as err:
-                subprocess.run(['python3',str(root/'remote_cleanup.py'),str(root)],stdout=out,stderr=err,check=True,timeout=130)
-            with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:devices=list(pool.map(probe,range(16)))
+            for attempt in range(3):
+                with (root/(label+'-cleanup'+str(attempt)+'.stdout.log')).open('wb') as out,(root/(label+'-cleanup'+str(attempt)+'.stderr.log')).open('wb') as err:
+                    subprocess.run(['python3',str(root/'remote_cleanup.py'),str(root)],stdout=out,stderr=err,check=True,timeout=130)
+                with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:devices=list(pool.map(probe,range(16)))
+                if all(d['idle'] for d in devices):break
             assert all(d['idle'] for d in devices),'NPU occupied before '+label
             port=port_pair()
             command=['python3',str(experiment/'split8.py'),'--mode',mode,'--build',str(root/'build'),
