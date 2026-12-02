@@ -21,6 +21,13 @@ if not batches or any(type(bs) is not int or bs not in (32, 64, 128) for bs in b
 cleanup = args.get('cleanup', False)
 if type(cleanup) is not bool or (cleanup and host != '90.90.93.79'):
     raise ValueError('cleanup is only authorized for the .79 test')
+resume_root = args.get('resume_root')
+root_pattern = '/root/ubx-ep32-relay-' + revision[:12] + r'\.[A-Za-z0-9]{8}'
+if resume_root is not None and (not isinstance(resume_root, str) or not re.fullmatch(root_pattern, resume_root) or cleanup):
+    raise ValueError('invalid prepared run directory or cleanup request')
+occupancy_wait = args.get('occupancy_wait_seconds', 120)
+if type(occupancy_wait) is not int or not 0 <= occupancy_wait <= 900:
+    raise ValueError('occupancy wait must be 0..900 seconds')
 endpoint = 'root@' + host
 options = ['-o', 'BatchMode=yes', '-o', 'ConnectTimeout=12', '-o', 'StrictHostKeyChecking=accept-new']
 ssh = ['ssh', *options, endpoint]
@@ -39,35 +46,43 @@ def command(stage, argv, timeout, input_data=None):
 
 
 try:
-    command('ssh', ssh + ['test -r /usr/local/Ascend/ascend-toolkit/latest/set_env.sh'], 20)
-    repo = work / 'TileXR'
-    command('git-init', ['git', 'init', str(repo)], 15)
-    command('git-fetch', ['git', '-C', str(repo), '-c', 'http.sslVerify=false', 'fetch', '--depth=1',
-                          'https://github.com/LingquLab/TileXR.git', revision], 110)
-    actual = command('git-revision', ['git', '-C', str(repo), 'rev-parse', 'FETCH_HEAD^{commit}'], 15)
-    if actual.decode().strip() != revision:
-        raise ValueError('fetched TileXR commit mismatch')
-    archive = work / 'source.tar.gz'
-    command('git-archive', ['git', '-C', str(repo), 'archive', '--format=tar.gz', '-o', str(archive), revision,
-                            'experiments/intra_server_forward',
-                            'dispatch/dispatch-release/cmake/AscendToolchain.cmake',
-                            'dispatch/dispatch-release/testcase/generate_cases.py',
-                            'dispatch/dispatch-release/tests/hardware/control.h',
-                            'dispatch/dispatch-release/tests/hardware/control_plane.py',
-                            'dispatch/dispatch-release/third_party/TileXR/include/tilexr',
-                            'tools/profiling/python/tilexr_profiling'], 30)
-    root = command('mkdir', ssh + ['mktemp -d /root/ubx-ep32-relay-' + revision[:12] + '.XXXXXXXX'], 20).decode().strip()
-    if not re.fullmatch(r'/root/ubx-ep32-relay-[0-9a-f]{12}\.[a-zA-Z0-9]{8}', root):
-        raise ValueError('unexpected server directory')
-    state['root'] = root
-    command('upload', ['scp', *options, str(archive), f'{endpoint}:{root}/'], 60)
-    if cleanup:
-        cleanup_script = Path(__file__).parent.parent / 'firsttwo79' / 'remote_cleanup.py'
-        command('upload-cleanup', ['scp', *options, str(cleanup_script), f'{endpoint}:{root}/'], 45)
+    if resume_root is not None:
+        root = resume_root
+        state['root'] = root
+    else:
+        command('ssh', ssh + ['test -r /usr/local/Ascend/ascend-toolkit/latest/set_env.sh'], 20)
+        repo = work / 'TileXR'
+        command('git-init', ['git', 'init', str(repo)], 15)
+        command('git-fetch', ['git', '-C', str(repo), '-c', 'http.sslVerify=false', 'fetch', '--depth=1',
+                              'https://github.com/LingquLab/TileXR.git', revision], 110)
+        actual = command('git-revision', ['git', '-C', str(repo), 'rev-parse', 'FETCH_HEAD^{commit}'], 15)
+        if actual.decode().strip() != revision:
+            raise ValueError('fetched TileXR commit mismatch')
+        archive = work / 'source.tar.gz'
+        command('git-archive', ['git', '-C', str(repo), 'archive', '--format=tar.gz', '-o', str(archive), revision,
+                                'experiments/intra_server_forward',
+                                'dispatch/dispatch-release/cmake/AscendToolchain.cmake',
+                                'dispatch/dispatch-release/testcase/generate_cases.py',
+                                'dispatch/dispatch-release/tests/hardware/control.h',
+                                'dispatch/dispatch-release/tests/hardware/control_plane.py',
+                                'dispatch/dispatch-release/third_party/TileXR/include/tilexr',
+                                'tools/profiling/python/tilexr_profiling'], 30)
+        root = command('mkdir', ssh + ['mktemp -d /root/ubx-ep32-relay-' + revision[:12] + '.XXXXXXXX'], 20).decode().strip()
+        if not re.fullmatch(root_pattern, root):
+            raise ValueError('unexpected server directory')
+        state['root'] = root
+        command('upload', ['scp', *options, str(archive), f'{endpoint}:{root}/'], 60)
+        if cleanup:
+            cleanup_script = Path(__file__).parent.parent / 'firsttwo79' / 'remote_cleanup.py'
+            command('upload-cleanup', ['scp', *options, str(cleanup_script), f'{endpoint}:{root}/'], 45)
     script = Path(__file__).with_name('remote.sh').read_text(encoding='utf-8').encode('utf-8')
     cleanup_option = 'cleanup' if cleanup else 'keep'
     remote_args = ' '.join([root, cleanup_option, *map(str, batches)])
-    result = command('remote', ssh + ['bash -s -- ' + remote_args], 230 + 590 * len(batches), script)
+    environment = f'RELAY_OCCUPANCY_WAIT={occupancy_wait}'
+    if resume_root is not None:
+        environment += ' RELAY_USE_PREPARED_BUILD=1'
+    result = command('remote', ssh + [environment + ' bash -s -- ' + remote_args],
+                     occupancy_wait + 110 + 590 * len(batches), script)
     summary = json.loads(result)
     if args.get('trace_destination'):
         state['stage'] = 'download-traces'

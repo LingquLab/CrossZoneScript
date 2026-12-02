@@ -9,28 +9,41 @@ trap 'printf "%s\n" "$stage" >"$root/last-stage"' EXIT
 runtime=/root/ubx-firsttwo-8313b9fb95d0/install
 test -r "$runtime/include/tilexr_api.h"
 export LD_LIBRARY_PATH="$runtime/lib:$runtime/lib64:${LD_LIBRARY_PATH:-}"
-mkdir "$root/source"
-tar -xzf "$root/source.tar.gz" -C "$root/source"
+if [ "${RELAY_USE_PREPARED_BUILD:-0}" = 1 ]; then
+    stage=check-prepared-build
+    for bs in "$@"; do
+        test -x "$root/build-bs$bs/ubx_ep32_relay_worker"
+        test -s "$root/build-bs$bs/ubx_ep32_intra_relay.o"
+        results="$root/results-bs$bs"
+        if [ -e "$results" ]; then
+            test -s "$results/summary.json"
+        fi
+    done
+else
+    mkdir "$root/source"
+    tar -xzf "$root/source.tar.gz" -C "$root/source"
 
-for bs in "$@"; do
-    build="$root/build-bs$bs"
-    stage="configure-bs$bs"
-    cmake -S "$root/source/experiments/intra_server_forward" -B "$build" \
-        -DCMAKE_BUILD_TYPE=Release -DTILEXR_INSTALL="$runtime" "-DFORWARD_EP32_RELAY_BS=$bs" \
-        >"$root/$stage.log" 2>&1
-    stage="build-bs$bs"
-    cmake --build "$build" --target ubx_ep32_relay_worker -j4 >"$root/$stage.log" 2>&1
-done
+    for bs in "$@"; do
+        build="$root/build-bs$bs"
+        stage="configure-bs$bs"
+        cmake -S "$root/source/experiments/intra_server_forward" -B "$build" \
+            -DCMAKE_BUILD_TYPE=Release -DTILEXR_INSTALL="$runtime" "-DFORWARD_EP32_RELAY_BS=$bs" \
+            >"$root/$stage.log" 2>&1
+        stage="build-bs$bs"
+        cmake --build "$build" --target ubx_ep32_relay_worker -j4 >"$root/$stage.log" 2>&1
+    done
+fi
 
 stage=occupancy
 if [ "$cleanup" = cleanup ]; then
     python3 "$root/remote_cleanup.py" "$root" >"$root/cleanup.log" 2>&1
 fi
-python3 - >"$root/occupancy.json" <<'PY'
+python3 - "${RELAY_OCCUPANCY_WAIT:-120}" >"$root/occupancy.json" <<'PY'
 from concurrent.futures import ThreadPoolExecutor
 import json
 import re
 import subprocess
+import sys
 import time
 
 def probe(device):
@@ -45,7 +58,7 @@ def probe(device):
         return device, 'busy'
     return device, 'idle' if 'No process in device.' in result.stdout else 'unknown'
 
-deadline = time.monotonic() + 120
+deadline = time.monotonic() + int(sys.argv[1])
 with ThreadPoolExecutor(max_workers=16) as pool:
     while True:
         devices = dict(pool.map(probe, range(16)))
@@ -59,6 +72,9 @@ PY
 
 for bs in "$@"; do
     stage="measure-bs$bs"
+    if [ -s "$root/results-bs$bs/summary.json" ]; then
+        continue
+    fi
     timeout -k 12s 570s python3 "$root/source/experiments/intra_server_forward/ep32_relay.py" \
         --build "$root/build-bs$bs" --output "$root/results-bs$bs" --bs "$bs" \
         --port "$((29820 + bs / 2))" --tick-hz 1000000000 \
