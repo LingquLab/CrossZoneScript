@@ -248,6 +248,62 @@ def validate(base, cfg):
     print('RESULT_JSON=' + json.dumps(dict(status='PREPARED', **manifest)), flush=True)
 
 
+def prepare_stage_diagnostic(base, cfg):
+    expected = cfg['expected']
+    manifest = json.loads((base / 'prepared.json').read_text())
+    if manifest != {key: value for key, value in expected.items() if key != 'status'}:
+        raise RuntimeError('prepared manifest differs from saved evidence')
+    if manifest['hostname'] != socket.gethostname() or digest(base / 'routes.u8') != cfg['routes_sha256']:
+        raise RuntimeError('host identity or saved routes changed')
+    for run_id in cfg['prior_smokes']:
+        receipt = json.loads((base / 'runs' / run_id / 'receipt.json').read_text())
+        if receipt.get('status') != 'EXITED' or len(receipt.get('exit_codes', [])) != 8:
+            raise RuntimeError('prior smoke termination could not be established')
+    archive = base / 'multi.tar.gz'
+    if digest(archive) != cfg['archive_sha256']:
+        raise RuntimeError('diagnostic source archive checksum mismatch')
+    diagnostic = base / 'stage-diagnostic'
+    diagnostic.mkdir()
+    source = diagnostic / 'source'
+    build = diagnostic / 'build'
+    ensure_source(source, archive)
+    fixture = source / 'tests/moonep_combine_ht/pipeline_integration.h'
+    original = fixture.read_text()
+    anchor = '            if (!localOnly && !finalOnly) {\n                checkStatuses(fenceStatus, 1, kFinalReduceStatusStride);'
+    if original.count(anchor) != 1:
+        raise RuntimeError('unexpected pipeline fixture version')
+    diagnostic_code = '''            if (complete) {
+                const auto dumpStatus = [&](const char *stage, DeviceBuffer &buffer) {
+                    std::vector<uint32_t> values(buffer.bytes / sizeof(uint32_t));
+                    buffer.Download(values.data());
+                    std::cerr << "STAGE_STATUS " << stage << ' ' << values.size();
+                    for (const uint32_t value : values) std::cerr << ' ' << value;
+                    std::cerr << std::endl;
+                };
+                dumpStatus("fence", fenceStatus);
+                dumpStatus("local", localStatus);
+                dumpStatus("return", returnStatus);
+                dumpStatus("inter", sendStatus);
+                dumpStatus("final", finalStatus);
+            }
+'''
+    fixture.write_text(original.replace(anchor, diagnostic_code + anchor))
+    original_config = manifest['builds']['multi']['commands'][0]
+    configure = list(original_config)
+    configure[configure.index('-S') + 1] = str(source)
+    configure[configure.index('-B') + 1] = str(build)
+    env = json.loads((base / 'runtime-env.json').read_text())
+    with (diagnostic / 'build.log').open('wb') as log:
+        for command in (configure, ['cmake', '--build', str(build), '--target', 'tilexr_combine_ht_test', '-j', '8']):
+            subprocess.run(command, env=env, stdout=log, stderr=subprocess.STDOUT, check=True, timeout=1800)
+    binaries = list(build.rglob('tilexr_combine_ht_test'))
+    if len(binaries) != 1 or not binaries[0].is_file():
+        raise RuntimeError('diagnostic binary missing or ambiguous')
+    binary = diagnostic / 'tilexr_combine_ht_test'
+    shutil.copy2(binaries[0], binary)
+    print('RESULT_JSON=' + json.dumps(dict(status='DIAGNOSTIC_READY', sha256=digest(binary))), flush=True)
+
+
 def stop_owned(children):
     for p in children:
         if p.poll() is None:
@@ -300,6 +356,12 @@ def run_case(base, cfg):
                TILEXR_UDMA_SHARED_QP_COUNT='24', TILEXR_UDMA_SHARED_QP_SIX_PORT_COUNT='16')
     install = base / ('install-' + case['variant'])
     env['LD_LIBRARY_PATH'] = str(install / 'lib') + ':' + env.get('LD_LIBRARY_PATH', '')
+    diagnostic_sha = cfg.get('diagnostic_sha256')
+    binary = install / 'bin/tilexr_combine_ht_test'
+    if diagnostic_sha:
+        binary = base / 'stage-diagnostic/tilexr_combine_ht_test'
+        if digest(binary) != diagnostic_sha:
+            raise RuntimeError('diagnostic binary identity changed')
     children, logs = [], []
     deadline = time.monotonic() + cfg['case_timeout']
     try:
@@ -307,7 +369,7 @@ def run_case(base, cfg):
             rank = cfg['rank_start'] + device
             rank_dir = directory / ('rank-' + str(rank))
             rank_dir.mkdir()
-            command = [str(install / 'bin/tilexr_combine_ht_test'), '--mode', 'pipeline',
+            command = [str(binary), '--mode', 'pipeline',
                        '--world', '16', '--rank', str(rank), '--device', str(device),
                        '--domain', str(cfg['domain']), '--tokens', '8192', '--hidden', '7168',
                        '--topk', '6', '--experts', '256', '--routes', str(base / 'routes.u8'),
@@ -326,12 +388,12 @@ def run_case(base, cfg):
                                              stderr=subprocess.STDOUT, start_new_session=True))
         write(directory / 'receipt.json', dict(status='RUNNING', pids=[p.pid for p in children], config=cfg))
         while any(p.poll() is None for p in children):
-            if any(p.poll() not in (None, 0) for p in children):
+            if not diagnostic_sha and any(p.poll() not in (None, 0) for p in children):
                 raise RuntimeError('rank failure; inspect task-local rank logs')
             if time.monotonic() > deadline:
                 raise TimeoutError('case deadline')
             time.sleep(.5)
-        if any(p.returncode for p in children):
+        if not diagnostic_sha and any(p.returncode for p in children):
             raise RuntimeError('rank exit failure')
     finally:
         stop_owned(children)
@@ -339,6 +401,23 @@ def run_case(base, cfg):
             log.close()
         write(directory / 'receipt.json', dict(status='EXITED', exit_codes=[p.returncode for p in children], config=cfg))
         lock.close()
+    if diagnostic_sha:
+        ranks = []
+        for device, child in enumerate(children):
+            rank = cfg['rank_start'] + device
+            lines = (directory / ('rank-' + str(rank)) / 'stdout.log').read_text(errors='replace').splitlines()
+            stages = {}
+            for line in lines:
+                if line.startswith('STAGE_STATUS '):
+                    _, stage, count, *words = line.split()
+                    if len(words) != int(count):
+                        raise RuntimeError('truncated diagnostic stage status')
+                    nonzero = [(i, int(word)) for i, word in enumerate(words) if int(word) != 0]
+                    stages[stage] = dict(nonzero_count=len(nonzero), first=nonzero[:16])
+            ranks.append(dict(rank=rank, exit_code=child.returncode, stages=stages,
+                              correct=any('correctness=pass' in line for line in lines)))
+        print('RESULT_JSON=' + json.dumps(dict(status='DIAGNOSTIC_COMPLETE', ranks=ranks)), flush=True)
+        return
     print('RESULT_JSON=' + json.dumps(dict(status='COMPLETE', run_id=cfg['run_id'], ranks=8)), flush=True)
 
 
@@ -362,7 +441,7 @@ def pack(base, cfg):
 def main():
     os.umask(0o077)
     parser = argparse.ArgumentParser()
-    parser.add_argument('action', choices=['prepare', 'validate', 'occupancy', 'run', 'pack'])
+    parser.add_argument('action', choices=['prepare', 'validate', 'prepare-stage-diagnostic', 'occupancy', 'run', 'pack'])
     parser.add_argument('--base', type=Path, required=True)
     parser.add_argument('--config', type=Path)
     args = parser.parse_args()
@@ -370,7 +449,8 @@ def main():
     if args.action == 'occupancy':
         print('RESULT_JSON=' + json.dumps(occupancy()))
     else:
-        {'prepare': prepare, 'validate': validate, 'run': run_case, 'pack': pack}[args.action](args.base, cfg)
+        {'prepare': prepare, 'validate': validate, 'prepare-stage-diagnostic': prepare_stage_diagnostic,
+         'run': run_case, 'pack': pack}[args.action](args.base, cfg)
 
 
 if __name__ == '__main__':
