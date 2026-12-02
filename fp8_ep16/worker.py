@@ -262,6 +262,9 @@ def prepare_stage_diagnostic(base, cfg):
     archive = base / 'multi.tar.gz'
     if digest(archive) != cfg['archive_sha256']:
         raise RuntimeError('diagnostic source archive checksum mismatch')
+    if cfg.get('udma_demo'):
+        prepare_udma_demo(base)
+        return
     diagnostic = base / 'stage-diagnostic'
     build = diagnostic / 'build'
     env = json.loads((base / 'runtime-env.json').read_text())
@@ -339,6 +342,27 @@ def verify_stage_diagnostic(diagnostic, env):
     print('RESULT_JSON=' + json.dumps(dict(status='DIAGNOSTIC_READY', sha256=digest(binary))), flush=True)
 
 
+def prepare_udma_demo(base):
+    source = base / 'source-multi'
+    ensure_source(source, base / 'multi.tar.gz')
+    build = base / 'native-udma-demo'
+    build.mkdir()
+    lib = base / 'install-multi/lib'
+    env = json.loads((base / 'runtime-env.json').read_text())
+    configure = ['cmake', '-S', str(source / 'tests/udma'), '-B', str(build),
+                 '-DBUILD_TILEXR_UDMA_DEMO=ON', '-DTILEXR_LIB=' + str(lib / 'libtile-comm.so')]
+    with (build / 'build.log').open('wb') as log:
+        for command in (configure, ['cmake', '--build', str(build), '--target', 'tilexr_udma_demo', '-j', '4']):
+            subprocess.run(command, env=env, stdout=log, stderr=subprocess.STDOUT, check=True, timeout=600)
+    binary = build / 'tilexr_udma_demo'
+    runtime = dict(env, LD_LIBRARY_PATH=f'{build}:{lib}:' + env.get('LD_LIBRARY_PATH', ''))
+    dependencies = subprocess.check_output(['ldd', str(binary)], env=runtime, text=True, timeout=15)
+    (build / 'ldd.log').write_text(dependencies)
+    if 'not found' in dependencies or not (build / 'libtilexr_udma_demo_kernel.so').is_file():
+        raise RuntimeError('native UDMA demo dependencies are incomplete')
+    print('RESULT_JSON=' + json.dumps(dict(status='DIAGNOSTIC_READY', sha256=digest(binary))), flush=True)
+
+
 def stop_owned(children):
     for p in children:
         if p.poll() is None:
@@ -391,12 +415,19 @@ def run_case(base, cfg):
                TILEXR_UDMA_SHARED_QP_COUNT='24', TILEXR_UDMA_SHARED_QP_SIX_PORT_COUNT='16')
     install = base / ('install-' + case['variant'])
     diagnostic_sha = cfg.get('diagnostic_sha256')
-    if diagnostic_sha:
+    udma_demo = cfg.get('udma_demo')
+    if diagnostic_sha and not udma_demo:
         install = base / 'stage-diagnostic/install'
     binary = install / 'bin/tilexr_combine_ht_test'
+    library_path = str(install / 'lib')
+    if udma_demo:
+        binary = base / 'native-udma-demo/tilexr_udma_demo'
+        library_path = str(binary.parent) + ':' + library_path
+        env.update(TILEXR_DEMO_EXPECT_QP_COUNT='24', TILEXR_DEMO_SHARED_QP_DOMAIN=str(cfg['domain']),
+                   TILEXR_DEMO_EXPECT_UDMA='1', TILEXR_DEMO_REREGISTER='0')
     if diagnostic_sha and digest(binary) != diagnostic_sha:
         raise RuntimeError('diagnostic binary identity changed')
-    env['LD_LIBRARY_PATH'] = str(install / 'lib') + ':' + env.get('LD_LIBRARY_PATH', '')
+    env['LD_LIBRARY_PATH'] = library_path + ':' + env.get('LD_LIBRARY_PATH', '')
     children, logs = [], []
     deadline = time.monotonic() + cfg['case_timeout']
     try:
@@ -416,6 +447,8 @@ def run_case(base, cfg):
                        '--final-reduce-pipeline', str(case['dedicated'])]
             if cfg['profile']:
                 command += ['--profile', str(rank_dir / 'capture')]
+            if udma_demo:
+                command = [str(binary), '16', str(rank), '1', '16', '8', '0']
             write(rank_dir / 'meta.json', dict(command=command, rank=rank, device=device,
                                               revision=cfg['revision'], hostname=socket.gethostname()))
             log = (rank_dir / 'stdout.log').open('wb'); logs.append(log)
@@ -441,6 +474,13 @@ def run_case(base, cfg):
         for device, child in enumerate(children):
             rank = cfg['rank_start'] + device
             lines = (directory / ('rank-' + str(rank)) / 'stdout.log').read_text(errors='replace').splitlines()
+            if udma_demo:
+                hits = [line[:460] for line in lines if re.search(r'debug words|qpCount=|UDMARegister |ERROR|MISMATCH|failed', line)
+                        and not re.search(r'(?i)token|password|secret|credential|https?://', line)]
+                ranks.append(dict(rank=rank, exit_code=child.returncode,
+                                  correct=any('TileXR UDMA demo success' in line for line in lines),
+                                  evidence=hits[:5]))
+                continue
             stages = {}
             for line in lines:
                 if line.startswith('STAGE_STATUS '):

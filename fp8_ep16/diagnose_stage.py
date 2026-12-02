@@ -25,7 +25,8 @@ def main():
         raise RuntimeError('expected the terminated multi dedicated smoke with no benchmark samples')
 
     first_diagnostic = 'smoke-multi-dedicated24-chunk512-stage-diagnostic'
-    directory = root / 'stage-diagnostic-verified'
+    udma_demo = bool(args.get('udma_demo'))
+    directory = root / ('native-udma-demo' if udma_demo else 'stage-diagnostic-verified')
     directory.mkdir()
     controller = Controller(directory, {'wait_seconds': args.get('wait_seconds', 21600)})
     controller.remote = state['remote']
@@ -35,6 +36,7 @@ def main():
         return controller.worker_call(host, 'prepare-stage-diagnostic', {
             'expected': state['prepared'][host], 'prior_smokes': [previous_smoke, retry, first_diagnostic],
             'reuse_install': True,
+            'udma_demo': udma_demo,
             'archive_sha256': state['archives']['multi']['sha256'],
             'routes_sha256': state['routes_sha256'],
         }, timeout=3700)
@@ -47,9 +49,9 @@ def main():
     controller.state['status'] = 'WAITING_FOR_PAIR'
     controller.save()
     controller.wait_idle(pair, controller.wait_budget)
-    config = dict(case=case, run_id=first_diagnostic + '-installed',
+    config = dict(case=case, run_id='native-udma-16rank-24qp' if udma_demo else first_diagnostic + '-installed',
                   profile=False, iterations=1, case_timeout=300, comm_id=state['bootstrap'],
-                  domain=209, revision=REVISIONS['multi'])
+                  domain=212 if udma_demo else 209, revision=REVISIONS['multi'], udma_demo=udma_demo)
 
     def launch(device_host):
         index, host = device_host
@@ -65,7 +67,7 @@ def main():
     print(json.dumps(outcomes, separators=(',', ':')))
     if any(result['status'] != 'DIAGNOSTIC_COMPLETE' for result in outcomes.values()):
         raise RuntimeError('diagnostic smoke did not launch on both hosts')
-    if not all(rank['stages'] for result in outcomes.values() for rank in result['ranks']):
+    if not udma_demo and not all(rank['stages'] for result in outcomes.values() for rank in result['ranks']):
         raise RuntimeError('one or more ranks exited before producing stage status')
 
 
