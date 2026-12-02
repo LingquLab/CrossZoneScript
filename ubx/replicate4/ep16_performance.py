@@ -62,6 +62,7 @@ destination = root / sys.argv[2]
 bs = int(sys.argv[3])
 revision = sys.argv[4]
 profile_mode = sys.argv[5]
+cleanup_reduce_launcher = sys.argv[6] == '1'
 assert (root / 'build-revision').read_text().strip() == revision
 assert not destination.exists(), "prior execution directory exists"
 ROOT, OUTPUT = root, destination
@@ -77,12 +78,62 @@ def port_range():
         return port
     raise RuntimeError('No free coordination port range')
 
+def process_info(pid):
+    try:
+        stat = (Path('/proc') / str(pid) / 'stat').read_text()
+        name, fields = stat.rsplit(') ', 1)
+        columns = fields.split()
+        return name.split('(', 1)[1], int(columns[1]), columns[19]
+    except (FileNotFoundError, ProcessLookupError):
+        return None
+
+
+def reduce_launchers(occupant_pids):
+    launchers = {}
+    for pid in occupant_pids:
+        info = process_info(pid)
+        if not info or info[0] != 'reduce_test' or info[1] <= 1:
+            continue
+        parent = info[1]
+        identity = process_info(parent)
+        if identity and identity[0] == 'hydra_pmi_proxy':
+            launchers[parent] = identity
+    return launchers
+
+
+def release_reduce_launchers(occupant_pids):
+    count = 0
+    for pid, identity in reduce_launchers(occupant_pids).items():
+        try:
+            threads = (Path('/proc') / str(pid) / 'task').iterdir()
+            children = {int(child) for thread in threads
+                        for child in (thread / 'children').read_text().split()}
+        except (FileNotFoundError, ProcessLookupError):
+            continue
+        workers = {child:process_info(child) for child in children}
+        if not children & occupant_pids or any(
+            not worker or worker[:2] != ('reduce_test', pid) for worker in workers.values()
+        ):
+            continue
+        if process_info(pid) != identity:
+            continue
+        try:
+            os.kill(pid, signal.SIGTERM)
+            count += 1
+        except ProcessLookupError:
+            pass
+    return count
+
+
 port = port_range()
-counts = dict(term_sent=0, kill_sent=0)
+counts = dict(term_sent=0, kill_sent=0, launcher_term_sent=0)
 for _ in range(8):
     pids = occupants()
     if not pids:
         break
+    if cleanup_reduce_launcher:
+        launcher_count = release_reduce_launchers(pids)
+        counts['launcher_term_sent'] += launcher_count
     for key, count in clear_occupants(pids, follow_original_pids=True).items():
         counts[key] += count
 remaining = occupants()
@@ -145,6 +196,7 @@ def run(args):
     selected = args.get("batch_sizes", [32, 64, 128])
     assert selected and set(selected) <= {32, 64, 128, 256}
     retry = int(args.get("retry", 0))
+    cleanup_reduce_launcher = "1" if args.get("cleanup_reduce_launcher") else "0"
     cases = {}
     for bs in selected:
         saved = output / f"bs{bs}.json"
@@ -156,7 +208,8 @@ def run(args):
             name = f"bs{bs}-{profile_mode}"
             if retry:
                 name += f"-retry{retry}"
-            python = shlex.join(["python3", "-", str(root), name, str(bs), revision, profile_mode])
+            python = shlex.join(["python3", "-", str(root), name, str(bs), revision,
+                                 profile_mode, cleanup_reduce_launcher])
             library = shlex.quote(f"{RUNTIME}/lib:{RUNTIME}/lib64:{root}/dispatch-build")
             shell = f"source {shlex.quote(TOOLKIT)} >/dev/null && export LD_LIBRARY_PATH={library}:\"${{LD_LIBRARY_PATH:-}}\" && exec {python}"
             command = shlex.join(["bash", "-lc", shell])
