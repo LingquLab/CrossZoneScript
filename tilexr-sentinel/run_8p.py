@@ -1,8 +1,7 @@
-"""Check whether both endpoints share storage and run the bounded single-node test."""
+"""Run the bounded single-node Sentinel test on green A5."""
 import re
 import subprocess
 import sys
-import uuid
 
 from stage import ROOT, REVISION, ssh
 
@@ -45,21 +44,9 @@ if idle; then echo RELEASED; else echo STAGE=release_unconfirmed; fi
 '''
 
 def main():
-    marker = ".shared-check-" + uuid.uuid4().hex
+    print(f"revision={REVISION} port=31414 ranks=8 bytes_per_peer=2048")
     try:
-        ssh(30138, f"cd {ROOT} && touch {marker}", timeout=15)
-        same = ssh(31414, f"if test -f {ROOT}/{marker}; then echo yes; else echo no; fi", timeout=15)
-        print("shared_work_directory=" + same.decode().strip())
-    except (OSError, subprocess.SubprocessError):
-        print("shared_work_directory=unknown")
-    finally:
-        try:
-            ssh(30138, f"rm -f {ROOT}/{marker}", timeout=15)
-        except (OSError, subprocess.SubprocessError):
-            pass
-    print(f"revision={REVISION} ranks=8 bytes_per_peer=2048")
-    try:
-        output = ssh(30138, f"cd {ROOT} && bash -s", stdin=SCRIPT, timeout=110).decode(errors="replace")
+        output = ssh(31414, f"cd {ROOT} && bash -s", stdin=SCRIPT, timeout=110).decode(errors="replace")
     except (OSError, subprocess.SubprocessError):
         print("STAGE=ssh_execution")
         return 0
