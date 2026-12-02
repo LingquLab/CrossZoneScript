@@ -211,12 +211,19 @@ def main():
     base.mkdir()
     print(f"revision={REVISION} ranks=16 bytes_per_peer=2048")
     try:
+        deadline = time.monotonic() + 120
         with ThreadPoolExecutor(max_workers=2) as pool:
-            occupancy_results = list(pool.map(occupancy, PORTS))
-        print("idle_counts=" + ",".join(str(node["idle"]) for node in occupancy_results))
-        if any(node["idle"] != 8 for node in occupancy_results):
-            print("STAGE=devices_busy_or_unknown")
-            return 0
+            while True:
+                occupancy_results = list(pool.map(occupancy, PORTS))
+                if all(node["idle"] == 8 for node in occupancy_results):
+                    break
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    print("idle_counts=" + ",".join(str(node["idle"]) for node in occupancy_results))
+                    print("STAGE=devices_busy_or_unknown")
+                    return 0
+                time.sleep(min(10, remaining))
+        print("idle_counts=8,8")
         comm_id = choose_address(*occupancy_results)
         if comm_id is None:
             print("STAGE=cross_host_tcp_unavailable")
