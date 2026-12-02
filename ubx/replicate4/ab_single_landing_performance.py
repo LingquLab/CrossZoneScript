@@ -3,8 +3,10 @@ import argparse
 from concurrent.futures import ThreadPoolExecutor
 import json
 from pathlib import Path
+import shlex
 import tempfile
 
+import benchmark
 import build
 import profile_modes_benchmark
 from ub_copy_profile_modes import TOOLKITS, inventory
@@ -12,6 +14,56 @@ from ub_copy_profile_modes import TOOLKITS, inventory
 HOSTS = ("90.90.93.188", "90.90.93.79")
 REVISION = "bc995a149e159ef3f3380cb9a1fe8c83c5224e0d"
 BATCH_SIZES = (32, 64, 128)
+REMOTE_CLEANUP = r'''
+root = os.fsencode(sys.argv[1])
+
+def workload(pid):
+    proc = Path('/proc') / str(pid)
+    try:
+        identity = start_time(pid)
+        command = (proc / 'cmdline').read_bytes()
+        executable = os.fsencode(os.readlink(proc / 'exe'))
+    except OSError:
+        return None
+    if not command or root in command or executable.startswith(root + b'/'):
+        return None
+    return identity if start_time(pid) == identity else None
+
+before = occupants()
+original = {pid: workload(pid) for pid in before if pid > 1 and pid not in (os.getpid(), os.getppid())}
+report = {'before': len(before), 'term_sent': 0, 'kill_sent': 0}
+for sig, field in ((signal.SIGTERM, 'term_sent'), (signal.SIGKILL, 'kill_sent')):
+    for pid in occupants() & original.keys():
+        if original[pid] is None or workload(pid) != original[pid]:
+            continue
+        try:
+            os.kill(pid, sig)
+        except ProcessLookupError:
+            continue
+        report[field] += 1
+    if report[field]:
+        time.sleep(4)
+report['remaining_original'] = sum(
+    original[pid] is not None and workload(pid) == original[pid] for pid in occupants() & original.keys()
+)
+print(json.dumps(report))
+'''
+
+
+def release_occupancy(args):
+    assert args['build_tag'] == 'ab-188-79'
+    root = '/root/ubx-replicate4-rdma-two-groups-bs32-bc995a1-ab-188-79'
+    helpers = Path(__file__).with_name('run_remote.py').read_text().split('def clear_occupants(', 1)[0]
+    command = shlex.join(['python3', '-', root])
+
+    def release(host):
+        result = benchmark.ssh(host, command, payload=(helpers + REMOTE_CLEANUP).encode(),
+                               timeout=115, stage='release NPU occupancy')
+        return dict(host=host, **json.loads(result))
+
+    with ThreadPoolExecutor(2) as pool:
+        results = list(pool.map(release, HOSTS))
+    print(json.dumps({'hosts': results}, separators=(',', ':')))
 
 
 def run(args):
@@ -46,7 +98,7 @@ def run(args):
     batches = args.get("batch_sizes", BATCH_SIZES)
     assert batches and set(batches) <= set(BATCH_SIZES)
     settings = dict(args, destination=str(destination), revision=REVISION, hosts=HOSTS,
-                    toolkit=toolkit, gid_indexes=indexes, cleanup=False, batch_sizes=batches,
+                    toolkit=toolkit, gid_indexes=indexes, cleanup=args.get('cleanup', False), batch_sizes=batches,
                     modes_by_batch={str(bs): ["core-total"] for bs in batches},
                     ports=list(range(12000, 47000, 700)))
     result = profile_modes_benchmark.main(settings, emit=False)
@@ -63,7 +115,10 @@ def main(args):
             "-o", f'UserKnownHostsFile="{known.as_posix()}"',
         ]
         try:
-            run(args)
+            if args.get('cleanup_only', False):
+                release_occupancy(args)
+            else:
+                run(args)
         finally:
             build.SSH_HOST_OPTIONS.pop(HOSTS[1])
 
