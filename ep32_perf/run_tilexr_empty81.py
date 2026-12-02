@@ -3,6 +3,8 @@ import pathlib,sys
 HERE=pathlib.Path(__file__).resolve().parent
 TILEXR_PATCH=r'''
 source=launcher.read_text()
+source=source.replace('Path(__file__).with_name("test_dispatch.py")', 'Path('+repr(str(launcher.with_name('test_dispatch.py')))+')')
+source=source.replace('PROJECT_ROOT = Path(__file__).resolve().parents[2]', 'PROJECT_ROOT = Path('+repr(str(launcher.resolve().parents[2]))+')')
 old='DISPATCH_PROFILER_ENTRIES = ("dispatch_server_dedup_kernel", "dispatch_jit")'
 assert old in source
 source=source.replace(old,'DISPATCH_PROFILER_ENTRIES = ("tilexr_ep_ubx_kernel",)')
