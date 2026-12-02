@@ -1,4 +1,4 @@
-"""Stage a pinned EP16 revision and benchmark its full profile on .188."""
+"""Stage a pinned EP16 revision and benchmark the requested profile mode on .188."""
 import argparse
 import hashlib
 import json
@@ -60,6 +60,7 @@ root = Path(sys.argv[1])
 destination = root / sys.argv[2]
 bs = int(sys.argv[3])
 revision = sys.argv[4]
+profile_mode = sys.argv[5]
 assert (root / 'build-revision').read_text().strip() == revision
 assert not destination.exists(), "prior execution directory exists"
 ROOT, OUTPUT = root, destination
@@ -90,14 +91,16 @@ release = root / 'source/dispatch/dispatch-release'
 command = [sys.executable, str(release/'tests/hardware/run_dispatch_ep16.py'),
            '--build', str(root/'dispatch-build'), '--case-dir', str(root/'fixtures/ep16'),
            '--output', str(destination), '--port', str(port), '--bs', str(bs),
-           '--profile-mode', 'full', '--warmup', '10', '--measured', '50']
+           '--profile-mode', profile_mode, '--warmup', '10', '--measured', '50']
 with (root / f'{destination.name}-controller.log').open('w') as log:
     result = subprocess.run(command, stdout=log, stderr=subprocess.STDOUT, timeout=380)
 if result.returncode:
     raise RuntimeError(f'BS{bs} worker controller exited {result.returncode}')
 summary = json.loads((destination / 'summary.json').read_text())
 assert summary['passed'] and summary['ep_size'] == 16 and summary['bs'] == bs
-assert summary['profile_mode'] == 'full' and summary['stage_details_enabled'] and summary['event_count'] > 0
+full = profile_mode == 'full'
+assert summary['profile_mode'] == profile_mode and summary['stage_details_enabled'] == full
+assert (summary['event_count'] > 0) if full else (summary['event_count'] == 0)
 assert summary['warmup'] == 10 and summary['measured'] == 50
 summary.update(revision=revision, cleanup=counts, remote_results=str(destination))
 print(json.dumps(summary, separators=(',', ':')))
@@ -127,6 +130,8 @@ def prepare(root, revision):
 def main(args):
     revision = args["revision"]
     assert len(revision) == 40 and int(revision, 16) >= 0
+    profile_mode = args.get("profile_mode", "full")
+    assert profile_mode in ("full", "core-total")
     root = PurePosixPath(f"/root/ubx-ep16-full-{revision[:7]}")
     output = Path(args["destination"])
     assert output.is_absolute()
@@ -142,15 +147,17 @@ def main(args):
         saved = output / f"bs{bs}.json"
         if saved.is_file():
             summary = json.loads(saved.read_text(encoding="utf-8"))
-            assert summary["revision"] == revision and summary["profile_mode"] == "full"
+            assert summary["revision"] == revision and summary["profile_mode"] == profile_mode
         else:
-            name = f"bs{bs}-full" if not retry else f"bs{bs}-full-retry{retry}"
-            python = shlex.join(["python3", "-", str(root), name, str(bs), revision])
+            name = f"bs{bs}-{profile_mode}"
+            if retry:
+                name += f"-retry{retry}"
+            python = shlex.join(["python3", "-", str(root), name, str(bs), revision, profile_mode])
             library = shlex.quote(f"{RUNTIME}/lib:{RUNTIME}/lib64:{root}/dispatch-build")
             shell = f"source {shlex.quote(TOOLKIT)} >/dev/null && export LD_LIBRARY_PATH={library}:\"${{LD_LIBRARY_PATH:-}}\" && exec {python}"
             command = shlex.join(["bash", "-lc", shell])
             result = benchmark.ssh(HOST, command, payload=(helpers + RUN).encode(),
-                                   timeout=680, stage=f"EP16 BS{bs} full")
+                                   timeout=680, stage=f"EP16 BS{bs} {profile_mode}")
             summary = json.loads(result)
             temporary = saved.with_suffix(".tmp")
             temporary.write_text(json.dumps(summary, indent=2), encoding="utf-8")
@@ -158,7 +165,7 @@ def main(args):
         cases[bs] = [round(summary[key], 3) for key in
                      ("core_mean_us", "rank_mean_us", "round_rank_max_mean_us", "round_rank_max_p95_us")]
         cases[bs] += [summary["event_count"], summary["cleanup"]]
-    print(json.dumps(dict(revision=revision, host=HOST, ep_size=16, profile_mode="full", clock_aligned=False,
+    print(json.dumps(dict(revision=revision, host=HOST, ep_size=16, profile_mode=profile_mode, clock_aligned=False,
                           warmup=10, measured=50,
                           columns=["core_mean_us", "rank_mean_us", "round_rank_max_mean_us",
                                    "round_rank_max_p95_us", "event_count", "cleanup"],
