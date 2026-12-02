@@ -1,0 +1,61 @@
+"""Stage the requested EP32 relay commit on green and run its single-host benchmark."""
+import argparse
+import json
+from pathlib import Path
+import re
+import subprocess
+import tempfile
+
+parser = argparse.ArgumentParser()
+parser.add_argument('--args-file', type=Path, required=True)
+args = json.loads(parser.parse_args().args_file.read_text(encoding='utf-8'))
+revision = args['revision']
+if not re.fullmatch('[0-9a-f]{40}', revision):
+    raise ValueError('expected a pinned TileXR commit')
+host = '90.90.93.188'
+endpoint = 'root@' + host
+options = ['-o', 'BatchMode=yes', '-o', 'ConnectTimeout=12', '-o', 'StrictHostKeyChecking=accept-new']
+ssh = ['ssh', *options, endpoint]
+work = Path(tempfile.mkdtemp(prefix='ep32-relay-', dir='.')).resolve()
+state = {'host': host, 'revision': revision, 'tls': 'GitHub fetch only http.sslVerify=false'}
+
+
+def command(stage, argv, timeout, input_data=None):
+    state['stage'] = stage
+    (work / 'state.json').write_text(json.dumps(state), encoding='utf-8')
+    result = subprocess.run(argv, input=input_data, capture_output=True, timeout=timeout)
+    (work / (stage + '.stdout.log')).write_bytes(result.stdout)
+    (work / (stage + '.stderr.log')).write_bytes(result.stderr)
+    result.check_returncode()
+    return result.stdout
+
+
+try:
+    command('ssh', ssh + ['test -r /usr/local/Ascend/ascend-toolkit/latest/set_env.sh'], 20)
+    repo = work / 'TileXR'
+    command('git-init', ['git', 'init', str(repo)], 15)
+    command('git-fetch', ['git', '-C', str(repo), '-c', 'http.sslVerify=false', 'fetch', '--depth=1',
+                          'https://github.com/LingquLab/TileXR.git', revision], 110)
+    actual = command('git-revision', ['git', '-C', str(repo), 'rev-parse', 'FETCH_HEAD^{commit}'], 15)
+    if actual.decode().strip() != revision:
+        raise ValueError('fetched TileXR commit mismatch')
+    archive = work / 'source.tar.gz'
+    command('git-archive', ['git', '-C', str(repo), 'archive', '--format=tar.gz', '-o', str(archive), revision,
+                            'experiments/intra_server_forward',
+                            'dispatch/dispatch-release/cmake/AscendToolchain.cmake',
+                            'dispatch/dispatch-release/testcase/generate_cases.py',
+                            'dispatch/dispatch-release/tests/hardware/control.h',
+                            'dispatch/dispatch-release/tests/hardware/control_plane.py'], 30)
+    root = command('mkdir', ssh + ['mktemp -d /root/ubx-ep32-relay-' + revision[:12] + '.XXXXXXXX'], 20).decode().strip()
+    if not re.fullmatch(r'/root/ubx-ep32-relay-[0-9a-f]{12}\.[a-zA-Z0-9]{8}', root):
+        raise ValueError('unexpected server directory')
+    state['root'] = root
+    command('upload', ['scp', *options, str(archive), f'{endpoint}:{root}/'], 60)
+    script = Path(__file__).with_name('remote.sh').read_text(encoding='utf-8').encode('utf-8')
+    result = command('remote', ssh + ['bash -s -- ' + root], 650, script)
+    summary = json.loads(result)
+    print(json.dumps({**state, **summary}, separators=(',', ':')))
+except (OSError, ValueError, subprocess.SubprocessError) as exc:
+    print(json.dumps({**state, 'green_evidence': str(work),
+                      'error_type': type(exc).__name__, 'exit': getattr(exc, 'returncode', None)}))
+    raise SystemExit(1)
