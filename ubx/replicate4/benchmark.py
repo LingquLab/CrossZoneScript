@@ -71,17 +71,20 @@ def controller(index, action, payload, port, allow_alarm=False):
     return json.loads(result)
 
 
-def collect(index, collection, verify_trace_identity=True):
+def collect(index, collection, verify_trace_identity=True, *, clock_aligned=True):
+    names = ["core-total-records.json", "dispatch.last.trace.json"]
+    if clock_aligned:
+        names.append("clock-models.json")
     members = {
         f"rank{rank}/{name}"
         for rank in range(index * 16, (index + 1) * 16)
-        for name in ("core-total-records.json", "clock-models.json", "dispatch.last.trace.json")
+        for name in names
     }
     archive = ssh(HOSTS[index], shlex.join(["tar", "-cz", "-C", str(OUTPUT),
                                            "host-result.json", *sorted(members)]), timeout=180)
     with tarfile.open(fileobj=io.BytesIO(archive), mode="r:gz") as bundle:
         entries = bundle.getmembers()
-        assert len(entries) == 49 and {entry.name for entry in entries} == members | {"host-result.json"}
+        assert len(entries) == len(members) + 1 and {entry.name for entry in entries} == members | {"host-result.json"}
         for entry in entries:
             assert entry.isfile()
             relative = f"host{index}-result.json" if entry.name == "host-result.json" else entry.name

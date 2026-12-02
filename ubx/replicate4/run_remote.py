@@ -26,6 +26,7 @@ ALLOW_ALARM = False
 BS = 32
 VERIFY_TRACE_IDENTITY = True
 PROFILE_MODE = "full"
+CLOCK_ALIGNED = True
 
 
 def load_json(path):
@@ -127,8 +128,9 @@ def run(index):
         )
         match = re.search(r"libtile-comm\.so\s*=>\s*(\S+)", linked)
         assert match and RUNTIME_INSTALL.resolve() in Path(match.group(1)).resolve().parents, linked
-    clock_results_path = HARDWARE / "clock_results.py"
-    sys.modules["clock_results"] = load_clock_results(clock_results_path.read_text())
+    if CLOCK_ALIGNED:
+        clock_results_path = HARDWARE / "clock_results.py"
+        sys.modules["clock_results"] = load_clock_results(clock_results_path.read_text())
     sys.path.insert(0, str(HARDWARE))
     import run_dispatch_node
 
@@ -143,21 +145,25 @@ def run(index):
                 "--devices", *(str(i) for i in range(16)), "--coordinator", "90.90.93.188",
                 "--port", str(PORT), "--build", str(BUILD), "--output", str(OUTPUT), "--bs", str(BS),
                 "--nics", *NICS, "--tick-hz", "1000000000", "--revision", REVISION,
-                "--measured", "50", "--no-stats", "--clock-install", str(ROOT / "clock-install"),
+                "--measured", "50", "--no-stats",
                 "--profile-mode", PROFILE_MODE,
             ]
+            if CLOCK_ALIGNED:
+                sys.argv.extend(["--clock-install", str(ROOT / "clock-install")])
             try:
                 run_dispatch_node.main()
             except Exception:
                 traceback.print_exc()
                 raise
     receipt = load_json(OUTPUT / "host-result.json")
-    assert receipt["passed"] and receipt["clock_aligned"] and receipt["revision"] == REVISION
+    assert receipt["passed"] and receipt["clock_aligned"] == CLOCK_ALIGNED and receipt["revision"] == REVISION
     assert receipt["warmup"] == 10 and receipt["measured"] == 50
     assert receipt["profile_mode"] == PROFILE_MODE
     assert receipt["stage_details_enabled"] == (PROFILE_MODE == "full")
     assert not receipt["statistics_enabled"] and receipt.get("route_distribution", "same_lane") == ROUTE_MODE
-    assert len(receipt["ranks"]) == 16 and len(load_json(OUTPUT / "archive-members.json")) == 49
+    assert len(receipt["ranks"]) == 16
+    if CLOCK_ALIGNED:
+        assert len(load_json(OUTPUT / "archive-members.json")) == 49
     route_qps = {"same_lane": 1, "replicate4": 4, "replicate16": 16}[ROUTE_MODE]
     for rank in receipt["ranks"]:
         node = rank["rank"]
@@ -192,6 +198,8 @@ if __name__ == "__main__":
     BS = int(match.group(1))
     VERIFY_TRACE_IDENTITY = len(sys.argv) <= 11 or sys.argv[11] != "skip-trace-identity"
     PROFILE_MODE = sys.argv[12] if len(sys.argv) > 12 else "full"
+    CLOCK_ALIGNED = len(sys.argv) <= 13 or sys.argv[13] != "unaligned"
+    assert CLOCK_ALIGNED or PROFILE_MODE == "core-total"
     assert PROFILE_MODE in ("full", "core-total")
     if len(sys.argv) > 5:
         RUNTIME_INSTALL = Path(sys.argv[5])

@@ -35,6 +35,7 @@ def result_label(bs, revision, hosts):
 
 
 GID_INDEXES = {}
+CLOCK_ALIGNED = True
 PAYLOAD_LANDING = None
 DIRECT_EXPERT_WRITES = None
 VERIFY_TRACE_IDENTITY = True
@@ -124,6 +125,7 @@ def controller(index, action):
         str(benchmark.RUNTIME_INSTALL), build.RUNTIME, str(ROOT), REVISION, ROUTE_MODE, "require-ok",
         "verify-trace-identity" if VERIFY_TRACE_IDENTITY else "skip-trace-identity",
         PROFILE_MODE,
+        "aligned" if CLOCK_ALIGNED else "unaligned",
     ])
     if action == "run":
         lib = ":".join(str(path) for path in (
@@ -257,20 +259,47 @@ def collect(pool, destination, output_layout=None, bs=32):
 
 
 def collect_core_total(pool, collection, bs, profile_mode="core-total"):
-    verifier = benchmark.read_verifier()
-    list(pool.map(lambda index: benchmark.collect(index, collection, VERIFY_TRACE_IDENTITY), range(2)))
-    verified = verifier.analyze(collection, REVISION, bs, list(HOSTS))
-    assert verified["passed"] and verified["clock_aligned"]
-    assert verified["profile_mode"] == profile_mode
-    assert verified["stage_details_enabled"] == (profile_mode == "full")
+    list(pool.map(lambda index: benchmark.collect(index, collection, VERIFY_TRACE_IDENTITY,
+                                                   clock_aligned=CLOCK_ALIGNED), range(2)))
+    if CLOCK_ALIGNED:
+        verified = benchmark.read_verifier().analyze(collection, REVISION, bs, list(HOSTS))
+        assert verified["passed"] and verified["clock_aligned"]
+        assert verified["profile_mode"] == profile_mode
+        assert verified["stage_details_enabled"] == (profile_mode == "full")
+    else:
+        for host_index in range(2):
+            receipt = json.loads((collection / f"host{host_index}-result.json").read_text())
+            assert (receipt["revision"], receipt["host_index"], receipt["warmup"], receipt["measured"]) == (
+                REVISION, host_index, 10, 50)
+            assert receipt["passed"] and not receipt["clock_aligned"]
+            assert receipt["profile_mode"] == profile_mode and not receipt["stage_details_enabled"]
+            assert [rank["rank"] for rank in receipt["ranks"]] == list(range(16 * host_index, 16 * (host_index + 1)))
+            assert all(rank["verified"] and rank["verified_rounds"] == 60 for rank in receipt["ranks"])
+        verified = dict(passed=True, revision=REVISION, bs=bs, warmup=10, measured=50,
+                        verified_ranks=32, clock_aligned=False, shared_targets_verified=False,
+                        profile_mode=profile_mode, stage_details_enabled=False)
     rank_spans = [[] for _ in range(50)]
+    core_durations, route_hashes = [], set()
     for rank in range(32):
         directory = collection / f"rank{rank}"
         rows = json.loads((directory / "core-total-records.json").read_text(encoding="utf-8"))
+        if not CLOCK_ALIGNED:
+            assert len(rows) == 60
+            for index, row in enumerate(rows):
+                assert (row["revision"], row["rank"], row["bs"], row["round"]) == (REVISION, rank, bs, index)
+                assert row["warmup"] == (index < 10) and row["tick_hz"] == 1000000000
+                assert [core["core"] for core in row["cores"]] == list(range(56))
+                assert all(0 < core["start"] < core["end"] for core in row["cores"])
+                route_hashes.add(row["route_sha256"])
         for timings, row in zip(rank_spans, rows[10:]):
             cores = row["cores"]
             timings.append((max(c["end"] for c in cores) - min(c["start"] for c in cores)) / 1000)
+            if not CLOCK_ALIGNED:
+                core_durations.extend((core["end"] - core["start"]) / 1000 for core in cores)
     assert all(len(row) == 32 for row in rank_spans)
+    if not CLOCK_ALIGNED:
+        route_hash, = route_hashes
+        verified.update(group_stats={"all": benchmark.timings(core_durations)}, route_sha256=route_hash)
     return dict(verified, coordinator_port=PORT, trace_count=32, rdma_gid_indexes=GID_INDEXES,
                 rank_span=benchmark.timings([span for row in rank_spans for span in row]),
                 round_rank_max=benchmark.timings([max(row) for row in rank_spans]))
@@ -278,7 +307,8 @@ def collect_core_total(pool, collection, bs, profile_mode="core-total"):
 
 def main(args):
     global HOSTS, LABEL, PORT, GID_INDEXES, REVISION, ROOT, VERIFY_TRACE_IDENTITY, ROUTE_MODE, ROUTE_BLOCKS_PER_ROUND
-    global PAYLOAD_LANDING, DIRECT_EXPERT_WRITES, PROFILE_MODE
+    global PAYLOAD_LANDING, DIRECT_EXPERT_WRITES, PROFILE_MODE, CLOCK_ALIGNED
+    CLOCK_ALIGNED = args.get("clock_aligned", True)
     PAYLOAD_LANDING = args.get("payload_landing")
     DIRECT_EXPERT_WRITES = args.get("direct_expert_writes")
     assert DIRECT_EXPERT_WRITES is None or type(DIRECT_EXPERT_WRITES) is bool
@@ -287,6 +317,7 @@ def main(args):
     VERIFY_TRACE_IDENTITY = args.get("verify_trace_identity", True)
     PROFILE_MODE = args.get("profile_mode", "full")
     assert PROFILE_MODE in ("full", "core-total")
+    assert CLOCK_ALIGNED or PROFILE_MODE == "core-total"
     ROUTE_MODE = args.get("route_mode", "replicate4")
     ROUTE_BLOCKS_PER_ROUND = int(args.get("route_blocks_per_round", 2))
     assert ROUTE_MODE in ("replicate4", "replicate16") and ROUTE_BLOCKS_PER_ROUND in (1, 2)

@@ -12,6 +12,7 @@ def main(args, *, emit=True):
     destination = Path(args["destination"])
     assert destination.is_absolute()
     revision = args["revision"]
+    clock_aligned = args.get("clock_aligned", True)
     hosts = tuple(args.get("hosts", retest_two_groups.DEFAULT_HOSTS))
     retest_two_groups.TOOLKIT = args.get("toolkit", "/usr/local/Ascend/cann-9.3.0/set_env.sh")
     cases = {}
@@ -21,6 +22,7 @@ def main(args, *, emit=True):
         default_modes = ["core-total", "full"]
         requested_modes = args.get("modes_by_batch", {}).get(str(bs), default_modes)
         assert requested_modes and set(requested_modes) <= set(default_modes)
+        assert clock_aligned or requested_modes == ["core-total"]
         suffix = args.get("suffix_by_batch", {}).get(str(bs), args["run_suffix"])
         for mode in requested_modes:
             folder = destination / mode
@@ -44,11 +46,13 @@ def main(args, *, emit=True):
                     assert totals["route_sha256"] == report["route_sha256"]
                 assert report["revision"] == totals["revision"] == revision
                 assert report["bs"] == totals["bs"] == bs
-                assert totals["passed"] and totals["clock_aligned"] and totals["shared_targets_verified"]
+                assert totals["passed"] and totals["clock_aligned"] == clock_aligned
+                assert totals["shared_targets_verified"] == clock_aligned
                 assert totals["verified_ranks"] == 32 and totals["warmup"] == 10 and totals["measured"] == 50
                 assert totals["profile_mode"] == mode and totals["stage_details_enabled"] == (mode == "full")
                 metrics = dict(
                     revision=revision, bs=bs, mode=mode, route_sha256=totals["route_sha256"],
+                    clock_aligned=clock_aligned,
                     core_mean=round(totals["group_stats"]["all"]["mean_us"], 3),
                     rank_mean=round(totals["rank_span"]["mean_us"], 3),
                     rank_p95=round(totals["rank_span"]["p95_us"], 3),
@@ -61,10 +65,11 @@ def main(args, *, emit=True):
                 temporary_metrics.write_text(json.dumps(metrics, indent=2), encoding="utf-8")
                 temporary_metrics.replace(metrics_path)
             assert (metrics["revision"], metrics["bs"], metrics["mode"]) == (revision, bs, mode)
+            assert metrics.get("clock_aligned", True) == clock_aligned
             modes[mode] = metrics
         assert len({metrics["route_sha256"] for metrics in modes.values()}) == 1
         cases[bs] = {mode: [metrics[key] for key in columns] for mode, metrics in modes.items()}
-    result = dict(revision=revision, hosts=hosts, clock_aligned=True, ranks=32, warmup=10, measured=50,
+    result = dict(revision=revision, hosts=hosts, clock_aligned=clock_aligned, ranks=32, warmup=10, measured=50,
                   columns=columns, cases=cases, green_results=str(destination))
     if emit:
         print(json.dumps(result, separators=(",", ":")))
