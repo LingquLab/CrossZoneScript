@@ -1,0 +1,10 @@
+{
+  "repository": "https://github.com/LingquLab/TileXR",
+  "local_revision": "a8fc9ddf30fa7f7bbf5cf93f91a68774a9889298",
+  "source": "src/ep/kernels/tilexr_ep_ubx_kernel.cpp",
+  "original_source_sha256": "778fc7ab225feeda4e0a9be0d8e954f2fbe3dd5d248f7defe1a2e9f9f74ada31",
+  "entry": "tilexr_ep_ubx_kernel",
+  "parameter_bytes": 328,
+  "change": "Replace body with return; explicitly select vector-only launch",
+  "device_test_correctness": "not_applicable"
+}
