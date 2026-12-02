@@ -1,0 +1,29 @@
+"""Private EP16 empty-dispatch timing; no correctness claim and no RDMA link."""
+import pathlib,sys
+HERE=pathlib.Path(__file__).resolve().parent
+EMPTY_PATCH=r'''
+p=pkg/'include/deep_ep/impls/ep/dispatch.hpp'
+t=p.read_text();start=t.index('__aicore__ inline void dispatch_body(');body=t.index('{',start)
+t=t[:body+1]+'\n    return; // EMPTY_DISPATCH_TIMING_ONLY\n'+t[body+1:];p.write_text(t)
+(r/'empty-dispatch-contract.json').write_text(json.dumps({'measurement':'empty_dispatch_body','correctness':'intentionally_skipped','world_size':16,'clock_align':True,'launch_wrapper_retained':True}))
+'''
+def main():
+ sys.path.insert(0,str(HERE))
+ s=(HERE/'run_newpair_context.py').read_text()
+ s=s.replace("HOSTS=['90.90.93.188','90.90.93.79']","HOSTS=['90.90.93.79']")
+ s=s.replace("assert set(builds)==set(HOSTS)","builds={h:builds[h] for h in HOSTS};assert set(builds)==set(HOSTS)")
+ s=s.replace("for variant in ['v0','v1','v2','v3']:","for variant in ['v0']:")
+ s=s.replace("guard=patch_guard((HERE/'guard_finish_on_foreign.py').read_text())","guard=patch_guard((HERE/'guard_finish_on_foreign.py').read_text())\n template.PREP=template.PREP.replace(\"'--num-nodes','2'\",\"'--num-nodes','1'\").replace(\"'--dispatch-only'\",\"'--skip-check','--dispatch-only'\")")
+ # Apply local test change after private package creation; omit any product-tree edit.
+ needle="   def prepare(h):"
+ assert needle in s
+ s=s.replace(needle,"   prep_empty=prep+EMPTY_PATCH\n"+needle)
+ s=s.replace("+prep,240)","+prep_empty,240)")
+ s=s.replace("'90.90.93.188'","'90.90.93.79'")
+ s=s.replace('/root/deepep-validation-6473-newpair-v1/env.sh','/usr/local/Ascend/cann-9.2.T101/set_env.sh')
+ s=s.replace('len(guards)==2','len(guards)==1').replace("x.get('correctness')=='passed'","x.get('correctness')=='skipped'").replace("==32 for x in reports","==16 for x in reports")
+ s=s.replace("'newpair-context-'","'empty-dispatch-ep16-native-'").replace("'/context-'","'/empty-dispatch-ep16-native-'")
+ s=s.replace("'variant':variant,'status':", "'measurement':'empty_dispatch_body','correctness':'intentionally_skipped','world_size':16,'variant':variant,'status':")
+ ns={'__name__':'empty_dispatch_measurement','__file__':str(HERE/'run_newpair_context.py'),'EMPTY_PATCH':EMPTY_PATCH}
+ exec(compile(s,'empty-dispatch-ep16.py','exec'),ns);ns['main']()
+if __name__=='__main__':main()
