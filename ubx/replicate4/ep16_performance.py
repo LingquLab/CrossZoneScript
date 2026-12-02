@@ -9,7 +9,8 @@ import tempfile
 import benchmark
 import build
 
-HOST = "90.90.93.188"
+DEFAULT_HOST = "90.90.93.188"
+TEST_HOSTS = {DEFAULT_HOST, "90.90.93.79"}
 TOOLKIT = "/usr/local/Ascend/cann-9.2.T101/set_env.sh"
 RUNTIME = "/root/ubx-replicate4-rdma-two-groups-bs32-bc995a1-ab-188-79/runtime-install"
 BUILD = r'''
@@ -107,9 +108,9 @@ print(json.dumps(summary, separators=(',', ':')))
 '''
 
 
-def prepare(root, revision):
+def prepare(host, root, revision):
     remote = f"if test -f {root}/build-revision; then cat {root}/build-revision; fi"
-    installed = benchmark.ssh(HOST, remote).decode().strip()
+    installed = benchmark.ssh(host, remote).decode().strip()
     if installed:
         assert installed == revision
         return
@@ -119,15 +120,17 @@ def prepare(root, revision):
         build.pin(repository, build.TILEXR, [revision])
         archive = build.archive(work, repository, "source", revision, "dispatch/dispatch-release")
         digest = hashlib.sha256(archive.read_bytes()).hexdigest()
-        benchmark.ssh(HOST, f"mkdir -p {root}")
-        build.remote(HOST, build.SSH.with_name("scp.exe"), str(archive),
-                     f"root@{HOST}:{root}/source.tar.gz", timeout=300)
+        benchmark.ssh(host, f"mkdir -p {root}")
+        build.remote(host, build.SSH.with_name("scp.exe"), str(archive),
+                     f"root@{host}:{root}/source.tar.gz", timeout=300)
         command = shlex.join(["bash", "-s", "--", str(root), RUNTIME, TOOLKIT, revision, digest])
-        receipt = json.loads(benchmark.ssh(HOST, command, payload=BUILD.encode(), timeout=1200, stage="EP16 build"))
+        receipt = json.loads(benchmark.ssh(host, command, payload=BUILD.encode(), timeout=1200, stage="EP16 build"))
         assert receipt["built"]
 
 
 def run(args):
+    host = args.get("host", DEFAULT_HOST)
+    assert host in TEST_HOSTS
     revision = args["revision"]
     assert len(revision) == 40 and int(revision, 16) >= 0
     profile_mode = args.get("profile_mode", "full")
@@ -136,7 +139,7 @@ def run(args):
     output = Path(args["destination"])
     assert output.is_absolute()
     output.mkdir(parents=True, exist_ok=True)
-    prepare(root, revision)
+    prepare(host, root, revision)
     path = Path(__file__).with_name("run_remote.py")
     helpers = path.read_text(encoding="utf-8").split("def preflight(", 1)[0]
     selected = args.get("batch_sizes", [32, 64, 128])
@@ -147,7 +150,8 @@ def run(args):
         saved = output / f"bs{bs}.json"
         if saved.is_file():
             summary = json.loads(saved.read_text(encoding="utf-8"))
-            assert summary["revision"] == revision and summary["profile_mode"] == profile_mode
+            assert (summary["revision"], summary["profile_mode"], summary.get("host", DEFAULT_HOST)) == (
+                revision, profile_mode, host)
         else:
             name = f"bs{bs}-{profile_mode}"
             if retry:
@@ -156,16 +160,16 @@ def run(args):
             library = shlex.quote(f"{RUNTIME}/lib:{RUNTIME}/lib64:{root}/dispatch-build")
             shell = f"source {shlex.quote(TOOLKIT)} >/dev/null && export LD_LIBRARY_PATH={library}:\"${{LD_LIBRARY_PATH:-}}\" && exec {python}"
             command = shlex.join(["bash", "-lc", shell])
-            result = benchmark.ssh(HOST, command, payload=(helpers + RUN).encode(),
+            result = benchmark.ssh(host, command, payload=(helpers + RUN).encode(),
                                    timeout=680, stage=f"EP16 BS{bs} {profile_mode}")
-            summary = json.loads(result)
+            summary = dict(json.loads(result), host=host)
             temporary = saved.with_suffix(".tmp")
             temporary.write_text(json.dumps(summary, indent=2), encoding="utf-8")
             temporary.replace(saved)
         cases[bs] = [round(summary[key], 3) for key in
                      ("core_mean_us", "rank_mean_us", "round_rank_max_mean_us", "round_rank_max_p95_us")]
         cases[bs] += [summary["event_count"], summary["cleanup"]]
-    return dict(revision=revision, host=HOST, ep_size=16, profile_mode=profile_mode, clock_aligned=False,
+    return dict(revision=revision, host=host, ep_size=16, profile_mode=profile_mode, clock_aligned=False,
                           warmup=10, measured=50,
                           columns=["core_mean_us", "rank_mean_us", "round_rank_max_mean_us",
                                    "round_rank_max_p95_us", "event_count", "cleanup"],
@@ -186,7 +190,7 @@ def main(args):
             hashes = {json.loads((output / mode / f"bs{bs}.json").read_text(encoding="utf-8"))["route_sha256"]
                       for mode in modes}
             assert len(hashes) == 1, f"BS{bs} route fixture mismatch between profile modes"
-        result = dict(revision=args["revision"], host=HOST, profile_modes=cases)
+        result = dict(revision=args["revision"], host=args.get("host", DEFAULT_HOST), profile_modes=cases)
     print(json.dumps(result, separators=(",", ":")))
 
 if __name__ == "__main__":
