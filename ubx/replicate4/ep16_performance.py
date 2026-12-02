@@ -127,7 +127,7 @@ def prepare(root, revision):
         assert receipt["built"]
 
 
-def main(args):
+def run(args):
     revision = args["revision"]
     assert len(revision) == 40 and int(revision, 16) >= 0
     profile_mode = args.get("profile_mode", "full")
@@ -140,7 +140,7 @@ def main(args):
     path = Path(__file__).with_name("run_remote.py")
     helpers = path.read_text(encoding="utf-8").split("def preflight(", 1)[0]
     selected = args.get("batch_sizes", [32, 64, 128])
-    assert selected and set(selected) <= {32, 64, 128}
+    assert selected and set(selected) <= {32, 64, 128, 256}
     retry = int(args.get("retry", 0))
     cases = {}
     for bs in selected:
@@ -165,13 +165,29 @@ def main(args):
         cases[bs] = [round(summary[key], 3) for key in
                      ("core_mean_us", "rank_mean_us", "round_rank_max_mean_us", "round_rank_max_p95_us")]
         cases[bs] += [summary["event_count"], summary["cleanup"]]
-    print(json.dumps(dict(revision=revision, host=HOST, ep_size=16, profile_mode=profile_mode, clock_aligned=False,
+    return dict(revision=revision, host=HOST, ep_size=16, profile_mode=profile_mode, clock_aligned=False,
                           warmup=10, measured=50,
                           columns=["core_mean_us", "rank_mean_us", "round_rank_max_mean_us",
                                    "round_rank_max_p95_us", "event_count", "cleanup"],
-                          cases=cases, green_results=str(output)),
-                     separators=(",", ":")))
+                          cases=cases, green_results=str(output))
 
+
+
+def main(args):
+    modes = args.get("profile_modes")
+    if modes is None:
+        result = run(args)
+    else:
+        assert sorted(modes) == ["core-total", "full"]
+        output = Path(args["destination"])
+        cases = {mode: run(dict(args, profile_mode=mode, destination=str(output / mode)))
+                 for mode in modes}
+        for bs in args["batch_sizes"]:
+            hashes = {json.loads((output / mode / f"bs{bs}.json").read_text(encoding="utf-8"))["route_sha256"]
+                      for mode in modes}
+            assert len(hashes) == 1, f"BS{bs} route fixture mismatch between profile modes"
+        result = dict(revision=args["revision"], host=HOST, profile_modes=cases)
+    print(json.dumps(result, separators=(",", ":")))
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
