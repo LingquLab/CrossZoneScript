@@ -24,9 +24,15 @@ for nic in range(8):
     port = Path(f'/sys/class/infiniband/hrn5_{nic}/ports/1')
     usable = set()
     for attr in (port/'gid_attrs/types').glob('*'):
-        if not attr.name.isdecimal() or attr.read_text().strip() != 'RoCE v2':
+        if not attr.name.isdecimal():
             continue
-        address = ipaddress.IPv6Address((port/'gids'/attr.name).read_text().strip())
+        try:
+            if attr.read_text().strip() != 'RoCE v2':
+                continue
+            address = ipaddress.IPv6Address((port/'gids'/attr.name).read_text().strip())
+        except (OSError, ValueError):
+            # Drivers can enumerate empty GID slots that return EINVAL on read.
+            continue
         if not address.is_unspecified and not address.is_link_local:
             usable.add((4 if address.ipv4_mapped else 6, int(attr.name)))
     common = usable if common is None else common & usable
