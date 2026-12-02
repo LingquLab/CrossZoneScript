@@ -7,6 +7,7 @@ t=p.read_text();start=t.index('__aicore__ inline void dispatch_body(');body=t.in
 t=t[:body+1]+'\n    return; // EMPTY_DISPATCH_TIMING_ONLY\n'+t[body+1:];p.write_text(t)
 p=pkg/'backends/mesh_clos/elastic.py'
 t=p.read_text();assert 'udma=not rdma,' in t;t=t.replace('udma=not rdma,','udma=False,').replace('use_1g_huge_pages=huge_pages,','use_1g_huge_pages=False,');p.write_text(t)
+assert '--clock-align' in (r/'launch.sh').read_text(), 'Clock alignment missing from actual launcher'
 (r/'empty-dispatch-contract.json').write_text(json.dumps({'measurement':'empty_dispatch_body','correctness':'intentionally_skipped','world_size':16,'clock_align':True,'launch_wrapper_retained':True}))
 '''
 def main():
@@ -33,6 +34,7 @@ def main():
  assert needle in s
  s=s.replace(needle,"builds={'90.90.93.81':"+repr(receipt)+"}")
  s=s.replace('90.90.93.79','90.90.93.81').replace('NEWPAIR_O5_CPU_BUILD_PASS','MATRIX_CPU_BUILD_PASS').replace('cann-9.2.T101','cann-9.3.0').replace('/root/ep8flow/bin/python','/usr/bin/python3')
+ s=s.replace("'--skip-check','--dispatch-only'", "'--skip-check','--clock-align','--clock-align-mode','stream','--dispatch-only'")
  ns={'__name__':'empty_dispatch_measurement','__file__':str(HERE/'run_newpair_context.py'),'EMPTY_PATCH':EMPTY_PATCH}
  exec(compile(s,'empty-dispatch-ep16.py','exec'),ns);ns['main']()
 if __name__=='__main__':main()
