@@ -15,6 +15,9 @@ if not re.fullmatch('[0-9a-f]{40}', revision):
 host = args.get('host', '90.90.93.188')
 if host not in ('90.90.93.188', '90.90.93.79'):
     raise ValueError('unexpected relay test host')
+batches = args.get('batches', [32])
+if not batches or any(type(bs) is not int or bs not in (32, 64, 128) for bs in batches) or len(set(batches)) != len(batches):
+    raise ValueError('batches must be distinct entries from 32, 64, 128')
 cleanup = args.get('cleanup', False)
 if type(cleanup) is not bool or (cleanup and host != '90.90.93.79'):
     raise ValueError('cleanup is only authorized for the .79 test')
@@ -22,7 +25,7 @@ endpoint = 'root@' + host
 options = ['-o', 'BatchMode=yes', '-o', 'ConnectTimeout=12', '-o', 'StrictHostKeyChecking=accept-new']
 ssh = ['ssh', *options, endpoint]
 work = Path(tempfile.mkdtemp(prefix='ep32-relay-', dir='.')).resolve()
-state = {'host': host, 'revision': revision, 'tls': 'GitHub fetch only http.sslVerify=false'}
+state = {'host': host, 'revision': revision, 'batches': batches, 'tls': 'GitHub fetch only http.sslVerify=false'}
 
 
 def command(stage, argv, timeout, input_data=None):
@@ -60,8 +63,9 @@ try:
         cleanup_script = Path(__file__).parent.parent / 'firsttwo79' / 'remote_cleanup.py'
         command('upload-cleanup', ['scp', *options, str(cleanup_script), f'{endpoint}:{root}/'], 45)
     script = Path(__file__).with_name('remote.sh').read_text(encoding='utf-8').encode('utf-8')
-    cleanup_option = ' cleanup' if cleanup else ''
-    result = command('remote', ssh + ['bash -s -- ' + root + cleanup_option], 830, script)
+    cleanup_option = 'cleanup' if cleanup else 'keep'
+    remote_args = ' '.join([root, cleanup_option, *map(str, batches)])
+    result = command('remote', ssh + ['bash -s -- ' + remote_args], 230 + 590 * len(batches), script)
     summary = json.loads(result)
     print(json.dumps({**state, **summary}, separators=(',', ':')))
 except (OSError, ValueError, subprocess.SubprocessError) as exc:
