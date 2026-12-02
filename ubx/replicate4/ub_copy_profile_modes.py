@@ -31,19 +31,26 @@ def device_status(device):
         result = subprocess.run(["npu-smi", "info", "-t", "proc-mem", "-i", str(device)],
                                 capture_output=True, text=True, timeout=10, errors="replace")
     except (OSError, subprocess.TimeoutExpired):
-        return "unknown"
-    if result.returncode or not re.search(rf"NPU ID\s*:\s*{device}\b", result.stdout, re.I):
-        return "unknown"
+        return "unknown", "command_timeout_or_missing"
+    if result.returncode:
+        return "unknown", "command_failed"
+    if not re.search(rf"NPU ID\s*:\s*{device}\b", result.stdout, re.I):
+        return "unknown", "device_id_unavailable"
     if re.search(r"Process id\s*:\s*\d+", result.stdout, re.I):
-        return "busy"
+        return "busy", None
     if "No process in device" in result.stdout:
-        return "idle"
-    return "unknown"
+        return "idle", None
+    return "unknown", "unrecognized_output"
 
 
-with ThreadPoolExecutor(8) as pool:
+with ThreadPoolExecutor(4) as pool:
     devices = list(pool.map(device_status, range(16)))
-occupancy = {state: devices.count(state) for state in ("idle", "busy", "unknown")}
+unresolved = [device for device, (state, _) in enumerate(devices) if state == "unknown"]
+with ThreadPoolExecutor(2) as pool:
+    for device, status in zip(unresolved, pool.map(device_status, unresolved)):
+        devices[device] = status
+occupancy = {state: sum(item[0] == state for item in devices) for state in ("idle", "busy", "unknown")}
+unknown = {index: reason for index, (_, reason) in enumerate(devices) if reason is not None}
 toolkits = {candidate: Path(candidate).is_file() for candidate in (
     '/usr/local/Ascend/cann-9.3.0/set_env.sh', '/usr/local/Ascend/cann-9.2.T101/set_env.sh',
 )}
@@ -64,14 +71,14 @@ for nic in range(8):
         if not address.is_unspecified and not address.is_link_local:
             usable.add((4 if address.ipv4_mapped else 6, int(attr.name)))
     common = usable if common is None else common & usable
-print(json.dumps({'toolkits':toolkits,'gids':sorted(common or ()),'occupancy':occupancy}))
+print(json.dumps({'toolkits':toolkits,'gids':sorted(common or ()),'occupancy':occupancy,'unknown_devices':unknown}))
 """
 
 
 def inventory(host):
     try:
         return json.loads(benchmark.ssh(
-            host, "python3 -", payload=PROBE.encode(), timeout=40, stage="benchmark prerequisites"))
+            host, "python3 -", payload=PROBE.encode(), timeout=145, stage="benchmark prerequisites"))
     except (RuntimeError, ValueError, TimeoutExpired):
         return dict(occupancy=dict(idle=0, busy=0, unknown=16), error="prerequisites_probe_failed")
 
@@ -114,8 +121,8 @@ print(json.dumps(dict(initial=len(initial), remaining=len(remaining), **report))
 def run(args, candidates, cleanup_host=None):
     with ThreadPoolExecutor(len(candidates)) as pool:
         inventories = dict(zip(candidates, pool.map(inventory, candidates)))
-    occupancy = {host: {**item["occupancy"], **({"error": item["error"]} if "error" in item else {})}
-                 for host, item in inventories.items()}
+    occupancy = {host: {**item["occupancy"], **{key: item[key] for key in ("error", "unknown_devices")
+                 if item.get(key)}} for host, item in inventories.items()}
     selection = select_pair(inventories, cleanup_host)
     environment = {"occupancy": occupancy}
     if selection is not None:
