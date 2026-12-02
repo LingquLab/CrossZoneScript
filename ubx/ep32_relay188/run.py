@@ -12,7 +12,12 @@ args = json.loads(parser.parse_args().args_file.read_text(encoding='utf-8'))
 revision = args['revision']
 if not re.fullmatch('[0-9a-f]{40}', revision):
     raise ValueError('expected a pinned TileXR commit')
-host = '90.90.93.188'
+host = args.get('host', '90.90.93.188')
+if host not in ('90.90.93.188', '90.90.93.79'):
+    raise ValueError('unexpected relay test host')
+cleanup = args.get('cleanup', False)
+if type(cleanup) is not bool or (cleanup and host != '90.90.93.79'):
+    raise ValueError('cleanup is only authorized for the .79 test')
 endpoint = 'root@' + host
 options = ['-o', 'BatchMode=yes', '-o', 'ConnectTimeout=12', '-o', 'StrictHostKeyChecking=accept-new']
 ssh = ['ssh', *options, endpoint]
@@ -51,8 +56,12 @@ try:
         raise ValueError('unexpected server directory')
     state['root'] = root
     command('upload', ['scp', *options, str(archive), f'{endpoint}:{root}/'], 60)
+    if cleanup:
+        cleanup_script = Path(__file__).parent.parent / 'firsttwo79' / 'remote_cleanup.py'
+        command('upload-cleanup', ['scp', *options, str(cleanup_script), f'{endpoint}:{root}/'], 45)
     script = Path(__file__).with_name('remote.sh').read_text(encoding='utf-8').encode('utf-8')
-    result = command('remote', ssh + ['bash -s -- ' + root], 650, script)
+    cleanup_option = ' cleanup' if cleanup else ''
+    result = command('remote', ssh + ['bash -s -- ' + root + cleanup_option], 830, script)
     summary = json.loads(result)
     print(json.dumps({**state, **summary}, separators=(',', ':')))
 except (OSError, ValueError, subprocess.SubprocessError) as exc:

@@ -13,7 +13,9 @@ import sys
 def query(device):
     p=subprocess.run(['npu-smi','info','-t','proc-mem','-i',str(device)],capture_output=True,text=True,timeout=12)
     assert p.returncode==0 and re.search(r'NPU ID\s*:\s*'+str(device)+r'(?:\s|$)',p.stdout),'indeterminate NPU query'
-    return {'device':device,'pids':[int(x) for x in re.findall(r'Process id:\s*([0-9]+)',p.stdout)]}
+    pids = [int(pid) for pid in re.findall(r'Process id\s*:\s*([0-9]+)', p.stdout)]
+    assert pids or 'No process in device.' in p.stdout, 'unrecognized NPU process state'
+    return {'device': device, 'pids': pids}
 
 
 def inventory():
@@ -33,8 +35,14 @@ def identity(pid):
 before=inventory()
 pids=sorted({pid for row in before for pid in row['pids']})
 assert os.getpid() not in pids and os.getppid() not in pids
-processes=[{'pid':pid,'starttime':identity(pid),'comm':Path('/proc/'+str(pid)+'/comm').read_text().strip()
-            if Path('/proc/'+str(pid)+'/comm').is_file() else 'exited'} for pid in pids]
+processes = []
+for pid in pids:
+    start = identity(pid)
+    try:
+        name = (Path('/proc') / str(pid) / 'comm').read_text().strip()
+    except FileNotFoundError:
+        name = 'exited'
+    processes.append({'pid': pid, 'starttime': start, 'comm': name})
 terminated=[]
 forced=[]
 for item in processes:

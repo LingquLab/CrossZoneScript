@@ -16,6 +16,9 @@ stage=build
 cmake --build "$root/build" --target ubx_ep32_relay_worker -j4 >"$root/build.log" 2>&1
 
 stage=occupancy
+if [ "${2:-}" = cleanup ]; then
+    python3 "$root/remote_cleanup.py" "$root" >"$root/cleanup.log" 2>&1
+fi
 python3 - >"$root/occupancy.json" <<'PY'
 from concurrent.futures import ThreadPoolExecutor
 import json
@@ -48,7 +51,7 @@ if any(value != 'idle' for value in devices.values()):
 PY
 
 stage=measure
-timeout -k 12s 395s python3 "$root/source/experiments/intra_server_forward/ep32_relay.py"     --build "$root/build" --output "$root/results" --port 29820 --tick-hz 1000000000     --warmup 10 --measured 50 --timeout 60 >"$root/run.log" 2>&1
+timeout -k 12s 570s python3 "$root/source/experiments/intra_server_forward/ep32_relay.py"     --build "$root/build" --output "$root/results" --port 29820 --tick-hz 1000000000     --warmup 10 --measured 50 --timeout 90 >"$root/run.log" 2>&1
 
 stage=summarize
 python3 - "$root" "$ASCEND_HOME_PATH" <<'PY'
@@ -73,7 +76,12 @@ for row in result['cases']:
     assert row['direct_writes'] + row['second_hop_writes'] == result['final_writes']
     cases.append({**{key: row[key] for key in case_keys},
                   **{key: [round(row[key][q], 3) for q in ('median', 'p95')] for key in fields}})
-print(json.dumps(dict(cann=cann.resolve().name, runtime='8313b9fb95d0', root=str(root),
+cleanup_file = root / 'cleanup-before-run.json'
+cleanup = json.loads(cleanup_file.read_text()) if cleanup_file.is_file() else None
+print(json.dumps(dict(cleanup=None if cleanup is None else dict(
+                          busy_devices=[row['device'] for row in cleanup['before'] if row['pids']],
+                          terminated=cleanup['sigterm'], killed=cleanup['sigkill'], all_idle=cleanup['all_idle']),
+                      cann=cann.resolve().name, runtime='8313b9fb95d0', root=str(root),
                       results=str(root / 'results'), stat_order=['median', 'p95'],
                       modes=cases, aiv=24, warmup=10, measured=50,
                       route_sha256=result['route_sha256'], artifacts=result['artifact_sha256']),
