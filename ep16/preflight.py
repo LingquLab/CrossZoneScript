@@ -3,6 +3,7 @@
 from concurrent.futures import ThreadPoolExecutor
 import base64
 import hashlib
+import hmac
 import json
 import logging
 import os
@@ -28,6 +29,15 @@ done
 for env in /usr/local/Ascend/cann*/set_env.sh /usr/local/Ascend/ascend-toolkit/set_env.sh; do
     if [ -f "$env" ]; then printf 'cann %s\n' "$env"; fi
 done
+if [ "$(id -u)" = 0 ]; then printf 'root yes\n'; else printf 'root no\n'; fi
+if command -v findmnt >/dev/null 2>&1; then
+    printf 'homefs %s\n' "$(findmnt -n -o FSTYPE -T "$HOME" 2>/dev/null)"
+    printf 'tmpfs %s\n' "$(findmnt -n -o FSTYPE -T /tmp 2>/dev/null)"
+fi
+if command -v mpirun >/dev/null 2>&1; then
+    version=$(timeout 5 mpirun --version 2>/dev/null | head -n1)
+    printf 'mpi %s\n' "$version"
+fi
 if [ -r "${TILEXR_UDMA_ROOTINFO_PATH:-/etc/hccl_rootinfo.json}" ]; then
     printf 'rootinfo yes\n'
 else
@@ -48,24 +58,33 @@ wait
 """
 
 
+class HostKeyMismatch(paramiko.SSHException):
+    pass
+
+
+class PinnedHostKey(paramiko.MissingHostKeyPolicy):
+    def missing_host_key(self, client, hostname, key):
+        digest = hashlib.sha256(key.asbytes()).digest()
+        fingerprint = base64.b64encode(digest).decode("ascii").rstrip("=")
+        if key.get_name() != "ssh-ed25519" or not hmac.compare_digest(fingerprint, HOSTS[hostname]):
+            raise HostKeyMismatch("ED25519 fingerprint does not match the deployment inventory")
+
+
+def ed25519_transport(sock, **options):
+    transport = paramiko.Transport(sock, **options)
+    transport.get_security_options().key_types = ("ssh-ed25519",)
+    return transport
+
+
 def probe(host, credential):
     report = {"host": host}
-    stage = "known_hosts"
+    stage = "connect"
     try:
         with paramiko.SSHClient() as client:
-            known_hosts = paramiko.HostKeys(str(Path.home() / ".ssh" / "known_hosts"))
-            keys = known_hosts.lookup(host)
-            key = keys and keys.get("ssh-ed25519")
-            fingerprint = base64.b64encode(hashlib.sha256(key.asbytes()).digest()).decode().rstrip("=") if key else None
-            if key is None:
-                return {**report, "status": "host_key_missing"}
-            if fingerprint != HOSTS[host]:
-                return {**report, "status": "host_key_mismatched"}
-            client.get_host_keys().add(host, key.get_name(), key)
-            client.set_missing_host_key_policy(paramiko.RejectPolicy())
-            stage = "connect"
+            client.set_missing_host_key_policy(PinnedHostKey())
             client.connect(host, username=credential["username"], password=credential["password"],
-                           allow_agent=False, look_for_keys=False, timeout=10, banner_timeout=10, auth_timeout=10)
+                           allow_agent=False, look_for_keys=False, timeout=10, banner_timeout=10, auth_timeout=10,
+                           transport_factory=ed25519_transport)
             stage = "remote_probe"
             command = "bash -c " + shlex.quote(PROBE)
             stdin, stdout, stderr = client.exec_command(command, timeout=20)
@@ -74,7 +93,7 @@ def probe(host, credential):
             errors = stderr.read(8192)
             if stdout.channel.recv_exit_status() or errors:
                 return {**report, "status": "probe_failed"}
-        devices, tools, cann, rootinfo = {}, {}, [], False
+        devices, tools, cann, platform = {}, {}, [], {}
         for line in lines:
             fields = line.split()
             if len(fields) == 3 and fields[0] == "device":
@@ -83,10 +102,10 @@ def probe(host, credential):
                 tools[fields[1]] = fields[2] == "yes"
             elif len(fields) == 2 and fields[0] == "cann":
                 cann.append(fields[1])
-            elif fields == ["rootinfo", "yes"]:
-                rootinfo = True
+            elif len(fields) >= 2 and fields[0] in {"root", "rootinfo", "homefs", "tmpfs", "mpi"}:
+                platform[fields[0]] = " ".join(fields[1:])
         return {**report, "status": "connected", "devices": dict(sorted(devices.items())),
-                "tools": tools, "cann": cann, "rootinfo": rootinfo}
+                "tools": tools, "cann": cann, "platform": platform}
     except (OSError, KeyError, ValueError, paramiko.SSHException) as error:
         return {**report, "status": type(error).__name__, "stage": stage,
                 "errno": getattr(error, "errno", None), "winerror": getattr(error, "winerror", None)}
