@@ -170,7 +170,7 @@ print(json.dumps(summary, separators=(',', ':')))
 '''
 
 
-def prepare(host, root, revision, clock_root=None):
+def prepare(host, root, revision, clock_root=None, extra_sources=()):
     remote = f"if test -f {root}/build-revision; then cat {root}/build-revision; fi"
     installed = benchmark.ssh(host, remote).decode().strip()
     if installed:
@@ -183,7 +183,7 @@ def prepare(host, root, revision, clock_root=None):
         work = Path(temporary).resolve()
         repository = work / "tilexr"
         build.pin(repository, build.TILEXR, [revision])
-        archive = build.archive(work, repository, "source", revision, "dispatch/dispatch-release")
+        archive = build.archive(work, repository, "source", revision, "dispatch/dispatch-release", *extra_sources)
         digest = hashlib.sha256(archive.read_bytes()).hexdigest()
         benchmark.ssh(host, f"mkdir -p {root}")
         build.remote(host, build.SSH.with_name("scp.exe"), str(archive),
