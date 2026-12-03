@@ -9,19 +9,21 @@ from docker_green import HOSTS, TARGET, Parser
 from docker_urma_prepare_build import URMA_CANDIDATE
 
 REMOTE = r'''
-import io,json,os,re,stat,subprocess,tarfile
+import io,json,os,re,stat,subprocess,sys,tarfile
 from pathlib import Path
 candidate="8b395cbbbc3ac57cb6d6cd8ab869338238e3efaa"
 root=Path("/home/c00996840/ai/ArcVexa")
+variant=sys.argv[1] if len(sys.argv)>1 else "smoke"
+assert variant in ("smoke","urma-device-probe")
 data=root/"run/docker"/candidate[:12]
-receipt=json.loads((root/".arcvexa/docker-validation"/candidate/"smoke.json").read_text())
-assert receipt["status"]=="failed" and receipt["failed_stage"]=="mc2_ep2_smoke"
+receipt=json.loads((root/".arcvexa/docker-validation"/candidate/(variant+".json")).read_text())
+assert receipt["status"]=="failed"
 def clean(line):
     line=re.sub(r"https?://[^\s'\"<>]+","<download-url>",line)
     return re.sub(r"[\x00-\x08\x0b-\x1f\x7f]","",line)[:400]
 ranks=[]
 pids=set()
-for path in list((data/"arcvexa").rglob("operator-rank-*.json"))[:4]:
+for path in (list((data/"arcvexa").rglob("operator-rank-*.json"))[:4] if variant=="smoke" else []):
     item=json.loads(path.read_text())
     error=item.get("error","")
     pids.update(re.findall(r"PID:(\d+)",error))
@@ -29,17 +31,27 @@ for path in list((data/"arcvexa").rglob("operator-rank-*.json"))[:4]:
     ranks.append(dict(rank=item["rank"],status=item["status"],cleanup=item["cleanup"],
         error_excerpt=[clean(line) for line in (lines[:1]+lines[-7:])]))
 node_errors=[]
-for path in list((data/"mc2-smoke").glob("*/*/node-0.log"))[:2]:
+logs=list((data/"mc2-smoke").glob("*/*/node-0.log"))[:2] if variant=="smoke" else [Path(receipt["logs"])]
+for path in logs:
+    assert path.resolve().is_relative_to(root.resolve())
     with path.open("rb") as stream:
         stream.seek(max(0,path.stat().st_size-131072))
         lines=stream.read().decode(errors="replace").splitlines()
-    selected=[line for line in lines if re.search(r"(?i)(Inner Error|\bEE\d+|permission|cgroup|errno|drv\w*.*fail|open.*fail|retCode|ret=)",line)]
+    if variant!="smoke": pids.update(re.findall(r"PID:(\d+)","\n".join(lines)))
+    selected=[line for line in lines if re.search(r"(?i)(Inner Error|\bEE\d+|permission|cgroup|errno|drv\w*.*fail|open.*fail|retCode|ret=|RuntimeError|ImportError|Error response)",line) and not line.startswith("ARCVEXA_RESULT")]
     node_errors.extend(clean(line) for line in selected[:8])
-name="arc-vexa-docker-"+candidate[:12]
+name="arc-vexa-docker-"+candidate[:12]+("-urma-device-probe" if variant!="smoke" else "")
 p=subprocess.run(["docker","container","inspect",name],stdout=subprocess.PIPE,stderr=subprocess.PIPE,timeout=30)
-assert p.returncode==0
+assert p.returncode in (0,1)
+receipt_fields=("status","failed_stage","error_type","exit_code","devices_passed","added_urma_devices","owned_container_stopped","pre_test_occupancy","post_test_occupancy")
+saved={key:receipt[key] for key in receipt_fields if key in receipt}
+if p.returncode:
+    print(json.dumps(dict(read_only=True,container_started=False,npu_tests_run=False,saved_receipt=saved,
+                         container_inspect_exit_code=p.returncode,specific_node_errors=node_errors[:8])))
+    raise SystemExit(0)
 container=json.loads(p.stdout)[0]
-assert container["State"]["Status"]=="exited" and container["Config"]["Image"]==receipt["image"]
+assert container["State"]["Status"]=="exited"
+assert container["Image"]==receipt["image_id"]
 config=container["HostConfig"]
 devices=[]
 for pattern in ("davinci*","devmm*","hisi*","svm*","ub*"):
@@ -48,7 +60,7 @@ for pattern in ("davinci*","devmm*","hisi*","svm*","ub*"):
         devices.append(dict(path=str(path),character_device=stat.S_ISCHR(info.st_mode),directory=path.is_dir(),
                             major=os.major(info.st_rdev),minor=os.minor(info.st_rdev)))
 archive=subprocess.run(["docker","cp",name+":/root/ascend/log/debug/plog","-"],stdout=subprocess.PIPE,stderr=subprocess.PIPE,timeout=45)
-plog=dict(copy_exit_code=archive.returncode,rank_pids=sorted(pids),matching_files=[],first_error_context=[])
+plog=dict(copy_exit_code=archive.returncode,rank_pids=sorted(pids),matching_files=[],first_error_context=[],last_errors=[])
 if archive.returncode==0:
     plog["archive_bytes"]=len(archive.stdout)
     if len(archive.stdout)<=16*1024*1024:
@@ -62,23 +74,27 @@ if archive.returncode==0:
                     if re.search(r"(?i)(\bERROR\b|\bERR\b|drv\w*.*fail|open.*fail)",line):
                         plog["first_error_context"].extend(clean(x) for x in lines[max(0,index-1):index+2])
                         break
+                errors=[line for line in lines if re.search(r"(?i)(\bERROR\b|\bERR\b|drv\w*.*fail|open.*fail)",line)]
+                plog["last_errors"].extend(clean(line) for line in errors[-4:])
                 if len(plog["matching_files"])>=4: break
         plog["first_error_context"]=plog["first_error_context"][:8]
+        plog["last_errors"]=plog["last_errors"][:8]
     else:
         plog["content_inspected"]=False
-print(json.dumps(dict(read_only=True,container_started=False,npu_tests_run=False,rank_results=ranks,
+print(json.dumps(dict(read_only=True,container_started=False,npu_tests_run=False,rank_results=ranks,saved_receipt=saved,
     specific_node_errors=node_errors[:8],host_device_metadata=devices,container_devices=config.get("Devices",[]),
     privileged=config["Privileged"],security_options=config.get("SecurityOpt"),cap_add=config.get("CapAdd"),
     plog=plog)))
 '''
 
 
-def main():
+def main(variant="smoke"):
     parser = Parser(description=__doc__)
     parser.add_argument("--args-file", type=Path, help="Bridge参数JSON，仅接受空对象；不启动容器或设备")
     args = parser.parse_args()
     if args.args_file:
         assert json.loads(args.args_file.read_text(encoding="utf-8")) == {}
+    assert variant in ("smoke", "urma-device-probe")
     base = Path.cwd()
     context = json.loads((base / "arcvexa-green-deploy-context.json").read_text(encoding="utf-8"))
     assert context["hosts"] == HOSTS and context["target"] == TARGET
@@ -89,7 +105,7 @@ def main():
         with (base / ("green-docker-device-init-inspect-" + host + ".log")).open("wb") as log:
             p = subprocess.run([context["ssh"], "-i", context["private_key_path"], "-o", "IdentitiesOnly=yes",
                 "-o", "BatchMode=yes", "-o", "ConnectTimeout=15", "-o", "StrictHostKeyChecking=accept-new",
-                "root@" + host, "/usr/bin/python3.11 -B -"], env=env, input=REMOTE.encode(),
+                "root@" + host, "/usr/bin/python3.11 -B - " + variant], env=env, input=REMOTE.encode(),
                 stdout=subprocess.PIPE, stderr=log, timeout=150)
             log.write(p.stdout)
         assert p.returncode == 0, "device_init_inspection_failed"
@@ -98,7 +114,7 @@ def main():
     with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
         hosts = list(pool.map(inspect, HOSTS))
     report = dict(inspection_complete=True, candidate=URMA_CANDIDATE, read_only=True, hosts=hosts)
-    (base / "green-docker-device-init-inspect-results.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
+    (base / ("green-docker-" + variant + "-device-init-inspect-results.json")).write_text(json.dumps(report, indent=2), encoding="utf-8")
     print(json.dumps(report, ensure_ascii=True))
 
 
