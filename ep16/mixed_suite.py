@@ -68,7 +68,7 @@ PY
 """
 
 
-def main():
+def main(revision=REVISION, branch=BRANCH, command_script=MIXED_COMMAND, label="mixed"):
     logging.getLogger("paramiko").disabled = True
     logging.getLogger("paramiko.transport").disabled = True
     step = "credentials"
@@ -76,9 +76,9 @@ def main():
         secret = Path(os.environ["LOCALAPPDATA"]) / "GreenSSH" / "credentials.dpapi"
         credentials = json.loads(dpapi_transform(secret.read_bytes(), encrypt=False))
         step = "source_bundle"
-        stage = Path.cwd() / f"mixed-deploy-{uuid.uuid4().hex[:10]}"
+        stage = Path.cwd() / f"{label}-deploy-{uuid.uuid4().hex[:10]}"
         stage.mkdir()
-        archive, status = prepare(ROOT / "build.sh", stage, revision=REVISION, branch=BRANCH,
+        archive, status = prepare(ROOT / "build.sh", stage, revision=revision, branch=branch,
                                   support=(ROOT / "prepare_rootinfo.py",))
         if archive is None:
             print(json.dumps(status), file=sys.stderr)
@@ -91,8 +91,8 @@ def main():
             return 1
         step = "run_mixed"
         source = f"{DEPLOYMENT}/{TOPOLOGY_DIRS[FIRST]}/generated-rootinfo.json"
-        command = shlex.join(["timeout", "-k", "15s", "5400s", "bash", "-c", MIXED_COMMAND,
-                              "--", deployment, REVISION, source])
+        command = shlex.join(["timeout", "-k", "15s", "5400s", "bash", "-c", command_script,
+                              "--", deployment, revision, source])
         try:
             client = connect(FIRST, credentials[FIRST])
         except (OSError, paramiko.SSHException):
