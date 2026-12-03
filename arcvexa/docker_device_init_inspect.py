@@ -38,8 +38,8 @@ for path in logs:
     with path.open("rb") as stream:
         stream.seek(max(0,path.stat().st_size-(1048576 if variant=="urma-ummu-probe" else 131072)))
         lines=stream.read().decode(errors="replace").splitlines()
-    if variant!="smoke": pids.update(re.findall(r"PID:(\d+)","\n".join(lines)))
-    selected=[line for line in lines if re.search(r"(?i)(Inner Error|\bEE\d+|permission|cgroup|errno|drv\w*.*fail|open.*fail|retCode|ret=|RuntimeError|ImportError|Error response)",line) and not line.startswith("ARCVEXA_RESULT")]
+    if variant!="smoke": pids.update(re.findall(r"PID:\s*(\d+)","\n".join(lines)))
+    selected=[line for line in lines if re.search(r"(?i)(Inner Error|\bEE\d+|permission|cgroup|errno|drv\w*.*fail|open.*fail|retCode|ret=|RuntimeError|ImportError|OSError|cannot open|not found|Error response)",line) and not line.startswith("ARCVEXA_RESULT") and not line.startswith("Error response from daemon: No such container:")]
     node_errors.extend(clean(line) for line in selected[:8])
     if variant=="urma-ummu-probe":
         selected=[line for line in lines if re.search(r"liburma[-_](?:udma|ubagg)|/urma/urma",line) and re.search(r"trying file|file=|dynamically loaded|error:",line)]
