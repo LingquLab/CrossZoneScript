@@ -12,7 +12,7 @@ REMOTE = r'''
 import json, os, re, subprocess, sys
 from pathlib import Path
 candidate,phase=sys.argv[1:]
-assert candidate == "66a3aeacf28f77582518ca2080ff5757cbf286e3"
+assert candidate in ("66a3aeacf28f77582518ca2080ff5757cbf286e3","3f8d777268d31261d92907b4a2d8fe9dd3073dfc")
 assert phase in ("build","build_resume")
 root=Path("/home/c00996840/ai/ArcVexa")
 state=root/".arcvexa/docker-validation"/candidate
@@ -38,6 +38,8 @@ if log.is_file():
         if re.search(r"(?i)(^Err:|^W: Failed|^W: Some|certificate verification|could not resolve|403 Forbidden|502 Bad|not signed|does not have a Release)",line):
             upstream.extend(lines[index:index+2] if line.startswith("Err:") else [line])
     report["upstream_error_excerpt"]=[clean(line) for line in upstream[:8]]
+    causes=[line for line in lines if re.search(r"(?i)(ERROR:|CondaHTTPError|curl: \(|libmamba.*error|No module named|not found|Unsatisfiable|invalid choice|HTTPError)",line)]
+    report["primary_error_excerpt"]=[clean(line) for line in causes[:8]]
     progress=[line for line in lines if re.match(r"^(Step \d|#\d+ \[|\[CMD\])",line)]
     report["last_build_steps"]=[clean(line) for line in progress[-4:]]
     report["log_bytes"]=log.stat().st_size
@@ -64,7 +66,7 @@ print(json.dumps(report,ensure_ascii=True))
 '''
 
 
-def main():
+def main(candidate=CANDIDATE, task_id=None):
     parser = Parser(description=__doc__)
     parser.add_argument("--args-file", type=Path, help="Bridge参数JSON，接受可选phase字段，与--phase对应")
     parser.add_argument("--phase", choices=("build", "build_resume"), default="build", help="检查阶段，默认build")
@@ -76,12 +78,12 @@ def main():
         phase = options.get("phase", phase)
     assert phase in ("build", "build_resume")
     base = Path.cwd()
-    task = "green-arcvexa-docker-" + phase.replace("_", "-")
+    task = task_id or "green-arcvexa-docker-" + phase.replace("_", "-")
     execution = base / "runs" / task / "1/execution"
     receipt = json.loads((execution / "execution.json").read_text(encoding="utf-8"))
     assert receipt["status"] == "EXITED" and receipt["exit_code"] == 1
     saved = json.loads((execution / "stdout.log").read_text(encoding="utf-8"))
-    assert saved["candidate"] == CANDIDATE and saved["phase"] == phase
+    assert saved["candidate"] == candidate and saved["phase"] == phase
     context = json.loads((base / "arcvexa-green-deploy-context.json").read_text(encoding="utf-8"))
     assert context["hosts"] == HOSTS and context["target"] == TARGET
     env = dict(os.environ)
@@ -89,7 +91,7 @@ def main():
 
     def inspect(host):
         log_path = base / ("green-docker-" + phase + "-inspect-" + host + ".log")
-        command = "/usr/bin/python3.11 -B - " + " ".join(map(shlex.quote, [CANDIDATE, phase]))
+        command = "/usr/bin/python3.11 -B - " + " ".join(map(shlex.quote, [candidate, phase]))
         with log_path.open("wb") as log:
             process = subprocess.run([context["ssh"], "-i", context["private_key_path"], "-o", "IdentitiesOnly=yes",
                 "-o", "BatchMode=yes", "-o", "ConnectTimeout=15", "-o", "StrictHostKeyChecking=accept-new",
