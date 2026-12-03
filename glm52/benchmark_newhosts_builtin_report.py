@@ -57,6 +57,7 @@ output=case_dir/'output';output.mkdir()
 locations=[{'rank':rank,'host':helpers['TARGETS'][rank//8],'device':rank%8} for rank in range(16)]
 case={'name':'profiling_floor_16p_7kib','operator':'write_bw_alltoall','ranks':locations,'warmup_iterations':5,'measured_iterations':1,'run_repetitions':1,'retest':False,'timeout_seconds':300,'environment':{'project_root':str(PROJECT),'control_host':helpers['TARGETS'][0]}}
 (case_dir/'case.json').write_text(json.dumps(case),encoding='utf-8')
+(output/'case.json').write_bytes((case_dir/'case.json').read_bytes())
 return_codes={};provenance={'operation':'offline import of existing validated AllToAll logs','kernel_launch':False,'native_work':WORK,'source_tools_sha256':expected_tools,'ranks':[]}
 for node,row in enumerate(collected):
  for record in row['proof']['ranks']:
