@@ -19,7 +19,9 @@ import os
 from pathlib import Path
 import re
 import signal
+import shutil
 import socket
+import subprocess
 import sys
 import time
 
@@ -30,6 +32,25 @@ out = root / f"urma-{phase}-{mode}-{attempt}"
 assert not out.exists(), "prior execution directory exists"
 devices = (0, 1, 2, 3) if mode == "within_4p" else (0, 4, 8, 12)
 counts = (16,) if phase == "smoke" else (1, 4, 8, 16, 32, 64, 128, 256, 512)
+
+def pick_rootinfo():
+    generated = root / "hccl_rootinfo.json"
+    for path in (Path("/etc/hccl_rootinfo.json"), Path("/etc/hccl_rootinfo.json.bak"), generated):
+        if path.is_file() and path.stat().st_size:
+            return path
+    tool = shutil.which("mindcluster-tools")
+    if tool is None:
+        raise RuntimeError("no HCCL RootInfo file or installed mindcluster-tools")
+    log = root / "rootinfo-generator.log"
+    with log.open("w") as output:
+        result = subprocess.run([tool, "rootinfo", "--output", str(generated)],
+                                stdout=output, stderr=subprocess.STDOUT, timeout=90)
+    if result.returncode or not generated.is_file() or not generated.stat().st_size:
+        raise RuntimeError(f"RootInfo generation failed with exit status {result.returncode}")
+    return generated
+
+rootinfo = pick_rootinfo()
+os.environ["TILEXR_UDMA_ROOTINFO_PATH"] = str(rootinfo)
 
 def occupying():
     with ThreadPoolExecutor(max_workers=len(devices)) as pool:
@@ -88,8 +109,13 @@ if phase == "smoke":
     runner.token_counts = lambda args: counts
 with (root / f"{out.name}-controller.log").open("w") as log:
     from contextlib import redirect_stdout, redirect_stderr
+    import traceback
     with redirect_stdout(log), redirect_stderr(log):
-        runner.main()
+        try:
+            runner.main()
+        except Exception:
+            traceback.print_exc(file=log)
+            raise
 cases = json.loads((out / "summary.json").read_text())[mode]
 assert set(cases) == set(map(str, counts))
 summary = {}
@@ -121,7 +147,7 @@ for token in counts:
     ]
 print(json.dumps(dict(revision=revision, mode=mode, devices=devices, warmup=warmup,
     measured=measured, clock_aligned=True, round_end_barrier=True, cleanup=cleanup,
-    cases=summary, result_dir=str(out)), separators=(",", ":")))
+    cases=summary, rootinfo=str(rootinfo), result_dir=str(out)), separators=(",", ":")))
 '''
 
 def run(args):
@@ -138,7 +164,7 @@ def run(args):
     helpers = Path(__file__).with_name("run_remote.py").read_text(encoding="utf-8")
     stage = "def device_occupants("
     helper = stage + helpers.split(stage, 1)[1].split("\n\ndef occupants(", 1)[0]
-    payload = (RUN.replace("def occupying():", "import subprocess\n\n" + helper + "\n\ndef occupying():", 1)).encode()
+    payload = (RUN.replace("def occupying():", helper + "\n\ndef occupying():", 1)).encode()
     library = shlex.quote(f"{ep16_performance.RUNTIME}/lib:{ep16_performance.RUNTIME}/lib64:{root}/dispatch-build")
     python = shlex.join(["python3", "-", str(root), revision, str(clock_root / "clock-install"),
                          mode, phase, str(attempt)])
