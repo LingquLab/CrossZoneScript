@@ -10,12 +10,15 @@ import time
 ROOT = Path('/home/ma-user/.cache/glm52-prefill-f0e03742')
 BENCH = ROOT / 'benchmark-opt-96m16p-1'
 CASE = BENCH / 'case-96m16p-g8-1'
-WORK = BENCH / 'run-1'
+WORK = BENCH / 'run-2'
 BOOTS = ('7b9445c32529261d46148d14375074c40d608ce042e849d100c1e334d639f28e', 'd3f1f0200e979062374a2840f4c86d9dae2e30e7e7cd60f70dc59935844cef00')
 assert task_rank in (0, 1)
 assert hashlib.sha256(Path('/proc/sys/kernel/random/boot_id').read_bytes().strip()).hexdigest() == BOOTS[task_rank]
 assert task_configuration['ip'] == ('4.30.108.8' if task_rank == 0 else '4.30.12.153')
-assert task_configuration['port'] == 29860 and task_configuration['kernel_launch_requested'] is True
+assert task_configuration['port'] == 29861 and task_configuration['kernel_launch_requested'] is True
+previous = BENCH / 'run-1/mpi_agent.py'
+assert previous.is_file() and not runpy.run_path(str(previous))['owned_processes'](), 'Previous test processes remain; no repeat'
+
 assert json.loads((BENCH / 'build-arbitrary-1.json').read_text())['status'] == 'PASS'
 proof = json.loads((CASE / 'prepare.json').read_text())
 assert proof['status'] == 'PASS' and proof['kernel_launch'] is False

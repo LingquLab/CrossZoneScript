@@ -24,10 +24,11 @@ cfg = json.loads(path.read_text())
 assert cfg['comm0']['tilexr_rank'] == rank and cfg['comm0']['rank_range'] == [local_rank, local_rank]
 record = {'rank': rank, 'local_rank': local_rank, 'size': 16, 'test_exit': None, 'logical_input_bytes_per_rank': 100663296, 'network_bytes_per_rank': 94371840, 'p2p_bytes_per_peer': 6291456, 'jetty_num': 13, 'receiver_rotation_wqes': 8, 'warmup_rounds': 5, 'measured_rounds': 50, 'timing_scope': 'native AllToAll device cycles; per-round participant maximum', 'correctness_validated': False, 'execution_result_valid': False}
 child_env = {key: value for key, value in os.environ.items() if not key.startswith('TILEXR_')}
-child_env.update(TILEXR_ENABLE_UDMA='1', TILEXR_ENABLE_SDMA='1', TILEXR_ENABLE_CREDIT_IPC='1', TILEXR_COMM_ID='4.30.108.8:30020', TILEXR_P2P_BARRIER_ADDR='4.30.108.8:30080', TILEXR_UDMA_ROOTINFO_PATH=str(CASE / 'hccl_rootinfo.json'), TILEXR_COMM_DOMAIN='61', TILEXR_WARMUP_ITERATIONS='5', TILEXR_MEASURED_ITERATIONS='50', TILEXR_LIGHTWEIGHT_MODE='0')
+child_env.update(TILEXR_ENABLE_UDMA='1', TILEXR_ENABLE_SDMA='1', TILEXR_ENABLE_CREDIT_IPC='1', TILEXR_COMM_ID='4.30.108.8:30021', TILEXR_P2P_BARRIER_ADDR='4.30.108.8:30081', TILEXR_UDMA_ROOTINFO_PATH=str(CASE / 'hccl_rootinfo.json'), TILEXR_COMM_DOMAIN='61', TILEXR_WARMUP_ITERATIONS='5', TILEXR_MEASURED_ITERATIONS='50', TILEXR_LIGHTWEIGHT_MODE='0', TILEXR_UDMA_QP_ROUTE_SPEC=','.join(['port_count:2'] * 2 + ['port_count:6'] * 4))
 stdout_path = WORK / ('benchmark-rank-' + str(rank) + '.stdout')
 stderr_path = WORK / ('benchmark-rank-' + str(rank) + '.stderr')
 record_path = WORK / ('rank-' + str(rank) + '.json')
+record['clos_route_spec'] = child_env['TILEXR_UDMA_QP_ROUTE_SPEC']
 try:
     logs = WORK / ('native-logs-rank-' + str(rank))
     logs.mkdir(mode=0o700)

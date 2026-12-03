@@ -10,8 +10,8 @@ import tempfile
 import time
 
 BASE = Path(tempfile.gettempdir()) / 'tilexr-validation-f0e03742'
-WORK = '/home/ma-user/.cache/glm52-prefill-f0e03742/benchmark-opt-96m16p-1/run-1'
-RELAY_PORT = 29860
+WORK = '/home/ma-user/.cache/glm52-prefill-f0e03742/benchmark-opt-96m16p-1/run-2'
+RELAY_PORT = 29861
 source = (BASE / 'profile50_0b522264_controller_v1.py').read_bytes()
 assert hashlib.sha256(source).hexdigest() == '4e809213fb72fabfb1b5efc0e911131f628f402592282a5689e6b8bff3fe3ddf'
 settings = {target.id: ast.literal_eval(node.value) for node in ast.parse(source).body if isinstance(node, ast.Assign) for target in node.targets if isinstance(target, ast.Name) and target.id in ('HOST', 'KEY')}
@@ -33,8 +33,8 @@ NODES = ((31414, 0, '4.30.108.8'), (30138, 1, '4.30.12.153'))
 
 def ssh(port, text, label, timeout=350):
     process = subprocess.run(['ssh', '-T', '-o', 'BatchMode=yes', '-o', 'IdentitiesOnly=yes', '-o', 'ConnectTimeout=15', '-o', 'ServerAliveInterval=20', '-i', settings['KEY'], '-p', str(port), settings['HOST'], 'python3 -'], input=text, capture_output=True, text=True, timeout=timeout)
-    (BASE / ('benchmark-opt-run-1-' + label + '-' + str(port) + '.stdout')).write_text(process.stdout)
-    (BASE / ('benchmark-opt-run-1-' + label + '-' + str(port) + '.stderr')).write_text(process.stderr)
+    (BASE / ('benchmark-opt-run-2-' + label + '-' + str(port) + '.stdout')).write_text(process.stdout)
+    (BASE / ('benchmark-opt-run-2-' + label + '-' + str(port) + '.stderr')).write_text(process.stderr)
     result = {'port': port, 'exit': process.returncode}
     if process.stdout.strip():
         try:
@@ -65,7 +65,7 @@ def wait_for_resources():
         with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
             samples = list(pool.map(lambda node: execute(node[0], 'resource_probe.py', [], 'resources', 25), NODES))
         history.append({'observed_unix': time.time(), 'nodes': samples})
-        (BASE / 'benchmark-opt-run-1-resource-history.json').write_text(json.dumps(history))
+        (BASE / 'benchmark-opt-run-2-resource-history.json').write_text(json.dumps(history))
         available = all(row['exit'] == 0 and row.get('result', {}).get('available') for row in samples)
         consecutive = consecutive + 1 if available else 0
         if consecutive >= 2:
@@ -101,7 +101,7 @@ try:
     all_ranks_valid = len(records) == 16 and all(row.get('correctness_validated') and row.get('execution_result_valid') for row in records)
     result['status'] = 'PASS' if all_ranks_valid and all(result[label]['exit'] == 0 and result[label].get('result', {}).get('status') == 'PASS' for label in ('client', 'server')) else 'FAIL'
 finally:
-    (BASE / 'benchmark-opt-run-1.json').write_text(json.dumps(result))
+    (BASE / 'benchmark-opt-run-2.json').write_text(json.dumps(result))
 assert result['status'] == 'PASS', 'AllToAll benchmark failed; inspect preserved state without repeating'
 output = json.dumps(compact(result))
 assert len(output.encode()) < 32000
