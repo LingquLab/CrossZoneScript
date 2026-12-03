@@ -37,7 +37,7 @@ def prepare_controller(original, run_id, commit, source_stem, source_node, remov
 
 
 parser = argparse.ArgumentParser(description="固定 63 的 2/3 卡，只显式启用既有 peer 端点路径；默认不执行测试。")
-parser.add_argument("--args-file", type=Path, required=True, help="Bridge 参数：run_id、candidate_commit、source_stem 与 force_peer_endpoints=true；无默认开启值。")
+parser.add_argument("--args-file", type=Path, required=True, help="Bridge 参数：run_id、candidate_commit、source_stem 与 force_peer_endpoints=true；backup_and_remove_rootinfo 默认 false，显式开启时备份移走实际 rootinfo 并在退出时恢复。")
 params = json.loads(parser.parse_args().args_file.read_text(encoding="utf-8"))
 required = {"run_id", "force_peer_endpoints", "candidate_commit", "source_stem"}
 assert required <= set(params) <= required | {"source_node", "backup_and_remove_rootinfo"}
