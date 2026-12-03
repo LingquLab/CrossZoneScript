@@ -15,7 +15,7 @@ def main(variant="urma-device-probe"):
     args = parser.parse_args()
     if args.args_file:
         assert json.loads(args.args_file.read_text(encoding="utf-8")) == {}
-    assert variant in ("urma-device-probe", "urma-ummu-probe")
+    assert variant in ("urma-device-probe", "urma-ummu-probe", "urma-strace-probe")
     base = Path.cwd()
     context = json.loads((base / "arcvexa-green-deploy-context.json").read_text(encoding="utf-8"))
     assert context["hosts"] == HOSTS and context["target"] == TARGET
@@ -28,7 +28,7 @@ def main(variant="urma-device-probe"):
             p = subprocess.run([context["ssh"], "-i", context["private_key_path"], "-o", "IdentitiesOnly=yes",
                 "-o", "BatchMode=yes", "-o", "ConnectTimeout=15", "-o", "StrictHostKeyChecking=accept-new",
                 "root@" + host, "/usr/bin/python3.11 -B - " + variant], env=env, input=code,
-                stdout=subprocess.PIPE, stderr=log, timeout=840)
+                stdout=subprocess.PIPE, stderr=log, timeout=1200 if variant == "urma-strace-probe" else 840)
             log.write(p.stdout)
         return dict(host=host, ssh_exit_code=p.returncode, **json.loads(p.stdout))
 

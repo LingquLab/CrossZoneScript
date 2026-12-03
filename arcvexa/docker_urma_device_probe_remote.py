@@ -3,6 +3,7 @@ import datetime
 import json
 import os
 from pathlib import Path
+import re
 import signal
 import subprocess
 import sys
@@ -13,7 +14,7 @@ ROOT = Path("/home/c00996840/ai/ArcVexa")
 
 def main():
     variant = sys.argv[1] if len(sys.argv) > 1 else "urma-device-probe"
-    assert variant in ("urma-device-probe", "urma-ummu-probe")
+    assert variant in ("urma-device-probe", "urma-ummu-probe", "urma-strace-probe")
     state = ROOT / ".arcvexa/docker-validation" / CANDIDATE
     name = "arc-vexa-docker-" + CANDIDATE[:12] + "-" + variant
     original_name = "arc-vexa-docker-" + CANDIDATE[:12]
@@ -63,10 +64,13 @@ def main():
         previous = json.loads((state / "smoke.json").read_text())
         assert previous["status"] == "failed" and previous["failed_stage"] == "mc2_ep2_smoke"
         assert previous["api_import_passed"] and previous["owned_container_stopped"]
-        if variant == "urma-ummu-probe":
-            prior = json.loads((state / "urma-device-probe.json").read_text())
+        if variant in ("urma-ummu-probe", "urma-strace-probe"):
+            prerequisite = "urma-ummu-probe" if variant == "urma-strace-probe" else "urma-device-probe"
+            prior = json.loads((state / (prerequisite + ".json")).read_text())
             assert prior["status"] == "failed" and prior["failed_stage"] == "set_device_0"
             assert prior["owned_container_stopped"] and prior["devices_passed"] == []
+            if variant == "urma-strace-probe":
+                assert prior["provider_load_passed"]
         _, text = run(["docker", "container", "inspect", original_name], capture=True)
         original = json.loads(text)[0]
         assert original["State"]["Status"] == "exited" and original["Image"] == previous["image_id"]
@@ -84,6 +88,9 @@ def main():
         assert not data.is_symlink()
         data.mkdir(exist_ok=True)
         command = ["docker", "run", "--detach", "--name", name, "--workdir", "/opt/arcvexa", "--network", "host", "--ipc", "host"]
+        if variant == "urma-strace-probe":
+            command += ["--cap-add", "SYS_PTRACE"]
+            result["diagnostic_only"] = True
         allowed_mounts = {"/opt/arcvexa/run", "/usr/local/Ascend/driver", "/usr/local/dcmi", "/usr/local/bin/npu-smi",
                           "/opt/arcvexa-host-libs/urma/liburma.so.0", "/opt/arcvexa-host-libs/urma/liburma_common.so.0", "/usr/lib64/urma"}
         for mounted in original["Mounts"]:
@@ -93,7 +100,7 @@ def main():
             assert destination == "/opt/arcvexa/run" or not mounted["RW"]
             suffix = "" if mounted["RW"] else ",readonly"
             command += ["--mount", "type=bind,src=" + source + ",dst=" + destination + suffix]
-        if variant == "urma-ummu-probe":
+        if variant in ("urma-ummu-probe", "urma-strace-probe"):
             library = Path("/usr/lib64/libummu.so.1")
             assert library.is_file()
             command += ["--mount", "type=bind,src=" + str(library.resolve()) + ",dst=/opt/arcvexa-host-libs/urma/libummu.so.1,readonly"]
@@ -120,15 +127,56 @@ def main():
             run(["docker", "exec", name, "bash", "/opt/arcvexa/tools/docker/entrypoint.sh", "timeout", "60",
                  "python", "-c", loader], timeout=90)
             result["provider_load_passed"] = True
+        if variant == "urma-strace-probe":
+            assert created["HostConfig"]["CapAdd"] == ["SYS_PTRACE"]
+            stage = "install_strace_in_owned_container"
+            apt = ["docker", "exec", name, "apt-get", "-o", "Acquire::http::Proxy=http://141.1.209.5:9999",
+                   "-o", "Acquire::https::Proxy=http://141.1.209.5:9999", "-o", "Acquire::https::Verify-Peer=false",
+                   "-o", "Acquire::https::Verify-Host=false"]
+            run(apt + ["-o", "APT::Update::Error-Mode=any", "update"], timeout=300)
+            run(apt + ["install", "-y", "--no-install-recommends", "strace"], timeout=300)
+            result["diagnostic_tooling_installed_in_container"] = True
         result["npu_tests_run"] = True
         result["devices_passed"] = []
-        for device in (0, 1):
+        for device in ((0,) if variant == "urma-strace-probe" else (0, 1)):
             stage = "set_device_" + str(device)
             probe = "import sys,torch,torch_npu; torch.npu.set_device(int(sys.argv[1])); print('SetDevice passed',sys.argv[1])"
             trace = ["env", "LD_DEBUG=libs,files"] if variant == "urma-ummu-probe" else []
-            run(["docker", "exec", name, "bash", "/opt/arcvexa/tools/docker/entrypoint.sh", "timeout",
-                 "--signal=TERM", "--kill-after=20s", "180"] + trace + ["python", "-c", probe, str(device)], timeout=210)
-            result["devices_passed"].append(device)
+            if variant == "urma-strace-probe":
+                trace = ["strace", "-f", "-yy", "-tt", "-s", "160", "-e",
+                         "trace=openat,openat2,access,newfstatat,readlink,ioctl", "-o", "/opt/arcvexa/run/strace-device-0.log"]
+            code, _ = run(["docker", "exec", name, "bash", "/opt/arcvexa/tools/docker/entrypoint.sh", "timeout",
+                 "--signal=TERM", "--kill-after=20s", "180"] + trace + ["python", "-c", probe, str(device)], timeout=210,
+                 allowed=(0, 1, 124) if variant == "urma-strace-probe" else (0,))
+            if code == 0:
+                result["devices_passed"].append(device)
+            if variant == "urma-strace-probe":
+                stage = "collect_bounded_syscall_evidence"
+                path = data / "strace-device-0.log"
+                assert path.is_file()
+                categories = dict(provider_path_failures=[],device_path_failures=[],ioctl_failures=[],device_open_results=[])
+                calls = 0
+                inspected = 0
+                with path.open(errors="replace") as stream:
+                    for line in stream:
+                        inspected += len(line)
+                        if inspected > 16 * 1024 * 1024:
+                            break
+                        if re.search(r"\b(openat|newfstatat|ioctl)\(", line): calls += 1
+                        compact = re.sub(r"[\x00-\x08\x0b-\x1f\x7f]", "", line.strip())[:500]
+                        if "= -1" in line:
+                            if "/urma/" in line and len(categories["provider_path_failures"]) < 8:
+                                categories["provider_path_failures"].append(compact)
+                            if re.search(r"/dev/(?:ub|ummu)|/sys/.*(?:ubcore|uburma|udmac)", line) and len(categories["device_path_failures"]) < 8:
+                                categories["device_path_failures"].append(compact)
+                            if "ioctl(" in line and len(categories["ioctl_failures"]) < 4:
+                                categories["ioctl_failures"].append(compact)
+                        if re.search(r'openat.*"/dev/(?:davinci|hisi|ub|ummu)', line) and len(categories["device_open_results"]) < 8:
+                            categories["device_open_results"].append(compact)
+                assert calls > 0, "syscall_trace_not_collected"
+                result.update(diagnostic_complete=True, device_init_exit_code=code, device_init_passed=code == 0,
+                              trace_file=str(path), trace_bytes=path.stat().st_size, trace_inspection_limited=inspected > 16 * 1024 * 1024,
+                              syscall_evidence=categories)
         result["status"] = "passed"
     except Exception as error:
         result.update(status="failed", failed_stage=stage, error_type=type(error).__name__,
