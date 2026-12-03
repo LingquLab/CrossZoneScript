@@ -80,7 +80,7 @@ def failure(directory, log, status):
                      ensure_ascii=True, separators=(",", ":")), file=sys.stderr)
 
 
-def main():
+def main(routes=None):
     revision = (ROOT / "revision.txt").read_text()
     if revision != REVISION:
         raise ValueError("deployed revision mismatch")
@@ -98,6 +98,8 @@ def main():
         "--output", str(output), "--warmup", "5", "--rounds", "20", "--timeout", "720",
         "--mpirun", str(ROOT / "hydra_launch.py"), "--msprof", "/usr/local/Ascend/cann-9.2.0/bin/msprof",
     ]
+    if routes is not None:
+        command.extend(("--routes", str(routes)))
     with log.open("wb") as stream:
         stage = subprocess.run([sys.executable, str(ROOT / "hydra_launch.py"), "--verify"],
                                stdout=stream, stderr=subprocess.STDOUT, timeout=75)

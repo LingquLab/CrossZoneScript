@@ -1,6 +1,7 @@
 """Fetch the pinned revision on the bridge, then upload and build on both servers."""
 
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 import hashlib
 import json
 import logging
@@ -43,11 +44,11 @@ def run(client, command, timeout):
     return stdout.channel.recv_exit_status(), data
 
 
-def stage_host(host, credential, archive, digest, deployment):
+def stage_host(host, credential, archive, digest, deployment, *, connection=None):
     report = {"host": host, "path": deployment}
     step = "connect"
     try:
-        with connect(host, credential) as client:
+        with (nullcontext(connection) if connection is not None else connect(host, credential)) as client:
             step = "mkdir"
             target = shlex.quote(deployment)
             status, _ = run(client, f"umask 077 && mkdir -p {REMOTE_ROOT} && mkdir {target}", 20)
