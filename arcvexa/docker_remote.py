@@ -25,7 +25,7 @@ def digest(path):
 
 
 def main():
-    phase, candidate, package_name = sys.argv[1:]
+    phase, candidate, package_name, *base_arguments = sys.argv[1:]
     result = dict(status="failed", phase=phase, candidate=candidate, npu_tests_run=False)
     stage = "validate_scope"
     receipt = None
@@ -109,6 +109,8 @@ def main():
     try:
         assert re.fullmatch(r"[0-9a-f]{40}", candidate) and int(candidate, 16)
         assert phase in ("preflight", "prepare", "build", "build_resume", "smoke")
+        assert not base_arguments or (phase == "build" and base_arguments ==
+            ["--base-image", "arcvexa-base:ubuntu24.04-arm64-0441d7a15b4d"])
         assert os.geteuid() == 0 and ROOT.is_dir() and not ROOT.is_symlink()
         assert Path(package_name) == package
         if phase == "preflight":
@@ -227,6 +229,19 @@ def main():
                         result.update(base_image=base["base_image"], base_image_id=base["image_id"],
                             base_manifest_digest=base["manifest_digest"], original_failure_receipt=str(preserved),
                             source_recreated=False, source_commit_verified=True)
+                    if base_arguments:
+                        stage = "verify_explicit_local_base"
+                        base = read_json(state / "base-import.json")
+                        assert base["status"] == "passed" and base["candidate"] == candidate
+                        assert base["base_image"] == base_arguments[1]
+                        assert base["manifest_digest"] == "sha256:0441d7a15b4d567b3e581c598cea45bd2f38cb2834c3b706550c8bebf075064f"
+                        _, observed = run(["docker", "image", "inspect", base["base_image"]], capture=True)
+                        inspected = json.loads(observed)[0]
+                        assert inspected["Id"] == base["image_id"] and inspected["Architecture"] == "arm64"
+                        assert inspected["Os"] == "linux"
+                        base_options = base_arguments
+                        result.update(base_image=base["base_image"], base_image_id=base["image_id"],
+                                      base_manifest_digest=base["manifest_digest"], source_commit_verified=True)
                     stage = "build_npu_image"
                     run(["bash", source / "tools/docker/build.sh", "--mode", "npu", "--tag", image,
                          "--cann-home", CANN, "--proxy", PROXY, "--insecure"] + base_options, timeout=5100)
