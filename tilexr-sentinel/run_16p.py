@@ -58,7 +58,17 @@ def ssh_argv(port, remote):
     return ["ssh", *OPTIONS, "-T", "-p", str(port), HOST, remote]
 
 def occupancy(port):
-    return json.loads(ssh(port, SHELL_PROBE, timeout=17))
+    try:
+        return json.loads(ssh(port, SHELL_PROBE, timeout=17))
+    except subprocess.CalledProcessError as exc:
+        reason = f"exit_{exc.returncode}"
+    except subprocess.TimeoutExpired:
+        reason = "timeout"
+    except OSError:
+        reason = "ssh_unavailable"
+    except ValueError:
+        reason = "invalid_output"
+    return dict(idle=0, busy=0, unknown=8, addresses=[], probe_error=reason)
 
 def choose_address(first, second):
     left = [ipaddress.IPv4Interface(item) for item in first["addresses"]]
@@ -284,9 +294,15 @@ def main():
     print(f"revision={REVISION} ranks=16 bytes_per_peer=2048")
     try:
         deadline = time.monotonic() + 600
+        previous_errors = {}
         with ThreadPoolExecutor(max_workers=2) as pool:
             while True:
                 occupancy_results = list(pool.map(occupancy, PORTS))
+                for port, result in zip(PORTS, occupancy_results):
+                    error = result.get("probe_error")
+                    if error != previous_errors.get(port):
+                        print(f"port={port} occupancy_probe={error or 'recovered'}")
+                        previous_errors[port] = error
                 if all(node["idle"] == 8 for node in occupancy_results):
                     break
                 remaining = deadline - time.monotonic()
