@@ -34,7 +34,8 @@ assert (root / "build-revision").read_text().strip() == revision
 out = root / f"{backend}-{phase}-{mode}-{attempt}"
 assert not out.exists(), "prior execution directory exists"
 devices = (0, 1, 2, 3) if mode == "within_4p" else (0, 4, 8, 12)
-counts = (16,) if phase == "smoke" else (1, 4, 8, 16, 32, 64, 128, 256, 512)
+counts = (16,) if phase == "smoke" else (
+    (8, 16, 32) if phase == "confirm" else (1, 4, 8, 16, 32, 64, 128, 256, 512))
 
 def pick_rootinfo():
     generated = root / "hccl_rootinfo.json"
@@ -125,7 +126,7 @@ else:
     baseline = Path("/root/ubx-ep16-first-hop-cad038c")
     assert (baseline / "build-revision").read_text().strip() == "cad038cb84ebe1ea8fb64390a4693f7a09376a0b"
     baseline_results = json.loads((baseline / f"exchange36-{mode}-1/summary.json").read_text())[mode]
-    assert set(baseline_results) == set(map(str, counts))
+    assert set(map(str, counts)) <= baseline_results.keys()
     links = []
     for build_root in (baseline, root):
         worker = build_root / "dispatch-build/ubx_ep16_first_hop"
@@ -201,7 +202,7 @@ sys.argv = ["run_ep16_first_hop.py", "--build", str(root / "dispatch-build"),
             "--warmup", str(warmup), "--measured", str(measured)]
 if backend == "urma":
     sys.argv.append("--urma")
-if phase == "smoke":
+if phase in ("smoke", "confirm"):
     runner.token_counts = lambda args: counts
 with (root / f"{out.name}-controller.log").open("w") as log:
     from contextlib import redirect_stdout, redirect_stderr
@@ -344,20 +345,24 @@ def run(args):
     revision = args["revision"]
     assert re.fullmatch(r"[a-f0-9]{40}", revision)
     mode, phase = args["mode"], args["phase"]
-    assert mode in GROUPS and phase in ("build", "smoke", "full")
+    assert mode in GROUPS and phase in ("build", "smoke", "full", "confirm")
     backend = args.get("backend", "urma")
-    assert backend == "urma" or (backend == "mem" and phase == "full")
+    assert backend == "urma" or (backend == "mem" and phase in ("full", "confirm"))
     attempt = int(args.get("attempt", 1))
     assert attempt >= 1
     host = ep16_performance.DEFAULT_HOST
     root = PurePosixPath(f"/root/ubx-ep16-urma-{revision[:7]}")
+    archived_mem = backend == "mem" and revision == "cad038cb84ebe1ea8fb64390a4693f7a09376a0b"
+    if archived_mem:
+        root = PurePosixPath("/root/ubx-ep16-first-hop-cad038c")
     clock_root = ep16_performance.CLOCK_ROOT
     runtime_revision = args.get("runtime_revision", build.RUNTIME)
     runtime = ep16_performance.RUNTIME
     if backend == "urma" and mode == "same_zone_across_4p":
         assert runtime_revision != build.RUNTIME, "cross-group test needs the switched-route runtime"
         runtime = prepare_runtime(host, runtime_revision)
-    ep16_performance.prepare(host, root, revision, clock_root, ("src/include",), runtime)
+    if not archived_mem:
+        ep16_performance.prepare(host, root, revision, clock_root, ("src/include",), runtime)
     if phase == "build":
         return dict(built=True, revision=revision, runtime_revision=runtime_revision)
     helpers = Path(__file__).with_name("run_remote.py").read_text(encoding="utf-8")
@@ -377,7 +382,14 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--args-file", type=Path, required=True)
     try:
-        print(json.dumps(run(json.loads(parser.parse_args().args_file.read_bytes())), separators=(",", ":")))
+        args = json.loads(parser.parse_args().args_file.read_bytes())
+        if "compare_revisions" in args:
+            revisions = args.pop("compare_revisions")
+            assert len(revisions) == 2 and args["backend"] == "mem" and args["phase"] == "confirm"
+            results = [run(dict(args, revision=revision)) for revision in revisions]
+            print(json.dumps(dict(results=results), separators=(",", ":")))
+        else:
+            print(json.dumps(run(args), separators=(",", ":")))
     except Exception as error:
         print(json.dumps(dict(error_type=type(error).__name__, detail=str(error)[:300])))
         sys.exit(1)
