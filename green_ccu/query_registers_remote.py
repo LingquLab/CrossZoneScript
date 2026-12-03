@@ -23,7 +23,8 @@ source = Path(params["source_template"].replace("{host}", host)).resolve(strict=
 base = Path("/home/c00996840/ai/TileXR").resolve(strict=True)
 assert source.is_relative_to(base)
 devices = params["devices"]
-assert devices == [2, 3] and params["mission_id"] == 6 and params["cke_start"] == 1
+assert devices == [2, 3] and params["mission_id"] == 6
+assert isinstance(params["cke_start"], int) and 1 <= params["cke_start"] <= 65526
 assert re.fullmatch(r"ccu-read-[a-z0-9-]{1,60}", params["run_id"])
 assert subprocess.check_output(["git", "-C", str(source), "rev-parse", "HEAD"],
                                text=True, timeout=10).strip() == params["source_commit"]
@@ -80,6 +81,37 @@ try:
     libs = [prefix / "lib64", cann / "aarch64-linux/lib64", Path("/usr/local/Ascend/driver/lib64/driver")]
     env["LD_LIBRARY_PATH"] = ":".join([str(p) for p in libs] + [p for p in env.get("LD_LIBRARY_PATH", "").split(":") if p and "/devlib" not in p])
     env["ASCEND_PROCESS_LOG_PATH"] = str(run / "plog")
+    # 只检索当前安装树的文本定义；状态值不能仅凭数字套用其他版本的含义。
+    seen = set()
+    matches = []
+    scanned = 0
+    remaining = 12 * 1024 * 1024
+    roots = [cann / "aarch64-linux/include", cann / "aarch64-linux/pkg_inc",
+             Path("/usr/local/Ascend/driver/include"),
+             Path("/usr/local/Ascend/driver/kernel/inc")]
+    for search_root in roots:
+        if not search_root.is_dir():
+            continue
+        for path in search_root.rglob("*"):
+            if remaining <= 0 or scanned >= 1200:
+                break
+            if not path.is_file() or path.suffix not in (".h", ".hpp", ".c", ".cpp"):
+                continue
+            if not re.search(r"ccu|mission|error|status|hal_define", path.name, re.I):
+                continue
+            resolved = str(path.resolve())
+            if resolved in seen:
+                continue
+            seen.add(resolved)
+            with path.open("rb") as stream:
+                data = stream.read(min(256 * 1024, remaining))
+            remaining -= len(data)
+            scanned += 1
+            for line_number, line in enumerate(data.decode("utf-8", errors="replace").splitlines(), 1):
+                if re.search(r"\b0x0*902\b|\b2306\b", line, re.I) and len(matches) < 8:
+                    matches.append({"path": str(path), "line": line_number, "text": line[:220]})
+    report["installedStatusDefinitionSearch"] = {"filesScanned": scanned,
+        "candidates": matches, "interpretation": "candidate definitions only; no mapping inferred without CCU/version context"}
     cpp = run / "query_registers.cpp"
     cpp.write_bytes(base64.b64decode(CPP_SOURCE))
     executable = run / "query_registers"

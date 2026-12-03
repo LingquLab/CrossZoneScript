@@ -8,7 +8,9 @@
 
 Bridge 以 `--args-file` 传入显式 JSON 参数：`target_host_name`、带 `{host}` 的
 `source_template`、完整 `source_commit`、唯一 `run_id`、`devices`、`mission_id`、
-`cke_start`。当前支持已核对的双卡诊断配置 `[2,3]`、mission `6`、源 CKE `1`。
+`cke_start`。当前支持已核对的双卡诊断配置 `[2,3]`、mission `6`。
+`cke_start` 必须来自实际安装资源，不是上层 `ckeStartId` 配置起点：两卡配置会先分配
+local-wait CKE，再分配 source CKE。本轮实际 source CKE 起点为 `334`，marker 等待 `342`。
 设备与运行目录没有隐式回退；运行目录已存在时停止，不能以新调用掩盖未知的上次执行效果。
 
 查询前取得本机会话约定的 host/device 锁并核对设备进程占用。完整日志留在部署仓库的
