@@ -16,9 +16,10 @@ from resume_deploy import FIRST, SECOND
 DEPLOYMENT = "/var/tmp/tilexr-ep16-1fe52041/ep16-deploy-c2f5bbe4e6"
 SSH_OPTIONS = ["-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes", "-o", "ConnectTimeout=6"]
 SOURCE = Path(__file__).resolve().parent
+TOPOLOGY_DIRS = {FIRST: "topology-probe.J5kAuonX", SECOND: "topology-probe.as5NPjB2"}
 
 
-def install(client, peer):
+def install(client, host, peer):
     files = {
         name: (SOURCE / name).read_bytes()
         for name in ("hydra_launch.py", "run_suite.py", "prepare_rootinfo.py")
@@ -35,9 +36,12 @@ def install(client, peer):
             sftp.chmod(staging, 0o700)
             sftp.posix_rename(staging, target)
     copy = ["scp", "-p", "-q", *SSH_OPTIONS, *files, f"{peer}:{DEPLOYMENT}/"]
-    prepare = f"cd {shlex.quote(DEPLOYMENT)} && python3 prepare_rootinfo.py"
-    prepare_peer = shlex.join(["ssh", *SSH_OPTIONS, peer, prepare])
-    return run(client, f"cd {shlex.quote(DEPLOYMENT)} && {shlex.join(copy)} && ({prepare}) && {prepare_peer}", 90)
+    def prepare(target):
+        source = f"{TOPOLOGY_DIRS[target]}/generated-rootinfo.json"
+        return f"cd {shlex.quote(DEPLOYMENT)} && python3 prepare_rootinfo.py {shlex.quote(source)}"
+
+    prepare_peer = shlex.join(["ssh", *SSH_OPTIONS, peer, prepare(peer)])
+    return run(client, f"cd {shlex.quote(DEPLOYMENT)} && {shlex.join(copy)} && ({prepare(host)}) && {prepare_peer}", 90)
 
 
 def main():
@@ -60,7 +64,7 @@ def main():
             return 1
         with client:
             step = "stage_launch"
-            status, output = install(client, peer)
+            status, output = install(client, host, peer)
             if status:
                 print(json.dumps({"stage": step, "host": host, "peer": peer, "exit": status,
                                   "evidence": output.splitlines()[-6:]}), file=sys.stderr)
