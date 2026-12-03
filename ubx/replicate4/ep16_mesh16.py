@@ -1,4 +1,4 @@
-"""Build a pinned EP16 revision and run both synchronized 16-card MEM meshes."""
+"""Build a pinned EP16 revision and run equal-volume 16-card MEM exchanges."""
 import argparse
 import json
 from pathlib import Path, PurePosixPath
@@ -28,7 +28,7 @@ devices = tuple(range(16))
 cases = (1, 4, 8, 16, 32, 64, 128, 256)
 groups_by_path = {
     'mesh_4x4p': [[base + lane for lane in range(4)] for base in (0, 4, 8, 12)],
-    'mesh_2x8p': [[0, 1, 4, 5, 8, 9, 12, 13], [2, 3, 6, 7, 10, 11, 14, 15]],
+    'mesh_2x8p': [[0, 4, 8, 12], [1, 5, 9, 13], [2, 6, 10, 14], [3, 7, 11, 15]],
 }
 selected = tuple(groups_by_path) if requested_path == 'both' else (requested_path,)
 
@@ -73,17 +73,16 @@ for path in selected:
     assert set(map(int, summary[path])) == set(cases)
     groups = groups_by_path[path]
     targets = {rank: set(group) - {rank} for group in groups for rank in group}
-    peers = len(groups[0]) - 1
-    limit = 12 if peers == 3 else 8
     totals = {}
     for tokens in cases:
         row = summary[path][str(tokens)]
         assert tuple(row['devices']) == devices
         assert row['passed'] and row['clock_aligned'] and row['round_end_barrier'] and row['backend'] == 'mem'
         assert (row['warmup'], row['measured'], row['peer_groups']) == (10, 50, groups)
-        assert row['directed_paths'] == 16 * peers
-        assert row['total_bytes_per_round'] == 16 * peers * tokens * 4096
-        assert row['forwarders_per_rank'] == peers * min(tokens, limit)
+        assert row['directed_paths'] == 48
+        assert row['bytes_per_rank'] == 3 * tokens * 4096
+        assert row['total_bytes_per_round'] == 48 * tokens * 4096
+        assert row['forwarders_per_rank'] == 3 * min(tokens, 12)
         trace = json.loads((out / path / f'tokens{tokens}/first-hop.last.trace.json').read_text())
         lanes = {}
         for event in trace['traceEvents']:
@@ -98,7 +97,7 @@ for path in selected:
         totals[tokens] = [round(row['slowest_rank'][key], 3) for key in ('mean_us', 'p95_us')]
         totals[tokens].extend([round(row['aggregate_effective_GBps'], 3),
                                round(row['start_skew_us']['p95_us'], 3)])
-    result[path] = dict(groups=groups, directed_paths=16 * peers, cases=totals)
+    result[path] = dict(groups=groups, directed_paths=48, cases=totals)
 print(json.dumps(dict(revision=revision, warmup=10, measured=50, devices_idle_before_run=True,
     columns=['mean_us', 'p95_us', 'total_GBps', 'start_skew_p95_us'],
     experiments=result, result_dir=str(out)), separators=(',', ':')))
