@@ -64,25 +64,31 @@ def identity(pid):
         return None
 
 cleanup = {"term_sent": 0, "kill_sent": 0}
-occupied = occupying()
-assert all(pid > 1 and pid not in (os.getpid(), os.getppid()) for pid in occupied)
-original = {pid: identity(pid) for pid in occupied}
-for sig, label in ((signal.SIGTERM, "term_sent"), (signal.SIGKILL, "kill_sent")):
+terminated = set()
+for _ in range(10):
+    occupied = occupying()
+    if not occupied:
+        break
+    assert all(pid > 1 and pid not in (os.getpid(), os.getppid()) for pid in occupied)
     for pid in sorted(occupied):
-        if original[pid] is None or identity(pid) != original[pid]:
+        start_time = identity(pid)
+        if start_time is None:
+            continue
+        process = (pid, start_time)
+        sig, label = (signal.SIGKILL, "kill_sent") if process in terminated else (signal.SIGTERM, "term_sent")
+        if identity(pid) != start_time:
             continue
         try:
             os.kill(pid, sig)
             cleanup[label] += 1
+            terminated.add(process)
         except ProcessLookupError:
             pass
-    if not occupied:
-        break
     time.sleep(4)
-    occupied = occupying()
-    assert occupied <= original.keys(), "new process occupied the test cards during cleanup"
-assert not occupied, "test cards are still occupied"
+remaining = occupying()
+cleanup["remaining"] = len(remaining)
 (root / f"{out.name}-cleanup.json").write_text(json.dumps(cleanup))
+assert not remaining, f"test cards are still occupied by {len(remaining)} process(es)"
 
 offsets = [slot * 40 + offset for slot in range(2 * len(counts)) for offset in (0, 20)]
 offsets.extend(range(2 * len(counts) * 40, 2 * len(counts) * 40 + 2))
