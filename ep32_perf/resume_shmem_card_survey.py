@@ -10,11 +10,13 @@ import survey_shmem_pair_cards as survey
 
 def main():
     options = survey.arguments()
+    backend = options.get('backend', 'shmem')
+    assert backend in ['shmem', 'tilexr']
     pending = options.get('devices', [3, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15])
     assert len(pending) == len(set(pending)) and all(type(d) is int and 0 <= d < 16 for d in pending)
     run_id = uuid.uuid4().hex[:12]
-    receipt = pathlib.Path('shmem-card-survey-resume-' + run_id + '.json')
-    state = {'status': 'RUNNING', 'rows': [], 'pending': pending, 'attempt_receipts': []}
+    receipt = pathlib.Path(backend + '-card-survey-resume-' + run_id + '.json')
+    state = {'status': 'RUNNING', 'backend': backend, 'rows': [], 'pending': pending, 'attempt_receipts': []}
     deadline = time.monotonic() + 6600
     for attempt in range(1, 56):
         if time.monotonic() + 500 >= deadline:
@@ -24,7 +26,7 @@ def main():
         receipt.write_text(json.dumps(state, indent=2))
         with pathlib.Path('shmem-card-survey-resume-' + run_id + '-' + str(attempt) + '.log').open('x') as log:
             with contextlib.redirect_stdout(log):
-                result = survey.main({'devices': pending[:1]})
+                result = survey.main({'devices': pending[:1], 'backend': backend})
         state['attempt_receipts'].append(result['receipt'])
         for row in result['rows']:
             if row['status'] in ['PASS', 'FAIL']:
@@ -54,7 +56,7 @@ def main():
     receipt.write_text(json.dumps(state, indent=2))
     print(json.dumps({'survey_status': state['status'], 'receipt': str(receipt),
                       'rows': [{'device': r['device'], 'status': r['status']} for r in state['rows']],
-                      'pending': pending, 'poll_seconds': 120, 'tilexr_library_used': False}))
+                      'pending': pending, 'poll_seconds': 120, 'tilexr_library_used': backend == 'tilexr'}))
 
 
 if __name__ == '__main__':

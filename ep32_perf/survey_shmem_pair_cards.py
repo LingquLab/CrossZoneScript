@@ -25,7 +25,7 @@ def arguments():
     return json.loads(sys.argv[1]) if len(sys.argv) > 1 else {}
 
 
-def source_for(device, status_file):
+def source_for(device, status_file, backend='shmem'):
     source = (HERE / 'run_newpair_tilexr_link.py').read_text()
     changes = {
         "guard=(HERE/'guard_finish_on_foreign.py').read_text()":
@@ -41,6 +41,12 @@ def source_for(device, status_file):
         # Do not wait or launch when another user is occupying any guarded card.
         'time.monotonic()+3600': 'time.monotonic()',
     }
+    if backend == 'tilexr':
+        changes.pop("s.get('completed')==512")
+        executable = "[build+'/bench-build/bench',str(rank),'0','512','512','2','0',build+'/bench-build/bench_kernel.o','--run','1']"
+        changes[executable] = executable.replace("str(rank),'0'", "str(rank),'" + str(device) + "'")
+        library = "build+'/install/lib:/root/deepep-validation-6473-newpair-v1/comm/lib:/usr/local/Ascend/cann-9.2.T101/lib64:/usr/local/Ascend/driver/lib64/driver'"
+        changes[library] = "build+'/install/lib:/usr/local/Ascend/cann-9.2.T101/lib64:/usr/local/Ascend/driver/lib64/driver'"
     for old, new in changes.items():
         assert old in source, old
         source = source.replace(old, new)
@@ -54,7 +60,7 @@ launcher=root/'guard-active-once/launcher.log'
 out={'host':HOST,'diagnostics':[]}
 if launcher.is_file():
     lines=launcher.read_text(errors='replace').splitlines()
-    out['diagnostics']=[s[:220] for s in lines if 'SHMEM_PROBE' in s][-2:]
+    out['diagnostics']=[s[:260] for s in lines if 'SHMEM_PROBE' in s or re.search(r'RDMA.*failed|MATCHED_FAIL',s)][-4:]
     anchor=launcher.stat().st_mtime
     p=pathlib.Path('/root/ascend/log/debug/plog')
     files=sorted((f for f in p.glob('plog*.log') if abs(f.stat().st_mtime-anchor)<180),key=lambda f:f.stat().st_mtime,reverse=True)[:10]
@@ -64,7 +70,7 @@ if launcher.is_file():
             stream.seek(max(0,f.stat().st_size-1048576))
             text=stream.read(1048576).decode(errors='replace')
         for line in text.splitlines():
-            if '(probe)' not in line and ',probe)' not in line: continue
+            if not re.search(r',(?:probe|bench)\)',line): continue
             if re.search(r'DlHalResAddrMapV2|RsNdaCreateQpExtend|Res map failed|Res addr map fail',line):
                 errors.append(line[:300])
     out['vendor_errors']=errors[:3]
@@ -73,14 +79,18 @@ print(json.dumps(out))
 
 
 def main(options=None):
-    devices = (arguments() if options is None else options).get('devices', list(range(16)))
+    options = arguments() if options is None else options
+    devices = options.get('devices', list(range(16)))
+    backend = options.get('backend', 'shmem')
+    assert backend in ['shmem', 'tilexr']
     assert devices and len(devices) <= 16
     assert len(set(devices)) == len(devices)
     assert all(type(d) is int and 0 <= d < 16 for d in devices)
     run_id = uuid.uuid4().hex[:12]
-    receipt = pathlib.Path('shmem-card-survey-' + run_id + '.json')
+    receipt = pathlib.Path(backend + '-card-survey-' + run_id + '.json')
     state = {'survey_status': 'RUNNING', 'devices': devices, 'rows': [],
-             'test': 'independent_SHMEM_ROCE_init_finalize', 'tilexr_library_used': False}
+             'test': 'independent_SHMEM_ROCE_init_finalize' if backend == 'shmem' else 'TileXR_AIV_RDMA_bidirectional_correctness',
+             'tilexr_library_used': backend == 'tilexr'}
     receipt.write_text(json.dumps(state, indent=2))
     shared = pathlib.Path('D:/code-project/harness/plugins/cross-zone-development/.state/b62d45ee-064f-4028-a400-c89df48a7829')
     helper = runpy.run_path(str(shared / 'productfa10-performance-driver.py'))
@@ -98,7 +108,7 @@ def main(options=None):
         sf = pathlib.Path('shmem-card-survey-' + run_id + '-dev' + str(device) + '-status.json')
         ns = {'__name__': 'shmem_survey_case', '__file__': str(HERE / 'run_newpair_tilexr_link.py'),
               'patch_guard': patch_guard}
-        exec(compile(source_for(device, sf), 'shmem-survey-case.py', 'exec'), ns)
+        exec(compile(source_for(device, sf, backend), 'guarded-survey-case.py', 'exec'), ns)
         failure = None
         with pathlib.Path(str(sf) + '.controller.log').open('x', encoding='utf-8') as log:
             try:
@@ -147,7 +157,7 @@ def main(options=None):
             item['reason'] = row.get('reason') or 'Initialization/finalization test failed; inspect saved evidence'
         compact.append(item)
     print(json.dumps({'survey_status': state['survey_status'], 'receipt': str(receipt),
-                      'hosts': HOSTS, 'rows': compact, 'tilexr_library_used': False}))
+                      'hosts': HOSTS, 'rows': compact, 'tilexr_library_used': backend == 'tilexr'}))
     state['receipt'] = str(receipt)
     return state
 
