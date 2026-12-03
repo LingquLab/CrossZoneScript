@@ -8,7 +8,7 @@ import signal
 import subprocess
 
 
-COMMIT='7c19daf1cc1719ca898e1dc11a54f6450142b35c'
+COMMIT='d33dba9f6536ad3e3fe328117e75f0dd01d67d3d'
 PROXY='http://141.1.209.5:9999'
 
 

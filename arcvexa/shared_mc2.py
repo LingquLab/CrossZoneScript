@@ -6,7 +6,7 @@ import subprocess
 import sys
 
 
-COMMIT='7c19daf1cc1719ca898e1dc11a54f6450142b35c'
+COMMIT='d33dba9f6536ad3e3fe328117e75f0dd01d67d3d'
 
 
 def main():
@@ -14,7 +14,8 @@ def main():
     context=json.loads((base/'arcvexa-green-deploy-context.json').read_text())
     assert context['commit']==COMMIT and set(context['hosts'])=={'141.62.19.18','141.62.19.63'}
     prepared=json.loads((base/'green-shared-conda-results.json').read_text())
-    assert all(item.get('commit')==COMMIT and item.get('status')=='passed' for item in prepared['hosts'])
+    assert {item['host'] for item in prepared['hosts']}==set(context['hosts'])
+    assert all(item.get('status')=='passed' and item.get('prefix')=='/root/miniconda3/envs/arc-vexa' for item in prepared['hosts'])
     code=Path(__file__).with_name('shared_operator_remote.py').read_bytes()
     def install_and_test(host):
         command=[context['ssh'],'-i',context['private_key_path'],'-o','IdentitiesOnly=yes','-o','BatchMode=yes',

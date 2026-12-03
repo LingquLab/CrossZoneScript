@@ -11,7 +11,7 @@ import subprocess
 import sys
 
 
-COMMIT='7c19daf1cc1719ca898e1dc11a54f6450142b35c'
+COMMIT='d33dba9f6536ad3e3fe328117e75f0dd01d67d3d'
 PROXY='http://141.1.209.5:9999'
 
 
@@ -81,7 +81,7 @@ def main():
             if code:
                 raise subprocess.CalledProcessError(code,'shared-'+backend+'-install')
             stage='verify_dependencies'
-            run([python,'-m','pip','check'],timeout=60)
+            run([python,'-I','-m','pip','check'],timeout=60)
             result['installation_passed']=True
             stage='import_api'
             activate=['bash','-c','source /usr/local/Ascend/cann-9.2.0/set_env.sh >/dev/null && exec "$@"','arcvexa-check']
