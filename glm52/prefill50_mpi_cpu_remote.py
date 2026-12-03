@@ -192,9 +192,9 @@ def server(config):
         with socket.socket() as listener:
             listener.bind(('4.30.12.153', config['port']))
             listener.listen(4)
-            listener.settimeout(170)
+            listener.settimeout(310 if config.get('kernel_launch_requested') else 110)
             (WORK / 'server-ready.json').write_text(json.dumps({'pid': os.getpid(), 'port': config['port']}))
-            deadline = time.monotonic() + 170
+            deadline = time.monotonic() + (310 if config.get('kernel_launch_requested') else 110)
             while time.monotonic() < deadline:
                 listener.settimeout(max(0.1, deadline - time.monotonic()))
                 connection, address = listener.accept()
@@ -259,7 +259,7 @@ def launch(config):
         with (WORK / 'launcher.stdout').open('wb') as out, (WORK / 'launcher.stderr').open('wb') as err:
             child = subprocess.Popen(command, env=env, stdin=subprocess.DEVNULL, stdout=out, stderr=err, start_new_session=True)
             try:
-                code = child.wait(timeout=120 if config.get('kernel_launch_requested') else 55)
+                code = child.wait(timeout=260 if config.get('kernel_launch_requested') else 55)
             except subprocess.TimeoutExpired:
                 os.killpg(child.pid, signal.SIGTERM)
                 try:
@@ -297,7 +297,7 @@ def main():
             name, value = entry.decode().split('=', 1)
             if name in ('PATH', 'LD_LIBRARY_PATH', 'PYTHONPATH') or name.startswith(('ASCEND_', 'CANN_', 'HCCL_', 'TOOLCHAIN_')):
                 os.environ[name] = value
-        os.environ.update({'LD_LIBRARY_PATH': '/usr/local/Ascend/driver/lib64/driver:/usr/local/openmpi/lib:' + os.environ.get('LD_LIBRARY_PATH', ''), 'HCCL_IF_IP': config['ip'], 'HCCL_SOCKET_IFNAME': 'ens0f0', 'HCCL_CONNECT_TIMEOUT': '40', 'HCCL_EXEC_TIMEOUT': '40', 'HCCL_BUFFSIZE': '2048', 'GLM52_MPI_OWNED_RUN': str(WORK)})
+        os.environ.update({'LD_LIBRARY_PATH': '/usr/local/Ascend/driver/lib64/driver:/usr/local/openmpi/lib:' + os.environ.get('LD_LIBRARY_PATH', ''), 'HCCL_IF_IP': config['ip'], 'HCCL_SOCKET_IFNAME': 'ens0f0', 'HCCL_CONNECT_TIMEOUT': '180', 'HCCL_EXEC_TIMEOUT': '180', 'HCCL_BUFFSIZE': '2048', 'GLM52_MPI_OWNED_RUN': str(WORK)})
     if sys.argv[1:] == ['server']:
         server(config)
         return True
