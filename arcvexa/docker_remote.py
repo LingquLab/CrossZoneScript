@@ -277,6 +277,9 @@ def main():
                     result["container"] = name
                     container = ["bash", source / "tools/docker/container.sh", "exec", "--name", name, "--"]
                     stage = "container_cpu_cli"
+                    revision_probe = "from pathlib import Path; import sys; assert Path('REVISION').read_text().strip() == sys.argv[1]"
+                    run(container + ["timeout", "60", "python", "-c", revision_probe, candidate], timeout=90)
+                    result["runtime_revision_verified"] = True
                     run(container + ["timeout", "60", "python", "arcvexa", "list"], timeout=90)
                     run(container + ["timeout", "60", "python", "arcvexa", "inputs", "preset", "--suite", "smoke", "--plan"], timeout=90)
                     result["cpu_cli_passed"] = True
@@ -293,8 +296,13 @@ def main():
                     probe = "import torch_npu; assert callable(torch_npu.npu_moe_distribute_dispatch_v2); assert callable(torch_npu.npu_moe_distribute_combine_v2)"
                     run(container + ["timeout", "90", "python", "-c", probe], timeout=120)
                     result["api_import_passed"] = True
-                    stage = "mc2_ep2_smoke"
                     (data / "scripts").mkdir(parents=True, exist_ok=True)
+                    versions_probe = ("import json; from pathlib import Path; import torch,torch_npu,numpy; "
+                        "Path('/opt/arcvexa/run/scripts/mc2-container-versions.json').write_text(json.dumps(dict("
+                        "torch=torch.__version__,torch_npu=torch_npu.__version__,numpy=numpy.__version__)))")
+                    run(container + ["timeout", "90", "python", "-c", versions_probe], timeout=120)
+                    result["versions"] = read_json(data / "scripts/mc2-container-versions.json")
+                    stage = "mc2_ep2_smoke"
                     case = dict(name="docker-mc2-balanced-ep2", workload="mc2", operation="dispatch-combine", timeout=540,
                         input=dict(source="synthetic", tokens_per_rank=32, hidden_size=4096, num_experts=4, topk=1,
                                    dtype="bfloat16", seed=20261203, weights="uniform", routing=dict(pattern="balanced", distinct_ranks=True)),
