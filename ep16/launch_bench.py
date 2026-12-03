@@ -1,6 +1,5 @@
 """Stage the session launch scripts and execute the full EP16 matrix."""
 
-from concurrent.futures import ThreadPoolExecutor
 import json
 import logging
 import os
@@ -15,31 +14,30 @@ from dpapi import dpapi_transform
 from resume_deploy import FIRST, SECOND
 
 DEPLOYMENT = "/var/tmp/tilexr-ep16-1fe52041/ep16-deploy-c2f5bbe4e6"
-HOST_NAMES = ("B01-CPU1", "B01-CPU2")
+SSH_OPTIONS = ["-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes", "-o", "ConnectTimeout=6"]
 SOURCE = Path(__file__).resolve().parent
 
 
-def install(host, credentials):
-    try:
-        with connect(host, credentials[host]) as client, client.open_sftp() as sftp:
-            sftp.get_channel().settimeout(30)
-            for name in ("hydra_launch.py", "run_suite.py", "prepare_rootinfo.py"):
-                path = f"{DEPLOYMENT}/{name}"
-                staging = path + ".staged"
-                with sftp.open(staging, "wb") as stream:
-                    stream.write((SOURCE / name).read_bytes())
-                sftp.chmod(staging, 0o700)
-                sftp.posix_rename(staging, path)
-            with sftp.open(f"{DEPLOYMENT}/hostnames.json", "wb") as stream:
-                stream.write(json.dumps(HOST_NAMES).encode("ascii"))
-            with sftp.open(f"{DEPLOYMENT}/ep16.hostfile", "wb") as stream:
-                stream.write(f"{FIRST} slots=8\n{SECOND} slots=8\n".encode("ascii"))
-            command = f"cd {shlex.quote(DEPLOYMENT)} && python3 prepare_rootinfo.py"
-            status, evidence = run(client, command, 20)
-        return {"host": host, "status": "ready" if not status else "rootinfo",
-                "rootinfo": evidence.splitlines()[:4]}
-    except (OSError, ValueError, KeyError, paramiko.SSHException) as error:
-        return {"host": host, "status": type(error).__name__}
+def install(client, peer):
+    files = {
+        name: (SOURCE / name).read_bytes()
+        for name in ("hydra_launch.py", "run_suite.py", "prepare_rootinfo.py")
+    }
+    files["hostnames.json"] = json.dumps(["B01-CPU1", "B01-CPU2"]).encode("ascii")
+    files["ep16.hostfile"] = f"{FIRST} slots=8\n{SECOND} slots=8\n".encode("ascii")
+    with client.open_sftp() as sftp:
+        sftp.get_channel().settimeout(30)
+        for name, data in files.items():
+            target = f"{DEPLOYMENT}/{name}"
+            staging = target + ".staged"
+            with sftp.open(staging, "wb") as stream:
+                stream.write(data)
+            sftp.chmod(staging, 0o700)
+            sftp.posix_rename(staging, target)
+    copy = ["scp", "-p", "-q", *SSH_OPTIONS, *files, f"{peer}:{DEPLOYMENT}/"]
+    prepare = f"cd {shlex.quote(DEPLOYMENT)} && python3 prepare_rootinfo.py"
+    prepare_peer = shlex.join(["ssh", *SSH_OPTIONS, peer, prepare])
+    return run(client, f"cd {shlex.quote(DEPLOYMENT)} && {shlex.join(copy)} && ({prepare}) && {prepare_peer}", 90)
 
 
 def main():
@@ -49,16 +47,28 @@ def main():
     try:
         path = Path(os.environ["LOCALAPPDATA"]) / "GreenSSH" / "credentials.dpapi"
         credentials = json.loads(dpapi_transform(path.read_bytes(), encrypt=False))
-        step = "stage_launch"
-        with ThreadPoolExecutor(max_workers=2) as pool:
-            jobs = [pool.submit(install, host, credentials) for host in (FIRST, SECOND)]
-            stages = [job.result() for job in jobs]
-        if any(stage["status"] != "ready" for stage in stages):
-            print(json.dumps(stages), file=sys.stderr)
+        step = "connect"
+        failures = []
+        for host, peer in ((FIRST, SECOND), (SECOND, FIRST)):
+            try:
+                client = connect(host, credentials[host])
+                break
+            except (OSError, paramiko.SSHException) as error:
+                failures.append({"host": host, "error": type(error).__name__})
+        else:
+            print(json.dumps({"stage": step, "attempts": failures}), file=sys.stderr)
             return 1
-        step = "run_suite"
-        with connect(FIRST, credentials[FIRST]) as client:
+        with client:
+            step = "stage_launch"
+            status, output = install(client, peer)
+            if status:
+                print(json.dumps({"stage": step, "host": host, "peer": peer, "exit": status,
+                                  "evidence": output.splitlines()[-6:]}), file=sys.stderr)
+                return 1
+            step = "run_suite"
             command = shlex.join(["timeout", "-k", "20s", "7140s", "python3", f"{DEPLOYMENT}/run_suite.py"])
+            if host != FIRST:
+                command = shlex.join(["ssh", *SSH_OPTIONS, FIRST, command])
             status, output = run(client, command, 7170)
         print(output.strip(), file=sys.stderr if status else sys.stdout)
         return int(bool(status))
