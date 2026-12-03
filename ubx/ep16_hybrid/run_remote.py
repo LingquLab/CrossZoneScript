@@ -132,8 +132,8 @@ assert {event['pid'] for event in events if event['name']=='Round barrier'} == s
 spans = {name: [event['dur'] for event in events if event['name']==name] for name in
          ('WQE write to doorbell', 'Doorbell to tail CQE')}
 assert all(spans.values())
-doorbells = [event['ts'] for event in events if event.get('name') == 'event_109'
-             and 28 <= event['tid'] < 40]
+doorbells = list({(event['pid'], event['tid']): event['ts'] for event in events
+                  if event.get('name') == 'event_109' and 28 <= event['tid'] < 40}.values())
 assert len(doorbells) == len(spans['Doorbell to tail CQE'])
 planning = defaultdict(dict)
 for event in events:

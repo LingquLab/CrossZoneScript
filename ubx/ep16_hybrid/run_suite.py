@@ -25,6 +25,9 @@ def main():
             proc = subprocess.run([sys.executable, str(runner), '--args-file', str(case_args)],
                 capture_output=True, timeout=1520)
             row = json.loads(proc.stdout)
+            row.pop('revision', None)
+            if 'plan_us_mean_max' in row:
+                row['rdma_plan_us_mean_max'] = row.pop('plan_us_mean_max')['rdma']
             row.update(bs=size, exit=proc.returncode)
             results.append(row)
             failed |= proc.returncode != 0
