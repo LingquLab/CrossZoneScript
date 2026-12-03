@@ -1,0 +1,145 @@
+"""保留固定镜像，仅增加URMA字符设备映射验证SetDevice；退出停止本次临时容器。"""
+import datetime
+import json
+import os
+from pathlib import Path
+import signal
+import subprocess
+import sys
+
+CANDIDATE = "8b395cbbbc3ac57cb6d6cd8ab869338238e3efaa"
+ROOT = Path("/home/c00996840/ai/ArcVexa")
+
+
+def main():
+    state = ROOT / ".arcvexa/docker-validation" / CANDIDATE
+    name = "arc-vexa-docker-" + CANDIDATE[:12] + "-urma-device-probe"
+    original_name = "arc-vexa-docker-" + CANDIDATE[:12]
+    receipt = state / "urma-device-probe.json"
+    stage = "validate_scope"
+    result = dict(status="failed", candidate=CANDIDATE, phase="urma_device_probe", operator_tests_run=False,
+                  npu_tests_run=False, image_rebuilt=False, source_modified=False, container=name)
+    log = None
+    claimed = False
+    owned_container = False
+
+    def run(argv, timeout=60, capture=False, allowed=(0,)):
+        process = subprocess.Popen(list(map(str, argv)), cwd=ROOT, stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE if capture else log, stderr=log, start_new_session=True)
+        try:
+            out, _ = process.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            os.killpg(process.pid, signal.SIGTERM)
+            try:
+                process.communicate(timeout=15)
+            except subprocess.TimeoutExpired:
+                os.killpg(process.pid, signal.SIGKILL)
+                process.communicate(timeout=15)
+            raise
+        if process.returncode not in allowed:
+            raise subprocess.CalledProcessError(process.returncode, "scoped-urma-device-probe-command")
+        return process.returncode, out.decode().strip() if capture else ""
+
+    def occupancy():
+        inventory = dict(version=1, defaults=dict(devices=[0, 1], probe_timeout_seconds=15),
+                         environments=[dict(name="urma-probe-local", ssh="local")])
+        checker = ROOT / ".arcvexa/packages/docker" / CANDIDATE[:12] / "unpacked/check_npu_status.py"
+        process = subprocess.run([sys.executable, str(checker), "-"], input=json.dumps(inventory).encode(),
+                                 stdout=subprocess.PIPE, stderr=log, timeout=60)
+        assert process.returncode in (0, 1, 3)
+        observed = json.loads(process.stdout)
+        compact = [dict(id=item["id"], state=item["state"]) for item in observed["environments"][0]["devices"]]
+        return process.returncode == 0 and observed["safe_to_use"], compact
+
+    try:
+        assert os.geteuid() == 0 and state.is_dir() and not state.is_symlink()
+        assert not receipt.exists(), "probe_already_attempted_requires_inspection"
+        stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+        log_path = ROOT / "run/scripts" / ("green-docker-urma-device-probe_" + stamp + ".log")
+        log = log_path.open("ab")
+        result["logs"] = str(log_path)
+        previous = json.loads((state / "smoke.json").read_text())
+        assert previous["status"] == "failed" and previous["failed_stage"] == "mc2_ep2_smoke"
+        assert previous["api_import_passed"] and previous["owned_container_stopped"]
+        _, text = run(["docker", "container", "inspect", original_name], capture=True)
+        original = json.loads(text)[0]
+        assert original["State"]["Status"] == "exited" and original["Image"] == previous["image_id"]
+        code, _ = run(["docker", "container", "inspect", name], capture=True, allowed=(0, 1))
+        assert code == 1, "probe_container_already_exists"
+        stage = "occupancy_before"
+        idle, observed = occupancy()
+        result["pre_test_occupancy"] = observed
+        assert idle, "selected_devices_not_idle"
+        with receipt.open("x", encoding="utf-8") as output:
+            json.dump(dict(result, status="started"), output)
+        claimed = True
+        stage = "create_container_with_only_urma_device_addition"
+        data = ROOT / "run/docker" / (CANDIDATE[:12] + "-urma-device-probe")
+        assert not data.is_symlink()
+        data.mkdir(exist_ok=True)
+        command = ["docker", "run", "--detach", "--name", name, "--workdir", "/opt/arcvexa", "--network", "host", "--ipc", "host"]
+        allowed_mounts = {"/opt/arcvexa/run", "/usr/local/Ascend/driver", "/usr/local/dcmi", "/usr/local/bin/npu-smi",
+                          "/opt/arcvexa-host-libs/urma/liburma.so.0", "/opt/arcvexa-host-libs/urma/liburma_common.so.0", "/usr/lib64/urma"}
+        for mounted in original["Mounts"]:
+            destination = mounted["Destination"]
+            assert destination in allowed_mounts
+            source = str(data) if destination == "/opt/arcvexa/run" else mounted["Source"]
+            assert destination == "/opt/arcvexa/run" or not mounted["RW"]
+            suffix = "" if mounted["RW"] else ",readonly"
+            command += ["--mount", "type=bind,src=" + source + ",dst=" + destination + suffix]
+        devices = original["HostConfig"]["Devices"]
+        assert {item["PathOnHost"] for item in devices} == {"/dev/davinci0", "/dev/davinci1", "/dev/davinci_manager", "/dev/hisi_hdc"}
+        for device in devices:
+            assert device["PathOnHost"] == device["PathInContainer"] and device["CgroupPermissions"] == "rwm"
+            command += ["--device", device["PathOnHost"] + ":" + device["PathInContainer"]]
+        added = sorted(path for path in Path("/dev/uburma").glob("*") if path.is_char_device())
+        assert added and len(added) <= 32
+        for path in added:
+            command += ["--device", str(path) + ":" + str(path)]
+        result.update(added_urma_devices=list(map(str, added)), image_id=previous["image_id"])
+        command += [previous["image_id"], "sleep", "infinity"]
+        owned_container = True
+        run(command, timeout=90)
+        _, text = run(["docker", "container", "inspect", name], capture=True)
+        created = json.loads(text)[0]
+        assert created["Image"] == previous["image_id"] and not created["HostConfig"]["Privileged"]
+        result["npu_tests_run"] = True
+        result["devices_passed"] = []
+        for device in (0, 1):
+            stage = "set_device_" + str(device)
+            probe = "import sys,torch,torch_npu; torch.npu.set_device(int(sys.argv[1])); print('SetDevice passed',sys.argv[1])"
+            run(["docker", "exec", name, "bash", "/opt/arcvexa/tools/docker/entrypoint.sh", "timeout",
+                 "--signal=TERM", "--kill-after=20s", "180", "python", "-c", probe, str(device)], timeout=210)
+            result["devices_passed"].append(device)
+        result["status"] = "passed"
+    except Exception as error:
+        result.update(status="failed", failed_stage=stage, error_type=type(error).__name__,
+                      exit_code=getattr(error, "returncode", None), partial_work_preserved=True)
+    finally:
+        if owned_container:
+            try:
+                run(["docker", "stop", "--time", "20", name], timeout=60)
+                result["owned_container_stopped"] = True
+            except Exception as error:
+                result.update(status="failed", cleanup_error_type=type(error).__name__, owned_container_stopped=False)
+        if log:
+            try:
+                idle, observed = occupancy()
+                result["post_test_occupancy"] = observed
+                if not idle:
+                    result.update(status="failed", occupancy_after_failed=True)
+            except Exception as error:
+                result.update(status="failed", occupancy_error_type=type(error).__name__)
+        if claimed:
+            temporary = receipt.with_suffix(".tmp")
+            temporary.write_text(json.dumps(result, indent=2), encoding="utf-8")
+            os.replace(temporary, receipt)
+        if log:
+            log.close()
+            (ROOT / "run/scripts/green-docker-urma-device-probe_final.log").write_bytes(log_path.read_bytes())
+        print(json.dumps(result, ensure_ascii=True))
+    return 0 if result["status"] == "passed" else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
