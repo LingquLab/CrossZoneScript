@@ -7,6 +7,7 @@ import re
 import shlex
 import subprocess
 import sys
+import tarfile
 import tempfile
 
 REPOSITORY = "https://github.com/LingquLab/TileXR.git"
@@ -52,20 +53,15 @@ def stage(revision, workspace, log):
     run([sys.executable, "-B", str(source / "tools/collectives/memory_sst/memory_sst.py"),
          "stage", "--revision", revision, "--output", str(memory_lock)],
         log, 90, stdout=subprocess.DEVNULL)
-    run(["tar", "-C", str(payload_root), "-xf", str(memory_lock / "source.tar")],
-        log, 90, stdout=subprocess.DEVNULL)
-    # Archive the submodules from their locked Git objects as well.
+    # Send Git archives unchanged. Linux extracts the archive member paths.
     for name in ("spdlog", "picojson"):
         module = source / "3rdparty" / name
         pointer = git(source, "rev-parse", revision + ":3rdparty/" + name)
         if git(module, "rev-parse", "HEAD") != pointer:
             raise ValueError("Submodule revision mismatch")
-        archive = workspace / f"{name}.tar"
+        archive = payload_root / f"{name}.tar"
         run(["git", "-C", str(module), "archive", "-o", str(archive), pointer],
             log, 90, stdout=subprocess.DEVNULL)
-        target = payload_root / "source" / "3rdparty" / name
-        target.mkdir(parents=True, exist_ok=True)
-        run(["tar", "-C", str(target), "-xf", str(archive)], log, 90, stdout=subprocess.DEVNULL)
     return payload_root
 
 
@@ -102,8 +98,9 @@ def main():
             if not re.fullmatch(r"/opt/tilexr-unified-[a-z-]+\.[A-Za-z0-9]+", bind):
                 raise ValueError("Unexpected bind path")
             archive = workspace / "payload.tar"
-            run(["tar", "-C", str(payload_root), "-cf", str(archive),
-                 "source", "source-lock", "memory/source-lock.json"], log, 120, stdout=subprocess.DEVNULL)
+            with tarfile.open(archive, "w", format=tarfile.PAX_FORMAT) as payload:
+                for path in sorted(payload_root.iterdir()):
+                    payload.add(path, arcname=path.name)
             with archive.open("rb") as payload:
                 remote("tar -xf - -C " + shlex.quote(bind), remote_errors, 420, stdin=payload)
             stage_name = phase

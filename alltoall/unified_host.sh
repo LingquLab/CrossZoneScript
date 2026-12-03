@@ -5,6 +5,10 @@ image=$2
 phase=$3
 revision=$4
 cd "$bind"
+tar -xf memory/source.tar
+for dependency in spdlog picojson; do
+    tar -xf "$dependency.tar" -C "source/3rdparty/$dependency"
+done
 name="tilexr-unified-${phase}-${bind##*.}"
 if [[ "$phase" == memory ]]; then
     cp memory/source-lock.json source-lock.json
