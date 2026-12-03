@@ -2,7 +2,7 @@
 import argparse
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import re
 import secrets
 import shlex
@@ -60,7 +60,7 @@ def run_case(checkout, work, case_path, settings):
     for stage, parameters in (
             ("verify", dict(cmake_build_dir="/work/build", cmake_build_log="/work/receipts/build.log")),
             ("abi", {}),
-            ("inspect", dict(library_dir=str(Path(UBUS).parent).replace("\\", "/"),
+            ("inspect", dict(library_dir=str(PurePosixPath(UBUS).parent),
                              inspection_output=environment))):
         arguments = [checkout / "scripts/run_alltoall_sim_kernel.py", stage]
         for key, value in dict(common, **parameters).items():
@@ -143,10 +143,10 @@ def main():
                     "/work/source-lock/SOURCE_LOCK.json", CANN_ENV, UBUS]), log, 45).decode().splitlines()]
             if any(case.name == "alltoall_full_sst.json" for case in cases):
                 stage = "full_asset"
+                assets = f"/work/{work.name}-full-suite-assets"
                 install = shlex.join(["docker", "exec", container, "python3", "-B",
-                    "/work/source/tools/collectives/sst/assets.py", "/work/full-assets.zip", "/work/full-suite-assets"])
-                remote(shlex.join(["test", "-f", bind + "/full-suite-assets/manifest.json"]) + " || " + install,
-                       log, 90)
+                    "/work/source/tools/collectives/sst/assets.py", "/work/full-assets.zip", assets])
+                remote(install, log, 90)
             settings = dict(inventory=inventory, cluster="sst30", host="server30", hostname=hostname,
                             container=name, container_id=container, image_id=IMAGE, sources="/work/source-lock",
                             runtime_commit=revision, source_lock_sha256=source_lock, cann_root=CANN_ROOT,
