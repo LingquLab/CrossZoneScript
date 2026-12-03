@@ -53,9 +53,9 @@ try:
             assert process.returncode == 0, 'Benchmark build or CPU mapping check failed; inspect saved build log'
     executables = []
     for path in BUILD.rglob('*'):
-        if path.is_file() and 'CMakeFiles' not in path.relative_to(BUILD).parts and os.access(path, os.X_OK) and path.stat().st_size > 1000:
+        if path.is_file() and path.suffix not in ('.so', '.a', '.o') and 'CMakeFiles' not in path.relative_to(BUILD).parts and os.access(path, os.X_OK) and path.stat().st_size > 1000:
             executables.append({'path': str(path.relative_to(WORK)), 'bytes': path.stat().st_size, 'sha256': hashlib.sha256(path.read_bytes()).hexdigest()})
-    assert executables
+    assert any(re.search(r'aiv|urma|tilexr', Path(row['path']).name, re.I) and not Path(row['path']).name.startswith('lib') for row in executables), 'Native communication benchmark executable missing'
     state.update(status='PASS', executables=executables[:12], cpu_mapping_check_passed=True)
 except Exception as error:
     state.update(status='FAIL', error_class=type(error).__name__)
