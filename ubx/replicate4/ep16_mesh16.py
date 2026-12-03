@@ -1,0 +1,139 @@
+"""Build a pinned EP16 revision and run both synchronized 16-card MEM meshes."""
+import argparse
+import json
+from pathlib import Path, PurePosixPath
+import re
+import shlex
+import sys
+
+import benchmark
+import ep16_performance
+
+RUN = r"""
+from concurrent.futures import ThreadPoolExecutor
+import json
+from pathlib import Path
+import re
+import socket
+import subprocess
+import sys
+import time
+
+root, revision, clock, requested_path, attempt = sys.argv[1:]
+root = Path(root)
+assert (root / 'build-revision').read_text().strip() == revision
+out = root / f'mesh16-{requested_path}-{attempt}'
+assert not out.exists(), 'prior mesh16 execution directory exists'
+devices = tuple(range(16))
+cases = (1, 4, 8, 16, 32, 64, 128, 256)
+groups_by_path = {
+    'mesh_4x4p': [[base + lane for lane in range(4)] for base in (0, 4, 8, 12)],
+    'mesh_2x8p': [[0, 1, 4, 5, 8, 9, 12, 13], [2, 3, 6, 7, 10, 11, 14, 15]],
+}
+selected = tuple(groups_by_path) if requested_path == 'both' else (requested_path,)
+
+deadline = time.monotonic() + 120
+with ThreadPoolExecutor(max_workers=len(devices)) as pool:
+    while True:
+        busy = [device for device, pids in zip(devices, pool.map(device_occupants, devices)) if pids]
+        if not busy or time.monotonic() >= deadline:
+            break
+        time.sleep(5)
+(root / f'{out.name}-occupancy.json').write_text(json.dumps({'busy': busy}))
+if busy:
+    raise RuntimeError(f'occupied NPUs after wait: {busy}')
+
+offsets = [slot * 40 + offset for slot in range(16) for offset in (0, 20, 30)]
+offsets.extend(range(640, 642))
+for port in range(17000, 48000, 800):
+    try:
+        for offset in offsets:
+            with socket.socket() as probe:
+                probe.bind(('127.0.0.1', port + offset))
+    except OSError:
+        continue
+    break
+else:
+    raise RuntimeError('no free mesh16 port set')
+
+runner = root / 'source/dispatch/dispatch-release/tests/hardware/run_ep16_first_hop.py'
+cmd = [sys.executable, str(runner), '--mesh16', '--build', str(root / 'dispatch-build'),
+       '--output', str(out), '--port', str(port), '--clock-install', clock]
+if requested_path != 'both':
+    cmd.extend(['--path', requested_path])
+with (root / f'{out.name}-controller.log').open('w') as log:
+    checked = subprocess.run(cmd, stdout=log, stderr=subprocess.STDOUT, timeout=1500)
+if checked.returncode:
+    raise RuntimeError(f'mesh16 controller exited {checked.returncode}')
+
+summary = json.loads((out / 'summary.json').read_text())
+assert set(summary) == set(selected)
+result = {}
+for path in selected:
+    assert set(map(int, summary[path])) == set(cases)
+    groups = groups_by_path[path]
+    targets = {rank: set(group) - {rank} for group in groups for rank in group}
+    peers = len(groups[0]) - 1
+    limit = 12 if peers == 3 else 8
+    totals = {}
+    for tokens in cases:
+        row = summary[path][str(tokens)]
+        assert tuple(row['devices']) == devices
+        assert row['passed'] and row['clock_aligned'] and row['round_end_barrier'] and row['backend'] == 'mem'
+        assert (row['warmup'], row['measured'], row['peer_groups']) == (10, 50, groups)
+        assert row['directed_paths'] == 16 * peers
+        assert row['total_bytes_per_round'] == 16 * peers * tokens * 4096
+        assert row['forwarders_per_rank'] == peers * min(tokens, limit)
+        trace = json.loads((out / path / f'tokens{tokens}/first-hop.last.trace.json').read_text())
+        lanes = {}
+        for event in trace['traceEvents']:
+            if event['ph'] != 'X':
+                continue
+            assert event['name'] == 'MTE3 send' and event['dur'] > 0
+            rank = event['pid']
+            peer, = event['args']['target_devices']
+            assert event['args']['round'] == 59 and peer in targets[rank]
+            lanes[rank, peer] = lanes.get((rank, peer), 0) + event['args']['bytes']
+        assert len(lanes) == row['directed_paths'] and set(lanes.values()) == {tokens * 4096}
+        totals[tokens] = [round(row['slowest_rank'][key], 3) for key in ('mean_us', 'p95_us')]
+        totals[tokens].extend([round(row['aggregate_effective_GBps'], 3),
+                               round(row['start_skew_us']['p95_us'], 3)])
+    result[path] = dict(groups=groups, directed_paths=16 * peers, cases=totals)
+print(json.dumps(dict(revision=revision, warmup=10, measured=50, devices_idle_before_run=True,
+    columns=['mean_us', 'p95_us', 'total_GBps', 'start_skew_p95_us'],
+    experiments=result, result_dir=str(out)), separators=(',', ':')))
+"""
+
+
+def run(args):
+    revision = args['revision']
+    assert re.fullmatch(r'[a-f0-9]{40}', revision)
+    path = args.get('path', 'both')
+    assert path in ('both', 'mesh_4x4p', 'mesh_2x8p')
+    attempt = int(args.get('attempt', 1))
+    assert attempt > 0
+    host = ep16_performance.DEFAULT_HOST
+    root = PurePosixPath(f'/root/ubx-ep16-mesh16-{revision[:7]}')
+    clock = ep16_performance.CLOCK_ROOT
+    ep16_performance.prepare(host, root, revision, clock, ('src/include',))
+    helpers = Path(__file__).with_name('run_remote.py').read_text(encoding='utf-8')
+    start = 'def device_occupants('
+    occupancy = start + helpers.split(start, 1)[1].split('\n\ndef occupants(', 1)[0]
+    payload = RUN.replace('deadline = time.monotonic()', occupancy + '\n\ndeadline = time.monotonic()', 1)
+    runtime = ep16_performance.RUNTIME
+    library = shlex.quote(f'{runtime}/lib:{runtime}/lib64:{root}/dispatch-build')
+    python = shlex.join(['python3', '-', str(root), revision, str(clock / 'clock-install'), path, str(attempt)])
+    shell = (f'source {shlex.quote(ep16_performance.TOOLKIT)} >/dev/null && '
+             f'export LD_LIBRARY_PATH={library}:"${{LD_LIBRARY_PATH:-}}" && exec {python}')
+    return json.loads(benchmark.ssh(host, shlex.join(['bash', '-lc', shell]), payload=payload.encode(),
+                                    timeout=1700, stage='EP16 mesh16 test'))
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--args-file', type=Path, required=True)
+    try:
+        print(json.dumps(run(json.loads(parser.parse_args().args_file.read_bytes())), separators=(',', ':')))
+    except Exception as error:
+        print(json.dumps(dict(error_type=type(error).__name__, detail=str(error)[:300])))
+        sys.exit(1)
