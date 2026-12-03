@@ -16,3 +16,11 @@ local-wait CKE，再分配 source CKE。本轮实际 source CKE 起点为 `334`�
 查询前取得本机会话约定的 host/device 锁并核对设备进程占用。完整日志留在部署仓库的
 `run/<run_id>/<hostname>` 下，只回传少量控制状态、查询及引用释放结果。
 静态 mission 标记或查询结束后短暂残留的进程记录，不单独证明原任务仍在运行或已安全释放。
+
+`compare_peer_endpoints.py` 复用本会话已保存的 r4 双卡控制器，固定 `5ff74887` 候选和
+`B01-CPU2` 的 2/3 卡。参数必须显式传入 `force_peer_endpoints=true` 和唯一 `run_id`；
+它只启用 SDK 已有的 `TILEXR_CCU_DIRECT_FORCE_PEER_ENDPOINTS`，另存本轮目录，保留原用例、
+占用检查、锁、超时和原生清理要求。历史未确认的清理状态不因此改写。
+该实验检验 Marker 本地完成等待是否局限于 legacy 端点路径；两卡保存 trace 的端点和 CCU
+均在 die 0，不能将缺少跨 die 配置直接认作根因。只回传路径、正确性和清理摘要，
+完整控制器、传输输出及结果 JSON 保留在绿区会话目录，不重复官方 HCCL 资格验证。
