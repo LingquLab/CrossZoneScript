@@ -36,7 +36,7 @@ def main(args):
         if not folder.is_dir():
             continue
         search = subprocess.run(['grep', '-R', '-n', '-E',
-                                 '207000|aclrtIpcMemSetAttr\(|ACL_RT_IPC_MEM_ATTR_ACCESS_LINK_UB_MULTI_PORT_PATH',
+                                 r'207000|aclrtIpcMemSetAttr\(|ACL_RT_IPC_MEM_ATTR_ACCESS_LINK_UB_MULTI_PORT_PATH',
                                  str(folder)], capture_output=True, timeout=20)
         matches.extend(search.stdout.decode(errors='replace').splitlines()[:12])
     result['installed_header_matches'] = matches[:9]
