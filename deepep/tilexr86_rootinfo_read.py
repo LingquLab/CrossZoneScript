@@ -17,7 +17,7 @@ def load(path):
     assert p.stat().st_size <= 16*1024*1024,'metadata file exceeds inspection bound'
     raw=p.read_bytes()
     return json.loads(raw),hashlib.sha256(raw).hexdigest()
-root_path=os.environ.get('TILEXR_UDMA_ROOTINFO_PATH') or '/etc/hccl_rootinfo.json'
+root_path=os.environ.get('TILEXR_INSPECT_ROOTINFO_PATH') or os.environ.get('TILEXR_UDMA_ROOTINFO_PATH') or '/etc/hccl_rootinfo.json'
 emit({'host':'90.90.93.86','read_only':True,'rootinfo_path':root_path,'rootinfo_exists':pathlib.Path(root_path).is_file(),'scope':'Host metadata only; no ACL initialization or kernel launch'})
 if not pathlib.Path(root_path).is_file():
     import time
@@ -41,10 +41,10 @@ if not pathlib.Path(root_path).is_file():
     raise SystemExit(0)
 root,root_sha=load(root_path)
 paths=[v['topo_file_path'] for v in objects(root,'topo_file_path')]
-assert paths and isinstance(paths[0],str)
-topo_path=pathlib.Path(paths[0])
-emit({'rootinfo_sha256':root_sha,'topology_path':str(topo_path),'topology_exists':topo_path.is_file()})
-topo,topo_sha=load(topo_path)
+topo_path=pathlib.Path(paths[0]) if paths and isinstance(paths[0],str) else None
+topo_exists=topo_path is not None and topo_path.is_file()
+emit({'rootinfo_sha256':root_sha,'topology_path':str(topo_path) if topo_path else None,'topology_exists':topo_exists,'root_keys':list(root)[:16] if isinstance(root,dict) else []})
+topo,topo_sha=load(topo_path) if topo_exists else ({},None)
 devices={}
 for value in objects(root,'device_id'):
     if 'local_id' not in value:continue
@@ -100,7 +100,8 @@ def main():
     inventory.write_text(json.dumps({'version': 1, 'clusters': {'rootinfo86': {
         'user': 'root', 'hosts': [{'name': 'node86', 'address': '90.90.93.86'}]}}}))
     # Send non-trivial remote logic through tssh stdin; no remote file writes.
-    script = "set -eu\n/usr/bin/python3 - <<'PY_ROOTINFO'\n" + REMOTE + "\nPY_ROOTINFO\n"
+    wrapper = 'import os,json\npayload=' + repr(REMOTE) + '\nfor path in ("/etc/hccl_rootInfo.json","/etc/new_hccl_rootinfo.json"):\n    os.environ["TILEXR_INSPECT_ROOTINFO_PATH"]=path\n    try: exec(compile(payload,"rootinfo-inspect","exec"),{})\n    except Exception as error: print(json.dumps({"rootinfo_path":path,"inspection_error":str(error)}),flush=True)\n'
+    script = "set -eu\n/usr/bin/python3 - <<'PY_ROOTINFO'\n" + wrapper + "\nPY_ROOTINFO\n"
     command = ['cmd.exe', '/d', '/c', str(artifact / 'tssh/tssh.cmd'),
                '-C', 'rootinfo86', '-c', str(inventory), '-I', '--timeout', '60', '--', 'bash', '-s']
     result = subprocess.run(command, input=script.encode(), capture_output=True, timeout=90)
@@ -109,7 +110,12 @@ def main():
     assert result.returncode == 0, 'read-only inspection failed; inspect saved rootinfo86 logs'
     output = result.stdout.decode('utf-8')
     assert len(result.stdout) < 50000
-    print(output, end='', flush=True)
+    for line in output.splitlines():
+        try:
+            value = json.loads(line)
+        except ValueError:
+            value = {'transport_line': line}
+        print(json.dumps(value), flush=True)
 
 
 if __name__ == '__main__':
