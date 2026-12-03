@@ -1,12 +1,15 @@
 """Build a pinned EP16 checkout and measure synchronized four-card URMA writes on .188."""
 import argparse
+import hashlib
 import json
 from pathlib import Path, PurePosixPath
 import re
 import shlex
 import sys
+import tempfile
 
 import benchmark
+import build
 import ep16_performance
 
 GROUPS = {"within_4p": (0, 1, 2, 3), "same_zone_across_4p": (0, 4, 8, 12)}
@@ -25,7 +28,7 @@ import subprocess
 import sys
 import time
 
-root, revision, clock, mode, phase, attempt = sys.argv[1:]
+root, revision, clock, mode, phase, attempt, runtime_revision = sys.argv[1:]
 root = Path(root)
 assert (root / "build-revision").read_text().strip() == revision
 out = root / f"urma-{phase}-{mode}-{attempt}"
@@ -70,7 +73,7 @@ def drop_non_udma_addresses(node):
         for child in node:
             drop_non_udma_addresses(child)
 
-def rootinfo_for_direct_links(path):
+def rootinfo_for_routes(path):
     info = json.loads(path.read_text())
     drop_non_udma_addresses(info)
     ranks = {int(rank["device_id"]): rank for rank in values_with_key(info, "device_id")}
@@ -80,9 +83,15 @@ def rootinfo_for_direct_links(path):
             raise RuntimeError(f"invalid remaining EID entries for device {rank['device_id']}")
         single_ports = [entry["ports"][0] for entry in eids if len(entry["ports"]) == 1]
         assert len(single_ports) == len(set(single_ports)), "ambiguous single-port EIDs"
-        for entry in eids:
-            if len(entry["ports"]) > 1:
-                entry["ports"] = [port for port in entry["ports"] if port not in single_ports]
+        if mode == "within_4p":
+            for entry in eids:
+                if len(entry["ports"]) > 1:
+                    entry["ports"] = [port for port in entry["ports"] if port not in single_ports]
+        else:
+            aggregate, = [entry for entry in eids if len(entry["ports"]) == 4]
+            for entry in eids:
+                if len(entry["ports"]) == 1 and entry["ports"][0] in aggregate["ports"]:
+                    entry["ports"] = []
     topo_path = Path(next(values_with_key(info, "topo_file_path"))["topo_file_path"])
     routes = {}
     for edge in values_with_key(json.loads(topo_path.read_text()), "local_a"):
@@ -95,14 +104,21 @@ def rootinfo_for_direct_links(path):
     for src in devices:
         ports = [port for eid in values_with_key(ranks[src], "addr") for port in eid["ports"]]
         for dst in devices:
-            if dst != src and ports.count(routes.get((local[src], local[dst]))) != 1:
+            if dst == src:
+                continue
+            route = routes.get((local[src], local[dst]))
+            if mode == "within_4p" and ports.count(route) != 1:
                 raise RuntimeError(f"RootInfo has no unique direct UDMA route for {src}->{dst}")
+            if mode == "same_zone_across_4p" and route is not None:
+                raise RuntimeError(f"unexpected direct link for UB_SW4 test {src}->{dst}")
     destination = root / f"{out.name}-rootinfo.json"
     destination.write_text(json.dumps(info))
     return destination
 
-rootinfo = rootinfo_for_direct_links(pick_rootinfo())
+rootinfo = rootinfo_for_routes(pick_rootinfo())
 os.environ["TILEXR_UDMA_ROOTINFO_PATH"] = str(rootinfo)
+if mode == "same_zone_across_4p":
+    os.environ["UBX_EP16_URMA_QP_ROUTE"] = "port_count:4"
 
 def occupying():
     with ThreadPoolExecutor(max_workers=len(devices)) as pool:
@@ -203,29 +219,104 @@ for token in counts:
         round(max(stat["wqe_to_doorbell"]["mean_us"] for stat in ranks), 3),
         round(max(stat["doorbell_to_cqe"]["mean_us"] for stat in ranks), 3),
     ]
-print(json.dumps(dict(revision=revision, mode=mode, devices=devices, warmup=warmup,
+print(json.dumps(dict(revision=revision, runtime_revision=runtime_revision, mode=mode, devices=devices, warmup=warmup,
     measured=measured, clock_aligned=True, round_end_barrier=True, cleanup=cleanup,
     cases=summary, rootinfo=str(rootinfo), result_dir=str(out)), separators=(",", ":")))
 '''
+
+RUNTIME_BUILD = r"""
+set -eo pipefail
+root=$1
+revision=$2
+toolkit=$3
+digest=$4
+phase=setup
+exec 3>&1 >"$root/build.log" 2>&1
+trap 'code=$?; printf "%s %s\n" "$phase" "$code" > "$root/build-status.txt"; exit "$code"' EXIT
+source "$toolkit"
+printf '%s  %s\n' "$digest" "$root/runtime-source.tar.gz" | sha256sum --check --status
+python3 - "$root/runtime-source.tar.gz" "$revision" <<'VERIFY'
+import sys
+import tarfile
+with tarfile.open(sys.argv[1], 'r:gz') as archive:
+    assert archive.pax_headers['comment'] == sys.argv[2]
+VERIFY
+phase=extract
+mkdir -p "$root/source"
+tar -xzf "$root/runtime-source.tar.gz" -C "$root/source"
+for dep in spdlog picojson; do
+    mkdir -p "$root/source/3rdparty/$dep"
+    tar -xzf "$root/$dep.tar.gz" -C "$root/source/3rdparty/$dep"
+done
+phase=build
+cmake -S "$root/source" -B "$root/build" -DCMAKE_BUILD_TYPE=Release \
+    -DBUILD_TESTING=OFF -DTILEXR_BUILD_TESTS=OFF -DTILEXR_BUILD_UNITEST=OFF \
+    -DTILEXR_BUILD_RDMA=ON -DCMAKE_INSTALL_PREFIX="$root/install"
+cmake --build "$root/build" -j8
+cmake --install "$root/build"
+phase=complete
+printf '%s\n' "$revision" > "$root/build-revision"
+printf '{"built":true}\n' >&3
+"""
+
+def prepare_runtime(host, revision):
+    assert re.fullmatch(r"[a-f0-9]{40}", revision)
+    root = PurePosixPath(f"/root/ubx-ep16-urma-runtime-{revision[:7]}")
+    installed = benchmark.ssh(host, f"if test -f {root}/build-revision; then cat {root}/build-revision; fi")
+    if installed:
+        assert installed.decode().strip() == revision
+        return root / "install"
+    with tempfile.TemporaryDirectory(prefix="ubx-urma-runtime-", dir=Path.cwd()) as temporary:
+        work = Path(temporary).resolve()
+        repository = work / "tilexr"
+        build.pin(repository, build.TILEXR, (revision,))
+        source = build.archive(work, repository, "runtime-source", revision)
+        archives = [source]
+        for name, origin in (("spdlog", "https://github.com/gabime/spdlog.git"),
+                             ("picojson", "https://github.com/kazuho/picojson.git")):
+            submodule = f"3rdparty/{name}"
+            metadata, path = build.git(repository, "ls-tree", revision, submodule).split("\t")
+            mode, kind, pinned = metadata.split()
+            assert (mode, kind, path) == ("160000", "commit", submodule)
+            checkout = work / name
+            build.pin(checkout, origin, (pinned,))
+            archives.append(build.archive(work, checkout, name, pinned))
+        benchmark.ssh(host, f"mkdir -p {root}")
+        for archive in archives:
+            build.remote(host, build.SSH.with_name("scp.exe"), str(archive),
+                         f"root@{host}:{root}/{archive.name}", timeout=300)
+        digest = hashlib.sha256(source.read_bytes()).hexdigest()
+        command = shlex.join(["bash", "-s", "--", str(root), revision, ep16_performance.TOOLKIT, digest])
+        receipt = json.loads(benchmark.ssh(host, command, payload=RUNTIME_BUILD.encode(),
+                                          timeout=1200, stage="EP16 switched-route runtime build"))
+        assert receipt["built"]
+    return root / "install"
 
 def run(args):
     revision = args["revision"]
     assert re.fullmatch(r"[a-f0-9]{40}", revision)
     mode, phase = args["mode"], args["phase"]
-    assert mode in GROUPS and phase in ("smoke", "full")
+    assert mode in GROUPS and phase in ("build", "smoke", "full")
     attempt = int(args.get("attempt", 1))
     assert attempt >= 1
     host = ep16_performance.DEFAULT_HOST
     root = PurePosixPath(f"/root/ubx-ep16-urma-{revision[:7]}")
     clock_root = ep16_performance.CLOCK_ROOT
-    ep16_performance.prepare(host, root, revision, clock_root, ("src/include",))
+    runtime_revision = args.get("runtime_revision", build.RUNTIME)
+    runtime = ep16_performance.RUNTIME
+    if mode == "same_zone_across_4p":
+        assert runtime_revision != build.RUNTIME, "cross-group test needs the switched-route runtime"
+        runtime = prepare_runtime(host, runtime_revision)
+    ep16_performance.prepare(host, root, revision, clock_root, ("src/include",), runtime)
+    if phase == "build":
+        return dict(built=True, revision=revision, runtime_revision=runtime_revision)
     helpers = Path(__file__).with_name("run_remote.py").read_text(encoding="utf-8")
     stage = "def device_occupants("
     helper = stage + helpers.split(stage, 1)[1].split("\n\ndef occupants(", 1)[0]
     payload = (RUN.replace("def occupying():", helper + "\n\ndef occupying():", 1)).encode()
-    library = shlex.quote(f"{ep16_performance.RUNTIME}/lib:{ep16_performance.RUNTIME}/lib64:{root}/dispatch-build")
+    library = shlex.quote(f"{runtime}/lib:{runtime}/lib64:{root}/dispatch-build")
     python = shlex.join(["python3", "-", str(root), revision, str(clock_root / "clock-install"),
-                         mode, phase, str(attempt)])
+                         mode, phase, str(attempt), runtime_revision])
     shell = (f"source {shlex.quote(ep16_performance.TOOLKIT)} >/dev/null && "
              f'export LD_LIBRARY_PATH={library}:"${{LD_LIBRARY_PATH:-}}" && exec {python}')
     return json.loads(benchmark.ssh(host, shlex.join(["bash", "-lc", shell]), payload=payload,

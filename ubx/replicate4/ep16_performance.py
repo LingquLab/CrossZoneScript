@@ -170,7 +170,7 @@ print(json.dumps(summary, separators=(',', ':')))
 '''
 
 
-def prepare(host, root, revision, clock_root=None, extra_sources=()):
+def prepare(host, root, revision, clock_root=None, extra_sources=(), runtime=RUNTIME):
     remote = f"if test -f {root}/build-revision; then cat {root}/build-revision; fi"
     installed = benchmark.ssh(host, remote).decode().strip()
     if installed:
@@ -188,7 +188,7 @@ def prepare(host, root, revision, clock_root=None, extra_sources=()):
         benchmark.ssh(host, f"mkdir -p {root}")
         build.remote(host, build.SSH.with_name("scp.exe"), str(archive),
                      f"root@{host}:{root}/source.tar.gz", timeout=300)
-        arguments = ["bash", "-s", "--", str(root), RUNTIME, TOOLKIT, revision, digest]
+        arguments = ["bash", "-s", "--", str(root), str(runtime), TOOLKIT, revision, digest]
         if clock_root:
             arguments.append(str(clock_root))
         command = shlex.join(arguments)
