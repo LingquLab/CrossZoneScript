@@ -19,13 +19,17 @@ import subprocess
 import sys
 import time
 
-root, revision, clock, requested_path, attempt = sys.argv[1:]
+root, revision, clock, requested_path, attempt, selected_tokens = sys.argv[1:]
 root = Path(root)
 assert (root / 'build-revision').read_text().strip() == revision
 out = root / f'mesh16-{requested_path}-{attempt}'
 assert not out.exists(), 'prior mesh16 execution directory exists'
 devices = tuple(range(16))
 cases = (1, 4, 8, 16, 32, 64, 128, 256)
+if selected_tokens:
+    tokens = int(selected_tokens)
+    assert tokens in cases
+    cases = (tokens,)
 groups_by_path = {
     'mesh_4x4p': [[base + lane for lane in range(4)] for base in (0, 4, 8, 12)],
     'mesh_2x8p': [[0, 4, 8, 12], [1, 5, 9, 13], [2, 6, 10, 14], [3, 7, 11, 15]],
@@ -57,8 +61,14 @@ else:
     raise RuntimeError('no free mesh16 port set')
 
 runner = root / 'source/dispatch/dispatch-release/tests/hardware/run_ep16_first_hop.py'
-cmd = [sys.executable, str(runner), '--mesh16', '--build', str(root / 'dispatch-build'),
-       '--output', str(out), '--port', str(port), '--clock-install', clock]
+if selected_tokens:
+    entry = (f'import sys; sys.path.insert(0, {str(runner.parent)!r}); '
+             f'import run_ep16_first_hop as runner; runner.token_counts = lambda args: {cases!r}; runner.main()')
+    cmd = [sys.executable, '-c', entry]
+else:
+    cmd = [sys.executable, str(runner)]
+cmd.extend(['--mesh16', '--build', str(root / 'dispatch-build'),
+            '--output', str(out), '--port', str(port), '--clock-install', clock])
 if requested_path != 'both':
     cmd.extend(['--path', requested_path])
 with (root / f'{out.name}-controller.log').open('w') as log:
@@ -111,6 +121,7 @@ def run(args):
     assert path in ('both', 'mesh_4x4p', 'mesh_2x8p')
     attempt = int(args.get('attempt', 1))
     assert attempt > 0
+    selected_tokens = str(args['tokens']) if 'tokens' in args else ''
     host = ep16_performance.DEFAULT_HOST
     root = PurePosixPath(f'/root/ubx-ep16-mesh16-{revision[:7]}')
     clock = ep16_performance.CLOCK_ROOT
@@ -121,7 +132,8 @@ def run(args):
     payload = RUN.replace('deadline = time.monotonic()', occupancy + '\n\ndeadline = time.monotonic()', 1)
     runtime = ep16_performance.RUNTIME
     library = shlex.quote(f'{runtime}/lib:{runtime}/lib64:{root}/dispatch-build')
-    python = shlex.join(['python3', '-', str(root), revision, str(clock / 'clock-install'), path, str(attempt)])
+    python = shlex.join(['python3', '-', str(root), revision, str(clock / 'clock-install'),
+                         path, str(attempt), selected_tokens])
     shell = (f'source {shlex.quote(ep16_performance.TOOLKIT)} >/dev/null && '
              f'export LD_LIBRARY_PATH={library}:"${{LD_LIBRARY_PATH:-}}" && exec {python}')
     return json.loads(benchmark.ssh(host, shlex.join(['bash', '-lc', shell]), payload=payload.encode(),
