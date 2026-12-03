@@ -8,7 +8,7 @@ WORK='/root/.cache/benchmark-opt-f0e03742/768m7k16p-1'
 access=STATE/'benchmark_newhosts_access.py';assert hashlib.sha256(access.read_text().encode()).hexdigest()=='ed1dd10b684b00e79d7d8fbc63680bfa638305757a6c84d537cca6d9ae8c86bd'
 helpers=runpy.run_path(str(access))
 baseline=json.loads((STATE/'baseline-floor-1-controller.json').read_text());assert baseline['status']=='PASS'
-build=json.loads((STATE/'profile-build-4-controller.json').read_text())
+build=json.loads((STATE/'profile-build-4-verified-controller.json').read_text())
 proofs=[row['result'] for row in build['hosts'] if row['exit']==0]
 assert len(proofs)==2 and all(row['status']=='PASS' and row['kernel_object_pinned'] and row['original_sources_unchanged'] for row in proofs)
 assert len({row['binary_sha256'] for row in proofs})==1 and len({row['kernel_object_sha256'] for row in proofs})==1
