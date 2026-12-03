@@ -29,6 +29,12 @@ inline bool Fits(uint64_t address, uint64_t bytes, uint64_t base, uint64_t capac
 }
 inline void Capture(TileXR::TileXRCcuSendContext* context, unsigned rank, int original) {
     if (!original || !context || !context->session || !context->hbmRouted) return;
+#ifdef TILEXR_CCU_DIAGNOSTIC_MAIN_SOURCE
+    // 此变体不运行源 Loop，不读取前一轮遗留的 Loop 上下文。
+    std::printf("ccu_failure_operands {\"rank\":%u,\"original\":%d,\"beforeClose\":true,\"mainSource\":true}\n", rank, original);
+    std::fflush(stdout);
+    return;
+#endif
     using namespace TileXR;
     auto& a = context->attempt;
     TileXRCcuDriverAdapter adapter;

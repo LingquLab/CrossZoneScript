@@ -72,3 +72,11 @@ XN、GSA、CKE、mission、Loop 及其指令，并重新查询有效源地址的
 快照分别记录地址是否落在本轮 pool、token 是否对应查询和安装 plan，查询失败保留原返回码。
 不修改候选源码、原二进制、SDK 或 kernel，不改变输入、验收与原生清理；诊断异常也不覆盖
 原 Wait 返回码。编译失败时不启动负载，完整构建和诊断日志留在本轮目录。
+
+`source_execution` 默认 `native_loop`。显式指定 `main` 时，必须同时开启诊断副本：
+只在本轮目录复制并编译候选的 routed pipeline，把 HBM 源端 Loop 包装替换为相同
+`SourceBody` 的顺序调用；payload、metadata、ready/credit、AIV kernel 和完整验收保留。
+独立二进制导出该生成入口，mission 准备后确认实际调用了对照生成器，未选中则在 Arm 前停止。
+生成器及结果汇总都要求生成程序的 native Loop/LoopGroup 数为零。
+这是区分 native Loop 调度与主指令流执行的诊断对照，其通过不能记为原候选通过，也不用于
+性能比较。失败时保留 runtime 回调和原生清理；不把前一轮未使用的 Loop 上下文当作当前现场。
