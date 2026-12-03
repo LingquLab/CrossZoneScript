@@ -12,8 +12,8 @@ import tarfile
 import tempfile
 
 
-COMMIT = "027c481f8ecacb6b19d46491d742033e2583f38f"
-PREVIOUS_COMMIT = "a6697d79670ea107eaef752eedcd5830104fdc4f"
+COMMIT = "ca2f19228625c9fab77c9e232b1b62caff2ae24b"
+PREVIOUS_COMMIT = "027c481f8ecacb6b19d46491d742033e2583f38f"
 SIMAI = "00a5e10b7f82c824f2e9937ce33e55830bd43f93"
 AICB = "9f35f09c63c17043e5d504c3018a962674fd0f56"
 HOSTS = ["141.62.19.18", "141.62.19.63"]
@@ -54,7 +54,7 @@ provenance = {key:payload[key] for key in ('commit','simai_commit','aicb_commit'
 provenance.update(branch='codex/arcvexa-platform',verified_files=len(payload['files']))
 (root/'.arcvexa').mkdir(exist_ok=True)
 (root/'.arcvexa/deployed.json').write_text(json.dumps(provenance,indent=2)+'\\n',encoding='utf-8')
-print(json.dumps(dict(target=str(root),commit=payload['commit'],verified_files=len(payload['files']),manifest_sha256=payload['manifest_sha256'],entrypoint_checks=['--help','list','inputs simai --help'],git_metadata_absent=True,dependencies_installed=False,npu_tests_run=False)))
+print(json.dumps(dict(target=str(root),commit=payload['commit'],verified_files=len(payload['files']),manifest_sha256=payload['manifest_sha256'],entrypoint_checks=['--help','list','inputs simai --help'],platform_git_metadata_absent=True,dependencies_installed=False,npu_tests_run=False)))
 '''
 
 
@@ -64,6 +64,7 @@ def main():
     completed = []
     active_host = None
     context = json.loads((base / "arcvexa-green-deploy-context.json").read_text(encoding="utf-8"))
+    previous_manifest = json.loads((base / "arcvexa-green-deployment-manifest.json").read_text(encoding="utf-8"))
     source = Path(context["source"])
     assert source == Path("D:/cross_zone/ArcVexa")
     assert context["commit"] in (PREVIOUS_COMMIT, COMMIT) and context["hosts"] == HOSTS and context["target"] == TARGET
@@ -154,11 +155,11 @@ def main():
             manifest_hash = hashlib.sha256(json.dumps(files, sort_keys=True).encode()).hexdigest()
             payload = dict(target=TARGET, commit=COMMIT, simai_commit=SIMAI, aicb_commit=AICB,
                            files=files, manifest_sha256=manifest_hash)
-            (base / "arcvexa-green-deployment-manifest.json").write_text(json.dumps(payload, indent=2), encoding="utf-8")
+            (base / "arcvexa-green-deployment-candidate.json").write_text(json.dumps(payload, indent=2), encoding="utf-8")
 
-            stage_name = "recheck_empty_targets"
+            stage_name = "verify_owned_existing_targets"
             for active_host in HOSTS:
-                probe = "import pathlib,sys; p=pathlib.Path(" + repr(TARGET) + "); assert sys.version_info>=(3,8); assert not p.is_symlink(); assert not p.exists() or (p.is_dir() and not any(p.iterdir())); print('ready')"
+                probe = "import hashlib,json,pathlib,sys\np=pathlib.Path(" + repr(TARGET) + ")\nassert sys.version_info>=(3,8)\nassert p.is_dir() and not p.is_symlink()\nold=json.loads(" + repr(json.dumps(previous_manifest)) + ")\nnew=json.loads(" + repr(json.dumps(payload)) + ")\nrevision=(p/'REVISION').read_text().strip()\nexpected=old if revision==old['commit'] else new\nassert revision==expected['commit']\nfor name,item in expected['files'].items():\n path=p/name\n assert path.is_file() and hashlib.sha256(path.read_bytes()).hexdigest()==item['sha256'], 'existing_deployment_modified'\nprint('ready')"
                 assert ssh(active_host, probe, timeout=45) == "ready"
             active_host = None
             stage_name = "sync_sources"
@@ -172,6 +173,7 @@ def main():
                 assert result["commit"] == COMMIT and result["verified_files"] == len(files)
                 completed.append(dict(host=active_host, **result))
                 (base / "arcvexa-green-deployment-results.json").write_text(json.dumps(completed, indent=2), encoding="utf-8")
+            (base / "arcvexa-green-deployment-manifest.json").write_text(json.dumps(payload, indent=2), encoding="utf-8")
             assert not run(git + ["status", "--porcelain"], cwd=source, capture=True)
         print(json.dumps(dict(status="passed", source=str(source), branch="codex/arcvexa-platform", commit=COMMIT,
                              canonical_git_archive_used=True, source_working_tree_clean=True, deployments=completed)))
