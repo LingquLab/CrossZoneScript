@@ -51,6 +51,9 @@ int main(int argc,char** argv){try{
  uint64_t signature=0;Check(rtFunctionRegister(module,&signature,entry,entry,0U),"register entry");
  aclrtStream stream=nullptr;Check(aclrtCreateStream(&stream),"create stream");gate("initialized");
  uint64_t address=reinterpret_cast<uint64_t>(arguments);rtArgsEx_t launch{};launch.args=&address;launch.argsSize=sizeof(address);rtTaskCfgInfo_t task{};
+ int64_t ubBytes=0;Check(aclrtGetDeviceInfo(device,ACL_DEV_ATTR_UBUF_PER_VECTOR_CORE,&ubBytes),"query dynamic UB");
+ Require(ubBytes>=16384&&ubBytes<=UINT32_MAX,"invalid dynamic UB capacity");task.localMemorySize=uint32_t(ubBytes);
+ std::cout<<"LAUNCH_UB rank="<<rank<<" bytes="<<ubBytes<<std::endl;
  std::cout<<"PHASE_START rank="<<rank<<" phase="<<phase<<" tokens="<<tokens<<std::endl;
  Check(rtKernelLaunchWithFlagV2(&signature,36U,&launch,nullptr,static_cast<rtStream_t>(stream),0U,&task),"launch phase");
  Check(aclrtSynchronizeStreamWithTimeout(stream,15000),"finish phase");
