@@ -12,40 +12,40 @@ import paramiko
 
 from deploy import connect, run
 from dpapi import dpapi_transform
-from resume_deploy import DEPLOYMENT, FIRST, SECOND
+from launch_bench import DEPLOYMENT
+from resume_deploy import FIRST, SECOND
 
 PROBE = r"""
 cd "$1" || exit 1
 rank="$2"
-case_dir=ep16-results-736a5aad13/EP16-chunk512-pipeline/performance
+case_dir=ep16-results-b1554ffb02/EP16-chunk512-pipeline/performance
 log="$case_dir/rank-$rank/stdout.log"
 printf 'rank=%s\n' "$rank"
-grep -Ei 'TileXR.*(failed to open|failed to load symbol|RootInfo|Eid|route|RA|Fullmesh|UDMA init failed)|HCCL.*(error|failed)|tilexr init failed' "$log" |
-    cut -c1-340 | head -n14 || true
-if [[ "$rank" == 0 ]]; then
-    tail -n6 "$case_dir/launcher.log" | cut -c1-260
-fi
-source /usr/local/Ascend/cann-9.2.0/set_env.sh >/dev/null 2>&1 || exit 2
-for mode in cann driver; do
-    if [[ "$mode" == driver ]]; then
-        export LD_LIBRARY_PATH=/usr/local/Ascend/driver/lib64/driver:/usr/local/Ascend/driver/lib64/common:/usr/local/Ascend/driver/lib64:$LD_LIBRARY_PATH
-    fi
-    printf 'loader=%s\n' "$mode"
-    python3 - <<'PY'
-import ctypes
-for name, symbols in (("libra.so", ("RaInit", "RaCtxQpCreate")), ("libtsdclient.so", ("TsdProcessOpen",))):
-    try:
-        lib = ctypes.CDLL(name)
-        print(name, "loaded", all(hasattr(lib, api) for api in symbols))
-    except OSError as exc:
-        print(name, str(exc)[:230])
+grep -Ei '\[(error|warning|warn)\]|^world=' "$log" |
+    cut -c1-340 | head -n10 || true
+python3 prepare_rootinfo.py
+python3 - <<'PY'
+from collections import Counter
+import json
+from pathlib import Path
+
+def scan(obj):
+    if isinstance(obj, dict):
+        if "addr" in obj and isinstance(obj.get("ports"), list):
+            counts[len(obj["ports"])] += 1
+        for value in obj.values():
+            scan(value)
+    elif isinstance(obj, list):
+        for value in obj:
+            scan(value)
+
+counts = Counter()
+scan(json.loads(Path("udma-rootinfo.json").read_text()))
+print("eid_ports=" + json.dumps(counts, sort_keys=True))
 PY
-done
 printf 'baseline_candidates\n'
-find /var/tmp /root /opt -maxdepth 4 -type f \( -iname '*hccl*qualif*' -o -iname '*hccl*baseline*' -o -iname '*all_reduce*aiv*' \) -print 2>/dev/null |
-    head -n10
-printf 'hccl_binary\n'
-find "$ASCEND_HOME_PATH" -maxdepth 6 -name all_reduce_test -type f -print 2>/dev/null | head -n5
+find /var/tmp /root /opt -maxdepth 4 -type f \( -iname '*16p*all_reduce*' -o -iname '*hccl*baseline*' -o -iname '*hccl*qualif*' \) -print 2>/dev/null |
+    head -n12
 """
 
 
