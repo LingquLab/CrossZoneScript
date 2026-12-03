@@ -37,20 +37,20 @@ def prepare_controller(original, run_id, commit, source_stem, source_node, remov
         build_at = "    paths=['/tmp/tilexr-ccu-host.lock']"
         launch_at = "    report['stage']='running';save()"
         assert updated.count(build_at) == updated.count(launch_at) == 1
-        updated = updated.replace(build_at, "    _observer_binary=_build_failure_observer(root,prefix,run,env,SOURCE_EXECUTION)\n" + build_at)
+        updated = updated.replace(build_at, "    _observer_binary=_build_failure_observer(root,prefix,run,env,SOURCE_EXECUTION,SOURCE_CHUNK_BYTES)\n" + build_at)
         updated = updated.replace(launch_at, "    binary=_observer_binary\n" + launch_at)
     compile(updated, "peer-endpoints.remote.py", "exec")
     return updated
 
 
 parser = argparse.ArgumentParser(description="固定 63 的 2/3 卡，只显式启用既有 peer 端点路径；默认不执行测试。")
-parser.add_argument("--args-file", type=Path, required=True, help="Bridge 参数：run_id、candidate_commit、source_stem 与 force_peer_endpoints=true；backup_and_remove_rootinfo、capture_failure_operands 均默认 false；source_execution 默认 native_loop，显式 main 时仅对照主指令流源传输。")
+parser.add_argument("--args-file", type=Path, required=True, help="Bridge 参数：run_id、candidate_commit、source_stem 与 force_peer_endpoints=true；backup_and_remove_rootinfo、capture_failure_operands 均默认 false；source_execution 默认 native_loop；source_transfer_chunk_bytes 默认 0 不拆分，仅 main 对照可显式设为 4096。")
 params = json.loads(parser.parse_args().args_file.read_text(encoding="utf-8"))
 required = {"run_id", "force_peer_endpoints", "candidate_commit", "source_stem"}
-assert required <= set(params) <= required | {"source_node", "backup_and_remove_rootinfo", "capture_failure_operands", "source_execution"}
+assert required <= set(params) <= required | {"source_node", "backup_and_remove_rootinfo", "capture_failure_operands", "source_execution", "source_transfer_chunk_bytes"}
 assert params["force_peer_endpoints"] is True, "experiment requires the explicit route switch"
 run_id = params["run_id"]
-assert re.fullmatch(r"ccu-direct-20261203-(?:peer-endpoints|self-ctp|no-rootinfo|operands|main-source)-r[1-9][0-9]{0,2}", run_id)
+assert re.fullmatch(r"ccu-direct-20261203-(?:peer-endpoints|self-ctp|no-rootinfo|operands|main-source|chunk4k)-r[1-9][0-9]{0,2}", run_id)
 remove_rootinfo = params.get("backup_and_remove_rootinfo", False)
 assert isinstance(remove_rootinfo, bool)
 capture_failure = params.get("capture_failure_operands", False)
@@ -58,6 +58,9 @@ assert isinstance(capture_failure, bool) and not (capture_failure and remove_roo
 source_execution = params.get("source_execution", "native_loop")
 assert source_execution in ("native_loop", "main")
 assert source_execution == "native_loop" or capture_failure
+chunk_bytes = params.get("source_transfer_chunk_bytes", 0)
+assert type(chunk_bytes) is int and chunk_bytes in (0, 4096)
+assert not chunk_bytes or source_execution == "main"
 commit, source_stem = params["candidate_commit"], params["source_stem"]
 source_node = params.get("source_node", "B01-CPU2")
 assert source_node in ("B01-CPU1", "B01-CPU2")
@@ -88,6 +91,7 @@ if socket.gethostname() == 'B01-CPU2':
                 endpoints.append({key:int(value) for key,value in re.findall(r'\b(rank|peerRank|peerDevice|endpointDieId|ccuDieId|crossDieCqe)=([0-9]+)', line)})
         ranks.append({'rank':rank, 'endpointCreation':endpoints[:4],
                       'sourceExecution':[json.loads(line.split(' ',1)[1]) for line in lines if line.startswith('ccu_source_execution ')][:2],
+                      'transferChunks':[json.loads(line.split(' ',1)[1]) for line in lines if line.startswith('ccu_transfer_chunk ')][:2],
                       'failureOperands':[json.loads(line.split(' ',1)[1]) for line in lines if line.startswith('ccu_failure_operands ')][:1],
                       'taskExceptions':[json.loads(line.split(' ',1)[1]) for line in lines if line.startswith('ccu_task_exception ')][:2],
                       'peerEndpointImports':sum('peerEndpoint imported' in line for line in lines),
@@ -106,6 +110,7 @@ if remove_rootinfo:
     remote += (Path(__file__).resolve().parent / "rootinfo_experiment_remote.py").read_text(encoding="utf-8") + "\n"
 if capture_failure:
     remote += "SOURCE_EXECUTION = " + repr(source_execution) + "\n"
+    remote += "SOURCE_CHUNK_BYTES = " + repr(chunk_bytes) + "\n"
     remote += "FAILURE_OBSERVER_SOURCE = " + repr(base64.b64encode((Path(__file__).resolve().parent / "failure_observer.h").read_bytes()).decode()) + "\n"
     remote += (Path(__file__).resolve().parent / "failure_observer_remote.py").read_text(encoding="utf-8") + "\n"
 remote += "_saved_controller = " + repr(updated) + "\n"
@@ -147,8 +152,11 @@ route_verified = len(route.get("ranks", [])) == 2 and all(
 source_verified = source_execution == "native_loop" or (len(route.get("ranks", [])) == 2 and all(
     len(rank["sourceExecution"]) == 1 and rank["sourceExecution"][0] == {"mode":"main", "nativeLoopInstructions":0}
     for rank in route["ranks"]))
+chunk_verified = not chunk_bytes or (len(route.get("ranks", [])) == 2 and all(
+    rank["transferChunks"] == [{"chunkBytes":4096, "packetBytes":28672, "chunksPerPacket":7, "completionPerChunk":True}]
+    for rank in route["ranks"]))
 ok = (result.returncode == 0 and target.get("success") is True
-      and target.get("cleanupConfirmed") is True and route_verified and source_verified
+      and target.get("cleanupConfirmed") is True and route_verified and source_verified and chunk_verified
       and (not remove_rootinfo or target.get("rootinfoExperiment", {}).get("restored") is True))
 full = {"operation":"Peer endpoint path functional validation", "sourceCommit":commit,
         "originalControllerSha256":hashlib.sha256(original.encode()).hexdigest(),
@@ -156,7 +164,8 @@ full = {"operation":"Peer endpoint path functional validation", "sourceCommit":c
         "transportExitCode":result.returncode, "hosts":rows}
 if source_execution == "main":
     full.update(operation="CCU main source dispatch comparison", sourceExecution="main",
-        sourceExecutionVerified=source_verified, unmodifiedCandidatePassed=False)
+        sourceExecutionVerified=source_verified, sourceTransferChunkBytes=chunk_bytes,
+        transferChunkingVerified=chunk_verified, unmodifiedCandidatePassed=False)
 stem.with_suffix(".full.json").write_text(json.dumps(full, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 summary = {key:value for key,value in full.items() if key != "hosts"}
 summary.update(hostName="B01-CPU2", devices=[2, 3], logs=route.get("logs"),
@@ -200,6 +209,7 @@ if capture_failure:
     if source_execution == "main":
         export.update(operation="CCU main source dispatch comparison", sourceExecution="main",
             sourceExecutionVerified=source_verified, unmodifiedCandidatePassed=False,
+            sourceTransferChunkBytes=chunk_bytes, transferChunkingVerified=chunk_verified,
             diagnosticFunctionalValidationPassed=export.pop("functionalValidationPassed"), rankResults=summary["rankResults"])
 encoded = json.dumps(export, ensure_ascii=False)
 if len(encoded.encode("utf-8")) > 3000:

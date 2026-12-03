@@ -80,3 +80,9 @@ XN、GSA、CKE、mission、Loop 及其指令，并重新查询有效源地址的
 生成器及结果汇总都要求生成程序的 native Loop/LoopGroup 数为零。
 这是区分 native Loop 调度与主指令流执行的诊断对照，其通过不能记为原候选通过，也不用于
 性能比较。失败时保留 runtime 回调和原生清理；不把前一轮未使用的 Loop 上下文当作当前现场。
+
+`source_transfer_chunk_bytes` 默认 `0`，不拆分请求。仅在 `source_execution=main` 的诊断
+对照中可显式设为 `4096`：仍传输完整的 28672 B payload，每包分成七段，每段等待 CCU
+完成后才推进源和目标 GSA，最后恢复原每包完成位，继续原来的 metadata、ACK 和验收。
+只复用当前 HBM 布局未使用的 XN41/42；不更改 token、注册范围、设备级配置或 rootinfo。
+结果必须同时标记分段与主指令流已实际选中；其通过不能记为原候选通过。
