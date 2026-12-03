@@ -69,7 +69,7 @@ def main():
     pre = list(helper['PRE']) + ['-o', 'UserKnownHostsFile=' + str(pathlib.Path('newpair-known-hosts').resolve()),
         '-o', 'StrictHostKeyChecking=accept-new', '-o', 'ConnectTimeout=10', '-o', 'ServerAliveInterval=10']
     p = subprocess.run(pre + ['root@90.90.93.81', '/usr/bin/python3 -'], input=code,
-                       capture_output=True, text=True, timeout=1100)
+                       capture_output=True, text=True, timeout=3200)
     pathlib.Path('buffer-depth-e9.transport.log').write_text(p.stdout + p.stderr)
     assert p.returncode == 0, 'Recovery interrupted; inspect receipt before any further action'
     result = json.loads(p.stdout.splitlines()[-1])
