@@ -14,9 +14,24 @@ static uint8_t TileXRRoundByte(uint32_t rank, uint64_t offset, uint32_t epoch)
     return static_cast<uint8_t>(rank * 17U + offset * 13U + epoch * 7U);
 }
 #include "allgather_payload.h"
+#include "allgather_host_layout.h"
+struct Layout {
+ uint64_t payloadPerLane,payloadPerPeer,sourceSpanPerLane,destinationSpanPerLane;
+ uint64_t sourceSpanPerPeer,destinationSpanPerPeer,txAddressSpan,rxAddressSpan,localAddressSpan;
+};
 
 int main()
 {
+    Layout layout{};
+    assert(TileXRAllGather::CalculateLayout(7168U, 7021U, 16U, 4096U, layout));
+    assert(layout.txAddressSpan == 50326528U && layout.rxAddressSpan == 805224448U);
+    assert(layout.localAddressSpan == 0U && layout.payloadPerPeer == 50326528U);
+    assert(!TileXRAllGather::CalculateLayout(0U, 7021U, 16U, 0U, layout));
+    assert(!TileXRAllGather::CalculateLayout(7168U, 0U, 16U, 0U, layout));
+    assert(!TileXRAllGather::CalculateLayout(7168U, 7021U, 1U, 0U, layout));
+    assert(!TileXRAllGather::CalculateLayout(UINT64_MAX, 2U, 16U, 0U, layout));
+    assert(!TileXRAllGather::CalculateLayout(UINT64_MAX / 16U, 1U, 16U, 0U, layout));
+    assert(!TileXRAllGather::CalculateLayout(1U, 1U, 16U, UINT64_MAX, layout));
     constexpr uint32_t blocks = 19U;
     for (const uint32_t ranks : {2U, 4U, 16U}) {
         for (const uint64_t span : {1ULL, 13ULL, 256ULL, 21504ULL}) {
