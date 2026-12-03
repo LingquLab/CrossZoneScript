@@ -50,9 +50,10 @@ void Compare(uint32_t bs, uint32_t source, uint32_t percent,const std::vector<ui
 }
 }
 int main(int argc,char** argv) {
-    if(argc!=3) return 2;
+    if(argc!=4) return 2;
     try {
-        Report("acl init",aclInit(nullptr));Report("device",aclrtSetDevice(0));
+        const int device=std::stoi(argv[3]);
+        Report("acl init",aclInit(nullptr));Report("device",aclrtSetDevice(device));
         aclrtStream stream=nullptr;
         Report("stream",aclrtCreateStream(&stream));
         std::ifstream file(argv[1],std::ios::binary);
@@ -108,7 +109,7 @@ int main(int argc,char** argv) {
         }
         Report("free input",aclrtFree(input));Report("free output",aclrtFree(output));
         Report("destroy stream",aclrtDestroyStream(stream));Report("unregister",rtDevBinaryUnRegister(elf));
-        Report("reset device",aclrtResetDevice(0));Report("finalize",aclFinalize());
+        Report("reset device",aclrtResetDevice(device));Report("finalize",aclFinalize());
         return 0;
     } catch(const std::exception& error) {
         std::cerr<<error.what()<<'\n';
