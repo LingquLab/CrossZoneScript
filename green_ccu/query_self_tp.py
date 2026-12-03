@@ -21,7 +21,7 @@ here = Path(__file__).resolve().parent
 controller = (here / "query_registers_remote.py").read_text(encoding="utf-8")
 replacements = {
     'assert devices == [2, 3] and params["mission_id"] == 6': 'assert devices == [2, 3] and params["pfe_id"] == 3',
-    'assert isinstance(params["cke_start"], int) and 1 <= params["cke_start"] <= 65526': 'assert params["eid_indices"] == {"2": 3, "3": 0}',
+    'assert isinstance(params["cke_start"], int) and 1 <= params["cke_start"] <= 65456': 'assert params["eid_indices"] == {"2": 3, "3": 0}',
     'str(params["mission_id"]), str(params["cke_start"])': 'str(params["eid_indices"][str(dev)]), str(params["pfe_id"])',
     'Query existing CCU mission and handshake registers': 'Query self RTP and CTP availability',
     'query_registers.cpp': 'query_self_tp.cpp',

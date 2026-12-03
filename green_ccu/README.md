@@ -12,6 +12,10 @@ Bridge 以 `--args-file` 传入显式 JSON 参数：`target_host_name`、带 `{h
 `cke_start` 必须来自实际安装资源，不是上层 `ckeStartId` 配置起点：两卡配置会先分配
 local-wait CKE，再分配 source CKE。本轮实际 source CKE 起点为 `334`，marker 等待 `342`。
 设备与运行目录没有隐式回退；运行目录已存在时停止，不能以新调用掩盖未知的上次执行效果。
+组 ACK 等待失败时，同时回读源窗口偏移 16/24/32/40/48/56/64/72 的 CKE，
+分别观察源传输、本地完成汇合、metadata 本地完成、ready、credit、转发、窗口通知本地完成、
+metadata 远端通知进度。
+这些值只用于定位当前停点，不把 CKE 位本身当作 payload 正确性或原任务清理通过。
 
 查询前取得本机会话约定的 host/device 锁并核对设备进程占用。完整日志留在部署仓库的
 `run/<run_id>/<hostname>` 下，只回传少量控制状态、查询及引用释放结果。

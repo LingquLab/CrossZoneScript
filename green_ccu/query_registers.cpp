@@ -38,7 +38,7 @@ int main(int argc, char** argv) {
     }
     const unsigned device = std::stoul(argv[1]), physical = std::stoul(argv[2]);
     const unsigned mission = std::stoul(argv[3]), first = std::stoul(argv[4]);
-    if (device > 7 || physical > 255 || mission > 255 || first > 65526) return 2;
+    if (device > 7 || physical > 255 || mission > 255 || first > 65456) return 2;
     for (int sig : {SIGINT, SIGTERM, SIGHUP}) std::signal(sig, Stop);
     int original = 0, cleanup = 0;
     {
@@ -71,8 +71,8 @@ int main(int argc, char** argv) {
             if (ret || interrupted) return 1;
             uint16_t raw[32]{};
             int mr = adapter.ReadMissionContext(0, mission, raw, sizeof(raw), &ar);
-            uint64_t cke[10]{};
-            int cr = interrupted ? -1 : adapter.ReadCkeRange(0, first, cke, 10, &ar);
+            uint64_t cke[80]{};
+            int cr = interrupted ? -1 : adapter.ReadCkeRange(0, first, cke, 80, &ar);
             unsigned pc = ((raw[5] & 31U) << 11U) | ((raw[4] >> 5U) & 2047U);
             unsigned end = ((raw[6] & 31U) << 11U) | ((raw[5] >> 5U) & 2047U);
             uint64_t instruction[4]{};
@@ -94,7 +94,14 @@ int main(int argc, char** argv) {
                 << ",\"isCkeInstruction\":" << ckeInstruction
                 << ",\"waitCkeId\":" << (ckeInstruction ? instruction[1] & 65535U : 0)
                 << ",\"waitMask\":" << (ckeInstruction ? (instruction[1] >> 16U) & 65535U : 0)
-                << "}" << std::endl;
+                << ",\"groupCkes\":[";
+            unsigned ordinal = 0;
+            for (unsigned offset : {16U, 24U, 32U, 40U, 48U, 56U, 64U, 72U}) {
+                if (ordinal++) std::cout << ',';
+                std::cout << "{\"offset\":" << offset << ",\"id\":" << first + offset
+                          << ",\"value\":" << cke[offset] << '}';
+            }
+            std::cout << "]}" << std::endl;
             return mr || cr || interrupted ? 1 : 0;
         }();
     }

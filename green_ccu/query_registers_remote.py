@@ -24,7 +24,7 @@ base = Path("/home/c00996840/ai/TileXR").resolve(strict=True)
 assert source.is_relative_to(base)
 devices = params["devices"]
 assert devices == [2, 3] and params["mission_id"] == 6
-assert isinstance(params["cke_start"], int) and 1 <= params["cke_start"] <= 65526
+assert isinstance(params["cke_start"], int) and 1 <= params["cke_start"] <= 65456
 assert re.fullmatch(r"ccu-read-[a-z0-9-]{1,60}", params["run_id"])
 assert subprocess.check_output(["git", "-C", str(source), "rev-parse", "HEAD"],
                                text=True, timeout=10).strip() == params["source_commit"]

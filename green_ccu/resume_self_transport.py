@@ -136,7 +136,8 @@ if confirmed and validate:
 full["success"] = bool(ok)
 output.with_suffix(".full.json").write_text(json.dumps(full, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 summary = {key:value for key,value in full.items() if key not in ("hosts", "deviceValidation")}
-summary["hosts"] = [{key:row.get(key) for key in ("hostName","serverAddress","savedHostName","success","errorClass","detail","regression","logs")} for row in rows]
+summary["hosts"] = [dict({key:row.get(key) for key in ("hostName","serverAddress","savedHostName","success","errorClass","detail")},
+                        cpuRegressionPassed=row.get("regression", {}).get("passed")) for row in rows]
 summary["deviceValidation"] = {key:smoke.get(key) for key in ("sourceCommit","hostName","devices","functionalValidationPassed","cleanupConfirmed","rankResults","peerEndpointPathVerified","logs","detail")} if smoke else None
 summary["savedReport"] = str(output.with_suffix(".full.json"))
 print(json.dumps(summary, ensure_ascii=False), file=sys.stdout if ok else sys.stderr)
