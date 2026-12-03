@@ -5,10 +5,26 @@ import pathlib
 import runpy
 import shlex
 import subprocess
+import time
 
 
 def main():
-    preparation = json.loads(pathlib.Path('quant-a482-source-preparation.json').read_text())
+    preparation_path = pathlib.Path('D:/qma482-6473-v1/prepare-result.json')
+    deadline = time.monotonic() + 1800
+    while True:
+        try:
+            preparation = json.loads(preparation_path.read_text())
+        except (FileNotFoundError, json.JSONDecodeError):
+            preparation = {'status': 'PREPARING'}
+        if preparation['status'] != 'PREPARING':
+            break
+        assert time.monotonic() < deadline, 'Timed out waiting for green source preparation'
+        time.sleep(5)
+    if preparation['status'] != 'GREEN_SOURCE_READY':
+        print(json.dumps({'status': 'BLOCKED_SOURCE_PREPARATION', 'sha': preparation.get('sha'),
+                          'stage': preparation.get('stage'), 'first_errors': preparation.get('first_errors', []),
+                          'npu_launch': False}))
+        return
     assert preparation['status'] == 'GREEN_SOURCE_READY'
     assert preparation['sha'] == 'a482452e0d3374bf935cb5786ac04123d7547e23'
     data = pathlib.Path(preparation['archive']).read_bytes()
