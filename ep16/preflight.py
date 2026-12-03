@@ -76,7 +76,7 @@ def ed25519_transport(sock, **options):
     return transport
 
 
-def probe(host, credential):
+def probe(host, credential, authenticated_keys):
     report = {"host": host}
     stage = "connect"
     try:
@@ -85,6 +85,7 @@ def probe(host, credential):
             client.connect(host, username=credential["username"], password=credential["password"],
                            allow_agent=False, look_for_keys=False, timeout=10, banner_timeout=10, auth_timeout=10,
                            transport_factory=ed25519_transport)
+            authenticated_keys[host] = client.get_transport().get_remote_server_key()
             stage = "remote_probe"
             command = "bash -c " + shlex.quote(PROBE)
             stdin, stdout, stderr = client.exec_command(command, timeout=20)
@@ -111,6 +112,33 @@ def probe(host, credential):
                 "errno": getattr(error, "errno", None), "winerror": getattr(error, "winerror", None)}
 
 
+def save_known_hosts(authenticated_keys):
+    path = Path.home() / ".ssh" / "known_hosts"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    existing = paramiko.HostKeys(str(path)) if path.exists() else paramiko.HostKeys()
+    statuses = {}
+    lines = []
+    for host, key in sorted(authenticated_keys.items()):
+        entries = existing.lookup(host)
+        if entries and key.get_name() in entries:
+            statuses[host] = "present" if existing.check(host, key) else "existing_key_mismatch"
+            continue
+        lines.append(f"{host} {key.get_name()} {key.get_base64()}\n")
+        statuses[host] = "added"
+    if lines:
+        with path.open("a+b") as stream:
+            if stream.tell():
+                stream.seek(-1, os.SEEK_END)
+                if stream.read(1) != b"\n":
+                    stream.write(b"\n")
+            stream.write("".join(lines).encode("ascii"))
+        updated = paramiko.HostKeys(str(path))
+        for host, key in authenticated_keys.items():
+            if statuses[host] == "added" and not updated.check(host, key):
+                statuses[host] = "verification_failed"
+    return statuses
+
+
 def main():
     logging.getLogger("paramiko").disabled = True
     logging.getLogger("paramiko.transport").disabled = True
@@ -121,10 +149,17 @@ def main():
         print(json.dumps({"credential_store": type(error).__name__,
                           "winerror": getattr(error, "winerror", None)}), file=sys.stderr)
         return 1
+    authenticated_keys = {}
     with ThreadPoolExecutor(max_workers=2) as pool:
-        jobs = [pool.submit(probe, host, credentials.get(host, {})) for host in HOSTS]
+        jobs = [pool.submit(probe, host, credentials.get(host, {}), authenticated_keys) for host in HOSTS]
         results = [job.result() for job in jobs]
-    failed = any(row["status"] != "connected" for row in results)
+    try:
+        known_hosts = save_known_hosts(authenticated_keys) if authenticated_keys else {}
+    except (OSError, ValueError, paramiko.SSHException) as error:
+        known_hosts = {host: type(error).__name__ for host in authenticated_keys}
+    for row in results:
+        row["known_hosts"] = known_hosts.get(row["host"], "no_authenticated_key")
+    failed = any(row["status"] != "connected" or row["known_hosts"] not in {"added", "present"} for row in results)
     print(json.dumps(results, separators=(",", ":")), file=sys.stderr if failed else sys.stdout)
     return int(failed)
 
