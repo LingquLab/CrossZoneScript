@@ -55,3 +55,4 @@ if ! "$binary" --mode host >host-contract.log 2>&1; then
 fi
 printf 'stage=built\n'
 sha256sum "$binary" | awk '{print "binary_sha256=" $1}'
+python3 prepare_rootinfo.py

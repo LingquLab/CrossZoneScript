@@ -85,7 +85,8 @@ def main():
     stage.mkdir()
     try:
         credentials = json.loads(dpapi_transform(path.read_bytes(), encrypt=False))
-        archive, status = prepare(Path(__file__).with_name("build.sh"), stage)
+        entry = Path(__file__).with_name("build.sh")
+        archive, status = prepare(entry, stage, support=(entry.with_name("prepare_rootinfo.py"),))
     except (OSError, ValueError, KeyError, RuntimeError) as error:
         print(json.dumps({"stage": "source_or_credentials", "error": type(error).__name__}), file=sys.stderr)
         return 1

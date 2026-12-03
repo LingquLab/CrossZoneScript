@@ -5,7 +5,7 @@ from pathlib import Path
 import subprocess
 import tarfile
 
-REVISION = "636f658f051fdb2f9965275a93ae3fac0d9c2718"
+REVISION = "a0e240c6ce3c9e5fd05defa3fc2b5bde5b21a9d6"
 BRANCH = "codex/ep16-validation-1fe52041"
 DEPENDENCIES = ("3rdparty/spdlog", "3rdparty/picojson")
 
