@@ -55,21 +55,48 @@ def main():
         state['previous_host_sha256'] = hashlib.sha256((ROOT / 'previous-bdb-host').read_bytes()).hexdigest()
         with tarfile.open(fileobj=io.BytesIO(data), mode='r:gz') as archive:
             manifest = json.load(archive.extractfile('manifest.json'))
-            assert manifest['old_sha'] == OLD and manifest['sha'] == NEW
+            assert manifest['sha'] == NEW
             assert manifest['kernel_unchanged'] and manifest['dependency_pins_unchanged']
+            authoritative = manifest.get('source_base_sha') == 'a482452e0d3374bf935cb5786ac04123d7547e23'
+            if authoritative:
+                prior = json.loads(pathlib.Path('/root/tilexr-build-validation/quant-mte-a14df59bd9ef-v1/result.json').read_text())
+                assert prior['status'] == 'STOPPED' and prior['experiment_launched'] is False
+                assert 'build_exit' not in prior, 'A14 build already attempted; inspect effects before resuming'
+                mismatches = []
+                for item in manifest['base_files']:
+                    target = source / item['path']
+                    content = os.readlink(target).encode() if target.is_symlink() else target.read_bytes()
+                    if blob(content) != item['blob']:
+                        mismatches.append(item['path'])
+                assert not mismatches, 'Outside five-file snapshot mismatch: ' + ','.join(mismatches[:4])
+                state.pop('previous_sha', None)
+                state['previous_compiled_artifact_sha'] = OLD
+                state['source_composition'] = {'base_sha': manifest['source_base_sha'], 'override_sha': NEW,
+                    'exported_files': [{k: x[k] for k in ['path', 'new_blob', 'sha256']} for x in manifest['files']],
+                    'full_change_set_from_base': manifest['full_change_set'], 'base_files_verified': len(manifest['base_files']),
+                    'full_git_checkout_claimed': False}
+            else:
+                assert manifest['old_sha'] == OLD
             for item in manifest['files']:
                 relative = pathlib.PurePosixPath(item['path'])
                 assert not relative.is_absolute() and '..' not in relative.parts
                 target = source / item['path']
-                assert blob(target.read_bytes()) == item['old_blob'], 'Baseline source mismatch: ' + item['path']
+                if not authoritative:
+                    assert blob(target.read_bytes()) == item['old_blob'], 'Baseline source mismatch: ' + item['path']
                 content = archive.extractfile('source/' + item['path']).read()
                 assert blob(content) == item['new_blob']
                 backup = ROOT / 'previous-source' / item['path']
                 backup.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(target, backup)
-                temp = target.with_name(target.name + '.published-candidate.tmp')
-                temp.write_bytes(content)
-                os.replace(temp, target)
+                if target.exists():
+                    shutil.copy2(target, backup)
+                snapshot = ROOT / 'exact-candidate-files' / item['path']
+                snapshot.parent.mkdir(parents=True, exist_ok=True)
+                snapshot.write_bytes(content)
+                assert hashlib.sha256(content).hexdigest() == item.get('sha256', hashlib.sha256(content).hexdigest())
+                if not target.exists() or target.read_bytes() != content:
+                    temp = target.with_name(target.name + '.published-candidate.tmp')
+                    temp.write_bytes(content)
+                    os.replace(temp, target)
             (ROOT / 'source-delta-manifest.json').write_text(json.dumps(manifest, indent=2))
         state.update(stage='incremental-build', status='BUILD_RUNNING', source=str(source),
                      published_delta_files=[x['path'] for x in manifest['files']], reused_submodule_count=25)
