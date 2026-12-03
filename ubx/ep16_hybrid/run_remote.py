@@ -1,0 +1,118 @@
+"""Check and clear the requested 16 devices, then run a single clock-aligned EP16 batch."""
+from concurrent.futures import ThreadPoolExecutor
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import signal
+import socket
+import subprocess
+import sys
+import time
+
+def device_occupants(device):
+    process_text = subprocess.check_output(
+        ["npu-smi", "info", "-t", "proc-mem", "-i", str(device)], text=True, timeout=10,
+    )
+    assert re.search(rf"NPU ID\s*:\s*{device}\b", process_text), f"NPU {device} identity unknown"
+    found = {int(pid) for pid in re.findall(r"Process id\s*:\s*(\d+)", process_text, re.I)}
+    assert found or "No process in device" in process_text, f"NPU {device} occupancy unknown"
+    return found
+
+
+def occupants():
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        return set().union(*pool.map(device_occupants, range(16)))
+
+
+def start_time(pid):
+    try:
+        stat = (Path("/proc") / str(pid) / "stat").read_text()
+    except (FileNotFoundError, ProcessLookupError):
+        return None
+    return stat.rsplit(") ", 1)[1].split()[19]
+
+
+def clear_occupants(pids, follow_original_pids=False):
+    assert all(pid > 1 and pid not in (os.getpid(), os.getppid()) for pid in pids)
+    original = {pid: start_time(pid) for pid in pids}
+    report = {}
+    for sig, name in ((signal.SIGTERM, "term_sent"), (signal.SIGKILL, "kill_sent")):
+        report[name] = 0
+        # A transient NPU process sample can omit a surviving process.
+        candidates = original.keys() if follow_original_pids else occupants() & original.keys()
+        for pid in sorted(candidates):
+            identity = original[pid]
+            if identity is None or start_time(pid) != identity:
+                continue
+            try:
+                os.kill(pid, sig)
+                report[name] += 1
+            except ProcessLookupError:
+                pass
+        if report[name]:
+            time.sleep(4)
+    return report
+
+
+root = Path(sys.argv[1])
+revision, batch, attempt = sys.argv[2:]
+build = root / 'dispatch-build'
+case = root / ('bs' + batch + '-full-rdma50-' + attempt)
+assert (root / 'build-revision').read_text().strip() == revision
+assert not case.exists()
+release = root / 'source' / 'dispatch' / 'dispatch-release'
+
+
+def available_port():
+    for port in range(17000, 47000, 1500):
+        try:
+            for offset in range(1300):
+                with socket.socket() as probe:
+                    probe.bind(('0.0.0.0', port+offset))
+        except OSError:
+            continue
+        return port
+    raise RuntimeError('coordination ports unavailable')
+
+
+port = available_port()
+cleanup = dict(term_sent=0, kill_sent=0)
+for _ in range(6):
+    active = occupants()
+    if not active:
+        break
+    for key, count in clear_occupants(active, follow_original_pids=True).items():
+        cleanup[key] += count
+(root / (case.name + '-cleanup.json')).write_text(json.dumps(cleanup))
+assert not occupants(), 'NPU occupation persists after cleanup'
+clock_install = '/root/ubx-replicate4-rdma-two-groups-bs32-bc995a1-ab-188-79/clock-install'
+command = [sys.executable, str(release/'tests/hardware/run_dispatch_ep16.py'),
+           '--build', str(build), '--case-dir', str(root/'fixtures/ep16'), '--output', str(case),
+           '--port', str(port), '--bs', batch, '--profile-mode', 'full', '--warmup', '10',
+           '--measured', '50', '--rdma-two-hop-percent', '50', '--clock-install', clock_install,
+           '--nics', *(f'hrn5_{device // 2}' for device in range(16))]
+with (root / (case.name + '-controller.log')).open('w') as log:
+    result = subprocess.run(command, stdout=log, stderr=subprocess.STDOUT, timeout=465)
+if result.returncode:
+    raise SystemExit(result.returncode)
+summary = json.loads((case/'summary.json').read_text())
+assert (summary['passed'] and summary['clock_aligned'] and summary['round_end_barrier']
+        and summary['stage_details_enabled'] and summary['rdma_two_hop_percent']==50
+        and summary['bs']==int(batch) and summary['warmup']==10 and summary['measured']==50)
+trace = case / 'dispatch.last.trace.json'
+encoded = trace.read_bytes()
+events = json.loads(encoded)['traceEvents']
+assert {event['pid'] for event in events if event['name']=='Round barrier'} == set(range(16))
+spans = {name: [event['dur'] for event in events if event['name']==name] for name in
+         ('WQE write to doorbell', 'Doorbell to tail CQE')}
+assert all(spans.values())
+print(json.dumps(dict(revision=revision, bs=int(batch), cleanup=cleanup,
+                      rank_mean_us=round(summary['rank_mean_us'],3),
+                      round_max_mean_us=round(summary['round_rank_max_mean_us'],3),
+                      round_max_p95_us=round(summary['round_rank_max_p95_us'],3),
+                      skew_us=round(summary['max_rank_start_skew_us'],3),
+                      rdma_last={name: dict(count=len(values), mean_us=round(sum(values)/len(values),3),
+                                           max_us=round(max(values),3)) for name,values in spans.items()},
+                      trace=str(trace), trace_sha=hashlib.sha256(encoded).hexdigest()), separators=(',',':')))

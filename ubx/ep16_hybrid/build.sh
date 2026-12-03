@@ -1,0 +1,51 @@
+set -eo pipefail
+root=$1
+runtime=$2
+toolkit=$3
+revision=$4
+digest=$5
+clock_root=${6:-}
+exec 3>&1 >"$root/build.log" 2>&1
+phase=setup
+trap 'code=$?; printf "%s %s\n" "$phase" "$code" > "$root/build-status.txt"; exit "$code"' EXIT
+source "$toolkit"
+printf '%s  %s\n' "$digest" "$root/source.tar.gz" | sha256sum --check --status
+python3 - "$root/source.tar.gz" "$revision" <<'PY'
+import sys
+import tarfile
+with tarfile.open(sys.argv[1], 'r:gz') as archive:
+    assert archive.pax_headers['comment'] == sys.argv[2]
+PY
+mkdir -p "$root/source"
+tar -xzf "$root/source.tar.gz" -C "$root/source"
+release="$root/source/dispatch/dispatch-release"
+phase=runtime-verify
+python3 - "$release/third_party/TileXR/include" "$runtime/include" <<'PY'
+from pathlib import Path
+import sys
+
+vendor, installed = map(Path, sys.argv[1:])
+for name in ('tilexr_api.h', 'comm_args.h', 'tilexr_rdma.h', 'tilexr_sdma_types.h',
+             'tilexr_rdma_device_types.h', 'tilexr_udma_fullmesh.h'):
+    expected = (vendor / name).read_bytes().replace(b'\r\n', b'\n')
+    actual = (installed / name).read_bytes().replace(b'\r\n', b'\n')
+    assert expected == actual, name
+PY
+clock_args=()
+if [[ -n "$clock_root" ]]; then
+    phase=clock-verify
+    test -s "$clock_root/clock-source/.ubx-clock-revision"
+    test -s "$clock_root/clock-install/include/tilexr_straggler.h"
+    clock_args=(-DUBX_BUILD_CLOCK_CALIBRATOR=ON
+        "-DUBX_CLOCK_TILEXR_SOURCE=$clock_root/clock-source"
+        "-DUBX_CLOCK_TILEXR_INSTALL=$clock_root/clock-install")
+fi
+phase=build
+cmake -S "$release" -B "$root/dispatch-build" -DCMAKE_BUILD_TYPE=Release \
+    -DBUILD_TESTING=OFF -DUBX_EP_SIZE=16 -DUBX_BUILD_HARDWARE_TESTS=ON -DTILEXR_INSTALL="$runtime" "${clock_args[@]}"
+cmake --build "$root/dispatch-build" -j8
+phase=fixture
+python3 "$release/testcase/generate_cases.py" --mode ep16 --output "$root/fixtures"
+phase=complete
+printf '%s\n' "$revision" > "$root/build-revision"
+printf '{"built":true}\n' >&3
