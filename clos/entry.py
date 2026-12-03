@@ -15,7 +15,7 @@ def main():
     parser.add_argument('--args-file', required=True, help='Bridge 提供的显式参数 JSON')
     options = json.loads(Path(parser.parse_args().args_file).read_text(encoding='utf-8'))
     assert options['host'] == '90.90.93.188'
-    assert options['phase'] in {'inspect', 'build', 'run'}
+    assert options['phase'] in {'inspect', 'build', 'run', 'diagnose'}
     assert re.fullmatch(r'[a-zA-Z0-9_-]{1,64}', options['run_id'])
     repo = Path('D:/cross_zone/TileXR')
     assert (repo / 'tools/tssh/tssh.cmd').is_file()
@@ -42,6 +42,8 @@ def main():
         remote = remote.replace('ARCHIVE_BASE64 = ""', 'ARCHIVE_BASE64 = ' + repr(base64.b64encode(archive).decode('ascii')))
     elif options['phase'] == 'run':
         remote = (source / 'run_remote.py').read_text(encoding='utf-8')
+    elif options['phase'] == 'diagnose':
+        remote = (source / 'diagnose_remote.py').read_text(encoding='utf-8')
     else:
         remote = None
     payload = base64.urlsafe_b64encode(json.dumps(options).encode()).decode('ascii')
@@ -49,7 +51,7 @@ def main():
         script = (source / 'inspect.sh').read_text(encoding='utf-8')
     else:
         script = "set -eo pipefail\npython3 - \"$1\" <<'CZ_CLOS_PY'\n" + remote + '\nCZ_CLOS_PY\n'
-    seconds = {'inspect': 100, 'build': 900, 'run': 900}[options['phase']]
+    seconds = {'inspect': 100, 'build': 900, 'run': 900, 'diagnose': 120}[options['phase']]
     argv = [os.environ.get('COMSPEC', r'C:\Windows\System32\cmd.exe'), '/d', '/c',
             str(repo / 'tools/tssh/tssh.cmd'), '-c', str(evidence / 'hosts.json'), '-C', 'clos',
             '--ssh', str(evidence / 'ssh.cmd'), '--connect-timeout', '10', '--timeout', str(seconds + 35),
