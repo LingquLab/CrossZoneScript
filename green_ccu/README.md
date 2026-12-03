@@ -63,3 +63,12 @@ CCU 指令；查询返回码、异步完成结果、TP 数量与自身引用清�
 本轮退出时恢复并核对内容、symlink、owner、mode 和 mtime。备份与恢复状态保留在本轮
 `rootinfo-backup` 目录，原文件名若被重新创建则保留两份文件并报告恢复失败，不覆盖未知改动。
 此实验保持 peer 路径与用例不变；文件缺失导致准备阶段退出时，保留功能失败结果。
+
+`capture_failure_operands` 默认关闭，不能与 rootinfo 移除实验同时开启。显式开启时，
+在本轮 `observer-build` 目录编译 aa1 候选原用例的独立诊断副本：成功创建 mission 后注册
+`rtRegTaskFailCallbackByModule`，Wait 失败后、原 Close 前借用该 context 的 session 读取
+XN、GSA、CKE、mission、Loop 及其指令，并重新查询有效源地址的 process token。
+回调只记录 runtime 给出的异常字段；`submittedInstruction` 是提交入口，不称为失败 PC。
+快照分别记录地址是否落在本轮 pool、token 是否对应查询和安装 plan，查询失败保留原返回码。
+不修改候选源码、原二进制、SDK 或 kernel，不改变输入、验收与原生清理；诊断异常也不覆盖
+原 Wait 返回码。编译失败时不启动负载，完整构建和诊断日志留在本轮目录。

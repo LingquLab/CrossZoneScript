@@ -1,6 +1,7 @@
 """复用已保存的双卡控制器，仅显式切换 peer 端点路径并保存独立结果。"""
 
 import argparse
+import base64
 import hashlib
 import json
 import os
@@ -10,7 +11,7 @@ import subprocess
 import sys
 
 
-def prepare_controller(original, run_id, commit, source_stem, source_node, remove_rootinfo=False):
+def prepare_controller(original, run_id, commit, source_stem, source_node, remove_rootinfo=False, capture_failure=False):
     """保留原控制器的设备、用例和清理，只改变路由开关与结果目录。"""
     expected_hash = "9e947cd27feeab729f3f29f1ae32602262fcfc5d3b7b9431becaeb22a9d2a89d"
     assert hashlib.sha256(original.encode()).hexdigest() == expected_hash, "saved controller changed; inspect before running"
@@ -32,20 +33,28 @@ def prepare_controller(original, run_id, commit, source_stem, source_node, remov
         assert updated.count(remove_at) == updated.count(restore_at) == 1
         updated = updated.replace(remove_at, "    _remove_experiment_rootinfo(rootinfo, run)\n" + remove_at)
         updated = updated.replace(restore_at, "        _restore_experiment_rootinfo()\n" + restore_at)
+    if capture_failure:
+        build_at = "    paths=['/tmp/tilexr-ccu-host.lock']"
+        launch_at = "    report['stage']='running';save()"
+        assert updated.count(build_at) == updated.count(launch_at) == 1
+        updated = updated.replace(build_at, "    _observer_binary=_build_failure_observer(root,prefix,run,env)\n" + build_at)
+        updated = updated.replace(launch_at, "    binary=_observer_binary\n" + launch_at)
     compile(updated, "peer-endpoints.remote.py", "exec")
     return updated
 
 
 parser = argparse.ArgumentParser(description="固定 63 的 2/3 卡，只显式启用既有 peer 端点路径；默认不执行测试。")
-parser.add_argument("--args-file", type=Path, required=True, help="Bridge 参数：run_id、candidate_commit、source_stem 与 force_peer_endpoints=true；backup_and_remove_rootinfo 默认 false，显式开启时备份移走实际 rootinfo 并在退出时恢复。")
+parser.add_argument("--args-file", type=Path, required=True, help="Bridge 参数：run_id、candidate_commit、source_stem 与 force_peer_endpoints=true；backup_and_remove_rootinfo、capture_failure_operands 均默认 false，后者显式开启时编译原用例的只读诊断副本。")
 params = json.loads(parser.parse_args().args_file.read_text(encoding="utf-8"))
 required = {"run_id", "force_peer_endpoints", "candidate_commit", "source_stem"}
-assert required <= set(params) <= required | {"source_node", "backup_and_remove_rootinfo"}
+assert required <= set(params) <= required | {"source_node", "backup_and_remove_rootinfo", "capture_failure_operands"}
 assert params["force_peer_endpoints"] is True, "experiment requires the explicit route switch"
 run_id = params["run_id"]
-assert re.fullmatch(r"ccu-direct-20261203-(?:peer-endpoints|self-ctp|no-rootinfo)-r[1-9][0-9]{0,2}", run_id)
+assert re.fullmatch(r"ccu-direct-20261203-(?:peer-endpoints|self-ctp|no-rootinfo|operands)-r[1-9][0-9]{0,2}", run_id)
 remove_rootinfo = params.get("backup_and_remove_rootinfo", False)
 assert isinstance(remove_rootinfo, bool)
+capture_failure = params.get("capture_failure_operands", False)
+assert isinstance(capture_failure, bool) and not (capture_failure and remove_rootinfo)
 commit, source_stem = params["candidate_commit"], params["source_stem"]
 source_node = params.get("source_node", "B01-CPU2")
 assert source_node in ("B01-CPU1", "B01-CPU2")
@@ -54,7 +63,9 @@ state = Path.cwd()
 stem = state / run_id
 assert not stem.with_suffix(".remote.py").exists(), "run identity already used; do not replay"
 original = (state / "green63-ccu-wait-status-r4.remote.py").read_text(encoding="utf-8")
-updated = prepare_controller(original, run_id, commit, source_stem, source_node, remove_rootinfo)
+if capture_failure:
+    assert commit == "aa1db109b05620a7c72af4b9e370ef4748c91ed2"
+updated = prepare_controller(original, run_id, commit, source_stem, source_node, remove_rootinfo, capture_failure)
 stem.with_suffix(".remote.py").write_text(updated, encoding="utf-8")
 
 # 原控制器仍按原约定输出全部证据。这里只在退出后读取本轮日志，补充实际路径字段。
@@ -73,6 +84,8 @@ if socket.gethostname() == 'B01-CPU2':
             if 'TileXRDirectCcuTrace peerEndpoint created' in line:
                 endpoints.append({key:int(value) for key,value in re.findall(r'\b(rank|peerRank|peerDevice|endpointDieId|ccuDieId|crossDieCqe)=([0-9]+)', line)})
         ranks.append({'rank':rank, 'endpointCreation':endpoints[:4],
+                      'failureOperands':[json.loads(line.split(' ',1)[1]) for line in lines if line.startswith('ccu_failure_operands ')][:1],
+                      'taskExceptions':[json.loads(line.split(' ',1)[1]) for line in lines if line.startswith('ccu_task_exception ')][:2],
                       'peerEndpointImports':sum('peerEndpoint imported' in line for line in lines),
                       'legacyChannelExports':sum('endpointRoute channelRoute' in line for line in lines),
                       'resourceChannelInstalls':sum('relay resourceChannel ' in line for line in lines),
@@ -87,6 +100,9 @@ remote = remote.replace("'/home/c00996840/ai/TileXR/build/ccu-route-log-5ff74887
     "'5ff74887831c74753f172a65dbacfcb5f0acd33a'", repr(commit))
 if remove_rootinfo:
     remote += (Path(__file__).resolve().parent / "rootinfo_experiment_remote.py").read_text(encoding="utf-8") + "\n"
+if capture_failure:
+    remote += "FAILURE_OBSERVER_SOURCE = " + repr(base64.b64encode((Path(__file__).resolve().parent / "failure_observer.h").read_bytes()).decode()) + "\n"
+    remote += (Path(__file__).resolve().parent / "failure_observer_remote.py").read_text(encoding="utf-8") + "\n"
 remote += "_saved_controller = " + repr(updated) + "\n"
 remote += "_controller_code = 0\ntry:\n    exec(compile(_saved_controller, 'peer-endpoints.remote.py', 'exec'))\nexcept SystemExit as _exit:\n    _controller_code = _exit.code or 0\n"
 if remove_rootinfo:
@@ -149,6 +165,24 @@ if remove_rootinfo:
 stem.with_suffix(".json").write_text(json.dumps(summary, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 export = {key:value for key,value in summary.items() if key not in ("routeEvidence", "originalControllerSha256", "postOccupancy")}
 export["postDevicesIdle"] = bool(target.get("postOccupancy")) and all(row.get("idle") for row in target["postOccupancy"])
+if capture_failure:
+    export = {key:export[key] for key in ("sourceCommit", "functionalValidationPassed", "transportExitCode", "hostName",
+        "devices", "deviceTestsRun", "cleanupConfirmed", "remainingOwnedPids", "forcedExitPids", "postDevicesIdle", "errorClass", "detail", "savedReport")}
+    evidence = []
+    for row in route.get("ranks", []):
+        item = {"rank": row["rank"], "taskExceptions": [{key: fault[key] for key in
+            ("device", "status", "subStatus", "submittedInstruction")} for fault in row["taskExceptions"]]}
+        for snapshot in row["failureOperands"]:
+            item["snapshot"] = {key:snapshot[key] for key in ("beforeClose", "missionPc", "loopStart", "loopEnd",
+                "loopPc", "groupsRemaining", "sourceCompleted", "sourceJoined", "metadataCompleted")}
+            item["snapshot"]["queryErrors"] = {key:value for key,value in snapshot.items() if key.endswith("Ret") and value}
+            transfers = snapshot["transfers"]
+            for key in ("instruction", "sourceOffset", "length", "sourceInOwnedPool", "sourceMatchesPublished",
+                "tokenQueryRet", "sourceTokenMatchesQuery", "sourceTokenMatchesPlan", "destinationInPeerPool", "destinationTokenMatchesPlan"):
+                item["snapshot"][key] = [transfer[key] for transfer in transfers]
+        evidence.append(item)
+    export["failureEvidence"] = evidence
+    export["logs"] = route.get("logs")
 encoded = json.dumps(export, ensure_ascii=False)
 if len(encoded.encode("utf-8")) > 3000:
     export.pop("logs", None)
