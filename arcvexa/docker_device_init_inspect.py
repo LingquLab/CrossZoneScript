@@ -53,6 +53,24 @@ container=json.loads(p.stdout)[0]
 assert container["State"]["Status"]=="exited"
 assert container["Image"]==receipt["image_id"]
 config=container["HostConfig"]
+urma_metadata=None
+if variant=="urma-device-probe":
+    providers=[]
+    for path in (Path("/usr/lib64/urma/liburma-udma.so"),Path("/usr/lib64/urma/liburma_ubagg.so")):
+        if not path.is_file(): continue
+        dynamic=subprocess.run(["readelf","-d",str(path.resolve())],stdout=subprocess.PIPE,stderr=subprocess.PIPE,timeout=20)
+        linked=subprocess.run(["ldd",str(path.resolve())],stdout=subprocess.PIPE,stderr=subprocess.PIPE,timeout=20)
+        providers.append(dict(path=str(path),resolved=str(path.resolve()),
+            needed=re.findall(r"\(NEEDED\).*?\[([^\]]+)\]",dynamic.stdout.decode(errors="replace")),
+            ldd_exit_code=linked.returncode,ldd_lines=linked.stdout.decode(errors="replace").splitlines()[:16]))
+    extracted=subprocess.run(["strings","/usr/lib64/liburma.so.0"],stdout=subprocess.PIPE,stderr=subprocess.PIPE,timeout=20)
+    strings=extracted.stdout.decode(errors="replace").splitlines()
+    markers=[line for line in strings if (re.fullmatch(r"/[a-zA-Z0-9/_.-]+",line) and re.search(r"urma|ubcore|udma",line)) or re.fullmatch(r"URMA_[A-Z0-9_]+",line)]
+    controls=[]
+    for directory in ("/dev/ubcore","/sys/class/ubcore","/sys/class/uburma"):
+        path=Path(directory)
+        controls.append(dict(path=directory,exists=path.is_dir(),entries=sorted(item.name for item in path.iterdir())[:32] if path.is_dir() else []))
+    urma_metadata=dict(providers=providers,library_search_markers=markers[:16],control_directories=controls)
 devices=[]
 for pattern in ("davinci*","devmm*","hisi*","svm*","ub*"):
     for path in sorted(Path("/dev").glob(pattern))[:24]:
@@ -84,7 +102,7 @@ if archive.returncode==0:
 print(json.dumps(dict(read_only=True,container_started=False,npu_tests_run=False,rank_results=ranks,saved_receipt=saved,
     specific_node_errors=node_errors[:8],host_device_metadata=devices,container_devices=config.get("Devices",[]),
     privileged=config["Privileged"],security_options=config.get("SecurityOpt"),cap_add=config.get("CapAdd"),
-    plog=plog)))
+    plog=plog,urma_metadata=urma_metadata)))
 '''
 
 
