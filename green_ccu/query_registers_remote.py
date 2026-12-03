@@ -34,6 +34,16 @@ report = {"operation": "Query existing CCU mission and handshake registers",
           "hostName": host, "sourceCommit": params["source_commit"], "devices": devices,
           "deviceWorkloadsStarted": False, "instructionsInstalled": False,
           "taskKillOrResetPerformed": False, "logs": str(run), "success": False}
+payload = params.get("payload_readback")
+if payload is not None:
+    assert set(payload) == {"xn_start", "gsa_start", "loop_id", "saved_run"}
+    assert (payload["xn_start"], payload["gsa_start"], payload["loop_id"]) == (128, 128, 0)
+    assert payload["saved_run"] == "ccu-direct-20261203-self-ctp-r9"
+    saved_run = source / "run" / payload["saved_run"] / host
+    saved_result = json.loads((saved_run / "result.json").read_text())
+    assert saved_result.get("commit") == params["source_commit"] and saved_result.get("deviceTestsRun")
+    assert saved_result.get("devices") == devices and not saved_result.get("success")
+    report["savedRun"] = str(saved_run)
 locks = []
 children = []
 interrupted = False
@@ -63,6 +73,36 @@ def occupancy(tag):
         rows.append({"device": dev, "recognized": bool(known), "pids": ids,
                      "idle": bool(known and empty and not ids)})
     return rows
+
+
+def summarize_payload(raw):
+    """回传操作数间关系；原始 token、地址和寄存器数组只留在绿区。"""
+    x, g, loop = raw["xn"], raw["gsa"], raw["loop"]
+    assert len(x) == 120 and len(g) == 9 and len(loop) == 32
+    pc = ((loop[10] & 1023) << 6) | (loop[9] >> 10)
+    start = ((loop[16] & 16383) << 2) | (loop[15] >> 14)
+    end = ((loop[15] & 16383) << 2) | (loop[14] >> 14)
+    mission = ((loop[17] & 3) << 2) | (loop[16] >> 14)
+    stride = (loop[10] >> 10) | (loop[11] << 6) | ((loop[12] & 1023) << 22)
+    word = raw["instruction"]
+    addresses = x[64:70]
+    return {"readReturns": {key: raw[key] for key in ("xnReadRet", "gsaReadRet", "loopReadRet", "loopInstructionReadRet")},
+        "groupsRemaining": x[27], "programError": x[2], "packetBytes": x[3],
+        "sourceTokenValidBit": (x[4] >> 52) & 1, "zeroGsaIsZero": g[0] == 0,
+        "publishedSourceNonzero": [value != 0 for value in addresses],
+        "publishedSourceAligned32": [value % 32 == 0 for value in addresses],
+        "sourceStrides": [addresses[i + 1] - addresses[i] for i in (0, 1, 3, 4)],
+        "sourceParityStride": addresses[3] - addresses[0],
+        "sourceGsaMatchesPublished": [g[3 + 2 * i] == addresses[i] for i in range(3)],
+        "sourceGsaZero": [g[3 + 2 * i] == 0 for i in range(3)],
+        "phase0DestinationRank": x[70], "phase0PacketCount": x[72],
+        "phase1PacketCount": x[76],
+        "loop": {"missionId": mission, "startInstruction": start, "endInstruction": end,
+            "currentInstruction": pc, "addressStride": stride,
+            "currentCount": ((loop[14] & 1) << 12) | (loop[13] >> 4),
+            "totalCount": (loop[14] >> 1) & 8191,
+            "opcode": word[0] & 65535},
+        "observation": "static readback after original process exit; original cleanup outcome unchanged"}
 
 
 try:
@@ -140,7 +180,10 @@ try:
     for dev in devices:
         assert all(row["idle"] for row in occupancy(f"admission-{dev}")), "occupancy changed; no further query"
         with (run / f"query-{dev}.log").open("wb") as log:
-            child = subprocess.Popen([str(executable), str(dev), str(dev), str(params["mission_id"]), str(params["cke_start"])],
+            query_argv = [str(executable), str(dev), str(dev), str(params["mission_id"]), str(params["cke_start"])]
+            if payload is not None:
+                query_argv += ["--payload-readback", str(payload["xn_start"]), str(payload["gsa_start"]), str(payload["loop_id"])]
+            child = subprocess.Popen(query_argv,
                                      env=env, stdout=log, stderr=subprocess.STDOUT, start_new_session=True,
                                      pass_fds=tuple(f.fileno() for f in locks))
             children.append(child)
@@ -162,6 +205,10 @@ try:
                         "snapshots": snapshots, "cleanupNonzero": failed_cleanup[:3],
                         "apiFailures": api_failures[:3],
                         "cleanupExitSeen": "query_exit original=0 cleanup=0" in lines})
+        if payload is not None:
+            raw_payload = [json.loads(line.split(" ", 1)[1]) for line in lines if line.startswith("CCU_PAYLOAD_QUERY ")]
+            assert len(raw_payload) == 1, "missing payload readback"
+            results[-1]["payloadReadback"] = summarize_payload(raw_payload[0])
         report["queries"] = results
         (run / "result.json").write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n")
         assert child.returncode == 0 and len(snapshots) == 1 and not failed_cleanup and results[-1]["cleanupExitSeen"], "query or its reference cleanup failed"

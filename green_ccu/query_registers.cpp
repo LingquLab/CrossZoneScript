@@ -6,6 +6,7 @@
 #include <csignal>
 #include <cstdlib>
 #include <iostream>
+#include <cstring>
 
 using namespace TileXR;
 volatile std::sig_atomic_t interrupted = 0;
@@ -31,14 +32,64 @@ struct DeviceReference {
         }
     }
 };
+// 仅调用已核对的 GET_GSA/GET_LOOP_CTX；原始操作数只写入绿区日志。
+int ReadPayload(TileXRCcuHccpLoader& loader, TileXRCcuDriverAdapter& adapter,
+                unsigned physical, unsigned xnStart, unsigned gsaStart, unsigned loopId) {
+    auto read = [&](unsigned opcode, unsigned first, unsigned bytes, unsigned count, void* destination) {
+        if (interrupted || (opcode != 202 && opcode != 209)) return -1;
+        TileXRCcuCustomChannelIn in{};
+        TileXRCcuCustomChannelOut out{};
+        in.op = opcode; in.offsetStartIdx = first;
+        in.data.dataInfo.udieIdx = 0;
+        in.data.dataInfo.dataArraySize = count;
+        in.data.dataInfo.dataLen = bytes * count;
+        TileXRCcuRaInfo info{};
+        info.mode = TILEXR_CCU_NETWORK_OFFLINE; info.phyId = physical;
+        int ret = loader.RaCustomChannel(info, &in, &out);
+        if (ret || out.opRet) return ret ? ret : out.opRet;
+        for (unsigned i = 0; i < count; ++i)
+            std::memcpy(static_cast<char*>(destination) + i * bytes, &out.data.dataInfo.dataArray[i], bytes);
+        return 0;
+    };
+    TileXRCcuDriverAdapterReport ar;
+    uint64_t xn[120]{}, gsa[9]{};
+    uint16_t loop[32]{};
+    int xr = adapter.ReadXnRange(0, xnStart, xn, 120, &ar);
+    int gr = read(202, gsaStart, 8, 8, gsa);
+    if (!gr) gr = read(202, gsaStart + 8, 8, 1, gsa + 8);
+    int lr = read(209, loopId, 64, 1, loop);
+    unsigned pc = ((loop[10] & 1023U) << 6U) | (loop[9] >> 10U);
+    uint64_t word[4]{};
+    int ir = -1;
+    if (!lr && pc >= 489 && pc <= 1904)
+        ir = adapter.ReadInstructions(0, pc, word, 1, sizeof(word), &ar);
+    std::cout << "CCU_PAYLOAD_QUERY {\"xnReadRet\":" << xr << ",\"gsaReadRet\":" << gr
+              << ",\"loopReadRet\":" << lr << ",\"loopInstructionReadRet\":" << ir
+              << ",\"xnStart\":" << xnStart << ",\"gsaStart\":" << gsaStart
+              << ",\"loopId\":" << loopId << ",\"xn\":[";
+    for (unsigned i = 0; i < 120; ++i) std::cout << (i ? "," : "") << xn[i];
+    std::cout << "],\"gsa\":[";
+    for (unsigned i = 0; i < 9; ++i) std::cout << (i ? "," : "") << gsa[i];
+    std::cout << "],\"loop\":[";
+    for (unsigned i = 0; i < 32; ++i) std::cout << (i ? "," : "") << loop[i];
+    std::cout << "],\"instruction\":[";
+    for (unsigned i = 0; i < 4; ++i) std::cout << (i ? "," : "") << word[i];
+    std::cout << "]}" << std::endl;
+    return xr || gr || lr || interrupted ? 1 : 0;
+}
 int main(int argc, char** argv) {
-    if (argc != 5) {
-        std::cerr << "usage: query_registers <logical-device> <physical-device> <mission-id> <source-cke-start>; query only, no default devices\n";
+    if (argc != 5 && !(argc == 9 && std::string(argv[5]) == "--payload-readback")) {
+        std::cerr << "usage: query_registers <logical-device> <physical-device> <mission-id> <source-cke-start> [--payload-readback <xn-start> <gsa-start> <loop-id>]; payload readback disabled by default; query only, no default devices\n";
         return argc == 2 && std::string(argv[1]) == "--help" ? 0 : 2;
     }
     const unsigned device = std::stoul(argv[1]), physical = std::stoul(argv[2]);
     const unsigned mission = std::stoul(argv[3]), first = std::stoul(argv[4]);
     if (device > 7 || physical > 255 || mission > 255 || first > 65456) return 2;
+    unsigned xnStart = 0, gsaStart = 0, loopId = 0;
+    if (argc == 9) {
+        xnStart = std::stoul(argv[6]); gsaStart = std::stoul(argv[7]); loopId = std::stoul(argv[8]);
+        if (xnStart != 128 || gsaStart != 128 || loopId != 0) return 2;
+    }
     for (int sig : {SIGINT, SIGTERM, SIGHUP}) std::signal(sig, Stop);
     int original = 0, cleanup = 0;
     {
@@ -102,7 +153,8 @@ int main(int argc, char** argv) {
                           << ",\"value\":" << cke[offset] << '}';
             }
             std::cout << "]}" << std::endl;
-            return mr || cr || interrupted ? 1 : 0;
+            int payload = argc == 9 ? ReadPayload(loader, adapter, physical, xnStart, gsaStart, loopId) : 0;
+            return mr || cr || payload || interrupted ? 1 : 0;
         }();
     }
     std::cout << "query_exit original=" << original << " cleanup=" << cleanup << std::endl;
