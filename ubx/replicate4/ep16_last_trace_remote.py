@@ -12,7 +12,7 @@ def event_names(root):
     return {int(number): name for name, number in re.findall(r"(\w+)\s*=\s*(\d+)", body)}
 
 
-def core_events(raw, row, rank, core, origin, names):
+def core_events(raw, row, rank, core, origin, names, route_publish=True):
     start, end = row["cores"][core]
     offset, count = row["event_ranges"][core]
     raw.seek(offset)
@@ -44,18 +44,31 @@ def core_events(raw, row, rank, core, origin, names):
         yield dict(record, ph="i", s="t")
     expected = {1, 2, 1000, 1001}
     expected |= {60, 61, 1546, 1547} if core < 40 else {12, 13, 1542, 1543, 1544, 1545}
-    if core < 16 and core != rank:
+    if route_publish and core < 16 and core != rank:
         expected |= {1540, 1541}
     assert expected <= tags, (rank, core, sorted(expected - tags))
+    if not route_publish:
+        assert tags.isdisjoint({1540, 1541}), (rank, core)
 
 
-def export(root, directory):
+def write_trace(result, trace, metadata):
+    temporary = result.with_suffix(".tmp")
+    with temporary.open("w", encoding="utf-8") as output:
+        json.dump(dict(traceEvents=trace, displayTimeUnit="us", metadata=metadata), output, separators=(",", ":"))
+    temporary.replace(result)
+    return dict(events=len(trace), bytes=result.stat().st_size)
+
+
+def export(root, directory, split_ranks=False):
     summary = json.loads((directory / "summary.json").read_text())
     bs, round_id = summary["bs"], summary["warmup"] + summary["measured"] - 1
     assert (summary["ep_size"], summary["profile_mode"], summary["passed"],
             summary["stage_details_enabled"], round_id) == (16, "full", True, True, 59)
     names = event_names(root)
-    trace = []
+    trace, saved = [], []
+    metadata = dict(revision=(root / "build-revision").read_text().strip(), ep_size=16,
+                    bs=bs, round=round_id, ranks=16, cores_per_rank=56, clock_aligned=False,
+                    timestamp_origin="first AIV entry per rank", route_sha256=summary["route_sha256"])
     for rank in range(16):
         worker = directory / f"rank{rank}"
         rows = (worker / "rounds.jsonl").read_text().splitlines()
@@ -65,21 +78,24 @@ def export(root, directory):
             rank, round_id, bs, "full", True)
         assert len(row["cores"]) == len(row["event_ranges"]) == 56
         origin = min(start for start, _ in row["cores"])
-        trace.append(dict(ph="M", name="process_name", pid=rank, tid=0, args={"name": f"Rank {rank:02d}"}))
+        rank_trace = [dict(ph="M", name="process_name", pid=rank, tid=0, args={"name": f"Rank {rank:02d}"})]
         with (worker / "events.bin").open("rb") as raw:
             for core in range(56):
-                trace.extend(core_events(raw, row, rank, core, origin, names))
-    result = directory / "dispatch.last.trace.json"
-    temporary = result.with_suffix(".tmp")
-    metadata = dict(revision=(root / "build-revision").read_text().strip(), ep_size=16,
-                    bs=bs, round=round_id, ranks=16, cores_per_rank=56, clock_aligned=False,
-                    timestamp_origin="first AIV entry per rank", route_sha256=summary["route_sha256"])
-    with temporary.open("w", encoding="utf-8") as output:
-        json.dump(dict(traceEvents=trace, displayTimeUnit="us", metadata=metadata), output, separators=(",", ":"))
-    temporary.replace(result)
-    return dict(bs=bs, events=len(trace), bytes=result.stat().st_size)
+                rank_trace.extend(core_events(raw, row, rank, core, origin, names, route_publish=not split_ranks))
+        if split_ranks:
+            result = worker / "dispatch.last.trace.json"
+            saved.append(write_trace(result, rank_trace, dict(metadata, logical_rank=rank)))
+        else:
+            trace.extend(rank_trace)
+    if split_ranks:
+        return dict(bs=bs, ranks=saved)
+    return dict(bs=bs, **write_trace(directory / "dispatch.last.trace.json", trace, metadata))
 
 
 if __name__ == "__main__":
-    root = Path(sys.argv[1])
-    print(json.dumps([export(root, root / run) for run in sys.argv[2:]], separators=(",", ":")))
+    arguments = sys.argv[1:]
+    split_ranks = arguments[0] == "--split-ranks"
+    if split_ranks:
+        arguments.pop(0)
+    root = Path(arguments[0])
+    print(json.dumps([export(root, root / run, split_ranks) for run in arguments[1:]], separators=(",", ":")))
