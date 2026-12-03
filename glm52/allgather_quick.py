@@ -37,13 +37,15 @@ def main():
    warnings.filterwarnings('ignore',category=DeprecationWarning);logging.getLogger('paramiko').addHandler(logging.NullHandler());logging.getLogger('paramiko').propagate=False
    access=state/'benchmark_newhosts_access.py';assert hashlib.sha256(access.read_text().encode()).hexdigest()=='ed1dd10b684b00e79d7d8fbc63680bfa638305757a6c84d537cca6d9ae8c86bd'
    helpers=runpy.run_path(str(access))
-   with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
-    futures=[pool.submit(helpers['connect'],host) for host in helpers['TARGETS']]
-    connect_errors=[]
-    for future in futures:
-     try:clients.append(future.result())
-     except Exception as error:connect_errors.append(error)
-    if connect_errors:raise connect_errors[0]
+   def connect_checked(host):
+    for attempt in range(2):
+     try:return helpers['connect'](host)
+     except (helpers['paramiko'].SSHException, OSError) as error:
+      receipt.setdefault('connection_failures',[]).append({'host':host,'attempt':attempt+1,'error_class':type(error).__name__})
+      if attempt==1:raise
+      time.sleep(3)
+   # Serial authentication avoids a burst of concurrent login attempts.
+   for host in helpers['TARGETS']:clients.append(connect_checked(host))
    for client in clients:client.get_transport().set_keepalive(30)
    receipt['stage_seconds']['connect']=time.monotonic()-started
    def execute(node,action):
@@ -123,7 +125,7 @@ def main():
    try:
     if 'prepare' in receipt:
      for node,host in enumerate(helpers['TARGETS']):
-      client=helpers['connect'](host)
+      client=connect_checked(host)
       try:
        sftp=client.open_sftp()
        try:
