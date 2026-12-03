@@ -15,7 +15,7 @@ os.environ['LD_LIBRARY_PATH']=':'.join([prepare['build'],prepare['runtime_instal
  '/usr/local/Ascend/driver/lib64/driver',os.environ.get('LD_LIBRARY_PATH','')])
 root=pathlib.Path(os.environ['TILEXR_UDMA_ROOTINFO_PATH']);raw=root.read_bytes()
 assert hashlib.sha256(raw).hexdigest()=='096ec11a0e37b64e0270fffc0ca0f5a24a06fdb9ee3a9b44ca32d37ffb73f3d5'
-results=base/'results';results.mkdir()
+results=base/'results';assert not results.exists(), 'results already exist; inspect before replay'
 # Reuse the versioned local inventory and read-only checker already deployed for this host.
 probe=prefix/'urma-connect-c8cda59a7ffa'
 import subprocess
