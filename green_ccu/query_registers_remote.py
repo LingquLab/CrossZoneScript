@@ -1,0 +1,156 @@
+"""查询当前测试的 CCU 控制状态；只创建临时查询引用，不提交数据或恢复任务。"""
+
+import base64
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import signal
+import socket
+import subprocess
+import sys
+
+
+params = json.loads(PARAMETERS)
+host = socket.gethostname()
+if host != params["target_host_name"]:
+    print(json.dumps({"operation": "CCU query skipped", "hostName": host,
+                      "deviceWorkloadsStarted": False}))
+    sys.exit(0)
+source = Path(params["source_template"].replace("{host}", host)).resolve(strict=True)
+base = Path("/home/c00996840/ai/TileXR").resolve(strict=True)
+assert source.is_relative_to(base)
+devices = params["devices"]
+assert devices == [2, 3] and params["mission_id"] == 6 and params["cke_start"] == 1
+assert re.fullmatch(r"ccu-read-[a-z0-9-]{1,60}", params["run_id"])
+assert subprocess.check_output(["git", "-C", str(source), "rev-parse", "HEAD"],
+                               text=True, timeout=10).strip() == params["source_commit"]
+run = base / "run" / params["run_id"] / host
+run.mkdir(parents=True, exist_ok=False)
+report = {"operation": "Query existing CCU mission and handshake registers",
+          "hostName": host, "sourceCommit": params["source_commit"], "devices": devices,
+          "deviceWorkloadsStarted": False, "instructionsInstalled": False,
+          "taskKillOrResetPerformed": False, "logs": str(run), "success": False}
+locks = []
+children = []
+interrupted = False
+
+
+def stop_query(signum, frame):
+    global interrupted
+    if not interrupted:
+        interrupted = True
+        raise InterruptedError(f"query controller received signal {signum}")
+
+
+for stop_signal in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+    signal.signal(stop_signal, stop_query)
+
+
+def occupancy(tag):
+    rows = []
+    for dev in devices:
+        p = subprocess.run(["npu-smi", "info", "-t", "proc-mem", "-i", str(dev)],
+                           capture_output=True, text=True, timeout=8)
+        (run / f"{tag}-{dev}.txt").write_text(p.stdout + p.stderr)
+        ids = sorted(set(map(int, re.findall(r"Process id\s*:\s*(\d+)", p.stdout))))
+        header = re.search(r"^\s*NPU ID\s*:\s*" + str(dev) + r"\s*$", p.stdout, re.M)
+        empty = "No process in device." in p.stdout or "No running processes" in p.stdout
+        known = p.returncode == 0 and not p.stderr.strip() and bool(header) and (bool(ids) or empty)
+        rows.append({"device": dev, "recognized": bool(known), "pids": ids,
+                     "idle": bool(known and empty and not ids)})
+    return rows
+
+
+try:
+    ep = subprocess.run(["bash", "-c", "source /usr/local/Ascend/cann-9.2.0/set_env.sh >/dev/null 2>&1 && exec env -0"],
+                        capture_output=True, timeout=15)
+    assert ep.returncode == 0
+    env = {}
+    for item in ep.stdout.split(b"\0"):
+        if b"=" in item:
+            key, value = item.split(b"=", 1)
+            key = os.fsdecode(key)
+            if not key.startswith("TILEXR_") and key not in ("ASCEND_RT_VISIBLE_DEVICES", "ASCEND_VISIBLE_DEVICES"):
+                env[key] = os.fsdecode(value)
+    cann = Path("/usr/local/Ascend/cann-9.2.0")
+    prefix = source / "install/ccu-direct-20261203"
+    libs = [prefix / "lib64", cann / "aarch64-linux/lib64", Path("/usr/local/Ascend/driver/lib64/driver")]
+    env["LD_LIBRARY_PATH"] = ":".join([str(p) for p in libs] + [p for p in env.get("LD_LIBRARY_PATH", "").split(":") if p and "/devlib" not in p])
+    env["ASCEND_PROCESS_LOG_PATH"] = str(run / "plog")
+    cpp = run / "query_registers.cpp"
+    cpp.write_bytes(base64.b64decode(CPP_SOURCE))
+    executable = run / "query_registers"
+    includes = [source / "src/comm", source / "include", cann / "aarch64-linux/include",
+                cann / "aarch64-linux/pkg_inc", cann / "aarch64-linux/pkg_inc/runtime",
+                cann / "aarch64-linux/pkg_inc/runtime/runtime"]
+    argv = ["g++", "-std=c++17", "-O2", str(cpp)]
+    argv += ["-I" + str(p) for p in includes] + ["-L" + str(p) for p in libs]
+    argv += ["-ltile-comm", "-lascendcl", "-lruntime", "-ldl", "-pthread", "-o", str(executable)]
+    with (run / "build.log").open("wb") as log:
+        built = subprocess.run(argv, env=env, stdout=log, stderr=subprocess.STDOUT, timeout=45)
+    assert built.returncode == 0, "query helper compilation failed; inspect build.log"
+    report["queryExecutableSha256"] = hashlib.sha256(executable.read_bytes()).hexdigest()
+    paths = ["/tmp/tilexr-ccu-host.lock"]
+    paths += [f"/tmp/codex-step-v1-npu-{dev}.lock" for dev in devices]
+    paths += [f"/tmp/shmem-benchmark-npu-locks/npu-{dev}.lock" for dev in devices]
+    for name in paths:
+        path = Path(name)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        handle = path.open("a")
+        locks.append(handle)
+        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    report["preOccupancy"] = occupancy("before")
+    assert all(row["idle"] for row in report["preOccupancy"]), "device occupied or indeterminate; no query session started"
+    results = []
+    for dev in devices:
+        assert all(row["idle"] for row in occupancy(f"admission-{dev}")), "occupancy changed; no further query"
+        with (run / f"query-{dev}.log").open("wb") as log:
+            child = subprocess.Popen([str(executable), str(dev), str(dev), str(params["mission_id"]), str(params["cke_start"])],
+                                     env=env, stdout=log, stderr=subprocess.STDOUT, start_new_session=True,
+                                     pass_fds=tuple(f.fileno() for f in locks))
+            children.append(child)
+            try:
+                child.wait(timeout=45)
+            except subprocess.TimeoutExpired:
+                os.killpg(child.pid, signal.SIGTERM)
+                try:
+                    child.wait(timeout=15)
+                except subprocess.TimeoutExpired:
+                    report["forcedExit"] = True
+                    os.killpg(child.pid, signal.SIGKILL)
+                    child.wait(timeout=5)
+        lines = (run / f"query-{dev}.log").read_text(errors="replace").splitlines()
+        snapshots = [json.loads(line.split(" ", 1)[1]) for line in lines if line.startswith("CCU_REGISTER_QUERY ")]
+        failed_cleanup = [line[:200] for line in lines if "cleanup" in line and re.search(r"\bret=-?[1-9]\d*\b", line)]
+        api_failures = [line for line in lines if line.startswith("query_api ") and re.search(r"\bret=-?[1-9]\d*\b", line)]
+        results.append({"device": dev, "queryPid": child.pid, "exitCode": child.returncode,
+                        "snapshots": snapshots, "cleanupNonzero": failed_cleanup[:3],
+                        "apiFailures": api_failures[:3],
+                        "cleanupExitSeen": "query_exit original=0 cleanup=0" in lines})
+        report["queries"] = results
+        (run / "result.json").write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n")
+        assert child.returncode == 0 and len(snapshots) == 1 and not failed_cleanup and results[-1]["cleanupExitSeen"], "query or its reference cleanup failed"
+    report["postOccupancy"] = occupancy("after")
+    report["success"] = len(results) == 2 and not report.get("forcedExit")
+except Exception as exc:
+    report.update(errorClass=type(exc).__name__, detail=str(exc)[:250])
+finally:
+    for child in children:
+        if child.poll() is None:
+            os.killpg(child.pid, signal.SIGTERM)
+            try:
+                child.wait(timeout=15)
+            except subprocess.TimeoutExpired:
+                report["forcedExit"] = True
+                os.killpg(child.pid, signal.SIGKILL)
+                child.wait(timeout=5)
+    for handle in reversed(locks):
+        handle.close()
+    report["remainingQueryPids"] = [child.pid for child in children if child.poll() is None]
+    report["lockDescriptorsClosed"] = True
+    (run / "result.json").write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n")
+    print(json.dumps(report, ensure_ascii=False))
+sys.exit(0 if report["success"] else 1)
