@@ -50,6 +50,10 @@ def main():
                     process.wait(timeout=10)
                 raise
             assert code==0,'support_tools_install_failed'
+            probe="import importlib.metadata as m,json; from packaging.specifiers import SpecifierSet; versions={name:m.version(name) for name in ('torch','torch-npu','numpy')}; assert versions['torch'] in SpecifierSet('==2.13.0'); assert versions['torch-npu'] in SpecifierSet('==2.13.0rc1'); assert versions['numpy'] in SpecifierSet('>=1.26,<2'); print(json.dumps(versions))"
+            checked=subprocess.run([str(python),'-c',probe],cwd=root,env=env,stdout=subprocess.PIPE,stderr=log,timeout=60)
+            assert checked.returncode==0,'shared_dependency_versions_changed'
+            result['versions']=json.loads(checked.stdout)
             result.update(status='passed',installation_passed=True)
     except Exception as exc:
         result.update(status='failed',stage='install_support_tools',error_type=type(exc).__name__)
