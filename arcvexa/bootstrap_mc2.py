@@ -25,7 +25,7 @@ def main():
         command=[context['ssh'],'-i',context['private_key_path'],'-o','IdentitiesOnly=yes','-o','BatchMode=yes',
                  '-o','ConnectTimeout=15','-o','StrictHostKeyChecking=accept-new','root@'+host,'python3 -']
         with (base/('arcvexa-mc2-bootstrap-'+host+'.log')).open('wb') as log:
-            p=subprocess.run(command,input=code.encode(),stdout=subprocess.PIPE,stderr=log,timeout=1740)
+            p=subprocess.run(command,input=code.encode(),stdout=subprocess.PIPE,stderr=log,timeout=2400)
         if p.stdout:
             result=json.loads(p.stdout)
         else:
