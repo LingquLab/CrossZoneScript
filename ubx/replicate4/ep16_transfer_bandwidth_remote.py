@@ -116,7 +116,7 @@ def main():
         args = json.loads(sys.argv[2])
         revision = args["revision"]
         runs = {int(bs): count for bs, count in args["counts"].items()}
-        assert args["forwarders"] in (8, 16, 40)
+        assert args["forwarders"] in (8, 12, 16, 40)
         send_cores, recv_cores = range(args["forwarders"]), range(40, 56)
     assert (root / "build-revision").read_text().strip() == revision
     print(json.dumps(dict(revision=revision, samples=RANKS * MEASURED, slot_bytes=SLOT_BYTES,
