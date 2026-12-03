@@ -61,8 +61,10 @@ def connect(host):
     client = paramiko.SSHClient()
     client.load_system_host_keys()
     client.set_missing_host_key_policy(TaskHostPolicy())
+    with _lock:
+        password = credentials()[host]
     try:
-        client.connect(host, port=22, username='root', password=credentials()[host], timeout=10, banner_timeout=10, auth_timeout=12, allow_agent=False, look_for_keys=False)
+        client.connect(host, port=22, username='root', password=password, timeout=10, banner_timeout=10, auth_timeout=12, allow_agent=False, look_for_keys=False)
     except Exception:
         client.close()
         raise
