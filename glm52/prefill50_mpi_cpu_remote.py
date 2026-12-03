@@ -6,7 +6,9 @@ import hmac
 import json
 import os
 from pathlib import Path
+import re
 import shlex
+import shutil
 import signal
 import socket
 import sqlite3
@@ -17,7 +19,7 @@ import time
 
 ROOT = Path('/home/ma-user/.cache/glm52-prefill-f0e03742')
 RUN = ROOT / 'prefill50-20261202-1/baseline-20261203-3'
-WORK = ROOT / 'mpi-cpu-probe-2'
+WORK = ROOT / 'mpi-cpu-probe-3'
 ORTED = '/usr/local/openmpi/bin/orted'
 PYTHON = '/home/ma-user/anaconda3/envs/PyTorch-2.10.0/bin/python3'
 
@@ -87,6 +89,35 @@ def export_status():
             for name, row in state['profiles'].items() if row['status'] == 'PASS'
         ],
     }
+    groups = {row['pid'] for row in state['profiles'].values() if row['status'] == 'RUNNING'}
+    def snapshot():
+        processes = {}
+        for path in Path('/proc').glob('[0-9]*/stat'):
+            try:
+                fields = path.read_text().rsplit(')', 1)[1].split()
+                if path.stat().st_uid == os.getuid() and int(fields[3]) in groups and fields[0] != 'Z':
+                    processes[int(path.parent.name)] = (fields[19], int(fields[11]) + int(fields[12]))
+            except (OSError, ValueError):
+                pass
+        return processes
+    before = snapshot()
+    time.sleep(1)
+    after = snapshot()
+    hot = [(pid, row[1] - before[pid][1]) for pid, row in after.items() if pid in before and before[pid][0] == row[0] and row[1] > before[pid][1]]
+    result['active_parser_processes'] = len(hot)
+    result['parser_cpu_ticks_delta_1s'] = sum(delta for _, delta in hot)
+    result['debug_tools'] = {name: shutil.which(name) for name in ('py-spy', 'gdb', 'perf')}
+    result['parser_progress'] = []
+    for name in state['profiles']:
+        logs = sorted((work / name / 'mindstudio_profiler_log').glob('collection_device_*.log'))
+        if not logs:
+            continue
+        path = logs[0]
+        with path.open('rb') as stream:
+            stream.seek(max(0, path.stat().st_size - 12000))
+            tail = stream.read().decode(errors='replace')
+        stages = re.findall(r'([A-Za-z_]+) process data finished, execute time is ([0-9.]+) s', tail)
+        result['parser_progress'].append({'profile': name, 'log_mtime': path.stat().st_mtime, 'completed_stages': [{'name': key, 'seconds': float(seconds)} for key, seconds in stages[-2:]], 'missing_host_tasks': [int(x) for x in re.findall(r'(\d+) task items not found in host task', tail)][-1:], 'tail_error_count': tail.count('[ERROR]')})
     if result['ready_databases']:
         first = result['ready_databases'][0]['databases']
         if first:
@@ -222,7 +253,7 @@ def launch(config):
         env = os.environ.copy()
         env['PATH'] = '/usr/local/openmpi/bin:' + env.get('PATH', '')
         env['LD_LIBRARY_PATH'] = '/usr/local/openmpi/lib:' + env.get('LD_LIBRARY_PATH', '')
-        command = ['/usr/local/openmpi/bin/mpirun', '--host', '4.30.108.8:1,4.30.12.153:1', '-np', '2', '--bind-to', 'none', '--map-by', 'ppr:1:node', '--mca', 'oob_tcp_if_include', 'ens0f0', '--mca', 'btl_tcp_if_include', 'ens0f0', '--mca', 'plm_rsh_no_tree_spawn', '1', '--mca', 'plm_rsh_agent', str(WORK / 'mpi_agent.py'), '--mca', 'orte_tmpdir_base', str(WORK / 'mpi-tmp'), PYTHON, str(WORK / 'rank_probe.py')]
+        command = ['/usr/local/openmpi/bin/mpirun', '--host', '4.30.108.8:8,4.30.12.153:8', '-np', '16', '--bind-to', 'none', '--map-by', 'ppr:8:node', '--mca', 'oob_tcp_if_include', 'ens0f0', '--mca', 'btl_tcp_if_include', 'ens0f0', '--mca', 'plm_rsh_no_tree_spawn', '1', '--mca', 'plm_rsh_agent', str(WORK / 'mpi_agent.py'), '--mca', 'orte_tmpdir_base', str(WORK / 'mpi-tmp'), PYTHON, str(WORK / 'rank_probe.py')]
         with (WORK / 'launcher.stdout').open('wb') as out, (WORK / 'launcher.stderr').open('wb') as err:
             child = subprocess.Popen(command, env=env, stdin=subprocess.DEVNULL, stdout=out, stderr=err, start_new_session=True)
             try:
@@ -242,7 +273,9 @@ def launch(config):
             result['cleanup'] = cleanup()
             result['exports'] = export_status()
             records = result.get('records', []) + result.get('peer', {}).get('records', [])
-            result['status'] = 'PASS' if result.get('launcher_exit') == 0 and sorted(x['rank'] for x in records) == [0, 1] and all(x['size'] == 2 and x['local_rank'] == 0 for x in records) and result['cleanup']['remaining_task_processes'] == 0 and result.get('peer', {}).get('cleanup', {}).get('remaining_task_processes') == 0 else 'FAIL'
+            rank_layout = sorted((x['rank'], x['local_rank'], x['size']) for x in records)
+            expected = [(rank, rank % 8, 16) for rank in range(16)]
+            result['status'] = 'PASS' if result.get('launcher_exit') == 0 and rank_layout == expected and result['cleanup']['remaining_task_processes'] == 0 and result.get('peer', {}).get('cleanup', {}).get('remaining_task_processes') == 0 else 'FAIL'
             (WORK / 'client-result.json').write_text(json.dumps(result))
     print(json.dumps(result))
     return result['status'] == 'PASS'
