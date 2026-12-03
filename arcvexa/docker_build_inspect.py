@@ -12,13 +12,15 @@ REMOTE = r'''
 import json, os, re, subprocess, sys
 from pathlib import Path
 candidate,phase=sys.argv[1:]
-assert candidate in ("66a3aeacf28f77582518ca2080ff5757cbf286e3","3f8d777268d31261d92907b4a2d8fe9dd3073dfc")
-assert phase in ("build","build_resume")
+assert candidate in ("66a3aeacf28f77582518ca2080ff5757cbf286e3","3f8d777268d31261d92907b4a2d8fe9dd3073dfc","7cf2a2cd6155b8e15876fe82d288e33f53dccd97")
+assert phase in ("build","build_resume","smoke")
 root=Path("/home/c00996840/ai/ArcVexa")
 state=root/".arcvexa/docker-validation"/candidate
 receipt=state/(phase+".json")
 report=dict(read_only=True, build_repeated=False, npu_tests_run=False, candidate=candidate)
-fields=("status","phase","candidate","failed_stage","error_type","exit_code","reason","image","image_id","image_built","logs")
+fields=("status","phase","candidate","failed_stage","error_type","exit_code","reason","image","image_id","image_built","logs",
+        "runtime_revision_verified","cpu_cli_passed","installation_passed","api_import_passed","npu_smoke_passed","npu_tests_run",
+        "owned_container_stopped","cleanup","pre_test_occupancy","post_test_occupancy","versions")
 saved=json.loads(receipt.read_text()) if receipt.is_file() else {}
 report["saved_receipt"]={key:saved[key] for key in fields if key in saved}
 log=root/"run/scripts"/("green-docker-"+phase+"-"+candidate[:12]+".log")
@@ -62,21 +64,43 @@ name="arc-vexa-docker-"+candidate[:12]
 probe=subprocess.run(["docker","container","inspect","--format","{{json .State.Status}}",name],stdout=subprocess.PIPE,stderr=subprocess.PIPE,timeout=30)
 assert probe.returncode in (0,1)
 report["candidate_container_state"]=json.loads(probe.stdout) if probe.returncode==0 else None
+if phase=="smoke":
+    report["workload_repeated"]=False
+    report["npu_workload_started"]=False
+    inventory=dict(version=1,defaults=dict(devices=[0,1],probe_timeout_seconds=15),
+                   environments=[dict(name="docker-green-local",ssh="local")])
+    checker=root/".arcvexa/packages/docker"/candidate[:12]/"unpacked/check_npu_status.py"
+    probe=subprocess.run([sys.executable,str(checker),"-"],input=json.dumps(inventory).encode(),
+                         stdout=subprocess.PIPE,stderr=subprocess.PIPE,timeout=60)
+    assert probe.returncode in (0,1,3)
+    measured=json.loads(probe.stdout)
+    report["occupancy_check_exit_code"]=probe.returncode
+    report["safe_to_use"]=measured["safe_to_use"]
+    report["current_occupancy"]=[dict(id=item["id"],state=item["state"]) for item in measured["environments"][0]["devices"]]
+    results=[]
+    data=root/"run/docker"/candidate[:12]/"mc2-smoke"
+    if data.is_dir():
+        for path in list(data.rglob("operator-rank-*.json"))[:8]:
+            item=json.loads(path.read_text())
+            record={key:item[key] for key in ("rank","status","cleanup") if key in item}
+            if "error" in item: record["error"]=clean(str(item["error"]))
+            results.append(record)
+    report["rank_results"]=results
 print(json.dumps(report,ensure_ascii=True))
 '''
 
 
-def main(candidate=CANDIDATE, task_id=None):
+def main(candidate=CANDIDATE, task_id=None, default_phase="build"):
     parser = Parser(description=__doc__)
     parser.add_argument("--args-file", type=Path, help="Bridge参数JSON，接受可选phase字段，与--phase对应")
-    parser.add_argument("--phase", choices=("build", "build_resume"), default="build", help="检查阶段，默认build")
+    parser.add_argument("--phase", choices=("build", "build_resume", "smoke"), default=default_phase, help="检查阶段，默认" + default_phase)
     args = parser.parse_args()
     phase = args.phase
     if args.args_file:
         options = json.loads(args.args_file.read_text(encoding="utf-8"))
         assert isinstance(options, dict) and set(options) <= {"phase"}
         phase = options.get("phase", phase)
-    assert phase in ("build", "build_resume")
+    assert phase in ("build", "build_resume", "smoke")
     base = Path.cwd()
     task = task_id or "green-arcvexa-docker-" + phase.replace("_", "-")
     execution = base / "runs" / task / "1/execution"
