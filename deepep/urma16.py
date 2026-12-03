@@ -2,7 +2,6 @@
 import json
 from pathlib import Path
 import shlex
-import sys
 from common import BASE, REPO, digest, emit, run, scp, ssh
 from urma16_remote import SHA
 
@@ -17,8 +16,7 @@ def invoke(mode):
     print(result, end='', flush=True)
 
 
-def main():
-    mode = sys.argv[1] if len(sys.argv) > 1 else 'build'
+def main(mode='build'):
     if mode == 'build':
         ARTIFACTS.mkdir(parents=True, exist_ok=False)
         mirror = ARTIFACTS / 'source.git'
