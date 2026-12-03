@@ -72,8 +72,8 @@ print(json.dumps(out))
 '''
 
 
-def main():
-    devices = arguments().get('devices', list(range(16)))
+def main(options=None):
+    devices = (arguments() if options is None else options).get('devices', list(range(16)))
     assert devices and len(devices) <= 16
     assert len(set(devices)) == len(devices)
     assert all(type(d) is int and 0 <= d < 16 for d in devices)
@@ -148,6 +148,8 @@ def main():
         compact.append(item)
     print(json.dumps({'survey_status': state['survey_status'], 'receipt': str(receipt),
                       'hosts': HOSTS, 'rows': compact, 'tilexr_library_used': False}))
+    state['receipt'] = str(receipt)
+    return state
 
 
 if __name__ == '__main__':
