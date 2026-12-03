@@ -11,16 +11,17 @@ from docker_green import CANDIDATE, HOSTS, TARGET, Parser
 REMOTE = r'''
 import json, os, re, subprocess, sys
 from pathlib import Path
-candidate=sys.argv[1]
+candidate,phase=sys.argv[1:]
 assert candidate == "66a3aeacf28f77582518ca2080ff5757cbf286e3"
+assert phase in ("build","build_resume")
 root=Path("/home/c00996840/ai/ArcVexa")
 state=root/".arcvexa/docker-validation"/candidate
-receipt=state/"build.json"
+receipt=state/(phase+".json")
 report=dict(read_only=True, build_repeated=False, npu_tests_run=False, candidate=candidate)
 fields=("status","phase","candidate","failed_stage","error_type","exit_code","reason","image","image_id","image_built","logs")
 saved=json.loads(receipt.read_text()) if receipt.is_file() else {}
 report["saved_receipt"]={key:saved[key] for key in fields if key in saved}
-log=root/"run/scripts"/("green-docker-build-"+candidate[:12]+".log")
+log=root/"run/scripts"/("green-docker-"+phase+"-"+candidate[:12]+".log")
 assert str(log)==saved.get("logs",str(log))
 def clean(line):
     line=re.sub(r"https?://[^\s'\"<>]+", "<download-url>", line)
@@ -30,7 +31,7 @@ if log.is_file():
     with log.open("rb") as stream:
         stream.seek(max(0,log.stat().st_size-262144))
         lines=stream.read().decode("utf-8",errors="replace").splitlines()
-    errors=[line for line in lines if re.search(r"(?i)(error|failed|fatal|exception|no such|denied|cannot|timed? out|timeout)",line)]
+    errors=[line for line in lines if re.search(r"(?i)(error|failed|fatal|exception|no such|denied|cannot|timed? out|timeout|no space|read.only file|^E:|^Err:)",line)]
     report["error_excerpt"]=[clean(line) for line in errors[-8:]]
     progress=[line for line in lines if re.match(r"^(Step \d|#\d+ \[|\[CMD\])",line)]
     report["last_build_steps"]=[clean(line) for line in progress[-4:]]
@@ -60,24 +61,30 @@ print(json.dumps(report,ensure_ascii=True))
 
 def main():
     parser = Parser(description=__doc__)
-    parser.add_argument("--args-file", type=Path, help="Bridge参数JSON，仅接受空对象")
+    parser.add_argument("--args-file", type=Path, help="Bridge参数JSON，接受可选phase字段，与--phase对应")
+    parser.add_argument("--phase", choices=("build", "build_resume"), default="build", help="检查阶段，默认build")
     args = parser.parse_args()
+    phase = args.phase
     if args.args_file:
-        assert json.loads(args.args_file.read_text(encoding="utf-8")) == {}
+        options = json.loads(args.args_file.read_text(encoding="utf-8"))
+        assert isinstance(options, dict) and set(options) <= {"phase"}
+        phase = options.get("phase", phase)
+    assert phase in ("build", "build_resume")
     base = Path.cwd()
-    execution = base / "runs/green-arcvexa-docker-build/1/execution"
+    task = "green-arcvexa-docker-" + phase.replace("_", "-")
+    execution = base / "runs" / task / "1/execution"
     receipt = json.loads((execution / "execution.json").read_text(encoding="utf-8"))
     assert receipt["status"] == "EXITED" and receipt["exit_code"] == 1
     saved = json.loads((execution / "stdout.log").read_text(encoding="utf-8"))
-    assert saved["candidate"] == CANDIDATE and saved["phase"] == "build"
+    assert saved["candidate"] == CANDIDATE and saved["phase"] == phase
     context = json.loads((base / "arcvexa-green-deploy-context.json").read_text(encoding="utf-8"))
     assert context["hosts"] == HOSTS and context["target"] == TARGET
     env = dict(os.environ)
     env["PATH"] = str(Path(context["ssh"]).parent) + os.pathsep + env.get("PATH", "")
 
     def inspect(host):
-        log_path = base / ("green-docker-build-inspect-" + host + ".log")
-        command = "/usr/bin/python3.11 -B - " + shlex.quote(CANDIDATE)
+        log_path = base / ("green-docker-" + phase + "-inspect-" + host + ".log")
+        command = "/usr/bin/python3.11 -B - " + " ".join(map(shlex.quote, [CANDIDATE, phase]))
         with log_path.open("wb") as log:
             process = subprocess.run([context["ssh"], "-i", context["private_key_path"], "-o", "IdentitiesOnly=yes",
                 "-o", "BatchMode=yes", "-o", "ConnectTimeout=15", "-o", "StrictHostKeyChecking=accept-new",
@@ -90,8 +97,10 @@ def main():
         hosts = list(pool.map(inspect, HOSTS))
     fields = ("status", "phase", "candidate", "failed_stage", "error_type", "exit_code", "logs_saved_locally")
     report = dict(inspection_complete=True, read_only=True, build_repeated=False,
-                  previous={key: saved[key] for key in fields if key in saved}, hosts=hosts)
-    (base / "green-docker-build-inspect-results.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
+                  previous={key: saved[key] for key in fields if key in saved},
+                  driver_hosts=[{key: host[key] for key in ("host", *fields, "ssh_exit_code") if key in host}
+                                for host in saved.get("hosts", [])], hosts=hosts)
+    (base / ("green-docker-" + phase + "-inspect-results.json")).write_text(json.dumps(report, indent=2), encoding="utf-8")
     print(json.dumps(report, ensure_ascii=True))
     return 0
 
