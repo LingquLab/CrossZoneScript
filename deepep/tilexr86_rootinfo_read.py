@@ -19,7 +19,26 @@ def load(path):
     return json.loads(raw),hashlib.sha256(raw).hexdigest()
 root_path=os.environ.get('TILEXR_UDMA_ROOTINFO_PATH') or '/etc/hccl_rootinfo.json'
 emit({'host':'90.90.93.86','read_only':True,'rootinfo_path':root_path,'rootinfo_exists':pathlib.Path(root_path).is_file(),'scope':'Host metadata only; no ACL initialization or kernel launch'})
-assert pathlib.Path(root_path).is_file(),'RootInfo missing at selected default/environment path'
+if not pathlib.Path(root_path).is_file():
+    import time
+    roots=['/etc','/usr/local/Ascend/driver','/usr/local/Ascend/cann-9.3.0','/root/cross-zone/f64d4494-df67-4390-94f1-cee9a1436f69','/root']
+    candidates=[];visited=0;deadline=time.monotonic()+35
+    skip={'.git','__pycache__','node_modules','miniconda3','.cache','cache','tmp','opp','build','dispatch-build','runtime-build','site-packages','.venv','.venv-repeat19','include','lib64'}
+    for base in roots:
+        max_depth=2 if base=='/root' else 8
+        for directory,dirs,files in os.walk(base):
+            visited+=1
+            dirs[:]=[d for d in dirs if d not in skip and not d.startswith('jit-cache')]
+            if len(pathlib.Path(directory).relative_to(base).parts)>=max_depth:dirs[:]=[]
+            for name in files:
+                low=name.lower()
+                if ('rootinfo' in low or 'root_info' in low or ('topo' in low and low.endswith(('.json','.xml')))):
+                    p=pathlib.Path(directory)/name
+                    candidates.append({'path':str(p),'bytes':p.stat().st_size})
+            if visited>=15000 or time.monotonic()>=deadline:break
+        if visited>=15000 or time.monotonic()>=deadline:break
+    emit({'default_rootinfo_missing':True,'visited_directories':visited,'candidate_files':candidates[:70],'candidate_count':len(candidates),'bounded_search':True})
+    raise SystemExit(0)
 root,root_sha=load(root_path)
 paths=[v['topo_file_path'] for v in objects(root,'topo_file_path')]
 assert paths and isinstance(paths[0],str)
