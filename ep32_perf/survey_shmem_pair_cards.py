@@ -121,12 +121,21 @@ def main():
             break
         assert len(guards) == 2 and all(g.get('cleanup_confirmed') is True for g in guards), 'Cleanup unconfirmed; stop survey'
         assert not any(g.get('runtime_contended') for g in guards), 'Contended case; stop survey'
-        row = {'device': device, 'status': result['status'], 'root': result['root']}
+        reasons = [g.get('reason') or '' for g in guards]
+        unavailable = any('foreign_device_process' in reason or
+                          'device_process_identity_unverifiable' in reason or
+                          'runtime_resources_lost' in reason for reason in reasons)
+        row = {'device': device, 'status': 'INTERRUPTED_UNAVAILABLE' if unavailable else result['status'],
+               'root': result['root'], 'execution_status': result.get('execution_status'),
+               'reason': result.get('reason'), 'guards': guards}
         if result['status'] != 'PASS':
             with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
                 row['failure_evidence'] = list(pool.map(lambda h: errors(h, result['root']), HOSTS))
         state['rows'].append(row)
         receipt.write_text(json.dumps(state, indent=2))
+        if unavailable:
+            state['survey_status'] = 'STOPPED_UNAVAILABLE'
+            break
     else:
         state['survey_status'] = 'COMPLETED'
     receipt.write_text(json.dumps(state, indent=2))
@@ -135,7 +144,7 @@ def main():
         item = {'device': row['device'], 'status': row['status']}
         if row['status'] != 'PASS':
             item['evidence_saved'] = bool(row.get('failure_evidence'))
-            item['reason'] = row.get('reason', 'QP initialization failed; inspect saved vendor errors')
+            item['reason'] = row.get('reason') or 'Initialization/finalization test failed; inspect saved evidence'
         compact.append(item)
     print(json.dumps({'survey_status': state['survey_status'], 'receipt': str(receipt),
                       'hosts': HOSTS, 'rows': compact, 'tilexr_library_used': False}))
