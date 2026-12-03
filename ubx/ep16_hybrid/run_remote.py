@@ -1,6 +1,7 @@
 """Check and clear the requested 16 devices, then run a single clock-aligned EP16 batch."""
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import redirect_stderr, redirect_stdout
 import hashlib
 import json
 import os
@@ -11,6 +12,7 @@ import socket
 import subprocess
 import sys
 import time
+import traceback
 
 def device_occupants(device):
     process_text = subprocess.check_output(
@@ -80,24 +82,45 @@ def available_port():
 
 port = available_port()
 cleanup = dict(term_sent=0, kill_sent=0)
-for _ in range(6):
-    active = occupants()
-    if not active:
-        break
-    for key, count in clear_occupants(active, follow_original_pids=True).items():
-        cleanup[key] += count
-(root / (case.name + '-cleanup.json')).write_text(json.dumps(cleanup))
-assert not occupants(), 'NPU occupation persists after cleanup'
+
+
+def release_test_devices():
+    for _ in range(6):
+        active = occupants()
+        if not active:
+            break
+        for key, count in clear_occupants(active, follow_original_pids=True).items():
+            cleanup[key] += count
+    (root / (case.name + '-cleanup.json')).write_text(json.dumps(cleanup))
+    assert not occupants(), 'NPU occupation persists after cleanup'
+
+
 clock_install = '/root/ubx-replicate4-rdma-two-groups-bs32-bc995a1-ab-188-79/clock-install'
-command = [sys.executable, str(release/'tests/hardware/run_dispatch_ep16.py'),
+driver = release/'tests/hardware/run_dispatch_ep16.py'
+sys.path.insert(0, str(driver.parent))
+import run_dispatch_ep16
+
+calibrate_local = run_dispatch_ep16.calibrate_local
+
+
+def calibrate_then_check_devices(args, nics):
+    calibrate_local(args, nics)
+    release_test_devices()
+
+
+run_dispatch_ep16.calibrate_local = calibrate_then_check_devices
+sys.argv = [str(driver),
            '--build', str(build), '--case-dir', str(root/'fixtures/ep16'), '--output', str(case),
            '--port', str(port), '--bs', batch, '--profile-mode', 'full', '--warmup', '10',
            '--measured', '50', '--rdma-two-hop-percent', '50', '--clock-install', clock_install,
            '--nics', *(f'hrn5_{device // 2}' for device in range(16))]
-with (root / (case.name + '-controller.log')).open('w') as log:
-    result = subprocess.run(command, stdout=log, stderr=subprocess.STDOUT, timeout=465)
-if result.returncode:
-    raise SystemExit(result.returncode)
+with (root / (case.name + '-controller.log')).open('w') as log, redirect_stdout(log), redirect_stderr(log):
+    try:
+        release_test_devices()
+        run_dispatch_ep16.main()
+    except Exception:
+        traceback.print_exc()
+        raise SystemExit(1)
 summary = json.loads((case/'summary.json').read_text())
 assert (summary['passed'] and summary['clock_aligned'] and summary['round_end_barrier']
         and summary['stage_details_enabled'] and summary['rdma_two_hop_percent']==50
