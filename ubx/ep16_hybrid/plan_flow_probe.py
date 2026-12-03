@@ -1,0 +1,141 @@
+"""Capture per-AIV progress during one BS32 round of the pinned mixed dispatch."""
+import json
+
+from run import DEPS, HERE, TOOLKIT, ssh
+
+ROOT = '/root/ubx-ep16-hybrid-e707d85dcfde'
+LOG = 'ep16-plan-flow-probe-green.log'
+helpers = (HERE/'run_remote.py').read_text().split('\nroot = Path(sys.argv[1])',1)[0]
+probe = r"""
+root=Path(sys.argv[1])
+deps=Path(sys.argv[2])
+probe=root/'dispatch-flow-probe'
+probe.mkdir()
+source=root/'source/dispatch/dispatch-release'
+release=probe/'source'
+import shutil
+shutil.copytree(source,release)
+
+def modify(relative, edits):
+    file=release/relative
+    contents=file.read_text()
+    for before,after in edits:
+        assert contents.count(before)==1,before
+        contents=contents.replace(before,after)
+    file.write_text(contents)
+
+modify('kernel/dispatch.cpp',[
+ ('    bool relayWatchDetail = true;', '''    bool relayWatchDetail = true;
+    uint64_t progressAddress=0U;
+    AscendC::LocalTensor<uint8_t> progress;'''),
+ ('        events.SetValue(index, packed); events.SetValue(index + 1U, timestamp);', '''        events.SetValue(index, packed); events.SetValue(index + 1U, timestamp);
+        if(progressAddress && (event==12U || event==13U || event==32U || event==33U ||
+           event==34U || event==35U || event==38U || event==39U || event==60U || event==61U ||
+           event==64U || event==65U || event==1000U || event==1001U || event==1004U ||
+           event==1005U || event==1140U || event==1142U || event==1542U || event==1543U)) {
+            const auto words=progress.ReinterpretCast<uint64_t>();
+            words.SetValue(0U,event);words.SetValue(1U,token);
+            words.SetValue(2U,timestamp);words.SetValue(3U,0x45503136U);
+            WriteGm(progressAddress,progress,32U);
+        }'''),
+ ('    bool relayWatchDetail = true;\n    uint64_t progressAddress=0U;\n    AscendC::LocalTensor<uint8_t> progress;',
+  '    bool relayWatchDetail = true;\n    uint64_t progressAddress=0U;\n    AscendC::LocalTensor<uint8_t> progress{};'),
+ ('    trace.relayWatchDetail=parameters.Load<uint64_t>(offsetof(ubx::DispatchProfileArgs,relayWatchDetail))!=0U;',
+  '''    trace.relayWatchDetail=parameters.Load<uint64_t>(offsetof(ubx::DispatchProfileArgs,relayWatchDetail))!=0U;
+    trace.progressAddress=parameters.Load<uint64_t>(offsetof(ubx::DispatchProfileArgs,profiles))+
+        uint64_t(AscendC::GetBlockIdx())*sizeof(ubx::SenderProfileRecord);
+    trace.capacity-=2U;'''),
+ ('    DeviceSenderProfile trace{&record,eventStorage.ReinterpretCast<uint64_t>(),false,capacity};',
+  '''    DeviceSenderProfile trace{&record,eventStorage.ReinterpretCast<uint64_t>(),false,capacity};
+    trace.progress=eventStorage[eventBytes-32U];''')
+])
+modify('tests/hardware/dispatch_hardware_ep16.cpp',[
+ ('            Fill(data.metadata,layout.outputSegmentsBytes,0);',
+  '''            Fill(data.metadata,layout.outputSegmentsBytes,0);
+            if(full) Fill(data.profiles,ubx::kDispatchCores*sizeof(ubx::SenderProfileRecord),0);'''),
+ ('                    Check(aclrtSynchronizeStreamWithTimeout(stream,120000),"clock warmup completion");',
+  '''                    const int wait=aclrtSynchronizeStreamWithTimeout(stream,15000);
+                    if(wait) {
+                        aclrtStream snapshot=nullptr;
+                        void* host=nullptr;
+                        const size_t size=ubx::kDispatchCores*sizeof(ubx::SenderProfileRecord);
+                        int snapshotStatus=aclrtCreateStream(&snapshot);
+                        if(!snapshotStatus) snapshotStatus=aclrtMallocHost(&host,size);
+                        if(!snapshotStatus) snapshotStatus=aclrtMemcpyAsync(host,size,Pointer(batch[index-1U].profiles),
+                            size,ACL_MEMCPY_DEVICE_TO_HOST,snapshot);
+                        if(!snapshotStatus) snapshotStatus=aclrtSynchronizeStreamWithTimeout(snapshot,3000);
+                        std::cerr<<"SNAPSHOT "<<snapshotStatus<<std::endl;
+                        if(!snapshotStatus) {
+                            const auto* data=static_cast<const uint64_t*>(host);
+                            const size_t stride=sizeof(ubx::SenderProfileRecord)/sizeof(uint64_t);
+                            std::cerr<<"EP16FLOW";
+                            for(uint32_t core=0;core<ubx::kDispatchCores;++core) {
+                                const auto* row=data+core*stride;
+                                std::cerr<<' '<<core<<','<<(row[3]==0x45503136U?row[0]:0U)<<','<<row[1];
+                            }
+                            std::cerr<<std::endl;
+                        }
+                    }
+                    Check(wait,"clock warmup completion");''')
+])
+build=probe/'build'
+commands=[['cmake','-S',str(release),'-B',str(build),'-DCMAKE_BUILD_TYPE=Release',
+           '-DBUILD_TESTING=OFF','-DUBX_EP_SIZE=16','-DUBX_BUILD_HARDWARE_TESTS=ON',
+           '-DUBX_BUILD_CLOCK_CALIBRATOR=ON','-DTILEXR_INSTALL='+str(deps/'runtime-install'),
+           '-DUBX_CLOCK_TILEXR_SOURCE='+str(deps/'clock-source'),'-DUBX_CLOCK_TILEXR_INSTALL='+str(deps/'clock-install')],
+          ['cmake','--build',str(build),'-j','8']]
+log=probe/'build.log'
+with log.open('wb') as stream:
+    for argv in commands:
+        done=subprocess.run(argv,stdout=stream,stderr=subprocess.STDOUT,timeout=380)
+        if done.returncode:
+            hits=[x.replace(str(root),'<run>')[:170] for x in log.read_text(errors='replace').splitlines() if 'error:' in x]
+            print(json.dumps(dict(build=done.returncode,errors=hits[:5])))
+            raise SystemExit(0)
+cleanup=dict(term_sent=0,kill_sent=0)
+for _ in range(6):
+    active=occupants()
+    if not active:break
+    for key,num in clear_occupants(active, follow_original_pids=True).items():cleanup[key]+=num
+if occupants():
+    print(json.dumps(dict(busy=True,cleanup=cleanup)))
+    raise SystemExit(0)
+port=49000
+with socket.socket() as probePort:probePort.bind(('127.0.0.1',port))
+output=probe/'bs32'
+env=dict(os.environ)
+env['LD_LIBRARY_PATH']=':'.join((str(deps/'runtime-install/lib'),str(deps/'runtime-install/lib64'),str(build),
+                                 env.get('LD_LIBRARY_PATH','')))
+argv=[sys.executable,str(release/'tests/hardware/run_dispatch_ep16.py'),
+      '--build',str(build),'--case-dir',str(root/'fixtures/ep16'),'--output',str(output),
+      '--port',str(port),'--bs','32','--profile-mode','full','--warmup','1','--measured','1',
+      '--rdma-two-hop-percent','50','--clock-install',str(deps/'clock-install'),
+      '--nics',*(f'hrn5_{device//2}' for device in range(16))]
+res=subprocess.run(argv,env=env,capture_output=True,text=True,timeout=265)
+(probe/'controller.log').write_text(res.stdout+res.stderr)
+evidence={}
+from collections import Counter
+for path in sorted(output.glob('rank*/worker.log')):
+    lines=path.read_text(errors='replace').splitlines()
+    checkpoints=[x for x in lines if x.startswith('EP16FLOW ')]
+    if checkpoints:
+        rows=[list(map(int,part.split(','))) for part in checkpoints[-1].split()[1:]]
+        roles=dict(mem=Counter(event for core,event,token in rows if 16<=core<28),
+                   rdma=Counter(event for core,event,token in rows if 28<=core<40),
+                   recv=Counter(event for core,event,token in rows if core<16 or core>=40))
+        evidence[path.parent.name]=roles
+    else:
+        hits=[x for x in lines if x.startswith('SNAPSHOT ') or '507046' in x or re.search(r'failed|Error',x)]
+        if hits:evidence[path.parent.name]=hits[-1][:120]
+summary=dict(exit=res.returncode,cleanup=cleanup,clock=len(list(output.glob('clock-calibration/local*.model'))),
+             controller=res.stderr.splitlines()[-1:],
+             roles={key:evidence[key] for key in sorted(evidence)[:5]},reported_ranks=len(evidence))
+print(json.dumps(summary,separators=(',',':')))
+"""
+shell='source "$1" >/dev/null 2>&1 && exec python3 - "$2" "$3"'
+result=ssh(['bash','-c',shell,'bash',TOOLKIT,ROOT,DEPS],LOG,timeout=950,data=(helpers+'\n'+probe).encode())
+if result.returncode:
+    print(json.dumps(dict(ssh_exit=result.returncode,
+                          reason=result.stderr.decode(errors='replace').splitlines()[-1:]),separators=(',',':')))
+else:
+    print(json.dumps(json.loads(result.stdout),separators=(',',':')))
