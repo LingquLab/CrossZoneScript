@@ -3,6 +3,8 @@ from concurrent.futures import ThreadPoolExecutor
 import ipaddress
 import json
 from pathlib import Path
+import re
+import statistics
 import shlex
 import subprocess
 import sys
@@ -206,12 +208,75 @@ def run_mode(mode, comm_id, base, modules):
         print(f"mode={mode} error_phase={phase}")
     return report
 
+def run_hccl(comm_id, output):
+    address = comm_id.split(":", 1)[0]
+    directory = ROOT + "/hccl-16p-" + uuid.uuid4().hex
+    ssh(PORTS[0], f"mkdir -m 700 {directory}", timeout=12)
+    source = Path(__file__).with_name("hccl_16p.cpp").read_bytes()
+    ssh(PORTS[0], f"cat > {directory}/bench.cpp", stdin=source, timeout=15)
+    compiler = f"""
+set -e
+cd {ROOT}
+source "$(cat toolkit.path)" >&2
+g++ -O2 -pthread -I "$ASCEND_HOME_PATH/$(uname -m)-linux/include" {directory}/bench.cpp \
+    -L "$ASCEND_HOME_PATH/$(uname -m)-linux/lib64" -lhccl -lascendcl -o {directory}/bench
+"""
+    try:
+        ssh(PORTS[0], "bash -c " + shlex.quote(compiler), timeout=25)
+    except (OSError, subprocess.SubprocessError):
+        print("hccl_stage=compile_failed")
+        return
+
+    def launch(index):
+        script = f"""
+set -e
+cd {ROOT}
+source "$(cat toolkit.path)" >&2
+export HCCL_OP_EXPANSION_MODE=AIV HCCL_CONNECT_TIMEOUT=120 ASCEND_GLOBAL_LOG_LEVEL=3
+export ASCEND_PROCESS_LOG_PATH={directory}/plog-{index}
+mkdir -p "$ASCEND_PROCESS_LOG_PATH"
+ulimit -c 0
+if test {index} = 0; then
+    export HCCL_IF_IP={address}
+else
+    HCCL_IF_IP=$(ip -4 route get {address} | awk '{{for(i=1;i<NF;i++) if($i=="src") {{print $(i+1); exit}}}}')
+    test -n "$HCCL_IF_IP"
+    export HCCL_IF_IP
+fi
+for device in {{0..7}}; do
+    status=$(timeout 3s npu-smi info -t proc-mem -i "$device") || exit 35
+    case "$status" in *"No process in device"*) ;; *) exit 35;; esac
+done
+exec timeout -k 3s 36s {directory}/bench {index*8} {directory}
+"""
+        result = subprocess.run(ssh_argv(PORTS[index], "bash -c " + shlex.quote(script)),
+                                capture_output=True, timeout=58)
+        (output / f"hccl-node-{index}.log").write_bytes(result.stdout + result.stderr)
+        return result
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(launch, range(2)))
+    ranks = {}
+    for index, result in enumerate(results):
+        print(f"hccl_node={index} exit={result.returncode}")
+        for line in result.stdout.decode(errors="replace").splitlines():
+            match = re.fullmatch(r"RANK (\d+)((?: \d+\.\d+){5})", line)
+            if match:
+                ranks[int(match[1])] = [float(value) for value in match[2].split()]
+    if all(result.returncode == 0 for result in results) and set(ranks) == set(range(16)):
+        maxima = [max(ranks[rank][batch] for rank in ranks) for batch in range(5)]
+        print(f"hccl_status=passed batches=5 median_us={statistics.median(maxima):.3f} "
+              f"min_us={min(maxima):.3f} max_us={max(maxima):.3f}")
+    else:
+        print("hccl_status=incomplete")
+
+
 def main():
     base = Path.cwd() / ("sentinel-16p-" + uuid.uuid4().hex)
     base.mkdir()
     print(f"revision={REVISION} ranks=16 bytes_per_peer=2048")
     try:
-        deadline = time.monotonic() + 120
+        deadline = time.monotonic() + 600
         with ThreadPoolExecutor(max_workers=2) as pool:
             while True:
                 occupancy_results = list(pool.map(occupancy, PORTS))
@@ -238,6 +303,12 @@ def main():
             report = run_mode(mode, comm_id, base, modules)
             if mode == "perf" and report.get("measurement", {}).get("status") != "valid":
                 break
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            idle_before_hccl = list(pool.map(occupancy, PORTS))
+        if all(node["idle"] == 8 for node in idle_before_hccl):
+            run_hccl(comm_id, base)
+        else:
+            print("hccl_stage=devices_busy_or_unknown")
         with ThreadPoolExecutor(max_workers=2) as pool:
             print("idle_after=" + ",".join(str(node["idle"]) for node in pool.map(occupancy, PORTS)))
     except (OSError, ValueError, subprocess.SubprocessError, RuntimeError) as error:
