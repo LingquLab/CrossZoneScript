@@ -132,6 +132,9 @@ assert {event['pid'] for event in events if event['name']=='Round barrier'} == s
 spans = {name: [event['dur'] for event in events if event['name']==name] for name in
          ('WQE write to doorbell', 'Doorbell to tail CQE')}
 assert all(spans.values())
+doorbells = [event['ts'] for event in events if event.get('name') == 'event_109'
+             and 28 <= event['tid'] < 40]
+assert len(doorbells) == len(spans['Doorbell to tail CQE'])
 planning = defaultdict(dict)
 for event in events:
     if event['ph'] == 'i' and 16 <= event['tid'] < 40 and event['args']['event'] in (12, 13, 60, 61, 1543):
@@ -154,6 +157,7 @@ print(json.dumps(dict(revision=revision, bs=int(batch), cleanup=cleanup,
                       round_max_mean_us=round(summary['round_rank_max_mean_us'],3),
                       round_max_p95_us=round(summary['round_rank_max_p95_us'],3),
                       skew_us=round(summary['max_rank_start_skew_us'],3),
+                      doorbell_us=dict(mean=round(sum(doorbells)/len(doorbells),3),max=round(max(doorbells),3)),
                       rdma_last={name: dict(count=len(values), mean_us=round(sum(values)/len(values),3),
                                            max_us=round(max(values),3)) for name,values in spans.items()},
                       plan_us_mean_max=plan_times, route_sha256=summary['route_sha256'],
