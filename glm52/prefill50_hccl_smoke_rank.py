@@ -6,6 +6,13 @@ from pathlib import Path
 import re
 import subprocess
 
+
+def inspect_root_output(text):
+    rows = [line.split()[:20] for line in text.splitlines() if re.match(r'^\s*65536\s+', line)][:3]
+    markers = {key: key in text.lower() for key in ('success', 'failed', 'mismatch', 'out of bounds')}
+    return {'numeric_result_rows': rows, 'result_headers': [line.strip()[:250] for line in text.splitlines() if 'time' in line.lower() and ('bw' in line.lower() or 'count' in line.lower())][:3], 'result_markers': markers, 'execution_result_valid': bool(rows) and not markers['failed'] and not markers['mismatch']}
+
+
 WORK = Path(__file__).resolve().parent
 ROOT = WORK.parent
 binary = ROOT / 'hccltest-build-1/src/bin/all_gather_test'
@@ -27,9 +34,10 @@ try:
             record['test_exit'] = 124
     if rank == 0:
         text = stdout_path.read_text(errors='replace')
-        record['numeric_result_rows'] = [line.split()[:20] for line in text.splitlines() if re.match(r'^\s*65536\s+', line)][:3]
-        record['result_headers'] = [line.strip()[:250] for line in text.splitlines() if 'time' in line.lower() and ('bw' in line.lower() or 'count' in line.lower())][:3]
-        record['result_markers'] = {key: key in text.lower() for key in ('success', 'failed', 'mismatch', 'out of bounds')}
+        record.update(inspect_root_output(text))
+        record['native_test_exit'] = record['test_exit']
+        if record['test_exit'] == 0 and not record['execution_result_valid']:
+            record['test_exit'] = 86
 finally:
     (WORK / ('rank-' + str(rank) + '.json')).write_text(json.dumps(record))
 raise SystemExit(record['test_exit'] if record['test_exit'] is not None else 1)
