@@ -71,7 +71,9 @@ try:
     main = (SOURCE / 'opbase_test/aiv_urma_tilexr_main.cpp').read_text()
     state['native_environment_names'] = sorted(set(re.findall(r'"(TILEXR_[A-Z0-9_]+)"', main)))
     literals = re.findall(r'"((?:[^"\\]|\\.)*)"', main)
-    state['native_metric_labels'] = [text[:150] for text in literals if re.search(r'VALIDATION|ALLTOALL|warmup|iteration|passed|latency|duration|throughput|RESULT', text, re.I)][:45]
+    state['native_metric_labels'] = [text[:150] for text in literals if re.search(r'VALIDATION|ALLTOALL|warmup|iteration|passed|latency|duration|throughput|RESULT', text, re.I) and not text.startswith('TILEXR_')][:45]
+    lines = main.splitlines()
+    state['native_tail_lines'] = [{'line': len(lines) - 7 + index, 'text': line.strip()[:220]} for index, line in enumerate(lines[-8:])]
     state.update(status='PASS', cpu_parser_binary_sha256=hashlib.sha256(probe.read_bytes()).hexdigest(), original_rootinfo_sha256=original_root_sha, rootinfo_snapshot_sha256=hashlib.sha256((CASE / 'hccl_rootinfo.json').read_bytes()).hexdigest(), rootinfo_rank_entries=len(root_data.get('rank_list', [])), topology_path_normalized=normalized, op_parameters=op)
 except Exception as error:
     state.update(status='FAIL', error_class=type(error).__name__)
