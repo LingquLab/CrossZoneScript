@@ -46,7 +46,7 @@ def main(phase, verify_previous=False):
         options = parser.parse_args()
         if options.args_file:
             assert json.loads(options.args_file.read_text(encoding='utf-8')) == {}, 'unsupported_script_arguments'
-        assert phase in ("preflight", "prepare", "build", "smoke")
+        assert phase in ("preflight", "prepare", "build", "build_resume", "smoke")
         assert len(CANDIDATE) == 40 and int(CANDIDATE, 16) != 0, "candidate_not_pinned"
         recovered = None
         if verify_previous:
@@ -142,7 +142,7 @@ def main(phase, verify_previous=False):
                                  "-o", "ConnectTimeout=15", package, "root@" + host + ":" + package_root + "/source.tar"], timeout=600, log=host_log)
                         command = "/usr/bin/python3.11 -B - " + " ".join(map(shlex.quote, [phase, CANDIDATE, package_root]))
                         p = subprocess.run(ssh_command(host, command), env=env, input=code, stdout=subprocess.PIPE,
-                                           stderr=host_log, timeout={"preflight": 120, "prepare": 1800, "build": 5400, "smoke": 4900}[phase])
+                                           stderr=host_log, timeout={"preflight": 120, "prepare": 1800, "build": 5400, "build_resume": 5400, "smoke": 4900}[phase])
                         host_log.write(p.stdout)
                         payload = json.loads(p.stdout)
                         assert payload["phase"] == phase and payload["candidate"] == CANDIDATE

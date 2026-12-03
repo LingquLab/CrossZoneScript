@@ -108,7 +108,7 @@ def main():
 
     try:
         assert re.fullmatch(r"[0-9a-f]{40}", candidate) and int(candidate, 16)
-        assert phase in ("preflight", "prepare", "build", "smoke")
+        assert phase in ("preflight", "prepare", "build", "build_resume", "smoke")
         assert os.geteuid() == 0 and ROOT.is_dir() and not ROOT.is_symlink()
         assert Path(package_name) == package
         if phase == "preflight":
@@ -148,7 +148,7 @@ def main():
                 if phase == "prepare":
                     verify_source()
                     run(["docker", "info"], timeout=45)
-                elif phase == "build":
+                elif phase in ("build", "build_resume"):
                     _, identifier = run(["docker", "image", "inspect", "--format", "{{.Id}}", image], capture=True)
                     assert identifier == previous["image_id"]
                 else:
@@ -195,16 +195,49 @@ def main():
                     run(["docker", "info"], timeout=45)
                     result.update(status="passed", isolated_source=str(source), source_commit_verified=True,
                                   host_docker_ready=True, existing_deployment_untouched=True)
-                elif phase == "build":
+                elif phase in ("build", "build_resume"):
                     stage = "verify_prepare_receipt"
                     assert read_json(state / "prepare.json")["status"] == "passed"
                     verify_source()
                     assert CANN.is_dir() and (CANN / "set_env.sh").is_file()
+                    base_options = []
+                    if phase == "build_resume":
+                        stage = "verify_registry_failure_and_imported_base"
+                        previous = read_json(state / "build.json")
+                        assert previous["candidate"] == candidate and previous["phase"] == "build"
+                        assert previous["status"] == "failed" and previous["failed_stage"] == "build_npu_image"
+                        assert previous["error_type"] == "CalledProcessError" and previous["exit_code"] == 1
+                        failed_log = ROOT / "run/scripts" / ("green-docker-build-" + candidate[:12] + ".log")
+                        assert "502 Bad Gateway" in failed_log.read_text(encoding="utf-8")
+                        base = read_json(state / "base-import.json")
+                        assert base["status"] == "passed" and base["candidate"] == candidate
+                        assert base["base_image"] == "arcvexa-base:ubuntu24.04-arm64-0441d7a15b4d"
+                        assert base["manifest_digest"] == "sha256:0441d7a15b4d567b3e581c598cea45bd2f38cb2834c3b706550c8bebf075064f"
+                        _, observed = run(["docker", "image", "inspect", base["base_image"]], capture=True)
+                        inspected = json.loads(observed)[0]
+                        assert inspected["Id"] == base["image_id"] and inspected["Architecture"] == "arm64"
+                        assert inspected["Os"] == "linux"
+                        preserved = state / "build.registry.failed.json"
+                        if preserved.exists():
+                            assert read_json(preserved) == previous
+                        else:
+                            with preserved.open("x", encoding="utf-8") as output:
+                                json.dump(previous, output, indent=2)
+                        base_options = ["--base-image", base["base_image"]]
+                        result.update(base_image=base["base_image"], base_image_id=base["image_id"],
+                            base_manifest_digest=base["manifest_digest"], original_failure_receipt=str(preserved),
+                            source_recreated=False, source_commit_verified=True)
                     stage = "build_npu_image"
                     run(["bash", source / "tools/docker/build.sh", "--mode", "npu", "--tag", image,
-                         "--cann-home", CANN, "--proxy", PROXY, "--insecure"], timeout=5100)
+                         "--cann-home", CANN, "--proxy", PROXY, "--insecure"] + base_options, timeout=5100)
                     _, identifier = run(["docker", "image", "inspect", "--format", "{{.Id}}", image], capture=True)
+                    verify_source()
                     result.update(status="passed", image=image, image_id=identifier, image_built=True)
+                    if phase == "build_resume":
+                        completed = dict(result, phase="build", recovered_from="registry_502", recovery_receipt=str(receipt))
+                        temporary = state / "build.recovered.tmp"
+                        temporary.write_text(json.dumps(completed, indent=2) + "\n", encoding="utf-8")
+                        os.replace(temporary, state / "build.json")
                 else:
                     stage = "verify_build_receipt"
                     built = read_json(state / "build.json")
