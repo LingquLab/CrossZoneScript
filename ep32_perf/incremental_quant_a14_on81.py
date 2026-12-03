@@ -39,8 +39,9 @@ def main():
             for member in source.getmembers():
                 if not member.isfile():
                     continue
+                content = source.extractfile(member).read()
                 member.name = 'source/' + member.name
-                archive.addfile(member, source.extractfile(member.name[len('source/'):]))
+                archive.addfile(member, io.BytesIO(content))
         encoded = json.dumps(manifest, indent=2).encode()
         item = tarfile.TarInfo('manifest.json')
         item.size = len(encoded)
