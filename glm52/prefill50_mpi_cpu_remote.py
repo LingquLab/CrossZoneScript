@@ -17,7 +17,7 @@ import time
 
 ROOT = Path('/home/ma-user/.cache/glm52-prefill-f0e03742')
 RUN = ROOT / 'prefill50-20261202-1/baseline-20261203-3'
-WORK = ROOT / 'mpi-cpu-probe-1'
+WORK = ROOT / 'mpi-cpu-probe-2'
 ORTED = '/usr/local/openmpi/bin/orted'
 PYTHON = '/home/ma-user/anaconda3/envs/PyTorch-2.10.0/bin/python3'
 
@@ -144,7 +144,7 @@ def rank_records():
 
 
 def rpc(config, operation, **fields):
-    with socket.create_connection(('4.30.12.153', config['port']), timeout=8) as sock:
+    with socket.create_connection(('4.30.12.153', config['port']), timeout=8, source_address=('4.30.108.8', 0)) as sock:
         sock.settimeout(40)
         send(sock, {'token': config['token'], 'operation': operation, **fields})
         response = receive(sock)
@@ -167,7 +167,8 @@ def server(config):
                 connection, address = listener.accept()
                 with connection:
                     connection.settimeout(10)
-                    assert address[0] == '4.30.108.8'
+                    if address[0] != '4.30.108.8':
+                        continue
                     request = receive(connection)
                     assert hmac.compare_digest(request.pop('token', ''), config['token'])
                     operation = request.pop('operation')
@@ -262,4 +263,17 @@ def main():
 
 
 if __name__ == '__main__':
-    raise SystemExit(0 if main() else 1)
+    try:
+        success = main()
+    except Exception as error:
+        import traceback
+        frames = traceback.extract_tb(error.__traceback__)
+        result = {'status': 'FAIL', 'kernel_launch': False, 'error_class': type(error).__name__, 'locations': [{'function': f.name, 'line': f.lineno} for f in frames if f.filename == __file__][-3:], 'cleanup': cleanup()}
+        try:
+            result['exports'] = export_status()
+        except Exception as export_error:
+            result['export_status_error'] = type(export_error).__name__
+        (WORK / 'last-error.json').write_text(json.dumps(result))
+        print(json.dumps(result))
+        raise SystemExit(1)
+    raise SystemExit(0 if success else 1)
