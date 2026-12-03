@@ -35,7 +35,8 @@ files=[]
 for path in sorted(ROOT.rglob('*')):
  if archive in path.parents:continue
  if path.is_file() and path.suffix.lower() in ('.html','.svg','.csv','.json'):files.append({'path':path.relative_to(ROOT).as_posix(),'bytes':path.stat().st_size})
-assert any(row['path'].endswith('jetty_dashboard.html') for row in files)
+assert any(row['path'] == 'visualization.html' for row in files)
+assert result['jetty_visualization']['ok'] and Path(result['jetty_visualization']['html_file']).is_file()
 assert any(row['path'].endswith('bandwidth_summary.csv') for row in files)
 for name,digest in provenance['source_tools_sha256'].items():assert hashlib.sha256((PROJECT/name).read_bytes()).hexdigest()==digest
 state.update(status='PASS',result_path=str(result_path),passed=True,jetty_samples=208,rounds=1,metrics={key:result[key] for key in ('single_rank_GBps','aggregate_GBps','measured_rounds','rank_send_bytes','active_rank_send_bytes') if key in result},generated_files=files,provided_tools_unchanged=True)
