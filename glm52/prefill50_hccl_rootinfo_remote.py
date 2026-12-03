@@ -80,5 +80,10 @@ for context in ('before-device', 'after-device'):
 after = subprocess.run(['npu-smi', 'info', '-t', 'proc-mem', '-i', '7'], capture_output=True, text=True, timeout=8)
 result['device_idle_after'] = after.returncode == 0 and bool(re.search(r'NPU ID\s*:\s*7(?:\s|$)', after.stdout)) and not bool(re.search(r'Process id\s*:', after.stdout))
 assert result['device_idle_after'], 'Device 7 still has process occupancy'
+fast_work = RUN / 'fast-export-1'
+if (fast_work / 'status.json').is_file():
+    fast = json.loads((fast_work / 'status.json').read_text())
+    result['private_export_snapshot'] = {key: fast[key] for key in ('status', 'pid', 'hook_check', 'profile', 'export_pid', 'exit_code', 'elapsed_export_seconds') if key in fast}
+    result['private_export_snapshot']['active_hook_receipts'] = len([p for p in (fast_work / 'hook/receipts').glob('*.json') if p.stat().st_mtime >= fast.get('export_started_unix', float('inf'))])
 (WORK / 'result.json').write_text(json.dumps(result))
 print(json.dumps(result))
