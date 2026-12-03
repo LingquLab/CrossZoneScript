@@ -70,7 +70,7 @@ def main():
         script = (source / 'inspect.sh').read_text(encoding='utf-8')
     else:
         script = "set -eo pipefail\npython3 - \"$1\" <<'CZ_CLOS_PY'\n" + remote + '\nCZ_CLOS_PY\n'
-    seconds = {'inspect': 100, 'build': 900, 'run': 900, 'diagnose': 120, 'baseline-inspect': 100, 'mpi-prepare': 300, 'mpi-options': 20, 'qualify': 240, 'qualification-evidence': 30, 'environment-error': 60, 'complete': 900, 'saved': 30}[options['phase']]
+    seconds = {'inspect': 100, 'build': 900, 'run': 900, 'diagnose': 120, 'baseline-inspect': 100, 'mpi-prepare': 300, 'mpi-options': 20, 'qualify': 240, 'qualification-evidence': 30, 'environment-error': 60, 'complete': 1200, 'saved': 30}[options['phase']]
     argv = [os.environ.get('COMSPEC', r'C:\Windows\System32\cmd.exe'), '/d', '/c',
             str(repo / 'tools/tssh/tssh.cmd'), '-c', str(evidence / 'hosts.json'), '-C', 'clos',
             '--ssh', str(evidence / 'ssh.cmd'), '--connect-timeout', '10', '--timeout', str(seconds + 35),

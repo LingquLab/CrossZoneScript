@@ -28,16 +28,17 @@ def occupancy(device, file):
     return 'busy' if re.search(r'Process id\s*:', text, re.I) else 'idle'
 
 
-def wait_idle(devices, root):
-    for attempt in range(25):
+def wait_idle(devices, root, timeout_seconds=120):
+    attempts = timeout_seconds // 5 + 1
+    for attempt in range(attempts):
         states = {str(device): occupancy(device, root / ('occupancy-' + str(device) + '.log')) for device in devices}
         if all(state == 'idle' for state in states.values()):
             return states
         if any(state == 'unknown' for state in states.values()):
             raise RuntimeError('device_occupancy_unknown_' + json.dumps(states))
-        if attempt < 24:
+        if attempt < attempts - 1:
             time.sleep(5)
-    raise RuntimeError('devices_busy_after_120_seconds_' + json.dumps(states))
+    raise RuntimeError('devices_busy_after_' + str(timeout_seconds) + '_seconds_' + json.dumps(states))
 
 
 def main(args):
@@ -73,12 +74,14 @@ def main(args):
         with (root / (name + '.log')).open('wb') as log:
             executed = subprocess.run(command, stdout=log, stderr=subprocess.STDOUT, env=env, timeout=timeout)
         if executed.returncode:
-            result['diagnostic'] = (root / (name + '.log')).read_text(errors='replace').splitlines()[-7:]
+            lines = (root / (name + '.log')).read_text(errors='replace').splitlines()
+            errors = [line[:1200] for line in lines if 'error:' in line or 'undefined reference' in line]
+            result['diagnostic'] = errors[:7] if errors else lines[-7:]
             raise RuntimeError(name + '_exit_' + str(executed.returncode))
     def functional(pair, force, suffix, elements):
         directory = root / suffix
         directory.mkdir()
-        wait_idle(pair, directory)
+        wait_idle(pair, directory, args.get('wait_timeout_seconds', 120))
         request = dict(args, run_id=args['run_id'] + '-' + suffix, devices=pair,
                        cases=[[force, value] for value in elements], base_port=38900 + len(result['functional']) * 200)
         payload = base64.urlsafe_b64encode(json.dumps(request).encode()).decode()
@@ -153,7 +156,7 @@ def main(args):
                     lock = open('/tmp/tilexr-device-' + str(device) + '.lock', 'a+')
                     fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
                     locks.append(lock)
-                record['pre_occupancy'] = wait_idle([14, 15], directory)
+                record['pre_occupancy'] = wait_idle([14, 15], directory, args.get('wait_timeout_seconds', 120))
                 env.update(TILEXR_IPC_FORCE_CLOS=str(force), TILEXR_COMM_ID='127.0.0.1:' + str(40300 + index * 100))
                 for rank, device in enumerate([14, 15]):
                     stream = (directory / ('rank-' + str(rank) + '.log')).open('wb')

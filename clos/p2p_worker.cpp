@@ -18,6 +18,10 @@
 #include <string>
 #include <vector>
 
+// 与固定版本 comm_wrap.cpp 的 C++ 导出签名一致；此测试不修改生产公共 API。
+int TileXRCommHostAllGatherTimeout(TileXRCommPtr comm, const void* sendBuf,
+    size_t sendBytes, void* recvBuf, uint32_t timeoutMs);
+
 namespace {
 void Check(int result, const char* step)
 {
