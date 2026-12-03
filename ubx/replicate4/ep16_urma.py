@@ -1,4 +1,4 @@
-"""Build a pinned EP16 checkout and measure synchronized four-card URMA writes on .188."""
+"""Run synchronized four-card EP16 URMA or MEM measurements on .188."""
 import argparse
 import hashlib
 import json
@@ -28,10 +28,10 @@ import subprocess
 import sys
 import time
 
-root, revision, clock, mode, phase, attempt, runtime_revision = sys.argv[1:]
+root, revision, clock, mode, phase, attempt, runtime_revision, backend, runtime = sys.argv[1:]
 root = Path(root)
 assert (root / "build-revision").read_text().strip() == revision
-out = root / f"urma-{phase}-{mode}-{attempt}"
+out = root / f"{backend}-{phase}-{mode}-{attempt}"
 assert not out.exists(), "prior execution directory exists"
 devices = (0, 1, 2, 3) if mode == "within_4p" else (0, 4, 8, 12)
 counts = (16,) if phase == "smoke" else (1, 4, 8, 16, 32, 64, 128, 256, 512)
@@ -115,10 +115,30 @@ def rootinfo_for_routes(path):
     destination.write_text(json.dumps(info))
     return destination
 
-rootinfo = rootinfo_for_routes(pick_rootinfo())
-os.environ["TILEXR_UDMA_ROOTINFO_PATH"] = str(rootinfo)
-if mode == "same_zone_across_4p":
-    os.environ["UBX_EP16_URMA_QP_ROUTE"] = "port_count:4"
+rootinfo = None
+if backend == "urma":
+    rootinfo = rootinfo_for_routes(pick_rootinfo())
+    os.environ["TILEXR_UDMA_ROOTINFO_PATH"] = str(rootinfo)
+    if mode == "same_zone_across_4p":
+        os.environ["UBX_EP16_URMA_QP_ROUTE"] = "port_count:4"
+else:
+    baseline = Path("/root/ubx-ep16-first-hop-cad038c")
+    assert (baseline / "build-revision").read_text().strip() == "cad038cb84ebe1ea8fb64390a4693f7a09376a0b"
+    baseline_results = json.loads((baseline / f"exchange36-{mode}-1/summary.json").read_text())[mode]
+    assert set(baseline_results) == set(map(str, counts))
+    links = []
+    for build_root in (baseline, root):
+        worker = build_root / "dispatch-build/ubx_ep16_first_hop"
+        loaded = subprocess.check_output(["ldd", str(worker)], text=True, timeout=10)
+        library, = re.findall(r"libtile-comm\.so\s*=>\s*(\S+)", loaded)
+        links.append(Path(library).resolve())
+    assert links[0] == links[1] and Path(runtime).resolve() in links[0].parents
+    driver = Path("/usr/local/Ascend/driver/version.info")
+    driver_version = None
+    if driver.is_file():
+        match = re.search(r"^Version\s*=\s*([\w.-]+)", driver.read_text(), re.MULTILINE)
+        if match:
+            driver_version = match[1]
 
 def occupying():
     with ThreadPoolExecutor(max_workers=len(devices)) as pool:
@@ -177,8 +197,10 @@ import run_ep16_first_hop as runner
 warmup, measured = (1, 2) if phase == "smoke" else (10, 50)
 sys.argv = ["run_ep16_first_hop.py", "--build", str(root / "dispatch-build"),
             "--output", str(out), "--port", str(port), "--path", mode, "--exchange",
-            "--forwarders", "36", "--clock-install", clock, "--urma",
+            "--forwarders", "36", "--clock-install", clock,
             "--warmup", str(warmup), "--measured", str(measured)]
+if backend == "urma":
+    sys.argv.append("--urma")
 if phase == "smoke":
     runner.token_counts = lambda args: counts
 with (root / f"{out.name}-controller.log").open("w") as log:
@@ -198,13 +220,33 @@ for token in counts:
     qps = min(token, 12)
     assert tuple(case["devices"]) == devices
     assert case["passed"] and case["clock_aligned"] and case["round_end_barrier"]
-    assert case["backend"] == "urma" and case["tokens_per_wqe"] == 1
-    assert case["qps_per_target"] == qps and case["forwarders_per_rank"] == 3 * qps
+    assert case["cores_per_target"] == qps and case["forwarders_per_rank"] == 3 * qps
     assert (case["warmup"], case["measured"]) == (warmup, measured)
     assert case["total_bytes_per_round"] == 12 * 4096 * token
     trace = json.loads((out / mode / f"tokens{token}/first-hop.last.trace.json").read_text())
     assert trace["metadata"]["clock_aligned"]
     spans = [event for event in trace["traceEvents"] if event["ph"] == "X"]
+    if backend == "mem":
+        previous = baseline_results[str(token)]
+        assert "backend" not in case
+        for field in ("devices", "warmup", "measured", "clock_aligned", "round_end_barrier",
+                      "forwarders_per_rank", "cores_per_target", "total_bytes_per_round", "tick_hz"):
+            assert case[field] == previous[field], field
+        assert len(spans) == 12 * qps
+        assert all(span["name"] == "MTE3 send" and span["args"]["round"] == 59
+                   and span["dur"] > 0 for span in spans)
+        old_bw, new_bw = (item["aggregate_effective_GBps"] for item in (previous, case))
+        summary[token] = [
+            round(previous["slowest_rank"]["mean_us"], 3),
+            round(case["slowest_rank"]["mean_us"], 3),
+            round(previous["slowest_rank"]["p95_us"], 3),
+            round(case["slowest_rank"]["p95_us"], 3),
+            round(old_bw, 3), round(new_bw, 3), round(100 * (new_bw / old_bw - 1), 2),
+            round(case["start_skew_us"]["p95_us"], 3),
+        ]
+        continue
+    assert case["backend"] == "urma" and case["tokens_per_wqe"] == 1
+    assert case["qps_per_target"] == qps
     assert len(spans) == 24 * qps
     for wqe, cqe in zip(spans[::2], spans[1::2]):
         assert wqe["name"] == "WQE to doorbell" and cqe["name"] == "Doorbell to last CQE"
@@ -219,9 +261,15 @@ for token in counts:
         round(max(stat["wqe_to_doorbell"]["mean_us"] for stat in ranks), 3),
         round(max(stat["doorbell_to_cqe"]["mean_us"] for stat in ranks), 3),
     ]
-print(json.dumps(dict(revision=revision, runtime_revision=runtime_revision, mode=mode, devices=devices, warmup=warmup,
+result = dict(revision=revision, runtime_revision=runtime_revision, mode=mode, devices=devices, warmup=warmup,
     measured=measured, clock_aligned=True, round_end_barrier=True, cleanup=cleanup,
-    cases=summary, rootinfo=str(rootinfo), result_dir=str(out)), separators=(",", ":")))
+    cases=summary, rootinfo=str(rootinfo) if rootinfo else None, result_dir=str(out))
+if backend == "mem":
+    result.update(backend=backend, baseline_revision="cad038c", same_runtime_path=True,
+                  driver_version=driver_version,
+                  columns=["baseline_mean_us", "retest_mean_us", "baseline_p95_us", "retest_p95_us",
+                           "baseline_GBps", "retest_GBps", "bandwidth_delta_pct", "retest_start_skew_p95_us"])
+print(json.dumps(result, separators=(",", ":")))
 '''
 
 RUNTIME_BUILD = r"""
@@ -297,6 +345,8 @@ def run(args):
     assert re.fullmatch(r"[a-f0-9]{40}", revision)
     mode, phase = args["mode"], args["phase"]
     assert mode in GROUPS and phase in ("build", "smoke", "full")
+    backend = args.get("backend", "urma")
+    assert backend == "urma" or (backend == "mem" and phase == "full")
     attempt = int(args.get("attempt", 1))
     assert attempt >= 1
     host = ep16_performance.DEFAULT_HOST
@@ -304,7 +354,7 @@ def run(args):
     clock_root = ep16_performance.CLOCK_ROOT
     runtime_revision = args.get("runtime_revision", build.RUNTIME)
     runtime = ep16_performance.RUNTIME
-    if mode == "same_zone_across_4p":
+    if backend == "urma" and mode == "same_zone_across_4p":
         assert runtime_revision != build.RUNTIME, "cross-group test needs the switched-route runtime"
         runtime = prepare_runtime(host, runtime_revision)
     ep16_performance.prepare(host, root, revision, clock_root, ("src/include",), runtime)
@@ -316,11 +366,11 @@ def run(args):
     payload = (RUN.replace("def occupying():", helper + "\n\ndef occupying():", 1)).encode()
     library = shlex.quote(f"{runtime}/lib:{runtime}/lib64:{root}/dispatch-build")
     python = shlex.join(["python3", "-", str(root), revision, str(clock_root / "clock-install"),
-                         mode, phase, str(attempt), runtime_revision])
+                         mode, phase, str(attempt), runtime_revision, backend, str(runtime)])
     shell = (f"source {shlex.quote(ep16_performance.TOOLKIT)} >/dev/null && "
              f'export LD_LIBRARY_PATH={library}:"${{LD_LIBRARY_PATH:-}}" && exec {python}')
     return json.loads(benchmark.ssh(host, shlex.join(["bash", "-lc", shell]), payload=payload,
-                                    timeout=900, stage=f"EP16 URMA {phase} {mode}"))
+                                    timeout=900, stage=f"EP16 {backend.upper()} {phase} {mode}"))
 
 
 if __name__ == "__main__":
