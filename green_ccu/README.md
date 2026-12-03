@@ -17,8 +17,9 @@ local-wait CKE，再分配 source CKE。本轮实际 source CKE 起点为 `334`�
 `run/<run_id>/<hostname>` 下，只回传少量控制状态、查询及引用释放结果。
 静态 mission 标记或查询结束后短暂残留的进程记录，不单独证明原任务仍在运行或已安全释放。
 
-`compare_peer_endpoints.py` 复用本会话已保存的 r4 双卡控制器，固定 `5ff74887` 候选和
-`B01-CPU2` 的 2/3 卡。参数必须显式传入 `force_peer_endpoints=true` 和唯一 `run_id`；
+`compare_peer_endpoints.py` 复用本会话已保存的 r4 双卡控制器，固定
+`B01-CPU2` 的 2/3 卡，候选由完整 `candidate_commit` 和隔离 `source_stem` 指定。
+参数必须显式传入 `force_peer_endpoints=true` 和唯一 `run_id`；
 它只启用 SDK 已有的 `TILEXR_CCU_DIRECT_FORCE_PEER_ENDPOINTS`，另存本轮目录，保留原用例、
 占用检查、锁、超时和原生清理要求。历史未确认的清理状态不因此改写。
 该实验检验 Marker 本地完成等待是否局限于 legacy 端点路径；两卡保存 trace 的端点和 CCU
@@ -32,3 +33,9 @@ self RTP 和 CTP。显式参数中的 EID index 必须匹配现场，查询前�
 它只创建临时 RA context，不创建 CQ/QP、不注册 payload、不调用 TP 属性设置，不安装或提交
 CCU 指令；查询返回码、异步完成结果、TP 数量与自身引用清理分开记录。
 入口的 `success` 仅表示查询及自身引用释放完成，不代表 TP 一定可用，也不代表功能用例通过。
+
+`build_self_transport.py` 固定候选提交，通过 bundle 部署到两机独立 detached worktree，
+保留原 Windows 与 Linux PR 工作区。CPU 回归先确认旧实现会在 self CTP 用例中失败，
+再要求新候选通过；之后完成 SDK、kernel、用例构建及动态库依赖检查。
+`run_device_validation` 默认关闭；显式开启时，仅在两机构建和 CPU 回归均通过后，
+调用双卡控制器在 63 上执行完整功能验证。任何失败均保留日志和失败状态，不重复 HCCL。

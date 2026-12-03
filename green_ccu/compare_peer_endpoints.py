@@ -10,7 +10,7 @@ import subprocess
 import sys
 
 
-def prepare_controller(original, run_id):
+def prepare_controller(original, run_id, commit, source_stem):
     """保留原控制器的设备、用例和清理，只改变路由开关与结果目录。"""
     expected_hash = "9e947cd27feeab729f3f29f1ae32602262fcfc5d3b7b9431becaeb22a9d2a89d"
     assert hashlib.sha256(original.encode()).hexdigest() == expected_hash, "saved controller changed; inspect before running"
@@ -20,22 +20,28 @@ def prepare_controller(original, run_id):
     assert original.count(old_id) == 1
     updated = original.replace(old_id, run_id).replace(
         "env.update(", "env.update(TILEXR_CCU_DIRECT_FORCE_PEER_ENDPOINTS='1',", 1)
+    assert updated.count("5ff74887831c74753f172a65dbacfcb5f0acd33a") == 1
+    assert updated.count("ccu-route-log-5ff74887") == 1
+    updated = updated.replace("5ff74887831c74753f172a65dbacfcb5f0acd33a", commit).replace(
+        "ccu-route-log-5ff74887", source_stem)
     compile(updated, "peer-endpoints.remote.py", "exec")
     return updated
 
 
 parser = argparse.ArgumentParser(description="固定 63 的 2/3 卡，只显式启用既有 peer 端点路径；默认不执行测试。")
-parser.add_argument("--args-file", type=Path, required=True, help="Bridge 参数：唯一 run_id 与 force_peer_endpoints=true；无默认开启值。")
+parser.add_argument("--args-file", type=Path, required=True, help="Bridge 参数：run_id、candidate_commit、source_stem 与 force_peer_endpoints=true；无默认开启值。")
 params = json.loads(parser.parse_args().args_file.read_text(encoding="utf-8"))
-assert set(params) == {"run_id", "force_peer_endpoints"}
+assert set(params) == {"run_id", "force_peer_endpoints", "candidate_commit", "source_stem"}
 assert params["force_peer_endpoints"] is True, "experiment requires the explicit route switch"
 run_id = params["run_id"]
-assert re.fullmatch(r"ccu-direct-20261203-peer-endpoints-r[5-9]", run_id)
+assert re.fullmatch(r"ccu-direct-20261203-(?:peer-endpoints|self-ctp)-r[5-9]", run_id)
+commit, source_stem = params["candidate_commit"], params["source_stem"]
+assert re.fullmatch(r"[0-9a-f]{40}", commit) and re.fullmatch(r"ccu-[a-z0-9-]{1,60}", source_stem)
 state = Path.cwd()
 stem = state / run_id
 assert not stem.with_suffix(".remote.py").exists(), "run identity already used; do not replay"
 original = (state / "green63-ccu-wait-status-r4.remote.py").read_text(encoding="utf-8")
-updated = prepare_controller(original, run_id)
+updated = prepare_controller(original, run_id, commit, source_stem)
 stem.with_suffix(".remote.py").write_text(updated, encoding="utf-8")
 
 # 原控制器仍按原约定输出全部证据。这里只在退出后读取本轮日志，补充实际路径字段。
@@ -43,7 +49,7 @@ collector = r'''
 import json, re, socket
 from pathlib import Path
 if socket.gethostname() == 'B01-CPU2':
-    source = Path('/home/c00996840/ai/TileXR/build/ccu-route-log-5ff74887/B01-CPU2/source')
+    source = Path(SOURCE_PATH)
     run = source / 'run' / RUN_ID / 'B01-CPU2'
     ranks = []
     for rank in (0, 1):
@@ -62,7 +68,10 @@ if socket.gethostname() == 'B01-CPU2':
     print(json.dumps({'operation':'Read forced peer endpoint experiment route','hostName':'B01-CPU2','ranks':ranks,'logs':str(run)}))
 '''
 remote = "RUN_ID = " + repr(run_id) + "\n"
+remote += "SOURCE_PATH = " + repr("/home/c00996840/ai/TileXR/build/" + source_stem + "/B01-CPU2/source") + "\n"
 remote += "import json, socket, subprocess\nif socket.gethostname() == 'B01-CPU1':\n    print(json.dumps({'operation':'Peer endpoint experiment skipped','hostName':'B01-CPU1','deviceTestsRun':False}))\n    raise SystemExit(0)\nassert socket.gethostname() == 'B01-CPU2', 'unexpected host'\nassert subprocess.check_output(['git', '-C', '/home/c00996840/ai/TileXR/build/ccu-route-log-5ff74887/B01-CPU2/source', 'rev-parse', 'HEAD'], text=True, timeout=10).strip() == '5ff74887831c74753f172a65dbacfcb5f0acd33a'\n"
+remote = remote.replace("'/home/c00996840/ai/TileXR/build/ccu-route-log-5ff74887/B01-CPU2/source'", "SOURCE_PATH").replace(
+    "'5ff74887831c74753f172a65dbacfcb5f0acd33a'", repr(commit))
 remote += "_saved_controller = " + repr(updated) + "\n"
 remote += "_controller_code = 0\ntry:\n    exec(compile(_saved_controller, 'peer-endpoints.remote.py', 'exec'))\nexcept SystemExit as _exit:\n    _controller_code = _exit.code or 0\n"
 remote += collector + "\nraise SystemExit(_controller_code)\n"
@@ -99,7 +108,7 @@ route_verified = len(route.get("ranks", [])) == 2 and all(
     and rank["peerEndpointImports"] >= 1 for rank in route["ranks"])
 ok = (result.returncode == 0 and target.get("success") is True
       and target.get("cleanupConfirmed") is True and route_verified)
-full = {"operation":"One-variable peer endpoint path validation", "sourceCommit":"5ff74887831c74753f172a65dbacfcb5f0acd33a",
+full = {"operation":"Peer endpoint path functional validation", "sourceCommit":commit,
         "originalControllerSha256":hashlib.sha256(original.encode()).hexdigest(),
         "forcePeerEndpoints":True, "peerEndpointPathVerified":route_verified, "functionalValidationPassed":ok,
         "transportExitCode":result.returncode, "hosts":rows}
