@@ -9,7 +9,7 @@ helpers = (HERE/'run_remote.py').read_text().split('\nroot = Path(sys.argv[1])',
 probe = r"""
 root=Path(sys.argv[1])
 deps=Path(sys.argv[2])
-probe=root/'dispatch-flow-probe'
+probe=root/'dispatch-flow-probe-2'
 probe.mkdir()
 source=root/'source/dispatch/dispatch-release'
 release=probe/'source'
@@ -53,30 +53,37 @@ modify('tests/hardware/dispatch_hardware_ep16.cpp',[
  ('            Fill(data.metadata,layout.outputSegmentsBytes,0);',
   '''            Fill(data.metadata,layout.outputSegmentsBytes,0);
             if(full) Fill(data.profiles,ubx::kDispatchCores*sizeof(ubx::SenderProfileRecord),0);'''),
+ ('        gate("initialized");', '''        const auto snapshotOnFailure=[&](const Round& round,uint32_t index,int result) {
+            if(!result) return;
+            aclrtStream snapshot=nullptr;
+            void* host=nullptr;
+            const size_t size=ubx::kDispatchCores*sizeof(ubx::SenderProfileRecord);
+            int snapshotStatus=aclrtCreateStream(&snapshot);
+            if(!snapshotStatus) snapshotStatus=aclrtMallocHost(&host,size);
+            if(!snapshotStatus) snapshotStatus=aclrtMemcpyAsync(host,size,Pointer(round.profiles),
+                size,ACL_MEMCPY_DEVICE_TO_HOST,snapshot);
+            if(!snapshotStatus) snapshotStatus=aclrtSynchronizeStreamWithTimeout(snapshot,3000);
+            std::cerr<<"SNAPSHOT "<<index<<' '<<snapshotStatus<<std::endl;
+            if(!snapshotStatus) {
+                const auto* data=static_cast<const uint64_t*>(host);
+                const size_t stride=sizeof(ubx::SenderProfileRecord)/sizeof(uint64_t);
+                std::cerr<<"EP16FLOW";
+                for(uint32_t core=0;core<ubx::kDispatchCores;++core) {
+                    const auto* row=data+core*stride;
+                    std::cerr<<' '<<core<<','<<(row[3]==0x45503136U?row[0]:0U)<<','<<row[1];
+                }
+                std::cerr<<std::endl;
+            }
+        };
+        gate("initialized");'''),
  ('                    Check(aclrtSynchronizeStreamWithTimeout(stream,120000),"clock warmup completion");',
   '''                    const int wait=aclrtSynchronizeStreamWithTimeout(stream,15000);
-                    if(wait) {
-                        aclrtStream snapshot=nullptr;
-                        void* host=nullptr;
-                        const size_t size=ubx::kDispatchCores*sizeof(ubx::SenderProfileRecord);
-                        int snapshotStatus=aclrtCreateStream(&snapshot);
-                        if(!snapshotStatus) snapshotStatus=aclrtMallocHost(&host,size);
-                        if(!snapshotStatus) snapshotStatus=aclrtMemcpyAsync(host,size,Pointer(batch[index-1U].profiles),
-                            size,ACL_MEMCPY_DEVICE_TO_HOST,snapshot);
-                        if(!snapshotStatus) snapshotStatus=aclrtSynchronizeStreamWithTimeout(snapshot,3000);
-                        std::cerr<<"SNAPSHOT "<<snapshotStatus<<std::endl;
-                        if(!snapshotStatus) {
-                            const auto* data=static_cast<const uint64_t*>(host);
-                            const size_t stride=sizeof(ubx::SenderProfileRecord)/sizeof(uint64_t);
-                            std::cerr<<"EP16FLOW";
-                            for(uint32_t core=0;core<ubx::kDispatchCores;++core) {
-                                const auto* row=data+core*stride;
-                                std::cerr<<' '<<core<<','<<(row[3]==0x45503136U?row[0]:0U)<<','<<row[1];
-                            }
-                            std::cerr<<std::endl;
-                        }
-                    }
-                    Check(wait,"clock warmup completion");''')
+                    snapshotOnFailure(batch[index-1U],index-1U,wait);
+                    Check(wait,"clock warmup completion");'''),
+ ('        Check(aclrtSynchronizeStreamWithTimeout(stream,120000),"dispatch completion");',
+  '''        const int wait=aclrtSynchronizeStreamWithTimeout(stream,15000);
+        snapshotOnFailure(batch.back(),rounds-1U,wait);
+        Check(wait,"dispatch completion");''')
 ])
 build=probe/'build'
 commands=[['cmake','-S',str(release),'-B',str(build),'-DCMAKE_BUILD_TYPE=Release',
@@ -100,7 +107,7 @@ for _ in range(6):
 if occupants():
     print(json.dumps(dict(busy=True,cleanup=cleanup)))
     raise SystemExit(0)
-port=49000
+port=51500
 with socket.socket() as probePort:probePort.bind(('127.0.0.1',port))
 output=probe/'bs32'
 env=dict(os.environ)
@@ -126,7 +133,7 @@ for path in sorted(output.glob('rank*/worker.log')):
         evidence[path.parent.name]=roles
     else:
         hits=[x for x in lines if x.startswith('SNAPSHOT ') or '507046' in x or re.search(r'failed|Error',x)]
-        if hits:evidence[path.parent.name]=hits[-1][:120]
+        if hits:evidence[path.parent.name]=[line[:100] for line in hits[-2:]]
 summary=dict(exit=res.returncode,cleanup=cleanup,clock=len(list(output.glob('clock-calibration/local*.model'))),
              controller=res.stderr.splitlines()[-1:],
              roles={key:evidence[key] for key in sorted(evidence)[:5]},reported_ranks=len(evidence))
