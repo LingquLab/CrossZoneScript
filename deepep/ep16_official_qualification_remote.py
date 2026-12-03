@@ -2,13 +2,18 @@
 import hashlib,json,os,pathlib,re,signal,subprocess,sys,time
 
 prefix=pathlib.Path('/root/cross-zone/f64d4494-df67-4390-94f1-cee9a1436f69')
-base=prefix/'ep16-official-aiv-qualification-20261203'
+prior=prefix/'ep16-official-aiv-qualification-20261203/0-1-2-3'
+assert 'HcclGetRootInfo failed' in (prior/'rank0.log').read_text()
+plog=pathlib.Path('/root/ascend/log/debug/plog/plog-1407966_20261203233842291.log')
+assert 'HCCL_CONNECT_TIMEOUT' in plog.read_text() and 'out of range[120, 7200]' in plog.read_text()
+base=prefix/'ep16-official-aiv-qualification-valid-params-20261203'
 base.mkdir(exist_ok=True)
 binary=pathlib.Path('/usr/local/Ascend/cann-9.3.0/tools/hccl_test/bin/all_reduce_test')
 probe=prefix/'urma-connect-c8cda59a7ffa'
 def emit(x): print(json.dumps(x,ensure_ascii=True),flush=True)
 def digest(p): return hashlib.sha256(p.read_bytes()).hexdigest()
 identity={'host':'90.90.93.86','mode':'aiv_only','test':str(binary),'test_sha256':digest(binary),'metadata':{}}
+identity['prior_invalid_invocation']={'record':str(prior),'cause':'harness set HCCL_CONNECT_TIMEOUT=60 below SDK minimum120','corrected':'remove harness timeout environment overrides; retain outer process timeout','communication_exercised':False,'environment_failure_established':False}
 for name in ('/usr/local/Ascend/driver/version.info','/usr/local/Ascend/firmware/version.info','/usr/local/Ascend/cann-9.3.0/version.cfg','/usr/local/Ascend/driver/topo/950/atlas_850_3.json'):
  p=pathlib.Path(name)
  if p.is_file(): identity['metadata'][name]={'sha256':digest(p),'version':p.read_text(errors='replace')[:2000] if 'topo/' not in name else None}
@@ -35,7 +40,7 @@ for devices in ([0,1,2,3],[0,4,8,12]):
  env=os.environ.copy()
  for key in list(env):
   if key.startswith(('TILEXR_','UBX_','HCCL_')) or key in ('ASCEND_VISIBLE_DEVICES','ASCEND_RT_VISIBLE_DEVICES'): env.pop(key,None)
- env.update(HCCL_TEST_USE_DEVS=','.join(map(str,devices)),HCCL_CONNECT_TIMEOUT='60',HCCL_EXEC_TIMEOUT='60')
+ env.update(HCCL_TEST_USE_DEVS=','.join(map(str,devices)))
  command=['/usr/local/Ascend/mpich-4.1.3/bin/mpirun','-n','4','/usr/bin/python3',str(wrapper),str(directory),str(binary),'-a','aiv_only','-b','8K','-e','2M','-f','4','-d','fp32','-o','sum','-p','4','-w','1','-n','3','-c','2']
  receipt={'identity':identity,'devices':devices,'command':command,'occupancy':report,'started_at':time.time(),'state':'started'}
  (directory/'receipt.json').write_text(json.dumps(receipt))
@@ -43,7 +48,7 @@ for devices in ([0,1,2,3],[0,4,8,12]):
  with (directory/'launcher.log').open('wb') as out:
   process=subprocess.Popen(command,env=env,stdout=out,stderr=subprocess.STDOUT,start_new_session=True)
   receipt['launcher_pid']=process.pid;(directory/'receipt.json').write_text(json.dumps(receipt))
-  try: status=process.wait(timeout=100)
+  try: status=process.wait(timeout=170)
   except subprocess.TimeoutExpired:
    timed_out=True;os.killpg(process.pid,signal.SIGTERM)
    try: status=process.wait(timeout=5)
