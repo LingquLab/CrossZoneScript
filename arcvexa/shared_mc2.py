@@ -15,7 +15,7 @@ def main():
     assert context['commit']==COMMIT and set(context['hosts'])=={'141.62.19.18','141.62.19.63'}
     prepared=json.loads((base/'green-shared-conda-results.json').read_text())
     assert all(item.get('commit')==COMMIT and item.get('status')=='passed' for item in prepared['hosts'])
-    code=Path(__file__).with_name('shared_mc2_remote.py').read_bytes()
+    code=Path(__file__).with_name('shared_operator_remote.py').read_bytes()
     def install_and_test(host):
         command=[context['ssh'],'-i',context['private_key_path'],'-o','IdentitiesOnly=yes','-o','BatchMode=yes',
                  '-o','ConnectTimeout=15','root@'+host,'/usr/bin/python3.11 -B -']

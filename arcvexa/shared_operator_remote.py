@@ -1,4 +1,5 @@
-"""在隔离环境安装 MC2 依赖，并在确认空闲的卡上运行最小闭环。"""
+"""在统一 Conda 环境构建所选后端，并在空闲卡上运行统一输入的最小闭环。"""
+import argparse
 import datetime
 import json
 import os
@@ -14,6 +15,10 @@ PROXY='http://141.1.209.5:9999'
 
 
 def main():
+    parser=argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--backend',choices=('mc2','tilexr','deepep-lueelu','deepep-ascend'),default='mc2')
+    backend=parser.parse_args().backend
+    prefix_name='green-shared-'+backend
     root=Path('/home/c00996840/ai/ArcVexa')
     assert os.geteuid()==0 and (root/'REVISION').read_text().strip()==COMMIT
     control=sys.executable
@@ -27,17 +32,17 @@ def main():
         variable='ARCVEXA_'+name.upper().replace('-','_')
         settings.setdefault(variable+'_CANN_HOME','/usr/local/Ascend/cann-9.1.0' if name=='ops-transformer' else '/usr/local/Ascend/cann-9.2.0')
     site.write_text(json.dumps(settings,indent=2)+'\n',encoding='utf-8')
-    temporary=runtime/'tmp/shared-mc2'
+    temporary=runtime/('tmp/shared-'+backend)
     temporary.mkdir(parents=True,exist_ok=True)
     env=dict(os.environ,http_proxy=PROXY,https_proxy=PROXY,HTTP_PROXY=PROXY,HTTPS_PROXY=PROXY,
              NO_PROXY='localhost,127.0.0.1',no_proxy='localhost,127.0.0.1',PIP_CONFIG_FILE='/dev/null',
              PIP_INDEX_URL='https://pypi.org/simple',PIP_EXTRA_INDEX_URL='',PIP_CACHE_DIR=str(runtime/'cache/pip'),
-             TMPDIR=str(temporary),ASCEND_PROCESS_LOG_PATH=str(root/'run/plog/green-shared-mc2'),GIT_TERMINAL_PROMPT='0',GCM_INTERACTIVE='never')
+             TMPDIR=str(temporary),ASCEND_PROCESS_LOG_PATH=str(root/'run/plog'/prefix_name),GIT_TERMINAL_PROMPT='0',GCM_INTERACTIVE='never')
     env.pop('PIP_TRUSTED_HOST',None)
-    result=dict(commit=COMMIT,backend='mc2',installation_passed=False,api_import_passed=False,
+    result=dict(commit=COMMIT,backend=backend,installation_passed=False,api_import_passed=False,
                 npu_smoke_passed=False,cleanup='not_started',devices=[],logs=str(logs))
     result['shared_conda']=True
-    log_path=logs/('green-shared-mc2-bootstrap_'+stamp+'.log')
+    log_path=logs/(prefix_name+'-bootstrap_'+stamp+'.log')
     stage='install'
     try:
         with log_path.open('wb') as log:
@@ -45,18 +50,20 @@ def main():
                 p=subprocess.run(list(map(str,args)),cwd=root,env=env,input=data,
                                  stdout=subprocess.PIPE if capture else log,stderr=log,timeout=timeout)
                 if p.returncode not in allowed:
-                    raise subprocess.CalledProcessError(p.returncode,'mc2-bootstrap-'+stage)
+                    raise subprocess.CalledProcessError(p.returncode,backend+'-bootstrap-'+stage)
                 return p.returncode,p.stdout.decode('utf-8').strip() if capture else ''
             shared=json.loads((runtime/'conda.json').read_text())
             prefix=Path(shared['prefix'])
             assert shared['name']=='arc-vexa' and prefix.name=='arc-vexa'
             python=prefix/'bin/python'
+            env['LD_LIBRARY_PATH']=str(prefix/'lib')+':'+env.get('LD_LIBRARY_PATH','')
             result['python']=str(python)
-            args=[control,root/'arcvexa','install','mc2','simai','--pip-proxy',PROXY,'--pip-timeout','120']
+            profiles=['mc2','simai'] if backend=='mc2' else [backend]
+            args=[control,root/'arcvexa','install',*profiles,'--operator-api','--pip-proxy',PROXY,'--pip-timeout','120','--conda-insecure']
             for host in ('pypi.org','files.pythonhosted.org','download.pytorch.org','download-r2.pytorch.org'):
                 args+=['--pip-trusted-host',host]
             installer=subprocess.Popen(list(map(str,args)),cwd=root,env=env,stdout=log,stderr=log,start_new_session=True)
-            (logs/'green-shared-install-owner.json').write_text(json.dumps(dict(pid=installer.pid,commit=COMMIT,profiles=['common','mc2','simai'])),encoding='utf-8')
+            (logs/(prefix_name+'-install-owner.json')).write_text(json.dumps(dict(pid=installer.pid,commit=COMMIT,profiles=['common',*profiles])),encoding='utf-8')
             try:
                 code=installer.wait(timeout=3600)
             except subprocess.TimeoutExpired:
@@ -68,35 +75,32 @@ def main():
                     installer.wait(timeout=10)
                 raise
             if code:
-                raise subprocess.CalledProcessError(code,'shared-mc2-install')
+                raise subprocess.CalledProcessError(code,'shared-'+backend+'-install')
             stage='verify_dependencies'
             run([python,'-m','pip','check'],timeout=60)
             result['installation_passed']=True
             stage='import_api'
             activate=['bash','-c','source /usr/local/Ascend/cann-9.2.0/set_env.sh >/dev/null && exec "$@"','arcvexa-check']
-            probe="import json,torch,torch_npu,numpy; assert callable(torch_npu.npu_moe_distribute_dispatch_v2); assert callable(torch_npu.npu_moe_distribute_combine_v2); print(json.dumps(dict(torch=torch.__version__,torch_npu=torch_npu.__version__,numpy=numpy.__version__)))"
+            imports={
+                'mc2':'assert callable(torch_npu.npu_moe_distribute_dispatch_v2); assert callable(torch_npu.npu_moe_distribute_combine_v2)',
+                'tilexr':'from tilexr_moonep import TileXRMoonEPBuffer; assert callable(TileXRMoonEPBuffer.dispatch); assert callable(TileXRMoonEPBuffer.combine)',
+                'deepep-lueelu':'from deep_ep import ElasticBuffer; assert callable(ElasticBuffer.dispatch); assert callable(ElasticBuffer.combine)',
+                'deepep-ascend':'from deep_ep import EPBuffer; assert callable(EPBuffer.dispatch); assert callable(EPBuffer.combine)',
+            }
+            if backend=='tilexr':
+                env['PYTHONPATH']=str(root/'third_party/TileXR/integrations/moonep_torch')
+                env['TILEXR_INSTALL_PREFIX']=str(root/'.arcvexa/install/tilexr-api')
+                env['LD_LIBRARY_PATH']=str(root/'.arcvexa/install/tilexr-api/lib')+':'+str(root/'.arcvexa/install/tilexr-api/lib64')+':'+env.get('LD_LIBRARY_PATH','')
+            elif backend=='deepep-ascend':
+                env['PYTHONPATH']=str(prefix/'lib/arcvexa/backends/deepep-ascend')
+                env['LD_LIBRARY_PATH']=str(prefix/'lib')+':'+env.get('LD_LIBRARY_PATH','')
+            probe='import json,torch,torch_npu,numpy; '+imports[backend]+'; print(json.dumps(dict(torch=torch.__version__,torch_npu=torch_npu.__version__,numpy=numpy.__version__)))'
             _,versions=run(activate+[python,'-c',probe],capture=True,timeout=60)
             result['versions']=json.loads(versions.splitlines()[-1])
             result['api_import_passed']=True
-            stage='compiler_capabilities'
-            candidates=[shutil.which('g++'),shutil.which('clang++'),'/usr/bin/g++-13','/usr/bin/g++-14',
-                        '/usr/local/gcc-13/bin/g++','/usr/local/gcc-14/bin/g++']
-            compilers=[]
-            for compiler in dict.fromkeys(value for value in candidates if value):
-                if not Path(compiler).is_file():
-                    continue
-                output=temporary/('format-probe-'+str(len(compilers)))
-                code,_=run([compiler,'-std=c++20','-x','c++','-','-o',output],timeout=30,
-                           data=b'#include <format>\nint main(){return std::format("{}",1).empty();}\n',allowed=(0,1))
-                compilers.append(dict(path=compiler,std_format_link_passed=code==0))
-                if output.exists():
-                    output.unlink()
-            result['cxx20_compilers']=compilers
-            _,header=run([python,'-c','import json,sysconfig,pathlib; p=pathlib.Path(sysconfig.get_path("include"))/"Python.h"; print(json.dumps(dict(path=str(p),exists=p.is_file())))'],capture=True)
-            result['python_headers']=json.loads(header)
             stage='occupancy_before'
             checker=logs/'green-inventory-tools/check_npu_status.py'
-            inventory=logs/'green-shared-mc2-env-list.json'
+            inventory=logs/(prefix_name+'-env-list.json')
             config=dict(version=1,defaults=dict(devices=list(range(8)),probe_timeout_seconds=15),environments=[dict(name='green-local',ssh='local')])
             inventory.write_text(json.dumps(config),encoding='utf-8')
             _,state=run([control,checker,inventory],capture=True,timeout=45,allowed=(0,1,3))
@@ -112,18 +116,19 @@ def main():
             assert json.loads(state)['safe_to_use']
             stage='npu_smoke'
             result['cleanup']='unconfirmed'
-            case=dict(name='green-shared-mc2-balanced-ep2',workload='mc2',operation='dispatch-combine',timeout=300,
+            case_timeout=900 if backend=='deepep-ascend' else 600
+            case=dict(name=prefix_name+'-balanced-ep2',workload=backend,operation='dispatch-combine',timeout=case_timeout,
                       input=dict(source='synthetic',tokens_per_rank=32,hidden_size=4096,num_experts=4,topk=1,
                                  dtype='bfloat16',seed=20261203,weights='uniform',routing=dict(pattern='balanced',distinct_ranks=True)),
-                      execution=dict(nproc_per_node=2,first_npu=first,master_port=29651,warmup=1,iterations=3,alignment='none'))
-            case_path=logs/('green-shared-mc2-smoke-'+stamp+'.json')
+                      execution=dict(nproc_per_node=2,first_npu=first,master_port={'mc2':29651,'tilexr':29661,'deepep-lueelu':29671,'deepep-ascend':29681}[backend],warmup=1,iterations=3,alignment='none'))
+            case_path=logs/(prefix_name+'-smoke-'+stamp+'.json')
             case_path.write_text(json.dumps(dict(cases=[case]),indent=2),encoding='utf-8')
-            destination=root/'run'/('green-shared-mc2-smoke-'+stamp)
+            destination=root/'run'/(prefix_name+'-smoke-'+stamp)
             process=subprocess.Popen([control,str(root/'arcvexa'),'batch',str(case_path),'--output',str(destination)],
                                      cwd=root,env=env,stdout=log,stderr=log,stdin=subprocess.DEVNULL,start_new_session=True)
-            (logs/'green-shared-mc2-owner.json').write_text(json.dumps(dict(pid=process.pid,devices=devices,case=str(case_path))),encoding='utf-8')
+            (logs/(prefix_name+'-owner.json')).write_text(json.dumps(dict(pid=process.pid,devices=devices,case=str(case_path))),encoding='utf-8')
             try:
-                code=process.wait(timeout=350)
+                code=process.wait(timeout=case_timeout+60)
             except subprocess.TimeoutExpired:
                 result['cleanup']='unconfirmed'
                 os.killpg(process.pid,signal.SIGTERM)
@@ -156,14 +161,14 @@ def main():
             try:
                 with log_path.open('ab') as log:
                     checked=subprocess.run([control,str(logs/'green-inventory-tools/check_npu_status.py'),
-                                            str(logs/'green-shared-mc2-env-list.json')],
+                                            str(logs/(prefix_name+'-env-list.json'))],
                                            cwd=root,env=env,stdout=subprocess.PIPE,stderr=log,timeout=45)
                 result['post_test_occupancy']=[dict(id=item['id'],state=item['state'])
                                                for item in json.loads(checked.stdout)['environments'][0]['devices']]
             except Exception as exc:
                 result['post_test_check_error']=type(exc).__name__
-        shutil.copyfile(log_path,logs/'green-shared-mc2-bootstrap_final.log')
-        (logs/'green-shared-mc2-bootstrap-result.json').write_text(json.dumps(result,indent=2),encoding='utf-8')
+        shutil.copyfile(log_path,logs/(prefix_name+'-bootstrap_final.log'))
+        (logs/(prefix_name+'-bootstrap-result.json')).write_text(json.dumps(result,indent=2),encoding='utf-8')
     print(json.dumps(result))
     return 0 if result.get('status')=='passed' else 1
 
