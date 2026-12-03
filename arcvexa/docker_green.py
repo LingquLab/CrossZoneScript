@@ -35,16 +35,30 @@ class Parser(argparse.ArgumentParser):
         raise ValueError("invalid_driver_arguments")
 
 
-def main(phase):
+def main(phase, verify_previous=False):
     stage = "arguments"
     base = Path.cwd()
     results = []
     logs_saved = False
     parser = Parser(description=__doc__)
+    parser.add_argument('--args-file', type=Path, help='Bridge提供的参数JSON；当前阶段只接受空对象')
     try:
-        parser.parse_args()
+        options = parser.parse_args()
+        if options.args_file:
+            assert json.loads(options.args_file.read_text(encoding='utf-8')) == {}, 'unsupported_script_arguments'
         assert phase in ("preflight", "prepare", "build", "smoke")
         assert len(CANDIDATE) == 40 and int(CANDIDATE, 16) != 0, "candidate_not_pinned"
+        recovered = None
+        if verify_previous:
+            stage = 'inspect_saved_preflight'
+            previous = base / 'runs/green-arcvexa-docker-preflight/1/execution'
+            receipt = json.loads((previous / 'execution.json').read_text(encoding='utf-8'))
+            failed = json.loads((previous / 'stdout.log').read_text(encoding='utf-8'))
+            assert receipt['status'] == 'EXITED' and receipt['exit_code'] == 1, 'previous_execution_not_terminal'
+            assert failed['phase'] == 'preflight' and failed['candidate'] == CANDIDATE
+            assert failed['failed_stage'] == 'arguments' and failed['logs_saved_locally'] is False, 'different_saved_failure_requires_inspection'
+            recovered = dict(previous_failed_stage='arguments', previous_exit_code=1,
+                             remote_checks_not_started=True, bridge_args_file_supported=True)
         stage = "read_green_context"
         context = json.loads((base / "arcvexa-green-deploy-context.json").read_text(encoding="utf-8"))
         source = Path(context["source"])
@@ -142,6 +156,8 @@ def main(phase):
         passed = all(item.get("status") == "passed" and item.get("ssh_exit_code") == 0 for item in results)
         report = dict(status="passed" if passed else "failed", phase=phase, candidate=CANDIDATE,
                       hosts=results, logs_saved_locally=True)
+        if recovered:
+            report['recovery'] = recovered
         (base / ("green-docker-" + phase + "-results.json")).write_text(json.dumps(report, indent=2), encoding="utf-8")
         print(json.dumps(report, ensure_ascii=True))
         return 0 if passed else 1
