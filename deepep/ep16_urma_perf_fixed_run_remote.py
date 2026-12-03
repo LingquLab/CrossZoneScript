@@ -1,5 +1,6 @@
 """Run the RM-loader-fixed candidate after idle checks; preserve each case and CQ audit."""
-import argparse,contextlib,hashlib,json,os,pathlib,re,socket,sys,traceback
+import argparse,contextlib,hashlib,json,os,pathlib,re,socket,sys,time,traceback
+run_deadline=time.monotonic()+1500
 base=pathlib.Path(sys.argv[1]);prefix=base.parents[1]
 prepare=json.loads((base/'prepare-result.json').read_text())
 assert prepare['revision']=='3cb085acf1900dc5459151a1b80f72ec0df99d55'
@@ -21,6 +22,7 @@ probe=prefix/'urma-connect-c8cda59a7ffa'
 import subprocess
 occupancies=[];current={'stage':'preflight'}
 def occupancy(wait=120):
+ assert run_deadline-time.monotonic()>wait+300, 'bounded run window exhausted before next workload'
  r=subprocess.run(['/usr/bin/python3',str(probe/'ops/npu_status.py'),str(probe/'env_list.json'),'--wait-timeout',str(wait),'--interval','5'],
   capture_output=True,text=True,timeout=wait+40)
  report=json.loads(r.stdout);occupancies.append({'stage':dict(current),'exit_code':r.returncode,**report})
