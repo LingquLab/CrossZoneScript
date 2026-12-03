@@ -27,7 +27,9 @@ def blob(data):
 
 
 def main():
-    data = sys.stdin.buffer.read()
+    data = globals().get('DELTA_ARCHIVE_BYTES')
+    if data is None:
+        data = sys.stdin.buffer.read()
     assert hashlib.sha256(data).hexdigest() == DELTA_SHA256
     ROOT.mkdir(exist_ok=False)
     receipt = ROOT / 'result.json'
