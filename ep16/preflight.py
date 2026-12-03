@@ -50,17 +50,23 @@ wait
 
 def probe(host, credential):
     report = {"host": host}
+    stage = "known_hosts"
     try:
         with paramiko.SSHClient() as client:
-            client.load_host_keys(str(Path.home() / ".ssh" / "known_hosts"))
-            keys = client.get_host_keys().lookup(host)
+            known_hosts = paramiko.HostKeys(str(Path.home() / ".ssh" / "known_hosts"))
+            keys = known_hosts.lookup(host)
             key = keys and keys.get("ssh-ed25519")
             fingerprint = base64.b64encode(hashlib.sha256(key.asbytes()).digest()).decode().rstrip("=") if key else None
+            if key is None:
+                return {**report, "status": "host_key_missing"}
             if fingerprint != HOSTS[host]:
-                return {**report, "status": "host_key_missing_or_mismatched"}
+                return {**report, "status": "host_key_mismatched"}
+            client.get_host_keys().add(host, key.get_name(), key)
             client.set_missing_host_key_policy(paramiko.RejectPolicy())
+            stage = "connect"
             client.connect(host, username=credential["username"], password=credential["password"],
                            allow_agent=False, look_for_keys=False, timeout=10, banner_timeout=10, auth_timeout=10)
+            stage = "remote_probe"
             command = "bash -c " + shlex.quote(PROBE)
             stdin, stdout, stderr = client.exec_command(command, timeout=20)
             stdin.close()
@@ -82,7 +88,8 @@ def probe(host, credential):
         return {**report, "status": "connected", "devices": dict(sorted(devices.items())),
                 "tools": tools, "cann": cann, "rootinfo": rootinfo}
     except (OSError, KeyError, ValueError, paramiko.SSHException) as error:
-        return {**report, "status": type(error).__name__}
+        return {**report, "status": type(error).__name__, "stage": stage,
+                "errno": getattr(error, "errno", None), "winerror": getattr(error, "winerror", None)}
 
 
 def main():
@@ -92,13 +99,15 @@ def main():
         path = Path(os.environ["LOCALAPPDATA"]) / "GreenSSH" / "credentials.dpapi"
         credentials = json.loads(dpapi_transform(path.read_bytes(), encrypt=False))
     except (OSError, KeyError, ValueError) as error:
-        print(json.dumps({"credential_store": type(error).__name__}))
+        print(json.dumps({"credential_store": type(error).__name__,
+                          "winerror": getattr(error, "winerror", None)}), file=sys.stderr)
         return 1
     with ThreadPoolExecutor(max_workers=2) as pool:
         jobs = [pool.submit(probe, host, credentials.get(host, {})) for host in HOSTS]
         results = [job.result() for job in jobs]
-    print(json.dumps(results, separators=(",", ":")))
-    return int(any(row["status"] != "connected" for row in results))
+    failed = any(row["status"] != "connected" for row in results)
+    print(json.dumps(results, separators=(",", ":")), file=sys.stderr if failed else sys.stdout)
+    return int(failed)
 
 
 if __name__ == "__main__":
