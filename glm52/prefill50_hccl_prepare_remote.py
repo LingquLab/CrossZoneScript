@@ -6,12 +6,23 @@ import runpy
 import time
 
 ROOT = Path('/home/ma-user/.cache/glm52-prefill-f0e03742')
-WORK = ROOT / 'hccl-smoke-6'
+task_directories = {'hccl-smoke-6': 29800, 'hccl-prefill-fp8-6m-1': 29810, 'hccl-prefill-bf16-6m-1': 29811, 'hccl-prefill-bf16-12m-1': 29812}
+work_name = task_configuration.get('work_name', 'hccl-smoke-6')
+assert work_name in task_directories
+WORK = ROOT / work_name
 receipt = json.loads((ROOT / 'prefill50-20261202-1/baseline-20261203-3/launch-receipt.json').read_text())
 assert hashlib.sha256(Path('/proc/sys/kernel/random/boot_id').read_bytes().strip()).hexdigest() == receipt['boot_sha256']
 assert task_configuration['ip'] == ('4.30.108.8' if task_rank == 0 else '4.30.12.153')
-assert task_configuration['kernel_launch_requested'] and task_configuration['port'] == 29800
-for directory in ('mpi-cpu-probe-3', *(f'hccl-smoke-{i}' for i in range(1, 6))):
+assert task_rank in (0, 1)
+assert task_configuration['kernel_launch_requested'] and task_configuration['port'] == task_directories[work_name]
+if work_name != 'hccl-smoke-6':
+    qualified = ROOT / 'hccl-smoke-6' / ('client-result.json' if task_rank == 0 else 'server-result.json')
+    proof = json.loads(qualified.read_text())
+    assert proof['status'] == 'PASS' and proof['cleanup']['remaining_task_processes'] == 0
+    if task_rank == 0:
+        assert next(row for row in proof['records'] if row['rank'] == 0)['correctness_validated']
+    assert hashlib.sha256(Path('/usr/local/Ascend/cann-9.2.2/lib64/libhccl.so').read_bytes()).hexdigest() == 'f66e4f2c314e6caef6f8ee8b179e4ae18e19e1f4ecf838dc123ee73538b19f4d'
+for directory in ('mpi-cpu-probe-3', *(f'hccl-smoke-{i}' for i in range(1, 7)), *task_directories):
     previous = ROOT / directory / 'mpi_agent.py'
     if previous.is_file():
         helpers = runpy.run_path(str(previous))
