@@ -13,7 +13,7 @@ def main():
     prefix=Path(shared['prefix'])
     result=dict(observed_at_utc=datetime.datetime.now(datetime.timezone.utc).isoformat(),
                 commit=(root/'REVISION').read_text().strip(),read_only=True)
-    wanted={'torch','torch-npu','numpy','pip','cmake','ninja','pybind11','packaging','setuptools'}
+    wanted={'torch','torch-npu','numpy','pip','cmake','ninja','pybind11','packaging','setuptools','wheel'}
     result['packages']={name:dist.version for dist in importlib.metadata.distributions(
         path=[str(prefix/'lib/python3.12/site-packages')])
         if (name:=(dist.metadata.get('Name') or '')).lower().replace('_','-') in wanted}
@@ -52,6 +52,12 @@ def main():
         selected=[line for line in lines if re.search(r'^(\+ |Collecting |Downloading |Using cached |Installing collected packages|Successfully installed|ERROR:)|Timeout|timed out',line)]
         result['progress_excerpt']=[re.sub(r'https?://\S+','<download-url>',line)[:350]
                                     for line in selected[-6:] if not re.search(r'password|token|secret|Authorization|PRIVATE KEY',line,re.I)]
+        commands=[line for line in lines if line.startswith('+ ')]
+        result['last_commands']=[re.sub(r'https?://\S+','<download-url>',line)[:500] for line in commands[-2:]
+                                 if not re.search(r'password|secret|Authorization|PRIVATE KEY|token\s*[:=]',line,re.I)]
+        result['failure_tail']=[re.sub(r'https?://\S+','<download-url>',line)[:500]
+                                for line in [line for line in lines if line.strip()][-8:]
+                                if not re.search(r'password|secret|Authorization|PRIVATE KEY|token\s*[:=]',line,re.I)]
     temporary=root/'.arcvexa/tmp/shared-mc2'
     sizes=[]
     for path in temporary.rglob('*'):
