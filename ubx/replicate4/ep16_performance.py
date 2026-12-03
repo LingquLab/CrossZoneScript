@@ -13,6 +13,7 @@ DEFAULT_HOST = "90.90.93.188"
 TEST_HOSTS = {DEFAULT_HOST, "90.90.93.79"}
 TOOLKIT = "/usr/local/Ascend/cann-9.2.T101/set_env.sh"
 RUNTIME = "/root/ubx-replicate4-rdma-two-groups-bs32-bc995a1-ab-188-79/runtime-install"
+CLOCK_ROOT = PurePosixPath(RUNTIME).parent
 BUILD = r'''
 set -eo pipefail
 root=$1
@@ -20,6 +21,7 @@ runtime=$2
 toolkit=$3
 revision=$4
 digest=$5
+clock_root=${6:-}
 exec 3>&1 >"$root/build.log" 2>&1
 phase=setup
 trap 'code=$?; printf "%s %s\n" "$phase" "$code" > "$root/build-status.txt"; exit "$code"' EXIT
@@ -46,9 +48,18 @@ for name in ('tilexr_api.h', 'comm_args.h', 'tilexr_rdma.h', 'tilexr_sdma_types.
     actual = (installed / name).read_bytes().replace(b'\r\n', b'\n')
     assert expected == actual, name
 PY
+clock_args=()
+if [[ -n "$clock_root" ]]; then
+    phase=clock-verify
+    test -s "$clock_root/clock-source/.ubx-clock-revision"
+    test -s "$clock_root/clock-install/include/tilexr_straggler.h"
+    clock_args=(-DUBX_BUILD_CLOCK_CALIBRATOR=ON
+        "-DUBX_CLOCK_TILEXR_SOURCE=$clock_root/clock-source"
+        "-DUBX_CLOCK_TILEXR_INSTALL=$clock_root/clock-install")
+fi
 phase=build
 cmake -S "$release" -B "$root/dispatch-build" -DCMAKE_BUILD_TYPE=Release \
-    -DUBX_EP_SIZE=16 -DUBX_BUILD_HARDWARE_TESTS=ON -DTILEXR_INSTALL="$runtime"
+    -DUBX_EP_SIZE=16 -DUBX_BUILD_HARDWARE_TESTS=ON -DTILEXR_INSTALL="$runtime" "${clock_args[@]}"
 cmake --build "$root/dispatch-build" -j8
 phase=fixture
 python3 "$release/testcase/generate_cases.py" --mode ep16 --output "$root/fixtures"
@@ -159,11 +170,14 @@ print(json.dumps(summary, separators=(',', ':')))
 '''
 
 
-def prepare(host, root, revision):
+def prepare(host, root, revision, clock_root=None):
     remote = f"if test -f {root}/build-revision; then cat {root}/build-revision; fi"
     installed = benchmark.ssh(host, remote).decode().strip()
     if installed:
         assert installed == revision
+        if clock_root:
+            benchmark.ssh(host, f"test -x {root}/dispatch-build/ubx_clock_calibrate && "
+                                f"test -s {root}/dispatch-build/ubx_clock_wait.o", stage="verify EP16 clock build")
         return
     with tempfile.TemporaryDirectory(prefix="ubx-ep16-source-", dir=Path.cwd()) as temporary:
         work = Path(temporary).resolve()
@@ -174,7 +188,10 @@ def prepare(host, root, revision):
         benchmark.ssh(host, f"mkdir -p {root}")
         build.remote(host, build.SSH.with_name("scp.exe"), str(archive),
                      f"root@{host}:{root}/source.tar.gz", timeout=300)
-        command = shlex.join(["bash", "-s", "--", str(root), RUNTIME, TOOLKIT, revision, digest])
+        arguments = ["bash", "-s", "--", str(root), RUNTIME, TOOLKIT, revision, digest]
+        if clock_root:
+            arguments.append(str(clock_root))
+        command = shlex.join(arguments)
         receipt = json.loads(benchmark.ssh(host, command, payload=BUILD.encode(), timeout=1200, stage="EP16 build"))
         assert receipt["built"]
 
