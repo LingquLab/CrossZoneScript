@@ -15,4 +15,6 @@ log = (root / 'hccl.log').read_text(errors='replace') if (root / 'hccl.log').exi
 result['table_rows'] = [line[:500] for line in log.splitlines() if line.lstrip().startswith('|')][-12:]
 result['correctness_lines'] = saved.get('correctness_lines', [])[:12]
 result['log_bytes'] = len(log.encode())
+if len(log.encode()) <= 2048:
+    result['short_cli_output'] = log
 print('CZ_CLOS_RESULT ' + json.dumps(result), flush=True)
