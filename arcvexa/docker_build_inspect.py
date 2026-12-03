@@ -78,14 +78,37 @@ if phase=="smoke":
     report["safe_to_use"]=measured["safe_to_use"]
     report["current_occupancy"]=[dict(id=item["id"],state=item["state"]) for item in measured["environments"][0]["devices"]]
     results=[]
-    data=root/"run/docker"/candidate[:12]/"mc2-smoke"
-    if data.is_dir():
-        for path in list(data.rglob("operator-rank-*.json"))[:8]:
+    data_root=root/"run/docker"/candidate[:12]
+    data=data_root/"mc2-smoke"
+    if data_root.is_dir():
+        for path in list(data_root.rglob("operator-rank-*.json"))[:8]:
             item=json.loads(path.read_text())
             record={key:item[key] for key in ("rank","status","cleanup") if key in item}
             if "error" in item: record["error"]=clean(str(item["error"]))
             results.append(record)
     report["rank_results"]=results
+    summaries=[]
+    if data.is_dir():
+        for path in list(data.glob("*/summary.json"))[:3]:
+            for item in json.loads(path.read_text())[:3]:
+                record={key:item[key] for key in ("case","status","error") if key in item}
+                if "error" in record: record["error"]=clean(str(record["error"]))
+                nodes=[]
+                for node in item.get("nodes",[])[:2]:
+                    details={key:node[key] for key in ("rank","returncode","operator_cleanup","artifact_dir") if key in node}
+                    if node.get("log"):
+                        node_log=(path.parent/node["log"]).resolve()
+                        assert node_log.is_relative_to(data_root.resolve())
+                        if node_log.is_file():
+                            with node_log.open("rb") as stream:
+                                stream.seek(max(0,node_log.stat().st_size-65536))
+                                tail=stream.read().decode(errors="replace").splitlines()
+                            failures=[line for line in tail if re.search(r"(?i)(error|exception|failed|not found|no such|cannot|traceback)",line) and not line.startswith("ARCVEXA_RESULT")]
+                            details["error_excerpt"]=[clean(line) for line in failures[-8:]]
+                    nodes.append(details)
+                record["nodes"]=nodes
+                summaries.append(record)
+    report["batch_summaries"]=summaries
 print(json.dumps(report,ensure_ascii=True))
 '''
 
