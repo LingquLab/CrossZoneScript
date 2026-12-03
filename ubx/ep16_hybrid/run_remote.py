@@ -60,9 +60,10 @@ def clear_occupants(pids, follow_original_pids=False):
 
 
 root = Path(sys.argv[1])
-revision, batch, attempt = sys.argv[2:]
+revision, batch, attempt = sys.argv[2:5]
+percent = sys.argv[5] if len(sys.argv) > 5 else '50'
 build = root / 'dispatch-build'
-case = root / ('bs' + batch + '-full-rdma50-' + attempt)
+case = root / f'bs{batch}-full-rdma{percent}-{attempt}'
 assert (root / 'build-revision').read_text().strip() == revision
 assert not case.exists()
 release = root / 'source' / 'dispatch' / 'dispatch-release'
@@ -112,7 +113,7 @@ run_dispatch_ep16.calibrate_local = calibrate_then_check_devices
 sys.argv = [str(driver),
            '--build', str(build), '--case-dir', str(root/'fixtures/ep16'), '--output', str(case),
            '--port', str(port), '--bs', batch, '--profile-mode', 'full', '--warmup', '10',
-           '--measured', '50', '--rdma-two-hop-percent', '50', '--clock-install', clock_install,
+           '--measured', '50', '--rdma-two-hop-percent', percent, '--clock-install', clock_install,
            '--nics', *(f'hrn5_{device // 2}' for device in range(16))]
 with (root / (case.name + '-controller.log')).open('w') as log, redirect_stdout(log), redirect_stderr(log):
     try:
@@ -123,7 +124,7 @@ with (root / (case.name + '-controller.log')).open('w') as log, redirect_stdout(
         raise SystemExit(1)
 summary = json.loads((case/'summary.json').read_text())
 assert (summary['passed'] and summary['clock_aligned'] and summary['round_end_barrier']
-        and summary['stage_details_enabled'] and summary['rdma_two_hop_percent']==50
+        and summary['stage_details_enabled'] and summary['rdma_two_hop_percent']==int(percent)
         and summary['bs']==int(batch) and summary['warmup']==10 and summary['measured']==50)
 trace = case / 'dispatch.last.trace.json'
 encoded = trace.read_bytes()
@@ -152,7 +153,7 @@ def interval(tracks, start, finish):
 plan_times = dict(mem_source=interval(mem, 60, 61), mem_relay=interval(mem, 12, 13),
                   mem_relay_compute=interval(mem, 1543, 13), rdma=interval(rdma, 12, 13))
 assert summary['route_sha256']
-print(json.dumps(dict(revision=revision, bs=int(batch), cleanup=cleanup,
+print(json.dumps(dict(revision=revision, bs=int(batch), percent=int(percent), cleanup=cleanup,
                       rank_mean_us=round(summary['rank_mean_us'],3),
                       round_max_mean_us=round(summary['round_rank_max_mean_us'],3),
                       round_max_p95_us=round(summary['round_rank_max_p95_us'],3),

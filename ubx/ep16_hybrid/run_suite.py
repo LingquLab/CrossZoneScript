@@ -21,7 +21,7 @@ def main():
         case_args = Path(tmp)/'args.json'
         for size in sizes:
             case_args.write_text(json.dumps(dict(revision=args['revision'], bs=size,
-                attempt=args['attempt'])), encoding='utf-8')
+                attempt=args['attempt'], percent=args.get('percent', 50))), encoding='utf-8')
             proc = subprocess.run([sys.executable, str(runner), '--args-file', str(case_args)],
                 capture_output=True, timeout=1520)
             row = json.loads(proc.stdout)
