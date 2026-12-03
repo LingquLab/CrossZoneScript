@@ -1,5 +1,5 @@
 #!/home/ma-user/anaconda3/envs/PyTorch-2.10.0/bin/python3
-"""Task-owned, authenticated Open MPI bootstrap; CPU probe only."""
+"""Authenticated task-owned MPI bootstrap for CPU and explicitly enabled NPU probes."""
 import collections
 import hashlib
 import hmac
@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import re
+import runpy
 import shlex
 import shutil
 import signal
@@ -298,6 +299,11 @@ def main():
             if name in ('PATH', 'LD_LIBRARY_PATH', 'PYTHONPATH') or name.startswith(('ASCEND_', 'CANN_', 'HCCL_', 'TOOLCHAIN_')):
                 os.environ[name] = value
         os.environ.update({'LD_LIBRARY_PATH': '/usr/local/Ascend/driver/lib64/driver:/usr/local/openmpi/lib:' + os.environ.get('LD_LIBRARY_PATH', ''), 'HCCL_IF_IP': config['ip'], 'HCCL_SOCKET_IFNAME': 'ens0f0', 'HCCL_CONNECT_TIMEOUT': '180', 'HCCL_EXEC_TIMEOUT': '180', 'HCCL_BUFFSIZE': '2048', 'GLM52_MPI_OWNED_RUN': str(WORK)})
+    if config.get('kernel_launch_requested') and sys.argv[1:] in (['server'], ['launch']):
+        helpers = runpy.run_path(str(WORK / 'resource_probe.py'))
+        devices = helpers['probe_devices'](1 if config['ip'] == '4.30.12.153' else 0)
+        (WORK / 'launch-resources.json').write_text(json.dumps({'observed_unix': time.time(), 'devices': devices}))
+        assert all(row['allowed'] for row in devices), 'NPU occupancy changed immediately before launch'
     if sys.argv[1:] == ['server']:
         server(config)
         return True
