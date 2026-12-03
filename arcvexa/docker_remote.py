@@ -26,6 +26,9 @@ def digest(path):
 
 def main():
     phase, candidate, package_name, *build_arguments = sys.argv[1:]
+    urma_arguments = build_arguments if phase == "smoke" else []
+    if urma_arguments:
+        build_arguments = []
     base_arguments = build_arguments[:2] if build_arguments[:1] == ["--base-image"] else []
     miniconda_arguments = build_arguments[len(base_arguments):]
     result = dict(status="failed", phase=phase, candidate=candidate, npu_tests_run=False)
@@ -94,6 +97,13 @@ def main():
         selected = sorted(path for path in devices if re.fullmatch(r"/dev/davinci\d+", path))
         assert selected == ["/dev/davinci0", "/dev/davinci1"], "same_name_device_mismatch"
         assert entry["Image"] == result.get("image_id", entry["Image"]), "same_name_image_mismatch"
+        if urma_arguments:
+            mounts = {item["Destination"]: item for item in entry["Mounts"]}
+            for library in ("liburma.so.0", "liburma_common.so.0"):
+                mounted = mounts["/opt/arcvexa-host-libs/urma/" + library]
+                assert mounted["Source"] == str((Path(urma_arguments[1]) / library).resolve()) and not mounted["RW"]
+            assert "/usr/lib64" not in mounts, "whole_host_library_directory_mounted"
+            result["urma_library_mounts_verified"] = True
         return entry
 
     def occupancy():
@@ -115,6 +125,7 @@ def main():
             ["--base-image", "arcvexa-base:ubuntu24.04-arm64-0441d7a15b4d"])
         assert not miniconda_arguments or (phase == "build" and miniconda_arguments == ["--miniconda-url",
             "https://mirrors.tuna.tsinghua.edu.cn/anaconda/miniconda/Miniconda3-latest-Linux-aarch64.sh"])
+        assert not urma_arguments or (phase == "smoke" and urma_arguments == ["--urma-lib-dir", "/usr/lib64"])
         assert os.geteuid() == 0 and ROOT.is_dir() and not ROOT.is_symlink()
         assert Path(package_name) == package
         if phase == "preflight":
@@ -264,6 +275,8 @@ def main():
                     built = read_json(state / "build.json")
                     assert built["status"] == "passed"
                     result.update(image=image, image_id=built["image_id"], devices=[0, 1], cleanup="not_started")
+                    if urma_arguments:
+                        result["urma_lib_dir"] = urma_arguments[1]
                     stage = "occupancy_before"
                     idle, observed = occupancy()
                     result["pre_test_occupancy"] = observed
@@ -272,7 +285,7 @@ def main():
                     existing = container_identity()
                     if existing is None:
                         run(["bash", source / "tools/docker/container.sh", "run", "--name", name, "--image", image,
-                             "--devices", "0,1", "--data-dir", data], timeout=90)
+                             "--devices", "0,1", "--data-dir", data] + urma_arguments, timeout=90)
                         assert container_identity() is not None
                     result["container"] = name
                     container = ["bash", source / "tools/docker/container.sh", "exec", "--name", name, "--"]
