@@ -29,7 +29,8 @@ with (directory/('rank%d.log'%rank)).open('wb',buffering=0) as out:
  print(json.dumps({'rank':rank,'device':int(os.environ['HCCL_TEST_USE_DEVS'].split(',')[rank]),'pid':os.getpid()}),flush=True)
  os.execv(sys.argv[2],sys.argv[2:])
 ''')
-for devices in ([0,1,2,3],[0,4,8,12]):
+groups=json.loads(sys.argv[1]) if len(sys.argv)>1 else [[0,1,2,3],[0,4,8,12]]
+for devices in groups:
  directory=base/('-'.join(map(str,devices)))
  assert not directory.exists(),'qualification record already exists; read it instead of rerunning'
  check=subprocess.run(['/usr/bin/python3',str(probe/'ops/npu_status.py'),str(probe/'env_list.json'),'--wait-timeout','120','--interval','5'],capture_output=True,text=True,timeout=155)
