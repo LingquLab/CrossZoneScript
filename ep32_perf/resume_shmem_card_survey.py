@@ -17,10 +17,14 @@ def main():
     state = {'status': 'RUNNING', 'rows': [], 'pending': pending, 'attempt_receipts': []}
     deadline = time.monotonic() + 6600
     for attempt in range(1, 56):
+        if time.monotonic() + 500 >= deadline:
+            state['status'] = 'WAIT_BUDGET_EXHAUSTED'
+            break
+        state['status'] = 'RUNNING'
         receipt.write_text(json.dumps(state, indent=2))
         with pathlib.Path('shmem-card-survey-resume-' + run_id + '-' + str(attempt) + '.log').open('x') as log:
             with contextlib.redirect_stdout(log):
-                result = survey.main({'devices': pending})
+                result = survey.main({'devices': pending[:1]})
         state['attempt_receipts'].append(result['receipt'])
         for row in result['rows']:
             if row['status'] in ['PASS', 'FAIL']:
@@ -30,6 +34,8 @@ def main():
         if not pending:
             state['status'] = 'COMPLETED'
             break
+        if result['survey_status'] == 'COMPLETED':
+            continue
         last = result['rows'][-1]
         reason = last.get('reason') or ''
         if last['status'] != 'INTERRUPTED_UNAVAILABLE' and not any(
