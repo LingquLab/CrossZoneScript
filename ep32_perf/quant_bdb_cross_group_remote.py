@@ -123,6 +123,13 @@ def main():
             save()
             print(json.dumps(state))
             return
+        state['firmware'] = []
+        for device in [0, 4]:
+            p = subprocess.run(['npu-smi', 'info', '-t', 'board', '-i', str(device)],
+                               capture_output=True, text=True, timeout=10)
+            assert p.returncode == 0, 'Firmware identity query failed'
+            state['firmware'].append({'device': device, 'versions': [line.strip() for line in
+                p.stdout.splitlines() if 'Software Version' in line or 'Firmware Version' in line]})
 
         # This new device subset has a distinct qualification identity. Never
         # repeat the previous 0/1 run or relabel it as covering the cross-group path.
@@ -139,6 +146,7 @@ def main():
                     '-p', '2', '-a', 'aiv_only', '-c', '1']
             qual = {'status': 'CLAIMED_ONCE', 'host': '90.90.93.81', 'devices': [0, 4],
                     'cann_version': '9.3.0', 'accelerator': 'aiv_only', 'mpi_root': '/usr/local/mpich-4.1.3',
+                    'firmware': state['firmware'], 'topology_groups': state['groups'],
                     'hccl_binary_sha256': hashlib.sha256(binary.read_bytes()).hexdigest(),
                     'command': shlex.join(argv), 'qualification_verified': False}
             with qualification.open('x') as f:
@@ -160,7 +168,7 @@ def main():
             qualification.write_text(json.dumps(qual, indent=2))
             state['hccl_qualification'] = qual
             if not verified:
-                state.update(status='STOPPED_BASELINE_UNHEALTHY', first_error=text.splitlines()[-8:])
+                state.update(status='STOPPED_BASELINE_UNHEALTHY', first_error=[line[:260] for line in text.splitlines()[-8:]])
                 save()
                 print(json.dumps(state))
                 return
@@ -193,7 +201,9 @@ def main():
         state['host_receive_assertions_passed'] = valid
         state['status'] = 'PASS' if valid else 'EXPERIMENT_FAILED'
         if not valid:
-            state['first_error'] = (stderr.splitlines() or stdout.splitlines())[:6]
+            error_lines = [line for line in (stderr + '\n' + stdout).splitlines()
+                           if re.search(r'error|fail|mismatch|exception|timeout', line, re.I)]
+            state['first_error'] = [line[:260] for line in (error_lines or stderr.splitlines() or stdout.splitlines())[:6]]
         assert hashlib.sha256(smooth.read_bytes()).hexdigest() == SMOOTH_SHA
         try:
             occupancy('post-experiment')
