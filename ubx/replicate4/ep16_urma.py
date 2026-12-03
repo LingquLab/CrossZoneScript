@@ -59,15 +59,43 @@ def values_with_key(node, key):
         for child in node:
             yield from values_with_key(child, key)
 
+def drop_non_udma_addresses(node):
+    if isinstance(node, dict):
+        for child in node.values():
+            drop_non_udma_addresses(child)
+    elif isinstance(node, list):
+        node[:] = [child for child in node if not (
+            isinstance(child, dict) and isinstance(child.get("addr"), str)
+            and re.fullmatch(r"[0-9A-Fa-f]{12}", child["addr"]))]
+        for child in node:
+            drop_non_udma_addresses(child)
+
 def rootinfo_for_direct_links(path):
     info = json.loads(path.read_text())
-    for rank in values_with_key(info, "device_id"):
+    drop_non_udma_addresses(info)
+    ranks = {int(rank["device_id"]): rank for rank in values_with_key(info, "device_id")}
+    for rank in ranks.values():
         eids = list(values_with_key(rank, "addr"))
+        assert eids and all(re.fullmatch(r"[0-9A-Fa-f]{32}", entry["addr"]) for entry in eids)
         single_ports = [entry["ports"][0] for entry in eids if len(entry["ports"]) == 1]
         assert len(single_ports) == len(set(single_ports)), "ambiguous single-port EIDs"
         for entry in eids:
             if len(entry["ports"]) > 1:
                 entry["ports"] = [port for port in entry["ports"] if port not in single_ports]
+    topo_path = Path(next(values_with_key(info, "topo_file_path"))["topo_file_path"])
+    routes = {}
+    for edge in values_with_key(json.loads(topo_path.read_text()), "local_a"):
+        if not all(edge.get(field) for field in ("local_a_ports", "local_b_ports")):
+            continue
+        a, b = int(edge["local_a"]), int(edge["local_b"])
+        routes.setdefault((a, b), edge["local_a_ports"][0])
+        routes.setdefault((b, a), edge["local_b_ports"][0])
+    local = {device: int(ranks[device]["local_id"]) for device in devices}
+    for src in devices:
+        ports = [port for eid in values_with_key(ranks[src], "addr") for port in eid["ports"]]
+        for dst in devices:
+            if dst != src and ports.count(routes.get((local[src], local[dst]))) != 1:
+                raise RuntimeError(f"RootInfo has no unique direct UDMA route for {src}->{dst}")
     destination = root / f"{out.name}-rootinfo.json"
     destination.write_text(json.dumps(info))
     return destination
