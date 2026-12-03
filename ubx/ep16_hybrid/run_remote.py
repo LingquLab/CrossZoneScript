@@ -62,6 +62,7 @@ def clear_occupants(pids, follow_original_pids=False):
 root = Path(sys.argv[1])
 revision, batch, attempt = sys.argv[2:5]
 percent = sys.argv[5] if len(sys.argv) > 5 else '50'
+settle_seconds = int(sys.argv[6]) if len(sys.argv) > 6 else 0
 build = root / 'dispatch-build'
 case = root / f'bs{batch}-full-rdma{percent}-{attempt}'
 assert (root / 'build-revision').read_text().strip() == revision
@@ -107,6 +108,18 @@ calibrate_local = run_dispatch_ep16.calibrate_local
 def calibrate_then_check_devices(args, nics):
     calibrate_local(args, nics)
     release_test_devices()
+    if not settle_seconds:
+        return
+    deadline = time.monotonic() + 45
+    idle_since = time.monotonic()
+    while time.monotonic() < deadline:
+        time.sleep(1)
+        if occupants():
+            release_test_devices()
+            idle_since = time.monotonic()
+        elif time.monotonic() - idle_since >= settle_seconds:
+            return
+    raise RuntimeError('NPU devices did not stay idle after clock calibration')
 
 
 run_dispatch_ep16.calibrate_local = calibrate_then_check_devices
