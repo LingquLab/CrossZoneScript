@@ -14,7 +14,7 @@ from pathlib import Path
 candidate="8b395cbbbc3ac57cb6d6cd8ab869338238e3efaa"
 root=Path("/home/c00996840/ai/ArcVexa")
 variant=sys.argv[1] if len(sys.argv)>1 else "smoke"
-assert variant in ("smoke","urma-device-probe")
+assert variant in ("smoke","urma-device-probe","urma-ummu-probe")
 data=root/"run/docker"/candidate[:12]
 receipt=json.loads((root/".arcvexa/docker-validation"/candidate/(variant+".json")).read_text())
 assert receipt["status"]=="failed"
@@ -32,18 +32,22 @@ for path in (list((data/"arcvexa").rglob("operator-rank-*.json"))[:4] if variant
         error_excerpt=[clean(line) for line in (lines[:1]+lines[-7:])]))
 node_errors=[]
 logs=list((data/"mc2-smoke").glob("*/*/node-0.log"))[:2] if variant=="smoke" else [Path(receipt["logs"])]
+loader_paths=[]
 for path in logs:
     assert path.resolve().is_relative_to(root.resolve())
     with path.open("rb") as stream:
-        stream.seek(max(0,path.stat().st_size-131072))
+        stream.seek(max(0,path.stat().st_size-(1048576 if variant=="urma-ummu-probe" else 131072)))
         lines=stream.read().decode(errors="replace").splitlines()
     if variant!="smoke": pids.update(re.findall(r"PID:(\d+)","\n".join(lines)))
     selected=[line for line in lines if re.search(r"(?i)(Inner Error|\bEE\d+|permission|cgroup|errno|drv\w*.*fail|open.*fail|retCode|ret=|RuntimeError|ImportError|Error response)",line) and not line.startswith("ARCVEXA_RESULT")]
     node_errors.extend(clean(line) for line in selected[:8])
-name="arc-vexa-docker-"+candidate[:12]+("-urma-device-probe" if variant!="smoke" else "")
+    if variant=="urma-ummu-probe":
+        selected=[line for line in lines if re.search(r"liburma[-_](?:udma|ubagg)|/urma/urma",line) and re.search(r"trying file|file=|dynamically loaded|error:",line)]
+        loader_paths.extend(clean(line) for line in selected[:8])
+name="arc-vexa-docker-"+candidate[:12]+("-"+variant if variant!="smoke" else "")
 p=subprocess.run(["docker","container","inspect",name],stdout=subprocess.PIPE,stderr=subprocess.PIPE,timeout=30)
 assert p.returncode in (0,1)
-receipt_fields=("status","failed_stage","error_type","exit_code","devices_passed","added_urma_devices","owned_container_stopped","pre_test_occupancy","post_test_occupancy")
+receipt_fields=("status","failed_stage","error_type","exit_code","devices_passed","added_urma_devices","owned_container_stopped","pre_test_occupancy","post_test_occupancy","provider_load_passed","added_library")
 saved={key:receipt[key] for key in receipt_fields if key in receipt}
 if p.returncode:
     print(json.dumps(dict(read_only=True,container_started=False,npu_tests_run=False,saved_receipt=saved,
@@ -54,7 +58,7 @@ assert container["State"]["Status"]=="exited"
 assert container["Image"]==receipt["image_id"]
 config=container["HostConfig"]
 urma_metadata=None
-if variant=="urma-device-probe":
+if variant in ("urma-device-probe","urma-ummu-probe"):
     providers=[]
     for path in (Path("/usr/lib64/urma/liburma-udma.so"),Path("/usr/lib64/urma/liburma_ubagg.so")):
         if not path.is_file(): continue
@@ -102,7 +106,7 @@ if archive.returncode==0:
 print(json.dumps(dict(read_only=True,container_started=False,npu_tests_run=False,rank_results=ranks,saved_receipt=saved,
     specific_node_errors=node_errors[:8],host_device_metadata=devices,container_devices=config.get("Devices",[]),
     privileged=config["Privileged"],security_options=config.get("SecurityOpt"),cap_add=config.get("CapAdd"),
-    plog=plog,urma_metadata=urma_metadata)))
+    plog=plog,urma_metadata=urma_metadata,provider_loader_paths=loader_paths[:8])))
 '''
 
 
@@ -112,7 +116,7 @@ def main(variant="smoke"):
     args = parser.parse_args()
     if args.args_file:
         assert json.loads(args.args_file.read_text(encoding="utf-8")) == {}
-    assert variant in ("smoke", "urma-device-probe")
+    assert variant in ("smoke", "urma-device-probe", "urma-ummu-probe")
     base = Path.cwd()
     context = json.loads((base / "arcvexa-green-deploy-context.json").read_text(encoding="utf-8"))
     assert context["hosts"] == HOSTS and context["target"] == TARGET
