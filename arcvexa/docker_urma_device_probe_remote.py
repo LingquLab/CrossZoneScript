@@ -12,12 +12,14 @@ ROOT = Path("/home/c00996840/ai/ArcVexa")
 
 
 def main():
+    variant = sys.argv[1] if len(sys.argv) > 1 else "urma-device-probe"
+    assert variant in ("urma-device-probe", "urma-ummu-probe")
     state = ROOT / ".arcvexa/docker-validation" / CANDIDATE
-    name = "arc-vexa-docker-" + CANDIDATE[:12] + "-urma-device-probe"
+    name = "arc-vexa-docker-" + CANDIDATE[:12] + "-" + variant
     original_name = "arc-vexa-docker-" + CANDIDATE[:12]
-    receipt = state / "urma-device-probe.json"
+    receipt = state / (variant + ".json")
     stage = "validate_scope"
-    result = dict(status="failed", candidate=CANDIDATE, phase="urma_device_probe", operator_tests_run=False,
+    result = dict(status="failed", candidate=CANDIDATE, phase=variant.replace("-", "_"), operator_tests_run=False,
                   npu_tests_run=False, image_rebuilt=False, source_modified=False, container=name)
     log = None
     claimed = False
@@ -55,12 +57,16 @@ def main():
         assert os.geteuid() == 0 and state.is_dir() and not state.is_symlink()
         assert not receipt.exists(), "probe_already_attempted_requires_inspection"
         stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
-        log_path = ROOT / "run/scripts" / ("green-docker-urma-device-probe_" + stamp + ".log")
+        log_path = ROOT / "run/scripts" / ("green-docker-" + variant + "_" + stamp + ".log")
         log = log_path.open("ab")
         result["logs"] = str(log_path)
         previous = json.loads((state / "smoke.json").read_text())
         assert previous["status"] == "failed" and previous["failed_stage"] == "mc2_ep2_smoke"
         assert previous["api_import_passed"] and previous["owned_container_stopped"]
+        if variant == "urma-ummu-probe":
+            prior = json.loads((state / "urma-device-probe.json").read_text())
+            assert prior["status"] == "failed" and prior["failed_stage"] == "set_device_0"
+            assert prior["owned_container_stopped"] and prior["devices_passed"] == []
         _, text = run(["docker", "container", "inspect", original_name], capture=True)
         original = json.loads(text)[0]
         assert original["State"]["Status"] == "exited" and original["Image"] == previous["image_id"]
@@ -74,7 +80,7 @@ def main():
             json.dump(dict(result, status="started"), output)
         claimed = True
         stage = "create_container_with_only_urma_device_addition"
-        data = ROOT / "run/docker" / (CANDIDATE[:12] + "-urma-device-probe")
+        data = ROOT / "run/docker" / (CANDIDATE[:12] + "-" + variant)
         assert not data.is_symlink()
         data.mkdir(exist_ok=True)
         command = ["docker", "run", "--detach", "--name", name, "--workdir", "/opt/arcvexa", "--network", "host", "--ipc", "host"]
@@ -87,6 +93,11 @@ def main():
             assert destination == "/opt/arcvexa/run" or not mounted["RW"]
             suffix = "" if mounted["RW"] else ",readonly"
             command += ["--mount", "type=bind,src=" + source + ",dst=" + destination + suffix]
+        if variant == "urma-ummu-probe":
+            library = Path("/usr/lib64/libummu.so.1")
+            assert library.is_file()
+            command += ["--mount", "type=bind,src=" + str(library.resolve()) + ",dst=/opt/arcvexa-host-libs/urma/libummu.so.1,readonly"]
+            result["added_library"] = str(library.resolve())
         devices = original["HostConfig"]["Devices"]
         assert {item["PathOnHost"] for item in devices} == {"/dev/davinci0", "/dev/davinci1", "/dev/davinci_manager", "/dev/hisi_hdc"}
         for device in devices:
@@ -103,13 +114,20 @@ def main():
         _, text = run(["docker", "container", "inspect", name], capture=True)
         created = json.loads(text)[0]
         assert created["Image"] == previous["image_id"] and not created["HostConfig"]["Privileged"]
+        if variant == "urma-ummu-probe":
+            stage = "load_urma_provider"
+            loader = "import ctypes; ctypes.CDLL('/usr/lib64/urma/liburma-udma.so'); print('URMA provider loaded')"
+            run(["docker", "exec", name, "bash", "/opt/arcvexa/tools/docker/entrypoint.sh", "timeout", "60",
+                 "python", "-c", loader], timeout=90)
+            result["provider_load_passed"] = True
         result["npu_tests_run"] = True
         result["devices_passed"] = []
         for device in (0, 1):
             stage = "set_device_" + str(device)
             probe = "import sys,torch,torch_npu; torch.npu.set_device(int(sys.argv[1])); print('SetDevice passed',sys.argv[1])"
+            trace = ["env", "LD_DEBUG=libs,files"] if variant == "urma-ummu-probe" else []
             run(["docker", "exec", name, "bash", "/opt/arcvexa/tools/docker/entrypoint.sh", "timeout",
-                 "--signal=TERM", "--kill-after=20s", "180", "python", "-c", probe, str(device)], timeout=210)
+                 "--signal=TERM", "--kill-after=20s", "180"] + trace + ["python", "-c", probe, str(device)], timeout=210)
             result["devices_passed"].append(device)
         result["status"] = "passed"
     except Exception as error:
@@ -136,7 +154,7 @@ def main():
             os.replace(temporary, receipt)
         if log:
             log.close()
-            (ROOT / "run/scripts/green-docker-urma-device-probe_final.log").write_bytes(log_path.read_bytes())
+            (ROOT / "run/scripts" / ("green-docker-" + variant + "_final.log")).write_bytes(log_path.read_bytes())
         print(json.dumps(result, ensure_ascii=True))
     return 0 if result["status"] == "passed" else 1
 
