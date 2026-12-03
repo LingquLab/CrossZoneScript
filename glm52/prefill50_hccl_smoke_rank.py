@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import time
 
 
 def inspect_root_output(text):
@@ -23,14 +24,20 @@ binary = ROOT / 'hccltest-build-1/src/bin/all_gather_test'
 assert hashlib.sha256(binary.read_bytes()).hexdigest() == 'e76c5ed9dfe459be781b7b257e1ac4457e44a4b20f8b9b31fcdffa7a501932ee'
 rank = int(os.environ['OMPI_COMM_WORLD_RANK'])
 local_rank = int(os.environ['OMPI_COMM_WORLD_LOCAL_RANK'])
-record = {'rank': rank, 'local_rank': local_rank, 'size': int(os.environ['OMPI_COMM_WORLD_SIZE']), 'test_exit': None, 'correctness_requested': True, 'accelerator': 'aicpu', 'datatype': 'int32', 'input_bytes_per_rank': 4096, 'output_bytes_per_rank': 65536, 'warmup': 1, 'iterations': 3, 'hccl_connect_timeout': os.environ.get('HCCL_CONNECT_TIMEOUT'), 'hccl_exec_timeout': os.environ.get('HCCL_EXEC_TIMEOUT')}
+record = {'rank': rank, 'local_rank': local_rank, 'size': int(os.environ['OMPI_COMM_WORLD_SIZE']), 'test_exit': None, 'correctness_requested': True, 'accelerator': 'aicpu_ts', 'timing_scope': 'hccltest host elapsed (-t 0)', 'datatype': 'int32', 'input_bytes_per_rank': 4096, 'output_bytes_per_rank': 65536, 'warmup': 1, 'iterations': 3, 'hccl_connect_timeout': os.environ.get('HCCL_CONNECT_TIMEOUT'), 'hccl_exec_timeout': os.environ.get('HCCL_EXEC_TIMEOUT')}
 assert record['hccl_connect_timeout'] == '180' and record['hccl_exec_timeout'] == '180'
-command = [str(binary), '-b', '65536', '-e', '65536', '-d', 'int32', '-p', '8', '-w', '1', '-n', '3', '-c', '1', '-t', '1', '-a', 'aicpu']
+command = [str(binary), '-b', '65536', '-e', '65536', '-d', 'int32', '-p', '8', '-w', '1', '-n', '3', '-c', '1', '-t', '0', '-a', 'aicpu_ts']
 stdout_path = WORK / ('hccl-rank-' + str(rank) + '.stdout')
 stderr_path = WORK / ('hccl-rank-' + str(rank) + '.stderr')
 try:
     with stdout_path.open('wb') as out, stderr_path.open('wb') as err:
-        child = subprocess.Popen(command, stdout=out, stderr=err, stdin=subprocess.DEVNULL)
+        log_directory = WORK / ('native-logs-rank-' + str(rank))
+        log_directory.mkdir(mode=0o700)
+        child_env = os.environ.copy()
+        child_env['ASCEND_PROCESS_LOG_PATH'] = str(log_directory)
+        child = subprocess.Popen(command, stdout=out, stderr=err, stdin=subprocess.DEVNULL, env=child_env)
+        record.update(native_pid=child.pid, started_unix=time.time(), command=command)
+        (WORK / ('rank-' + str(rank) + '.json')).write_text(json.dumps(record))
         try:
             record['test_exit'] = child.wait(timeout=230)
         except subprocess.TimeoutExpired:
@@ -39,7 +46,7 @@ try:
             record['test_exit'] = 124
     record['native_test_exit'] = record['test_exit']
     text = stdout_path.read_text(errors='replace')
-    record['reported_failure'] = any(word in text.lower() for word in ('failed', 'mismatch', 'invalid data'))
+    record['reported_failure'] = any(word in text.lower() for word in ('failed', 'mismatch', 'invalid data', 'hccl interface return err', 'this is an error'))
     if record['test_exit'] == 0 and record['reported_failure']:
         record['test_exit'] = 86
     if rank == 0:
