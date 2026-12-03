@@ -4,11 +4,9 @@ import json
 import pathlib
 import re
 import subprocess
-import sys
 from common import emit, scp
 
-args = json.loads(sys.argv[1]) if len(sys.argv) > 1 else {}
-revision = args['revision']
+revision = '38c4d3f90b540c0b579b2acd64168a841c811fcc'
 assert re.fullmatch('[0-9a-f]{40}', revision)
 root = pathlib.Path(r'D:\7_server_check\crose-zone\TileXR-UBX-d54f5ef206e8')
 work = pathlib.Path.cwd() / 'ep16-compile'
