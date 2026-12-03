@@ -11,9 +11,10 @@ import ep16_performance
 
 GROUPS = {"within_4p": (0, 1, 2, 3), "same_zone_across_4p": (0, 4, 8, 12)}
 TOKENS = (1, 4, 8, 16, 32)
+TOKENS12 = TOKENS + (64, 128, 256, 512)
 
 RUN = r'''
-root, mode, device_list, run_name, revision = sys.argv[1:]
+root, mode, device_list, run_name, revision, forwarder_limit = sys.argv[1:]
 root = Path(root)
 directory = root / run_name
 assert (root / "build-revision").read_text().strip() == revision
@@ -28,8 +29,9 @@ if not (directory / "summary.json").is_file():
         if time.monotonic() >= deadline:
             raise RuntimeError(f"NPU occupied after preflight: {busy}")
         time.sleep(5)
-    offsets = [slot * 40 + step for slot in range(10) for step in (0, 20)]
-    for port in range(17000, 48680, 400):
+    case_count = 18 if forwarder_limit == "12" else 10
+    offsets = [slot * 40 + step for slot in range(case_count) for step in (0, 20)]
+    for port in range(17000, 48680, 800):
         try:
             for offset in offsets:
                 with socket.socket() as probe:
@@ -41,18 +43,18 @@ if not (directory / "summary.json").is_file():
         raise RuntimeError("No free first-hop port set")
     runner = root / "source/dispatch/dispatch-release/tests/hardware/run_ep16_first_hop.py"
     with (root / f"{run_name}-controller.log").open("w") as log:
-        result = subprocess.run(
-            [sys.executable, str(runner), "--build", str(root / "dispatch-build"),
-             "--output", str(directory), "--port", str(port), "--path", mode, "--exchange"],
-            stdout=log, stderr=subprocess.STDOUT, timeout=600,
-        )
+        command = [sys.executable, str(runner), "--build", str(root / "dispatch-build"),
+                   "--output", str(directory), "--port", str(port), "--path", mode, "--exchange"]
+        if forwarder_limit == "12":
+            command.extend(["--forwarders", forwarder_limit])
+        result = subprocess.run(command, stdout=log, stderr=subprocess.STDOUT, timeout=680)
     if result.returncode:
         raise RuntimeError(f"{mode} first-hop controller exited {result.returncode}")
 '''
 
 
-def collect(host, remote, output, mode, devices):
-    trace_paths = {f"{mode}/tokens{tokens}/first-hop.last.trace.json" for tokens in TOKENS}
+def collect(host, remote, output, mode, devices, forwarder_limit, counts):
+    trace_paths = {f"{mode}/tokens{tokens}/first-hop.last.trace.json" for tokens in counts}
     expected = trace_paths | {"summary.json"}
     command = shlex.join(["tar", "-cz", "-C", str(remote), *sorted(expected)])
     data = benchmark.ssh(host, command, timeout=60, stage="collect four-card traces")
@@ -62,26 +64,31 @@ def collect(host, remote, output, mode, devices):
         assert all(member.isfile() for member in members)
         files = {member.name: bundle.extractfile(member).read() for member in members}
     summary = json.loads(files["summary.json"])
-    assert set(summary) == {mode} and set(summary[mode]) == set(map(str, TOKENS))
+    assert set(summary) == {mode} and set(summary[mode]) == set(map(str, counts))
     cases = {}
-    for tokens in TOKENS:
+    for tokens in counts:
         case = summary[mode][str(tokens)]
         assert case["passed"] and case["path"] == mode and tuple(case["devices"]) == devices
-        assert (case["forwarders_per_rank"], case["tokens_per_peer"]) == (1, tokens)
+        forwarders = min(forwarder_limit, tokens)
+        assert (case["forwarders_per_rank"], case["tokens_per_peer"]) == (forwarders, tokens)
         assert case["bytes_per_rank"] == 3 * 4096 * tokens
         assert case["total_bytes_per_round"] == 12 * 4096 * tokens
         assert (case["warmup"], case["measured"], case["tick_hz"]) == (10, 50, 1_000_000_000)
         assert set(case["per_rank"]) == set(map(str, devices))
         trace = json.loads(files[f"{mode}/tokens{tokens}/first-hop.last.trace.json"])
         spans = [event for event in trace["traceEvents"] if event["ph"] == "X"]
-        assert tuple(event["pid"] for event in spans) == devices
-        for device, span in zip(devices, spans):
+        assert [(event["pid"], event["tid"]) for event in spans] == [
+            (device, core) for device in devices for core in range(forwarders)]
+        for span in spans:
+            device, core = span["pid"], span["tid"]
+            core_tokens = (core + 1) * tokens // forwarders - core * tokens // forwarders
             args = span["args"]
-            assert (args["round"], args["source_device"], args["tokens_per_peer"]) == (59, device, tokens)
+            assert (args["round"], args["source_device"], args["tokens_per_peer"]) == (59, device, core_tokens)
             assert args["path"] == mode and set(args["target_devices"]) == set(devices) - {device}
             assert 0 < args["issue_begin"] < args["drain_end"] and span["dur"] > 0
         slowest = case["slowest_rank"]
         cases[tokens] = dict(
+            forwarders=forwarders,
             slowest=[round(slowest[field], 3) for field in ("mean_us", "p95_us")],
             GBps=round(case["aggregate_effective_GBps"], 3),
             ranks=[[round(case["per_rank"][str(device)][field], 3) for field in ("mean_us", "p95_us")]
@@ -106,6 +113,9 @@ def run(args):
     helpers = Path(__file__).with_name("run_remote.py").read_text(encoding="utf-8")
     payload = (helpers.split("def occupants(", 1)[0] + RUN).encode()
     library = shlex.quote(f"{ep16_performance.RUNTIME}/lib:{ep16_performance.RUNTIME}/lib64:{root}/dispatch-build")
+    forwarder_limit = int(args.get("forwarders", 1))
+    assert forwarder_limit in (1, 12)
+    counts = TOKENS12 if forwarder_limit == 12 else TOKENS
     paths = args.get("paths", list(GROUPS))
     assert paths and len(paths) == len(set(paths)) and set(paths) <= GROUPS.keys()
     attempt = int(args.get("attempt", 1))
@@ -113,18 +123,18 @@ def run(args):
     cases = {}
     for mode in paths:
         devices = GROUPS[mode]
-        run_name = f"exchange-{mode}-{attempt}"
+        run_name = f"exchange{forwarder_limit}-{mode}-{attempt}"
         device_list = ",".join(map(str, devices))
-        python = shlex.join(["python3", "-", str(root), mode, device_list, run_name, revision])
+        python = shlex.join(["python3", "-", str(root), mode, device_list, run_name, revision, str(forwarder_limit)])
         shell = (f"source {shlex.quote(ep16_performance.TOOLKIT)} >/dev/null && "
                  f'export LD_LIBRARY_PATH={library}:"${{LD_LIBRARY_PATH:-}}" && exec {python}')
         benchmark.ssh(host, shlex.join(["bash", "-lc", shell]), payload=payload,
-                      timeout=760, stage=f"EP16 {mode}")
-        cases[mode] = collect(host, root / run_name, output, mode, devices)
+                      timeout=850, stage=f"EP16 {mode}")
+        cases[mode] = collect(host, root / run_name, output, mode, devices, forwarder_limit, counts)
     return dict(revision=revision, host=host, devices={mode: GROUPS[mode] for mode in paths},
-                forwarders_per_rank=1, last_round=59, warmup=10, measured=50,
+                max_forwarders_per_rank=forwarder_limit, last_round=59, warmup=10, measured=50,
                 latency_columns=["mean_us", "p95_us"], cases=cases,
-                trace_files=len(TOKENS) * len(paths), directory=str(output))
+                trace_files=len(counts) * len(paths), directory=str(output))
 
 
 if __name__ == "__main__":
