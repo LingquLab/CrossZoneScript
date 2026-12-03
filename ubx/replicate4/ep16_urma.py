@@ -49,7 +49,30 @@ def pick_rootinfo():
         raise RuntimeError(f"RootInfo generation failed with exit status {result.returncode}")
     return generated
 
-rootinfo = pick_rootinfo()
+def values_with_key(node, key):
+    if isinstance(node, dict):
+        if key in node:
+            yield node
+        for child in node.values():
+            yield from values_with_key(child, key)
+    elif isinstance(node, list):
+        for child in node:
+            yield from values_with_key(child, key)
+
+def rootinfo_for_direct_links(path):
+    info = json.loads(path.read_text())
+    for rank in values_with_key(info, "device_id"):
+        eids = list(values_with_key(rank, "addr"))
+        single_ports = [entry["ports"][0] for entry in eids if len(entry["ports"]) == 1]
+        assert len(single_ports) == len(set(single_ports)), "ambiguous single-port EIDs"
+        for entry in eids:
+            if len(entry["ports"]) > 1:
+                entry["ports"] = [port for port in entry["ports"] if port not in single_ports]
+    destination = root / f"{out.name}-rootinfo.json"
+    destination.write_text(json.dumps(info))
+    return destination
+
+rootinfo = rootinfo_for_direct_links(pick_rootinfo())
 os.environ["TILEXR_UDMA_ROOTINFO_PATH"] = str(rootinfo)
 
 def occupying():
