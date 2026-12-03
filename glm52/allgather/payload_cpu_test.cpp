@@ -63,8 +63,9 @@ int main()
                     }
                     // The self slot must fail before its real input copy.
                     assert(!payload(false, destination, epoch));
-                    for (threadIdx.x = 0U; threadIdx.x < 32U; ++threadIdx.x)
-                        TileXRAllGatherSelfCopy(buffers[destination].data(), tx, rx, span, destination);
+                    for (uint32_t copyBlock = 0U; copyBlock < blocks; ++copyBlock)
+                        for (threadIdx.x = 0U; threadIdx.x < 32U; ++threadIdx.x)
+                            TileXRAllGatherSelfCopy(buffers[destination].data(), tx, rx, span, destination, copyBlock, blocks);
                     assert(payload(false, destination, epoch));
                     auto& data = buffers[destination];
                     for (uint64_t i = 0U; i < span; ++i)
@@ -79,6 +80,24 @@ int main()
                 }
             }
         }
+    }
+    // Change the input tag between blocks. Any cross-block overlap would then
+    // overwrite a prior tag and increment that byte's write count twice.
+    for (const uint64_t span : {13ULL, 256ULL, 65536ULL}) {
+        const uint64_t tx = 64U, rx = tx + span + 64U;
+        std::vector<uint8_t> data(rx + span + 64U, 0xffU);
+        std::vector<uint32_t> writes(span, 0U);
+        for (uint32_t block = 0U; block < blocks; ++block) {
+            std::fill(data.begin() + tx, data.begin() + tx + span, static_cast<uint8_t>(block + 1U));
+            const std::vector<uint8_t> before(data.begin() + rx, data.begin() + rx + span);
+            for (threadIdx.x = 0U; threadIdx.x < 32U; ++threadIdx.x)
+                TileXRAllGatherSelfCopy(data.data(), tx, rx, span, 0U, block, blocks);
+            for (uint64_t i = 0U; i < span; ++i) {
+                if (data[rx + i] != before[i]) ++writes[i];
+                assert(writes[i] <= 1U);
+            }
+        }
+        for (const uint32_t count : writes) assert(count == 1U);
     }
     std::cout << "PASS: partition, one-input fanout, self copy, tails, guards, corruption, epochs\n";
 }

@@ -124,12 +124,10 @@ def patch(root,resources):
         'const uint64_t peerRemoteOffset = remoteOffset + static_cast<uint64_t>(args->rank) * destinationBytesPerPeer + static_cast<uint64_t>(closWqeStart) * bytes;')
     anchor='    if (block >= fullmeshCount && destinationsPerJetty > 1U) {'
     copy='''    // Existing local/rank pre-transfer barriers have published all input writes.
-    if (block == 0U) {
-        AscendC::Simt::VF_CALL<TileXRAllGatherSelfCopy>(
-            AscendC::Simt::Dim3{32U, 1U, 1U}, base, localOffset, remoteOffset,
-            bytes * wqeNum, static_cast<uint32_t>(args->rank));
-        AscendC::PipeBarrier<PIPE_ALL>();
-    }
+    AscendC::Simt::VF_CALL<TileXRAllGatherSelfCopy>(
+        AscendC::Simt::Dim3{32U, 1U, 1U}, base, localOffset, remoteOffset,
+        bytes * wqeNum, static_cast<uint32_t>(args->rank), block, blockCount);
+    AscendC::PipeBarrier<PIPE_ALL>();
 '''
     kernel=replace_once(kernel,anchor,copy+anchor)
     # Wrap every measured round, including real self copy and pre-transfer barriers.
