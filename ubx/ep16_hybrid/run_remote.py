@@ -63,6 +63,7 @@ root = Path(sys.argv[1])
 revision, batch, attempt = sys.argv[2:5]
 percent = sys.argv[5] if len(sys.argv) > 5 else '50'
 settle_seconds = int(sys.argv[6]) if len(sys.argv) > 6 else 0
+wait_idle_seconds = int(sys.argv[7]) if len(sys.argv) > 7 else 0
 build = root / 'dispatch-build'
 case = root / f'bs{batch}-full-rdma{percent}-{attempt}'
 assert (root / 'build-revision').read_text().strip() == revision
@@ -97,6 +98,24 @@ def release_test_devices():
     assert not occupants(), 'NPU occupation persists after cleanup'
 
 
+def wait_for_idle_devices(phase):
+    start = time.monotonic()
+    deadline = start + wait_idle_seconds
+    idle_since = None
+    while time.monotonic() < deadline:
+        if occupants():
+            idle_since = None
+        else:
+            now = time.monotonic()
+            if idle_since is None:
+                idle_since = now
+            if now - idle_since >= settle_seconds:
+                print(f'{phase}: devices idle after {now-start:.1f} s')
+                return
+        time.sleep(2)
+    raise RuntimeError(f'NPU devices remained occupied during {phase}')
+
+
 clock_install = '/root/ubx-replicate4-rdma-two-groups-bs32-bc995a1-ab-188-79/clock-install'
 driver = release/'tests/hardware/run_dispatch_ep16.py'
 sys.path.insert(0, str(driver.parent))
@@ -107,6 +126,9 @@ calibrate_local = run_dispatch_ep16.calibrate_local
 
 def calibrate_then_check_devices(args, nics):
     calibrate_local(args, nics)
+    if wait_idle_seconds:
+        wait_for_idle_devices('post-calibration')
+        return
     release_test_devices()
     if not settle_seconds:
         return
@@ -130,7 +152,10 @@ sys.argv = [str(driver),
            '--nics', *(f'hrn5_{device // 2}' for device in range(16))]
 with (root / (case.name + '-controller.log')).open('w') as log, redirect_stdout(log), redirect_stderr(log):
     try:
-        release_test_devices()
+        if wait_idle_seconds:
+            wait_for_idle_devices('pre-calibration')
+        else:
+            release_test_devices()
         run_dispatch_ep16.main()
     except Exception:
         traceback.print_exc()
