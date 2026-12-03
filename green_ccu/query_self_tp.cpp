@@ -10,6 +10,8 @@
 #include <vector>
 
 using namespace TileXR;
+// 与固定候选 direct_runtime.cpp 的异步查询约定一致；该常量未从头文件导出。
+constexpr int kAsyncPending = 128301;
 volatile std::sig_atomic_t interrupted = 0;
 void Stop(int value) { interrupted = value; }
 void Check(int ret) { if (ret || interrupted) throw std::runtime_error("query setup failed"); }
@@ -56,7 +58,7 @@ QueryResult Query(TileXRCcuHccpLoader& loader, void* context,
     const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(5);
     do {
         result.pollRet = loader.RaGetAsyncReqResult(request, &result.requestResult);
-        if (result.pollRet != TILEXR_CCU_HCCP_ASYNC_EAGAIN) {
+        if (result.pollRet != kAsyncPending) {
             result.completed = result.pollRet == 0;
             break;
         }
