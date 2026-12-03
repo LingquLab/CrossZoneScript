@@ -11,19 +11,27 @@ import sys
 from deploy_green import main as deploy_platform
 
 
-def main():
+def main(resume_pids=None):
     base=Path.cwd()
     scripts=Path(__file__).resolve().parent
-    output=io.StringIO()
-    with contextlib.redirect_stdout(output):
-        deploy_platform()
-    deployment=json.loads(output.getvalue())
+    if resume_pids is None:
+        output=io.StringIO()
+        with contextlib.redirect_stdout(output):
+            deploy_platform()
+        deployment=json.loads(output.getvalue())
+    else:
+        deployment=dict(status='reused',deployment_repeated=False)
     context=json.loads((base/'arcvexa-green-deploy-context.json').read_text())
     assert context['commit']=='fb81ed926c929cc4ab269bee4c4e3692adc800fc'
+    if resume_pids is not None:
+        assert set(resume_pids)==set(context['hosts'])
     code=(scripts/'bootstrap_mc2_remote.py').read_text(encoding='utf-8')
     def bootstrap(host):
+        remote_command='/usr/bin/python3.11 -'
+        if resume_pids is not None:
+            remote_command+=' --resume-install-pid '+str(int(resume_pids[host]))
         command=[context['ssh'],'-i',context['private_key_path'],'-o','IdentitiesOnly=yes','-o','BatchMode=yes',
-                 '-o','ConnectTimeout=15','-o','StrictHostKeyChecking=accept-new','root@'+host,'python3 -']
+                 '-o','ConnectTimeout=15','-o','StrictHostKeyChecking=accept-new','root@'+host,remote_command]
         with (base/('arcvexa-mc2-bootstrap-'+host+'.log')).open('wb') as log:
             p=subprocess.run(command,input=code.encode(),stdout=subprocess.PIPE,stderr=log,timeout=2400)
         if p.stdout:
