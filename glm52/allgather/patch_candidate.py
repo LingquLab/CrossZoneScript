@@ -78,7 +78,7 @@ VALIDATE_BODY=r'''
 
 def patch(root,resources):
     root=Path(root);resources=Path(resources)
-    assert 'allgather-source-1' in root.parts,'Never edit original or system sources'
+    assert any(re.fullmatch(r'allgather-source-[0-9]+', part) for part in root.parts),'Never edit original or system sources'
     contents={name:(root/name).read_text() for name in EXPECTED}
     for name,digest in EXPECTED.items():
         assert hashlib.sha256((root/name).read_bytes()).hexdigest()==digest,'Candidate is not pristine: '+name
@@ -116,6 +116,8 @@ def patch(root,resources):
     contents['opbase_test/alltoall_simt.h']=simt
     kernel=contents['opbase_test/write_bw_kernel.cpp']
     kernel=replace_once(kernel,'#include "alltoall_rounds.h"','#include "alltoall_rounds.h"\n#include "allgather_payload.h"')
+    kernel=replace_once(kernel,'__aicore__ inline void TileXRAllToAllOneRound(',
+        '#include "allgather_self_copy.h"\n\n__aicore__ inline void TileXRAllToAllOneRound(')
     kernel=substitute_once(kernel,r'const uint64_t peerLocalOffset\s*=\s*localOffset\s*\+[^;]+;',
         'const uint64_t peerLocalOffset = localOffset + static_cast<uint64_t>(closWqeStart) * bytes;')
     kernel=substitute_once(kernel,r'const uint64_t peerRemoteOffset\s*=\s*remoteOffset\s*\+[^;]+;',
@@ -154,12 +156,13 @@ __aicore__ inline void TileXRAllGatherOneRound(PARAMETERS)
     kernel=kernel.replace('TileXRAllToAllRoundPayload<','TileXRAllGatherRoundPayload<').replace('tilexr_udma_write_bw_alltoall','tilexr_udma_write_bw_allgather')
     contents['opbase_test/write_bw_kernel.cpp']=kernel
     for name,text in contents.items():(root/name).write_text(text)
-    for name in ('allgather_payload.h','allgather_host_layout.h'):
+    for name in ('allgather_payload.h','allgather_host_layout.h','allgather_self_copy.h'):
         (root/'opbase_test'/name).write_bytes((resources/name).read_bytes())
     # Confirm that both transfer paths use one TX input and rank-indexed RX slots.
     assert 'sge->va = reinterpret_cast<uint64_t>(base) + localOffset + offset;' in simt
     assert 'static_cast<uint64_t>(args->rank) * destinationBytesPerPeer' in kernel
     assert kernel.count('TileXRAllGatherSelfCopy>')==1
+    assert kernel.index('#include "allgather_self_copy.h"') < kernel.index('TileXRAllGatherSelfCopy>')
     assert 'TileXRAllGatherRoundPayload<true>' in kernel and 'TileXRAllGatherRoundPayload<false>' in kernel
-    result={'status':'PATCHED','fullmesh_host_option':field.group(1),'kernel_symbol':'tilexr_udma_write_bw_allgather','public_operator':'write_bw_allgather','timing_scope':'device counters including pre-transfer barriers, communication and real self copy; excludes per-round data preparation/validation','modified_files':{name:hashlib.sha256((root/name).read_bytes()).hexdigest() for name in contents},'resource_files':{name:hashlib.sha256((root/'opbase_test'/name).read_bytes()).hexdigest() for name in ('allgather_payload.h','allgather_host_layout.h')}}
+    result={'status':'PATCHED','fullmesh_host_option':field.group(1),'kernel_symbol':'tilexr_udma_write_bw_allgather','public_operator':'write_bw_allgather','timing_scope':'device counters including pre-transfer barriers, communication and real self copy; excludes per-round data preparation/validation','modified_files':{name:hashlib.sha256((root/name).read_bytes()).hexdigest() for name in contents},'resource_files':{name:hashlib.sha256((root/'opbase_test'/name).read_bytes()).hexdigest() for name in ('allgather_payload.h','allgather_host_layout.h','allgather_self_copy.h')}}
     return result
