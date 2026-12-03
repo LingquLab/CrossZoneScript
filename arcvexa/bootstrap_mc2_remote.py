@@ -10,7 +10,7 @@ import sys
 import sysconfig
 
 
-COMMIT='6bec352eff3fe66a07612e59d50113eab31c6f2a'
+COMMIT='fb81ed926c929cc4ab269bee4c4e3692adc800fc'
 PROXY='http://141.1.209.5:9999'
 
 
@@ -48,7 +48,7 @@ def main():
                 if p.returncode not in allowed:
                     raise subprocess.CalledProcessError(p.returncode,'mc2-bootstrap-'+stage)
                 return p.returncode,p.stdout.decode('utf-8').strip() if capture else ''
-            args=[control,root/'arcvexa','install','mc2','--pip-proxy',PROXY]
+            args=[control,root/'arcvexa','install','mc2','--pip-proxy',PROXY,'--pip-timeout','120']
             for host in ('pypi.org','files.pythonhosted.org','download.pytorch.org','download-r2.pytorch.org'):
                 args+=['--pip-trusted-host',host]
             run(args,timeout=1200)

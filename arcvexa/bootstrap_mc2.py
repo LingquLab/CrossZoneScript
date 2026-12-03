@@ -19,7 +19,7 @@ def main():
         deploy_platform()
     deployment=json.loads(output.getvalue())
     context=json.loads((base/'arcvexa-green-deploy-context.json').read_text())
-    assert context['commit']=='6bec352eff3fe66a07612e59d50113eab31c6f2a'
+    assert context['commit']=='fb81ed926c929cc4ab269bee4c4e3692adc800fc'
     code=(scripts/'bootstrap_mc2_remote.py').read_text(encoding='utf-8')
     def bootstrap(host):
         command=[context['ssh'],'-i',context['private_key_path'],'-o','IdentitiesOnly=yes','-o','BatchMode=yes',
