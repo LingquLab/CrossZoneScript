@@ -23,7 +23,8 @@ command=commands[0]
 command[command.index('-c')+1]=str(base/'ep16_phase_kernel.cpp')
 command[command.index('-o')+1]=str(base/'phase_rel.o')
 command.insert(1,'-I'+str(source/'kernel'))
-command.append('--cce-auto-infer-kernel-type=false')
+assert '--npu-arch=dav-3510' in command
+command.remove('--npu-arch=dav-3510')
 (base/'compile-command.json').write_text(json.dumps(command))
 step(command,'kernel-compile')
 step([pathlib.Path(command[0]).parent/'ld.lld','-m','aicorelinux','-Ttext=0',base/'phase_rel.o','--static','--allow-multiple-definition','-o',base/'phase.o'],'kernel-link')
