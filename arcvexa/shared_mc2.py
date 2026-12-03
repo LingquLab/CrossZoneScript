@@ -20,7 +20,7 @@ def main():
         command=[context['ssh'],'-i',context['private_key_path'],'-o','IdentitiesOnly=yes','-o','BatchMode=yes',
                  '-o','ConnectTimeout=15','root@'+host,'/usr/bin/python3.11 -B -']
         with (base/('green-shared-mc2-'+host+'.log')).open('wb') as log:
-            p=subprocess.run(command,input=code,stdout=subprocess.PIPE,stderr=log,timeout=4400)
+            p=subprocess.run(command,input=code,stdout=subprocess.PIPE,stderr=log,timeout=5000)
         assert p.stdout,'remote_result_missing'
         return dict(host=host,ssh_exit_code=p.returncode,**json.loads(p.stdout))
     with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
