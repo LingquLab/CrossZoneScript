@@ -12,7 +12,7 @@ REMOTE = r'''
 import json, os, re, subprocess, sys
 from pathlib import Path
 candidate,phase=sys.argv[1:]
-assert candidate in ("66a3aeacf28f77582518ca2080ff5757cbf286e3","3f8d777268d31261d92907b4a2d8fe9dd3073dfc","7cf2a2cd6155b8e15876fe82d288e33f53dccd97")
+assert candidate in ("66a3aeacf28f77582518ca2080ff5757cbf286e3","3f8d777268d31261d92907b4a2d8fe9dd3073dfc","7cf2a2cd6155b8e15876fe82d288e33f53dccd97","8b395cbbbc3ac57cb6d6cd8ab869338238e3efaa")
 assert phase in ("build","build_resume","smoke")
 root=Path("/home/c00996840/ai/ArcVexa")
 state=root/".arcvexa/docker-validation"/candidate
@@ -20,7 +20,7 @@ receipt=state/(phase+".json")
 report=dict(read_only=True, build_repeated=False, npu_tests_run=False, candidate=candidate)
 fields=("status","phase","candidate","failed_stage","error_type","exit_code","reason","image","image_id","image_built","logs",
         "runtime_revision_verified","cpu_cli_passed","installation_passed","api_import_passed","npu_smoke_passed","npu_tests_run",
-        "owned_container_stopped","cleanup","pre_test_occupancy","post_test_occupancy","versions")
+        "owned_container_stopped","cleanup","pre_test_occupancy","post_test_occupancy","versions","urma_lib_dir","urma_library_mounts_verified")
 saved=json.loads(receipt.read_text()) if receipt.is_file() else {}
 report["saved_receipt"]={key:saved[key] for key in fields if key in saved}
 log=root/"run/scripts"/("green-docker-"+phase+"-"+candidate[:12]+".log")
