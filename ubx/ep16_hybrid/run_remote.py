@@ -1,4 +1,5 @@
 """Check and clear the requested 16 devices, then run a single clock-aligned EP16 batch."""
+from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
@@ -108,6 +109,23 @@ assert {event['pid'] for event in events if event['name']=='Round barrier'} == s
 spans = {name: [event['dur'] for event in events if event['name']==name] for name in
          ('WQE write to doorbell', 'Doorbell to tail CQE')}
 assert all(spans.values())
+planning = defaultdict(dict)
+for event in events:
+    if event['ph'] == 'i' and 16 <= event['tid'] < 40 and event['args']['event'] in (12, 13, 60, 61, 1543):
+        track = planning[event['pid'], event['tid']]
+        assert event['args']['event'] not in track
+        track[event['args']['event']] = event['ts']
+assert len(planning) == 384
+mem = [track for (_, core), track in planning.items() if core < 28]
+rdma = [track for (_, core), track in planning.items() if core >= 28]
+assert len(mem) == len(rdma) == 192
+def interval(tracks, start, finish):
+    durations = [track[finish]-track[start] for track in tracks]
+    assert min(durations) >= 0
+    return [round(sum(durations)/len(durations), 3), round(max(durations), 3)]
+plan_times = dict(mem_source=interval(mem, 60, 61), mem_relay=interval(mem, 12, 13),
+                  mem_relay_compute=interval(mem, 1543, 13), rdma=interval(rdma, 12, 13))
+assert summary['route_sha256']
 print(json.dumps(dict(revision=revision, bs=int(batch), cleanup=cleanup,
                       rank_mean_us=round(summary['rank_mean_us'],3),
                       round_max_mean_us=round(summary['round_rank_max_mean_us'],3),
@@ -115,4 +133,5 @@ print(json.dumps(dict(revision=revision, bs=int(batch), cleanup=cleanup,
                       skew_us=round(summary['max_rank_start_skew_us'],3),
                       rdma_last={name: dict(count=len(values), mean_us=round(sum(values)/len(values),3),
                                            max_us=round(max(values),3)) for name,values in spans.items()},
+                      plan_us_mean_max=plan_times, route_sha256=summary['route_sha256'],
                       trace=str(trace), trace_sha=hashlib.sha256(encoded).hexdigest()), separators=(',',':')))
