@@ -18,7 +18,7 @@ def main():
     code=Path(__file__).with_name('shared_operator_remote.py').read_bytes()
     def install_and_test(host):
         command=[context['ssh'],'-i',context['private_key_path'],'-o','IdentitiesOnly=yes','-o','BatchMode=yes',
-                 '-o','ConnectTimeout=15','root@'+host,'/usr/bin/python3.11 -B -']
+                 '-o','ConnectTimeout=15','root@'+host,'/usr/bin/python3.11 -B - --install-timeout 600']
         with (base/('green-shared-mc2-'+host+'.log')).open('wb') as log:
             p=subprocess.run(command,input=code,stdout=subprocess.PIPE,stderr=log,timeout=5000)
         assert p.stdout,'remote_result_missing'

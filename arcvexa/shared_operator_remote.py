@@ -4,6 +4,7 @@ import datetime
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import signal
 import subprocess
@@ -17,7 +18,10 @@ PROXY='http://141.1.209.5:9999'
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--backend',choices=('mc2','tilexr','deepep-lueelu','deepep-ascend'),default='mc2')
-    backend=parser.parse_args().backend
+    parser.add_argument('--install-timeout',type=int,default=3600,help='安装阶段总时限秒数，默认 3600')
+    options=parser.parse_args()
+    backend=options.backend
+    assert options.install_timeout>0,'install_timeout_must_be_positive'
     prefix_name='green-shared-'+backend
     root=Path('/home/c00996840/ai/ArcVexa')
     assert os.geteuid()==0 and (root/'REVISION').read_text().strip()==COMMIT
@@ -65,7 +69,7 @@ def main():
             installer=subprocess.Popen(list(map(str,args)),cwd=root,env=env,stdout=log,stderr=log,start_new_session=True)
             (logs/(prefix_name+'-install-owner.json')).write_text(json.dumps(dict(pid=installer.pid,commit=COMMIT,profiles=['common',*profiles])),encoding='utf-8')
             try:
-                code=installer.wait(timeout=3600)
+                code=installer.wait(timeout=options.install_timeout)
             except subprocess.TimeoutExpired:
                 os.killpg(installer.pid,signal.SIGTERM)
                 try:
@@ -156,6 +160,13 @@ def main():
             result['status']='passed'
     except Exception as exc:
         result.update(status='failed',failed_stage=stage,error_type=type(exc).__name__,exit_code=getattr(exc,'returncode',None))
+        if isinstance(exc,(AssertionError,RuntimeError)):
+            result['reason']=str(exc)
+        if log_path.is_file():
+            errors=[line for line in log_path.read_text(errors='replace').splitlines()
+                    if re.search(r'^ERROR:|ImportError:|ModuleNotFoundError:|RuntimeError:|ValueError:|cannot open shared object|undefined symbol',line)]
+            result['diagnostics']=[re.sub(r'https?://\S+','<download-url>',line)[:250] for line in errors[-3:]
+                                   if not re.search(r'password|token|secret|Authorization|PRIVATE KEY',line,re.I)]
     finally:
         if result['devices'] and 'post_test_occupancy' not in result:
             try:
