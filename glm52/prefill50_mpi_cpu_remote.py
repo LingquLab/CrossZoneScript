@@ -143,7 +143,7 @@ def owned_processes():
             args = (entry / 'cmdline').read_bytes().decode().split('\0')[:-1]
             daemon = str(WORK / 'mpi-tmp') in args and str((entry / 'exe').resolve()) == ORTED
             rank = str(WORK / 'rank_probe.py') in args
-            binary = str((entry / 'exe').resolve()) in {str(ROOT / 'hccltest-build-1/src/bin/all_gather_test'), str(ROOT / 'tilexr-25ea3197-build-1/install-2/bin/tilexr_collective_perf')}
+            binary = str((entry / 'exe').resolve()) in {str(ROOT / 'hccltest-build-1/src/bin/all_gather_test'), str(ROOT / 'tilexr-25ea3197-build-1/install-2/bin/tilexr_collective_perf'), str(ROOT / 'benchmark-opt-96m16p-1/build-arbitrary-1/aiv_urma_tilexr')}
             marked = binary and ('GLM52_MPI_OWNED_RUN=' + str(WORK)).encode() in (entry / 'environ').read_bytes().split(b'\0')
             if daemon or rank or marked:
                 stat = (entry / 'stat').read_text().rsplit(')', 1)[1].split()
