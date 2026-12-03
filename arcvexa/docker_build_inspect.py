@@ -33,6 +33,11 @@ if log.is_file():
         lines=stream.read().decode("utf-8",errors="replace").splitlines()
     errors=[line for line in lines if re.search(r"(?i)(error|failed|fatal|exception|no such|denied|cannot|timed? out|timeout|no space|read.only file|^E:|^Err:)",line)]
     report["error_excerpt"]=[clean(line) for line in errors[-8:]]
+    upstream=[]
+    for index,line in enumerate(lines):
+        if re.search(r"(?i)(^Err:|^W: Failed|^W: Some|certificate verification|could not resolve|403 Forbidden|502 Bad|not signed|does not have a Release)",line):
+            upstream.extend(lines[index:index+2] if line.startswith("Err:") else [line])
+    report["upstream_error_excerpt"]=[clean(line) for line in upstream[:8]]
     progress=[line for line in lines if re.match(r"^(Step \d|#\d+ \[|\[CMD\])",line)]
     report["last_build_steps"]=[clean(line) for line in progress[-4:]]
     report["log_bytes"]=log.stat().st_size
