@@ -75,7 +75,7 @@ def window(raw, row, cores, issue_tag, drain_tag):
     return min(first), max(last), total_issues
 
 
-def analyze(root, bs, event_count):
+def analyze(root, bs, event_count, send_cores=SEND_CORES, recv_cores=RECV_CORES):
     directory, summary = load_case(root, bs, event_count)
     remote_out, total_in = routing(root / "fixtures" / "ep16" / f"bs{bs}" / "expert_ids.bin",
                                   summary["route_sha256"], bs)
@@ -90,8 +90,8 @@ def analyze(root, bs, event_count):
             row = json.loads(line)
             assert (row["rank"], row["round"], row["bs"], row["profile_mode"], row["verified"]) == (
                 rank, index, bs, "full", True)
-            send_start, send_end, sent = window(raw, row, SEND_CORES, SEND_ISSUE, SEND_DRAIN)
-            recv_start, recv_end, received = window(raw, row, RECV_CORES, RECV_ISSUE, RECV_DRAIN)
+            send_start, send_end, sent = window(raw, row, send_cores, SEND_ISSUE, SEND_DRAIN)
+            recv_start, recv_end, received = window(raw, row, recv_cores, RECV_ISSUE, RECV_DRAIN)
             assert sent == bs * TOP_K and received == total_in[rank], (bs, rank, index, sent, received)
             send_ticks += send_end - send_start
             receive_ticks += recv_end - recv_start
@@ -111,10 +111,17 @@ def analyze(root, bs, event_count):
 
 def main():
     root = Path(sys.argv[1])
-    assert (root / "build-revision").read_text().strip() == REVISION
-    print(json.dumps(dict(revision=REVISION, samples=RANKS * MEASURED, slot_bytes=SLOT_BYTES,
+    revision, runs, send_cores, recv_cores = REVISION, RUNS, SEND_CORES, RECV_CORES
+    if len(sys.argv) > 2:
+        args = json.loads(sys.argv[2])
+        revision = args["revision"]
+        runs = {int(bs): count for bs, count in args["counts"].items()}
+        assert args["forwarders"] in (16, 40)
+        send_cores, recv_cores = range(args["forwarders"]), range(40, 56)
+    assert (root / "build-revision").read_text().strip() == revision
+    print(json.dumps(dict(revision=revision, samples=RANKS * MEASURED, slot_bytes=SLOT_BYTES,
                           stages=["send_remote", "receive_output", "pipeline_output"],
-                          cases={bs: analyze(root, bs, count) for bs, count in RUNS.items()}),
+                          cases={bs: analyze(root, bs, count, send_cores, recv_cores) for bs, count in runs.items()}),
                      separators=(",", ":")))
 
 
