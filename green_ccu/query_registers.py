@@ -10,7 +10,7 @@ import sys
 
 
 parser = argparse.ArgumentParser(description="只查询指定卡的本轮 CCU mission；不提交 payload 或复位。")
-parser.add_argument("--args-file", type=Path, required=True, help="Bridge 提供的显式查询参数 JSON，无默认设备；payload_readback 默认关闭，显式指定 XN/GSA/Loop 和 saved_run 后只回读原任务操作数。")
+parser.add_argument("--args-file", type=Path, required=True, help="Bridge 提供的显式查询参数 JSON，无默认设备；payload_readback 默认关闭，显式指定 XN/GSA/Loop 和 saved_run 后只回读原任务操作数；其 main_program 默认 false，开启时读取 mission PC 及前七条指令。")
 params = json.loads(parser.parse_args().args_file.read_text(encoding="utf-8"))
 expected = {"target_host_name", "source_template", "source_commit", "run_id", "devices", "mission_id", "cke_start"}
 assert expected <= set(params) <= expected | {"payload_readback"}

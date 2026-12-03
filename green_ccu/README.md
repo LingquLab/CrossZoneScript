@@ -23,10 +23,15 @@ metadata 远端通知进度。
 
 `payload_readback` 默认关闭。显式传入 `xn_start=128`、`gsa_start=128`、`loop_id=0`
 与 `saved_run=ccu-direct-20261203-self-ctp-r9` 时，先核对保存任务的提交、设备和失败结果，
-再读取它的 120 个 XN、9 个 GSA 和 Loop 0 上下文。GET_GSA=202、GET_LOOP_CTX=209
+再读取它分配的 119 个 XN、9 个 GSA 和 Loop 0 上下文。GET_GSA=202、GET_LOOP_CTX=209
 与 Loop v1 布局来自 hcomm v9.2.0 源码；查询只使用 GET 操作，不启动负载。
 完整 token、地址和寄存器数组留在绿区日志，只回传地址非零/对齐、步长、GSA 与发布地址的
 一致性及 Loop 控制状态。这些是原进程退出后的静态值，不能认作首次异常发生时的现场。
+
+`payload_readback.main_program` 默认 `false`。显式开启时，`saved_run` 必须指向 r13 的
+`ccu-direct-20261203-chunk4k-r13`，改读 mission PC 及前七条指令，不读取前一轮的 Loop
+上下文。只回传操作码和其中传输指令的长度、源偏移、channel/完成位等字段；源偏移以
+Marker 的源 GSA 和该固定用例的 signalOffset=1904640 推导，属于进程退出后的静态诊断。
 
 `compare_peer_endpoints.py` 复用本会话已保存的 r4 双卡控制器，固定
 `B01-CPU2` 的 2/3 卡，候选由完整 `candidate_commit` 和隔离 `source_stem` 指定。

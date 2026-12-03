@@ -36,9 +36,10 @@ report = {"operation": "Query existing CCU mission and handshake registers",
           "taskKillOrResetPerformed": False, "logs": str(run), "success": False}
 payload = params.get("payload_readback")
 if payload is not None:
-    assert set(payload) == {"xn_start", "gsa_start", "loop_id", "saved_run"}
+    assert {"xn_start", "gsa_start", "loop_id", "saved_run"} <= set(payload) <= {"xn_start", "gsa_start", "loop_id", "saved_run", "main_program"}
     assert (payload["xn_start"], payload["gsa_start"], payload["loop_id"]) == (128, 128, 0)
-    assert payload["saved_run"] == "ccu-direct-20261203-self-ctp-r9"
+    assert type(payload.get("main_program", False)) is bool
+    assert payload["saved_run"] == ("ccu-direct-20261203-chunk4k-r13" if payload.get("main_program") else "ccu-direct-20261203-self-ctp-r9")
     saved_run = source / "run" / payload["saved_run"] / host
     saved_result = json.loads((saved_run / "result.json").read_text())
     assert saved_result.get("commit") == params["source_commit"] and saved_result.get("deviceTestsRun")
@@ -79,6 +80,8 @@ def summarize_payload(raw):
     """回传操作数间关系；原始 token、地址和寄存器数组只留在绿区。"""
     x, g, loop = raw["xn"], raw["gsa"], raw["loop"]
     assert len(x) == 120 and len(g) == 9 and len(loop) == 32
+    if raw.get("mainProgram"):
+        return summarize_main_payload(raw)
     pc = ((loop[10] & 1023) << 6) | (loop[9] >> 10)
     start = ((loop[16] & 16383) << 2) | (loop[15] >> 14)
     end = ((loop[15] & 16383) << 2) | (loop[14] >> 14)
@@ -103,6 +106,41 @@ def summarize_payload(raw):
             "totalCount": (loop[14] >> 1) & 8191,
             "opcode": word[0] & 65535},
         "observation": "static readback after original process exit; original cleanup outcome unchanged"}
+
+
+def summarize_main_payload(raw):
+    x, g = raw["xn"], raw["gsa"]
+    nearby = raw["nearbyInstructions"]
+    current_index = raw["missionPc"] - raw["nearbyStart"]
+    current = nearby[current_index] if raw["nearbyReadRet"] == 0 and 0 <= current_index < len(nearby) else [0, 0, 0, 0]
+    wait_instruction = current[0] & 65535 in (0x802, 0x804)
+    transfers = []
+    for offset, word in enumerate(nearby):
+        if raw["nearbyReadRet"] or raw["xnReadRet"] or raw["gsaReadRet"]:
+            break
+        if word[0] & 65535 != 0x1009:
+            continue
+        source = ((word[0] >> 48) & 65535) - raw["gsaStart"]
+        target = ((word[0] >> 16) & 65535) - raw["gsaStart"]
+        token = (word[1] & 65535) - raw["xnStart"]
+        length = ((word[1] >> 16) & 65535) - raw["xnStart"]
+        assert 0 <= source < 9 and 0 <= target < 9 and 0 <= token < 120 and 0 <= length < 120
+        # GSA1 保留 Marker 的本轮 sourcePool+signalOffset；当前固定双卡用例的 signalOffset 为 1904640。
+        source_pool = g[1] - 1904640
+        transfers.append({"instruction":raw["nearbyStart"] + offset, "sourceGsaOffset":source,
+            "sourceOffsetFromMarkerPool":g[source] - source_pool,
+            "sourceMatchesPublished":g[source] in x[64:70], "length":x[length],
+            "sourceTokenValidBit":(x[token] >> 52) & 1,
+            "flags":(word[2] >> 48) & 65535,
+            "channelId":(word[1] >> 32) & 65535,
+            "completionCke":word[3] & 65535, "completionMask":(word[3] >> 16) & 65535})
+    return {"mainProgram":True, "missionPc":raw["missionPc"], "missionEnd":raw["missionEnd"],
+        "readReturns":{key:raw[key] for key in ("xnReadRet", "gsaReadRet", "nearbyReadRet")},
+        "groupsRemaining":x[27], "programError":x[2], "packetBytes":x[3],
+        "waitCke":current[1] & 65535 if wait_instruction else None,
+        "waitMask":(current[1] >> 16) & 65535 if wait_instruction else None,
+        "nearbyOpcodes":[word[0] & 65535 for word in nearby], "nearbyTransfers":transfers,
+        "observation":"static readback after r13 process exit; original cleanup outcome unchanged"}
 
 
 try:
@@ -183,6 +221,8 @@ try:
             query_argv = [str(executable), str(dev), str(dev), str(params["mission_id"]), str(params["cke_start"])]
             if payload is not None:
                 query_argv += ["--payload-readback", str(payload["xn_start"]), str(payload["gsa_start"]), str(payload["loop_id"])]
+                if payload.get("main_program"):
+                    query_argv += ["--main-program"]
             child = subprocess.Popen(query_argv,
                                      env=env, stdout=log, stderr=subprocess.STDOUT, start_new_session=True,
                                      pass_fds=tuple(f.fileno() for f in locks))

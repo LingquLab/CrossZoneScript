@@ -34,7 +34,8 @@ struct DeviceReference {
 };
 // 仅调用已核对的 GET_GSA/GET_LOOP_CTX；原始操作数只写入绿区日志。
 int ReadPayload(TileXRCcuHccpLoader& loader, TileXRCcuDriverAdapter& adapter,
-                unsigned physical, unsigned xnStart, unsigned gsaStart, unsigned loopId) {
+                unsigned physical, unsigned xnStart, unsigned gsaStart, unsigned loopId,
+                bool mainProgram, unsigned missionPc, unsigned missionEnd) {
     auto read = [&](unsigned opcode, unsigned first, unsigned bytes, unsigned count, void* destination) {
         if (interrupted || (opcode != 202 && opcode != 209)) return -1;
         TileXRCcuCustomChannelIn in{};
@@ -54,15 +55,20 @@ int ReadPayload(TileXRCcuHccpLoader& loader, TileXRCcuDriverAdapter& adapter,
     TileXRCcuDriverAdapterReport ar;
     uint64_t xn[120]{}, gsa[9]{};
     uint16_t loop[32]{};
-    int xr = adapter.ReadXnRange(0, xnStart, xn, 120, &ar);
+    int xr = adapter.ReadXnRange(0, xnStart, xn, 119, &ar);
     int gr = read(202, gsaStart, 8, 8, gsa);
     if (!gr) gr = read(202, gsaStart + 8, 8, 1, gsa + 8);
-    int lr = read(209, loopId, 64, 1, loop);
+    int lr = mainProgram ? 0 : read(209, loopId, 64, 1, loop);
     unsigned pc = ((loop[10] & 1023U) << 6U) | (loop[9] >> 10U);
     uint64_t word[4]{};
     int ir = -1;
     if (!lr && pc >= 489 && pc <= 1904)
         ir = adapter.ReadInstructions(0, pc, word, 1, sizeof(word), &ar);
+    uint64_t nearby[8][4]{};
+    unsigned nearbyStart = missionPc >= 496 ? missionPc - 7 : 489;
+    int nearbyRet = -1;
+    if (mainProgram && missionPc >= 489 && missionPc <= missionEnd && nearbyStart + 7 <= missionEnd && missionEnd < 32768)
+        nearbyRet = adapter.ReadInstructions(0, nearbyStart, nearby, 8, sizeof(nearby), &ar);
     std::cout << "CCU_PAYLOAD_QUERY {\"xnReadRet\":" << xr << ",\"gsaReadRet\":" << gr
               << ",\"loopReadRet\":" << lr << ",\"loopInstructionReadRet\":" << ir
               << ",\"xnStart\":" << xnStart << ",\"gsaStart\":" << gsaStart
@@ -74,19 +80,29 @@ int ReadPayload(TileXRCcuHccpLoader& loader, TileXRCcuDriverAdapter& adapter,
     for (unsigned i = 0; i < 32; ++i) std::cout << (i ? "," : "") << loop[i];
     std::cout << "],\"instruction\":[";
     for (unsigned i = 0; i < 4; ++i) std::cout << (i ? "," : "") << word[i];
+    std::cout << "],\"mainProgram\":" << (mainProgram ? "true" : "false")
+              << ",\"missionPc\":" << missionPc << ",\"missionEnd\":" << missionEnd
+              << ",\"nearbyStart\":" << nearbyStart << ",\"nearbyReadRet\":" << nearbyRet
+              << ",\"nearbyInstructions\":[";
+    for (unsigned i = 0; i < 8; ++i) {
+        if (i) std::cout << ',';
+        std::cout << '[';
+        for (unsigned j = 0; j < 4; ++j) std::cout << (j ? "," : "") << nearby[i][j];
+        std::cout << ']';
+    }
     std::cout << "]}" << std::endl;
-    return xr || gr || lr || interrupted ? 1 : 0;
+    return xr || gr || lr || (mainProgram && nearbyRet) || interrupted ? 1 : 0;
 }
 int main(int argc, char** argv) {
-    if (argc != 5 && !(argc == 9 && std::string(argv[5]) == "--payload-readback")) {
-        std::cerr << "usage: query_registers <logical-device> <physical-device> <mission-id> <source-cke-start> [--payload-readback <xn-start> <gsa-start> <loop-id>]; payload readback disabled by default; query only, no default devices\n";
+    if (argc != 5 && !((argc == 9 || (argc == 10 && std::string(argv[9]) == "--main-program")) && std::string(argv[5]) == "--payload-readback")) {
+        std::cerr << "usage: query_registers <logical-device> <physical-device> <mission-id> <source-cke-start> [--payload-readback <xn-start> <gsa-start> <loop-id> [--main-program]]; payload and main-program readback disabled by default; query only, no default devices\n";
         return argc == 2 && std::string(argv[1]) == "--help" ? 0 : 2;
     }
     const unsigned device = std::stoul(argv[1]), physical = std::stoul(argv[2]);
     const unsigned mission = std::stoul(argv[3]), first = std::stoul(argv[4]);
     if (device > 7 || physical > 255 || mission > 255 || first > 65456) return 2;
     unsigned xnStart = 0, gsaStart = 0, loopId = 0;
-    if (argc == 9) {
+    if (argc >= 9) {
         xnStart = std::stoul(argv[6]); gsaStart = std::stoul(argv[7]); loopId = std::stoul(argv[8]);
         if (xnStart != 128 || gsaStart != 128 || loopId != 0) return 2;
     }
@@ -153,7 +169,7 @@ int main(int argc, char** argv) {
                           << ",\"value\":" << cke[offset] << '}';
             }
             std::cout << "]}" << std::endl;
-            int payload = argc == 9 ? ReadPayload(loader, adapter, physical, xnStart, gsaStart, loopId) : 0;
+            int payload = argc >= 9 ? ReadPayload(loader, adapter, physical, xnStart, gsaStart, loopId, argc == 10, pc, end) : 0;
             return mr || cr || payload || interrupted ? 1 : 0;
         }();
     }
