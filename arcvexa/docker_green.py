@@ -35,7 +35,7 @@ class Parser(argparse.ArgumentParser):
         raise ValueError("invalid_driver_arguments")
 
 
-def main(phase, verify_previous=False, base_image=None):
+def main(phase, verify_previous=False, base_image=None, miniconda_url=None):
     stage = "arguments"
     base = Path.cwd()
     results = []
@@ -48,6 +48,8 @@ def main(phase, verify_previous=False, base_image=None):
             assert json.loads(options.args_file.read_text(encoding='utf-8')) == {}, 'unsupported_script_arguments'
         assert phase in ("preflight", "prepare", "build", "build_resume", "smoke")
         assert base_image is None or (phase == "build" and base_image == "arcvexa-base:ubuntu24.04-arm64-0441d7a15b4d")
+        assert miniconda_url is None or (phase == "build" and miniconda_url ==
+            "https://mirrors.tuna.tsinghua.edu.cn/anaconda/miniconda/Miniconda3-latest-Linux-aarch64.sh")
         assert len(CANDIDATE) == 40 and int(CANDIDATE, 16) != 0, "candidate_not_pinned"
         recovered = None
         if verify_previous:
@@ -144,6 +146,8 @@ def main(phase, verify_previous=False, base_image=None):
                         arguments = [phase, CANDIDATE, package_root]
                         if base_image is not None:
                             arguments += ["--base-image", base_image]
+                        if miniconda_url is not None:
+                            arguments += ["--miniconda-url", miniconda_url]
                         command = "/usr/bin/python3.11 -B - " + " ".join(map(shlex.quote, arguments))
                         p = subprocess.run(ssh_command(host, command), env=env, input=code, stdout=subprocess.PIPE,
                                            stderr=host_log, timeout={"preflight": 120, "prepare": 1800, "build": 5400, "build_resume": 5400, "smoke": 4900}[phase])

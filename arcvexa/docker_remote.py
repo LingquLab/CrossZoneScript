@@ -25,7 +25,9 @@ def digest(path):
 
 
 def main():
-    phase, candidate, package_name, *base_arguments = sys.argv[1:]
+    phase, candidate, package_name, *build_arguments = sys.argv[1:]
+    base_arguments = build_arguments[:2] if build_arguments[:1] == ["--base-image"] else []
+    miniconda_arguments = build_arguments[len(base_arguments):]
     result = dict(status="failed", phase=phase, candidate=candidate, npu_tests_run=False)
     stage = "validate_scope"
     receipt = None
@@ -111,6 +113,8 @@ def main():
         assert phase in ("preflight", "prepare", "build", "build_resume", "smoke")
         assert not base_arguments or (phase == "build" and base_arguments ==
             ["--base-image", "arcvexa-base:ubuntu24.04-arm64-0441d7a15b4d"])
+        assert not miniconda_arguments or (phase == "build" and miniconda_arguments == ["--miniconda-url",
+            "https://mirrors.tuna.tsinghua.edu.cn/anaconda/miniconda/Miniconda3-latest-Linux-aarch64.sh"])
         assert os.geteuid() == 0 and ROOT.is_dir() and not ROOT.is_symlink()
         assert Path(package_name) == package
         if phase == "preflight":
@@ -243,8 +247,10 @@ def main():
                         result.update(base_image=base["base_image"], base_image_id=base["image_id"],
                                       base_manifest_digest=base["manifest_digest"], source_commit_verified=True)
                     stage = "build_npu_image"
+                    if miniconda_arguments:
+                        result["miniconda_installer_url"] = miniconda_arguments[1]
                     run(["bash", source / "tools/docker/build.sh", "--mode", "npu", "--tag", image,
-                         "--cann-home", CANN, "--proxy", PROXY, "--insecure"] + base_options, timeout=5100)
+                         "--cann-home", CANN, "--proxy", PROXY, "--insecure"] + base_options + miniconda_arguments, timeout=5100)
                     _, identifier = run(["docker", "image", "inspect", "--format", "{{.Id}}", image], capture=True)
                     verify_source()
                     result.update(status="passed", image=image, image_id=identifier, image_built=True)

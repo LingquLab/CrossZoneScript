@@ -13,7 +13,7 @@ from docker_green import CANDIDATE as OLD, HOSTS, TARGET, Parser
 NEW_CANDIDATE = "3f8d777268d31261d92907b4a2d8fe9dd3073dfc"
 
 
-def main():
+def main(previous_candidate=OLD):
     base = Path.cwd()
     stage = "arguments"
     report = dict(status="failed", candidate=NEW_CANDIDATE, phase="refresh", npu_tests_run=False)
@@ -44,7 +44,7 @@ def main():
             assert run(git + ["remote", "get-url", "origin"], cwd=source, capture=True).decode().strip() == "https://github.com/LingquLab/ArcVexa.git"
             assert not run(git + ["status", "--porcelain"], cwd=source, capture=True).strip()
             previous = run(git + ["rev-parse", "HEAD"], cwd=source, capture=True).decode().strip()
-            assert previous in (OLD, NEW_CANDIDATE)
+            assert previous in (previous_candidate, NEW_CANDIDATE)
             if previous != NEW_CANDIDATE:
                 run(git + ["fetch", "origin", NEW_CANDIDATE], cwd=source)
                 run(git + ["merge", "--ff-only", NEW_CANDIDATE], cwd=source)
