@@ -1,9 +1,8 @@
 #!/usr/bin/env python3
-"""Run the matched EP16 matrix against the untouched 4d23834 integration binary."""
+"""Run the matched EP16 matrix against a server-dedup integration binary."""
 
 import importlib.util
 import json
-import os
 from pathlib import Path
 import runpy
 import sys
@@ -13,7 +12,6 @@ import run_suite
 
 ROOT = Path(__file__).resolve().parent
 CURRENT = ROOT.with_name("ep16-deploy-c2f5bbe4e6")
-REVISION = "4d238343dac89f139b5f3ba709f08fe300085394"
 CURRENT_SUITE = CURRENT / "source/tests/moonep_combine_ht/perf_suite"
 CLUSTER_BENCH = CURRENT_SUITE / "common/cluster_bench.py"
 LEGACY_BENCH = ROOT / "source/tests/moonep_combine_ht/perf_suite/common/cluster_bench.py"
@@ -48,8 +46,16 @@ def run_rank(meta_file):
 def compare():
     sys.path[:0] = [str(CLUSTER_BENCH.parent), str(CURRENT_SUITE.parent)]
     import cluster_bench
+    import profile_trace
 
     legacy = load_legacy()
+    cluster_bench.KERNELS.update(legacy.KERNELS)
+    if legacy.KERNELS["pipeline"].startswith("tilexr_moonep_"):
+        profile_trace.GATHER_SOURCE = profile_trace.GATEWAY_SOURCE = (
+            "src/moonep/combine_ht/kernels/combine_ht_kernel.h"
+        )
+        for field in ("FINAL_SOURCE", "SEND_SOURCE", "RETURN_SOURCE"):
+            setattr(profile_trace, field, getattr(profile_trace, field).replace("combine_ht/kernels/", "combine_ht/"))
     mpi_command = cluster_bench.mpi_command
     entry = str(Path(__file__).resolve())
 
@@ -80,7 +86,7 @@ def compare():
 def main():
     if sys.argv[1:] == ["--suite"]:
         run_suite.BENCHMARK = Path(__file__).resolve()
-        run_suite.REVISION = REVISION
+        run_suite.REVISION = (ROOT / "revision.txt").read_text().strip()
         return run_suite.main(routes=ROOT / "routes.u8")
     if sys.argv[1:2] == ["--idle-worker"]:
         runpy.run_path(str(CLUSTER_BENCH), run_name="__main__")

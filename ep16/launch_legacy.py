@@ -1,4 +1,4 @@
-"""Build and measure 4d23834 on the same EP16 pair and deployment inputs."""
+"""Build and measure a pinned server-dedup revision on the same EP16 pair."""
 
 import hashlib
 import json
@@ -76,7 +76,7 @@ def perform(client, entry, peer, stage, archive, digest):
                                "routes_sha256": ROUTES_SHA256, "benchmark": outcome}
 
 
-def main():
+def main(revision=REVISION, branch=BRANCH):
     logging.getLogger("paramiko").disabled = True
     logging.getLogger("paramiko.transport").disabled = True
     step = "credentials"
@@ -84,10 +84,10 @@ def main():
         path = Path(os.environ["LOCALAPPDATA"]) / "GreenSSH" / "credentials.dpapi"
         credentials = json.loads(dpapi_transform(path.read_bytes(), encrypt=False))
         step = "source"
-        stage = Path.cwd() / f"legacy-4d23834-{uuid.uuid4().hex[:10]}"
+        stage = Path.cwd() / f"legacy-{revision[:7]}-{uuid.uuid4().hex[:10]}"
         stage.mkdir()
         helpers = tuple(ROOT / name for name in ("legacy_ep16.py", "run_suite.py", "hydra_launch.py"))
-        archive, status = prepare(ROOT / "build.sh", stage, revision=REVISION, branch=BRANCH, support=helpers)
+        archive, status = prepare(ROOT / "build.sh", stage, revision=revision, branch=branch, support=helpers)
         if archive is None:
             print(json.dumps(status), file=sys.stderr)
             return 1
@@ -105,6 +105,9 @@ def main():
         step = "deploy_and_launch"
         with client:
             result, evidence = perform(client, entry, peer, stage, archive, hashlib.sha256(archive).hexdigest())
+        if not result and evidence["benchmark"].get("revision") != revision:
+            result = 1
+            evidence["error"] = "benchmark revision did not match the pinned revision"
         print(json.dumps(evidence), file=sys.stderr if result else sys.stdout)
         return result
     except (OSError, ValueError, KeyError, RuntimeError, paramiko.SSHException) as error:

@@ -34,8 +34,9 @@ if command -v findmnt >/dev/null 2>&1; then
 fi
 
 if ! cmake -S source -B build -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON \
-    -DTILEXR_BUILD_UNITEST=OFF -DTILEXR_BUILD_EP=OFF -DTILEXR_BUILD_EP_COMBINE_HT=ON \
-    -DTILEXR_EP_COMBINE_HT_SIM_SEND=OFF -DTILEXR_ENABLE_PROFILING=ON \
+    -DTILEXR_BUILD_UNITEST=OFF -DTILEXR_BUILD_EP=OFF \
+    -DTILEXR_BUILD_COMBINE_HT=ON -DTILEXR_BUILD_EP_COMBINE_HT=ON \
+    -DTILEXR_COMBINE_HT_SIM_SEND=OFF -DTILEXR_EP_COMBINE_HT_SIM_SEND=OFF -DTILEXR_ENABLE_PROFILING=ON \
     -DASCEND_DRIVER_PATH="$driver" >configure.log 2>&1; then
     printf 'stage=configure_failed\n'
     grep -E 'CMake Error|Could NOT find|does not exist' configure.log | head -n6 | cut -c1-450 || true
