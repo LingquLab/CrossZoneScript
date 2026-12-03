@@ -10,7 +10,7 @@ import subprocess
 import sys
 
 
-def prepare_controller(original, run_id, commit, source_stem, source_node):
+def prepare_controller(original, run_id, commit, source_stem, source_node, remove_rootinfo=False):
     """保留原控制器的设备、用例和清理，只改变路由开关与结果目录。"""
     expected_hash = "9e947cd27feeab729f3f29f1ae32602262fcfc5d3b7b9431becaeb22a9d2a89d"
     assert hashlib.sha256(original.encode()).hexdigest() == expected_hash, "saved controller changed; inspect before running"
@@ -26,6 +26,12 @@ def prepare_controller(original, run_id, commit, source_stem, source_node):
         "ccu-route-log-5ff74887", source_stem)
     assert updated.count("/socket.gethostname()/'source'") == 1
     updated = updated.replace("/socket.gethostname()/'source'", "/" + repr(source_node) + "/'source'")
+    if remove_rootinfo:
+        remove_at = "    with socket.socket() as port:"
+        restore_at = "        report['rootinfoUnchanged']="
+        assert updated.count(remove_at) == updated.count(restore_at) == 1
+        updated = updated.replace(remove_at, "    _remove_experiment_rootinfo(rootinfo, run)\n" + remove_at)
+        updated = updated.replace(restore_at, "        _restore_experiment_rootinfo()\n" + restore_at)
     compile(updated, "peer-endpoints.remote.py", "exec")
     return updated
 
@@ -34,10 +40,12 @@ parser = argparse.ArgumentParser(description="固定 63 的 2/3 卡，只显式�
 parser.add_argument("--args-file", type=Path, required=True, help="Bridge 参数：run_id、candidate_commit、source_stem 与 force_peer_endpoints=true；无默认开启值。")
 params = json.loads(parser.parse_args().args_file.read_text(encoding="utf-8"))
 required = {"run_id", "force_peer_endpoints", "candidate_commit", "source_stem"}
-assert required <= set(params) <= required | {"source_node"}
+assert required <= set(params) <= required | {"source_node", "backup_and_remove_rootinfo"}
 assert params["force_peer_endpoints"] is True, "experiment requires the explicit route switch"
 run_id = params["run_id"]
-assert re.fullmatch(r"ccu-direct-20261203-(?:peer-endpoints|self-ctp)-r[5-9]", run_id)
+assert re.fullmatch(r"ccu-direct-20261203-(?:peer-endpoints|self-ctp|no-rootinfo)-r[1-9][0-9]{0,2}", run_id)
+remove_rootinfo = params.get("backup_and_remove_rootinfo", False)
+assert isinstance(remove_rootinfo, bool)
 commit, source_stem = params["candidate_commit"], params["source_stem"]
 source_node = params.get("source_node", "B01-CPU2")
 assert source_node in ("B01-CPU1", "B01-CPU2")
@@ -46,7 +54,7 @@ state = Path.cwd()
 stem = state / run_id
 assert not stem.with_suffix(".remote.py").exists(), "run identity already used; do not replay"
 original = (state / "green63-ccu-wait-status-r4.remote.py").read_text(encoding="utf-8")
-updated = prepare_controller(original, run_id, commit, source_stem, source_node)
+updated = prepare_controller(original, run_id, commit, source_stem, source_node, remove_rootinfo)
 stem.with_suffix(".remote.py").write_text(updated, encoding="utf-8")
 
 # 原控制器仍按原约定输出全部证据。这里只在退出后读取本轮日志，补充实际路径字段。
@@ -77,8 +85,12 @@ remote += "SOURCE_PATH = " + repr("/home/c00996840/ai/TileXR/build/" + source_st
 remote += "import json, socket, subprocess\nif socket.gethostname() == 'B01-CPU1':\n    print(json.dumps({'operation':'Peer endpoint experiment skipped','hostName':'B01-CPU1','deviceTestsRun':False}))\n    raise SystemExit(0)\nassert socket.gethostname() == 'B01-CPU2', 'unexpected host'\nassert subprocess.check_output(['git', '-C', '/home/c00996840/ai/TileXR/build/ccu-route-log-5ff74887/B01-CPU2/source', 'rev-parse', 'HEAD'], text=True, timeout=10).strip() == '5ff74887831c74753f172a65dbacfcb5f0acd33a'\n"
 remote = remote.replace("'/home/c00996840/ai/TileXR/build/ccu-route-log-5ff74887/B01-CPU2/source'", "SOURCE_PATH").replace(
     "'5ff74887831c74753f172a65dbacfcb5f0acd33a'", repr(commit))
+if remove_rootinfo:
+    remote += (Path(__file__).resolve().parent / "rootinfo_experiment_remote.py").read_text(encoding="utf-8") + "\n"
 remote += "_saved_controller = " + repr(updated) + "\n"
 remote += "_controller_code = 0\ntry:\n    exec(compile(_saved_controller, 'peer-endpoints.remote.py', 'exec'))\nexcept SystemExit as _exit:\n    _controller_code = _exit.code or 0\n"
+if remove_rootinfo:
+    remote += "finally:\n    _restore_experiment_rootinfo()\n"
 remote += collector + "\nraise SystemExit(_controller_code)\n"
 compile(remote, "peer-endpoints-dispatch.remote.py", "exec")
 entry = Path("D:/cross_zone/TileXR-pr252/tools/tssh/tssh.cmd")
@@ -112,7 +124,8 @@ route_verified = len(route.get("ranks", [])) == 2 and all(
     any(endpoint.get("peerRank") != rank["rank"] for endpoint in rank["endpointCreation"])
     and rank["peerEndpointImports"] >= 1 for rank in route["ranks"])
 ok = (result.returncode == 0 and target.get("success") is True
-      and target.get("cleanupConfirmed") is True and route_verified)
+      and target.get("cleanupConfirmed") is True and route_verified
+      and (not remove_rootinfo or target.get("rootinfoExperiment", {}).get("restored") is True))
 full = {"operation":"Peer endpoint path functional validation", "sourceCommit":commit,
         "originalControllerSha256":hashlib.sha256(original.encode()).hexdigest(),
         "forcePeerEndpoints":True, "peerEndpointPathVerified":route_verified, "functionalValidationPassed":ok,
@@ -130,6 +143,16 @@ summary.update(hostName="B01-CPU2", devices=[2, 3], logs=route.get("logs"),
                                  firstErrors=rank.get("firstErrors", [])[:1], cleanupNonzero=rank.get("cleanupNonzero", [])[:3])
                             for rank in target.get("ranks", [])],
                routeEvidence=route.get("ranks", []), savedReport=str(stem.with_suffix(".full.json")))
+if remove_rootinfo:
+    summary["rootinfoExperiment"] = {key:target.get("rootinfoExperiment", {}).get(key)
+                                    for key in ("requested", "path", "backupFile", "originalSha256", "removed", "restored", "restoreError")}
 stem.with_suffix(".json").write_text(json.dumps(summary, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-print(json.dumps(summary, ensure_ascii=False), file=sys.stdout if ok else sys.stderr)
+export = {key:value for key,value in summary.items() if key not in ("routeEvidence", "originalControllerSha256", "postOccupancy")}
+export["postDevicesIdle"] = bool(target.get("postOccupancy")) and all(row.get("idle") for row in target["postOccupancy"])
+encoded = json.dumps(export, ensure_ascii=False)
+if len(encoded.encode("utf-8")) > 3000:
+    export.pop("logs", None)
+    encoded = json.dumps(export, ensure_ascii=False)
+assert len(encoded.encode("utf-8")) <= 3000, "compact summary exceeds export budget; inspect saved JSON without replay"
+print(encoded, file=sys.stdout if ok else sys.stderr)
 sys.exit(0 if ok else 1)
