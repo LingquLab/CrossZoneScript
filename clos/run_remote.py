@@ -77,8 +77,7 @@ def main(args):
             deadline = time.monotonic() + 70
             while any(process.poll() is None for process in processes):
                 assert time.monotonic() < deadline, 'functional_case_timeout'
-                if any(process.poll() not in [None, 0] for process in processes):
-                    raise RuntimeError('rank_failed')
+                # 一个 rank 已退出时，仍给其余 rank 留足本用例的清理时间。
                 time.sleep(0.2)
             case['exit_codes'] = [process.returncode for process in processes]
             case['wall_seconds'] = round(time.monotonic() - started, 3)
