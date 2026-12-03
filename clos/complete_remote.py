@@ -91,8 +91,6 @@ def main(args):
         (root / 'matrix-progress.json').write_text(json.dumps(result, indent=2))
         return record
     try:
-        default = functional([14, 15], 0, 'default-1415', [16, 262144])
-        assert default['status'] == 'PASS', 'default_AllGather_failed'
         cann = Path(built['cann'])
         arch = built['arch']
         compiler = shutil.which('ccec', path=env['PATH']) or shutil.which('bisheng', path=env['PATH'])
@@ -126,6 +124,20 @@ def main(args):
                 '-lascend_hal', '-ldl', '-pthread', '-o', str(worker)], 'p2p-host-build', 90)
         result['p2p_sha256'] = {name: hashlib.sha256(path.read_bytes()).hexdigest() for name, path in
                                 [('worker', worker), ('kernel', kernel), ('kernel_source', root / 'p2p_kernel.cpp')]}
+        if args.get('compile_only', False):
+            result.update(status='PASS', compile_only=True, npu_workloads_started=False)
+            result['occupancy_after_compile'] = {str(device): occupancy(device, root / ('compile-occupancy-' + str(device) + '.log')) for device in [7, 11, 14, 15]}
+            result['occupying_processes'] = []
+            for device in [7, 11, 14, 15]:
+                text = (root / ('compile-occupancy-' + str(device) + '.log')).read_text(errors='replace')
+                for pid in re.findall(r'Process id\s*:\s*(\d+)', text, re.I):
+                    ps = subprocess.run(['ps', '-p', pid, '-o', 'pid=,ppid=,user=,comm=,etime='], capture_output=True, timeout=5)
+                    result['occupying_processes'].append({'device': device, 'identity': ps.stdout.decode(errors='replace').strip()})
+            (root / 'result.json').write_text(json.dumps(result, indent=2))
+            print('CZ_CLOS_RESULT ' + json.dumps(result), flush=True)
+            return 0
+        default = functional([14, 15], 0, 'default-1415', [16, 262144])
+        assert default['status'] == 'PASS', 'default_AllGather_failed'
         cases = [(0, 0, 1048576), (0, 0, 67108864), (0, 1, 1048576), (0, 1, 67108864), (1, 0, 1048576)]
         for index, (force, sender, payload_bytes) in enumerate(cases):
             directory = root / ('p2p-' + str(index))
