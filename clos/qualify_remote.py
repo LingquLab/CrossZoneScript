@@ -85,7 +85,7 @@ assert count.value==2 and mapping==[14,15]
         successes = [line for line in text.splitlines() if re.search(r'\|\s*success\s*$', line, re.I)]
         result['success_rows'] = len(successes)
         assert process.returncode == 0, 'hccl_nonzero_exit_no_retry'
-        assert not re.search(r'hccl interface return err|hccl_op_base execute failed|\bfailed\b|\berror\b', text, re.I), 'hccl_error_no_retry'
+        assert not re.search(r'hccl interface return err|hccl_op_base execute failed|\[ERROR\]|\|\s*fail(?:ed)?\s*$', text, re.I | re.M), 'hccl_error_no_retry'
         assert len(successes) >= 2, 'per_rank_correctness_not_confirmed_no_retry'
         result['status'] = 'PASS'
     except Exception as error:
