@@ -1,0 +1,97 @@
+"""Read .86 RootInfo/topology and reproduce the current explicit route selection."""
+import json
+from pathlib import Path
+import subprocess
+
+REMOTE = r'''
+import hashlib,json,os,pathlib,subprocess
+def emit(value):print(json.dumps(value),flush=True)
+def objects(value,key):
+    if isinstance(value,dict):
+        if key in value:yield value
+        for child in value.values():yield from objects(child,key)
+    elif isinstance(value,list):
+        for child in value:yield from objects(child,key)
+def load(path):
+    p=pathlib.Path(path)
+    assert p.stat().st_size <= 16*1024*1024,'metadata file exceeds inspection bound'
+    raw=p.read_bytes()
+    return json.loads(raw),hashlib.sha256(raw).hexdigest()
+root_path=os.environ.get('TILEXR_UDMA_ROOTINFO_PATH') or '/etc/hccl_rootinfo.json'
+emit({'host':'90.90.93.86','read_only':True,'rootinfo_path':root_path,'rootinfo_exists':pathlib.Path(root_path).is_file(),'scope':'Host metadata only; no ACL initialization or kernel launch'})
+assert pathlib.Path(root_path).is_file(),'RootInfo missing at selected default/environment path'
+root,root_sha=load(root_path)
+paths=[v['topo_file_path'] for v in objects(root,'topo_file_path')]
+assert paths and isinstance(paths[0],str)
+topo_path=pathlib.Path(paths[0])
+emit({'rootinfo_sha256':root_sha,'topology_path':str(topo_path),'topology_exists':topo_path.is_file()})
+topo,topo_sha=load(topo_path)
+devices={}
+for value in objects(root,'device_id'):
+    if 'local_id' not in value:continue
+    did,lid=int(value['device_id']),int(value['local_id'])
+    entries=[]
+    for index,eid in enumerate(objects(value,'addr')):
+        ports=eid.get('ports')
+        assert isinstance(ports,list) and len(ports)<=32
+        entries.append({'eid_index':index,'ports':ports,'port_count':len(ports)})
+    assert did not in devices and len(entries)<=32
+    devices[did]={'device_id':did,'local_id':lid,'eid_count':len(entries),'eids':entries}
+assert devices and len(devices)<=64
+offset=min(devices)
+edges=[e for e in objects(topo,'local_a') if 'local_b' in e or 'local_b_ports' in e]
+all_a=list(objects(topo,'local_a'))
+emit({'topology_sha256':topo_sha,'device_id_offset':offset,'rootinfo_device_count':len(devices),'topology_pair_edges':len(edges),'other_local_a_records':len(all_a)-len(edges)})
+mapping={}
+for logical in range(16):
+    value=devices.get(logical+offset,devices.get(logical))
+    if value:
+        mapping[logical]=value
+        emit({'logical_device_argument':logical,**value})
+for name,group in [('within_4p',[0,1,2,3]),('same_zone_across_4p',[0,4,8,12])]:
+    routes=[]
+    for source in group:
+        for target in group:
+            if source==target:continue
+            item={'source_device':source,'target_device':target,'resolved':False}
+            if source not in mapping or target not in mapping:
+                item['reason']='device mapping absent';routes.append(item);continue
+            a,b=mapping[source]['local_id'],mapping[target]['local_id']
+            port=None
+            for edge in edges:
+                if edge.get('local_a')==a and edge.get('local_b')==b:
+                    ports=edge.get('local_a_ports',[]);port=ports[0] if ports else None;break
+                if edge.get('local_b')==a and edge.get('local_a')==b:
+                    ports=edge.get('local_b_ports',[]);port=ports[0] if ports else None;break
+            item.update(source_local_id=a,target_local_id=b,selected_port=port)
+            matches=[e for e in mapping[source]['eids'] if port in e['ports']]
+            if port is not None and len(matches)==1:item.update(resolved=True,eid_index=matches[0]['eid_index'],eid_ports=matches[0]['ports'])
+            else:item['reason']='no matching NPU-pair edge or unambiguous EID'
+            routes.append(item)
+    counts={str(source):len({r['eid_index'] for r in routes if r['source_device']==source and r['resolved']}) for source in group}
+    emit({'experiment':name,'routes':routes,'selected_distinct_eids_per_device':counts,'all_pair_routes_resolved':all(r['resolved'] for r in routes),'port_count_override_ignored_for_same_node_nonshared':True})
+result=subprocess.run(['npu-smi','info','-m'],capture_output=True,text=True,timeout=20)
+emit({'npu_mapping_query_exit':result.returncode,'npu_mapping':result.stdout[:6000],'stderr':result.stderr[:300]})
+'''
+
+
+def main():
+    artifact = Path(r'D:\7_server_check\crose-zone\TileXR-UBX-d54f5ef206e8')
+    inventory = Path.cwd() / 'tilexr86-rootinfo-clusters.json'
+    inventory.write_text(json.dumps({'version': 1, 'clusters': {'rootinfo86': {
+        'user': 'root', 'hosts': [{'name': 'node86', 'address': '90.90.93.86'}]}}}))
+    # Send non-trivial remote logic through tssh stdin; no remote file writes.
+    script = "set -eu\n/usr/bin/python3 - <<'PY_ROOTINFO'\n" + REMOTE + "\nPY_ROOTINFO\n"
+    command = ['cmd.exe', '/d', '/c', str(artifact / 'tssh/tssh.cmd'),
+               '-C', 'rootinfo86', '-c', str(inventory), '-I', '--timeout', '60', '--', 'bash', '-s']
+    result = subprocess.run(command, input=script.encode(), capture_output=True, timeout=90)
+    Path('rootinfo86.stdout').write_bytes(result.stdout)
+    Path('rootinfo86.stderr').write_bytes(result.stderr)
+    assert result.returncode == 0, 'read-only inspection failed; inspect saved rootinfo86 logs'
+    output = result.stdout.decode('utf-8')
+    assert len(result.stdout) < 50000
+    print(output, end='', flush=True)
+
+
+if __name__ == '__main__':
+    main()
