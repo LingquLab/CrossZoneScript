@@ -12,9 +12,11 @@ import sys
 parser = argparse.ArgumentParser(description="不重跑构建；只读确认两机结果，设备验证需显式开启且默认关闭。")
 parser.add_argument("--args-file", type=Path, required=True, help="candidate_commit、source_stem、inspection_id；run_device_validation 默认 false，开启时需唯一 run_id。")
 params = json.loads(parser.parse_args().args_file.read_text(encoding="utf-8"))
-assert {"candidate_commit", "source_stem", "inspection_id"} <= set(params) <= {"candidate_commit", "source_stem", "inspection_id", "run_device_validation", "run_id"}
+assert {"candidate_commit", "source_stem", "inspection_id"} <= set(params) <= {"candidate_commit", "source_stem", "inspection_id", "run_device_validation", "run_id", "source_node"}
 assert params["candidate_commit"] == "aa1db109b05620a7c72af4b9e370ef4748c91ed2"
 assert params["source_stem"] == "ccu-self-ctp-aa1db109"
+source_node = params.get("source_node")
+assert source_node in (None, "B01-CPU1", "B01-CPU2")
 assert re.fullmatch(r"ccu-self-ctp-build-inspection-r[1-9]", params["inspection_id"])
 validate = params.get("run_device_validation", False)
 assert isinstance(validate, bool)
@@ -35,14 +37,17 @@ params = json.loads(PARAMETERS)
 host = socket.gethostname()
 assert host in ('B01-CPU1', 'B01-CPU2')
 base = Path('/home/c00996840/ai/TileXR')
-source = base / 'build' / params['source_stem'] / host / 'source'
-report = {'operation':'Read saved self transport build result','hostName':host,'deviceTestsRun':False,'success':False,'source':str(source)}
+source_node = params.get('source_node',host)
+source = base / 'build' / params['source_stem'] / source_node / 'source'
+connection = __import__('os').environ.get('SSH_CONNECTION','').split()
+report = {'operation':'Read saved self transport build result','hostName':host,'serverAddress':connection[2] if len(connection)==4 else None,'deviceTestsRun':False,'success':False,'source':str(source)}
 try:
     run = source / 'run/ccu-direct-20261203-build-r1'
     saved = json.loads((run/'result.json').read_text())
     def git(path, *args):
         return subprocess.check_output(['git','-C',str(path),*args],text=True,timeout=10).strip()
-    assert saved['hostName']==host and saved['commit']==params['candidate_commit'] and saved['success']
+    assert saved['hostName']==source_node and saved['commit']==params['candidate_commit'] and saved['success']
+    report['savedHostName']=saved['hostName']
     assert saved['selfTransportRegression']['passed']
     checks = saved['selfTransportRegression']['checks']
     assert len(checks)==2 and all(row['expectedOutcomeConfirmed'] and not row['skipped'] and not row['errors'] for row in checks)
@@ -104,7 +109,9 @@ for line in result.stdout.decode("utf-8", errors="replace").splitlines():
     if row.get("operation") == "Read saved self transport build result":
         rows.append(row)
 confirmed = (result.returncode == 0 and len(rows) == 2 and all(row.get("success") for row in rows)
-             and {row.get("hostName") for row in rows} == {"B01-CPU1", "B01-CPU2"})
+             and {row.get("hostName") for row in rows} == {"B01-CPU1", "B01-CPU2"}
+             and {row.get("serverAddress") for row in rows} == {row["resolved"].get("hostname") for row in alias_evidence}
+             and len(alias_evidence) == 2 and all(row["exitCode"] == 0 for row in alias_evidence))
 full = {"operation":"Confirm saved builds and continue pending validation", "previousTransportHeaders":headers,
         "currentAliasResolution":alias_evidence,
         "previousBuildTransportExitCode":previous.get("buildTransportExitCode"),
@@ -116,7 +123,8 @@ smoke = None
 if confirmed and validate:
     args_file = state / (params["inspection_id"] + "-smoke-args.json")
     args_file.write_text(json.dumps({"run_id":params["run_id"], "force_peer_endpoints":True,
-                                    "candidate_commit":params["candidate_commit"], "source_stem":params["source_stem"]}), encoding="utf-8")
+                                    "candidate_commit":params["candidate_commit"], "source_stem":params["source_stem"],
+                                    "source_node":params.get("source_node", "B01-CPU2")}), encoding="utf-8")
     checked = subprocess.run([sys.executable,str(Path(__file__).resolve().parent/"compare_peer_endpoints.py"),
                               "--args-file",str(args_file)],capture_output=True,timeout=325)
     output.with_suffix(".smoke.stdout.log").write_bytes(checked.stdout)
@@ -128,7 +136,7 @@ if confirmed and validate:
 full["success"] = bool(ok)
 output.with_suffix(".full.json").write_text(json.dumps(full, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 summary = {key:value for key,value in full.items() if key not in ("hosts", "deviceValidation")}
-summary["hosts"] = [{key:row.get(key) for key in ("hostName","success","errorClass","detail","regression","logs")} for row in rows]
+summary["hosts"] = [{key:row.get(key) for key in ("hostName","serverAddress","savedHostName","success","errorClass","detail","regression","logs")} for row in rows]
 summary["deviceValidation"] = {key:smoke.get(key) for key in ("sourceCommit","hostName","devices","functionalValidationPassed","cleanupConfirmed","rankResults","peerEndpointPathVerified","logs","detail")} if smoke else None
 summary["savedReport"] = str(output.with_suffix(".full.json"))
 print(json.dumps(summary, ensure_ascii=False), file=sys.stdout if ok else sys.stderr)

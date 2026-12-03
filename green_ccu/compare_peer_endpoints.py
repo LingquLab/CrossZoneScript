@@ -10,7 +10,7 @@ import subprocess
 import sys
 
 
-def prepare_controller(original, run_id, commit, source_stem):
+def prepare_controller(original, run_id, commit, source_stem, source_node):
     """保留原控制器的设备、用例和清理，只改变路由开关与结果目录。"""
     expected_hash = "9e947cd27feeab729f3f29f1ae32602262fcfc5d3b7b9431becaeb22a9d2a89d"
     assert hashlib.sha256(original.encode()).hexdigest() == expected_hash, "saved controller changed; inspect before running"
@@ -24,6 +24,8 @@ def prepare_controller(original, run_id, commit, source_stem):
     assert updated.count("ccu-route-log-5ff74887") == 1
     updated = updated.replace("5ff74887831c74753f172a65dbacfcb5f0acd33a", commit).replace(
         "ccu-route-log-5ff74887", source_stem)
+    assert updated.count("/socket.gethostname()/'source'") == 1
+    updated = updated.replace("/socket.gethostname()/'source'", "/" + repr(source_node) + "/'source'")
     compile(updated, "peer-endpoints.remote.py", "exec")
     return updated
 
@@ -31,17 +33,20 @@ def prepare_controller(original, run_id, commit, source_stem):
 parser = argparse.ArgumentParser(description="固定 63 的 2/3 卡，只显式启用既有 peer 端点路径；默认不执行测试。")
 parser.add_argument("--args-file", type=Path, required=True, help="Bridge 参数：run_id、candidate_commit、source_stem 与 force_peer_endpoints=true；无默认开启值。")
 params = json.loads(parser.parse_args().args_file.read_text(encoding="utf-8"))
-assert set(params) == {"run_id", "force_peer_endpoints", "candidate_commit", "source_stem"}
+required = {"run_id", "force_peer_endpoints", "candidate_commit", "source_stem"}
+assert required <= set(params) <= required | {"source_node"}
 assert params["force_peer_endpoints"] is True, "experiment requires the explicit route switch"
 run_id = params["run_id"]
 assert re.fullmatch(r"ccu-direct-20261203-(?:peer-endpoints|self-ctp)-r[5-9]", run_id)
 commit, source_stem = params["candidate_commit"], params["source_stem"]
+source_node = params.get("source_node", "B01-CPU2")
+assert source_node in ("B01-CPU1", "B01-CPU2")
 assert re.fullmatch(r"[0-9a-f]{40}", commit) and re.fullmatch(r"ccu-[a-z0-9-]{1,60}", source_stem)
 state = Path.cwd()
 stem = state / run_id
 assert not stem.with_suffix(".remote.py").exists(), "run identity already used; do not replay"
 original = (state / "green63-ccu-wait-status-r4.remote.py").read_text(encoding="utf-8")
-updated = prepare_controller(original, run_id, commit, source_stem)
+updated = prepare_controller(original, run_id, commit, source_stem, source_node)
 stem.with_suffix(".remote.py").write_text(updated, encoding="utf-8")
 
 # 原控制器仍按原约定输出全部证据。这里只在退出后读取本轮日志，补充实际路径字段。
@@ -68,7 +73,7 @@ if socket.gethostname() == 'B01-CPU2':
     print(json.dumps({'operation':'Read forced peer endpoint experiment route','hostName':'B01-CPU2','ranks':ranks,'logs':str(run)}))
 '''
 remote = "RUN_ID = " + repr(run_id) + "\n"
-remote += "SOURCE_PATH = " + repr("/home/c00996840/ai/TileXR/build/" + source_stem + "/B01-CPU2/source") + "\n"
+remote += "SOURCE_PATH = " + repr("/home/c00996840/ai/TileXR/build/" + source_stem + "/" + source_node + "/source") + "\n"
 remote += "import json, socket, subprocess\nif socket.gethostname() == 'B01-CPU1':\n    print(json.dumps({'operation':'Peer endpoint experiment skipped','hostName':'B01-CPU1','deviceTestsRun':False}))\n    raise SystemExit(0)\nassert socket.gethostname() == 'B01-CPU2', 'unexpected host'\nassert subprocess.check_output(['git', '-C', '/home/c00996840/ai/TileXR/build/ccu-route-log-5ff74887/B01-CPU2/source', 'rev-parse', 'HEAD'], text=True, timeout=10).strip() == '5ff74887831c74753f172a65dbacfcb5f0acd33a'\n"
 remote = remote.replace("'/home/c00996840/ai/TileXR/build/ccu-route-log-5ff74887/B01-CPU2/source'", "SOURCE_PATH").replace(
     "'5ff74887831c74753f172a65dbacfcb5f0acd33a'", repr(commit))
