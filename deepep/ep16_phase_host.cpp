@@ -47,7 +47,8 @@ int main(int argc,char** argv){try{
  std::vector<uint8_t> image(size_t(file.tellg()));file.seekg(0);file.read(reinterpret_cast<char*>(image.data()),image.size());Require(bool(file),"read ELF");
  rtDevBinary_t binary{};binary.magic=0x41415246U;binary.data=image.data();binary.length=image.size();
  void* module=nullptr;Check(rtDevBinaryRegister(&binary,&module),"register ELF");
- uint64_t signature=0;Check(rtFunctionRegister(module,&signature,"ubx_ep16_phase_probe","ubx_ep16_phase_probe",0U),"register entry");
+ const char* entry=phase==4U?"ubx_ep16_entry_probe":"ubx_ep16_phase_probe";
+ uint64_t signature=0;Check(rtFunctionRegister(module,&signature,entry,entry,0U),"register entry");
  aclrtStream stream=nullptr;Check(aclrtCreateStream(&stream),"create stream");gate("initialized");
  uint64_t address=reinterpret_cast<uint64_t>(arguments);rtArgsEx_t launch{};launch.args=&address;launch.argsSize=sizeof(address);rtTaskCfgInfo_t task{};
  std::cout<<"PHASE_START rank="<<rank<<" phase="<<phase<<" tokens="<<tokens<<std::endl;

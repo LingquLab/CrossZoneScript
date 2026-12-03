@@ -28,7 +28,7 @@ p=sdk/'x86_64-linux/asc/impl/basic_api/dav_3510/kernel_operator_sync_impl.h'
 if p.exists():
  lines=p.read_text().splitlines()
  for i,line in enumerate(lines):
-  if 'void SyncAllImpl' in line:emit({'record':'target_sync','file':str(p),'line':i+1,'context':lines[i:i+9]})
+  if any(s in line for s in ('ffts_cross_core_sync','wait_flag_dev','GetBlockNumImpl')):emit({'record':'target_sync','file':str(p),'line':i+1,'context':lines[max(0,i-2):i+7]})
 make=root/'dispatch-build/CMakeFiles/ubx_dispatch_kernel.dir/build.make'
 commands=[shlex.split(s.strip()) for s in make.read_text().splitlines() if 'bisheng' in s and 'kernel/dispatch.cpp' in s and ' -c ' in s]
 assert len(commands)==1
@@ -50,12 +50,24 @@ for key in list(env):
 env.update(TILEXR_UDMA_ROOTINFO_PATH='/etc/new_hccl_rootinfo.json',TILEXR_LOG_LEVEL='info')
 env['LD_LIBRARY_PATH']=':'.join([str(runtime/'lib'),'/usr/local/Ascend/driver/lib64/driver',env.get('LD_LIBRARY_PATH','')])
 metadata={'revision':receipt['revision'],'devices':[0,1,2,3],'block_dim':36,'phase_names':['local_barriers','IPC_barriers','SIMT_UB_batch','URMA_payload_without_clock'],'hashes':{str(p):digest(p) for p in [base/'ep16_phase_kernel.cpp',base/'ep16_phase_host.cpp',base/'phase.o',base/'phase-host',runtime/'lib/libtile-comm.so']}}
+metadata['phase_names'].append('entry_without_SyncAll')
 (base/'run-receipt.json').write_text(json.dumps(metadata))
 sys.path.insert(0,str(source/'tests/hardware'))
 from control_plane import Gate,Handler,Server
 from clock_calibration import wait_group
 records=[]
-for phase in range(4):
+for phase in (4,0,1,2,3):
+ kernel=base/'phase.o'
+ if phase==0:
+  # The entry-only control has passed. Change only inference for the SyncAll A/B.
+  alternate=list(command)+['--cce-auto-infer-kernel-type=false']
+  alternate[alternate.index('-o')+1]=str(base/'no-inference_rel.o')
+  step(alternate,'no-inference-compile')
+  step([pathlib.Path(command[0]).parent/'ld.lld','-m','aicorelinux','-Ttext=0',base/'no-inference_rel.o','--static','--allow-multiple-definition','-o',base/'no-inference.o'],'no-inference-link')
+  for artifact in (base/'phase.o',base/'no-inference.o'):
+   r=subprocess.run(['readelf','-sW',str(artifact)],capture_output=True,text=True,timeout=10)
+   emit({'record':'kernel_symbols','artifact':str(artifact),'sha256':digest(artifact),'symbols':[s for s in r.stdout.splitlines() if 'ep16_phase_probe' in s or 'ep16_entry_probe' in s][:12]})
+ if phase!=4:kernel=base/'no-inference.o'
  directory=base/('phase'+str(phase));directory.mkdir()
  probe=prefix/'urma-connect-c8cda59a7ffa'
  r=subprocess.run(['/usr/bin/python3',str(probe/'ops/npu_status.py'),str(probe/'env_list.json'),'--wait-timeout','120','--interval','5'],capture_output=True,text=True,timeout=155)
@@ -63,7 +75,7 @@ for phase in range(4):
  emit({'stage':'occupancy','phase':phase,'checked_at':occupancy.get('checked_at'),'summary':occupancy.get('summary')})
  assert r.returncode==0 and occupancy.get('safe_to_use'),'server busy/unknown; phase not launched'
  port=21200+phase;comm_port=21300+phase*40
- commands=[('rank'+str(rank),[str(base/'phase-host'),str(rank),str(rank),str(comm_port),str(port),str(base/'phase.o'),str(phase),'1']) for rank in range(4)]
+ commands=[('rank'+str(rank),[str(base/'phase-host'),str(rank),str(rank),str(comm_port),str(port),str(kernel),str(phase),'1']) for rank in range(4)]
  failure=None
  with Server(('127.0.0.1',port),Handler) as server:
   server.gate=Gate(str(port),4);thread=threading.Thread(target=server.serve_forever,daemon=True);thread.start()

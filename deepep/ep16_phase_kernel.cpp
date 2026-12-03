@@ -36,3 +36,17 @@ extern "C" __global__ __aicore__ void ubx_ep16_phase_probe(GM_ADDR address) {
     if((phase==1U||phase==3U)&&core==0U)WaitFirstHopPeers(args,signals.Get<uint8_t>(),ubx::kFirstHopReadyBytes);
     AscendC::SyncAll<true>();
 }
+
+// Same argument DMA and record DMA as phase0, with no cross-core synchronization.
+extern "C" __global__ __aicore__ void ubx_ep16_entry_probe(GM_ADDR address) {
+    AscendC::TPipe pipe;
+    AscendC::TBuf<AscendC::QuePosition::VECCALC> arguments,buffer;
+    pipe.InitBuffer(arguments,sizeof(ubx::FirstHopExchangeArgs));pipe.InitBuffer(buffer,ubx::kFirstHopWqeUbBytes);
+    DispatchArguments parameters(arguments.Get<uint8_t>(),pipe);
+    parameters.Begin<ubx::FirstHopExchangeArgs>(address);parameters.Finish();
+    const auto args=parameters.Load<ubx::FirstHopExchangeArgs>(0U);
+    const uint32_t core=AscendC::GetBlockIdx();
+    const auto w=buffer.Get<uint8_t>();const auto words=w.ReinterpretCast<uint64_t>();
+    words.SetValue(0,core);words.SetValue(1,args.reserved[0]);words.SetValue(2,0x12345678U);words.SetValue(3,36U);
+    WriteGm(args.timings+core*128U,w,32U);
+}
