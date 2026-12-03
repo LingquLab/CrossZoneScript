@@ -77,7 +77,11 @@ def main():
         with tarfile.open(package,'w') as archive:
             for item in repositories:
                 archive.add(work/item['bundle'],arcname=item['bundle'],recursive=False)
-        package_hash=hashlib.sha256(package.read_bytes()).hexdigest()
+        digest=hashlib.sha256()
+        with package.open('rb') as incoming:
+            for chunk in iter(lambda:incoming.read(1048576),b''):
+                digest.update(chunk)
+        package_hash=digest.hexdigest()
         remote_package='/home/c00996840/ai/ArcVexa/.arcvexa/packages/git/backends-ca2f192.tar'
         payload=dict(commit=COMMIT,proxy=PROXY,package=remote_package,package_sha256=package_hash,repositories=repositories)
         (base/'arcvexa-backend-source-preparation.json').write_text(json.dumps(payload,indent=2),encoding='utf-8')

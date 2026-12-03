@@ -17,7 +17,11 @@ def main():
     assert PREPARATION['commit']=='ca2f19228625c9fab77c9e232b1b62caff2ae24b'
     package=Path(PREPARATION['package'])
     assert package.parent==root/'.arcvexa/packages/git'
-    assert hashlib.sha256(package.read_bytes()).hexdigest()==PREPARATION['package_sha256']
+    digest=hashlib.sha256()
+    with package.open('rb') as incoming:
+        for chunk in iter(lambda:incoming.read(1048576),b''):
+            digest.update(chunk)
+    assert digest.hexdigest()==PREPARATION['package_sha256']
     work=Path(tempfile.mkdtemp(prefix='backend-seed-',dir=package.parent))
     allowed={item['bundle'] for item in PREPARATION['repositories']}
     with tarfile.open(package) as archive:
