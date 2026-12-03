@@ -66,6 +66,8 @@ def main():
                 r'fatal error:|error:|CMake Error|undefined reference|No rule to make target', line)]
             first = indices[0] if indices else max(0, len(lines) - 3)
             status['first_error'] = [line[:260] for line in lines[first:first + 4]]
+            status['compile_errors'] = [line[:300] for line in lines if re.search(
+                r'fatal error:|error:|CMake Error|undefined reference', line)][:6]
             raise RuntimeError(stage + ' exited ' + str(code))
 
     protected = [source / p for p in ['CMakeLists.txt', 'src/ep/CMakeLists.txt',
