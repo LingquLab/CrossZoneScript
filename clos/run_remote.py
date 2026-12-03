@@ -73,6 +73,7 @@ def main(args):
                                            env=env, stdout=stream, stderr=subprocess.STDOUT,
                                            stdin=subprocess.DEVNULL, start_new_session=True)
                 processes.append(process)
+            case['rank_pids'] = [process.pid for process in processes]
             deadline = time.monotonic() + 70
             while any(process.poll() is None for process in processes):
                 assert time.monotonic() < deadline, 'functional_case_timeout'
@@ -125,7 +126,8 @@ def main(args):
         result['diagnostic'] = []
         for path in sorted(root.glob('case-*-rank-*.log')):
             selected = [line[:450] for line in path.read_text(errors='replace').splitlines() if re.search(r'ERROR|failed|CLOS|success|ret=', line, re.IGNORECASE)]
-            result['diagnostic'].append({'log': path.name, 'selected_tail': selected[-6:]})
+            first_errors = [line for line in selected if re.search(r'ERROR|failed|ret=207000', line, re.I)]
+            result['diagnostic'].append({'log': path.name, 'first_errors': first_errors[:5], 'selected_tail': selected[-6:]})
     finally:
         for lock in reversed(locks):
             fcntl.flock(lock, fcntl.LOCK_UN)
