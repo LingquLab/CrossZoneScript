@@ -1,0 +1,35 @@
+"""One rank of an explicitly checked, small AllGather smoke test."""
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+
+WORK = Path(__file__).resolve().parent
+ROOT = WORK.parent
+binary = ROOT / 'hccltest-build-1/src/bin/all_gather_test'
+assert hashlib.sha256(binary.read_bytes()).hexdigest() == 'e76c5ed9dfe459be781b7b257e1ac4457e44a4b20f8b9b31fcdffa7a501932ee'
+rank = int(os.environ['OMPI_COMM_WORLD_RANK'])
+local_rank = int(os.environ['OMPI_COMM_WORLD_LOCAL_RANK'])
+record = {'rank': rank, 'local_rank': local_rank, 'size': int(os.environ['OMPI_COMM_WORLD_SIZE']), 'test_exit': None, 'correctness_requested': True, 'accelerator': 'aicpu', 'datatype': 'int32', 'input_bytes_per_rank': 4096, 'output_bytes_per_rank': 65536, 'warmup': 1, 'iterations': 3}
+command = [str(binary), '-b', '65536', '-e', '65536', '-d', 'int32', '-p', '8', '-w', '1', '-n', '3', '-c', '1', '-t', '1', '-a', 'aicpu']
+stdout_path = WORK / ('hccl-rank-' + str(rank) + '.stdout')
+stderr_path = WORK / ('hccl-rank-' + str(rank) + '.stderr')
+try:
+    with stdout_path.open('wb') as out, stderr_path.open('wb') as err:
+        child = subprocess.Popen(command, stdout=out, stderr=err, stdin=subprocess.DEVNULL)
+        try:
+            record['test_exit'] = child.wait(timeout=90)
+        except subprocess.TimeoutExpired:
+            child.kill()
+            child.wait(timeout=5)
+            record['test_exit'] = 124
+    if rank == 0:
+        text = stdout_path.read_text(errors='replace')
+        record['numeric_result_rows'] = [line.split()[:20] for line in text.splitlines() if re.match(r'^\s*65536\s+', line)][:3]
+        record['result_headers'] = [line.strip()[:250] for line in text.splitlines() if 'time' in line.lower() and ('bw' in line.lower() or 'count' in line.lower())][:3]
+        record['result_markers'] = {key: key in text.lower() for key in ('success', 'failed', 'mismatch', 'out of bounds')}
+finally:
+    (WORK / ('rank-' + str(rank) + '.json')).write_text(json.dumps(record))
+raise SystemExit(record['test_exit'] if record['test_exit'] is not None else 1)

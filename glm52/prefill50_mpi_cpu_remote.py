@@ -19,7 +19,7 @@ import time
 
 ROOT = Path('/home/ma-user/.cache/glm52-prefill-f0e03742')
 RUN = ROOT / 'prefill50-20261202-1/baseline-20261203-3'
-WORK = ROOT / 'mpi-cpu-probe-3'
+WORK = Path(__file__).resolve().parent
 ORTED = '/usr/local/openmpi/bin/orted'
 PYTHON = '/home/ma-user/anaconda3/envs/PyTorch-2.10.0/bin/python3'
 
@@ -142,7 +142,9 @@ def owned_processes():
             args = (entry / 'cmdline').read_bytes().decode().split('\0')[:-1]
             daemon = str(WORK / 'mpi-tmp') in args and str((entry / 'exe').resolve()) == ORTED
             rank = str(WORK / 'rank_probe.py') in args
-            if daemon or rank:
+            binary = str((entry / 'exe').resolve()) == str(ROOT / 'hccltest-build-1/src/bin/all_gather_test')
+            marked = binary and ('GLM52_MPI_OWNED_RUN=' + str(WORK)).encode() in (entry / 'environ').read_bytes().split(b'\0')
+            if daemon or rank or marked:
                 stat = (entry / 'stat').read_text().rsplit(')', 1)[1].split()
                 if stat[0] != 'Z':
                     found.append((int(entry.name), stat[19]))
@@ -185,14 +187,14 @@ def rpc(config, operation, **fields):
 
 def server(config):
     launches = 0
-    result = {'kernel_launch': False, 'rank': 1}
+    result = {'kernel_launch_requested': bool(config.get('kernel_launch_requested')), 'rank': 1}
     try:
         with socket.socket() as listener:
             listener.bind(('4.30.12.153', config['port']))
             listener.listen(4)
-            listener.settimeout(110)
+            listener.settimeout(170)
             (WORK / 'server-ready.json').write_text(json.dumps({'pid': os.getpid(), 'port': config['port']}))
-            deadline = time.monotonic() + 110
+            deadline = time.monotonic() + 170
             while time.monotonic() < deadline:
                 listener.settimeout(max(0.1, deadline - time.monotonic()))
                 connection, address = listener.accept()
@@ -248,7 +250,7 @@ def launch(config):
             if time.monotonic() > deadline:
                 raise TimeoutError('relay not ready')
             time.sleep(0.3)
-    result = {'kernel_launch': False, 'observed_unix': time.time()}
+    result = {'kernel_launch_requested': bool(config.get('kernel_launch_requested')), 'observed_unix': time.time()}
     try:
         env = os.environ.copy()
         env['PATH'] = '/usr/local/openmpi/bin:' + env.get('PATH', '')
@@ -257,7 +259,7 @@ def launch(config):
         with (WORK / 'launcher.stdout').open('wb') as out, (WORK / 'launcher.stderr').open('wb') as err:
             child = subprocess.Popen(command, env=env, stdin=subprocess.DEVNULL, stdout=out, stderr=err, start_new_session=True)
             try:
-                code = child.wait(timeout=55)
+                code = child.wait(timeout=120 if config.get('kernel_launch_requested') else 55)
             except subprocess.TimeoutExpired:
                 os.killpg(child.pid, signal.SIGTERM)
                 try:
@@ -275,7 +277,8 @@ def launch(config):
             records = result.get('records', []) + result.get('peer', {}).get('records', [])
             rank_layout = sorted((x['rank'], x['local_rank'], x['size']) for x in records)
             expected = [(rank, rank % 8, 16) for rank in range(16)]
-            result['status'] = 'PASS' if result.get('launcher_exit') == 0 and rank_layout == expected and result['cleanup']['remaining_task_processes'] == 0 and result.get('peer', {}).get('cleanup', {}).get('remaining_task_processes') == 0 else 'FAIL'
+            workload_ok = all(x.get('test_exit', 0) == 0 for x in records)
+            result['status'] = 'PASS' if result.get('launcher_exit') == 0 and rank_layout == expected and workload_ok and result['cleanup']['remaining_task_processes'] == 0 and result.get('peer', {}).get('cleanup', {}).get('remaining_task_processes') == 0 else 'FAIL'
             (WORK / 'client-result.json').write_text(json.dumps(result))
     print(json.dumps(result))
     return result['status'] == 'PASS'
@@ -285,6 +288,16 @@ def main():
     config = json.loads((WORK / 'config.json').read_text())
     receipt = json.loads((RUN / 'launch-receipt.json').read_text())
     assert hashlib.sha256(Path('/proc/sys/kernel/random/boot_id').read_bytes().strip()).hexdigest() == receipt['boot_sha256']
+    if config.get('kernel_launch_requested'):
+        setup = 'source /usr/local/Ascend/cann-9.2.2/set_env.sh >/dev/null 2>&1\nexec /usr/bin/env -0'
+        environment = subprocess.run(['/bin/bash', '--noprofile', '--norc', '-c', setup], capture_output=True, timeout=15, check=True).stdout
+        for entry in environment.split(b'\0'):
+            if b'=' not in entry:
+                continue
+            name, value = entry.decode().split('=', 1)
+            if name in ('PATH', 'LD_LIBRARY_PATH', 'PYTHONPATH') or name.startswith(('ASCEND_', 'CANN_', 'HCCL_', 'TOOLCHAIN_')):
+                os.environ[name] = value
+        os.environ.update({'LD_LIBRARY_PATH': '/usr/local/Ascend/driver/lib64/driver:/usr/local/openmpi/lib:' + os.environ.get('LD_LIBRARY_PATH', ''), 'HCCL_IF_IP': config['ip'], 'HCCL_SOCKET_IFNAME': 'ens0f0', 'HCCL_CONNECT_TIMEOUT': '40', 'HCCL_EXEC_TIMEOUT': '40', 'HCCL_BUFFSIZE': '2048', 'GLM52_MPI_OWNED_RUN': str(WORK)})
     if sys.argv[1:] == ['server']:
         server(config)
         return True
@@ -301,7 +314,7 @@ if __name__ == '__main__':
     except Exception as error:
         import traceback
         frames = traceback.extract_tb(error.__traceback__)
-        result = {'status': 'FAIL', 'kernel_launch': False, 'error_class': type(error).__name__, 'locations': [{'function': f.name, 'line': f.lineno} for f in frames if f.filename == __file__][-3:], 'cleanup': cleanup()}
+        result = {'status': 'FAIL', 'kernel_launch_requested': bool(json.loads((WORK / 'config.json').read_text()).get('kernel_launch_requested')), 'error_class': type(error).__name__, 'locations': [{'function': f.name, 'line': f.lineno} for f in frames if f.filename == __file__][-3:], 'cleanup': cleanup()}
         try:
             result['exports'] = export_status()
         except Exception as export_error:
