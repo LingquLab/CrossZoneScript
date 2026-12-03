@@ -2,8 +2,8 @@
 import json,pathlib,subprocess
 from common import scp
 root=pathlib.Path(r'D:\7_server_check\crose-zone\TileXR-UBX-d54f5ef206e8')
-work=pathlib.Path.cwd()/'ep16-phase-probes-v5';work.mkdir()
-base='/root/cross-zone/f64d4494-df67-4390-94f1-cee9a1436f69/tilexr-ep16-batch-7081ebe3e853/phase-probes-v5'
+work=pathlib.Path.cwd()/'ep16-phase-probes-v6';work.mkdir()
+base='/root/cross-zone/f64d4494-df67-4390-94f1-cee9a1436f69/tilexr-ep16-batch-7081ebe3e853/phase-probes-v6'
 def remote(script,label,timeout):
  argv=['cmd.exe','/d','/c',str(root/'tssh/tssh.cmd'),'-C','ep16compile','-c','ep16-recompile-93ae1be5cb0f/clusters.json','-I','--timeout',str(timeout),'--','bash','-s']
  r=subprocess.run(argv,input=script.encode(),capture_output=True,timeout=timeout+30)

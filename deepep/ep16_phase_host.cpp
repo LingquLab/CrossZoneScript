@@ -57,7 +57,14 @@ int main(int argc,char** argv){try{
  std::vector<uint8_t> output(36U*128U);Check(aclrtMemcpy(output.data(),output.size(),records,output.size(),ACL_MEMCPY_DEVICE_TO_HOST),"read records");
  for(unsigned core=0;core<36;++core){
   const auto* bytes=output.data()+core*128U;
-  if(phase==2U){
+  if(phase==5U||phase==6U){
+   const auto* words=reinterpret_cast<const uint32_t*>(bytes);
+   for(unsigned i=0;i<32U;++i){
+    unsigned expected=phase==5U?i+1U:(i<16U?i*11U+3U:(i==16U?2U:(i==18U?0x1000U:(i==20U?0x4000U:0U))));
+    if(words[i]!=expected){std::cerr<<"VF_VALUE rank="<<rank<<" core="<<core<<" word="<<i<<" actual="<<words[i]<<" expected="<<expected<<std::endl;}
+    Require(words[i]==expected,"VF argument or constant mismatch");
+   }
+  }else if(phase==2U){
    const auto* first=reinterpret_cast<const TileXR::UDMASqeCtx*>(bytes);
    const auto* last=reinterpret_cast<const TileXR::UDMASqeCtx*>(bytes+64U);
    const auto* sge0=reinterpret_cast<const TileXR::UDMASgeCtx*>(bytes+sizeof(TileXR::UDMASqeCtx));

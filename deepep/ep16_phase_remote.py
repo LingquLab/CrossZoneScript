@@ -16,11 +16,6 @@ def step(argv,label):
  assert r.returncode==0,label+' failed'
 # The preceding probe's exception PC resolved to the generated mix_aic entry.
 sdk=pathlib.Path('/usr/local/Ascend/cann-9.3.0')
-for p in sorted(pathlib.Path('/root/ascend/log/debug/plog').glob('plog-*_202612032356*'))[-4:]:
- text=p.read_text(errors='replace')[-150000:]
- if 'phase-host' not in text:continue
- relevant=[s for s in text.splitlines() if '[ERROR]' in s]
- emit({'record':'previous_SIMT_exception','path':str(p),'evidence':[s[:1000] for s in relevant[:5]]})
 make=root/'dispatch-build/CMakeFiles/ubx_dispatch_kernel.dir/build.make'
 commands=[shlex.split(s.strip()) for s in make.read_text().splitlines() if 'bisheng' in s and 'kernel/dispatch.cpp' in s and ' -c ' in s]
 assert len(commands)==1
@@ -30,7 +25,6 @@ command[command.index('-o')+1]=str(base/'phase_rel.o')
 command.insert(1,'-I'+str(source/'kernel'))
 assert '--npu-arch=dav-3510' in command
 command.remove('--npu-arch=dav-3510')
-command.append('--cce-auto-sync')
 (base/'compile-command.json').write_text(json.dumps(command))
 step(command,'kernel-compile')
 step([pathlib.Path(command[0]).parent/'ld.lld','-m','aicorelinux','-Ttext=0',base/'phase_rel.o','--static','--allow-multiple-definition','-o',base/'phase.o'],'kernel-link')
@@ -51,12 +45,13 @@ env.update(TILEXR_UDMA_ROOTINFO_PATH='/etc/new_hccl_rootinfo.json',TILEXR_LOG_LE
 env['LD_LIBRARY_PATH']=':'.join([str(runtime/'lib'),'/usr/local/Ascend/driver/lib64/driver',env.get('LD_LIBRARY_PATH','')])
 metadata={'revision':receipt['revision'],'devices':[0,1,2,3],'block_dim':36,'phase_names':['local_barriers','IPC_barriers','SIMT_UB_batch','URMA_payload_without_clock'],'hashes':{str(p):digest(p) for p in [base/'ep16_phase_kernel.cpp',base/'ep16_phase_host.cpp',base/'phase.o',base/'phase-host',runtime/'lib/libtile-comm.so']}}
 metadata['phase_names'].append('entry_without_SyncAll')
+metadata['phase_names'].extend(['VF_constant_store','VF_bounded_context_load'])
 (base/'run-receipt.json').write_text(json.dumps(metadata))
 sys.path.insert(0,str(source/'tests/hardware'))
 from control_plane import Gate,Handler,Server
 from clock_calibration import wait_group
 records=[]
-for phase in (2,3):
+for phase in (5,6,2,3):
  kernel=base/'phase.o'
  directory=base/('phase'+str(phase));directory.mkdir()
  probe=prefix/'urma-connect-c8cda59a7ffa'
