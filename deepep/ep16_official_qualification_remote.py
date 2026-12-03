@@ -57,7 +57,7 @@ for devices in ([0,1,2,3],[0,4,8,12]):
  (directory/'result.json').write_text(json.dumps(result))
  emit({'stage':'official_qualification','devices':devices,'exit_code':status,'timed_out':timed_out,'ranks':ranks,'launcher_tail':result['launcher_tail'],'saved':str(directory)})
  assert status==0 and not timed_out,'official baseline failed; stop operator-side debugging'
- assert not any(re.search(r'\[ERROR\]|check\w*\s+(?:failed|fail)|mismatch|verification failed', '\n'.join(rank['evidence']),re.I) for rank in ranks),'official correctness reported a failure; stop operator-side debugging'
+ assert not any(re.search(r'\[ERROR\]|\bfailed\b|mismatch|invalid data', '\n'.join(rank['evidence'])+'\n'+rank['tail'],re.I) for rank in ranks),'official test reported a failure; stop operator-side debugging'
  # Correctness is assessed from the retained per-rank evidence, never from exit alone.
  if any(not rank['evidence'] for rank in ranks):
   emit({'stage':'correctness_evidence','state':'requires_log_assessment'})
