@@ -1,4 +1,4 @@
-"""Benchmark 16 EP16 forwarders and compare their transfer windows to 40."""
+"""Benchmark EP16 forwarders and compare transfer windows with a saved run."""
 import argparse
 import json
 from pathlib import Path
@@ -25,18 +25,32 @@ def run(args):
     report = ep16_performance.run(dict(args, profile_mode="full"))
     sizes = args["batch_sizes"]
     cases = report["cases"]
-    current = bandwidth(report["host"], report["revision"], 16, {bs: cases[bs][4] for bs in sizes})
-    reference = bandwidth(report["host"], REFERENCE, 40, {bs: REFERENCE_EVENTS[bs] for bs in sizes})
+    forwarders = args.get("forwarders", 16)
+    reference_forwarders = args.get("reference_forwarders", 40)
+    reference_revision = args.get("reference_revision", REFERENCE)
+    destination = Path(args["destination"])
+    reference_counts = {bs: REFERENCE_EVENTS[bs] for bs in sizes}
+    if "reference_destination" in args:
+        reference_root = Path(args["reference_destination"])
+        for bs in sizes:
+            saved = json.loads((reference_root / f"bs{bs}.json").read_bytes())
+            active = json.loads((destination / f"bs{bs}.json").read_bytes())
+            assert (saved["revision"], saved["host"], saved["profile_mode"], saved["passed"]) == (
+                reference_revision, report["host"], "full", True)
+            assert saved["route_sha256"] == active["route_sha256"]
+            reference_counts[bs] = saved["event_count"]
+    current = bandwidth(report["host"], report["revision"], forwarders, {bs: cases[bs][4] for bs in sizes})
+    reference = bandwidth(report["host"], reference_revision, reference_forwarders, reference_counts)
     comparison = {}
     for bs in sizes:
         active, prior = current[str(bs)], reference[str(bs)]
         assert (active["remote_rows"], active["all_rows"]) == (prior["remote_rows"], prior["all_rows"])
-        comparison[bs] = dict(sender16=active["stages"][0], sender40=prior["stages"][0])
-    result = dict(revisions=[report["revision"], REFERENCE], profile_mode="full",
+        comparison[bs] = {f"sender{forwarders}": active["stages"][0], f"sender{reference_forwarders}": prior["stages"][0]}
+    result = dict(revisions=[report["revision"], reference_revision], profile_mode="full",
                   latency_columns=report["columns"][:4], latency_us={bs: cases[bs][:4] for bs in sizes},
                   forwarding_columns=["window_mean_us", "remote_payload_GBps_per_rank"],
                   forwarding=comparison, directory=report["green_results"])
-    (Path(args["destination"]) / "forwarder-comparison.json").write_text(json.dumps(result, indent=2), encoding="utf-8")
+    (destination / "forwarder-comparison.json").write_text(json.dumps(result, indent=2), encoding="utf-8")
     return result
 
 
