@@ -12,21 +12,25 @@ OUTPUT = Path("udma-rootinfo.json")
 TYPES = Counter()
 
 
-def legacy_ipv4(item):
-    if not isinstance(item, dict) or "backup_addr" not in item or item.get("addr_type") == "EID":
-        return False
+def network_address_version(item):
+    if not isinstance(item, dict) or str(item.get("addr_type", "")).upper() == "EID":
+        return None
+    address = item.get("addr")
+    if not isinstance(address, str):
+        return None
     try:
-        return ipaddress.ip_address(item.get("addr")).version == 4
+        return ipaddress.ip_address(address).version
     except ValueError:
-        return False
+        return None
 
 
 def adapt(node):
     if isinstance(node, list):
         result = []
         for item in node:
-            if legacy_ipv4(item):
-                TYPES["legacy_ipv4"] += 1
+            version = network_address_version(item)
+            if version is not None:
+                TYPES[f"ipv{version}"] += 1
             else:
                 result.append(adapt(item))
         return result
@@ -41,6 +45,11 @@ def adapt(node):
                 and all(isinstance(port, str) and port for port in node["ports"])
             )
             TYPES["eid" if valid else "other_address"] += 1
+            if not valid:
+                address = str(node["addr"])
+                category = str(node.get("addr_type", "missing"))
+                category = category if re.fullmatch("[a-zA-Z0-9_-]{1,20}", category) else "unknown"
+                TYPES[f"unsupported_{category}_length_{len(address)}"] += 1
         return {name: adapt(value) for name, value in node.items()}
     return node
 
@@ -49,5 +58,9 @@ document = adapt(json.loads(SOURCE.read_text()))
 print("rootinfo=" + json.dumps(TYPES, sort_keys=True))
 if TYPES["other_address"] or TYPES["devices"] < 8 or TYPES["eid"] < 8:
     raise SystemExit("RootInfo contains unsupported entries or lacks the requested device EIDs")
-with OUTPUT.open("x", encoding="utf-8") as stream:
-    json.dump(document, stream)
+if OUTPUT.exists():
+    if json.loads(OUTPUT.read_text()) != document:
+        raise SystemExit("RootInfo changed after the job-local copy was prepared")
+else:
+    with OUTPUT.open("x", encoding="utf-8") as stream:
+        json.dump(document, stream)

@@ -15,7 +15,7 @@ ROOT = Path(__file__).resolve().parent
 SOURCE = ROOT / "source"
 RANK0 = "141.62.19.18"
 SET_ENV = "/usr/local/Ascend/cann-9.2.0/set_env.sh"
-REVISION = "636f658f051fdb2f9965275a93ae3fac0d9c2718"
+REVISION = "a0e240c6ce3c9e5fd05defa3fc2b5bde5b21a9d6"
 BENCHMARK = SOURCE / "tests/moonep_combine_ht/perf_suite/EP16/run.py"
 
 

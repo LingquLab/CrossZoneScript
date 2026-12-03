@@ -12,8 +12,9 @@ import paramiko
 
 from deploy import connect, run
 from dpapi import dpapi_transform
-from resume_deploy import DEPLOYMENT, FIRST, SECOND
+from resume_deploy import FIRST, SECOND
 
+DEPLOYMENT = "/var/tmp/tilexr-ep16-1fe52041/ep16-deploy-c2f5bbe4e6"
 HOST_NAMES = ("B01-CPU1", "B01-CPU2")
 SOURCE = Path(__file__).resolve().parent
 
@@ -22,7 +23,7 @@ def install(host, credentials):
     try:
         with connect(host, credentials[host]) as client, client.open_sftp() as sftp:
             sftp.get_channel().settimeout(30)
-            for name in ("hydra_launch.py", "run_suite.py"):
+            for name in ("hydra_launch.py", "run_suite.py", "prepare_rootinfo.py"):
                 path = f"{DEPLOYMENT}/{name}"
                 staging = path + ".staged"
                 with sftp.open(staging, "wb") as stream:
@@ -33,7 +34,10 @@ def install(host, credentials):
                 stream.write(json.dumps(HOST_NAMES).encode("ascii"))
             with sftp.open(f"{DEPLOYMENT}/ep16.hostfile", "wb") as stream:
                 stream.write(f"{FIRST} slots=8\n{SECOND} slots=8\n".encode("ascii"))
-        return {"host": host, "status": "ready"}
+            command = f"cd {shlex.quote(DEPLOYMENT)} && python3 prepare_rootinfo.py"
+            status, evidence = run(client, command, 20)
+        return {"host": host, "status": "ready" if not status else "rootinfo",
+                "rootinfo": evidence.splitlines()[:4]}
     except (OSError, ValueError, KeyError, paramiko.SSHException) as error:
         return {"host": host, "status": type(error).__name__}
 

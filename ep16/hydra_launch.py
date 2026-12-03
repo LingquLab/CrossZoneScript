@@ -50,6 +50,7 @@ def worker(total, per_host, expected, command):
         raise RuntimeError(f"unexpected Hydra rank mapping: {rank=} {size=} {hostname=}")
     env = {
         **os.environ,
+        "TILEXR_UDMA_ROOTINFO_PATH": str(ROOT / "udma-rootinfo.json"),
         "OMPI_COMM_WORLD_RANK": str(rank),
         "OMPI_COMM_WORLD_SIZE": str(size),
         "OMPI_COMM_WORLD_LOCAL_RANK": str(rank % per_host),
