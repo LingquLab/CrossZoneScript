@@ -66,7 +66,7 @@ def drop_non_udma_addresses(node):
     elif isinstance(node, list):
         node[:] = [child for child in node if not (
             isinstance(child, dict) and isinstance(child.get("addr"), str)
-            and re.fullmatch(r"[0-9A-Fa-f]{12}", child["addr"]))]
+            and len(child["addr"]) == 12)]
         for child in node:
             drop_non_udma_addresses(child)
 
@@ -76,7 +76,8 @@ def rootinfo_for_direct_links(path):
     ranks = {int(rank["device_id"]): rank for rank in values_with_key(info, "device_id")}
     for rank in ranks.values():
         eids = list(values_with_key(rank, "addr"))
-        assert eids and all(re.fullmatch(r"[0-9A-Fa-f]{32}", entry["addr"]) for entry in eids)
+        if not eids or any(not re.fullmatch(r"[0-9A-Fa-f]{32}", entry["addr"]) for entry in eids):
+            raise RuntimeError(f"invalid remaining EID entries for device {rank['device_id']}")
         single_ports = [entry["ports"][0] for entry in eids if len(entry["ports"]) == 1]
         assert len(single_ports) == len(set(single_ports)), "ambiguous single-port EIDs"
         for entry in eids:
