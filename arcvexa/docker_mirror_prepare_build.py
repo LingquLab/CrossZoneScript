@@ -9,23 +9,23 @@ import docker_green
 from docker_mirror_candidate_refresh import MIRROR_CANDIDATE
 
 
-def main():
+def main(candidate=MIRROR_CANDIDATE, previous_candidate=None):
     parser = docker_green.Parser(description=__doc__)
     parser.add_argument("--args-file", type=Path, help="Bridge参数JSON，仅接受空对象；不运行NPU用例")
     args = parser.parse_args()
     if args.args_file:
         assert json.loads(args.args_file.read_text(encoding="utf-8")) == {}
-    report = dict(status="failed", phase="prepare_build", candidate=MIRROR_CANDIDATE, npu_tests_run=False, steps=[])
+    report = dict(status="failed", phase="prepare_build", candidate=candidate, npu_tests_run=False, steps=[])
     stage = "refresh_fixed_sources"
     try:
-        previous = refresh.NEW_CANDIDATE
-        refresh.NEW_CANDIDATE = MIRROR_CANDIDATE
+        previous = previous_candidate or refresh.NEW_CANDIDATE
+        refresh.NEW_CANDIDATE = candidate
         with contextlib.redirect_stdout(io.StringIO()) as output:
             code = refresh.main(previous_candidate=previous)
         report["steps"].append(json.loads(output.getvalue()))
         if code == 0:
             stage = "build_with_verified_miniconda_url"
-            docker_green.CANDIDATE = MIRROR_CANDIDATE
+            docker_green.CANDIDATE = candidate
             with contextlib.redirect_stdout(io.StringIO()) as output:
                 code = docker_green.main("build", base_image="arcvexa-base:ubuntu24.04-arm64-0441d7a15b4d",
                     miniconda_url="https://mirrors.tuna.tsinghua.edu.cn/anaconda/miniconda/Miniconda3-latest-Linux-aarch64.sh")
