@@ -1,7 +1,6 @@
 """复用已保存的双卡控制器，仅显式切换 peer 端点路径并保存独立结果。"""
 
 import argparse
-import ast
 import hashlib
 import json
 import os
@@ -13,24 +12,8 @@ import sys
 
 def prepare_controller(original, run_id):
     """保留原控制器的设备、用例和清理，只改变路由开关与结果目录。"""
-    tree = ast.parse(original)
-    gates = [node for node in tree.body if isinstance(node, ast.If)
-             and isinstance(node.test, ast.Compare)
-             and isinstance(node.test.left, ast.Name) and node.test.left.id == "host"
-             and len(node.test.ops) == 1 and isinstance(node.test.ops[0], ast.NotEq)
-             and isinstance(node.test.comparators[0], ast.Constant)
-             and node.test.comparators[0].value == "B01-CPU2"]
-    assert len(gates) == 1, "saved controller must gate the workload to B01-CPU2"
-    assert any(isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
-               and isinstance(node.func.value, ast.Name) and node.func.value.id == "sys"
-               and node.func.attr == "exit" for node in ast.walk(gates[0]))
-    device_assignments = [node for node in tree.body if isinstance(node, ast.Assign)
-                          and any(isinstance(target, ast.Name) and target.id == "devices"
-                                  for target in node.targets)]
-    assert len(device_assignments) == 1 and ast.literal_eval(device_assignments[0].value) == [2, 3]
-    assert "ccu-route-log-5ff74887" in original
-    assert "preOccupancy" in original and "postOccupancy" in original
-    assert "cleanupConfirmed" in original
+    expected_hash = "9e947cd27feeab729f3f29f1ae32602262fcfc5d3b7b9431becaeb22a9d2a89d"
+    assert hashlib.sha256(original.encode()).hexdigest() == expected_hash, "saved controller changed; inspect before running"
     assert original.count("env.update(") == 1
     assert "TILEXR_CCU_DIRECT_FORCE_PEER_ENDPOINTS" not in original
     old_id = "ccu-direct-20261203-diagnostic-r4"
@@ -73,13 +56,13 @@ if socket.gethostname() == 'B01-CPU2':
         ranks.append({'rank':rank, 'endpointCreation':endpoints[:4],
                       'peerEndpointImports':sum('peerEndpoint imported' in line for line in lines),
                       'legacyChannelExports':sum('endpointRoute channelRoute' in line for line in lines),
-                      'resourceChannelInstalls':sum('resourceChannel' in line and 'ret=0' in line for line in lines),
+                      'resourceChannelInstalls':sum('relay resourceChannel ' in line for line in lines),
                       'waitErrorStatuses':[{key:int(value) for key,value in re.findall(r'\b(rank|epoch|ret|deviceStatus|executionError)=(-?[0-9]+)', line)} for line in lines if line.startswith('routed_wait_error ')][:2],
                       'cleanupMarkers':[line[:180] for line in lines if line.startswith(('routed_context_cleanup ', 'routed_exit '))][:3]})
     print(json.dumps({'operation':'Read forced peer endpoint experiment route','hostName':'B01-CPU2','ranks':ranks,'logs':str(run)}))
 '''
 remote = "RUN_ID = " + repr(run_id) + "\n"
-remote += "import socket, subprocess\nif socket.gethostname() == 'B01-CPU2':\n    assert subprocess.check_output(['git', '-C', '/home/c00996840/ai/TileXR/build/ccu-route-log-5ff74887/B01-CPU2/source', 'rev-parse', 'HEAD'], text=True, timeout=10).strip() == '5ff74887831c74753f172a65dbacfcb5f0acd33a'\n"
+remote += "import json, socket, subprocess\nif socket.gethostname() == 'B01-CPU1':\n    print(json.dumps({'operation':'Peer endpoint experiment skipped','hostName':'B01-CPU1','deviceTestsRun':False}))\n    raise SystemExit(0)\nassert socket.gethostname() == 'B01-CPU2', 'unexpected host'\nassert subprocess.check_output(['git', '-C', '/home/c00996840/ai/TileXR/build/ccu-route-log-5ff74887/B01-CPU2/source', 'rev-parse', 'HEAD'], text=True, timeout=10).strip() == '5ff74887831c74753f172a65dbacfcb5f0acd33a'\n"
 remote += "_saved_controller = " + repr(updated) + "\n"
 remote += "_controller_code = 0\ntry:\n    exec(compile(_saved_controller, 'peer-endpoints.remote.py', 'exec'))\nexcept SystemExit as _exit:\n    _controller_code = _exit.code or 0\n"
 remote += collector + "\nraise SystemExit(_controller_code)\n"
@@ -127,7 +110,11 @@ summary.update(hostName="B01-CPU2", devices=[2, 3], logs=route.get("logs"),
                cleanupConfirmed=target.get("cleanupConfirmed"), remainingOwnedPids=target.get("remainingOwnedPids"),
                forcedExitPids=target.get("forcedExitPids"), postOccupancy=target.get("postOccupancy"),
                errorClass=target.get("errorClass"), detail=target.get("detail"),
-               rankResults=[{key:rank.get(key) for key in ("rank", "exitCode", "sampleCount", "dataChecksPassed", "contextCleanupConfirmed", "firstErrors", "cleanupNonzero")} for rank in target.get("ranks", [])],
+               rankResults=[dict(rank=rank.get("rank"), exitCode=rank.get("exitCode"),
+                                 sampleCount=len(rank.get("samples", [])), dataChecksPassed=rank.get("dataChecksPassed"),
+                                 contextCleanupConfirmed=rank.get("contextCleanupConfirmed"),
+                                 firstErrors=rank.get("firstErrors", [])[:1], cleanupNonzero=rank.get("cleanupNonzero", [])[:3])
+                            for rank in target.get("ranks", [])],
                routeEvidence=route.get("ranks", []), savedReport=str(stem.with_suffix(".full.json")))
 stem.with_suffix(".json").write_text(json.dumps(summary, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 print(json.dumps(summary, ensure_ascii=False), file=sys.stdout if ok else sys.stderr)
