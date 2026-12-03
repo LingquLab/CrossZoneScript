@@ -55,17 +55,29 @@ def stage():
     return state
 
 
-def build():
+def readable_directory(path):
+    try:
+        return path.is_dir() and os.access(path, os.R_OK | os.X_OK)
+    except OSError:
+        return False
+
+
+def build(attempt=1):
+    assert attempt in (1, 2)
     state = json.loads((WORK / 'stage.json').read_text())
     assert state['status'] == 'STAGED' and sha(ARCHIVE) == ARCHIVE_SHA
-    assert not (WORK / 'build-receipt.json').exists(), 'Build already attempted; inspect before retry'
-    (WORK / 'build-receipt.json').write_text(json.dumps(dict(pid=os.getpid(), started_unix=time.time())))
+    receipt = WORK / ('build-receipt.json' if attempt == 1 else 'build-receipt-2.json')
+    assert not receipt.exists(), 'Build already attempted; inspect before retry'
+    receipt.write_text(json.dumps(dict(pid=os.getpid(), attempt=attempt, started_unix=time.time())))
+    build_dir = WORK / ('build' if attempt == 1 else 'build-2')
+    install = WORK / ('install' if attempt == 1 else 'install-2')
+    build_log = WORK / ('build.log' if attempt == 1 else 'build-2.log')
     cann = Path('/usr/local/Ascend/cann-9.2.2')
     driver = Path('/usr/local/Ascend/driver')
-    if not (driver / 'kernel/inc').is_dir():
+    if not readable_directory(driver / 'kernel/inc'):
         headers = cann / 'aarch64-linux/include/driver'
-        assert headers.is_dir(), 'Driver headers unavailable'
-        shim = WORK / 'driver-shim'
+        assert readable_directory(headers), 'Driver headers unavailable'
+        shim = WORK / ('driver-shim' if attempt == 1 else 'driver-shim-2')
         (shim / 'kernel').mkdir(parents=True)
         (shim / 'kernel/inc').symlink_to(headers, target_is_directory=True)
         (shim / 'lib64').mkdir()
@@ -75,39 +87,43 @@ def build():
     env.update(TILEXR_SOC_NAME='Ascend950', TILEXR_CANN_VER='9.2.2', ASCEND_DRIVER_PATH=str(driver))
     setup = 'source /usr/local/Ascend/cann-9.2.2/set_env.sh >/dev/null 2>&1\nexport LD_LIBRARY_PATH=/usr/local/Ascend/driver/lib64/driver:${LD_LIBRARY_PATH:-}\nexec "$@"'
     steps = [
-        ['cmake', '-S', state['source'], '-B', str(WORK / 'build'),
+        ['cmake', '-S', state['source'], '-B', str(build_dir),
          '-DTILEXR_BUILD_COLLECTIVES=ON', '-DTILEXR_BUILD_UNITEST=OFF', '-DTILEXR_BUILD_EP=OFF',
          '-DTILEXR_BUILD_TESTS=ON', '-DBUILD_TESTING=OFF', '-DCMAKE_BUILD_TYPE=Release',
-         '-DCMAKE_INSTALL_PREFIX=' + str(WORK / 'install')],
-        ['cmake', '--build', str(WORK / 'build'), '-j4'],
-        ['cmake', '--install', str(WORK / 'build')]]
+         '-DASCEND_DRIVER_PATH=' + str(driver),
+         '-DCMAKE_INSTALL_PREFIX=' + str(install)],
+        ['cmake', '--build', str(build_dir), '-j4'],
+        ['cmake', '--install', str(build_dir)]]
     exits = []
-    with (WORK / 'build.log').open('wb') as log:
+    with build_log.open('wb') as log:
         for command in steps:
             process = subprocess.run(['/bin/bash', '-c', setup, 'bash', *command],
                                      env=env, stdout=log, stderr=subprocess.STDOUT, timeout=900)
             exits.append(process.returncode)
             if process.returncode:
                 break
-    binary = WORK / 'install/bin/tilexr_collective_perf'
-    kernels = list((WORK / 'install').rglob('*allgather*jetty*'))
-    state.update(status='PASS' if exits == [0, 0, 0] and binary.is_file() and kernels else 'FAIL',
+    binary = install / 'bin/tilexr_collective_perf'
+    kernels = list(install.rglob('*allgather*jetty*'))
+    compiled = [path for path in kernels if path.suffix in ('.o', '.bin') and path.stat().st_size > 0]
+    state.update(status='PASS' if exits == [0, 0, 0] and binary.is_file() and compiled else 'FAIL',
                  step_exit_codes=exits, installed_binary=str(binary), kernel_launch=False,
+                 attempt=attempt, selected_driver_path=str(driver),
                  kernels=[dict(path=str(p), bytes=p.stat().st_size, sha256=sha(p))
                           for p in kernels if p.is_file()][:4])
     if binary.is_file():
         state['binary_sha256'] = sha(binary)
-    lines = (WORK / 'build.log').read_text(errors='replace').splitlines()
+    lines = build_log.read_text(errors='replace').splitlines()
     state['build_error_lines'] = [line[:500] for line in lines
                                   if 'error:' in line.lower() or 'cmake error' in line.lower()][-5:]
-    (WORK / 'result.json').write_text(json.dumps(state))
+    (WORK / ('result.json' if attempt == 1 else 'result-2.json')).write_text(json.dumps(state))
     return state
 
 
 def main():
     receipt = json.loads((RUN / 'launch-receipt.json').read_text())
     assert hashlib.sha256(Path('/proc/sys/kernel/random/boot_id').read_bytes().strip()).hexdigest() == receipt['boot_sha256']
-    result = stage() if sys.argv[1] == 'stage' else build()
+    assert sys.argv[1] in ('stage', 'build', 'build2')
+    result = stage() if sys.argv[1] == 'stage' else build(2 if sys.argv[1] == 'build2' else 1)
     progress = []
     for path in sorted((RUN / 'parallel-export-1').glob('PROF_*/mindstudio_profiler_log/collection_device_*.log'))[:2]:
         with path.open('rb') as stream:
