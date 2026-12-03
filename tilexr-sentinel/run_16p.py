@@ -24,16 +24,23 @@ def idle(device):
     try:
         result = subprocess.run(['npu-smi','info','-t','proc-mem','-i',str(device)],
                                 capture_output=True, text=True, timeout=4)
-        return result.returncode == 0 and 'No process in device' in result.stdout
+        if result.returncode != 0:
+            return 'unknown'
+        if 'No process in device' in result.stdout:
+            return 'idle'
+        if 'Process id:' in result.stdout or 'Process name:' in result.stdout:
+            return 'busy'
+        return 'unknown'
     except (OSError, subprocess.SubprocessError):
-        return False
+        return 'unknown'
 with ThreadPoolExecutor(max_workers=4) as pool:
-    count = sum(pool.map(idle, range(8)))
+    states = list(pool.map(idle, range(8)))
+counts = {state: states.count(state) for state in ('idle', 'busy', 'unknown')}
 data = subprocess.check_output(['ip','-j','-4','addr','show','scope','global'], timeout=3)
 addresses = [address['local'] + '/' + str(address['prefixlen'])
              for interface in json.loads(data) if 'UP' in interface.get('flags', [])
              for address in interface.get('addr_info', [])]
-print(json.dumps({'idle': count, 'addresses': addresses}))
+print(json.dumps(dict(counts, addresses=addresses)))
 EOF
 '''
 LISTENER = """import socket,sys
@@ -285,6 +292,8 @@ def main():
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     print("idle_counts=" + ",".join(str(node["idle"]) for node in occupancy_results))
+                    for port, node in zip(PORTS, occupancy_results):
+                        print(f"port={port} idle={node['idle']} busy={node['busy']} unknown={node['unknown']}")
                     print("STAGE=devices_busy_or_unknown")
                     return 0
                 time.sleep(min(10, remaining))
