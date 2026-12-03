@@ -14,17 +14,24 @@ import traceback
 
 def main(args):
     session = Path('/home/c00996840/ai/TileXR/validation/c9791fa9-c47b-4bfc-85f4-4493217b2fbe')
-    root = session / 'qualification-1415-once'
+    prior = session / 'qualification-1415-once'
+    prior_result = json.loads((prior / 'result.json').read_text())
+    prior_text = (prior / 'hccl.log').read_text()
+    assert prior_result['exit_code'] == 0 and prior_result['success_rows'] == 0
+    assert 'HcclGetRootInfo failed' in prior_text and len(prior_text.encode()) == 185
+    root = session / 'qualification-1415-connect120-once'
     root.mkdir(exist_ok=False)
     env = dict(os.environ)
     env.update(json.loads((session / args['build_run_id'] / 'run-env.json').read_text()))
     env.update(json.loads((session / args['mpi_run_id'] / 'mpi-env.json').read_text()))
-    env.update(ASCEND_RT_VISIBLE_DEVICES='14,15', HCCL_CONNECT_TIMEOUT='60', HCCL_EXEC_TIMEOUT='60',
+    env.update(ASCEND_RT_VISIBLE_DEVICES='14,15', HCCL_CONNECT_TIMEOUT='120', HCCL_EXEC_TIMEOUT='60',
                ASCEND_GLOBAL_LOG_LEVEL='3', ASCEND_PROCESS_LOG_PATH=str(root / 'plog'))
     env.pop('ASCEND_VISIBLE_DEVICES', None)
     mpi = json.loads((session / args['mpi_run_id'] / 'result.json').read_text())
     result = {'status': 'FAIL', 'root': str(root), 'devices': [14, 15],
-              'mode': 'aiv_only', 'workload_started': False, 'cleanup_unconfirmed': False}
+              'mode': 'aiv_only', 'workload_started': False, 'cleanup_unconfirmed': False,
+              'prerequisite_fix': 'HCCL_CONNECT_TIMEOUT corrected from invalid 60 to valid 120; prior RootInfo configuration rejection ran no collective',
+              'prior_record': str(prior)}
     locks = []
     process = None
     try:
@@ -81,9 +88,11 @@ assert count.value==2 and mapping==[14,15]
                 raise RuntimeError('hccl_baseline_timeout_no_retry')
         text = (root / 'hccl.log').read_text(errors='replace')
         result['exit_code'] = process.returncode
-        result['correctness_lines'] = [line[:500] for line in text.splitlines() if re.search(r'\bsuccess\b|\bfail\b|error|rank.*check', line, re.I)][:15]
+        result['correctness_lines'] = [line[:500] for line in text.splitlines() if re.search(r'\bsuccess\b|\bfail\b|error|rank.*check|failed|invalid', line, re.I)][:15]
         successes = [line for line in text.splitlines() if re.search(r'\|\s*success\s*$', line, re.I)]
         result['success_rows'] = len(successes)
+        if len(text.encode()) <= 2500:
+            result['short_cli_output'] = text
         assert process.returncode == 0, 'hccl_nonzero_exit_no_retry'
         assert not re.search(r'hccl interface return err|hccl_op_base execute failed|\[ERROR\]|\|\s*fail(?:ed)?\s*$', text, re.I | re.M), 'hccl_error_no_retry'
         assert len(successes) >= 2, 'per_rank_correctness_not_confirmed_no_retry'
