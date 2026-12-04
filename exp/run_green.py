@@ -9,6 +9,7 @@ import sys
 ACTIONS = {'focused-build': ('focused_build_remote.py', 1100),
            'focused-resume-env': ('focused_build_remote.py', 1100),
            'focused-resume-math': ('focused_build_remote.py', 1100),
+           'deploy-benchmark': ('deploy_benchmark_remote.py', 1500),
            'inspect-focused': ('inspect_focused_remote.py', 90)}
 
 
@@ -34,6 +35,16 @@ def main():
         source = b'RESUME_MODE = "env"\n' + source
     elif action == 'focused-resume-math':
         source = b'RESUME_MODE = "math"\n' + source
+    elif action == 'deploy-benchmark':
+        scripts = Path(__file__).resolve().parent
+        prefix = ''
+        for variable, path in [('BENCH_SOURCE', scripts / 'clock_bench.py'),
+                               ('NODE_RUNNER_SOURCE', scripts / 'node_runner.py'),
+                               ('NODE_OPS_SOURCE', scripts / 'node_ops.py'),
+                               ('STATUS_SOURCE', scripts.parent / 'arcvexa/diagnostics/check_npu_status.py')]:
+            prefix += variable + '=' + repr(path.read_text(encoding='utf-8')) + '\n'
+        prefix += (scripts / 'aggregate_clock.py').read_text(encoding='utf-8') + '\n'
+        source = prefix.encode() + source
     with (base / ('exp-pr1-' + action + '-180.log')).open('wb') as log:
         try:
             p = subprocess.run([context['ssh'], '-i', str(key), '-o', 'IdentitiesOnly=yes', '-o', 'BatchMode=yes',
