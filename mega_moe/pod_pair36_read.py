@@ -33,7 +33,7 @@ def remote_json(client, script):
     return json.loads(raw)
 
 
-def scan_devices(client, candidates):
+def scan_devices(client, candidates, *, stop_at_idle=True):
     probe = r'''import json,re,subprocess
 observations = []
 for device in candidates:
@@ -55,11 +55,11 @@ for device in candidates:
     observations.append({'device':device,'state':state,'query_exit':result.returncode,
         'query_stderr_bytes':len(result.stderr.encode()),'device_matches':device_matches,
         'empty_marker':empty,'process_fields':process_fields})
-    if state == 'idle':
+    if stop_at_idle and state == 'idle':
         break
 print(json.dumps(observations))
 '''
-    return remote_json(client, f"candidates = {tuple(candidates)!r}\n" + probe)
+    return remote_json(client, f"candidates = {tuple(candidates)!r}\nstop_at_idle = {stop_at_idle!r}\n" + probe)
 
 
 def select_pair(clients, evidence):
