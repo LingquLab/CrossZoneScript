@@ -36,7 +36,10 @@ sys.exit(0 if len(rows) == 2 and all("staged_diff" in fields and "read_payload" 
                                      for fields in rows.values()) else 1)
 """
 
-SOURCE_FILE = "tools/urma_coalesce_bench/probe/main.cpp"
+SOURCE_FILES = {
+    "tools/urma_coalesce_bench/probe/main.cpp",
+    "tools/urma_coalesce_bench/device/bench.cpp",
+}
 TILEXR_URL = "https://github.com/LingquLab/TileXR.git"
 RUN = Path(__file__).with_name("run.sh").read_text(encoding="utf-8")
 PREP = r"""
@@ -49,9 +52,9 @@ port=$4
 stage=source
 trap 'rc=$?; printf "stage=%s exit=%s\n" "$stage" "$rc"; exit "$rc"' ERR
 cd "$job"
-printf '%s  probe-main.cpp\n' "$digest" | sha256sum --check --status
+printf '%s  diagnostic-source.tar\n' "$digest" | sha256sum --check --status
 cp -a --reflink=auto "$base/source" source
-mv -- probe-main.cpp "source/tools/urma_coalesce_bench/probe/main.cpp"
+tar -xf diagnostic-source.tar -C source
 cp -- "$base/cann-path.txt" cann-path.txt
 ln -s "$base/install" install
 stage=cann
@@ -84,16 +87,18 @@ exit "$status"
 def get_source(branch, candidate, work):
     env = dict(os.environ, GIT_TERMINAL_PROMPT="0", GCM_INTERACTIVE="never")
     try:
-        subprocess.run(["git", "clone", "--depth", "3", "--branch", branch, TILEXR_URL, str(work)],
+        subprocess.run(["git", "clone", "--depth", "12", "--branch", branch, TILEXR_URL, str(work)],
                        env=env, capture_output=True, check=True, timeout=95)
         def git(*args):
             return subprocess.run(["git", "-C", str(work), *args], env=env, capture_output=True,
                                   check=True, timeout=12).stdout
-        if git("rev-parse", "HEAD", "HEAD~2").decode().splitlines() != [candidate, REVISION]:
+        if git("rev-parse", "HEAD").decode().strip() != candidate:
             raise SystemExit("stage=diagnostic_revision_mismatch")
-        if git("diff", "--name-only", REVISION, candidate).decode().splitlines() != [SOURCE_FILE]:
+        git("merge-base", "--is-ancestor", REVISION, candidate)
+        changed = set(git("diff", "--name-only", REVISION, candidate).decode().splitlines())
+        if not changed or not changed <= SOURCE_FILES:
             raise SystemExit("stage=diagnostic_diff_scope_mismatch")
-        return git("show", candidate + ":" + SOURCE_FILE)
+        return git("archive", "--format=tar", candidate, "--", *sorted(changed))
     except (OSError, subprocess.SubprocessError) as exc:
         raise SystemExit(f"stage=source_download error={type(exc).__name__}") from None
 
@@ -128,7 +133,7 @@ def main():
                 raise SystemExit("stage=diagnostic_workspace_creation_failed")
             with client.open_sftp() as sftp:
                 sftp.get_channel().settimeout(30)
-                with sftp.open(job + "/probe-main.cpp", "wb") as remote:
+                with sftp.open(job + "/diagnostic-source.tar", "wb") as remote:
                     remote.write(source)
             rc, stdout, stderr = remote_run(
                 client, ["timeout", "--kill-after=10", "260", "bash", "-c", PREP, "diag",
