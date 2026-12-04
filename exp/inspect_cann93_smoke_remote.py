@@ -1,10 +1,13 @@
 """只读检查本次 CANN 9.3 短测的首个错误、对应 PID plog 和清理结果。"""
 import json
+import concurrent.futures
 from pathlib import Path
 import re
+import subprocess
 
 ROOT = Path('/home/c00996840/ai/exp')
 HYBRID_INSPECTION = globals().get('HYBRID_INSPECTION', False)
+TOOLKIT_INSPECTION = globals().get('TOOLKIT_INSPECTION', False)
 
 
 def clean(line, limit=500):
@@ -20,8 +23,12 @@ def tail(path, limit):
 
 def main():
     receipt_name = 'dispatch-ab-smoke8-cann93-cann92-runtime-preload-result.json' if HYBRID_INSPECTION else 'dispatch-ab-smoke8-cann93-result.json'
+    if TOOLKIT_INSPECTION:
+        receipt_name = 'dispatch-ab-smoke8-cann93-cann92-runtime-preload-toolkit-result.json'
     receipt = json.loads((ROOT / 'run/scripts' / receipt_name).read_text())
     expected = 'dispatch-ab-smoke8-cann93-cann92rt-preload-20261204_233056' if HYBRID_INSPECTION else 'dispatch-ab-smoke8-cann93-20261204_224359'
+    if TOOLKIT_INSPECTION:
+        expected = 'dispatch-ab-smoke8-cann93-cann92rt-preload-toolkit-20261204_233839'
     assert receipt['status'] == 'failed' and receipt['run_id'] == expected
     assert receipt['failed_stage'] == 'collect_smoke'
     output = Path(receipt['output'])
@@ -64,6 +71,7 @@ def main():
         result['error_excerpt'] = result['error_excerpt'][:8]
         saved = [json.loads(p.read_text()) for p in sorted(output.glob('rank-*.json'))]
         result['loaded_libraries_before_device_initialization'] = saved[0].get('loaded_runtime_libraries')
+        result['loaded_libraries_before_ep_buffer'] = saved[0].get('loaded_runtime_libraries_before_ep_buffer')
         result['same_library_maps_across_ranks'] = all(row.get('loaded_runtime_libraries') == saved[0].get('loaded_runtime_libraries') for row in saved)
         pid_devices = {int(pid):int(device) for pid, device in re.findall(r'\(PID:\s*(\d+),\s*Device:\s*(\d+)', log)}
         device_errors = []
@@ -86,6 +94,25 @@ def main():
                     references.append(dict(path=str(path), start_line=max(0,i-8)+1,
                         context=[line[:280] for line in rows[max(0,i-8):i+36]]))
         result['jit_home_path_configuration'] = references
+    if TOOLKIT_INSPECTION:
+        result.pop('jit_home_path_configuration', None)
+        result['hybrid_toolkit'] = receipt.get('hybrid_toolkit')
+        def occupant(device):
+            p = subprocess.run(['npu-smi', 'info', '-t', 'proc-mem', '-i', str(device)],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=12)
+            active = sorted({int(value) for value in re.findall(r'Process id\s*:\s*(\d+)', p.stdout.decode(errors='replace'))})
+            rows = []
+            for pid in active[:16]:
+                proc = Path('/proc') / str(pid)
+                row = dict(pid=pid, belongs_to_failed_run=pid in pids, host_process_present=proc.exists())
+                try:
+                    row['process_name'] = (proc / 'comm').read_text().strip()[:60]
+                except OSError:
+                    pass
+                rows.append(row)
+            return dict(device=device, query_exit_code=p.returncode, processes=rows)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+            result['current_occupants'] = list(pool.map(occupant, range(8)))
     (output / 'failure-inspection.json').write_text(json.dumps(result, indent=2))
     print(json.dumps(result))
     return 0
