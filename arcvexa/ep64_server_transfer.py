@@ -17,16 +17,16 @@ from ep64_install_offline import REMOTE
 SERVER = r'''
 import http.server,json,os,signal,sys,threading
 from pathlib import Path
-archive=Path('/home/c00996840/ai/ArcVexa/.arcvexa/packages/ep64-offline/arc-vexa-py312-aarch64.tar.gz')
+archive=Path(ARCHIVE)
 manifest=json.loads(archive.with_suffix('.json').read_text())
 assert manifest['sha256']==DIGEST and archive.stat().st_size==SIZE
 class Handler(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
-        if self.client_address[0] not in ALLOWED or self.path!='/arc-vexa.tar.gz':
+        if self.client_address[0] not in ALLOWED or self.path!=RESOURCE:
             self.send_error(403)
             return
         self.send_response(200)
-        self.send_header('Content-Type','application/gzip')
+        self.send_header('Content-Type','application/octet-stream')
         self.send_header('Content-Length',str(SIZE))
         self.end_headers()
         try:
@@ -37,11 +37,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     self.wfile.write(chunk)
         except (BrokenPipeError,ConnectionResetError): pass
     def log_message(self,*args): pass
-server=http.server.ThreadingHTTPServer(('141.62.19.18',24861),Handler)
-signal.alarm(1100)
+server=http.server.ThreadingHTTPServer(('141.62.19.18',PORT),Handler)
+signal.alarm(LIFETIME)
 worker=threading.Thread(target=server.serve_forever,daemon=True)
 worker.start()
-print(json.dumps(dict(ready=True,pid=os.getpid(),port=24861)),flush=True)
+print(json.dumps(dict(ready=True,pid=os.getpid(),port=PORT)),flush=True)
 try: sys.stdin.buffer.read(1)
 finally:
     server.shutdown()
@@ -95,7 +95,8 @@ def main():
     options=['-o','IdentitiesOnly=yes','-o','BatchMode=yes','-o','ConnectTimeout=15','-o','StrictHostKeyChecking=accept-new']
     env=dict(os.environ)
     env['PATH']=str(Path(ssh).parent)+os.pathsep+env.get('PATH','')
-    server_code='DIGEST='+repr(package['sha256'])+'\nSIZE='+repr(package['size'])+'\nALLOWED='+repr(args.hosts)+'\n'+SERVER
+    server_code='DIGEST='+repr(package['sha256'])+'\nSIZE='+repr(package['size'])+'\nALLOWED='+repr(args.hosts)+'\n'
+    server_code+='ARCHIVE='+repr(package['archive'])+'\nRESOURCE="/arc-vexa.tar.gz"\nPORT=24861\nLIFETIME=1100\n'+SERVER
     results=[]
     closed=False
     source_log_path=base/'ep64-http-source.log'
