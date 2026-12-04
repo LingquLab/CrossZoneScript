@@ -16,6 +16,8 @@ TOOL = Path('/home/c00996840/ai/ArcVexa/.arcvexa/toolchains/gcc13')
 EXPECTED = {
     'Ascend-cann-toolkit_9.3.0~weekly.20261202.01_linux-aarch64.run': '08745c81b86eef41e73265127454fbc3e71bfb666cbc1aae70f0cbf5146eaf93',
     'Ascend-cann-950-ops_9.3.0~weekly.20261202.01_linux-aarch64.run': '0af9ddc76fe8c3cf52835891f71f0ef042f14d7c29d66e834c6cb31a6d3b17c5'}
+NODE_PAYLOAD = globals().get('WEEKLY_NODE_PAYLOAD')
+NODE_HOST = globals().get('WEEKLY_NODE_HOST', '141.61.54.180')
 
 
 def digest(path):
@@ -37,14 +39,17 @@ def sdk_roots():
 
 
 def main():
-    receipt = ROOT / 'run/scripts/weekly93-install180-result.json'
+    receipt = ROOT / ('run/scripts/weekly93-install-node-result.json' if NODE_PAYLOAD is not None else 'run/scripts/weekly93-install180-result.json')
     assert not receipt.exists(), 'prior_weekly93_install_requires_inspection'
-    prior = json.loads((ROOT / 'run/scripts/weekly93-prepare-result.json').read_text())
+    prior = NODE_PAYLOAD['prepare'] if NODE_PAYLOAD is not None else json.loads((ROOT / 'run/scripts/weekly93-prepare-result.json').read_text())
+    if NODE_PAYLOAD is not None:
+        assert NODE_HOST in ('141.61.54.176', '141.61.54.172', '141.61.54.168', '141.61.54.220',
+                             '141.61.54.216', '141.61.54.212', '141.61.54.208')
     assert prior['status'] == 'passed' and prior['installation_started'] is False
     assert len(prior['packages']) == 2 and {p['name'] for p in prior['packages']} == set(EXPECTED)
     folder = ROOT / 'run/scripts' / ('weekly93-install180-' + datetime.datetime.now().strftime('%Y%m%d_%H%M%S'))
     folder.mkdir()
-    report = dict(status='failed', phase='weekly93_single_host_install', host='141.61.54.180',
+    report = dict(status='failed', phase='weekly93_single_host_install', host=NODE_HOST,
         install_parent=str(PKG), installation_started=False, toolkit_installed=False, ops_installed=False,
         npu_tests_run=False, device_kernels_launched=False, log_dir=str(folder), packages=[])
     stage = 'verify_packages_and_destination'
@@ -87,7 +92,13 @@ def main():
         assert os.geteuid() == 0 and os.uname().machine == 'aarch64'
         assert PKG.is_dir() and not PKG.is_symlink()
         assert shutil.disk_usage(PKG).free >= 32 * 1024 ** 3, 'insufficient_installation_space'
-        assert not any(path.name.startswith('cann-9.3') for path in before_roots), 'existing_target_release_requires_inspection'
+        existing = [path for path in before_roots if path.name.startswith('cann-9.3')]
+        reuse = False
+        if existing:
+            assert NODE_PAYLOAD is not None and len(existing) == 1 and existing[0] == PKG / 'cann-9.3.0', 'existing_target_release_requires_inspection'
+            assert all((existing[0] / name).is_file() and digest(existing[0] / name) == sha
+                       for name, sha in NODE_PAYLOAD['reference_key_files_sha256'].items()), 'existing_sdk_does_not_match_weekly_release'
+            reuse = True
         for row in prior['packages']:
             path = Path(row['path'])
             assert path.parent == PKG / 'installers/cann-9.3.0-weekly.20261202.01'
@@ -99,20 +110,24 @@ def main():
         report['install_commands'] = [
             ['bash', str(toolkit), '--full', '--quiet', '--install-path=' + str(PKG)],
             ['bash', str(ops), '--install', '--quiet', '--install-path=' + str(PKG)]]
-        stage = 'install_toolkit_full'
-        report['installation_started'] = True
-        checkpoint()
-        run(report['install_commands'][0], 'toolkit-install', timeout=1200)
-        report['toolkit_installed'] = True
-        installed = sdk_roots() - before_roots
-        assert len(installed) == 1, 'installed_toolkit_root_not_unique'
-        sdk = next(iter(installed))
-        assert sdk.is_relative_to(PKG.resolve()), 'installed_root_outside_requested_directory'
-        report['cann_root'] = str(sdk)
-        checkpoint()
-        stage = 'install_950_ops'
-        run(report['install_commands'][1], 'ops-install', timeout=1200)
-        report['ops_installed'] = True
+        if reuse:
+            sdk = existing[0]
+            report.update(toolkit_installed=True, ops_installed=True, cann_root=str(sdk), reused_matching_installation=True)
+        else:
+            stage = 'install_toolkit_full'
+            report['installation_started'] = True
+            checkpoint()
+            run(report['install_commands'][0], 'toolkit-install', timeout=1200)
+            report['toolkit_installed'] = True
+            installed = sdk_roots() - before_roots
+            assert len(installed) == 1, 'installed_toolkit_root_not_unique'
+            sdk = next(iter(installed))
+            assert sdk.is_relative_to(PKG.resolve()), 'installed_root_outside_requested_directory'
+            report['cann_root'] = str(sdk)
+            checkpoint()
+            stage = 'install_950_ops'
+            run(report['install_commands'][1], 'ops-install', timeout=1200)
+            report['ops_installed'] = True
         checkpoint()
         stage = 'verify_installed_paths_and_metadata'
         required = ['set_env.sh', 'bin/bisheng', 'bin/ld.lld', 'lib64/libascendcl.so', 'lib64/libhcomm.so',

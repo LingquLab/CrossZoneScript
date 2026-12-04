@@ -11,29 +11,37 @@ import subprocess
 
 ROOT = Path('/home/c00996840/ai/exp')
 VALIDATION = ROOT / '.exp-validation'
-CANN = Path('/mnt/share/chenxu/cann-9.3.0')
+WEEKLY93_MODE = globals().get('WEEKLY93_MODE', False)
+CANN = Path('/home/c00996840/pkg/cann-9.3.0' if WEEKLY93_MODE else '/mnt/share/chenxu/cann-9.3.0')
 TOOL = Path('/home/c00996840/ai/ArcVexa/.arcvexa/toolchains/gcc13')
 ORIGINAL = Path('/home/c00996840/ai/ArcVexa/third_party/DeepEP-Ascend')
 PYTHON = '/home/anaconda3/envs/arc-vexa/bin/python'
 COMMIT = '1f4270483ebff5553207bbd819223aee625cec85'
 REVISION = 'f5ea3045ba7f5c181b10f804f1eabd572db7b431'
 JIT_REVISION = 'b1221a174422116944f8566287786b54e1ed32f6'
-CLOCK = VALIDATION / 'clock-focused-cann93-cxx17'
-BACKEND = VALIDATION / 'dispatch-backend-cann93'
+CLOCK = VALIDATION / ('clock-focused-weekly93-cxx17' if WEEKLY93_MODE else 'clock-focused-cann93-cxx17')
+BACKEND = VALIDATION / ('dispatch-backend-weekly93' if WEEKLY93_MODE else 'dispatch-backend-cann93')
 
 
 def main():
     folder = ROOT / 'run/scripts'
-    receipt = folder / 'cann93-build-result.json'
+    receipt = folder / ('weekly93-build-result.json' if WEEKLY93_MODE else 'cann93-build-result.json')
     assert not receipt.exists() and not CLOCK.exists() and not BACKEND.exists(), 'prior_cann93_build_requires_inspection'
-    preflight = json.loads((folder / 'cann93-preflight-result.json').read_text())
-    assert preflight['status'] == 'passed' and preflight['all_eight_hosts_passed'] and preflight['sdk_key_files_identical']
-    assert preflight['cann_root'] == str(CANN)
-    hcomm_hash = preflight['hosts'][0]['hashes']['lib64/libhcomm.so']
+    if WEEKLY93_MODE:
+        installed = json.loads((folder / 'weekly93-install180-result.json').read_text())
+        collective = json.loads((folder / 'weekly93-collective-probe-result.json').read_text())
+        assert installed['status'] == collective['status'] == 'passed' and collective['probe_results'][0]['collective_passed']
+        assert installed['cann_root'] == str(CANN)
+        hcomm_hash = installed['key_files_sha256']['lib64/libhcomm.so']
+    else:
+        preflight = json.loads((folder / 'cann93-preflight-result.json').read_text())
+        assert preflight['status'] == 'passed' and preflight['all_eight_hosts_passed'] and preflight['sdk_key_files_identical']
+        assert preflight['cann_root'] == str(CANN)
+        hcomm_hash = preflight['hosts'][0]['hashes']['lib64/libhcomm.so']
     assert hashlib.sha256((CANN / 'lib64/libhcomm.so').read_bytes()).hexdigest() == hcomm_hash
     stamp = datetime.datetime.now().strftime('%Y%m%d_%H%M%S')
-    log_path = folder / ('cann93-build-' + stamp + '.log')
-    report = dict(status='failed', phase='cann93_clock_dispatch_build', cann_root=str(CANN),
+    log_path = folder / (('weekly93-build-' if WEEKLY93_MODE else 'cann93-build-') + stamp + '.log')
+    report = dict(status='failed', phase='weekly93_clock_dispatch_build' if WEEKLY93_MODE else 'cann93_clock_dispatch_build', cann_root=str(CANN),
         hcomm_sha256=hcomm_hash, commit=COMMIT, backend_revision=REVISION, npu_tests_run=False,
         original_arcvexa_checkout_modified=False, arcvexa_tests_restarted=False, full_package_built=False,
         host_compatibility_patch=True, device_cxx_standard='c++17', host_cxx_standard='c++20',
@@ -111,12 +119,12 @@ def main():
                 (mega / name).write_bytes((ROOT / 'deep_gemm/mega' / name).read_bytes())
             (mega / '__init__.py').write_text('')
             (package / '__init__.py').write_text('import torch\nimport torch_npu\nfrom . import _C\n_C.init('
-                + repr('pr1-clock-only-' + COMMIT + '-cann93-cxx17') + ', ' + repr(str(ROOT / 'deep_gemm')) + ')\n')
+                + repr('pr1-clock-only-' + COMMIT + ('-weekly93-cxx17' if WEEKLY93_MODE else '-cann93-cxx17')) + ', ' + repr(str(ROOT / 'deep_gemm')) + ')\n')
             (CLOCK / 'clock_binding.cpp').write_text(cpp)
             (CLOCK / 'setup.py').write_text(setup)
             wrappers(CLOCK)
             env['PYTHONPATH'] = str(site)
-            env['DG_JIT_CACHE_DIR'] = str(VALIDATION / 'jit-clock-pr1-cann93-cxx17')
+            env['DG_JIT_CACHE_DIR'] = str(VALIDATION / ('jit-clock-pr1-weekly93-cxx17' if WEEKLY93_MODE else 'jit-clock-pr1-cann93-cxx17'))
             run([PYTHON, '-B', 'setup.py', 'build_ext', '--build-lib', site, '--build-temp', CLOCK / 'objects'],
                 cwd=CLOCK, configured=True, timeout=900)
             native = list(package.glob('_C.*.so'))

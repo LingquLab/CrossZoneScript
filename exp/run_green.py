@@ -37,6 +37,7 @@ ACTIONS = {'focused-build': ('focused_build_remote.py', 1100),
            'prepare-weekly93': ('weekly93_prepare_remote.py', 3300),
            'resume-weekly93-ops': ('weekly93_prepare_remote.py', 3300),
            'install-weekly93-180': ('weekly93_install_remote.py', 3300),
+           'rollout-weekly93': ('weekly93_rollout_remote.py', 9000),
            'inspect-aicpu-cann93': ('inspect_cann93_aicpu_remote.py', 180),
            'probe-collective-cann93': ('probe_cann93_collective_remote.py', 900),
            'probe-collective-weekly93': ('probe_cann93_collective_remote.py', 900),
@@ -67,7 +68,18 @@ def main():
     env = dict(os.environ)
     env['PATH'] = str(Path(context['ssh']).parent) + os.pathsep + env.get('PATH', '')
     source = Path(__file__).with_name(filename).read_bytes()
-    if action == 'resume-weekly93-ops':
+    if action == 'rollout-weekly93':
+        scripts = Path(__file__).resolve().parent
+        prefix = ''
+        for variable, name in [('NODE_PACKAGE_SOURCE', 'weekly93_rollout_node.py'), ('INSTALL_SOURCE', 'weekly93_install_remote.py'),
+                               ('COLLECTIVE_SOURCE', 'probe_cann93_collective_remote.py'),
+                               ('COLLECTIVE_WORKER_SOURCE', 'cann93_collective_worker.py'),
+                               ('BUILD_SOURCE', 'build_cann93_remote.py'), ('FOCUSED_BUILD_SOURCE', 'focused_build_remote.py'),
+                               ('HOST_PATCH_SOURCE', 'vendor/hccl_ubmem_host.patch')]:
+            prefix += variable + '=' + repr((scripts / name).read_text(encoding='utf-8')) + '\n'
+        prefix += 'STATUS_SOURCE=' + repr((scripts.parent / 'arcvexa/diagnostics/check_npu_status.py').read_text(encoding='utf-8')) + '\n'
+        source = prefix.encode() + source
+    elif action == 'resume-weekly93-ops':
         prefix = 'RESUME_OPS=True\n'
         prefix += Path(__file__).with_name('resume_package_download.py').read_text(encoding='utf-8') + '\n'
         source = prefix.encode() + source

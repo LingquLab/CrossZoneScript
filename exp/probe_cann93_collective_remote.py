@@ -13,6 +13,7 @@ ROOT = Path('/home/c00996840/ai/exp')
 PYTHON = '/home/anaconda3/envs/arc-vexa/bin/python'
 TOOL = '/home/c00996840/ai/ArcVexa/.arcvexa/toolchains/gcc13'
 WEEKLY93_MODE = globals().get('WEEKLY93_MODE', False)
+WEEKLY_NODE_MODE = globals().get('WEEKLY_NODE_MODE', False)
 
 
 def tail(path, limit=4194304):
@@ -45,7 +46,8 @@ def main():
     try:
         cases = [('cann93', '/mnt/share/chenxu/cann-9.3.0'), ('cann92_control', '/home/Ascend/cann-9.2.0')]
         if WEEKLY93_MODE:
-            install = json.loads((ROOT / 'run/scripts/weekly93-install180-result.json').read_text())
+            name = 'weekly93-install-node-result.json' if WEEKLY_NODE_MODE else 'weekly93-install180-result.json'
+            install = json.loads((ROOT / 'run/scripts' / name).read_text())
             assert install['status'] == 'passed' and install['toolkit_installed'] and install['ops_installed']
             assert install['cann_root'] == '/home/c00996840/pkg/cann-9.3.0'
             library = Path(install['cann_root']) / 'lib64/libhcomm.so'
