@@ -1,0 +1,58 @@
+{
+  "packages": [
+    {
+      "name": "libgcc",
+      "version": "13.4.0",
+      "build": "h8acb6b2_20",
+      "size": 556478,
+      "sha256": "1e2482b53c40e7e718e87bfc933f20ed3991a62853c32bffad353cb7231b5358",
+      "url": "https://conda.anaconda.org/conda-forge/linux-aarch64/libgcc-13.4.0-h8acb6b2_20.conda",
+      "fn": "libgcc-13.4.0-h8acb6b2_20.conda"
+    },
+    {
+      "name": "libstdcxx-devel_linux-aarch64",
+      "version": "13.4.0",
+      "build": "hfee918e_120",
+      "size": 17017529,
+      "sha256": "f4c6df2f428657e056984a98ae4212277d79af3127f085254d8a2722d075cb39",
+      "url": "https://conda.anaconda.org/conda-forge/noarch/libstdcxx-devel_linux-aarch64-13.4.0-hfee918e_120.conda",
+      "fn": "libstdcxx-devel_linux-aarch64-13.4.0-hfee918e_120.conda"
+    },
+    {
+      "name": "libgcc-devel_linux-aarch64",
+      "version": "13.4.0",
+      "build": "h7bedc8d_120",
+      "size": 2192655,
+      "sha256": "fa7e6605f2985a92d93e89e16f71ae7d75caa4965bc9f7854eaec8fd6c203b59",
+      "url": "https://conda.anaconda.org/conda-forge/noarch/libgcc-devel_linux-aarch64-13.4.0-h7bedc8d_120.conda",
+      "fn": "libgcc-devel_linux-aarch64-13.4.0-h7bedc8d_120.conda"
+    },
+    {
+      "name": "sysroot_linux-aarch64",
+      "version": "2.28",
+      "build": "h585391f_9",
+      "size": 23644746,
+      "sha256": "1bd2db6b2e451247bab103e4a0128cf6c7595dd72cb26d70f7fadd9edd1d1bc3",
+      "url": "https://conda.anaconda.org/conda-forge/noarch/sysroot_linux-aarch64-2.28-h585391f_9.conda",
+      "fn": "sysroot_linux-aarch64-2.28-h585391f_9.conda"
+    },
+    {
+      "name": "gcc_impl_linux-aarch64",
+      "version": "13.4.0",
+      "build": "h3b7ea43_20",
+      "size": 62168926,
+      "sha256": "46c56d49aeacd477a98cc8962ae6af383af1c2464a97eb54eabfae4a302d0809",
+      "url": "https://conda.anaconda.org/conda-forge/linux-aarch64/gcc_impl_linux-aarch64-13.4.0-h3b7ea43_20.conda",
+      "fn": "gcc_impl_linux-aarch64-13.4.0-h3b7ea43_20.conda"
+    },
+    {
+      "name": "gxx_impl_linux-aarch64",
+      "version": "13.4.0",
+      "build": "hde1a13e_20",
+      "size": 12704656,
+      "sha256": "81bb5bc4fc1778f8699a4d675b45ccf81ad974fdb0bbb063e0bcf3cee9977776",
+      "url": "https://conda.anaconda.org/conda-forge/linux-aarch64/gxx_impl_linux-aarch64-13.4.0-hde1a13e_20.conda",
+      "fn": "gxx_impl_linux-aarch64-13.4.0-hde1a13e_20.conda"
+    }
+  ]
+}
