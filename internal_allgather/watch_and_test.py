@@ -131,6 +131,19 @@ def collect(identity):
 
 def main(options):
     STATE.mkdir(parents=True, exist_ok=True)
+    if options['action'] == 'diagnose':
+        identity = dict(run_id=json.loads((STATE/'identity.json').read_text())['run_id'])
+        with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+            rows = list(pool.map(lambda item:call(item[0],item[1],'diagnose',identity), enumerate(HOSTS)))
+        phases = {}
+        for phase in ('deploy','audit','preflight','run'):
+            path = STATE/(phase+'.json')
+            if path.exists():
+                phases[phase] = json.loads(path.read_text())
+        result = dict(**identity,candidate_commit=COMMIT,phases=phases,diagnostics=rows,
+                      benchmark_started=(STATE/'run.started.json').exists(),health_warnings_ignored=True)
+        save('diagnostics.json',result)
+        return result
     if options['action'] == 'status':
         names = ('identity.json','latest-occupancy.json','deploy.json','audit.json','preflight.json','run.json','summary.json')
         result = {}
