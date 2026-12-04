@@ -33,4 +33,6 @@ for i,(pc,x) in enumerate(a):
 head=pathlib.Path('/usr/local/Ascend/cann-9.3.0/include/acl/acl_rt.h').read_text(errors='replace');attrs=[x.strip() for x in head.splitlines() if 'CORE_NUM' in x or 'VECTOR' in x and 'ACL_DEV_ATTR' in x]
 d={'entry':first,'dma':dma,'counters':cnt,'VF_calls':vi,'attr_enums':attrs,'special_core_regs':[hex(pc)+':'+x for pc,x in a if re.search(r'COREID|BLOCK|SYS_CNT',x)]};(R/'bidir-entry-and-window-focus.json').write_text(json.dumps(d,indent=2))
 # Send ABI/core and window batch; full DMA list remains local for the next gate.
-o={'entry':first,'counters':cnt,'VF_calls':vi,'attr_enums':attrs,'no_npu_launch':True};t=json.dumps(o,separators=(',',':'));assert len(t.encode())<3950;print(t)
+o={'entry':first,'counters':cnt,'VF_calls':vi,'attr_enums':attrs,'no_npu_launch':True};t=json.dumps(o,separators=(',',':'))
+if len(t.encode())>3800:o['entry']=first[:32];o['counters']=[[pc,z[1:5]] for pc,z in cnt];t=json.dumps(o,separators=(',',':'))
+assert len(t.encode())<3950;print(t)
