@@ -60,7 +60,7 @@ def deploy(options):
     assert sha(Path(spec['wheel']).read_bytes())==spec['wheel_sha256']
     logs=LOCAL/options['experiment_id']/'deployment';logs.mkdir(parents=True,exist_ok=False)
     shell='set -e\n/usr/local/python3.12.13/bin/python -m venv --system-site-packages '+str(python.parent.parent)+'\n'
-    shell+=f'{python} -m pip install --no-index --no-deps {spec["wheel"]}'
+    shell+=f'{python} -m pip install --no-index --no-deps --force-reinstall {spec["wheel"]}'
     with (logs/'install.log').open('w') as log:
         result=subprocess.run(['bash','-lc',shell],stdout=log,stderr=subprocess.STDOUT,timeout=180)
     assert result.returncode==0,str(logs/'install.log')
@@ -71,7 +71,8 @@ def audit(options):
     root=SHARE/options['experiment_id'];manifest=json.loads((root/'manifest.json').read_text())
     arm=options['arm'];spec=manifest['arms'][arm]
     package=Path(importlib.util.find_spec('deep_gemm').origin).parent.resolve()
-    assert package==Path(spec['python']).parent.parent/'lib/python3.12/site-packages/deep_gemm'
+    expected=Path(spec['python']).parent.parent/'lib/python3.12/site-packages/deep_gemm'
+    assert package==expected,(str(package),str(expected))
     for name,digest in spec['runtime_hashes'].items():assert sha((package/name).read_bytes())==digest,name
     for name,digest in manifest['files'].items():assert sha((root/name).read_bytes())==digest,name
     return dict(ok=True,arm=arm,commit=spec['commit'],verified_runtime_files=len(spec['runtime_hashes']))
