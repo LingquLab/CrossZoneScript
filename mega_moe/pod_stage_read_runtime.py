@@ -6,12 +6,12 @@ import logging
 from pathlib import Path
 import shlex
 from pod_common import connect
-from pod_deploy_build import REMOTE, REVISION
+from pod_deploy_build import REMOTE, REVISION, ROOT
 
 
 def main(clients=None):
     logging.disable(logging.CRITICAL)
-    root = Path.cwd() / "urma-bench" / REVISION
+    root = ROOT
     client = None
     stage = "host0_auth"
     try:

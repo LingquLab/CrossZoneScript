@@ -11,12 +11,13 @@ from pod_common import connect
 REVISION = "67cab53c20a7e7430ed7249f84b2b65f03b338c7"
 TREE = "b03c33c41537a34c893dca191ffa560736f53e4d"
 BRANCH = "codex/mega-moe-read-simt-ub"
-REMOTE = "/tmp/mega-moe-ceab9981-" + REVISION[:8]
+REMOTE = "/tmp/mega-moe-ceab9981-pod47-" + REVISION[:8]
+ROOT = Path.cwd() / "urma-bench" / REVISION / "pod4-7"
 
 
 def main(connected_client=None):
     logging.disable(logging.CRITICAL)
-    root = Path.cwd() / "urma-bench" / REVISION
+    root = ROOT
     root.mkdir(parents=True, exist_ok=True)
     repo = root / "source-git"
     stage = "git_clone"
