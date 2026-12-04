@@ -110,7 +110,7 @@ def rank_main(args):
  native=[str(STOCK),'-b',str(config['bytes']),'-e',str(config['bytes']),'-d','int32','-p','8','-w','20','-n','20','-c','1','-t','1','-a','aiv']
  if config['implementation']=='tilexr':command=[str(BENCH),str(config['bytes']),config['mode'],str(profile)]
  elif config['profile_hccl']:
-  command=[str(CANN/'bin/msprof'),'--output='+str(profile),'--application='+shlex.join(native),'--task-time=on','--hccl=on','--runtime-api=on','--storage-limit=128MB']
+  command=[str(CANN/'bin/msprof'),'--output='+str(profile),'--application='+shlex.join(native),'--task-time=on','--hccl=on','--runtime-api=on','--storage-limit=256MB']
  else:command=native
  save(run/('rank-'+str(rank)+'.ready.json'),{'rank':rank,'device':device,'command':command,'prefix':str(prefix),'profile':str(profile)})
  deadline=time.monotonic()+60
