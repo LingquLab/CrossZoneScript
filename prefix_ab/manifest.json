@@ -1,0 +1,18 @@
+{
+  "baseline_commit": "fc5a2b91695f26d8b25cae971d8bd2b4b757b91e",
+  "extracted_commit": "449ccaf9f2c14df264d8120bb0ea0d9a88c7b73c",
+  "header": "deep_gemm/include/deep_gemm/comm/mega_moe.hpp",
+  "original_header_sha256": "74fcf808ad70079a58c309a30db7fd2c03873b88a320f2a39b19622d95ec43c5",
+  "extracted_header_sha256": "3cb5053edf3abc255322e491ef06a1e27215d7742fc79798904e3cee55f1553a",
+  "original_wheel_sha256": "da8908d81e30052ac4a12c149729d1c16dedaa534ba8942ab165a41338158b72",
+  "test_source_lf_sha256": "696273df20803919c1ec876c7bc9c6f22752e3df67714b8138504b453bb3d986",
+  "order": [
+    "A",
+    "B",
+    "B",
+    "A"
+  ],
+  "warmup": 5,
+  "iterations": 20,
+  "metadata_iterations": 10
+}
