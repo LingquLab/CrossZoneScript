@@ -1,0 +1,87 @@
+#!/usr/bin/env bash
+set -eo pipefail
+umask 077
+cd "$1"
+mode=$2
+output=$3
+bootstrap=$4
+index=$5
+port=$6
+mkdir "$output"
+source "$(cat cann-path.txt)" > "$output/cann.log" 2>&1
+export LD_LIBRARY_PATH="$PWD/install/lib:$PWD/install/lib64:${LD_LIBRARY_PATH:-}"
+export ASCEND_PROCESS_LOG_PATH="$PWD/$output"
+for device in 0 1; do
+    if ! usage=$(LC_ALL=C timeout 6 npu-smi info -t proc-mem -i "$device" 2>/dev/null) ||
+        grep -Eq 'Process [Ii][Dd][[:space:]]*:' <<< "$usage" ||
+        ! grep -Eq "NPU ID[[:space:]]*:[[:space:]]*$device([[:space:]]|$)|No running processes found" <<< "$usage"; then
+        printf '{"stage":"npu_occupancy","device":%s}\n' "$device"
+        exit 2
+    fi
+done
+
+options=(--devices 0 1 --port "$port" --timeout 90)
+if [[ "$mode" = clos ]]; then
+    options+=(--plane clos --nodes 2 --node-index "$index" --comm-ip "$bootstrap")
+fi
+if [[ "$mode" = fullmesh-wrap ]]; then
+    options+=(--sges 2 --wrap-only)
+fi
+if [[ "$mode" = fullmesh-smoke ]]; then
+    options+=(--directions read --builders simt --sges 1)
+fi
+status=0
+python3 source/tools/urma_coalesce_bench/probe/run.py --build build/urma_sgl \
+    --output "$output" "${options[@]}" > "$output/launcher.log" 2>&1 || status=$?
+
+python3 - "$output" "$index" "$mode" "$status" <<'PY'
+import json
+from pathlib import Path
+import re
+import sys
+
+output = Path(sys.argv[1])
+index, mode, status = sys.argv[2:]
+rows = [json.loads(path.read_text()) for path in sorted(output.glob(f"*/node{index}.json"))]
+pass_count = sum(row["passed"] for row in rows)
+failures = []
+depths = set()
+wrap_splits = set()
+signals = {
+    "environment": r"RootInfo|rootinfo|libtile-comm.so|error while loading shared libraries",
+    "communicator": r"创建 UDMA communicator|comm.*init.*failed",
+    "register": r"注册 MR|注册 AIV",
+    "compare_wqe": r"WQE 字节差异",
+    "cqe": r"CQE error/timeout|CQE owner",
+    "payload": r"payload|间隙",
+    "sync": r"等待 AIV|同步 rank",
+    "runtime": r"507035|aclrtSetDevice|rtKernelLaunch",
+}
+for row in rows:
+    path = output / row["case"]
+    events = set()
+    for log in sorted(path.glob("rank*.log")):
+        lines = log.read_text(errors="replace").splitlines()
+        for line in lines:
+            if line.startswith("PASS rank="):
+                match = re.search(r"sq_depth=(\d+) view_sq_depth=(\d+) cq_depth=(\d+)", line)
+                if match:
+                    depths.add(tuple(map(int, match.groups())))
+            elif line.startswith("WQE rank="):
+                match = re.search(r"first_bytes=(\d+) second_bytes=(\d+)", line)
+                if match:
+                    wrap_splits.add(tuple(map(int, match.groups())))
+            elif not row["passed"]:
+                events.update(name for name, pattern in signals.items() if re.search(pattern, line, re.I))
+    if not row["passed"]:
+        failures.append({"case": row["case"], "exit": row["exit"], "signals": sorted(events)})
+expected = {"fullmesh-smoke": 1, "fullmesh": 16, "fullmesh-wrap": 4, "clos": 16}[mode]
+report = {"stage": mode, "cases": len(rows), "passed": pass_count, "expected": expected,
+          "exit": int(status), "queue_depths": sorted(depths), "wqe_splits": sorted(wrap_splits),
+          "failed_cases": failures[:4]}
+print(json.dumps(report, separators=(",", ":")))
+ok = status == "0" and pass_count == expected
+if mode == "fullmesh-wrap":
+    ok = ok and (64, 64) in wrap_splits
+raise SystemExit(0 if ok else 1)
+PY
