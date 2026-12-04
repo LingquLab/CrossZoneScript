@@ -1,0 +1,14 @@
+{
+  "status": "draft_not_applied",
+  "backend_revision": "f5ea3045ba7f5c181b10f804f1eabd572db7b431",
+  "original_hcomm_sha256": "b32c9958d53041caf2a38c9141b62ecdbe6faac755077856f9c231af1b079ce0",
+  "patched_hcomm_sha256": "3b23381e8c65664f7498002047af80b5b965bc10bda72cc857b044ed58d6cd16",
+  "patch_sha256": "0f9bbd8ddad2d808f6bca3f2590dc1e8a45a0e3a62844132cc93e8b284d33bda",
+  "added_header_sha256": "eb2f40e31575d8fdb8f33818dd6884b2c2670769998ef0cda6144a268de3c914",
+  "changed_files": [
+    "csrc/kernels/comm/hcomm.hpp",
+    "csrc/kernels/comm/hccl_ubmem_context.hpp"
+  ],
+  "compile_tested": false,
+  "hardware_tested": false
+}
