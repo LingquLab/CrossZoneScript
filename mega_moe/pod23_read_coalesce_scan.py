@@ -78,6 +78,53 @@ def wait_for_same_devices(clients, devices, occupancy):
         time.sleep(min(5, remaining))
 
 
+def recover_cancelled_case(clients, label, plan_hash, devices):
+    receipt = ROOT / (label + '-attempt.json')
+    previous = json.loads(receipt.read_text(encoding='utf-8'))
+    assert previous['host_indices'] == list(INDICES) and previous['devices'] == devices
+    assert previous['revision'] == REVISION and previous['plan_sha256'] == plan_hash
+    assert not (ROOT / (label + '-summary.json')).exists()
+    probe = f'''import json,os,pathlib
+plan = {f'{RUNTIME}/{label}.json'!r}.encode()
+seen = set()
+pid = os.getpid()
+while pid > 1:
+    seen.add(pid)
+    status = pathlib.Path('/proc',str(pid),'status').read_text()
+    pid = int(next(line.split()[1] for line in status.splitlines() if line.startswith('PPid:')))
+matches = []
+for entry in pathlib.Path('/proc').glob('[0-9]*'):
+    try:
+        pid = int(entry.name)
+        if pid in seen or entry.stat().st_uid != os.geteuid():
+            continue
+        if plan in (entry/'cmdline').read_bytes():
+            matches.append(pid)
+    except (FileNotFoundError,ProcessLookupError,ValueError):
+        continue
+print(json.dumps({{'matching_processes':len(matches)}}))
+'''
+    deadline = time.monotonic() + 150
+    while True:
+        running = [remote_json(client, probe)['matching_processes'] for client in clients]
+        if not any(running):
+            break
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise RuntimeError('CANCELLED_READ_PROCESSES_STILL_PRESENT')
+        time.sleep(min(5, remaining))
+    archive = ROOT / ('cancelled-' + label)
+    if not archive.exists():
+        archive.mkdir()
+    for path in ROOT.glob(label + '-*.log'):
+        target = archive / path.name
+        assert not target.exists()
+        path.rename(target)
+    assert not (archive / receipt.name).exists()
+    receipt.rename(archive / receipt.name)
+    print(json.dumps({'cancelled_case': label, 'matching_processes': running, 'saved_cancelled_attempt': True}))
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--args-file', type=Path, required=True)
@@ -93,7 +140,16 @@ def main():
             cases = json.loads(saved.read_text(encoding='utf-8'))
         assert all(case['status'] == 'PASS' and case['revision'] == REVISION for case in cases)
         assert [(case['rows'], case['k'], case['submit']) for case in cases] == CASES[:len(cases)]
-        assert {path.name for path in ROOT.glob('*-attempt.json')} == {case['case'] + '-attempt.json' for case in cases}
+        attempts = {path.name for path in ROOT.glob('*-attempt.json')}
+        passed_attempts = {case['case'] + '-attempt.json' for case in cases}
+        assert passed_attempts <= attempts
+        interrupted = args.get('cancelled_case')
+        if attempts != passed_attempts:
+            rows, k, mode = CASES[len(cases)]
+            assert interrupted == f'read-{rows}-k{k}-{mode}'
+            assert attempts - passed_attempts == {interrupted + '-attempt.json'}
+        else:
+            interrupted = None
         read, _ = json.loads((AB_ROOT / 'results.json').read_text(encoding='utf-8'))
         assert (read['revision'], read['status'], read['local_memory_kib']) == (REVISION, 'PASS', 128)
         assert read['host_indices'] == list(INDICES)
@@ -121,9 +177,12 @@ print(json.dumps({{'matched':True}}))
             wait_for_write_completion()
         devices = cases[-1]['devices'] if cases else read['devices']
         sweep_devices_fixed = any(case['rows'] == 256 for case in cases)
+        if interrupted:
+            stage = 'confirm_cancelled_read_terminated'
+            recover_cancelled_case(clients, interrupted, plans[interrupted + '.json'], devices)
         for index, (rows, k, mode) in enumerate(CASES[len(cases):], start=len(cases)):
             label = f'read-{rows}-k{k}-{mode}'
-            port = 45970 + index
+            port = 46000 + index
             stage = label + ':port'
             remote_json(clients[0], f"import json,socket; s=socket.socket(); s.bind(({hosts[0]!r},{port})); "
                         "s.close(); print(json.dumps({'port_available':True}))")
