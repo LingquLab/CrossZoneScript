@@ -34,12 +34,18 @@ def prepare_fixture(root, bs):
     return fixture
 
 
-def run_scope(root, fixture, bs, scope, clients, hosts, expected):
+def case_logs(root, label):
+    return "\n".join(path.read_text(encoding="utf-8", errors="replace")
+                     for path in root.glob(f"{label}-*.log"))
+
+
+def run_scope(root, fixture, bs, scope, clients, hosts, expected, *, retry_shared_qp_init):
     root.mkdir(parents=True, exist_ok=True)
     plans = prepare_plans(root, scope, fixture)
     names = {name: f"bs{bs}-{scope}-{name}" for name in plans}
     digests = {remote: sha256((root / name).read_bytes()).hexdigest() for name, remote in names.items()}
     stage, label = "deploy_plans", ""
+    case_root = root
     results = []
     try:
         with ThreadPoolExecutor(max_workers=8) as pool:
@@ -53,13 +59,29 @@ def run_scope(root, fixture, bs, scope, clients, hosts, expected):
             identity = {"revision": REVISION, "bs": bs, "scope": scope, "clock_transport": "mte",
                         "plan_sha256": digests[names[filename]]}
             stage = "resume"
+            case_root = root
+            port_offset = 0
             if attempt.exists():
                 assert read_json(attempt) == identity
                 previous = read_json(root / f"{label}-summary.json")
                 assert previous["terminated"] and previous["launch_complete"]
                 assert previous["errors"] is None and len(previous["exit_codes"]) == 9
-                assert all(code == 0 for code in previous["exit_codes"].values())
-            else:
+                if any(code != 0 for code in previous["exit_codes"].values()):
+                    assert retry_shared_qp_init and (bs, scope, label) == (512, "expert_peer", "k3-coalesce")
+                    logs = case_logs(root, label)
+                    assert re.search(r"init Shared QP communication[^\n]*status=-4\b", logs)
+                    assert "URMA_BENCH_CONFIG " not in logs and "URMA_BENCH_SAMPLE " not in logs
+                    case_root = root / (label + "-init-retry")
+                    case_root.mkdir(exist_ok=True)
+                    attempt = case_root / f"{label}-attempt.json"
+                    port_offset = 2
+                    if attempt.exists():
+                        assert read_json(attempt) == identity
+                        previous = read_json(case_root / f"{label}-summary.json")
+                        assert previous["terminated"] and previous["launch_complete"]
+                        assert previous["errors"] is None and len(previous["exit_codes"]) == 9
+                        assert all(code == 0 for code in previous["exit_codes"].values())
+            if not attempt.exists():
                 assert not result.exists()
                 stage = "occupancy_before_case"
                 check_idle(clients, wait_seconds=WAIT_SECONDS)
@@ -67,20 +89,22 @@ def run_scope(root, fixture, bs, scope, clients, hosts, expected):
                     json.dump(identity, marker)
                 stage = "benchmark"
                 offset = (BS_OPTIONS.index(bs) * len(SCOPES) + SCOPES.index(scope)) * len(CASES) + index
-                run_case(clients, hosts, label, root, clock_transport="mte", port=46300 + offset * 4,
+                run_case(clients, hosts, label, case_root, clock_transport="mte", port=46300 + offset * 4 + port_offset,
                          plan_name=names[filename])
             stage = "validate"
-            row = {"bs": bs, "scope": scope, **measure(label, plans[filename], root)}
-            result.write_text(json.dumps(row), encoding="utf-8")
+            row = {"bs": bs, "scope": scope, **measure(label, plans[filename], case_root)}
+            if result.exists():
+                assert read_json(result) == row
+            else:
+                result.write_text(json.dumps(row), encoding="utf-8")
             results.append(row)
             print(json.dumps({"case": row}), flush=True)
         (root / "ep64-results.json").write_text(json.dumps(results), encoding="utf-8")
         return True
     except Exception as exc:
-        logs = "\n".join(path.read_text(encoding="utf-8", errors="replace")
-                         for path in root.glob(f"{label}-*.log")) if label else ""
+        logs = case_logs(case_root, label) if label else ""
         report = {"bs": bs, "scope": scope, "stage": stage, "case": label, "error": type(exc).__name__,
-                  "idle_wait_exhausted": str(exc) == "NOT_ALL_64_CARDS_IDLE",
+                  "idle_wait_exhausted": str(exc) == "NOT_ALL_64_CARDS_IDLE", "case_dir": case_root.name,
                   "device_status_codes": sorted(set(re.findall(r"status=(-?\d+)", logs)))[:20]}
         (root / "ep64-failure.json").write_text(json.dumps(report), encoding="utf-8")
         print(json.dumps(report), flush=True)
@@ -91,7 +115,8 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--args-file", type=Path, required=True)
     args = parser.parse_args()
-    bs = read_json(args.args_file)["bs"]
+    options = read_json(args.args_file)
+    bs = options["bs"]
     assert bs in BS_OPTIONS
     root = RDMA_ROOT.parent / "ep64-direct-bs-sweep" / str(bs)
     root.mkdir(parents=True, exist_ok=True)
@@ -113,7 +138,8 @@ def main():
         clients = connect_hosts(connected)
         stage = "test_scopes"
         for scope in SCOPES:
-            if not run_scope(root / scope, fixture, bs, scope, clients, hosts, expected):
+            if not run_scope(root / scope, fixture, bs, scope, clients, hosts, expected,
+                             retry_shared_qp_init=options.get("retry_shared_qp_init") is True):
                 return 2
         print(json.dumps({"bs": bs, "scopes": list(SCOPES), "completed_cases": len(CASES) * len(SCOPES)}))
         return 0
