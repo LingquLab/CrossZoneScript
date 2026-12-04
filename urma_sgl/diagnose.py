@@ -87,8 +87,9 @@ exit "$status"
 def get_source(branch, candidate, work):
     env = dict(os.environ, GIT_TERMINAL_PROMPT="0", GCM_INTERACTIVE="never")
     try:
-        subprocess.run(["git", "clone", "--depth", "12", "--branch", branch, TILEXR_URL, str(work)],
-                       env=env, capture_output=True, check=True, timeout=95)
+        if not (work / ".git").is_dir():
+            subprocess.run(["git", "clone", "--depth", "12", "--branch", branch, TILEXR_URL, str(work)],
+                           env=env, capture_output=True, check=True, timeout=95)
         def git(*args):
             return subprocess.run(["git", "-C", str(work), *args], env=env, capture_output=True,
                                   check=True, timeout=12).stdout
