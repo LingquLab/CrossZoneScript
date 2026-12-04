@@ -36,10 +36,10 @@ def save(path, data):
     path.write_text(json.dumps(data, indent=2), encoding='utf-8')
 
 
-def native_command(iterations, warmup):
+def native_command(iterations, warmup, accelerator='aicpu_ts'):
     return [str(BINARY), '-b', str(INPUT_BYTES), '-e', str(INPUT_BYTES),
             '-d', 'int32', '-p', '8', '-w', str(warmup), '-n', str(iterations),
-            '-c', '1', '-t', '0', '-a', 'aicpu_ts']
+            '-c', '1', '-t', '0', '-a', accelerator]
 
 
 def parse_native(text):
@@ -131,7 +131,7 @@ def host_action(args):
     run = run_path(args.run_id)
     if args.host_action == 'prepare':
         run.mkdir(mode=0o700, parents=True, exist_ok=False)
-        save(run / 'config.json', {'iterations': args.iterations, 'warmup': args.warmup})
+        save(run / 'config.json', {'iterations': args.iterations, 'warmup': args.warmup, 'accelerator': args.accelerator, 'buffer_mib': args.buffer_mib})
         return {'status': 'PREPARED'}
     if args.host_action == 'ready':
         return {'ready': len(list(run.glob('rank-*.ready.json'))),
@@ -146,7 +146,8 @@ def host_action(args):
 
 def call_host(host, action, args, timeout=35):
     command = [PYTHON, str(APP / 'run.py'), '--host-action', action,
-               '--iterations', str(args.iterations), '--warmup', str(args.warmup)]
+               '--iterations', str(args.iterations), '--warmup', str(args.warmup),
+               '--accelerator', args.accelerator, '--buffer-mib', str(args.buffer_mib)]
     if args.run_id:
         command += ['--run-id', args.run_id]
     if host != HOSTS[0]:
@@ -184,8 +185,8 @@ def rank_main(args):
     local = addresses();host = HOSTS[rank // 8]
     interface = local[host]
     log_dir = run / ('plog-rank-' + str(rank));log_dir.mkdir(mode=0o700)
-    command = native_command(config['iterations'], config['warmup'])
-    save(run / ('rank-' + str(rank) + '.ready.json'), {'rank': rank, 'pid': os.getpid(), 'command': command})
+    command = native_command(config['iterations'], config['warmup'], config['accelerator'])
+    save(run / ('rank-' + str(rank) + '.ready.json'), {'rank': rank, 'pid': os.getpid(), 'command': command, 'accelerator': config['accelerator'], 'buffer_mib': config['buffer_mib']})
     deadline = time.monotonic() + 45
     while not (run / 'GO').is_file():
         if time.monotonic() >= deadline:
@@ -194,6 +195,8 @@ def rank_main(args):
     env = dict(os.environ)
     env.update(HCCL_IF_IP=host, HCCL_SOCKET_IFNAME=interface, HCCL_CONNECT_TIMEOUT='180',
                HCCL_EXEC_TIMEOUT='300', ASCEND_PROCESS_LOG_PATH=str(log_dir))
+    if config['buffer_mib']:
+        env['HCCL_BUFFSIZE'] = str(config['buffer_mib'])
     for suffix, fd in (('stdout', 1), ('stderr', 2)):
         stream = os.open(run / ('rank-' + str(rank) + '.' + suffix), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         os.dup2(stream, fd);os.close(stream)
@@ -226,8 +229,9 @@ def one_test(args):
                str(APP / 'run.py'), '--rank', '--run-id', args.run_id]
     env = environment();env['BENCHMARK_HCCL_RUN'] = str(run)
     record = {'status': 'RUNNING', 'run_id': args.run_id, 'command': command,
-              'native_command': native_command(args.iterations, args.warmup),
+              'native_command': native_command(args.iterations, args.warmup, args.accelerator),
               'iterations': args.iterations, 'warmup': args.warmup,
+              'accelerator': args.accelerator, 'buffer_mib': args.buffer_mib,
               'timing_mode': 'native HCCL -t 0; host submission gaps may be included',
               'host_submission_excluded': False,
               'timeout_seconds': args.timeout, 'kernel_launch_requested': False}
@@ -305,6 +309,8 @@ def main():
     parser.add_argument('--iterations', type=int, default=50)
     parser.add_argument('--warmup', type=int, default=20)
     parser.add_argument('--timeout', type=int, default=600)
+    parser.add_argument('--accelerator', choices=('aicpu_ts', 'aicpu', 'default'), default='aicpu_ts')
+    parser.add_argument('--buffer-mib', type=int, choices=(0, 200, 512, 1024, 2048), default=0, help='HCCL buffer MiB; 0 keeps the library default')
     parser.add_argument('--check', action='store_true', help='check devices without launching HCCL')
     parser.add_argument('--dry-run', action='store_true', help='verify installation and print the native command; no NPU launch')
     parser.add_argument('--rank', action='store_true', help=argparse.SUPPRESS)
@@ -330,10 +336,11 @@ def main():
         raise RuntimeError('CANN/HCCL installation differs from the validated environment')
     if args.dry_run:
         print(json.dumps({'status': 'DRY_RUN_OK', 'kernel_launch': False, 'hosts': list(HOSTS),
-              'ranks': 16, 'native_command': native_command(args.iterations, args.warmup),
+              'ranks': 16, 'native_command': native_command(args.iterations, args.warmup, args.accelerator),
               'timeout_seconds': args.timeout, 'busy_poll_seconds': 600,
               'timing_mode': 'native HCCL -t 0; host submission gaps may be included',
-              'host_submission_excluded': False, 'results_root': str(RESULTS)}));return 0
+              'host_submission_excluded': False, 'accelerator': args.accelerator,
+              'buffer_mib': args.buffer_mib, 'results_root': str(RESULTS)}));return 0
     if args.check:
         resources = parallel('resources', args);print(json.dumps(resources))
         return 0 if all(item['available'] for item in resources) else 75

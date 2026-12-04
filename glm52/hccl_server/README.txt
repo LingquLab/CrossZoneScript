@@ -34,3 +34,8 @@ Only this invocation's marked processes are cleaned up on interruption or timeou
 Timing: -t 0 does not guarantee exclusion of Host submission gaps.
 Warmup calls are excluded by hccl_test from the measured call count.
 The validated stock tool rejects aicpu_ts combined with -t 1.
+
+Controlled tuning options (same AICPU API, different expansion mode):
+  bash /root/run_hccl_alltoall.sh --accelerator aicpu
+  bash /root/run_hccl_alltoall.sh --accelerator aicpu --buffer-mib 1024
+  --buffer-mib 0 preserves the HCCL library default.
