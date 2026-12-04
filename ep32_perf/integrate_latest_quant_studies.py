@@ -29,6 +29,7 @@ def main():
  for label in groups:
   a=next(x for x in primary if x['configuration']==label and x['kind']=='on');b=next(x for x in primary if x['configuration']==label and x['kind']=='off');delta=a['window_assumed_us_median']-b['window_assumed_us_median']
   summary.append({'configuration':label,'format':a['format'],'input_buffers':a['input_buffers'],'prefetch':a['prefetch'],'measurement_sha':a['measurement_sha'],'study':a['study'],'on_window_us':a['window_assumed_us_median'],'off_window_us':b['window_assumed_us_median'],'delta_us':delta,'delta_per_token_us':delta/128,'on_window_us_per_token':a['window_assumed_us_median']/128,'off_window_us_per_token':b['window_assumed_us_median']/128,'on_acl_us':a['acl_total_init_included_us_median'],'off_acl_us':b['acl_total_init_included_us_median'],'acl_delta_us':a['acl_total_init_included_us_median']-b['acl_total_init_included_us_median']})
+ summary.sort(key=lambda x:(0 if x['format']=='mxfp8' else 1,x['input_buffers'],x['prefetch']))
  for study in ['mxfp8-input-buffer-study','int8-input-buffer-study']:
   rs=read(study,'comparison.csv')
   for x in rs:
