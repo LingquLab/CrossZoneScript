@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # Copyright (c) 2026 TileXR Project.
-"""构建 SIMT launch 对照，在 Pod 索引 4、5、7 之间选择两台主机验证 READ/single。"""
+"""构建单 WQE 探针，在 Pod 索引 4、5、7 之间选择两台主机验证 READ/single。"""
 import json
 import logging
 from pathlib import Path
@@ -16,7 +16,7 @@ from pod_stage_read_runtime import main as deploy
 
 HOST_CANDIDATES = (4, 5, 7)
 DEVICE_CANDIDATES = tuple(range(8))
-PORT = 45947
+PORT = 45948
 
 
 def remote_json(client, script, *, cann=True):
@@ -101,8 +101,19 @@ def main():
     sys.path.insert(0, str(old / "urma-bench" / "ssh-deps"))
     clients = []
     indices, devices = [], []
-    stage, label = "select_hosts", ""
+    stage, label = "previous_run", ""
     try:
+        previous = ROOT.parent.parent / "67cab53c20a7e7430ed7249f84b2b65f03b338c7" / "pod4-7"
+        failure = previous / "read-failure.json"
+        if failure.is_file():
+            record = json.loads(failure.read_text(encoding="utf-8"))
+            print(json.dumps({"previous_stage": record.get("stage"),
+                              "previous_status_codes": record.get("status_codes")}))
+        if (previous / "read-attempt.json").exists():
+            receipt = previous / "read-13-k4-single-summary.json"
+            if not receipt.is_file() or not json.loads(receipt.read_text(encoding="utf-8"))["terminated"]:
+                raise RuntimeError("PREVIOUS_MPI_TERMINATION_UNCONFIRMED")
+        stage = "select_hosts"
         assert not (ROOT / "read-attempt.json").exists()
         indices, devices = select_hosts(clients)
         inventory = credentials()[0]
@@ -129,7 +140,7 @@ def main():
             identities.append({"host_index": index, **row})
         print(json.dumps({"prerequisites": identities}))
         stage = "read_plan_identity"
-        plan = REMOTE + "/plans/read-13-k4-single.json"
+        plan = REMOTE + "/plans/read-1-k1-single.json"
         script = ("import hashlib,json,pathlib; "
                   "p=pathlib.Path(" + repr(plan) + "); "
                   "print(json.dumps({'sha256':hashlib.sha256(p.read_bytes()).hexdigest()}))")
@@ -144,23 +155,21 @@ def main():
         if any(row["state"] != "idle" for row in checks):
             raise RuntimeError("SELECTED_DEVICE_NO_LONGER_IDLE")
         claim("read-attempt.json", {"revision": REVISION, "hosts": indices, "devices": devices,
-                                          "rows": 13, "k": 4, "submit": "single", "plan_sha256": first,
-                                          "local_memory_bytes": 128 * 1024})
-        stage, label = "read_execute", "read-13-k4-single"
+                                          "rows": 1, "k": 1, "submit": "single", "plan_sha256": first})
+        stage, label = "read_execute", "read-1-k1-single"
         install = REMOTE + "/install-off"
         shell = ("export LD_LIBRARY_PATH=" + shlex.quote(install + "/lib") + ':"${LD_LIBRARY_PATH:-}"; '
                  "export TILEXR_COMM_ID=" + shlex.quote(f"{hosts[0]}:{PORT}") + "; "
-                 "export URMA_BENCH_WARMUP=3 URMA_BENCH_REPEAT=5 "
+                 "export URMA_BENCH_WARMUP=0 URMA_BENCH_REPEAT=1 "
                  "URMA_BENCH_ALIGN_START=0 TILEXR_UDMA_ATTACH_EXISTING_RA=1; "
                  f'case "$PMI_RANK" in 0) export URMA_BENCH_DEVICE={devices[0]};; '
                  f'1) export URMA_BENCH_DEVICE={devices[1]};; *) exit 3;; esac; exec ' +
                  shlex.join([install + "/bin/tilexr_urma_coalesce", plan]))
         mpi_run(clients, hosts, ["bash", "-c", shell], ROOT, label, 180, emit=False)
         stage = "read_validate"
-        result = measure_read(ROOT, label, 13, 4, "single", 5)
+        result = measure_read(ROOT, label, 1, 1, "single", 1)
         result['host_indices'] = indices
         result['devices'] = devices
-        result['local_memory_bytes'] = 128 * 1024
         (ROOT / "read-result.json").write_text(json.dumps(result))
         print(json.dumps(result))
         return 0

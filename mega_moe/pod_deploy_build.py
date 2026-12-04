@@ -8,10 +8,10 @@ import shlex
 import subprocess
 from pod_common import connect
 
-REVISION = "67cab53c20a7e7430ed7249f84b2b65f03b338c7"
-TREE = "b03c33c41537a34c893dca191ffa560736f53e4d"
-BRANCH = "codex/mega-moe-read-simt-ub"
-REMOTE = "/tmp/mega-moe-ceab9981-pod47-" + REVISION[:8]
+REVISION = "056e15a3068d82c6420aed2a9b98d2000ce22c88"
+TREE = "f1e5685e9de66bf30d6effdcea1cfa60fa549c48"
+BRANCH = "codex/mega-moe-urma-single-wqe-probe"
+REMOTE = "/tmp/mega-moe-ceab9981-pod47-one-" + REVISION[:8]
 ROOT = Path.cwd() / "urma-bench" / REVISION / "pod4-7"
 
 

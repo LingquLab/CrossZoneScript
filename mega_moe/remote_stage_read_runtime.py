@@ -23,7 +23,7 @@ try:
     if mode == "prepare":
         plans = root / "plans"
         plans.mkdir(exist_ok=True)
-        for rows, k in [(13, 4)]:
+        for rows, k in [(1, 1)]:
             for submit in ["single"]:
                 name = f"read-{rows}-k{k}-{submit}.json"
                 command = ["python3", str(root / "source/tools/urma_coalesce_bench/plan.py"),
