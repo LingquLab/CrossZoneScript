@@ -5,16 +5,22 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import shutil
 import signal
 import subprocess
 import tarfile
 import urllib.request
+import zipfile
 
 
 ROOT=Path('/home/c00996840/ai/ArcVexa')
 PYTHON=Path('/home/anaconda3/envs/arc-vexa/bin/python')
 TOOL=ROOT/'.arcvexa/toolchains/gcc13'
+BUILD_ONLY=globals().get('BUILD_ONLY',False)
+CANN_ROOT=Path(globals().get('CANN_ROOT','/usr/local/Ascend/cann-9.2.0'))
+HOST_SYSROOT=globals().get('HOST_SYSROOT',False)
+HCOMM_COMPAT_HEADER=globals().get('HCOMM_COMPAT_HEADER','')
 
 
 def main():
@@ -27,13 +33,15 @@ def main():
     if receipt.exists():
         assert RESUME, 'prior_backend_build_requires_inspection'
         checkpoint=json.loads(receipt.read_text())
-        assert checkpoint['status']=='failed' and checkpoint.get('cxx20_format_passed')
+        assert checkpoint['status']=='failed' and (checkpoint.get('cxx20_format_passed') or checkpoint.get('compiler_prepared'))
         assert checkpoint['compiler_archive_sha256']==PACKAGE['compiler_archive_sha256']
         prior=receipt.with_name('ep64-deepep-build-previous-'+stamp+'.json')
         assert not prior.exists()
         prior.write_text(json.dumps(checkpoint,indent=2))
     log_path=ROOT/'run/scripts'/('ep64-deepep-build_'+stamp+'.log')
-    result=dict(status='failed',backend='deepep-ascend',npu_tests_run=False,
+    result=dict(status='failed',backend='deepep-ascend',npu_tests_run=False,build_only=BUILD_ONLY,
+                cann_root=str(CANN_ROOT),host_sysroot='/' if HOST_SYSROOT else 'compiler_default',
+                tests_run=False,build_products_executed=False,api_import_performed=False,
                 compiler_archive_sha256=PACKAGE['compiler_archive_sha256'],build_inputs_sha256=PACKAGE['sha256'])
     if checkpoint: result['resumed_from']=dict(stage=checkpoint['failed_stage'],log=checkpoint['log'])
     stage='download_compiler_archive'
@@ -41,9 +49,10 @@ def main():
     with log_path.open('xb') as log:
         def run(argv,timeout=120,capture=False,data=None,env=None,cwd=ROOT,cann=False):
             if cann:
-                argv=['bash','-c','source "$1" >/dev/null || exit $?; tool_lib=$2; python_lib=$3; shift 3; '
-                      'export LD_LIBRARY_PATH="$tool_lib:$python_lib:${LD_LIBRARY_PATH:-}"; exec "$@"',
-                      'arcvexa-build','/usr/local/Ascend/cann-9.2.0/set_env.sh',str(TOOL/'lib'),str(PYTHON.parent.parent/'lib'),*map(str,argv)]
+                argv=['bash','-c','source "$1" >/dev/null || exit $?; cann_home=$2; tool_lib=$3; python_lib=$4; shift 4; '
+                      'export ASCEND_HOME_PATH="$cann_home" ASCEND_TOOLKIT_HOME="$cann_home"; '
+                      'export LD_LIBRARY_PATH="$tool_lib:$python_lib:$cann_home/lib64:${LD_LIBRARY_PATH:-}"; exec "$@"',
+                      'arcvexa-build',str(CANN_ROOT/'set_env.sh'),str(CANN_ROOT),str(TOOL/'lib'),str(PYTHON.parent.parent/'lib'),*map(str,argv)]
             p=subprocess.Popen(list(map(str,argv)),cwd=cwd,env=env,stdin=subprocess.PIPE if data is not None else subprocess.DEVNULL,
                                stdout=subprocess.PIPE if capture else log,stderr=log,start_new_session=True)
             try: output,_=p.communicate(input=data,timeout=timeout)
@@ -114,15 +123,51 @@ def main():
                      LD_LIBRARY_PATH=str(TOOL/'lib')+':'+str(PYTHON.parent.parent/'lib')+':'+os.environ.get('LD_LIBRARY_PATH',''))
             env.pop('PYTHONHOME',None)
             env.pop('PYTHONPATH',None)
-            stage='verify_cxx20_format'
+            stage='prepare_build_compiler'
             build=ROOT/'.arcvexa/build/ep64'
             build.mkdir(parents=True,exist_ok=True)
-            run([compiler,'-std=c++20','-x','c++','-','-o',build/'format-gcc13'],
-                data=b'#include <elfutils/libdwfl.h>\n#include <format>\nint main(){Dwfl_Callbacks c{};return std::format("{}",7)!="7" || c.find_elf!=nullptr;}\n',env=env)
-            run([build/'format-gcc13'],env=env)
-            run([PYTHON,'-I','-B','-c','import ctypes,os; lib=ctypes.CDLL("libdw.so.1",mode=os.RTLD_NOW); assert hasattr(lib,"dwfl_begin")'],env=env)
-            result.update(elfutils_headers_passed=True,elfutils_library_loaded=True,compiler_include=str(TOOL/'include'))
-            result.update(cxx20_format_passed=True,compiler=str(compiler),compiler_version=run([compiler,'--version'],env=env,capture=True).splitlines()[0])
+            extra_flags=['--sysroot=/'] if HOST_SYSROOT else []
+            if HOST_SYSROOT:
+                assert Path('/usr/include/stdlib.h').is_file() and Path('/usr/lib64/libc.so').is_file()
+                paths=[str(CANN_ROOT/'lib64'),'/usr/lib64','/usr/local/Ascend/driver/lib64/driver',
+                       '/usr/local/Ascend/driver/lib64/common',str(TOOL/'lib')]
+                extra_flags.append('-Wl,-rpath-link,'+':'.join(paths))
+            if HCOMM_COMPAT_HEADER:
+                assert CANN_ROOT==Path('/home/Ascend/cann-9.2.0')
+                lib=CANN_ROOT/'lib64/libhcomm.so'
+                with lib.open('rb') as stream:
+                    lib_hash=hashlib.file_digest(stream,'sha256').hexdigest()
+                assert lib_hash=='a84d76e3d408cfcdbff2662823cd3b049b7ea638eb8ed421f22f052efb46d6c8'
+                exported=run(['nm','-D','--defined-only',lib],capture=True)
+                assert any(line.rsplit(None,1)[-1].split('@')[0]=='HcommChannelGetRemoteMems' for line in exported.splitlines() if line.strip())
+                header=build/'hcomm_remote_mems_compat.hpp'
+                header.write_text(HCOMM_COMPAT_HEADER)
+                result.update(hcomm_library_sha256=lib_hash,hcomm_compat_declaration=str(header),
+                              hcomm_compat_declaration_sha256=hashlib.sha256(header.read_bytes()).hexdigest())
+            if extra_flags or HCOMM_COMPAT_HEADER:
+                for language,real in [('cxx',compiler),('cc',TOOL/'bin/aarch64-conda-linux-gnu-cc')]:
+                    flags=list(extra_flags)
+                    if language=='cxx' and HCOMM_COMPAT_HEADER:
+                        flags+=['-I'+str(CANN_ROOT/'include'),'-include',str(header)]
+                    wrapper_text='#!/bin/sh\nexec '+shlex.join([str(real),*flags])+' "$@"\n'
+                    wrapper_hash=hashlib.sha256(wrapper_text.encode()).hexdigest()[:12]
+                    wrapper=build/('compiler-'+language+'-'+wrapper_hash+'.sh')
+                    wrapper.write_text(wrapper_text)
+                    wrapper.chmod(0o755)
+                    env['CXX' if language=='cxx' else 'CC']=str(wrapper)
+                result['build_compiler_wrapper']=env['CXX']
+            result.update(compiler_prepared=True,compiler_include=str(TOOL/'include'),compiler=str(compiler),
+                          compiler_version=run([compiler,'--version'],env=env,capture=True).splitlines()[0])
+            if not BUILD_ONLY:
+                stage='verify_cxx20_format'
+                run([compiler,*(['--sysroot=/'] if HOST_SYSROOT else []),'-std=c++20','-x','c++','-','-o',build/'format-gcc13'],
+                    data=b'#include <elfutils/libdwfl.h>\n#include <format>\nint main(){Dwfl_Callbacks c{};return std::format("{}",7)!="7" || c.find_elf!=nullptr;}\n',env=env)
+                run([build/'format-gcc13'],env=env)
+                run([PYTHON,'-I','-B','-c','import ctypes,os; lib=ctypes.CDLL("libdw.so.1",mode=os.RTLD_NOW); assert hasattr(lib,"dwfl_begin")'],env=env)
+                result.update(cxx20_format_passed=True,elfutils_headers_passed=True,elfutils_library_loaded=True,build_products_executed=True)
+            else:
+                assert (TOOL/'include/elfutils/libdwfl.h').is_file(), 'elfutils_header_missing'
+                result['standalone_probes']='skipped_build_only'
             (TOOL/'arcvexa-source.json').write_text(json.dumps(dict(archive_sha256=PACKAGE['compiler_archive_sha256'],compiler='13.4.0')))
             stage='repair_python_build_tools'
             build_wheels=json.loads((cache/'build-wheels.json').read_text())['wheels']
@@ -134,10 +179,11 @@ def main():
             if not checkpoint or not checkpoint.get('python_build_backend_import_passed'):
                 run([PYTHON,'-I','-m','pip','install','--no-index','--no-deps','--force-reinstall',
                      *[cache/item['filename'] for item in build_wheels]],env=env,timeout=90)
-            stage='verify_python_build_backend'
-            verify='import importlib.metadata as m,json,setuptools,setuptools.build_meta,wheel; assert setuptools.__version__=="79.0.1" and m.version("wheel")=="0.47.0"; print(json.dumps(dict(setuptools=setuptools.__version__,setuptools_file=setuptools.__file__,wheel_file=wheel.__file__)))'
-            result['python_build_tools']=json.loads(run([PYTHON,'-I','-B','-c',verify],env=env,capture=True))
-            result['python_build_backend_import_passed']=True
+            if not BUILD_ONLY:
+                stage='verify_python_build_backend'
+                verify='import importlib.metadata as m,json,setuptools,setuptools.build_meta,wheel; assert setuptools.__version__=="79.0.1" and m.version("wheel")=="0.47.0"; print(json.dumps(dict(setuptools=setuptools.__version__,setuptools_file=setuptools.__file__,wheel_file=wheel.__file__)))'
+                result['python_build_tools']=json.loads(run([PYTHON,'-I','-B','-c',verify],env=env,capture=True))
+                result['python_build_backend_import_passed']=True
             stage='verify_backend_revision'
             source=ROOT/'third_party/DeepEP-Ascend'
             revision=run(['git','rev-parse','HEAD'],cwd=source,capture=True)
@@ -150,6 +196,9 @@ def main():
             existing=list(wheel_dir.glob('*.whl'))
             if existing:
                 assert checkpoint and len(existing)==1 and checkpoint.get('wheel')==str(existing[0])
+                assert checkpoint.get('cann_root','/usr/local/Ascend/cann-9.2.0')==str(CANN_ROOT)
+                assert checkpoint.get('host_sysroot','compiler_default')==result['host_sysroot']
+                assert checkpoint.get('hcomm_compat_declaration_sha256')==result.get('hcomm_compat_declaration_sha256')
                 with existing[0].open('rb') as stream: assert hashlib.file_digest(stream,'sha256').hexdigest()==checkpoint['wheel_sha256']
             else:
                 run([PYTHON,'-m','pip','wheel','--no-index','--no-deps','--no-build-isolation','--wheel-dir',wheel_dir,source],
@@ -159,17 +208,35 @@ def main():
             wheel=wheels[0]
             with wheel.open('rb') as stream: wheel_hash=hashlib.file_digest(stream,'sha256').hexdigest()
             result.update(wheel=str(wheel),wheel_sha256=wheel_hash)
-            target=PYTHON.parent.parent/'lib/arcvexa/backends/deepep-ascend'
-            stage='install_deepep_wheel'
-            run([PYTHON,'-m','pip','install','--no-index','--no-deps','--upgrade','--target',target,wheel],env=env,timeout=90,cann=True)
-            stage='import_backend_api'
-            env['PYTHONPATH']=str(target)
-            probe='import json,torch,torch_npu,deep_ep; from deep_ep import EPBuffer; assert callable(EPBuffer.dispatch) and callable(EPBuffer.combine); print(json.dumps(dict(torch=str(torch.__version__),torch_npu=str(torch_npu.__version__),module=deep_ep.__file__)))'
-            imported=json.loads(run([PYTHON,'-B','-c',probe],env=env,timeout=90,capture=True,cann=True))
-            result.update(status='passed',native_build_passed=True,api_import_passed=True,backend_revision=revision,
-                          wheel=str(wheel),wheel_sha256=wheel_hash,imported=imported,compiler_lib=str(TOOL/'lib'))
+            stage='inspect_wheel_elf'
+            with zipfile.ZipFile(wheel) as package:
+                extensions=[name for name in package.namelist() if name.startswith('deep_ep/_C.') and name.endswith('.so')]
+                assert len(extensions)==1, 'native_extension_missing_or_ambiguous'
+                binary=package.read(extensions[0])
+            assert binary[:6]==b'\x7fELF\x02\x01' and int.from_bytes(binary[18:20],'little')==183, 'extension_not_aarch64_elf64'
+            fd=os.memfd_create('arcvexa-wheel-static-inspection')
+            try:
+                with os.fdopen(os.dup(fd),'wb') as stream: stream.write(binary)
+                dynamic=run(['readelf','-d','/proc/'+str(os.getpid())+'/fd/'+str(fd)],capture=True)
+                assert '[libhcomm.so]' in dynamic and str(CANN_ROOT/'lib64') in dynamic, 'extension_cann_dependency_or_runpath_missing'
+            finally:
+                os.close(fd)
+            result['native_artifact']=dict(member=extensions[0],architecture='aarch64',bytes=len(binary),
+                hcomm_dependency_present=True,cann_runpath=str(CANN_ROOT/'lib64'),inspection='static_only')
+            result.update(status='passed',native_build_passed=True,backend_revision=revision,compiler_lib=str(TOOL/'lib'))
+            if BUILD_ONLY:
+                result['runtime_validation']='not_run_user_requested_build_only'
+            else:
+                target=PYTHON.parent.parent/'lib/arcvexa/backends/deepep-ascend'
+                stage='install_deepep_wheel'
+                run([PYTHON,'-m','pip','install','--no-index','--no-deps','--upgrade','--target',target,wheel],env=env,timeout=90,cann=True)
+                stage='import_backend_api'
+                env['PYTHONPATH']=str(target)
+                probe='import json,torch,torch_npu,deep_ep; from deep_ep import EPBuffer; assert callable(EPBuffer.dispatch) and callable(EPBuffer.combine); print(json.dumps(dict(torch=str(torch.__version__),torch_npu=str(torch_npu.__version__),module=deep_ep.__file__)))'
+                imported=json.loads(run([PYTHON,'-B','-c',probe],env=env,timeout=90,capture=True,cann=True))
+                result.update(api_import_passed=True,api_import_performed=True,imported=imported)
         except Exception as error:
-            result.update(failed_stage=stage,error_type=type(error).__name__,reason=str(error) if isinstance(error,AssertionError) else 'see_saved_log')
+            result.update(status='failed',failed_stage=stage,error_type=type(error).__name__,reason=str(error) if isinstance(error,AssertionError) else 'see_saved_log')
     text=log_path.read_text(errors='replace')
     diagnostics=[line[:240] for line in text.splitlines() if re.search(r'error:|fatal error|ImportError|ModuleNotFoundError|RuntimeError|GLIBCXX|CondaError',line)
                  and not re.search(r'password|secret|Authorization|PRIVATE KEY',line,re.I)]
