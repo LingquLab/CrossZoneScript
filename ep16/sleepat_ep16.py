@@ -58,7 +58,7 @@ def report(stage, evidence=None):
     return 1
 
 
-def main(revision=REVISION, branch=BRANCH, comparison=()):
+def main(revision=REVISION, branch=BRANCH, comparison=(), dependency_source=None):
     logging.getLogger("paramiko").disabled = True
     logging.getLogger("paramiko.transport").disabled = True
     credentials_path = Path(os.environ["LOCALAPPDATA"]) / "GreenSSH" / "credentials.dpapi"
@@ -76,7 +76,8 @@ def main(revision=REVISION, branch=BRANCH, comparison=()):
         stage = Path.cwd() / f"sleepat-{revision[:7]}-{uuid.uuid4().hex[:10]}"
         stage.mkdir()
         support = tuple(ROOT / name for name in ("hydra_launch.py", "run_suite.py", "run_sleepat_bench.py"))
-        archive, status = prepare(ROOT / "build.sh", stage, revision=revision, branch=branch, support=support)
+        archive, status = prepare(ROOT / "build.sh", stage, revision=revision, branch=branch,
+                                  support=support, dependency_source=dependency_source)
         if archive is None:
             return report("prepare_candidate", status)
         deployment = f"{REMOTE_ROOT}/{stage.name}"

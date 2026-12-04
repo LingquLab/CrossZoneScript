@@ -10,7 +10,7 @@ BRANCH = "codex/ep16-validation-1fe52041"
 DEPENDENCIES = ("3rdparty/spdlog", "3rdparty/picojson")
 
 
-def prepare(entry, stage, *, revision=REVISION, branch=BRANCH, support=()):
+def prepare(entry, stage, *, revision=REVISION, branch=BRANCH, support=(), dependency_source=None):
     env = dict(os.environ, GIT_TERMINAL_PROMPT="0")
     clone = stage / "source"
 
@@ -42,9 +42,27 @@ def prepare(entry, stage, *, revision=REVISION, branch=BRANCH, support=()):
     p, status = git("green_checkout", prefix + ["checkout", "--detach", revision], 12)
     if p is None:
         return None, status
-    p, status = git("green_dependencies", prefix + ["submodule", "update", "--init", "--depth", "1", *DEPENDENCIES], 100)
-    if p is None:
-        return None, status
+    dependency_root = Path(dependency_source) if dependency_source else None
+    if dependency_root is None or not all((dependency_root / dep / ".git").is_file() for dep in DEPENDENCIES):
+        p, status = git("green_dependencies", prefix + ["submodule", "update", "--init", "--depth", "1", *DEPENDENCIES], 100)
+        if p is None:
+            return None, status
+        dependency_root = clone
+    pinned_dependencies = {}
+    for dep in DEPENDENCIES:
+        tree, status = git("green_dependency_gitlink", prefix + ["ls-tree", revision, "--", dep], 8)
+        if tree is None:
+            return None, status
+        fields = tree.stdout.decode().split()
+        if len(fields) != 4 or fields[:2] != ["160000", "commit"] or fields[3] != dep:
+            return None, dict(stage="green_dependency_gitlink", dependency=dep)
+        pin = fields[2]
+        head, status = git("green_dependency_checkout", ["-C", str(dependency_root / dep), "rev-parse", "HEAD"], 8)
+        if head is None:
+            return None, status
+        if head.stdout.decode().strip() != pin:
+            return None, dict(stage="green_dependency_mismatch", dependency=dep)
+        pinned_dependencies[dep] = pin
     buffer = io.BytesIO()
     with tarfile.open(fileobj=buffer, mode="w:gz", compresslevel=4) as output:
         def include(repo, revision, relative):
@@ -61,8 +79,8 @@ def prepare(entry, stage, *, revision=REVISION, branch=BRANCH, support=()):
                     output.addfile(item, source.extractfile(item))
 
         include(clone, revision, "source")
-        for dep in DEPENDENCIES:
-            include(clone / dep, "HEAD", "source/" + dep)
+        for dep, pin in pinned_dependencies.items():
+            include(dependency_root / dep, pin, "source/" + dep)
         output.add(entry, arcname=entry.name)
         for path in support:
             output.add(path, arcname=path.name)
