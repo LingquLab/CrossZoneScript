@@ -74,12 +74,12 @@ print(json.dumps({{'prepared':True}}))
 root = pathlib.Path({directory!r})
 for name,digest in {hashes!r}.items():
     assert hashlib.sha256((root/name).read_bytes()).hexdigest()==digest
-binary = root/'bin/tilexr_urma_coalesce'
-binary.chmod(0o700)
 env = dict(os.environ, LD_LIBRARY_PATH=str(root/'lib')+':'+os.environ.get('LD_LIBRARY_PATH',''))
-result = subprocess.run(['ldd',str(binary)], env=env, capture_output=True,text=True,timeout=8)
-assert result.returncode==0 and 'not found' not in result.stdout and '/devlib/' not in result.stdout
-assert '/driver/lib64/driver/libascend_hal.so' in result.stdout
+for binary in (root/'bin').iterdir():
+    binary.chmod(0o700)
+    result = subprocess.run(['ldd',str(binary)], env=env, capture_output=True,text=True,timeout=8)
+    assert result.returncode==0 and 'not found' not in result.stdout and '/devlib/' not in result.stdout
+    assert '/driver/lib64/driver/libascend_hal.so' in result.stdout
 print(json.dumps({{'artifacts_match':True,'runtime_link_check':'PASS'}}))
 ''')
 

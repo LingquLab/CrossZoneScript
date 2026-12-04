@@ -27,18 +27,19 @@ LABEL = "pod23-read-one-wqe"
 INDICES = (2, 3)
 
 
-def collect_artifacts(client):
-    summary = json.loads((ROOT / 'host0-build.stdout.json').read_text(encoding='utf-8'))
-    assert (summary['revision'], summary['tree'], summary['status']) == (REVISION, TREE, 'PASS')
+def collect_artifacts(client, *, revision=REVISION, tree=TREE, directory=BUILD):
+    root = Path.cwd() / 'urma-bench' / revision
+    summary = json.loads((root / 'host0-build.stdout.json').read_text(encoding='utf-8'))
+    assert (summary['revision'], summary['tree'], summary['status']) == (revision, tree, 'PASS')
     report, = summary['builds']
-    assert report['revision'] == REVISION and report['profile'] == 'OFF' and report['runtime_link_check']
+    assert report['revision'] == revision and report['profile'] == 'OFF' and report['runtime_link_check']
     hashes = report['artifact_sha256']
     assert set(hashes) == set(ARTIFACTS)
     files = {}
     with client.open_sftp() as sftp:
         sftp.get_channel().settimeout(30)
         for name in ARTIFACTS:
-            with sftp.open(f'{BUILD}/install-off/{name}', 'rb') as stream:
+            with sftp.open(f'{directory}/install-off/{name}', 'rb') as stream:
                 data = stream.read(32 * 1024 * 1024)
             assert hashlib.sha256(data).hexdigest() == hashes[name]
             files[name] = data
