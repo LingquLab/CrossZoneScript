@@ -10,6 +10,7 @@ import logging
 from pathlib import Path
 import re
 import sys
+import time
 
 from pod_common import credentials
 from pod_ep64_mte_read import ROOT as EXPERT_256, check_files, connect_hosts, read_json, upload_plans
@@ -32,6 +33,28 @@ def prepare_fixture(root, bs):
     fixture = root / "route.json"
     fixture.write_text(json.dumps(data, separators=(",", ":")), encoding="utf-8")
     return fixture
+
+
+def wait_for_bs512(iteration, sweep_root):
+    receipt = Path("runs") / "pod-ep64-bs512-read" / str(iteration) / "execution" / "execution.json"
+    deadline = time.monotonic() + 900
+    while time.monotonic() < deadline:
+        try:
+            record = read_json(receipt)
+        except (FileNotFoundError, json.JSONDecodeError):
+            record = {}
+        if record.get("finished") is not None:
+            status, exit_code = record["status"], record["exit_code"]
+            print(json.dumps({"bs512_status": status, "bs512_exit_code": exit_code}), flush=True)
+            if status != "EXITED" or exit_code != 0:
+                raise RuntimeError("BS512_DID_NOT_COMPLETE")
+            for scope in SCOPES:
+                results = read_json(sweep_root / "512" / scope / "ep64-results.json")
+                assert [(row["k"], row["submit"]) for row in results] == CASES
+                assert all(row["bs"] == 512 and row["scope"] == scope for row in results)
+            return
+        time.sleep(5)
+    raise TimeoutError("BS512_RECEIPT_NOT_READY")
 
 
 def case_logs(root, label):
@@ -118,7 +141,8 @@ def main():
     options = read_json(args.args_file)
     bs = options["bs"]
     assert bs in BS_OPTIONS
-    root = RDMA_ROOT.parent / "ep64-direct-bs-sweep" / str(bs)
+    sweep_root = RDMA_ROOT.parent / "ep64-direct-bs-sweep"
+    root = sweep_root / str(bs)
     root.mkdir(parents=True, exist_ok=True)
     logging.disable(logging.CRITICAL)
     old = Path.cwd().parent / "9892bfb4-9139-485f-b1c8-82657febd9e8"
@@ -131,6 +155,11 @@ def main():
         build = read_json(PRIOR / "host0-build.stdout.json")
         assert build["status"] == "PASS" and build["revision"] == REVISION
         expected = next(row["artifact_sha256"] for row in build["builds"] if row["profile"] == "OFF")
+        predecessor = options.get("after_bs512_iteration")
+        if predecessor is not None:
+            stage = "wait_for_bs512"
+            assert bs == 1024 and type(predecessor) is int and predecessor > 0
+            wait_for_bs512(predecessor, sweep_root)
         stage = "prepare_fixture"
         fixture = prepare_fixture(root, bs)
         stage = "connect"
