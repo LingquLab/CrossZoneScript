@@ -145,6 +145,16 @@ def preflight(options):
                 exit_code=p.returncode, log=str(log))
 
 
+
+def preflight_diagnose(options):
+    log = Path('/deepep-test/prefix-ab') / options['experiment_id'] / 'hccl-preflight.log'
+    assert log.is_file()
+    lines = log.read_text(errors='replace').splitlines()
+    selected = [line[:500] for line in lines if any(word in line for word in
+        ('Error', 'error', 'Traceback', 'File ', 'AssertionError', 'EP64_HCCL_MIN_OK'))]
+    return dict(ok=True, log=str(log), bytes=log.stat().st_size, diagnostics=selected[-16:])
+
+
 def run(options):
     audit(options)
     experiment, block, arm, node = [options[k] for k in ('experiment_id', 'block', 'arm', 'node_rank')]

@@ -123,6 +123,9 @@ if __name__ == '__main__':
             result = dict(**request, results=rows, all_ok=all(r.get('ok') for r in rows))
             (STATE / f'block_{block}.json').write_text(json.dumps(result, indent=2))
             assert result['all_ok'], 'Block failed; read saved logs without replaying'
+        elif action == 'preflight_diagnose':
+            result = dict(**identity, saved_preflight=json.loads((STATE / 'preflight.json').read_text()),
+                          results=parallel('preflight_diagnose', identity))
         elif action == 'diagnose':
             result = dict(**identity, results=parallel('diagnose', identity))
         elif action == 'collect':
