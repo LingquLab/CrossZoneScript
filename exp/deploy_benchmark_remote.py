@@ -11,9 +11,11 @@ import socket
 import subprocess
 import sys
 import tarfile
+import time
 
 ROOT = Path('/home/c00996840/ai/exp')
 CXX17_BENCH = globals().get('CXX17_BENCH', False)
+RESUME_PREFLIGHT = globals().get('RESUME_PREFLIGHT', False)
 STANDARD = 'c++17' if CXX17_BENCH else 'c++20'
 BASE = ROOT / ('.exp-validation/clock-focused-cxx17' if CXX17_BENCH else '.exp-validation/clock-focused')
 HOSTS = ['141.61.54.180', '141.61.54.176', '141.61.54.172', '141.61.54.168',
@@ -69,7 +71,20 @@ def main():
         assert not failed, reason
 
     try:
-        assert not receipt.exists(), 'prior_ep64_attempt_requires_read_only_inspection'
+        if receipt.exists():
+            assert RESUME_PREFLIGHT and CXX17_BENCH, 'prior_ep64_attempt_requires_read_only_inspection'
+            previous_attempt = json.loads(receipt.read_text())
+            assert previous_attempt['status'] == 'failed' and previous_attempt['failed_stage'] == 'preflight_occupancy'
+            assert previous_attempt['tests_started'] is False and previous_attempt['npu_tests_run'] is False
+            assert 'nodes' not in previous_attempt and 'master_port' not in previous_attempt
+            assert previous_attempt['context'] == report['context'], 'resume_parameters_changed'
+            assert len(previous_attempt['deployment']) == 8 and all(r['status'] == 'passed' for r in previous_attempt['deployment'])
+            (folder / 'previous-attempt.json').write_bytes(receipt.read_bytes())
+            report['resumed_from'] = dict(run_id=previous_attempt['run_id'],
+                final_preflight=previous_attempt.get('final_preflight', previous_attempt.get('preflight')))
+            report['receipt_owned'] = True
+        else:
+            assert not RESUME_PREFLIGHT, 'expected_prior_preflight_missing'
         manifest = json.loads((BASE / 'manifest.json').read_text())
         assert manifest['status'] == 'passed' and manifest['focused_build_passed'] and manifest['focused_import_passed']
         assert manifest['commit'] == '1f4270483ebff5553207bbd819223aee625cec85'
@@ -81,51 +96,62 @@ def main():
         assert hashlib.sha256(Path(manifest['binary']).read_bytes()).hexdigest() == manifest['binary_sha256']
         report.update(commit=manifest['commit'], binary_sha256=manifest['binary_sha256'])
         checkpoint()
-        stage = 'deployment_precheck'
-        rows = parallel('prepare', lambda i, h: dict(manifest=manifest, controller=i == 0))
-        require(rows, 'deployment_precheck_failed')
-        stage = 'publish_scoped_bundle'
-        for name, source in [('clock_bench.py', BENCH_SOURCE), ('node_runner.py', NODE_RUNNER_SOURCE),
-                             ('check_npu_status.py', STATUS_SOURCE)]:
-            path = BASE / name
-            assert not path.exists(), 'existing_runner_inspect_first'
-            path.write_text(source, encoding='utf-8')
-        files = [p for p in (BASE / 'site').rglob('*') if p.is_file() and p.suffix in ('.py', '.so')]
-        files += [BASE / name for name in ('manifest.json', 'clock_bench.py', 'node_runner.py', 'check_npu_status.py')]
-        assert all(not p.is_symlink() and p.is_relative_to(BASE) for p in files)
-        digests = {p.relative_to(BASE).as_posix(): hashlib.sha256(p.read_bytes()).hexdigest() for p in files}
-        archive = ROOT / '.exp-validation' / ('clock-focused-transfer-' + run_id + '.tar')
-        with tarfile.open(archive, 'x') as package:
-            for path in files:
-                package.add(path, arcname=path.relative_to(BASE).as_posix(), recursive=False)
-        archive_hash = hashlib.sha256(archive.read_bytes()).hexdigest()
-        def copy(host):
-            with (folder / ('copy-' + host + '.log')).open('wb') as log:
-                p = subprocess.run(['scp', '-q', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10',
-                                    '-o', 'StrictHostKeyChecking=accept-new', str(archive),
-                                    'root@' + host + ':' + str(archive)], stdout=log, stderr=log, timeout=120)
-                return dict(host=host, status='passed' if p.returncode == 0 else 'failed')
-        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
-            copied = list(pool.map(copy, HOSTS[1:]))
-        require(copied, 'bundle_copy_failed')
-        stage = 'verify_deployed_imports'
-        deployed = parallel('install', lambda i, h: dict(manifest=manifest, controller=i == 0,
-            archive=str(archive), archive_sha256=archive_hash, bundle_files_sha256=digests), timeout=150)
+        sources = [('clock_bench.py', BENCH_SOURCE), ('node_runner.py', NODE_RUNNER_SOURCE),
+                   ('check_npu_status.py', STATUS_SOURCE)]
+        if RESUME_PREFLIGHT:
+            stage = 'verify_existing_deployment'
+            for name, source in sources:
+                assert (BASE / name).read_text(encoding='utf-8') == source, 'deployed_runner_changed'
+            files = [p for p in (BASE / 'site').rglob('*') if p.is_file() and p.suffix in ('.py', '.so')]
+            files += [BASE / name for name in ('manifest.json', 'clock_bench.py', 'node_runner.py', 'check_npu_status.py')]
+            digests = {p.relative_to(BASE).as_posix(): hashlib.sha256(p.read_bytes()).hexdigest() for p in files}
+            deployed = parallel('verify-existing', lambda i, h: dict(manifest=manifest, bundle_files_sha256=digests), timeout=150)
+        else:
+            stage = 'deployment_precheck'
+            rows = parallel('prepare', lambda i, h: dict(manifest=manifest, controller=i == 0))
+            require(rows, 'deployment_precheck_failed')
+            stage = 'publish_scoped_bundle'
+            for name, source in sources:
+                path = BASE / name
+                assert not path.exists(), 'existing_runner_inspect_first'
+                path.write_text(source, encoding='utf-8')
+            files = [p for p in (BASE / 'site').rglob('*') if p.is_file() and p.suffix in ('.py', '.so')]
+            files += [BASE / name for name in ('manifest.json', 'clock_bench.py', 'node_runner.py', 'check_npu_status.py')]
+            assert all(not p.is_symlink() and p.is_relative_to(BASE) for p in files)
+            digests = {p.relative_to(BASE).as_posix(): hashlib.sha256(p.read_bytes()).hexdigest() for p in files}
+            archive = ROOT / '.exp-validation' / ('clock-focused-transfer-' + run_id + '.tar')
+            with tarfile.open(archive, 'x') as package:
+                for path in files:
+                    package.add(path, arcname=path.relative_to(BASE).as_posix(), recursive=False)
+            archive_hash = hashlib.sha256(archive.read_bytes()).hexdigest()
+            def copy(host):
+                with (folder / ('copy-' + host + '.log')).open('wb') as log:
+                    p = subprocess.run(['scp', '-q', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10',
+                                        '-o', 'StrictHostKeyChecking=accept-new', str(archive),
+                                        'root@' + host + ':' + str(archive)], stdout=log, stderr=log, timeout=120)
+                    return dict(host=host, status='passed' if p.returncode == 0 else 'failed')
+            with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+                copied = list(pool.map(copy, HOSTS[1:]))
+            require(copied, 'bundle_copy_failed')
+            stage = 'verify_deployed_imports'
+            deployed = parallel('install', lambda i, h: dict(manifest=manifest, controller=i == 0,
+                archive=str(archive), archive_sha256=archive_hash, bundle_files_sha256=digests), timeout=150)
         report['deployment'] = deployed
         checkpoint()
         require(deployed, 'deployment_import_failed')
         stage = 'preflight_occupancy'
-        preflight = parallel('occupancy', lambda i, h: dict(wait=120), timeout=190)
-        report['preflight'] = preflight
-        checkpoint()
-        require(preflight, 'occupancy_inspection_incomplete')
-        assert all(row.get('safe_to_use') is True for row in preflight), 'devices_busy_or_unknown_no_test_started'
-        # 等待各机空闲结束后统一重查，不能用早先的空闲结果启动。
-        preflight = parallel('occupancy', lambda i, h: dict(wait=0), timeout=70)
-        report['final_preflight'] = preflight
-        checkpoint()
-        require(preflight, 'final_occupancy_inspection_incomplete')
-        assert all(row.get('safe_to_use') is True for row in preflight), 'final_occupancy_not_ready_no_test_started'
+        deadline = time.monotonic() + 120
+        report['occupancy_rounds'] = []
+        while True:
+            # 每轮八机同时检查，不复用早先结束等待的主机状态。
+            preflight = parallel('occupancy', lambda i, h: dict(wait=0), timeout=70)
+            report['final_preflight'] = preflight
+            report['occupancy_rounds'].append(preflight)
+            checkpoint()
+            if all(row.get('status') == 'passed' and row.get('safe_to_use') is True for row in preflight):
+                break
+            assert time.monotonic() < deadline, 'devices_busy_or_unknown_no_test_started'
+            time.sleep(5)
         port = 29772 if CXX17_BENCH else 29771
         with socket.socket() as sock:
             sock.bind(('0.0.0.0', port))
@@ -192,7 +218,9 @@ def main():
             'tests_started', 'ranks_reported', 'ranks_passed', 'cleanup_completed', 'all_64_devices_idle_after',
             'npu_tests_run', 'error_excerpt', 'failed_nodes', 'log_dir', 'postflight_note') if k in report}
         if not report['tests_started'] and stage in ('preflight_occupancy',):
-            exported['preflight'] = [dict(host=r['host'], safe_to_use=r.get('safe_to_use')) for r in report.get('preflight', [])]
+            exported['preflight'] = [dict(host=r['host'], safe_to_use=r.get('safe_to_use'),
+                nonidle_devices=[d for d in r.get('devices', []) if d['state'] != 'idle'])
+                for r in report.get('final_preflight', report.get('preflight', []))]
     print(json.dumps(exported))
     return 0 if report['status'] == 'passed' else 1
 

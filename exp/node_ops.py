@@ -20,18 +20,19 @@ def main():
     action = PAYLOAD['action']
     report = dict(status='failed', action=action, npu_tests_run=False)
     try:
-        if action in ('prepare', 'install'):
+        if action in ('prepare', 'install', 'verify-existing'):
             assert not ROOT.is_symlink() and not (ROOT / '.exp-validation').is_symlink()
             revision = subprocess.check_output(['git', '-C', str(ROOT), 'rev-parse', 'HEAD'], timeout=15).decode().strip()
             assert revision == PAYLOAD['manifest']['commit']
             assert not subprocess.check_output(['git', '-C', str(ROOT), 'status', '--porcelain'], timeout=15).strip()
             for relative, digest in PAYLOAD['manifest']['source_files_sha256'].items():
                 assert hashlib.sha256((ROOT / relative).read_bytes()).hexdigest() == digest, 'source_hash_mismatch'
-            if action == 'prepare':
+            if action in ('prepare', 'verify-existing'):
                 processes = subprocess.check_output(['ps', '-eo', 'pid=,args='], timeout=15).decode()
                 active = [line for line in processes.splitlines() if str(ROOT / '.exp-validation/clock-focused') in line
                           and any(word in line for word in ('torch.distributed.run', 'clock_bench.py', 'node_runner.py'))]
                 assert not active, 'active_existing_benchmark_requires_inspection'
+            if action == 'prepare':
                 if PAYLOAD['controller']:
                     assert (BASE / 'manifest.json').is_file()
                 else:
@@ -39,24 +40,25 @@ def main():
                 (ROOT / '.exp-validation').mkdir(exist_ok=True)
                 report.update(status='passed', source_verified=True)
             else:
-                archive = Path(PAYLOAD['archive'])
-                assert archive.parent == ROOT / '.exp-validation' and archive.name.startswith('clock-focused-transfer-')
-                assert hashlib.sha256(archive.read_bytes()).hexdigest() == PAYLOAD['archive_sha256']
-                if not PAYLOAD['controller']:
-                    BASE.mkdir()
-                    with tarfile.open(archive) as package:
-                        for member in package:
-                            relative = PurePosixPath(member.name)
-                            assert member.isfile() and not relative.is_absolute() and '..' not in relative.parts
-                            target = BASE.joinpath(*relative.parts)
-                            target.parent.mkdir(parents=True, exist_ok=True)
-                            assert not target.exists()
-                            with package.extractfile(member) as source, target.open('xb') as output:
-                                while True:
-                                    chunk = source.read(1048576)
-                                    if not chunk:
-                                        break
-                                    output.write(chunk)
+                if action == 'install':
+                    archive = Path(PAYLOAD['archive'])
+                    assert archive.parent == ROOT / '.exp-validation' and archive.name.startswith('clock-focused-transfer-')
+                    assert hashlib.sha256(archive.read_bytes()).hexdigest() == PAYLOAD['archive_sha256']
+                    if not PAYLOAD['controller']:
+                        BASE.mkdir()
+                        with tarfile.open(archive) as package:
+                            for member in package:
+                                relative = PurePosixPath(member.name)
+                                assert member.isfile() and not relative.is_absolute() and '..' not in relative.parts
+                                target = BASE.joinpath(*relative.parts)
+                                target.parent.mkdir(parents=True, exist_ok=True)
+                                assert not target.exists()
+                                with package.extractfile(member) as source, target.open('xb') as output:
+                                    while True:
+                                        chunk = source.read(1048576)
+                                        if not chunk:
+                                            break
+                                        output.write(chunk)
                 manifest = json.loads((BASE / 'manifest.json').read_text())
                 assert manifest['binary_sha256'] == PAYLOAD['manifest']['binary_sha256']
                 binary = Path(manifest['binary'])

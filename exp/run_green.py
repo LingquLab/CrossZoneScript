@@ -13,6 +13,7 @@ ACTIONS = {'focused-build': ('focused_build_remote.py', 1100),
            'validate-cxx17-jit': ('validate_cxx17_jit_remote.py', 510),
            'deploy-benchmark': ('deploy_benchmark_remote.py', 1500),
            'deploy-benchmark-cxx17': ('deploy_benchmark_remote.py', 1500),
+           'resume-benchmark-cxx17': ('deploy_benchmark_remote.py', 1500),
            'inspect-jit': ('inspect_jit_remote.py', 90),
            'probe-jit-toolchain': ('probe_jit_toolchain_remote.py', 510),
            'probe-jit-toolchain-env': ('probe_jit_toolchain_remote.py', 510),
@@ -52,7 +53,7 @@ def main():
     elif action == 'validate-cxx17-jit':
         status = (Path(__file__).resolve().parent.parent / 'arcvexa/diagnostics/check_npu_status.py').read_text(encoding='utf-8')
         source = ('STATUS_SOURCE=' + repr(status) + '\n').encode() + source
-    elif action in ('deploy-benchmark', 'deploy-benchmark-cxx17'):
+    elif action in ('deploy-benchmark', 'deploy-benchmark-cxx17', 'resume-benchmark-cxx17'):
         scripts = Path(__file__).resolve().parent
         prefix = ''
         for variable, path in [('BENCH_SOURCE', scripts / 'clock_bench.py'),
@@ -61,8 +62,10 @@ def main():
                                ('STATUS_SOURCE', scripts.parent / 'arcvexa/diagnostics/check_npu_status.py')]:
             prefix += variable + '=' + repr(path.read_text(encoding='utf-8')) + '\n'
         prefix += (scripts / 'aggregate_clock.py').read_text(encoding='utf-8') + '\n'
-        if action == 'deploy-benchmark-cxx17':
+        if action in ('deploy-benchmark-cxx17', 'resume-benchmark-cxx17'):
             prefix += 'CXX17_BENCH=True\n'
+        if action == 'resume-benchmark-cxx17':
+            prefix += 'RESUME_PREFLIGHT=True\n'
         source = prefix.encode() + source
     with (base / ('exp-pr1-' + action + '-180.log')).open('wb') as log:
         try:
