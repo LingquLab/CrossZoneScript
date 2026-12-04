@@ -22,7 +22,7 @@ def launch(client, argv, seconds):
     return out.channel
 
 
-def mpi_run(clients, hosts, executable, root, label, seconds=110):
+def mpi_run(clients, hosts, executable, root, label, seconds=110, emit=True):
     argv = ["stdbuf", "-oL", "-eL", "/home/anaconda3/bin/mpiexec", "-launcher", "manual",
             "-hosts", ",".join(hosts[:2]), "-ppn", "1", "-n", "2", "-prepend-rank", *executable]
     channels = {"main": launch(clients[0], argv, seconds)}
@@ -83,7 +83,8 @@ def mpi_run(clients, hosts, executable, root, label, seconds=110):
         channel.close()
     result["launch_complete"] = set(channels) == {"main", "proxy0", "proxy1"}
     (root / (label + "-summary.json")).write_text(json.dumps(result, ensure_ascii=False, indent=2))
-    print(json.dumps(result, ensure_ascii=False))
+    if emit:
+        print(json.dumps(result, ensure_ascii=False))
     assert result["terminated"] and result["launch_complete"] and not error and all(v == 0 for v in result["exit_codes"].values())
     return result
 
