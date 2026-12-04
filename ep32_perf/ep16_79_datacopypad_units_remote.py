@@ -8,5 +8,5 @@ for name in files:
  hits=[i for i,line in enumerate(lines) if any(re.search(pattern,line) for pattern in patterns)]
  records.append({'path':name,'matches':[{'line':i+1,'text':lines[i][:230]} for i in hits[:20]]})
 saved=pathlib.Path('/root/deepep-build-validation/ep16-datacopypad-target-units-index.json');saved.write_text(json.dumps(records,indent=2))
-brief={'root':str(R),'records':[{'path':x['path'],'matches':x['matches'][:8]} for x in records],'evidence':str(saved),'read_only':True,'no_compile_or_device_launch':True}
+brief={'root':str(R),'records':[{'path':x['path'],'matches':[{'line':v['line'],'text':v['text'][:180]} for v in x['matches'][:4 if '/dav_3510/' in x['path'] else 3]]} for x in records],'evidence':str(saved),'read_only':True,'no_compile_or_device_launch':True}
 t=json.dumps(brief,separators=(',',':'));assert len(t.encode())<3900;print(t)
