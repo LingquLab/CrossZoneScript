@@ -1,0 +1,32 @@
+HCCL AICPU AllToAll
+
+Run on 141.62.19.18:
+  bash /root/run_hccl_alltoall.sh
+
+The same command on 141.62.19.63 forwards to 141.62.19.18 using existing SSH keys.
+No Windows controller or stored password is needed after installation.
+
+Defaults:
+  2 hosts x 8 devices = 16 ranks
+  input per rank = 805224448 bytes = 767.921875 MiB
+  input per peer = 50326528 bytes = 47.9951171875 MiB
+  int32, 20 collective calls, 0 warmup, aicpu_ts, -t 0
+  timeout = 600 seconds; occupied devices are checked again after 600 seconds
+
+Checks that do not launch HCCL:
+  bash /root/run_hccl_alltoall.sh --dry-run
+  bash /root/run_hccl_alltoall.sh --check
+
+Optional settings:
+  bash /root/run_hccl_alltoall.sh --iterations 20 --warmup 0 --timeout 600
+
+Results on 141.62.19.18:
+  /root/hccl_alltoall/results/<run-id>/performance.csv
+  /root/hccl_alltoall/results/<run-id>/result.json
+  /root/hccl_alltoall/results/<run-id>/rank-0.stdout
+
+Each host retains its local rank stdout/stderr and plog files under the same run-id.
+The console and CSV use HCCL's own aveg_time(us) and alg_bandwidth(GB/s).
+aveg_time is already averaged by hccl_test; the wrapper only converts us to ms.
+Each invocation performs one test; it does not retry a failed native execution.
+Only this invocation's marked processes are cleaned up on interruption or timeout.
