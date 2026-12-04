@@ -25,6 +25,7 @@ RUNS = {
         "ep16-deploy-c2f5bbe4e6/ep16-results-ed3c349aae",
     ),
 }
+INCLUDE_BY_RUN = {}
 INVENTORY = r"""
 import json
 import os
@@ -34,16 +35,24 @@ root = Path(sys.argv[1])
 if not root.is_dir():
     sys.exit(3)
 files = size = 0
-for directory, folders, names in os.walk(root):
-    for name in folders:
-        if (Path(directory) / name).is_symlink():
-            sys.exit(4)
-    for name in names:
-        path = Path(directory) / name
-        if path.is_symlink() or not path.is_file():
-            sys.exit(4)
+for name in sys.argv[2:]:
+    target = root / name
+    if target.is_symlink() or not target.exists():
+        sys.exit(4)
+    if target.is_file():
         files += 1
-        size += path.stat().st_size
+        size += target.stat().st_size
+        continue
+    for directory, folders, names in os.walk(target):
+        for folder in folders:
+            if (Path(directory) / folder).is_symlink():
+                sys.exit(4)
+        for item in names:
+            path = Path(directory) / item
+            if path.is_symlink() or not path.is_file():
+                sys.exit(4)
+            files += 1
+            size += path.stat().st_size
 print(json.dumps({"files": files, "bytes": size}))
 """
 
@@ -75,8 +84,9 @@ def extract(stream, destination):
     return counts
 
 
-def transfer(client, entry, remote_path, destination):
-    inventory = remote_argv(entry, FIRST, shlex.join(["timeout", "45", "python3", "-c", INVENTORY, remote_path]))
+def transfer(client, entry, remote_path, destination, includes=(".",)):
+    inventory = remote_argv(entry, FIRST,
+                            shlex.join(["timeout", "45", "python3", "-c", INVENTORY, remote_path, *includes]))
     status, output = run(client, inventory, 52)
     if status:
         raise OSError(f"result inventory failed with status {status}")
@@ -88,8 +98,8 @@ def transfer(client, entry, remote_path, destination):
     if shutil.disk_usage(destination.parent).free < expected["bytes"]:
         raise OSError("insufficient destination disk space")
     partial = Path(tempfile.mkdtemp(prefix=f".{destination.name}-partial-", dir=destination.parent))
-    pipeline = 'set -o pipefail; tar --hard-dereference -C "$1" -cf - . | gzip -1'
-    args = ["timeout", "-k", "10s", "1700s", "bash", "-c", pipeline, "--", remote_path]
+    pipeline = 'set -o pipefail; tar --hard-dereference -C "$1" -cf - -- "${@:2}" | gzip -1'
+    args = ["timeout", "-k", "10s", "1700s", "bash", "-c", pipeline, "--", remote_path, *includes]
     _, stdout, stderr = client.exec_command(remote_argv(entry, FIRST, shlex.join(args)), timeout=100)
     try:
         observed = extract(stdout, partial)
@@ -130,7 +140,8 @@ def main():
                 subdirectory.mkdir(exist_ok=True)
                 for relative in paths:
                     active = PurePosixPath(relative).name
-                    counts = transfer(client, entry, f"{REMOTE_ROOT}/{relative}", subdirectory / active)
+                    counts = transfer(client, entry, f"{REMOTE_ROOT}/{relative}", subdirectory / active,
+                                      INCLUDE_BY_RUN.get(relative, (".",)))
                     downloads.append({"revision": revision, "directory": active, **counts})
     except (OSError, ValueError, StopIteration, tarfile.TarError, paramiko.SSHException) as error:
         print(json.dumps({"destination": str(DESTINATION), "finished": downloads, "failed_directory": active,
