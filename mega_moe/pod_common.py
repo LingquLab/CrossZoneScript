@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """读取绿色端 Pod 凭据并建立有界密码连接，凭据不写入日志或参数。"""
 from pathlib import Path
+import json
 import re
 import sys
+import time
 
 
 def credentials():
@@ -40,10 +42,23 @@ def connect(index):
     if known.exists():
         client.load_host_keys(str(known))
     client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+    started = time.monotonic()
+    event = {"host_index": index, "auth_timeout_seconds": 60}
     try:
         client.connect(hosts[index], username=user, password=password, look_for_keys=False,
-                       allow_agent=False, timeout=10, banner_timeout=10, auth_timeout=10)
-    except Exception:
+                       allow_agent=False, timeout=10, banner_timeout=10, auth_timeout=60)
+        event["status"] = "AUTHENTICATED"
+    except Exception as exc:
+        event["status"] = "FAILED"
+        event["error_type"] = type(exc).__name__
+        text = str(exc).lower()
+        event["reason"] = "TIMEOUT" if "timeout" in text or "timed out" in text else (
+            "AUTH_REJECTED" if isinstance(exc, paramiko.AuthenticationException) else "OTHER")
         client.close()
         raise
+    finally:
+        event["elapsed_seconds"] = round(time.monotonic() - started, 3)
+        with (Path.cwd() / "urma-bench" / "ssh-auth-events.jsonl").open("a", encoding="utf-8") as stream:
+            stream.write(json.dumps(event) + "\n")
+        print(json.dumps({"ssh_auth": event}))
     return client
