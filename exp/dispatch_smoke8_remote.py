@@ -1,0 +1,116 @@
+"""180 单机八卡验证隔离后端、时钟接入和逐任务 profiler 采集。"""
+import datetime
+import hashlib
+import json
+import os
+from pathlib import Path
+import signal
+import socket
+import subprocess
+
+ROOT = Path('/home/c00996840/ai/exp')
+BASE = ROOT / '.exp-validation/dispatch-ab'
+CANN = '/home/Ascend/cann-9.2.0'
+TOOL = '/home/c00996840/ai/ArcVexa/.arcvexa/toolchains/gcc13'
+PYTHON = '/home/anaconda3/envs/arc-vexa/bin/python'
+
+
+def main():
+    receipt = ROOT / 'run/scripts/dispatch-ab-smoke8-result.json'
+    assert not receipt.exists() and not BASE.exists(), 'prior_smoke_requires_inspection'
+    backend = json.loads((ROOT / '.exp-validation/dispatch-backend/manifest.json').read_text())
+    assert backend['status'] == 'passed' and backend['device_sources_unchanged']
+    native = next((Path(backend['target']) / 'deep_ep').glob('_C.*.so'))
+    assert hashlib.sha256(native.read_bytes()).hexdigest() == backend['binary_sha256']
+    clock = json.loads((ROOT / '.exp-validation/clock-focused-cxx17/manifest.json').read_text())
+    assert clock['status'] == 'passed' and clock['single_device_jit_compile_load_passed']
+    BASE.mkdir()
+    for name, source in [('dispatch_ab_bench.py', WORKER_SOURCE), ('dispatch_profile.py', PROFILE_SOURCE),
+                         ('check_npu_status.py', STATUS_SOURCE)]:
+        (BASE / name).write_text(source, encoding='utf-8')
+    run_id = 'dispatch-ab-smoke8-' + datetime.datetime.now().strftime('%Y%m%d_%H%M%S')
+    output = ROOT / 'run' / run_id
+    output.mkdir()
+    report = dict(status='failed', phase='dispatch_ab_smoke8', run_id=run_id, output=str(output),
+                  tests_started=False, npu_tests_run=False, scope='smoke_only_not_ep64_performance',
+                  context=dict(ep=8, total_bs=32, tokens_per_rank=4, experts=48, local_experts=6,
+                               hidden=5120, topk=6, dtype='bfloat16', warmup=1, iterations=2,
+                               expert_alignment=256, lead_us=200000),
+                  backend_binary_sha256=backend['binary_sha256'], backend_patch_sha256=backend['patch_sha256'])
+    stage = 'preflight_occupancy'
+    def checkpoint():
+        receipt.write_text(json.dumps(report, indent=2), encoding='utf-8')
+    def occupancy(wait):
+        inventory = dict(version=1, defaults=dict(devices=list(range(8)), probe_timeout_seconds=12),
+                         environments=[dict(name='dispatch-smoke-local', ssh='local')])
+        p = subprocess.run(['python3', '-B', str(BASE / 'check_npu_status.py'), '-', '--wait-timeout', str(wait), '--interval', '5'],
+            input=json.dumps(inventory).encode(), stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=wait + 60)
+        data = json.loads(p.stdout)
+        return dict(exit_code=p.returncode, safe_to_use=p.returncode == 0 and data.get('safe_to_use') is True,
+                    devices=[dict(id=d['id'], state=d['state']) for e in data['environments'] for d in e['devices']])
+    try:
+        report['preflight'] = occupancy(120)
+        checkpoint()
+        assert report['preflight']['safe_to_use'], 'devices_busy_or_unknown_no_test_started'
+        with socket.socket() as sock:
+            sock.bind(('127.0.0.1', 29781))
+        libs = TOOL + '/lib:/home/anaconda3/envs/arc-vexa/lib:' + CANN + '/lib64:/usr/lib64:/usr/local/Ascend/driver/lib64/driver:/usr/local/Ascend/driver/lib64/common'
+        site = str(ROOT / '.exp-validation/dispatch-backend/site') + ':' + str(ROOT / '.exp-validation/clock-focused-cxx17/site')
+        command = ['bash', '-c', 'source "$1" >/dev/null || exit $?; shift; exec "$@"', 'dispatch-smoke', CANN + '/set_env.sh',
+            'env', 'ASCEND_HOME_PATH=' + CANN, 'ASCEND_TOOLKIT_HOME=' + CANN, 'LD_LIBRARY_PATH=' + libs,
+            'PYTHONPATH=' + site, 'CPLUS_INCLUDE_PATH=' + TOOL + '/include',
+            'EP_JIT_CACHE_DIR=' + str(ROOT / '.exp-validation/jit-dispatch-ab'),
+            'DG_JIT_CACHE_DIR=' + str(ROOT / '.exp-validation/jit-clock-pr1-cxx17'),
+            PYTHON, '-B', '-m', 'torch.distributed.run', '--nnodes=1', '--nproc-per-node=8',
+            '--node-rank=0', '--master-addr=127.0.0.1', '--master-port=29781', '--max-restarts=0',
+            str(BASE / 'dispatch_ab_bench.py'), '--run-id', run_id, '--output', str(output),
+            '--warmup', '1', '--iterations', '2', '--profile-kernels']
+        stage = 'run_smoke'
+        with (output / 'torchrun.log').open('xb') as log:
+            process = subprocess.Popen(command, stdout=log, stderr=log, cwd=BASE, start_new_session=True)
+            report.update(tests_started=True, npu_tests_run=None, torchrun_pid=process.pid)
+            checkpoint()
+            try:
+                code = process.wait(timeout=660)
+            except subprocess.TimeoutExpired:
+                report['timed_out'] = True
+                os.killpg(process.pid, signal.SIGTERM)
+                try:
+                    code = process.wait(timeout=45)
+                except subprocess.TimeoutExpired:
+                    report['forced_kill'] = True
+                    os.killpg(process.pid, signal.SIGKILL)
+                    code = process.wait(timeout=15)
+            report['torchrun_exit_code'] = code
+        stage = 'collect_smoke'
+        ranks = [json.loads(path.read_text()) for path in output.glob('rank-*.json')]
+        report.update(ranks_reported=len(ranks), ranks_passed=sum(r['status'] == 'passed' for r in ranks),
+                      correctness_passed=sum(r['correctness_passed'] for r in ranks),
+                      cleanup_completed=sum(r.get('cleanup_completed') is True for r in ranks),
+                      npu_tests_run=any(r['samples'] for r in ranks),
+                      rank_stages=sorted({r['stage'] for r in ranks}),
+                      error_excerpt=list(dict.fromkeys(r['error'][:350] for r in ranks if r.get('error')))[:3])
+        assert code == 0 and not report.get('timed_out'), 'smoke_torchrun_failed'
+        assert len(ranks) == 8 and {r['rank'] for r in ranks} == set(range(8)), 'incomplete_smoke_ranks'
+        assert report['ranks_passed'] == report['correctness_passed'] == report['cleanup_completed'] == 8
+        assert all(sum(s['phase'] == 'measured' and 'kernel_profile' in s for s in r['samples']) == 4 for r in ranks), 'kernel_samples_incomplete'
+        report.update(status='passed', profiled_pair_samples=32)
+    except Exception as exc:
+        report.update(status='failed', failed_stage=stage, error_type=type(exc).__name__,
+                      reason=str(exc)[:180] if isinstance(exc, AssertionError) else 'read_saved_smoke_log')
+    finally:
+        if report['tests_started']:
+            try:
+                report['postflight'] = occupancy(0)
+                report['all_8_devices_idle_after'] = report['postflight']['safe_to_use']
+                if not report['all_8_devices_idle_after']:
+                    report['status'] = 'failed'
+            except Exception as exc:
+                report.update(status='failed', postflight_error=type(exc).__name__)
+        checkpoint()
+    print(json.dumps(report))
+    return 0 if report['status'] == 'passed' else 1
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())
