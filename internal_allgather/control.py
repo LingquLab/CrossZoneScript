@@ -40,6 +40,8 @@ if __name__ == '__main__':
         client.close()
     if action == 'diagnose':
         result['saved_build'] = json.loads((state/'build.json').read_text())
+        if (state/'compile_only.json').exists():
+            result['saved_compile'] = json.loads((state/'compile_only.json').read_text())
     (state/(action+'.json')).write_text(json.dumps(result, indent=2))
     print(json.dumps(result))
     assert result.get('ok'), 'Read saved build evidence; do not replay'
