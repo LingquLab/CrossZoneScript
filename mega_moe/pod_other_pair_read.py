@@ -9,6 +9,7 @@ import re
 import shlex
 import sys
 import tarfile
+import time
 
 from pod_common import connect, credentials
 from pod_deploy_build import REVISION, TREE
@@ -22,7 +23,7 @@ ARTIFACTS = (
     "bin/tilexr_urma_coalesce", "lib/libtile-comm.so", "lib/libtilexr-diagnostics.so",
     "lib/tilexr/kernels/tilexr_urma_coalesce.o", "lib/tilexr/kernels/tilexr_diagnostics_op.o",
 )
-LABEL = "pod03-read-13-k4-single"
+LABEL = "pod03-wait-read-13-k4-single"
 PREVIOUS = "other-pair-read-13-k4-single"
 POD_CANDIDATES = (2, 3, 0, 1)
 
@@ -88,7 +89,7 @@ def main():
     sys.path.insert(0, str(OLD / "ssh-deps"))
     ROOT.mkdir(parents=True, exist_ok=True)
     stage = "existing_launch_records"
-    selected, reports = [], []
+    connected, reports = [], []
     try:
         prior_failure = ROOT / (PREVIOUS + "-failure.json")
         if prior_failure.is_file():
@@ -97,35 +98,46 @@ def main():
                               "previous_status_codes": prior.get("status_codes", [])}))
         assert not any((ROOT / name).exists() for name in (
             "pair36-read-attempt.json", "pair36-read-selected-attempt.json",
-            PREVIOUS + "-attempt.json", LABEL + "-attempt.json"))
+            PREVIOUS + "-attempt.json", "pod03-read-13-k4-single-attempt.json", LABEL + "-attempt.json"))
         stage = "reuse_verified_artifacts"
         files = load_runtime()
-        stage = "select_other_pods"
-        directory = "/tmp/mega-moe-dispatch-5735f1d7-pod03-" + REVISION[:8]
+        stage = "connect_pod03"
+        directory = "/tmp/mega-moe-dispatch-5735f1d7-pod03-wait-" + REVISION[:8]
         pod_hosts, _, _ = credentials()
         for index in POD_CANDIDATES:
-            client = None
-            report = {"host_index": index, "stage": "ssh"}
-            reports.append(report)
             try:
-                client = connect(index)
-                report["stage"] = "occupancy"
-                report["occupancy"] = scan_devices(client, range(4))
-                if report["occupancy"][-1]["state"] != "idle":
-                    continue
-                report["stage"] = "deploy_and_check"
-                stage_runtime(client, files, directory)
-                report["stage"] = "READY"
-                selected.append((index, client))
-                client = None
-                if len(selected) == 2:
-                    break
+                connected.append((index, connect(index)))
             except Exception as exc:
-                report["error_type"] = type(exc).__name__
-            finally:
-                if client is not None:
-                    client.close()
-        assert len(selected) == 2
+                reports.append({"host_index": index, "stage": stage, "error_type": type(exc).__name__})
+        if len(connected) < 2:
+            raise RuntimeError("FEWER_THAN_TWO_REACHABLE_PODS")
+        stage = "wait_for_idle_pods"
+        deadline = time.monotonic() + 120
+        connection_errors = reports.copy()
+        while True:
+            selected = []
+            reports = connection_errors.copy()
+            for index, client in connected:
+                if time.monotonic() >= deadline:
+                    break
+                try:
+                    observations = scan_devices(client, range(4))
+                    reports.append({"host_index": index, "stage": stage, "occupancy": observations})
+                    if observations[-1]["state"] == "idle":
+                        selected.append((index, client))
+                        if len(selected) == 2:
+                            break
+                except Exception as exc:
+                    reports.append({"host_index": index, "stage": stage, "error_type": type(exc).__name__})
+            if len(selected) == 2:
+                break
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise RuntimeError("IDLE_POD_PAIR_WAIT_EXPIRED")
+            time.sleep(min(10, remaining))
+        for index, client in selected:
+            stage = f"deploy_runtime_pod{index}"
+            stage_runtime(client, files, directory)
         clients = [client for _, client in selected]
         indices = [index for index, _ in selected]
         hosts = [pod_hosts[index] for index in indices]
@@ -166,7 +178,7 @@ def main():
         print(json.dumps(result))
         return 2
     finally:
-        for _, client in selected:
+        for _, client in connected:
             client.close()
 
 
