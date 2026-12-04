@@ -62,7 +62,7 @@ def case_logs(root, label):
                      for path in root.glob(f"{label}-*.log"))
 
 
-def run_scope(root, fixture, bs, scope, clients, hosts, expected, *, retry_shared_qp_init):
+def run_scope(root, fixture, bs, scope, clients, hosts, expected, *, retry_shared_qp_init, wait_seconds):
     root.mkdir(parents=True, exist_ok=True)
     plans = prepare_plans(root, scope, fixture)
     names = {name: f"bs{bs}-{scope}-{name}" for name in plans}
@@ -107,7 +107,7 @@ def run_scope(root, fixture, bs, scope, clients, hosts, expected, *, retry_share
             if not attempt.exists():
                 assert not result.exists()
                 stage = "occupancy_before_case"
-                check_idle(clients, wait_seconds=WAIT_SECONDS)
+                check_idle(clients, wait_seconds=wait_seconds)
                 with attempt.open("x", encoding="utf-8") as marker:
                     json.dump(identity, marker)
                 stage = "benchmark"
@@ -141,6 +141,11 @@ def main():
     options = read_json(args.args_file)
     bs = options["bs"]
     assert bs in BS_OPTIONS
+    scope = options.get("scope")
+    assert scope is None or scope in SCOPES
+    scopes = (scope,) if scope is not None else SCOPES
+    wait_seconds = options.get("idle_wait_seconds", WAIT_SECONDS)
+    assert type(wait_seconds) is int and 0 <= wait_seconds <= 900
     sweep_root = RDMA_ROOT.parent / "ep64-direct-bs-sweep"
     root = sweep_root / str(bs)
     root.mkdir(parents=True, exist_ok=True)
@@ -166,11 +171,12 @@ def main():
         hosts = credentials()[0]
         clients = connect_hosts(connected)
         stage = "test_scopes"
-        for scope in SCOPES:
+        for scope in scopes:
             if not run_scope(root / scope, fixture, bs, scope, clients, hosts, expected,
-                             retry_shared_qp_init=options.get("retry_shared_qp_init") is True):
+                             retry_shared_qp_init=options.get("retry_shared_qp_init") is True,
+                             wait_seconds=wait_seconds):
                 return 2
-        print(json.dumps({"bs": bs, "scopes": list(SCOPES), "completed_cases": len(CASES) * len(SCOPES)}))
+        print(json.dumps({"bs": bs, "scopes": list(scopes), "completed_cases": len(CASES) * len(scopes)}))
         return 0
     except Exception as exc:
         report = {"bs": bs, "stage": stage, "error": type(exc).__name__}

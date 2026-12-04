@@ -83,6 +83,7 @@ print(json.dumps({{'identity': 'PASS'}}))
 def check_idle(clients, wait_seconds=0):
     deadline = time.monotonic() + wait_seconds
     previous = None
+    next_update = 0
     with ThreadPoolExecutor(max_workers=8) as pool:
         while True:
             states = list(pool.map(partial(remote_json, script=OCCUPANCY, cann=False, timeout=25), clients))
@@ -90,10 +91,16 @@ def check_idle(clients, wait_seconds=0):
             occupied = [[i, d, s] for i, cards in enumerate(states) for d, s in enumerate(cards) if s != "idle"]
             if not occupied:
                 return
-            if occupied != previous:
+            now = time.monotonic()
+            if wait_seconds > 120:
+                if now >= next_update or now >= deadline:
+                    busy = sum(state == "busy" for _, _, state in occupied)
+                    print(json.dumps({"busy_cards": busy, "unknown_cards": len(occupied) - busy}), flush=True)
+                    next_update = now + 30
+            elif occupied != previous:
                 print(json.dumps({"occupied": occupied}), flush=True)
                 previous = occupied
-            remaining = deadline - time.monotonic()
+            remaining = deadline - now
             if remaining <= 0:
                 raise RuntimeError("NOT_ALL_64_CARDS_IDLE")
             time.sleep(min(5, remaining))
