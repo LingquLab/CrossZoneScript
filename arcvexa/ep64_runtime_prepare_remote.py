@@ -17,18 +17,36 @@ TARGET = PYTHON.parent.parent / 'lib/arcvexa/backends/deepep-ascend'
 
 def main():
     receipt = ROOT / 'run/scripts/ep64-runtime-prepare-result.json'
-    assert not receipt.exists(), 'prior_runtime_prepare_requires_read_only_inspection'
     stamp = datetime.datetime.now().strftime('%Y%m%d_%H%M%S')
+    previous_occupancy = None
+    if receipt.exists():
+        assert globals().get('RESUME_OCCUPANCY', False), 'prior_runtime_prepare_requires_read_only_inspection'
+        prior = json.loads(receipt.read_text())
+        assert prior['status'] == 'failed' and prior['failed_stage'] == 'occupancy'
+        assert not prior.get('wheel_installed') and not prior.get('import_passed')
+        # 上次停在安装之前；只读取占用 JSON，不重放已完成的安装。
+        for line in Path(prior['log']).read_text(errors='replace').splitlines():
+            if line.startswith('{'):
+                try:
+                    candidate = json.loads(line)
+                    if 'safe_to_use' in candidate:
+                        previous_occupancy = {k: candidate[k] for k in ('status', 'safe_to_use', 'environments')}
+                except ValueError:
+                    pass
+        receipt.rename(receipt.with_name('ep64-runtime-prepare-previous-' + stamp + '.json'))
     log_path = ROOT / 'run/scripts' / ('ep64-runtime-prepare_' + stamp + '.log')
     result = dict(status='failed', tests_run=False, npu_tests_run=False, log=str(log_path))
+    if previous_occupancy:
+        result['previous_devices'] = [dict(id=d['id'], state=d['state'])
+            for e in previous_occupancy['environments'] for d in e['devices']]
     stage = 'verify_build_receipt'
     with log_path.open('xb') as log:
-        def run(argv, timeout=90, env=None, data=None):
+        def run(argv, timeout=90, env=None, data=None, accepted=(0,)):
             p = subprocess.run(list(map(str, argv)), input=data, env=env, cwd=ROOT,
                                stdout=subprocess.PIPE, stderr=log, timeout=timeout)
             log.write(p.stdout)
             log.flush()
-            assert p.returncode == 0, 'command_exit_' + str(p.returncode)
+            assert p.returncode in accepted, 'command_exit_' + str(p.returncode)
             return p.stdout.decode().strip()
         try:
             build = json.loads((ROOT / 'run/scripts/ep64-deepep-build-result.json').read_text())
@@ -44,11 +62,13 @@ def main():
             stage = 'occupancy'
             inventory = dict(version=1, defaults=dict(devices=list(range(8)), probe_timeout_seconds=12),
                              environments=[dict(name='ep64-local', ssh='local')])
-            occupancy = json.loads(run([sys.executable, '-B', '-c', STATUS_SOURCE, '-'],
-                                       timeout=60, data=json.dumps(inventory).encode()))
+            wait = globals().get('WAIT_OCCUPANCY', 0)
+            occupancy = json.loads(run([sys.executable, '-B', '-c', STATUS_SOURCE, '-',
+                                       '--wait-timeout', str(wait), '--interval', '5'],
+                                       timeout=wait + 60, data=json.dumps(inventory).encode(), accepted=(0, 1, 3)))
             devices = [dict(id=d['id'], state=d['state']) for e in occupancy['environments'] for d in e['devices']]
             result.update(devices=devices, safe_to_use=occupancy['safe_to_use'])
-            assert occupancy['safe_to_use'] is True and len(devices) == 8
+            assert occupancy['safe_to_use'] is True and len(devices) == 8, 'npu_busy_or_indeterminate_no_install_or_test'
             stage = 'install_backend'
             env = dict(os.environ)
             env.pop('PYTHONPATH', None)
