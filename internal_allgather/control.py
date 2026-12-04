@@ -35,6 +35,8 @@ if __name__ == '__main__':
             timeout=2100 if action == 'build' else 60))
     finally:
         client.close()
+    if action == 'diagnose':
+        result['saved_build'] = json.loads((state/'build.json').read_text())
     (state/(action+'.json')).write_text(json.dumps(result, indent=2))
     print(json.dumps(result))
     assert result.get('ok'), 'Read saved build evidence; do not replay'
