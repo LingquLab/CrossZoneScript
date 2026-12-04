@@ -1,5 +1,6 @@
 """在 180 的其他安装目录只读查找 HCOMM 符号及 SDK 声明。"""
 import datetime
+import concurrent.futures
 import glob
 import hashlib
 import json
@@ -30,21 +31,29 @@ def main():
     # 只查找 SDK/组件目录名；跳过凭据、包缓存、权重和数据目录。
     pruned = ('.git', '.ssh', '.gnupg', 'node_modules', '.cache', 'site-packages',
               'pkgs', 'weights', 'datasets', 'docker', 'overlay2')
-    command = ['find', *map(str, roots), '-maxdepth', '6', '(', '-type', 'd', '(',
-               '-name', pruned[0]]
-    for name in pruned[1:]:
-        command += ['-o', '-name', name]
-    command += [')', '-prune', ')', '-o', '(', '(', '-type', 'd', '-o', '-type', 'l', ')',
-                '(', '-iname', '*cann*', '-o', '-iname', '*ascend*', '-o', '-iname', '*hcomm*',
-                '-o', '-iname', '*hccl*', ')', '-print', '-prune', ')']
-    with (folder / 'directory-search.log').open('wb') as log:
-        p = subprocess.run(command, stdout=subprocess.PIPE, stderr=log, timeout=80)
-        log.write(p.stdout)
-    assert p.returncode == 0, 'directory_discovery_incomplete_read_saved_log'
-    candidates = {Path(line).resolve() for line in p.stdout.decode().splitlines() if Path(line).is_dir()}
-    for pattern in ('/home/*/cann*', '/home/*/Ascend', '/opt/*cann*', '/usr/local/Ascend',
-                    '/root/*cann*', '/data/*cann*', '/mnt/*cann*'):
-        candidates.update(Path(name).resolve() for name in glob.glob(pattern) if Path(name).is_dir())
+    def discover(root):
+        command = ['find', str(root), '-maxdepth', '3', '(', '-type', 'd', '(', '-name', pruned[0]]
+        for name in (*pruned[1:], 'weight', 'checkpoints'):
+            command += ['-o', '-name', name]
+        command += [')', '-prune', ')', '-o', '(', '(', '-type', 'd', '-o', '-type', 'l', ')',
+                    '(', '-iname', '*cann*', '-o', '-iname', '*ascend*', '-o', '-iname', '*hcomm*',
+                    '-o', '-iname', '*hccl*', ')', '-print', '-prune', ')']
+        with (folder / ('directory-' + root.name + '.log')).open('wb') as log:
+            try:
+                p = subprocess.run(command, stdout=subprocess.PIPE, stderr=log, timeout=12)
+                raw, code, timed_out = p.stdout, p.returncode, False
+            except subprocess.TimeoutExpired as exc:
+                raw, code, timed_out = exc.stdout or b'', None, True
+            log.write(raw)
+        return dict(root=str(root), exit_code=code, timed_out=timed_out,
+                    paths=[line for line in raw.decode(errors='replace').splitlines() if line.startswith('/')])
+    with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
+        discovery = list(pool.map(discover, roots))
+    candidates = {Path(line).resolve() for row in discovery for line in row['paths'] if Path(line).is_dir()}
+    # 这些是已知安装根，仅对目录本身及其 SDK 子目录做限定检查。
+    for name in ('/usr/local/Ascend', '/home/Ascend', '/home/00949074/cann', '/opt/Ascend', '/root/Ascend'):
+        if Path(name).is_dir():
+            candidates.add(Path(name).resolve())
     # 已包含的子目录只查一次，避免对同一 CANN 树反复遍历。
     sdk_roots = []
     for path in sorted(candidates, key=lambda p: (len(p.parts), str(p))):
@@ -54,22 +63,26 @@ def main():
     libraries, headers, skipped = set(), set(), []
     deadline = time.monotonic() + 160
     count = 0
+    sdk_checks = []
     for root in sdk_roots:
-        for parent, dirs, files in os.walk(root, followlinks=False):
-            assert time.monotonic() < deadline, 'sdk_scan_deadline_reached'
-            relative = Path(parent).relative_to(root)
-            dirs[:] = [name for name in dirs if name not in pruned and len(relative.parts) < 11]
-            for name in files:
-                if name.startswith('libhcomm.so'):
-                    path = Path(parent) / name
+        assert time.monotonic() < deadline, 'sdk_scan_deadline_reached'
+        # 直接检查常见 SDK 布局，避免进入 opp 下大量算子文件。
+        layouts = [root]
+        for pattern in ('*cann*', '*toolkit*', 'latest', 'ascend-toolkit/*', 'cann/*'):
+            layouts.extend(path.resolve() for path in root.glob(pattern) if path.is_dir())
+        for sdk in sorted(set(layouts)):
+            for relative in ('lib64', 'lib', 'aarch64-linux/lib64', 'hcomm/lib64'):
+                for path in (sdk / relative).glob('libhcomm.so*'):
                     if path.is_file():
                         libraries.add(path.resolve())
-                elif name.endswith(('.h', '.hpp')) and ('hcomm' in name.lower() or Path(parent).name.lower() == 'hcomm'):
-                    path = Path(parent) / name
-                    if path.is_file():
-                        headers.add(path.resolve())
+            for relative in ('include/hcomm', 'aarch64-linux/include/hcomm', 'pkg_inc/hcomm', 'aarch64-linux/pkg_inc/hcomm'):
+                directory = sdk / relative
+                if directory.is_dir():
+                    for path in directory.glob('*.h'):
+                        if path.is_file():
+                            headers.add(path.resolve())
             count += 1
-            assert count <= 200000, 'sdk_directory_budget_reached'
+        sdk_checks.append(dict(root=str(root), layouts_checked=len(set(layouts))))
     for pattern in ('/usr/lib64/libhcomm.so*', '/usr/lib/aarch64-linux-gnu/libhcomm.so*',
                     '/home/*/envs/*/lib/libhcomm.so*', '/root/*conda*/envs/*/lib/libhcomm.so*'):
         libraries.update(Path(name).resolve() for name in glob.glob(pattern) if Path(name).is_file())
@@ -109,12 +122,14 @@ def main():
                                 if re.match(r'(?i)^(version|timestamp|package_version|commit|git_commit)\s*[:=]', line.strip()))
         results.append(dict(path=str(path), inferred_sdk_root=str(sdk), sha256=sha, versions=list(dict.fromkeys(versions))[:6],
             matching_headers=[row for row in declaration_headers if Path(row['path']).is_relative_to(sdk)], **symbol_cache[sha]))
-    complete = all(row['nm_exit_code'] == 0 for row in results)
+    complete = bool(results) and all(row['nm_exit_code'] == 0 for row in results)
     result = dict(status='passed' if complete else 'failed', inspection_complete=complete, read_only=True,
                   host='141.61.54.180', required_api=API, library_count=len(results), libraries=results,
                   headers_with_required_api=declaration_headers, headers_checked=len(headers),
-                  search_roots=list(map(str, sdk_roots)), directories_checked=count,
-                  search_depth_limit=6, sdk_depth_limit=11, full_filesystem_search=False,
+                  search_roots=list(map(str, sdk_roots)), sdk_layouts_checked=count, sdk_checks=sdk_checks,
+                  directory_discovery=[{k:v for k,v in row.items() if k!='paths'} for row in discovery],
+                  directory_discovery_complete=all(row['exit_code']==0 and not row['timed_out'] for row in discovery),
+                  search_depth_limit=3, search_scope='discovered_and_known_sdk_layouts', full_filesystem_search=False,
                   large_headers_skipped=skipped, npu_tests_run=False, environment_changed=False,
                   log_dir=str(folder))
     (folder / 'results.json').write_text(json.dumps(result, indent=2), encoding='utf-8')
