@@ -72,9 +72,9 @@ def main():
             if window and subject:
                 selected.extend(clean(row) for row in rows[max(0,index-1):index+2])
         if selected:
-            records.append(dict(path=str(path), truncated=cut, context=list(dict.fromkeys(selected))[:12]))
+            records.append(dict(path=str(path), truncated=cut, context=list(dict.fromkeys(selected))[:8]))
     result.update(device_log_inventory=inventory, device_files_scanned=len(files),
-        device_error_window='2026-12-04 22:44:50..59', device_log_matches=records[:10])
+        device_error_window='2026-12-04 22:44:50..59', device_log_matches=records[:4])
     (output / 'aicpu-inspection.json').write_text(json.dumps(result, indent=2))
     print(json.dumps(result))
     return 0
