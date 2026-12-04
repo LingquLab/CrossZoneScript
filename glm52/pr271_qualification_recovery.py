@@ -2,7 +2,8 @@
 import contextlib,hashlib,json,logging,runpy,tempfile,time,warnings
 from pathlib import Path
 state=Path(tempfile.gettempdir())/'tilexr-validation-f0e03742/benchmark-newhosts-768m7k-1'
-pointer=state/'pr271-qualification-2.json';assert pointer.is_file()
+iteration=int(globals().get('qualification_iteration',3));assert 1<=iteration<=10
+pointer=state/('pr271-qualification-'+str(iteration)+'.json');assert pointer.is_file()
 saved=json.loads(pointer.read_text())
 result={'read_only':True,'kernel_launch':False,'operation_repeated':False,'qualification':{k:saved.get(k) for k in ('status','phase','error_class','error_message','result_directory')},'installation':saved.get('install',[]),'jobs':[],'profiles':[],'hosts':[]}
 for row in saved.get('jobs',[]):
@@ -52,9 +53,9 @@ print(json.dumps(out))
 '''
 local=Path(saved['result_directory'])
 result['controller_diagnostics']=[]
-for path in sorted(local.glob('export-*.stderr')):
+for path in sorted(local.glob('export-*.stderr'))+sorted(local.glob('install-runtime-*.stderr')):
  result['controller_diagnostics'].append({'file':path.name,'tail':[line[:400] for line in path.read_text(errors='replace').splitlines()[-6:]]})
-with (state/'pr271-qualification-recovery-2-access.stderr').open('w',encoding='utf-8') as diagnostic,contextlib.redirect_stderr(diagnostic):
+with (state/('pr271-qualification-recovery-'+str(iteration)+'-access.stderr')).open('w',encoding='utf-8') as diagnostic,contextlib.redirect_stderr(diagnostic):
  warnings.filterwarnings('ignore',category=DeprecationWarning);logging.getLogger('paramiko').addHandler(logging.NullHandler());logging.getLogger('paramiko').propagate=False
  access=state/'benchmark_newhosts_access.py';assert hashlib.sha256(access.read_text().encode()).hexdigest()=='ed1dd10b684b00e79d7d8fbc63680bfa638305757a6c84d537cca6d9ae8c86bd';helpers=runpy.run_path(str(access))
  for host in helpers['TARGETS']:
@@ -66,5 +67,5 @@ with (state/'pr271-qualification-recovery-2-access.stderr').open('w',encoding='u
      time.sleep(10)
    result['hosts'].append(row)
   except Exception as error:result['hosts'].append({'host':host,'error_class':type(error).__name__})
-(state/'pr271-qualification-recovery-2.json').write_text(json.dumps(result,indent=2))
+(state/('pr271-qualification-recovery-'+str(iteration)+'.json')).write_text(json.dumps(result,indent=2))
 output=json.dumps(result);assert len(output.encode())<30000;print(output)
