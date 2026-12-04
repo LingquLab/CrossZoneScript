@@ -158,6 +158,8 @@ def main():
                        LD_LIBRARY_PATH=':'.join(libdirs), CPLUS_INCLUDE_PATH=str(TOOL / 'include'),
                        MAX_JOBS='1', PYTHONPATH=str(site))
             env.pop('PYTHONHOME', None)
+            if CXX17_HARNESS:
+                env['DG_JIT_CACHE_DIR'] = str(ROOT / '.exp-validation/jit-clock-pr1-cxx17')
             for variable, executable in [('CXX', 'aarch64-conda-linux-gnu-c++'), ('CC', 'aarch64-conda-linux-gnu-cc')]:
                 wrapper = base / (variable.lower() + '.sh')
                 wrapper.write_text('#!/bin/sh\nexec ' + shlex.join([str(TOOL / 'bin' / executable), *flags]) + ' "$@"\n')
