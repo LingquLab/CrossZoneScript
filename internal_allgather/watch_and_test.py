@@ -78,14 +78,15 @@ def call(node, host, action, identity):
         return dict(host=host, ok=False, error=type(error).__name__)
 
 
-def parallel(action, identity):
-    marker = STATE/(action+'.started.json')
+def parallel(action, identity, stage=None):
+    stage = stage or action
+    marker = STATE/(stage+'.started.json')
     assert not marker.exists(), 'Prior action exists; inspect saved results without replay'
     save(marker.name, dict(action=action, **identity))
     with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
         rows = list(pool.map(lambda item:call(item[0],item[1],action,identity), enumerate(HOSTS)))
     result = dict(action=action, all_ok=all(r.get('ok') for r in rows), results=rows, **identity)
-    save(action+'.json', result)
+    save(stage+'.json', result)
     return result
 
 
@@ -132,11 +133,12 @@ def collect(identity):
 def main(options):
     STATE.mkdir(parents=True, exist_ok=True)
     if options['action'] == 'diagnose':
-        identity = dict(run_id=json.loads((STATE/'identity.json').read_text())['run_id'])
+        identity_path = STATE/('isolated-identity.json' if (STATE/'isolated-identity.json').exists() else 'identity.json')
+        identity = dict(run_id=json.loads(identity_path.read_text())['run_id'])
         with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
             rows = list(pool.map(lambda item:call(item[0],item[1],'diagnose',identity), enumerate(HOSTS)))
         phases = {}
-        for phase in ('deploy','audit','preflight','run'):
+        for phase in ('deploy','audit','preflight','preflight_isolated','run'):
             path = STATE/(phase+'.json')
             if path.exists():
                 phases[phase] = json.loads(path.read_text())
@@ -145,7 +147,7 @@ def main(options):
         save('diagnostics.json',result)
         return result
     if options['action'] == 'status':
-        names = ('identity.json','latest-occupancy.json','deploy.json','audit.json','preflight.json','run.json','summary.json')
+        names = ('identity.json','isolated-identity.json','latest-occupancy.json','deploy.json','audit.json','preflight.json','preflight_isolated.json','run.json','summary.json')
         result = {}
         for name in names:
             path = STATE/name
@@ -155,6 +157,31 @@ def main(options):
                     value['results'] = [{k:v for k,v in row.items() if k != 'ranks'} for row in value['results']]
                 result[name] = value
         return result
+    if options['action'] == 'retry_isolated_preflight':
+        assert json.loads((STATE/'deploy.json').read_text())['all_ok']
+        assert json.loads((STATE/'audit.json').read_text())['all_ok']
+        assert not json.loads((STATE/'preflight.json').read_text())['all_ok']
+        path = STATE/'isolated-identity.json'
+        if path.exists():
+            identity = json.loads(path.read_text())
+        else:
+            assert not (STATE/'run.started.json').exists(), 'Inspect prior benchmark effects before recovery'
+            original = json.loads((STATE/'identity.json').read_text())['run_id']
+            identity = dict(run_id=original+'-isolated')
+            save(path.name, identity)
+        deadline = time.monotonic()+options.get('watch_seconds',3600)
+        for action, stage in (('preflight','preflight_isolated'),('run','run')):
+            existing = STATE/(stage+'.json')
+            if existing.exists():
+                assert json.loads(existing.read_text())['all_ok'], 'Diagnose failed recovery without replay'
+                continue
+            assert not (STATE/(stage+'.started.json')).exists(), 'Inspect incomplete prior recovery effects'
+            if not wait_idle(deadline,'waiting_before_'+stage):
+                return dict(**identity,status='WAITING_FOR_IDLE',next_phase=stage,interval_seconds=60,
+                            health_warnings_ignored=True)
+            result = parallel(action,identity,stage=stage)
+            assert result['all_ok'], 'Read saved '+stage+' results without replay'
+        return collect(identity)
     assert options['action'] in ('watch_and_test', 'resume_watch')
     if options['action'] == 'watch_and_test':
         assert not (STATE/'identity.json').exists(), 'Inspect an existing watch instead of duplicating it'

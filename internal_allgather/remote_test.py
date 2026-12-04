@@ -65,7 +65,7 @@ def preflight(options):
         'export LD_LIBRARY_PATH=/usr/local/python3.12.13/lib/python3.12/site-packages/torch/lib:/usr/local/python3.12.13/lib/python3.12/site-packages/torch_npu/lib:${LD_LIBRARY_PATH:-}',
         f'export MASTER_ADDR=141.61.54.180 MASTER_PORT=30122 WORLD_SIZE=8 RANK={node}',
         'export HCCL_SOCKET_IFNAME="=enp35s0f2" GLOO_SOCKET_IFNAME=enp35s0f2 ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7',
-        f'exec timeout --signal=TERM --kill-after=15s 180 {python} -u {source}/hccl_probe.py'])
+        f'exec timeout --signal=TERM --kill-after=15s 180 {python} -I -u {source}/hccl_probe.py'])
     with log.open('w') as stream:
         p = subprocess.run(['bash','-lc',shell],stdout=stream,stderr=subprocess.STDOUT,timeout=210)
     return dict(ok=p.returncode==0 and 'EP64_HCCL_MIN_OK' in log.read_text(errors='replace'),exit_code=p.returncode,log=str(log))
