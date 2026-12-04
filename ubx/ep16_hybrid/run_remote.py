@@ -212,13 +212,13 @@ for event in events:
         continue
     if event['ph'] == 'i':
         marker = event['args']['event']
-        if marker in (60, 61, 12, 13, 1548, 1549, 1550, 1551):
+        if marker in (60, 61, 12, 13, 1542, 1543, 1548, 1549, 1550, 1551):
             sender_events[key].setdefault(marker, event['ts'])
     elif event['ph'] == 'X' and event['name'] in ('wqe_encode', 'submit_window', 'doorbell',
-            'source_plan_compute', 'relay_plan_compute', 'relay_route_wait'):
+            'source_plan_compute', 'relay_plan_compute', 'relay_route_wait', 'send_address_table_wait'):
         intervals[event['name']].append(event['dur'])
 for name, first, last in (('source_plan', 60, 61), ('relay_plan', 12, 13),
-                          ('candidate_prefix_sync', 1548, 1549), ('qp_task_collect', 1550, 1551)):
+                          ('relay_route_read', 1542, 1543), ('candidate_prefix_sync', 1548, 1549), ('qp_task_collect', 1550, 1551)):
     values = [row[last]-row[first] for row in sender_events.values() if first in row and last in row]
     if values:
         intervals[name] = values

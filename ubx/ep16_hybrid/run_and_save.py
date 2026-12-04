@@ -50,7 +50,7 @@ def main():
         request = Path(temporary) / 'case.json'
         for size in sizes:
             request.write_text(json.dumps(dict(revision=revision, bs=size, attempt=attempt,
-                percent=percent, settle_seconds=2)), encoding='utf-8')
+                percent=percent, settle_seconds=args.get('settle_seconds', 2))), encoding='utf-8')
             proc = subprocess.run([sys.executable, str(HERE / 'run.py'), '--args-file', str(request)],
                 capture_output=True, timeout=1850)
             log = Path.cwd() / f'ep16-rdma{percent}-bs{size}-{attempt}-suite.log'
@@ -66,7 +66,7 @@ def main():
                 assert row.pop('revision') == revision and row['percent'] == percent
                 if percent == 0:
                     assert row['rdma_aivs'] == 0 and row['mem_send_us']['aivs'] == 384
-                    assert {'source_plan_compute','relay_plan_compute','relay_route_wait'} <= row['timing_mean_max_us'].keys()
+                    assert {'source_plan_compute','relay_plan_compute','relay_route_read'} <= row['timing_mean_max_us'].keys()
                 save_trace(row, destination, log)
                 row['passed'] = True
             report['results'].append(row)
