@@ -12,22 +12,27 @@ from pathlib import Path
 import json,re,subprocess,os
 root=Path('/usr/local/Ascend/cann-9.2.0/tools/hccl_test')
 snippets=[]
-patterns=[r'check_result:',r'MPI_(?:Allreduce|Reduce|Gather|Allgather)',r'checkResult|checkRet']
+source_files=[]
+patterns=[r'"success"',r'verification_result',r'checkResult|checkRet',r'MPI|Allreduce|AllReduce|all_reduce|allgather']
 for base in [root/'common',root/'opbase_test']:
     for p in sorted(base.rglob('*')):
-        if p.name == 'hccl_check_buf_init.cc':
+        if p.name in {'hccl_check_buf_init.cc', 'hccl_check_buf_init.h'}:
             continue
-        if not p.is_file() or p.suffix not in {'.cpp','.cc','.c','.h','.hpp'} or p.stat().st_size>262144:
+        if not p.is_file() or p.suffix not in {'.cpp','.cc','.c','.h','.hpp','.cxx'} or p.stat().st_size>262144:
             continue
+        source_files.append(str(p))
         lines=p.read_text(errors='replace').splitlines()
-        for i,line in enumerate(lines):
+        hits=[i for i,line in enumerate(lines) if any(re.search(pattern,line) for pattern in patterns)]
+        hits.sort(key=lambda i: 0 if '"success"' in lines[i] or 'verification_result' in lines[i] else 1)
+        for i in hits[:3]:
+            line=lines[i]
             if any(re.search(pattern,line) for pattern in patterns):
                 start=max(0,i-3)
                 snippets.append({'file':str(p),'line':start+1,'excerpt':lines[start:start+8]})
-                if len(snippets)>=12:break
-        if len(snippets)>=12:break
-    if len(snippets)>=12:break
-print(json.dumps({'correctness_source_snippets':snippets},ensure_ascii=False))
+                if len(snippets)>=16:break
+        if len(snippets)>=16:break
+    if len(snippets)>=16:break
+print(json.dumps({'source_files_inspected':source_files[:60],'correctness_source_snippets':snippets},ensure_ascii=False))
 # 只返回与当前 SSH 来源相关的 root 认证事件计数，不返回原始日志或凭据。
 client_ip=os.environ.get('SSH_CONNECTION','').split(' ')[0]
 try:
