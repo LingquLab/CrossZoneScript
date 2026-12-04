@@ -1,0 +1,50 @@
+"""运行明确选择的 exp 绿区阶段，认证信息只在绿区使用。"""
+import argparse
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+ACTIONS = {'focused-build': ('focused_build_remote.py', 1100)}
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--args-file', type=Path, help='Bridge 参数 JSON；必须显式指定 action，无默认动作')
+    parser.add_argument('--action', choices=sorted(ACTIONS), help='执行阶段，无默认动作')
+    args = parser.parse_args()
+    options = json.loads(args.args_file.read_text(encoding='utf-8')) if args.args_file else {}
+    assert set(options) <= {'action'}
+    action = options.get('action', args.action)
+    assert action in ACTIONS, 'explicit_action_required'
+    filename, timeout = ACTIONS[action]
+    base = Path.cwd()
+    context = json.loads((base / 'arcvexa-green-deploy-context.json').read_text(encoding='utf-8'))
+    key = next((p for p in (Path(context['private_key_path']).parent / 'npass_id_rsa', base / 'npass_id_rsa',
+                           Path.home() / '.ssh/npass_id_rsa', Path.home() / 'npass_id_rsa') if p.is_file()), None)
+    assert key is not None
+    env = dict(os.environ)
+    env['PATH'] = str(Path(context['ssh']).parent) + os.pathsep + env.get('PATH', '')
+    with (base / ('exp-pr1-' + action + '-180.log')).open('wb') as log:
+        try:
+            p = subprocess.run([context['ssh'], '-i', str(key), '-o', 'IdentitiesOnly=yes', '-o', 'BatchMode=yes',
+                                '-o', 'ConnectTimeout=12', '-o', 'StrictHostKeyChecking=accept-new',
+                                'root@141.61.54.180', 'python3 -B -'],
+                               input=Path(__file__).with_name(filename).read_bytes(), env=env,
+                               stdout=subprocess.PIPE, stderr=log, timeout=timeout)
+            log.write(p.stdout)
+            report = json.loads(p.stdout)
+            report.update(host='141.61.54.180', ssh_exit_code=p.returncode)
+        except Exception as exc:
+            report = dict(status='failed', error_type=type(exc).__name__, reason='read_saved_' + action + '_log')
+    (base / ('exp-pr1-' + action + '-result.json')).write_text(json.dumps(report, indent=2), encoding='utf-8')
+    if report.get('status') == 'passed' and report.get('ssh_exit_code') == 0:
+        print(json.dumps(report))
+    else:
+        print(json.dumps(report), file=sys.stderr)
+        raise SystemExit(1)
+
+
+if __name__ == '__main__':
+    main()
