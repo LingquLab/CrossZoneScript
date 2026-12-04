@@ -3,6 +3,7 @@ import argparse
 from contextlib import nullcontext
 import datetime
 import gc
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -10,6 +11,17 @@ import signal
 import time
 import traceback
 from dispatch_profile import read_kernel_samples
+
+
+def loaded_runtime_libraries(expected_root):
+    runtime_root = expected_root.resolve()
+    libraries = {line.split()[-1] for line in Path('/proc/self/maps').read_text().splitlines()
+        if line.split()[-1].startswith('/') and any(name in line.split()[-1]
+            for name in ('libhcomm.so', 'libhccl.so', 'libhccl_fwk.so', 'libascendcl.so', 'libruntime.so', 'libopapi.so'))}
+    assert libraries and all(Path(name).resolve().is_relative_to(runtime_root) for name in libraries), 'unexpected_runtime_library_path'
+    assert all(any(Path(name).name == required for name in libraries)
+               for required in ('libhcomm.so', 'libhccl.so', 'libruntime.so')), 'required_runtime_library_not_loaded'
+    return [dict(path=name, sha256=hashlib.sha256(Path(name).read_bytes()).hexdigest()) for name in sorted(libraries)]
 
 
 def main():
@@ -24,6 +36,8 @@ def main():
     parser.add_argument('--backend-site', type=Path,
                         default=Path('/home/c00996840/ai/exp/.exp-validation/dispatch-backend/site'),
                         help='预期的后端安装目录，默认原 CANN 9.2 隔离安装')
+    parser.add_argument('--expected-runtime-root', type=Path,
+                        help='显式校验实际加载的 CANN 运行库目录，默认不做额外路径约束')
     args = parser.parse_args()
     assert args.iterations > 0 and args.warmup >= 0 and args.expert_alignment > 0
     rank, local, world = (int(os.environ[name]) for name in ('RANK', 'LOCAL_RANK', 'WORLD_SIZE'))
@@ -59,6 +73,10 @@ def main():
         from exp_clock_pr1 import _C
         from exp_clock_pr1.mega.clock_align import ClockAlign
         assert Path(deep_ep.__file__).resolve().parent.parent == args.backend_site.resolve(), 'unexpected_deepep_install'
+        if args.expected_runtime_root is not None:
+            result['loaded_runtime_libraries'] = loaded_runtime_libraries(args.expected_runtime_root)
+            result['context']['expected_runtime_root'] = str(args.expected_runtime_root.resolve())
+            checkpoint()
         torch.npu.set_device(local)
         selected = True
         result['stage'] = 'init_communication_groups'
@@ -85,6 +103,8 @@ def main():
         topk = torch.tensor(routes, dtype=torch.int64, device=device)
         result.update(num_ai_cores=ep.get_theoretical_num_sms(world * 6, 6), input_bytes=x.numel() * x.element_size(),
                       backend_module=deep_ep.__file__, physical_domain=list(ep.get_physical_domain_size()))
+        if args.expected_runtime_root is not None:
+            result['loaded_runtime_libraries_after_init'] = loaded_runtime_libraries(args.expected_runtime_root)
 
         def invoke(operation, enabled, fn):
             started = time.perf_counter_ns()
@@ -178,6 +198,8 @@ def main():
                     iteration(enabled, 'measured', index)
             checkpoint()
         assert ep.get_error_status() is None, 'backend_device_error_status_present'
+        if args.expected_runtime_root is not None:
+            result['loaded_runtime_libraries_after_test'] = loaded_runtime_libraries(args.expected_runtime_root)
         result.update(status='passed', stage='completed', correctness_passed=True, backend_error_status_clear=True)
     except BaseException as exc:
         result.update(status='failed', error_type=type(exc).__name__, error=str(exc)[:600])

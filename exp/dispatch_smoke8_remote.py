@@ -11,8 +11,12 @@ import subprocess
 
 ROOT = Path('/home/c00996840/ai/exp')
 CANN93_MODE = globals().get('CANN93_MODE', False)
-BASE = ROOT / ('.exp-validation/dispatch-ab-cann93' if CANN93_MODE else '.exp-validation/dispatch-ab')
+MIXED_RUNTIME = globals().get('CANN93_BUILD_CANN92_RUNTIME', False)
+assert not MIXED_RUNTIME or CANN93_MODE
+BASE_NAME = 'dispatch-ab-cann93-cann92-runtime' if MIXED_RUNTIME else ('dispatch-ab-cann93' if CANN93_MODE else 'dispatch-ab')
+BASE = ROOT / '.exp-validation' / BASE_NAME
 CANN = '/mnt/share/chenxu/cann-9.3.0' if CANN93_MODE else '/home/Ascend/cann-9.2.0'
+RUNTIME = '/home/Ascend/cann-9.2.0' if MIXED_RUNTIME else CANN
 BACKEND = ROOT / ('.exp-validation/dispatch-backend-cann93' if CANN93_MODE else '.exp-validation/dispatch-backend')
 CLOCK = ROOT / ('.exp-validation/clock-focused-cann93-cxx17' if CANN93_MODE else '.exp-validation/clock-focused-cxx17')
 TOOL = '/home/c00996840/ai/ArcVexa/.arcvexa/toolchains/gcc13'
@@ -20,7 +24,8 @@ PYTHON = '/home/anaconda3/envs/arc-vexa/bin/python'
 
 
 def main():
-    receipt = ROOT / ('run/scripts/dispatch-ab-smoke8-cann93-result.json' if CANN93_MODE else 'run/scripts/dispatch-ab-smoke8-result.json')
+    receipt_name = 'dispatch-ab-smoke8-cann93-cann92-runtime-result.json' if MIXED_RUNTIME else ('dispatch-ab-smoke8-cann93-result.json' if CANN93_MODE else 'dispatch-ab-smoke8-result.json')
+    receipt = ROOT / 'run/scripts' / receipt_name
     assert not receipt.exists() and not BASE.exists(), 'prior_smoke_requires_inspection'
     backend = json.loads((BACKEND / 'manifest.json').read_text())
     assert backend['status'] == 'passed' and backend['device_sources_unchanged']
@@ -34,11 +39,17 @@ def main():
         assert hashlib.sha256((Path(CANN) / 'lib64/libhcomm.so').read_bytes()).hexdigest() == 'fcbf0e8e60d60e11fc458a26c21568583ad2730f4cf8b706079afbde590a379a'
     else:
         assert clock['single_device_jit_compile_load_passed']
+    if MIXED_RUNTIME:
+        previous = json.loads((ROOT / 'run/scripts/cann93-collective-probe-result.json').read_text())
+        assert previous['inspection_complete'] and previous['all_two_devices_idle_after']
+        assert [row['collective_passed'] for row in previous['probe_results']] == [False, True]
+        assert hashlib.sha256((Path(RUNTIME) / 'lib64/libhcomm.so').read_bytes()).hexdigest() == 'a84d76e3d408cfcdbff2662823cd3b049b7ea638eb8ed421f22f052efb46d6c8'
     BASE.mkdir()
     for name, source in [('dispatch_ab_bench.py', WORKER_SOURCE), ('dispatch_profile.py', PROFILE_SOURCE),
                          ('check_npu_status.py', STATUS_SOURCE)]:
         (BASE / name).write_text(source, encoding='utf-8')
-    run_id = ('dispatch-ab-smoke8-cann93-' if CANN93_MODE else 'dispatch-ab-smoke8-') + datetime.datetime.now().strftime('%Y%m%d_%H%M%S')
+    run_prefix = 'dispatch-ab-smoke8-cann93-cann92rt-' if MIXED_RUNTIME else ('dispatch-ab-smoke8-cann93-' if CANN93_MODE else 'dispatch-ab-smoke8-')
+    run_id = run_prefix + datetime.datetime.now().strftime('%Y%m%d_%H%M%S')
     output = ROOT / 'run' / run_id
     output.mkdir()
     report = dict(status='failed', phase='dispatch_ab_smoke8', run_id=run_id, output=str(output),
@@ -47,7 +58,8 @@ def main():
                                hidden=5120, topk=6, dtype='bfloat16', warmup=1, iterations=2,
                                expert_alignment=256, lead_us=200000),
                   backend_binary_sha256=backend['binary_sha256'], backend_patch_sha256=backend['patch_sha256'],
-                  clock_binary_sha256=clock['binary_sha256'], cann_root=CANN)
+                  clock_binary_sha256=clock['binary_sha256'], cann_root=CANN, runtime_cann_root=RUNTIME,
+                  mixed_build_runtime=MIXED_RUNTIME)
     stage = 'preflight_occupancy'
     def checkpoint():
         receipt.write_text(json.dumps(report, indent=2), encoding='utf-8')
@@ -63,22 +75,27 @@ def main():
         report['preflight'] = occupancy(120)
         checkpoint()
         assert report['preflight']['safe_to_use'], 'devices_busy_or_unknown_no_test_started'
-        port = 29783 if CANN93_MODE else 29781
+        port = 29787 if MIXED_RUNTIME else (29783 if CANN93_MODE else 29781)
         with socket.socket() as sock:
             sock.bind(('127.0.0.1', port))
-        libs = TOOL + '/lib:/home/anaconda3/envs/arc-vexa/lib:' + CANN + '/lib64:/usr/lib64:/usr/local/Ascend/driver/lib64/driver:/usr/local/Ascend/driver/lib64/common'
+        libs = TOOL + '/lib:/home/anaconda3/envs/arc-vexa/lib:' + RUNTIME + '/lib64:/usr/lib64:/usr/local/Ascend/driver/lib64/driver:/usr/local/Ascend/driver/lib64/common'
         site = str(BACKEND / 'site') + ':' + str(CLOCK / 'site')
         clock_cache = ROOT / ('.exp-validation/jit-clock-pr1-cann93-cxx17' if CANN93_MODE else '.exp-validation/jit-clock-pr1-cxx17')
         backend_cache = ROOT / ('.exp-validation/jit-dispatch-ab-cann93' if CANN93_MODE else '.exp-validation/jit-dispatch-ab')
-        command = ['bash', '-c', 'source "$1" >/dev/null || exit $?; shift; exec "$@"', 'dispatch-smoke', CANN + '/set_env.sh',
-            'env', 'ASCEND_HOME_PATH=' + CANN, 'ASCEND_TOOLKIT_HOME=' + CANN, 'LD_LIBRARY_PATH=' + libs,
-            'ASCEND_OPP_PATH=' + CANN + '/opp', 'ASCEND_AICPU_PATH=' + CANN,
+        if MIXED_RUNTIME:
+            clock_cache = ROOT / '.exp-validation/jit-clock-pr1-cann93-cann92rt'
+            backend_cache = ROOT / '.exp-validation/jit-dispatch-ab-cann93-cann92rt'
+        command = ['bash', '-c', 'source "$1" >/dev/null || exit $?; shift; exec "$@"', 'dispatch-smoke', RUNTIME + '/set_env.sh',
+            'env', 'ASCEND_HOME_PATH=' + CANN, 'ASCEND_TOOLKIT_HOME=' + RUNTIME, 'LD_LIBRARY_PATH=' + libs,
+            'ASCEND_OPP_PATH=' + RUNTIME + '/opp', 'ASCEND_AICPU_PATH=' + RUNTIME,
             'PYTHONPATH=' + site, 'CPLUS_INCLUDE_PATH=' + TOOL + '/include',
             'EP_JIT_CACHE_DIR=' + str(backend_cache), 'DG_JIT_CACHE_DIR=' + str(clock_cache),
             PYTHON, '-B', '-m', 'torch.distributed.run', '--nnodes=1', '--nproc-per-node=8',
             '--node-rank=0', '--master-addr=127.0.0.1', '--master-port=' + str(port), '--max-restarts=0',
             str(BASE / 'dispatch_ab_bench.py'), '--run-id', run_id, '--output', str(output),
             '--warmup', '1', '--iterations', '2', '--profile-kernels', '--backend-site', str(BACKEND / 'site')]
+        if MIXED_RUNTIME:
+            command += ['--expected-runtime-root', RUNTIME]
         if CANN93_MODE:
             stage = 'single_device_jit_compile_load'
             # 复用同一套命令内环境；只进行编译加载，不启动时钟设备 kernel。
@@ -134,6 +151,10 @@ def main():
         assert code == 0 and not report.get('timed_out'), 'smoke_torchrun_failed'
         assert len(ranks) == 8 and {r['rank'] for r in ranks} == set(range(8)), 'incomplete_smoke_ranks'
         assert report['ranks_passed'] == report['correctness_passed'] == report['cleanup_completed'] == 8
+        if MIXED_RUNTIME:
+            maps = [r['loaded_runtime_libraries_after_test'] for r in sorted(ranks, key=lambda r:r['rank'])]
+            assert all(row == maps[0] for row in maps), 'rank_runtime_library_mismatch'
+            report['loaded_runtime_libraries'] = maps[0]
         assert all(sum(s['phase'] == 'measured' and 'kernel_profile' in s for s in r['samples']) == 4 for r in ranks), 'kernel_samples_incomplete'
         report.update(status='passed', profiled_pair_samples=32)
     except Exception as exc:
