@@ -93,14 +93,20 @@ def main():
     old = Path.cwd().parent / "9892bfb4-9139-485f-b1c8-82657febd9e8"
     sys.path.insert(0, str(old / "urma-bench" / "ssh-deps"))
     clients = []
-    stage, label = "connect", ""
+    stage, label = "connect_host3", ""
     try:
         hosts = [credentials()[0][i] for i in INDICES]
-        for index in INDICES:
-            clients.append(connect(index))
+        clients.append(connect(INDICES[0]))
         stage = "build"
-        if build(clients[0]):
+        receipt = ROOT / "host0-build.stdout.json"
+        if receipt.is_file():
+            previous = json.loads(receipt.read_text(encoding="utf-8"))
+            if previous.get("status") != "PASS" or previous.get("revision") != REVISION:
+                raise RuntimeError("PREVIOUS_BUILD_REQUIRES_DIAGNOSIS")
+        elif build(clients[0]):
             raise RuntimeError("CANDIDATE_BUILD_FAILED")
+        stage = "connect_host6"
+        clients.append(connect(INDICES[1]))
         stage = "deploy"
         if deploy(clients):
             raise RuntimeError("CANDIDATE_DEPLOY_FAILED")
