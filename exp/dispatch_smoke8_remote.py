@@ -12,6 +12,7 @@ import subprocess
 
 ROOT = Path('/home/c00996840/ai/exp')
 WEEKLY93_MODE = globals().get('WEEKLY93_MODE', False)
+RESUME_WEEKLY = globals().get('RESUME_WEEKLY93_SMOKE', False)
 CANN93_MODE = globals().get('CANN93_MODE', False)
 MIXED_RUNTIME = globals().get('CANN93_BUILD_CANN92_RUNTIME', False)
 PRELOAD_OPAPI = globals().get('HYBRID_PRELOAD_OPAPI', False)
@@ -22,6 +23,7 @@ assert not PRELOAD_OPAPI or MIXED_RUNTIME
 assert not RESUME_PRELOAD or PRELOAD_OPAPI
 assert not HYBRID_TOOLKIT or (PRELOAD_OPAPI and not RESUME_PRELOAD)
 assert not WEEKLY93_MODE or not (CANN93_MODE or MIXED_RUNTIME or PRELOAD_OPAPI or RESUME_PRELOAD or HYBRID_TOOLKIT)
+assert not RESUME_WEEKLY or WEEKLY93_MODE
 BASE_NAME = 'dispatch-ab-cann93-cann92-runtime' if MIXED_RUNTIME else ('dispatch-ab-cann93' if CANN93_MODE else 'dispatch-ab')
 if PRELOAD_OPAPI:
     BASE_NAME += '-preload'
@@ -51,7 +53,14 @@ def main():
         receipt_name = 'dispatch-ab-smoke8-weekly93-result.json'
     receipt = ROOT / 'run/scripts' / receipt_name
     prior = None
-    if RESUME_PRELOAD:
+    if RESUME_WEEKLY:
+        prior = json.loads(receipt.read_text())
+        assert prior['status'] == 'failed' and prior['failed_stage'] == 'final_launch_occupancy'
+        assert prior['reason'] == 'devices_not_idle_at_smoke_launch'
+        assert prior['tests_started'] is False and prior['npu_tests_run'] is False and 'torchrun_pid' not in prior
+        assert prior['single_device_jit_compile_load_passed'] is True
+        assert prior['runtime_cann_root'] == prior['cann_root'] == CANN and not prior['mixed_build_runtime']
+    elif RESUME_PRELOAD:
         prior = json.loads(receipt.read_text())
         assert prior['status'] == 'failed'
         assert (prior['failed_stage'], prior['reason']) in (
@@ -96,11 +105,11 @@ def main():
         previous = json.loads((ROOT / 'run/scripts/dispatch-ab-smoke8-cann93-cann92-runtime-preload-result.json').read_text())
         assert previous['status'] == 'failed' and previous['failed_stage'] == 'collect_smoke'
         assert previous['all_8_devices_idle_after'] and previous['npu_tests_run'] is False
-    if not RESUME_PRELOAD:
+    if not (RESUME_PRELOAD or RESUME_WEEKLY):
         BASE.mkdir()
     for name, source in [('dispatch_ab_bench.py', WORKER_SOURCE), ('dispatch_profile.py', PROFILE_SOURCE),
                          ('check_npu_status.py', STATUS_SOURCE)]:
-        if RESUME_PRELOAD:
+        if RESUME_PRELOAD or RESUME_WEEKLY:
             assert (BASE / name).read_text(encoding='utf-8') == source, 'deployed_source_changed_before_resume'
         else:
             (BASE / name).write_text(source, encoding='utf-8')
@@ -122,7 +131,7 @@ def main():
                   backend_binary_sha256=backend['binary_sha256'], backend_patch_sha256=backend['patch_sha256'],
                   clock_binary_sha256=clock['binary_sha256'], cann_root=CANN, runtime_cann_root=RUNTIME,
                   mixed_build_runtime=MIXED_RUNTIME, preload_opapi=PRELOAD_OPAPI)
-    if RESUME_PRELOAD:
+    if RESUME_PRELOAD or RESUME_WEEKLY:
         assert prior['context'] == report['context']
         assert prior['backend_binary_sha256'] == report['backend_binary_sha256']
         assert prior['clock_binary_sha256'] == report['clock_binary_sha256']
@@ -170,16 +179,16 @@ def main():
             jit_home = report['hybrid_toolkit']['toolkit_home']
             assert report['hybrid_toolkit']['compiler_sha256'] == 'd18a84e77e4d6c2c64d4fe4a5efdd58a3239b9a05c6e30aef086ee3b20fb7cb0'
             assert report['hybrid_toolkit']['hcomm_sha256'] == 'a84d76e3d408cfcdbff2662823cd3b049b7ea638eb8ed421f22f052efb46d6c8'
-        if RESUME_PRELOAD or HYBRID_TOOLKIT:
+        if RESUME_PRELOAD or RESUME_WEEKLY or HYBRID_TOOLKIT:
             stage = 'inspect_device_occupants_before_wait'
             with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
                 report['occupants_before_wait'] = list(pool.map(occupant, range(8)))
             checkpoint()
             assert not any(p.get('belongs_to_this_test') is True for d in report['occupants_before_wait'] for p in d['processes']), 'unexpected_prior_owned_process_requires_inspection'
         stage = 'preflight_occupancy'
-        report['preflight'] = occupancy(0 if RESUME_PRELOAD or HYBRID_TOOLKIT else 120)
+        report['preflight'] = occupancy(0 if RESUME_PRELOAD or RESUME_WEEKLY or HYBRID_TOOLKIT else 120)
         checkpoint()
-        if not RESUME_PRELOAD and not HYBRID_TOOLKIT:
+        if not (RESUME_PRELOAD or RESUME_WEEKLY or HYBRID_TOOLKIT):
             assert report['preflight']['safe_to_use'], 'devices_busy_or_unknown_no_test_started'
         port = 29792 if WEEKLY93_MODE else (29789 if HYBRID_TOOLKIT else (29788 if PRELOAD_OPAPI else (29787 if MIXED_RUNTIME else (29783 if CANN93_MODE else 29781))))
         with socket.socket() as sock:
@@ -222,7 +231,7 @@ def main():
                 log.write(probe.stdout)
             assert probe.returncode == 0, 'runtime_import_preflight_failed'
             report['loaded_runtime_libraries_before_jit'] = json.loads(probe.stdout)
-        if (CANN93_MODE or WEEKLY93_MODE) and not RESUME_PRELOAD and not HYBRID_TOOLKIT:
+        if (CANN93_MODE or WEEKLY93_MODE) and not (RESUME_PRELOAD or RESUME_WEEKLY or HYBRID_TOOLKIT):
             stage = 'single_device_jit_compile_load'
             # 复用同一套命令内环境；只进行编译加载，不启动时钟设备 kernel。
             index = command.index(PYTHON)
@@ -252,7 +261,7 @@ def main():
             report['after_jit_occupancy'] = occupancy(0)
             assert report['after_jit_occupancy']['safe_to_use'], 'devices_not_idle_after_jit'
         stage = 'final_launch_occupancy'
-        report['launch_occupancy'] = occupancy(120 if RESUME_PRELOAD or HYBRID_TOOLKIT else 0)
+        report['launch_occupancy'] = occupancy(120 if RESUME_PRELOAD or RESUME_WEEKLY or HYBRID_TOOLKIT else 0)
         assert report['launch_occupancy']['safe_to_use'], 'devices_not_idle_at_smoke_launch'
         stage = 'run_smoke'
         with (output / 'torchrun.log').open('xb') as log:

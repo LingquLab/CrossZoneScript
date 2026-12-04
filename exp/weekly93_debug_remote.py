@@ -22,7 +22,16 @@ def main():
         log_dir=str(folder), cann_root=str(CANN), blue_hosts_used=False, ep64_started=False,
         arcvexa_tests_restarted=False)
     receipt = ROOT / 'run/scripts/weekly93-debug-result.json'
-    assert not receipt.exists(), 'prior_debug_requires_inspection'
+    resume = globals().get('RESUME_WEEKLY93_DEBUG', False)
+    if resume:
+        prior = json.loads(receipt.read_text())
+        assert prior['status'] == 'failed' and prior['reason'] == '220_collective_not_validated'
+        assert prior['collective_220']['status'] == 'not_run'
+        assert prior['smoke8']['failed_stage'] == 'final_launch_occupancy' and prior['smoke8']['tests_started'] is False
+        (folder / 'previous-attempt.json').write_bytes(receipt.read_bytes())
+        report['resumed_from'] = prior['run_id']
+    else:
+        assert not receipt.exists(), 'prior_debug_requires_inspection'
 
     def execute(host, source, label, timeout):
         argv = ['python3', '-B', '-']
@@ -97,7 +106,7 @@ except Exception as exc:
             report['collective_220'] = dict(status='not_run', reason='devices_0_1_busy_or_unknown', npu_tests_run=False)
         stage = 'weekly93_smoke8'
         # 180 的 smoke 不依赖其他节点占用；220 未就绪时仍可诊断单机数据路径。
-        report['smoke8'] = execute(HOSTS[0], 'WEEKLY93_MODE=True\nWORKER_SOURCE=' + repr(WORKER_SOURCE)
+        report['smoke8'] = execute(HOSTS[0], 'WEEKLY93_MODE=True\nRESUME_WEEKLY93_SMOKE=' + repr(resume) + '\nWORKER_SOURCE=' + repr(WORKER_SOURCE)
             + '\nPROFILE_SOURCE=' + repr(PROFILE_SOURCE) + '\nSTATUS_SOURCE=' + repr(STATUS_SOURCE)
             + '\n' + SMOKE_SOURCE, 'smoke8', 1320)
         smoke = report['smoke8']

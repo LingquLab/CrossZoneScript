@@ -40,6 +40,7 @@ ACTIONS = {'focused-build': ('focused_build_remote.py', 1100),
            'install-weekly93-180': ('weekly93_install_remote.py', 3300),
            'rollout-weekly93': ('weekly93_rollout_remote.py', 9000),
            'debug-weekly93': ('weekly93_debug_remote.py', 2700),
+           'resume-debug-weekly93': ('weekly93_debug_remote.py', 2700),
            'inspect-aicpu-cann93': ('inspect_cann93_aicpu_remote.py', 180),
            'probe-collective-cann93': ('probe_cann93_collective_remote.py', 900),
            'probe-collective-weekly93': ('probe_cann93_collective_remote.py', 900),
@@ -70,7 +71,7 @@ def main():
     env = dict(os.environ)
     env['PATH'] = str(Path(context['ssh']).parent) + os.pathsep + env.get('PATH', '')
     source = Path(__file__).with_name(filename).read_bytes()
-    if action == 'debug-weekly93':
+    if action in ('debug-weekly93', 'resume-debug-weekly93'):
         scripts = Path(__file__).resolve().parent
         prefix = ''
         for variable, name in [('COLLECTIVE_SOURCE', 'probe_cann93_collective_remote.py'),
@@ -79,6 +80,8 @@ def main():
                                ('WORKER_SOURCE', 'dispatch_ab_bench.py'), ('PROFILE_SOURCE', 'dispatch_profile.py')]:
             prefix += variable + '=' + repr((scripts / name).read_text(encoding='utf-8')) + '\n'
         prefix += 'STATUS_SOURCE=' + repr((scripts.parent / 'arcvexa/diagnostics/check_npu_status.py').read_text(encoding='utf-8')) + '\n'
+        if action == 'resume-debug-weekly93':
+            prefix += 'RESUME_WEEKLY93_DEBUG=True\n'
         source = prefix.encode() + source
     elif action == 'rollout-weekly93':
         scripts = Path(__file__).resolve().parent
