@@ -15,7 +15,7 @@ from hashlib import sha256
 
 
 RUN_SCRIPT = Path(__file__).with_name("run.sh").read_text(encoding="utf-8")
-LIMITS = {"fullmesh-smoke": 120, "fullmesh": 1550, "fullmesh-wrap": 420, "clos": 1550}
+LIMITS = {"fullmesh-smoke": 120, "fullmesh": 1550, "fullmesh-remaining": 1550, "fullmesh-wrap": 420, "clos": 1550}
 
 
 def run(host, secret, mode, label, bootstrap, index, port):
@@ -54,7 +54,7 @@ def main():
     build_hosts = [str(IPv4Address(host)) for host in args.get("build_hosts", [])]
     mode, port, label = args["mode"], args["port"], args["label"]
     if (not hosts or len(set(hosts + build_hosts)) != len(hosts + build_hosts)
-            or mode not in {"fullmesh", "clos"} or (mode == "clos" and len(hosts) != 2)
+            or mode not in {"fullmesh", "clos", "both"} or (mode in {"clos", "both"} and len(hosts) != 2)
             or not (1024 <= port <= 65000)
             or not (1 <= len(label) <= 24 and label.isascii() and label.isalnum())):
         parser.error("invalid hosts, mode, port, or label")
@@ -71,9 +71,15 @@ def main():
             checks = [pool.submit(fullmesh, host, secret, label, port) for host in hosts]
             results = [report for check in checks for report in check.result()]
         else:
-            checks = [pool.submit(run, host, secret, mode, label, hosts[0], index, port)
-                      for index, host in enumerate(hosts)]
-            results = [check.result() for check in checks]
+            results = []
+            if mode == "both":
+                remaining = [pool.submit(run, host, secret, "fullmesh-remaining", label,
+                                         "127.0.0.1", 0, port) for host in hosts]
+                results.extend(job.result() for job in remaining)
+                port += 80
+            clos_jobs = [pool.submit(run, host, secret, "clos", label, hosts[0], index, port)
+                         for index, host in enumerate(hosts)]
+            results.extend(job.result() for job in clos_jobs)
         built = [job.result() for job in builds]
     passed = all(result.get("remote_exit") == 0 for result in results)
     passed &= all(result.get("stage") == "built" and result.get("exit") == 0 for result in built)

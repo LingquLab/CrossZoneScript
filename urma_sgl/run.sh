@@ -45,10 +45,20 @@ if [[ "$mode" = fullmesh-smoke ]]; then
     options+=(--directions read --builders simt --sges 1)
 fi
 status=0
-python3 source/tools/urma_coalesce_bench/probe/run.py --build build/urma_sgl \
-    --output "$output" "${options[@]}" > "$output/launcher.log" 2>&1 || status=$?
+run_cases() {
+    python3 source/tools/urma_coalesce_bench/probe/run.py --build build/urma_sgl \
+        --output "$output" "${options[@]}" "$@" >> "$output/launcher.log" 2>&1 || status=$?
+}
+if [[ "$mode" = fullmesh-remaining ]]; then
+    run_cases --port "$port" --directions read --builders simt --sges 2 3 4
+    run_cases --port "$((port + 12))" --directions read --builders simd
+    run_cases --port "$((port + 28))" --directions write
+else
+    run_cases
+fi
 
 python3 - "$output" "$index" "$mode" "$status" <<'PY'
+from collections import Counter
 import json
 from pathlib import Path
 import re
@@ -61,6 +71,9 @@ pass_count = sum(row["passed"] for row in rows)
 failures = []
 depths = set()
 wrap_splits = set()
+signal_counts = Counter()
+cqe_codes = Counter()
+cqe_pattern = re.compile(r"CQE error/timeout rank=(\d+) ordinal=(\d+) status_substatus=(\d+)")
 signals = {
     "environment": r"RootInfo|rootinfo|libtile-comm.so|error while loading shared libraries",
     "communicator": r"创建 UDMA communicator|comm.*init.*failed",
@@ -87,13 +100,26 @@ for row in rows:
                     wrap_splits.add(tuple(map(int, match.groups())))
             elif not row["passed"]:
                 events.update(name for name, pattern in signals.items() if re.search(pattern, line, re.I))
+                if (match := cqe_pattern.search(line)):
+                    cqe_codes[int(match[3])] += 1
     if not row["passed"]:
+        signal_counts.update(events or {"unclassified"})
         failures.append({"case": row["case"], "exit": row["exit"], "signals": sorted(events)})
-expected = {"fullmesh-smoke": 1, "fullmesh": 16, "fullmesh-wrap": 4, "clos": 16}[mode]
+smoke_cqes = []
+if mode == "fullmesh-remaining":
+    previous = Path("a5precancheck-fullmesh-smoke/fullmesh-read-simt-sge1-sq0-wrap0")
+    for log in sorted(previous.glob("rank*.log")):
+        for rank, ordinal, code in cqe_pattern.findall(log.read_text(errors="replace")):
+            smoke_cqes.append([int(rank), int(ordinal), int(code)])
+expected = {"fullmesh-smoke": 1, "fullmesh": 16, "fullmesh-remaining": 15,
+            "fullmesh-wrap": 4, "clos": 16}[mode]
 report = {"stage": mode, "cases": len(rows), "passed": pass_count, "expected": expected,
           "devices": list(map(int, (output / "devices.txt").read_text().split())),
           "exit": int(status), "queue_depths": sorted(depths), "wqe_splits": sorted(wrap_splits),
-          "failed_cases": failures[:4]}
+          "failed_examples": failures[:2], "failure_counts": signal_counts,
+          "cqe_codes": cqe_codes}
+if smoke_cqes:
+    report["prior_read_simt_sge1_cqes"] = smoke_cqes
 print(json.dumps(report, separators=(",", ":")))
 ok = status == "0" and pass_count == expected
 if mode == "fullmesh-wrap":
