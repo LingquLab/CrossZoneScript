@@ -83,14 +83,16 @@ print(json.dumps({'node':NODE,'artifacts_match':True,'file_count':len(manifest['
     return remote(client,code,120)
 
 
-def case_run(node,client,host,index):
-    command = shlex.join(['timeout','-k','10','380','python3',REMOTE+'/remote_case.py',REMOTE,str(node),host,str(index)])
+def case_run(node,client,host,index,transport='rdma'):
+    assert transport in ('rdma','mte')
+    suffix='-mte' if transport=='mte' else ''
+    command = shlex.join(['timeout','-k','10','380','python3',REMOTE+'/remote_case'+suffix+'.py',REMOTE,str(node),host,str(index),transport])
     stdin,out,err = client.exec_command(command,timeout=400)
     stdin.close()
     raw,errors = out.read(60000),err.read(16000)
     rc = out.channel.recv_exit_status()
-    (ROOT/f'case{index+1:02}-node{node}.stdout.json').write_bytes(raw)
-    (ROOT/f'case{index+1:02}-node{node}.stderr.log').write_bytes(errors)
+    (ROOT/f'case{index+1:02}-node{node}{suffix}.stdout.json').write_bytes(raw)
+    (ROOT/f'case{index+1:02}-node{node}{suffix}.stderr.log').write_bytes(errors)
     if errors or not raw:
         return {'node':node,'passed':False,'exit_code':rc,'stderr_bytes':len(errors)}
     report = json.loads(raw)

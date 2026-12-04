@@ -14,7 +14,10 @@ import sys
 
 def main():
     root, node, host, index = Path(sys.argv[1]), int(sys.argv[2]), sys.argv[3], int(sys.argv[4])
-    report = {'node':node,'case_index':index+1,'passed':False}
+    transport = sys.argv[5] if len(sys.argv)>5 else 'rdma'
+    assert transport in ('rdma','mte')
+    suffix = '-mte' if transport=='mte' else ''
+    report = {'node':node,'case_index':index+1,'passed':False,'clock_transport':transport}
     stage = 'identity'
     try:
         manifest = json.loads((root/'runtime-manifest.json').read_text())
@@ -31,19 +34,19 @@ def main():
         matrix = list(module.cases(args))
         assert len(matrix)==48 and 0<=index<48 and 0<=node<8
         case = matrix[index]
-        output = root/'results'
+        output = root/('results'+suffix)
         output.mkdir(exist_ok=True)
         stage = 'claim'
         with (output/f'case{index+1:02}-node{node}-attempt.json').open('x') as stream:
             json.dump({'case':module.asdict(case),'node':node},stream)
         argv = ['python3',str(run),'--build',str(root/'bench-build'),'--output',str(output),
-            '--nodes','8','--node-index',str(node),'--comm-ip',host,'--port',str(29700+4*index),
+            '--nodes','8','--node-index',str(node),'--comm-ip',host,'--port',str((30700 if transport=='mte' else 29700)+4*index),
             '--timeout','300','--scenarios','clos_fullmesh','--qps','16:8','--batches','16',
             '--bs',str(case.bs),'--directions',case.direction,'--builders',case.builder,'--packs',str(case.pack)]
         prefix = ('set -eo pipefail; source /usr/local/Ascend/ascend-toolkit/set_env.sh; '
             'export LD_LIBRARY_PATH='+shlex.quote(str(root/'install/lib'))+
             ':/usr/local/Ascend/driver/lib64/driver:/usr/local/Ascend/driver/lib64/common:${LD_LIBRARY_PATH:-}; '
-            'export TILEXR_CLOCK_TRANSPORT=rdma TILEXR_ENABLE_RDMA=1 TILEXR_RDMA_MODE=aiv '
+            'export TILEXR_CLOCK_TRANSPORT='+transport+' TILEXR_ENABLE_RDMA=1 TILEXR_RDMA_MODE=aiv '
             'TILEXR_UDMA_ATTACH_EXISTING_RA=1; exec ')
         stage = 'execute'
         with (output/f'case{index+1:02}-node{node}-launcher.log').open('wb') as log:
@@ -77,7 +80,7 @@ def main():
         report.update(passed=True,pass_ranks=8)
     except Exception as exc:
         report.update(stage=stage,error_type=type(exc).__name__)
-    (root/f'case{index+1:02}-node{node}-summary.json').write_text(json.dumps(report))
+    (root/f'case{index+1:02}-node{node}{suffix}-summary.json').write_text(json.dumps(report))
     print(json.dumps(report),flush=True)
     return 0 if report['passed'] else 2
 
