@@ -22,6 +22,7 @@ try:
         'lib64/libhccl_fwk.so','lib64/libopapi.so','include/hcomm/hcomm_channel.h','include/hccl/hccl.h',
         'tools/hcc/bin/aarch64-target-linux-gnu-g++']
     missing=[name for name in required if not (cann/name).is_file()]
+    missing += [name for name in ('opp',) if not (cann/name).is_dir()]
     result['missing_paths']=missing
     assert not missing, 'selected_cann_missing_required_paths'
     hashes={name:hashlib.sha256((cann/name).read_bytes()).hexdigest() for name in required if name!='set_env.sh'}
@@ -43,7 +44,8 @@ try:
         'print(json.dumps(dict(torch=torch.__version__,torch_npu=torch_npu.__version__,opp_path=os.environ.get("ASCEND_OPP_PATH"))))')
     p=subprocess.run(['bash','-c','source "$1" >/dev/null || exit $?; shift; exec "$@"',
         'cann93-check',str(cann/'set_env.sh'),'env','ASCEND_HOME_PATH='+str(cann),
-        'ASCEND_TOOLKIT_HOME='+str(cann),'LD_LIBRARY_PATH='+libs,'PYTHONPATH=',python,'-B','-c',probe],
+        'ASCEND_TOOLKIT_HOME='+str(cann),'ASCEND_OPP_PATH='+str(cann/'opp'),
+        'ASCEND_AICPU_PATH='+str(cann),'LD_LIBRARY_PATH='+libs,'PYTHONPATH=',python,'-B','-c',probe],
         stdout=subprocess.PIPE,stderr=subprocess.PIPE,timeout=90)
     assert p.returncode==0, 'python_import_or_library_load_failed'
     imported=json.loads(p.stdout)
@@ -54,6 +56,7 @@ try:
         stdout=subprocess.PIPE,stderr=subprocess.PIPE,timeout=30)
     assert compiler.returncode==0, 'selected_bisheng_not_runnable'
     result.update(status='passed',hashes=hashes,python=imported,
+        relocated_environment_paths=True,
         official_prototype=' '.join(declaration.group(0).split()),
         compiler_version=compiler.stdout.decode(errors='replace').splitlines()[:2])
 except Exception as exc:
