@@ -50,7 +50,7 @@ class Tables(HTMLParser):
   elif tag=='table' and self.rows is not None:self.tables.append(self.rows);self.rows=None
 
 def main():
- ap=argparse.ArgumentParser();ap.add_argument('--source',type=pathlib.Path,default=pathlib.Path('D:/work/UBX攻关/new/int-test/quant-transfer-unified-trace-study'));ap.add_argument('--output',type=pathlib.Path);args=ap.parse_args();root=args.source.resolve();out=args.output or root/'analysis'
+ ap=argparse.ArgumentParser();ap.add_argument('--args-file',type=pathlib.Path,help='Bridge execution arguments; CLI defaults are used for an empty object');ap.add_argument('--source',type=pathlib.Path,default=pathlib.Path('D:/work/UBX攻关/new/int-test/quant-transfer-unified-trace-study'));ap.add_argument('--output',type=pathlib.Path);args=ap.parse_args();bridge_args=json.loads(args.args_file.read_text(encoding='utf-8')) if args.args_file else {};assert not bridge_args,'Use explicit CLI flags for nonempty arguments';root=args.source.resolve();out=args.output or root/'analysis'
  assert not out.exists(),'Output already exists: choose a new --output; do not overwrite'
  mfpath=root/'export-manifest.json';mf=json.loads(mfpath.read_text(encoding='utf-8'));assert mf['sha']==SHA
  paths=list(mf['perfetto_files']);assert len(paths)==4
