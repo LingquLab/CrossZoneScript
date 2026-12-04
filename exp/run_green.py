@@ -49,6 +49,7 @@ ACTIONS = {'focused-build': ('focused_build_remote.py', 1100),
            'dispatch-ep64-weekly93': ('dispatch_ep64_remote.py', 1950),
            'retry-ep64-weekly93': ('dispatch_ep64_remote.py', 2250),
            'status-ep64-weekly93': ('weekly93_ep64_status_remote.py', 90),
+           'inspect-ep64-weekly93-failure': ('weekly93_failure_remote.py', 210),
            'inspect-jit': ('inspect_jit_remote.py', 90),
            'probe-jit-toolchain': ('probe_jit_toolchain_remote.py', 510),
            'probe-jit-toolchain-env': ('probe_jit_toolchain_remote.py', 510),
@@ -74,7 +75,10 @@ def main():
     env = dict(os.environ)
     env['PATH'] = str(Path(context['ssh']).parent) + os.pathsep + env.get('PATH', '')
     source = Path(__file__).with_name(filename).read_bytes()
-    if action in ('debug-weekly93', 'resume-debug-weekly93'):
+    if action == 'inspect-ep64-weekly93-failure':
+        node = Path(__file__).with_name('weekly93_failure_node.py').read_text(encoding='utf-8')
+        source = ('NODE_SOURCE=' + repr(node) + '\n').encode() + source
+    elif action in ('debug-weekly93', 'resume-debug-weekly93'):
         scripts = Path(__file__).resolve().parent
         prefix = ''
         for variable, name in [('COLLECTIVE_SOURCE', 'probe_cann93_collective_remote.py'),
