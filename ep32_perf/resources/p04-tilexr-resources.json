@@ -1,0 +1,16 @@
+{
+  "operator_revision": "08449b908978e7fda3d86e8c2781d391110e6b5a",
+  "runtime_revision": "0797410beab1da40800611affc9c512cd42525ba",
+  "spdlog_revision": "d5275e3343c4dca4feb9fa772199181509f2a657",
+  "picojson_revision": "25fc213cca61ea22b3c2e4db8def9927562ba5f7",
+  "resources": {
+    "tilexr-runtime-0797410-deps.tar.gz": {
+      "bytes": 934692,
+      "sha256": "cd994e14e66ce10c29b7745e4534c9812325103671a672751e11d3ffa1efac81"
+    },
+    "tilexr-preready-08449b9.tar.gz": {
+      "bytes": 1376420,
+      "sha256": "f2b4111207dd4a3771c56a460a8e224e9f6ec6456f0f3b852661316d496ebea4"
+    }
+  }
+}
