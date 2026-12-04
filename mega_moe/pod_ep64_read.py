@@ -88,16 +88,16 @@ def check_idle(clients):
         raise RuntimeError("NOT_ALL_64_CARDS_IDLE")
 
 
-def main_log(label):
-    return (ROOT / f"{label}-main.stdout.log").read_text(encoding="utf-8", errors="replace")
+def main_log(label, root=ROOT):
+    return (root / f"{label}-main.stdout.log").read_text(encoding="utf-8", errors="replace")
 
 
 def records(text, marker):
     return [json.loads(value) for value in re.findall(re.escape(marker) + r" (\{[^\n]+\})", text)]
 
 
-def measure(label, plan):
-    text = main_log(label)
+def measure(label, plan, root=ROOT):
+    text = main_log(label, root)
     config, = records(text, "URMA_BENCH_CONFIG")
     samples = records(text, "URMA_BENCH_SAMPLE")
     totals = records(text, "URMA_BENCH_TOTAL")
@@ -122,6 +122,18 @@ def measure(label, plan):
             "start_spread_ns_p50": statistics.median(float(row["start_spread_ns"]) for row in totals),
             "start_spread_ns_max": max(float(row["start_spread_ns"]) for row in totals),
             **{key: sum(sample[key] for sample in first) for key in ("wqes", "doorbells", "cqes")}}
+
+
+def run_case(clients, hosts, label, root, *, clock_transport, port):
+    install = REMOTE + "/install-off"
+    env = {"TILEXR_COMM_ID": f"{hosts[0]}:{port}", "TILEXR_UDMA_ATTACH_EXISTING_RA": "1",
+           "TILEXR_ENABLE_RDMA": "1", "TILEXR_RDMA_MODE": "aiv", "TILEXR_CLOCK_TRANSPORT": clock_transport,
+           "URMA_BENCH_ALIGN_START": "1", "URMA_BENCH_WARMUP": "5", "URMA_BENCH_REPEAT": str(REPEATS)}
+    shell = "export LD_LIBRARY_PATH=" + shlex.quote(install + "/lib") + ':"${LD_LIBRARY_PATH:-}"; '
+    shell += "export " + " ".join(f"{name}={shlex.quote(value)}" for name, value in env.items()) + "; "
+    shell += 'export URMA_BENCH_DEVICE=$((PMI_RANK % 8)); exec '
+    shell += shlex.join([install + "/bin/tilexr_urma_coalesce", f"{REMOTE}/{label}.json"])
+    mpi_run(clients, hosts, ["bash", "-c", shell], root, label, seconds=275, emit=False, ppn=8)
 
 
 def main():
@@ -174,16 +186,7 @@ def main():
                 stage = "occupancy_before_case"
                 check_idle(clients)
             stage = "benchmark"
-            port = 46100 + index * 4
-            install = REMOTE + "/install-off"
-            env = {"TILEXR_COMM_ID": f"{hosts[0]}:{port}", "TILEXR_UDMA_ATTACH_EXISTING_RA": "1",
-                   "TILEXR_ENABLE_RDMA": "1", "TILEXR_RDMA_MODE": "aiv", "TILEXR_CLOCK_TRANSPORT": "rdma",
-                   "URMA_BENCH_ALIGN_START": "1", "URMA_BENCH_WARMUP": "5", "URMA_BENCH_REPEAT": str(REPEATS)}
-            shell = "export LD_LIBRARY_PATH=" + shlex.quote(install + "/lib") + ':"${LD_LIBRARY_PATH:-}"; '
-            shell += "export " + " ".join(f"{name}={shlex.quote(value)}" for name, value in env.items()) + "; "
-            shell += 'export URMA_BENCH_DEVICE=$((PMI_RANK % 8)); exec '
-            shell += shlex.join([install + "/bin/tilexr_urma_coalesce", f"{REMOTE}/{label}.json"])
-            mpi_run(clients, hosts, ["bash", "-c", shell], ROOT, label, seconds=275, emit=False, ppn=8)
+            run_case(clients, hosts, label, ROOT, clock_transport="rdma", port=46100 + index * 4)
             stage = "validate"
             row = measure(label, plans[label + ".json"])
             results.append(row)

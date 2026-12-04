@@ -1,0 +1,103 @@
+#!/usr/bin/env python3
+"""复用已部署的 EP64 READ 产物，改用 MTE 同步时钟。"""
+from concurrent.futures import ThreadPoolExecutor
+from functools import partial
+from hashlib import sha256
+import json
+import logging
+from pathlib import Path
+import re
+import sys
+
+from pod_common import connect, credentials
+from pod_ep64_read import (
+    CASES, PRIOR, REMOTE, REVISION, ROOT as RDMA_ROOT,
+    check_idle, main_log, measure, run_case,
+)
+from pod_read_one_wqe import remote_json
+
+ROOT = RDMA_ROOT / "mte"
+
+
+def read_json(path):
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def check_files(client, expected, plans):
+    check = f"""import hashlib, json
+from pathlib import Path
+root = Path({REMOTE!r})
+for name, digest in {expected!r}.items():
+    assert hashlib.sha256((root / 'install-off' / name).read_bytes()).hexdigest() == digest
+for name, digest in {plans!r}.items():
+    assert hashlib.sha256((root / name).read_bytes()).hexdigest() == digest
+print(json.dumps({{'identity': 'PASS'}}))
+"""
+    assert remote_json(client, check, cann=False) == {"identity": "PASS"}
+
+
+def main():
+    logging.disable(logging.CRITICAL)
+    ROOT.mkdir(parents=True, exist_ok=True)
+    old = Path.cwd().parent / "9892bfb4-9139-485f-b1c8-82657febd9e8"
+    sys.path.insert(0, str(old / "urma-bench" / "ssh-deps"))
+    clients = []
+    stage, label = "prior_result", ""
+    try:
+        assert not (ROOT / "run-attempt.json").exists()
+        attempt = read_json(RDMA_ROOT / "run-attempt.json")
+        previous = read_json(RDMA_ROOT / "k1-batch-summary.json")
+        failure = read_json(RDMA_ROOT / "ep64-failure.json")
+        assert attempt["revision"] == REVISION and attempt["ranks"] == 64
+        assert previous["terminated"] and previous["launch_complete"]
+        assert failure["stage"] == "benchmark" and failure["case"] == "k1-batch"
+        assert not (RDMA_ROOT / "ep64-results.json").exists()
+        plan_hashes = attempt["plans"]
+        plans = {}
+        for k, submit in CASES:
+            name = f"k{k}-{submit}.json"
+            path = RDMA_ROOT / name
+            assert sha256(path.read_bytes()).hexdigest() == plan_hashes[name]
+            plans[name] = read_json(path)
+        build = read_json(PRIOR / "host0-build.stdout.json")
+        assert build["status"] == "PASS" and build["revision"] == REVISION
+        expected = next(row["artifact_sha256"] for row in build["builds"] if row["profile"] == "OFF")
+        stage = "connect"
+        hosts = credentials()[0]
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            clients = list(pool.map(connect, range(8)))
+            stage = "deployed_identity"
+            list(pool.map(partial(check_files, expected=expected, plans=plan_hashes), clients))
+        print(json.dumps({"pod_count": 8, "artifact_match": True, "clock_transport": "mte"}), flush=True)
+        results = []
+        for index, (k, submit) in enumerate(CASES):
+            label = f"k{k}-{submit}"
+            stage = "occupancy_before_case"
+            check_idle(clients)
+            if index == 0:
+                with (ROOT / "run-attempt.json").open("x", encoding="utf-8") as marker:
+                    json.dump({"revision": REVISION, "plans": plan_hashes, "clock_transport": "mte"}, marker)
+            stage = "benchmark"
+            run_case(clients, hosts, label, ROOT, clock_transport="mte", port=46150 + index * 4)
+            stage = "validate"
+            row = measure(label, plans[label + ".json"], ROOT)
+            results.append(row)
+            (ROOT / "ep64-results.json").write_text(json.dumps(results), encoding="utf-8")
+            print(json.dumps({"case": row}), flush=True)
+        return 0
+    except Exception as exc:
+        logs = "\n".join(path.read_text(encoding="utf-8", errors="replace")
+                         for path in ROOT.glob(f"{label}-*.log")) if label else ""
+        report = {"stage": stage, "case": label, "error": type(exc).__name__,
+                  "device_status_codes": sorted(set(re.findall(r"status=(-?\d+)", logs)))[:20],
+                  "clock_calibration_error": "failed: calibrate clock" in logs.lower()}
+        (ROOT / "ep64-failure.json").write_text(json.dumps(report), encoding="utf-8")
+        print(json.dumps(report))
+        return 2
+    finally:
+        for client in clients:
+            client.close()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
