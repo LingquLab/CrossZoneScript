@@ -1,0 +1,88 @@
+"""Read build, run and trace-save state for the requested EP16 candidate."""
+import argparse
+from collections import Counter
+import json
+from pathlib import Path
+import re
+
+from run import ssh
+from run_and_save import DEST
+
+REMOTE = r"""
+from collections import Counter
+import json
+from pathlib import Path
+import re
+import sys
+
+root = Path(sys.argv[1])
+attempt = int(sys.argv[2])
+
+def read(path):
+    return path.read_text(errors='replace') if path.is_file() else ''
+
+build_status = read(root/'build-status.txt').strip()
+build_log = read(root/'build.log')
+patterns = r': (?:fatal )?error:|UBX_HAVE_NDA is disabled|CMake Error|AssertionError|Could NOT find'
+diagnostics = [line.strip().replace(str(root), '<run>')[:250]
+               for line in build_log.splitlines() if re.search(patterns, line)]
+rows = []
+for bs in (128, 256):
+    name = f'bs{bs}-full-rdma25-{attempt}'
+    case = root/name
+    logs = list(case.glob('rank*/worker.log'))
+    codes = Counter()
+    examples = []
+    for log in logs:
+        for line in read(log).splitlines():
+            for marker in (r'open EP16 NDA provider: -?[0-9]+',
+                           r'create EP16 directed QPs: -?[0-9]+',
+                           r'connect EP16 directed QPs: -?[0-9]+',
+                           r'register EP16 RDMA memory: -?[0-9]+',
+                           r'export EP16 RDMA views or validate queue capacity: -?[0-9]+',
+                           r'RDMA AIV create_(?:qp|cq)_extend failed',
+                           r'EP16 QP allocation failed at default depth',
+                           r'clock warmup completion: [0-9]+',
+                           r'set device: [0-9]+',
+                           r'dispatch completion: [0-9]+'):
+                if (match := re.search(marker, line)):
+                    codes[match.group()]+=1
+                    if 'RDMA AIV create_' in line and len(examples)<4:
+                        examples.append(line.split('RDMA AIV ',1)[1][:230])
+    controller = [line.strip().replace(str(root), '<run>')[:235]
+                  for line in read(root/(name+'-controller.log')).splitlines()
+                  if re.search(r'Error:|AssertionError$', line)]
+    rows.append(dict(bs=bs, case=case.is_dir(), workers=len(logs),
+                     clocks=len(list(case.glob('clock-calibration/*.model'))),
+                     summary=(case/'summary.json').is_file(),
+                     trace=(case/'dispatch.last.trace.json').is_file(),
+                     codes=dict(codes), diagnostics=examples, controller=controller[-3:]))
+print(json.dumps(dict(build=build_status, build_errors=diagnostics[:8], rows=rows),
+                 separators=(',',':')))
+"""
+
+
+def main():
+    cli = argparse.ArgumentParser()
+    cli.add_argument('--args-file', type=Path, required=True)
+    args = json.loads(cli.parse_args().args_file.read_text(encoding='utf-8'))
+    revision = args['revision']
+    attempt = args['attempt']
+    assert re.fullmatch('[a-f0-9]{40}', revision)
+    assert type(attempt) is int and 1 <= attempt <= 99
+    root = '/root/ubx-ep16-hybrid-' + revision[:12]
+    result = ssh(['python3', '-', root, str(attempt)], 'directed-qp-status.log',
+                 timeout=45, data=REMOTE.encode())
+    folder = DEST / revision[:7]
+    receipt = folder / f'rdma25-attempt-{attempt}.json'
+    local_rows = []
+    if receipt.is_file():
+        local_rows = json.loads(receipt.read_text(encoding='utf-8'))['results']
+    traces = {str(bs): (folder / f'bs{bs}-rdma25.last.trace.json').is_file() for bs in (128,256)}
+    print(json.dumps(dict(ssh_exit=result.returncode,
+                          remote=json.loads(result.stdout) if result.returncode == 0 else None,
+                          local_rows=local_rows, local_traces=traces), separators=(',',':')))
+
+
+if __name__ == '__main__':
+    main()
