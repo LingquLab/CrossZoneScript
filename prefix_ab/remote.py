@@ -192,6 +192,47 @@ def runtime_diagnose(options):
                 matching_files=len(candidates), evidence=evidence)
 
 
+
+def device_diagnose(options):
+    start = datetime.datetime(2026, 12, 4, 11, 58, tzinfo=datetime.timezone.utc).timestamp()
+    end = start + 180
+    roots = [Path('/root/ascend/log'), Path('/var/log/npu/slog'), Path('/var/log/ascend')]
+    evidence, directories = [], []
+    for root in roots:
+        count = 0
+        for directory, dirs, names in os.walk(root):
+            dirs.sort()
+            count += 1
+            if count > 250:
+                break
+            if 'plog' in directory:
+                dirs[:] = []
+                continue
+            if len(directories) < 24:
+                directories.append(directory)
+            for name in sorted(names):
+                path = Path(directory) / name
+                if len(evidence) >= 4 or not path.is_file() or not start <= path.stat().st_mtime <= end:
+                    continue
+                if not any(word in str(path).lower() for word in ('aicpu', 'device', 'slog', 'hccl')):
+                    continue
+                with path.open('rb') as stream:
+                    stream.seek(max(0, path.stat().st_size-1048576))
+                    lines = stream.read().decode(errors='replace').splitlines()
+                matches = [line[:500] for line in lines if ('11:58:' in line or '11:59:' in line)
+                           and any(word in line.lower() for word in ('error', 'failed', 'exception', 'pthread', 'threadinit'))]
+                if matches:
+                    evidence.append(dict(path=str(path), first_errors=matches[:6]))
+    health = []
+    for device in range(8):
+        p = subprocess.run(['npu-smi', 'info', '-t', 'health', '-i', str(device)],
+                           capture_output=True, text=True, timeout=10)
+        health.append(dict(device=device, exit_code=p.returncode,
+                           status=[line.strip()[:200] for line in p.stdout.splitlines()
+                                   if any(w in line.lower() for w in ('health', 'alarm', 'fault', 'error'))][:6]))
+    return dict(ok=True, read_only=True, directories=directories, health=health, evidence=evidence)
+
+
 def run(options):
     audit(options)
     experiment, block, arm, node = [options[k] for k in ('experiment_id', 'block', 'arm', 'node_rank')]
