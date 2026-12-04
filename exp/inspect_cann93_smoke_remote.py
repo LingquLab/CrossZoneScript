@@ -60,6 +60,8 @@ def main():
         ranks=ranks, plog=plog, npu_tests_restarted=False, processes_terminated=False,
         prior_all_8_devices_idle_after=receipt['all_8_devices_idle_after'])
     if HYBRID_INSPECTION:
+        result['plog'] = result['plog'][:2]
+        result['error_excerpt'] = result['error_excerpt'][:8]
         saved = [json.loads(p.read_text()) for p in sorted(output.glob('rank-*.json'))]
         result['loaded_libraries_before_device_initialization'] = saved[0].get('loaded_runtime_libraries')
         result['same_library_maps_across_ranks'] = all(row.get('loaded_runtime_libraries') == saved[0].get('loaded_runtime_libraries') for row in saved)
@@ -73,7 +75,7 @@ def main():
                         selected = [clean(line) for line in raw.splitlines() if '[ERROR]' in line and any(name in line for name in ('HCCL','AicpuChannel','uniqueId','libccl_kernel'))]
                         if selected:
                             device_errors.append(dict(path=str(path), truncated=cut, errors=list(dict.fromkeys(selected))[:6]))
-        result['device_errors'] = device_errors[:4]
+        result['device_errors'] = device_errors[:2]
         references = []
         for relative in ('third-party/deep-jit/include/deep_jit/backend/ascend/backend.hpp',
                          '.exp-validation/dispatch-backend-cann93/source/third-party/deep_jit/include/deep_jit/backend/ascend/backend.hpp'):
@@ -81,7 +83,8 @@ def main():
             rows = path.read_text().splitlines()
             for i, line in enumerate(rows):
                 if 'ASCEND_HOME_PATH' in line:
-                    references.append(dict(path=str(path), start_line=max(0,i-8)+1, context=rows[max(0,i-8):i+36]))
+                    references.append(dict(path=str(path), start_line=max(0,i-8)+1,
+                        context=[line[:280] for line in rows[max(0,i-8):i+36]]))
         result['jit_home_path_configuration'] = references
     (output / 'failure-inspection.json').write_text(json.dumps(result, indent=2))
     print(json.dumps(result))
