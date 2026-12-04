@@ -11,7 +11,7 @@ import urllib.request
 
 
 REMOTE = r'''
-import hashlib,importlib.metadata as metadata,json,os,platform,sys
+import hashlib,importlib.metadata as metadata,json,os,platform,signal,sys
 from pathlib import Path
 prefix=Path('/root/miniconda3/envs/arc-vexa')
 assert sys.prefix==str(prefix) and sys.version_info[:2]==(3,12) and platform.machine()=='aarch64'
@@ -21,12 +21,14 @@ for process in Path('/proc').iterdir():
     if not process.name.isdigit() or process.name==str(os.getpid()): continue
     try: args=process.joinpath('cmdline').read_bytes().split(b'\0')
     except OSError: continue
-    assert not (any(str(prefix).encode() in a for a in args) and (b'pip' in args or b'conda' in args)), 'source_package_manager_active'
+    package_manager=any(Path(os.fsdecode(a)).name in ('pip','conda') for a in args if a)
+    assert not (any(str(prefix).encode() in a for a in args) and package_manager), 'source_package_manager_active'
 with Path(TOOL).open('rb') as stream: assert hashlib.file_digest(stream,'sha256').hexdigest()==TOOL_HASH
 archive=Path(ARCHIVE)
 assert not archive.exists(), 'existing_archive_requires_inspection'
 sys.path.insert(0,TOOL)
 import conda_pack
+signal.alarm(1120)
 conda_pack.pack(prefix=str(prefix),output=str(archive),dest_prefix='/home/anaconda3/envs/arc-vexa',
                 format='tar.gz',compress_level=1,n_threads=4,verbose=False)
 assert versions=={name:metadata.version(name) for name in versions}
@@ -36,6 +38,7 @@ result=dict(source_prefix=str(prefix),destination_prefix='/home/anaconda3/envs/a
             conda_pack_version='0.8.1',npu_tests_run=False,
             conda_compiler_present=(prefix/'bin/aarch64-conda-linux-gnu-c++').is_file())
 archive.with_suffix('.json').write_text(json.dumps(result,indent=2))
+signal.alarm(0)
 print(json.dumps(result))
 '''
 
