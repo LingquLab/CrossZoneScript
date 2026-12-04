@@ -1,8 +1,8 @@
 {
-  "candidate_commit": "b70fe46e9ae123f8601d09cbfd28784a82b300b8",
+  "candidate_commit": "cfded8498a5aa0aefd58985f93bbf8a8f3af9a64",
   "baseline_commit": "fc5a2b91695f26d8b25cae971d8bd2b4b757b91e",
   "archive": "candidate-src.tgz",
-  "archive_sha256": "905cf3b3976822e515b6d5d5e707ead6444dd3166a117ec4ec48c4e32fe68e6d",
+  "archive_sha256": "1789b5c2fcfda9abe786ba406dfac206e0e29cdbf58e5ad9a2d4dcd9ea21f24c",
   "submodules": {
     "third-party/clangd-ascend": "f407eca30e07e647ce2e556f9b08e145b65362c7",
     "third-party/deep-jit": "18fe520b0473fc45d32d2f0e86923da707de19ab",
@@ -17,5 +17,6 @@
     "intermediate_hidden": 2304,
     "shared": 1,
     "routing": "balanced"
-  }
+  },
+  "parent_commit": "b70fe46e9ae123f8601d09cbfd28784a82b300b8"
 }

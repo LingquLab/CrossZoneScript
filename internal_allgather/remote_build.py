@@ -1,5 +1,7 @@
 """Build the exact kernel-internal route candidate, including offline device compilation."""
 import hashlib
+import base64
+import csv
 import io
 import json
 from pathlib import Path
@@ -166,6 +168,64 @@ def compile_prepared_peer(options):
     source = Path('/deepep-test/internal-allgather-offline') / options['candidate_commit']
     assert source.is_dir()
     return compile_only(options, source)
+
+
+
+def repackage(options):
+    commit = options['candidate_commit']
+    artifact = SHARE / commit
+    artifact.mkdir(parents=True, exist_ok=False)
+    data = sys.stdin.buffer.read()
+    assert sha(data) == options['archive_sha256']
+    parent = SHARE / options['parent_commit']
+    prior = json.loads((parent/'manifest.json').read_text())
+    prior_data = (parent/'candidate-src.tgz').read_bytes()
+    assert sha(prior_data) == prior['archive_sha256']
+    def tree(payload):
+        with tarfile.open(fileobj=io.BytesIO(payload)) as package:
+            return {m.name: package.extractfile(m).read() for m in package if m.isfile()}
+    before, after = tree(prior_data), tree(data)
+    assert before.keys() == after.keys()
+    changed = [name for name in before if before[name] != after[name]]
+    header = 'deep_gemm/include/deep_gemm/comm/mega_moe.hpp'
+    assert changed == [header], 'Native extension reuse requires exactly the device header change'
+    (artifact/'candidate-src.tgz').write_bytes(data)
+    source = Path('/deepep-test/internal-allgather-offline') / commit
+    source.mkdir(parents=True, exist_ok=False)
+    with tarfile.open(fileobj=io.BytesIO(data)) as package:
+        package.extractall(source, filter='data')
+    original_wheel = parent / prior['wheel']
+    assert sha(original_wheel.read_bytes()) == prior['wheel_sha256']
+    with zipfile.ZipFile(original_wheel) as package:
+        infos = package.infolist()
+        contents = {info.filename:package.read(info.filename) for info in infos}
+    native_before = {name:sha(value) for name,value in contents.items() if name.endswith('.so')}
+    contents[header] = after[header]
+    record = next(name for name in contents if name.endswith('.dist-info/RECORD'))
+    rows = io.StringIO(newline='')
+    writer = csv.writer(rows, lineterminator='\n')
+    for name, value in contents.items():
+        writer.writerow((name, '', '') if name == record else
+                        (name, 'sha256='+base64.urlsafe_b64encode(hashlib.sha256(value).digest()).rstrip(b'=').decode(), len(value)))
+    contents[record] = rows.getvalue().encode()
+    wheel = artifact / prior['wheel']
+    with zipfile.ZipFile(wheel,'w') as package:
+        for info in infos:
+            package.writestr(info, contents[info.filename])
+    assert native_before == {name:sha(value) for name,value in contents.items() if name.endswith('.so')}
+    manifest = dict(**options, wheel=wheel.name, wheel_sha256=sha(wheel.read_bytes()),
+                    reused_native_sha256=native_before,
+                    runtime_hashes={name.removeprefix('deep_gemm/'):sha(value) for name,value in contents.items()
+                                    if name.startswith('deep_gemm/') and name.endswith(('.py','.hpp','.so'))})
+    (artifact/'manifest.json').write_text(json.dumps(manifest, indent=2))
+    for test in ('test_megamoe_timer_cpu.py', 'test_megamoe_route_blocks_cpu.py'):
+        logged(setup()+f'cd {source}\n{PYTHON} tests/{test}', artifact/(test+'.log'), 60)
+        assert 'Ran 4 tests' in (artifact/(test+'.log')).read_text()
+    result = compile_only(options, source)
+    result['reused_native_sha256'] = native_before
+    result['changed_runtime_files'] = [header]
+    (artifact/'build-result.json').write_text(json.dumps(result, indent=2))
+    return result
 
 
 def diagnose(options):
