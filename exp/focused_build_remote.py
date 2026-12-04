@@ -14,6 +14,7 @@ PYTHON = Path('/home/anaconda3/envs/arc-vexa/bin/python')
 TOOL = Path('/home/c00996840/ai/ArcVexa/.arcvexa/toolchains/gcc13')
 CANN = Path('/home/Ascend/cann-9.2.0')
 COMMIT = '1f4270483ebff5553207bbd819223aee625cec85'
+RESUME_ENV = globals().get('RESUME_ENV', False)
 CPP = r'''
 #include <hccl/hccl.h>
 #include <pybind11/pybind11.h>
@@ -66,6 +67,12 @@ def main():
     stage = 'verify_previous_effects'
     with log_path.open('xb') as log:
         def run(argv, env=None, cwd=ROOT, timeout=90, capture=False):
+            if env is not None:
+                argv = ['bash', '-c', 'source "$1" >/dev/null || exit $?; shift; exec "$@"',
+                        'exp-clock', str(CANN / 'set_env.sh'), 'env',
+                        'ASCEND_HOME_PATH=' + str(CANN), 'ASCEND_TOOLKIT_HOME=' + str(CANN),
+                        'LD_LIBRARY_PATH=' + env['LD_LIBRARY_PATH'], 'PYTHONPATH=' + env['PYTHONPATH'],
+                        *map(str, argv)]
             p = subprocess.Popen(list(map(str, argv)), cwd=cwd, env=env, stdin=subprocess.DEVNULL,
                                  stdout=subprocess.PIPE if capture else log, stderr=log, start_new_session=True)
             try:
@@ -83,16 +90,27 @@ def main():
         try:
             previous = json.loads((folder / 'pr1-build-result.json').read_text())
             assert previous['status'] == 'failed' and previous['failed_stage'] == 'build_wheel'
-            assert not receipt.exists(), 'prior_focused_build_inspect_first'
+            if receipt.exists():
+                assert RESUME_ENV, 'prior_focused_build_inspect_first'
+                prior = json.loads(receipt.read_text())
+                assert prior['status'] == 'failed' and prior['failed_stage'] == 'compile_original_clock_bindings'
+                assert 'ASCEND_OPP_PATH environment variable is not set' in Path(prior['log']).read_text()
+                report['resumed_from'] = dict(log=prior['log'], failed_stage=prior['failed_stage'])
+            else:
+                assert not RESUME_ENV, 'missing_expected_resume_receipt'
             assert run(['git', 'rev-parse', 'HEAD'], capture=True) == COMMIT
             assert not run(['git', 'status', '--porcelain'], capture=True), 'source_dirty'
             base = ROOT / '.exp-validation/clock-focused'
-            assert not base.exists(), 'existing_focused_directory_inspect_first'
-            base.mkdir()
+            assert RESUME_ENV or not base.exists(), 'existing_focused_directory_inspect_first'
+            base.mkdir(exist_ok=RESUME_ENV)
+            if RESUME_ENV:
+                assert (base / 'clock_binding.cpp').read_text() == CPP, 'binding_changed'
+                assert (base / 'setup.py').read_text() == SETUP, 'setup_changed'
+                assert not list((base / 'site').rglob('*.so')), 'unexpected_native_artifact'
             site = base / 'site'
             package = site / 'exp_clock_pr1'
             mega = package / 'mega'
-            mega.mkdir(parents=True)
+            mega.mkdir(parents=True, exist_ok=RESUME_ENV)
             inputs = ['deep_gemm/mega/clock_align.py', 'deep_gemm/mega/timer.py',
                       'deep_gemm/include/deep_gemm/clock_align.hpp', 'csrc/jit_kernels/clock_align.hpp',
                       'csrc/apis/mega_moe.hpp', 'csrc/backends/hccl.hpp', 'csrc/backends/urma.hpp',
@@ -149,7 +167,12 @@ def main():
                   and not re.search(r'password|secret|Authorization|PRIVATE KEY', line, re.I)]
         report['error_excerpt'] = list(dict.fromkeys(errors[:3] + errors[-2:]))
     (folder / ('pr1-clock-focused-result-' + stamp + '.json')).write_text(json.dumps(report, indent=2), encoding='utf-8')
-    if not receipt.exists():
+    if RESUME_ENV and receipt.exists():
+        archived = folder / ('pr1-clock-focused-build-prior-' + stamp + '.json')
+        assert not archived.exists()
+        archived.write_bytes(receipt.read_bytes())
+        receipt.write_text(json.dumps(report, indent=2), encoding='utf-8')
+    elif not receipt.exists():
         receipt.write_text(json.dumps(report, indent=2), encoding='utf-8')
     print(json.dumps(report))
     raise SystemExit(0 if report['status'] == 'passed' else 1)

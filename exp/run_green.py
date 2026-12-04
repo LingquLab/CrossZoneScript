@@ -7,6 +7,7 @@ import subprocess
 import sys
 
 ACTIONS = {'focused-build': ('focused_build_remote.py', 1100),
+           'focused-resume-env': ('focused_build_remote.py', 1100),
            'inspect-focused': ('inspect_focused_remote.py', 90)}
 
 
@@ -27,12 +28,15 @@ def main():
     assert key is not None
     env = dict(os.environ)
     env['PATH'] = str(Path(context['ssh']).parent) + os.pathsep + env.get('PATH', '')
+    source = Path(__file__).with_name(filename).read_bytes()
+    if action == 'focused-resume-env':
+        source = b'RESUME_ENV = True\n' + source
     with (base / ('exp-pr1-' + action + '-180.log')).open('wb') as log:
         try:
             p = subprocess.run([context['ssh'], '-i', str(key), '-o', 'IdentitiesOnly=yes', '-o', 'BatchMode=yes',
                                 '-o', 'ConnectTimeout=12', '-o', 'StrictHostKeyChecking=accept-new',
                                 'root@141.61.54.180', 'python3 -B -'],
-                               input=Path(__file__).with_name(filename).read_bytes(), env=env,
+                               input=source, env=env,
                                stdout=subprocess.PIPE, stderr=log, timeout=timeout)
             log.write(p.stdout)
             report = json.loads(p.stdout)
