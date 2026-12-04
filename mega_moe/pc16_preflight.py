@@ -7,6 +7,8 @@ import json
 from pathlib import Path
 import re
 import shlex
+import shutil
+import subprocess
 import sys
 
 INVENTORY = Path(r"D:\project\moegaMoePod\环境信息\环境信息.md")
@@ -133,10 +135,43 @@ def probe(index, host, user, password, port):
         return {"index": index, "error_type": type(exc).__name__}
 
 
+def probe_ssh_key(index, host, user, port):
+    ssh = shutil.which("ssh")
+    if ssh is None:
+        return {"index": index, "ssh_key": "CLIENT_UNAVAILABLE"}
+    options = ["-o", "BatchMode=yes", "-o", "PreferredAuthentications=publickey",
+               "-o", "StrictHostKeyChecking=yes", "-o", "ConnectTimeout=8",
+               "-o", "ConnectionAttempts=1", "-p", str(port), "-l", user, host]
+    command = shlex.join(["timeout", "-k", "3", "60", "python3", "-c", REMOTE])
+    try:
+        result = subprocess.run([ssh, *options, command], stdin=subprocess.DEVNULL,
+                                capture_output=True, timeout=75)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return {"index": index, "error_type": type(exc).__name__}
+    if result.returncode == 0:
+        try:
+            return {"index": index, "ssh_key": "AUTHENTICATED", **json.loads(result.stdout)}
+        except ValueError:
+            return {"index": index, "ssh_key": "AUTHENTICATED", "environment_payload": "INVALID"}
+    stderr = result.stderr.lower()
+    for marker, category in (
+        (b"remote host identification has changed", "HOST_KEY_CHANGED"),
+        (b"host key verification failed", "HOST_KEY_NOT_VERIFIED"),
+        (b"permission denied", "KEY_AUTH_REJECTED"),
+        (b"connection timed out", "SSH_TIMEOUT"),
+    ):
+        if marker in stderr:
+            return {"index": index, "ssh_key": category, "exit": result.returncode}
+    return {"index": index, "ssh_key": "SSH_OR_REMOTE_COMMAND_FAILED", "exit": result.returncode}
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--args-file", required=True, type=Path)
     args = json.loads(parser.parse_args().args_file.read_text(encoding="utf-8"))
+    mode = args.get("mode", "password")
+    if mode not in ("password", "existing_ssh_key"):
+        raise ValueError("UNSUPPORTED_PC16_AUTH_MODE")
     targets = [str(ipaddress.IPv4Address(address)) for address in args["hosts"]]
     if len(targets) != 2 or len(set(targets)) != 2:
         raise ValueError("EXPECTED_TWO_DISTINCT_PC16_HOSTS")
@@ -151,9 +186,13 @@ def main():
                           "detail": str(exc) if type(exc) is ValueError and str(exc).startswith("PC16_") else None}))
         return
     with ThreadPoolExecutor(max_workers=2) as pool:
-        tasks = [pool.submit(probe, i, host, user, password, port) for i, host in enumerate(targets)]
-        report = {"stage": "pc16_preflight", "requested_hosts": len(targets), "hosts": [task.result() for task in tasks]}
-    (Path.cwd() / "pc16-preflight.json").write_text(json.dumps(report), encoding="utf-8")
+        if mode == "existing_ssh_key":
+            tasks = [pool.submit(probe_ssh_key, i, host, user, port) for i, host in enumerate(targets)]
+        else:
+            tasks = [pool.submit(probe, i, host, user, password, port) for i, host in enumerate(targets)]
+        report = {"stage": "pc16_preflight", "mode": mode,
+                  "requested_hosts": len(targets), "hosts": [task.result() for task in tasks]}
+    (Path.cwd() / f"pc16-preflight-{mode}.json").write_text(json.dumps(report), encoding="utf-8")
     print(json.dumps(report))
 
 
