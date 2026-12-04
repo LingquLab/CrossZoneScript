@@ -30,7 +30,9 @@ def bootstrap_port():
     raise RuntimeError("no adjacent EP16 bootstrap ports found")
 
 
-def main(revision=REVISION, baseline=BASELINE, baseline_revision=BASELINE_REVISION):
+def main(revision=REVISION, baseline=BASELINE, baseline_revision=BASELINE_REVISION, mode="benchmark"):
+    if mode not in ("benchmark", "one-round"):
+        raise ValueError("unsupported EP16 run mode")
     if (ROOT / "revision.txt").read_text().strip() != revision:
         raise ValueError("wrong EP16 source revision")
     baseline = Path(baseline)
@@ -47,9 +49,13 @@ def main(revision=REVISION, baseline=BASELINE, baseline_revision=BASELINE_REVISI
         "--git-revision", revision, "--routes", str(ROOT / "routes.u8"),
         "--cann-version", previous["cann_version"], "--driver-version", previous["driver_version"],
         "--cycles-per-us", str(previous["cycles_per_us"]), "--output", str(output),
-        "--warmup", str(previous["warmup"]), "--rounds", str(previous["rounds"]), "--timeout", "720",
-        "--mpirun", str(ROOT / "hydra_launch.py"), "--msprof", "/usr/local/Ascend/cann-9.2.0/bin/msprof",
+        "--mpirun", str(ROOT / "hydra_launch.py"),
     ]
+    if mode == "one-round":
+        command += ["--case", "EP16-chunk512-pipeline", "--warmup", "0", "--rounds", "1", "--timeout", "180"]
+    else:
+        command += ["--warmup", str(previous["warmup"]), "--rounds", str(previous["rounds"]), "--timeout", "720",
+                    "--msprof", "/usr/local/Ascend/cann-9.2.0/bin/msprof"]
     with log.open("wb") as stream:
         verify = subprocess.run([sys.executable, str(ROOT / "hydra_launch.py"), "--verify"],
                                 stdout=stream, stderr=subprocess.STDOUT, timeout=75)
@@ -64,6 +70,11 @@ def main(revision=REVISION, baseline=BASELINE, baseline_revision=BASELINE_REVISI
         return 1
 
     current = run_suite.decode(output / "manifest.json")
+    if mode == "one-round":
+        print(json.dumps({"output": str(output), "revision": current["commit"],
+                          "route_sha256": current["routes_sha256"], "binary_sha256": current["binary_sha256"],
+                          "result": "one-round correctness checks passed"}))
+        return 0
     keys = ("cases", "shape", "warmup", "rounds", "cann_version", "driver_version",
             "cycles_per_us", "routes_sha256", "custom_order_sha256", "hosts")
     for name in keys:
