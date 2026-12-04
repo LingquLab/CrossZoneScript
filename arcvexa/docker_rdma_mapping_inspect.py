@@ -30,9 +30,17 @@ tool=shutil.which('hccn_tool')
 if not tool:
     tool=next((str(path) for path in (Path('/usr/local/Ascend/driver/tools/hccn_tool'),Path('/usr/local/Ascend/driver/bin/hccn_tool')) if path.is_file()),None)
 queries=[]
+get_help=[]
 if tool:
+    p=command([tool,'-h','-g'])
+    help_lines=(p.stdout+p.stderr).decode(errors='replace').splitlines()
+    indices=set(range(min(10,len(help_lines))))
+    for i,line in enumerate(help_lines):
+        if re.search(r'(?i)(\-ip\b|npu_info|\-i\b|\-u\b|\-p\b|example|default)',line):
+            indices.update(range(max(0,i-1),min(len(help_lines),i+4)))
+    get_help=[clean(help_lines[i]) for i in sorted(indices)[:72]]
     for device in (0,1):
-        p=command([tool,'-i',str(device),'-ip','-g'])
+        p=command([tool,'-g','-ip','-i',str(device)])
         lines=(p.stdout+p.stderr).decode(errors='replace').splitlines()
         queries.append(dict(device=device,exit_code=p.returncode,output=[clean(line) for line in lines[:8]]))
         if p.returncode==0:
@@ -60,10 +68,10 @@ assert p.returncode in (0,1,3)
 occupancy=json.loads(p.stdout)
 observed=[dict(id=item['id'],state=item['state']) for item in occupancy['environments'][0]['devices']]
 print(json.dumps(dict(read_only=True,container_started=False,npu_tests_run=False,container_state='exited',container_pid=0,
-    selected_device_ips=addresses,hccn_tool_found=tool is not None,hccn_queries=queries,matched_rdma_endpoints=mapping,
+    selected_device_ips=addresses,hccn_tool_found=tool is not None,hccn_get_help=get_help,hccn_queries=queries,matched_rdma_endpoints=mapping,
     gid_entries_inspected=inspected,current_occupancy=observed,safe_to_use=occupancy['safe_to_use']),ensure_ascii=True))
 '''
 
 
 if __name__ == '__main__':
-    inspector.main(prefix='green-docker-rdma-mapping')
+    inspector.main(prefix='green-docker-rdma-mapping-v2')
