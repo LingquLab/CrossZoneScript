@@ -18,13 +18,13 @@ RUN_SCRIPT = Path(__file__).with_name("run.sh").read_text(encoding="utf-8")
 LIMITS = {"fullmesh-smoke": 120, "fullmesh": 1550, "fullmesh-remaining": 1550, "fullmesh-wrap": 420, "clos": 1550}
 
 
-def run(host, secret, mode, label, bootstrap, index, port):
+def run(host, secret, mode, label, bootstrap, index, port, workspace=REMOTE):
     limit = LIMITS[mode]
     try:
         with paramiko.SSHClient() as client:
             connect(client, host, secret)
             argv = ["timeout", "--kill-after=10", str(limit), "bash", "-c", RUN_SCRIPT, "probe",
-                    REMOTE, mode, f"{label}-{mode}", bootstrap, str(index), str(port)]
+                    workspace, mode, f"{label}-{mode}", bootstrap, str(index), str(port)]
             rc, stdout, stderr = remote_run(client, argv, limit + 20)
             (LOCAL / f"run-{label}-{mode}-{host}.log").write_bytes(stdout + b"\n" + stderr)
             try:
