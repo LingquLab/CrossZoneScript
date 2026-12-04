@@ -22,9 +22,11 @@ def launch(client, argv, seconds):
     return out.channel
 
 
-def mpi_run(clients, hosts, executable, root, label, seconds=110, emit=True):
+def mpi_run(clients, hosts, executable, root, label, seconds=110, emit=True, *, ppn=1):
+    assert len(clients) == len(hosts) and len(hosts) >= 2 and ppn > 0
+    world = len(hosts) * ppn
     argv = ["stdbuf", "-oL", "-eL", "/home/anaconda3/bin/mpiexec", "-launcher", "manual",
-            "-hosts", ",".join(hosts[:2]), "-ppn", "1", "-n", "2", "-prepend-rank", *executable]
+            "-hosts", ",".join(hosts), "-ppn", str(ppn), "-n", str(world), "-prepend-rank", *executable]
     channels = {"main": launch(clients[0], argv, seconds)}
     buffers = {"main": [bytearray(), bytearray()]}
     pending = ""
@@ -54,7 +56,8 @@ def mpi_run(clients, hosts, executable, root, label, seconds=110, emit=True):
                         if not re.fullmatch(re.escape(hosts[0]) + r":[0-9]{1,5}", options["--control-port"]):
                             error = "UNEXPECTED_PROXY_CONTROL_HOST"
                             continue
-                        if options["--proxy-id"] not in {"0", "1"} or options["--launcher"] != "manual":
+                        if (not options["--proxy-id"].isdigit() or int(options["--proxy-id"]) >= len(hosts)
+                                or options["--launcher"] != "manual"):
                             error = "UNEXPECTED_PROXY_ID"
                             continue
                         index = int(options["--proxy-id"])
@@ -66,7 +69,7 @@ def mpi_run(clients, hosts, executable, root, label, seconds=110, emit=True):
                         buffers[key] = [bytearray(), bytearray()]
             while channel.recv_stderr_ready():
                 buffers[name][1].extend(channel.recv_stderr(16384))
-        if any(sum(map(len, b)) > 262144 for b in buffers.values()):
+        if any(sum(map(len, b)) > 131072 * world for b in buffers.values()):
             error = "OUTPUT_LIMIT"
         if all(c.exit_status_ready() and not c.recv_ready() and not c.recv_stderr_ready() for c in channels.values()):
             break
@@ -81,7 +84,7 @@ def mpi_run(clients, hosts, executable, root, label, seconds=110, emit=True):
             if data:
                 result["output"] += "[" + name + ":" + suffix + "]\n" + data[:16000].decode("utf-8", "replace")
         channel.close()
-    result["launch_complete"] = set(channels) == {"main", "proxy0", "proxy1"}
+    result["launch_complete"] = set(channels) == {"main", *(f"proxy{i}" for i in range(len(hosts)))}
     (root / (label + "-summary.json")).write_text(json.dumps(result, ensure_ascii=False, indent=2))
     if emit:
         print(json.dumps(result, ensure_ascii=False))
