@@ -74,7 +74,7 @@ def main():
     p = subprocess.run(pre + ['root@90.90.93.81', '/usr/bin/python3 -'], input=code,
                        capture_output=True, text=True, timeout=3200)
     pathlib.Path('mx-input-dbef-build.transport.log').write_text(p.stdout + p.stderr)
-    assert p.returncode == 0, 'Recovery interrupted; inspect receipt before any further action'
+    assert p.returncode == 0, 'Build stopped; inspect saved receipt before any retry: '+p.stderr[-1800:]
     result = json.loads(p.stdout.splitlines()[-1])
     pathlib.Path('mx-input-dbef-build-result.json').write_text(json.dumps(result, indent=2))
     print(json.dumps(result))
