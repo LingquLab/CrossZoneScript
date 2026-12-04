@@ -12,7 +12,7 @@ def git(p,*args):return subprocess.check_output(['git','-C',str(p),*args],text=T
 def sha(p):return hashlib.sha256(p.read_bytes()).hexdigest()
 save()
 try:
- data=sys.stdin.buffer.read();assert hashlib.sha256(data).hexdigest()==BUNDLE_SHA;(R/'candidate.bundle').write_bytes(data)
+ data=BUNDLE_BYTES;assert hashlib.sha256(data).hexdigest()==BUNDLE_SHA;(R/'candidate.bundle').write_bytes(data)
  src=R/'source';run('clone',['git','clone','--no-checkout',R/'candidate.bundle',src]);run('checkout',['git','-C',src,'checkout','--detach',REV]);assert git(src,'rev-parse','HEAD')==REV
  pins={}
  for name in ['shmem','catlass','deep_jit','fmt']:
