@@ -56,6 +56,7 @@ ACTIONS = {'focused-build': ('focused_build_remote.py', 1100),
            'inspect-weekly93-aicpu-provenance': ('weekly93_failure_remote.py', 210),
            'inspect-weekly93-aicpu-packages': ('weekly93_failure_remote.py', 240),
            'inspect-weekly93-aicpu-loader': ('weekly93_failure_remote.py', 240),
+           'inspect-weekly93-package-paths': ('weekly93_package_path_remote.py', 150),
            'inspect-jit': ('inspect_jit_remote.py', 90),
            'probe-jit-toolchain': ('probe_jit_toolchain_remote.py', 510),
            'probe-jit-toolchain-env': ('probe_jit_toolchain_remote.py', 510),
@@ -81,7 +82,10 @@ def main():
     env = dict(os.environ)
     env['PATH'] = str(Path(context['ssh']).parent) + os.pathsep + env.get('PATH', '')
     source = Path(__file__).with_name(filename).read_bytes()
-    if action == 'recover-ep16-weekly93-collective':
+    if action == 'inspect-weekly93-package-paths':
+        node = Path(__file__).with_name('weekly93_package_path_node.py').read_text(encoding='utf-8')
+        source = ('NODE_SOURCE=' + repr(node) + '\n').encode() + source
+    elif action == 'recover-ep16-weekly93-collective':
         scripts = Path(__file__).resolve().parent
         prefix = 'NODE_SOURCE=' + repr((scripts / 'recover_collective16_node.py').read_text(encoding='utf-8')) + '\n'
         prefix += 'VALIDATOR_SOURCE=' + repr((scripts / 'collective_saved_validation.py').read_text(encoding='utf-8')) + '\n'
