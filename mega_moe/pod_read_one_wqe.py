@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
 # Copyright (c) 2026 TileXR Project.
 """构建单 WQE 探针，在 Pod 索引 4–7 之间选择两台主机验证 READ/single。"""
+from concurrent.futures import ThreadPoolExecutor
 import json
 import logging
 from pathlib import Path
 import re
 import shlex
 import sys
+import time
 
 from pod_common import connect, credentials
 from pod_deploy_build import REMOTE, REVISION, ROOT, main as build
@@ -16,9 +18,8 @@ from pod_stage_read_runtime import main as deploy
 
 DEVICE_CANDIDATES = tuple(range(8))
 HOST_CANDIDATES = {
-    7: (1, 0, 2, 3, 4, 5, 6, 7),
-    6: (4, 5, 6, 7),
     4: DEVICE_CANDIDATES,
+    7: (1, 0, 2, 3, 4, 5, 6, 7),
     5: DEVICE_CANDIDATES,
 }
 PORT = 45948
@@ -68,29 +69,43 @@ print(json.dumps(reports))
     return remote_json(client, f"candidates = {tuple(candidates)!r}\n" + probe, cann=False)
 
 
-def select_hosts(clients):
-    indices, devices = [], []
-    for index, candidates in HOST_CANDIDATES.items():
-        client = None
+def probe_host(index, client):
+    candidates = HOST_CANDIDATES[index]
+    try:
+        reports = occupancy(client, candidates[:4])
+        if reports[-1]["state"] != "idle":
+            reports += occupancy(client, candidates[4:])
+        print(json.dumps({"host_index": index, "occupancy": reports}))
+        selected = reports[-1]
+        return selected["device"] if selected["state"] == "idle" else None
+    except Exception as exc:
+        print(json.dumps({"host_index": index, "probe_error": type(exc).__name__}))
+        return None
+
+
+def select_hosts(open_clients):
+    for index in HOST_CANDIDATES:
         try:
-            client = connect(index)
-            reports = occupancy(client, candidates[:4])
-            if len(candidates) > 4 and reports[-1]["state"] != "idle":
-                reports += occupancy(client, candidates[4:])
-            print(json.dumps({"host_index": index, "occupancy": reports}))
-            selected = reports[-1]
-            if selected["state"] == "idle":
-                indices.append(index)
-                devices.append(selected["device"])
-                clients.append(client)
-                client = None
+            open_clients[index] = connect(index)
         except Exception as exc:
             print(json.dumps({"host_index": index, "probe_error": type(exc).__name__}))
-        finally:
-            if client is not None:
-                client.close()
-        if len(indices) == 2:
-            return indices, devices
+    if len(open_clients) < 2:
+        raise RuntimeError("TWO_REACHABLE_POD_HOSTS_NOT_FOUND")
+
+    deadline = time.monotonic() + 120
+    with ThreadPoolExecutor(max_workers=len(open_clients)) as pool:
+        while True:
+            tasks = [(index, pool.submit(probe_host, index, client))
+                     for index, client in open_clients.items()]
+            available = [(index, task.result()) for index, task in tasks]
+            pair = [(index, device) for index, device in available if device is not None][:2]
+            if len(pair) == 2:
+                indices, devices = zip(*pair)
+                return indices, devices, [open_clients[index] for index in indices]
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            time.sleep(min(5, remaining))
     raise RuntimeError("TWO_IDLE_POD_HOSTS_NOT_FOUND")
 
 
@@ -104,7 +119,7 @@ def main():
     ROOT.mkdir(parents=True, exist_ok=True)
     old = Path.cwd().parent / "9892bfb4-9139-485f-b1c8-82657febd9e8"
     sys.path.insert(0, str(old / "urma-bench" / "ssh-deps"))
-    clients = []
+    open_clients = {}
     indices, devices = [], []
     stage, label = "previous_run", ""
     try:
@@ -120,7 +135,7 @@ def main():
                 raise RuntimeError("PREVIOUS_MPI_TERMINATION_UNCONFIRMED")
         stage = "select_hosts"
         assert not (ROOT / "read-attempt.json").exists()
-        indices, devices = select_hosts(clients)
+        indices, devices, clients = select_hosts(open_clients)
         inventory = credentials()[0]
         hosts = [inventory[index] for index in indices]
         print(json.dumps({"selected_host_indices": indices, "devices": devices}))
@@ -187,7 +202,7 @@ def main():
         print(json.dumps(result))
         return 2
     finally:
-        for client in clients:
+        for client in open_clients.values():
             client.close()
 
 
