@@ -110,8 +110,21 @@ def diagnose(options):
     log=root/'test.log';result=dict(ok=True,log_exists=log.is_file(),directory=str(root))
     if log.is_file():
         lines=log.read_text(errors='replace').splitlines()
-        selected=[line[:550] for line in lines if any(v in line for v in ('Error','error:','Traceback','timeout','errorCode=','EI00','ERR0'))]
-        result.update(bytes=log.stat().st_size,diagnostics=selected[-12:],frames=[v[:450] for v in lines if v.lstrip().startswith('File ')][-9:])
+        selected=[line[:550] for line in lines if any(v in line for v in ('Error','error:','Traceback','timeout','errorCode=','EI00','ERR0','retCode=','E39999','EE9999','failed:','HCCL','hccl'))]
+        result.update(bytes=log.stat().st_size,diagnostics=selected[-18:],frames=[v[:450] for v in lines if v.lstrip().startswith('File ')][-9:])
+    if options['node_rank'] in (0,2) and log.is_file():
+        import re
+        pids=set(re.findall(r'PID[:=\s]+(\d+)',log.read_text(errors='replace')))
+        packet=[]
+        for folder in (Path('/root/ascend/log/debug/plog'),Path('/root/ascend/log/run/plog')):
+            for file in sorted(folder.glob('*.log')):
+                if len(packet)>=2:break
+                if abs(file.stat().st_mtime-log.stat().st_mtime)>180 or not any(pid in file.name for pid in pids):continue
+                with file.open('rb') as stream:
+                    stream.seek(max(0,file.stat().st_size-1048576))
+                    errors=[line[:650] for line in stream.read().decode(errors='replace').splitlines() if '[ERROR]' in line]
+                if errors:packet.append(dict(path=str(file),first_errors=errors[:6]))
+        result['plogs']=packet
     return result
 
 
