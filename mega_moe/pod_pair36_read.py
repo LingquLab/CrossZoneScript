@@ -92,6 +92,14 @@ def main():
     occupancy = []
     stage, label = "connect", ""
     try:
+        stage = "prior_attempt"
+        prior_failure = ROOT / "pair36-read-failure.json"
+        if prior_failure.is_file():
+            prior = json.loads(prior_failure.read_text(encoding="utf-8"))
+            print(json.dumps({"prior_stage": prior.get("stage"), "prior_occupancy": prior.get("occupancy", [])[-6:]}))
+        if (ROOT / "pair36-read-attempt.json").exists() or (ROOT / "pair36-read-13-k4-single-summary.json").exists():
+            raise RuntimeError("PREVIOUS_READ_LAUNCH_RECORDED")
+        stage = "connect"
         hosts = [credentials()[0][i] for i in INDICES]
         for index in INDICES:
             clients.append(connect(index))
