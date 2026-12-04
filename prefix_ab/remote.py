@@ -5,6 +5,8 @@ import hashlib
 import io
 import json
 import os
+import re
+import datetime
 from pathlib import Path
 import struct
 import subprocess
@@ -153,6 +155,41 @@ def preflight_diagnose(options):
     selected = [line[:500] for line in lines if any(word in line for word in
         ('Error', 'error', 'Traceback', 'File ', 'AssertionError', 'EP64_HCCL_MIN_OK'))]
     return dict(ok=True, log=str(log), bytes=log.stat().st_size, diagnostics=selected[-16:])
+
+
+
+def runtime_diagnose(options):
+    probe = Path('/deepep-test/prefix-ab') / options['experiment_id'] / 'hccl-preflight.log'
+    text = probe.read_text(errors='replace')
+    pids = set(re.findall(r'PID[:= ]+(\d+)', text))
+    start = datetime.datetime(2026, 12, 4, 11, 58, tzinfo=datetime.timezone.utc).timestamp()
+    end = start + 180
+    roots = [Path('/root/ascend/log'), Path('/var/log/npu'), Path('/var/log/ascend')]
+    topology, candidates = [], []
+    for root in roots:
+        if not root.is_dir():
+            continue
+        topology.append(dict(root=str(root), children=sorted(p.name for p in root.iterdir())[:20]))
+        count = 0
+        for directory, dirs, names in os.walk(root):
+            dirs.sort()
+            count += 1
+            if count > 300:
+                break
+            for name in sorted(names):
+                path = Path(directory) / name
+                if path.is_file() and any(pid in name for pid in pids) and start <= path.stat().st_mtime <= end:
+                    candidates.append(path)
+    evidence = []
+    for path in sorted(candidates)[:12]:
+        with path.open('rb') as stream:
+            stream.seek(max(0, path.stat().st_size - 524288))
+            lines = stream.read().decode(errors='replace').splitlines()
+        matches = [line[:700] for line in lines if ('11:58:' in line or '11:59:' in line)
+                   and any(word in line.lower() for word in ('error', 'failed', '0x2a', 'exception'))]
+        evidence.append(dict(path=str(path), bytes=path.stat().st_size, first_errors=matches[:12]))
+    return dict(ok=True, read_only=True, pid_count=len(pids), topology=topology,
+                matching_files=len(candidates), evidence=evidence)
 
 
 def run(options):
