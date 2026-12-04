@@ -43,18 +43,18 @@ print(json.dumps({"output": str(output), "cases": cases, "tail": [line[:260] for
 """
 
 
-def main():
+def main(timeout=12):
     logging.getLogger("paramiko").disabled = True
     logging.getLogger("paramiko.transport").disabled = True
     store = Path(os.environ["LOCALAPPDATA"]) / "GreenSSH" / "credentials.dpapi"
     credentials = json.loads(dpapi_transform(store.read_bytes(), encrypt=False))
-    command = shlex.join(["timeout", "12", "python3", "-c", PROBE, DEPLOYMENT])
+    command = shlex.join(["timeout", str(timeout), "python3", "-c", PROBE, DEPLOYMENT])
     errors = []
     for host in (FIRST, SECOND):
         try:
             with connect(host, credentials[host]) as client:
                 remote = command if host == FIRST else shlex.join(["ssh", *SSH_OPTIONS, FIRST, command])
-                exit_code, output = run(client, remote, 25)
+                exit_code, output = run(client, remote, timeout + 13)
             print(output.strip(), file=sys.stderr if exit_code else sys.stdout)
             return int(bool(exit_code))
         except (OSError, paramiko.SSHException) as error:
