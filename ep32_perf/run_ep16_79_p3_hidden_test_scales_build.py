@@ -4,7 +4,7 @@ def main():
  here=pathlib.Path(__file__).parent;logs=pathlib.Path('ep16-79-p3-hidden-test-scales-build');logs.mkdir(exist_ok=False)
  actions=[('Hidden_BS32','run_ep16_79_fixed_candidate_bs32.py','P3Hidden',1700),('Scales_build','run_ep16_79_next_candidate_build.py','P3Scales',2600)]
  def run(action):
-  name,entry,stage,limit=action;argfile=(logs/(name+'.args.json')).resolve();argfile.write_text(json.dumps({'stage':stage}))
+  name,entry,stage,limit=action;argfile=(logs/(name+'.args.json')).resolve();argfile.write_text(json.dumps({'stage':stage,'concurrent_build_policy':'Scales independent build scheduled on CPUs252-255 nice15 during Hidden test; memory/IO contention possible'}))
   p=subprocess.run([sys.executable,str(here/entry),'--args-file',str(argfile)],capture_output=True,text=True,timeout=limit)
   (logs/(name+'.transport.log')).write_text(p.stdout+p.stderr)
   obj=json.loads(p.stdout.splitlines()[-1]) if p.stdout.strip() else {'status':'NO_SUMMARY','error':p.stderr[-400:]};(logs/(name+'.result.json')).write_text(json.dumps(obj,indent=2))
