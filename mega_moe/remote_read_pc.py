@@ -37,9 +37,15 @@ def inspect(path):
     content = path.read_bytes()[offset:offset + size]
     if len(content) != size:
         raise RuntimeError("TEXT_RANGE_INVALID")
-    return {"text_address": addr, "text_size": size, "text_sha256": hashlib.sha256(content).hexdigest(),
-            "entry_address": int(symbol[1], 16), "entry_size": int(symbol[2]),
+    entry_address, entry_size = int(symbol[1], 16), int(symbol[2])
+    start = entry_address - addr
+    if start < 0 or start + entry_size > size:
+        raise RuntimeError("ENTRY_SYMBOL_OUTSIDE_TEXT")
+    info = {"text_address": addr, "text_size": size, "text_sha256": hashlib.sha256(content).hexdigest(),
+            "entry_address": entry_address, "entry_size": entry_size,
+            "entry_code_sha256": hashlib.sha256(content[start:start + entry_size]).hexdigest(),
             "has_debug_line": bool(re.search(r"\s\.(?:z?debug_line)\s", p.stdout))}
+    return info, content
 
 
 def tools(names):
@@ -54,6 +60,12 @@ def locations(path, pc):
         r = call([addr2line, "-f", "-C", "-i", "-e", path, hex(pc)])
         if r.returncode == 0 and re.search(r"\.\w+:[1-9]\d*", r.stdout):
             return {"tool": addr2line, "lines": r.stdout.splitlines()[:10]}
+    r = call(["readelf", "-W", "--debug-dump=decodedline", path], seconds=20)
+    if r.returncode == 0:
+        records = re.findall(r"^\s*(\S+\.(?:cpp|h|hpp))\s+(\d+)\s+(0x[0-9a-f]+|0)\b", r.stdout, re.M | re.I)
+        exact = [{"file": name, "line": int(line)} for name, line, address in records if int(address, 0) == pc]
+        if exact:
+            return {"tool": "readelf --debug-dump=decodedline", "records": exact[:6]}
     return None
 
 
@@ -93,7 +105,7 @@ def recorded_command(target, marker, required_option):
     return shlex.split(cwd)[1], argv
 
 
-def build_debug(report):
+def build_debug(report, flag):
     directory = Path(tempfile.mkdtemp(prefix="read-pc-", dir=BUILD))
     report["debug_output_dir"] = str(directory)
     cwd, argv = recorded_command("tilexr_urma_coalesce_cc", "kernel.cpp", " -c ")
@@ -103,7 +115,7 @@ def build_debug(report):
         raise RuntimeError("ORIGINAL_COMPILE_OBJECT_UNAVAILABLE")
     debug_obj = directory / "kernel.debug.o"
     argv[output_index] = str(debug_obj)
-    compile_args = [value for value in argv if value != "-g0"] + ["-g"]
+    compile_args = [value for value in argv if value != "-g0"] + [flag]
     compiler = call([argv[0], "--version"])
     report["compiler"] = {"path": argv[0], "version": compiler.stdout.splitlines()[:2]}
     r = call(compile_args, cwd, 70)
@@ -134,7 +146,7 @@ def main():
         report["build_output_sha256"] = hashlib.sha256(LINKED.read_bytes()).hexdigest()
         if report["installed_sha256"] != DIGEST or report["build_output_sha256"] != DIGEST:
             raise RuntimeError("KERNEL_ARTIFACT_HASH_MISMATCH")
-        original = inspect(INSTALLED)
+        original, original_text = inspect(INSTALLED)
         report["installed_elf"] = original
         if original["text_address"] != original["entry_address"]:
             raise RuntimeError("PC_BASE_AMBIGUOUS_TEXT_VS_ENTRY")
@@ -146,14 +158,31 @@ def main():
         report["disassembly"] = disassemble(INSTALLED, pc)
         location = locations(INSTALLED, pc) if original["has_debug_line"] else None
         if location is None:
-            debug = build_debug(report)
-            if debug is not None:
-                info = inspect(debug)
-                report["debug_elf"] = info
-                fields = ("text_address", "text_size", "text_sha256", "entry_address", "entry_size")
-                report["debug_text_and_symbol_match"] = all(info[key] == original[key] for key in fields)
-                if report["debug_text_and_symbol_match"]:
+            builds = []
+            full_debug = BUILD / "read-pc-d2rw9b32/tilexr_urma_coalesce.debug.o"
+            if full_debug.is_file():
+                builds.append(("-g", full_debug, {}))
+            report["debug_variants"] = []
+            line_tables = {}
+            builds.append(("-gline-tables-only", build_debug(line_tables, "-gline-tables-only"), line_tables))
+            fields = ("text_address", "entry_address", "entry_size", "entry_code_sha256")
+            for flag, debug, attempt in builds:
+                attempt["flag"] = flag
+                report["debug_variants"].append(attempt)
+                if debug is None:
+                    continue
+                info, debug_text = inspect(debug)
+                attempt["elf"] = info
+                attempt["exact_text_match"] = debug_text == original_text
+                attempt["entire_loaded_text_matches_prefix"] = debug_text.startswith(original_text)
+                attempt["entry_address_size_and_bytes_match"] = all(info[key] == original[key] for key in fields)
+                attempt["difference_offsets_in_text"] = [hex(i) for i, (a, b) in
+                                                         enumerate(zip(original_text, debug_text)) if a != b][:8]
+                if attempt["entire_loaded_text_matches_prefix"] and attempt["entry_address_size_and_bytes_match"]:
                     location = locations(debug, pc)
+                    if location is not None:
+                        location["debug_flag"] = flag
+                        break
         if location is not None:
             report.update(status="SOURCE_LOCATION_FOUND", source_location=location)
     except Exception as exc:
