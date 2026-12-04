@@ -21,7 +21,7 @@ from pathlib import Path
 import re
 import sys
 
-case = Path(sys.argv[1]) / "diagnostic-fullmesh-smoke/fullmesh-read-simt-sge1-sq0-wrap0"
+case = Path(sys.argv[1]) / "diagnostic/fullmesh-read-simt-sge1-sq0-wrap0"
 rows = {}
 for log in sorted(case.glob("rank*.log")):
     text = log.read_text(errors="replace")
@@ -71,7 +71,7 @@ python3 - <<'PY'
 from pathlib import Path
 import re
 pattern = re.compile(r"TRACE rank=[01] (?:staged_diff=-?\d+ submitted_head=\d+|read_payload=[01])")
-case = Path("diagnostic-fullmesh-smoke/fullmesh-read-simt-sge1-sq0-wrap0")
+case = Path("diagnostic/fullmesh-read-simt-sge1-sq0-wrap0")
 for p in sorted(case.glob("rank*.log")):
     for line in p.read_text(errors="replace").splitlines():
         if pattern.fullmatch(line):
