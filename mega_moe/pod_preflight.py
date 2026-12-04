@@ -10,7 +10,7 @@ import subprocess
 import sys
 
 
-def main():
+def main(remote_name="remote_preflight.py", label="password-preflight"):
     logging.disable(logging.CRITICAL)
     root = Path.cwd() / "urma-bench"
     root.mkdir(exist_ok=True)
@@ -54,7 +54,7 @@ def main():
     if len(hosts) != 8 or len(set(hosts)) != 8 or not user or not password:
         print("POD_CONFIG_VALIDATION_FAILED")
         return 2
-    source = Path(__file__).with_name("remote_preflight.py").read_bytes()
+    source = Path(__file__).with_name(remote_name).read_bytes()
 
     def collect(index):
         client = paramiko.SSHClient()
@@ -73,8 +73,8 @@ def main():
             output = stdout.read(131073)
             errors = stderr.read(8193)
             code = stdout.channel.recv_exit_status()
-            (root / ("password-preflight-host%d.stdout.json" % index)).write_bytes(output)
-            (root / ("password-preflight-host%d.stderr.log" % index)).write_bytes(errors)
+            (root / (label + "-host%d.stdout.json" % index)).write_bytes(output)
+            (root / (label + "-host%d.stderr.log" % index)).write_bytes(errors)
             row["remote_exit"] = code
             if code != 0 or len(output) > 131072 or errors:
                 row["stage"] = "remote_collection"
@@ -90,7 +90,7 @@ def main():
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
         rows = list(pool.map(collect, [0, 1]))
-    (root / "password-preflight-summary.json").write_text(json.dumps(rows, ensure_ascii=False, indent=2), encoding="utf-8")
+    (root / (label + "-summary.json")).write_text(json.dumps(rows, ensure_ascii=False, indent=2), encoding="utf-8")
     for row in rows:
         print(json.dumps(row, ensure_ascii=False))
     return 0 if all(row["collection_status"] == "PASS" for row in rows) else 3
