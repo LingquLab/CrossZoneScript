@@ -30,7 +30,7 @@ def saved_output(root, label):
     return "\n".join(p.read_text(encoding="utf-8", errors="replace") for p in sorted(root.glob(label + "-*.log")))
 
 
-def measure_read(root, label, rows, k, submit, repeats):
+def measure_read(root, label, rows, k, submit, repeats, *, cqes=1, revision=REVISION):
     text = saved_output(root, label)
 
     def records(name):
@@ -50,14 +50,14 @@ def measure_read(root, label, rows, k, submit, repeats):
     active = [s for s in samples if s["rows"]]
     assert len(active) == repeats and len({s["rank"] for s in active}) == 1
     assert all(s["rows"] == rows and s["active_aiv"] == 1 and
-               (s["wqes"], s["bb"], s["doorbells"], s["cqes"]) == (wqe, wqe, doorbells, 1) for s in active)
+               (s["wqes"], s["bb"], s["doorbells"], s["cqes"]) == (wqe, wqe, doorbells, cqes) for s in active)
     assert all(not s["aligned"] and s["startDeltaNs"] is None for s in samples)
     assert all(t["cross_node_bytes"] == rows * 5280 and not t["aligned"] and
                t["start_spread_ns"] is None and t["elapsed_ns"] > 0 for t in totals)
-    return {"case": label, "revision": REVISION, "status": "PASS", "rows": rows, "k": k, "submit": submit,
+    return {"case": label, "revision": revision, "status": "PASS", "rows": rows, "k": k, "submit": submit,
             "verified_samples_per_rank": repeats, "data_and_guard": "PASS", "clock_precision_ns": None,
             "active_rank": active[0]["rank"], "active_aiv": 1, "wqes": wqe, "bb": wqe,
-            "doorbells": doorbells, "cqes": 1, "rows_per_wqe": active[0]["rows_per_wqe"],
+            "doorbells": doorbells, "cqes": cqes, "rows_per_wqe": active[0]["rows_per_wqe"],
             "full_packet_fraction": active[0]["full_packet_fraction"],
             "cross_node_GBps_p50_unaligned": statistics.median(t["cross_node_GBps"] for t in totals),
             "elapsed_ns_p50_unaligned": statistics.median(t["elapsed_ns"] for t in totals),
