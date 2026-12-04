@@ -15,7 +15,7 @@ sys.path.insert(0, str(HERE.parent / 'route_allgather'))
 from prepare import HOSTS, connect, execute
 from run import IDLE
 
-STATE = Path('evidence/prefix-ab-crlf')
+STATE = Path('evidence/prefix-ab-final')
 
 
 def call(host, action, options):
@@ -78,7 +78,8 @@ if __name__ == '__main__':
         (STATE / 'experiment.json').write_text(json.dumps(identity))
         result = call(HOSTS[0], 'prepare', {**identity, 'manifest': manifest,
                       'header': (HERE/'extracted_mega_moe.hpp').read_text(),
-                      'benchmark': (HERE/'benchmark.py').read_text()})
+                      'benchmark': (HERE/'benchmark.py').read_text(),
+                      'probe': (HERE/'hccl_probe.py').read_text()})
         (STATE / 'prepare.json').write_text(json.dumps(result, indent=2))
         assert result.get('ok'), 'Preparation failed; read saved evidence before retrying'
     else:
@@ -89,7 +90,15 @@ if __name__ == '__main__':
             result['all_ok'] = all(r.get('ok') for r in result['results'])
             (STATE / 'deploy.json').write_text(json.dumps(result, indent=2))
             assert result['all_ok'], 'Deployment failed'
+        elif action == 'preflight':
+            assert json.loads((STATE / 'deploy.json').read_text())['all_ok']
+            wait_idle()
+            rows = parallel('preflight', identity)
+            result = dict(**identity, results=rows, all_ok=all(r.get('ok') for r in rows))
+            (STATE / 'preflight.json').write_text(json.dumps(result, indent=2))
+            assert result['all_ok'], 'Minimum collective failed; measured blocks not started'
         elif action == 'block':
+            assert json.loads((STATE / 'preflight.json').read_text())['all_ok']
             assert json.loads((STATE / 'deploy.json').read_text())['all_ok']
             block = options['block']
             assert isinstance(block, int) and 0 <= block < 4

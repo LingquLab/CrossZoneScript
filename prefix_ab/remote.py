@@ -83,6 +83,10 @@ def prepare(options):
     compile(benchmark, 'benchmark.py', 'exec')
     (root / 'benchmark.py').write_bytes(benchmark)
     manifest['benchmark_sha256'] = sha(benchmark)
+    probe = options['probe'].encode()
+    compile(probe, 'hccl_probe.py', 'exec')
+    (root / 'hccl_probe.py').write_bytes(probe)
+    manifest['probe_sha256'] = sha(probe)
     manifest['experiment_id'] = options['experiment_id']
     (root / 'manifest.json').write_text(json.dumps(manifest, indent=2))
     native = next(n for n in manifest['A']['runtime_hashes'] if n.startswith('_C.') and n.endswith('.so'))
@@ -123,6 +127,22 @@ def audit(options):
         counts[arm] = len(manifest[arm]['runtime_hashes'])
     assert sha((root / 'benchmark.py').read_bytes()) == manifest['benchmark_sha256']
     return dict(ok=True, verified_files=counts)
+
+
+def preflight(options):
+    experiment, node = options['experiment_id'], options['node_rank']
+    root = ROOT / experiment
+    local = Path('/deepep-test/prefix-ab') / experiment
+    log = local / 'hccl-preflight.log'
+    assert not log.exists(), 'Inspect an existing probe instead of replaying'
+    command = setup() + '\n'.join([
+        f'export MASTER_ADDR=141.61.54.180 MASTER_PORT=30022 WORLD_SIZE=8 RANK={node}',
+        f'exec timeout --signal=TERM --kill-after=15s 180 {local}/A/bin/python -u {root}/hccl_probe.py',
+    ])
+    with log.open('w') as stream:
+        p = subprocess.run(['bash', '-lc', command], stdout=stream, stderr=subprocess.STDOUT, timeout=210)
+    return dict(ok=p.returncode == 0 and 'EP64_HCCL_MIN_OK' in log.read_text(errors='replace'),
+                exit_code=p.returncode, log=str(log))
 
 
 def run(options):
