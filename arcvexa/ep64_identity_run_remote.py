@@ -18,9 +18,14 @@ RECEIPT = ROOT / 'run/scripts/ep64-identity-run-result.json'
 
 
 def main():
-    assert not RECEIPT.exists(), 'prior_identity_run_requires_read_only_inspection'
-    assert (ROOT / 'REVISION').read_text().strip() == '323e1f5942b7cfb3eb856fc8c3a21f3881f2c151'
     stamp = datetime.datetime.now().strftime('%Y%m%d_%H%M%S')
+    if RECEIPT.exists():
+        assert globals().get('RESUME_PREFLIGHT', False), 'prior_identity_run_requires_read_only_inspection'
+        prior = json.loads(RECEIPT.read_text())
+        assert prior['failed_stage'] == 'preflight' and prior['tests_started'] is False
+        assert not prior.get('launch_attempted') and not prior.get('controller_pid')
+        RECEIPT.rename(RECEIPT.with_name('ep64-identity-run-previous-' + stamp + '.json'))
+    assert (ROOT / 'REVISION').read_text().strip() == '323e1f5942b7cfb3eb856fc8c3a21f3881f2c151'
     output = ROOT / 'run' / ('ep64-identity-' + stamp)
     log_path = ROOT / 'run/scripts' / ('ep64-identity_' + stamp + '.log')
     report = dict(status='failed', tests_started=False, npu_tests_run=False, output=str(output), log=str(log_path),
@@ -31,13 +36,15 @@ def main():
     def checkpoint():
         RECEIPT.write_text(json.dumps(report, indent=2))
     def inspect(host, prerequisites=True):
-        code = 'STATUS_SOURCE=' + repr(STATUS_SOURCE) + '\nPREREQUISITES=' + repr(prerequisites) + '\n' + PROBE
+        wait = globals().get('WAIT_OCCUPANCY', 0) if prerequisites else 0
+        code = ('STATUS_SOURCE=' + repr(STATUS_SOURCE) + '\nPREREQUISITES=' + repr(prerequisites)
+                + '\nWAIT_OCCUPANCY=' + repr(wait) + '\n' + PROBE)
         argv = [PYTHON, '-B', '-c', code]
         if host != HOSTS[0]:
             import shlex
             argv = ['ssh', '-T', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=8', 'root@' + host, shlex.join(argv)]
         try:
-            p = subprocess.run(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=75)
+            p = subprocess.run(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=wait + 75)
             if p.returncode == 0:
                 return dict(host=host, **json.loads(p.stdout))
             return dict(host=host, inspection_complete=False, exit_code=p.returncode)
@@ -51,6 +58,14 @@ def main():
         checkpoint()
         assert all(r.get('inspection_complete') and r.get('safe_to_use') and r.get('runtime_ready')
                    and r.get('jit_toolkit_ready') for r in report['preflight']), 'preflight_not_ready_no_test_started'
+        if globals().get('WAIT_OCCUPANCY', 0):
+            report['wait_preflight'] = report['preflight']
+            globals()['WAIT_OCCUPANCY'] = 0
+            # 各机等待可能先后结束；启动前统一重查，避免使用较早的空闲结果。
+            report['preflight'] = inspect_all(True)
+            checkpoint()
+            assert all(r.get('inspection_complete') and r.get('safe_to_use') and r.get('runtime_ready')
+                       and r.get('jit_toolkit_ready') for r in report['preflight']), 'final_occupancy_not_ready_no_test_started'
         port = 29641
         for candidate in range(port, port + 3):
             with socket.socket() as sock:
@@ -144,7 +159,7 @@ import json,subprocess,sys
 from pathlib import Path
 root=Path('/home/c00996840/ai/ArcVexa')
 inventory=dict(version=1,defaults=dict(devices=list(range(8)),probe_timeout_seconds=12),environments=[dict(name='ep64-local',ssh='local')])
-p=subprocess.run([sys.executable,'-B','-c',STATUS_SOURCE,'-'],input=json.dumps(inventory).encode(),stdout=subprocess.PIPE,stderr=subprocess.PIPE,timeout=60)
+p=subprocess.run([sys.executable,'-B','-c',STATUS_SOURCE,'-','--wait-timeout',str(WAIT_OCCUPANCY),'--interval','5'],input=json.dumps(inventory).encode(),stdout=subprocess.PIPE,stderr=subprocess.PIPE,timeout=WAIT_OCCUPANCY+60)
 occupancy=json.loads(p.stdout)
 devices=[dict(id=d['id'],state=d['state']) for e in occupancy['environments'] for d in e['devices']]
 row=dict(inspection_complete=True,devices=devices,safe_to_use=p.returncode==0 and occupancy.get('safe_to_use') is True and len(devices)==8)
