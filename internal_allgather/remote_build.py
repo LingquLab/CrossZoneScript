@@ -47,7 +47,8 @@ def offline_compile(source, artifact):
     arch = int(meta['compiler_options']['arch'])
     assert arch > 0
     includes = [word[2:] for word in shlex.split(meta['command']) if word.startswith('-I')]
-    sdk = [p for p in includes if 'asc-devkit' in p and Path(p).is_dir()]
+    sdk = [p for p in includes if (Path(p)/'c_api/asc_simd.h').is_file()
+           and (Path(p)/'simt_api/device_functions.h').is_file()]
     assert len(sdk) == 1, 'Cannot resolve the original target asc-devkit include'
     results = []
     for timer in (False, True):
@@ -112,6 +113,30 @@ def build(options):
         manifest['runtime_hashes'] = {n.removeprefix('deep_gemm/'):sha(package.read(n))
             for n in package.namelist() if n.startswith('deep_gemm/') and n.endswith(('.py','.hpp','.so'))}
     (artifact/'manifest.json').write_text(json.dumps(manifest, indent=2))
+    device = offline_compile(source, artifact)
+    result = dict(ok=True, candidate_commit=commit, artifact_directory=str(artifact),
+                  wheel=wheel.name, wheel_sha256=manifest['wheel_sha256'], cpu_tests=8,
+                  offline_device_compilations=device, npu_work_started=False)
+    (artifact/'build-result.json').write_text(json.dumps(result, indent=2))
+    return result
+
+
+
+def compile_only(options):
+    commit = options['candidate_commit']
+    artifact = SHARE / commit
+    source = Path('/deepep-test/internal-allgather-build') / commit
+    assert not (artifact/'build-result.json').exists()
+    assert not list(artifact.glob('offline-*')), 'Inspect existing compiler effects before any replay'
+    manifest = json.loads((artifact/'manifest.json').read_text())
+    wheel = artifact / manifest['wheel']
+    assert sha(wheel.read_bytes()) == manifest['wheel_sha256']
+    for name, digest in manifest['runtime_hashes'].items():
+        if name.endswith(('.hpp', '.py')):
+            assert sha((source/'deep_gemm'/name).read_bytes()) == digest, name
+    for test in ('test_megamoe_timer_cpu.py', 'test_megamoe_route_blocks_cpu.py'):
+        text = (artifact/(test+'.log')).read_text()
+        assert 'Ran 4 tests' in text and '\nOK' in text
     device = offline_compile(source, artifact)
     result = dict(ok=True, candidate_commit=commit, artifact_directory=str(artifact),
                   wheel=wheel.name, wheel_sha256=manifest['wheel_sha256'], cpu_tests=8,

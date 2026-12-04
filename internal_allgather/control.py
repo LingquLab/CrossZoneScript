@@ -19,10 +19,13 @@ if __name__ == '__main__':
     state = Path('evidence/internal-allgather')/manifest['candidate_commit']
     state.mkdir(parents=True, exist_ok=True)
     action = options['action']
-    assert action in ('build', 'diagnose')
+    assert action in ('build', 'diagnose', 'compile_only')
     if action == 'build':
         assert not (state/'build.started.json').exists(), 'Inspect saved build before any replay'
         (state/'build.started.json').write_text(json.dumps(manifest))
+    if action == 'compile_only':
+        assert not (state/'compile.started.json').exists(), 'Inspect compiler effects before replay'
+        (state/'compile.started.json').write_text(json.dumps(manifest))
     source = (HERE/'remote_build.py').read_text()
     compile(source, 'internal_route_build.py', 'exec')
     command = ('docker exec '+('-i ' if action == 'build' else '')
@@ -32,7 +35,7 @@ if __name__ == '__main__':
     try:
         result = dict(host=HOSTS[0], **execute(client, command,
             (HERE/manifest['archive']).read_bytes() if action == 'build' else None,
-            timeout=2100 if action == 'build' else 60))
+            timeout=2100 if action == 'build' else (1100 if action == 'compile_only' else 60)))
     finally:
         client.close()
     if action == 'diagnose':
