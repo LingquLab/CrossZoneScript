@@ -55,6 +55,7 @@ ACTIONS = {'focused-build': ('focused_build_remote.py', 1100),
            'inspect-ep64-weekly93-failure': ('weekly93_failure_remote.py', 210),
            'inspect-weekly93-aicpu-provenance': ('weekly93_failure_remote.py', 210),
            'inspect-weekly93-aicpu-packages': ('weekly93_failure_remote.py', 240),
+           'inspect-weekly93-aicpu-loader': ('weekly93_failure_remote.py', 240),
            'inspect-jit': ('inspect_jit_remote.py', 90),
            'probe-jit-toolchain': ('probe_jit_toolchain_remote.py', 510),
            'probe-jit-toolchain-env': ('probe_jit_toolchain_remote.py', 510),
@@ -86,13 +87,15 @@ def main():
         prefix += 'VALIDATOR_SOURCE=' + repr((scripts / 'collective_saved_validation.py').read_text(encoding='utf-8')) + '\n'
         prefix += 'STATUS_SOURCE=' + repr((scripts.parent / 'arcvexa/diagnostics/check_npu_status.py').read_text(encoding='utf-8')) + '\n'
         source = prefix.encode() + source
-    elif action in ('inspect-ep64-weekly93-failure', 'inspect-weekly93-aicpu-provenance', 'inspect-weekly93-aicpu-packages'):
+    elif action in ('inspect-ep64-weekly93-failure', 'inspect-weekly93-aicpu-provenance', 'inspect-weekly93-aicpu-packages', 'inspect-weekly93-aicpu-loader'):
         node = Path(__file__).with_name('weekly93_failure_node.py').read_text(encoding='utf-8')
         source = ('NODE_SOURCE=' + repr(node) + '\n').encode() + source
-        if action in ('inspect-weekly93-aicpu-provenance', 'inspect-weekly93-aicpu-packages'):
+        if action in ('inspect-weekly93-aicpu-provenance', 'inspect-weekly93-aicpu-packages', 'inspect-weekly93-aicpu-loader'):
             source = b'AICPU_PROVENANCE=True\n' + source
         if action == 'inspect-weekly93-aicpu-packages':
             source = b'AICPU_PACKAGE_DETAILS=True\n' + source
+        if action == 'inspect-weekly93-aicpu-loader':
+            source = b'AICPU_LOADER_DETAILS=True\n' + source
     elif action in ('debug-weekly93', 'resume-debug-weekly93'):
         scripts = Path(__file__).resolve().parent
         prefix = ''

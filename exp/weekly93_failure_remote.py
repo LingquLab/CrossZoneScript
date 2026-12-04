@@ -28,6 +28,8 @@ def main():
                     prefix += 'AICPU_PROVENANCE=True\nFOCUS_RANK=' + repr({'141.61.54.180':5, '141.61.54.176':11, '141.61.54.220':32}[host]) + '\n'
                     if globals().get('AICPU_PACKAGE_DETAILS', False):
                         prefix += 'AICPU_PACKAGE_DETAILS=True\n'
+                    if globals().get('AICPU_LOADER_DETAILS', False):
+                        prefix += 'AICPU_LOADER_DETAILS=True\n'
                 p = subprocess.run(argv, input=(prefix + NODE_SOURCE).encode(),
                                    stdout=subprocess.PIPE, stderr=log, timeout=130)
                 log.write(p.stdout)
@@ -73,6 +75,13 @@ def main():
             summaries[-1]['aicpu_context'] = [dict(kind=r['kind'], message=r['message'][:400]) for r in host + device]
             if globals().get('AICPU_PACKAGE_DETAILS', False):
                 summaries[-1]['aicpu_packages'] = row.get('aicpu_packages')
+            if globals().get('AICPU_LOADER_DETAILS', False):
+                summaries[-1]['kernel_search_roots'] = row.get('kernel_search_roots')
+                summaries[-1]['loader_context'] = [dict(kind=r['kind'], file=r['file'], message=r['message'])
+                    for kind in ('host', 'device') for r in [c for c in contexts if c['kind'] == kind][:8]]
+                summaries[-1]['device_binary_identity_established'] = False
+                for key in ('sdk_metadata', 'board_versions', 'device_mapping', 'current_ssh_environment_only', 'aicpu_context'):
+                    summaries[-1].pop(key, None)
     complete = all(row['status'] == 'passed' for row in details)
     report = dict(status='passed' if complete else 'failed', inspection_complete=complete, read_only=True,
         run_id=prior['run_id'], log_dir=str(folder), hosts=summaries, blue_hosts_used=False,

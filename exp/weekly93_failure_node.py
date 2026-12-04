@@ -148,12 +148,22 @@ def main():
                 if not path.is_file():
                     continue
                 raw, cut = tail(path)
+                if globals().get('AICPU_LOADER_DETAILS', False) and rank['rank'] == FOCUS_RANK:
+                    # 保留加载阶段的文件开头，不能只从失败后的尾部寻找库来源。
+                    with path.open('rb') as stream:
+                        head = stream.read(4194304).decode(errors='replace')
+                    raw = head + '\n' + raw if cut else raw
                 lines = raw.splitlines()
                 if globals().get('AICPU_PROVENANCE', False) and rank['rank'] == FOCUS_RANK:
                     pattern = r'libccl_kernel|scatter_aicpu|LoadAICPUKernel|LoadBinaryFromFile|AicpuTsThread|hostPhyId|devicePhyId|GetLocalDevIDByHostDevID|uniqueId|[Vv]ersion|notifyLoadType'
                     if globals().get('AICPU_PACKAGE_DETAILS', False):
                         pattern = r'LoadBinaryFromFile|ccl_kernel.json|[Aa]icpu.*(?:tar.gz|[Pp]ackage|[Pp]ath|[Ll]oad)|libccl_kernel|AicpuTsThread|[Ss]o[Pp]ath|[Ss]o [Pp]ath'
-                    matching = [line for line in lines if re.search(pattern, line)][:24]
+                    if globals().get('AICPU_LOADER_DETAILS', False):
+                        pattern = r'LoadBinaryFromFile|GetKernelFilePath|libccl_kernel|(?:dlopen|[Ss]o[Pp]ath|[Ss]o [Pp]ath)|package_loader.*(?:path|load|find)'
+                    matching = [line for line in lines if re.search(pattern, line)]
+                    if globals().get('AICPU_LOADER_DETAILS', False):
+                        matching.sort(key=lambda line: (not bool(re.search(r'LoadBinaryFromFile|GetKernelFilePath|/[^ ]*libccl|[Ss]o[Pp]ath', line)),))
+                    matching = list(dict.fromkeys(matching))[:24]
                     details.extend(dict(rank=rank['rank'], kind=kind, file=path.name, message=clean(line)) for line in matching)
                 selected = [(i, line) for i, line in enumerate(lines) if '[ERROR]' in line]
                 logs.append(dict(rank=rank['rank'], kind=kind, file=path.name, truncated=cut,
@@ -196,15 +206,22 @@ def main():
                 metadata.append(dict(path=relative, values=values[:10]))
         report['sdk_metadata'] = metadata
         kernels, seen, scanned = [], set(), 0
-        deadline = time.monotonic() + 20
         search_roots = [CANN / 'opp', CANN / 'aarch64-linux', Path('/home/Ascend/cann-9.2.0/opp'),
+                        Path('/home/Ascend/cann-9.2.0/aarch64-linux/devlib/device'),
                         Path('/usr/local/Ascend/driver/lib64')]
+        search_limits = []
         for search_root in search_roots:
             if not search_root.is_dir():
                 continue
-            for directory, _, names in os.walk(search_root, followlinks=False):
+            deadline = time.monotonic() + 8
+            root_scanned, limited = 0, False
+            for directory, subdirs, names in os.walk(search_root, followlinks=False):
+                if len(Path(directory).relative_to(search_root).parts) >= 10:
+                    subdirs[:] = []
                 scanned += len(names)
-                if time.monotonic() > deadline or scanned > 60000:
+                root_scanned += len(names)
+                if time.monotonic() > deadline or root_scanned > 20000:
+                    limited = True
                     break
                 for name in names:
                     if not re.search(r'(?:ccl|scatter_aicpu).*kernel.*\.(?:so|json)', name):
@@ -214,15 +231,20 @@ def main():
                     if not path.is_file() or resolved in seen or path.stat().st_size > 134217728:
                         continue
                     seen.add(resolved)
+                    payload = path.read_bytes()
                     kernels.append(dict(path=str(path), realpath=str(resolved), bytes=path.stat().st_size,
-                                        sha256=hashlib.sha256(path.read_bytes()).hexdigest()))
-                    if len(kernels) >= 16:
+                                        sha256=hashlib.sha256(payload).hexdigest(),
+                                        has_hccl_udi_text=b'hcclUdi' in payload if path.suffix == '.so' else None))
+                    if len(kernels) >= 32:
                         break
-                if len(kernels) >= 16:
+                if len(kernels) >= 32:
+                    limited = True
                     break
+            search_limits.append(dict(root=str(search_root), files_visited=root_scanned, limit_reached=limited))
         report['aicpu_kernel_candidates'] = kernels
         report['kernel_search_files_visited'] = scanned
-        report['kernel_search_limit_reached'] = time.monotonic() > deadline or scanned > 60000
+        report['kernel_search_limit_reached'] = any(row['limit_reached'] for row in search_limits)
+        report['kernel_search_roots'] = search_limits
         board = subprocess.run(['npu-smi', 'info', '-t', 'board', '-i', '0'],
                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=15)
         report['board_versions'] = [clean(line.strip()) for line in board.stdout.decode(errors='replace').splitlines()
