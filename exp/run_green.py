@@ -14,6 +14,7 @@ ACTIONS = {'focused-build': ('focused_build_remote.py', 1100),
            'deploy-benchmark': ('deploy_benchmark_remote.py', 1500),
            'deploy-benchmark-cxx17': ('deploy_benchmark_remote.py', 1500),
            'resume-benchmark-cxx17': ('deploy_benchmark_remote.py', 1500),
+           'inspect-occupants': ('inspect_occupants_remote.py', 120),
            'inspect-jit': ('inspect_jit_remote.py', 90),
            'probe-jit-toolchain': ('probe_jit_toolchain_remote.py', 510),
            'probe-jit-toolchain-env': ('probe_jit_toolchain_remote.py', 510),
@@ -53,6 +54,9 @@ def main():
     elif action == 'validate-cxx17-jit':
         status = (Path(__file__).resolve().parent.parent / 'arcvexa/diagnostics/check_npu_status.py').read_text(encoding='utf-8')
         source = ('STATUS_SOURCE=' + repr(status) + '\n').encode() + source
+    elif action == 'inspect-occupants':
+        probe = Path(__file__).with_name('inspect_occupants_node.py').read_text(encoding='utf-8')
+        source = ('OCCUPANT_SOURCE=' + repr(probe) + '\n').encode() + source
     elif action in ('deploy-benchmark', 'deploy-benchmark-cxx17', 'resume-benchmark-cxx17'):
         scripts = Path(__file__).resolve().parent
         prefix = ''
