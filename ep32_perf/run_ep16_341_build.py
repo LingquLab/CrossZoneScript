@@ -1,7 +1,7 @@
-import pathlib,subprocess,hashlib,runpy,json,shlex,base64
+import pathlib,subprocess,hashlib,runpy,json,shlex,base64,uuid
 REV='341e617c46f8d19836f71510d49685749d02a3e3'
 def main():
- w=pathlib.Path('ep16-341-source');w.mkdir();repo=w/'repo.git'
+ w=pathlib.Path('ep16-341-source-'+uuid.uuid4().hex[:12]);w.mkdir();repo=w/'repo.git'
  def git(args):
   p=subprocess.run(['git',*map(str,args)],capture_output=True,timeout=240)
   with (w/'git.log').open('ab') as f:f.write(p.stdout+p.stderr)
