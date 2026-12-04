@@ -29,6 +29,7 @@ ACTIONS = {'focused-build': ('focused_build_remote.py', 1100),
            'dispatch-smoke8-cann93': ('dispatch_smoke8_remote.py', 1320),
            'inspect-smoke8-cann93': ('inspect_cann93_smoke_remote.py', 150),
            'inspect-aicpu-cann93': ('inspect_cann93_aicpu_remote.py', 180),
+           'probe-collective-cann93': ('probe_cann93_collective_remote.py', 900),
            'dispatch-ep64': ('dispatch_ep64_remote.py', 1650),
            'inspect-jit': ('inspect_jit_remote.py', 90),
            'probe-jit-toolchain': ('probe_jit_toolchain_remote.py', 510),
@@ -55,7 +56,12 @@ def main():
     env = dict(os.environ)
     env['PATH'] = str(Path(context['ssh']).parent) + os.pathsep + env.get('PATH', '')
     source = Path(__file__).with_name(filename).read_bytes()
-    if action == 'build-cann93':
+    if action == 'probe-collective-cann93':
+        scripts = Path(__file__).resolve().parent
+        prefix = 'WORKER_SOURCE=' + repr((scripts / 'cann93_collective_worker.py').read_text(encoding='utf-8')) + '\n'
+        prefix += 'STATUS_SOURCE=' + repr((scripts.parent / 'arcvexa/diagnostics/check_npu_status.py').read_text(encoding='utf-8')) + '\n'
+        source = prefix.encode() + source
+    elif action == 'build-cann93':
         scripts = Path(__file__).resolve().parent
         prefix = 'FOCUSED_BUILD_SOURCE=' + repr((scripts / 'focused_build_remote.py').read_text(encoding='utf-8')) + '\n'
         prefix += 'HOST_PATCH_SOURCE=' + repr((scripts / 'vendor/hccl_ubmem_host.patch').read_text(encoding='utf-8')) + '\n'
