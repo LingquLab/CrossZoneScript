@@ -1,8 +1,8 @@
 {
-  "candidate_commit": "787f91e48b634bc24cadae1a97daecae2c599efe",
+  "candidate_commit": "1c4134d466bc30a07cbd8d9bb92a59b23bfe1f9b",
   "baseline_commit": "fc5a2b91695f26d8b25cae971d8bd2b4b757b91e",
   "archive": "candidate-src.tgz",
-  "archive_sha256": "25273985788384acd4d20dc5b27ff4a5047d64e6dff0d071b1bb1e686fee26b3",
+  "archive_sha256": "8380b11fff43e3074e658395be490b5feec9261e1079d0aa9cd221117ede3c33",
   "submodules": {
     "third-party/deep-jit": "18fe520b0473fc45d32d2f0e86923da707de19ab",
     "third-party/magic_enum": "b233b96e49d371bad00300f59b5ba581100b8745",
