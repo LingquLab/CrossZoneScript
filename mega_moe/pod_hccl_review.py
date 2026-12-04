@@ -12,9 +12,11 @@ from pathlib import Path
 import json,re,subprocess,os
 root=Path('/usr/local/Ascend/cann-9.2.0/tools/hccl_test')
 snippets=[]
-patterns=[r'check_result',r'MPI_(?:Allreduce|Reduce|Gather|Allgather)',r'checkResult|checkRet|check_result|CheckResult']
+patterns=[r'check_result:',r'MPI_(?:Allreduce|Reduce|Gather|Allgather)',r'checkResult|checkRet']
 for base in [root/'common',root/'opbase_test']:
     for p in sorted(base.rglob('*')):
+        if p.name == 'hccl_check_buf_init.cc':
+            continue
         if not p.is_file() or p.suffix not in {'.cpp','.cc','.c','.h','.hpp'} or p.stat().st_size>262144:
             continue
         lines=p.read_text(errors='replace').splitlines()
