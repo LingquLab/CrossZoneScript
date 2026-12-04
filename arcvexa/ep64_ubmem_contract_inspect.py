@@ -59,7 +59,10 @@ def main(prefix='ep64-ubmem-contract-inspect', remote_timeout=210):
     report=json.loads(p.stdout)
     (base/(prefix+'.json')).write_text(json.dumps(report,indent=2),encoding='utf-8')
     if p.returncode:
-        compact={k:report[k] for k in ('status','failed_stage','reason','error_type','device_probe_started','folder') if k in report}
+        compact={k:report[k] for k in ('status','failed_stage','reason','error_type','device_probe_started','folder','ranks') if k in report}
+        if report.get('error_excerpt'):
+            compact['error_excerpt']=report['error_excerpt'][:3]
+        assert len(json.dumps(compact).encode())<=2900,'read_saved_probe_report_with_smaller_output'
         print(json.dumps(compact),file=sys.stderr)
         raise SystemExit(1)
     print(json.dumps(report))
