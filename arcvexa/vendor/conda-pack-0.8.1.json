@@ -1,0 +1,10 @@
+{
+  "filename": "conda_pack-0.8.1-py2.py3-none-any.whl",
+  "url": "https://files.pythonhosted.org/packages/a2/2b/0e7e7b30b5e8cc5fb5bbed684b9f4a31e04bcf198561b2deef6c2789638e/conda_pack-0.8.1-py2.py3-none-any.whl",
+  "size": 34228,
+  "digests": {
+    "blake2b_256": "a22b0e7e7b30b5e8cc5fb5bbed684b9f4a31e04bcf198561b2deef6c2789638e",
+    "md5": "41c12ac4a377281d82401df5a2127e9d",
+    "sha256": "4ac43dbb5b5a1ee6f10df27f83fd227bfdd8a99cb2acbe6d05f1e5a0a681d307"
+  }
+}

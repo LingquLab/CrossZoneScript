@@ -4,14 +4,11 @@ import hashlib
 import json
 import os
 from pathlib import Path
-import ssl
 import subprocess
-import sys
-import urllib.request
 
 
 REMOTE = r'''
-import hashlib,importlib.metadata as metadata,json,os,platform,signal,sys
+import hashlib,importlib.metadata as metadata,json,os,platform,signal,sys,zipfile
 from pathlib import Path
 prefix=Path('/root/miniconda3/envs/arc-vexa')
 assert sys.prefix==str(prefix) and sys.version_info[:2]==(3,12) and platform.machine()=='aarch64'
@@ -26,7 +23,13 @@ for process in Path('/proc').iterdir():
 with Path(TOOL).open('rb') as stream: assert hashlib.file_digest(stream,'sha256').hexdigest()==TOOL_HASH
 archive=Path(ARCHIVE)
 assert not archive.exists(), 'existing_archive_requires_inspection'
-sys.path.insert(0,TOOL)
+tool_root=Path(TOOL).parent/'conda-pack-0.8.1'
+tool_root.mkdir(exist_ok=False)
+with zipfile.ZipFile(TOOL) as wheel:
+    assert all(not Path(n).is_absolute() and '..' not in Path(n).parts for n in wheel.namelist())
+    wheel.extractall(tool_root)
+sys.path.insert(0,str(tool_root))
+os.environ['CONDA_EXE']='/root/miniconda3/bin/conda'
 import conda_pack
 signal.alarm(1120)
 conda_pack.pack(prefix=str(prefix),output=str(archive),dest_prefix='/home/anaconda3/envs/arc-vexa',
@@ -54,17 +57,10 @@ def main():
     assert len(inspection['hosts'])==8 and all(not h['owned_install_processes'] and not h['arc_vexa_directory_exists'] for h in inspection['hosts'])
     cache=Path(context['source'])/'.arcvexa/packages/ep64-offline'
     cache.mkdir(parents=True,exist_ok=True)
-    proxy='http://141.1.209.5:9999'
-    opener=urllib.request.build_opener(urllib.request.ProxyHandler(dict(http=proxy,https=proxy)),
-        urllib.request.HTTPSHandler(context=ssl._create_unverified_context()))
-    with opener.open('https://pypi.org/pypi/conda-pack/0.8.1/json',timeout=30) as response:
-        release=json.load(response)
-    matches=[item for item in release['urls'] if item['filename'].endswith('none-any.whl')]
-    assert len(matches)==1
-    item=matches[0]
+    vendor=Path(__file__).resolve().parent/'vendor'
+    item=json.loads((vendor/'conda-pack-0.8.1.json').read_text(encoding='utf-8'))
     assert item['url'].startswith('https://files.pythonhosted.org/')
-    wheel=cache/item['filename']
-    with opener.open(item['url'],timeout=60) as response: wheel.write_bytes(response.read(1024*1024))
+    wheel=vendor/item['filename']
     digest=hashlib.sha256(wheel.read_bytes()).hexdigest()
     assert digest==item['digests']['sha256'] and wheel.stat().st_size==item['size']
     ssh=context['ssh']
@@ -91,7 +87,10 @@ def main():
         assert not local.exists()
         run([scp,*options,'root@'+host+':'+remote_archive,str(local)],timeout=600)
     assert local.stat().st_size==result['size']
-    with local.open('rb') as stream: assert hashlib.file_digest(stream,'sha256').hexdigest()==result['sha256']
+    copied_hash=hashlib.sha256()
+    with local.open('rb') as stream:
+        for chunk in iter(lambda:stream.read(1024*1024),b''): copied_hash.update(chunk)
+    assert copied_hash.hexdigest()==result['sha256']
     result.update(pc_archive=str(local),source_host=host,pc_copy_verified=True,source_environment_modified=False)
     (base/'ep64-offline-environment.json').write_text(json.dumps(result,indent=2),encoding='utf-8')
     print(json.dumps(result))
