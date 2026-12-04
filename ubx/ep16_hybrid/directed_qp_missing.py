@@ -62,23 +62,23 @@ modify('kernel/dispatch.cpp',[
 ])
 modify('include/ubx/receiver_engine.h',[
  ('    uint32_t remaining=tasks,issued=0U,groupsIssued=0U;',
-  """    uint32_t remaining=tasks,issued=0U,groupsIssued=0U;
-    uint32_t checkpoint=UINT32_MAX;"""),
+  '''    uint32_t remaining=tasks,issued=0U,groupsIssued=0U;
+    uint32_t checkpoint=UINT32_MAX;'''),
  ('        uint32_t waiting=0U;', '        uint32_t waiting=0U, firstMissing=0U, firstFlags=0U;'),
  ('                else { next.SetValue(waiting++,task); }',
-  """                else {
+  '''                else {
                     if(!waiting) {
                         firstMissing=directory.GetValue(task*kReceiverRecordWords);
                         firstFlags=uint32_t((flags>>(8U*i))&0xffU);
                     }
                     next.SetValue(waiting++,task);
-                }"""),
+                }'''),
  ('        remaining=waiting;',
-  """        if(waiting && waiting!=checkpoint) {
+  '''        if(waiting && waiting!=checkpoint) {
             trace.Mark(1901U,firstMissing,firstFlags);
             checkpoint=waiting;
         }
-        remaining=waiting;""')
+        remaining=waiting;''')
 ])
 modify('tests/hardware/dispatch_hardware_ep16.cpp',[
  ('            Fill(data.metadata,layout.outputSegmentsBytes,0);',
