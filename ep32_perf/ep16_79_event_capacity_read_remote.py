@@ -8,6 +8,10 @@ for entry in allmatches:
   if re.search(r'(inline.*EventToIndex|constexpr.*EVENT|constexpr.*Event|eventPool_\[|eventPool_.*=|MAX_EVENT|EVENT_NUM|MAX_EVENT_ID|HardEvent::MTE2_MTE3|HardEvent::MTE3_MTE2|MTE2_MTE3\s*=|MTE3_MTE2\s*=)',line):
    records.append({'path':str(path),'line':i+1,'lines':lines[max(0,i-1):i+7]})
 # Prioritize the definition/limits over repeated uses; keep full bounded evidence local.
-records.sort(key=lambda x:(not any(re.search(r'EventToIndex\(|MAX_EVENT|EVENT_NUM|eventPool_\[|MTE2_MTE3\s*=|MTE3_MTE2\s*=',l) for l in x['lines']),x['path'],x['line']))
+def priority(item):
+ text=' '.join(item['lines'])
+ patterns=[r'inline.*EventToIndex',r'(?:constexpr|const|define).*MAX_EVENT',r'(?:constexpr|const|define).*EVENT_NUM',r'eventPool_\[',r'MTE2_MTE3\s*=',r'MTE3_MTE2\s*=']
+ return next((i for i,p in enumerate(patterns) if re.search(p,text)),len(patterns))
+records.sort(key=lambda x:(priority(x),x['path'],x['line']))
 (D/'capacity-selected.json').write_text(json.dumps(records,indent=2));selected=records[:16]
 r={'status':'READ_ONLY_EVENT_CAPACITY_EVIDENCE','records':selected,'total_records':len(records),'evidence':str(D/'capacity-selected.json'),'no_device_launch':True};t=json.dumps(r,separators=(',',':'));assert len(t.encode())<20000;print(t)
