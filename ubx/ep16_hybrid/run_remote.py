@@ -204,6 +204,27 @@ doorbells = list(doorbells.values())
 poll_us = [event['dur'] for event in events if event['name'] == 'cq_poll'
            and (event['pid'], event['tid']) in senders]
 assert len(poll_us) == len(doorbells)
+intervals = defaultdict(list)
+sender_events = defaultdict(dict)
+for event in events:
+    key = event['pid'], event['tid']
+    if key not in senders:
+        continue
+    if event['ph'] == 'i':
+        marker = event['args']['event']
+        if marker in (60, 61, 12, 13, 1548, 1549, 1550, 1551):
+            sender_events[key].setdefault(marker, event['ts'])
+    elif event['ph'] == 'X' and event['name'] in ('wqe_encode', 'submit_window', 'doorbell'):
+        intervals[event['name']].append(event['dur'])
+for name, first, last in (('source_plan', 60, 61), ('relay_plan', 12, 13),
+                          ('candidate_prefix_sync', 1548, 1549), ('qp_task_collect', 1550, 1551)):
+    values = [row[last]-row[first] for row in sender_events.values() if first in row and last in row]
+    if values:
+        intervals[name] = values
+timings = {}
+for name, values in intervals.items():
+    assert min(values) >= 0
+    timings[name] = [round(sum(values)/len(values), 3), round(max(values), 3)]
 assert summary['route_sha256']
 print(json.dumps(dict(revision=revision, bs=int(batch), percent=int(percent), cleanup=cleanup,
                       rank_mean_us=round(summary['rank_mean_us'],3),
@@ -216,5 +237,5 @@ print(json.dumps(dict(revision=revision, bs=int(batch), percent=int(percent), cl
                       rdma_last={name: dict(count=len(values), mean_us=round(sum(values)/len(values),3),
                                            max_us=round(max(values),3)) for name,values in spans.items() if values},
                       cq_poll_mean_us=round(sum(poll_us)/len(poll_us),3) if poll_us else None,
-                      route_sha256=summary['route_sha256'],
+                      timing_mean_max_us=timings, route_sha256=summary['route_sha256'],
                       trace=str(trace), trace_sha=hashlib.sha256(encoded).hexdigest()), separators=(',',':')))

@@ -74,6 +74,16 @@ for candidate in candidates:
     hits=[line.strip() for line in lines if re.search(r'\berror\b|failed|timeout|mismatch|unsupported|invalid|AssertionError|RuntimeError',line,re.I)]
     scrub=lambda line: re.sub(r'[\x00-\x1f\x7f]+',' ',line).replace(str(root),'<run>')[:200]
     result[candidate.parent.name+'/'+candidate.name if candidate.parent!=root else candidate.name]=[scrub(line) for line in hits[-3:]]
+from collections import Counter
+codes=Counter()
+for candidate in (root/case).glob('rank*/worker.log'):
+    for code in re.findall(r'(?:set device|clock warmup completion|dispatch completion|configure four RDMA QPs per peer|register EP16 RDMA memory): -?[0-9]+', candidate.read_text(errors='replace')):
+        codes[code]+=1
+result['worker_codes']=dict(codes)
+controller=root/(case+'-controller.log')
+body=controller.read_text(errors='replace') if controller.is_file() else ''
+result['blocked_phase']=('occupancy' if any(marker in body for marker in ('NPU occupation persists','NPU devices did not stay idle','NPU devices remained occupied'))
+                         else 'calibration' if 'clock calibration failed' in body else None)
 counts=root/(case+'-cleanup.json')
 if counts.exists():result['cleanup']=json.loads(counts.read_text())
 print(json.dumps(result,separators=(',',':')))

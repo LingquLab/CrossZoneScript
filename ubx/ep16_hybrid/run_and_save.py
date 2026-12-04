@@ -55,7 +55,8 @@ def main():
                 evidence = json.loads(proc.stdout)
                 row = dict(bs=size, passed=False, exit=proc.returncode,
                            build_status=evidence.get('build_status'), ssh_exit=evidence.get('ssh_exit'),
-                           cleanup=evidence.get('cleanup', {}))
+                           cleanup=evidence.get('cleanup', {}), phase=evidence.get('blocked_phase'),
+                           worker_codes=evidence.get('worker_codes', {}))
             else:
                 row = json.loads(proc.stdout)
                 assert row.pop('revision') == revision
