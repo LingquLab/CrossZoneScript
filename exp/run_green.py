@@ -10,6 +10,7 @@ ACTIONS = {'focused-build': ('focused_build_remote.py', 1100),
            'focused-resume-env': ('focused_build_remote.py', 1100),
            'focused-resume-math': ('focused_build_remote.py', 1100),
            'focused-build-cxx17': ('focused_build_remote.py', 1350),
+           'validate-cxx17-jit': ('validate_cxx17_jit_remote.py', 510),
            'deploy-benchmark': ('deploy_benchmark_remote.py', 1500),
            'inspect-jit': ('inspect_jit_remote.py', 90),
            'probe-jit-toolchain': ('probe_jit_toolchain_remote.py', 510),
@@ -47,6 +48,9 @@ def main():
     elif action == 'focused-build-cxx17':
         status = (Path(__file__).resolve().parent.parent / 'arcvexa/diagnostics/check_npu_status.py').read_text(encoding='utf-8')
         source = ('CXX17_HARNESS=True\nSTATUS_SOURCE=' + repr(status) + '\n').encode() + source
+    elif action == 'validate-cxx17-jit':
+        status = (Path(__file__).resolve().parent.parent / 'arcvexa/diagnostics/check_npu_status.py').read_text(encoding='utf-8')
+        source = ('STATUS_SOURCE=' + repr(status) + '\n').encode() + source
     elif action == 'deploy-benchmark':
         scripts = Path(__file__).resolve().parent
         prefix = ''
