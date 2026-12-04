@@ -57,6 +57,7 @@ ACTIONS = {'focused-build': ('focused_build_remote.py', 1100),
            'inspect-weekly93-aicpu-packages': ('weekly93_failure_remote.py', 240),
            'inspect-weekly93-aicpu-loader': ('weekly93_failure_remote.py', 240),
            'inspect-weekly93-package-paths': ('weekly93_package_path_remote.py', 150),
+           'inspect-weekly93-package-members': ('weekly93_package_path_remote.py', 180),
            'inspect-jit': ('inspect_jit_remote.py', 90),
            'probe-jit-toolchain': ('probe_jit_toolchain_remote.py', 510),
            'probe-jit-toolchain-env': ('probe_jit_toolchain_remote.py', 510),
@@ -82,9 +83,12 @@ def main():
     env = dict(os.environ)
     env['PATH'] = str(Path(context['ssh']).parent) + os.pathsep + env.get('PATH', '')
     source = Path(__file__).with_name(filename).read_bytes()
-    if action == 'inspect-weekly93-package-paths':
+    if action in ('inspect-weekly93-package-paths', 'inspect-weekly93-package-members'):
         node = Path(__file__).with_name('weekly93_package_path_node.py').read_text(encoding='utf-8')
         source = ('NODE_SOURCE=' + repr(node) + '\n').encode() + source
+        if action == 'inspect-weekly93-package-members':
+            inventory = Path(__file__).with_name('signed_aicpu_inventory.py').read_text(encoding='utf-8')
+            source = ('PACKAGE_MEMBERS_ONLY=True\nINVENTORY_SOURCE=' + repr(inventory) + '\n').encode() + source
     elif action == 'recover-ep16-weekly93-collective':
         scripts = Path(__file__).resolve().parent
         prefix = 'NODE_SOURCE=' + repr((scripts / 'recover_collective16_node.py').read_text(encoding='utf-8')) + '\n'

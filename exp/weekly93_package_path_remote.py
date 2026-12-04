@@ -17,6 +17,8 @@ def main():
         with (folder / (host + '.log')).open('xb') as log:
             try:
                 source = 'FOCUS_RANK=' + repr(rank) + '\n' + NODE_SOURCE
+                if globals().get('PACKAGE_MEMBERS_ONLY', False):
+                    source = 'PACKAGE_MEMBERS_ONLY=True\n' + INVENTORY_SOURCE + '\n' + source
                 p = subprocess.run(argv, input=source.encode(), stdout=subprocess.PIPE, stderr=log, timeout=90)
                 log.write(p.stdout)
                 row = json.loads(p.stdout)
@@ -30,6 +32,8 @@ def main():
     report = dict(status='passed' if all(row['status'] == 'passed' for row in hosts) else 'failed',
         phase='weekly93_saved_aicpu_package_paths', read_only=True, hosts=hosts, log_dir=str(folder),
         npu_tests_run=False, processes_terminated=False, blue_hosts_used=False)
+    if globals().get('PACKAGE_MEMBERS_ONLY', False):
+        report['phase'] = 'weekly93_signed_aicpu_package_members'
     (folder / 'result.json').write_text(json.dumps(report, indent=2))
     print(json.dumps(report))
     return 0 if report['status'] == 'passed' else 1

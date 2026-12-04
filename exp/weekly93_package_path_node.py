@@ -19,7 +19,9 @@ def main():
     messages, scanned = [], []
     # 只匹配本轮 Host PID；每份日志最多读开头 4 MiB 和尾部 2 MiB。
     for level in ('debug', 'run'):
-        for path in sorted((Path('/root/ascend/log') / level / 'plog').glob('plog-' + str(pid) + '_*'))[-4:]:
+        paths = [] if globals().get('PACKAGE_MEMBERS_ONLY', False) else sorted(
+            (Path('/root/ascend/log') / level / 'plog').glob('plog-' + str(pid) + '_*'))[-4:]
+        for path in paths:
             with path.open('rb') as stream:
                 raw = stream.read(4194304)
                 if path.stat().st_size > len(raw):
@@ -39,7 +41,7 @@ def main():
     packages, seen = [], set()
     for base in (CANN, CANN / 'aarch64-linux', Path('/home/Ascend/cann-9.2.0'),
                  Path('/home/Ascend/cann-9.2.0/aarch64-linux')):
-        for folder in ('opp', 'opp/built-in/op_impl/aicpu/kernel'):
+        for folder in ('opp/Ascend/aicpu', 'opp/built-in/op_impl/aicpu/kernel'):
             for name in NAMES:
                 path = base / folder / name
                 if not path.is_file():
@@ -52,8 +54,10 @@ def main():
                 packages.append(dict(path=str(path), realpath=str(path.resolve()), bytes=len(data),
                     sha256=hashlib.sha256(data).hexdigest(), gzip_header=data.startswith(b'\x1f\x8b'),
                     gzip_magic_offset_first_64k=data[:65536].find(b'\x1f\x8b\x08')))
+                if globals().get('PACKAGE_MEMBERS_ONLY', False):
+                    packages[-1]['contents'] = inspect_signed_aicpu(data)
     loader_literals = []
-    for name in ('libtsdclient.so', 'libaicpu_processer.so'):
+    for name in (() if globals().get('PACKAGE_MEMBERS_ONLY', False) else ('libtsdclient.so', 'libaicpu_processer.so')):
         path = CANN / 'lib64' / name
         if not path.is_file():
             continue
@@ -68,7 +72,13 @@ def main():
         logs_scanned=scanned, package_messages=package_messages, path_messages=path_messages,
         package_candidates=packages, loader_literals=loader_literals, actual_device_binary_verified=False,
         npu_tests_run=False, processes_terminated=False)
-    (output / 'weekly93-package-path-inspection.json').write_text(json.dumps(report, indent=2))
+    if globals().get('PACKAGE_MEMBERS_ONLY', False):
+        report['devlib_libraries'] = [dict(path=str(path), sha256=hashlib.sha256(path.read_bytes()).hexdigest())
+            for path in (CANN / 'aarch64-linux/devlib/device/libccl_kernel.so',
+                Path('/home/Ascend/cann-9.2.0/aarch64-linux/devlib/device/libccl_kernel.so')) if path.is_file()]
+        report['archive_inspection_complete'] = all(p['contents']['inspection_complete'] for p in packages)
+    name = 'weekly93-package-member-inspection.json' if globals().get('PACKAGE_MEMBERS_ONLY', False) else 'weekly93-package-path-inspection.json'
+    (output / name).write_text(json.dumps(report, indent=2))
     print(json.dumps(report))
 
 
