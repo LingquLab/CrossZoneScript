@@ -58,7 +58,7 @@ def report(stage, evidence=None):
     return 1
 
 
-def main():
+def main(revision=REVISION, branch=BRANCH, comparison=()):
     logging.getLogger("paramiko").disabled = True
     logging.getLogger("paramiko.transport").disabled = True
     credentials_path = Path(os.environ["LOCALAPPDATA"]) / "GreenSSH" / "credentials.dpapi"
@@ -73,10 +73,10 @@ def main():
         return report("connect")
 
     with client:
-        stage = Path.cwd() / f"sleepat-{REVISION[:7]}-{uuid.uuid4().hex[:10]}"
+        stage = Path.cwd() / f"sleepat-{revision[:7]}-{uuid.uuid4().hex[:10]}"
         stage.mkdir()
         support = tuple(ROOT / name for name in ("hydra_launch.py", "run_suite.py", "run_sleepat_bench.py"))
-        archive, status = prepare(ROOT / "build.sh", stage, revision=REVISION, branch=BRANCH, support=support)
+        archive, status = prepare(ROOT / "build.sh", stage, revision=revision, branch=branch, support=support)
         if archive is None:
             return report("prepare_candidate", status)
         deployment = f"{REMOTE_ROOT}/{stage.name}"
@@ -117,7 +117,8 @@ def main():
                 return report("npu_busy", {"devices": busy, "deployment": deployment})
             time.sleep(5)
 
-        argv = ["timeout", "-k", "20s", "7140s", "python3", f"{deployment}/run_sleepat_bench.py"]
+        argv = ["timeout", "-k", "20s", "7140s", "python3", f"{deployment}/run_sleepat_bench.py",
+                *([revision, *comparison] if comparison else [])]
         status, output = run(client, remote_argv(host, FIRST, shlex.join(argv)), 7170)
         if status:
             return report("benchmark", {"exit": status, "deployment": deployment, "tail": output[-2300:]})
@@ -125,7 +126,7 @@ def main():
         if not lines:
             return report("verify_results", {"deployment": deployment})
         result = json.loads(lines[-1])
-        if result["revision"] != REVISION or result["route_sha256"] != ROUTES_SHA256:
+        if result["revision"] != revision or result["route_sha256"] != ROUTES_SHA256:
             return report("verify_results", {"deployment": deployment, "output": result["output"]})
         if result["binary_sha256"] != peer_hash.partition("=")[2]:
             return report("verify_binary", {"deployment": deployment, "output": result["output"]})

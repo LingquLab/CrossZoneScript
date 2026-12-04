@@ -12,6 +12,7 @@ import run_suite
 ROOT = Path(__file__).resolve().parent
 REVISION = "24ef327cc291324c736ecff129b110486c7bc0e6"
 BASELINE = Path("/var/tmp/tilexr-ep16-1fe52041/ep16-deploy-c2f5bbe4e6/ep16-recovery-b0b974467f")
+BASELINE_REVISION = "a0e240c6ce3c9e5fd05defa3fc2b5bde5b21a9d6"
 
 
 def bootstrap_port():
@@ -29,11 +30,12 @@ def bootstrap_port():
     raise RuntimeError("no adjacent EP16 bootstrap ports found")
 
 
-def main():
-    if (ROOT / "revision.txt").read_text().strip() != REVISION:
+def main(revision=REVISION, baseline=BASELINE, baseline_revision=BASELINE_REVISION):
+    if (ROOT / "revision.txt").read_text().strip() != revision:
         raise ValueError("wrong EP16 source revision")
-    previous = run_suite.decode(BASELINE / "manifest.json")
-    if previous["commit"] != "a0e240c6ce3c9e5fd05defa3fc2b5bde5b21a9d6":
+    baseline = Path(baseline)
+    previous = run_suite.decode(baseline / "manifest.json")
+    if previous["commit"] != baseline_revision:
         raise ValueError("wrong saved comparison revision")
     output = ROOT / f"ep16-results-{uuid.uuid4().hex[:10]}"
     log = output.with_suffix(".log")
@@ -42,7 +44,7 @@ def main():
         "--binary", str(ROOT / "build/src/moonep/combine_ht/tilexr_combine_ht_test"),
         "--hostfile", str(ROOT / "ep16.hostfile"),
         "--comm-id", f"{run_suite.RANK0}:{bootstrap_port()}", "--domain", "0",
-        "--git-revision", REVISION, "--routes", str(ROOT / "routes.u8"),
+        "--git-revision", revision, "--routes", str(ROOT / "routes.u8"),
         "--cann-version", previous["cann_version"], "--driver-version", previous["driver_version"],
         "--cycles-per-us", str(previous["cycles_per_us"]), "--output", str(output),
         "--warmup", str(previous["warmup"]), "--rounds", str(previous["rounds"]), "--timeout", "720",
@@ -68,34 +70,32 @@ def main():
         if current[name] != previous[name]:
             raise ValueError(f"baseline mismatch in {name}, output={output}")
     comparisons = {}
-    legacy = ROOT.parent / "legacy-4d23834-98975183bc/ep16-results-1e92356a40"
     for case in current["cases"]:
         name = case["id"]
         perf = output / name / "performance"
-        if run_suite.decode(perf / "meta.json")["clock_align"] is not True:
+        run = run_suite.decode(perf / "meta.json")
+        if run["clock_align"] is not True:
             raise ValueError(f"clock alignment missing for {name}")
+        previous_case = baseline / name
+        receipt = previous_case / "reused_measurement.json"
+        previous_capture = Path(run_suite.decode(receipt)["source"]) if receipt.is_file() else previous_case
         for rank in range(16):
             rank_meta = run_suite.decode(perf / f"rank-{rank}" / "meta.json")
-            original = run_suite.decode(BASELINE / name / "performance" / f"rank-{rank}" / "meta.json") \
-                if not (BASELINE / name / "reused_measurement.json").is_file() else None
-            if original is None:
-                origin = run_suite.decode(BASELINE / name / "reused_measurement.json")["source"]
-                original = run_suite.decode(Path(origin) / "performance" / f"rank-{rank}" / "meta.json")
+            original = run_suite.decode(previous_capture / "performance" / f"rank-{rank}" / "meta.json")
             if rank_meta["device"] != original["device"] or rank_meta["hostname"] != original["hostname"]:
                 raise ValueError(f"rank placement mismatch for {name}/{rank}")
         aligned = run_suite.decode(output / name / "summary.json")
-        baseline = run_suite.decode(BASELINE / name / "summary.json")
-        old = run_suite.decode(legacy / name / "summary.json")
-        comparisons[name] = {
-            "4d23834_msprof_median_us": old["kernel_us"]["median"],
-            "a0e240c_msprof_median_us": baseline["kernel_us"]["median"],
-            "24ef327_msprof_median_us": aligned["kernel_us"]["median"],
-            "a0e240c_msprof_p95_us": baseline["kernel_us"]["p95"],
-            "24ef327_msprof_p95_us": aligned["kernel_us"]["p95"],
-        }
-    run_suite.REVISION = REVISION
+        control = run_suite.decode(previous_case / "summary.json")
+        comparisons[name] = {}
+        for label, data in ((baseline_revision[:7], control), (revision[:7], aligned)):
+            comparisons[name][label] = {
+                metric: [round(data[metric][key], 3) for key in ("median", "p95")]
+                for metric in ("kernel_us", "operator_us", "acl_us")
+            }
+    run_suite.REVISION = revision
     run_suite.summarize(output)
-    print(json.dumps({"comparisons": comparisons, "output": str(output), "revision": REVISION,
+    print(json.dumps({"comparisons": comparisons, "output": str(output), "revision": revision,
+                      "baseline_revision": baseline_revision,
                       "route_sha256": current["routes_sha256"],
                       "profiles": current["representative_cases"], "ranks_per_case_round": 16,
                       "clock_align": True, "binary_sha256": current["binary_sha256"]}))
@@ -103,4 +103,4 @@ def main():
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    raise SystemExit(main(*sys.argv[1:]))
