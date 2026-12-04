@@ -2,6 +2,7 @@
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 from hashlib import sha256
 from ipaddress import IPv4Address
 import json
@@ -14,7 +15,7 @@ import paramiko
 
 from deploy import LOCAL, REMOTE, REVISION, connect, deploy, password, remote_run
 from diagnose import PREP, get_source
-from validate import run
+from validate import run, run_connected
 
 BUILD = PREP.split("\nstage=probe\n", 1)[0] + "\nprintf 'stage=built\\n'\n"
 
@@ -75,6 +76,28 @@ def deploy_fresh(host, secret, archive, digest, baseline, baseline_digest, works
     return build(host, secret, workspace, archive, digest)
 
 
+def existing_pair(hosts, secret, workspace):
+    with ExitStack() as stack:
+        clients = []
+        for host in hosts:
+            try:
+                client = stack.enter_context(paramiko.SSHClient())
+                connect(client, host, secret)
+                for artifact in ("urma_probe", "urma_coalesce_kernel.o"):
+                    path = f"{workspace}/build/urma_sgl/{artifact}"
+                    rc, _, _ = remote_run(client, ["test", "-s", path], 10)
+                    if rc:
+                        return [{"host": host, "stage": "fixed_build_artifact", "exit": rc}]
+                clients.append(client)
+            except (OSError, paramiko.SSHException) as exc:
+                return [{"host": host, "stage": "ssh", "error": type(exc).__name__}]
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            jobs = [pool.submit(run_connected, client, host, "clos", "cqfixother",
+                                hosts[0], index, 30500, workspace)
+                    for index, (host, client) in enumerate(zip(hosts, clients))]
+            return [job.result() for job in jobs]
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--args-file", type=Path, required=True)
@@ -87,10 +110,16 @@ def main():
         parser.error("specify distinct hosts and the exact fix revision")
     for name in ("paramiko", "paramiko.transport"):
         logging.getLogger(name).disabled = True
-    archive = get_source(args["branch"], revision, LOCAL / f"tilexr-{revision[:8]}")
-    digest = sha256(archive).hexdigest()
     workspace = REMOTE + "-fixed-" + revision[:8]
     secret = password()
+    if args.get("reuse_existing_for_clos"):
+        rows = existing_pair(hosts, secret, workspace)
+        passed = len(rows) == 2 and all(row.get("remote_exit") == 0 for row in rows)
+        print(json.dumps({"revision": revision, "clos": rows}, separators=(",", ":")),
+              file=sys.stdout if passed else sys.stderr)
+        return int(not passed)
+    archive = get_source(args["branch"], revision, LOCAL / f"tilexr-{revision[:8]}")
+    digest = sha256(archive).hexdigest()
     preflight = []
     with ThreadPoolExecutor(max_workers=2) as pool:
         if fresh:

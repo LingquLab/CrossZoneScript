@@ -18,20 +18,24 @@ RUN_SCRIPT = Path(__file__).with_name("run.sh").read_text(encoding="utf-8")
 LIMITS = {"fullmesh-smoke": 120, "fullmesh": 1550, "fullmesh-remaining": 1550, "fullmesh-wrap": 420, "fullmesh-wrap-smoke": 120, "fullmesh-wrap-remaining": 330, "clos": 1550}
 
 
-def run(host, secret, mode, label, bootstrap, index, port, workspace=REMOTE):
+def run_connected(client, host, mode, label, bootstrap, index, port, workspace):
     limit = LIMITS[mode]
+    argv = ["timeout", "--kill-after=10", str(limit), "bash", "-c", RUN_SCRIPT, "probe",
+            workspace, mode, f"{label}-{mode}", bootstrap, str(index), str(port)]
+    rc, stdout, stderr = remote_run(client, argv, limit + 20)
+    (LOCAL / f"run-{label}-{mode}-{host}.log").write_bytes(stdout + b"\n" + stderr)
+    try:
+        result = json.loads(stdout)
+    except ValueError:
+        result = {"stage": mode, "reason": "remote_setup_or_launcher_failed"}
+    return {"host": host, "remote_exit": rc, **result}
+
+
+def run(host, secret, mode, label, bootstrap, index, port, workspace=REMOTE):
     try:
         with paramiko.SSHClient() as client:
             connect(client, host, secret)
-            argv = ["timeout", "--kill-after=10", str(limit), "bash", "-c", RUN_SCRIPT, "probe",
-                    workspace, mode, f"{label}-{mode}", bootstrap, str(index), str(port)]
-            rc, stdout, stderr = remote_run(client, argv, limit + 20)
-            (LOCAL / f"run-{label}-{mode}-{host}.log").write_bytes(stdout + b"\n" + stderr)
-            try:
-                result = json.loads(stdout)
-            except ValueError:
-                result = {"stage": mode, "reason": "remote_setup_or_launcher_failed"}
-            return {"host": host, "remote_exit": rc, **result}
+            return run_connected(client, host, mode, label, bootstrap, index, port, workspace)
     except (OSError, paramiko.SSHException) as exc:
         return {"host": host, "stage": mode, "error": type(exc).__name__}
 
