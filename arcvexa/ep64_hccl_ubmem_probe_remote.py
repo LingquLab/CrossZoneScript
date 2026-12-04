@@ -32,7 +32,13 @@ def main():
         prior = json.loads(receipt.read_text())
         old_folder = Path(prior['folder'])
         assert old_folder.parent == ROOT / '.arcvexa/probes' and old_folder.name.startswith('hccl-ubmem-')
-        if globals().get('RESUME_ENDPOINT_DESCRIPTORS', False):
+        if globals().get('RESUME_COMM_OWNERSHIP', False):
+            assert prior['failed_stage'] == 'two_rank_probe' and prior['device_probe_started'] is True
+            assert len(prior['ranks']) == 2 and all(r.get('mapping_resolved') is True and r.get('error') == ''
+                and r.get('destroy_channel') == 5 and r.get('destroy_comm') == 0 and r.get('finalize') == 0
+                for r in prior['ranks'])
+            assert len(prior['process_pids']) == 2 and all(not (Path('/proc') / str(pid)).exists() for pid in prior['process_pids'])
+        elif globals().get('RESUME_ENDPOINT_DESCRIPTORS', False):
             assert prior['failed_stage'] == 'two_rank_probe' and prior['device_probe_started'] is True
             assert len(prior['ranks']) == 2 and all(r.get('last_stage') == 'acquire_ubmem_channel'
                 and r.get('error') == 'acquire_ubmem_channel_exit_1' and r.get('cleanup_completed') is True
@@ -126,7 +132,7 @@ def main():
                         pass
             report['ranks'].append(row)
         if report['device_probe_started']:
-            report['after'] = occupancy()
+            report['after'] = occupancy(30)
         passed = len(report['ranks']) == 2 and all(r.get('status') == 'passed' and r.get('exit_code') == 0
             and r.get('mapping_resolved') and r.get('cleanup_completed') for r in report['ranks'])
         if passed and report.get('after', {}).get('safe_to_use'):

@@ -41,7 +41,7 @@ int main(int argc, char** argv) {
     void* memory = nullptr;
     ChannelHandle channel{};
     bool acl_initialized = false, channel_created = false, mapped = false;
-    int destroy_channel = 0, destroy_comm = 0, free_memory = 0, finalize = 0;
+    int destroy_comm = 0, free_memory = 0, finalize = 0;
     std::string error;
     uint32_t matches = 0, remote_count = 0;
     try {
@@ -135,18 +135,19 @@ int main(int argc, char** argv) {
         error = exc.what();
         for (char& c : error) if (c == '"' || c == '\\' || static_cast<unsigned char>(c) < 32) c = '_';
     }
-    // 注册句柄由通信域持有；先销毁通道和通信域，再释放其引用的设备内存。
-    if (channel_created) destroy_channel = HcclChannelDestroy(comm, &channel, 1);
+    // CANN 9.2 的 MyRank::DestroyOneChannel 仅允许独立销毁 CCU channel。
+    // AIV UB_MEM 的 channel/endpoint/注册句柄由专用通信域持有，先销毁通信域再释放设备内存。
     if (comm) destroy_comm = HcclCommDestroy(comm);
-    if (memory && destroy_channel == 0 && destroy_comm == 0) free_memory = aclrtFree(memory);
+    if (memory && destroy_comm == 0) free_memory = aclrtFree(memory);
     else if (memory) free_memory = -1;
     if (acl_initialized) finalize = aclFinalize();
-    const bool cleanup = destroy_channel == 0 && destroy_comm == 0 && free_memory == 0 && finalize == 0;
+    const bool cleanup = destroy_comm == 0 && free_memory == 0 && finalize == 0;
     const bool ok = error.empty() && mapped && cleanup;
     std::printf("{\"probe\":\"hccl-ubmem\",\"rank\":%d,\"status\":\"%s\",\"last_stage\":\"%s\","
                 "\"error\":\"%s\",\"mapping_resolved\":%s,\"matching_registrations\":%u,\"remote_count\":%u,"
-                "\"cleanup_completed\":%s,\"destroy_channel\":%d,\"destroy_comm\":%d,\"free_memory\":%d,\"finalize\":%d}\n",
+                "\"cleanup_completed\":%s,\"channel_acquired\":%s,\"channel_cleanup_owner\":\"communicator\","
+                "\"destroy_channel\":null,\"destroy_comm\":%d,\"free_memory\":%d,\"finalize\":%d}\n",
                 rank, ok ? "passed" : "failed", stage, error.c_str(), mapped ? "true" : "false", matches, remote_count,
-                cleanup ? "true" : "false", destroy_channel, destroy_comm, free_memory, finalize);
+                cleanup ? "true" : "false", channel_created ? "true" : "false", destroy_comm, free_memory, finalize);
     return ok ? 0 : 1;
 }
