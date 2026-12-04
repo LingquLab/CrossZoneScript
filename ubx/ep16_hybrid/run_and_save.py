@@ -16,7 +16,7 @@ DEST = Path(r'D:\ChenBohao\09-Tackle\01-BUX-disp-comb\result-trace')
 
 def save_trace(row, destination, log):
     percent = row['percent']
-    expected = rf'/root/ubx-ep16-hybrid-[a-f0-9]{{12}}/bs{{row["bs"]}}-full-rdma{{percent}}-\d+/dispatch\.last\.trace\.json'
+    expected = rf'/root/ubx-ep16-hybrid-[a-f0-9]{{12}}/bs{row["bs"]}-full-rdma{percent}-\d+/dispatch\.last\.trace\.json'
     assert re.fullmatch(expected, row['trace'])
     target = destination / f"bs{row['bs']}-rdma{percent}.last.trace.json"
     partial = target.with_suffix('.part')
