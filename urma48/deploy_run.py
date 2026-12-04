@@ -8,6 +8,7 @@ import logging
 from pathlib import Path
 import shlex
 import sys
+import time
 
 from pod_common import connect, credentials
 from prepare import ROOT, REMOTE, REVISION
@@ -98,7 +99,38 @@ def case_run(node,client,host,index):
     return report
 
 
-def main():
+def connect_recovery(node, events):
+    import paramiko
+    for attempt in range(1, 4):
+        try:
+            client = connect(node)
+            client.get_transport().set_keepalive(15)
+            events.append({'node': node, 'method': 'password', 'attempt': attempt, 'authenticated': True})
+            return client
+        except paramiko.AuthenticationException:
+            events.append({'node': node, 'method': 'password', 'attempt': attempt, 'authenticated': False})
+            if attempt < 3:
+                time.sleep(3)
+    hosts, user, _ = credentials()
+    client = paramiko.SSHClient()
+    known = Path.home() / '.ssh' / 'known_hosts'
+    if known.exists():
+        client.load_host_keys(str(known))
+    client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+    try:
+        client.connect(hosts[node], username=user, look_for_keys=True, allow_agent=True,
+                       timeout=10, banner_timeout=10, auth_timeout=30)
+        client.get_transport().set_keepalive(15)
+        events.append({'node': node, 'method': 'existing_key', 'authenticated': True})
+        return client
+    except Exception as exc:
+        events.append({'node': node, 'method': 'existing_key', 'authenticated': False,
+                       'error_type': type(exc).__name__})
+        client.close()
+        raise
+
+
+def main(resume_connect=False):
     logging.disable(logging.CRITICAL)
     prior=Path.cwd().parent/'9892bfb4-9139-485f-b1c8-82657febd9e8'
     sys.path.insert(0,str(prior/'urma-bench'/'ssh-deps'))
@@ -109,18 +141,31 @@ def main():
         saved=json.loads((ROOT.parent/'first48-resume-build.json').read_text(encoding='utf-8'))
         assert saved['status']=='PASS' and saved['revision']==REVISION
         build_node=saved['build_node']
+        if resume_connect:
+            stage='verify_previous_connect_failure'
+            previous=json.loads((ROOT.parent/'first48-first16.json').read_text(encoding='utf-8'))
+            assert previous['stage']=='connect' and previous['error_type']=='AuthenticationException'
+            assert not previous['completed_cases'] and not (ROOT/'deployment.json').exists()
+            (ROOT.parent/'first48-first16-initial.json').write_text(json.dumps(previous),encoding='utf-8')
         stage='claim'
-        with (ROOT/'deploy-run-attempt.json').open('x') as stream:
+        marker='deploy-run-connect-recovery-attempt.json' if resume_connect else 'deploy-run-attempt.json'
+        with (ROOT/marker).open('x') as stream:
             json.dump({'revision':REVISION,'indices':[1,16]},stream)
         stage='connect'
         # 顺序建连；仅在明确认证失败时重试一次，已建连接保持到阶段结束。
         import paramiko
+        report['authentication']=[]
         for node in range(8):
-            try:
-                client=connect(node)
-            except paramiko.AuthenticationException:
-                client=connect(node)
+            report['connecting_node']=node
+            if resume_connect:
+                client=connect_recovery(node,report['authentication'])
+            else:
+                try:
+                    client=connect(node)
+                except paramiko.AuthenticationException:
+                    client=connect(node)
             clients.append(client)
+        report.pop('connecting_node',None)
         stage='package'
         archive=package(clients[build_node],saved['build']['artifacts'])
         stage='deploy'
