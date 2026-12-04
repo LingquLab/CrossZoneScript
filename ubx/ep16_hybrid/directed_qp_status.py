@@ -74,7 +74,9 @@ def main():
     assert type(attempt) is int and 1 <= attempt <= 99
     selection = args.get('mode', '25')
     assert selection in ('25', 'bound-peer')
-    sizes = (64, 128) if selection == 'bound-peer' else (128, 256)
+    default_sizes = (64, 128) if selection == 'bound-peer' else (128, 256)
+    sizes = args.get('sizes', default_sizes)
+    assert sizes and all(type(bs) is int and bs in (32, 64, 128, 256) for bs in sizes)
     root = '/root/ubx-ep16-hybrid-' + revision[:12]
     result = ssh(['python3', '-', root, str(attempt), selection, *map(str, sizes)], 'directed-qp-status.log',
                  timeout=45, data=REMOTE.encode())
