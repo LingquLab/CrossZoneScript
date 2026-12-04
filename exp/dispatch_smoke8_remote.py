@@ -4,31 +4,41 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import signal
 import socket
 import subprocess
 
 ROOT = Path('/home/c00996840/ai/exp')
-BASE = ROOT / '.exp-validation/dispatch-ab'
-CANN = '/home/Ascend/cann-9.2.0'
+CANN93_MODE = globals().get('CANN93_MODE', False)
+BASE = ROOT / ('.exp-validation/dispatch-ab-cann93' if CANN93_MODE else '.exp-validation/dispatch-ab')
+CANN = '/mnt/share/chenxu/cann-9.3.0' if CANN93_MODE else '/home/Ascend/cann-9.2.0'
+BACKEND = ROOT / ('.exp-validation/dispatch-backend-cann93' if CANN93_MODE else '.exp-validation/dispatch-backend')
+CLOCK = ROOT / ('.exp-validation/clock-focused-cann93-cxx17' if CANN93_MODE else '.exp-validation/clock-focused-cxx17')
 TOOL = '/home/c00996840/ai/ArcVexa/.arcvexa/toolchains/gcc13'
 PYTHON = '/home/anaconda3/envs/arc-vexa/bin/python'
 
 
 def main():
-    receipt = ROOT / 'run/scripts/dispatch-ab-smoke8-result.json'
+    receipt = ROOT / ('run/scripts/dispatch-ab-smoke8-cann93-result.json' if CANN93_MODE else 'run/scripts/dispatch-ab-smoke8-result.json')
     assert not receipt.exists() and not BASE.exists(), 'prior_smoke_requires_inspection'
-    backend = json.loads((ROOT / '.exp-validation/dispatch-backend/manifest.json').read_text())
+    backend = json.loads((BACKEND / 'manifest.json').read_text())
     assert backend['status'] == 'passed' and backend['device_sources_unchanged']
     native = next((Path(backend['target']) / 'deep_ep').glob('_C.*.so'))
     assert hashlib.sha256(native.read_bytes()).hexdigest() == backend['binary_sha256']
-    clock = json.loads((ROOT / '.exp-validation/clock-focused-cxx17/manifest.json').read_text())
-    assert clock['status'] == 'passed' and clock['single_device_jit_compile_load_passed']
+    clock = json.loads((CLOCK / 'manifest.json').read_text())
+    assert clock['status'] == 'passed'
+    if CANN93_MODE:
+        assert clock['cann_root'] == backend['cann_root'] == CANN
+        assert hashlib.sha256(Path(clock['binary']).read_bytes()).hexdigest() == clock['binary_sha256']
+        assert hashlib.sha256((Path(CANN) / 'lib64/libhcomm.so').read_bytes()).hexdigest() == 'fcbf0e8e60d60e11fc458a26c21568583ad2730f4cf8b706079afbde590a379a'
+    else:
+        assert clock['single_device_jit_compile_load_passed']
     BASE.mkdir()
     for name, source in [('dispatch_ab_bench.py', WORKER_SOURCE), ('dispatch_profile.py', PROFILE_SOURCE),
                          ('check_npu_status.py', STATUS_SOURCE)]:
         (BASE / name).write_text(source, encoding='utf-8')
-    run_id = 'dispatch-ab-smoke8-' + datetime.datetime.now().strftime('%Y%m%d_%H%M%S')
+    run_id = ('dispatch-ab-smoke8-cann93-' if CANN93_MODE else 'dispatch-ab-smoke8-') + datetime.datetime.now().strftime('%Y%m%d_%H%M%S')
     output = ROOT / 'run' / run_id
     output.mkdir()
     report = dict(status='failed', phase='dispatch_ab_smoke8', run_id=run_id, output=str(output),
@@ -36,7 +46,8 @@ def main():
                   context=dict(ep=8, total_bs=32, tokens_per_rank=4, experts=48, local_experts=6,
                                hidden=5120, topk=6, dtype='bfloat16', warmup=1, iterations=2,
                                expert_alignment=256, lead_us=200000),
-                  backend_binary_sha256=backend['binary_sha256'], backend_patch_sha256=backend['patch_sha256'])
+                  backend_binary_sha256=backend['binary_sha256'], backend_patch_sha256=backend['patch_sha256'],
+                  clock_binary_sha256=clock['binary_sha256'], cann_root=CANN)
     stage = 'preflight_occupancy'
     def checkpoint():
         receipt.write_text(json.dumps(report, indent=2), encoding='utf-8')
@@ -52,19 +63,49 @@ def main():
         report['preflight'] = occupancy(120)
         checkpoint()
         assert report['preflight']['safe_to_use'], 'devices_busy_or_unknown_no_test_started'
+        port = 29783 if CANN93_MODE else 29781
         with socket.socket() as sock:
-            sock.bind(('127.0.0.1', 29781))
+            sock.bind(('127.0.0.1', port))
         libs = TOOL + '/lib:/home/anaconda3/envs/arc-vexa/lib:' + CANN + '/lib64:/usr/lib64:/usr/local/Ascend/driver/lib64/driver:/usr/local/Ascend/driver/lib64/common'
-        site = str(ROOT / '.exp-validation/dispatch-backend/site') + ':' + str(ROOT / '.exp-validation/clock-focused-cxx17/site')
+        site = str(BACKEND / 'site') + ':' + str(CLOCK / 'site')
+        clock_cache = ROOT / ('.exp-validation/jit-clock-pr1-cann93-cxx17' if CANN93_MODE else '.exp-validation/jit-clock-pr1-cxx17')
+        backend_cache = ROOT / ('.exp-validation/jit-dispatch-ab-cann93' if CANN93_MODE else '.exp-validation/jit-dispatch-ab')
         command = ['bash', '-c', 'source "$1" >/dev/null || exit $?; shift; exec "$@"', 'dispatch-smoke', CANN + '/set_env.sh',
             'env', 'ASCEND_HOME_PATH=' + CANN, 'ASCEND_TOOLKIT_HOME=' + CANN, 'LD_LIBRARY_PATH=' + libs,
+            'ASCEND_OPP_PATH=' + CANN + '/opp', 'ASCEND_AICPU_PATH=' + CANN,
             'PYTHONPATH=' + site, 'CPLUS_INCLUDE_PATH=' + TOOL + '/include',
-            'EP_JIT_CACHE_DIR=' + str(ROOT / '.exp-validation/jit-dispatch-ab'),
-            'DG_JIT_CACHE_DIR=' + str(ROOT / '.exp-validation/jit-clock-pr1-cxx17'),
+            'EP_JIT_CACHE_DIR=' + str(backend_cache), 'DG_JIT_CACHE_DIR=' + str(clock_cache),
             PYTHON, '-B', '-m', 'torch.distributed.run', '--nnodes=1', '--nproc-per-node=8',
-            '--node-rank=0', '--master-addr=127.0.0.1', '--master-port=29781', '--max-restarts=0',
+            '--node-rank=0', '--master-addr=127.0.0.1', '--master-port=' + str(port), '--max-restarts=0',
             str(BASE / 'dispatch_ab_bench.py'), '--run-id', run_id, '--output', str(output),
-            '--warmup', '1', '--iterations', '2', '--profile-kernels']
+            '--warmup', '1', '--iterations', '2', '--profile-kernels', '--backend-site', str(BACKEND / 'site')]
+        if CANN93_MODE:
+            stage = 'single_device_jit_compile_load'
+            # 复用同一套命令内环境；只进行编译加载，不启动时钟设备 kernel。
+            index = command.index(PYTHON)
+            jit_command = command[:index] + [PYTHON, '-B', '-c',
+                'import torch,torch_npu; from exp_clock_pr1 import _C; '
+                'torch.npu.set_device(0); _C._clock_benchmark_device_cxx17(); '
+                '_C._clock_align_warmup(); torch.npu.synchronize(); torch.npu.empty_cache(); print("jit_load_passed")']
+            report['jit_device_initialization_performed'] = True
+            checkpoint()
+            with (output / 'single-device-jit.log').open('xb') as log:
+                process = subprocess.Popen(jit_command, stdout=log, stderr=log, cwd=BASE, start_new_session=True)
+                try:
+                    code = process.wait(timeout=180)
+                except subprocess.TimeoutExpired:
+                    os.killpg(process.pid, signal.SIGTERM)
+                    try:
+                        process.wait(timeout=30)
+                    except subprocess.TimeoutExpired:
+                        report['forced_kill'] = True
+                        os.killpg(process.pid, signal.SIGKILL)
+                        process.wait(timeout=10)
+                    raise
+            assert code == 0, 'single_device_jit_compile_load_failed'
+            report['single_device_jit_compile_load_passed'] = True
+            report['after_jit_occupancy'] = occupancy(0)
+            assert report['after_jit_occupancy']['safe_to_use'], 'devices_not_idle_after_jit'
         stage = 'run_smoke'
         with (output / 'torchrun.log').open('xb') as log:
             process = subprocess.Popen(command, stdout=log, stderr=log, cwd=BASE, start_new_session=True)
@@ -98,8 +139,16 @@ def main():
     except Exception as exc:
         report.update(status='failed', failed_stage=stage, error_type=type(exc).__name__,
                       reason=str(exc)[:180] if isinstance(exc, AssertionError) else 'read_saved_smoke_log')
+        errors = []
+        for name in ('single-device-jit.log', 'torchrun.log'):
+            path = output / name
+            if path.is_file():
+                errors.extend(line[:300] for line in path.read_text(errors='replace').splitlines()
+                    if re.search(r'Error|Exception|error:|failed|undefined|not found', line)
+                    and not re.search(r'password|secret|Authorization|PRIVATE KEY', line, re.I))
+        report['error_excerpt'] = list(dict.fromkeys(errors[:2] + errors[-2:]))
     finally:
-        if report['tests_started']:
+        if report['tests_started'] or report.get('jit_device_initialization_performed'):
             try:
                 report['postflight'] = occupancy(0)
                 report['all_8_devices_idle_after'] = report['postflight']['safe_to_use']

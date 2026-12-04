@@ -21,6 +21,9 @@ def main():
     parser.add_argument('--lead-us', type=int, default=200000, help='对齐放行提前量，默认 200000 us')
     parser.add_argument('--expert-alignment', type=int, default=256, help='专家输出行对齐，默认 256，与 PR baseline 一致')
     parser.add_argument('--profile-kernels', action='store_true', help='采集逐任务 profiler CSV，默认关闭')
+    parser.add_argument('--backend-site', type=Path,
+                        default=Path('/home/c00996840/ai/exp/.exp-validation/dispatch-backend/site'),
+                        help='预期的后端安装目录，默认原 CANN 9.2 隔离安装')
     args = parser.parse_args()
     assert args.iterations > 0 and args.warmup >= 0 and args.expert_alignment > 0
     rank, local, world = (int(os.environ[name]) for name in ('RANK', 'LOCAL_RANK', 'WORLD_SIZE'))
@@ -55,7 +58,7 @@ def main():
         import deep_ep
         from exp_clock_pr1 import _C
         from exp_clock_pr1.mega.clock_align import ClockAlign
-        assert '/exp/.exp-validation/dispatch-backend/site/' in deep_ep.__file__, 'unexpected_deepep_install'
+        assert Path(deep_ep.__file__).resolve().parent.parent == args.backend_site.resolve(), 'unexpected_deepep_install'
         torch.npu.set_device(local)
         selected = True
         result['stage'] = 'init_communication_groups'

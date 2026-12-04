@@ -26,6 +26,7 @@ ACTIONS = {'focused-build': ('focused_build_remote.py', 1100),
            'inspect-cann93-import': ('inspect_cann93_import_remote.py', 510),
            'build-cann93': ('build_cann93_remote.py', 2700),
            'dispatch-smoke8': ('dispatch_smoke8_remote.py', 1050),
+           'dispatch-smoke8-cann93': ('dispatch_smoke8_remote.py', 1320),
            'dispatch-ep64': ('dispatch_ep64_remote.py', 1650),
            'inspect-jit': ('inspect_jit_remote.py', 90),
            'probe-jit-toolchain': ('probe_jit_toolchain_remote.py', 510),
@@ -76,9 +77,11 @@ def main():
     elif action == 'inspect-occupants':
         probe = Path(__file__).with_name('inspect_occupants_node.py').read_text(encoding='utf-8')
         source = ('OCCUPANT_SOURCE=' + repr(probe) + '\n').encode() + source
-    elif action in ('dispatch-smoke8', 'dispatch-ep64'):
+    elif action in ('dispatch-smoke8', 'dispatch-smoke8-cann93', 'dispatch-ep64'):
         scripts = Path(__file__).resolve().parent
         prefix = ''
+        if action == 'dispatch-smoke8-cann93':
+            prefix += 'CANN93_MODE=True\n'
         for variable, path in [('WORKER_SOURCE', scripts / 'dispatch_ab_bench.py'),
                                ('PROFILE_SOURCE', scripts / 'dispatch_profile.py'),
                                ('STATUS_SOURCE', scripts.parent / 'arcvexa/diagnostics/check_npu_status.py')]:
