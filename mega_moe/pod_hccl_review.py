@@ -9,7 +9,7 @@ from pod_deploy_build import REVISION
 
 REMOTE_SOURCE = r'''
 from pathlib import Path
-import json,re,subprocess
+import json,re,subprocess,os
 root=Path('/usr/local/Ascend/cann-9.2.0/tools/hccl_test')
 snippets=[]
 patterns=[r'check_result',r'MPI_(?:Allreduce|Reduce|Gather|Allgather)',r'checkResult|checkRet|check_result|CheckResult']
@@ -26,16 +26,32 @@ for base in [root/'common',root/'opbase_test']:
         if len(snippets)>=12:break
     if len(snippets)>=12:break
 print(json.dumps({'correctness_source_snippets':snippets},ensure_ascii=False))
+# 只返回与当前 SSH 来源相关的 root 认证事件计数，不返回原始日志或凭据。
+client_ip=os.environ.get('SSH_CONNECTION','').split(' ')[0]
+try:
+    p=subprocess.run(['journalctl','-u','sshd','--since','-20min','--no-pager','-n','500'],capture_output=True,timeout=10)
+    text=p.stdout.decode('utf-8','replace')
+    if not text.strip() or '-- No entries --' in text:
+        log=Path('/var/log/secure')
+        if log.is_file():
+            with log.open('rb') as stream:
+                stream.seek(max(0,log.stat().st_size-131072))
+                text=stream.read().decode('utf-8','replace')
+    lines=[x for x in text.splitlines() if client_ip and client_ip in x and 'root' in x]
+    flags={word:sum(word.lower() in x.lower() for x in lines) for word in ['Accepted password','Failed password','authentication failure','locked','expired','maximum authentication attempts','pam_faillock']}
+    print(json.dumps({'auth_log_same_client_root_counts':flags,'matching_line_count':len(lines),'journal_exit':p.returncode}))
+except Exception as exc:
+    print(json.dumps({'auth_log_probe_error':type(exc).__name__}))
 '''
 
 
 def main():
     logging.disable(logging.CRITICAL)
     root=Path.cwd()/'urma-bench'/REVISION
-    for index in [0,1]:
+    for index in [1]:
         client=connect(index)
         try:
-            if index==0:
+            if index==1:
                 stdin,out,err=client.exec_command('timeout -k 3 20 python3 -',timeout=30)
                 stdin.write(REMOTE_SOURCE)
                 stdin.flush()
@@ -44,7 +60,8 @@ def main():
                 code=out.channel.recv_exit_status()
                 (root/'hccl-correctness-source.json').write_bytes(data)
                 assert code==0 and not errors
-                print(json.dumps(json.loads(data),ensure_ascii=False))
+                for line in data.decode('utf-8').splitlines():
+                    print(json.dumps(json.loads(line),ensure_ascii=False))
             _,out,err=client.exec_command('timeout -k 3 10 npu-smi info -t proc-mem -i 0',timeout=20)
             text=out.read(4096).decode('utf-8','replace')
             errors=err.read(4096)
