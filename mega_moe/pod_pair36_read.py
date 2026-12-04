@@ -11,11 +11,25 @@ import sys
 
 from pod_common import connect, credentials
 from pod_deploy_build import REMOTE, REVISION
-from pod_hccl_qualify import mpi_run
-from pod_pair13 import measure_read, remote_json, saved_output
+from pod_hccl_qualify import ENV, mpi_run
+from pod_pair13 import measure_read, saved_output
 
 ROOT = Path.cwd() / "urma-bench" / REVISION
 INDICES = (3, 6)
+
+
+def remote_json(client, script):
+    command = ENV + "exec " + shlex.join(["timeout", "-k", "3", "25", "python3", "-c", script])
+    stdin, out, err = client.exec_command("bash -c " + shlex.quote(command), timeout=35)
+    stdin.close()
+    raw, errors = out.read(24000), err.read(8192)
+    code = out.channel.recv_exit_status()
+    if code != 0 or errors:
+        (ROOT / "read-remote-check.stdout.log").write_bytes(raw)
+        (ROOT / "read-remote-check.stderr.log").write_bytes(errors)
+        print(json.dumps({"remote_check_exit": code, "stderr_bytes": len(errors)}))
+        raise RuntimeError("REMOTE_CHECK_FAILED")
+    return json.loads(raw)
 
 
 def idle(client):
@@ -44,7 +58,9 @@ def main():
         stage = "artifact_identity"
         identities = []
         for index, client in zip(INDICES, clients):
+            stage = f"host{index}_occupancy"
             idle(client)
+            stage = f"host{index}_artifact_identity"
             script = ("import json,hashlib,pathlib,os; "
                 "r=pathlib.Path(" + repr(REMOTE) + "); "
                 "s=json.loads((r/'build-summary.json').read_text()); "
