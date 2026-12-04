@@ -20,7 +20,7 @@ def sha(data):
 
 
 def build(options):
-    root = SHARE / options['candidate_commit']
+    root = SHARE / options['candidate_commit'] / 'crlf-preserved'
     root.mkdir(parents=True, exist_ok=False)
     (root/'request.json').write_text(json.dumps(options, indent=2))
     assert sha(BASE.read_bytes()) == BASE_SHA
@@ -32,9 +32,13 @@ def build(options):
         'deep_gemm/include/deep_gemm/comm/mega_moe.hpp',
         'deep_gemm/include/deep_gemm/mega_moe.hpp'}
     for name, spec in options['headers'].items():
-        assert sha(contents[name]) == spec['base_sha256'], name
+        original_header = contents[name]
+        assert sha(original_header.replace(b'\r\n', b'\n')) == spec['base_sha256'], name
         data = base64.b64decode(spec['data'], validate=True)
         assert sha(data) == spec['sha256'], name
+        if b'\r\n' in original_header:
+            assert original_header.count(b'\r\n') == original_header.count(b'\n'), name
+            data = data.replace(b'\n', b'\r\n')
         contents[name] = data
     record = next(name for name in contents if name.endswith('.dist-info/RECORD'))
     rows = io.StringIO(newline='')
@@ -97,6 +101,8 @@ def build(options):
     manifest = dict(candidate_commit=options['candidate_commit'], base_commit=options['base_commit'],
         user_patch_sha256=options['user_patch_sha256'],wheel=str(target),wheel_sha256=sha(target.read_bytes()),
         base_wheel_sha256=BASE_SHA,reused_native_sha256=native,changed_runtime_files=list(options['headers']),
+        header_line_endings={name:('CRLF' if b'\r\n' in original[name] else 'LF') for name in options['headers']},
+        normalized_candidate_sha256={name:sha(contents[name].replace(b'\r\n',b'\n')) for name in options['headers']},
         runtime_hashes={name.removeprefix('deep_gemm/'):sha(data) for name,data in contents.items()
                         if name.startswith('deep_gemm/') and name.endswith(('.py','.hpp','.so'))})
     (root/'manifest.json').write_text(json.dumps(manifest,indent=2))
