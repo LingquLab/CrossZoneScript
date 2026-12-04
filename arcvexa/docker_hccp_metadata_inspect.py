@@ -84,7 +84,7 @@ print(json.dumps(dict(read_only=True,container_started=False,npu_tests_run=False
 '''
 
 
-def main(prefix='green-docker-hccp-metadata'):
+def main(prefix='green-docker-hccp-metadata', target_hosts=None):
     parser = Parser(description=__doc__)
     parser.add_argument('--args-file', type=Path, help='Bridge参数JSON；仅接受空对象；只读保存日志、通信节点和库元数据')
     args = parser.parse_args()
@@ -93,6 +93,8 @@ def main(prefix='green-docker-hccp-metadata'):
     base = Path.cwd()
     context = json.loads((base / 'arcvexa-green-deploy-context.json').read_text(encoding='utf-8'))
     assert context['hosts'] == HOSTS and context['target'] == TARGET
+    targets = HOSTS if target_hosts is None else target_hosts
+    assert targets and all(host in HOSTS for host in targets) and len(set(targets)) == len(targets)
     env = dict(os.environ)
     env['PATH'] = str(Path(context['ssh']).parent) + os.pathsep + env.get('PATH', '')
 
@@ -107,7 +109,7 @@ def main(prefix='green-docker-hccp-metadata'):
         return dict(host=host, **json.loads(p.stdout))
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
-        report = dict(inspection_complete=True, read_only=True, hosts=list(pool.map(inspect, HOSTS)))
+        report = dict(inspection_complete=True, read_only=True, hosts=list(pool.map(inspect, targets)))
     (base / (prefix + '-results.json')).write_text(json.dumps(report, indent=2), encoding='utf-8')
     print(json.dumps(report, ensure_ascii=True))
 
