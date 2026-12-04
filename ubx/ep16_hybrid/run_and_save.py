@@ -40,7 +40,7 @@ def main():
     attempt = args['attempt']
     mode = args.get('mode')
     if mode is not None:
-        assert mode == 'bound-peer' and set(sizes) <= {64, 128}
+        assert mode == 'bound-peer'
         traffic = {'mode': mode}
     else:
         percent = args.get('percent', 25)
