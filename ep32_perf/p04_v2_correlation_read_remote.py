@@ -20,8 +20,7 @@ for sample in range(3):
   candidates=[x for x in kernel_rows if str(x.get('name',x.get('opname',''))).strip()==task['name'] and number(x.get('durationus',x.get('taskdurationus')))==task['duration']]
   assert len(candidates)==1;raw=candidates[0];stream_id=raw.get('streamid');task_id=raw.get('taskid');start=task['start'];end=None if start is None else start+task['duration'];missing=[]
   row=dict(rank=rank,round=saved['round'],sample_index=sample,gate_local=launch,device_task=dict(name=task['name'],start_us=start,end_us=end,duration_us=task['duration'],stream_id=stream_id,task_id=task_id,device_id=raw.get('deviceid'),timestamp_source='kernel_details.csv'),source_csv=str(source),source_diagnostic=str(directory/'diagnostic.json'),missing=missing)
-  if stream_id is None:missing.append('CSV stream identifier')
-  if task_id is None:missing.append('CSV task identifier')
+
   schemas.append(dict(rank=rank,sample_index=sample,csv=str(source),columns=columns))
   previous=[]
   if stream_id is not None and start is not None:
@@ -39,6 +38,12 @@ for sample in range(3):
   task_events=[e for e in events if e.get('ph')=='X' and str(e.get('name','')).strip()==task['name'] and number(e.get('dur')) is not None and abs(number(e['dur'])-task['duration'])<.01]
   device_event=task_events[0] if len(task_events)==1 else None
   row['device_trace_event']=span(device_event) if device_event else None
+  if device_event:
+   trace_ids=norm(device_event.get('args',{}))
+   if stream_id is None:stream_id=trace_ids.get('streamid');row['device_task']['stream_id']=stream_id
+   if task_id is None:task_id=trace_ids.get('taskid');row['device_task']['task_id']=task_id
+  if stream_id is None:missing.append('stream identifier in CSV and matched device trace')
+  if task_id is None:missing.append('task identifier in CSV and matched device trace')
   if device_event is None:missing.append('unique dispatch device timeline span')
   apis=[e for e in events if e.get('ph')=='X' and any(k in str(e.get('name','')).lower() for k in ['aclrtlaunchkernel','rtkernellaunch'])]
   native=[e for e in events if e.get('ph')=='X' and 'dispatch_low_latency' in str(e.get('name','')).lower() and e not in task_events]
@@ -67,9 +72,10 @@ for sample in range(3):
     before=[e for e in events if e.get('ph')=='X' and str(e.get('pid'))==str(device_event.get('pid')) and str(e.get('tid'))==str(device_event.get('tid')) and number(e.get('ts')) is not None and number(e.get('dur')) is not None and number(e['ts'])<dst]
     if before:
      prior=max(before,key=lambda e:number(e['ts']));p=span(prior);p['gap_before_dispatch_us']=dst-p['end'];p['coverage']='Same recorded hardware trace pid/tid; not complete historical queue';row['previous_same_stream']=p
-  row['acl_launch_cpu_call']=span(matched[0]) if len(matched)==1 else None;row['launch_linkage']=linkage
+  preferred=[e for e in matched if 'aclrtlaunchkernel' in str(e.get('name','')).lower()] or matched
+  row['acl_launch_cpu_call']=span(preferred[0]) if len(preferred)==1 else None;row['launch_linkage']=linkage
   row['acl_launch_candidates']=[span(e) for e in apis]
-  if len(matched)!=1:missing.append('unambiguous CPU launch to device dispatch linkage')
+  if len(preferred)!=1:missing.append('unambiguous CPU launch to device dispatch linkage')
   if row['previous_same_stream'] is None:missing.append('preceding same-stream task and queue gap; no recorded predecessor')
   infos=[]
   for path in directory.rglob('profiler_info*.json'):
