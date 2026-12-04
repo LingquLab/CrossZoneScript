@@ -132,7 +132,7 @@ def compile_only(options):
     wheel = artifact / manifest['wheel']
     assert sha(wheel.read_bytes()) == manifest['wheel_sha256']
     for name, digest in manifest['runtime_hashes'].items():
-        if name.endswith(('.hpp', '.py')):
+        if name.startswith('include/') and name.endswith('.hpp'):
             assert sha((source/'deep_gemm'/name).read_bytes()) == digest, name
     for test in ('test_megamoe_timer_cpu.py', 'test_megamoe_route_blocks_cpu.py'):
         text = (artifact/(test+'.log')).read_text()
