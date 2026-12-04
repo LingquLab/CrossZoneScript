@@ -15,12 +15,16 @@ CANN93_MODE = globals().get('CANN93_MODE', False)
 MIXED_RUNTIME = globals().get('CANN93_BUILD_CANN92_RUNTIME', False)
 PRELOAD_OPAPI = globals().get('HYBRID_PRELOAD_OPAPI', False)
 RESUME_PRELOAD = globals().get('RESUME_HYBRID_PRELOAD', False)
+HYBRID_TOOLKIT = globals().get('HYBRID_TOOLKIT', False)
 assert not MIXED_RUNTIME or CANN93_MODE
 assert not PRELOAD_OPAPI or MIXED_RUNTIME
 assert not RESUME_PRELOAD or PRELOAD_OPAPI
+assert not HYBRID_TOOLKIT or (PRELOAD_OPAPI and not RESUME_PRELOAD)
 BASE_NAME = 'dispatch-ab-cann93-cann92-runtime' if MIXED_RUNTIME else ('dispatch-ab-cann93' if CANN93_MODE else 'dispatch-ab')
 if PRELOAD_OPAPI:
     BASE_NAME += '-preload'
+if HYBRID_TOOLKIT:
+    BASE_NAME += '-toolkit'
 BASE = ROOT / '.exp-validation' / BASE_NAME
 CANN = '/mnt/share/chenxu/cann-9.3.0' if CANN93_MODE else '/home/Ascend/cann-9.2.0'
 RUNTIME = '/home/Ascend/cann-9.2.0' if MIXED_RUNTIME else CANN
@@ -34,6 +38,8 @@ def main():
     receipt_name = 'dispatch-ab-smoke8-cann93-cann92-runtime-result.json' if MIXED_RUNTIME else ('dispatch-ab-smoke8-cann93-result.json' if CANN93_MODE else 'dispatch-ab-smoke8-result.json')
     if PRELOAD_OPAPI:
         receipt_name = receipt_name.replace('-result.json', '-preload-result.json')
+    if HYBRID_TOOLKIT:
+        receipt_name = receipt_name.replace('-result.json', '-toolkit-result.json')
     receipt = ROOT / 'run/scripts' / receipt_name
     prior = None
     if RESUME_PRELOAD:
@@ -69,6 +75,10 @@ def main():
         assert previous['status'] == 'failed' and previous['rank_stages'] == ['import']
         assert previous['npu_tests_run'] is False and previous['all_8_devices_idle_after']
         assert 'unexpected_runtime_library_path' in previous['error_excerpt'][0]
+    if HYBRID_TOOLKIT:
+        previous = json.loads((ROOT / 'run/scripts/dispatch-ab-smoke8-cann93-cann92-runtime-preload-result.json').read_text())
+        assert previous['status'] == 'failed' and previous['failed_stage'] == 'collect_smoke'
+        assert previous['all_8_devices_idle_after'] and previous['npu_tests_run'] is False
     if not RESUME_PRELOAD:
         BASE.mkdir()
     for name, source in [('dispatch_ab_bench.py', WORKER_SOURCE), ('dispatch_profile.py', PROFILE_SOURCE),
@@ -80,6 +90,8 @@ def main():
     run_prefix = 'dispatch-ab-smoke8-cann93-cann92rt-' if MIXED_RUNTIME else ('dispatch-ab-smoke8-cann93-' if CANN93_MODE else 'dispatch-ab-smoke8-')
     if PRELOAD_OPAPI:
         run_prefix += 'preload-'
+    if HYBRID_TOOLKIT:
+        run_prefix += 'toolkit-'
     run_id = run_prefix + datetime.datetime.now().strftime('%Y%m%d_%H%M%S')
     output = ROOT / 'run' / run_id
     output.mkdir()
@@ -131,18 +143,26 @@ def main():
             rows.append(row)
         return dict(device=device, query_exit_code=p.returncode, processes=rows)
     try:
-        if RESUME_PRELOAD:
+        jit_home = CANN
+        if HYBRID_TOOLKIT:
+            stage = 'create_private_toolkit_paths'
+            report['hybrid_toolkit'] = create_hybrid_toolkit(
+                ROOT / '.exp-validation/toolkit-cann93-compiler-cann92-runtime', CANN, RUNTIME)
+            jit_home = report['hybrid_toolkit']['toolkit_home']
+            assert report['hybrid_toolkit']['compiler_sha256'] == 'd18a84e77e4d6c2c64d4fe4a5efdd58a3239b9a05c6e30aef086ee3b20fb7cb0'
+            assert report['hybrid_toolkit']['hcomm_sha256'] == 'a84d76e3d408cfcdbff2662823cd3b049b7ea638eb8ed421f22f052efb46d6c8'
+        if RESUME_PRELOAD or HYBRID_TOOLKIT:
             stage = 'inspect_device_occupants_before_wait'
             with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
                 report['occupants_before_wait'] = list(pool.map(occupant, range(8)))
             checkpoint()
             assert not any(p.get('belongs_to_this_test') is True for d in report['occupants_before_wait'] for p in d['processes']), 'unexpected_prior_owned_process_requires_inspection'
         stage = 'preflight_occupancy'
-        report['preflight'] = occupancy(0 if RESUME_PRELOAD else 120)
+        report['preflight'] = occupancy(0 if RESUME_PRELOAD or HYBRID_TOOLKIT else 120)
         checkpoint()
-        if not RESUME_PRELOAD:
+        if not RESUME_PRELOAD and not HYBRID_TOOLKIT:
             assert report['preflight']['safe_to_use'], 'devices_busy_or_unknown_no_test_started'
-        port = 29788 if PRELOAD_OPAPI else (29787 if MIXED_RUNTIME else (29783 if CANN93_MODE else 29781))
+        port = 29789 if HYBRID_TOOLKIT else (29788 if PRELOAD_OPAPI else (29787 if MIXED_RUNTIME else (29783 if CANN93_MODE else 29781)))
         with socket.socket() as sock:
             sock.bind(('127.0.0.1', port))
         libs = TOOL + '/lib:/home/anaconda3/envs/arc-vexa/lib:' + RUNTIME + '/lib64:/usr/lib64:/usr/local/Ascend/driver/lib64/driver:/usr/local/Ascend/driver/lib64/common'
@@ -152,8 +172,11 @@ def main():
         if MIXED_RUNTIME:
             clock_cache = ROOT / '.exp-validation/jit-clock-pr1-cann93-cann92rt'
             backend_cache = ROOT / '.exp-validation/jit-dispatch-ab-cann93-cann92rt'
+        if HYBRID_TOOLKIT:
+            clock_cache = ROOT / '.exp-validation/jit-clock-pr1-cann93-cann92rt-toolkit'
+            backend_cache = ROOT / '.exp-validation/jit-dispatch-ab-cann93-cann92rt-toolkit'
         command = ['bash', '-c', 'source "$1" >/dev/null || exit $?; shift; exec "$@"', 'dispatch-smoke', RUNTIME + '/set_env.sh',
-            'env', 'ASCEND_HOME_PATH=' + CANN, 'ASCEND_TOOLKIT_HOME=' + RUNTIME, 'LD_LIBRARY_PATH=' + libs,
+            'env', 'ASCEND_HOME_PATH=' + jit_home, 'ASCEND_TOOLKIT_HOME=' + RUNTIME, 'LD_LIBRARY_PATH=' + libs,
             'ASCEND_OPP_PATH=' + RUNTIME + '/opp', 'ASCEND_AICPU_PATH=' + RUNTIME,
             'PYTHONPATH=' + site, 'CPLUS_INCLUDE_PATH=' + TOOL + '/include',
             'EP_JIT_CACHE_DIR=' + str(backend_cache), 'DG_JIT_CACHE_DIR=' + str(clock_cache),
@@ -177,7 +200,7 @@ def main():
                 log.write(probe.stdout)
             assert probe.returncode == 0, 'runtime_import_preflight_failed'
             report['loaded_runtime_libraries_before_jit'] = json.loads(probe.stdout)
-        if CANN93_MODE and not RESUME_PRELOAD:
+        if CANN93_MODE and not RESUME_PRELOAD and not HYBRID_TOOLKIT:
             stage = 'single_device_jit_compile_load'
             # 复用同一套命令内环境；只进行编译加载，不启动时钟设备 kernel。
             index = command.index(PYTHON)
@@ -207,7 +230,7 @@ def main():
             report['after_jit_occupancy'] = occupancy(0)
             assert report['after_jit_occupancy']['safe_to_use'], 'devices_not_idle_after_jit'
         stage = 'final_launch_occupancy'
-        report['launch_occupancy'] = occupancy(120 if RESUME_PRELOAD else 0)
+        report['launch_occupancy'] = occupancy(120 if RESUME_PRELOAD or HYBRID_TOOLKIT else 0)
         assert report['launch_occupancy']['safe_to_use'], 'devices_not_idle_at_smoke_launch'
         stage = 'run_smoke'
         with (output / 'torchrun.log').open('xb') as log:

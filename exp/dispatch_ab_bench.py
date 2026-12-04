@@ -95,6 +95,8 @@ def main():
         reference_group = dist.new_group(backend='hccl', timeout=datetime.timedelta(seconds=120))
         _C._clock_benchmark_device_cxx17()
         align = ClockAlign(group, args.lead_us)
+        if args.expected_runtime_root is not None:
+            result['loaded_runtime_libraries_before_ep_buffer'] = loaded_runtime_libraries(args.expected_runtime_root)
         result['stage'] = 'construct_ep_buffer'
         checkpoint()
         ep = deep_ep.EPBuffer(reference_group, num_max_tokens_per_rank=4, hidden=5120,
