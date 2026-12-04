@@ -2,6 +2,7 @@
 import base64
 import datetime
 import hashlib
+import ipaddress
 import json
 import os
 from pathlib import Path
@@ -19,12 +20,17 @@ ROOT = Path("/home/c00996840/ai/ArcVexa")
 def main():
     assert (VARIANT, TOOLING) in (("urma-launcher-probe", "a967cb95fe4e3cf727a4aa33e8447509b714f596"),
         ("urma-tid-probe", "2dd9a21a9fb441482ad7f4725d61bf9642d6c9b2"),
-        ("rdma-hrn5-probe", "379942e479be956b79e2e309ab0db573f60315bf"))
+        ("rdma-hrn5-probe", "379942e479be956b79e2e309ab0db573f60315bf"),
+        ("rdma-mapped18-probe", "379942e479be956b79e2e309ab0db573f60315bf"))
+    mapped = VARIANT == "rdma-mapped18-probe"
+    rdma = VARIANT in ("rdma-hrn5-probe", "rdma-mapped18-probe")
+    rdma_ids = (7, 5) if mapped else (0, 1)
+    label = "mapped18" if mapped else "launcher"
     state = ROOT / ".arcvexa/docker-validation" / RUNTIME
     receipt = state / (VARIANT + ".json")
-    name = "arc-vexa-docker-" + RUNTIME[:12] + "-launcher-" + TOOLING[:7]
-    overlay = ROOT / ".arcvexa/docker-tooling" / TOOLING
-    data = ROOT / "run/docker" / (RUNTIME[:12] + "-launcher-" + TOOLING[:7])
+    name = "arc-vexa-docker-" + RUNTIME[:12] + "-" + label + "-" + TOOLING[:7]
+    overlay = ROOT / ".arcvexa/docker-tooling" / (TOOLING + ("-mapped18" if mapped else ""))
+    data = ROOT / "run/docker" / (RUNTIME[:12] + "-" + label + "-" + TOOLING[:7])
     result = dict(status="failed", runtime_candidate=RUNTIME, host_tooling_commit=TOOLING,
                   image_rebuilt=False, runtime_source_modified=False, npu_tests_run=False, container=name)
     stage = "validate_scope"
@@ -74,19 +80,26 @@ def main():
         assert prior["status"] == "failed" and prior["provider_load_passed"] and prior["owned_container_stopped"]
         previous_launcher = None
         if VARIANT != "urma-launcher-probe":
-            prerequisite = "urma-tid-probe" if VARIANT == "rdma-hrn5-probe" else "urma-launcher-probe"
+            prerequisite = "rdma-hrn5-probe" if mapped else ("urma-tid-probe" if rdma else "urma-launcher-probe")
             prior = json.loads((state / (prerequisite + ".json")).read_text())
-            expected_stage = "mc2_ep2_smoke" if VARIANT == "rdma-hrn5-probe" else "set_device_0"
+            expected_stage = "mc2_ep2_smoke" if rdma else "set_device_0"
             assert prior["status"] == "failed" and prior["failed_stage"] == expected_stage and prior["owned_container_stopped"]
             assert prior["mount_validation_passed"] and prior["runtime_revision_and_api_verified"]
             _, text = run(["docker", "container", "inspect", prior["container"]], capture=True)
             previous_launcher = json.loads(text)[0]
             assert previous_launcher["State"]["Status"] == "exited" and previous_launcher["Image"] == previous["image_id"]
             assert Path("/dev/ummu/tid").is_char_device()
-            if VARIANT == "rdma-hrn5-probe":
+            if rdma:
                 assert prior["devices_passed"] == [0, 1]
-                for device in (0, 1):
+                for device in rdma_ids:
                     assert Path("/sys/class/infiniband_verbs/uverbs" + str(device) + "/ibdev").read_text().strip() == "hrn5_" + str(device)
+            if mapped:
+                memory = json.loads((state / "tilexr-memory-probe.json").read_text())
+                assert memory["memory_correctness_passed"] and memory["owned_container_stopped"]
+                for device, address in ((7, "10.2.0.11"), (5, "10.2.0.17")):
+                    gid = Path("/sys/class/infiniband/hrn5_" + str(device) + "/ports/1/gids/1").read_text().strip()
+                    assert str(ipaddress.IPv6Address(gid).ipv4_mapped) == address
+                result["npu_rdma_mapping"] = {"0": "uverbs7", "1": "uverbs5"}
         for suffix in ("", "-urma-device-probe", "-urma-ummu-probe", "-urma-strace-probe"):
             _, text = run(["docker", "container", "inspect", "arc-vexa-docker-" + RUNTIME[:12] + suffix], capture=True)
             assert json.loads(text)[0]["State"]["Status"] == "exited"
@@ -116,8 +129,8 @@ def main():
         owned = True
         command = ["bash", launcher, "run", "--image", previous["image_id"], "--name", name, "--devices", "0,1",
                    "--data-dir", data, "--urma-lib-dir", "/usr/lib64", "--urma-devices"]
-        if VARIANT == "rdma-hrn5-probe":
-            command += ["--rdma-devices", "0,1", "--rdma-provider", "/usr/lib64/libhrn5-rdmav34.so"]
+        if rdma:
+            command += ["--rdma-devices", ",".join(map(str, rdma_ids)), "--rdma-provider", "/usr/lib64/libhrn5-rdmav34.so"]
         run(command, timeout=90)
         _, text = run(["docker", "container", "inspect", name], capture=True)
         container = json.loads(text)[0]
@@ -128,8 +141,9 @@ def main():
         expected = {"/dev/davinci0", "/dev/davinci1", "/dev/davinci_manager", "/dev/hisi_hdc"}
         if VARIANT != "urma-launcher-probe":
             expected.add("/dev/ummu/tid")
-        if VARIANT == "rdma-hrn5-probe":
-            expected.update(("/dev/infiniband/uverbs0", "/dev/infiniband/uverbs1", "/dev/infiniband/rdma_cm"))
+        if rdma:
+            expected.update("/dev/infiniband/uverbs" + str(device) for device in rdma_ids)
+            expected.add("/dev/infiniband/rdma_cm")
         urma = {str(path) for path in Path("/dev/uburma").glob("*") if path.is_char_device()}
         assert urma and len(urma) <= 32
         assert {item["PathOnHost"] for item in devices} == expected | urma
@@ -137,7 +151,13 @@ def main():
             original_devices = {item["PathOnHost"] for item in previous_launcher["HostConfig"]["Devices"]}
             delta = {"/dev/ummu/tid"} if VARIANT == "urma-tid-probe" else {
                 "/dev/infiniband/uverbs0", "/dev/infiniband/uverbs1", "/dev/infiniband/rdma_cm"}
-            assert original_devices | delta == expected | urma and not original_devices & delta
+            if mapped:
+                removed = {"/dev/infiniband/uverbs0", "/dev/infiniband/uverbs1"}
+                delta = {"/dev/infiniband/uverbs7", "/dev/infiniband/uverbs5"}
+                assert original_devices - removed | delta == expected | urma
+                result["device_mapping_removed"] = sorted(removed)
+            else:
+                assert original_devices | delta == expected | urma and not original_devices & delta
             result["device_mapping_delta"] = sorted(delta)
         assert all(item["PathOnHost"] == item["PathInContainer"] and item["CgroupPermissions"] == "rwm" for item in devices)
         mounts = {item["Destination"]: item for item in container["Mounts"]}
@@ -148,7 +168,7 @@ def main():
             def readonly_mounts(items):
                 return {(item["Destination"], item["Source"], item["RW"]) for item in items if item["Destination"] != "/opt/arcvexa/run"}
             extra = set()
-            if VARIANT == "rdma-hrn5-probe":
+            if rdma and not mapped:
                 extra = {("/usr/lib/aarch64-linux-gnu/libibverbs/libhrn5-rdmav34.so", str(Path("/usr/lib64/libhrn5-rdmav34.so").resolve()), False),
                          ("/etc/libibverbs.d/hrn5.driver", str(Path("/etc/libibverbs.d/hrn5.driver").resolve()), False)}
             assert readonly_mounts(previous_launcher["Mounts"]) | extra == readonly_mounts(container["Mounts"])
@@ -161,11 +181,11 @@ def main():
                  "assert callable(torch_npu.npu_moe_distribute_combine_v2)")
         run(execute + ["90", "python", "-c", probe], timeout=120)
         result["runtime_revision_and_api_verified"] = True
-        if VARIANT == "rdma-hrn5-probe":
+        if rdma:
             stage = "load_provider_and_open_selected_rdma_devices"
             (data / "scripts").mkdir(exist_ok=True)
             probe = r'''
-import ctypes as ct,json
+import ctypes as ct,json,sys
 from pathlib import Path
 provider=ct.CDLL('/usr/lib/aarch64-linux-gnu/libibverbs/libhrn5-rdmav34.so')
 verbs=ct.CDLL('libibverbs.so.1')
@@ -182,11 +202,12 @@ count=ct.c_int()
 devices=verbs.ibv_get_device_list(ct.byref(count))
 assert devices and 2<=count.value<=32,'rdma_enumeration_failed'
 opened=[]
+wanted=set(sys.argv[1].split(','))
 try:
     names=[verbs.ibv_get_device_name(devices[i]).decode() for i in range(count.value)]
-    assert {'hrn5_0','hrn5_1'}<=set(names),'selected_rdma_devices_missing'
+    assert wanted==set(names),'selected_rdma_devices_missing'
     for index,name in enumerate(names):
-        if name not in ('hrn5_0','hrn5_1'): continue
+        if name not in wanted: continue
         context=verbs.ibv_open_device(devices[index])
         assert context,'selected_rdma_device_open_failed'
         assert verbs.ibv_close_device(context)==0,'selected_rdma_device_close_failed'
@@ -195,7 +216,7 @@ finally:
     verbs.ibv_free_device_list(devices)
 Path('/opt/arcvexa/run/scripts/rdma-probe.json').write_text(json.dumps(dict(provider_load_passed=True,enumerated_devices=names,opened_devices=opened)))
 '''
-            run(execute + ["90", "python", "-c", probe], timeout=120)
+            run(execute + ["90", "python", "-c", probe, ",".join("hrn5_" + str(device) for device in rdma_ids)], timeout=120)
             result["rdma_probe"] = json.loads((data / "scripts/rdma-probe.json").read_text())
         result["npu_tests_run"] = True
         result["devices_passed"] = []

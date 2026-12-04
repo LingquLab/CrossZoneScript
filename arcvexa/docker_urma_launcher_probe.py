@@ -21,7 +21,8 @@ def main(tooling=TOOLING, variant="urma-launcher-probe"):
         assert json.loads(args.args_file.read_text(encoding="utf-8")) == {}
     assert (variant, tooling) in (("urma-launcher-probe", TOOLING),
         ("urma-tid-probe", "2dd9a21a9fb441482ad7f4725d61bf9642d6c9b2"),
-        ("rdma-hrn5-probe", "379942e479be956b79e2e309ab0db573f60315bf"))
+        ("rdma-hrn5-probe", "379942e479be956b79e2e309ab0db573f60315bf"),
+        ("rdma-mapped18-probe", "379942e479be956b79e2e309ab0db573f60315bf"))
     base = Path.cwd()
     report = dict(status="failed", phase=variant, runtime_candidate=RUNTIME, host_tooling_commit=tooling)
     stage = "read_context"
@@ -62,8 +63,9 @@ def main(tooling=TOOLING, variant="urma-launcher-probe"):
                     host_log.write(p.stdout)
                 return dict(host=host, ssh_exit_code=p.returncode, **json.loads(p.stdout))
 
+            targets = HOSTS[:1] if variant == "rdma-mapped18-probe" else HOSTS
             with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
-                report["hosts"] = list(pool.map(probe, HOSTS))
+                report["hosts"] = list(pool.map(probe, targets))
             if all(item["status"] == "passed" and item["ssh_exit_code"] == 0 for item in report["hosts"]):
                 report["status"] = "passed"
     except Exception as error:

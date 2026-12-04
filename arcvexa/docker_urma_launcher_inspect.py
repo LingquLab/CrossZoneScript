@@ -18,8 +18,10 @@ tooling=sys.argv[1]
 variant=sys.argv[2]
 assert (variant,tooling) in (('urma-launcher-probe','a967cb95fe4e3cf727a4aa33e8447509b714f596'),
     ('urma-tid-probe','2dd9a21a9fb441482ad7f4725d61bf9642d6c9b2'),
-    ('rdma-hrn5-probe','379942e479be956b79e2e309ab0db573f60315bf'))
-name='arc-vexa-docker-'+runtime[:12]+'-launcher-'+tooling[:7]
+    ('rdma-hrn5-probe','379942e479be956b79e2e309ab0db573f60315bf'),
+    ('rdma-mapped18-probe','379942e479be956b79e2e309ab0db573f60315bf'))
+label='mapped18' if variant=='rdma-mapped18-probe' else 'launcher'
+name='arc-vexa-docker-'+runtime[:12]+'-'+label+'-'+tooling[:7]
 path=root/'.arcvexa/docker-validation'/runtime/(variant+'.json')
 report=dict(read_only=True,container_started=False,npu_tests_run=False,receipt_exists=path.is_file())
 def clean(line):
@@ -36,7 +38,7 @@ if path.is_file():
         lines=stream.read().decode(errors='replace').splitlines()
     selected=[line for line in lines if re.search(r'(?i)(RuntimeError|ImportError|ModuleNotFound|OSError|AssertionError|ERROR|TsdOpen|Error response|failed|not found|cannot open)',line) and not line.startswith('Error response from daemon: No such container:')]
     report['error_excerpt']=[clean(line) for line in selected[-16:]]
-    data=root/'run/docker'/(runtime[:12]+'-launcher-'+tooling[:7])
+    data=root/'run/docker'/(runtime[:12]+'-'+label+'-'+tooling[:7])
     ranks=[]
     for rank_path in sorted((data/'arcvexa').rglob('operator-rank-*.json'))[:4]:
         rank=json.loads(rank_path.read_text())
@@ -77,7 +79,8 @@ def main(tooling=TOOLING, variant='urma-launcher-probe'):
         assert json.loads(args.args_file.read_text(encoding='utf-8')) == {}
     assert (variant, tooling) in (('urma-launcher-probe', TOOLING),
         ('urma-tid-probe', '2dd9a21a9fb441482ad7f4725d61bf9642d6c9b2'),
-        ('rdma-hrn5-probe', '379942e479be956b79e2e309ab0db573f60315bf'))
+        ('rdma-hrn5-probe', '379942e479be956b79e2e309ab0db573f60315bf'),
+        ('rdma-mapped18-probe', '379942e479be956b79e2e309ab0db573f60315bf'))
     base = Path.cwd()
     execution = base / ('runs/green-arcvexa-docker-' + variant + '/1/execution')
     bridge = json.loads((execution / 'execution.json').read_text(encoding='utf-8'))
@@ -101,8 +104,10 @@ def main(tooling=TOOLING, variant='urma-launcher-probe'):
             assert p.returncode == 0, 'saved_launcher_inspection_failed'
             return dict(host=host, **json.loads(p.stdout))
 
+        targets = [item['host'] for item in saved['hosts']]
+        assert targets == (HOSTS[:1] if variant == 'rdma-mapped18-probe' else HOSTS)
         with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
-            report['hosts'] = list(pool.map(inspect, HOSTS))
+            report['hosts'] = list(pool.map(inspect, targets))
     else:
         report['remote_connection_started'] = False
         path = base / ('green-docker-' + variant + '-driver.log')
