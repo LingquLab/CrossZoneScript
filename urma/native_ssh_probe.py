@@ -131,6 +131,29 @@ def probe(args):
                    "-o", "ConnectionAttempts=1", "-o", "NumberOfPasswordPrompts=1",
                    "-o", "PreferredAuthentications=password", "-o", "PubkeyAuthentication=no",
                    "-p", str(port), user + "@" + host, "python3 -"]
+        if args.get("mode") == "auth-diagnosis":
+            shell = ssh.with_name("sh.exe") if os.name == "nt" else Path(shutil.which("sh"))
+            local = subprocess.run([str(shell), helper.as_posix(), user + "@" + host + "'s password:"],
+                                   stdin=subprocess.DEVNULL, capture_output=True, env=env, timeout=15)
+            _, expected, _, _ = read_credentials(args["credential_file"], host)
+            helper_matches = local.returncode == 0 and local.stdout.replace(b"\r\n", b"\n") == (expected + "\n").encode("utf-8")
+            del expected
+            # Query offered methods without submitting a password or public key.
+            diagnostic_command = [
+                {"BatchMode=no": "BatchMode=yes", "PreferredAuthentications=password": "PreferredAuthentications=none",
+                 "python3 -": "true"}.get(arg, arg) for arg in command]
+            diagnostic_command.insert(1, "-vv")
+            result = subprocess.run(diagnostic_command, stdin=subprocess.DEVNULL, capture_output=True, env=env, timeout=25)
+            stderr = result.stderr.decode("utf-8", errors="replace")
+            methods = set()
+            for value in re.findall(r"Authentications that can continue:\s*([a-z0-9,@._-]+)", stderr):
+                methods.update(value.split(","))
+            methods &= {"publickey", "password", "keyboard-interactive", "gssapi-with-mic", "hostbased"}
+            return {"status": "DIAGNOSTICS_COLLECTED", "host": host,
+                    "password_submitted_to_server": False,
+                    "askpass_local_exit_code": local.returncode, "askpass_matches_document": helper_matches,
+                    "ssh_exit_code": result.returncode, "server_auth_methods": sorted(methods),
+                    "ssh_failure_category": classify_error(stderr) if result.returncode else None}
         remote = Path(__file__).with_name("remote_environment.py").read_bytes()
         try:
             result = subprocess.run(command, input=remote, capture_output=True, env=env, timeout=70)
@@ -172,7 +195,7 @@ def main():
     encoded = json.dumps(report, ensure_ascii=False)
     Path(options.args_file).with_name("diagnostic.json").write_text(encoded, encoding="utf-8")
     print(encoded)
-    return 0 if report["status"] == "CONNECTED" else 1
+    return 0 if report["status"] in {"CONNECTED", "DIAGNOSTICS_COLLECTED"} else 1
 
 
 if __name__ == "__main__":
