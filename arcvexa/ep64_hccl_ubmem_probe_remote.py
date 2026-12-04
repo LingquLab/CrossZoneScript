@@ -114,7 +114,7 @@ def main():
         for path in [folder / 'compile.log', *sorted(folder.glob('rank-*.log'))]:
             if path.is_file():
                 errors.extend(line[:300] for line in path.read_text(errors='replace').splitlines()
-                              if re.search(r'error:|Error|not found|probe rank=', line)
+                              if re.search(r'error:|Error|undefined reference|cannot find|not found|probe rank=', line)
                               and not re.search(r'password|secret|Authorization|PRIVATE KEY', line, re.I))
         report['error_excerpt'] = list(dict.fromkeys(errors))[-6:]
         receipt.write_text(json.dumps(report, indent=2))
