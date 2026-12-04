@@ -8,8 +8,8 @@ No Windows controller or stored password is needed after installation.
 
 Defaults:
   2 hosts x 8 devices = 16 ranks
-  input per rank = 805224448 bytes = 767.921875 MiB
-  input per peer = 50326528 bytes = 47.9951171875 MiB
+  input per rank = 536870912 bytes = 512 MiB
+  input per peer = 33554432 bytes = 32 MiB
   int32, 50 collective calls, 20 warmup, aicpu_ts, -t 0
   timeout = 600 seconds; occupied devices are checked again after 600 seconds
 

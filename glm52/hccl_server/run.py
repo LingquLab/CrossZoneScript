@@ -23,7 +23,7 @@ PYTHON = '/home/x00503911/miniconda3/bin/python3'
 CANN = Path('/usr/local/Ascend/cann-9.2.0')
 BINARY = CANN / 'tools/hccl_test/bin/alltoall_test'
 BINARY_SHA = '1b5011cb4c160af0ac89904686e15664ee20617f029491be1d6141996b80c665'
-INPUT_BYTES = 805224448
+INPUT_BYTES = 536870912
 
 
 def run_path(run_id):
@@ -237,7 +237,7 @@ def one_test(args):
     for sig in (signal.SIGTERM, signal.SIGHUP):
         signal.signal(sig, interrupted)
     try:
-        print('HCCL AICPU AllToAll: 16 ranks, 805224448 bytes/rank, ' + str(args.iterations) + ' calls', flush=True)
+        print('HCCL AICPU AllToAll: 16 ranks, ' + str(INPUT_BYTES) + ' bytes/rank, ' + str(args.iterations) + ' calls', flush=True)
         print('Results: ' + str(run), flush=True)
         with (run / 'mpi.stdout').open('wb') as out, (run / 'mpi.stderr').open('wb') as err:
             process = subprocess.Popen(command, cwd=run, env=env, stdin=subprocess.DEVNULL,
