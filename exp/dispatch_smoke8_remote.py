@@ -1,5 +1,6 @@
 """180 单机八卡验证隔离后端、时钟接入和逐任务 profiler 采集。"""
 import datetime
+import concurrent.futures
 import hashlib
 import json
 import os
@@ -13,8 +14,10 @@ ROOT = Path('/home/c00996840/ai/exp')
 CANN93_MODE = globals().get('CANN93_MODE', False)
 MIXED_RUNTIME = globals().get('CANN93_BUILD_CANN92_RUNTIME', False)
 PRELOAD_OPAPI = globals().get('HYBRID_PRELOAD_OPAPI', False)
+RESUME_PRELOAD = globals().get('RESUME_HYBRID_PRELOAD', False)
 assert not MIXED_RUNTIME or CANN93_MODE
 assert not PRELOAD_OPAPI or MIXED_RUNTIME
+assert not RESUME_PRELOAD or PRELOAD_OPAPI
 BASE_NAME = 'dispatch-ab-cann93-cann92-runtime' if MIXED_RUNTIME else ('dispatch-ab-cann93' if CANN93_MODE else 'dispatch-ab')
 if PRELOAD_OPAPI:
     BASE_NAME += '-preload'
@@ -32,7 +35,16 @@ def main():
     if PRELOAD_OPAPI:
         receipt_name = receipt_name.replace('-result.json', '-preload-result.json')
     receipt = ROOT / 'run/scripts' / receipt_name
-    assert not receipt.exists() and not BASE.exists(), 'prior_smoke_requires_inspection'
+    prior = None
+    if RESUME_PRELOAD:
+        prior = json.loads(receipt.read_text())
+        assert prior['status'] == 'failed' and prior['failed_stage'] == 'single_device_jit_compile_load'
+        assert prior['reason'] == 'devices_not_idle_after_jit'
+        assert prior['tests_started'] is False and prior['npu_tests_run'] is False and 'torchrun_pid' not in prior
+        assert prior['single_device_jit_compile_load_passed'] is True and prior['preload_opapi'] is True
+        assert prior['runtime_cann_root'] == RUNTIME and prior['cann_root'] == CANN
+    else:
+        assert not receipt.exists() and not BASE.exists(), 'prior_smoke_requires_inspection'
     backend = json.loads((BACKEND / 'manifest.json').read_text())
     assert backend['status'] == 'passed' and backend['device_sources_unchanged']
     native = next((Path(backend['target']) / 'deep_ep').glob('_C.*.so'))
@@ -55,10 +67,14 @@ def main():
         assert previous['status'] == 'failed' and previous['rank_stages'] == ['import']
         assert previous['npu_tests_run'] is False and previous['all_8_devices_idle_after']
         assert 'unexpected_runtime_library_path' in previous['error_excerpt'][0]
-    BASE.mkdir()
+    if not RESUME_PRELOAD:
+        BASE.mkdir()
     for name, source in [('dispatch_ab_bench.py', WORKER_SOURCE), ('dispatch_profile.py', PROFILE_SOURCE),
                          ('check_npu_status.py', STATUS_SOURCE)]:
-        (BASE / name).write_text(source, encoding='utf-8')
+        if RESUME_PRELOAD:
+            assert (BASE / name).read_text(encoding='utf-8') == source, 'deployed_source_changed_before_resume'
+        else:
+            (BASE / name).write_text(source, encoding='utf-8')
     run_prefix = 'dispatch-ab-smoke8-cann93-cann92rt-' if MIXED_RUNTIME else ('dispatch-ab-smoke8-cann93-' if CANN93_MODE else 'dispatch-ab-smoke8-')
     if PRELOAD_OPAPI:
         run_prefix += 'preload-'
@@ -73,6 +89,13 @@ def main():
                   backend_binary_sha256=backend['binary_sha256'], backend_patch_sha256=backend['patch_sha256'],
                   clock_binary_sha256=clock['binary_sha256'], cann_root=CANN, runtime_cann_root=RUNTIME,
                   mixed_build_runtime=MIXED_RUNTIME, preload_opapi=PRELOAD_OPAPI)
+    if RESUME_PRELOAD:
+        assert prior['context'] == report['context']
+        assert prior['backend_binary_sha256'] == report['backend_binary_sha256']
+        assert prior['clock_binary_sha256'] == report['clock_binary_sha256']
+        (output / 'previous-attempt.json').write_bytes(receipt.read_bytes())
+        report.update(resumed_from=prior['run_id'], single_device_jit_compile_load_passed=True,
+                      jit_reused_from=str(Path(prior['output']) / 'single-device-jit.log'))
     stage = 'preflight_occupancy'
     def checkpoint():
         receipt.write_text(json.dumps(report, indent=2), encoding='utf-8')
@@ -84,7 +107,30 @@ def main():
         data = json.loads(p.stdout)
         return dict(exit_code=p.returncode, safe_to_use=p.returncode == 0 and data.get('safe_to_use') is True,
                     devices=[dict(id=d['id'], state=d['state']) for e in data['environments'] for d in e['devices']])
+    def occupant(device):
+        p = subprocess.run(['npu-smi', 'info', '-t', 'proc-mem', '-i', str(device)],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=12)
+        pids = sorted({int(value) for value in re.findall(r'Process id\s*:\s*(\d+)', p.stdout.decode(errors='replace'))})
+        rows = []
+        for pid in pids[:16]:
+            proc = Path('/proc') / str(pid)
+            row = dict(pid=pid, host_process_present=proc.exists(), belongs_to_this_test=None)
+            try:
+                command = (proc / 'cmdline').read_bytes().replace(b'\0', b' ').decode(errors='replace')
+                row.update(process_name=(proc / 'comm').read_text().strip()[:60],
+                    belongs_to_this_test=str(BASE) in command or (proc / 'cwd').resolve() == BASE)
+            except OSError:
+                pass
+            rows.append(row)
+        return dict(device=device, query_exit_code=p.returncode, processes=rows)
     try:
+        if RESUME_PRELOAD:
+            stage = 'inspect_device_occupants_before_wait'
+            with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+                report['occupants_before_wait'] = list(pool.map(occupant, range(8)))
+            checkpoint()
+            assert not any(p.get('belongs_to_this_test') is True for d in report['occupants_before_wait'] for p in d['processes']), 'unexpected_prior_owned_process_requires_inspection'
+        stage = 'preflight_occupancy'
         report['preflight'] = occupancy(120)
         checkpoint()
         assert report['preflight']['safe_to_use'], 'devices_busy_or_unknown_no_test_started'
@@ -123,7 +169,7 @@ def main():
                 log.write(probe.stdout)
             assert probe.returncode == 0, 'runtime_import_preflight_failed'
             report['loaded_runtime_libraries_before_jit'] = json.loads(probe.stdout)
-        if CANN93_MODE:
+        if CANN93_MODE and not RESUME_PRELOAD:
             stage = 'single_device_jit_compile_load'
             # 复用同一套命令内环境；只进行编译加载，不启动时钟设备 kernel。
             index = command.index(PYTHON)
@@ -152,6 +198,9 @@ def main():
             report['single_device_jit_compile_load_passed'] = True
             report['after_jit_occupancy'] = occupancy(0)
             assert report['after_jit_occupancy']['safe_to_use'], 'devices_not_idle_after_jit'
+        stage = 'final_launch_occupancy'
+        report['launch_occupancy'] = occupancy(0)
+        assert report['launch_occupancy']['safe_to_use'], 'devices_not_idle_at_smoke_launch'
         stage = 'run_smoke'
         with (output / 'torchrun.log').open('xb') as log:
             process = subprocess.Popen(command, stdout=log, stderr=log, cwd=BASE, start_new_session=True)
