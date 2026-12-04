@@ -20,7 +20,7 @@ def group_summary(rows):
         detail=row['detail'];duration=detail['durations_us'];start=detail['start_times_us']
         gaps=[start[i+1]-start[i]-duration[i] for i in range(24)]
         per_rank.append(dict(rank=row['rank'],block=row['block'],duration_us=describe(duration),
-                             wait_us=describe(detail['waits_us']),submission_gap_us=describe(gaps)))
+                             wait_us=describe(detail['waits_us']),device_task_gap_us=describe(gaps)))
     slowest_by_block={}
     for block in sorted({row['block'] for row in rows}):
         selected=[row for row in rows if row['block']==block]
@@ -31,7 +31,7 @@ def group_summary(rows):
     return dict(pooled_duration_us=describe(durations),pooled_wait_us=describe(waits),
         within_rank_cv_percent=describe([row['duration_us']['cv_percent'] for row in per_rank]),
         rank_median_us=describe([row['duration_us']['median'] for row in per_rank]),
-        submission_gap_us=describe([v for row in rows for v in
+        device_task_gap_us=describe([v for row in rows for v in
             [row['detail']['start_times_us'][i+1]-row['detail']['start_times_us'][i]-row['detail']['durations_us'][i] for i in range(24)]]),
         fastest_rank_captures=order[:3],slowest_rank_captures=order[-3:],
         slowest_rank_per_invocation=slowest_by_block,per_rank=per_rank)
