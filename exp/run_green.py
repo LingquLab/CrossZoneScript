@@ -24,6 +24,7 @@ ACTIONS = {'focused-build': ('focused_build_remote.py', 1100),
            'scan-cann-saved': ('scan_cann_symbols_remote.py', 300),
            'inspect-cann93': ('inspect_cann93_remote.py', 240),
            'inspect-cann93-import': ('inspect_cann93_import_remote.py', 510),
+           'build-cann93': ('build_cann93_remote.py', 2700),
            'dispatch-smoke8': ('dispatch_smoke8_remote.py', 1050),
            'dispatch-ep64': ('dispatch_ep64_remote.py', 1650),
            'inspect-jit': ('inspect_jit_remote.py', 90),
@@ -51,7 +52,12 @@ def main():
     env = dict(os.environ)
     env['PATH'] = str(Path(context['ssh']).parent) + os.pathsep + env.get('PATH', '')
     source = Path(__file__).with_name(filename).read_bytes()
-    if action == 'scan-cann-saved':
+    if action == 'build-cann93':
+        scripts = Path(__file__).resolve().parent
+        prefix = 'FOCUSED_BUILD_SOURCE=' + repr((scripts / 'focused_build_remote.py').read_text(encoding='utf-8')) + '\n'
+        prefix += 'HOST_PATCH_SOURCE=' + repr((scripts / 'vendor/hccl_ubmem_host.patch').read_text(encoding='utf-8')) + '\n'
+        source = prefix.encode() + source
+    elif action == 'scan-cann-saved':
         source = b'REUSE_DISCOVERY=True\n' + source
     elif action == 'focused-resume-env':
         source = b'RESUME_MODE = "env"\n' + source
