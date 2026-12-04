@@ -47,9 +47,10 @@ def offline_compile(source, artifact):
     arch = int(meta['compiler_options']['arch'])
     assert arch > 0
     includes = [word[2:] for word in shlex.split(meta['command']) if word.startswith('-I')]
-    sdk = [p for p in includes if (Path(p)/'c_api/asc_simd.h').is_file()
-           and (Path(p)/'simt_api/device_functions.h').is_file()]
-    assert len(sdk) == 1, 'Cannot resolve target SDK include from: '+repr(includes)
+    # DeepJIT appends toolkit.asc_devkit_include after config.include_dirs.
+    # CANN9.3 calls this adv_api; primitive headers are on compiler implicit paths.
+    assert includes and Path(includes[-1]).is_dir(), 'Recorded target SDK directory is unavailable'
+    sdk = includes[-1]
     results = []
     for timer in (False, True):
         for mode in (False, True):
@@ -66,7 +67,7 @@ def offline_compile(source, artifact):
             args = [str(compiler), '-O2', f'--npu-arch=dav-{arch}', '--cce-aicore-only',
                     '-mllvm', '-enable-hiipu-vf-loop-unroll', '-mllvm', '-cce-aicore-dcpreload-args=false',
                     '--cce-disable-vf-stack-reserved-ubuf', '-std=c++20',
-                    '-I'+str(source/'deep_gemm/include'), '-I'+sdk[0], str(kernel), '-o', str(obj)]
+                    '-I'+str(source/'deep_gemm/include'), '-I'+sdk, str(kernel), '-o', str(obj)]
             link = [str(linker), '-m', 'aicorelinux', '-Ttext', '0', '--no-mmap-output-file',
                     str(obj), '-o', str(binary)]
             logged(setup() + shlex.join(args) + '\n' + shlex.join(link), directory/'compile.log', 240)
@@ -157,6 +158,13 @@ def compile_peer(options):
     source.mkdir(parents=True, exist_ok=False)
     with tarfile.open(fileobj=io.BytesIO(data)) as archive:
         archive.extractall(source, filter='data')
+    return compile_only(options, source)
+
+
+
+def compile_prepared_peer(options):
+    source = Path('/deepep-test/internal-allgather-offline') / options['candidate_commit']
+    assert source.is_dir()
     return compile_only(options, source)
 
 
