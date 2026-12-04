@@ -1,8 +1,7 @@
 #!/usr/bin/env python3
-"""核对候选归档，在专用目录分别构建 OFF/ON，并记录日志、首次失败和安装产物哈希。"""
+"""核对候选归档，在专用目录构建 OFF 版并记录首个失败阶段和产物哈希。"""
 import hashlib
 import json
-import os
 from pathlib import Path
 import re
 import shlex
@@ -29,13 +28,13 @@ def main():
                     target = (dest / member.name).resolve()
                     if not target.is_relative_to(dest.resolve()) or not (member.isfile() or member.isdir()):
                         raise RuntimeError("UNSAFE_ARCHIVE_ENTRY")
-                tar.extractall(dest)
+                tar.extractall(dest, filter="data")
         source = root / "source"
         logs = root / "build-logs"
         logs.mkdir(exist_ok=True)
         prefix = ("set -eo pipefail; source /usr/local/Ascend/ascend-toolkit/set_env.sh; cd " +
                   shlex.quote(str(source)) + "; source scripts/common_env.sh; ")
-        for mode in ["OFF", "ON"]:
+        for mode in ["OFF"]:
             build, install = root / ("build-" + mode.lower()), root / ("install-" + mode.lower())
             row = {"profile": mode, "revision": manifest["revision"], "stages": {}}
             result["builds"].append(row)

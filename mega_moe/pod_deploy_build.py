@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""从 origin 获取固定候选和子模块，经 SFTP 交付隔离目录并构建两种 Profiling 配置。"""
+"""从 origin 获取固定候选和子模块，经 SFTP 交付隔离目录并构建 Profiling OFF 版。"""
 import hashlib
 import json
 import logging
@@ -8,9 +8,9 @@ import shlex
 import subprocess
 from pod_common import connect
 
-REVISION = "8abf0a7e2e23ec472ae02afeaa53a45594f26563"
-TREE = "2a15db66f47036b02392e14834495e1bb849afe7"
-REMOTE = "/tmp/mega-moe-59264a68-8abf0a7e"
+REVISION = "0f6015e4e5d41d819d054d80a073d102b1f49b83"
+TREE = "1da92bd769fd8e3744d5982049db6bd1fc566025"
+REMOTE = "/tmp/mega-moe-59264a68-" + REVISION[:8]
 
 
 def main():
@@ -79,7 +79,8 @@ def main():
         if len(output) <= 65536:
             for line in output.decode("utf-8", "replace").splitlines():
                 print(json.dumps(json.loads(line), ensure_ascii=False))
-        return 0 if code == 0 and not errors and len(output) <= 65536 else 3
+        report = json.loads(output)
+        return 0 if code == 0 and report["status"] == "PASS" and report["revision"] == REVISION else 3
     except Exception as exc:
         summary = {"stage": stage, "revision": REVISION, "error_type": type(exc).__name__}
         (root / "delivery-failure.json").write_text(json.dumps(summary), encoding="utf-8")
