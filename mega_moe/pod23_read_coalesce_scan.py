@@ -23,7 +23,7 @@ from pod_pair36_read import remote_json, scan_devices
 
 ROOT = AB_ROOT.parent / 'pod23-read-coalesce-scan'
 MODES = ('single', 'batch', 'coalesce')
-CASES = [(13, 4, mode) for mode in MODES[1:]] + [(256, k, mode) for k in range(1, 7) for mode in MODES]
+CASES = [(13, 4, mode) for mode in MODES[1:]] + [(256, k, mode) for k in range(1, 5) for mode in MODES]
 
 
 def upload_plans(clients):
