@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # Copyright (c) 2026 TileXR Project.
-"""构建单 WQE 探针，在 Pod 索引 4、5、7 之间选择两台主机验证 READ/single。"""
+"""构建单 WQE 探针，在 Pod 索引 4–7 之间选择两台主机验证 READ/single。"""
 import json
 import logging
 from pathlib import Path
@@ -14,8 +14,13 @@ from pod_hccl_qualify import ENV, mpi_run
 from pod_pair13 import measure_read, saved_output
 from pod_stage_read_runtime import main as deploy
 
-HOST_CANDIDATES = (4, 5, 7)
 DEVICE_CANDIDATES = tuple(range(8))
+HOST_CANDIDATES = {
+    7: (1, 0, 2, 3, 4, 5, 6, 7),
+    6: (4, 5, 6, 7),
+    4: DEVICE_CANDIDATES,
+    5: DEVICE_CANDIDATES,
+}
 PORT = 45948
 
 
@@ -65,13 +70,13 @@ print(json.dumps(reports))
 
 def select_hosts(clients):
     indices, devices = [], []
-    for index in HOST_CANDIDATES:
+    for index, candidates in HOST_CANDIDATES.items():
         client = None
         try:
             client = connect(index)
-            reports = occupancy(client, DEVICE_CANDIDATES[:4])
-            if reports[-1]["state"] != "idle":
-                reports += occupancy(client, DEVICE_CANDIDATES[4:])
+            reports = occupancy(client, candidates[:4])
+            if len(candidates) > 4 and reports[-1]["state"] != "idle":
+                reports += occupancy(client, candidates[4:])
             print(json.dumps({"host_index": index, "occupancy": reports}))
             selected = reports[-1]
             if selected["state"] == "idle":
