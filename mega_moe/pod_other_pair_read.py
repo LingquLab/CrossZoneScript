@@ -22,7 +22,9 @@ ARTIFACTS = (
     "bin/tilexr_urma_coalesce", "lib/libtile-comm.so", "lib/libtilexr-diagnostics.so",
     "lib/tilexr/kernels/tilexr_urma_coalesce.o", "lib/tilexr/kernels/tilexr_diagnostics_op.o",
 )
-LABEL = "other-pair-read-13-k4-single"
+LABEL = "pod03-read-13-k4-single"
+PREVIOUS = "other-pair-read-13-k4-single"
+POD_CANDIDATES = (2, 3, 0, 1)
 
 
 def load_runtime():
@@ -52,7 +54,7 @@ def load_runtime():
 
 
 def stage_runtime(client, files, directory):
-    remote_json(client, f'''import json,pathlib,subprocess
+    remote_json(client, f'''import json,pathlib
 root = pathlib.Path({directory!r})
 assert pathlib.Path('/usr/local/Ascend/cann-9.2.0').is_dir()
 assert pathlib.Path('/home/anaconda3/bin/mpiexec').is_file()
@@ -88,14 +90,20 @@ def main():
     stage = "existing_launch_records"
     selected, reports = [], []
     try:
+        prior_failure = ROOT / (PREVIOUS + "-failure.json")
+        if prior_failure.is_file():
+            prior = json.loads(prior_failure.read_text(encoding="utf-8"))
+            print(json.dumps({"previous_stage": prior.get("stage"), "previous_error_type": prior.get("error_type"),
+                              "previous_status_codes": prior.get("status_codes", [])}))
         assert not any((ROOT / name).exists() for name in (
-            "pair36-read-attempt.json", "pair36-read-selected-attempt.json", LABEL + "-attempt.json"))
+            "pair36-read-attempt.json", "pair36-read-selected-attempt.json",
+            PREVIOUS + "-attempt.json", LABEL + "-attempt.json"))
         stage = "reuse_verified_artifacts"
         files = load_runtime()
         stage = "select_other_pods"
-        directory = "/tmp/mega-moe-dispatch-5735f1d7-other-" + REVISION[:8]
+        directory = "/tmp/mega-moe-dispatch-5735f1d7-pod03-" + REVISION[:8]
         pod_hosts, _, _ = credentials()
-        for index in (2, 4, 5, 7):
+        for index in POD_CANDIDATES:
             client = None
             report = {"host_index": index, "stage": "ssh"}
             reports.append(report)
