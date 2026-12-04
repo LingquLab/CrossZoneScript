@@ -214,7 +214,8 @@ for event in events:
         marker = event['args']['event']
         if marker in (60, 61, 12, 13, 1548, 1549, 1550, 1551):
             sender_events[key].setdefault(marker, event['ts'])
-    elif event['ph'] == 'X' and event['name'] in ('wqe_encode', 'submit_window', 'doorbell'):
+    elif event['ph'] == 'X' and event['name'] in ('wqe_encode', 'submit_window', 'doorbell',
+            'source_plan_compute', 'relay_plan_compute', 'relay_route_wait'):
         intervals[event['name']].append(event['dur'])
 for name, first, last in (('source_plan', 60, 61), ('relay_plan', 12, 13),
                           ('candidate_prefix_sync', 1548, 1549), ('qp_task_collect', 1550, 1551)):
@@ -236,6 +237,6 @@ print(json.dumps(dict(revision=revision, bs=int(batch), percent=int(percent), cl
                                        max=round(max(doorbells),3)) if doorbells else None,
                       rdma_last={name: dict(count=len(values), mean_us=round(sum(values)/len(values),3),
                                            max_us=round(max(values),3)) for name,values in spans.items() if values},
-                      cq_poll_mean_us=round(sum(poll_us)/len(poll_us),3) if poll_us else None,
+                      rdma_aivs=len(doorbells), cq_poll_mean_us=round(sum(poll_us)/len(poll_us),3) if poll_us else None,
                       timing_mean_max_us=timings, route_sha256=summary['route_sha256'],
                       trace=str(trace), trace_sha=hashlib.sha256(encoded).hexdigest()), separators=(',',':')))
