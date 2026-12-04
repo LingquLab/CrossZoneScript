@@ -17,6 +17,7 @@ ACTIONS = {'focused-build': ('focused_build_remote.py', 1100),
            'inspect-occupants': ('inspect_occupants_remote.py', 120),
            'inspect-occupant-identity': ('inspect_occupant_identity_remote.py', 90),
            'inspect-dispatch-prereqs': ('inspect_dispatch_prereqs_remote.py', 120),
+           'build-dispatch-backend': ('build_dispatch_backend_remote.py', 1350),
            'inspect-jit': ('inspect_jit_remote.py', 90),
            'probe-jit-toolchain': ('probe_jit_toolchain_remote.py', 510),
            'probe-jit-toolchain-env': ('probe_jit_toolchain_remote.py', 510),
@@ -59,6 +60,9 @@ def main():
     elif action == 'inspect-occupants':
         probe = Path(__file__).with_name('inspect_occupants_node.py').read_text(encoding='utf-8')
         source = ('OCCUPANT_SOURCE=' + repr(probe) + '\n').encode() + source
+    elif action == 'build-dispatch-backend':
+        patch = Path(__file__).resolve().parent / 'vendor/hccl_ubmem_host.patch'
+        source = ('HOST_PATCH_SOURCE=' + repr(patch.read_text(encoding='utf-8')) + '\n').encode() + source
     elif action in ('deploy-benchmark', 'deploy-benchmark-cxx17', 'resume-benchmark-cxx17'):
         scripts = Path(__file__).resolve().parent
         prefix = ''
