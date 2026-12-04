@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 
 
 REMOTE = r'''
@@ -37,7 +38,7 @@ print(json.dumps(dict(inspection_complete=True,read_only=True,host='141.61.54.18
 '''
 
 
-def main():
+def main(prefix='ep64-ubmem-contract-inspect', remote_timeout=210):
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--args-file',type=Path,help='Bridge参数JSON，必须为空对象')
     args=parser.parse_args()
@@ -49,14 +50,18 @@ def main():
                         Path.home()/'.ssh/npass_id_rsa',Path.home()/'npass_id_rsa') if p.is_file())
     env=dict(os.environ)
     env['PATH']=str(Path(context['ssh']).parent)+os.pathsep+env.get('PATH','')
-    with (base/'ep64-ubmem-contract-inspect.log').open('wb') as log:
+    with (base/(prefix+'.log')).open('wb') as log:
         p=subprocess.run([context['ssh'],'-T','-i',str(key),'-o','IdentitiesOnly=yes','-o','BatchMode=yes',
             '-o','ConnectTimeout=12','root@141.61.54.180','python3 -B -'],input=REMOTE.encode(),env=env,
-            stdout=subprocess.PIPE,stderr=log,timeout=210)
+            stdout=subprocess.PIPE,stderr=log,timeout=remote_timeout)
         log.write(p.stdout)
-    assert p.returncode==0 and p.stdout,'read_only_ubmem_inspection_failed'
+    assert p.stdout,'missing_ubmem_report_read_saved_log_no_replay'
     report=json.loads(p.stdout)
-    (base/'ep64-ubmem-contract-inspection.json').write_text(json.dumps(report,indent=2),encoding='utf-8')
+    (base/(prefix+'.json')).write_text(json.dumps(report,indent=2),encoding='utf-8')
+    if p.returncode:
+        compact={k:report[k] for k in ('status','failed_stage','reason','error_type','device_probe_started','folder') if k in report}
+        print(json.dumps(compact),file=sys.stderr)
+        raise SystemExit(1)
     print(json.dumps(report))
 
 
