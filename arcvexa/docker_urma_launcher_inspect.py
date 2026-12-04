@@ -19,8 +19,9 @@ variant=sys.argv[2]
 assert (variant,tooling) in (('urma-launcher-probe','a967cb95fe4e3cf727a4aa33e8447509b714f596'),
     ('urma-tid-probe','2dd9a21a9fb441482ad7f4725d61bf9642d6c9b2'),
     ('rdma-hrn5-probe','379942e479be956b79e2e309ab0db573f60315bf'),
-    ('rdma-mapped18-probe','379942e479be956b79e2e309ab0db573f60315bf'))
-label='mapped18' if variant=='rdma-mapped18-probe' else 'launcher'
+    ('rdma-mapped18-probe','379942e479be956b79e2e309ab0db573f60315bf'),
+    ('rdma-enumerate63-probe','379942e479be956b79e2e309ab0db573f60315bf'))
+label='mapped18' if variant=='rdma-mapped18-probe' else ('enumerate63' if variant=='rdma-enumerate63-probe' else 'launcher')
 name='arc-vexa-docker-'+runtime[:12]+'-'+label+'-'+tooling[:7]
 path=root/'.arcvexa/docker-validation'/runtime/(variant+'.json')
 report=dict(read_only=True,container_started=False,npu_tests_run=False,receipt_exists=path.is_file())
@@ -80,7 +81,8 @@ def main(tooling=TOOLING, variant='urma-launcher-probe'):
     assert (variant, tooling) in (('urma-launcher-probe', TOOLING),
         ('urma-tid-probe', '2dd9a21a9fb441482ad7f4725d61bf9642d6c9b2'),
         ('rdma-hrn5-probe', '379942e479be956b79e2e309ab0db573f60315bf'),
-        ('rdma-mapped18-probe', '379942e479be956b79e2e309ab0db573f60315bf'))
+        ('rdma-mapped18-probe', '379942e479be956b79e2e309ab0db573f60315bf'),
+        ('rdma-enumerate63-probe', '379942e479be956b79e2e309ab0db573f60315bf'))
     base = Path.cwd()
     execution = base / ('runs/green-arcvexa-docker-' + variant + '/1/execution')
     bridge = json.loads((execution / 'execution.json').read_text(encoding='utf-8'))
@@ -105,7 +107,7 @@ def main(tooling=TOOLING, variant='urma-launcher-probe'):
             return dict(host=host, **json.loads(p.stdout))
 
         targets = [item['host'] for item in saved['hosts']]
-        assert targets == (HOSTS[:1] if variant == 'rdma-mapped18-probe' else HOSTS)
+        assert targets == (HOSTS[:1] if variant == 'rdma-mapped18-probe' else (HOSTS[1:] if variant == 'rdma-enumerate63-probe' else HOSTS))
         with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
             report['hosts'] = list(pool.map(inspect, targets))
     else:

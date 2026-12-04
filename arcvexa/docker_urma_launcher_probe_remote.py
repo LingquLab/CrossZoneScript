@@ -21,15 +21,17 @@ def main():
     assert (VARIANT, TOOLING) in (("urma-launcher-probe", "a967cb95fe4e3cf727a4aa33e8447509b714f596"),
         ("urma-tid-probe", "2dd9a21a9fb441482ad7f4725d61bf9642d6c9b2"),
         ("rdma-hrn5-probe", "379942e479be956b79e2e309ab0db573f60315bf"),
-        ("rdma-mapped18-probe", "379942e479be956b79e2e309ab0db573f60315bf"))
+        ("rdma-mapped18-probe", "379942e479be956b79e2e309ab0db573f60315bf"),
+        ("rdma-enumerate63-probe", "379942e479be956b79e2e309ab0db573f60315bf"))
     mapped = VARIANT == "rdma-mapped18-probe"
-    rdma = VARIANT in ("rdma-hrn5-probe", "rdma-mapped18-probe")
-    rdma_ids = (7, 5) if mapped else (0, 1)
-    label = "mapped18" if mapped else "launcher"
+    enumerate63 = VARIANT == "rdma-enumerate63-probe"
+    rdma = VARIANT in ("rdma-hrn5-probe", "rdma-mapped18-probe", "rdma-enumerate63-probe")
+    rdma_ids = (7, 5) if mapped else (tuple(range(8)) if enumerate63 else (0, 1))
+    label = "mapped18" if mapped else ("enumerate63" if enumerate63 else "launcher")
     state = ROOT / ".arcvexa/docker-validation" / RUNTIME
     receipt = state / (VARIANT + ".json")
     name = "arc-vexa-docker-" + RUNTIME[:12] + "-" + label + "-" + TOOLING[:7]
-    overlay = ROOT / ".arcvexa/docker-tooling" / (TOOLING + ("-mapped18" if mapped else ""))
+    overlay = ROOT / ".arcvexa/docker-tooling" / (TOOLING + ("-" + label if mapped or enumerate63 else ""))
     data = ROOT / "run/docker" / (RUNTIME[:12] + "-" + label + "-" + TOOLING[:7])
     result = dict(status="failed", runtime_candidate=RUNTIME, host_tooling_commit=TOOLING,
                   image_rebuilt=False, runtime_source_modified=False, npu_tests_run=False, container=name)
@@ -80,7 +82,7 @@ def main():
         assert prior["status"] == "failed" and prior["provider_load_passed"] and prior["owned_container_stopped"]
         previous_launcher = None
         if VARIANT != "urma-launcher-probe":
-            prerequisite = "rdma-hrn5-probe" if mapped else ("urma-tid-probe" if rdma else "urma-launcher-probe")
+            prerequisite = "rdma-hrn5-probe" if mapped or enumerate63 else ("urma-tid-probe" if rdma else "urma-launcher-probe")
             prior = json.loads((state / (prerequisite + ".json")).read_text())
             expected_stage = "mc2_ep2_smoke" if rdma else "set_device_0"
             assert prior["status"] == "failed" and prior["failed_stage"] == expected_stage and prior["owned_container_stopped"]
@@ -93,13 +95,18 @@ def main():
                 assert prior["devices_passed"] == [0, 1]
                 for device in rdma_ids:
                     assert Path("/sys/class/infiniband_verbs/uverbs" + str(device) + "/ibdev").read_text().strip() == "hrn5_" + str(device)
-            if mapped:
+            if mapped or enumerate63:
                 memory = json.loads((state / "tilexr-memory-probe.json").read_text())
                 assert memory["memory_correctness_passed"] and memory["owned_container_stopped"]
+            if mapped:
                 for device, address in ((7, "10.2.0.11"), (5, "10.2.0.17")):
                     gid = Path("/sys/class/infiniband/hrn5_" + str(device) + "/ports/1/gids/1").read_text().strip()
                     assert str(ipaddress.IPv6Address(gid).ipv4_mapped) == address
                 result["npu_rdma_mapping"] = {"0": "uverbs7", "1": "uverbs5"}
+            if enumerate63:
+                gid = Path("/sys/class/infiniband/hrn5_2/ports/1/gids/1").read_text().strip()
+                assert str(ipaddress.IPv6Address(gid).ipv4_mapped) == "10.2.0.22"
+                result["rdma_selection"] = "explicit_host_endpoints_0_through_7_for_hccl_enumeration"
         for suffix in ("", "-urma-device-probe", "-urma-ummu-probe", "-urma-strace-probe"):
             _, text = run(["docker", "container", "inspect", "arc-vexa-docker-" + RUNTIME[:12] + suffix], capture=True)
             assert json.loads(text)[0]["State"]["Status"] == "exited"
@@ -156,6 +163,9 @@ def main():
                 delta = {"/dev/infiniband/uverbs7", "/dev/infiniband/uverbs5"}
                 assert original_devices - removed | delta == expected | urma
                 result["device_mapping_removed"] = sorted(removed)
+            elif enumerate63:
+                delta = {"/dev/infiniband/uverbs" + str(device) for device in range(2, 8)}
+                assert original_devices | delta == expected | urma
             else:
                 assert original_devices | delta == expected | urma and not original_devices & delta
             result["device_mapping_delta"] = sorted(delta)
@@ -168,7 +178,7 @@ def main():
             def readonly_mounts(items):
                 return {(item["Destination"], item["Source"], item["RW"]) for item in items if item["Destination"] != "/opt/arcvexa/run"}
             extra = set()
-            if rdma and not mapped:
+            if rdma and not mapped and not enumerate63:
                 extra = {("/usr/lib/aarch64-linux-gnu/libibverbs/libhrn5-rdmav34.so", str(Path("/usr/lib64/libhrn5-rdmav34.so").resolve()), False),
                          ("/etc/libibverbs.d/hrn5.driver", str(Path("/etc/libibverbs.d/hrn5.driver").resolve()), False)}
             assert readonly_mounts(previous_launcher["Mounts"]) | extra == readonly_mounts(container["Mounts"])
