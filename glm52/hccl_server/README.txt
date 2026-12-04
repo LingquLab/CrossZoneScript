@@ -39,3 +39,6 @@ Controlled tuning options (same AICPU API, different expansion mode):
   bash /root/run_hccl_alltoall.sh --accelerator aicpu
   bash /root/run_hccl_alltoall.sh --accelerator aicpu --buffer-mib 1024
   --buffer-mib 0 preserves the HCCL library default.
+
+UB Clos topology test (private per-rank mount namespace; host /etc is unchanged):
+  bash /root/run_hccl_alltoall.sh --topology ub-clos --accelerator aicpu_ts --buffer-mib 1024

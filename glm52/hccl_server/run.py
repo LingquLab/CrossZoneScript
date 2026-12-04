@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import re
 import shlex
+import shutil
 import signal
 import subprocess
 import sys
@@ -125,13 +126,14 @@ def host_action(args):
         return {'binary': str(BINARY), 'binary_sha256': hashlib.sha256(BINARY.read_bytes()).hexdigest(),
                 'python_present': Path(PYTHON).is_file(), 'environment_present': (CANN / 'set_env.sh').is_file(),
                 'mpirun_present': Path('/usr/local/mpich-4.1.3/bin/mpirun').is_file(),
-                'libraries_ok': linked.returncode == 0 and 'not found' not in linked.stdout}
+                'libraries_ok': linked.returncode == 0 and 'not found' not in linked.stdout,
+                'system_rootinfo_sha256': hashlib.sha256(Path('/etc/hccl_rootinfo.json').read_bytes()).hexdigest()}
     if args.host_action == 'resources':
         return inventory()
     run = run_path(args.run_id)
     if args.host_action == 'prepare':
         run.mkdir(mode=0o700, parents=True, exist_ok=False)
-        save(run / 'config.json', {'iterations': args.iterations, 'warmup': args.warmup, 'accelerator': args.accelerator, 'buffer_mib': args.buffer_mib})
+        save(run / 'config.json', {'iterations': args.iterations, 'warmup': args.warmup, 'accelerator': args.accelerator, 'buffer_mib': args.buffer_mib, 'topology': args.topology})
         return {'status': 'PREPARED'}
     if args.host_action == 'ready':
         return {'ready': len(list(run.glob('rank-*.ready.json'))),
@@ -147,7 +149,7 @@ def host_action(args):
 def call_host(host, action, args, timeout=35):
     command = [PYTHON, str(APP / 'run.py'), '--host-action', action,
                '--iterations', str(args.iterations), '--warmup', str(args.warmup),
-               '--accelerator', args.accelerator, '--buffer-mib', str(args.buffer_mib)]
+               '--accelerator', args.accelerator, '--buffer-mib', str(args.buffer_mib), '--topology', args.topology]
     if args.run_id:
         command += ['--run-id', args.run_id]
     if host != HOSTS[0]:
@@ -186,7 +188,7 @@ def rank_main(args):
     interface = local[host]
     log_dir = run / ('plog-rank-' + str(rank));log_dir.mkdir(mode=0o700)
     command = native_command(config['iterations'], config['warmup'], config['accelerator'])
-    save(run / ('rank-' + str(rank) + '.ready.json'), {'rank': rank, 'pid': os.getpid(), 'command': command, 'accelerator': config['accelerator'], 'buffer_mib': config['buffer_mib']})
+    save(run / ('rank-' + str(rank) + '.ready.json'), {'rank': rank, 'pid': os.getpid(), 'command': command, 'accelerator': config['accelerator'], 'buffer_mib': config['buffer_mib'], 'topology': config['topology']})
     deadline = time.monotonic() + 45
     while not (run / 'GO').is_file():
         if time.monotonic() >= deadline:
@@ -200,6 +202,21 @@ def rank_main(args):
     for suffix, fd in (('stdout', 1), ('stderr', 2)):
         stream = os.open(run / ('rank-' + str(rank) + '.' + suffix), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         os.dup2(stream, fd);os.close(stream)
+    if config['topology'] == 'ub-clos':
+        selected = Path('/etc/hccl_rootinfo-01.json')
+        approved = ('1f9d4a69da944e733a43f30d55f2cc440d5a0028bfa596661eadc02c84f5a50b',
+                    '82a5b10d4649cff0344ec4d254d69d6c7488c5ce74b333dff872e7db0feee8fb')[rank // 8]
+        if hashlib.sha256(selected.read_bytes()).hexdigest() != approved:
+            raise RuntimeError('UB Clos topology changed; verify before using it')
+        namespace = shutil.which('unshare');mount = shutil.which('mount')
+        if not namespace or not mount:raise RuntimeError('Private mount namespace tools unavailable')
+        # The namespace is made private before the bind; the host mount table
+        # and every unrelated process continue to see their original file.
+        script = 'set -e\n"$1" --bind /etc/hccl_rootinfo-01.json /etc/hccl_rootinfo.json\nshift\nexec "$@"'
+        invocation = [namespace, '--mount', '--propagation', 'private',
+                      '/bin/bash', '--noprofile', '--norc', '-c', script,
+                      'hccl-private-topology', mount, *command]
+        os.execve(namespace, invocation, env)
     os.execve(str(BINARY), command, env)
 
 
@@ -232,6 +249,7 @@ def one_test(args):
               'native_command': native_command(args.iterations, args.warmup, args.accelerator),
               'iterations': args.iterations, 'warmup': args.warmup,
               'accelerator': args.accelerator, 'buffer_mib': args.buffer_mib,
+              'topology': args.topology,
               'timing_mode': 'native HCCL -t 0; host submission gaps may be included',
               'host_submission_excluded': False,
               'timeout_seconds': args.timeout, 'kernel_launch_requested': False}
@@ -292,7 +310,7 @@ def one_test(args):
         record['wall_seconds'] = time.monotonic() - started;save(run / 'result.json', record)
     if record['status'] == 'PASS':
         print(record['native_header']);print(record['native_result_row'])
-        fields = ('data_size_bytes', 'aveg_time_us', 'aveg_time_ms', 'alg_bandwidth_GBps', 'check_result', 'iterations', 'warmup')
+        fields = ('data_size_bytes', 'aveg_time_us', 'aveg_time_ms', 'alg_bandwidth_GBps', 'check_result', 'iterations', 'warmup', 'accelerator', 'buffer_mib', 'topology')
         with (run / 'performance.csv').open('w', newline='') as stream:
             writer = csv.DictWriter(stream, fieldnames=fields);writer.writeheader();writer.writerow({key: record[key] for key in fields})
         print('Native average: ' + str(record['aveg_time_ms']) + ' ms/call; algorithm bandwidth: ' + str(record['alg_bandwidth_GBps']) + ' GB/s')
@@ -310,6 +328,7 @@ def main():
     parser.add_argument('--warmup', type=int, default=20)
     parser.add_argument('--timeout', type=int, default=600)
     parser.add_argument('--accelerator', choices=('aicpu_ts', 'aicpu', 'default'), default='aicpu_ts')
+    parser.add_argument('--topology', choices=('system', 'ub-clos'), default='system')
     parser.add_argument('--buffer-mib', type=int, choices=(0, 200, 512, 1024, 2048), default=0, help='HCCL buffer MiB; 0 keeps the library default')
     parser.add_argument('--check', action='store_true', help='check devices without launching HCCL')
     parser.add_argument('--dry-run', action='store_true', help='verify installation and print the native command; no NPU launch')
@@ -340,7 +359,7 @@ def main():
               'timeout_seconds': args.timeout, 'busy_poll_seconds': 600,
               'timing_mode': 'native HCCL -t 0; host submission gaps may be included',
               'host_submission_excluded': False, 'accelerator': args.accelerator,
-              'buffer_mib': args.buffer_mib, 'results_root': str(RESULTS)}));return 0
+              'buffer_mib': args.buffer_mib, 'topology': args.topology, 'results_root': str(RESULTS)}));return 0
     if args.check:
         resources = parallel('resources', args);print(json.dumps(resources))
         return 0 if all(item['available'] for item in resources) else 75
