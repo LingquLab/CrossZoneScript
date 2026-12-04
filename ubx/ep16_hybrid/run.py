@@ -35,7 +35,7 @@ def ssh(argv, log, *, timeout=60, data=None):
 def prepare(root, revision, log):
     current = ssh(['bash', '-c', f'test -f {root}/build-revision && cat {root}/build-revision'], log)
     if current.returncode == 0:
-        return current.stdout.decode().strip()==revision
+        return current.stdout.decode().strip() == revision
     with tempfile.TemporaryDirectory(prefix='ubx-hybrid-src-', dir=Path.cwd()) as temporary:
         workspace = Path(temporary).resolve()
         archive = workspace / 'source.tar.gz'
@@ -43,7 +43,7 @@ def prepare(root, revision, log):
                     ['git', '-c', 'http.https://github.com/.sslVerify=false', '-C', str(workspace),
                      'fetch', '--depth=1', '--no-tags', 'https://github.com/LingquLab/TileXR.git', revision],
                     ['git', '-C', str(workspace), 'archive', '--format=tar.gz', '-o', str(archive),
-                     revision, 'dispatch/dispatch-release']]
+                     revision, 'dispatch/dispatch-release', 'src/comm/rdma', 'src/include', 'src/comm/tilexr_log.h']]
         for argv in commands:
             if command(argv, log, timeout=240).returncode:
                 return False
@@ -71,13 +71,13 @@ if result['build_status'] != 'complete 0':
 for candidate in candidates:
     if not candidate.is_file():continue
     lines=candidate.read_text(errors='replace').splitlines()
-    hits=[line.strip() for line in lines if re.search(r'\berror\b|failed|timeout|mismatch|unsupported|invalid|AssertionError|RuntimeError',line,re.I)]
+    hits=[line.strip() for line in lines if re.search(r'\berror\b|failed|timeout|mismatch|unsupported|invalid|AssertionError|RuntimeError|UBX_HAVE_NDA',line,re.I)]
     scrub=lambda line: re.sub(r'[\x00-\x1f\x7f]+',' ',line).replace(str(root),'<run>')[:200]
     result[candidate.parent.name+'/'+candidate.name if candidate.parent!=root else candidate.name]=[scrub(line) for line in hits[-3:]]
 from collections import Counter
 codes=Counter()
 for candidate in (root/case).glob('rank*/worker.log'):
-    for code in re.findall(r'(?:set device|clock warmup completion|dispatch completion|configure four RDMA QPs per peer|register EP16 RDMA memory): -?[0-9]+', candidate.read_text(errors='replace')):
+    for code in re.findall(r'(?:set device|clock warmup completion|dispatch completion|open EP16 NDA provider|create EP16 directed QPs|connect EP16 directed QPs|register EP16 RDMA memory|export EP16 RDMA views or validate queue capacity): -?[0-9]+', candidate.read_text(errors='replace')):
         codes[code]+=1
 result['worker_codes']=dict(codes)
 controller=root/(case+'-controller.log')

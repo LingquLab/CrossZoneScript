@@ -43,6 +43,12 @@ fi
 phase=build
 cmake -S "$release" -B "$root/dispatch-build" -DCMAKE_BUILD_TYPE=Release \
     -DBUILD_TESTING=OFF -DUBX_EP_SIZE=16 -DUBX_BUILD_HARDWARE_TESTS=ON -DTILEXR_INSTALL="$runtime" "${clock_args[@]}"
+phase=nda-verify
+if ! grep -q '^UBX_HAVE_NDA:INTERNAL=1$' "$root/dispatch-build/CMakeCache.txt"; then
+    printf '%s\n' 'error: UBX_HAVE_NDA is disabled. Verify Ascend driver ibv_extend.h and the candidate provider sources.' >&2
+    exit 1
+fi
+phase=build
 cmake --build "$root/dispatch-build" -j8
 phase=fixture
 python3 "$release/testcase/generate_cases.py" --mode ep16 --output "$root/fixtures"

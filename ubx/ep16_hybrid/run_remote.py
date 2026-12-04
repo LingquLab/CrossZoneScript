@@ -175,18 +175,19 @@ doorbells = {}
 mem_sends = defaultdict(dict)
 polls = {}
 for event in events:
-    key = event['pid'], event['tid']
-    if event['ph'] != 'i' or key not in senders:
+    core = event['pid'], event['tid']
+    if event['ph'] != 'i' or core not in senders:
         continue
     marker = event['args']['event']
+    queue = (*core, event['args']['route'])
     if marker == 109:
-        doorbells[key] = event['ts']
+        doorbells[queue] = event['ts']
     if marker == 110:
-        polls[key] = event['ts']
+        polls[queue] = event['ts']
     if marker == 64:
-        mem_sends[key].setdefault(marker, event['ts'])
+        mem_sends[core].setdefault(marker, event['ts'])
     if marker == 1547:
-        mem_sends[key][marker] = event['ts']
+        mem_sends[core][marker] = event['ts']
 assert set(mem_sends) == senders
 assert set(doorbells) == set(polls)
 assert len(doorbells) == len(spans['Doorbell to tail CQE'])
@@ -194,12 +195,14 @@ if int(percent):
     assert all(spans.values())
 else:
     assert not any(spans.values()) and not doorbells
-for key, doorbell in doorbells.items():
-    assert doorbell <= mem_sends[key][64] <= mem_sends[key][1547] <= polls[key]
+for queue, doorbell in doorbells.items():
+    core = queue[:2]
+    assert doorbell <= mem_sends[core][64] <= mem_sends[core][1547] <= polls[queue]
 durations = [track[1547]-track[64] for track in mem_sends.values()]
 assert min(durations) >= 0
 mem_send_mean = round(sum(durations)/len(durations), 3)
 mem_send_max = round(max(durations), 3)
+rdma_aivs = len({queue[:2] for queue in doorbells})
 doorbells = list(doorbells.values())
 poll_us = [event['dur'] for event in events if event['name'] == 'cq_poll'
            and (event['pid'], event['tid']) in senders]
@@ -227,6 +230,10 @@ for name, values in intervals.items():
     assert min(values) >= 0
     timings[name] = [round(sum(values)/len(values), 3), round(max(values), 3)]
 assert summary['route_sha256']
+worker_logs = [(case / f'rank{rank}/worker.log').read_text(errors='replace') for rank in range(16)]
+sq_retries = [int(match.group(1)) for log in worker_logs
+              if (match := re.search(r'retrying with ([0-9]+) Send WRs per SQ', log))]
+assert not sq_retries or len(sq_retries) == 16 and len(set(sq_retries)) == 1
 print(json.dumps(dict(revision=revision, bs=int(batch), percent=int(percent), cleanup=cleanup,
                       rank_mean_us=round(summary['rank_mean_us'],3),
                       round_max_mean_us=round(summary['round_rank_max_mean_us'],3),
@@ -237,6 +244,7 @@ print(json.dumps(dict(revision=revision, bs=int(batch), percent=int(percent), cl
                                        max=round(max(doorbells),3)) if doorbells else None,
                       rdma_last={name: dict(count=len(values), mean_us=round(sum(values)/len(values),3),
                                            max_us=round(max(values),3)) for name,values in spans.items() if values},
-                      rdma_aivs=len(doorbells), cq_poll_mean_us=round(sum(poll_us)/len(poll_us),3) if poll_us else None,
+                      rdma_aivs=rdma_aivs, rdma_active_qps=len(doorbells),
+                      sq_retry_max_wr=sq_retries[0] if sq_retries else None, cq_poll_mean_us=round(sum(poll_us)/len(poll_us),3) if poll_us else None,
                       timing_mean_max_us=timings, route_sha256=summary['route_sha256'],
                       trace=str(trace), trace_sha=hashlib.sha256(encoded).hexdigest()), separators=(',',':')))
