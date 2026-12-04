@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """读取绿区 PC16 清单，检查 SSH、CANN、MPI 和空闲 NPU。"""
+import argparse
 from concurrent.futures import ThreadPoolExecutor
 import ipaddress
 import json
@@ -50,7 +51,10 @@ with ThreadPoolExecutor(max_workers=4) as pool:
     cards = list(pool.map(occupancy, ids[:16]))
 print(json.dumps({'toolkits':toolkits,'mpi':mpi,'cmake':bool(shutil.which('cmake')),
                   'urma_device_count':len(list(pathlib.Path('/dev').glob('uburma*'))),
-                  'urma_library':any(root.glob('**/liburma.so')),
+                  'urma_library':any(p.is_file() for p in (
+                      pathlib.Path('/usr/lib64/liburma.so'),
+                      pathlib.Path('/usr/lib/aarch64-linux-gnu/liburma.so'),
+                      root/'driver/lib64/liburma.so',root/'driver/lib64/driver/liburma.so')),
                   'npu_list_exit':rc,'cards':cards}))
 """
 
@@ -131,6 +135,11 @@ def probe(index, host, user, password, port):
 
 
 def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--args-file", type=Path)
+    options = parser.parse_args()
+    params = json.loads(options.args_file.read_text(encoding="utf-8")) if options.args_file else {}
+    requested = params.get("hosts")
     previous = Path.cwd().parent / "9892bfb4-9139-485f-b1c8-82657febd9e8"
     sys.path.insert(0, str(previous / "urma-bench" / "ssh-deps"))
     try:
@@ -139,8 +148,15 @@ def main():
         print(json.dumps({"stage": "pc16_inventory", "error_type": type(exc).__name__,
                           "detail": str(exc) if type(exc) is ValueError and str(exc).startswith("PC16_") else None}))
         return
-    with ThreadPoolExecutor(max_workers=min(len(hosts), 4)) as pool:
-        tasks = [pool.submit(probe, i, host, user, password, port) for i, host in enumerate(hosts[:4])]
+    targets = [(i, host) for i, host in enumerate(hosts[:4])]
+    if requested is not None:
+        if (not isinstance(requested, list) or len(requested) != 2 or
+                any(not isinstance(host, str) or host not in hosts for host in requested) or requested[0] == requested[1]):
+            print(json.dumps({"stage": "pc16_inventory", "status": "REQUESTED_PAIR_NOT_IN_PC16_INVENTORY"}))
+            return
+        targets = [(hosts.index(host), host) for host in requested]
+    with ThreadPoolExecutor(max_workers=len(targets)) as pool:
+        tasks = [pool.submit(probe, i, host, user, password, port) for i, host in targets]
         report = {"stage": "pc16_preflight", "inventory_hosts": len(hosts), "hosts": [task.result() for task in tasks]}
     (Path.cwd() / "pc16-preflight.json").write_text(json.dumps(report), encoding="utf-8")
     print(json.dumps(report))
