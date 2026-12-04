@@ -1,6 +1,6 @@
 import pathlib,json,subprocess,os,shlex,shutil,datetime,re,statistics
 R=pathlib.Path('/root/deepep-build-validation/ep16-bs32-three-version-host79-v1');assert not R.exists(),'Inspect comparison state before any replay'
-OLD=pathlib.Path('/root/deepep-build-validation/ep16-bs32-interleaved-5abd-vs-481d-host79-v1/comparison-state.json');assert OLD.exists() and json.loads(OLD.read_text())['status'] in ['PASS','STOPPED','STOPPED_AT_BOUNDARY'],'Previous comparison may still own devices'
+OLD=pathlib.Path('/root/deepep-build-validation/ep16-bs32-interleaved-5abd-vs-481d-host79-v1/comparison-state.json');assert OLD.exists() and json.loads(OLD.read_text())['status'] in ['PASS','STOPPED_AT_BOUNDARY'] and all(x['status']=='PASS' for x in json.loads(OLD.read_text())['runs']),'Previous comparison active or failed; do not advance'
 R.mkdir()
 versions={'P1b':'a5f503586a75c9205725350082a8b79f86328e3e','baseline':'5abd8cb157e1e6d23bae6efe269a21da0f7853ee','P2a':'481dfd1d0e2b96e64200019bb415567a7356b52b'};s={'status':'RUNNING','host':'90.90.93.79','versions':versions,'runs':[],'started_UTC':datetime.datetime.now(datetime.timezone.utc).isoformat(),'no_scheduled_build':True}
 def save():(R/'comparison-state.json').write_text(json.dumps(s,indent=2))
