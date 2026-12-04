@@ -26,6 +26,8 @@ def main():
                 prefix = 'RUN_ID=' + repr(prior['run_id']) + '\n'
                 if provenance:
                     prefix += 'AICPU_PROVENANCE=True\nFOCUS_RANK=' + repr({'141.61.54.180':5, '141.61.54.176':11, '141.61.54.220':32}[host]) + '\n'
+                    if globals().get('AICPU_PACKAGE_DETAILS', False):
+                        prefix += 'AICPU_PACKAGE_DETAILS=True\n'
                 p = subprocess.run(argv, input=(prefix + NODE_SOURCE).encode(),
                                    stdout=subprocess.PIPE, stderr=log, timeout=130)
                 log.write(p.stdout)
@@ -66,9 +68,11 @@ def main():
             summaries[-1].update({key:row.get(key) for key in ('sdk_metadata', 'board_versions', 'device_mapping',
                 'current_ssh_environment_only', 'aicpu_kernel_candidates', 'kernel_search_limit_reached')})
             contexts = row.get('aicpu_context', [])
-            host = [r for r in contexts if r['kind'] == 'host'][:4]
-            device = [r for r in contexts if r['kind'] == 'device'][:6]
+            host = [r for r in contexts if r['kind'] == 'host'][:8]
+            device = [r for r in contexts if r['kind'] == 'device'][:8]
             summaries[-1]['aicpu_context'] = [dict(kind=r['kind'], message=r['message'][:400]) for r in host + device]
+            if globals().get('AICPU_PACKAGE_DETAILS', False):
+                summaries[-1]['aicpu_packages'] = row.get('aicpu_packages')
     complete = all(row['status'] == 'passed' for row in details)
     report = dict(status='passed' if complete else 'failed', inspection_complete=complete, read_only=True,
         run_id=prior['run_id'], log_dir=str(folder), hosts=summaries, blue_hosts_used=False,

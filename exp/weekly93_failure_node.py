@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import tarfile
 import time
 
 ROOT = Path('/home/c00996840/ai/exp')
@@ -21,6 +22,72 @@ def tail(path, limit=2097152):
     with path.open('rb') as stream:
         stream.seek(max(0, size - limit))
         return stream.read(limit).decode(errors='replace'), size > limit
+
+
+def inspect_aicpu_packages(cann):
+    report = dict(config_ops={}, packages=[])
+    config = cann / 'opp/built-in/op_impl/aicpu/config/ccl_kernel.json'
+    data = json.loads(config.read_text())
+    for name in ('RunAicpuIndOpThreadInit', 'RunAicpuCommInit'):
+        entry = data.get(name, {})
+        info = entry.get('opInfo', entry)
+        report['config_ops'][name] = {key:info[key] for key in ('functionName', 'kernelSo', 'opKernelLib') if key in info}
+    manifest = cann / 'conf/ascend_package_load.ini'
+    report['manifest_path'] = str(manifest.resolve())
+    blocks, block = [], {}
+    for raw in manifest.read_text().splitlines():
+        line = raw.strip()
+        if not line or line.startswith('#') or ':' not in line:
+            continue
+        key, value = (x.strip() for x in line.split(':', 1))
+        if key == 'name' and block:
+            blocks.append(block)
+            block = {}
+        block[key] = value
+    if block:
+        blocks.append(block)
+    deadline = time.monotonic() + 20
+    for entry in blocks:
+        if not re.search(r'aicpu|ccl', ' '.join(entry.values()), re.I):
+            continue
+        if len(report['packages']) >= 8:
+            break
+        item = {key:clean(entry[key]) for key in ('name', 'package_path', 'install_path', 'optional', 'load_as_per_soc') if key in entry}
+        archive = cann / entry.get('package_path', '') / entry.get('name', '')
+        item.update(path=str(archive), exists=archive.is_file())
+        report['packages'].append(item)
+        if not archive.is_file() or not archive.resolve().is_relative_to(cann.resolve()):
+            continue
+        item['bytes'] = archive.stat().st_size
+        if item['bytes'] > 268435456 or time.monotonic() > deadline:
+            item['archive_read_skipped_by_limit'] = True
+            continue
+        sha = hashlib.sha256()
+        with archive.open('rb') as stream:
+            for chunk in iter(lambda:stream.read(1048576), b''):
+                sha.update(chunk)
+        item['sha256'] = sha.hexdigest()
+        if not tarfile.is_tarfile(archive):
+            continue
+        visited_bytes = 0
+        with tarfile.open(archive, 'r|*') as package:
+            for index, member in enumerate(package):
+                visited_bytes += member.size
+                if index >= 4096 or visited_bytes > 536870912 or time.monotonic() > deadline:
+                    item['member_search_limit_reached'] = True
+                    break
+                if Path(member.name).name != 'libccl_kernel.so':
+                    continue
+                item['ccl_member'] = dict(name=member.name, bytes=member.size, is_file=member.isfile())
+                if member.isfile() and member.size <= 134217728:
+                    payload = package.extractfile(member).read()
+                    item['ccl_member'].update(sha256=hashlib.sha256(payload).hexdigest(), has_hccl_udi_text=b'hcclUdi' in payload)
+                break
+    disk = cann / 'aarch64-linux/devlib/device/libccl_kernel.so'
+    if disk.is_file() and disk.stat().st_size <= 134217728:
+        payload = disk.read_bytes()
+        report['devlib_ccl'] = dict(path=str(disk), sha256=hashlib.sha256(payload).hexdigest(), has_hccl_udi_text=b'hcclUdi' in payload)
+    return report
 
 
 def main():
@@ -84,7 +151,9 @@ def main():
                 lines = raw.splitlines()
                 if globals().get('AICPU_PROVENANCE', False) and rank['rank'] == FOCUS_RANK:
                     pattern = r'libccl_kernel|scatter_aicpu|LoadAICPUKernel|LoadBinaryFromFile|AicpuTsThread|hostPhyId|devicePhyId|GetLocalDevIDByHostDevID|uniqueId|[Vv]ersion|notifyLoadType'
-                    matching = [line for line in lines if re.search(pattern, line)][:16]
+                    if globals().get('AICPU_PACKAGE_DETAILS', False):
+                        pattern = r'LoadBinaryFromFile|ccl_kernel.json|[Aa]icpu.*(?:tar.gz|[Pp]ackage|[Pp]ath|[Ll]oad)|libccl_kernel|AicpuTsThread|[Ss]o[Pp]ath|[Ss]o [Pp]ath'
+                    matching = [line for line in lines if re.search(pattern, line)][:24]
                     details.extend(dict(rank=rank['rank'], kind=kind, file=path.name, message=clean(line)) for line in matching)
                 selected = [(i, line) for i, line in enumerate(lines) if '[ERROR]' in line]
                 logs.append(dict(rank=rank['rank'], kind=kind, file=path.name, truncated=cut,
@@ -161,6 +230,8 @@ def main():
         mapping = subprocess.run(['npu-smi', 'info', '-m'], stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=15)
         report['device_mapping'] = dict(exit_code=mapping.returncode,
             lines=[clean(line) for line in mapping.stdout.decode(errors='replace').splitlines()[:24]])
+        if globals().get('AICPU_PACKAGE_DETAILS', False):
+            report['aicpu_packages'] = inspect_aicpu_packages(CANN)
     (output / 'weekly93-failure-inspection.json').write_text(json.dumps(report, indent=2))
     print(json.dumps(report))
     return 0 if complete else 1

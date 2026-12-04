@@ -51,6 +51,7 @@ ACTIONS = {'focused-build': ('focused_build_remote.py', 1100),
            'status-ep64-weekly93': ('weekly93_ep64_status_remote.py', 90),
            'inspect-ep64-weekly93-failure': ('weekly93_failure_remote.py', 210),
            'inspect-weekly93-aicpu-provenance': ('weekly93_failure_remote.py', 210),
+           'inspect-weekly93-aicpu-packages': ('weekly93_failure_remote.py', 240),
            'inspect-jit': ('inspect_jit_remote.py', 90),
            'probe-jit-toolchain': ('probe_jit_toolchain_remote.py', 510),
            'probe-jit-toolchain-env': ('probe_jit_toolchain_remote.py', 510),
@@ -76,11 +77,13 @@ def main():
     env = dict(os.environ)
     env['PATH'] = str(Path(context['ssh']).parent) + os.pathsep + env.get('PATH', '')
     source = Path(__file__).with_name(filename).read_bytes()
-    if action in ('inspect-ep64-weekly93-failure', 'inspect-weekly93-aicpu-provenance'):
+    if action in ('inspect-ep64-weekly93-failure', 'inspect-weekly93-aicpu-provenance', 'inspect-weekly93-aicpu-packages'):
         node = Path(__file__).with_name('weekly93_failure_node.py').read_text(encoding='utf-8')
         source = ('NODE_SOURCE=' + repr(node) + '\n').encode() + source
-        if action == 'inspect-weekly93-aicpu-provenance':
+        if action in ('inspect-weekly93-aicpu-provenance', 'inspect-weekly93-aicpu-packages'):
             source = b'AICPU_PROVENANCE=True\n' + source
+        if action == 'inspect-weekly93-aicpu-packages':
+            source = b'AICPU_PACKAGE_DETAILS=True\n' + source
     elif action in ('debug-weekly93', 'resume-debug-weekly93'):
         scripts = Path(__file__).resolve().parent
         prefix = ''
