@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # Copyright (c) 2026 TileXR Project.
-"""复用已确认的 HCCL 资格，在 3、6 号主机运行原版 READ/single。"""
+"""在 3、6 号主机上选择空闲卡，各启动一个 rank 验证 READ/single。"""
 import hashlib
 import json
 import logging
@@ -8,7 +8,6 @@ from pathlib import Path
 import re
 import shlex
 import sys
-import time
 
 from pod_common import connect, credentials
 from pod_deploy_build import REMOTE, REVISION
@@ -33,36 +32,50 @@ def remote_json(client, script):
     return json.loads(raw)
 
 
-def wait_for_idle(clients, evidence):
+def scan_devices(client, candidates):
     probe = r'''import json,re,subprocess
-p = subprocess.run(['npu-smi','info','-t','proc-mem','-i','0'], capture_output=True, text=True, timeout=8)
-device_matches = bool(re.search(r'^\s*NPU ID\s*:\s*0\s*$', p.stdout, re.M))
-empty = 'No process in device.' in p.stdout
-process_fields = len(re.findall(r'Process id\s*:', p.stdout, re.I))
-state = 'indeterminate'
-if p.returncode == 0 and not p.stderr and device_matches:
-    if process_fields and not empty:
-        state = 'busy'
-    elif empty and not process_fields:
-        state = 'idle'
-print(json.dumps({'state':state,'query_exit':p.returncode,'query_stderr_bytes':len(p.stderr.encode()),
-                  'device_matches':device_matches,'empty_marker':empty,'process_fields':process_fields}))
+observations = []
+for device in candidates:
+    try:
+        result = subprocess.run(['npu-smi','info','-t','proc-mem','-i',str(device)],
+            capture_output=True, text=True, timeout=2)
+    except subprocess.TimeoutExpired:
+        observations.append({'device':device,'state':'indeterminate','timed_out':True})
+        continue
+    device_matches = bool(re.search(r'^\s*NPU ID\s*:\s*' + str(device) + r'\s*$', result.stdout, re.M))
+    empty = 'No process in device.' in result.stdout
+    process_fields = len(re.findall(r'Process id\s*:', result.stdout, re.I))
+    state = 'indeterminate'
+    if result.returncode == 0 and not result.stderr and device_matches:
+        if process_fields and not empty:
+            state = 'busy'
+        elif empty and not process_fields:
+            state = 'idle'
+    observations.append({'device':device,'state':state,'query_exit':result.returncode,
+        'query_stderr_bytes':len(result.stderr.encode()),'device_matches':device_matches,
+        'empty_marker':empty,'process_fields':process_fields})
+    if state == 'idle':
+        break
+print(json.dumps(observations))
 '''
-    deadline = time.monotonic() + 120
-    while True:
-        readings = []
-        for index, client in zip(INDICES, clients):
-            row = {"host_index": index, "device": 0, **remote_json(client, probe)}
-            evidence.append(row)
-            readings.append(row["state"])
-        if readings == ["idle", "idle"]:
-            return
-        if "indeterminate" in readings:
-            raise RuntimeError("DEVICE_OCCUPANCY_INDETERMINATE")
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            raise RuntimeError("DEVICE_OCCUPANCY_WAIT_EXPIRED")
-        time.sleep(min(5, remaining))
+    return remote_json(client, f"candidates = {tuple(candidates)!r}\n" + probe)
+
+
+def select_pair(clients, evidence):
+    devices = []
+    for index, client in zip(INDICES, clients):
+        observations = scan_devices(client, (1, 2, 3, 4, 5, 6, 7, 0))
+        evidence.extend({"host_index": index, **row} for row in observations)
+        selected = observations[-1]
+        if selected['state'] != 'idle':
+            raise RuntimeError("NO_CONFIRMED_IDLE_DEVICE")
+        devices.append(selected['device'])
+    for index, client, device in zip(INDICES, clients, devices):
+        confirmed, = scan_devices(client, (device,))
+        evidence.append({"host_index": index, "before_launch": True, **confirmed})
+        if confirmed['state'] != 'idle':
+            raise RuntimeError("SELECTED_DEVICE_NO_LONGER_IDLE")
+    return devices
 
 
 def claim(name, data):
@@ -92,11 +105,10 @@ def main():
                 "assert s['revision']==" + repr(REVISION) + "; "
                 "b=next(b for b in s['builds'] if b['profile']=='OFF'); "
                 "assert all(hashlib.sha256((r/'install-off'/p).read_bytes()).hexdigest()==h for p,h in b['artifact_sha256'].items()); "
-                "print(json.dumps({'artifacts_match':True,'revision':s['revision'],'devices':[0]}))")
+                "print(json.dumps({'artifacts_match':True,'revision':s['revision']}))")
             row = remote_json(client, script)
             identities.append({"host_index": index, **row})
         print(json.dumps({"prerequisites": identities}))
-        print(json.dumps({"hccl": "USER_CONFIRMED_PRIOR_QUALIFICATION", "rerun": False}))
         stage = "prepare_read_plan"
         name = "read-13-k4-single-5735f1d7.json"
         plan = REMOTE + "/plans/" + name
@@ -133,31 +145,34 @@ print(json.dumps({{'sha256':hashlib.sha256(data).hexdigest()}}))
         stage = "bootstrap_port"
         remote_json(clients[0], "import json,socket; s=socket.socket(); s.bind((" + repr(hosts[0]) +
                     ",45936)); s.close(); print(json.dumps({'port_available':True}))")
-        stage = "wait_for_idle_pair"
-        wait_for_idle(clients, occupancy)
+        stage = "choose_idle_devices"
+        devices = select_pair(clients, occupancy)
         print(json.dumps({"occupancy_before_launch": occupancy[-2:]}))
-        claim("pair36-read-attempt.json", {"revision": REVISION, "hosts": INDICES, "devices": [0, 0],
+        claim("pair36-read-selected-attempt.json", {"revision": REVISION, "hosts": INDICES, "devices": devices,
                                           "rows": 13, "k": 4, "submit": "single", "plan_sha256": digest})
-        stage, label = "read_execute", "pair36-read-13-k4-single"
+        stage, label = "read_execute", "pair36-read-selected-13-k4-single"
         install = REMOTE + "/install-off"
         shell = ("export LD_LIBRARY_PATH=" + shlex.quote(install + "/lib") + ':"${LD_LIBRARY_PATH:-}"; '
                  "export TILEXR_COMM_ID=" + shlex.quote(hosts[0] + ":45936") + "; "
-                 "export URMA_BENCH_DEVICE=0 URMA_BENCH_WARMUP=3 URMA_BENCH_REPEAT=5 "
-                 "URMA_BENCH_ALIGN_START=0 TILEXR_UDMA_ATTACH_EXISTING_RA=1; exec " +
+                 "export URMA_BENCH_WARMUP=3 URMA_BENCH_REPEAT=5 "
+                 "URMA_BENCH_ALIGN_START=0 TILEXR_UDMA_ATTACH_EXISTING_RA=1; "
+                 f'case "$PMI_RANK" in 0) export URMA_BENCH_DEVICE={devices[0]};; '
+                 f'1) export URMA_BENCH_DEVICE={devices[1]};; *) exit 3;; esac; exec ' +
                  shlex.join([install + "/bin/tilexr_urma_coalesce", plan]))
         mpi_run(clients, hosts, ["bash", "-c", shell], ROOT, label, 180, emit=False)
         stage = "read_validate"
         result = measure_read(ROOT, label, 13, 4, "single", 5)
         result['host_indices'] = INDICES
-        (ROOT / "pair36-read-result.json").write_text(json.dumps(result))
+        result['devices'] = devices
+        (ROOT / "pair36-read-selected-result.json").write_text(json.dumps(result))
         print(json.dumps(result))
         return 0
     except Exception as exc:
         text = saved_output(ROOT, label) if label else ''
         result = {"status": "FAIL", "stage": stage, "error_type": type(exc).__name__, "revision": REVISION,
                   "host_indices": INDICES, "status_codes": re.findall(r'status=(-?\d+)', text)[-12:],
-                  "payload_guard_validated": False, "occupancy": occupancy[-6:]}
-        (ROOT / "pair36-read-failure.json").write_text(json.dumps(result))
+                  "payload_guard_validated": False, "occupancy": occupancy}
+        (ROOT / "pair36-read-selected-failure.json").write_text(json.dumps(result))
         print(json.dumps(result))
         return 2
     finally:
