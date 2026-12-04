@@ -29,5 +29,5 @@ def calls(fs):
 
 R=pathlib.Path('/root/tilexr-build-validation/mxfp8-nosend-504e55e387f4-v1')
 f=parse(R/'n2/kernel.disassembly.txt');a=f[0]['ins']
-rows=[hex(pc)+':'+x for pc,x in a if 0x11fc<=pc<0x1250 or 0xed0<=pc<=0xf20]
+rows=[hex(pc)+':'+x for pc,x in a if 0xe00<=pc<=0xe94 or (0xe00<=pc<0x1250 and ("FLAG" in x or "VF " in x))]
 print(json.dumps({'loop_and_prefetch':rows,'no_npu_launch':True}))
