@@ -16,4 +16,7 @@ for name in ['x86_64-linux/asc/include/basic_api/kernel_struct_data_copy.h','x86
    excerpts.append({'path':name,'start_line':i+1,'lines':ll[i:i+8]});break
 result={'root':str(R),'excerpts':excerpts,'read_only':True,'no_compile_or_device_launch':True}
 pathlib.Path('/root/deepep-build-validation/ep16-datacopypad-exact-evidence.json').write_text(json.dumps(result,indent=2))
-t=json.dumps(result,separators=(',',':'));assert len(t.encode())<3900;print(t)
+t=json.dumps(result,separators=(',',':'))
+while len(t.encode())>=3800 and len(result['excerpts'])>3:
+ result['excerpts'].pop();t=json.dumps(result,separators=(',',':'))
+assert len(t.encode())<3900;print(t)
