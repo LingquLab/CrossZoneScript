@@ -1,6 +1,6 @@
 """Export completed dbef four-case study, preserving all original logs and SHA256 provenance."""
 import pathlib,runpy,subprocess,json,hashlib,tarfile,shutil,uuid,datetime
-REMOTE=r'''
+REMOTE=r"""
 import pathlib,json,csv,hashlib,html,tarfile,io,uuid,math
 R=pathlib.Path('/root/tilexr-build-validation/mxfp8-input-buffer-dbefa4a4a7e6-v1');s=json.loads((R/'result.json').read_text())
 assert s['sha']=='dbefa4a4a7e6633bd4d5f2914835f6f39968d8c7' and s['status']=='PASS' and s['assembly_review_passed']
@@ -39,7 +39,7 @@ with tarfile.open(archive,'w:gz') as tar:
  for p in files:tar.add(p,arcname=p.relative_to(R).as_posix(),recursive=False)
  info=tarfile.TarInfo('export-manifest.json');info.size=len(encoded);tar.addfile(info,io.BytesIO(encoded))
 print(json.dumps({'archive':str(archive),'archive_sha256':sha(archive),'manifest_sha256':hashlib.sha256(encoded).hexdigest(),'sha':s['sha']}))
-'''
+"""
 def sha(p):return hashlib.sha256(p.read_bytes()).hexdigest()
 def main():
  h=runpy.run_path('D:/code-project/harness/plugins/cross-zone-development/.state/b62d45ee-064f-4028-a400-c89df48a7829/productfa10-performance-driver.py');pre=list(h['PRE'])+['-o','UserKnownHostsFile='+str(pathlib.Path('newpair-known-hosts').resolve()),'-o','StrictHostKeyChecking=accept-new','-o','ConnectTimeout=10','-o','ServerAliveInterval=10']
