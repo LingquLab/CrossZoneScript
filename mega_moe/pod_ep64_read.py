@@ -11,6 +11,7 @@ import shlex
 import statistics
 import subprocess
 import sys
+import time
 
 from pod_common import connect, credentials
 from pod_ep64_status import REMOTE as OCCUPANCY
@@ -25,16 +26,17 @@ REPEATS = 20
 CASES = [(k, submit) for k in (1, 2, 3, 4) for submit in ("batch", "coalesce")]
 
 
-def prepare_plans(root=ROOT, scope="expert_peer"):
+def prepare_plans(root=ROOT, scope="expert_peer", fixture=FIXTURE):
     source = PRIOR / "source-git"
     current = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=source, timeout=15).decode().strip()
     assert current == REVISION
     planner = source / "tools" / "urma_coalesce_bench" / "plan.py"
+    input_id = sha256(fixture.read_bytes()).hexdigest()
     plans = {}
     for k, submit in CASES:
         name = f"k{k}-{submit}.json"
         path = root / name
-        result = subprocess.run([sys.executable, str(planner), "--routes", str(FIXTURE), "--direction", "read",
+        result = subprocess.run([sys.executable, str(planner), "--routes", str(fixture), "--direction", "read",
             "--scope", scope, "--layout", "direct", "--intra", "skip", "--ranks-per-node", "8",
             "--k", str(k), "--aiv", "1", "--six-port", "0", "--groups-per-db", "1",
             "--submit", submit, "--output", str(path)], capture_output=True, timeout=60)
@@ -42,7 +44,7 @@ def prepare_plans(root=ROOT, scope="expert_peer"):
             (root / "planner-error.log").write_bytes(result.stderr)
             raise RuntimeError("PLAN_GENERATION_FAILED")
         doc = json.loads(path.read_text(encoding="utf-8"))
-        assert doc["world_size"] == 64 and doc["input_id"] == sha256(FIXTURE.read_bytes()).hexdigest()
+        assert doc["world_size"] == 64 and doc["input_id"] == input_id
         plans[name] = doc
     for k in range(1, 5):
         a, b = (plans[f"k{k}-{submit}.json"] for submit in ("batch", "coalesce"))
@@ -78,14 +80,23 @@ print(json.dumps({{'identity': 'PASS'}}))
     assert remote_json(client, check, timeout=65) == {"identity": "PASS"}
 
 
-def check_idle(clients):
+def check_idle(clients, wait_seconds=0):
+    deadline = time.monotonic() + wait_seconds
+    previous = None
     with ThreadPoolExecutor(max_workers=8) as pool:
-        states = list(pool.map(partial(remote_json, script=OCCUPANCY, cann=False, timeout=25), clients))
-    assert len(states) == 8 and all(len(cards) == 8 for cards in states)
-    if any(state != "idle" for cards in states for state in cards):
-        print(json.dumps({"occupied": [[i, d, s] for i, cards in enumerate(states)
-                                        for d, s in enumerate(cards) if s != "idle"]}))
-        raise RuntimeError("NOT_ALL_64_CARDS_IDLE")
+        while True:
+            states = list(pool.map(partial(remote_json, script=OCCUPANCY, cann=False, timeout=25), clients))
+            assert len(states) == 8 and all(len(cards) == 8 for cards in states)
+            occupied = [[i, d, s] for i, cards in enumerate(states) for d, s in enumerate(cards) if s != "idle"]
+            if not occupied:
+                return
+            if occupied != previous:
+                print(json.dumps({"occupied": occupied}), flush=True)
+                previous = occupied
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise RuntimeError("NOT_ALL_64_CARDS_IDLE")
+            time.sleep(min(5, remaining))
 
 
 def main_log(label, root=ROOT):

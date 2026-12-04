@@ -44,6 +44,33 @@ def upload_plans(client, root, names):
             sftp.put(str(root / name), f"{REMOTE}/{remote_name}")
 
 
+def connect_hosts(connected):
+    failed = {}
+    for index in range(8):
+        if index:
+            time.sleep(1)
+        try:
+            connected[index] = connect(index)
+        except Exception as exc:
+            failed[index] = type(exc).__name__
+    retry = [index for index, error in failed.items() if error == "AuthenticationException"]
+    if retry:
+        print(json.dumps({"ssh_retry_pods": retry}), flush=True)
+        time.sleep(8)
+    for index in retry:
+        try:
+            connected[index] = connect(index)
+        except Exception as exc:
+            failed[index] = type(exc).__name__
+        else:
+            del failed[index]
+        time.sleep(1)
+    if failed:
+        print(json.dumps({"connect_failures": failed}), flush=True)
+        raise RuntimeError("EP64_REQUIRES_ALL_EIGHT_PODS")
+    return [connected[index] for index in range(8)]
+
+
 def main(*, scope="expert_peer"):
     assert scope in {"expert_peer", "peer"}
     root = ROOT if scope == "expert_peer" else RDMA_ROOT / "mte-peer"
@@ -85,31 +112,7 @@ def main(*, scope="expert_peer"):
         expected = next(row["artifact_sha256"] for row in build["builds"] if row["profile"] == "OFF")
         stage = "connect"
         hosts = credentials()[0]
-        failed = {}
-        for index in range(8):
-            if index:
-                time.sleep(1)
-            try:
-                connected[index] = connect(index)
-            except Exception as exc:
-                failed[index] = type(exc).__name__
-        retry = [index for index, error in failed.items() if error == "AuthenticationException"]
-        if retry:
-            print(json.dumps({"ssh_retry_pods": retry}), flush=True)
-            time.sleep(8)
-        for index in retry:
-            try:
-                connected[index] = connect(index)
-            except Exception as exc:
-                failed[index] = type(exc).__name__
-            else:
-                del failed[index]
-            time.sleep(1)
-        if failed:
-            print(json.dumps({"connect_failures": [{"host_index": index, "error_type": error}
-                                                   for index, error in failed.items()]}), flush=True)
-            raise RuntimeError("EP64_REQUIRES_ALL_EIGHT_PODS")
-        clients = [connected[index] for index in range(8)]
+        clients = connect_hosts(connected)
         with ThreadPoolExecutor(max_workers=8) as pool:
             stage = "deployed_identity"
             list(pool.map(partial(check_files, expected=expected, plans=plan_hashes), clients))
