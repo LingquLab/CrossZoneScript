@@ -2,9 +2,11 @@
 import concurrent.futures
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
+import time
 
 ROOT = Path('/home/c00996840/ai/exp')
 CANN = Path('/home/c00996840/pkg/cann-9.3.0')
@@ -63,11 +65,15 @@ def main():
 
     logs = []
     errors = []
+    details = []
     for rank in ranks:
         pid, device = rank['pid'], rank['local_rank']
         roots = [('host', Path('/root/ascend/log/debug/plog')), ('host', Path('/root/ascend/log/run/plog')),
                  ('device', Path('/root/ascend/log/debug/device-' + str(device))),
                  ('device', Path('/root/ascend/log/run/device-' + str(device)))]
+        if globals().get('AICPU_PROVENANCE', False) and rank['rank'] == FOCUS_RANK:
+            roots += [('device', Path('/root/ascend/log') / level / ('device-' + str(other)))
+                      for other in range(8) if other != device for level in ('debug', 'run')]
         for kind, root in roots:
             prefix = 'plog-' if kind == 'host' else 'device-'
             candidates = sorted(root.glob(prefix + str(pid) + '_*'))[-3:]
@@ -76,6 +82,10 @@ def main():
                     continue
                 raw, cut = tail(path)
                 lines = raw.splitlines()
+                if globals().get('AICPU_PROVENANCE', False) and rank['rank'] == FOCUS_RANK:
+                    pattern = r'libccl_kernel|scatter_aicpu|LoadAICPUKernel|LoadBinaryFromFile|AicpuTsThread|hostPhyId|devicePhyId|GetLocalDevIDByHostDevID|uniqueId|[Vv]ersion|notifyLoadType'
+                    matching = [line for line in lines if re.search(pattern, line)][:16]
+                    details.extend(dict(rank=rank['rank'], kind=kind, file=path.name, message=clean(line)) for line in matching)
                 selected = [(i, line) for i, line in enumerate(lines) if '[ERROR]' in line]
                 logs.append(dict(rank=rank['rank'], kind=kind, file=path.name, truncated=cut,
                                  error_count=len(selected)))
@@ -101,6 +111,56 @@ def main():
     driver = Path('/usr/local/Ascend/driver/version.info')
     report['driver_version'] = [clean(line) for line in driver.read_text(errors='replace').splitlines()
         if re.match(r'(?i)^(Version|Innerversion|package_version)=', line)][:3] if driver.is_file() else []
+    if globals().get('AICPU_PROVENANCE', False):
+        report['aicpu_context'] = ([r for r in details if r['kind'] == 'host'][:30]
+                                  + [r for r in details if r['kind'] == 'device'][:30])
+        keys = ('HCCL_OP_EXPANSION_MODE', 'HCCL_ALGO', 'HCCL_DETERMINISTIC', 'ASCEND_RT_VISIBLE_DEVICES',
+                'ASCEND_DEVICE_ID', 'ASCEND_AICPU_PATH', 'ASCEND_OPP_PATH')
+        report['current_ssh_environment_only'] = {key:clean(os.environ[key]) for key in keys if key in os.environ}
+        metadata = []
+        for relative in ('share/info/hccl/version.info', 'share/info/hcomm/version.info',
+                         'share/info/runtime/version.info', 'version.cfg', 'ascend_install.info'):
+            path = CANN / relative
+            if path.is_file() and path.stat().st_size <= 65536:
+                values = [clean(line) for line in path.read_text(errors='replace').splitlines()
+                          if re.search(r'(?i)version|timestamp|compat|driver|firmware', line)]
+                metadata.append(dict(path=relative, values=values[:10]))
+        report['sdk_metadata'] = metadata
+        kernels, seen, scanned = [], set(), 0
+        deadline = time.monotonic() + 20
+        search_roots = [CANN / 'opp', CANN / 'aarch64-linux', Path('/home/Ascend/cann-9.2.0/opp'),
+                        Path('/usr/local/Ascend/driver/lib64')]
+        for search_root in search_roots:
+            if not search_root.is_dir():
+                continue
+            for directory, _, names in os.walk(search_root, followlinks=False):
+                scanned += len(names)
+                if time.monotonic() > deadline or scanned > 60000:
+                    break
+                for name in names:
+                    if not re.search(r'(?:ccl|scatter_aicpu).*kernel.*\.(?:so|json)', name):
+                        continue
+                    path = Path(directory) / name
+                    resolved = path.resolve()
+                    if not path.is_file() or resolved in seen or path.stat().st_size > 134217728:
+                        continue
+                    seen.add(resolved)
+                    kernels.append(dict(path=str(path), realpath=str(resolved), bytes=path.stat().st_size,
+                                        sha256=hashlib.sha256(path.read_bytes()).hexdigest()))
+                    if len(kernels) >= 16:
+                        break
+                if len(kernels) >= 16:
+                    break
+        report['aicpu_kernel_candidates'] = kernels
+        report['kernel_search_files_visited'] = scanned
+        report['kernel_search_limit_reached'] = time.monotonic() > deadline or scanned > 60000
+        board = subprocess.run(['npu-smi', 'info', '-t', 'board', '-i', '0'],
+                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=15)
+        report['board_versions'] = [clean(line.strip()) for line in board.stdout.decode(errors='replace').splitlines()
+                                   if re.search(r'Software Version|Firmware Version|Compatibility|Chip Name', line)]
+        mapping = subprocess.run(['npu-smi', 'info', '-m'], stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=15)
+        report['device_mapping'] = dict(exit_code=mapping.returncode,
+            lines=[clean(line) for line in mapping.stdout.decode(errors='replace').splitlines()[:24]])
     (output / 'weekly93-failure-inspection.json').write_text(json.dumps(report, indent=2))
     print(json.dumps(report))
     return 0 if complete else 1
