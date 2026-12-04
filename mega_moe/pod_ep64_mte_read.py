@@ -51,7 +51,7 @@ def main(*, scope="expert_peer"):
     root.mkdir(parents=True, exist_ok=True)
     old = Path.cwd().parent / "9892bfb4-9139-485f-b1c8-82657febd9e8"
     sys.path.insert(0, str(old / "urma-bench" / "ssh-deps"))
-    clients = []
+    connected = {}
     stage, label = "prior_result", ""
     try:
         assert not (root / "run-attempt.json").exists()
@@ -85,17 +85,31 @@ def main(*, scope="expert_peer"):
         expected = next(row["artifact_sha256"] for row in build["builds"] if row["profile"] == "OFF")
         stage = "connect"
         hosts = credentials()[0]
-        failed = []
+        failed = {}
         for index in range(8):
             if index:
                 time.sleep(1)
             try:
-                clients.append(connect(index))
+                connected[index] = connect(index)
             except Exception as exc:
-                failed.append({"host_index": index, "error_type": type(exc).__name__})
+                failed[index] = type(exc).__name__
+        retry = [index for index, error in failed.items() if error == "AuthenticationException"]
+        if retry:
+            print(json.dumps({"ssh_retry_pods": retry}), flush=True)
+            time.sleep(8)
+        for index in retry:
+            try:
+                connected[index] = connect(index)
+            except Exception as exc:
+                failed[index] = type(exc).__name__
+            else:
+                del failed[index]
+            time.sleep(1)
         if failed:
-            print(json.dumps({"connect_failures": failed}), flush=True)
+            print(json.dumps({"connect_failures": [{"host_index": index, "error_type": error}
+                                                   for index, error in failed.items()]}), flush=True)
             raise RuntimeError("EP64_REQUIRES_ALL_EIGHT_PODS")
+        clients = [connected[index] for index in range(8)]
         with ThreadPoolExecutor(max_workers=8) as pool:
             stage = "deployed_identity"
             list(pool.map(partial(check_files, expected=expected, plans=plan_hashes), clients))
@@ -134,7 +148,7 @@ def main(*, scope="expert_peer"):
         print(json.dumps(report))
         return 2
     finally:
-        for client in clients:
+        for client in connected.values():
             client.close()
 
 
