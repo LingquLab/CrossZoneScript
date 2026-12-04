@@ -65,6 +65,19 @@ def wait_for_write_completion():
         time.sleep(min(5, remaining))
 
 
+def wait_for_same_devices(clients, devices, occupancy):
+    deadline = time.monotonic() + 30
+    while True:
+        occupancy[:] = [{'host_index': index, 'cards': scan_devices(client, (device,))}
+                        for index, client, device in zip(INDICES, clients, devices)]
+        if all(item['cards'][0]['state'] == 'idle' for item in occupancy):
+            return
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise RuntimeError('FIXED_SWEEP_DEVICES_NOT_IDLE')
+        time.sleep(min(5, remaining))
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--args-file', type=Path, required=True)
@@ -75,7 +88,12 @@ def main():
     clients, cases, occupancy = [], [], []
     stage, label = 'verified_read_runtime', ''
     try:
-        assert not list(ROOT.glob('*-attempt.json'))
+        saved = ROOT / 'results.json'
+        if saved.is_file():
+            cases = json.loads(saved.read_text(encoding='utf-8'))
+        assert all(case['status'] == 'PASS' and case['revision'] == REVISION for case in cases)
+        assert [(case['rows'], case['k'], case['submit']) for case in cases] == CASES[:len(cases)]
+        assert {path.name for path in ROOT.glob('*-attempt.json')} == {case['case'] + '-attempt.json' for case in cases}
         read, _ = json.loads((AB_ROOT / 'results.json').read_text(encoding='utf-8'))
         assert (read['revision'], read['status'], read['local_memory_kib']) == (REVISION, 'PASS', 128)
         assert read['host_indices'] == list(INDICES)
@@ -101,17 +119,20 @@ print(json.dumps({{'matched':True}}))
         stage = 'wait_for_write'
         if args.get('write_terminal_confirmed') is not True:
             wait_for_write_completion()
-        stage = 'choose_idle_cards'
-        devices = select_devices(clients, read['devices'], occupancy)
-        for index, (rows, k, mode) in enumerate(CASES):
+        devices = cases[-1]['devices'] if cases else read['devices']
+        sweep_devices_fixed = any(case['rows'] == 256 for case in cases)
+        for index, (rows, k, mode) in enumerate(CASES[len(cases):], start=len(cases)):
             label = f'read-{rows}-k{k}-{mode}'
             port = 45970 + index
-            stage = label + ':verify_devices_and_port'
+            stage = label + ':port'
             remote_json(clients[0], f"import json,socket; s=socket.socket(); s.bind(({hosts[0]!r},{port})); "
                         "s.close(); print(json.dumps({'port_available':True}))")
-            for client, device in zip(clients, devices):
-                row, = scan_devices(client, (device,))
-                assert row['state'] == 'idle'
+            stage = label + ':device_occupancy'
+            if sweep_devices_fixed:
+                wait_for_same_devices(clients, devices, occupancy)
+            else:
+                devices = select_devices(clients, devices, occupancy)
+                sweep_devices_fixed = rows == 256
             placement = {'revision': REVISION, 'host_indices': INDICES, 'devices': devices,
                          'kernel_sha256': read['kernel_sha256'], 'plan_sha256': plans[label + '.json']}
             with (ROOT / (label + '-attempt.json')).open('x', encoding='utf-8') as stream:
@@ -130,7 +151,7 @@ print(json.dumps({{'matched':True}}))
             stage = label + ':validate'
             case = {**measure_read(ROOT, label, rows, k, mode, repeats), **placement}
             cases.append(case)
-            (ROOT / 'results.json').write_text(json.dumps(cases), encoding='utf-8')
+            saved.write_text(json.dumps(cases), encoding='utf-8')
             print(json.dumps(case))
         return 0
     except Exception as exc:
