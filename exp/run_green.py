@@ -15,6 +15,7 @@ ACTIONS = {'focused-build': ('focused_build_remote.py', 1100),
            'deploy-benchmark-cxx17': ('deploy_benchmark_remote.py', 1500),
            'resume-benchmark-cxx17': ('deploy_benchmark_remote.py', 1500),
            'inspect-occupants': ('inspect_occupants_remote.py', 120),
+           'inspect-weekly93-occupants': ('inspect_occupants_remote.py', 150),
            'inspect-occupant-identity': ('inspect_occupant_identity_remote.py', 90),
            'inspect-dispatch-prereqs': ('inspect_dispatch_prereqs_remote.py', 120),
            'build-dispatch-backend': ('build_dispatch_backend_remote.py', 1350),
@@ -126,9 +127,11 @@ def main():
     elif action == 'validate-cxx17-jit':
         status = (Path(__file__).resolve().parent.parent / 'arcvexa/diagnostics/check_npu_status.py').read_text(encoding='utf-8')
         source = ('STATUS_SOURCE=' + repr(status) + '\n').encode() + source
-    elif action == 'inspect-occupants':
+    elif action in ('inspect-occupants', 'inspect-weekly93-occupants'):
         probe = Path(__file__).with_name('inspect_occupants_node.py').read_text(encoding='utf-8')
         source = ('OCCUPANT_SOURCE=' + repr(probe) + '\n').encode() + source
+        if action == 'inspect-weekly93-occupants':
+            source = b'WEEKLY93_INSPECTION=True\n' + source
     elif action in ('dispatch-smoke8', 'dispatch-smoke8-cann93', 'dispatch-smoke8-cann93-cann92-runtime', 'dispatch-smoke8-hybrid-preload', 'resume-smoke8-hybrid-preload', 'dispatch-smoke8-hybrid-toolkit', 'dispatch-ep64'):
         scripts = Path(__file__).resolve().parent
         prefix = ''
