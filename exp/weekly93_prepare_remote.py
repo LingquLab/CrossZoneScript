@@ -20,6 +20,7 @@ NAMES = ('Ascend-cann-toolkit_9.3.0~weekly.20261202.01_linux-aarch64.run',
          'Ascend-cann-950-ops_9.3.0~weekly.20261202.01_linux-aarch64.run')
 PROXY = 'http://141.1.209.5:9999'
 MAX_PACKAGE_BYTES = 16 * 1024 ** 3
+RESUME_OPS = globals().get('RESUME_OPS', False)
 
 
 def sha256(path):
@@ -32,7 +33,15 @@ def sha256(path):
 
 def main():
     receipt = ROOT / 'run/scripts/weekly93-prepare-result.json'
-    assert not receipt.exists(), 'prior_weekly93_prepare_requires_inspection'
+    prior = None
+    if RESUME_OPS:
+        prior = json.loads(receipt.read_text())
+        assert prior['status'] == 'failed' and prior['failed_stage'] == 'download_950_ops'
+        assert prior['reason'] == 'package_download_deadline_reached' and prior['installation_started'] is False
+        assert len(prior['packages']) == 1 and prior['packages'][0]['name'] == NAMES[0]
+        assert prior['packages'][0]['help_exit_code'] == 0
+    else:
+        assert not receipt.exists(), 'prior_weekly93_prepare_requires_inspection'
     stamp = datetime.datetime.now().strftime('%Y%m%d_%H%M%S')
     folder = ROOT / 'run/scripts' / ('weekly93-prepare-' + stamp)
     folder.mkdir()
@@ -40,6 +49,9 @@ def main():
         download_directory=str(DOWNLOADS), requested_install_parent=str(PKG), packages=[],
         installation_started=False, npu_tests_run=False, driver_changed=False, profiles_changed=False,
         download_tls='request_local_skip_verification', proxy_used=True, log_dir=str(folder))
+    if RESUME_OPS:
+        (folder / 'previous-attempt.json').write_bytes(receipt.read_bytes())
+        report.update(resumed_from=prior['log_dir'], packages=prior['packages'])
     stage = 'host_inventory'
     def checkpoint():
         receipt.write_text(json.dumps(report, indent=2))
@@ -81,35 +93,31 @@ def main():
         report['free_bytes_before'] = shutil.disk_usage(PKG).free
         assert report['free_bytes_before'] >= 20 * 1024 ** 3, 'insufficient_space_for_package_preparation'
         DOWNLOADS.mkdir(parents=True, exist_ok=True)
-        assert not list(DOWNLOADS.iterdir()), 'existing_downloads_require_inspection'
+        if RESUME_OPS:
+            assert {p.name for p in DOWNLOADS.iterdir()} == {NAMES[0], NAMES[1] + '.part'}, 'unexpected_resume_download_files'
+            toolkit = DOWNLOADS / NAMES[0]
+            assert not toolkit.is_symlink() and toolkit.stat().st_size == prior['packages'][0]['bytes']
+            assert sha256(toolkit) == prior['packages'][0]['sha256'] == '08745c81b86eef41e73265127454fbc3e71bfb666cbc1aae70f0cbf5146eaf93'
+        else:
+            assert not list(DOWNLOADS.iterdir()), 'existing_downloads_require_inspection'
         checkpoint()
         opener = build_opener(ProxyHandler({'http': PROXY, 'https': PROXY}),
                               HTTPSHandler(context=ssl._create_unverified_context()))
         for index, name in enumerate(NAMES):
+            if RESUME_OPS and index == 0:
+                continue
             stage = 'download_' + ('toolkit' if index == 0 else '950_ops')
             destination = DOWNLOADS / name
             partial = DOWNLOADS / (name + '.part')
             progress = folder / (str(index) + '-download-progress.log')
-            started, last_progress, received = time.monotonic(), 0, 0
-            with opener.open(Request(SOURCE + name, headers={'User-Agent': 'wget/1.21'}), timeout=30) as response:
-                assert response.status == 200, 'unexpected_download_status'
-                length = int(response.headers.get('Content-Length', '0'))
-                assert 0 <= length <= MAX_PACKAGE_BYTES, 'package_content_length_exceeds_budget'
-                assert not length or shutil.disk_usage(PKG).free >= length + 10 * 1024 ** 3, 'insufficient_download_space'
-                with partial.open('xb') as output, progress.open('x') as log:
-                    while True:
-                        assert time.monotonic() - started < 1200, 'package_download_deadline_reached'
-                        chunk = response.read(8388608)
-                        if not chunk:
-                            break
-                        received += len(chunk)
-                        assert received <= MAX_PACKAGE_BYTES, 'package_download_size_budget_reached'
-                        output.write(chunk)
-                        if received - last_progress >= 67108864:
-                            log.write(str(received) + '\n')
-                            log.flush()
-                            last_progress = received
-                assert not length or received == length, 'incomplete_package_download'
+            if RESUME_OPS:
+                report['partial_bytes_before_resume'] = partial.stat().st_size
+                checkpoint()
+                report['download_resume'] = resume_package(partial, SOURCE + name, opener, progress,
+                    max_bytes=MAX_PACKAGE_BYTES, timeout_seconds=2400)
+                received = partial.stat().st_size
+            else:
+                received = download_fresh(opener, name, partial, progress, PKG)
             assert received >= 1048576, 'download_too_small_for_cann_package'
             with partial.open('rb') as stream:
                 assert stream.read(64).startswith(b'#!'), 'download_is_not_shell_installer'
@@ -149,6 +157,9 @@ def main():
             reason=str(exc)[:180] if isinstance(exc, AssertionError) else 'read_saved_weekly93_prepare_log')
         if isinstance(getattr(exc, 'code', None), int):
             report['http_status'] = exc.code
+        partial = DOWNLOADS / (NAMES[1] + '.part')
+        if partial.is_file() and not partial.is_symlink():
+            report['partial_bytes_saved'] = partial.stat().st_size
     checkpoint()
     if report['status'] == 'passed':
         exported = report
@@ -158,8 +169,35 @@ def main():
         exported['completed_packages'] = [dict(name=p['name'], bytes=p['bytes'], sha256=p['sha256']) for p in report['packages']]
         if 'http_status' in report:
             exported['http_status'] = report['http_status']
+        for key in ('partial_bytes_before_resume', 'partial_bytes_saved'):
+            if key in report:
+                exported[key] = report[key]
     print(json.dumps(exported))
     return 0 if report['status'] == 'passed' else 1
+
+
+def download_fresh(opener, name, partial, progress, pkg):
+    started, last_progress, received = time.monotonic(), 0, 0
+    with opener.open(Request(SOURCE + name, headers={'User-Agent': 'wget/1.21'}), timeout=30) as response:
+        assert response.status == 200, 'unexpected_download_status'
+        length = int(response.headers.get('Content-Length', '0'))
+        assert 0 <= length <= MAX_PACKAGE_BYTES, 'package_content_length_exceeds_budget'
+        assert not length or shutil.disk_usage(pkg).free >= length + 10 * 1024 ** 3, 'insufficient_download_space'
+        with partial.open('xb') as output, progress.open('x') as log:
+            while True:
+                assert time.monotonic() - started < 1200, 'package_download_deadline_reached'
+                chunk = response.read(8388608)
+                if not chunk:
+                    break
+                received += len(chunk)
+                assert received <= MAX_PACKAGE_BYTES, 'package_download_size_budget_reached'
+                output.write(chunk)
+                if received - last_progress >= 67108864:
+                    log.write(str(received) + '\n')
+                    log.flush()
+                    last_progress = received
+        assert not length or received == length, 'incomplete_package_download'
+    return received
 
 
 if __name__ == '__main__':
