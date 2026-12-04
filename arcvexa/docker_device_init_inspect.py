@@ -17,7 +17,7 @@ variant=sys.argv[1] if len(sys.argv)>1 else "smoke"
 assert variant in ("smoke","urma-device-probe","urma-ummu-probe","urma-strace-probe")
 data=root/"run/docker"/candidate[:12]
 receipt=json.loads((root/".arcvexa/docker-validation"/candidate/(variant+".json")).read_text())
-assert receipt["status"]=="failed"
+assert receipt["status"]=="failed" or (variant=="urma-strace-probe" and receipt["status"]=="passed" and receipt.get("diagnostic_complete") is True)
 def clean(line):
     line=re.sub(r"https?://[^\s'\"<>]+","<download-url>",line)
     return re.sub(r"[\x00-\x08\x0b-\x1f\x7f]","",line)[:400]
