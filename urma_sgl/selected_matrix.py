@@ -19,11 +19,11 @@ import paramiko
 
 from deploy import connect, password, remote_run
 
-PIN = "c8d2fc88516783a698a64868b53bbcc967e0b12f"
+PIN = "6e11dd554e18b42da60a7a94c57da415d38a03e1"
 REPO = "https://github.com/LingquLab/TileXR.git"
 HERE = Path(__file__).parent
-STAGE = Path.cwd() / "urma-selected-c8d2fc88"
-JOB = "/var/tmp/tilexr-urma-ab095ac7-c8d2fc88"
+STAGE = Path.cwd() / "urma-selected-hidden5120-scale160"
+JOB = "/var/tmp/tilexr-urma-ab095ac7-hidden5120-scale160"
 REMOTE = (HERE / "selected_remote.sh").read_text(encoding="utf-8")
 RUNNER = "tools/urma_coalesce_bench/run.py"
 DEPENDENCIES = ("3rdparty/spdlog", "3rdparty/picojson")
@@ -315,14 +315,17 @@ def main(handoff=None):
         return 1
     if handoff is not None:
         state = handoff(path, hosts, deadline)
-    event(stage="ready", count=len(MATRIX), check_before_case=handoff is None)
+    check_before_case = handoff is None and args.get("check_before_case", True)
+    event(stage="ready", count=len(MATRIX), check_before_case=check_before_case, revision=PIN)
     status = "failed" if state.get("failure") else run_matrix(
-        hosts, secret, state, deadline, check_before_case=handoff is None,
+        hosts, secret, state, deadline, check_before_case=check_before_case,
     )
     report = {"revision": PIN, "workspace": JOB, "status": status, "planned": len(MATRIX),
               "completed": len(state["completed"]), "occupancy_or_external_retries": state["interruptions"]}
     if status == "passed":
-        report["cases"] = state["completed"]
+        report["total_mean_gb_s_per_rank_by_case"] = [
+            round(row["bandwidth_gb_s_per_rank"]["total"]["mean"], 6) for row in state["completed"]
+        ]
     elif state.get("failure"):
         report["failure"] = state["failure"]
     if status == "waiting_deadline":
