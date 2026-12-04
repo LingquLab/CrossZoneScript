@@ -17,6 +17,8 @@ import sys
 
 root = Path(sys.argv[1])
 attempt = int(sys.argv[2])
+selection = sys.argv[3]
+sizes = [int(bs) for bs in sys.argv[4:]]
 
 def read(path):
     return path.read_text(errors='replace') if path.is_file() else ''
@@ -27,8 +29,8 @@ patterns = r': (?:fatal )?error:|UBX_HAVE_NDA is disabled|CMake Error|AssertionE
 diagnostics = [line.strip().replace(str(root), '<run>')[:250]
                for line in build_log.splitlines() if re.search(patterns, line)]
 rows = []
-for bs in (128, 256):
-    name = f'bs{bs}-full-rdma25-{attempt}'
+for bs in sizes:
+    name = f'bs{bs}-full-rdma{selection}-{attempt}'
     case = root/name
     logs = list(case.glob('rank*/worker.log'))
     codes = Counter()
@@ -70,15 +72,18 @@ def main():
     attempt = args['attempt']
     assert re.fullmatch('[a-f0-9]{40}', revision)
     assert type(attempt) is int and 1 <= attempt <= 99
+    selection = args.get('mode', '25')
+    assert selection in ('25', 'bound-peer')
+    sizes = (64, 128) if selection == 'bound-peer' else (128, 256)
     root = '/root/ubx-ep16-hybrid-' + revision[:12]
-    result = ssh(['python3', '-', root, str(attempt)], 'directed-qp-status.log',
+    result = ssh(['python3', '-', root, str(attempt), selection, *map(str, sizes)], 'directed-qp-status.log',
                  timeout=45, data=REMOTE.encode())
     folder = DEST / revision[:7]
-    receipt = folder / f'rdma25-attempt-{attempt}.json'
+    receipt = folder / f'rdma{selection}-attempt-{attempt}.json'
     local_rows = []
     if receipt.is_file():
         local_rows = json.loads(receipt.read_text(encoding='utf-8'))['results']
-    traces = {str(bs): (folder / f'bs{bs}-rdma25.last.trace.json').is_file() for bs in (128,256)}
+    traces = {str(bs): (folder / f'bs{bs}-rdma{selection}.last.trace.json').is_file() for bs in sizes}
     print(json.dumps(dict(ssh_exit=result.returncode,
                           remote=json.loads(result.stdout) if result.returncode == 0 else None,
                           local_rows=local_rows, local_traces=traces), separators=(',',':')))
