@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # Copyright (c) 2026 TileXR Project.
-"""构建单 WQE 探针，在 Pod 索引 4–7 之间选择两台主机验证 READ/single。"""
+"""复用 Pod 4、7 已部署的单 WQE 探针，确认两卡空闲后验证 READ/single。"""
 from concurrent.futures import ThreadPoolExecutor
 import json
 import logging
@@ -11,16 +11,14 @@ import sys
 import time
 
 from pod_common import connect, credentials
-from pod_deploy_build import REMOTE, REVISION, ROOT, main as build
+from pod_deploy_build import REMOTE, REVISION, ROOT
 from pod_hccl_qualify import ENV, mpi_run
 from pod_pair13 import measure_read, saved_output
-from pod_stage_read_runtime import main as deploy
 
 DEVICE_CANDIDATES = tuple(range(8))
 HOST_CANDIDATES = {
     4: DEVICE_CANDIDATES,
     7: (1, 0, 2, 3, 4, 5, 6, 7),
-    5: DEVICE_CANDIDATES,
 }
 PORT = 45948
 
@@ -83,25 +81,19 @@ def probe_host(index, client):
         return None
 
 
-def select_hosts(open_clients):
-    for index in HOST_CANDIDATES:
-        try:
-            open_clients[index] = connect(index)
-        except Exception as exc:
-            print(json.dumps({"host_index": index, "probe_error": type(exc).__name__}))
-    if len(open_clients) < 2:
-        raise RuntimeError("TWO_REACHABLE_POD_HOSTS_NOT_FOUND")
-
+def select_devices(indices, clients):
     deadline = time.monotonic() + 120
-    with ThreadPoolExecutor(max_workers=len(open_clients)) as pool:
+    with ThreadPoolExecutor(max_workers=2) as pool:
         while True:
-            tasks = [(index, pool.submit(probe_host, index, client))
-                     for index, client in open_clients.items()]
-            available = [(index, task.result()) for index, task in tasks]
-            pair = [(index, device) for index, device in available if device is not None][:2]
-            if len(pair) == 2:
-                indices, devices = zip(*pair)
-                return indices, devices, [open_clients[index] for index in indices]
+            tasks = [pool.submit(probe_host, index, client) for index, client in zip(indices, clients)]
+            devices = [task.result() for task in tasks]
+            if all(device is not None for device in devices):
+                checks = [pool.submit(occupancy, client, (device,))
+                          for client, device in zip(clients, devices)]
+                reports = [check.result()[0] for check in checks]
+                print(json.dumps({"occupancy_before_launch": reports}))
+                if all(report["state"] == "idle" for report in reports):
+                    return devices
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 break
@@ -119,33 +111,21 @@ def main():
     ROOT.mkdir(parents=True, exist_ok=True)
     old = Path.cwd().parent / "9892bfb4-9139-485f-b1c8-82657febd9e8"
     sys.path.insert(0, str(old / "urma-bench" / "ssh-deps"))
-    open_clients = {}
-    indices, devices = [], []
-    stage, label = "previous_run", ""
+    clients = []
+    indices = tuple(HOST_CANDIDATES)
+    stage, label = "reuse_verified_deploy", ""
     try:
-        previous = ROOT.parent.parent / "67cab53c20a7e7430ed7249f84b2b65f03b338c7" / "pod4-7"
-        failure = previous / "read-failure.json"
-        if failure.is_file():
-            record = json.loads(failure.read_text(encoding="utf-8"))
-            print(json.dumps({"previous_stage": record.get("stage"),
-                              "previous_status_codes": record.get("status_codes")}))
-        if (previous / "read-attempt.json").exists():
-            receipt = previous / "read-13-k4-single-summary.json"
-            if not receipt.is_file() or not json.loads(receipt.read_text(encoding="utf-8"))["terminated"]:
-                raise RuntimeError("PREVIOUS_MPI_TERMINATION_UNCONFIRMED")
-        stage = "select_hosts"
         assert not (ROOT / "read-attempt.json").exists()
-        indices, devices, clients = select_hosts(open_clients)
+        build = json.loads((ROOT / "host0-build.stdout.json").read_text(encoding="utf-8"))
+        verified = json.loads((ROOT / "runtime-verify.stdout.json").read_text(encoding="utf-8"))
+        assert all(record["revision"] == REVISION and record["status"] == "PASS"
+                   for record in (build, verified))
+        expected = next(row["artifact_sha256"] for row in build["builds"] if row["profile"] == "OFF")
         inventory = credentials()[0]
         hosts = [inventory[index] for index in indices]
-        print(json.dumps({"selected_host_indices": indices, "devices": devices}))
-        stage = "build"
-        if build(clients[0]):
-            raise RuntimeError("CANDIDATE_BUILD_FAILED")
-        stage = "deploy"
-        if deploy(clients):
-            raise RuntimeError("CANDIDATE_DEPLOY_FAILED")
-        stage = "artifact_identity"
+        for index in indices:
+            stage = f"host{index}_connect"
+            clients.append(connect(index))
         identities = []
         for index, client in zip(indices, clients):
             stage = f"host{index}_artifact_identity"
@@ -154,6 +134,7 @@ def main():
                 "s=json.loads((r/'build-summary.json').read_text()); "
                 "assert s['revision']==" + repr(REVISION) + "; "
                 "b=next(b for b in s['builds'] if b['profile']=='OFF'); "
+                "assert b['artifact_sha256']==" + repr(expected) + "; "
                 "assert all(hashlib.sha256((r/'install-off'/p).read_bytes()).hexdigest()==h for p,h in b['artifact_sha256'].items()); "
                 "print(json.dumps({'artifacts_match':True,'revision':s['revision']}))")
             row = remote_json(client, script)
@@ -170,10 +151,8 @@ def main():
         remote_json(clients[0], "import json,socket; s=socket.socket(); s.bind((" + repr(hosts[0]) +
                     f",{PORT})); s.close(); print(json.dumps({{'port_available':True}}))")
         stage = "device_occupancy"
-        checks = [occupancy(client, (device,))[0] for client, device in zip(clients, devices)]
-        print(json.dumps({"occupancy_before_launch": checks}))
-        if any(row["state"] != "idle" for row in checks):
-            raise RuntimeError("SELECTED_DEVICE_NO_LONGER_IDLE")
+        devices = select_devices(indices, clients)
+        print(json.dumps({"selected_host_indices": indices, "devices": devices}))
         claim("read-attempt.json", {"revision": REVISION, "hosts": indices, "devices": devices,
                                           "rows": 1, "k": 1, "submit": "single", "plan_sha256": first})
         stage, label = "read_execute", "read-1-k1-single"
@@ -202,7 +181,7 @@ def main():
         print(json.dumps(result))
         return 2
     finally:
-        for client in open_clients.values():
+        for client in clients:
             client.close()
 
 
