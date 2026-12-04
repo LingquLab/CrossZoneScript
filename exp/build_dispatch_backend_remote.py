@@ -19,6 +19,7 @@ PYTHON = '/home/anaconda3/envs/arc-vexa/bin/python'
 REVISION = 'f5ea3045ba7f5c181b10f804f1eabd572db7b431'
 JIT_REVISION = 'b1221a174422116944f8566287786b54e1ed32f6'
 RESUME_HOST_CHECK = globals().get('RESUME_HOST_CHECK', False)
+RESUME_DECLARATION = globals().get('RESUME_DECLARATION', False)
 
 
 def main():
@@ -26,7 +27,10 @@ def main():
     if receipt.exists() or BASE.exists():
         assert RESUME_HOST_CHECK and receipt.exists() and BASE.is_dir(), 'existing_backend_build_inspect_first'
         prior = json.loads(receipt.read_text())
-        assert prior['status'] == 'failed' and prior['failed_stage'] == 'apply_host_compatibility'
+        expected_stage = 'build_compatibility_wheel' if RESUME_DECLARATION else 'apply_host_compatibility'
+        assert prior['status'] == 'failed' and prior['failed_stage'] == expected_stage
+        if RESUME_DECLARATION:
+            assert any('HcommChannelGetRemoteMems' in line for line in prior['error_excerpt'])
         assert not list((BASE / 'wheels').glob('*.whl')), 'unexpected_wheel_requires_inspection'
     else:
         assert not RESUME_HOST_CHECK, 'expected_prior_build_missing'
@@ -114,6 +118,13 @@ def main():
                          'HcclRankGraphGetLayers', 'HcclRankGraphGetRanksByLayer', 'HcclRankGraphGetLinks',
                          'HcclChannelAcquire', 'HcclChannelGetRemoteMems'):
                 assert re.search(r'\b' + name + r'(?:@@?[^\s]+)?$', exports, re.M), 'missing_required_api_' + name
+            stage = 'verify_vendor_api_declaration'
+            assert hashlib.sha256((CANN / 'lib64/libhcomm.so').read_bytes()).hexdigest() == 'a84d76e3d408cfcdbff2662823cd3b049b7ea638eb8ed421f22f052efb46d6c8'
+            assert re.search(r'\bHcommChannelGetRemoteMems(?:@@?[^\s]+)?$', exports, re.M), 'vendor_api_not_exported'
+            declaration = BASE / 'hcomm_remote_mems_compat.hpp'
+            assert hashlib.sha256(HCOMM_REMOTE_DECLARATION.encode()).hexdigest() == '59dfc97686c0c50bfe0ffc08c6cc3b930fb99be378f5bfa4d50eca775796c6f9'
+            declaration.write_text(HCOMM_REMOTE_DECLARATION, encoding='utf-8')
+            report['vendor_declaration_sha256'] = hashlib.sha256(declaration.read_bytes()).hexdigest()
             libraries = [str(TOOL / 'lib'), '/home/anaconda3/envs/arc-vexa/lib', str(CANN / 'lib64'),
                          '/usr/lib64', '/usr/local/Ascend/driver/lib64/driver', '/usr/local/Ascend/driver/lib64/common']
             flags = ['--sysroot=/', '-B/usr/lib64/', '-L' + str(TOOL / 'lib'),
@@ -125,9 +136,10 @@ def main():
             env.pop('PYTHONHOME', None)
             env.pop('PYTHONPATH', None)
             for variable, executable in [('CXX', 'aarch64-conda-linux-gnu-c++'), ('CC', 'aarch64-conda-linux-gnu-cc')]:
-                wrapper = BASE / (variable.lower() + '.sh')
-                include = ['-I' + str(CANN / 'include'), '-include', str(CANN / 'include/hccl/hccl.h')] if variable == 'CXX' else []
-                wrapper.write_text('#!/bin/sh\nexec ' + shlex.join([str(TOOL / 'bin' / executable), *flags, *include]) + ' "$@"\n')
+                include = ['-I' + str(CANN / 'include'), '-include', str(CANN / 'include/hccl/hccl.h'), '-include', str(declaration)] if variable == 'CXX' else []
+                text = '#!/bin/sh\nexec ' + shlex.join([str(TOOL / 'bin' / executable), *flags, *include]) + ' "$@"\n'
+                wrapper = BASE / (variable.lower() + '-' + hashlib.sha256(text.encode()).hexdigest()[:12] + '.sh')
+                wrapper.write_text(text)
                 wrapper.chmod(0o755)
                 env[variable] = str(wrapper)
             stage = 'build_compatibility_wheel'

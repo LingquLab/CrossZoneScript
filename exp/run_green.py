@@ -19,6 +19,7 @@ ACTIONS = {'focused-build': ('focused_build_remote.py', 1100),
            'inspect-dispatch-prereqs': ('inspect_dispatch_prereqs_remote.py', 120),
            'build-dispatch-backend': ('build_dispatch_backend_remote.py', 1350),
            'resume-dispatch-backend': ('build_dispatch_backend_remote.py', 1350),
+           'resume-dispatch-backend-declaration': ('build_dispatch_backend_remote.py', 1350),
            'inspect-jit': ('inspect_jit_remote.py', 90),
            'probe-jit-toolchain': ('probe_jit_toolchain_remote.py', 510),
            'probe-jit-toolchain-env': ('probe_jit_toolchain_remote.py', 510),
@@ -61,11 +62,15 @@ def main():
     elif action == 'inspect-occupants':
         probe = Path(__file__).with_name('inspect_occupants_node.py').read_text(encoding='utf-8')
         source = ('OCCUPANT_SOURCE=' + repr(probe) + '\n').encode() + source
-    elif action in ('build-dispatch-backend', 'resume-dispatch-backend'):
+    elif action in ('build-dispatch-backend', 'resume-dispatch-backend', 'resume-dispatch-backend-declaration'):
         patch = Path(__file__).resolve().parent / 'vendor/hccl_ubmem_host.patch'
         source = ('HOST_PATCH_SOURCE=' + repr(patch.read_text(encoding='utf-8')) + '\n').encode() + source
-        if action == 'resume-dispatch-backend':
+        declaration = Path(__file__).resolve().parent / 'vendor/hcomm_remote_mems_compat.hpp'
+        source = ('HCOMM_REMOTE_DECLARATION=' + repr(declaration.read_text(encoding='utf-8')) + '\n').encode() + source
+        if action in ('resume-dispatch-backend', 'resume-dispatch-backend-declaration'):
             source = b'RESUME_HOST_CHECK=True\n' + source
+        if action == 'resume-dispatch-backend-declaration':
+            source = b'RESUME_DECLARATION=True\n' + source
     elif action in ('deploy-benchmark', 'deploy-benchmark-cxx17', 'resume-benchmark-cxx17'):
         scripts = Path(__file__).resolve().parent
         prefix = ''
