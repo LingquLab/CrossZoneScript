@@ -82,9 +82,9 @@ def transfer(st,pc,x):
  if op.startswith('LDP') and len(a)>1:put(a[1],None)
  return s
 
-def cfg_query(items,start,target,forbidden,mode=5):
+def cfg_query(items,start,target,forbidden,mode=5,liveins=None):
  by=dict(items);nxt={items[i][0]:items[i+1][0] for i in range(len(items)-1)};index={pc:i for i,(pc,x) in enumerate(items)}
- states={start:{'X5':mode}};todo=collections.deque([start]);unresolved=set();pred={};edges=set();iterations=0
+ states={start:{'X5':mode,**(liveins or {})}};todo=collections.deque([start]);unresolved=set();pred={};edges=set();iterations=0
  while todo:
   pc=todo.popleft();iterations+=1
   if iterations>100000:return {'status':'unresolved_budget','steps':iterations}
@@ -125,16 +125,30 @@ def main():
   smooth=next(c for c in calls if c['role']=='smooth');narrow=next(c for c in calls if c['role']=='narrow');gate=next(pc for pc,x in items if pc>smooth['pc'] and 'WAIT_FLAG.V.S' in x);load=max(pc for pc,x in items if pc<smooth['pc'] and 'MOV_OUT_TO_UB_ALIGN_V2.b32' in x)
   packs={c['pc'] for c in calls if c['role']=='pack' and c['target'] in fs and any('SMEM_BAR.VST_VLD' in x for _,x in fs[c['target']]['ins'])}
   idx={pc:i for i,(pc,x) in enumerate(items)}
-  coeff=cfg_query(items,items[idx[load]+1][0],load,{gate})
+  first_counter=next(pc for pc,x in items if 'SYS_CNT' in x)
+  compare=next((pc,x) for pc,x in items if first_counter<pc<smooth['pc'] and x.startswith('CMP.GT.u64'))
+  _,compare_args=args(compare[1]);lhs,limitreg=compare_args
+  zeropc,zero=next((pc,x) for pc,x in reversed(items[:idx[compare[0]]]) if x.startswith('ZEROEXT.u32 '+lhs+', '))
+  modereg=args(zero)[1][1]
+  mode_def=next((pc,x) for pc,x in items if pc<load and x=='SUBI '+modereg+', X5, #4')
+  limit_def=next((pc,x) for pc,x in reversed(items[:idx[load]]) if x.startswith('MOVI '+limitreg+', '))
+  assert limit_def[1]=='MOVI '+limitreg+', #1'
+  def writes(x,reg):
+   op,a=args(x)
+   return bool(a and (a[0]==reg or (op.startswith('LDP') and len(a)>1 and a[1]==reg)) and not op.startswith(('ST','CMP','JUMP','SET_FLAG','WAIT_FLAG','PUSH','VF','RLS')))
+  assert not any(writes(x,modereg) for pc,x in items if mode_def[0]<pc<load)
+  assert not any(writes(x,limitreg) for pc,x in items if limit_def[0]<pc<load)
+  liveins={modereg:1,limitreg:1}
+  coeff=cfg_query(items,items[idx[load]+1][0],load,{gate},liveins=liveins)
   # Additional evidence only: no automatic safety inference from this query.
   narrow_to_next=cfg_query(items,items[idx[narrow['pc']]+1][0],smooth['pc'],packs)
   contexts={}
   for label,c in [('smooth',smooth),('narrow',narrow)]:
    i=idx[c['pc']];contexts[label+'_call']=[hex(pc)+':'+x for pc,x in items[max(0,i-20):i+5]];contexts[label+'_VF']=[hex(pc)+':'+x for pc,x in fs[c['target']]['ins']]
-  detail={'input_buffers':n,'half_alias':'owned input tensor; source a96, no fp32 alias','Smooth_load_pc':hex(load),'Smooth_VF_call_pc':hex(smooth['pc']),'max_VS_wait_pc':hex(gate),'narrow_VF_call_pc':hex(narrow['pc']),'coeff_cycle_query':coeff,'narrow_to_next_query':narrow_to_next,'jump_register_interpretation':'inferred: PC + sign_extend48(register_words)*4; not claimed official A5 ISA contract','contexts':contexts,'queue_events':[{'pc':hex(pc),'instruction':x} for pc,x in items if 'GET_BUF' in x or 'RLS_BUF' in x]};details.append(detail)
-  brief.append({k:detail[k] for k in ['input_buffers','Smooth_load_pc','Smooth_VF_call_pc','max_VS_wait_pc','narrow_VF_call_pc']})
+  detail={'input_buffers':n,'half_alias':'owned input tensor; source a96, no fp32 alias','Smooth_load_pc':hex(load),'Smooth_VF_call_pc':hex(smooth['pc']),'max_VS_wait_pc':hex(gate),'narrow_VF_call_pc':hex(narrow['pc']),'dispatch_liveins':{'values':liveins,'mode_definition':hex(mode_def[0])+':'+mode_def[1],'limit_definition':hex(limit_def[0])+':'+limit_def[1],'window_mode':5,'logical_mode':1},'coeff_cycle_query':coeff,'narrow_to_next_query':narrow_to_next,'jump_register_interpretation':'inferred: PC + sign_extend48(register_words)*4; not claimed official A5 ISA contract','contexts':contexts,'queue_events':[{'pc':hex(pc),'instruction':x} for pc,x in items if 'GET_BUF' in x or 'RLS_BUF' in x]};details.append(detail)
+  brief.append({k:detail[k] for k in ['input_buffers','Smooth_load_pc','Smooth_VF_call_pc','max_VS_wait_pc','narrow_VF_call_pc','dispatch_liveins']})
   brief[-1].update(coeff_query={k:v for k,v in coeff.items() if k!='cfg_edges'},narrow_to_next_query={k:v for k,v in narrow_to_next.items() if k!='cfg_edges'})
- (R/'cfg-liveness-analysis.json').write_text(json.dumps(details,indent=2));result={'sha':s['sha'],'status':'READ_ONLY_ANALYSIS_NOT_NPU_RELEASE','variants':brief,'no_npu_launch':True,'jump_semantics':'inferred'};text=json.dumps(result,separators=(',',':'))
+ (R/'cfg-liveness-analysis-constrained.json').write_text(json.dumps(details,indent=2));result={'sha':s['sha'],'status':'READ_ONLY_ANALYSIS_NOT_NPU_RELEASE','variants':brief,'no_npu_launch':True,'jump_semantics':'inferred'};text=json.dumps(result,separators=(',',':'))
  if len(text.encode())>3500:
   for b in brief:
    for key in ['coeff_query','narrow_to_next_query']:
