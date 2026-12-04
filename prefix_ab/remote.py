@@ -44,7 +44,14 @@ def prepare(options):
         names = original.namelist()
         contents = {name: original.read(name) for name in names}
         infos = {name: original.getinfo(name) for name in names}
-    assert sha(contents[header_name]) == manifest['original_header_sha256']
+    original_header = contents[header_name]
+    assert sha(original_header.replace(b'\r\n', b'\n')) == manifest['original_header_sha256']
+    # Preserve the original wheel's line endings: extraction is the only source change.
+    if b'\r\n' in original_header:
+        assert original_header.count(b'\r\n') == original_header.count(b'\n')
+        header = header.replace(b'\n', b'\r\n')
+    manifest['header_raw_sha256'] = {'A': sha(original_header), 'B': sha(header)}
+    manifest['line_endings'] = 'CRLF' if b'\r\n' in original_header else 'LF'
     modified = dict(contents)
     modified[header_name] = header
     record = next(name for name in names if name.endswith('.dist-info/RECORD'))
