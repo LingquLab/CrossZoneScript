@@ -12,18 +12,23 @@ import time
 
 ROOT = Path('/home/c00996840/ai/exp')
 VALIDATION = ROOT / '.exp-validation'
+WEEKLY93_MODE = globals().get('WEEKLY93_MODE', False)
+BACKEND_NAME = 'dispatch-backend-weekly93' if WEEKLY93_MODE else 'dispatch-backend'
+CLOCK_NAME = 'clock-focused-weekly93-cxx17' if WEEKLY93_MODE else 'clock-focused-cxx17'
+CANN = '/home/c00996840/pkg/cann-9.3.0' if WEEKLY93_MODE else '/home/Ascend/cann-9.2.0'
 HOSTS = ['141.61.54.180', '141.61.54.176', '141.61.54.172', '141.61.54.168',
          '141.61.54.220', '141.61.54.216', '141.61.54.212', '141.61.54.208']
 
 
 def main():
-    run_id = 'dispatch-ab-ep64-' + datetime.datetime.now().strftime('%Y%m%d_%H%M%S')
+    run_id = ('dispatch-ab-ep64-weekly93-' if WEEKLY93_MODE else 'dispatch-ab-ep64-') + datetime.datetime.now().strftime('%Y%m%d_%H%M%S')
     base = VALIDATION / run_id
     folder = ROOT / 'run/scripts' / run_id
-    receipt = ROOT / 'run/scripts/dispatch-ab-ep64-result.json'
+    receipt = ROOT / ('run/scripts/dispatch-ab-ep64-weekly93-result.json' if WEEKLY93_MODE else 'run/scripts/dispatch-ab-ep64-result.json')
     folder.mkdir(exist_ok=False)
     report = dict(status='failed', phase='dispatch_combine_clock_ab_ep64', run_id=run_id,
-                  tests_started=False, npu_tests_run=False, log_dir=str(folder), arcvexa_tests_restarted=False)
+                  tests_started=False, npu_tests_run=False, log_dir=str(folder), arcvexa_tests_restarted=False,
+                  blue_hosts_used=False)
     stage = 'verify_smoke_and_builds'
 
     def checkpoint():
@@ -64,19 +69,30 @@ def main():
         assert not receipt.exists(), 'prior_ep64_attempt_requires_inspection'
         report['receipt_owned'] = True
         checkpoint()
-        smoke = json.loads((ROOT / 'run/scripts/dispatch-ab-smoke8-result.json').read_text())
+        smoke_name = 'dispatch-ab-smoke8-weekly93-result.json' if WEEKLY93_MODE else 'dispatch-ab-smoke8-result.json'
+        smoke = json.loads((ROOT / 'run/scripts' / smoke_name).read_text())
         assert smoke['status'] == 'passed' and smoke['ranks_passed'] == smoke['cleanup_completed'] == 8
         assert smoke['all_8_devices_idle_after'] and smoke['profiled_pair_samples'] == 32
-        backend = json.loads((VALIDATION / 'dispatch-backend/manifest.json').read_text())
-        clock = json.loads((VALIDATION / 'clock-focused-cxx17/manifest.json').read_text())
+        backend = json.loads((VALIDATION / BACKEND_NAME / 'manifest.json').read_text())
+        clock = json.loads((VALIDATION / CLOCK_NAME / 'manifest.json').read_text())
         assert backend['status'] == clock['status'] == 'passed'
-        assert backend['device_sources_unchanged'] and clock['single_device_jit_compile_load_passed']
-        assert backend['binary_sha256'] == smoke['backend_binary_sha256'] == 'e2302ed9a65b53f2b8008b29a180d5da73f52d0c6b28c215b66cf0e51baa0a30'
-        assert clock['binary_sha256'] == '1706e1fc7b68ec0ac33e969356145d89cf7dd67e163677ecd87d2609fed5719f'
+        assert backend['device_sources_unchanged']
+        if WEEKLY93_MODE:
+            checked = json.loads((ROOT / 'run/scripts/weekly93-debug-result.json').read_text())
+            assert checked['status'] == 'passed' and checked['collective_220']['status'] == 'passed'
+            assert smoke['single_device_jit_compile_load_passed']
+            assert clock['cann_root'] == backend['cann_root'] == smoke['runtime_cann_root'] == CANN
+            assert backend['binary_sha256'] == smoke['backend_binary_sha256'] == '7d06b6240eca432f52ac3a4a6c345e7ab762d4d7de7a36b0710b70f53097d748'
+            assert clock['binary_sha256'] == smoke['clock_binary_sha256'] == '3854f42483d1a05ba8f11af5378af52ed4863ca91a68593e13cc2a5197c17b25'
+            assert backend['patch_sha256'] == '0f9bbd8ddad2d808f6bca3f2590dc1e8a45a0e3a62844132cc93e8b284d33bda'
+        else:
+            assert clock['single_device_jit_compile_load_passed']
+            assert backend['binary_sha256'] == smoke['backend_binary_sha256'] == 'e2302ed9a65b53f2b8008b29a180d5da73f52d0c6b28c215b66cf0e51baa0a30'
+            assert clock['binary_sha256'] == '1706e1fc7b68ec0ac33e969356145d89cf7dd67e163677ecd87d2609fed5719f'
         assert clock['commit'] == '1f4270483ebff5553207bbd819223aee625cec85'
         report.update(commit=clock['commit'], backend_binary_sha256=backend['binary_sha256'],
                       clock_binary_sha256=clock['binary_sha256'], backend_patch_sha256=backend['patch_sha256'],
-                      backend_revision=backend['backend_revision'], cann_root='/home/Ascend/cann-9.2.0',
+                      backend_revision=backend['backend_revision'], cann_root=CANN,
                       full_package_built=False, host_compatibility_patch=True)
         stage = 'deployment_precheck'
         require(parallel('prepare', lambda i, h: dict(controller=i == 0, backend=backend, clock=clock)), 'deployment_precheck_failed')
@@ -84,9 +100,13 @@ def main():
         for name, source in [('dispatch_ab_bench.py', WORKER_SOURCE), ('dispatch_profile.py', PROFILE_SOURCE),
                              ('dispatch_node_runner.py', NODE_RUNNER_SOURCE), ('check_npu_status.py', STATUS_SOURCE)]:
             (base / name).write_text(source, encoding='utf-8')
-        files = [p for p in (VALIDATION / 'dispatch-backend/site').rglob('*')
+        files = [p for p in (VALIDATION / BACKEND_NAME / 'site').rglob('*')
                  if p.is_file() and '__pycache__' not in p.parts and p.suffix != '.pyc']
-        files += [VALIDATION / 'dispatch-backend/manifest.json'] + list(base.iterdir())
+        files += [VALIDATION / BACKEND_NAME / 'manifest.json'] + list(base.iterdir())
+        if WEEKLY93_MODE:
+            files += [p for p in (VALIDATION / CLOCK_NAME / 'site').rglob('*')
+                      if p.is_file() and '__pycache__' not in p.parts and p.suffix != '.pyc']
+            files += [VALIDATION / CLOCK_NAME / 'manifest.json']
         assert all(not p.is_symlink() and p.is_relative_to(VALIDATION) for p in files)
         digests = {p.relative_to(VALIDATION).as_posix(): hashlib.sha256(p.read_bytes()).hexdigest() for p in files}
         archive = VALIDATION / ('dispatch-ab-ep64-transfer-' + run_id + '.tar')
@@ -118,7 +138,7 @@ def main():
                 break
             assert time.monotonic() < deadline, 'devices_busy_or_unknown_no_test_started'
             time.sleep(5)
-        port = 29782
+        port = 29793 if WEEKLY93_MODE else 29782
         with socket.socket() as sock:
             sock.bind(('0.0.0.0', port))
         stage = 'run_dispatch_combine_ab'
@@ -162,6 +182,14 @@ def main():
         metrics_path.write_text(json.dumps(summary, indent=2))
         report.update({k: v for k, v in summary.items() if k != 'per_iteration'})
         report.update(status='passed', metrics_file=str(metrics_path))
+        report['performance_scope'] = dict(input_bytes_per_token=10240, input_bytes_per_rank=40960,
+            ranks=64, npu_ids_per_host=list(range(8)),
+            actual_aiv_per_rank='未采集；num_ai_cores 为后端理论核数',
+            ccu_payload_bytes='未采集', loop_ms_bank='未采集',
+            actual_peers_card_pairs_directions='未采集', concurrent_direction_mode='未采集',
+            per_peer_bandwidth='未采集；本轮只比较 kernel 和完整 API 耗时',
+            pair_aggregation='先同 rank 同轮 dispatch+combine，再求统计量',
+            api_timing_includes_alignment_lead=True)
     except Exception as exc:
         report.update(status='failed', failed_stage=stage, error_type=type(exc).__name__,
                       reason=str(exc)[:180] if isinstance(exc, AssertionError) else 'read_saved_ep64_controller_log')

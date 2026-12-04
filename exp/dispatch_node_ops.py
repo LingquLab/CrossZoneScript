@@ -8,7 +8,10 @@ import tarfile
 
 ROOT = Path('/home/c00996840/ai/exp')
 VALIDATION = ROOT / '.exp-validation'
-CANN = Path('/home/Ascend/cann-9.2.0')
+WEEKLY93_MODE = globals().get('WEEKLY93_MODE', False)
+BACKEND_NAME = 'dispatch-backend-weekly93' if WEEKLY93_MODE else 'dispatch-backend'
+CLOCK_NAME = 'clock-focused-weekly93-cxx17' if WEEKLY93_MODE else 'clock-focused-cxx17'
+CANN = Path('/home/c00996840/pkg/cann-9.3.0' if WEEKLY93_MODE else '/home/Ascend/cann-9.2.0')
 TOOL = Path('/home/c00996840/ai/ArcVexa/.arcvexa/toolchains/gcc13')
 PYTHON = '/home/anaconda3/envs/arc-vexa/bin/python'
 
@@ -27,16 +30,22 @@ def main():
             for relative, digest in clock['source_files_sha256'].items():
                 assert hashlib.sha256((ROOT / relative).read_bytes()).hexdigest() == digest, 'pr_source_hash_mismatch'
             clock_binary = Path(clock['binary'])
-            assert clock_binary.parent == VALIDATION / 'clock-focused-cxx17/site/exp_clock_pr1'
-            assert hashlib.sha256(clock_binary.read_bytes()).hexdigest() == clock['binary_sha256'], 'clock_binary_hash_mismatch'
-            for name in ('clock_align.py', 'timer.py'):
-                assert hashlib.sha256((clock_binary.parent / 'mega' / name).read_bytes()).hexdigest() == clock['source_files_sha256']['deep_gemm/mega/' + name]
-            assert hashlib.sha256((CANN / 'lib64/libhcomm.so').read_bytes()).hexdigest() == 'a84d76e3d408cfcdbff2662823cd3b049b7ea638eb8ed421f22f052efb46d6c8', 'hcomm_library_mismatch'
+            assert clock_binary.parent == VALIDATION / CLOCK_NAME / 'site/exp_clock_pr1'
+            def verify_clock():
+                assert hashlib.sha256(clock_binary.read_bytes()).hexdigest() == clock['binary_sha256'], 'clock_binary_hash_mismatch'
+                for name in ('clock_align.py', 'timer.py'):
+                    assert hashlib.sha256((clock_binary.parent / 'mega' / name).read_bytes()).hexdigest() == clock['source_files_sha256']['deep_gemm/mega/' + name]
+            if not WEEKLY93_MODE or PAYLOAD['controller']:
+                verify_clock()
+            hcomm_hash = '4d0e1ab682caf161d62d86ca59bcb59161c50397b21b29fe5868a841694bea50' if WEEKLY93_MODE else 'a84d76e3d408cfcdbff2662823cd3b049b7ea638eb8ed421f22f052efb46d6c8'
+            assert hashlib.sha256((CANN / 'lib64/libhcomm.so').read_bytes()).hexdigest() == hcomm_hash, 'hcomm_library_mismatch'
             if action == 'prepare':
                 assert not base.exists(), 'existing_run_deployment_inspect_first'
                 if not PAYLOAD['controller']:
-                    assert not (VALIDATION / 'dispatch-backend').exists(), 'existing_backend_inspect_first'
-                report.update(status='passed', pr_source_verified=True, clock_verified=True)
+                    assert not (VALIDATION / BACKEND_NAME).exists(), 'existing_backend_inspect_first'
+                    if WEEKLY93_MODE:
+                        assert not (VALIDATION / CLOCK_NAME).exists(), 'existing_weekly_clock_inspect_first'
+                report.update(status='passed', pr_source_verified=True, clock_verified=not WEEKLY93_MODE or PAYLOAD['controller'])
             else:
                 archive = Path(PAYLOAD['archive'])
                 assert archive.parent == VALIDATION and archive.name.startswith('dispatch-ab-ep64-transfer-')
@@ -60,19 +69,24 @@ def main():
                     file = VALIDATION / relative
                     assert not file.is_symlink() and file.is_file()
                     assert hashlib.sha256(file.read_bytes()).hexdigest() == digest, 'deployed_file_hash_mismatch'
-                native = list((VALIDATION / 'dispatch-backend/site/deep_ep').glob('_C.*.so'))
+                verify_clock()
+                native = list((VALIDATION / BACKEND_NAME / 'site/deep_ep').glob('_C.*.so'))
                 assert len(native) == 1 and hashlib.sha256(native[0].read_bytes()).hexdigest() == backend['binary_sha256']
                 libs = str(TOOL / 'lib') + ':/home/anaconda3/envs/arc-vexa/lib:' + str(CANN / 'lib64')
                 libs += ':/usr/lib64:/usr/local/Ascend/driver/lib64/driver:/usr/local/Ascend/driver/lib64/common'
-                site = str(VALIDATION / 'dispatch-backend/site') + ':' + str(VALIDATION / 'clock-focused-cxx17/site')
+                site = str(VALIDATION / BACKEND_NAME / 'site') + ':' + str(VALIDATION / CLOCK_NAME / 'site')
                 probe = ('import deep_ep; from exp_clock_pr1 import _C; '
                          'from exp_clock_pr1.mega.clock_align import ClockAlign; '
-                         'assert "/dispatch-backend/site/" in deep_ep.__file__; '
+                         'assert ' + repr('/' + BACKEND_NAME + '/site/') + ' in deep_ep.__file__; '
                          'assert callable(ClockAlign) and _C._clock_align_mailbox_bytes==128; print("imports_passed")')
+                if WEEKLY93_MODE:
+                    probe = ('import pathlib; from dispatch_ab_bench import loaded_runtime_libraries; '
+                             + probe.replace('print("imports_passed")', 'loaded_runtime_libraries(pathlib.Path(' + repr(str(CANN)) + ')); print("imports_passed")'))
                 p = subprocess.run(['bash', '-c', 'source "$1" >/dev/null || exit $?; shift; exec "$@"',
                     'dispatch-import', str(CANN / 'set_env.sh'), 'env', 'ASCEND_HOME_PATH=' + str(CANN),
+                    'ASCEND_OPP_PATH=' + str(CANN / 'opp'), 'ASCEND_AICPU_PATH=' + str(CANN),
                     'ASCEND_TOOLKIT_HOME=' + str(CANN), 'LD_LIBRARY_PATH=' + libs, 'PYTHONPATH=' + site,
-                    PYTHON, '-B', '-c', probe], stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=90)
+                    PYTHON, '-B', '-c', probe], stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=90, cwd=base)
                 (base / 'deployment-import.log').write_bytes(p.stdout + p.stderr)
                 assert p.returncode == 0, 'backend_or_clock_import_failed_read_node_log'
                 report.update(status='passed', import_passed=True, files_verified=len(PAYLOAD['digests']))
@@ -87,7 +101,8 @@ def main():
                           and {d['id'] for d in devices} == set(range(8)), devices=devices)
         elif action == 'collect':
             run_id, index = PAYLOAD['run_id'], PAYLOAD['node_rank']
-            assert re.fullmatch(r'dispatch-ab-ep64-[0-9_]+', run_id) and 0 <= index < 8
+            pattern = r'dispatch-ab-ep64-weekly93-[0-9_]+' if WEEKLY93_MODE else r'dispatch-ab-ep64-[0-9_]+'
+            assert re.fullmatch(pattern, run_id) and 0 <= index < 8
             output = ROOT / 'run' / run_id
             rows = [json.loads(p.read_text()) for p in output.glob('rank-*.json')]
             assert all(index * 8 <= row['rank'] < index * 8 + 8 and row['run_id'] == run_id for row in rows)
