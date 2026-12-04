@@ -49,7 +49,7 @@ bash -c "$5" probe "$job" fullmesh-smoke diagnostic 127.0.0.1 0 "$port" || statu
 python3 - <<'PY'
 from pathlib import Path
 import re
-pattern = re.compile(r"TRACE rank=[01] (?:staged_diff=-?\d+ staged_read=\d+ sq_diff=-?\d+ sq_read=\d+ cq_read=\d+ cq_owner=[01] cq_status=\d+ expected_owner=[01] submitted_head=\d+|read_payload=[01])")
+pattern = re.compile(r"TRACE rank=[01] (?:staged_diff=-?\d+ submitted_head=\d+|read_payload=[01])")
 case = Path("diagnostic-fullmesh-smoke/fullmesh-read-simt-sge1-sq0-wrap0")
 for p in sorted(case.glob("rank*.log")):
     for line in p.read_text(errors="replace").splitlines():
@@ -63,12 +63,12 @@ exit "$status"
 def get_source(branch, candidate, work):
     env = dict(os.environ, GIT_TERMINAL_PROMPT="0", GCM_INTERACTIVE="never")
     try:
-        subprocess.run(["git", "clone", "--depth", "2", "--branch", branch, TILEXR_URL, str(work)],
+        subprocess.run(["git", "clone", "--depth", "3", "--branch", branch, TILEXR_URL, str(work)],
                        env=env, capture_output=True, check=True, timeout=95)
         def git(*args):
             return subprocess.run(["git", "-C", str(work), *args], env=env, capture_output=True,
                                   check=True, timeout=12).stdout
-        if git("rev-parse", "HEAD", "HEAD^").decode().splitlines() != [candidate, REVISION]:
+        if git("rev-parse", "HEAD", "HEAD~2").decode().splitlines() != [candidate, REVISION]:
             raise SystemExit("stage=diagnostic_revision_mismatch")
         if git("diff", "--name-only", REVISION, candidate).decode().splitlines() != [SOURCE_FILE]:
             raise SystemExit("stage=diagnostic_diff_scope_mismatch")
