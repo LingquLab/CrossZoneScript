@@ -15,7 +15,7 @@ from hashlib import sha256
 
 
 RUN_SCRIPT = Path(__file__).with_name("run.sh").read_text(encoding="utf-8")
-LIMITS = {"fullmesh-smoke": 120, "fullmesh": 1550, "fullmesh-remaining": 1550, "fullmesh-wrap": 420, "clos": 1550}
+LIMITS = {"fullmesh-smoke": 120, "fullmesh": 1550, "fullmesh-remaining": 1550, "fullmesh-wrap": 420, "fullmesh-wrap-smoke": 120, "fullmesh-wrap-remaining": 330, "clos": 1550}
 
 
 def run(host, secret, mode, label, bootstrap, index, port, workspace=REMOTE):
