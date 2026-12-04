@@ -39,4 +39,4 @@ for f in [pathlib.Path('/usr/local/Ascend/cann-9.3.0/include/acl/acl_rt.h'),path
   for i,l in enumerate(lines):
    if 'CORE_NUM' in l or 'aclrtGetDeviceInfo' in l or 'aclrtDevAttr' in l:header.extend(lines[max(0,i-2):i+3])
 (R/'device-capability-header-evidence.txt').write_text('\n'.join(header))
-out={'status':'READ_ONLY_NOT_RELEASE','functions':funcs,'new_function_counts':{k:{'instructions':len(targets[int(k,16)]['ins']),'dma_sites':len(v['dma_contexts']),'VF_calls':v['VF_calls'][:8]} for k,v in focus.items()},'device_attr_header':header[:16],'no_npu_launch':True};t=json.dumps(out,separators=(',',':'));assert len(t.encode())<3900;print(t)
+out={'status':'READ_ONLY_NOT_RELEASE','function_count':len(funcs),'new_functions':[{'pc':hex(k),'name':v['name'][:96],'instructions':len(v['ins'])} for k,v in targets.items()],'new_function_counts':{k:{'instructions':len(targets[int(k,16)]['ins']),'dma_sites':len(v['dma_contexts']),'VF_calls':v['VF_calls'][:3]} for k,v in focus.items()},'device_attr_header':[x[:120] for x in header[:8]],'no_npu_launch':True};t=json.dumps(out,separators=(',',':'));assert len(t.encode())<3900;print(t)
