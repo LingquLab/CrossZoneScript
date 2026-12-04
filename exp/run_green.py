@@ -10,6 +10,7 @@ ACTIONS = {'focused-build': ('focused_build_remote.py', 1100),
            'focused-resume-env': ('focused_build_remote.py', 1100),
            'focused-resume-math': ('focused_build_remote.py', 1100),
            'deploy-benchmark': ('deploy_benchmark_remote.py', 1500),
+           'inspect-jit': ('inspect_jit_remote.py', 90),
            'inspect-focused': ('inspect_focused_remote.py', 90)}
 
 
