@@ -30,7 +30,7 @@ for pid in pids:
                 lines=f.read(512*1024).decode(errors='replace').splitlines()
             files.append(path.name)
             for line in lines:
-                if re.search(r'\[ERROR\]|HcclChannelAcquire.*fail|CheckChannel.*fail',line) and not re.search(r'password|secret|Authorization|PRIVATE KEY',line,re.I):
+                if re.search(r'\[ERROR\]|HcclChannelDestroy|HcclCommDestroy.*success|ChannelCommDestroy.*success|CheckChannel.*fail',line) and not re.search(r'password|secret|Authorization|PRIVATE KEY',line,re.I):
                     excerpts.append(line[:420])
     plog.append(dict(pid=pid,process_still_present=(Path('/proc')/str(pid)).exists(),files_scanned=files,errors=list(dict.fromkeys(excerpts))[:8]))
 current=None
