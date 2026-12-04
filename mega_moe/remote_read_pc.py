@@ -7,16 +7,17 @@ import re
 import shlex
 import shutil
 import subprocess
+import sys
 import tempfile
 
-ROOT = Path("/tmp/mega-moe-59264a68-0f6015e4")
+ROOT = Path(sys.argv[1]) if len(sys.argv) > 1 else Path("/tmp/mega-moe-59264a68-0f6015e4")
 BUILD = ROOT / "build-off"
 OBJDIR = BUILD / "tools/urma_coalesce_bench"
 INSTALLED = ROOT / "install-off/lib/tilexr/kernels/tilexr_urma_coalesce.o"
 LINKED = OBJDIR / "tilexr_urma_coalesce.o"
-DIGEST = "f58894af3389540fff1e834abd2e306ffeea32c9b4a74af790379907348c71b6"
+DIGEST = sys.argv[2] if len(sys.argv) > 2 else "f58894af3389540fff1e834abd2e306ffeea32c9b4a74af790379907348c71b6"
 SYMBOL = "tilexr_urma_coalesce"
-PC_OFFSET = 0x9000
+PC_OFFSET = int(sys.argv[3], 16) if len(sys.argv) > 3 else 0x9000
 CANN = Path("/usr/local/Ascend/cann-9.2.0")
 
 

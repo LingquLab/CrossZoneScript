@@ -3,16 +3,18 @@
 import json
 import logging
 from pathlib import Path
+import shlex
 from pod_common import connect
 from pod_deploy_build import REVISION
 from pod_read_fault_detail import main as read_fault_detail
 
 
-def map_pc(root):
+def map_pc(root, args=()):
     client = connect(0)
     try:
         source = Path(__file__).with_name("remote_read_pc.py").read_bytes()
-        stdin, out, err = client.exec_command("timeout -k 5 205 python3 -", timeout=225)
+        command = shlex.join(["timeout", "-k", "5", "205", "python3", "-", *args])
+        stdin, out, err = client.exec_command(command, timeout=225)
         stdin.write(source)
         stdin.flush()
         stdin.channel.shutdown_write()

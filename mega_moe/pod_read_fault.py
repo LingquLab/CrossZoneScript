@@ -16,7 +16,7 @@ def main():
     launcher = root / "read-13-k4-single-summary.json"
     summary = json.loads(launcher.read_text(encoding="utf-8"))
     assert "wait for all AIV queues status=507035" in summary["output"]
-    times = re.findall(r"\[(2026-12-04 18:53:[0-5]\d\.\d{3})\]", summary["output"])
+    times = re.findall(r"\[(2026-12-04 \d\d:\d\d:[0-5]\d\.\d{3})\]", summary["output"])
     assert times
     first, failure = [datetime.fromisoformat(x) for x in (min(times), max(times))]
     begin = max(first, failure - timedelta(seconds=75)) - timedelta(seconds=5)

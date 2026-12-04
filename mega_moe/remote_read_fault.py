@@ -101,7 +101,7 @@ def main():
         if rows:
             matches[path] = rows
         for stamp, raw in rows:
-            if KERNEL.lower() in raw.lower() and FAULT.search(raw) and not SECRET.search(raw):
+            if re.search(r"fault kernel_name\s*=\s*" + KERNEL + r"\b", raw, re.I) and not SECRET.search(raw):
                 pid = PID.search(raw) or re.search(r"plog[-_](\d+)\b", path.name)
                 anchors.append((stamp, path, pid.group(1) if pid else None))
 
@@ -131,7 +131,7 @@ def main():
                 if re.search(r"launch|507035|errorStr|exception|fault|fail|current[ _]*pc|start[ _]*pc|stream.?id|task.?id|_err", raw, re.I):
                     selected.append((stamp, str(path), raw.strip()))
     for stamp, path, raw in sorted(set(selected))[:24]:
-        report["records"].append({"time": stamp.isoformat(), "path": path, "fields": raw[:460]})
+        report["records"].append({"time": stamp.isoformat(), "path": path, "fields": raw[:1250]})
     print(json.dumps(report))
 
 
