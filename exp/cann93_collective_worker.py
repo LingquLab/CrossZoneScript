@@ -22,7 +22,7 @@ def main():
     world = int(os.environ['WORLD_SIZE'])
     assert not path.exists() and world == args.expected_world and 1 < world <= 255
     assert args.payload_bytes is None or args.payload_bytes > 0
-    result = dict(rank=rank, pid=os.getpid(), status='failed', stage='import', cleanup={}, samples=[],
+    result = dict(rank=rank, pid=os.getpid(), run_id=args.output.name, status='failed', stage='import', cleanup={}, samples=[],
                   world=world, collective_attempted=False, correctness_passed=False)
     torch = dist = reference = None
     selected = initialized = False

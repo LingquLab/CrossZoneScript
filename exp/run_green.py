@@ -50,6 +50,7 @@ ACTIONS = {'focused-build': ('focused_build_remote.py', 1100),
            'retry-ep64-weekly93': ('dispatch_ep64_remote.py', 2250),
            'probe-ep64-weekly93-collective': ('dispatch_ep64_remote.py', 1500),
            'probe-ep16-weekly93-collective': ('dispatch_ep64_remote.py', 1200),
+           'recover-ep16-weekly93-collective': ('recover_collective16_remote.py', 180),
            'status-ep64-weekly93': ('weekly93_ep64_status_remote.py', 90),
            'inspect-ep64-weekly93-failure': ('weekly93_failure_remote.py', 210),
            'inspect-weekly93-aicpu-provenance': ('weekly93_failure_remote.py', 210),
@@ -79,7 +80,13 @@ def main():
     env = dict(os.environ)
     env['PATH'] = str(Path(context['ssh']).parent) + os.pathsep + env.get('PATH', '')
     source = Path(__file__).with_name(filename).read_bytes()
-    if action in ('inspect-ep64-weekly93-failure', 'inspect-weekly93-aicpu-provenance', 'inspect-weekly93-aicpu-packages'):
+    if action == 'recover-ep16-weekly93-collective':
+        scripts = Path(__file__).resolve().parent
+        prefix = 'NODE_SOURCE=' + repr((scripts / 'recover_collective16_node.py').read_text(encoding='utf-8')) + '\n'
+        prefix += 'VALIDATOR_SOURCE=' + repr((scripts / 'collective_saved_validation.py').read_text(encoding='utf-8')) + '\n'
+        prefix += 'STATUS_SOURCE=' + repr((scripts.parent / 'arcvexa/diagnostics/check_npu_status.py').read_text(encoding='utf-8')) + '\n'
+        source = prefix.encode() + source
+    elif action in ('inspect-ep64-weekly93-failure', 'inspect-weekly93-aicpu-provenance', 'inspect-weekly93-aicpu-packages'):
         node = Path(__file__).with_name('weekly93_failure_node.py').read_text(encoding='utf-8')
         source = ('NODE_SOURCE=' + repr(node) + '\n').encode() + source
         if action in ('inspect-weekly93-aicpu-provenance', 'inspect-weekly93-aicpu-packages'):
