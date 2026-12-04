@@ -61,11 +61,12 @@ def clear_occupants(pids, follow_original_pids=False):
 
 root = Path(sys.argv[1])
 revision, batch, attempt = sys.argv[2:5]
-percent = sys.argv[5] if len(sys.argv) > 5 else '50'
+selection = sys.argv[5] if len(sys.argv) > 5 else '50'
+bound_peer = selection == 'bound-peer'
 settle_seconds = int(sys.argv[6]) if len(sys.argv) > 6 else 0
 wait_idle_seconds = int(sys.argv[7]) if len(sys.argv) > 7 else 0
 build = root / 'dispatch-build'
-case = root / f'bs{batch}-full-rdma{percent}-{attempt}'
+case = root / f'bs{batch}-full-rdma{selection}-{attempt}'
 assert (root / 'build-revision').read_text().strip() == revision
 assert not case.exists()
 release = root / 'source' / 'dispatch' / 'dispatch-release'
@@ -148,7 +149,8 @@ run_dispatch_ep16.calibrate_local = calibrate_then_check_devices
 sys.argv = [str(driver),
            '--build', str(build), '--case-dir', str(root/'fixtures/ep16'), '--output', str(case),
            '--port', str(port), '--bs', batch, '--profile-mode', 'full', '--warmup', '10',
-           '--measured', '50', '--rdma-two-hop-percent', percent, '--clock-install', clock_install,
+           '--measured', '50', '--clock-install', clock_install,
+           *(['--rdma-bound-peer'] if bound_peer else ['--rdma-two-hop-percent', selection]),
            '--nics', *(f'hrn5_{device // 2}' for device in range(16))]
 with (root / (case.name + '-controller.log')).open('w') as log, redirect_stdout(log), redirect_stderr(log):
     try:
@@ -162,8 +164,12 @@ with (root / (case.name + '-controller.log')).open('w') as log, redirect_stdout(
         raise SystemExit(1)
 summary = json.loads((case/'summary.json').read_text())
 assert (summary['passed'] and summary['clock_aligned'] and summary['round_end_barrier']
-        and summary['stage_details_enabled'] and summary['rdma_two_hop_percent']==int(percent)
+        and summary['stage_details_enabled']
         and summary['bs']==int(batch) and summary['warmup']==10 and summary['measured']==50)
+if bound_peer:
+    assert summary['rdma_mode'] == 'bound-peer'
+else:
+    assert summary['rdma_two_hop_percent'] == int(selection)
 trace = case / 'dispatch.last.trace.json'
 encoded = trace.read_bytes()
 events = json.loads(encoded)['traceEvents']
@@ -191,7 +197,7 @@ for event in events:
 assert set(mem_sends) == senders
 assert set(doorbells) == set(polls)
 assert len(doorbells) == len(spans['Doorbell to tail CQE'])
-if int(percent):
+if bound_peer or int(selection):
     assert all(spans.values())
 else:
     assert not any(spans.values()) and not doorbells
@@ -203,6 +209,10 @@ assert min(durations) >= 0
 mem_send_mean = round(sum(durations)/len(durations), 3)
 mem_send_max = round(max(durations), 3)
 rdma_aivs = len({queue[:2] for queue in doorbells})
+if bound_peer:
+    peer_offsets = (6, 7, 10, 11, 14, 15)
+    assert all(peer == (rank ^ peer_offsets[core % 6]) for rank, core, peer in doorbells)
+    assert len(doorbells) == rdma_aivs
 doorbells = list(doorbells.values())
 poll_us = [event['dur'] for event in events if event['name'] == 'cq_poll'
            and (event['pid'], event['tid']) in senders]
@@ -234,7 +244,7 @@ worker_logs = [(case / f'rank{rank}/worker.log').read_text(errors='replace') for
 sq_retries = [int(match.group(1)) for log in worker_logs
               if (match := re.search(r'retrying with ([0-9]+) Send WRs per SQ', log))]
 assert not sq_retries or len(sq_retries) == 16 and len(set(sq_retries)) == 1
-print(json.dumps(dict(revision=revision, bs=int(batch), percent=int(percent), cleanup=cleanup,
+print(json.dumps(dict(revision=revision, bs=int(batch), cleanup=cleanup,
                       rank_mean_us=round(summary['rank_mean_us'],3),
                       round_max_mean_us=round(summary['round_rank_max_mean_us'],3),
                       round_max_p95_us=round(summary['round_rank_max_p95_us'],3),
@@ -247,4 +257,5 @@ print(json.dumps(dict(revision=revision, bs=int(batch), percent=int(percent), cl
                       rdma_aivs=rdma_aivs, rdma_active_qps=len(doorbells),
                       sq_retry_max_wr=sq_retries[0] if sq_retries else None, cq_poll_mean_us=round(sum(poll_us)/len(poll_us),3) if poll_us else None,
                       timing_mean_max_us=timings, route_sha256=summary['route_sha256'],
-                      trace=str(trace), trace_sha=hashlib.sha256(encoded).hexdigest()), separators=(',',':')))
+                      trace=str(trace), trace_sha=hashlib.sha256(encoded).hexdigest(),
+                      **({'mode': selection} if bound_peer else {'percent': int(selection)})), separators=(',',':')))

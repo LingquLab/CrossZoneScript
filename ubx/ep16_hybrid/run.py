@@ -95,22 +95,23 @@ def main():
     parser.add_argument('--args-file', type=Path, required=True)
     args=json.loads(parser.parse_args().args_file.read_text(encoding='utf-8'))
     revision, batch, attempt = args['revision'], str(args['bs']), str(args['attempt'])
-    percent = str(args.get('percent', 50))
+    mode = args.get('mode')
+    selection = mode if mode is not None else str(args.get('percent', 50))
     settle_seconds = int(args.get('settle_seconds', 0))
     wait_idle_seconds = int(args.get('wait_idle_seconds', 0))
     assert re.fullmatch('[a-f0-9]{40}',revision)
     assert batch in ('32','64','128','256') and re.fullmatch('[0-9]{1,2}',attempt)
-    assert re.fullmatch('0|[1-9][0-9]?', percent) and int(percent) <= 50
+    assert selection == 'bound-peer' or re.fullmatch('0|[1-9][0-9]?', selection) and int(selection) <= 50
     assert 0 <= settle_seconds <= 15
     assert 0 <= wait_idle_seconds <= 300
     root='/root/ubx-ep16-hybrid-'+revision[:12]
-    case=f'bs{batch}-full-rdma{percent}-{attempt}'
+    case=f'bs{batch}-full-rdma{selection}-{attempt}'
     log=case+'-green.log'
     if not args.get('read_only') and prepare(root,revision,log):
         shell = ('set -e; source '+shlex.quote(TOOLKIT)+' >/dev/null; export LD_LIBRARY_PATH='
                  +shlex.quote(DEPS+'/runtime-install/lib:'+DEPS+'/runtime-install/lib64:'+root+'/dispatch-build')
                  +':"${LD_LIBRARY_PATH:-}"; exec '+shlex.join(
-                     ['python3','-',root,revision,batch,attempt,percent,str(settle_seconds),
+                     ['python3','-',root,revision,batch,attempt,selection,str(settle_seconds),
                       str(wait_idle_seconds)]))
         result=ssh(['bash','-lc',shell],log,timeout=490+2*wait_idle_seconds,
                    data=(HERE/'run_remote.py').read_bytes())
