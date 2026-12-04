@@ -20,5 +20,5 @@ for f in selected:
  if snippets:hits.append({'path':f,'hits':snippets})
 result={'cann_root':str(R),'compiler_version':(R/'compiler/version.info').read_text()[:750],'files':files[:65],'header_hits':hits,'read_only':True,'no_compile_or_device_launch':True}
 encoded=json.dumps(result,separators=(',',':'));pathlib.Path('/root/deepep-build-validation/ep16-datacopypad-target-header-inventory.json').write_text(json.dumps(result,indent=2))
-brief={'cann_root':str(R),'compiler_version':result['compiler_version'],'files':[x for x in files if '/dav_3510/' in x or '/basic_api/' in x and '/dav_' not in x][:28],'header_hits':hits[:5],'read_only':True,'no_compile_or_device_launch':True}
+brief={'cann_root':str(R),'compiler_version':result['compiler_version'][:240],'files':[str(pathlib.Path(x).relative_to(R)) for x in files if ('data_copy' in x.lower() or 'datacopy' in x.lower()) and ('/dav_3510/' in x or '/basic_api/' in x and '/dav_' not in x)][:12],'header_hits':[{'path':str(pathlib.Path(x['path']).relative_to(R)),'hits':[{'line':v['line'],'text':v['text'][:160]} for v in x['hits'][:2]]} for x in hits[:3]],'read_only':True,'no_compile_or_device_launch':True}
 t=json.dumps(brief,separators=(',',':'));assert len(t.encode())<3900;print(t)
