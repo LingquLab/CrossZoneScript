@@ -60,7 +60,7 @@ def checksum(path):
     return digest.hexdigest()
 
 
-def bundle(bootstrap):
+def bundle(bootstrap, validate=None):
     source = STAGE / "source"
     source.mkdir(exist_ok=True)
     if not (source / ".git").is_dir():
@@ -71,7 +71,7 @@ def bundle(bootstrap):
         (source / ".git" / "tilexr-pinned").write_text(PIN, encoding="ascii")
     if git(source, "rev-parse", "HEAD") != PIN:
         raise RuntimeError("source_revision")
-    check_matrix(source, bootstrap)
+    (validate or check_matrix)(source, bootstrap)
     archive = STAGE / "source.tar.gz"
     if archive.is_file():
         return archive, checksum(archive)
