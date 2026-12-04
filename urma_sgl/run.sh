@@ -8,19 +8,33 @@ bootstrap=$4
 index=$5
 port=$6
 mkdir "$output"
+devices=()
+for device in 0 1 2 3 4 5 6 7; do
+    if ! usage=$(LC_ALL=C timeout 6 npu-smi info -t proc-mem -i "$device" 2>"$output/npu-$device.stderr"); then
+        printf 'device=%s state=query_failed\n' "$device" >> "$output/npu-occupancy.log"
+    elif grep -Eq 'Process [Ii][Dd][[:space:]]*:' <<< "$usage"; then
+        printf 'device=%s state=busy\n' "$device" >> "$output/npu-occupancy.log"
+    elif grep -Eq "NPU ID[[:space:]]*:[[:space:]]*$device([[:space:]]|$)|No running processes found" <<< "$usage"; then
+        printf 'device=%s state=idle\n' "$device" >> "$output/npu-occupancy.log"
+        devices+=("$device")
+        if [[ ${#devices[@]} -eq 2 ]]; then break; fi
+    else
+        printf 'device=%s state=unrecognized\n' "$device" >> "$output/npu-occupancy.log"
+    fi
+done
+if [[ ${#devices[@]} -ne 2 ]]; then
+    printf '{"stage":"npu_occupancy","idle":%s,"busy":%s,"query_failed":%s,"unrecognized":%s}\n' \
+        "${#devices[@]}" \
+        "$(grep -c 'state=busy$' "$output/npu-occupancy.log" || true)" \
+        "$(grep -c 'state=query_failed$' "$output/npu-occupancy.log" || true)" \
+        "$(grep -c 'state=unrecognized$' "$output/npu-occupancy.log" || true)"
+    exit 2
+fi
 source "$(cat cann-path.txt)" > "$output/cann.log" 2>&1
 export LD_LIBRARY_PATH="$PWD/install/lib:$PWD/install/lib64:${LD_LIBRARY_PATH:-}"
 export ASCEND_PROCESS_LOG_PATH="$PWD/$output"
-for device in 0 1; do
-    if ! usage=$(LC_ALL=C timeout 6 npu-smi info -t proc-mem -i "$device" 2>/dev/null) ||
-        grep -Eq 'Process [Ii][Dd][[:space:]]*:' <<< "$usage" ||
-        ! grep -Eq "NPU ID[[:space:]]*:[[:space:]]*$device([[:space:]]|$)|No running processes found" <<< "$usage"; then
-        printf '{"stage":"npu_occupancy","device":%s}\n' "$device"
-        exit 2
-    fi
-done
-
-options=(--devices 0 1 --port "$port" --timeout 90)
+printf '%s\n' "${devices[@]}" > "$output/devices.txt"
+options=(--devices "${devices[@]}" --port "$port" --timeout 90)
 if [[ "$mode" = clos ]]; then
     options+=(--plane clos --nodes 2 --node-index "$index" --comm-ip "$bootstrap")
 fi
@@ -77,6 +91,7 @@ for row in rows:
         failures.append({"case": row["case"], "exit": row["exit"], "signals": sorted(events)})
 expected = {"fullmesh-smoke": 1, "fullmesh": 16, "fullmesh-wrap": 4, "clos": 16}[mode]
 report = {"stage": mode, "cases": len(rows), "passed": pass_count, "expected": expected,
+          "devices": list(map(int, (output / "devices.txt").read_text().split())),
           "exit": int(status), "queue_depths": sorted(depths), "wqe_splits": sorted(wrap_splits),
           "failed_cases": failures[:4]}
 print(json.dumps(report, separators=(",", ":")))
