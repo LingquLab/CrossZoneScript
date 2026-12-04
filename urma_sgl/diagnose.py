@@ -15,6 +15,27 @@ import paramiko
 
 from deploy import LOCAL, REMOTE, REVISION, connect, password, remote_run
 
+READ_SAVED = r"""
+import json
+from pathlib import Path
+import re
+import sys
+
+case = Path(sys.argv[1]) / "diagnostic-fullmesh-smoke/fullmesh-read-simt-sge1-sq0-wrap0"
+rows = {}
+for log in sorted(case.glob("rank*.log")):
+    text = log.read_text(errors="replace")
+    fields = {}
+    for key in ("staged_diff", "submitted_head", "read_payload", "status_substatus"):
+        values = re.findall(re.escape(key) + r"=(-?\d+)", text)
+        if values:
+            fields[key] = [int(value) for value in values[:4]]
+    rows[log.stem] = fields
+print(json.dumps({"stage": "saved_trace", "ranks": rows}))
+sys.exit(0 if len(rows) == 2 and all("staged_diff" in fields and "read_payload" in fields
+                                     for fields in rows.values()) else 1)
+"""
+
 SOURCE_FILE = "tools/urma_coalesce_bench/probe/main.cpp"
 TILEXR_URL = "https://github.com/LingquLab/TileXR.git"
 RUN = Path(__file__).with_name("run.sh").read_text(encoding="utf-8")
@@ -91,12 +112,17 @@ def main():
         parser.error("invalid port")
     for name in ("paramiko", "paramiko.transport"):
         logging.getLogger(name).disabled = True
-    source = get_source(branch, candidate, LOCAL / f"tilexr-{candidate[:8]}")
     job = REMOTE + "-diag-" + candidate[:8]
     secret = password()
     try:
         with paramiko.SSHClient() as client:
             connect(client, host, secret)
+            if args.get("read_saved"):
+                rc, stdout, _ = remote_run(client, ["timeout", "30", "python3", "-c", READ_SAVED, job], 38)
+                if stdout:
+                    print(stdout.decode().strip(), file=sys.stdout if rc == 0 else sys.stderr)
+                return int(rc != 0)
+            source = get_source(branch, candidate, LOCAL / f"tilexr-{candidate[:8]}")
             rc, _, _ = remote_run(client, ["mkdir", "-m", "700", "--", job], 12)
             if rc:
                 raise SystemExit("stage=diagnostic_workspace_creation_failed")
