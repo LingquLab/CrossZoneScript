@@ -27,9 +27,9 @@ def calls(fs,entry=0):
  return out
 
 R=pathlib.Path('/root/tilexr-build-validation/mxfp8-bidir-5401975a34ed-v1');fs=parse(R/'n2/kernel.disassembly.txt');addr=next(k for k,v in fs.items() if v['name']=='tilexr_ep_quant_mte_bidirectional$local');a=fs[addr]['ins'];vi=calls(fs,addr)
-d=json.loads((R/'bidir-static-inventory.json').read_text())['focus'][hex(addr)];dm=[hex(pc)+':'+x for pc,x in a if 'MOV_OUT_TO_UB' in x or 'MOV_UB_TO_OUT' in x]
+d=json.loads((R/'bidir-static-inventory.json').read_text())['focus'][hex(addr)];dm=[hex(pc)+':'+x.split()[0] for pc,x in a if 'MOV_OUT_TO_UB' in x or 'MOV_UB_TO_OUT' in x]
 contexts={}
-for pc in ['0x2a04','0x2ac0','0x2b7c','0x32b0','0x3608','0x4340']:
+for pc in ['0x2a04','0x2ac0','0x32b0','0x3608','0x4340']:
  ctx=d['dma_contexts'][pc];contexts[pc]=ctx[2:9]
 extra=[hex(pc)+':'+x for pc,x in a if 'BLOCK' in x or 0x234c<=pc<=0x238c]
 obj={'dma':dm,'contexts':contexts,'core_and_dispatch':extra,'no_npu_launch':True};(R/'bidir-gate-dma-focus.json').write_text(json.dumps(obj,indent=2));t=json.dumps(obj,separators=(',',':'));assert len(t.encode())<3950;print(t)
