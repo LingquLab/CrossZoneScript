@@ -20,7 +20,7 @@ if __name__ == '__main__':
     state = Path('evidence/internal-allgather')/manifest['candidate_commit']
     state.mkdir(parents=True, exist_ok=True)
     action = options['action']
-    if action == 'access_probe':
+    if action in ('access_probe', 'environment'):
         probe = """import concurrent.futures,json,re,subprocess
 from pathlib import Path
 
@@ -47,10 +47,13 @@ print(json.dumps({'ok':True,'authenticated':True,'devices':devices,'shared_artif
                     client.close()
             except Exception as error:
                 return dict(host=host,authenticated=False,error=type(error).__name__)
-        with concurrent.futures.ThreadPoolExecutor(max_workers=7) as pool:
-            rows=list(pool.map(inspect,HOSTS[1:]))
-        result=dict(results=rows, skipped_host=HOSTS[0], skipped_reason='Prior SSH authentication failed before remote command launch', npu_work_started=False)
-        (state/'access-probe.json').write_text(json.dumps(result,indent=2))
+        with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+            rows=list(pool.map(inspect,HOSTS[1:] if action == 'access_probe' else HOSTS))
+        result=dict(results=rows, all_authenticated=all(r.get('authenticated') for r in rows),
+                    all_devices_idle=all(len(r.get('devices', [])) == 8 and all(d['occupancy']=='idle' for d in r['devices']) for r in rows),
+                    all_devices_healthy=all(len(r.get('devices', [])) == 8 and all(d['health']=='OK' for d in r['devices']) for r in rows),
+                    npu_work_started=False)
+        (state/(action+'.json')).write_text(json.dumps(result,indent=2))
         print(json.dumps(result))
         sys.exit(0)
     assert action in ('build', 'diagnose', 'compile_only', 'compile_headers', 'compile_peer', 'diagnose_peer', 'compile_prepared_peer', 'repackage')
