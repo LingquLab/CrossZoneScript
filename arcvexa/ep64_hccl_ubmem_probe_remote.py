@@ -27,8 +27,16 @@ def occupancy():
 
 def main():
     receipt = ROOT / 'run/scripts/ep64-hccl-ubmem-probe-result.json'
-    assert not receipt.exists(), 'prior_probe_requires_read_only_inspection'
     stamp = datetime.datetime.now().strftime('%Y%m%d_%H%M%S')
+    if receipt.exists():
+        assert globals().get('RESUME_SECUREC_LINK', False), 'prior_probe_requires_read_only_inspection'
+        prior = json.loads(receipt.read_text())
+        assert prior['failed_stage'] == 'compile' and prior['device_probe_started'] is False and prior['ranks'] == []
+        old_folder = Path(prior['folder'])
+        assert old_folder.parent == ROOT / '.arcvexa/probes' and old_folder.name.startswith('hccl-ubmem-')
+        old_log = (old_folder / 'compile.log').read_text(errors='replace')
+        assert 'undefined reference to `memset_s' in old_log
+        receipt.rename(receipt.with_name('ep64-hccl-ubmem-probe-previous-' + stamp + '.json'))
     folder = ROOT / '.arcvexa/probes' / ('hccl-ubmem-' + stamp)
     folder.mkdir(mode=0o700, parents=True, exist_ok=False)
     source = folder / 'probe.cpp'
@@ -42,9 +50,17 @@ def main():
     try:
         env = dict(os.environ)
         env['LD_LIBRARY_PATH'] = str(TOOL / 'lib') + ':' + str(CANN / 'lib64') + ':' + env.get('LD_LIBRARY_PATH', '')
+        securec = next((p for p in (CANN / 'lib64/libc_sec.so',
+                                   Path('/usr/local/Ascend/driver/lib64/common/libc_sec.so')) if p.is_file()), None)
+        assert securec is not None, 'securec_library_not_found'
+        exported = subprocess.run(['nm', '-D', '--defined-only', str(securec)],
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=20)
+        assert exported.returncode == 0 and any(line.rsplit(None, 1)[-1].split('@')[0] == 'memset_s'
+            for line in exported.stdout.decode().splitlines() if line.strip()), 'securec_memset_symbol_missing'
+        report['securec_library'] = str(securec.resolve())
         command = [str(TOOL / 'bin/aarch64-conda-linux-gnu-c++'), '--sysroot=/', '-B/usr/lib64/', '-std=c++17',
                    '-I' + str(CANN / 'include'), '-I' + str(CANN / 'include/hcomm'), str(source), '-o', str(binary),
-                   '-L' + str(TOOL / 'lib'), '-L' + str(CANN / 'lib64'), '-lhcomm', '-lascendcl',
+                   '-L' + str(TOOL / 'lib'), '-L' + str(CANN / 'lib64'), '-lhcomm', '-lascendcl', str(securec),
                    '-Wl,--allow-shlib-undefined', '-Wl,-rpath,' + str(CANN / 'lib64')]
         with (folder / 'compile.log').open('xb') as log:
             compiled = subprocess.run(command, env=env, stdout=log, stderr=log, timeout=90)
