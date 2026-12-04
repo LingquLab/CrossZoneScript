@@ -128,7 +128,10 @@ def main():
             build.mkdir(parents=True,exist_ok=True)
             extra_flags=['--sysroot=/'] if HOST_SYSROOT else []
             if HOST_SYSROOT:
-                assert Path('/usr/include/stdlib.h').is_file() and Path('/usr/lib64/libc.so').is_file()
+                assert all(Path(p).is_file() for p in ('/usr/include/stdlib.h','/usr/lib64/libc.so','/usr/lib64/crti.o','/usr/lib64/crtn.o'))
+                # This conda target does not discover openEuler's lib64 startup objects with --sysroot=/ alone.
+                # Keep GCC 13's libstdc++ ahead of the host libraries added by -B.
+                extra_flags+=['-B/usr/lib64/','-L'+str(TOOL/'lib')]
                 paths=[str(CANN_ROOT/'lib64'),'/usr/lib64','/usr/local/Ascend/driver/lib64/driver',
                        '/usr/local/Ascend/driver/lib64/common',str(TOOL/'lib')]
                 extra_flags.append('-Wl,-rpath-link,'+':'.join(paths))
@@ -238,9 +241,9 @@ def main():
         except Exception as error:
             result.update(status='failed',failed_stage=stage,error_type=type(error).__name__,reason=str(error) if isinstance(error,AssertionError) else 'see_saved_log')
     text=log_path.read_text(errors='replace')
-    diagnostics=[line[:240] for line in text.splitlines() if re.search(r'error:|fatal error|ImportError|ModuleNotFoundError|RuntimeError|GLIBCXX|CondaError',line)
+    diagnostics=[line[:320] for line in text.splitlines() if re.search(r'error:|fatal error|cannot find|undefined reference|not found|ImportError|ModuleNotFoundError|RuntimeError|GLIBCXX|CondaError',line)
                  and not re.search(r'password|secret|Authorization|PRIVATE KEY',line,re.I)]
-    if result['status']!='passed': result['error_excerpt']=diagnostics[-5:]
+    if result['status']!='passed': result['error_excerpt']=list(dict.fromkeys(diagnostics[:3]+diagnostics[-2:]))
     shutil.copyfile(log_path,ROOT/'run/scripts/ep64-deepep-build_final.log')
     result['log']=str(log_path)
     receipt.write_text(json.dumps(result,indent=2))
