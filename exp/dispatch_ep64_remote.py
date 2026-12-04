@@ -23,11 +23,14 @@ HOSTS = ['141.61.54.180', '141.61.54.176', '141.61.54.172', '141.61.54.168',
 CONTROLLER_HOST = '141.61.54.180'
 BUSINESS_TWO_HOSTS = globals().get('BUSINESS_TWO_HOSTS', False)
 assert not BUSINESS_TWO_HOSTS or (WEEKLY93_MODE and not COLLECTIVE_ONLY)
+BUSINESS_PAIR = globals().get('BUSINESS_PAIR')
+BUSINESS_PAIR_HOSTS = {'12': HOSTS[0:2], '34': HOSTS[2:4], '56': HOSTS[4:6], '78': HOSTS[6:8]}
+assert BUSINESS_PAIR is None or (BUSINESS_TWO_HOSTS and BUSINESS_PAIR in BUSINESS_PAIR_HOSTS)
 if globals().get('COLLECTIVE_TWO_HOSTS', False):
     assert COLLECTIVE_ONLY and WEEKLY93_MODE
     HOSTS = ['141.61.54.220', '141.61.54.216']
 if BUSINESS_TWO_HOSTS:
-    HOSTS = ['141.61.54.220', '141.61.54.216']
+    HOSTS = BUSINESS_PAIR_HOSTS[BUSINESS_PAIR] if BUSINESS_PAIR is not None else ['141.61.54.220', '141.61.54.216']
 WORLD = len(HOSTS) * 8
 
 
@@ -39,6 +42,8 @@ def main():
             run_id = run_id.replace('collective-', 'collective16-')
     if BUSINESS_TWO_HOSTS:
         run_id = run_id.replace('weekly93-', 'weekly93-business16-')
+        if BUSINESS_PAIR is not None:
+            run_id = run_id.replace('business16-', 'business16-pair' + BUSINESS_PAIR + '-')
     base = VALIDATION / run_id
     folder = ROOT / 'run/scripts' / run_id
     receipt = ROOT / ('run/scripts/dispatch-ab-ep64-weekly93-result.json' if WEEKLY93_MODE else 'run/scripts/dispatch-ab-ep64-result.json')
@@ -46,6 +51,8 @@ def main():
         receipt = ROOT / ('run/scripts/weekly93-ep' + str(WORLD) + '-collective-result.json')
     if BUSINESS_TWO_HOSTS:
         receipt = ROOT / 'run/scripts/weekly93-ep16-business-result.json'
+        if BUSINESS_PAIR is not None:
+            receipt = ROOT / ('run/scripts/weekly93-ep16-business-pair' + BUSINESS_PAIR + '-result.json')
     folder.mkdir(exist_ok=False)
     report = dict(status='failed', phase='dispatch_combine_clock_ab_ep64', run_id=run_id,
                   tests_started=False, npu_tests_run=False, log_dir=str(folder), arcvexa_tests_restarted=False,
@@ -137,9 +144,10 @@ def main():
                       backend_revision=backend['backend_revision'], cann_root=CANN,
                       full_package_built=False, host_compatibility_patch=True)
         if BUSINESS_TWO_HOSTS:
-            recovered = json.loads((ROOT / 'run/scripts/dispatch-ab-ep64-weekly93-collective16-20261205_024735/recovered-collective-validation.json').read_text())
-            assert recovered['recovered_collective_passed'] and recovered['ranks_passed'] == recovered['cleanup_completed'] == 16
-            assert [r['host'] for r in recovered['hosts']] == HOSTS
+            if BUSINESS_PAIR is None:
+                recovered = json.loads((ROOT / 'run/scripts/dispatch-ab-ep64-weekly93-collective16-20261205_024735/recovered-collective-validation.json').read_text())
+                assert recovered['recovered_collective_passed'] and recovered['ranks_passed'] == recovered['cleanup_completed'] == 16
+                assert [r['host'] for r in recovered['hosts']] == HOSTS
             stage = 'verify_failed_ep64_owned_exit'
             report['previous_exit_checks'] = parallel('verify_failed_ep64_exit', lambda i, h: {})
             require(report['previous_exit_checks'], 'previous_owned_processes_unconfirmed')

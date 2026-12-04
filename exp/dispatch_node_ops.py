@@ -180,7 +180,7 @@ def main():
                           and {d['id'] for d in devices} == set(range(8)), devices=devices)
         elif action == 'collect':
             run_id, index = PAYLOAD['run_id'], PAYLOAD['node_rank']
-            pattern = r'dispatch-ab-ep64-weekly93-(?:(?:collective(?:16)?|business16)-)?[0-9_]+' if WEEKLY93_MODE else r'dispatch-ab-ep64-[0-9_]+'
+            pattern = r'dispatch-ab-ep64-weekly93-(?:(?:collective(?:16)?|business16(?:-pair(?:12|34|56|78))?)-)?[0-9_]+' if WEEKLY93_MODE else r'dispatch-ab-ep64-[0-9_]+'
             assert re.fullmatch(pattern, run_id) and 0 <= index < 8
             output = ROOT / 'run' / run_id
             rows = [json.loads(p.read_text()) for p in output.glob('rank-*.json')]
