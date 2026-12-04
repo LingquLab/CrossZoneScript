@@ -6,7 +6,8 @@ from pathlib import Path
 import subprocess
 import sys
 
-ACTIONS = {'focused-build': ('focused_build_remote.py', 1100)}
+ACTIONS = {'focused-build': ('focused_build_remote.py', 1100),
+           'inspect-focused': ('inspect_focused_remote.py', 90)}
 
 
 def main():
