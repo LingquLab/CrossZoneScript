@@ -38,8 +38,10 @@ def main():
     prior = None
     if RESUME_PRELOAD:
         prior = json.loads(receipt.read_text())
-        assert prior['status'] == 'failed' and prior['failed_stage'] == 'single_device_jit_compile_load'
-        assert prior['reason'] == 'devices_not_idle_after_jit'
+        assert prior['status'] == 'failed'
+        assert (prior['failed_stage'], prior['reason']) in (
+            ('single_device_jit_compile_load', 'devices_not_idle_after_jit'),
+            ('final_launch_occupancy', 'devices_not_idle_at_smoke_launch'))
         assert prior['tests_started'] is False and prior['npu_tests_run'] is False and 'torchrun_pid' not in prior
         assert prior['single_device_jit_compile_load_passed'] is True and prior['preload_opapi'] is True
         assert prior['runtime_cann_root'] == RUNTIME and prior['cann_root'] == CANN
@@ -94,8 +96,13 @@ def main():
         assert prior['backend_binary_sha256'] == report['backend_binary_sha256']
         assert prior['clock_binary_sha256'] == report['clock_binary_sha256']
         (output / 'previous-attempt.json').write_bytes(receipt.read_bytes())
+        jit_log = Path(prior.get('jit_reused_from', str(Path(prior['output']) / 'single-device-jit.log')))
+        assert jit_log.is_file() and jit_log.is_relative_to(ROOT / 'run'), 'prior_jit_log_missing'
+        with jit_log.open('rb') as stream:
+            stream.seek(max(0, jit_log.stat().st_size - 4096))
+            assert b'jit_load_passed' in stream.read(), 'prior_jit_pass_marker_missing'
         report.update(resumed_from=prior['run_id'], single_device_jit_compile_load_passed=True,
-                      jit_reused_from=str(Path(prior['output']) / 'single-device-jit.log'))
+                      jit_reused_from=str(jit_log))
     stage = 'preflight_occupancy'
     def checkpoint():
         receipt.write_text(json.dumps(report, indent=2), encoding='utf-8')
@@ -131,9 +138,10 @@ def main():
             checkpoint()
             assert not any(p.get('belongs_to_this_test') is True for d in report['occupants_before_wait'] for p in d['processes']), 'unexpected_prior_owned_process_requires_inspection'
         stage = 'preflight_occupancy'
-        report['preflight'] = occupancy(120)
+        report['preflight'] = occupancy(0 if RESUME_PRELOAD else 120)
         checkpoint()
-        assert report['preflight']['safe_to_use'], 'devices_busy_or_unknown_no_test_started'
+        if not RESUME_PRELOAD:
+            assert report['preflight']['safe_to_use'], 'devices_busy_or_unknown_no_test_started'
         port = 29788 if PRELOAD_OPAPI else (29787 if MIXED_RUNTIME else (29783 if CANN93_MODE else 29781))
         with socket.socket() as sock:
             sock.bind(('127.0.0.1', port))
@@ -199,7 +207,7 @@ def main():
             report['after_jit_occupancy'] = occupancy(0)
             assert report['after_jit_occupancy']['safe_to_use'], 'devices_not_idle_after_jit'
         stage = 'final_launch_occupancy'
-        report['launch_occupancy'] = occupancy(0)
+        report['launch_occupancy'] = occupancy(120 if RESUME_PRELOAD else 0)
         assert report['launch_occupancy']['safe_to_use'], 'devices_not_idle_at_smoke_launch'
         stage = 'run_smoke'
         with (output / 'torchrun.log').open('xb') as log:
@@ -256,7 +264,24 @@ def main():
             except Exception as exc:
                 report.update(status='failed', postflight_error=type(exc).__name__)
         checkpoint()
-    print(json.dumps(report))
+    if report['status'] == 'passed':
+        exported = report
+    else:
+        exported = {key: report[key] for key in ('status', 'phase', 'run_id', 'output', 'failed_stage',
+            'reason', 'error_type', 'tests_started', 'npu_tests_run', 'ranks_reported', 'ranks_passed',
+            'correctness_passed', 'cleanup_completed', 'rank_stages', 'all_8_devices_idle_after',
+            'single_device_jit_compile_load_passed', 'resumed_from') if key in report}
+        exported['error_excerpt'] = [line[:250] for line in report.get('error_excerpt', [])[:2]]
+        for key in ('preflight', 'launch_occupancy', 'postflight'):
+            if key in report:
+                exported[key] = dict(safe_to_use=report[key]['safe_to_use'],
+                    nonidle_devices=[d['id'] for d in report[key]['devices'] if d['state'] != 'idle'])
+        owners = report.get('occupants_before_wait', [])
+        exported['occupants_before_wait'] = dict(
+            process_count=len({p['pid'] for d in owners for p in d['processes']}),
+            process_names=sorted({p.get('process_name', 'unavailable') for d in owners for p in d['processes']}),
+            owned_pids=sorted({p['pid'] for d in owners for p in d['processes'] if p.get('belongs_to_this_test') is True}))
+    print(json.dumps(exported))
     return 0 if report['status'] == 'passed' else 1
 
 
