@@ -228,6 +228,8 @@ def one_test(args):
     record = {'status': 'RUNNING', 'run_id': args.run_id, 'command': command,
               'native_command': native_command(args.iterations, args.warmup),
               'iterations': args.iterations, 'warmup': args.warmup,
+              'timing_mode': 'native HCCL -t 0; host submission gaps may be included',
+              'host_submission_excluded': False,
               'timeout_seconds': args.timeout, 'kernel_launch_requested': False}
     process = None;start_ticks = None;started = time.monotonic();busy = False
     def interrupted(signum, frame):
@@ -300,8 +302,8 @@ def one_test(args):
 
 def main():
     parser = argparse.ArgumentParser(description='16-rank HCCL AICPU AllToAll; statistics are copied from HCCL stdout.', formatter_class=argparse.ArgumentDefaultsHelpFormatter)
-    parser.add_argument('--iterations', type=int, default=20)
-    parser.add_argument('--warmup', type=int, default=0)
+    parser.add_argument('--iterations', type=int, default=50)
+    parser.add_argument('--warmup', type=int, default=20)
     parser.add_argument('--timeout', type=int, default=600)
     parser.add_argument('--check', action='store_true', help='check devices without launching HCCL')
     parser.add_argument('--dry-run', action='store_true', help='verify installation and print the native command; no NPU launch')
@@ -329,7 +331,9 @@ def main():
     if args.dry_run:
         print(json.dumps({'status': 'DRY_RUN_OK', 'kernel_launch': False, 'hosts': list(HOSTS),
               'ranks': 16, 'native_command': native_command(args.iterations, args.warmup),
-              'timeout_seconds': args.timeout, 'busy_poll_seconds': 600, 'results_root': str(RESULTS)}));return 0
+              'timeout_seconds': args.timeout, 'busy_poll_seconds': 600,
+              'timing_mode': 'native HCCL -t 0; host submission gaps may be included',
+              'host_submission_excluded': False, 'results_root': str(RESULTS)}));return 0
     if args.check:
         resources = parallel('resources', args);print(json.dumps(resources))
         return 0 if all(item['available'] for item in resources) else 75

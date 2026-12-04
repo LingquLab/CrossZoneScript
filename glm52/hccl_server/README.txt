@@ -10,7 +10,7 @@ Defaults:
   2 hosts x 8 devices = 16 ranks
   input per rank = 805224448 bytes = 767.921875 MiB
   input per peer = 50326528 bytes = 47.9951171875 MiB
-  int32, 20 collective calls, 0 warmup, aicpu_ts, -t 0
+  int32, 50 collective calls, 20 warmup, aicpu_ts, -t 0
   timeout = 600 seconds; occupied devices are checked again after 600 seconds
 
 Checks that do not launch HCCL:
@@ -18,7 +18,7 @@ Checks that do not launch HCCL:
   bash /root/run_hccl_alltoall.sh --check
 
 Optional settings:
-  bash /root/run_hccl_alltoall.sh --iterations 20 --warmup 0 --timeout 600
+  bash /root/run_hccl_alltoall.sh --iterations 50 --warmup 20 --timeout 600
 
 Results on 141.62.19.18:
   /root/hccl_alltoall/results/<run-id>/performance.csv
@@ -30,3 +30,7 @@ The console and CSV use HCCL's own aveg_time(us) and alg_bandwidth(GB/s).
 aveg_time is already averaged by hccl_test; the wrapper only converts us to ms.
 Each invocation performs one test; it does not retry a failed native execution.
 Only this invocation's marked processes are cleaned up on interruption or timeout.
+
+Timing: -t 0 does not guarantee exclusion of Host submission gaps.
+Warmup calls are excluded by hccl_test from the measured call count.
+The validated stock tool rejects aicpu_ts combined with -t 1.
