@@ -9,47 +9,13 @@ from pod_deploy_build import REVISION
 
 REMOTE_SOURCE = r'''
 from pathlib import Path
-import json,re,subprocess,os
-root=Path('/usr/local/Ascend/cann-9.2.0/tools/hccl_test')
-snippets=[]
-source_files=[]
-patterns=[r'"success"',r'verification_result',r'checkResult|checkRet',r'MPI|Allreduce|AllReduce|all_reduce|allgather']
-for base in [root/'common',root/'opbase_test']:
-    for p in sorted(base.rglob('*')):
-        if p.name in {'hccl_check_buf_init.cc', 'hccl_check_buf_init.h'}:
-            continue
-        if not p.is_file() or p.suffix not in {'.cpp','.cc','.c','.h','.hpp','.cxx'} or p.stat().st_size>262144:
-            continue
-        source_files.append(str(p))
-        lines=p.read_text(errors='replace').splitlines()
-        hits=[i for i,line in enumerate(lines) if any(re.search(pattern,line) for pattern in patterns)]
-        hits.sort(key=lambda i: 0 if '"success"' in lines[i] or 'verification_result' in lines[i] else 1)
-        for i in hits[:3]:
-            line=lines[i]
-            if any(re.search(pattern,line) for pattern in patterns):
-                start=max(0,i-3)
-                snippets.append({'file':str(p),'line':start+1,'excerpt':lines[start:start+8]})
-                if len(snippets)>=16:break
-        if len(snippets)>=16:break
-    if len(snippets)>=16:break
-print(json.dumps({'source_files_inspected':source_files[:60],'correctness_source_snippets':snippets},ensure_ascii=False))
-# 只返回与当前 SSH 来源相关的 root 认证事件计数，不返回原始日志或凭据。
-client_ip=os.environ.get('SSH_CONNECTION','').split(' ')[0]
-try:
-    p=subprocess.run(['journalctl','-u','sshd','--since','-20min','--no-pager','-n','500'],capture_output=True,timeout=10)
-    text=p.stdout.decode('utf-8','replace')
-    if not text.strip() or '-- No entries --' in text:
-        log=Path('/var/log/secure')
-        if log.is_file():
-            with log.open('rb') as stream:
-                stream.seek(max(0,log.stat().st_size-131072))
-                text=stream.read().decode('utf-8','replace')
-    lines=[x for x in text.splitlines() if client_ip and client_ip in x and 'root' in x]
-    flags={word:sum(word.lower() in x.lower() for x in lines) for word in ['Accepted password','Failed password','authentication failure','locked','expired','maximum authentication attempts','pam_faillock']}
-    print(json.dumps({'auth_log_same_client_root_counts':flags,'matching_line_count':len(lines),'journal_exit':p.returncode}))
-except Exception as exc:
-    print(json.dumps({'auth_log_probe_error':type(exc).__name__}))
+import json
+p=Path('/usr/local/Ascend/cann-9.2.0/tools/hccl_test/common/src/hccl_opbase_rootinfo_base.cc')
+lines=p.read_text().splitlines()
+for start in [160,180,194]:
+    print(json.dumps({'file':str(p),'line':start,'excerpt':lines[start-1:start+7]}))
 '''
+
 
 
 def main():
