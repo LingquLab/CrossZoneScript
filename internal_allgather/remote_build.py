@@ -32,7 +32,7 @@ def logged(shell, log, timeout):
 
 
 def offline_compile(source, artifact):
-    prior = Path('/deepep-test/allgather-runs/route-allgather-20261204T112030Z/node_0/jit')
+    prior = Path('/deepep-test/allgather-runs/route-allgather-20261204T112030Z')
     metadata = []
     for path in prior.rglob('meta.json'):
         kernel = path.with_name('kernel.asc')
@@ -49,7 +49,7 @@ def offline_compile(source, artifact):
     includes = [word[2:] for word in shlex.split(meta['command']) if word.startswith('-I')]
     sdk = [p for p in includes if (Path(p)/'c_api/asc_simd.h').is_file()
            and (Path(p)/'simt_api/device_functions.h').is_file()]
-    assert len(sdk) == 1, 'Cannot resolve the original target asc-devkit include'
+    assert len(sdk) == 1, 'Cannot resolve target SDK include from: '+repr(includes)
     results = []
     for timer in (False, True):
         for mode in (False, True):
@@ -122,10 +122,10 @@ def build(options):
 
 
 
-def compile_only(options):
+def compile_only(options, source=None):
     commit = options['candidate_commit']
     artifact = SHARE / commit
-    source = Path('/deepep-test/internal-allgather-build') / commit
+    source = source or Path('/deepep-test/internal-allgather-build') / commit
     assert not (artifact/'build-result.json').exists()
     assert not list(artifact.glob('offline-*')), 'Inspect existing compiler effects before any replay'
     manifest = json.loads((artifact/'manifest.json').read_text())
@@ -143,6 +143,21 @@ def compile_only(options):
                   offline_device_compilations=device, npu_work_started=False)
     (artifact/'build-result.json').write_text(json.dumps(result, indent=2))
     return result
+
+
+
+def compile_peer(options):
+    commit = options['candidate_commit']
+    artifact = SHARE / commit
+    assert not (artifact/'build-result.json').exists()
+    assert not list(artifact.glob('offline-*')), 'Inspect compiler effects before replay'
+    data = (artifact/'candidate-src.tgz').read_bytes()
+    assert sha(data) == options['archive_sha256']
+    source = Path('/deepep-test/internal-allgather-offline') / commit
+    source.mkdir(parents=True, exist_ok=False)
+    with tarfile.open(fileobj=io.BytesIO(data)) as archive:
+        archive.extractall(source, filter='data')
+    return compile_only(options, source)
 
 
 def diagnose(options):

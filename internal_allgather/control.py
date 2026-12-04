@@ -53,7 +53,7 @@ print(json.dumps({'ok':True,'authenticated':True,'devices':devices,'shared_artif
         (state/'access-probe.json').write_text(json.dumps(result,indent=2))
         print(json.dumps(result))
         sys.exit(0)
-    assert action in ('build', 'diagnose', 'compile_only', 'compile_headers')
+    assert action in ('build', 'diagnose', 'compile_only', 'compile_headers', 'compile_peer')
     if action == 'build':
         assert not (state/'build.started.json').exists(), 'Inspect saved build before any replay'
         (state/'build.started.json').write_text(json.dumps(manifest))
@@ -64,17 +64,21 @@ print(json.dumps({'ok':True,'authenticated':True,'devices':devices,'shared_artif
         assert not (state/'compile_headers.started.json').exists(), 'Inspect compiler effects before replay'
         assert not json.loads((state/'compile_only.json').read_text()).get('ok')
         (state/'compile_headers.started.json').write_text(json.dumps(manifest))
+    if action == 'compile_peer':
+        assert not (state/'compile_peer.started.json').exists(), 'Inspect peer compiler effects before replay'
+        (state/'compile_peer.started.json').write_text(json.dumps(manifest))
     remote_action = 'compile_only' if action == 'compile_headers' else action
     source = (HERE/'remote_build.py').read_text()
     compile(source, 'internal_route_build.py', 'exec')
     command = ('docker exec '+('-i ' if action == 'build' else '')
                +'deepep_test /usr/local/python3.12.13/bin/python -c '+shlex.quote(source)
                +' '+remote_action+' '+shlex.quote(json.dumps(manifest)))
-    client = connect(HOSTS[0])
+    host = HOSTS[2] if action in ('compile_peer', 'diagnose_peer') else HOSTS[0]
+    client = connect(host)
     try:
-        result = dict(host=HOSTS[0], **execute(client, command,
+        result = dict(host=host, **execute(client, command,
             (HERE/manifest['archive']).read_bytes() if action == 'build' else None,
-            timeout=2100 if action == 'build' else (1100 if action in ('compile_only', 'compile_headers') else 60)))
+            timeout=2100 if action == 'build' else (1100 if action in ('compile_only', 'compile_headers', 'compile_peer') else 60)))
     finally:
         client.close()
     if action == 'diagnose':
