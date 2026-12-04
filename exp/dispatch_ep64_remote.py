@@ -13,6 +13,8 @@ import time
 ROOT = Path('/home/c00996840/ai/exp')
 VALIDATION = ROOT / '.exp-validation'
 WEEKLY93_MODE = globals().get('WEEKLY93_MODE', False)
+COLLECTIVE_ONLY = globals().get('COLLECTIVE_ONLY', False)
+assert not COLLECTIVE_ONLY or WEEKLY93_MODE
 BACKEND_NAME = 'dispatch-backend-weekly93' if WEEKLY93_MODE else 'dispatch-backend'
 CLOCK_NAME = 'clock-focused-weekly93-cxx17' if WEEKLY93_MODE else 'clock-focused-cxx17'
 CANN = '/home/c00996840/pkg/cann-9.3.0' if WEEKLY93_MODE else '/home/Ascend/cann-9.2.0'
@@ -22,13 +24,21 @@ HOSTS = ['141.61.54.180', '141.61.54.176', '141.61.54.172', '141.61.54.168',
 
 def main():
     run_id = ('dispatch-ab-ep64-weekly93-' if WEEKLY93_MODE else 'dispatch-ab-ep64-') + datetime.datetime.now().strftime('%Y%m%d_%H%M%S')
+    if COLLECTIVE_ONLY:
+        run_id = 'dispatch-ab-ep64-weekly93-collective-' + datetime.datetime.now().strftime('%Y%m%d_%H%M%S')
     base = VALIDATION / run_id
     folder = ROOT / 'run/scripts' / run_id
     receipt = ROOT / ('run/scripts/dispatch-ab-ep64-weekly93-result.json' if WEEKLY93_MODE else 'run/scripts/dispatch-ab-ep64-result.json')
+    if COLLECTIVE_ONLY:
+        receipt = ROOT / 'run/scripts/weekly93-ep64-collective-result.json'
     folder.mkdir(exist_ok=False)
     report = dict(status='failed', phase='dispatch_combine_clock_ab_ep64', run_id=run_id,
                   tests_started=False, npu_tests_run=False, log_dir=str(folder), arcvexa_tests_restarted=False,
                   blue_hosts_used=False)
+    if COLLECTIVE_ONLY:
+        report.update(phase='weekly93_base_collective_ep64', business_worker_imported=False,
+                      context=dict(ep=64, dtype='uint8', input_bytes_per_rank=2304,
+                                   operations=['default_all_gather', 'reference_all_gather', 'reference_all_gather_object']))
     stage = 'verify_smoke_and_builds'
 
     def checkpoint():
@@ -107,11 +117,13 @@ def main():
                       backend_revision=backend['backend_revision'], cann_root=CANN,
                       full_package_built=False, host_compatibility_patch=True)
         stage = 'deployment_precheck'
-        require(parallel('prepare', lambda i, h: dict(controller=i == 0, backend=backend, clock=clock)), 'deployment_precheck_failed')
+        require(parallel('prepare', lambda i, h: dict(controller=i == 0, backend=backend, clock=clock, collective_only=COLLECTIVE_ONLY)), 'deployment_precheck_failed')
         base.mkdir()
         for name, source in [('dispatch_ab_bench.py', WORKER_SOURCE), ('dispatch_profile.py', PROFILE_SOURCE),
                              ('dispatch_node_runner.py', NODE_RUNNER_SOURCE), ('check_npu_status.py', STATUS_SOURCE)]:
             (base / name).write_text(source, encoding='utf-8')
+        if COLLECTIVE_ONLY:
+            (base / 'collective_worker.py').write_text(COLLECTIVE_WORKER_SOURCE, encoding='utf-8')
         files = [p for p in (VALIDATION / BACKEND_NAME / 'site').rglob('*')
                  if p.is_file() and '__pycache__' not in p.parts and p.suffix != '.pyc']
         files += [VALIDATION / BACKEND_NAME / 'manifest.json'] + list(base.iterdir())
@@ -137,7 +149,7 @@ def main():
             require(list(pool.map(copy, HOSTS[1:])), 'artifact_copy_failed')
         stage = 'verify_deployment_imports'
         report['deployment'] = parallel('install', lambda i, h: dict(controller=i == 0, backend=backend, clock=clock,
-            archive=str(archive), archive_sha256=archive_hash, digests=digests), timeout=150)
+            archive=str(archive), archive_sha256=archive_hash, digests=digests, collective_only=COLLECTIVE_ONLY), timeout=150)
         checkpoint()
         require(report['deployment'], 'deployment_verification_failed')
         stage = 'preflight_occupancy'
@@ -150,7 +162,7 @@ def main():
                 break
             assert time.monotonic() < deadline, 'devices_busy_or_unknown_no_test_started'
             time.sleep(5)
-        port = 29793 if WEEKLY93_MODE else 29782
+        port = 29794 if COLLECTIVE_ONLY else (29793 if WEEKLY93_MODE else 29782)
         with socket.socket() as sock:
             sock.bind(('0.0.0.0', port))
         stage = 'run_dispatch_combine_ab'
@@ -162,6 +174,8 @@ def main():
                     '--master', HOSTS[0], '--port', str(port), '--run-id', run_id, '--base', str(base)]
             if WEEKLY93_MODE:
                 argv += ['--coordinated-start', '--rendezvous-timeout', '60']
+            if COLLECTIVE_ONLY:
+                argv += ['--collective-only', '--execution-timeout', '240']
             if index:
                 argv = ['ssh', '-T', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10', 'root@' + host, shlex.join(argv)]
             with (folder / ('launch-' + host + '.log')).open('wb') as log:
@@ -220,7 +234,7 @@ def main():
         ranks = [r for node in collected for r in node.get('ranks', [])]
         report.update(ranks_reported=len(ranks), ranks_passed=sum(r['status'] == 'passed' for r in ranks),
                       cleanup_completed=sum(r.get('cleanup_completed') is True for r in ranks),
-                      npu_tests_run=any(r['samples'] for r in ranks),
+                      npu_tests_run=any(r.get('collective_attempted', False) if COLLECTIVE_ONLY else r['samples'] for r in ranks),
                       rank_stages=sorted({r['stage'] for r in ranks}))
         errors = [r['error'][:300] for r in ranks if r.get('error')]
         errors += [line for node in collected for line in node.get('error_excerpt', [])]
@@ -228,12 +242,21 @@ def main():
         checkpoint()
         require(report['nodes'], 'one_or_more_nodes_failed')
         require(collected, 'result_collection_failed')
-        summary = aggregate_dispatch(ranks)
+        if COLLECTIVE_ONLY:
+            assert len(ranks) == 64 and {r['rank'] for r in ranks} == set(range(64))
+            assert all(r['world'] == 64 and r['payload_bytes'] == 2304 and r['correctness_passed']
+                       and r['default_all_gather_passed'] and r['reference_all_gather_passed']
+                       and r['reference_all_gather_object_passed'] and r['cleanup_completed'] for r in ranks)
+            report.update(status='passed', collective_passed=True, correctness_passed=64)
+            summary = None
+        else:
+            summary = aggregate_dispatch(ranks)
         metrics_path = folder / 'metrics.json'
-        metrics_path.write_text(json.dumps(summary, indent=2))
-        report.update({k: v for k, v in summary.items() if k != 'per_iteration'})
-        report.update(status='passed', metrics_file=str(metrics_path))
-        report['performance_scope'] = dict(input_bytes_per_token=10240, input_bytes_per_rank=40960,
+        if summary is not None:
+            metrics_path.write_text(json.dumps(summary, indent=2))
+            report.update({k: v for k, v in summary.items() if k != 'per_iteration'})
+            report.update(status='passed', metrics_file=str(metrics_path))
+            report['performance_scope'] = dict(input_bytes_per_token=10240, input_bytes_per_rank=40960,
             ranks=64, npu_ids_per_host=list(range(8)),
             actual_aiv_per_rank='未采集；num_ai_cores 为后端理论核数',
             ccu_payload_bytes='未采集', loop_ms_bank='未采集',

@@ -12,7 +12,7 @@ from unittest.mock import Mock, patch
 
 
 class WeeklyNodeRunnerTest(unittest.TestCase):
-    def run_case(self, safe, coordinated=False, peer_failed=False):
+    def run_case(self, safe, coordinated=False, peer_failed=False, collective=False):
         source = Path(__file__).with_name('dispatch_node_runner.py')
         namespace = runpy.run_path(str(source), init_globals={'WEEKLY93_MODE': True})
         main = namespace['main']
@@ -22,7 +22,8 @@ class WeeklyNodeRunnerTest(unittest.TestCase):
             base = root / '.exp-validation' / run_id
             base.mkdir(parents=True)
             args = SimpleNamespace(node_rank=0, master='127.0.0.1', port=29793, run_id=run_id, base=base,
-                                   coordinated_start=coordinated, rendezvous_timeout=60)
+                                   coordinated_start=coordinated, rendezvous_timeout=60, collective_only=collective,
+                                   execution_timeout=240 if collective else 900)
             process = Mock(pid=12345)
             process.wait.return_value = 0
             process.poll.return_value = None
@@ -71,6 +72,16 @@ class WeeklyNodeRunnerTest(unittest.TestCase):
         self.assertEqual(code, 0)
         gate.assert_called_once()
         launch.assert_called_once()
+
+    def test_collective_probe_does_not_launch_business_worker(self):
+        code, _, launch, _, _ = self.run_case(True, coordinated=True, collective=True)
+        self.assertEqual(code, 0)
+        command = launch.call_args.args[0]
+        self.assertTrue(any(value.endswith('collective_worker.py') for value in command))
+        self.assertFalse(any(value.endswith('dispatch_ab_bench.py') for value in command))
+        self.assertIn('PYTHONPATH=', command)
+        self.assertNotIn('--backend-site', command)
+        self.assertEqual(command[command.index('--payload-bytes')+1], '2304')
 
     def test_peer_failure_terminates_only_owned_process_group(self):
         code, report, _, kill, _ = self.run_case(True, coordinated=True, peer_failed=True)

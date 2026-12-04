@@ -45,9 +45,12 @@ def main():
     parser.add_argument('--base', type=Path, required=True, help='本轮已校验的隔离脚本目录，无默认值')
     parser.add_argument('--coordinated-start', action='store_true', help='等待八机统一放行，节点失败时协同收尾；默认关闭')
     parser.add_argument('--rendezvous-timeout', type=int, default=60, help='周版本 torchrun rendezvous 超时秒数，默认 60')
+    parser.add_argument('--collective-only', action='store_true', help='只执行纯 Torch HCCL 基础诊断，不导入 clock/DeepEP；默认关闭')
+    parser.add_argument('--execution-timeout', type=int, default=900, help='本节点 worker 执行上限秒数，默认 900；诊断用例显式设为 240')
     args = parser.parse_args()
     assert 0 <= args.node_rank < 8 and args.run_id.replace('-', '').replace('_', '').isalnum()
     assert args.rendezvous_timeout > 0
+    assert args.execution_timeout > 0
     root = Path('/home/c00996840/ai/exp')
     base = args.base
     assert base.parent == root / '.exp-validation' and base.name == args.run_id
@@ -76,6 +79,12 @@ def main():
     if WEEKLY93_MODE:
         command.insert(command.index('--max-restarts=0'), '--rdzv-conf=timeout=' + str(args.rendezvous_timeout))
         command += ['--backend-site', str(root / '.exp-validation' / backend_name / 'site'), '--expected-runtime-root', cann]
+    if args.collective_only:
+        assert WEEKLY93_MODE
+        index = command.index(str(base / 'dispatch_ab_bench.py'))
+        command = command[:index] + [str(base / 'collective_worker.py'), '--output', str(output),
+            '--expected-world', '64', '--payload-bytes', '2304', '--expected-runtime-root', cann]
+        command = ['PYTHONPATH=' if value.startswith('PYTHONPATH=') else value for value in command]
     process = None
     def interrupted(signum, frame):
         raise InterruptedError('node_owner_signal_' + str(signum))
@@ -109,7 +118,7 @@ def main():
             report.update(torchrun_pid=process.pid, status='running', stage='torchrun')
             checkpoint_owner()
             try:
-                code = wait_owned_process(process, output, abort_path=base / 'launch-abort.json') if args.coordinated_start else process.wait(timeout=900)
+                code = wait_owned_process(process, output, timeout=args.execution_timeout, abort_path=base / 'launch-abort.json') if args.coordinated_start else process.wait(timeout=args.execution_timeout)
             except subprocess.TimeoutExpired:
                 report['timed_out'] = True
                 os.killpg(process.pid, signal.SIGTERM)

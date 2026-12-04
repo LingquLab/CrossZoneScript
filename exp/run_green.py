@@ -48,6 +48,7 @@ ACTIONS = {'focused-build': ('focused_build_remote.py', 1100),
            'dispatch-ep64': ('dispatch_ep64_remote.py', 1650),
            'dispatch-ep64-weekly93': ('dispatch_ep64_remote.py', 1950),
            'retry-ep64-weekly93': ('dispatch_ep64_remote.py', 2250),
+           'probe-ep64-weekly93-collective': ('dispatch_ep64_remote.py', 1500),
            'status-ep64-weekly93': ('weekly93_ep64_status_remote.py', 90),
            'inspect-ep64-weekly93-failure': ('weekly93_failure_remote.py', 210),
            'inspect-weekly93-aicpu-provenance': ('weekly93_failure_remote.py', 210),
@@ -148,13 +149,16 @@ def main():
         source = ('OCCUPANT_SOURCE=' + repr(probe) + '\n').encode() + source
         if action == 'inspect-weekly93-occupants':
             source = b'WEEKLY93_INSPECTION=True\n' + source
-    elif action in ('dispatch-smoke8', 'dispatch-smoke8-cann93', 'dispatch-smoke8-cann93-cann92-runtime', 'dispatch-smoke8-hybrid-preload', 'resume-smoke8-hybrid-preload', 'dispatch-smoke8-hybrid-toolkit', 'dispatch-ep64', 'dispatch-ep64-weekly93', 'retry-ep64-weekly93'):
+    elif action in ('dispatch-smoke8', 'dispatch-smoke8-cann93', 'dispatch-smoke8-cann93-cann92-runtime', 'dispatch-smoke8-hybrid-preload', 'resume-smoke8-hybrid-preload', 'dispatch-smoke8-hybrid-toolkit', 'dispatch-ep64', 'dispatch-ep64-weekly93', 'retry-ep64-weekly93', 'probe-ep64-weekly93-collective'):
         scripts = Path(__file__).resolve().parent
         prefix = ''
-        if action in ('dispatch-ep64-weekly93', 'retry-ep64-weekly93'):
+        if action in ('dispatch-ep64-weekly93', 'retry-ep64-weekly93', 'probe-ep64-weekly93-collective'):
             prefix += 'WEEKLY93_MODE=True\n'
         if action == 'retry-ep64-weekly93':
             prefix += 'RETRY_WEEKLY93_EP64=True\n'
+        if action == 'probe-ep64-weekly93-collective':
+            prefix += 'COLLECTIVE_ONLY=True\n'
+            prefix += 'COLLECTIVE_WORKER_SOURCE=' + repr((scripts / 'cann93_collective_worker.py').read_text(encoding='utf-8')) + '\n'
         if action in ('dispatch-smoke8-cann93', 'dispatch-smoke8-cann93-cann92-runtime', 'dispatch-smoke8-hybrid-preload', 'resume-smoke8-hybrid-preload', 'dispatch-smoke8-hybrid-toolkit'):
             prefix += 'CANN93_MODE=True\n'
         if action in ('dispatch-smoke8-cann93-cann92-runtime', 'dispatch-smoke8-hybrid-preload', 'resume-smoke8-hybrid-preload', 'dispatch-smoke8-hybrid-toolkit'):
@@ -170,11 +174,11 @@ def main():
                                ('PROFILE_SOURCE', scripts / 'dispatch_profile.py'),
                                ('STATUS_SOURCE', scripts.parent / 'arcvexa/diagnostics/check_npu_status.py')]:
             prefix += variable + '=' + repr(path.read_text(encoding='utf-8')) + '\n'
-        if action in ('dispatch-ep64', 'dispatch-ep64-weekly93', 'retry-ep64-weekly93'):
+        if action in ('dispatch-ep64', 'dispatch-ep64-weekly93', 'retry-ep64-weekly93', 'probe-ep64-weekly93-collective'):
             for variable, name in [('NODE_OPS_SOURCE', 'dispatch_node_ops.py'),
                                    ('NODE_RUNNER_SOURCE', 'dispatch_node_runner.py')]:
                 node_source = (scripts / name).read_text(encoding='utf-8')
-                if action in ('dispatch-ep64-weekly93', 'retry-ep64-weekly93'):
+                if action in ('dispatch-ep64-weekly93', 'retry-ep64-weekly93', 'probe-ep64-weekly93-collective'):
                     node_source = 'WEEKLY93_MODE=True\n' + node_source
                 prefix += variable + '=' + repr(node_source) + '\n'
             prefix += (scripts / 'aggregate_dispatch.py').read_text(encoding='utf-8') + '\n'

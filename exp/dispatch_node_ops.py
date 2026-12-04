@@ -89,6 +89,14 @@ def main():
                 if WEEKLY93_MODE:
                     probe = ('import pathlib; from dispatch_ab_bench import loaded_runtime_libraries; '
                              + probe.replace('print("imports_passed")', 'loaded_runtime_libraries(pathlib.Path(' + repr(str(CANN)) + ')); print("imports_passed")'))
+                if PAYLOAD.get('collective_only'):
+                    site = ''
+                    probe = ('import pathlib,torch,torch_npu; '
+                        'libs={line.split()[-1] for line in pathlib.Path("/proc/self/maps").read_text().splitlines() '
+                        'if line.split()[-1].startswith("/") and any(n in line.split()[-1] for n in '
+                        '("libhccl.so","libhcomm.so","libascendcl.so","libruntime.so"))}; '
+                        'assert libs and all(pathlib.Path(p).resolve().is_relative_to(pathlib.Path(' + repr(str(CANN)) + ').resolve()) for p in libs); '
+                        'print("torch_only_import_passed")')
                 p = subprocess.run(['bash', '-c', 'source "$1" >/dev/null || exit $?; shift; exec "$@"',
                     'dispatch-import', str(CANN / 'set_env.sh'), 'env', 'ASCEND_HOME_PATH=' + str(CANN),
                     'ASCEND_OPP_PATH=' + str(CANN / 'opp'), 'ASCEND_AICPU_PATH=' + str(CANN),
@@ -141,7 +149,7 @@ def main():
                           and {d['id'] for d in devices} == set(range(8)), devices=devices)
         elif action == 'collect':
             run_id, index = PAYLOAD['run_id'], PAYLOAD['node_rank']
-            pattern = r'dispatch-ab-ep64-weekly93-[0-9_]+' if WEEKLY93_MODE else r'dispatch-ab-ep64-[0-9_]+'
+            pattern = r'dispatch-ab-ep64-weekly93-(?:collective-)?[0-9_]+' if WEEKLY93_MODE else r'dispatch-ab-ep64-[0-9_]+'
             assert re.fullmatch(pattern, run_id) and 0 <= index < 8
             output = ROOT / 'run' / run_id
             rows = [json.loads(p.read_text()) for p in output.glob('rank-*.json')]
