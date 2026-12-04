@@ -32,7 +32,7 @@ def ssh(argv, log, *, timeout=60, data=None):
     return command([SSH, *OPTIONS, HOST, shlex.join(argv)], log, timeout=timeout, data=data)
 
 
-def prepare(root, revision, log):
+def prepare(root, revision, log, profile_mode="full"):
     current = ssh(['bash', '-c', f'test -f {root}/build-revision && cat {root}/build-revision'], log)
     if current.returncode == 0:
         return current.stdout.decode().strip() == revision
@@ -52,7 +52,7 @@ def prepare(root, revision, log):
             return False
         if command([SCP, *OPTIONS, str(archive), f'{HOST}:{root}/source.tar.gz'], log, timeout=240).returncode:
             return False
-        result = ssh(['bash', '-s', '--', root, DEPS+'/runtime-install', TOOLKIT, revision, digest, DEPS],
+        result = ssh(['bash', '-s', '--', root, DEPS+'/runtime-install', TOOLKIT, revision, digest, DEPS, profile_mode],
                      log, timeout=720, data=(HERE/'build.sh').read_bytes().replace(b'\r\n',b'\n'))
         return result.returncode==0 and json.loads(result.stdout)['built']
 
@@ -104,15 +104,19 @@ def main():
     assert selection == 'bound-peer' or re.fullmatch('0|[1-9][0-9]?', selection) and int(selection) <= 50
     assert 0 <= settle_seconds <= 15
     assert 0 <= wait_idle_seconds <= 300
-    root='/root/ubx-ep16-hybrid-'+revision[:12]
-    case=f'bs{batch}-full-rdma{selection}-{attempt}'
+    profile_mode = args.get('profile_mode', 'full')
+    assert profile_mode in ('full', 'core-total')
+    root = '/root/ubx-ep16-hybrid-' + revision[:12]
+    if profile_mode == 'core-total':
+        root += '-core-total'
+    case = f'bs{batch}-{profile_mode}-rdma{selection}-{attempt}'
     log=case+'-green.log'
-    if not args.get('read_only') and prepare(root,revision,log):
+    if not args.get('read_only') and prepare(root, revision, log, profile_mode):
         shell = ('set -e; source '+shlex.quote(TOOLKIT)+' >/dev/null; export LD_LIBRARY_PATH='
                  +shlex.quote(DEPS+'/runtime-install/lib:'+DEPS+'/runtime-install/lib64:'+root+'/dispatch-build')
                  +':"${LD_LIBRARY_PATH:-}"; exec '+shlex.join(
                      ['python3','-',root,revision,batch,attempt,selection,str(settle_seconds),
-                      str(wait_idle_seconds)]))
+                      str(wait_idle_seconds), profile_mode]))
         result=ssh(['bash','-lc',shell],log,timeout=490+2*wait_idle_seconds,
                    data=(HERE/'run_remote.py').read_bytes())
         if result.returncode==0:

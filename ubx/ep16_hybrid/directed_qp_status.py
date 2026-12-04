@@ -18,7 +18,8 @@ import sys
 root = Path(sys.argv[1])
 attempt = int(sys.argv[2])
 selection = sys.argv[3]
-sizes = [int(bs) for bs in sys.argv[4:]]
+profile_mode = sys.argv[4]
+sizes = [int(bs) for bs in sys.argv[5:]]
 
 def read(path):
     return path.read_text(errors='replace') if path.is_file() else ''
@@ -30,7 +31,7 @@ diagnostics = [line.strip().replace(str(root), '<run>')[:250]
                for line in build_log.splitlines() if re.search(patterns, line)]
 rows = []
 for bs in sizes:
-    name = f'bs{bs}-full-rdma{selection}-{attempt}'
+    name = f'bs{bs}-{profile_mode}-rdma{selection}-{attempt}'
     case = root/name
     logs = list(case.glob('rank*/worker.log'))
     codes = Counter()
@@ -78,9 +79,14 @@ def main():
     sizes = args.get('sizes', default_sizes)
     assert sizes and all(type(bs) is int and bs in (32, 64, 128, 256) for bs in sizes)
     root = '/root/ubx-ep16-hybrid-' + revision[:12]
-    result = ssh(['python3', '-', root, str(attempt), selection, *map(str, sizes)], 'directed-qp-status.log',
-                 timeout=45, data=REMOTE.encode())
+    profile_mode = args.get('profile_mode', 'full')
+    assert profile_mode in ('full', 'core-total')
     folder = DEST / revision[:7]
+    if profile_mode == 'core-total':
+        root += '-core-total'
+        folder /= profile_mode
+    result = ssh(['python3', '-', root, str(attempt), selection, profile_mode, *map(str, sizes)], 'directed-qp-status.log',
+                 timeout=45, data=REMOTE.encode())
     receipt = folder / f'rdma{selection}-attempt-{attempt}.json'
     local_rows = []
     if receipt.is_file():

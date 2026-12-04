@@ -16,7 +16,10 @@ DEST = Path(r'D:\ChenBohao\09-Tackle\01-BUX-disp-comb\result-trace')
 
 def save_trace(row, destination, log):
     selection = row['mode'] if 'mode' in row else row['percent']
-    expected = rf'/root/ubx-ep16-hybrid-[a-f0-9]{{12}}/bs{row["bs"]}-full-rdma{selection}-\d+/dispatch\.last\.trace\.json'
+    profile_mode = row.get('profile_mode', 'full')
+    suffix = '-core-total' if profile_mode == 'core-total' else ''
+    expected = (rf'/root/ubx-ep16-hybrid-[a-f0-9]{{12}}{suffix}/'
+                rf'bs{row["bs"]}-{profile_mode}-rdma{selection}-\d+/dispatch\.last\.trace\.json')
     assert re.fullmatch(expected, row['trace'])
     target = destination / f"bs{row['bs']}-rdma{selection}.last.trace.json"
     partial = target.with_suffix('.part')
@@ -49,15 +52,20 @@ def main():
     selection = next(iter(traffic.values()))
     assert sizes and len(sizes) == len(set(sizes)) and set(sizes) <= {32, 64, 128, 256}
     assert isinstance(attempt, int) and 1 <= attempt <= 99
+    profile_mode = args.get('profile_mode', 'full')
+    assert profile_mode in ('full', 'core-total')
     destination = DEST / revision[:7]
+    if profile_mode == 'core-total':
+        destination /= profile_mode
     destination.mkdir(parents=True, exist_ok=True)
     receipt = destination / f'rdma{selection}-attempt-{attempt}.json'
-    report = dict(revision=revision, trace_dir=str(destination), results=[], **traffic)
+    report = dict(revision=revision, trace_dir=str(destination), profile_mode=profile_mode,
+                  results=[], **traffic)
     with tempfile.TemporaryDirectory(prefix='ep16-sizes-', dir=Path.cwd()) as temporary:
         request = Path(temporary) / 'case.json'
         for size in sizes:
             request.write_text(json.dumps(dict(revision=revision, bs=size, attempt=attempt,
-                settle_seconds=2, **traffic)), encoding='utf-8')
+                settle_seconds=2, profile_mode=profile_mode, **traffic)), encoding='utf-8')
             proc = subprocess.run([sys.executable, str(HERE / 'run.py'), '--args-file', str(request)],
                 capture_output=True, timeout=1850)
             log = Path.cwd() / f'ep16-rdma{selection}-bs{size}-{attempt}-suite.log'
@@ -71,7 +79,8 @@ def main():
             else:
                 row = json.loads(proc.stdout)
                 assert row.pop('revision') == revision and all(row[k] == v for k, v in traffic.items())
-                if selection == 0:
+                assert row.get('profile_mode', 'full') == profile_mode
+                if selection == 0 and profile_mode == 'full':
                     assert row['rdma_aivs'] == 0 and row['mem_send_us']['aivs'] == 384
                     assert {'source_plan_compute','relay_plan_compute','relay_route_wait'} <= row['timing_mean_max_us'].keys()
                 save_trace(row, destination, log)

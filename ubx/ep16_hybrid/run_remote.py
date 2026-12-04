@@ -65,8 +65,10 @@ selection = sys.argv[5] if len(sys.argv) > 5 else '50'
 bound_peer = selection == 'bound-peer'
 settle_seconds = int(sys.argv[6]) if len(sys.argv) > 6 else 0
 wait_idle_seconds = int(sys.argv[7]) if len(sys.argv) > 7 else 0
+profile_mode = sys.argv[8] if len(sys.argv) > 8 else 'full'
+assert profile_mode in ('full', 'core-total')
 build = root / 'dispatch-build'
-case = root / f'bs{batch}-full-rdma{selection}-{attempt}'
+case = root / f'bs{batch}-{profile_mode}-rdma{selection}-{attempt}'
 assert (root / 'build-revision').read_text().strip() == revision
 assert not case.exists()
 release = root / 'source' / 'dispatch' / 'dispatch-release'
@@ -148,7 +150,7 @@ def calibrate_then_check_devices(args, nics):
 run_dispatch_ep16.calibrate_local = calibrate_then_check_devices
 sys.argv = [str(driver),
            '--build', str(build), '--case-dir', str(root/'fixtures/ep16'), '--output', str(case),
-           '--port', str(port), '--bs', batch, '--profile-mode', 'full', '--warmup', '10',
+           '--port', str(port), '--bs', batch, '--profile-mode', profile_mode, '--warmup', '10',
            '--measured', '50', '--clock-install', clock_install,
            *(['--rdma-bound-peer'] if bound_peer else ['--rdma-two-hop-percent', selection]),
            '--nics', *(f'hrn5_{device // 2}' for device in range(16))]
@@ -164,7 +166,8 @@ with (root / (case.name + '-controller.log')).open('w') as log, redirect_stdout(
         raise SystemExit(1)
 summary = json.loads((case/'summary.json').read_text())
 assert (summary['passed'] and summary['clock_aligned'] and summary['round_end_barrier']
-        and summary['stage_details_enabled']
+        and summary['profile_mode'] == profile_mode
+        and summary['stage_details_enabled'] == (profile_mode == 'full')
         and summary['bs']==int(batch) and summary['warmup']==10 and summary['measured']==50)
 if bound_peer:
     assert summary['rdma_mode'] == 'bound-peer'
@@ -174,6 +177,28 @@ trace = case / 'dispatch.last.trace.json'
 encoded = trace.read_bytes()
 events = json.loads(encoded)['traceEvents']
 assert {event['pid'] for event in events if event['name']=='Round barrier'} == set(range(16))
+result = dict(
+    revision=revision, bs=int(batch), cleanup=cleanup, profile_mode=profile_mode,
+    rank_mean_us=round(summary['rank_mean_us'], 3),
+    round_max_mean_us=round(summary['round_rank_max_mean_us'], 3),
+    round_max_p95_us=round(summary['round_rank_max_p95_us'], 3),
+    skew_us=round(summary['max_rank_start_skew_us'], 3),
+    route_sha256=summary['route_sha256'], trace=str(trace),
+    trace_sha=hashlib.sha256(encoded).hexdigest(),
+    **({'mode': selection} if bound_peer else {'percent': int(selection)}),
+)
+assert result['route_sha256']
+if profile_mode == 'core-total':
+    assert summary['event_count'] == 0
+    assert all(event['ph'] in ('M', 'X') and event.get('cat') != 'internal' for event in events)
+    assert {(event['pid'], event['tid']) for event in events if event['name'] == 'Dispatch'} == {
+        (rank, core) for rank in range(16) for core in range(56)
+    }
+    result.update(stage_details_enabled=False, event_count=0, clock_aligned=True,
+                  round_end_barrier=True)
+    print(json.dumps(result, separators=(',', ':')))
+    raise SystemExit(0)
+
 spans = {name: [event['dur'] for event in events if event['name']==name] for name in
          ('WQE write to doorbell', 'Doorbell to tail CQE')}
 senders = {(rank, core) for rank in range(16) for core in range(24)}
@@ -239,23 +264,18 @@ timings = {}
 for name, values in intervals.items():
     assert min(values) >= 0
     timings[name] = [round(sum(values)/len(values), 3), round(max(values), 3)]
-assert summary['route_sha256']
 worker_logs = [(case / f'rank{rank}/worker.log').read_text(errors='replace') for rank in range(16)]
 sq_retries = [int(match.group(1)) for log in worker_logs
               if (match := re.search(r'retrying with ([0-9]+) Send WRs per SQ', log))]
 assert not sq_retries or len(sq_retries) == 16 and len(set(sq_retries)) == 1
-print(json.dumps(dict(revision=revision, bs=int(batch), cleanup=cleanup,
-                      rank_mean_us=round(summary['rank_mean_us'],3),
-                      round_max_mean_us=round(summary['round_rank_max_mean_us'],3),
-                      round_max_p95_us=round(summary['round_rank_max_p95_us'],3),
-                      skew_us=round(summary['max_rank_start_skew_us'],3),
-                      mem_send_us=dict(mean=mem_send_mean,max=mem_send_max,aivs=len(mem_sends)),
-                      doorbell_us=dict(mean=round(sum(doorbells)/len(doorbells),3),
-                                       max=round(max(doorbells),3)) if doorbells else None,
-                      rdma_last={name: dict(count=len(values), mean_us=round(sum(values)/len(values),3),
-                                           max_us=round(max(values),3)) for name,values in spans.items() if values},
-                      rdma_aivs=rdma_aivs, rdma_active_qps=len(doorbells),
-                      sq_retry_max_wr=sq_retries[0] if sq_retries else None, cq_poll_mean_us=round(sum(poll_us)/len(poll_us),3) if poll_us else None,
-                      timing_mean_max_us=timings, route_sha256=summary['route_sha256'],
-                      trace=str(trace), trace_sha=hashlib.sha256(encoded).hexdigest(),
-                      **({'mode': selection} if bound_peer else {'percent': int(selection)})), separators=(',',':')))
+result.update(
+    mem_send_us=dict(mean=mem_send_mean,max=mem_send_max,aivs=len(mem_sends)),
+    doorbell_us=dict(mean=round(sum(doorbells)/len(doorbells),3),
+                     max=round(max(doorbells),3)) if doorbells else None,
+    rdma_last={name: dict(count=len(values), mean_us=round(sum(values)/len(values),3),
+                         max_us=round(max(values),3)) for name,values in spans.items() if values},
+    rdma_aivs=rdma_aivs, rdma_active_qps=len(doorbells),
+    sq_retry_max_wr=sq_retries[0] if sq_retries else None, cq_poll_mean_us=round(sum(poll_us)/len(poll_us),3) if poll_us else None,
+    timing_mean_max_us=timings,
+)
+print(json.dumps(result, separators=(',', ':')))
