@@ -13,10 +13,13 @@ def main():
     parser.add_argument('--master', required=True)
     parser.add_argument('--port', type=int, required=True)
     parser.add_argument('--run-id', required=True)
+    parser.add_argument('--device-cxx-standard', choices=('c++20', 'c++17'), default='c++20',
+                        help='设备 JIT 标准，默认 c++20；必须显式选择 c++17')
     args = parser.parse_args()
     assert 0 <= args.node_rank < 8 and args.run_id.replace('-', '').replace('_', '').isalnum()
     root = Path('/home/c00996840/ai/exp')
-    base = root / '.exp-validation/clock-focused'
+    cxx17 = args.device_cxx_standard == 'c++17'
+    base = root / ('.exp-validation/clock-focused-cxx17' if cxx17 else '.exp-validation/clock-focused')
     output = root / 'run' / args.run_id
     output.mkdir(parents=True, exist_ok=False)
     report = dict(status='failed', node_rank=args.node_rank, run_id=args.run_id, output=str(output), forced_kill=False)
@@ -26,10 +29,11 @@ def main():
     libs = tool + '/lib:/home/anaconda3/envs/arc-vexa/lib:' + cann + '/lib64:/usr/lib64:/usr/local/Ascend/driver/lib64/driver:/usr/local/Ascend/driver/lib64/common'
     command = ['bash', '-c', 'source "$1" >/dev/null || exit $?; shift; exec "$@"', 'exp-clock-node', cann + '/set_env.sh',
                'env', 'ASCEND_HOME_PATH=' + cann, 'ASCEND_TOOLKIT_HOME=' + cann, 'LD_LIBRARY_PATH=' + libs,
-               'PYTHONPATH=' + str(base / 'site'), 'DG_JIT_CACHE_DIR=' + str(root / '.exp-validation/jit-clock-pr1'),
+               'PYTHONPATH=' + str(base / 'site'), 'DG_JIT_CACHE_DIR=' + str(root / ('.exp-validation/jit-clock-pr1-cxx17' if cxx17 else '.exp-validation/jit-clock-pr1')),
                python, '-B', '-m', 'torch.distributed.run', '--nnodes=8', '--nproc-per-node=8',
                '--node-rank=' + str(args.node_rank), '--master-addr=' + args.master, '--master-port=' + str(args.port),
-               '--max-restarts=0', str(base / 'clock_bench.py'), '--run-id', args.run_id, '--output', str(output)]
+               '--max-restarts=0', str(base / 'clock_bench.py'), '--run-id', args.run_id, '--output', str(output),
+               '--device-cxx-standard', args.device_cxx_standard]
     process = None
     def interrupted(signum, frame):
         raise InterruptedError('node_owner_signal_' + str(signum))

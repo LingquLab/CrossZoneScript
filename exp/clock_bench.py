@@ -17,6 +17,8 @@ def main():
     parser.add_argument('--warmup', type=int, default=3, help='正式阶段预热次数，默认 3')
     parser.add_argument('--iterations', type=int, default=20, help='正式次数，默认 20')
     parser.add_argument('--lead-us', type=int, default=200000, help='原始 API 的放行提前量，默认 200000 us')
+    parser.add_argument('--device-cxx-standard', choices=('c++20', 'c++17'), default='c++20',
+                        help='设备 JIT 标准，默认 c++20；c++17 用于已验证的 CANN 9.2 编译兼容配置')
     args = parser.parse_args()
     assert args.warmup >= 0 and args.iterations > 0 and 1000 <= args.lead_us <= 10000000
     rank, local = int(os.environ['RANK']), int(os.environ['LOCAL_RANK'])
@@ -62,6 +64,9 @@ def main():
         result['stage'] = 'construct_clock_align_and_jit'
         checkpoint()
         start = time.perf_counter_ns()
+        if args.device_cxx_standard == 'c++17':
+            _C._clock_benchmark_device_cxx17()
+        result['device_cxx_standard'] = args.device_cxx_standard
         align = ClockAlign(group, args.lead_us)
         torch.npu.synchronize()
         result['cold_setup_host_us'] = (time.perf_counter_ns() - start) / 1000

@@ -13,22 +13,25 @@ import sys
 import tarfile
 
 ROOT = Path('/home/c00996840/ai/exp')
-BASE = ROOT / '.exp-validation/clock-focused'
+CXX17_BENCH = globals().get('CXX17_BENCH', False)
+STANDARD = 'c++17' if CXX17_BENCH else 'c++20'
+BASE = ROOT / ('.exp-validation/clock-focused-cxx17' if CXX17_BENCH else '.exp-validation/clock-focused')
 HOSTS = ['141.61.54.180', '141.61.54.176', '141.61.54.172', '141.61.54.168',
          '141.61.54.220', '141.61.54.216', '141.61.54.212', '141.61.54.208']
 
 
 def main():
     stamp = datetime.datetime.now().strftime('%Y%m%d_%H%M%S')
-    run_id = 'clock-pr1-ep64-' + stamp
+    run_id = ('clock-pr1-ep64-cxx17-' if CXX17_BENCH else 'clock-pr1-ep64-') + stamp
     folder = ROOT / 'run/scripts' / run_id
     folder.mkdir(exist_ok=False)
-    receipt = ROOT / 'run/scripts/clock-ep64-run-result.json'
+    receipt = ROOT / ('run/scripts/clock-ep64-cxx17-run-result.json' if CXX17_BENCH else 'run/scripts/clock-ep64-run-result.json')
     report = dict(status='failed', phase='exp_pr1_clock_ep64', tests_started=False, npu_tests_run=False,
                   run_id=run_id, log_dir=str(folder), arcvexa_tests_restarted=False,
                   context=dict(total_bs=256, tokens_per_rank=4, ep=64, hidden=5120, experts=384,
                                topk=6, dtype='bfloat16', warmup=3, iterations=20, lead_us=200000,
-                               moe_executed=False, full_package_built=False, cann_root='/home/Ascend/cann-9.2.0'))
+                               moe_executed=False, full_package_built=False, cann_root='/home/Ascend/cann-9.2.0',
+                               device_cxx_standard=STANDARD, host_cxx_standard='c++20'))
     stage = 'verify_focused_build'
     def checkpoint():
         (folder / 'controller-result.json').write_text(json.dumps(report, indent=2), encoding='utf-8')
@@ -37,7 +40,7 @@ def main():
             receipt.write_text(json.dumps(report, indent=2), encoding='utf-8')
 
     def execute(host, action, payload, timeout=120):
-        source = ('PAYLOAD=' + repr(dict(payload, action=action)) + '\n' + NODE_OPS_SOURCE).encode()
+        source = ('PAYLOAD=' + repr(dict(payload, action=action, device_cxx_standard=STANDARD)) + '\n' + NODE_OPS_SOURCE).encode()
         argv = ['python3', '-B', '-']
         if host != HOSTS[0]:
             argv = ['ssh', '-T', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10',
@@ -70,6 +73,11 @@ def main():
         manifest = json.loads((BASE / 'manifest.json').read_text())
         assert manifest['status'] == 'passed' and manifest['focused_build_passed'] and manifest['focused_import_passed']
         assert manifest['commit'] == '1f4270483ebff5553207bbd819223aee625cec85'
+        if CXX17_BENCH:
+            assert manifest['device_cxx_standard'] == 'c++17' and manifest['single_device_jit_compile_load_passed']
+            prior = json.loads((ROOT / 'run/scripts/clock-ep64-run-result.json').read_text())
+            assert prior['status'] == 'failed' and prior['cleanup_completed'] == 64
+            assert prior['all_64_devices_idle_after'] is True
         assert hashlib.sha256(Path(manifest['binary']).read_bytes()).hexdigest() == manifest['binary_sha256']
         report.update(commit=manifest['commit'], binary_sha256=manifest['binary_sha256'])
         checkpoint()
@@ -118,7 +126,7 @@ def main():
         checkpoint()
         require(preflight, 'final_occupancy_inspection_incomplete')
         assert all(row.get('safe_to_use') is True for row in preflight), 'final_occupancy_not_ready_no_test_started'
-        port = 29771
+        port = 29772 if CXX17_BENCH else 29771
         with socket.socket() as sock:
             sock.bind(('0.0.0.0', port))
         stage = 'run_smoke_then_measurements'
@@ -127,7 +135,8 @@ def main():
         def launch(item):
             index, host = item
             argv = ['python3', '-B', str(BASE / 'node_runner.py'), '--node-rank', str(index),
-                    '--master', HOSTS[0], '--port', str(port), '--run-id', run_id]
+                    '--master', HOSTS[0], '--port', str(port), '--run-id', run_id,
+                    '--device-cxx-standard', STANDARD]
             if index:
                 argv = ['ssh', '-T', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10', 'root@' + host, shlex.join(argv)]
             with (folder / ('launch-' + host + '.log')).open('wb') as log:

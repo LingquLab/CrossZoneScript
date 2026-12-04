@@ -8,7 +8,9 @@ import subprocess
 import tarfile
 
 ROOT = Path('/home/c00996840/ai/exp')
-BASE = ROOT / '.exp-validation/clock-focused'
+STANDARD = PAYLOAD.get('device_cxx_standard', 'c++20')
+assert STANDARD in ('c++20', 'c++17')
+BASE = ROOT / ('.exp-validation/clock-focused-cxx17' if STANDARD == 'c++17' else '.exp-validation/clock-focused')
 PYTHON = '/home/anaconda3/envs/arc-vexa/bin/python'
 CANN = Path('/home/Ascend/cann-9.2.0')
 TOOL = Path('/home/c00996840/ai/ArcVexa/.arcvexa/toolchains/gcc13')
@@ -26,6 +28,10 @@ def main():
             for relative, digest in PAYLOAD['manifest']['source_files_sha256'].items():
                 assert hashlib.sha256((ROOT / relative).read_bytes()).hexdigest() == digest, 'source_hash_mismatch'
             if action == 'prepare':
+                processes = subprocess.check_output(['ps', '-eo', 'pid=,args='], timeout=15).decode()
+                active = [line for line in processes.splitlines() if str(ROOT / '.exp-validation/clock-focused') in line
+                          and any(word in line for word in ('torch.distributed.run', 'clock_bench.py', 'node_runner.py'))]
+                assert not active, 'active_existing_benchmark_requires_inspection'
                 if PAYLOAD['controller']:
                     assert (BASE / 'manifest.json').is_file()
                 else:
