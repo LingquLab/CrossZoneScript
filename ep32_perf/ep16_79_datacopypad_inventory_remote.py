@@ -1,8 +1,15 @@
-import pathlib,subprocess,json,re
+import pathlib,subprocess,json,re,os,shutil
 R=pathlib.Path('/home/c00950756/CANN-9.3.0-B070/cann-9.3.0');base=R/'x86_64-linux/asc'
-p=subprocess.run(['rg','--files',str(base)],capture_output=True,text=True,timeout=25)
-assert p.returncode==0,'Target header filename search failed'
-files=[x for x in p.stdout.splitlines() if any(k in x.lower() for k in ['data_copy','datacopy','struct']) and x.endswith(('.h','.hpp'))]
+if shutil.which('rg'):
+ p=subprocess.run(['rg','--files',str(base)],capture_output=True,text=True,timeout=25)
+ assert p.returncode==0,'Target header filename search failed';names=p.stdout.splitlines()
+else:
+ names=[];dirs=0
+ for directory,children,entries in os.walk(base,followlinks=False):
+  dirs+=1;assert dirs<6000,'Bounded header inventory exceeded directory limit'
+  names.extend(str(pathlib.Path(directory)/name) for name in entries if name.endswith(('.h','.hpp')))
+files=[x for x in names if any(k in x.lower() for k in ['data_copy','datacopy','struct']) and x.endswith(('.h','.hpp'))]
+files.sort(key=lambda x:('data_copy' not in x.lower() and 'datacopy' not in x.lower(),x))
 selected=[x for x in files if '/dav_3510/' in x or '/basic_api/' in x or '/utils/' in x]
 pattern=r'DataCopyPad\(|srcStride|blockLen|DataCopyExtParams'
 hits=[]
