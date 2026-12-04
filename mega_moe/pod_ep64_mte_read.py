@@ -8,6 +8,7 @@ import logging
 from pathlib import Path
 import re
 import sys
+import time
 
 from pod_common import connect, credentials
 from pod_ep64_read import (
@@ -16,7 +17,7 @@ from pod_ep64_read import (
 )
 from pod_read_one_wqe import remote_json
 
-ROOT = RDMA_ROOT / "mte"
+ROOT = RDMA_ROOT / "mte-sequential"
 
 
 def read_json(path):
@@ -45,6 +46,7 @@ def main():
     stage, label = "prior_result", ""
     try:
         assert not (ROOT / "run-attempt.json").exists()
+        assert not (RDMA_ROOT / "mte" / "run-attempt.json").exists()
         attempt = read_json(RDMA_ROOT / "run-attempt.json")
         previous = read_json(RDMA_ROOT / "k1-batch-summary.json")
         failure = read_json(RDMA_ROOT / "ep64-failure.json")
@@ -64,8 +66,18 @@ def main():
         expected = next(row["artifact_sha256"] for row in build["builds"] if row["profile"] == "OFF")
         stage = "connect"
         hosts = credentials()[0]
+        failed = []
+        for index in range(8):
+            if index:
+                time.sleep(1)
+            try:
+                clients.append(connect(index))
+            except Exception as exc:
+                failed.append({"host_index": index, "error_type": type(exc).__name__})
+        if failed:
+            print(json.dumps({"connect_failures": failed}), flush=True)
+            raise RuntimeError("EP64_REQUIRES_ALL_EIGHT_PODS")
         with ThreadPoolExecutor(max_workers=8) as pool:
-            clients = list(pool.map(connect, range(8)))
             stage = "deployed_identity"
             list(pool.map(partial(check_files, expected=expected, plans=plan_hashes), clients))
         print(json.dumps({"pod_count": 8, "artifact_match": True, "clock_transport": "mte"}), flush=True)
