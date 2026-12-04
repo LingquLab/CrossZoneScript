@@ -22,10 +22,20 @@ def main():
     cache=ROOT/'.arcvexa/packages/ep64-cxx'
     cache.mkdir(parents=True,exist_ok=True)
     receipt=ROOT/'run/scripts/ep64-deepep-build-result.json'
-    assert not receipt.exists(), 'prior_backend_build_requires_inspection'
     stamp=datetime.datetime.now().strftime('%Y%m%d_%H%M%S')
+    checkpoint=None
+    if receipt.exists():
+        assert RESUME, 'prior_backend_build_requires_inspection'
+        checkpoint=json.loads(receipt.read_text())
+        assert checkpoint['status']=='failed' and checkpoint.get('cxx20_format_passed')
+        assert checkpoint['compiler_archive_sha256']==PACKAGE['compiler_archive_sha256']
+        prior=receipt.with_name('ep64-deepep-build-previous-'+stamp+'.json')
+        assert not prior.exists()
+        prior.write_text(json.dumps(checkpoint,indent=2))
     log_path=ROOT/'run/scripts'/('ep64-deepep-build_'+stamp+'.log')
-    result=dict(status='failed',backend='deepep-ascend',npu_tests_run=False,compiler_archive_sha256=PACKAGE['sha256'])
+    result=dict(status='failed',backend='deepep-ascend',npu_tests_run=False,
+                compiler_archive_sha256=PACKAGE['compiler_archive_sha256'],build_inputs_sha256=PACKAGE['sha256'])
+    if checkpoint: result['resumed_from']=dict(stage=checkpoint['failed_stage'],log=checkpoint['log'])
     stage='download_compiler_archive'
     signal.alarm(1450)
     with log_path.open('xb') as log:
@@ -47,11 +57,11 @@ def main():
             assert p.returncode==0, 'command_exit_'+str(p.returncode)
             return output.decode().strip() if capture else None
         try:
-            archive=cache/'gcc13-packages.tar'
+            archive=cache/'gcc13-build-inputs.tar'
             if not archive.exists():
-                incoming=cache/'gcc13-packages.incoming'
+                incoming=cache/'gcc13-build-inputs.incoming'
                 opener=urllib.request.build_opener(urllib.request.ProxyHandler({}))
-                with opener.open('http://141.62.19.18:24862/gcc13-packages.tar',timeout=30) as source,incoming.open('xb') as output:
+                with opener.open('http://141.62.19.18:24862/gcc13-build-inputs.tar',timeout=30) as source,incoming.open('xb') as output:
                     assert source.status==200 and int(source.headers['Content-Length'])==PACKAGE['size']
                     shutil.copyfileobj(source,output,1024*1024)
                 incoming.rename(archive)
@@ -69,10 +79,14 @@ def main():
                 assert path.stat().st_size==item['size']
                 with path.open('rb') as source: assert hashlib.file_digest(source,'sha256').hexdigest()==item['sha256']
             stage='install_offline_toolchain'
-            assert not TOOL.exists(), 'existing_toolchain_requires_inspection'
-            explicit=cache/'explicit-local.txt'
-            explicit.write_text('@EXPLICIT\n'+'\n'.join((cache/item['fn']).as_uri() for item in manifest['packages'])+'\n')
-            run(['/home/anaconda3/bin/conda','create','--offline','--yes','--no-default-packages','--prefix',TOOL,'--file',explicit],timeout=240)
+            if TOOL.exists():
+                assert checkpoint, 'existing_toolchain_requires_inspection'
+                installed=json.loads((TOOL/'arcvexa-source.json').read_text())
+                assert installed['compiler']=='13.4.0' and installed['archive_sha256']==PACKAGE['compiler_archive_sha256']
+            else:
+                explicit=cache/'explicit-local.txt'
+                explicit.write_text('@EXPLICIT\n'+'\n'.join((cache/item['fn']).as_uri() for item in manifest['packages'])+'\n')
+                run(['/home/anaconda3/bin/conda','create','--offline','--yes','--no-default-packages','--prefix',TOOL,'--file',explicit],timeout=240)
             compiler=TOOL/'bin/aarch64-conda-linux-gnu-c++'
             assert compiler.is_file()
             env=dict(os.environ,PATH=str(TOOL/'bin')+':'+str(PYTHON.parent)+':'+os.environ.get('PATH',''),
@@ -86,7 +100,20 @@ def main():
             run([compiler,'-std=c++20','-x','c++','-','-o',build/'format-gcc13'],data=b'#include <format>\nint main(){return std::format("{}",7)!="7";}\n',env=env)
             run([build/'format-gcc13'],env=env)
             result.update(cxx20_format_passed=True,compiler=str(compiler),compiler_version=run([compiler,'--version'],env=env,capture=True).splitlines()[0])
-            (TOOL/'arcvexa-source.json').write_text(json.dumps(dict(archive_sha256=PACKAGE['sha256'],compiler='13.4.0')))
+            (TOOL/'arcvexa-source.json').write_text(json.dumps(dict(archive_sha256=PACKAGE['compiler_archive_sha256'],compiler='13.4.0')))
+            stage='repair_python_build_tools'
+            build_wheels=json.loads((cache/'build-wheels.json').read_text())['wheels']
+            assert {(item['name'],item['version']) for item in build_wheels}=={('setuptools','79.0.1'),('wheel','0.47.0')}
+            for item in build_wheels:
+                path=cache/item['filename']
+                assert Path(item['filename']).name==item['filename'] and path.stat().st_size==item['size']
+                with path.open('rb') as stream: assert hashlib.file_digest(stream,'sha256').hexdigest()==item['sha256']
+            run([PYTHON,'-I','-m','pip','install','--no-index','--no-deps','--force-reinstall',
+                 *[cache/item['filename'] for item in build_wheels]],env=env,timeout=90)
+            stage='verify_python_build_backend'
+            verify='import importlib.metadata as m,json,setuptools,setuptools.build_meta,wheel; assert setuptools.__version__=="79.0.1" and m.version("wheel")=="0.47.0"; print(json.dumps(dict(setuptools=setuptools.__version__,setuptools_file=setuptools.__file__,wheel_file=wheel.__file__)))'
+            result['python_build_tools']=json.loads(run([PYTHON,'-I','-B','-c',verify],env=env,capture=True))
+            result['python_build_backend_import_passed']=True
             stage='verify_backend_revision'
             source=ROOT/'third_party/DeepEP-Ascend'
             revision=run(['git','rev-parse','HEAD'],cwd=source,capture=True)
@@ -95,14 +122,19 @@ def main():
             assert not run(['git','status','--porcelain'],cwd=source,capture=True)
             wheel_dir=ROOT/'.arcvexa/packages/ep64-deepep'
             wheel_dir.mkdir(parents=True,exist_ok=True)
-            assert not list(wheel_dir.glob('*.whl'))
             stage='build_deepep_wheel'
-            run([PYTHON,'-m','pip','wheel','--no-index','--no-deps','--no-build-isolation','--wheel-dir',wheel_dir,source],
-                env=env,timeout=900,cann=True)
+            existing=list(wheel_dir.glob('*.whl'))
+            if existing:
+                assert checkpoint and len(existing)==1 and checkpoint.get('wheel')==str(existing[0])
+                with existing[0].open('rb') as stream: assert hashlib.file_digest(stream,'sha256').hexdigest()==checkpoint['wheel_sha256']
+            else:
+                run([PYTHON,'-m','pip','wheel','--no-index','--no-deps','--no-build-isolation','--wheel-dir',wheel_dir,source],
+                    env=env,timeout=900,cann=True)
             wheels=list(wheel_dir.glob('*.whl'))
             assert len(wheels)==1
             wheel=wheels[0]
             with wheel.open('rb') as stream: wheel_hash=hashlib.file_digest(stream,'sha256').hexdigest()
+            result.update(wheel=str(wheel),wheel_sha256=wheel_hash)
             target=PYTHON.parent.parent/'lib/arcvexa/backends/deepep-ascend'
             stage='install_deepep_wheel'
             run([PYTHON,'-m','pip','install','--no-index','--no-deps','--upgrade','--target',target,wheel],env=env,timeout=90,cann=True)
@@ -115,7 +147,7 @@ def main():
         except Exception as error:
             result.update(failed_stage=stage,error_type=type(error).__name__,reason=str(error) if isinstance(error,AssertionError) else 'see_saved_log')
     text=log_path.read_text(errors='replace')
-    diagnostics=[line[:240] for line in text.splitlines() if re.search(r'error:|fatal error|ImportError|RuntimeError|GLIBCXX|CondaError',line)
+    diagnostics=[line[:240] for line in text.splitlines() if re.search(r'error:|fatal error|ImportError|ModuleNotFoundError|RuntimeError|GLIBCXX|CondaError',line)
                  and not re.search(r'password|secret|Authorization|PRIVATE KEY',line,re.I)]
     if result['status']!='passed': result['error_excerpt']=diagnostics[-5:]
     shutil.copyfile(log_path,ROOT/'run/scripts/ep64-deepep-build_final.log')

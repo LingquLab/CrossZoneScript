@@ -16,17 +16,20 @@ from ep64_server_transfer import SERVER
 
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--args-file',type=Path,help='Bridge 参数 JSON；仅支持 hosts，默认仅 180')
+    parser.add_argument('--args-file',type=Path,help='Bridge 参数 JSON；支持 hosts/resume，默认仅 180、resume 关闭')
     parser.add_argument('--hosts',nargs='+',choices=HOSTS,default=[HOSTS[0]],help='目标主机；默认先构建 180')
+    parser.add_argument('--resume',action='store_true',help='复用已只读核实的失败构建及完整工具链；默认关闭')
     args=parser.parse_args()
     if args.args_file:
         config=json.loads(args.args_file.read_text(encoding='utf-8'))
-        assert isinstance(config,dict) and not set(config)-{'hosts'}
+        assert isinstance(config,dict) and not set(config)-{'hosts','resume'}
         args.hosts=config.get('hosts',args.hosts)
+        args.resume=config.get('resume',args.resume)
+    assert type(args.resume) is bool
     assert isinstance(args.hosts,list) and args.hosts and len(set(args.hosts))==len(args.hosts) and set(args.hosts)<=set(HOSTS)
     base,scripts=Path.cwd(),Path(__file__).resolve().parent
     context=json.loads((base/'arcvexa-green-deploy-context.json').read_text(encoding='utf-8'))
-    package=json.loads((base/'ep64-cxx-package.json').read_text(encoding='utf-8'))
+    package=json.loads((base/'ep64-build-inputs-package.json').read_text(encoding='utf-8'))
     assert package['status']=='passed' and package['compiler']=='13.4.0' and package['glibc_target']=='2.28'
     key=next(p for p in (Path(context['private_key_path']).parent/'npass_id_rsa',base/'npass_id_rsa',
                         Path.home()/'.ssh/npass_id_rsa',Path.home()/'npass_id_rsa') if p.is_file())
@@ -35,9 +38,9 @@ def main():
     env=dict(os.environ)
     env['PATH']=str(Path(ssh).parent)+os.pathsep+env.get('PATH','')
     bindings=dict(DIGEST=package['sha256'],SIZE=package['size'],ALLOWED=args.hosts,ARCHIVE=package['archive'],
-                  RESOURCE='/gcc13-packages.tar',PORT=24862,LIFETIME=1700)
+                  RESOURCE='/gcc13-build-inputs.tar',PORT=24862,LIFETIME=1700)
     server_code='\n'.join(name+'='+repr(value) for name,value in bindings.items())+'\n'+SERVER
-    remote=('PACKAGE='+repr({key:package[key] for key in ('sha256','size')})+'\n'+
+    remote=('RESUME='+repr(args.resume)+'\nPACKAGE='+repr({key:package[key] for key in ('sha256','size','compiler_archive_sha256')})+'\n'+
             (scripts/'ep64_backend_build_remote.py').read_text(encoding='utf-8')).encode()
     closed=False
     results=[]
