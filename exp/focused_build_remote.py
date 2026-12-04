@@ -16,6 +16,7 @@ CANN = Path('/home/Ascend/cann-9.2.0')
 COMMIT = '1f4270483ebff5553207bbd819223aee625cec85'
 RESUME_MODE = globals().get('RESUME_MODE', '')
 RESUMING = RESUME_MODE in ('env', 'math')
+CXX17_HARNESS = globals().get('CXX17_HARNESS', False)
 CPP = r'''
 #include <hccl/hccl.h>
 #include <pybind11/pybind11.h>
@@ -35,6 +36,12 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     deep_gemm::mega_moe::register_apis(m);
 }
 '''
+if CXX17_HARNESS:
+    CPP = CPP.replace('    deep_gemm::mega_moe::register_apis(m);',
+        '    deep_gemm::mega_moe::register_apis(m);\n'
+        '    m.def("_clock_benchmark_device_cxx17", [] {\n'
+        '        deep_gemm::jit->default_compiler_options.extra_bisheng_flags.emplace_back("-std=c++17");\n'
+        '    });')
 SETUP = r'''
 import os
 from pathlib import Path
@@ -62,10 +69,11 @@ setup(name='exp-clock-pr1-harness', version='0.0.0',
 def main():
     folder = ROOT / 'run/scripts'
     stamp = datetime.datetime.now().strftime('%Y%m%d_%H%M%S')
-    receipt = folder / 'pr1-clock-focused-build-result.json'
+    receipt = folder / ('pr1-clock-focused-cxx17-build-result.json' if CXX17_HARNESS else 'pr1-clock-focused-build-result.json')
     log_path = folder / ('pr1-clock-focused-build-' + stamp + '.log')
     report = dict(status='failed', phase='exp_pr1_clock_focused_build', commit=COMMIT,
                   npu_tests_run=False, full_package_built=False, full_package_imported=False, log=str(log_path))
+    report['device_cxx_standard'] = 'c++17' if CXX17_HARNESS else 'c++20'
     stage = 'verify_previous_effects'
     with log_path.open('xb') as log:
         def run(argv, env=None, cwd=ROOT, timeout=90, capture=False):
@@ -92,6 +100,10 @@ def main():
         try:
             previous = json.loads((folder / 'pr1-build-result.json').read_text())
             assert previous['status'] == 'failed' and previous['failed_stage'] == 'build_wheel'
+            if CXX17_HARNESS:
+                probe = json.loads((folder / 'clock-jit-toolchain-probe.json').read_text())
+                assert probe['status'] == 'passed' and probe['selected_variant'] == 'system_cxx17'
+                assert probe['selected_extra_flags'] == ['-std=c++17']
             if receipt.exists():
                 assert RESUMING, 'prior_focused_build_inspect_first'
                 prior = json.loads(receipt.read_text())
@@ -104,7 +116,7 @@ def main():
                 assert not RESUMING, 'missing_expected_resume_receipt'
             assert run(['git', 'rev-parse', 'HEAD'], capture=True) == COMMIT
             assert not run(['git', 'status', '--porcelain'], capture=True), 'source_dirty'
-            base = ROOT / '.exp-validation/clock-focused'
+            base = ROOT / ('.exp-validation/clock-focused-cxx17' if CXX17_HARNESS else '.exp-validation/clock-focused')
             assert RESUMING or not base.exists(), 'existing_focused_directory_inspect_first'
             base.mkdir(exist_ok=RESUMING)
             if RESUMING:
@@ -132,7 +144,7 @@ def main():
             (mega / '__init__.py').write_text('', encoding='utf-8')
             (package / '__init__.py').write_text(
                 'import torch\nimport torch_npu\nfrom . import _C\n'
-                + '_C.init(' + repr('pr1-clock-only-' + COMMIT) + ', '
+                + '_C.init(' + repr('pr1-clock-only-' + COMMIT + ('-cxx17' if CXX17_HARNESS else '')) + ', '
                 + repr(str(ROOT / 'deep_gemm')) + ')\n', encoding='utf-8')
             (base / 'clock_binding.cpp').write_text(CPP, encoding='utf-8')
             (base / 'setup.py').write_text(SETUP, encoding='utf-8')
@@ -168,6 +180,30 @@ def main():
                           binary=str(binaries[0]), binary_sha256=hashlib.sha256(binaries[0].read_bytes()).hexdigest(),
                           cann_root=str(CANN), binding_sha256=hashlib.sha256(CPP.encode()).hexdigest(),
                           scope='original_clock_api_via_private_harness_no_full_package')
+            if CXX17_HARNESS:
+                stage = 'single_device_jit_compile_load'
+                inventory = dict(version=1, defaults=dict(devices=[0], probe_timeout_seconds=12),
+                                 environments=[dict(name='clock-jit-local', ssh='local')])
+                def occupancy():
+                    p = subprocess.run(['python3', '-B', '-c', STATUS_SOURCE, '-'],
+                        input=json.dumps(inventory).encode(), stdout=subprocess.PIPE, stderr=log, timeout=60)
+                    log.write(p.stdout)
+                    data = json.loads(p.stdout)
+                    assert p.returncode == 0 and data.get('safe_to_use') is True, 'device0_not_confirmed_idle'
+                    return data['safe_to_use']
+                report['device0_idle_before_jit'] = occupancy()
+                report['jit_device_initialization_performed'] = True
+                try:
+                    run([PYTHON, '-B', '-c',
+                        'import torch,torch_npu; from exp_clock_pr1 import _C; '
+                        'torch.npu.set_device(0); _C._clock_benchmark_device_cxx17(); '
+                        '_C._clock_align_warmup(); torch.npu.synchronize(); torch.npu.empty_cache(); '
+                        'print("CLOCK_JIT_CXX17_COMPILE_LOAD_PASSED")'],
+                        env=env, cwd=base, timeout=180)
+                    report['single_device_jit_compile_load_passed'] = True
+                finally:
+                    report['device0_idle_after_jit'] = occupancy()
+                report['device_kernels_launched'] = False
             (base / 'manifest.json').write_text(json.dumps(report, indent=2), encoding='utf-8')
         except Exception as exc:
             report.update(status='failed', failed_stage=stage, error_type=type(exc).__name__,
