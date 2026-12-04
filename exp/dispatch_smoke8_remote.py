@@ -12,8 +12,12 @@ import subprocess
 ROOT = Path('/home/c00996840/ai/exp')
 CANN93_MODE = globals().get('CANN93_MODE', False)
 MIXED_RUNTIME = globals().get('CANN93_BUILD_CANN92_RUNTIME', False)
+PRELOAD_OPAPI = globals().get('HYBRID_PRELOAD_OPAPI', False)
 assert not MIXED_RUNTIME or CANN93_MODE
+assert not PRELOAD_OPAPI or MIXED_RUNTIME
 BASE_NAME = 'dispatch-ab-cann93-cann92-runtime' if MIXED_RUNTIME else ('dispatch-ab-cann93' if CANN93_MODE else 'dispatch-ab')
+if PRELOAD_OPAPI:
+    BASE_NAME += '-preload'
 BASE = ROOT / '.exp-validation' / BASE_NAME
 CANN = '/mnt/share/chenxu/cann-9.3.0' if CANN93_MODE else '/home/Ascend/cann-9.2.0'
 RUNTIME = '/home/Ascend/cann-9.2.0' if MIXED_RUNTIME else CANN
@@ -25,6 +29,8 @@ PYTHON = '/home/anaconda3/envs/arc-vexa/bin/python'
 
 def main():
     receipt_name = 'dispatch-ab-smoke8-cann93-cann92-runtime-result.json' if MIXED_RUNTIME else ('dispatch-ab-smoke8-cann93-result.json' if CANN93_MODE else 'dispatch-ab-smoke8-result.json')
+    if PRELOAD_OPAPI:
+        receipt_name = receipt_name.replace('-result.json', '-preload-result.json')
     receipt = ROOT / 'run/scripts' / receipt_name
     assert not receipt.exists() and not BASE.exists(), 'prior_smoke_requires_inspection'
     backend = json.loads((BACKEND / 'manifest.json').read_text())
@@ -44,11 +50,18 @@ def main():
         assert previous['inspection_complete'] and previous['all_two_devices_idle_after']
         assert [row['collective_passed'] for row in previous['probe_results']] == [False, True]
         assert hashlib.sha256((Path(RUNTIME) / 'lib64/libhcomm.so').read_bytes()).hexdigest() == 'a84d76e3d408cfcdbff2662823cd3b049b7ea638eb8ed421f22f052efb46d6c8'
+    if PRELOAD_OPAPI:
+        previous = json.loads((ROOT / 'run/scripts/dispatch-ab-smoke8-cann93-cann92-runtime-result.json').read_text())
+        assert previous['status'] == 'failed' and previous['rank_stages'] == ['import']
+        assert previous['npu_tests_run'] is False and previous['all_8_devices_idle_after']
+        assert 'unexpected_runtime_library_path' in previous['error_excerpt'][0]
     BASE.mkdir()
     for name, source in [('dispatch_ab_bench.py', WORKER_SOURCE), ('dispatch_profile.py', PROFILE_SOURCE),
                          ('check_npu_status.py', STATUS_SOURCE)]:
         (BASE / name).write_text(source, encoding='utf-8')
     run_prefix = 'dispatch-ab-smoke8-cann93-cann92rt-' if MIXED_RUNTIME else ('dispatch-ab-smoke8-cann93-' if CANN93_MODE else 'dispatch-ab-smoke8-')
+    if PRELOAD_OPAPI:
+        run_prefix += 'preload-'
     run_id = run_prefix + datetime.datetime.now().strftime('%Y%m%d_%H%M%S')
     output = ROOT / 'run' / run_id
     output.mkdir()
@@ -59,7 +72,7 @@ def main():
                                expert_alignment=256, lead_us=200000),
                   backend_binary_sha256=backend['binary_sha256'], backend_patch_sha256=backend['patch_sha256'],
                   clock_binary_sha256=clock['binary_sha256'], cann_root=CANN, runtime_cann_root=RUNTIME,
-                  mixed_build_runtime=MIXED_RUNTIME)
+                  mixed_build_runtime=MIXED_RUNTIME, preload_opapi=PRELOAD_OPAPI)
     stage = 'preflight_occupancy'
     def checkpoint():
         receipt.write_text(json.dumps(report, indent=2), encoding='utf-8')
@@ -75,7 +88,7 @@ def main():
         report['preflight'] = occupancy(120)
         checkpoint()
         assert report['preflight']['safe_to_use'], 'devices_busy_or_unknown_no_test_started'
-        port = 29787 if MIXED_RUNTIME else (29783 if CANN93_MODE else 29781)
+        port = 29788 if PRELOAD_OPAPI else (29787 if MIXED_RUNTIME else (29783 if CANN93_MODE else 29781))
         with socket.socket() as sock:
             sock.bind(('127.0.0.1', port))
         libs = TOOL + '/lib:/home/anaconda3/envs/arc-vexa/lib:' + RUNTIME + '/lib64:/usr/lib64:/usr/local/Ascend/driver/lib64/driver:/usr/local/Ascend/driver/lib64/common'
@@ -96,12 +109,28 @@ def main():
             '--warmup', '1', '--iterations', '2', '--profile-kernels', '--backend-site', str(BACKEND / 'site')]
         if MIXED_RUNTIME:
             command += ['--expected-runtime-root', RUNTIME]
+        if PRELOAD_OPAPI:
+            command += ['--preload-opapi']
+            stage = 'verify_runtime_import_before_device_initialization'
+            index = command.index(PYTHON)
+            probe_code = ('import ctypes,json,pathlib,torch,torch_npu; '
+                'opapi=ctypes.CDLL(' + repr(RUNTIME + '/lib64/libopapi.so') + ',mode=ctypes.RTLD_GLOBAL); '
+                'import deep_ep,exp_clock_pr1; from dispatch_ab_bench import loaded_runtime_libraries; '
+                'print(json.dumps(loaded_runtime_libraries(pathlib.Path(' + repr(RUNTIME) + '))))')
+            with (output / 'runtime-import-preflight.log').open('xb') as log:
+                probe = subprocess.run(command[:index] + [PYTHON, '-B', '-c', probe_code],
+                    stdout=subprocess.PIPE, stderr=log, cwd=BASE, timeout=90)
+                log.write(probe.stdout)
+            assert probe.returncode == 0, 'runtime_import_preflight_failed'
+            report['loaded_runtime_libraries_before_jit'] = json.loads(probe.stdout)
         if CANN93_MODE:
             stage = 'single_device_jit_compile_load'
             # 复用同一套命令内环境；只进行编译加载，不启动时钟设备 kernel。
             index = command.index(PYTHON)
             jit_command = command[:index] + [PYTHON, '-B', '-c',
-                'import torch,torch_npu; from exp_clock_pr1 import _C; '
+                'import torch,torch_npu; '
+                + ('import ctypes; opapi=ctypes.CDLL(' + repr(RUNTIME + '/lib64/libopapi.so') + ',mode=ctypes.RTLD_GLOBAL); ' if PRELOAD_OPAPI else '')
+                + 'from exp_clock_pr1 import _C; '
                 'torch.npu.set_device(0); _C._clock_benchmark_device_cxx17(); '
                 '_C._clock_align_warmup(); torch.npu.synchronize(); torch.npu.empty_cache(); print("jit_load_passed")']
             report['jit_device_initialization_performed'] = True
@@ -161,7 +190,7 @@ def main():
         report.update(status='failed', failed_stage=stage, error_type=type(exc).__name__,
                       reason=str(exc)[:180] if isinstance(exc, AssertionError) else 'read_saved_smoke_log')
         errors = []
-        for name in ('single-device-jit.log', 'torchrun.log'):
+        for name in ('runtime-import-preflight.log', 'single-device-jit.log', 'torchrun.log'):
             path = output / name
             if path.is_file():
                 errors.extend(line[:300] for line in path.read_text(errors='replace').splitlines()

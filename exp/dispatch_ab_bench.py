@@ -1,5 +1,6 @@
 """同一后端、输入和路由下比较无时钟对齐与有时钟对齐的 dispatch/combine。"""
 import argparse
+import ctypes
 from contextlib import nullcontext
 import datetime
 import gc
@@ -18,7 +19,8 @@ def loaded_runtime_libraries(expected_root):
     libraries = {line.split()[-1] for line in Path('/proc/self/maps').read_text().splitlines()
         if line.split()[-1].startswith('/') and any(name in line.split()[-1]
             for name in ('libhcomm.so', 'libhccl.so', 'libhccl_fwk.so', 'libascendcl.so', 'libruntime.so', 'libopapi.so'))}
-    assert libraries and all(Path(name).resolve().is_relative_to(runtime_root) for name in libraries), 'unexpected_runtime_library_path'
+    outside = [name for name in libraries if not Path(name).resolve().is_relative_to(runtime_root)]
+    assert libraries and not outside, 'unexpected_runtime_library_path_' + repr(sorted(outside)[:2])
     assert all(any(Path(name).name == required for name in libraries)
                for required in ('libhcomm.so', 'libhccl.so', 'libruntime.so')), 'required_runtime_library_not_loaded'
     return [dict(path=name, sha256=hashlib.sha256(Path(name).read_bytes()).hexdigest()) for name in sorted(libraries)]
@@ -38,8 +40,11 @@ def main():
                         help='预期的后端安装目录，默认原 CANN 9.2 隔离安装')
     parser.add_argument('--expected-runtime-root', type=Path,
                         help='显式校验实际加载的 CANN 运行库目录，默认不做额外路径约束')
+    parser.add_argument('--preload-opapi', action='store_true',
+                        help='导入原生时钟扩展前加载指定运行库目录的 opapi，默认关闭，要求 --expected-runtime-root')
     args = parser.parse_args()
     assert args.iterations > 0 and args.warmup >= 0 and args.expert_alignment > 0
+    assert not args.preload_opapi or args.expected_runtime_root is not None
     rank, local, world = (int(os.environ[name]) for name in ('RANK', 'LOCAL_RANK', 'WORLD_SIZE'))
     assert world in (8, 64) and 0 <= local < 8
     args.output.mkdir(parents=True, exist_ok=True)
@@ -70,6 +75,8 @@ def main():
             import torch_npu.profiler
         import torch.distributed as dist
         import deep_ep
+        if args.preload_opapi:
+            opapi_handle = ctypes.CDLL(str(args.expected_runtime_root / 'lib64/libopapi.so'), mode=ctypes.RTLD_GLOBAL)
         from exp_clock_pr1 import _C
         from exp_clock_pr1.mega.clock_align import ClockAlign
         assert Path(deep_ep.__file__).resolve().parent.parent == args.backend_site.resolve(), 'unexpected_deepep_install'
