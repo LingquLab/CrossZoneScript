@@ -39,6 +39,7 @@ ACTIONS = {'focused-build': ('focused_build_remote.py', 1100),
            'install-weekly93-180': ('weekly93_install_remote.py', 3300),
            'inspect-aicpu-cann93': ('inspect_cann93_aicpu_remote.py', 180),
            'probe-collective-cann93': ('probe_cann93_collective_remote.py', 900),
+           'probe-collective-weekly93': ('probe_cann93_collective_remote.py', 900),
            'inspect-hybrid-loader': ('inspect_hybrid_loader_remote.py', 360),
            'dispatch-ep64': ('dispatch_ep64_remote.py', 1650),
            'inspect-jit': ('inspect_jit_remote.py', 90),
@@ -74,10 +75,12 @@ def main():
         source = b'HYBRID_INSPECTION=True\nTOOLKIT_INSPECTION=True\n' + source
     elif action == 'inspect-hybrid-smoke-failure':
         source = b'HYBRID_INSPECTION=True\n' + source
-    elif action == 'probe-collective-cann93':
+    elif action in ('probe-collective-cann93', 'probe-collective-weekly93'):
         scripts = Path(__file__).resolve().parent
         prefix = 'WORKER_SOURCE=' + repr((scripts / 'cann93_collective_worker.py').read_text(encoding='utf-8')) + '\n'
         prefix += 'STATUS_SOURCE=' + repr((scripts.parent / 'arcvexa/diagnostics/check_npu_status.py').read_text(encoding='utf-8')) + '\n'
+        if action == 'probe-collective-weekly93':
+            prefix += 'WEEKLY93_MODE=True\n'
         source = prefix.encode() + source
     elif action == 'build-cann93':
         scripts = Path(__file__).resolve().parent

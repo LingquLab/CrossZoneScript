@@ -12,6 +12,7 @@ import subprocess
 ROOT = Path('/home/c00996840/ai/exp')
 PYTHON = '/home/anaconda3/envs/arc-vexa/bin/python'
 TOOL = '/home/c00996840/ai/ArcVexa/.arcvexa/toolchains/gcc13'
+WEEKLY93_MODE = globals().get('WEEKLY93_MODE', False)
 
 
 def tail(path, limit=4194304):
@@ -21,15 +22,15 @@ def tail(path, limit=4194304):
 
 
 def main():
-    receipt = ROOT / 'run/scripts/cann93-collective-probe-result.json'
+    receipt = ROOT / ('run/scripts/weekly93-collective-probe-result.json' if WEEKLY93_MODE else 'run/scripts/cann93-collective-probe-result.json')
     assert not receipt.exists(), 'prior_collective_probe_requires_inspection'
-    output = ROOT / 'run' / ('cann93-collective-probe-' + datetime.datetime.now().strftime('%Y%m%d_%H%M%S'))
+    output = ROOT / 'run' / (('weekly93-collective-probe-' if WEEKLY93_MODE else 'cann93-collective-probe-') + datetime.datetime.now().strftime('%Y%m%d_%H%M%S'))
     output.mkdir()
     worker = output / 'collective_worker.py'
     worker.write_text(WORKER_SOURCE)
     checker = output / 'check_npu_status.py'
     checker.write_text(STATUS_SOURCE)
-    result = dict(status='failed', phase='cann93_base_collective_diagnostic', output=str(output),
+    result = dict(status='failed', phase='weekly93_base_collective_validation' if WEEKLY93_MODE else 'cann93_base_collective_diagnostic', output=str(output),
         devices=[0, 1], probe_results=[], npu_tests_run=False, processes_terminated=False)
 
     def occupancy(wait):
@@ -42,10 +43,18 @@ def main():
                     devices=[dict(id=d['id'], state=d['state']) for e in row['environments'] for d in e['devices']])
 
     try:
+        cases = [('cann93', '/mnt/share/chenxu/cann-9.3.0'), ('cann92_control', '/home/Ascend/cann-9.2.0')]
+        if WEEKLY93_MODE:
+            install = json.loads((ROOT / 'run/scripts/weekly93-install180-result.json').read_text())
+            assert install['status'] == 'passed' and install['toolkit_installed'] and install['ops_installed']
+            assert install['cann_root'] == '/home/c00996840/pkg/cann-9.3.0'
+            library = Path(install['cann_root']) / 'lib64/libhcomm.so'
+            assert hashlib.sha256(library.read_bytes()).hexdigest() == install['key_files_sha256']['lib64/libhcomm.so']
+            cases = [('weekly93', install['cann_root'])]
         result['preflight'] = occupancy(120)
         assert result['preflight']['safe_to_use'], 'two_devices_busy_or_unknown'
         kernels = []
-        for root in (Path('/mnt/share/chenxu/cann-9.3.0'), Path('/home/Ascend/cann-9.2.0')):
+        for root in [Path(cann) for _, cann in cases]:
             found = set()
             for pattern in ('lib64/*/libccl_kernel.so', 'aarch64-linux/lib64/*/libccl_kernel.so',
                             'lib64/*/*/libccl_kernel.so', 'aarch64-linux/lib64/*/*/libccl_kernel.so'):
@@ -55,12 +64,12 @@ def main():
                 kernels.append(dict(path=str(path), bytes=len(raw), sha256=hashlib.sha256(raw).hexdigest(),
                     has_uniqueid_ext_header_check=b'uniqueId ext header mismatch' in raw))
         result['sdk_aicpu_kernel_candidates'] = kernels
-        for label, cann in [('cann93', '/mnt/share/chenxu/cann-9.3.0'), ('cann92_control', '/home/Ascend/cann-9.2.0')]:
+        for label, cann in cases:
             before = occupancy(0)
             assert before['safe_to_use'], 'devices_not_idle_before_' + label
             folder = output / label
             folder.mkdir()
-            port = 29785 if label == 'cann93' else 29786
+            port = 29791 if WEEKLY93_MODE else (29785 if label == 'cann93' else 29786)
             with socket.socket() as sock:
                 sock.bind(('127.0.0.1', port))
             libs = TOOL + '/lib:/home/anaconda3/envs/arc-vexa/lib:' + cann + '/lib64'
@@ -114,13 +123,28 @@ def main():
             assert not row['timed_out'] and not row['forced_kill'], 'probe_process_timeout_cleanup_unconfirmed'
             assert row['after']['safe_to_use'], 'device_occupancy_not_idle_after_probe'
             assert len(ranks) == 2 and not any(r['process_still_present'] for r in ranks), 'rank_process_exit_unconfirmed'
+            if WEEKLY93_MODE:
+                assert row['collective_passed'], 'weekly93_base_collective_failed'
+                assert all(Path(lib['path']).resolve().is_relative_to(Path(cann).resolve())
+                           for rank in ranks for lib in rank['loaded_libraries']), 'weekly93_runtime_library_mismatch'
         result.update(status='passed', inspection_complete=True,
-            diagnostic_only=True, all_two_devices_idle_after=result['probe_results'][-1]['after']['safe_to_use'])
+            diagnostic_only=not WEEKLY93_MODE, all_two_devices_idle_after=result['probe_results'][-1]['after']['safe_to_use'])
     except Exception as exc:
         result.update(status='failed', error_type=type(exc).__name__,
             reason=str(exc)[:160] if isinstance(exc, AssertionError) else 'read_saved_collective_probe_log')
     receipt.write_text(json.dumps(result, indent=2))
-    print(json.dumps(result))
+    if WEEKLY93_MODE and result['status'] != 'passed':
+        exported = {k:result[k] for k in ('status', 'phase', 'output', 'reason', 'error_type', 'npu_tests_run') if k in result}
+        exported['probes'] = [dict(profile=row['profile'], collective_passed=row.get('collective_passed'),
+            torchrun_exit_code=row.get('torchrun_exit_code'),
+            rank_stages=[r['stage'] for r in row.get('ranks', [])],
+            cleanup_completed=sum(r.get('cleanup_completed') is True for r in row.get('ranks', [])),
+            idle_after=row.get('after', {}).get('safe_to_use'),
+            errors=row.get('error_excerpt', [])[:1], device_errors=row.get('device_error_excerpt', [])[:2])
+            for row in result['probe_results']]
+    else:
+        exported = result
+    print(json.dumps(exported))
     return 0 if result['status'] == 'passed' else 1
 
 
