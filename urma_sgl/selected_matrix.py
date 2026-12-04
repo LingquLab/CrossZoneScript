@@ -202,7 +202,7 @@ def options_for(case, bootstrap, port):
             "--builders", builder, "--packs", str(pack), "--batches", "16", "--qps", "16:8"]
 
 
-def run_matrix(hosts, secret, state, deadline):
+def run_matrix(hosts, secret, state, deadline, check_before_case=True):
     with ThreadPoolExecutor(max_workers=8) as launches, ThreadPoolExecutor(max_workers=8) as probes:
         def fanout(pool, function, *args):
             return [pool.submit(execute, host, secret, function, *args) for host in hosts]
@@ -220,14 +220,16 @@ def run_matrix(hosts, secret, state, deadline):
             current = state["pending"]
             recovered = current is not None
             if not recovered:
-                rows = inspect("")
-                if any(row.get("busy") or row.get("unknown") or row.get("status") for row in rows):
-                    if rows != previous:
-                        event(stage="waiting_idle", case=number, nodes=rows)
-                        previous = rows
-                    time.sleep(5)
-                    continue
-                previous = None
+                if check_before_case or state.get("wait_after_interrupt"):
+                    rows = inspect("")
+                    if any(row.get("busy") or row.get("unknown") or row.get("status") for row in rows):
+                        if rows != previous:
+                            event(stage="waiting_idle", case=number, nodes=rows)
+                            previous = rows
+                        time.sleep(5)
+                        continue
+                    previous = None
+                    state.pop("wait_after_interrupt", None)
                 state["attempt"] += 1
                 attempt = state["attempt"]
                 label = f"{number:03d}-{attempt:05d}"
@@ -238,7 +240,7 @@ def run_matrix(hosts, secret, state, deadline):
                 options = options_for(case, hosts[0], port)
                 futures = [launches.submit(execute, host, secret, collect, i, label, name, options)
                            for i, host in enumerate(hosts)]
-                while wait(futures, timeout=3).not_done:
+                while check_before_case and wait(futures, timeout=3).not_done:
                     if has_busy(inspect(JOB + "/build/urma_sgl/urma_bench")):
                         if not state["pending"]["busy"]:
                             state["pending"]["busy"] = True
@@ -263,10 +265,10 @@ def run_matrix(hosts, secret, state, deadline):
                                               ("bandwidth_gb_s_per_rank", "alignment")}})
                 event(stage="passed", case=number, label=label)
             else:
-                busy = state["pending"]["busy"] or has_busy(inspect(""))
+                failed_validation = any(row.get("validation_failed") for row in results)
+                busy = not failed_validation and (state["pending"]["busy"] or has_busy(inspect("")))
                 lost_launch = transport_interrupted and any(row["status"] == "incomplete" for row in results)
-                definitive_error = any(row.get("validation_failed") for row in results)
-                retry = not definitive_error and (busy or interrupted(results) or lost_launch)
+                retry = not failed_validation and (busy or interrupted(results) or lost_launch)
                 detail = {"case": number, "name": name, "attempt": label,
                           "reason": "occupancy" if busy else "external_interrupt", "nodes": results}
                 if not retry:
@@ -274,13 +276,14 @@ def run_matrix(hosts, secret, state, deadline):
                     save(state)
                     return "failed"
                 state["interruptions"] += 1
+                state["wait_after_interrupt"] = True
                 event(stage="retry_when_idle", **detail)
             state["pending"] = None
             save(state)
     return "passed"
 
 
-def main():
+def main(handoff=None):
     parser = argparse.ArgumentParser()
     parser.add_argument("--args-file", type=Path, required=True)
     args = json.loads(parser.parse_args().args_file.read_text(encoding="utf-8"))
@@ -310,8 +313,12 @@ def main():
     if any(row.get("exit") != 0 for row in builds):
         print(json.dumps({"revision": PIN, "stage": "build", "nodes": builds}), file=sys.stderr)
         return 1
-    event(stage="ready", count=len(MATRIX))
-    status = run_matrix(hosts, secret, state, deadline)
+    if handoff is not None:
+        state = handoff(path, hosts, deadline)
+    event(stage="ready", count=len(MATRIX), check_before_case=handoff is None)
+    status = "failed" if state.get("failure") else run_matrix(
+        hosts, secret, state, deadline, check_before_case=handoff is None,
+    )
     report = {"revision": PIN, "workspace": JOB, "status": status, "planned": len(MATRIX),
               "completed": len(state["completed"]), "occupancy_or_external_retries": state["interruptions"]}
     if status == "passed":
