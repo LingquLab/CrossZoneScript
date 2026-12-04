@@ -11,11 +11,21 @@ import subprocess
 ROOT = Path('/home/c00996840/ai/exp')
 TOOL = Path('/home/c00996840/ai/ArcVexa/.arcvexa/toolchains/gcc13')
 CANN = Path('/home/Ascend/cann-9.2.0')
+RESUME_CANN_ENV = globals().get('RESUME_CANN_ENV', False)
 
 
 def main():
     receipt = ROOT / 'run/scripts/clock-jit-toolchain-probe.json'
-    assert not receipt.exists(), 'existing_probe_inspect_first'
+    if receipt.exists():
+        assert RESUME_CANN_ENV, 'existing_probe_inspect_first'
+        prior = json.loads(receipt.read_text())
+        assert prior['status'] == 'failed' and prior['npu_tests_run'] is False
+        assert all('cannot find ASCEND_HOME_PATH' in error for row in prior['variants']
+                   for kernel in row['kernels'] for error in kernel['errors']), 'unexpected_prior_probe_failure'
+        archived = receipt.with_name('clock-jit-toolchain-probe-prior-' + datetime.datetime.now().strftime('%Y%m%d_%H%M%S') + '.json')
+        archived.write_bytes(receipt.read_bytes())
+    else:
+        assert not RESUME_CANN_ENV, 'expected_prior_probe_missing'
     previous = json.loads((ROOT / 'run/scripts/clock-ep64-run-result.json').read_text())
     assert previous['run_id'] == 'clock-pr1-ep64-20261204_203805' and previous['status'] == 'failed'
     assert previous['ranks_passed'] == 0 and previous['all_64_devices_idle_after'] is True
@@ -53,6 +63,10 @@ def main():
         row = dict(variant=label, cplus_include_path=include, extra_flags=extra, kernels=[])
         for kernel in ('sync', 'sleep'):
             command = common + extra + [str(folder / (kernel + '.asc')), '-o', str(folder / (label + '-' + kernel + '.rel.o'))]
+            command = ['bash', '-c', 'source "$1" >/dev/null || exit $?; shift; exec "$@"',
+                       'exp-clock-compile', str(CANN / 'set_env.sh'), 'env',
+                       'ASCEND_HOME_PATH=' + str(CANN), 'ASCEND_TOOLKIT_HOME=' + str(CANN),
+                       'LD_LIBRARY_PATH=' + env['LD_LIBRARY_PATH'], 'CPLUS_INCLUDE_PATH=' + include, *command]
             path = folder / (label + '-' + kernel + '.log')
             with path.open('xb') as log:
                 p = subprocess.Popen(command, env=env, cwd=folder, stdout=log, stderr=log, start_new_session=True)
