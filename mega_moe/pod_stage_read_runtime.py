@@ -9,13 +9,13 @@ from pod_common import connect
 from pod_deploy_build import REMOTE, REVISION
 
 
-def main():
+def main(clients=None):
     logging.disable(logging.CRITICAL)
     root = Path.cwd() / "urma-bench" / REVISION
     client = None
     stage = "host0_auth"
     try:
-        client = connect(0)
+        client = connect(0) if clients is None else clients[0]
         sftp = client.open_sftp()
         sftp.put(str(Path(__file__).with_name("remote_stage_read_runtime.py")), REMOTE + "/remote_stage_read_runtime.py")
         stage = "host0_prepare"
@@ -32,10 +32,11 @@ def main():
         sftp.get(REMOTE + "/runtime.tar.gz", str(archive))
         assert hashlib.sha256(archive.read_bytes()).hexdigest() == report["archive_sha256"]
         sftp.close()
-        client.close()
-        client = None
+        if clients is None:
+            client.close()
+            client = None
         stage = "host1_auth"
-        client = connect(1)
+        client = connect(1) if clients is None else clients[1]
         sftp = client.open_sftp()
         try:
             sftp.stat(REMOTE)
@@ -62,7 +63,7 @@ def main():
         print(json.dumps(result))
         return 2
     finally:
-        if client:
+        if client and clients is None:
             client.close()
 
 

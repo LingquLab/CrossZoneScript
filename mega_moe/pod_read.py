@@ -48,20 +48,23 @@ def measure_read(root, label, rows, k, submit, repeats):
             "start_spread_ns": None}
 
 
-def main(*, sweep=False):
+def main(*, sweep=False, clients=None):
     logging.disable(logging.CRITICAL)
     root = Path.cwd() / "urma-bench" / REVISION
     prefix = "read256" if sweep else "read13"
     rows, warmups, repeats = (256, 5, 20) if sweep else (13, 3, 5)
-    clients, cases = [], []
+    own_clients = clients is None
+    clients = [] if own_clients else clients
+    cases = []
     stage, label = "prerequisites", ""
     try:
         if sweep:
             smoke = json.loads((root / "read13-cases.json").read_text(encoding="utf-8"))
             assert len(smoke) == 3 and all(row["status"] == "PASS" and row["revision"] == REVISION for row in smoke)
         stage = "password_auth"
-        clients.append(connect(0))
-        clients.append(connect(1))
+        if own_clients:
+            clients.append(connect(0))
+            clients.append(connect(1))
         hosts, _, _ = credentials()
         stage = "candidate_artifact_identity"
         script = ("import json,hashlib,pathlib; r=pathlib.Path(" + repr(REMOTE) + "); "
@@ -117,8 +120,9 @@ def main(*, sweep=False):
         print(json.dumps(result, ensure_ascii=False))
         return 2
     finally:
-        for client in clients:
-            client.close()
+        if own_clients:
+            for client in clients:
+                client.close()
 
 
 if __name__ == "__main__":
