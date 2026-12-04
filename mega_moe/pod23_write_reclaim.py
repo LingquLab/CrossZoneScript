@@ -9,6 +9,7 @@ import re
 import shlex
 import subprocess
 import sys
+import time
 
 from pod23_dispatch_ub_ab import HOST, KERNEL, ROOT as AB_ROOT, RUNTIME, VARIANTS
 from pod23_read_one_wqe import INDICES
@@ -67,13 +68,34 @@ def prepare_plans():
     return plans
 
 
+def select_devices(clients, preferred, occupancy):
+    deadline = time.monotonic() + 30
+    while True:
+        occupancy.clear()
+        devices = []
+        for index, client, device in zip(INDICES, clients, preferred):
+            candidates = [device, *(other for other in range(4) if other != device)]
+            rows = scan_devices(client, candidates)
+            occupancy.append({'host_index': index, 'cards': rows})
+            if rows[-1]['state'] == 'idle':
+                devices.append(rows[-1]['device'])
+        if len(devices) == 2:
+            return devices
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise RuntimeError('NO_IDLE_CARD_PAIR')
+        time.sleep(min(5, remaining))
+
+
 def main():
     logging.disable(logging.CRITICAL)
     sys.path.insert(0, str(OLD / 'ssh-deps'))
     ROOT.mkdir(parents=True, exist_ok=True)
-    clients, cases, devices = [], [], []
-    stage, label = 'verified_read_runtime', ''
+    clients, cases, occupancy = [], [], []
+    stage, label = 'existing_write_launch_records', ''
     try:
+        assert not list(ROOT.glob('write-*-attempt.json'))
+        stage = 'verified_read_runtime'
         read, _ = json.loads((AB_ROOT / 'results.json').read_text(encoding='utf-8'))
         assert (read['revision'], read['status'], read['local_memory_kib']) == (REVISION, 'PASS', 128)
         assert read['host_indices'] == list(INDICES)
@@ -94,8 +116,12 @@ def main():
             with client.open_sftp() as sftp:
                 sftp.get_channel().settimeout(20)
                 for path in plans.values():
-                    with sftp.open(f'{RUNTIME}/{path.name}', 'wx') as stream:
-                        stream.write(path.read_bytes())
+                    remote = f'{RUNTIME}/{path.name}'
+                    try:
+                        sftp.stat(remote)
+                    except FileNotFoundError:
+                        with sftp.open(remote, 'wx') as stream:
+                            stream.write(path.read_bytes())
             expected = {**hashes, **{p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in plans.values()}}
             remote_json(client, f'''import hashlib,json,pathlib
 root = pathlib.Path({RUNTIME!r})
@@ -106,12 +132,11 @@ print(json.dumps({{'matched':True}}))
         for index, ((rows, mode), plan) in enumerate(plans.items()):
             label = plan.stem
             port = 45960 + index
-            stage = label + ':idle_and_port'
-            for client, device in zip(clients, devices):
-                row, = scan_devices(client, (device,))
-                assert row['state'] == 'idle'
+            stage = label + ':port'
             remote_json(clients[0], f"import json,socket; s=socket.socket(); s.bind(({hosts[0]!r},{port})); "
                         "s.close(); print(json.dumps({'port_available':True}))")
+            stage = label + ':device_occupancy'
+            devices = select_devices(clients, devices, occupancy)
             placement = {'host_indices': INDICES, 'devices': devices, 'revision': REVISION,
                          'kernel_sha256': read['kernel_sha256'], 'plan_sha256': hashlib.sha256(plan.read_bytes()).hexdigest()}
             with (ROOT / (label + '-attempt.json')).open('x', encoding='utf-8') as stream:
@@ -135,6 +160,7 @@ print(json.dumps({{'matched':True}}))
     except Exception as exc:
         text = saved_output(ROOT, label) if label else ''
         report = {'status': 'FAIL', 'stage': stage, 'error_type': type(exc).__name__, 'completed_cases': cases,
+                  'occupancy': occupancy,
                   'status_codes': re.findall(r'status=(-?\d+)', text)[-12:]}
         (ROOT / 'failure.json').write_text(json.dumps(report), encoding='utf-8')
         print(json.dumps(report))
