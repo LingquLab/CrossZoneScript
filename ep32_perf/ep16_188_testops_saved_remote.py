@@ -1,0 +1,2 @@
+import pathlib,json
+R=pathlib.Path('/root/deepep-build-validation/ep16-2x8p-5393d0d6fb83-host188-v1');s=json.loads((R/'installed-BS32/testops-evidence.json').read_text());names=[x['name'] for x in s['testops_libs']];print(json.dumps({'library_count':len(names),'library_names':names[:30],'tiling_names':[x for x in names if 'tiling' in x.lower()],'missing_dependencies':[x for x in s['dependencies'] if x['missing']][:4],'setenv_refs':s['setenv_refs'][:6],'no_new_probe':True},separators=(',',':')))
