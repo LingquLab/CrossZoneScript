@@ -1,5 +1,6 @@
 """Commit-pinned operational entry for kernel-internal route AllGather."""
 import argparse
+import concurrent.futures
 import json
 import logging
 from pathlib import Path
@@ -19,6 +20,39 @@ if __name__ == '__main__':
     state = Path('evidence/internal-allgather')/manifest['candidate_commit']
     state.mkdir(parents=True, exist_ok=True)
     action = options['action']
+    if action == 'access_probe':
+        probe = """import concurrent.futures,json,re,subprocess
+from pathlib import Path
+
+def one(i):
+    row={'device':i}
+    for kind in ('health','proc-mem'):
+        p=subprocess.run(['npu-smi','info','-t',kind,'-i',str(i)],capture_output=True,text=True,timeout=10)
+        if kind=='health':
+            m=re.search(r'Health Status\\s*:\\s*([^\\r\\n]+)',p.stdout)
+            row['health']=m.group(1).strip() if m and p.returncode==0 else 'indeterminate'
+        else:
+            row['occupancy']=('busy' if re.search(r'Process id\\s*:',p.stdout) else 'idle') if p.returncode==0 and 'NPU ID' in p.stdout else 'indeterminate'
+    return row
+with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool: devices=list(pool.map(one,range(8)))
+print(json.dumps({'ok':True,'authenticated':True,'devices':devices,'shared_artifact_available':Path('/mnt/share/ep64-flash-region-x/artifacts-internal-allgather/b70fe46e9ae123f8601d09cbfd28784a82b300b8/manifest.json').is_file(),'npu_work_started':False}))
+"""
+        def inspect(host):
+            try:
+                client=connect(host)
+                try:
+                    command='docker exec deepep_test /usr/local/python3.12.13/bin/python -c '+shlex.quote(probe)
+                    return dict(host=host, **execute(client,command,timeout=45))
+                finally:
+                    client.close()
+            except Exception as error:
+                return dict(host=host,authenticated=False,error=type(error).__name__)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=7) as pool:
+            rows=list(pool.map(inspect,HOSTS[1:]))
+        result=dict(results=rows, skipped_host=HOSTS[0], skipped_reason='Prior SSH authentication failed before remote command launch', npu_work_started=False)
+        (state/'access-probe.json').write_text(json.dumps(result,indent=2))
+        print(json.dumps(result))
+        sys.exit(0)
     assert action in ('build', 'diagnose', 'compile_only', 'compile_headers')
     if action == 'build':
         assert not (state/'build.started.json').exists(), 'Inspect saved build before any replay'
