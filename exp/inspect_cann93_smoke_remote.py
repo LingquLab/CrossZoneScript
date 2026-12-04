@@ -4,6 +4,7 @@ from pathlib import Path
 import re
 
 ROOT = Path('/home/c00996840/ai/exp')
+HYBRID_INSPECTION = globals().get('HYBRID_INSPECTION', False)
 
 
 def clean(line, limit=500):
@@ -18,8 +19,10 @@ def tail(path, limit):
 
 
 def main():
-    receipt = json.loads((ROOT / 'run/scripts/dispatch-ab-smoke8-cann93-result.json').read_text())
-    assert receipt['status'] == 'failed' and receipt['run_id'] == 'dispatch-ab-smoke8-cann93-20261204_224359'
+    receipt_name = 'dispatch-ab-smoke8-cann93-cann92-runtime-preload-result.json' if HYBRID_INSPECTION else 'dispatch-ab-smoke8-cann93-result.json'
+    receipt = json.loads((ROOT / 'run/scripts' / receipt_name).read_text())
+    expected = 'dispatch-ab-smoke8-cann93-cann92rt-preload-20261204_233056' if HYBRID_INSPECTION else 'dispatch-ab-smoke8-cann93-20261204_224359'
+    assert receipt['status'] == 'failed' and receipt['run_id'] == expected
     assert receipt['failed_stage'] == 'collect_smoke'
     output = Path(receipt['output'])
     assert output == ROOT / 'run' / receipt['run_id']
@@ -56,6 +59,30 @@ def main():
         torchrun_log_truncated=truncated, error_excerpt=[clean(line) for line in list(dict.fromkeys(errors))[:22]],
         ranks=ranks, plog=plog, npu_tests_restarted=False, processes_terminated=False,
         prior_all_8_devices_idle_after=receipt['all_8_devices_idle_after'])
+    if HYBRID_INSPECTION:
+        saved = [json.loads(p.read_text()) for p in sorted(output.glob('rank-*.json'))]
+        result['loaded_libraries_before_device_initialization'] = saved[0].get('loaded_runtime_libraries')
+        result['same_library_maps_across_ranks'] = all(row.get('loaded_runtime_libraries') == saved[0].get('loaded_runtime_libraries') for row in saved)
+        pid_devices = {int(pid):int(device) for pid, device in re.findall(r'\(PID:\s*(\d+),\s*Device:\s*(\d+)', log)}
+        device_errors = []
+        for pid, device in sorted(pid_devices.items())[:2]:
+            for base in (Path('/root/ascend/log/debug/device-' + str(device)), Path('/root/ascend/log/run/device-' + str(device))):
+                for path in sorted(base.glob('device-' + str(pid) + '_*'))[-3:]:
+                    if path.is_file():
+                        raw, cut = tail(path, 4194304)
+                        selected = [clean(line) for line in raw.splitlines() if '[ERROR]' in line and any(name in line for name in ('HCCL','AicpuChannel','uniqueId','libccl_kernel'))]
+                        if selected:
+                            device_errors.append(dict(path=str(path), truncated=cut, errors=list(dict.fromkeys(selected))[:6]))
+        result['device_errors'] = device_errors[:4]
+        references = []
+        for relative in ('third-party/deep-jit/include/deep_jit/backend/ascend/backend.hpp',
+                         '.exp-validation/dispatch-backend-cann93/source/third-party/deep_jit/include/deep_jit/backend/ascend/backend.hpp'):
+            path = ROOT / relative
+            rows = path.read_text().splitlines()
+            for i, line in enumerate(rows):
+                if 'ASCEND_HOME_PATH' in line:
+                    references.append(dict(path=str(path), start_line=max(0,i-8)+1, context=rows[max(0,i-8):i+36]))
+        result['jit_home_path_configuration'] = references
     (output / 'failure-inspection.json').write_text(json.dumps(result, indent=2))
     print(json.dumps(result))
     return 0
