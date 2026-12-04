@@ -26,6 +26,12 @@ def loaded_runtime_libraries(expected_root):
     return [dict(path=name, sha256=hashlib.sha256(Path(name).read_bytes()).hexdigest()) for name in sorted(libraries)]
 
 
+def balanced_routes(rank, world):
+    assert world in (8, 16, 64) and 0 <= rank < world
+    return [[(r % world) * 6 + (r // world) % 6
+             for r in range(rank * 24 + token * 6, rank * 24 + token * 6 + 6)] for token in range(4)]
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--run-id', required=True, help='唯一轮次 ID，无默认值')
@@ -35,6 +41,7 @@ def main():
     parser.add_argument('--lead-us', type=int, default=200000, help='对齐放行提前量，默认 200000 us')
     parser.add_argument('--expert-alignment', type=int, default=256, help='专家输出行对齐，默认 256，与 PR baseline 一致')
     parser.add_argument('--profile-kernels', action='store_true', help='采集逐任务 profiler CSV，默认关闭')
+    parser.add_argument('--allow-ep16', action='store_true', help='显式允许两机 16 卡诊断；默认仅允许已有 8/64 卡用例')
     parser.add_argument('--backend-site', type=Path,
                         default=Path('/home/c00996840/ai/exp/.exp-validation/dispatch-backend/site'),
                         help='预期的后端安装目录，默认原 CANN 9.2 隔离安装')
@@ -46,7 +53,7 @@ def main():
     assert args.iterations > 0 and args.warmup >= 0 and args.expert_alignment > 0
     assert not args.preload_opapi or args.expected_runtime_root is not None
     rank, local, world = (int(os.environ[name]) for name in ('RANK', 'LOCAL_RANK', 'WORLD_SIZE'))
-    assert world in (8, 64) and 0 <= local < 8
+    assert (world in (8, 64) or (world == 16 and args.allow_ep16)) and 0 <= local < 8
     args.output.mkdir(parents=True, exist_ok=True)
     path = args.output / ('rank-' + str(rank) + '.json')
     assert not path.exists(), 'existing_rank_result_no_replay'
@@ -107,8 +114,7 @@ def main():
         columns = torch.arange(5120, dtype=torch.int32, device=device)
         x = ((token_ids[:, None] % 16) * 2 + columns[None, :] % 2).to(torch.bfloat16)
         expected = (x.float() * 6).to(torch.bfloat16)
-        routes = [[(r % world) * 6 + (r // world) % 6
-                   for r in range(rank * 24 + token * 6, rank * 24 + token * 6 + 6)] for token in range(4)]
+        routes = balanced_routes(rank, world)
         topk = torch.tensor(routes, dtype=torch.int64, device=device)
         result.update(num_ai_cores=ep.get_theoretical_num_sms(world * 6, 6), input_bytes=x.numel() * x.element_size(),
                       backend_module=deep_ep.__file__, physical_domain=list(ep.get_physical_domain_size()))

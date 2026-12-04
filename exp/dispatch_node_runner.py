@@ -43,14 +43,16 @@ def main():
     parser.add_argument('--port', type=int, required=True)
     parser.add_argument('--run-id', required=True)
     parser.add_argument('--base', type=Path, required=True, help='本轮已校验的隔离脚本目录，无默认值')
-    parser.add_argument('--coordinated-start', action='store_true', help='等待八机统一放行，节点失败时协同收尾；默认关闭')
+    parser.add_argument('--coordinated-start', action='store_true', help='等待全部参与节点统一放行，节点失败时协同收尾；默认关闭')
     parser.add_argument('--rendezvous-timeout', type=int, default=60, help='周版本 torchrun rendezvous 超时秒数，默认 60')
     parser.add_argument('--collective-only', action='store_true', help='只执行纯 Torch HCCL 基础诊断，不导入 clock/DeepEP；默认关闭')
+    parser.add_argument('--business-ep16', action='store_true', help='显式执行两机业务 smoke，每组预热 1 次、采样 2 次；默认关闭')
     parser.add_argument('--execution-timeout', type=int, default=900, help='本节点 worker 执行上限秒数，默认 900；诊断用例显式设为 240')
-    parser.add_argument('--nnodes', type=int, default=8, choices=(2, 8), help='参与节点数，默认 8；两机仅用于纯 HCCL 诊断')
+    parser.add_argument('--nnodes', type=int, default=8, choices=(2, 8), help='参与节点数，默认 8；两机要求显式选择纯 HCCL 或业务 smoke')
     args = parser.parse_args()
     assert 0 <= args.node_rank < args.nnodes and args.run_id.replace('-', '').replace('_', '').isalnum()
-    assert args.collective_only or args.nnodes == 8
+    assert args.collective_only or args.nnodes == 8 or args.business_ep16
+    assert not args.business_ep16 or (WEEKLY93_MODE and args.nnodes == 2 and not args.collective_only)
     assert args.rendezvous_timeout > 0
     assert args.execution_timeout > 0
     root = Path('/home/c00996840/ai/exp')
@@ -77,7 +79,9 @@ def main():
                python, '-B', '-m', 'torch.distributed.run', '--nnodes=' + str(args.nnodes), '--nproc-per-node=8',
                '--node-rank=' + str(args.node_rank), '--master-addr=' + args.master, '--master-port=' + str(args.port),
                '--max-restarts=0', str(base / 'dispatch_ab_bench.py'), '--run-id', args.run_id, '--output', str(output),
-               '--warmup', '3', '--iterations', '20', '--profile-kernels']
+               '--warmup', '1' if args.business_ep16 else '3', '--iterations', '2' if args.business_ep16 else '20', '--profile-kernels']
+    if args.business_ep16:
+        command += ['--allow-ep16']
     if WEEKLY93_MODE:
         command.insert(command.index('--max-restarts=0'), '--rdzv-conf=timeout=' + str(args.rendezvous_timeout))
         command += ['--backend-site', str(root / '.exp-validation' / backend_name / 'site'), '--expected-runtime-root', cann]

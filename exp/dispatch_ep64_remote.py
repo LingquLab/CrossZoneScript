@@ -21,8 +21,12 @@ CANN = '/home/c00996840/pkg/cann-9.3.0' if WEEKLY93_MODE else '/home/Ascend/cann
 HOSTS = ['141.61.54.180', '141.61.54.176', '141.61.54.172', '141.61.54.168',
          '141.61.54.220', '141.61.54.216', '141.61.54.212', '141.61.54.208']
 CONTROLLER_HOST = '141.61.54.180'
+BUSINESS_TWO_HOSTS = globals().get('BUSINESS_TWO_HOSTS', False)
+assert not BUSINESS_TWO_HOSTS or (WEEKLY93_MODE and not COLLECTIVE_ONLY)
 if globals().get('COLLECTIVE_TWO_HOSTS', False):
     assert COLLECTIVE_ONLY and WEEKLY93_MODE
+    HOSTS = ['141.61.54.220', '141.61.54.216']
+if BUSINESS_TWO_HOSTS:
     HOSTS = ['141.61.54.220', '141.61.54.216']
 WORLD = len(HOSTS) * 8
 
@@ -33,16 +37,24 @@ def main():
         run_id = 'dispatch-ab-ep64-weekly93-collective-' + datetime.datetime.now().strftime('%Y%m%d_%H%M%S')
         if WORLD == 16:
             run_id = run_id.replace('collective-', 'collective16-')
+    if BUSINESS_TWO_HOSTS:
+        run_id = run_id.replace('weekly93-', 'weekly93-business16-')
     base = VALIDATION / run_id
     folder = ROOT / 'run/scripts' / run_id
     receipt = ROOT / ('run/scripts/dispatch-ab-ep64-weekly93-result.json' if WEEKLY93_MODE else 'run/scripts/dispatch-ab-ep64-result.json')
     if COLLECTIVE_ONLY:
         receipt = ROOT / ('run/scripts/weekly93-ep' + str(WORLD) + '-collective-result.json')
+    if BUSINESS_TWO_HOSTS:
+        receipt = ROOT / 'run/scripts/weekly93-ep16-business-result.json'
     folder.mkdir(exist_ok=False)
     report = dict(status='failed', phase='dispatch_combine_clock_ab_ep64', run_id=run_id,
                   tests_started=False, npu_tests_run=False, log_dir=str(folder), arcvexa_tests_restarted=False,
                   blue_hosts_used=False)
     report['hosts'] = HOSTS
+    if BUSINESS_TWO_HOSTS:
+        report.update(phase='dispatch_combine_clock_ab_ep16_smoke',
+            context=dict(ep=16, total_bs=64, tokens_per_rank=4, hidden=5120, experts=96, topk=6,
+                         dtype='bfloat16', warmup=1, iterations=2, profiler_enabled=True, ffn_executed=False))
     if COLLECTIVE_ONLY:
         report.update(phase='weekly93_base_collective_ep' + str(WORLD), business_worker_imported=False,
                       context=dict(ep=WORLD, dtype='uint8', input_bytes_per_rank=2304,
@@ -124,6 +136,13 @@ def main():
                       clock_binary_sha256=clock['binary_sha256'], backend_patch_sha256=backend['patch_sha256'],
                       backend_revision=backend['backend_revision'], cann_root=CANN,
                       full_package_built=False, host_compatibility_patch=True)
+        if BUSINESS_TWO_HOSTS:
+            recovered = json.loads((ROOT / 'run/scripts/dispatch-ab-ep64-weekly93-collective16-20261205_024735/recovered-collective-validation.json').read_text())
+            assert recovered['recovered_collective_passed'] and recovered['ranks_passed'] == recovered['cleanup_completed'] == 16
+            assert [r['host'] for r in recovered['hosts']] == HOSTS
+            stage = 'verify_failed_ep64_owned_exit'
+            report['previous_exit_checks'] = parallel('verify_failed_ep64_exit', lambda i, h: {})
+            require(report['previous_exit_checks'], 'previous_owned_processes_unconfirmed')
         stage = 'deployment_precheck'
         require(parallel('prepare', lambda i, h: dict(controller=h == CONTROLLER_HOST, backend=backend, clock=clock, collective_only=COLLECTIVE_ONLY)), 'deployment_precheck_failed')
         base.mkdir()
@@ -170,7 +189,7 @@ def main():
                 break
             assert time.monotonic() < deadline, 'devices_busy_or_unknown_no_test_started'
             time.sleep(5)
-        port = (29795 if WORLD == 16 else 29794) if COLLECTIVE_ONLY else (29793 if WEEKLY93_MODE else 29782)
+        port = 29796 if BUSINESS_TWO_HOSTS else ((29795 if WORLD == 16 else 29794) if COLLECTIVE_ONLY else (29793 if WEEKLY93_MODE else 29782))
         if HOSTS[0] == CONTROLLER_HOST:
             with socket.socket() as sock:
                 sock.bind(('0.0.0.0', port))
@@ -185,6 +204,8 @@ def main():
                 argv += ['--coordinated-start', '--rendezvous-timeout', '60']
             if COLLECTIVE_ONLY:
                 argv += ['--collective-only', '--execution-timeout', '240', '--nnodes', str(len(HOSTS))]
+            if BUSINESS_TWO_HOSTS:
+                argv += ['--business-ep16', '--execution-timeout', '420', '--nnodes', '2']
             if host != CONTROLLER_HOST:
                 argv = ['ssh', '-T', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10', 'root@' + host, shlex.join(argv)]
             with (folder / ('launch-' + host + '.log')).open('wb') as log:
@@ -259,14 +280,14 @@ def main():
             report.update(status='passed', collective_passed=True, correctness_passed=WORLD)
             summary = None
         else:
-            summary = aggregate_dispatch(ranks)
+            summary = aggregate_dispatch(ranks, world=WORLD, iterations=2 if BUSINESS_TWO_HOSTS else 20)
         metrics_path = folder / 'metrics.json'
         if summary is not None:
             metrics_path.write_text(json.dumps(summary, indent=2))
             report.update({k: v for k, v in summary.items() if k != 'per_iteration'})
             report.update(status='passed', metrics_file=str(metrics_path))
             report['performance_scope'] = dict(input_bytes_per_token=10240, input_bytes_per_rank=40960,
-            ranks=64, npu_ids_per_host=list(range(8)),
+            ranks=WORLD, npu_ids_per_host=list(range(8)),
             actual_aiv_per_rank='未采集；num_ai_cores 为后端理论核数',
             ccu_payload_bytes='未采集', loop_ms_bank='未采集',
             actual_peers_card_pairs_directions='未采集', concurrent_direction_mode='未采集',

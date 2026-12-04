@@ -1,0 +1,72 @@
+"""验证两机业务拓扑、均衡路由及原任务进程退出门禁；不调用 NPU。"""
+from collections import Counter
+import json
+from pathlib import Path
+import runpy
+import tempfile
+import unittest
+from dispatch_ab_bench import balanced_routes
+from dispatch_node_ops import verify_failed_run_exit
+
+
+class Ep16BusinessTest(unittest.TestCase):
+    def test_ep16_routes_keep_six_distinct_ranks_and_four_rows_per_expert(self):
+        counts = Counter()
+        for rank in range(16):
+            rows = balanced_routes(rank, 16)
+            self.assertEqual(len(rows), 4)
+            for row in rows:
+                self.assertEqual(len({expert // 6 for expert in row}), 6)
+                counts.update(row)
+        self.assertEqual(counts, Counter({expert:4 for expert in range(96)}))
+
+    def test_explicit_two_host_business_selects_validated_pair(self):
+        state = runpy.run_path(str(Path(__file__).with_name('dispatch_ep64_remote.py')),
+            init_globals=dict(WEEKLY93_MODE=True, BUSINESS_TWO_HOSTS=True))
+        self.assertEqual(state['HOSTS'], ['141.61.54.220', '141.61.54.216'])
+        self.assertEqual(state['WORLD'], 16)
+        self.assertFalse(state['COLLECTIVE_ONLY'])
+
+    def test_business_mode_rejects_collective_only(self):
+        with self.assertRaises(AssertionError):
+            runpy.run_path(str(Path(__file__).with_name('dispatch_ep64_remote.py')),
+                init_globals=dict(WEEKLY93_MODE=True, BUSINESS_TWO_HOSTS=True, COLLECTIVE_ONLY=True))
+
+    def fixture(self, root):
+        output = root / 'output'
+        output.mkdir()
+        run_id = 'original-failed-run'
+        (output / 'node-owner.json').write_text(json.dumps(dict(run_id=run_id, node_rank=0, torchrun_pid=200)))
+        (output / 'node-result.json').write_text(json.dumps(dict(run_id=run_id, node_rank=0, status='failed', forced_kill=False)))
+        for rank in range(8):
+            (output / ('rank-' + str(rank) + '.json')).write_text(json.dumps(dict(
+                run_id=run_id, rank=rank, pid=100 + rank, stage='construct_ep_buffer', samples=[])))
+        proc = root / 'proc'
+        proc.mkdir()
+        return output, run_id, proc
+
+    def test_exit_does_not_claim_previous_cleanup_completed(self):
+        with tempfile.TemporaryDirectory() as folder:
+            output, run_id, proc = self.fixture(Path(folder))
+            row = verify_failed_run_exit(output, run_id, proc)
+            self.assertEqual(row['live_owned_pids'], [])
+            self.assertEqual(row['previous_cleanup_completed'], 0)
+
+    def test_still_owned_process_blocks_new_probe(self):
+        with tempfile.TemporaryDirectory() as folder:
+            output, run_id, proc = self.fixture(Path(folder))
+            (proc / '100/cwd').mkdir(parents=True)
+            (proc / '100/cmdline').write_bytes(run_id.encode())
+            with self.assertRaisesRegex(AssertionError, 'still_present'):
+                verify_failed_run_exit(output, run_id, proc)
+
+    def test_unreadable_process_identity_blocks_new_probe(self):
+        with tempfile.TemporaryDirectory() as folder:
+            output, run_id, proc = self.fixture(Path(folder))
+            (proc / '100').mkdir()
+            with self.assertRaisesRegex(AssertionError, 'unconfirmed'):
+                verify_failed_run_exit(output, run_id, proc)
+
+
+if __name__ == '__main__':
+    unittest.main()

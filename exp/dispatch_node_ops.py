@@ -16,6 +16,33 @@ TOOL = Path('/home/c00996840/ai/ArcVexa/.arcvexa/toolchains/gcc13')
 PYTHON = '/home/anaconda3/envs/arc-vexa/bin/python'
 
 
+def verify_failed_run_exit(output, run_id, proc_root=Path('/proc')):
+    owner = json.loads((output / 'node-owner.json').read_text())
+    done = json.loads((output / 'node-result.json').read_text())
+    rows = [json.loads(p.read_text()) for p in output.glob('rank-*.json')]
+    assert owner['run_id'] == done['run_id'] == run_id
+    assert owner['node_rank'] == done['node_rank']
+    assert done['status'] == 'failed' and not done['forced_kill']
+    assert len(rows) == 8 and all(r['run_id'] == run_id and r['stage'] == 'construct_ep_buffer' and not r['samples'] for r in rows)
+    assert {r['rank'] for r in rows} == set(range(owner['node_rank'] * 8, (owner['node_rank'] + 1) * 8))
+    pids = {r['pid'] for r in rows} | {owner['torchrun_pid']}
+    if owner.get('owner_pid'):
+        pids.add(owner['owner_pid'])
+    for pid in pids:
+        proc = proc_root / str(pid)
+        if not proc.exists():
+            continue
+        try:
+            command = (proc / 'cmdline').read_bytes().replace(b'\0', b' ').decode(errors='replace')
+            cwd = (proc / 'cwd').resolve(strict=True)
+        except FileNotFoundError:
+            assert not proc.exists(), 'recorded_process_identity_unconfirmed'
+            continue
+        assert run_id not in command and cwd != VALIDATION / run_id, 'previous_owned_process_still_present'
+    return dict(status='passed', recorded_pids_checked=len(pids), live_owned_pids=[],
+                previous_cleanup_completed=sum(r.get('cleanup_completed') is True for r in rows))
+
+
 def main():
     action = PAYLOAD['action']
     report = dict(status='failed', action=action, npu_tests_run=False)
@@ -105,6 +132,10 @@ def main():
                 (base / 'deployment-import.log').write_bytes(p.stdout + p.stderr)
                 assert p.returncode == 0, 'backend_or_clock_import_failed_read_node_log'
                 report.update(status='passed', import_passed=True, files_verified=len(PAYLOAD['digests']))
+        elif action == 'verify_failed_ep64_exit':
+            assert WEEKLY93_MODE
+            run_id = 'dispatch-ab-ep64-weekly93-20261205_021739'
+            report.update(verify_failed_run_exit(ROOT / 'run' / run_id, run_id))
         elif action == 'verify_previous_exit':
             run_id = PAYLOAD['previous_run_id']
             assert WEEKLY93_MODE and re.fullmatch(r'dispatch-ab-ep64-weekly93-[0-9_]+', run_id)
@@ -149,7 +180,7 @@ def main():
                           and {d['id'] for d in devices} == set(range(8)), devices=devices)
         elif action == 'collect':
             run_id, index = PAYLOAD['run_id'], PAYLOAD['node_rank']
-            pattern = r'dispatch-ab-ep64-weekly93-(?:collective(?:16)?-)?[0-9_]+' if WEEKLY93_MODE else r'dispatch-ab-ep64-[0-9_]+'
+            pattern = r'dispatch-ab-ep64-weekly93-(?:(?:collective(?:16)?|business16)-)?[0-9_]+' if WEEKLY93_MODE else r'dispatch-ab-ep64-[0-9_]+'
             assert re.fullmatch(pattern, run_id) and 0 <= index < 8
             output = ROOT / 'run' / run_id
             rows = [json.loads(p.read_text()) for p in output.glob('rank-*.json')]
