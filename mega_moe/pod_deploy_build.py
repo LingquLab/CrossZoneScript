@@ -1,0 +1,95 @@
+#!/usr/bin/env python3
+"""从 origin 获取固定候选和子模块，经 SFTP 交付隔离目录并构建 Profiling OFF 版。"""
+import hashlib
+import json
+import logging
+from pathlib import Path
+import shlex
+import subprocess
+from pod_common import connect
+
+REVISION = "0f6015e4e5d41d819d054d80a073d102b1f49b83"
+TREE = "1da92bd769fd8e3744d5982049db6bd1fc566025"
+REMOTE = "/tmp/mega-moe-9892bfb4-write-" + REVISION[:8]
+
+
+def main(host_index=0):
+    logging.disable(logging.CRITICAL)
+    root = Path.cwd() / "urma-bench" / REVISION
+    root.mkdir(parents=True, exist_ok=True)
+    repo = root / "source-git"
+    stage = "git_clone"
+
+    def git(args, cwd=None, timeout=180):
+        p = subprocess.run(["git", "-c", "core.longpaths=true", *args], cwd=cwd,
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout)
+        with (root / "delivery-git.log").open("ab") as log:
+            log.write(p.stdout + p.stderr)
+        if p.returncode:
+            raise RuntimeError("GIT_FAILED")
+        return p.stdout.decode("utf-8", "replace").strip()
+
+    client = None
+    try:
+        if not repo.exists():
+            git(["clone", "--no-checkout", "--depth", "1", "--branch", "codex/mega-moe-read-merge",
+                 "https://github.com/LingquLab/TileXR.git", str(repo)])
+        if git(["remote", "get-url", "origin"], repo) != "https://github.com/LingquLab/TileXR.git":
+            raise RuntimeError("ORIGIN_MISMATCH")
+        stage = "git_exact_revision"
+        git(["fetch", "--depth", "1", "origin", REVISION], repo)
+        git(["checkout", "--detach", REVISION], repo)
+        if git(["rev-parse", "HEAD"], repo) != REVISION or git(["rev-parse", "HEAD^{tree}"], repo) != TREE:
+            raise RuntimeError("REVISION_TREE_MISMATCH")
+        stage = "submodule_fetch"
+        git(["submodule", "update", "--init", "--depth", "1", "3rdparty/spdlog", "3rdparty/picojson"], repo, 240)
+        manifest = {"revision": REVISION, "tree": TREE, "archives": []}
+        for label, path, commit, destination in [
+            ("source", repo, REVISION, "source"),
+            ("spdlog", repo / "3rdparty/spdlog", "d5275e3343c4dca4feb9fa772199181509f2a657", "source/3rdparty/spdlog"),
+            ("picojson", repo / "3rdparty/picojson", "25fc213cca61ea22b3c2e4db8def9927562ba5f7", "source/3rdparty/picojson")]:
+            if git(["rev-parse", "HEAD"], path) != commit:
+                raise RuntimeError("SUBMODULE_REVISION_MISMATCH")
+            archive = root / (label + ".tar")
+            git(["archive", "--format=tar", "--output=" + str(archive), commit], path)
+            manifest["archives"].append({"file": archive.name, "destination": destination,
+                "revision": commit, "sha256": hashlib.sha256(archive.read_bytes()).hexdigest()})
+        (root / "source-manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+        stage = "host0_password_auth"
+        client = connect(host_index)
+        sftp = client.open_sftp()
+        stage = "host0_delivery"
+        try:
+            sftp.stat(REMOTE)
+        except FileNotFoundError:
+            sftp.mkdir(REMOTE, mode=0o700)
+        for name in [x["file"] for x in manifest["archives"]] + ["source-manifest.json"]:
+            sftp.put(str(root / name), REMOTE + "/" + name)
+        sftp.put(str(Path(__file__).with_name("remote_build.py")), REMOTE + "/remote_build.py")
+        sftp.close()
+        stage = "host0_build"
+        _, stdout, stderr = client.exec_command("timeout 1200 python3 " + shlex.quote(REMOTE + "/remote_build.py") +
+                                               " " + shlex.quote(REMOTE), timeout=1230)
+        output, errors = stdout.read(65537), stderr.read(8193)
+        code = stdout.channel.recv_exit_status()
+        (root / "host0-build.stdout.json").write_bytes(output)
+        (root / "host0-build.stderr.log").write_bytes(errors)
+        print(json.dumps({"stage": stage, "revision": REVISION, "remote_root": REMOTE,
+                          "exit": code, "stderr_bytes": len(errors)}))
+        if len(output) <= 65536:
+            for line in output.decode("utf-8", "replace").splitlines():
+                print(json.dumps(json.loads(line), ensure_ascii=False))
+        report = json.loads(output)
+        return 0 if code == 0 and report["status"] == "PASS" and report["revision"] == REVISION else 3
+    except Exception as exc:
+        summary = {"stage": stage, "revision": REVISION, "error_type": type(exc).__name__}
+        (root / "delivery-failure.json").write_text(json.dumps(summary), encoding="utf-8")
+        print(json.dumps(summary))
+        return 2
+    finally:
+        if client:
+            client.close()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
