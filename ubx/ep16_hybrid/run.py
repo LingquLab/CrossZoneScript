@@ -90,7 +90,7 @@ def main():
     wait_idle_seconds = int(args.get('wait_idle_seconds', 0))
     assert re.fullmatch('[a-f0-9]{40}',revision)
     assert batch in ('32','64','128','256') and re.fullmatch('[0-9]{1,2}',attempt)
-    assert re.fullmatch('[1-9][0-9]?', percent) and 1 <= int(percent) <= 50
+    assert re.fullmatch('0|[1-9][0-9]?', percent) and int(percent) <= 50
     assert 0 <= settle_seconds <= 15
     assert 0 <= wait_idle_seconds <= 300
     root='/root/ubx-ep16-hybrid-'+revision[:12]
