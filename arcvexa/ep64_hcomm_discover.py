@@ -11,20 +11,32 @@ from ep64_preflight import HOSTS
 
 
 REMOTE = r'''
-import hashlib,json,re,signal,subprocess
+import glob,hashlib,json,os,re,signal,subprocess
 from pathlib import Path
-signal.alarm(210)
+signal.alarm(100)
 api='HcommChannelGetRemoteMems'
-roots=[p for p in ['/usr/local','/opt','/home','/root','/mnt','/data','/workspace','/tools','/usr/lib','/usr/lib64','/lib64'] if Path(p).is_dir()]
-argv=['find',*roots,'-maxdepth','12','(','-type','d','(','-name','.git','-o','-name','node_modules','-o','-name','.cache',')',')','-prune','-o','(','-name','libhcomm.so','-o','-name','libhcomm.so.*',')','-print0']
-timed_out=False
-try:
-    scan=subprocess.run(argv,stdout=subprocess.PIPE,stderr=subprocess.PIPE,timeout=115)
-    raw,errors,scan_code=scan.stdout,scan.stderr,scan.returncode
-except subprocess.TimeoutExpired as e:
-    raw,errors,scan_code=e.stdout or b'',e.stderr or b'',None
-    timed_out=True
-paths=sorted(set(part.decode(errors='replace') for part in raw.split(b'\0') if part))
+patterns=['/usr/local/Ascend','/usr/local/ascend','/opt/Ascend','/opt/ascend',
+    '/usr/local/cann*','/opt/cann*','/opt/ascend-toolkit*','/root/Ascend','/root/cann*',
+    '/home/*/Ascend','/home/*/cann*','/home/*/ascend-toolkit*',
+    '/mnt/Ascend','/data/Ascend','/data/cann*',
+    '/home/c00996840/ai/ArcVexa/env/cann','/home/c00996840/ai/ArcVexa/env/Ascend']
+roots=sorted({p for pattern in patterns for p in glob.glob(pattern) if Path(p).is_dir()})
+sdk_roots={Path(p) for p in roots}
+frontier=list(sdk_roots)
+for depth in range(3):
+    following=[]
+    for folder in frontier:
+        with os.scandir(folder) as entries:
+            for index,entry in enumerate(entries):
+                assert index<512, 'unexpectedly_large_sdk_directory'
+                if entry.is_dir() and (depth==0 or re.search(r'(?i)cann|toolkit|^latest$|^\d',entry.name)):
+                    candidate=Path(entry.path)
+                    if candidate not in sdk_roots:
+                        sdk_roots.add(candidate)
+                        following.append(candidate)
+    frontier=following
+paths=sorted({str(p) for root in sdk_roots for relative in ('lib64','lib','aarch64-linux/lib64','hcomm/lib64')
+    for p in (root/relative).glob('libhcomm.so*') if p.is_file()})
 assert len(paths)<=128, 'too_many_hcomm_library_candidates'
 seen={}
 content={}
@@ -66,10 +78,12 @@ for name in paths:
              headers_scanned=len(header_seen),headers_mentioning_required_api=headers,versions=versions)
     seen[str(real)]=row
     libraries.append(row)
-complete=not timed_out and scan_code==0 and all(row['nm_exit_code']==0 for row in libraries)
-print(json.dumps(dict(inspection_complete=complete,read_only=True,search_roots=roots,max_depth=12,
-    excluded_directory_names=['.git','node_modules','.cache'],container_image_layers_scanned=False,
-    search_exit_code=scan_code,search_timed_out=timed_out,search_error_lines=len(errors.splitlines()),
+complete=all(row['nm_exit_code']==0 for row in libraries)
+known_default=Path('/usr/local/Ascend/cann-9.2.0/lib64/libhcomm.so').resolve()
+assert any(row['path']==str(known_default) for row in libraries), 'known_default_library_not_discovered'
+print(json.dumps(dict(inspection_complete=complete,read_only=True,search_scope='standard_and_shallow_user_sdk_locations',
+    search_patterns=patterns,search_roots=roots,sdk_directories_checked=len(sdk_roots),
+    full_filesystem_search=False,container_image_layers_scanned=False,
     library_count=len(libraries),libraries=libraries,npu_tests_run=False)))
 '''
 
@@ -88,10 +102,10 @@ def main():
     env['PATH']=str(Path(context['ssh']).parent)+os.pathsep+env.get('PATH','')
     def inspect(host):
         try:
-            with (base/('ep64-hcomm-discover-'+host+'.log')).open('wb') as log:
+            with (base/('ep64-hcomm-locations-'+host+'.log')).open('wb') as log:
                 p=subprocess.run([context['ssh'],'-T','-i',str(key),'-o','IdentitiesOnly=yes','-o','BatchMode=yes',
                     '-o','ConnectTimeout=15','root@'+host,'python3 -B -'],env=env,input=REMOTE.encode(),
-                    stdout=subprocess.PIPE,stderr=log,timeout=235)
+                    stdout=subprocess.PIPE,stderr=log,timeout=125)
                 log.write(p.stdout)
             if p.returncode!=0:
                 return dict(host=host,inspection_complete=False,ssh_exit_code=p.returncode)
@@ -101,11 +115,11 @@ def main():
     with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
         hosts=list(pool.map(inspect,HOSTS))
     report=dict(inspection_complete=all(h['inspection_complete'] for h in hosts),read_only=True,hosts=hosts,npu_tests_run=False)
-    (base/'ep64-hcomm-discovery.json').write_text(json.dumps(report,indent=2),encoding='utf-8')
+    (base/'ep64-hcomm-locations.json').write_text(json.dumps(report,indent=2),encoding='utf-8')
     if not report['inspection_complete']:
         failed=[{k:h[k] for k in ('host','search_exit_code','search_timed_out','search_error_lines','ssh_exit_code','error_type') if k in h}
                 for h in hosts if not h['inspection_complete']]
-        print(json.dumps(dict(inspection_complete=False,failed_hosts=failed,saved_report='ep64-hcomm-discovery.json')),file=sys.stderr)
+        print(json.dumps(dict(inspection_complete=False,failed_hosts=failed,saved_report='ep64-hcomm-locations.json')),file=sys.stderr)
         raise SystemExit(1)
     encoded=json.dumps(report)
     if len(encoded.encode())>60000:
