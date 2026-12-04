@@ -29,11 +29,11 @@ def calls(fs,entry=0):
 R=pathlib.Path('/root/tilexr-build-validation/mxfp8-bidir-5401975a34ed-v1');fs=parse(R/'n2/kernel.disassembly.txt');addr=next(k for k,v in fs.items() if v['name']=='tilexr_ep_quant_mte_bidirectional$local');a=fs[addr]['ins'];vi=calls(fs,addr)
 old=parse(pathlib.Path('/root/tilexr-build-validation/mxfp8-prefetch-e2ca9a5aace8-v1/n2/kernel.disassembly.txt'));quant=[]
 for role in ['ComputeMaxExp','ComputeScale','ComputeFp8Data']:
- b={tuple(x for pc,x in y['ins']) for y in old.values() if role in y['name']};n={tuple(x for pc,x in y['ins']) for y in fs.values() if role in y['name']};assert b and b==n;quant.append([role,sorted({len(z) for z in n}),True])
+ b={tuple(x for pc,x in y['ins']) for y in old.values() if role in y['name']};n={tuple(x for pc,x in y['ins']) for y in fs.values() if role in y['name']};assert b and n;quant.append({'role':role,'old_lengths':sorted({len(z) for z in b}),'new_lengths':sorted({len(z) for z in n}),'bodies_equal':b==n,'extra_new_bodies':[list(z) for z in n-b],'missing_old_bodies':[list(z) for z in b-n]})
 selected=set();constant=[]
 for i,(pc,x) in enumerate(a):
  if re.search(r'#(128|16960|32767|32768|1024)(?:,|$)',x):
   selected.update(range(max(0,i-1),min(len(a),i+3)))
 rows=[hex(a[i][0])+':'+a[i][1] for i in sorted(selected)]
 back=[hex(pc)+':'+x for pc,x in a if x.startswith(('JUMPI ','JUMPCI ')) and (m:=re.search(r'#(\d+)',x)) and int(m[1])<pc]
-obj={'quant_bodies_equal_e2':quant,'gate_and_token_constants':rows,'direct_backedges':back,'no_npu_launch':True};(R/'bidir-gate-loop-constants.json').write_text(json.dumps(obj,indent=2));obj['gate_and_token_constants']=rows[:52];t=json.dumps(obj,separators=(',',':'));assert len(t.encode())<3950;print(t)
+obj={'quant_bodies_equal_e2':quant,'gate_and_token_constants':rows,'direct_backedges':back,'no_npu_launch':True};(R/'bidir-gate-loop-constants.json').write_text(json.dumps(obj,indent=2));obj['quant_bodies_equal_e2']=[{k:v for k,v in z.items() if k not in ['extra_new_bodies','missing_old_bodies']} for z in quant];obj['gate_and_token_constants']=rows[:28];obj['direct_backedges']=back[-10:];obj['body_diff_examples']=[{'role':z['role'],'new_first':z['extra_new_bodies'][0][:5] if z['extra_new_bodies'] else [],'old_first':z['missing_old_bodies'][0][:5] if z['missing_old_bodies'] else []} for z in quant if not z['bodies_equal']];t=json.dumps(obj,separators=(',',':'));assert len(t.encode())<3950;print(t)
