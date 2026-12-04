@@ -20,7 +20,8 @@ def main(tooling=TOOLING, variant="urma-launcher-probe"):
     if args.args_file:
         assert json.loads(args.args_file.read_text(encoding="utf-8")) == {}
     assert (variant, tooling) in (("urma-launcher-probe", TOOLING),
-        ("urma-tid-probe", "2dd9a21a9fb441482ad7f4725d61bf9642d6c9b2"))
+        ("urma-tid-probe", "2dd9a21a9fb441482ad7f4725d61bf9642d6c9b2"),
+        ("rdma-hrn5-probe", "379942e479be956b79e2e309ab0db573f60315bf"))
     base = Path.cwd()
     report = dict(status="failed", phase=variant, runtime_candidate=RUNTIME, host_tooling_commit=tooling)
     stage = "read_context"
