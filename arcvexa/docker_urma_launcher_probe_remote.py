@@ -11,13 +11,16 @@ import subprocess
 import sys
 
 RUNTIME = "8b395cbbbc3ac57cb6d6cd8ab869338238e3efaa"
-TOOLING = "a967cb95fe4e3cf727a4aa33e8447509b714f596"
+TOOLING = sys.argv[1] if len(sys.argv) > 1 else "a967cb95fe4e3cf727a4aa33e8447509b714f596"
+VARIANT = sys.argv[2] if len(sys.argv) > 2 else "urma-launcher-probe"
 ROOT = Path("/home/c00996840/ai/ArcVexa")
 
 
 def main():
+    assert (VARIANT, TOOLING) in (("urma-launcher-probe", "a967cb95fe4e3cf727a4aa33e8447509b714f596"),
+        ("urma-tid-probe", "2dd9a21a9fb441482ad7f4725d61bf9642d6c9b2"))
     state = ROOT / ".arcvexa/docker-validation" / RUNTIME
-    receipt = state / "urma-launcher-probe.json"
+    receipt = state / (VARIANT + ".json")
     name = "arc-vexa-docker-" + RUNTIME[:12] + "-launcher-" + TOOLING[:7]
     overlay = ROOT / ".arcvexa/docker-tooling" / TOOLING
     data = ROOT / "run/docker" / (RUNTIME[:12] + "-launcher-" + TOOLING[:7])
@@ -61,13 +64,22 @@ def main():
         assert not receipt.exists(), "probe_already_attempted_requires_inspection"
         assert not overlay.exists() and not overlay.parent.is_symlink() and not data.exists()
         stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
-        log_path = ROOT / "run/scripts" / ("green-docker-urma-launcher_" + stamp + ".log")
+        log_path = ROOT / "run/scripts" / ("green-docker-" + VARIANT + "_" + stamp + ".log")
         log = log_path.open("xb")
         result["logs"] = str(log_path)
         previous = json.loads((state / "smoke.json").read_text())
         assert previous["status"] == "failed" and previous["api_import_passed"] and previous["owned_container_stopped"]
         prior = json.loads((state / "urma-ummu-probe.json").read_text())
         assert prior["status"] == "failed" and prior["provider_load_passed"] and prior["owned_container_stopped"]
+        previous_launcher = None
+        if VARIANT == "urma-tid-probe":
+            prior = json.loads((state / "urma-launcher-probe.json").read_text())
+            assert prior["status"] == "failed" and prior["failed_stage"] == "set_device_0" and prior["owned_container_stopped"]
+            assert prior["mount_validation_passed"] and prior["runtime_revision_and_api_verified"]
+            _, text = run(["docker", "container", "inspect", prior["container"]], capture=True)
+            previous_launcher = json.loads(text)[0]
+            assert previous_launcher["State"]["Status"] == "exited" and previous_launcher["Image"] == previous["image_id"]
+            assert Path("/dev/ummu/tid").is_char_device()
         for suffix in ("", "-urma-device-probe", "-urma-ummu-probe", "-urma-strace-probe"):
             _, text = run(["docker", "container", "inspect", "arc-vexa-docker-" + RUNTIME[:12] + suffix], capture=True)
             assert json.loads(text)[0]["State"]["Status"] == "exited"
@@ -104,14 +116,25 @@ def main():
         assert not config["Privileged"] and not config.get("CapAdd") and config.get("PidMode", "") == ""
         devices = config["Devices"]
         expected = {"/dev/davinci0", "/dev/davinci1", "/dev/davinci_manager", "/dev/hisi_hdc"}
+        if VARIANT == "urma-tid-probe":
+            expected.add("/dev/ummu/tid")
         urma = {str(path) for path in Path("/dev/uburma").glob("*") if path.is_char_device()}
         assert urma and len(urma) <= 32
         assert {item["PathOnHost"] for item in devices} == expected | urma
+        if previous_launcher:
+            original_devices = {item["PathOnHost"] for item in previous_launcher["HostConfig"]["Devices"]}
+            assert original_devices | {"/dev/ummu/tid"} == expected | urma
+            assert "/dev/ummu/tid" not in original_devices
+            result["device_mapping_delta"] = ["/dev/ummu/tid"]
         assert all(item["PathOnHost"] == item["PathInContainer"] and item["CgroupPermissions"] == "rwm" for item in devices)
         mounts = {item["Destination"]: item for item in container["Mounts"]}
         for destination in ("liburma.so.0", "liburma_common.so.0", "libummu.so.1", "urma"):
             assert not mounts["/opt/arcvexa-host-libs/urma/" + destination]["RW"]
         assert mounts["/opt/arcvexa-host-libs/urma/urma"]["Source"] == "/usr/lib64/urma"
+        if previous_launcher:
+            def readonly_mounts(items):
+                return {(item["Destination"], item["Source"], item["RW"]) for item in items if item["Destination"] != "/opt/arcvexa/run"}
+            assert readonly_mounts(previous_launcher["Mounts"]) == readonly_mounts(container["Mounts"])
         result.update(image_id=container["Image"], added_urma_devices=sorted(urma), mount_validation_passed=True)
         execute = ["bash", launcher, "exec", "--name", name, "--", "timeout", "--signal=TERM", "--kill-after=20s"]
         stage = "verify_runtime_and_api"
@@ -170,7 +193,7 @@ def main():
             os.replace(temp, receipt)
         if log:
             log.close()
-            (ROOT / "run/scripts/green-docker-urma-launcher_final.log").write_bytes(log_path.read_bytes())
+            (ROOT / "run/scripts" / ("green-docker-" + VARIANT + "_final.log")).write_bytes(log_path.read_bytes())
         print(json.dumps(result, ensure_ascii=True))
     return 0 if result["status"] == "passed" else 1
 
