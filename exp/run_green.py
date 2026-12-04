@@ -21,6 +21,7 @@ ACTIONS = {'focused-build': ('focused_build_remote.py', 1100),
            'resume-dispatch-backend': ('build_dispatch_backend_remote.py', 1350),
            'resume-dispatch-backend-declaration': ('build_dispatch_backend_remote.py', 1350),
            'scan-cann-symbols': ('scan_cann_symbols_remote.py', 300),
+           'scan-cann-saved': ('scan_cann_symbols_remote.py', 300),
            'dispatch-smoke8': ('dispatch_smoke8_remote.py', 1050),
            'dispatch-ep64': ('dispatch_ep64_remote.py', 1650),
            'inspect-jit': ('inspect_jit_remote.py', 90),
@@ -48,7 +49,9 @@ def main():
     env = dict(os.environ)
     env['PATH'] = str(Path(context['ssh']).parent) + os.pathsep + env.get('PATH', '')
     source = Path(__file__).with_name(filename).read_bytes()
-    if action == 'focused-resume-env':
+    if action == 'scan-cann-saved':
+        source = b'REUSE_DISCOVERY=True\n' + source
+    elif action == 'focused-resume-env':
         source = b'RESUME_MODE = "env"\n' + source
     elif action == 'focused-resume-math':
         source = b'RESUME_MODE = "math"\n' + source

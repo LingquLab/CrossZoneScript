@@ -47,8 +47,22 @@ def main():
             log.write(raw)
         return dict(root=str(root), exit_code=code, timed_out=timed_out,
                     paths=[line for line in raw.decode(errors='replace').splitlines() if line.startswith('/')])
-    with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
-        discovery = list(pool.map(discover, roots))
+    reused_discovery = globals().get('REUSE_DISCOVERY', False)
+    if reused_discovery:
+        saved = sorted(path for path in (ROOT / 'run/scripts').glob('cann-symbol-search-*')
+                       if path != folder and (path / 'directory-home.log').is_file())
+        assert saved, 'saved_directory_discovery_missing'
+        previous = saved[-1]
+        discovery = []
+        for path in sorted(previous.glob('directory-*.log')):
+            assert path.stat().st_size <= 33554432, 'saved_discovery_log_too_large'
+            lines = path.read_text(errors='replace').splitlines()
+            discovery.append(dict(root='/' + path.stem.removeprefix('directory-'), exit_code=None,
+                timed_out=None, saved_log=str(path),
+                paths=[line for line in lines if line.startswith('/')]))
+    else:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
+            discovery = list(pool.map(discover, roots))
     candidates = {Path(line).resolve() for row in discovery for line in row['paths'] if Path(line).is_dir()}
     # 这些是已知安装根，仅对目录本身及其 SDK 子目录做限定检查。
     for name in ('/usr/local/Ascend', '/home/Ascend', '/home/00949074/cann', '/opt/Ascend', '/root/Ascend'):
@@ -59,7 +73,8 @@ def main():
     for path in sorted(candidates, key=lambda p: (len(p.parts), str(p))):
         if not any(path.is_relative_to(parent) for parent in sdk_roots):
             sdk_roots.append(path)
-    assert len(sdk_roots) <= 128, 'too_many_sdk_roots'
+    # 候选目录不是实际 SDK；允许逐一检查浅层标准布局，再对真实库去重和限额。
+    assert len(sdk_roots) <= 4096, 'directory_candidate_budget_reached'
     libraries, headers, skipped = set(), set(), []
     deadline = time.monotonic() + 160
     count = 0
@@ -86,7 +101,7 @@ def main():
     for pattern in ('/usr/lib64/libhcomm.so*', '/usr/lib/aarch64-linux-gnu/libhcomm.so*',
                     '/home/*/envs/*/lib/libhcomm.so*', '/root/*conda*/envs/*/lib/libhcomm.so*'):
         libraries.update(Path(name).resolve() for name in glob.glob(pattern) if Path(name).is_file())
-    assert len(libraries) <= 128 and len(headers) <= 5000, 'symbol_candidate_budget_reached'
+    assert len(libraries) <= 256 and len(headers) <= 20000, 'symbol_candidate_budget_reached'
     symbol_cache, results, declaration_headers = {}, [], []
     for path in sorted(headers):
         assert time.monotonic() < deadline, 'header_scan_deadline_reached'
@@ -129,13 +144,35 @@ def main():
                   search_roots=list(map(str, sdk_roots)), sdk_layouts_checked=count, sdk_checks=sdk_checks,
                   directory_discovery=[{k:v for k,v in row.items() if k!='paths'} for row in discovery],
                   directory_discovery_complete=all(row['exit_code']==0 and not row['timed_out'] for row in discovery),
+                  reused_saved_discovery=reused_discovery,
                   search_depth_limit=3, search_scope='discovered_and_known_sdk_layouts', full_filesystem_search=False,
                   large_headers_skipped=skipped, npu_tests_run=False, environment_changed=False,
                   log_dir=str(folder))
     (folder / 'results.json').write_text(json.dumps(result, indent=2), encoding='utf-8')
-    print(json.dumps(result))
+    # 完整路径清单保留绿区；跨区只返回按真实二进制内容去重的变体与少量别名。
+    variants = []
+    for sha, symbols in symbol_cache.items():
+        aliases = [row for row in results if row['sha256'] == sha]
+        variants.append(dict(sha256=sha, paths=[r['path'] for r in aliases[:8]],
+            alias_count=len(aliases), versions=sorted({v for r in aliases for v in r['versions']}), **symbols))
+    exported = {key: result[key] for key in ('status', 'inspection_complete', 'read_only', 'host',
+        'required_api', 'library_count', 'headers_checked', 'sdk_layouts_checked',
+        'directory_discovery_complete', 'reused_saved_discovery', 'search_scope',
+        'full_filesystem_search', 'npu_tests_run', 'environment_changed', 'log_dir')}
+    exported.update(library_variants=variants, headers_with_required_api=declaration_headers[:24],
+                    header_match_count=len(declaration_headers), candidate_sdk_roots=len(sdk_roots))
+    print(json.dumps(exported))
     return 0 if complete else 1
 
 
 if __name__ == '__main__':
-    raise SystemExit(main())
+    try:
+        code = main()
+    except Exception as exc:
+        import traceback
+        traceback.print_exc()
+        print(json.dumps(dict(status='failed', phase='cann_symbol_search', error_type=type(exc).__name__,
+            reason=str(exc)[:160] if isinstance(exc, AssertionError) else 'read_saved_search_log',
+            read_only=True, npu_tests_run=False)))
+        code = 1
+    raise SystemExit(code)
