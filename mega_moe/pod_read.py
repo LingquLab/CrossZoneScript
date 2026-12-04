@@ -48,7 +48,7 @@ def measure_read(root, label, rows, k, submit, repeats):
             "start_spread_ns": None}
 
 
-def main(*, sweep=False, clients=None):
+def main(*, sweep=False, clients=None, single_only=False):
     logging.disable(logging.CRITICAL)
     root = Path.cwd() / "urma-bench" / REVISION
     prefix = "read256" if sweep else "read13"
@@ -77,15 +77,16 @@ def main(*, sweep=False, clients=None):
         with (root / (prefix + "-attempt.json")).open("x", encoding="utf-8") as receipt:
             json.dump({"revision": REVISION, "hosts": hosts[:2], "devices": [0, 0], "warmup": warmups,
                        "repeat": repeats, "aligned": False}, receipt)
+        submissions = ("single",) if single_only else ("single", "batch", "coalesce")
         for k in range(1, 7) if sweep else (4,):
-            for submit in ("single", "batch", "coalesce"):
+            for submit in submissions:
                 label = f"read-{rows}-k{k}-{submit}"
                 stage = label + ":device_occupancy"
                 script = ("import subprocess,json; p=subprocess.run(['npu-smi','info','-t','proc-mem','-i','0'],capture_output=True,timeout=8); "
                           "t=p.stdout.decode(); assert p.returncode==0 and 'No process in device.' in t and 'Process id' not in t; print(json.dumps({'device':0,'state':'idle'}))")
                 for client in clients:
                     remote_json(client, script)
-                port = (45400 if sweep else 45360) + len(cases) * 4
+                port = (45500 if single_only else (45400 if sweep else 45360)) + len(cases) * 4
                 stage = label + ":bootstrap_port"
                 script = ("import socket,json; s=socket.socket(); s.bind((" + repr(hosts[0]) + "," + str(port) + ")); "
                           "s.close(); print(json.dumps({'port_available':True}))")
