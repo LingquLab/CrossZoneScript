@@ -35,7 +35,11 @@ def main():
     logging.disable(logging.CRITICAL)
     root = Path.cwd() / "urma-bench" / REVISION
     status = 0
-    for stage, action in (("rank1_fault_detail", read_fault_detail), ("pc_mapping", lambda: map_pc(root))):
+    detail = root / "read-rank1-fault-detail.json"
+    actions = [("pc_mapping", lambda: map_pc(root))]
+    if not detail.is_file():
+        actions.insert(0, ("rank1_fault_detail", read_fault_detail))
+    for stage, action in actions:
         try:
             status |= action()
         except Exception as exc:

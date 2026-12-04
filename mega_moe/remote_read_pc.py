@@ -64,8 +64,10 @@ def disassemble(path, pc):
                   "--stop-address=" + hex(pc + 48), path])
         instructions = [line.strip()[:220] for line in r.stdout.splitlines() if re.match(r"^\s*[0-9a-f]+:", line)]
         attempts.append({"tool": tool, "exit": r.returncode, "instructions": len(instructions)})
-        if r.returncode == 0 and instructions and any(re.match(rf"^0*{pc:x}:", line, re.I) for line in instructions):
-            return {"tool": tool, "instructions": instructions[:8], "attempts": attempts}
+        for index, instruction in enumerate(instructions):
+            if r.returncode == 0 and re.match(rf"^0*{pc:x}:", instruction, re.I):
+                return {"tool": tool, "fault_pc_instruction": instruction,
+                        "instructions": instructions[max(0, index - 3):index + 4], "attempts": attempts}
     return {"attempts": attempts}
 
 
@@ -76,6 +78,15 @@ def recorded_command(target, marker, required_option):
     if len(matches) != 1:
         raise RuntimeError("BUILD_COMMAND_NOT_UNIQUE")
     cwd, command = matches[0].split(" && ", 1)
+    references = re.findall(r"\$\((CCE_[A-Z_]+)\)", command)
+    if references:
+        flags = dict(re.findall(r"^(CCE_[A-Z_]+)[ \t]*=[ \t]*(.*)$",
+                                (makefile.parent / "flags.make").read_text(), re.M))
+        if any(name not in flags for name in references):
+            raise RuntimeError("ORIGINAL_CCE_FLAGS_UNAVAILABLE")
+        command = re.sub(r"\$\((CCE_[A-Z_]+)\)", lambda match: flags[match[1]], command)
+    if "$" in command:
+        raise RuntimeError("UNRESOLVED_BUILD_VARIABLE")
     argv = shlex.split(command)
     if not Path(argv[0]).is_absolute() or (CANN.resolve() not in Path(argv[0]).resolve().parents):
         raise RuntimeError("EXPECTED_CANN_COMPILER_OR_LINKER")
@@ -96,6 +107,7 @@ def build_debug(report):
     compiler = call([argv[0], "--version"])
     report["compiler"] = {"path": argv[0], "version": compiler.stdout.splitlines()[:2]}
     r = call(compile_args, cwd, 70)
+    (directory / "compile-command.txt").write_text(shlex.join(compile_args) + "\n")
     (directory / "compile.log").write_text(r.stdout)
     report["debug_compile_exit"] = r.returncode
     if r.returncode != 0:
@@ -109,6 +121,7 @@ def build_debug(report):
         raise RuntimeError("ORIGINAL_LINK_INPUT_MISMATCH")
     argv[indices[0]] = str(debug_obj)
     r = call(argv, cwd, 30)
+    (directory / "link-command.txt").write_text(shlex.join(argv) + "\n")
     (directory / "link.log").write_text(r.stdout)
     report["debug_link_exit"] = r.returncode
     return debug_linked if r.returncode == 0 else None
