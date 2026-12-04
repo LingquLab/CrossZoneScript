@@ -53,7 +53,7 @@ print(json.dumps({'ok':True,'authenticated':True,'devices':devices,'shared_artif
         (state/'access-probe.json').write_text(json.dumps(result,indent=2))
         print(json.dumps(result))
         sys.exit(0)
-    assert action in ('build', 'diagnose', 'compile_only', 'compile_headers', 'compile_peer')
+    assert action in ('build', 'diagnose', 'compile_only', 'compile_headers', 'compile_peer', 'diagnose_peer')
     if action == 'build':
         assert not (state/'build.started.json').exists(), 'Inspect saved build before any replay'
         (state/'build.started.json').write_text(json.dumps(manifest))
@@ -67,7 +67,8 @@ print(json.dumps({'ok':True,'authenticated':True,'devices':devices,'shared_artif
     if action == 'compile_peer':
         assert not (state/'compile_peer.started.json').exists(), 'Inspect peer compiler effects before replay'
         (state/'compile_peer.started.json').write_text(json.dumps(manifest))
-    remote_action = 'compile_only' if action == 'compile_headers' else action
+    remote_action = ('compile_only' if action == 'compile_headers' else
+                     'diagnose' if action == 'diagnose_peer' else action)
     source = (HERE/'remote_build.py').read_text()
     compile(source, 'internal_route_build.py', 'exec')
     command = ('docker exec '+('-i ' if action == 'build' else '')
@@ -85,6 +86,8 @@ print(json.dumps({'ok':True,'authenticated':True,'devices':devices,'shared_artif
         result['saved_build'] = json.loads((state/'build.json').read_text())
         if (state/'compile_only.json').exists():
             result['saved_compile'] = json.loads((state/'compile_only.json').read_text())
+    if action == 'diagnose_peer':
+        result['saved_peer_compile'] = json.loads((state/'compile_peer.json').read_text())
     if action == 'diagnose' and (state/'compile_headers.json').exists():
         result['saved_header_compile'] = json.loads((state/'compile_headers.json').read_text())
     (state/(action+'.json')).write_text(json.dumps(result, indent=2))
