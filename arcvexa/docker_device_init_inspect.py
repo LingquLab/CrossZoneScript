@@ -14,7 +14,7 @@ from pathlib import Path
 candidate="8b395cbbbc3ac57cb6d6cd8ab869338238e3efaa"
 root=Path("/home/c00996840/ai/ArcVexa")
 variant=sys.argv[1] if len(sys.argv)>1 else "smoke"
-assert variant in ("smoke","urma-device-probe","urma-ummu-probe")
+assert variant in ("smoke","urma-device-probe","urma-ummu-probe","urma-strace-probe")
 data=root/"run/docker"/candidate[:12]
 receipt=json.loads((root/".arcvexa/docker-validation"/candidate/(variant+".json")).read_text())
 assert receipt["status"]=="failed"
@@ -39,7 +39,7 @@ for path in logs:
         stream.seek(max(0,path.stat().st_size-(1048576 if variant=="urma-ummu-probe" else 131072)))
         lines=stream.read().decode(errors="replace").splitlines()
     if variant!="smoke": pids.update(re.findall(r"PID:\s*(\d+)","\n".join(lines)))
-    selected=[line for line in lines if re.search(r"(?i)(Inner Error|\bEE\d+|permission|cgroup|errno|drv\w*.*fail|open.*fail|retCode|ret=|RuntimeError|ImportError|OSError|cannot open|not found|Error response)",line) and not line.startswith("ARCVEXA_RESULT") and not line.startswith("Error response from daemon: No such container:")]
+    selected=[line for line in lines if re.search(r"(?i)(Inner Error|\bEE\d+|permission|cgroup|errno|drv\w*.*fail|open.*fail|retCode|ret=|RuntimeError|ImportError|OSError|cannot open|not found|Error response|strace:|^E:|^Err:)",line) and not line.startswith("ARCVEXA_RESULT") and not line.startswith("Error response from daemon: No such container:")]
     node_errors.extend(clean(line) for line in selected[:8])
     if variant=="urma-ummu-probe":
         selected=[line for line in lines if re.search(r"liburma[-_](?:udma|ubagg)|/urma/urma",line) and re.search(r"trying file|file=|dynamically loaded|error:",line)]
@@ -47,7 +47,8 @@ for path in logs:
 name="arc-vexa-docker-"+candidate[:12]+("-"+variant if variant!="smoke" else "")
 p=subprocess.run(["docker","container","inspect",name],stdout=subprocess.PIPE,stderr=subprocess.PIPE,timeout=30)
 assert p.returncode in (0,1)
-receipt_fields=("status","failed_stage","error_type","exit_code","devices_passed","added_urma_devices","owned_container_stopped","pre_test_occupancy","post_test_occupancy","provider_load_passed","added_library")
+receipt_fields=("status","failed_stage","error_type","exit_code","devices_passed","added_urma_devices","owned_container_stopped","pre_test_occupancy","post_test_occupancy","provider_load_passed","added_library",
+                "diagnostic_complete","diagnostic_tooling_installed_in_container","device_init_exit_code","device_init_passed","trace_file","trace_bytes","syscall_evidence")
 saved={key:receipt[key] for key in receipt_fields if key in receipt}
 if p.returncode:
     print(json.dumps(dict(read_only=True,container_started=False,npu_tests_run=False,saved_receipt=saved,
@@ -116,7 +117,7 @@ def main(variant="smoke"):
     args = parser.parse_args()
     if args.args_file:
         assert json.loads(args.args_file.read_text(encoding="utf-8")) == {}
-    assert variant in ("smoke", "urma-device-probe", "urma-ummu-probe")
+    assert variant in ("smoke", "urma-device-probe", "urma-ummu-probe", "urma-strace-probe")
     base = Path.cwd()
     context = json.loads((base / "arcvexa-green-deploy-context.json").read_text(encoding="utf-8"))
     assert context["hosts"] == HOSTS and context["target"] == TARGET
