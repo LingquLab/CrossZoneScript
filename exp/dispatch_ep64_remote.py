@@ -1,0 +1,191 @@
+"""在绿区八机部署同一产物并执行正式 dispatch/combine 时钟 A/B。"""
+import concurrent.futures
+import datetime
+import hashlib
+import json
+from pathlib import Path
+import shlex
+import socket
+import subprocess
+import tarfile
+import time
+
+ROOT = Path('/home/c00996840/ai/exp')
+VALIDATION = ROOT / '.exp-validation'
+HOSTS = ['141.61.54.180', '141.61.54.176', '141.61.54.172', '141.61.54.168',
+         '141.61.54.220', '141.61.54.216', '141.61.54.212', '141.61.54.208']
+
+
+def main():
+    run_id = 'dispatch-ab-ep64-' + datetime.datetime.now().strftime('%Y%m%d_%H%M%S')
+    base = VALIDATION / run_id
+    folder = ROOT / 'run/scripts' / run_id
+    receipt = ROOT / 'run/scripts/dispatch-ab-ep64-result.json'
+    folder.mkdir(exist_ok=False)
+    report = dict(status='failed', phase='dispatch_combine_clock_ab_ep64', run_id=run_id,
+                  tests_started=False, npu_tests_run=False, log_dir=str(folder), arcvexa_tests_restarted=False)
+    stage = 'verify_smoke_and_builds'
+
+    def checkpoint():
+        (folder / 'controller-result.json').write_text(json.dumps(report, indent=2))
+        if report.get('receipt_owned'):
+            receipt.write_text(json.dumps(report, indent=2))
+
+    def execute(host, action, payload, timeout=120):
+        source = ('PAYLOAD=' + repr(dict(payload, action=action, base=str(base))) + '\n' + NODE_OPS_SOURCE).encode()
+        argv = ['python3', '-B', '-']
+        if host != HOSTS[0]:
+            argv = ['ssh', '-T', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10',
+                    '-o', 'StrictHostKeyChecking=accept-new', 'root@' + host, shlex.join(argv)]
+        path = folder / (action + '-' + host + '.log')
+        with path.open('wb') as log:
+            try:
+                p = subprocess.run(argv, input=source, stdout=subprocess.PIPE, stderr=log, timeout=timeout)
+                log.write(p.stdout)
+                row = json.loads(p.stdout)
+                row.update(host=host, exit_code=p.returncode)
+                if p.returncode:
+                    row['status'] = 'failed'
+                return row
+            except Exception as exc:
+                return dict(host=host, status='failed', error_type=type(exc).__name__, log=str(path))
+
+    def parallel(action, factory, timeout=120):
+        with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+            return list(pool.map(lambda pair: execute(pair[1], action, factory(*pair), timeout), enumerate(HOSTS)))
+
+    def require(rows, reason):
+        failed = [r for r in rows if r.get('status') != 'passed']
+        if failed:
+            report['failed_nodes'] = [{k: r[k] for k in ('host', 'reason', 'error_type') if k in r} for r in failed]
+        assert not failed, reason
+
+    try:
+        assert not receipt.exists(), 'prior_ep64_attempt_requires_inspection'
+        report['receipt_owned'] = True
+        checkpoint()
+        smoke = json.loads((ROOT / 'run/scripts/dispatch-ab-smoke8-result.json').read_text())
+        assert smoke['status'] == 'passed' and smoke['ranks_passed'] == smoke['cleanup_completed'] == 8
+        assert smoke['all_8_devices_idle_after'] and smoke['profiled_pair_samples'] == 32
+        backend = json.loads((VALIDATION / 'dispatch-backend/manifest.json').read_text())
+        clock = json.loads((VALIDATION / 'clock-focused-cxx17/manifest.json').read_text())
+        assert backend['status'] == clock['status'] == 'passed'
+        assert backend['device_sources_unchanged'] and clock['single_device_jit_compile_load_passed']
+        assert backend['binary_sha256'] == smoke['backend_binary_sha256'] == 'e2302ed9a65b53f2b8008b29a180d5da73f52d0c6b28c215b66cf0e51baa0a30'
+        assert clock['binary_sha256'] == '1706e1fc7b68ec0ac33e969356145d89cf7dd67e163677ecd87d2609fed5719f'
+        assert clock['commit'] == '1f4270483ebff5553207bbd819223aee625cec85'
+        report.update(commit=clock['commit'], backend_binary_sha256=backend['binary_sha256'],
+                      clock_binary_sha256=clock['binary_sha256'], backend_patch_sha256=backend['patch_sha256'],
+                      backend_revision=backend['backend_revision'], cann_root='/home/Ascend/cann-9.2.0',
+                      full_package_built=False, host_compatibility_patch=True)
+        stage = 'deployment_precheck'
+        require(parallel('prepare', lambda i, h: dict(controller=i == 0, backend=backend, clock=clock)), 'deployment_precheck_failed')
+        base.mkdir()
+        for name, source in [('dispatch_ab_bench.py', WORKER_SOURCE), ('dispatch_profile.py', PROFILE_SOURCE),
+                             ('dispatch_node_runner.py', NODE_RUNNER_SOURCE), ('check_npu_status.py', STATUS_SOURCE)]:
+            (base / name).write_text(source, encoding='utf-8')
+        files = [p for p in (VALIDATION / 'dispatch-backend/site').rglob('*')
+                 if p.is_file() and '__pycache__' not in p.parts and p.suffix != '.pyc']
+        files += [VALIDATION / 'dispatch-backend/manifest.json'] + list(base.iterdir())
+        assert all(not p.is_symlink() and p.is_relative_to(VALIDATION) for p in files)
+        digests = {p.relative_to(VALIDATION).as_posix(): hashlib.sha256(p.read_bytes()).hexdigest() for p in files}
+        archive = VALIDATION / ('dispatch-ab-ep64-transfer-' + run_id + '.tar')
+        with tarfile.open(archive, 'x') as package:
+            for path in files:
+                package.add(path, arcname=path.relative_to(VALIDATION).as_posix(), recursive=False)
+        archive_hash = hashlib.sha256(archive.read_bytes()).hexdigest()
+        stage = 'copy_backend_and_runners'
+        def copy(host):
+            with (folder / ('copy-' + host + '.log')).open('wb') as log:
+                p = subprocess.run(['scp', '-q', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10',
+                    '-o', 'StrictHostKeyChecking=accept-new', str(archive), 'root@' + host + ':' + str(archive)],
+                    stdout=log, stderr=log, timeout=120)
+                return dict(host=host, status='passed' if p.returncode == 0 else 'failed')
+        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+            require(list(pool.map(copy, HOSTS[1:])), 'artifact_copy_failed')
+        stage = 'verify_deployment_imports'
+        report['deployment'] = parallel('install', lambda i, h: dict(controller=i == 0, backend=backend, clock=clock,
+            archive=str(archive), archive_sha256=archive_hash, digests=digests), timeout=150)
+        checkpoint()
+        require(report['deployment'], 'deployment_verification_failed')
+        stage = 'preflight_occupancy'
+        deadline = time.monotonic() + 120
+        while True:
+            preflight = parallel('occupancy', lambda i, h: {}, timeout=70)
+            report['final_preflight'] = preflight
+            checkpoint()
+            if all(r.get('status') == 'passed' and r.get('safe_to_use') is True for r in preflight):
+                break
+            assert time.monotonic() < deadline, 'devices_busy_or_unknown_no_test_started'
+            time.sleep(5)
+        port = 29782
+        with socket.socket() as sock:
+            sock.bind(('0.0.0.0', port))
+        stage = 'run_dispatch_combine_ab'
+        report.update(tests_started=True, npu_tests_run=None, master_port=port)
+        checkpoint()
+        def launch(pair):
+            index, host = pair
+            argv = ['python3', '-B', str(base / 'dispatch_node_runner.py'), '--node-rank', str(index),
+                    '--master', HOSTS[0], '--port', str(port), '--run-id', run_id, '--base', str(base)]
+            if index:
+                argv = ['ssh', '-T', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10', 'root@' + host, shlex.join(argv)]
+            with (folder / ('launch-' + host + '.log')).open('wb') as log:
+                try:
+                    p = subprocess.run(argv, stdout=subprocess.PIPE, stderr=log, timeout=1000)
+                    log.write(p.stdout)
+                    row = json.loads(p.stdout)
+                    row.update(host=host, exit_code=p.returncode)
+                    if p.returncode:
+                        row['status'] = 'failed'
+                    return row
+                except Exception as exc:
+                    return dict(host=host, status='failed', error_type=type(exc).__name__, cleanup_unconfirmed=True)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+            report['nodes'] = list(pool.map(launch, enumerate(HOSTS)))
+        stage = 'collect_and_aggregate'
+        collected = parallel('collect', lambda i, h: dict(run_id=run_id, node_rank=i), timeout=90)
+        (folder / 'rank-metrics-collection.json').write_text(json.dumps(collected))
+        ranks = [r for node in collected for r in node.get('ranks', [])]
+        report.update(ranks_reported=len(ranks), ranks_passed=sum(r['status'] == 'passed' for r in ranks),
+                      cleanup_completed=sum(r.get('cleanup_completed') is True for r in ranks),
+                      npu_tests_run=any(r['samples'] for r in ranks),
+                      rank_stages=sorted({r['stage'] for r in ranks}))
+        errors = [r['error'][:300] for r in ranks if r.get('error')]
+        errors += [line for node in collected for line in node.get('error_excerpt', [])]
+        report['error_excerpt'] = list(dict.fromkeys(errors))[:3]
+        checkpoint()
+        require(report['nodes'], 'one_or_more_nodes_failed')
+        require(collected, 'result_collection_failed')
+        summary = aggregate_dispatch(ranks)
+        metrics_path = folder / 'metrics.json'
+        metrics_path.write_text(json.dumps(summary, indent=2))
+        report.update({k: v for k, v in summary.items() if k != 'per_iteration'})
+        report.update(status='passed', metrics_file=str(metrics_path))
+    except Exception as exc:
+        report.update(status='failed', failed_stage=stage, error_type=type(exc).__name__,
+                      reason=str(exc)[:180] if isinstance(exc, AssertionError) else 'read_saved_ep64_controller_log')
+    finally:
+        if report['tests_started']:
+            try:
+                report['postflight'] = parallel('occupancy', lambda i, h: {}, timeout=70)
+                report['all_64_devices_idle_after'] = all(r.get('status') == 'passed' and r.get('safe_to_use') is True for r in report['postflight'])
+                if not report['all_64_devices_idle_after']:
+                    report.update(status='failed', postflight_note='occupancy_not_confirmed_idle')
+            except Exception as exc:
+                report.update(status='failed', postflight_error=type(exc).__name__)
+        checkpoint()
+    if report['status'] == 'passed':
+        exported = {k: v for k, v in report.items() if k not in ('deployment', 'nodes', 'postflight', 'final_preflight', 'receipt_owned')}
+    else:
+        exported = {k: report[k] for k in ('status', 'phase', 'run_id', 'failed_stage', 'reason', 'error_type',
+            'tests_started', 'npu_tests_run', 'ranks_reported', 'ranks_passed', 'cleanup_completed', 'rank_stages',
+            'all_64_devices_idle_after', 'error_excerpt', 'failed_nodes', 'log_dir') if k in report}
+        if stage == 'preflight_occupancy':
+            exported['preflight'] = [dict(host=r['host'], safe_to_use=r.get('safe_to_use')) for r in report['final_preflight']]
+    print(json.dumps(exported))
+    return 0 if report['status'] == 'passed' else 1
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())

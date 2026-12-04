@@ -22,6 +22,7 @@ ACTIONS = {'focused-build': ('focused_build_remote.py', 1100),
            'resume-dispatch-backend-declaration': ('build_dispatch_backend_remote.py', 1350),
            'scan-cann-symbols': ('scan_cann_symbols_remote.py', 300),
            'dispatch-smoke8': ('dispatch_smoke8_remote.py', 1050),
+           'dispatch-ep64': ('dispatch_ep64_remote.py', 1650),
            'inspect-jit': ('inspect_jit_remote.py', 90),
            'probe-jit-toolchain': ('probe_jit_toolchain_remote.py', 510),
            'probe-jit-toolchain-env': ('probe_jit_toolchain_remote.py', 510),
@@ -64,13 +65,18 @@ def main():
     elif action == 'inspect-occupants':
         probe = Path(__file__).with_name('inspect_occupants_node.py').read_text(encoding='utf-8')
         source = ('OCCUPANT_SOURCE=' + repr(probe) + '\n').encode() + source
-    elif action == 'dispatch-smoke8':
+    elif action in ('dispatch-smoke8', 'dispatch-ep64'):
         scripts = Path(__file__).resolve().parent
         prefix = ''
         for variable, path in [('WORKER_SOURCE', scripts / 'dispatch_ab_bench.py'),
                                ('PROFILE_SOURCE', scripts / 'dispatch_profile.py'),
                                ('STATUS_SOURCE', scripts.parent / 'arcvexa/diagnostics/check_npu_status.py')]:
             prefix += variable + '=' + repr(path.read_text(encoding='utf-8')) + '\n'
+        if action == 'dispatch-ep64':
+            for variable, name in [('NODE_OPS_SOURCE', 'dispatch_node_ops.py'),
+                                   ('NODE_RUNNER_SOURCE', 'dispatch_node_runner.py')]:
+                prefix += variable + '=' + repr((scripts / name).read_text(encoding='utf-8')) + '\n'
+            prefix += (scripts / 'aggregate_dispatch.py').read_text(encoding='utf-8') + '\n'
         source = prefix.encode() + source
     elif action in ('build-dispatch-backend', 'resume-dispatch-backend', 'resume-dispatch-backend-declaration'):
         patch = Path(__file__).resolve().parent / 'vendor/hccl_ubmem_host.patch'

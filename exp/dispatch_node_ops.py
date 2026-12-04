@@ -1,0 +1,111 @@
+"""EP64 A/B 节点：不覆盖既有产物，校验发布文件并只读采集结果。"""
+import hashlib
+import json
+from pathlib import Path, PurePosixPath
+import re
+import subprocess
+import tarfile
+
+ROOT = Path('/home/c00996840/ai/exp')
+VALIDATION = ROOT / '.exp-validation'
+CANN = Path('/home/Ascend/cann-9.2.0')
+TOOL = Path('/home/c00996840/ai/ArcVexa/.arcvexa/toolchains/gcc13')
+PYTHON = '/home/anaconda3/envs/arc-vexa/bin/python'
+
+
+def main():
+    action = PAYLOAD['action']
+    report = dict(status='failed', action=action, npu_tests_run=False)
+    try:
+        base = Path(PAYLOAD['base'])
+        assert base.parent == VALIDATION and base.name.startswith('dispatch-ab-ep64-')
+        if action in ('prepare', 'install'):
+            assert not ROOT.is_symlink() and not VALIDATION.is_symlink()
+            clock, backend = PAYLOAD['clock'], PAYLOAD['backend']
+            assert subprocess.check_output(['git', '-C', str(ROOT), 'rev-parse', 'HEAD'], timeout=15).decode().strip() == clock['commit']
+            assert not subprocess.check_output(['git', '-C', str(ROOT), 'status', '--porcelain'], timeout=15).strip()
+            for relative, digest in clock['source_files_sha256'].items():
+                assert hashlib.sha256((ROOT / relative).read_bytes()).hexdigest() == digest, 'pr_source_hash_mismatch'
+            clock_binary = Path(clock['binary'])
+            assert clock_binary.parent == VALIDATION / 'clock-focused-cxx17/site/exp_clock_pr1'
+            assert hashlib.sha256(clock_binary.read_bytes()).hexdigest() == clock['binary_sha256'], 'clock_binary_hash_mismatch'
+            for name in ('clock_align.py', 'timer.py'):
+                assert hashlib.sha256((clock_binary.parent / 'mega' / name).read_bytes()).hexdigest() == clock['source_files_sha256']['deep_gemm/mega/' + name]
+            assert hashlib.sha256((CANN / 'lib64/libhcomm.so').read_bytes()).hexdigest() == 'a84d76e3d408cfcdbff2662823cd3b049b7ea638eb8ed421f22f052efb46d6c8', 'hcomm_library_mismatch'
+            if action == 'prepare':
+                assert not base.exists(), 'existing_run_deployment_inspect_first'
+                if not PAYLOAD['controller']:
+                    assert not (VALIDATION / 'dispatch-backend').exists(), 'existing_backend_inspect_first'
+                report.update(status='passed', pr_source_verified=True, clock_verified=True)
+            else:
+                archive = Path(PAYLOAD['archive'])
+                assert archive.parent == VALIDATION and archive.name.startswith('dispatch-ab-ep64-transfer-')
+                assert hashlib.sha256(archive.read_bytes()).hexdigest() == PAYLOAD['archive_sha256']
+                if not PAYLOAD['controller']:
+                    with tarfile.open(archive) as package:
+                        for member in package:
+                            relative = PurePosixPath(member.name)
+                            assert member.isfile() and not relative.is_absolute() and '..' not in relative.parts
+                            assert member.name in PAYLOAD['digests'], 'unexpected_archive_member'
+                            target = VALIDATION.joinpath(*relative.parts)
+                            target.parent.mkdir(parents=True, exist_ok=True)
+                            assert not target.exists() and not target.is_symlink(), 'would_overwrite_existing_file'
+                            with package.extractfile(member) as source, target.open('xb') as output:
+                                while True:
+                                    chunk = source.read(1048576)
+                                    if not chunk:
+                                        break
+                                    output.write(chunk)
+                for relative, digest in PAYLOAD['digests'].items():
+                    file = VALIDATION / relative
+                    assert not file.is_symlink() and file.is_file()
+                    assert hashlib.sha256(file.read_bytes()).hexdigest() == digest, 'deployed_file_hash_mismatch'
+                native = list((VALIDATION / 'dispatch-backend/site/deep_ep').glob('_C.*.so'))
+                assert len(native) == 1 and hashlib.sha256(native[0].read_bytes()).hexdigest() == backend['binary_sha256']
+                libs = str(TOOL / 'lib') + ':/home/anaconda3/envs/arc-vexa/lib:' + str(CANN / 'lib64')
+                libs += ':/usr/lib64:/usr/local/Ascend/driver/lib64/driver:/usr/local/Ascend/driver/lib64/common'
+                site = str(VALIDATION / 'dispatch-backend/site') + ':' + str(VALIDATION / 'clock-focused-cxx17/site')
+                probe = ('import deep_ep; from exp_clock_pr1 import _C; '
+                         'from exp_clock_pr1.mega.clock_align import ClockAlign; '
+                         'assert "/dispatch-backend/site/" in deep_ep.__file__; '
+                         'assert callable(ClockAlign) and _C._clock_align_mailbox_bytes==128; print("imports_passed")')
+                p = subprocess.run(['bash', '-c', 'source "$1" >/dev/null || exit $?; shift; exec "$@"',
+                    'dispatch-import', str(CANN / 'set_env.sh'), 'env', 'ASCEND_HOME_PATH=' + str(CANN),
+                    'ASCEND_TOOLKIT_HOME=' + str(CANN), 'LD_LIBRARY_PATH=' + libs, 'PYTHONPATH=' + site,
+                    PYTHON, '-B', '-c', probe], stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=90)
+                (base / 'deployment-import.log').write_bytes(p.stdout + p.stderr)
+                assert p.returncode == 0, 'backend_or_clock_import_failed_read_node_log'
+                report.update(status='passed', import_passed=True, files_verified=len(PAYLOAD['digests']))
+        elif action == 'occupancy':
+            inventory = dict(version=1, defaults=dict(devices=list(range(8)), probe_timeout_seconds=12),
+                             environments=[dict(name='dispatch-ep64-local', ssh='local')])
+            p = subprocess.run(['python3', '-B', str(base / 'check_npu_status.py'), '-'],
+                input=json.dumps(inventory).encode(), stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=55)
+            data = json.loads(p.stdout)
+            devices = [dict(id=d['id'], state=d['state']) for e in data['environments'] for d in e['devices']]
+            report.update(status='passed', safe_to_use=p.returncode == 0 and data.get('safe_to_use') is True
+                          and {d['id'] for d in devices} == set(range(8)), devices=devices)
+        elif action == 'collect':
+            run_id, index = PAYLOAD['run_id'], PAYLOAD['node_rank']
+            assert re.fullmatch(r'dispatch-ab-ep64-[0-9_]+', run_id) and 0 <= index < 8
+            output = ROOT / 'run' / run_id
+            rows = [json.loads(p.read_text()) for p in output.glob('rank-*.json')]
+            assert all(index * 8 <= row['rank'] < index * 8 + 8 and row['run_id'] == run_id for row in rows)
+            report.update(status='passed', ranks=rows)
+            log = output / 'torchrun.log'
+            if log.is_file():
+                errors = [line[:300] for line in log.read_text(errors='replace').splitlines()
+                          if re.search(r'Error|Exception|error:|not found|undefined|failed', line)
+                          and not re.search(r'password|secret|Authorization|PRIVATE KEY', line, re.I)]
+                report['error_excerpt'] = list(dict.fromkeys(errors[:2] + errors[-2:]))
+        else:
+            raise AssertionError('unsupported_action')
+    except Exception as exc:
+        report.update(status='failed', error_type=type(exc).__name__,
+                      reason=str(exc)[:160] if isinstance(exc, AssertionError) else 'read_node_operation_log')
+    print(json.dumps(report))
+    return 0 if report['status'] == 'passed' else 1
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())
