@@ -15,9 +15,8 @@ REMOTE = "/tmp/mega-moe-ceab9981-pod47-one-" + REVISION[:8]
 ROOT = Path.cwd() / "urma-bench" / REVISION / "pod4-7"
 
 
-def main(connected_client=None):
+def main(connected_client=None, *, revision=REVISION, tree=TREE, branch=BRANCH, remote=REMOTE, root=ROOT):
     logging.disable(logging.CRITICAL)
-    root = ROOT
     root.mkdir(parents=True, exist_ok=True)
     repo = root / "source-git"
     stage = "git_clone"
@@ -34,20 +33,20 @@ def main(connected_client=None):
     client = None
     try:
         if not repo.exists():
-            git(["clone", "--no-checkout", "--depth", "1", "--branch", BRANCH,
+            git(["clone", "--no-checkout", "--depth", "1", "--branch", branch,
                  "https://github.com/LingquLab/TileXR.git", str(repo)])
         if git(["remote", "get-url", "origin"], repo) != "https://github.com/LingquLab/TileXR.git":
             raise RuntimeError("ORIGIN_MISMATCH")
         stage = "git_exact_revision"
-        git(["fetch", "--depth", "1", "origin", REVISION], repo)
-        git(["checkout", "--detach", REVISION], repo)
-        if git(["rev-parse", "HEAD"], repo) != REVISION or git(["rev-parse", "HEAD^{tree}"], repo) != TREE:
+        git(["fetch", "--depth", "1", "origin", revision], repo)
+        git(["checkout", "--detach", revision], repo)
+        if git(["rev-parse", "HEAD"], repo) != revision or git(["rev-parse", "HEAD^{tree}"], repo) != tree:
             raise RuntimeError("REVISION_TREE_MISMATCH")
         stage = "submodule_fetch"
         git(["submodule", "update", "--init", "--depth", "1", "3rdparty/spdlog", "3rdparty/picojson"], repo, 240)
-        manifest = {"revision": REVISION, "tree": TREE, "archives": []}
+        manifest = {"revision": revision, "tree": tree, "archives": []}
         for label, path, commit, destination in [
-            ("source", repo, REVISION, "source"),
+            ("source", repo, revision, "source"),
             ("spdlog", repo / "3rdparty/spdlog", "d5275e3343c4dca4feb9fa772199181509f2a657", "source/3rdparty/spdlog"),
             ("picojson", repo / "3rdparty/picojson", "25fc213cca61ea22b3c2e4db8def9927562ba5f7", "source/3rdparty/picojson")]:
             if git(["rev-parse", "HEAD"], path) != commit:
@@ -62,29 +61,29 @@ def main(connected_client=None):
         sftp = client.open_sftp()
         stage = "host0_delivery"
         try:
-            sftp.stat(REMOTE)
+            sftp.stat(remote)
         except FileNotFoundError:
-            sftp.mkdir(REMOTE, mode=0o700)
+            sftp.mkdir(remote, mode=0o700)
         for name in [x["file"] for x in manifest["archives"]] + ["source-manifest.json"]:
-            sftp.put(str(root / name), REMOTE + "/" + name)
-        sftp.put(str(Path(__file__).with_name("remote_build.py")), REMOTE + "/remote_build.py")
+            sftp.put(str(root / name), remote + "/" + name)
+        sftp.put(str(Path(__file__).with_name("remote_build.py")), remote + "/remote_build.py")
         sftp.close()
         stage = "host0_build"
-        _, stdout, stderr = client.exec_command("timeout 1200 python3 " + shlex.quote(REMOTE + "/remote_build.py") +
-                                               " " + shlex.quote(REMOTE), timeout=1230)
+        _, stdout, stderr = client.exec_command("timeout 1200 python3 " + shlex.quote(remote + "/remote_build.py") +
+                                               " " + shlex.quote(remote), timeout=1230)
         output, errors = stdout.read(65537), stderr.read(8193)
         code = stdout.channel.recv_exit_status()
         (root / "host0-build.stdout.json").write_bytes(output)
         (root / "host0-build.stderr.log").write_bytes(errors)
-        print(json.dumps({"stage": stage, "revision": REVISION, "remote_root": REMOTE,
+        print(json.dumps({"stage": stage, "revision": revision, "remote_root": remote,
                           "exit": code, "stderr_bytes": len(errors)}))
         if len(output) <= 65536:
             for line in output.decode("utf-8", "replace").splitlines():
                 print(json.dumps(json.loads(line), ensure_ascii=False))
         report = json.loads(output)
-        return 0 if code == 0 and report["status"] == "PASS" and report["revision"] == REVISION else 3
+        return 0 if code == 0 and report["status"] == "PASS" and report["revision"] == revision else 3
     except Exception as exc:
-        summary = {"stage": stage, "revision": REVISION, "error_type": type(exc).__name__}
+        summary = {"stage": stage, "revision": revision, "error_type": type(exc).__name__}
         (root / "delivery-failure.json").write_text(json.dumps(summary), encoding="utf-8")
         print(json.dumps(summary))
         return 2
