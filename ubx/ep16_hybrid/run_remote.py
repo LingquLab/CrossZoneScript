@@ -170,40 +170,40 @@ events = json.loads(encoded)['traceEvents']
 assert {event['pid'] for event in events if event['name']=='Round barrier'} == set(range(16))
 spans = {name: [event['dur'] for event in events if event['name']==name] for name in
          ('WQE write to doorbell', 'Doorbell to tail CQE')}
-doorbells = list({(event['pid'], event['tid']): event['ts'] for event in events
-                  if event.get('name') == 'event_109' and 28 <= event['tid'] < 40}.values())
+senders = {(rank, core) for rank in range(16) for core in range(24)}
+doorbells = {}
+mem_sends = defaultdict(dict)
+polls = {}
+for event in events:
+    key = event['pid'], event['tid']
+    if event['ph'] != 'i' or key not in senders:
+        continue
+    marker = event['args']['event']
+    if marker == 109:
+        doorbells[key] = event['ts']
+    if marker == 110:
+        polls[key] = event['ts']
+    if marker == 64:
+        mem_sends[key].setdefault(marker, event['ts'])
+    if marker == 1547:
+        mem_sends[key][marker] = event['ts']
+assert set(mem_sends) == senders
+assert set(doorbells) == set(polls)
+assert len(doorbells) == len(spans['Doorbell to tail CQE'])
 if int(percent):
     assert all(spans.values())
 else:
     assert not any(spans.values()) and not doorbells
-assert len(doorbells) == len(spans['Doorbell to tail CQE'])
-planning = defaultdict(dict)
-mem_sends = defaultdict(dict)
-for event in events:
-    if event['ph'] != 'i' or not 16 <= event['tid'] < 40:
-        continue
-    marker = event['args']['event']
-    key = event['pid'], event['tid']
-    if marker in (12, 13, 60, 61, 1543):
-        track = planning[key]
-        assert marker not in track
-        track[marker] = event['ts']
-    if event['tid'] < 28 and marker in (64, 1547):
-        mem_sends[key].setdefault(marker, event['ts'])
-assert len(planning) == 384
-mem = [track for (_, core), track in planning.items() if core < 28]
-rdma = [track for (_, core), track in planning.items() if core >= 28]
-assert len(mem) == len(rdma) == 192
-assert set(mem_sends) == {(rank, core) for rank, core in planning if core < 28}
-
-
-def interval(tracks, start, finish):
-    durations = [track[finish]-track[start] for track in tracks]
-    assert min(durations) >= 0
-    return [round(sum(durations)/len(durations), 3), round(max(durations), 3)]
-plan_times = dict(mem_source=interval(mem, 60, 61), mem_relay=interval(mem, 12, 13),
-                  mem_relay_compute=interval(mem, 1543, 13), rdma=interval(rdma, 12, 13))
-mem_send_mean, mem_send_max = interval(mem_sends.values(), 64, 1547)
+for key, doorbell in doorbells.items():
+    assert doorbell <= mem_sends[key][64] <= mem_sends[key][1547] <= polls[key]
+durations = [track[1547]-track[64] for track in mem_sends.values()]
+assert min(durations) >= 0
+mem_send_mean = round(sum(durations)/len(durations), 3)
+mem_send_max = round(max(durations), 3)
+doorbells = list(doorbells.values())
+poll_us = [event['dur'] for event in events if event['name'] == 'cq_poll'
+           and (event['pid'], event['tid']) in senders]
+assert len(poll_us) == len(doorbells)
 assert summary['route_sha256']
 print(json.dumps(dict(revision=revision, bs=int(batch), percent=int(percent), cleanup=cleanup,
                       rank_mean_us=round(summary['rank_mean_us'],3),
@@ -215,5 +215,6 @@ print(json.dumps(dict(revision=revision, bs=int(batch), percent=int(percent), cl
                                        max=round(max(doorbells),3)) if doorbells else None,
                       rdma_last={name: dict(count=len(values), mean_us=round(sum(values)/len(values),3),
                                            max_us=round(max(values),3)) for name,values in spans.items() if values},
-                      plan_us_mean_max=plan_times, route_sha256=summary['route_sha256'],
+                      cq_poll_mean_us=round(sum(poll_us)/len(poll_us),3) if poll_us else None,
+                      route_sha256=summary['route_sha256'],
                       trace=str(trace), trace_sha=hashlib.sha256(encoded).hexdigest()), separators=(',',':')))
