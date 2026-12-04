@@ -16,6 +16,7 @@ from pod_pair13 import measure_read, saved_output
 
 ROOT = Path.cwd() / "urma-bench" / REVISION
 INDICES = (3, 6)
+DEVICE_CANDIDATES = (1, 2, 3, 0)
 
 
 def remote_json(client, script):
@@ -64,7 +65,7 @@ print(json.dumps(observations))
 def select_pair(clients, evidence):
     devices = []
     for index, client in zip(INDICES, clients):
-        observations = scan_devices(client, (1, 2, 3, 4, 5, 6, 7, 0))
+        observations = scan_devices(client, DEVICE_CANDIDATES)
         evidence.extend({"host_index": index, **row} for row in observations)
         selected = observations[-1]
         if selected['state'] != 'idle':
