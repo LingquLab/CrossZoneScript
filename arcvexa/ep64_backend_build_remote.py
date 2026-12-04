@@ -57,11 +57,12 @@ def main():
             assert p.returncode==0, 'command_exit_'+str(p.returncode)
             return output.decode().strip() if capture else None
         try:
-            archive=cache/'gcc13-build-inputs.tar'
+            assert PACKAGE['archive_basename'] in ('gcc13-build-inputs.tar','gcc13-build-inputs-elfutils.tar')
+            archive=cache/PACKAGE['archive_basename']
             if not archive.exists():
-                incoming=cache/'gcc13-build-inputs.incoming'
+                incoming=archive.with_suffix('.incoming')
                 opener=urllib.request.build_opener(urllib.request.ProxyHandler({}))
-                with opener.open('http://141.62.19.18:24862/gcc13-build-inputs.tar',timeout=30) as source,incoming.open('xb') as output:
+                with opener.open('http://141.62.19.18:24862/'+archive.name,timeout=30) as source,incoming.open('xb') as output:
                     assert source.status==200 and int(source.headers['Content-Length'])==PACKAGE['size']
                     shutil.copyfileobj(source,output,1024*1024)
                 incoming.rename(archive)
@@ -87,18 +88,40 @@ def main():
                 explicit=cache/'explicit-local.txt'
                 explicit.write_text('@EXPLICIT\n'+'\n'.join((cache/item['fn']).as_uri() for item in manifest['packages'])+'\n')
                 run(['/home/anaconda3/bin/conda','create','--offline','--yes','--no-default-packages','--prefix',TOOL,'--file',explicit],timeout=240)
+            stage='install_elfutils_dependencies'
+            extras_path=cache/'elfutils-manifest.json'
+            extras=json.loads(extras_path.read_text())['packages']
+            assert any(item['name']=='elfutils' and item['version']=='0.192' for item in extras)
+            for item in extras:
+                assert Path(item['fn']).name==item['fn']
+                path=cache/item['fn']
+                assert path.stat().st_size==item['size']
+                with path.open('rb') as stream: assert hashlib.file_digest(stream,'sha256').hexdigest()==item['sha256']
+            extra_hash=hashlib.sha256(extras_path.read_bytes()).hexdigest()
+            extra_receipt=TOOL/'arcvexa-elfutils-source.json'
+            if extra_receipt.exists():
+                assert json.loads(extra_receipt.read_text())['manifest_sha256']==extra_hash
+            else:
+                explicit_extra=cache/'explicit-elfutils.txt'
+                explicit_extra.write_text('@EXPLICIT\n'+'\n'.join((cache/item['fn']).as_uri() for item in extras)+'\n')
+                run(['/home/anaconda3/bin/conda','install','--offline','--yes','--prefix',TOOL,'--file',explicit_extra],timeout=240)
+                extra_receipt.write_text(json.dumps(dict(manifest_sha256=extra_hash)))
             compiler=TOOL/'bin/aarch64-conda-linux-gnu-c++'
             assert compiler.is_file()
             env=dict(os.environ,PATH=str(TOOL/'bin')+':'+str(PYTHON.parent)+':'+os.environ.get('PATH',''),
                      CXX=str(compiler),CC=str(TOOL/'bin/aarch64-conda-linux-gnu-cc'),MAX_JOBS='2',
+                     CPPFLAGS='-I'+str(TOOL/'include'),CPLUS_INCLUDE_PATH=str(TOOL/'include'),
                      LD_LIBRARY_PATH=str(TOOL/'lib')+':'+str(PYTHON.parent.parent/'lib')+':'+os.environ.get('LD_LIBRARY_PATH',''))
             env.pop('PYTHONHOME',None)
             env.pop('PYTHONPATH',None)
             stage='verify_cxx20_format'
             build=ROOT/'.arcvexa/build/ep64'
             build.mkdir(parents=True,exist_ok=True)
-            run([compiler,'-std=c++20','-x','c++','-','-o',build/'format-gcc13'],data=b'#include <format>\nint main(){return std::format("{}",7)!="7";}\n',env=env)
+            run([compiler,'-std=c++20','-x','c++','-','-o',build/'format-gcc13'],
+                data=b'#include <elfutils/libdwfl.h>\n#include <format>\nint main(){Dwfl_Callbacks c{};return std::format("{}",7)!="7" || c.find_elf!=nullptr;}\n',env=env)
             run([build/'format-gcc13'],env=env)
+            run([PYTHON,'-I','-B','-c','import ctypes,os; lib=ctypes.CDLL("libdw.so.1",mode=os.RTLD_NOW); assert hasattr(lib,"dwfl_begin")'],env=env)
+            result.update(elfutils_headers_passed=True,elfutils_library_loaded=True,compiler_include=str(TOOL/'include'))
             result.update(cxx20_format_passed=True,compiler=str(compiler),compiler_version=run([compiler,'--version'],env=env,capture=True).splitlines()[0])
             (TOOL/'arcvexa-source.json').write_text(json.dumps(dict(archive_sha256=PACKAGE['compiler_archive_sha256'],compiler='13.4.0')))
             stage='repair_python_build_tools'
@@ -108,8 +131,9 @@ def main():
                 path=cache/item['filename']
                 assert Path(item['filename']).name==item['filename'] and path.stat().st_size==item['size']
                 with path.open('rb') as stream: assert hashlib.file_digest(stream,'sha256').hexdigest()==item['sha256']
-            run([PYTHON,'-I','-m','pip','install','--no-index','--no-deps','--force-reinstall',
-                 *[cache/item['filename'] for item in build_wheels]],env=env,timeout=90)
+            if not checkpoint or not checkpoint.get('python_build_backend_import_passed'):
+                run([PYTHON,'-I','-m','pip','install','--no-index','--no-deps','--force-reinstall',
+                     *[cache/item['filename'] for item in build_wheels]],env=env,timeout=90)
             stage='verify_python_build_backend'
             verify='import importlib.metadata as m,json,setuptools,setuptools.build_meta,wheel; assert setuptools.__version__=="79.0.1" and m.version("wheel")=="0.47.0"; print(json.dumps(dict(setuptools=setuptools.__version__,setuptools_file=setuptools.__file__,wheel_file=wheel.__file__)))'
             result['python_build_tools']=json.loads(run([PYTHON,'-I','-B','-c',verify],env=env,capture=True))

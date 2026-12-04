@@ -37,10 +37,14 @@ def main():
     options=['-o','IdentitiesOnly=yes','-o','BatchMode=yes','-o','ConnectTimeout=15','-o','StrictHostKeyChecking=accept-new']
     env=dict(os.environ)
     env['PATH']=str(Path(ssh).parent)+os.pathsep+env.get('PATH','')
+    archive_name=Path(package['archive']).name
+    assert archive_name in ('gcc13-build-inputs.tar','gcc13-build-inputs-elfutils.tar')
     bindings=dict(DIGEST=package['sha256'],SIZE=package['size'],ALLOWED=args.hosts,ARCHIVE=package['archive'],
-                  RESOURCE='/gcc13-build-inputs.tar',PORT=24862,LIFETIME=1700)
+                  RESOURCE='/'+archive_name,PORT=24862,LIFETIME=1700)
     server_code='\n'.join(name+'='+repr(value) for name,value in bindings.items())+'\n'+SERVER
-    remote=('RESUME='+repr(args.resume)+'\nPACKAGE='+repr({key:package[key] for key in ('sha256','size','compiler_archive_sha256')})+'\n'+
+    inputs={key:package[key] for key in ('sha256','size','compiler_archive_sha256')}
+    inputs['archive_basename']=archive_name
+    remote=('RESUME='+repr(args.resume)+'\nPACKAGE='+repr(inputs)+'\n'+
             (scripts/'ep64_backend_build_remote.py').read_text(encoding='utf-8')).encode()
     closed=False
     results=[]
