@@ -1,0 +1,167 @@
+#!/usr/bin/env python3
+"""运行 TileXR README 中的前 48 个 EP64 Token 合包用例。"""
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
+from hashlib import sha256
+from itertools import product
+import json
+import logging
+from pathlib import Path
+import shlex
+import sys
+
+from pod_common import credentials
+from pod_deploy_build import main as build
+from pod_ep64_mte_read import connect_hosts, read_json
+from pod_ep64_read import check_idle
+from pod_hccl_qualify import ENV
+
+REVISION = "6e11dd554e18b42da60a7a94c57da415d38a03e1"
+TREE = "881bdf1093f8c9ca2971e468278bbf7275bc0d23"
+BRANCH = "codex/urma-hidden5120-scale160"
+ROOT = Path.cwd() / "urma-bench" / REVISION / "pod-hidden5120-merge"
+REMOTE = "/tmp/mega-moe-ceab9981-sgl-" + REVISION[:8]
+MATRIX = ["--scenarios", "clos_fullmesh", "--qps", "16:8", "--batches", "16",
+          "--bs", "256", "512", "1024", "--directions", "read", "write",
+          "--builders", "simt", "single", "--packs", "1", "2", "3", "4"]
+CASES = [
+    f"clos_fullmesh-bs{bs}-{direction}-{builder}-k{pack}-db16-qp16_8-expert_peer-direct-sq0"
+    for bs, direction, builder, pack in product((256, 512, 1024), ("read", "write"), ("simt", "single"), range(1, 5))
+]
+CASE_TIMEOUT = 300
+RUN_TIMEOUT = len(CASES) * (CASE_TIMEOUT + 5) + 30
+
+
+def emit(data):
+    print(json.dumps(data, allow_nan=False), flush=True)
+
+
+def deploy(client, archive, digest):
+    root = shlex.quote(REMOTE)
+    with client.open_sftp() as sftp:
+        sftp.get_channel().settimeout(45)
+        try:
+            sftp.mkdir(REMOTE, mode=0o700)
+        except OSError:
+            sftp.stat(REMOTE)
+        sftp.put(str(archive), f"{REMOTE}/{archive.name}")
+    path = shlex.quote(f"{REMOTE}/{archive.name}")
+    command = f"printf '%s\\n' {shlex.quote(digest + '  ' + REMOTE + '/' + archive.name)} | sha256sum -c - && tar -xzf {path} -C {root}"
+    stdin, out, err = client.exec_command("timeout 90 bash -c " + shlex.quote(command), timeout=100)
+    stdin.close()
+    out.read()
+    err.read()
+    if out.channel.recv_exit_status():
+        raise RuntimeError("RUNTIME_DEPLOY_FAILED")
+
+
+def run_node(node, client, bootstrap):
+    args = ["timeout", "-k", "10", str(RUN_TIMEOUT), "python3",
+            f"{REMOTE}/source/tools/urma_coalesce_bench/run.py",
+            "--build", f"{REMOTE}/sgl-build", "--output", f"{REMOTE}/results",
+            "--nodes", "8", "--node-index", str(node), "--comm-ip", bootstrap,
+            "--port", "48500", "--timeout", str(CASE_TIMEOUT), *MATRIX]
+    env = (
+        f'export LD_LIBRARY_PATH="{REMOTE}/install-off/lib:${{LD_LIBRARY_PATH:-}}"; '
+        "export TILEXR_UDMA_ATTACH_EXISTING_RA=1 TILEXR_CLOCK_TRANSPORT=mte; "
+    )
+    log = shlex.quote(f"{REMOTE}/node{node}-stderr.log")
+    command = "bash -c " + shlex.quote(ENV + env + "exec " + shlex.join(args) + f" 2>{log}")
+    stdin, out, err = client.exec_command(command, timeout=RUN_TIMEOUT + 25)
+    stdin.close()
+    summaries = {}
+    with (ROOT / f"node{node}-stdout.jsonl").open("wb") as saved:
+        for line in out:
+            saved.write(line.encode("utf-8"))
+            saved.flush()
+            try:
+                row = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(row, dict) and row.get("node") == node and row.get("name") in CASES:
+                summaries[row["name"]] = row
+    err.read()
+    return out.channel.recv_exit_status(), summaries
+
+
+def collect(client, nodes):
+    verified = []
+    per_case = ROOT / "results"
+    per_case.mkdir(exist_ok=True)
+    with client.open_sftp() as sftp:
+        sftp.get_channel().settimeout(45)
+        for index, name in enumerate(CASES, 1):
+            passed = sum(summaries.get(name, {}).get("passed") is True for _, summaries in nodes)
+            if passed != 8:
+                emit({"index": index, "case": name, "passed_nodes": passed})
+                continue
+            path = per_case / f"{name}.json"
+            sftp.get(f"{REMOTE}/results/{name}/result.json", str(path))
+            result = read_json(path)
+            assert result["world"] == 64 and result["samples"] == 25
+            ledger = result["rank_ledger"]
+            assert len(ledger) == 64
+            stats = result["bandwidth_gb_s_per_rank"]
+            row = {
+                "index": index, **result["case"], "alignment": result["alignment"],
+                "samples": result["samples"], "payload_bytes": result["payload_bytes"],
+                "p50_GBps_per_rank": {plane: values["p50"] for plane, values in stats.items()},
+                "slowest_rank_us_p50": result["slowest_rank_us"]["p50"],
+                "pack_histogram": result["pack_histogram"], "doorbells": result["doorbells"],
+                "clos_qp_group_bytes": result["clos_qp_group_bytes"],
+                "active_qps_rank_counts": dict(Counter(rank["active_qps"] for rank in ledger)),
+            }
+            verified.append(row)
+            emit({"case": row})
+    return verified
+
+
+def main():
+    logging.disable(logging.CRITICAL)
+    ROOT.mkdir(parents=True, exist_ok=True)
+    previous = Path.cwd().parent / "9892bfb4-9139-485f-b1c8-82657febd9e8"
+    sys.path.insert(0, str(previous / "urma-bench" / "ssh-deps"))
+    connected = {}
+    stage = "connect"
+    try:
+        clients = connect_hosts(connected)
+        bootstrap = credentials()[0][0]
+        stage = "build"
+        if build(clients[0], revision=REVISION, tree=TREE, branch=BRANCH, remote=REMOTE, root=ROOT, build_kind="sgl"):
+            raise RuntimeError("SGL_BUILD_FAILED")
+        stage = "deploy"
+        report = read_json(ROOT / "host0-build.stdout.json")
+        digest = report["builds"][0]["archive_sha256"]
+        archive = ROOT / "sgl-runtime.tar.gz"
+        with clients[0].open_sftp() as sftp:
+            sftp.get_channel().settimeout(45)
+            sftp.get(f"{REMOTE}/{archive.name}", str(archive))
+        assert sha256(archive.read_bytes()).hexdigest() == digest
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            list(pool.map(lambda client: deploy(client, archive, digest), clients[1:]))
+            stage = "wait_for_cards"
+            check_idle(clients, wait_seconds=900)
+            stage = "benchmark"
+            with (ROOT / "launch.json").open("x", encoding="utf-8") as marker:
+                json.dump({"revision": REVISION, "cases": CASES}, marker)
+            emit({"stage": stage, "revision": REVISION, "ranks": 64, "cases": len(CASES)})
+            nodes = list(pool.map(lambda pair: run_node(*pair, bootstrap), enumerate(clients)))
+        stage = "collect"
+        rows = collect(clients[0], nodes)
+        report = {"revision": REVISION, "expected": len(CASES), "passed": len(rows),
+                  "node_exit_codes": [code for code, _ in nodes]}
+        (ROOT / "summary.json").write_text(json.dumps({"summary": report, "cases": rows}), encoding="utf-8")
+        emit(report)
+        return 0 if len(rows) == len(CASES) and all(code == 0 for code, _ in nodes) else 2
+    except Exception as error:
+        report = {"revision": REVISION, "stage": stage, "error_type": type(error).__name__}
+        (ROOT / "failure.json").write_text(json.dumps(report), encoding="utf-8")
+        emit(report)
+        return 2
+    finally:
+        for client in connected.values():
+            client.close()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

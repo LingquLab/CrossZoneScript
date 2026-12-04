@@ -15,7 +15,8 @@ REMOTE = "/tmp/mega-moe-ceab9981-pod47-one-" + REVISION[:8]
 ROOT = Path.cwd() / "urma-bench" / REVISION / "pod4-7"
 
 
-def main(connected_client=None, *, revision=REVISION, tree=TREE, branch=BRANCH, remote=REMOTE, root=ROOT):
+def main(connected_client=None, *, revision=REVISION, tree=TREE, branch=BRANCH, remote=REMOTE, root=ROOT,
+         build_kind=None):
     logging.disable(logging.CRITICAL)
     root.mkdir(parents=True, exist_ok=True)
     repo = root / "source-git"
@@ -69,8 +70,10 @@ def main(connected_client=None, *, revision=REVISION, tree=TREE, branch=BRANCH, 
         sftp.put(str(Path(__file__).with_name("remote_build.py")), remote + "/remote_build.py")
         sftp.close()
         stage = "host0_build"
-        _, stdout, stderr = client.exec_command("timeout 1200 python3 " + shlex.quote(remote + "/remote_build.py") +
-                                               " " + shlex.quote(remote), timeout=1230)
+        command = ["timeout", "1200", "python3", remote + "/remote_build.py", remote]
+        if build_kind is not None:
+            command.append(build_kind)
+        _, stdout, stderr = client.exec_command(shlex.join(command), timeout=1230)
         output, errors = stdout.read(65537), stderr.read(8193)
         code = stdout.channel.recv_exit_status()
         (root / "host0-build.stdout.json").write_bytes(output)

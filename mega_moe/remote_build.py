@@ -12,6 +12,7 @@ import tarfile
 
 def main():
     root = Path(sys.argv[1]).resolve()
+    sgl = sys.argv[2:] == ["sgl"]
     manifest = json.loads((root / "source-manifest.json").read_text())
     result = {"revision": manifest["revision"], "tree": manifest["tree"], "status": "FAIL", "builds": []}
     stage = "source_verification"
@@ -41,11 +42,23 @@ def main():
             config = ["cmake", "-S", str(source), "-B", str(build),
                 "-DCMAKE_INSTALL_PREFIX=" + str(install), "-DCMAKE_INSTALL_LIBDIR=lib",
                 "-DBUILD_TESTING=OFF", "-DTILEXR_BUILD_UNITEST=OFF", "-DTILEXR_BUILD_TESTS=OFF",
-                "-DTILEXR_BUILD_DIAGNOSTICS=ON", "-DTILEXR_DIAGNOSTICS_SOC_TYPE=Ascend950",
-                "-DTILEXR_BUILD_URMA_COALESCE_BENCH=ON", "-DTILEXR_URMA_COALESCE_PROFILE=" + mode]
+                "-DTILEXR_BUILD_DIAGNOSTICS=ON", "-DTILEXR_DIAGNOSTICS_SOC_TYPE=Ascend950"]
+            if not sgl:
+                config.extend(["-DTILEXR_BUILD_URMA_COALESCE_BENCH=ON", "-DTILEXR_URMA_COALESCE_PROFILE=" + mode])
+            build_command = ["cmake", "--build", str(build), "-j8"]
+            if not sgl:
+                build_command.extend(["--target", "tilexr_urma_coalesce"])
             commands = [("configure", config, 90),
-                ("build", ["cmake", "--build", str(build), "--target", "tilexr_urma_coalesce", "-j8"], 360),
+                ("build", build_command, 360),
                 ("install", ["cmake", "--install", str(build)], 60)]
+            if sgl:
+                bench = source / "tools/urma_coalesce_bench"
+                bench_build = root / "sgl-build"
+                commands.extend([
+                    ("sgl-configure", ["cmake", "-S", str(bench), "-B", str(bench_build),
+                                       f"-DTILEXR_INSTALL={install}"], 90),
+                    ("sgl-build", ["cmake", "--build", str(bench_build), "--target", "urma_bench", "-j8"], 240),
+                ])
             for name, argv, budget in commands:
                 stage = mode + ":" + name
                 log = logs / (mode.lower() + "-" + name + ".log")
@@ -59,6 +72,14 @@ def main():
                     result["failure_excerpt"] = selected or [x[:300] for x in lines[-8:]]
                     raise RuntimeError("BUILD_STAGE_FAILED")
             stage = mode + ":installed_artifacts"
+            if sgl:
+                files = ["install-off", "sgl-build/urma_bench", "sgl-build/urma_coalesce_kernel.o",
+                         "source/tools/urma_coalesce_bench/run.py"]
+                archive = root / "sgl-runtime.tar.gz"
+                subprocess.run(["tar", "-czf", str(archive), "-C", str(root), *files],
+                               check=True, capture_output=True, timeout=90)
+                row["archive_sha256"] = hashlib.sha256(archive.read_bytes()).hexdigest()
+                continue
             artifacts = ["bin/tilexr_urma_coalesce", "lib/libtile-comm.so", "lib/libtilexr-diagnostics.so",
                          "lib/tilexr/kernels/tilexr_urma_coalesce.o", "lib/tilexr/kernels/tilexr_diagnostics_op.o"]
             row["artifact_sha256"] = {name: hashlib.sha256((install / name).read_bytes()).hexdigest() for name in artifacts}
