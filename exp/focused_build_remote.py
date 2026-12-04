@@ -14,11 +14,13 @@ PYTHON = Path('/home/anaconda3/envs/arc-vexa/bin/python')
 TOOL = Path('/home/c00996840/ai/ArcVexa/.arcvexa/toolchains/gcc13')
 CANN = Path('/home/Ascend/cann-9.2.0')
 COMMIT = '1f4270483ebff5553207bbd819223aee625cec85'
-RESUME_ENV = globals().get('RESUME_ENV', False)
+RESUME_MODE = globals().get('RESUME_MODE', '')
+RESUMING = RESUME_MODE in ('env', 'math')
 CPP = r'''
 #include <hccl/hccl.h>
 #include <pybind11/pybind11.h>
 #include <torch/python.h>
+#include "csrc/utils/math.hpp"
 #include "csrc/apis/runtime.hpp"
 #include "csrc/apis/mega_moe.hpp"
 #pragma GCC diagnostic push
@@ -91,30 +93,39 @@ def main():
             previous = json.loads((folder / 'pr1-build-result.json').read_text())
             assert previous['status'] == 'failed' and previous['failed_stage'] == 'build_wheel'
             if receipt.exists():
-                assert RESUME_ENV, 'prior_focused_build_inspect_first'
+                assert RESUMING, 'prior_focused_build_inspect_first'
                 prior = json.loads(receipt.read_text())
                 assert prior['status'] == 'failed' and prior['failed_stage'] == 'compile_original_clock_bindings'
-                assert 'ASCEND_OPP_PATH environment variable is not set' in Path(prior['log']).read_text()
+                prior_log = Path(prior['log']).read_text()
+                expected = 'ASCEND_OPP_PATH environment variable is not set' if RESUME_MODE == 'env' else "'ceil_div' was not declared"
+                assert expected in prior_log, 'unexpected_previous_failure'
                 report['resumed_from'] = dict(log=prior['log'], failed_stage=prior['failed_stage'])
             else:
-                assert not RESUME_ENV, 'missing_expected_resume_receipt'
+                assert not RESUMING, 'missing_expected_resume_receipt'
             assert run(['git', 'rev-parse', 'HEAD'], capture=True) == COMMIT
             assert not run(['git', 'status', '--porcelain'], capture=True), 'source_dirty'
             base = ROOT / '.exp-validation/clock-focused'
-            assert RESUME_ENV or not base.exists(), 'existing_focused_directory_inspect_first'
-            base.mkdir(exist_ok=RESUME_ENV)
-            if RESUME_ENV:
-                assert (base / 'clock_binding.cpp').read_text() == CPP, 'binding_changed'
+            assert RESUMING or not base.exists(), 'existing_focused_directory_inspect_first'
+            base.mkdir(exist_ok=RESUMING)
+            if RESUMING:
+                old_cpp = (base / 'clock_binding.cpp').read_text()
+                expected_cpp = CPP.replace('#include "csrc/utils/math.hpp"\n', '') if RESUME_MODE == 'math' else CPP
+                assert old_cpp == expected_cpp, 'binding_changed'
                 assert (base / 'setup.py').read_text() == SETUP, 'setup_changed'
                 assert not list((base / 'site').rglob('*.so')), 'unexpected_native_artifact'
+                processes = run(['ps', '-eo', 'pid=,args='], capture=True)
+                assert not any(str(base) in line and any(word in line for word in ('setup.py', 'cc1plus', 'build_ext', 'ninja'))
+                               for line in processes.splitlines()), 'active_build_requires_inspection'
+                if old_cpp != CPP:
+                    (base / ('clock_binding.prior-' + stamp + '.txt')).write_text(old_cpp)
             site = base / 'site'
             package = site / 'exp_clock_pr1'
             mega = package / 'mega'
-            mega.mkdir(parents=True, exist_ok=RESUME_ENV)
+            mega.mkdir(parents=True, exist_ok=RESUMING)
             inputs = ['deep_gemm/mega/clock_align.py', 'deep_gemm/mega/timer.py',
                       'deep_gemm/include/deep_gemm/clock_align.hpp', 'csrc/jit_kernels/clock_align.hpp',
                       'csrc/apis/mega_moe.hpp', 'csrc/backends/hccl.hpp', 'csrc/backends/urma.hpp',
-                      'csrc/jit/jit.hpp', 'csrc/apis/runtime.hpp']
+                      'csrc/jit/jit.hpp', 'csrc/apis/runtime.hpp', 'csrc/utils/math.hpp']
             hashes = {relative: hashlib.sha256((ROOT / relative).read_bytes()).hexdigest() for relative in inputs}
             for name in ('clock_align.py', 'timer.py'):
                 (mega / name).write_bytes((ROOT / 'deep_gemm/mega' / name).read_bytes())
@@ -167,7 +178,7 @@ def main():
                   and not re.search(r'password|secret|Authorization|PRIVATE KEY', line, re.I)]
         report['error_excerpt'] = list(dict.fromkeys(errors[:3] + errors[-2:]))
     (folder / ('pr1-clock-focused-result-' + stamp + '.json')).write_text(json.dumps(report, indent=2), encoding='utf-8')
-    if RESUME_ENV and receipt.exists():
+    if RESUMING and receipt.exists():
         archived = folder / ('pr1-clock-focused-build-prior-' + stamp + '.json')
         assert not archived.exists()
         archived.write_bytes(receipt.read_bytes())

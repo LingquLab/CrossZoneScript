@@ -8,6 +8,7 @@ import sys
 
 ACTIONS = {'focused-build': ('focused_build_remote.py', 1100),
            'focused-resume-env': ('focused_build_remote.py', 1100),
+           'focused-resume-math': ('focused_build_remote.py', 1100),
            'inspect-focused': ('inspect_focused_remote.py', 90)}
 
 
@@ -30,7 +31,9 @@ def main():
     env['PATH'] = str(Path(context['ssh']).parent) + os.pathsep + env.get('PATH', '')
     source = Path(__file__).with_name(filename).read_bytes()
     if action == 'focused-resume-env':
-        source = b'RESUME_ENV = True\n' + source
+        source = b'RESUME_MODE = "env"\n' + source
+    elif action == 'focused-resume-math':
+        source = b'RESUME_MODE = "math"\n' + source
     with (base / ('exp-pr1-' + action + '-180.log')).open('wb') as log:
         try:
             p = subprocess.run([context['ssh'], '-i', str(key), '-o', 'IdentitiesOnly=yes', '-o', 'BatchMode=yes',
