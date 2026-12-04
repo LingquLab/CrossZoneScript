@@ -13,7 +13,7 @@ import time
 from pod_common import connect, credentials
 from pod_ep64_read import (
     CASES, PRIOR, REMOTE, REVISION, ROOT as RDMA_ROOT,
-    check_idle, main_log, measure, run_case,
+    check_idle, measure, prepare_plans, run_case,
 )
 from pod_read_one_wqe import remote_json
 
@@ -37,15 +37,24 @@ print(json.dumps({{'identity': 'PASS'}}))
     assert remote_json(client, check, cann=False) == {"identity": "PASS"}
 
 
-def main():
+def upload_plans(client, root, names):
+    with client.open_sftp() as sftp:
+        sftp.get_channel().settimeout(45)
+        for name, remote_name in names.items():
+            sftp.put(str(root / name), f"{REMOTE}/{remote_name}")
+
+
+def main(*, scope="expert_peer"):
+    assert scope in {"expert_peer", "peer"}
+    root = ROOT if scope == "expert_peer" else RDMA_ROOT / "mte-peer"
     logging.disable(logging.CRITICAL)
-    ROOT.mkdir(parents=True, exist_ok=True)
+    root.mkdir(parents=True, exist_ok=True)
     old = Path.cwd().parent / "9892bfb4-9139-485f-b1c8-82657febd9e8"
     sys.path.insert(0, str(old / "urma-bench" / "ssh-deps"))
     clients = []
     stage, label = "prior_result", ""
     try:
-        assert not (ROOT / "run-attempt.json").exists()
+        assert not (root / "run-attempt.json").exists()
         assert not (RDMA_ROOT / "mte" / "run-attempt.json").exists()
         attempt = read_json(RDMA_ROOT / "run-attempt.json")
         previous = read_json(RDMA_ROOT / "k1-batch-summary.json")
@@ -61,6 +70,16 @@ def main():
             path = RDMA_ROOT / name
             assert sha256(path.read_bytes()).hexdigest() == plan_hashes[name]
             plans[name] = read_json(path)
+        if scope == "peer":
+            stage = "prepare_peer_plans"
+            expert = read_json(ROOT / "ep64-results.json")
+            assert [(row["k"], row["submit"]) for row in expert] == CASES
+            assert all(read_json(ROOT / f"k{k}-{submit}-summary.json")["terminated"] for k, submit in CASES)
+            peer_plans = prepare_plans(root, scope)
+            for name, plan in peer_plans.items():
+                assert plan["input_id"] == plans[name]["input_id"]
+                assert plan["scope"] == scope
+            plans = peer_plans
         build = read_json(PRIOR / "host0-build.stdout.json")
         assert build["status"] == "PASS" and build["revision"] == REVISION
         expected = next(row["artifact_sha256"] for row in build["builds"] if row["profile"] == "OFF")
@@ -80,30 +99,38 @@ def main():
         with ThreadPoolExecutor(max_workers=8) as pool:
             stage = "deployed_identity"
             list(pool.map(partial(check_files, expected=expected, plans=plan_hashes), clients))
-        print(json.dumps({"pod_count": 8, "artifact_match": True, "clock_transport": "mte"}), flush=True)
+            names = {name: name if scope == "expert_peer" else "peer-" + name for name in plans}
+            if scope == "peer":
+                stage = "deploy_peer_plans"
+                digests = {remote: sha256((root / name).read_bytes()).hexdigest() for name, remote in names.items()}
+                list(pool.map(partial(upload_plans, root=root, names=names), clients))
+                list(pool.map(partial(check_files, expected=expected, plans=digests), clients))
+                plan_hashes = digests
+        print(json.dumps({"pod_count": 8, "artifact_match": True, "clock_transport": "mte", "scope": scope}), flush=True)
         results = []
         for index, (k, submit) in enumerate(CASES):
             label = f"k{k}-{submit}"
             stage = "occupancy_before_case"
             check_idle(clients)
             if index == 0:
-                with (ROOT / "run-attempt.json").open("x", encoding="utf-8") as marker:
-                    json.dump({"revision": REVISION, "plans": plan_hashes, "clock_transport": "mte"}, marker)
+                with (root / "run-attempt.json").open("x", encoding="utf-8") as marker:
+                    json.dump({"revision": REVISION, "plans": plan_hashes, "clock_transport": "mte", "scope": scope}, marker)
             stage = "benchmark"
-            run_case(clients, hosts, label, ROOT, clock_transport="mte", port=46150 + index * 4)
+            port = (46150 if scope == "expert_peer" else 46200) + index * 4
+            run_case(clients, hosts, label, root, clock_transport="mte", port=port, plan_name=names[label + ".json"])
             stage = "validate"
-            row = measure(label, plans[label + ".json"], ROOT)
+            row = measure(label, plans[label + ".json"], root)
             results.append(row)
-            (ROOT / "ep64-results.json").write_text(json.dumps(results), encoding="utf-8")
+            (root / "ep64-results.json").write_text(json.dumps(results), encoding="utf-8")
             print(json.dumps({"case": row}), flush=True)
         return 0
     except Exception as exc:
         logs = "\n".join(path.read_text(encoding="utf-8", errors="replace")
-                         for path in ROOT.glob(f"{label}-*.log")) if label else ""
+                         for path in root.glob(f"{label}-*.log")) if label else ""
         report = {"stage": stage, "case": label, "error": type(exc).__name__,
                   "device_status_codes": sorted(set(re.findall(r"status=(-?\d+)", logs)))[:20],
                   "clock_calibration_error": "failed: calibrate clock" in logs.lower()}
-        (ROOT / "ep64-failure.json").write_text(json.dumps(report), encoding="utf-8")
+        (root / "ep64-failure.json").write_text(json.dumps(report), encoding="utf-8")
         print(json.dumps(report))
         return 2
     finally:

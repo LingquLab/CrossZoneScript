@@ -25,7 +25,7 @@ REPEATS = 20
 CASES = [(k, submit) for k in (1, 2, 3, 4) for submit in ("batch", "coalesce")]
 
 
-def prepare_plans():
+def prepare_plans(root=ROOT, scope="expert_peer"):
     source = PRIOR / "source-git"
     current = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=source, timeout=15).decode().strip()
     assert current == REVISION
@@ -33,13 +33,13 @@ def prepare_plans():
     plans = {}
     for k, submit in CASES:
         name = f"k{k}-{submit}.json"
-        path = ROOT / name
+        path = root / name
         result = subprocess.run([sys.executable, str(planner), "--routes", str(FIXTURE), "--direction", "read",
-            "--scope", "expert_peer", "--layout", "direct", "--intra", "skip", "--ranks-per-node", "8",
+            "--scope", scope, "--layout", "direct", "--intra", "skip", "--ranks-per-node", "8",
             "--k", str(k), "--aiv", "1", "--six-port", "0", "--groups-per-db", "1",
             "--submit", submit, "--output", str(path)], capture_output=True, timeout=60)
         if result.returncode:
-            (ROOT / "planner-error.log").write_bytes(result.stderr)
+            (root / "planner-error.log").write_bytes(result.stderr)
             raise RuntimeError("PLAN_GENERATION_FAILED")
         doc = json.loads(path.read_text(encoding="utf-8"))
         assert doc["world_size"] == 64 and doc["input_id"] == sha256(FIXTURE.read_bytes()).hexdigest()
@@ -124,7 +124,7 @@ def measure(label, plan, root=ROOT):
             **{key: sum(sample[key] for sample in first) for key in ("wqes", "doorbells", "cqes")}}
 
 
-def run_case(clients, hosts, label, root, *, clock_transport, port):
+def run_case(clients, hosts, label, root, *, clock_transport, port, plan_name=None):
     install = REMOTE + "/install-off"
     env = {"TILEXR_COMM_ID": f"{hosts[0]}:{port}", "TILEXR_UDMA_ATTACH_EXISTING_RA": "1",
            "TILEXR_ENABLE_RDMA": "1", "TILEXR_RDMA_MODE": "aiv", "TILEXR_CLOCK_TRANSPORT": clock_transport,
@@ -132,7 +132,8 @@ def run_case(clients, hosts, label, root, *, clock_transport, port):
     shell = "export LD_LIBRARY_PATH=" + shlex.quote(install + "/lib") + ':"${LD_LIBRARY_PATH:-}"; '
     shell += "export " + " ".join(f"{name}={shlex.quote(value)}" for name, value in env.items()) + "; "
     shell += 'export URMA_BENCH_DEVICE=$((PMI_RANK % 8)); exec '
-    shell += shlex.join([install + "/bin/tilexr_urma_coalesce", f"{REMOTE}/{label}.json"])
+    plan_name = plan_name or f"{label}.json"
+    shell += shlex.join([install + "/bin/tilexr_urma_coalesce", f"{REMOTE}/{plan_name}"])
     mpi_run(clients, hosts, ["bash", "-c", shell], root, label, seconds=275, emit=False, ppn=8)
 
 
