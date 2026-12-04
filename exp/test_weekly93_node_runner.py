@@ -12,7 +12,7 @@ from unittest.mock import Mock, patch
 
 
 class WeeklyNodeRunnerTest(unittest.TestCase):
-    def run_case(self, safe, coordinated=False, peer_failed=False, collective=False):
+    def run_case(self, safe, coordinated=False, peer_failed=False, collective=False, nnodes=8):
         source = Path(__file__).with_name('dispatch_node_runner.py')
         namespace = runpy.run_path(str(source), init_globals={'WEEKLY93_MODE': True})
         main = namespace['main']
@@ -23,7 +23,7 @@ class WeeklyNodeRunnerTest(unittest.TestCase):
             base.mkdir(parents=True)
             args = SimpleNamespace(node_rank=0, master='127.0.0.1', port=29793, run_id=run_id, base=base,
                                    coordinated_start=coordinated, rendezvous_timeout=60, collective_only=collective,
-                                   execution_timeout=240 if collective else 900)
+                                   execution_timeout=240 if collective else 900, nnodes=nnodes)
             process = Mock(pid=12345)
             process.wait.return_value = 0
             process.poll.return_value = None
@@ -89,6 +89,13 @@ class WeeklyNodeRunnerTest(unittest.TestCase):
         self.assertEqual(report['reason'], 'peer_failed_abort_owned_process')
         kill.assert_called_once_with(12345, signal.SIGTERM)
         self.assertFalse(report['forced_kill'])
+
+    def test_two_host_collective_uses_sixteen_ranks(self):
+        code, _, launch, _, _ = self.run_case(True, coordinated=True, collective=True, nnodes=2)
+        self.assertEqual(code, 0)
+        command = launch.call_args.args[0]
+        self.assertIn('--nnodes=2', command)
+        self.assertEqual(command[command.index('--expected-world') + 1], '16')
 
     def test_abort_and_timeout_cannot_release_a_waiting_node(self):
         namespace = runpy.run_path(str(Path(__file__).with_name('dispatch_node_runner.py')))

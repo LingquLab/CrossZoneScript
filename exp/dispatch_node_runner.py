@@ -47,8 +47,10 @@ def main():
     parser.add_argument('--rendezvous-timeout', type=int, default=60, help='周版本 torchrun rendezvous 超时秒数，默认 60')
     parser.add_argument('--collective-only', action='store_true', help='只执行纯 Torch HCCL 基础诊断，不导入 clock/DeepEP；默认关闭')
     parser.add_argument('--execution-timeout', type=int, default=900, help='本节点 worker 执行上限秒数，默认 900；诊断用例显式设为 240')
+    parser.add_argument('--nnodes', type=int, default=8, choices=(2, 8), help='参与节点数，默认 8；两机仅用于纯 HCCL 诊断')
     args = parser.parse_args()
-    assert 0 <= args.node_rank < 8 and args.run_id.replace('-', '').replace('_', '').isalnum()
+    assert 0 <= args.node_rank < args.nnodes and args.run_id.replace('-', '').replace('_', '').isalnum()
+    assert args.collective_only or args.nnodes == 8
     assert args.rendezvous_timeout > 0
     assert args.execution_timeout > 0
     root = Path('/home/c00996840/ai/exp')
@@ -72,7 +74,7 @@ def main():
                'DG_JIT_CACHE_DIR=' + str(root / '.exp-validation' / clock_cache),
                'EP_JIT_CACHE_DIR=' + str(root / '.exp-validation' / backend_cache),
                'CPLUS_INCLUDE_PATH=' + tool + '/include',
-               python, '-B', '-m', 'torch.distributed.run', '--nnodes=8', '--nproc-per-node=8',
+               python, '-B', '-m', 'torch.distributed.run', '--nnodes=' + str(args.nnodes), '--nproc-per-node=8',
                '--node-rank=' + str(args.node_rank), '--master-addr=' + args.master, '--master-port=' + str(args.port),
                '--max-restarts=0', str(base / 'dispatch_ab_bench.py'), '--run-id', args.run_id, '--output', str(output),
                '--warmup', '3', '--iterations', '20', '--profile-kernels']
@@ -83,7 +85,7 @@ def main():
         assert WEEKLY93_MODE
         index = command.index(str(base / 'dispatch_ab_bench.py'))
         command = command[:index] + [str(base / 'collective_worker.py'), '--output', str(output),
-            '--expected-world', '64', '--payload-bytes', '2304', '--expected-runtime-root', cann]
+            '--expected-world', str(args.nnodes * 8), '--payload-bytes', '2304', '--expected-runtime-root', cann]
         command = ['PYTHONPATH=' if value.startswith('PYTHONPATH=') else value for value in command]
     process = None
     def interrupted(signum, frame):

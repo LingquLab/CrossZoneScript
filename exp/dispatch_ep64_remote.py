@@ -20,24 +20,32 @@ CLOCK_NAME = 'clock-focused-weekly93-cxx17' if WEEKLY93_MODE else 'clock-focused
 CANN = '/home/c00996840/pkg/cann-9.3.0' if WEEKLY93_MODE else '/home/Ascend/cann-9.2.0'
 HOSTS = ['141.61.54.180', '141.61.54.176', '141.61.54.172', '141.61.54.168',
          '141.61.54.220', '141.61.54.216', '141.61.54.212', '141.61.54.208']
+CONTROLLER_HOST = '141.61.54.180'
+if globals().get('COLLECTIVE_TWO_HOSTS', False):
+    assert COLLECTIVE_ONLY and WEEKLY93_MODE
+    HOSTS = ['141.61.54.220', '141.61.54.216']
+WORLD = len(HOSTS) * 8
 
 
 def main():
     run_id = ('dispatch-ab-ep64-weekly93-' if WEEKLY93_MODE else 'dispatch-ab-ep64-') + datetime.datetime.now().strftime('%Y%m%d_%H%M%S')
     if COLLECTIVE_ONLY:
         run_id = 'dispatch-ab-ep64-weekly93-collective-' + datetime.datetime.now().strftime('%Y%m%d_%H%M%S')
+        if WORLD == 16:
+            run_id = run_id.replace('collective-', 'collective16-')
     base = VALIDATION / run_id
     folder = ROOT / 'run/scripts' / run_id
     receipt = ROOT / ('run/scripts/dispatch-ab-ep64-weekly93-result.json' if WEEKLY93_MODE else 'run/scripts/dispatch-ab-ep64-result.json')
     if COLLECTIVE_ONLY:
-        receipt = ROOT / 'run/scripts/weekly93-ep64-collective-result.json'
+        receipt = ROOT / ('run/scripts/weekly93-ep' + str(WORLD) + '-collective-result.json')
     folder.mkdir(exist_ok=False)
     report = dict(status='failed', phase='dispatch_combine_clock_ab_ep64', run_id=run_id,
                   tests_started=False, npu_tests_run=False, log_dir=str(folder), arcvexa_tests_restarted=False,
                   blue_hosts_used=False)
+    report['hosts'] = HOSTS
     if COLLECTIVE_ONLY:
-        report.update(phase='weekly93_base_collective_ep64', business_worker_imported=False,
-                      context=dict(ep=64, dtype='uint8', input_bytes_per_rank=2304,
+        report.update(phase='weekly93_base_collective_ep' + str(WORLD), business_worker_imported=False,
+                      context=dict(ep=WORLD, dtype='uint8', input_bytes_per_rank=2304,
                                    operations=['default_all_gather', 'reference_all_gather', 'reference_all_gather_object']))
     stage = 'verify_smoke_and_builds'
 
@@ -50,7 +58,7 @@ def main():
     def execute(host, action, payload, timeout=120):
         source = ('PAYLOAD=' + repr(dict(payload, action=action, base=str(base))) + '\n' + NODE_OPS_SOURCE).encode()
         argv = ['python3', '-B', '-']
-        if host != HOSTS[0]:
+        if host != CONTROLLER_HOST:
             argv = ['ssh', '-T', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10',
                     '-o', 'StrictHostKeyChecking=accept-new', 'root@' + host, shlex.join(argv)]
         path = folder / (action + '-' + host + '.log')
@@ -117,7 +125,7 @@ def main():
                       backend_revision=backend['backend_revision'], cann_root=CANN,
                       full_package_built=False, host_compatibility_patch=True)
         stage = 'deployment_precheck'
-        require(parallel('prepare', lambda i, h: dict(controller=i == 0, backend=backend, clock=clock, collective_only=COLLECTIVE_ONLY)), 'deployment_precheck_failed')
+        require(parallel('prepare', lambda i, h: dict(controller=h == CONTROLLER_HOST, backend=backend, clock=clock, collective_only=COLLECTIVE_ONLY)), 'deployment_precheck_failed')
         base.mkdir()
         for name, source in [('dispatch_ab_bench.py', WORKER_SOURCE), ('dispatch_profile.py', PROFILE_SOURCE),
                              ('dispatch_node_runner.py', NODE_RUNNER_SOURCE), ('check_npu_status.py', STATUS_SOURCE)]:
@@ -146,9 +154,9 @@ def main():
                     stdout=log, stderr=log, timeout=120)
                 return dict(host=host, status='passed' if p.returncode == 0 else 'failed')
         with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
-            require(list(pool.map(copy, HOSTS[1:])), 'artifact_copy_failed')
+            require(list(pool.map(copy, [host for host in HOSTS if host != CONTROLLER_HOST])), 'artifact_copy_failed')
         stage = 'verify_deployment_imports'
-        report['deployment'] = parallel('install', lambda i, h: dict(controller=i == 0, backend=backend, clock=clock,
+        report['deployment'] = parallel('install', lambda i, h: dict(controller=h == CONTROLLER_HOST, backend=backend, clock=clock,
             archive=str(archive), archive_sha256=archive_hash, digests=digests, collective_only=COLLECTIVE_ONLY), timeout=150)
         checkpoint()
         require(report['deployment'], 'deployment_verification_failed')
@@ -162,9 +170,10 @@ def main():
                 break
             assert time.monotonic() < deadline, 'devices_busy_or_unknown_no_test_started'
             time.sleep(5)
-        port = 29794 if COLLECTIVE_ONLY else (29793 if WEEKLY93_MODE else 29782)
-        with socket.socket() as sock:
-            sock.bind(('0.0.0.0', port))
+        port = (29795 if WORLD == 16 else 29794) if COLLECTIVE_ONLY else (29793 if WEEKLY93_MODE else 29782)
+        if HOSTS[0] == CONTROLLER_HOST:
+            with socket.socket() as sock:
+                sock.bind(('0.0.0.0', port))
         stage = 'run_dispatch_combine_ab'
         report.update(tests_started=True, npu_tests_run=None, master_port=port)
         checkpoint()
@@ -175,8 +184,8 @@ def main():
             if WEEKLY93_MODE:
                 argv += ['--coordinated-start', '--rendezvous-timeout', '60']
             if COLLECTIVE_ONLY:
-                argv += ['--collective-only', '--execution-timeout', '240']
-            if index:
+                argv += ['--collective-only', '--execution-timeout', '240', '--nnodes', str(len(HOSTS))]
+            if host != CONTROLLER_HOST:
                 argv = ['ssh', '-T', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10', 'root@' + host, shlex.join(argv)]
             with (folder / ('launch-' + host + '.log')).open('wb') as log:
                 try:
@@ -243,11 +252,11 @@ def main():
         require(report['nodes'], 'one_or_more_nodes_failed')
         require(collected, 'result_collection_failed')
         if COLLECTIVE_ONLY:
-            assert len(ranks) == 64 and {r['rank'] for r in ranks} == set(range(64))
-            assert all(r['world'] == 64 and r['payload_bytes'] == 2304 and r['correctness_passed']
+            assert len(ranks) == WORLD and {r['rank'] for r in ranks} == set(range(WORLD))
+            assert all(r['world'] == WORLD and r['payload_bytes'] == 2304 and r['correctness_passed']
                        and r['default_all_gather_passed'] and r['reference_all_gather_passed']
                        and r['reference_all_gather_object_passed'] and r['cleanup_completed'] for r in ranks)
-            report.update(status='passed', collective_passed=True, correctness_passed=64)
+            report.update(status='passed', collective_passed=True, correctness_passed=WORLD)
             summary = None
         else:
             summary = aggregate_dispatch(ranks)
@@ -276,8 +285,8 @@ def main():
         if report['tests_started']:
             try:
                 report['postflight'] = parallel('occupancy', lambda i, h: {}, timeout=70)
-                report['all_64_devices_idle_after'] = all(r.get('status') == 'passed' and r.get('safe_to_use') is True for r in report['postflight'])
-                if not report['all_64_devices_idle_after']:
+                report['all_' + str(WORLD) + '_devices_idle_after'] = all(r.get('status') == 'passed' and r.get('safe_to_use') is True for r in report['postflight'])
+                if not report['all_' + str(WORLD) + '_devices_idle_after']:
                     report.update(status='failed', postflight_note='occupancy_not_confirmed_idle')
             except Exception as exc:
                 report.update(status='failed', postflight_error=type(exc).__name__)
@@ -287,7 +296,7 @@ def main():
     else:
         exported = {k: report[k] for k in ('status', 'phase', 'run_id', 'failed_stage', 'reason', 'error_type',
             'tests_started', 'npu_tests_run', 'ranks_reported', 'ranks_passed', 'cleanup_completed', 'rank_stages',
-            'all_64_devices_idle_after', 'error_excerpt', 'failed_nodes', 'log_dir') if k in report}
+            'all_64_devices_idle_after', 'all_16_devices_idle_after', 'error_excerpt', 'failed_nodes', 'log_dir', 'hosts', 'context') if k in report}
         if stage == 'preflight_occupancy':
             exported['preflight'] = [dict(host=r['host'], safe_to_use=r.get('safe_to_use')) for r in report['final_preflight']]
     print(json.dumps(exported))
