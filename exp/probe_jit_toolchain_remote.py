@@ -12,20 +12,25 @@ ROOT = Path('/home/c00996840/ai/exp')
 TOOL = Path('/home/c00996840/ai/ArcVexa/.arcvexa/toolchains/gcc13')
 CANN = Path('/home/Ascend/cann-9.2.0')
 RESUME_CANN_ENV = globals().get('RESUME_CANN_ENV', False)
+CXX17_PROBE = globals().get('CXX17_PROBE', False)
 
 
 def main():
     receipt = ROOT / 'run/scripts/clock-jit-toolchain-probe.json'
     if receipt.exists():
-        assert RESUME_CANN_ENV, 'existing_probe_inspect_first'
+        assert RESUME_CANN_ENV or CXX17_PROBE, 'existing_probe_inspect_first'
         prior = json.loads(receipt.read_text())
         assert prior['status'] == 'failed' and prior['npu_tests_run'] is False
-        assert all('cannot find ASCEND_HOME_PATH' in error for row in prior['variants']
-                   for kernel in row['kernels'] for error in kernel['errors']), 'unexpected_prior_probe_failure'
+        if CXX17_PROBE:
+            assert all(not row['passed'] for row in prior['variants'])
+            assert any('stl_pair.h' in error for row in prior['variants'] for kernel in row['kernels'] for error in kernel['errors'])
+        else:
+            assert all('cannot find ASCEND_HOME_PATH' in error for row in prior['variants']
+                       for kernel in row['kernels'] for error in kernel['errors']), 'unexpected_prior_probe_failure'
         archived = receipt.with_name('clock-jit-toolchain-probe-prior-' + datetime.datetime.now().strftime('%Y%m%d_%H%M%S') + '.json')
         archived.write_bytes(receipt.read_bytes())
     else:
-        assert not RESUME_CANN_ENV, 'expected_prior_probe_missing'
+        assert not RESUME_CANN_ENV and not CXX17_PROBE, 'expected_prior_probe_missing'
     previous = json.loads((ROOT / 'run/scripts/clock-ep64-run-result.json').read_text())
     assert previous['run_id'] == 'clock-pr1-ep64-20261204_203805' and previous['status'] == 'failed'
     assert previous['ranks_passed'] == 0 and previous['all_64_devices_idle_after'] is True
@@ -52,6 +57,9 @@ def main():
               '-I' + str(ROOT / 'deep_gemm/include'), '-I' + str(CANN / 'aarch64-linux/asc/include/adv_api')]
     variants = [('system_default', [], ''), ('gcc13_headers', [], ':'.join(include_paths)),
                 ('system_legacy_concepts', ['-D__cpp_concepts=201907L'], '')]
+    if CXX17_PROBE:
+        variants = [('system_cxx17', ['-std=c++17'], ''),
+                    ('gcc13_cxx17', ['-std=c++17'], ':'.join(include_paths))]
     results, selected = [], None
     for label, extra, include in variants:
         env = dict(os.environ)
@@ -96,6 +104,11 @@ def main():
                   variants=results, selected_variant=selected['variant'] if selected else None,
                   selected_cplus_include_path=selected['cplus_include_path'] if selected else '',
                   selected_extra_flags=selected['extra_flags'] if selected else [])
+    if CXX17_PROBE:
+        pair = Path('/usr/include/c++/12/bits/stl_pair.h')
+        if pair.is_file():
+            lines = pair.read_text(errors='replace').splitlines()
+            result['system_pair_error_context'] = ['%d: %s' % (i + 1, lines[i]) for i in range(326, min(333, len(lines)))]
     receipt.write_text(json.dumps(result, indent=2), encoding='utf-8')
     print(json.dumps(result))
     return 0 if selected else 1

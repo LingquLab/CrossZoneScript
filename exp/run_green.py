@@ -13,6 +13,7 @@ ACTIONS = {'focused-build': ('focused_build_remote.py', 1100),
            'inspect-jit': ('inspect_jit_remote.py', 90),
            'probe-jit-toolchain': ('probe_jit_toolchain_remote.py', 510),
            'probe-jit-toolchain-env': ('probe_jit_toolchain_remote.py', 510),
+           'probe-jit-cxx17': ('probe_jit_toolchain_remote.py', 360),
            'inspect-focused': ('inspect_focused_remote.py', 90)}
 
 
@@ -40,6 +41,8 @@ def main():
         source = b'RESUME_MODE = "math"\n' + source
     elif action == 'probe-jit-toolchain-env':
         source = b'RESUME_CANN_ENV = True\n' + source
+    elif action == 'probe-jit-cxx17':
+        source = b'CXX17_PROBE = True\n' + source
     elif action == 'deploy-benchmark':
         scripts = Path(__file__).resolve().parent
         prefix = ''
