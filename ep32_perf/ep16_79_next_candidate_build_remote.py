@@ -42,4 +42,7 @@ try:
  s.update(status='WHEEL_BUILT_INSTALLED_CPU_VERIFIED',fresh_run_JIT_cache_empty=not any((R/'prompt-jit-cache/packages').iterdir()));save()
 except Exception as e:
  s.update(status='BUILD_FAILED_NO_DEVICE',error=type(e).__name__+': '+str(e)[:300]);(R/'build-error.txt').write_text(traceback.format_exc());log=R/(s.get('phase','')+'.log');s['first_errors']=[x[:300] for x in log.read_text(errors='replace').splitlines() if any(t in x.lower() for t in ['error:','fatal error','cmake error','failed'])][:5] if log.exists() else [];save()
+
+if 'EVENT_BRIEF' in globals():
+ s['event_api_evidence']=str(EVENT_ROOT/'capacity-excerpts.json');save()
 brief={k:v for k,v in s.items() if k not in ['source_dirty_after']};text=json.dumps(brief,separators=(',',':'));assert len(text.encode())<3600;print(text)
