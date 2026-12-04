@@ -50,7 +50,7 @@ def main():
     args.output.mkdir(parents=True, exist_ok=True)
     path = args.output / ('rank-' + str(rank) + '.json')
     assert not path.exists(), 'existing_rank_result_no_replay'
-    result = dict(status='failed', rank=rank, world=world, local_rank=local, run_id=args.run_id,
+    result = dict(status='failed', rank=rank, pid=os.getpid(), world=world, local_rank=local, run_id=args.run_id,
         stage='import', samples=[], cleanup={}, correctness_passed=False,
         context=dict(total_bs=world * 4, ep=world, tokens_per_rank=4, hidden=5120,
                      experts=world * 6, topk=6, dtype='bfloat16', routing='balanced_distinct_rank',

@@ -38,6 +38,7 @@ ACTIONS = {'focused-build': ('focused_build_remote.py', 1100),
            'resume-weekly93-ops': ('weekly93_prepare_remote.py', 3300),
            'install-weekly93-180': ('weekly93_install_remote.py', 3300),
            'rollout-weekly93': ('weekly93_rollout_remote.py', 9000),
+           'debug-weekly93': ('weekly93_debug_remote.py', 2700),
            'inspect-aicpu-cann93': ('inspect_cann93_aicpu_remote.py', 180),
            'probe-collective-cann93': ('probe_cann93_collective_remote.py', 900),
            'probe-collective-weekly93': ('probe_cann93_collective_remote.py', 900),
@@ -68,7 +69,17 @@ def main():
     env = dict(os.environ)
     env['PATH'] = str(Path(context['ssh']).parent) + os.pathsep + env.get('PATH', '')
     source = Path(__file__).with_name(filename).read_bytes()
-    if action == 'rollout-weekly93':
+    if action == 'debug-weekly93':
+        scripts = Path(__file__).resolve().parent
+        prefix = ''
+        for variable, name in [('COLLECTIVE_SOURCE', 'probe_cann93_collective_remote.py'),
+                               ('COLLECTIVE_WORKER_SOURCE', 'cann93_collective_worker.py'),
+                               ('SMOKE_SOURCE', 'dispatch_smoke8_remote.py'),
+                               ('WORKER_SOURCE', 'dispatch_ab_bench.py'), ('PROFILE_SOURCE', 'dispatch_profile.py')]:
+            prefix += variable + '=' + repr((scripts / name).read_text(encoding='utf-8')) + '\n'
+        prefix += 'STATUS_SOURCE=' + repr((scripts.parent / 'arcvexa/diagnostics/check_npu_status.py').read_text(encoding='utf-8')) + '\n'
+        source = prefix.encode() + source
+    elif action == 'rollout-weekly93':
         scripts = Path(__file__).resolve().parent
         prefix = ''
         for variable, name in [('NODE_PACKAGE_SOURCE', 'weekly93_rollout_node.py'), ('INSTALL_SOURCE', 'weekly93_install_remote.py'),
@@ -181,7 +192,7 @@ def main():
     if report.get('status') == 'passed' and report.get('ssh_exit_code') == 0:
         print(json.dumps(report))
     else:
-        print(json.dumps(report), file=sys.stderr)
+        print(json.dumps(report, indent=2), file=sys.stderr)
         raise SystemExit(1)
 
 

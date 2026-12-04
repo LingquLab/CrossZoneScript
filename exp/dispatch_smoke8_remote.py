@@ -11,6 +11,7 @@ import socket
 import subprocess
 
 ROOT = Path('/home/c00996840/ai/exp')
+WEEKLY93_MODE = globals().get('WEEKLY93_MODE', False)
 CANN93_MODE = globals().get('CANN93_MODE', False)
 MIXED_RUNTIME = globals().get('CANN93_BUILD_CANN92_RUNTIME', False)
 PRELOAD_OPAPI = globals().get('HYBRID_PRELOAD_OPAPI', False)
@@ -20,6 +21,7 @@ assert not MIXED_RUNTIME or CANN93_MODE
 assert not PRELOAD_OPAPI or MIXED_RUNTIME
 assert not RESUME_PRELOAD or PRELOAD_OPAPI
 assert not HYBRID_TOOLKIT or (PRELOAD_OPAPI and not RESUME_PRELOAD)
+assert not WEEKLY93_MODE or not (CANN93_MODE or MIXED_RUNTIME or PRELOAD_OPAPI or RESUME_PRELOAD or HYBRID_TOOLKIT)
 BASE_NAME = 'dispatch-ab-cann93-cann92-runtime' if MIXED_RUNTIME else ('dispatch-ab-cann93' if CANN93_MODE else 'dispatch-ab')
 if PRELOAD_OPAPI:
     BASE_NAME += '-preload'
@@ -30,6 +32,11 @@ CANN = '/mnt/share/chenxu/cann-9.3.0' if CANN93_MODE else '/home/Ascend/cann-9.2
 RUNTIME = '/home/Ascend/cann-9.2.0' if MIXED_RUNTIME else CANN
 BACKEND = ROOT / ('.exp-validation/dispatch-backend-cann93' if CANN93_MODE else '.exp-validation/dispatch-backend')
 CLOCK = ROOT / ('.exp-validation/clock-focused-cann93-cxx17' if CANN93_MODE else '.exp-validation/clock-focused-cxx17')
+if WEEKLY93_MODE:
+    BASE = ROOT / '.exp-validation/dispatch-ab-weekly93'
+    CANN = RUNTIME = '/home/c00996840/pkg/cann-9.3.0'
+    BACKEND = ROOT / '.exp-validation/dispatch-backend-weekly93'
+    CLOCK = ROOT / '.exp-validation/clock-focused-weekly93-cxx17'
 TOOL = '/home/c00996840/ai/ArcVexa/.arcvexa/toolchains/gcc13'
 PYTHON = '/home/anaconda3/envs/arc-vexa/bin/python'
 
@@ -40,6 +47,8 @@ def main():
         receipt_name = receipt_name.replace('-result.json', '-preload-result.json')
     if HYBRID_TOOLKIT:
         receipt_name = receipt_name.replace('-result.json', '-toolkit-result.json')
+    if WEEKLY93_MODE:
+        receipt_name = 'dispatch-ab-smoke8-weekly93-result.json'
     receipt = ROOT / 'run/scripts' / receipt_name
     prior = None
     if RESUME_PRELOAD:
@@ -59,7 +68,15 @@ def main():
     assert hashlib.sha256(native.read_bytes()).hexdigest() == backend['binary_sha256']
     clock = json.loads((CLOCK / 'manifest.json').read_text())
     assert clock['status'] == 'passed'
-    if CANN93_MODE:
+    if WEEKLY93_MODE:
+        built = json.loads((ROOT / 'run/scripts/weekly93-build-result.json').read_text())
+        assert built['status'] == 'passed' and built['cann_root'] == CANN
+        assert clock['cann_root'] == backend['cann_root'] == CANN
+        assert hashlib.sha256(Path(clock['binary']).read_bytes()).hexdigest() == clock['binary_sha256']
+        assert clock['binary_sha256'] == built['clock']['binary_sha256'] == '3854f42483d1a05ba8f11af5378af52ed4863ca91a68593e13cc2a5197c17b25'
+        assert backend['binary_sha256'] == built['backend']['binary_sha256'] == '7d06b6240eca432f52ac3a4a6c345e7ab762d4d7de7a36b0710b70f53097d748'
+        assert hashlib.sha256((Path(CANN) / 'lib64/libhcomm.so').read_bytes()).hexdigest() == '4d0e1ab682caf161d62d86ca59bcb59161c50397b21b29fe5868a841694bea50'
+    elif CANN93_MODE:
         assert clock['cann_root'] == backend['cann_root'] == CANN
         assert hashlib.sha256(Path(clock['binary']).read_bytes()).hexdigest() == clock['binary_sha256']
         assert hashlib.sha256((Path(CANN) / 'lib64/libhcomm.so').read_bytes()).hexdigest() == 'fcbf0e8e60d60e11fc458a26c21568583ad2730f4cf8b706079afbde590a379a'
@@ -88,6 +105,8 @@ def main():
         else:
             (BASE / name).write_text(source, encoding='utf-8')
     run_prefix = 'dispatch-ab-smoke8-cann93-cann92rt-' if MIXED_RUNTIME else ('dispatch-ab-smoke8-cann93-' if CANN93_MODE else 'dispatch-ab-smoke8-')
+    if WEEKLY93_MODE:
+        run_prefix = 'dispatch-ab-smoke8-weekly93-'
     if PRELOAD_OPAPI:
         run_prefix += 'preload-'
     if HYBRID_TOOLKIT:
@@ -162,13 +181,16 @@ def main():
         checkpoint()
         if not RESUME_PRELOAD and not HYBRID_TOOLKIT:
             assert report['preflight']['safe_to_use'], 'devices_busy_or_unknown_no_test_started'
-        port = 29789 if HYBRID_TOOLKIT else (29788 if PRELOAD_OPAPI else (29787 if MIXED_RUNTIME else (29783 if CANN93_MODE else 29781)))
+        port = 29792 if WEEKLY93_MODE else (29789 if HYBRID_TOOLKIT else (29788 if PRELOAD_OPAPI else (29787 if MIXED_RUNTIME else (29783 if CANN93_MODE else 29781))))
         with socket.socket() as sock:
             sock.bind(('127.0.0.1', port))
         libs = TOOL + '/lib:/home/anaconda3/envs/arc-vexa/lib:' + RUNTIME + '/lib64:/usr/lib64:/usr/local/Ascend/driver/lib64/driver:/usr/local/Ascend/driver/lib64/common'
         site = str(BACKEND / 'site') + ':' + str(CLOCK / 'site')
         clock_cache = ROOT / ('.exp-validation/jit-clock-pr1-cann93-cxx17' if CANN93_MODE else '.exp-validation/jit-clock-pr1-cxx17')
         backend_cache = ROOT / ('.exp-validation/jit-dispatch-ab-cann93' if CANN93_MODE else '.exp-validation/jit-dispatch-ab')
+        if WEEKLY93_MODE:
+            clock_cache = ROOT / '.exp-validation/jit-clock-pr1-weekly93-cxx17'
+            backend_cache = ROOT / '.exp-validation/jit-dispatch-ab-weekly93'
         if MIXED_RUNTIME:
             clock_cache = ROOT / '.exp-validation/jit-clock-pr1-cann93-cann92rt'
             backend_cache = ROOT / '.exp-validation/jit-dispatch-ab-cann93-cann92rt'
@@ -184,7 +206,7 @@ def main():
             '--node-rank=0', '--master-addr=127.0.0.1', '--master-port=' + str(port), '--max-restarts=0',
             str(BASE / 'dispatch_ab_bench.py'), '--run-id', run_id, '--output', str(output),
             '--warmup', '1', '--iterations', '2', '--profile-kernels', '--backend-site', str(BACKEND / 'site')]
-        if MIXED_RUNTIME:
+        if MIXED_RUNTIME or WEEKLY93_MODE:
             command += ['--expected-runtime-root', RUNTIME]
         if PRELOAD_OPAPI:
             command += ['--preload-opapi']
@@ -200,7 +222,7 @@ def main():
                 log.write(probe.stdout)
             assert probe.returncode == 0, 'runtime_import_preflight_failed'
             report['loaded_runtime_libraries_before_jit'] = json.loads(probe.stdout)
-        if CANN93_MODE and not RESUME_PRELOAD and not HYBRID_TOOLKIT:
+        if (CANN93_MODE or WEEKLY93_MODE) and not RESUME_PRELOAD and not HYBRID_TOOLKIT:
             stage = 'single_device_jit_compile_load'
             # 复用同一套命令内环境；只进行编译加载，不启动时钟设备 kernel。
             index = command.index(PYTHON)
@@ -260,7 +282,7 @@ def main():
         assert code == 0 and not report.get('timed_out'), 'smoke_torchrun_failed'
         assert len(ranks) == 8 and {r['rank'] for r in ranks} == set(range(8)), 'incomplete_smoke_ranks'
         assert report['ranks_passed'] == report['correctness_passed'] == report['cleanup_completed'] == 8
-        if MIXED_RUNTIME:
+        if MIXED_RUNTIME or WEEKLY93_MODE:
             maps = [r['loaded_runtime_libraries_after_test'] for r in sorted(ranks, key=lambda r:r['rank'])]
             assert all(row == maps[0] for row in maps), 'rank_runtime_library_mismatch'
             report['loaded_runtime_libraries'] = maps[0]
