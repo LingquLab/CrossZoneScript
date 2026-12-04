@@ -14,7 +14,7 @@ class ProbeError(Exception):
     pass
 
 
-def read_credentials(path):
+def read_credentials(path, target_host):
     raw = Path(path).read_bytes()
     if len(raw) > 8192:
         raise ProbeError("DOCUMENT_TOO_LARGE")
@@ -27,8 +27,9 @@ def read_credentials(path):
         "password": "password|passwd|pwd|密码|口令|登录密码",
         "port": "port|端口|ssh端口",
     }
-    fields = {key: [] for key in aliases}
-    hosts = set()
+    sections = []
+    section = {"fields": {key: [] for key in aliases}, "hosts": set()}
+    sections.append(section)
     for line in text.splitlines():
         line = re.sub(r"^\s*[-*]\s+", "", line.strip())
         if line.startswith("|"):
@@ -37,15 +38,23 @@ def read_credentials(path):
                 line = cells[0] + ":" + cells[1]
         matched = False
         for key, names in aliases.items():
-            match = re.fullmatch(r"\s*[*`]*(?:" + names + r")[*`]*\s*[:：=]\s*(.*?)\s*", line, re.I)
+            match = re.fullmatch(r"\s*[*`]*(?:" + names + r")[*`]*(?:\s*[:：=]\s*|\s+)(.*?)\s*", line, re.I)
             if match:
                 value = match.group(1)
                 if len(value) >= 2 and value.startswith("`") and value.endswith("`"):
                     value = value[1:-1]
-                fields[key].append(value)
+                section["fields"][key].append(value)
                 matched = True
         if not matched:
-            hosts.update(re.findall(r"(?<![\w.])(?:\d{1,3}\.){3}\d{1,3}(?![\w.])", line))
+            hosts = re.findall(r"(?<![\w.])(?:\d{1,3}\.){3}\d{1,3}(?![\w.])", line)
+            if not hosts and re.search(r"pod|pc16|a5-1d", line, re.I):
+                section = {"fields": {key: [] for key in aliases}, "hosts": set()}
+                sections.append(section)
+            section["hosts"].update(hosts)
+    selected = [s for s in sections if target_host in s["hosts"]]
+    if len(selected) != 1:
+        raise ProbeError("HOST_GROUP_MISSING_OR_AMBIGUOUS")
+    fields, hosts = selected[0]["fields"], selected[0]["hosts"]
     fields = {key: list(dict.fromkeys(values)) for key, values in fields.items()}
     if len(fields["user"]) != 1 or len(fields["password"]) != 1:
         raise ProbeError("CREDENTIAL_FIELDS_MISSING_OR_AMBIGUOUS")
@@ -99,9 +108,9 @@ def classify_error(text):
 
 
 def probe(args):
-    user, password, port, hosts = read_credentials(args["credential_file"])
-    del password
     host = args["host"]
+    user, password, port, hosts = read_credentials(args["credential_file"], host)
+    del password
     if host not in hosts:
         raise ProbeError("HOST_NOT_IN_APPROVED_DOCUMENT")
     ssh = find_ssh()
@@ -116,7 +125,7 @@ def probe(args):
         env.update(SSH_ASKPASS=helper.as_posix(), SSH_ASKPASS_REQUIRE="force", DISPLAY="unused:0",
                    MEGAMOE_PYTHON=Path(sys.executable).as_posix(),
                    MEGAMOE_ASKPASS_READER=Path(__file__).resolve().as_posix(),
-                   MEGAMOE_CREDENTIAL_FILE=args["credential_file"])
+                   MEGAMOE_CREDENTIAL_FILE=args["credential_file"], MEGAMOE_TARGET_HOST=host)
         command = [str(ssh), "-T", "-o", "BatchMode=no", "-o", "StrictHostKeyChecking=yes",
                    "-o", "UserKnownHostsFile=" + known_hosts.as_posix(), "-o", "ConnectTimeout=10",
                    "-o", "ConnectionAttempts=1", "-o", "NumberOfPasswordPrompts=1",
@@ -144,7 +153,7 @@ def main():
             prompt = " ".join(sys.argv[2:]).lower()
             if "password" not in prompt and "密码" not in prompt:
                 return 1
-            _, password, _, _ = read_credentials(os.environ["MEGAMOE_CREDENTIAL_FILE"])
+            _, password, _, _ = read_credentials(os.environ["MEGAMOE_CREDENTIAL_FILE"], os.environ["MEGAMOE_TARGET_HOST"])
             # Only the SSH client's private askpass pipe receives this output.
             sys.stdout.write(password + "\n")
             return 0
