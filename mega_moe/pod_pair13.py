@@ -5,7 +5,6 @@ import logging
 from pathlib import Path
 import re
 import shlex
-import statistics
 import time
 from pod_common import connect, credentials
 from pod_deploy_build import REMOTE, REVISION
@@ -30,9 +29,12 @@ def saved_output(root, label):
     return "\n".join(p.read_text(encoding="utf-8", errors="replace") for p in sorted(root.glob(label + "-*.log")))
 
 
-def main():
+def main(*, attach_probe=False):
     logging.disable(logging.CRITICAL)
     root = Path.cwd() / "urma-bench" / REVISION
+    record_prefix = "pair13-attach-probe" if attach_probe else "pair13"
+    directions = ["read"] if attach_probe else ["read", "write"]
+    submissions = ["single"] if attach_probe else ["single", "batch", "coalesce"]
     clients, cases = [], []
     stage, label = "password_auth", ""
     try:
@@ -46,27 +48,29 @@ def main():
             "assert all(hashlib.sha256((r/'install-off'/p).read_bytes()).hexdigest()==h for p,h in b['artifact_sha256'].items()); "
             "print(json.dumps({'revision':s['revision'],'profile':'OFF','artifacts_match':True}))")
         for i,c in enumerate(clients): print(json.dumps({"host_index": i, "identity": remote_json(c, script)}))
-        with (root / "pair13-attempt.json").open("x", encoding="utf-8") as f:
+        with (root / (record_prefix + "-attempt.json")).open("x", encoding="utf-8") as f:
             json.dump({"revision": REVISION, "hosts": hosts[:2], "devices": [0,0], "warmup": 3,
-                       "repeat": 5, "aligned": False, "purpose": "functional smoke; not formal bandwidth"}, f)
-        for direction in ["read", "write"]:
-            for submit in ["single", "batch", "coalesce"]:
-                label = direction + "-13-k4-" + submit
+                       "repeat": 5, "aligned": False, "attach_existing_ra": attach_probe}, f)
+        for direction in directions:
+            for submit in submissions:
+                plan = direction + "-13-k4-" + submit
+                label = plan + "-attach-probe" if attach_probe else plan
                 stage = label + ":device_occupancy"
                 script = ("import subprocess,json; p=subprocess.run(['npu-smi','info','-t','proc-mem','-i','0'],capture_output=True,timeout=8); "
                           "t=p.stdout.decode(); assert p.returncode==0 and 'No process in device.' in t and 'Process id' not in t; print(json.dumps({'device':0,'state':'idle'}))")
                 for c in clients: remote_json(c, script)
-                port = 45280 + len(cases) * 4
+                port = (45320 if attach_probe else 45280) + len(cases) * 4
                 script = ("import socket,json; sockets=[]; "
                           "[(lambda s,p:(s.bind((" + repr(hosts[0]) + ",p)),sockets.append(s)))(socket.socket(),p) for p in " + repr([port,port+1]) + "]; "
                           "print(json.dumps({'ports_available':True})); [s.close() for s in sockets]")
                 remote_json(clients[0], script)
                 stage = label + ":execute"
                 install = REMOTE + "/install-off"
+                attach = "export TILEXR_UDMA_ATTACH_EXISTING_RA=1; " if attach_probe else ""
                 shell = ("export LD_LIBRARY_PATH=" + shlex.quote(install + "/lib") + ':"${LD_LIBRARY_PATH:-}"; '
                     + "export TILEXR_COMM_ID=" + shlex.quote(hosts[0] + ":" + str(port)) + "; "
                     + "export URMA_BENCH_DEVICE=0 URMA_BENCH_WARMUP=3 URMA_BENCH_REPEAT=5 URMA_BENCH_ALIGN_START=0; "
-                    + "exec " + shlex.join([install + "/bin/tilexr_urma_coalesce", REMOTE + "/plans/" + label + ".json"]))
+                    + attach + "exec " + shlex.join([install + "/bin/tilexr_urma_coalesce", REMOTE + "/plans/" + plan + ".json"]))
                 mpi_run(clients, hosts, ["bash", "-c", shell], root, label, 180, emit=False)
                 stage = label + ":validate_samples"
                 text = saved_output(root, label)
@@ -89,14 +93,14 @@ def main():
                     "timing_mode":"unaligned functional smoke; excluded from formal bandwidth"}
                 cases.append(case)
                 print(json.dumps(case))
-                (root / "pair13-cases.json").write_text(json.dumps(cases,indent=2))
+                (root / (record_prefix + "-cases.json")).write_text(json.dumps(cases,indent=2))
         return 0
     except Exception as exc:
         text = saved_output(root, label) if label else ""
         excerpt = [line[:300] for line in text.splitlines() if re.search(r'error|failed|mismatch|exception|timeout',line,re.I)][:8]
         result = {"revision":REVISION,"first_failure_stage":stage,"error_type":type(exc).__name__,
-                  "completed_cases":cases,"failure_excerpt":excerpt}
-        (root / "pair13-failure.json").write_text(json.dumps(result,ensure_ascii=False,indent=2))
+                  "attach_existing_ra":attach_probe,"completed_cases":cases,"failure_excerpt":excerpt}
+        (root / (record_prefix + "-failure.json")).write_text(json.dumps(result,ensure_ascii=False,indent=2))
         print(json.dumps(result,ensure_ascii=False))
         return 2
     finally:
