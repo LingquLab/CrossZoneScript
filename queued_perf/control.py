@@ -95,6 +95,24 @@ if __name__=='__main__':
             block=options['block'];request=dict(**identity,block=block,arm=ORDER[block])
             result=dict(**request,**parallel('diagnose',request))
             save(f'diagnostics_{block}.json',result)
+        elif action=='collect_missing':
+            block=options['block'];request=dict(**identity,block=block,arm=ORDER[block])
+            result=json.loads((STATE/f'collect_{block}.json').read_text())
+            assert not result['all_ok']
+            assert not (STATE/f'collect_{block}_recovery.started.json').exists(),'Inspect previous recovery before replay'
+            pending=[]
+            for node,row in enumerate(result['results']):
+                if not row.get('ok'):
+                    assert row.get('error')=='AuthenticationException' and 'command_exit_code' not in row
+                    pending.append(node)
+            save(f'collect_{block}_recovery.started.json',dict(**request,pending=pending))
+            with concurrent.futures.ThreadPoolExecutor(max_workers=len(pending)) as pool:
+                values=list(pool.map(lambda node:(node,call(node,'collect',request)),pending))
+            for node,row in values:result['results'][node]=row
+            result['all_ok']=all(row.get('ok') for row in result['results'])
+            save(f'collect_{block}_recovery.json',result)
+            assert result['all_ok'],'Inspect saved recovery results before continuing'
+            result=dict(**request,all_ok=True,results=[{key:value for key,value in row.items() if key!='ranks'} for row in result['results']])
         elif action=='collect':
             block=options['block'];request=dict(**identity,block=block,arm=ORDER[block])
             assert json.loads((STATE/f'block_{block}.json').read_text())['all_ok']

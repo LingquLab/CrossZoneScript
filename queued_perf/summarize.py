@@ -40,7 +40,9 @@ def group_summary(rows):
 def summarize():
     blocks=[];all_rows=[]
     for block,arm in enumerate(ORDER):
-        result=json.loads((STATE/f'collect_{block}.json').read_text());assert result['all_ok']
+        path=STATE/f'collect_{block}_recovery.json'
+        if not path.exists():path=STATE/f'collect_{block}.json'
+        result=json.loads(path.read_text());assert result['all_ok']
         ranks=sorted([r for node in result['results'] for r in node['ranks']],key=lambda r:r['rank'])
         assert [r['rank'] for r in ranks]==list(range(64))
         groups={}
