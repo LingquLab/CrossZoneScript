@@ -7,7 +7,7 @@ from pathlib import Path
 root=Path('/home/c00996840/ai/ArcVexa')
 runtime='8b395cbbbc3ac57cb6d6cd8ab869338238e3efaa'
 assert BACKEND in ('tilexr','deepep-lueelu','deepep-ascend')
-path=root/'.arcvexa/docker-validation'/runtime/('api-'+BACKEND+'.json')
+path=root/'.arcvexa/docker-validation'/runtime/('api-'+BACKEND+SUFFIX+'.json')
 report=dict(read_only=True,container_started=False,npu_tests_run=False,backend=BACKEND,receipt_exists=path.is_file())
 def clean(line):
     line=re.sub(r'https?://[^\s\'"<>]+','<url>',line)
@@ -53,10 +53,11 @@ print(json.dumps(report,ensure_ascii=True))
 '''
 
 
-def main(backend='tilexr'):
+def main(backend='tilexr', run_built=False):
     assert backend in ('tilexr','deepep-lueelu','deepep-ascend')
-    inspector.REMOTE='BACKEND = '+repr(backend)+'\n'+REMOTE
-    inspector.main(prefix='green-docker-api-'+backend+'-inspect')
+    suffix='-run' if run_built else ''
+    inspector.REMOTE='BACKEND = '+repr(backend)+'\nSUFFIX = '+repr(suffix)+'\n'+REMOTE
+    inspector.main(prefix='green-docker-api-'+backend+suffix+'-inspect')
 
 
 if __name__ == '__main__':
