@@ -52,6 +52,9 @@ def worker(local, options):
     host_join(store, 'context_ready', rank, world)
     # Preparation only: create HCCL's communicator before SymmBuffer's AIV channels.
     dist.all_reduce(context, group=group)
+    # Preparation fence: finish first collective/channel initialization before
+    # SymmBuffer starts a second channel exchange. This is outside profiling.
+    torch.npu.synchronize()
     sys.path.insert(0, '/deepep-test/timer-src/main-timer/tests')
     from test_mega_moe import MegaMoECase
     case = MegaMoECase(group, 5120, 2304, 384, 6, 1024, num_shared_experts=1,

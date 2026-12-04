@@ -14,7 +14,7 @@ HERE=Path(__file__).resolve().parent
 sys.path.insert(0,str(HERE.parent/'route_allgather'))
 from prepare import HOSTS,connect,execute
 from run import IDLE
-STATE=Path('evidence/queued-perf-v1')
+STATE=Path('evidence/queued-perf-v2')
 ORDER=('historical','current','current','historical')
 PYTHONS=dict(historical='/deepep-test/timer-env-main/bin/python',
     current='/deepep-test/internal-allgather-env/cfded8498a5aa0aefd58985f93bbf8a8f3af9a64/bin/python')
