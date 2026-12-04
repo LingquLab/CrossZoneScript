@@ -1,0 +1,43 @@
+import pathlib,json,subprocess,os,shlex,shutil,hashlib,traceback
+R=pathlib.Path('/root/deepep-build-validation/ep16-2x8p-6b254ec584c3-host188-cann93-v1');prep=json.loads((R/'preparation.json').read_text());assert prep['status']=='CANN93_SOURCE_PREPARED' and not (R/'build-result.json').exists(),'Inspect existing build state before replay'
+REV=prep['revision'];src=R/'source';CANN=pathlib.Path(prep['cann_root']);PY='/root/ep8flow/bin/python';SDK=src/'third-party/shmem/install/shmem'
+s={'revision':REV,'native_revision':'5393d0d6fb832bf8a6d0f5b67b925baeb809610c','root':str(R),'status':'BUILDING_CANN93','device_launch':False,'cann_root':str(CANN),'SHMEM_ROOT':str(SDK)}
+def save():(R/'build-result.json').write_text(json.dumps(s,indent=2))
+def sha(p):return hashlib.sha256(p.read_bytes()).hexdigest()
+def run(phase,args,cwd=R,timeout=180):
+ s['phase']=phase;save()
+ with (R/(phase+'.log')).open('wb') as f:p=subprocess.run(list(map(str,args)),cwd=cwd,env=env,stdout=f,stderr=subprocess.STDOUT,timeout=timeout)
+ assert p.returncode==0,phase+' failed exit '+str(p.returncode)
+ return (R/(phase+'.log')).read_text(errors='replace')
+clean={k:v for k,v in os.environ.items() if not k.startswith(('ASCEND_','HCCL_','GE_')) and k not in ['LD_LIBRARY_PATH','LD_PRELOAD','PYTHONPATH','PYTHONHOME']}
+raw=subprocess.check_output(['bash','--noprofile','--norc','-c','source '+shlex.quote(str(CANN/'set_env.sh'))+' >/dev/null\nenv -0'],env=clean);env=dict(x.split('=',1) for x in raw.decode().split('\0') if '=' in x)
+env.update(DEEPEP_NPU_ARCH='Ascend950',DEEPEP_BUILD_TYPE='Release',DEEPEP_BUILD_MEGAMOE='OFF',DEEPEP_BUILD_EP_GMM_FUSED='OFF',DEEPEP_LL_REFERENCE_PROFILE='OFF',DEEPEP_LL_RDMA='ON',TORCH_DEVICE_BACKEND_AUTOLOAD='0',CMAKE_BUILD_PARALLEL_LEVEL='4',MAX_JOBS='4',CCACHE_DISABLE='1',PIP_NO_INDEX='1',PIP_DISABLE_PIP_VERSION_CHECK='1',ASCEND_PROF_SK_ON='0',ASCEND_LAUNCH_BLOCKING='0',debug_op_exec_trace='0',OMP_NUM_THREADS='1',MKL_NUM_THREADS='1',DEEPEP_LL_RUN_REVISION=REV)
+save()
+try:
+ assert 'cann-9.2.T101' not in env.get('LD_LIBRARY_PATH','')
+ seed=pathlib.Path('/root/deepep-validation-6473-newpair-v1/source/third-party/shmem/3rdparty/json');target=src/'third-party/shmem/3rdparty/json';assert (seed/'single_include/nlohmann/json.hpp').is_file()
+ shutil.copytree(seed,target,ignore=shutil.ignore_patterns('.git','build','_build','install'));assert sha(seed/'single_include/nlohmann/json.hpp')==sha(target/'single_include/nlohmann/json.hpp')
+ s['json_header_sha256']=sha(target/'single_include/nlohmann/json.hpp');env.pop('SHMEM_ROOT',None)
+ run('shmem-cann93',[PY,'scripts/build_shmem.py'],cwd=src,timeout=1800)
+ sdk=json.loads((SDK/'deepep-sdk.json').read_text());assert sdk['revision']=='b41a8fa560b03ddfd9001052cd6002c6a28de809' and sdk['build']['cann_version']=='9.3.0';s['sdk_build']=sdk['build']
+ for name,digest in sdk['sha256'].items():assert sha(SDK/name)==digest
+ env['SHMEM_ROOT']=str(SDK)
+ for name in ['wheels','build-jit-cache','prompt-jit-cache/packages']:(R/name).mkdir(parents=True)
+ env['EP_JIT_CACHE_DIR']=str(R/'build-jit-cache')
+ run('native-wheel',[PY,'-m','pip','wheel','-v','--no-deps','--no-build-isolation','--no-cache-dir','--wheel-dir',R/'wheels','.'],cwd=src,timeout=1800)
+ wheels=list((R/'wheels').glob('*.whl'));assert len(wheels)==1;wheel=wheels[0];s.update(wheel=str(wheel),wheel_sha256=sha(wheel))
+ venv=R/'runtime-installed';run('private-venv',[PY,'-m','venv','--system-site-packages',venv]);py=venv/'bin/python'
+ pure=pathlib.Path(subprocess.check_output([str(py),'-c','import sysconfig;print(sysconfig.get_path("purelib"))'],env=env,text=True).strip());(pure/'existing-framework-dependencies.pth').write_text('/root/ep8flow/lib/python3.11/site-packages\n')
+ run('private-wheel-install',[py,'-m','pip','install','--no-index','--no-deps','--ignore-installed',wheel]);env['PYTHONPATH']=str(R);env['EP_JIT_CACHE_DIR']=str(R/'prompt-jit-cache/packages')
+ probe="import runpy,pathlib,json,torch,torch_npu;h=runpy.run_path("+repr(str(src/'tests/elastic/test_dispatch.py'))+");p=h['_import_installed_deep_ep']();a=pathlib.Path(p.__file__).resolve();assert str(a).startswith("+repr(str(pure)+'/')+");assert not torch.npu.is_initialized();print(json.dumps({'python':__import__('sys').executable,'package_selected_by_test':str(a),'torch':torch.__version__,'torch_npu':torch_npu.__version__}))"
+ selected=json.loads(run('cpu-installed-import',[py,'-c',probe]).splitlines()[-1]);s.update(selected)
+ dirty=subprocess.check_output(['git','-C',str(src),'status','--porcelain','--untracked-files=normal'],text=True);assert not subprocess.check_output(['git','-C',str(src),'diff','HEAD','--name-only'],text=True);s['source_dirty_after']=dirty;s['run_dirty']=bool(dirty)
+ exports={k:env[k] for k in ['SHMEM_ROOT','PYTHONPATH','EP_JIT_CACHE_DIR','ASCEND_PROF_SK_ON','ASCEND_LAUNCH_BLOCKING','debug_op_exec_trace','OMP_NUM_THREADS','MKL_NUM_THREADS','DEEPEP_LL_RUN_REVISION']};exports['DEEPEP_LL_RUN_DIRTY']='1' if dirty else '0'
+ (R/'environment-installed.sh').write_text('source '+shlex.quote(str(CANN/'set_env.sh'))+'\nunset DEEPEP_LL_INIT_TRACE\nulimit -Sn 65536\n'+''.join('export '+k+'='+shlex.quote(v)+'\n' for k,v in exports.items()))
+ (R/'runtime-installed-result.json').write_text(json.dumps({'revision':REV,'status':'PRIVATE_INSTALLED_RUNTIME_VERIFIED_BY_TEST_SELECTOR','selected':selected,'python':str(py),'wheel_sha256':sha(wheel)},indent=2))
+ old=pathlib.Path('/root/deepep-build-validation/ep16-2x8p-6b254ec584c3-host188-v1')
+ for name in ['check_npu_status.py','env_list.json']:shutil.copy2(old/name,R/name)
+ s.update(status='WHEEL_BUILT_INSTALLED_CPU_VERIFIED',fresh_run_JIT_cache_empty=not any((R/'prompt-jit-cache/packages').iterdir()));save()
+except Exception as e:
+ s.update(status='BUILD_FAILED_NO_DEVICE',error=type(e).__name__+': '+str(e)[:300]);(R/'build-error.txt').write_text(traceback.format_exc());log=R/(s.get('phase','')+'.log');s['first_errors']=[x[:300] for x in log.read_text(errors='replace').splitlines() if any(t in x.lower() for t in ['error:','fatal error','cmake error','failed'])][:5] if log.exists() else [];save()
+brief={k:v for k,v in s.items() if k not in ['source_dirty_after']};text=json.dumps(brief,separators=(',',':'));assert len(text.encode())<3600;print(text)
