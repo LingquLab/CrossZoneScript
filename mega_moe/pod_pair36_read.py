@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 # Copyright (c) 2026 TileXR Project.
-"""复用已确认的 HCCL 资格，在 3、6 号主机运行原版 READ/single。"""
-import hashlib
+"""构建 SIMT launch 对照，在 3、6 号主机验证 READ/single。"""
 import json
 import logging
 from pathlib import Path
@@ -10,16 +9,17 @@ import shlex
 import sys
 
 from pod_common import connect, credentials
-from pod_deploy_build import REMOTE, REVISION
+from pod_deploy_build import REMOTE, REVISION, main as build
 from pod_hccl_qualify import ENV, mpi_run
 from pod_pair13 import measure_read, saved_output
+from pod_stage_read_runtime import main as deploy
 
 ROOT = Path.cwd() / "urma-bench" / REVISION
 INDICES = (3, 6)
 
 
-def remote_json(client, script):
-    command = ENV + "exec " + shlex.join(["timeout", "-k", "3", "25", "python3", "-c", script])
+def remote_json(client, script, *, cann=True):
+    command = (ENV if cann else "") + "exec " + shlex.join(["timeout", "-k", "3", "25", "python3", "-c", script])
     stdin, out, err = client.exec_command("bash -c " + shlex.quote(command), timeout=35)
     stdin.close()
     raw, errors = out.read(24000), err.read(8192)
@@ -32,11 +32,31 @@ def remote_json(client, script):
     return json.loads(raw)
 
 
-def idle(client):
-    remote_json(client, "import json,re,subprocess; "
-        "p=subprocess.run(['npu-smi','info','-t','proc-mem','-i','0'],capture_output=True,text=True,timeout=8); "
-        "assert p.returncode==0 and not p.stderr and 'No process in device.' in p.stdout "
-        "and not re.search(r'Process id\\s*:',p.stdout); print(json.dumps({'idle':True}))")
+def occupancy(client):
+    return remote_json(client, r'''import json,os,re,subprocess
+p = subprocess.run(['npu-smi','info','-t','proc-mem','-i','0'],
+                   capture_output=True,text=True,timeout=8,env={**os.environ,'LC_ALL':'C'})
+has_process = bool(re.search(r'Process id\s*:',p.stdout,re.I))
+has_device = bool(re.search(r'NPU ID\s*:\s*0(\s|$)',p.stdout))
+empty = 'No process in device.' in p.stdout
+state = 'indeterminate'
+if p.returncode == 0:
+    if has_process:
+        state = 'busy'
+    elif has_device or empty:
+        state = 'idle'
+print(json.dumps({'query_exit':p.returncode,'state':state,'process_marker':has_process,
+                  'device_marker':has_device,'empty_marker':empty,'stderr_bytes':len(p.stderr.encode()),
+                  'stderr_categories':[token for token in ('version information','loading shared libraries',
+                                       'symbol lookup error','Permission denied') if token in p.stderr]}))
+''', cann=False)
+
+
+def require_idle(clients):
+    reports = [{"host_index": index, **occupancy(client)} for index, client in zip(INDICES, clients)]
+    print(json.dumps({"device": 0, "occupancy": reports}))
+    if any(report["state"] != "idle" for report in reports):
+        raise RuntimeError("DEVICE_NOT_CONFIRMED_IDLE")
 
 
 def claim(name, data):
@@ -55,11 +75,17 @@ def main():
         hosts = [credentials()[0][i] for i in INDICES]
         for index in INDICES:
             clients.append(connect(index))
+        stage = "device_occupancy"
+        require_idle(clients)
+        stage = "build"
+        if build(clients[0]):
+            raise RuntimeError("CANDIDATE_BUILD_FAILED")
+        stage = "deploy"
+        if deploy(clients):
+            raise RuntimeError("CANDIDATE_DEPLOY_FAILED")
         stage = "artifact_identity"
         identities = []
         for index, client in zip(INDICES, clients):
-            stage = f"host{index}_occupancy"
-            idle(client)
             stage = f"host{index}_artifact_identity"
             script = ("import json,hashlib,pathlib,os; "
                 "r=pathlib.Path(" + repr(REMOTE) + "); "
@@ -72,34 +98,20 @@ def main():
             identities.append({"host_index": index, **row})
         print(json.dumps({"prerequisites": identities}))
         print(json.dumps({"hccl": "USER_CONFIRMED_PRIOR_QUALIFICATION", "rerun": False}))
-        stage = "prepare_read_plan"
-        name = "read-13-k4-single-5735f1d7.json"
-        plan = REMOTE + "/plans/" + name
-        script = ("import hashlib,json,pathlib,subprocess; "
-            "p=pathlib.Path(" + repr(plan) + "); assert not p.exists(); "
-            "r=subprocess.run(['python3'," + repr(REMOTE + "/source/tools/urma_coalesce_bench/plan.py") + ","
-            "'--pair-tokens','13','--k','4','--groups-per-db','1','--aiv','1','--six-port','0',"
-            "'--direction','read','--submit','single','--output',str(p)],capture_output=True,timeout=15); "
-            "assert r.returncode==0; print(json.dumps({'sha256':hashlib.sha256(p.read_bytes()).hexdigest()}))")
-        digest = remote_json(clients[0], script)['sha256']
-        local = ROOT / name
-        with clients[0].open_sftp() as sftp:
-            sftp.get_channel().settimeout(30)
-            sftp.get(plan, str(local))
-        assert hashlib.sha256(local.read_bytes()).hexdigest() == digest
-        with clients[1].open_sftp() as sftp:
-            sftp.get_channel().settimeout(30)
-            with sftp.open(plan, "wx") as stream:
-                stream.write(local.read_bytes())
-        remote_json(clients[1], "import json,pathlib,hashlib; assert hashlib.sha256(pathlib.Path(" + repr(plan) +
-                    ").read_bytes()).hexdigest()==" + repr(digest) + "; print(json.dumps({'plan_match':True}))")
+        stage = "read_plan_identity"
+        plan = REMOTE + "/plans/read-13-k4-single.json"
+        script = ("import hashlib,json,pathlib; "
+                  "p=pathlib.Path(" + repr(plan) + "); "
+                  "print(json.dumps({'sha256':hashlib.sha256(p.read_bytes()).hexdigest()}))")
+        first, second = (remote_json(client, script)["sha256"] for client in clients)
+        assert first == second
         stage = "read_prerequisites"
-        for client in clients:
-            idle(client)
+        require_idle(clients)
         remote_json(clients[0], "import json,socket; s=socket.socket(); s.bind((" + repr(hosts[0]) +
                     ",45936)); s.close(); print(json.dumps({'port_available':True}))")
         claim("pair36-read-attempt.json", {"revision": REVISION, "hosts": INDICES, "devices": [0, 0],
-                                          "rows": 13, "k": 4, "submit": "single", "plan_sha256": digest})
+                                          "rows": 13, "k": 4, "submit": "single", "plan_sha256": first,
+                                          "local_memory_bytes": 128 * 1024})
         stage, label = "read_execute", "pair36-read-13-k4-single"
         install = REMOTE + "/install-off"
         shell = ("export LD_LIBRARY_PATH=" + shlex.quote(install + "/lib") + ':"${LD_LIBRARY_PATH:-}"; '
@@ -111,6 +123,7 @@ def main():
         stage = "read_validate"
         result = measure_read(ROOT, label, 13, 4, "single", 5)
         result['host_indices'] = INDICES
+        result['local_memory_bytes'] = 128 * 1024
         (ROOT / "pair36-read-result.json").write_text(json.dumps(result))
         print(json.dumps(result))
         return 0

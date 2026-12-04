@@ -8,12 +8,13 @@ import shlex
 import subprocess
 from pod_common import connect
 
-REVISION = "0f6015e4e5d41d819d054d80a073d102b1f49b83"
-TREE = "1da92bd769fd8e3744d5982049db6bd1fc566025"
-REMOTE = "/tmp/mega-moe-9892bfb4-write-" + REVISION[:8]
+REVISION = "67cab53c20a7e7430ed7249f84b2b65f03b338c7"
+TREE = "b03c33c41537a34c893dca191ffa560736f53e4d"
+BRANCH = "codex/mega-moe-read-simt-ub"
+REMOTE = "/tmp/mega-moe-ceab9981-" + REVISION[:8]
 
 
-def main(host_index=0):
+def main(connected_client=None):
     logging.disable(logging.CRITICAL)
     root = Path.cwd() / "urma-bench" / REVISION
     root.mkdir(parents=True, exist_ok=True)
@@ -32,7 +33,7 @@ def main(host_index=0):
     client = None
     try:
         if not repo.exists():
-            git(["clone", "--no-checkout", "--depth", "1", "--branch", "codex/mega-moe-read-merge",
+            git(["clone", "--no-checkout", "--depth", "1", "--branch", BRANCH,
                  "https://github.com/LingquLab/TileXR.git", str(repo)])
         if git(["remote", "get-url", "origin"], repo) != "https://github.com/LingquLab/TileXR.git":
             raise RuntimeError("ORIGIN_MISMATCH")
@@ -56,7 +57,7 @@ def main(host_index=0):
                 "revision": commit, "sha256": hashlib.sha256(archive.read_bytes()).hexdigest()})
         (root / "source-manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
         stage = "host0_password_auth"
-        client = connect(host_index)
+        client = connected_client if connected_client is not None else connect(0)
         sftp = client.open_sftp()
         stage = "host0_delivery"
         try:
@@ -87,7 +88,7 @@ def main(host_index=0):
         print(json.dumps(summary))
         return 2
     finally:
-        if client:
+        if client and connected_client is None:
             client.close()
 
 
