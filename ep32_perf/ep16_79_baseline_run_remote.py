@@ -42,5 +42,5 @@ try:
  run.update(status='PASS',correctness='passed',clock_acceptance=accept,rank_count=16,tail_samples=800,statistics=stats,measurement=report['measurement'],contention='NPU pre/post idle; CPU affinity excludes build CPUs; concurrent P1a build possible, not continuous or memory/IO isolation proof');s['status']='PASS' if B==128 else 'PASSED_'+str(B);save()
 except Exception as ex:
  s['status']='STOPPED';run['error']=type(ex).__name__+': '+str(ex)[:350];text=(D/'process.stderr').read_text(errors='replace')+'\n'+(D/'process.stdout').read_text(errors='replace');run['first_errors']=[x[:240] for x in text.splitlines() if re.search(r'error|exception|failed|assert|traceback',x,re.I)][:4];save()
-o={'host':'90.90.93.79','revision':REV,'status':s['status'],'run_root':str(R),'B':B,'M':256,'world':16,'run':{k:v for k,v in run.items() if k not in ['command']},'stdout':str(D/'process.stdout'),'stderr':str(D/'process.stderr')};t=json.dumps(o,separators=(',',':'));assert len(t.encode())<3950;print(t)
+o={'host':'90.90.93.79','revision':REV,'status':s['status'],'run_root':str(R),'B':B,'M':256,'world':16,'run':{k:v for k,v in run.items() if k not in ['command','cpu_affinity']},'stdout':str(D/'process.stdout'),'stderr':str(D/'process.stderr')};t=json.dumps(o,separators=(',',':'));assert len(t.encode())<3950;print(t)
 if s['status']=='STOPPED':raise SystemExit(1)
