@@ -1,0 +1,65 @@
+"""只读检查本次 CANN 9.3 短测的首个错误、对应 PID plog 和清理结果。"""
+import json
+from pathlib import Path
+import re
+
+ROOT = Path('/home/c00996840/ai/exp')
+
+
+def clean(line, limit=500):
+    return line[:limit] if not re.search(r'password|secret|Authorization|PRIVATE KEY', line, re.I) else '[redacted]'
+
+
+def tail(path, limit):
+    with path.open('rb') as stream:
+        size = path.stat().st_size
+        stream.seek(max(0, size - limit))
+        return stream.read(limit).decode(errors='replace'), size > limit
+
+
+def main():
+    receipt = json.loads((ROOT / 'run/scripts/dispatch-ab-smoke8-cann93-result.json').read_text())
+    assert receipt['status'] == 'failed' and receipt['run_id'] == 'dispatch-ab-smoke8-cann93-20261204_224359'
+    assert receipt['failed_stage'] == 'collect_smoke'
+    output = Path(receipt['output'])
+    assert output == ROOT / 'run' / receipt['run_id']
+    log, truncated = tail(output / 'torchrun.log', 16777216)
+    lines = log.splitlines()
+    errors = [line for line in lines if re.search(r'ERROR|Error|Exception|error:|EZ[0-9]+|E[0-9]{5}|failed|unsupported|not support', line)]
+    pids = sorted({int(pid) for pid in re.findall(r'\(PID:\s*(\d+)', log)})
+    assert len(pids) <= 16, 'unexpected_process_count'
+    ranks = []
+    for path in sorted(output.glob('rank-*.json')):
+        row = json.loads(path.read_text())
+        ranks.append(dict(rank=row['rank'], stage=row['stage'], status=row['status'],
+                          error=row.get('error', ''), cleanup=row.get('cleanup'),
+                          cleanup_completed=row.get('cleanup_completed')))
+    plog = []
+    for pid in pids:
+        files, relevant, first_context = [], [], []
+        for base in (Path('/root/ascend/log/debug/plog'), Path('/root/ascend/log/run/plog')):
+            for path in sorted(base.glob('plog-' + str(pid) + '_*'))[-3:]:
+                if not path.is_file():
+                    continue
+                raw, cut = tail(path, 4194304)
+                rows = raw.splitlines()
+                files.append(dict(name=path.name, truncated=cut))
+                indices = [i for i, line in enumerate(rows) if '[ERROR]' in line or re.search(r'\b(?:ERROR|error:)\b', line)]
+                if indices and not first_context:
+                    i = indices[0]
+                    first_context.extend(clean(line) for line in rows[max(0, i - 1):i + 3])
+                relevant.extend(clean(rows[i]) for i in indices[:4])
+        plog.append(dict(pid=pid, process_still_present=(Path('/proc') / str(pid)).exists(),
+            files_scanned=files, first_error_context=first_context,
+            first_errors=list(dict.fromkeys(relevant))[:6]))
+    result = dict(status='passed', inspection_complete=True, read_only=True, run_id=receipt['run_id'],
+        torchrun_log_truncated=truncated, error_excerpt=[clean(line) for line in list(dict.fromkeys(errors))[:22]],
+        ranks=ranks, plog=plog, npu_tests_restarted=False, processes_terminated=False,
+        prior_all_8_devices_idle_after=receipt['all_8_devices_idle_after'])
+    (output / 'failure-inspection.json').write_text(json.dumps(result, indent=2))
+    print(json.dumps(result))
+    return 0
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())
