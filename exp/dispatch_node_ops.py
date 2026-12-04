@@ -37,14 +37,18 @@ def main():
                     assert hashlib.sha256((clock_binary.parent / 'mega' / name).read_bytes()).hexdigest() == clock['source_files_sha256']['deep_gemm/mega/' + name]
             if not WEEKLY93_MODE or PAYLOAD['controller']:
                 verify_clock()
+            if WEEKLY93_MODE and clock_binary.is_file():
+                verify_clock()
             hcomm_hash = '4d0e1ab682caf161d62d86ca59bcb59161c50397b21b29fe5868a841694bea50' if WEEKLY93_MODE else 'a84d76e3d408cfcdbff2662823cd3b049b7ea638eb8ed421f22f052efb46d6c8'
             assert hashlib.sha256((CANN / 'lib64/libhcomm.so').read_bytes()).hexdigest() == hcomm_hash, 'hcomm_library_mismatch'
             if action == 'prepare':
                 assert not base.exists(), 'existing_run_deployment_inspect_first'
                 if not PAYLOAD['controller']:
-                    assert not (VALIDATION / BACKEND_NAME).exists(), 'existing_backend_inspect_first'
-                    if WEEKLY93_MODE:
-                        assert not (VALIDATION / CLOCK_NAME).exists(), 'existing_weekly_clock_inspect_first'
+                    if WEEKLY93_MODE and (VALIDATION / BACKEND_NAME).exists():
+                        native = list((VALIDATION / BACKEND_NAME / 'site/deep_ep').glob('_C.*.so'))
+                        assert len(native) == 1 and hashlib.sha256(native[0].read_bytes()).hexdigest() == backend['binary_sha256'], 'existing_backend_hash_mismatch'
+                    else:
+                        assert not (VALIDATION / BACKEND_NAME).exists(), 'existing_backend_inspect_first'
                 report.update(status='passed', pr_source_verified=True, clock_verified=not WEEKLY93_MODE or PAYLOAD['controller'])
             else:
                 archive = Path(PAYLOAD['archive'])
@@ -58,6 +62,9 @@ def main():
                             assert member.name in PAYLOAD['digests'], 'unexpected_archive_member'
                             target = VALIDATION.joinpath(*relative.parts)
                             target.parent.mkdir(parents=True, exist_ok=True)
+                            if WEEKLY93_MODE and target.is_file() and not target.is_symlink():
+                                assert hashlib.sha256(target.read_bytes()).hexdigest() == PAYLOAD['digests'][member.name], 'existing_artifact_hash_mismatch'
+                                continue
                             assert not target.exists() and not target.is_symlink(), 'would_overwrite_existing_file'
                             with package.extractfile(member) as source, target.open('xb') as output:
                                 while True:
@@ -90,6 +97,39 @@ def main():
                 (base / 'deployment-import.log').write_bytes(p.stdout + p.stderr)
                 assert p.returncode == 0, 'backend_or_clock_import_failed_read_node_log'
                 report.update(status='passed', import_passed=True, files_verified=len(PAYLOAD['digests']))
+        elif action == 'verify_previous_exit':
+            run_id = PAYLOAD['previous_run_id']
+            assert WEEKLY93_MODE and re.fullmatch(r'dispatch-ab-ep64-weekly93-[0-9_]+', run_id)
+            output = ROOT / 'run' / run_id
+            assert not list(output.glob('rank-*.json')), 'previous_rank_effects_require_inspection'
+            owner_path = output / 'node-owner.json'
+            owner = json.loads(owner_path.read_text()) if owner_path.is_file() else {}
+            pid = owner.get('torchrun_pid')
+            present = isinstance(pid, int) and (Path('/proc') / str(pid)).exists()
+            if present:
+                command = (Path('/proc') / str(pid) / 'cmdline').read_bytes().replace(b'\0', b' ').decode(errors='replace')
+                assert run_id not in command, 'previous_owned_torchrun_still_present'
+            report.update(status='passed', previous_rank_results=0, recorded_pid_present=present,
+                          previous_owned_torchrun_present=False)
+        elif action in ('launch_state', 'release_launch', 'abort_launch'):
+            assert WEEKLY93_MODE
+            output = ROOT / 'run' / base.name
+            owner_path, done_path = output / 'node-owner.json', output / 'node-result.json'
+            owner = json.loads(owner_path.read_text()) if owner_path.is_file() else {}
+            done = json.loads(done_path.read_text()) if done_path.is_file() else {}
+            if action == 'release_launch':
+                assert owner.get('status') == 'ready' and not done, 'node_not_ready_for_release'
+                release = output / 'launch-release.json'
+                assert not release.exists() and not (base / 'launch-abort.json').exists()
+                temporary = output / 'launch-release.tmp'
+                temporary.write_text(json.dumps(dict(run_id=base.name)))
+                temporary.replace(release)
+            elif action == 'abort_launch':
+                temporary = base / 'launch-abort.tmp'
+                temporary.write_text(json.dumps(dict(run_id=base.name, reason='cluster_launch_failed')))
+                temporary.replace(base / 'launch-abort.json')
+            report.update(status='passed', ready=owner.get('status') == 'ready' and not done,
+                          node_status=done.get('status', owner.get('status')), node_reason=done.get('reason'))
         elif action == 'occupancy':
             inventory = dict(version=1, defaults=dict(devices=list(range(8)), probe_timeout_seconds=12),
                              environments=[dict(name='dispatch-ep64-local', ssh='local')])

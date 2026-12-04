@@ -24,7 +24,7 @@ for path in output.glob('rank-*.json'):
 pid=owner.get('torchrun_pid')
 alive=(Path('/proc')/str(pid)).exists() if isinstance(pid,int) else None
 print(json.dumps(dict(owner_record_found=bool(owner),node_result_found=bool(done),
- torchrun_process_present=alive,node_status=done.get('status'),node_error=done.get('reason'),
+ torchrun_process_present=alive,node_status=done.get('status',owner.get('status')),node_stage=done.get('stage',owner.get('stage')),node_error=done.get('reason'),
  ranks_reported=len(rows),rank_stages=sorted({r['stage'] for r in rows}),
  completed_ranks=sum(r.get('status')=='passed' for r in rows),
  cleanup_completed=sum(r.get('cleanup_completed') is True for r in rows),
@@ -43,7 +43,7 @@ def main():
     saved = json.loads(receipt.read_text())
     run_id = saved['run_id']
     assert re.fullmatch(r'dispatch-ab-ep64-weekly93-[0-9_]+', run_id)
-    report['controller'] = {key:saved[key] for key in ('status', 'run_id', 'tests_started', 'npu_tests_run',
+    report['controller'] = {key:saved[key] for key in ('status', 'stage', 'run_id', 'tests_started', 'npu_tests_run',
         'failed_stage', 'reason', 'ranks_reported', 'ranks_passed', 'cleanup_completed', 'all_64_devices_idle_after',
         'metrics_file', 'log_dir') if key in saved}
     report['controller']['completion_recorded'] = saved.get('status') == 'passed' or 'failed_stage' in saved

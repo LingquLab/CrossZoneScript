@@ -32,6 +32,7 @@ def main():
     stage = 'verify_smoke_and_builds'
 
     def checkpoint():
+        report['stage'] = stage
         (folder / 'controller-result.json').write_text(json.dumps(report, indent=2))
         if report.get('receipt_owned'):
             receipt.write_text(json.dumps(report, indent=2))
@@ -66,7 +67,18 @@ def main():
         assert not failed, reason
 
     try:
-        assert not receipt.exists(), 'prior_ep64_attempt_requires_inspection'
+        retry = globals().get('RETRY_WEEKLY93_EP64', False)
+        if retry:
+            previous = json.loads(receipt.read_text())
+            assert WEEKLY93_MODE and previous['status'] == 'failed'
+            assert previous['failed_stage'] == 'collect_and_aggregate' and previous['reason'] == 'one_or_more_nodes_failed'
+            assert previous['ranks_reported'] == 0 and previous['npu_tests_run'] is False
+            report['previous_run_id'] = previous['run_id']
+            report['previous_exit_checks'] = parallel('verify_previous_exit', lambda i, h: dict(previous_run_id=previous['run_id']))
+            require(report['previous_exit_checks'], 'previous_owned_processes_or_rank_effects_unconfirmed')
+            (folder / 'previous-attempt.json').write_bytes(receipt.read_bytes())
+        else:
+            assert not receipt.exists(), 'prior_ep64_attempt_requires_inspection'
         report['receipt_owned'] = True
         checkpoint()
         smoke_name = 'dispatch-ab-smoke8-weekly93-result.json' if WEEKLY93_MODE else 'dispatch-ab-smoke8-result.json'
@@ -148,6 +160,8 @@ def main():
             index, host = pair
             argv = ['python3', '-B', str(base / 'dispatch_node_runner.py'), '--node-rank', str(index),
                     '--master', HOSTS[0], '--port', str(port), '--run-id', run_id, '--base', str(base)]
+            if WEEKLY93_MODE:
+                argv += ['--coordinated-start', '--rendezvous-timeout', '60']
             if index:
                 argv = ['ssh', '-T', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10', 'root@' + host, shlex.join(argv)]
             with (folder / ('launch-' + host + '.log')).open('wb') as log:
@@ -162,7 +176,44 @@ def main():
                 except Exception as exc:
                     return dict(host=host, status='failed', error_type=type(exc).__name__, cleanup_unconfirmed=True)
         with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
-            report['nodes'] = list(pool.map(launch, enumerate(HOSTS)))
+            futures = [pool.submit(launch, pair) for pair in enumerate(HOSTS)]
+            report['nodes'] = []
+            aborted = False
+            try:
+                if WEEKLY93_MODE:
+                    stage = 'wait_all_nodes_ready'
+                    ready_deadline = time.monotonic() + 120
+                    while True:
+                        states = parallel('launch_state', lambda i, h: {}, timeout=35)
+                        report['launch_readiness'] = states
+                        checkpoint()
+                        require(states, 'node_readiness_query_failed')
+                        assert not any(r.get('node_status') == 'failed' for r in states), 'node_refused_coordinated_launch'
+                        assert not any(f.done() for f in futures), 'node_owner_exited_before_cluster_release'
+                        if all(r.get('ready') for r in states):
+                            break
+                        assert time.monotonic() < ready_deadline, 'all_node_readiness_timeout'
+                        time.sleep(1)
+                    stage = 'final_cluster_launch_gate'
+                    gates = parallel('occupancy', lambda i, h: {}, timeout=70)
+                    report['launch_gate'] = gates
+                    require(gates, 'final_cluster_occupancy_query_failed')
+                    assert all(r.get('safe_to_use') is True for r in gates), 'devices_not_idle_at_cluster_release'
+                    require(parallel('release_launch', lambda i, h: {}, timeout=35), 'cluster_release_failed')
+                    stage = 'run_dispatch_combine_ab'
+                    checkpoint()
+                for future in concurrent.futures.as_completed(futures):
+                    row = future.result()
+                    report['nodes'].append(row)
+                    checkpoint()
+                    if WEEKLY93_MODE and row['status'] != 'passed' and not aborted:
+                        aborted = True
+                        report['launch_abort'] = parallel('abort_launch', lambda i, h: {}, timeout=35)
+            except Exception:
+                if WEEKLY93_MODE and not aborted:
+                    report['launch_abort'] = parallel('abort_launch', lambda i, h: {}, timeout=35)
+                report['nodes'] = [future.result() for future in futures]
+                raise
         stage = 'collect_and_aggregate'
         collected = parallel('collect', lambda i, h: dict(run_id=run_id, node_rank=i), timeout=90)
         (folder / 'rank-metrics-collection.json').write_text(json.dumps(collected))
@@ -193,6 +244,11 @@ def main():
     except Exception as exc:
         report.update(status='failed', failed_stage=stage, error_type=type(exc).__name__,
                       reason=str(exc)[:180] if isinstance(exc, AssertionError) else 'read_saved_ep64_controller_log')
+        if report.get('nodes'):
+            report['failed_nodes'] = [{k:r[k] for k in ('host', 'reason', 'error_type') if k in r}
+                                      for r in report['nodes'] if r['status'] != 'passed']
+            if not any('torchrun_pid' in r for r in report['nodes']):
+                report['npu_tests_run'] = False
     finally:
         if report['tests_started']:
             try:
