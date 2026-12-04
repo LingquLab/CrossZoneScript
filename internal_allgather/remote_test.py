@@ -146,6 +146,9 @@ def collect(options):
 def diagnose(options):
     parent = Path('/deepep-test/internal-allgather-runs') / options['run_id'] / f"node_{options['node_rank']}"
     log = parent / 'test.log'
+    if not log.is_file():
+        log = (Path('/deepep-test/internal-allgather-src') / options['candidate_commit'] /
+               ('hccl-'+options['run_id']+'.log'))
     result = dict(node_rank=options['node_rank'], log_exists=log.is_file())
     if log.is_file():
         text = log.read_text(errors='replace')
