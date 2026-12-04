@@ -7,7 +7,10 @@ def main():
   with (w/'git.log').open('ab') as f:f.write(p.stdout+p.stderr)
   assert p.returncode==0,'Candidate Git preparation failed'
   return p.stdout.decode().strip()
- git(['init','--bare',repo]);git(['--git-dir',repo,'fetch','https://github.com/qizhiliu0639/DeepEP.git','refs/heads/personal/l00826879-ubx-o1-o3-ep16']);assert git(['--git-dir',repo,'rev-parse',REV])==REV;git(['--git-dir',repo,'update-ref','refs/heads/candidate',REV]);b=w/'candidate.bundle';git(['--git-dir',repo,'bundle','create',b.resolve(),'refs/heads/candidate']);data=b.read_bytes()
+ cached=pathlib.Path('ep16-341-source/candidate.bundle').resolve();assert cached.is_file(),'Original pinned bundle not found; stop without fetching'
+ refs=git(['bundle','list-heads',cached]);assert any(line.split()==[REV,'refs/heads/candidate'] for line in refs.splitlines()),'Bundle revision mismatch'
+ git(['init','--bare',repo]);git(['--git-dir',repo,'fetch',cached,'refs/heads/candidate']);assert git(['--git-dir',repo,'rev-parse','FETCH_HEAD'])==REV
+ data=cached.read_bytes();(w/'bundle-provenance.json').write_text(json.dumps({'path':str(cached),'revision':REV,'sha256':hashlib.sha256(data).hexdigest(),'network_fetch':False}))
  code='import base64\nBUNDLE_BYTES=base64.b64decode('+repr(base64.b64encode(data).decode())+')\nBUNDLE_SHA='+repr(hashlib.sha256(data).hexdigest())+'\n'+pathlib.Path(__file__).with_name('ep16_341_build_remote.py').read_text()
  h=runpy.run_path('D:/code-project/harness/plugins/cross-zone-development/.state/b62d45ee-064f-4028-a400-c89df48a7829/productfa10-performance-driver.py');pre=list(h['PRE'])+['-o','ConnectTimeout=10','-o','ServerAliveInterval=10']
  check="import pathlib,json;p=pathlib.Path('/root/deepep-build-validation/ep16-341e617c46f8-v1');print(json.dumps({'receipt_exists':(p/'build-result.json').exists(),'source_exists':(p/'source').exists()}))"
