@@ -23,21 +23,32 @@ try:
     if mode == "prepare":
         plans = root / "plans"
         plans.mkdir(exist_ok=True)
-        geometry = tuple(map(int, sys.argv[4:])) if len(sys.argv) > 4 else (1, 1)
-        for rows, k in [geometry]:
-            for submit in ["single"]:
-                name = f"read-{rows}-k{k}-{submit}.json"
-                command = ["python3", str(root / "source/tools/urma_coalesce_bench/plan.py"),
-                    "--pair-tokens", str(rows), "--k", str(k), "--groups-per-db", "1", "--aiv", "1",
-                    "--six-port", "0", "--direction", "read", "--submit", submit, "--output", str(plans / name)]
-                p = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=20)
-                (plans / (name + ".log")).write_bytes(p.stdout)
-                assert p.returncode == 0
+        args = sys.argv[4:]
+        if not args:
+            cases = [("1", "1", "single")]
+        elif ":" in args[0]:
+            cases = [case.split(":") for case in args]
+        else:
+            cases = [(*args, "single")]
+        by_geometry = {}
+        for rows, k, submit in cases:
+            assert rows.isascii() and rows.isdigit() and k in "123456" and len(k) == 1
+            assert submit in ("single", "batch", "coalesce")
+            name = f"read-{rows}-k{k}-{submit}.json"
+            command = ["python3", str(root / "source/tools/urma_coalesce_bench/plan.py"),
+                "--pair-tokens", rows, "--k", k, "--groups-per-db", "1", "--aiv", "1",
+                "--six-port", "0", "--direction", "read", "--submit", submit, "--output", str(plans / name)]
+            p = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=20)
+            (plans / (name + ".log")).write_bytes(p.stdout)
+            assert p.returncode == 0
+            plan = json.loads((plans / name).read_text(encoding="utf-8"))
+            assert plan.pop("submit") == submit
+            assert by_geometry.setdefault((rows, k), plan) == plan
         subprocess.run(["tar", "-czf", str(root / "runtime.tar.gz"), "-C", str(root),
             "install-off", "plans", "build-summary.json", "source-manifest.json"], check=True, timeout=60)
         report["archive_sha256"] = hashlib.sha256((root / "runtime.tar.gz").read_bytes()).hexdigest()
         report["archive_bytes"] = (root / "runtime.tar.gz").stat().st_size
-        report["read_plans"] = 1
+        report["read_plans"] = len(cases)
     else:
         prefix = 'source /usr/local/Ascend/ascend-toolkit/set_env.sh >/dev/null 2>&1 || exit; '
         for profile in ["off"]:

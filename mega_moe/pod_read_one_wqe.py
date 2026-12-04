@@ -128,14 +128,14 @@ def stage_runtime(client, root, remote, revision):
         repr(revision) + "],check=True,timeout=110)"), timeout=120)
 
 
-def prepare_runtime(client, root, remote, revision, rows, k):
+def prepare_runtime(client, root, remote, revision, rows, k, submits):
     helper = Path(__file__).with_name("remote_stage_read_runtime.py")
     with client.open_sftp() as sftp:
         sftp.get_channel().settimeout(60)
         sftp.put(str(helper), remote + "/remote_stage_read_runtime.py")
         script = ("import subprocess; subprocess.run(" +
                   repr(["python3", remote + "/remote_stage_read_runtime.py", remote, "prepare",
-                        revision, str(rows), str(k)]) + ", check=True, timeout=160)")
+                        revision, *[f"{rows}:{k}:{submit}" for submit in submits]]) + ", check=True, timeout=160)")
         report = remote_json(client, script, timeout=175)
         assert report["status"] == "PASS" and report["revision"] == revision
         sftp.get(remote + "/runtime.tar.gz", str(root / "runtime.tar.gz"))
@@ -143,7 +143,7 @@ def prepare_runtime(client, root, remote, revision, rows, k):
 
 
 def main(*, root=ROOT, remote=REMOTE, revision=REVISION, rows=1, k=1, cqes=1,
-         repeats=1, port=PORT, build_host=None):
+         repeats=1, port=PORT, build_host=None, submits=("single",), warmups=0):
     logging.disable(logging.CRITICAL)
     root.mkdir(parents=True, exist_ok=True)
     old = Path.cwd().parent / "9892bfb4-9139-485f-b1c8-82657febd9e8"
@@ -158,14 +158,14 @@ def main(*, root=ROOT, remote=REMOTE, revision=REVISION, rows=1, k=1, cqes=1,
         if build_host is not None:
             stage = "prepare_runtime"
             with connect(build_host) as client:
-                prepare_runtime(client, root, remote, revision, rows, k)
+                prepare_runtime(client, root, remote, revision, rows, k, submits)
         else:
             verified = json.loads((root / "runtime-verify.stdout.json").read_text(encoding="utf-8"))
             assert verified["revision"] == revision and verified["status"] == "PASS"
         expected = next(row["artifact_sha256"] for row in build["builds"] if row["profile"] == "OFF")
         inventory = credentials()[0]
-        case = f"read-{rows}-k{k}-single"
-        plan = remote + f"/plans/{case}.json"
+        cases = {submit: f"read-{rows}-k{k}-{submit}" for submit in submits}
+        plans = {submit: remote + f"/plans/{case}.json" for submit, case in cases.items()}
         identities = []
         for index in HOST_CANDIDATES:
             stage = f"host{index}_prepare"
@@ -176,9 +176,9 @@ def main(*, root=ROOT, remote=REMOTE, revision=REVISION, rows=1, k=1, cqes=1,
                 "b=next(b for b in s['builds'] if b['profile']=='OFF'); "
                 "assert b['artifact_sha256']==" + repr(expected) + "; "
                 "assert all(hashlib.sha256((r/'install-off'/p).read_bytes()).hexdigest()==h for p,h in b['artifact_sha256'].items()); "
-                "p=pathlib.Path(" + repr(plan) + "); "
+                "plans=" + repr(plans) + "; "
                 "print(json.dumps({'artifacts_match':True,'revision':s['revision'],"
-                "'plan_sha256':hashlib.sha256(p.read_bytes()).hexdigest()}))")
+                "'plan_sha256':{k:hashlib.sha256(pathlib.Path(p).read_bytes()).hexdigest() for k,p in plans.items()}}))")
             client = None
             try:
                 client = connect(index)
@@ -197,31 +197,51 @@ def main(*, root=ROOT, remote=REMOTE, revision=REVISION, rows=1, k=1, cqes=1,
                     client.close()
         print(json.dumps({"prerequisites": identities}))
         stage = "read_plan_identity"
-        assert len(clients) >= 2 and len({row["plan_sha256"] for row in identities}) == 1
-        digest = identities[0]["plan_sha256"]
+        assert len(clients) >= 2
+        digests = identities[0]["plan_sha256"]
+        assert all(row["plan_sha256"] == digests for row in identities)
         stage = "device_occupancy"
         indices, devices = select_devices(clients)
         hosts = [inventory[index] for index in indices]
         print(json.dumps({"selected_host_indices": indices, "devices": devices}))
         with (root / "read-attempt.json").open("x", encoding="utf-8") as stream:
             json.dump({"revision": revision, "hosts": indices, "devices": devices,
-                       "rows": rows, "k": k, "submit": "single", "plan_sha256": digest}, stream)
-        stage, label = "read_execute", case
+                       "rows": rows, "k": k, "submits": submits, "plan_sha256": digests}, stream)
         install = remote + "/install-off"
-        shell = ("export LD_LIBRARY_PATH=" + shlex.quote(install + "/lib") + ':"${LD_LIBRARY_PATH:-}"; '
-                 "export TILEXR_COMM_ID=" + shlex.quote(f"{hosts[0]}:{port}") + "; "
-                 f"export URMA_BENCH_WARMUP=0 URMA_BENCH_REPEAT={repeats} "
-                 "URMA_BENCH_ALIGN_START=0 TILEXR_UDMA_ATTACH_EXISTING_RA=1; "
-                 f'case "$PMI_RANK" in 0) export URMA_BENCH_DEVICE={devices[0]};; '
-                 f'1) export URMA_BENCH_DEVICE={devices[1]};; *) exit 3;; esac; exec ' +
-                 shlex.join([install + "/bin/tilexr_urma_coalesce", plan]))
-        mpi_run([clients[index] for index in indices], hosts, ["bash", "-c", shell], root, label, 180, emit=False)
-        stage = "read_validate"
-        result = measure_read(root, label, rows, k, "single", repeats, cqes=cqes, revision=revision)
-        result['host_indices'] = indices
-        result['devices'] = devices
-        (root / "read-result.json").write_text(json.dumps(result))
-        print(json.dumps(result))
+        pair = [clients[index] for index in indices]
+        results = []
+        for case_offset, (submit, case) in enumerate(cases.items()):
+            stage, label = "read_execute", case
+            if case_offset:
+                assert all(occupancy(client, (device,))[0]["state"] == "idle"
+                           for client, device in zip(pair, devices))
+            shell = (("export LD_LIBRARY_PATH=" + shlex.quote(install + "/lib") + ':"${LD_LIBRARY_PATH:-}"; ') +
+                     "export TILEXR_COMM_ID=" + shlex.quote(f"{hosts[0]}:{port + case_offset}") + "; " +
+                     f"export URMA_BENCH_WARMUP={warmups} URMA_BENCH_REPEAT={repeats} " +
+                     "URMA_BENCH_ALIGN_START=0 TILEXR_UDMA_ATTACH_EXISTING_RA=1; " +
+                     f'case "$PMI_RANK" in 0) export URMA_BENCH_DEVICE={devices[0]};; ' +
+                     f'1) export URMA_BENCH_DEVICE={devices[1]};; *) exit 3;; esac; exec ' +
+                     shlex.join([install + "/bin/tilexr_urma_coalesce", plans[submit]]))
+            mpi_run(pair, hosts, ["bash", "-c", shell], root, label, 180, emit=False)
+            stage = "read_validate"
+            result = measure_read(root, label, rows, k, submit, repeats, cqes=cqes, revision=revision)
+            result.update(host_indices=indices, devices=devices)
+            results.append(result)
+            (root / f"{case}-result.json").write_text(json.dumps(result), encoding="utf-8")
+            print(json.dumps(result))
+        if submits == ("batch", "coalesce"):
+            batch, merged = results
+            assert batch["doorbells"] == merged["doorbells"] and batch["cqes"] == merged["cqes"]
+            bw_ratio = merged["cross_node_GBps_p50_unaligned"] / batch["cross_node_GBps_p50_unaligned"]
+            latency_ratio = merged["elapsed_ns_p50_unaligned"] / batch["elapsed_ns_p50_unaligned"]
+            comparison = {"rows": rows, "k": k, "revision": revision, "hosts": indices, "devices": devices,
+                          "bytes": rows * 5280, "bandwidth_gain_pct": (bw_ratio - 1) * 100,
+                          "elapsed_reduction_pct": (1 - latency_ratio) * 100,
+                          "wqes_reduced_pct": (1 - merged["wqes"] / batch["wqes"]) * 100}
+            (root / "read-comparison.json").write_text(json.dumps(comparison), encoding="utf-8")
+            print(json.dumps({"comparison": comparison}))
+        else:
+            (root / "read-result.json").write_text(json.dumps(results[-1]), encoding="utf-8")
         return 0
     except Exception as exc:
         text = saved_output(root, label) if label else ''

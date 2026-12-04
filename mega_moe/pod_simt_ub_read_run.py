@@ -16,7 +16,7 @@ REMOTE = "/tmp/mega-moe-ceab9981-simt-ub-" + REVISION[:8]
 ROOT = Path.cwd() / "urma-bench" / REVISION / "pod47-simt-ub"
 
 
-def main():
+def main(*, compare=False):
     logging.disable(logging.CRITICAL)
     ROOT.mkdir(parents=True, exist_ok=True)
     previous = Path.cwd().parent / "9892bfb4-9139-485f-b1c8-82657febd9e8"
@@ -31,6 +31,9 @@ def main():
             if build(client, revision=REVISION, tree=TREE, branch=BRANCH, remote=REMOTE, root=ROOT):
                 return 2
         print(json.dumps({"build_host": index, "revision": REVISION, "local_memory_bytes": 131072}))
+        if compare:
+            return run(root=ROOT, remote=REMOTE, revision=REVISION, rows=256, k=4, cqes=1,
+                       repeats=20, port=45950, build_host=index, submits=("batch", "coalesce"), warmups=5)
         return run(root=ROOT, remote=REMOTE, revision=REVISION, rows=13, k=4, cqes=1,
                    repeats=5, port=45950, build_host=index)
     return 2
