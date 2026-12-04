@@ -14,11 +14,11 @@ TOOL = ROOT / '.arcvexa/toolchains/gcc13'
 CANN = Path('/home/Ascend/cann-9.2.0')
 
 
-def occupancy():
+def occupancy(wait_seconds=0):
     inventory = dict(version=1, defaults=dict(devices=[0, 1], probe_timeout_seconds=12),
                      environments=[dict(name='hccl-ubmem-local', ssh='local')])
-    p = subprocess.run([sys.executable, '-B', '-c', STATUS_SOURCE, '-'], input=json.dumps(inventory).encode(),
-                       stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60)
+    p = subprocess.run([sys.executable, '-B', '-c', STATUS_SOURCE, '-', '--wait-timeout', str(wait_seconds), '--interval', '5'],
+                       input=json.dumps(inventory).encode(), stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=wait_seconds+60)
     data = json.loads(p.stdout)
     devices = [dict(id=d['id'], state=d['state']) for e in data['environments'] for d in e['devices']]
     return dict(exit_code=p.returncode, safe_to_use=p.returncode == 0 and data.get('safe_to_use') is True
@@ -29,13 +29,20 @@ def main():
     receipt = ROOT / 'run/scripts/ep64-hccl-ubmem-probe-result.json'
     stamp = datetime.datetime.now().strftime('%Y%m%d_%H%M%S')
     if receipt.exists():
-        assert globals().get('RESUME_SECUREC_LINK', False), 'prior_probe_requires_read_only_inspection'
         prior = json.loads(receipt.read_text())
-        assert prior['failed_stage'] == 'compile' and prior['device_probe_started'] is False and prior['ranks'] == []
         old_folder = Path(prior['folder'])
         assert old_folder.parent == ROOT / '.arcvexa/probes' and old_folder.name.startswith('hccl-ubmem-')
-        old_log = (old_folder / 'compile.log').read_text(errors='replace')
-        assert 'undefined reference to `memset_s' in old_log
+        if globals().get('RESUME_ENDPOINT_DESCRIPTORS', False):
+            assert prior['failed_stage'] == 'two_rank_probe' and prior['device_probe_started'] is True
+            assert len(prior['ranks']) == 2 and all(r.get('last_stage') == 'acquire_ubmem_channel'
+                and r.get('error') == 'acquire_ubmem_channel_exit_1' and r.get('cleanup_completed') is True
+                for r in prior['ranks'])
+            assert len(prior['process_pids']) == 2 and all(not (Path('/proc') / str(pid)).exists() for pid in prior['process_pids'])
+        else:
+            assert globals().get('RESUME_SECUREC_LINK', False), 'prior_probe_requires_read_only_inspection'
+            assert prior['failed_stage'] == 'compile' and prior['device_probe_started'] is False and prior['ranks'] == []
+            old_log = (old_folder / 'compile.log').read_text(errors='replace')
+            assert 'undefined reference to `memset_s' in old_log
         receipt.rename(receipt.with_name('ep64-hccl-ubmem-probe-previous-' + stamp + '.json'))
     folder = ROOT / '.arcvexa/probes' / ('hccl-ubmem-' + stamp)
     folder.mkdir(mode=0o700, parents=True, exist_ok=False)
@@ -67,7 +74,7 @@ def main():
         report['compile_exit_code'] = compiled.returncode
         assert compiled.returncode == 0, 'compile_failed'
         stage = 'occupancy'
-        report['before'] = occupancy()
+        report['before'] = occupancy(globals().get('WAIT_BEFORE_PROBE', 0))
         assert report['before']['safe_to_use'], 'device_busy_or_indeterminate_no_probe_started'
         stage = 'two_rank_probe'
         shell = ('source "$1" >/dev/null || exit $?; cann_home=$2; tool_lib=$3; shift 3; '

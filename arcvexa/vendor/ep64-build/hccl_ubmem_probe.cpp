@@ -3,7 +3,9 @@
 #include <hccl/hccl_comm.h>
 #include <hccl/hccl_channel.h>
 #include <hccl/hccl_res.h>
+#include <hccl/hccl_rank_graph.h>
 #include <hcomm/hcomm_res.h>
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
@@ -12,6 +14,7 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <vector>
 
 namespace fs = std::filesystem;
 using Clock = std::chrono::steady_clock;
@@ -81,6 +84,34 @@ int main(int argc, char** argv) {
         desc.channelProtocol = COMM_PROTOCOL_UB_MEM;
         desc.memHandles = &handle;
         desc.memHandleNum = 1;
+        // 使用通信域实际拓扑中的 UB_MEM 链路，不把未初始化的端点交给 HCCL。
+        stage = "discover_ubmem_link";
+        uint32_t* layers = nullptr;
+        uint32_t layer_count = 0;
+        check("get_graph_layers", HcclRankGraphGetLayers(comm, &layers, &layer_count));
+        if (!layers || layer_count == 0 || layer_count > 32) throw std::runtime_error("invalid_graph_layers");
+        std::vector<uint32_t> layer_ids(layers, layers + layer_count);
+        std::sort(layer_ids.begin(), layer_ids.end());
+        bool found = false;
+        for (uint32_t layer : layer_ids) {
+            CommLink* links = nullptr;
+            uint32_t link_count = 0;
+            // 两个进程查询相同方向，从同一条实际链路取得互为对端的描述符。
+            check("get_graph_links", HcclRankGraphGetLinks(comm, layer, 0, 1, &links, &link_count));
+            if (link_count > 256 || (link_count && !links)) throw std::runtime_error("invalid_graph_links");
+            for (uint32_t i = 0; i < link_count; ++i) {
+                if (links[i].linkAttr.linkProtocol != COMM_PROTOCOL_UB_MEM) continue;
+                desc.localEndpoint = rank == 0 ? links[i].srcEndpointDesc : links[i].dstEndpointDesc;
+                desc.remoteEndpoint = rank == 0 ? links[i].dstEndpointDesc : links[i].srcEndpointDesc;
+                found = true;
+                break;
+            }
+            if (found) break;
+        }
+        if (!found) throw std::runtime_error("no_ubmem_link_in_rank_graph");
+        if (desc.localEndpoint.protocol != COMM_PROTOCOL_UB_MEM || desc.remoteEndpoint.protocol != COMM_PROTOCOL_UB_MEM ||
+            desc.localEndpoint.loc.locType != ENDPOINT_LOC_TYPE_DEVICE || desc.remoteEndpoint.loc.locType != ENDPOINT_LOC_TYPE_DEVICE)
+            throw std::runtime_error("unexpected_ubmem_endpoint_contract");
         stage = "acquire_ubmem_channel";
         std::fprintf(stderr, "probe rank=%d stage=%s\n", rank, stage);
         check(stage, HcclChannelAcquire(comm, COMM_ENGINE_AIV, &desc, 1, &channel));
