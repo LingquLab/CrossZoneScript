@@ -1,0 +1,40 @@
+"""Commit-pinned operational entry for kernel-internal route AllGather."""
+import argparse
+import json
+import logging
+from pathlib import Path
+import shlex
+import sys
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE.parent/'route_allgather'))
+from prepare import HOSTS, connect, execute
+
+if __name__ == '__main__':
+    logging.getLogger('paramiko').setLevel(logging.CRITICAL)
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--args-file', type=Path, required=True)
+    options = json.loads(parser.parse_args().args_file.read_text())
+    manifest = json.loads((HERE/'candidate.json').read_text())
+    state = Path('evidence/internal-allgather')/manifest['candidate_commit']
+    state.mkdir(parents=True, exist_ok=True)
+    action = options['action']
+    assert action in ('build', 'diagnose')
+    if action == 'build':
+        assert not (state/'build.started.json').exists(), 'Inspect saved build before any replay'
+        (state/'build.started.json').write_text(json.dumps(manifest))
+    source = (HERE/'remote_build.py').read_text()
+    compile(source, 'internal_route_build.py', 'exec')
+    command = ('docker exec '+('-i ' if action == 'build' else '')
+               +'deepep_test /usr/local/python3.12.13/bin/python -c '+shlex.quote(source)
+               +' '+action+' '+shlex.quote(json.dumps(manifest)))
+    client = connect(HOSTS[0])
+    try:
+        result = dict(host=HOSTS[0], **execute(client, command,
+            (HERE/manifest['archive']).read_bytes() if action == 'build' else None,
+            timeout=2100 if action == 'build' else 60))
+    finally:
+        client.close()
+    (state/(action+'.json')).write_text(json.dumps(result, indent=2))
+    print(json.dumps(result))
+    assert result.get('ok'), 'Read saved build evidence; do not replay'

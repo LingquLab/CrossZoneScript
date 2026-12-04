@@ -1,0 +1,140 @@
+"""Build the exact kernel-internal route candidate, including offline device compilation."""
+import hashlib
+import io
+import json
+from pathlib import Path
+import shlex
+import shutil
+import subprocess
+import sys
+import tarfile
+import zipfile
+
+SHARE = Path('/mnt/share/ep64-flash-region-x/artifacts-internal-allgather')
+PYTHON = '/usr/local/python3.12.13/bin/python'
+
+
+def sha(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def setup():
+    return '\n'.join(['set -e', 'source /usr/local/Ascend/cann/set_env.sh',
+        'unset PYTHONHOME PYTHONPATH DG_JIT_CACHE_DIR DJ_JIT_CACHE_DIR',
+        'export LD_LIBRARY_PATH=/usr/local/python3.12.13/lib/python3.12/site-packages/torch/lib:/usr/local/python3.12.13/lib/python3.12/site-packages/torch_npu/lib:${LD_LIBRARY_PATH:-}']) + '\n'
+
+
+def logged(shell, log, timeout):
+    with log.open('w') as output:
+        p = subprocess.run(['bash', '-lc', shell], stdout=output, stderr=subprocess.STDOUT, timeout=timeout)
+    if p.returncode:
+        raise RuntimeError(f'Exit {p.returncode}; log={log}')
+
+
+def offline_compile(source, artifact):
+    prior = Path('/deepep-test/allgather-runs/route-allgather-20261204T112030Z/node_0/jit')
+    metadata = []
+    for path in prior.rglob('meta.json'):
+        kernel = path.with_name('kernel.asc')
+        if kernel.is_file() and 'mega_moe_impl<' in kernel.read_text():
+            metadata.append(json.loads(path.read_text()))
+    assert metadata, 'Prior target compiler metadata is unavailable'
+    meta = metadata[0]
+    compiler = Path(meta['compiler_info']['path'])
+    linker = Path(meta['compiler_info']['linker_path'])
+    assert compiler.name == 'bisheng' and linker.name == 'ld.lld'
+    assert str(compiler.resolve()).startswith('/usr/local/Ascend/')
+    arch = int(meta['compiler_options']['arch'])
+    assert arch > 0
+    includes = [word[2:] for word in shlex.split(meta['command']) if word.startswith('-I')]
+    sdk = [p for p in includes if 'asc-devkit' in p and Path(p).is_dir()]
+    assert len(sdk) == 1, 'Cannot resolve the original target asc-devkit include'
+    results = []
+    for timer in (False, True):
+        for mode in (False, True):
+            directory = artifact / f'offline-timer{int(timer)}-allgather{int(mode)}'
+            directory.mkdir()
+            code = ('#include <deep_gemm/mega_moe.hpp>\nstatic void __instantiate() {\n'
+                    'auto p = reinterpret_cast<void*>(&deep_gemm::mega_moe::mega_moe_impl<'
+                    '64,384,1,1024,6,5120,2304,true,0,bfloat16_t,false,'
+                    + str(timer).lower() + ',' + str(mode).lower() + '>);\n}\n')
+            kernel = directory / 'kernel.asc'
+            kernel.write_text(code)
+            obj = directory / 'kernel.rel.o'
+            binary = directory / 'kernel.o'
+            args = [str(compiler), '-O2', f'--npu-arch=dav-{arch}', '--cce-aicore-only',
+                    '-mllvm', '-enable-hiipu-vf-loop-unroll', '-mllvm', '-cce-aicore-dcpreload-args=false',
+                    '--cce-disable-vf-stack-reserved-ubuf', '-std=c++20',
+                    '-I'+str(source/'deep_gemm/include'), '-I'+sdk[0], str(kernel), '-o', str(obj)]
+            link = [str(linker), '-m', 'aicorelinux', '-Ttext', '0', '--no-mmap-output-file',
+                    str(obj), '-o', str(binary)]
+            logged(setup() + shlex.join(args) + '\n' + shlex.join(link), directory/'compile.log', 240)
+            assert binary.is_file() and binary.stat().st_size > 0
+            results.append(dict(timer=timer, metadata_allgather=mode, binary_bytes=binary.stat().st_size,
+                                binary_sha256=sha(binary.read_bytes()), architecture=arch))
+    return results
+
+
+def build(options):
+    commit = options['candidate_commit']
+    artifact = SHARE / commit
+    artifact.mkdir(parents=True, exist_ok=False)
+    data = sys.stdin.buffer.read()
+    assert sha(data) == options['archive_sha256']
+    (artifact/'candidate-src.tgz').write_bytes(data)
+    (artifact/'request.json').write_text(json.dumps(options, indent=2))
+    source = Path('/deepep-test/internal-allgather-build') / commit
+    source.mkdir(parents=True, exist_ok=False)
+    with tarfile.open(fileobj=io.BytesIO(data)) as archive:
+        archive.extractall(source, filter='data')
+    shutil.copytree('/deepep-test/ds-e0-build/D1/shim_compat', source/'shim_compat')
+    setup_file = source/'setup.py'
+    text = setup_file.read_text()
+    patched = text.replace('build_include_dirs = [\n', "build_include_dirs = [\n    os.path.join(current_dir, 'shim_compat'),\n", 1)
+    assert patched != text
+    setup_file.write_text(patched)
+    compat = source/'csrc/apis/aclnn.hpp'
+    text = compat.read_text()
+    patched = text.replace('t_a, t_d, nullptr, zero, false, "full", &ws_size, &executor',
+                           't_a, t_d, nullptr, zero, false, "full", 0, &ws_size, &executor', 1)
+    assert patched != text
+    compat.write_text(patched)
+    for test in ('test_megamoe_timer_cpu.py', 'test_megamoe_route_blocks_cpu.py'):
+        logged(setup()+f'cd {source}\n{PYTHON} tests/{test}', artifact/(test+'.log'), 60)
+        assert 'Ran 4 tests' in (artifact/(test+'.log')).read_text()
+    logged(setup() + f'cd {source}\nexport DG_SKIP_BUILD=0 DG_USE_LOCAL_VERSION=0\n'
+           + f'{PYTHON} -m pip wheel -v --no-build-isolation --no-deps . -w {artifact}', artifact/'build.log', 900)
+    wheels = list(artifact.glob('deep_gemm-*.whl'))
+    assert len(wheels) == 1
+    wheel = wheels[0]
+    manifest = dict(**options, wheel=wheel.name, wheel_sha256=sha(wheel.read_bytes()))
+    with zipfile.ZipFile(wheel) as package:
+        manifest['runtime_hashes'] = {n.removeprefix('deep_gemm/'):sha(package.read(n))
+            for n in package.namelist() if n.startswith('deep_gemm/') and n.endswith(('.py','.hpp','.so'))}
+    (artifact/'manifest.json').write_text(json.dumps(manifest, indent=2))
+    device = offline_compile(source, artifact)
+    result = dict(ok=True, candidate_commit=commit, artifact_directory=str(artifact),
+                  wheel=wheel.name, wheel_sha256=manifest['wheel_sha256'], cpu_tests=8,
+                  offline_device_compilations=device, npu_work_started=False)
+    (artifact/'build-result.json').write_text(json.dumps(result, indent=2))
+    return result
+
+
+def diagnose(options):
+    root = SHARE / options['candidate_commit']
+    result = []
+    for path in sorted(root.rglob('*.log')):
+        lines = path.read_text(errors='replace').splitlines()
+        errors = [line[:500] for line in lines if any(w in line for w in ('error:', 'Error:', 'FAILED', 'AssertionError'))]
+        if errors:
+            result.append(dict(path=str(path), errors=errors[:8]))
+    return dict(ok=True, evidence=result[:6], build_result_exists=(root/'build-result.json').exists(), npu_work_started=False)
+
+
+if __name__ == '__main__':
+    try:
+        options = json.loads(sys.argv[2])
+        print(json.dumps(globals()[sys.argv[1]](options)))
+    except Exception as error:
+        print(json.dumps(dict(ok=False, reason=type(error).__name__, detail=str(error)[:400])))
+        sys.exit(1)

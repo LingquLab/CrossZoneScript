@@ -1,0 +1,21 @@
+{
+  "candidate_commit": "b70fe46e9ae123f8601d09cbfd28784a82b300b8",
+  "baseline_commit": "fc5a2b91695f26d8b25cae971d8bd2b4b757b91e",
+  "archive": "candidate-src.tgz",
+  "archive_sha256": "905cf3b3976822e515b6d5d5e707ead6444dd3166a117ec4ec48c4e32fe68e6d",
+  "submodules": {
+    "third-party/clangd-ascend": "f407eca30e07e647ce2e556f9b08e145b65362c7",
+    "third-party/deep-jit": "18fe520b0473fc45d32d2f0e86923da707de19ab",
+    "third-party/magic_enum": "b233b96e49d371bad00300f59b5ba581100b8745"
+  },
+  "config": {
+    "ep": 64,
+    "bs": 1024,
+    "topk": 6,
+    "experts": 384,
+    "hidden": 5120,
+    "intermediate_hidden": 2304,
+    "shared": 1,
+    "routing": "balanced"
+  }
+}
