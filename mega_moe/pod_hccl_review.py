@@ -9,11 +9,18 @@ from pod_deploy_build import REVISION
 
 REMOTE_SOURCE = r'''
 from pathlib import Path
-import json
-p=Path('/usr/local/Ascend/cann-9.2.0/tools/hccl_test/common/src/hccl_opbase_rootinfo_base.cc')
+import json,re
+root=Path('/usr/local/Ascend/cann-9.2.0/tools/hccl_test')
+p=root/'common/src/hccl_opbase_rootinfo_base.cc'
 lines=p.read_text().splitlines()
-for start in [160,180,194]:
-    print(json.dumps({'file':str(p),'line':start,'excerpt':lines[start-1:start+7]}))
+print(json.dumps({'file':str(p),'line':165,'excerpt':lines[164:172]}))
+for name in ['common/src/hccl_test_main.cc','common/src/hccl_test_common.cc','opbase_test/hccl_allreduce_rootinfo_test.cc']:
+    p=root/name
+    lines=p.read_text().splitlines()
+    matches=[i for i,line in enumerate(lines) if re.search(r'check_err|check_buf_result|check_result|print_result|show_result',line,re.I)]
+    for i in matches[:5]:
+        start=max(0,i-3)
+        print(json.dumps({'file':str(p),'line':start+1,'excerpt':lines[start:start+8]}))
 '''
 
 
