@@ -24,7 +24,7 @@ def main():
     import sys
     options = json.loads(Path(sys.argv[2]).read_text(encoding="utf-8")) if sys.argv[1:2] == ["--args-file"] else {}
     action = options.get("action","run")
-    if action not in ("run","status","baseline"):
+    if action not in ("run", "tune", "status", "tune-status", "baseline"):
         raise ValueError("unknown benchmark action")
     logging.getLogger("paramiko").disabled = True
     logging.getLogger("paramiko.transport").disabled = True
@@ -41,7 +41,7 @@ def main():
         return 1
 
     with client:
-        if action == "run":
+        if action in ("run", "tune"):
             verify = shlex.join(["bash","-c",VERIFY,"--",ROOT,REVISION,BINARY_SHA256,BINARY,ROUTES_SHA256,"routes.u8"])
             for index, host in enumerate((FIRST,SECOND)):
                 status, _ = run(client, remote_argv(entry,host,verify), 45)
@@ -50,9 +50,11 @@ def main():
                     return 1
         source = Path(__file__).with_name("reuse_compare_runner.py").read_text(encoding="utf-8-sig")
         init = 'source /usr/local/Ascend/cann-9.2.0/set_env.sh >/dev/null 2>&1 && exec "$@"'
-        budget = 3500 if action == "run" else 32
+        budget = 3500 if action in ("run", "tune") else 32
+        directory = OUTPUT + "-tune" if action in ("tune", "tune-status") else OUTPUT
+        remote_action = "status" if action == "tune-status" else action
         argv = ["bash","-c",init,"--","timeout","-k","20s",str(budget),"python3","-c",source,
-                ROOT,OUTPUT,action,REVISION]
+                ROOT,directory,remote_action,REVISION]
         status, output = run(client, remote_argv(entry,FIRST,shlex.join(argv)), budget+35)
     records = [line for line in output.splitlines() if line.startswith("{")]
     for line in records:

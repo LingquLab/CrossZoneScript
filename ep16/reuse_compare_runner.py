@@ -81,14 +81,29 @@ if sys.argv[3] == "baseline":
     print(json.dumps({"saved_cases":old_metrics,"revision":previous["commit"]}))
     sys.exit()
 
-cases = []
-for chunk in (2048,4096):
-    for mode, local_first in (("reuse",1),("pipeline",1),("reuse",0)):
-        base_id = f"EP16-chunk{chunk}-{mode}"
-        case = dict(original[base_id], config={**original[base_id]["config"],"local_source_first":local_first})
-        if not local_first:
-            case["id"] += "-merged"
-        cases.append(case)
+def make_case(chunk, mode, local_first=1, splits=1):
+    source_chunk = 2048 if chunk == 1024 else chunk
+    base = original[f"EP16-chunk{source_chunk}-{mode}"]
+    cfg = {**base["config"], "chunk": chunk, "splits": splits, "local_source_first": local_first}
+    case_id = f"EP16-chunk{chunk}-{mode}"
+    if not local_first:
+        case_id += "-merged"
+    if splits != 1:
+        case_id += f"-splits{splits}"
+    physical_chunks = (previous["shape"]["tokens"] + chunk - 1) // chunk + splits - 1
+    return dict(base, id=case_id, config=cfg, physical_chunks=physical_chunks)
+
+
+if sys.argv[3] == "tune":
+    cases = [
+        make_case(512, "reuse"),
+        make_case(1024, "reuse"),
+        make_case(1024, "pipeline"),
+        make_case(2048, "reuse", splits=2),
+    ]
+else:
+    cases = [make_case(chunk, mode, local_first) for chunk in (2048, 4096)
+             for mode, local_first in (("reuse", 1), ("pipeline", 1), ("reuse", 0))]
 
 OUTPUT.mkdir()
 rounds, warmup = previous["rounds"], previous["warmup"]
