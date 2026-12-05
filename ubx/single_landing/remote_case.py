@@ -3,7 +3,6 @@ import concurrent.futures
 import hashlib
 import json
 from pathlib import Path
-import socket
 import statistics
 import subprocess
 import sys
@@ -18,9 +17,7 @@ def idle(i):
     return p.returncode==0 and 'No process in device.' in p.stdout
 with concurrent.futures.ThreadPoolExecutor(max_workers=16) as pool:
     assert all(pool.map(idle,range(16))),'NPU occupied or probe indeterminate'
-port=48200+(32,64,128,256).index(bs)*600
-for p in range(port,port+520):
-    with socket.socket() as s: s.bind(('0.0.0.0',p))
+port=22000+(32,64,128,256).index(bs)*600
 runner=root/'operator/dispatch/dispatch-release/tests/hardware/run_dispatch_node.py'
 command=['python3',str(runner),'--host-index',str(index),'--local-ranks','16','--devices',*map(str,range(16)),
          '--nics',*[f'hrn5_{i//2}' for i in range(16)],'--coordinator','90.90.93.188','--port',str(port),
