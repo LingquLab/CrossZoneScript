@@ -51,6 +51,17 @@ candidates=()
 if command -v python3 >/dev/null 2>&1; then
     candidates+=("$(command -v python3)")
 fi
+for sp in /home/anaconda3/lib/python*/site-packages/torch_npu \
+          /home/anaconda3/envs/*/lib/python*/site-packages/torch_npu \
+          /usr/local/python*/lib/python*/site-packages/torch_npu \
+          /opt/conda/lib/python*/site-packages/torch_npu \
+          /opt/conda/envs/*/lib/python*/site-packages/torch_npu \
+          /root/miniconda3/envs/*/lib/python*/site-packages/torch_npu; do
+    if [[ -d "$sp" ]]; then
+        env_root="$(dirname "$(dirname "$(dirname "$sp")")")"
+        [[ -x "$env_root/bin/python3" ]] && candidates+=("$env_root/bin/python3")
+    fi
+done
 for p in /home/anaconda3/bin/python3 /usr/local/python*/bin/python3 /root/miniconda3/bin/python3 \
          /opt/conda/bin/python3 /usr/bin/python3; do
     [[ -x "$p" ]] && candidates+=("$p")
