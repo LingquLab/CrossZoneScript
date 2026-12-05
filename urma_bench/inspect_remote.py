@@ -1,4 +1,4 @@
-"""Inspect remote build.log, CANN hcomm headers, and python/torch_npu paths."""
+"""Inspect torch_npu availability on host and inside containers."""
 
 from __future__ import annotations
 
@@ -14,20 +14,26 @@ from common import connect, password, remote_run, silence_paramiko
 
 INSPECT_SH = r'''
 set -e
-echo "===BUILD_LOG==="
-head -n 100 /var/tmp/exp-urma-bench-connect-eb3252e/build.log 2>&1
-echo "===HCOMM_HEADERS==="
 source "$(cat /var/tmp/exp-urma-bench-connect-eb3252e/cann-path.txt)" >/dev/null 2>&1
-HCOMM_H=$(find -L "$ASCEND_HOME_PATH" -maxdepth 6 -path '*/hcomm/hcomm_res.h' -print -quit)
-echo "HCOMM_H=$HCOMM_H"
-if [ -n "$HCOMM_H" ]; then
-    grep -nE 'typedef|struct |EndpointDesc|HcommEndpoint|HcommChannel|HcommMem|COMM_PROTOCOL|COMM_ENGINE|HcommStatus' "$HCOMM_H" | head -n 100
-fi
-echo "===HCCL_H==="
-HCCL_RG=$(find -L "$ASCEND_HOME_PATH" -maxdepth 6 -path '*/hccl/hccl_rank_graph.h' -print -quit)
-echo "HCCL_RG=$HCCL_RG"
-echo "===PY_ENVS==="
-ls -d /home/anaconda3/bin/python3 /home/anaconda3/envs/*/bin/python3 2>/dev/null || true
+echo "===SITE_PACKAGES==="
+ls -d /home/anaconda3/lib/python*/site-packages/torch_npu /home/anaconda3/envs/*/lib/python*/site-packages/torch_npu 2>/dev/null || true
+echo "===TRY_IMPORT==="
+for sp in /home/anaconda3/lib/python*/site-packages/torch_npu /home/anaconda3/envs/*/lib/python*/site-packages/torch_npu; do
+    if [ -d "$sp" ]; then
+        py="$(dirname "$(dirname "$(dirname "$sp")")")/bin/python3"
+        echo "--- $py ---"
+        timeout 15 "$py" -c "import torch, torch_npu; print('OK', torch.__version__, torch_npu.__version__)" 2>&1 || true
+        break
+    fi
+done
+echo "===CONTAINER_CHECK==="
+for c in m00663269_lueelu_megamoe d00997278-20261203-DeepEP-Ascend deepep_test; do
+    if docker ps --format '{{.Names}}' | grep -qx "$c"; then
+        echo "--- container $c ---"
+        timeout 15 docker exec "$c" bash -c 'which python3; python3 -c "import torch, torch_npu; print(\"OK\", torch.__version__, torch_npu.__version__)" 2>&1 | tail -n 3; ls -d /etc/hccl_rootinfo.json /var/tmp 2>&1' || true
+        break
+    fi
+done
 '''
 
 
@@ -40,11 +46,11 @@ def main() -> int:
     secret = password()
     with paramiko.SSHClient() as client:
         connect(client, host, secret)
-        rc, out, err = remote_run(client, ["bash", "-c", INSPECT_SH], 30, max_bytes=60000)
+        rc, out, err = remote_run(client, ["bash", "-c", INSPECT_SH], 45, max_bytes=32768)
     text = out.decode(errors="replace")
     if rc != 0:
         raise SystemExit(f"rc={rc} err={err.decode(errors='replace')[:1000]}")
-    print(text[:50000], flush=True)
+    print(text[:30000], flush=True)
     return 0
 
 
