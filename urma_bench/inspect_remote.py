@@ -1,4 +1,4 @@
-"""Inspect CommAddr definition in CANN headers and device-0 EID entries in /etc/hccl_rootinfo.json."""
+"""Inspect CommAddr in CANN headers and device-0 addr/ports entries in /etc/hccl_rootinfo.json."""
 
 from __future__ import annotations
 
@@ -16,27 +16,28 @@ INSPECT_SH = r'''
 set -e
 source "$(cat /var/tmp/exp-urma-bench-connect-eb3252e/cann-path.txt)" >/dev/null 2>&1
 echo "===COMM_ADDR_STRUCT==="
-grep -rn -A 25 'struct CommAddr' "$ASCEND_HOME_PATH/aarch64-linux/include/" 2>/dev/null | head -n 60 || true
+grep -rn -B 2 -A 15 'CommAddr' "$ASCEND_HOME_PATH/aarch64-linux/include/hcomm/" 2>/dev/null | head -n 60 || true
 echo "===ROOTINFO_DEV0==="
 python3 - <<'PY'
 import json
 d = json.loads(open("/etc/hccl_rootinfo.json").read())
-def find_devs(obj):
+def find_with(obj, key):
     if isinstance(obj, dict):
-        if "eids" in obj and ("device_id" in obj or "local_id" in obj):
+        if key in obj:
             yield obj
         for v in obj.values():
-            yield from find_devs(v)
+            yield from find_with(v, key)
     elif isinstance(obj, list):
         for v in obj:
-            yield from find_devs(v)
-devs = list(find_devs(d))
+            yield from find_with(v, key)
+devs = list(find_with(d, "device_id"))
 print(f"num_devs={len(devs)}")
 if devs:
     dev0 = devs[0]
-    print("dev0_keys=", list(dev0.keys()), "device_id=", dev0.get("device_id"), "local_id=", dev0.get("local_id"))
-    for i, e in enumerate(dev0.get("eids", [])):
-        print(f"  eid[{i}]: addr={e.get('addr')} nports={len(e.get('ports', []))} ports={e.get('ports', [])[:2]}")
+    print("dev0 device_id=", dev0.get("device_id"), "local_id=", dev0.get("local_id"))
+    addrs = list(find_with(dev0, "addr"))
+    for i, a in enumerate(addrs):
+        print(f"  eid[{i}]: addr={a.get('addr')} nports={len(a.get('ports', []))} ports={a.get('ports', [])[:2]}")
 PY
 '''
 
