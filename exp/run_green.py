@@ -59,6 +59,7 @@ ACTIONS = {'focused-build': ('focused_build_remote.py', 1100),
            'probe-pair34-ports-weekly93': ('dispatch_ep64_remote.py', 2400),
            'dispatch-four-host-groups-weekly93': ('dispatch_ep64_remote.py', 3800),
            'dispatch-eight-after-four-weekly93': ('dispatch_ep64_remote.py', 2400),
+           'validate-completed-ep64-weekly93': ('weekly93_ep64_saved_remote.py', 180),
            'status-pair34-weekly93': ('weekly93_pair34_status_remote.py', 30),
            'inspect-pairs-weekly93': ('weekly93_pairs_inspection_remote.py', 120),
            'inspect-pair34-weekly93': ('weekly93_pair34_failure_remote.py', 120),
@@ -114,7 +115,13 @@ def main():
     env = dict(os.environ)
     env['PATH'] = str(Path(context['ssh']).parent) + os.pathsep + env.get('PATH', '')
     source = Path(__file__).with_name(filename).read_bytes()
-    if action in ('inspect-pairs-weekly93', 'inspect-pair34-weekly93', 'inspect-pair34-channel-weekly93', 'inspect-pair34-ports-weekly93'):
+    if action == 'validate-completed-ep64-weekly93':
+        scripts = Path(__file__).resolve().parent
+        prefix = 'NODE_SOURCE=' + repr((scripts / 'weekly93_ep64_saved_node.py').read_text(encoding='utf-8')) + '\n'
+        prefix += 'OCCUPANT_SOURCE=' + repr((scripts / 'inspect_occupants_node.py').read_text(encoding='utf-8')) + '\n'
+        prefix += (scripts / 'aggregate_dispatch.py').read_text(encoding='utf-8') + '\n'
+        source = prefix.encode() + source
+    elif action in ('inspect-pairs-weekly93', 'inspect-pair34-weekly93', 'inspect-pair34-channel-weekly93', 'inspect-pair34-ports-weekly93'):
         scripts = Path(__file__).resolve().parent
         prefix = 'NODE_SOURCE=' + repr((scripts / 'weekly93_pairs_inspection_node.py').read_text(encoding='utf-8')) + '\n'
         prefix += 'OCCUPANT_SOURCE=' + repr((scripts / 'inspect_occupants_node.py').read_text(encoding='utf-8')) + '\n'
