@@ -18,18 +18,23 @@ def main():
         manifest=json.loads((root/'functional-manifest.json').read_text())
         for name,digest in manifest['files'].items():
             assert hashlib.sha256((root/name).read_bytes()).hexdigest()==digest
+        python_root=Path(manifest.get('python_root',str(root/'python')))
         stage='isolated_install'
-        if node==1:
+        if node==1 and python_root==root/'python':
             assert not (root/'python').exists()
             with (root/'install-functional.log').open('wb') as log:
                 p=subprocess.run([sys.executable,'-m','pip','install','--no-deps','--no-compile','--target',str(root/'python'),str(root/manifest['wheel'])],
                     stdout=log,stderr=subprocess.STDOUT,timeout=120)
             assert p.returncode==0
-        env={**os.environ,'PYTHONPATH':str(root/'python'),'DG_JIT_CACHE_DIR':str(root/'jit-functional'),
+        env={**os.environ,'PYTHONPATH':str(python_root),'DG_JIT_CACHE_DIR':str(root/'jit-functional'),
              'DG_JIT_LAUNCH_TIMEOUT':'120','HCCL_CONNECT_TIMEOUT':'180','OMP_NUM_THREADS':'1',
              'PIP_DISABLE_PIP_VERSION_CHECK':'1'}
+        if manifest.get('auto_npu_port'):
+            env['HCCL_NPU_SOCKET_PORT_RANGE']='auto'
+        report.update(revision=manifest['revision'],wheel_sha256=manifest['files'][manifest['wheel']],
+                      hccl_npu_socket_port_range=env.get('HCCL_NPU_SOCKET_PORT_RANGE'))
         stage='import'
-        probe="import deep_gemm; from pathlib import Path; assert Path(deep_gemm.__file__).is_relative_to(Path("+repr(str(root/'python'))+")); assert hasattr(deep_gemm._C.experimental,'TileXRUrmaBenchSession')"
+        probe="import deep_gemm; from pathlib import Path; assert Path(deep_gemm.__file__).is_relative_to(Path("+repr(str(python_root))+")); assert hasattr(deep_gemm._C.experimental,'TileXRUrmaBenchSession')"
         with (root/'import-functional.log').open('wb') as log:
             p=subprocess.run([sys.executable,'-c',probe],cwd=root,env=env,stdout=log,stderr=subprocess.STDOUT,timeout=90)
         assert p.returncode==0
@@ -39,7 +44,7 @@ def main():
         entry=root/'functional_entry.py'
         entry.write_text("import os,runpy,sys\nfrom pathlib import Path\np=Path(__file__).with_name('runner.py')\nsys.argv[0]=str(p)\ntry:\n    runpy.run_path(str(p),run_name='__main__')\nexcept SystemExit as e:\n    if e.code not in (None,0): raise\nprint('FUNCTIONAL_PASS rank='+os.environ['RANK'],flush=True)\n")
         argv=[sys.executable,'-m','torch.distributed.run','--nnodes','2','--nproc-per-node','8',
-            '--node-rank',str(node),'--master-addr',master,'--master-port','32450','--max-restarts','0',
+            '--node-rank',str(node),'--master-addr',master,'--master-port',str(manifest.get('master_port',32450)),'--max-restarts','0',
             str(entry),'--hiddens','5120','--bs-list','32','--directions','write','--packs','1',
             '--modes','flat64p','--topologies','16x4','--warmup','1','--samples','1','--output',str(output)]
         stage='run'

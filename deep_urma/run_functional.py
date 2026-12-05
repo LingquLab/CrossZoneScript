@@ -14,9 +14,9 @@ from pod_common import credentials
 from build_via_bridge import REVISION, HOST, CONTAINER
 
 
-def launch(node,client,master,root):
-    shell='set -e; source /usr/local/Ascend/cann-9.3.0.P257/set_env.sh; exec '+shlex.join(['python3',CONTAINER+'/functional_node.py',CONTAINER,str(node),master])
-    command=shlex.join(['timeout','-k','15','1200','docker','exec','-w',CONTAINER,'deepep_test','bash','-lc',shell])
+def launch(node,client,master,root,container=CONTAINER):
+    shell='set -e; source /usr/local/Ascend/cann-9.3.0.P257/set_env.sh; exec '+shlex.join(['python3',container+'/functional_node.py',container,str(node),master])
+    command=shlex.join(['timeout','-k','15','1200','docker','exec','-w',container,'deepep_test','bash','-lc',shell])
     stdin,out,err=client.exec_command(command,timeout=1230)
     stdin.close()
     raw,errors=out.read(64000),err.read(16000)
