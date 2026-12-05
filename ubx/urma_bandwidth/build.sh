@@ -19,7 +19,7 @@ cmake -S "$root/urma-source" -B "$root/urma-build" -DCMAKE_BUILD_TYPE=Release \
     -DCMAKE_INSTALL_PREFIX="$root/urma-install" -DBUILD_TESTING=OFF \
     -DTILEXR_BUILD_UNITEST=OFF -DTILEXR_BUILD_EP=OFF -DTILEXR_BUILD_TESTS=OFF
 phase=urma-build
-cmake --build "$root/urma-build" --target tile-comm -j8
+cmake --build "$root/urma-build" -j8
 phase=urma-install
 cmake --install "$root/urma-build"
 phase=benchmark-configure
