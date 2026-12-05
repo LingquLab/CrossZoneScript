@@ -16,14 +16,17 @@ TOOL = Path('/home/c00996840/ai/ArcVexa/.arcvexa/toolchains/gcc13')
 PYTHON = '/home/anaconda3/envs/arc-vexa/bin/python'
 
 
-def verify_failed_run_exit(output, run_id, proc_root=Path('/proc')):
+def verify_failed_run_exit(output, run_id, proc_root=Path('/proc'), expected_stage='construct_ep_buffer'):
     owner = json.loads((output / 'node-owner.json').read_text())
     done = json.loads((output / 'node-result.json').read_text())
     rows = [json.loads(p.read_text()) for p in output.glob('rank-*.json')]
     assert owner['run_id'] == done['run_id'] == run_id
     assert owner['node_rank'] == done['node_rank']
     assert done['status'] == 'failed' and not done['forced_kill']
-    assert len(rows) == 8 and all(r['run_id'] == run_id and r['stage'] == 'construct_ep_buffer' and not r['samples'] for r in rows)
+    assert len(rows) == 8 and all(r['run_id'] == run_id and r['stage'] == expected_stage and not r['samples'] for r in rows)
+    if expected_stage == 'init_communication_groups':
+        assert all('HcclChannelAcquire' in r.get('error', '') and all(r['cleanup'].get(key) is True for key in
+            ('device_synchronized', 'reference_group_destroyed', 'default_group_destroyed')) for r in rows)
     assert {r['rank'] for r in rows} == set(range(owner['node_rank'] * 8, (owner['node_rank'] + 1) * 8))
     pids = {r['pid'] for r in rows} | {owner['torchrun_pid']}
     if owner.get('owner_pid'):
@@ -154,6 +157,10 @@ def main():
                 (base / 'deployment-import.log').write_bytes(p.stdout + p.stderr)
                 assert p.returncode == 0, 'backend_or_clock_import_failed_read_node_log'
                 report.update(status='passed', import_passed=True, files_verified=len(PAYLOAD['digests']))
+        elif action == 'verify_pair34_channel_exit':
+            assert WEEKLY93_MODE
+            run_id = 'dispatch-ab-ep64-weekly93-business16-pair34-20261205_114006'
+            report.update(verify_failed_run_exit(ROOT / 'run' / run_id, run_id, expected_stage='init_communication_groups'))
         elif action == 'verify_pair34_never_launched':
             assert WEEKLY93_MODE
             run_id = PAYLOAD['previous_run_id']

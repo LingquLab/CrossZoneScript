@@ -28,11 +28,13 @@ RETRY_UNSTARTED_PAIRS = globals().get('RETRY_UNSTARTED_PAIRS', False)
 RETRY_PAIR34 = globals().get('RETRY_PAIR34', False)
 STABLE_PAIR34 = globals().get('STABLE_PAIR34', False)
 CONTINUE_IDLE_PAIR34 = globals().get('CONTINUE_IDLE_PAIR34', False)
+PORT_RANGE_PAIR34 = globals().get('PORT_RANGE_PAIR34', False)
 BUSINESS_PAIR_HOSTS = {'12': HOSTS[0:2], '34': HOSTS[2:4], '56': HOSTS[4:6], '78': HOSTS[6:8]}
 assert BUSINESS_PAIR is None or (BUSINESS_TWO_HOSTS and BUSINESS_PAIR in BUSINESS_PAIR_HOSTS)
 assert not RETRY_PAIR34 or (BUSINESS_TWO_HOSTS and BUSINESS_PAIR == '34' and not RETRY_UNSTARTED_PAIRS)
 assert not STABLE_PAIR34 or RETRY_PAIR34
 assert not CONTINUE_IDLE_PAIR34 or STABLE_PAIR34
+assert not PORT_RANGE_PAIR34 or (BUSINESS_TWO_HOSTS and BUSINESS_PAIR == '34' and not RETRY_PAIR34)
 if globals().get('COLLECTIVE_TWO_HOSTS', False):
     assert COLLECTIVE_ONLY and WEEKLY93_MODE
     HOSTS = ['141.61.54.220', '141.61.54.216']
@@ -92,6 +94,9 @@ def main():
     if CONTINUE_IDLE_PAIR34:
         previous_pair_receipt = receipt
         receipt = receipt.with_name(receipt.name.replace('-retry3.json', '-retry4.json'))
+    if PORT_RANGE_PAIR34:
+        previous_pair_receipt = receipt.with_name(receipt.stem + '-retry4.json')
+        receipt = receipt.with_name(receipt.stem + '-port-range.json')
     folder.mkdir(exist_ok=False)
     report = dict(status='failed', phase='dispatch_combine_clock_ab_ep64', run_id=run_id,
                   tests_started=False, npu_tests_run=False, log_dir=str(folder), arcvexa_tests_restarted=False,
@@ -101,6 +106,9 @@ def main():
         report.update(phase='dispatch_combine_clock_ab_ep16_smoke',
             context=dict(ep=16, total_bs=64, tokens_per_rank=4, hidden=5120, experts=96, topk=6,
                          dtype='bfloat16', warmup=1, iterations=2, profiler_enabled=True, ffn_executed=False))
+    if PORT_RANGE_PAIR34:
+        report['hccl_npu_socket_port_range'] = '31000-31127'
+        report['validation_scope'] = 'same_business_smoke_with_explicit_npu_socket_port_range'
     if COLLECTIVE_ONLY:
         report.update(phase='weekly93_base_collective_ep' + str(WORLD), business_worker_imported=False,
                       context=dict(ep=WORLD, dtype='uint8', input_bytes_per_rank=2304,
@@ -143,6 +151,20 @@ def main():
         assert not failed, reason
 
     try:
+        if PORT_RANGE_PAIR34:
+            previous = json.loads(previous_pair_receipt.read_text())
+            checked = json.loads((ROOT / 'run/scripts/weekly93-pair34-port-inspection-result.json').read_text())
+            assert previous['run_id'] == checked['run_id'] == 'dispatch-ab-ep64-weekly93-business16-pair34-20261205_114006'
+            assert previous['status'] == 'failed' and previous['hosts'] == HOSTS and previous['ranks_reported'] == 16
+            assert previous['rank_stages'] == ['init_communication_groups'] and checked['status'] == 'passed'
+            assert len(checked['hosts']) == 2 and {r['host'] for r in checked['hosts']} == set(HOSTS)
+            assert all(not r['live_owned_pids'] and not r['process_identity_unknown'] and r['forced_kill'] is False
+                and any('listen the port 16666 failed' in err['message'] for err in r['first_hccl_errors'])
+                and any('HCCL_NPU_SOCKET_PORT_RANGE is not set' in c['message'] for c in r['port_selection_context']) for r in checked['hosts'])
+            stage = 'verify_previous_channel_failure_exit'
+            report['previous_channel_exit_checks'] = parallel('verify_pair34_channel_exit', lambda i,h:{})
+            require(report['previous_channel_exit_checks'], 'previous_channel_failure_processes_unconfirmed')
+            report['previous_run_id'] = previous['run_id']
         if RETRY_PAIR34:
             previous = json.loads(previous_pair_receipt.read_text())
             assert previous['status'] == 'failed' and previous['hosts'] == HOSTS
@@ -258,7 +280,7 @@ def main():
         checkpoint()
         require(report['deployment'], 'deployment_verification_failed')
         stage = 'preflight_occupancy'
-        if STABLE_PAIR34:
+        if STABLE_PAIR34 or PORT_RANGE_PAIR34:
             def record_idle(rows, consecutive):
                 report.update(final_preflight=rows, consecutive_idle_checks=consecutive, required_idle_checks=3)
                 checkpoint()
@@ -291,6 +313,8 @@ def main():
                 argv += ['--collective-only', '--execution-timeout', '240', '--nnodes', str(len(HOSTS))]
             if BUSINESS_TWO_HOSTS:
                 argv += ['--business-ep16', '--execution-timeout', '420', '--nnodes', '2']
+            if PORT_RANGE_PAIR34:
+                argv += ['--hccl-npu-socket-port-range', '31000-31127']
             if host != CONTROLLER_HOST:
                 argv = ['ssh', '-T', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10', 'root@' + host, shlex.join(argv)]
             with (folder / ('launch-' + host + '.log')).open('wb') as log:

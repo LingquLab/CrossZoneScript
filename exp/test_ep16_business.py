@@ -102,6 +102,23 @@ class Ep16BusinessTest(unittest.TestCase):
                 path.unlink()
             self.assertEqual(verify_preworker_exit(output, run_id, proc)['live_owned_pids'], [])
 
+    def test_channel_failure_retry_requires_recorded_group_cleanup(self):
+        with tempfile.TemporaryDirectory() as folder:
+            output, run_id, proc = self.fixture(Path(folder))
+            for path in output.glob('rank-*.json'):
+                row = json.loads(path.read_text())
+                row.update(stage='init_communication_groups', error='HcclChannelAcquire failed: 4',
+                    cleanup=dict(device_synchronized=True, reference_group_destroyed=True, default_group_destroyed=True))
+                path.write_text(json.dumps(row))
+            report = verify_failed_run_exit(output, run_id, proc, expected_stage='init_communication_groups')
+            self.assertEqual(report['previous_cleanup_completed'], 0)
+            path = output / 'rank-0.json'
+            row = json.loads(path.read_text())
+            row['cleanup']['default_group_destroyed'] = False
+            path.write_text(json.dumps(row))
+            with self.assertRaises(AssertionError):
+                verify_failed_run_exit(output, run_id, proc, expected_stage='init_communication_groups')
+
     def test_preworker_retry_rejects_rank_effects(self):
         with tempfile.TemporaryDirectory() as folder:
             output, run_id, proc = self.fixture(Path(folder))

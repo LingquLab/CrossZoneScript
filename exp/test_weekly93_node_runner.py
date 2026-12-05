@@ -12,7 +12,7 @@ from unittest.mock import Mock, patch
 
 
 class WeeklyNodeRunnerTest(unittest.TestCase):
-    def run_case(self, safe, coordinated=False, peer_failed=False, collective=False, nnodes=8, business=False):
+    def run_case(self, safe, coordinated=False, peer_failed=False, collective=False, nnodes=8, business=False, npu_range=None):
         source = Path(__file__).with_name('dispatch_node_runner.py')
         namespace = runpy.run_path(str(source), init_globals={'WEEKLY93_MODE': True})
         main = namespace['main']
@@ -23,7 +23,8 @@ class WeeklyNodeRunnerTest(unittest.TestCase):
             base.mkdir(parents=True)
             args = SimpleNamespace(node_rank=0, master='127.0.0.1', port=29793, run_id=run_id, base=base,
                                    coordinated_start=coordinated, rendezvous_timeout=60, collective_only=collective,
-                                   execution_timeout=240 if collective else 900, nnodes=nnodes, business_ep16=business)
+                                   execution_timeout=240 if collective else 900, nnodes=nnodes, business_ep16=business,
+                                   hccl_npu_socket_port_range=npu_range)
             process = Mock(pid=12345)
             process.wait.return_value = 0
             process.poll.return_value = None
@@ -113,6 +114,22 @@ class WeeklyNodeRunnerTest(unittest.TestCase):
         code, _, launch, _, _ = self.run_case(False, coordinated=True, nnodes=2, business=True)
         self.assertEqual(code, 1)
         launch.assert_not_called()
+
+    def test_explicit_npu_port_range_only_changes_child_environment(self):
+        code, report, launch, _, _ = self.run_case(True, coordinated=True, nnodes=2, business=True, npu_range='31000-31127')
+        self.assertEqual(code, 0)
+        command = launch.call_args.args[0]
+        value = 'HCCL_NPU_SOCKET_PORT_RANGE=31000-31127'
+        self.assertIn(value, command)
+        self.assertLess(command.index(value), command.index('/home/anaconda3/envs/arc-vexa/bin/python'))
+        self.assertEqual(report['hccl_npu_socket_port_range'], '31000-31127')
+        _, _, launch, _, _ = self.run_case(True)
+        self.assertFalse(any(v.startswith('HCCL_NPU_SOCKET_PORT_RANGE=') for v in launch.call_args.args[0]))
+
+    def test_invalid_npu_port_range_is_rejected_before_launch(self):
+        for value in ('0-10', '65530-65536', '32000-31000', '31000;bad'):
+            with self.subTest(value=value), self.assertRaises(AssertionError):
+                self.run_case(True, coordinated=True, nnodes=2, business=True, npu_range=value)
 
     def test_abort_and_timeout_cannot_release_a_waiting_node(self):
         namespace = runpy.run_path(str(Path(__file__).with_name('dispatch_node_runner.py')))

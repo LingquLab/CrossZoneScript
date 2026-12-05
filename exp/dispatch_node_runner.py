@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import signal
+import re
 import subprocess
 import time
 
@@ -47,6 +48,7 @@ def main():
     parser.add_argument('--rendezvous-timeout', type=int, default=60, help='周版本 torchrun rendezvous 超时秒数，默认 60')
     parser.add_argument('--collective-only', action='store_true', help='只执行纯 Torch HCCL 基础诊断，不导入 clock/DeepEP；默认关闭')
     parser.add_argument('--business-ep16', action='store_true', help='显式执行两机业务 smoke，每组预热 1 次、采样 2 次；默认关闭')
+    parser.add_argument('--hccl-npu-socket-port-range', help='显式设置本轮 HCCL NPU 端口范围，如 31000-31127；默认不覆盖')
     parser.add_argument('--execution-timeout', type=int, default=900, help='本节点 worker 执行上限秒数，默认 900；诊断用例显式设为 240')
     parser.add_argument('--nnodes', type=int, default=8, choices=(2, 8), help='参与节点数，默认 8；两机要求显式选择纯 HCCL 或业务 smoke')
     args = parser.parse_args()
@@ -55,6 +57,10 @@ def main():
     assert not args.business_ep16 or (WEEKLY93_MODE and args.nnodes == 2 and not args.collective_only)
     assert args.rendezvous_timeout > 0
     assert args.execution_timeout > 0
+    if args.hccl_npu_socket_port_range is not None:
+        assert WEEKLY93_MODE and re.fullmatch(r'[0-9]+-[0-9]+', args.hccl_npu_socket_port_range)
+        low, high = map(int, args.hccl_npu_socket_port_range.split('-'))
+        assert 1024 <= low <= high <= 65535
     root = Path('/home/c00996840/ai/exp')
     base = args.base
     assert base.parent == root / '.exp-validation' and base.name == args.run_id
@@ -82,6 +88,9 @@ def main():
                '--warmup', '1' if args.business_ep16 else '3', '--iterations', '2' if args.business_ep16 else '20', '--profile-kernels']
     if args.business_ep16:
         command += ['--allow-ep16']
+    if args.hccl_npu_socket_port_range is not None:
+        command.insert(command.index(python), 'HCCL_NPU_SOCKET_PORT_RANGE=' + args.hccl_npu_socket_port_range)
+        report['hccl_npu_socket_port_range'] = args.hccl_npu_socket_port_range
     if WEEKLY93_MODE:
         command.insert(command.index('--max-restarts=0'), '--rdzv-conf=timeout=' + str(args.rendezvous_timeout))
         command += ['--backend-site', str(root / '.exp-validation' / backend_name / 'site'), '--expected-runtime-root', cann]
