@@ -1,5 +1,5 @@
 """Read completed/stopped core-total evidence and recover saved CSV analysis only; no replay."""
-import pathlib,json,datetime,re,contextlib,io,statistics,traceback
+import pathlib,json,datetime,re,contextlib,io,statistics,traceback,csv,collections,subprocess
 R=pathlib.Path('/root/tilexr-build-validation/ep16-direct-first-deepep-input-76f1b450b7c7-host79-v2');D=R/'core-total';s=json.loads((D/'state.json').read_text())
 brief={k:s[k] for k in ['status','revision','native_revision','adapt_revision','runtime_revision','runtime_library_sha256','kernel_source_sha256','logical_sha256','exit','post_idle','started_UTC','wall_seconds','error','same_core_records','profiler_csv_count'] if k in s}
 brief.update(read_only=True,no_launch_restart_or_signal=True,root=str(R),sample_UTC=datetime.datetime.now(datetime.timezone.utc).isoformat())
@@ -21,6 +21,26 @@ for proc in pathlib.Path('/proc').iterdir():
   cmd=(proc/'cmdline').read_bytes().replace(b'\0',b' ').decode(errors='replace')
   if str(R) in cmd and any(x in cmd for x in ['run_dispatch_ep16.py','ubx_dispatch_hardware_ep16']):brief['matching_owned_process_pids'].append(int(proc.name))
  except OSError:pass
+brief['worker_correctness']=[]
+for rank in range(16):
+ path=D/'output'/('rank'+str(rank))/'rounds.jsonl'
+ if not path.exists():
+  brief['worker_correctness'].append(dict(rank=rank,records=0,verified=0,measured_verified=0));continue
+ rows=[json.loads(line) for line in path.read_text().splitlines() if line.strip()]
+ brief['worker_correctness'].append(dict(rank=rank,records=len(rows),verified=sum(x.get('verified') is True for x in rows),measured_verified=sum(x.get('verified') is True and x.get('round',-1)>=10 for x in rows),round_ids=[x.get('round') for x in rows] if len(rows)!=60 else '0..59'))
+brief['csv_coverage']=[]
+for pattern,name_field in [('task_time_*.csv','kernel_name'),('op_summary_*.csv','Op Name')]:
+ counts=collections.Counter();files=sorted((D/'msprof').rglob(pattern))
+ for path in files:
+  with path.open(newline='') as f:
+   for row in csv.DictReader(f):
+    if row.get(name_field)=='ubx_dispatch_core_total':counts[row.get('Device_id','missing')]+=1
+ brief['csv_coverage'].append(dict(pattern=pattern,files=len(files),dispatch_rows_per_device=dict(counts)))
+checker=pathlib.Path('/root/deepep-build-validation/ep16-2x8p-481dfd1d0e2b-host79-v1')
+probe=subprocess.run(['/usr/bin/python3',str(checker/'check_npu_status.py'),str(checker/'env_list.json'),'--wait-timeout','0'],capture_output=True,text=True,timeout=45)
+try:occupancy=json.loads(probe.stdout)
+except ValueError:occupancy={}
+brief['current_occupancy']=dict(probe_exit=probe.returncode,safe_to_use=occupancy.get('safe_to_use'),scope='process occupancy only; no health or native invocation')
 if s['status']=='TILEXR_CORE_TOTAL_CORRECT' and s.get('exit')==0 and s.get('post_idle') is True:
  try:
   with contextlib.redirect_stdout(io.StringIO()):exec(TASKSTATS_SOURCE,globals())
