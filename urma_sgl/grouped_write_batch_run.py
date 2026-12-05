@@ -68,6 +68,8 @@ def main():
     lead_ms = int(args.get("clock_lead_ms", 30))
     batch_timeout = int(args.get("batch_timeout", 600))
     port = int(args.get("port", 53000))
+    wait_idle_seconds = int(args.get("wait_idle_seconds", 0))
+    poll_interval_seconds = int(args.get("poll_interval_seconds", 5))
     assert len(hosts) == len(set(hosts)) == 8
     logging.getLogger("paramiko").disabled = True
     logging.getLogger("paramiko.transport").disabled = True
@@ -75,13 +77,36 @@ def main():
     runner = sweep.runner
     runner.PIN, runner.STAGE, runner.JOB = PIN, STAGE, JOB
     secret = password()
+    waited_s = 0.0
     with ThreadPoolExecutor(max_workers=8) as pool:
         checks = list(pool.map(lambda host: runner.execute(host, secret, check_build), hosts))
         failures = [i for i, c in enumerate(checks) if c.get("exit") != 0]
         if failures:
             print(json.dumps({"status": "build_unavailable", "nodes": failures}), file=sys.stderr)
             return 1
+        if wait_idle_seconds > 0:
+            wait_t0 = time.monotonic()
+            wait_deadline = wait_t0 + wait_idle_seconds
+            last_idle = None
+            while True:
+                occ = list(pool.map(lambda host: runner.execute(host, secret, runner.occupancy, ""), hosts))
+                idle = [row.get("busy") == [] and row.get("unknown") == [] for row in occ]
+                if all(idle):
+                    waited_s = round(time.monotonic() - wait_t0, 2)
+                    runner.event(stage="idle_acquired", hiddens=hiddens, waited_s=waited_s, idle=idle)
+                    break
+                if idle != last_idle:
+                    runner.event(stage="waiting_idle", hiddens=hiddens, idle=idle)
+                    last_idle = idle
+                if time.monotonic() >= wait_deadline:
+                    waited_s = round(time.monotonic() - wait_t0, 2)
+                    runner.event(stage="no_idle_window", hiddens=hiddens, waited_s=waited_s, idle=idle)
+                    print(json.dumps({"status": "no_idle_window", "waited_s": waited_s, "idle": idle},
+                                     separators=(",", ":")), file=sys.stderr)
+                    return 1
+                time.sleep(poll_interval_seconds)
         hiddens_csv = ",".join(str(h) for h in hiddens)
+        runner.event(stage="running_batch", hiddens=hiddens, port=port, batch_timeout=batch_timeout)
         t0 = time.monotonic()
         jobs = [pool.submit(runner.execute, host, secret, run_node, index, hiddens_csv,
                             hosts[0], port, batch_timeout, lead_ms)
@@ -101,8 +126,9 @@ def main():
             passed += int(ok)
             failed += int(not ok)
     summary = {"status": "finished" if failed == 0 and passed == len(hiddens) * len(sweep.CASES) else "partial",
-               "elapsed_s": elapsed, "hiddens": hiddens, "passed": passed, "failed": failed,
+               "waited_s": waited_s, "elapsed_s": elapsed, "hiddens": hiddens, "passed": passed, "failed": failed,
                "planned": len(hiddens) * len(sweep.CASES)}
+    runner.event(stage="finished_batch", **summary)
     (STAGE / "results.json").write_text(json.dumps({"summary": summary, "results": merged}, indent=2), encoding="utf-8")
     print(json.dumps(summary, separators=(",", ":")), flush=True)
     return 0 if summary["status"] == "finished" else 1
