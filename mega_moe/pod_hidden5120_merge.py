@@ -69,12 +69,12 @@ def configure_rank_groups(revision, tree, device_barrier=False, large_batch=Fals
         REMOTE = "/tmp/mega-moe-ceab9981-hidden-sweep-" + REVISION[:8]
         MATRIX = [*MATRIX[:MATRIX.index("--bs")], "--bs", "64", "128",
                   "--directions", "read", "write", "--builders", "single", "--packs", "1",
-                  "--hidden", *(str(h) for h in hidden_sizes), "--rank-sync", "none", "card"]
+                  "--hidden", *(str(h) for h in hidden_sizes), "--rank-sync", "none", "drain"]
         CASES = [
             f"clos_fullmesh-bs{bs}-{direction}-single-k1-db16-qp16_8-expert_peer-direct-sq0"
-            + ("-rank-sync-card" if sync == "card" else "")
+            + ("-rank-sync-drain" if sync == "drain" else "")
             + (f"-h{hidden}" if hidden != 5120 else "")
-            for bs, direction, hidden, sync in product((64, 128), ("read", "write"), hidden_sizes, ("none", "card"))
+            for bs, direction, hidden, sync in product((64, 128), ("read", "write"), hidden_sizes, ("none", "drain"))
         ]
     RUN_TIMEOUT = len(CASES) * (CASE_TIMEOUT + 5) + 30
     PORT = 49100 if device_barrier else 48650
@@ -156,7 +156,7 @@ def collect(client, nodes, results_dir="results", recover=False):
                 assert len(ledger) == 64
                 stats = result["bandwidth_gb_s_per_rank"]
                 case = result["case"]
-                if HIDDEN_SWEEP or DEVICE_BARRIER_MATRIX or case.get("rank_sync") in ("global", "card"):
+                if HIDDEN_SWEEP or DEVICE_BARRIER_MATRIX or case.get("rank_sync") in ("global", "card", "drain"):
                     row = grouped_result(index, name, result)
                     path.write_text(json.dumps(result), encoding="utf-8")
                     verified.append(row)
