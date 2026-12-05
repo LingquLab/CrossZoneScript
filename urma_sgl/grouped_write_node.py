@@ -27,7 +27,7 @@ def main():
     parser.add_argument("--timeout", type=int, default=180)
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args()
-    assert WARMUP == SAMPLES == 10
+    assert WARMUP == SAMPLES and WARMUP in (5, 10)
     binary = (args.build / "urma_bench").resolve()
     elf = (args.build / "urma_coalesce_kernel.o").resolve()
     ranks = range(args.node_index * RANKS_PER_NODE, (args.node_index + 1) * RANKS_PER_NODE)
@@ -56,7 +56,7 @@ def main():
             endpoint = f"{args.comm_ip}:{args.port + 4 * index}"
             codes = launch(commands, ranks, {**env, "TILEXR_COMM_ID": endpoint}, directory, args.timeout)
             status["exit"] = codes
-            if any(code != 0 or f"PASS rank={rank} warmup=10 samples=10" not in
+            if any(code != 0 or f"PASS rank={rank} warmup={WARMUP} samples={SAMPLES}" not in
                    (directory / f"rank{rank}.log").read_text(errors="replace")
                    for rank, code in zip(ranks, codes)):
                 raise ValueError("rank 检查失败")

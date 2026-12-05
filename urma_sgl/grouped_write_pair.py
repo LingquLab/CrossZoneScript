@@ -8,7 +8,9 @@ import grouped_write_sweep as base
 
 
 HIDDEN_SIZES = (5120, 2560)
-STAGE = Path.cwd() / "urma-64clos-write-pair"
+PIN = "b45b9367eed49b9e8c645f425d1ab89719d9836a"
+JOB = expanded.JOB + "-5round"
+STAGE = Path.cwd() / "urma-64clos-write-pair-5round"
 
 
 def run_pair(pool, hosts, secret, state, deadline):
@@ -52,12 +54,8 @@ def run_pair(pool, hosts, secret, state, deadline):
 
 
 if __name__ == "__main__":
-    base.PIN, base.JOB = expanded.PIN, expanded.JOB
-    base.STAGE, base.SOURCE_STAGE = STAGE, expanded.STAGE
+    base.PIN, base.JOB = PIN, JOB
+    base.STAGE, base.SOURCE_STAGE = STAGE, STAGE
     base.HIDDEN_SIZES = HIDDEN_SIZES
-    # 保持共用构建与矩阵锁，使用独立输出目录供后续完整矩阵运行。
-    output_path = 'out="$job/write-hidden-$hidden"'
-    assert output_path in base.REMOTE
-    base.REMOTE = base.REMOTE.replace(output_path, 'out="$job/write-pair-hidden-$hidden"')
     base.sweep = run_pair
     raise SystemExit(base.main())
