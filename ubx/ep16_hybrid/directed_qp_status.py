@@ -73,8 +73,10 @@ def main():
     attempt = args['attempt']
     assert re.fullmatch('[a-f0-9]{40}', revision)
     assert type(attempt) is int and 1 <= attempt <= 99
-    selection = args.get('mode', '25')
-    assert selection in ('25', 'bound-peer')
+    percent = args.get('percent', 25)
+    assert type(percent) is int and 0 <= percent <= 50
+    selection = args.get('mode', str(percent))
+    assert selection in (str(percent), 'bound-peer')
     default_sizes = (64, 128) if selection == 'bound-peer' else (128, 256)
     sizes = args.get('sizes', default_sizes)
     assert sizes and all(type(bs) is int and bs in (32, 64, 128, 256) for bs in sizes)
