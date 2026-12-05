@@ -39,8 +39,11 @@ report=dict(status='failed',commit=options['commit'],deployment=deployment,plans
 try:
     assert all(p['status']=='passed' for p in plans),'one_or_more_mount_plans_failed'
     assert len({p['container_repo'] for p in plans})==1,'container_paths_differ_across_nodes'
-    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
-        results=list(pool.map(lambda p:node(p['host'],'prepare',p),plans))
+    first=node(plans[0]['host'],'prepare',plans[0])
+    report['nodes']=[first]
+    assert first['status']=='passed','master_prepare_failed'
+    with concurrent.futures.ThreadPoolExecutor(max_workers=7) as pool:
+        results=[first,*pool.map(lambda p:node(p['host'],'prepare',p),plans[1:])]
     report['nodes']=results
     assert all(r['status']=='passed' for r in results),'one_or_more_prepares_failed'
     report['status']='passed'

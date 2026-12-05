@@ -67,9 +67,10 @@ assert actual==CONFIG['commit'],'candidate_commit_mismatch'
 assert not subprocess.check_output(['git','-C',str(source),'status','--porcelain'],text=True).strip(),'candidate_dirty'
 branch='validation/pr1-'+CONFIG['commit'][:12]
 current=subprocess.check_output(['git','-C',str(source),'branch','--show-current'],text=True).strip()
-if current!=branch: run(['git','switch','-c',branch,CONFIG['commit']],cwd=source)
-run(['git','config','branch.'+branch+'.remote','.'],cwd=source)
-run(['git','config','branch.'+branch+'.merge','refs/heads/'+branch],cwd=source)
+if current!=branch:
+    run(['git','switch','-c',branch,CONFIG['commit']],cwd=source)
+    run(['git','config','branch.'+branch+'.remote','.'],cwd=source)
+    run(['git','config','branch.'+branch+'.merge','refs/heads/'+branch],cwd=source)
 run(['python3','-B','-m','unittest','discover','-s','tests','-p','test_megamoe*cpu.py'],cwd=source)
 run(['python3','-B','-m','unittest','discover','-s','scripts/clock_ab','-p','test_*.py'],cwd=source)
 '''
