@@ -79,10 +79,21 @@ def main():
     secret = password()
     waited_s = 0.0
     with ThreadPoolExecutor(max_workers=8) as pool:
-        checks = list(pool.map(lambda host: runner.execute(host, secret, check_build), hosts))
+        def check_with_retry(host):
+            res = {}
+            for attempt in range(3):
+                res = runner.execute(host, secret, check_build)
+                if res.get("exit") == 0 or res.get("status") != "unreachable":
+                    return res
+                time.sleep(2)
+            return res
+
+        checks = list(pool.map(check_with_retry, hosts))
         failures = [i for i, c in enumerate(checks) if c.get("exit") != 0]
         if failures:
-            print(json.dumps({"status": "build_unavailable", "nodes": failures}), file=sys.stderr)
+            print(json.dumps({"status": "build_unavailable", "nodes": failures,
+                              "details": {str(i): checks[i] for i in failures}}, separators=(",", ":")),
+                  file=sys.stderr)
             return 1
         if wait_idle_seconds > 0:
             wait_t0 = time.monotonic()
