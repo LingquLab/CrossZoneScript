@@ -1,8 +1,14 @@
 import pathlib,hashlib,tarfile,io,sys,json,subprocess,datetime
 D=pathlib.Path('/root/deepep-build-validation/frozen-A-sdk-host188-v1');assert D.is_dir() and (D/'sdk.tar.gz').is_file() and not (D/'shmem').exists() and not (D/'preparation.json').exists(),'Unexpected partial effects; inspect without replay'
-data=(D/'sdk.tar.gz').read_bytes();assert 0<len(data)<128*1024*1024;ARCHIVE_SHA=hashlib.sha256(data).hexdigest();assert ARCHIVE_SHA==EXPECTED_ARCHIVE_SHA
+data=(D/'sdk.tar.gz').read_bytes();assert 0<len(data)<128*1024*1024;ARCHIVE_SHA=hashlib.sha256(data).hexdigest()
 with tarfile.open(fileobj=io.BytesIO(data),mode='r:gz') as tar:
  members=tar.getmembers();assert all(not pathlib.PurePosixPath(x.name).is_absolute() and '..' not in pathlib.PurePosixPath(x.name).parts and (x.isfile() or x.isdir()) for x in members)
+ manifest_member=tar.extractfile('shmem/deepep-sdk.json');assert manifest_member is not None
+ manifest_bytes=manifest_member.read();assert hashlib.sha256(manifest_bytes).hexdigest()=='5cd9d5fd6b8345d4464a2590c3ea829840d7f7ec28b633a52365d12978d5bcfb'
+ inventory=json.loads(manifest_bytes)
+ for name,digest in inventory['sha256'].items():
+  member=tar.extractfile('shmem/'+name);assert member is not None and hashlib.sha256(member.read()).hexdigest()==digest,'Archive content differs: '+name
+
  for member in members:
   dest=D/member.name
   assert str(dest.resolve()).startswith(str(D.resolve())+'/'),'Unsafe member path'
