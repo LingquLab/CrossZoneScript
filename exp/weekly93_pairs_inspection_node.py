@@ -4,11 +4,12 @@ import hashlib
 import json
 from pathlib import Path
 import re
+import subprocess
 
 
 def channel_failure_details(ranks):
     assert len(ranks) == 8 and all(r['stage'] == 'init_communication_groups' and not r['samples'] for r in ranks)
-    logs, errors = [], []
+    logs, errors, port_context = [], [], []
     def clean(line):
         return '[redacted]' if re.search(r'password|secret|Authorization|PRIVATE KEY', line, re.I) else line[:500]
     for rank in sorted(ranks, key=lambda r:r['rank']):
@@ -26,6 +27,8 @@ def channel_failure_details(ranks):
                             stream.seek(max(len(raw), path.stat().st_size - 2097152))
                             raw += b'\n' + stream.read(2097152)
                     lines = raw.decode(errors='replace').splitlines()
+                    port_context.extend(dict(rank=rank['rank'], message=clean(line)) for line in lines
+                        if re.search(r'GetDeviceListenPort|HCCL_NPU_SOCKET_PORT_RANGE|[Ee]rrno.*98|[Aa]ddress already', line))
                     selected = [(i,line) for i,line in enumerate(lines) if '[ERROR]' in line]
                     logs.append(dict(rank=rank['rank'], kind=kind, file=path.name, errors_found=len(selected),
                                      read_truncated=path.stat().st_size > 4194304))
@@ -38,6 +41,7 @@ def channel_failure_details(ranks):
         error=clean(r.get('error','')), cleanup=r['cleanup'], cleanup_completed=r.get('cleanup_completed')) for r in ranks],
         cleanup_completed=sum(r.get('cleanup_completed') is True for r in ranks), logs_scanned=len(logs),
         first_hccl_errors=errors[:6], same_library_maps_all_ranks=bool(libraries[0]) and all(l == libraries[0] for l in libraries),
+        port_selection_context=port_context[:12],
         loaded_runtime_libraries=libraries[0],
         library_fingerprint=hashlib.sha256(json.dumps(libraries[0], sort_keys=True).encode()).hexdigest())
 
@@ -101,7 +105,36 @@ def main():
             error_excerpt=errors, release_marker_found=(output / 'launch-release.json').is_file())
     if globals().get('CHANNEL_FAILURE', False):
         report.update(channel_failure_details(ranks))
-    filename = 'pair-channel-failure-inspection.json' if globals().get('CHANNEL_FAILURE', False) else 'pair-launch-inspection.json'
+    if globals().get('PORT_DETAILS_ONLY', False):
+        library = Path('/home/c00996840/pkg/cann-9.3.0/lib64/libhcomm.so')
+        data = library.read_bytes()
+        matches = []
+        for term in (b"Can't find rankId", b'HCCL_NPU_SOCKET_PORT_RANGE and cache it', b'use default port[%u] and cache it'):
+            start = 0
+            for _ in range(3):
+                found = data.find(term, start)
+                if found < 0:
+                    break
+                left = data.rfind(b'\0', max(0,found-500), found)
+                right = data.find(b'\0', found, min(len(data), found+500))
+                matches.append(data[max(0,left+1):right if right >= 0 else found+300].decode(errors='replace')[:700])
+                start = found + len(term)
+        report['runtime_port_selection_literals'] = list(dict.fromkeys(matches))[:8]
+        report['runtime_hcomm_sha256'] = hashlib.sha256(data).hexdigest()
+        report['runtime_port_range_fallback_literal_found'] = b'HCCL_NPU_SOCKET_PORT_RANGE and cache it' in data
+        try:
+            p = subprocess.run(['ss', '-H', '-lntp', 'sport = :16666'],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=10)
+            report['host_tcp_16666'] = dict(exit_code=p.returncode, lines=[line[:400]
+                for line in p.stdout.decode(errors='replace').splitlines()[:8]])
+        except Exception as exc:
+            report['host_tcp_16666'] = dict(error_type=type(exc).__name__)
+        report['device_listener_owner_established'] = False
+        for key in ('rank_results', 'error_excerpt', 'loaded_runtime_libraries'):
+            report.pop(key, None)
+        report['first_hccl_errors'] = report['first_hccl_errors'][:2]
+    filename = 'pair-port-inspection.json' if globals().get('PORT_DETAILS_ONLY', False) else (
+        'pair-channel-failure-inspection.json' if globals().get('CHANNEL_FAILURE', False) else 'pair-launch-inspection.json')
     (output / filename).write_text(json.dumps(report, indent=2))
     print(json.dumps(report))
     return 0 if complete else 1

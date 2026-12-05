@@ -25,6 +25,8 @@ def main():
         source = 'RUN_ID=' + repr(RUN_ID) + '\nREAD_TORCHRUN_ERRORS=True\nOCCUPANT_SOURCE=' + repr(OCCUPANT_SOURCE) + '\n' + NODE_SOURCE
         if CHANNEL_FAILURE:
             source = 'CHANNEL_FAILURE=True\n' + source
+        if globals().get('PORT_DETAILS_ONLY', False):
+            source = 'PORT_DETAILS_ONLY=True\n' + source
         with (folder / (host + '.log')).open('xb') as log:
             try:
                 p = subprocess.run(['ssh', '-T', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10',
@@ -45,6 +47,8 @@ def main():
         tests_restarted=False, processes_terminated=False, blue_hosts_used=False, log_dir=str(folder))
     (folder / 'result.json').write_text(json.dumps(report, indent=2))
     filename = 'weekly93-pair34-channel-inspection-result.json' if CHANNEL_FAILURE else 'weekly93-pair34-failure-inspection-result.json'
+    if globals().get('PORT_DETAILS_ONLY', False):
+        filename = 'weekly93-pair34-port-inspection-result.json'
     (ROOT / 'run/scripts' / filename).write_text(json.dumps(report, indent=2))
     print(json.dumps(report))
     return 0 if complete else 1

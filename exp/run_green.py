@@ -60,6 +60,7 @@ ACTIONS = {'focused-build': ('focused_build_remote.py', 1100),
            'inspect-pairs-weekly93': ('weekly93_pairs_inspection_remote.py', 120),
            'inspect-pair34-weekly93': ('weekly93_pair34_failure_remote.py', 120),
            'inspect-pair34-channel-weekly93': ('weekly93_pair34_failure_remote.py', 150),
+           'inspect-pair34-ports-weekly93': ('weekly93_pair34_failure_remote.py', 150),
            'recover-ep16-weekly93-collective': ('recover_collective16_remote.py', 180),
            'status-ep64-weekly93': ('weekly93_ep64_status_remote.py', 90),
            'inspect-ep64-weekly93-failure': ('weekly93_failure_remote.py', 210),
@@ -101,13 +102,15 @@ def main():
     env = dict(os.environ)
     env['PATH'] = str(Path(context['ssh']).parent) + os.pathsep + env.get('PATH', '')
     source = Path(__file__).with_name(filename).read_bytes()
-    if action in ('inspect-pairs-weekly93', 'inspect-pair34-weekly93', 'inspect-pair34-channel-weekly93'):
+    if action in ('inspect-pairs-weekly93', 'inspect-pair34-weekly93', 'inspect-pair34-channel-weekly93', 'inspect-pair34-ports-weekly93'):
         scripts = Path(__file__).resolve().parent
         prefix = 'NODE_SOURCE=' + repr((scripts / 'weekly93_pairs_inspection_node.py').read_text(encoding='utf-8')) + '\n'
         prefix += 'OCCUPANT_SOURCE=' + repr((scripts / 'inspect_occupants_node.py').read_text(encoding='utf-8')) + '\n'
         source = prefix.encode() + source
-        if action == 'inspect-pair34-channel-weekly93':
+        if action in ('inspect-pair34-channel-weekly93', 'inspect-pair34-ports-weekly93'):
             source = b'CHANNEL_FAILURE=True\n' + source
+        if action == 'inspect-pair34-ports-weekly93':
+            source = b'PORT_DETAILS_ONLY=True\n' + source
     elif action in ('inspect-weekly93-package-paths', 'inspect-weekly93-package-members'):
         node = Path(__file__).with_name('weekly93_package_path_node.py').read_text(encoding='utf-8')
         source = ('NODE_SOURCE=' + repr(node) + '\n').encode() + source
