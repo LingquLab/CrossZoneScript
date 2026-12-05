@@ -25,8 +25,10 @@ BUSINESS_TWO_HOSTS = globals().get('BUSINESS_TWO_HOSTS', False)
 assert not BUSINESS_TWO_HOSTS or (WEEKLY93_MODE and not COLLECTIVE_ONLY)
 BUSINESS_PAIR = globals().get('BUSINESS_PAIR')
 RETRY_UNSTARTED_PAIRS = globals().get('RETRY_UNSTARTED_PAIRS', False)
+RETRY_PAIR34 = globals().get('RETRY_PAIR34', False)
 BUSINESS_PAIR_HOSTS = {'12': HOSTS[0:2], '34': HOSTS[2:4], '56': HOSTS[4:6], '78': HOSTS[6:8]}
 assert BUSINESS_PAIR is None or (BUSINESS_TWO_HOSTS and BUSINESS_PAIR in BUSINESS_PAIR_HOSTS)
+assert not RETRY_PAIR34 or (BUSINESS_TWO_HOSTS and BUSINESS_PAIR == '34' and not RETRY_UNSTARTED_PAIRS)
 if globals().get('COLLECTIVE_TWO_HOSTS', False):
     assert COLLECTIVE_ONLY and WEEKLY93_MODE
     HOSTS = ['141.61.54.220', '141.61.54.216']
@@ -58,6 +60,9 @@ def main():
     if RETRY_UNSTARTED_PAIRS:
         assert BUSINESS_TWO_HOSTS and BUSINESS_PAIR is not None
         receipt = receipt.with_name(receipt.stem + '-retry1.json')
+    if RETRY_PAIR34:
+        previous_pair_receipt = receipt.with_name(receipt.stem + '-retry1.json')
+        receipt = receipt.with_name(receipt.stem + '-retry2.json')
     folder.mkdir(exist_ok=False)
     report = dict(status='failed', phase='dispatch_combine_clock_ab_ep64', run_id=run_id,
                   tests_started=False, npu_tests_run=False, log_dir=str(folder), arcvexa_tests_restarted=False,
@@ -109,6 +114,20 @@ def main():
         assert not failed, reason
 
     try:
+        if RETRY_PAIR34:
+            previous = json.loads(previous_pair_receipt.read_text())
+            checked = json.loads((ROOT / 'run/scripts/weekly93-pair34-failure-inspection-result.json').read_text())
+            assert previous['status'] == 'failed' and previous['hosts'] == HOSTS
+            assert previous['run_id'] == checked['run_id'] == 'dispatch-ab-ep64-weekly93-business16-pair34-20261205_111303'
+            assert previous['ranks_reported'] == 0 and previous['npu_tests_run'] is False
+            assert checked['status'] == 'passed' and checked['inspection_complete']
+            assert len(checked['hosts']) == 2 and {row['host'] for row in checked['hosts']} == set(HOSTS)
+            assert all(row['completion_recorded'] and not row['live_owned_pids'] and not row['process_identity_unknown']
+                and row['ranks_reported'] == 0 and row['forced_kill'] is False for row in checked['hosts'])
+            stage = 'verify_previous_pair34_exit'
+            report['prior_pair_exit_checks'] = parallel('verify_pair34_preworker_exit', lambda i, h: {})
+            require(report['prior_pair_exit_checks'], 'previous_pair34_effects_unconfirmed')
+            report['previous_run_id'] = previous['run_id']
         if RETRY_UNSTARTED_PAIRS:
             previous = json.loads(previous_pair_receipt.read_text())
             assert previous['status'] == 'failed' and previous['hosts'] == HOSTS
@@ -200,7 +219,7 @@ def main():
         checkpoint()
         require(report['deployment'], 'deployment_verification_failed')
         stage = 'preflight_occupancy'
-        deadline = time.monotonic() + 120
+        deadline = time.monotonic() + (600 if RETRY_PAIR34 else 120)
         while True:
             preflight = parallel('occupancy', lambda i, h: {}, timeout=70)
             report['final_preflight'] = preflight

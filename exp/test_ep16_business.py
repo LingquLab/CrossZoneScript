@@ -6,7 +6,7 @@ import runpy
 import tempfile
 import unittest
 from dispatch_ab_bench import balanced_routes
-from dispatch_node_ops import verify_failed_run_exit
+from dispatch_node_ops import verify_failed_run_exit, verify_preworker_exit
 
 
 class Ep16BusinessTest(unittest.TestCase):
@@ -66,6 +66,29 @@ class Ep16BusinessTest(unittest.TestCase):
             (proc / '100').mkdir()
             with self.assertRaisesRegex(AssertionError, 'unconfirmed'):
                 verify_failed_run_exit(output, run_id, proc)
+
+    def test_preworker_retry_accepts_stopped_torchrun_without_rank_effects(self):
+        with tempfile.TemporaryDirectory() as folder:
+            output, run_id, proc = self.fixture(Path(folder))
+            for path in output.glob('rank-*.json'):
+                path.unlink()
+            self.assertEqual(verify_preworker_exit(output, run_id, proc)['live_owned_pids'], [])
+
+    def test_preworker_retry_rejects_rank_effects(self):
+        with tempfile.TemporaryDirectory() as folder:
+            output, run_id, proc = self.fixture(Path(folder))
+            with self.assertRaisesRegex(AssertionError, 'effects'):
+                verify_preworker_exit(output, run_id, proc)
+
+    def test_preworker_retry_rejects_live_torchrun(self):
+        with tempfile.TemporaryDirectory() as folder:
+            output, run_id, proc = self.fixture(Path(folder))
+            for path in output.glob('rank-*.json'):
+                path.unlink()
+            (proc / '200/cwd').mkdir(parents=True)
+            (proc / '200/cmdline').write_bytes(run_id.encode())
+            with self.assertRaisesRegex(AssertionError, 'still_present'):
+                verify_preworker_exit(output, run_id, proc)
 
 
 if __name__ == '__main__':

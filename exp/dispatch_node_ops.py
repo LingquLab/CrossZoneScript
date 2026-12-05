@@ -43,6 +43,28 @@ def verify_failed_run_exit(output, run_id, proc_root=Path('/proc')):
                 previous_cleanup_completed=sum(r.get('cleanup_completed') is True for r in rows))
 
 
+def verify_preworker_exit(output, run_id, proc_root=Path('/proc')):
+    done = json.loads((output / 'node-result.json').read_text())
+    owner_path = output / 'node-owner.json'
+    owner = json.loads(owner_path.read_text()) if owner_path.is_file() else {}
+    assert done['run_id'] == run_id and done['status'] == 'failed' and done['forced_kill'] is False
+    assert not list(output.glob('rank-*.json')), 'prior_worker_effects_require_inspection'
+    assert not owner or owner['run_id'] == run_id
+    pids = {row[key] for row in (owner, done) for key in ('owner_pid', 'torchrun_pid') if key in row}
+    for pid in pids:
+        proc = proc_root / str(pid)
+        if not proc.exists():
+            continue
+        try:
+            command = (proc / 'cmdline').read_bytes().replace(b'\0', b' ').decode(errors='replace')
+            cwd = (proc / 'cwd').resolve(strict=True)
+        except FileNotFoundError:
+            assert not proc.exists(), 'prior_process_identity_unknown'
+            continue
+        assert run_id not in command and cwd != VALIDATION / run_id, 'prior_owned_process_still_present'
+    return dict(status='passed', ranks_reported=0, live_owned_pids=[], recorded_pids_checked=len(pids))
+
+
 def main():
     action = PAYLOAD['action']
     report = dict(status='failed', action=action, npu_tests_run=False)
@@ -132,6 +154,11 @@ def main():
                 (base / 'deployment-import.log').write_bytes(p.stdout + p.stderr)
                 assert p.returncode == 0, 'backend_or_clock_import_failed_read_node_log'
                 report.update(status='passed', import_passed=True, files_verified=len(PAYLOAD['digests']))
+        elif action == 'verify_pair34_preworker_exit':
+            assert WEEKLY93_MODE
+            run_id = 'dispatch-ab-ep64-weekly93-business16-pair34-20261205_111303'
+            output = ROOT / 'run' / run_id
+            report.update(verify_preworker_exit(output, run_id))
         elif action == 'verify_failed_ep64_exit':
             assert WEEKLY93_MODE
             run_id = 'dispatch-ab-ep64-weekly93-20261205_021739'
