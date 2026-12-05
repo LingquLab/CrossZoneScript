@@ -21,7 +21,7 @@ try:
         host_root = desired
         inner_root = PurePosixPath(mount['destination']) / desired.relative_to(PurePosixPath(mount['source']))
     else:
-        allowed = ('/workspace','/work','/data','/root','/home','/mnt/weight','/home/c00996840')
+        allowed = ('/deepep-test','/workspace','/work','/data','/root','/home','/mnt/weight','/home/c00996840')
         matches = [m for m in mounts if m['writable'] and m['destination'] in allowed]
         assert matches, 'no_suitable_existing_writable_host_mapping'
         mount = matches[0]
