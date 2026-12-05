@@ -11,6 +11,9 @@ for r in rs:
  for py in r.get('python_candidates',[]):
   if isinstance(py.get('detail'),dict) and py['detail'].get('version','').startswith('3.11'):continue
   py.pop('binary',None)
+ r['python_candidate_count']=len(r.get('python_candidates',[]))
+ r['python_candidates']=[p for p in r.get('python_candidates',[]) if isinstance(p.get('detail'),dict) and p['detail'].get('version','').startswith('3.11')][:8]
+ r['cann_candidates']=r.get('cann_candidates',[])[:3]
  r['package_artifacts']=r.get('package_artifacts',[])[:12]
 print(json.dumps({'stage':'READ_ONLY_INVENTORY','no_device_query':True,'hosts':rs},separators=(',',':')))
 assert all('exit' not in r for r in rs),'Inventory incomplete; no install/device executed'
