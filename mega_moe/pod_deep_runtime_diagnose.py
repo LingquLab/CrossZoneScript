@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """只读诊断部署产物和扩展加载；不创建通信组或申请 NPU。"""
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import json
 import logging
 from pathlib import Path
@@ -41,17 +42,23 @@ def main():
     sys.path.insert(0,str(old/'urma-bench/ssh-deps'))
     connected={}
     try:
-        client=connect_hosts(connected,(4,))[0]
+        clients=connect_hosts(connected)
         remote='/tmp/mega-moe-ceab9981-deep-functional-'+revision[:8]
-        shell=RUNTIME_ENV+'exec '+shlex.join([PYTHON,'-c',PROBE,remote])
-        stdin,out,err=client.exec_command('bash -c '+shlex.quote(shell),timeout=90);stdin.close()
-        raw,errors=out.read(),err.read();code=out.channel.recv_exit_status()
-        (root/'stdout.log').write_bytes(raw);(root/'stderr.log').write_bytes(errors)
-        report=json.loads(raw) if raw else {}
-        lines=errors.decode('utf-8',errors='replace').splitlines()
-        signals=[line[:500] for line in lines if re.search(r'Error|error|Warning|warning|undefined symbol|cannot open',line)][:5]
-        print(json.dumps({'host_index':4,'exit_code':code,'stderr_bytes':len(errors),'stderr_signals':signals,**report}),flush=True)
-        assert code==0
+        def inspect(pair):
+            node,client=pair
+            shell=RUNTIME_ENV+'exec '+shlex.join([PYTHON,'-c',PROBE,remote])
+            stdin,out,err=client.exec_command('bash -c '+shlex.quote(shell),timeout=90);stdin.close()
+            raw,errors=out.read(),err.read();code=out.channel.recv_exit_status()
+            (root/f'node{node}-stdout.log').write_bytes(raw);(root/f'node{node}-stderr.log').write_bytes(errors)
+            report=json.loads(raw) if raw else {}
+            lines=errors.decode('utf-8',errors='replace').splitlines()
+            signals=[line[:500] for line in lines if re.search(r'Error|error|Warning|warning|undefined symbol|cannot open',line)][:3]
+            return {'host_index':node,'exit_code':code,'stderr_bytes':len(errors),'stderr_signals':signals,**report}
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            reports=list(pool.map(inspect,enumerate(clients)))
+        (root/'nodes.json').write_text(json.dumps(reports))
+        print(json.dumps({'nodes':reports}),flush=True)
+        assert all(row['exit_code']==0 for row in reports)
         return 0
     finally:
         for client in connected.values():client.close()
