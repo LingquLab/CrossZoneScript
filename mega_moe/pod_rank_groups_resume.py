@@ -61,9 +61,9 @@ def main():
     original_root = bench.ROOT
     original_cases = bench.CASES
     common_matrix = bench.MATRIX[:bench.MATRIX.index("--bs")]
-    resume_root = original_root / "resume-3"
+    resume_root = original_root / "resume-4"
     state = Path("runs/pod-hidden5120-rank-groups-single-12/2/execution/execution.json")
-    prior_retry = Path("runs/pod-hidden5120-rank-groups-single-resume/1/execution/execution.json")
+    prior_retry = Path("runs/pod-hidden5120-rank-groups-single-resume/2/execution/execution.json")
     previous = Path.cwd().parent / "9892bfb4-9139-485f-b1c8-82657febd9e8"
     sys.path.insert(0, str(previous / "urma-bench/ssh-deps"))
     connected = {}
@@ -91,30 +91,34 @@ def main():
                 bench.emit({"stage": "original_failure", "failed_stage": failure["stage"],
                             "error_type": failure["error_type"]})
             nodes = node_summaries(original_root, original_cases)
-            assert all(summaries for _, summaries in nodes)
+            assert all(set(summaries) == set(original_cases) for _, summaries in nodes)
+            passed_at_all_nodes = {
+                index for index, name in enumerate(original_cases, 1)
+                if all(summaries[name]["passed"] for _, summaries in nodes)
+            }
             connected[0] = connect(0)
             original_rows = bench.collect(connected[0], nodes, recover=True)
-        prior_root = original_root / "resume-2"
-        prior_summary = prior_root / "summary.json"
-        prior_partial = prior_root / "partial.json"
+            assert {row[0] for row in original_rows} == passed_at_all_nodes, "原通过用例结果未完整读回"
         results = {row[0]: row for row in original_rows}
         assert len(results) == len(original_rows)
-        if prior_summary.is_file():
-            result = read_json(prior_summary)
-            assert result["revision"] == bench.REVISION and result["passed"] == len(result["cases"])
-            results.update((row[0], row) for row in result["cases"])
-        elif prior_partial.is_file():
-            results.update((row[0], row) for row in read_json(prior_partial))
+        for prior_root in (original_root / "resume-2", original_root / "resume-3"):
+            prior_summary = prior_root / "summary.json"
+            prior_partial = prior_root / "partial.json"
+            if prior_summary.is_file():
+                result = read_json(prior_summary)
+                assert result["revision"] == bench.REVISION and result["passed"] == len(result["cases"])
+                results.update((row[0], row) for row in result["cases"])
+            elif prior_partial.is_file():
+                results.update((row[0], row) for row in read_json(prior_partial))
         assert all(1 <= index <= len(original_cases) for index in results)
         missing = [index for index in range(1, len(original_cases) + 1) if index not in results]
+        assert set(missing).issubset(options["retry_cases"]), "补跑范围包含未经确认的用例"
         resume_root.mkdir(exist_ok=False)
         bench.emit({"stage": "original_complete", "passed": sorted(results), "retry": missing})
         if missing:
             digest = sha256((original_root / "sgl-runtime.tar.gz").read_bytes()).hexdigest()
             assert digest == report["builds"][0]["archive_sha256"]
             stage = "connect"
-            if 0 in connected:
-                connected.pop(0).close()
             clients = connect_hosts(connected)
             bootstrap = credentials()[0][0]
             with ThreadPoolExecutor(max_workers=8) as pool:
@@ -125,14 +129,15 @@ def main():
                     bench.ROOT = resume_root / f"case-{index}"
                     bench.ROOT.mkdir()
                     bench.CASES = [name]
-                    bench.PORT = 48900 + 4 * (index - 1)
+                    bench.PORT = 49000 + 4 * (index - 1)
                     bench.RUN_TIMEOUT = bench.CASE_TIMEOUT + 35
                     bench.MATRIX = [*common_matrix, "--bs", bs[2:], "--directions", direction,
                                     "--builders", "single", "--packs", "1", "--rank-sync", sync]
-                    remote_results = f"resume-3-case-{index}"
+                    remote_results = f"resume-4-case-{index}"
                     stage = "wait_for_cards"
                     check_idle(clients, wait_seconds=120)
                     stage = "benchmark"
+                    bench.emit({"stage": stage, "index": index})
                     launch = partial(bench.run_node, bootstrap=bootstrap, results_dir=remote_results)
                     nodes = list(pool.map(lambda pair: launch(*pair), enumerate(clients)))
                     stage = "collect"

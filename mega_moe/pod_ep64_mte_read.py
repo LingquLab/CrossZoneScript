@@ -47,6 +47,8 @@ def upload_plans(client, root, names):
 def connect_hosts(connected):
     failed = {}
     for index in range(8):
+        if index in connected:
+            continue
         if index:
             time.sleep(1)
         try:

@@ -113,20 +113,22 @@ def collect(client, nodes, results_dir="results", recover=False):
             if passed != 8:
                 emit({"index": index, "case": name, "passed_nodes": passed})
                 continue
-            path = per_case / f"{name}.json"
+            path = per_case / (f"{index:02}.json" if "-rank-sync-" in name else f"{name}.json")
             try:
-                if not recover or not path.is_file():
-                    sftp.get(f"{REMOTE}/{results_dir}/{name}/result.json", str(path))
-                result = read_json(path)
+                with sftp.open(f"{REMOTE}/{results_dir}/{name}/result.json", "rb") as stream:
+                    result = json.load(stream)
                 assert result["world"] == 64 and result["samples"] == 25
                 ledger = result["rank_ledger"]
                 assert len(ledger) == 64
                 stats = result["bandwidth_gb_s_per_rank"]
                 case = result["case"]
                 if case.get("rank_sync") in ("global", "card"):
-                    verified.append(grouped_result(index, name, result))
+                    row = grouped_result(index, name, result)
+                    path.write_text(json.dumps(result), encoding="utf-8")
+                    verified.append(row)
                     continue
                 assert "-rank-sync-" not in name
+                path.write_text(json.dumps(result), encoding="utf-8")
             except (OSError, ValueError, KeyError, AssertionError, TypeError) as error:
                 if not recover:
                     raise
