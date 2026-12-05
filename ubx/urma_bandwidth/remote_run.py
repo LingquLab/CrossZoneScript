@@ -12,7 +12,7 @@ import subprocess
 import sys
 import time
 
-ROOT=Path('/root/ubx-urma-bandwidth-554a61b9e420')
+ROOT=Path('/root/ubx-urma-bandwidth-397a33d9c9fe')
 DEPS=Path('/root/ubx-replicate4-rdma-two-groups-bs32-bc995a1-ab-188-79')
 
 
@@ -127,7 +127,7 @@ def main():
     assert summary['passed'] and summary['clock_aligned'] and summary['round_end_barrier']
     trace=out/'case/first-hop.last.trace.json'
     assert trace.is_file()
-    summary.update(revision='554a61b9e420c87bf5096f185998eb1670b98cb0',cleanup=cleanup,cleanup_after_calibration=cleanup_after,trace=str(trace),trace_sha256=hashlib.sha256(trace.read_bytes()).hexdigest())
+    summary.update(revision='397a33d9c9febb875ccd9aa53b86aed6c6c56618',cleanup=cleanup,cleanup_after_calibration=cleanup_after,trace=str(trace),trace_sha256=hashlib.sha256(trace.read_bytes()).hexdigest())
     (out/'receipt.json').write_text(json.dumps(summary))
     print(json.dumps(summary))
 

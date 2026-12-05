@@ -16,7 +16,7 @@ def main():
     assert mode in ('within_4p','same_zone_across_4p') and attempt>0
     win=Path(os.environ.get('WINDIR','C:/Windows'))/'System32/OpenSSH/ssh.exe'
     ssh=str(win) if win.is_file() else shutil.which('ssh')
-    root='/root/ubx-urma-bandwidth-554a61b9e420'
+    root='/root/ubx-urma-bandwidth-397a33d9c9fe'
     deps='/root/ubx-replicate4-rdma-two-groups-bs32-bc995a1-ab-188-79'
     script=Path(__file__).with_name('remote_run.py').read_bytes().replace(b'\r\n',b'\n')
     command=('source /usr/local/Ascend/cann-9.2.T101/set_env.sh >/dev/null && '

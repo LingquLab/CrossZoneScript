@@ -14,11 +14,16 @@ for dep in spdlog picojson; do
     tar -xzf "$root/archives/$dep.tar.gz" -C "$root/urma-source/3rdparty/$dep"
 done
 source /usr/local/Ascend/cann-9.2.T101/set_env.sh
-phase=urma-reuse
-previous=/root/ubx-urma-bandwidth-4b12982867ce
-test "$(cat "$previous/build-status.txt")" = "complete 0"
-test -s "$previous/urma-install/include/tilexr/comm/udma/device/api.h"
-ln -s "$previous/urma-install" "$root/urma-install"
+phase=urma-route-patch
+patch --batch --forward -d "$root/urma-source" -p1 < "$root/source/dispatch/dispatch-release/tests/hardware/urma-local-switched.patch"
+phase=urma-configure
+cmake -S "$root/urma-source" -B "$root/urma-build" -DCMAKE_BUILD_TYPE=Release \
+    -DCMAKE_INSTALL_PREFIX="$root/urma-install" -DBUILD_TESTING=OFF \
+    -DTILEXR_BUILD_UNITEST=OFF -DTILEXR_BUILD_EP=OFF -DTILEXR_BUILD_TESTS=OFF
+phase=urma-build
+cmake --build "$root/urma-build" -j8
+phase=urma-install
+cmake --install "$root/urma-build"
 phase=benchmark-configure
 deps=/root/ubx-replicate4-rdma-two-groups-bs32-bc995a1-ab-188-79
 cmake -S "$root/source/dispatch/dispatch-release" -B "$root/dispatch-build" \

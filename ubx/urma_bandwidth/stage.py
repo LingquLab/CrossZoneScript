@@ -9,7 +9,7 @@ import subprocess
 import tarfile
 import tempfile
 
-REVISION = '554a61b9e420c87bf5096f185998eb1670b98cb0'
+REVISION = '397a33d9c9febb875ccd9aa53b86aed6c6c56618'
 URMA = '637d55d2186abbfd1b74edcc604b715dcec20df2'
 ROOT = '/root/ubx-urma-bandwidth-' + REVISION[:12]
 HOST = 'root@90.90.93.188'
@@ -59,6 +59,6 @@ def main():
         remote('mkdir -p '+ROOT)
         call([scp,*OPTIONS,str(bundle),HOST+':'+ROOT+'/bundle.tar'],240)
         remote('bash -s -- '+ROOT+' '+digest,1000,Path(__file__).with_name('build.sh').read_bytes().replace(b'\r\n',b'\n'))
-    print(json.dumps(dict(built=True,revision=REVISION,urma_revision=URMA,root=ROOT)))
+    print(json.dumps(dict(built=True,revision=REVISION,urma_revision=URMA,runtime_patch="urma-local-switched.patch",root=ROOT)))
 
 if __name__=='__main__': main()
