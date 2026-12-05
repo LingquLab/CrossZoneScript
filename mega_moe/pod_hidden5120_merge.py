@@ -102,7 +102,7 @@ def run_node(node, client, bootstrap, results_dir="results"):
     return out.channel.recv_exit_status(), summaries
 
 
-def collect(client, nodes, results_dir="results"):
+def collect(client, nodes, results_dir="results", recover=False):
     verified = []
     per_case = ROOT / "results"
     per_case.mkdir(exist_ok=True)
@@ -114,24 +114,23 @@ def collect(client, nodes, results_dir="results"):
                 emit({"index": index, "case": name, "passed_nodes": passed})
                 continue
             path = per_case / f"{name}.json"
-            sftp.get(f"{REMOTE}/{results_dir}/{name}/result.json", str(path))
-            result = read_json(path)
-            assert result["world"] == 64 and result["samples"] == 25
-            ledger = result["rank_ledger"]
-            assert len(ledger) == 64
-            stats = result["bandwidth_gb_s_per_rank"]
-            case = result["case"]
-            if case.get("rank_sync") in ("global", "card"):
-                assert result["alignment"] == "sleep_at_same_stream" and case["pack"] == 1
-                phases = result["phases"]
-                assert [phase["name"] for phase in phases] == ["intra_group", "inter_group"]
-                assert phases[1]["payload_bytes"]["fullmesh"] == 0
-                assert sum(phase["payload_bytes"]["total"] for phase in phases) == result["payload_bytes"]["total"]
-                phase_means = [round(phase["bandwidth_gb_s_per_rank"]["total"]["mean"], 6) for phase in phases
-                               if "bandwidth_gb_s_per_rank" in phase]
-                assert len(phase_means) == (2 if case["rank_sync"] == "global" else 0)
-                verified.append([index, round(stats["total"]["mean"], 6),
-                                 result["payload_bytes"]["total"], *phase_means])
+            try:
+                if not recover or not path.is_file():
+                    sftp.get(f"{REMOTE}/{results_dir}/{name}/result.json", str(path))
+                result = read_json(path)
+                assert result["world"] == 64 and result["samples"] == 25
+                ledger = result["rank_ledger"]
+                assert len(ledger) == 64
+                stats = result["bandwidth_gb_s_per_rank"]
+                case = result["case"]
+                if case.get("rank_sync") in ("global", "card"):
+                    verified.append(grouped_result(index, name, result))
+                    continue
+                assert "-rank-sync-" not in name
+            except (OSError, ValueError, KeyError, AssertionError, TypeError) as error:
+                if not recover:
+                    raise
+                emit({"index": index, "stage": "recover_result", "error_type": type(error).__name__})
                 continue
             row = {
                 "index": index, **result["case"], "alignment": result["alignment"],
@@ -145,6 +144,26 @@ def collect(client, nodes, results_dir="results"):
             verified.append(row)
             emit({"case": row})
     return verified
+
+
+def grouped_result(index, name, result):
+    case = result["case"]
+    sync = case["rank_sync"]
+    assert name == (f"clos_fullmesh-bs{case['bs']}-{case['direction']}-single-k1-db16-"
+                    f"qp16_8-expert_peer-direct-sq0-rank-sync-{sync}")
+    assert result["alignment"] == "sleep_at_same_stream"
+    assert (case["scenario"], case["builder"], case["pack"], case["batch"], case["six"], case["two"],
+            case["scope"], case["layout"]) == ("clos_fullmesh", "single", 1, 16, 16, 8, "expert_peer", "direct")
+    phases = result["phases"]
+    assert [phase["name"] for phase in phases] == ["intra_group", "inter_group"]
+    assert phases[1]["payload_bytes"]["fullmesh"] == 0
+    payload = result["payload_bytes"]["total"]
+    assert sum(phase["payload_bytes"]["total"] for phase in phases) == payload
+    phase_means = [round(phase["bandwidth_gb_s_per_rank"]["total"]["mean"], 6) for phase in phases
+                   if "bandwidth_gb_s_per_rank" in phase]
+    assert len(phase_means) == (2 if sync == "global" else 0)
+    mean = result["bandwidth_gb_s_per_rank"]["total"]["mean"]
+    return [index, round(mean, 6), payload, *phase_means]
 
 
 def main():

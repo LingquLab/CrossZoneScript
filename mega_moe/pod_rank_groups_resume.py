@@ -11,7 +11,7 @@ import sys
 import time
 
 import pod_hidden5120_merge as bench
-from pod_common import credentials
+from pod_common import connect, credentials
 from pod_ep64_mte_read import connect_hosts, read_json
 from pod_ep64_read import check_idle
 
@@ -33,6 +33,24 @@ def await_original(receipt):
     raise TimeoutError("等待原矩阵退出超时")
 
 
+def node_summaries(root, cases):
+    nodes = []
+    for node in range(8):
+        summaries = {}
+        path = root / f"node{node}-stdout.jsonl"
+        if path.is_file():
+            for line in path.read_text(encoding="utf-8").splitlines():
+                try:
+                    row = json.loads(line)
+                except ValueError:
+                    continue
+                if (isinstance(row, dict) and row.get("node") == node and row.get("name") in cases
+                        and isinstance(row.get("passed"), bool)):
+                    summaries[row["name"]] = row
+        nodes.append((None, summaries))
+    return nodes
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--args-file", required=True, type=Path)
@@ -43,23 +61,50 @@ def main():
     original_root = bench.ROOT
     original_cases = bench.CASES
     common_matrix = bench.MATRIX[:bench.MATRIX.index("--bs")]
-    resume_root = original_root / "resume-2"
+    resume_root = original_root / "resume-3"
     state = Path("runs/pod-hidden5120-rank-groups-single-12/2/execution/execution.json")
+    prior_retry = Path("runs/pod-hidden5120-rank-groups-single-resume/1/execution/execution.json")
     previous = Path.cwd().parent / "9892bfb4-9139-485f-b1c8-82657febd9e8"
     sys.path.insert(0, str(previous / "urma-bench/ssh-deps"))
     connected = {}
     stage = "wait_for_original"
     try:
         await_original(state)
-        original = read_json(original_root / "summary.json")
+        await_original(prior_retry)
         plan = read_json(original_root / "launch.json")
         report = read_json(original_root / "host0-build.stdout.json")
         assert plan == {"revision": bench.REVISION, "cases": original_cases}
-        assert original["summary"]["expected"] == len(original_cases)
-        assert original["summary"]["revision"] == report["revision"] == bench.REVISION
-        assert report["status"] == "PASS"
-        results = {row[0]: row for row in original["cases"]}
-        assert len(results) == original["summary"]["passed"] == len(original["cases"])
+        assert report["status"] == "PASS" and report["revision"] == bench.REVISION
+        stage = "read_original"
+        original_summary = original_root / "summary.json"
+        if original_summary.is_file():
+            original = read_json(original_summary)
+            assert original["summary"]["expected"] == len(original_cases)
+            assert original["summary"]["revision"] == bench.REVISION
+            original_rows = original["cases"]
+            assert original["summary"]["passed"] == len(original_rows)
+        else:
+            stage = "recover_original"
+            failure_path = original_root / "failure.json"
+            if failure_path.is_file():
+                failure = read_json(failure_path)
+                bench.emit({"stage": "original_failure", "failed_stage": failure["stage"],
+                            "error_type": failure["error_type"]})
+            nodes = node_summaries(original_root, original_cases)
+            assert all(summaries for _, summaries in nodes)
+            connected[0] = connect(0)
+            original_rows = bench.collect(connected[0], nodes, recover=True)
+        prior_root = original_root / "resume-2"
+        prior_summary = prior_root / "summary.json"
+        prior_partial = prior_root / "partial.json"
+        results = {row[0]: row for row in original_rows}
+        assert len(results) == len(original_rows)
+        if prior_summary.is_file():
+            result = read_json(prior_summary)
+            assert result["revision"] == bench.REVISION and result["passed"] == len(result["cases"])
+            results.update((row[0], row) for row in result["cases"])
+        elif prior_partial.is_file():
+            results.update((row[0], row) for row in read_json(prior_partial))
         assert all(1 <= index <= len(original_cases) for index in results)
         missing = [index for index in range(1, len(original_cases) + 1) if index not in results]
         resume_root.mkdir(exist_ok=False)
@@ -68,6 +113,8 @@ def main():
             digest = sha256((original_root / "sgl-runtime.tar.gz").read_bytes()).hexdigest()
             assert digest == report["builds"][0]["archive_sha256"]
             stage = "connect"
+            if 0 in connected:
+                connected.pop(0).close()
             clients = connect_hosts(connected)
             bootstrap = credentials()[0][0]
             with ThreadPoolExecutor(max_workers=8) as pool:
@@ -78,18 +125,18 @@ def main():
                     bench.ROOT = resume_root / f"case-{index}"
                     bench.ROOT.mkdir()
                     bench.CASES = [name]
-                    bench.PORT = 48800 + 4 * (index - 1)
+                    bench.PORT = 48900 + 4 * (index - 1)
                     bench.RUN_TIMEOUT = bench.CASE_TIMEOUT + 35
                     bench.MATRIX = [*common_matrix, "--bs", bs[2:], "--directions", direction,
                                     "--builders", "single", "--packs", "1", "--rank-sync", sync]
-                    remote_results = f"resume-2-case-{index}"
+                    remote_results = f"resume-3-case-{index}"
                     stage = "wait_for_cards"
                     check_idle(clients, wait_seconds=120)
                     stage = "benchmark"
                     launch = partial(bench.run_node, bootstrap=bootstrap, results_dir=remote_results)
                     nodes = list(pool.map(lambda pair: launch(*pair), enumerate(clients)))
                     stage = "collect"
-                    rows = bench.collect(clients[0], nodes, results_dir=remote_results)
+                    rows = bench.collect(clients[0], nodes, results_dir=remote_results, recover=True)
                     if len(rows) == 1:
                         results[index] = [index, *rows[0][1:]]
                     (resume_root / "partial.json").write_text(
