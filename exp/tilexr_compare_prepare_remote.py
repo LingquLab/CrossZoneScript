@@ -21,7 +21,7 @@ SUBMODULES = ('third-party/deep-jit', 'third-party/magic_enum')
 
 def validate_options(options):
     assert isinstance(options, dict) and set(options) == {'action', 'commit'}, 'invalid_prepare_fields'
-    assert options['action'] == 'prepare', 'invalid_prepare_action'
+    assert options['action'] in ('prepare', 'repair-prepare-clone'), 'invalid_prepare_action'
     assert isinstance(options['commit'], str) and re.fullmatch(r'[0-9a-f]{40}', options['commit']), 'invalid_commit'
     return options['commit']
 
@@ -34,11 +34,34 @@ def prepare(options):
     commit = validate_options(options)
     base = ROOT / '.exp-validation' / ('tilexr-' + commit[:12])
     receipt = base / 'prepare-result.json'
+    recovered_from = None
+    if options['action'] == 'repair-prepare-clone' and receipt.is_file():
+        prior = json.loads(receipt.read_text(encoding='utf-8'))
+        assert prior.get('commit') == commit, 'recovery_commit_mismatch'
+        if prior.get('status') != 'passed':
+            assert prior.get('status') == 'failed' and prior.get('stage') == 'clone_candidate', 'unexpected_recovery_stage'
+            assert not (base / 'clock').exists(), 'build_effects_require_separate_inspection'
+            assert not base.is_symlink() and base.resolve().parent == (ROOT / '.exp-validation').resolve()
+            for directory in Path('/proc').iterdir():
+                if not directory.name.isdecimal():
+                    continue
+                try:
+                    command = (directory / 'cmdline').read_bytes().replace(b'\0', b' ').decode(errors='replace')
+                except FileNotFoundError:
+                    continue
+                assert str(base) not in command, 'candidate_process_still_present_no_recovery'
+            archived = base.with_name(base.name + '-failed-clone-' + datetime.datetime.now().strftime('%Y%m%d_%H%M%S_%f'))
+            assert not archived.exists() and archived.parent.resolve() == base.parent.resolve()
+            base.rename(archived)
+            recovered_from = str(archived)
     report = dict(status='failed', phase='tilexr_compare_prepare', commit=commit,
                   source_origin=ORIGIN, source_branch=BRANCH, candidate_root=str(base),
                   cann_root=str(CANN), npu_tests_run=False, device_jit_validated=False,
                   full_package_built=False, backend_rebuilt=False, blue_hosts_used=False,
                   scope='isolated_source_and_host_extension_only')
+    if recovered_from:
+        report['preserved_failed_candidate'] = recovered_from
+        report['recovery_change'] = 'fetch_fixed_candidate_from_public_remote_instead_of_local_clone'
     if base.exists():
         if base.is_symlink() or not receipt.is_file():
             report['reason'] = 'prior_prepare_effects_unconfirmed_no_replay'
@@ -128,10 +151,13 @@ def prepare(options):
             report.update(status='running', stage='clone_candidate')
             checkpoint()
             source = base / 'source'
-            run(git + ['clone', '--shared', '--no-checkout', ROOT, source])
+            source.mkdir()
+            run(git + ['init', source])
+            run(git + ['remote', 'add', 'origin', ORIGIN], cwd=source)
             report['stage'] = 'fetch_fixed_candidate'
             checkpoint()
-            run(network_git + ['fetch', '--no-tags', ORIGIN, 'refs/heads/' + BRANCH], cwd=source, timeout=180)
+            run(network_git + ['fetch', '--depth=1', '--no-tags', 'origin', commit], cwd=source, timeout=180)
+            assert run(git + ['rev-parse', 'FETCH_HEAD'], cwd=source) == commit, 'fetched_commit_mismatch'
             assert run(git + ['cat-file', '-t', commit], cwd=source) == 'commit'
             run(git + ['merge-base', '--is-ancestor', commit, 'FETCH_HEAD'], cwd=source)
             run(git + ['checkout', '--detach', commit], cwd=source)
@@ -142,10 +168,13 @@ def prepare(options):
                 row = run(git + ['ls-tree', commit, '--', relative], cwd=source).split()
                 assert len(row) == 4 and row[:2] == ['160000', 'commit'], 'invalid_submodule_gitlink'
                 revision = row[2]
-                original_submodule = ROOT / relative
-                assert not run(git + ['status', '--porcelain'], cwd=original_submodule), 'original_submodule_dirty'
-                assert run(git + ['cat-file', '-t', revision], cwd=original_submodule) == 'commit'
-                run(git + ['clone', '--shared', '--no-checkout', original_submodule, source / relative])
+                dependency = source / relative
+                dependency.mkdir(exist_ok=True)
+                run(git + ['init', dependency])
+                url = run(git + ['config', '-f', '.gitmodules', '--get', 'submodule.' + relative + '.url'], cwd=source)
+                assert url in ('https://github.com/deepseek-ai/DeepJIT.git', 'https://github.com/Neargye/magic_enum.git')
+                run(git + ['remote', 'add', 'origin', url], cwd=dependency)
+                run(network_git + ['fetch', '--depth=1', '--no-tags', 'origin', revision], cwd=dependency, timeout=180)
                 run(git + ['checkout', '--detach', revision], cwd=source / relative)
                 assert run(git + ['rev-parse', 'HEAD'], cwd=source / relative) == revision
                 report['submodules'][relative] = revision

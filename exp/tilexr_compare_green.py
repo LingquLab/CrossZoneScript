@@ -17,9 +17,9 @@ def main():
     args = parser.parse_args()
     options = json.loads(args.args_file.read_text(encoding='utf-8'))
     assert isinstance(options, dict) and {'action', 'commit'} <= set(options), 'missing_action_or_commit'
-    assert options['action'] in ('prepare', 'inspect-prepare', 'single-host', 'two-host', 'eight-host',
+    assert options['action'] in ('prepare', 'repair-prepare-clone', 'inspect-prepare', 'single-host', 'two-host', 'eight-host',
                                  'status-single-host', 'status-two-host', 'status-eight-host'), 'invalid_stage_action'
-    allowed = {'action', 'commit'} if options['action'] in ('prepare', 'inspect-prepare') else {'action', 'commit', 'reuse'}
+    allowed = {'action', 'commit'} if options['action'] in ('prepare', 'repair-prepare-clone', 'inspect-prepare') else {'action', 'commit', 'reuse'}
     assert set(options) <= allowed, 'invalid_stage_fields'
     assert isinstance(options.get('reuse', False), bool), 'reuse_must_be_boolean'
     assert isinstance(options['commit'], str) and re.fullmatch(r'[0-9a-f]{40}', options['commit']), 'invalid_commit'
@@ -53,7 +53,7 @@ def main():
             env['PATH'] = str(Path(ssh).parent) + os.pathsep + env.get('PATH', '')
             scripts = Path(__file__).resolve().parent
             prefix_source = 'OPTIONS=' + repr(options) + '\n'
-            if options['action'] == 'prepare':
+            if options['action'] in ('prepare', 'repair-prepare-clone'):
                 filename, timeout = 'tilexr_compare_prepare_remote.py', 2100
             elif options['action'] == 'inspect-prepare':
                 filename, timeout = 'tilexr_compare_inspect_remote.py', 120
