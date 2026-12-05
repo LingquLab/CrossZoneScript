@@ -46,7 +46,17 @@ def main():
             elif 'connect_failures' in record:
                 report['connect_failures'] = record['connect_failures']
     report['connection_records'] = connection_records[-24:]
-    report['build'] = read(root.with_name('pod-paced-build') / 'host0-build.stdout.json')
+    build_root = root.with_name('pod-paced-build')
+    report['build_delivery_failure'] = read(build_root / 'delivery-failure.json')
+    report['source_prepared'] = (build_root / 'source-manifest.json').exists()
+    git_log = build_root / 'delivery-git.log'
+    if git_log.is_file():
+        text = git_log.read_text(encoding='utf-8', errors='replace').lower()
+        report['git_failure_signals'] = [key for key in (
+            'could not resolve host', 'unable to access', 'connection was reset', 'failed to connect',
+            'connection timed out', 'ssl certificate problem', 'not a git repository', 'could not read username',
+            'authentication failed', 'requested url returned error', 'remote branch', 'repository not found') if key in text]
+    report['build'] = read(build_root / 'host0-build.stdout.json')
     if label != 'pod-paced-build':
         report['summary'] = read(root / 'verified-summary.json')
         failures = []
