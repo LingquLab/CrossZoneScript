@@ -14,7 +14,7 @@ def main():
     revision, attempt, cases = args['revision'], args['attempt'], args['cases']
     for bs, percent, profile_mode in cases:
         assert type(bs) is int and bs in (32, 64, 128, 256)
-        assert type(percent) is int and 0 <= percent <= 50
+        assert type(percent) in (int, float) and 0 <= percent <= 50 and (2 * float(percent)).is_integer()
         assert profile_mode in ('full', 'core-total')
     assert cases and len({tuple(case) for case in cases}) == len(cases)
     runner = Path(__file__).with_name('run_and_save.py').resolve()

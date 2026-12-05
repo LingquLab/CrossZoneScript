@@ -37,7 +37,7 @@ def edit(name, changes):
     path.write_text(source)
 
 edit('dispatch_hardware_ep16.cpp', [
-    ('!hybrid || (full && rdmaPercent', '!hybrid || (rdmaPercent'),
+    ('!hybrid || (full && ', '!hybrid || ('),
     ('sharedEvents=hybrid?', 'sharedEvents=hybrid && full?'),
 ])
 edit('run_dispatch_ep16.py', [

@@ -19,7 +19,7 @@ def save_trace(row, destination, log):
     profile_mode = row.get('profile_mode', 'full')
     suffix = '-core-total' if profile_mode == 'core-total' else ''
     expected = (rf'/root/ubx-ep16-hybrid-[a-f0-9]{{12}}{suffix}/'
-                rf'bs{row["bs"]}-{profile_mode}-rdma{selection}-\d+/dispatch\.last\.trace\.json')
+                rf'bs{row["bs"]}-{profile_mode}-rdma{re.escape(str(selection))}-\d+/dispatch\.last\.trace\.json')
     assert re.fullmatch(expected, row['trace'])
     target = destination / f"bs{row['bs']}-rdma{selection}.last.trace.json"
     partial = target.with_suffix('.part')
@@ -47,7 +47,7 @@ def main():
         traffic = {'mode': mode}
     else:
         percent = args.get('percent', 25)
-        assert type(percent) is int and 0 <= percent <= 50
+        assert type(percent) in (int, float) and 0 <= percent <= 50 and (2 * float(percent)).is_integer()
         traffic = {'percent': percent}
     selection = next(iter(traffic.values()))
     assert sizes and len(sizes) == len(set(sizes)) and set(sizes) <= {32, 64, 128, 256}

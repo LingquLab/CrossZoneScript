@@ -63,6 +63,7 @@ root = Path(sys.argv[1])
 revision, batch, attempt = sys.argv[2:5]
 selection = sys.argv[5] if len(sys.argv) > 5 else '50'
 bound_peer = selection == 'bound-peer'
+percent = None if bound_peer else (float(selection) if '.' in selection else int(selection))
 settle_seconds = int(sys.argv[6]) if len(sys.argv) > 6 else 0
 wait_idle_seconds = int(sys.argv[7]) if len(sys.argv) > 7 else 0
 profile_mode = sys.argv[8] if len(sys.argv) > 8 else 'full'
@@ -172,7 +173,7 @@ assert (summary['passed'] and summary['clock_aligned'] and summary['round_end_ba
 if bound_peer:
     assert summary['rdma_mode'] == 'bound-peer'
 else:
-    assert summary['rdma_two_hop_percent'] == int(selection)
+    assert summary['rdma_two_hop_percent'] == percent
 trace = case / 'dispatch.last.trace.json'
 encoded = trace.read_bytes()
 events = json.loads(encoded)['traceEvents']
@@ -185,7 +186,7 @@ result = dict(
     skew_us=round(summary['max_rank_start_skew_us'], 3),
     route_sha256=summary['route_sha256'], trace=str(trace),
     trace_sha=hashlib.sha256(encoded).hexdigest(),
-    **({'mode': selection} if bound_peer else {'percent': int(selection)}),
+    **({'mode': selection} if bound_peer else {'percent': percent}),
 )
 assert result['route_sha256']
 if profile_mode == 'core-total':
@@ -222,7 +223,7 @@ for event in events:
 assert set(mem_sends) == senders
 assert set(doorbells) == set(polls)
 assert len(doorbells) == len(spans['Doorbell to tail CQE'])
-if bound_peer or int(selection):
+if bound_peer or percent:
     assert all(spans.values())
 else:
     assert not any(spans.values()) and not doorbells
