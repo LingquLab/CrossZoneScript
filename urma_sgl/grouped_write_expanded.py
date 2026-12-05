@@ -1,7 +1,6 @@
-"""扩充 WRITE 测试的 hidden 范围，复用已经构建的 SDK 和设备 kernel。"""
+"""使用扩展 Host 程序执行完整 WRITE 测试矩阵。"""
 
 from pathlib import Path
-import json
 import grouped_write_sweep as sweep
 from deploy import remote_run
 
@@ -12,7 +11,7 @@ BASE_STAGE = sweep.SOURCE_STAGE
 PIN = "11d914b73751c9594ad25b105b8fdc0a75320211"
 JOB = BASE_JOB + "-expanded"
 STAGE = Path.cwd() / "urma-64clos-write-expanded"
-HIDDEN_SIZES = (2560, 3584, 7168, 8192, 10240)
+HIDDEN_SIZES = (5120, 2560, 2048, 3584, 4096, 7168, 8192, 10240)
 
 BUILD = r'''
 set -eo pipefail
@@ -79,16 +78,7 @@ def prepare_node(client, index, archive, digest, base_digest):
     return {"exit": rc, "stage": stage[-1] if stage else "build"}
 
 
-def prepare(hosts, secret):
-    assert (BASE_STAGE / "source/.git/tilexr-pinned").read_text().strip() == BASE_PIN
-    base_digest = sweep.runner.checksum(BASE_STAGE / "source.tar.gz")
-    archive, digest = sweep.runner.bundle(hosts[0], lambda source, bootstrap: None)
-    rows = [sweep.runner.execute(host, secret, prepare_node, index, archive, digest, base_digest)
-            for index, host in enumerate(hosts)]
-    print(json.dumps({"host_build": rows}, separators=(",", ":")), flush=True)
-    return rows
-
-
 if __name__ == "__main__":
     sweep.PIN, sweep.JOB, sweep.STAGE, sweep.HIDDEN_SIZES = PIN, JOB, STAGE, HIDDEN_SIZES
-    raise SystemExit(sweep.main(prepare=prepare))
+    sweep.SOURCE_STAGE = STAGE
+    raise SystemExit(sweep.main())
