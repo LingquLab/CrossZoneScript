@@ -9,7 +9,7 @@ import subprocess
 import tarfile
 import tempfile
 
-REVISION = '4b12982867ce37135ac5aee6ea3a609faa3533f7'
+REVISION = '554a61b9e420c87bf5096f185998eb1670b98cb0'
 URMA = '637d55d2186abbfd1b74edcc604b715dcec20df2'
 ROOT = '/root/ubx-urma-bandwidth-' + REVISION[:12]
 HOST = 'root@90.90.93.188'
