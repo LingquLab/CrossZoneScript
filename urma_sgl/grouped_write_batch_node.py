@@ -14,7 +14,6 @@ BS_VALUES = (64, 128, 256, 512)
 PACKS = (1, 2, 3, 4)
 MODES = ("group32p", "flat64p")
 WORLD = 64
-SIX_PORT_QPS = 48
 
 
 def split_case_logs(rank0_log):
@@ -41,6 +40,7 @@ def main():
     parser.add_argument("--hiddens", required=True, help="逗号分隔的 hidden 列表，如 10240,2048")
     parser.add_argument("--timeout", type=int, default=600)
     parser.add_argument("--clock-lead-ms", type=int, default=30)
+    parser.add_argument("--six-port-qps", type=int, choices=(16, 48), default=48)
     parser.add_argument("--two-port-qps", type=int, choices=(0, 16), default=16)
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args()
@@ -57,7 +57,7 @@ def main():
 
     commands = [
         [str(binary), str(rank), str(WORLD), str(device), str(max(BS_VALUES)), str(PACKS[0]), "16",
-         "write", "single", "clos_fullmesh", "expert_peer", "direct", str(SIX_PORT_QPS),
+         "write", "single", "clos_fullmesh", "expert_peer", "direct", str(args.six_port_qps),
          str(args.two_port_qps), "0", str(elf),
          "--batch-matrix", hiddens_csv, packs_csv, bs_csv, modes_csv]
         for device, rank in enumerate(ranks)
@@ -72,8 +72,8 @@ def main():
         "TILEXR_COMM_ID": f"{args.comm_ip}:{args.port}",
         "TILEXR_ENABLE_UDMA": "1",
         "TILEXR_UDMA_USE_PEER_MEM": "0",
-        "TILEXR_UDMA_SHARED_QP_COUNT": str(SIX_PORT_QPS + args.two_port_qps),
-        "TILEXR_UDMA_SHARED_QP_SIX_PORT_COUNT": str(SIX_PORT_QPS),
+        "TILEXR_UDMA_SHARED_QP_COUNT": str(args.six_port_qps + args.two_port_qps),
+        "TILEXR_UDMA_SHARED_QP_SIX_PORT_COUNT": str(args.six_port_qps),
         "TILEXR_CLOCK_LEAD_MS": str(args.clock_lead_ms),
     }
     batch_dir = args.output / "batch-logs"
@@ -90,7 +90,7 @@ def main():
     rows = {str(h): {} for h in hiddens}
     for hidden, pack, bs, mode in product(hiddens, PACKS, BS_VALUES, MODES):
         grouped = mode == "group32p"
-        case = Case("clos_fullmesh", bs, "write", "single", pack, 16, SIX_PORT_QPS, args.two_port_qps,
+        case = Case("clos_fullmesh", bs, "write", "single", pack, 16, args.six_port_qps, args.two_port_qps,
                     "expert_peer", "direct", 0)
         fields = {**asdict(case), "routing": "uniform", "rank_group_size": 32 if grouped else 64,
                   "hidden": hidden, "aiv_cores": 16, "doorbell_unit": "token",

@@ -43,7 +43,7 @@ export PYTHONPATH="$job/source/tools/urma_coalesce_bench"
 cd "$out"
 python3 -c "$driver" --build "$job/build/urma_sgl" --output "$out" --node-index "$index" \
     --comm-ip "$bootstrap" --port "$port" --hiddens "$hiddens" --timeout "$batch_timeout" \
-    --clock-lead-ms "$lead_ms" --two-port-qps "${10}"
+    --clock-lead-ms "$lead_ms" --two-port-qps "${10}" --six-port-qps "${11}"
 '''
 
 
@@ -53,14 +53,15 @@ def check_build(client, digest):
     return {"exit": rc}
 
 
-def run_node(client, index, hiddens_csv, bootstrap, port, batch_timeout, lead_ms, write_fp8_scale, two_port_qps=16):
+def run_node(client, index, hiddens_csv, bootstrap, port, batch_timeout, lead_ms, write_fp8_scale,
+             two_port_qps=16, six_port_qps=48):
     try:
         rc, out, err = remote_run(
             client,
             ["timeout", "--kill-after=10", str(batch_timeout + 30), "flock", "-n",
              JOB + "/matrix.lock", "bash", "-c", REMOTE, "write-batch", JOB,
              hiddens_csv, str(index), bootstrap, str(port), str(batch_timeout), str(lead_ms), DRIVER,
-             "1" if write_fp8_scale else "0", str(two_port_qps)],
+             "1" if write_fp8_scale else "0", str(two_port_qps), str(six_port_qps)],
             batch_timeout + 50, output_limit=RESULT_LIMIT + 1,
         )
     except SSH_ERRORS as error:
@@ -122,9 +123,10 @@ def run_batch(args):
     write_fp8_scale = args.get("write_fp8_scale", False)
     if not isinstance(write_fp8_scale, bool):
         raise ValueError("write_fp8_scale 必须为布尔值")
+    six_port_qps = int(args.get("six_port_qps", 48))
     two_port_qps = int(args.get("two_port_qps", 16))
-    if two_port_qps not in (0, 16):
-        raise ValueError("two_port_qps 必须为 0 或 16")
+    if (six_port_qps, two_port_qps) not in ((48, 16), (48, 0), (16, 0)):
+        raise ValueError("六端口与双端口 QP 数必须为 48:16、48:0 或 16:0")
     deadline = time.monotonic() + int(args.get("budget_seconds", 172800))
     assert len(hosts) == len(set(hosts)) == 8
     logging.getLogger("paramiko").disabled = True
@@ -162,7 +164,7 @@ def run_batch(args):
         hiddens_csv = ",".join(str(h) for h in hiddens)
         t0 = time.monotonic()
         jobs = [pool.submit(run_node, client, index, hiddens_csv,
-                            hosts[0], port, batch_timeout, lead_ms, write_fp8_scale, two_port_qps)
+                            hosts[0], port, batch_timeout, lead_ms, write_fp8_scale, two_port_qps, six_port_qps)
                 for index, client in enumerate(clients)]
         nodes = [job.result() for job in jobs]
     elapsed = round(time.monotonic() - t0, 2)
@@ -184,6 +186,7 @@ def run_batch(args):
                "elapsed_s": elapsed, "hiddens": hiddens, "passed": passed, "failed": failed,
                "planned": len(hiddens) * len(sweep.CASES), "batch_ok": all_batch_ok,
                "write_dtype": "fp8_scale" if write_fp8_scale else "bf16",
+               "six_port_qps": six_port_qps,
                "two_port_qps": two_port_qps,
                "node_errors": {i: node["error"] for i, node in enumerate(nodes) if "error" in node}}
     (STAGE / "results.json").write_text(json.dumps({"summary": summary, "results": merged}, indent=2), encoding="utf-8")
