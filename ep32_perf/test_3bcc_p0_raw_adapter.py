@@ -42,3 +42,8 @@ with tempfile.TemporaryDirectory() as d:
  else:raise AssertionError('failure must stop')
  assert traces[0].rawpath.exists() and 'report' not in events and 'check' not in events
 print('3 CPU checks PASS: actual ST argv; actual adapted diagnostic_calls raw->parse->check->report x3; parse failure retains raw and stops')
+
+remote=Path('ep32_perf/ep16_79_3bcc_p0_capture_remote.py').read_text()
+assert "REV='1038dbb4fdd16412d4bfa51ea93fa0e81d55ed21'" in remote
+assert '--clock-align' not in remote and "assert MODE=='counts'" in remote
+print('Capture immutable revision/no-clock/counts-only identity PASS')

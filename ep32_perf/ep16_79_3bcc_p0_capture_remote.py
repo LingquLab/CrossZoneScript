@@ -1,5 +1,5 @@
 import pathlib,json,subprocess,os,shlex,time,socket,hashlib,re,statistics,csv,datetime
-R=pathlib.Path('/root/deepep-build-validation/ep16-2x8p-1038dbb4fdd1-host79-v1');REV='1038dbb4fdd137229de8c35ca25adbba0853167b';b=json.loads((R/'build-result.json').read_text());assert b['revision']==REV and b['status']=='WHEEL_BUILT_INSTALLED_CPU_VERIFIED' and b['reference_profile'] is True
+R=pathlib.Path('/root/deepep-build-validation/ep16-2x8p-1038dbb4fdd1-host79-v1');REV='1038dbb4fdd16412d4bfa51ea93fa0e81d55ed21';b=json.loads((R/'build-result.json').read_text());assert b['revision']==REV and b['status']=='WHEEL_BUILT_INSTALLED_CPU_VERIFIED' and b['reference_profile'] is True
 assert MODE=='counts','v4 rejects timed'
 assert b['original_A_sdk_verified'] and b['installed_runtime_matches_A'] and b['jit_sdk_headers_match_A']
 assert b['sdk_manifest_sha256']=='5cd9d5fd6b8345d4464a2590c3ea829840d7f7ec28b633a52365d12978d5bcfb'
