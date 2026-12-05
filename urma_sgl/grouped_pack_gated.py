@@ -16,7 +16,7 @@ import selected_matrix as runner
 from deploy import password, remote_run
 
 
-PIN = "b1d4b73766e56b993946a39626feac1112cb816a"
+PIN = "41def665f05456909aaac59c76202e3f3e26e144"
 HIDDEN_SIZES = (5120, 4096, 3072, 2048, 1024, 512)
 PACKS = (1, 2, 3, 4)
 GROUPS = list(product(HIDDEN_SIZES, PACKS))
@@ -26,8 +26,8 @@ CASE_TIMEOUT = 180
 MATRIX_TIMEOUT = len(CASES) * CASE_TIMEOUT + 120
 PACK_PAUSE = 10
 HIDDEN_PAUSE = 30
-STAGE = Path.cwd() / "urma-64clos-pack-gated"
-JOB = "/var/tmp/tilexr-urma-64clos-pack-gated-68f83e1f"
+STAGE = Path.cwd() / "urma-64clos-pack-gated-41def66"
+JOB = "/var/tmp/tilexr-urma-64clos-pack-gated-68f83e1f-41def66"
 REMOTE = Path(__file__).with_suffix(".sh").read_text(encoding="utf-8")
 ENTRY = "tools/urma_coalesce_bench/run_grouped_32p.py"
 
