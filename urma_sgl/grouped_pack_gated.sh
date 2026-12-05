@@ -49,7 +49,7 @@ for bs, direction, mode in product((32, 64, 128, 256, 512), ("read", "write"), (
     assert (case["six"], case["two"], case["aiv_cores"], case["doorbell_unit"], case["batch"]) == (48, 16, 16, "token", 16)
     assert (case["bs"], case["direction"], case["pack"]) == (bs, direction, pack)
     assert result["world"] == result["bandwidth_divisor"] == 64
-    assert result["samples"] == 25 and result["alignment"] == "sleep_at_same_stream"
+    assert result["warmup"] == result["samples"] == 10 and result["alignment"] == "sleep_at_same_stream"
     clos = result["bandwidth_gb_s_per_rank"]["clos"]["mean"]
     assert math.isfinite(clos) and clos > 0
     rows[key] = clos

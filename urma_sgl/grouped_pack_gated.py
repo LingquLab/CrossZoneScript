@@ -16,7 +16,7 @@ import selected_matrix as runner
 from deploy import password, remote_run
 
 
-PIN = "14ca83e02a86809d83601ba1d191468b260bc0ce"
+PIN = "b1d4b73766e56b993946a39626feac1112cb816a"
 HIDDEN_SIZES = (5120, 4096, 3072, 2048, 1024, 512)
 PACKS = (1, 2, 3, 4)
 GROUPS = list(product(HIDDEN_SIZES, PACKS))
