@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
-"""运行 TileXR README 中的前 48 个 EP64 Token 合包用例。"""
-from collections import Counter
+"""固定运行 EP64、16 AIV、48:16 CLOS QP 的 160 个 hidden 对照用例。"""
 from concurrent.futures import ThreadPoolExecutor
 from hashlib import sha256
 from itertools import product
@@ -18,80 +17,39 @@ from pod_ep64_mte_read import connect_hosts, read_json
 from pod_ep64_read import check_idle
 from pod_hccl_qualify import ENV
 
-REVISION = "6e11dd554e18b42da60a7a94c57da415d38a03e1"
-TREE = "881bdf1093f8c9ca2971e468278bbf7275bc0d23"
-BRANCH = "codex/urma-hidden5120-scale160"
-ROOT = Path.cwd() / "urma-bench" / REVISION / "pod-hidden5120-merge"
-BASELINE_SOURCE = ROOT / "source-git"
-REMOTE = "/tmp/mega-moe-ceab9981-sgl-" + REVISION[:8]
-MATRIX = ["--scenarios", "clos_fullmesh", "--qps", "16:8", "--batches", "16",
-          "--bs", "256", "512", "1024", "--directions", "read", "write",
-          "--builders", "simt", "single", "--packs", "1", "2", "3", "4"]
+REVISION = "237742891671867a948c6652963b14052f8454c7"
+TREE = "ddc637c6bafa40d69f1e0c56d5c05cfe03e4b034"
+BRANCH = "codex/urma-hidden5120-scale160-followup"
+BASELINE_SOURCE = (Path.cwd() / "urma-bench" / "6e11dd554e18b42da60a7a94c57da415d38a03e1"
+                   / "pod-hidden5120-merge" / "source-git")
+HOST_INDICES = tuple(range(8))
+QP_SPLIT = (48, 16)
+BATCH_SIZES = (64, 128, 32, 256, 512)
+HIDDEN_SIZES = (2048, 2560, 3584, 4096, 5120, 7168, 8192, 10240)
+MATRIX = ["--scenarios", "clos_fullmesh", "--qps", "48:16", "--batches", "16",
+          "--bs", *(str(bs) for bs in BATCH_SIZES), "--directions", "read", "write",
+          "--builders", "single", "--packs", "1",
+          "--hidden", *(str(hidden) for hidden in HIDDEN_SIZES), "--rank-sync", "none", "drain"]
 CASES = [
-    f"clos_fullmesh-bs{bs}-{direction}-{builder}-k{pack}-db16-qp16_8-expert_peer-direct-sq0"
-    for bs, direction, builder, pack in product((256, 512, 1024), ("read", "write"), ("simt", "single"), range(1, 5))
+    f"clos_fullmesh-bs{bs}-{direction}-single-k1-db16-qp48_16-expert_peer-direct-sq0"
+    + ("-rank-sync-drain" if sync == "drain" else "")
+    + (f"-h{hidden}" if hidden != 5120 else "")
+    for bs, direction, hidden, sync in product(BATCH_SIZES, ("read", "write"), HIDDEN_SIZES, ("none", "drain"))
 ]
 CASE_TIMEOUT = 300
 RUN_TIMEOUT = len(CASES) * (CASE_TIMEOUT + 5) + 30
-PORT = 48500
-DEVICE_BARRIER_MATRIX = False
-HIDDEN_SWEEP = False
-HOST_INDICES = tuple(range(8))
-QP_SPLIT = (16, 8)
+PORT = 49300
 
 
-def configure_rank_groups(revision, tree, device_barrier=False, large_batch=False, hidden_sweep=False,
-                          host_indices=tuple(range(8)), qp_split=(16, 8)):
-    global REVISION, TREE, BRANCH, ROOT, REMOTE, MATRIX, CASES, RUN_TIMEOUT, PORT
-    global DEVICE_BARRIER_MATRIX, HIDDEN_SWEEP, HOST_INDICES, QP_SPLIT
-    HIDDEN_SWEEP = hidden_sweep
-    HOST_INDICES = tuple(host_indices)
-    QP_SPLIT = tuple(qp_split)
-    assert len(HOST_INDICES) in (6, 8) and len(set(HOST_INDICES)) == len(HOST_INDICES)
-    assert all(0 <= host < 8 for host in HOST_INDICES)
-    assert QP_SPLIT in ((16, 8), (48, 16))
-    assert hidden_sweep or (len(HOST_INDICES) == 8 and QP_SPLIT == (16, 8))
+def configure_rank_groups(revision, tree):
+    global REVISION, TREE, ROOT, REMOTE
     assert re.fullmatch(r"[0-9a-f]{40}", revision) and re.fullmatch(r"[0-9a-f]{40}", tree)
-    assert not large_batch or device_barrier
     REVISION, TREE = revision, tree
-    BRANCH = "codex/urma-hidden5120-scale160-followup"
-    ROOT = Path.cwd() / "urma-bench" / REVISION / "pod-hidden5120-rank-groups-single"
-    REMOTE = "/tmp/mega-moe-ceab9981-rank-groups-single-" + REVISION[:8]
-    batch_sizes = (64, 128, 32, 256) if device_barrier else (256, 512, 1024)
-    if large_batch:
-        batch_sizes = (512, 1024)
-        ROOT = ROOT.with_name("pod-hidden5120-rank-groups-large")
-        REMOTE = "/tmp/mega-moe-ceab9981-rank-groups-large-" + REVISION[:8]
-    DEVICE_BARRIER_MATRIX = device_barrier
-    modes = ("none", "global") if device_barrier else ("global", "card")
-    MATRIX = [*MATRIX[:MATRIX.index("--bs")], "--bs", *(str(bs) for bs in batch_sizes),
-              "--directions", "read", "write", "--builders", "single", "--packs", "1",
-              "--rank-sync", *modes]
-    CASES = [
-        f"clos_fullmesh-bs{bs}-{direction}-single-k1-db16-qp16_8-expert_peer-direct-sq0"
-        + (f"-rank-sync-{sync}" if sync != "none" else "")
-        for bs, direction, sync in product(batch_sizes, ("read", "write"), modes)
-    ]
-    if hidden_sweep:
-        hidden_sizes = (2048, 2560, 3584, 4096, 5120, 7168, 8192, 10240)
-        ROOT = ROOT.with_name("pod-hidden-size-sweep")
-        REMOTE = "/tmp/mega-moe-ceab9981-hidden-sweep-" + REVISION[:8]
-        MATRIX = [*MATRIX[:MATRIX.index("--bs")], "--bs", "64", "128",
-                  "--directions", "read", "write", "--builders", "single", "--packs", "1",
-                  "--hidden", *(str(h) for h in hidden_sizes), "--rank-sync", "none", "drain"]
-        MATRIX[MATRIX.index("--qps") + 1] = f"{QP_SPLIT[0]}:{QP_SPLIT[1]}"
-        CASES = [
-            f"clos_fullmesh-bs{bs}-{direction}-single-k1-db16-qp{QP_SPLIT[0]}_{QP_SPLIT[1]}-expert_peer-direct-sq0"
-            + ("-rank-sync-drain" if sync == "drain" else "")
-            + (f"-h{hidden}" if hidden != 5120 else "")
-            for bs, direction, hidden, sync in product((64, 128), ("read", "write"), hidden_sizes, ("none", "drain"))
-        ]
-    RUN_TIMEOUT = len(CASES) * (CASE_TIMEOUT + 5) + 30
-    PORT = 49100 if device_barrier else 48650
-    if large_batch:
-        PORT = 49200
-    if hidden_sweep:
-        PORT = 49300
+    ROOT = Path.cwd() / "urma-bench" / REVISION / "pod-ep64-hidden-jetty64"
+    REMOTE = "/tmp/mega-moe-ceab9981-hidden-jetty64-" + REVISION[:8]
+
+
+configure_rank_groups(REVISION, TREE)
 
 
 def emit(data):
@@ -157,38 +115,21 @@ def collect(client, nodes, results_dir="results", recover=False):
             if passed != len(HOST_INDICES):
                 emit({"index": index, "case": name, "passed_nodes": passed})
                 continue
-            path = per_case / (f"{index:02}.json" if "--rank-sync" in MATRIX else f"{name}.json")
+            path = per_case / f"{index:03}.json"
             try:
                 with sftp.open(f"{REMOTE}/{results_dir}/{name}/result.json", "rb") as stream:
                     result = json.load(stream)
                 assert result["world"] == len(HOST_INDICES) * 8 and result["samples"] == 25
                 ledger = result["rank_ledger"]
                 assert len(ledger) == len(HOST_INDICES) * 8
-                if QP_SPLIT == (48, 16):
-                    assert all(rank["active_qps"] == 71 for rank in ledger)
-                stats = result["bandwidth_gb_s_per_rank"]
-                case = result["case"]
-                if HIDDEN_SWEEP or DEVICE_BARRIER_MATRIX or case.get("rank_sync") in ("global", "card", "drain"):
-                    row = grouped_result(index, name, result)
-                    path.write_text(json.dumps(result), encoding="utf-8")
-                    verified.append(row)
-                    continue
-                assert "-rank-sync-" not in name
+                assert all(rank["active_qps"] == 71 for rank in ledger)
+                row = grouped_result(index, name, result)
                 path.write_text(json.dumps(result), encoding="utf-8")
             except (OSError, ValueError, KeyError, AssertionError, TypeError) as error:
                 if not recover:
                     raise
                 emit({"index": index, "stage": "recover_result", "error_type": type(error).__name__})
                 continue
-            row = {
-                "index": index, **result["case"], "alignment": result["alignment"],
-                "samples": result["samples"], "payload_bytes": result["payload_bytes"],
-                "p50_GBps_per_rank": {plane: values["p50"] for plane, values in stats.items()},
-                "slowest_rank_us_p50": result["slowest_rank_us"]["p50"],
-                "pack_histogram": result["pack_histogram"], "doorbells": result["doorbells"],
-                "clos_qp_group_bytes": result["clos_qp_group_bytes"],
-                "active_qps_rank_counts": dict(Counter(rank["active_qps"] for rank in ledger)),
-            }
             verified.append(row)
             emit({"case": row})
     return verified
@@ -209,37 +150,36 @@ def grouped_result(index, name, result):
     payload = result["payload_bytes"]["total"]
     assert payload == (len(HOST_INDICES) * 8 - 1) * 6 * case["bs"] * (hidden + hidden // 32 if case["direction"] == "read" else 2 * hidden)
     phases = result.get("phases", [])
+    assert sync in ("none", "drain")
     if sync == "none":
-        assert (DEVICE_BARRIER_MATRIX or HIDDEN_SWEEP) and not phases
+        assert not phases
     else:
         assert [phase["name"] for phase in phases] == ["intra_group", "inter_group"]
         assert phases[1]["payload_bytes"]["fullmesh"] == 0
         assert sum(phase["payload_bytes"]["total"] for phase in phases) == payload
-    phase_means = [round(phase["bandwidth_gb_s_per_rank"]["total"]["mean"], 6) for phase in phases
-                   if "bandwidth_gb_s_per_rank" in phase]
-    barrier = result.get("phase_barrier")
-    assert barrier is None or (sync == "global" and barrier == "device_all_to_all")
-    if DEVICE_BARRIER_MATRIX:
-        assert (barrier == "device_all_to_all") == (sync == "global")
-    assert len(phase_means) == (2 if sync == "global" and barrier is None else 0)
+    assert result.get("phase_barrier") is None
     mean = result["bandwidth_gb_s_per_rank"]["total"]["mean"]
-    return [index, round(mean, 6), payload, *phase_means]
+    return [index, round(mean, 6), payload]
 
 
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--args-file", type=Path)
+    parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args()
-    large_batch = False
-    hidden_sweep = False
     if args.args_file:
         options = read_json(args.args_file)
         if options:
-            large_batch = options.get("large_batch", False)
-            hidden_sweep = options.get("hidden_sweep", False)
-            configure_rank_groups(options["revision"], options["tree"], options.get("device_barrier", False),
-                                  large_batch, hidden_sweep, options.get("host_indices", list(range(8))),
-                                  options.get("qp_split", [16, 8]))
+            assert set(options) <= {"revision", "tree"}, "测试矩阵已固定，只接受 revision/tree"
+            configure_rank_groups(options["revision"], options["tree"])
+    if args.dry_run:
+        emit({"revision": REVISION, "tree": TREE, "ranks": 64, "group_ranks": 32,
+              "aiv": 16, "clos_qps": {"six": 48, "two": 16}, "fullmesh_jetty": 7,
+              "bs": BATCH_SIZES, "hidden": HIDDEN_SIZES, "directions": ["read", "write"],
+              "rank_sync": ["none", "drain"], "pack": 1, "sge": 1, "m_block": 256, "topk": 6,
+              "doorbell_wqes": 16, "warmup": 10, "samples": 25, "clock_transport": "mte",
+              "matrix_args": MATRIX, "case_count": len(CASES), "cases": CASES})
+        return 0
     logging.disable(logging.CRITICAL)
     ROOT.mkdir(parents=True, exist_ok=True)
     previous = Path.cwd().parent / "9892bfb4-9139-485f-b1c8-82657febd9e8"
@@ -249,35 +189,24 @@ def main():
     try:
         clients = connect_hosts(connected, HOST_INDICES)
         bootstrap = credentials()[HOST_INDICES[0]][0]
-        prior = ROOT.with_name("pod-hidden5120-rank-groups-single")
-        if large_batch and (prior / "host0-build.stdout.json").is_file():
-            stage = "reuse_build"
-            report = read_json(prior / "host0-build.stdout.json")
-            assert report["revision"] == REVISION and report["tree"] == TREE and report["status"] == "PASS"
-            digest = report["builds"][0]["archive_sha256"]
-            archive = prior / "sgl-runtime.tar.gz"
-            (ROOT / "host0-build.stdout.json").write_text(json.dumps(report), encoding="utf-8")
-            targets = clients
-        else:
-            stage = "build"
-            dependency_source = BASELINE_SOURCE if "--rank-sync" in MATRIX else None
-            if build(clients[0], revision=REVISION, tree=TREE, branch=BRANCH, remote=REMOTE, root=ROOT,
-                     build_kind="sgl", dependency_source=dependency_source):
-                raise RuntimeError("SGL_BUILD_FAILED")
-            stage = "deploy"
-            report = read_json(ROOT / "host0-build.stdout.json")
-            digest = report["builds"][0]["archive_sha256"]
-            archive = ROOT / "sgl-runtime.tar.gz"
-            with clients[0].open_sftp() as sftp:
-                sftp.get_channel().settimeout(45)
-                sftp.get(f"{REMOTE}/{archive.name}", str(archive))
-            targets = clients[1:]
+        stage = "build"
+        if build(clients[0], revision=REVISION, tree=TREE, branch=BRANCH, remote=REMOTE, root=ROOT,
+                 build_kind="sgl", dependency_source=BASELINE_SOURCE):
+            raise RuntimeError("SGL_BUILD_FAILED")
+        stage = "deploy"
+        report = read_json(ROOT / "host0-build.stdout.json")
+        digest = report["builds"][0]["archive_sha256"]
+        archive = ROOT / "sgl-runtime.tar.gz"
+        with clients[0].open_sftp() as sftp:
+            sftp.get_channel().settimeout(45)
+            sftp.get(f"{REMOTE}/{archive.name}", str(archive))
+        targets = clients[1:]
         assert sha256(archive.read_bytes()).hexdigest() == digest
         stage = "deploy"
         with ThreadPoolExecutor(max_workers=8) as pool:
             list(pool.map(lambda client: deploy(client, archive, digest), targets))
             stage = "wait_for_cards"
-            check_idle(clients, wait_seconds=0 if hidden_sweep else 900)
+            check_idle(clients, wait_seconds=0)
             stage = "benchmark"
             with (ROOT / "launch.json").open("x", encoding="utf-8") as marker:
                 json.dump({"revision": REVISION, "cases": CASES}, marker)
@@ -288,23 +217,14 @@ def main():
         report = {"revision": REVISION, "expected": len(CASES), "passed": len(rows),
                   "ranks": len(HOST_INDICES) * 8, "host_indices": HOST_INDICES, "qp_split": QP_SPLIT,
                   "node_exit_codes": [code for code, _ in nodes]}
-        if large_batch or hidden_sweep:
-            report["elapsed_us"] = []
-            report["barrier_us"] = []
-            for index, *_ in rows:
-                result = read_json(ROOT / "results" / f"{index:02}.json")
-                assert result["timing"] == "same_stream_acl_events_max_rank"
-                elapsed = result["slowest_rank_us"]
-                report["elapsed_us"].append([index, round(elapsed["mean"], 6), round(elapsed["p50"], 6)])
-                if result["case"]["rank_sync"] == "global":
-                    assert result["barrier_timing"] == "block0_before_local_sync_to_global_release"
-                    barrier = result["barrier_max_rank_us"]
-                    mean_rank = result["barrier_mean_rank_us"]
-                    report["barrier_us"].append([index, round(barrier["mean"], 6),
-                                                 round(barrier["p50"], 6), round(mean_rank["mean"], 6)])
+        report["elapsed_us"] = []
+        for index, *_ in rows:
+            result = read_json(ROOT / "results" / f"{index:03}.json")
+            assert result["timing"] == "same_stream_acl_events_max_rank"
+            elapsed = result["slowest_rank_us"]
+            report["elapsed_us"].append([index, round(elapsed["mean"], 6), round(elapsed["p50"], 6)])
         (ROOT / "summary.json").write_text(json.dumps({"summary": report, "cases": rows}), encoding="utf-8")
-        if "--rank-sync" in MATRIX:
-            report["cases"] = rows
+        report["cases"] = rows
         emit(report)
         return 0 if len(rows) == len(CASES) and all(code == 0 for code, _ in nodes) else 2
     except Exception as error:
