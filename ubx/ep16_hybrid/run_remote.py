@@ -124,8 +124,8 @@ import run_dispatch_ep16
 calibrate_local = run_dispatch_ep16.calibrate_local
 
 
-def calibrate_then_check_devices(args, nics):
-    calibrate_local(args, nics)
+def calibrate_then_check_devices(args):
+    calibrate_local(args)
     if wait_idle_seconds:
         wait_for_idle_devices('post-calibration')
         return
@@ -148,8 +148,7 @@ run_dispatch_ep16.calibrate_local = calibrate_then_check_devices
 sys.argv = [str(driver),
            '--build', str(build), '--case-dir', str(root/'fixtures/ep16'), '--output', str(case),
            '--port', str(port), '--bs', batch, '--profile-mode', 'full', '--warmup', '10',
-           '--measured', '50', '--rdma-two-hop-percent', percent, '--clock-install', clock_install,
-           '--nics', *(f'hrn5_{device // 2}' for device in range(16))]
+           '--measured', '50', '--clock-install', clock_install]
 with (root / (case.name + '-controller.log')).open('w') as log, redirect_stdout(log), redirect_stderr(log):
     try:
         if wait_idle_seconds:
@@ -162,48 +161,27 @@ with (root / (case.name + '-controller.log')).open('w') as log, redirect_stdout(
         raise SystemExit(1)
 summary = json.loads((case/'summary.json').read_text())
 assert (summary['passed'] and summary['clock_aligned'] and summary['round_end_barrier']
-        and summary['stage_details_enabled'] and summary['rdma_two_hop_percent']==int(percent)
+        and summary['stage_details_enabled'] and summary['profile_mode']=='full'
         and summary['bs']==int(batch) and summary['warmup']==10 and summary['measured']==50)
 trace = case / 'dispatch.last.trace.json'
 encoded = trace.read_bytes()
 events = json.loads(encoded)['traceEvents']
 assert {event['pid'] for event in events if event['name']=='Round barrier'} == set(range(16))
-spans = {name: [event['dur'] for event in events if event['name']==name] for name in
-         ('WQE write to doorbell', 'Doorbell to tail CQE')}
+assert int(percent) == 0
 senders = {(rank, core) for rank in range(16) for core in range(24)}
-doorbells = {}
 mem_sends = defaultdict(dict)
-polls = {}
 for event in events:
     key = event['pid'], event['tid']
     if event['ph'] != 'i' or key not in senders:
         continue
     marker = event['args']['event']
-    if marker == 109:
-        doorbells[key] = event['ts']
-    if marker == 110:
-        polls[key] = event['ts']
     if marker == 64:
         mem_sends[key].setdefault(marker, event['ts'])
     if marker == 1547:
         mem_sends[key][marker] = event['ts']
 assert set(mem_sends) == senders
-assert set(doorbells) == set(polls)
-assert len(doorbells) == len(spans['Doorbell to tail CQE'])
-if int(percent):
-    assert all(spans.values())
-else:
-    assert not any(spans.values()) and not doorbells
-for key, doorbell in doorbells.items():
-    assert doorbell <= mem_sends[key][64] <= mem_sends[key][1547] <= polls[key]
 durations = [track[1547]-track[64] for track in mem_sends.values()]
 assert min(durations) >= 0
-mem_send_mean = round(sum(durations)/len(durations), 3)
-mem_send_max = round(max(durations), 3)
-doorbells = list(doorbells.values())
-poll_us = [event['dur'] for event in events if event['name'] == 'cq_poll'
-           and (event['pid'], event['tid']) in senders]
-assert len(poll_us) == len(doorbells)
 intervals = defaultdict(list)
 sender_events = defaultdict(dict)
 for event in events:
@@ -212,13 +190,12 @@ for event in events:
         continue
     if event['ph'] == 'i':
         marker = event['args']['event']
-        if marker in (60, 61, 12, 13, 1542, 1543, 1548, 1549, 1550, 1551):
+        if marker in (60, 61, 12, 13, 1542, 1543):
             sender_events[key].setdefault(marker, event['ts'])
-    elif event['ph'] == 'X' and event['name'] in ('wqe_encode', 'submit_window', 'doorbell',
-            'source_plan_compute', 'relay_plan_compute', 'relay_route_wait', 'send_address_table_wait'):
+    elif event['ph'] == 'X' and event['name'] in ('source_plan_compute', 'relay_plan_compute', 'relay_route_wait'):
         intervals[event['name']].append(event['dur'])
 for name, first, last in (('source_plan', 60, 61), ('relay_plan', 12, 13),
-                          ('relay_route_read', 1542, 1543), ('candidate_prefix_sync', 1548, 1549), ('qp_task_collect', 1550, 1551)):
+                          ('relay_route_read', 1542, 1543)):
     values = [row[last]-row[first] for row in sender_events.values() if first in row and last in row]
     if values:
         intervals[name] = values
@@ -232,11 +209,7 @@ print(json.dumps(dict(revision=revision, bs=int(batch), percent=int(percent), cl
                       round_max_mean_us=round(summary['round_rank_max_mean_us'],3),
                       round_max_p95_us=round(summary['round_rank_max_p95_us'],3),
                       skew_us=round(summary['max_rank_start_skew_us'],3),
-                      mem_send_us=dict(mean=mem_send_mean,max=mem_send_max,aivs=len(mem_sends)),
-                      doorbell_us=dict(mean=round(sum(doorbells)/len(doorbells),3),
-                                       max=round(max(doorbells),3)) if doorbells else None,
-                      rdma_last={name: dict(count=len(values), mean_us=round(sum(values)/len(values),3),
-                                           max_us=round(max(values),3)) for name,values in spans.items() if values},
-                      rdma_aivs=len(doorbells), cq_poll_mean_us=round(sum(poll_us)/len(poll_us),3) if poll_us else None,
+                      mem_send_us=dict(mean=round(sum(durations)/len(durations),3),
+                                       max=round(max(durations),3),aivs=len(mem_sends)),
                       timing_mean_max_us=timings, route_sha256=summary['route_sha256'],
                       trace=str(trace), trace_sha=hashlib.sha256(encoded).hexdigest()), separators=(',',':')))

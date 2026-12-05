@@ -18,7 +18,7 @@ def save_trace(row, destination, log):
     percent = row['percent']
     expected = rf'/root/ubx-ep16-hybrid-[a-f0-9]{{12}}/bs{row["bs"]}-full-rdma{percent}-\d+/dispatch\.last\.trace\.json'
     assert re.fullmatch(expected, row['trace'])
-    target = destination / f"bs{row['bs']}-rdma{percent}.last.trace.json"
+    target = destination / f"bs{row['bs']}-mem.last.trace.json"
     partial = target.with_suffix('.part')
     with log.open('ab') as output:
         subprocess.run([SCP, *OPTIONS, f"{HOST}:{row['trace']}", str(partial)],
@@ -38,13 +38,12 @@ def main():
     assert re.fullmatch('[a-f0-9]{40}', revision)
     sizes = args['sizes']
     attempt = args['attempt']
-    percent = args.get('percent', 25)
-    assert type(percent) is int and 0 <= percent <= 50
+    percent = 0
     assert sizes and len(sizes) == len(set(sizes)) and set(sizes) <= {32, 64, 128, 256}
     assert isinstance(attempt, int) and 1 <= attempt <= 99
     destination = DEST / revision[:7]
     destination.mkdir(parents=True, exist_ok=True)
-    receipt = destination / f'rdma{percent}-attempt-{attempt}.json'
+    receipt = destination / f'mem-attempt-{attempt}.json'
     report = dict(revision=revision, percent=percent, trace_dir=str(destination), results=[])
     with tempfile.TemporaryDirectory(prefix='ep16-sizes-', dir=Path.cwd()) as temporary:
         request = Path(temporary) / 'case.json'
@@ -64,9 +63,8 @@ def main():
             else:
                 row = json.loads(proc.stdout)
                 assert row.pop('revision') == revision and row['percent'] == percent
-                if percent == 0:
-                    assert row['rdma_aivs'] == 0 and row['mem_send_us']['aivs'] == 384
-                    assert {'source_plan_compute','relay_plan_compute','relay_route_read'} <= row['timing_mean_max_us'].keys()
+                assert row['mem_send_us']['aivs'] == 384
+                assert {'source_plan_compute','relay_plan_compute','relay_route_read'} <= row['timing_mean_max_us'].keys()
                 save_trace(row, destination, log)
                 row['passed'] = True
             report['results'].append(row)
