@@ -12,20 +12,24 @@ import sys
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--args-file', type=Path, required=True, help='包含 action=prepare 和固定 commit 的 JSON，无默认值')
+    parser.add_argument('--args-file', type=Path, required=True, help='包含 action、固定 commit 及可选 reuse 的 JSON，无默认值')
     args = parser.parse_args()
     options = json.loads(args.args_file.read_text(encoding='utf-8'))
-    assert isinstance(options, dict) and set(options) == {'action', 'commit'}, 'invalid_prepare_fields'
-    assert options['action'] == 'prepare', 'invalid_prepare_action'
+    assert isinstance(options, dict) and {'action', 'commit'} <= set(options), 'missing_action_or_commit'
+    assert options['action'] in ('prepare', 'single-host', 'two-host', 'eight-host',
+                                 'status-single-host', 'status-two-host', 'status-eight-host'), 'invalid_stage_action'
+    allowed = {'action', 'commit'} if options['action'] == 'prepare' else {'action', 'commit', 'reuse'}
+    assert set(options) <= allowed, 'invalid_stage_fields'
+    assert isinstance(options.get('reuse', False), bool), 'reuse_must_be_boolean'
     assert isinstance(options['commit'], str) and re.fullmatch(r'[0-9a-f]{40}', options['commit']), 'invalid_commit'
     base = Path.cwd()
     stamp = datetime.datetime.now().strftime('%Y%m%d_%H%M%S_%f')
     folder = base / 'run/scripts'
     folder.mkdir(parents=True, exist_ok=True)
-    prefix = 'tilexr-prepare-' + options['commit'][:12]
+    prefix = 'tilexr-' + options['action'] + '-' + options['commit'][:12]
     dated = folder / (prefix + '_' + stamp + '.log')
     final = folder / (prefix + '_final.log')
-    report = dict(status='failed', phase='tilexr_compare_prepare', commit=options['commit'],
+    report = dict(status='failed', phase='tilexr_compare_' + options['action'], commit=options['commit'],
                   npu_tests_run=False, device_jit_validated=False, blue_hosts_used=False)
     process = None
 
@@ -42,13 +46,23 @@ def main():
             assert key is not None, 'missing_preexisting_ssh_key'
             env = dict(os.environ)
             env['PATH'] = str(Path(context['ssh']).parent) + os.pathsep + env.get('PATH', '')
-            source = ('OPTIONS=' + repr(options) + '\n').encode() + Path(__file__).with_name(
-                'tilexr_compare_prepare_remote.py').read_bytes()
+            scripts = Path(__file__).resolve().parent
+            prefix_source = 'OPTIONS=' + repr(options) + '\n'
+            if options['action'] == 'prepare':
+                filename, timeout = 'tilexr_compare_prepare_remote.py', 2100
+            else:
+                filename = 'tilexr_compare_stage_remote.py'
+                timeout = 240 if options['action'].startswith('status-') else 2400
+                for name, path in [('NODE_SOURCE', scripts / 'tilexr_compare_stage_node.py'),
+                    ('OCCUPANT_SOURCE', scripts / 'inspect_occupants_node.py'),
+                    ('STATUS_SOURCE', scripts.parent / 'arcvexa/diagnostics/check_npu_status.py')]:
+                    prefix_source += name + '=' + repr(path.read_text(encoding='utf-8')) + '\n'
+            source = prefix_source.encode() + (scripts / filename).read_bytes()
             process = subprocess.Popen([context['ssh'], '-i', str(key), '-o', 'IdentitiesOnly=yes',
                 '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=12', '-o', 'StrictHostKeyChecking=accept-new',
                 'root@141.61.54.180', 'python3 -B -'], stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE, stderr=log, env=env)
-            output, _ = process.communicate(input=source, timeout=2100)
+            output, _ = process.communicate(input=source, timeout=timeout)
             log.write(output)
             assert len(output) <= 32768, 'unexpected_remote_output_size'
             remote = json.loads(output)
