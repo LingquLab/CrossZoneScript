@@ -1,4 +1,4 @@
-"""Inspect torch_npu availability on host and inside containers."""
+"""Inspect CommAddr definition in CANN headers and device-0 EID entries in /etc/hccl_rootinfo.json."""
 
 from __future__ import annotations
 
@@ -15,25 +15,29 @@ from common import connect, password, remote_run, silence_paramiko
 INSPECT_SH = r'''
 set -e
 source "$(cat /var/tmp/exp-urma-bench-connect-eb3252e/cann-path.txt)" >/dev/null 2>&1
-echo "===SITE_PACKAGES==="
-ls -d /home/anaconda3/lib/python*/site-packages/torch_npu /home/anaconda3/envs/*/lib/python*/site-packages/torch_npu 2>/dev/null || true
-echo "===TRY_IMPORT==="
-for sp in /home/anaconda3/lib/python*/site-packages/torch_npu /home/anaconda3/envs/*/lib/python*/site-packages/torch_npu; do
-    if [ -d "$sp" ]; then
-        py="$(dirname "$(dirname "$(dirname "$sp")")")/bin/python3"
-        echo "--- $py ---"
-        timeout 15 "$py" -c "import torch, torch_npu; print('OK', torch.__version__, torch_npu.__version__)" 2>&1 || true
-        break
-    fi
-done
-echo "===CONTAINER_CHECK==="
-for c in m00663269_lueelu_megamoe d00997278-20261203-DeepEP-Ascend deepep_test; do
-    if docker ps --format '{{.Names}}' | grep -qx "$c"; then
-        echo "--- container $c ---"
-        timeout 15 docker exec "$c" bash -c 'which python3; python3 -c "import torch, torch_npu; print(\"OK\", torch.__version__, torch_npu.__version__)" 2>&1 | tail -n 3; ls -d /etc/hccl_rootinfo.json /var/tmp 2>&1' || true
-        break
-    fi
-done
+echo "===COMM_ADDR_STRUCT==="
+grep -rn -A 25 'struct CommAddr' "$ASCEND_HOME_PATH/aarch64-linux/include/" 2>/dev/null | head -n 60 || true
+echo "===ROOTINFO_DEV0==="
+python3 - <<'PY'
+import json
+d = json.loads(open("/etc/hccl_rootinfo.json").read())
+def find_devs(obj):
+    if isinstance(obj, dict):
+        if "eids" in obj and ("device_id" in obj or "local_id" in obj):
+            yield obj
+        for v in obj.values():
+            yield from find_devs(v)
+    elif isinstance(obj, list):
+        for v in obj:
+            yield from find_devs(v)
+devs = list(find_devs(d))
+print(f"num_devs={len(devs)}")
+if devs:
+    dev0 = devs[0]
+    print("dev0_keys=", list(dev0.keys()), "device_id=", dev0.get("device_id"), "local_id=", dev0.get("local_id"))
+    for i, e in enumerate(dev0.get("eids", [])):
+        print(f"  eid[{i}]: addr={e.get('addr')} nports={len(e.get('ports', []))} ports={e.get('ports', [])[:2]}")
+PY
 '''
 
 
@@ -46,7 +50,7 @@ def main() -> int:
     secret = password()
     with paramiko.SSHClient() as client:
         connect(client, host, secret)
-        rc, out, err = remote_run(client, ["bash", "-c", INSPECT_SH], 45, max_bytes=32768)
+        rc, out, err = remote_run(client, ["bash", "-c", INSPECT_SH], 30, max_bytes=32768)
     text = out.decode(errors="replace")
     if rc != 0:
         raise SystemExit(f"rc={rc} err={err.decode(errors='replace')[:1000]}")
