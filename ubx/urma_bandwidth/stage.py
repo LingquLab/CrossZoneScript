@@ -33,6 +33,12 @@ def main():
         return call([ssh,*OPTIONS,HOST,command],timeout,payload)
     # A build receipt distinguishes a previous completed upload/build from a fresh action.
     state=remote('test ! -f '+ROOT+'/build-status.txt || cat '+ROOT+'/build-status.txt').decode().strip()
+    if state == 'urma-route-patch 1':
+        digest = remote('sha256sum '+ROOT+'/bundle.tar').decode().split()[0]
+        assert len(digest) == 64 and all(c in '0123456789abcdef' for c in digest)
+        remote('bash -s -- '+ROOT+' '+digest,1000,Path(__file__).with_name('build.sh').read_bytes().replace(b'\r\n',b'\n'))
+        print(json.dumps(dict(built=True,revision=REVISION,root=ROOT,resumed=True)))
+        return
     if state:
         assert state=='complete 0', 'prior build requires evidence inspection'
         print(json.dumps(dict(built=True,revision=REVISION,root=ROOT,reused=True)))

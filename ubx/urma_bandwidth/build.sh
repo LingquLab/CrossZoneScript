@@ -15,6 +15,14 @@ for dep in spdlog picojson; do
 done
 source /usr/local/Ascend/cann-9.2.T101/set_env.sh
 phase=urma-route-patch
+python3 - "$root" <<'NORMALIZE'
+from pathlib import Path
+import sys
+root = Path(sys.argv[1])
+for path in (root/'urma-source/src/comm/udma/tilexr_udma_transport.cpp',
+             root/'source/dispatch/dispatch-release/tests/hardware/urma-local-switched.patch'):
+    path.write_bytes(path.read_bytes().replace(b'\r\n', b'\n'))
+NORMALIZE
 patch --batch --forward -d "$root/urma-source" -p1 < "$root/source/dispatch/dispatch-release/tests/hardware/urma-local-switched.patch"
 phase=urma-configure
 cmake -S "$root/urma-source" -B "$root/urma-build" -DCMAKE_BUILD_TYPE=Release \
