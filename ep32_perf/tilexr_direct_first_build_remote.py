@@ -1,5 +1,21 @@
+import pathlib,json,os,datetime
+FAILED=pathlib.Path('/root/tilexr-build-validation/ep16-direct-first-deepep-input-76f1b450b7c7-host79-v1')
+assert FAILED.is_dir(),'Failed root absent; inspect before proceeding'
+entries=sorted(x.name for x in FAILED.iterdir())
+assert entries==['operator-source','runtime-source'],'Prior effects are not empty; inspect instead of replay: '+str(entries)
+assert all(x.is_dir() and not any(x.iterdir()) for x in FAILED.iterdir()),'Previous extraction/build effects present; stop'
+owned=[]
+for proc in pathlib.Path('/proc').iterdir():
+ if not proc.name.isdigit() or int(proc.name)==os.getpid():continue
+ try:
+  cmd=(proc/'cmdline').read_bytes().replace(b'\0',b' ').decode(errors='replace')
+  if str(FAILED) in cmd:owned.append(int(proc.name))
+ except OSError:pass
+assert not owned,'Prior owned processes remain: '+str(owned)
+(FAILED/'driver-failure-recovery.json').write_text(json.dumps(dict(status='DRIVER_SERIALIZATION_FAILED_BEFORE_EXTRACT',observed_UTC=datetime.datetime.now(datetime.timezone.utc).isoformat(),failed_driver_commit='8cf9fd299baa34ecb757a1c8cad04c43af056fe8',only_empty_directories=entries,build_artifacts=0,owned_pids=owned,old_root_preserved=True),indent=2))
+
 import pathlib,json,subprocess,os,shlex,tarfile,io,hashlib,base64,traceback,shutil,runpy
-REV=RESOURCE_MANIFEST['operator_revision'];R=pathlib.Path('/root/tilexr-build-validation/ep16-direct-first-deepep-input-'+REV[:12]+'-host79-v1');assert not R.exists(),'Read saved build receipt before retry';R.mkdir(parents=True)
+REV=RESOURCE_MANIFEST['operator_revision'];R=pathlib.Path('/root/tilexr-build-validation/ep16-direct-first-deepep-input-'+REV[:12]+'-host79-v2');assert not R.exists(),'Read saved build receipt before retry';R.mkdir(parents=True)
 CANN=pathlib.Path('/home/c00950756/CANN-9.3.0-B070/cann-9.3.0');runtime=R/'runtime-source';operator=R/'operator-source';runtime.mkdir();operator.mkdir();install=R/'runtime-install';build=R/'operator-build';source=operator/'dispatch/dispatch-release'
 s={'status':'PREPARING','root':str(R),'revision':REV,'reference_revision':'42b69e3020c0c44031280b47a6faaf44417b6a3b','runtime_revision':RESOURCE_MANIFEST['runtime_revision'],'dependency_pins':{k:v for k,v in RESOURCE_MANIFEST.items() if k.endswith('_revision')},'cann_root':str(CANN),'native_revision':RESOURCE_MANIFEST['native_revision'],'adapt_revision':REV,'device_launch':False,'phase':'extract','operator_source':str(source),'runtime_install':str(install)}
 def save():(R/'build-result.json').write_text(json.dumps(s,indent=2))
@@ -11,7 +27,7 @@ def run(phase,argv,timeout=600):
  return (R/(phase+'.log')).read_text(errors='replace')
 clean={k:v for k,v in os.environ.items() if not k.startswith(('ASCEND_','HCCL_','GE_','TILEXR_')) and k not in ['LD_LIBRARY_PATH','LD_PRELOAD','PYTHONPATH','PYTHONHOME']}
 raw=subprocess.check_output(['bash','--noprofile','--norc','-c','source '+shlex.quote(str(CANN/'set_env.sh'))+' >/dev/null\nenv -0'],env=clean);env=dict(x.split('=',1) for x in raw.decode().split('\0') if '=' in x);env.update(OMP_NUM_THREADS='1',MKL_NUM_THREADS='1',ASCEND_PROF_SK_ON='0',ASCEND_LAUNCH_BLOCKING='0',debug_op_exec_trace='0')
-aff=sorted(os.sched_getaffinity(0));os.sched_setaffinity(0,aff[-4:]);os.nice(15);s['build_cpu_affinity','native_revision','adapt_revision']=aff[-4:];s['nice']=15;save()
+aff=sorted(os.sched_getaffinity(0));os.sched_setaffinity(0,aff[-4:]);os.nice(15);s['build_cpu_affinity']=aff[-4:];s['nice']=15;save()
 OLD=pathlib.Path('/root/tilexr-build-validation/ep16-deepep-input-b0406146962c-host79-v1')
 old=json.loads((OLD/'build-result.json').read_text())
 def idle(name):
