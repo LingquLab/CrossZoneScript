@@ -43,7 +43,7 @@ def collect(item):
  archive=destination/f'host{index}.tar.gz'
  q=subprocess.run(['scp','-o','BatchMode=yes','root@'+host+':'+entry['archive'],str(archive)],capture_output=True,timeout=150)
  assert q.returncode==0 and hashlib.sha256(archive.read_bytes()).hexdigest()==entry['sha256']
- target=destination/f'host{index}';target.mkdir(exist_ok=False)
+ target=destination/f'host{index}';target.mkdir(exist_ok=True)
  with tarfile.open(archive) as tar:
   for member in tar.getmembers():
    assert member.isfile() and not Path(member.name).is_absolute() and '..' not in Path(member.name).parts
@@ -73,7 +73,7 @@ for r in range(10,60):
  starts=[Decimal(row['start']) for row in rows];ends=[Decimal(row['end']) for row in rows]
  spans.append(float((max(ends)-min(starts))/1000));skews.append(float((max(starts)-min(starts))/1000))
  acl.extend(row['acl_us'] for row in rows)
-result={'revision':state['revision'],'bs':bs,'passed':True,'warmup':10,'measured':50,'ranks':32,'rank_rounds':1600,
+result={'test_harness_revision':state.get('test_harness_revision'),'revision':state['revision'],'bs':bs,'passed':True,'warmup':10,'measured':50,'ranks':32,'rank_rounds':1600,
         'clock_aligned':True,'profile_mode':'full','last_trace_round':59,'trace_count':32,'traces':traces,
         'slowest_rank':stats(slowest),'global_model_span':stats(spans),'rank_entry_skew':stats(skews),'acl':stats(acl),
         'rank_stats':sorted([r for s in summaries for r in s['ranks']],key=lambda r:r['rank']),

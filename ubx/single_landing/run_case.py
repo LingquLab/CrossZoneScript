@@ -14,7 +14,9 @@ bs=cfg['bs'];assert bs in (32,64,128,256)
 attempt=cfg.get('attempt',1)
 assert type(attempt) is int and attempt>=1
 recover=cfg.get('recover',False)
-suffix=f'-recover-attempt{attempt}' if recover else '' if attempt==1 else f'-attempt{attempt}'
+recovery_number=cfg.get('recovery_number',1)
+recovery_tag='recover' if recovery_number==1 else f'recover{recovery_number}'
+suffix=f'-{recovery_tag}-attempt{attempt}' if recover else '' if attempt==1 else f'-attempt{attempt}'
 receipt=Path(f'single-bs{bs}{suffix}-execution.json')
 assert not receipt.exists(),'Inspect existing receipt instead of replaying'
 script=Path(__file__).with_name('remote_case.py').read_text()
