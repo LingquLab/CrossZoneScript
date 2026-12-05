@@ -264,7 +264,7 @@ def main():
         with ThreadPoolExecutor(max_workers=8) as pool:
             list(pool.map(lambda client: deploy(client, archive, digest), targets))
             stage = "wait_for_cards"
-            check_idle(clients, wait_seconds=7200 if hidden_sweep else 900)
+            check_idle(clients, wait_seconds=0 if hidden_sweep else 900)
             stage = "benchmark"
             with (ROOT / "launch.json").open("x", encoding="utf-8") as marker:
                 json.dump({"revision": REVISION, "cases": CASES}, marker)
