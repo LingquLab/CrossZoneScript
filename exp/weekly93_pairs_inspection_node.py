@@ -1,8 +1,45 @@
 """只读核对本节点双机启动门禁失败、已登记进程和当前卡占用。"""
 import concurrent.futures
+import hashlib
 import json
 from pathlib import Path
 import re
+
+
+def channel_failure_details(ranks):
+    assert len(ranks) == 8 and all(r['stage'] == 'init_communication_groups' and not r['samples'] for r in ranks)
+    logs, errors = [], []
+    def clean(line):
+        return '[redacted]' if re.search(r'password|secret|Authorization|PRIVATE KEY', line, re.I) else line[:500]
+    for rank in sorted(ranks, key=lambda r:r['rank']):
+        for level in ('debug', 'run'):
+            roots = [('host', Path('/root/ascend/log') / level / 'plog'),
+                     ('device', Path('/root/ascend/log') / level / ('device-' + str(rank['local_rank'])))]
+            for kind, base in roots:
+                prefix = 'plog-' if kind == 'host' else 'device-'
+                for path in sorted(base.glob(prefix + str(rank['pid']) + '_*'))[-2:]:
+                    if not path.is_file():
+                        continue
+                    with path.open('rb') as stream:
+                        raw = stream.read(2097152)
+                        if path.stat().st_size > len(raw):
+                            stream.seek(max(len(raw), path.stat().st_size - 2097152))
+                            raw += b'\n' + stream.read(2097152)
+                    lines = raw.decode(errors='replace').splitlines()
+                    selected = [(i,line) for i,line in enumerate(lines) if '[ERROR]' in line]
+                    logs.append(dict(rank=rank['rank'], kind=kind, file=path.name, errors_found=len(selected),
+                                     read_truncated=path.stat().st_size > 4194304))
+                    for index, line in selected[:4]:
+                        errors.append(dict(rank=rank['rank'], kind=kind, file=path.name,
+                            message=clean(line), context=[clean(row) for row in lines[max(0,index-1):index+2]]))
+    errors.sort(key=lambda row:row['message'].split('2026-12-05-', 1)[-1])
+    libraries = [r.get('loaded_runtime_libraries', []) for r in ranks]
+    return dict(rank_results=[dict(rank=r['rank'], pid=r['pid'], status=r['status'],
+        error=clean(r.get('error','')), cleanup=r['cleanup'], cleanup_completed=r.get('cleanup_completed')) for r in ranks],
+        cleanup_completed=sum(r.get('cleanup_completed') is True for r in ranks), logs_scanned=len(logs),
+        first_hccl_errors=errors[:6], same_library_maps_all_ranks=bool(libraries[0]) and all(l == libraries[0] for l in libraries),
+        loaded_runtime_libraries=libraries[0],
+        library_fingerprint=hashlib.sha256(json.dumps(libraries[0], sort_keys=True).encode()).hexdigest())
 
 
 def main():
@@ -62,7 +99,10 @@ def main():
         report.update(torchrun_exit_code=done.get('torchrun_exit_code'), node_error_type=done.get('error_type'),
             launch_safe_to_use=done.get('launch_safe_to_use'), torchrun_log_found=path.is_file(),
             error_excerpt=errors, release_marker_found=(output / 'launch-release.json').is_file())
-    (output / 'pair-launch-inspection.json').write_text(json.dumps(report, indent=2))
+    if globals().get('CHANNEL_FAILURE', False):
+        report.update(channel_failure_details(ranks))
+    filename = 'pair-channel-failure-inspection.json' if globals().get('CHANNEL_FAILURE', False) else 'pair-launch-inspection.json'
+    (output / filename).write_text(json.dumps(report, indent=2))
     print(json.dumps(report))
     return 0 if complete else 1
 
