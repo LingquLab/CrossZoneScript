@@ -105,6 +105,10 @@ def build_all(args):
         jobs = [pool.submit(runner.execute, host, secret, prepare_node, index, archive, digest)
                 for index, host in enumerate(hosts)]
         results = [job.result() for job in jobs]
+    # 并行连接遇到认证异常时，逐台重试一次。
+    for index, result in enumerate(results):
+        if result.get("error") == "AuthenticationException":
+            results[index] = runner.execute(hosts[index], secret, prepare_node, index, archive, digest)
     elapsed = round(time.monotonic() - t0, 2)
     summary = {
         "pin": PIN,
