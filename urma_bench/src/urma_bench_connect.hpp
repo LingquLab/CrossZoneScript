@@ -21,7 +21,7 @@ namespace deep_gemm::urma_bench {
 struct ManagedEndpoint {
     std::string label;
     std::string mem_tag;
-    CommEndpointDesc local_desc{};
+    EndpointDesc local_desc{};
     uint32_t eid_index = UINT32_MAX;
     uint32_t port_count = 0;
     uint16_t listen_port = 0;

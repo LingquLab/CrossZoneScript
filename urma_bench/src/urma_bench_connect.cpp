@@ -64,7 +64,7 @@ void check_hcomm(Status rc, const char* expr) {
         throw std::runtime_error(std::string(expr) + " failed: code=" + std::to_string(static_cast<int>(rc)));
 }
 
-bool same_endpoint_desc(const CommEndpointDesc& a, const CommEndpointDesc& b) {
+bool same_endpoint_desc(const EndpointDesc& a, const EndpointDesc& b) {
     return a.protocol == b.protocol &&
            a.commAddr.type == b.commAddr.type &&
            std::memcmp(a.commAddr.raws, b.commAddr.raws, sizeof(a.commAddr.raws)) == 0 &&
@@ -119,7 +119,7 @@ std::string json_escape(const std::string& input) {
 }
 
 std::string endpoint_eid_display(const RootInfo& root_info, uint32_t local_id,
-                                 uint32_t eid_index, const CommEndpointDesc& desc) {
+                                 uint32_t eid_index, const EndpointDesc& desc) {
     const auto local_it = root_info.eid_by_local_id.find(local_id);
     if (local_it != root_info.eid_by_local_id.end()) {
         const auto eid_it = local_it->second.find(eid_index);
@@ -374,7 +374,7 @@ void MultiPlaneUrmaConnection::connect(HcclComm comm, aclrtStream stream, const 
 
     // Match links for each active plane before allocating memory or creating endpoints.
     std::vector<CommLink> six_peer_links(cfg.num_ranks);
-    CommEndpointDesc six_local_desc{};
+    EndpointDesc six_local_desc{};
     uint32_t six_layer_id = UINT32_MAX;
     if (use_six) {
         bool first = true;
@@ -392,7 +392,7 @@ void MultiPlaneUrmaConnection::connect(HcclComm comm, aclrtStream stream, const 
     }
 
     std::vector<CommLink> two_peer_links(cfg.num_ranks);
-    CommEndpointDesc two_local_desc{};
+    EndpointDesc two_local_desc{};
     uint32_t two_layer_id = UINT32_MAX;
     if (use_two) {
         bool first = true;

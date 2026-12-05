@@ -51,8 +51,7 @@ candidates=()
 if command -v python3 >/dev/null 2>&1; then
     candidates+=("$(command -v python3)")
 fi
-for p in /usr/local/python*/bin/python3 /root/miniconda3/envs/*/bin/python3 /root/anaconda3/envs/*/bin/python3 \
-         /opt/conda/envs/*/bin/python3 /opt/miniconda3/envs/*/bin/python3 /root/miniconda3/bin/python3 \
+for p in /home/anaconda3/bin/python3 /usr/local/python*/bin/python3 /root/miniconda3/bin/python3 \
          /opt/conda/bin/python3 /usr/bin/python3; do
     [[ -x "$p" ]] && candidates+=("$p")
 done
