@@ -10,11 +10,11 @@ for line in mapping['stdout'].splitlines():
  a=line.split()
  if len(a)>=5 and all(x.isdigit() for x in a[:4]):physical.append(dict(board=int(a[0]),slot=int(a[1]),chip=int(a[2]),physical=int(a[3])))
 def probe(row):
- args=['npu-smi','info','-t','proc-mem','-i',str(row['board']),'-c',str(row['chip'])];v=run('proc-'+str(row['board'])+'-'+str(row['chip']),args,15);t=v['stdout'];state='unknown'
+ args=['npu-smi','info','-t','proc-mem','-i',str(row['board'])]+(['-c',str(row['chip'])] if row['chip'] else []);v=run('proc-'+str(row['board'])+'-'+str(row['chip']),args,15);t=v['stdout'];state='unknown'
  if v['exit']==0 and not re.search(r'error|fail|invalid|not support',t+v['stderr'],re.I):
   if re.search(r'Process id\s*:\s*\d+',t,re.I):state='busy'
   elif re.search(r'NPU ID\s*:',t) and (re.search(r'process',t,re.I) or re.search(r'Chip ID\s*:',t)):state='idle'
- h=run('health-'+str(row['board'])+'-'+str(row['chip']),['npu-smi','info','-t','health','-i',str(row['board']),'-c',str(row['chip'])],15)
+ h=run('health-'+str(row['board'])+'-'+str(row['chip']),['npu-smi','info','-t','health','-i',str(row['board'])]+(['-c',str(row['chip'])] if row['chip'] else []),15)
  return dict(**row,state=state,proc_exit=v['exit'],health_ok=h['exit']==0 and bool(re.search(r'Health Status\s*:\s*OK',h['stdout'])),health_exit=h['exit'])
 with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:occupancy=list(pool.map(probe,physical))
 roots=[pathlib.Path('/home/c00950756/CANN-9.3.0-B070/cann-9.3.0'),pathlib.Path('/usr/local/Ascend/cann-9.3.0')];cann=next((p for p in roots if (p/'set_env.sh').is_file()),None)
