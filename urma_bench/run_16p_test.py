@@ -112,8 +112,8 @@ DEFAULT_CASES = [
 
 
 def run_case_on_node(
+    client: paramiko.SSHClient,
     host: str,
-    secret: str,
     py_path: str,
     master_addr: str,
     master_port: int,
@@ -123,29 +123,27 @@ def run_case_on_node(
     log_dir: Path,
 ) -> dict:
     try:
-        with paramiko.SSHClient() as client:
-            connect(client, host, secret)
-            argv = [
-                "flock", "-n", f"{JOB_DIR}/run.lock",
-                "bash", "-c", RUN_CASE_SH, "run-case",
-                JOB_DIR, py_path, master_addr, str(master_port), str(node_rank), case_name,
-                *case_args,
-            ]
-            rc, out, err = remote_run(client, argv, 280, max_bytes=131072)
-            (log_dir / f"{case_name}-node{node_rank}-{host}.log").write_bytes(out + b"\n---STDERR---\n" + err)
-            lines = [ln for ln in out.decode(errors="replace").splitlines() if ln.startswith("{")]
-            if lines:
-                res = json.loads(lines[-1])
-            else:
-                res = {
-                    "case": case_name,
-                    "node_rank": node_rank,
-                    "exit": rc,
-                    "stdout_tail": out.decode(errors="replace").strip()[-800:],
-                    "stderr_tail": err.decode(errors="replace").strip()[-800:],
-                }
-            res["host"] = host
-            return res
+        argv = [
+            "flock", "-n", f"{JOB_DIR}/run.lock",
+            "bash", "-c", RUN_CASE_SH, "run-case",
+            JOB_DIR, py_path, master_addr, str(master_port), str(node_rank), case_name,
+            *case_args,
+        ]
+        rc, out, err = remote_run(client, argv, 280, max_bytes=131072)
+        (log_dir / f"{case_name}-node{node_rank}-{host}.log").write_bytes(out + b"\n---STDERR---\n" + err)
+        lines = [ln for ln in out.decode(errors="replace").splitlines() if ln.startswith("{")]
+        if lines:
+            res = json.loads(lines[-1])
+        else:
+            res = {
+                "case": case_name,
+                "node_rank": node_rank,
+                "exit": rc,
+                "stdout_tail": out.decode(errors="replace").strip()[-800:],
+                "stderr_tail": err.decode(errors="replace").strip()[-800:],
+            }
+        res["host"] = host
+        return res
     except (OSError, paramiko.SSHException) as exc:
         return {"case": case_name, "node_rank": node_rank, "host": host, "exit": -1, "error": type(exc).__name__}
 
@@ -207,38 +205,45 @@ def main() -> int:
         print(json.dumps(out, separators=(",", ":")), file=sys.stderr)
         return 1
 
-    # Run 16P cases sequentially across the 2 idle hosts
+    # Run 16P cases sequentially across the 2 idle hosts, reusing persistent SSH connections
     case_results = []
     all_ok = True
-    for idx, case in enumerate(cases):
-        case_name = case["name"]
-        case_args = list(case["args"])
-        port = base_port + idx
-        t_case = time.monotonic()
-        with ThreadPoolExecutor(max_workers=2) as pool:
-            f0 = pool.submit(
-                run_case_on_node,
-                selected_hosts[0], secret, py_by_host[selected_hosts[0]],
-                selected_hosts[0], port, 0, case_name, case_args, stage_dir,
-            )
-            f1 = pool.submit(
-                run_case_on_node,
-                selected_hosts[1], secret, py_by_host[selected_hosts[1]],
-                selected_hosts[0], port, 1, case_name, case_args, stage_dir,
-            )
-            r0, r1 = f0.result(), f1.result()
-        ok = (r0.get("exit") == 0 and r1.get("exit") == 0)
-        if not ok:
-            all_ok = False
-        case_results.append({
-            "case": case_name,
-            "ok": ok,
-            "elapsed_s": round(time.monotonic() - t_case, 2),
-            "node0": r0,
-            "node1": r1,
-        })
-        if not ok and case_name == "inspect_16p":
-            break
+    c0, c1 = paramiko.SSHClient(), paramiko.SSHClient()
+    try:
+        connect(c0, selected_hosts[0], secret)
+        connect(c1, selected_hosts[1], secret)
+        for idx, case in enumerate(cases):
+            case_name = case["name"]
+            case_args = list(case["args"])
+            port = base_port + idx
+            t_case = time.monotonic()
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                f0 = pool.submit(
+                    run_case_on_node,
+                    c0, selected_hosts[0], py_by_host[selected_hosts[0]],
+                    selected_hosts[0], port, 0, case_name, case_args, stage_dir,
+                )
+                f1 = pool.submit(
+                    run_case_on_node,
+                    c1, selected_hosts[1], py_by_host[selected_hosts[1]],
+                    selected_hosts[0], port, 1, case_name, case_args, stage_dir,
+                )
+                r0, r1 = f0.result(), f1.result()
+            ok = (r0.get("exit") == 0 and r1.get("exit") == 0)
+            if not ok:
+                all_ok = False
+            case_results.append({
+                "case": case_name,
+                "ok": ok,
+                "elapsed_s": round(time.monotonic() - t_case, 2),
+                "node0": r0,
+                "node1": r1,
+            })
+            if not ok and case_name == "inspect_16p":
+                break
+    finally:
+        c0.close()
+        c1.close()
 
     summary = {
         "status": "passed" if all_ok else "failed",

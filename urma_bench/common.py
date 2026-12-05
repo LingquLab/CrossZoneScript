@@ -177,23 +177,34 @@ finally { [Array]::Clear($bytes, 0, $bytes.Length) }
     return result.stdout.decode("utf-8")
 
 
-def connect(client: paramiko.SSHClient, host: str, secret: str) -> None:
+def connect(client: paramiko.SSHClient, host: str, secret: str, retries: int = 3) -> None:
+    import time
     key_dir = Path.home() / ".ssh"
     system_dir = Path(os.environ.get("ProgramData", "C:/ProgramData")) / "ssh"
     for keyfile in (key_dir / "known_hosts", system_dir / "ssh_known_hosts"):
         if keyfile.is_file():
             client.load_system_host_keys(str(keyfile))
     client.set_missing_host_key_policy(paramiko.RejectPolicy())
-    client.connect(
-        host,
-        username="root",
-        password=secret,
-        look_for_keys=False,
-        allow_agent=False,
-        timeout=8,
-        banner_timeout=8,
-        auth_timeout=8,
-    )
+    last_exc: Exception | None = None
+    for attempt in range(retries):
+        try:
+            client.connect(
+                host,
+                username="root",
+                password=secret,
+                look_for_keys=False,
+                allow_agent=False,
+                timeout=8,
+                banner_timeout=8,
+                auth_timeout=8,
+            )
+            return
+        except (OSError, paramiko.SSHException) as exc:
+            last_exc = exc
+            if attempt + 1 < retries:
+                time.sleep(3 * (attempt + 1))
+    assert last_exc is not None
+    raise last_exc
 
 
 def remote_run(client: paramiko.SSHClient, argv: list[str], timeout: int, max_bytes: int = 65536) -> tuple[int, bytes, bytes]:
