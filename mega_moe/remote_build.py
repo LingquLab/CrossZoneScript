@@ -75,6 +75,9 @@ def main():
             if sgl:
                 files = ["install-off", "sgl-build/urma_bench", "sgl-build/urma_coalesce_kernel.o",
                          "source/tools/urma_coalesce_bench/run.py"]
+                paced = "source/tools/urma_coalesce_bench/run_paced_batch.py"
+                if (root / paced).is_file():
+                    files.append(paced)
                 archive = root / "sgl-runtime.tar.gz"
                 subprocess.run(["tar", "-czf", str(archive), "-C", str(root), *files],
                                check=True, capture_output=True, timeout=90)
