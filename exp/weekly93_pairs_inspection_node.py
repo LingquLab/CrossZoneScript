@@ -2,6 +2,7 @@
 import concurrent.futures
 import json
 from pathlib import Path
+import re
 
 
 def main():
@@ -46,6 +47,21 @@ def main():
         occupant_names=sorted({p.get('process_name', 'unavailable') for p in active.values()}),
         owned_occupant_pids=[p['pid'] for p in active.values() if p.get('belongs_to_exp_benchmark') is True],
         tests_restarted=False, processes_terminated=False)
+    if globals().get('READ_TORCHRUN_ERRORS', False):
+        path = output / 'torchrun.log'
+        errors = []
+        if path.is_file():
+            with path.open('rb') as stream:
+                stream.seek(max(0, path.stat().st_size - 1048576))
+                raw = stream.read(1048576).decode(errors='replace')
+            selected = [line[:400] for line in raw.splitlines() if re.search(
+                r'Error|Exception|error:|not found|No such|failed|timed out|Timeout|EADDRINUSE|Address already', line)
+                and not re.search(r'password|secret|Authorization|PRIVATE KEY', line, re.I)]
+            selected = list(dict.fromkeys(selected))
+            errors = selected[:6] + selected[-6:] if len(selected) > 12 else selected
+        report.update(torchrun_exit_code=done.get('torchrun_exit_code'), node_error_type=done.get('error_type'),
+            launch_safe_to_use=done.get('launch_safe_to_use'), torchrun_log_found=path.is_file(),
+            error_excerpt=errors, release_marker_found=(output / 'launch-release.json').is_file())
     (output / 'pair-launch-inspection.json').write_text(json.dumps(report, indent=2))
     print(json.dumps(report))
     return 0 if complete else 1

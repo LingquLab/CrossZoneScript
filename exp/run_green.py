@@ -54,6 +54,7 @@ ACTIONS = {'focused-build': ('focused_build_remote.py', 1100),
            'dispatch-pairs-weekly93': ('dispatch_ep64_remote.py', 5000),
            'retry-pairs-weekly93': ('dispatch_ep64_remote.py', 5000),
            'inspect-pairs-weekly93': ('weekly93_pairs_inspection_remote.py', 120),
+           'inspect-pair34-weekly93': ('weekly93_pair34_failure_remote.py', 120),
            'recover-ep16-weekly93-collective': ('recover_collective16_remote.py', 180),
            'status-ep64-weekly93': ('weekly93_ep64_status_remote.py', 90),
            'inspect-ep64-weekly93-failure': ('weekly93_failure_remote.py', 210),
@@ -90,7 +91,7 @@ def main():
     env = dict(os.environ)
     env['PATH'] = str(Path(context['ssh']).parent) + os.pathsep + env.get('PATH', '')
     source = Path(__file__).with_name(filename).read_bytes()
-    if action == 'inspect-pairs-weekly93':
+    if action in ('inspect-pairs-weekly93', 'inspect-pair34-weekly93'):
         scripts = Path(__file__).resolve().parent
         prefix = 'NODE_SOURCE=' + repr((scripts / 'weekly93_pairs_inspection_node.py').read_text(encoding='utf-8')) + '\n'
         prefix += 'OCCUPANT_SOURCE=' + repr((scripts / 'inspect_occupants_node.py').read_text(encoding='utf-8')) + '\n'
