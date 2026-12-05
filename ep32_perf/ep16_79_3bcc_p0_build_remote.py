@@ -93,6 +93,6 @@ assert sdk_headers and headers(installed/'_kernel_src/shmem')==sdk_headers==head
 s.update(original_A_sdk_verified=True,sdk_manifest_sha256=FROZEN_MANIFEST,installed_runtime_matches_A=True,jit_sdk_headers_match_A=True)
 source_fused_idle('post-build-idle')
 assert subprocess.check_output(['git','-C',str(src),'rev-parse','HEAD^'],text=True).strip()=='3bcc45d9a1601d7e46a472120f4a5128f084d2b8'
-s.update(diagnostic_only=True,counter_format='ep16-fused-early-counts-v4',counts_only=True,source_parent='3bcc45d9a1601d7e46a472120f4a5128f084d2b8',production_parent='b1d6ceb198de86c17b5c174259d6de0755fe3213',pre_build_idle=True,post_build_idle=True,p04_owned_processes=0,reference_profile_enabled=True,ep16_preready_diagnostic=False)
+s.update(diagnostic_only=True,counter_format='ep16-fused-early-counts-v4',counts_only=True,source_parent='3bcc45d9a1601d7e46a472120f4a5128f084d2b8',production_parent='3bcc45d9a1601d7e46a472120f4a5128f084d2b8',pre_build_idle=True,post_build_idle=True,p04_owned_processes=0,reference_profile_enabled=True,ep16_preready_diagnostic=False)
 save()
 print(json.dumps({k:v for k,v in s.items() if k!='source_dirty_after'},separators=(',',':')))
