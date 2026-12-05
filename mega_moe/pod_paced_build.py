@@ -2,6 +2,7 @@
 """在 Pod 4 构建固定 TileXR paced 分支，复用留存的子模块，不启动 NPU。"""
 import argparse
 import json
+import logging
 from pathlib import Path
 import re
 import sys
@@ -21,6 +22,7 @@ def main():
     dependencies = (Path.cwd() / "urma-bench/6e11dd554e18b42da60a7a94c57da415d38a03e1"
                     / "pod-hidden5120-merge/source-git")
     connected = {}
+    logging.disable(logging.CRITICAL)
     try:
         client = connect_hosts(connected, (4,))[0]
         return build(connected_client=client, revision=revision, tree=tree,
