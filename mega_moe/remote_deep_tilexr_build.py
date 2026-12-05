@@ -39,8 +39,10 @@ def main():
             for path in paths:
                 if path.is_file():
                     lines = path.read_text(errors="replace").splitlines()
-                    excerpts.extend(line[:350] for line in lines if re.search(
-                        r"error:|fatal error|undefined reference|RuntimeError:|ModuleNotFoundError:|ImportError:", line))
+                    first = next((i for i, line in enumerate(lines) if re.search(
+                        r"error:|undefined reference|RuntimeError:|ModuleNotFoundError:|ImportError:", line)), len(lines))
+                    excerpts.extend(line[:500] for line in lines[first:] if re.search(
+                        r"error:|note:|undefined reference|RuntimeError:|ModuleNotFoundError:|ImportError:", line))
             report["failure_excerpt"] = excerpts[:7]
             raise RuntimeError("BUILD_FAILED")
         stage = "verify_artifacts"

@@ -27,7 +27,8 @@ out=[]
 for path in paths:
  if path.exists():
   lines=path.read_text(errors='replace').splitlines()
-  out.append({'log':path.name,'compiler_messages':[x[:600] for x in lines if re.search(r'error:|note:',x)][:8]})
+  first=next((i for i,line in enumerate(lines) if 'error:' in line),len(lines))
+  out.append({'log':path.name,'compiler_messages':[x[:600] for x in lines[first:] if re.search(r'error:|note:',x)][:8]})
 print(json.dumps({'revision':revision,'logs':out}))
 '''
     connected = {}
