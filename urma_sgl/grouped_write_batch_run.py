@@ -2,6 +2,7 @@
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 from ipaddress import IPv4Address
 import json
 import logging
@@ -9,15 +10,19 @@ from pathlib import Path
 import sys
 import time
 
+import paramiko
+
 import grouped_write_batch_build as build_mod
 import grouped_write_sweep as sweep
-from deploy import password, remote_run
+from deploy import connect, password, remote_run
 
 
 PIN = build_mod.PIN
 JOB = build_mod.JOB
 STAGE = Path.cwd() / "urma-64clos-batch-run"
 DRIVER = Path(__file__).with_name("grouped_write_batch_node.py").read_text(encoding="utf-8")
+SSH_ERRORS = (OSError, EOFError, paramiko.SSHException)
+RESULT_LIMIT = 65536
 REMOTE = r'''
 set -eo pipefail
 job=$1
@@ -48,15 +53,49 @@ def check_build(client, digest):
 
 
 def run_node(client, index, hiddens_csv, bootstrap, port, batch_timeout, lead_ms):
-    rc, out, err = remote_run(
-        client,
-        ["timeout", "--kill-after=10", str(batch_timeout + 30), "flock", "-n",
-         JOB + "/matrix.lock", "bash", "-c", REMOTE, "write-batch", JOB,
-         hiddens_csv, str(index), bootstrap, str(port), str(batch_timeout), str(lead_ms), DRIVER],
-        batch_timeout + 50,
-    )
+    try:
+        rc, out, err = remote_run(
+            client,
+            ["timeout", "--kill-after=10", str(batch_timeout + 30), "flock", "-n",
+             JOB + "/matrix.lock", "bash", "-c", REMOTE, "write-batch", JOB,
+             hiddens_csv, str(index), bootstrap, str(port), str(batch_timeout), str(lead_ms), DRIVER],
+            batch_timeout + 50, output_limit=RESULT_LIMIT + 1,
+        )
+    except SSH_ERRORS as error:
+        return {"error": type(error).__name__}
     (STAGE / f"batch-node{index}.log").write_bytes(out + b"\n" + err)
-    return {"error": rc} if rc else json.loads(out)
+    if rc:
+        return {"error": rc}
+    if len(out) > RESULT_LIMIT:
+        return {"error": "result_too_large"}
+    try:
+        return json.loads(out)
+    except ValueError:
+        return {"error": "result_invalid_json"}
+
+
+def ensure_connection(client, host, secret):
+    transport = client.get_transport()
+    if transport is not None and transport.is_authenticated():
+        return None
+    client.close()
+    try:
+        connect(client, host, secret)
+        client.get_transport().set_keepalive(20)
+    except SSH_ERRORS as error:
+        client.close()
+        return type(error).__name__
+    return None
+
+
+def probe_node(client, digest):
+    try:
+        if check_build(client, digest)["exit"] != 0:
+            return {"error": "build_unavailable"}
+        return sweep.runner.occupancy(client, "")
+    except SSH_ERRORS as error:
+        client.close()
+        return {"error": type(error).__name__}
 
 
 def main():
@@ -68,6 +107,9 @@ def main():
     hiddens = [int(h) for h in args.get("hiddens", [5120])]
     if hiddens != [5120]:
         STAGE = STAGE.with_name(STAGE.name + "-" + "-".join(map(str, hiddens)))
+    attempt = int(args.get("attempt", 1))
+    if attempt > 1:
+        STAGE = STAGE.with_name(STAGE.name + f"-attempt{attempt}")
     lead_ms = int(args.get("clock_lead_ms", 30))
     batch_timeout = int(args.get("batch_timeout", 600))
     port = int(args.get("port", 53000))
@@ -81,31 +123,35 @@ def main():
     assert (build_mod.STAGE / "source/.git/tilexr-pinned").read_text().strip() == PIN
     digest = runner.checksum(build_mod.STAGE / "source.tar.gz")
     secret = password()
-    with ThreadPoolExecutor(max_workers=8) as pool:
-        checks = list(pool.map(lambda host: runner.execute(host, secret, check_build, digest), hosts))
-        failures = [i for i, c in enumerate(checks) if c.get("exit") != 0]
-        if failures:
-            print(json.dumps({"status": "build_unavailable", "nodes": failures}), file=sys.stderr)
-            return 1
-        last_idle = None
+    with ExitStack() as stack, ThreadPoolExecutor(max_workers=8) as pool:
+        clients = [stack.enter_context(paramiko.SSHClient()) for _ in hosts]
+        last_status = None
         while time.monotonic() + batch_timeout + 60 < deadline:
-            occupancy = list(pool.map(lambda host: runner.execute(host, secret, runner.occupancy, ""), hosts))
+            connection_errors = [ensure_connection(client, host, secret) for client, host in zip(clients, hosts)]
+            probes = [pool.submit(probe_node, client, digest) if error is None else None
+                      for client, error in zip(clients, connection_errors)]
+            occupancy = [probe.result() if probe else {"error": error}
+                         for probe, error in zip(probes, connection_errors)]
+            errors = {i: row["error"] for i, row in enumerate(occupancy) if "error" in row}
+            if "build_unavailable" in errors.values():
+                print(json.dumps({"status": "build_unavailable", "nodes": errors}), file=sys.stderr)
+                return 1
             idle = [row.get("busy") == [] and row.get("unknown") == [] for row in occupancy]
             if all(idle):
                 break
-            if idle != last_idle:
-                runner.event(stage="waiting_idle", hiddens=hiddens, idle=idle)
-                last_idle = idle
+            if (idle, errors) != last_status:
+                runner.event(stage="waiting_idle", hiddens=hiddens, idle=idle, node_errors=errors)
+                last_status = (idle, errors)
             time.sleep(5)
         else:
-            print(json.dumps({"status": "no_idle_window"}), file=sys.stderr)
+            print(json.dumps({"status": "no_idle_window", "last_status": last_status}), file=sys.stderr)
             return 1
         runner.event(stage="running_batch", hiddens=hiddens, idle=idle, planned=len(hiddens) * len(sweep.CASES))
         hiddens_csv = ",".join(str(h) for h in hiddens)
         t0 = time.monotonic()
-        jobs = [pool.submit(runner.execute, host, secret, run_node, index, hiddens_csv,
+        jobs = [pool.submit(run_node, client, index, hiddens_csv,
                             hosts[0], port, batch_timeout, lead_ms)
-                for index, host in enumerate(hosts)]
+                for index, client in enumerate(clients)]
         nodes = [job.result() for job in jobs]
     elapsed = round(time.monotonic() - t0, 2)
     merged = {}
@@ -124,10 +170,12 @@ def main():
     all_batch_ok = all(node.get("batch_ok") is True for node in nodes)
     summary = {"status": "finished" if failed == 0 and all_batch_ok else "partial",
                "elapsed_s": elapsed, "hiddens": hiddens, "passed": passed, "failed": failed,
-               "planned": len(hiddens) * len(sweep.CASES), "batch_ok": all_batch_ok}
+               "planned": len(hiddens) * len(sweep.CASES), "batch_ok": all_batch_ok,
+               "node_errors": {i: node["error"] for i, node in enumerate(nodes) if "error" in node}}
     (STAGE / "results.json").write_text(json.dumps({"summary": summary, "results": merged}, indent=2), encoding="utf-8")
     runner.event(stage="finished_batch", **summary)
-    print(json.dumps(summary, separators=(",", ":")), flush=True)
+    print(json.dumps(summary, separators=(",", ":")),
+          file=sys.stdout if summary["status"] == "finished" else sys.stderr, flush=True)
     return 0 if summary["status"] == "finished" else 1
 
 

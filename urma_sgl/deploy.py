@@ -50,10 +50,10 @@ def connect(client, host, secret):
                    allow_agent=False, timeout=8, banner_timeout=8, auth_timeout=8)
 
 
-def remote_run(client, argv, timeout):
+def remote_run(client, argv, timeout, *, output_limit=8192):
     stdin, stdout, stderr = client.exec_command(shlex.join(argv), timeout=timeout)
     stdin.close()
-    output = stdout.read(8192)
+    output = stdout.read(output_limit)
     errors = stderr.read(8192)
     return stdout.channel.recv_exit_status(), output, errors
 
