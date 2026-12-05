@@ -16,6 +16,8 @@ def main():
     parser.add_argument("--args-file", required=True, type=Path)
     options = json.loads(parser.parse_args().args_file.read_text())
     revision, tree = options["revision"], options["tree"]
+    branch = options.get("branch", "codex/urma-paced-batch-bench")
+    assert branch in ("codex/urma-paced-batch-bench", "codex/urma-paced-prebuilt-head")
     assert re.fullmatch(r"[0-9a-f]{40}", revision) and re.fullmatch(r"[0-9a-f]{40}", tree)
     previous = Path.cwd().parent / "9892bfb4-9139-485f-b1c8-82657febd9e8"
     sys.path.insert(0, str(previous / "urma-bench/ssh-deps"))
@@ -26,7 +28,7 @@ def main():
     try:
         client = connect_hosts(connected, (4,))[0]
         return build(connected_client=client, revision=revision, tree=tree,
-                     branch="codex/urma-paced-batch-bench",
+                     branch=branch,
                      root=Path.cwd() / "urma-bench" / revision / "pod-paced-build",
                      remote="/tmp/mega-moe-ceab9981-paced-build-" + revision[:8],
                      build_kind="sgl", dependency_source=dependencies)
