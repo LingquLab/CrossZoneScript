@@ -37,6 +37,14 @@ if p.is_file():
         if clean not in seen:
             seen.add(clean);selected.append(clean)
     report['error_excerpt']=selected[:16]
+    notes=[]
+    for line in text.splitlines():
+        clean=re.sub(r'^\[rank\d+\]:\s*','',line).strip()
+        if 'note:' not in clean:continue
+        if re.search(r'password|passwd|authorization|bearer|secret|credential|api[_-]?key',clean,re.I):continue
+        clean=''.join(c for c in clean if c.isprintable())[:650]
+        if clean not in notes:notes.append(clean)
+    report['compiler_notes']=notes[:24]
     frames=[]
     for line in text.splitlines():
         clean=re.sub(r'^\[rank\d+\]:\s*','',line).strip()
