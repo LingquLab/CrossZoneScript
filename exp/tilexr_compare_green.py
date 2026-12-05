@@ -17,7 +17,7 @@ def main():
     args = parser.parse_args()
     options = json.loads(args.args_file.read_text(encoding='utf-8'))
     assert isinstance(options, dict) and {'action', 'commit'} <= set(options), 'missing_action_or_commit'
-    assert options['action'] in ('prepare', 'repair-prepare-clone', 'inspect-prepare', 'single-host', 'two-host', 'eight-host',
+    assert options['action'] in ('prepare', 'repair-prepare-clone', 'inspect-prepare', 'inspect-single-host', 'inspect-two-host', 'single-host', 'two-host', 'eight-host',
                                  'status-single-host', 'status-two-host', 'status-eight-host'), 'invalid_stage_action'
     allowed = {'action', 'commit'} if options['action'] in ('prepare', 'repair-prepare-clone', 'inspect-prepare') else {'action', 'commit', 'reuse'}
     assert set(options) <= allowed, 'invalid_stage_fields'
@@ -57,6 +57,8 @@ def main():
                 filename, timeout = 'tilexr_compare_prepare_remote.py', 2100
             elif options['action'] == 'inspect-prepare':
                 filename, timeout = 'tilexr_compare_inspect_remote.py', 120
+            elif options['action'] in ('inspect-single-host', 'inspect-two-host'):
+                filename, timeout = 'tilexr_compare_stage_inspect_remote.py', 120
             else:
                 filename = 'tilexr_compare_stage_remote.py'
                 timeout = 240 if options['action'].startswith('status-') else 2400
