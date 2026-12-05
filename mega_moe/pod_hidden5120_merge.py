@@ -22,6 +22,7 @@ REVISION = "6e11dd554e18b42da60a7a94c57da415d38a03e1"
 TREE = "881bdf1093f8c9ca2971e468278bbf7275bc0d23"
 BRANCH = "codex/urma-hidden5120-scale160"
 ROOT = Path.cwd() / "urma-bench" / REVISION / "pod-hidden5120-merge"
+BASELINE_SOURCE = ROOT / "source-git"
 REMOTE = "/tmp/mega-moe-ceab9981-sgl-" + REVISION[:8]
 MATRIX = ["--scenarios", "clos_fullmesh", "--qps", "16:8", "--batches", "16",
           "--bs", "256", "512", "1024", "--directions", "read", "write",
@@ -164,7 +165,9 @@ def main():
         clients = connect_hosts(connected)
         bootstrap = credentials()[0][0]
         stage = "build"
-        if build(clients[0], revision=REVISION, tree=TREE, branch=BRANCH, remote=REMOTE, root=ROOT, build_kind="sgl"):
+        dependency_source = BASELINE_SOURCE if "--rank-sync" in MATRIX else None
+        if build(clients[0], revision=REVISION, tree=TREE, branch=BRANCH, remote=REMOTE, root=ROOT,
+                 build_kind="sgl", dependency_source=dependency_source):
             raise RuntimeError("SGL_BUILD_FAILED")
         stage = "deploy"
         report = read_json(ROOT / "host0-build.stdout.json")

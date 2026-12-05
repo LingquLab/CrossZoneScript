@@ -16,7 +16,7 @@ ROOT = Path.cwd() / "urma-bench" / REVISION / "pod4-7"
 
 
 def main(connected_client=None, *, revision=REVISION, tree=TREE, branch=BRANCH, remote=REMOTE, root=ROOT,
-         build_kind=None):
+         build_kind=None, dependency_source=None):
     logging.disable(logging.CRITICAL)
     root.mkdir(parents=True, exist_ok=True)
     repo = root / "source-git"
@@ -43,13 +43,24 @@ def main(connected_client=None, *, revision=REVISION, tree=TREE, branch=BRANCH, 
         git(["checkout", "--detach", revision], repo)
         if git(["rev-parse", "HEAD"], repo) != revision or git(["rev-parse", "HEAD^{tree}"], repo) != tree:
             raise RuntimeError("REVISION_TREE_MISMATCH")
-        stage = "submodule_fetch"
-        git(["submodule", "update", "--init", "--depth", "1", "3rdparty/spdlog", "3rdparty/picojson"], repo, 240)
+        dependencies = ("3rdparty/spdlog", "3rdparty/picojson")
+        if dependency_source is None:
+            stage = "submodule_fetch"
+            git(["submodule", "update", "--init", "--depth", "1", *dependencies], repo, 240)
+            dependency_source = repo
+        stage = "submodule_archive"
+        pins = {}
+        for dependency in dependencies:
+            entry, path = git(["ls-tree", revision, "--", dependency], repo).split("\t")
+            mode, kind, commit = entry.split()
+            if (mode, kind, path) != ("160000", "commit", dependency):
+                raise RuntimeError("SUBMODULE_GITLINK_MISMATCH")
+            pins[dependency] = commit
         manifest = {"revision": revision, "tree": tree, "archives": []}
-        for label, path, commit, destination in [
-            ("source", repo, revision, "source"),
-            ("spdlog", repo / "3rdparty/spdlog", "d5275e3343c4dca4feb9fa772199181509f2a657", "source/3rdparty/spdlog"),
-            ("picojson", repo / "3rdparty/picojson", "25fc213cca61ea22b3c2e4db8def9927562ba5f7", "source/3rdparty/picojson")]:
+        sources = [("source", repo, revision, "source")]
+        sources.extend((Path(path).name, dependency_source / path, commit, f"source/{path}")
+                       for path, commit in pins.items())
+        for label, path, commit, destination in sources:
             if git(["rev-parse", "HEAD"], path) != commit:
                 raise RuntimeError("SUBMODULE_REVISION_MISMATCH")
             archive = root / (label + ".tar")
