@@ -89,6 +89,8 @@ def main():
         folder /= profile_mode
     result = ssh(['python3', '-', root, str(attempt), selection, profile_mode, *map(str, sizes)], 'directed-qp-status.log',
                  timeout=45, data=REMOTE.encode())
+    if args.get('archive_attempt', False):
+        folder /= f'attempt-{attempt}'
     receipt = folder / f'rdma{selection}-attempt-{attempt}.json'
     local_rows = []
     if receipt.is_file():

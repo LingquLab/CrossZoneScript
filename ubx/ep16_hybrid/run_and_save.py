@@ -57,6 +57,8 @@ def main():
     destination = DEST / revision[:7]
     if profile_mode == 'core-total':
         destination /= profile_mode
+    if args.get('archive_attempt', False):
+        destination /= f'attempt-{attempt}'
     destination.mkdir(parents=True, exist_ok=True)
     receipt = destination / f'rdma{selection}-attempt-{attempt}.json'
     report = dict(revision=revision, trace_dir=str(destination), profile_mode=profile_mode,
