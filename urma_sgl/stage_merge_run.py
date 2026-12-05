@@ -114,7 +114,7 @@ def run_node(client, index, run_id, bootstrap, port, batch_timeout, cfg):
     return result
 
 
-def wait_all_idle(pool, hosts, secret, deadline, min_run_reserve, poll_interval=5):
+def wait_all_idle(pool, hosts, secret, deadline, min_run_reserve, poll_interval=10):
     t0 = time.monotonic()
     last_state = None
     polls = 0
@@ -163,9 +163,12 @@ def main():
 
     with ThreadPoolExecutor(max_workers=8) as pool:
         checks = list(pool.map(lambda host: runner.execute(host, secret, check_build), hosts))
-        for i, c in enumerate(checks):
-            if c.get("exit") != 0 and "error" in c:
-                time.sleep(2)
+        for _ in range(3):
+            retry_ids = [i for i, c in enumerate(checks) if c.get("exit") != 0 and "error" in c]
+            if not retry_ids:
+                break
+            time.sleep(3)
+            for i in retry_ids:
                 checks[i] = runner.execute(hosts[i], secret, check_build)
         failures = [i for i, c in enumerate(checks) if c.get("exit") != 0]
         if failures:
