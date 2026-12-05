@@ -26,7 +26,8 @@ def main():
             tar.extractall(source, filter="data")
         stage = "compile"
         build = root / "build"
-        python = "/home/anaconda3/envs/dsv4_bf16/bin/python3"
+        python = manifest.get("python", "/home/anaconda3/envs/dsv4_bf16/bin/python3")
+        assert python in ("/home/anaconda3/envs/dsv4_bf16/bin/python3", "/home/anaconda3/envs/lmy_kimi_a5/bin/python3")
         argv = [python, str(source / "tests/tilexr_urma_bench/build.py"), "--output", str(build),
                 "--sdk", "/usr/local/Ascend/cann-9.2.0"]
         log = root / "build.log"
@@ -50,7 +51,8 @@ def main():
         assert native["status"] == "PASS"
         files = [build / "bench.o", Path(native["extension"])]
         report.update(status="PASS", artifacts={p.name: sha256(p.read_bytes()).hexdigest() for p in files},
-                      torch=native["torch"], torch_npu=native["torch_npu"], npu_work_started=False)
+                      torch=native["torch"], torch_npu=native["torch_npu"], python=python,
+                      python_version=list(sys.version_info[:2]), npu_work_started=False)
     except Exception as error:
         report.update(stage=stage, error_type=type(error).__name__)
     (root / "build-summary.json").write_text(json.dumps(report, indent=2))

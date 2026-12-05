@@ -6,7 +6,7 @@ from datetime import datetime, timezone
 from hashlib import sha256
 import json
 import logging
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import re
 import shlex
 import sys
@@ -18,25 +18,34 @@ from pod_hccl_qualify import ENV
 
 TIMEOUT = 900
 PYTHON = "/home/anaconda3/envs/dsv4_bf16/bin/python3"
-RUNTIME_ENV = ENV + ('export PATH="/home/anaconda3/envs/dsv4_bf16/bin:$PATH"; '
-                     'export LD_LIBRARY_PATH="/home/anaconda3/envs/dsv4_bf16/lib:${LD_LIBRARY_PATH:-}"; '
-                     'export OMP_NUM_THREADS=1 PYTHONDONTWRITEBYTECODE=1; ')
+def runtime_env(python):
+    prefix = str(PurePosixPath(python).parent.parent)
+    return ENV + "export PATH=" + shlex.quote(prefix + "/bin") + ":$PATH; " + (
+        "export LD_LIBRARY_PATH=" + shlex.quote(prefix + "/lib") + ":${LD_LIBRARY_PATH:-}; "
+        "export OMP_NUM_THREADS=1 PYTHONDONTWRITEBYTECODE=1; ")
+
+
+RUNTIME_ENV = runtime_env(PYTHON)
 
 
 def emit(row):
     print(json.dumps(row, allow_nan=False), flush=True)
 
 
-def command(client, argv, timeout):
-    shell = RUNTIME_ENV + "exec " + shlex.join(argv)
+def command(client, argv, timeout, python=PYTHON, log=None):
+    shell = runtime_env(python) + "exec " + shlex.join(argv)
     stdin, out, err = client.exec_command("bash -c " + shlex.quote(shell), timeout=timeout)
     stdin.close()
     raw, errors = out.read(), err.read()
-    assert out.channel.recv_exit_status() == 0 and not errors, "REMOTE_PREPARATION_FAILED"
+    code = out.channel.recv_exit_status()
+    if log is not None:
+        log.with_suffix(".stdout").write_bytes(raw)
+        log.with_suffix(".stderr").write_bytes(errors)
+    assert code == 0, "REMOTE_PREPARATION_FAILED"
     return json.loads(raw)
 
 
-def deploy(client, remote, archive, digest, revision, tree):
+def deploy(client, remote, archive, digest, revision, tree, python, log):
     helper = Path(__file__).with_name("remote_deep_tilexr_runtime.py")
     with client.open_sftp() as sftp:
         sftp.get_channel().settimeout(60)
@@ -46,18 +55,18 @@ def deploy(client, remote, archive, digest, revision, tree):
             sftp.stat(remote)
         sftp.put(str(archive), remote + "/runtime.tar.gz")
         sftp.put(str(helper), remote + "/runtime.py")
-    return command(client, [PYTHON, remote + "/runtime.py", "deploy", remote, revision, tree, digest], 120)
+    return command(client, [python, remote + "/runtime.py", "deploy", remote, revision, tree, digest], 120, python, log)
 
 
-def execute(node, client, remote, bootstrap, root, config):
-    argv = ["timeout", "-k", "20", str(TIMEOUT), PYTHON, "-m", "torch.distributed.run",
+def execute(node, client, remote, bootstrap, root, config, python):
+    argv = ["timeout", "-k", "20", str(TIMEOUT), python, "-m", "torch.distributed.run",
             "--nnodes=8", "--nproc-per-node=8", "--node-rank=" + str(node),
             "--master-addr=" + bootstrap, "--master-port=49870", "--max-restarts=0",
             remote + "/source/tests/tilexr_urma_bench/run.py", "--build", remote + "/build",
             "--output", remote + "/results", "--bs", *map(str, config["bs"]), "--hidden", "5120",
             "--warmup", str(config["warmup"]), "--samples", str(config["samples"])]
     # Remote exclusive marker prevents replay even if the local launch receipt was lost.
-    shell = (RUNTIME_ENV + "mkdir " + shlex.quote(remote + "/launch-once") + " || exit 73\n"
+    shell = (runtime_env(python) + "mkdir " + shlex.quote(remote + "/launch-once") + " || exit 73\n"
              + "exec " + shlex.join(argv) + " >" + shlex.quote(remote + f"/node{node}.stdout.log")
              + " 2>" + shlex.quote(remote + f"/node{node}.stderr.log"))
     stdin, out, err = client.exec_command("bash -c " + shlex.quote(shell), timeout=TIMEOUT + 40)
@@ -108,6 +117,8 @@ def main():
     parser.add_argument("--args-file", required=True, type=Path)
     options = json.loads(parser.parse_args().args_file.read_text())
     revision, tree = options["revision"], options["tree"]
+    python = options.get("python", PYTHON)
+    assert python in (PYTHON, "/home/anaconda3/envs/lmy_kimi_a5/bin/python3")
     assert re.fullmatch(r"[0-9a-f]{40}", revision) and re.fullmatch(r"[0-9a-f]{40}", tree)
     mode = options.get("mode", "functional")
     assert mode in ("functional", "performance")
@@ -120,6 +131,7 @@ def main():
     build_root = root.with_name("pod-deep-tilexr-build")
     report = json.loads((build_root / "build-summary.json").read_text())
     assert report["status"] == "PASS" and report["revision"] == revision and report["tree"] == tree
+    assert report.get("python", PYTHON) == python, "BUILD_PYTHON_MISMATCH"
     logging.disable(logging.CRITICAL)
     old = Path.cwd().parent / "9892bfb4-9139-485f-b1c8-82657febd9e8"
     sys.path.insert(0, str(old / "urma-bench/ssh-deps"))
@@ -132,7 +144,7 @@ def main():
         stage = "package"
         with clients[4].open_sftp() as sftp:
             sftp.put(str(Path(__file__).with_name("remote_deep_tilexr_runtime.py")), source + "/runtime.py")
-        packed = command(clients[4], [PYTHON, source + "/runtime.py", "pack", source, revision, tree], 120)
+        packed = command(clients[4], [python, source + "/runtime.py", "pack", source, revision, tree], 120, python, root / "package")
         archive = root / "runtime.tar.gz"
         with clients[4].open_sftp() as sftp:
             sftp.get_channel().settimeout(60)
@@ -140,7 +152,8 @@ def main():
         assert sha256(archive.read_bytes()).hexdigest() == packed["sha256"]
         stage = "deploy"
         with ThreadPoolExecutor(max_workers=8) as pool:
-            deployments = list(pool.map(lambda c: deploy(c, remote, archive, packed["sha256"], revision, tree), clients))
+            deployments = list(pool.map(lambda p: deploy(p[1], remote, archive, packed["sha256"], revision, tree, python, root / f"deploy-node{p[0]}"), enumerate(clients)))
+            assert all(row.get("status") == "PASS" and row.get("artifacts_match") and row.get("extension_import") for row in deployments)
             (root / "deploy.json").write_text(json.dumps(deployments))
             stage = "idle_before_launch"
             check_idle(clients, wait_seconds=0)
@@ -150,7 +163,7 @@ def main():
             stage = "benchmark"
             emit({"stage": stage, "ranks": 64, "cases": expected, "config": config, "launches_per_node": 1, "revision": revision})
             bootstrap = credentials()[0][0]
-            codes = list(pool.map(lambda p: execute(*p, remote, bootstrap, root, config), enumerate(clients)))
+            codes = list(pool.map(lambda p: execute(*p, remote, bootstrap, root, config, python), enumerate(clients)))
         (root / "node-exits.json").write_text(json.dumps(codes))
         assert codes == [0] * 8, "BENCHMARK_NODE_FAILED"
         stage = "collect"
