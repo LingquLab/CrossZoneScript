@@ -101,10 +101,14 @@ def probe_node(client, digest):
 
 
 def main():
-    global STAGE
     parser = argparse.ArgumentParser()
     parser.add_argument("--args-file", type=Path, required=True)
     args = json.loads(parser.parse_args().args_file.read_text(encoding="utf-8"))
+    return run_batch(args)
+
+
+def run_batch(args):
+    global STAGE
     hosts = [str(IPv4Address(host)) for host in args["hosts"]]
     hiddens = [int(h) for h in args.get("hiddens", [5120])]
     if hiddens != [5120]:
@@ -117,7 +121,7 @@ def main():
     port = int(args.get("port", 53000))
     write_fp8_scale = args.get("write_fp8_scale", False)
     if not isinstance(write_fp8_scale, bool):
-        parser.error("write_fp8_scale 必须为布尔值")
+        raise ValueError("write_fp8_scale 必须为布尔值")
     deadline = time.monotonic() + int(args.get("budget_seconds", 172800))
     assert len(hosts) == len(set(hosts)) == 8
     logging.getLogger("paramiko").disabled = True
