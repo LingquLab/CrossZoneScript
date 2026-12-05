@@ -52,7 +52,11 @@ for device in devices:
         process['deepep_test_namespace_matches']=matches[process['pid']]
         process['belongs_to_exp_benchmark']=None
         if len(matches[process['pid']])==1:
-            process['belongs_to_exp_benchmark']=matches[process['pid']][0]['candidate_checkout_process']
+            entry=matches[process['pid']][0]
+            boot=int(next(line.split()[1] for line in Path('/proc/stat').read_text().splitlines() if line.startswith('btime ')))
+            process.update(belongs_to_exp_benchmark=entry['candidate_checkout_process'],host_pid=entry['host_pid'],
+                process_name=entry['process_name'],parent_pid=entry['parent_pid'],
+                started_at_utc=datetime.datetime.fromtimestamp(boot+entry['start_ticks']/os.sysconf('SC_CLK_TCK'),datetime.timezone.utc).isoformat())
 report=dict(host=HOST,read_only=True,inspection_complete=all(d['state'] in ('idle','busy') for d in devices),
     devices=devices,tests_restarted=False,processes_terminated=False)
 path=Path(BASE)/'logs'/('occupants-'+datetime.datetime.now().strftime('%Y%m%d_%H%M%S')+'.json')
