@@ -57,6 +57,7 @@ ACTIONS = {'focused-build': ('focused_build_remote.py', 1100),
            'wait-stable-pair34-weekly93': ('dispatch_ep64_remote.py', 2400),
            'continue-wait-pair34-weekly93': ('dispatch_ep64_remote.py', 3300),
            'probe-pair34-ports-weekly93': ('dispatch_ep64_remote.py', 2400),
+           'dispatch-four-host-groups-weekly93': ('dispatch_ep64_remote.py', 3800),
            'status-pair34-weekly93': ('weekly93_pair34_status_remote.py', 30),
            'inspect-pairs-weekly93': ('weekly93_pairs_inspection_remote.py', 120),
            'inspect-pair34-weekly93': ('weekly93_pair34_failure_remote.py', 120),
@@ -88,6 +89,7 @@ def main():
     assert action in ACTIONS, 'explicit_action_required'
     filename, timeout = ACTIONS[action]
     retry_pairs = action == 'retry-pairs-weekly93'
+    four_host_groups = action == 'dispatch-four-host-groups-weekly93'
     port_range_pair34 = action == 'probe-pair34-ports-weekly93'
     continue_idle_pair34 = action == 'continue-wait-pair34-weekly93'
     stable_pair34 = action in ('wait-stable-pair34-weekly93', 'continue-wait-pair34-weekly93')
@@ -98,6 +100,8 @@ def main():
         action = 'dispatch-ep16-weekly93'
     if port_range_pair34:
         action = 'dispatch-ep16-weekly93'
+    if four_host_groups:
+        action = 'dispatch-ep64-weekly93'
     base = Path.cwd()
     context = json.loads((base / 'arcvexa-green-deploy-context.json').read_text(encoding='utf-8'))
     key = next((p for p in (Path(context['private_key_path']).parent / 'npass_id_rsa', base / 'npass_id_rsa',
@@ -251,6 +255,9 @@ def main():
             source = ('PAIR_SOURCE=' + repr(source.decode('utf-8')) + '\n' + batch).encode()
             if retry_pairs:
                 source = b'RETRY_UNSTARTED_PAIRS=True\n' + source
+        if four_host_groups:
+            batch = (scripts / 'weekly93_four_host_groups_remote.py').read_text(encoding='utf-8')
+            source = ('GROUP_SOURCE=' + repr(source.decode('utf-8')) + '\n' + batch).encode()
     elif action in ('build-dispatch-backend', 'resume-dispatch-backend', 'resume-dispatch-backend-declaration'):
         patch = Path(__file__).resolve().parent / 'vendor/hccl_ubmem_host.patch'
         source = ('HOST_PATCH_SOURCE=' + repr(patch.read_text(encoding='utf-8')) + '\n').encode() + source
@@ -284,6 +291,8 @@ def main():
         action = 'continue-wait-pair34-weekly93'
     if port_range_pair34:
         action = 'probe-pair34-ports-weekly93'
+    if four_host_groups:
+        action = 'dispatch-four-host-groups-weekly93'
     with (base / ('exp-pr1-' + action + '-180.log')).open('wb') as log:
         try:
             p = subprocess.run([context['ssh'], '-i', str(key), '-o', 'IdentitiesOnly=yes', '-o', 'BatchMode=yes',

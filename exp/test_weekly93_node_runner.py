@@ -12,7 +12,7 @@ from unittest.mock import Mock, patch
 
 
 class WeeklyNodeRunnerTest(unittest.TestCase):
-    def run_case(self, safe, coordinated=False, peer_failed=False, collective=False, nnodes=8, business=False, npu_range=None):
+    def run_case(self, safe, coordinated=False, peer_failed=False, collective=False, nnodes=8, business=False, npu_range=None, business32=False):
         source = Path(__file__).with_name('dispatch_node_runner.py')
         namespace = runpy.run_path(str(source), init_globals={'WEEKLY93_MODE': True})
         main = namespace['main']
@@ -24,7 +24,7 @@ class WeeklyNodeRunnerTest(unittest.TestCase):
             args = SimpleNamespace(node_rank=0, master='127.0.0.1', port=29793, run_id=run_id, base=base,
                                    coordinated_start=coordinated, rendezvous_timeout=60, collective_only=collective,
                                    execution_timeout=240 if collective else 900, nnodes=nnodes, business_ep16=business,
-                                   hccl_npu_socket_port_range=npu_range)
+                                   hccl_npu_socket_port_range=npu_range, business_ep32=business32)
             process = Mock(pid=12345)
             process.wait.return_value = 0
             process.poll.return_value = None
@@ -130,6 +130,20 @@ class WeeklyNodeRunnerTest(unittest.TestCase):
         for value in ('0-10', '65530-65536', '32000-31000', '31000;bad'):
             with self.subTest(value=value), self.assertRaises(AssertionError):
                 self.run_case(True, coordinated=True, nnodes=2, business=True, npu_range=value)
+
+    def test_four_host_business_runs_thirty_two_ranks_with_explicit_ports(self):
+        code, _, launch, _, _ = self.run_case(True, coordinated=True, nnodes=4, business32=True, npu_range='31000-31127')
+        self.assertEqual(code, 0)
+        command = launch.call_args.args[0]
+        self.assertIn('--nnodes=4', command)
+        self.assertIn('--allow-ep32', command)
+        self.assertNotIn('--allow-ep16', command)
+        self.assertEqual(command[command.index('--iterations') + 1], '2')
+
+    def test_busy_four_host_business_never_starts_worker(self):
+        code, _, launch, _, _ = self.run_case(False, coordinated=True, nnodes=4, business32=True)
+        self.assertEqual(code, 1)
+        launch.assert_not_called()
 
     def test_abort_and_timeout_cannot_release_a_waiting_node(self):
         namespace = runpy.run_path(str(Path(__file__).with_name('dispatch_node_runner.py')))

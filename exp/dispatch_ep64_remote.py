@@ -22,6 +22,10 @@ HOSTS = ['141.61.54.180', '141.61.54.176', '141.61.54.172', '141.61.54.168',
          '141.61.54.220', '141.61.54.216', '141.61.54.212', '141.61.54.208']
 CONTROLLER_HOST = '141.61.54.180'
 BUSINESS_TWO_HOSTS = globals().get('BUSINESS_TWO_HOSTS', False)
+BUSINESS_FOUR_HOSTS = globals().get('BUSINESS_FOUR_HOSTS')
+assert BUSINESS_FOUR_HOSTS is None or (BUSINESS_FOUR_HOSTS in ('1234', '5678') and WEEKLY93_MODE
+    and not BUSINESS_TWO_HOSTS and not COLLECTIVE_ONLY)
+BUSINESS_SMOKE = BUSINESS_TWO_HOSTS or BUSINESS_FOUR_HOSTS is not None
 assert not BUSINESS_TWO_HOSTS or (WEEKLY93_MODE and not COLLECTIVE_ONLY)
 BUSINESS_PAIR = globals().get('BUSINESS_PAIR')
 RETRY_UNSTARTED_PAIRS = globals().get('RETRY_UNSTARTED_PAIRS', False)
@@ -40,7 +44,10 @@ if globals().get('COLLECTIVE_TWO_HOSTS', False):
     HOSTS = ['141.61.54.220', '141.61.54.216']
 if BUSINESS_TWO_HOSTS:
     HOSTS = BUSINESS_PAIR_HOSTS[BUSINESS_PAIR] if BUSINESS_PAIR is not None else ['141.61.54.220', '141.61.54.216']
+if BUSINESS_FOUR_HOSTS is not None:
+    HOSTS = HOSTS[:4] if BUSINESS_FOUR_HOSTS == '1234' else HOSTS[4:]
 WORLD = len(HOSTS) * 8
+NPU_PORT_RANGE = '31000-31127' if PORT_RANGE_PAIR34 or BUSINESS_FOUR_HOSTS is not None else None
 
 
 def wait_stable_idle(probe, record, timeout=600, required=3):
@@ -75,6 +82,8 @@ def main():
         run_id = run_id.replace('weekly93-', 'weekly93-business16-')
         if BUSINESS_PAIR is not None:
             run_id = run_id.replace('business16-', 'business16-pair' + BUSINESS_PAIR + '-')
+    if BUSINESS_FOUR_HOSTS is not None:
+        run_id = run_id.replace('weekly93-', 'weekly93-business32-group' + BUSINESS_FOUR_HOSTS + '-')
     base = VALIDATION / run_id
     folder = ROOT / 'run/scripts' / run_id
     receipt = ROOT / ('run/scripts/dispatch-ab-ep64-weekly93-result.json' if WEEKLY93_MODE else 'run/scripts/dispatch-ab-ep64-result.json')
@@ -97,15 +106,19 @@ def main():
     if PORT_RANGE_PAIR34:
         previous_pair_receipt = receipt.with_name(receipt.stem + '-retry4.json')
         receipt = receipt.with_name(receipt.stem + '-port-range.json')
+    if BUSINESS_FOUR_HOSTS is not None:
+        receipt = ROOT / ('run/scripts/weekly93-ep32-business-group' + BUSINESS_FOUR_HOSTS + '-result.json')
     folder.mkdir(exist_ok=False)
     report = dict(status='failed', phase='dispatch_combine_clock_ab_ep64', run_id=run_id,
                   tests_started=False, npu_tests_run=False, log_dir=str(folder), arcvexa_tests_restarted=False,
                   blue_hosts_used=False)
     report['hosts'] = HOSTS
-    if BUSINESS_TWO_HOSTS:
-        report.update(phase='dispatch_combine_clock_ab_ep16_smoke',
-            context=dict(ep=16, total_bs=64, tokens_per_rank=4, hidden=5120, experts=96, topk=6,
+    if BUSINESS_SMOKE:
+        report.update(phase='dispatch_combine_clock_ab_ep' + str(WORLD) + '_smoke',
+            context=dict(ep=WORLD, total_bs=WORLD*4, tokens_per_rank=4, hidden=5120, experts=WORLD*6, topk=6,
                          dtype='bfloat16', warmup=1, iterations=2, profiler_enabled=True, ffn_executed=False))
+    if NPU_PORT_RANGE is not None:
+        report['hccl_npu_socket_port_range'] = NPU_PORT_RANGE
     if PORT_RANGE_PAIR34:
         report['hccl_npu_socket_port_range'] = '31000-31127'
         report['validation_scope'] = 'same_business_smoke_with_explicit_npu_socket_port_range'
@@ -235,8 +248,8 @@ def main():
                       clock_binary_sha256=clock['binary_sha256'], backend_patch_sha256=backend['patch_sha256'],
                       backend_revision=backend['backend_revision'], cann_root=CANN,
                       full_package_built=False, host_compatibility_patch=True)
-        if BUSINESS_TWO_HOSTS:
-            if BUSINESS_PAIR is None:
+        if BUSINESS_SMOKE:
+            if BUSINESS_TWO_HOSTS and BUSINESS_PAIR is None:
                 recovered = json.loads((ROOT / 'run/scripts/dispatch-ab-ep64-weekly93-collective16-20261205_024735/recovered-collective-validation.json').read_text())
                 assert recovered['recovered_collective_passed'] and recovered['ranks_passed'] == recovered['cleanup_completed'] == 16
                 assert [r['host'] for r in recovered['hosts']] == HOSTS
@@ -280,7 +293,7 @@ def main():
         checkpoint()
         require(report['deployment'], 'deployment_verification_failed')
         stage = 'preflight_occupancy'
-        if STABLE_PAIR34 or PORT_RANGE_PAIR34:
+        if STABLE_PAIR34 or PORT_RANGE_PAIR34 or BUSINESS_FOUR_HOSTS is not None:
             def record_idle(rows, consecutive):
                 report.update(final_preflight=rows, consecutive_idle_checks=consecutive, required_idle_checks=3)
                 checkpoint()
@@ -296,7 +309,7 @@ def main():
                     break
                 assert time.monotonic() < deadline, 'devices_busy_or_unknown_no_test_started'
                 time.sleep(5)
-        port = 29796 if BUSINESS_TWO_HOSTS else ((29795 if WORLD == 16 else 29794) if COLLECTIVE_ONLY else (29793 if WEEKLY93_MODE else 29782))
+        port = 29797 if BUSINESS_FOUR_HOSTS is not None else (29796 if BUSINESS_TWO_HOSTS else ((29795 if WORLD == 16 else 29794) if COLLECTIVE_ONLY else (29793 if WEEKLY93_MODE else 29782)))
         if HOSTS[0] == CONTROLLER_HOST:
             with socket.socket() as sock:
                 sock.bind(('0.0.0.0', port))
@@ -313,8 +326,10 @@ def main():
                 argv += ['--collective-only', '--execution-timeout', '240', '--nnodes', str(len(HOSTS))]
             if BUSINESS_TWO_HOSTS:
                 argv += ['--business-ep16', '--execution-timeout', '420', '--nnodes', '2']
-            if PORT_RANGE_PAIR34:
-                argv += ['--hccl-npu-socket-port-range', '31000-31127']
+            if BUSINESS_FOUR_HOSTS is not None:
+                argv += ['--business-ep32', '--execution-timeout', '600', '--nnodes', '4']
+            if NPU_PORT_RANGE is not None:
+                argv += ['--hccl-npu-socket-port-range', NPU_PORT_RANGE]
             if host != CONTROLLER_HOST:
                 argv = ['ssh', '-T', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10', 'root@' + host, shlex.join(argv)]
             with (folder / ('launch-' + host + '.log')).open('wb') as log:
@@ -389,7 +404,7 @@ def main():
             report.update(status='passed', collective_passed=True, correctness_passed=WORLD)
             summary = None
         else:
-            summary = aggregate_dispatch(ranks, world=WORLD, iterations=2 if BUSINESS_TWO_HOSTS else 20)
+            summary = aggregate_dispatch(ranks, world=WORLD, iterations=2 if BUSINESS_SMOKE else 20)
         metrics_path = folder / 'metrics.json'
         if summary is not None:
             metrics_path.write_text(json.dumps(summary, indent=2))
@@ -426,7 +441,7 @@ def main():
     else:
         exported = {k: report[k] for k in ('status', 'phase', 'run_id', 'failed_stage', 'reason', 'error_type',
             'tests_started', 'npu_tests_run', 'ranks_reported', 'ranks_passed', 'cleanup_completed', 'rank_stages',
-            'all_64_devices_idle_after', 'all_16_devices_idle_after', 'error_excerpt', 'failed_nodes', 'log_dir', 'hosts', 'context') if k in report}
+            'all_64_devices_idle_after', 'all_32_devices_idle_after', 'all_16_devices_idle_after', 'hccl_npu_socket_port_range', 'error_excerpt', 'failed_nodes', 'log_dir', 'hosts', 'context') if k in report}
         if stage == 'preflight_occupancy':
             exported['preflight'] = [dict(host=r['host'], safe_to_use=r.get('safe_to_use')) for r in report['final_preflight']]
     print(json.dumps(exported))

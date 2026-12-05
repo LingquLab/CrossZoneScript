@@ -48,13 +48,15 @@ def main():
     parser.add_argument('--rendezvous-timeout', type=int, default=60, help='周版本 torchrun rendezvous 超时秒数，默认 60')
     parser.add_argument('--collective-only', action='store_true', help='只执行纯 Torch HCCL 基础诊断，不导入 clock/DeepEP；默认关闭')
     parser.add_argument('--business-ep16', action='store_true', help='显式执行两机业务 smoke，每组预热 1 次、采样 2 次；默认关闭')
+    parser.add_argument('--business-ep32', action='store_true', help='显式执行四机业务 smoke，每组预热 1 次、采样 2 次；默认关闭')
     parser.add_argument('--hccl-npu-socket-port-range', help='显式设置本轮 HCCL NPU 端口范围，如 31000-31127；默认不覆盖')
     parser.add_argument('--execution-timeout', type=int, default=900, help='本节点 worker 执行上限秒数，默认 900；诊断用例显式设为 240')
-    parser.add_argument('--nnodes', type=int, default=8, choices=(2, 8), help='参与节点数，默认 8；两机要求显式选择纯 HCCL 或业务 smoke')
+    parser.add_argument('--nnodes', type=int, default=8, choices=(2, 4, 8), help='参与节点数，默认 8；两机或四机要求显式选择对应诊断')
     args = parser.parse_args()
     assert 0 <= args.node_rank < args.nnodes and args.run_id.replace('-', '').replace('_', '').isalnum()
-    assert args.collective_only or args.nnodes == 8 or args.business_ep16
+    assert args.collective_only or args.nnodes == 8 or args.business_ep16 or args.business_ep32
     assert not args.business_ep16 or (WEEKLY93_MODE and args.nnodes == 2 and not args.collective_only)
+    assert not args.business_ep32 or (WEEKLY93_MODE and args.nnodes == 4 and not args.collective_only and not args.business_ep16)
     assert args.rendezvous_timeout > 0
     assert args.execution_timeout > 0
     if args.hccl_npu_socket_port_range is not None:
@@ -73,6 +75,7 @@ def main():
     clock_name = 'clock-focused-weekly93-cxx17' if WEEKLY93_MODE else 'clock-focused-cxx17'
     clock_cache = 'jit-clock-pr1-weekly93-cxx17' if WEEKLY93_MODE else 'jit-clock-pr1-cxx17'
     backend_cache = 'jit-dispatch-ab-weekly93' if WEEKLY93_MODE else 'jit-dispatch-ab'
+    business_smoke = args.business_ep16 or args.business_ep32
     tool = '/home/c00996840/ai/ArcVexa/.arcvexa/toolchains/gcc13'
     libs = tool + '/lib:/home/anaconda3/envs/arc-vexa/lib:' + cann + '/lib64:/usr/lib64:/usr/local/Ascend/driver/lib64/driver:/usr/local/Ascend/driver/lib64/common'
     command = ['bash', '-c', 'source "$1" >/dev/null || exit $?; shift; exec "$@"', 'exp-dispatch-node', cann + '/set_env.sh',
@@ -85,9 +88,11 @@ def main():
                python, '-B', '-m', 'torch.distributed.run', '--nnodes=' + str(args.nnodes), '--nproc-per-node=8',
                '--node-rank=' + str(args.node_rank), '--master-addr=' + args.master, '--master-port=' + str(args.port),
                '--max-restarts=0', str(base / 'dispatch_ab_bench.py'), '--run-id', args.run_id, '--output', str(output),
-               '--warmup', '1' if args.business_ep16 else '3', '--iterations', '2' if args.business_ep16 else '20', '--profile-kernels']
+               '--warmup', '1' if business_smoke else '3', '--iterations', '2' if business_smoke else '20', '--profile-kernels']
     if args.business_ep16:
         command += ['--allow-ep16']
+    if args.business_ep32:
+        command += ['--allow-ep32']
     if args.hccl_npu_socket_port_range is not None:
         command.insert(command.index(python), 'HCCL_NPU_SOCKET_PORT_RANGE=' + args.hccl_npu_socket_port_range)
         report['hccl_npu_socket_port_range'] = args.hccl_npu_socket_port_range

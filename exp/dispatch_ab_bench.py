@@ -27,7 +27,7 @@ def loaded_runtime_libraries(expected_root):
 
 
 def balanced_routes(rank, world):
-    assert world in (8, 16, 64) and 0 <= rank < world
+    assert world in (8, 16, 32, 64) and 0 <= rank < world
     return [[(r % world) * 6 + (r // world) % 6
              for r in range(rank * 24 + token * 6, rank * 24 + token * 6 + 6)] for token in range(4)]
 
@@ -42,6 +42,7 @@ def main():
     parser.add_argument('--expert-alignment', type=int, default=256, help='专家输出行对齐，默认 256，与 PR baseline 一致')
     parser.add_argument('--profile-kernels', action='store_true', help='采集逐任务 profiler CSV，默认关闭')
     parser.add_argument('--allow-ep16', action='store_true', help='显式允许两机 16 卡诊断；默认仅允许已有 8/64 卡用例')
+    parser.add_argument('--allow-ep32', action='store_true', help='显式允许四机 32 卡诊断；默认仅允许已有 8/64 卡用例')
     parser.add_argument('--backend-site', type=Path,
                         default=Path('/home/c00996840/ai/exp/.exp-validation/dispatch-backend/site'),
                         help='预期的后端安装目录，默认原 CANN 9.2 隔离安装')
@@ -53,7 +54,7 @@ def main():
     assert args.iterations > 0 and args.warmup >= 0 and args.expert_alignment > 0
     assert not args.preload_opapi or args.expected_runtime_root is not None
     rank, local, world = (int(os.environ[name]) for name in ('RANK', 'LOCAL_RANK', 'WORLD_SIZE'))
-    assert (world in (8, 64) or (world == 16 and args.allow_ep16)) and 0 <= local < 8
+    assert (world in (8, 64) or (world == 16 and args.allow_ep16) or (world == 32 and args.allow_ep32)) and 0 <= local < 8
     args.output.mkdir(parents=True, exist_ok=True)
     path = args.output / ('rank-' + str(rank) + '.json')
     assert not path.exists(), 'existing_rank_result_no_replay'
