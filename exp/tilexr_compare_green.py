@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import re
 import signal
+import shutil
 import subprocess
 import sys
 
@@ -16,9 +17,9 @@ def main():
     args = parser.parse_args()
     options = json.loads(args.args_file.read_text(encoding='utf-8'))
     assert isinstance(options, dict) and {'action', 'commit'} <= set(options), 'missing_action_or_commit'
-    assert options['action'] in ('prepare', 'single-host', 'two-host', 'eight-host',
+    assert options['action'] in ('prepare', 'inspect-prepare', 'single-host', 'two-host', 'eight-host',
                                  'status-single-host', 'status-two-host', 'status-eight-host'), 'invalid_stage_action'
-    allowed = {'action', 'commit'} if options['action'] == 'prepare' else {'action', 'commit', 'reuse'}
+    allowed = {'action', 'commit'} if options['action'] in ('prepare', 'inspect-prepare') else {'action', 'commit', 'reuse'}
     assert set(options) <= allowed, 'invalid_stage_fields'
     assert isinstance(options.get('reuse', False), bool), 'reuse_must_be_boolean'
     assert isinstance(options['commit'], str) and re.fullmatch(r'[0-9a-f]{40}', options['commit']), 'invalid_commit'
@@ -39,17 +40,23 @@ def main():
     old_handlers = {sig: signal.signal(sig, interrupted) for sig in (signal.SIGINT, signal.SIGTERM)}
     with dated.open('xb') as log:
         try:
-            context = json.loads((base / 'arcvexa-green-deploy-context.json').read_text(encoding='utf-8'))
-            key = next((path for path in (Path(context['private_key_path']).parent / 'npass_id_rsa',
+            context_path = base / 'arcvexa-green-deploy-context.json'
+            context = json.loads(context_path.read_text(encoding='utf-8')) if context_path.is_file() else {}
+            ssh = context.get('ssh') or shutil.which('ssh')
+            assert ssh is not None, 'missing_preexisting_ssh_client'
+            key_parent = Path(context['private_key_path']).parent if context.get('private_key_path') else Path.home() / '.ssh'
+            key = next((path for path in (key_parent / 'npass_id_rsa',
                 base / 'npass_id_rsa', Path.home() / '.ssh/npass_id_rsa', Path.home() / 'npass_id_rsa')
                 if path.is_file()), None)
             assert key is not None, 'missing_preexisting_ssh_key'
             env = dict(os.environ)
-            env['PATH'] = str(Path(context['ssh']).parent) + os.pathsep + env.get('PATH', '')
+            env['PATH'] = str(Path(ssh).parent) + os.pathsep + env.get('PATH', '')
             scripts = Path(__file__).resolve().parent
             prefix_source = 'OPTIONS=' + repr(options) + '\n'
             if options['action'] == 'prepare':
                 filename, timeout = 'tilexr_compare_prepare_remote.py', 2100
+            elif options['action'] == 'inspect-prepare':
+                filename, timeout = 'tilexr_compare_inspect_remote.py', 120
             else:
                 filename = 'tilexr_compare_stage_remote.py'
                 timeout = 240 if options['action'].startswith('status-') else 2400
@@ -58,7 +65,7 @@ def main():
                     ('STATUS_SOURCE', scripts.parent / 'arcvexa/diagnostics/check_npu_status.py')]:
                     prefix_source += name + '=' + repr(path.read_text(encoding='utf-8')) + '\n'
             source = prefix_source.encode() + (scripts / filename).read_bytes()
-            process = subprocess.Popen([context['ssh'], '-i', str(key), '-o', 'IdentitiesOnly=yes',
+            process = subprocess.Popen([ssh, '-i', str(key), '-o', 'IdentitiesOnly=yes',
                 '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=12', '-o', 'StrictHostKeyChecking=accept-new',
                 'root@141.61.54.180', 'python3 -B -'], stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE, stderr=log, env=env)
