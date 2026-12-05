@@ -37,15 +37,20 @@ PORT = 48500
 DEVICE_BARRIER_MATRIX = False
 
 
-def configure_rank_groups(revision, tree, device_barrier=False):
+def configure_rank_groups(revision, tree, device_barrier=False, large_batch=False):
     global REVISION, TREE, BRANCH, ROOT, REMOTE, MATRIX, CASES, RUN_TIMEOUT, PORT
     global DEVICE_BARRIER_MATRIX
     assert re.fullmatch(r"[0-9a-f]{40}", revision) and re.fullmatch(r"[0-9a-f]{40}", tree)
+    assert not large_batch or device_barrier
     REVISION, TREE = revision, tree
     BRANCH = "codex/urma-hidden5120-scale160-followup"
     ROOT = Path.cwd() / "urma-bench" / REVISION / "pod-hidden5120-rank-groups-single"
     REMOTE = "/tmp/mega-moe-ceab9981-rank-groups-single-" + REVISION[:8]
     batch_sizes = (64, 128, 32, 256) if device_barrier else (256, 512, 1024)
+    if large_batch:
+        batch_sizes = (512, 1024)
+        ROOT = ROOT.with_name("pod-hidden5120-rank-groups-large")
+        REMOTE = "/tmp/mega-moe-ceab9981-rank-groups-large-" + REVISION[:8]
     DEVICE_BARRIER_MATRIX = device_barrier
     modes = ("none", "global") if device_barrier else ("global", "card")
     MATRIX = [*MATRIX[:MATRIX.index("--bs")], "--bs", *(str(bs) for bs in batch_sizes),
@@ -58,6 +63,8 @@ def configure_rank_groups(revision, tree, device_barrier=False):
     ]
     RUN_TIMEOUT = len(CASES) * (CASE_TIMEOUT + 5) + 30
     PORT = 49100 if device_barrier else 48650
+    if large_batch:
+        PORT = 49200
 
 
 def emit(data):
@@ -191,10 +198,12 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--args-file", type=Path)
     args = parser.parse_args()
+    large_batch = False
     if args.args_file:
         options = read_json(args.args_file)
         if options:
-            configure_rank_groups(options["revision"], options["tree"], options.get("device_barrier", False))
+            large_batch = options.get("large_batch", False)
+            configure_rank_groups(options["revision"], options["tree"], options.get("device_barrier", False), large_batch)
     logging.disable(logging.CRITICAL)
     ROOT.mkdir(parents=True, exist_ok=True)
     previous = Path.cwd().parent / "9892bfb4-9139-485f-b1c8-82657febd9e8"
@@ -204,21 +213,33 @@ def main():
     try:
         clients = connect_hosts(connected)
         bootstrap = credentials()[0][0]
-        stage = "build"
-        dependency_source = BASELINE_SOURCE if "--rank-sync" in MATRIX else None
-        if build(clients[0], revision=REVISION, tree=TREE, branch=BRANCH, remote=REMOTE, root=ROOT,
-                 build_kind="sgl", dependency_source=dependency_source):
-            raise RuntimeError("SGL_BUILD_FAILED")
-        stage = "deploy"
-        report = read_json(ROOT / "host0-build.stdout.json")
-        digest = report["builds"][0]["archive_sha256"]
-        archive = ROOT / "sgl-runtime.tar.gz"
-        with clients[0].open_sftp() as sftp:
-            sftp.get_channel().settimeout(45)
-            sftp.get(f"{REMOTE}/{archive.name}", str(archive))
+        if large_batch:
+            stage = "reuse_build"
+            prior = ROOT.with_name("pod-hidden5120-rank-groups-single")
+            report = read_json(prior / "host0-build.stdout.json")
+            assert report["revision"] == REVISION and report["tree"] == TREE and report["status"] == "PASS"
+            digest = report["builds"][0]["archive_sha256"]
+            archive = prior / "sgl-runtime.tar.gz"
+            (ROOT / "host0-build.stdout.json").write_text(json.dumps(report), encoding="utf-8")
+            targets = clients
+        else:
+            stage = "build"
+            dependency_source = BASELINE_SOURCE if "--rank-sync" in MATRIX else None
+            if build(clients[0], revision=REVISION, tree=TREE, branch=BRANCH, remote=REMOTE, root=ROOT,
+                     build_kind="sgl", dependency_source=dependency_source):
+                raise RuntimeError("SGL_BUILD_FAILED")
+            stage = "deploy"
+            report = read_json(ROOT / "host0-build.stdout.json")
+            digest = report["builds"][0]["archive_sha256"]
+            archive = ROOT / "sgl-runtime.tar.gz"
+            with clients[0].open_sftp() as sftp:
+                sftp.get_channel().settimeout(45)
+                sftp.get(f"{REMOTE}/{archive.name}", str(archive))
+            targets = clients[1:]
         assert sha256(archive.read_bytes()).hexdigest() == digest
+        stage = "deploy"
         with ThreadPoolExecutor(max_workers=8) as pool:
-            list(pool.map(lambda client: deploy(client, archive, digest), clients[1:]))
+            list(pool.map(lambda client: deploy(client, archive, digest), targets))
             stage = "wait_for_cards"
             check_idle(clients, wait_seconds=900)
             stage = "benchmark"
@@ -230,6 +251,13 @@ def main():
         rows = collect(clients[0], nodes)
         report = {"revision": REVISION, "expected": len(CASES), "passed": len(rows),
                   "node_exit_codes": [code for code, _ in nodes]}
+        if large_batch:
+            report["elapsed_us"] = []
+            for index, *_ in rows:
+                result = read_json(ROOT / "results" / f"{index:02}.json")
+                assert result["timing"] == "same_stream_acl_events_max_rank"
+                elapsed = result["slowest_rank_us"]
+                report["elapsed_us"].append([index, round(elapsed["mean"], 6), round(elapsed["p50"], 6)])
         (ROOT / "summary.json").write_text(json.dumps({"summary": report, "cases": rows}), encoding="utf-8")
         if "--rank-sync" in MATRIX:
             report["cases"] = rows
