@@ -5,7 +5,7 @@ with tarfile.open(fileobj=io.BytesIO(data),mode='r:gz') as tar:
  members=tar.getmembers();assert all(not pathlib.PurePosixPath(x.name).is_absolute() and '..' not in pathlib.PurePosixPath(x.name).parts and (x.isfile() or x.isdir()) for x in members)
  for member in members:
   dest=D/member.name
-  assert dest.resolve().is_relative_to(D.resolve()),'Unsafe member path'
+  assert str(dest.resolve()).startswith(str(D.resolve())+'/'),'Unsafe member path'
   if member.isdir():dest.mkdir(parents=True,exist_ok=True)
   else:
    dest.parent.mkdir(parents=True,exist_ok=True)
