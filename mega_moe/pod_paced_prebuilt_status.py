@@ -29,6 +29,23 @@ def main():
               'execution': {k: state.get(k) for k in ('status', 'exit_code')},
               'failure': read(root / 'failure.json'), 'deployed': read(root / 'deploy.json'),
               'launched': (root / 'launch.json').exists(), 'node_exit_codes': read(root / 'node-exits.json')}
+    execution_dir = Path.cwd() / 'runs' / task / str(iteration) / 'execution'
+    connection_records = []
+    for path in (execution_dir / 'stdout.log', execution_dir.parent / 'stdout.log'):
+        if not path.is_file():
+            continue
+        for line in path.read_text(encoding='utf-8', errors='replace').splitlines():
+            try:
+                record = json.loads(line)
+            except ValueError:
+                continue
+            if 'ssh_auth' in record:
+                auth = record['ssh_auth']
+                connection_records.append({key: auth[key] for key in
+                    ('host_index', 'status', 'error_type', 'reason') if key in auth})
+            elif 'connect_failures' in record:
+                report['connect_failures'] = record['connect_failures']
+    report['connection_records'] = connection_records[-24:]
     if label == 'pod-paced-build':
         report['build'] = read(root / 'host0-build.stdout.json')
     else:
