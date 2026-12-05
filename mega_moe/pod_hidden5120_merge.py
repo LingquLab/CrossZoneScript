@@ -34,20 +34,30 @@ CASES = [
 CASE_TIMEOUT = 300
 RUN_TIMEOUT = len(CASES) * (CASE_TIMEOUT + 5) + 30
 PORT = 48500
+DEVICE_BARRIER_MATRIX = False
 
 
-def configure_rank_groups(revision, tree):
+def configure_rank_groups(revision, tree, device_barrier=False):
     global REVISION, TREE, BRANCH, ROOT, REMOTE, MATRIX, CASES, RUN_TIMEOUT, PORT
+    global DEVICE_BARRIER_MATRIX
     assert re.fullmatch(r"[0-9a-f]{40}", revision) and re.fullmatch(r"[0-9a-f]{40}", tree)
     REVISION, TREE = revision, tree
     BRANCH = "codex/urma-hidden5120-scale160-followup"
     ROOT = Path.cwd() / "urma-bench" / REVISION / "pod-hidden5120-rank-groups-single"
     REMOTE = "/tmp/mega-moe-ceab9981-rank-groups-single-" + REVISION[:8]
-    MATRIX = [*MATRIX[:MATRIX.index("--builders")], "--builders", "single",
-              "--packs", "1", "--rank-sync", "global", "card"]
-    CASES = [f"{name}-rank-sync-{sync}" for name in CASES if "-single-k1-" in name for sync in ("global", "card")]
+    batch_sizes = (64, 128, 32, 256) if device_barrier else (256, 512, 1024)
+    DEVICE_BARRIER_MATRIX = device_barrier
+    modes = ("none", "global") if device_barrier else ("global", "card")
+    MATRIX = [*MATRIX[:MATRIX.index("--bs")], "--bs", *(str(bs) for bs in batch_sizes),
+              "--directions", "read", "write", "--builders", "single", "--packs", "1",
+              "--rank-sync", *modes]
+    CASES = [
+        f"clos_fullmesh-bs{bs}-{direction}-single-k1-db16-qp16_8-expert_peer-direct-sq0"
+        + (f"-rank-sync-{sync}" if sync != "none" else "")
+        for bs, direction, sync in product(batch_sizes, ("read", "write"), modes)
+    ]
     RUN_TIMEOUT = len(CASES) * (CASE_TIMEOUT + 5) + 30
-    PORT = 48650
+    PORT = 49100 if device_barrier else 48650
 
 
 def emit(data):
@@ -113,7 +123,7 @@ def collect(client, nodes, results_dir="results", recover=False):
             if passed != 8:
                 emit({"index": index, "case": name, "passed_nodes": passed})
                 continue
-            path = per_case / (f"{index:02}.json" if "-rank-sync-" in name else f"{name}.json")
+            path = per_case / (f"{index:02}.json" if "--rank-sync" in MATRIX else f"{name}.json")
             try:
                 with sftp.open(f"{REMOTE}/{results_dir}/{name}/result.json", "rb") as stream:
                     result = json.load(stream)
@@ -122,7 +132,7 @@ def collect(client, nodes, results_dir="results", recover=False):
                 assert len(ledger) == 64
                 stats = result["bandwidth_gb_s_per_rank"]
                 case = result["case"]
-                if case.get("rank_sync") in ("global", "card"):
+                if DEVICE_BARRIER_MATRIX or case.get("rank_sync") in ("global", "card"):
                     row = grouped_result(index, name, result)
                     path.write_text(json.dumps(result), encoding="utf-8")
                     verified.append(row)
@@ -151,19 +161,28 @@ def collect(client, nodes, results_dir="results", recover=False):
 def grouped_result(index, name, result):
     case = result["case"]
     sync = case["rank_sync"]
+    suffix = f"-rank-sync-{sync}" if sync != "none" else ""
     assert name == (f"clos_fullmesh-bs{case['bs']}-{case['direction']}-single-k1-db16-"
-                    f"qp16_8-expert_peer-direct-sq0-rank-sync-{sync}")
+                    f"qp16_8-expert_peer-direct-sq0{suffix}")
     assert result["alignment"] == "sleep_at_same_stream"
     assert (case["scenario"], case["builder"], case["pack"], case["batch"], case["six"], case["two"],
             case["scope"], case["layout"]) == ("clos_fullmesh", "single", 1, 16, 16, 8, "expert_peer", "direct")
-    phases = result["phases"]
-    assert [phase["name"] for phase in phases] == ["intra_group", "inter_group"]
-    assert phases[1]["payload_bytes"]["fullmesh"] == 0
     payload = result["payload_bytes"]["total"]
-    assert sum(phase["payload_bytes"]["total"] for phase in phases) == payload
+    assert payload == 63 * 6 * case["bs"] * (5280 if case["direction"] == "read" else 10240)
+    phases = result.get("phases", [])
+    if sync == "none":
+        assert DEVICE_BARRIER_MATRIX and not phases
+    else:
+        assert [phase["name"] for phase in phases] == ["intra_group", "inter_group"]
+        assert phases[1]["payload_bytes"]["fullmesh"] == 0
+        assert sum(phase["payload_bytes"]["total"] for phase in phases) == payload
     phase_means = [round(phase["bandwidth_gb_s_per_rank"]["total"]["mean"], 6) for phase in phases
                    if "bandwidth_gb_s_per_rank" in phase]
-    assert len(phase_means) == (2 if sync == "global" else 0)
+    barrier = result.get("phase_barrier")
+    assert barrier is None or (sync == "global" and barrier == "device_all_to_all")
+    if DEVICE_BARRIER_MATRIX:
+        assert (barrier == "device_all_to_all") == (sync == "global")
+    assert len(phase_means) == (2 if sync == "global" and barrier is None else 0)
     mean = result["bandwidth_gb_s_per_rank"]["total"]["mean"]
     return [index, round(mean, 6), payload, *phase_means]
 
@@ -175,7 +194,7 @@ def main():
     if args.args_file:
         options = read_json(args.args_file)
         if options:
-            configure_rank_groups(options["revision"], options["tree"])
+            configure_rank_groups(options["revision"], options["tree"], options.get("device_barrier", False))
     logging.disable(logging.CRITICAL)
     ROOT.mkdir(parents=True, exist_ok=True)
     previous = Path.cwd().parent / "9892bfb4-9139-485f-b1c8-82657febd9e8"
