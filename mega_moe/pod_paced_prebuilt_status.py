@@ -31,6 +31,7 @@ def main():
               'launched': (root / 'launch.json').exists(), 'node_exit_codes': read(root / 'node-exits.json')}
     execution_dir = Path.cwd() / 'runs' / task / str(iteration) / 'execution'
     connection_records = []
+    execution_stages = []
     for path in (execution_dir / 'stdout.log', execution_dir.parent / 'stdout.log'):
         if not path.is_file():
             continue
@@ -43,9 +44,13 @@ def main():
                 auth = record['ssh_auth']
                 connection_records.append({key: auth[key] for key in
                     ('host_index', 'status', 'error_type', 'reason') if key in auth})
+            elif 'stage' in record:
+                execution_stages.append({key: record[key] for key in
+                    ('stage', 'revision', 'exit', 'stderr_bytes', 'error_type') if key in record})
             elif 'connect_failures' in record:
                 report['connect_failures'] = record['connect_failures']
     report['connection_records'] = connection_records[-24:]
+    report['execution_stages'] = execution_stages[-8:]
     build_root = root.with_name('pod-paced-build')
     report['build_delivery_failure'] = read(build_root / 'delivery-failure.json')
     report['source_prepared'] = (build_root / 'source-manifest.json').exists()

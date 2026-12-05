@@ -4,6 +4,7 @@ import json
 import logging
 from pathlib import Path
 import re
+import shlex
 import sys
 from pod_ep64_mte_read import connect_hosts
 
@@ -11,7 +12,7 @@ from pod_ep64_mte_read import connect_hosts
 def signals(raw):
     lines = raw.decode('utf-8', errors='replace').splitlines()
     return [line[:500] for line in lines if re.search(
-        r'\b\w*(?:Error|Exception):|error:|fatal error:|No such file|Permission denied|Killed|timed out|No space left', line)][:6]
+        r'\b\w*(?:Error|Exception):|error:|fatal error:|CMake Error|No such file|Permission denied|Killed|timed out|No space left', line)][:6]
 
 
 def main():
@@ -44,6 +45,25 @@ def main():
     remote = '/tmp/mega-moe-ceab9981-paced-build-' + revision[:8]
     try:
         client = connect_hosts(connected, (4,))[0]
+        probe = """import json,os,subprocess,sys
+root=sys.argv[1]
+rows=[]
+for line in subprocess.check_output(['ps','-eo','pid=,ppid=,etimes=,comm=,args='],text=True).splitlines():
+ fields=line.split(None,4)
+ if len(fields)!=5: continue
+ pid,ppid,seconds,comm,args=fields
+ if int(pid)==os.getpid() or root not in args: continue
+ if comm not in ('python3','python','timeout','cmake','bisheng','c++','g++','cc1plus'): continue
+ rows.append({'pid':int(pid),'ppid':int(ppid),'elapsed_seconds':int(seconds),'program':comm})
+print(json.dumps({'owned_build_processes':rows}))
+"""
+        stdin, stdout, stderr = client.exec_command(shlex.join(['python3', '-c', probe, remote]), timeout=30)
+        stdin.close()
+        raw, errors = stdout.read(16384), stderr.read(4096)
+        result['process_query_exit'] = stdout.channel.recv_exit_status()
+        result['process_query_errors'] = signals(errors)
+        if raw:
+            result.update(json.loads(raw))
         with client.open_sftp() as sftp:
             sftp.get_channel().settimeout(30)
             for name in ('source-manifest.json', 'build-summary.json', 'build-logs/off-configure.log',
@@ -57,6 +77,8 @@ def main():
                     result['remote'][name] = {'exists': False}
                     continue
                 row = {'exists': True, 'bytes': size, 'signals': signals(raw)}
+                if name == 'build-logs/off-sgl-configure.log':
+                    row['configuration_tail'] = [line[:400] for line in raw.decode('utf-8', errors='replace').splitlines()[-12:]]
                 if name.endswith('.json'):
                     try:
                         value = json.loads(raw)
