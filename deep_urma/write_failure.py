@@ -13,10 +13,25 @@ from build_via_bridge import HOST, REVISION
 def main():
     logging.disable(logging.CRITICAL)
     sys.path.insert(0,str(Path.cwd().parent/'9892bfb4-9139-485f-b1c8-82657febd9e8'/'urma-bench'/'ssh-deps'))
+    root=Path.cwd()/'deep-urma-functional'/REVISION
+    saved={}
+    for name in ('container-build-result.json','write-k1-result.json'):
+        p=root/name
+        saved[name]=json.loads(p.read_text(encoding='utf-8')) if p.is_file() else {'found':False}
     code=r'''import json,re
 from pathlib import Path
 p=Path(HOST)/'write-k1-launch.log'
+build_summary=Path(HOST)/'build-summary.json'
+if not p.is_file() and build_summary.is_file():
+    build=json.loads(build_summary.read_text())
+    stage=build.get('stage')
+    names={'source_fetch':['clone','fetch','checkout'],'submodules':['submodules'],
+           'wheel_build':['wheel'],'isolated_install':['install'],'import_api':['import']}.get(stage,[])
+    candidates=[Path(HOST)/'logs'/(name+'.log') for name in names]
+    existing=[path for path in candidates if path.is_file()]
+    if existing:p=existing[-1]
 report={'log_found':p.is_file()}
+report['log_name']=p.name
 if p.is_file():
     size=p.stat().st_size
     with p.open('rb') as f:
@@ -59,9 +74,8 @@ print(json.dumps(report))
             with connect_recovery(node,[]) as client:row.update(remote(client,code,25))
         except Exception as exc:row['collection_error']=type(exc).__name__
         rows.append(row)
-    root=Path.cwd()/'deep-urma-functional'/REVISION
     (root/'write-k1-failure-evidence.json').write_text(json.dumps(rows,indent=2),encoding='utf-8')
-    print(json.dumps({'revision':REVISION,'nodes':rows}),flush=True)
+    print(json.dumps({'revision':REVISION,'saved_reports':saved,'nodes':rows}),flush=True)
     return 0 if all('collection_error' not in row for row in rows) else 2
 
 
