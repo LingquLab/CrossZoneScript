@@ -35,11 +35,13 @@ CASE_TIMEOUT = 300
 RUN_TIMEOUT = len(CASES) * (CASE_TIMEOUT + 5) + 30
 PORT = 48500
 DEVICE_BARRIER_MATRIX = False
+HIDDEN_SWEEP = False
 
 
-def configure_rank_groups(revision, tree, device_barrier=False, large_batch=False):
+def configure_rank_groups(revision, tree, device_barrier=False, large_batch=False, hidden_sweep=False):
     global REVISION, TREE, BRANCH, ROOT, REMOTE, MATRIX, CASES, RUN_TIMEOUT, PORT
-    global DEVICE_BARRIER_MATRIX
+    global DEVICE_BARRIER_MATRIX, HIDDEN_SWEEP
+    HIDDEN_SWEEP = hidden_sweep
     assert re.fullmatch(r"[0-9a-f]{40}", revision) and re.fullmatch(r"[0-9a-f]{40}", tree)
     assert not large_batch or device_barrier
     REVISION, TREE = revision, tree
@@ -61,10 +63,25 @@ def configure_rank_groups(revision, tree, device_barrier=False, large_batch=Fals
         + (f"-rank-sync-{sync}" if sync != "none" else "")
         for bs, direction, sync in product(batch_sizes, ("read", "write"), modes)
     ]
+    if hidden_sweep:
+        hidden_sizes = (2048, 2560, 3584, 4096, 5120, 7168, 8192, 10240)
+        ROOT = ROOT.with_name("pod-hidden-size-sweep")
+        REMOTE = "/tmp/mega-moe-ceab9981-hidden-sweep-" + REVISION[:8]
+        MATRIX = [*MATRIX[:MATRIX.index("--bs")], "--bs", "64", "128",
+                  "--directions", "read", "write", "--builders", "single", "--packs", "1",
+                  "--hidden", *(str(h) for h in hidden_sizes), "--rank-sync", "none", "card"]
+        CASES = [
+            f"clos_fullmesh-bs{bs}-{direction}-single-k1-db16-qp16_8-expert_peer-direct-sq0"
+            + ("-rank-sync-card" if sync == "card" else "")
+            + (f"-h{hidden}" if hidden != 5120 else "")
+            for bs, direction, hidden, sync in product((64, 128), ("read", "write"), hidden_sizes, ("none", "card"))
+        ]
     RUN_TIMEOUT = len(CASES) * (CASE_TIMEOUT + 5) + 30
     PORT = 49100 if device_barrier else 48650
     if large_batch:
         PORT = 49200
+    if hidden_sweep:
+        PORT = 49300
 
 
 def emit(data):
@@ -139,7 +156,7 @@ def collect(client, nodes, results_dir="results", recover=False):
                 assert len(ledger) == 64
                 stats = result["bandwidth_gb_s_per_rank"]
                 case = result["case"]
-                if DEVICE_BARRIER_MATRIX or case.get("rank_sync") in ("global", "card"):
+                if HIDDEN_SWEEP or DEVICE_BARRIER_MATRIX or case.get("rank_sync") in ("global", "card"):
                     row = grouped_result(index, name, result)
                     path.write_text(json.dumps(result), encoding="utf-8")
                     verified.append(row)
@@ -169,16 +186,19 @@ def grouped_result(index, name, result):
     case = result["case"]
     sync = case["rank_sync"]
     suffix = f"-rank-sync-{sync}" if sync != "none" else ""
+    hidden = case.get("hidden", 5120)
+    if hidden != 5120:
+        suffix += f"-h{hidden}"
     assert name == (f"clos_fullmesh-bs{case['bs']}-{case['direction']}-single-k1-db16-"
                     f"qp16_8-expert_peer-direct-sq0{suffix}")
     assert result["alignment"] == "sleep_at_same_stream"
     assert (case["scenario"], case["builder"], case["pack"], case["batch"], case["six"], case["two"],
             case["scope"], case["layout"]) == ("clos_fullmesh", "single", 1, 16, 16, 8, "expert_peer", "direct")
     payload = result["payload_bytes"]["total"]
-    assert payload == 63 * 6 * case["bs"] * (5280 if case["direction"] == "read" else 10240)
+    assert payload == 63 * 6 * case["bs"] * (hidden + hidden // 32 if case["direction"] == "read" else 2 * hidden)
     phases = result.get("phases", [])
     if sync == "none":
-        assert DEVICE_BARRIER_MATRIX and not phases
+        assert (DEVICE_BARRIER_MATRIX or HIDDEN_SWEEP) and not phases
     else:
         assert [phase["name"] for phase in phases] == ["intra_group", "inter_group"]
         assert phases[1]["payload_bytes"]["fullmesh"] == 0
@@ -199,11 +219,14 @@ def main():
     parser.add_argument("--args-file", type=Path)
     args = parser.parse_args()
     large_batch = False
+    hidden_sweep = False
     if args.args_file:
         options = read_json(args.args_file)
         if options:
             large_batch = options.get("large_batch", False)
-            configure_rank_groups(options["revision"], options["tree"], options.get("device_barrier", False), large_batch)
+            hidden_sweep = options.get("hidden_sweep", False)
+            configure_rank_groups(options["revision"], options["tree"], options.get("device_barrier", False),
+                                  large_batch, hidden_sweep)
     logging.disable(logging.CRITICAL)
     ROOT.mkdir(parents=True, exist_ok=True)
     previous = Path.cwd().parent / "9892bfb4-9139-485f-b1c8-82657febd9e8"
@@ -241,7 +264,7 @@ def main():
         with ThreadPoolExecutor(max_workers=8) as pool:
             list(pool.map(lambda client: deploy(client, archive, digest), targets))
             stage = "wait_for_cards"
-            check_idle(clients, wait_seconds=900)
+            check_idle(clients, wait_seconds=7200 if hidden_sweep else 900)
             stage = "benchmark"
             with (ROOT / "launch.json").open("x", encoding="utf-8") as marker:
                 json.dump({"revision": REVISION, "cases": CASES}, marker)
@@ -251,7 +274,7 @@ def main():
         rows = collect(clients[0], nodes)
         report = {"revision": REVISION, "expected": len(CASES), "passed": len(rows),
                   "node_exit_codes": [code for code, _ in nodes]}
-        if large_batch:
+        if large_batch or hidden_sweep:
             report["elapsed_us"] = []
             report["barrier_us"] = []
             for index, *_ in rows:
