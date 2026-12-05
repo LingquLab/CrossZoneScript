@@ -4,6 +4,7 @@ import concurrent.futures
 import json
 from pathlib import Path
 import subprocess
+import time
 
 parser=argparse.ArgumentParser();parser.add_argument('--args-file',type=Path,required=True)
 cfg=json.loads(parser.parse_args().args_file.read_text(encoding='utf-8'))
@@ -23,10 +24,34 @@ python3 - "$@" <<'REMOTE_PY'
 '''+script+'\nREMOTE_PY\n'
 record={'revision':state['revision'],'bs':bs,'status':'RUNNING','attempt':attempt,'hosts':state['hosts']}
 receipt.write_text(json.dumps(record),encoding='utf-8')
+probe_code="""import concurrent.futures,json,re,subprocess
+
+def probe(i):
+ p=subprocess.run(['npu-smi','info','-t','proc-mem','-i',str(i)],capture_output=True,text=True,timeout=10)
+ return {'device':i,'state':'idle' if p.returncode==0 and 'No process in device.' in p.stdout else 'busy_or_unknown','detail':p.stdout.strip()[:500],'error':p.stderr.strip()[:200]}
+with concurrent.futures.ThreadPoolExecutor(max_workers=16) as pool: rows=list(pool.map(probe,range(16)))
+print(json.dumps(rows,separators=(',',':')))
+"""
+def occupancy(host):
+ p=subprocess.run(['ssh','-o','BatchMode=yes','-o','ConnectTimeout=10','root@'+host,'python3 -'],input=probe_code.encode(),capture_output=True,timeout=25)
+ return {'host':host,'devices':json.loads(p.stdout) if p.returncode==0 else [],'exit':p.returncode}
+deadline=time.monotonic()+120
+while True:
+ with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+  devices=list(pool.map(occupancy,('90.90.93.188','90.90.93.79')))
+ record['occupancy']=devices
+ receipt.write_text(json.dumps(record),encoding='utf-8')
+ if all(r['exit']==0 and len(r['devices'])==16 and all(d['state']=='idle' for d in r['devices']) for r in devices): break
+ if time.monotonic()>=deadline:
+  record['status']='BLOCKED'
+  receipt.write_text(json.dumps(record),encoding='utf-8')
+  print(json.dumps(record,separators=(',',':')))
+  raise SystemExit(1)
+ time.sleep(5)
 def run(item):
     index,host=item;root=state['hosts'][host]['root']
     p=subprocess.run(['ssh','-o','BatchMode=yes','-o','ConnectTimeout=10','root@'+host,
-                      f'bash -s -- {root} {index} {bs} '+state['revision']],input=remote.encode('utf-8'),capture_output=True,timeout=850)
+                      f'bash -s -- {root} {index} {bs} '+state['revision']+' '+str(attempt)],input=remote.encode('utf-8'),capture_output=True,timeout=850)
     Path(f'single-bs{bs}{suffix}-host{index}.stdout').write_bytes(p.stdout)
     Path(f'single-bs{bs}{suffix}-host{index}.stderr').write_bytes(p.stderr)
     return {'host':host,'exit':p.returncode,'summary':json.loads(p.stdout) if p.returncode==0 else {'error':p.stderr.decode('utf-8',errors='replace')[-500:]}}

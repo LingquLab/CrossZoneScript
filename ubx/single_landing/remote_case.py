@@ -9,7 +9,9 @@ import subprocess
 import sys
 
 root=Path(sys.argv[1]);index=int(sys.argv[2]);bs=int(sys.argv[3]);revision=sys.argv[4]
-output=root/('results-bs'+str(bs))
+attempt=int(sys.argv[5]) if len(sys.argv)>5 else 1
+suffix=f'-attempt{attempt}' if attempt>=3 else ''
+output=root/(f'results-bs{bs}'+suffix)
 assert not output.exists(),'Read prior result before replaying this case'
 def idle(i):
     p=subprocess.run(['npu-smi','info','-t','proc-mem','-i',str(i)],capture_output=True,text=True,timeout=10)
@@ -24,7 +26,7 @@ command=['python3',str(runner),'--host-index',str(index),'--local-ranks','16','-
          '--nics',*[f'hrn5_{i//2}' for i in range(16)],'--coordinator','90.90.93.188','--port',str(port),
          '--build',str(root/'build'),'--output',str(output),'--bs',str(bs),'--tick-hz','1000000000',
          '--revision',revision,'--profile-mode','full','--measured','50','--clock-install',str(root/'clock-install')]
-with (root/f'bs{bs}-controller.log').open('wb') as log:
+with (root/f'bs{bs}{suffix}-controller.log').open('wb') as log:
     p=subprocess.run(command,stdout=log,stderr=subprocess.STDOUT,timeout=800)
 assert p.returncode==0,'Read controller and rank logs before retrying'
 result=json.loads((output/'host-result.json').read_text())

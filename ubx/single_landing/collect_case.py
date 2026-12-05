@@ -36,7 +36,7 @@ with tarfile.open(archive,'w:gz') as tar:
 print(json.dumps({'archive':str(archive),'sha256':hashlib.sha256(archive.read_bytes()).hexdigest(),'bytes':archive.stat().st_size,'files':len(files)}))
 '''
 def collect(item):
- index,host=item;root=state['hosts'][host]['root'];remote=root+f'/results-bs{bs}'
+ index,host=item;root=state['hosts'][host]['root'];remote=receipt['results'][index]['summary']['output']
  p=subprocess.run(['ssh','-o','BatchMode=yes','-o','ConnectTimeout=10','root@'+host,'python3 - '+remote],input=pack,capture_output=True,text=True,timeout=180)
  assert p.returncode==0,'Read saved server collection failure'
  entry=json.loads(p.stdout)
