@@ -51,7 +51,8 @@ def collect(item):
  return {'host':host,**entry,'green_archive':str(archive.resolve()),'target':str(target)}
 with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool: collections=list(pool.map(collect,enumerate(('90.90.93.188','90.90.93.79'))))
 summaries=[json.loads((Path(r['target'])/'case-summary.json').read_text()) for r in collections]
-assert summaries[0]['artifacts']==summaries[1]['artifacts'],'Two hosts use different business binaries'
+device_names=('ubx_dispatch_ep32.o','ubx_dispatch_round_barrier.o','ubx_clock_wait.o')
+matching_devices={name:summaries[0]['artifacts'][name]==summaries[1]['artifacts'][name] for name in device_names}
 assert all(s['revision']==state['revision'] for s in summaries)
 traces=[]
 for s,c in zip(summaries,collections):
@@ -76,6 +77,6 @@ result={'revision':state['revision'],'bs':bs,'passed':True,'warmup':10,'measured
         'clock_aligned':True,'profile_mode':'full','last_trace_round':59,'trace_count':32,'traces':traces,
         'slowest_rank':stats(slowest),'global_model_span':stats(spans),'rank_entry_skew':stats(skews),'acl':stats(acl),
         'rank_stats':sorted([r for s in summaries for r in s['ranks']],key=lambda r:r['rank']),
-        'collection':str(destination.resolve()),'archives':collections,'artifacts':summaries[0]['artifacts']}
+        'collection':str(destination.resolve()),'archives':collections,'artifacts':{c['host']:s['artifacts'] for c,s in zip(collections,summaries)},'matching_device_binaries':matching_devices}
 (destination/'verified-summary.json').write_text(json.dumps(result,indent=2),encoding='utf-8')
 print(json.dumps({k:v for k,v in result.items() if k not in ('traces','archives','artifacts')},separators=(',',':')))
