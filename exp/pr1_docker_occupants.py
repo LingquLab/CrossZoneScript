@@ -19,7 +19,7 @@ folder=Path('run/scripts')/('pr1-occupants-'+datetime.datetime.now().strftime('%
 folder.mkdir(parents=True)
 def inspect(plan):
     owned=[context['build']['snapshot'],plan['container_repo'],str(Path(plan['host_base'])/'source')]
-        remote='''import concurrent.futures,datetime,json,os,subprocess
+    remote='''import concurrent.futures,datetime,json,os,subprocess
 from pathlib import Path
 scope={'__name__':'pr1_occupants','OWNED_PATHS':OWNED}
 exec(compile(SOURCE,'approved_occupant_inspector','exec'),scope)
