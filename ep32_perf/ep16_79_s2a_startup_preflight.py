@@ -1,7 +1,8 @@
 """Bounded source-fused preflight: occupancy and P04 owned-process absence only."""
 import pathlib,json,os,subprocess
-PREFLIGHT=pathlib.Path('/root/deepep-build-validation/ep16-s2a-startup-planning-4ff6aa1-preflight-host79-v1')
+PREFLIGHT=pathlib.Path('/root/deepep-build-validation/ep16-s2a-startup-planning-4ff6aa1-preflight-host79-v2')
 assert not PREFLIGHT.exists(),'Existing preflight: inspect before repeating build'
+assert not pathlib.Path('/root/deepep-build-validation/ep16-2x8p-4ff6aa1eb3d3-host79-v1').exists(),'Candidate effects appeared after recovery; inspect before build'
 PREFLIGHT.mkdir()
 BASE=pathlib.Path('/root/deepep-build-validation/ep16-2x8p-586caf8b9489-host79-v1')
 def source_fused_idle(name):
