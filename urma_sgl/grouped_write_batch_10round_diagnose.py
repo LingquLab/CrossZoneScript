@@ -91,8 +91,8 @@ print(json.dumps(summary, separators=(',', ':')))
 
 def inspect_node(client, index, start, end):
     sizes = ",".join(map(str, HIDDENS))
-    command = ["timeout", "20", "python3", "-c", INSPECT, build.JOB, sizes, str(index), str(start), str(end)]
-    rc, output, _ = remote_run(client, command, 25)
+    command = ["timeout", "45", "python3", "-c", INSPECT, build.JOB, sizes, str(index), str(start), str(end)]
+    rc, output, _ = remote_run(client, command, 50)
     return {"exit": rc} if rc else json.loads(output)
 
 
@@ -108,6 +108,12 @@ def main():
     start = next(row["utc_epoch"] for row in reversed(events) if row.get("stage") == "running_batch")
     end = events[-1]["utc_epoch"]
     secret = password()
+    index = args.get("node_index")
+    if index is not None:
+        assert type(index) is int and 0 <= index < len(hosts)
+        node = runner.execute(hosts[index], secret, inspect_node, index, start, end)
+        print(json.dumps({"node_index": index, **node}, separators=(",", ":")))
+        return
     with ThreadPoolExecutor(max_workers=8) as pool:
         futures = [pool.submit(runner.execute, host, secret, inspect_node, index, start, end)
                    for index, host in enumerate(hosts)]
