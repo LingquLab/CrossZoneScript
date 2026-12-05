@@ -121,9 +121,13 @@ def main():
     assert python in (PYTHON, "/home/anaconda3/envs/lmy_kimi_a5/bin/python3")
     assert re.fullmatch(r"[0-9a-f]{40}", revision) and re.fullmatch(r"[0-9a-f]{40}", tree)
     mode = options.get("mode", "functional")
-    assert mode in ("functional", "performance")
-    config = {"bs": [32], "warmup": 1, "samples": 1} if mode == "functional" else {
-        "bs": [64, 128], "warmup": 10, "samples": 10}
+    configurations = {
+        "functional": {"bs": [32], "warmup": 1, "samples": 1},
+        "performance": {"bs": [64, 128], "warmup": 10, "samples": 10},
+        "bs512": {"bs": [512], "warmup": 10, "samples": 10},
+    }
+    assert mode in configurations
+    config = configurations[mode]
     expected = len(config["bs"]) * 2
     root = Path.cwd() / "urma-bench" / revision / ("pod-deep-tilexr-" + mode)
     root.mkdir(parents=True, exist_ok=True)
