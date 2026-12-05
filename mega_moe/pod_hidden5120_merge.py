@@ -4,9 +4,11 @@ from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from hashlib import sha256
 from itertools import product
+import argparse
 import json
 import logging
 from pathlib import Path
+import re
 import shlex
 import sys
 
@@ -30,6 +32,18 @@ CASES = [
 ]
 CASE_TIMEOUT = 300
 RUN_TIMEOUT = len(CASES) * (CASE_TIMEOUT + 5) + 30
+
+
+def configure_rank_groups(revision, tree):
+    global REVISION, TREE, BRANCH, ROOT, REMOTE, MATRIX, CASES, RUN_TIMEOUT
+    assert re.fullmatch(r"[0-9a-f]{40}", revision) and re.fullmatch(r"[0-9a-f]{40}", tree)
+    REVISION, TREE = revision, tree
+    BRANCH = "codex/urma-hidden5120-scale160-followup"
+    ROOT = Path.cwd() / "urma-bench" / REVISION / "pod-hidden5120-rank-groups"
+    REMOTE = "/tmp/mega-moe-ceab9981-rank-groups-" + REVISION[:8]
+    MATRIX = [*MATRIX[:MATRIX.index("--packs")], "--packs", "1", "--rank-sync", "global", "card"]
+    CASES = [f"{name}-rank-sync-{sync}" for name in CASES if "-k1-" in name for sync in ("global", "card")]
+    RUN_TIMEOUT = len(CASES) * (CASE_TIMEOUT + 5) + 30
 
 
 def emit(data):
@@ -102,6 +116,19 @@ def collect(client, nodes):
             ledger = result["rank_ledger"]
             assert len(ledger) == 64
             stats = result["bandwidth_gb_s_per_rank"]
+            case = result["case"]
+            if case.get("rank_sync") in ("global", "card"):
+                assert result["alignment"] == "sleep_at_same_stream" and case["pack"] == 1
+                phases = result["phases"]
+                assert [phase["name"] for phase in phases] == ["intra_group", "inter_group"]
+                assert phases[1]["payload_bytes"]["fullmesh"] == 0
+                assert sum(phase["payload_bytes"]["total"] for phase in phases) == result["payload_bytes"]["total"]
+                phase_means = [round(phase["bandwidth_gb_s_per_rank"]["total"]["mean"], 6) for phase in phases
+                               if "bandwidth_gb_s_per_rank" in phase]
+                assert len(phase_means) == (2 if case["rank_sync"] == "global" else 0)
+                verified.append([index, round(stats["total"]["mean"], 6),
+                                 result["payload_bytes"]["total"], *phase_means])
+                continue
             row = {
                 "index": index, **result["case"], "alignment": result["alignment"],
                 "samples": result["samples"], "payload_bytes": result["payload_bytes"],
@@ -117,6 +144,13 @@ def collect(client, nodes):
 
 
 def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--args-file", type=Path)
+    args = parser.parse_args()
+    if args.args_file:
+        options = read_json(args.args_file)
+        if options:
+            configure_rank_groups(options["revision"], options["tree"])
     logging.disable(logging.CRITICAL)
     ROOT.mkdir(parents=True, exist_ok=True)
     previous = Path.cwd().parent / "9892bfb4-9139-485f-b1c8-82657febd9e8"
@@ -151,6 +185,8 @@ def main():
         report = {"revision": REVISION, "expected": len(CASES), "passed": len(rows),
                   "node_exit_codes": [code for code, _ in nodes]}
         (ROOT / "summary.json").write_text(json.dumps({"summary": report, "cases": rows}), encoding="utf-8")
+        if "--rank-sync" in MATRIX:
+            report["cases"] = rows
         emit(report)
         return 0 if len(rows) == len(CASES) and all(code == 0 for code, _ in nodes) else 2
     except Exception as error:
