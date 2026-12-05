@@ -33,6 +33,7 @@ port=$5
 batch_timeout=$6
 lead_ms=$7
 driver=$8
+export TILEXR_WRITE_FP8_SCALE="$9"
 out="$job/batch-$(echo "$hiddens" | tr ',' '_')-$(date +%H%M%S)"
 mkdir -p "$out"
 source "$(cat "$job/cann-path.txt")" > "$out/cann.log" 2>&1
@@ -52,13 +53,14 @@ def check_build(client, digest):
     return {"exit": rc}
 
 
-def run_node(client, index, hiddens_csv, bootstrap, port, batch_timeout, lead_ms):
+def run_node(client, index, hiddens_csv, bootstrap, port, batch_timeout, lead_ms, write_fp8_scale):
     try:
         rc, out, err = remote_run(
             client,
             ["timeout", "--kill-after=10", str(batch_timeout + 30), "flock", "-n",
              JOB + "/matrix.lock", "bash", "-c", REMOTE, "write-batch", JOB,
-             hiddens_csv, str(index), bootstrap, str(port), str(batch_timeout), str(lead_ms), DRIVER],
+             hiddens_csv, str(index), bootstrap, str(port), str(batch_timeout), str(lead_ms), DRIVER,
+             "1" if write_fp8_scale else "0"],
             batch_timeout + 50, output_limit=RESULT_LIMIT + 1,
         )
     except SSH_ERRORS as error:
@@ -113,6 +115,9 @@ def main():
     lead_ms = int(args.get("clock_lead_ms", 30))
     batch_timeout = int(args.get("batch_timeout", 600))
     port = int(args.get("port", 53000))
+    write_fp8_scale = args.get("write_fp8_scale", False)
+    if not isinstance(write_fp8_scale, bool):
+        parser.error("write_fp8_scale 必须为布尔值")
     deadline = time.monotonic() + int(args.get("budget_seconds", 172800))
     assert len(hosts) == len(set(hosts)) == 8
     logging.getLogger("paramiko").disabled = True
@@ -150,7 +155,7 @@ def main():
         hiddens_csv = ",".join(str(h) for h in hiddens)
         t0 = time.monotonic()
         jobs = [pool.submit(run_node, client, index, hiddens_csv,
-                            hosts[0], port, batch_timeout, lead_ms)
+                            hosts[0], port, batch_timeout, lead_ms, write_fp8_scale)
                 for index, client in enumerate(clients)]
         nodes = [job.result() for job in jobs]
     elapsed = round(time.monotonic() - t0, 2)
@@ -171,6 +176,7 @@ def main():
     summary = {"status": "finished" if failed == 0 and all_batch_ok else "partial",
                "elapsed_s": elapsed, "hiddens": hiddens, "passed": passed, "failed": failed,
                "planned": len(hiddens) * len(sweep.CASES), "batch_ok": all_batch_ok,
+               "write_dtype": "fp8_scale" if write_fp8_scale else "bf16",
                "node_errors": {i: node["error"] for i, node in enumerate(nodes) if "error" in node}}
     (STAGE / "results.json").write_text(json.dumps({"summary": summary, "results": merged}, indent=2), encoding="utf-8")
     runner.event(stage="finished_batch", **summary)

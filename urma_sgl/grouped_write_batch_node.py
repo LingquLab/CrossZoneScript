@@ -89,7 +89,8 @@ def main():
         grouped = mode == "group32p"
         case = Case("clos_fullmesh", bs, "write", "single", pack, 16, 48, 16, "expert_peer", "direct", 0)
         fields = {**asdict(case), "routing": "uniform", "rank_group_size": 32 if grouped else 64,
-                  "hidden": hidden, "aiv_cores": 16, "doorbell_unit": "token"}
+                  "hidden": hidden, "aiv_cores": 16, "doorbell_unit": "token",
+                  "write_dtype": "fp8_scale" if env.get("TILEXR_WRITE_FP8_SCALE") == "1" else "bf16"}
         case_key = f"h{hidden}-{bs}-write-{pack}-{mode}"
         short_key = f"{bs}-write-{pack}-{mode}"
         directory = args.output / f"write-hidden-{hidden}" / f"{case.name}-{mode}-h{hidden}"
