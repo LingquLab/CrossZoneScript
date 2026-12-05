@@ -163,9 +163,13 @@ def main():
 
     with ThreadPoolExecutor(max_workers=8) as pool:
         checks = list(pool.map(lambda host: runner.execute(host, secret, check_build), hosts))
+        for i, c in enumerate(checks):
+            if c.get("exit") != 0 and "error" in c:
+                time.sleep(2)
+                checks[i] = runner.execute(hosts[i], secret, check_build)
         failures = [i for i, c in enumerate(checks) if c.get("exit") != 0]
         if failures:
-            print(json.dumps({"status": "build_unavailable", "nodes": failures}, separators=(",", ":")), file=sys.stderr)
+            print(json.dumps({"status": "build_unavailable", "nodes": failures, "checks": checks}, separators=(",", ":")), file=sys.stderr)
             return 1
 
         is_idle, wait_s, last_nodes = wait_all_idle(pool, hosts, secret, deadline, min_run_reserve)
