@@ -13,8 +13,10 @@ from pod_hccl_qualify import ENV
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--args-file", required=True)
-    parser.parse_args()
+    parser.add_argument("--args-file", required=True, type=Path)
+    options = json.loads(parser.parse_args().args_file.read_text(encoding="utf-8"))
+    host_index = options.get("host_index", 0)
+    assert isinstance(host_index, int) and 0 <= host_index < 8
     logging.disable(logging.CRITICAL)
     previous = Path.cwd().parent / "9892bfb4-9139-485f-b1c8-82657febd9e8"
     sys.path.insert(0, str(previous / "urma-bench" / "ssh-deps"))
@@ -39,11 +41,12 @@ try:
  cxx=subprocess.run(['g++','-std=c++20','-fsyntax-only','-x','c++','-'],input='#include <format>\nint main(){auto s=std::format("{}",1);}\n',capture_output=True,text=True,timeout=20)
  format_ok=cxx.returncode==0
 except Exception: format_ok=False
-print(json.dumps({'host_index':0,'sdk':str(sdk),'headers':headers,'acl_binary_api':{name:name in api for name in ('aclrtBinaryLoadFromFile','aclrtBinaryGetFunction','aclrtLaunchKernelWithHostArgs')},'bisheng':(sdk/'bin/bisheng').is_file(),'cxx20_format':format_ok,'python':py,'npu_work_started':False}))
+print(json.dumps({'host_index':host_index,'sdk':str(sdk),'headers':headers,'acl_binary_api':{name:name in api for name in ('aclrtBinaryLoadFromFile','aclrtBinaryGetFunction','aclrtLaunchKernelWithHostArgs')},'bisheng':(sdk/'bin/bisheng').is_file(),'cxx20_format':format_ok,'python':py,'npu_work_started':False}))
 '''
     clients = {}
     try:
-        client = connect_hosts(clients, (0,))[0]
+        client = connect_hosts(clients, (host_index,))[0]
+        probe = f"host_index={host_index}\n" + probe
         command = ENV + "exec " + shlex.join(["timeout", "-k", "3", "100", "python3", "-c", probe])
         stdin, out, err = client.exec_command("bash -c " + shlex.quote(command), timeout=110)
         stdin.close()
