@@ -49,13 +49,52 @@ class WeeklyBusinessPairsTest(unittest.TestCase):
                    reason='devices_busy_or_unknown_no_test_started')
         self.assertEqual(batch.summarize_pair('12', hosts, row, 1)['outcome'], 'not_run_busy_or_unknown')
 
-    def run_batch(self, folder, side_effect):
+    def run_batch(self, folder, side_effect, retry=False):
         root = Path(folder)
         (root / 'run/scripts').mkdir(parents=True, exist_ok=True)
         with patch.object(batch, 'ROOT', root), patch.object(batch, 'PAIR_SOURCE', '', create=True), \
+             patch.object(batch, 'RETRY_UNSTARTED_PAIRS', retry, create=True), \
              patch('subprocess.run', side_effect=side_effect) as run, contextlib.redirect_stdout(io.StringIO()) as output:
             code = batch.main()
         return code, json.loads(output.getvalue()), run
+
+    def retry_evidence(self, folder):
+        logs = Path(folder) / 'run/scripts'
+        logs.mkdir(parents=True)
+        prior = dict(status='failed', pairs_completed=4, log_dir='original-batch', pairs=[])
+        checked = dict(status='passed', all_pairs_workers_never_started=True,
+                       original_batch_log_dir='original-batch', hosts=[])
+        for label, hosts in batch.PAIRS:
+            run_id = 'original-pair-' + label
+            prior['pairs'].append(dict(pair=label, hosts=hosts, run_id=run_id, npu_tests_run=False))
+            checked['hosts'].extend(dict(pair=label, host=host, run_id=run_id, torchrun_started=False,
+                ranks_reported=0, live_owned_pids=[], process_identity_unknown=[], forced_kill=False) for host in hosts)
+        (logs / 'weekly93-four-pair-business-result.json').write_text(json.dumps(prior))
+        (logs / 'weekly93-four-pair-business-inspection-result.json').write_text(json.dumps(checked))
+        return logs, checked
+
+    def test_retry_requires_inspected_unstarted_pairs_and_preserves_original(self):
+        with tempfile.TemporaryDirectory() as folder:
+            logs, _ = self.retry_evidence(folder)
+            original = (logs / 'weekly93-four-pair-business-result.json').read_bytes()
+            children = [SimpleNamespace(returncode=0, stdout=json.dumps(passed(hosts)).encode()) for _, hosts in batch.PAIRS]
+            code, report, run = self.run_batch(folder, children, retry=True)
+            self.assertEqual(code, 0)
+            self.assertTrue(report['all_four_pairs_passed'])
+            self.assertEqual((logs / 'weekly93-four-pair-business-result.json').read_bytes(), original)
+            self.assertTrue(all(call.kwargs['input'].startswith(b'RETRY_UNSTARTED_PAIRS=True\n') for call in run.call_args_list))
+            code, _, run = self.run_batch(folder, [], retry=True)
+            self.assertEqual(code, 1)
+            run.assert_not_called()
+
+    def test_retry_rejects_unknown_prior_effects(self):
+        with tempfile.TemporaryDirectory() as folder:
+            logs, checked = self.retry_evidence(folder)
+            checked['hosts'][0]['torchrun_started'] = True
+            (logs / 'weekly93-four-pair-business-inspection-result.json').write_text(json.dumps(checked))
+            code, _, run = self.run_batch(folder, [], retry=True)
+            self.assertEqual(code, 1)
+            run.assert_not_called()
 
     def test_terminal_failure_does_not_skip_independent_pairs(self):
         children = []

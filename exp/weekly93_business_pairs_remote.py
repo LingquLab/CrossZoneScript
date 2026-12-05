@@ -34,9 +34,12 @@ def summarize_pair(label, hosts, row, exit_code):
 
 
 def main():
-    folder = ROOT / 'run/scripts' / ('weekly93-four-pair-business-' + datetime.datetime.now().strftime('%Y%m%d_%H%M%S'))
+    folder = ROOT / 'run/scripts' / ('weekly93-four-pair-business-' + datetime.datetime.now().strftime('%Y%m%d_%H%M%S_%f'))
     folder.mkdir()
     receipt = ROOT / 'run/scripts/weekly93-four-pair-business-result.json'
+    retry = globals().get('RETRY_UNSTARTED_PAIRS', False)
+    if retry:
+        receipt = ROOT / 'run/scripts/weekly93-four-pair-business-retry1-result.json'
     report = dict(status='running', phase='weekly93_four_pair_business_smoke', pairs=[], log_dir=str(folder),
         blue_hosts_used=False, context=dict(ep_per_pair=16, total_bs_per_pair=64, hidden=5120,
             experts=96, topk=6, warmup=1, iterations_per_mode=2, ffn_executed=False),
@@ -47,6 +50,23 @@ def main():
         if claimed:
             receipt.write_text(json.dumps(report, indent=2))
     try:
+        if retry:
+            prior = json.loads((ROOT / 'run/scripts/weekly93-four-pair-business-result.json').read_text())
+            checked = json.loads((ROOT / 'run/scripts/weekly93-four-pair-business-inspection-result.json').read_text())
+            assert prior['status'] == 'failed' and prior['pairs_completed'] == 4
+            assert checked['status'] == 'passed' and checked['all_pairs_workers_never_started'] is True
+            assert checked['original_batch_log_dir'] == prior['log_dir']
+            assert len(checked['hosts']) == 8
+            for label, hosts in PAIRS:
+                previous = [row for row in prior['pairs'] if row['pair'] == label]
+                assert len(previous) == 1 and previous[0]['hosts'] == hosts
+                assert previous[0]['npu_tests_run'] is False
+                rows = [row for row in checked['hosts'] if row['pair'] == label]
+                assert {row['host'] for row in rows} == set(hosts) and len(rows) == 2
+                assert all(row['run_id'] == previous[0]['run_id'] and row['torchrun_started'] is False
+                    and row['ranks_reported'] == 0 and not row['live_owned_pids']
+                    and not row['process_identity_unknown'] and row['forced_kill'] is False for row in rows)
+            report['previous_batch_log_dir'] = prior['log_dir']
         # 批次和各组都保留独立回执；已有或状态不明的批次不自动重放。
         with receipt.open('x') as stream:
             stream.write(json.dumps(report))
@@ -55,6 +75,8 @@ def main():
             report['current_pair'] = label
             checkpoint()
             source = 'BUSINESS_PAIR=' + repr(label) + '\n' + PAIR_SOURCE
+            if retry:
+                source = 'RETRY_UNSTARTED_PAIRS=True\n' + source
             with (folder / ('pair-' + label + '.log')).open('xb') as log:
                 p = subprocess.run(['python3', '-B', '-'], input=source.encode(),
                     stdout=subprocess.PIPE, stderr=log, timeout=1200)

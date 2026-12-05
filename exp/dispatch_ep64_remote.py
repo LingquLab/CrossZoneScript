@@ -24,6 +24,7 @@ CONTROLLER_HOST = '141.61.54.180'
 BUSINESS_TWO_HOSTS = globals().get('BUSINESS_TWO_HOSTS', False)
 assert not BUSINESS_TWO_HOSTS or (WEEKLY93_MODE and not COLLECTIVE_ONLY)
 BUSINESS_PAIR = globals().get('BUSINESS_PAIR')
+RETRY_UNSTARTED_PAIRS = globals().get('RETRY_UNSTARTED_PAIRS', False)
 BUSINESS_PAIR_HOSTS = {'12': HOSTS[0:2], '34': HOSTS[2:4], '56': HOSTS[4:6], '78': HOSTS[6:8]}
 assert BUSINESS_PAIR is None or (BUSINESS_TWO_HOSTS and BUSINESS_PAIR in BUSINESS_PAIR_HOSTS)
 if globals().get('COLLECTIVE_TWO_HOSTS', False):
@@ -53,6 +54,10 @@ def main():
         receipt = ROOT / 'run/scripts/weekly93-ep16-business-result.json'
         if BUSINESS_PAIR is not None:
             receipt = ROOT / ('run/scripts/weekly93-ep16-business-pair' + BUSINESS_PAIR + '-result.json')
+    previous_pair_receipt = receipt
+    if RETRY_UNSTARTED_PAIRS:
+        assert BUSINESS_TWO_HOSTS and BUSINESS_PAIR is not None
+        receipt = receipt.with_name(receipt.stem + '-retry1.json')
     folder.mkdir(exist_ok=False)
     report = dict(status='failed', phase='dispatch_combine_clock_ab_ep64', run_id=run_id,
                   tests_started=False, npu_tests_run=False, log_dir=str(folder), arcvexa_tests_restarted=False,
@@ -104,6 +109,13 @@ def main():
         assert not failed, reason
 
     try:
+        if RETRY_UNSTARTED_PAIRS:
+            previous = json.loads(previous_pair_receipt.read_text())
+            assert previous['status'] == 'failed' and previous['hosts'] == HOSTS
+            assert previous['npu_tests_run'] is False and previous['failed_stage'] == 'wait_all_nodes_ready'
+            assert len(previous['nodes']) == 2
+            assert all(row['status'] == 'failed' and 'torchrun_pid' not in row and not row['forced_kill'] for row in previous['nodes'])
+            report['previous_run_id'] = previous['run_id']
         retry = globals().get('RETRY_WEEKLY93_EP64', False)
         if retry:
             previous = json.loads(receipt.read_text())

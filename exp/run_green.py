@@ -52,6 +52,7 @@ ACTIONS = {'focused-build': ('focused_build_remote.py', 1100),
            'probe-ep16-weekly93-collective': ('dispatch_ep64_remote.py', 1200),
            'dispatch-ep16-weekly93': ('dispatch_ep64_remote.py', 1200),
            'dispatch-pairs-weekly93': ('dispatch_ep64_remote.py', 5000),
+           'retry-pairs-weekly93': ('dispatch_ep64_remote.py', 5000),
            'inspect-pairs-weekly93': ('weekly93_pairs_inspection_remote.py', 120),
            'recover-ep16-weekly93-collective': ('recover_collective16_remote.py', 180),
            'status-ep64-weekly93': ('weekly93_ep64_status_remote.py', 90),
@@ -78,6 +79,9 @@ def main():
     action = options.get('action', args.action)
     assert action in ACTIONS, 'explicit_action_required'
     filename, timeout = ACTIONS[action]
+    retry_pairs = action == 'retry-pairs-weekly93'
+    if retry_pairs:
+        action = 'dispatch-pairs-weekly93'
     base = Path.cwd()
     context = json.loads((base / 'arcvexa-green-deploy-context.json').read_text(encoding='utf-8'))
     key = next((p for p in (Path(context['private_key_path']).parent / 'npass_id_rsa', base / 'npass_id_rsa',
@@ -217,6 +221,8 @@ def main():
         if action == 'dispatch-pairs-weekly93':
             batch = (scripts / 'weekly93_business_pairs_remote.py').read_text(encoding='utf-8')
             source = ('PAIR_SOURCE=' + repr(source.decode('utf-8')) + '\n' + batch).encode()
+            if retry_pairs:
+                source = b'RETRY_UNSTARTED_PAIRS=True\n' + source
     elif action in ('build-dispatch-backend', 'resume-dispatch-backend', 'resume-dispatch-backend-declaration'):
         patch = Path(__file__).resolve().parent / 'vendor/hccl_ubmem_host.patch'
         source = ('HOST_PATCH_SOURCE=' + repr(patch.read_text(encoding='utf-8')) + '\n').encode() + source
@@ -240,6 +246,8 @@ def main():
         if action == 'resume-benchmark-cxx17':
             prefix += 'RESUME_PREFLIGHT=True\n'
         source = prefix.encode() + source
+    if retry_pairs:
+        action = 'retry-pairs-weekly93'
     with (base / ('exp-pr1-' + action + '-180.log')).open('wb') as log:
         try:
             p = subprocess.run([context['ssh'], '-i', str(key), '-o', 'IdentitiesOnly=yes', '-o', 'BatchMode=yes',
