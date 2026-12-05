@@ -13,7 +13,7 @@ parser=argparse.ArgumentParser();parser.add_argument('--args-file',type=Path,req
 cfg=json.loads(parser.parse_args().args_file.read_text(encoding='utf-8'))
 bs=cfg['bs'];assert bs in (32,64,128,256)
 state=json.loads(Path('single-active-state.json').read_text())
-receipt=json.loads(Path(f'single-bs{bs}-execution.json').read_text())
+receipt=json.loads(Path(f'single-bs{bs}-success.json').read_text())
 assert receipt['status']=='EXITED' and all(r['exit']==0 for r in receipt['results'])
 destination=Path('ep32-single-results')/state['revision']/f'bs{bs}'
 destination.mkdir(parents=True,exist_ok=True)
