@@ -9,8 +9,8 @@ import sys
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'urma48'))
 from deploy_run import connect_recovery
 
-REVISION='9c1568875cde68b6946ca6093360cd876f2122e2'
-NAME='codex-5054a912-deep-9c15688'
+REVISION='b48bd93153c50b59df1165e3e60ca31a71900f2e'
+NAME='codex-5054a912-deep-b48bd93'
 HOST='/var/tmp/deepep-test-20261203/'+NAME
 CONTAINER='/deepep-test/'+NAME
 
@@ -19,6 +19,7 @@ def main():
     logging.disable(logging.CRITICAL)
     sys.path.insert(0,str(Path.cwd().parent/'9892bfb4-9139-485f-b1c8-82657febd9e8'/'urma-bench'/'ssh-deps'))
     root=Path.cwd()/'deep-urma-functional'/REVISION
+    root.mkdir(parents=True,exist_ok=True)
     report={'revision':REVISION,'status':'FAIL','operator_started':False}
     stage='claim'
     try:

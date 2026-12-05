@@ -9,7 +9,7 @@ import shutil
 import subprocess
 import sys
 
-REVISION='9c1568875cde68b6946ca6093360cd876f2122e2'
+REVISION='b48bd93153c50b59df1165e3e60ca31a71900f2e'
 REPO='https://gitcode.com/WUHUastronaut/megaMOE.git'
 
 
