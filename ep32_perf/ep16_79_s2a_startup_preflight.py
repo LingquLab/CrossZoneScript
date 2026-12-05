@@ -1,12 +1,12 @@
 """Bounded source-fused preflight: occupancy and P04 owned-process absence only."""
 import pathlib,json,os,subprocess
-PREFLIGHT=pathlib.Path('/root/deepep-build-validation/ep16-s2a-startup-planning-4ff6aa1-preflight-host79-v2')
+PREFLIGHT=pathlib.Path('/root/deepep-build-validation/ep16-s2a-startup-planning-4ff6aa1-preflight-host79-v3')
 assert not PREFLIGHT.exists(),'Existing preflight: inspect before repeating build'
 assert not pathlib.Path('/root/deepep-build-validation/ep16-2x8p-4ff6aa1eb3d3-host79-v1').exists(),'Candidate effects appeared after recovery; inspect before build'
 PREFLIGHT.mkdir()
 BASE=pathlib.Path('/root/deepep-build-validation/ep16-2x8p-586caf8b9489-host79-v1')
 def source_fused_idle(name):
- probe=subprocess.run(['/usr/bin/python3',str(BASE/'check_npu_status.py'),str(BASE/'env_list.json'),'--wait-timeout','0'],capture_output=True,text=True,timeout=45)
+ probe=subprocess.run(['/usr/bin/python3',str(BASE/'check_npu_status.py'),str(BASE/'env_list.json'),'--wait-timeout','120','--interval','5'],capture_output=True,text=True,timeout=135)
  (PREFLIGHT/(name+'.json')).write_text(probe.stdout)
  assert probe.returncode==0 and json.loads(probe.stdout)['safe_to_use'],'Occupancy busy or unknown at '+name
 conflicts=[]
