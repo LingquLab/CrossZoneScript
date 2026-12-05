@@ -88,6 +88,10 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--args-file", type=Path, required=True)
     args = json.loads(parser.parse_args().args_file.read_text(encoding="utf-8"))
+    return build_all(args)
+
+
+def build_all(args):
     hosts = [str(IPv4Address(host)) for host in args["hosts"]]
     assert len(hosts) == len(set(hosts)) == 8
     logging.getLogger("paramiko").disabled = True

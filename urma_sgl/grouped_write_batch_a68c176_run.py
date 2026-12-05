@@ -14,6 +14,10 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--args-file", type=Path, required=True)
     args = json.loads(parser.parse_args().args_file.read_text(encoding="utf-8"))
+    return run_formats(args)
+
+
+def run_formats(args):
     batch.PIN, batch.JOB = build.PIN, build.JOB
     batch.build_mod.STAGE = build.STAGE
     deadline = time.monotonic() + int(args.get("budget_seconds", 172800))
