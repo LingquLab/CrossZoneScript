@@ -2,11 +2,12 @@
 import datetime,json,pathlib,re,subprocess
 ROOT=pathlib.Path('/home/c00950756/CANN-9.3.0-B070/cann-9.3.0');ASC=ROOT/'x86_64-linux/asc'
 D=pathlib.Path('/root/deepep-build-validation/ep16-r2-cache-api-host79-v1');D.mkdir(exist_ok=True)
-query=subprocess.run(['rg','-n','--glob','*.h','--glob','*.hpp','SetL2CacheHint|GetL2CacheHint|enum class CacheMode|enum CacheMode|NOTALLOC_CLEAN',str(ASC)],capture_output=True,text=True,timeout=40)
-assert query.returncode in [0,1]
 hits=[]
-for line in query.stdout.splitlines():
- path,num,text=line.split(':',2);hits.append(dict(path=path,line=int(num),text=text.strip()))
+pattern=re.compile(r'SetL2CacheHint|GetL2CacheHint|enum class CacheMode|enum CacheMode|NOTALLOC_CLEAN')
+for path in ASC.rglob('*'):
+ if not path.is_file() or path.suffix not in ['.h','.hpp']:continue
+ for num,line in enumerate(path.read_text(errors='replace').splitlines(),1):
+  if pattern.search(line):hits.append(dict(path=str(path),line=num,text=line.strip()))
 (D/'inventory.json').write_text(json.dumps(dict(cann_root=str(ROOT),hits=hits),indent=2))
 # Export API definitions plus the actual basic-api data-copy hint readers.
 chosen=[]
