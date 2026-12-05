@@ -73,17 +73,17 @@ def deploy(client, archive, digest):
         raise RuntimeError("RUNTIME_DEPLOY_FAILED")
 
 
-def run_node(node, client, bootstrap):
+def run_node(node, client, bootstrap, results_dir="results"):
     args = ["timeout", "-k", "10", str(RUN_TIMEOUT), "python3",
             f"{REMOTE}/source/tools/urma_coalesce_bench/run.py",
-            "--build", f"{REMOTE}/sgl-build", "--output", f"{REMOTE}/results",
+            "--build", f"{REMOTE}/sgl-build", "--output", f"{REMOTE}/{results_dir}",
             "--nodes", "8", "--node-index", str(node), "--comm-ip", bootstrap,
             "--port", str(PORT), "--timeout", str(CASE_TIMEOUT), *MATRIX]
     env = (
         f'export LD_LIBRARY_PATH="{REMOTE}/install-off/lib:${{LD_LIBRARY_PATH:-}}"; '
         "export TILEXR_UDMA_ATTACH_EXISTING_RA=1 TILEXR_CLOCK_TRANSPORT=mte; "
     )
-    log = shlex.quote(f"{REMOTE}/node{node}-stderr.log")
+    log = shlex.quote(f"{REMOTE}/node{node}-{results_dir}-stderr.log")
     command = "bash -c " + shlex.quote(ENV + env + "exec " + shlex.join(args) + f" 2>{log}")
     stdin, out, err = client.exec_command(command, timeout=RUN_TIMEOUT + 25)
     stdin.close()
@@ -102,7 +102,7 @@ def run_node(node, client, bootstrap):
     return out.channel.recv_exit_status(), summaries
 
 
-def collect(client, nodes):
+def collect(client, nodes, results_dir="results"):
     verified = []
     per_case = ROOT / "results"
     per_case.mkdir(exist_ok=True)
@@ -114,7 +114,7 @@ def collect(client, nodes):
                 emit({"index": index, "case": name, "passed_nodes": passed})
                 continue
             path = per_case / f"{name}.json"
-            sftp.get(f"{REMOTE}/results/{name}/result.json", str(path))
+            sftp.get(f"{REMOTE}/{results_dir}/{name}/result.json", str(path))
             result = read_json(path)
             assert result["world"] == 64 and result["samples"] == 25
             ledger = result["rank_ledger"]
