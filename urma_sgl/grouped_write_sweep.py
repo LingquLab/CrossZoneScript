@@ -98,7 +98,7 @@ def sweep(pool, hosts, secret, state, deadline):
     return "finished"
 
 
-def main():
+def main(prepare=None):
     parser = argparse.ArgumentParser()
     parser.add_argument("--args-file", type=Path, required=True)
     args = json.loads(parser.parse_args().args_file.read_text(encoding="utf-8"))
@@ -116,11 +116,14 @@ def main():
     assert all(state[key] == value for key, value in identity.items())
     if state["pending"]:
         return 1
-    assert (SOURCE_STAGE / "source/.git/tilexr-pinned").read_text().strip() == PIN
-    digest = runner.checksum(SOURCE_STAGE / "source.tar.gz")
     secret = password()
     with ThreadPoolExecutor(max_workers=8) as pool:
-        checks = [runner.execute(host, secret, check_build, digest) for host in hosts]
+        if prepare:
+            checks = prepare(hosts, secret)
+        else:
+            assert (SOURCE_STAGE / "source/.git/tilexr-pinned").read_text().strip() == PIN
+            digest = runner.checksum(SOURCE_STAGE / "source.tar.gz")
+            checks = [runner.execute(host, secret, check_build, digest) for host in hosts]
         runner.event(stage="reuse_build", nodes=checks)
         failures = [i for i, check in enumerate(checks) if check.get("exit") != 0]
         if failures:
