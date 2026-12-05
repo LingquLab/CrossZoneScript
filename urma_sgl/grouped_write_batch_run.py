@@ -60,11 +60,14 @@ def run_node(client, index, hiddens_csv, bootstrap, port, batch_timeout, lead_ms
 
 
 def main():
+    global STAGE
     parser = argparse.ArgumentParser()
     parser.add_argument("--args-file", type=Path, required=True)
     args = json.loads(parser.parse_args().args_file.read_text(encoding="utf-8"))
     hosts = [str(IPv4Address(host)) for host in args["hosts"]]
     hiddens = [int(h) for h in args.get("hiddens", [5120])]
+    if hiddens != [5120]:
+        STAGE = Path.cwd() / ("urma-64clos-batch-run-" + "-".join(map(str, hiddens)))
     lead_ms = int(args.get("clock_lead_ms", 30))
     batch_timeout = int(args.get("batch_timeout", 600))
     port = int(args.get("port", 53000))
