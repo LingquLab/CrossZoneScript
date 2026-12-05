@@ -27,17 +27,23 @@ bootstrap=$4
 port=$5
 batch_timeout=$6
 lead_ms=$7
-driver=$8
-out="$job/batch-$(echo "$hiddens" | tr ',' '_')-$(date +%H%M%S)"
+fp8_scale=$8
+driver=$9
+tag=$([ "$fp8_scale" = "1" ] && echo "fp8scale" || echo "bf16")
+out="$job/batch-${tag}-$(echo "$hiddens" | tr ',' '_')-$(date +%H%M%S)"
 mkdir -p "$out"
 source "$(cat "$job/cann-path.txt")" > "$out/cann.log" 2>&1
 export LD_LIBRARY_PATH="$job/install/lib:$job/install/lib64:${LD_LIBRARY_PATH:-}"
 export ASCEND_PROCESS_LOG_PATH="$out"
 export PYTHONPATH="$job/source/tools/urma_coalesce_bench"
 cd "$out"
+extra=()
+if [ "$fp8_scale" = "1" ]; then
+    extra+=(--write-fp8-scale)
+fi
 python3 -c "$driver" --build "$job/build/urma_sgl" --output "$out" --node-index "$index" \
     --comm-ip "$bootstrap" --port "$port" --hiddens "$hiddens" --timeout "$batch_timeout" \
-    --clock-lead-ms "$lead_ms"
+    --clock-lead-ms "$lead_ms" "${extra[@]}"
 '''
 
 
@@ -47,12 +53,13 @@ def check_build(client):
     return {"exit": rc}
 
 
-def run_node(client, index, hiddens_csv, bootstrap, port, batch_timeout, lead_ms):
+def run_node(client, index, hiddens_csv, bootstrap, port, batch_timeout, lead_ms, fp8_scale):
     rc, out, err = remote_run(
         client,
         ["timeout", "--kill-after=10", str(batch_timeout + 30), "flock", "-n",
          JOB + "/matrix.lock", "bash", "-c", REMOTE, "write-batch", JOB,
-         hiddens_csv, str(index), bootstrap, str(port), str(batch_timeout), str(lead_ms), DRIVER],
+         hiddens_csv, str(index), bootstrap, str(port), str(batch_timeout), str(lead_ms),
+         "1" if fp8_scale else "0", DRIVER],
         batch_timeout + 50,
     )
     (STAGE / f"batch-node{index}.log").write_bytes(out + b"\n" + err)
@@ -68,6 +75,7 @@ def main():
     lead_ms = int(args.get("clock_lead_ms", 30))
     batch_timeout = int(args.get("batch_timeout", 600))
     port = int(args.get("port", 53000))
+    fp8_scale = bool(args.get("write_fp8_scale", False))
     assert len(hosts) == len(set(hosts)) == 8
     logging.getLogger("paramiko").disabled = True
     logging.getLogger("paramiko.transport").disabled = True
@@ -84,7 +92,7 @@ def main():
         hiddens_csv = ",".join(str(h) for h in hiddens)
         t0 = time.monotonic()
         jobs = [pool.submit(runner.execute, host, secret, run_node, index, hiddens_csv,
-                            hosts[0], port, batch_timeout, lead_ms)
+                            hosts[0], port, batch_timeout, lead_ms, fp8_scale)
                 for index, host in enumerate(hosts)]
         nodes = [job.result() for job in jobs]
     elapsed = round(time.monotonic() - t0, 2)

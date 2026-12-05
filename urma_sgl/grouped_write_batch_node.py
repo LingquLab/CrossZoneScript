@@ -40,6 +40,7 @@ def main():
     parser.add_argument("--hiddens", required=True, help="逗号分隔的 hidden 列表，如 10240,2048")
     parser.add_argument("--timeout", type=int, default=600)
     parser.add_argument("--clock-lead-ms", type=int, default=30)
+    parser.add_argument("--write-fp8-scale", action="store_true")
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args()
     assert WARMUP == SAMPLES and WARMUP in (5, 10)
@@ -72,6 +73,7 @@ def main():
         "TILEXR_UDMA_SHARED_QP_COUNT": "64",
         "TILEXR_UDMA_SHARED_QP_SIX_PORT_COUNT": "48",
         "TILEXR_CLOCK_LEAD_MS": str(args.clock_lead_ms),
+        "TILEXR_WRITE_FP8_SCALE": "1" if args.write_fp8_scale else "0",
     }
     batch_dir = args.output / "batch-logs"
     batch_dir.mkdir(parents=True, exist_ok=True)
@@ -89,7 +91,8 @@ def main():
         grouped = mode == "group32p"
         case = Case("clos_fullmesh", bs, "write", "single", pack, 16, 48, 16, "expert_peer", "direct", 0)
         fields = {**asdict(case), "routing": "uniform", "rank_group_size": 32 if grouped else 64,
-                  "hidden": hidden, "aiv_cores": 16, "doorbell_unit": "token"}
+                  "hidden": hidden, "aiv_cores": 16, "doorbell_unit": "token",
+                  "write_dtype": "fp8_scale" if args.write_fp8_scale else "bf16"}
         case_key = f"h{hidden}-{bs}-write-{pack}-{mode}"
         short_key = f"{bs}-write-{pack}-{mode}"
         directory = args.output / f"write-hidden-{hidden}" / f"{case.name}-{mode}-h{hidden}"
