@@ -6,6 +6,9 @@ import time
 
 def main():
     receipt = Path('/home/c00996840/ai/exp/run/scripts/weekly93-ep16-business-pair34-result-retry3.json')
+    newer = receipt.with_name(receipt.name.replace('-retry3.json', '-retry4.json'))
+    if newer.is_file():
+        receipt = newer
     report = dict(status='passed', read_only=True, receipt_found=receipt.is_file(),
                   tests_restarted=False, processes_terminated=False, npu_queries_run=False)
     if receipt.is_file():

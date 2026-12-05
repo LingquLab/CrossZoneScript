@@ -8,10 +8,20 @@ import unittest
 from unittest.mock import Mock, patch
 from dispatch_ab_bench import balanced_routes
 from dispatch_node_ops import verify_failed_run_exit, verify_preworker_exit
-from dispatch_ep64_remote import wait_stable_idle
+from dispatch_ep64_remote import wait_stable_idle, validate_idle_wait_retry
 
 
 class Ep16BusinessTest(unittest.TestCase):
+    def test_idle_timeout_retry_requires_no_worker_effects(self):
+        hosts = ['141.61.54.172', '141.61.54.168']
+        row = dict(status='failed', hosts=hosts, tests_started=False, npu_tests_run=False,
+            failed_stage='preflight_occupancy', reason='devices_busy_or_unknown_no_test_started')
+        validate_idle_wait_retry(row, hosts)
+        with self.assertRaisesRegex(AssertionError, 'started'):
+            validate_idle_wait_retry(dict(row, tests_started=True), hosts)
+        with self.assertRaisesRegex(AssertionError, 'effects'):
+            validate_idle_wait_retry(dict(row, nodes=[dict(status='running')]), hosts)
+
     def test_stable_idle_resets_on_busy_or_unknown(self):
         safe = [dict(status='passed', safe_to_use=True)] * 2
         busy = [dict(status='passed', safe_to_use=True), dict(status='passed', safe_to_use=False)]

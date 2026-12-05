@@ -27,10 +27,12 @@ BUSINESS_PAIR = globals().get('BUSINESS_PAIR')
 RETRY_UNSTARTED_PAIRS = globals().get('RETRY_UNSTARTED_PAIRS', False)
 RETRY_PAIR34 = globals().get('RETRY_PAIR34', False)
 STABLE_PAIR34 = globals().get('STABLE_PAIR34', False)
+CONTINUE_IDLE_PAIR34 = globals().get('CONTINUE_IDLE_PAIR34', False)
 BUSINESS_PAIR_HOSTS = {'12': HOSTS[0:2], '34': HOSTS[2:4], '56': HOSTS[4:6], '78': HOSTS[6:8]}
 assert BUSINESS_PAIR is None or (BUSINESS_TWO_HOSTS and BUSINESS_PAIR in BUSINESS_PAIR_HOSTS)
 assert not RETRY_PAIR34 or (BUSINESS_TWO_HOSTS and BUSINESS_PAIR == '34' and not RETRY_UNSTARTED_PAIRS)
 assert not STABLE_PAIR34 or RETRY_PAIR34
+assert not CONTINUE_IDLE_PAIR34 or STABLE_PAIR34
 if globals().get('COLLECTIVE_TWO_HOSTS', False):
     assert COLLECTIVE_ONLY and WEEKLY93_MODE
     HOSTS = ['141.61.54.220', '141.61.54.216']
@@ -51,6 +53,14 @@ def wait_stable_idle(probe, record, timeout=600, required=3):
         if consecutive >= required:
             return rows
         time.sleep(5)
+
+
+def validate_idle_wait_retry(previous, hosts):
+    assert previous['status'] == 'failed' and previous['hosts'] == hosts
+    assert previous['tests_started'] is False and previous['npu_tests_run'] is False, 'previous_tests_started'
+    assert previous['failed_stage'] == 'preflight_occupancy', 'previous_not_idle_wait'
+    assert previous['reason'] == 'devices_busy_or_unknown_no_test_started'
+    assert not previous.get('nodes') and not previous.get('ranks_reported'), 'previous_worker_effects_unknown'
 
 
 def main():
@@ -79,6 +89,9 @@ def main():
     if RETRY_PAIR34:
         previous_pair_receipt = receipt.with_name(receipt.stem + ('-retry2.json' if STABLE_PAIR34 else '-retry1.json'))
         receipt = receipt.with_name(receipt.stem + ('-retry3.json' if STABLE_PAIR34 else '-retry2.json'))
+    if CONTINUE_IDLE_PAIR34:
+        previous_pair_receipt = receipt
+        receipt = receipt.with_name(receipt.name.replace('-retry3.json', '-retry4.json'))
     folder.mkdir(exist_ok=False)
     report = dict(status='failed', phase='dispatch_combine_clock_ab_ep64', run_id=run_id,
                   tests_started=False, npu_tests_run=False, log_dir=str(folder), arcvexa_tests_restarted=False,
@@ -133,7 +146,10 @@ def main():
         if RETRY_PAIR34:
             previous = json.loads(previous_pair_receipt.read_text())
             assert previous['status'] == 'failed' and previous['hosts'] == HOSTS
-            if STABLE_PAIR34:
+            if CONTINUE_IDLE_PAIR34:
+                validate_idle_wait_retry(previous, HOSTS)
+                assert previous['run_id'] == 'dispatch-ab-ep64-weekly93-business16-pair34-20261205_112640'
+            elif STABLE_PAIR34:
                 assert previous['run_id'] == 'dispatch-ab-ep64-weekly93-business16-pair34-20261205_112300'
                 assert previous['npu_tests_run'] is False and previous['failed_stage'] == 'wait_all_nodes_ready'
                 assert len(previous['nodes']) == 2 and all(row['status'] == 'failed'
@@ -147,7 +163,8 @@ def main():
                 assert all(row['completion_recorded'] and not row['live_owned_pids'] and not row['process_identity_unknown']
                     and row['ranks_reported'] == 0 and row['forced_kill'] is False for row in checked['hosts'])
             stage = 'verify_previous_pair34_exit'
-            report['prior_pair_exit_checks'] = parallel('verify_pair34_preworker_exit', lambda i, h: dict(previous_run_id=previous['run_id']))
+            action = 'verify_pair34_never_launched' if CONTINUE_IDLE_PAIR34 else 'verify_pair34_preworker_exit'
+            report['prior_pair_exit_checks'] = parallel(action, lambda i, h: dict(previous_run_id=previous['run_id']))
             require(report['prior_pair_exit_checks'], 'previous_pair34_effects_unconfirmed')
             report['previous_run_id'] = previous['run_id']
         if RETRY_UNSTARTED_PAIRS:
@@ -245,7 +262,8 @@ def main():
             def record_idle(rows, consecutive):
                 report.update(final_preflight=rows, consecutive_idle_checks=consecutive, required_idle_checks=3)
                 checkpoint()
-            wait_stable_idle(lambda:parallel('occupancy', lambda i,h:{}, timeout=70), record_idle)
+            wait_stable_idle(lambda:parallel('occupancy', lambda i,h:{}, timeout=70), record_idle,
+                             timeout=1800 if CONTINUE_IDLE_PAIR34 else 600)
         else:
             deadline = time.monotonic() + (600 if RETRY_PAIR34 else 120)
             while True:

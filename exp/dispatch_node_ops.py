@@ -154,6 +154,14 @@ def main():
                 (base / 'deployment-import.log').write_bytes(p.stdout + p.stderr)
                 assert p.returncode == 0, 'backend_or_clock_import_failed_read_node_log'
                 report.update(status='passed', import_passed=True, files_verified=len(PAYLOAD['digests']))
+        elif action == 'verify_pair34_never_launched':
+            assert WEEKLY93_MODE
+            run_id = PAYLOAD['previous_run_id']
+            assert run_id == 'dispatch-ab-ep64-weekly93-business16-pair34-20261205_112640'
+            output = ROOT / 'run' / run_id
+            assert not (output / 'node-owner.json').exists() and not (output / 'node-result.json').exists()
+            assert not (output / 'torchrun.log').exists() and not list(output.glob('rank-*.json'))
+            report.update(status='passed', previous_workers_never_launched=True, ranks_reported=0)
         elif action == 'verify_pair34_preworker_exit':
             assert WEEKLY93_MODE
             run_id = PAYLOAD.get('previous_run_id', 'dispatch-ab-ep64-weekly93-business16-pair34-20261205_111303')

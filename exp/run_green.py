@@ -55,6 +55,7 @@ ACTIONS = {'focused-build': ('focused_build_remote.py', 1100),
            'retry-pairs-weekly93': ('dispatch_ep64_remote.py', 5000),
            'retry-pair34-weekly93': ('dispatch_ep64_remote.py', 1800),
            'wait-stable-pair34-weekly93': ('dispatch_ep64_remote.py', 2400),
+           'continue-wait-pair34-weekly93': ('dispatch_ep64_remote.py', 3300),
            'status-pair34-weekly93': ('weekly93_pair34_status_remote.py', 30),
            'inspect-pairs-weekly93': ('weekly93_pairs_inspection_remote.py', 120),
            'inspect-pair34-weekly93': ('weekly93_pair34_failure_remote.py', 120),
@@ -84,8 +85,9 @@ def main():
     assert action in ACTIONS, 'explicit_action_required'
     filename, timeout = ACTIONS[action]
     retry_pairs = action == 'retry-pairs-weekly93'
-    stable_pair34 = action == 'wait-stable-pair34-weekly93'
-    retry_pair34 = action in ('retry-pair34-weekly93', 'wait-stable-pair34-weekly93')
+    continue_idle_pair34 = action == 'continue-wait-pair34-weekly93'
+    stable_pair34 = action in ('wait-stable-pair34-weekly93', 'continue-wait-pair34-weekly93')
+    retry_pair34 = action in ('retry-pair34-weekly93', 'wait-stable-pair34-weekly93', 'continue-wait-pair34-weekly93')
     if retry_pairs:
         action = 'dispatch-pairs-weekly93'
     if retry_pair34:
@@ -206,6 +208,8 @@ def main():
             prefix += 'BUSINESS_PAIR=' + repr('34') + '\nRETRY_PAIR34=True\n'
         if stable_pair34:
             prefix += 'STABLE_PAIR34=True\n'
+        if continue_idle_pair34:
+            prefix += 'CONTINUE_IDLE_PAIR34=True\n'
         if action in ('dispatch-smoke8-cann93', 'dispatch-smoke8-cann93-cann92-runtime', 'dispatch-smoke8-hybrid-preload', 'resume-smoke8-hybrid-preload', 'dispatch-smoke8-hybrid-toolkit'):
             prefix += 'CANN93_MODE=True\n'
         if action in ('dispatch-smoke8-cann93-cann92-runtime', 'dispatch-smoke8-hybrid-preload', 'resume-smoke8-hybrid-preload', 'dispatch-smoke8-hybrid-toolkit'):
@@ -264,6 +268,8 @@ def main():
         action = 'retry-pair34-weekly93'
     if stable_pair34:
         action = 'wait-stable-pair34-weekly93'
+    if continue_idle_pair34:
+        action = 'continue-wait-pair34-weekly93'
     with (base / ('exp-pr1-' + action + '-180.log')).open('wb') as log:
         try:
             p = subprocess.run([context['ssh'], '-i', str(key), '-o', 'IdentitiesOnly=yes', '-o', 'BatchMode=yes',
