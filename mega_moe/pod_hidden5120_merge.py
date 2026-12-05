@@ -36,12 +36,21 @@ RUN_TIMEOUT = len(CASES) * (CASE_TIMEOUT + 5) + 30
 PORT = 48500
 DEVICE_BARRIER_MATRIX = False
 HIDDEN_SWEEP = False
+HOST_INDICES = tuple(range(8))
+QP_SPLIT = (16, 8)
 
 
-def configure_rank_groups(revision, tree, device_barrier=False, large_batch=False, hidden_sweep=False):
+def configure_rank_groups(revision, tree, device_barrier=False, large_batch=False, hidden_sweep=False,
+                          host_indices=tuple(range(8)), qp_split=(16, 8)):
     global REVISION, TREE, BRANCH, ROOT, REMOTE, MATRIX, CASES, RUN_TIMEOUT, PORT
-    global DEVICE_BARRIER_MATRIX, HIDDEN_SWEEP
+    global DEVICE_BARRIER_MATRIX, HIDDEN_SWEEP, HOST_INDICES, QP_SPLIT
     HIDDEN_SWEEP = hidden_sweep
+    HOST_INDICES = tuple(host_indices)
+    QP_SPLIT = tuple(qp_split)
+    assert len(HOST_INDICES) in (6, 8) and len(set(HOST_INDICES)) == len(HOST_INDICES)
+    assert all(0 <= host < 8 for host in HOST_INDICES)
+    assert QP_SPLIT in ((16, 8), (48, 16))
+    assert hidden_sweep or (len(HOST_INDICES) == 8 and QP_SPLIT == (16, 8))
     assert re.fullmatch(r"[0-9a-f]{40}", revision) and re.fullmatch(r"[0-9a-f]{40}", tree)
     assert not large_batch or device_barrier
     REVISION, TREE = revision, tree
@@ -70,8 +79,9 @@ def configure_rank_groups(revision, tree, device_barrier=False, large_batch=Fals
         MATRIX = [*MATRIX[:MATRIX.index("--bs")], "--bs", "64", "128",
                   "--directions", "read", "write", "--builders", "single", "--packs", "1",
                   "--hidden", *(str(h) for h in hidden_sizes), "--rank-sync", "none", "drain"]
+        MATRIX[MATRIX.index("--qps") + 1] = f"{QP_SPLIT[0]}:{QP_SPLIT[1]}"
         CASES = [
-            f"clos_fullmesh-bs{bs}-{direction}-single-k1-db16-qp16_8-expert_peer-direct-sq0"
+            f"clos_fullmesh-bs{bs}-{direction}-single-k1-db16-qp{QP_SPLIT[0]}_{QP_SPLIT[1]}-expert_peer-direct-sq0"
             + ("-rank-sync-drain" if sync == "drain" else "")
             + (f"-h{hidden}" if hidden != 5120 else "")
             for bs, direction, hidden, sync in product((64, 128), ("read", "write"), hidden_sizes, ("none", "drain"))
@@ -111,7 +121,7 @@ def run_node(node, client, bootstrap, results_dir="results"):
     args = ["timeout", "-k", "10", str(RUN_TIMEOUT), "python3",
             f"{REMOTE}/source/tools/urma_coalesce_bench/run.py",
             "--build", f"{REMOTE}/sgl-build", "--output", f"{REMOTE}/{results_dir}",
-            "--nodes", "8", "--node-index", str(node), "--comm-ip", bootstrap,
+            "--nodes", str(len(HOST_INDICES)), "--node-index", str(node), "--comm-ip", bootstrap,
             "--port", str(PORT), "--timeout", str(CASE_TIMEOUT), *MATRIX]
     env = (
         f'export LD_LIBRARY_PATH="{REMOTE}/install-off/lib:${{LD_LIBRARY_PATH:-}}"; '
@@ -144,16 +154,18 @@ def collect(client, nodes, results_dir="results", recover=False):
         sftp.get_channel().settimeout(45)
         for index, name in enumerate(CASES, 1):
             passed = sum(summaries.get(name, {}).get("passed") is True for _, summaries in nodes)
-            if passed != 8:
+            if passed != len(HOST_INDICES):
                 emit({"index": index, "case": name, "passed_nodes": passed})
                 continue
             path = per_case / (f"{index:02}.json" if "--rank-sync" in MATRIX else f"{name}.json")
             try:
                 with sftp.open(f"{REMOTE}/{results_dir}/{name}/result.json", "rb") as stream:
                     result = json.load(stream)
-                assert result["world"] == 64 and result["samples"] == 25
+                assert result["world"] == len(HOST_INDICES) * 8 and result["samples"] == 25
                 ledger = result["rank_ledger"]
-                assert len(ledger) == 64
+                assert len(ledger) == len(HOST_INDICES) * 8
+                if QP_SPLIT == (48, 16):
+                    assert all(rank["active_qps"] == 71 for rank in ledger)
                 stats = result["bandwidth_gb_s_per_rank"]
                 case = result["case"]
                 if HIDDEN_SWEEP or DEVICE_BARRIER_MATRIX or case.get("rank_sync") in ("global", "card", "drain"):
@@ -190,12 +202,12 @@ def grouped_result(index, name, result):
     if hidden != 5120:
         suffix += f"-h{hidden}"
     assert name == (f"clos_fullmesh-bs{case['bs']}-{case['direction']}-single-k1-db16-"
-                    f"qp16_8-expert_peer-direct-sq0{suffix}")
+                    f"qp{QP_SPLIT[0]}_{QP_SPLIT[1]}-expert_peer-direct-sq0{suffix}")
     assert result["alignment"] == "sleep_at_same_stream"
     assert (case["scenario"], case["builder"], case["pack"], case["batch"], case["six"], case["two"],
-            case["scope"], case["layout"]) == ("clos_fullmesh", "single", 1, 16, 16, 8, "expert_peer", "direct")
+            case["scope"], case["layout"]) == ("clos_fullmesh", "single", 1, 16, *QP_SPLIT, "expert_peer", "direct")
     payload = result["payload_bytes"]["total"]
-    assert payload == 63 * 6 * case["bs"] * (hidden + hidden // 32 if case["direction"] == "read" else 2 * hidden)
+    assert payload == (len(HOST_INDICES) * 8 - 1) * 6 * case["bs"] * (hidden + hidden // 32 if case["direction"] == "read" else 2 * hidden)
     phases = result.get("phases", [])
     if sync == "none":
         assert (DEVICE_BARRIER_MATRIX or HIDDEN_SWEEP) and not phases
@@ -226,7 +238,8 @@ def main():
             large_batch = options.get("large_batch", False)
             hidden_sweep = options.get("hidden_sweep", False)
             configure_rank_groups(options["revision"], options["tree"], options.get("device_barrier", False),
-                                  large_batch, hidden_sweep)
+                                  large_batch, hidden_sweep, options.get("host_indices", list(range(8))),
+                                  options.get("qp_split", [16, 8]))
     logging.disable(logging.CRITICAL)
     ROOT.mkdir(parents=True, exist_ok=True)
     previous = Path.cwd().parent / "9892bfb4-9139-485f-b1c8-82657febd9e8"
@@ -234,8 +247,8 @@ def main():
     connected = {}
     stage = "connect"
     try:
-        clients = connect_hosts(connected)
-        bootstrap = credentials()[0][0]
+        clients = connect_hosts(connected, HOST_INDICES)
+        bootstrap = credentials()[HOST_INDICES[0]][0]
         prior = ROOT.with_name("pod-hidden5120-rank-groups-single")
         if large_batch and (prior / "host0-build.stdout.json").is_file():
             stage = "reuse_build"
@@ -268,11 +281,12 @@ def main():
             stage = "benchmark"
             with (ROOT / "launch.json").open("x", encoding="utf-8") as marker:
                 json.dump({"revision": REVISION, "cases": CASES}, marker)
-            emit({"stage": stage, "revision": REVISION, "ranks": 64, "cases": len(CASES)})
+            emit({"stage": stage, "revision": REVISION, "ranks": len(HOST_INDICES) * 8, "host_indices": HOST_INDICES, "cases": len(CASES)})
             nodes = list(pool.map(lambda pair: run_node(*pair, bootstrap), enumerate(clients)))
         stage = "collect"
         rows = collect(clients[0], nodes)
         report = {"revision": REVISION, "expected": len(CASES), "passed": len(rows),
+                  "ranks": len(HOST_INDICES) * 8, "host_indices": HOST_INDICES, "qp_split": QP_SPLIT,
                   "node_exit_codes": [code for code, _ in nodes]}
         if large_batch or hidden_sweep:
             report["elapsed_us"] = []

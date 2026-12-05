@@ -87,7 +87,7 @@ def check_idle(clients, wait_seconds=0):
     with ThreadPoolExecutor(max_workers=8) as pool:
         while True:
             states = list(pool.map(partial(remote_json, script=OCCUPANCY, cann=False, timeout=25), clients))
-            assert len(states) == 8 and all(len(cards) == 8 for cards in states)
+            assert len(states) == len(clients) and all(len(cards) == 8 for cards in states)
             occupied = [[i, d, s] for i, cards in enumerate(states) for d, s in enumerate(cards) if s != "idle"]
             if not occupied:
                 return

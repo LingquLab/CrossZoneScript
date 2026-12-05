@@ -44,9 +44,9 @@ def upload_plans(client, root, names):
             sftp.put(str(root / name), f"{REMOTE}/{remote_name}")
 
 
-def connect_hosts(connected):
+def connect_hosts(connected, indices=range(8)):
     failed = {}
-    for index in range(8):
+    for index in indices:
         if index in connected:
             continue
         if index:
@@ -69,8 +69,8 @@ def connect_hosts(connected):
         time.sleep(1)
     if failed:
         print(json.dumps({"connect_failures": failed}), flush=True)
-        raise RuntimeError("EP64_REQUIRES_ALL_EIGHT_PODS")
-    return [connected[index] for index in range(8)]
+        raise RuntimeError("REQUIRED_PODS_UNAVAILABLE")
+    return [connected[index] for index in indices]
 
 
 def main(*, scope="expert_peer"):
