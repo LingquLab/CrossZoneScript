@@ -213,9 +213,9 @@ def main():
     try:
         clients = connect_hosts(connected)
         bootstrap = credentials()[0][0]
-        if large_batch:
+        prior = ROOT.with_name("pod-hidden5120-rank-groups-single")
+        if large_batch and (prior / "host0-build.stdout.json").is_file():
             stage = "reuse_build"
-            prior = ROOT.with_name("pod-hidden5120-rank-groups-single")
             report = read_json(prior / "host0-build.stdout.json")
             assert report["revision"] == REVISION and report["tree"] == TREE and report["status"] == "PASS"
             digest = report["builds"][0]["archive_sha256"]
@@ -253,11 +253,18 @@ def main():
                   "node_exit_codes": [code for code, _ in nodes]}
         if large_batch:
             report["elapsed_us"] = []
+            report["barrier_us"] = []
             for index, *_ in rows:
                 result = read_json(ROOT / "results" / f"{index:02}.json")
                 assert result["timing"] == "same_stream_acl_events_max_rank"
                 elapsed = result["slowest_rank_us"]
                 report["elapsed_us"].append([index, round(elapsed["mean"], 6), round(elapsed["p50"], 6)])
+                if result["case"]["rank_sync"] == "global":
+                    assert result["barrier_timing"] == "block0_before_local_sync_to_global_release"
+                    barrier = result["barrier_max_rank_us"]
+                    mean_rank = result["barrier_mean_rank_us"]
+                    report["barrier_us"].append([index, round(barrier["mean"], 6),
+                                                 round(barrier["p50"], 6), round(mean_rank["mean"], 6)])
         (ROOT / "summary.json").write_text(json.dumps({"summary": report, "cases": rows}), encoding="utf-8")
         if "--rank-sync" in MATRIX:
             report["cases"] = rows
