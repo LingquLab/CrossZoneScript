@@ -29,7 +29,8 @@ paths=[root/'build'/name for name in ('ubx_dispatch_ep32.o','ubx_dispatch_round_
 before={p.name:hashlib.sha256(p.read_bytes()).hexdigest() for p in paths}
 with tarfile.open(root/'export-repair.tar.gz') as tar:
  for member in tar.getmembers():
-  assert member.isfile() and member.name.endswith('.py') and '..' not in Path(member.name).parts and not Path(member.name).is_absolute()
+  assert (member.isfile() or member.isdir()) and '..' not in Path(member.name).parts and not Path(member.name).is_absolute()
+  if member.isfile(): assert member.name.endswith('.py')
  tar.extractall(root/'operator')
 after={p.name:hashlib.sha256(p.read_bytes()).hexdigest() for p in paths}
 assert before==after
