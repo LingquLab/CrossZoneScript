@@ -5,11 +5,29 @@ from pathlib import Path
 import runpy
 import tempfile
 import unittest
+from unittest.mock import Mock, patch
 from dispatch_ab_bench import balanced_routes
 from dispatch_node_ops import verify_failed_run_exit, verify_preworker_exit
+from dispatch_ep64_remote import wait_stable_idle
 
 
 class Ep16BusinessTest(unittest.TestCase):
+    def test_stable_idle_resets_on_busy_or_unknown(self):
+        safe = [dict(status='passed', safe_to_use=True)] * 2
+        busy = [dict(status='passed', safe_to_use=True), dict(status='passed', safe_to_use=False)]
+        unknown = [dict(status='failed'), dict(status='passed', safe_to_use=True)]
+        probe = Mock(side_effect=[safe, busy, safe, unknown, safe, safe, safe])
+        record = Mock()
+        with patch('time.monotonic', return_value=0), patch('time.sleep'):
+            self.assertEqual(wait_stable_idle(probe, record), safe)
+        self.assertEqual([call.args[1] for call in record.call_args_list], [1, 0, 1, 0, 1, 2, 3])
+
+    def test_stable_idle_timeout_does_not_authorize_launch(self):
+        safe = [dict(status='passed', safe_to_use=True)] * 2
+        with patch('time.monotonic', side_effect=[0, 601]), patch('time.sleep'):
+            with self.assertRaisesRegex(AssertionError, 'no_test_started'):
+                wait_stable_idle(lambda:safe, Mock())
+
     def test_ep16_routes_keep_six_distinct_ranks_and_four_rows_per_expert(self):
         counts = Counter()
         for rank in range(16):

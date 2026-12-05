@@ -156,7 +156,9 @@ def main():
                 report.update(status='passed', import_passed=True, files_verified=len(PAYLOAD['digests']))
         elif action == 'verify_pair34_preworker_exit':
             assert WEEKLY93_MODE
-            run_id = 'dispatch-ab-ep64-weekly93-business16-pair34-20261205_111303'
+            run_id = PAYLOAD.get('previous_run_id', 'dispatch-ab-ep64-weekly93-business16-pair34-20261205_111303')
+            assert run_id in ('dispatch-ab-ep64-weekly93-business16-pair34-20261205_111303',
+                              'dispatch-ab-ep64-weekly93-business16-pair34-20261205_112300')
             output = ROOT / 'run' / run_id
             report.update(verify_preworker_exit(output, run_id))
         elif action == 'verify_failed_ep64_exit':

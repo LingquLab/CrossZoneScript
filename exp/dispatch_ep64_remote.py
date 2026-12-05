@@ -26,15 +26,31 @@ assert not BUSINESS_TWO_HOSTS or (WEEKLY93_MODE and not COLLECTIVE_ONLY)
 BUSINESS_PAIR = globals().get('BUSINESS_PAIR')
 RETRY_UNSTARTED_PAIRS = globals().get('RETRY_UNSTARTED_PAIRS', False)
 RETRY_PAIR34 = globals().get('RETRY_PAIR34', False)
+STABLE_PAIR34 = globals().get('STABLE_PAIR34', False)
 BUSINESS_PAIR_HOSTS = {'12': HOSTS[0:2], '34': HOSTS[2:4], '56': HOSTS[4:6], '78': HOSTS[6:8]}
 assert BUSINESS_PAIR is None or (BUSINESS_TWO_HOSTS and BUSINESS_PAIR in BUSINESS_PAIR_HOSTS)
 assert not RETRY_PAIR34 or (BUSINESS_TWO_HOSTS and BUSINESS_PAIR == '34' and not RETRY_UNSTARTED_PAIRS)
+assert not STABLE_PAIR34 or RETRY_PAIR34
 if globals().get('COLLECTIVE_TWO_HOSTS', False):
     assert COLLECTIVE_ONLY and WEEKLY93_MODE
     HOSTS = ['141.61.54.220', '141.61.54.216']
 if BUSINESS_TWO_HOSTS:
     HOSTS = BUSINESS_PAIR_HOSTS[BUSINESS_PAIR] if BUSINESS_PAIR is not None else ['141.61.54.220', '141.61.54.216']
 WORLD = len(HOSTS) * 8
+
+
+def wait_stable_idle(probe, record, timeout=600, required=3):
+    deadline = time.monotonic() + timeout
+    consecutive = 0
+    while True:
+        rows = probe()
+        safe = bool(rows) and all(r.get('status') == 'passed' and r.get('safe_to_use') is True for r in rows)
+        consecutive = consecutive + 1 if safe else 0
+        record(rows, consecutive)
+        assert time.monotonic() < deadline, 'devices_busy_or_unknown_no_test_started'
+        if consecutive >= required:
+            return rows
+        time.sleep(5)
 
 
 def main():
@@ -61,8 +77,8 @@ def main():
         assert BUSINESS_TWO_HOSTS and BUSINESS_PAIR is not None
         receipt = receipt.with_name(receipt.stem + '-retry1.json')
     if RETRY_PAIR34:
-        previous_pair_receipt = receipt.with_name(receipt.stem + '-retry1.json')
-        receipt = receipt.with_name(receipt.stem + '-retry2.json')
+        previous_pair_receipt = receipt.with_name(receipt.stem + ('-retry2.json' if STABLE_PAIR34 else '-retry1.json'))
+        receipt = receipt.with_name(receipt.stem + ('-retry3.json' if STABLE_PAIR34 else '-retry2.json'))
     folder.mkdir(exist_ok=False)
     report = dict(status='failed', phase='dispatch_combine_clock_ab_ep64', run_id=run_id,
                   tests_started=False, npu_tests_run=False, log_dir=str(folder), arcvexa_tests_restarted=False,
@@ -116,16 +132,22 @@ def main():
     try:
         if RETRY_PAIR34:
             previous = json.loads(previous_pair_receipt.read_text())
-            checked = json.loads((ROOT / 'run/scripts/weekly93-pair34-failure-inspection-result.json').read_text())
             assert previous['status'] == 'failed' and previous['hosts'] == HOSTS
-            assert previous['run_id'] == checked['run_id'] == 'dispatch-ab-ep64-weekly93-business16-pair34-20261205_111303'
-            assert previous['ranks_reported'] == 0 and previous['npu_tests_run'] is False
-            assert checked['status'] == 'passed' and checked['inspection_complete']
-            assert len(checked['hosts']) == 2 and {row['host'] for row in checked['hosts']} == set(HOSTS)
-            assert all(row['completion_recorded'] and not row['live_owned_pids'] and not row['process_identity_unknown']
-                and row['ranks_reported'] == 0 and row['forced_kill'] is False for row in checked['hosts'])
+            if STABLE_PAIR34:
+                assert previous['run_id'] == 'dispatch-ab-ep64-weekly93-business16-pair34-20261205_112300'
+                assert previous['npu_tests_run'] is False and previous['failed_stage'] == 'wait_all_nodes_ready'
+                assert len(previous['nodes']) == 2 and all(row['status'] == 'failed'
+                    and 'torchrun_pid' not in row and row['forced_kill'] is False for row in previous['nodes'])
+            else:
+                checked = json.loads((ROOT / 'run/scripts/weekly93-pair34-failure-inspection-result.json').read_text())
+                assert previous['run_id'] == checked['run_id'] == 'dispatch-ab-ep64-weekly93-business16-pair34-20261205_111303'
+                assert previous['ranks_reported'] == 0 and previous['npu_tests_run'] is False
+                assert checked['status'] == 'passed' and checked['inspection_complete']
+                assert len(checked['hosts']) == 2 and {row['host'] for row in checked['hosts']} == set(HOSTS)
+                assert all(row['completion_recorded'] and not row['live_owned_pids'] and not row['process_identity_unknown']
+                    and row['ranks_reported'] == 0 and row['forced_kill'] is False for row in checked['hosts'])
             stage = 'verify_previous_pair34_exit'
-            report['prior_pair_exit_checks'] = parallel('verify_pair34_preworker_exit', lambda i, h: {})
+            report['prior_pair_exit_checks'] = parallel('verify_pair34_preworker_exit', lambda i, h: dict(previous_run_id=previous['run_id']))
             require(report['prior_pair_exit_checks'], 'previous_pair34_effects_unconfirmed')
             report['previous_run_id'] = previous['run_id']
         if RETRY_UNSTARTED_PAIRS:
@@ -219,15 +241,21 @@ def main():
         checkpoint()
         require(report['deployment'], 'deployment_verification_failed')
         stage = 'preflight_occupancy'
-        deadline = time.monotonic() + (600 if RETRY_PAIR34 else 120)
-        while True:
-            preflight = parallel('occupancy', lambda i, h: {}, timeout=70)
-            report['final_preflight'] = preflight
-            checkpoint()
-            if all(r.get('status') == 'passed' and r.get('safe_to_use') is True for r in preflight):
-                break
-            assert time.monotonic() < deadline, 'devices_busy_or_unknown_no_test_started'
-            time.sleep(5)
+        if STABLE_PAIR34:
+            def record_idle(rows, consecutive):
+                report.update(final_preflight=rows, consecutive_idle_checks=consecutive, required_idle_checks=3)
+                checkpoint()
+            wait_stable_idle(lambda:parallel('occupancy', lambda i,h:{}, timeout=70), record_idle)
+        else:
+            deadline = time.monotonic() + (600 if RETRY_PAIR34 else 120)
+            while True:
+                preflight = parallel('occupancy', lambda i, h: {}, timeout=70)
+                report['final_preflight'] = preflight
+                checkpoint()
+                if all(r.get('status') == 'passed' and r.get('safe_to_use') is True for r in preflight):
+                    break
+                assert time.monotonic() < deadline, 'devices_busy_or_unknown_no_test_started'
+                time.sleep(5)
         port = 29796 if BUSINESS_TWO_HOSTS else ((29795 if WORLD == 16 else 29794) if COLLECTIVE_ONLY else (29793 if WEEKLY93_MODE else 29782))
         if HOSTS[0] == CONTROLLER_HOST:
             with socket.socket() as sock:
