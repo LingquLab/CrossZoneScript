@@ -46,9 +46,8 @@ def main():
             elif 'connect_failures' in record:
                 report['connect_failures'] = record['connect_failures']
     report['connection_records'] = connection_records[-24:]
-    if label == 'pod-paced-build':
-        report['build'] = read(root / 'host0-build.stdout.json')
-    else:
+    report['build'] = read(root.with_name('pod-paced-build') / 'host0-build.stdout.json')
+    if label != 'pod-paced-build':
         report['summary'] = read(root / 'verified-summary.json')
         failures = []
         for node in range(8):
