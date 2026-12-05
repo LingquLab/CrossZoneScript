@@ -1,4 +1,4 @@
-"""按 hidden 依次运行双 32P 单 SGE 均匀路由矩阵，每档启动前检查 8 台节点。"""
+"""比较双 32P 与直接 64P 单 SGE，每档 hidden 启动前检查 8 台节点。"""
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
@@ -16,14 +16,15 @@ import selected_matrix as runner
 from deploy import password, remote_run
 
 
-PIN = "bf7a947fb49a97cebd7b637626a7d30caea222be"
+PIN = "e0ccc5d2c92797748e922e08f4c0a3eac6fb3d69"
 HIDDEN_SIZES = (5120, 4096, 3072, 2048, 1024, 512)
-CASES = list(product((32, 64, 128, 256, 512), ("read", "write"), range(1, 5)))
-CASE_KEYS = [f"{bs}-{direction}-{pack}" for bs, direction, pack in CASES]
+MODES = ("group32p", "flat64p")
+CASES = list(product((32, 64, 128, 256, 512), ("read", "write"), range(1, 5), MODES))
+CASE_KEYS = [f"{bs}-{direction}-{pack}-{mode}" for bs, direction, pack, mode in CASES]
 CASE_TIMEOUT = 180
 MATRIX_TIMEOUT = len(CASES) * CASE_TIMEOUT + 120
-STAGE = Path.cwd() / "urma-grouped-single-hidden"
-JOB = "/var/tmp/tilexr-urma-grouped-hidden-68f83e1f"
+STAGE = Path.cwd() / "urma-grouped-flat-single-hidden"
+JOB = "/var/tmp/tilexr-urma-grouped-flat-hidden-68f83e1f"
 REMOTE = Path(__file__).with_suffix(".sh").read_text(encoding="utf-8")
 ENTRY = "tools/urma_coalesce_bench/run_grouped_32p.py"
 
@@ -32,18 +33,20 @@ def validate_cli(source, bootstrap):
     for hidden in HIDDEN_SIZES:
         run = subprocess.run(
             [sys.executable, str(source / ENTRY), "--build", ".", "--output", ".", "--node-index", "0",
-             "--comm-ip", bootstrap, "--hidden", str(hidden), "--dry-run"],
+             "--comm-ip", bootstrap, "--hidden", str(hidden), "--compare-flat", "--dry-run"],
             capture_output=True, check=True, timeout=30,
         )
         cases = [json.loads(line) for line in run.stdout.splitlines()]
-        assert [(row["case"]["bs"], row["case"]["direction"], row["case"]["pack"]) for row in cases] == CASES
-        for row in cases:
+        assert len(cases) == len(CASES)
+        for row, (bs, direction, pack, mode) in zip(cases, CASES):
             case = row["case"]
-            assert (case["hidden"], case["routing"], case["rank_group_size"]) == (hidden, "uniform", 32)
+            assert (case["bs"], case["direction"], case["pack"]) == (bs, direction, pack)
+            assert (case["hidden"], case["routing"], case["rank_group_size"]) == (hidden, "uniform", 32 if mode == "group32p" else 64)
             assert case["builder"] == "single"
             assert len(row["commands"]) == 8
+            flag = "--grouped-32p" if mode == "group32p" else "--flat-64p"
             assert all(command[2] == "64" and command[8] == "single"
-                       and command[-2:] == ["--grouped-32p", str(hidden)] for command in row["commands"])
+                       and command[-2:] == [flag, str(hidden)] for command in row["commands"])
 
 
 def run_node(client, index, hidden, bootstrap, port):
@@ -75,7 +78,7 @@ def sweep(pool, hosts, secret, state, deadline):
         state["pending"] = hidden
         runner.save(state)
         runner.event(stage="running_hidden", hidden=hidden, idle=idle, planned=len(CASES))
-        jobs = [pool.submit(runner.execute, host, secret, run_node, index, hidden, hosts[0], 46000 + 200 * slot)
+        jobs = [pool.submit(runner.execute, host, secret, run_node, index, hidden, hosts[0], 46000 + 400 * slot)
                 for index, host in enumerate(hosts)]
         nodes = [job.result().get("rows", {}) for job in jobs]
         if any(set(rows) != set(CASE_KEYS) for rows in nodes):
@@ -96,12 +99,16 @@ def report(status, state):
     for hidden, cases in state.get("finished", {}).items():
         values = [v for v in cases.values() if v is not None]
         counts[hidden] = len(values)
-        if values:
-            bandwidth[hidden] = round(statistics.fmean(values), 3)
+        means = {}
+        for mode in MODES:
+            mode_values = [v for case, v in cases.items() if case.endswith("-" + mode) and v is not None]
+            if mode_values:
+                means[mode] = round(statistics.fmean(mode_values), 3)
+        bandwidth[hidden] = means
         failures += [f"{hidden}:{case}" for case, v in cases.items() if v is None]
     if status == "finished":
         status = "failed_cases" if failures else "passed"
-    summary = dict(status=status, done_hidden=list(counts), passed=sum(counts.values()), planned=240,
+    summary = dict(status=status, done_hidden=list(counts), passed=sum(counts.values()), planned=len(CASES) * len(HIDDEN_SIZES),
                    failed=len(failures), first_failure=next(iter(failures), None),
                    pending=state.get("pending"), clos_mean=bandwidth)
     text = json.dumps(summary, separators=(",", ":"))
@@ -146,6 +153,8 @@ def main():
             runner.event(stage="build", nodes=builds)
             failed = [str(index) for index, result in enumerate(builds) if result.get("exit") != 0]
             if failed:
+                print("build_stages=" + json.dumps([result.get("stage", result.get("error", "unknown")) for result in builds],
+                                                   separators=(",", ":")), file=sys.stderr, flush=True)
                 return report("build_failed_nodes_" + "_".join(failed), state)
             stage = "sweep"
             return report(sweep(pool, hosts, secret, state, deadline), state)
