@@ -19,7 +19,7 @@ folder=Path('run/scripts')/('pr1-occupants-'+datetime.datetime.now().strftime('%
 folder.mkdir(parents=True)
 def inspect(plan):
     owned=[context['build']['snapshot'],plan['container_repo'],str(Path(plan['host_base'])/'source')]
-    remote='''import concurrent.futures,datetime,json
+        remote='''import concurrent.futures,datetime,json,os,subprocess
 from pathlib import Path
 scope={'__name__':'pr1_occupants','OWNED_PATHS':OWNED}
 exec(compile(SOURCE,'approved_occupant_inspector','exec'),scope)
@@ -27,6 +27,32 @@ with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
     devices=list(pool.map(scope['inspect'],range(8)))
 for device in devices:
     for process in device['processes']: process.pop('references_arcvexa_checkout',None)
+init_pid=int(subprocess.check_output(['docker','inspect','--format','{{.State.Pid}}','deepep_test'],text=True,timeout=15).strip())
+namespace=os.readlink('/proc/'+str(init_pid)+'/ns/pid')
+reported={p['pid'] for d in devices for p in d['processes']}
+matches={pid:[] for pid in reported}
+for proc in Path('/proc').iterdir():
+    if not proc.name.isdecimal(): continue
+    try:
+        if os.readlink(proc/'ns/pid')!=namespace: continue
+        status=(proc/'status').read_text()
+        ids=next((list(map(int,line.split()[1:])) for line in status.splitlines() if line.startswith('NSpid:')),[])
+        keys=reported.intersection({int(proc.name),*ids})
+        if not keys: continue
+        cwd=str((proc/'cwd').resolve())
+        command=(proc/'cmdline').read_bytes().replace(b'\\0',b' ').decode(errors='replace')
+        stat=(proc/'stat').read_text().rsplit(')',1)[1].split()
+        entry=dict(host_pid=int(proc.name),namespace_pids=ids,process_name=(proc/'comm').read_text().strip()[:60],
+            parent_pid=int(stat[1]),start_ticks=int(stat[19]),
+            candidate_checkout_process=any(path in command or cwd==path for path in OWNED))
+        for pid in keys: matches[pid].append(entry)
+    except (OSError,ValueError,StopIteration): pass
+for device in devices:
+    for process in device['processes']:
+        process['deepep_test_namespace_matches']=matches[process['pid']]
+        process['belongs_to_exp_benchmark']=None
+        if len(matches[process['pid']])==1:
+            process['belongs_to_exp_benchmark']=matches[process['pid']][0]['candidate_checkout_process']
 report=dict(host=HOST,read_only=True,inspection_complete=all(d['state'] in ('idle','busy') for d in devices),
     devices=devices,tests_restarted=False,processes_terminated=False)
 path=Path(BASE)/'logs'/('occupants-'+datetime.datetime.now().strftime('%Y%m%d_%H%M%S')+'.json')
