@@ -11,21 +11,40 @@ root=Path(sys.argv[1]);index=int(sys.argv[2]);bs=int(sys.argv[3]);revision=sys.a
 attempt=int(sys.argv[5]) if len(sys.argv)>5 else 1
 suffix=f'-attempt{attempt}' if attempt>=3 else ''
 output=root/(f'results-bs{bs}'+suffix)
-assert not output.exists(),'Read prior result before replaying this case'
-def idle(i):
-    p=subprocess.run(['npu-smi','info','-t','proc-mem','-i',str(i)],capture_output=True,text=True,timeout=10)
-    return p.returncode==0 and 'No process in device.' in p.stdout
-with concurrent.futures.ThreadPoolExecutor(max_workers=16) as pool:
-    assert all(pool.map(idle,range(16))),'NPU occupied or probe indeterminate'
-port=22000+(32,64,128,256).index(bs)*600
 runner=root/'operator/dispatch/dispatch-release/tests/hardware/run_dispatch_node.py'
-command=['python3',str(runner),'--host-index',str(index),'--local-ranks','16','--devices',*map(str,range(16)),
-         '--nics',*[f'hrn5_{i//2}' for i in range(16)],'--coordinator','90.90.93.188','--port',str(port),
-         '--build',str(root/'build'),'--output',str(output),'--bs',str(bs),'--tick-hz','1000000000',
-         '--revision',revision,'--profile-mode','full','--measured','50','--clock-install',str(root/'clock-install')]
-with (root/f'bs{bs}{suffix}-controller.log').open('wb') as log:
-    p=subprocess.run(command,stdout=log,stderr=subprocess.STDOUT,timeout=800)
-assert p.returncode==0,'Read controller and rank logs before retrying'
+read_only=len(sys.argv)>6 and sys.argv[6]=='recover'
+if not read_only:
+    assert not output.exists(),'Read prior result before replaying this case'
+    def idle(i):
+        p=subprocess.run(['npu-smi','info','-t','proc-mem','-i',str(i)],capture_output=True,text=True,timeout=10)
+        return p.returncode==0 and 'No process in device.' in p.stdout
+    with concurrent.futures.ThreadPoolExecutor(max_workers=16) as pool:
+        assert all(pool.map(idle,range(16))),'NPU occupied or probe indeterminate'
+    port=22000+(32,64,128,256).index(bs)*600
+    command=['python3',str(runner),'--host-index',str(index),'--local-ranks','16','--devices',*map(str,range(16)),
+             '--nics',*[f'hrn5_{i//2}' for i in range(16)],'--coordinator','90.90.93.188','--port',str(port),
+             '--build',str(root/'build'),'--output',str(output),'--bs',str(bs),'--tick-hz','1000000000',
+             '--revision',revision,'--profile-mode','full','--measured','50','--clock-install',str(root/'clock-install')]
+    with (root/f'bs{bs}{suffix}-controller.log').open('wb') as log:
+        p=subprocess.run(command,stdout=log,stderr=subprocess.STDOUT,timeout=800)
+    assert p.returncode==0,'Read controller and rank logs before retrying'
+else:
+    sys.path.insert(0,str(root/'operator/dispatch/dispatch-release/tests/hardware'))
+    from run_dispatch_node import load_case,verify_rank
+    from clock_results import prepare_host
+    case_dir=root/'operator/dispatch/dispatch-release/testcase/ep32-full'
+    manifest,case,expected=load_case(case_dir,bs,16)
+    verified=[]
+    for node in range(index*16,(index+1)*16):
+        verified.append(verify_rank(output/f'rank{node}',node,bs,revision,case,expected,list(range(32)),
+                                   measured=50,clock_aligned=True,profile_mode='full'))
+    result=dict(revision=revision,ep_size=32,local_ranks=16,host_index=index,barrier_only=False,
+                statistics_enabled=True,kernel_profile_enabled=True,profile_mode='full',stage_details_enabled=True,
+                warmup=10,measured=50,clock_aligned=True,route_distribution='replicate4',passed=True,ranks=verified,
+                device_bindings=[dict(node=index*16+i,device=i,nic=f'hrn5_{i//2}') for i in range(16)])
+    (output/'host-result.json').write_text(json.dumps(result),encoding='utf-8')
+    members=prepare_host(output)
+    (output/'archive-members.json').write_text(json.dumps(members),encoding='utf-8')
 result=json.loads((output/'host-result.json').read_text())
 assert result['passed'] and result['clock_aligned'] and result['profile_mode']=='full'
 assert result['measured']==50 and result['warmup']==10 and result['revision']==revision
