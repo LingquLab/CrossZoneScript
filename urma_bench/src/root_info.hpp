@@ -176,20 +176,11 @@ inline EidMatchKind match_comm_addr_raws(const uint8_t* raws, size_t raw_size, c
         return EidMatchKind::kNone;
 
     if (raw_size >= 16) {
-        bool trailing_zero = true;
-        for (size_t i = 16; i < raw_size; ++i) {
-            if (raws[i] != 0) {
-                trailing_zero = false;
-                break;
-            }
-        }
-        if (trailing_zero) {
-            if (std::memcmp(raws, target.raw.data(), 16) == 0)
-                return EidMatchKind::kRawDirect;
-            const Eid16 reversed = reverse_eid(target);
-            if (std::memcmp(raws, reversed.raw.data(), 16) == 0)
-                return EidMatchKind::kRawReversed;
-        }
+        if (std::memcmp(raws, target.raw.data(), 16) == 0)
+            return EidMatchKind::kRawDirect;
+        const Eid16 reversed = reverse_eid(target);
+        if (std::memcmp(raws, reversed.raw.data(), 16) == 0)
+            return EidMatchKind::kRawReversed;
     }
 
     // Fallback: some Hcomm address types store NUL-terminated hex or IPv6 text in raws.

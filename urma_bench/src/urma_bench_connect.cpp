@@ -65,11 +65,10 @@ void check_hcomm(Status rc, const char* expr) {
 }
 
 bool same_endpoint_desc(const EndpointDesc& a, const EndpointDesc& b) {
-    return a.protocol == b.protocol &&
-           a.commAddr.type == b.commAddr.type &&
-           std::memcmp(a.commAddr.raws, b.commAddr.raws, sizeof(a.commAddr.raws)) == 0 &&
-           a.loc.locType == b.loc.locType &&
-           std::memcmp(a.loc.raws, b.loc.raws, sizeof(a.loc.raws)) == 0;
+    if (a.protocol != b.protocol || a.commAddr.type != b.commAddr.type || a.loc.locType != b.loc.locType)
+        return false;
+    const size_t addr_cmp_len = std::min<size_t>(16, sizeof(a.commAddr.raws));
+    return std::memcmp(a.commAddr.raws, b.commAddr.raws, addr_cmp_len) == 0;
 }
 
 template <typename T>
