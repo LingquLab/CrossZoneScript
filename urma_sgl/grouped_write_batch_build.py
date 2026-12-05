@@ -1,4 +1,4 @@
-"""并行在 8 台节点上构建批处理版 urma_bench Host，复用现有 SDK 和设备 ELF。"""
+"""并行在 8 台节点上构建并发 SIMT 多 jetty 批处理版 urma_bench（含设备 ELF），复用现有 SDK。"""
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
@@ -13,10 +13,10 @@ import selected_matrix as runner
 from deploy import password, remote_run
 
 
-PIN = "624048062e49240e87f8f7a6cb818eb28901e4a4"
+PIN = "de79b2ec60ca63bda35fbbe3e9a105e62b453872"
 BASE_JOB = "/var/tmp/tilexr-urma-64clos-pack-gated-68f83e1f-41def66"
-JOB = "/var/tmp/tilexr-urma-64clos-batch-98057bca-6240480"
-STAGE = Path.cwd() / "urma-64clos-batch-build"
+JOB = "/var/tmp/tilexr-urma-64clos-batch-98057bca-de79b2e"
+STAGE = Path.cwd() / "urma-64clos-batch-build-de79b2e"
 
 BUILD = r'''
 set -eo pipefail
@@ -27,12 +27,11 @@ digest=$3
 cd "$job"
 stage=verify_base
 trap 'rc=$?; printf "stage=%s exit=%s\n" "$stage" "$rc"; exit "$rc"' ERR
-test -s "$base/build/urma_sgl/urma_coalesce_kernel.o"
 test -s "$base/cann-path.txt"
 test -d "$base/install"
 if [[ -s archive-sha256.txt ]] && [[ "$(cat archive-sha256.txt)" = "$digest" ]]; then
     test -x build/urma_sgl/urma_bench
-    cmp -s build/urma_sgl/urma_coalesce_kernel.o "$base/build/urma_sgl/urma_coalesce_kernel.o"
+    test -s build/urma_sgl/urma_coalesce_kernel.o
     printf 'built_existing\n'
     exit 0
 fi
@@ -52,15 +51,14 @@ if [[ ! -e install ]]; then
     ln -s "$base/install" install
 fi
 test "$(readlink -f install)" = "$(readlink -f "$base/install")"
-stage=host_configure
+stage=configure
 cmake -S source/tools/urma_coalesce_bench -B build/urma_sgl -DCMAKE_BUILD_TYPE=Release \
-    -DASCEND_HOME_PATH="$ASCEND_HOME_PATH" -DTILEXR_INSTALL="$job/install" > host_configure.log 2>&1
-cp "$base/build/urma_sgl/urma_coalesce_kernel.o" build/urma_sgl/urma_coalesce_kernel.o
-stage=host_build
-cmake --build build/urma_sgl --target urma_bench --parallel 8 > host_build.log 2>&1
+    -DASCEND_HOME_PATH="$ASCEND_HOME_PATH" -DTILEXR_INSTALL="$job/install" > configure.log 2>&1
+stage=build
+cmake --build build/urma_sgl --target urma_coalesce_device urma_bench --parallel 8 > build.log 2>&1
 stage=verify_artifacts
 test -x build/urma_sgl/urma_bench
-cmp -s build/urma_sgl/urma_coalesce_kernel.o "$base/build/urma_sgl/urma_coalesce_kernel.o"
+test -s build/urma_sgl/urma_coalesce_kernel.o
 printf '%s\n' "$digest" > archive-sha256.txt
 printf 'built\n'
 '''
