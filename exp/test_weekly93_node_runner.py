@@ -145,6 +145,16 @@ class WeeklyNodeRunnerTest(unittest.TestCase):
         self.assertEqual(code, 1)
         launch.assert_not_called()
 
+    def test_eight_host_formal_run_preserves_original_sampling(self):
+        code, _, launch, _, _ = self.run_case(True, coordinated=True, nnodes=8, npu_range='31000-31127')
+        self.assertEqual(code, 0)
+        command = launch.call_args.args[0]
+        self.assertIn('--nnodes=8', command)
+        self.assertEqual(command[command.index('--warmup') + 1], '3')
+        self.assertEqual(command[command.index('--iterations') + 1], '20')
+        self.assertIn('--profile-kernels', command)
+        self.assertIn('HCCL_NPU_SOCKET_PORT_RANGE=31000-31127', command)
+
     def test_abort_and_timeout_cannot_release_a_waiting_node(self):
         namespace = runpy.run_path(str(Path(__file__).with_name('dispatch_node_runner.py')))
         wait = namespace['wait_for_release']

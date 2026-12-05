@@ -10,6 +10,59 @@ from weekly93_four_host_groups_remote import GROUPS, summarize_group, validate_t
 
 
 class FourHostGroupsTest(unittest.TestCase):
+    def eight_host_state(self):
+        return runpy.run_path(str(Path(__file__).with_name('dispatch_ep64_remote.py')),
+            init_globals=dict(WEEKLY93_MODE=True, EIGHT_AFTER_FOUR=True))
+
+    def four_stage_fixture(self, root):
+        logs = root / 'run/scripts'
+        logs.mkdir(parents=True)
+        batch = dict(status='passed', all_two_four_host_groups_passed=True, groups=[])
+        for group, hosts in GROUPS:
+            row = dict(status='passed', hosts=hosts, run_id='passed-four-host-' + group,
+                ranks_reported=32, ranks_passed=32, cleanup_completed=32, all_32_devices_idle_after=True,
+                rank_stages=['completed'], measured_pair_samples=128,
+                context=dict(ep=32, iterations=2, profiler_enabled=True), hccl_npu_socket_port_range='31000-31127',
+                cann_root='/home/c00996840/pkg/cann-9.3.0',
+                backend_binary_sha256='7d06b6240eca432f52ac3a4a6c345e7ab762d4d7de7a36b0710b70f53097d748',
+                clock_binary_sha256='3854f42483d1a05ba8f11af5378af52ed4863ca91a68593e13cc2a5197c17b25')
+            (logs / ('weekly93-ep32-business-group' + group + '-result.json')).write_text(json.dumps(row))
+            batch['groups'].append(dict(group=group, status='passed', hosts=hosts, run_id=row['run_id']))
+        (logs / 'weekly93-two-four-host-groups-result.json').write_text(json.dumps(batch))
+        return logs
+
+    def test_eight_host_formal_profile_has_all_hosts_and_explicit_ports(self):
+        row = self.eight_host_state()
+        self.assertEqual(row['WORLD'], 64)
+        self.assertFalse(row['BUSINESS_SMOKE'])
+        self.assertEqual(row['NPU_PORT_RANGE'], '31000-31127')
+        self.assertEqual(row['HOSTS'], GROUPS[0][1] + GROUPS[1][1])
+
+    def test_eight_host_gate_validates_both_four_host_receipts(self):
+        validate = self.eight_host_state()['validate_four_host_stage']
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            logs = self.four_stage_fixture(root)
+            self.assertEqual(len(validate(root)), 2)
+            path = logs / 'weekly93-ep32-business-group5678-result.json'
+            row = json.loads(path.read_text())
+            row['cleanup_completed'] = 31
+            path.write_text(json.dumps(row))
+            with self.assertRaises(AssertionError):
+                validate(root)
+
+    def test_eight_host_gate_rejects_mismatched_group_run(self):
+        validate = self.eight_host_state()['validate_four_host_stage']
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            logs = self.four_stage_fixture(root)
+            path = logs / 'weekly93-ep32-business-group1234-result.json'
+            row = json.loads(path.read_text())
+            row['run_id'] = 'different-run'
+            path.write_text(json.dumps(row))
+            with self.assertRaises(AssertionError):
+                validate(root)
+
     def test_groups_cover_disjoint_authorized_four_host_sets(self):
         for group, hosts in GROUPS:
             row = runpy.run_path(str(Path(__file__).with_name('dispatch_ep64_remote.py')),

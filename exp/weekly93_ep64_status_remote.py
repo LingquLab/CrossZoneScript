@@ -35,6 +35,9 @@ print(json.dumps(dict(owner_record_found=bool(owner),node_result_found=bool(done
 
 def main():
     receipt = ROOT / 'run/scripts/dispatch-ab-ep64-weekly93-result.json'
+    latest = ROOT / 'run/scripts/dispatch-ab-ep64-weekly93-port-range-result.json'
+    if latest.is_file():
+        receipt = latest
     report = dict(status='passed', read_only=True, receipt_found=receipt.is_file(),
                   tests_restarted=False, processes_terminated=False, blue_hosts_used=False)
     if not receipt.is_file():

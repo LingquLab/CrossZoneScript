@@ -26,6 +26,8 @@ BUSINESS_FOUR_HOSTS = globals().get('BUSINESS_FOUR_HOSTS')
 assert BUSINESS_FOUR_HOSTS is None or (BUSINESS_FOUR_HOSTS in ('1234', '5678') and WEEKLY93_MODE
     and not BUSINESS_TWO_HOSTS and not COLLECTIVE_ONLY)
 BUSINESS_SMOKE = BUSINESS_TWO_HOSTS or BUSINESS_FOUR_HOSTS is not None
+EIGHT_AFTER_FOUR = globals().get('EIGHT_AFTER_FOUR', False)
+assert not EIGHT_AFTER_FOUR or (WEEKLY93_MODE and not BUSINESS_SMOKE and not COLLECTIVE_ONLY)
 assert not BUSINESS_TWO_HOSTS or (WEEKLY93_MODE and not COLLECTIVE_ONLY)
 BUSINESS_PAIR = globals().get('BUSINESS_PAIR')
 RETRY_UNSTARTED_PAIRS = globals().get('RETRY_UNSTARTED_PAIRS', False)
@@ -47,7 +49,7 @@ if BUSINESS_TWO_HOSTS:
 if BUSINESS_FOUR_HOSTS is not None:
     HOSTS = HOSTS[:4] if BUSINESS_FOUR_HOSTS == '1234' else HOSTS[4:]
 WORLD = len(HOSTS) * 8
-NPU_PORT_RANGE = '31000-31127' if PORT_RANGE_PAIR34 or BUSINESS_FOUR_HOSTS is not None else None
+NPU_PORT_RANGE = '31000-31127' if PORT_RANGE_PAIR34 or BUSINESS_FOUR_HOSTS is not None or EIGHT_AFTER_FOUR else None
 
 
 def wait_stable_idle(probe, record, timeout=600, required=3):
@@ -70,6 +72,29 @@ def validate_idle_wait_retry(previous, hosts):
     assert previous['failed_stage'] == 'preflight_occupancy', 'previous_not_idle_wait'
     assert previous['reason'] == 'devices_busy_or_unknown_no_test_started'
     assert not previous.get('nodes') and not previous.get('ranks_reported'), 'previous_worker_effects_unknown'
+
+
+def validate_four_host_stage(root):
+    batch = json.loads((root / 'run/scripts/weekly93-two-four-host-groups-result.json').read_text())
+    assert batch['status'] == 'passed' and batch['all_two_four_host_groups_passed'] is True
+    assert len(batch['groups']) == 2 and {g['group'] for g in batch['groups']} == {'1234', '5678'}
+    receipts = []
+    for group, hosts in [('1234', HOSTS[:4]), ('5678', HOSTS[4:])]:
+        path = root / ('run/scripts/weekly93-ep32-business-group' + group + '-result.json')
+        row = json.loads(path.read_text())
+        saved = next(g for g in batch['groups'] if g['group'] == group)
+        assert saved['status'] == row['status'] == 'passed' and saved['run_id'] == row['run_id']
+        assert saved['hosts'] == row['hosts'] == hosts, 'four_host_prerequisite_identity_mismatch'
+        assert row['ranks_reported'] == row['ranks_passed'] == row['cleanup_completed'] == 32
+        assert row['all_32_devices_idle_after'] is True and row['rank_stages'] == ['completed']
+        assert row['measured_pair_samples'] == 128 and row['context']['ep'] == 32
+        assert row['context']['iterations'] == 2 and row['context']['profiler_enabled'] is True
+        assert row['hccl_npu_socket_port_range'] == '31000-31127'
+        assert row['cann_root'] == CANN
+        assert row['backend_binary_sha256'] == '7d06b6240eca432f52ac3a4a6c345e7ab762d4d7de7a36b0710b70f53097d748'
+        assert row['clock_binary_sha256'] == '3854f42483d1a05ba8f11af5378af52ed4863ca91a68593e13cc2a5197c17b25'
+        receipts.append(dict(group=group, hosts=hosts, run_id=row['run_id'], receipt=str(path)))
+    return receipts
 
 
 def main():
@@ -108,6 +133,8 @@ def main():
         receipt = receipt.with_name(receipt.stem + '-port-range.json')
     if BUSINESS_FOUR_HOSTS is not None:
         receipt = ROOT / ('run/scripts/weekly93-ep32-business-group' + BUSINESS_FOUR_HOSTS + '-result.json')
+    if EIGHT_AFTER_FOUR:
+        receipt = ROOT / 'run/scripts/dispatch-ab-ep64-weekly93-port-range-result.json'
     folder.mkdir(exist_ok=False)
     report = dict(status='failed', phase='dispatch_combine_clock_ab_ep64', run_id=run_id,
                   tests_started=False, npu_tests_run=False, log_dir=str(folder), arcvexa_tests_restarted=False,
@@ -119,6 +146,9 @@ def main():
                          dtype='bfloat16', warmup=1, iterations=2, profiler_enabled=True, ffn_executed=False))
     if NPU_PORT_RANGE is not None:
         report['hccl_npu_socket_port_range'] = NPU_PORT_RANGE
+    if EIGHT_AFTER_FOUR:
+        report['context'] = dict(ep=64, total_bs=256, tokens_per_rank=4, hidden=5120, experts=384,
+            topk=6, dtype='bfloat16', warmup=3, iterations=20, profiler_enabled=True, ffn_executed=False)
     if PORT_RANGE_PAIR34:
         report['hccl_npu_socket_port_range'] = '31000-31127'
         report['validation_scope'] = 'same_business_smoke_with_explicit_npu_socket_port_range'
@@ -164,6 +194,9 @@ def main():
         assert not failed, reason
 
     try:
+        if EIGHT_AFTER_FOUR:
+            stage = 'verify_two_four_host_groups_passed'
+            report['four_host_prerequisites'] = validate_four_host_stage(ROOT)
         if PORT_RANGE_PAIR34:
             previous = json.loads(previous_pair_receipt.read_text())
             checked = json.loads((ROOT / 'run/scripts/weekly93-pair34-port-inspection-result.json').read_text())
@@ -248,7 +281,7 @@ def main():
                       clock_binary_sha256=clock['binary_sha256'], backend_patch_sha256=backend['patch_sha256'],
                       backend_revision=backend['backend_revision'], cann_root=CANN,
                       full_package_built=False, host_compatibility_patch=True)
-        if BUSINESS_SMOKE:
+        if BUSINESS_SMOKE or EIGHT_AFTER_FOUR:
             if BUSINESS_TWO_HOSTS and BUSINESS_PAIR is None:
                 recovered = json.loads((ROOT / 'run/scripts/dispatch-ab-ep64-weekly93-collective16-20261205_024735/recovered-collective-validation.json').read_text())
                 assert recovered['recovered_collective_passed'] and recovered['ranks_passed'] == recovered['cleanup_completed'] == 16
@@ -293,7 +326,7 @@ def main():
         checkpoint()
         require(report['deployment'], 'deployment_verification_failed')
         stage = 'preflight_occupancy'
-        if STABLE_PAIR34 or PORT_RANGE_PAIR34 or BUSINESS_FOUR_HOSTS is not None:
+        if STABLE_PAIR34 or PORT_RANGE_PAIR34 or BUSINESS_FOUR_HOSTS is not None or EIGHT_AFTER_FOUR:
             def record_idle(rows, consecutive):
                 report.update(final_preflight=rows, consecutive_idle_checks=consecutive, required_idle_checks=3)
                 checkpoint()
@@ -309,7 +342,7 @@ def main():
                     break
                 assert time.monotonic() < deadline, 'devices_busy_or_unknown_no_test_started'
                 time.sleep(5)
-        port = 29797 if BUSINESS_FOUR_HOSTS is not None else (29796 if BUSINESS_TWO_HOSTS else ((29795 if WORLD == 16 else 29794) if COLLECTIVE_ONLY else (29793 if WEEKLY93_MODE else 29782)))
+        port = 29798 if EIGHT_AFTER_FOUR else (29797 if BUSINESS_FOUR_HOSTS is not None else (29796 if BUSINESS_TWO_HOSTS else ((29795 if WORLD == 16 else 29794) if COLLECTIVE_ONLY else (29793 if WEEKLY93_MODE else 29782))))
         if HOSTS[0] == CONTROLLER_HOST:
             with socket.socket() as sock:
                 sock.bind(('0.0.0.0', port))
