@@ -4,7 +4,7 @@ import json
 from pathlib import Path
 import subprocess
 
-remote='''import concurrent.futures,json,os,re,signal,time
+remote='''import concurrent.futures,json,os,re,signal,time,subprocess
 from pathlib import Path
 def probe(i):
  p=subprocess.run(['npu-smi','info','-t','proc-mem','-i',str(i)],capture_output=True,text=True,timeout=10)

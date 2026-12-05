@@ -20,6 +20,9 @@ def invoke(name,entry,arguments,timeout):
   p=subprocess.run([sys.executable,str(script/entry),'--args-file',str(args.resolve())],stdout=out,stderr=err,timeout=timeout)
  assert p.returncode==0,'Inspect '+name+' receipts and logs before repeating the action'
 try:
+ if cfg.get('cleanup',False):
+  record['stage']='cleanup';save()
+  invoke('single-matrix-cleanup','cleanup.py',{},120)
  for bs in batches:
   record['stage']='run-bs'+str(bs);save()
   success=Path(f'single-bs{bs}-success.json')
