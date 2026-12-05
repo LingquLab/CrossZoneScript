@@ -32,18 +32,21 @@ CASES = [
 ]
 CASE_TIMEOUT = 300
 RUN_TIMEOUT = len(CASES) * (CASE_TIMEOUT + 5) + 30
+PORT = 48500
 
 
 def configure_rank_groups(revision, tree):
-    global REVISION, TREE, BRANCH, ROOT, REMOTE, MATRIX, CASES, RUN_TIMEOUT
+    global REVISION, TREE, BRANCH, ROOT, REMOTE, MATRIX, CASES, RUN_TIMEOUT, PORT
     assert re.fullmatch(r"[0-9a-f]{40}", revision) and re.fullmatch(r"[0-9a-f]{40}", tree)
     REVISION, TREE = revision, tree
     BRANCH = "codex/urma-hidden5120-scale160-followup"
-    ROOT = Path.cwd() / "urma-bench" / REVISION / "pod-hidden5120-rank-groups"
-    REMOTE = "/tmp/mega-moe-ceab9981-rank-groups-" + REVISION[:8]
-    MATRIX = [*MATRIX[:MATRIX.index("--packs")], "--packs", "1", "--rank-sync", "global", "card"]
-    CASES = [f"{name}-rank-sync-{sync}" for name in CASES if "-k1-" in name for sync in ("global", "card")]
+    ROOT = Path.cwd() / "urma-bench" / REVISION / "pod-hidden5120-rank-groups-single"
+    REMOTE = "/tmp/mega-moe-ceab9981-rank-groups-single-" + REVISION[:8]
+    MATRIX = [*MATRIX[:MATRIX.index("--builders")], "--builders", "single",
+              "--packs", "1", "--rank-sync", "global", "card"]
+    CASES = [f"{name}-rank-sync-{sync}" for name in CASES if "-single-k1-" in name for sync in ("global", "card")]
     RUN_TIMEOUT = len(CASES) * (CASE_TIMEOUT + 5) + 30
+    PORT = 48650
 
 
 def emit(data):
@@ -74,7 +77,7 @@ def run_node(node, client, bootstrap):
             f"{REMOTE}/source/tools/urma_coalesce_bench/run.py",
             "--build", f"{REMOTE}/sgl-build", "--output", f"{REMOTE}/results",
             "--nodes", "8", "--node-index", str(node), "--comm-ip", bootstrap,
-            "--port", "48500", "--timeout", str(CASE_TIMEOUT), *MATRIX]
+            "--port", str(PORT), "--timeout", str(CASE_TIMEOUT), *MATRIX]
     env = (
         f'export LD_LIBRARY_PATH="{REMOTE}/install-off/lib:${{LD_LIBRARY_PATH:-}}"; '
         "export TILEXR_UDMA_ATTACH_EXISTING_RA=1 TILEXR_CLOCK_TRANSPORT=mte; "
