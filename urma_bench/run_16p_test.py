@@ -78,8 +78,17 @@ res = {
     "events": events,
 }
 if rc != 0:
-    res["stdout_tail"] = stdout_text.strip()[-1500:]
-    res["stderr_tail"] = stderr_text.strip()[-1500:]
+    res["stdout_tail"] = stdout_text.strip()[-2000:]
+    err_lines = stderr_text.splitlines()
+    # Keep first exception lines before torchrun elastic_launch boilerplate
+    cut = len(err_lines)
+    for i, ln in enumerate(err_lines):
+        if "ChildFailedError:" in ln or "Traceback (most recent call last):" in ln and i > 5:
+            if "torch/distributed/run.py" in "\n".join(err_lines[i:i+6]):
+                cut = i
+                break
+    useful = "\n".join(err_lines[:cut]).strip()
+    res["stderr_tail"] = (useful[-2000:] if useful else stderr_text.strip()[-2000:])
 print(json.dumps(res, separators=(",", ":")))
 PY
 exit "$rc"
