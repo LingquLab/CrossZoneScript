@@ -39,23 +39,18 @@ def find_ssh(host):
 
 
 REMOTE = r'''
-import glob, json, os, pathlib, re, sys
-d = pathlib.Path(sys.argv[1])
-p = d / "combine_worker.log"
-txt = p.read_text(encoding="utf-8", errors="replace") if p.is_file() else ""
-lines = [l for l in txt.splitlines() if re.search(r"error|trap|assert|507035|Trace|File ", l, re.I)]
+import glob, json, os, pathlib, sys
 plogs = sorted(glob.glob("/root/ascend/log/debug/plog/plog-*.log"), key=os.path.getmtime, reverse=True)[:4]
-p_hits = []
+hits = []
 for pl in plogs:
     for ln in pathlib.Path(pl).read_text(encoding="utf-8", errors="replace").splitlines():
-        if re.search(r"507035|trap|exception|vec|ub|addr|pc|ai core|dispatch_jit|error info", ln, re.I) and "ERROR" in ln:
-            p_hits.append(ln[:200])
-            if len(p_hits) >= 10:
+        if "PrintDavidCoreInfo" in ln or "PrintTaskErrorMsg" in ln:
+            hits.append(ln[ln.find("Print"):][:360])
+            if len(hits) >= 6:
                 break
-    if len(p_hits) >= 10:
+    if hits:
         break
-out = {"w_lines": [l[:180] for l in lines[:8]], "plog": p_hits[:10]}
-print(json.dumps(out, ensure_ascii=True, separators=(",", ":")))
+print(json.dumps({"hits": hits}, ensure_ascii=True, separators=(",", ":")))
 '''
 
 
