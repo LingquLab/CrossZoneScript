@@ -16,7 +16,8 @@ def main():
     options = json.loads(parser.parse_args().args_file.read_text())
     assert set(options) == {'case'}
     assert options['case'] in ('base-timer0-bs32', 'base-timer0-bs32-bs32-v2',
-                               'candidate-timer0-bs32-bs32-v2', 'base-timer0-bs32-bs32-v4')
+                               'candidate-timer0-bs32-bs32-v2', 'base-timer0-bs32-bs32-v4',
+                               'candidate-timer0-bs32-bs32-v4')
     old = Path.cwd().parent / '9892bfb4-9139-485f-b1c8-82657febd9e8'
     sys.path.insert(0, str(old / 'urma-bench/ssh-deps'))
     logging.disable(logging.CRITICAL)
