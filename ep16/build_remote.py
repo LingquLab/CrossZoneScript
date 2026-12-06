@@ -10,12 +10,12 @@ REVISION = '79daabf033849b4ca06510b3cda36d8f2ccd51ec'
 root = Path('/root/deepep-build-validation/ep16-combine-79daabf-b563-v1')
 state = json.loads((root / 'build-result.json').read_text())
 assert state['revision'] == REVISION and state['status'] == 'FAILED'
-assert state['stage'] == 'native-wheel' and not state['device_launch']
-assert any('DEEPEP_NPU_ARCH must be Ascend950' in line for line in state.get('failure_excerpt', []))
-(root / 'build-result-initial-failure.json').write_text(json.dumps(state, indent=2))
+assert state['stage'] == 'native-wheel-arch950' and not state['device_launch']
+assert any('ASCEND_HOME_PATH must name an installed SDK' in line for line in state.get('failure_excerpt', []))
+(root / 'build-result-arch950-failure.json').write_text(json.dumps(state, indent=2))
 state.pop('failure_excerpt', None)
 state.pop('error', None)
-state.update(status='RESUMING', recovery='Set process-local DEEPEP_NPU_ARCH=Ascend950; resume native-wheel only')
+state.update(status='RESUMING', recovery='Use host81 installed CANN 9.3 and explicit Ascend950; preserve frozen A SHMEM; resume native-wheel only')
 
 def save():
     (root / 'build-result.json').write_text(json.dumps(state, indent=2))
@@ -44,10 +44,12 @@ try:
     assert not list(wheels.glob('*.whl')), 'Unexpected completed wheel; inspect before any rebuild'
     # Source only known process-local environment and override task outputs.
     import shlex
-    prefix = 'set -eo pipefail\nsource ' + shlex.quote(str(env_script)) + ' >/dev/null\nexport EP_JIT_CACHE_DIR=' + shlex.quote(str(root / 'jit-cache')) + '\nexport DEEPEP_NPU_ARCH=Ascend950\nexport CMAKE_BUILD_PARALLEL_LEVEL=4\nulimit -Sn 65536\n'
+    prefix = 'set -eo pipefail\nsource ' + shlex.quote(str(env_script)) + ' >/dev/null\nsource /usr/local/Ascend/cann-9.3.0/set_env.sh >/dev/null\nexport ASCEND_HOME_PATH=/usr/local/Ascend/cann-9.3.0\nexport EP_JIT_CACHE_DIR=' + shlex.quote(str(root / 'jit-cache')) + '\nexport DEEPEP_NPU_ARCH=Ascend950\nexport CMAKE_BUILD_PARALLEL_LEVEL=4\nulimit -Sn 65536\n'
+    state['cann_root'] = '/usr/local/Ascend/cann-9.3.0'
+    state['shmem_root'] = '/root/deepep-build-validation/polish-host81-frozenA-env-v1/sdk'
     def shell(stage, args, timeout, cwd=None):
         run(stage, ['bash', '-c', prefix + shlex.join(args)], timeout, cwd)
-    shell('native-wheel-arch950', [py, '-m', 'pip', 'wheel', '--no-deps', '--no-build-isolation', '--no-cache-dir', '--wheel-dir', str(wheels), '.'], 900, source)
+    shell('native-wheel-host81cann', [py, '-m', 'pip', 'wheel', '--no-deps', '--no-build-isolation', '--no-cache-dir', '--wheel-dir', str(wheels), '.'], 900, source)
     found = list(wheels.glob('*.whl'))
     assert len(found) == 1
     wheel = found[0]
