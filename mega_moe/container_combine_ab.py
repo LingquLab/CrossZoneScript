@@ -227,9 +227,17 @@ def segment(options, logs):
 
 
 def main():
+    global ROOT, RESULTS, REVISIONS
     options = json.loads(sys.argv[1])
     assert options['container'] == 'deepep_test'
     assert options['action'] in ('prepare', 'run')
+    study = options.get('study', 'data-as-flag')
+    assert study in ('data-as-flag', 'sentinel')
+    if study == 'sentinel':
+        ROOT = Path('/workspace/codex-ceab9981-combine-sentinel')
+        RESULTS = Path('/deepep-test/megamoe-ep64-results/codex-ceab9981-combine-sentinel')
+        REVISIONS = {'base': 'c69b0dae5f113b6dceb33c0649cac13241c26c5d',
+                     'candidate': 'e1325cea7f450ae6381e616f04ec9d3479153e54'}
     assert sha256((DEPLOYMENT / 'bin/python3').read_bytes()).hexdigest() == WRAPPER_SHA
     RESULTS.mkdir(parents=True, exist_ok=True)
     logs = RESULTS / ('segment-' + options['action'] + '-' + options['segment'])

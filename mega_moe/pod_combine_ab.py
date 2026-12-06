@@ -17,6 +17,8 @@ def main():
     options = json.loads(parser.parse_args().args_file.read_text())
     assert options['action'] in ('prepare', 'run')
     assert options['container'] == 'deepep_test'
+    study = options.get('study', 'data-as-flag')
+    assert study in ('data-as-flag', 'sentinel')
     logging.disable(logging.CRITICAL)
     old = Path.cwd().parent / '9892bfb4-9139-485f-b1c8-82657febd9e8'
     sys.path.insert(0, str(old / 'urma-bench/ssh-deps'))
@@ -27,11 +29,17 @@ def main():
     source = Path(__file__).with_name('container_combine_ab.py').read_text()
     key = options['action'] + '-' + options['segment']
     assert key.replace('-', '').replace('_', '').isalnum() and len(key) < 70
-    root = Path.cwd() / 'urma-bench/combine-ab' / key
+    namespace = 'combine-sentinel' if study == 'sentinel' else 'combine-ab'
+    root = Path.cwd() / 'urma-bench' / namespace / key
     root.mkdir(parents=True, exist_ok=False)
-    remote = '/tmp/mega-moe-ceab9981-combine-ab/' + key
+    remote_parent = '/tmp/mega-moe-ceab9981-' + namespace
+    remote = remote_parent + '/' + key
     with connect_hosts({}, (0,))[0] as client:
         with client.open_sftp() as sftp:
+            try:
+                sftp.stat(remote_parent)
+            except FileNotFoundError:
+                sftp.mkdir(remote_parent)
             try:
                 sftp.mkdir(remote)
             except OSError:
