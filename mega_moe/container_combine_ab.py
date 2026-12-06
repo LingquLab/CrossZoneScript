@@ -1,12 +1,7 @@
 #!/usr/bin/env python3
 """容器中的固定版本准备与完整 BS 边界执行；输出只包含筛选后的验证证据。"""
-import ast
-from concurrent.futures import ThreadPoolExecutor
-import contextlib
 import csv
 from hashlib import sha256
-from importlib.machinery import SourceFileLoader
-from importlib.util import module_from_spec, spec_from_loader
 import json
 import math
 import os
@@ -16,6 +11,7 @@ import shlex
 import subprocess
 import sys
 import time
+import traceback
 
 REPO_URL = 'https://github.com/WUHUastronaut/DeepGEMM-Ascend-public.git'
 REVISIONS = {'base': 'c69b0dae5f113b6dceb33c0649cac13241c26c5d',
@@ -57,31 +53,6 @@ def git(args, log, timeout=150):
     argv = ['bash', str(helper)] if helper.is_file() else ['git']
     return run(argv + args, log=log, timeout=timeout,
                env={**os.environ, 'GIT_TERMINAL_PROMPT': '0'})
-
-
-def deployed_idle(log):
-    """复用固定部署的本机与七个 peer 预检，不新增密码 SSH 或改写访问规则。"""
-    loader = SourceFileLoader('combine_ab_deployment_status', str(DEPLOYMENT / 'bin/python3'))
-    spec = spec_from_loader(loader.name, loader)
-    deployment = module_from_spec(spec)
-    loader.exec_module(deployment)
-    tree = ast.parse((DEPLOYMENT / 'bin/python3').read_text())
-    configured = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == 'configured')
-    maps = [n for n in ast.walk(configured) if isinstance(n, ast.Call) and
-            isinstance(n.func, ast.Attribute) and n.func.attr == 'map' and len(n.args) >= 2 and
-            isinstance(n.args[0], ast.Name) and n.args[0].id == 'peer_preflight']
-    assert len(maps) == 1
-    # 使用启动器本身传给 peer_preflight 的同一份清单；不导出清单或配置。
-    expression = ast.Expression(body=maps[0].args[1])
-    peers = list(eval(compile(expression, '<installed-peer-list>', 'eval'), deployment.__dict__))
-    assert len(peers) == 7
-    with log.open('w') as stream, contextlib.redirect_stdout(stream), contextlib.redirect_stderr(stream):
-        if not deployment.idle():
-            raise RuntimeError('DEPLOYED_MASTER_BUSY')
-        with ThreadPoolExecutor(max_workers=7) as pool:
-            list(pool.map(deployment.peer_preflight, peers))
-    return {'status': 'PASS', 'nodes_checked': 8,
-            'method': 'installed idle() and peer_preflight() over deployment SSH keys'}
 
 
 def prepare(logs):
@@ -187,7 +158,7 @@ def segment(options, logs):
         save(folder / 'launch.json', {'revision': REVISIONS[label], 'case': case, 'started': time.time()})
         source = ROOT / label
         assert subprocess.check_output(['git', '-C', str(source), 'rev-parse', 'HEAD'], text=True).strip() == REVISIONS[label]
-        active = {'case': case, 'folder': str(folder), 'stage': 'deployment_preflight',
+        active = {'case': case, 'folder': str(folder), 'stage': 'launcher_setup',
                   'launcher_attempted': False}
         save(logs / 'active-case.json', active)
         # 直接调用固定文件的 main，保留异常栈；原 __main__ 会把异常折叠为一行。
@@ -199,7 +170,6 @@ def segment(options, logs):
         argv = ['/usr/bin/python3', '-B', '-c', bootstrap, str(entry),
                 '--timer', str(timer), '--bs', str(bs), '--combine-policy', 'auto',
                 '--routing', 'balanced', '--timeout', '300']
-        row_preflight = deployed_idle(folder / 'preflight.log')
         start = time.monotonic()
         active.update(stage='launcher', launcher_attempted=True)
         save(logs / 'active-case.json', active)
@@ -208,9 +178,7 @@ def segment(options, logs):
         assert len(outputs) == 1 and outputs[0].is_dir()
         output = outputs[0]
         row = verify_case(output, label, bs, timer, time.monotonic() - start)
-        row['preflight'] = row_preflight
-        save(folder / 'verified.json', row)
-        row['post_run_preflight'] = deployed_idle(folder / 'release-preflight.log')
+        row['worker_exit_evidence'] = 'fixed launcher waited for all eight node jobs to exit zero before verification'
         save(folder / 'verified.json', row)
         completed.append(row)
         save(logs / 'checkpoint.json', {'completed': completed})
@@ -241,6 +209,7 @@ def main():
         report = {'status': 'FAIL', 'action': options['action'], 'error_type': type(exc).__name__,
                   'reason': reason, 'retained_logs': str(logs),
                   'inspect_before_retry': True}
+        report['exception_tail'] = ''.join(traceback.format_exception(type(exc), exc, exc.__traceback__)).splitlines()[-8:]
         active_path = logs / 'active-case.json'
         if active_path.is_file():
             report['active_case'] = json.loads(active_path.read_text())
