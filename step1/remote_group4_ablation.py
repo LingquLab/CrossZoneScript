@@ -4,6 +4,7 @@ from pathlib import Path
 from health import check_cards_idle
 cfg=json.loads(Path(sys.argv[1]).read_text());root=Path(cfg['root']);assert cfg['host']=='90.90.93.81'
 run=root/('group4-ablation-'+str(time.time_ns()));run.mkdir()
+deadline=time.monotonic()+1800
 r=dict(status='RUNNING',run=str(run),revision=cfg['revision'],host=cfg['host'],cann=cfg['cann'],model_accuracy_status='UNASSESSED',results={})
 def save():(run/'receipt.json').write_text(json.dumps(r,indent=2))
 def clear(label):
@@ -12,10 +13,11 @@ def clear(label):
  d=json.loads(p.stdout);assert d['post']['idle16'];return d['post']
 def owned(label,args,env,timeout=800):
  r['phase']=label;save()
+ remaining=deadline-time.monotonic();assert remaining>30,'Ablation time budget exhausted before launch'
  with (run/(label+'.log')).open('w') as f:
   p=subprocess.Popen([str(a) for a in args],env=env,cwd=root,stdout=f,stderr=subprocess.STDOUT,start_new_session=True)
   (run/'active.json').write_text(json.dumps(dict(label=label,pgid=p.pid)))
-  try:rc=p.wait(timeout=timeout)
+  try:rc=p.wait(timeout=min(timeout,remaining-15))
   except subprocess.TimeoutExpired:
    os.killpg(p.pid,signal.SIGTERM)
    try:p.wait(timeout=8)
