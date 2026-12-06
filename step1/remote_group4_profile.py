@@ -57,4 +57,10 @@ except Exception as exc:r.update(status='FAIL',error=str(exc)[-240:])
 r['post']=check_cards_idle()
 if not r['post']['idle16']:r['status']='FAIL'
 (run/'receipt.json').write_text(json.dumps(r,indent=2))
-s=json.dumps(r,ensure_ascii=True,separators=(',',':'));assert len(s.encode())<3100;print(s)
+compact=json.loads(json.dumps(r));s=json.dumps(compact,ensure_ascii=True,separators=(',',':'))
+if len(s.encode())>=3000 and 'cases' in compact:
+ compact['role_rows']=['slow_card_core_median'];compact['full_statistics_saved']=True
+ for case in compact['cases'].values():
+  for role in case['roles']:case['roles'][role]=case['roles'][role][:1]
+ s=json.dumps(compact,ensure_ascii=True,separators=(',',':'))
+assert len(s.encode())<3100;print(s)
