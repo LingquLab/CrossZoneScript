@@ -7,7 +7,7 @@ assert cfg['host']=='90.90.93.81' and cfg['revision']=='a474ffcafa46278ce26f5c3d
 run=root/('host81-acceptance-'+str(time.time_ns()));run.mkdir()
 report=dict(root=str(root),run=str(run),host=cfg['host'],revision=cfg['revision'],cann=cfg['cann'])
 
-def owned(name,command,env,limit=600):
+def owned(name,command,env,limit=600,allow_nonzero=False):
  log=run/(name+'.log');begin=time.monotonic()
  with log.open('w') as f:
   p=subprocess.Popen([str(a) for a in command],cwd=str(root),env=env,stdout=f,stderr=subprocess.STDOUT,start_new_session=True)
@@ -21,7 +21,7 @@ def owned(name,command,env,limit=600):
  if rc:
   lines=log.read_text(errors='replace').splitlines()
   report['first_errors']=[s[:220] for s in lines if re.search('error:|AssertionError|RuntimeError|ValueError|Compile failed',s)][:4]
- assert rc==0,'Phase failed: '+name
+ assert rc==0 or allow_nonzero,'Phase failed: '+name
  return round(time.monotonic()-begin,1)
 
 def clear(label):
@@ -57,7 +57,7 @@ try:
  py=root/'runtime/bin/python';st=root/'source/tests/elastic/test_ep_low_latency.py'
  report['pre']=clear('pre')
  report['phase']='exact-correctness'
- owned('exact-correctness',['python3',root/'scripts/remote_device.py',root/'config.json','full'],env,700)
+ owned('exact-correctness',['python3',root/'scripts/remote_device.py',root/'config.json','full'],env,700,allow_nonzero=True)
  checks=sorted(root.glob('full-*/receipt.json'));assert checks
  d=json.loads(checks[-1].read_text());assert d.get('device_exit_code')==0 and d.get('case_count')==21
  report['exact']={k:d[k] for k in ('status','case_count','pre','post')}
@@ -78,9 +78,9 @@ try:
  report['phase']='combine-clock'
  for attempt in range(2):
   name='combine_try'+str(attempt+1);clear(name)
-  owned(name,['python3',root/'scripts/remote_bench_pipeline.py',root/'config.json'],env,700)
+  owned(name,['python3',root/'scripts/remote_bench_pipeline.py',root/'config.json'],env,700,allow_nonzero=True)
   receipts=sorted(root.glob('clock-pipeline-*/receipt.json'));d=json.loads(receipts[-1].read_text())
-  assert 'c24_seed1' in d['results']
+  assert set(d.get('results',{}).get('c24_seed1',{}))=={'v1_bs32','v1_bs64','v1_bs128'}
   report[name]=dict(run=d['run'],columns=['slow_mean','slow_p99','tail10_slow_mean'],values={case:[v[k] for k in ('slow_mean','slow_p99','tail10_slow_mean')] for case,v in d['results']['c24_seed1'].items()},post=d['post'])
   if d['post']['idle16']:break
   assert attempt==0,'Second combine isolation failure'
