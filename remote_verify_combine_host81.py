@@ -18,21 +18,30 @@ JIT_CACHE = ROOT / "jit-cache"
 
 
 def check_cards_idle():
-    smi = subprocess.run(["npu-smi", "info"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=20)
-    text = smi.stdout
-    ok_cards = len(re.findall(r"\|\s*\d+\s+\S+\s*\|\s*OK\s*\|", text))
-    # Active process lines appear after the Process id header and contain numeric PID + chip.
-    busy = []
-    in_proc = False
-    for line in text.splitlines():
-        if "Process id" in line:
-            in_proc = True
-            continue
-        if in_proc and line.startswith("|"):
-            m = re.match(r"\|\s*(\d+)\s+(\d+)\s*\|\s*(\d+)\s*\|\s*(\S+)", line)
-            if m:
-                busy.append({"npu": int(m.group(1)), "pid": int(m.group(3)), "name": m.group(4)})
-    return {"rc": smi.returncode, "ok_cards": ok_cards, "busy": busy, "idle16": ok_cards == 16 and not busy}
+    import concurrent.futures
+
+    smi_m = subprocess.run(["npu-smi", "info", "-m"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=15)
+    maps = []
+    for ln in smi_m.stdout.splitlines():
+        a = ln.split()
+        if len(a) >= 5 and all(x.isdigit() for x in a[:4]):
+            maps.append((int(a[0]), int(a[2])))
+
+    def probe(mc):
+        b, c = mc
+        ha = ["npu-smi", "info", "-t", "health", "-i", str(b)] + (["-c", str(c)] if c else [])
+        pa = ["npu-smi", "info", "-t", "proc-mem", "-i", str(b)] + (["-c", str(c)] if c else [])
+        h = subprocess.run(ha, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=10)
+        p = subprocess.run(pa, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=10)
+        ok = h.returncode == 0 and any("health status" in l.lower() and "ok" in l.lower() for l in h.stdout.splitlines())
+        pids = re.findall(r"Process id\s*:\s*(\d+)", p.stdout, re.I)
+        return (b, ok, p.returncode == 0 and not pids, pids)
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+        cards = list(pool.map(probe, maps))
+    ok_cards = sum(1 for x in cards if x[1])
+    busy = [{"npu": x[0], "pids": x[3]} for x in cards if not x[2]]
+    return {"rc": smi_m.returncode, "ok_cards": ok_cards, "busy": busy, "idle16": len(cards) == 16 and ok_cards == 16 and not busy}
 
 
 def check_vec56(env):
