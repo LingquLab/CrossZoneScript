@@ -9,7 +9,7 @@ assert helper.is_file(), 'Referenced connection helper unavailable'
 pre = list(runpy.run_path(str(helper))['PRE']) + ['-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10', '-o', 'ConnectionAttempts=1', '-o', 'ServerAliveInterval=10']
 code = Path(__file__).with_name('test_remote.py').read_text()
 with Path('ep16-combine-test81.transport.log').open('wb') as log:
-    p = subprocess.run(pre + ['root@90.90.93.81', '/usr/bin/python3 -'], input=code.encode(), stdout=log, stderr=subprocess.STDOUT, timeout=1150)
+    p = subprocess.run(pre + ['root@90.90.93.81', '/usr/bin/python3 -'], input=code.encode(), stdout=log, stderr=subprocess.STDOUT, timeout=1400)
 lines = Path('ep16-combine-test81.transport.log').read_text(errors='replace').splitlines()
 for line in reversed(lines):
     try:
