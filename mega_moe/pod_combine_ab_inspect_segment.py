@@ -14,13 +14,15 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--args-file', required=True, type=Path)
     options = json.loads(parser.parse_args().args_file.read_text())
-    assert options == {'segment': 'resume-1', 'task': 'pod-combine-ab-resume', 'iteration': 1}
+    assert options in (
+        {'segment': 'resume-1', 'task': 'pod-combine-ab-resume', 'iteration': 1},
+        {'segment': 'candidate-first-1', 'task': 'pod-combine-candidate-first', 'iteration': 1})
     logging.disable(logging.CRITICAL)
     old = Path.cwd().parent / '9892bfb4-9139-485f-b1c8-82657febd9e8'
     sys.path.insert(0, str(old / 'urma-bench/ssh-deps'))
     local = []
-    paths = [Path.cwd() / 'runs/pod-combine-ab-resume/1/execution/stdout.log',
-             Path.cwd() / 'urma-bench/combine-ab/run-resume-1/stdout.json']
+    paths = [Path.cwd() / 'runs' / options['task'] / str(options['iteration']) / 'execution/stdout.log',
+             Path.cwd() / 'urma-bench/combine-ab' / ('run-' + options['segment']) / 'stdout.json']
     for path in paths:
         values = []
         if path.is_file():
@@ -32,13 +34,13 @@ def main():
         local.append({'file': path.name, 'exists': path.is_file(), 'records': values[-4:]})
     probe = r'''import json,pathlib,re
 root=pathlib.Path('/deepep-test/megamoe-ep64-results/codex-ceab9981-combine-ab')
-segment=root/'segment-run-resume-1'
+segment=root/('segment-run-'+SEGMENT)
 report={'read_only':True,'npu_work_started':False,'segment_exists':segment.is_dir(),'saved':{}}
 for name in ('result.json','checkpoint.json','active-case.json'):
  p=segment/name
  if p.is_file(): report['saved'][name]=json.loads(p.read_text())
 active=report['saved'].get('active-case.json',{})
-case=pathlib.Path(active['folder']) if active else root/'candidate-timer0-bs32-resume-1'
+case=pathlib.Path(active['folder']) if active else root/('candidate-timer0-bs32-'+SEGMENT)
 assert case.parent==root
 files=[case/'controller.log',*sorted(case.glob('megamoe_ep64_timer*/node[0-9][0-9].log'))]
 logs=[]
@@ -49,9 +51,13 @@ for p in files:
  logs.append({'name':p.name,'bytes':p.stat().st_size,'tail':tail})
 report['logs']=logs
 report['outputs']=[{'name':p.name,'config':(p/'config.json').is_file(),'code_sync':(p/'code_sync.json').is_file(),
+ 'node_logs':len(list(p.glob('node[0-9][0-9].log'))),
  'rank_profiles':len(list(p.glob('node*/case*/rank*_msprof.csv')))} for p in case.glob('megamoe_ep64_timer*') if p.is_dir()]
+report['completed_cases']=[json.loads(p.read_text()) for p in sorted(root.glob('*-'+SEGMENT+'/verified.json'))]
+report['waiting_for_resource']=not report['outputs'] and (case/'controller.log').is_file() and 'RESOURCE_BUSY_WAIT:' in (case/'controller.log').read_text(errors='replace')
 print(json.dumps(report))
 '''
+    probe = 'SEGMENT=' + repr(options['segment']) + '\n' + probe
     clients = {}
     try:
         client = connect_hosts(clients, (0,))[0]
