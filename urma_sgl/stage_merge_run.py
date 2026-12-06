@@ -16,7 +16,7 @@ from deploy import password, remote_run
 
 PIN = build_mod.PIN
 JOB = build_mod.JOB
-STAGE = Path.cwd() / "urma-stage-merge-run-64ab49e"
+STAGE = Path.cwd() / "urma-stage-merge-run-409d75c"
 
 REMOTE = r'''
 set -eo pipefail
@@ -159,7 +159,7 @@ def main():
         "packs": [int(x) for x in args.get("packs", [1])],
         "pause_us": [int(x) for x in args.get("pause_us", [10, 13, 15])],
         "wait_stages": [int(x) for x in args.get("wait_stages", [0])],
-        "modes": [str(x) for x in args.get("modes", ["flat64p", "group32p"])],
+        "modes": [str(x) for x in args.get("modes", ["flat64p", "group32p", "group32p_nodrain"])],
         "dtypes": [str(x) for x in args.get("dtypes", ["bf16", "fp8_scale"])],
         "jetties": [str(x) for x in args.get("jetties", ["48_16", "24_24", "16_16", "16_8", "8_8"])],
     }

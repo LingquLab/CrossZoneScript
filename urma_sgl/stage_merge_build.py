@@ -13,10 +13,10 @@ import selected_matrix as runner
 from deploy import password, remote_run
 
 
-PIN = "64ab49e911a5ed6f6e1cbcc2c8f929f4ea4b8366"
+PIN = "409d75cd585410446e169f1fcc1933d501f5f655"
 BASE_JOB = "/var/tmp/tilexr-urma-64clos-pack-gated-68f83e1f-41def66"
-JOB = "/var/tmp/tilexr-urma-stage-merge-84540107-64ab49e"
-STAGE = Path.cwd() / "urma-stage-merge-build-64ab49e"
+JOB = "/var/tmp/tilexr-urma-stage-merge-84540107-409d75c"
+STAGE = Path.cwd() / "urma-stage-merge-build-409d75c"
 
 BUILD = r'''
 set -eo pipefail
