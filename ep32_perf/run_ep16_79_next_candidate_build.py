@@ -24,6 +24,7 @@ def main():
  if stage=='SmoothInt8':
   preflight=(here/'ep16_79_s2b_zero_preflight.py').read_text().replace('ep16-s2b-zero-f725dd9-preflight-host79-v1','ep16-smooth-bb0abb09-preflight-host79-v1')
   preflight=preflight.replace("build=exe in", "build=('test_ep_low_latency.py' in cmd or 'polish_noprof_input_audit.py' in cmd) or exe in")
+  preflight+='\nimport re\nm=subprocess.run(["npu-smi","info","-m"],capture_output=True,text=True,timeout=20);(PREFLIGHT/"mapping.txt").write_text(m.stdout+m.stderr)\nids=[int(x.split()[0]) for x in m.stdout.splitlines() if len(x.split())>=5 and all(y.isdigit() for y in x.split()[:4])]\nassert m.returncode==0 and sorted(ids)==list(range(16)),"Mapped16 devices not proven"\nfor device in range(16):\n h=subprocess.run(["npu-smi","info","-t","health","-i",str(device)],capture_output=True,text=True,timeout=10);(PREFLIGHT/("health-"+str(device)+".txt")).write_text(h.stdout+h.stderr);assert h.returncode==0 and re.search(r"Health Status\\s*:\\s*OK",h.stdout),"Device health gate failed"\n'
   post=(here/'ep16_79_s2b_zero_postbuild.py').read_text().replace('3bcc45d9a1601d7e46a472120f4a5128f084d2b8','468f7adcc4b51b3183830ff9824d810820cc5d9e')
   code=(here/'smooth_attempt2_queue_gate.py').read_text()+'\n'+preflight+'\n'+code.replace("str(bundle),'refs/heads/candidate'","str(bundle),'HEAD'").replace("bundle,'refs/heads/candidate'","bundle,'HEAD'")+'\n'+post
  if stage=='ZeroPolish':

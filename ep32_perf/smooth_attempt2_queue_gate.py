@@ -9,6 +9,9 @@ if len(queue)==2 and all(v['status']=='PASS' and v['post_idle'] is True for v in
 for p in Q.glob('round-*/group-BS*/dispatch-state.json'):
  v=json.loads(p.read_text())
  if v.get('status')=='STOPPED' and v.get('runs') and v['runs'][-1].get('post_idle') is True:allow=True
+# New user-authorized recovery confirmed old requests never executed: both roots absent.
+S=pathlib.Path('/root/deepep-build-validation/ep16-2x8p-bb0abb09f743-host79-v1')
+if not Q.exists() and not S.exists():allow=True
 owned=[]
 for proc in pathlib.Path('/proc').iterdir():
  if not proc.name.isdigit() or int(proc.name)==os.getpid():continue
