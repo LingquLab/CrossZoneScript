@@ -9,12 +9,16 @@ import shlex
 import signal
 import subprocess
 import sys
+import time
 
 root = Path('/root/deepep-build-validation/ep16-combine-79daabf-b563-v1')
 build = json.loads((root / 'build-result.json').read_text())
 assert build['status'] == 'CPU_BUILD_PASS'
 assert build['revision'] == '79daabf033849b4ca06510b3cda36d8f2ccd51ec'
-run = root / 'device-e2e-v1'
+previous = json.loads((root / 'device-e2e-v1/result.json').read_text())
+assert previous['status'] == 'FAILED' and previous['device_launch'] is False
+assert previous['error'] == 'AssertionError: NPU busy or indeterminate; device launch blocked'
+run = root / 'device-e2e-v2'
 run.mkdir(exist_ok=False)
 state = {'revision': build['revision'], 'host': '90.90.93.81', 'run': str(run), 'status': 'PREPARING', 'device_launch': False}
 
@@ -38,9 +42,16 @@ try:
     with (run / 'prerequisites.log').open('wb') as log:
         p = subprocess.run(['bash', '-c', prefix + shlex.join([py, '-c', identity])], cwd=root, stdout=log, stderr=subprocess.STDOUT, timeout=60)
     assert p.returncode == 0, 'Installed-wheel/pytest prerequisite failed'
-    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
-        state['pre_occupancy'] = list(pool.map(probe, range(16)))
-    assert all(x['idle'] for x in state['pre_occupancy']), 'NPU busy or indeterminate; device launch blocked'
+    state['previous_pre_occupancy'] = previous.get('pre_occupancy')
+    deadline = time.monotonic() + 120
+    while True:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+            state['pre_occupancy'] = list(pool.map(probe, range(16)))
+        save()
+        if all(x['idle'] for x in state['pre_occupancy']):
+            break
+        assert time.monotonic() < deadline, 'NPU busy or indeterminate after bounded wait; device launch blocked'
+        time.sleep(5)
     state.update(status='RUNNING', device_launch=True)
     save()
     argv = [py, '-m', 'torch.distributed.run', '--standalone', '--nnodes=1', '--nproc-per-node=16', '-m', 'pytest', '-q', '-x', '-s', str(source / 'tests/elastic/test_ep16_ubx_combine_device.py'), '--run-device', '--device-capabilities=elastic-expanded,elastic-fp8,elastic-combine']
