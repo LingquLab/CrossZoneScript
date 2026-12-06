@@ -9,7 +9,7 @@ import subprocess
 import sys
 
 HOST = "90.90.93.81"
-LOG_DIR = "/root/deepep-build-validation/ubx-ep16-combine-ea22c8a-host81-v1/verify-logs"
+LOG_DIR = "/root/deepep-build-validation/ubx-ep16-combine-487bff9-host81-v1/verify-logs"
 
 
 def find_ssh(host):
@@ -41,27 +41,11 @@ def find_ssh(host):
 REMOTE = r'''
 import json, pathlib, sys
 d = pathlib.Path(sys.argv[1])
-out = {}
-for name in ("d1_st.log", "combine_worker.log"):
-    p = d / name
-    if not p.is_file():
-        out[name] = "MISSING"
-        continue
-    lines = p.read_text(encoding="utf-8", errors="replace").splitlines()
-    # Grab lines around the first Traceback or AssertionError/RuntimeError.
-    start = 0
-    for i, ln in enumerate(lines):
-        if "Traceback" in ln or "AssertionError" in ln or "error:" in ln:
-            start = max(0, i - 2)
-            break
-    out[name] = {"n": len(lines), "tb": [f"{j+1}:{lines[j][:180]}" for j in range(start, min(len(lines), start + 26))]}
-s = json.dumps(out, ensure_ascii=True, separators=(",", ":"))
-if len(s) > 3000:
-    for k in out:
-        if isinstance(out[k], dict):
-            out[k]["tb"] = out[k]["tb"][:15]
-    s = json.dumps(out, ensure_ascii=True, separators=(",", ":"))
-print(s)
+p = d / "d0_st.log"
+lines = p.read_text(encoding="utf-8", errors="replace").splitlines()
+errs = [f"{i+1}:{l[:200]}" for i, l in enumerate(lines) if "error:" in l]
+out = {"n": len(lines), "errs": errs[:12]}
+print(json.dumps(out, ensure_ascii=True, separators=(",", ":")))
 '''
 
 
