@@ -27,7 +27,7 @@ def check_cards_idle():
         p = subprocess.run(pa, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=10)
         ok = h.returncode == 0 and any("health status" in l.lower() and "ok" in l.lower() for l in h.stdout.splitlines())
         pids = re.findall(r"Process id\s*:\s*(\d+)", p.stdout, re.I)
-        return (b, ok, p.returncode == 0 and not pids)
+        return (b, ok, p.returncode == 0 and not pids and "no process in device" in p.stdout.lower())
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
         cards = list(pool.map(probe, maps))
