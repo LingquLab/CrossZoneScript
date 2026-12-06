@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""读取绿色端 Pod 凭据并建立有界密码连接，凭据不写入日志或参数。"""
+"""读取绿色端 Pod 清单；控制机用已授权密钥，其余节点用既有密码。"""
 from pathlib import Path
 import json
 import re
@@ -43,9 +43,12 @@ def connect(index):
         client.load_host_keys(str(known))
     client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
     started = time.monotonic()
-    event = {"host_index": index, "auth_timeout_seconds": 60}
+    method = "publickey" if index == 0 else "password"
+    event = {"host_index": index, "auth_timeout_seconds": 60, "authentication": method}
     try:
-        client.connect(hosts[index], username=user, password=password, look_for_keys=False,
+        authentication = ({"key_filename": str(Path.home() / ".ssh/id_ed25519")}
+                          if index == 0 else {"password": password})
+        client.connect(hosts[index], username=user, **authentication, look_for_keys=False,
                        allow_agent=False, timeout=10, banner_timeout=10, auth_timeout=60)
         event["status"] = "AUTHENTICATED"
     except Exception as exc:

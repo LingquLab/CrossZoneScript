@@ -6,7 +6,6 @@ import logging
 from pathlib import Path
 import shlex
 import sys
-import time
 
 from pod_common import credentials, connect
 
@@ -30,16 +29,7 @@ def main():
     root = Path.cwd() / 'urma-bench/combine-ab' / key
     root.mkdir(parents=True, exist_ok=False)
     remote = '/tmp/mega-moe-e1cbe846-sync-ab/' + key
-    # Retry authentication only, before any remote staging or workload launch.
-    for attempt in range(2):
-        try:
-            client = connect(0)
-            break
-        except Exception as exc:
-            if type(exc).__name__ != 'AuthenticationException' or attempt:
-                raise
-            time.sleep(8)
-    with client:
+    with connect(0) as client:
         with client.open_sftp() as sftp:
             sftp.mkdir(remote)
             with sftp.file(remote + '/container.py', 'w') as stream:
