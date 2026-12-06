@@ -31,7 +31,8 @@ def processes():
    if (p/'stat').read_text().split(') ',1)[1].startswith('Z'):continue
    if not (p/'comm').read_text().strip().startswith('python'):continue
    pid=int(p.name); cwd=os.readlink(p/'cwd')
-   if cwd==str(folder):controllers.append(pid);continue
+   location=pathlib.Path(cwd)
+   if location.parent==root and location.name.endswith('-'+segment):controllers.append(pid);continue
    argv=(p/'cmdline').read_bytes().decode(errors='replace').split('\0')
    for arg in argv:
     if not arg.startswith('{'):continue
@@ -42,6 +43,11 @@ def processes():
   except (OSError,ProcessLookupError):pass
  return controllers,runners
 controllers,runners=processes()
+# 先冻结本段编排进程，防止检查与退出之间又启动下一个 BS。
+for pid in runners:
+ try:os.kill(pid,signal.SIGSTOP)
+ except ProcessLookupError:pass
+controllers,_=processes()
 # 先让原启动器执行 SIGTERM/finally 清理；仅信号本段唯一目录中的 Python 控制进程。
 for pid in controllers:
  try:os.kill(pid,signal.SIGTERM)
@@ -52,15 +58,16 @@ while time.monotonic()<deadline:
  if not current:break
  time.sleep(.2)
 current,remaining_runners=processes()
-if not current:
- for pid in remaining_runners:
-  try:os.kill(pid,signal.SIGTERM)
-  except ProcessLookupError:pass
- for _ in range(25):
-  current,remaining_runners=processes()
-  if not current and not remaining_runners:break
-  time.sleep(.2)
-outputs=list(folder.glob('megamoe_ep64_timer*'))
+for pid in remaining_runners:
+ try:
+  os.kill(pid,signal.SIGTERM)
+  os.kill(pid,signal.SIGCONT)
+ except ProcessLookupError:pass
+for _ in range(25):
+ current,remaining_runners=processes()
+ if not current and not remaining_runners:break
+ time.sleep(.2)
+outputs=list(root.glob('*-'+segment+'/megamoe_ep64_timer*'))
 report={'segment':segment,'cancelled_controller_count':len(controllers),
         'cancelled_orchestrator_count':len(runners),'remaining_controller_count':len(current),
         'remaining_orchestrator_count':len(remaining_runners),'worker_output_created':bool(outputs),
