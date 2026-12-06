@@ -36,7 +36,13 @@ def worker(rank, args):
             if args.link_pattern=="pair23":return 2+(token&1)
             if args.link_pattern=="pair67":return 6+(token&1)
             return args.link_xor
-        return [[[(source^delta(token))*(e//world)+(token*k+slot)%(e//world)
+        # Split the local expert IDs by source parity for dual routes, so half
+        # the Sender cores feed each outlet; avoid adjacent-peer bucket bias.
+        def local_expert(source,token,slot):
+            if args.link_pattern=="xor":return (token*k+slot)%(e//world)
+            half=e//world//2
+            return (source&1)*half+(token*k+slot)%half
+        return [[[(source^delta(token))*(e//world)+local_expert(source,token,slot)
                   for slot in range(k)] for token in range(b)] for source in range(world)]
     st.make_routes=link_routes
     torch.npu.set_device(rank)
