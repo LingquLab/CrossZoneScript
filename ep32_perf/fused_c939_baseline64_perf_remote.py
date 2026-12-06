@@ -1,6 +1,6 @@
 import pathlib,json,subprocess,hashlib,os,shutil,zipfile,datetime
 REV='c93976d418b96ab41a710fe754ca38509233dd95'
-OLD=pathlib.Path('/root/deepep-build-validation/ep16-2x8p-c93976d418b9-host79-v1');MATRIX=pathlib.Path('/root/deepep-build-validation/probe-quant-fused-c93976d-baseline-perf-bs64-host79-20261206-v1')/MODE;TARGET=MATRIX/('group-BS'+str(BATCH))
+OLD=pathlib.Path('/root/deepep-build-validation/ep16-2x8p-c93976d418b9-host79-v1');MATRIX=pathlib.Path('/root/deepep-build-validation/probe-quant-fused-c93976d-baseline-perf-bs64-host79-20261206-v2')/MODE;TARGET=MATRIX/'group-BS64'
 assert BATCH==64 and MODE=='expert' and not TARGET.exists(),'Existing S2a group; inspect before replay'
 b=json.loads((OLD/'build-result.json').read_text());assert b['revision']==b['native_revision']==REV and b['reference_profile_enabled'] is False
 assert b['wheel_sha256']=='ca9bcfe4cc393c8b4d906f265e6b2ad9e8cbc418e644aeba9dc67d40a78e871a'
@@ -87,7 +87,7 @@ for name,data in AUDIT_HELPERS.items():
 testdir=helpers/'tests/elastic'
 assert sha(testdir/'ep16_smooth_reference.py')=='bba8bd09974df600bf36608b98f6c951e9590cd6180faa72e072ea99643e5654'
 assert sha(installed/'include/deep_ep/impls/ep/ubx_dispatch_ep16_smooth_send.hpp')=='8e2704cadffa823fbba16f606a3e7bb1b529fbf70e004a6146f702c4f93c7b64'
-parent_perf=pathlib.Path('/root/deepep-build-validation/compact-sender-fusion-00c508b-parent-baseline-perf-bs64-host79-20261206-v1/expert/group-BS32/dispatch-state.json')
+parent_perf=pathlib.Path('/root/deepep-build-validation/compact-sender-fusion-00c508b-parent-perf-bs32-host79-20261206-v1/expert/group-BS32/dispatch-state.json')
 parent_state=json.loads(parent_perf.read_text());assert parent_state['status']=='PASSED_32' and parent_state['runs'][0]['status']=='PASS' and parent_state['runs'][0]['post_idle'] is True
 env.pop('TORCH_DEVICE_BACKEND_AUTOLOAD',None)
 cpu_env=dict(env,TORCH_DEVICE_BACKEND_AUTOLOAD='0',PYTEST_DISABLE_PLUGIN_AUTOLOAD='1')
