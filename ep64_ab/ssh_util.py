@@ -57,32 +57,49 @@ def load_pod_credentials():
     return hosts, user, password
 
 
-def ssh_connect(host_index, hosts=None, user=None, password=None, attempts=3):
+def ssh_connect(host_index, hosts=None, user=None, password=None, attempts=5):
     paramiko = load_paramiko()
     if hosts is None or user is None or password is None:
         hosts, user, password = load_pod_credentials()
     last_exc = None
+    known = Path.home() / ".ssh" / "known_hosts"
     for attempt in range(1, max(1, attempts) + 1):
-        client = paramiko.SSHClient()
-        known = Path.home() / ".ssh" / "known_hosts"
-        if known.exists():
-            client.load_host_keys(str(known))
-        client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
-        try:
-            client.connect(
-                hosts[host_index],
-                username=user,
-                password=password,
-                look_for_keys=False,
-                allow_agent=False,
-                timeout=10,
-                banner_timeout=15,
-                auth_timeout=60,
-            )
-            return client
-        except Exception as exc:
-            client.close()
-            last_exc = exc
-            if attempt < attempts:
-                time.sleep(3 * attempt)
+        for use_key in (False, True):
+            client = paramiko.SSHClient()
+            if known.exists():
+                client.load_host_keys(str(known))
+            client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+            try:
+                if use_key:
+                    client.connect(
+                        hosts[host_index],
+                        username=user,
+                        look_for_keys=True,
+                        allow_agent=True,
+                        timeout=10,
+                        banner_timeout=15,
+                        auth_timeout=30,
+                    )
+                else:
+                    client.connect(
+                        hosts[host_index],
+                        username=user,
+                        password=password,
+                        look_for_keys=False,
+                        allow_agent=False,
+                        timeout=10,
+                        banner_timeout=15,
+                        auth_timeout=60,
+                    )
+                transport = client.get_transport()
+                if transport is not None:
+                    transport.set_keepalive(15)
+                return client
+            except Exception as exc:
+                client.close()
+                last_exc = exc
+                if not isinstance(exc, paramiko.AuthenticationException):
+                    break
+        if attempt < attempts:
+            time.sleep(min(12, 3 * attempt))
     raise last_exc

@@ -150,7 +150,7 @@ def main():
             return 2
         ctrl_report = json.loads(raw)
 
-    with ThreadPoolExecutor(max_workers=8) as pool:
+    with ThreadPoolExecutor(max_workers=4) as pool:
         pods = list(pool.map(lambda i: probe_npu(i, hosts, user, password), range(8)))
 
     counts = Counter(c for r in pods for c in r["cards"])
