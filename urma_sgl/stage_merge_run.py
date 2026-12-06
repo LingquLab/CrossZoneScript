@@ -16,7 +16,7 @@ from deploy import password, remote_run
 
 PIN = build_mod.PIN
 JOB = build_mod.JOB
-STAGE = Path.cwd() / "urma-stage-merge-run-409d75c"
+STAGE = Path.cwd() / "urma-stage-merge-run-eb1b5c1"
 
 REMOTE = r'''
 set -eo pipefail
