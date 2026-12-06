@@ -1,4 +1,4 @@
-"""User-authorized host188 NPU occupancy cleanup immediately before our test."""
+"""User-authorized selected-host NPU occupancy cleanup immediately before our test."""
 import json,os,re,signal,subprocess,time
 from pathlib import Path
 from health import check_cards_idle
