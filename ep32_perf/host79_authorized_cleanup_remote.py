@@ -53,6 +53,7 @@ def compute(x):
  if not x or x['pid'] in protected:return False
  exe=pathlib.Path(x['exe']).name.lower()
  if any(t in exe for t in ['sshd','systemd','driver','daemon','npu-smi','ascend-monitor']):return False
+ if x['exe']=='/usr/local/Ascend/cann-9.2.T101/tools/hccl_test/bin/reduce_test':return True
  return exe.startswith(('python','torchrun','pytest','benchmark','test_')) or any(pathlib.Path(a).name.startswith(('test_','benchmark')) and a.endswith('.py') for a in x['argv'][1:3])
 for pid,x in records.items():
  if compute(x):targets[pid]=x
