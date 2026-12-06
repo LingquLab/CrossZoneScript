@@ -27,7 +27,7 @@ def stats(values):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument('--run', required=True)
+    parser.add_argument('--bench-output-dir', required=True)
     parser.add_argument('--source', required=True)
     parser.add_argument('--batch', type=int, required=True)
     parser.add_argument('--samples', type=int, default=100)
@@ -40,7 +40,7 @@ def main():
     from deep_ep import ElasticBuffer
     from deep_ep._store import StoreGroup
 
-    run, source = Path(args.run), Path(args.source)
+    run, source = Path(args.bench_output_dir), Path(args.source)
     rank, world = int(os.environ['RANK']), int(os.environ['WORLD_SIZE'])
     assert world == 16
     torch.npu.set_device(int(os.environ['LOCAL_RANK']))

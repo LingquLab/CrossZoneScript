@@ -19,7 +19,7 @@ audit = json.loads((root / 'device-e2e-v4/result-output-audit.json').read_text()
 assert audit['audit_status'] == 'DEVICE_E2E_PASS_WITH_SHUTDOWN_WARNINGS'
 batch = CONFIG['batch']
 assert batch in (32, 64, 128)
-run = root / ('api-perf-BS' + str(batch) + '-v1')
+run = root / ('api-perf-BS' + str(batch) + '-v2')
 run.mkdir(exist_ok=False)
 state = {'status': 'PREPARING', 'revision': build['revision'], 'wheel_sha256': build['wheel_sha256'],
          'host': '90.90.93.81', 'run': str(run), 'batch': batch, 'device_launch': False}
@@ -49,6 +49,16 @@ try:
         port = sock.getsockname()[1]
     state['shmem_endpoint'] = 'tcp://127.0.0.1:' + str(port)
     prefix = 'set -eo pipefail\nsource ' + shlex.quote(build['environment_script']) + ' >/dev/null\nsource /usr/local/Ascend/cann-9.3.0/set_env.sh >/dev/null\nexport ASCEND_HOME_PATH=/usr/local/Ascend/cann-9.3.0\nexport DEEPEP_NPU_ARCH=Ascend950\nexport EP_JIT_CACHE_DIR=' + shlex.quote(str(cache)) + '\nexport OMP_NUM_THREADS=1\nexport DEEPEP_LL_REFERENCE_PROFILE=OFF\nexport DEEPEP_TEST_PACKAGE_ROOT=' + shlex.quote(str(root / 'runtime/lib/python3.11/site-packages/deep_ep')) + '\nexport DEEPEP_SHMEM_ENDPOINT=' + shlex.quote(state['shmem_endpoint']) + '\nulimit -Sn 65536\n'
+    argv = [build['python'], '-m', 'torch.distributed.run', '--standalone', '--nnodes=1', '--nproc-per-node=16',
+            str(worker), '--bench-output-dir', str(run), '--source', str(source), '--batch', str(batch), '--samples', '100', '--blocks', '3']
+    smoke = list(argv)
+    smoke[smoke.index('--nproc-per-node=16')] = '--nproc-per-node=1'
+    smoke.append('--help')
+    with (run / 'launcher-smoke.log').open('wb') as log:
+        checked = subprocess.run(['bash', '-c', prefix + shlex.join(smoke)], cwd=root,
+                                 stdout=log, stderr=subprocess.STDOUT, timeout=60)
+    assert checked.returncode == 0, 'Launcher argument smoke check failed; no benchmark launched'
+    state['launcher_smoke_pass'] = True
     deadline = time.monotonic() + 120
     while True:
         with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
@@ -58,8 +68,6 @@ try:
             break
         assert time.monotonic() < deadline, 'Busy or indeterminate device; no performance launch'
         time.sleep(5)
-    argv = [build['python'], '-m', 'torch.distributed.run', '--standalone', '--nnodes=1', '--nproc-per-node=16',
-            str(worker), '--run', str(run), '--source', str(source), '--batch', str(batch), '--samples', '100', '--blocks', '3']
     state.update(status='RUNNING', device_launch=True)
     save()
     with (run / 'device.log').open('wb') as log:
