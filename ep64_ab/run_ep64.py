@@ -262,13 +262,73 @@ if out_dir_name:
             report['timer_summary_count'] = len(tsum) if isinstance(tsum, list) else 1
             if isinstance(tsum, list):
                 by_bs = {}
+                slowest_rank_by_bs = {}
                 for row in tsum:
-                    bs = row.get('bs') or row.get('tokens_per_rank') or row.get('case')
-                    by_bs.setdefault(str(bs), []).append(row.get('kernel_us'))
+                    bs = str(row.get('bs') or row.get('tokens_per_rank') or row.get('case'))
+                    ku = row.get('kernel_us')
+                    rk = row.get('rank')
+                    if ku is not None:
+                        by_bs.setdefault(bs, []).append(ku)
+                        if bs not in slowest_rank_by_bs or ku > slowest_rank_by_bs[bs][0]:
+                            slowest_rank_by_bs[bs] = (ku, rk)
                 report['timer_kernel_us_by_case'] = {
-                    k: {'ranks': len(v), 'min': min(v), 'max': max(v)}
-                    for k, v in by_bs.items() if v and all(x is not None for x in v)
+                    k: {'ranks': len(v), 'min': round(min(v), 2), 'p50': round(sorted(v)[len(v)//2], 2), 'max': round(max(v), 2),
+                        'slowest_rank': slowest_rank_by_bs[k][1]}
+                    for k, v in by_bs.items() if v
                 }
+                # Parse slowest rank's timer CSV per BS for exact per-family stage breakdown
+                breakdown = {}
+                for case_idx, bs_val in enumerate(bs_list, 1):
+                    bs_key = str(bs_val)
+                    if bs_key not in slowest_rank_by_bs:
+                        continue
+                    rk = int(slowest_rank_by_bs[bs_key][1])
+                    csv_path = host_out / f'node{rk // 8:02d}' / f'case{case_idx:03d}_bs{bs_val}_shared1' / f'rank{rk:04d}_timer.csv'
+                    if not csv_path.is_file():
+                        continue
+                    k_min = None
+                    fams = {}
+                    with csv_path.open() as f:
+                        reader = csv.DictReader(f)
+                        rows_list = list(reader)
+                    for r in rows_list:
+                        if r['family'] == 'KERNEL_TIMING':
+                            st = int(r['start_cycle'])
+                            if k_min is None or st < k_min:
+                                k_min = st
+                    if k_min is None:
+                        continue
+                    for r in rows_list:
+                        fam = r['family']
+                        st = (int(r['start_cycle']) - k_min) / 1000.0
+                        en = (int(r['end_cycle']) - k_min) / 1000.0
+                        dur = en - st
+                        core_lane = (r['core'], r['lane'])
+                        ent = fams.setdefault(fam, {'s': st, 'e': en, 'cnt': 0, 'core_sums': {}, 'max_dur': 0.0})
+                        if st < ent['s']:
+                            ent['s'] = st
+                        if en > ent['e']:
+                            ent['e'] = en
+                        ent['cnt'] += 1
+                        if dur > ent['max_dur']:
+                            ent['max_dur'] = dur
+                        ent['core_sums'][core_lane] = ent['core_sums'].get(core_lane, 0.0) + dur
+                    breakdown[bs_key] = {
+                        'rank': rk,
+                        'families': {
+                            fam: {
+                                'start_us': round(v['s'], 2),
+                                'end_us': round(v['e'], 2),
+                                'span_us': round(v['e'] - v['s'], 2),
+                                'core_sum_max_us': round(max(v['core_sums'].values()), 2),
+                                'core_sum_avg_us': round(sum(v['core_sums'].values()) / len(v['core_sums']), 2),
+                                'cnt': v['cnt'],
+                            }
+                            for fam, v in sorted(fams.items(), key=lambda kv: kv[1]['s'])
+                        },
+                    }
+                if breakdown:
+                    report['timer_stage_breakdown'] = breakdown
         except Exception as exc:
             report['timer_summary_parse_error'] = type(exc).__name__
     if rc != 0:
