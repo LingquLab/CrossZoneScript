@@ -184,11 +184,11 @@ def worker(rank, args):
                 evidence=st.validate_wait_records(wait_rows,iterations=ITERS,cores=cores,words=words,
                     stride_words=stride_words,batch_tag=batch_tag,table=table,rank=rank,label=f'direct_{bs}')
                 actual=kept[-1][0].cpu()
-                model=st.expected_combine(routes,rank,HIDDEN,torch.bfloat16)
+                model_golden=st.expected_combine(routes,rank,HIDDEN,torch.bfloat16)
                 def expert_fn(x,e):return (x*((e%4+1)/4)+(e%3-1)/8).bfloat16()
                 golden=g4.golden(routes,w_npu.cpu(),x_bf16,rank,bs,expert_fn)
                 torch.testing.assert_close(actual,golden,rtol=0,atol=0)
-                errors=st.host_gather(st_args,g4.model_metrics(actual,model),f"errors_{mode}_{bs}")
+                errors=st.host_gather(st_args,g4.model_metrics(actual,model_golden),f"errors_{mode}_{bs}")
                 plans=st.host_gather(st_args,g4.route_plan(routes,rank,bs),f"plans_{mode}_{bs}")
                 (pdir/'clock-records.json').write_text(json.dumps(dict(model=model,table=table,records=wait_rows)))
                 rows = st.profiler_kernel_records(
