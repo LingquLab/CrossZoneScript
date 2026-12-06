@@ -17,7 +17,8 @@ def main():
     assert options in (
         {'segment': 'resume-1', 'task': 'pod-combine-ab-resume', 'iteration': 1},
         {'segment': 'candidate-first-1', 'task': 'pod-combine-candidate-first', 'iteration': 1},
-        {'segment': 'sentinel-candidate-1', 'task': 'pod-sentinel-candidate', 'iteration': 1})
+        {'segment': 'sentinel-candidate-1', 'task': 'pod-sentinel-candidate', 'iteration': 1},
+        {'segment': 'sentinel-candidate-2', 'task': 'pod-sentinel-candidate', 'iteration': 2})
     namespace = 'combine-sentinel' if options['task'] == 'pod-sentinel-candidate' else 'combine-ab'
     logging.disable(logging.CRITICAL)
     old = Path.cwd().parent / '9892bfb4-9139-485f-b1c8-82657febd9e8'
