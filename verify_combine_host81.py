@@ -8,7 +8,7 @@ import subprocess
 import sys
 
 HOST = "90.90.93.81"
-REMOTE_ROOT = "/root/deepep-build-validation/ubx-ep16-combine-487bff9-host81-v1"
+REMOTE_ROOT = "/root/deepep-build-validation/ubx-ep16-combine-8806974-host81-v1"
 
 
 def find_ssh(host):
