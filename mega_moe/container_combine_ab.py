@@ -24,11 +24,13 @@ PYTHON = '/usr/local/python3.12.13/bin/python3.12'
 WRAPPER_SHA = '8826c96354c4583d09231357bae8f21dee6499521ac4e5418b557415ad64aba6'
 
 ENTRY_BOOTSTRAP = r'''
-import importlib.util,pathlib,sys,time,traceback
+import importlib.util,os,pathlib,sys,time,traceback
 spec=importlib.util.spec_from_file_location('combine_ab_entry',sys.argv[1])
 entry=importlib.util.module_from_spec(spec)
 spec.loader.exec_module(entry)
-deadline=time.monotonic()+300
+wait_seconds=int(os.environ.get('CODEX_EP64_RESOURCE_WAIT_SECONDS','300'))
+assert wait_seconds in (300,1800)
+deadline=time.monotonic()+wait_seconds
 last_report=None
 while True:
  try:
@@ -178,6 +180,39 @@ def segment(options, logs):
     assert {x['variant']: x['revision'] for x in prepared['builds']} == REVISIONS
     cases = options['cases']
     assert 1 <= len(cases) <= 12 and options['budget_seconds'] == 180
+    wait_seconds = options.get('resource_wait_seconds', 300)
+    assert wait_seconds in (300, 1800)
+    resumed = []
+    for previous in options.get('resume_segments', []):
+        assert previous in ('sentinel-candidate-1', 'sentinel-candidate-2')
+        previous_root = RESULTS / ('segment-run-' + previous)
+        result = json.loads((previous_root / 'result.json').read_text())
+        assert result['status'] in ('PASS', 'PARTIAL'), 'PREDECESSOR_NEEDS_DIAGNOSIS'
+        # Bridge 退出不保证远端退出，必须检查本段独占 cwd 及编排参数。
+        for process in Path('/proc').iterdir():
+            if not process.name.isdecimal() or int(process.name) == os.getpid():
+                continue
+            try:
+                if not (process / 'comm').read_text().strip().startswith('python'):
+                    continue
+                cwd = Path(os.readlink(process / 'cwd'))
+                assert not (cwd.parent == RESULTS and cwd.name.endswith('-' + previous)), 'PREDECESSOR_CONTROLLER_ACTIVE'
+                for argument in (process / 'cmdline').read_bytes().decode(errors='replace').split('\0'):
+                    if not argument.startswith('{'):
+                        continue
+                    try:
+                        value = json.loads(argument)
+                    except ValueError:
+                        continue
+                    assert not (isinstance(value, dict) and value.get('action') == 'run' and
+                                value.get('segment') == previous), 'PREDECESSOR_ORCHESTRATOR_ACTIVE'
+            except (OSError, ProcessLookupError):
+                pass
+        for row in result.get('completed', []):
+            assert row['revision'] == REVISIONS[row['variant']] and row['status'] == 'PASS'
+            resumed.append(row)
+    done = {(row['variant'], row['bs'], row['timer']) for row in resumed}
+    cases = [case for case in cases if (case['variant'], case['bs'], case['timer']) not in done]
     completed, started = [], time.monotonic()
     stop_reason = 'all_requested_cases_completed'
     for case in cases:
@@ -202,11 +237,12 @@ def segment(options, logs):
         start = time.monotonic()
         active.update(stage='launcher', launcher_attempted=True)
         save(logs / 'active-case.json', active)
-        text = run(argv, log=folder / 'controller.log', timeout=850, cwd=folder, resource_busy=True)
+        text = run(argv, log=folder / 'controller.log', timeout=wait_seconds + 550, cwd=folder,
+                   env={**os.environ, 'CODEX_EP64_RESOURCE_WAIT_SECONDS': str(wait_seconds)}, resource_busy=True)
         if text is None:
             active.update(stage='yielded_for_busy', worker_launched=False)
             save(logs / 'active-case.json', active)
-            stop_reason = 'resource_busy_after_300_seconds'
+            stop_reason = f'resource_busy_after_{wait_seconds}_seconds'
             break
         outputs = list(folder.glob('megamoe_ep64_timer*'))
         assert len(outputs) == 1 and outputs[0].is_dir()
@@ -221,6 +257,7 @@ def segment(options, logs):
             break
     return {'status': 'PASS' if len(completed) == len(cases) else 'PARTIAL',
             'action': 'run', 'completed': completed, 'stop_reason': stop_reason,
+            'resumed_completed': resumed, 'resource_wait_seconds': wait_seconds,
             'remaining_cases': cases[len(completed):], 'wall_seconds': round(time.monotonic() - started, 2),
             'stopped_at_complete_bs_boundary': True,
             'results_root': str(RESULTS)}

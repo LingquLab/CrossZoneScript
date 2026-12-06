@@ -6,6 +6,7 @@ import logging
 from pathlib import Path
 import shlex
 import sys
+import time
 
 from pod_common import credentials
 from pod_ep64_mte_read import connect_hosts
@@ -19,13 +20,29 @@ def main():
     assert options['container'] == 'deepep_test'
     study = options.get('study', 'data-as-flag')
     assert study in ('data-as-flag', 'sentinel')
+    wait_seconds = options.get('resource_wait_seconds', 300)
+    assert wait_seconds in (300, 1800)
+    predecessor = options.pop('after_task', None)
+    if predecessor is not None:
+        assert predecessor == {'task': 'pod-sentinel-candidate', 'iteration': 2}
+        receipt = Path.cwd() / 'runs/pod-sentinel-candidate/2/execution/execution.json'
+        deadline = time.monotonic() + 600
+        while True:
+            assert receipt.is_file(), 'PREDECESSOR_RECEIPT_NOT_FOUND'
+            state = json.loads(receipt.read_text())
+            state = state.get('execution', state)
+            if state.get('status') != 'RUNNING':
+                assert state.get('status') == 'EXITED', 'PREDECESSOR_NEEDS_RECOVERY'
+                break
+            assert time.monotonic() < deadline, 'PREDECESSOR_STILL_RUNNING'
+            time.sleep(5)
     logging.disable(logging.CRITICAL)
     old = Path.cwd().parent / '9892bfb4-9139-485f-b1c8-82657febd9e8'
     sys.path.insert(0, str(old / 'urma-bench/ssh-deps'))
     hosts, _, _ = credentials()
     assert hosts.index(options.pop('controller')) == 0
     # 预检已确认本任务控制机在既有清单中的索引为零。
-    timeout = 1400 if options['action'] == 'prepare' else 1200
+    timeout = 1400 if options['action'] == 'prepare' else wait_seconds + 900
     source = Path(__file__).with_name('container_combine_ab.py').read_text()
     key = options['action'] + '-' + options['segment']
     assert key.replace('-', '').replace('_', '').isalnum() and len(key) < 70
