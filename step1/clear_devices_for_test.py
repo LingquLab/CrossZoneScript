@@ -19,6 +19,19 @@ for device in range(16):
  assert pids or 'no process in device' in p.stdout.lower(),'Unrecognized occupancy format'
  targets.update(pids)
 original={pid:v for pid in targets if (v:=identity(pid)) is not None}
+parents={}
+for pid in original:
+ ancestor=pid
+ for _ in range(3):
+  try:
+   path=Path('/proc')/str(ancestor);f=(path/'stat').read_text().rsplit(')',1)[1].split()
+   args=(path/'cmdline').read_bytes().split(b'\0')
+   script=''
+   if len(args)>1 and args[1].endswith((b'.py',b'.sh')):script=args[1].decode(errors='replace')[-180:]
+   parents[str(ancestor)]=dict(comm=(path/'comm').read_text().strip(),ppid=int(f[1]),pgid=int(f[2]),script=script)
+   ancestor=int(f[1])
+   if ancestor<=1:break
+  except FileNotFoundError:break
 for pid,v in original.items():
  now=identity(pid)
  if now is not None and now[:2]==v[:2]:
@@ -34,6 +47,6 @@ for pid,v in original.items():
   os.kill(pid,signal.SIGKILL);forced.append(pid)
 time.sleep(1)
 post=check_cards_idle()
-result=dict(targeted=sorted(targets),processes={str(p):v[0] for p,v in original.items()},sigkill=forced,post=post)
+result=dict(targeted=sorted(targets),processes={str(p):v[0] for p,v in original.items()},parents=parents,sigkill=forced,post=post)
 print(json.dumps(result,separators=(',',':')))
 raise SystemExit(0 if post['idle16'] else 1)
