@@ -84,7 +84,8 @@ old_failure=pathlib.Path('/root/deepep-build-validation/smooth-maskfix-7fbe583-n
 old_state=json.loads(old_failure.read_text());assert old_state['status']=='STOPPED' and old_state['runs'][0]['post_idle'] is True
 env.pop('TORCH_DEVICE_BACKEND_AUTOLOAD',None)
 cpu_env=dict(env,TORCH_DEVICE_BACKEND_AUTOLOAD='0',PYTEST_DISABLE_PLUGIN_AUTOLOAD='1')
-cpu=subprocess.run([build['python'],'-m','pytest','-q',str(helpers/'test_ep16_smooth_reference.py')],env=cpu_env,capture_output=True,text=True,timeout=120)
+cpu_code="import torch,sys;assert torch.__version__=='2.11.0+cpu';assert 'torch_npu' not in sys.modules;import pytest;rc=pytest.main(['-q',"+repr(str(helpers/'test_ep16_smooth_reference.py'))+"]);assert 'torch_npu' not in sys.modules;raise SystemExit(rc)"
+cpu=subprocess.run([build['python'],'-c',cpu_code],env=cpu_env,capture_output=True,text=True,timeout=120)
 (D/'oracle-cpu-conformance.log').write_text(cpu.stdout+cpu.stderr)
 if cpu.returncode!=0 or '5 passed' not in cpu.stdout:
  print(json.dumps(dict(status='CPU_ORACLE_CONFORMANCE_FAILED_NO_DEVICE',production_revision=REV,test_revision='85c1bb5c43d4f1b6ff12da362d6559f05e6e523f',device_launch=False,error=(cpu.stdout+cpu.stderr)[-700:],cpu_log=str(D/'oracle-cpu-conformance.log')),separators=(',',':')));raise SystemExit(1)
