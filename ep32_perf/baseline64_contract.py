@@ -3,7 +3,7 @@ import ast
 import pathlib
 from types import SimpleNamespace
 
-TARGET = '/root/deepep-build-validation/probe-quant-fused-c93976d-baseline-perf-bs64-host79-20261206-v2/expert/group-BS64'
+TARGET = '/root/deepep-build-validation/probe-quant-fused-c93976d-baseline-perf-bs64-host79-20261206-v3/expert/group-BS64'
 PARENT = '/root/deepep-build-validation/compact-sender-fusion-00c508b-parent-perf-bs32-host79-20261206-v1/expert/group-BS32/dispatch-state.json'
 
 def validate(source, batch, mode):

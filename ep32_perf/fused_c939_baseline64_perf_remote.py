@@ -1,6 +1,6 @@
 import pathlib,json,subprocess,hashlib,os,shutil,zipfile,datetime
 REV='c93976d418b96ab41a710fe754ca38509233dd95'
-OLD=pathlib.Path('/root/deepep-build-validation/ep16-2x8p-c93976d418b9-host79-v1');MATRIX=pathlib.Path('/root/deepep-build-validation/probe-quant-fused-c93976d-baseline-perf-bs64-host79-20261206-v2')/MODE;TARGET=MATRIX/'group-BS64'
+OLD=pathlib.Path('/root/deepep-build-validation/ep16-2x8p-c93976d418b9-host79-v1');MATRIX=pathlib.Path('/root/deepep-build-validation/probe-quant-fused-c93976d-baseline-perf-bs64-host79-20261206-v3')/MODE;TARGET=MATRIX/'group-BS64'
 assert BATCH==64 and MODE=='expert' and not TARGET.exists(),'Existing S2a group; inspect before replay'
 b=json.loads((OLD/'build-result.json').read_text());assert b['revision']==b['native_revision']==REV and b['reference_profile_enabled'] is False
 assert b['wheel_sha256']=='ca9bcfe4cc393c8b4d906f265e6b2ad9e8cbc418e644aeba9dc67d40a78e871a'
