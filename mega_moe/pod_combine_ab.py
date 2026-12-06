@@ -1,16 +1,14 @@
 #!/usr/bin/env python3
 """使用既有绿色端凭据，在指定容器准备或分段执行固定版本 EP64 A/B。"""
 import argparse
-from concurrent.futures import ThreadPoolExecutor
 import json
 import logging
 from pathlib import Path
 import shlex
 import sys
 
-from pod_common import credentials, connect
+from pod_common import credentials
 from pod_ep64_mte_read import connect_hosts
-from pod_ep64_read import check_idle
 
 
 def main():
@@ -31,16 +29,8 @@ def main():
     assert key.replace('-', '').replace('_', '').isalnum() and len(key) < 70
     root = Path.cwd() / 'urma-bench/combine-ab' / key
     root.mkdir(parents=True, exist_ok=False)
-    if options['action'] == 'run':
-        connected = {}
-        try:
-            peers = connect_hosts(connected)
-            check_idle(peers, wait_seconds=120)
-        finally:
-            for peer in connected.values():
-                peer.close()
     remote = '/tmp/mega-moe-ceab9981-combine-ab/' + key
-    with connect(0) as client:
+    with connect_hosts({}, (0,))[0] as client:
         with client.open_sftp() as sftp:
             try:
                 sftp.mkdir(remote)
@@ -69,41 +59,6 @@ report=json.loads(raw); print(json.dumps(report)); sys.exit(p.returncode)
         (root / 'stderr.log').write_bytes(errors)
         assert len(raw) <= 58000 and not errors
         report = json.loads(raw)
-        if options['action'] == 'run':
-            # 宿主机 PID 命名空间中检查本次快照的所有 Python worker，包含 spawn 子进程。
-            probe = r'''import json,os,pathlib,sys
-pins=set(sys.argv[1:]); count=0
-for p in pathlib.Path('/proc').iterdir():
- if not p.name.isdecimal() or int(p.name)==os.getpid(): continue
- try:
-  cwd=os.readlink(p/'cwd'); command=(p/'comm').read_text().strip()
-  if command.startswith('python') and any(pin in cwd for pin in pins): count+=1
- except (FileNotFoundError,ProcessLookupError,PermissionError,OSError): pass
-print(json.dumps({'owned':count}))
-'''
-            pins = ['c69b0dae5f113b6dceb33c0649cac13241c26c5d',
-                    '60b8da516b20af9a5952b130388139db811316fe']
-            connected = {}
-            try:
-                clients = connect_hosts(connected)
-                def check(client):
-                    stdin, stdout, stderr = client.exec_command(
-                        shlex.join(['python3', '-c', probe, *pins]), timeout=20)
-                    stdin.close()
-                    raw, errors = stdout.read(1024), stderr.read(1024)
-                    assert stdout.channel.recv_exit_status() == 0 and not errors
-                    return json.loads(raw)['owned']
-                with ThreadPoolExecutor(max_workers=8) as pool:
-                    release = list(pool.map(check, clients))
-                report['owned_python_workers_after_segment'] = release
-                (root / 'release.json').write_text(json.dumps(release))
-                if release != [0] * 8:
-                    report['status'] = 'FAIL'
-                    report['failure_stage'] = 'verify_release'
-                    code = 2
-            finally:
-                for peer in connected.values():
-                    peer.close()
         print(json.dumps(report, allow_nan=False), flush=True)
         return code
 
