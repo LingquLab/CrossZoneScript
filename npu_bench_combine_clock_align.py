@@ -188,13 +188,12 @@ def worker(rank, args):
                     raise RuntimeError(f"rank {rank} {mode} bs{bs}: expected {ITERS} combine_ep16_jit tasks, got {len(combs)}")
                 gathered = st.host_gather(st_args, combs, f"perf_{mode}_bs{bs}")
                 if rank == 0:
-                    summ = st.summarize_kernel(gathered, "combine_ep16_jit", ITERS)
-                    ranks_list = summ.get("ranks", [])
-                    means = [x["mean_us"] for x in ranks_list]
-                    p50s = [x["p50_us"] for x in ranks_list]
-                    p99s = [x["p99_us"] for x in ranks_list]
+                    stats = [st.sample_stats(vals) for vals in gathered]
+                    means = [x["mean_us"] for x in stats]
+                    p50s = [x["p50_us"] for x in stats]
+                    p99s = [x["p99_us"] for x in stats]
                     out_summary[f"{mode}_bs{bs}"] = {
-                        "slow_mean": round(summ["slowest_rank_mean_us"], 2),
+                        "slow_mean": round(max(means), 2),
                         "med_mean": round(sorted(means)[len(means) // 2], 2),
                         "slow_p50": round(max(p50s), 2),
                         "slow_p99": round(max(p99s), 2),
