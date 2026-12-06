@@ -99,7 +99,7 @@ def main():
         if rows:
             matches[path] = rows
         for stamp, raw in rows:
-            if KERNEL.lower() in raw.lower() and not SECRET.search(raw):
+            if 'urma_hybrid' in raw.lower() and not SECRET.search(raw):
                 pid = PID.search(raw) or re.search(r"plog[-_](\d+)\b", path.name)
                 anchors.append((stamp, path, pid.group(1) if pid else None))
 
@@ -112,7 +112,17 @@ def main():
                                capture_output=True, text=True, timeout=12)
             headers = [line[:600] for line in p.stdout.splitlines()[:6]]
         except (OSError, subprocess.TimeoutExpired):
-            headers = ['HEADER_SEARCH_UNAVAILABLE']
+            for include in include_roots:
+                for relative in ('acl/error_codes/rt_error_codes.h', 'acl/acl_base.h',
+                                 'runtime/rt_error_codes.h', 'runtime/base.h'):
+                    path = include / relative
+                    if not path.is_file():
+                        continue
+                    for line in path.read_text(errors='replace').splitlines():
+                        if '507046' in line:
+                            headers.append(str(path) + ': ' + line.strip()[:400])
+            if not headers:
+                headers = ['HEADER_SEARCH_UNAVAILABLE']
     report = {"host": socket.gethostname(), "device_log_subtree": 0,
               "sdk_error_code_507046": headers,
               "host_local_window": [begin.isoformat(), end.isoformat()], "log_roots": roots,
@@ -133,7 +143,7 @@ def main():
         for stamp, raw in rows:
             if SECRET.search(raw):
                 continue
-            exact_kernel = KERNEL.lower() in raw.lower()
+            exact_kernel = 'urma_hybrid' in raw.lower()
             exact_pid = (pid_match is not None and
                          any(candidate == pid for candidate in PID.findall(raw)))
             if exact_kernel or exact_pid or same_process_log:
