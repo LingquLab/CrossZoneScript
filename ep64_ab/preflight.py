@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Read-only EP64 preflight: check deepep_test container, run lock, active jobs, and 64-card NPU occupancy."""
+"""Read-only EP64 preflight: check deepep_test container, live megamoe procs, and 64-card NPU occupancy."""
 import argparse
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
@@ -8,7 +8,7 @@ import json
 import logging
 from pathlib import Path
 import shlex
-import sys
+import time
 
 from ssh_util import load_pod_credentials, ssh_connect
 
@@ -48,7 +48,7 @@ mounts = [
 ]
 
 inner = r'''
-import fcntl, json, os, pathlib, shutil, subprocess
+import json, pathlib, shutil, subprocess
 report = {
     'wrapper_exists': pathlib.Path('/opt/deepgemm-ep64/bin/python3').is_file(),
     'worker_env_exists': pathlib.Path('/opt/deepgemm-ep64/etc/worker-env.sh').is_file(),
@@ -56,39 +56,19 @@ report = {
     'git_exists': shutil.which('git') is not None,
     'msprof_exists': shutil.which('msprof') is not None,
     'results_dir_exists': pathlib.Path('/deepep-test/megamoe-ep64-results').is_dir(),
-    'workspace_entries': sorted(p.name for p in pathlib.Path('/workspace').iterdir())[:40] if pathlib.Path('/workspace').is_dir() else [],
 }
-wrapper = pathlib.Path('/opt/deepgemm-ep64/bin/python3')
-lock_path = None
-if wrapper.is_file():
-    text = wrapper.read_text(errors='replace')
-    import re
-    m = re.search(r'["\'](/[^"\']*lock[^"\']*)["\']', text)
-    if m:
-        lock_path = m.group(1)
-report['lock_path'] = lock_path
-if lock_path and pathlib.Path(lock_path).exists():
-    fd = os.open(lock_path, os.O_RDONLY)
-    try:
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            fcntl.flock(fd, fcntl.LOCK_UN)
-            report['lock_held'] = False
-        except BlockingIOError:
-            report['lock_held'] = True
-    finally:
-        os.close(fd)
-else:
-    report['lock_held'] = False
-
-# Check active megamoe / python3.12 processes inside container
-ps = subprocess.run(['ps', '-eo', 'pid,ppid,etime,comm,args'], capture_output=True, text=True, timeout=10)
-active = []
+ps = subprocess.run(['ps', '-eo', 'pid,ppid,etime,stat,comm,args'], capture_output=True, text=True, timeout=10)
+live = []
+defunct_count = 0
 if ps.returncode == 0:
     for line in ps.stdout.splitlines()[1:]:
         if any(k in line for k in ('megamoe', 'test_mega_moe', 'deepgemm-ep64', 'msprof')) and 'ps -eo' not in line:
-            active.append(line.strip()[:180])
-report['active_megamoe_procs'] = active[:20]
+            if '<defunct>' in line or ' Z ' in line or ' Z+' in line:
+                defunct_count += 1
+            else:
+                live.append(line.strip()[:180])
+report['live_megamoe_procs'] = live[:20]
+report['defunct_msprof_count'] = defunct_count
 print(json.dumps(report))
 '''
 
@@ -102,22 +82,29 @@ print(json.dumps(report))
 """
 
 
+def probe_npu_on_client(client, index, host):
+    row = {"pod": index, "host": host, "cards": ["unknown"] * 8}
+    cmd = shlex.join(["timeout", "-k", "3", "22", "python3", "-c", NPU_PROBE_PY])
+    stdin, out, err = client.exec_command(cmd, timeout=30)
+    stdin.close()
+    raw, errors = out.read(4096), err.read(2048)
+    if errors or out.channel.recv_exit_status() != 0:
+        row["error"] = "probe_failed"
+        return row
+    cards = json.loads(raw)
+    if len(cards) == 8 and all(c in ("idle", "busy", "unknown") for c in cards):
+        row["cards"] = cards
+    else:
+        row["error"] = "invalid_cards"
+    return row
+
+
 def probe_npu(index, hosts, user, password):
     row = {"pod": index, "host": hosts[index], "cards": ["unknown"] * 8}
     try:
+        time.sleep(0.3 * (index % 3))
         with ssh_connect(index, hosts, user, password) as client:
-            cmd = shlex.join(["timeout", "-k", "3", "22", "python3", "-c", NPU_PROBE_PY])
-            stdin, out, err = client.exec_command(cmd, timeout=30)
-            stdin.close()
-            raw, errors = out.read(4096), err.read(2048)
-            if errors or out.channel.recv_exit_status() != 0:
-                row["error"] = "probe_failed"
-                return row
-            cards = json.loads(raw)
-            if len(cards) == 8 and all(c in ("idle", "busy", "unknown") for c in cards):
-                row["cards"] = cards
-            else:
-                row["error"] = "invalid_cards"
+            return probe_npu_on_client(client, index, hosts[index])
     except Exception as exc:
         row["error"] = type(exc).__name__
     return row
@@ -130,6 +117,7 @@ def main():
     options = json.loads(ns.args_file.read_text(encoding="utf-8")) if ns.args_file else {}
     controller = options.get("controller", "141.61.54.180")
     container = options.get("container", "deepep_test")
+    skip_npu_if_live = bool(options.get("skip_npu_if_live", True))
     assert container == "deepep_test"
 
     logging.disable(logging.CRITICAL)
@@ -150,14 +138,33 @@ def main():
             return 2
         ctrl_report = json.loads(raw)
 
-    with ThreadPoolExecutor(max_workers=4) as pool:
-        pods = list(pool.map(lambda i: probe_npu(i, hosts, user, password), range(8)))
+        live_procs = ctrl_report.get("live_megamoe_procs") or []
+        if live_procs and skip_npu_if_live:
+            print(json.dumps({
+                "utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                "controller": controller,
+                "controller_index": ctrl_idx,
+                "cluster_ready": False,
+                "reason": "LIVE_MEGAMOE_PROC_ACTIVE",
+                "container": ctrl_report,
+                "npu_work_started": False,
+            }, ensure_ascii=False))
+            return 0
 
+        ctrl_pod_row = probe_npu_on_client(client, ctrl_idx, hosts[ctrl_idx])
+
+    other_indices = [i for i in range(8) if i != ctrl_idx]
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        other_rows = list(pool.map(lambda i: probe_npu(i, hosts, user, password), other_indices))
+
+    pods = sorted([ctrl_pod_row, *other_rows], key=lambda r: r["pod"])
     counts = Counter(c for r in pods for c in r["cards"])
+    ready = (counts["idle"] == 64 and counts["busy"] == 0 and counts["unknown"] == 0 and not live_procs)
     summary = {
         "utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "controller": controller,
         "controller_index": ctrl_idx,
+        "cluster_ready": ready,
         "container": ctrl_report,
         "npu_counts": {k: counts[k] for k in ("idle", "busy", "unknown")},
         "pods": pods,
