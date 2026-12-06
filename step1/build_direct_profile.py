@@ -20,7 +20,7 @@ choices=[
 report={'revision':SHA,'admission':[]};stage='host-admission'
 try:
     selected=choices[1]  # CPU-only build; NPU admission belongs to device launch.
-    cfg=selected;cfg['revision']=SHA
+    cfg=selected;pref=find_ssh(cfg['host']);cfg['revision']=SHA
     cfg['root']='/root/deepep-build-validation/ubx-ep16-combine-direct-profile-'+SHA[:7]+'-'+cfg['label']+'-v1'
     report.update(host=cfg['host'],root=cfg['root'],cann=cfg['cann'])
     Path('direct-selected-host.json').write_text(json.dumps(cfg,indent=2))
