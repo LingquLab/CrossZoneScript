@@ -9,7 +9,7 @@ import subprocess
 import sys
 
 HOST = "90.90.93.81"
-LOG_DIR = "/root/deepep-build-validation/ubx-ep16-combine-487bff9-host81-v1/verify-logs"
+LOG_DIR = "/root/deepep-build-validation/ubx-ep16-combine-8806974-host81-v1/verify-logs"
 
 
 def find_ssh(host):
@@ -39,12 +39,22 @@ def find_ssh(host):
 
 
 REMOTE = r'''
-import json, pathlib, sys
+import glob, json, os, pathlib, re, sys
 d = pathlib.Path(sys.argv[1])
-p = d / "d0_st.log"
-lines = p.read_text(encoding="utf-8", errors="replace").splitlines()
-errs = [f"{i+1}:{l[:200]}" for i, l in enumerate(lines) if "error:" in l]
-out = {"n": len(lines), "errs": errs[:12]}
+p = d / "combine_worker.log"
+txt = p.read_text(encoding="utf-8", errors="replace") if p.is_file() else ""
+lines = [l for l in txt.splitlines() if re.search(r"error|trap|assert|507035|Trace|File ", l, re.I)]
+plogs = sorted(glob.glob("/root/ascend/log/debug/plog/plog-*.log"), key=os.path.getmtime, reverse=True)[:4]
+p_hits = []
+for pl in plogs:
+    for ln in pathlib.Path(pl).read_text(encoding="utf-8", errors="replace").splitlines():
+        if re.search(r"507035|trap|exception|vec|ub|addr|pc|ai core|dispatch_jit|error info", ln, re.I) and "ERROR" in ln:
+            p_hits.append(ln[:200])
+            if len(p_hits) >= 10:
+                break
+    if len(p_hits) >= 10:
+        break
+out = {"w_lines": [l[:180] for l in lines[:8]], "plog": p_hits[:10]}
 print(json.dumps(out, ensure_ascii=True, separators=(",", ":")))
 '''
 
