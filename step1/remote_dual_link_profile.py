@@ -20,7 +20,7 @@ try:
    (run/f'cleanup_{pattern}_{delta}_try{attempt+1}.stdout.log').write_text(cleanup.stdout);(run/f'cleanup_{pattern}_{delta}_try{attempt+1}.stderr.log').write_text(cleanup.stderr)
    assert cleanup.returncode==0,'Device cleanup/admission failed'
    pre=check_cards_idle();assert pre['idle16'],'Device admission changed'
-   label=pattern+str(delta)+'_try'+str(attempt+1);output=run/(label+'.json')
+   label=(('xor'+str(delta)) if pattern=='xor' else pattern)+'_try'+str(attempt+1);output=run/(label+'.json')
    cmd=[str(root/'runtime/bin/python'),str(root/'scripts/npu_dual_link_profile.py'),'--seed','1','--link-xor',str(delta),'--link-pattern',pattern,'--batches',*[str(b) for b in batches],'--st-path',str(root/'source/tests/elastic/test_ep_low_latency.py'),'--work-dir',str(run/label),'--out',str(output),'--master-port','29971','--shmem-endpoint','tcp://127.0.0.1:29972']
    with (run/(label+'.log')).open('w') as log:
     p=subprocess.Popen(cmd,cwd=str(root),env=env,stdout=log,stderr=subprocess.STDOUT,start_new_session=True)
