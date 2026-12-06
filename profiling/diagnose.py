@@ -32,7 +32,8 @@ o={'root_exists':root.is_dir(),'run_count':len(runs)}
 if runs:
  run=runs[-1];o['run']=run.name
  p=run/'receipt.json'
- if p.is_file():o['receipt']=json.loads(p.read_text())
+ if p.is_file():
+  d=json.loads(p.read_text());o['receipt']={k:d[k] for k in ('status','error','pre','post','device_launch','device_exit_code','owned_pgid') if k in d}
  p=run/'device.log'
  if p.is_file():
   lines=p.read_text(errors='replace').splitlines()
