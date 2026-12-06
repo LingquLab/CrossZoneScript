@@ -20,6 +20,8 @@ class ActualDriverContract(unittest.TestCase):
         with self.assertRaises(AssertionError):validate(SOURCE.replace("'--num-tokens',str(B)","'--num-tokens','32'"),64,'expert')
     def test_clock_drift(self):
         with self.assertRaises(AssertionError):validate(SOURCE.replace("'--clock-align-interval-us','200'", "'--clock-align-interval-us','400'"),64,'expert')
+    def test_no_busy_polling(self):
+        with self.assertRaises(AssertionError):validate(SOURCE.replace("'--wait-timeout','0'", "'--wait-timeout','120'"),64,'expert')
     def test_wrapper_drift(self):
         with self.assertRaises(AssertionError):validate(SOURCE.replace('matrix-audit-runner/fused_c939_baseline64_perf_entry.py','matrix-audit-runner/wrong.py'),64,'expert')
 

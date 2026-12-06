@@ -73,7 +73,7 @@ for k in ['RANK','WORLD_SIZE','LOCAL_RANK','LOCAL_WORLD_SIZE','DEEPEP_LL_INIT_TR
 env.update(DEEPEP_LL_RUN_REVISION=REV,DEEPEP_LL_RUN_DIRTY='1' if actualdirty else '0',PYTHONPATH=str(R),PYTHONFAULTHANDLER='1',PYTHONUNBUFFERED='1',EP_JIT_CACHE_DIR=str(R/'prompt-jit-cache/packages'),OMP_NUM_THREADS='1',MKL_NUM_THREADS='1',ASCEND_PROF_SK_ON='0',ASCEND_LAUNCH_BLOCKING='0',debug_op_exec_trace='0')
 checker=R/'check_npu_status.py';conf=R/'env_list.json'
 def idle(name):
- p=subprocess.run(['/usr/bin/python3',str(checker),str(conf),'--wait-timeout','120','--interval','5'],capture_output=True,text=True,timeout=135);(D/(name+'.json')).write_text(p.stdout);assert p.returncode==0 and json.loads(p.stdout)['safe_to_use'],'Not all mapped devices idle at '+name
+ p=subprocess.run(['/usr/bin/python3',str(checker),str(conf),'--wait-timeout','0','--interval','5'],capture_output=True,text=True,timeout=135);(D/(name+'.json')).write_text(p.stdout);assert p.returncode==0 and json.loads(p.stdout)['safe_to_use'],'Not all mapped devices idle at '+name
 # Recheck all16 board mapping before launch, then process occupancy.
 p=subprocess.run(['npu-smi','info','-m'],capture_output=True,text=True,timeout=20);(D/'mapping.txt').write_text(p.stdout);ids=[int(x.split()[0]) for x in p.stdout.splitlines() if len(x.split())>=5 and all(z.isdigit() for z in x.split()[:4])];assert sorted(ids)==list(range(16));idle('pre-idle')
 assert 'cann-9.2.T101' not in env.get('LD_LIBRARY_PATH','')

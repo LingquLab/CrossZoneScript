@@ -8,6 +8,14 @@ PARENT = '/root/deepep-build-validation/compact-sender-fusion-00c508b-parent-per
 def validate(source, batch, mode):
     assert batch == 64 and mode == 'expert'
     tree = ast.parse(source)
+    occupancy_checks = 0
+    for node in ast.walk(tree):
+        if isinstance(node, ast.List):
+            for i, item in enumerate(node.elts[:-1]):
+                if isinstance(item, ast.Constant) and item.value == '--wait-timeout':
+                    assert isinstance(node.elts[i+1], ast.Constant) and node.elts[i+1].value == '0', 'Occupancy polling forbidden'
+                    occupancy_checks += 1
+    assert occupancy_checks == 1
     assignments = {}
     for node in tree.body:
         if isinstance(node, ast.Assign):
