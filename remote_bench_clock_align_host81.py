@@ -96,37 +96,38 @@ def main():
         sys.stdout.write(json.dumps(report, ensure_ascii=True, separators=(",", ":")) + "\n")
         return
 
-    # 1. Official test_ep_low_latency.py --clock-align --clock-align-mode graph --dispatch-only for D0 and D1.
-    for meta_en, label, port_base in [("0", "d0", 29611), ("1", "d1", 29621)]:
-        out_json = ROOT / f"bench-clock-{label}-{ts}.json"
-        run_dir = ROOT / f"bench-clock-{label}-runs-{ts}"
-        cmd = [
-            PY, SRC / "tests/elastic/test_ep_low_latency.py",
-            "--backend", "rdma",
-            "--num-processes", "16", "--num-nodes", "1",
-            "--num-tokens", "32", "64", "128",
-            "--hidden", "3584", "--num-topk", "8", "--num-experts", "384",
-            "--dtype", "fp8", "--fp8-scale-dtype", "int32",
-            "--do-cpu-sync", "0", "--dispatch-only",
-            "--clock-align", "--clock-align-mode", "graph",
-            "--clock-align-replays", "1",
-            "--clock-align-lead-us", "1000000",
-            "--clock-align-interval-us", "1000",
-            "--clock-align-calibration-windows", "3",
-            "--clock-align-calibration-gap-secs", "1.0",
-            "--warmup", "4", "--num-iters", "50", "--perf-tail", "50",
-            "--correctness-repeats", "1", "--seed", "1", "--route", "normal",
-            "--master-addr", "127.0.0.1", "--master-port", str(port_base),
-            "--shmem-ip-port", f"tcp://127.0.0.1:{port_base + 1}",
-            "--output-dir", run_dir, "--run-name", label,
-            "--output", out_json,
-        ]
-        res = run_logged(f"clock_disp_{label}", cmd, dict(env, DEEPEP_UBX_EP16_COMBINE_META=meta_en), timeout=600)
-        if res["rc"] == 0 and out_json.is_file():
-            report[f"disp_{label}"] = parse_st_dispatch(out_json)
-            report[f"disp_{label}_s"] = res["s"]
-        else:
-            report[f"disp_{label}_err"] = {"rc": res["rc"], "s": res["s"], "tail": res["tail"][-350:]}
+    # Dispatch D0/D1 already measured in iteration 2; run matching clock-align graph + profiler for Combine V0/V1/V2.
+    if "--with-dispatch" in sys.argv:
+        for meta_en, label, port_base in [("0", "d0", 29611), ("1", "d1", 29621)]:
+            out_json = ROOT / f"bench-clock-{label}-{ts}.json"
+            run_dir = ROOT / f"bench-clock-{label}-runs-{ts}"
+            cmd = [
+                PY, SRC / "tests/elastic/test_ep_low_latency.py",
+                "--backend", "rdma",
+                "--num-processes", "16", "--num-nodes", "1",
+                "--num-tokens", "32", "64", "128",
+                "--hidden", "3584", "--num-topk", "8", "--num-experts", "384",
+                "--dtype", "fp8", "--fp8-scale-dtype", "int32",
+                "--do-cpu-sync", "0", "--dispatch-only",
+                "--clock-align", "--clock-align-mode", "graph",
+                "--clock-align-replays", "1",
+                "--clock-align-lead-us", "1000000",
+                "--clock-align-interval-us", "1000",
+                "--clock-align-calibration-windows", "3",
+                "--clock-align-calibration-gap-secs", "1.0",
+                "--warmup", "4", "--num-iters", "50", "--perf-tail", "50",
+                "--correctness-repeats", "1", "--seed", "1", "--route", "normal",
+                "--master-addr", "127.0.0.1", "--master-port", str(port_base),
+                "--shmem-ip-port", f"tcp://127.0.0.1:{port_base + 1}",
+                "--output-dir", run_dir, "--run-name", label,
+                "--output", out_json,
+            ]
+            res = run_logged(f"clock_disp_{label}", cmd, dict(env, DEEPEP_UBX_EP16_COMBINE_META=meta_en), timeout=600)
+            if res["rc"] == 0 and out_json.is_file():
+                report[f"disp_{label}"] = parse_st_dispatch(out_json)
+                report[f"disp_{label}_s"] = res["s"]
+            else:
+                report[f"disp_{label}_err"] = {"rc": res["rc"], "s": res["s"], "tail": res["tail"][-350:]}
 
     # 2. Matching clock-align graph + profiler kernel_details.csv for Combine V0, V1, V2 (BS=32, 64, 128).
     comb_json = ROOT / f"bench-clock-combine-{ts}.json"
@@ -147,7 +148,7 @@ def main():
 
     time.sleep(2)
     report["post"] = check_cards_idle()
-    ok = ("disp_d0" in report and "disp_d1" in report and "combine" in report and report["post"]["idle16"])
+    ok = ("combine" in report and report["post"]["idle16"])
     report["status"] = "PASS" if ok else "PARTIAL_OR_FAIL"
     (ROOT / f"bench-clock-summary-{ts}.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
 

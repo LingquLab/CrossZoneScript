@@ -53,6 +53,7 @@ def worker(rank, args):
         )
         # Minimal args namespace compatible with st.calibrate_clock_model / st.clock_window / st.reference_base
         st_args = argparse.Namespace(
+            case_id=0,
             group_backend="tcpstore",
             control_group=control,
             trace_rank=rank,
