@@ -11,7 +11,7 @@ import build_combine_host81 as bld
 import verify_combine_host81 as ver
 
 HOST = "90.90.93.81"
-REMOTE_ROOT = "/root/deepep-build-validation/ubx-ep16-combine-8806974-host81-v1"
+REMOTE_ROOT = "/root/deepep-build-validation/ubx-ep16-combine-7b40344-host81-v1"
 
 REMOTE_CLOCK = r'''
 import concurrent.futures, json, pathlib, re, subprocess, sys, time
