@@ -25,7 +25,7 @@ for pid,v in original.items():
   try:os.kill(pid,signal.SIGTERM)
   except ProcessLookupError:pass
 for _ in range(60):
- if all(identity(pid) is None or identity(pid)[2]=='Z' for pid in original):break
+ if all((v:=identity(pid)) is None or v[2]=='Z' for pid in original):break
  time.sleep(.1)
 forced=[]
 for pid,v in original.items():
