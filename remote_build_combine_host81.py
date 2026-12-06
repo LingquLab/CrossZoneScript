@@ -9,7 +9,7 @@ import subprocess
 import sys
 import time
 
-ROOT = pathlib.Path("/root/deepep-build-validation/ubx-ep16-combine-7c4b0cc-host81-v1")
+ROOT = pathlib.Path("/root/deepep-build-validation/ubx-ep16-combine-ea22c8a-host81-v1")
 SRC = ROOT / "source"
 BASE_TP = pathlib.Path("/root/deepep-build-validation/baseline807-host81-6473-v1/source/third-party")
 SHMEM_ROOT = pathlib.Path("/root/deepep-build-validation/polish-host81-frozenA-env-v1/sdk")

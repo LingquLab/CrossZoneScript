@@ -8,7 +8,7 @@ import subprocess
 import sys
 import time
 
-ROOT = pathlib.Path("/root/deepep-build-validation/ubx-ep16-combine-7c4b0cc-host81-v1")
+ROOT = pathlib.Path("/root/deepep-build-validation/ubx-ep16-combine-ea22c8a-host81-v1")
 SRC = ROOT / "source"
 PY = ROOT / "runtime/bin/python"
 CANN = pathlib.Path("/usr/local/Ascend/cann-9.3.0")
@@ -78,14 +78,22 @@ def build_env():
     return env
 
 
+def extract_err(log_path):
+    lines = log_path.read_text(encoding="utf-8", errors="replace").splitlines()
+    hits = [f"{i+1}:{l[:180]}" for i, l in enumerate(lines)
+            if re.search(r"error:|fatal error:|AssertionError|RuntimeError|ValueError|Compile failed", l, re.I)]
+    if hits:
+        return " | ".join(hits[:6])[:700]
+    return "\n".join(lines[-8:])[-700:]
+
+
 def run_step(name, cmd, env, timeout=600):
     log = LOGS / f"{name}.log"
     t0 = time.monotonic()
     with log.open("w", encoding="utf-8") as fh:
         p = subprocess.run([str(x) for x in cmd], env=env, cwd=str(ROOT), stdout=fh, stderr=subprocess.STDOUT, timeout=timeout)
     dt = round(time.monotonic() - t0, 1)
-    tail = log.read_text(encoding="utf-8", errors="replace")[-1000:]
-    return {"rc": p.returncode, "s": dt, "tail": tail, "log": str(log)}
+    return {"rc": p.returncode, "s": dt, "err": extract_err(log) if p.returncode != 0 else "", "log": str(log)}
 
 
 def main():
@@ -122,7 +130,27 @@ def main():
     d0_res = run_step("d0_st", d0_cmd, env_d0, timeout=420)
     report["d0_st"] = {"pass": d0_res["rc"] == 0, "rc": d0_res["rc"], "s": d0_res["s"]}
     if d0_res["rc"] != 0:
-        report["d0_err"] = d0_res["tail"][-500:]
+        report["d0_err"] = d0_res["err"][:500]
+
+    # Step 1b: Official ST D1 full Dispatch + Combine check (DEEPEP_UBX_EP16_COMBINE_META=1, V1 default, repeat-combine=2).
+    env_d1_st = dict(env, DEEPEP_UBX_EP16_COMBINE_META="1", DEEPEP_UBX_EP16_COMBINE_MODE="v1")
+    d1_dir = ROOT / f"runs-d1-{int(time.time())}"
+    d1_cmd = [
+        PY, SRC / "tests/elastic/test_ep_low_latency.py",
+        "--backend", "rdma",
+        "--num-processes", "16", "--num-nodes", "1",
+        "--num-tokens", "32", "--hidden", "3584", "--num-topk", "8", "--num-experts", "384",
+        "--dtype", "fp8", "--fp8-scale-dtype", "int32",
+        "--do-cpu-sync", "0", "--skip-perf-test",
+        "--correctness-repeats", "2", "--repeat-combine", "2",
+        "--master-addr", "127.0.0.1", "--master-port", "29533",
+        "--shmem-ip-port", "tcp://127.0.0.1:29534",
+        "--output-dir", d1_dir, "--run-name", "d1-bs32",
+    ]
+    d1_res = run_step("d1_st", d1_cmd, env_d1_st, timeout=420)
+    report["d1_st"] = {"pass": d1_res["rc"] == 0, "rc": d1_res["rc"], "s": d1_res["s"]}
+    if d1_res["rc"] != 0:
+        report["d1_err"] = d1_res["err"][:500]
 
     # Step 2: Dedicated 16-rank NPU M1 metadata + M2/M3 V0/V1/V2 + edge cases + NPUGraph verify.
     out_json = ROOT / "verify-worker-result.json"
@@ -144,12 +172,12 @@ def main():
     if worker_data:
         report["summary"] = worker_data.get("compact")
     else:
-        report["worker_err"] = w_res["tail"][-700:]
+        report["worker_err"] = w_res["err"][:600]
 
     time.sleep(2)
     post = check_cards_idle()
     report["post"] = {"idle16": post["idle16"], "ok": post["ok_cards"], "busy": len(post["busy"])}
-    report["status"] = "PASS" if (report["d0_st"]["pass"] and report["worker"]["pass"] and report["post"]["idle16"]) else "FAIL"
+    report["status"] = "PASS" if (report["d0_st"]["pass"] and report["d1_st"]["pass"] and report["worker"]["pass"] and report["post"]["idle16"]) else "FAIL"
 
     full = dict(report)
     if worker_data:
