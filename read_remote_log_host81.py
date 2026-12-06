@@ -9,7 +9,7 @@ import subprocess
 import sys
 
 HOST = "90.90.93.81"
-LOG_PATH = "/root/deepep-build-validation/ubx-ep16-combine-7c4b0cc-host81-v1/verify-logs/combine_worker.log"
+LOG_DIR = "/root/deepep-build-validation/ubx-ep16-combine-ea22c8a-host81-v1/verify-logs"
 
 
 def find_ssh(host):
@@ -39,27 +39,27 @@ def find_ssh(host):
 
 
 REMOTE = r'''
-import json, pathlib, re, sys
-p = pathlib.Path(sys.argv[1])
-txt = p.read_text(encoding="utf-8", errors="replace")
-lines = txt.splitlines()
-hits = []
-for i, ln in enumerate(lines):
-    if re.search(r"error:|fatal error:|AssertionError|RuntimeError|ValueError|Exception|Traceback|failed to compile|Compile failed", ln, re.I):
-        hits.append((i, ln))
-        if len(hits) >= 25:
+import json, pathlib, sys
+d = pathlib.Path(sys.argv[1])
+out = {}
+for name in ("d1_st.log", "combine_worker.log"):
+    p = d / name
+    if not p.is_file():
+        out[name] = "MISSING"
+        continue
+    lines = p.read_text(encoding="utf-8", errors="replace").splitlines()
+    # Grab lines around the first Traceback or AssertionError/RuntimeError.
+    start = 0
+    for i, ln in enumerate(lines):
+        if "Traceback" in ln or "AssertionError" in ln or "error:" in ln:
+            start = max(0, i - 2)
             break
-snippet = []
-seen = set()
-for idx, _ in hits[:8]:
-    for j in range(max(0, idx - 1), min(len(lines), idx + 4)):
-        if j not in seen:
-            seen.add(j)
-            snippet.append(f"{j+1}: {lines[j][:220]}")
-out = {"bytes": len(txt), "lines": len(lines), "head": [l[:160] for l in lines[:8]], "diag": snippet[:30]}
+    out[name] = {"n": len(lines), "tb": [f"{j+1}:{lines[j][:180]}" for j in range(start, min(len(lines), start + 26))]}
 s = json.dumps(out, ensure_ascii=True, separators=(",", ":"))
-if len(s) > 2800:
-    out["diag"] = out["diag"][:16]
+if len(s) > 3000:
+    for k in out:
+        if isinstance(out[k], dict):
+            out[k]["tb"] = out[k]["tb"][:15]
     s = json.dumps(out, ensure_ascii=True, separators=(",", ":"))
 print(s)
 '''
@@ -67,7 +67,7 @@ print(s)
 
 def main():
     pref = find_ssh(HOST)
-    p = subprocess.run([*pref, f"python3 - {LOG_PATH}"], input=REMOTE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=30)
+    p = subprocess.run([*pref, f"python3 - {LOG_DIR}"], input=REMOTE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=30)
     if p.returncode == 0 and p.stdout.strip():
         sys.stdout.write(p.stdout.strip().splitlines()[-1] + "\n")
     else:
