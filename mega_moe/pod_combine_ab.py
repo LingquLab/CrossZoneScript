@@ -28,13 +28,10 @@ def main():
     assert key.replace('-', '').replace('_', '').isalnum() and len(key) < 70
     root = Path.cwd() / 'urma-bench/combine-ab' / key
     root.mkdir(parents=True, exist_ok=False)
-    remote = '/tmp/mega-moe-e1cbe846-combine-ab/' + key
+    remote = '/tmp/mega-moe-e1cbe846-sync-ab/' + key
     with connect(0) as client:
         with client.open_sftp() as sftp:
-            try:
-                sftp.mkdir(remote)
-            except OSError:
-                raise RuntimeError('REMOTE_SEGMENT_ALREADY_EXISTS_INSPECT_FIRST') from None
+            sftp.mkdir(remote)
             with sftp.file(remote + '/container.py', 'w') as stream:
                 stream.write(source)
             with sftp.file(remote + '/options.json', 'w') as stream:
