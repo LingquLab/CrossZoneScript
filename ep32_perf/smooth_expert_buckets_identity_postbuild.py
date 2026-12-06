@@ -4,7 +4,7 @@ assert sha(installed/helper)==sha(src/'deep_ep'/helper)=='8e2704cadffa823fbba16f
 oracle=src/'tests/elastic/ep16_smooth_reference.py'
 assert sha(oracle)=='bba8bd09974df600bf36608b98f6c951e9590cd6180faa72e072ea99643e5654'
 assert 'dispatch_smooth_expert_bucket_jit' in (src/'tests/elastic/test_ep_low_latency.py').read_text()
-s.update(smooth_helper_sha256=sha(installed/helper),oracle_sha256=sha(oracle),production_logic_revision='eac9827e6ba2fc646377de0ab41ba2c8f7bb9668',test_revision=REV,source_branch='codex/ep16-smooth-expert-buckets',architecture='expert-buckets',device_launch=False)
+s.update(smooth_helper_sha256=sha(installed/helper),oracle_sha256=sha(oracle),production_logic_revision=REV,test_revision=REV,source_branch='codex/ep16-smooth-expert-buckets',architecture='expert-buckets',device_launch=False)
 
 bucket='include/deep_ep/impls/ep/ubx_ep16/smooth_expert_buckets.h'
 assert sha(installed/bucket)==sha(src/'deep_ep'/bucket)=='5c6db1f64c0d6bdd13bad1cab0f507fc3e7d8e80d461eb0fbb950a4092806b20'
