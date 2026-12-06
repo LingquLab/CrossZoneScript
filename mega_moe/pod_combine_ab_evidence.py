@@ -7,19 +7,21 @@ from pathlib import Path
 import shlex
 import sys
 
-from pod_common import connect
+from pod_ep64_mte_read import connect_hosts
 
 
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--args-file', required=True, type=Path)
     options = json.loads(parser.parse_args().args_file.read_text())
-    assert options == {'case': 'base-timer0-bs32'}
+    assert set(options) == {'case'}
+    assert options['case'] in ('base-timer0-bs32', 'base-timer0-bs32-bs32-v2',
+                               'candidate-timer0-bs32-bs32-v2')
     old = Path.cwd().parent / '9892bfb4-9139-485f-b1c8-82657febd9e8'
     sys.path.insert(0, str(old / 'urma-bench/ssh-deps'))
     logging.disable(logging.CRITICAL)
     probe = r'''import ast,json,pathlib,re
-root=pathlib.Path('/deepep-test/megamoe-ep64-results/codex-ceab9981-combine-ab/base-timer0-bs32')
+root=pathlib.Path('/deepep-test/megamoe-ep64-results/codex-ceab9981-combine-ab')/CASE_NAME
 reports=[]
 for p in [root/'controller.log',*sorted(root.glob('megamoe_ep64_timer*/node*.log'))]:
  if not p.is_file(): continue
@@ -35,14 +37,20 @@ for p in sorted(root.glob('megamoe_ep64_timer*')):
  'node_logs':len(list(p.glob('node*.log')))})
 print(json.dumps({'read_only':True,'npu_work_started':False,'logs':reports,'outputs':outputs,'deployment_option_literals':flags}))
 '''
+    probe = 'CASE_NAME=' + repr(options['case']) + '\n' + probe
     command = shlex.join(['timeout', '-k', '3', '40', 'docker', 'exec', 'deepep_test',
                           '/usr/bin/python3', '-c', probe])
-    with connect(0) as client:
+    clients = {}
+    try:
+        client = connect_hosts(clients, (0,))[0]
         stdin, out, err = client.exec_command(command, timeout=50)
         stdin.close()
         raw, errors = out.read(24001), err.read(4097)
         assert out.channel.recv_exit_status() == 0 and not errors and len(raw) <= 24000
         print(json.dumps(json.loads(raw)), flush=True)
+    finally:
+        for client in clients.values():
+            client.close()
 
 
 if __name__ == '__main__':
