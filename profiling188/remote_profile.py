@@ -45,7 +45,7 @@ def main():
         report['device_exit_code']=rc
         assert rc==0,'Profiler worker failed; inspect saved device.log before retry'
         data=json.loads((run/'summary.json').read_text())
-        assert set(data)=={m+'_bs'+str(b) for m in ('v1','v2') for b in (32,64,128)}
+        assert set(data)=={'v1_bs64','v1_bs128'}
         report['cases']={}
         for key,case in data.items():
             ep=case['roles']['endpoint']['slow_card'];tr=case['roles']['transit']['slow_card']

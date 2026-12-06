@@ -109,7 +109,7 @@ def worker(rank, args):
         work_dir = Path(args.work_dir)
         out_summary = {}
 
-        for bs in (32, 64, 128):
+        for bs in (64, 128):
             routes = st.make_routes(WORLD, bs, TOPK, EXPERTS, seed=1, route="normal")
             entries = st.expert_entries(routes, EXPERTS, WORLD, rank)
             counts = [len(rows) for rows in entries]
@@ -131,7 +131,7 @@ def worker(rank, args):
             torch.npu.synchronize()
             expert_out = st.prepare_experts(recv, counts, rank, EXPERTS, WORLD, torch.bfloat16)
 
-            for mode in ("v1", "v2"):
+            for mode in ("v1",):
                 os.environ["DEEPEP_UBX_EP16_COMBINE_MODE"] = mode
                 for instrument in (False, True):
                     diagnostics=torch.zeros((64,56,128),dtype=torch.int64,device=device) if instrument else None
