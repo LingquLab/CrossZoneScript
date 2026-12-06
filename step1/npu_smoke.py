@@ -46,6 +46,8 @@ def worker(rank,args):
             results[name]=stats
         initial=prepare(32,1,mutate=True)
         check('bs32_first',initial);check('bs32_repeat',initial)
+        check('bs32_bank_reuse_changed_payload',initial,negative=True)
+        check('bs32_second_bank_reuse',initial)
         if args.phase=='full':
             for seed in (1,2,3):
                 for bs in (32,64,128):check(f'seed{seed}_bs{bs}',prepare(bs,seed,mutate=True))
@@ -93,6 +95,10 @@ def worker(rank,args):
         if rank==0:Path(args.out).write_text(json.dumps({'pass':True,'ranks':16,'cases':list(results),'all_ranks':all_results},indent=2))
         group.barrier('done')
     except Exception as exc:
+        import traceback
+        failure={'rank':rank,'error':str(exc),'traceback':traceback.format_exc()}
+        Path(args.out).with_name('rank-'+str(rank)+'-first-error.json').write_text(json.dumps(failure,indent=2))
+        traceback.print_exc();sys.stderr.flush();sys.stdout.flush()
         group.abort(exc);raise
     finally:
         if buf is not None:

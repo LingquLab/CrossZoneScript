@@ -42,7 +42,9 @@ try:
     data=json.loads(output.read_text());assert data['pass'] and data['ranks']==16
     report.update(status='PASS',case_count=len(data['cases']),cases=data['cases'])
 except Exception as exc:report.update(status='FAIL',error=str(exc)[-300:])
-report['post']=check_cards_idle()
+receipt.write_text(json.dumps(report,indent=2))
+try:report['post']=check_cards_idle()
+except Exception as exc:report['post']={'idle16':False,'error':type(exc).__name__}
 if not report['post']['idle16']:report['status']='FAIL'
 receipt.write_text(json.dumps(report,indent=2))
 text=json.dumps(report,ensure_ascii=True,separators=(',',':'));assert len(text.encode())<3000

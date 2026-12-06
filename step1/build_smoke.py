@@ -9,7 +9,7 @@ import sys
 import tempfile
 from transport import find_ssh
 
-SHA='3fdc6bc2c72b451f5dfc8b098563debf2e8de3b7'
+SHA='2a81d1f61592e012e0b3e024d6e949372fb3e165'
 BRANCH='codex/ubx-ep16-combine-direct'
 HERE=Path(__file__).resolve().parent
 health_source=(HERE/'health.py').read_text()
@@ -52,7 +52,8 @@ try:
     d=json.loads(p.stdout);assert d['status']=='BUILD_AND_CPU_IMPORT_PASS',d.get('error','Build failed')[-500:]
     report['build']={k:d[k] for k in ['status','wheel_sha256','timings'] if k in d}
     stage='direct-smoke'
-    p=subprocess.run([*pref,'python3 '+cfg['root']+'/scripts/remote_device.py '+cfg['root']+'/config.json smoke'],capture_output=True,text=True,timeout=250)
+    p=subprocess.run([*pref,'python3 '+cfg['root']+'/scripts/remote_device.py '+cfg['root']+'/config.json smoke'],input='',capture_output=True,text=True,timeout=250)
+    report['smoke_ssh']={'exit_code':p.returncode,'stdout_bytes':len(p.stdout.encode()),'stderr_bytes':len(p.stderr.encode())}
     Path('direct-smoke.saved-stdout.txt').write_text(p.stdout);Path('direct-smoke.saved-stderr.txt').write_text(p.stderr)
     if p.stdout.strip():report['smoke']=json.loads(p.stdout)
     assert p.returncode==0,'Direct smoke failed; no full validation or profiling launched'
