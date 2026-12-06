@@ -10,7 +10,7 @@ import tempfile
 from transport import find_ssh
 
 SHA='c57c0bbde4a9ee8373bb67c8a69566f7fd281c21'
-BRANCH='codex/ubx-ep16-combine-direct-profile-profile'
+BRANCH='codex/ubx-ep16-combine-direct-profile'
 HERE=Path(__file__).resolve().parent
 health_source=(HERE/'health.py').read_text()
 probe=health_source+"\nprint(json.dumps(check_cards_idle(),separators=(',',':')))\n"
@@ -37,7 +37,7 @@ try:
     with tempfile.TemporaryDirectory(prefix='direct-source-') as temp:
         repo=Path(temp)/'repo'
         p=subprocess.run(['git','clone','--depth','1','--branch',BRANCH,'https://github.com/qizhiliu0639/DeepEP.git',str(repo)],capture_output=True,timeout=120)
-        assert p.returncode==0,'Pinned source clone failed'
+        assert p.returncode==0,'Pinned source clone failed: '+p.stderr.decode(errors='replace')[-350:]
         actual=subprocess.check_output(['git','-C',str(repo),'rev-parse','HEAD'],text=True).strip();assert actual==SHA
         data=subprocess.check_output(['git','-C',str(repo),'archive','--format=tar',SHA])
     p=subprocess.run([*pref,'mkdir '+cfg['root']+' && mkdir '+cfg['root']+'/source && tar -xf - -C '+cfg['root']+'/source'],input=data,capture_output=True,timeout=90)
