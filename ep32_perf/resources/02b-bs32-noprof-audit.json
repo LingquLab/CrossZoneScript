@@ -1,0 +1,127 @@
+{
+  "saved_only": true,
+  "no_signal_no_NPU_no_replay_no_profiler_parse": true,
+  "artifact_status": "PASS",
+  "checks": {
+    "completed16ranks_onecase": true,
+    "correctness_passed": true,
+    "noprof_no_dispatch_stats": true,
+    "original_clockgraph": true,
+    "rank_clocks16_100outputs_replay1": true,
+    "16replay_files": true,
+    "strict_samepin_input_audit": true,
+    "models_present_no_errors_validated": true,
+    "no_mismatch_captures": true,
+    "no_profiler_artifacts": true
+  },
+  "missing": [],
+  "wrapper_status": "STOPPED",
+  "wrapper_error": "AssertionError: Not all mapped devices idle at post-idle",
+  "wrapper_post_idle": null,
+  "process_exit": 0,
+  "launch_UTC": "2026-12-06T17:16:54.364941+00:00",
+  "rank0_ST_events": [
+    {
+      "time": "2026-12-07T01:17:55",
+      "phase": "prepare",
+      "failed_phase": null
+    },
+    {
+      "time": "2026-12-07T01:17:55",
+      "phase": "dispatch.check",
+      "failed_phase": null
+    },
+    {
+      "time": "2026-12-07T01:18:02",
+      "phase": "dispatch.graph",
+      "failed_phase": null
+    },
+    {
+      "time": "2026-12-07T01:19:11",
+      "phase": "complete",
+      "failed_phase": null
+    }
+  ],
+  "summary": {
+    "path": "/root/deepep-build-validation/core16x40-02b0afd-noprof-host79-20261206-v1/expert/group-BS32/outputs/ep16-2x8p-02b0afd3-host79-BS32-1796577414364871323/summary.json",
+    "sha256": "71cad37d120be95ab51125dadc36d083d15c9f028343ef6796aa26558cdb78a7",
+    "bytes": 257810
+  },
+  "case_result": {
+    "path": "/root/deepep-build-validation/core16x40-02b0afd-noprof-host79-20261206-v1/expert/group-BS32/outputs/ep16-2x8p-02b0afd3-host79-BS32-1796577414364871323/case_00000/normal/result.json",
+    "sha256": "36615028eecfae5af03ee4339600e7d72dbe4d4526b8ed20f3b3deb5532dfe10",
+    "bytes": 221365
+  },
+  "rank_clock_acceptances": [
+    {
+      "rank": 0,
+      "accepted": true
+    },
+    {
+      "rank": 1,
+      "accepted": true
+    },
+    {
+      "rank": 2,
+      "accepted": true
+    },
+    {
+      "rank": 3,
+      "accepted": true
+    },
+    {
+      "rank": 4,
+      "accepted": true
+    },
+    {
+      "rank": 5,
+      "accepted": true
+    },
+    {
+      "rank": 6,
+      "accepted": true
+    },
+    {
+      "rank": 7,
+      "accepted": true
+    },
+    {
+      "rank": 8,
+      "accepted": true
+    },
+    {
+      "rank": 9,
+      "accepted": true
+    },
+    {
+      "rank": 10,
+      "accepted": true
+    },
+    {
+      "rank": 11,
+      "accepted": true
+    },
+    {
+      "rank": 12,
+      "accepted": true
+    },
+    {
+      "rank": 13,
+      "accepted": true
+    },
+    {
+      "rank": 14,
+      "accepted": true
+    },
+    {
+      "rank": 15,
+      "accepted": true
+    }
+  ],
+  "replay_count": 16,
+  "model_files": 32,
+  "model_error_files": 0,
+  "model_invalid": [],
+  "statistics": null,
+  "interpretation": "Independent saved noprof artifact acceptance only; original wrapper STOPPED/postbusy unchanged; no performance data and no continuous contention proof."
+}
