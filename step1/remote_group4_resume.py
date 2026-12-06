@@ -43,7 +43,7 @@ try:
  r['previous_protocol_evidence']=str(previous)
  r['smoke']=evidence['smoke'];r['full']=evidence['full'];save()
  clear('combine-clock');output=run/'combine-clock.json'
- owned('combine-clock',[py,root/'scripts/npu_group4_bench.py','--seed','1','--batches','64','128','--st-path',st,'--work-dir',run/'combine-traces','--out',output,'--master-port','30311','--shmem-endpoint','tcp://127.0.0.1:30312'],env)
+ owned('combine-clock',[py,root/'scripts/npu_group4_bench_resume.py','--seed','1','--batches','64','128','--st-path',st,'--work-dir',run/'combine-traces','--out',output,'--master-port','30311','--shmem-endpoint','tcp://127.0.0.1:30312'],env)
  d=json.loads(output.read_text());assert set(d)=={'v2_bs64','v2_bs128'}
  r['combine_columns']=['slow_mean','slow_p99','tail10_slow_mean'];r['combine']={};r['model_error']={};r['route_predictions']={}
  for case,v in d.items():
