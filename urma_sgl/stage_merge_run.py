@@ -16,7 +16,7 @@ from deploy import password, remote_run
 
 PIN = build_mod.PIN
 JOB = build_mod.JOB
-STAGE = Path.cwd() / "urma-stage-merge-run-34b3558"
+STAGE = Path.cwd() / "urma-stage-merge-run-64ab49e"
 
 REMOTE = r'''
 set -eo pipefail
@@ -33,6 +33,8 @@ packs_csv=${10}
 pauses_csv=${11}
 waits_csv=${12}
 jetties_csv=${13}
+modes_csv=${14}
+dtypes_csv=${15}
 
 out="$job/$run_id"
 mkdir -p "$out"
@@ -47,6 +49,8 @@ IFS=',' read -r -a pack_arr <<< "$packs_csv"
 IFS=',' read -r -a pause_arr <<< "$pauses_csv"
 IFS=',' read -r -a wait_arr <<< "$waits_csv"
 IFS=',' read -r -a jetty_arr <<< "$jetties_csv"
+IFS=',' read -r -a mode_arr <<< "$modes_csv"
+IFS=',' read -r -a dtype_arr <<< "$dtypes_csv"
 
 python3 "$job/source/tools/urma_coalesce_bench/run_stage_merge.py" \
     --build "$job/build/urma_sgl" \
@@ -61,6 +65,8 @@ python3 "$job/source/tools/urma_coalesce_bench/run_stage_merge.py" \
     --packs "${pack_arr[@]}" \
     --pause-us "${pause_arr[@]}" \
     --wait-stages "${wait_arr[@]}" \
+    --modes "${mode_arr[@]}" \
+    --dtypes "${dtype_arr[@]}" \
     --jetties "${jetty_arr[@]}"
 '''
 
@@ -90,6 +96,8 @@ def run_node(client, index, run_id, bootstrap, port, batch_timeout, cfg):
             ",".join(str(x) for x in cfg["pause_us"]),
             ",".join(str(x) for x in cfg["wait_stages"]),
             ",".join(cfg["jetties"]),
+            ",".join(cfg["modes"]),
+            ",".join(cfg["dtypes"]),
         ],
         total_timeout + 30,
     )
@@ -147,11 +155,13 @@ def main():
     cfg = {
         "hidden": int(args.get("hidden", 5120)),
         "direction": str(args.get("direction", "write")),
-        "bs_list": [int(x) for x in args.get("bs_list", [256, 512, 1024])],
-        "packs": [int(x) for x in args.get("packs", [1, 2, 3, 4])],
-        "pause_us": [int(x) for x in args.get("pause_us", [5])],
-        "wait_stages": [int(x) for x in args.get("wait_stages", [0, 1, 2, 3])],
-        "jetties": [str(x) for x in args.get("jetties", ["48_16", "16_0"])],
+        "bs_list": [int(x) for x in args.get("bs_list", [32, 64, 128, 256, 512, 1024])],
+        "packs": [int(x) for x in args.get("packs", [1])],
+        "pause_us": [int(x) for x in args.get("pause_us", [10, 13, 15])],
+        "wait_stages": [int(x) for x in args.get("wait_stages", [0])],
+        "modes": [str(x) for x in args.get("modes", ["flat64p", "group32p"])],
+        "dtypes": [str(x) for x in args.get("dtypes", ["bf16", "fp8_scale"])],
+        "jetties": [str(x) for x in args.get("jetties", ["48_16", "24_24", "16_16", "16_8", "8_8"])],
     }
 
     deadline = time.monotonic() + budget_seconds
