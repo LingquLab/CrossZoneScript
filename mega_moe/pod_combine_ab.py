@@ -23,7 +23,7 @@ def main():
     hosts, _, _ = credentials()
     assert hosts.index(options.pop('controller')) == 0
     # 预检已确认本任务控制机在既有清单中的索引为零。
-    timeout = 1400 if options['action'] == 'prepare' else 850
+    timeout = 1400 if options['action'] == 'prepare' else 1200
     source = Path(__file__).with_name('container_combine_ab.py').read_text()
     key = options['action'] + '-' + options['segment']
     assert key.replace('-', '').replace('_', '').isalnum() and len(key) < 70

@@ -23,12 +23,42 @@ CACHE = Path('/workspace/zzy/DeepGEMM-Ascend-public/.megamoe-runs/code')
 PYTHON = '/usr/local/python3.12.13/bin/python3.12'
 WRAPPER_SHA = '8826c96354c4583d09231357bae8f21dee6499521ac4e5418b557415ad64aba6'
 
+ENTRY_BOOTSTRAP = r'''
+import importlib.util,pathlib,sys,time,traceback
+spec=importlib.util.spec_from_file_location('combine_ab_entry',sys.argv[1])
+entry=importlib.util.module_from_spec(spec)
+spec.loader.exec_module(entry)
+deadline=time.monotonic()+300
+last_report=None
+while True:
+ try:
+  sys.exit(entry.main(sys.argv[2:]))
+ except (BlockingIOError,RuntimeError) as error:
+  frames=list(traceback.walk_tb(error.__traceback__))
+  frame,line=frames[-1]
+  installed=frame.f_code.co_filename=='/opt/deepgemm-ep64/bin/python3'
+  contention=installed and (
+   isinstance(error,BlockingIOError) and line==40 or
+   isinstance(error,RuntimeError) and line==42 and str(error)=='There are running NPU processes on the master')
+  # 只重试已核实的锁/本机占用预检，创建过输出目录就绝不重放。
+  if not contention or list(pathlib.Path.cwd().glob('megamoe_ep64_timer*')):
+   raise
+  now=time.monotonic()
+  if now>=deadline:
+   print('RESOURCE_BUSY_TIMEOUT: yielded without starting workers',flush=True)
+   sys.exit(75)
+  if last_report is None or now-last_report>=30:
+   print('RESOURCE_BUSY_WAIT: yielding to the current workload',flush=True)
+   last_report=now
+  time.sleep(min(5,deadline-now))
+'''
+
 
 def save(path, value):
     path.write_text(json.dumps(value, indent=2, allow_nan=False) + '\n')
 
 
-def run(argv, *, log, timeout=120, cwd=None, env=None):
+def run(argv, *, log, timeout=120, cwd=None, env=None, resource_busy=False):
     with log.open('wb') as stream:
         p = subprocess.Popen(argv, cwd=cwd, env=env, stdout=stream,
                              stderr=subprocess.STDOUT, start_new_session=True)
@@ -43,6 +73,8 @@ def run(argv, *, log, timeout=120, cwd=None, env=None):
                 os.killpg(p.pid, signal.SIGKILL)
                 p.wait(timeout=5)
             raise RuntimeError(f'COMMAND_FAILED:{log.name}:TIMEOUT') from None
+    if resource_busy and p.returncode == 75:
+        return None
     if p.returncode:
         raise RuntimeError(f'COMMAND_FAILED:{log.name}:{p.returncode}')
     return log.read_text(errors='replace')
@@ -147,6 +179,7 @@ def segment(options, logs):
     cases = options['cases']
     assert 1 <= len(cases) <= 12 and options['budget_seconds'] == 180
     completed, started = [], time.monotonic()
+    stop_reason = 'all_requested_cases_completed'
     for case in cases:
         assert set(case) == {'variant', 'bs', 'timer'}
         label, bs, timer = case['variant'], case['bs'], case['timer']
@@ -163,17 +196,18 @@ def segment(options, logs):
         save(logs / 'active-case.json', active)
         # 直接调用固定文件的 main，保留异常栈；原 __main__ 会把异常折叠为一行。
         entry = source / 'scripts/run_deployed_megamoe_ep64.py'
-        bootstrap = ('import importlib.util,sys; '
-                     's=importlib.util.spec_from_file_location("combine_ab_entry",sys.argv[1]); '
-                     'm=importlib.util.module_from_spec(s); s.loader.exec_module(m); '
-                     'sys.exit(m.main(sys.argv[2:]))')
-        argv = ['/usr/bin/python3', '-B', '-c', bootstrap, str(entry),
+        argv = ['/usr/bin/python3', '-B', '-c', ENTRY_BOOTSTRAP, str(entry),
                 '--timer', str(timer), '--bs', str(bs), '--combine-policy', 'auto',
                 '--routing', 'balanced', '--timeout', '300']
         start = time.monotonic()
         active.update(stage='launcher', launcher_attempted=True)
         save(logs / 'active-case.json', active)
-        run(argv, log=folder / 'controller.log', timeout=550, cwd=folder)
+        text = run(argv, log=folder / 'controller.log', timeout=850, cwd=folder, resource_busy=True)
+        if text is None:
+            active.update(stage='yielded_for_busy', worker_launched=False)
+            save(logs / 'active-case.json', active)
+            stop_reason = 'resource_busy_after_300_seconds'
+            break
         outputs = list(folder.glob('megamoe_ep64_timer*'))
         assert len(outputs) == 1 and outputs[0].is_dir()
         output = outputs[0]
@@ -183,8 +217,10 @@ def segment(options, logs):
         completed.append(row)
         save(logs / 'checkpoint.json', {'completed': completed})
         if time.monotonic() - started >= options['budget_seconds']:
+            stop_reason = 'segment_budget_reached_after_complete_bs'
             break
-    return {'status': 'PASS', 'action': 'run', 'completed': completed,
+    return {'status': 'PASS' if len(completed) == len(cases) else 'PARTIAL',
+            'action': 'run', 'completed': completed, 'stop_reason': stop_reason,
             'remaining_cases': cases[len(completed):], 'wall_seconds': round(time.monotonic() - started, 2),
             'stopped_at_complete_bs_boundary': True,
             'results_root': str(RESULTS)}
