@@ -105,7 +105,8 @@ try:
         first = hits[0] if hits else max(0, len(lines)-6)
         state['failure_excerpt'] = lines[max(0, first-1):first+6]
         raise RuntimeError('16-rank E2E failed; inspect saved device log')
-    summaries = [x for x in lines if re.search(r'\b1 passed\b', x)]
+    clean_output = re.sub(r'\x1b\[[0-?]*[ -/]*[@-~]', '', '\n'.join(lines))
+    summaries = re.findall(r'(?<![0-9])1 passed\b', clean_output)
     assert len(summaries) == 16, 'Require every rank to execute and pass the device test (no skips)'
     state['passed_rank_count'] = len(summaries)
     with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
