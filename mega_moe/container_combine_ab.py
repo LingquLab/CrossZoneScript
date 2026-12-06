@@ -14,10 +14,10 @@ import time
 import traceback
 
 REPO_URL = 'https://github.com/WUHUastronaut/DeepGEMM-Ascend-public.git'
-REVISIONS = {'base': '4dfede3ac4dbbe4177b367cf2d9afb837f7de1ac',
-             'candidate': 'a498698415570fe47b11a34ab788ccb8e0be5218'}
-ROOT = Path('/workspace/codex-e1cbe846-matched-cleanup-ab')
-RESULTS = Path('/deepep-test/megamoe-ep64-results/codex-e1cbe846-matched-cleanup-ab')
+REVISIONS = {'base': 'a498698415570fe47b11a34ab788ccb8e0be5218',
+             'candidate': '75111721bf173d3e7edbe206bb998320267cc512'}
+ROOT = Path('/workspace/codex-e1cbe846-prereduce-ab')
+RESULTS = Path('/deepep-test/megamoe-ep64-results/codex-e1cbe846-prereduce-ab')
 DEPLOYMENT = Path('/opt/deepgemm-ep64')
 CACHE = Path('/workspace/zzy/DeepGEMM-Ascend-public/.megamoe-runs/code')
 PYTHON = '/usr/local/python3.12.13/bin/python3.12'
