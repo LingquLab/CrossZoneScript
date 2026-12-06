@@ -7,6 +7,7 @@ from pathlib import Path
 import re
 import shlex
 import signal
+import socket
 import subprocess
 import sys
 import time
@@ -15,10 +16,17 @@ root = Path('/root/deepep-build-validation/ep16-combine-79daabf-b563-v1')
 build = json.loads((root / 'build-result.json').read_text())
 assert build['status'] == 'CPU_BUILD_PASS'
 assert build['revision'] == '79daabf033849b4ca06510b3cda36d8f2ccd51ec'
-previous = json.loads((root / 'device-e2e-v1/result.json').read_text())
-assert previous['status'] == 'FAILED' and previous['device_launch'] is False
-assert previous['error'] == 'AssertionError: NPU busy or indeterminate; device launch blocked'
-run = root / 'device-e2e-v2'
+previous = json.loads((root / 'device-e2e-v2/result.json').read_text())
+assert previous['status'] == 'FAILED' and previous['device_exit_code'] == 1
+assert any('DEEPEP_SHMEM_ENDPOINT' in line for line in previous.get('failure_excerpt', []))
+if previous.get('owned_pgid'):
+    try:
+        os.killpg(previous['owned_pgid'], 0)
+    except ProcessLookupError:
+        pass
+    else:
+        raise RuntimeError('Previous owned process group still exists; do not launch another test')
+run = root / 'device-e2e-v3'
 run.mkdir(exist_ok=False)
 state = {'revision': build['revision'], 'host': '90.90.93.81', 'run': str(run), 'status': 'PREPARING', 'device_launch': False}
 
@@ -38,7 +46,12 @@ try:
     cache = run / 'jit-cache'
     cache.mkdir()
     prefix = 'set -eo pipefail\nsource ' + shlex.quote(build['environment_script']) + ' >/dev/null\nsource /usr/local/Ascend/cann-9.3.0/set_env.sh >/dev/null\nexport ASCEND_HOME_PATH=/usr/local/Ascend/cann-9.3.0\nexport DEEPEP_NPU_ARCH=Ascend950\nexport EP_JIT_CACHE_DIR=' + shlex.quote(str(cache)) + '\nexport OMP_NUM_THREADS=1\nexport DEEPEP_LL_REFERENCE_PROFILE=OFF\nulimit -Sn 65536\n'
-    identity = "import pathlib,pytest,torch,torch_npu,deep_ep; assert pathlib.Path(deep_ep.__file__).is_relative_to(pathlib.Path('" + str(root / 'runtime') + "')); assert not torch.npu.is_initialized(); print('INSTALLED_WHEEL_PYTEST_READY')"
+    with socket.socket() as endpoint_socket:
+        endpoint_socket.bind(('127.0.0.1', 0))
+        endpoint_port = endpoint_socket.getsockname()[1]
+    state['shmem_endpoint'] = 'tcp://127.0.0.1:' + str(endpoint_port)
+    prefix += 'export DEEPEP_SHMEM_ENDPOINT=' + shlex.quote(state['shmem_endpoint']) + '\n'
+    identity = "import pathlib,pytest,torch,torch_npu,deep_ep; assert pathlib.Path(deep_ep.__file__).is_relative_to(pathlib.Path('" + str(root / 'runtime') + "')); assert not torch.npu.is_initialized(); from deep_ep._runtime import endpoint; assert endpoint(); print('INSTALLED_WHEEL_PYTEST_ENDPOINT_READY')"
     with (run / 'prerequisites.log').open('wb') as log:
         p = subprocess.run(['bash', '-c', prefix + shlex.join([py, '-c', identity])], cwd=root, stdout=log, stderr=subprocess.STDOUT, timeout=60)
     assert p.returncode == 0, 'Installed-wheel/pytest prerequisite failed'
