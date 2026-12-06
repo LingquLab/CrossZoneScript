@@ -151,13 +151,19 @@ def segment(options, logs):
         label, bs, timer = case['variant'], case['bs'], case['timer']
         assert label in REVISIONS and bs in (32, 64, 128, 256, 512, 1024) and timer in (0, 1)
         key = f'{label}-timer{timer}-bs{bs}'
-        folder = RESULTS / key
+        folder = RESULTS / (key + '-' + options['segment'])
         # 即使上一轮失败，也不重用其输出目录或自动重放。
         folder.mkdir(exist_ok=False)
         save(folder / 'launch.json', {'revision': REVISIONS[label], 'case': case, 'started': time.time()})
         source = ROOT / label
         assert subprocess.check_output(['git', '-C', str(source), 'rev-parse', 'HEAD'], text=True).strip() == REVISIONS[label]
-        argv = ['/usr/bin/python3', '-B', str(source / 'scripts/run_deployed_megamoe_ep64.py'),
+        # 直接调用固定文件的 main，保留异常栈；原 __main__ 会把异常折叠为一行。
+        entry = source / 'scripts/run_deployed_megamoe_ep64.py'
+        bootstrap = ('import importlib.util,sys; '
+                     's=importlib.util.spec_from_file_location("combine_ab_entry",sys.argv[1]); '
+                     'm=importlib.util.module_from_spec(s); s.loader.exec_module(m); '
+                     'sys.exit(m.main(sys.argv[2:]))')
+        argv = ['/usr/bin/python3', '-B', '-c', bootstrap, str(entry),
                 '--timer', str(timer), '--bs', str(bs), '--combine-policy', 'auto',
                 '--routing', 'balanced', '--timeout', '300']
         start = time.monotonic()
