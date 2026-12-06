@@ -16,7 +16,7 @@ def main():
     options = json.loads(parser.parse_args().args_file.read_text())
     assert set(options) == {'case'}
     assert options['case'] in ('base-timer0-bs32', 'base-timer0-bs32-bs32-v2',
-                               'candidate-timer0-bs32-bs32-v2')
+                               'candidate-timer0-bs32-bs32-v2', 'base-timer0-bs32-bs32-v4')
     old = Path.cwd().parent / '9892bfb4-9139-485f-b1c8-82657febd9e8'
     sys.path.insert(0, str(old / 'urma-bench/ssh-deps'))
     logging.disable(logging.CRITICAL)
@@ -48,12 +48,23 @@ print(json.dumps({'read_only':True,'npu_work_started':False,'logs':reports,'outp
         raw, errors = out.read(24001), err.read(4097)
         assert out.channel.recv_exit_status() == 0 and not errors and len(raw) <= 24000
         report = json.loads(raw)
-        if options['case'].endswith('bs32-v2'):
-            root = Path.cwd() / 'urma-bench/combine-ab/run-bs32-v2'
+        if options['case'].endswith(('bs32-v2', 'bs32-v4')):
+            segment = options['case'].split('-')[-1]
+            root = Path.cwd() / 'urma-bench/combine-ab' / ('run-bs32-' + segment)
             for name in ('stdout.json', 'release.json'):
                 path = root / name
                 if path.is_file():
                     report['saved_' + name] = json.loads(path.read_text())
+            if segment == 'v4':
+                path = Path.cwd() / 'runs/pod-combine-ab-bs32/4/execution/stdout.log'
+                records = []
+                if path.is_file():
+                    for line in path.read_text(errors='replace').splitlines():
+                        try:
+                            records.append(json.loads(line))
+                        except ValueError:
+                            pass
+                report['saved_execution_records'] = records[-4:]
         print(json.dumps(report), flush=True)
     finally:
         for client in clients.values():
