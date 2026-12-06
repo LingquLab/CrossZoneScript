@@ -10,7 +10,7 @@ import tempfile
 from transport import find_ssh
 
 SHA='93d2d4f826d6b92c5a935aa4aa0b033fa793a8fa'
-BRANCH='codex/ubx-ep16-combine-group4-profile-profile'
+BRANCH='codex/ubx-ep16-combine-group4-profile'
 HERE=Path(__file__).resolve().parent
 health_source=(HERE/'health.py').read_text()
 probe=health_source+"\nprint(json.dumps(check_cards_idle(),separators=(',',':')))\n"

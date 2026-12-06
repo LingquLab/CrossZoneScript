@@ -8,7 +8,7 @@ run=root/('group4-profile-'+str(time.time_ns()));run.mkdir()
 r=dict(status='RUNNING',run=str(run),revision=cfg['revision'],host=cfg['host'],cann=cfg['cann'])
 try:
  old=Path('/root/deepep-build-validation/ubx-ep16-combine-group4-a6706f3-host81-v1/group4-resume-1796588666526499142')
- data=json.loads((old/'combine-clock.json').read_text());r['existing_plain_pipes']={}
+ data=json.loads((old/'combine-clock.json').read_text());r['existing_plain_pipes']={};r['pipe_order']=['Vec','Scalar','MTE2','MTE3'];r['pipe_unit']='raw_ratio'
  for bs in (64,128):
   rank=data[f'v2_bs{bs}']['slow_rank'];v=pipes(old/'combine-traces'/f'v2_bs{bs}'/f'rank_{rank:03d}')
   r['existing_plain_pipes'][str(bs)]=[v.get('aiv_'+x+'_ratio') for x in ('vec','scalar','mte2','mte3')]
@@ -43,7 +43,7 @@ try:
  assert rc==0,'Profiling worker failed; inspect saved evidence before continuation'
  d=json.loads((run/'results.json').read_text());assert set(d)=={'plain_bs64','diag_bs64','plain_bs128','diag_bs128'}
  fields=['total','metadata','plan','credit','probe','empty_probe','read_raw','vector_issue','pack_issue','slot_wait','drain_call','last_ready_rel','tasks','packets']
- r['role_fields']=fields;r['role_rows']=['slow_card_core_median','median_card_core_median'];r['kernel_columns']=['plain_mean','diag_mean','plain_tail10','diag_tail10','plain_slow_rank','diag_slow_rank','diag_envelope','diag_kernel10'];r['cases']={}
+ r['role_unit']='us_except_tasks_packets';r['role_fields']=fields;r['role_rows']=['slow_card_core_median','median_card_core_median'];r['kernel_columns']=['plain_mean','diag_mean','plain_tail10','diag_tail10','plain_slow_rank','diag_slow_rank','diag_envelope','diag_kernel10'];r['cases']={}
  for bs in (64,128):
   plain=d[f'plain_bs{bs}'];diag=d[f'diag_bs{bs}'];rank=plain['slow_rank'];stages=diag['rank_stages'][rank]['stages'];case={}
   case['kernel']=[plain['slow_mean'],diag['slow_mean'],plain['tail10_slow_mean'],diag['tail10_slow_mean'],rank,diag['slow_rank'],round(stages['envelope_us'],3),round(stages['kernel10_us'],3)]
