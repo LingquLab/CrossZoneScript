@@ -110,6 +110,8 @@ def main():
             "--do-cpu-sync", "0", "--dispatch-only",
             "--clock-align", "--clock-align-mode", "graph",
             "--clock-align-replays", "1",
+            "--clock-align-lead-us", "1000000",
+            "--clock-align-interval-us", "1000",
             "--clock-align-calibration-windows", "3",
             "--clock-align-calibration-gap-secs", "1.0",
             "--warmup", "4", "--num-iters", "50", "--perf-tail", "50",

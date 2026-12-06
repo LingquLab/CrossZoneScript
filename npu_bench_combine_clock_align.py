@@ -64,11 +64,27 @@ def worker(rank, args):
             clock_align_calibration_windows=3,
             clock_align_calibration_gap_secs=1.0,
             clock_align_model_max_age_secs=120.0,
-            clock_align_lead_us=200000,
+            clock_align_lead_us=1000000,
             clock_align_interval_us=1000,
             clock_align_timeout_secs=10,
             clock_align_max_pair_error_ns=None,
         )
+        # Initialize runtime.low_latency_comm_args via one quick dispatch before clock_alignment_state().
+        init_routes = st.make_routes(WORLD, 32, TOPK, EXPERTS, seed=1, route="normal")
+        init_x = (
+            st.payload([rank] * 32, range(32), HIDDEN, torch.bfloat16).to(torch.float8_e4m3fn).npu(),
+            st.fp8_scales([rank] * 32, range(32), HIDDEN, "int32").npu(),
+        )
+        init_idx = torch.tensor(init_routes[rank], dtype=torch.int64, device=f"npu:{rank}")
+        init_w = (torch.arange(1, TOPK + 1, dtype=torch.float32) / 32).repeat(32, 1).contiguous().npu()
+        _, _, _, _, init_ev = buf.dispatch(
+            init_x, topk_idx=init_idx, topk_weights=init_w,
+            num_experts=EXPERTS, num_max_tokens_per_rank=32,
+            do_expand=True, do_cpu_sync=False, do_handle_copy=True,
+        )
+        init_ev.current_stream_wait()
+        torch.npu.synchronize()
+
         state = st.clock_alignment_state(buf)
         native, runtime = state["native"], state["runtime"]
         words, stride_words = st.clock_wait_table_contract(native)
