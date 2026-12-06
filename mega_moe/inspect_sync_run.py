@@ -18,7 +18,8 @@ def main():
     options = json.loads(parser.parse_args().args_file.read_text())
     assert options in ({'segment': 'bs256-timer0-ab', 'task': 'combine-sync-ab-run-bs256', 'iteration': 1},
                        {'segment': 'bs256-timer1-ab', 'task': 'combine-sync-ab-trace-bs256', 'iteration': 1},
-                       {'segment': 'aic-wait-candidate-all-bs-1', 'task': 'aic-wait-all-bs', 'iteration': 3})
+                       {'segment': 'aic-wait-candidate-all-bs-1', 'task': 'aic-wait-all-bs', 'iteration': 3},
+                       {'segment': 'matched-cleanup-all-bs-1', 'task': 'matched-cleanup-all-bs', 'iteration': 1})
     logging.disable(logging.CRITICAL)
     old = Path.cwd().parent / '9892bfb4-9139-485f-b1c8-82657febd9e8'
     sys.path.insert(0, str(old / 'urma-bench/ssh-deps'))
@@ -52,7 +53,9 @@ for p in files:
  if not p.is_file():continue
  lines=p.read_text(errors='replace').splitlines()
  tail=[x[:600] for x in lines[-9:] if not re.search(r'password|passwd|token=|secret|proxy|authorization',x,re.I)]
- logs.append({'name':p.name,'bytes':p.stat().st_size,'tail':tail})
+ first_errors=[x[:600] for x in lines if re.search(r'Error|exception|RESOURCE_BUSY|timed out',x,re.I)
+  and not re.search(r'password|passwd|token=|secret|proxy|authorization',x,re.I)][:3]
+ logs.append({'name':p.name,'bytes':p.stat().st_size,'first_errors':first_errors,'tail':tail})
 report['logs']=logs
 report['outputs']=[{'name':p.name,'config':(p/'config.json').is_file(),'code_sync':(p/'code_sync.json').is_file(),
  'node_logs':len(list(p.glob('node[0-9][0-9].log'))),
@@ -66,7 +69,10 @@ assert proc.returncode==0
 report['task_process_count']=sum('e1cbe846' in line and 'python3 -c' not in line and 'docker exec' not in line for line in proc.stdout.splitlines())
 print(json.dumps(report))
 '''
-    root_name = 'codex-e1cbe846-aic-wait-ab' if options['task'] == 'aic-wait-all-bs' else 'codex-e1cbe846-combine-ab'
+    root_name = {
+        'aic-wait-all-bs': 'codex-e1cbe846-aic-wait-ab',
+        'matched-cleanup-all-bs': 'codex-e1cbe846-matched-cleanup-ab',
+    }.get(options['task'], 'codex-e1cbe846-combine-ab')
     probe = 'ROOT_NAME=' + repr(root_name) + '\nSEGMENT=' + repr(options['segment']) + '\n' + probe
     clients = {}
     try:
@@ -79,7 +85,7 @@ print(json.dumps(report))
         assert out.channel.recv_exit_status() == 0 and not errors and len(raw) <= 30000
         report = json.loads(raw)
         report['local'] = local
-        if options['task'] == 'aic-wait-all-bs':
+        if options['task'] in ('aic-wait-all-bs', 'matched-cleanup-all-bs'):
             with ThreadPoolExecutor(max_workers=8) as pool:
                 report['occupancy'] = list(pool.map(probe_occupancy, range(8)))
         print(json.dumps(report), flush=True)
