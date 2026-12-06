@@ -20,8 +20,8 @@ from pod_ep64_mte_read import connect_hosts
 from pod_ep64_read import check_idle
 from pod_hccl_qualify import ENV
 
-REVISION = '106802d713eb8eec19a603ec489d7c696dd74d3a'
-TREE = 'd4af0700b6f3341356e1050b89f46e44e47690e3'
+REVISION = 'a728f55dfe7c8cccddf84286b7c0bd417c988c14'
+TREE = 'e7d87c8c59d6e6261ca4a21adc67b57ec9016d35'
 BRANCH = 'codex/urma-mte-hybrid-bounded'
 TIMEOUT = 300
 SKIP_CASES = 0
