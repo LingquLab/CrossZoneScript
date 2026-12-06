@@ -1,0 +1,265 @@
+#!/usr/bin/env python3
+"""Prepare and run pinned EP64 MegaMoE A/B benchmarks inside deepep_test on controller host 0."""
+import argparse
+import json
+import logging
+from pathlib import Path
+import shlex
+import sys
+
+from ssh_util import load_pod_credentials, ssh_connect
+
+PREPARE_REMOTE_PY = r"""
+import json, pathlib, shlex, subprocess, sys, time
+
+container = sys.argv[1]
+repo_url = sys.argv[2]
+workdir = sys.argv[3]
+revisions = json.loads(sys.argv[4])
+
+inner = r'''
+import json, os, pathlib, shlex, subprocess, sys, time
+
+repo_url = sys.argv[1]
+repo = pathlib.Path(sys.argv[2])
+revisions = json.loads(sys.argv[3])
+cache = pathlib.Path('/workspace/zzy/DeepGEMM-Ascend-public/.megamoe-runs/code')
+python_bin = '/usr/local/python3.12.13/bin/python3.12'
+git_helper = pathlib.Path('/workspace/zzy/DeepGEMM-Ascend-public/scripts/megamoe_git.sh')
+
+def run_cmd(argv, cwd=None, timeout=300):
+    env = {**os.environ, 'GIT_TERMINAL_PROMPT': '0'}
+    p = subprocess.run(argv, cwd=cwd, env=env, capture_output=True, text=True, timeout=timeout)
+    if p.returncode != 0:
+        tail = ((p.stdout or '') + '\n' + (p.stderr or '')).strip().splitlines()[-25:]
+        raise RuntimeError(json.dumps({'cmd': argv[:6], 'rc': p.returncode, 'tail': tail}))
+    return p.stdout
+
+def git_cmd(args, cwd=None, timeout=180):
+    prefix = ['bash', str(git_helper)] if git_helper.is_file() else ['git']
+    return run_cmd(prefix + args, cwd=cwd, timeout=timeout)
+
+repo.parent.mkdir(parents=True, exist_ok=True)
+if not (repo / '.git').is_dir():
+    git_cmd(['clone', repo_url, str(repo)], timeout=240)
+else:
+    git_cmd(['remote', 'set-url', 'origin', repo_url], cwd=str(repo), timeout=30)
+
+git_cmd(['fetch', 'origin', 'develop/main', 'codex/combine-data-as-flag'], cwd=str(repo), timeout=180)
+
+results = []
+for branch, expected in revisions.items():
+    git_cmd(['checkout', '-B', branch, f'origin/{branch}'], cwd=str(repo), timeout=60)
+    actual = run_cmd(['git', 'rev-parse', 'HEAD'], cwd=str(repo), timeout=30).strip()
+    if actual != expected:
+        raise RuntimeError(f'COMMIT_MISMATCH:{branch}:{actual}!={expected}')
+    t0 = time.monotonic()
+    pkg_cmd = f'source /opt/deepgemm-ep64/etc/worker-env.sh && ' + shlex.join([
+        'bash', str(repo / 'scripts/package_megamoe_run.sh'),
+        str(repo), expected, python_bin, str(cache)
+    ])
+    out = run_cmd(['bash', '-lc', pkg_cmd], timeout=600)
+    snap = out.strip().splitlines()[-1]
+    results.append({
+        'branch': branch,
+        'commit': actual,
+        'snapshot': snap,
+        'elapsed_s': round(time.monotonic() - t0, 2),
+    })
+
+print(json.dumps({'status': 'PASS', 'repo': str(repo), 'prepared': results, 'npu_work_started': False}))
+'''
+
+p = subprocess.run(
+    ['docker', 'exec', container, '/usr/bin/python3', '-c', inner, repo_url, workdir, json.dumps(revisions)],
+    capture_output=True, text=True, timeout=900,
+)
+if p.returncode != 0:
+    print(json.dumps({
+        'status': 'FAIL',
+        'rc': p.returncode,
+        'stdout_tail': (p.stdout or '').splitlines()[-25:],
+        'stderr_tail': (p.stderr or '').splitlines()[-25:],
+        'npu_work_started': False,
+    }))
+    sys.exit(2)
+print(p.stdout.strip())
+"""
+
+RUN_REMOTE_PY = r"""
+import csv, json, pathlib, shlex, subprocess, sys, time
+
+container = sys.argv[1]
+repo = sys.argv[2]
+branch = sys.argv[3]
+expected_commit = sys.argv[4]
+timer_mode = int(sys.argv[5])
+bs_list = json.loads(sys.argv[6])
+combine_policy = sys.argv[7]
+routing = sys.argv[8]
+run_tag = sys.argv[9]
+timeout_s = int(sys.argv[10])
+
+# Checkout exact branch & verify commit inside container
+chk = subprocess.run(
+    ['docker', 'exec', container, 'bash', '-lc',
+     f'set -euo pipefail; cd {shlex.quote(repo)}; git checkout -f {shlex.quote(branch)}; '
+     f'actual=$(git rev-parse HEAD); test "$actual" = {shlex.quote(expected_commit)}; echo "$actual"'],
+    capture_output=True, text=True, timeout=60,
+)
+if chk.returncode != 0:
+    print(json.dumps({
+        'status': 'FAIL', 'stage': 'checkout', 'rc': chk.returncode,
+        'stderr_tail': (chk.stderr or '').splitlines()[-20:],
+        'npu_work_started': False,
+    }))
+    sys.exit(2)
+
+results_dir = '/deepep-test/megamoe-ep64-results'
+host_results_dir = pathlib.Path('/var/tmp/deepep-test-20261203/megamoe-ep64-results')
+host_results_dir.mkdir(parents=True, exist_ok=True)
+log_path = host_results_dir / f'dhp-5cfdc149-{run_tag}.log'
+
+bs_args = [str(b) for b in bs_list]
+cmd = [
+    'docker', 'exec', '-w', results_dir, container,
+    'bash', '-l', f'{repo}/scripts/launch_megamoe_ep64.sh',
+    '--timer', str(timer_mode),
+    '--bs', *bs_args,
+    '--combine-policy', combine_policy,
+    '--routing', routing,
+]
+
+t0 = time.monotonic()
+with log_path.open('wb') as f:
+    try:
+        p = subprocess.run(cmd, stdout=f, stderr=subprocess.STDOUT, timeout=timeout_s)
+        rc = p.returncode
+        timed_out = False
+    except subprocess.TimeoutExpired:
+        rc = 124
+        timed_out = True
+elapsed = round(time.monotonic() - t0, 2)
+
+log_text = log_path.read_text(errors='replace')
+log_lines = log_text.splitlines()
+out_dir_name = None
+for line in log_lines:
+    s = line.strip()
+    if s.startswith(results_dir + '/megamoe_ep'):
+        out_dir_name = pathlib.Path(s).name
+        break
+
+report = {
+    'status': 'PASS' if rc == 0 else ('TIMED_OUT' if timed_out else 'FAIL'),
+    'rc': rc,
+    'branch': branch,
+    'commit': expected_commit,
+    'timer': timer_mode,
+    'bs': bs_list,
+    'combine_policy': combine_policy,
+    'routing': routing,
+    'elapsed_s': elapsed,
+    'log_file': str(log_path),
+    'output_dir': str(host_results_dir / out_dir_name) if out_dir_name else None,
+}
+
+if out_dir_name:
+    host_out = host_results_dir / out_dir_name
+    pct_file = host_out / 'rank_max_percentiles.csv'
+    if pct_file.is_file():
+        with pct_file.open() as f:
+            report['rank_max_percentiles'] = list(csv.DictReader(f))
+    tsum_file = host_out / 'timer_summary.json'
+    if tsum_file.is_file():
+        try:
+            tsum = json.loads(tsum_file.read_text())
+            report['timer_summary_count'] = len(tsum) if isinstance(tsum, list) else 1
+            if isinstance(tsum, list):
+                # Compact per-BS kernel_us min/p50/max across ranks
+                by_bs = {}
+                for row in tsum:
+                    bs = row.get('bs') or row.get('tokens_per_rank') or row.get('case')
+                    by_bs.setdefault(str(bs), []).append(row.get('kernel_us'))
+                report['timer_kernel_us_by_case'] = {
+                    k: {'ranks': len(v), 'min': min(v), 'max': max(v)}
+                    for k, v in by_bs.items() if v and all(x is not None for x in v)
+                }
+        except Exception as exc:
+            report['timer_summary_parse_error'] = type(exc).__name__
+    # If failed, capture compact worker log tails
+    if rc != 0:
+        worker_tails = {}
+        for lf in sorted(host_out.glob('*.log'))[:4]:
+            worker_tails[lf.name] = lf.read_text(errors='replace').splitlines()[-15:]
+        if worker_tails:
+            report['worker_log_tails'] = worker_tails
+
+report['log_tail'] = log_lines[-25:]
+print(json.dumps(report, ensure_ascii=False))
+sys.exit(0 if rc == 0 else 2)
+"""
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--args-file", required=True, type=Path)
+    options = json.loads(parser.parse_args().args_file.read_text(encoding="utf-8"))
+    action = options["action"]
+    controller = options.get("controller", "141.61.54.180")
+    container = options.get("container", "deepep_test")
+    assert container == "deepep_test"
+
+    logging.disable(logging.CRITICAL)
+    hosts, user, password = load_pod_credentials()
+    ctrl_idx = hosts.index(controller)
+
+    with ssh_connect(ctrl_idx, hosts, user, password) as client:
+        if action == "prepare":
+            cmd = shlex.join([
+                "python3", "-c", PREPARE_REMOTE_PY,
+                container,
+                options["repo_url"],
+                options["workdir"],
+                json.dumps(options["revisions"]),
+            ])
+            stdin, out, err = client.exec_command(cmd, timeout=960)
+        elif action == "run":
+            timeout_s = int(options.get("timeout_s", 1600))
+            cmd = shlex.join([
+                "python3", "-c", RUN_REMOTE_PY,
+                container,
+                options["workdir"],
+                options["branch"],
+                options["expected_commit"],
+                str(int(options["timer"])),
+                json.dumps(options["bs"]),
+                options.get("combine_policy", "auto"),
+                options.get("routing", "balanced"),
+                options["run_tag"],
+                str(timeout_s),
+            ])
+            stdin, out, err = client.exec_command(cmd, timeout=timeout_s + 90)
+        else:
+            raise ValueError(f"UNKNOWN_ACTION:{action}")
+        stdin.close()
+        raw = out.read(60000)
+        errors = err.read(4096)
+        rc = out.channel.recv_exit_status()
+        if errors and not raw:
+            print(json.dumps({"status": "FAIL", "rc": rc, "ssh_stderr": errors.decode("utf-8", "replace")[-1000:]}))
+            return 2
+        text = raw.decode("utf-8", "replace").strip()
+        if not text:
+            print(json.dumps({"status": "FAIL", "rc": rc, "reason": "EMPTY_STDOUT"}))
+            return 2
+        print(text)
+        return rc
+
+
+if __name__ == "__main__":
+    try:
+        raise SystemExit(main())
+    except Exception as exc:
+        print(json.dumps({"status": "FAIL", "error_type": type(exc).__name__}))
+        raise SystemExit(2)
