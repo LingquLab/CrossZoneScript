@@ -16,13 +16,16 @@ def main():
     options = json.loads(parser.parse_args().args_file.read_text())
     assert options in (
         {'segment': 'resume-1', 'task': 'pod-combine-ab-resume', 'iteration': 1},
-        {'segment': 'candidate-first-1', 'task': 'pod-combine-candidate-first', 'iteration': 1})
+        {'segment': 'candidate-first-1', 'task': 'pod-combine-candidate-first', 'iteration': 1},
+        {'segment': 'sentinel-candidate-1', 'task': 'pod-sentinel-candidate', 'iteration': 1})
+    namespace = 'combine-sentinel' if options['task'] == 'pod-sentinel-candidate' else 'combine-ab'
     logging.disable(logging.CRITICAL)
     old = Path.cwd().parent / '9892bfb4-9139-485f-b1c8-82657febd9e8'
     sys.path.insert(0, str(old / 'urma-bench/ssh-deps'))
     local = []
     paths = [Path.cwd() / 'runs' / options['task'] / str(options['iteration']) / 'execution/stdout.log',
-             Path.cwd() / 'urma-bench/combine-ab' / ('run-' + options['segment']) / 'stdout.json']
+             Path.cwd() / 'runs' / options['task'] / str(options['iteration']) / 'execution/execution.json',
+             Path.cwd() / 'urma-bench' / namespace / ('run-' + options['segment']) / 'stdout.json']
     for path in paths:
         values = []
         if path.is_file():
@@ -32,8 +35,10 @@ def main():
                 except ValueError:
                     pass
         local.append({'file': path.name, 'exists': path.is_file(), 'records': values[-4:]})
-    probe = r'''import json,pathlib,re
-root=pathlib.Path('/deepep-test/megamoe-ep64-results/codex-ceab9981-combine-ab')
+    print(json.dumps({'bridge_probe': 'OK', 'task': options['task'], 'read_only': True,
+                      'npu_work_started': False, 'local': local}), flush=True)
+    probe = r'''import json,os,pathlib,re
+root=pathlib.Path('/deepep-test/megamoe-ep64-results')/('codex-ceab9981-'+NAMESPACE)
 segment=root/('segment-run-'+SEGMENT)
 report={'read_only':True,'npu_work_started':False,'segment_exists':segment.is_dir(),'saved':{}}
 for name in ('result.json','checkpoint.json','active-case.json'):
@@ -55,9 +60,18 @@ report['outputs']=[{'name':p.name,'config':(p/'config.json').is_file(),'code_syn
  'rank_profiles':len(list(p.glob('node*/case*/rank*_msprof.csv')))} for p in case.glob('megamoe_ep64_timer*') if p.is_dir()]
 report['completed_cases']=[json.loads(p.read_text()) for p in sorted(root.glob('*-'+SEGMENT+'/verified.json'))]
 report['waiting_for_resource']=not report['outputs'] and (case/'controller.log').is_file() and 'RESOURCE_BUSY_WAIT:' in (case/'controller.log').read_text(errors='replace')
+controllers=0
+for p in pathlib.Path('/proc').iterdir():
+ if not p.name.isdecimal() or int(p.name)==os.getpid():continue
+ try:
+  cwd=pathlib.Path(os.readlink(p/'cwd'))
+  if cwd.parent==root and cwd.name.endswith('-'+SEGMENT) and (p/'comm').read_text().strip().startswith('python'):
+   controllers+=1
+ except OSError:pass
+report['live_segment_controller_count']=controllers
 print(json.dumps(report))
 '''
-    probe = 'SEGMENT=' + repr(options['segment']) + '\n' + probe
+    probe = 'SEGMENT=' + repr(options['segment']) + '\nNAMESPACE=' + repr(namespace) + '\n' + probe
     clients = {}
     try:
         client = connect_hosts(clients, (0,))[0]
