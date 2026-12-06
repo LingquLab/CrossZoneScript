@@ -1,0 +1,47 @@
+"""One-seed Direct plain/diagnostic capture; isolated receipt and no replay after failure."""
+import json,os,signal,subprocess,sys,time,statistics
+from pathlib import Path
+from health import check_cards_idle
+cfg=json.loads(Path(sys.argv[1]).read_text());root=Path(cfg['root'])
+run=root/('direct-stage-profile-'+str(time.time_ns()));run.mkdir()
+report=dict(root=str(root),run=str(run),revision=cfg['revision'],host=cfg['host'],cann=cfg['cann'])
+try:
+ report['pre']=check_cards_idle();assert report['pre']['idle16'],'Device admission failed; no launch'
+ raw=subprocess.check_output(['bash','--noprofile','--norc','-c','source '+cfg['cann']+'/set_env.sh >/dev/null 2>&1; env -0']).decode('utf-8',errors='surrogateescape')
+ env=dict(x.split('=',1) for x in raw.split('\0') if '=' in x)
+ env.update(SHMEM_ROOT=cfg['sdk'],DEEPEP_LL_BACKEND='rdma',DEEPEP_UBX_EP16_COMBINE_PATH='direct',DEEPEP_UBX_EP16_COMBINE_MODE='v1',DEEPEP_UBX_EP16_DIRECT_SEND_CORES='24',TORCH_DEVICE_BACKEND_AUTOLOAD='0',OMP_NUM_THREADS='1')
+ env['LD_LIBRARY_PATH']=cfg['sdk']+'/lib:'+env.get('LD_LIBRARY_PATH','')
+ for key in ('EP_JIT_CACHE_DIR','DEEP_JIT_CACHE_DIR','XDG_CACHE_HOME'):env[key]=str(root/'jit-cache')
+ cmd=[str(root/'runtime/bin/python'),str(root/'scripts/npu_direct_profile.py'),'--seed','1','--batches','32','64','128','--st-path',str(root/'source/tests/elastic/test_ep_low_latency.py'),'--work-dir',str(run/'traces'),'--out',str(run/'results.json'),'--master-port','29881','--shmem-endpoint','tcp://127.0.0.1:29882']
+ with (run/'device.log').open('w') as log:
+  p=subprocess.Popen(cmd,cwd=str(root),env=env,stdout=log,stderr=subprocess.STDOUT,start_new_session=True)
+  report.update(status='RUNNING',owned_pgid=p.pid,device_launch=True);(run/'receipt.json').write_text(json.dumps(report,indent=2))
+  try:rc=p.wait(timeout=900)
+  except subprocess.TimeoutExpired:
+   os.killpg(p.pid,signal.SIGTERM)
+   try:p.wait(timeout=8)
+   except subprocess.TimeoutExpired:os.killpg(p.pid,signal.SIGKILL);p.wait(timeout=10)
+   raise RuntimeError('Owned profiling group timed out; do not replay')
+ report['device_exit_code']=rc
+ assert rc==0,'Worker failed; inspect saved device.log before continuation'
+ d=json.loads((run/'results.json').read_text());assert set(d)=={f'{m}_bs{bs}' for m in ('plain','diag') for bs in (32,64,128)}
+ columns=['plain_mean','diag_mean','plain_tail10','diag_tail10','slow_rank','envelope','last_send']
+ send_fields=['send','credit','credit_calls','metadata','flush','drain','help','help_wait','probe','reduce']
+ recv_fields=['recv','probe','empty_probe','reduce','clear','request','response','first_ready_rel']
+ report.update(columns=columns,send_fields=send_fields,recv_fields=recv_fields,cases={})
+ for bs in (32,64,128):
+  plain=d[f'plain_bs{bs}'];diag=d[f'diag_bs{bs}'];rank=plain['slow_rank'];stages=diag['rank_stages'][rank]['stages']
+  def values(role,fields):
+   slow=[round(stages['roles'][role].get(k,[0,0,0])[1],3) for k in fields]
+   median=[round(statistics.median(x['stages']['roles'][role].get(k,[0,0,0])[1] for x in diag['rank_stages']),3) for k in fields]
+   return [slow,median]
+  pipes=plain['rank_stages'][rank]['pipes']
+  report['cases'][str(bs)]=dict(kernel=[plain['slow_mean'],diag['slow_mean'],plain['tail10_slow_mean'],diag['tail10_slow_mean'],rank,round(stages['envelope_us'],3),round(stages['last_send_rel'],3)],send=values('send',send_fields),recv=values('recv',recv_fields),pipes=[pipes.get('aiv_'+x+'_ratio') for x in ('vec','scalar','mte2','mte3')])
+ report['status']='PASS'
+except Exception as exc:report.update(status='FAIL',error=str(exc)[-300:])
+(run/'receipt.json').write_text(json.dumps(report,indent=2))
+report['post']=check_cards_idle()
+if not report['post']['idle16']:report['status']='FAIL'
+(run/'receipt.json').write_text(json.dumps(report,indent=2))
+s=json.dumps(report,ensure_ascii=True,separators=(',',':'));assert len(s.encode())<3000;print(s)
+sys.exit(0 if report['status']=='PASS' else 1)
