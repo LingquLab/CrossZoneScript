@@ -3,6 +3,7 @@
 from pathlib import Path
 import re
 import sys
+import time
 
 
 def load_paramiko():
@@ -56,27 +57,32 @@ def load_pod_credentials():
     return hosts, user, password
 
 
-def ssh_connect(host_index, hosts=None, user=None, password=None):
+def ssh_connect(host_index, hosts=None, user=None, password=None, attempts=3):
     paramiko = load_paramiko()
     if hosts is None or user is None or password is None:
         hosts, user, password = load_pod_credentials()
-    client = paramiko.SSHClient()
-    known = Path.home() / ".ssh" / "known_hosts"
-    if known.exists():
-        client.load_host_keys(str(known))
-    client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
-    try:
-        client.connect(
-            hosts[host_index],
-            username=user,
-            password=password,
-            look_for_keys=False,
-            allow_agent=False,
-            timeout=10,
-            banner_timeout=10,
-            auth_timeout=60,
-        )
-    except Exception:
-        client.close()
-        raise
-    return client
+    last_exc = None
+    for attempt in range(1, max(1, attempts) + 1):
+        client = paramiko.SSHClient()
+        known = Path.home() / ".ssh" / "known_hosts"
+        if known.exists():
+            client.load_host_keys(str(known))
+        client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+        try:
+            client.connect(
+                hosts[host_index],
+                username=user,
+                password=password,
+                look_for_keys=False,
+                allow_agent=False,
+                timeout=10,
+                banner_timeout=15,
+                auth_timeout=60,
+            )
+            return client
+        except Exception as exc:
+            client.close()
+            last_exc = exc
+            if attempt < attempts:
+                time.sleep(3 * attempt)
+    raise last_exc
