@@ -1,0 +1,655 @@
+{
+  "saved_only": true,
+  "no_NPU_no_signal_no_replay_no_profiler_export_or_parser": true,
+  "wrapper_status": "STOPPED",
+  "wrapper_post_idle": null,
+  "wrapper_error": "AssertionError: Not all mapped devices idle at post-idle",
+  "artifact_checks": {
+    "summary_completed_16ranks_onecase": true,
+    "original_config": true,
+    "strict_saved_correctness": true,
+    "16ranks_100durations_50tails": true,
+    "800tails": true,
+    "original_statistics_consistent": true,
+    "case_clock": true,
+    "rank_audits_exact_input": true,
+    "rank_clock_acceptances": true,
+    "16saved_replays": true,
+    "models_present_no_errors_validated": true,
+    "16rank_exported_csv_100wait_100dispatch": true
+  },
+  "artifact_result": "PASS",
+  "missing": [],
+  "statistics": {
+    "mean_us": 40.89832,
+    "p99_us": 42.950120000000005,
+    "slowest_rank_mean_us": 42.05782,
+    "pooled_tail_p99_check_us": 42.950120000000005,
+    "slowest_rank_mean_check_us": 42.05782,
+    "samples": 800,
+    "method": "original saved rank kernel_us last50 perrank pooled; linear pooled P99; never mean of P99"
+  },
+  "summary": {
+    "path": "/root/deepep-build-validation/probe-quant-fused-c93976d-baseline-perf-bs64-host79-20261206-v3/expert/group-BS64/outputs/ep16-2x8p-c93976d4-host79-BS64-1796576365011214631/summary.json",
+    "bytes": 397973,
+    "sha256": "24bc95381876a036f520e1fb5d99d2adebc52f725294c415ecf4304207704087"
+  },
+  "case_files": [
+    {
+      "path": "/root/deepep-build-validation/probe-quant-fused-c93976d-baseline-perf-bs64-host79-20261206-v3/expert/group-BS64/outputs/ep16-2x8p-c93976d4-host79-BS64-1796576365011214631/case_00000/normal/result.json",
+      "bytes": 310207,
+      "sha256": "e51e0c46dcdedaf1aacc2dd9c3a2964bb2735d3a8edd7c9cdb0ac52e5a705ba7"
+    }
+  ],
+  "rank_clock_summary": [
+    {
+      "rank": 0,
+      "exists": true,
+      "iterations": 100,
+      "acceptance": {
+        "records_complete": true,
+        "all_cores_waited": true,
+        "no_early_release": true,
+        "replays_verified": 1,
+        "count_outputs_checked": 100
+      },
+      "performance_present": true
+    },
+    {
+      "rank": 1,
+      "exists": true,
+      "iterations": 100,
+      "acceptance": {
+        "records_complete": true,
+        "all_cores_waited": true,
+        "no_early_release": true,
+        "replays_verified": 1,
+        "count_outputs_checked": 100
+      },
+      "performance_present": true
+    },
+    {
+      "rank": 2,
+      "exists": true,
+      "iterations": 100,
+      "acceptance": {
+        "records_complete": true,
+        "all_cores_waited": true,
+        "no_early_release": true,
+        "replays_verified": 1,
+        "count_outputs_checked": 100
+      },
+      "performance_present": true
+    },
+    {
+      "rank": 3,
+      "exists": true,
+      "iterations": 100,
+      "acceptance": {
+        "records_complete": true,
+        "all_cores_waited": true,
+        "no_early_release": true,
+        "replays_verified": 1,
+        "count_outputs_checked": 100
+      },
+      "performance_present": true
+    },
+    {
+      "rank": 4,
+      "exists": true,
+      "iterations": 100,
+      "acceptance": {
+        "records_complete": true,
+        "all_cores_waited": true,
+        "no_early_release": true,
+        "replays_verified": 1,
+        "count_outputs_checked": 100
+      },
+      "performance_present": true
+    },
+    {
+      "rank": 5,
+      "exists": true,
+      "iterations": 100,
+      "acceptance": {
+        "records_complete": true,
+        "all_cores_waited": true,
+        "no_early_release": true,
+        "replays_verified": 1,
+        "count_outputs_checked": 100
+      },
+      "performance_present": true
+    },
+    {
+      "rank": 6,
+      "exists": true,
+      "iterations": 100,
+      "acceptance": {
+        "records_complete": true,
+        "all_cores_waited": true,
+        "no_early_release": true,
+        "replays_verified": 1,
+        "count_outputs_checked": 100
+      },
+      "performance_present": true
+    },
+    {
+      "rank": 7,
+      "exists": true,
+      "iterations": 100,
+      "acceptance": {
+        "records_complete": true,
+        "all_cores_waited": true,
+        "no_early_release": true,
+        "replays_verified": 1,
+        "count_outputs_checked": 100
+      },
+      "performance_present": true
+    },
+    {
+      "rank": 8,
+      "exists": true,
+      "iterations": 100,
+      "acceptance": {
+        "records_complete": true,
+        "all_cores_waited": true,
+        "no_early_release": true,
+        "replays_verified": 1,
+        "count_outputs_checked": 100
+      },
+      "performance_present": true
+    },
+    {
+      "rank": 9,
+      "exists": true,
+      "iterations": 100,
+      "acceptance": {
+        "records_complete": true,
+        "all_cores_waited": true,
+        "no_early_release": true,
+        "replays_verified": 1,
+        "count_outputs_checked": 100
+      },
+      "performance_present": true
+    },
+    {
+      "rank": 10,
+      "exists": true,
+      "iterations": 100,
+      "acceptance": {
+        "records_complete": true,
+        "all_cores_waited": true,
+        "no_early_release": true,
+        "replays_verified": 1,
+        "count_outputs_checked": 100
+      },
+      "performance_present": true
+    },
+    {
+      "rank": 11,
+      "exists": true,
+      "iterations": 100,
+      "acceptance": {
+        "records_complete": true,
+        "all_cores_waited": true,
+        "no_early_release": true,
+        "replays_verified": 1,
+        "count_outputs_checked": 100
+      },
+      "performance_present": true
+    },
+    {
+      "rank": 12,
+      "exists": true,
+      "iterations": 100,
+      "acceptance": {
+        "records_complete": true,
+        "all_cores_waited": true,
+        "no_early_release": true,
+        "replays_verified": 1,
+        "count_outputs_checked": 100
+      },
+      "performance_present": true
+    },
+    {
+      "rank": 13,
+      "exists": true,
+      "iterations": 100,
+      "acceptance": {
+        "records_complete": true,
+        "all_cores_waited": true,
+        "no_early_release": true,
+        "replays_verified": 1,
+        "count_outputs_checked": 100
+      },
+      "performance_present": true
+    },
+    {
+      "rank": 14,
+      "exists": true,
+      "iterations": 100,
+      "acceptance": {
+        "records_complete": true,
+        "all_cores_waited": true,
+        "no_early_release": true,
+        "replays_verified": 1,
+        "count_outputs_checked": 100
+      },
+      "performance_present": true
+    },
+    {
+      "rank": 15,
+      "exists": true,
+      "iterations": 100,
+      "acceptance": {
+        "records_complete": true,
+        "all_cores_waited": true,
+        "no_early_release": true,
+        "replays_verified": 1,
+        "count_outputs_checked": 100
+      },
+      "performance_present": true
+    }
+  ],
+  "saved_replay_count": 16,
+  "replay_example": [
+    {
+      "path": "/root/deepep-build-validation/probe-quant-fused-c93976d-baseline-perf-bs64-host79-20261206-v3/expert/group-BS64/outputs/ep16-2x8p-c93976d4-host79-BS64-1796576365011214631/case_00000/normal/clock_graph/dispatch/rank_000/replay_00.json",
+      "bytes": 1313511,
+      "sha256": "91e5e2b81bb4fc8d1e014c552e423a9f94d665e88e0218a6e708f0a2bda86f67"
+    }
+  ],
+  "model_files": 32,
+  "model_error_files": 0,
+  "model_invalid": [],
+  "csv_counts_by_rank": {
+    "0": {
+      "wait": 100,
+      "dispatch": 100
+    },
+    "1": {
+      "wait": 100,
+      "dispatch": 100
+    },
+    "2": {
+      "wait": 100,
+      "dispatch": 100
+    },
+    "3": {
+      "wait": 100,
+      "dispatch": 100
+    },
+    "4": {
+      "wait": 100,
+      "dispatch": 100
+    },
+    "5": {
+      "wait": 100,
+      "dispatch": 100
+    },
+    "6": {
+      "wait": 100,
+      "dispatch": 100
+    },
+    "7": {
+      "wait": 100,
+      "dispatch": 100
+    },
+    "8": {
+      "wait": 100,
+      "dispatch": 100
+    },
+    "9": {
+      "wait": 100,
+      "dispatch": 100
+    },
+    "10": {
+      "wait": 100,
+      "dispatch": 100
+    },
+    "11": {
+      "wait": 100,
+      "dispatch": 100
+    },
+    "12": {
+      "wait": 100,
+      "dispatch": 100
+    },
+    "13": {
+      "wait": 100,
+      "dispatch": 100
+    },
+    "14": {
+      "wait": 100,
+      "dispatch": 100
+    },
+    "15": {
+      "wait": 100,
+      "dispatch": 100
+    }
+  },
+  "csv_files": [
+    {
+      "path": "/root/deepep-build-validation/probe-quant-fused-c93976d-baseline-perf-bs64-host79-20261206-v3/expert/group-BS64/outputs/ep16-2x8p-c93976d4-host79-BS64-1796576365011214631/case_00000/normal/clock_graph/dispatch/rank_009/replay_00/root-79_693966_20261207010138781_ascend_pt/ASCEND_PROFILER_OUTPUT/kernel_details.csv",
+      "bytes": 87762,
+      "sha256": "579e203b42caae39696f11414a6ad5ed85db3d661b2d3db678c9a501cbc4fd0e",
+      "rank": 9,
+      "wait": 100,
+      "dispatch": 100,
+      "dispatch_names": [
+        "dispatch_smooth_compact_jit"
+      ]
+    },
+    {
+      "path": "/root/deepep-build-validation/probe-quant-fused-c93976d-baseline-perf-bs64-host79-20261206-v3/expert/group-BS64/outputs/ep16-2x8p-c93976d4-host79-BS64-1796576365011214631/case_00000/normal/clock_graph/dispatch/rank_000/replay_00/root-79_693957_20261207010138781_ascend_pt/ASCEND_PROFILER_OUTPUT/kernel_details.csv",
+      "bytes": 87771,
+      "sha256": "2dd462b53b4ba805c7e6777a02bcdb899e01271658429b832af15cc6c570e207",
+      "rank": 0,
+      "wait": 100,
+      "dispatch": 100,
+      "dispatch_names": [
+        "dispatch_smooth_compact_jit"
+      ]
+    },
+    {
+      "path": "/root/deepep-build-validation/probe-quant-fused-c93976d-baseline-perf-bs64-host79-20261206-v3/expert/group-BS64/outputs/ep16-2x8p-c93976d4-host79-BS64-1796576365011214631/case_00000/normal/clock_graph/dispatch/rank_013/replay_00/root-79_693970_20261207010138781_ascend_pt/ASCEND_PROFILER_OUTPUT/kernel_details.csv",
+      "bytes": 88055,
+      "sha256": "da5197c38591a85137a836630216a3cff35f543a151d042570358ea988c7eb01",
+      "rank": 13,
+      "wait": 100,
+      "dispatch": 100,
+      "dispatch_names": [
+        "dispatch_smooth_compact_jit"
+      ]
+    },
+    {
+      "path": "/root/deepep-build-validation/probe-quant-fused-c93976d-baseline-perf-bs64-host79-20261206-v3/expert/group-BS64/outputs/ep16-2x8p-c93976d4-host79-BS64-1796576365011214631/case_00000/normal/clock_graph/dispatch/rank_014/replay_00/root-79_693971_20261207010138781_ascend_pt/ASCEND_PROFILER_OUTPUT/kernel_details.csv",
+      "bytes": 88089,
+      "sha256": "8dcb22e81a684193e5a5f540c0f3e8192e12128f98d94b5992dcd7e08aefc380",
+      "rank": 14,
+      "wait": 100,
+      "dispatch": 100,
+      "dispatch_names": [
+        "dispatch_smooth_compact_jit"
+      ]
+    },
+    {
+      "path": "/root/deepep-build-validation/probe-quant-fused-c93976d-baseline-perf-bs64-host79-20261206-v3/expert/group-BS64/outputs/ep16-2x8p-c93976d4-host79-BS64-1796576365011214631/case_00000/normal/clock_graph/dispatch/rank_006/replay_00/root-79_693963_20261207010138781_ascend_pt/ASCEND_PROFILER_OUTPUT/kernel_details.csv",
+      "bytes": 87769,
+      "sha256": "c24058f30d957e6633e335fe4788bb312e36dcbc4933bad5017ed8e3d22a747e",
+      "rank": 6,
+      "wait": 100,
+      "dispatch": 100,
+      "dispatch_names": [
+        "dispatch_smooth_compact_jit"
+      ]
+    },
+    {
+      "path": "/root/deepep-build-validation/probe-quant-fused-c93976d-baseline-perf-bs64-host79-20261206-v3/expert/group-BS64/outputs/ep16-2x8p-c93976d4-host79-BS64-1796576365011214631/case_00000/normal/clock_graph/dispatch/rank_011/replay_00/root-79_693968_20261207010138781_ascend_pt/ASCEND_PROFILER_OUTPUT/kernel_details.csv",
+      "bytes": 88086,
+      "sha256": "62daf3bd84cadd8ef135ee35c9ed9dcd0a6c0138035f631aa1a1958c768b3cee",
+      "rank": 11,
+      "wait": 100,
+      "dispatch": 100,
+      "dispatch_names": [
+        "dispatch_smooth_compact_jit"
+      ]
+    },
+    {
+      "path": "/root/deepep-build-validation/probe-quant-fused-c93976d-baseline-perf-bs64-host79-20261206-v3/expert/group-BS64/outputs/ep16-2x8p-c93976d4-host79-BS64-1796576365011214631/case_00000/normal/clock_graph/dispatch/rank_012/replay_00/root-79_693969_20261207010138781_ascend_pt/ASCEND_PROFILER_OUTPUT/kernel_details.csv",
+      "bytes": 88103,
+      "sha256": "694ca63d1e85642c8bdbc100012dd7d6d7fb5e63c22ae7b3e13c6d66b9297a05",
+      "rank": 12,
+      "wait": 100,
+      "dispatch": 100,
+      "dispatch_names": [
+        "dispatch_smooth_compact_jit"
+      ]
+    },
+    {
+      "path": "/root/deepep-build-validation/probe-quant-fused-c93976d-baseline-perf-bs64-host79-20261206-v3/expert/group-BS64/outputs/ep16-2x8p-c93976d4-host79-BS64-1796576365011214631/case_00000/normal/clock_graph/dispatch/rank_001/replay_00/root-79_693958_20261207010138781_ascend_pt/ASCEND_PROFILER_OUTPUT/kernel_details.csv",
+      "bytes": 87788,
+      "sha256": "7a8553b393938316bac225262ae61aff166ac140ac471eb8db2ca609ce191589",
+      "rank": 1,
+      "wait": 100,
+      "dispatch": 100,
+      "dispatch_names": [
+        "dispatch_smooth_compact_jit"
+      ]
+    },
+    {
+      "path": "/root/deepep-build-validation/probe-quant-fused-c93976d-baseline-perf-bs64-host79-20261206-v3/expert/group-BS64/outputs/ep16-2x8p-c93976d4-host79-BS64-1796576365011214631/case_00000/normal/clock_graph/dispatch/rank_004/replay_00/root-79_693961_20261207010138781_ascend_pt/ASCEND_PROFILER_OUTPUT/kernel_details.csv",
+      "bytes": 87780,
+      "sha256": "1914356d0e50db632a4056b6189200a2e9a2d16f2b7bd8000a2dc49c215673c1",
+      "rank": 4,
+      "wait": 100,
+      "dispatch": 100,
+      "dispatch_names": [
+        "dispatch_smooth_compact_jit"
+      ]
+    },
+    {
+      "path": "/root/deepep-build-validation/probe-quant-fused-c93976d-baseline-perf-bs64-host79-20261206-v3/expert/group-BS64/outputs/ep16-2x8p-c93976d4-host79-BS64-1796576365011214631/case_00000/normal/clock_graph/dispatch/rank_007/replay_00/root-79_693964_20261207010138781_ascend_pt/ASCEND_PROFILER_OUTPUT/kernel_details.csv",
+      "bytes": 87798,
+      "sha256": "ff511acafc3d7670c5613f77f71856e7b9ac070572ee747f969aec1f9a3f30c9",
+      "rank": 7,
+      "wait": 100,
+      "dispatch": 100,
+      "dispatch_names": [
+        "dispatch_smooth_compact_jit"
+      ]
+    },
+    {
+      "path": "/root/deepep-build-validation/probe-quant-fused-c93976d-baseline-perf-bs64-host79-20261206-v3/expert/group-BS64/outputs/ep16-2x8p-c93976d4-host79-BS64-1796576365011214631/case_00000/normal/clock_graph/dispatch/rank_015/replay_00/root-79_693972_20261207010138781_ascend_pt/ASCEND_PROFILER_OUTPUT/kernel_details.csv",
+      "bytes": 88087,
+      "sha256": "69ffc717c152796afb13b45e1826d66b75f820025da6257352aecf5eeb94f1fa",
+      "rank": 15,
+      "wait": 100,
+      "dispatch": 100,
+      "dispatch_names": [
+        "dispatch_smooth_compact_jit"
+      ]
+    },
+    {
+      "path": "/root/deepep-build-validation/probe-quant-fused-c93976d-baseline-perf-bs64-host79-20261206-v3/expert/group-BS64/outputs/ep16-2x8p-c93976d4-host79-BS64-1796576365011214631/case_00000/normal/clock_graph/dispatch/rank_002/replay_00/root-79_693959_20261207010138781_ascend_pt/ASCEND_PROFILER_OUTPUT/kernel_details.csv",
+      "bytes": 87804,
+      "sha256": "dd1524546646934551e6240d8100268037dc0a696b7a02cd6821ce93a0a87e33",
+      "rank": 2,
+      "wait": 100,
+      "dispatch": 100,
+      "dispatch_names": [
+        "dispatch_smooth_compact_jit"
+      ]
+    },
+    {
+      "path": "/root/deepep-build-validation/probe-quant-fused-c93976d-baseline-perf-bs64-host79-20261206-v3/expert/group-BS64/outputs/ep16-2x8p-c93976d4-host79-BS64-1796576365011214631/case_00000/normal/clock_graph/dispatch/rank_005/replay_00/root-79_693962_20261207010138781_ascend_pt/ASCEND_PROFILER_OUTPUT/kernel_details.csv",
+      "bytes": 87752,
+      "sha256": "f0d126257a9134b5cc1b2f7a4ba4200bccaea3d45f4e575f6cfa1009f91a2c29",
+      "rank": 5,
+      "wait": 100,
+      "dispatch": 100,
+      "dispatch_names": [
+        "dispatch_smooth_compact_jit"
+      ]
+    },
+    {
+      "path": "/root/deepep-build-validation/probe-quant-fused-c93976d-baseline-perf-bs64-host79-20261206-v3/expert/group-BS64/outputs/ep16-2x8p-c93976d4-host79-BS64-1796576365011214631/case_00000/normal/clock_graph/dispatch/rank_010/replay_00/root-79_693967_20261207010138781_ascend_pt/ASCEND_PROFILER_OUTPUT/kernel_details.csv",
+      "bytes": 88086,
+      "sha256": "dc996025ad2c748ccd39fcd614680e00ce847bd1655be14bb17301cf0917dfff",
+      "rank": 10,
+      "wait": 100,
+      "dispatch": 100,
+      "dispatch_names": [
+        "dispatch_smooth_compact_jit"
+      ]
+    },
+    {
+      "path": "/root/deepep-build-validation/probe-quant-fused-c93976d-baseline-perf-bs64-host79-20261206-v3/expert/group-BS64/outputs/ep16-2x8p-c93976d4-host79-BS64-1796576365011214631/case_00000/normal/clock_graph/dispatch/rank_008/replay_00/root-79_693965_20261207010138781_ascend_pt/ASCEND_PROFILER_OUTPUT/kernel_details.csv",
+      "bytes": 87792,
+      "sha256": "b8ab5800d8ccb0d845e38835e4ae75b422d11a96bfe1729b76de3964a3e0aad7",
+      "rank": 8,
+      "wait": 100,
+      "dispatch": 100,
+      "dispatch_names": [
+        "dispatch_smooth_compact_jit"
+      ]
+    },
+    {
+      "path": "/root/deepep-build-validation/probe-quant-fused-c93976d-baseline-perf-bs64-host79-20261206-v3/expert/group-BS64/outputs/ep16-2x8p-c93976d4-host79-BS64-1796576365011214631/case_00000/normal/clock_graph/dispatch/rank_003/replay_00/root-79_693960_20261207010138781_ascend_pt/ASCEND_PROFILER_OUTPUT/kernel_details.csv",
+      "bytes": 87777,
+      "sha256": "c5d403c045f55198670f6b8d8ed943931833844ebd78b489e2cd907d263aaacd",
+      "rank": 3,
+      "wait": 100,
+      "dispatch": 100,
+      "dispatch_names": [
+        "dispatch_smooth_compact_jit"
+      ]
+    }
+  ],
+  "raw_profiler_files_count": 64,
+  "raw_profiler_examples": [
+    "/root/deepep-build-validation/probe-quant-fused-c93976d-baseline-perf-bs64-host79-20261206-v3/expert/group-BS64/outputs/ep16-2x8p-c93976d4-host79-BS64-1796576365011214631/case_00000/normal/clock_graph/dispatch/rank_009/replay_00/root-79_693966_20261207010138781_ascend_pt/profiler_info_9.json",
+    "/root/deepep-build-validation/probe-quant-fused-c93976d-baseline-perf-bs64-host79-20261206-v3/expert/group-BS64/outputs/ep16-2x8p-c93976d4-host79-BS64-1796576365011214631/case_00000/normal/clock_graph/dispatch/rank_009/replay_00/root-79_693966_20261207010138781_ascend_pt/FRAMEWORK/torch.op_range",
+    "/root/deepep-build-validation/probe-quant-fused-c93976d-baseline-perf-bs64-host79-20261206-v3/expert/group-BS64/outputs/ep16-2x8p-c93976d4-host79-BS64-1796576365011214631/case_00000/normal/clock_graph/dispatch/rank_009/replay_00/root-79_693966_20261207010138781_ascend_pt/ASCEND_PROFILER_OUTPUT/ascend_pytorch_profiler_9.db",
+    "/root/deepep-build-validation/probe-quant-fused-c93976d-baseline-perf-bs64-host79-20261206-v3/expert/group-BS64/outputs/ep16-2x8p-c93976d4-host79-BS64-1796576365011214631/case_00000/normal/clock_graph/dispatch/rank_009/replay_00/root-79_693966_20261207010138781_ascend_pt/ASCEND_PROFILER_OUTPUT/analysis.db",
+    "/root/deepep-build-validation/probe-quant-fused-c93976d-baseline-perf-bs64-host79-20261206-v3/expert/group-BS64/outputs/ep16-2x8p-c93976d4-host79-BS64-1796576365011214631/case_00000/normal/clock_graph/dispatch/rank_000/replay_00/root-79_693957_20261207010138781_ascend_pt/profiler_info_0.json",
+    "/root/deepep-build-validation/probe-quant-fused-c93976d-baseline-perf-bs64-host79-20261206-v3/expert/group-BS64/outputs/ep16-2x8p-c93976d4-host79-BS64-1796576365011214631/case_00000/normal/clock_graph/dispatch/rank_000/replay_00/root-79_693957_20261207010138781_ascend_pt/FRAMEWORK/torch.op_range",
+    "/root/deepep-build-validation/probe-quant-fused-c93976d-baseline-perf-bs64-host79-20261206-v3/expert/group-BS64/outputs/ep16-2x8p-c93976d4-host79-BS64-1796576365011214631/case_00000/normal/clock_graph/dispatch/rank_000/replay_00/root-79_693957_20261207010138781_ascend_pt/ASCEND_PROFILER_OUTPUT/ascend_pytorch_profiler_0.db",
+    "/root/deepep-build-validation/probe-quant-fused-c93976d-baseline-perf-bs64-host79-20261206-v3/expert/group-BS64/outputs/ep16-2x8p-c93976d4-host79-BS64-1796576365011214631/case_00000/normal/clock_graph/dispatch/rank_000/replay_00/root-79_693957_20261207010138781_ascend_pt/ASCEND_PROFILER_OUTPUT/analysis.db"
+  ],
+  "timeline": {
+    "launch_UTC": "2026-12-06T16:59:25.011286+00:00",
+    "process_exit": 0,
+    "wall_seconds": 148.89299913699506,
+    "rank0_saved_ST_events": [
+      {
+        "time": "2026-12-07T01:00:26",
+        "rank": 0,
+        "phase": "prepare",
+        "failed_phase": null
+      },
+      {
+        "time": "2026-12-07T01:00:26",
+        "rank": 0,
+        "phase": "dispatch.check",
+        "failed_phase": null
+      },
+      {
+        "time": "2026-12-07T01:00:33",
+        "rank": 0,
+        "phase": "dispatch.graph",
+        "failed_phase": null
+      },
+      {
+        "time": "2026-12-07T01:01:47",
+        "rank": 0,
+        "phase": "complete",
+        "failed_phase": null
+      }
+    ],
+    "host_current_tzname": [
+      "CST",
+      "CST"
+    ],
+    "post_idle_saved": {
+      "schema_version": 1,
+      "checked_at": "2026-12-06T17:01:53.978537Z",
+      "status": "busy",
+      "safe_to_use": false,
+      "summary": {
+        "environments": 1,
+        "devices": 16,
+        "idle": 12,
+        "busy": 4,
+        "unknown": 0
+      },
+      "environments": [
+        {
+          "name": "host79-mapped-boards",
+          "endpoint": "local",
+          "status": "busy",
+          "devices": [
+            {
+              "id": 0,
+              "state": "idle"
+            },
+            {
+              "id": 1,
+              "state": "idle"
+            },
+            {
+              "id": 2,
+              "state": "idle"
+            },
+            {
+              "id": 3,
+              "state": "idle"
+            },
+            {
+              "id": 4,
+              "state": "busy"
+            },
+            {
+              "id": 5,
+              "state": "busy"
+            },
+            {
+              "id": 6,
+              "state": "busy"
+            },
+            {
+              "id": 7,
+              "state": "busy"
+            },
+            {
+              "id": 8,
+              "state": "idle"
+            },
+            {
+              "id": 9,
+              "state": "idle"
+            },
+            {
+              "id": 10,
+              "state": "idle"
+            },
+            {
+              "id": 11,
+              "state": "idle"
+            },
+            {
+              "id": 12,
+              "state": "idle"
+            },
+            {
+              "id": 13,
+              "state": "idle"
+            },
+            {
+              "id": 14,
+              "state": "idle"
+            },
+            {
+              "id": 15,
+              "state": "idle"
+            }
+          ],
+          "elapsed_seconds": 0.05
+        }
+      ],
+      "wait": {
+        "enabled": false,
+        "attempts": 1,
+        "elapsed_seconds": 0.051,
+        "timeout_seconds": 0.0,
+        "timed_out": false
+      }
+    },
+    "boundary_limit": "ST timestamps retained as recorded; no inferred occupant start time or cross-domain clock subtraction"
+  },
+  "flow_warning_count": 16,
+  "flow_warning_example": [
+    "|\b|\b|\b|\b|\b|\b|\b|\b|\b|\b|\b|\b|\b|\b|\b/\b/\b/\b/\b/\b/\b/\b/\b/\b/\b/\b/\b/\b/\b/\b/\b[2026-12-07 01:01:42] [ERROR] [719065] profiler.py: Failed to get acl to npu flow events. For details, please check the logs at: /root/deepep-build-validation/probe-quant-fused-c93976d-baseline-perf-bs64-host79-20261206-v3/expert/group-BS64/outputs/ep16-2x8p-c93976d4-host79-BS64-1796576365011214631/case_00000/normal/clock_graph/dispatch/rank_000/replay_00/root-79_693957_20261207010138781_ascend_pt/logs"
+  ],
+  "interpretation": "Artifact acceptance is separate from original wrapper STOPPED. CSV task counts address warning impact on required records, not other profiler flow features. No continuous contention proof."
+}

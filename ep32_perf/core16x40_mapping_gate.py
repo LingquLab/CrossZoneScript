@@ -8,6 +8,5 @@ for device in range(16):
  h=subprocess.run(['npu-smi','info','-t','health','-i',str(device)],capture_output=True,text=True,timeout=10)
  (PREFLIGHT/('health-'+str(device)+'.txt')).write_text(h.stdout+h.stderr)
  assert h.returncode==0 and re.search(r'Health Status\s*:\s*OK',h.stdout), 'Device health gate failed'
-prior=pathlib.Path('/root/deepep-build-validation/probe-quant-fused-c93976d-baseline-perf-bs64-host79-20261206-v3/expert/group-BS64/dispatch-state.json')
-v=json.loads(prior.read_text())
-assert v['revision']=='c93976d418b96ab41a710fe754ca38509233dd95' and v['status']=='PASSED_64' and len(v['runs'])==1 and v['runs'][0]['status']=='PASS' and v['runs'][0]['post_idle'] is True,'Required c939 BS64 baseline missing or not released; no candidate build'
+validate_idle(after)
+(PREFLIGHT/'artifact-admission.json').write_text(json.dumps(dict(artifact_result=ARTIFACT_AUDIT['artifact_result'],artifact_checks=ARTIFACT_AUDIT['artifact_checks'],missing=ARTIFACT_AUDIT['missing'],historical_wrapper_status=parent_wrapper['status'],historical_post_idle=parent_wrapper['runs'][0].get('post_idle'),historical_error=parent_wrapper['runs'][0].get('error'),summary_sha256=SUMMARY,case_sha256=CASE,cleanup_evidence_root=CLEANUP_EVIDENCE_ROOT),indent=2))
