@@ -11,8 +11,8 @@ import tempfile
 HOST = "90.90.93.81"
 REPO_URL = "https://github.com/qizhiliu0639/DeepEP.git"
 BRANCH = "codex/ubx-ep16-combine-v0"
-EXPECTED_SHA = "e2618190a9ea818a415494d22e7cca674ce44786"
-REMOTE_ROOT = "/root/deepep-build-validation/ubx-ep16-combine-e261819-host81-v1"
+EXPECTED_SHA = "487bff913a24667d0e4fd574e1119d8c005944ef"
+REMOTE_ROOT = "/root/deepep-build-validation/ubx-ep16-combine-487bff9-host81-v1"
 
 
 def find_ssh(host):

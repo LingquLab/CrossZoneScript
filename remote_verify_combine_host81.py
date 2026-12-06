@@ -8,7 +8,7 @@ import subprocess
 import sys
 import time
 
-ROOT = pathlib.Path("/root/deepep-build-validation/ubx-ep16-combine-e261819-host81-v1")
+ROOT = pathlib.Path("/root/deepep-build-validation/ubx-ep16-combine-487bff9-host81-v1")
 SRC = ROOT / "source"
 PY = ROOT / "runtime/bin/python"
 CANN = pathlib.Path("/usr/local/Ascend/cann-9.3.0")
