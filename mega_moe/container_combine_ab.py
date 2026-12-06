@@ -15,9 +15,9 @@ import traceback
 
 REPO_URL = 'https://github.com/WUHUastronaut/DeepGEMM-Ascend-public.git'
 REVISIONS = {'base': 'c69b0dae5f113b6dceb33c0649cac13241c26c5d',
-             'candidate': '9ebdb75098c4e9071a8cc935362d35827370d7db'}
-ROOT = Path('/workspace/codex-e1cbe846-aic-wait-ab')
-RESULTS = Path('/deepep-test/megamoe-ep64-results/codex-e1cbe846-aic-wait-ab')
+             'candidate': 'a498698415570fe47b11a34ab788ccb8e0be5218'}
+ROOT = Path('/workspace/codex-e1cbe846-deferred-cleanup-ab')
+RESULTS = Path('/deepep-test/megamoe-ep64-results/codex-e1cbe846-deferred-cleanup-ab')
 DEPLOYMENT = Path('/opt/deepgemm-ep64')
 CACHE = Path('/workspace/zzy/DeepGEMM-Ascend-public/.megamoe-runs/code')
 PYTHON = '/usr/local/python3.12.13/bin/python3.12'
@@ -150,6 +150,7 @@ def verify_case(output, label, bs, timer, elapsed, batch_sizes=None):
     assert not config['measure_timer']
     profiles = 0
     rank_durations = []
+    rank_spans, rank_cleanup = [], []
     for rank in range(64):
         directory = output / f'node{rank // 8:02d}' / f'case{case_idx:03d}_bs{bs}_shared1'
         if timer == 0:
@@ -158,6 +159,16 @@ def verify_case(output, label, bs, timer, elapsed, batch_sizes=None):
             assert [int(row['iteration']) for row in rows] == list(range(1, 31))
             assert all(math.isfinite(float(row['duration_us'])) and float(row['duration_us']) > 0 for row in rows)
             rank_durations.append([float(row['duration_us']) for row in rows])
+            if label == 'candidate':
+                spans = [float(row['span_duration_us']) for row in rows]
+                cleanup = [float(row['cleanup_duration_us']) for row in rows]
+                assert all(math.isfinite(span) and math.isfinite(tail) and tail > 0 and
+                           span + 1e-6 >= main + tail
+                           for span, tail, main in zip(spans, cleanup, rank_durations[-1]))
+                rank_spans.append(spans)
+                rank_cleanup.append(cleanup)
+            else:
+                rank_spans.append(rank_durations[-1])
             profiles += 1
     row = {'variant': label, 'revision': revision, 'bs': bs, 'timer': timer,
            'status': 'PASS', 'verified_rank_profiles': profiles,
@@ -166,6 +177,14 @@ def verify_case(output, label, bs, timer, elapsed, batch_sizes=None):
     if timer == 0:
         maxima = [max(values) for values in zip(*rank_durations)]
         row['rank_max_mean_us'] = sum(maxima) / len(maxima)
+        span_maxima = sorted(max(values) for values in zip(*rank_spans))
+        row['rank_max_span_mean_us'] = sum(span_maxima) / len(span_maxima)
+        if rank_cleanup:
+            row['rank_max_cleanup_mean_us'] = sum(max(values) for values in zip(*rank_cleanup)) / 30
+        for name, quantile in (('span_p50_us', .5), ('span_p95_us', .95), ('span_p99_us', .99)):
+            position = quantile * (len(span_maxima) - 1)
+            low, high = math.floor(position), math.ceil(position)
+            row[name] = span_maxima[low] + (position - low) * (span_maxima[high] - span_maxima[low])
         row['slowest_rank_mean_us'] = max(sum(values) / len(values) for values in rank_durations)
         with (output / 'rank_max_percentiles.csv').open() as stream:
             rows = list(csv.DictReader(stream))
