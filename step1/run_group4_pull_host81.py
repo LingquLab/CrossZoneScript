@@ -3,7 +3,7 @@ import json,subprocess,sys
 from pathlib import Path
 from transport import find_ssh
 here=Path(__file__).resolve().parent
-report={'status':'RUNNING','phase':'build','revision':'072da738dfcda8752954fa59b212fd29dc2202a7'}
+report={'status':'RUNNING','phase':'build','revision':'81e0c863602f3494b5407468d6dbc17af8bbd4b2'}
 try:
  p=subprocess.run([sys.executable,str(here/'build_group4_pull_host81.py')],capture_output=True,text=True,timeout=1650)
  Path('group4-pull-build.stdout.log').write_text(p.stdout);Path('group4-pull-build.stderr.log').write_text(p.stderr)

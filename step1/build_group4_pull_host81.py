@@ -9,7 +9,7 @@ import sys
 import tempfile
 from transport import find_ssh
 
-SHA='072da738dfcda8752954fa59b212fd29dc2202a7'
+SHA='81e0c863602f3494b5407468d6dbc17af8bbd4b2'
 BRANCH='codex/ubx-ep16-combine-group4-pull'
 HERE=Path(__file__).resolve().parent
 health_source=(HERE/'health.py').read_text()
