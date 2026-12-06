@@ -41,10 +41,19 @@ def main():
 root=pathlib.Path(sys.argv[1]); container=sys.argv[2]; limit=int(sys.argv[3])
 source=(root/'container.py').read_text(); options=(root/'options.json').read_text()
 with (root/'stdout.json').open('wb') as out,(root/'stderr.log').open('wb') as err:
- p=subprocess.run(['docker','exec','-i',container,'/usr/bin/python3','-c',source,options],stdout=out,stderr=err,timeout=limit)
+ p=subprocess.run(['docker','exec',container,'/usr/bin/python3','-c',source,options],stdout=out,stderr=err,timeout=limit)
 raw=(root/'stdout.json').read_bytes(); errors=(root/'stderr.log').read_bytes()
-assert len(raw)<=56000 and not errors, 'CONTAINER_OUTPUT_REQUIRES_READ_ONLY_RECOVERY'
-report=json.loads(raw); print(json.dumps(report)); sys.exit(p.returncode)
+receipt={'container_exit_code':p.returncode,'stdout_bytes':len(raw),'stderr_bytes':len(errors)}
+(root/'receipt.json').write_text(json.dumps(receipt))
+if not raw or len(raw)>56000 or errors:
+ print(json.dumps({'status':'FAIL','reason':'CONTAINER_OUTPUT_REQUIRES_READ_ONLY_RECOVERY',**receipt}))
+ sys.exit(2)
+try:
+ report=json.loads(raw)
+except ValueError:
+ print(json.dumps({'status':'FAIL','reason':'INVALID_CONTAINER_JSON',**receipt}))
+ sys.exit(2)
+print(json.dumps(report)); sys.exit(p.returncode)
 '''
         command = shlex.join(['python3', '-c', dispatch, remote, options['container'], str(timeout)])
         stdin, out, err = client.exec_command(command, timeout=timeout + 30)
