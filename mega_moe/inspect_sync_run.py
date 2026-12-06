@@ -14,7 +14,8 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--args-file', required=True, type=Path)
     options = json.loads(parser.parse_args().args_file.read_text())
-    assert options == {'segment': 'bs256-timer0-ab', 'task': 'combine-sync-ab-run-bs256', 'iteration': 1}
+    assert options in ({'segment': 'bs256-timer0-ab', 'task': 'combine-sync-ab-run-bs256', 'iteration': 1},
+                       {'segment': 'bs256-timer1-ab', 'task': 'combine-sync-ab-trace-bs256', 'iteration': 1})
     logging.disable(logging.CRITICAL)
     old = Path.cwd().parent / '9892bfb4-9139-485f-b1c8-82657febd9e8'
     sys.path.insert(0, str(old / 'urma-bench/ssh-deps'))
@@ -30,6 +31,8 @@ def main():
                 except ValueError:
                     pass
         local.append({'file': path.name, 'exists': path.is_file(), 'records': values[-4:]})
+    errors = Path.cwd() / 'urma-bench/combine-ab' / ('run-' + options['segment']) / 'stderr.log'
+    local.append({'file': 'stderr.log', 'bytes': errors.stat().st_size if errors.is_file() else None})
     probe = r'''import json,pathlib,re,subprocess,os
 root=pathlib.Path('/deepep-test/megamoe-ep64-results/codex-e1cbe846-combine-ab')
 segment=root/('segment-run-'+SEGMENT)
@@ -50,7 +53,9 @@ for p in files:
 report['logs']=logs
 report['outputs']=[{'name':p.name,'config':(p/'config.json').is_file(),'code_sync':(p/'code_sync.json').is_file(),
  'node_logs':len(list(p.glob('node[0-9][0-9].log'))),
- 'rank_profiles':len(list(p.glob('node*/case*/rank*_msprof.csv')))} for p in case.glob('megamoe_ep64_timer*') if p.is_dir()]
+ 'rank_profiles':len(list(p.glob('node*/case*/rank*_msprof.csv'))),
+ 'timer_csv_files':len(list(p.glob('node*/case*/rank*.csv'))),
+ 'timer_summary_exists':(p/'timer_summary.json').is_file()} for p in case.glob('megamoe_ep64_timer*') if p.is_dir()]
 report['completed_cases']=[json.loads(p.read_text()) for p in sorted(root.glob('*-'+SEGMENT+'/verified.json'))]
 report['waiting_for_resource']=not report['outputs'] and (case/'controller.log').is_file() and 'RESOURCE_BUSY_WAIT:' in (case/'controller.log').read_text(errors='replace')
 proc=subprocess.run(['ps','-eo','pid,args'],capture_output=True,text=True,timeout=10)
