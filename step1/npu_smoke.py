@@ -13,7 +13,7 @@ def worker(rank,args):
     from deep_ep._store import StoreGroup
     from deep_ep._runtime import runtime_of
     torch.npu.set_device(rank);torch.set_num_threads(1)
-    os.environ.update(RANK=str(rank),WORLD_SIZE='16',MASTER_ADDR='127.0.0.1',MASTER_PORT='29841',DEEPEP_SHMEM_ENDPOINT='tcp://127.0.0.1:29842',DEEPEP_LL_BACKEND='rdma',DEEPEP_UBX_EP16_COMBINE_META='1',DEEPEP_UBX_EP16_COMBINE_PATH='direct',DEEPEP_UBX_EP16_COMBINE_MODE='v1')
+    os.environ.update(RANK=str(rank),WORLD_SIZE='16',MASTER_ADDR='127.0.0.1',MASTER_PORT='29861',DEEPEP_SHMEM_ENDPOINT='tcp://127.0.0.1:29862',DEEPEP_LL_BACKEND='rdma',DEEPEP_UBX_EP16_COMBINE_META='1',DEEPEP_UBX_EP16_COMBINE_PATH='direct',DEEPEP_UBX_EP16_COMBINE_MODE='v1')
     group=StoreGroup.from_env(timeout=120,standalone=True,namespace='direct_'+args.phase)
     buf=None;results={}
     try:
