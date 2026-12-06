@@ -43,5 +43,8 @@ try:
  report['status']='PASS'
 except Exception as exc:report.update(status='FAIL',error=str(exc)[-250:])
 (run/'receipt.json').write_text(json.dumps(report,indent=2))
-s=json.dumps(report,ensure_ascii=True,separators=(',',':'));assert len(s.encode())<3000;print(s)
+compact={k:v for k,v in report.items() if k not in ('cases','active','owned_pgid')}
+compact['case_layout']=['rank','kernel','send_med','recv_med']
+compact['cases']={k:[v['rank'],v['kernel'],v['send_med'],v['recv_med']] for k,v in report['cases'].items()}
+s=json.dumps(compact,ensure_ascii=True,separators=(',',':'));assert len(s.encode())<3000;print(s)
 raise SystemExit(0 if report['status']=='PASS' else 1)
