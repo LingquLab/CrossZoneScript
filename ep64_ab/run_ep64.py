@@ -93,7 +93,7 @@ print(text)
 """
 
 RUN_REMOTE_PY = r"""
-import csv, json, pathlib, shlex, subprocess, sys, time
+import csv, json, pathlib, re, shlex, subprocess, sys, time
 
 container = sys.argv[1]
 repo = sys.argv[2]
@@ -106,6 +106,8 @@ routing = sys.argv[8]
 run_tag = sys.argv[9]
 timeout_s = int(sys.argv[10])
 log_prefix = sys.argv[11]
+wait_timeout_s = int(sys.argv[12])
+poll_interval_s = int(sys.argv[13])
 
 results_dir = '/deepep-test/megamoe-ep64-results'
 host_results_dir = pathlib.Path('/var/tmp/deepep-test-20261203/megamoe-ep64-results')
@@ -130,6 +132,32 @@ if chk.returncode != 0:
     print(json.dumps(payload, ensure_ascii=False))
     sys.exit(2)
 
+def master_npu_idle():
+    for dev in range(8):
+        try:
+            p = subprocess.run(['npu-smi', 'info', '-t', 'proc-mem', '-i', str(dev)],
+                               capture_output=True, text=True, timeout=8)
+        except Exception:
+            return False
+        if p.returncode != 0 or p.stderr or 'No process in device.' not in p.stdout:
+            return False
+        if re.search(r'Process id\s*:', p.stdout, re.I):
+            return False
+    return True
+
+def container_has_live_megamoe():
+    p = subprocess.run(
+        ['docker', 'exec', container, 'ps', '-eo', 'pid,stat,comm,args'],
+        capture_output=True, text=True, timeout=15,
+    )
+    if p.returncode != 0:
+        return True
+    for line in p.stdout.splitlines()[1:]:
+        if any(k in line for k in ('megamoe', 'test_mega_moe', 'deepgemm-ep64')) and 'ps -eo' not in line:
+            if '<defunct>' not in line and ' Z ' not in line and ' Z+' not in line:
+                return True
+    return False
+
 bs_args = [str(b) for b in bs_list]
 cmd = [
     'docker', 'exec', '-w', results_dir, container,
@@ -140,19 +168,63 @@ cmd = [
     '--routing', routing,
 ]
 
-t0 = time.monotonic()
-with log_path.open('wb') as f:
-    try:
-        p = subprocess.run(cmd, stdout=f, stderr=subprocess.STDOUT, timeout=timeout_s)
-        rc = p.returncode
-        timed_out = False
-    except subprocess.TimeoutExpired:
-        rc = 124
-        timed_out = True
-elapsed = round(time.monotonic() - t0, 2)
+wait_start = time.monotonic()
+wait_polls = 0
+busy_retries = 0
+rc = 1
+timed_out = False
+elapsed = 0.0
+log_lines = []
 
-log_text = log_path.read_text(errors='replace')
-log_lines = log_text.splitlines()
+while True:
+    if wait_timeout_s > 0:
+        while container_has_live_megamoe() or not master_npu_idle():
+            wait_polls += 1
+            if time.monotonic() - wait_start >= wait_timeout_s:
+                payload = {
+                    'status': 'BUSY_TIMEOUT',
+                    'branch': branch,
+                    'commit': expected_commit,
+                    'waited_s': round(time.monotonic() - wait_start, 2),
+                    'wait_polls': wait_polls,
+                    'busy_retries': busy_retries,
+                    'npu_work_started': False,
+                }
+                diag_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding='utf-8')
+                print(json.dumps(payload, ensure_ascii=False))
+                sys.exit(2)
+            time.sleep(poll_interval_s)
+
+    t0 = time.monotonic()
+    with log_path.open('wb') as f:
+        try:
+            p = subprocess.run(cmd, stdout=f, stderr=subprocess.STDOUT, timeout=timeout_s)
+            rc = p.returncode
+            timed_out = False
+        except subprocess.TimeoutExpired:
+            rc = 124
+            timed_out = True
+    elapsed = round(time.monotonic() - t0, 2)
+    log_text = log_path.read_text(errors='replace')
+    log_lines = log_text.splitlines()
+
+    busy_msg = (
+        rc != 0 and elapsed < 45.0 and
+        any(s in log_text for s in (
+            'running NPU processes',
+            'Another EP64 run',
+            'lock is held',
+            'Could not acquire',
+            'Resource temporarily unavailable',
+        ))
+    )
+    if busy_msg and wait_timeout_s > 0 and (time.monotonic() - wait_start) < wait_timeout_s:
+        busy_retries += 1
+        time.sleep(poll_interval_s)
+        continue
+    break
+
+waited_s = round(time.monotonic() - wait_start - elapsed, 2)
 out_dir_name = None
 for line in log_lines:
     s = line.strip()
@@ -169,6 +241,9 @@ report = {
     'bs': bs_list,
     'combine_policy': combine_policy,
     'routing': routing,
+    'waited_s': max(0.0, waited_s),
+    'wait_polls': wait_polls,
+    'busy_retries': busy_retries,
     'elapsed_s': elapsed,
     'log_file': str(log_path),
     'output_dir': str(host_results_dir / out_dir_name) if out_dir_name else None,
@@ -237,8 +312,10 @@ def main():
                 diag_file,
             ])
             stdin, out, err = client.exec_command(cmd, timeout=960)
-        elif action == "run":
-            timeout_s = int(options.get("timeout_s", 1600))
+        elif action in ("run", "wait_and_run"):
+            timeout_s = int(options.get("timeout_s", 1500))
+            wait_timeout_s = int(options.get("wait_timeout_s", 600 if action == "wait_and_run" else 0))
+            poll_interval_s = int(options.get("poll_interval_s", 20))
             cmd = shlex.join([
                 "python3", "-c", RUN_REMOTE_PY,
                 container,
@@ -252,8 +329,10 @@ def main():
                 options["run_tag"],
                 str(timeout_s),
                 log_prefix,
+                str(wait_timeout_s),
+                str(poll_interval_s),
             ])
-            stdin, out, err = client.exec_command(cmd, timeout=timeout_s + 90)
+            stdin, out, err = client.exec_command(cmd, timeout=timeout_s + wait_timeout_s + 90)
         else:
             raise ValueError(f"UNKNOWN_ACTION:{action}")
         stdin.close()
