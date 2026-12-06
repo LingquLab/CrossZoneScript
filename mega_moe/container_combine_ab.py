@@ -21,6 +21,7 @@ RESULTS = Path('/deepep-test/megamoe-ep64-results/codex-e1cbe846-aic-wait-ab')
 DEPLOYMENT = Path('/opt/deepgemm-ep64')
 CACHE = Path('/workspace/zzy/DeepGEMM-Ascend-public/.megamoe-runs/code')
 PYTHON = '/usr/local/python3.12.13/bin/python3.12'
+BATCH_SIZES = [32, 64, 128, 256, 512, 1024]
 WRAPPER_SHA = '8826c96354c4583d09231357bae8f21dee6499521ac4e5418b557415ad64aba6'
 
 ENTRY_BOOTSTRAP = r'''
@@ -135,12 +136,14 @@ def prepare(logs):
     return report
 
 
-def verify_case(output, label, bs, timer, elapsed):
+def verify_case(output, label, bs, timer, elapsed, batch_sizes=None):
+    batch_sizes = [bs] if batch_sizes is None else batch_sizes
     revision = REVISIONS[label]
     config = json.loads((output / 'config.json').read_text())
     sync = json.loads((output / 'code_sync.json').read_text())
     assert sync['commit'] == revision
-    assert config['num_tokens'] == [bs] and config['timer'] == timer
+    assert config['num_tokens'] == batch_sizes and config['timer'] == timer
+    case_idx = batch_sizes.index(bs) + 1
     assert config['clock_align'] == 1 and config['routing'] == 'balanced'
     assert config['combine_policy'] == 'auto' and config['low_latency'] == 1
     assert len(config['hosts']) == 8 and config['num_processes'] == 8
@@ -148,7 +151,7 @@ def verify_case(output, label, bs, timer, elapsed):
     profiles = 0
     rank_durations = []
     for rank in range(64):
-        directory = output / f'node{rank // 8:02d}' / f'case001_bs{bs}_shared1'
+        directory = output / f'node{rank // 8:02d}' / f'case{case_idx:03d}_bs{bs}_shared1'
         if timer == 0:
             with (directory / f'rank{rank:04d}_msprof.csv').open() as stream:
                 rows = list(csv.DictReader(stream))
@@ -158,7 +161,7 @@ def verify_case(output, label, bs, timer, elapsed):
             profiles += 1
     row = {'variant': label, 'revision': revision, 'bs': bs, 'timer': timer,
            'status': 'PASS', 'verified_rank_profiles': profiles,
-           'wall_seconds': round(elapsed, 2), 'output': str(output),
+           'launch_wall_seconds': round(elapsed, 2), 'output': str(output),
            'precision': 'SKIPPED_BY_PINNED_STOCK_LAUNCHER'}
     if timer == 0:
         maxima = [max(values) for values in zip(*rank_durations)]
@@ -166,14 +169,16 @@ def verify_case(output, label, bs, timer, elapsed):
         row['slowest_rank_mean_us'] = max(sum(values) / len(values) for values in rank_durations)
         with (output / 'rank_max_percentiles.csv').open() as stream:
             rows = list(csv.DictReader(stream))
-        assert len(rows) == 1 and int(rows[0]['tokens_per_rank']) == bs
+        assert [int(row['tokens_per_rank']) for row in rows] == batch_sizes
+        rows = [rows[case_idx - 1]]
         assert int(rows[0]['ranks']) == 64 and int(rows[0]['iterations']) == 30
         for key in ('p50_us', 'p95_us', 'p99_us'):
             row[key] = float(rows[0][key])
             assert math.isfinite(row[key]) and row[key] > 0
     else:
         summary = json.loads((output / 'timer_summary.json').read_text())
-        assert len(summary) == 64
+        assert len(summary) == 64 * len(batch_sizes)
+        assert sorted(row['rank'] for row in summary if row['tokens_per_rank'] == bs) == list(range(64))
         row['verified_timer_ranks'] = 64
     return row
 
@@ -188,8 +193,12 @@ def segment(options, logs):
     for case in cases:
         assert set(case) == {'variant', 'bs', 'timer'}
         label, bs, timer = case['variant'], case['bs'], case['timer']
-        assert label in REVISIONS and bs in (32, 64, 128, 256, 512, 1024) and timer in (0, 1)
-        key = f'{label}-timer{timer}-bs{bs}'
+        batch_sizes = bs if isinstance(bs, list) else [bs]
+        assert label in REVISIONS and timer in (0, 1)
+        assert batch_sizes == BATCH_SIZES or (len(batch_sizes) == 1 and batch_sizes[0] in BATCH_SIZES)
+        # Omitting --bs uses the pinned launcher's complete six-BS default.
+        bs_args = [] if batch_sizes == BATCH_SIZES else ['--bs', str(batch_sizes[0])]
+        key = f'{label}-timer{timer}-bs' + ('all' if len(batch_sizes) > 1 else str(bs))
         folder = RESULTS / (key + '-' + options['segment'])
         # 即使上一轮失败，也不重用其输出目录或自动重放。
         folder.mkdir(exist_ok=False)
@@ -202,7 +211,7 @@ def segment(options, logs):
         # 直接调用固定文件的 main，保留异常栈；原 __main__ 会把异常折叠为一行。
         entry = source / 'scripts/run_deployed_megamoe_ep64.py'
         argv = ['/usr/bin/python3', '-B', '-c', ENTRY_BOOTSTRAP, str(entry),
-                '--timer', str(timer), '--bs', str(bs), '--combine-policy', 'auto',
+                '--timer', str(timer), *bs_args, '--combine-policy', 'auto',
                 '--routing', 'balanced', '--timeout', '300']
         start = time.monotonic()
         active.update(stage='launcher', launcher_attempted=True)
@@ -216,18 +225,22 @@ def segment(options, logs):
         outputs = list(folder.glob('megamoe_ep64_timer*'))
         assert len(outputs) == 1 and outputs[0].is_dir()
         output = outputs[0]
-        row = verify_case(output, label, bs, timer, time.monotonic() - start)
+        elapsed = time.monotonic() - start
+        rows = [verify_case(output, label, size, timer, elapsed, batch_sizes) for size in batch_sizes]
+        row = rows[0] if len(rows) == 1 else {
+            'variant': label, 'revision': REVISIONS[label], 'batch_sizes': batch_sizes,
+            'timer': timer, 'status': 'PASS', 'wall_seconds': round(elapsed, 2), 'results': rows}
         row['worker_exit_evidence'] = 'fixed launcher waited for all eight node jobs to exit zero before verification'
         save(folder / 'verified.json', row)
         completed.append(row)
         save(logs / 'checkpoint.json', {'completed': completed})
         if time.monotonic() - started >= options['budget_seconds']:
-            stop_reason = 'segment_budget_reached_after_complete_bs'
+            stop_reason = 'segment_budget_reached_after_complete_launch'
             break
     return {'status': 'PASS' if len(completed) == len(cases) else 'PARTIAL',
             'action': 'run', 'completed': completed, 'stop_reason': stop_reason,
             'remaining_cases': cases[len(completed):], 'wall_seconds': round(time.monotonic() - started, 2),
-            'stopped_at_complete_bs_boundary': True,
+            'stopped_at_complete_launch_boundary': True,
             'results_root': str(RESULTS)}
 
 
