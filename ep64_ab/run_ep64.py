@@ -47,7 +47,7 @@ if not (repo / '.git').is_dir():
 else:
     git_cmd(['remote', 'set-url', 'origin', repo_url], cwd=str(repo), timeout=30)
 
-git_cmd(['fetch', 'origin', 'develop/main', 'codex/combine-data-as-flag'], cwd=str(repo), timeout=180)
+git_cmd(['fetch', 'origin', *revisions.keys()], cwd=str(repo), timeout=180)
 
 results = []
 for branch, expected in revisions.items():
