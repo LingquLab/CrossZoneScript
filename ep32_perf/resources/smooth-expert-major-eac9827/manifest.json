@@ -1,0 +1,12 @@
+{
+  "pin": "eac9827e6ba2fc646377de0ab41ba2c8f7bb9668",
+  "sha256": {
+    "test_ep_low_latency.py": "c44c69b98c0a50aa4adf60e60929f4e12b32b50df5b0243f5bb952c954f005e1",
+    "test_dispatch.py": "111961fe74ef54455675714422ca5889e3e2ee9642db6a004cde1b42d749391b",
+    "ep16_smooth_reference.py": "bba8bd09974df600bf36608b98f6c951e9590cd6180faa72e072ea99643e5654",
+    "test_ep16_smooth_reference.py": "1923aedd081a0721c3020ff43c7ceec6165a44e8c019cc66ff54e6bc99aa5e39",
+    "test_notify.py": "ff2be8b1969dcab0ad5abbb84a1c812e3c80c16809fb23a5cd1b1cf7d4df1466",
+    "combine_cases.py": "3e9764b97efe33b696e570914dca43a11b16ee08a051adec258f59ab79323f55",
+    "notify_profile.py": "5b7185c7452bfef991beab54229bd025fb146bd8fe21fe7670a4d952b59df16f"
+  }
+}
