@@ -116,7 +116,7 @@ def main():
         "--do-cpu-sync", "0", "--dispatch-only", "--skip-perf-test",
         "--correctness-repeats", "2",
         "--master-addr", "127.0.0.1", "--master-port", "29531",
-        "--shmem-ip-port", "127.0.0.1:29532",
+        "--shmem-ip-port", "tcp://127.0.0.1:29532",
         "--output-dir", d0_dir, "--run-name", "d0-bs32",
     ]
     d0_res = run_step("d0_st", d0_cmd, env_d0, timeout=420)
@@ -134,7 +134,7 @@ def main():
         "--out", out_json,
         "--master-addr", "127.0.0.1",
         "--master-port", "29541",
-        "--shmem-endpoint", "127.0.0.1:29542",
+        "--shmem-endpoint", "tcp://127.0.0.1:29542",
     ]
     w_res = run_step("combine_worker", w_cmd, env_d1, timeout=900)
     worker_data = None
