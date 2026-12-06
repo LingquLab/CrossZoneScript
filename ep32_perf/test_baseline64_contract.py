@@ -1,5 +1,6 @@
 import pathlib
 import unittest
+from unittest.mock import patch
 from baseline64_contract import validate
 
 SOURCE = pathlib.Path(__file__).with_name('fused_c939_baseline64_perf_remote.py').read_text()
@@ -7,6 +8,10 @@ SOURCE = pathlib.Path(__file__).with_name('fused_c939_baseline64_perf_remote.py'
 class ActualDriverContract(unittest.TestCase):
     def test_actual_driver(self):
         self.assertEqual(validate(SOURCE,64,'expert')['num_tokens'],64)
+    def test_windows_runner_remote_posix_paths(self):
+        with patch('baseline64_contract.pathlib.Path', pathlib.PureWindowsPath):
+            result=validate(SOURCE,64,'expert')
+        self.assertEqual(result['target'], '/root/deepep-build-validation/probe-quant-fused-c93976d-baseline-perf-bs64-host79-20261206-v2/expert/group-BS64')
     def test_old_broad_replace_bug(self):
         bad=SOURCE.replace('compact-sender-fusion-00c508b-parent-perf-bs32-', 'compact-sender-fusion-00c508b-parent-baseline-perf-bs64-')
         with self.assertRaises(AssertionError):validate(bad,64,'expert')

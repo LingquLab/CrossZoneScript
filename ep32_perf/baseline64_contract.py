@@ -1,6 +1,7 @@
 """CPU preflight of the actual remote source, before any SSH or device action."""
 import ast
 import pathlib
+from types import SimpleNamespace
 
 TARGET = '/root/deepep-build-validation/probe-quant-fused-c93976d-baseline-perf-bs64-host79-20261206-v2/expert/group-BS64'
 PARENT = '/root/deepep-build-validation/compact-sender-fusion-00c508b-parent-perf-bs32-host79-20261206-v1/expert/group-BS32/dispatch-state.json'
@@ -24,12 +25,12 @@ def validate(source, batch, mode):
                     assignments.setdefault(target.id, node.value)
     def value(name, env):
         return eval(compile(ast.Expression(assignments[name]), '<driver-contract>', 'eval'), {}, env)
-    env = dict(pathlib=pathlib, MODE=mode, BATCH=batch)
+    env = dict(pathlib=SimpleNamespace(Path=pathlib.PurePosixPath), MODE=mode, BATCH=batch)
     env['MATRIX'] = value('MATRIX', env)
     target = value('TARGET', env)
     assert str(target) == TARGET, 'BS64 target path drift'
     assert str(value('parent_perf', env)) == PARENT, 'Existing BS32 admission path drift'
-    env.update(build={'python': '/cpu-test/python'}, R=target, testdir=pathlib.Path('/cpu-test/tests'), B=batch,
+    env.update(build={'python': '/cpu-test/python'}, R=target, testdir=pathlib.PurePosixPath('/cpu-test/tests'), B=batch,
                master=12345, shmem=23456, output=target/'outputs', name='cpu-contract')
     args = value('args', env)
     expected = {'--num-tokens':'64', '--num-max-tokens-per-rank':'256', '--num-processes':'16',
