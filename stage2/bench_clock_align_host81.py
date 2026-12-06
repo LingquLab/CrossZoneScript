@@ -55,6 +55,8 @@ def main():
                 (here / "npu_bench_combine_clock_align.py").read_text(encoding="utf-8"))
 
     cmd = f"DEEPEP_UBX_EP16_COMBINE_OPT_MASK={OPT_MASK} python3 {REMOTE_ROOT}/bench-scripts/remote_bench_clock_align_host81.py"
+    if "--with-dispatch" in sys.argv:
+        cmd += " --with-dispatch"
     p = subprocess.run([*pref, cmd], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=1700)
     if p.returncode == 0 and p.stdout.strip():
         line = p.stdout.strip().splitlines()[-1]

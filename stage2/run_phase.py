@@ -42,6 +42,9 @@ try:
         for key in ['pre','post','combine','disp_d0','disp_d1','combine_err','disp_d0_err','disp_d1_err']:
             if key in raw:status[key] = raw[key]
         assert raw['status'] == 'PASS'
+        assert set(raw['combine']) == {mode + '_bs' + str(bs) for mode in ['v0','v1','v2'] for bs in [32,64,128]}
+        if args.get('with_dispatch'):
+            assert set(raw['disp_d0']) == set(raw['disp_d1']) == {'bs32','bs64','bs128'}
     passed = True
 except Exception as exc:
     passed = False
