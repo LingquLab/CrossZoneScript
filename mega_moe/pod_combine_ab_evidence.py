@@ -47,7 +47,14 @@ print(json.dumps({'read_only':True,'npu_work_started':False,'logs':reports,'outp
         stdin.close()
         raw, errors = out.read(24001), err.read(4097)
         assert out.channel.recv_exit_status() == 0 and not errors and len(raw) <= 24000
-        print(json.dumps(json.loads(raw)), flush=True)
+        report = json.loads(raw)
+        if options['case'].endswith('bs32-v2'):
+            root = Path.cwd() / 'urma-bench/combine-ab/run-bs32-v2'
+            for name in ('stdout.json', 'release.json'):
+                path = root / name
+                if path.is_file():
+                    report['saved_' + name] = json.loads(path.read_text())
+        print(json.dumps(report), flush=True)
     finally:
         for client in clients.values():
             client.close()
