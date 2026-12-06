@@ -103,9 +103,23 @@ def main():
     archive, digest = runner.bundle(hosts[0], lambda source, bootstrap: None)
     secret = password()
     t0 = time.monotonic()
-    with ThreadPoolExecutor(max_workers=8) as pool:
-        jobs = [pool.submit(runner.execute, host, secret, prepare_node, index, archive, digest)
-                for index, host in enumerate(hosts)]
+
+    def build_one(index, host):
+        last_err = None
+        for attempt in range(1, 4):
+            try:
+                res = runner.execute(host, secret, prepare_node, index, archive, digest)
+                if res.get("exit") == 0:
+                    return res
+                last_err = res
+            except Exception as exc:
+                last_err = {"exit": -1, "error": f"{type(exc).__name__}: {exc}", "attempt": attempt}
+            if attempt < 3:
+                time.sleep(2 * attempt)
+        return last_err
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        jobs = [pool.submit(build_one, index, host) for index, host in enumerate(hosts)]
         results = [job.result() for job in jobs]
     elapsed = round(time.monotonic() - t0, 2)
     summary = {
