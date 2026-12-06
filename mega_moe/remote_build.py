@@ -12,7 +12,8 @@ import tarfile
 
 def main():
     root = Path(sys.argv[1]).resolve()
-    sgl = sys.argv[2:] == ["sgl"]
+    hybrid = sys.argv[2:] == ["hybrid"]
+    sgl = hybrid or sys.argv[2:] == ["sgl"]
     manifest = json.loads((root / "source-manifest.json").read_text())
     result = {"revision": manifest["revision"], "tree": manifest["tree"], "status": "FAIL", "builds": []}
     stage = "source_verification"
@@ -57,7 +58,8 @@ def main():
                 commands.extend([
                     ("sgl-configure", ["cmake", "-S", str(bench), "-B", str(bench_build),
                                        f"-DTILEXR_INSTALL={install}"], 90),
-                    ("sgl-build", ["cmake", "--build", str(bench_build), "--target", "urma_bench", "-j8"], 240),
+                    ("sgl-build", ["cmake", "--build", str(bench_build), "--target",
+                                   "urma_hybrid_bench" if hybrid else "urma_bench", "-j8"], 240),
                 ])
             for name, argv, budget in commands:
                 stage = mode + ":" + name
@@ -73,8 +75,11 @@ def main():
                     raise RuntimeError("BUILD_STAGE_FAILED")
             stage = mode + ":installed_artifacts"
             if sgl:
-                files = ["install-off", "sgl-build/urma_bench", "sgl-build/urma_coalesce_kernel.o",
+                files = ["install-off", "sgl-build/" + ("urma_hybrid_bench" if hybrid else "urma_bench"),
+                         "sgl-build/" + ("urma_hybrid_kernel.o" if hybrid else "urma_coalesce_kernel.o"),
                          "source/tools/urma_coalesce_bench/run.py"]
+                if hybrid:
+                    files.append("source/tools/urma_coalesce_bench/run_hybrid_dispatch.py")
                 paced = "source/tools/urma_coalesce_bench/run_paced_batch.py"
                 if (root / paced).is_file():
                     files.append(paced)
