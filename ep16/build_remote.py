@@ -8,9 +8,14 @@ import sys
 
 REVISION = '79daabf033849b4ca06510b3cda36d8f2ccd51ec'
 root = Path('/root/deepep-build-validation/ep16-combine-79daabf-b563-v1')
-assert not root.exists(), 'Task root already exists; inspect receipt instead of replaying build'
-root.mkdir()
-state = {'revision': REVISION, 'host': '90.90.93.81', 'root': str(root), 'status': 'STARTED', 'device_launch': False}
+state = json.loads((root / 'build-result.json').read_text())
+assert state['revision'] == REVISION and state['status'] == 'FAILED'
+assert state['stage'] == 'native-wheel' and not state['device_launch']
+assert any('DEEPEP_NPU_ARCH must be Ascend950' in line for line in state.get('failure_excerpt', []))
+(root / 'build-result-initial-failure.json').write_text(json.dumps(state, indent=2))
+state.pop('failure_excerpt', None)
+state.pop('error', None)
+state.update(status='RESUMING', recovery='Set process-local DEEPEP_NPU_ARCH=Ascend950; resume native-wheel only')
 
 def save():
     (root / 'build-result.json').write_text(json.dumps(state, indent=2))
@@ -30,27 +35,19 @@ def run(stage, argv, timeout, cwd=None, env=None):
 try:
     env_script = Path('/root/deepep-build-validation/polish-host81-frozenA-env-v1/environment.sh')
     assert env_script.is_file()
-    base_python = '/home/miniforge3/envs/tyf_py311/bin/python'
     source = root / 'source'
-    git_env = dict(os.environ, GIT_TERMINAL_PROMPT='0')
-    run('git-init', ['git', 'init', str(source)], 15, env=git_env)
-    run('git-origin', ['git', 'remote', 'add', 'origin', 'https://github.com/qizhiliu0639/DeepEP.git'], 15, source, git_env)
-    run('git-fetch', ['git', 'fetch', '--depth=1', 'origin', REVISION], 120, source, git_env)
-    run('git-checkout', ['git', 'checkout', '--detach', REVISION], 30, source, git_env)
     assert subprocess.check_output(['git', '-C', str(source), 'rev-parse', 'HEAD'], text=True).strip() == REVISION
-    run('git-dependencies', ['git', 'submodule', 'update', '--init', '--depth=1', 'third-party/deep_jit', 'third-party/fmt'], 240, source, git_env)
-    state['dependency_revisions'] = {name: subprocess.check_output(['git', '-C', str(source / 'third-party' / name), 'rev-parse', 'HEAD'], text=True).strip() for name in ['deep_jit', 'fmt']}
-    run('venv', [base_python, '-m', 'venv', '--system-site-packages', str(root / 'runtime')], 90)
+    assert not subprocess.check_output(['git', '-C', str(source), 'status', '--porcelain', '--untracked-files=no'], text=True).strip()
     py = str(root / 'runtime/bin/python')
+    assert Path(py).is_file()
     wheels = root / 'wheels'
-    wheels.mkdir()
-    (root / 'jit-cache').mkdir()
+    assert not list(wheels.glob('*.whl')), 'Unexpected completed wheel; inspect before any rebuild'
     # Source only known process-local environment and override task outputs.
     import shlex
-    prefix = 'set -eo pipefail\nsource ' + shlex.quote(str(env_script)) + ' >/dev/null\nexport EP_JIT_CACHE_DIR=' + shlex.quote(str(root / 'jit-cache')) + '\nexport CMAKE_BUILD_PARALLEL_LEVEL=4\nulimit -Sn 65536\n'
+    prefix = 'set -eo pipefail\nsource ' + shlex.quote(str(env_script)) + ' >/dev/null\nexport EP_JIT_CACHE_DIR=' + shlex.quote(str(root / 'jit-cache')) + '\nexport DEEPEP_NPU_ARCH=Ascend950\nexport CMAKE_BUILD_PARALLEL_LEVEL=4\nulimit -Sn 65536\n'
     def shell(stage, args, timeout, cwd=None):
         run(stage, ['bash', '-c', prefix + shlex.join(args)], timeout, cwd)
-    shell('native-wheel', [py, '-m', 'pip', 'wheel', '--no-deps', '--no-build-isolation', '--no-cache-dir', '--wheel-dir', str(wheels), '.'], 900, source)
+    shell('native-wheel-arch950', [py, '-m', 'pip', 'wheel', '--no-deps', '--no-build-isolation', '--no-cache-dir', '--wheel-dir', str(wheels), '.'], 900, source)
     found = list(wheels.glob('*.whl'))
     assert len(found) == 1
     wheel = found[0]
