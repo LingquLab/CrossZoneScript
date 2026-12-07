@@ -100,8 +100,11 @@ if legacy_dir.exists() and legacy_dir != share_root:
 def run(cmd, cwd=None, timeout=600):
     p = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, timeout=timeout)
     if p.returncode != 0:
-        tail = ((p.stdout or '') + '\n' + (p.stderr or '')).splitlines()[-25:]
-        raise RuntimeError(json.dumps({'cmd': cmd[:5], 'rc': p.returncode, 'tail': tail}))
+        lines = ((p.stdout or '') + '\n' + (p.stderr or '')).splitlines()
+        errs = [ln for ln in lines if 'error:' in ln.lower() or 'fatal error' in ln.lower() or 'not found' in ln.lower() or 'command' in ln.lower() and 'failed' in ln.lower()]
+        tail = lines[-12:]
+        print(json.dumps({'status': 'FAIL', 'cmd': cmd[:4], 'rc': p.returncode, 'errs': errs[-8:], 'tail': tail}, ensure_ascii=False))
+        sys.exit(2)
     return p.stdout
 
 # 1. Unpack / update main repo from uploaded bundle
@@ -450,7 +453,7 @@ print('OK')
 
         # 2. Bundle & SFTP repo + submodules from green machine to /mnt/share on node 0, then unpack & package
         with ssh_connect(ctrl_idx, hosts, user, password, attempts=3) as client:
-            bundle_sizes = build_and_upload_bundles(client, repo_url, upstream_url, revisions)
+            bundle_sizes = {} if options.get("skip_upload") else build_and_upload_bundles(client, repo_url, upstream_url, revisions)
             cmd = shlex.join([
                 "python3", "-c", UNPACK_AND_PREPARE_PY,
                 SHARE_ROOT, REPO_DIR, RESULTS_DIR, PY_WRAPPER, json.dumps(revisions), CONTAINER_NAME,
