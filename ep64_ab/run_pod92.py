@@ -572,6 +572,8 @@ def worker(local_rank, args):
     records = {}
     for bs in bs_list:
         pol = policies[bs]
+        torch.npu.synchronize()
+        dist.barrier(group)
         case.buffer.destroy()
         case.combine_urma = pol.combine_urma
         case.buffer = deep_gemm.SymmBuffer(group, E, bs, topk, H, I, num_shared_experts=shared, base=bases[pol.union_sync])
@@ -582,8 +584,11 @@ def worker(local_rank, args):
             seed_offset = r % 2
             case.create_inputs(bs, seed_offset=seed_offset)
             case.y.fill_(float('nan'))
+            torch.npu.synchronize()
+            dist.barrier(group)
             out = case.run_fused(stats, use_rms_norm=False, low_latency=True)
             torch.npu.synchronize()
+            dist.barrier(group)
             u16 = out.cpu().view(torch.uint16).numpy()
             f32 = out.float().cpu()
             n_nan = int(torch.isnan(f32).sum().item())
