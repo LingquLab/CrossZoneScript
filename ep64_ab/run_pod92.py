@@ -294,19 +294,21 @@ def prepare(args, output):
     snap = pathlib.Path(lp.read_text().splitlines()[-1])
     if snap.parent != cache or not re.fullmatch(revision + r'-[0-9a-f]{64}', snap.name):
         raise RuntimeError('Unexpected snapshot path')
+    q_snap, q_parent = shlex.quote(str(snap)), shlex.quote(str(snap.parent))
     arc = output / 'snapshot.tar.gz'
     subprocess.run(['docker', 'cp', f'{cname}:{snap}.tar.gz', str(arc)], check=True, timeout=90)
-    q_snap, q_parent = shlex.quote(str(snap)), shlex.quote(str(snap.parent))
 
     def sync(item):
         rk, host = item
         if rk:
-            inst = (f'set -eu; if test -d {q_snap}; then exit; fi; mkdir -p {q_parent}; '
-                    f'tmp=$(mktemp -d {q_parent}/.receive.XXXXXXXX); '
-                    'trap \'rm -rf -- "$tmp"\' EXIT; tar -xzf - -C "$tmp"; '
-                    f'mv -T "$tmp" {q_snap} || test -d {q_snap}')
-            with arc.open('rb') as st:
-                subprocess.run(shell(host, inst, local=False), stdin=st, check=True, timeout=120)
+            chk_dir = subprocess.run(shell(host, f'test -d {q_snap}', local=False), timeout=30)
+            if chk_dir.returncode != 0:
+                inst = (f'set -eu; mkdir -p {q_parent}; '
+                        f'tmp=$(mktemp -d {q_parent}/.receive.XXXXXXXX); '
+                        'trap \'rm -rf -- "$tmp"\' EXIT; tar -xzf - -C "$tmp"; '
+                        f'mv -T "$tmp" {q_snap} || test -d {q_snap}')
+                with arc.open('rb') as st:
+                    subprocess.run(shell(host, inst, local=False), stdin=st, check=True, timeout=120)
         chk = (f'source {env_file} && cd {q_snap} && export PYTHONPATH="$PWD${{PYTHONPATH:+:$PYTHONPATH}}" && '
                + shlex.join(['timeout', '60', py_bin, '-c',
                              'import pathlib, deep_gemm; assert pathlib.Path(deep_gemm._C.__file__).resolve().parent == pathlib.Path.cwd() / "deep_gemm"']))
