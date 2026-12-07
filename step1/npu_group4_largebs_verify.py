@@ -81,12 +81,19 @@ def model_error(actual,golden):
  return dict(max_abs=float(diff.max().item()),max_relative_nonzero=relative,min_cosine=float(cos.min().item()),max_normalized_l2=None if zero_mismatch else norm,zero_golden_nonzero_output=zero_mismatch)
 
 def worker(rank,args):
- import torch,torch_npu,deep_ep
+ print('[VERIFY_BOOT] rank='+str(rank)+' stage=entry',flush=True)
+ import torch,deep_ep
  from deep_ep._store import StoreGroup
- torch.npu.set_device(rank);torch.set_num_threads(1)
- os.environ.update(RANK=str(rank),WORLD_SIZE='16',MASTER_ADDR='127.0.0.1',MASTER_PORT='30801',DEEPEP_SHMEM_ENDPOINT='tcp://127.0.0.1:30802',DEEPEP_LL_BACKEND='rdma',DEEPEP_UBX_EP16_COMBINE_META='1',DEEPEP_UBX_EP16_COMBINE_PATH='group4_fast',DEEPEP_UBX_EP16_COMBINE_MODE='v2')
- group=StoreGroup.from_env(timeout=120,standalone=True,namespace='group4_fast_verify');buf=None;results={}
+ torch.set_num_threads(1)
+ print('[VERIFY_BOOT] rank='+str(rank)+' stage=imports',flush=True)
+ os.environ.update(RANK=str(rank),WORLD_SIZE='16',MASTER_ADDR='127.0.0.1',MASTER_PORT=os.environ.get('EP16_VERIFY_MASTER_PORT','30801'),DEEPEP_SHMEM_ENDPOINT=os.environ.get('EP16_VERIFY_SHMEM_ENDPOINT','tcp://127.0.0.1:30802'),DEEPEP_LL_BACKEND='rdma',DEEPEP_UBX_EP16_COMBINE_META='1',DEEPEP_UBX_EP16_COMBINE_PATH='group4_fast',DEEPEP_UBX_EP16_COMBINE_MODE='v2')
+ group=StoreGroup.from_env(timeout=120,standalone=True,namespace=os.environ.get('EP16_VERIFY_NAMESPACE','group4_fast_verify'));buf=None;results={}
  try:
+  print('[VERIFY_BOOT] rank='+str(rank)+' stage=store_ready',flush=True)
+  import torch_npu
+  torch.npu.set_device(rank)
+  print('[VERIFY_BOOT] rank='+str(rank)+' stage=device_ready',flush=True)
+  group.barrier('device_ready')
   buf=deep_ep.ElasticBuffer(group=group,num_bytes=8<<30,num_max_tokens_per_rank=512,hidden=0,num_topk=0,explicitly_destroy=True,num_cpu_timeout_secs=120,use_1g_huge_pages=False)
   def check(name,bs,routes,cpu_sync=False):
    os.environ['DEEPEP_UBX_EP16_COMBINE_PATH']='group4_fast'
