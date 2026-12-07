@@ -51,7 +51,7 @@ def main():
 
     setup = ('set -eo pipefail; source /usr/local/Ascend/cann-9.3.0/set_env.sh; '
              'export ASCEND_HOME_PATH=/usr/local/Ascend/cann-9.3.0; '
-             'export PYTHONPATH='+shlex.quote(str(root/'source'))+'; '
+             'export PYTHONPATH='+shlex.quote(str(root/'source')+':'+str(root/'python-packages'))+'; '
              'export LD_LIBRARY_PATH='+shlex.quote(str(root/'runtime-libs'))+':"${LD_LIBRARY_PATH:-}"; '
              'export DG_JIT_CACHE_DIR='+shlex.quote(str(root/'jit'))+'; '
              'export OMP_NUM_THREADS=1 ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7; '
@@ -74,9 +74,49 @@ def main():
             run(['docker','exec',original,'mkdir','-p',str(root)])
             run(['docker','exec',original,'python3','-c',libcode],90)
             run(['docker','cp',original+':'+str(root/'runtime-libs.tar.gz'),str(root/'runtime-libs.tar.gz')],90)
+            # Reuse the exact TileLang/Ascend dependency closure from the working
+            # source container, without changing the target container installation.
+            package_code = r"""import importlib.metadata as m, importlib.util, json, pathlib, tarfile
+from packaging.requirements import Requirement
+from packaging.utils import canonicalize_name
+mapping=m.packages_distributions()
+queue=list(mapping.get('tilelang',[]))
+assert queue, 'TILELANG_DISTRIBUTION_UNKNOWN'
+seen=set(); files={}; versions={}
+while queue:
+ name=queue.pop()
+ key=canonicalize_name(name)
+ if key in seen or key in ('torch','torch-npu','numpy'): continue
+ seen.add(key)
+ d=m.distribution(name); versions[key]=d.version
+ for item in d.files or []:
+  rel=pathlib.PurePosixPath(str(item))
+  if rel.is_absolute() or '..' in rel.parts or rel.suffix=='.pyc': continue
+  path=pathlib.Path(d.locate_file(item))
+  if path.is_file(): files[str(rel)]=path
+ for text in d.requires or []:
+  req=Requirement(text)
+  if req.marker is None or req.marker.evaluate({'extra':''}): queue.append(req.name)
+spec=importlib.util.find_spec('tilelang')
+assert spec and spec.submodule_search_locations
+package=pathlib.Path(next(iter(spec.submodule_search_locations)))
+for p in package.rglob('*'):
+ if p.is_file() and p.suffix!='.pyc': files['tilelang/'+str(p.relative_to(package))]=p
+with tarfile.open(ARCHIVE,'w:gz',dereference=True) as tar:
+ for rel,path in sorted(files.items()): tar.add(path,arcname=rel,recursive=False)
+pathlib.Path(MANIFEST).write_text(json.dumps(versions))
+"""
+            package_code = ('ARCHIVE='+repr(str(root/'python-packages.tar.gz'))+'\nMANIFEST='+
+                            repr(str(root/'python-packages.json'))+'\n'+package_code)
+            run(['docker','exec',original,'python3','-c',package_code],120)
+            for file in ('python-packages.tar.gz','python-packages.json'):
+                run(['docker','cp',original+':'+str(root/file),str(root/file)],90)
+            report['python_dependencies']=json.loads((root/'python-packages.json').read_text())
             with tarfile.open(root/'artifacts.tar.gz','w:gz') as t:
                 t.add(target,arcname='binary/'+target.name)
                 t.add(root/'runtime-libs.tar.gz',arcname='runtime-libs.tar.gz')
+                t.add(root/'python-packages.tar.gz',arcname='python-packages.tar.gz')
+                t.add(root/'python-packages.json',arcname='python-packages.json')
             report.update(binary=target.name,artifacts_sha256=hashlib.sha256((root/'artifacts.tar.gz').read_bytes()).hexdigest())
         elif action=='prepare':
             for archive,key in (('source.tar','source_sha256'),('artifacts.tar.gz','artifacts_sha256')):
@@ -84,6 +124,7 @@ def main():
             extract(root/'source.tar',root/'source')
             extract(root/'artifacts.tar.gz',root/'artifact')
             extract(root/'artifact/runtime-libs.tar.gz',root/'runtime-libs')
+            extract(root/'artifact/python-packages.tar.gz',root/'python-packages')
             binaries=list((root/'artifact/binary').glob('_C*.so'))
             assert len(binaries)==1
             import shutil
