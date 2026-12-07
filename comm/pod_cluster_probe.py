@@ -44,6 +44,10 @@ def main(args):
         rows = list(pool.map(one, enumerate(hosts)))
     report = dict(scope='collect bounded per-node diagnostic observations; no readiness PASS or kernel launch',
                   nodes=rows, all_64_idle=all(r['all_eight_idle'] for r in rows))
+    saved = Path.cwd() / 'comm-compile-d19cb3633279' / 'summary.json'
+    if saved.is_file():
+        previous = json.loads(saved.read_text(encoding='utf-8'))
+        report['saved_compile'] = {k:previous.get(k) for k in ('revision','status','failure_stage','error_type','remote_root','remote')}
     Path(args['__result_file'] if '__result_file' in args else 'pod-cluster-readiness.json').write_text(json.dumps(report, indent=2))
     print(json.dumps(report))
     # Completion means all eight observations were collected, including explicit failures.
