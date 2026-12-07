@@ -107,17 +107,28 @@ def main(args):
         git(['archive','--format=tar','--output='+str(source),revision],repo)
         source_sha=hashlib.sha256(source.read_bytes()).hexdigest()
         stage='runtime_artifacts'
-        exported=call(0,'export',budget=240)
+        if args.get('reuse_artifacts'):
+            previous=json.loads((work/'summary.json').read_text())
+            assert previous['revision']==revision and previous['binary_revision']==compiled
+            exported=previous['export']
+            assert exported['status']=='PASS'
+            report['artifacts_reused']=True
+        else:
+            exported=call(0,'export',budget=240)
+            assert exported['status']=='PASS'
+            copy(0,download=True)
         report['export']=exported
-        assert exported['status']=='PASS'
-        copy(0,download=True)
         artifact_sha=hashlib.sha256((work/'artifacts.tar.gz').read_bytes()).hexdigest()
         assert artifact_sha==exported['artifacts_sha256']
         stage='deploy'
         def prepare(i):
             # A gate call also creates this task's empty directory before SCP.
-            gate=call(i,'gate')
-            if gate['status']!='PASS': return gate
+            deadline=time.monotonic()+120
+            while True:
+                gate=call(i,'gate')
+                if gate['status']=='PASS': break
+                if time.monotonic()>=deadline or 'indeterminate' in gate.get('devices',[]): return gate
+                time.sleep(5)
             try: copy(i,[source,work/'artifacts.tar.gz'])
             except Exception as exc: return dict(node=i,status='FAIL',action='copy',error_type=type(exc).__name__)
             return call(i,'prepare',dict(source_sha256=source_sha,artifacts_sha256=artifact_sha),budget=180)
