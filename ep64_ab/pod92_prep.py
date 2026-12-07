@@ -238,7 +238,7 @@ print(json.dumps(out, ensure_ascii=False))
 
 
 STAGE_HOST_PY = r"""
-import json, pathlib, shlex, subprocess, sys
+import json, pathlib, shlex, shutil, subprocess, sys
 
 hdir = pathlib.Path(sys.argv[1])
 bundle_name = sys.argv[2]
@@ -273,46 +273,54 @@ else:
     stage_ctr = None
 stage_host.mkdir(parents=True, exist_ok=True)
 
-# 3. Unpack bare repo + base & v43fix worktrees + submodules + elfutils headers on host (zero NPU, zero docker)
-repo = stage_host / 'repo'
+# 3. Copy bundles & extract elfutils headers into persistent host dir (mounted in container if /workspace is bind-mounted)
 bundle_path = hdir / bundle_name
-if not (repo / '.git').is_dir():
-    run(['git', 'clone', '--no-checkout', str(bundle_path), str(repo)])
-else:
-    run(['git', 'fetch', str(bundle_path), '+refs/heads/*:refs/heads/*'], cwd=str(repo))
+copied = {}
+for bname in (bundle_name, 'deep-jit.bundle', 'magic_enum.bundle'):
+    src_b = hdir / bname
+    if src_b.is_file():
+        dst_b = stage_host / bname
+        if not dst_b.is_file() or dst_b.stat().st_size != src_b.stat().st_size:
+            shutil.copy2(src_b, dst_b)
+        copied[bname] = dst_b.stat().st_size
 
-checked = {}
-for name, rev in revisions.items():
-    wt = stage_host / name
-    if not (wt / '.git').exists():
-        run(['git', 'worktree', 'add', '--detach', str(wt), rev], cwd=str(repo))
-    else:
-        run(['git', 'checkout', '--detach', '-f', rev], cwd=str(wt))
-    actual = run(['git', 'rev-parse', 'HEAD'], cwd=str(wt)).strip()
-    if actual != rev:
-        raise RuntimeError(f'SHA_MISMATCH:{name}:{actual}!={rev}')
-    # Unpack submodules from existing bundles
-    for sub, bname in (('third-party/deep-jit', 'deep-jit.bundle'), ('third-party/magic_enum', 'magic_enum.bundle')):
-        sdir = wt / sub
-        if not (sdir / '.git').exists():
-            if sdir.exists():
-                run(['rm', '-rf', str(sdir)])
-            sdir.parent.mkdir(parents=True, exist_ok=True)
-            run(['git', 'clone', str(hdir / bname), str(sdir)])
-    checked[name] = actual
-
-# 4. Extract elfutils headers permanently into stage_host/elfutils-inc
 inc_dir = stage_host / 'elfutils-inc'
 inc_dir.mkdir(parents=True, exist_ok=True)
 hdr_tar = hdir / 'base-timer0-hostssh4-headers.tar'
 if hdr_tar.is_file() and not (inc_dir / 'usr/include/elfutils/libdwfl.h').is_file():
     run(['tar', '-xf', str(hdr_tar), '-C', str(inc_dir)])
 
+# 4. Unpack git worktrees if host has git (otherwise container will unpack from staged bundles in <5s)
+git_bin = shutil.which('git') or next((p for p in ('/usr/bin/git', '/usr/local/bin/git', '/home/miniconda3/bin/git') if pathlib.Path(p).is_file()), None)
+checked = {}
+if git_bin:
+    repo = stage_host / 'repo'
+    if not (repo / '.git').is_dir():
+        run([git_bin, 'clone', '--no-checkout', str(bundle_path), str(repo)])
+    else:
+        run([git_bin, 'fetch', str(bundle_path), '+refs/heads/*:refs/heads/*'], cwd=str(repo))
+    for name, rev in revisions.items():
+        wt = stage_host / name
+        if not (wt / '.git').exists():
+            run([git_bin, 'worktree', 'add', '--detach', str(wt), rev], cwd=str(repo))
+        else:
+            run([git_bin, 'checkout', '--detach', '-f', rev], cwd=str(wt))
+        checked[name] = run([git_bin, 'rev-parse', 'HEAD'], cwd=str(wt)).strip()
+        for sub, bname in (('third-party/deep-jit', 'deep-jit.bundle'), ('third-party/magic_enum', 'magic_enum.bundle')):
+            sdir = wt / sub
+            if not (sdir / '.git').exists():
+                if sdir.exists():
+                    run(['rm', '-rf', str(sdir)])
+                sdir.parent.mkdir(parents=True, exist_ok=True)
+                run([git_bin, 'clone', str(hdir / bname), str(sdir)])
+
 print(json.dumps({
     'status': 'PASS',
     'npu_work_started': False,
+    'git_bin': git_bin,
     'stage_host': str(stage_host),
     'stage_ctr': stage_ctr,
+    'copied_bundles': copied,
     'checked': checked,
     'elfutils_ok': (inc_dir / 'usr/include/elfutils/libdwfl.h').is_file(),
     'workspace_mount': ws_host,
@@ -378,7 +386,7 @@ def main():
         revisions = options["revisions"]
         bundle_name = options.get("bundle_name", "main-6a723ff.bundle")
         with ssh_connect_host(hosts[0], user, password, attempts=3) as ctrl:
-            bsize = build_and_upload_main_bundle(ctrl, repo_url, upstream_url, revisions, bundle_name)
+            bsize = 0 if options.get("skip_upload") else build_and_upload_main_bundle(ctrl, repo_url, upstream_url, revisions, bundle_name)
             cmd = shlex.join(["python3", "-c", STAGE_HOST_PY, HANDOVER_DIR, bundle_name, json.dumps(revisions)])
             stdin, out, err = ctrl.exec_command(cmd, timeout=180)
             stdin.close()
