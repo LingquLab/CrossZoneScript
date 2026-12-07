@@ -10,7 +10,7 @@ import shlex
 from ssh_util import load_pod_credentials, ssh_connect
 
 PROBE_PY = r"""
-import glob, json, os, pathlib, re, subprocess, sys
+import glob, json, os, pathlib, re, shlex, subprocess, sys
 
 cname = sys.argv[1]
 out_dir = sys.argv[2]
