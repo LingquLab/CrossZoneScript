@@ -9,14 +9,26 @@ import shlex
 from ssh_util import load_pod_credentials, ssh_connect
 
 REMOTE_READ_PY = r"""
-import csv, json, pathlib, sys
+import csv, json, pathlib, re, sys
 
 log_prefix = sys.argv[1]
 run_tag = sys.argv[2]
-max_lines = int(sys.argv[3])
+max_lines = min(int(sys.argv[3]), 20)
 base = pathlib.Path('/var/tmp/deepep-test-20261203/megamoe-ep64-results')
 log_path = base / f'{log_prefix}-{run_tag}.log'
 diag_path = base / f'{log_prefix}-{run_tag}.diag.json'
+
+def clean(line):
+    s = re.sub(r'[^A-Za-z0-9_.:/\-+=\s,()\[\]]+', ' ', line).strip()
+    return re.sub(r'\s+', ' ', s)[:160]
+
+def pick_errors(lines, limit):
+    pat = re.compile(r'error|fail|assert|timeout|exception|traceback|fatal|mismatch|abort', re.I)
+    hits = [clean(l) for l in lines if pat.search(l)]
+    if hits:
+        return hits[-limit:]
+    return [clean(l) for l in lines[-min(limit, 8):]]
+
 report = {
     'log_prefix': log_prefix,
     'run_tag': run_tag,
@@ -25,13 +37,17 @@ report = {
 }
 if diag_path.is_file():
     try:
-        report['diag'] = json.loads(diag_path.read_text(errors='replace'))
+        d = json.loads(diag_path.read_text(errors='replace'))
+        report['diag_summary'] = {
+            k: d[k] for k in ('status', 'rc', 'branch', 'commit', 'timer', 'elapsed_s', 'waited_s', 'output_dir', 'rank_max_percentiles', 'timer_kernel_us_by_case')
+            if k in d
+        }
     except Exception:
-        report['diag_tail'] = diag_path.read_text(errors='replace').splitlines()[-max_lines:]
+        report['diag_parse_error'] = True
 if log_path.is_file():
     lines = log_path.read_text(errors='replace').splitlines()
     report['log_lines'] = len(lines)
-    report['log_tail'] = lines[-max_lines:]
+    report['log_errors'] = pick_errors(lines, max_lines)
     out_dir = None
     for line in lines:
         s = line.strip()
@@ -44,12 +60,13 @@ if log_path.is_file():
         if pct.is_file():
             with pct.open() as f:
                 report['rank_max_percentiles'] = list(csv.DictReader(f))
-        logs = {}
-        for lf in sorted(out_dir.glob('*.log'))[:6]:
+        worker_errs = {}
+        for lf in sorted(out_dir.glob('*.log'))[:3]:
             ls = lf.read_text(errors='replace').splitlines()
-            logs[lf.name] = ls[-min(max_lines, 30):]
-        report['dir_logs'] = logs
-print(json.dumps(report, ensure_ascii=False))
+            worker_errs[lf.name] = pick_errors(ls, min(max_lines, 10))
+        if worker_errs:
+            report['worker_errors'] = worker_errs
+print(json.dumps(report, ensure_ascii=False)[:4000])
 """
 
 
