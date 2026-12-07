@@ -32,7 +32,7 @@ with (workspace / 'prepare.log').open('wb') as log:
     assert run(['git', '-C', str(source), 'rev-parse', revision + '^{commit}'], 30).decode().strip() == revision
     archive = workspace / 'source.tar'
     run(['git', '-C', str(source), 'archive', '--format=tar', '-o', str(archive), revision, 'tools/unitest'], 30)
-    remote_archive = args['root'] + '/device-unitest.tar'
+    remote_archive = args['root'] + '/device-unitest-' + revision + '.tar'
     with archive.open('rb') as stream:
         run([*ssh, 'test ! -e ' + shlex.quote(remote_archive) + ' && cat > ' + shlex.quote(remote_archive)],
             60, stdin=stream)

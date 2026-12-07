@@ -19,7 +19,7 @@ phase = sys.argv[2]
 device_only = len(sys.argv) > 3 and sys.argv[3] == 'device'
 iterations = 100 if device_only else 300
 timing = 'acl_event_device' if device_only else 'acl_event'
-assert phase in ('smoke', 'matrix', 'report', 'recover', 'repair_smoke', 'recover_matrix')
+assert phase in ('smoke', 'matrix', 'report', 'recover', 'repair_smoke', 'recover_matrix', 'repair_device')
 manifest = json.loads((root / 'manifest.json').read_text())
 assert manifest['candidate_revision'] == 'df06465be776010e54add4ae13274900dbb2c3b4'
 work = root / 'hccl-compare'
@@ -31,6 +31,7 @@ for artifact in manifest['files'].values():
 install = root / ('device-install' if device_only else 'candidate-install')
 if device_only:
     device_manifest = json.loads((work / 'device-manifest.json').read_text())
+    install = Path(device_manifest['install'])
     assert device_manifest['kernel_sha256'] == manifest['files']['candidate']['kernel_sha256']
     for name, artifact in device_manifest['artifacts'].items():
         assert hashlib.sha256(Path(artifact['path']).read_bytes()).hexdigest() == artifact['sha256']
@@ -66,7 +67,7 @@ def occupancy():
 def task_processes():
     active = []
     prefixes = (str(install) + '/', str(root / 'baseline-install') + '/', str(binary),
-                str(root / 'candidate-install') + '/', str(root / 'device-install') + '/',
+                str(root / 'candidate-install') + '/', str(root / 'device-install'),
                 str(work / 'perf_runner.py'), str(work / 'perf_device_runner.py'))
     for process in Path('/proc').iterdir():
         if not process.name.isdigit() or int(process.name) == os.getpid():
@@ -300,6 +301,20 @@ def summary(status):
 
 
 try:
+    if phase == 'repair_device':
+        assert device_only and not task_processes(), 'Task processes still exist'
+        label = 'r0-p2048-sentinel'
+        assert list(state) == [label] and state[label]['reason'] == 'nonzero_exit'
+        folder = out / label
+        report = json.loads((folder / 'unitest/result.json').read_text())
+        assert 'aclrtStreamWaitEvent submission gate returned 107000' in report['error']
+        archive = out / 'interrupted' / (label + '-event-flag-' + uuid.uuid4().hex[:8])
+        archive.mkdir(parents=True)
+        (archive / 'point.json').write_text(json.dumps(state[label], indent=2) + '\n')
+        folder.rename(archive / 'output')
+        del state[label]
+        save()
+        phase = 'smoke'
     if phase == 'recover_matrix':
         archive_interruption()
         phase = 'matrix'

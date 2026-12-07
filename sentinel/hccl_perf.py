@@ -12,7 +12,7 @@ parser.add_argument('--args-file', required=True, type=Path)
 args = json.loads(parser.parse_args().args_file.read_text(encoding='utf-8'))
 key = Path(args['key'])
 assert key.is_file()
-assert args['phase'] in ('smoke', 'matrix', 'report', 'recover', 'repair_smoke', 'recover_matrix')
+assert args['phase'] in ('smoke', 'matrix', 'report', 'recover', 'repair_smoke', 'recover_matrix', 'repair_device')
 ssh = [shutil.which('ssh'), '-T', '-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=no',
        '-o', 'ConnectTimeout=12', '-o', 'ServerAliveInterval=15', '-i', str(key),
        '-p', str(args['port']), args['user'] + '@' + args['host']]
