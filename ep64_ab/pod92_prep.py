@@ -4,9 +4,12 @@ import argparse
 from concurrent.futures import ThreadPoolExecutor
 import json
 import logging
+import os
 from pathlib import Path
 import re
 import shlex
+import subprocess
+import tempfile
 import time
 
 from ssh_util import load_paramiko, load_pod_credentials
@@ -234,6 +237,129 @@ print(json.dumps(out, ensure_ascii=False))
 """
 
 
+STAGE_HOST_PY = r"""
+import json, pathlib, shlex, subprocess, sys
+
+hdir = pathlib.Path(sys.argv[1])
+bundle_name = sys.argv[2]
+revisions = json.loads(sys.argv[3])
+
+def run(cmd, cwd=None, timeout=120):
+    p = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, timeout=timeout)
+    if p.returncode != 0:
+        raise RuntimeError(f'cmd_failed:{cmd[:4]}:{p.returncode}:{(p.stderr or p.stdout)[-300:]}')
+    return p.stdout
+
+# 1. Read deepep_test mounts + entrypoint + hostssh4.py tail
+di = subprocess.run(['docker', 'inspect', 'deepep_test'], capture_output=True, text=True, timeout=15)
+mounts = {}
+entry = None
+if di.returncode == 0:
+    info = json.loads(di.stdout)[0]
+    for m in info.get('Mounts') or []:
+        mounts[m.get('Destination', '')] = m.get('Source', '')
+    entry = {'Entrypoint': info.get('Config', {}).get('Entrypoint'), 'Cmd': info.get('Config', {}).get('Cmd')}
+
+lp = hdir / 'base-timer0-hostssh4.py'
+hostssh4_tail = lp.read_text(errors='replace')[6500:] if lp.is_file() else ''
+
+# 2. Pick persistent host path mapped into container (/workspace if bind-mounted)
+ws_host = mounts.get('/workspace')
+if ws_host and pathlib.Path(ws_host).is_dir():
+    stage_host = pathlib.Path(ws_host) / 'megamoe_sentinel_v43_fix'
+    stage_ctr = '/workspace/megamoe_sentinel_v43_fix'
+else:
+    stage_host = hdir / 'staged_src'
+    stage_ctr = None
+stage_host.mkdir(parents=True, exist_ok=True)
+
+# 3. Unpack bare repo + base & v43fix worktrees + submodules + elfutils headers on host (zero NPU, zero docker)
+repo = stage_host / 'repo'
+bundle_path = hdir / bundle_name
+if not (repo / '.git').is_dir():
+    run(['git', 'clone', '--no-checkout', str(bundle_path), str(repo)])
+else:
+    run(['git', 'fetch', str(bundle_path), '+refs/heads/*:refs/heads/*'], cwd=str(repo))
+
+checked = {}
+for name, rev in revisions.items():
+    wt = stage_host / name
+    if not (wt / '.git').exists():
+        run(['git', 'worktree', 'add', '--detach', str(wt), rev], cwd=str(repo))
+    else:
+        run(['git', 'checkout', '--detach', '-f', rev], cwd=str(wt))
+    actual = run(['git', 'rev-parse', 'HEAD'], cwd=str(wt)).strip()
+    if actual != rev:
+        raise RuntimeError(f'SHA_MISMATCH:{name}:{actual}!={rev}')
+    # Unpack submodules from existing bundles
+    for sub, bname in (('third-party/deep-jit', 'deep-jit.bundle'), ('third-party/magic_enum', 'magic_enum.bundle')):
+        sdir = wt / sub
+        if not (sdir / '.git').exists():
+            if sdir.exists():
+                run(['rm', '-rf', str(sdir)])
+            sdir.parent.mkdir(parents=True, exist_ok=True)
+            run(['git', 'clone', str(hdir / bname), str(sdir)])
+    checked[name] = actual
+
+# 4. Extract elfutils headers permanently into stage_host/elfutils-inc
+inc_dir = stage_host / 'elfutils-inc'
+inc_dir.mkdir(parents=True, exist_ok=True)
+hdr_tar = hdir / 'base-timer0-hostssh4-headers.tar'
+if hdr_tar.is_file() and not (inc_dir / 'usr/include/elfutils/libdwfl.h').is_file():
+    run(['tar', '-xf', str(hdr_tar), '-C', str(inc_dir)])
+
+print(json.dumps({
+    'status': 'PASS',
+    'npu_work_started': False,
+    'stage_host': str(stage_host),
+    'stage_ctr': stage_ctr,
+    'checked': checked,
+    'elfutils_ok': (inc_dir / 'usr/include/elfutils/libdwfl.h').is_file(),
+    'workspace_mount': ws_host,
+    'results_mount': mounts.get('/deepep-test/megamoe-ep64-results'),
+    'jit_mount': mounts.get('/deepep-test/jit'),
+    'entry': entry,
+    'hostssh4_tail': hostssh4_tail,
+}, ensure_ascii=False))
+"""
+
+
+def run_local(cmd, cwd=None, timeout=180):
+    env = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
+    p = subprocess.run(cmd, cwd=cwd, env=env, capture_output=True, text=True, timeout=timeout)
+    if p.returncode != 0:
+        raise RuntimeError(f"local_cmd_failed:{cmd[:4]}:{p.returncode}:{(p.stderr or p.stdout)[-200:]}")
+    return p.stdout
+
+
+def build_and_upload_main_bundle(client, repo_url, upstream_url, revisions, remote_bundle_name):
+    cache = Path(tempfile.gettempdir()) / "megamoe-ep64-deepgemm-src"
+    if not (cache / ".git").is_dir():
+        run_local(["git", "clone", repo_url, str(cache)], timeout=240)
+    else:
+        run_local(["git", "remote", "set-url", "origin", repo_url], cwd=str(cache), timeout=30)
+    remotes = run_local(["git", "remote"], cwd=str(cache), timeout=30).splitlines()
+    if "upstream" not in remotes:
+        run_local(["git", "remote", "add", "upstream", upstream_url], cwd=str(cache), timeout=30)
+    run_local(["git", "fetch", "origin", "codex/combine-sentinel-polling"], cwd=str(cache), timeout=180)
+    run_local(["git", "fetch", "upstream", "develop/main"], cwd=str(cache), timeout=180)
+    for branch, rev in revisions.items():
+        run_local(["git", "branch", "-f", branch, rev], cwd=str(cache), timeout=30)
+        actual = run_local(["git", "rev-parse", branch], cwd=str(cache), timeout=30).strip()
+        if actual != rev:
+            raise RuntimeError(f"GREEN_SHA_MISMATCH:{branch}:{actual}!={rev}")
+    bdir = Path(tempfile.gettempdir()) / "megamoe-ep64-bundles"
+    bdir.mkdir(parents=True, exist_ok=True)
+    bpath = bdir / remote_bundle_name
+    run_local(["git", "bundle", "create", str(bpath), *revisions.keys()], cwd=str(cache), timeout=120)
+    sftp = client.open_sftp()
+    try:
+        sftp.put(str(bpath), f"{HANDOVER_DIR}/{remote_bundle_name}")
+    finally:
+        sftp.close()
+    return bpath.stat().st_size
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--args-file", type=Path, default=None)
@@ -245,6 +371,27 @@ def main():
     logging.disable(logging.CRITICAL)
     pod_hosts, user, password = load_pod_credentials()
     hosts = options.get("hosts", pod_hosts)
+
+    if action == "stage_bundle":
+        repo_url = options.get("repo_url", "https://github.com/WUHUastronaut/DeepGEMM-Ascend-public.git")
+        upstream_url = options.get("upstream_url", "https://github.com/baimangmang3/DeepGEMM-Ascend-public.git")
+        revisions = options["revisions"]
+        bundle_name = options.get("bundle_name", "main-6a723ff.bundle")
+        with ssh_connect_host(hosts[0], user, password, attempts=3) as ctrl:
+            bsize = build_and_upload_main_bundle(ctrl, repo_url, upstream_url, revisions, bundle_name)
+            cmd = shlex.join(["python3", "-c", STAGE_HOST_PY, HANDOVER_DIR, bundle_name, json.dumps(revisions)])
+            stdin, out, err = ctrl.exec_command(cmd, timeout=180)
+            stdin.close()
+            raw = out.read(32000).decode("utf-8", "replace").strip()
+            rc = out.channel.recv_exit_status()
+            if rc != 0:
+                et = err.read(2048).decode("utf-8", "replace").strip()
+                print(json.dumps({"status": "FAIL", "rc": rc, "out": raw[-500:], "err": et[-500:]}, ensure_ascii=False))
+                return 0
+            res = json.loads(raw)
+            res["bundle_bytes"] = bsize
+            print(re.sub(r"[<>|&$`]", " ", json.dumps(res, ensure_ascii=False))[:24000])
+        return 0
 
     if action == "read_v43_fail":
         with ssh_connect_host(hosts[0], user, password, attempts=3) as ctrl:
