@@ -19,7 +19,7 @@ def main():
     assert options['action'] in ('prepare', 'run', 'prepare_run', 'collect_saved')
     assert options['container'] == 'deepep_test'
     study = options.get('study', 'data-as-flag')
-    assert study in ('data-as-flag', 'sentinel', 'sentinel-collective', 'sentinel-deadline')
+    assert study in ('data-as-flag', 'sentinel', 'sentinel-collective', 'sentinel-deadline', 'sync-upper-bound')
     wait_seconds = options.get('resource_wait_seconds', 300)
     assert wait_seconds in (300, 1800)
     predecessor = options.pop('after_task', None)
@@ -50,7 +50,8 @@ def main():
     assert key.replace('-', '').replace('_', '').isalnum() and len(key) < 70
     namespace = {'data-as-flag': 'combine-ab', 'sentinel': 'combine-sentinel',
                  'sentinel-collective': 'sentinel-collective',
-                 'sentinel-deadline': 'sentinel-deadline'}[study]
+                 'sentinel-deadline': 'sentinel-deadline',
+                 'sync-upper-bound': 'sync-upper-bound'}[study]
     root = Path.cwd() / 'urma-bench' / namespace / key
     root.mkdir(parents=True, exist_ok=False)
     remote_parent = '/tmp/mega-moe-ceab9981-' + namespace
@@ -110,6 +111,9 @@ report=json.loads(raw); print(json.dumps(report)); sys.exit(p.returncode)
         compact['precision_checked'] = False
         if 'completed' in report:
             compact['columns'] = ['variant', 'bs', 'timer', 'p50_us', 'p95_us', 'p99_us']
+            if study == 'sync-upper-bound':
+                compact['base_meaning'] = 'matched cleanup control derived from c69b0dae'
+                compact['columns'] += ['rank_max_mean_us', 'rank_max_span_mean_us', 'rank_max_cleanup_mean_us']
             compact['rows'] = [[row.get(key) for key in compact['columns']] for row in report['completed']]
             compact['verified_rank_profiles'] = [row['verified_rank_profiles'] for row in report['completed']]
         builds = report.get('builds', report.get('preparation', {}).get('builds', []))

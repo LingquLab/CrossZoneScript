@@ -26,6 +26,7 @@ DEPLOYMENT = Path('/opt/deepgemm-ep64')
 CACHE = Path('/workspace/zzy/DeepGEMM-Ascend-public/.megamoe-runs/code')
 PYTHON = '/usr/local/python3.12.13/bin/python3.12'
 WRAPPER_SHA = '8826c96354c4583d09231357bae8f21dee6499521ac4e5418b557415ad64aba6'
+SYNC_ABLATION = False
 
 ENTRY_BOOTSTRAP = r'''
 import importlib.util,os,pathlib,sys,time,traceback
@@ -152,6 +153,7 @@ def verify_case(output, label, bs, timer, elapsed):
     assert len(config['hosts']) == 8 and config['num_processes'] == 8
     assert not config['measure_timer']
     profiles = 0
+    main_samples, span_samples, cleanup_samples = [], [], []
     for rank in range(64):
         directory = output / f'node{rank // 8:02d}' / f'case001_bs{bs}_shared1'
         if timer == 0:
@@ -159,12 +161,34 @@ def verify_case(output, label, bs, timer, elapsed):
                 rows = list(csv.DictReader(stream))
             assert [int(row['iteration']) for row in rows] == list(range(1, 31))
             assert all(math.isfinite(float(row['duration_us'])) and float(row['duration_us']) > 0 for row in rows)
+            if SYNC_ABLATION:
+                main = [float(row['duration_us']) for row in rows]
+                span = [float(row['span_duration_us']) for row in rows]
+                cleanup = [float(row['cleanup_duration_us']) for row in rows]
+                assert all(math.isfinite(s) and math.isfinite(c) and c > 0 and s + 1e-6 >= m + c
+                           for m, s, c in zip(main, span, cleanup))
+                main_samples.append(main)
+                span_samples.append(span)
+                cleanup_samples.append(cleanup)
             profiles += 1
     row = {'variant': label, 'revision': revision, 'bs': bs, 'timer': timer,
            'status': 'PASS', 'verified_rank_profiles': profiles,
            'wall_seconds': round(elapsed, 2), 'output': str(output),
            'precision': 'SKIPPED_BY_PINNED_STOCK_LAUNCHER'}
     if timer == 0:
+        if SYNC_ABLATION:
+            def stats(samples):
+                maxima = sorted(max(values) for values in zip(*samples))
+                def percentile(q):
+                    position = q * (len(maxima) - 1)
+                    low, high = math.floor(position), math.ceil(position)
+                    return maxima[low] + (position - low) * (maxima[high] - maxima[low])
+                return sum(maxima) / len(maxima), {name: percentile(q) for name, q in (
+                    ('p50_us', .5), ('p95_us', .95), ('p99_us', .99))}
+            row['rank_max_mean_us'], main_percentiles = stats(main_samples)
+            row['rank_max_span_mean_us'], span_percentiles = stats(span_samples)
+            row['rank_max_cleanup_mean_us'], _ = stats(cleanup_samples)
+            row.update({'span_' + key: value for key, value in span_percentiles.items()})
         with (output / 'rank_max_percentiles.csv').open() as stream:
             rows = list(csv.DictReader(stream))
         assert len(rows) == 1 and int(rows[0]['tokens_per_rank']) == bs
@@ -172,6 +196,8 @@ def verify_case(output, label, bs, timer, elapsed):
         for key in ('p50_us', 'p95_us', 'p99_us'):
             row[key] = float(rows[0][key])
             assert math.isfinite(row[key]) and row[key] > 0
+            if SYNC_ABLATION:
+                assert math.isclose(row[key], main_percentiles[key], rel_tol=1e-8, abs_tol=1e-6)
     else:
         summary = json.loads((output / 'timer_summary.json').read_text())
         assert len(summary) == 64
@@ -324,12 +350,12 @@ def collect_saved(options, logs):
 
 
 def main():
-    global ROOT, RESULTS, REVISIONS
+    global ROOT, RESULTS, REVISIONS, SYNC_ABLATION
     options = json.loads(sys.argv[1])
     assert options['container'] == 'deepep_test'
     assert options['action'] in ('prepare', 'run', 'prepare_run', 'collect_saved')
     study = options.get('study', 'data-as-flag')
-    assert study in ('data-as-flag', 'sentinel', 'sentinel-collective', 'sentinel-deadline')
+    assert study in ('data-as-flag', 'sentinel', 'sentinel-collective', 'sentinel-deadline', 'sync-upper-bound')
     if study == 'sentinel':
         ROOT = Path('/workspace/codex-ceab9981-combine-sentinel')
         RESULTS = Path('/deepep-test/megamoe-ep64-results/codex-ceab9981-combine-sentinel')
@@ -345,6 +371,12 @@ def main():
         RESULTS = Path('/deepep-test/megamoe-ep64-results/codex-ceab9981-sentinel-deadline')
         REVISIONS = {'base': 'c69b0dae5f113b6dceb33c0649cac13241c26c5d',
                      'candidate': '89221feba629c5154a6616b25321db62814a0225'}
+    elif study == 'sync-upper-bound':
+        ROOT = Path('/workspace/codex-ceab9981-sync-upper-bound')
+        RESULTS = Path('/deepep-test/megamoe-ep64-results/codex-ceab9981-sync-upper-bound')
+        REVISIONS = {'base': 'a498698415570fe47b11a34ab788ccb8e0be5218',
+                     'candidate': '75111721bf173d3e7edbe206bb998320267cc512'}
+        SYNC_ABLATION = True
     assert sha256((DEPLOYMENT / 'bin/python3').read_bytes()).hexdigest() == WRAPPER_SHA
     RESULTS.mkdir(parents=True, exist_ok=True)
     logs = RESULTS / ('segment-' + options['action'] + '-' + options['segment'])
