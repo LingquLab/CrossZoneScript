@@ -77,7 +77,7 @@ def main():
             row['log'] = str(log)
             if proc.returncode:
                 lines = log.read_text(errors='replace').splitlines()
-                selected = [line[:450] for line in lines if re.search(r'error:|Error|failed|mismatch|Assertion|Traceback|SIG',line)][:8]
+                selected = [line[:450] for line in lines if re.search(r'error:|Error:|mismatch|SIGSEGV|SIGABRT|SIGBUS',line)][:8]
                 row['failure_excerpt'] = selected or [line[:450] for line in lines[-8:]]
                 raise RuntimeError('FUNCTIONAL_CASE_FAILED')
             data = subprocess.run(['docker','exec',container,'cat',str(result)],capture_output=True,text=True,timeout=10)

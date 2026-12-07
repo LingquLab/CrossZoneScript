@@ -114,6 +114,8 @@ def main(args):
         report['status'] = 'PASS'
     except Exception as exc:
         report.update(failure_stage=stage, error_type=type(exc).__name__)
+    if isinstance(report.get('remote'), dict):
+        report['npu_test_run'] = bool(report['remote'].get('npu_test_run', False))
     (work / 'summary.json').write_text(json.dumps(report, ensure_ascii=False, indent=2))
     print(json.dumps(report, ensure_ascii=False))
     return 0 if report['status'] == 'PASS' else 2
