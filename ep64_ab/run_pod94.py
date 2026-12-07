@@ -101,9 +101,8 @@ def run(cmd, cwd=None, timeout=600):
     p = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, timeout=timeout)
     if p.returncode != 0:
         lines = ((p.stdout or '') + '\n' + (p.stderr or '')).splitlines()
-        errs = [ln for ln in lines if 'error:' in ln.lower() or 'fatal error' in ln.lower() or 'not found' in ln.lower() or 'command' in ln.lower() and 'failed' in ln.lower()]
-        tail = lines[-12:]
-        print(json.dumps({'status': 'FAIL', 'cmd': cmd[:4], 'rc': p.returncode, 'errs': errs[-8:], 'tail': tail}, ensure_ascii=False))
+        errs = [ln[:180] for ln in lines if any(k in ln.lower() for k in ('error:', 'fatal error', 'no such file', 'failed:', 'undefined reference', 'not found'))]
+        print(json.dumps({'status': 'FAIL', 'rc': p.returncode, 'errs': errs[:12]}, ensure_ascii=False))
         sys.exit(2)
     return p.stdout
 
@@ -142,7 +141,17 @@ exec docker exec -w "$PWD" "${{env_args[@]}}" \\
     -e HCCL_CONNECT_TIMEOUT=1800 \\
     -e HCCL_EXEC_TIMEOUT=1800 \\
     {container_name} \\
-    bash -lc 'source /usr/local/Ascend/cann/set_env.sh >/dev/null 2>&1; exec python3 "$@"' -- "$@"
+    bash -lc '
+        source /usr/local/Ascend/cann/set_env.sh >/dev/null 2>&1 || true
+        toolchain="${{ASCEND_HOME_PATH:-/usr/local/Ascend/cann}}/tools/hcc/bin/$(uname -m)-target-linux-gnu"
+        if [[ -z ${{CXX:-}} && -x "$toolchain-g++" ]] && ! c++ -std=c++20 -E -x c++ - >/dev/null 2>&1 <<< "#include <format>"; then
+            export CXX="$toolchain-g++" CC="${{CC:-$toolchain-gcc}}"
+            if [[ -f /usr/include/elfutils/libdwfl.h ]]; then
+                export CPATH="${{CPATH:+$CPATH:}}/usr/include"
+            fi
+        fi
+        exec python3 "$@"
+    ' -- "$@"
 '''
 py_wrapper.write_text(wrapper_body, encoding='utf-8')
 py_wrapper.chmod(0o755)
