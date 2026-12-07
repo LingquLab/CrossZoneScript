@@ -19,7 +19,7 @@ def main():
     assert options['action'] in ('prepare', 'run', 'prepare_run')
     assert options['container'] == 'deepep_test'
     study = options.get('study', 'data-as-flag')
-    assert study in ('data-as-flag', 'sentinel', 'sentinel-collective')
+    assert study in ('data-as-flag', 'sentinel', 'sentinel-collective', 'sentinel-deadline')
     wait_seconds = options.get('resource_wait_seconds', 300)
     assert wait_seconds in (300, 1800)
     predecessor = options.pop('after_task', None)
@@ -49,7 +49,8 @@ def main():
     key = options['action'] + '-' + options['segment']
     assert key.replace('-', '').replace('_', '').isalnum() and len(key) < 70
     namespace = {'data-as-flag': 'combine-ab', 'sentinel': 'combine-sentinel',
-                 'sentinel-collective': 'sentinel-collective'}[study]
+                 'sentinel-collective': 'sentinel-collective',
+                 'sentinel-deadline': 'sentinel-deadline'}[study]
     root = Path.cwd() / 'urma-bench' / namespace / key
     root.mkdir(parents=True, exist_ok=False)
     remote_parent = '/tmp/mega-moe-ceab9981-' + namespace

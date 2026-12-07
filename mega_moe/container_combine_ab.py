@@ -270,7 +270,7 @@ def main():
     assert options['container'] == 'deepep_test'
     assert options['action'] in ('prepare', 'run', 'prepare_run')
     study = options.get('study', 'data-as-flag')
-    assert study in ('data-as-flag', 'sentinel', 'sentinel-collective')
+    assert study in ('data-as-flag', 'sentinel', 'sentinel-collective', 'sentinel-deadline')
     if study == 'sentinel':
         ROOT = Path('/workspace/codex-ceab9981-combine-sentinel')
         RESULTS = Path('/deepep-test/megamoe-ep64-results/codex-ceab9981-combine-sentinel')
@@ -281,6 +281,11 @@ def main():
         RESULTS = Path('/deepep-test/megamoe-ep64-results/codex-ceab9981-sentinel-collective')
         REVISIONS = {'base': 'c69b0dae5f113b6dceb33c0649cac13241c26c5d',
                      'candidate': '8e2663a5b662d911ac58a14402de85412a00ea26'}
+    elif study == 'sentinel-deadline':
+        ROOT = Path('/workspace/codex-ceab9981-sentinel-deadline')
+        RESULTS = Path('/deepep-test/megamoe-ep64-results/codex-ceab9981-sentinel-deadline')
+        REVISIONS = {'base': 'c69b0dae5f113b6dceb33c0649cac13241c26c5d',
+                     'candidate': '89221feba629c5154a6616b25321db62814a0225'}
     assert sha256((DEPLOYMENT / 'bin/python3').read_bytes()).hexdigest() == WRAPPER_SHA
     RESULTS.mkdir(parents=True, exist_ok=True)
     logs = RESULTS / ('segment-' + options['action'] + '-' + options['segment'])

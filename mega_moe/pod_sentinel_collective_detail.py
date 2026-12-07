@@ -13,13 +13,17 @@ from pod_ep64_mte_read import connect_hosts
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--args-file', required=True, type=Path)
-    assert json.loads(parser.parse_args().args_file.read_text()) == {'segment': 'collective-candidate-1'}
+    options = json.loads(parser.parse_args().args_file.read_text())
+    assert options in ({'segment': 'collective-candidate-1'}, {'segment': 'deadline-candidate-1'})
     logging.disable(logging.CRITICAL)
     old = Path.cwd().parent / '9892bfb4-9139-485f-b1c8-82657febd9e8'
     sys.path.insert(0, str(old / 'urma-bench/ssh-deps'))
-    source = r'''import json,os,pathlib,re
-root=pathlib.Path('/deepep-test/megamoe-ep64-results/codex-ceab9981-sentinel-collective')
-segment=root/'segment-prepare_run-collective-candidate-1'
+    source = r'''import json,os,pathlib,re,sys
+name=sys.argv[1]
+assert name in ('collective-candidate-1','deadline-candidate-1')
+namespace='sentinel-deadline' if name=='deadline-candidate-1' else 'sentinel-collective'
+root=pathlib.Path('/deepep-test/megamoe-ep64-results/codex-ceab9981-'+namespace)
+segment=root/('segment-prepare_run-'+name)
 active=json.loads((segment/'active-case.json').read_text());case=pathlib.Path(active['folder'])
 assert case.parent==root
 controller=(case/'controller.log').read_text(errors='replace')
@@ -34,7 +38,7 @@ report['rank_profiles']=sum(len(list(p.glob('node*/case*/rank*_msprof.csv'))) fo
 if outputs:
  log=outputs[-1]/f'node{node:02d}.log'
  lines=log.read_text(errors='replace').splitlines() if log.is_file() else []
- errors=[line[:250] for line in lines if re.search(r'RuntimeError:|AssertionError:|Error:| error:|\[Error\]|ERR[0-9]|EI[0-9]',line)]
+ errors=[line[:520] for line in lines if re.search(r'RuntimeError:|AssertionError:|Error:| error:|\[Error\]|ERR[0-9]|EI[0-9]',line)]
  report['node_errors']=errors[-3:]
  frames=[]
  for line in lines:
@@ -42,7 +46,7 @@ if outputs:
   if m:frames.append(pathlib.Path(m.group(1)).name+':'+m.group(2))
  report['node_frames']=frames[-6:]
  report['node_log_bytes']=log.stat().st_size if log.is_file() else 0
-report['completed_rows']=len(list(root.glob('*-collective-candidate-1/verified.json')))
+report['completed_rows']=len(list(root.glob('*-'+name+'/verified.json')))
 report['live_controllers']=0
 for p in pathlib.Path('/proc').iterdir():
  if not p.name.isdecimal() or int(p.name)==os.getpid():continue
@@ -58,7 +62,8 @@ print(text)
     try:
         client = connect_hosts(clients, (0,))[0]
         stdin, out, err = client.exec_command(shlex.join([
-            'timeout', '-k', '3', '30', 'docker', 'exec', 'deepep_test', '/usr/bin/python3', '-c', source]), timeout=40)
+            'timeout', '-k', '3', '30', 'docker', 'exec', 'deepep_test', '/usr/bin/python3', '-c', source,
+            options['segment']]), timeout=40)
         stdin.close()
         raw, errors = out.read(1801), err.read(2049)
         assert out.channel.recv_exit_status() == 0 and not errors and len(raw) <= 1800
