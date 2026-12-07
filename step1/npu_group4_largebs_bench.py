@@ -8,7 +8,7 @@ import os
 import sys
 import statistics
 from pathlib import Path
-from reference import make_fp8_input,make_weights,run_expert_gemm_from_entries
+from reference import make_fp8_input,make_weights,run_expert_gemm_from_entries,cpu_oracle_metadata
 from npu_group4_ab_verify import ordered_golden,fp32_golden,model_error
 
 WORLD = 16
@@ -131,14 +131,22 @@ def worker(rank, args):
             )
             ev.current_stream_wait()
             torch.npu.synchronize()
-            expert_out,_=run_expert_gemm_from_entries(recv[0],routes,rank,bs)
+            expert_out = None
+            if args.operation == "combine":
+                expert_out,_=run_expert_gemm_from_entries(recv[0],routes,rank,bs)
+            def invoke():
+                if args.operation == "dispatch":
+                    return buf.dispatch(x_npu,topk_idx=idx_npu,topk_weights=w_npu,
+                        num_experts=EXPERTS,num_max_tokens_per_rank=bs,
+                        do_expand=True,do_cpu_sync=False,do_handle_copy=True)
+                return buf.combine(expert_out,handle,topk_weights=None)
 
             for mode in ("v2",):
                 os.environ["DEEPEP_UBX_EP16_COMBINE_MODE"] = "v2"
                 control.barrier(f"warm_{mode}_bs{bs}")
                 for _ in range(4):
-                    _, _, ev = buf.combine(expert_out, handle, topk_weights=None)
-                    ev.current_stream_wait()
+                    warm = invoke()
+                    warm[-1].current_stream_wait()
                 torch.npu.synchronize()
 
                 graph = torch.npu.NPUGraph()
@@ -148,21 +156,11 @@ def worker(rank, args):
                         native.low_latency_clock_wait_table(
                             runtime.native, deadlines, ITERS, idx, records, batch_tag, True, stream.npu_stream
                         )
-                        kept.append(buf.combine(expert_out, handle, topk_weights=None))
+                        kept.append(invoke())
                 torch.npu.synchronize()
-
-                # Re-anchor clock model right before profiled replay
-                win = st.clock_window(state, st_args, f"comb_{mode}_bs{bs}", 3)
-                model = st.ll_clock_model.reanchor(model, win)
-                models = st.host_gather(st_args, model, f"reanchor_{mode}_bs{bs}")
-                base = st.reference_base(models, st_args.clock_align_lead_us)
-                targets = [base + i * interval for i in range(ITERS)]
-                table = [st.ll_clock_model.local_deadline(model, t) for t in targets]
-
-                with torch.npu.stream(stream):
-                    records.fill_(-1)
-                    deadlines.copy_(torch.tensor(table, dtype=torch.int64, device=device))
-                stream.synchronize()
+                if args.operation == "dispatch":
+                    st.fill_count_sentinels(kept)
+                    torch.npu.synchronize()
 
                 pdir = work_dir / f"{mode}_bs{bs}" / f"rank_{rank:03d}"
                 pdir.mkdir(parents=True, exist_ok=True)
@@ -177,40 +175,66 @@ def worker(rank, args):
                     ),
                     profile_memory=True, with_stack=False, with_flops=False, with_modules=False,
                 ) as prof:
+                    control.barrier(f"profiler_ready_{mode}_bs{bs}")
+                    # All profilers must be active before setting a shared future deadline.
+                    win = st.clock_window(state, st_args, f"comb_{mode}_bs{bs}", 3)
+                    model = st.ll_clock_model.reanchor(model, win)
+                    models = st.host_gather(st_args, model, f"reanchor_{mode}_bs{bs}")
+                    base = st.reference_base(models, st_args.clock_align_lead_us)
+                    targets = [base + i * interval for i in range(ITERS)]
+                    table = [st.ll_clock_model.local_deadline(model, t) for t in targets]
+
+                    with torch.npu.stream(stream):
+                        records.fill_(-1)
+                        deadlines.copy_(torch.tensor(table, dtype=torch.int64, device=device))
+                    stream.synchronize()
                     with torch.npu.stream(stream):
                         graph.replay()
                     torch.npu.synchronize()
                     prof.step()
 
                 wait_rows=records.cpu().tolist()
+                (pdir/'clock-records.json').write_text(json.dumps(dict(model=model,table=table,records=wait_rows),default=lambda x:x.tolist()))
                 evidence=st.validate_wait_records(wait_rows,iterations=ITERS,cores=cores,words=words,
                     stride_words=stride_words,batch_tag=batch_tag,table=table,rank=rank,label=f'group4_fast_{bs}')
-                actual=kept[-1][0].cpu()
-                golden=ordered_golden(routes,weights,x_cpu,rank,bs)
-                assert torch.equal(actual,golden),(rank,bs,'ordered BF16 reference')
-                (pdir/'clock-records.json').write_text(json.dumps(dict(model=model,table=table,records=wait_rows),default=lambda x:x.tolist()))
-                rows = st.profiler_kernel_records(
-                    pdir,
-                    (st.WAIT_PROFILER_ENTRY, "combine_ep16_group4_fast_jit"),
-                    logical={st.WAIT_PROFILER_ENTRY: st.WAIT_PROFILER_ENTRY, "combine_ep16_group4_fast_jit": "combine_ep16_group4_fast_jit"},
-                )
-                combs = [r["duration"] for r in rows if r["logical"] == "combine_ep16_group4_fast_jit"]
-                if len(combs) != ITERS:
-                    raise RuntimeError(f"rank {rank} {mode} bs{bs}: expected {ITERS} combine_ep16_group4_fast_jit tasks, got {len(combs)}")
+                if args.operation == "dispatch":
+                    last=kept[-1];h=last[3]
+                    expected,_,_=cpu_oracle_metadata(routes,weights,rank,bs)
+                    observed=[[v&0xffffffff for v in row] for row in h.ubx_row_meta[:len(expected)].cpu().tolist()]
+                    assert [tuple(row[:5]) for row in observed]==expected,(rank,bs,'Dispatch metadata')
+                    expected_counts=st.expected_send_counts(entries,WORLD)
+                    for output in kept:
+                        assert output[3].send_counts.cpu().tolist()==expected_counts,(rank,bs,'Dispatch counts')
+                    inputs=[make_fp8_input(peer,bs)[0] for peer in range(WORLD)]
+                    payload=torch.stack([inputs[source][token] for source,token,_,_,_ in expected])
+                    assert torch.equal(last[0][0][:len(expected)].cpu().view(torch.uint8),payload.view(torch.uint8)),(rank,bs,'Dispatch payload')
+                    scales=last[0][1][:len(expected)].cpu()
+                    assert torch.equal(scales,torch.full_like(scales,0x3F800000)),(rank,bs,'Dispatch scales')
+                    combs=st.graph_replay_perf(pdir,ITERS,'dispatch')
+                    actual=None
+                else:
+                    actual=kept[-1][0].cpu()
+                    golden=ordered_golden(routes,weights,x_cpu,rank,bs)
+                    assert torch.equal(actual,golden),(rank,bs,'ordered BF16 reference')
+                    rows=st.profiler_kernel_records(pdir,(st.WAIT_PROFILER_ENTRY,"combine_ep16_group4_fast_jit"),
+                        logical={st.WAIT_PROFILER_ENTRY:st.WAIT_PROFILER_ENTRY,"combine_ep16_group4_fast_jit":"combine_ep16_group4_fast_jit"})
+                    combs=[row['duration'] for row in rows if row['logical']=='combine_ep16_group4_fast_jit']
+                    assert len(combs)==ITERS
                 gathered = st.host_gather(st_args, combs, f"perf_{mode}_bs{bs}")
-                errors=model_error(actual,fp32_golden(routes,weights,x_cpu,rank,bs))
+                errors=model_error(actual,fp32_golden(routes,weights,x_cpu,rank,bs)) if args.operation=="combine" else {}
                 all_errors=st.host_gather(st_args,errors,f"errors_{mode}_{bs}")
                 if rank == 0:
                     stats = [st.sample_stats(vals) for vals in gathered]
                     means = [x["mean_us"] for x in stats]
                     p50s = [x["p50_us"] for x in stats]
                     p99s = [x["p99_us"] for x in stats]
-                    out_summary[f"{mode}_bs{bs}"] = {
+                    out_summary[f"{mode if args.operation=='combine' else 'dispatch'}_bs{bs}"] = {
                         "slow_mean": round(max(means), 2),
                         "tail10_slow_mean": round(max(sum(vals[40:50])/10 for vals in gathered),2),
                         "slow_rank": means.index(max(means)),
                         "rank_samples": gathered,
-                        "correctness_reference": "ordered_bf16_group4_fast",
+                        "correctness_reference":"ordered_bf16_group4_fast" if args.operation=="combine" else "dispatch_metadata_counts_payload",
+                        "operation":args.operation,
                         "model_accuracy_status": "UNASSESSED",
                         "seed": args.seed,
                         "model_error_ranks": all_errors,
@@ -219,6 +243,8 @@ def worker(rank, args):
                         "output_slots":int(os.environ.get("DEEPEP_UBX_EP16_GROUP4_FAST_OUTPUT_SLOTS","2")),
                         "max_bs":int(os.environ.get("DEEPEP_UBX_EP16_GROUP4_FAST_MAX_BS","128")),
                         "scope":"real_dispatch_then_native_combine",
+                        "profiler_ready_before_reanchor":True,
+                        "clock_align_interval_us":st_args.clock_align_interval_us,
                         "dispatch_mask":int(os.environ.get("DEEPEP_UBX_EP16_GROUP4_FAST_DISPATCH_MASK","0")),
                         "plan_mask":int(os.environ.get("DEEPEP_UBX_EP16_GROUP4_FAST_PLAN_MASK","0")),
                         "fm_cores":int(os.environ.get('DEEPEP_UBX_EP16_GROUP4_FAST_FM_CORES','21')),
@@ -252,6 +278,7 @@ def worker(rank, args):
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--seed",type=int,default=1,choices=[1])
+    p.add_argument("--operation",choices=["combine","dispatch"],default="combine")
     p.add_argument("--batches",type=int,nargs="+",default=[128,256,512],choices=[128,256,512])
     p.add_argument("--st-path", required=True)
     p.add_argument("--work-dir", required=True)
