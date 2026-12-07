@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 """使用既有绿色端凭据，在指定容器准备或分段执行固定版本 EP64 A/B。"""
 import argparse
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import redirect_stdout
 import json
 import logging
 from pathlib import Path
@@ -8,6 +11,21 @@ import shlex
 import sys
 
 from pod_common import credentials, connect
+from pod_ep64_status import probe
+
+
+def compact_result(report):
+    if report.get('action') != 'run':
+        return report
+    result = {key: report[key] for key in ('status', 'action', 'stop_reason', 'remaining_cases',
+              'reason', 'error_type', 'npu_work_started') if key in report}
+    result['results'] = []
+    for group in report.get('completed', []):
+        for row in group.get('results', [group]):
+            result['results'].append({key: row[key] for key in (
+                'variant', 'revision', 'bs', 'rank_max_mean_us', 'rank_max_span_mean_us',
+                'verified_rank_profiles') if key in row})
+    return result
 
 
 def main():
@@ -28,6 +46,19 @@ def main():
     assert key.replace('-', '').replace('_', '').isalnum() and len(key) < 70
     root = Path.cwd() / 'urma-bench/combine-ab' / key
     root.mkdir(parents=True, exist_ok=False)
+    if options['action'] == 'run':
+        with (root / 'preflight.log').open('w') as diagnostics, redirect_stdout(diagnostics):
+            with ThreadPoolExecutor(max_workers=8) as pool:
+                pods = list(pool.map(probe, range(8)))
+        (root / 'occupancy.json').write_text(json.dumps(pods))
+        counts = Counter(card for pod in pods for card in pod['cards'])
+        if counts['idle'] != 64:
+            report = {'status': 'NOT_RUN', 'reason': 'devices_not_all_idle',
+                      'npu_work_started': False,
+                      'occupancy': {name: counts[name] for name in ('idle', 'busy', 'unknown')}}
+            (root / 'stdout.json').write_text(json.dumps(report))
+            print(json.dumps(report), flush=True)
+            return 0
     remote = '/tmp/mega-moe-e1cbe846-sync-ab/' + key
     with connect(0) as client:
         with client.open_sftp() as sftp:
@@ -64,7 +95,7 @@ print(json.dumps(report)); sys.exit(p.returncode)
         (root / 'stderr.log').write_bytes(errors)
         assert len(raw) <= 58000 and not errors
         report = json.loads(raw)
-        print(json.dumps(report, allow_nan=False), flush=True)
+        print(json.dumps(compact_result(report), allow_nan=False), flush=True)
         return code
 
 

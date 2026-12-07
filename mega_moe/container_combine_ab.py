@@ -200,10 +200,13 @@ def verify_case(output, label, bs, timer, elapsed, batch_sizes=None):
 
 
 def segment(options, logs):
+    if not (RESULTS / 'prepared.json').is_file():
+        return {'status': 'NOT_READY', 'action': 'run', 'reason': 'preparation_missing',
+                'npu_work_started': False, 'completed': [], 'remaining_cases': options['cases']}
     prepared = json.loads((RESULTS / 'prepared.json').read_text())
     assert {x['variant']: x['revision'] for x in prepared['builds']} == REVISIONS
     cases = options['cases']
-    assert 1 <= len(cases) <= 12 and options['budget_seconds'] == 180
+    assert 1 <= len(cases) <= 12 and options['budget_seconds'] in (180, 600)
     completed, started = [], time.monotonic()
     stop_reason = 'all_requested_cases_completed'
     for case in cases:
