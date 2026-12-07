@@ -271,7 +271,7 @@ def segment(options, logs):
 def collect_saved(options, logs):
     """只收集已经完成的固定 BS32 文件，不调用任何启动或设备 API。"""
     assert options['study'] == 'sentinel-deadline'
-    assert options['segment'] == 'deadline-recover-1'
+    assert options['segment'] in ('deadline-recover-1', 'deadline-recover-2')
     case = RESULTS / 'candidate-timer0-bs32-deadline-candidate-1'
     outputs = list(case.glob('megamoe_ep64_timer*'))
     assert len(outputs) == 1
@@ -297,7 +297,8 @@ def collect_saved(options, logs):
         text = (original / f'node{node:02d}.log').read_text()
         assert 'timer=off |' in text and 'Traceback (most recent call last)' not in text
         shutil.copy2(original / f'node{node:02d}.log', output / f'node{node:02d}.log')
-    env = {**os.environ, 'PATH': str(DEPLOYMENT / 'bin') + ':' + os.environ['PATH']}
+    # 与部署器相同的受限传输入口负责将逻辑工作路径映射到节点结果目录。
+    env = {**os.environ, 'PATH': str(DEPLOYMENT / 'libexec') + ':' + os.environ['PATH']}
     def collect(node):
         stage = Path(config['run_dir']) / original.name / f'node{node:02d}'
         argv = ['scp', '-r', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10',
