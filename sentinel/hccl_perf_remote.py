@@ -16,7 +16,7 @@ import uuid
 
 root = Path(sys.argv[1]).resolve()
 phase = sys.argv[2]
-assert phase in ('smoke', 'matrix', 'report', 'recover', 'repair_smoke')
+assert phase in ('smoke', 'matrix', 'report', 'recover', 'repair_smoke', 'recover_matrix')
 manifest = json.loads((root / 'manifest.json').read_text())
 assert manifest['candidate_revision'] == 'df06465be776010e54add4ae13274900dbb2c3b4'
 work = root / 'hccl-compare'
@@ -87,6 +87,21 @@ def identity(pid):
         return Path(f'/proc/{pid}/stat').read_text().rsplit(')', 1)[1].split()[19]
     except (OSError, IndexError):
         return None
+
+
+def archive_interruption():
+    assert not task_processes(), 'Task processes still exist'
+    points = [(label, p) for label, p in state.items() if p['status'] == 'interrupted']
+    assert len(points) == 1 and points[0][1]['reason'] == 'foreign_process_detected'
+    label, point = points[0]
+    archive = out / 'interrupted' / (label + '-' + uuid.uuid4().hex[:8])
+    archive.mkdir(parents=True)
+    (archive / 'point.json').write_text(json.dumps(point, indent=2) + '\n')
+    (archive / 'state-before.json').write_text(json.dumps(state, indent=2) + '\n')
+    (out / label).rename(archive / 'output')
+    del state[label]
+    save()
+    return archive
 
 
 def stop_own(process, owned):
@@ -204,6 +219,9 @@ def run_point(repeat, peer_bytes, engine):
                     owned.setdefault(pid, identity(pid))
                 foreign = {pid for pid in owners - owned.keys() if Path(f'/proc/{pid}').exists()}
                 if foreign:
+                    (folder / 'foreign-processes.json').write_text(json.dumps({
+                        'detected_pids': sorted(foreign), 'own_pids': sorted(owned),
+                        'npu_process_pids': sorted(owners)}, indent=2) + '\n')
                     reason = 'foreign_process_detected'
                     break
                 if time.monotonic() - started > 180:
@@ -262,12 +280,17 @@ def summary(status):
             'hccl_source_sha256': source_hash.hexdigest(), 'official_timing_tokens': timing_tokens,
             'official_timing_evidence': timing_evidence,
             'passed_points': sum(p['status'] == 'passed' for p in state.values()), 'planned_points': 27,
+            'archived_attempts': sorted(p.name for p in (out / 'interrupted').iterdir())
+                                 if (out / 'interrupted').is_dir() else [],
             'results': state, 'table': table, 'active_task_pids': task_processes(),
             'idle_devices': sorted(idle), 'other_process_occupied_devices': sorted(set(range(8)) - idle),
             'polls': polls}
 
 
 try:
+    if phase == 'recover_matrix':
+        archive_interruption()
+        phase = 'matrix'
     if phase == 'repair_smoke':
         assert not task_processes(), 'Task processes still exist'
         label = 'r0-p2048-default'
@@ -286,29 +309,34 @@ try:
         save()
         phase = 'smoke'
     if phase == 'recover':
-        assert not task_processes(), 'Task processes still exist'
-        points = [(label, p) for label, p in state.items() if p['status'] == 'interrupted']
-        assert len(points) == 1 and points[0][1]['reason'] == 'foreign_process_detected'
-        label, point = points[0]
-        archive = out / 'interrupted' / (label + '-' + uuid.uuid4().hex[:8])
-        archive.mkdir(parents=True)
-        (archive / 'point.json').write_text(json.dumps(point, indent=2) + '\n')
-        (archive / 'state-before.json').write_text(json.dumps(state, indent=2) + '\n')
-        (out / label).rename(archive / 'output')
-        del state[label]
-        save()
+        archive = archive_interruption()
         result = summary('recovered')
         result['archive'] = str(archive)
     elif phase == 'report':
         result = summary('report')
     else:
         waiting = False
+        interruptions = 0
         for repeat in range(1 if phase == 'smoke' else 3):
             for size in ((2048,) if phase == 'smoke' else (2048, 32768, 33280)):
                 engines = ['sentinel', 'default', 'aiv_only']
                 engines = engines[repeat:] + engines[:repeat]
                 for engine in engines:
-                    if not run_point(repeat, size, engine):
+                    while True:
+                        try:
+                            completed = run_point(repeat, size, engine)
+                            break
+                        except RuntimeError:
+                            label = f'r{repeat}-p{size}-{engine}'
+                            point = state.get(label, {})
+                            if point.get('status') != 'interrupted' or point.get('reason') != 'foreign_process_detected':
+                                raise
+                            archive_interruption()
+                            interruptions += 1
+                            if interruptions >= 10:
+                                completed = False
+                                break
+                    if not completed:
                         waiting = True
                         break
                 if waiting:
