@@ -1,0 +1,19 @@
+--- a/dispatch/dispatch-release/tests/hardware/ep16_first_hop.cpp
++++ b/dispatch/dispatch-release/tests/hardware/ep16_first_hop.cpp
+@@ -303,12 +303,14 @@
+         const uint32_t forwarderLimit = dedicated ? ubx::kFirstHopDedicatedForwarders :
+             (mode == "exchange12" ? ubx::kFirstHopMaxForwarders : 1U);
+         const uint32_t peers = mesh ? ubx::kRanks : (exchange ? ubx::kFirstHopExchangeRanks : kPeers);
+-        const auto maxTokens = mesh ? ubx::kFirstHopMaxMeshTokens :
++        // 四卡组沿用已有 512-token UB 预算；八卡组继续限制为 256。
++        const auto group = MakeExchangeGroup(rank, mesh ? argv[14] : nullptr);
++        const auto maxTokens = mesh && group.GroupSize() == ubx::kFirstHopMaxExchangeRanks
++            ? ubx::kFirstHopMaxMeshTokens :
+             (forwarderLimit > 1U ? ubx::kFirstHopMaxExchangeTokens : (exchange ? 32U : 16U));
+         require((argc == 9 || exchange) && rank < peers && tokens > 0U && tokens <= maxTokens
+             && tokens != 2U && (tokens & (tokens - 1U)) == 0U && rounds > 0U && rounds <= 64U,
+             "invalid workload");
+-        const auto group = MakeExchangeGroup(rank, mesh ? argv[14] : nullptr);
+         Control control("127.0.0.1",argv[3]);
+         uint32_t sequence=0U;
+         const auto gate=[&](const char* phase) {
