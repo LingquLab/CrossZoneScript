@@ -103,11 +103,13 @@ def main(args):
                                stdin=subprocess.DEVNULL, capture_output=True, env=env, timeout=180)
             assert p.returncode == 0, 'SCP_FAILED'
             stage = 'container_compile'
-            body = Path(__file__).with_name('remote_rebuild.py' if args.get('action') == 'host-rebuild' else 'remote_compile.py').read_text()
+            entry = {'host-rebuild':'remote_rebuild.py', 'single-host-tests':'remote_single_tests.py'}.get(args.get('action'), 'remote_compile.py')
+            body = Path(__file__).with_name(entry).read_text()
             script = 'CONFIG = ' + repr(dict(root=remote, sha256=sha, revision=revision,
                                             container=args['container'], toolchain=args.get('toolchain'))) + '\n' + body
-            report['remote'] = remote_exec(script, 1450 if args.get('action') == 'host-rebuild' else 1140)
+            report['remote'] = remote_exec(script, 1450 if args.get('action') in ('host-rebuild', 'single-host-tests') else 1140)
             assert report['remote']['status'] == 'PASS'
+            report['npu_test_run'] = bool(report['remote'].get('npu_test_run', False))
         assert git(['status', '--porcelain', '--untracked-files=no'], repo) == ''
         report['status'] = 'PASS'
     except Exception as exc:
