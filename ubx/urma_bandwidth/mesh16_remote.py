@@ -48,7 +48,7 @@ def main():
         else:
             raise RuntimeError('no free port set')
         output = destination/f'case{tokens}'
-        command = [sys.executable, str(ROOT/'source/dispatch/dispatch-release/tests/hardware/run_ep16_mesh16.py'),
+        command = [sys.executable, str(ROOT/'mesh16_controller.py'),
                    '--build', str(ROOT/'dispatch-build'), '--clock-install', str(DEPS/'clock-install'),
                    '--output', str(output), '--path', args.mode, '--tokens', str(tokens),
                    '--port', str(port), '--warmup', '10', '--measured', '50']
@@ -69,7 +69,8 @@ def main():
                    start_skew_us=summary['start_skew_us'],
                    wqe_to_doorbell_us=[value['wqe_to_doorbell']['mean_us'] for value in summary['per_rank'].values()],
                    doorbell_to_cqe_us=[value['doorbell_to_cqe']['mean_us'] for value in summary['per_rank'].values()],
-                   trace=str(trace), trace_sha256=hashlib.sha256(trace.read_bytes()).hexdigest(), cleanup=cleanup)
+                   trace=str(trace), trace_sha256=hashlib.sha256(trace.read_bytes()).hexdigest(), cleanup=cleanup,
+                   cleanup_after_calibration=json.loads((case/'post-calibration-cleanup.json').read_bytes()))
         rows.append(row)
         (destination/'receipt.json').write_text(json.dumps(dict(revision=REVISION, path=args.mode, results=rows)))
     print(json.dumps(dict(revision=REVISION, path=args.mode, results=rows)))

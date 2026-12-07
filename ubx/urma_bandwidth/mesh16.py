@@ -33,7 +33,8 @@ def main():
             stream.write(result.stderr)
         assert result.returncode == 0, 'mesh16 command failed; inspect local log and saved server evidence'
         return result.stdout
-    for name, target in (('remote_run.py', 'mesh16_helpers.py'), ('mesh16_remote.py', 'mesh16_remote.py')):
+    for name, target in (('remote_run.py', 'mesh16_helpers.py'), ('mesh16_remote.py', 'mesh16_remote.py'),
+                         ('mesh16_controller.py', 'mesh16_controller.py')):
         call([scp, *OPTIONS, str(Path(__file__).with_name(name)), HOST+':'+ROOT+'/'+target])
     command = ('source /usr/local/Ascend/cann-9.2.T101/set_env.sh >/dev/null && '
                f'export LD_LIBRARY_PATH={ROOT}/urma-install/lib:{ROOT}/urma-install/lib64:$LD_LIBRARY_PATH && '
