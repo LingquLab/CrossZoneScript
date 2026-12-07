@@ -536,6 +536,7 @@ def main():
 import hashlib, json, os, pathlib, sys
 import torch, torch.distributed as dist, torch_npu
 sys.path.insert(0, os.getcwd())
+sys.path.insert(0, os.path.join(os.getcwd(), 'tests'))
 import deep_gemm
 from deep_gemm.mega.pod_union_policy import select_pod_union_flash_policy
 from tests.test_mega_moe import MegaMoECase
