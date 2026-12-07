@@ -20,10 +20,10 @@ for path in sorted(files):
   if re.search(r'CLOS|net.?layer|net.?level|layer.?id|level1|level.1|topo',line,re.I):
    clean=re.sub(r'[\x00-\x08\x0b\x0c\x0e-\x1f]','',line)
    counts['topology_lines']+=1
-   if len(matches)<16:matches.append(dict(file=str(path.relative_to(root)),line=clean[:650]))
+   if len(matches)<8:matches.append(dict(file=str(path.relative_to(root)),line=clean[:650]))
    if 'CLOS' in line.upper():
     counts['clos_lines']+=1
-    if len(clos)<16:clos.append(dict(file=str(path.relative_to(root)),line=clean[:750]))
+    if len(clos)<8:clos.append(dict(file=str(path.relative_to(root)),line=clean[:750]))
    for value in re.findall(r'(?:net.?layer|layer.?id|level)[\[=: ]+(\d+)',line,re.I):counts['layer_or_level_'+value]+=1
   if '[ERROR]' in line and len(errors)<5:errors.append(line[:500])
 peerlog=exp/'peer-paths.log'
