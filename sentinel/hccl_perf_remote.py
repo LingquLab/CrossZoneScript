@@ -16,6 +16,9 @@ import uuid
 
 root = Path(sys.argv[1]).resolve()
 phase = sys.argv[2]
+device_only = len(sys.argv) > 3 and sys.argv[3] == 'device'
+iterations = 100 if device_only else 300
+timing = 'acl_event_device' if device_only else 'acl_event'
 assert phase in ('smoke', 'matrix', 'report', 'recover', 'repair_smoke', 'recover_matrix')
 manifest = json.loads((root / 'manifest.json').read_text())
 assert manifest['candidate_revision'] == 'df06465be776010e54add4ae13274900dbb2c3b4'
@@ -25,8 +28,13 @@ binary = Path(preparation['binary'])
 assert hashlib.sha256(binary.read_bytes()).hexdigest() == preparation['binary_sha256']
 for artifact in manifest['files'].values():
     assert hashlib.sha256(Path(artifact['kernel']).read_bytes()).hexdigest() == artifact['kernel_sha256']
-install = root / 'candidate-install'
-out = work / 'results'
+install = root / ('device-install' if device_only else 'candidate-install')
+if device_only:
+    device_manifest = json.loads((work / 'device-manifest.json').read_text())
+    assert device_manifest['kernel_sha256'] == manifest['files']['candidate']['kernel_sha256']
+    for name, artifact in device_manifest['artifacts'].items():
+        assert hashlib.sha256(Path(artifact['path']).read_bytes()).hexdigest() == artifact['sha256']
+out = work / ('results-device' if device_only else 'results')
 out.mkdir(exist_ok=True)
 state_file = out / 'state.json'
 state = json.loads(state_file.read_text()) if state_file.exists() else {}
@@ -58,7 +66,8 @@ def occupancy():
 def task_processes():
     active = []
     prefixes = (str(install) + '/', str(root / 'baseline-install') + '/', str(binary),
-                str(work / 'perf_runner.py'))
+                str(root / 'candidate-install') + '/', str(root / 'device-install') + '/',
+                str(work / 'perf_runner.py'), str(work / 'perf_device_runner.py'))
     for process in Path('/proc').iterdir():
         if not process.name.isdigit() or int(process.name) == os.getpid():
             continue
@@ -150,13 +159,13 @@ def command_for(engine, peer_bytes, folder):
         return [str(install / 'bin/tilexr-unitest'), '--case',
             str(install / 'share/tilexr-unitest/cases' / (case + '.json')),
             '--devices', '0,1,2,3,4,5,6,7', '--target', 'npu', '--mode', 'perf',
-            '--timing', 'acl_event', '--warmup', '30', '--iterations', '300', '--batches', '1',
+            '--timing', timing, '--warmup', '30', '--iterations', str(iterations), '--batches', '1',
             '--no-profiling', '--init-timeout', '60', '--timeout', '60', '--exit-timeout', '60',
             '--output-dir', str(folder / 'unitest')]
     assert engine in ('default', 'aiv_only')
     command = ['/usr/local/openmpi/bin/mpirun', '--oversubscribe', '--bind-to', 'none', '-np', '8',
                str(binary), '-p', '8', '-b', str(peer_bytes * 8), '-e', str(peer_bytes * 8),
-               '-d', 'int32', '-t', '0', '-w', '30', '-n', '300', '-c', '1']
+               '-d', 'int32', '-t', '1' if device_only else '0', '-w', '30', '-n', str(iterations), '-c', '1']
     if engine == 'aiv_only':
         command += ['-a', 'aiv_only']
     return command
@@ -166,8 +175,8 @@ def parse_result(engine, peer_bytes, folder):
     if engine == 'sentinel':
         report = json.loads((folder / 'unitest/result.json').read_text())
         measurement = report['measurement']
-        assert report['status'] == 'passed' and measurement['method'] == 'acl_event'
-        assert (measurement['warmup'], measurement['iterations'], measurement['batches']) == (30, 300, 1)
+        assert report['status'] == 'passed' and measurement['method'] == timing
+        assert (measurement['warmup'], measurement['iterations'], measurement['batches']) == (30, iterations, 1)
         assert set(measurement['per_rank']) == set(map(str, range(8)))
         assert len(report['event_batches']) == 1
         validations = report['event_batches'][0]['validate']
@@ -177,7 +186,7 @@ def parse_result(engine, peer_bytes, folder):
                  for rank, value in measurement['per_rank'].items()}
         return {'rank0_us': ranks['0'], 'per_rank_us': ranks}
     text = (folder / 'controller.log').read_text(errors='replace')
-    assert re.search(r'iters is 300, warmup_iters is 30', text)
+    assert re.search(r'iters is ' + str(iterations) + r', warmup_iters is 30', text)
     assert not re.search(r'hccl interface return err|hccl_op_base execute failed|check[^\n]*failed|error while loading', text, re.I)
     rows = re.findall(r'^\s*(\d+)\s*\|\s*([0-9.eE+-]+)\s*\|[^\n]*\|\s*(\w+)\s*$', text, re.M)
     assert len(rows) == 1 and int(rows[0][0]) == peer_bytes * 8 and rows[0][2] == 'success', 'Official HCCL result is not successful'
@@ -245,7 +254,7 @@ def run_point(repeat, peer_bytes, engine):
         save()
         raise
     state[label] = dict(result, status='passed', exit=0, engine=engine, peer_bytes=peer_bytes,
-                        repeat=repeat, warmup=30, iterations=300, batches=1)
+                        repeat=repeat, warmup=30, iterations=iterations, batches=1)
     save()
     return True
 
@@ -276,6 +285,9 @@ def summary(status):
                 if len(timing_evidence) < 8 and re.search(r'ElapsedTime|EventGetTimestamp|RecordEvent|onlydevicetime', line):
                     timing_evidence.append(source.name + ':' + str(index) + ': ' + line.strip())
     return {'status': status, 'candidate': manifest['candidate_revision'],
+            'timing_profile': 'device' if device_only else 'submission',
+            'unitest_timing': timing, 'hccl_t': 1 if device_only else 0, 'iterations': iterations,
+            'unitest_revision': device_manifest['revision'] if device_only else manifest['host_build_revision'],
             'hccl_binary_sha256': preparation['binary_sha256'], 'root': str(work),
             'hccl_source_sha256': source_hash.hexdigest(), 'official_timing_tokens': timing_tokens,
             'official_timing_evidence': timing_evidence,

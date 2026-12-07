@@ -16,13 +16,15 @@ assert args['phase'] in ('smoke', 'matrix', 'report', 'recover', 'repair_smoke',
 ssh = [shutil.which('ssh'), '-T', '-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=no',
        '-o', 'ConnectTimeout=12', '-o', 'ServerAliveInterval=15', '-i', str(key),
        '-p', str(args['port']), args['user'] + '@' + args['host']]
-remote_path = args['root'] + '/hccl-compare/perf_runner.py'
+device_only = args.get('device_only', False)
+assert type(device_only) is bool
+remote_path = args['root'] + '/hccl-compare/' + ('perf_device_runner.py' if device_only else 'perf_runner.py')
 with (Path(__file__).parent / 'hccl_perf_remote.py').open('rb') as source:
     sent = subprocess.run([*ssh, 'cat > ' + shlex.quote(remote_path)], stdin=source,
                           capture_output=True, timeout=40)
 assert sent.returncode == 0, 'Comparison runner transfer failed'
 command = ('source /usr/local/Ascend/ascend-toolkit/set_env.sh >/dev/null 2>&1 && ' +
-           shlex.join(['python3', remote_path, args['root'], args['phase']]))
+           shlex.join(['python3', remote_path, args['root'], args['phase']] + (['device'] if device_only else [])))
 result = subprocess.run([*ssh, command], capture_output=True, text=True, timeout=1050)
 if result.returncode:
     detail = result.stderr.splitlines()[-1] if result.stderr.splitlines() else 'No stderr summary'
