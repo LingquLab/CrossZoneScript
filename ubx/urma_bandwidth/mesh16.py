@@ -21,6 +21,7 @@ def main():
     mode, attempt = args['mode'], int(args.get('attempt', 1))
     tokens = args.get('tokens', [8, 16, 32, 64, 128, 256, 512])
     backend, token_bytes = args.get('backend', 'urma'), int(args.get('token_bytes', 4096))
+    recover = bool(args.get('recover', False))
     assert backend in ('mem', 'urma') and token_bytes in (4096, 4608)
     assert tokens and all(t in (8, 16, 32, 64, 128, 256, 512) for t in tokens)
     assert mode in ('within_4p', 'same_zone_across_4p') and attempt > 0
@@ -29,20 +30,36 @@ def main():
     scp = str(win.with_name('scp.exe')) if win.is_file() else shutil.which('scp')
     log = Path(f'mesh16-{backend}-{mode}-packet{token_bytes}-{attempt}.log')
     def call(argv, timeout=120):
-        result = subprocess.run(argv, capture_output=True, timeout=timeout)
+        try:
+            result = subprocess.run(argv, capture_output=True, timeout=timeout)
+        except subprocess.TimeoutExpired as error:
+            with log.open('ab') as stream:
+                stream.write(error.stdout or b'')
+                stream.write(error.stderr or b'')
+            print(json.dumps(dict(error_type='TimeoutExpired', stage='green SSH/SCP', timeout_seconds=timeout)), flush=True)
+            raise
         with log.open('ab') as stream:
             stream.write(result.stdout)
             stream.write(result.stderr)
-        assert result.returncode == 0, 'mesh16 command failed; inspect local log and saved server evidence'
+        if result.returncode != 0:
+            print(json.dumps(dict(error_type='CommandExit', exit_code=result.returncode,
+                                  diagnostic_tail=result.stderr.decode(errors='replace')[-1200:])), flush=True)
+            raise RuntimeError('mesh16 command failed; inspect local log and saved server evidence')
         return result.stdout
-    for name, target in (('remote_run.py', 'mesh16_helpers.py'), ('mesh16_remote.py', 'mesh16_remote.py'),
-                         ('mesh16_controller.py', 'mesh16_controller.py')):
-        call([scp, *OPTIONS, str(Path(__file__).with_name(name)), HOST+':'+ROOT+'/'+target])
-    command = ('source /usr/local/Ascend/cann-9.2.T101/set_env.sh >/dev/null && '
-               f'export LD_LIBRARY_PATH={ROOT}/urma-install/lib:{ROOT}/urma-install/lib64:$LD_LIBRARY_PATH && '
-               + shlex.join(['python3', ROOT+'/mesh16_remote.py', mode, str(attempt), '--backend', backend,
-                             '--token-bytes', str(token_bytes), '--tokens', *map(str, tokens)]))
-    raw = call([ssh, *OPTIONS, HOST, shlex.join(['bash', '-lc', command])], 1400)
+    if recover:
+        # 只读取已完成的 receipt 和 trace，不重复执行 NPU 测试。
+        receipt_path = ROOT+f'/mesh16-{backend}-{mode}-packet{token_bytes}-{attempt}/receipt.json'
+        raw = call([ssh, *OPTIONS, HOST, 'cat '+shlex.quote(receipt_path)])
+    else:
+        for name, target in (('remote_run.py', 'mesh16_helpers.py'), ('mesh16_remote.py', 'mesh16_remote.py'),
+                             ('mesh16_controller.py', 'mesh16_controller.py')):
+            call([scp, *OPTIONS, str(Path(__file__).with_name(name)), HOST+':'+ROOT+'/'+target])
+        command = ('source /usr/local/Ascend/cann-9.2.T101/set_env.sh >/dev/null && '
+                   f'export LD_LIBRARY_PATH={ROOT}/urma-install/lib:{ROOT}/urma-install/lib64:$LD_LIBRARY_PATH && '
+                   + shlex.join(['python3', ROOT+'/mesh16_remote.py', mode, str(attempt), '--backend', backend,
+                                 '--token-bytes', str(token_bytes), '--tokens', *map(str, tokens)]))
+        raw = call([ssh, *OPTIONS, '-o', 'ServerAliveInterval=15', '-o', 'ServerAliveCountMax=4',
+                    HOST, shlex.join(['bash', '-lc', command])], 1400)
     receipt = json.loads(raw)
     assert receipt['revision'] == REVISION and [row['tokens'] for row in receipt['results']] == tokens
     assert receipt['backend'] == backend and receipt['token_bytes'] == token_bytes

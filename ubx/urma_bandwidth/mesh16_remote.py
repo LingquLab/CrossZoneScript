@@ -36,8 +36,10 @@ def main():
         shutil.copyfile(route, destination/'rootinfo.json')
         os.environ['TILEXR_UDMA_ROOTINFO_PATH'] = str(destination/'rootinfo.json')
         os.environ['UBX_EP16_URMA_QP_ROUTE'] = 'topology' if args.mode == 'within_4p' else 'port_count:4'
+    phase = destination/'phase.txt'
     rows = []
     for tokens in args.tokens:
+        phase.write_text(f'tokens{tokens}: cleanup')
         cleanup = release(tuple(range(16)))
         (destination/f'tokens{tokens}-cleanup.json').write_text(json.dumps(cleanup))
         for port in range(18000, 45000, 400):
@@ -56,9 +58,11 @@ def main():
                    '--output', str(output), '--path', args.mode, '--tokens', str(tokens),
                    '--port', str(port), '--warmup', '10', '--measured', '50',
                    '--backend', args.backend, '--token-bytes', str(args.token_bytes)]
+        phase.write_text(f'tokens{tokens}: calibration and workers')
         with (destination/f'tokens{tokens}-controller.log').open('wb') as log:
             checked = subprocess.run(command, stdout=log, stderr=subprocess.STDOUT, timeout=580)
-        assert checked.returncode == 0, f'tokens{tokens} controller failed'
+        assert checked.returncode == 0, f'tokens{tokens} controller failed: exit {checked.returncode}'
+        phase.write_text(f'tokens{tokens}: validate')
         case = (output if args.token_bytes == 4096 else output/f'packet{args.token_bytes}')/f'tokens{tokens}'
         summary = json.loads((case/'summary.json').read_bytes())
         assert summary['passed'] and summary['clock_aligned'] and summary['round_end_barrier']
@@ -104,8 +108,16 @@ def main():
                        doorbell_to_cqe_us=[value['doorbell_to_cqe']['mean_us'] for value in summary['per_rank'].values()])
         rows.append(row)
         (destination/'receipt.json').write_text(json.dumps(dict(revision=REVISION, path=args.mode, backend=args.backend, token_bytes=args.token_bytes, results=rows)))
+    phase.write_text('complete')
     print(json.dumps(dict(revision=REVISION, path=args.mode, backend=args.backend, token_bytes=args.token_bytes, results=rows)))
 
 
 if __name__ == '__main__':
-    main()
+    try:
+        main()
+    except BaseException:
+        # 保留远端异常，即使 SSH 连接断开也能在下一次诊断中读取。
+        import traceback
+        with (ROOT/'mesh16-driver-last-error.log').open('w') as log:
+            traceback.print_exc(file=log)
+        raise
