@@ -28,7 +28,7 @@ try:
  if rc:
   lines=(run/'device.log').read_text(errors='replace').splitlines()
   report['first_errors']=[s[:220] for s in lines if any(k in s for k in ('error:','AssertionError','RuntimeError','TypeError','ValueError'))][:5]
- assert rc==0,'Worker failed; inspect saved device.log before continuation' 
+ assert rc==0,'Worker failed; inspect saved device.log before continuation'
  d=json.loads((run/'results.json').read_text());assert set(d)=={f'{m}_bs{bs}' for m in ('plain','diag') for bs in (32,)}
  columns=['plain_mean','diag_mean','plain_tail10','diag_tail10','plain_slow_rank','diag_slow_rank','envelope','last_send']
  send_fields=['init','entry_read','send','row_count','prefetch','credit','credit_calls','metadata','send_init','input_wait','wire_wait','drain','first_send_rel','last_send_rel','send_issue_span','help']
