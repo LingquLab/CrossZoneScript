@@ -349,7 +349,7 @@ def build_and_upload_main_bundle(client, repo_url, upstream_url, revisions, remo
     remotes = run_local(["git", "remote"], cwd=str(cache), timeout=30).splitlines()
     if "upstream" not in remotes:
         run_local(["git", "remote", "add", "upstream", upstream_url], cwd=str(cache), timeout=30)
-    run_local(["git", "fetch", "origin", "codex/combine-sentinel-polling"], cwd=str(cache), timeout=180)
+    run_local(["git", "fetch", "origin", "--prune"], cwd=str(cache), timeout=180)
     run_local(["git", "fetch", "upstream", "develop/main"], cwd=str(cache), timeout=180)
     for branch, rev in revisions.items():
         run_local(["git", "branch", "-f", branch, rev], cwd=str(cache), timeout=30)
