@@ -19,8 +19,10 @@ log_path = base / f'{log_prefix}-{run_tag}.log'
 diag_path = base / f'{log_prefix}-{run_tag}.diag.json'
 
 def clean(line):
+    line = re.sub(r'/\S+/include/deep_gemm/', 'dg/', line)
+    line = re.sub(r'/\S+/code/[0-9a-f-]+/', 'snap/', line)
     s = re.sub(r'[^A-Za-z0-9_.:/\-+=\s,()\[\]]+', ' ', line).strip()
-    return re.sub(r'\s+', ' ', s)[:160]
+    return re.sub(r'\s+', ' ', s)[:180]
 
 def pick_errors(lines, limit):
     pat = re.compile(r'error|fail|assert|timeout|exception|traceback|fatal|mismatch|abort', re.I)
