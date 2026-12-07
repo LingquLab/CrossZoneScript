@@ -2,6 +2,7 @@
 import concurrent.futures
 import glob
 import json
+import os
 from pathlib import Path
 import platform
 import re
@@ -59,7 +60,25 @@ def occupied(device):
                 state = 'busy'
             elif re.search(r'NPU ID\s*:\s*' + str(device) + r'(?:\s|$)', p.stdout):
                 state = 'idle'
-        return {'device': device, 'state': state, 'probe_exit': p.returncode}
+        processes=[]
+        for value in re.findall(r'Process id\s*:\s*(\d+)',p.stdout)[:4]:
+            pid=int(value)
+            item={'pid':pid}
+            try:
+                command=Path('/proc')/str(pid)/'cmdline'
+                argv=command.read_bytes().decode('utf-8','replace').replace('\x00',' ')
+                cwd=os.readlink('/proc/'+str(pid)+'/cwd')
+                item.update(program=Path(argv.split()[0]).name if argv.split() else '',
+                            matches_session_paths='comm-86d5' in argv or 'comm-86d5' in cwd)
+                cgroup=(Path('/proc')/str(pid)/'cgroup').read_text()
+                ids=re.findall(r'[0-9a-f]{64}',cgroup)
+                if ids:
+                    found=subprocess.run(['docker','inspect','--format','{{.Name}}',ids[-1]],capture_output=True,text=True,timeout=5)
+                    if found.returncode==0: item['container']=found.stdout.strip()
+            except (FileNotFoundError,PermissionError,subprocess.TimeoutExpired):
+                item['identity']='unavailable'
+            processes.append(item)
+        return {'device': device, 'state': state, 'probe_exit': p.returncode, 'processes':processes}
     except subprocess.TimeoutExpired:
         return {'device': device, 'state': 'indeterminate', 'reason': 'timeout'}
 
