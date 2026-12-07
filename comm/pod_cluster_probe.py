@@ -35,7 +35,7 @@ def main(args):
             return dict(node=index, host=host, status=result['status'], devices=env.get('devices'),
                         all_eight_idle=env.get('all_eight_idle', False),
                         toolkits=[dict(root=t['root'], versions=t['versions']) for t in env.get('toolkits', [])],
-                        container_toolchains=env.get('container_toolchains', []))
+                        container_toolchains=env.get('container_toolchains', []), containers=env.get('containers', []))
         except Exception as exc:
             reason = str(exc) if re.fullmatch(r'[A-Z_]{1,80}', str(exc)) else type(exc).__name__
             return dict(node=index, host=host, status='INDETERMINATE', error_type=type(exc).__name__, reason=reason, all_eight_idle=False)

@@ -126,7 +126,7 @@ def probe(args):
                    MEGAMOE_PYTHON=Path(sys.executable).as_posix(),
                    MEGAMOE_ASKPASS_READER=Path(__file__).resolve().as_posix(),
                    MEGAMOE_CREDENTIAL_FILE=args["credential_file"], MEGAMOE_TARGET_HOST=host)
-        command = [str(ssh), "-T", "-o", "BatchMode=no", "-o", "StrictHostKeyChecking=yes",
+        command = [str(ssh), "-T", "-o", "BatchMode=no", "-o", "StrictHostKeyChecking=accept-new",
                    "-o", "UserKnownHostsFile=" + known_hosts.as_posix(), "-o", "ConnectTimeout=10",
                    "-o", "ConnectionAttempts=1", "-o", "NumberOfPasswordPrompts=1",
                    "-o", "PreferredAuthentications=password", "-o", "PubkeyAuthentication=no",
