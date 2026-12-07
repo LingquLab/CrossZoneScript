@@ -235,6 +235,7 @@ py_bin = sys.argv[14]
 cname = sys.argv[15]
 results_root = pathlib.Path(sys.argv[16])
 verify_accuracy = len(sys.argv) > 17 and sys.argv[17] == '1'
+extra_env = json.loads(sys.argv[18]) if len(sys.argv) > 18 and sys.argv[18] else {}
 
 master = hosts[0]
 repo = pathlib.Path(ctr_root) / variant
@@ -255,6 +256,12 @@ def ctr_cmd(host, argv):
 def shell(host, command, *, local):
     # Override MASTER_ADDR with fast data-plane IP while SSH uses management IP
     patched = command.replace(f'MASTER_ADDR={master}', f'MASTER_ADDR={master_data_ip}')
+    if extra_env:
+        exports = ' && '.join(f'export {k}={shlex.quote(str(v))}' for k, v in extra_env.items())
+        if f'source {env_file}' in patched:
+            patched = patched.replace(f'source {env_file}', f'source {env_file} && {exports}', 1)
+        else:
+            patched = f'{exports} && {patched}'
     if verify_accuracy:
         patched = patched.replace('--skip-baseline', '--skip-baseline-timing')
     return ctr_cmd(master if local else host, ['bash', '-c', patched])
@@ -488,8 +495,10 @@ def main():
                 "'f=$(ls -t /root/ascend/log/debug/plog/plog-*.log 2>/dev/null | head -n 6); "
                 "if [ -n \"$f\" ]; then grep -hE \"ERROR|ERR|FATAL|FAIL\" $f | tail -n 40; fi'])\n"
                 "dmesg_oom = sh(['bash', '-c', 'dmesg -T 2>/dev/null | grep -iE \"oom|killed process|segfault|hccl|ascend|error\" | tail -n 25'])\n"
+                "wenv = sh(['docker', 'exec', 'deepep_test', 'cat', '/opt/deepgemm-ep64/etc/worker-env.sh'])\n"
+                "p47732 = sh(['bash', '-c', 'ss -tlpn 2>/dev/null | grep -E \"47732|2836|6000\" || true'])\n"
                 "clean = lambda s: [re.sub(r'[<>|&$`\"\\'\\r\\t]+', ' ', l).strip()[:220] for l in s.splitlines() if l.strip()]\n"
-                "print(json.dumps({'df': clean(df), 'ps': clean(ps), 'plog': clean(plog), 'dmesg': clean(dmesg_oom)}, ensure_ascii=False))\n"
+                "print(json.dumps({'df': clean(df), 'ps': clean(ps), 'wenv': clean(wenv), 'p47732': clean(p47732), 'plog': clean(plog)[:10]}, ensure_ascii=False))\n"
             )
             cmd = shlex.join(["python3", "-c", script])
             stdin, out, err = ctrl.exec_command(cmd, timeout=45)
@@ -560,6 +569,7 @@ def main():
         port = int(options.get("port", 28361))
         master_data_ip = options.get("master_data_ip", MASTER_DATA_IP)
         verify_accuracy = bool(options.get("verify_accuracy", False))
+        extra_env = options.get("extra_env") or {}
         wait_idle_s = int(options.get("wait_idle_s", 0))
         poll_interval_s = int(options.get("poll_interval_s", 25))
 
@@ -592,6 +602,7 @@ def main():
                 json.dumps(bs_list), combine_policy, routing, run_tag, str(timeout_s), str(port),
                 CTR_WORK_ROOT, ENV_FILE, PYTHON_BIN, CONTAINER_NAME, f"{HANDOVER_DIR}/results",
                 "1" if verify_accuracy else "0",
+                json.dumps(extra_env),
             ])
             stdin, out, err = ctrl.exec_command(cmd, timeout=timeout_s + 180)
             stdin.close()
