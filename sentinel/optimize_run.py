@@ -10,7 +10,7 @@ import subprocess
 parser = argparse.ArgumentParser()
 parser.add_argument('--args-file', required=True, type=Path)
 args = json.loads(parser.parse_args().args_file.read_text(encoding='utf-8'))
-assert args['phase'] in ('smoke', 'correctness', 'perf', 'report', 'audit')
+assert args['phase'] in ('smoke', 'correctness', 'perf', 'perf_single', 'report', 'audit')
 ssh = [shutil.which('ssh'), '-T', '-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=no',
        '-o', 'ConnectTimeout=12', '-o', 'ServerAliveInterval=15', '-i', args['key'],
        '-p', str(args['port']), args['user'] + '@' + args['host']]

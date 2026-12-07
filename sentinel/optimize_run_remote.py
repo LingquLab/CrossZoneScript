@@ -15,7 +15,7 @@ import uuid
 
 root = Path(sys.argv[1]).resolve()
 phase = sys.argv[2]
-assert phase in ('smoke', 'correctness', 'perf', 'report', 'audit')
+assert phase in ('smoke', 'correctness', 'perf', 'perf_single', 'report', 'audit')
 manifest = json.loads((root / 'manifest.json').read_text())
 assert manifest['revision'] == sys.argv[3] and manifest['shared_host_and_worker']
 for item in manifest['files'].values():
@@ -29,6 +29,7 @@ if phase != 'report':
     fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
 deadline = time.monotonic() + 950
 sizes = (512, 2048, 32768, 33280, 33792, 65536, 1048576)
+perf_batches = 1 if phase == 'perf_single' else 3
 
 def save():
     temporary = state_file.with_suffix('.tmp')
@@ -120,7 +121,7 @@ def command_for(folder, engine, size, mode, rounds):
     if mode == 'correctness':
         command += ['--check-schedule', 'every_iteration']
     else:
-        command += ['--timing', 'acl_event_device', '--warmup', '30', '--batches', '3']
+        command += ['--timing', 'acl_event_device', '--warmup', '30', '--batches', str(perf_batches)]
     env = dict(os.environ)
     for key in list(env):
         if key.startswith('TILEXR_PROFILING_') or key == 'TILEXR_KERNEL_VARIANT':
@@ -133,7 +134,7 @@ def command_for(folder, engine, size, mode, rounds):
     return command, env
 
 
-def parse(folder, engine, size, mode, rounds):
+def parse(folder, engine, size, mode, rounds, batches=3):
     report = json.loads((folder / 'unitest/result.json').read_text())
     assert report['status'] == 'passed' and report['case']['backend'] == 'memory_sentinel'
     assert report['case']['elements_per_peer'] * 4 == size and report['case']['dtype'] == 'int32'
@@ -150,15 +151,15 @@ def parse(folder, engine, size, mode, rounds):
         return {'rounds': rounds, 'ranks': 8}
     measurement = report['measurement']
     assert measurement['method'] == 'acl_event_device'
-    assert (measurement['warmup'], measurement['iterations'], measurement['batches']) == (30, 100, 3)
-    assert len(report['event_batches']) == 3
+    assert (measurement['warmup'], measurement['iterations'], measurement['batches']) == (30, 100, batches)
+    assert len(report['event_batches']) == batches
     assert all(batch['validate'][str(rank)]['status'] == 'passed'
                for batch in report['event_batches'] for rank in range(8))
     ranks = {rank: value['batch_average_summary']['mean_us'] for rank, value in measurement['per_rank'].items()}
     assert set(ranks) == set(map(str, range(8))) and all(math.isfinite(v) and v > 0 for v in ranks.values())
     return {'rank0_us': ranks['0'], 'per_rank_us': ranks,
             'rank0_batches_us': [batch['acl_event_device_average_us'] for batch in measurement['per_rank']['0']['batches']],
-            'warmup': 30, 'iterations': 100, 'batches': 3, 'timing': 'acl_event_device'}
+            'warmup': 30, 'iterations': 100, 'batches': batches, 'timing': 'acl_event_device'}
 
 
 def run_point(label, engine, size, mode, rounds):
@@ -214,7 +215,7 @@ def run_point(label, engine, size, mode, rounds):
             save()
             return None
         raise RuntimeError(label + ': ' + state[label]['reason'])
-    result = parse(folder, engine, size, mode, rounds)
+    result = parse(folder, engine, size, mode, rounds, perf_batches)
     state[label] = dict(result, status='passed', engine=engine, peer_bytes=size, mode=mode)
     save()
     return True
@@ -222,26 +223,28 @@ def run_point(label, engine, size, mode, rounds):
 
 def summary(status):
     table = []
+    single = phase == 'perf_single' or any(label.startswith('perf-single-') for label in state)
+    prefix, repeats = ('perf-single', 5) if single else ('perf', 3)
     for size in (2048, 32768, 33280):
         row = {'peer_bytes': size}
         for engine in ('baseline', 'candidate'):
-            values = [state[f'perf-r{repeat}-p{size}-{engine}']['rank0_us'] for repeat in range(3)
-                      if f'perf-r{repeat}-p{size}-{engine}' in state]
+            values = [state[f'{prefix}-r{repeat}-p{size}-{engine}']['rank0_us'] for repeat in range(repeats)
+                      if f'{prefix}-r{repeat}-p{size}-{engine}' in state]
             row[engine] = {'runs': len(values), 'samples_us': values,
                            'median_us': statistics.median(values) if values else None}
-        if row['baseline']['runs'] == row['candidate']['runs'] == 3:
+        if row['baseline']['runs'] == row['candidate']['runs'] == repeats:
             ratios = [c / b for c, b in zip(row['candidate']['samples_us'], row['baseline']['samples_us'])]
             row['paired_latency_ratio'] = distribution(ratios)
         table.append(row)
     return {'status': status, 'phase': phase, 'root': str(root), 'revision': manifest['revision'],
             'kernel_hashes': {name: item['kernel_sha256'] for name, item in manifest['files'].items()},
-            'completed_points': len(state), 'results': state, 'table': table,
+            'completed_points': len(state), 'results': state, 'table': table, 'table_profile': prefix,
             'active_task_pids': task_processes(), 'npu_tests_started': phase not in ('report', 'audit')}
 
 
 try:
     if phase == 'audit':
-        assert not task_processes() and len(state) == 26
+        assert not task_processes() and len(state) == 56
         for name in ('tilexr_unitest_worker', 'libtile-comm.so', 'libtilexr-collectives.so'):
             paths = [next(Path(manifest['files'][engine]['install']).rglob(name)) for engine in ('baseline', 'candidate')]
             assert hashlib.sha256(paths[0].read_bytes()).digest() == hashlib.sha256(paths[1].read_bytes()).digest()
@@ -257,10 +260,10 @@ try:
             if saved['mode'] == 'perf':
                 assert command[command.index('--timing') + 1] == 'acl_event_device'
                 assert command[command.index('--warmup') + 1] == '30'
-                assert command[command.index('--batches') + 1] == '3'
+                assert command[command.index('--batches') + 1] == str(saved['batches'])
             else:
                 assert command[command.index('--check-schedule') + 1] == 'every_iteration'
-            parsed = parse(folder, saved['engine'], saved['peer_bytes'], saved['mode'], rounds)
+            parsed = parse(folder, saved['engine'], saved['peer_bytes'], saved['mode'], rounds, saved.get('batches', 3))
             assert all(parsed[key] == saved[key] for key in parsed)
         result = summary('audited')
         result.update(reports_reparsed=len(state), shared_host_and_worker_verified=True)
@@ -271,13 +274,15 @@ try:
         rounds = 30 if phase == 'smoke' else 300
         for size in ((33280,) if phase == 'smoke' else sizes):
             points.append((f'correctness-{rounds}-p{size}', 'candidate', size, 'correctness', rounds))
-    elif phase == 'perf':
+    elif phase in ('perf', 'perf_single'):
         assert all(state.get(f'correctness-300-p{size}', {}).get('status') == 'passed' for size in sizes)
-        for repeat in range(3):
+        repeats = 5 if phase == 'perf_single' else 3
+        prefix = 'perf-single' if phase == 'perf_single' else 'perf'
+        for repeat in range(repeats):
             for size in (2048, 32768, 33280):
                 order = ('baseline', 'candidate') if repeat % 2 == 0 else ('candidate', 'baseline')
                 for engine in order:
-                    points.append((f'perf-r{repeat}-p{size}-{engine}', engine, size, 'perf', 100))
+                    points.append((f'{prefix}-r{repeat}-p{size}-{engine}', engine, size, 'perf', 100))
     waiting = False
     interruptions = 0
     for point in points:
