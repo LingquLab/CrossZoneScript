@@ -56,26 +56,46 @@ def ssh_connect_host(host, user, password, attempts=3):
     raise last_exc
 
 
-CHECK_NODE_PY = r"""
-import json, re, subprocess, sys
+CHECK_ALL_CTRL_PY = r"""
+import concurrent.futures, json, re, shlex, subprocess, sys
 
-cname = sys.argv[1]
-do_start = sys.argv[2] == '1'
+hosts = json.loads(sys.argv[1])
+cname = sys.argv[2]
+do_start = sys.argv[3] == '1'
+master = hosts[0]
 
-busy = []
-for dev in range(8):
-    p = subprocess.run(['npu-smi', 'info', '-t', 'proc-mem', '-i', str(dev)], capture_output=True, text=True, timeout=8)
-    if p.returncode != 0 or 'No process in device.' not in p.stdout or re.search(r'Process id\s*:', p.stdout, re.I):
-        busy.append(dev)
+def host_cmd(host, argv):
+    if host == master:
+        return argv
+    return ['ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=8', 'root@' + host, shlex.join(argv)]
 
-di = subprocess.run(['docker', 'inspect', '-f', '{{.State.Status}}', cname], capture_output=True, text=True, timeout=10)
-st = di.stdout.strip() if di.returncode == 0 else 'missing'
-if do_start and st in ('exited', 'created'):
-    subprocess.run(['docker', 'start', cname], capture_output=True, text=True, timeout=20)
-    di2 = subprocess.run(['docker', 'inspect', '-f', '{{.State.Status}}', cname], capture_output=True, text=True, timeout=10)
-    st = di2.stdout.strip() if di2.returncode == 0 else st
+node_script = (
+    "import json, re, subprocess, sys\n"
+    "cname, do_start = sys.argv[1], sys.argv[2] == '1'\n"
+    "busy = []\n"
+    "for dev in range(8):\n"
+    "    p = subprocess.run(['npu-smi', 'info', '-t', 'proc-mem', '-i', str(dev)], capture_output=True, text=True, timeout=8)\n"
+    "    if p.returncode != 0 or 'No process in device.' not in p.stdout or re.search(r'Process id\\s*:', p.stdout, re.I):\n"
+    "        busy.append(dev)\n"
+    "di = subprocess.run(['docker', 'inspect', '-f', '{{.State.Status}}', cname], capture_output=True, text=True, timeout=10)\n"
+    "st = di.stdout.strip() if di.returncode == 0 else 'missing'\n"
+    "if do_start and st in ('exited', 'created'):\n"
+    "    subprocess.run(['docker', 'start', cname], capture_output=True, text=True, timeout=20)\n"
+    "    di2 = subprocess.run(['docker', 'inspect', '-f', '{{.State.Status}}', cname], capture_output=True, text=True, timeout=10)\n"
+    "    st = di2.stdout.strip() if di2.returncode == 0 else st\n"
+    "print(json.dumps({'busy': busy, 'container': st}))\n"
+)
 
-print(json.dumps({'busy': busy, 'container': st}))
+def check_one(host):
+    p = subprocess.run(host_cmd(host, ['python3', '-c', node_script, cname, '1' if do_start else '0']),
+                       capture_output=True, text=True, timeout=60)
+    raw = (p.stdout or '').strip()
+    return host, (json.loads(raw) if p.returncode == 0 and raw else {'busy': [-1], 'container': 'err'})
+
+with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+    nodes = dict(pool.map(check_one, hosts))
+all_idle = all(not v.get('busy') for v in nodes.values())
+print(json.dumps({'status': 'PASS', 'all_idle': all_idle, 'npu_work_started': False, 'nodes': nodes}, ensure_ascii=False))
 """
 
 PREPARE_CTRL_PY = r"""
@@ -214,6 +234,7 @@ env_file = sys.argv[13]
 py_bin = sys.argv[14]
 cname = sys.argv[15]
 results_root = pathlib.Path(sys.argv[16])
+verify_accuracy = len(sys.argv) > 17 and sys.argv[17] == '1'
 
 master = hosts[0]
 repo = pathlib.Path(ctr_root) / variant
@@ -234,6 +255,8 @@ def ctr_cmd(host, argv):
 def shell(host, command, *, local):
     # Override MASTER_ADDR with fast data-plane IP while SSH uses management IP
     patched = command.replace(f'MASTER_ADDR={master}', f'MASTER_ADDR={master_data_ip}')
+    if verify_accuracy:
+        patched = patched.replace('--skip-baseline', '--skip-baseline-timing')
     return ctr_cmd(master if local else host, ['bash', '-c', patched])
 
 def check_occ(host):
@@ -427,15 +450,16 @@ print(re.sub(r'[<>|&$`]', ' ', json.dumps(rep, ensure_ascii=False))[:32000])
 """
 
 
-def check_node(idx, hosts, user, password, do_start):
-    time.sleep(0.1 * (idx % 4))
-    with ssh_connect_host(hosts[idx], user, password, attempts=3) as c:
-        cmd = shlex.join(["python3", "-c", CHECK_NODE_PY, CONTAINER_NAME, "1" if do_start else "0"])
-        stdin, out, err = c.exec_command(cmd, timeout=35)
-        stdin.close()
-        raw = out.read(1024).decode("utf-8", "replace").strip()
-        rc = out.channel.recv_exit_status()
-        return hosts[idx], (json.loads(raw) if rc == 0 and raw else {"busy": [-1], "container": "err"})
+def check_all_via_ctrl(ctrl, hosts, do_start):
+    cmd = shlex.join(["python3", "-c", CHECK_ALL_CTRL_PY, json.dumps(hosts), CONTAINER_NAME, "1" if do_start else "0"])
+    stdin, out, err = ctrl.exec_command(cmd, timeout=90)
+    stdin.close()
+    raw = out.read(16000).decode("utf-8", "replace").strip()
+    rc = out.channel.recv_exit_status()
+    if rc != 0 or not raw:
+        et = err.read(1024).decode("utf-8", "replace").strip()
+        raise RuntimeError(f"check_all_failed:rc={rc}:{et[-200:]}")
+    return json.loads(raw)
 
 
 def main():
@@ -450,22 +474,20 @@ def main():
     hosts = options.get("hosts", pod_hosts)
 
     if action == "check_idle":
-        with ThreadPoolExecutor(max_workers=4) as pool:
-            nodes = dict(pool.map(lambda i: check_node(i, hosts, user, password, False), range(len(hosts))))
-        all_idle = all(not v.get("busy") for v in nodes.values())
-        print(json.dumps({"status": "PASS", "all_idle": all_idle, "npu_work_started": False, "nodes": nodes}, ensure_ascii=False))
+        with ssh_connect_host(hosts[0], user, password, attempts=3) as ctrl:
+            res = check_all_via_ctrl(ctrl, hosts, False)
+        print(json.dumps(res, ensure_ascii=False))
         return 0
 
     if action == "prepare":
         revisions = options["revisions"]
         bundle_name = options.get("bundle_name", "main-7c68845.bundle")
-        with ThreadPoolExecutor(max_workers=4) as pool:
-            nodes = dict(pool.map(lambda i: check_node(i, hosts, user, password, True), range(len(hosts))))
-        not_running = {h: v for h, v in nodes.items() if v.get("container") != "running"}
-        if not_running:
-            print(json.dumps({"status": "FAIL", "stage": "start_containers", "not_running": not_running}, ensure_ascii=False))
-            return 0
         with ssh_connect_host(hosts[0], user, password, attempts=3) as ctrl:
+            st = check_all_via_ctrl(ctrl, hosts, True)
+            not_running = {h: v for h, v in st["nodes"].items() if v.get("container") != "running"}
+            if not_running:
+                print(json.dumps({"status": "FAIL", "stage": "start_containers", "not_running": not_running}, ensure_ascii=False))
+                return 0
             cmd = shlex.join([
                 "python3", "-c", PREPARE_CTRL_PY,
                 json.dumps(hosts), STAGED_SRC, bundle_name, json.dumps(revisions),
@@ -493,20 +515,20 @@ def main():
         timeout_s = int(options.get("timeout_s", 1000))
         port = int(options.get("port", 28361))
         master_data_ip = options.get("master_data_ip", MASTER_DATA_IP)
-
-        with ThreadPoolExecutor(max_workers=4) as pool:
-            nodes = dict(pool.map(lambda i: check_node(i, hosts, user, password, True), range(len(hosts))))
-        bad = {h: v for h, v in nodes.items() if v.get("busy") or v.get("container") != "running"}
-        if bad:
-            print(json.dumps({"status": "BUSY", "npu_work_started": False, "nodes": bad}, ensure_ascii=False))
-            return 0
+        verify_accuracy = bool(options.get("verify_accuracy", False))
 
         with ssh_connect_host(hosts[0], user, password, attempts=3) as ctrl:
+            st = check_all_via_ctrl(ctrl, hosts, True)
+            bad = {h: v for h, v in st["nodes"].items() if v.get("busy") or v.get("container") != "running"}
+            if bad:
+                print(json.dumps({"status": "BUSY", "npu_work_started": False, "nodes": bad}, ensure_ascii=False))
+                return 0
             cmd = shlex.join([
                 "python3", "-c", RUN_CTRL_PY,
                 json.dumps(hosts), master_data_ip, variant, revision, str(timer_mode),
                 json.dumps(bs_list), combine_policy, routing, run_tag, str(timeout_s), str(port),
                 CTR_WORK_ROOT, ENV_FILE, PYTHON_BIN, CONTAINER_NAME, f"{HANDOVER_DIR}/results",
+                "1" if verify_accuracy else "0",
             ])
             stdin, out, err = ctrl.exec_command(cmd, timeout=timeout_s + 180)
             stdin.close()
