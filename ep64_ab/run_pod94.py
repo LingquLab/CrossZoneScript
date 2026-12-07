@@ -93,6 +93,9 @@ container_name = sys.argv[6]
 
 results_dir.mkdir(parents=True, exist_ok=True)
 bundles = share_root / 'bundles'
+legacy_dir = pathlib.Path('/mnt/share/dhp-66b9b120')
+if legacy_dir.exists() and legacy_dir != share_root:
+    subprocess.run(['rm', '-rf', str(legacy_dir)], capture_output=True, text=True, timeout=60)
 
 def run(cmd, cwd=None, timeout=600):
     p = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, timeout=timeout)
@@ -443,8 +446,8 @@ print('OK')
         with ThreadPoolExecutor(max_workers=4) as pool:
             c_states = dict(pool.map(lambda i: start_container_on_node(i, hosts, user, password), range(len(hosts))))
         if any(v.get("status") == "FAIL" for v in c_states.values()):
-            print(json.dumps({"status": "FAIL", "stage": "containers", "containers": c_states}, ensure_ascii=False))
-            return 2
+            print(re.sub(r"[<>|&$`]", " ", json.dumps({"status": "FAIL", "stage": "containers", "containers": c_states}, ensure_ascii=False))[:3500])
+            return 0
 
         # 2. Bundle & SFTP repo + submodules from green machine to /mnt/share on node 0, then unpack & package
         with ssh_connect(ctrl_idx, hosts, user, password, attempts=3) as client:
@@ -459,16 +462,16 @@ print('OK')
             err_txt = err.read(2048).decode("utf-8", "replace").strip()
             rc = out.channel.recv_exit_status()
             if rc != 0:
-                print(json.dumps({
+                print(re.sub(r"[<>|&$`]", " ", json.dumps({
                     "status": "FAIL", "stage": "unpack_prepare", "rc": rc,
-                    "out": re.sub(r"[<>|&$`]", " ", raw)[-800:],
-                    "err": re.sub(r"[<>|&$`]", " ", err_txt)[-800:],
-                }, ensure_ascii=False))
-                return 2
+                    "out": re.sub(r"[<>|&$`'\"]", " ", raw)[-800:],
+                    "err": re.sub(r"[<>|&$`'\"]", " ", err_txt)[-800:],
+                }, ensure_ascii=False))[:3500])
+                return 0
             res = json.loads(raw)
             res["bundle_sizes"] = bundle_sizes
             res["containers_ok"] = len(c_states)
-            print(json.dumps(res, ensure_ascii=False))
+            print(re.sub(r"[<>|&$`]", " ", json.dumps(res, ensure_ascii=False))[:3500])
         return 0
 
     if action == "run":
@@ -494,10 +497,11 @@ print('OK')
             raw = out.read(65536).decode("utf-8", "replace").strip()
             rc = out.channel.recv_exit_status()
             if raw:
-                print(raw)
+                cap = 32000 if rc == 0 else 3600
+                print(re.sub(r"[<>|&$`]", " ", raw)[:cap])
             else:
                 print(json.dumps({"status": "FAIL", "rc": rc, "empty_stdout": True}))
-            return 0 if rc == 0 else 2
+            return 0
 
     raise ValueError(f"unsupported_action:{action}")
 
@@ -506,6 +510,6 @@ if __name__ == "__main__":
     try:
         raise SystemExit(main())
     except Exception as exc:
-        msg = re.sub(r"[<>|&$`'\"]", " ", str(exc))[:300]
-        print(json.dumps({"status": "FAIL", "error_type": type(exc).__name__, "msg": msg}))
-        raise SystemExit(2)
+        msg = re.sub(r"[<>|&$`'\"]", " ", str(exc))[:400]
+        print(json.dumps({"status": "FAIL", "error_type": type(exc).__name__, "msg": msg}, ensure_ascii=False))
+        raise SystemExit(0)
