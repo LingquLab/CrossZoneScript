@@ -9,7 +9,8 @@ import subprocess
 
 def main():
     parser=argparse.ArgumentParser(description=__doc__);parser.add_argument('--args-file',type=Path);args=parser.parse_args()
-    assert not args.args_file or json.loads(args.args_file.read_text())=={}
+    settings=json.loads(args.args_file.read_text()) if args.args_file else {}
+    assert settings in ({},{'resume':True})
     base=Path.cwd();context=json.loads((base/'arcvexa-a5-deploy-context.json').read_text())
     hosts=context['hosts'];assert hosts==['141.62.19.18','141.62.19.63']
     root='/home/c00996840/ai/ArcVexa'
@@ -20,7 +21,7 @@ def main():
         return p
     source=(Path(__file__).parent/'runtime_remote.py').read_text()
     def prepare(host):
-        p=ssh(host,'PAYLOAD='+repr({'launcher':host==hosts[0]})+'\n'+source)
+        p=ssh(host,'PAYLOAD='+repr({'launcher':host==hosts[0],'resume':settings.get('resume',False)})+'\n'+source)
         assert p.stdout,'no_remote_runtime_receipt'
         data=json.loads(p.stdout);data['ssh_exit_code']=p.returncode
         return dict(host_ip=host,**data)
