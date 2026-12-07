@@ -6,17 +6,35 @@ import json
 import logging
 from pathlib import Path
 import shlex
+import socket
 import sys
 import time
 
 from pod_ep64_mte_read import connect_hosts
+from pod_common import credentials
 
 
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--args-file', required=True, type=Path)
-    assert json.loads(parser.parse_args().args_file.read_text()) == {'duration_seconds': 70}
+    options = json.loads(parser.parse_args().args_file.read_text())
+    assert options in ({'duration_seconds': 70}, {'tcp_only': True})
     logging.disable(logging.CRITICAL)
+    if options.get('tcp_only'):
+        hosts, _, _ = credentials()
+        def reachable(item):
+            index, host = item
+            started = time.monotonic()
+            try:
+                with socket.create_connection((host, 22), timeout=3):
+                    return {'host_index':index,'ssh_port':'OPEN','elapsed_seconds':round(time.monotonic()-started,3)}
+            except OSError as error:
+                return {'host_index':index,'ssh_port':'UNREACHABLE','error_type':type(error).__name__,
+                        'errno':error.errno,'elapsed_seconds':round(time.monotonic()-started,3)}
+        with ThreadPoolExecutor(max_workers=8) as executor:
+            rows=list(executor.map(reachable,enumerate(hosts)))
+        print(json.dumps({'read_only':True,'tests_started':False,'authentication_attempted':False,'nodes':rows},separators=(',',':')),flush=True)
+        return
     sys.path.insert(0, str(Path.cwd().parent / '9892bfb4-9139-485f-b1c8-82657febd9e8/urma-bench/ssh-deps'))
     pulse = r'''import json,time
 started=time.monotonic()
