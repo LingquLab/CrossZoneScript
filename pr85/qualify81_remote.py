@@ -1,12 +1,12 @@
 import datetime,hashlib,json,os,pathlib,re,shlex,shutil,signal,socket,subprocess,sys,zipfile
 B=pathlib.Path('/root/deepep-build-validation/pr85-dispatch-9d6e6e8-host81-v1')
-old=B/'bs32-group4-v1'
+old=B/'bs32-group4-v2'
 prior=json.loads((old/'qualification-result.json').read_text())
-prior_log=(old/'bs32-group4-strict.log').read_text(errors='replace')
-assert prior['status']=='STOPPED' and 'FileNotFoundError' in prior_log and 'test_dispatch.py' in prior_log,'Unexpected prior failure; stop without replay'
-assert not list((old/'jit-cache').rglob('.committed')),'Prior target JIT may have executed; stop without replay'
-T=B/'bs32-group4-v2';T.mkdir(exist_ok=False)
-s={'revision':'9d6e6e8508b3e37bd72222afb97aaf49dad077cf','host':'90.90.93.81','root':str(T),'status':'PREPARING','device_test_launched':False,'protocol':'group4_v1','commands':[],'profiling':False,'predecessor_failure':{'root':str(old),'error':'Missing upstream ST helper test_dispatch.py','target_jit_cache_absent':True}}
+assert prior['status']=='STOPPED' and prior['stage']=='cpu-helper-import' and not prior['device_test_launched'],'Unexpected predecessor effects; stop without replay'
+assert 'notify_profile.py' in ' '.join(prior.get('exception_messages',[]))
+T=B/'bs32-group4-v3';T.mkdir(exist_ok=False)
+testdir=T/'runner/tests/elastic';testdir.mkdir(parents=True)
+s={'revision':'9d6e6e8508b3e37bd72222afb97aaf49dad077cf','host':'90.90.93.81','root':str(T),'status':'PREPARING','device_test_launched':False,'protocol':'group4_v1','commands':[],'profiling':False,'predecessor_failure':{'root':str(old),'error':'ST helper requires preserved tests/elastic directory hierarchy','target_jit_cache_absent':True}}
 def save(): (T/'qualification-result.json').write_text(json.dumps(s,indent=2))
 def sha(p):return hashlib.sha256(p.read_bytes()).hexdigest()
 def run(stage,args,timeout,env=None,cwd=None):
@@ -54,13 +54,13 @@ try:
         expected.update({part+'/'+k:v for k,v in headers(sdk/part).items()})
     assert expected==headers(package/'_kernel_src/shmem') and expected,'JIT SDK identity mismatch'
     s.update(python=str(py),package=str(package),wheel_sha256=sha(wheel),sdk_manifest_sha256=br['sdk_manifest_sha256'],jit_sdk_header_count=len(expected),installed_identity=True)
-    for helper in (B/'source/tests/elastic').glob('*.py'): shutil.copyfile(helper,T/helper.name)
-    shutil.copyfile(B/'source/tests/elastic/test_ep_low_latency.py',T/'qualification_st.py')
-    (T/'run_group4_bs32.py').write_text(TEST_WRAPPER)
+    for helper in (B/'source/tests/elastic').glob('*.py'): shutil.copyfile(helper,testdir/helper.name)
+    shutil.copyfile(B/'source/tests/elastic/test_ep_low_latency.py',testdir/'qualification_st.py')
+    (testdir/'run_group4_bs32.py').write_text(TEST_WRAPPER)
     prefix='source '+shlex.quote(br['cann_root']+'/set_env.sh')+' >/dev/null\nexec '
-    args=[str(py),str(T/'run_group4_bs32.py'),'--backend','rdma','--num-processes','16','--num-nodes','1','--num-tokens','32','--num-max-tokens-per-rank','32','--hidden','3584','--num-topk','8','--num-experts','384','--dtype','fp8','--fp8-scale-dtype','int32','--do-cpu-sync','0','--route','normal','--seed','1','--dispatch-only','--correctness-repeats','3','--skip-perf-test','--output-dir',str(T/'outputs'),'--run-name','bs32-strict','--group-backend','tcpstore']
-    run('cpu-helper-import',['bash','--noprofile','--norc','-c',prefix+shlex.join([str(py),'-c',"import runpy; runpy.run_path('test_dispatch.py')"])],30,env,T)
-    run('cpu-plan',['bash','--noprofile','--norc','-c',prefix+shlex.join(args+['--plan'])],30,env,T)
+    args=[str(py),str(testdir/'run_group4_bs32.py'),'--backend','rdma','--num-processes','16','--num-nodes','1','--num-tokens','32','--num-max-tokens-per-rank','32','--hidden','3584','--num-topk','8','--num-experts','384','--dtype','fp8','--fp8-scale-dtype','int32','--do-cpu-sync','0','--route','normal','--seed','1','--dispatch-only','--correctness-repeats','3','--skip-perf-test','--output-dir',str(T/'outputs'),'--run-name','bs32-strict','--group-backend','tcpstore']
+    run('cpu-helper-import',['bash','--noprofile','--norc','-c',prefix+shlex.join([str(py),'-c',"import runpy; runpy.run_path('test_dispatch.py')"])],30,env,testdir)
+    run('cpu-plan',['bash','--noprofile','--norc','-c',prefix+shlex.join(args+['--plan'])],30,env,testdir)
     devices=[]
     for i in range(16):
         p=subprocess.run(['npu-smi','info','-t','proc-mem','-i',str(i)],capture_output=True,text=True,timeout=10)
@@ -71,7 +71,7 @@ try:
     master=port();shmem=port()
     args+=['--master-addr','127.0.0.1','--master-port',str(master),'--shmem-ip-port','tcp://127.0.0.1:'+str(shmem)]
     s.update(device_test_launched=True,test_argv=args);save()
-    run('bs32-group4-strict',['bash','--noprofile','--norc','-c',prefix+shlex.join(args)],600,env,T)
+    run('bs32-group4-strict',['bash','--noprofile','--norc','-c',prefix+shlex.join(args)],600,env,testdir)
     summary=T/'outputs/bs32-strict/summary.json';report=json.loads(summary.read_text())
     assert report['status']=='completed' and report['world_size']==16 and report['result_count']==1
     assert report['results'][0]['correctness']=='passed'
