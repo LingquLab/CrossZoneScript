@@ -340,9 +340,8 @@ def build_and_upload_bundles(client, repo_url, upstream_url, revisions):
 
     run_local(["git", "fetch", "origin", "codex/combine-sentinel-polling"], cwd=str(cache), timeout=180)
     run_local(["git", "fetch", "upstream", "develop/main"], cwd=str(cache), timeout=180)
-    run_local(["git", "branch", "-f", "codex/combine-sentinel-polling", "origin/codex/combine-sentinel-polling"], cwd=str(cache), timeout=30)
-    run_local(["git", "branch", "-f", "develop/main", "upstream/develop/main"], cwd=str(cache), timeout=30)
     for branch, expected in revisions.items():
+        run_local(["git", "branch", "-f", branch, expected], cwd=str(cache), timeout=30)
         actual = run_local(["git", "rev-parse", branch], cwd=str(cache), timeout=30).strip()
         if actual != expected:
             raise RuntimeError(f"GREEN_COMMIT_MISMATCH:{branch}:{actual}!={expected}")
