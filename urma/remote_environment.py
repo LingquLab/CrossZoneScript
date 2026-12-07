@@ -68,7 +68,7 @@ with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
 report['occupancy_checked'] = True
 report['all_eight_idle'] = all(d['state'] == 'idle' for d in report['devices'])
 report['python_candidates'] = sorted(set(glob.glob('/root/miniconda3/envs/*/bin/python') +
-    glob.glob('/opt/conda/envs/*/bin/python') + glob.glob('/root/anaconda3/envs/*/bin/python')))[:12]
+    glob.glob('/home/miniconda3/envs/*/bin/python') + glob.glob('/opt/conda/envs/*/bin/python') + glob.glob('/root/anaconda3/envs/*/bin/python')))[:12]
 report['default_python'] = shutil.which('python3')
 if shutil.which('docker'):
     try:
@@ -77,4 +77,23 @@ if shutil.which('docker'):
         report['containers'] = p.stdout.splitlines()[:8] if p.returncode == 0 else []
     except subprocess.TimeoutExpired:
         report['containers'] = []
+report['container_toolchains'] = []
+for name in ('w30088651-20261207-DeepGEMM', 'w30088651-20261207-DeepGEMM-openeuler'):
+    query = """import importlib.metadata as m,json,sys,os,pathlib
+v={}
+for p in ('torch','torch-npu','numpy','setuptools','ninja'):
+ try: v[p]=m.version(p)
+ except m.PackageNotFoundError: v[p]=None
+roots=[p for p in ('/usr/local/Ascend/cann-9.3.0','/usr/local/Ascend/ascend-toolkit/latest','/usr/local/Ascend/cann/latest') if pathlib.Path(p).is_dir()]
+print(json.dumps({'python':sys.executable,'version':sys.version.split()[0],'packages':v,'sdk_roots':roots,'ascend_home':os.environ.get('ASCEND_HOME_PATH')}))
+"""
+    try:
+        p = subprocess.run(['docker', 'exec', name, 'python3', '-c', query],
+                           capture_output=True, text=True, timeout=20)
+        row = {'container': name, 'exit_code': p.returncode}
+        if p.returncode == 0:
+            row.update(json.loads(p.stdout))
+        report['container_toolchains'].append(row)
+    except (subprocess.TimeoutExpired, ValueError):
+        report['container_toolchains'].append({'container':name,'status':'unavailable'})
 print(json.dumps(report, ensure_ascii=False))
