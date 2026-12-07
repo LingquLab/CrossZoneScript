@@ -61,7 +61,10 @@ for p in pathlib.Path('/proc').iterdir():
 if not report['prepared']:
  package=logs/'candidate-package.log'
  report['package_bytes']=package.stat().st_size if package.is_file() else None
- if package.is_file():report['package_tail']=[line[:240] for line in package.read_text(errors='replace').splitlines()[-3:] if not re.search(r'password|secret|token=',line,re.I)]
+ if package.is_file():
+  lines=package.read_text(errors='replace').splitlines()
+  report['package_tail']=[line[:200] for line in lines[-2:] if not re.search(r'password|secret|token=',line,re.I)]
+  report['compiler_errors']=[line[:300] for line in lines if re.search(r'error:|fatal error:|undefined reference|FAILED:',line) and not re.search(r'password|secret|token=',line,re.I)][:4]
 text=json.dumps(report,separators=(',',':'));assert len(text.encode())<1800;print(text)
 '''
     clients = {}
