@@ -57,6 +57,14 @@ try:
  # Resolve C2 prior effects before any device launch. Never signal a prior worker.
  prior=Path('/root/deepep-build-validation/ubx-ep16-group4-defer-clear-92db177-host81-v1')
  r['prior_c2']=[]
+ old_processes=0
+ for proc in Path('/proc').iterdir():
+  if not proc.name.isdigit():continue
+  try:command=(proc/'cmdline').read_bytes()
+  except (FileNotFoundError,ProcessLookupError):continue
+  if str(prior).encode() in command:old_processes+=1
+ r['prior_c2_processes']=old_processes
+ assert old_processes==0,'Prior C2 processes still present; no new device launch'
  for old in sorted(prior.glob('group4-defer-gate-*')):
   evidence={'run':old.name};receipt=old/'receipt.json';active=old/'active.json'
   if receipt.exists():
