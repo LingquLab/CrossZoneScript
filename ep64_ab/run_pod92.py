@@ -521,6 +521,217 @@ def main():
             print(re.sub(r"[<>|&$`]", " ", raw)[:32000])
         return 0
 
+    if action == "verify_vs_base":
+        bs_list = list(options.get("bs", [256, 512, 1024]))
+        num_runs = int(options.get("num_runs", 10))
+        port_base = int(options.get("port", 28385))
+        hccl_base = int(options.get("hccl_base_port", 60732))
+        cand_variant = options.get("variant", "v8")
+        cand_commit = options["expected_commit"]
+        base_commit = options.get("base_commit", "c69b0dae5f113b6dceb33c0649cac13241c26c5d")
+        wait_idle_s = int(options.get("wait_idle_s", 1800))
+        poll_interval_s = int(options.get("poll_interval_s", 25))
+
+        worker_py = r"""
+import hashlib, json, os, pathlib, sys
+import torch, torch.distributed as dist, torch_npu
+sys.path.insert(0, os.getcwd())
+import deep_gemm
+from deep_gemm.mega.pod_union_policy import resolve_combine_policy
+from tests.test_mega_moe import MegaMoECase
+
+def worker(local_rank, args):
+    node_rank, num_nodes, bs_list, num_runs, out_dir = args
+    rank = node_rank * 8 + local_rank
+    world = num_nodes * 8
+    os.environ['RANK'] = str(rank)
+    os.environ['WORLD_SIZE'] = str(world)
+    os.environ['LOCAL_RANK'] = str(local_rank)
+    torch.npu.set_device(local_rank)
+    dist.init_process_group(backend='hccl', rank=rank, world_size=world)
+    group = dist.group.WORLD
+    H, I, E, topk, shared, clamp = 5120, 2304, 384, 6, 1, 10.0
+    max_bs = max(bs_list)
+    policies = {bs: resolve_combine_policy('auto', num_ranks=world, hidden=H, intermediate_hidden=I, num_experts=E, num_topk=topk, num_tokens=bs, num_shared_experts=shared) for bs in bs_list}
+    bases = {}
+    for pol in policies.values():
+        if pol.union_sync not in bases:
+            bases[pol.union_sync] = deep_gemm.SymmBuffer(group, E, topk, max_bs, H, shared, low_latency=True, union_sync=pol.union_sync)
+    case = MegaMoECase(group, H, I, E, topk, max_bs, shared, activation_clamp=clamp, with_baseline=False,
+                       base=bases[policies[max_bs].union_sync], routing='balanced', rms_norm=False, out_dtype=torch.bfloat16)
+    records = {}
+    for bs in bs_list:
+        pol = policies[bs]
+        case.buffer.destroy()
+        case.combine_urma = pol.combine_urma
+        case.buffer = deep_gemm.SymmBuffer(group, E, topk, bs, H, shared, base=bases[pol.union_sync], low_latency=True, union_sync=pol.union_sync)
+        stats = torch.arange(E // world, device='npu', dtype=torch.int32) + 17
+        exp_stats = stats.clone()
+        bs_recs = []
+        for r in range(num_runs):
+            seed_offset = r % 2
+            case.create_inputs(bs, seed_offset=seed_offset)
+            case.y.fill_(float('nan'))
+            out = case.run_fused(stats, use_rms_norm=False, low_latency=True)
+            torch.npu.synchronize()
+            u16 = out.cpu().view(torch.uint16).numpy()
+            f32 = out.float().cpu()
+            n_nan = int(torch.isnan(f32).sum().item())
+            n_inf = int(torch.isinf(f32).sum().item())
+            n_sent = int((u16 == 0xffff).sum())
+            digest = hashlib.sha256(u16.tobytes()).hexdigest()[:16]
+            counts = torch.zeros(E, device='npu', dtype=torch.int32)
+            idx = case.topk_idx.reshape(-1)
+            counts.scatter_add_(0, idx.to(torch.int64), torch.ones_like(idx, dtype=torch.int32))
+            dist.all_reduce(counts, group=group)
+            exp_stats += counts[rank * (E // world):(rank + 1) * (E // world)]
+            stats_ok = bool(torch.equal(stats, exp_stats))
+            bs_recs.append({'r': r, 's': seed_offset, 'sha': digest, 'nan': n_nan, 'inf': n_inf, 'sent': n_sent, 'stats_ok': stats_ok})
+        records[str(bs)] = bs_recs
+    p = pathlib.Path(out_dir) / f'rank{rank:04d}.json'
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(json.dumps(records))
+    dist.barrier(group)
+    case.destroy()
+    for b in bases.values():
+        b.destroy()
+    dist.destroy_process_group()
+
+if __name__ == '__main__':
+    node_rank = int(sys.argv[1])
+    num_nodes = int(sys.argv[2])
+    bs_list = json.loads(sys.argv[3])
+    num_runs = int(sys.argv[4])
+    out_dir = sys.argv[5]
+    torch.multiprocessing.spawn(worker, args=((node_rank, num_nodes, bs_list, num_runs, out_dir),), nprocs=8)
+"""
+
+        ctrl_verify_py = r"""
+import concurrent.futures, json, pathlib, shlex, subprocess, sys, time
+
+hosts = json.loads(sys.argv[1])
+master_data_ip = sys.argv[2]
+bs_list = json.loads(sys.argv[3])
+num_runs = int(sys.argv[4])
+port_base = int(sys.argv[5])
+hccl_base = int(sys.argv[6])
+variants = json.loads(sys.argv[7])
+ctr_root = sys.argv[8]
+env_file = sys.argv[9]
+py_bin = sys.argv[10]
+cname = sys.argv[11]
+worker_py = sys.argv[12]
+master = hosts[0]
+
+def hcmd(h, argv):
+    return argv if h == master else ['ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=8', 'root@' + h, shlex.join(argv)]
+
+def ccmd(h, argv):
+    return hcmd(h, ['docker', 'exec', '-i', cname, *argv])
+
+def find_snap(variant, rev):
+    p = subprocess.run(ccmd(master, ['bash', '-c', f'ls -dt {ctr_root}/{variant}/.megamoe-runs/code/{rev}-* 2>/dev/null | grep -v "\\.tar\\.gz$" | head -n 1']),
+                       capture_output=True, text=True, timeout=20, check=True)
+    snap = p.stdout.strip()
+    if not snap:
+        raise RuntimeError(f'missing_snap:{variant}:{rev}')
+    return snap
+
+all_data = {}
+for idx_v, (vname, rev) in enumerate(variants):
+    snap = find_snap(vname, rev)
+    out_ctr = f'/tmp/megamoe_verify_{vname}_{int(time.time())}'
+    w_ctr = f'{out_ctr}/verify_worker.py'
+    port = port_base + idx_v * 2
+    hccl = hccl_base + idx_v * 1000
+    def prep_node(h):
+        subprocess.run(ccmd(h, ['bash', '-c', f'mkdir -p {shlex.quote(out_ctr)} && cat > {shlex.quote(w_ctr)}']),
+                       input=worker_py, text=True, check=True, timeout=30)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+        list(pool.map(prep_node, hosts))
+
+    procs = []
+    for rk, h in enumerate(hosts):
+        cmd = (f'source {env_file} && export MASTER_ADDR={master_data_ip} MASTER_PORT={port} HCCL_IF_BASE_PORT={hccl} '
+               f'PYTHONPATH={shlex.quote(snap)}${{PYTHONPATH:+:$PYTHONPATH}} && cd {shlex.quote(snap)} && '
+               + shlex.join([py_bin, w_ctr, str(rk), str(len(hosts)), json.dumps(bs_list), str(num_runs), out_ctr]))
+        procs.append((rk, h, subprocess.Popen(ccmd(h, ['bash', '-c', cmd]), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)))
+    errs = {}
+    for rk, h, p in procs:
+        out_s, _ = p.communicate(timeout=420)
+        if p.returncode != 0:
+            errs[h] = (out_s or '').splitlines()[-10:]
+    if errs:
+        print(json.dumps({'status': 'FAIL', 'variant': vname, 'errs': errs}, ensure_ascii=False))
+        sys.exit(0)
+    # Collect rank json files from all 8 nodes
+    def fetch_node(item):
+        rk, h = item
+        p = subprocess.run(ccmd(h, ['python3', '-c', f'import glob, json, pathlib; print(json.dumps({{pathlib.Path(f).stem: json.loads(pathlib.Path(f).read_text()) for f in sorted(glob.glob("{out_ctr}/rank*.json"))}}))']),
+                           capture_output=True, text=True, check=True, timeout=30)
+        return json.loads(p.stdout)
+    merged = {}
+    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+        for d in pool.map(fetch_node, enumerate(hosts)):
+            merged.update(d)
+    all_data[vname] = merged
+
+base_d = all_data['base']
+cand_d = all_data[variants[1][0]]
+summary = {}
+for bs in [str(b) for b in bs_list]:
+    total, bit_exact, nan_bad, inf_bad, sent_bad, stats_bad = 0, 0, 0, 0, 0, 0
+    mismatches = []
+    for rk in range(64):
+        k = f'rank{rk:04d}'
+        br, cr = base_d[k][bs], cand_d[k][bs]
+        for b_it, c_it in zip(br, cr):
+            total += 1
+            if b_it['sha'] == c_it['sha']:
+                bit_exact += 1
+            elif len(mismatches) < 5:
+                mismatches.append({'rk': rk, 'r': c_it['r'], 'base': b_it['sha'], 'cand': c_it['sha']})
+            if c_it['nan'] or b_it['nan']: nan_bad += 1
+            if c_it['inf'] or b_it['inf']: inf_bad += 1
+            if c_it['sent']: sent_bad += 1
+            if not c_it['stats_ok']: stats_bad += 1
+    summary[bs] = {'total': total, 'bit_exact': bit_exact, 'nan_bad': nan_bad, 'inf_bad': inf_bad,
+                   'sent_bad': sent_bad, 'stats_bad': stats_bad, 'mismatches': mismatches}
+ok = all(v['bit_exact'] == v['total'] and v['nan_bad'] == 0 and v['inf_bad'] == 0 and v['sent_bad'] == 0 and v['stats_bad'] == 0 for v in summary.values())
+print(json.dumps({'status': 'PASS' if ok else 'FAIL', 'bit_exact_all': ok, 'summary': summary}, ensure_ascii=False))
+"""
+        wait_start = time.monotonic()
+        with ssh_connect_host(hosts[0], user, password, attempts=3) as ctrl:
+            while True:
+                st = check_all_via_ctrl(ctrl, hosts, False)
+                busy = {h: v for h, v in st["nodes"].items() if v.get("busy")}
+                if not busy:
+                    time.sleep(8)
+                    st = check_all_via_ctrl(ctrl, hosts, False)
+                    busy = {h: v for h, v in st["nodes"].items() if v.get("busy")}
+                if not busy:
+                    break
+                if time.monotonic() - wait_start >= wait_idle_s:
+                    print(json.dumps({"status": "BUSY", "npu_work_started": False, "nodes": busy}, ensure_ascii=False))
+                    return 0
+                time.sleep(poll_interval_s)
+            cmd = shlex.join([
+                "python3", "-c", ctrl_verify_py,
+                json.dumps(hosts), MASTER_DATA_IP, json.dumps(bs_list), str(num_runs),
+                str(port_base), str(hccl_base), json.dumps([["base", base_commit], [cand_variant, cand_commit]]),
+                CTR_WORK_ROOT, ENV_FILE, PYTHON_BIN, CONTAINER_NAME, worker_py,
+            ])
+            stdin, out, err = ctrl.exec_command(cmd, timeout=900)
+            stdin.close()
+            raw = out.read(65536).decode("utf-8", "replace").strip()
+            rc = out.channel.recv_exit_status()
+            if raw:
+                print(re.sub(r"[<>|&$`]", " ", raw)[:32000])
+            else:
+                et = err.read(2048).decode("utf-8", "replace").strip()
+                print(json.dumps({"status": "FAIL", "rc": rc, "err": et[-500:]}, ensure_ascii=False))
+        return 0
+
     if action == "forensic_1024":
         v7_t1 = options["v7_t1"]
         base_t1 = options["base_t1"]
