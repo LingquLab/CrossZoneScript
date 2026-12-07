@@ -1038,6 +1038,112 @@ print(json.dumps({'status': 'PASS' if ok else 'FAIL', 'bit_exact_all': ok, 'summ
             print(re.sub(r"[<>|&$`]", " ", raw)[:16000])
         return 0
 
+    if action == "run_sequence":
+        jobs = list(options["jobs"])
+        wait_idle_s = int(options.get("wait_idle_s", 3600))
+        poll_interval_s = int(options.get("poll_interval_s", 25))
+        master_data_ip = options.get("master_data_ip", MASTER_DATA_IP)
+
+        wait_start = time.monotonic()
+        waited_s = 0.0
+        ctrl = ssh_connect_host(hosts[0], user, password, attempts=3)
+        try:
+            while True:
+                busy = None
+                try:
+                    st = check_all_via_ctrl(ctrl, hosts, False)
+                    busy = {h: v for h, v in st["nodes"].items() if v.get("busy")}
+                    if not busy and wait_idle_s > 0:
+                        time.sleep(10)
+                        st = check_all_via_ctrl(ctrl, hosts, False)
+                        busy = {h: v for h, v in st["nodes"].items() if v.get("busy")}
+                    if not busy:
+                        st = check_all_via_ctrl(ctrl, hosts, True)
+                        bad = {h: v for h, v in st["nodes"].items() if v.get("busy") or v.get("container") != "running"}
+                        if bad:
+                            busy = bad
+                except Exception:
+                    waited_s = round(time.monotonic() - wait_start, 1)
+                    if waited_s >= wait_idle_s:
+                        raise
+                    try:
+                        ctrl.close()
+                    except Exception:
+                        pass
+                    time.sleep(min(poll_interval_s, max(5, wait_idle_s - int(waited_s))))
+                    ctrl = ssh_connect_host(hosts[0], user, password, attempts=3)
+                    continue
+
+                if not busy:
+                    results = []
+                    for jidx, job in enumerate(jobs):
+                        if jidx > 0:
+                            time.sleep(5)
+                            st_mid = check_all_via_ctrl(ctrl, hosts, False)
+                            busy_mid = {h: v for h, v in st_mid["nodes"].items() if v.get("busy")}
+                            if busy_mid:
+                                results.append({"job_idx": jidx, "status": "BUSY", "npu_work_started": False, "nodes": busy_mid})
+                                break
+                        j_variant = job["variant"]
+                        j_rev = job["expected_commit"]
+                        j_timer = int(job.get("timer", 0))
+                        j_bs = list(job.get("bs", [32, 64, 128, 256, 512, 1024]))
+                        j_policy = job.get("combine_policy", "auto")
+                        j_routing = job.get("routing", "balanced")
+                        j_tag = job.get("run_tag", f"{j_variant}-t{j_timer}")
+                        j_timeout = int(job.get("timeout_s", 1000))
+                        j_port = int(job.get("port", 28401 + 2 * jidx))
+                        j_verify = bool(job.get("verify_accuracy", False))
+                        j_env = job.get("extra_env") or {}
+                        cmd = shlex.join([
+                            "python3", "-c", RUN_CTRL_PY,
+                            json.dumps(hosts), master_data_ip, j_variant, j_rev, str(j_timer),
+                            json.dumps(j_bs), j_policy, j_routing, j_tag, str(j_timeout), str(j_port),
+                            CTR_WORK_ROOT, ENV_FILE, PYTHON_BIN, CONTAINER_NAME, f"{HANDOVER_DIR}/results",
+                            "1" if j_verify else "0",
+                            json.dumps(j_env),
+                        ])
+                        stdin, out, err = ctrl.exec_command(cmd, timeout=j_timeout + 180)
+                        stdin.close()
+                        raw = out.read(65536).decode("utf-8", "replace").strip()
+                        rc = out.channel.recv_exit_status()
+                        if raw:
+                            last_line = raw.splitlines()[-1].strip()
+                            try:
+                                parsed = json.loads(last_line)
+                            except Exception:
+                                parsed = {"status": "FAIL", "rc": rc, "raw_tail": last_line[-500:]}
+                        else:
+                            et = err.read(2048).decode("utf-8", "replace").strip()
+                            parsed = {"status": "FAIL", "rc": rc, "err": et[-500:]}
+                        if jidx == 0 and isinstance(parsed, dict) and parsed.get("status") == "BUSY" and parsed.get("npu_work_started") is False:
+                            waited_s = round(time.monotonic() - wait_start, 1)
+                            if waited_s < wait_idle_s:
+                                results = None
+                                time.sleep(min(poll_interval_s, max(1, wait_idle_s - int(waited_s))))
+                                break
+                        results.append(parsed)
+                        if not isinstance(parsed, dict) or parsed.get("status") != "PASS":
+                            break
+                    if results is None:
+                        continue
+                    overall = "PASS" if (len(results) == len(jobs) and all(isinstance(r, dict) and r.get("status") == "PASS" for r in results)) else "PARTIAL"
+                    payload = json.dumps({"status": overall, "waited_s": round(time.monotonic() - wait_start, 1), "results": results}, ensure_ascii=False)
+                    print(re.sub(r"[<>|&$`]", " ", payload)[:32000])
+                    return 0
+
+                waited_s = round(time.monotonic() - wait_start, 1)
+                if waited_s >= wait_idle_s:
+                    print(json.dumps({"status": "BUSY", "npu_work_started": False, "waited_s": waited_s, "nodes": busy}, ensure_ascii=False))
+                    return 0
+                time.sleep(min(poll_interval_s, max(1, wait_idle_s - int(waited_s))))
+        finally:
+            try:
+                ctrl.close()
+            except Exception:
+                pass
+        return 0
+
     if action == "run":
         variant = options["variant"]
         revision = options["expected_commit"]
