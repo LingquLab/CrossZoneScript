@@ -62,6 +62,20 @@ if outputs:
  report['node_frames']=frames[-6:]
  report['node_log_bytes']=log.stat().st_size if log.is_file() else 0
 report['completed_rows']=len(list(root.glob('*-'+name+'/verified.json')))
+report['owned_processes']=[]
+for p in pathlib.Path('/proc').iterdir():
+ if not p.name.isdecimal() or int(p.name)==os.getpid():continue
+ try:
+  args=(p/'cmdline').read_bytes().decode(errors='replace').split('\0')
+  if any(arg==str(case) or arg.startswith(str(case)+'/') or (arg.startswith('{') and json.loads(arg).get('segment')==name) for arg in args if arg):
+   report['owned_processes'].append([int(p.name),(p/'comm').read_text().strip()])
+ except (OSError,ValueError,AttributeError):pass
+if outputs:
+ report['csv_rows']=[]
+ for idx in range(8):
+  paths=list((outputs[-1]/f'node{idx:02d}').glob('case*/rank*_msprof.csv'))
+  report['csv_rows'].append([idx,len(paths),sorted(set(len(p.read_text().splitlines())-1 for p in paths))])
+ report['node0_end']=(outputs[-1]/'node00.log').read_text(errors='replace').splitlines()[-1][:180]
 report['live_controllers']=0
 for p in pathlib.Path('/proc').iterdir():
  if not p.name.isdecimal() or int(p.name)==os.getpid():continue
@@ -70,7 +84,7 @@ for p in pathlib.Path('/proc').iterdir():
  except OSError:pass
 text=json.dumps(report,separators=(',',':'))
 if len(text.encode())>=1700:
- for key in ('controller_tail','node_frames','node_errors','node_log_bytes'):report.pop(key,None)
+ for key in ('controller_tail','node_frames','node_errors','node_log_bytes','nodes'):report.pop(key,None)
  text=json.dumps(report,separators=(',',':'))
 assert len(text.encode())<1800
 print(text)
@@ -78,6 +92,18 @@ print(text)
     clients = {}
     try:
         client = connect_hosts(clients, (0,))[0]
+        host_probe = r'''import json,pathlib,subprocess
+root=pathlib.Path('/tmp/mega-moe-ceab9981-sentinel-deadline/prepare_run-deadline-candidate-1')
+files={name:(root/name).stat().st_size if (root/name).is_file() else None for name in ('stdout.json','stderr.log')}
+result=subprocess.run(['journalctl','-k','--since','2026-12-07 01:49:00 UTC','--until','2026-12-07 01:51:00 UTC','--no-pager','-o','cat'],capture_output=True,text=True,timeout=10)
+oom=[line for line in result.stdout.splitlines() if 'oom-kill' in line.lower() or 'out of memory' in line.lower() or 'killed process' in line.lower()]
+print(json.dumps({'host_read_only':True,'remote_capture_bytes':files,'kernel_log_query_exit':result.returncode,'oom_lines_in_execution_window':len(oom)},separators=(',',':')))
+'''
+        h_in, h_out, h_err = client.exec_command(shlex.join(['python3', '-c', host_probe]), timeout=15)
+        h_in.close()
+        h_raw, h_errors = h_out.read(1200), h_err.read(1200)
+        assert h_out.channel.recv_exit_status() == 0 and not h_errors
+        print(json.dumps(json.loads(h_raw), separators=(',', ':')), flush=True)
         stdin, out, err = client.exec_command(shlex.join([
             'timeout', '-k', '3', '30', 'docker', 'exec', 'deepep_test', '/usr/bin/python3', '-c', source,
             options['segment']]), timeout=40)
