@@ -16,10 +16,11 @@ import time
 
 from ssh_util import load_pod_credentials, ssh_connect
 
-CONTAINER_NAME = "dhp_megamoe_66b9b120"
+CONTAINER_NAME = "megamoe_ep64_bench"
+LEGACY_CONTAINER_NAME = "dhp_megamoe_66b9b120"
 IMAGE_NAME = "pt_lm_arm_210:hccl_ofi"
 REF_CONTAINER = "dsv4pro_128p"
-SHARE_ROOT = "/mnt/share/dhp-66b9b120"
+SHARE_ROOT = "/mnt/share/megamoe-ep64-bench"
 REPO_DIR = f"{SHARE_ROOT}/DeepGEMM-Ascend-public"
 RESULTS_DIR = f"{SHARE_ROOT}/results"
 PY_WRAPPER = f"{SHARE_ROOT}/py_in_docker.sh"
@@ -28,6 +29,9 @@ START_CONTAINER_PY = r"""
 import json, subprocess, sys
 
 cname, image, ref_c, share_root = sys.argv[1:5]
+
+# Remove legacy container name if present
+subprocess.run(['docker', 'rm', '-f', 'dhp_megamoe_66b9b120'], capture_output=True, text=True, timeout=15)
 
 # Reuse if already running
 chk = subprocess.run(['docker', 'inspect', '-f', '{{.State.Running}}', cname], capture_output=True, text=True, timeout=10)
@@ -128,7 +132,7 @@ for v in PYTHONPATH MASTER_ADDR MASTER_PORT WORLD_SIZE RANK EP_DISABLE_BARRIER_P
     fi
 done
 exec docker exec -w "$PWD" "${{env_args[@]}}" \\
-    -e DG_JIT_CACHE_DIR=/tmp/dhp-66b9b120-jit-cache \\
+    -e DG_JIT_CACHE_DIR=/tmp/megamoe-ep64-jit-cache \\
     -e HCCL_CONNECT_TIMEOUT=1800 \\
     -e HCCL_EXEC_TIMEOUT=1800 \\
     {container_name} \\
@@ -177,8 +181,8 @@ timeout_s = int(sys.argv[12])
 port = int(sys.argv[13])
 
 results_dir.mkdir(parents=True, exist_ok=True)
-log_path = results_dir / f'dhp-66b9b120-{run_tag}.log'
-diag_path = results_dir / f'dhp-66b9b120-{run_tag}.diag.json'
+log_path = results_dir / f'megamoe-ep64-{run_tag}.log'
+diag_path = results_dir / f'megamoe-ep64-{run_tag}.diag.json'
 
 # Verify node 0 NPUs idle before starting
 for dev in range(8):
@@ -319,7 +323,7 @@ def run_local(cmd, cwd=None, timeout=300):
 
 
 def build_and_upload_bundles(client, repo_url, upstream_url, revisions):
-    cache = Path(tempfile.gettempdir()) / "dhp-66b9b120-deepgemm-src"
+    cache = Path(tempfile.gettempdir()) / "megamoe-ep64-deepgemm-src"
     if not (cache / ".git").is_dir():
         run_local(["git", "clone", "--recurse-submodules", repo_url, str(cache)], timeout=300)
     else:
@@ -342,7 +346,7 @@ def build_and_upload_bundles(client, repo_url, upstream_url, revisions):
 
     run_local(["git", "submodule", "update", "--init", "--recursive", "third-party/deep-jit", "third-party/magic_enum"], cwd=str(cache), timeout=180)
 
-    bdir = Path(tempfile.gettempdir()) / "dhp-66b9b120-bundles"
+    bdir = Path(tempfile.gettempdir()) / "megamoe-ep64-bundles"
     bdir.mkdir(parents=True, exist_ok=True)
     main_b = bdir / "main.bundle"
     dj_b = bdir / "deep-jit.bundle"
@@ -379,7 +383,10 @@ def start_container_on_node(idx, hosts, user, password):
 def stop_container_on_node(idx, hosts, user, password):
     time.sleep(0.1 * (idx % 4))
     with ssh_connect(idx, hosts, user, password, attempts=3) as c:
-        stdin, out, err = c.exec_command(f"docker rm -f {shlex.quote(CONTAINER_NAME)} >/dev/null 2>&1 || true; echo OK", timeout=30)
+        stdin, out, err = c.exec_command(
+            f"docker rm -f {shlex.quote(CONTAINER_NAME)} {shlex.quote(LEGACY_CONTAINER_NAME)} >/dev/null 2>&1 || true; echo OK",
+            timeout=30,
+        )
         stdin.close()
         return hosts[idx], out.read(64).decode("utf-8", "replace").strip()
 
@@ -399,6 +406,32 @@ def main():
         with ThreadPoolExecutor(max_workers=4) as pool:
             res = dict(pool.map(lambda i: stop_container_on_node(i, hosts, user, password), range(len(hosts))))
         print(json.dumps({"status": "PASS", "cleaned": res}, ensure_ascii=False))
+        return 0
+
+    if action == "rename_env":
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            c_states = dict(pool.map(lambda i: start_container_on_node(i, hosts, user, password), range(len(hosts))))
+        migrate_py = f"""
+import pathlib, shutil
+old = pathlib.Path('/mnt/share/dhp-66b9b120')
+new = pathlib.Path({SHARE_ROOT!r})
+if old.exists() and not new.exists():
+    old.rename(new)
+elif old.exists() and new.exists():
+    shutil.rmtree(old, ignore_errors=True)
+pyw = pathlib.Path({PY_WRAPPER!r})
+if pyw.is_file():
+    txt = pyw.read_text(encoding='utf-8')
+    txt = txt.replace('dhp_megamoe_66b9b120', {CONTAINER_NAME!r}).replace('/tmp/dhp-66b9b120-jit-cache', '/tmp/megamoe-ep64-jit-cache')
+    pyw.write_text(txt, encoding='utf-8')
+    pyw.chmod(0o755)
+print('OK')
+"""
+        with ssh_connect(ctrl_idx, hosts, user, password, attempts=3) as client:
+            stdin, out, err = client.exec_command(shlex.join(["python3", "-c", migrate_py]), timeout=30)
+            stdin.close()
+            st = out.read(256).decode("utf-8", "replace").strip()
+        print(json.dumps({"status": "PASS", "containers": len(c_states), "migrate": st}, ensure_ascii=False))
         return 0
 
     if action == "setup":
