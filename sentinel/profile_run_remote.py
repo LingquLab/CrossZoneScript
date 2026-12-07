@@ -15,7 +15,7 @@ import uuid
 
 root = Path(sys.argv[1]).resolve()
 phase = sys.argv[2]
-assert phase in ('smoke', 'matrix', 'report')
+assert phase in ('smoke', 'matrix', 'report', 'repair_cli')
 manifest = json.loads((root / 'manifest.json').read_text())
 assert manifest['revision'] == 'aeb4d2fafc82712d81501356beec8186f286b083'
 assert manifest['profile_off_byte_identical']
@@ -266,6 +266,20 @@ def run_point(repeat, size):
 
 
 try:
+    if phase == 'repair_cli':
+        assert not task_processes()
+        label = 'r0-p2048'
+        assert list(state) == [label] and state[label]['reason'] == 'nonzero_exit'
+        folder = out / label
+        assert not (folder / 'unitest/result.json').exists()
+        assert 'Memory AllToAll supports NPU execution and msprof profiling' in (folder / 'controller.log').read_text()
+        destination = out / 'interrupted' / (label + '-cli-preflight-' + uuid.uuid4().hex[:8])
+        destination.mkdir(parents=True)
+        (destination / 'point.json').write_text(json.dumps(state[label], indent=2) + '\n')
+        folder.rename(destination / 'output')
+        del state[label]
+        save()
+        phase = 'smoke'
     waiting = False
     if phase != 'report':
         interruptions = 0
@@ -287,6 +301,7 @@ try:
     idle, _ = occupancy()
     print(json.dumps({'status': 'waiting_for_idle' if waiting else 'complete' if phase != 'report' else 'report',
                       'revision': manifest['revision'], 'root': str(root), 'clock_basis': clock_basis,
+                      'unitest_revision': manifest.get('unitest_revision', manifest['revision']),
                       'capture_scope': 'independent single invocations; instrumentation included; not device-time performance',
                       'passed_points': sum(p['status'] == 'passed' for p in state.values()), 'planned_points': 9,
                       'results': state, 'active_task_pids': task_processes(), 'idle_devices': sorted(idle),
