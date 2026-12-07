@@ -125,6 +125,34 @@ for sub, bname in (('third-party/deep-jit', 'deep-jit.bundle'), ('third-party/ma
     else:
         run(['git', 'fetch', str(bpath), '+refs/heads/*:refs/heads/*'], cwd=str(sub_dir), timeout=120)
 
+# 2b. Ensure elfutils headers (libdwfl.h) are available for deep-jit C++ extension build
+sysinc = share_root / 'sysinc'
+if not (sysinc / 'elfutils' / 'libdwfl.h').is_file():
+    sysinc.mkdir(parents=True, exist_ok=True)
+    if pathlib.Path('/usr/include/elfutils/libdwfl.h').is_file():
+        subprocess.run(['bash', '-lc', f'cp -a /usr/include/elfutils /usr/include/gelf.h /usr/include/libelf.h /usr/include/dwarf.h {shlex.quote(str(sysinc))}/ 2>/dev/null || true'])
+    if not (sysinc / 'elfutils' / 'libdwfl.h').is_file():
+        for img in (
+            'harbor.computing.lab.rnd.huawei.com/hisecr/vllm-ascend:nightly-ci-main-a5-openeuler-cann9.3.0_20261113161300-20261120-r129',
+            'harbor.computing.lab.rnd.huawei.com/hisecr/vllm-ascend:nightly-ci-main-a5-cann9.3.0_20261113161300-20261117-r112',
+            'ascend-triton:latest',
+            'mindspeed-llm-1126:mindspeed-llm-v1',
+            'pt_lm_arm_210:autotest',
+        ):
+            subprocess.run([
+                'docker', 'run', '--rm', '-v', f'{sysinc}:/out', '--entrypoint', 'bash', img, '-c',
+                'test -f /usr/include/elfutils/libdwfl.h && cp -a /usr/include/elfutils /usr/include/gelf.h /usr/include/libelf.h /usr/include/dwarf.h /out/ 2>/dev/null || true'
+            ], capture_output=True, text=True, timeout=30)
+            if (sysinc / 'elfutils' / 'libdwfl.h').is_file():
+                break
+    if not (sysinc / 'elfutils' / 'libdwfl.h').is_file():
+        # Try extracting elfutils-devel rpm from /mnt/local_yum if available
+        subprocess.run(['bash', '-lc',
+            f'rpms=$(find /mnt/local_yum /mnt/cdrom /root /home -maxdepth 4 -name "elfutils-devel*.rpm" -o -name "elfutils-libelf-devel*.rpm" 2>/dev/null | head -n 4); '
+            f'if [ -n "$rpms" ]; then tmp=$(mktemp -d); (cd "$tmp" && for r in $rpms; do rpm2cpio "$r" | cpio -idmu 2>/dev/null; done); '
+            f'cp -a "$tmp"/usr/include/* {shlex.quote(str(sysinc))}/ 2>/dev/null || true; rm -rf "$tmp"; fi'
+        ], capture_output=True, text=True, timeout=30)
+
 # 3. Write py_in_docker.sh wrapper (accessible on all 8 nodes via /mnt/share)
 wrapper_body = f'''#!/usr/bin/env bash
 set -euo pipefail
@@ -143,6 +171,9 @@ exec docker exec -w "$PWD" "${{env_args[@]}}" \\
     {container_name} \\
     bash -lc '
         source /usr/local/Ascend/cann/set_env.sh >/dev/null 2>&1 || true
+        if [[ -d {str(sysinc)} ]]; then
+            export CPATH="${{CPATH:+$CPATH:}}{str(sysinc)}"
+        fi
         toolchain="${{ASCEND_HOME_PATH:-/usr/local/Ascend/cann}}/tools/hcc/bin/$(uname -m)-target-linux-gnu"
         if [[ -z ${{CXX:-}} && -x "$toolchain-g++" ]] && ! c++ -std=c++20 -E -x c++ - >/dev/null 2>&1 <<< "#include <format>"; then
             export CXX="$toolchain-g++" CC="${{CC:-$toolchain-gcc}}"
