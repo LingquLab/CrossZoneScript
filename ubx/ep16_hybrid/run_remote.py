@@ -254,7 +254,7 @@ for event in events:
         if marker in (60, 61, 12, 13, 1548, 1549, 1550, 1551):
             sender_events[key].setdefault(marker, event['ts'])
     elif event['ph'] == 'X' and event['name'] in ('wqe_encode', 'submit_window', 'doorbell',
-            'source_plan_compute', 'relay_plan_compute', 'relay_route_wait'):
+            'source_plan_compute', 'relay_plan_compute', 'relay_route_wait', 'relay_bitmap_wait'):
         intervals[event['name']].append(event['dur'])
 for name, first, last in (('source_plan', 60, 61), ('relay_plan', 12, 13),
                           ('candidate_prefix_sync', 1548, 1549), ('qp_task_collect', 1550, 1551)):

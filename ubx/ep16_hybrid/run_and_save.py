@@ -84,7 +84,9 @@ def main():
                 assert row.get('profile_mode', 'full') == profile_mode
                 if selection == 0 and profile_mode == 'full':
                     assert row['rdma_aivs'] == 0 and row['mem_send_us']['aivs'] == 384
-                    assert {'source_plan_compute','relay_plan_compute','relay_route_wait'} <= row['timing_mean_max_us'].keys()
+                    phases = row['timing_mean_max_us'].keys()
+                    assert 'source_plan_compute' in phases
+                    assert 'relay_bitmap_wait' in phases or {'relay_plan_compute', 'relay_route_wait'} <= phases
                 save_trace(row, destination, log)
                 row['passed'] = True
             report['results'].append(row)
