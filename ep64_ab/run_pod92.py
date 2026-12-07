@@ -475,6 +475,29 @@ def main():
     pod_hosts, user, password = load_pod_credentials()
     hosts = options.get("hosts", pod_hosts)
 
+    if action == "diag_env":
+        with ssh_connect_host(hosts[0], user, password, attempts=3) as ctrl:
+            script = (
+                "import json, pathlib, re, subprocess\n"
+                "def sh(cmd):\n"
+                "    p = subprocess.run(cmd, capture_output=True, text=True, timeout=20)\n"
+                "    return (p.stdout + p.stderr).strip()\n"
+                "df = sh(['docker', 'exec', 'deepep_test', 'df', '-h', '/', '/workspace', '/tmp', '/dev/shm'])\n"
+                "ps = sh(['docker', 'exec', 'deepep_test', 'bash', '-c', 'ps aux | grep -E \"python|test_mega_moe\" | grep -v grep | head -n 20'])\n"
+                "plog = sh(['docker', 'exec', 'deepep_test', 'bash', '-c', "
+                "'f=$(ls -t /root/ascend/log/debug/plog/plog-*.log 2>/dev/null | head -n 6); "
+                "if [ -n \"$f\" ]; then grep -hE \"ERROR|ERR|FATAL|FAIL\" $f | tail -n 40; fi'])\n"
+                "dmesg_oom = sh(['bash', '-c', 'dmesg -T 2>/dev/null | grep -iE \"oom|killed process|segfault|hccl|ascend|error\" | tail -n 25'])\n"
+                "clean = lambda s: [re.sub(r'[<>|&$`\"\\'\\r\\t]+', ' ', l).strip()[:220] for l in s.splitlines() if l.strip()]\n"
+                "print(json.dumps({'df': clean(df), 'ps': clean(ps), 'plog': clean(plog), 'dmesg': clean(dmesg_oom)}, ensure_ascii=False))\n"
+            )
+            cmd = shlex.join(["python3", "-c", script])
+            stdin, out, err = ctrl.exec_command(cmd, timeout=45)
+            stdin.close()
+            raw = out.read(32000).decode("utf-8", "replace").strip()
+            print(re.sub(r"[<>|&$`]", " ", raw)[:32000])
+        return 0
+
     if action == "read_log":
         log_path = options["log_path"]
         tail_n = int(options.get("tail_n", 80))
