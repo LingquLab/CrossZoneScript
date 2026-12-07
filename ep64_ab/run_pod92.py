@@ -537,7 +537,7 @@ import hashlib, json, os, pathlib, sys
 import torch, torch.distributed as dist, torch_npu
 sys.path.insert(0, os.getcwd())
 import deep_gemm
-from deep_gemm.mega.pod_union_policy import resolve_combine_policy
+from deep_gemm.mega.pod_union_policy import select_pod_union_flash_policy
 from tests.test_mega_moe import MegaMoECase
 
 def worker(local_rank, args):
@@ -552,11 +552,21 @@ def worker(local_rank, args):
     group = dist.group.WORLD
     H, I, E, topk, shared, clamp = 5120, 2304, 384, 6, 1, 10.0
     max_bs = max(bs_list)
-    policies = {bs: resolve_combine_policy('auto', num_ranks=world, hidden=H, intermediate_hidden=I, num_experts=E, num_topk=topk, num_tokens=bs, num_shared_experts=shared) for bs in bs_list}
+    policies = {bs: select_pod_union_flash_policy(bs, ep=world, local_ranks=8, hidden=H, intermediate=I,
+                                                  num_experts=E, num_topk=topk, num_shared_experts=shared,
+                                                  low_latency=True, rms_norm=False) for bs in bs_list}
+    rank_hosts = [r // 8 for r in range(world)]
     bases = {}
-    for pol in policies.values():
-        if pol.union_sync not in bases:
-            bases[pol.union_sync] = deep_gemm.SymmBuffer(group, E, topk, max_bs, H, shared, low_latency=True, union_sync=pol.union_sync)
+    for union_sync in (None, 'v5'):
+        bs_for_sync = [bs for bs in bs_list if policies[bs].union_sync == union_sync]
+        if not bs_for_sync:
+            continue
+        base = deep_gemm.SymmBuffer(group, E, max(bs_for_sync), topk, H, I,
+                                    num_shared_experts=shared, union_sync=union_sync,
+                                    union_port_ids=rank_hosts if union_sync else None)
+        if any(policies[bs].combine_urma for bs in bs_for_sync):
+            base.prepare_combine_urma(rank_hosts)
+        bases[union_sync] = base
     case = MegaMoECase(group, H, I, E, topk, max_bs, shared, activation_clamp=clamp, with_baseline=False,
                        base=bases[policies[max_bs].union_sync], routing='balanced', rms_norm=False, out_dtype=torch.bfloat16)
     records = {}
@@ -564,7 +574,7 @@ def worker(local_rank, args):
         pol = policies[bs]
         case.buffer.destroy()
         case.combine_urma = pol.combine_urma
-        case.buffer = deep_gemm.SymmBuffer(group, E, topk, bs, H, shared, base=bases[pol.union_sync], low_latency=True, union_sync=pol.union_sync)
+        case.buffer = deep_gemm.SymmBuffer(group, E, bs, topk, H, I, num_shared_experts=shared, base=bases[pol.union_sync])
         stats = torch.arange(E // world, device='npu', dtype=torch.int32) + 17
         exp_stats = stats.clone()
         bs_recs = []
