@@ -50,7 +50,7 @@ def main():
         assert type(percent) in (int, float) and 0 <= percent <= 50 and (2 * float(percent)).is_integer()
         traffic = {'percent': percent}
     selection = next(iter(traffic.values()))
-    assert sizes and len(sizes) == len(set(sizes)) and set(sizes) <= {32, 64, 128, 256}
+    assert sizes and len(sizes) == len(set(sizes)) and set(sizes) <= {32, 64, 128, 256, 512}
     assert isinstance(attempt, int) and 1 <= attempt <= 99
     profile_mode = args.get('profile_mode', 'full')
     assert profile_mode in ('full', 'core-total')

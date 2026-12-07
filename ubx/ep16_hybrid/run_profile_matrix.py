@@ -13,7 +13,7 @@ def main():
     args = json.loads(parser.parse_args().args_file.read_text(encoding='utf-8'))
     revision, attempt, cases = args['revision'], args['attempt'], args['cases']
     for bs, percent, profile_mode in cases:
-        assert type(bs) is int and bs in (32, 64, 128, 256)
+        assert type(bs) is int and bs in (32, 64, 128, 256, 512)
         assert type(percent) in (int, float) and 0 <= percent <= 50 and (2 * float(percent)).is_integer()
         assert profile_mode in ('full', 'core-total')
     assert cases and len({tuple(case) for case in cases}) == len(cases)

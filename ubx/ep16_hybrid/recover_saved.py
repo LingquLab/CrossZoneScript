@@ -17,7 +17,7 @@ def main():
     assert isinstance(percent, int) and 0 <= percent <= 50
     assert isinstance(attempt, int) and 1 <= attempt <= 99
     sizes = args['sizes']
-    assert sizes and len(sizes) == len(set(sizes)) and set(sizes) <= {32, 64, 128, 256}
+    assert sizes and len(sizes) == len(set(sizes)) and set(sizes) <= {32, 64, 128, 256, 512}
     destination = DEST / revision[:7]
     destination.mkdir(parents=True, exist_ok=True)
     log = Path.cwd() / f'ep16-rdma{percent}-{attempt}-recovery.log'

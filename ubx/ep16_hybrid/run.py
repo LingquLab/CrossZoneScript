@@ -100,7 +100,7 @@ def main():
     settle_seconds = int(args.get('settle_seconds', 0))
     wait_idle_seconds = int(args.get('wait_idle_seconds', 0))
     assert re.fullmatch('[a-f0-9]{40}',revision)
-    assert batch in ('32','64','128','256') and re.fullmatch('[0-9]{1,2}',attempt)
+    assert batch in ('32','64','128','256','512') and re.fullmatch('[0-9]{1,2}',attempt)
     assert selection == 'bound-peer' or re.fullmatch(r'(?:0|[1-9][0-9]?)(?:\.[05])?', selection) and float(selection) <= 50
     assert 0 <= settle_seconds <= 15
     assert 0 <= wait_idle_seconds <= 300

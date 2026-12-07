@@ -79,7 +79,7 @@ def main():
     assert selection in (str(percent), 'bound-peer')
     default_sizes = (64, 128) if selection == 'bound-peer' else (128, 256)
     sizes = args.get('sizes', default_sizes)
-    assert sizes and all(type(bs) is int and bs in (32, 64, 128, 256) for bs in sizes)
+    assert sizes and all(type(bs) is int and bs in (32, 64, 128, 256, 512) for bs in sizes)
     root = '/root/ubx-ep16-hybrid-' + revision[:12]
     profile_mode = args.get('profile_mode', 'full')
     assert profile_mode in ('full', 'core-total')
