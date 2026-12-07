@@ -307,20 +307,34 @@ def prepare(args, output):
 
     def sync(item):
         rk, host = item
+        def extract_snap(force=False):
+            rm_cmd = f'rm -rf {q_snap}; ' if force else ''
+            inst = (f'set -eu; mkdir -p {q_parent}; {rm_cmd}'
+                    f'tmp=$(mktemp -d {q_parent}/.receive.XXXXXXXX); '
+                    'trap \'rm -rf -- "$tmp"\' EXIT; tar -xzf - -C "$tmp"; '
+                    f'mv -T "$tmp" {q_snap} || test -d {q_snap}')
+            with arc.open('rb') as st:
+                subprocess.run(shell(host, inst, local=False), stdin=st, check=True, timeout=120)
+
+        extracted = False
         if rk:
             chk_dir = subprocess.run(shell(host, f'test -d {q_snap}', local=False), timeout=30)
             if chk_dir.returncode != 0:
-                inst = (f'set -eu; mkdir -p {q_parent}; '
-                        f'tmp=$(mktemp -d {q_parent}/.receive.XXXXXXXX); '
-                        'trap \'rm -rf -- "$tmp"\' EXIT; tar -xzf - -C "$tmp"; '
-                        f'mv -T "$tmp" {q_snap} || test -d {q_snap}')
-                with arc.open('rb') as st:
-                    subprocess.run(shell(host, inst, local=False), stdin=st, check=True, timeout=120)
+                extract_snap(force=False)
+                extracted = True
         chk = (f'source {env_file} && cd {q_snap} && export PYTHONPATH="$PWD${{PYTHONPATH:+:$PYTHONPATH}}" && '
-               + shlex.join(['timeout', '60', py_bin, '-c',
+               + shlex.join(['timeout', '60', py_bin, '-X', 'faulthandler', '-c',
                              'import pathlib, deep_gemm; assert pathlib.Path(deep_gemm._C.__file__).resolve().parent == pathlib.Path.cwd() / "deep_gemm"']))
-        with (output / f'node{rk:02d}_import.log').open('w') as f:
-            subprocess.run(shell(host, chk, local=rk == 0), stdout=f, stderr=subprocess.STDOUT, check=True, timeout=80)
+        logp = output / f'node{rk:02d}_import.log'
+        with logp.open('w') as f:
+            p = subprocess.run(shell(host, chk, local=rk == 0), stdout=f, stderr=subprocess.STDOUT, timeout=80)
+        if p.returncode != 0 and rk and not extracted:
+            extract_snap(force=True)
+            with logp.open('w') as f:
+                p = subprocess.run(shell(host, chk, local=False), stdout=f, stderr=subprocess.STDOUT, timeout=80)
+        if p.returncode != 0:
+            tail = logp.read_text(errors='replace').splitlines()[-12:]
+            raise RuntimeError(f'import_failed:{host}:rc={p.returncode}:' + ' | '.join(l[:140] for l in tail))
         return host, 'source' if rk == 0 else 'verified'
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
