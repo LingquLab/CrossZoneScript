@@ -271,5 +271,3 @@ except Exception as error:
     print(json.dumps({'status': 'failed', 'phase': phase, 'error': str(error)[:500],
                       'root': str(root), 'completed_points': len(state)}), file=sys.stderr)
     raise SystemExit(1) from None
-
-
