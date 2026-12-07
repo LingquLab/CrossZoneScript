@@ -1,4 +1,5 @@
 """Read-only environment inventory; never launches an NPU kernel."""
+import concurrent.futures
 import glob
 import json
 from pathlib import Path
@@ -46,4 +47,34 @@ for value in ("/usr/local/Ascend/ascend-toolkit/latest", "/usr/local/Ascend/cann
     item["versions"] = item["versions"][:12]
     report["toolkits"].append(item)
 report["tools_present"] = {name: bool(shutil.which(name)) for name in ("bisheng", "cmake", "g++", "python3", "urma_admin")}
+def occupied(device):
+    if not exe:
+        return {'device': device, 'state': 'indeterminate', 'reason': 'npu_smi_missing'}
+    try:
+        p = subprocess.run([exe, 'info', '-t', 'proc-mem', '-i', str(device)],
+                           capture_output=True, text=True, timeout=8)
+        state = 'indeterminate'
+        if p.returncode == 0:
+            if re.search(r'Process id\s*:', p.stdout):
+                state = 'busy'
+            elif re.search(r'NPU ID\s*:\s*' + str(device) + r'(?:\s|$)', p.stdout):
+                state = 'idle'
+        return {'device': device, 'state': state, 'probe_exit': p.returncode}
+    except subprocess.TimeoutExpired:
+        return {'device': device, 'state': 'indeterminate', 'reason': 'timeout'}
+
+with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+    report['devices'] = list(pool.map(occupied, range(8)))
+report['occupancy_checked'] = True
+report['all_eight_idle'] = all(d['state'] == 'idle' for d in report['devices'])
+report['python_candidates'] = sorted(set(glob.glob('/root/miniconda3/envs/*/bin/python') +
+    glob.glob('/opt/conda/envs/*/bin/python') + glob.glob('/root/anaconda3/envs/*/bin/python')))[:12]
+report['default_python'] = shutil.which('python3')
+if shutil.which('docker'):
+    try:
+        p = subprocess.run(['docker', 'ps', '--format', '{{.Names}} {{.Image}}'],
+                           capture_output=True, text=True, timeout=8)
+        report['containers'] = p.stdout.splitlines()[:8] if p.returncode == 0 else []
+    except subprocess.TimeoutExpired:
+        report['containers'] = []
 print(json.dumps(report, ensure_ascii=False))
