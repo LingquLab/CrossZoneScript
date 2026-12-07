@@ -42,6 +42,7 @@ def main():
     receipt = json.loads(raw)
     assert receipt['revision'] == REVISION and [row['tokens'] for row in receipt['results']] == tokens
     folder = Path(r'D:\ChenBohao\09-Tackle\01-BUX-disp-comb\result-trace\urma-bandwidth')/('mesh16-' + REVISION[:7])
+    folder = folder / f'{mode}-attempt{attempt}'
     folder.mkdir(parents=True, exist_ok=True)
     for row in receipt['results']:
         target = folder/f'{mode}-tokens{row["tokens"]}.last.trace.json'
