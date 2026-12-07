@@ -27,4 +27,24 @@ result = subprocess.run([*ssh, command], capture_output=True, text=True, timeout
 if result.returncode:
     detail = result.stderr.splitlines()[-1] if result.stderr.splitlines() else 'No saved stderr summary'
     raise SystemExit('Profile execution failed: ' + detail[:1000])
-print(json.dumps(json.loads(result.stdout.splitlines()[-1])))
+summary = json.loads(result.stdout.splitlines()[-1])
+# 完整 per-lane 数据和 state 留在远端，只回传判断瓶颈需要的统计量。
+for point in summary['results'].values():
+    if point['status'] != 'passed':
+        continue
+    slowest = point['slowest_lane']
+    point['slowest_lane'] = {name: slowest[name] for name in ('rank', 'lane', 'peer', 'total_nominal_us')}
+    point['slowest_lane']['ready_wait_nominal_us'] = slowest['stages']['ready_wait']['nominal_us']
+    point['stages'] = {name: {'median_nominal_us': value['nominal_us']['median'],
+                            'range_nominal_us': [value['nominal_us']['min'], value['nominal_us']['max']],
+                            'median_share': value['share']['median']}
+                       for name, value in point['stages'].items()}
+    for tile in point['tiles']:
+        for name, value in list(tile.items()):
+            if isinstance(value, dict):
+                tile[name] = {'median_nominal_us': value['nominal_us']['median'],
+                              'range_nominal_us': [value['nominal_us']['min'], value['nominal_us']['max']],
+                              'sample_intervals': [value['intervals']['min'], value['intervals']['max']]}
+payload = json.dumps(summary)
+assert len(payload.encode('utf-8')) < 60000, 'Use the saved remote state for a smaller report'
+print(payload)
