@@ -12,6 +12,10 @@ import subprocess
 import sys
 import time
 import traceback
+import shutil
+import importlib.util
+from types import SimpleNamespace
+from concurrent.futures import ThreadPoolExecutor
 
 REPO_URL = 'https://github.com/WUHUastronaut/DeepGEMM-Ascend-public.git'
 REVISIONS = {'base': 'c69b0dae5f113b6dceb33c0649cac13241c26c5d',
@@ -264,11 +268,65 @@ def segment(options, logs):
             'results_root': str(RESULTS)}
 
 
+def collect_saved(options, logs):
+    """只收集已经完成的固定 BS32 文件，不调用任何启动或设备 API。"""
+    assert options['study'] == 'sentinel-deadline'
+    assert options['segment'] == 'deadline-recover-1'
+    case = RESULTS / 'candidate-timer0-bs32-deadline-candidate-1'
+    outputs = list(case.glob('megamoe_ep64_timer*'))
+    assert len(outputs) == 1
+    original = outputs[0]
+    for process in Path('/proc').iterdir():
+        if not process.name.isdecimal() or int(process.name) == os.getpid():
+            continue
+        try:
+            assert not ((process / 'comm').read_text().strip().startswith('python') and
+                        os.readlink(process / 'cwd') == str(case)), 'CONTROLLER_STILL_ACTIVE'
+        except (OSError, ProcessLookupError):
+            pass
+    config = json.loads((original / 'config.json').read_text())
+    assert config['num_tokens'] == [32] and config['timer'] == 0
+    assert json.loads((original / 'code_sync.json').read_text())['commit'] == REVISIONS['candidate']
+    assert len(config['hosts']) == 8
+    output = logs / original.name
+    output.mkdir()
+    for name in ('config.json', 'code_sync.json'):
+        shutil.copy2(original / name, output / name)
+    shutil.copytree(original / 'node00', output / 'node00')
+    for node in range(8):
+        text = (original / f'node{node:02d}.log').read_text()
+        assert 'timer=off |' in text and 'Traceback (most recent call last)' not in text
+        shutil.copy2(original / f'node{node:02d}.log', output / f'node{node:02d}.log')
+    env = {**os.environ, 'PATH': str(DEPLOYMENT / 'bin') + ':' + os.environ['PATH']}
+    def collect(node):
+        stage = Path(config['run_dir']) / original.name / f'node{node:02d}'
+        argv = ['scp', '-r', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10',
+                '-o', 'StrictHostKeyChecking=accept-new',
+                f'{config["hosts"][node]}:{stage}', str(output / f'node{node:02d}')]
+        run(argv, log=logs / f'collect-node{node:02d}.log', timeout=90, env=env)
+    with ThreadPoolExecutor(max_workers=3) as executor:
+        list(executor.map(collect, range(1, 8)))
+    spec = importlib.util.spec_from_file_location('saved_ep64_verifier', ROOT / 'candidate/scripts/run_megamoe_ep64.py')
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    # verify 会移动 timeline；只在新收集目录操作，原始节点文件保留。
+    with (logs / 'verification.log').open('w') as stream:
+        from contextlib import redirect_stdout
+        with redirect_stdout(stream):
+            module.verify(SimpleNamespace(**config), output)
+    row = verify_case(output, 'candidate', 32, 0, 0)
+    row['worker_exit_evidence'] = 'saved eight node completion logs; no benchmark was relaunched'
+    row['recovered_from'] = str(original)
+    save(case / 'verified.json', row)
+    return {'status': 'PASS', 'action': 'collect_saved', 'completed': [row],
+            'tests_started': False, 'revisions': REVISIONS, 'results_root': str(RESULTS)}
+
+
 def main():
     global ROOT, RESULTS, REVISIONS
     options = json.loads(sys.argv[1])
     assert options['container'] == 'deepep_test'
-    assert options['action'] in ('prepare', 'run', 'prepare_run')
+    assert options['action'] in ('prepare', 'run', 'prepare_run', 'collect_saved')
     study = options.get('study', 'data-as-flag')
     assert study in ('data-as-flag', 'sentinel', 'sentinel-collective', 'sentinel-deadline')
     if study == 'sentinel':
@@ -291,7 +349,9 @@ def main():
     logs = RESULTS / ('segment-' + options['action'] + '-' + options['segment'])
     logs.mkdir(exist_ok=False)
     try:
-        if options['action'] == 'prepare_run':
+        if options['action'] == 'collect_saved':
+            report = collect_saved(options, logs)
+        elif options['action'] == 'prepare_run':
             preparation = prepare(logs)
             report = segment(options, logs)
             report['preparation'] = preparation

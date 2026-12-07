@@ -16,7 +16,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--args-file', required=True, type=Path)
     options = json.loads(parser.parse_args().args_file.read_text())
-    assert options['action'] in ('prepare', 'run', 'prepare_run')
+    assert options['action'] in ('prepare', 'run', 'prepare_run', 'collect_saved')
     assert options['container'] == 'deepep_test'
     study = options.get('study', 'data-as-flag')
     assert study in ('data-as-flag', 'sentinel', 'sentinel-collective', 'sentinel-deadline')
@@ -56,6 +56,7 @@ def main():
     remote_parent = '/tmp/mega-moe-ceab9981-' + namespace
     remote = remote_parent + '/' + key
     with connect_hosts({}, (0,))[0] as client:
+        client.get_transport().set_keepalive(15)
         with client.open_sftp() as sftp:
             try:
                 sftp.stat(remote_parent)
@@ -73,8 +74,18 @@ def main():
         dispatch = r'''import json,pathlib,subprocess,sys
 root=pathlib.Path(sys.argv[1]); container=sys.argv[2]; limit=int(sys.argv[3])
 source=(root/'container.py').read_text(); options=(root/'options.json').read_text()
+import time
 with (root/'stdout.json').open('wb') as out,(root/'stderr.log').open('wb') as err:
- p=subprocess.run(['docker','exec','-i',container,'/usr/bin/python3','-c',source,options],stdout=out,stderr=err,timeout=limit)
+ p=subprocess.Popen(['docker','exec','-i',container,'/usr/bin/python3','-c',source,options],stdout=out,stderr=err)
+ started=time.monotonic()
+ while p.poll() is None:
+  print(json.dumps({'heartbeat':True,'elapsed_seconds':round(time.monotonic()-started)}),flush=True)
+  try:p.wait(timeout=min(10,max(1,limit-(time.monotonic()-started))))
+  except subprocess.TimeoutExpired:
+   if time.monotonic()-started>=limit:
+    p.terminate();p.wait(timeout=45)
+    raise RuntimeError('CONTAINER_EXECUTION_TIMEOUT')
+ (root/'execution.json').write_text(json.dumps({'exit_code':p.returncode,'wall_seconds':time.monotonic()-started}))
 raw=(root/'stdout.json').read_bytes(); errors=(root/'stderr.log').read_bytes()
 assert len(raw)<=56000 and not errors, 'CONTAINER_OUTPUT_REQUIRES_READ_ONLY_RECOVERY'
 report=json.loads(raw); print(json.dumps(report)); sys.exit(p.returncode)
@@ -87,7 +98,9 @@ report=json.loads(raw); print(json.dumps(report)); sys.exit(p.returncode)
         (root / 'stdout.json').write_bytes(raw)
         (root / 'stderr.log').write_bytes(errors)
         assert len(raw) <= 58000 and not errors
-        report = json.loads(raw)
+        reports = [json.loads(line) for line in raw.decode().splitlines()]
+        assert reports and not reports[-1].get('heartbeat'), 'REMOTE_RESULT_MISSING_INSPECT_RECEIPT'
+        report = reports[-1]
         # 完整结果已落盘，回传表格和状态，避免大段日志再次阻塞 outbox。
         compact = {key: report[key] for key in (
             'status', 'action', 'stop_reason', 'remaining_cases', 'wall_seconds',
