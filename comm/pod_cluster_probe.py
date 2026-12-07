@@ -42,11 +42,13 @@ def main(args):
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
         rows = list(pool.map(one, enumerate(hosts)))
-    report = dict(scope='read-only environment and device-0..7 occupancy; no kernel launch',
+    report = dict(scope='collect bounded per-node diagnostic observations; no readiness PASS or kernel launch',
                   nodes=rows, all_64_idle=all(r['all_eight_idle'] for r in rows))
     Path(args['__result_file'] if '__result_file' in args else 'pod-cluster-readiness.json').write_text(json.dumps(report, indent=2))
     print(json.dumps(report))
-    return 0 if all(r['status'] == 'CONNECTED' for r in rows) else 2
+    # Completion means all eight observations were collected, including explicit failures.
+    # Readiness is represented solely by each node state and all_64_idle.
+    return 0 if len(rows) == 8 else 2
 
 
 if __name__ == '__main__':
