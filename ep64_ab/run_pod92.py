@@ -507,6 +507,26 @@ def main():
             print(re.sub(r"[<>|&$`]", " ", raw)[:32000])
         return 0
 
+    if action == "list_results":
+        with ssh_connect_host(hosts[0], user, password, attempts=3) as ctrl:
+            script = (
+                "import csv, json, pathlib\n"
+                "root = pathlib.Path('/var/tmp/megamoe_v43_bundle_d6ecda16/results')\n"
+                "rows = []\n"
+                "for p in sorted(root.rglob('rank_max_percentiles.csv')):\n"
+                "    rel = str(p.relative_to(root))\n"
+                "    with p.open() as f:\n"
+                "        data = [{k: v for k, v in r.items() if k in ('tokens_per_rank','ranks','iterations','p50_us','p95_us','p99_us','mean_us')} for r in csv.DictReader(f)]\n"
+                "    rows.append({'path': rel, 'rows': data})\n"
+                "print(json.dumps({'count': len(rows), 'runs': rows[-25:]}, ensure_ascii=False))\n"
+            )
+            cmd = shlex.join(["python3", "-c", script])
+            stdin, out, err = ctrl.exec_command(cmd, timeout=30)
+            stdin.close()
+            raw = out.read(32000).decode("utf-8", "replace").strip()
+            print(re.sub(r"[<>|&$`]", " ", raw)[:32000])
+        return 0
+
     if action == "read_log":
         log_path = options["log_path"]
         tail_n = int(options.get("tail_n", 80))
