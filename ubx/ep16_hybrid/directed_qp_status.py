@@ -55,7 +55,20 @@ for bs in sizes:
     controller = [line.strip().replace(str(root), '<run>')[:235]
                   for line in read(root/(name+'-controller.log')).splitlines()
                   if re.search(r'Error:|AssertionError$', line)]
-    rows.append(dict(bs=bs, case=case.is_dir(), workers=len(logs),
+    perf = {}
+    if (case/'summary.json').is_file():
+        result = json.loads(read(case/'summary.json'))
+        if (result.get('bs') == bs and result.get('profile_mode') == profile_mode
+                and (result.get('rdma_mode') == 'bound-peer' if selection == 'bound-peer'
+                     else result.get('rdma_two_hop_percent') == float(selection))
+                and result.get('passed') and result.get('clock_aligned')
+                and result.get('round_end_barrier') and result.get('warmup') == 10
+                and result.get('measured') == 50):
+            perf = {key: round(result[key], 3) for key in (
+                'rank_mean_us', 'round_rank_max_mean_us', 'round_rank_max_p95_us',
+                'max_rank_start_skew_us')}
+            perf.update(route_sha256=result['route_sha256'], passed=True)
+    rows.append(dict(bs=bs, performance=perf, case=case.is_dir(), workers=len(logs),
                      clocks=len(list(case.glob('clock-calibration/*.model'))),
                      summary=(case/'summary.json').is_file(),
                      trace=(case/'dispatch.last.trace.json').is_file(),
@@ -94,7 +107,7 @@ def main():
     receipt = folder / f'rdma{selection}-attempt-{attempt}.json'
     local_rows = []
     if receipt.is_file():
-        local_rows = json.loads(receipt.read_text(encoding='utf-8'))['results']
+        local_rows = [row for row in json.loads(receipt.read_text(encoding='utf-8'))['results'] if row['bs'] in sizes]
     traces = {str(bs): (folder / f'bs{bs}-rdma{selection}.last.trace.json').is_file() for bs in sizes}
     print(json.dumps(dict(ssh_exit=result.returncode,
                           remote=json.loads(result.stdout) if result.returncode == 0 else None,
