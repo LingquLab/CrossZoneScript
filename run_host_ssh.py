@@ -5,10 +5,13 @@ import hashlib
 import io
 import json
 import logging
+import lzma
 import re
 import shlex
 import ssl
+import struct
 import sys
+import tarfile
 import urllib.request
 import warnings
 from pathlib import Path
@@ -78,12 +81,9 @@ def run():
     deps = repo.parent / 'elfutils-0.190-11' / attempt
     dep_path = shlex.quote(str(deps))
     subprocess.run(container_command(master, ['mkdir', '-p', str(deps)]), check=True, timeout=20)
-    for file in sorted(root.glob('elfutils-*-0.190-11.oe2403sp4.aarch64.rpm')):
-        subprocess.run(['docker', 'cp', str(file), f'deepep_test:{deps / file.name}'],
-                       check=True, timeout=25)
-        extract = (f'set -euo pipefail; cd {dep_path}; '
-                   f'rpm2cpio {shlex.quote(file.name)} | cpio --quiet -id "./usr/include/*"')
-        subprocess.run(shell(master, extract, local=True), check=True, timeout=30)
+    with (root / (attempt + '-headers.tar')).open('rb') as headers:
+        subprocess.run(container_command(master, ['tar', '-xf', '-', '-C', str(deps)]),
+                       stdin=headers, check=True, timeout=30)
     for header in ('elfutils/libdwfl.h', 'elfutils/libdw.h', 'libelf.h', 'gelf.h'):
         subprocess.run(container_command(master, ['test', '-f', str(deps / 'usr/include' / header)]),
                        check=True, timeout=15)
@@ -237,16 +237,50 @@ def load_paramiko():
     return paramiko
 
 
-def stage_dependencies(sftp):
+def rpm_headers(data):
+    def skip_header(offset):
+        if data[offset:offset + 4] != b'\x8e\xad\xe8\x01':
+            raise ValueError('Invalid RPM header')
+        entries, size = struct.unpack_from('>II', data, offset + 8)
+        return offset + 16 + 16 * entries + size
+
+    payload_offset = skip_header((skip_header(96) + 7) & ~7)
+    archive = lzma.decompress(data[payload_offset:])
+    offset = 0
+    while archive[offset:offset + 6] == b'070701':
+        header = archive[offset:offset + 110]
+        mode = int(header[14:22], 16)
+        size = int(header[54:62], 16)
+        namesize = int(header[94:102], 16)
+        start = offset + 110
+        name = archive[start:start + namesize - 1].decode('utf-8').removeprefix('./')
+        if name == 'TRAILER!!!':
+            return
+        start = (start + namesize + 3) & ~3
+        offset = (start + size + 3) & ~3
+        if mode & 0o170000 == 0o100000 and re.fullmatch(r'usr/include/(?:[A-Za-z0-9_-]+/)*[A-Za-z0-9_.-]+\.h', name):
+            yield name, archive[start:start + size]
+    raise ValueError('Unexpected RPM payload format')
+
+
+def stage_dependencies(sftp, attempt):
     tls = ssl._create_unverified_context()
+    headers = {}
     for package, expected in RPM_HASHES.items():
         name = package + RPM_SUFFIX
         with urllib.request.urlopen(RPM_BASE + name, context=tls, timeout=30) as response:
             data = response.read(1024 * 1024 + 1)
         if hashlib.sha256(data).hexdigest() != expected:
             raise ValueError('Unexpected openEuler development package digest')
-        with sftp.open(f'{STAGE}/{name}', 'wb') as stream:
-            stream.write(data)
+        headers.update(rpm_headers(data))
+    payload = io.BytesIO()
+    with tarfile.open(fileobj=payload, mode='w') as archive:
+        for name, content in sorted(headers.items()):
+            member = tarfile.TarInfo(name)
+            member.size = len(content)
+            archive.addfile(member, io.BytesIO(content))
+    with sftp.open(f'{STAGE}/{attempt}-headers.tar', 'wb') as stream:
+        stream.write(payload.getvalue())
 
 
 def main(options):
@@ -270,7 +304,7 @@ def main(options):
         log = f'{STAGE}/{attempt}.log'
         with client.open_sftp() as sftp:
             sftp.get_channel().settimeout(30)
-            stage_dependencies(sftp)
+            stage_dependencies(sftp, attempt)
             with sftp.open(remote, 'xw') as stream:
                 stream.write(HOST_SCRIPT.encode('utf-8'))
         launch = shlex.join(['timeout', '-k', '30', '1700', 'python3', remote,
