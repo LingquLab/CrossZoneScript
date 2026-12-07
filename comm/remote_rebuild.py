@@ -39,8 +39,8 @@ def main():
         env['CONDA_PKGS_DIRS'] = str(root / 'conda-pkgs')
         env['CONDA_ENVS_PATH'] = str(root / 'conda-envs')
         # -k applies only to this approved internal-proxy download invocation.
-        command(stage, ['timeout', '-k', '10', '720', str(conda), 'create', '-k', '--override-channels',
-                        '-c', 'conda-forge', '--prefix', str(prefix), '-y', 'gxx_linux-aarch64=14'], 720, env)
+        command(stage, ['timeout', '-k', '10', '720', str(conda), 'install', '-k', '--override-channels',
+                        '-c', 'conda-forge', '--prefix', str(prefix), '-y', 'elfutils', 'libelf'], 720, env)
         cxx = next((p for p in (prefix / 'bin/aarch64-conda-linux-gnu-c++',
                                 prefix / 'bin/aarch64-conda-linux-gnu-g++') if p.is_file()), None)
         assert cxx is not None
@@ -54,6 +54,8 @@ def main():
                  'else source /usr/local/Ascend/ascend-toolkit/set_env.sh; fi; '
                  'export ASCEND_HOME_PATH=/usr/local/Ascend/cann-9.3.0 MAX_JOBS=4 DG_USE_LOCAL_VERSION=0; '
                  'export CXX=' + shlex.quote(str(cxx)) + ' CC=' + shlex.quote(str(cc)) + '; '
+                 'export CPATH=' + shlex.quote(str(prefix / 'include')) + '; '
+                 'export LIBRARY_PATH=' + shlex.quote(str(prefix / 'lib')) + '; '
                  'export LD_LIBRARY_PATH=' + shlex.quote(str(prefix / 'lib')) + ':"${LD_LIBRARY_PATH:-}"; '
                  'cd ' + shlex.quote(str(root / 'source')) + '; ')
         stage = 'format_check'
