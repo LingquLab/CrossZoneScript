@@ -105,7 +105,7 @@ def main(args):
             stage = 'container_compile'
             body = Path(__file__).with_name('remote_rebuild.py' if args.get('action') == 'host-rebuild' else 'remote_compile.py').read_text()
             script = 'CONFIG = ' + repr(dict(root=remote, sha256=sha, revision=revision,
-                                            container=args['container'])) + '\n' + body
+                                            container=args['container'], toolchain=args.get('toolchain'))) + '\n' + body
             report['remote'] = remote_exec(script, 1450 if args.get('action') == 'host-rebuild' else 1140)
             assert report['remote']['status'] == 'PASS'
         assert git(['status', '--porcelain', '--untracked-files=no'], repo) == ''

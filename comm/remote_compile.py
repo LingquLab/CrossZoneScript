@@ -48,6 +48,15 @@ def main():
                   'export ASCEND_HOME_PATH=/usr/local/Ascend/cann-9.3.0; '
                   'export MAX_JOBS=4 DG_USE_LOCAL_VERSION=0; '
                   'cd ' + shlex.quote(str(root / 'source')) + '; ')
+        if CONFIG.get('toolchain'):
+            toolchain = Path(CONFIG['toolchain'])
+            assert (toolchain / 'bin/aarch64-conda-linux-gnu-c++').is_file()
+            prefix += ('export CXX=' + shlex.quote(str(toolchain / 'bin/aarch64-conda-linux-gnu-c++')) +
+                       ' CC=' + shlex.quote(str(toolchain / 'bin/aarch64-conda-linux-gnu-cc')) + '; '
+                       'export CPATH=' + shlex.quote(str(toolchain / 'include')) + '; '
+                       'export LIBRARY_PATH=' + shlex.quote(str(toolchain / 'lib')) + '; '
+                       'export LD_LIBRARY_PATH=' + shlex.quote(str(toolchain / 'lib')) + ':"${LD_LIBRARY_PATH:-}"; ')
+            report['compiler_prefix'] = str(toolchain)
         for stage, cmd, budget in [
             ('cpu_tests', "python3 -m unittest discover -s tests/comm_scenarios -p 'test_*.py' -v", 45),
             ('device_compile', 'python3 tests/comm_scenarios/compile.py --sdk /usr/local/Ascend/cann-9.3.0 --output ' + shlex.quote(str(root / 'device')), 480),
