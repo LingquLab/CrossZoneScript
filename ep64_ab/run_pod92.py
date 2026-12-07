@@ -537,13 +537,32 @@ def main():
         port = int(options.get("port", 28361))
         master_data_ip = options.get("master_data_ip", MASTER_DATA_IP)
         verify_accuracy = bool(options.get("verify_accuracy", False))
+        wait_idle_s = int(options.get("wait_idle_s", 0))
+        poll_interval_s = int(options.get("poll_interval_s", 25))
 
+        wait_start = time.monotonic()
+        waited_s = 0.0
         with ssh_connect_host(hosts[0], user, password, attempts=3) as ctrl:
-            st = check_all_via_ctrl(ctrl, hosts, True)
-            bad = {h: v for h, v in st["nodes"].items() if v.get("busy") or v.get("container") != "running"}
-            if bad:
-                print(json.dumps({"status": "BUSY", "npu_work_started": False, "nodes": bad}, ensure_ascii=False))
-                return 0
+            while True:
+                st = check_all_via_ctrl(ctrl, hosts, False)
+                busy = {h: v for h, v in st["nodes"].items() if v.get("busy")}
+                if not busy:
+                    if wait_idle_s > 0 and waited_s > 0:
+                        # Confirm stable idle for 8s so we don't jump into a brief gap between another job's cases.
+                        time.sleep(8)
+                        st = check_all_via_ctrl(ctrl, hosts, False)
+                        busy = {h: v for h, v in st["nodes"].items() if v.get("busy")}
+                    if not busy:
+                        st = check_all_via_ctrl(ctrl, hosts, True)
+                        bad = {h: v for h, v in st["nodes"].items() if v.get("busy") or v.get("container") != "running"}
+                        if not bad:
+                            break
+                        busy = bad
+                waited_s = round(time.monotonic() - wait_start, 1)
+                if waited_s >= wait_idle_s:
+                    print(json.dumps({"status": "BUSY", "npu_work_started": False, "waited_s": waited_s, "nodes": busy}, ensure_ascii=False))
+                    return 0
+                time.sleep(min(poll_interval_s, max(1, wait_idle_s - int(waited_s))))
             cmd = shlex.join([
                 "python3", "-c", RUN_CTRL_PY,
                 json.dumps(hosts), master_data_ip, variant, revision, str(timer_mode),
