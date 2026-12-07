@@ -546,7 +546,9 @@ def main():
         return 0
 
     if action == "check_import_all":
+        start_ctr = bool(options.get("start_containers", False))
         with ssh_connect_host(hosts[0], user, password, attempts=3) as ctrl:
+            idle_st = check_all_via_ctrl(ctrl, hosts, start_ctr)
             script = (
                 "import concurrent.futures, json, re, shlex, subprocess, sys\n"
                 "hosts = json.loads(sys.argv[1])\n"
@@ -566,7 +568,8 @@ def main():
             stdin, out, err = ctrl.exec_command(cmd, timeout=45)
             stdin.close()
             raw = out.read(32000).decode("utf-8", "replace").strip()
-            print(re.sub(r"[<>|&$`]", " ", raw)[:32000])
+            out_obj = {"all_idle": idle_st.get("all_idle"), "nodes_status": idle_st.get("nodes"), "imports": json.loads(raw) if raw else {}}
+            print(re.sub(r"[<>|&$`]", " ", json.dumps(out_obj, ensure_ascii=False))[:32000])
         return 0
 
     if action == "list_results":
