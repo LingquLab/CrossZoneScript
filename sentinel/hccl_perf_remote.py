@@ -16,7 +16,7 @@ import uuid
 
 root = Path(sys.argv[1]).resolve()
 phase = sys.argv[2]
-assert phase in ('smoke', 'matrix', 'report', 'recover')
+assert phase in ('smoke', 'matrix', 'report', 'recover', 'repair_smoke')
 manifest = json.loads((root / 'manifest.json').read_text())
 assert manifest['candidate_revision'] == 'df06465be776010e54add4ae13274900dbb2c3b4'
 work = root / 'hccl-compare'
@@ -121,7 +121,7 @@ def environment(folder):
             env.pop(name)
     lib = next(install.rglob('libtilexr-collectives.so')).parent
     env.update(ASCEND_RT_VISIBLE_DEVICES='0,1,2,3,4,5,6,7', ASCEND_GLOBAL_LOG_LEVEL='2',
-               ASCEND_PROCESS_LOG_PATH=str(folder / 'plog'), HCCL_CONNECT_TIMEOUT='60', HCCL_EXEC_TIMEOUT='60')
+               ASCEND_PROCESS_LOG_PATH=str(folder / 'plog'), HCCL_CONNECT_TIMEOUT='120', HCCL_EXEC_TIMEOUT='120')
     env['LD_LIBRARY_PATH'] = ':'.join([str(lib), '/usr/local/openmpi/lib',
         '/usr/local/Ascend/driver/lib64/driver', '/usr/local/Ascend/driver/lib64/common',
         '/usr/local/Ascend/driver/lib64', env.get('LD_LIBRARY_PATH', '')])
@@ -268,6 +268,23 @@ def summary(status):
 
 
 try:
+    if phase == 'repair_smoke':
+        assert not task_processes(), 'Task processes still exist'
+        label = 'r0-p2048-default'
+        failed = [name for name, point in state.items() if point['status'] != 'passed']
+        assert failed == [label] and state[label]['reason'] == 'result_validation_failed'
+        folder = out / label
+        evidence = '\n'.join(p.read_text(errors='replace')
+                             for p in (folder / 'plog/debug/plog').glob('plog-569830_*.log'))
+        assert 'HCCL_CONNECT_TIMEOUT' in evidence and 'value[60] is out of range[120, 7200]' in evidence
+        archive = out / 'interrupted' / (label + '-invalid-timeout-' + uuid.uuid4().hex[:8])
+        archive.mkdir(parents=True)
+        (archive / 'point.json').write_text(json.dumps(state[label], indent=2) + '\n')
+        (archive / 'state-before.json').write_text(json.dumps(state, indent=2) + '\n')
+        folder.rename(archive / 'output')
+        del state[label]
+        save()
+        phase = 'smoke'
     if phase == 'recover':
         assert not task_processes(), 'Task processes still exist'
         points = [(label, p) for label, p in state.items() if p['status'] == 'interrupted']
