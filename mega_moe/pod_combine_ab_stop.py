@@ -13,14 +13,20 @@ from pod_ep64_mte_read import connect_hosts
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--args-file', required=True, type=Path)
-    assert json.loads(parser.parse_args().args_file.read_text()) == {'segment': 'candidate-first-1'}
+    options = json.loads(parser.parse_args().args_file.read_text())
+    assert options in ({'segment': 'candidate-first-1'},
+                       {'study': 'sentinel-collective', 'segment': 'collective-candidate-1'})
+    namespace = 'sentinel-collective' if options.get('study') == 'sentinel-collective' else 'combine-ab'
     old = Path.cwd().parent / '9892bfb4-9139-485f-b1c8-82657febd9e8'
     sys.path.insert(0, str(old / 'urma-bench/ssh-deps'))
     logging.disable(logging.CRITICAL)
     source = r'''import json,os,pathlib,signal,time
-root=pathlib.Path('/deepep-test/megamoe-ep64-results/codex-ceab9981-combine-ab')
-segment='candidate-first-1'
-active=root/('segment-run-'+segment)/'active-case.json'
+root=pathlib.Path('/deepep-test/megamoe-ep64-results')/('codex-ceab9981-'+NAMESPACE)
+segment=SEGMENT
+logs=root/('segment-run-'+segment)
+if not logs.is_dir():logs=root/('segment-prepare_run-'+segment)
+assert logs.is_dir(),'SEGMENT_NOT_FOUND'
+active=logs/'active-case.json'
 folder=pathlib.Path(json.loads(active.read_text())['folder']) if active.is_file() else root/('candidate-timer0-bs32-'+segment)
 assert folder.parent==root and folder.name.endswith('-'+segment)
 def processes():
@@ -72,10 +78,11 @@ report={'segment':segment,'cancelled_controller_count':len(controllers),
         'cancelled_orchestrator_count':len(runners),'remaining_controller_count':len(current),
         'remaining_orchestrator_count':len(remaining_runners),'worker_output_created':bool(outputs),
         'tests_launched_by_cleanup':False,'other_workloads_touched':False}
-(root/('segment-run-'+segment)/'stop-receipt.json').write_text(json.dumps(report))
+(logs/'stop-receipt.json').write_text(json.dumps(report))
 print(json.dumps(report))
 assert not current and not remaining_runners,'OWNED_CONTROLLER_STILL_RUNNING'
 '''
+    source = 'NAMESPACE=' + repr(namespace) + '\nSEGMENT=' + repr(options['segment']) + '\n' + source
     clients = {}
     try:
         client = connect_hosts(clients, (0,))[0]

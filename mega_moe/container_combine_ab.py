@@ -257,6 +257,7 @@ def segment(options, logs):
             break
     return {'status': 'PASS' if len(completed) == len(cases) else 'PARTIAL',
             'action': 'run', 'completed': completed, 'stop_reason': stop_reason,
+            'revisions': REVISIONS,
             'resumed_completed': resumed, 'resource_wait_seconds': wait_seconds,
             'remaining_cases': cases[len(completed):], 'wall_seconds': round(time.monotonic() - started, 2),
             'stopped_at_complete_bs_boundary': True,
@@ -267,20 +268,30 @@ def main():
     global ROOT, RESULTS, REVISIONS
     options = json.loads(sys.argv[1])
     assert options['container'] == 'deepep_test'
-    assert options['action'] in ('prepare', 'run')
+    assert options['action'] in ('prepare', 'run', 'prepare_run')
     study = options.get('study', 'data-as-flag')
-    assert study in ('data-as-flag', 'sentinel')
+    assert study in ('data-as-flag', 'sentinel', 'sentinel-collective')
     if study == 'sentinel':
         ROOT = Path('/workspace/codex-ceab9981-combine-sentinel')
         RESULTS = Path('/deepep-test/megamoe-ep64-results/codex-ceab9981-combine-sentinel')
         REVISIONS = {'base': 'c69b0dae5f113b6dceb33c0649cac13241c26c5d',
                      'candidate': 'e1325cea7f450ae6381e616f04ec9d3479153e54'}
+    elif study == 'sentinel-collective':
+        ROOT = Path('/workspace/codex-ceab9981-sentinel-collective')
+        RESULTS = Path('/deepep-test/megamoe-ep64-results/codex-ceab9981-sentinel-collective')
+        REVISIONS = {'base': 'c69b0dae5f113b6dceb33c0649cac13241c26c5d',
+                     'candidate': '8e2663a5b662d911ac58a14402de85412a00ea26'}
     assert sha256((DEPLOYMENT / 'bin/python3').read_bytes()).hexdigest() == WRAPPER_SHA
     RESULTS.mkdir(parents=True, exist_ok=True)
     logs = RESULTS / ('segment-' + options['action'] + '-' + options['segment'])
     logs.mkdir(exist_ok=False)
     try:
-        report = prepare(logs) if options['action'] == 'prepare' else segment(options, logs)
+        if options['action'] == 'prepare_run':
+            preparation = prepare(logs)
+            report = segment(options, logs)
+            report['preparation'] = preparation
+        else:
+            report = prepare(logs) if options['action'] == 'prepare' else segment(options, logs)
         save(logs / 'result.json', report)
         print(json.dumps(report, allow_nan=False))
         return 0

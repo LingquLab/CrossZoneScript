@@ -16,10 +16,10 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--args-file', required=True, type=Path)
     options = json.loads(parser.parse_args().args_file.read_text())
-    assert options['action'] in ('prepare', 'run')
+    assert options['action'] in ('prepare', 'run', 'prepare_run')
     assert options['container'] == 'deepep_test'
     study = options.get('study', 'data-as-flag')
-    assert study in ('data-as-flag', 'sentinel')
+    assert study in ('data-as-flag', 'sentinel', 'sentinel-collective')
     wait_seconds = options.get('resource_wait_seconds', 300)
     assert wait_seconds in (300, 1800)
     predecessor = options.pop('after_task', None)
@@ -43,10 +43,13 @@ def main():
     assert hosts.index(options.pop('controller')) == 0
     # 预检已确认本任务控制机在既有清单中的索引为零。
     timeout = 1400 if options['action'] == 'prepare' else wait_seconds + 900
+    if options['action'] == 'prepare_run':
+        timeout += 1200
     source = Path(__file__).with_name('container_combine_ab.py').read_text()
     key = options['action'] + '-' + options['segment']
     assert key.replace('-', '').replace('_', '').isalnum() and len(key) < 70
-    namespace = 'combine-sentinel' if study == 'sentinel' else 'combine-ab'
+    namespace = {'data-as-flag': 'combine-ab', 'sentinel': 'combine-sentinel',
+                 'sentinel-collective': 'sentinel-collective'}[study]
     root = Path.cwd() / 'urma-bench' / namespace / key
     root.mkdir(parents=True, exist_ok=False)
     remote_parent = '/tmp/mega-moe-ceab9981-' + namespace
@@ -84,7 +87,24 @@ report=json.loads(raw); print(json.dumps(report)); sys.exit(p.returncode)
         (root / 'stderr.log').write_bytes(errors)
         assert len(raw) <= 58000 and not errors
         report = json.loads(raw)
-        print(json.dumps(report, allow_nan=False), flush=True)
+        # 完整结果已落盘，回传表格和状态，避免大段日志再次阻塞 outbox。
+        compact = {key: report[key] for key in (
+            'status', 'action', 'stop_reason', 'remaining_cases', 'wall_seconds',
+            'results_root', 'error_type', 'reason', 'retained_logs', 'active_case',
+            'revisions') if key in report}
+        compact['study'] = study
+        compact['precision_checked'] = False
+        if 'completed' in report:
+            compact['columns'] = ['variant', 'bs', 'timer', 'p50_us', 'p95_us', 'p99_us']
+            compact['rows'] = [[row.get(key) for key in compact['columns']] for row in report['completed']]
+            compact['verified_rank_profiles'] = [row['verified_rank_profiles'] for row in report['completed']]
+        builds = report.get('builds', report.get('preparation', {}).get('builds', []))
+        if builds:
+            compact['builds'] = [{'variant': row['variant'], 'revision': row['revision'],
+                                  'status': row['status']} for row in builds]
+        text = json.dumps(compact, allow_nan=False, separators=(',', ':'))
+        assert len(text.encode()) < 1800, 'SHORT_SUMMARY_REQUIRED'
+        print(text, flush=True)
         return code
 
 
