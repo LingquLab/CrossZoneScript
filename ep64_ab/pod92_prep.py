@@ -189,18 +189,71 @@ def check_one_node(idx, hosts, user, password, do_start):
         return hosts[idx], (json.loads(raw) if rc == 0 and raw else {"err_rc": rc})
 
 
+READ_V43_FAIL_PY = r"""
+import json, pathlib, re, sys
+
+def clean(lines, n=30):
+    return [re.sub(r'[<>|&$`"\'\r\t]+', ' ', l).strip()[:180] for l in lines if l.strip()][-n:]
+
+def pick(lines, pat, n=25):
+    rx = re.compile(pat, re.I)
+    return [re.sub(r'[<>|&$`"\'\r\t]+', ' ', l).strip()[:180] for l in lines if rx.search(l)][:n]
+
+out = {}
+# 1. Inspect /home/ep64-megamoe-c01b11/results for recent V4.3 logs
+rdir = pathlib.Path('/home/ep64-megamoe-c01b11/results')
+if rdir.is_dir():
+    recent = sorted(rdir.rglob('*.log'), key=lambda p: p.stat().st_mtime, reverse=True)
+    out['recent_logs'] = [str(p.relative_to(rdir)) + f' ({p.stat().st_size})' for p in recent[:30]]
+    v43_hits = {}
+    for p in recent[:40]:
+        rel = str(p.relative_to(rdir))
+        try:
+            txt = p.read_text(errors='replace').splitlines()
+        except Exception:
+            continue
+        hits = pick(txt, r'peer wait timeout|local wait timeout|507015|prefix=|wait_done=|40b091d|assert|trap|error|runtimeerror', 20)
+        if hits:
+            v43_hits[rel] = {'lines': len(txt), 'hits': hits}
+            if len(v43_hits) >= 8:
+                break
+    out['v43_hits'] = v43_hits
+
+# 2. Check /home/ep64-megamoe-c01b11/workspace and /home/ep64-megamoe-c01b11/jit
+for name, d in (('workspace', '/home/ep64-megamoe-c01b11/workspace'), ('jit', '/home/ep64-megamoe-c01b11/jit')):
+    dp = pathlib.Path(d)
+    if dp.is_dir():
+        out[name] = sorted(x.name for x in dp.iterdir())[:30]
+
+# 3. Read base-timer0-hostssh4.py (launcher reference)
+lp = pathlib.Path('/var/tmp/megamoe_v43_bundle_d6ecda16/base-timer0-hostssh4.py')
+if lp.is_file():
+    out['hostssh4_py'] = lp.read_text(errors='replace')[:7500]
+
+print(json.dumps(out, ensure_ascii=False))
+"""
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--args-file", type=Path, default=None)
     ns = parser.parse_args()
     options = json.loads(ns.args_file.read_text(encoding="utf-8")) if ns.args_file else {}
     action = options.get("action", "inspect")
-    hosts = options.get("hosts", POD92_HOSTS)
     do_start = bool(options.get("start_containers", False))
 
     logging.disable(logging.CRITICAL)
     pod_hosts, user, password = load_pod_credentials()
     hosts = options.get("hosts", pod_hosts)
+
+    if action == "read_v43_fail":
+        with ssh_connect_host(hosts[0], user, password, attempts=3) as ctrl:
+            cmd = shlex.join(["python3", "-c", READ_V43_FAIL_PY])
+            stdin, out, err = ctrl.exec_command(cmd, timeout=30)
+            stdin.close()
+            raw = out.read(32000).decode("utf-8", "replace").strip()
+            print(re.sub(r"[<>|&$`]", " ", raw)[:24000])
+        return 0
 
     if action == "inspect":
         with ssh_connect_host(hosts[0], user, password, attempts=3) as ctrl:
