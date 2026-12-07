@@ -72,13 +72,14 @@ def main():
             with sftp.file(remote + '/options.json', 'w') as stream:
                 stream.write(json.dumps(options))
         # 脚本与参数仅通过 stdin 交给容器，避免依赖宿主机与容器共享源码路径。
-        dispatch = r'''import json,pathlib,subprocess,sys
+        dispatch = r'''import json,os,pathlib,subprocess,sys
 root=pathlib.Path(sys.argv[1]); container=sys.argv[2]; limit=int(sys.argv[3])
 source=(root/'container.py').read_text(); options=(root/'options.json').read_text()
 import time
 with (root/'stdout.json').open('wb') as out,(root/'stderr.log').open('wb') as err:
  p=subprocess.Popen(['docker','exec','-i',container,'/usr/bin/python3','-c',source,options],stdout=out,stderr=err)
  started=time.monotonic()
+ (root/'execution.json').write_text(json.dumps({'status':'RUNNING','supervisor_pid':os.getpid(),'pid':p.pid,'started':time.time()}))
  while p.poll() is None:
   print(json.dumps({'heartbeat':True,'elapsed_seconds':round(time.monotonic()-started)}),flush=True)
   try:p.wait(timeout=min(10,max(1,limit-(time.monotonic()-started))))
@@ -86,7 +87,7 @@ with (root/'stdout.json').open('wb') as out,(root/'stderr.log').open('wb') as er
    if time.monotonic()-started>=limit:
     p.terminate();p.wait(timeout=45)
     raise RuntimeError('CONTAINER_EXECUTION_TIMEOUT')
- (root/'execution.json').write_text(json.dumps({'exit_code':p.returncode,'wall_seconds':time.monotonic()-started}))
+ (root/'execution.json').write_text(json.dumps({'status':'EXITED','supervisor_pid':os.getpid(),'pid':p.pid,'exit_code':p.returncode,'wall_seconds':time.monotonic()-started}))
 raw=(root/'stdout.json').read_bytes(); errors=(root/'stderr.log').read_bytes()
 assert len(raw)<=56000 and not errors, 'CONTAINER_OUTPUT_REQUIRES_READ_ONLY_RECOVERY'
 report=json.loads(raw); print(json.dumps(report)); sys.exit(p.returncode)
@@ -96,11 +97,14 @@ report=json.loads(raw); print(json.dumps(report)); sys.exit(p.returncode)
         stdin.close()
         raw, errors = out.read(58001), err.read(4097)
         code = out.channel.recv_exit_status()
+        (root / 'ssh-execution.json').write_text(json.dumps({'exit_code': code, 'stdout_bytes': len(raw),
+                                                            'stderr_bytes': len(errors)}))
         (root / 'stdout.json').write_bytes(raw)
         (root / 'stderr.log').write_bytes(errors)
         assert len(raw) <= 58000 and not errors
         reports = [json.loads(line) for line in raw.decode().splitlines()]
-        assert reports and not reports[-1].get('heartbeat'), 'REMOTE_RESULT_MISSING_INSPECT_RECEIPT'
+        if not reports or reports[-1].get('heartbeat'):
+            raise RuntimeError(f'REMOTE_RESULT_MISSING_SSH_EXIT:{code}')
         report = reports[-1]
         # 完整结果已落盘，回传表格和状态，避免大段日志再次阻塞 outbox。
         compact = {key: report[key] for key in (
@@ -131,5 +135,6 @@ if __name__ == '__main__':
         raise SystemExit(main())
     except Exception as exc:
         print(json.dumps({'status': 'FAIL', 'error_type': type(exc).__name__,
+                          'transport_reason': str(exc) if str(exc).startswith('REMOTE_RESULT_MISSING_SSH_EXIT:') else None,
                           'inspect_saved_segment_before_retry': True}))
         raise SystemExit(2)
