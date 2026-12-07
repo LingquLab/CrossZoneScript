@@ -15,8 +15,10 @@ def main():
     parser.add_argument('--args-file', required=True, type=Path)
     options = json.loads(parser.parse_args().args_file.read_text())
     assert options in ({'segment': 'candidate-first-1'},
-                       {'study': 'sentinel-collective', 'segment': 'collective-candidate-1'})
-    namespace = 'sentinel-collective' if options.get('study') == 'sentinel-collective' else 'combine-ab'
+                       {'study': 'sentinel-collective', 'segment': 'collective-candidate-1'},
+                       {'study': 'sentinel-deadline', 'segment': 'deadline-remaining-2'})
+    namespace = {'sentinel-collective': 'sentinel-collective',
+                 'sentinel-deadline': 'sentinel-deadline'}.get(options.get('study'), 'combine-ab')
     old = Path.cwd().parent / '9892bfb4-9139-485f-b1c8-82657febd9e8'
     sys.path.insert(0, str(old / 'urma-bench/ssh-deps'))
     logging.disable(logging.CRITICAL)
