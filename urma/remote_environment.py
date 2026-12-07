@@ -104,4 +104,19 @@ print(json.dumps({'python':sys.executable,'version':sys.version.split()[0],'pack
         report['container_toolchains'].append(row)
     except (subprocess.TimeoutExpired, ValueError):
         report['container_toolchains'].append({'container':name,'status':'unavailable'})
+task_root = Path('/tmp/comm-86d5-d9b04ffac8ef')
+report['comm_task'] = {'root': str(task_root), 'saved_single_state': None, 'owned_processes': []}
+state = task_root / 'single-test-state.json'
+if state.is_file():
+    report['comm_task']['saved_single_state'] = json.loads(state.read_text())
+for log in sorted((task_root / 'functional-single').glob('F*.log')):
+    text = log.read_text(errors='replace')
+    errors = [line[:350] for line in text.splitlines() if re.search(r'Error:|error:|mismatch|SIGSEGV|SIGABRT', line)][:4]
+    report['comm_task'].setdefault('single_logs', []).append({'file':str(log),'error_excerpt':errors})
+p = subprocess.run(['ps','-eo','pid,ppid,etime,args'],capture_output=True,text=True,timeout=8)
+for line in p.stdout.splitlines()[1:]:
+    cols = line.split(None, 3)
+    if len(cols) == 4 and str(task_root) in cols[3]:
+        report['comm_task']['owned_processes'].append({'pid':int(cols[0]),'ppid':int(cols[1]),'elapsed':cols[2],'program':cols[3].split()[0]})
+report['comm_task']['owned_processes'] = report['comm_task']['owned_processes'][:12]
 print(json.dumps(report, ensure_ascii=False))
