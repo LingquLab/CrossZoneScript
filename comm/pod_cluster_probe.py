@@ -37,7 +37,8 @@ def main(args):
                         toolkits=[dict(root=t['root'], versions=t['versions']) for t in env.get('toolkits', [])],
                         container_toolchains=env.get('container_toolchains', []))
         except Exception as exc:
-            return dict(node=index, host=host, status='INDETERMINATE', error_type=type(exc).__name__, all_eight_idle=False)
+            reason = str(exc) if re.fullmatch(r'[A-Z_]{1,80}', str(exc)) else type(exc).__name__
+            return dict(node=index, host=host, status='INDETERMINATE', error_type=type(exc).__name__, reason=reason, all_eight_idle=False)
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
         rows = list(pool.map(one, enumerate(hosts)))

@@ -79,13 +79,21 @@ if shutil.which('docker'):
         report['containers'] = []
 report['container_toolchains'] = []
 for name in ('w30088651-20261207-DeepGEMM', 'w30088651-20261207-DeepGEMM-openeuler'):
-    query = """import importlib.metadata as m,json,sys,os,pathlib
+    query = """import importlib.metadata as m,json,sys,os,pathlib,glob,subprocess,shutil
 v={}
 for p in ('torch','torch-npu','numpy','setuptools','ninja'):
  try: v[p]=m.version(p)
  except m.PackageNotFoundError: v[p]=None
 roots=[p for p in ('/usr/local/Ascend/cann-9.3.0','/usr/local/Ascend/ascend-toolkit/latest','/usr/local/Ascend/cann/latest') if pathlib.Path(p).is_dir()]
-print(json.dumps({'python':sys.executable,'version':sys.version.split()[0],'packages':v,'sdk_roots':roots,'ascend_home':os.environ.get('ASCEND_HOME_PATH')}))
+compilers=[]
+candidates=sorted(set(glob.glob('/usr/bin/g++*')+glob.glob('/usr/local/bin/g++*')+glob.glob('/opt/*/bin/g++*')+glob.glob('/usr/local/*/bin/g++*')))
+for cc in candidates[:12]:
+ try:
+  version=subprocess.run([cc,'--version'],capture_output=True,text=True,timeout=5)
+  check=subprocess.run([cc,'-std=c++20','-fsyntax-only','-x','c++','-'],input='#include <format>\\nint main(){auto x=std::format("{}",1);}',capture_output=True,text=True,timeout=10)
+  compilers.append({'path':cc,'version':version.stdout.splitlines()[0] if version.stdout else '', 'std_format_compiles':check.returncode==0})
+ except subprocess.TimeoutExpired: compilers.append({'path':cc,'status':'timeout'})
+print(json.dumps({'python':sys.executable,'version':sys.version.split()[0],'packages':v,'sdk_roots':roots,'ascend_home':os.environ.get('ASCEND_HOME_PATH'),'compilers':compilers}))
 """
     try:
         p = subprocess.run(['docker', 'exec', name, 'python3', '-c', query],
