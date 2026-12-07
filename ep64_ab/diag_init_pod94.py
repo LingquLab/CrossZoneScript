@@ -20,12 +20,12 @@ CLEAN_NODE_PY = r"""
 import json, re, subprocess, sys, time
 
 cname = sys.argv[1]
-# Kill only our megamoe-ep64-bench launcher/worker processes
-subprocess.run(['bash', '-lc', 'pkill -TERM -f "run_megamoe_ep64.py|megamoe-ep64-bench/DeepGEMM" 2>/dev/null || true'], timeout=10)
-subprocess.run(['docker', 'exec', cname, 'bash', '-lc', 'pkill -TERM -f "test_mega_moe.py|multiprocessing.spawn" 2>/dev/null || true'], timeout=10)
+# Kill only our megamoe-ep64-bench launcher/worker processes (bracket trick avoids self-match)
+subprocess.run(['bash', '-lc', 'pkill -TERM -f "[r]un_megamoe_ep64.py|[m]egamoe-ep64-bench/DeepGEMM" 2>/dev/null || true'], timeout=10)
+subprocess.run(['docker', 'exec', cname, 'bash', '-lc', 'pkill -TERM -f "[t]est_mega_moe.py|multiprocessing.[s]pawn" 2>/dev/null || true'], timeout=10)
 time.sleep(2)
-subprocess.run(['bash', '-lc', 'pkill -KILL -f "run_megamoe_ep64.py|megamoe-ep64-bench/DeepGEMM" 2>/dev/null || true'], timeout=10)
-subprocess.run(['docker', 'exec', cname, 'bash', '-lc', 'pkill -KILL -f "test_mega_moe.py|multiprocessing.spawn" 2>/dev/null || true'], timeout=10)
+subprocess.run(['bash', '-lc', 'pkill -KILL -f "[r]un_megamoe_ep64.py|[m]egamoe-ep64-bench/DeepGEMM" 2>/dev/null || true'], timeout=10)
+subprocess.run(['docker', 'exec', cname, 'bash', '-lc', 'pkill -KILL -f "[t]est_mega_moe.py|multiprocessing.[s]pawn" 2>/dev/null || true'], timeout=10)
 time.sleep(1)
 
 busy = []
