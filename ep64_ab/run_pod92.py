@@ -590,7 +590,7 @@ def main():
                 "    for cidx, bs in ((1, 256), (2, 512), (3, 1024)):\n"
                 "        by_iter = [[] for _ in range(30)]\n"
                 "        for rk in range(64):\n"
-                "            cp = p / f'node{rk//8:02d}' / f'case{cidx:03d}_bs{bs}_shared1' / f'rank{rk:04d}_msprof_durations.csv'\n"
+                "            cp = p / f'node{rk//8:02d}' / f'case{cidx:03d}_bs{bs}_shared1' / f'rank{rk:04d}_msprof.csv'\n"
                 "            if not cp.is_file(): continue\n"
                 "            with cp.open(newline='') as f:\n"
                 "                durs = [float(r['duration_us']) for r in csv.DictReader(f)]\n"
