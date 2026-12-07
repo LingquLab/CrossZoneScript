@@ -9,7 +9,7 @@ import re
 import shlex
 import time
 
-from ssh_util import load_paramiko
+from ssh_util import load_paramiko, load_pod_credentials
 
 POD92_HOSTS = [
     "141.61.92.183",
@@ -199,7 +199,8 @@ def main():
     do_start = bool(options.get("start_containers", False))
 
     logging.disable(logging.CRITICAL)
-    user, password = load_root_password()
+    pod_hosts, user, password = load_pod_credentials()
+    hosts = options.get("hosts", pod_hosts)
 
     if action == "inspect":
         with ssh_connect_host(hosts[0], user, password, attempts=3) as ctrl:
