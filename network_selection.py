@@ -9,11 +9,14 @@ REMOTE=r'''import collections,json,pathlib,re
 root=pathlib.Path('/home/c00996840/ai/ArcVexa');exp=root/'run/experiments/a5-ep16-clos-20261207'
 old=json.loads((exp/'path-analysis.json').read_text())
 files=list(dict.fromkeys(item['file'] for item in old['clos_excerpt']))
-selected=[];transport=[];counts=collections.Counter();functions=collections.Counter()
+selected=[];transport=[];counts=collections.Counter();functions=collections.Counter();selectors=[];instances=[];peer_channels=[]
 for name in files:
  p=root/name
  for line in p.read_text(errors='replace').splitlines():
   if 'HCCL' not in line or 'DFX_REGISTER_ALG_ATTRS' in line:continue
+  if '[selector_engine.cc:' in line:selectors.append(line[:900])
+  if '[net_instance.cc:' in line and re.search(r'layer|CLOS|rank|level',line,re.I):instances.append(line[:850])
+  if '[ccu_transport_.cc:' in line and re.search(r'level|layer|remote|rank|channel',line,re.I):peer_channels.append(line[:850])
   if re.search(r'Ccu|Select|Channel|Transport|Link',line,re.I):
    site=re.search(r'\[([a-zA-Z0-9_]+\.cc):\d+\]',line)
    if site:functions[site.group(1)]+=1
@@ -26,7 +29,7 @@ for name in files:
 def choose(lines):
  unique=list(dict.fromkeys(lines))
  return unique[:5]+unique[-5:] if len(unique)>10 else unique
-report=dict(read_only=True,files=files,counts=dict(counts),function_counts=functions.most_common(24),selection_excerpt=choose(selected),data_transport_excerpt=choose(transport),npu_tests_started=False)
+report=dict(read_only=True,files=files,counts=dict(counts),selector_excerpt=choose(selectors),network_instance_excerpt=choose(instances),peer_ccu_transport_excerpt=choose(peer_channels),npu_tests_started=False)
 (exp/'network-selection-analysis.json').write_text(json.dumps(report,indent=2))
 print(json.dumps(report))
 '''
