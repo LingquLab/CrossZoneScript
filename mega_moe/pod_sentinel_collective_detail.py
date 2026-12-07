@@ -28,12 +28,19 @@ segment=root/('segment-prepare_run-'+name)
 if not (segment/'active-case.json').is_file():
  report={'read_only':True,'tests_started_by_inspection':False,'active_case_found':False,'segment_exists':segment.is_dir()}
  report['preparation_files']=[[p.name,p.stat().st_size] for p in sorted(segment.glob('*.log'))][:10]
+ package=segment/'candidate-package.log'
+ if package.is_file():
+  lines=package.read_text(errors='replace').splitlines()
+  report['candidate_package_tail']=[line[:260] for line in lines[-4:] if not re.search(r'password|token=|secret',line,re.I)]
  report['wrapper_matches_expected']=__import__('hashlib').sha256(pathlib.Path('/opt/deepgemm-ep64/bin/python3').read_bytes()).hexdigest()=='8826c96354c4583d09231357bae8f21dee6499521ac4e5418b557415ad64aba6'
  report['live_orchestrators']=[]
+ report['live_build_processes']=[]
  for process in pathlib.Path('/proc').iterdir():
   if not process.name.isdecimal() or int(process.name)==os.getpid():continue
   try:
    args=(process/'cmdline').read_bytes().decode(errors='replace').split('\0')
+   if any('/workspace/codex-ceab9981-sync-upper-bound/' in arg or '/.megamoe-runs/code/.prepare.' in arg for arg in args if arg) and (process/'comm').read_text().strip() not in ('docker','timeout'):
+    report['live_build_processes'].append([int(process.name),(process/'comm').read_text().strip()])
    for arg in args:
     if not arg.startswith('{'):continue
     value=json.loads(arg)
@@ -48,7 +55,9 @@ if not (segment/'active-case.json').is_file():
  for log in sorted(segment.glob('*package.log')):
   errors=[line[:240] for line in log.read_text(errors='replace').splitlines() if re.search(r'error:|Error:|FAILED',line)]
   if errors:report['build_errors'].append({'file':log.name,'errors':errors[:2]})
- text=json.dumps(report,separators=(',',':'));assert len(text.encode())<1800;print(text);sys.exit(0)
+ text=json.dumps(report,separators=(',',':'))
+ if len(text.encode())>=1800:report.pop('preparation_files',None);text=json.dumps(report,separators=(',',':'))
+ assert len(text.encode())<1800;print(text);sys.exit(0)
 active=json.loads((segment/'active-case.json').read_text());case=pathlib.Path(active['folder'])
 assert case.parent==root
 controller=(case/'controller.log').read_text(errors='replace')
