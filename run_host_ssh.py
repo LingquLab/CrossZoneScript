@@ -1,17 +1,25 @@
 """Run the pinned MegaMoE launcher using Docker exec over the Pod's host SSH."""
 import concurrent.futures
 import contextlib
+import hashlib
 import io
 import json
 import logging
 import re
 import shlex
+import ssl
 import sys
+import urllib.request
 import warnings
 from pathlib import Path
 
 STAGE = '/var/tmp/megamoe_v43_bundle_d6ecda16'
-WORK = '/workspace/megamoe_sentinel_v43_ab_d6ecda16'
+RPM_BASE = 'https://repo.openeuler.org/openEuler-24.03-LTS-SP4/OS/aarch64/Packages/'
+RPM_SUFFIX = '-0.190-11.oe2403sp4.aarch64.rpm'
+RPM_HASHES = {
+    'elfutils-devel': '026afb5edbbbac858729f4d3d53ac45463693f041907540ffb738eacaa6b5b09',
+    'elfutils-libelf-devel': '620c6148453e341e47351c077a51644a6d17c6c396d002a38d550aa34d8d6f0b',
+}
 
 HOST_SCRIPT = r'''
 import concurrent.futures
@@ -67,6 +75,19 @@ def run():
         if list(pool.map(verify_idle, hosts)) != [True] * 8:
             raise RuntimeError('EP64 occupancy check failed')
 
+    deps = repo.parent / 'elfutils-0.190-11' / attempt
+    dep_path = shlex.quote(str(deps))
+    subprocess.run(container_command(master, ['mkdir', '-p', str(deps)]), check=True, timeout=20)
+    for file in sorted(root.glob('elfutils-*-0.190-11.oe2403sp4.aarch64.rpm')):
+        subprocess.run(['docker', 'cp', str(file), f'deepep_test:{deps / file.name}'],
+                       check=True, timeout=25)
+        extract = (f'set -euo pipefail; cd {dep_path}; '
+                   f'rpm2cpio {shlex.quote(file.name)} | cpio --quiet -id "./usr/include/*"')
+        subprocess.run(shell(master, extract, local=True), check=True, timeout=30)
+    for header in ('elfutils/libdwfl.h', 'elfutils/libdw.h', 'libelf.h', 'gelf.h'):
+        subprocess.run(container_command(master, ['test', '-f', str(deps / 'usr/include' / header)]),
+                       check=True, timeout=15)
+
     source = output_parent / 'launcher'
     (source / 'scripts').mkdir(parents=True)
     (source / 'tests').mkdir()
@@ -83,7 +104,7 @@ def run():
                               str(repo / 'scripts/package_megamoe_run.sh'),
                               str(repo), revision, python_bin, str(cache)])
         command = (f'test "$(git -C {shlex.quote(str(repo))} rev-parse HEAD)" = {revision} && '
-                   f'source {env_file} && {package}')
+                   f'source {env_file} && export CPATH={dep_path}/usr/include${{CPATH:+:$CPATH}} && {package}')
         log_path = output / 'package.log'
         with log_path.open('w') as log:
             subprocess.run(shell(master, command, local=True), stdout=log,
@@ -216,6 +237,18 @@ def load_paramiko():
     return paramiko
 
 
+def stage_dependencies(sftp):
+    tls = ssl._create_unverified_context()
+    for package, expected in RPM_HASHES.items():
+        name = package + RPM_SUFFIX
+        with urllib.request.urlopen(RPM_BASE + name, context=tls, timeout=30) as response:
+            data = response.read(1024 * 1024 + 1)
+        if hashlib.sha256(data).hexdigest() != expected:
+            raise ValueError('Unexpected openEuler development package digest')
+        with sftp.open(f'{STAGE}/{name}', 'wb') as stream:
+            stream.write(data)
+
+
 def main(options):
     variant, timer, attempt = (options[key] for key in ('variant', 'timer', 'attempt'))
     if timer not in (0, 1) or not re.fullmatch(r'(?:base|v43)-timer[01]-hostssh[0-9]+', attempt):
@@ -237,6 +270,7 @@ def main(options):
         log = f'{STAGE}/{attempt}.log'
         with client.open_sftp() as sftp:
             sftp.get_channel().settimeout(30)
+            stage_dependencies(sftp)
             with sftp.open(remote, 'xw') as stream:
                 stream.write(HOST_SCRIPT.encode('utf-8'))
         launch = shlex.join(['timeout', '-k', '30', '1700', 'python3', remote,
