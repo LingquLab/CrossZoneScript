@@ -73,7 +73,7 @@ def worker(rank, args):
             clock_align_calibration_windows=3,
             clock_align_calibration_gap_secs=1.0,
             clock_align_model_max_age_secs=120.0,
-            clock_align_lead_us=1000000,
+            clock_align_lead_us=args.clock_align_lead_us,
             clock_align_interval_us=1000,
             clock_align_timeout_secs=10,
             clock_align_max_pair_error_ns=None,
@@ -234,6 +234,7 @@ def worker(rank, args):
                         "model_accuracy_status": "UNASSESSED",
                         "seed": args.seed,
                         "model_error_ranks": all_errors,
+                        "clock_align_lead_us":args.clock_align_lead_us,
                         "control_mask":int(os.environ.get("DEEPEP_UBX_EP16_PAIR2_STRICT_CONTROL_MASK","0")),
                         "fm_cores":int(os.environ.get('DEEPEP_UBX_EP16_PAIR2_STRICT_FM_CORES','16')),
                         "clock_records_verified": ITERS*cores*WORLD,
@@ -265,6 +266,7 @@ def worker(rank, args):
 
 def main():
     p = argparse.ArgumentParser()
+    p.add_argument("--clock-align-lead-us",type=int,default=1000000,choices=[1000000,2000000,3000000])
     p.add_argument("--seed",type=int,default=1,choices=[1])
     p.add_argument("--batches",type=int,nargs="+",default=[32,64,128],choices=[32,64,128])
     p.add_argument("--st-path", required=True)
