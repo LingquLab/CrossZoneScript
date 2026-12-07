@@ -19,18 +19,10 @@ def run(cmd, timeout=15):
     except Exception as e:
         return -1, type(e).__name__
 
-out = {}
-_, s = run(['bash', '-lc', 'find /usr /opt /mnt/local_yum /mnt/cdrom -name "*libdwfl*" -o -name "*elfutils-devel*" 2>/dev/null | head -n 20'])
-out['find_hits'] = s.splitlines()[:20]
-_, s = run(['bash', '-lc', 'ls /etc/yum.repos.d/ /mnt/local_yum/ 2>/dev/null | head -n 30'])
-out['yum_dirs'] = s.splitlines()[:30]
-_, s = run(['bash', '-lc', 'dnf list available "*elfutils*" 2>/dev/null | head -n 15 || yum list available "*elfutils*" 2>/dev/null | head -n 15'])
-out['dnf_avail'] = s.splitlines()[:15]
-_, s = run(['bash', '-lc', 'docker exec megamoe_ep64_bench bash -lc "ls /etc/yum.repos.d/ 2>/dev/null; rpm -qa | grep -i elfutils; ls /usr/lib64/libdw* /lib64/libdw* 2>/dev/null"'])
-out['container_elf'] = s.splitlines()[:15]
 exc = pathlib.Path('/mnt/share/megamoe-ep64-bench/DeepGEMM-Ascend-public/third-party/deep-jit/include/deep_jit/utils/exception.hpp')
-out['exc_head'] = exc.read_text(errors='ignore').splitlines()[:30] if exc.is_file() else []
-print(json.dumps(out, ensure_ascii=False))
+lines = exc.read_text(errors='ignore').splitlines() if exc.is_file() else []
+dw_lines = [f'{i+1}: {ln}' for i, ln in enumerate(lines) if 'dwfl' in ln.lower() or 'dwarf' in ln.lower()]
+print(json.dumps({'dw_lines': dw_lines[:45]}, ensure_ascii=False))
 """
 
 
