@@ -73,10 +73,11 @@ try:
  r['best']=min(r['results'],key=lambda m:r['results'][m][0])
  changed=[label for label in r.get('waited_before',{}) if label.startswith('post_clock_')]
  if changed:r['performance_post_occupancy_changed']=changed
+ r['post']=await_idle('final')
  r.update(status='PASS',phase='complete')
 except Exception as exc:
  if r.get('status') not in ('WAITING_FOR_IDLE','RUNNING_AFTER_TIMEOUT'):r['status']='FAIL'
  r['error']=str(exc)[-240:]
-r['post']=check_cards_idle()
+if 'post' not in r:r['post']=check_cards_idle()
 if not r['post']['idle16'] and r.get('status') not in ('WAITING_FOR_IDLE','RUNNING_AFTER_TIMEOUT'):r['status']='FAIL'
 save();out=json.dumps(r,ensure_ascii=True,separators=(',',':'));assert len(out.encode())<3100;print(out)
