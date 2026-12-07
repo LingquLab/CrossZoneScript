@@ -28,14 +28,29 @@ active=json.loads((segment/'active-case.json').read_text());case=pathlib.Path(ac
 assert case.parent==root
 controller=(case/'controller.log').read_text(errors='replace')
 report={'read_only':True,'tests_started_by_inspection':False,'active':active['case']}
+saved=segment/'result.json'
+if saved.is_file():
+ result=json.loads(saved.read_text())
+ report['segment_result']={key:result.get(key) for key in ('status','error_type','reason')}
+ report['exception_tail']=[line[:220] for line in result.get('exception_tail',[])[-3:]]
 report['controller_tail']=[line[:230] for line in controller.splitlines()[-3:]]
 matches=re.findall(r'node (\d+) \([^\n]*?\) exited',controller)
 node=int(matches[-1]) if matches else 0
 outputs=[p for p in case.glob('megamoe_ep64_timer*') if p.is_dir()]
 report['first_failed_node']=node
+report['failed_node_explicit']=bool(matches)
 report['outputs']=len(outputs)
 report['rank_profiles']=sum(len(list(p.glob('node*/case*/rank*_msprof.csv'))) for p in outputs)
 if outputs:
+ nodes=[]
+ for idx in range(8):
+  path=outputs[-1]/f'node{idx:02d}.log'
+  if not path.is_file():nodes.append([idx,'missing']);continue
+  text=path.read_text(errors='replace')
+  errors=re.findall(r'^.*(?:RuntimeError:|AssertionError:|Error:| error:|ERR[0-9]|EI[0-9]).*$',text,re.M)
+  nodes.append([idx,path.stat().st_size,len(errors)])
+  if errors and 'first_node_error' not in report:report['first_node_error']=errors[0][:520]
+ report['nodes']=nodes
  log=outputs[-1]/f'node{node:02d}.log'
  lines=log.read_text(errors='replace').splitlines() if log.is_file() else []
  errors=[line[:520] for line in lines if re.search(r'RuntimeError:|AssertionError:|Error:| error:|\[Error\]|ERR[0-9]|EI[0-9]',line)]
@@ -54,7 +69,9 @@ for p in pathlib.Path('/proc').iterdir():
   if os.readlink(p/'cwd')==str(case) and (p/'comm').read_text().strip().startswith('python'):report['live_controllers']+=1
  except OSError:pass
 text=json.dumps(report,separators=(',',':'))
-if len(text.encode())>=1700:report['controller_tail']=report['controller_tail'][-1:];text=json.dumps(report,separators=(',',':'))
+if len(text.encode())>=1700:
+ for key in ('controller_tail','node_frames','node_errors','node_log_bytes'):report.pop(key,None)
+ text=json.dumps(report,separators=(',',':'))
 assert len(text.encode())<1800
 print(text)
 '''
