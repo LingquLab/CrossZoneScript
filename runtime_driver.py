@@ -13,7 +13,7 @@ def main():
     base=Path.cwd();context=json.loads((base/'arcvexa-a5-deploy-context.json').read_text())
     hosts=context['hosts'];assert hosts==['141.62.19.18','141.62.19.63']
     root='/home/c00996840/ai/ArcVexa'
-    def ssh(host,code,timeout=330):
+    def ssh(host,code,timeout=600):
         argv=[context['ssh'],'-i',context['private_key_path'],'-o','IdentitiesOnly=yes','-o','BatchMode=yes','-o','ConnectTimeout=10','-o','StrictHostKeyChecking=accept-new','root@'+host,'python3 -']
         p=subprocess.run(argv,input=code.encode(),stdout=subprocess.PIPE,stderr=subprocess.PIPE,timeout=timeout)
         (base/('a5-runtime-'+host+'.log')).write_bytes(p.stdout+p.stderr)
@@ -35,7 +35,7 @@ def main():
         for host in hosts:
             p=ssh(host,authorize,30);assert p.returncode==0
         shell='set -e; cd '+root+'; source .arcvexa/a5-clos-env.sh; mpirun -f configs/cluster/green-a5-ep16.hosts -n 16 -print-all-exitcodes -prepend-rank /bin/hostname'
-        check='import json,subprocess,pathlib\np=subprocess.run(["bash","-c",'+repr(shell)+'],stdout=subprocess.PIPE,stderr=subprocess.STDOUT,timeout=45)\npathlib.Path('+repr(root+'/run/experiments/a5-ep16-clos-20261207/mpi-launch.log')+').write_bytes(p.stdout)\ntext=p.stdout.decode(errors="replace")\nassert p.returncode==0,"mpi_nonzero"\nassert text.count("B01-CPU1")==8 and text.count("B01-CPU2")==8,"rank_distribution_mismatch"\nprint(json.dumps(dict(mpi_ranks=16,per_host_ranks=8,mpi_launch_passed=True,npu_tests_started=False)))\n'
+        check='import json,re,subprocess,pathlib\np=subprocess.run(["bash","-c",'+repr(shell)+'],stdout=subprocess.PIPE,stderr=subprocess.STDOUT,timeout=45)\npathlib.Path('+repr(root+'/run/experiments/a5-ep16-clos-20261207/mpi-launch.log')+').write_bytes(p.stdout)\ntext=p.stdout.decode(errors="replace")\nassert p.returncode==0,"mpi_nonzero"\nranks=re.findall(r"^\\[\\d+\\]\\s+(B01-CPU[12])\\s*$",text,re.M)\nassert ranks.count("B01-CPU1")==8 and ranks.count("B01-CPU2")==8,"rank_distribution_mismatch"\nprint(json.dumps(dict(mpi_ranks=16,per_host_ranks=8,mpi_launch_passed=True,npu_tests_started=False)))\n'
         p=ssh(hosts[0],check,60);assert p.returncode==0,'mpi_launch_failed_saved_log'
         report['mpi_launch']=json.loads(p.stdout)
         report['status']='passed'
