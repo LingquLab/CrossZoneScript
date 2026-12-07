@@ -39,7 +39,7 @@ print(json.dumps({'busy': busy}))
 STAGE_PROBE_WORKER_PY = r"""
 import faulthandler, os, sys, time
 faulthandler.enable()
-faulthandler.dump_traceback_later(35, repeat=False)
+faulthandler.dump_traceback_later(110, repeat=False)
 import torch, torch.distributed as dist, torch.multiprocessing as mp
 import deep_gemm
 from deep_gemm.testing.envs import init_dist
@@ -48,7 +48,7 @@ def worker(local_rank):
     t0 = time.monotonic()
     def mark(msg):
         if local_rank == 0:
-            print(f'[R{int(os.environ["RANK"])}*8+{local_rank} +{time.monotonic()-t0:.2f}s] {msg}', flush=True)
+            print(f'[MARK R{int(os.environ["RANK"])} +{time.monotonic()-t0:.2f}s] {msg}', flush=True)
     mark('S0:start')
     rank, num_ranks, group = init_dist(local_rank, 8)
     mark(f'S1:init_dist_ok world={num_ranks}')
@@ -96,7 +96,7 @@ for node, host in enumerate(hosts):
     cmd = (
         f'set -e; source /mnt/share/megamoe-ep64-bench/host_env.sh; '
         f'cd {shlex.quote(snap)}; export PYTHONPATH="$PWD${{PYTHONPATH:+:$PYTHONPATH}}"; '
-        f'timeout -k 10s 50s env MASTER_ADDR={hosts[0]} MASTER_PORT={port} WORLD_SIZE={len(hosts)} RANK={node} '
+        f'timeout -k 10s 140s env MASTER_ADDR={hosts[0]} MASTER_PORT={port} WORLD_SIZE={len(hosts)} RANK={node} '
         f'HCCL_CONNECT_TIMEOUT=120 HCCL_EXEC_TIMEOUT=120 '
         f'{shlex.quote(py_wrapper)} {shlex.quote(str(worker_py_path))}'
     )
@@ -110,7 +110,7 @@ t0 = time.monotonic()
 rcs = {}
 for node, (p, f) in procs.items():
     try:
-        rcs[node] = p.wait(timeout=65)
+        rcs[node] = p.wait(timeout=160)
     except subprocess.TimeoutExpired:
         p.kill()
         rcs[node] = 124
@@ -119,22 +119,20 @@ for node, (p, f) in procs.items():
 def clean(lines, n=12):
     return [re.sub(r'[<>|&$`"\'\r\t]+', ' ', l).strip()[:160] for l in lines if l.strip()][-n:]
 
-out_logs = {}
-for node in (0, 1, 7):
-    txt = logs[node].read_text(errors='replace').splitlines()
-    out_logs[f'n{node}'] = clean(txt, 14)
-
-# Also check if any other node failed differently
+marks = {}
+tails = {}
 for node in range(len(hosts)):
-    if rcs[node] != 0 and f'n{node}' not in out_logs:
-        txt = logs[node].read_text(errors='replace').splitlines()
-        out_logs[f'n{node}'] = clean(txt, 8)
+    txt = logs[node].read_text(errors='replace').splitlines()
+    marks[f'n{node}'] = [re.sub(r'[<>|&$`"\'\r\t]+', ' ', l).strip()[:120] for l in txt if '[MARK ' in l]
+    if node in (0, 1) or rcs[node] != 0:
+        tails[f'n{node}'] = clean(txt, 10)
 
 print(json.dumps({
     'status': 'PASS' if all(v == 0 for v in rcs.values()) else 'FAIL',
     'elapsed_s': round(time.monotonic() - t0, 2),
     'rcs': rcs,
-    'logs': out_logs,
+    'marks': marks,
+    'tails': tails,
 }, ensure_ascii=False))
 """
 
@@ -176,7 +174,7 @@ def main():
             json.dumps(hosts), PY_WRAPPER, SNAP_GLOB,
             f"{SHARE_ROOT}/stage_probe_worker.py", STAGE_PROBE_WORKER_PY, str(port),
         ])
-        stdin, out, err = client.exec_command(cmd, timeout=90)
+        stdin, out, err = client.exec_command(cmd, timeout=200)
         stdin.close()
         raw = out.read(16000).decode("utf-8", "replace").strip()
         print(re.sub(r"[<>|&$`]", " ", raw)[:10000])
