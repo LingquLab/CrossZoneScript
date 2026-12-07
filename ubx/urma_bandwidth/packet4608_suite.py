@@ -1,5 +1,6 @@
 """Complete the requested 4608-byte cases, retaining each result before the next launch."""
 import argparse
+import hashlib
 import json
 from pathlib import Path
 import subprocess
@@ -21,6 +22,16 @@ def main():
     receipt_path = destination/f'packet4608-suite-{attempt_base}-receipt.json'
     assert not receipt_path.exists(), 'prior suite receipt exists; inspect before repeating tests'
     rows = []
+    if 'resume_from_attempt_base' in supplied:
+        prior = destination/f"packet4608-suite-{int(supplied['resume_from_attempt_base'])}-receipt.json"
+        saved = json.loads(prior.read_bytes())
+        assert saved['revision'] == REVISION and saved['token_bytes'] == 4608
+        rows = saved['results']
+        # 已完成数据只校验本地 trace 哈希，不重复发包。
+        for row in rows:
+            trace = Path(row['local_trace_directory'])/f"{row['path']}-tokens{row['tokens']}.last.trace.json"
+            assert row['trace_verified'] and hashlib.sha256(trace.read_bytes()).hexdigest() == row['trace_sha256']
+        receipt_path.write_text(json.dumps(saved,indent=2)+'\n',encoding='utf-8')
     jobs = [dict(backend='mem',mode='within_4p',tokens=[8],attempt=1,recover=True),
             dict(backend='mem',mode='within_4p',tokens=[16,32],attempt=2,recover=True),
             dict(backend='mem',mode='within_4p',tokens=[64],attempt=3,recover=True)]
@@ -33,16 +44,30 @@ def main():
         for index,tokens in enumerate(counts):
             jobs.append(dict(backend=backend,mode=mode,tokens=[tokens],attempt=attempt_base+index))
     for job in jobs:
-        label = f"{job['backend']}-{job['mode']}-{job['tokens'][0]}-{job['attempt']}"
-        config = destination/f'{label}.args.json'
-        config.write_text(json.dumps(dict(token_bytes=4608,**job)),encoding='utf-8')
-        log = destination/f'{label}.green.log'
-        command = [sys.executable,str(Path(__file__).with_name('mesh16.py')),'--args-file',str(config)]
-        # 每档独立建立 SSH，stdout/stderr 直接落盘，测试失败时保留完整退出证据。
-        with log.open('wb') as stream:
-            checked = subprocess.run(command,stdout=stream,stderr=subprocess.STDOUT,timeout=1550)
-        if checked.returncode != 0:
-            print(json.dumps(dict(passed=False,completed=len(rows),failed=job,exit_code=checked.returncode,
+        completed = {(r['backend'],r['path'],r['tokens']) for r in rows}
+        if all((job['backend'],job['mode'],t) in completed for t in job['tokens']):
+            continue
+        first_attempt = job['attempt']
+        for retry in range(3):
+            current = dict(job,attempt=first_attempt+retry*100)
+            label = f"{current['backend']}-{current['mode']}-{current['tokens'][0]}-{current['attempt']}"
+            config = destination/f'{label}.args.json'
+            config.write_text(json.dumps(dict(token_bytes=4608,**current)),encoding='utf-8')
+            log = destination/f'{label}.green.log'
+            command = [sys.executable,str(Path(__file__).with_name('mesh16.py')),'--args-file',str(config)]
+            # 每档独立建立 SSH，完整保留每次启动的输出与退出状态。
+            with log.open('wb') as stream:
+                checked = subprocess.run(command,stdout=stream,stderr=subprocess.STDOUT,timeout=1550)
+            if checked.returncode == 0:
+                break
+            reports = []
+            for line in log.read_text(errors='replace').splitlines():
+                if line.startswith('{'):
+                    try: reports.append(json.loads(line))
+                    except json.JSONDecodeError: pass
+            if retry < 2 and any(r.get('clock_retryable') is True for r in reports):
+                continue
+            print(json.dumps(dict(passed=False,completed=len(rows),failed=current,exit_code=checked.returncode,
                                   local_receipt=str(receipt_path),local_log=str(log))))
             raise RuntimeError('packet4608 suite case failed; inspect saved case log')
         receipt = json.loads(log.read_bytes())

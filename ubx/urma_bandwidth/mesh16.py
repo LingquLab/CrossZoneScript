@@ -43,6 +43,7 @@ def main():
             stream.write(result.stderr)
         if result.returncode != 0:
             print(json.dumps(dict(error_type='CommandExit', exit_code=result.returncode,
+                                  clock_retryable=b'"clock_retryable": true' in result.stdout,
                                   diagnostic_tail=result.stderr.decode(errors='replace')[-1200:])), flush=True)
             raise RuntimeError('mesh16 command failed; inspect local log and saved server evidence')
         return result.stdout

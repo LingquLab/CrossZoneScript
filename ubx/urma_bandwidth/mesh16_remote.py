@@ -61,6 +61,13 @@ def main():
         phase.write_text(f'tokens{tokens}: calibration and workers')
         with (destination/f'tokens{tokens}-controller.log').open('wb') as log:
             checked = subprocess.run(command, stdout=log, stderr=subprocess.STDOUT, timeout=580)
+        if checked.returncode != 0:
+            failed_case = (output if args.token_bytes == 4096 else output/f'packet{args.token_bytes}')/f'tokens{tokens}'
+            # 仅校准阶段的 507033 允许重新启动，发送 worker 已启动时不自动重试。
+            clock_logs = list((failed_case/'clock-calibration').glob('*.log'))
+            unavailable = sum('set device: 507033' in p.read_text(errors='replace') for p in clock_logs)
+            if unavailable and not list(failed_case.glob('rank*.log')):
+                print(json.dumps(dict(clock_retryable=True, startup_code=507033, affected=unavailable)),flush=True)
         assert checked.returncode == 0, f'tokens{tokens} controller failed: exit {checked.returncode}'
         phase.write_text(f'tokens{tokens}: validate')
         case = (output if args.token_bytes == 4096 else output/f'packet{args.token_bytes}')/f'tokens{tokens}'
