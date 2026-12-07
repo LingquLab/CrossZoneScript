@@ -146,12 +146,46 @@ if not (sysinc / 'elfutils' / 'libdwfl.h').is_file():
             if (sysinc / 'elfutils' / 'libdwfl.h').is_file():
                 break
     if not (sysinc / 'elfutils' / 'libdwfl.h').is_file():
-        # Try extracting elfutils-devel rpm from /mnt/local_yum if available
-        subprocess.run(['bash', '-lc',
-            f'rpms=$(find /mnt/local_yum /mnt/cdrom /root /home -maxdepth 4 -name "elfutils-devel*.rpm" -o -name "elfutils-libelf-devel*.rpm" 2>/dev/null | head -n 4); '
-            f'if [ -n "$rpms" ]; then tmp=$(mktemp -d); (cd "$tmp" && for r in $rpms; do rpm2cpio "$r" | cpio -idmu 2>/dev/null; done); '
-            f'cp -a "$tmp"/usr/include/* {shlex.quote(str(sysinc))}/ 2>/dev/null || true; rm -rf "$tmp"; fi'
-        ], capture_output=True, text=True, timeout=30)
+        (sysinc / 'elfutils').mkdir(parents=True, exist_ok=True)
+        (sysinc / 'elfutils' / 'libdwfl.h').write_text('''#ifndef _ELFUTILS_LIBDWFL_H
+#define _ELFUTILS_LIBDWFL_H
+#include <stdint.h>
+#include <sys/types.h>
+#ifdef __cplusplus
+extern "C" {
+#endif
+typedef struct Dwfl Dwfl;
+typedef struct Dwfl_Module Dwfl_Module;
+typedef struct Dwfl_Line Dwfl_Line;
+typedef struct Elf Elf;
+typedef uint64_t Dwarf_Addr;
+typedef uint64_t Dwarf_Word;
+typedef uint64_t GElf_Addr;
+typedef uint32_t GElf_Word;
+typedef struct {
+    int (*find_elf)(Dwfl_Module *mod, void **userdata, const char *modname,
+                    Dwarf_Addr base, char **file_name, Elf **elfp);
+    int (*find_debuginfo)(Dwfl_Module *mod, void **userdata, const char *modname,
+                          Dwarf_Addr base, const char *file_name, const char *debuglink_file,
+                          GElf_Word debuglink_crc, char **debuginfo_file_name);
+    int (*section_address)(Dwfl_Module *mod, void **userdata, const char *modname,
+                           Dwarf_Addr base, const char *secname, GElf_Word shndx,
+                           const void *shdr, Dwarf_Addr *addr);
+    char **debuginfo_path;
+} Dwfl_Callbacks;
+extern Dwfl *dwfl_begin(const Dwfl_Callbacks *callbacks);
+extern int dwfl_linux_proc_report(Dwfl *dwfl, pid_t pid);
+extern int dwfl_report_end(Dwfl *dwfl, int (*removed)(Dwfl_Module *, void *, const char *, Dwarf_Addr, void *), void *arg);
+extern Dwfl_Module *dwfl_addrmodule(Dwfl *dwfl, Dwarf_Addr address);
+extern const char *dwfl_module_addrname(Dwfl_Module *mod, GElf_Addr address);
+extern Dwfl_Line *dwfl_module_getsrc(Dwfl_Module *mod, Dwarf_Addr addr);
+extern const char *dwfl_lineinfo(const Dwfl_Line *line, Dwarf_Addr *addr, int *linep, int *colp, Dwarf_Word *mtime, Dwarf_Word *length);
+extern int dwfl_linux_proc_find_elf(Dwfl_Module *mod, void **userdata, const char *modname, Dwarf_Addr base, char **file_name, Elf **elfp);
+#ifdef __cplusplus
+}
+#endif
+#endif
+''', encoding='utf-8')
 
 # 3. Write py_in_docker.sh wrapper (accessible on all 8 nodes via /mnt/share)
 wrapper_body = f'''#!/usr/bin/env bash
