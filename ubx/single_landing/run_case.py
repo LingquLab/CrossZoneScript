@@ -14,6 +14,8 @@ bs=cfg['bs'];assert bs in (32,64,128,256)
 attempt=cfg.get('attempt',1)
 assert type(attempt) is int and attempt>=1
 recover=cfg.get('recover',False)
+port_base=cfg.get('port_base',22000)
+assert type(port_base) is int and 1024<=port_base<=61000
 recovery_number=cfg.get('recovery_number',1)
 recovery_tag='recover' if recovery_number==1 else f'recover{recovery_number}'
 suffix=f'-{recovery_tag}-attempt{attempt}' if recover else '' if attempt==1 else f'-attempt{attempt}'
@@ -55,7 +57,7 @@ if not recover:
 def run(item):
     index,host=item;root=state['hosts'][host]['root']
     p=subprocess.run(['ssh','-o','BatchMode=yes','-o','ConnectTimeout=10','root@'+host,
-                      f'bash -s -- {root} {index} {bs} '+state['revision']+' '+str(attempt)+(' recover' if recover else '')],input=remote.encode('utf-8'),capture_output=True,timeout=850)
+                      f'bash -s -- {root} {index} {bs} '+state['revision']+' '+str(attempt)+(' recover' if recover else ' run')+' '+str(port_base)],input=remote.encode('utf-8'),capture_output=True,timeout=850)
     Path(f'single-bs{bs}{suffix}-host{index}.stdout').write_bytes(p.stdout)
     Path(f'single-bs{bs}{suffix}-host{index}.stderr').write_bytes(p.stderr)
     return {'host':host,'exit':p.returncode,'summary':json.loads(p.stdout) if p.returncode==0 else {'error':p.stderr.decode('utf-8',errors='replace')[-500:]}}

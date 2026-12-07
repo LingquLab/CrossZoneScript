@@ -20,7 +20,8 @@ if not read_only:
         return p.returncode==0 and 'No process in device.' in p.stdout
     with concurrent.futures.ThreadPoolExecutor(max_workers=16) as pool:
         assert all(pool.map(idle,range(16))),'NPU occupied or probe indeterminate'
-    port=22000+(32,64,128,256).index(bs)*600
+    port_base=int(sys.argv[7]) if len(sys.argv)>7 else 22000
+    port=port_base+(32,64,128,256).index(bs)*(600 if port_base==22000 else 1000)
     command=['python3',str(runner),'--host-index',str(index),'--local-ranks','16','--devices',*map(str,range(16)),
              '--nics',*[f'hrn5_{i//2}' for i in range(16)],'--coordinator','90.90.93.188','--port',str(port),
              '--build',str(root/'build'),'--output',str(output),'--bs',str(bs),'--tick-hz','1000000000',
