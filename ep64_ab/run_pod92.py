@@ -444,7 +444,7 @@ if out_dir and out_dir.is_dir():
             p = out_dir / lf
             if p.is_file():
                 ls = p.read_text(errors='replace').splitlines()
-                tails[lf] = [re.sub(r'[<>|&$`"\'\r\t]+', ' ', l).strip()[:160] for l in ls[-10:] if l.strip()]
+                tails[lf] = [re.sub(r'[<>|&$`"\'\r\t]+', ' ', l).strip()[:200] for l in ls[-35:] if l.strip()]
         rep['worker_tails'] = tails
 
 (out_parent / 'summary.json').write_text(json.dumps(rep, ensure_ascii=False, indent=2), encoding='utf-8')
@@ -474,6 +474,25 @@ def main():
     logging.disable(logging.CRITICAL)
     pod_hosts, user, password = load_pod_credentials()
     hosts = options.get("hosts", pod_hosts)
+
+    if action == "read_log":
+        log_path = options["log_path"]
+        tail_n = int(options.get("tail_n", 80))
+        with ssh_connect_host(hosts[0], user, password, attempts=3) as ctrl:
+            script = (
+                "import json, pathlib, re, sys\n"
+                "p = pathlib.Path(sys.argv[1])\n"
+                "n = int(sys.argv[2])\n"
+                "ls = p.read_text(errors='replace').splitlines() if p.is_file() else []\n"
+                "out = [re.sub(r'[<>|&$`\"\\'\\r\\t]+', ' ', l).strip()[:220] for l in ls[-n:] if l.strip()]\n"
+                "print(json.dumps({'exists': p.is_file(), 'total_lines': len(ls), 'tail': out}, ensure_ascii=False))\n"
+            )
+            cmd = shlex.join(["python3", "-c", script, log_path, str(tail_n)])
+            stdin, out, err = ctrl.exec_command(cmd, timeout=30)
+            stdin.close()
+            raw = out.read(32000).decode("utf-8", "replace").strip()
+            print(re.sub(r"[<>|&$`]", " ", raw)[:32000])
+        return 0
 
     if action == "check_idle":
         with ssh_connect_host(hosts[0], user, password, attempts=3) as ctrl:
