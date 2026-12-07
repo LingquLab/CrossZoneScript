@@ -1,4 +1,4 @@
-"""Execute one complete seven-size 16-card URMA experiment on the server."""
+"""Execute one complete seven-size 16-card MEM/URMA experiment on the server."""
 import argparse
 import hashlib
 import json
@@ -11,7 +11,7 @@ import sys
 
 from mesh16_helpers import release
 
-REVISION = '2f4b8870dc202cc9c3dda3497801afe164796539'
+REVISION = '7d20bf727829e73b83259c96dd952435121b5a45'
 ROOT = Path('/root/ubx-urma-bandwidth-' + REVISION[:12])
 DEPS = Path('/root/ubx-replicate4-rdma-two-groups-bs32-bc995a1-ab-188-79')
 COUNTS = (8, 16, 32, 64, 128, 256, 512)
@@ -21,18 +21,21 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('mode', choices=('within_4p', 'same_zone_across_4p'))
     parser.add_argument('attempt', type=int)
+    parser.add_argument('--backend', choices=('mem', 'urma'), default='urma')
+    parser.add_argument('--token-bytes', type=int, choices=(4096, 4608), default=4096)
     parser.add_argument('--tokens', type=int, nargs='+', choices=COUNTS, default=COUNTS)
     args = parser.parse_args()
     assert (ROOT/'build-status.txt').read_text().strip() == 'complete 0'
-    destination = ROOT/f'mesh16-{args.mode}-{args.attempt}'
+    destination = ROOT/f'mesh16-{args.backend}-{args.mode}-packet{args.token_bytes}-{args.attempt}'
     assert not destination.exists(), 'prior test directory exists'
     destination.mkdir()
-    source_root = Path('/root/ubx-urma-bandwidth-' + ('554a61b9e420' if args.mode == 'within_4p' else '397a33d9c9fe'))
-    route = source_root/f'{args.mode}-rootinfo.json'
-    assert route.is_file(), 'previously validated RootInfo unavailable'
-    shutil.copyfile(route, destination/'rootinfo.json')
-    os.environ['TILEXR_UDMA_ROOTINFO_PATH'] = str(destination/'rootinfo.json')
-    os.environ['UBX_EP16_URMA_QP_ROUTE'] = 'topology' if args.mode == 'within_4p' else 'port_count:4'
+    if args.backend == 'urma':
+        source_root = Path('/root/ubx-urma-bandwidth-' + ('554a61b9e420' if args.mode == 'within_4p' else '397a33d9c9fe'))
+        route = source_root/f'{args.mode}-rootinfo.json'
+        assert route.is_file(), 'previously validated RootInfo unavailable'
+        shutil.copyfile(route, destination/'rootinfo.json')
+        os.environ['TILEXR_UDMA_ROOTINFO_PATH'] = str(destination/'rootinfo.json')
+        os.environ['UBX_EP16_URMA_QP_ROUTE'] = 'topology' if args.mode == 'within_4p' else 'port_count:4'
     rows = []
     for tokens in args.tokens:
         cleanup = release(tuple(range(16)))
@@ -51,29 +54,57 @@ def main():
         command = [sys.executable, str(ROOT/'mesh16_controller.py'),
                    '--build', str(ROOT/'dispatch-build'), '--clock-install', str(DEPS/'clock-install'),
                    '--output', str(output), '--path', args.mode, '--tokens', str(tokens),
-                   '--port', str(port), '--warmup', '10', '--measured', '50']
+                   '--port', str(port), '--warmup', '10', '--measured', '50',
+                   '--backend', args.backend, '--token-bytes', str(args.token_bytes)]
         with (destination/f'tokens{tokens}-controller.log').open('wb') as log:
             checked = subprocess.run(command, stdout=log, stderr=subprocess.STDOUT, timeout=580)
         assert checked.returncode == 0, f'tokens{tokens} controller failed'
-        case = output/f'tokens{tokens}'
+        case = (output if args.token_bytes == 4096 else output/f'packet{args.token_bytes}')/f'tokens{tokens}'
         summary = json.loads((case/'summary.json').read_bytes())
         assert summary['passed'] and summary['clock_aligned'] and summary['round_end_barrier']
-        assert len(summary['devices']) == 16 and summary['active_qps_per_rank'] == 8
-        assert summary['wqe_encoding'] == 'vector' and summary['directed_paths'] == 48
-        assert summary['total_bytes_per_round'] == 48*tokens*4096
+        assert summary['devices'] == list(range(16)) and summary['backend'] == args.backend
+        assert summary['token_bytes'] == args.token_bytes and summary['directed_paths'] == 48
+        assert (summary['warmup'], summary['measured'], summary['tokens_per_peer']) == (10, 50, tokens)
+        assert summary['total_bytes_per_round'] == 48*tokens*args.token_bytes
+        expected_groups = ([[base+lane for lane in range(4)] for base in (0,4,8,12)]
+                           if args.mode == 'within_4p' else [[lane+step*4 for step in range(4)] for lane in range(4)])
+        assert summary['peer_groups'] == expected_groups
+        if args.backend == 'urma':
+            assert summary['active_qps_per_rank'] == 8 and summary['wqe_encoding'] == 'vector'
+        else:
+            assert summary['forwarders_per_rank'] == 3*min(tokens,12)
         assert len(list(case.glob('rank*.timings.jsonl'))) == 16
         trace = case/'first-hop.last.trace.json'
         assert trace.is_file()
-        row = dict(tokens=tokens, passed=True, mean_us=summary['slowest_rank']['mean_us'],
+        # 最后一轮按实际包大小核验 48 条路径，避免错误配置或截断 trace 混入性能表。
+        events = json.loads(trace.read_bytes())['traceEvents']
+        targets = {rank:set(group)-{rank} for group in expected_groups for rank in group}
+        lanes = {}
+        send_event = 'Doorbell to last CQE' if args.backend == 'urma' else 'MTE3 send'
+        for event in events:
+            if event.get('ph') != 'X':
+                continue
+            assert event['dur'] > 0 and event['args']['round'] == 59
+            assert event['args']['token_bytes'] == args.token_bytes
+            if event['name'] != send_event:
+                continue
+            rank = event['pid']
+            peer, = event['args']['target_devices']
+            assert peer in targets[rank]
+            lanes[rank,peer] = lanes.get((rank,peer),0)+event['args']['bytes']
+        assert len(lanes) == 48 and set(lanes.values()) == {tokens*args.token_bytes}
+        row = dict(tokens=tokens, token_bytes=args.token_bytes, backend=args.backend, passed=True, mean_us=summary['slowest_rank']['mean_us'],
                    p95_us=summary['slowest_rank']['p95_us'], total_GBps=summary['aggregate_effective_GBps'],
                    start_skew_us=summary['start_skew_us'],
-                   wqe_to_doorbell_us=[value['wqe_to_doorbell']['mean_us'] for value in summary['per_rank'].values()],
-                   doorbell_to_cqe_us=[value['doorbell_to_cqe']['mean_us'] for value in summary['per_rank'].values()],
+                   forwarders_per_rank=summary['forwarders_per_rank'],
                    trace=str(trace), trace_sha256=hashlib.sha256(trace.read_bytes()).hexdigest(), cleanup=cleanup,
                    cleanup_after_calibration=json.loads((case/'post-calibration-cleanup.json').read_bytes()))
+        if args.backend == 'urma':
+            row.update(wqe_to_doorbell_us=[value['wqe_to_doorbell']['mean_us'] for value in summary['per_rank'].values()],
+                       doorbell_to_cqe_us=[value['doorbell_to_cqe']['mean_us'] for value in summary['per_rank'].values()])
         rows.append(row)
-        (destination/'receipt.json').write_text(json.dumps(dict(revision=REVISION, path=args.mode, results=rows)))
-    print(json.dumps(dict(revision=REVISION, path=args.mode, results=rows)))
+        (destination/'receipt.json').write_text(json.dumps(dict(revision=REVISION, path=args.mode, backend=args.backend, token_bytes=args.token_bytes, results=rows)))
+    print(json.dumps(dict(revision=REVISION, path=args.mode, backend=args.backend, token_bytes=args.token_bytes, results=rows)))
 
 
 if __name__ == '__main__':

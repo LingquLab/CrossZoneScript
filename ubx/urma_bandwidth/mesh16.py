@@ -8,7 +8,7 @@ import shlex
 import shutil
 import subprocess
 
-REVISION = '2f4b8870dc202cc9c3dda3497801afe164796539'
+REVISION = '7d20bf727829e73b83259c96dd952435121b5a45'
 ROOT = '/root/ubx-urma-bandwidth-' + REVISION[:12]
 HOST = 'root@90.90.93.188'
 OPTIONS = ['-o', 'BatchMode=yes', '-o', 'ConnectTimeout=12', '-o', 'StrictHostKeyChecking=yes']
@@ -20,12 +20,14 @@ def main():
     args = json.loads(parser.parse_args().args_file.read_bytes())
     mode, attempt = args['mode'], int(args.get('attempt', 1))
     tokens = args.get('tokens', [8, 16, 32, 64, 128, 256, 512])
+    backend, token_bytes = args.get('backend', 'urma'), int(args.get('token_bytes', 4096))
+    assert backend in ('mem', 'urma') and token_bytes in (4096, 4608)
     assert tokens and all(t in (8, 16, 32, 64, 128, 256, 512) for t in tokens)
     assert mode in ('within_4p', 'same_zone_across_4p') and attempt > 0
     win = Path(os.environ.get('WINDIR', 'C:/Windows'))/'System32/OpenSSH/ssh.exe'
     ssh = str(win) if win.is_file() else shutil.which('ssh')
     scp = str(win.with_name('scp.exe')) if win.is_file() else shutil.which('scp')
-    log = Path(f'urma188-mesh16-{mode}-{attempt}.log')
+    log = Path(f'mesh16-{backend}-{mode}-packet{token_bytes}-{attempt}.log')
     def call(argv, timeout=120):
         result = subprocess.run(argv, capture_output=True, timeout=timeout)
         with log.open('ab') as stream:
@@ -38,12 +40,14 @@ def main():
         call([scp, *OPTIONS, str(Path(__file__).with_name(name)), HOST+':'+ROOT+'/'+target])
     command = ('source /usr/local/Ascend/cann-9.2.T101/set_env.sh >/dev/null && '
                f'export LD_LIBRARY_PATH={ROOT}/urma-install/lib:{ROOT}/urma-install/lib64:$LD_LIBRARY_PATH && '
-               + shlex.join(['python3', ROOT+'/mesh16_remote.py', mode, str(attempt), '--tokens', *map(str, tokens)]))
+               + shlex.join(['python3', ROOT+'/mesh16_remote.py', mode, str(attempt), '--backend', backend,
+                             '--token-bytes', str(token_bytes), '--tokens', *map(str, tokens)]))
     raw = call([ssh, *OPTIONS, HOST, shlex.join(['bash', '-lc', command])], 1400)
     receipt = json.loads(raw)
     assert receipt['revision'] == REVISION and [row['tokens'] for row in receipt['results']] == tokens
+    assert receipt['backend'] == backend and receipt['token_bytes'] == token_bytes
     folder = Path(r'D:\ChenBohao\09-Tackle\01-BUX-disp-comb\result-trace\urma-bandwidth')/('mesh16-' + REVISION[:7])
-    folder = folder / f'{mode}-attempt{attempt}'
+    folder = folder / f'{backend}-{mode}-packet{token_bytes}-attempt{attempt}'
     folder.mkdir(parents=True, exist_ok=True)
     for row in receipt['results']:
         target = folder/f'{mode}-tokens{row["tokens"]}.last.trace.json'
