@@ -10,7 +10,7 @@ for start in [here,pathlib.Path(__file__).resolve().parent]:
 fallback=pathlib.Path(r'D:\code-project\harness\plugins\cross-zone-development\.state')/sid
 if fallback.is_dir() and fallback not in anchors:anchors.append(fallback)
 report=dict(read_only=True,device_launch=False,test_reexecuted=False,local=[])
-names=['bs32-probe-filter-result.json','bs32-probe-filter-driver.stdout.log','direct-build-smoke.result.json']
+names=['bs32-probe-filter-result.json','direct-build-smoke.result.json']
 seen=set()
 for anchor in anchors:
  for name in names:
@@ -35,5 +35,6 @@ if q.returncode:
 else:
  try:report.update(query_status='OK',remote=json.loads(q.stdout))
  except ValueError:report.update(query_status='RESPONSE_NOT_JSON',stdout_tail=q.stdout[-300:])
+report['local']=report['local'][:2]
 text=json.dumps(report,ensure_ascii=True,separators=(',',':'));assert len(text.encode())<3200
 print(text)

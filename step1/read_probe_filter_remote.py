@@ -20,8 +20,8 @@ if runs:
   log=run/(phase+'.log')
   if log.is_file():
    lines=log.read_text(errors='replace')[-200000:].splitlines()
-   errors=[line[:180] for line in lines if any(x in line for x in ('error:','AssertionError','RuntimeError','TypeError','ValueError'))]
-   r['first_errors']=errors[:5];r['log_lines']=len(lines)
+   errors=[line[:160] for line in lines if any(x in line for x in ('error:','AssertionError','RuntimeError','TypeError','ValueError'))]
+   r['first_errors']=errors[:4];r['log_lines']=len(lines)
 r['owned_root_processes']=0;r['process_scan_complete']=True
 limit=time.monotonic()+4
 for proc in pathlib.Path('/proc').iterdir():
