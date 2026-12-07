@@ -521,6 +521,101 @@ def main():
             print(re.sub(r"[<>|&$`]", " ", raw)[:32000])
         return 0
 
+    if action == "analyze_ab":
+        t1_dirs = options["t1_dirs"]
+        t0_dirs = options.get("t0_dirs") or {}
+        with ssh_connect_host(hosts[0], user, password, attempts=3) as ctrl:
+            script = (
+                "import csv, json, pathlib, statistics, sys\n"
+                "t1_dirs = json.loads(sys.argv[1])\n"
+                "t0_dirs = json.loads(sys.argv[2])\n"
+                "fams_wanted = ['KERNEL_TIMING','AIV_METADATA','AIV_DISPATCH_ISSUE','AIV_DISPATCH_WAIT','AIC_SHARED_GMM1_ISSUE','AIC_GMM1_ISSUE','AIC_GMM2_ISSUE','AIC_SHARED_GMM2_ISSUE','AIV_SHARED_GMM2_WAIT','AIV_COMBINE_ISSUE','AIV_COMBINE_WAIT','AIV_FINAL_REDUCE_POLL','AIV_REDUCE_ISSUE','AIV_FINAL_CROSS_RANK_WAIT','AIV_OUTPUT_SYNC','AIC_END_SYNC']\n"
+                "out = {'t1': {}, 't0': {}}\n"
+                "for label, d in t1_dirs.items():\n"
+                "    p = pathlib.Path(d)\n"
+                "    out['t1'][label] = {}\n"
+                "    for cidx, bs in ((1, 256), (2, 512), (3, 1024)):\n"
+                "        per_rank = []\n"
+                "        for rk in range(64):\n"
+                "            tdir = p / f'node{rk//8:02d}' / f'case{cidx:03d}_bs{bs}_shared1'\n"
+                "            cf, jf = tdir / f'rank{rk:04d}_timer.csv', tdir / f'rank{rk:04d}_timer.json'\n"
+                "            if not (cf.is_file() and jf.is_file()): continue\n"
+                "            meta = json.loads(jf.read_text()).get('metadata', {})\n"
+                "            cpus = float(meta.get('cycles_per_us', 50.0))\n"
+                "            ca = meta.get('clock_alignment') or {}\n"
+                "            off, orig = float(ca.get('offset_cycles', 0.0)), float(meta.get('origin_cycle', 0.0))\n"
+                "            fb, fsum = {}, {}\n"
+                "            with cf.open(newline='') as f:\n"
+                "                for r in csv.DictReader(f):\n"
+                "                    fam = r['family']\n"
+                "                    if fam not in fams_wanted: continue\n"
+                "                    sc = (float(r['start_cycle']) + off - orig) / cpus\n"
+                "                    ec = (float(r['end_cycle']) + off - orig) / cpus\n"
+                "                    if fam not in fb: fb[fam] = [sc, ec]\n"
+                "                    else:\n"
+                "                        if sc < fb[fam][0]: fb[fam][0] = sc\n"
+                "                        if ec > fb[fam][1]: fb[fam][1] = ec\n"
+                "                    k = (fam, r['core'], r['lane'])\n"
+                "                    fsum[k] = fsum.get(k, 0.0) + max(0.0, ec - sc)\n"
+                "            rk_d = {'rk': rk}\n"
+                "            for fam, (st, en) in fb.items():\n"
+                "                mx = max((v for (f2, _, _), v in fsum.items() if f2 == fam), default=0.0)\n"
+                "                rk_d[fam] = (round(st, 2), round(en, 2), round(mx, 2))\n"
+                "            per_rank.append(rk_d)\n"
+                "        if not per_rank: continue\n"
+                "        g0 = min(r['KERNEL_TIMING'][0] for r in per_rank if 'KERNEL_TIMING' in r)\n"
+                "        agg = {'n': len(per_rank)}\n"
+                "        for fam in fams_wanted:\n"
+                "            vals = [r[fam] for r in per_rank if fam in r]\n"
+                "            if not vals: continue\n"
+                "            ss = sorted(v[0] - g0 for v in vals)\n"
+                "            es = sorted(v[1] - g0 for v in vals)\n"
+                "            mxs = sorted(v[2] for v in vals)\n"
+                "            durs = sorted(v[1] - v[0] for v in vals)\n"
+                "            agg[fam] = {'s_min': round(ss[0],1), 's_p50': round(ss[len(ss)//2],1), 's_max': round(ss[-1],1),\n"
+                "                        'e_p50': round(es[len(es)//2],1), 'e_max': round(es[-1],1),\n"
+                "                        'sp_p50': round(durs[len(durs)//2],1), 'mx_p50': round(mxs[len(mxs)//2],1), 'mx_max': round(mxs[-1],1)}\n"
+                "        # Also compute global end minus global combine_issue_end and global shared_gmm2_end\n"
+                "        ke_max = agg['KERNEL_TIMING']['e_max']\n"
+                "        ce_max = agg['AIV_COMBINE_ISSUE']['e_max']\n"
+                "        se_max = agg['AIV_SHARED_GMM2_WAIT']['e_max']\n"
+                "        re_max = agg['AIV_FINAL_REDUCE_POLL']['e_max']\n"
+                "        agg['_summary'] = {'global_span': round(ke_max, 2), 'launch_skew': round(agg['KERNEL_TIMING']['s_max'] - agg['KERNEL_TIMING']['s_min'], 2),\n"
+                "                           'tail_after_comb_max': round(re_max - ce_max, 2), 'tail_after_all_prod': round(re_max - max(ce_max, se_max), 2),\n"
+                "                           'comb_e_max': ce_max, 'sh2_e_max': se_max, 'red_e_max': re_max}\n"
+                "        out['t1'][label][str(bs)] = agg\n"
+                "for label, d in t0_dirs.items():\n"
+                "    p = pathlib.Path(d)\n"
+                "    out['t0'][label] = {}\n"
+                "    for cidx, bs in ((1, 256), (2, 512), (3, 1024)):\n"
+                "        by_iter = [[] for _ in range(30)]\n"
+                "        for rk in range(64):\n"
+                "            cp = p / f'node{rk//8:02d}' / f'case{cidx:03d}_bs{bs}_shared1' / f'rank{rk:04d}_msprof_durations.csv'\n"
+                "            if not cp.is_file(): continue\n"
+                "            with cp.open(newline='') as f:\n"
+                "                durs = [float(r['duration_us']) for r in csv.DictReader(f)]\n"
+                "            if len(durs) == 30:\n"
+                "                for i, v in enumerate(durs): by_iter[i].append(v)\n"
+                "        maxs = [round(max(vs), 1) for vs in by_iter if vs]\n"
+                "        p50s = [round(statistics.median(vs), 1) for vs in by_iter if vs]\n"
+                "        spreads = [round(max(vs) - min(vs), 1) for vs in by_iter if vs]\n"
+                "        out['t0'][label][str(bs)] = {'iter_max_first5': maxs[:5], 'iter_max_last5': maxs[-5:],\n"
+                "            'p50_of_rank_p50': round(statistics.median(p50s), 2), 'p50_of_rank_max': round(statistics.median(maxs), 2),\n"
+                "            'p50_spread': round(statistics.median(spreads), 2)}\n"
+                "print(json.dumps(out, ensure_ascii=False))\n"
+            )
+            cmd = shlex.join(["python3", "-c", script, json.dumps(t1_dirs), json.dumps(t0_dirs)])
+            stdin, out, err = ctrl.exec_command(cmd, timeout=90)
+            stdin.close()
+            raw = out.read(65536).decode("utf-8", "replace").strip()
+            rc = out.channel.recv_exit_status()
+            if rc != 0 or not raw:
+                et = err.read(2048).decode("utf-8", "replace").strip()
+                print(json.dumps({"status": "FAIL", "rc": rc, "err": et[-500:]}, ensure_ascii=False))
+                return 0
+            print(re.sub(r"[<>|&$`]", " ", raw)[:32000])
+        return 0
+
     if action == "diag_node07":
         with ssh_connect_host(hosts[0], user, password, attempts=3) as ctrl:
             script = (
