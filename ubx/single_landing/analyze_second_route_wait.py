@@ -32,7 +32,7 @@ for bs in (32, 64, 128, 256):
         for core in range(16, 40):
             waits = sorted((e for e in events if e.get('tid') == core and e.get('name') == 'route_peer_flag_wait'
                             and e.get('ph') == 'X'), key=lambda e: e['ts'])
-            loads = sorted((e for e in events if e.get('tid') == core and e.get('name') == 'route_remote_load'
+            loads = sorted((e for e in events if e.get('tid') == core and e.get('name') == 'route_relay_load_issue'
                             and e.get('ph') == 'X'), key=lambda e: e['ts'])
             assert len(waits) == len(loads) == 2
             rows.append({'rank': item['rank'], 'core': core, 'first_wait_us': waits[0]['dur'],
