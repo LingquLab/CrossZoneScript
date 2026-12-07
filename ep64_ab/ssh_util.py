@@ -62,12 +62,9 @@ def ssh_connect(host_index, hosts=None, user=None, password=None, attempts=5):
     if hosts is None or user is None or password is None:
         hosts, user, password = load_pod_credentials()
     last_exc = None
-    known = Path.home() / ".ssh" / "known_hosts"
     for attempt in range(1, max(1, attempts) + 1):
         for use_key in (False, True):
             client = paramiko.SSHClient()
-            if known.exists():
-                client.load_host_keys(str(known))
             client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
             try:
                 if use_key:
