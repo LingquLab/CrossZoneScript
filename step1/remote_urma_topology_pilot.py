@@ -1,4 +1,4 @@
-"""group4_fast Dispatch and Combine independently; no occupancy signals."""
+"""Fresh URMA/MTE pilot; wait for idle cards without signaling occupants."""
 import json,os,re,subprocess,sys,time
 from pathlib import Path
 from health import check_cards_idle
@@ -52,9 +52,13 @@ try:
  env['LD_LIBRARY_PATH']=cfg['sdk']+'/lib:'+env.get('LD_LIBRARY_PATH','')
  for key in ('EP_JIT_CACHE_DIR','DEEP_JIT_CACHE_DIR','XDG_CACHE_HOME'):env[key]=str(root/'jit-cache')
  py=root/'runtime/bin/python';bench=root/'source/tests/elastic/run_ep16_urma_topology_bench.py'
+ import hashlib
+ topology=Path('/etc/hccl_rootinfo.json')
+ assert topology.is_file() and hashlib.sha256(topology.read_bytes()).hexdigest()=='9a10a1f5cf5fbcf300b7b09824dff6e832f8b8443e3422802ab071c718176fe1','Validated topology missing or changed; no launch'
+ r['topology_sha256']='9a10a1f5cf5fbcf300b7b09824dff6e832f8b8443e3422802ab071c718176fe1'
  r.update(pre=await_idle('pre'),scope='traffic_dependency_model_not_numeric_combine',qps=1,warmup=1,iters=3,batch=32,transports=['urma','mte'])
  label='pilot';out=run/'pilot.json';await_idle(label)
- args=[py,'-m','torch.distributed.run','--standalone','--nproc-per-node=16',bench,'--suite','all','--bs','32','--transports','urma,mte','--qps','1','--chunk-tokens','32','--warmup','1','--iters','3','--workspace-mib','256','--endpoint','127.0.0.1:32002','--output',out]
+ args=[py,'-m','torch.distributed.run','--standalone','--nproc-per-node=16',bench,'--suite','all','--bs','32','--transports','urma,mte','--qps','1','--chunk-tokens','32','--warmup','1','--iters','3','--workspace-mib','256','--endpoint','tcp://127.0.0.1:32002','--output',out]
  owned(label,args,env,2400)
  d=json.loads(out.read_text());assert d['status']=='PASS' and d['world']==16 and d['warmup']==1 and d['iters']==3
  assert len(d['results'])==24 and d['timing_scope']==r['scope']
