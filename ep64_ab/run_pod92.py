@@ -553,9 +553,8 @@ def worker(local_rank, args):
     group = dist.group.WORLD
     H, I, E, topk, shared, clamp = 5120, 2304, 384, 6, 1, 10.0
     max_bs = max(bs_list)
-    policies = {bs: select_pod_union_flash_policy(bs, ep=world, local_ranks=8, hidden=H, intermediate=I,
-                                                  num_experts=E, num_topk=topk, num_shared_experts=shared,
-                                                  low_latency=True, rms_norm=False) for bs in bs_list}
+    policies = {bs: select_pod_union_flash_policy(bs, ep=world, local_ranks=8, hidden=H, intermediate_hidden=I,
+                                                  experts=E, topk=topk, shared=shared, low_latency=True) for bs in bs_list}
     rank_hosts = [r // 8 for r in range(world)]
     bases = {}
     for union_sync in (None, 'v5'):
