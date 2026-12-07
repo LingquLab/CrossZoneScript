@@ -27,7 +27,7 @@ STAGED_SRC = f"{HANDOVER_DIR}/staged_src"
 CONTAINER_NAME = "deepep_test"
 ENV_FILE = "/opt/deepgemm-ep64/etc/worker-env.sh"
 PYTHON_BIN = "/usr/local/python3.12.16/bin/python3"
-CTR_WORK_ROOT = "/workspace/megamoe_sentinel_v43_6a723ff"
+CTR_WORK_ROOT = "/workspace/megamoe_sentinel_v51_7c68845"
 
 
 def ssh_connect_host(host, user, password, attempts=3):
@@ -458,7 +458,7 @@ def main():
 
     if action == "prepare":
         revisions = options["revisions"]
-        bundle_name = options.get("bundle_name", "main-6a723ff.bundle")
+        bundle_name = options.get("bundle_name", "main-7c68845.bundle")
         with ThreadPoolExecutor(max_workers=4) as pool:
             nodes = dict(pool.map(lambda i: check_node(i, hosts, user, password, True), range(len(hosts))))
         not_running = {h: v for h, v in nodes.items() if v.get("container") != "running"}
