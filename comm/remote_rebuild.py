@@ -40,7 +40,8 @@ def main():
         env['CONDA_ENVS_PATH'] = str(root / 'conda-envs')
         # -k applies only to this approved internal-proxy download invocation.
         command(stage, ['timeout', '-k', '10', '720', str(conda), 'install', '-k', '--override-channels',
-                        '-c', 'conda-forge', '--prefix', str(prefix), '-y', 'elfutils', 'libelf'], 720, env)
+                        '-c', 'conda-forge', '--prefix', str(prefix), '-y', 'elfutils=0.196'], 720, env)
+        assert (prefix / 'include/elfutils/libdwfl.h').is_file(), 'ELFUTILS_HEADER_MISSING'
         cxx = next((p for p in (prefix / 'bin/aarch64-conda-linux-gnu-c++',
                                 prefix / 'bin/aarch64-conda-linux-gnu-g++') if p.is_file()), None)
         assert cxx is not None
@@ -59,7 +60,7 @@ def main():
                  'export LD_LIBRARY_PATH=' + shlex.quote(str(prefix / 'lib')) + ':"${LD_LIBRARY_PATH:-}"; '
                  'cd ' + shlex.quote(str(root / 'source')) + '; ')
         stage = 'format_check'
-        code = '#include <format>\nint main(){auto x=std::format("{}",1);}\n'
+        code = '#include <format>\n#include <elfutils/libdwfl.h>\nint main(){auto x=std::format("{}",1);}\n'
         command(stage, ['docker', 'exec', container, 'timeout', '-k', '5', '30', 'bash', '-c',
                         setup + 'printf %s ' + shlex.quote(code) + ' | "$CXX" -std=c++20 -fsyntax-only -x c++ -'], 30)
         stage = 'host_rebuild'
