@@ -61,23 +61,32 @@ def shell(host, command, *, local):
     return container_command(master if local else host, ['bash', '-c', command])
 
 
-def verify_idle(host):
+def check_occupancy(host):
     check = """
 for d in 0 1 2 3 4 5 6 7; do
-    status=$(LC_ALL=C timeout 6 npu-smi info -t proc-mem -i "$d") || exit 1
-    grep -Fq 'No process in device.' <<< "$status" || exit 1
-    if grep -qi 'Process id' <<< "$status"; then exit 1; fi
+    if ! status=$(LC_ALL=C timeout 6 npu-smi info -t proc-mem -i "$d" 2>/dev/null); then
+        echo unknown
+    elif grep -qi 'Process id' <<< "$status"; then
+        echo busy
+    elif grep -Fq 'No process in device.' <<< "$status"; then
+        echo idle
+    else
+        echo unknown
+    fi
 done
 """
-    return subprocess.run(host_command(host, ['bash', '-c', check]),
-                          stdout=subprocess.DEVNULL, timeout=60).returncode == 0
+    try:
+        status = subprocess.run(host_command(host, ['bash', '-c', check]),
+                                capture_output=True, text=True, timeout=65)
+    except subprocess.TimeoutExpired:
+        return {'idle': 0, 'busy': 0, 'unknown': 8, 'error': 'timeout'}
+    states = [line for line in status.stdout.splitlines() if line in ('idle', 'busy', 'unknown')]
+    if status.returncode or len(states) != 8:
+        return {'idle': 0, 'busy': 0, 'unknown': 8, 'rc': status.returncode}
+    return {state: states.count(state) for state in ('idle', 'busy', 'unknown')}
 
 
 def run():
-    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
-        if list(pool.map(verify_idle, hosts)) != [True] * 8:
-            raise RuntimeError('EP64 occupancy check failed')
-
     deps = repo.parent / 'elfutils-0.190-11' / attempt
     dep_path = shlex.quote(str(deps))
     subprocess.run(container_command(master, ['mkdir', '-p', str(deps)]), check=True, timeout=20)
@@ -170,6 +179,11 @@ def run():
     original_launch = launcher.launch
 
     def launch(args, output, code):
+        with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+            occupancy = list(pool.map(check_occupancy, hosts))
+        (output / 'prelaunch_occupancy.json').write_text(json.dumps(occupancy) + '\n')
+        if any(node['idle'] != 8 for node in occupancy):
+            raise RuntimeError('EP64 occupancy check failed')
         original_launch(args, output, code)
         copy_results(master, output / 'node00', output / 'node00')
 
@@ -327,6 +341,15 @@ if outputs:
     sync = out / 'code_sync.json'
     if sync.is_file():
         report['code_commit'] = json.loads(sync.read_text())['commit']
+    occupancy = out / 'prelaunch_occupancy.json'
+    if occupancy.is_file():
+        report['prelaunch_occupancy'] = json.loads(occupancy.read_text())
+    package_log = out / 'package.log'
+    if package_log.is_file() and not sync.is_file():
+        with package_log.open(errors='replace') as stream:
+            errors = [line.strip()[:300] for line in stream if re.search(
+                r'fatal error|error:|undefined reference|cannot find|no such file', line, re.I)]
+        report['package_errors'] = errors[:4]
     files = list(out.glob('node*/case*/rank*_msprof.csv'))
     report['rank_sample_count'] = len(files)
     report['rank_timer_json_count'] = len(list(out.glob('node*/case*/rank*_timer.json')))
