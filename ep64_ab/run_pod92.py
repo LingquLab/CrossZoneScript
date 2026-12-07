@@ -521,6 +521,30 @@ def main():
             print(re.sub(r"[<>|&$`]", " ", raw)[:32000])
         return 0
 
+    if action == "check_import_all":
+        with ssh_connect_host(hosts[0], user, password, attempts=3) as ctrl:
+            script = (
+                "import concurrent.futures, json, re, shlex, subprocess, sys\n"
+                "hosts = json.loads(sys.argv[1])\n"
+                "master = hosts[0]\n"
+                "def hcmd(h, argv):\n"
+                "    return argv if h == master else ['ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=8', 'root@' + h, shlex.join(argv)]\n"
+                "chk = 'source /opt/deepgemm-ep64/etc/worker-env.sh && /usr/local/python3.12.16/bin/python3 -c \"import torch, torch_npu; print(torch.__version__, torch_npu.__version__)\"; rc=$?; echo RC=$rc; stat -c \"%y %s %n\" /usr/local/python3.12.16/lib/python3.12/site-packages/torch_npu/_C*.so 2>/dev/null; ls -ld /usr/local/Ascend/cann* /usr/local/Ascend/ascend-toolkit/latest 2>/dev/null | head -n 4'\n"
+                "def one(h):\n"
+                "    p = subprocess.run(hcmd(h, ['docker', 'exec', '-i', 'deepep_test', 'bash', '-c', chk]), capture_output=True, text=True, timeout=30)\n"
+                "    lines = [re.sub(r'[<>|&$`\"\\'\\r\\t]+', ' ', l).strip()[:160] for l in (p.stdout + '\\n' + p.stderr).splitlines() if l.strip()]\n"
+                "    return h, lines[-8:]\n"
+                "with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:\n"
+                "    res = dict(pool.map(one, hosts))\n"
+                "print(json.dumps(res, ensure_ascii=False))\n"
+            )
+            cmd = shlex.join(["python3", "-c", script, json.dumps(hosts)])
+            stdin, out, err = ctrl.exec_command(cmd, timeout=45)
+            stdin.close()
+            raw = out.read(32000).decode("utf-8", "replace").strip()
+            print(re.sub(r"[<>|&$`]", " ", raw)[:32000])
+        return 0
+
     if action == "list_results":
         with ssh_connect_host(hosts[0], user, password, attempts=3) as ctrl:
             script = (
