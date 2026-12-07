@@ -9,18 +9,24 @@ REMOTE=r'''import collections,json,pathlib,re
 root=pathlib.Path('/home/c00996840/ai/ArcVexa');exp=root/'run/experiments/a5-ep16-clos-20261207'
 old=json.loads((exp/'path-analysis.json').read_text())
 files=list(dict.fromkeys(item['file'] for item in old['clos_excerpt']))
-selected=[];transport=[];counts=collections.Counter()
+selected=[];transport=[];counts=collections.Counter();functions=collections.Counter()
 for name in files:
  p=root/name
  for line in p.read_text(errors='replace').splitlines():
   if 'HCCL' not in line or 'DFX_REGISTER_ALG_ATTRS' in line:continue
-  if re.search(r'select.*(?:algo|executor)|(?:algo|executor).*select|net_layer\[1\].*(?:used|connect|transport|channel)|(?:network|net)level.*1|layer.?1.*(?:URMA|UB|CLOS)|CcuSchedAllReduce',line,re.I):
+  if re.search(r'Ccu|Select|Channel|Transport|Link',line,re.I):
+   site=re.search(r'\[([a-zA-Z0-9_]+\.cc):\d+\]',line)
+   if site:functions[site.group(1)]+=1
+  if re.search(r'select.*(?:algo|executor)|(?:algo|executor).*select|Execute.*(?:Ccu|AllReduce)|Run.*Ccu|CcuSchedAllReduce',line,re.I) and not re.search(r'RankLevelInfo|GetBinStream|REGISTER|RegisterAlgo|AlgAttrs',line,re.I):
    counts['selection_matches']+=1
-   if len(selected)<12:selected.append(line[:800])
-  if re.search(r'(?:Transport|Channel|Socket|HcclSocket).*(?:connect|remote|rank|establish|create)|net_layer\[1\].*addrs size\[[1-9]',line,re.I):
+   selected.append(line[:800])
+  if re.search(r'net_layer.*1.*(?:Channel|Transport)|(?:UB|URMA|RDMA|CCU|Ccu).*?(?:Channel|Transport)|(?:Channel|Transport).*?(?:UB|URMA|RDMA|CCU|Ccu)',line,re.I) and not re.search(r'HostSocket|RankLevelInfo|GetBinStream|REGISTER',line,re.I):
    counts['transport_matches']+=1
-   if len(transport)<8:transport.append(line[:750])
-report=dict(read_only=True,files=files,counts=dict(counts),selection_excerpt=selected,transport_excerpt=transport,npu_tests_started=False)
+   transport.append(line[:750])
+def choose(lines):
+ unique=list(dict.fromkeys(lines))
+ return unique[:5]+unique[-5:] if len(unique)>10 else unique
+report=dict(read_only=True,files=files,counts=dict(counts),function_counts=functions.most_common(24),selection_excerpt=choose(selected),data_transport_excerpt=choose(transport),npu_tests_started=False)
 (exp/'network-selection-analysis.json').write_text(json.dumps(report,indent=2))
 print(json.dumps(report))
 '''
