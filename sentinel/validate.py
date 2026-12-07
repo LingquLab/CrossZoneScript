@@ -114,7 +114,7 @@ def run_point(label, command, environment, kind):
             checkpoints = report['checkpoints']
             assert len(checkpoints) == 300 and report['last_passed_checkpoint'] == 300
             for rank in map(str, range(8)):
-                seeds = [item['validate'][rank]['data']['seed'] for item in checkpoints]
+                seeds = [item['validate'][rank]['data']['checks'][0]['seed'] for item in checkpoints]
                 assert len(set(seeds)) == 300
             point.update(rounds=300, ranks=8)
         else:
