@@ -1,4 +1,4 @@
-"""在空闲窗口运行 UniTest single，验证 SDK 完整记录并汇总 Sentinel 阶段与轮询次数。"""
+"""在空闲窗口运行三轮 UniTest correctness，保留全部采集并汇总最后一轮的阶段。"""
 import fcntl
 import hashlib
 import json
@@ -17,7 +17,7 @@ root = Path(sys.argv[1]).resolve()
 phase = sys.argv[2]
 assert phase in ('smoke', 'matrix', 'report', 'repair_cli')
 manifest = json.loads((root / 'manifest.json').read_text())
-assert manifest['revision'] == 'aeb4d2fafc82712d81501356beec8186f286b083'
+assert manifest['revision'] == sys.argv[3]
 assert manifest['profile_off_byte_identical']
 for artifact in manifest['artifacts'].values():
     assert hashlib.sha256(Path(artifact['path']).read_bytes()).hexdigest() == artifact['sha256']
@@ -119,12 +119,33 @@ def distribution(values):
 def analyze(folder, peer_bytes):
     report = json.loads((folder / 'unitest/result.json').read_text())
     assert report['status'] == 'passed' and report['case']['backend'] == 'memory_sentinel'
+    assert report['last_passed_checkpoint'] == 3 and len(report['checkpoints']) == 3
     assert len(report['phases']['release']) == 8
     assert all(x['status'] == 'passed' for x in report['phases']['release'].values())
-    records = sorted((folder / 'unitest/internal-captures').glob('*/rank-*.records.bin'))
-    assert len(records) == 8
-    assert {p.name for p in records} == {f'rank-{rank}.records.bin' for rank in range(8)}
-    run = load_profile_run(Path(manifest['artifacts']['mapping']['path']), records)
+    all_records = sorted((folder / 'unitest/internal-captures').glob('*/rank-*.records.bin'))
+    assert len(all_records) == 24
+    invocations = json.loads((folder / 'unitest/rank-0-captures.json').read_text())
+    assert len(invocations) == 3 and [x['iteration'] for x in invocations] == [1, 2, 3]
+    invocation_summaries = []
+    for invocation in invocations:
+        records = [folder / 'unitest/internal-captures' / invocation['capture_uuid'] / f'rank-{rank}.records.bin'
+                   for rank in range(8)]
+        run = load_profile_run(Path(manifest['artifacts']['mapping']['path']), records)
+        assert run.capture_id == invocation['capture_uuid']
+        assert run.status == 'complete' and run.dropped_record_count == 0 and run.overflowed_stream_count == 0
+        capture_lanes = [lane for launch in run.launches for lane in launch.lanes]
+        assert {lane.stream_id for lane in capture_lanes} == {(rank << 16) | core for rank in range(8) for core in range(8)}
+        totals = []
+        for lane in capture_lanes:
+            assert len(lane.records) <= (44 if peer_bytes > 32768 else 26)
+            total = [x for x in lane.samples if x.name == 'kernel_total']
+            assert len(total) == 1
+            if lane.core:
+                totals.append((total[0].raw_end-total[0].raw_start)/1000)
+        invocation_summaries.append({'iteration': invocation['iteration'], 'capture_id': run.capture_id,
+                                     'complete': True, 'lanes': 64, 'dropped': 0,
+                                     'remote_total_nominal_us': distribution(totals)})
+    # 循环结束后的 run 是第三轮，首两轮的完整记录和汇总仍保留。
     assert run.status == 'complete' and run.dropped_record_count == 0 and run.overflowed_stream_count == 0
     lanes = [lane for launch in run.launches for lane in launch.lanes]
     assert {lane.stream_id for lane in lanes} == {(rank << 16) | core for rank in range(8) for core in range(8)}
@@ -133,6 +154,7 @@ def analyze(folder, peer_bytes):
     stage_names = ('send_all', 'restore_setup', 'receive_all', 'send_load', 'send_store',
                    'ready_wait', 'marker_sample', 'ready_reduce', 'receive_load', 'output_restore')
     for lane in lanes:
+        assert len(lane.records) <= (44 if expected_tiles == 2 else 26), 'Bounded marker count exceeded'
         total = [x for x in lane.samples if x.name == 'kernel_total']
         assert len(total) == 1 and total[0].raw_end > total[0].raw_start
         total_cycles = total[0].raw_end - total[0].raw_start
@@ -154,6 +176,7 @@ def analyze(folder, peer_bytes):
                     assert len(values) == (1 if lane.core != 0 or name.startswith('send_') else 0)
                 row[name] = {'cycles': sum(s.raw_end-s.raw_start for s in values), 'intervals': len(values)}
             assert row['marker_sample']['intervals'] == row['ready_reduce']['intervals']
+            assert row['marker_sample']['intervals'] in ((1, 2) if lane.core != 0 else (0,))
             tiles.append(row)
         detailed.append({'rank': lane.rank, 'lane': lane.core, 'peer': lane.rank ^ lane.core,
                          'total_cycles': total_cycles, 'total_nominal_us': total_cycles / 1000,
@@ -170,6 +193,8 @@ def analyze(folder, peer_bytes):
         tiles.append(row)
     (folder / 'lane-summary.json').write_text(json.dumps(detailed, indent=2) + '\n')
     return {'status': 'passed', 'peer_bytes': peer_bytes, 'ranks': 8, 'lanes': 64,
+            'captures': 3, 'records_files': 24, 'stage_capture_iteration': 3,
+            'invocations': invocation_summaries,
             'capture_id': run.capture_id, 'dropped_records': 0, 'complete': True,
             'remote_total_nominal_us': distribution(lane['total_nominal_us'] for lane in remote),
             'self_total_nominal_us': distribution(lane['total_nominal_us'] for lane in detailed if lane['lane'] == 0),
@@ -209,7 +234,8 @@ def run_point(repeat, size):
     case = {2048: 'alltoall_mem_sentinel', 32768: 'alltoall_mem_sentinel_32k',
             33280: 'alltoall_mem_sentinel_32k_tail'}[size]
     command = [str(install / 'bin/tilexr-unitest'), '--case', str(install / 'share/tilexr-unitest/cases' / (case + '.json')),
-               '--devices', '0,1,2,3,4,5,6,7', '--target', 'npu', '--mode', 'single', '--profiling',
+               '--devices', '0,1,2,3,4,5,6,7', '--target', 'npu', '--mode', 'correctness',
+               '--iterations', '3', '--check-schedule', 'every_iteration', '--profiling',
                '--profiling-tool', 'internal', '--profiling-options-file', str(options),
                '--init-timeout', '60', '--timeout', '60', '--exit-timeout', '60',
                '--output-dir', str(folder / 'unitest')]
@@ -302,7 +328,7 @@ try:
     print(json.dumps({'status': 'waiting_for_idle' if waiting else 'complete' if phase != 'report' else 'report',
                       'revision': manifest['revision'], 'root': str(root), 'clock_basis': clock_basis,
                       'unitest_revision': manifest.get('unitest_revision', manifest['revision']),
-                      'capture_scope': 'independent single invocations; instrumentation included; not device-time performance',
+                      'capture_scope': '3 correctness iterations in one communicator; detailed summary last iteration; first/successful poll samples only, not full poll counts; instrumentation included; not device-time performance',
                       'passed_points': sum(p['status'] == 'passed' for p in state.values()), 'planned_points': 9,
                       'results': state, 'active_task_pids': task_processes(), 'idle_devices': sorted(idle),
                       'other_process_occupied_devices': sorted(set(range(8)) - idle)}))
