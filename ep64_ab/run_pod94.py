@@ -24,6 +24,82 @@ SHARE_ROOT = "/mnt/share/megamoe-ep64-bench"
 REPO_DIR = f"{SHARE_ROOT}/DeepGEMM-Ascend-public"
 RESULTS_DIR = f"{SHARE_ROOT}/results"
 PY_WRAPPER = f"{SHARE_ROOT}/py_in_docker.sh"
+HOST_ENV_FILE = f"{SHARE_ROOT}/host_env.sh"
+PY_STUBS_DIR = f"{SHARE_ROOT}/py_stubs"
+
+ENSURE_WRAPPER_PY = r"""
+import pathlib, sys
+
+share_root = pathlib.Path(sys.argv[1])
+py_wrapper = pathlib.Path(sys.argv[2])
+host_env_file = pathlib.Path(sys.argv[3])
+py_stubs_dir = pathlib.Path(sys.argv[4])
+container_name = sys.argv[5]
+sysinc = share_root / 'sysinc'
+
+# Fail-fast import-only tilelang stub for deep_gemm/__init__.py (hc_prenorm.py)
+# Used only when tilelang is absent in container site-packages; test_mega_moe --skip-baseline does not call tilelang.
+tl_dir = py_stubs_dir / 'tilelang'
+(tl_dir / 'ascend').mkdir(parents=True, exist_ok=True)
+(tl_dir / '__init__.py').write_text('''def jit(fn=None, **kwargs):
+    def _wrap(f):
+        def _blocked(*a, **kw):
+            raise RuntimeError("tilelang stub: tilelang is not installed in container")
+        _blocked.compile = _blocked
+        return _blocked
+    return _wrap(fn) if fn is not None else _wrap
+''', encoding='utf-8')
+(tl_dir / 'ascend' / '__init__.py').write_text('from . import language\n', encoding='utf-8')
+(tl_dir / 'ascend' / 'language.py').write_text('''class dtype:
+    def __init__(self, name):
+        self.name = name
+bfloat16 = dtype("bfloat16")
+float32 = dtype("float32")
+''', encoding='utf-8')
+(tl_dir / 'layout.py').write_text('''def make_ascend_compact_nz_layout(*args, **kwargs):
+    raise RuntimeError("tilelang stub: tilelang is not installed in container")
+''', encoding='utf-8')
+
+host_env_file.write_text('source /usr/local/Ascend/cann/set_env.sh >/dev/null 2>&1 || true\n', encoding='utf-8')
+host_env_file.chmod(0o755)
+
+wrapper_body = f'''#!/usr/bin/env bash
+set -euo pipefail
+env_args=()
+for v in PYTHONPATH MASTER_ADDR MASTER_PORT WORLD_SIZE RANK EP_DISABLE_BARRIER_PROFILING \\
+         PYTHONDONTWRITEBYTECODE DG_SKIP_BUILD DG_USE_LOCAL_VERSION CC CXX CXXFLAGS CPATH \\
+         HCCL_CONNECT_TIMEOUT HCCL_EXEC_TIMEOUT DG_JIT_CACHE_DIR; do
+    if [[ -n "${{!v+x}}" ]]; then
+        env_args+=(-e "$v")
+    fi
+done
+exec docker exec -w "$PWD" "${{env_args[@]}}" \\
+    -e DG_JIT_CACHE_DIR=/tmp/megamoe-ep64-jit-cache \\
+    -e HCCL_CONNECT_TIMEOUT=1800 \\
+    -e HCCL_EXEC_TIMEOUT=1800 \\
+    {container_name} \\
+    bash -lc '
+        source /usr/local/Ascend/cann/set_env.sh >/dev/null 2>&1 || true
+        if [[ -d {str(sysinc)} ]]; then
+            export CPATH="${{CPATH:+$CPATH:}}{str(sysinc)}"
+        fi
+        if [[ -d {str(py_stubs_dir)} ]] && [[ ! -d /usr/local/lib/python3.12/site-packages/tilelang ]]; then
+            export PYTHONPATH="${{PYTHONPATH:+$PYTHONPATH:}}{str(py_stubs_dir)}"
+        fi
+        toolchain="${{ASCEND_HOME_PATH:-/usr/local/Ascend/cann}}/tools/hcc/bin/$(uname -m)-target-linux-gnu"
+        if [[ -z ${{CXX:-}} && -x "$toolchain-g++" ]] && ! c++ -std=c++20 -E -x c++ - >/dev/null 2>&1 <<< "#include <format>"; then
+            export CXX="$toolchain-g++" CC="${{CC:-$toolchain-gcc}}"
+            if [[ -f /usr/include/elfutils/libdwfl.h ]]; then
+                export CPATH="${{CPATH:+$CPATH:}}/usr/include"
+            fi
+        fi
+        exec python3 "$@"
+    ' -- "$@"
+'''
+py_wrapper.write_text(wrapper_body, encoding='utf-8')
+py_wrapper.chmod(0o755)
+print('OK')
+"""
 
 START_CONTAINER_PY = r"""
 import json, subprocess, sys
@@ -284,6 +360,7 @@ cmd = [
     'python3', str(repo_dir / 'scripts/run_megamoe_ep64.py'),
     '--hosts', *hosts,
     '--repo', str(repo_dir),
+    '--env-file', '/mnt/share/megamoe-ep64-bench/host_env.sh',
     '--python', py_wrapper,
     '--timer', str(timer_mode),
     '--LL', '1',
@@ -330,23 +407,40 @@ if out_dir and out_dir.is_dir():
     pct_file = out_dir / 'rank_max_percentiles.csv'
     if pct_file.is_file():
         with pct_file.open() as f:
-            report['rank_max_percentiles'] = list(csv.DictReader(f))
+            pct_rows = list(csv.DictReader(f))
+        # Also compute per-iteration rank-max mean from the 64 raw rank*_msprof.csv files
+        for idx, row in enumerate(pct_rows, 1):
+            bs = int(row['tokens_per_rank'])
+            maxima = None
+            verified = 0
+            for rk in range(len(hosts) * 8):
+                cpath = out_dir / f'node{rk // 8:02d}' / f'case{idx:03d}_bs{bs}_shared1' / f'rank{rk:04d}_msprof.csv'
+                if not cpath.is_file():
+                    continue
+                with cpath.open(newline='') as cf:
+                    durs = [float(r['duration_us']) for r in csv.DictReader(cf)]
+                if len(durs) == 30:
+                    verified += 1
+                    maxima = durs if maxima is None else [max(a, b) for a, b in zip(maxima, durs)]
+            if maxima and verified == len(hosts) * 8:
+                row['mean_us'] = f'{sum(maxima) / len(maxima):.3f}'
+                row['verified_ranks'] = verified
+        report['rank_max_percentiles'] = pct_rows
     tsum_file = out_dir / 'timer_summary.json'
     if tsum_file.is_file():
         try:
             tsum = json.loads(tsum_file.read_text(encoding='utf-8'))
             by_case = {}
-            by_case_ranks = {}
             for row in tsum:
                 tok = str(row.get('tokens_per_rank', ''))
                 rk = int(row.get('rank', -1))
-                fams = row.get('families', {})
-                kt = fams.get('KERNEL_TIMING', {})
-                end_us = kt.get('end_us')
-                if tok and end_us is not None:
-                    by_case.setdefault(tok, []).append((float(end_us), rk))
-                    by_case_ranks.setdefault(tok, {})[rk] = fams
+                ku = row.get('kernel_us')
+                if ku is None:
+                    ku = row.get('families', {}).get('KERNEL_TIMING', {}).get('end_us')
+                if tok and ku is not None:
+                    by_case.setdefault(tok, []).append((float(ku), rk))
             compact_k, compact_s = {}, {}
+            bs_order = [int(b) for b in bs_list]
             for tok, vals in sorted(by_case.items(), key=lambda kv: int(kv[0])):
                 vals.sort()
                 s_us, s_rk = vals[-1]
@@ -357,23 +451,43 @@ if out_dir and out_dir.is_dir():
                     'max': round(s_us, 2),
                     'slowest_rank': s_rk,
                 }
-                fams = by_case_ranks[tok].get(s_rk, {})
-                compact_s[tok] = {
-                    'rank': s_rk,
-                    'families': {
-                        k: {
-                            's': round(v.get('start_us', 0.0), 2),
-                            'e': round(v.get('end_us', 0.0), 2),
-                            'sp': round(v.get('span_us', 0.0), 2),
-                            'mx': round(v.get('core_sum_max_us', 0.0), 2),
-                        }
-                        for k, v in fams.items()
-                    }
-                }
+                bs_i = int(tok)
+                case_idx = (bs_order.index(bs_i) + 1) if bs_i in bs_order else 1
+                tdir = out_dir / f'node{s_rk // 8:02d}' / f'case{case_idx:03d}_bs{bs_i}_shared1'
+                tcsv = tdir / f'rank{s_rk:04d}_timer.csv'
+                tjson = tdir / f'rank{s_rk:04d}_timer.json'
+                if tcsv.is_file() and tjson.is_file():
+                    meta = json.loads(tjson.read_text(encoding='utf-8')).get('metadata', {})
+                    cpus = float(meta.get('cycles_per_us', 50.0))
+                    ca = meta.get('clock_alignment') or {}
+                    off = float(ca.get('offset_cycles', 0.0))
+                    orig = float(meta.get('origin_cycle', 0.0))
+                    fam_bounds = {}
+                    fam_core_sum = {}
+                    with tcsv.open(newline='') as cf:
+                        for r in csv.DictReader(cf):
+                            fam = r['family']
+                            sc = (float(r['start_cycle']) + off - orig) / cpus
+                            ec = (float(r['end_cycle']) + off - orig) / cpus
+                            dur = max(0.0, ec - sc)
+                            if fam not in fam_bounds:
+                                fam_bounds[fam] = [sc, ec]
+                            else:
+                                if sc < fam_bounds[fam][0]:
+                                    fam_bounds[fam][0] = sc
+                                if ec > fam_bounds[fam][1]:
+                                    fam_bounds[fam][1] = ec
+                            ck = (fam, r['core'], r['lane'])
+                            fam_core_sum[ck] = fam_core_sum.get(ck, 0.0) + dur
+                    fams_out = {}
+                    for fam, (st, en) in sorted(fam_bounds.items()):
+                        mx = max((v for (f2, _, _), v in fam_core_sum.items() if f2 == fam), default=0.0)
+                        fams_out[fam] = {'s': round(st, 2), 'e': round(en, 2), 'sp': round(en - st, 2), 'mx': round(mx, 2)}
+                    compact_s[tok] = {'rank': s_rk, 'families': fams_out}
             report['timer_kernel_us_by_case'] = compact_k
             report['timer_stage_breakdown'] = compact_s
         except Exception as exc:
-            report['timer_parse_error'] = type(exc).__name__
+            report['timer_parse_error'] = f'{type(exc).__name__}:{str(exc)[:100]}'
 
 if rc != 0:
     # Include brief sanitized error tail
@@ -561,7 +675,42 @@ print('OK')
         timeout_s = int(options.get("timeout_s", 1200))
         port = int(options.get("port", 28361))
 
+        # Check all 8 nodes idle & container running before launching NPU work
+        idle_py = (
+            "import json, re, subprocess, sys; c=sys.argv[1]; busy=[]; "
+            "exec('for d in range(8):\\n"
+            " p=subprocess.run([\"npu-smi\",\"info\",\"-t\",\"proc-mem\",\"-i\",str(d)],capture_output=True,text=True,timeout=8)\\n"
+            " if p.returncode!=0 or \"No process in device.\" not in p.stdout or re.search(r\"Process id\\\\s*:\",p.stdout,re.I): busy.append(d)'); "
+            "chk=subprocess.run(['docker','inspect','-f','{{.State.Running}}',c],capture_output=True,text=True,timeout=8); "
+            "print(json.dumps({'busy':busy,'running':(chk.returncode==0 and chk.stdout.strip()=='true')}))"
+        )
+        def check_idle(idx):
+            time.sleep(0.1 * (idx % 4))
+            with ssh_connect(idx, hosts, user, password, attempts=3) as c:
+                stdin, out, err = c.exec_command(shlex.join(["python3", "-c", idle_py, CONTAINER_NAME]), timeout=30)
+                stdin.close()
+                raw = out.read(1024).decode("utf-8", "replace").strip()
+                rc = out.channel.recv_exit_status()
+                return hosts[idx], (json.loads(raw) if rc == 0 and raw else {"busy": [-1], "running": False})
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            node_chk = dict(pool.map(check_idle, range(len(hosts))))
+        bad = {h: v for h, v in node_chk.items() if v.get("busy") or not v.get("running")}
+        if bad:
+            print(json.dumps({"status": "BUSY", "npu_work_started": False, "nodes": bad}, ensure_ascii=False))
+            return 0
+
         with ssh_connect(ctrl_idx, hosts, user, password, attempts=3) as client:
+            wcmd = shlex.join([
+                "python3", "-c", ENSURE_WRAPPER_PY,
+                SHARE_ROOT, PY_WRAPPER, HOST_ENV_FILE, PY_STUBS_DIR, CONTAINER_NAME,
+            ])
+            stdin, out, err = client.exec_command(wcmd, timeout=30)
+            stdin.close()
+            wraw = out.read(256).decode("utf-8", "replace").strip()
+            if out.channel.recv_exit_status() != 0 or "OK" not in wraw:
+                print(json.dumps({"status": "FAIL", "stage": "ensure_wrapper", "raw": wraw[:200]}))
+                return 0
+
             cmd = shlex.join([
                 "python3", "-c", RUN_BENCH_PY,
                 REPO_DIR, RESULTS_DIR, PY_WRAPPER, json.dumps(hosts),
