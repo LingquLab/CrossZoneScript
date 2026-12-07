@@ -26,7 +26,19 @@ namespace={'collective-candidate-1':'sentinel-collective','deadline-candidate-1'
 root=pathlib.Path('/deepep-test/megamoe-ep64-results/codex-ceab9981-'+namespace)
 segment=root/('segment-prepare_run-'+name)
 if not (segment/'active-case.json').is_file():
- report={'read_only':True,'tests_started_by_inspection':False,'active_case_found':False}
+ report={'read_only':True,'tests_started_by_inspection':False,'active_case_found':False,'segment_exists':segment.is_dir()}
+ report['preparation_files']=[[p.name,p.stat().st_size] for p in sorted(segment.glob('*.log'))][:10]
+ report['wrapper_matches_expected']=__import__('hashlib').sha256(pathlib.Path('/opt/deepgemm-ep64/bin/python3').read_bytes()).hexdigest()=='8826c96354c4583d09231357bae8f21dee6499521ac4e5418b557415ad64aba6'
+ report['live_orchestrators']=[]
+ for process in pathlib.Path('/proc').iterdir():
+  if not process.name.isdecimal() or int(process.name)==os.getpid():continue
+  try:
+   args=(process/'cmdline').read_bytes().decode(errors='replace').split('\0')
+   for arg in args:
+    if not arg.startswith('{'):continue
+    value=json.loads(arg)
+    if isinstance(value,dict) and value.get('segment')==name:report['live_orchestrators'].append([int(process.name),(process/'comm').read_text().strip()]);break
+  except (OSError,ValueError):pass
  saved=segment/'result.json'
  if saved.is_file():
   result=json.loads(saved.read_text())
@@ -107,6 +119,20 @@ print(text)
     clients = {}
     try:
         client = connect_hosts(clients, (0,))[0]
+        if options['segment'] == 'sync-upper-pilot-1':
+            execution_probe = r'''import json,pathlib,subprocess
+root=pathlib.Path('/tmp/mega-moe-ceab9981-sync-upper-bound/prepare_run-sync-upper-pilot-1')
+report={'read_only':True,'capture_bytes':{name:(root/name).stat().st_size if (root/name).is_file() else None for name in ('stdout.json','stderr.log','execution.json')}}
+if (root/'execution.json').is_file():report['remote_execution']=json.loads((root/'execution.json').read_text())
+kernel=subprocess.run(['journalctl','-k','--since','10 minutes ago','--no-pager','-o','cat'],capture_output=True,text=True,timeout=10)
+report['recent_oom_lines']=sum(any(word in line.lower() for word in ('oom-kill','out of memory','killed process')) for line in kernel.stdout.splitlines())
+print(json.dumps(report,separators=(',',':')))
+'''
+            h_in, h_out, h_err = client.exec_command(shlex.join(['python3', '-c', execution_probe]), timeout=15)
+            h_in.close()
+            raw, errors = h_out.read(1200), h_err.read(1200)
+            assert h_out.channel.recv_exit_status() == 0 and not errors
+            print(json.dumps(json.loads(raw), separators=(',', ':')), flush=True)
         host_probe = r'''import json,pathlib,subprocess
 root=pathlib.Path('/tmp/mega-moe-ceab9981-sentinel-deadline/prepare_run-deadline-candidate-1')
 files={name:(root/name).stat().st_size if (root/name).is_file() else None for name in ('stdout.json','stderr.log')}
