@@ -15,7 +15,7 @@ import uuid
 
 root = Path(sys.argv[1]).resolve()
 phase = sys.argv[2]
-assert phase in ('smoke', 'correctness', 'perf', 'report')
+assert phase in ('smoke', 'correctness', 'perf', 'report', 'audit')
 manifest = json.loads((root / 'manifest.json').read_text())
 assert manifest['revision'] == sys.argv[3] and manifest['shared_host_and_worker']
 for item in manifest['files'].values():
@@ -236,10 +236,36 @@ def summary(status):
     return {'status': status, 'phase': phase, 'root': str(root), 'revision': manifest['revision'],
             'kernel_hashes': {name: item['kernel_sha256'] for name, item in manifest['files'].items()},
             'completed_points': len(state), 'results': state, 'table': table,
-            'active_task_pids': task_processes(), 'npu_tests_started': phase != 'report'}
+            'active_task_pids': task_processes(), 'npu_tests_started': phase not in ('report', 'audit')}
 
 
 try:
+    if phase == 'audit':
+        assert not task_processes() and len(state) == 26
+        for name in ('tilexr_unitest_worker', 'libtile-comm.so', 'libtilexr-collectives.so'):
+            paths = [next(Path(manifest['files'][engine]['install']).rglob(name)) for engine in ('baseline', 'candidate')]
+            assert hashlib.sha256(paths[0].read_bytes()).digest() == hashlib.sha256(paths[1].read_bytes()).digest()
+        for label, saved in state.items():
+            assert saved['status'] == 'passed'
+            rounds = saved.get('rounds', saved.get('iterations'))
+            folder = out / label
+            command = json.loads((folder / 'command.json').read_text())
+            install = Path(manifest['files'][saved['engine']]['install'])
+            assert command[0] == str(install / 'bin/tilexr-unitest') and '--no-profiling' in command
+            assert command[command.index('--mode') + 1] == saved['mode']
+            assert command[command.index('--iterations') + 1] == str(rounds)
+            if saved['mode'] == 'perf':
+                assert command[command.index('--timing') + 1] == 'acl_event_device'
+                assert command[command.index('--warmup') + 1] == '30'
+                assert command[command.index('--batches') + 1] == '3'
+            else:
+                assert command[command.index('--check-schedule') + 1] == 'every_iteration'
+            parsed = parse(folder, saved['engine'], saved['peer_bytes'], saved['mode'], rounds)
+            assert all(parsed[key] == saved[key] for key in parsed)
+        result = summary('audited')
+        result.update(reports_reparsed=len(state), shared_host_and_worker_verified=True)
+        print(json.dumps(result))
+        sys.exit(0)
     points = []
     if phase in ('smoke', 'correctness'):
         rounds = 30 if phase == 'smoke' else 300
