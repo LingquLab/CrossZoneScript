@@ -11,7 +11,7 @@ import sys
 
 from mesh16_helpers import release
 
-REVISION = 'c524e8b629943f8538adacf6ecb097d19d6bc0d5'
+REVISION = '2f4b8870dc202cc9c3dda3497801afe164796539'
 ROOT = Path('/root/ubx-urma-bandwidth-' + REVISION[:12])
 DEPS = Path('/root/ubx-replicate4-rdma-two-groups-bs32-bc995a1-ab-188-79')
 COUNTS = (8, 16, 32, 64, 128, 256, 512)

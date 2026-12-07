@@ -8,7 +8,7 @@ import shlex
 import shutil
 import subprocess
 
-REVISION = 'c524e8b629943f8538adacf6ecb097d19d6bc0d5'
+REVISION = '2f4b8870dc202cc9c3dda3497801afe164796539'
 ROOT = '/root/ubx-urma-bandwidth-' + REVISION[:12]
 HOST = 'root@90.90.93.188'
 OPTIONS = ['-o', 'BatchMode=yes', '-o', 'ConnectTimeout=12', '-o', 'StrictHostKeyChecking=yes']
