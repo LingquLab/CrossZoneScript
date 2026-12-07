@@ -11,7 +11,7 @@ import sys
 
 from mesh16_helpers import release
 
-REVISION = 'a9a2bf91424b8838757271415e33677b77e7ce9d'
+REVISION = 'c524e8b629943f8538adacf6ecb097d19d6bc0d5'
 ROOT = Path('/root/ubx-urma-bandwidth-' + REVISION[:12])
 DEPS = Path('/root/ubx-replicate4-rdma-two-groups-bs32-bc995a1-ab-188-79')
 COUNTS = (8, 16, 32, 64, 128, 256, 512)
@@ -21,6 +21,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('mode', choices=('within_4p', 'same_zone_across_4p'))
     parser.add_argument('attempt', type=int)
+    parser.add_argument('--tokens', type=int, nargs='+', choices=COUNTS, default=COUNTS)
     args = parser.parse_args()
     assert (ROOT/'build-status.txt').read_text().strip() == 'complete 0'
     destination = ROOT/f'mesh16-{args.mode}-{args.attempt}'
@@ -33,7 +34,7 @@ def main():
     os.environ['TILEXR_UDMA_ROOTINFO_PATH'] = str(destination/'rootinfo.json')
     os.environ['UBX_EP16_URMA_QP_ROUTE'] = 'topology' if args.mode == 'within_4p' else 'port_count:4'
     rows = []
-    for tokens in COUNTS:
+    for tokens in args.tokens:
         cleanup = release(tuple(range(16)))
         (destination/f'tokens{tokens}-cleanup.json').write_text(json.dumps(cleanup))
         for port in range(18000, 45000, 400):
