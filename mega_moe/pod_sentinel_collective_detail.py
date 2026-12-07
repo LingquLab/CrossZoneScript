@@ -14,16 +14,29 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--args-file', required=True, type=Path)
     options = json.loads(parser.parse_args().args_file.read_text())
-    assert options in ({'segment': 'collective-candidate-1'}, {'segment': 'deadline-candidate-1'})
+    assert options in ({'segment': 'collective-candidate-1'}, {'segment': 'deadline-candidate-1'},
+                       {'segment': 'sync-upper-pilot-1'})
     logging.disable(logging.CRITICAL)
     old = Path.cwd().parent / '9892bfb4-9139-485f-b1c8-82657febd9e8'
     sys.path.insert(0, str(old / 'urma-bench/ssh-deps'))
     source = r'''import json,os,pathlib,re,sys
 name=sys.argv[1]
-assert name in ('collective-candidate-1','deadline-candidate-1')
-namespace='sentinel-deadline' if name=='deadline-candidate-1' else 'sentinel-collective'
+namespace={'collective-candidate-1':'sentinel-collective','deadline-candidate-1':'sentinel-deadline',
+ 'sync-upper-pilot-1':'sync-upper-bound'}[name]
 root=pathlib.Path('/deepep-test/megamoe-ep64-results/codex-ceab9981-'+namespace)
 segment=root/('segment-prepare_run-'+name)
+if not (segment/'active-case.json').is_file():
+ report={'read_only':True,'tests_started_by_inspection':False,'active_case_found':False}
+ saved=segment/'result.json'
+ if saved.is_file():
+  result=json.loads(saved.read_text())
+  report['segment_result']={key:result.get(key) for key in ('status','error_type','reason')}
+  report['exception_tail']=[line[:220] for line in result.get('exception_tail',[])[-3:]]
+ report['build_errors']=[]
+ for log in sorted(segment.glob('*package.log')):
+  errors=[line[:240] for line in log.read_text(errors='replace').splitlines() if re.search(r'error:|Error:|FAILED',line)]
+  if errors:report['build_errors'].append({'file':log.name,'errors':errors[:2]})
+ text=json.dumps(report,separators=(',',':'));assert len(text.encode())<1800;print(text);sys.exit(0)
 active=json.loads((segment/'active-case.json').read_text());case=pathlib.Path(active['folder'])
 assert case.parent==root
 controller=(case/'controller.log').read_text(errors='replace')
@@ -75,7 +88,9 @@ if outputs:
  for idx in range(8):
   paths=list((outputs[-1]/f'node{idx:02d}').glob('case*/rank*_msprof.csv'))
   report['csv_rows'].append([idx,len(paths),sorted(set(len(p.read_text().splitlines())-1 for p in paths))])
- report['node0_end']=(outputs[-1]/'node00.log').read_text(errors='replace').splitlines()[-1][:180]
+ node0=outputs[-1]/'node00.log'
+ lines=node0.read_text(errors='replace').splitlines() if node0.is_file() else []
+ report['node0_end']=lines[-1][:180] if lines else ''
 report['live_controllers']=0
 for p in pathlib.Path('/proc').iterdir():
  if not p.name.isdecimal() or int(p.name)==os.getpid():continue
@@ -99,11 +114,12 @@ result=subprocess.run(['journalctl','-k','--since','2026-12-07 01:49:00 UTC','--
 oom=[line for line in result.stdout.splitlines() if 'oom-kill' in line.lower() or 'out of memory' in line.lower() or 'killed process' in line.lower()]
 print(json.dumps({'host_read_only':True,'remote_capture_bytes':files,'kernel_log_query_exit':result.returncode,'oom_lines_in_execution_window':len(oom)},separators=(',',':')))
 '''
-        h_in, h_out, h_err = client.exec_command(shlex.join(['python3', '-c', host_probe]), timeout=15)
-        h_in.close()
-        h_raw, h_errors = h_out.read(1200), h_err.read(1200)
-        assert h_out.channel.recv_exit_status() == 0 and not h_errors
-        print(json.dumps(json.loads(h_raw), separators=(',', ':')), flush=True)
+        if options['segment'] == 'deadline-candidate-1':
+            h_in, h_out, h_err = client.exec_command(shlex.join(['python3', '-c', host_probe]), timeout=15)
+            h_in.close()
+            h_raw, h_errors = h_out.read(1200), h_err.read(1200)
+            assert h_out.channel.recv_exit_status() == 0 and not h_errors
+            print(json.dumps(json.loads(h_raw), separators=(',', ':')), flush=True)
         stdin, out, err = client.exec_command(shlex.join([
             'timeout', '-k', '3', '30', 'docker', 'exec', 'deepep_test', '/usr/bin/python3', '-c', source,
             options['segment']]), timeout=40)
