@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import statistics
 import sys
+import time
 
 
 root = Path(sys.argv[1]).resolve()
@@ -24,7 +25,14 @@ for process in Path('/proc').iterdir():
             active.append(int(process.name))
     except OSError:
         pass
-assert not active, 'Matrix is still active; do not audit partially written output'
+deadline = time.monotonic() + 150
+while active and time.monotonic() < deadline:
+    # 只观察已经记录的 PID，不发送信号，也不改写矩阵状态。
+    time.sleep(3)
+    active = [pid for pid in active if Path(f'/proc/{pid}').exists()]
+if active:
+    print(json.dumps({'status': 'waiting', 'active_task_pids': active, 'npu_tests_started': False}))
+    sys.exit(0)
 sys.path.insert(0, str(root / 'source/tools/profiling/python'))
 from tilexr_profiling.pairing import load_profile_run
 
