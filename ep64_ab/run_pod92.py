@@ -595,44 +595,76 @@ def main():
 
         wait_start = time.monotonic()
         waited_s = 0.0
-        with ssh_connect_host(hosts[0], user, password, attempts=3) as ctrl:
+        ctrl = ssh_connect_host(hosts[0], user, password, attempts=3)
+        try:
             while True:
-                st = check_all_via_ctrl(ctrl, hosts, False)
-                busy = {h: v for h, v in st["nodes"].items() if v.get("busy")}
-                if not busy:
-                    if wait_idle_s > 0 and waited_s > 0:
-                        # Confirm stable idle for 8s so we don't jump into a brief gap between another job's cases.
-                        time.sleep(8)
+                busy = None
+                try:
+                    st = check_all_via_ctrl(ctrl, hosts, False)
+                    busy = {h: v for h, v in st["nodes"].items() if v.get("busy")}
+                    if not busy and wait_idle_s > 0:
+                        # Always confirm 10s consecutive idle so we never jump into a brief gap between another job's cases.
+                        time.sleep(10)
                         st = check_all_via_ctrl(ctrl, hosts, False)
                         busy = {h: v for h, v in st["nodes"].items() if v.get("busy")}
                     if not busy:
                         st = check_all_via_ctrl(ctrl, hosts, True)
                         bad = {h: v for h, v in st["nodes"].items() if v.get("busy") or v.get("container") != "running"}
-                        if not bad:
-                            break
-                        busy = bad
+                        if bad:
+                            busy = bad
+                except Exception as exc:
+                    waited_s = round(time.monotonic() - wait_start, 1)
+                    if waited_s >= wait_idle_s:
+                        raise
+                    try:
+                        ctrl.close()
+                    except Exception:
+                        pass
+                    time.sleep(min(poll_interval_s, max(5, wait_idle_s - int(waited_s))))
+                    ctrl = ssh_connect_host(hosts[0], user, password, attempts=3)
+                    continue
+
+                if not busy:
+                    cmd = shlex.join([
+                        "python3", "-c", RUN_CTRL_PY,
+                        json.dumps(hosts), master_data_ip, variant, revision, str(timer_mode),
+                        json.dumps(bs_list), combine_policy, routing, run_tag, str(timeout_s), str(port),
+                        CTR_WORK_ROOT, ENV_FILE, PYTHON_BIN, CONTAINER_NAME, f"{HANDOVER_DIR}/results",
+                        "1" if verify_accuracy else "0",
+                        json.dumps(extra_env),
+                    ])
+                    stdin, out, err = ctrl.exec_command(cmd, timeout=timeout_s + 180)
+                    stdin.close()
+                    raw = out.read(65536).decode("utf-8", "replace").strip()
+                    rc = out.channel.recv_exit_status()
+                    # If another job grabbed the NPUs right at prelaunch check, keep waiting instead of aborting.
+                    if raw:
+                        last_line = raw.splitlines()[-1].strip()
+                        try:
+                            parsed = json.loads(last_line)
+                        except Exception:
+                            parsed = None
+                        if isinstance(parsed, dict) and parsed.get("status") == "BUSY" and parsed.get("npu_work_started") is False:
+                            waited_s = round(time.monotonic() - wait_start, 1)
+                            if waited_s < wait_idle_s:
+                                time.sleep(min(poll_interval_s, max(1, wait_idle_s - int(waited_s))))
+                                continue
+                        print(re.sub(r"[<>|&$`]", " ", raw)[:32000])
+                    else:
+                        et = err.read(2048).decode("utf-8", "replace").strip()
+                        print(json.dumps({"status": "FAIL", "rc": rc, "err": et[-500:]}, ensure_ascii=False))
+                    return 0
+
                 waited_s = round(time.monotonic() - wait_start, 1)
                 if waited_s >= wait_idle_s:
                     print(json.dumps({"status": "BUSY", "npu_work_started": False, "waited_s": waited_s, "nodes": busy}, ensure_ascii=False))
                     return 0
                 time.sleep(min(poll_interval_s, max(1, wait_idle_s - int(waited_s))))
-            cmd = shlex.join([
-                "python3", "-c", RUN_CTRL_PY,
-                json.dumps(hosts), master_data_ip, variant, revision, str(timer_mode),
-                json.dumps(bs_list), combine_policy, routing, run_tag, str(timeout_s), str(port),
-                CTR_WORK_ROOT, ENV_FILE, PYTHON_BIN, CONTAINER_NAME, f"{HANDOVER_DIR}/results",
-                "1" if verify_accuracy else "0",
-                json.dumps(extra_env),
-            ])
-            stdin, out, err = ctrl.exec_command(cmd, timeout=timeout_s + 180)
-            stdin.close()
-            raw = out.read(65536).decode("utf-8", "replace").strip()
-            rc = out.channel.recv_exit_status()
-            if raw:
-                print(re.sub(r"[<>|&$`]", " ", raw)[:32000])
-            else:
-                et = err.read(2048).decode("utf-8", "replace").strip()
-                print(json.dumps({"status": "FAIL", "rc": rc, "err": et[-500:]}, ensure_ascii=False))
+        finally:
+            try:
+                ctrl.close()
+            except Exception:
+                pass
         return 0
 
     raise ValueError(f"unsupported_action:{action}")
