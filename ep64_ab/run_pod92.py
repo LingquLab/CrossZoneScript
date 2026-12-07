@@ -1,0 +1,626 @@
+#!/usr/bin/env python3
+"""Ready-to-run EP64 A/B preparation and execution script for the 141.61.92.x Pod (deepep_test + CANN 9.3.0)."""
+import argparse
+from concurrent.futures import ThreadPoolExecutor
+import json
+import logging
+from pathlib import Path
+import re
+import shlex
+import time
+
+from ssh_util import load_paramiko, load_pod_credentials
+
+POD92_HOSTS = [
+    "141.61.92.183",
+    "141.61.92.179",
+    "141.61.92.187",
+    "141.61.92.191",
+    "141.61.92.219",
+    "141.61.92.223",
+    "141.61.92.227",
+    "141.61.92.231",
+]
+MASTER_DATA_IP = "173.27.4.183"
+HANDOVER_DIR = "/var/tmp/megamoe_v43_bundle_d6ecda16"
+STAGED_SRC = f"{HANDOVER_DIR}/staged_src"
+CONTAINER_NAME = "deepep_test"
+ENV_FILE = "/opt/deepgemm-ep64/etc/worker-env.sh"
+PYTHON_BIN = "/usr/local/python3.12.16/bin/python3"
+CTR_WORK_ROOT = "/workspace/megamoe_sentinel_v51_7c68845"
+
+
+def ssh_connect_host(host, user, password, attempts=3):
+    paramiko = load_paramiko()
+    last_exc = None
+    for attempt in range(1, attempts + 1):
+        for use_key in (False, True):
+            client = paramiko.SSHClient()
+            client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+            try:
+                if use_key:
+                    client.connect(host, username=user, look_for_keys=True, allow_agent=True, timeout=10, banner_timeout=15, auth_timeout=25)
+                else:
+                    client.connect(host, username=user, password=password, look_for_keys=False, allow_agent=False, timeout=10, banner_timeout=15, auth_timeout=40)
+                tr = client.get_transport()
+                if tr is not None:
+                    tr.set_keepalive(15)
+                return client
+            except Exception as exc:
+                client.close()
+                last_exc = exc
+                if not isinstance(exc, paramiko.AuthenticationException):
+                    break
+        if attempt < attempts:
+            time.sleep(min(6, 2 * attempt))
+    raise last_exc
+
+
+CHECK_ALL_CTRL_PY = r"""
+import concurrent.futures, json, re, shlex, subprocess, sys
+
+hosts = json.loads(sys.argv[1])
+cname = sys.argv[2]
+do_start = sys.argv[3] == '1'
+master = hosts[0]
+
+def host_cmd(host, argv):
+    if host == master:
+        return argv
+    return ['ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=8', 'root@' + host, shlex.join(argv)]
+
+node_script = (
+    "import json, re, subprocess, sys\n"
+    "cname, do_start = sys.argv[1], sys.argv[2] == '1'\n"
+    "busy = []\n"
+    "for dev in range(8):\n"
+    "    p = subprocess.run(['npu-smi', 'info', '-t', 'proc-mem', '-i', str(dev)], capture_output=True, text=True, timeout=8)\n"
+    "    if p.returncode != 0 or 'No process in device.' not in p.stdout or re.search(r'Process id\\s*:', p.stdout, re.I):\n"
+    "        busy.append(dev)\n"
+    "di = subprocess.run(['docker', 'inspect', '-f', '{{.State.Status}}', cname], capture_output=True, text=True, timeout=10)\n"
+    "st = di.stdout.strip() if di.returncode == 0 else 'missing'\n"
+    "if do_start and st in ('exited', 'created'):\n"
+    "    subprocess.run(['docker', 'start', cname], capture_output=True, text=True, timeout=20)\n"
+    "    di2 = subprocess.run(['docker', 'inspect', '-f', '{{.State.Status}}', cname], capture_output=True, text=True, timeout=10)\n"
+    "    st = di2.stdout.strip() if di2.returncode == 0 else st\n"
+    "print(json.dumps({'busy': busy, 'container': st}))\n"
+)
+
+def check_one(host):
+    p = subprocess.run(host_cmd(host, ['python3', '-c', node_script, cname, '1' if do_start else '0']),
+                       capture_output=True, text=True, timeout=60)
+    raw = (p.stdout or '').strip()
+    return host, (json.loads(raw) if p.returncode == 0 and raw else {'busy': [-1], 'container': 'err'})
+
+with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+    nodes = dict(pool.map(check_one, hosts))
+all_idle = all(not v.get('busy') for v in nodes.values())
+print(json.dumps({'status': 'PASS', 'all_idle': all_idle, 'npu_work_started': False, 'nodes': nodes}, ensure_ascii=False))
+"""
+
+PREPARE_CTRL_PY = r"""
+import concurrent.futures, json, pathlib, re, shlex, subprocess, sys, time
+
+hosts = json.loads(sys.argv[1])
+staged_src = pathlib.Path(sys.argv[2])
+bundle_name = sys.argv[3]
+revisions = json.loads(sys.argv[4])
+ctr_root = sys.argv[5]
+env_file = sys.argv[6]
+py_bin = sys.argv[7]
+cname = sys.argv[8]
+master = hosts[0]
+
+def host_cmd(host, argv):
+    if host == master:
+        return argv
+    return ['ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=8', 'root@' + host, shlex.join(argv)]
+
+def ctr_cmd(host, argv):
+    return host_cmd(host, ['docker', 'exec', '-i', cname, *argv])
+
+def run_ok(argv, stdin_file=None, timeout=600):
+    if stdin_file is not None:
+        with open(stdin_file, 'rb') as f:
+            p = subprocess.run(argv, stdin=f, capture_output=True, text=True, timeout=timeout)
+    else:
+        p = subprocess.run(argv, capture_output=True, text=True, timeout=timeout)
+    if p.returncode != 0:
+        tail = ((p.stdout or '') + '\n' + (p.stderr or '')).splitlines()[-12:]
+        raise RuntimeError(f'rc={p.returncode}:' + ' | '.join(l[:140] for l in tail))
+    return p.stdout
+
+# 1. Copy staged bundles & elfutils headers into master container
+run_ok(ctr_cmd(master, ['mkdir', '-p', f'{ctr_root}/bundles', f'{ctr_root}/elfutils-inc']), timeout=20)
+for bname in (bundle_name, 'deep-jit.bundle', 'magic_enum.bundle'):
+    src_b = staged_src / bname
+    if not src_b.is_file():
+        raise RuntimeError(f'missing_bundle:{src_b}')
+    run_ok(['docker', 'cp', str(src_b), f'{cname}:{ctr_root}/bundles/{bname}'], timeout=30)
+
+hdr_tar = staged_src.parent / 'base-timer0-hostssh4-headers.tar'
+run_ok(ctr_cmd(master, ['tar', '-xf', '-', '-C', f'{ctr_root}/elfutils-inc']), stdin_file=hdr_tar, timeout=30)
+run_ok(ctr_cmd(master, ['test', '-f', f'{ctr_root}/elfutils-inc/usr/include/elfutils/libdwfl.h']), timeout=15)
+
+# 2. Unpack worktrees + submodules + pre-package each revision inside master container (CPU-only)
+prepared = []
+for variant, rev in revisions.items():
+    t0 = time.monotonic()
+    unpack_sh = f'''set -euo pipefail
+mkdir -p {shlex.quote(ctr_root)}
+if [[ ! -d {shlex.quote(ctr_root)}/repo/.git ]]; then
+    git clone --no-checkout {shlex.quote(ctr_root)}/bundles/{shlex.quote(bundle_name)} {shlex.quote(ctr_root)}/repo
+else
+    git -C {shlex.quote(ctr_root)}/repo fetch {shlex.quote(ctr_root)}/bundles/{shlex.quote(bundle_name)} '+refs/heads/*:refs/heads/*'
+fi
+wt={shlex.quote(ctr_root)}/{shlex.quote(variant)}
+if [[ ! -e "$wt/.git" ]]; then
+    git -C {shlex.quote(ctr_root)}/repo worktree add --detach "$wt" {shlex.quote(rev)}
+else
+    git -C "$wt" checkout --detach -f {shlex.quote(rev)}
+fi
+test "$(git -C "$wt" rev-parse HEAD)" = {shlex.quote(rev)}
+for pair in "third-party/deep-jit:deep-jit.bundle" "third-party/magic_enum:magic_enum.bundle"; do
+    sub="${{pair%%:*}}"
+    bn="${{pair##*:}}"
+    if [[ ! -e "$wt/$sub/.git" ]]; then
+        rm -rf "$wt/$sub"
+        mkdir -p "$(dirname "$wt/$sub")"
+        git clone {shlex.quote(ctr_root)}/bundles/"$bn" "$wt/$sub"
+    fi
+done
+source {shlex.quote(env_file)}
+export CPATH={shlex.quote(ctr_root)}/elfutils-inc/usr/include${{CPATH:+:$CPATH}}
+cache="$wt/.megamoe-runs/code"
+timeout -k 10 540 bash "$wt/scripts/package_megamoe_run.sh" "$wt" {shlex.quote(rev)} {shlex.quote(py_bin)} "$cache"
+'''
+    out = run_ok(ctr_cmd(master, ['bash', '-c', unpack_sh]), timeout=600)
+    snap = out.strip().splitlines()[-1]
+    if not re.search(rev + r'-[0-9a-f]{64}$', snap):
+        raise RuntimeError(f'bad_snap:{snap[:120]}')
+
+    # Stream snapshot tarball to all 7 peers and verify import on all 8 nodes
+    tmp_tar = staged_src / f'snap-{variant}.tar.gz'
+    run_ok(['docker', 'cp', f'{cname}:{snap}.tar.gz', str(tmp_tar)], timeout=90)
+    snap_parent = str(pathlib.Path(snap).parent)
+    q_snap = shlex.quote(snap)
+    q_parent = shlex.quote(snap_parent)
+
+    def sync_and_verify(item):
+        rk, host = item
+        if rk > 0:
+            inst = (
+                f'set -eu; if test -d {q_snap}; then exit 0; fi; mkdir -p {q_parent}; '
+                f'tmp=$(mktemp -d {q_parent}/.receive.XXXXXXXX); '
+                'trap \'rm -rf -- "$tmp"\' EXIT; tar -xzf - -C "$tmp"; '
+                f'mv -T "$tmp" {q_snap} || test -d {q_snap}'
+            )
+            run_ok(ctr_cmd(host, ['bash', '-c', inst]), stdin_file=tmp_tar, timeout=120)
+        chk = (
+            f'source {shlex.quote(env_file)} && cd {q_snap} && '
+            'export PYTHONPATH="$PWD${PYTHONPATH:+:$PYTHONPATH}" && '
+            + shlex.join(['timeout', '60', py_bin, '-c',
+                          'import pathlib, deep_gemm; '
+                          'assert pathlib.Path(deep_gemm._C.__file__).resolve().parent == pathlib.Path.cwd() / "deep_gemm"'])
+        )
+        run_ok(ctr_cmd(host, ['bash', '-c', chk]), timeout=90)
+        return host, 'ok'
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+        node_ok = dict(pool.map(sync_and_verify, enumerate(hosts)))
+    tmp_tar.unlink(missing_ok=True)
+    prepared.append({'variant': variant, 'commit': rev, 'snapshot': pathlib.Path(snap).name, 'nodes_ok': len(node_ok), 'elapsed_s': round(time.monotonic() - t0, 2)})
+
+print(json.dumps({'status': 'PASS', 'npu_work_started': False, 'prepared': prepared}, ensure_ascii=False))
+"""
+
+RUN_CTRL_PY = r"""
+import concurrent.futures, csv, importlib.util, json, os, pathlib, re, shlex, subprocess, sys, time
+from types import SimpleNamespace
+
+hosts = json.loads(sys.argv[1])
+master_data_ip = sys.argv[2]
+variant = sys.argv[3]
+revision = sys.argv[4]
+timer_mode = int(sys.argv[5])
+bs_list = json.loads(sys.argv[6])
+combine_policy = sys.argv[7]
+routing = sys.argv[8]
+run_tag = sys.argv[9]
+timeout_s = int(sys.argv[10])
+port = int(sys.argv[11])
+ctr_root = sys.argv[12]
+env_file = sys.argv[13]
+py_bin = sys.argv[14]
+cname = sys.argv[15]
+results_root = pathlib.Path(sys.argv[16])
+verify_accuracy = len(sys.argv) > 17 and sys.argv[17] == '1'
+extra_env = json.loads(sys.argv[18]) if len(sys.argv) > 18 and sys.argv[18] else {}
+
+master = hosts[0]
+repo = pathlib.Path(ctr_root) / variant
+out_parent = results_root / run_tag
+out_parent.mkdir(parents=True, exist_ok=True)
+launcher_dir = out_parent / 'launcher'
+(launcher_dir / 'scripts').mkdir(parents=True, exist_ok=True)
+(launcher_dir / 'tests').mkdir(parents=True, exist_ok=True)
+
+def host_cmd(host, argv):
+    if host == master:
+        return argv
+    return ['ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=8', 'root@' + host, shlex.join(argv)]
+
+def ctr_cmd(host, argv):
+    return host_cmd(host, ['docker', 'exec', '-i', cname, *argv])
+
+def shell(host, command, *, local):
+    # Override MASTER_ADDR with fast data-plane IP while SSH uses management IP
+    patched = command.replace(f'MASTER_ADDR={master}', f'MASTER_ADDR={master_data_ip}')
+    if extra_env:
+        exports = ' && '.join(f'export {k}={shlex.quote(str(v))}' for k, v in extra_env.items())
+        if f'source {env_file}' in patched:
+            patched = patched.replace(f'source {env_file}', f'source {env_file} && {exports}', 1)
+        else:
+            patched = f'{exports} && {patched}'
+    if verify_accuracy:
+        patched = patched.replace('--skip-baseline', '--skip-baseline-timing')
+    return ctr_cmd(master if local else host, ['bash', '-c', patched])
+
+def check_occ(host):
+    chk = (
+        'for d in 0 1 2 3 4 5 6 7; do '
+        's=$(LC_ALL=C timeout 6 npu-smi info -t proc-mem -i "$d" 2>/dev/null) || { echo unk; continue; }; '
+        'if grep -qi "Process id" <<< "$s"; then echo busy; '
+        'elif grep -Fq "No process in device." <<< "$s"; then echo idle; else echo unk; fi; done'
+    )
+    p = subprocess.run(host_cmd(host, ['bash', '-c', chk]), capture_output=True, text=True, timeout=65)
+    st = [l for l in (p.stdout or '').splitlines() if l in ('idle', 'busy', 'unk')]
+    return {'idle': st.count('idle'), 'busy': st.count('busy'), 'unk': st.count('unk')}
+
+with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+    occ = dict(zip(hosts, pool.map(check_occ, hosts)))
+if any(v['idle'] != 8 for v in occ.values()):
+    print(json.dumps({'status': 'BUSY', 'npu_work_started': False, 'occupancy': occ}, ensure_ascii=False))
+    sys.exit(0)
+
+for name in ('scripts/run_megamoe_ep64.py', 'tests/ep64-clock-align.default'):
+    subprocess.run(['docker', 'cp', f'{cname}:{repo / name}', str(launcher_dir / name)], check=True, timeout=30)
+
+spec = importlib.util.spec_from_file_location('launcher', launcher_dir / 'scripts/run_megamoe_ep64.py')
+launcher = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(launcher)
+
+def prepare(args, output):
+    cache = repo / '.megamoe-runs/code'
+    inc = f'{ctr_root}/elfutils-inc/usr/include'
+    pkg = shlex.join(['timeout', '-k', '10', '540', 'bash', str(repo / 'scripts/package_megamoe_run.sh'), str(repo), revision, py_bin, str(cache)])
+    cmd = f'test "$(git -C {shlex.quote(str(repo))} rev-parse HEAD)" = {revision} && source {env_file} && export CPATH={shlex.quote(inc)}${{CPATH:+:$CPATH}} && {pkg}'
+    lp = output / 'package.log'
+    with lp.open('w') as f:
+        subprocess.run(shell(master, cmd, local=True), stdout=f, stderr=subprocess.STDOUT, check=True, timeout=580)
+    snap = pathlib.Path(lp.read_text().splitlines()[-1])
+    if snap.parent != cache or not re.fullmatch(revision + r'-[0-9a-f]{64}', snap.name):
+        raise RuntimeError('Unexpected snapshot path')
+    q_snap, q_parent = shlex.quote(str(snap)), shlex.quote(str(snap.parent))
+    arc = output / 'snapshot.tar.gz'
+    subprocess.run(['docker', 'cp', f'{cname}:{snap}.tar.gz', str(arc)], check=True, timeout=90)
+
+    def sync(item):
+        rk, host = item
+        if rk:
+            chk_dir = subprocess.run(shell(host, f'test -d {q_snap}', local=False), timeout=30)
+            if chk_dir.returncode != 0:
+                inst = (f'set -eu; mkdir -p {q_parent}; '
+                        f'tmp=$(mktemp -d {q_parent}/.receive.XXXXXXXX); '
+                        'trap \'rm -rf -- "$tmp"\' EXIT; tar -xzf - -C "$tmp"; '
+                        f'mv -T "$tmp" {q_snap} || test -d {q_snap}')
+                with arc.open('rb') as st:
+                    subprocess.run(shell(host, inst, local=False), stdin=st, check=True, timeout=120)
+        chk = (f'source {env_file} && cd {q_snap} && export PYTHONPATH="$PWD${{PYTHONPATH:+:$PYTHONPATH}}" && '
+               + shlex.join(['timeout', '60', py_bin, '-c',
+                             'import pathlib, deep_gemm; assert pathlib.Path(deep_gemm._C.__file__).resolve().parent == pathlib.Path.cwd() / "deep_gemm"']))
+        with (output / f'node{rk:02d}_import.log').open('w') as f:
+            subprocess.run(shell(host, chk, local=rk == 0), stdout=f, stderr=subprocess.STDOUT, check=True, timeout=80)
+        return host, 'source' if rk == 0 else 'verified'
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+        synced = dict(pool.map(sync, enumerate(hosts)))
+    (output / 'code_sync.json').write_text(json.dumps({'commit': revision, 'snapshot': snap.name, 'nodes': synced}, indent=2) + '\n')
+    arc.unlink(missing_ok=True)
+    return snap
+
+def copy_results(host, src_path, dst_path):
+    dst = pathlib.Path(dst_path)
+    src = pathlib.Path(src_path)
+    cmd = ctr_cmd(host, ['tar', '-C', str(src.parent), '-cf', '-', src.name])
+    with subprocess.Popen(cmd, stdout=subprocess.PIPE) as prod:
+        with prod.stdout:
+            p = subprocess.run(['tar', '-C', str(dst.parent), '-xf', '-'], stdin=prod.stdout, timeout=180)
+        if p.returncode or prod.wait(timeout=10):
+            raise RuntimeError(f'copy_results_failed:{host}')
+
+def launcher_run(argv, **kwargs):
+    if argv and argv[0] == 'scp':
+        host, sp = argv[-2].split(':', 1)
+        copy_results(host, sp, argv[-1])
+        return SimpleNamespace(returncode=0)
+    return subprocess.run(argv, **kwargs)
+
+orig_launch = launcher.launch
+def wrapped_launch(args, output, code):
+    orig_launch(args, output, code)
+    copy_results(master, output / 'node00', output / 'node00')
+
+launcher.subprocess = SimpleNamespace(Popen=subprocess.Popen, STDOUT=subprocess.STDOUT, TimeoutExpired=subprocess.TimeoutExpired, run=launcher_run)
+launcher.shell = shell
+launcher.prepare_code = prepare
+launcher.launch = wrapped_launch
+os.environ.pop('MEGAMOE_EP64_RESTRICTED_SSH', None)
+os.chdir(out_parent)
+
+t0 = time.monotonic()
+err_msg = None
+try:
+    sys.argv = [
+        str(launcher_dir / 'scripts/run_megamoe_ep64.py'), '--hosts', *hosts, '--repo', str(repo),
+        '--env-file', env_file, '--python', py_bin, '--timer', str(timer_mode),
+        '--LL', '1', '--bs', *[str(b) for b in bs_list],
+        '--combine-policy', combine_policy, '--routing', routing, '--clock-align', '1',
+        '--clock-align-lead-us', '200000', '--port', str(port), '--timeout', str(max(300, timeout_s - 60)),
+    ]
+    launcher.main()
+    rc = 0
+except BaseException as exc:
+    rc = 1
+    err_msg = f'{type(exc).__name__}:{str(exc)[:220]}'
+elapsed = round(time.monotonic() - t0, 2)
+
+out_dirs = sorted(out_parent.glob(f'megamoe_ep*_timer{timer_mode}_*'))
+out_dir = out_dirs[-1] if out_dirs else None
+rep = {'status': 'PASS' if rc == 0 else 'FAIL', 'rc': rc, 'variant': variant, 'commit': revision,
+       'timer': timer_mode, 'bs': bs_list, 'elapsed_s': elapsed, 'output_dir': str(out_dir) if out_dir else None}
+if err_msg:
+    rep['err'] = err_msg
+
+if out_dir and out_dir.is_dir():
+    pct_f = out_dir / 'rank_max_percentiles.csv'
+    if pct_f.is_file():
+        with pct_f.open() as f:
+            rows = list(csv.DictReader(f))
+        for idx, row in enumerate(rows, 1):
+            bs = int(row['tokens_per_rank'])
+            maxima, ok = None, 0
+            for rk in range(len(hosts) * 8):
+                cp = out_dir / f'node{rk // 8:02d}' / f'case{idx:03d}_bs{bs}_shared1' / f'rank{rk:04d}_msprof.csv'
+                if cp.is_file():
+                    with cp.open(newline='') as cf:
+                        durs = [float(r['duration_us']) for r in csv.DictReader(cf)]
+                    if len(durs) == 30:
+                        ok += 1
+                        maxima = durs if maxima is None else [max(a, b) for a, b in zip(maxima, durs)]
+            if maxima and ok == len(hosts) * 8:
+                row['mean_us'] = f'{sum(maxima)/len(maxima):.3f}'
+                row['verified_ranks'] = ok
+        rep['rank_max_percentiles'] = rows
+
+    tsum_f = out_dir / 'timer_summary.json'
+    if tsum_f.is_file():
+        tsum = json.loads(tsum_f.read_text(encoding='utf-8'))
+        by_case = {}
+        for row in tsum:
+            tok = str(row.get('tokens_per_rank', ''))
+            rk = int(row.get('rank', -1))
+            ku = row.get('kernel_us')
+            if tok and ku is not None:
+                by_case.setdefault(tok, []).append((float(ku), rk))
+        ck, cs = {}, {}
+        for tok, vals in sorted(by_case.items(), key=lambda kv: int(kv[0])):
+            vals.sort()
+            s_us, s_rk = vals[-1]
+            ck[tok] = {'ranks': len(vals), 'min': round(vals[0][0], 2), 'p50': round(vals[len(vals)//2][0], 2), 'max': round(s_us, 2), 'slowest_rank': s_rk}
+            bs_i = int(tok)
+            cidx = (bs_list.index(bs_i) + 1) if bs_i in bs_list else 1
+            tdir = out_dir / f'node{s_rk // 8:02d}' / f'case{cidx:03d}_bs{bs_i}_shared1'
+            tcsv, tjson = tdir / f'rank{s_rk:04d}_timer.csv', tdir / f'rank{s_rk:04d}_timer.json'
+            if tcsv.is_file() and tjson.is_file():
+                meta = json.loads(tjson.read_text(encoding='utf-8')).get('metadata', {})
+                cpus = float(meta.get('cycles_per_us', 50.0))
+                ca = meta.get('clock_alignment') or {}
+                off, orig = float(ca.get('offset_cycles', 0.0)), float(meta.get('origin_cycle', 0.0))
+                fb, fcs = {}, {}
+                with tcsv.open(newline='') as cf:
+                    for r in csv.DictReader(cf):
+                        fam = r['family']
+                        sc = (float(r['start_cycle']) + off - orig) / cpus
+                        ec = (float(r['end_cycle']) + off - orig) / cpus
+                        if fam not in fb:
+                            fb[fam] = [sc, ec]
+                        else:
+                            fb[fam][0] = min(fb[fam][0], sc)
+                            fb[fam][1] = max(fb[fam][1], ec)
+                        k = (fam, r['core'], r['lane'])
+                        fcs[k] = fcs.get(k, 0.0) + max(0.0, ec - sc)
+                cs[tok] = {'rank': s_rk, 'families': {f: {'s': round(st, 2), 'e': round(en, 2), 'sp': round(en - st, 2),
+                           'mx': round(max((v for (f2, _, _), v in fcs.items() if f2 == f), default=0.0), 2)} for f, (st, en) in sorted(fb.items())}}
+        rep['timer_kernel_us_by_case'] = ck
+        rep['timer_stage_breakdown'] = cs
+
+    if rc != 0:
+        tails = {}
+        for lf in ('node00.log', 'node01.log', 'node02.log', 'package.log'):
+            p = out_dir / lf
+            if p.is_file():
+                ls = p.read_text(errors='replace').splitlines()
+                tails[lf] = [re.sub(r'[<>|&$`"\'\r\t]+', ' ', l).strip()[:200] for l in ls[-35:] if l.strip()]
+        rep['worker_tails'] = tails
+
+(out_parent / 'summary.json').write_text(json.dumps(rep, ensure_ascii=False, indent=2), encoding='utf-8')
+print(re.sub(r'[<>|&$`]', ' ', json.dumps(rep, ensure_ascii=False))[:32000])
+"""
+
+
+def check_all_via_ctrl(ctrl, hosts, do_start):
+    cmd = shlex.join(["python3", "-c", CHECK_ALL_CTRL_PY, json.dumps(hosts), CONTAINER_NAME, "1" if do_start else "0"])
+    stdin, out, err = ctrl.exec_command(cmd, timeout=90)
+    stdin.close()
+    raw = out.read(16000).decode("utf-8", "replace").strip()
+    rc = out.channel.recv_exit_status()
+    if rc != 0 or not raw:
+        et = err.read(1024).decode("utf-8", "replace").strip()
+        raise RuntimeError(f"check_all_failed:rc={rc}:{et[-200:]}")
+    return json.loads(raw)
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--args-file", type=Path, default=None)
+    ns = parser.parse_args()
+    options = json.loads(ns.args_file.read_text(encoding="utf-8")) if ns.args_file else {}
+    action = options.get("action", "check_idle")
+
+    logging.disable(logging.CRITICAL)
+    pod_hosts, user, password = load_pod_credentials()
+    hosts = options.get("hosts", pod_hosts)
+
+    if action == "diag_env":
+        with ssh_connect_host(hosts[0], user, password, attempts=3) as ctrl:
+            script = (
+                "import json, pathlib, re, subprocess\n"
+                "def sh(cmd):\n"
+                "    p = subprocess.run(cmd, capture_output=True, text=True, timeout=20)\n"
+                "    return (p.stdout + p.stderr).strip()\n"
+                "df = sh(['docker', 'exec', 'deepep_test', 'df', '-h', '/', '/workspace', '/tmp', '/dev/shm'])\n"
+                "ps = sh(['docker', 'exec', 'deepep_test', 'bash', '-c', 'ps aux | grep -E \"python|test_mega_moe\" | grep -v grep | head -n 20'])\n"
+                "plog = sh(['docker', 'exec', 'deepep_test', 'bash', '-c', "
+                "'f=$(ls -t /root/ascend/log/debug/plog/plog-*.log 2>/dev/null | head -n 6); "
+                "if [ -n \"$f\" ]; then grep -hE \"ERROR|ERR|FATAL|FAIL\" $f | tail -n 40; fi'])\n"
+                "dmesg_oom = sh(['bash', '-c', 'dmesg -T 2>/dev/null | grep -iE \"oom|killed process|segfault|hccl|ascend|error\" | tail -n 25'])\n"
+                "wenv = sh(['docker', 'exec', 'deepep_test', 'cat', '/opt/deepgemm-ep64/etc/worker-env.sh'])\n"
+                "p47732 = sh(['bash', '-c', 'ss -tlpn 2>/dev/null | grep -E \"47732|2836|6000\" || true'])\n"
+                "clean = lambda s: [re.sub(r'[<>|&$`\"\\'\\r\\t]+', ' ', l).strip()[:220] for l in s.splitlines() if l.strip()]\n"
+                "print(json.dumps({'df': clean(df), 'ps': clean(ps), 'wenv': clean(wenv), 'p47732': clean(p47732), 'plog': clean(plog)[:10]}, ensure_ascii=False))\n"
+            )
+            cmd = shlex.join(["python3", "-c", script])
+            stdin, out, err = ctrl.exec_command(cmd, timeout=45)
+            stdin.close()
+            raw = out.read(32000).decode("utf-8", "replace").strip()
+            print(re.sub(r"[<>|&$`]", " ", raw)[:32000])
+        return 0
+
+    if action == "read_log":
+        log_path = options["log_path"]
+        tail_n = int(options.get("tail_n", 80))
+        with ssh_connect_host(hosts[0], user, password, attempts=3) as ctrl:
+            script = (
+                "import json, pathlib, re, sys\n"
+                "p = pathlib.Path(sys.argv[1])\n"
+                "n = int(sys.argv[2])\n"
+                "ls = p.read_text(errors='replace').splitlines() if p.is_file() else []\n"
+                "out = [re.sub(r'[<>|&$`\"\\'\\r\\t]+', ' ', l).strip()[:220] for l in ls[-n:] if l.strip()]\n"
+                "print(json.dumps({'exists': p.is_file(), 'total_lines': len(ls), 'tail': out}, ensure_ascii=False))\n"
+            )
+            cmd = shlex.join(["python3", "-c", script, log_path, str(tail_n)])
+            stdin, out, err = ctrl.exec_command(cmd, timeout=30)
+            stdin.close()
+            raw = out.read(32000).decode("utf-8", "replace").strip()
+            print(re.sub(r"[<>|&$`]", " ", raw)[:32000])
+        return 0
+
+    if action == "check_idle":
+        with ssh_connect_host(hosts[0], user, password, attempts=3) as ctrl:
+            res = check_all_via_ctrl(ctrl, hosts, False)
+        print(json.dumps(res, ensure_ascii=False))
+        return 0
+
+    if action == "prepare":
+        revisions = options["revisions"]
+        bundle_name = options.get("bundle_name", "main-7c68845.bundle")
+        with ssh_connect_host(hosts[0], user, password, attempts=3) as ctrl:
+            st = check_all_via_ctrl(ctrl, hosts, True)
+            not_running = {h: v for h, v in st["nodes"].items() if v.get("container") != "running"}
+            if not_running:
+                print(json.dumps({"status": "FAIL", "stage": "start_containers", "not_running": not_running}, ensure_ascii=False))
+                return 0
+            cmd = shlex.join([
+                "python3", "-c", PREPARE_CTRL_PY,
+                json.dumps(hosts), STAGED_SRC, bundle_name, json.dumps(revisions),
+                CTR_WORK_ROOT, ENV_FILE, PYTHON_BIN, CONTAINER_NAME,
+            ])
+            stdin, out, err = ctrl.exec_command(cmd, timeout=900)
+            stdin.close()
+            raw = out.read(16000).decode("utf-8", "replace").strip()
+            rc = out.channel.recv_exit_status()
+            if rc != 0 or not raw:
+                et = err.read(2048).decode("utf-8", "replace").strip()
+                print(json.dumps({"status": "FAIL", "rc": rc, "out": raw[-500:], "err": et[-500:]}, ensure_ascii=False))
+                return 0
+            print(re.sub(r"[<>|&$`]", " ", raw)[:16000])
+        return 0
+
+    if action == "run":
+        variant = options["variant"]
+        revision = options["expected_commit"]
+        timer_mode = int(options.get("timer", 0))
+        bs_list = list(options.get("bs", [32, 64, 128, 256, 512, 1024]))
+        combine_policy = options.get("combine_policy", "auto")
+        routing = options.get("routing", "balanced")
+        run_tag = options.get("run_tag", f"{variant}-t{timer_mode}")
+        timeout_s = int(options.get("timeout_s", 1000))
+        port = int(options.get("port", 28361))
+        master_data_ip = options.get("master_data_ip", MASTER_DATA_IP)
+        verify_accuracy = bool(options.get("verify_accuracy", False))
+        extra_env = options.get("extra_env") or {}
+        wait_idle_s = int(options.get("wait_idle_s", 0))
+        poll_interval_s = int(options.get("poll_interval_s", 25))
+
+        wait_start = time.monotonic()
+        waited_s = 0.0
+        with ssh_connect_host(hosts[0], user, password, attempts=3) as ctrl:
+            while True:
+                st = check_all_via_ctrl(ctrl, hosts, False)
+                busy = {h: v for h, v in st["nodes"].items() if v.get("busy")}
+                if not busy:
+                    if wait_idle_s > 0 and waited_s > 0:
+                        # Confirm stable idle for 8s so we don't jump into a brief gap between another job's cases.
+                        time.sleep(8)
+                        st = check_all_via_ctrl(ctrl, hosts, False)
+                        busy = {h: v for h, v in st["nodes"].items() if v.get("busy")}
+                    if not busy:
+                        st = check_all_via_ctrl(ctrl, hosts, True)
+                        bad = {h: v for h, v in st["nodes"].items() if v.get("busy") or v.get("container") != "running"}
+                        if not bad:
+                            break
+                        busy = bad
+                waited_s = round(time.monotonic() - wait_start, 1)
+                if waited_s >= wait_idle_s:
+                    print(json.dumps({"status": "BUSY", "npu_work_started": False, "waited_s": waited_s, "nodes": busy}, ensure_ascii=False))
+                    return 0
+                time.sleep(min(poll_interval_s, max(1, wait_idle_s - int(waited_s))))
+            cmd = shlex.join([
+                "python3", "-c", RUN_CTRL_PY,
+                json.dumps(hosts), master_data_ip, variant, revision, str(timer_mode),
+                json.dumps(bs_list), combine_policy, routing, run_tag, str(timeout_s), str(port),
+                CTR_WORK_ROOT, ENV_FILE, PYTHON_BIN, CONTAINER_NAME, f"{HANDOVER_DIR}/results",
+                "1" if verify_accuracy else "0",
+                json.dumps(extra_env),
+            ])
+            stdin, out, err = ctrl.exec_command(cmd, timeout=timeout_s + 180)
+            stdin.close()
+            raw = out.read(65536).decode("utf-8", "replace").strip()
+            rc = out.channel.recv_exit_status()
+            if raw:
+                print(re.sub(r"[<>|&$`]", " ", raw)[:32000])
+            else:
+                et = err.read(2048).decode("utf-8", "replace").strip()
+                print(json.dumps({"status": "FAIL", "rc": rc, "err": et[-500:]}, ensure_ascii=False))
+        return 0
+
+    raise ValueError(f"unsupported_action:{action}")
+
+
+if __name__ == "__main__":
+    try:
+        raise SystemExit(main())
+    except Exception as exc:
+        print(json.dumps({"status": "FAIL", "err": type(exc).__name__, "msg": re.sub(r"[<>|&$`'\"]", " ", str(exc))[:300]}))
+        raise SystemExit(0)
