@@ -4,7 +4,7 @@ helper=pathlib.Path('D:/code-project/harness/plugins/cross-zone-development/.sta
 h=runpy.run_path(str(helper))
 pre=list(h['PRE'])+['-o','UserKnownHostsFile='+str(pathlib.Path('pr85-known-hosts').resolve()),'-o','StrictHostKeyChecking=accept-new','-o','ConnectTimeout=10','-o','ServerAliveInterval=10']
 code='TEST_WRAPPER='+repr((here/'tests/run_group4_bs32.py').read_text())+chr(10)+(here/'qualify81_remote.py').read_text()
-p=subprocess.run(pre+['root@90.90.93.81','/usr/bin/python3 -c '+shlex.quote(code)],capture_output=True,text=True,timeout=1100)
+p=subprocess.run(pre+['root@90.90.93.81','/usr/bin/python3 -'],input=code,capture_output=True,text=True,timeout=1100)
 pathlib.Path('pr85-qualify81.transport.log').write_text(p.stdout+p.stderr)
 try:
  obj=json.loads(p.stdout.splitlines()[-1]);pathlib.Path('pr85-qualify81-result.json').write_text(json.dumps(obj,indent=2));print(json.dumps(obj,separators=(',',':')))
