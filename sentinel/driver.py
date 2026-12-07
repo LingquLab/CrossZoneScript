@@ -70,7 +70,7 @@ def main():
             run([*ssh, 'tar -xzf - -C ' + shlex.quote(root)], log, 180, stdin=stream)
         stage = 'build'
         output = run([*ssh, shlex.join(['bash', root + '/prepare.sh', root, candidate, baseline])], log, 1200)
-        manifest = json.loads(output)
+        manifest = json.loads(output.decode('utf-8').splitlines()[-1])
         assert manifest['candidate_revision'] == candidate and manifest['baseline_revision'] == baseline
         (workspace / 'manifest.json').write_text(json.dumps(manifest, indent=2) + '\n')
         print(json.dumps(manifest))
@@ -79,7 +79,7 @@ def main():
             detail = error.output.decode('utf-8', errors='replace')[-700:]
         else:
             detail = type(error).__name__
-        print(json.dumps({'phase': stage, 'root': root, 'status': 'failed', 'detail': detail}))
+        print(json.dumps({'phase': stage, 'root': root, 'status': 'failed', 'detail': detail}), file=sys.stderr)
         raise SystemExit(1) from None
 
 
