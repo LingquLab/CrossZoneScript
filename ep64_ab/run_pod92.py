@@ -521,6 +521,30 @@ def main():
             print(re.sub(r"[<>|&$`]", " ", raw)[:32000])
         return 0
 
+    if action == "diag_node07":
+        with ssh_connect_host(hosts[0], user, password, attempts=3) as ctrl:
+            script = (
+                "import json, re, shlex, subprocess, sys\n"
+                "hosts = [json.loads(sys.argv[1])[0], json.loads(sys.argv[1])[7]]\n"
+                "master = hosts[0]\n"
+                "def hcmd(h, argv):\n"
+                "    return argv if h == master else ['ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=8', 'root@' + h, shlex.join(argv)]\n"
+                "def one(h):\n"
+                "    c1 = 'uptime; uname -r; cat /etc/os-release | head -n 2; npu-smi info -l | head -n 4'\n"
+                "    c2 = 'source /opt/deepgemm-ep64/etc/worker-env.sh && sha256sum /usr/local/python3.12.16/lib/python3.12/site-packages/torch_npu/lib/libtorch_npu.so /usr/local/Ascend/cann/lib64/libascendcl.so 2>&1; head -n 20 /opt/deepgemm-ep64/etc/worker-env.sh; lscpu | grep -iE \"Model name|Flags|Architecture\" | head -n 3'\n"
+                "    p1 = subprocess.run(hcmd(h, ['bash', '-c', c1]), capture_output=True, text=True, timeout=20)\n"
+                "    p2 = subprocess.run(hcmd(h, ['docker', 'exec', '-i', 'deepep_test', 'bash', '-c', c2]), capture_output=True, text=True, timeout=20)\n"
+                "    cl = lambda s: [re.sub(r'[<>|&$`\"\\'\\r\\t]+', ' ', l).strip()[:160] for l in s.splitlines() if l.strip()]\n"
+                "    return h, {'host': cl(p1.stdout + '\\n' + p1.stderr)[:8], 'ctr': cl(p2.stdout + '\\n' + p2.stderr)[:18]}\n"
+                "print(json.dumps(dict(map(one, hosts)), ensure_ascii=False))\n"
+            )
+            cmd = shlex.join(["python3", "-c", script, json.dumps(hosts)])
+            stdin, out, err = ctrl.exec_command(cmd, timeout=45)
+            stdin.close()
+            raw = out.read(32000).decode("utf-8", "replace").strip()
+            print(re.sub(r"[<>|&$`]", " ", raw)[:32000])
+        return 0
+
     if action == "check_import_all":
         with ssh_connect_host(hosts[0], user, password, attempts=3) as ctrl:
             script = (
