@@ -521,6 +521,81 @@ def main():
             print(re.sub(r"[<>|&$`]", " ", raw)[:32000])
         return 0
 
+    if action == "forensic_1024":
+        v7_t1 = options["v7_t1"]
+        base_t1 = options["base_t1"]
+        v7_t0 = options["v7_t0"]
+        base_t0 = options["base_t0"]
+        with ssh_connect_host(hosts[0], user, password, attempts=3) as ctrl:
+            script = (
+                "import csv, json, pathlib, statistics, sys\n"
+                "v7_t1, base_t1, v7_t0, base_t0 = [pathlib.Path(x) for x in sys.argv[1:5]]\n"
+                "def inspect_t1(root):\n"
+                "    ranks = []\n"
+                "    for rk in range(64):\n"
+                "        d = root / f'node{rk//8:02d}' / 'case003_bs1024_shared1'\n"
+                "        cf, jf = d / f'rank{rk:04d}_timer.csv', d / f'rank{rk:04d}_timer.json'\n"
+                "        meta = json.loads(jf.read_text()).get('metadata', {})\n"
+                "        cpus = float(meta.get('cycles_per_us', 50.0))\n"
+                "        ca = meta.get('clock_alignment') or {}\n"
+                "        off, orig = float(ca.get('offset_cycles', 0.0)), float(meta.get('origin_cycle', 0.0))\n"
+                "        fb = {}\n"
+                "        red_cnt = 0\n"
+                "        aiv0_poll_e, aiv1_poll_e = 0.0, 0.0\n"
+                "        aiv0_red_e, aiv1_red_e = 0.0, 0.0\n"
+                "        with cf.open(newline='') as f:\n"
+                "            for r in csv.DictReader(f):\n"
+                "                fam = r['family']\n"
+                "                sc = (float(r['start_cycle']) + off - orig) / cpus\n"
+                "                ec = (float(r['end_cycle']) + off - orig) / cpus\n"
+                "                if fam not in fb: fb[fam] = [sc, ec]\n"
+                "                else:\n"
+                "                    if sc < fb[fam][0]: fb[fam][0] = sc\n"
+                "                    if ec > fb[fam][1]: fb[fam][1] = ec\n"
+                "                if fam == 'AIV_REDUCE_ISSUE':\n"
+                "                    red_cnt += 1\n"
+                "                    if r['lane'] == 'AIV0': aiv0_red_e = max(aiv0_red_e, ec)\n"
+                "                    else: aiv1_red_e = max(aiv1_red_e, ec)\n"
+                "                elif fam == 'AIV_FINAL_REDUCE_POLL':\n"
+                "                    if r['lane'] == 'AIV0': aiv0_poll_e = max(aiv0_poll_e, ec)\n"
+                "                    else: aiv1_poll_e = max(aiv1_poll_e, ec)\n"
+                "        ranks.append({'rk': rk, 'nd': rk//8, 'k0': fb['KERNEL_TIMING'][0], 'ke': fb['KERNEL_TIMING'][1],\n"
+                "                      'ce': fb['AIV_COMBINE_ISSUE'][1], 'se': fb['AIV_SHARED_GMM2_WAIT'][1],\n"
+                "                      'rs': fb['AIV_REDUCE_ISSUE'][0], 're': fb['AIV_REDUCE_ISSUE'][1],\n"
+                "                      'pe': fb['AIV_FINAL_REDUCE_POLL'][1], 'red_cnt': red_cnt,\n"
+                "                      'v0_pe': aiv0_poll_e, 'v1_pe': aiv1_poll_e, 'v0_re': aiv0_red_e, 'v1_re': aiv1_red_e})\n"
+                "    g0 = min(r['k0'] for r in ranks)\n"
+                "    for r in ranks:\n"
+                "        for k in ('k0','ke','ce','se','rs','re','pe','v0_pe','v1_pe','v0_re','v1_re'):\n"
+                "            r[k] = round(r[k] - g0, 1)\n"
+                "    by_ke = sorted(ranks, key=lambda x: x['ke'])\n"
+                "    by_ce = sorted(ranks, key=lambda x: x['ce'])\n"
+                "    red_cnts = [r['red_cnt'] for r in ranks]\n"
+                "    return {'slowest6_ke': by_ke[-6:], 'fastest3_ke': by_ke[:3], 'slowest5_ce': [(r['rk'], r['nd'], r['ce'], r['ke']) for r in by_ce[-5:]],\n"
+                "            'red_cnt_min_p50_max': [min(red_cnts), sorted(red_cnts)[32], max(red_cnts)]}\n"
+                "def inspect_t0(root):\n"
+                "    per_rk = []\n"
+                "    for rk in range(64):\n"
+                "        cp = root / f'node{rk//8:02d}' / 'case003_bs1024_shared1' / f'rank{rk:04d}_msprof.csv'\n"
+                "        with cp.open(newline='') as f:\n"
+                "            durs = [float(r['duration_us']) for r in csv.DictReader(f)]\n"
+                "        per_rk.append((round(statistics.median(durs), 1), round(max(durs), 1), rk, rk//8))\n"
+                "    per_rk.sort()\n"
+                "    return {'fastest5_rk_p50': per_rk[:5], 'slowest8_rk_p50': per_rk[-8:]}\n"
+                "print(json.dumps({'v7_t1': inspect_t1(v7_t1), 'base_t1': inspect_t1(base_t1), 'v7_t0': inspect_t0(v7_t0), 'base_t0': inspect_t0(base_t0)}, ensure_ascii=False))\n"
+            )
+            cmd = shlex.join(["python3", "-c", script, v7_t1, base_t1, v7_t0, base_t0])
+            stdin, out, err = ctrl.exec_command(cmd, timeout=90)
+            stdin.close()
+            raw = out.read(65536).decode("utf-8", "replace").strip()
+            rc = out.channel.recv_exit_status()
+            if rc != 0 or not raw:
+                et = err.read(2048).decode("utf-8", "replace").strip()
+                print(json.dumps({"status": "FAIL", "rc": rc, "err": et[-500:]}, ensure_ascii=False))
+                return 0
+            print(re.sub(r"[<>|&$`]", " ", raw)[:32000])
+        return 0
+
     if action == "analyze_ab":
         t1_dirs = options["t1_dirs"]
         t0_dirs = options.get("t0_dirs") or {}
