@@ -1,0 +1,42 @@
+"""One isolated BS128 correctness diagnostic, with the standard idle admission."""
+import json,runpy,subprocess
+from pathlib import Path
+HERE=Path(__file__).resolve().parent
+find_ssh=runpy.run_path(str(HERE.parent/'step1/transport.py'))['find_ssh']
+PREP=r'''
+import json,shutil
+from pathlib import Path
+old=Path('/root/deepep-build-validation/ep16-wave-jitfix-465ae5f-host81-bs128-v1')
+root=Path('/root/deepep-build-validation/ep16-wave-inbox-probe-465ae5f-host81-bs128-v1')
+assert not root.exists(),'Numeric diagnostic exists; inspect saved evidence without replay'
+prior=json.loads((old/'benchmark-receipt.json').read_text());assert prior['status']=='FAIL' and not prior.get('active')
+root.mkdir();cfg=json.loads((old/'config.json').read_text());cfg['root']=str(root)
+(root/'config.json').write_text(json.dumps(cfg,indent=2))
+p=json.loads((old/'prepare-receipt.json').read_text());assert p['status']=='PREPARED'
+harness=root/'harness';shutil.copytree(Path(p['harness']).parents[1],harness/'tests')
+entry=harness/'tests/ubx/test_combine.py';text=entry.read_text()
+needle='            wave = None\n            if wave_mode:'
+assert text.count(needle)==1
+text=text.replace(needle,'            if wave_mode:\n                from wave_numeric_probe import dispatch_expert_probe\n                reference.agree_check(lambda: dispatch_expert_probe(torch, recv, handle, expert, routes, reference, args, rank), args, rank)\n'+needle)
+needle='    reference.agree_check(lambda: torch.testing.assert_close(eager.cpu(), expected, **tolerance), args, rank)'
+assert text.count(needle)==1
+text=text.replace(needle,'    if wave is not None:\n        from wave_numeric_probe import output_probe\n        output_probe(torch, eager, expected, args, rank, wave, reference, handle)\n'+needle)
+entry.write_text(text);(entry.parent/'wave_numeric_probe.py').write_text(PROBE)
+fixture=entry.parent/'wave_combine_fixture.py';fixture_text=fixture.read_text()
+needle='        return WaveAdapter(wave, registered, output, runtime.stream)'
+assert fixture_text.count(needle)==1
+fixture_text=fixture_text.replace(needle,'        from wave_numeric_probe import registered_probe\n        registered_probe(torch, registered, expert[:valid_rows], args, rank)\n'+needle)
+fixture.write_text(fixture_text)
+p.update(root=str(root),harness=str(entry),diagnostic_only=True)
+(root/'prepare-receipt.json').write_text(json.dumps(p,indent=2))
+'''
+remote=(HERE/'remote_run_five_bench.py').read_text()
+remote=remote.replace("'--require-clock-alignment','--output'","'--require-clock-alignment','--check-only','--output'")
+remote=remote.replace("  cases=list(output.glob('bs-*-rank-mean.json'));assert len(cases)==1", "  state['status']='CHECK_ONLY_PASS';save();break\n  cases=list(output.glob('bs-*-rank-mean.json'));assert len(cases)==1")
+remote=remote.replace("sys.exit(0 if state['status'] in ('PASS','SUBSET_PASS') else 1)","sys.exit(0 if state['status'] in ('PASS','SUBSET_PASS','CHECK_ONLY_PASS') else 1)")
+code='PROBE='+repr((HERE/'wave_numeric_probe.py').read_text())+'\n'+PREP+'\nVERSIONS=["direct"]\nROOT='+repr('/root/deepep-build-validation/ep16-wave-inbox-probe-465ae5f-host81-bs128-v1')+'\nCHECKER='+repr((HERE/'check_npu_status.py').read_text())+'\n'+remote
+q=subprocess.run([*find_ssh('90.90.93.81'),'python3 -'],input=code,capture_output=True,text=True,timeout=1200)
+Path('wave-inbox-probe.stdout.log').write_text(q.stdout);Path('wave-inbox-probe.stderr.log').write_text(q.stderr)
+# A failed correctness assertion is expected evidence, preserved for a separate read.
+assert q.returncode==0,'Numerical diagnostic incomplete or correctness failed; inspect saved diagnostic files and active state without replay'
+print(q.stdout.strip())
