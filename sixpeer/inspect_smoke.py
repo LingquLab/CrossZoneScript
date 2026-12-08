@@ -1,4 +1,5 @@
 import json,subprocess
+from pathlib import Path
 from transport import find_ssh
 remote=r'''
 import json,pathlib,re,subprocess
@@ -30,4 +31,7 @@ print(json.dumps(out))
 '''
 p=subprocess.run([*find_ssh('90.90.93.79'),'python3 -'],input=remote,text=True,capture_output=True,timeout=45)
 assert p.returncode==0,'Read-only inspection failed'
-print(json.dumps(json.loads(p.stdout)))
+result=json.loads(p.stdout)
+error=Path('sixpeer-smoke2.stderr')
+if error.is_file():result['saved_remote_error']=error.read_text(errors='replace').splitlines()[-8:]
+print(json.dumps(result))
