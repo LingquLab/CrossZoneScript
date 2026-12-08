@@ -4,8 +4,16 @@ from pathlib import Path
 root=Path(ROOT)
 prepared=json.loads((root/'prepare-receipt.json').read_text());assert prepared['status']=='PREPARED'
 cfg=json.loads((root/'config.json').read_text());bs=cfg['bs']
-receipt=root/'benchmark-receipt.json';assert not receipt.exists(),'Existing benchmark state must be inspected before continuation'
+receipt=root/'benchmark-receipt.json'
+previous=json.loads(receipt.read_text()) if receipt.is_file() else None
+if previous:
+ assert previous.get('status')=='WAITING_FOR_IDLE' and not previous.get('device_launch'), 'Only a verified never-launched idle wait can resume here'
+ assert not previous.get('active'), 'Active benchmark must not replay'
+ (root/('benchmark-receipt-before-baseline-'+str(time.time_ns())+'.json')).write_text(receipt.read_text())
 state=dict(host=cfg['host'],bs=bs,status='STARTING',device_launch=False,signals_sent=False,results={},correctness={},runs={},settings=dict(ep=16,hidden=3584,experts=384,topk=8,capacity=512,seed=1,warmup=10,iters=50,perf_tail=50,clock_lead_us=2000000,clock_interval_us=10000),runtimes=prepared['runtimes'])
+if previous:state=previous
+versions=globals().get('VERSIONS',['baseline','direct','4x4','reduce8','pairfold'])
+state['requested_versions']=versions
 def save():receipt.write_text(json.dumps(state,indent=2))
 def occupancy():
  inventory={'version':1,'defaults':{'devices':list(range(16))},'environments':[{'name':cfg['host'],'ssh':'local'}]}
@@ -26,7 +34,8 @@ used_port_bases=set()
 def port():
  with socket.socket() as s:s.bind(('127.0.0.1',0));return s.getsockname()[1]
 try:
- for version in ['baseline','direct','4x4','reduce8','pairfold']:
+ for version in versions:
+  if version in state['results']:continue
   state['phase']=version;state['status']='WAITING_FOR_IDLE';save()
   if not admit():
    state['status']='WAITING_FOR_IDLE';break
@@ -63,7 +72,7 @@ try:
   state['correctness'][version]=dict(status='EXACT_PASS',ranks=16,model_errors=[r.get('model_error') for r in records])
   state['results'][version]={k:d[k] for k in ['bs','capacity','combine_version','slow_mean_us','med_mean_us','slow_p99_us','mean_us','p50_us','clock_quality','route_sha256','samples']}
   save()
- else:state['status']='PASS'
+ else:state['status']='PASS' if len(state['results'])==5 else 'SUBSET_PASS'
 except Exception as exc:state.update(status='FAIL',error_type=type(exc).__name__)
 save();print(json.dumps(state,separators=(',',':')))
-sys.exit(0 if state['status']=='PASS' else 1)
+sys.exit(0 if state['status'] in ('PASS','SUBSET_PASS') else 1)
