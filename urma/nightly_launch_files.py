@@ -50,14 +50,22 @@ print(p.stdout.strip())
 '''
 
 
+STATUS = '''import json,pathlib,sys
+root=pathlib.Path(__file__).resolve().parent;sys.path.insert(0,str(root/'runner'))
+from nightly_status import read_status
+print(json.dumps(read_status(root),ensure_ascii=False,indent=2))
+'''
+
+
 def write_launchers(work, revision, controller, common):
     settings=dict(common,start=True,controller_revision=controller,case_timeout_seconds=120,
                   retry_failed=1,max_wall_seconds=28800)
     (work/'start-args.json').write_text(json.dumps(settings,indent=2))
-    for name,body in [('start-nightly.py',STARTER),('run-scheduled.py',SCHEDULED),('scheduler.py',SCHEDULER)]:
+    for name,body in [('start-nightly.py',STARTER),('run-scheduled.py',SCHEDULED),('scheduler.py',SCHEDULER),('status-nightly.py',STATUS)]:
         compile(body,name,'exec');(work/name).write_text(body)
     task_name='TileXR-86d5bed9-Dispatch-'+revision[:12]
     (work/'scheduler-config.json').write_text(json.dumps(dict(task_name=task_name,
         description='TileXR session 86d5bed9-315b-458c-a62c-ea3ca0b4ce55 revision '+revision)))
     (work/'run-nightly.cmd').write_text('@echo off\r\n"'+str(sys.executable)+'" "'+str(work/'scheduler.py')+'" --register\r\nif errorlevel 1 exit /b 1\r\n"'+str(sys.executable)+'" "'+str(work/'scheduler.py')+'" --start\r\n')
+    (work/'status-nightly.cmd').write_text('@echo off\r\n\"'+str(sys.executable)+'\" \"'+str(work/'status-nightly.py')+'\"\r\n')
     return task_name

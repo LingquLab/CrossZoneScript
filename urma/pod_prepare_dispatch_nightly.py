@@ -51,7 +51,7 @@ def main(args):
         assert all(row['status']=='PASS' and row['artifacts']==artifacts for row in stage['nodes'])
         report['active_stage']='nightly_preflight'
         transport=PodTransport(args,work)
-        body=Path(__file__).with_name('remote_dispatch_control.py','pod_run_all_nightly.py','burst_matrix.py').read_text()
+        body=Path(__file__).with_name('remote_dispatch_control.py','pod_run_all_nightly.py','burst_matrix.py','nightly_status.py').read_text()
         run_id='pod94-nightly-preflight-'+revision[:12]
         def call(node,action):
             config=dict(revision=revision,run_id=run_id,node=node,action=action,seed=transport.hosts[0],artifacts=artifacts)
@@ -82,7 +82,7 @@ def main(args):
         (work/'cases.json').write_text(json.dumps(combined,indent=2))
         report['sources']={'dispatch':revision,'burst':BURST_REVISION}
         runner=work/'runner';runner.mkdir(exist_ok=True)
-        names=('pod_run_dispatch_nightly.py','pod_transport.py','native_ssh_probe.py','remote_dispatch_control.py','pod_run_all_nightly.py','burst_matrix.py')
+        names=('pod_run_dispatch_nightly.py','pod_transport.py','native_ssh_probe.py','remote_dispatch_control.py','pod_run_all_nightly.py','burst_matrix.py','nightly_status.py')
         hashes={}
         for name in names:
             content=Path(__file__).with_name(name).read_bytes();compile(content,name,'exec')
@@ -98,7 +98,7 @@ def main(args):
         report.update(status='PREPARED_PAUSED',expected_cases=320,phase_cases={'base':72,'groups32':36,'groups64':72,'ratio':108,'tails':24,'burst':8},
                       rounds={'warmup':5,'samples':5},artifacts=artifacts,runner_sha256=hashes,
                       starter=str(work/'start-nightly.py'),command_file=str(work/'run-nightly.cmd'),
-                      task_name=task_name,case_timeout_seconds=120,retry_failed=1,max_wall_seconds=28800,
+                      task_name=task_name,status_command=str(work/'status-nightly.cmd'),case_timeout_seconds=120,retry_failed=1,max_wall_seconds=28800,
                       candidate_root='/workspace/tilexr-dispatch-86d5-'+revision[:12])
     except Exception as exc:
         report['error_type']=type(exc).__name__

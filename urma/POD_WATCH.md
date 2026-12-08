@@ -25,6 +25,10 @@ Dispatch的BS为32/64/128/256/512/1024，行宽为5120/5280/10240B；每项5轮�
 
 每完成一项立即保存 `summary.json`、`results.csv`、`failures.json`、`attempts.jsonl`，原始rank日志保留在容器测试目录。必须核对全部参与rank的通过标记、5或10个完整测量样本、64/32个rank的耗时维度、有限正数耗时以及字节账本；退出码为0不足以判定成功。CSV包含源提交、BS、行宽、jetty、传输方式、目标/实际MTE比例、P50耗时、CLOS/FullMesh/总GB/s/卡及失败原因。burst另保留原分支均值带宽和trace，并补充P50，二者指标名称分开。
 
+随时执行 `status-nightly.cmd` 或 `python status-nightly.py` 查询总数320、通过、失败、待跑、当前套件/用例、更新时间及结果目录。查询仅读取本地检查点，不连接POD，不占用NPU；尚未启动时显示零完成和准备状态。
+
+当前控制器通过 `docker exec deepep_test_zzy` 使用已配好的CANN/SDK/URMA环境。测试本身可以在依赖配齐的裸机执行，但这一版自动准备和启动入口使用容器。当前不拉取或启动容器；裸机改造前先只读检查宿主环境。
+
 总结果在 `all-nightly-<run_id>/`，各套详细检查点在 `dispatch-nightly-<run_id>-d/` 与 `dispatch-nightly-<run_id>-b/`。续跑使用新run_id，`start-nightly.py --start --resume-run-id <旧run_id>`；复核相同提交、旧控制器已退出和旧任务进程清理后，跳过通过项，补齐中断项及尚有重试额度的失败项。CPU准备与模拟检查不代表真实32/64P通信已通过。
 
 ## 先准备，保持暂停

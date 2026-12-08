@@ -17,6 +17,7 @@ def main(args):
     end=time.monotonic()+limit
     state=dict(run_id=run_id,status='RUNNING',expected_cases=320,suites=[],npu_test_run=False)
     def save():
+        state['updated_at']=time.strftime('%Y-%m-%dT%H:%M:%SZ',time.gmtime())
         path=work/'summary.tmp';path.write_text(json.dumps(state,indent=2));path.replace(work/'summary.json')
     def merge():
         rows=[]
