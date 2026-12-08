@@ -24,6 +24,8 @@ try:
  identity={}
  if sdk and (sdk/'deepep-sdk.json').is_file():identity=json.loads((sdk/'deepep-sdk.json').read_text())
  state['sdk_identity_present']=bool(identity)
+ state['sdk_build']=identity.get('build',{})
+ if cfg.get('sdk_copy_source_host'):state['sdk_copy_source_host']=cfg['sdk_copy_source_host']
  if sdk and (sdk/'lib/libshmem.so').is_file():state['sdk_lib_sha256']=hashlib.sha256((sdk/'lib/libshmem.so').read_bytes()).hexdigest()
  build=identity.get('build',{});mode=build.get('hns_1825_pi_on_chip')
  modes=[mode] if mode in (0,1) else [0,1]
