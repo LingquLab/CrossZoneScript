@@ -21,7 +21,7 @@ while time.monotonic()<deadline:
   report['monitor_status']='ALL_IDLE_CONFIRMED'
   state.write_text(json.dumps(report),encoding='utf-8')
   print(json.dumps(report));break
- time.sleep(min(60,max(0,deadline-time.monotonic())))
+ time.sleep(min(5,max(0,deadline-time.monotonic())))
 else:
  report['monitor_status']='MONITOR_WINDOW_EXPIRED'
  state.write_text(json.dumps(report),encoding='utf-8')
