@@ -1,7 +1,15 @@
-import hashlib,json,os,pathlib,shlex,signal,subprocess,sys
+import hashlib,json,os,pathlib,shlex,signal,subprocess,sys,time
 from health import check_cards_idle
 root=pathlib.Path('/root/ubx-sixpeer-e5c3f2fc');build=root/'build-68d5bb6'
-pre=check_cards_idle();assert pre['idle16'],'Host79 is not idle16; no workload started'
+def wait_idle(phase):
+ observations=[];deadline=time.monotonic()+120
+ while True:
+  state=check_cards_idle();observations.append({'time':time.time(),**state})
+  (root/('smoke4-idle-'+phase+'.json')).write_text(json.dumps(observations))
+  if state['idle16']:return state
+  assert time.monotonic()<deadline,'Host79 remained busy or indeterminate for 120 seconds'
+  time.sleep(5)
+pre=wait_idle('start')
 receipt=json.loads((root/'build-68d5bb6.receipt.json').read_text())
 for name,digest in receipt['artifacts'].items():assert hashlib.sha256((build/name).read_bytes()).hexdigest()==digest
 scripts=pathlib.Path(__file__).resolve().parent
@@ -22,7 +30,7 @@ def run(name,argv,timeout):
 run('normalize-rootinfo',['python3',str(scripts/'normalize_rootinfo.py')],30)
 results=[]
 for backend,size,bs,profile in [('mem',8192,512,'reduce8'),('urma',8192,512,'pair_fold'),('urma',8192,512,'reduce8')]:
- assert check_cards_idle()['idle16'],'Device occupancy changed before smoke'
+ wait_idle(profile+'-'+backend)
  output=root/f'smoke2-{profile}-{backend}-{size}'
  run(f'smoke2-{profile}-{backend}-{size}',['python3',str(root/'source-68d5bb6/dispatch/dispatch-release/tests/hardware/run_ep16_sixpeer.py'),'--build',str(build),'--clock-install',str(root/'clock-install'),'--output',str(output),'--backend',backend,'--profile',profile,'--token-bytes',str(size),'--bs',str(bs),'--repeats','1','--warmup','1','--measured','2'],550)
  rows=json.loads((output/'summary.json').read_text());assert len(rows)==1 and rows[0]['passed']
