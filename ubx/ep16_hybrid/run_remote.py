@@ -251,11 +251,18 @@ for event in events:
         continue
     if event['ph'] == 'i':
         marker = event['args']['event']
-        if marker in (60, 61, 12, 13, 1548, 1549, 1550, 1551):
+        if marker in (60, 61, 12, 13, 1548, 1549, 1550, 1551, 1574, 1575, 1624, 1642, 1643):
             sender_events[key].setdefault(marker, event['ts'])
     elif event['ph'] == 'X' and event['name'] in ('wqe_encode', 'submit_window', 'doorbell',
             'source_plan_compute', 'relay_plan_compute', 'relay_route_wait', 'relay_bitmap_wait'):
         intervals[event['name']].append(event['dur'])
+if any(1642 in row for row in sender_events.values()):
+    assert set(sender_events) == senders
+    order = (1642, 1643, 1574, 1575, 1624)
+    for row in sender_events.values():
+        assert set(order) <= row.keys()
+        assert all(row[first] <= row[last] for first, last in zip(order, order[1:]))
+    result.update(relay_control_issued_before_task_batch=True, relay_control_sender_count=len(senders))
 for name, first, last in (('source_plan', 60, 61), ('relay_plan', 12, 13),
                           ('candidate_prefix_sync', 1548, 1549), ('qp_task_collect', 1550, 1551)):
     values = [row[last]-row[first] for row in sender_events.values() if first in row and last in row]
@@ -283,7 +290,7 @@ result.update(
 planning = defaultdict(lambda: defaultdict(list))
 for event in events:
     marker = event.get('args', {}).get('event', 0)
-    if event['ph'] == 'X' and 1560 <= marker <= 1632:
+    if event['ph'] == 'X' and 1560 <= marker <= 1642:
         role = 'sender' if event['tid'] < 24 else 'receiver'
         assert event['dur'] >= 0
         planning[role][event['name']].append(event['dur'])
