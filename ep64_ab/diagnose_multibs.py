@@ -1,7 +1,7 @@
 import json,pathlib,logging
 from run_pod94_99 import parse_9499_hosts,ssh_exec
 logging.disable(logging.CRITICAL)
-root=pathlib.Path.cwd()/'runs'/'multibs-precision-then-perf'/'2'/'execution'
+root=pathlib.Path.cwd()/'runs'/'multibs-precision-then-perf'/'4'/'execution'
 report={'completed_phases':[],'execution_errors':[]}
 p=root/'stdout.log'
 if p.exists():
@@ -26,7 +26,7 @@ for p in a:
    h.seek(max(0,f.stat().st_size-6500));t=h.read().decode('utf-8','replace')
   errors=[l[:500] for l in t.splitlines() if any(k in l.lower() for k in ('error','assert','failed','timeout','mismatch','exception'))][-4:]
   if errors:r['logs'].append({'node':f.stem,'errors':errors})
-  if f.stem in ('base-node00','candidate-node00') and errors:r['traceback_'+f.stem]=t[-3200:]
+  if f.stem in ('base-node00','candidate-node00','base-default-resume-node00','candidate-default-resume-node00') and errors:r['traceback_'+f.stem]=t[-3200:]
  reports.append(r)
 print(json.dumps({'latest_runs':reports}))
 '''
