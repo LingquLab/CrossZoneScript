@@ -29,13 +29,13 @@ def worker(local_rank):
  base.prepare_combine_urma([r//8 for r in range(world)])
  case=test.MegaMoECase(group,5120,2304,384,6,256,1,activation_clamp=10.0,with_baseline=False,base=base,routing='balanced')
  case.combine_urma=True
- weights=[digest(t) for pair in (case.l1_weights,case.l2_weights,case.transformed_shared_l1_weights,case.transformed_shared_l2_weights) for t in pair]
+ weights=[digest(t) for pair in (case.transformed_l1_weights,case.transformed_l2_weights,case.transformed_shared_l1_weights,case.transformed_shared_l2_weights) for t in pair]
  stats=torch.arange(6,device='npu',dtype=torch.int32)+17; expected_stats=stats.clone()
  refs={}; reports=[]
  for epoch in range(12):
   seed=epoch%2
   case.create_inputs(256,seed_offset=seed)
-  fingerprints=[digest(t) for t in (case.x,case.x_sf,case.topk_idx,case.topk_weights)]
+  fingerprints=[digest(t) for t in (*case.x,case.topk_idx,case.topk_weights)]
   idx=case.topk_idx.cpu().flatten(); idx=idx[(idx>=0)&(idx<384)]
   counts=torch.bincount(idx,minlength=384).to(device='npu',dtype=torch.int32)
   dist.all_reduce(counts,group=group); expected_stats+=counts.reshape(world,-1)[rank]
@@ -56,7 +56,7 @@ def worker(local_rank):
     a,b=value.float(),ref['output'].float()
     diff=float(test.calc_diff(a,b)); td=float(((a-b).square().sum(dim=1)/(a.square()+b.square()).sum(dim=1).clamp_min(1e-30)).max().item())
     reports.append({'seed':seed,'global_diff':diff,'max_token_diff':td,'max_abs_error':float((a-b).abs().max().item()),'bit_mismatches':int((bits!=ref['output'].view(torch.int16)).sum().item())})
-    assert diff<5e-6 and td<5e-6, 'candidate/base numerical mismatch'
+    assert diff<5e-6 and td<5e-6, f'candidate/base numerical mismatch: rank={rank} seed={seed} global_diff={diff:.9g} max_token_diff={td:.9g}'
   else:
    assert torch.equal(bits,refs[seed]), 'repeat output mismatch'
  (out/f'{variant}-rank{rank:04d}.json').write_text(json.dumps({'rank':rank,'status':'PASS','epochs':12,'comparisons':reports,'finite':True,'routing_counts_checked':True,'repeats_bit_exact':True}))
@@ -68,8 +68,13 @@ with ssh_connect_host(h,u,pw) as client:
   with sftp.open(run_dir+'/compare_worker.py','w') as f:f.write(worker)
 all_nodes={}
 for vi,variant in enumerate(('base','candidate')):
- occ=check_all_idle(entries,u)
- assert not any(occ.values()), 'NPU busy or indeterminate; do not launch: '+str(occ)
+ deadline=time.monotonic()+120; consecutive_idle=0
+ while time.monotonic()<deadline:
+  occ=check_all_idle(entries,u)
+  consecutive_idle=consecutive_idle+1 if not any(occ.values()) else 0
+  if consecutive_idle>=2: break
+  time.sleep(5)
+ assert consecutive_idle>=2, 'NPU busy or indeterminate; do not launch: '+str(occ)
  def launch(item):
   ni,(host,password)=item
   env={'MASTER_ADDR':'173.27.3.99','MASTER_PORT':str(28711+2*vi),'HCCL_IF_BASE_PORT':str(60532+1000*vi),'WORLD_SIZE':'8','RANK':str(ni),'SNAP':snaps[variant],'VARIANT':variant,'OUT':run_dir,'PYTHONPATH':snaps[variant],'DG_JIT_CACHE_DIR':'/tmp/megamoe-ep64-jit-cache'}
