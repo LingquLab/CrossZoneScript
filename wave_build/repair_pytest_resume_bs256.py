@@ -15,7 +15,7 @@ env=dict(os.environ,TORCH_DEVICE_BACKEND_AUTOLOAD='0')
 def command(args):
  return ['bash','--noprofile','--norc','-c','source /usr/local/Ascend/cann-9.2.T101/set_env.sh >/dev/null 2>&1\n'+shlex.join(args)]
 donor=None
-for py in ['/root/miniforge3/envs/py311_dsl/bin/python','/root/miniforge3/envs/py310_tpr/bin/python','/root/miniforge3/envs/py311_luya/bin/python']:
+for py in ['/root/miniforge3/envs/ly/bin/python','/root/miniforge3/envs/py311_tyf/bin/python','/root/anaconda3/envs/mc2_test/bin/python']:
  if not Path(py).is_file():continue
  q=subprocess.run(command([py,'-c','import pytest,sysconfig;print(sysconfig.get_path("purelib"))']),capture_output=True,text=True,env=env,timeout=30)
  if q.returncode==0:donor=q.stdout.strip();break
