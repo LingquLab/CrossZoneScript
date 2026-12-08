@@ -14,6 +14,12 @@ if log.is_file():
  errors=[s[:500] for s in lines if any(t in s.lower() for t in ['error:', 'error at', 'runtimeerror:', 'importerror:', 'not found', 'no such file', 'mismatch'])]
  d['failure_log_errors']=errors[:12];d['log_lines']=len(lines)
 d['read_only']=True;d['build_reexecuted']=False;d['benchmark_receipt_exists']=(root/'benchmark-receipt.json').is_file()
+if d['benchmark_receipt_exists']:
+ b=json.loads((root/'benchmark-receipt.json').read_text())
+ active=b.get('active')
+ if active and isinstance(active.get('pid'),int):active['process_exists']=(Path('/proc')/str(active['pid'])).exists()
+ for value in b.get('correctness',{}).values():value.pop('model_errors',None)
+ d['benchmark']=b
 print(json.dumps(d,separators=(',',':')))
 '''
 q=subprocess.run([*find_ssh('90.90.93.81'),'python3 -'],input=CODE,capture_output=True,text=True,timeout=90)
