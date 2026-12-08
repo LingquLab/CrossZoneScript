@@ -1,0 +1,90 @@
+"""Compare saved EP16 source-MEM counts and active QPs with a scalar split oracle."""
+import argparse
+import json
+from pathlib import Path
+import re
+
+from run import ssh
+
+REMOTE = r'''
+import hashlib,json,struct,sys
+from pathlib import Path
+cases=json.loads(sys.argv[1])
+results=[]
+for revision,bs,percent,attempt in cases:
+    root=Path('/root/ubx-ep16-hybrid-'+revision[:12])
+    case=root/f'bs{bs}-full-rdma{percent}-{attempt}'
+    trace=case/'dispatch.last.trace.json'
+    if not trace.is_file():
+        results.append(dict(revision=revision,bs=bs,available=False))
+        continue
+    raw=(root/f'fixtures/ep16/bs{bs}/expert_ids.bin').read_bytes()
+    routes=struct.unpack('<'+'I'*(16*bs*8),raw)
+    events=json.loads(trace.read_bytes())['traceEvents']
+    actual_mem={}
+    actual_active=set()
+    for event in events:
+        if event['ph']!='i' or event['tid']>=24:continue
+        key=(event['pid'],event['tid'])
+        marker=event['args']['event']
+        if marker==1553:actual_mem[key]=event['args']['token']
+        if marker==109:actual_active.add(key)
+    assert len(actual_mem)==384
+    expected_mem={}
+    expected_active=set()
+    selected_total=0
+    def segment(n,parts,index):
+        size,extra=divmod(n,parts)
+        return index*size+min(index,extra),size+(index<extra)
+    for rank in range(16):
+        for group in range(4):
+            first,count=segment(bs,4,group)
+            candidates=0
+            for offset in range(count):
+                token=first+offset
+                experts=routes[(rank*bs+token)*8:(rank*bs+token+1)*8]
+                valid=[expert for expert in experts if expert<384]
+                two=[expert for expert in valid if ((expert//24)^rank)&2 and expert//24//4!=rank//4]
+                before=candidates
+                candidates+=bool(two)
+                selected=candidates*(2*percent)//200>before*(2*percent)//200
+                selected_total+=selected
+                for lane in range(6):
+                    key=(rank,group*6+lane)
+                    expected_mem.setdefault(key,0)
+                    own,n=segment(count,6,lane)
+                    if own<=offset<own+n:
+                        expected_mem[key]+=len(valid)-len(two)+(bool(two) and not selected)
+                    peer=rank^((lane//2+1)*4+2+lane%2)
+                    if selected and any(expert//24==peer for expert in two):expected_active.add(key)
+    mismatches=[dict(rank=key[0],aiv=key[1],expected=expected_mem[key],actual=actual_mem[key])
+                for key in expected_mem if expected_mem[key]!=actual_mem[key]]
+    active_diff=sorted(expected_active^actual_active)
+    results.append(dict(revision=revision,bs=bs,percent=percent,available=True,
+        route_sha256=hashlib.sha256(raw).hexdigest(),selected_tokens_expected=selected_total,
+        source_mem_expected=sum(expected_mem.values()),source_mem_actual=sum(actual_mem.values()),
+        source_mem_mismatch_count=len(mismatches),source_mem_examples=mismatches[:8],
+        active_expected=len(expected_active),active_actual=len(actual_active),
+        active_mismatch_count=len(active_diff),active_examples=active_diff[:8]))
+print(json.dumps(dict(results=results),separators=(',',':')))
+'''
+
+
+def main():
+    cli=argparse.ArgumentParser()
+    cli.add_argument('--args-file',type=Path,required=True)
+    args=json.loads(cli.parse_args().args_file.read_text(encoding='utf-8'))
+    cases=args['cases']
+    assert 1<=len(cases)<=6
+    for revision,bs,percent,attempt in cases:
+        assert re.fullmatch('[a-f0-9]{40}',revision)
+        assert bs in (128,256,512) and type(percent) is int and 0<=percent<=50
+        assert type(attempt) is int and 1<=attempt<=99
+    result=ssh(['python3','-',json.dumps(cases,separators=(',',':'))],
+               'split-oracle-check.log',timeout=90,data=REMOTE.encode())
+    assert result.returncode==0
+    print(json.dumps(json.loads(result.stdout),separators=(',',':')))
+
+
+if __name__=='__main__':
+    main()
