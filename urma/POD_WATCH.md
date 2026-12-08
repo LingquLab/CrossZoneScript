@@ -1,18 +1,31 @@
 # POD 空闲窗口执行
 
-## 完整258项夜间准备
+## 夜间320项准备与执行
 
-`pod_prepare_dispatch_nightly.py` 接收 `host`、`credential_file`、TileXR `revision`、已验证的 `sdk_revision` 和本次 CrossZoneScript `controller_revision`，按固定提交构建 `urma_bench` 与设备ELF，部署到八节点并核对散列、版本、依赖、RootInfo和完整dry-run。SDK源文件相同时复用已有安装。`reuse_staged=true` 只用于构建与分发已通过、仅需重新核验的同一提交。此入口不会启动空闲监控或NPU用例。
+`pod_prepare_dispatch_nightly.py` 接收 `host`、`credential_file`、Dispatch `revision`、已验证的 `sdk_revision` 和本次 CrossZoneScript `controller_revision`。Dispatch312项来自 `codex/dispatch-read-write-bandwidth`，另8项来自 `feat/urma-24x8-burst-ready` 的固定提交 `a54e016c952ad864da004ed8cbf51afd4aa8a45b`。两套源码分别构建、部署和核对散列；只有SDK源码路径无差异时才复用已有SDK安装。准备阶段不启动NPU或空闲监控。
 
-构建通过而部分节点分发失败时，传 `reuse_build=true`：要求同一提交已有构建PASS记录和散列一致的本地部署包，只向未通过节点重传与准备，然后重新核验八节点。SSH仅在明确认证失败、远端尚未执行且没有stdout时，间隔5秒再连接一次；已开始执行的命令或网络中断不会自动重放。
+| 顺序 | 场景 | 项数 | 规格与扫描 |
+| --- | --- | ---: | --- |
+| 1 | Dispatch基础 | 72 | BS六档×行宽三档×jetty 8+8/16+8×同机URMA/MTE；64P |
+| 2 | 独立32P | 36 | BS六档×行宽三档×全URMA/全MTE；节点0～3 |
+| 3 | 双32P/64P | 72 | 上述36项×分组/不分组；64P |
+| 4 | 完整token分流 | 108 | BS六档×行宽三档×MTE 0/20/40/60/80/100%；64P |
+| 5 | URMA整包＋MTE尾部 | 24 | BS六档×四种4KB/8KB切分；64P |
+| 6 | burst-ready | 8 | BS256、hidden5120 BF16（每行10240B）、jetty16+16、两种模式×pack1/2/3/4；64P |
 
-成功后在会话目录 `dispatch-nightly-ready-<revision前12位>/` 保存 `cases.json`、八节点检查记录、带散列的 `runner/`、启动配置、`start-nightly.py` 与 `run-nightly.cmd`，状态为 `PREPARED_PAUSED`。
+Dispatch的BS为32/64/128/256/512/1024，行宽为5120/5280/10240B；每项5轮热身＋5轮采样，WRITE、分核、pause=0，无data-as-flag。burst沿用原分支10＋10轮，在0/10/20µs分别ready 256/256/1024个逻辑token；两种模式是 `flat64p` 与 `group32p_nodrain`，FullMesh按8槽位计、7个实际peer。这是原分支的stage节拍实验，与Dispatch结果分开汇总。
 
-夜间由用户运行 `python start-nightly.py --start`，或在绿区Windows启动 `run-nightly.cmd`。不带 `--start` 只打印暂停状态。该命令在前台运行，终端需要保持在线；不使用HAPI session job运行测试。
+准备依次完成CANN构建、八节点文件分发、版本/依赖/RootInfo/磁盘检查、312项dry-run和burst八项命令核验。构建通过后某些节点分发失败，可用 `reuse_build=true` 只重传未通过节点。Dispatch的 `reuse_staged=true` 仍要求同提交已有分发PASS；burst对应参数为 `reuse_burst_build`、`reuse_burst_staged`、`resume_burst_failed`。SSH仅在认证失败且远端尚未执行时，间隔5秒重试一次。
 
-执行顺序为base72、groups32 36、groups64 72、ratio54、tails24，共258项、6批、每项5＋5轮。独立32P只使用节点0～3，其余阶段使用8节点；每批开始前每5秒读取占用，连续两次参与卡全空闲才启动。夜间入口允许用户已授权的连续占用，每批最长1800秒，和下文的180秒短窗口入口分开。
+准备通过后，`dispatch-nightly-ready-<Dispatch提交前12位>/` 保存两套实际用例清单 `cases.json`、八节点检查、带SHA256的 `runner/`、启动配置、`start-nightly.py`、`run-nightly.cmd` 和计划任务配置，状态 `PREPARED_PAUSED`。Windows只注册当前用户拥有、无时间触发器的任务，不启动任务。注册失败会使准备失败。
 
-每项原始结果立即落盘，每约15秒提取结构化结果。payload校验失败由benchmark同步跳过并继续；通信超时、设备或ACL错误结束当前批，清理本次标签及路径匹配的进程后继续其他批。无法确认清理完成则停止。未开始或中断的项保留pending；只有明确校验失败才计failed，全部参与rank均确认且样本完整才计passed。最终概况保存在 `dispatch-nightly-<run_id>/summary.json`。续跑使用新运行标识，并传 `start-nightly.py --start --resume-run-id <旧run_id>`；不重新运行已确认通过或校验失败的项。
+用户允许长任务后，在绿区Windows执行 `run-nightly.cmd`，由计划任务运行并保存 `scheduled-console.log`；关闭终端或Bridge后任务仍继续，运行期间保持Windows用户登录。计划任务不依赖HAPI session job，运行中阻止系统自动睡眠，结束后恢复。`python scheduler.py` 查看状态；`python scheduler.py --stop` 请求当前用例收尾后停止。单次任务最多8小时，计划任务9小时上限用于收尾。并发仅一个用例，另有会话级锁防止重复启动。
+
+**每项独立建链与运行**，单项预算120秒，普通用例失败或超时记录后继续，首轮结束后失败项最多重试一次。ACL/设备/公共依赖错误、SSH状态不明、外部进程进入或无法确认清理完成时立即停止整个任务。启动第一项或扩大参与节点前，5秒查询一次、连续两次空闲才启动；连续测试期间每项仍重新查询，并由各节点再次检查占用。只清理本任务标签且路径匹配的进程，不重置设备，不清理其他作业。
+
+每完成一项立即保存 `summary.json`、`results.csv`、`failures.json`、`attempts.jsonl`，原始rank日志保留在容器测试目录。必须核对全部参与rank的通过标记、5或10个完整测量样本、64/32个rank的耗时维度、有限正数耗时以及字节账本；退出码为0不足以判定成功。CSV包含源提交、BS、行宽、jetty、传输方式、目标/实际MTE比例、P50耗时、CLOS/FullMesh/总GB/s/卡及失败原因。burst另保留原分支均值带宽和trace，并补充P50，二者指标名称分开。
+
+总结果在 `all-nightly-<run_id>/`，各套详细检查点在 `dispatch-nightly-<run_id>-d/` 与 `dispatch-nightly-<run_id>-b/`。续跑使用新run_id，`start-nightly.py --start --resume-run-id <旧run_id>`；复核相同提交、旧控制器已退出和旧任务进程清理后，跳过通过项，补齐中断项及尚有重试额度的失败项。CPU准备与模拟检查不代表真实32/64P通信已通过。
 
 ## 先准备，保持暂停
 

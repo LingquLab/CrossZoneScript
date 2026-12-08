@@ -77,12 +77,18 @@ try:
         p = subprocess.run(['ldd', str(root / 'build/urma_sgl' / name)], env=env, capture_output=True, text=True, timeout=10)
         (logs / (name + '-ldd.log')).write_text(p.stdout + p.stderr)
         assert p.returncode == 0 and 'not found' not in p.stdout
-    step('base_dry_run', ['python3', str(source / 'tools/urma_coalesce_bench/run_dispatch.py'), '--build', str(root / 'build/urma_sgl'), '--output', str(root / 'results/base'), '--nodes', '8', '--node-index', '0', '--comm-ip', '141.61.94.99', '--directions', 'write', '--bs', '32', '64', '128', '256', '512', '1024', '--row-bytes', '5120', '5280', '10240', '--qps', '8:8', '16:8', '--batches', '8', '--mesh-transports', 'urma', 'mem', '--dry-run'])
-    step('round_configuration', ['python3', '-c', 'import sys,json; sys.path.insert(0,' + repr(str(source / 'tools/urma_coalesce_bench')) + '); import run; assert run.DISPATCH_WARMUP==5 and run.DISPATCH_SAMPLES==5; print(json.dumps(dict(warmup=run.DISPATCH_WARMUP,samples=run.DISPATCH_SAMPLES)))'])
-    report['rounds'] = json.loads((logs / 'round_configuration.log').read_text())
-    matrix = [json.loads(line) for line in (logs / 'base_dry_run.log').read_text().splitlines()]
-    report['base_cases'] = sum(len(item['cases']) for item in matrix)
-    assert report['base_cases'] == 72 and len(matrix) == 2 and all(len(item['cases']) == 36 for item in matrix)
+    if SUITE=='burst':
+        step('burst_dry_run',['python3',str(source/'tools/urma_coalesce_bench/run_stage_merge.py'),'--burst-ready','--build',str(root/'build/urma_sgl'),'--output',str(root/'results/burst'),'--node-index','0','--comm-ip','141.61.94.99','--dry-run'])
+        matrix=[json.loads(line) for line in (logs/'burst_dry_run.log').read_text().splitlines()]
+        assert len(matrix)==1 and matrix[0]['cases']==8
+        report.update(base_cases=8,rounds={'warmup':10,'samples':10},suite='burst')
+    else:
+        step('base_dry_run', ['python3', str(source / 'tools/urma_coalesce_bench/run_dispatch.py'), '--build', str(root / 'build/urma_sgl'), '--output', str(root / 'results/base'), '--nodes', '8', '--node-index', '0', '--comm-ip', '141.61.94.99', '--directions', 'write', '--bs', '32', '64', '128', '256', '512', '1024', '--row-bytes', '5120', '5280', '10240', '--qps', '8:8', '16:8', '--batches', '8', '--mesh-transports', 'urma', 'mem', '--dry-run'])
+        step('round_configuration', ['python3', '-c', 'import sys,json; sys.path.insert(0,' + repr(str(source / 'tools/urma_coalesce_bench')) + '); import run; assert run.DISPATCH_WARMUP==5 and run.DISPATCH_SAMPLES==5; print(json.dumps(dict(warmup=run.DISPATCH_WARMUP,samples=run.DISPATCH_SAMPLES)))'])
+        report['rounds'] = json.loads((logs / 'round_configuration.log').read_text())
+        matrix = [json.loads(line) for line in (logs / 'base_dry_run.log').read_text().splitlines()]
+        report['base_cases'] = sum(len(item['cases']) for item in matrix)
+        assert report['base_cases'] == 72 and len(matrix) == 2 and all(len(item['cases']) == 36 for item in matrix)
     launch_env = root / 'env.sh'
     launch_env.write_text('#!/usr/bin/env bash\nsource ' + str(setup) + '\nexport ASCEND_DRIVER_PATH=' + env['ASCEND_DRIVER_PATH'] + '\nexport TILEXR_INSTALL=' + str(install) + '\nexport LD_LIBRARY_PATH="$TILEXR_INSTALL/lib:$TILEXR_INSTALL/lib64:${LD_LIBRARY_PATH:-}"\n')
     launch = root / 'run-base.sh'
@@ -110,7 +116,7 @@ try:
     root = '/workspace/tilexr-dispatch-86d5-' + TASK_REVISION[:12]
     subprocess.run(['docker', 'exec', 'deepep_test_zzy', 'mkdir', '-p', root], check=True, capture_output=True, timeout=10)
     subprocess.run(['docker', 'cp', TASK_ARCHIVE, 'deepep_test_zzy:' + root + '/source.tar'], check=True, capture_output=True, timeout=45)
-    source = 'SDK_REVISION = ' + repr(TASK_SDK_REVISION) + '\nREVISION = ' + json.dumps(TASK_REVISION) + '\nARCHIVE = ' + json.dumps(root + '/source.tar') + '\nARCHIVE_SHA256 = ' + json.dumps(TASK_ARCHIVE_SHA256) + '\n' + QUERY
+    source = 'SUITE = '+repr(globals().get('TASK_SUITE','dispatch'))+'\n'+'SDK_REVISION = ' + repr(TASK_SDK_REVISION) + '\nREVISION = ' + json.dumps(TASK_REVISION) + '\nARCHIVE = ' + json.dumps(root + '/source.tar') + '\nARCHIVE_SHA256 = ' + json.dumps(TASK_ARCHIVE_SHA256) + '\n' + QUERY
     p = subprocess.run(['docker', 'exec', '-i', 'deepep_test_zzy', 'python3', '-'],
                        input=source, capture_output=True, text=True, timeout=950)
     report = {'probe': 'pod-dispatch-prepare-v1', 'container_exit': p.returncode}

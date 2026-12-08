@@ -21,12 +21,15 @@ import hashlib,json,pathlib,tarfile
 root=pathlib.Path(ROOT)
 ready=json.loads((root/'prepare-report.json').read_text())
 assert ready['status']=='PASS' and ready['verified_revision']==REVISION
-assert ready['rounds']=={'warmup':5,'samples':5} and ready['base_cases']==72
+assert ready['rounds']==({'warmup':10,'samples':10} if SUITE=='burst' else {'warmup':5,'samples':5})
+assert ready['base_cases']==(8 if SUITE=='burst' else 72)
 out=root/'cluster-bundle.tar.gz'
 with tarfile.open(out,'w:gz',dereference=True) as archive:
-    for name in ('install','build/urma_sgl/urma_bench','build/urma_sgl/urma_coalesce_kernel.o',
+    names=['install','build/urma_sgl/urma_bench','build/urma_sgl/urma_coalesce_kernel.o',
                  'source/tools/urma_coalesce_bench/run.py','source/tools/urma_coalesce_bench/run_dispatch.py',
-                 'source/tools/urma_coalesce_bench/DISPATCH_TESTING.md'):
+                 'source/tools/urma_coalesce_bench/DISPATCH_TESTING.md']
+    if SUITE=='burst':names=names[:4]+['source/tools/urma_coalesce_bench/run_stage_merge.py']
+    for name in names:
         archive.add(root/name,arcname=name)
     nightly=root/'source/tools/urma_coalesce_bench/run_dispatch_nightly.py'
     if nightly.is_file():archive.add(nightly,arcname='source/tools/urma_coalesce_bench/run_dispatch_nightly.py')
@@ -67,12 +70,18 @@ linked=run('runtime-dependencies','ldd '+str(root/'build/urma_sgl/urma_bench'))
 assert 'not found' not in linked
 provider=run('provider-dependencies','ldd /usr/lib64/libhrn5.so')
 assert 'not found' not in provider
+if SUITE=='burst':
+    launch.write_text('#!/usr/bin/env bash\nset -e\nsource '+str(setup)+'\nexec python3 '+str(root/'source/tools/urma_coalesce_bench/run_stage_merge.py')+' --burst-ready --build '+str(root/'build/urma_sgl')+' --output '+str(root/'results/burst')+' --node-index '+str(NODE)+' --comm-ip '+SEED+' \"$@\"\n')
 text=run('matrix-dry-run','bash '+str(launch)+' --dry-run')
 matrix=[json.loads(line) for line in text.splitlines()]
-assert len(matrix)==2 and all(len(row['cases'])==36 for row in matrix)
-assert {case['row_bytes'] for row in matrix for case in row['cases']}=={5120,5280,10240}
-assert all(case['direction']=='write' for row in matrix for case in row['cases'])
-report.update(status='PASS',base_cases=72,rounds={'warmup':5,'samples':5},artifacts=ARTIFACTS,
+if SUITE=='burst':
+    assert len(matrix)==1 and matrix[0]['cases']==8
+else:
+    assert len(matrix)==2 and all(len(row['cases'])==36 for row in matrix)
+    assert {case['row_bytes'] for row in matrix for case in row['cases']}=={5120,5280,10240}
+    assert all(case['direction']=='write' for row in matrix for case in row['cases'])
+report.update(status='PASS',base_cases=8 if SUITE=='burst' else 72,
+              rounds={'warmup':10,'samples':10} if SUITE=='burst' else {'warmup':5,'samples':5},artifacts=ARTIFACTS,
               launcher=str(launch),runtime_dependencies_ok=True,provider_dependencies_ok=True)
 (root/'cluster-ready-node.json').write_text(json.dumps(report,indent=2))
 print(json.dumps(report))
@@ -87,7 +96,7 @@ def main():
     report = dict(revision=revision, node=CONFIG['node'], action=CONFIG['action'], status='FAIL', npu_test_run=False)
     try:
         if CONFIG['action'] == 'export':
-            body = 'ROOT=' + repr(root) + '\nREVISION=' + repr(revision) + '\n' + EXPORT
+            body = 'SUITE='+repr(CONFIG.get('suite','dispatch'))+'\nROOT=' + repr(root) + '\nREVISION=' + repr(revision) + '\n' + EXPORT
             data = json.loads(command(['docker', 'exec', '-i', CONTAINER, 'python3', '-'], 60, body))
             command(['docker', 'cp', CONTAINER + ':' + root + '/cluster-bundle.tar.gz', str(host_root / 'cluster-bundle.tar.gz')], 60)
             assert hashlib.sha256((host_root / 'cluster-bundle.tar.gz').read_bytes()).hexdigest() == data['sha256']
@@ -98,7 +107,7 @@ def main():
             assert hashlib.sha256((host_root / 'cluster-bundle.tar.gz').read_bytes()).hexdigest() == CONFIG['sha256']
             command(['docker', 'exec', CONTAINER, 'mkdir', '-p', root])
             command(['docker', 'cp', str(host_root / 'cluster-bundle.tar.gz'), CONTAINER + ':' + root + '/cluster-bundle.tar.gz'], 60)
-            body = 'ROOT=' + repr(root) + '\nREVISION=' + repr(revision) + '\nNODE=' + repr(CONFIG['node']) + '\nSEED=' + repr(CONFIG['seed']) + '\nSHA256=' + repr(CONFIG['sha256']) + '\nARTIFACTS=' + repr(CONFIG['artifacts']) + '\n' + PREPARE
+            body = 'SUITE='+repr(CONFIG.get('suite','dispatch'))+'\nROOT=' + repr(root) + '\nREVISION=' + repr(revision) + '\nNODE=' + repr(CONFIG['node']) + '\nSEED=' + repr(CONFIG['seed']) + '\nSHA256=' + repr(CONFIG['sha256']) + '\nARTIFACTS=' + repr(CONFIG['artifacts']) + '\n' + PREPARE
             report.update(json.loads(command(['docker', 'exec', '-i', CONTAINER, 'python3', '-'], 90, body)))
     except (AssertionError, OSError, ValueError, RuntimeError, subprocess.TimeoutExpired) as exc:
         report.update(error_type=type(exc).__name__)

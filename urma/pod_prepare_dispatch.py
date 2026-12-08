@@ -18,6 +18,7 @@ BRANCH = 'codex/dispatch-read-write-bandwidth'
 
 def main(args):
     revision = args['revision']
+    suite=args.get('suite','dispatch');assert suite in ('dispatch','burst')
     assert len(revision) == 40 and all(c in '0123456789abcdef' for c in revision)
     work = Path.cwd() / ('tilexr-basic-prepare-' + revision[:12])
     work.mkdir(exist_ok=True)
@@ -42,7 +43,7 @@ def main(args):
     try:
         repo = work / 'source-git'
         if not repo.exists():
-            git(['clone', '--no-checkout', '--depth', '1', '--branch', BRANCH, ORIGIN, str(repo)])
+            git(['clone', '--no-checkout', '--depth', '1', '--branch', ('feat/urma-24x8-burst-ready' if suite=='burst' else BRANCH), ORIGIN, str(repo)])
         assert git(['remote', 'get-url', 'origin'], repo) == ORIGIN
         git(['fetch', '--depth', '1', 'origin', revision], repo)
         git(['checkout', '--detach', revision], repo)
@@ -109,7 +110,7 @@ def main(args):
             stage = 'container_compile'
             assert args['container'] == 'deepep_test_zzy'
             body = Path(__file__).with_name('remote_prepare_dispatch.py').read_text()
-            script = 'TASK_SDK_REVISION = ' + repr(sdk_revision) + '\nTASK_REVISION = ' + repr(revision) + '\nTASK_ARCHIVE = ' + repr(remote + '/source.tar') + '\nTASK_ARCHIVE_SHA256 = ' + repr(sha) + '\n' + body
+            script = 'TASK_SUITE = '+repr(suite)+'\n'+'TASK_SDK_REVISION = ' + repr(sdk_revision) + '\nTASK_REVISION = ' + repr(revision) + '\nTASK_ARCHIVE = ' + repr(remote + '/source.tar') + '\nTASK_ARCHIVE_SHA256 = ' + repr(sha) + '\n' + body
             report['remote'] = remote_exec(script, 1050)
             assert report['remote'].get('result', {}).get('status') == 'PASS'
         assert git(['status', '--porcelain', '--untracked-files=no'], repo) == ''

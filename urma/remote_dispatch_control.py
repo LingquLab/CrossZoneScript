@@ -11,6 +11,7 @@ import subprocess
 import time
 
 CONTAINER = 'deepep_test_zzy'
+suite=CONFIG.get('suite','dispatch');assert suite in ('dispatch','burst')
 revision = CONFIG['revision']
 run_id = CONFIG['run_id']
 assert re.fullmatch('[0-9a-f]{40}', revision)
@@ -78,11 +79,13 @@ def container_python(source, timeout=30):
 
 
 PREPARE = r'''
-import hashlib,json,pathlib,subprocess
+import hashlib,json,pathlib,subprocess,shutil
 root=pathlib.Path(ROOT)
+free_gib=shutil.disk_usage(root).free/(1<<30)
+assert free_gib>=5,'REMOTE_DISK_SPACE_LOW'
 ready=json.loads((root/'cluster-ready-node.json').read_text())
 assert ready['status']=='PASS' and ready['revision']==REVISION
-assert ready['rounds']=={'warmup':5,'samples':5}
+assert ready['rounds']==({'warmup':10,'samples':10} if SUITE=='burst' else {'warmup':5,'samples':5})
 for item in ARTIFACTS:
  p=root/'build/urma_sgl'/item['name'];assert hashlib.sha256(p.read_bytes()).hexdigest()==item['sha256']
 assert all(pathlib.Path('/dev/davinci'+str(i)).exists() for i in range(8))
@@ -100,23 +103,31 @@ for target in ['urma_bench','/usr/lib64/libhrn5.so']:
  path=str(root/'build/urma_sgl'/target) if target=='urma_bench' else target
  p=subprocess.run(['bash','-c','source "$1" >/dev/null 2>&1; ldd "$2"','check',str(root/'env.sh'),path],capture_output=True,text=True,timeout=12)
  assert p.returncode==0 and 'not found' not in p.stdout
-p=subprocess.run(['bash','-c','source "$1" >/dev/null 2>&1; exec python3 "$2" --build "$3" --output "$4" --nodes 8 --node-index "$5" --comm-ip "$6" --dry-run',
+if SUITE=='burst':
+ import sys
+ sys.path.insert(0,str(root))
+ import burst_matrix as burst
+ assert burst.REVISION==REVISION and len(burst.cases())==8
+ assert hashlib.sha256((root/'burst_matrix.py').read_bytes()).hexdigest()==ADAPTER_SHA256
+ for name in burst.cases():assert len(burst.commands(root,name,NODE,28900,SEED))==8
+else:
+ p=subprocess.run(['bash','-c','source "$1" >/dev/null 2>&1; exec python3 "$2" --build "$3" --output "$4" --nodes 8 --node-index "$5" --comm-ip "$6" --dry-run',
  'check',str(root/'env.sh'),str(root/'source/tools/urma_coalesce_bench/run_dispatch.py'),str(root/'build/urma_sgl'),str(root/'results/preflight'),str(NODE),SEED],capture_output=True,text=True,timeout=20)
-assert p.returncode==0
-matrix=[json.loads(line) for line in p.stdout.splitlines()]
-assert len(matrix)==2 and all(len(batch['cases'])==36 for batch in matrix)
-all_cases=[case for batch in matrix for case in batch['cases']]
-assert {case['row_bytes'] for case in all_cases}=={5120,5280,10240}
-assert {case['bs'] for case in all_cases}=={32,64,128,256,512,1024}
-assert {(case['six'],case['two']) for case in all_cases}=={(8,8),(16,8)}
-assert all(case['direction']=='write' for case in all_cases)
-assert {case['mesh_transport'] for case in all_cases}=={'urma','mem'}
-import sys
-sys.path.insert(0,str(root/'source/tools/urma_coalesce_bench'))
-import run as bench
-assert bench.DISPATCH_WARMUP==5 and bench.DISPATCH_SAMPLES==5
+ assert p.returncode==0
+ matrix=[json.loads(line) for line in p.stdout.splitlines()]
+ assert len(matrix)==2 and all(len(batch['cases'])==36 for batch in matrix)
+ all_cases=[case for batch in matrix for case in batch['cases']]
+ assert {case['row_bytes'] for case in all_cases}=={5120,5280,10240}
+ assert {case['bs'] for case in all_cases}=={32,64,128,256,512,1024}
+ assert {(case['six'],case['two']) for case in all_cases}=={(8,8),(16,8)}
+ assert all(case['direction']=='write' for case in all_cases)
+ assert {case['mesh_transport'] for case in all_cases}=={'urma','mem'}
+ import sys
+ sys.path.insert(0,str(root/'source/tools/urma_coalesce_bench'))
+ import run as bench
+ assert bench.DISPATCH_WARMUP==5 and bench.DISPATCH_SAMPLES==5
 print(json.dumps({'ready':True,'rootinfo_sha256':hashlib.sha256((root/'rootinfo.watch.json').read_bytes()).hexdigest(),
- 'base_cases':72,'rounds':{'warmup':5,'samples':5},'matrix_dry_run':True,'versions':versions,'npu_initialized':False}))
+ 'workspace_free_gib':free_gib,'base_cases':8 if SUITE=='burst' else 72,'rounds':{'warmup':10,'samples':10} if SUITE=='burst' else {'warmup':5,'samples':5},'matrix_dry_run':True,'versions':versions,'npu_initialized':False}))
 '''
 
 NIGHTLY_PREPARE = r'''
@@ -126,11 +137,11 @@ p=subprocess.run(['bash','-c','source "$1" >/dev/null 2>&1; exec python3 "$2" --
  'check',str(root/'env.sh'),str(root/'source/tools/urma_coalesce_bench/run_dispatch_nightly.py'),str(root/'build/urma_sgl'),str(root/'results/nightly-preflight'),str(NODE),SEED],capture_output=True,text=True,timeout=25)
 assert p.returncode==0
 plan=json.loads(p.stdout)
-assert plan['total_cases']==258 and plan['warmup']==5 and plan['samples']==5 and plan['data_as_flag'] is False
-assert [(p['phase'],p['nodes'],p['count']) for p in plan['phases']]==[('base',8,72),('groups32',4,36),('groups64',8,72),('ratio',8,54),('tails',8,24)]
-assert sum(len(p.get('cases',[])) for p in plan['phases'])==(258 if NODE<4 else 222)
+assert plan['total_cases']==312 and plan['warmup']==5 and plan['samples']==5 and plan['data_as_flag'] is False
+assert [(p['phase'],p['nodes'],p['count']) for p in plan['phases']]==[('base',8,72),('groups32',4,36),('groups64',8,72),('ratio',8,108),('tails',8,24)]
+assert sum(len(p.get('cases',[])) for p in plan['phases'])==(312 if NODE<4 else 276)
 (root/'nightly-plan-node.json').write_text(json.dumps(plan,indent=2))
-print(json.dumps({'nightly_cases':258,'local_cases':258 if NODE<4 else 222,'nightly_dry_run':True,'npu_initialized':False}))
+print(json.dumps({'nightly_cases':312,'local_cases':312 if NODE<4 else 276,'nightly_dry_run':True,'npu_initialized':False}))
 '''
 
 RUN = r'''
@@ -148,7 +159,7 @@ matrix=[c for c in candidates if (c.six,c.two)==tuple(map(int,QPS.split(':'))) a
 if ONLY_CASE:
  matrix=[c for c in matrix if c.name==ONLY_CASE]
  assert len(matrix)==1
-assert matrix and all(c.direction=='write' and c.mesh_transport in ['urma','mem','all_urma','all_mem','all_mixed50','all_tail4k','all_tail8k'] for c in matrix)
+assert matrix and all(c.direction=='write' and c.mesh_transport in ['urma','mem','all_urma','all_mem','all_mixed20','all_mixed40','all_mixed50','all_mixed60','all_mixed80','all_tail4k','all_tail8k'] for c in matrix)
 ranks=list(range(NODE*8,(NODE+1)*8))
 code=bench.run_dispatch_batches(args,matrix,(args.build/'urma_bench').resolve(),(args.build/'urma_coalesce_kernel.o').resolve(),ranks)
 summary={'exit':code,'cases':[c.name for c in matrix],'passed_cases':[],'failed_cases':[],'batch_complete':False}
@@ -177,6 +188,8 @@ logs={rank:(batch/('rank'+str(rank)+'.log')).read_text(errors='replace').splitli
       if (batch/('rank'+str(rank)+'.log')).is_file() else [] for rank in range(NODE*8,(NODE+1)*8)}
 summary={'cases':sorted(names),'passed_cases':[],'failed_cases':[],'pending_cases':[],'batch_complete':False}
 summary['metrics']={}
+summary['errors']=[{'rank':rank,'message':line[:300]} for rank,lines in logs.items() for line in lines if line.startswith('FAIL ')][:16]
+summary['common_environment_error']=any(__import__('re').search(r' code=-?\d+|peer memory.*未就绪|打开 AIV ELF|注册 AIV|aclInit|aclrtSetDevice',item['message']) for item in summary['errors'])
 state=batch/('node'+str(NODE)+'.json')
 if state.is_file():summary['batch_complete']=json.loads(state.read_text()).get('completed',False)
 blocks={};current=None
@@ -197,11 +210,49 @@ for case in candidates:
    result=bench.read_result(None,NODES*8,case,lines=blocks.get(case.name,[]))
    bench.write_json(output/case.name/'result.json',result)
    summary['metrics'][case.name]={'p50_us':result['slowest_rank_us']['p50'],
-    'bandwidth_gb_s_per_rank':result['bandwidth_gb_s_per_rank'],'payload_bytes':result['payload_bytes']}
+    'bandwidth_gb_s_per_rank':result['bandwidth_gb_s_per_rank'],'payload_bytes':result['payload_bytes'],
+    'clos_transport_bytes':result.get('clos_transport_bytes',{}),'mesh_transport_bytes':result['mesh_transport_bytes'],
+    'source_slots_min_rank':result['source_slots_min_rank'],'source_window_bytes_min_rank':result['source_window_bytes_min_rank']}
   except (ValueError,OSError):valid=False
  summary['passed_cases' if valid else 'failed_cases' if explicit_fail else 'pending_cases'].append(case.name)
 print(json.dumps(summary))
 '''
+
+BURST_RUN = r'''
+import json,os,pathlib,sys
+root=pathlib.Path(ROOT);sys.path.insert(0,str(root));sys.path.insert(0,str(root/'source/tools/urma_coalesce_bench'))
+import burst_matrix as burst
+from run import launch
+assert NODES==8 and QPS=='16:16' and ONLY_CASE in burst.cases()
+output=pathlib.Path(OUTPUT);output.mkdir(parents=True,exist_ok=True)
+env=dict(os.environ,TILEXR_ENABLE_UDMA='1',TILEXR_UDMA_USE_PEER_MEM='0',TILEXR_WRITE_FP8_SCALE='0',
+ TILEXR_UDMA_SHARED_QP_COUNT='32',TILEXR_UDMA_SHARED_QP_SIX_PORT_COUNT='16',TILEXR_COMM_ID=SEED+':'+str(PORT))
+codes=launch(burst.commands(root,ONLY_CASE,NODE,PORT,SEED),range(NODE*8,(NODE+1)*8),env,output,110)
+try:
+ result=burst.validate(root,output,ONLY_CASE,NODE)
+except (AssertionError,ValueError,OSError) as exc:
+ result=dict(cases=[ONLY_CASE],passed_cases=[],failed_cases=[ONLY_CASE],batch_complete=False,error=type(exc).__name__+':'+str(exc)[:100])
+(root/'watch-receipts'/RUN_ID).mkdir(parents=True,exist_ok=True)
+(root/'watch-receipts'/RUN_ID/(ATTEMPT+'.json')).write_text(json.dumps(result))
+raise SystemExit(0 if all(c==0 for c in codes) and result['batch_complete'] else 2)
+'''
+BURST_HARVEST = r'''
+import json,pathlib,sys,re
+root=pathlib.Path(ROOT);sys.path.insert(0,str(root));import burst_matrix as burst
+output=pathlib.Path(OUTPUT)
+try:
+ summary=burst.validate(root,output,ONLY_CASE,NODE)
+except (AssertionError,ValueError,OSError) as exc:
+ summary=dict(cases=[ONLY_CASE],passed_cases=[],failed_cases=[ONLY_CASE],batch_complete=False,validation_error=str(exc)[:150])
+summary['errors']=[{'rank':rank,'message':line[:300]} for rank in range(NODE*8,(NODE+1)*8)
+ for path in [output/('rank'+str(rank)+'.log')] if path.is_file()
+ for line in path.read_text(errors='replace').splitlines() if line.startswith('FAIL ')][:16]
+summary['common_environment_error']=any(re.search(r' code=-?\d+|peer memory.*未就绪|打开 AIV ELF|注册 AIV|aclInit|aclrtSetDevice',e['message']) for e in summary['errors'])
+print(json.dumps(summary))
+'''
+if suite=='burst':
+ RUN=BURST_RUN;HARVEST=BURST_HARVEST
+ NIGHTLY_PREPARE="import json;print(json.dumps({'nightly_cases':8,'local_cases':8,'npu_initialized':False}))"
 
 try:
     action = CONFIG['action']
@@ -217,7 +268,7 @@ try:
                 raise RuntimeError('ROOTINFO_AND_GENERATOR_MISSING')
             command([generator, 'rootinfo', '--output', str(destination)], 45)
         command(['docker', 'cp', str(destination), CONTAINER + ':' + str(root / 'rootinfo.watch.json')])
-        fields = dict(ROOT=str(root), REVISION=revision, NODE=CONFIG['node'], SEED=CONFIG['seed'], ARTIFACTS=CONFIG['artifacts'])
+        fields = dict(SUITE=suite, ROOT=str(root), REVISION=revision, NODE=CONFIG['node'], SEED=CONFIG['seed'], ARTIFACTS=CONFIG['artifacts'],ADAPTER_SHA256=CONFIG.get('adapter_sha256'))
         source = '\n'.join(key + '=' + repr(value) for key, value in fields.items()) + '\n' + PREPARE
         report.update(json.loads(container_python(source, 50)), status='PASS', npu_test_run=False)
         if action == 'nightly_prepare':
@@ -228,10 +279,13 @@ try:
         source += "_,args=bench.parse_args(['--build',str(root/'build/urma_sgl'),'--output',str(root/'results/plan'),'--nodes','8','--comm-ip'," + repr(CONFIG['seed']) + ",'--qps','8:8','16:8'],dispatch=True)\n"
         source += "print(json.dumps({'groups':{q:[c.name for c in dict.fromkeys(bench.cases(args)) if (c.six,c.two)==tuple(map(int,q.split(':')))] for q in ['8:8','16:8']}}))\n"
         report.update(json.loads(container_python(source)), status='PASS', npu_test_run=False)
+    elif action == 'nightly_plan' and suite=='burst':
+        source='import sys,json;sys.path.insert(0,'+repr(str(root))+');import burst_matrix as b;print(json.dumps({"phases":{"burst":{"nodes":8,"specs":b.cases(),"groups":{"16:16":list(b.cases())}}}}))'
+        report.update(json.loads(container_python(source)),status='PASS',npu_test_run=False)
     elif action == 'nightly_plan':
         source = 'import pathlib,sys,json\nroot=pathlib.Path(' + repr(str(root)) + ')\n'
-        source += "sys.path.insert(0,str(root/'source/tools/urma_coalesce_bench'));import run_dispatch_nightly as nightly\n"
-        source += "print(json.dumps({'phases':{phase:{'nodes':meta['nodes'],'groups':{q:[c.name for c in nightly.build_matrix(phase) if (c.six,c.two)==tuple(map(int,q.split(':')))] for q in ['8:8','16:8'] if any((c.six,c.two)==tuple(map(int,q.split(':'))) for c in nightly.build_matrix(phase))}} for phase,meta in nightly.PHASES.items()}}))\n"
+        source += "sys.path.insert(0,str(root/'source/tools/urma_coalesce_bench'));import run_dispatch_nightly as nightly;from dataclasses import asdict\n"
+        source += "print(json.dumps({'phases':{phase:{'nodes':meta['nodes'],'specs':{c.name:asdict(c) for c in nightly.build_matrix(phase)},'groups':{q:[c.name for c in nightly.build_matrix(phase) if (c.six,c.two)==tuple(map(int,q.split(':')))] for q in ['8:8','16:8'] if any((c.six,c.two)==tuple(map(int,q.split(':'))) for c in nightly.build_matrix(phase))}} for phase,meta in nightly.PHASES.items()}}))\n"
         report.update(json.loads(container_python(source)), status='PASS', npu_test_run=False)
     elif action == 'gate':
         rows = occupancy()
@@ -243,7 +297,7 @@ try:
         remaining = cleanup()
         report.update(status='PASS' if remaining == 0 else 'FAIL', owned_remaining=remaining)
     elif action == 'run':
-        assert CONFIG['qps'] in ('8:8', '16:8')
+        assert CONFIG['qps'] in (('16:16',) if suite=='burst' else ('8:8','16:8'))
         rows = occupancy()
         if not all(x['state'] == 'idle' for x in rows):
             report.update(status='BUSY', devices=rows, npu_test_run=False)
@@ -261,7 +315,7 @@ try:
                           RUN_ID=run_id, ATTEMPT=attempt, ONLY_CASE=CONFIG.get('case_name'),
                           PHASE=CONFIG.get('nightly_phase'), NODES=CONFIG.get('nodes', 8))
             if CONFIG.get('nightly_phase'):
-                assert CONFIG['nightly_phase'] in ('base', 'groups32', 'groups64', 'ratio', 'tails')
+                assert CONFIG['nightly_phase'] in ('base', 'groups32', 'groups64', 'ratio', 'tails','burst')
                 assert CONFIG.get('nightly_long_run') is True and 0 < CONFIG['batch_timeout_seconds'] <= 1800
             else:
                 assert 0 < CONFIG['batch_timeout_seconds'] <= 210
@@ -273,7 +327,7 @@ try:
             deadline = time.monotonic() + CONFIG['batch_timeout_seconds']
             reason = None
             fields = dict(ROOT=str(root), OUTPUT=output, NODE=CONFIG['node'], SEED=CONFIG['seed'], QPS=CONFIG['qps'],
-                          PHASE=CONFIG.get('nightly_phase'), NODES=CONFIG.get('nodes', 8))
+                          PHASE=CONFIG.get('nightly_phase'), NODES=CONFIG.get('nodes', 8), ONLY_CASE=CONFIG.get('case_name'))
             harvest_source = '\n'.join(key + '=' + repr(value) for key, value in fields.items()) + '\n' + HARVEST
             next_harvest = time.monotonic() + 15
             with (host_root / (attempt + '.log')).open('w') as log:
@@ -318,5 +372,6 @@ except Exception as exc:
     report.update(status='FAIL', error_type=type(exc).__name__, reason=str(exc)[:100] if isinstance(exc, RuntimeError) else None)
     if CONFIG['action'] == 'run':
         report['owned_remaining'] = cleanup()
+        report['common_environment_error'] = True
 print(json.dumps(report))
 raise SystemExit(0 if report['status'] in ('PASS', 'OBSERVED', 'BUSY') else 2)

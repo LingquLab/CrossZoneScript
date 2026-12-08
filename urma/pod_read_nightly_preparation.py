@@ -20,7 +20,18 @@ def main(args):
         remote=data.get('remote',{});result=remote.get('result',remote)
         row['remote']={key:result.get(key) for key in ('status','active_stage','failure_stage','error_type','steps','artifacts','npu_test_run','container_exit','error')}
         report[label]=row
-    if saved.get('build',{}).get('status')=='FAIL':
+    from burst_matrix import REVISION as burst_revision
+    for label,prefix in [('burst','burst-nightly-ready-'),('burst_build','tilexr-basic-prepare-'),('burst_stage','basic-cluster-stage-')]:
+        path=root/(prefix+burst_revision[:12])/'summary.json'
+        if not path.is_file():report[label]={'present':False};continue
+        data=json.loads(path.read_text());saved[label]=data
+        report[label]={key:data.get(key) for key in ('status','active_stage','failure_stage','error_type','reason','npu_test_run')}
+        report[label]['nodes']=[{key:n.get(key) for key in ('node','status','reason','error_type')} for n in data.get('nodes',[])]
+        remote=data.get('remote',{});result=remote.get('result',remote)
+        report[label]['remote']={key:result.get(key) for key in ('status','active_stage','failure_stage','error_type','steps','container_exit')}
+    failed_revision=revision if saved.get('build',{}).get('status')=='FAIL' else burst_revision if saved.get('burst_build',{}).get('status')=='FAIL' else None
+    if failed_revision:
+
         work=root/('nightly-build-diagnostic-'+revision[:12]);transport=PodTransport(args,work)
         source="""import json,pathlib,subprocess
 code="import json,pathlib,re\\nroot=pathlib.Path("+repr(ROOT)+")\\nr={}\\nfor name in ('bench_build','bench_configure','sdk_build'):\\n p=root/'logs'/(name+'.log')\\n if p.is_file():\\n  lines=p.read_text(errors='replace').splitlines()\\n  found=[s[:240] for s in lines if re.search(r'error:|fatal error:|Error:|FAILED|undefined reference|AssertionError',s)]\\n  r[name]={'bytes':p.stat().st_size,'error_excerpt':found[:8]}\\nprint(json.dumps(r))\\n"
@@ -30,7 +41,7 @@ if p.returncode==0:r['logs']=json.loads(p.stdout)
 else:r['container_unavailable']='is not running' in p.stderr
 print(json.dumps(r))
 """
-        report['saved_build_logs']=transport.call(0,'ROOT='+repr('/workspace/tilexr-dispatch-86d5-'+revision[:12])+'\n'+source,40,'saved-build-log')
+        report['saved_build_logs']=transport.call(0,'ROOT='+repr('/workspace/tilexr-dispatch-86d5-'+failed_revision[:12])+'\n'+source,40,'saved-build-log')
     print(json.dumps(report))
     return 0
 
