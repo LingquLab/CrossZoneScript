@@ -1,0 +1,75 @@
+"""Locate installed HCCL Test and retained qualification records without launching an NPU workload."""
+import argparse
+import json
+from pathlib import Path
+
+from run import DEPS, TOOLKIT, ssh
+
+REMOTE = r'''
+import json
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+
+base=Path('/root')
+records=[]
+paths=set()
+for pattern in ('*hccl*','*HCCL*','*qualification*','ubx-*/*hccl*','ubx-*/*HCCL*',
+                'ubx-*/*qualification*','ubx-*/*/*hccl*','ubx-*/*/*qualification*'):
+    paths.update(base.glob(pattern))
+for entry in sorted(paths)[:80]:
+    if 'rootinfo' in entry.name or entry.name.endswith(('.py','.sh','.cpp','.h')):
+        continue
+    files=[entry] if entry.is_file() else [p for p in entry.iterdir() if p.is_file() and p.suffix in ('.log','.json','.md','.txt')]
+    for path in sorted(files)[:8]:
+        if len(records)>=24:
+            break
+        with path.open('rb') as stream:
+            body=stream.read(12000)
+        lines=body.decode(errors='replace').splitlines()
+        chosen=[line.strip()[-200:] for line in lines if re.search(r'PASS|FAIL|HCCL|hccl|CANN|rank|device|950|firmware|driver',line)
+                and not re.search(r'password|secret|api.key|access.key|authorization|token',line,re.I)]
+        records.append(dict(path=str(path),bytes=path.stat().st_size,excerpts=chosen[-4:]))
+
+roots=[Path(sys.argv[1]).parent,Path('/usr/local/Ascend/ascend-toolkit/latest'),Path('/root/hccl_test'),Path('/root/hccl-test')]
+tools=set()
+found=shutil.which('all_reduce_test')
+if found:
+    tools.add(Path(found))
+for root in roots:
+    for relative in ('bin/all_reduce_test','build/bin/all_reduce_test','hccl_test/bin/all_reduce_test',
+                     'tools/hccl_test/bin/all_reduce_test','tools/hccl-test/bin/all_reduce_test'):
+        path=root/relative
+        if path.is_file():
+            tools.add(path)
+metadata={}
+for path in (Path('/usr/local/Ascend/driver/version.info'),Path(sys.argv[1]).parent/'version.cfg'):
+    if path.is_file():
+        lines=[line[:180] for line in path.read_text(errors='replace').splitlines()
+               if re.search(r'version|driver|firmware|runtime|cann',line,re.I)]
+        metadata[str(path)]=lines[:12]
+help_rows=[]
+for path in sorted(tools)[:2]:
+    result=subprocess.run([str(path),'-h'],capture_output=True,text=True,timeout=15)
+    lines=[line[-220:] for line in (result.stdout+result.stderr).splitlines() if re.search(
+        r'usage|Usage|aiv|accelerator|device|rank|group|\-g |\-a |\-b |\-e |\-n |\-c ',line)]
+    help_rows.append(dict(path=str(path),exit=result.returncode,help=lines[:24]))
+print(json.dumps(dict(record_candidates=records,hccl_test=help_rows,metadata=metadata,workload_started=False),separators=(',',':')))
+'''
+
+
+def main():
+    cli=argparse.ArgumentParser()
+    cli.add_argument('--args-file',type=Path,required=True)
+    json.loads(cli.parse_args().args_file.read_text())
+    result=ssh(['python3','-',TOOLKIT], 'qualification-inventory.log',timeout=65,data=REMOTE.encode())
+    assert result.returncode==0, 'qualification inventory SSH failed'
+    report=json.loads(result.stdout)
+    assert report['workload_started'] is False
+    print(json.dumps(report,separators=(',',':')))
+
+
+if __name__=='__main__':
+    main()
