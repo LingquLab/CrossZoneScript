@@ -215,7 +215,7 @@ print(json.dumps({'status': 'PASS', 'npu_work_started': False, 'prepared': prepa
 """
 
 RUN_CTRL_PY = r"""
-import concurrent.futures, csv, importlib.util, json, os, pathlib, re, shlex, subprocess, sys, time
+import concurrent.futures, csv, importlib.util, json, os, pathlib, re, shlex, shutil, subprocess, sys, time
 from types import SimpleNamespace
 
 hosts = json.loads(sys.argv[1])
@@ -239,6 +239,23 @@ extra_env = json.loads(sys.argv[18]) if len(sys.argv) > 18 and sys.argv[18] else
 
 master = hosts[0]
 repo = pathlib.Path(ctr_root) / variant
+def pick_results_root(preferred):
+    cands = [preferred, pathlib.Path('/home/ep64-megamoe-c01b11/results/pod92_ab'), pathlib.Path('/data/megamoe_ab_results'), pathlib.Path('/tmp/megamoe_ab_results')]
+    best, best_free = preferred, -1
+    for c in cands:
+        probe = c
+        while not probe.exists() and probe != probe.parent:
+            probe = probe.parent
+        try:
+            free = shutil.disk_usage(probe).free
+            if c == preferred and free >= 2 * 1024**3:
+                return preferred
+            if free > best_free:
+                best, best_free = c, free
+        except Exception:
+            pass
+    return best
+results_root = pick_results_root(results_root)
 out_parent = results_root / run_tag
 out_parent.mkdir(parents=True, exist_ok=True)
 launcher_dir = out_parent / 'launcher'
