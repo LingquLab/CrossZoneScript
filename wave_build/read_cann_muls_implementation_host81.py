@@ -5,15 +5,21 @@ HERE=Path(__file__).resolve().parent
 find_ssh=runpy.run_path(str(HERE.parent/'step1/transport.py'))['find_ssh']
 CODE=r'''
 from pathlib import Path
-import json
+import json,os,time,fnmatch
 cann=Path('/usr/local/Ascend/cann-9.3.0')
 roots=[cann.resolve()]
 root_dirs=[str(p) for p in cann.iterdir() if p.is_dir()][:25]
 seen=set();files=[]
+visited=set();deadline=time.monotonic()+40
 for root in roots:
  if not root.is_dir():continue
- for pattern in ['*scalar*impl.h','*scalar*intf.h']:
-  for p in root.rglob(pattern):
+ for directory,dirs,names in os.walk(root,followlinks=True):
+  real=Path(directory).resolve()
+  if real in visited or time.monotonic()>deadline:dirs[:]=[];continue
+  visited.add(real)
+  for name in names:
+   if not any(fnmatch.fnmatch(name,pattern) for pattern in ['*scalar*impl.h','*scalar*intf.h']):continue
+   p=Path(directory)/name
    if p.resolve() not in seen:seen.add(p.resolve());files.append(p)
 rows=[]
 for p in files:
