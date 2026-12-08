@@ -1,10 +1,10 @@
-"""Inspect recent runtime errors belonging to the failed EP16 BS128 attempt."""
+"""Read bounded runtime errors for a saved EP16 attempt and locate retained HCCL records."""
 import argparse
 import json
 from pathlib import Path
 import re
 
-from run import ssh
+from run import DEPS, ssh
 
 PAYLOAD = r"""
 from collections import Counter
@@ -51,7 +51,24 @@ for _, path in sorted(candidates, reverse=True)[:64]:
                 samples.append(re.sub(r'[\x00-\x1f\x7f]', ' ', line[begin:end]))
 markers = re.findall(r'(?m)^.*(clock warmup completion: [0-9]+|set device: [0-9]+|'
                      r'EP16 QP allocation failed at default depth|open EP16 NDA provider: -?[0-9]+)',log_text)
-print(json.dumps(dict(controller=True, worker_codes=dict(Counter(markers)), candidate_logs=len(candidates),
+record_candidates=[]
+for base in (Path('/root'),Path(sys.argv[2])):
+    entries=[]
+    for pattern in ('*hccl*','*HCCL*','*qualification*'):
+        entries.extend(base.glob(pattern))
+    for entry in sorted(set(entries))[:24]:
+        files=[entry] if entry.is_file() else sorted(entry.glob('*.log'))+sorted(entry.glob('*.json'))+sorted(entry.glob('*.md'))+sorted(entry.glob('*.txt'))
+        for path in files[:6]:
+            if not path.is_file() or len(record_candidates)>=12:
+                continue
+            with path.open('rb') as stream:
+                head=stream.read(4000)
+                stream.seek(max(0,path.stat().st_size-12000))
+                tail=stream.read(12000)
+            chosen=[line.strip()[-220:] for line in (head+tail).decode(errors='replace').splitlines()
+                    if re.search(r'HCCL|hccl|CANN|driver|firmware|90\.90\.93\.188|PASSED|PASS|rank|device',line)]
+            record_candidates.append(dict(path=str(path),bytes=path.stat().st_size,excerpts=chosen[-4:]))
+print(json.dumps(dict(controller=True, qualification_record_candidates=record_candidates, worker_codes=dict(Counter(markers)), candidate_logs=len(candidates),
     worker_logs=scanned, runtime_counts=dict(counts.most_common(10)), runtime_examples=samples,
     controller_errors=[x.strip()[:190] for x in controller_text.splitlines()
                        if 'Error:' in x][-2:]),separators=(',',':')))
@@ -64,10 +81,15 @@ def main():
     args = json.loads(parser.parse_args().args_file.read_text())
     assert re.fullmatch('[a-f0-9]{40}', args['revision'])
     assert type(args['attempt']) is int and 1 <= args['attempt'] <= 99
-    path = (f'/root/ubx-ep16-hybrid-{args["revision"][:12]}'
-            f'/bs128-full-rdma25-{args["attempt"]}')
-    result = ssh(['python3', '-', path], 'directed-qp-runtime.log', timeout=50, data=PAYLOAD.encode())
-    print(json.dumps(dict(ssh_exit=result.returncode,
+    bs,percent,mode=args.get('bs',128),args.get('percent',25),args.get('profile_mode','full')
+    assert type(bs) is int and bs in (32,64,128,256,512)
+    assert type(percent) in (int,float) and 0<=percent<=50
+    assert mode in ('full','core-total')
+    path = (f'/root/ubx-ep16-hybrid-{args["revision"][:12]}' + ('-core-total' if mode=='core-total' else '')
+            + f'/bs{bs}-{mode}-rdma{percent}-{args["attempt"]}')
+    result = ssh(['python3', '-', path, DEPS], 'directed-qp-runtime.log', timeout=60, data=PAYLOAD.encode())
+    assert result.returncode==0, 'saved runtime evidence SSH failed'
+    print(json.dumps(dict(revision=args['revision'],bs=bs,percent=percent,profile_mode=mode,attempt=args['attempt'],ssh_exit=result.returncode,
                           evidence=json.loads(result.stdout) if not result.returncode else None),
                      separators=(',',':')))
 
