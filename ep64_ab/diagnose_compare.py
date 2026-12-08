@@ -2,7 +2,7 @@ import pathlib,json,logging
 from run_pod94_99 import parse_9499_hosts,ssh_exec
 logging.disable(logging.CRITICAL)
 root=pathlib.Path.cwd().resolve(); rows=[]
-for p in (root/'runs'/'compare-bs256'/'2'/'execution').glob('*.log'):
+for p in (root/'runs'/'compare-bs256'/'3'/'execution').glob('*.log'):
  text=p.read_text(errors='replace')[-5000:]
  rows.append({'file':p.name,'errors':[l[:300] for l in text.splitlines() if any(k in l.lower() for k in ('assert','error','failed','traceback','busy','indeterminate'))][-8:]})
 print(json.dumps({'bridge_execution':rows}))
