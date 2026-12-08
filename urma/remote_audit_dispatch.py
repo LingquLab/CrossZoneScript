@@ -4,6 +4,7 @@ import hashlib
 import json
 from pathlib import Path
 import re
+import shutil
 import subprocess
 
 
@@ -44,6 +45,8 @@ report['generator_present']=shutil.which('mindcluster-tools') is not None
 print(json.dumps(report))
 '''
 report = dict(status='OBSERVED', npu_test_run=False, occupancy_checked=True)
+report['host_rootinfo_present'] = Path('/etc/hccl_rootinfo.json').is_file()
+report['host_generator_present'] = shutil.which('mindcluster-tools') is not None
 with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
     report['devices'] = list(pool.map(occupancy, range(8)))
 report['all_idle'] = all(row['state'] == 'idle' for row in report['devices'])
