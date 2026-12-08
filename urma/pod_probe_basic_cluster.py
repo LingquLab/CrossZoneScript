@@ -5,24 +5,28 @@ import ipaddress
 import json
 from pathlib import Path
 
-from native_ssh_probe import probe, read_credentials
+from native_ssh_probe import ProbeError, probe, read_credentials
 
 
 def main(args):
     _,_,_,allowed=read_credentials(args['credential_file'],args['host'])
     assert len(allowed)==8
     hosts=[args['host']]+sorted(allowed-{args['host']},key=ipaddress.ip_address)
+    targets=set(args.get('hosts',hosts))
+    assert targets and targets <= allowed
     def one(item):
         node,host=item
         row={'node':node,'host':host}
         try:
             data=probe(dict(host=host,credential_file=args['credential_file'],remote_script='remote_basic_node.py'))
             row.update(data)
+        except ProbeError as exc:
+            row.update(status='FAIL',reason=str(exc))
         except Exception as exc:
             row.update(status='FAIL',error_type=type(exc).__name__)
         return row
     with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
-        nodes=list(pool.map(one,enumerate(hosts)))
+        nodes=list(pool.map(one,[(i,host) for i,host in enumerate(hosts) if host in targets]))
     report={'scope':'read-only same-group container inventory; no NPU operations','nodes':nodes}
     Path('basic-cluster-inventory.json').write_text(json.dumps(report,indent=2))
     print(json.dumps(report))
