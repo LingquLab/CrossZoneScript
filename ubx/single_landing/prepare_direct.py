@@ -10,8 +10,10 @@ parser = argparse.ArgumentParser()
 parser.add_argument('--args-file', type=Path, required=True)
 cfg = json.loads(parser.parse_args().args_file.read_text(encoding='utf-8'))
 revision = cfg['revision']
-assert revision == '9d830aaae91cd01362568bde982f418c77f686cc'
-namespace = Path('ep32-localdirect-' + revision[:7]).resolve()
+families = {'9d830aaae91cd01362568bde982f418c77f686cc': 'localdirect',
+            '8931082837817b6d0ff5c3b5a77b8e43cc465221': 'bitmap'}
+family = families[revision]
+namespace = Path('ep32-' + family + '-' + revision[:7]).resolve()
 namespace.mkdir(exist_ok=True)
 status = namespace / 'prepare-state.json'
 assert not status.exists(), 'Inspect the existing preparation receipt before repeating'
@@ -49,8 +51,8 @@ try:
     save()
     for host in ('90.90.93.188', '90.90.93.79'):
         root = command(host + '-mkdir', ['ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=8',
-                       'root@' + host, 'mktemp -d /root/ubx-ep32-localdirect-' + revision[:7] + '.XXXXXXXX'], 20).decode().strip()
-        assert root.startswith('/root/ubx-ep32-localdirect-' + revision[:7] + '.')
+                       'root@' + host, 'mktemp -d /root/ubx-ep32-' + family + '-' + revision[:7] + '.XXXXXXXX'], 20).decode().strip()
+        assert root.startswith('/root/ubx-ep32-' + family + '-' + revision[:7] + '.')
         record['hosts'][host] = {'root': root, 'dependency_root': prior['hosts'][host]['root']}
         save()
         command(host + '-upload', ['scp', '-o', 'BatchMode=yes', str(archive), 'root@' + host + ':' + root + '/'], 90)
