@@ -9,7 +9,9 @@ ARCHIVE = '/mnt/share/t00953803/EP64-pr22-pr23-ahxv9Ney/pr22-timer1.tar.gz'
 
 def main():
     args = options()
-    assert set(args) == {'action'} and args['action'] == 'inventory'
+    assert set(args) <= {'action', 'timer'} and args.get('action') == 'inventory'
+    assert type(args.get('timer', 1)) is int and args.get('timer', 1) in (0, 1)
+    target = str(Path(ARCHIVE).with_name('pr22-timer0.tar.gz')) if args.get('timer', 1) == 0 else ARCHIVE
     saved = folder('archive-inventory')
     code = r'''import csv,datetime,io,json,tarfile
 from pathlib import Path
@@ -55,7 +57,7 @@ except Exception as exc:
     result['reason']=str(exc)[:180] if isinstance(exc,AssertionError) else 'archive_inventory_failed'
 print(json.dumps(result))
 '''
-    report = remote(HOSTS[0], 'ARCHIVE=' + repr(ARCHIVE) + '\n' + code, saved, 150)
+    report = remote(HOSTS[0], 'ARCHIVE=' + repr(target) + '\n' + code, saved, 150)
     report['saved_report'] = str(saved / 'result.json')
     (saved / 'result.json').write_text(json.dumps(report, indent=2), encoding='utf-8')
     print(json.dumps(report))
