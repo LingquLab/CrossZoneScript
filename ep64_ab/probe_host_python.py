@@ -6,7 +6,7 @@ u,entries=parse_9499_hosts()
 code=r'''
 import pathlib,shutil,subprocess,json
 paths=set(filter(None,[shutil.which('python3'),shutil.which('python')]))
-for pattern in ['/usr/local/python*/bin/python3','/opt/conda/bin/python','/opt/conda/envs/*/bin/python','/root/miniconda3/bin/python','/root/miniconda3/envs/*/bin/python','/root/anaconda3/envs/*/bin/python','/usr/local/bin/python3','/usr/bin/python3']:
+for pattern in ['/usr/local/python*/bin/python3','/mnt/share/*/bin/python','/mnt/share/*/*/bin/python','/mnt/share/*/*/*/bin/python','/mnt/share/*/*/*/bin/python3','/opt/*/bin/python','/root/*/envs/*/bin/python','/opt/conda/bin/python','/opt/conda/envs/*/bin/python','/root/miniconda3/bin/python','/root/miniconda3/envs/*/bin/python','/root/anaconda3/envs/*/bin/python','/usr/local/bin/python3','/usr/bin/python3']:
  import glob
  paths.update(glob.glob(pattern))
 rows=[]
