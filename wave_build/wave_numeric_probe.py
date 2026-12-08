@@ -80,6 +80,20 @@ def inbox_probe(torch, adapter, reference, handle, args, rank):
     report=dict(rank=rank,epoch=epochs[0],bank=bank,allocated_jettys=adapter.wave._prepared.allocated_jettys,
                 active_jettys=adapter.wave._prepared.active_jettys,inputs=rows)
     (Path(args.output)/('rank-'+str(rank))/'wave-inbox-diagnostic.json').write_text(json.dumps(report,allow_nan=False))
+    if 'compute-trace' in str(args.output):
+        raw=read(base+control+1536*1024,4736)
+        destination,count=struct.unpack_from('<QI',raw,128)
+        stages=[]
+        def safe(values):return [v if math.isfinite(v) else None for v in values]
+        for k in range(min(count,8)):
+            at=256+k*512
+            stages.append(dict(k=k,weight=struct.unpack_from('<f',raw,at+192)[0],
+                input_bf16=safe(torch.frombuffer(raw[at:at+32],dtype=torch.bfloat16).float().tolist()[:8]),
+                cast_fp32=safe(struct.unpack_from('<8f',raw,at+64)),
+                sum_fp32=safe(struct.unpack_from('<8f',raw,at+128))))
+        trace=dict(rank=rank,destination=destination,count=count,compute_stages=stages,
+            final_bf16=safe(torch.frombuffer(raw[4608:4640],dtype=torch.bfloat16).float().tolist()[:8]))
+        (Path(args.output)/('rank-'+str(rank))/'compute-trace-diagnostic.json').write_text(json.dumps(trace,allow_nan=False))
 
 def output_probe(torch, actual, expected, args, rank, adapter=None, reference=None, handle=None):
     report=dict(rank=rank,output=metrics(torch,actual,expected))
