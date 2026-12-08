@@ -1,7 +1,7 @@
 import json,pathlib,logging
 from run_pod94_99 import parse_9499_hosts,ssh_exec
 logging.disable(logging.CRITICAL)
-root=pathlib.Path.cwd()/'runs'/'multibs-precision-then-perf'/'1'/'execution'
+root=pathlib.Path.cwd()/'runs'/'multibs-precision-then-perf'/'2'/'execution'
 report={'completed_phases':[],'execution_errors':[]}
 p=root/'stdout.log'
 if p.exists():
