@@ -15,6 +15,9 @@ parser.add_argument('--args-file', required=True, type=Path)
 args = json.loads(parser.parse_args().args_file.read_text(encoding='utf-8'))
 revision = args['revision']
 assert re.fullmatch('[a-f0-9]{40}', revision)
+expected_off = args.get('expected_off_sha256', '')
+assert not expected_off or re.fullmatch('[a-f0-9]{64}', expected_off)
+merged_send = '1' if args.get('merged_tail_send', False) else '0'
 key = Path(args['key'])
 assert key.is_file()
 os.environ.update(GIT_TERMINAL_PROMPT='0', GCM_INTERACTIVE='never', MSYS2_ARG_CONV_EXCL='*')
@@ -37,7 +40,7 @@ with (workspace / 'prepare.log').open('wb') as log:
         run([*ssh, 'test ! -e ' + shlex.quote(remote_archive) + ' && cat > ' + shlex.quote(remote_archive)],
             150, stdin=stream)
     with (Path(__file__).parent / 'profile_build.sh').open('rb') as stream:
-        output = run([*ssh, 'bash -s -- ' + shlex.quote(args['root']) + ' ' + shlex.quote(revision)],
+        output = run([*ssh, shlex.join(['bash', '-s', '--', args['root'], revision, expected_off, merged_send])],
                      1000, stdin=stream)
 result = json.loads(output.decode().splitlines()[-1])
 assert result['revision'] == revision and result['profile_off_byte_identical']

@@ -151,6 +151,8 @@ def analyze(folder, peer_bytes):
     assert {lane.stream_id for lane in lanes} == {(rank << 16) | core for rank in range(8) for core in range(8)}
     detailed = []
     expected_tiles = 2 if peer_bytes > 32768 else 1
+    send_tile_bytes = 33280 if peer_bytes == 33280 and manifest.get('merged_tail_send', False) else 32768
+    expected_send_tiles = (peer_bytes + send_tile_bytes - 1) // send_tile_bytes
     stage_names = ('send_all', 'restore_setup', 'receive_all', 'send_load', 'send_store',
                    'ready_wait', 'marker_sample', 'ready_reduce', 'receive_load', 'output_restore')
     for lane in lanes:
@@ -167,13 +169,15 @@ def analyze(folder, peer_bytes):
         tiles = []
         for tile in range(expected_tiles):
             samples = [s for s in lane.samples if s.instance_id == tile]
-            row = {'tile': tile, 'bytes': min(32768, peer_bytes - tile * 32768)}
+            row = {'tile': tile, 'bytes': min(32768, peer_bytes - tile * 32768),
+                   'send_bytes': min(send_tile_bytes, peer_bytes - tile * send_tile_bytes) if tile < expected_send_tiles else 0}
             for name in ('send_load', 'send_store', 'ready_wait', 'marker_sample', 'ready_reduce', 'receive_load', 'output_restore'):
                 values = [s for s in samples if s.name == name]
-                if lane.core != 0 or name.startswith('send_'):
+                expected = tile < expected_send_tiles if name.startswith('send_') else lane.core != 0
+                if expected:
                     assert values, f'Missing {name} on rank {lane.rank} lane {lane.core} tile {tile}'
                 if name not in ('marker_sample', 'ready_reduce'):
-                    assert len(values) == (1 if lane.core != 0 or name.startswith('send_') else 0)
+                    assert len(values) == int(expected)
                 row[name] = {'cycles': sum(s.raw_end-s.raw_start for s in values), 'intervals': len(values)}
             assert row['marker_sample']['intervals'] == row['ready_reduce']['intervals']
             assert row['marker_sample']['intervals'] in ((1, 2) if lane.core != 0 else (0,))
@@ -186,7 +190,8 @@ def analyze(folder, peer_bytes):
                      'share': distribution(lane['stages'][name]['share'] for lane in remote)} for name in stage_names}
     tiles = []
     for tile in range(expected_tiles):
-        row = {'tile': tile, 'bytes': min(32768, peer_bytes - tile * 32768)}
+        row = {'tile': tile, 'bytes': min(32768, peer_bytes - tile * 32768),
+               'send_bytes': min(send_tile_bytes, peer_bytes - tile * send_tile_bytes) if tile < expected_send_tiles else 0}
         for name in ('send_load', 'send_store', 'ready_wait', 'marker_sample', 'ready_reduce', 'receive_load', 'output_restore'):
             row[name] = {'nominal_us': distribution(lane['tiles'][tile][name]['cycles'] / 1000 for lane in remote),
                          'intervals': distribution(lane['tiles'][tile][name]['intervals'] for lane in remote)}

@@ -3,6 +3,8 @@
 set -eo pipefail
 root=$1
 revision=$2
+expected_off=${3:-}
+merged_send=${4:-0}
 source /usr/local/Ascend/ascend-toolkit/set_env.sh
 export ASCEND_HOME_PATH=${ASCEND_HOME_PATH:-/usr/local/Ascend/ascend-toolkit/latest}
 export ASCEND_DRIVER_PATH=${ASCEND_DRIVER_PATH:-/usr/local/Ascend/driver}
@@ -30,7 +32,7 @@ nice -n 15 cmake -S "$task/source" -B "$task/off-build" "${common[@]}" \
     -DTILEXR_BUILD_UNITEST=OFF -DTILEXR_COLLECTIVES_ENABLE_PROFILING=OFF >"$task/off-configure.log" 2>&1
 nice -n 15 cmake --build "$task/off-build" --target tilexr_alltoall_mem_sentinel_kernel \
     --parallel 2 >"$task/off-build.log" 2>&1
-python3 - "$root" "$revision" "$task" <<'PY'
+python3 - "$root" "$revision" "$task" "$expected_off" "$merged_send" <<'PY'
 import hashlib
 import json
 from pathlib import Path
@@ -41,13 +43,15 @@ task = root / sys.argv[3]
 install = task / 'install'
 sha = lambda p: hashlib.sha256(p.read_bytes()).hexdigest()
 off = task / 'off-build/src/collectives/tilexr_alltoall_mem_sentinel_kernel.o'
-original = json.loads((root / 'manifest.json').read_text())['files']['candidate']['kernel_sha256']
+original = sys.argv[4] or json.loads((root / 'manifest.json').read_text())['files']['candidate']['kernel_sha256']
 assert sha(off) == original, 'Profiling OFF kernel differs from the original tested kernel'
 kernel = next(install.rglob('tilexr_alltoall_mem_sentinel_kernel.o'))
 worker = next(install.rglob('tilexr_unitest_worker'))
 mapping = install / 'share/tilexr/profiling/tilexr_alltoall_mem_sentinel.mapping.json'
 assert sha(kernel) != original and mapping.is_file()
+assert sys.argv[5] in ('0', '1')
 result = {'revision': sys.argv[2], 'root': str(task), 'source': str(task / 'source'),
+          'merged_tail_send': sys.argv[5] == '1', 'profile_off_kernel': str(off),
           'install': str(install), 'profile_off_byte_identical': True, 'profile_off_sha256': sha(off),
           'artifacts': {name: {'path': str(path), 'sha256': sha(path)}
                         for name, path in [('kernel', kernel), ('worker', worker), ('mapping', mapping)]},

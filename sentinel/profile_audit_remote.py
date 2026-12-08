@@ -11,7 +11,8 @@ import time
 root = Path(sys.argv[1]).resolve()
 manifest = json.loads((root / 'manifest.json').read_text())
 assert manifest['revision'] == sys.argv[2] and manifest['profile_off_byte_identical']
-assert manifest['profile_off_sha256'] == '28851ec316b61bbb120f398722d09aa298c6a81c97b9fdb256d82581e1ee907e'
+off = Path(manifest.get('profile_off_kernel', str(root / 'off-build/src/collectives/tilexr_alltoall_mem_sentinel_kernel.o')))
+assert hashlib.sha256(off.read_bytes()).hexdigest() == manifest['profile_off_sha256']
 for artifact in manifest['artifacts'].values():
     assert hashlib.sha256(Path(artifact['path']).read_bytes()).hexdigest() == artifact['sha256']
 install = Path(manifest['install'])
