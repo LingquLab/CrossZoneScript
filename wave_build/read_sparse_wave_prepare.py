@@ -20,6 +20,18 @@ if d['benchmark_receipt_exists']:
  if active and isinstance(active.get('pid'),int):active['process_exists']=(Path('/proc')/str(active['pid'])).exists()
  for value in b.get('correctness',{}).values():value.pop('model_errors',None)
  d['benchmark']=b
+ repair=root/'topology-restore-receipt.json'
+ if repair.is_file():d['topology_install']=json.loads(repair.read_text())
+ if b.get('status')=='FAIL' and b.get('post_occupancy'):
+  import datetime
+  start=datetime.datetime.fromisoformat(b['current_occupancy']['checked_at_utc']).timestamp()
+  end=datetime.datetime.fromisoformat(b['post_occupancy']['checked_at_utc']).timestamp()
+  files=sorted((p for p in Path('/root/shmem/log').glob('*.log') if start-5<=p.stat().st_mtime<=end+10),key=lambda p:p.stat().st_mtime,reverse=True)
+  evidence=[]
+  for path in files[:4]:
+   errors=[s[:600] for s in path.read_text(errors='replace').splitlines() if 'error' in s.lower() or 'fail' in s.lower()]
+   if errors:evidence.append(dict(file=path.name,first_errors=errors[:4]))
+  d['shmem_errors']=evidence
 print(json.dumps(d,separators=(',',':')))
 '''
 q=subprocess.run([*find_ssh('90.90.93.81'),'python3 -'],input=CODE,capture_output=True,text=True,timeout=90)
