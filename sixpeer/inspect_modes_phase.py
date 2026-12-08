@@ -21,7 +21,6 @@ print(json.dumps(result))
 p=subprocess.run([*find_ssh('90.90.93.188'),'python3 -'],input=remote,text=True,capture_output=True,timeout=100)
 assert p.returncode==0,'Read-only phase inspection failed'
 result=json.loads(p.stdout)
-base=Path.cwd().parents[3] if False else Path.cwd()
 # Read only the matching saved bridge error, without replaying its command.
 for candidate in [Path('runs/peer-modes-formal-4k/1/execution/modes-a-4096.stderr'),Path('../../../peer-modes-formal-4k/1/execution/modes-a-4096.stderr')]:
  if candidate.is_file():result['saved_error']=candidate.read_text(errors='replace').splitlines()[-8:]
