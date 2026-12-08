@@ -2,7 +2,13 @@
 import hashlib,json,os,shlex,shutil,subprocess,sys,time
 from pathlib import Path
 cfg=json.loads(sys.argv[1]);root=Path(cfg['root'])
-state=dict(host=cfg['host'],bs=cfg['bs'],root=str(root),device_launch=False,status='PREPARING',checks=[],runtimes={})
+receipt=root/'prepare-receipt.json'
+state=json.loads(receipt.read_text()) if receipt.is_file() else dict(host=cfg['host'],bs=cfg['bs'],root=str(root),device_launch=False,status='PREPARING',checks=[],runtimes={})
+if state['status']=='PREPARED':
+ print(json.dumps(state,separators=(',',':')));sys.exit(0)
+if receipt.is_file() and not (root/'prepare-receipt-before-import-repair.json').exists():
+ (root/'prepare-receipt-before-import-repair.json').write_text(receipt.read_text())
+def completed(phase):return any(c['phase']==phase and c['exit_code']==0 for c in state['checks'])
 def save():(root/'prepare-receipt.json').write_text(json.dumps(state,indent=2))
 def run(name,argv,timeout=1500):
  save();log=root/(name+'.log');start=time.monotonic()
@@ -28,18 +34,18 @@ try:
    dest=tp/name
    if dest.is_dir() and not any(dest.iterdir()):dest.rmdir()
    if not dest.exists() and (donor/name).is_dir():dest.symlink_to(donor/name,target_is_directory=True)
-  wheels=root/(version+'-wheels');wheels.mkdir()
-  run(version+'-wheel',shell([py,'-m','pip','wheel','--no-deps','--no-build-isolation','--no-cache-dir','--wheel-dir',wheels,'.'],src),1500)
+  wheels=root/(version+'-wheels');wheels.mkdir(exist_ok=True)
+  if not completed(version+'-wheel'):run(version+'-wheel',shell([py,'-m','pip','wheel','--no-deps','--no-build-isolation','--no-cache-dir','--wheel-dir',wheels,'.'],src),1500)
   found=list(wheels.glob('*.whl'));assert len(found)==1
   runtime=root/(version+'-runtime')
-  run(version+'-venv',[py,'-m','venv','--system-site-packages',runtime],120)
+  if not completed(version+'-venv'):run(version+'-venv',[py,'-m','venv','--system-site-packages',runtime],120)
   rp=runtime/'bin/python'
   sites=json.loads(subprocess.check_output([py,'-c','import json,site;print(json.dumps(site.getsitepackages()))'],text=True))
   dest=Path(subprocess.check_output([rp,'-c','import site;print(site.getsitepackages()[0])'],text=True).strip())
   (dest/'donor-dependencies.pth').write_text('\n'.join(sites)+'\n')
-  run(version+'-install',shell([rp,'-m','pip','install','--no-index','--no-deps',found[0]]),120)
+  run(version+'-install-isolated',shell([rp,'-m','pip','install','--no-index','--no-deps','--ignore-installed',found[0]]),120)
   # Public symbol loading only; do not create Runtime, set an NPU, or allocate tensors.
-  probe='import torch,torch_npu; from deep_ep._native import require_native; n=require_native("benchmark preparation"); assert not torch.npu.is_initialized(); assert hasattr(n,"dispatch_low_latency"); assert hasattr(n,"combine_low_latency"); '
+  probe='import torch,torch_npu,deep_ep,sysconfig; from pathlib import Path; assert Path(deep_ep.__file__).resolve().parent == Path(sysconfig.get_path("purelib"))/"deep_ep", "Installed package resolves outside isolated runtime"; from deep_ep._native import require_native; n=require_native("benchmark preparation"); assert not torch.npu.is_initialized(); assert hasattr(n,"dispatch_low_latency"); assert hasattr(n,"combine_low_latency"); '
   if version=='wave':probe+='assert hasattr(n,"prepare_ep16_wave"); '
   probe+='print("CPU_IMPORT_PASS")'
   run(version+'-cpu-import',shell([rp,'-c',probe],root),90)
