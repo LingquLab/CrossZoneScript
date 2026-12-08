@@ -1,6 +1,6 @@
 """只读分析用户指定的绿区性能归档；不提取或执行归档代码。"""
 import json
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 from common import HOSTS, folder, options, remote
 
@@ -11,7 +11,7 @@ def main():
     args = options()
     assert set(args) <= {'action', 'timer'} and args.get('action') == 'inventory'
     assert type(args.get('timer', 1)) is int and args.get('timer', 1) in (0, 1)
-    target = str(Path(ARCHIVE).with_name('pr22-timer0.tar.gz')) if args.get('timer', 1) == 0 else ARCHIVE
+    target = str(PurePosixPath(ARCHIVE).with_name('pr22-timer0.tar.gz')) if args.get('timer', 1) == 0 else ARCHIVE
     saved = folder('archive-inventory')
     code = r'''import csv,datetime,io,json,tarfile
 from pathlib import Path
