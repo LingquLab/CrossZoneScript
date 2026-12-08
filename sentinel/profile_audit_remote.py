@@ -86,6 +86,7 @@ for label, point in sorted(state.items()):
                  'stages': {name: value['nominal_us']['median'] for name, value in point['stages'].items()},
                  'shares': {name: value['share']['median'] for name, value in point['stages'].items()},
                  'tiles': [{'tile': tile['tile'], 'bytes': tile['bytes'],
+                            'send_bytes': tile.get('send_bytes', tile['bytes']),
                             'stages': {name: value['nominal_us']['median'] for name, value in tile.items() if isinstance(value, dict)}}
                            for tile in point['tiles']]})
 print(json.dumps({'status': 'audited', 'revision': manifest['revision'], 'points': len(rows),
