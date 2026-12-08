@@ -29,7 +29,7 @@ def main(args):
         if not args.get('reuse_staged',False):
             report['active_stage']='build'
             with (work/'build.log').open('w') as output,contextlib.redirect_stdout(output):
-                code=pod_prepare_dispatch.main(dict(common,sdk_revision=args['sdk_revision']))
+                code=pod_prepare_dispatch.main(dict(common,container='deepep_test_zzy',sdk_revision=args['sdk_revision']))
             assert code==0,'BUILD_FAILED'
             report['active_stage']='stage'
             with (work/'stage.log').open('w') as output,contextlib.redirect_stdout(output):
