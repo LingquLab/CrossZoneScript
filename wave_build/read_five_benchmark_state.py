@@ -26,7 +26,7 @@ def read(pair):
  host,bs=pair;root='/root/deepep-build-validation/ep16-five-bench-f2d2240-host'+host.rsplit('.',1)[1]+'-bs'+str(bs)+'-v1'
  q=subprocess.run([*find_ssh(host),'python3 -'],input='ROOT='+repr(root)+'\n'+CODE,capture_output=True,text=True,timeout=60)
  assert q.returncode==0,'Saved benchmark query failed'
- return dict(host=host,bs=bs,**json.loads(q.stdout))
+ d=json.loads(q.stdout);d.setdefault('host',host);d.setdefault('bs',bs);return d
 with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:rows=list(pool.map(read,[('90.90.93.81',128),('90.90.93.79',256),('90.90.93.188',512)]))
 text=json.dumps(dict(read_only=True,test_reexecuted=False,environments=rows),separators=(',',':'));assert len(text.encode())<24000
 print(text)
