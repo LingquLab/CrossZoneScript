@@ -161,12 +161,17 @@ def probe(args):
                     "ssh_exit_code": result.returncode, "server_auth_methods": sorted(methods),
                     "ssh_failure_category": classify_error(stderr) if result.returncode else None}
         remote_script = args.get("remote_script", "remote_environment.py")
-        if remote_script not in {"remote_environment.py", "remote_connectivity.py", "remote_container_readiness.py", "remote_container_compile.py", "remote_urma_loader_diagnostic.py", "remote_container_fix_loader.py"}:
+        if remote_script not in {"remote_environment.py", "remote_connectivity.py", "remote_container_readiness.py", "remote_container_compile.py", "remote_urma_loader_diagnostic.py", "remote_container_fix_loader.py", "remote_prepare_dispatch.py"}:
             raise ProbeError("REMOTE_SCRIPT_NOT_ALLOWED")
         remote = Path(__file__).with_name(remote_script).read_bytes()
+        if remote_script == "remote_prepare_dispatch.py":
+            revision = args["candidate_revision"]
+            if not re.fullmatch(r"[0-9a-f]{40}", revision):
+                raise ProbeError("CANDIDATE_REVISION_INVALID")
+            remote = ("TASK_REVISION = " + repr(revision) + "\n").encode() + remote
         try:
             result = subprocess.run(command, input=remote, capture_output=True, env=env,
-                                    timeout={"remote_container_readiness.py": 140, "remote_container_compile.py": 200, "remote_urma_loader_diagnostic.py": 90, "remote_container_fix_loader.py": 110}.get(remote_script, 70))
+                                    timeout={"remote_container_readiness.py": 140, "remote_container_compile.py": 200, "remote_urma_loader_diagnostic.py": 90, "remote_container_fix_loader.py": 110, "remote_prepare_dispatch.py": 1150}.get(remote_script, 70))
         except subprocess.TimeoutExpired:
             raise ProbeError("SSH_PROBE_TIMEOUT") from None
     if result.returncode:
@@ -175,7 +180,7 @@ def probe(args):
         observations = json.loads(result.stdout.decode("utf-8"))
     except (ValueError, UnicodeDecodeError):
         raise ProbeError("REMOTE_RESPONSE_NOT_JSON") from None
-    expected = {"remote_connectivity.py": "pod-connectivity-v1", "remote_container_readiness.py": "pod-container-readiness-v1", "remote_container_compile.py": "pod-container-compile-v1", "remote_urma_loader_diagnostic.py": "pod-urma-loader-v1", "remote_container_fix_loader.py": "pod-container-loader-fix-v1"}.get(remote_script, "urma-read-environment-v1")
+    expected = {"remote_connectivity.py": "pod-connectivity-v1", "remote_container_readiness.py": "pod-container-readiness-v1", "remote_container_compile.py": "pod-container-compile-v1", "remote_urma_loader_diagnostic.py": "pod-urma-loader-v1", "remote_container_fix_loader.py": "pod-container-loader-fix-v1", "remote_prepare_dispatch.py": "pod-dispatch-prepare-v1"}.get(remote_script, "urma-read-environment-v1")
     if not isinstance(observations, dict) or observations.get("probe") != expected:
         raise ProbeError("REMOTE_RESPONSE_UNEXPECTED")
     return {"status": "CONNECTED", "host": host, "ssh_client": str(ssh), "environment": observations}
