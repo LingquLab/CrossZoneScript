@@ -3,7 +3,7 @@ import json
 import subprocess
 
 QUERY = r'''
-import hashlib, json, os, pathlib, subprocess, tarfile
+import hashlib, json, os, pathlib, shutil, subprocess, tarfile
 
 root = pathlib.Path('/workspace/tilexr-dispatch-86d5-' + REVISION[:12])
 root.mkdir(exist_ok=True)
@@ -51,9 +51,19 @@ try:
                 destination.symlink_to(target, target_is_directory=True)
         env['ASCEND_DRIVER_PATH'] = str(shim)
     install = root / 'install'
-    step('sdk_configure', ['cmake', '-S', str(source), '-B', str(root / 'build/sdk'), '-DCMAKE_INSTALL_PREFIX=' + str(install), '-DTILEXR_BUILD_UNITEST=OFF', '-DTILEXR_BUILD_EP=OFF', '-DBUILD_TESTING=OFF', '-DTILEXR_BUILD_DIAGNOSTICS=ON', '-DTILEXR_DIAGNOSTICS_SOC_TYPE=Ascend950'], timeout=90)
-    step('sdk_build', ['cmake', '--build', str(root / 'build/sdk'), '-j', '4'], timeout=360)
-    step('sdk_install', ['cmake', '--install', str(root / 'build/sdk')], timeout=30)
+    if SDK_REVISION:
+        previous = pathlib.Path('/workspace/tilexr-dispatch-86d5-' + SDK_REVISION[:12])
+        previous_report = json.loads((previous / 'prepare-report.json').read_text())
+        assert previous_report['status'] == 'PASS' and previous_report['verified_revision'] == SDK_REVISION
+        report['active_stage'] = 'sdk_reuse'
+        shutil.copytree(previous / 'install', install, symlinks=True, dirs_exist_ok=True)
+        report['steps']['sdk_reuse'] = 0
+        report['sdk_source_revision'] = SDK_REVISION
+        save()
+    else:
+        step('sdk_configure', ['cmake', '-S', str(source), '-B', str(root / 'build/sdk'), '-DCMAKE_INSTALL_PREFIX=' + str(install), '-DTILEXR_BUILD_UNITEST=OFF', '-DTILEXR_BUILD_EP=OFF', '-DBUILD_TESTING=OFF', '-DTILEXR_BUILD_DIAGNOSTICS=ON', '-DTILEXR_DIAGNOSTICS_SOC_TYPE=Ascend950'], timeout=90)
+        step('sdk_build', ['cmake', '--build', str(root / 'build/sdk'), '-j', '4'], timeout=360)
+        step('sdk_install', ['cmake', '--install', str(root / 'build/sdk')], timeout=30)
     env['TILEXR_INSTALL'] = str(install)
     env['LD_LIBRARY_PATH'] = str(install / 'lib') + ':' + str(install / 'lib64') + ':' + env.get('LD_LIBRARY_PATH', '')
     step('bench_configure', ['cmake', '-S', str(source / 'tools/urma_coalesce_bench'), '-B', str(root / 'build/urma_sgl'), '-DASCEND_HOME_PATH=' + env['ASCEND_HOME_PATH'], '-DTILEXR_INSTALL=' + str(install)], timeout=60)
@@ -68,6 +78,8 @@ try:
         (logs / (name + '-ldd.log')).write_text(p.stdout + p.stderr)
         assert p.returncode == 0 and 'not found' not in p.stdout
     step('base_dry_run', ['python3', str(source / 'tools/urma_coalesce_bench/run_dispatch.py'), '--build', str(root / 'build/urma_sgl'), '--output', str(root / 'results/base'), '--nodes', '8', '--node-index', '0', '--comm-ip', '141.61.94.99', '--directions', 'write', '--bs', '32', '64', '128', '256', '512', '1024', '--row-bytes', '5120', '5280', '10240', '--qps', '8:8', '16:8', '--batches', '8', '--mesh-transports', 'urma', 'mem', '--dry-run'])
+    step('round_configuration', ['python3', '-c', 'import sys,json; sys.path.insert(0,' + repr(str(source / 'tools/urma_coalesce_bench')) + '); import run; assert run.DISPATCH_WARMUP==5 and run.DISPATCH_SAMPLES==5; print(json.dumps(dict(warmup=run.DISPATCH_WARMUP,samples=run.DISPATCH_SAMPLES)))'])
+    report['rounds'] = json.loads((logs / 'round_configuration.log').read_text())
     matrix = [json.loads(line) for line in (logs / 'base_dry_run.log').read_text().splitlines()]
     report['base_cases'] = sum(len(item['cases']) for item in matrix)
     assert report['base_cases'] == 72 and len(matrix) == 2 and all(len(item['cases']) == 36 for item in matrix)
@@ -98,7 +110,7 @@ try:
     root = '/workspace/tilexr-dispatch-86d5-' + TASK_REVISION[:12]
     subprocess.run(['docker', 'exec', 'deepep_test_zzy', 'mkdir', '-p', root], check=True, capture_output=True, timeout=10)
     subprocess.run(['docker', 'cp', TASK_ARCHIVE, 'deepep_test_zzy:' + root + '/source.tar'], check=True, capture_output=True, timeout=45)
-    source = 'REVISION = ' + json.dumps(TASK_REVISION) + '\nARCHIVE = ' + json.dumps(root + '/source.tar') + '\nARCHIVE_SHA256 = ' + json.dumps(TASK_ARCHIVE_SHA256) + '\n' + QUERY
+    source = 'SDK_REVISION = ' + repr(TASK_SDK_REVISION) + '\nREVISION = ' + json.dumps(TASK_REVISION) + '\nARCHIVE = ' + json.dumps(root + '/source.tar') + '\nARCHIVE_SHA256 = ' + json.dumps(TASK_ARCHIVE_SHA256) + '\n' + QUERY
     p = subprocess.run(['docker', 'exec', '-i', 'deepep_test_zzy', 'python3', '-'],
                        input=source, capture_output=True, text=True, timeout=950)
     report = {'probe': 'pod-dispatch-prepare-v1', 'container_exit': p.returncode}

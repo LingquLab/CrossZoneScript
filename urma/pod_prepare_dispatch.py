@@ -48,6 +48,12 @@ def main(args):
         git(['checkout', '--detach', revision], repo)
         assert git(['rev-parse', 'HEAD'], repo) == revision
         report['tree'] = git(['rev-parse', 'HEAD^{tree}'], repo)
+        sdk_revision = args.get('sdk_revision')
+        if sdk_revision:
+            assert len(sdk_revision) == 40 and all(c in '0123456789abcdef' for c in sdk_revision)
+            git(['fetch', '--depth', '1', 'origin', sdk_revision], repo)
+            assert not git(['diff', sdk_revision, revision, '--', 'CMakeLists.txt', 'src', 'include', 'cmake', '3rdparty'], repo)
+            report['sdk_source_revision'] = sdk_revision
         stage = 'submodules'
         git(['submodule', 'update', '--init', '--depth', '1', '3rdparty/spdlog', '3rdparty/picojson'], repo, 300)
         archive = work / 'source.tar'
@@ -103,7 +109,7 @@ def main(args):
             stage = 'container_compile'
             assert args['container'] == 'deepep_test_zzy'
             body = Path(__file__).with_name('remote_prepare_dispatch.py').read_text()
-            script = 'TASK_REVISION = ' + repr(revision) + '\nTASK_ARCHIVE = ' + repr(remote + '/source.tar') + '\nTASK_ARCHIVE_SHA256 = ' + repr(sha) + '\n' + body
+            script = 'TASK_SDK_REVISION = ' + repr(sdk_revision) + '\nTASK_REVISION = ' + repr(revision) + '\nTASK_ARCHIVE = ' + repr(remote + '/source.tar') + '\nTASK_ARCHIVE_SHA256 = ' + repr(sha) + '\n' + body
             report['remote'] = remote_exec(script, 1050)
             assert report['remote'].get('result', {}).get('status') == 'PASS'
         assert git(['status', '--porcelain', '--untracked-files=no'], repo) == ''
