@@ -1,4 +1,4 @@
-"""Run a serial full-profile matrix and verify saved MEM, RDMA and payload counts."""
+"""Run a serial profile matrix and verify traffic counts for successful full-profile cases."""
 import argparse
 import json
 from pathlib import Path
@@ -14,14 +14,19 @@ def main():
     cli.add_argument('--args-file',type=Path,required=True)
     path=cli.parse_args().args_file
     args=json.loads(path.read_text(encoding='utf-8'))
-    assert 1<=len(args['cases'])<=3 and all(mode=='full' for _,_,mode in args['cases'])
+    assert 1<=len(args['cases'])<=10
     run=subprocess.run([sys.executable,str(HERE/'run_profile_matrix.py'),'--args-file',str(path)],
-                       capture_output=True,timeout=5600)
+                       capture_output=True,timeout=18600)
     Path('checked-matrix-run.log').write_bytes(run.stdout+run.stderr)
     report=json.loads(run.stdout)
     cases=[[args['revision'],row['bs'],row['percent'],args['attempt']]
-           for row in report['results'] if row.get('passed')]
+           for row in report['results'] if row.get('passed') and row['profile_mode']=='full']
     cases.extend(args.get('saved_cases', []))
+    for row in report['results']:
+        if not row.get('passed') or row['profile_mode']!='full':
+            continue
+        for role,phase,samples in args.get('required_planning_stages', []):
+            assert row['planning_details'][role][phase][0]==samples, (row['bs'],role,phase)
     split={'results':[]}
     if cases:
         with tempfile.TemporaryDirectory(dir=Path.cwd()) as temporary:

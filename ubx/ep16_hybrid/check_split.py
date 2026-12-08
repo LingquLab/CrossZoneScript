@@ -107,7 +107,8 @@ def main():
     assert 1<=len(cases)<=6
     for revision,bs,percent,attempt in cases:
         assert re.fullmatch('[a-f0-9]{40}',revision)
-        assert bs in (128,256,512) and type(percent) is int and 0<=percent<=50
+        assert bs in (32,64,128,256,512) and type(percent) is int and 0<=percent<=50
+        assert bs>64 or percent==0
         assert type(attempt) is int and 1<=attempt<=99
     result=ssh(['python3','-',json.dumps(cases,separators=(',',':'))],
                'split-oracle-check.log',timeout=90,data=REMOTE.encode())
