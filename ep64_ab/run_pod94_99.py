@@ -449,6 +449,19 @@ def main():
     user, entries = parse_9499_hosts()
     ctrl_host, ctrl_pw = entries[0]
 
+    if action == "status":
+        cmd = (
+            f"ls -lt {shlex.quote(SHARE_ROOT)}/results/ 2>/dev/null | head -n 12; "
+            f"echo '---LATEST---'; "
+            f"lf=$(find {shlex.quote(SHARE_ROOT)}/results -name 'node00.log' -printf '%T@ %p\\n' 2>/dev/null | sort -nr | head -n 1 | awk '{{print $2}}'); "
+            f"echo \"LOG:$lf\"; "
+            f"if [ -n \"$lf\" ]; then tail -n 20 \"$lf\"; fi"
+        )
+        rc, out, err = ssh_exec(ctrl_host, user, ctrl_pw, ["bash", "-c", cmd], timeout=25)
+        lines = [re.sub(r'[<>|&$`"\'\r\t]+', ' ', l).strip()[:180] for l in (out + "\n" + err).splitlines() if l.strip()]
+        print(json.dumps({"status": "PASS", "npu_work_started": False, "lines": lines[-35:]}, ensure_ascii=False))
+        return 0
+
     if action == "stage_and_prepare":
         repo_url = options.get("repo_url", "https://github.com/WUHUastronaut/DeepGEMM-Ascend-public.git")
         upstream_url = options.get("upstream_url", "https://github.com/baimangmang3/DeepGEMM-Ascend-public.git")
