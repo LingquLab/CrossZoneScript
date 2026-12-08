@@ -77,7 +77,8 @@ def main():
                 row = dict(bs=size, passed=False, exit=proc.returncode,
                            build_status=evidence.get('build_status'), ssh_exit=evidence.get('ssh_exit'),
                            cleanup=evidence.get('cleanup', {}), phase=evidence.get('blocked_phase'),
-                           worker_codes=evidence.get('worker_codes', {}))
+                           worker_codes=evidence.get('worker_codes', {}),
+                           warmup_progress=evidence.get('warmup_progress'))
             else:
                 row = json.loads(proc.stdout)
                 assert row.pop('revision') == revision and all(row[k] == v for k, v in traffic.items())

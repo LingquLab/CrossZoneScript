@@ -128,6 +128,37 @@ import run_dispatch_ep16
 calibrate_local = run_dispatch_ep16.calibrate_local
 
 
+def monitor_warmup(gate_class, progress_path, warmup):
+    original = gate_class.arrive
+    progress = dict(completed_warmup_rounds=0, scheduled_clock_targets=0,
+                    pending_warmup_round=None)
+
+    def arrive(gate, row):
+        response = original(gate, row)
+        if row.get('node') != 0 or row.get('phase') not in ('clock_target', 'clock_warmup_completed'):
+            return response
+        if row['phase'] == 'clock_target':
+            progress['scheduled_clock_targets'] += 1
+        else:
+            progress['completed_warmup_rounds'] += 1
+        completed = progress['completed_warmup_rounds']
+        scheduled = progress['scheduled_clock_targets']
+        progress['pending_warmup_round'] = completed + 1 if completed < warmup and scheduled > completed else None
+        progress['last_control_phase'] = row['phase']
+        progress['sequence'] = row['sequence']
+        temporary = progress_path.with_suffix('.tmp')
+        temporary.write_text(json.dumps(progress), encoding='utf-8')
+        temporary.replace(progress_path)
+        return response
+
+    gate_class.arrive = arrive
+    return progress
+
+
+# 只在控制器记录全 rank 已完成的预热边界，不修改 Kernel 或设备计时。
+warmup_progress = monitor_warmup(run_dispatch_ep16.Gate, case / 'warmup-progress.json', 10)
+
+
 def calibrate_then_check_devices(args, nics):
     calibrate_local(args, nics)
     if wait_idle_seconds:
@@ -180,6 +211,7 @@ events = json.loads(encoded)['traceEvents']
 assert {event['pid'] for event in events if event['name']=='Round barrier'} == set(range(16))
 result = dict(
     revision=revision, bs=int(batch), cleanup=cleanup, profile_mode=profile_mode,
+    warmup_progress=warmup_progress,
     rank_mean_us=round(summary['rank_mean_us'], 3),
     round_max_mean_us=round(summary['round_rank_max_mean_us'], 3),
     round_max_p95_us=round(summary['round_rank_max_p95_us'], 3),

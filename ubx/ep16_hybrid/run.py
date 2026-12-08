@@ -86,6 +86,8 @@ result['blocked_phase']=('occupancy' if any(marker in body for marker in ('NPU o
                          else 'calibration' if 'clock calibration failed' in body else None)
 counts=root/(case+'-cleanup.json')
 if counts.exists():result['cleanup']=json.loads(counts.read_text())
+progress=root/case/'warmup-progress.json'
+if progress.is_file():result['warmup_progress']=json.loads(progress.read_text())
 print(json.dumps(result,separators=(',',':')))
 """
 

@@ -40,7 +40,11 @@ def main():
     traffic_ok=all(row['available'] and row['source_mem_mismatch_count']==0
                    and row['active_mismatch_count']==0 and row['counters']['samples']==384
                    and row['counters']['mismatches']==0 for row in split['results'])
-    output=dict(performance=report,split=split,traffic_checks_passed=traffic_ok)
+    output=dict(performance=report,split=split,traffic_checks_passed=traffic_ok,
+                traffic_checked_case_count=len(split['results']),
+                all_benchmarks_passed=all(row.get('passed',False) for row in report['results']),
+                failed_sizes=sorted({row['bs'] for row in report['results'] if row.get('passed') is False}),
+                skipped_case_count=sum(bool(row.get('skipped')) for row in report['results']))
     Path('checked-matrix-result.json').write_text(json.dumps(output,separators=(',',':')),encoding='utf-8')
     print(json.dumps(output,separators=(',',':')))
     return 0 if run.returncode==0 and traffic_ok else 1

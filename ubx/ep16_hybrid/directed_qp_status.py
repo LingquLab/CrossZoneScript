@@ -68,7 +68,9 @@ for bs in sizes:
                 'rank_mean_us', 'round_rank_max_mean_us', 'round_rank_max_p95_us',
                 'max_rank_start_skew_us')}
             perf.update(route_sha256=result['route_sha256'], passed=True)
-    rows.append(dict(bs=bs, performance=perf, case=case.is_dir(), workers=len(logs),
+    progress=case/'warmup-progress.json'
+    rows.append(dict(bs=bs, warmup_progress=json.loads(read(progress)) if progress.is_file() else None,
+                     performance=perf, case=case.is_dir(), workers=len(logs),
                      clocks=len(list(case.glob('clock-calibration/*.model'))),
                      summary=(case/'summary.json').is_file(),
                      trace=(case/'dispatch.last.trace.json').is_file(),
