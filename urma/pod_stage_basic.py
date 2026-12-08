@@ -9,6 +9,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import time
 
 from native_ssh_probe import find_ssh, read_credentials, classify_error
 
@@ -27,6 +28,14 @@ def main(args):
     assert known.is_file()
     remote='/tmp/tilexr-basic-cluster-86d5-'+revision[:12]
     body=Path(__file__).with_name('remote_stage_basic.py').read_text()
+    def execute(command, **kwargs):
+        for attempt in range(2):
+            result=subprocess.run(command,**kwargs)
+            auth_failed=result.returncode==255 and not result.stdout and classify_error(result.stderr.decode('utf-8','replace'))=='AUTHENTICATION_FAILED'
+            if attempt==0 and auth_failed:
+                time.sleep(5)
+                continue
+            return result
     def transport(node):
         host=hosts[node]
         user,_,port,approved=read_credentials(args['credential_file'],host)
@@ -46,7 +55,7 @@ def main(args):
         directory,env,options,user,host,port=transport(node)
         try:
             cfg=dict(revision=revision,node=node,action=action,seed=hosts[0],**(extra or {}))
-            p=subprocess.run([str(ssh),'-T',*options,'-p',str(port),user+'@'+host,'python3 -'],input=('CONFIG='+repr(cfg)+'\n'+body).encode(),capture_output=True,env=env,timeout=180)
+            p=execute([str(ssh),'-T',*options,'-p',str(port),user+'@'+host,'python3 -'],input=('CONFIG='+repr(cfg)+'\n'+body).encode(),capture_output=True,env=env,timeout=180)
             (work/(str(node)+'-'+action+'.log')).write_bytes(p.stdout+p.stderr)
             if p.returncode:
                 raise RuntimeError(classify_error(p.stderr.decode('utf-8','replace')))
@@ -62,7 +71,7 @@ def main(args):
                 paths=[user+'@'+host+':'+remote+'/cluster-bundle.tar.gz',str(work/'cluster-bundle.tar.gz')]
             else:
                 paths=[str(work/'cluster-bundle.tar.gz'),user+'@'+host+':'+remote+'/cluster-bundle.tar.gz']
-            p=subprocess.run([str(scp),'-q',*options,'-P',str(port),*paths],stdin=subprocess.DEVNULL,capture_output=True,env=env,timeout=120)
+            p=execute([str(scp),'-q',*options,'-P',str(port),*paths],stdin=subprocess.DEVNULL,capture_output=True,env=env,timeout=120)
             (work/(str(node)+'-copy.log')).write_bytes(p.stdout+p.stderr)
             if p.returncode:
                 raise RuntimeError(classify_error(p.stderr.decode('utf-8','replace')))
