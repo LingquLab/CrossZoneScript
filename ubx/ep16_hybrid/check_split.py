@@ -12,6 +12,7 @@ from pathlib import Path
 cases=json.loads(sys.argv[1])
 results=[]
 for revision,bs,percent,attempt in cases:
+    percent_x2=int(2*percent)
     root=Path('/root/ubx-ep16-hybrid-'+revision[:12])
     case=root/f'bs{bs}-full-rdma{percent}-{attempt}'
     trace=case/'dispatch.last.trace.json'
@@ -56,7 +57,7 @@ for revision,bs,percent,attempt in cases:
                 two=[expert for expert in valid if ((expert//24)^rank)&2 and expert//24//4!=rank//4]
                 before=candidates
                 candidates+=bool(two)
-                selected=candidates*(2*percent)//200>before*(2*percent)//200
+                selected=candidates*percent_x2//200>before*percent_x2//200
                 selected_total+=selected
                 slot+=selected
                 for lane in range(6):
@@ -107,7 +108,8 @@ def main():
     assert 1<=len(cases)<=6
     for revision,bs,percent,attempt in cases:
         assert re.fullmatch('[a-f0-9]{40}',revision)
-        assert bs in (32,64,128,256,512) and type(percent) is int and 0<=percent<=50
+        assert bs in (32,64,128,256,512)
+        assert type(percent) in (int,float) and 0<=percent<=50 and (2*float(percent)).is_integer()
         assert bs>64 or percent==0
         assert type(attempt) is int and 1<=attempt<=99
     result=ssh(['python3','-',json.dumps(cases,separators=(',',':'))],
