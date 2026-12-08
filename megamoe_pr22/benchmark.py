@@ -43,6 +43,34 @@ print(json.dumps(result))
             return list(pool.map(one, HOSTS))
 
     try:
+        report['stage'] = 'ensure_existing_containers_running'
+        ensure_code = r'''import json,subprocess
+from pathlib import Path
+p=subprocess.run(['docker','inspect',CONTAINER],capture_output=True,timeout=15)
+assert p.returncode==0,'container_inspect_failed'
+x=json.loads(p.stdout)[0]
+result=dict(host=HOST,status='failed',container_id=x['Id'][:12],before_state={k:x['State'].get(k) for k in ('Status','Running','ExitCode','OOMKilled')},started=False,memory_limit_bytes=x['HostConfig'].get('Memory'))
+try:
+    if not x['State']['Running']:
+        assert x['Config'].get('Entrypoint')==['/bin/bash'] and x['Config'].get('Cmd')==['-c','exec sleep infinity'],'container_startup_changed'
+        p=subprocess.run(['docker','start',CONTAINER],capture_output=True,timeout=25)
+        assert p.returncode==0,'container_start_failed'
+        result['started']=True
+    x=json.loads(subprocess.check_output(['docker','inspect',CONTAINER],timeout=15))[0]
+    assert x['State']['Running'],'container_not_running_after_start'
+    result.update(status='passed',running=True)
+except Exception as exc:
+    result['error_type']=type(exc).__name__
+    result['reason']=str(exc)[:160] if isinstance(exc,AssertionError) else 'container_start_failed'
+print(json.dumps(result))
+'''
+        def ensure(host):
+            source = 'HOST=' + repr(host) + '\nCONTAINER=' + repr(CONTAINER) + '\n' + ensure_code
+            return remote(host, source, saved, 65)
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            report['containers'] = list(pool.map(ensure, HOSTS))
+        checkpoint()
+        assert all(row.get('status') == 'passed' for row in report['containers']), 'containers_not_ready'
         report['stage'] = 'transport_preflight'
         report['transport'] = inspect_transport(probe_only=True)
         checkpoint()
