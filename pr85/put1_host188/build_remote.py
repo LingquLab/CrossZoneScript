@@ -1,10 +1,17 @@
 """Isolated OFF build; fresh occupancy gate and immutable source payload."""
 import datetime,hashlib,io,json,os,pathlib,re,shlex,subprocess,sys,tarfile,zipfile
-ROOT=pathlib.Path('/root/deepep-build-validation/pr85-put1-1cf505d-host188-v1')
+ROOT=pathlib.Path('/root/deepep-build-validation/pr85-put1-1cf505d-host188-v2')
 OLD=pathlib.Path('/root/deepep-build-validation/ep16-2x8p-f134d22173c6-host188-frozenA-v1')
 CANN=pathlib.Path('/home/c00950756/CANN-9.3.0-B070/cann-9.3.0')
 REV='1cf505d61a87ea69b7db94cf8bed5cc44d4d9e82'
 state={'revision':REV,'host':'90.90.93.188','root':str(ROOT),'status':'PREPARING','device_test_launched':False,'reference_profile':False,'commands':[]}
+def within(path, root):
+    try:
+        path.relative_to(root)
+        return True
+    except ValueError:
+        return False
+
 def digest(p): return hashlib.sha256(p.read_bytes()).hexdigest()
 def save(): (ROOT/'build-result.json').write_text(json.dumps(state,indent=2))
 def command(stage,args,timeout,cwd=None,env=None):
@@ -35,7 +42,7 @@ try:
                 q=pathlib.PurePosixPath(m.name)
                 assert not q.is_absolute() and '..' not in q.parts
                 assert not m.islnk()
-                if m.issym(): assert (target/m.name).parent.joinpath(m.linkname).resolve().is_relative_to(target.resolve())
+                if m.issym(): assert within((target/m.name).parent.joinpath(m.linkname).resolve(), target.resolve())
             tf.extractall(target)
     extract(payload,ROOT/'payload')
     manifest=json.loads((ROOT/'payload/manifest.json').read_text())
@@ -56,7 +63,7 @@ try:
     state['cann_compiler_version']=version
     assert identity['build']['target']=='Ascend950' and identity['build']['rdma_backend']=='HNS_1825'
     for rel,expected in identity['sha256'].items():
-        p=(sdk/rel).resolve();assert p.is_relative_to(sdk.resolve()) and digest(p)==expected,'SDK identity mismatch: '+rel
+        p=(sdk/rel).resolve();assert within(p, sdk.resolve()) and digest(p)==expected,'SDK identity mismatch: '+rel
     state.update(cann_root=str(CANN),SHMEM_ROOT=str(sdk),sdk_manifest_sha256=digest(sm),sdk_build=identity['build'],dependency_revisions=manifest['dependencies'],source_archive_sha256=manifest['sha256']['source.tar.gz'])
     env=os.environ.copy();env.update(PYTHONNOUSERSITE='1',TORCH_DEVICE_BACKEND_AUTOLOAD='0',ASCEND_HOME_PATH=str(CANN),SHMEM_ROOT=str(sdk),DEEPEP_NPU_ARCH='Ascend950',DEEPEP_LL_REFERENCE_PROFILE='OFF',DEEPEP_BUILD_MEGAMOE='OFF',DEEPEP_BUILD_EP_GMM_FUSED='OFF',CMAKE_BUILD_PARALLEL_LEVEL='4')
     prefix='source '+shlex.quote(str(CANN/'set_env.sh'))+' >/dev/null\nexec '
