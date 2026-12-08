@@ -49,7 +49,7 @@ def main(args):
                 assert code==0,'BUILD_FAILED'
             report['active_stage']='stage'
             with (work/'stage.log').open('w') as output,contextlib.redirect_stdout(output):
-                code=pod_stage_basic.main(dict(common,resume_failed=args.get('reuse_build',False)))
+                code=pod_stage_basic.main(dict(common,resume_failed=args.get('resume_stage_failed',args.get('reuse_build',False))))
             assert code==0,'STAGE_FAILED'
         stage=json.loads((Path.cwd()/('basic-cluster-stage-'+revision[:12])/'summary.json').read_text())
         assert stage.get('runtime','container')==common['runtime']

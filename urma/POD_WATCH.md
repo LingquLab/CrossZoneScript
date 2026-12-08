@@ -1,3 +1,7 @@
+# 独立执行入口
+
+[RUN_NIGHTLY.md](RUN_NIGHTLY.md) 给出完整320项、固定源码版本、裸机条件、命令和结果说明。`nightly.py`/`nightly.cmd` 可脱离HAPI执行 `list`、`check`、`prepare`、`start`、`status`、`stop`，`start --resume-run-id` 支持续跑。`nightly_cases.json` 为离线完整清单。准备与状态查询不会启动NPU；当前环境尚未全量准备通过。
+
 # POD 空闲窗口执行
 
 ## 夜间320项准备与执行

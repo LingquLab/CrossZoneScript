@@ -16,22 +16,28 @@ config=root/(settings['run_id']+'.json');config.write_text(json.dumps(settings,i
 raise SystemExit(subprocess.call([sys.executable,str(root/'runner/pod_run_all_nightly.py'),'--args-file',str(config)],cwd=root.parent))
 '''
 
-SCHEDULED = '''import ctypes,pathlib,subprocess,sys
+SCHEDULED = '''import ctypes,json,pathlib,subprocess,sys
 root=pathlib.Path(__file__).resolve().parent
+request=root/'next-start.json'
+settings=json.loads(request.read_text()) if request.is_file() else {}
+request.unlink(missing_ok=True)
+command=[sys.executable,str(root/'start-nightly.py'),'--start']
+if settings.get('resume_run_id'):command+=['--resume-run-id',settings['resume_run_id']]
 ctypes.windll.kernel32.SetThreadExecutionState(0x80000001)
 try:
  with (root/'scheduled-console.log').open('ab') as log:
-  result=subprocess.run([sys.executable,str(root/'start-nightly.py'),'--start'],cwd=root.parent,stdout=log,stderr=subprocess.STDOUT)
+  result=subprocess.run(command,cwd=root.parent,stdout=log,stderr=subprocess.STDOUT)
 finally:ctypes.windll.kernel32.SetThreadExecutionState(0x80000000)
 raise SystemExit(result.returncode)
 '''
 
-SCHEDULER = '''import argparse,json,pathlib,subprocess,sys
+SCHEDULER = '''import argparse,json,pathlib,re,subprocess,sys
 root=pathlib.Path(__file__).resolve().parent
 meta=json.loads((root/'scheduler-config.json').read_text())
-p=argparse.ArgumentParser();g=p.add_mutually_exclusive_group();g.add_argument('--register',action='store_true');g.add_argument('--start',action='store_true');g.add_argument('--stop',action='store_true');args=p.parse_args()
+p=argparse.ArgumentParser();g=p.add_mutually_exclusive_group();g.add_argument('--register',action='store_true');g.add_argument('--start',action='store_true');g.add_argument('--stop',action='store_true');p.add_argument('--resume-run-id');args=p.parse_args()
+if args.resume_run_id:assert args.start and re.fullmatch('[A-Za-z0-9_.-]{1,60}',args.resume_run_id),'INVALID_RESUME_REQUEST'
 if args.stop:
- current=json.loads((root/'current-run.json').read_text());run=root.parent/('all-nightly-'+current['run_id']);(run/'stop.requested').touch()
+ current=json.loads((root/'current-run.json').read_text());run=root.parent/('all-nightly-'+current['run_id']);run.mkdir(exist_ok=True);(run/'stop.requested').touch()
  print(json.dumps({'status':'STOP_REQUESTED','run_id':current['run_id']}));raise SystemExit(0)
 def q(s):return "'"+str(s).replace("'","''")+"'"
 code='$name='+q(meta['task_name'])+'; '
@@ -41,7 +47,10 @@ if args.register:
  code+='$principal=New-ScheduledTaskPrincipal -UserId ([System.Security.Principal.WindowsIdentity]::GetCurrent().Name) -LogonType Interactive -RunLevel Limited; '
  code+='$settings=New-ScheduledTaskSettingsSet -ExecutionTimeLimit (New-TimeSpan -Hours 9) -MultipleInstances IgnoreNew; '
  code+='Register-ScheduledTask -TaskName $name -Action $action -Principal $principal -Settings $settings -Description '+q(meta['description'])+' -Force | Out-Null; '
-if args.start:code+='Start-ScheduledTask -TaskName $name; '
+if args.start:
+ code+="$existing=Get-ScheduledTask -TaskName $name -ErrorAction Stop; if($existing.State -eq 'Running'){throw 'TASK_ALREADY_RUNNING'}; "
+ code+='Set-Content -LiteralPath '+q(root/'next-start.json')+' -Encoding Ascii -Value '+q(json.dumps({'resume_run_id':args.resume_run_id}))+'; '
+ code+='Start-ScheduledTask -TaskName $name; '
 code+='$task=Get-ScheduledTask -TaskName $name -ErrorAction Stop; @{task_name=$task.TaskName;state=[string]$task.State;trigger_count=@($task.Triggers | Where-Object { $null -ne $_ }).Count}|ConvertTo-Json -Compress'
 p=subprocess.run(['powershell.exe','-NoProfile','-NonInteractive','-Command',code],capture_output=True,text=True,timeout=30)
 (root/'scheduler-command.log').write_text(p.stdout+p.stderr)
@@ -66,6 +75,6 @@ def write_launchers(work, revision, controller, common):
     task_name='TileXR-86d5bed9-Dispatch-'+revision[:12]
     (work/'scheduler-config.json').write_text(json.dumps(dict(task_name=task_name,
         description='TileXR session 86d5bed9-315b-458c-a62c-ea3ca0b4ce55 revision '+revision)))
-    (work/'run-nightly.cmd').write_text('@echo off\r\n"'+str(sys.executable)+'" "'+str(work/'scheduler.py')+'" --register\r\nif errorlevel 1 exit /b 1\r\n"'+str(sys.executable)+'" "'+str(work/'scheduler.py')+'" --start\r\n')
+    (work/'run-nightly.cmd').write_text('@echo off\r\n"'+str(sys.executable)+'" "'+str(work/'scheduler.py')+'" --register\r\nif errorlevel 1 exit /b 1\r\n"'+str(sys.executable)+'" "'+str(work/'scheduler.py')+'" --start %*\r\n')
     (work/'status-nightly.cmd').write_text('@echo off\r\n\"'+str(sys.executable)+'\" \"'+str(work/'status-nightly.py')+'\"\r\n')
     return task_name
