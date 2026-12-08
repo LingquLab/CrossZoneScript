@@ -12,6 +12,7 @@ import tempfile
 import time
 
 from native_ssh_probe import find_ssh, read_credentials, classify_error
+from pod_ssh_auth import auth_options
 
 
 def main(args):
@@ -48,7 +49,7 @@ def main(args):
                  MEGAMOE_PYTHON=Path(sys.executable).as_posix(),MEGAMOE_ASKPASS_READER=Path(__file__).with_name('native_ssh_probe.py').as_posix(),
                  MEGAMOE_CREDENTIAL_FILE=args['credential_file'],MEGAMOE_TARGET_HOST=host)
         options=['-o','BatchMode=no','-o','StrictHostKeyChecking=yes','-o','ConnectTimeout=10','-o','ConnectionAttempts=1',
-                 '-o','NumberOfPasswordPrompts=1','-o','PreferredAuthentications=password','-o','PubkeyAuthentication=no',
+                 '-o','NumberOfPasswordPrompts=1',*auth_options(args,host,user,port),
                  '-o','UserKnownHostsFile='+known.as_posix()]
         return directory,env,options,user,host,port
     def call(node,action,extra=None):

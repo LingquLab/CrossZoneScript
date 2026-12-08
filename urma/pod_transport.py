@@ -9,6 +9,7 @@ import tempfile
 import time
 
 from native_ssh_probe import find_ssh, read_credentials, classify_error
+from pod_ssh_auth import auth_options
 
 
 class PodTransport:
@@ -38,7 +39,7 @@ class PodTransport:
             command = [str(self.ssh), '-T', '-o', 'BatchMode=no', '-o', 'StrictHostKeyChecking=yes',
                        '-o', 'UserKnownHostsFile=' + self.known.as_posix(), '-o', 'ConnectTimeout=10',
                        '-o', 'ConnectionAttempts=1', '-o', 'NumberOfPasswordPrompts=1',
-                       '-o', 'PreferredAuthentications=password', '-o', 'PubkeyAuthentication=no',
+                       *auth_options(self.args,host,user,port),
                        '-p', str(port), user + '@' + host, 'python3 -']
             for attempt in range(2):
                 try:

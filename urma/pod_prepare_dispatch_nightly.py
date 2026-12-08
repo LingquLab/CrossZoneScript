@@ -95,7 +95,7 @@ def main(args):
         (work/'cases.json').write_text(json.dumps(combined,indent=2))
         report['sources']={'dispatch':revision,'burst':BURST_REVISION}
         runner=work/'runner';runner.mkdir(exist_ok=True)
-        names=('pod_run_dispatch_nightly.py','pod_transport.py','native_ssh_probe.py','remote_dispatch_control.py','pod_run_all_nightly.py','burst_matrix.py','nightly_status.py')
+        names=('pod_run_dispatch_nightly.py','pod_transport.py','native_ssh_probe.py','remote_dispatch_control.py','pod_run_all_nightly.py','burst_matrix.py','nightly_status.py','pod_ssh_auth.py')
         hashes={}
         for name in names:
             content=Path(__file__).with_name(name).read_bytes();compile(content,name,'exec')

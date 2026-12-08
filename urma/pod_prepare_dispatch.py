@@ -11,6 +11,7 @@ import tempfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'urma'))
 from native_ssh_probe import find_ssh, read_credentials
+from pod_ssh_auth import auth_options
 
 ORIGIN = 'https://github.com/LingquLab/TileXR.git'
 BRANCH = 'codex/dispatch-read-write-bandwidth'
@@ -84,7 +85,7 @@ def main(args):
                        MEGAMOE_CREDENTIAL_FILE=args['credential_file'], MEGAMOE_TARGET_HOST=host)
             options = ['-o', 'BatchMode=no', '-o', 'StrictHostKeyChecking=yes', '-o', 'ConnectTimeout=10',
                        '-o', 'ConnectionAttempts=1', '-o', 'NumberOfPasswordPrompts=1',
-                       '-o', 'PreferredAuthentications=password', '-o', 'PubkeyAuthentication=no',
+                       *auth_options(args,host,user,port),
                        '-o', 'UserKnownHostsFile=' + known.as_posix()]
 
             def remote_exec(script, budget):
