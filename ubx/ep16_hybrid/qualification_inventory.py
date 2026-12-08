@@ -2,6 +2,7 @@
 import argparse
 import json
 from pathlib import Path
+import shlex
 
 from run import DEPS, TOOLKIT, ssh
 
@@ -55,7 +56,11 @@ for path in sorted(tools)[:2]:
     result=subprocess.run([str(path),'-h'],capture_output=True,text=True,timeout=15)
     lines=[line[-220:] for line in (result.stdout+result.stderr).splitlines() if re.search(
         r'usage|Usage|aiv|accelerator|device|rank|group|\-g |\-a |\-b |\-e |\-n |\-c ',line)]
-    help_rows.append(dict(path=str(path),exit=result.returncode,help=lines[:24]))
+    missing=[]
+    if result.returncode==127:
+        loader=subprocess.run(['ldd',str(path)],capture_output=True,text=True,timeout=10)
+        missing=[line.strip()[:200] for line in loader.stdout.splitlines() if 'not found' in line]
+    help_rows.append(dict(path=str(path.resolve()),exit=result.returncode,help=lines[:24],missing_libraries=missing))
 print(json.dumps(dict(record_candidates=records,hccl_test=help_rows,metadata=metadata,workload_started=False),separators=(',',':')))
 '''
 
@@ -64,7 +69,8 @@ def main():
     cli=argparse.ArgumentParser()
     cli.add_argument('--args-file',type=Path,required=True)
     json.loads(cli.parse_args().args_file.read_text())
-    result=ssh(['python3','-',TOOLKIT], 'qualification-inventory.log',timeout=65,data=REMOTE.encode())
+    command='set -e; source '+shlex.quote(TOOLKIT)+' >/dev/null; exec python3 - '+shlex.quote(TOOLKIT)
+    result=ssh(['bash','-lc',command], 'qualification-inventory.log',timeout=85,data=REMOTE.encode())
     assert result.returncode==0, 'qualification inventory SSH failed'
     report=json.loads(result.stdout)
     assert report['workload_started'] is False
