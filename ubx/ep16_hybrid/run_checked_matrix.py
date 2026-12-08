@@ -21,6 +21,7 @@ def main():
     report=json.loads(run.stdout)
     cases=[[args['revision'],row['bs'],row['percent'],args['attempt']]
            for row in report['results'] if row.get('passed')]
+    cases.extend(args.get('saved_cases', []))
     split={'results':[]}
     if cases:
         with tempfile.TemporaryDirectory(dir=Path.cwd()) as temporary:
