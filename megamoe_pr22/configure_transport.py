@@ -5,8 +5,7 @@ from pathlib import Path
 from common import HOSTS, ROOT, CONTAINER, folder, options, remote
 
 
-def main():
-    assert options() == {}
+def execute(probe_only=False):
     saved = folder('transport')
     scripts = {name: Path(__file__).with_name(name + '_wrapper.py').read_text(encoding='utf-8') for name in ('ssh', 'scp')}
     inner = r'''from concurrent.futures import ThreadPoolExecutor
@@ -16,12 +15,13 @@ root = Path(ROOT)
 deployment = root / '.megamoe-runs/deployment'
 binary = deployment / 'bin'
 binary.mkdir(exist_ok=True)
-for name, source in SCRIPTS.items():
-    path = binary / name
-    path.write_text(source, encoding='utf-8')
-    path.chmod(0o700)
-environment = deployment / 'env.sh'
-environment.write_text('#!/usr/bin/env bash\nsource /usr/local/Ascend/cann-9.3.0/set_env.sh >/dev/null\nexport PATH=' + str(binary) + ':/usr/local/python3.12.16/bin:$PATH\n', encoding='utf-8')
+if not PROBE_ONLY:
+    for name, source in SCRIPTS.items():
+        path = binary / name
+        path.write_text(source, encoding='utf-8')
+        path.chmod(0o700)
+    environment = deployment / 'env.sh'
+    environment.write_text('#!/usr/bin/env bash\nsource /usr/local/Ascend/cann-9.3.0/set_env.sh >/dev/null\nexport PATH=' + str(binary) + ':/usr/local/python3.12.16/bin:$PATH\n', encoding='utf-8')
 def probe(host):
     import shlex
     try:
@@ -60,11 +60,19 @@ result = json.loads(lines[-1].split('=', 1)[1]) if lines else dict(status='faile
 result.update(docker_exit_code=p.returncode, host_log=str(log), npu_workloads_started=False)
 print(json.dumps(result))
 '''
-    program = '\n'.join(k + '=' + repr(v) for k, v in dict(ROOT=ROOT, HOSTS=HOSTS, SCRIPTS=scripts).items()) + '\n' + inner
+    program = '\n'.join(k + '=' + repr(v) for k, v in dict(ROOT=ROOT, HOSTS=HOSTS, SCRIPTS=scripts, PROBE_ONLY=probe_only).items()) + '\n' + inner
     source = '\n'.join(k + '=' + repr(v) for k, v in dict(ROOT=ROOT, CONTAINER=CONTAINER, PROGRAM=program).items()) + '\n' + outer
     report = remote(HOSTS[0], source, saved, 85)
     report['saved_report'] = str(saved / 'result.json')
     (saved / 'result.json').write_text(json.dumps(report, indent=2), encoding='utf-8')
+    return report
+
+
+def main():
+    args = options()
+    assert set(args) <= {'probe_only'}
+    assert type(args.get('probe_only', False)) is bool
+    report = execute(args.get('probe_only', False))
     print(json.dumps(report))
     if report.get('status') != 'passed':
         raise SystemExit(1)
