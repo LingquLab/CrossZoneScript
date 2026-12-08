@@ -19,7 +19,7 @@ base=Path('/root')
 records=[]
 paths=set()
 for pattern in ('*hccl*','*HCCL*','*qualification*','ubx-*/*hccl*','ubx-*/*HCCL*',
-                'ubx-*/*qualification*','ubx-*/*/*hccl*','ubx-*/*/*qualification*'):
+                'ubx-*/*qualification*','ubx-hccl-qualification/*/record.json','ubx-*/*/*hccl*','ubx-*/*/*qualification*'):
     paths.update(base.glob(pattern))
 for entry in sorted(paths)[:80]:
     if 'rootinfo' in entry.name or entry.name.endswith(('.py','.sh','.cpp','.h')):
