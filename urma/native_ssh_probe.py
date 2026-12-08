@@ -28,7 +28,7 @@ def read_credentials(path, target_host):
         "port": "port|端口|ssh端口",
     }
     sections = []
-    section = {"fields": {key: [] for key in aliases}, "hosts": set()}
+    section = {"fields": {key: [] for key in aliases}, "hosts": set(), "host_passwords": {}}
     sections.append(section)
     for line in text.splitlines():
         line = re.sub(r"^\s*[-*]\s+", "", line.strip())
@@ -48,13 +48,19 @@ def read_credentials(path, target_host):
         if not matched:
             hosts = re.findall(r"(?<![\w.])(?:\d{1,3}\.){3}\d{1,3}(?![\w.])", line)
             if not hosts and re.search(r"pod|pc16|a5-1d", line, re.I):
-                section = {"fields": {key: [] for key in aliases}, "hosts": set()}
+                section = {"fields": {key: [] for key in aliases}, "hosts": set(), "host_passwords": {}}
                 sections.append(section)
             section["hosts"].update(hosts)
+            if len(hosts) == 1:
+                inline = re.fullmatch(re.escape(hosts[0]) + r"\s+(\S+)", line)
+                if inline:
+                    section["host_passwords"].setdefault(hosts[0], []).append(inline.group(1))
     selected = [s for s in sections if target_host in s["hosts"]]
     if len(selected) != 1:
         raise ProbeError("HOST_GROUP_MISSING_OR_AMBIGUOUS")
     fields, hosts = selected[0]["fields"], selected[0]["hosts"]
+    if target_host in selected[0]["host_passwords"]:
+        fields = dict(fields, password=selected[0]["host_passwords"][target_host])
     fields = {key: list(dict.fromkeys(values)) for key, values in fields.items()}
     if len(fields["user"]) != 1 or len(fields["password"]) != 1:
         raise ProbeError("CREDENTIAL_FIELDS_MISSING_OR_AMBIGUOUS")
