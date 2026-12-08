@@ -24,6 +24,7 @@ for revision,bs,percent,attempt in cases:
     actual_mem={}
     actual_active=set()
     decisions={}
+    actual_counts={}
     for event in events:
         if event['ph']!='i' or event['tid']>=24:continue
         key=(event['pid'],event['tid'])
@@ -32,11 +33,14 @@ for revision,bs,percent,attempt in cases:
         if marker==109:actual_active.add(key)
         if marker==1640:
             decisions[(*key,event['args']['token'])]=(event['args']['route'],event['args']['fragment'])
+        if marker==1633:actual_counts[key]=(event['args']['token'],event['args']['route'])
     assert len(actual_mem)==384
     expected_mem={}
     expected_active=set()
     selected_total=0
     expected_decisions={}
+    expected_rdma={}
+    expected_payloads={}
     def segment(n,parts,index):
         size,extra=divmod(n,parts)
         return index*size+min(index,extra),size+(index<extra)
@@ -59,11 +63,15 @@ for revision,bs,percent,attempt in cases:
                     key=(rank,group*6+lane)
                     expected_decisions[(*key,token)]=(int(bool(two)),slot if selected else 0)
                     expected_mem.setdefault(key,0)
+                    expected_rdma.setdefault(key,0)
                     own,n=segment(count,6,lane)
                     if own<=offset<own+n:
                         expected_mem[key]+=len(valid)-len(two)+(bool(two) and not selected)
                     peer=rank^((lane//2+1)*4+2+lane%2)
-                    if selected and any(expert//24==peer for expert in two):expected_active.add(key)
+                    tasks=sum(expert//24==peer for expert in two) if selected else 0
+                    expected_rdma[key]+=tasks
+                    if tasks:expected_active.add(key)
+            for lane in range(6):expected_payloads[(rank,group*6+lane)]=slot
     mismatches=[dict(rank=key[0],aiv=key[1],expected=expected_mem[key],actual=actual_mem[key])
                 for key in expected_mem if expected_mem[key]!=actual_mem[key]]
     active_diff=sorted(expected_active^actual_active)
@@ -73,12 +81,20 @@ for revision,bs,percent,attempt in cases:
     if decisions:
         decision_summary['rank0_group0']=[dict(token=t,candidate=decisions[(0,0,t)][0],
             slot=decisions[(0,0,t)][1]) for t in range(bs//4)]
+    counter_diff=[dict(rank=key[0],aiv=key[1],expected=[expected_rdma[key],expected_payloads[key]],actual=value)
+                  for key,value in actual_counts.items() if value!=(expected_rdma[key],expected_payloads[key])]
+    counters=dict(samples=len(actual_counts),mismatches=len(counter_diff),examples=counter_diff[:8],
+                  rdma_tasks_expected=sum(expected_rdma.values()),
+                  rdma_tasks_actual=sum(value[0] for value in actual_counts.values()),
+                  selected_tokens_expected=selected_total,
+                  selected_tokens_actual=sum(value[1] for key,value in actual_counts.items() if key[1]%6==0))
     results.append(dict(revision=revision,bs=bs,percent=percent,available=True,
         route_sha256=hashlib.sha256(raw).hexdigest(),selected_tokens_expected=selected_total,
         source_mem_expected=sum(expected_mem.values()),source_mem_actual=sum(actual_mem.values()),
         source_mem_mismatch_count=len(mismatches),source_mem_examples=mismatches[:8],
         active_expected=len(expected_active),active_actual=len(actual_active),
-        active_mismatch_count=len(active_diff),active_examples=active_diff[:8],decisions=decision_summary))
+        active_mismatch_count=len(active_diff),active_examples=active_diff[:8],decisions=decision_summary,
+        counters=counters))
 print(json.dumps(dict(results=results),separators=(',',':')))
 '''
 
