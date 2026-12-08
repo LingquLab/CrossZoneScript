@@ -9,6 +9,8 @@ import shlex
 import signal
 import subprocess
 import time
+import shutil
+import sys
 
 CONTAINER = 'deepep_test_zzy'
 suite=CONFIG.get('suite','dispatch');assert suite in ('dispatch','burst')
@@ -16,10 +18,11 @@ revision = CONFIG['revision']
 run_id = CONFIG['run_id']
 assert re.fullmatch('[0-9a-f]{40}', revision)
 assert re.fullmatch('[A-Za-z0-9_.-]{1,64}', run_id)
-root = Path('/workspace/tilexr-dispatch-86d5-' + revision[:12])
+runtime=CONFIG.get('runtime','container');assert runtime in ('host','container')
+root = Path(('/tmp/tilexr-native-86d5-' if runtime=='host' else '/workspace/tilexr-dispatch-86d5-') + revision[:12])
 host_root = Path('/tmp/tilexr-dispatch-watch-' + run_id)
 host_root.mkdir(exist_ok=True)
-report = dict(node=CONFIG['node'], revision=revision, run_id=run_id, action=CONFIG['action'], status='FAIL')
+report = dict(runtime=runtime,node=CONFIG['node'], revision=revision, run_id=run_id, action=CONFIG['action'], status='FAIL')
 
 
 def command(argv, timeout=20, source=None):
@@ -75,7 +78,11 @@ def occupancy():
 
 
 def container_python(source, timeout=30):
-    return command(['docker', 'exec', '-i', CONTAINER, 'python3', '-'], timeout, source)
+    return command([sys.executable,'-'] if runtime=='host' else ['docker','exec','-i',CONTAINER,'python3','-'],timeout,source)
+
+def target_copy(source,destination):
+    if runtime=='host':shutil.copyfile(source,destination)
+    else:command(['docker','cp',str(source),CONTAINER+':'+str(destination)])
 
 
 PREPARE = r'''
@@ -84,6 +91,7 @@ root=pathlib.Path(ROOT)
 free_gib=shutil.disk_usage(root).free/(1<<30)
 assert free_gib>=5,'REMOTE_DISK_SPACE_LOW'
 ready=json.loads((root/'cluster-ready-node.json').read_text())
+assert ready.get('runtime','container')==RUNTIME
 assert ready['status']=='PASS' and ready['revision']==REVISION
 assert ready['rounds']==({'warmup':10,'samples':10} if SUITE=='burst' else {'warmup':5,'samples':5})
 for item in ARTIFACTS:
@@ -267,8 +275,8 @@ try:
             if not generator:
                 raise RuntimeError('ROOTINFO_AND_GENERATOR_MISSING')
             command([generator, 'rootinfo', '--output', str(destination)], 45)
-        command(['docker', 'cp', str(destination), CONTAINER + ':' + str(root / 'rootinfo.watch.json')])
-        fields = dict(SUITE=suite, ROOT=str(root), REVISION=revision, NODE=CONFIG['node'], SEED=CONFIG['seed'], ARTIFACTS=CONFIG['artifacts'],ADAPTER_SHA256=CONFIG.get('adapter_sha256'))
+        target_copy(destination,root/'rootinfo.watch.json')
+        fields = dict(RUNTIME=runtime,SUITE=suite, ROOT=str(root), REVISION=revision, NODE=CONFIG['node'], SEED=CONFIG['seed'], ARTIFACTS=CONFIG['artifacts'],ADAPTER_SHA256=CONFIG.get('adapter_sha256'))
         source = '\n'.join(key + '=' + repr(value) for key, value in fields.items()) + '\n' + PREPARE
         report.update(json.loads(container_python(source, 50)), status='PASS', npu_test_run=False)
         if action == 'nightly_prepare':
@@ -322,7 +330,7 @@ try:
             source = '\n'.join(key + '=' + repr(value) for key, value in params.items()) + '\n' + RUN
             source_path = host_root / (attempt + '.py')
             source_path.write_text(source)
-            command(['docker', 'cp', str(source_path), CONTAINER + ':' + str(root / (attempt + '.py'))])
+            target_copy(source_path,root/(attempt+'.py'))
             setup += 'exec python3 ' + shlex.quote(str(root / (attempt + '.py')))
             deadline = time.monotonic() + CONFIG['batch_timeout_seconds']
             reason = None
@@ -331,7 +339,7 @@ try:
             harvest_source = '\n'.join(key + '=' + repr(value) for key, value in fields.items()) + '\n' + HARVEST
             next_harvest = time.monotonic() + 15
             with (host_root / (attempt + '.log')).open('w') as log:
-                process = subprocess.Popen(['docker', 'exec', CONTAINER, 'bash', '-c', setup], stdout=log, stderr=subprocess.STDOUT)
+                process = subprocess.Popen(['bash','-c',setup] if runtime=='host' else ['docker','exec',CONTAINER,'bash','-c',setup], stdout=log, stderr=subprocess.STDOUT)
                 report['npu_test_run'] = True
                 try:
                     while process.poll() is None:

@@ -27,7 +27,9 @@ Dispatch的BS为32/64/128/256/512/1024，行宽为5120/5280/10240B；每项5轮�
 
 随时执行 `status-nightly.cmd` 或 `python status-nightly.py` 查询总数320、通过、失败、待跑、当前套件/用例、更新时间及结果目录。查询仅读取本地检查点，不连接POD，不占用NPU；尚未启动时显示零完成和准备状态。
 
-当前控制器通过 `docker exec deepep_test_zzy` 使用已配好的CANN/SDK/URMA环境。测试本身可以在依赖配齐的裸机执行，但这一版自动准备和启动入口使用容器。当前不拉取或启动容器；裸机改造前先只读检查宿主环境。
+当前使用 `runtime=host` 裸机模式：CANN为宿主机 `/usr/local/Ascend/cann-9.3.0`，源码、SDK安装、ELF、动态库与日志都放在 `/tmp/tilexr-native-86d5-<提交前12位>/`。构建、分发、启动及结果提取均直接执行宿主机命令，不调用Docker，也不安装或修改系统软件。先在首节点编译SDK，burst分支确认SDK源码一致后复用该安装，再单独构建其测试程序。Python3.11没有tar安全过滤API时，解包前先拒绝绝对路径、向上路径和非普通文件/目录。
+
+`runtime=container` 为旧容器路径，保留供已有任务使用。缓存与断点记录核对runtime，不能将容器产物检查记录直接当成裸机准备通过。两种执行模式使用同一套用例、超时/重试/续跑与结果校验逻辑。裸机准备仍只做CPU构建、依赖和dry-run检查，NPU通信尚需正式测试确认。
 
 总结果在 `all-nightly-<run_id>/`，各套详细检查点在 `dispatch-nightly-<run_id>-d/` 与 `dispatch-nightly-<run_id>-b/`。续跑使用新run_id，`start-nightly.py --start --resume-run-id <旧run_id>`；复核相同提交、旧控制器已退出和旧任务进程清理后，跳过通过项，补齐中断项及尚有重试额度的失败项。CPU准备与模拟检查不代表真实32/64P通信已通过。
 

@@ -35,13 +35,13 @@ def main(args):
         work=root/('nightly-build-diagnostic-'+revision[:12]);transport=PodTransport(args,work)
         source="""import json,pathlib,subprocess
 code="import json,pathlib,re\\nroot=pathlib.Path("+repr(ROOT)+")\\nr={}\\nfor name in ('bench_build','bench_configure','sdk_build'):\\n p=root/'logs'/(name+'.log')\\n if p.is_file():\\n  lines=p.read_text(errors='replace').splitlines()\\n  found=[s[:240] for s in lines if re.search(r'error:|fatal error:|Error:|FAILED|undefined reference|AssertionError',s)]\\n  r[name]={'bytes':p.stat().st_size,'error_excerpt':found[:8]}\\nprint(json.dumps(r))\\n"
-p=subprocess.run(['docker','exec','-i','deepep_test_zzy','python3','-'],input=code,capture_output=True,text=True,timeout=20)
+p=subprocess.run([__import__('sys').executable,'-'] if RUNTIME=='host' else ['docker','exec','-i','deepep_test_zzy','python3','-'],input=code,capture_output=True,text=True,timeout=20)
 r={'node':0,'saved_log_read_exit':p.returncode}
 if p.returncode==0:r['logs']=json.loads(p.stdout)
 else:r['container_unavailable']='is not running' in p.stderr
 print(json.dumps(r))
 """
-        report['saved_build_logs']=transport.call(0,'ROOT='+repr('/workspace/tilexr-dispatch-86d5-'+failed_revision[:12])+'\n'+source,40,'saved-build-log')
+        report['saved_build_logs']=transport.call(0,'RUNTIME='+repr(args.get('runtime','container'))+'\nROOT='+repr(('/tmp/tilexr-native-86d5-' if args.get('runtime')=='host' else '/workspace/tilexr-dispatch-86d5-')+failed_revision[:12])+'\n'+source,40,'saved-build-log')
     print(json.dumps(report))
     return 0
 

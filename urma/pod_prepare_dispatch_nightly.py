@@ -32,9 +32,11 @@ def main(args):
                 npu_initialized=False,monitor_started=False,automatic_launch_enabled=False,nodes=[])
     try:
         common={key:args[key] for key in ('revision','host','credential_file')}
+        common['runtime']=args.get('runtime','container');assert common['runtime'] in ('host','container')
         if not args.get('reuse_staged',False):
             if args.get('reuse_build',False):
                 built=json.loads((Path.cwd()/('tilexr-basic-prepare-'+revision[:12])/'summary.json').read_text())
+                assert built.get('runtime','container')==common['runtime']
                 assert built['status']=='PASS' and built['revision']==revision,'BUILD_NOT_VERIFIED'
             else:
                 report['active_stage']='build'
@@ -46,6 +48,7 @@ def main(args):
                 code=pod_stage_basic.main(dict(common,resume_failed=args.get('reuse_build',False)))
             assert code==0,'STAGE_FAILED'
         stage=json.loads((Path.cwd()/('basic-cluster-stage-'+revision[:12])/'summary.json').read_text())
+        assert stage.get('runtime','container')==common['runtime']
         assert stage['status']=='PASS' and stage['revision']==revision and len(stage['nodes'])==8
         artifacts=stage['nodes'][0]['artifacts']
         assert all(row['status']=='PASS' and row['artifacts']==artifacts for row in stage['nodes'])
@@ -54,7 +57,7 @@ def main(args):
         body=Path(__file__).with_name('remote_dispatch_control.py','pod_run_all_nightly.py','burst_matrix.py','nightly_status.py').read_text()
         run_id='pod94-nightly-preflight-'+revision[:12]
         def call(node,action):
-            config=dict(revision=revision,run_id=run_id,node=node,action=action,seed=transport.hosts[0],artifacts=artifacts)
+            config=dict(runtime=common['runtime'],revision=revision,run_id=run_id,node=node,action=action,seed=transport.hosts[0],artifacts=artifacts)
             row=transport.call(node,'CONFIG='+repr(config)+'\n'+body,150,action)
             if row.get('revision')!=revision or row.get('run_id')!=run_id:
                 return dict(node=node,status='UNKNOWN',reason=row.get('reason','IDENTITY_NOT_VERIFIED'))
@@ -69,7 +72,7 @@ def main(args):
         assert len(set().union(*(set(names) for phase in phases.values() for names in phase['groups'].values())))==312
         (work/'cases.json').write_text(json.dumps(phases,indent=2))
         report['active_stage']='burst_prepare'
-        burst_args=dict(common,revision=BURST_REVISION,sdk_revision=args['sdk_revision'],
+        burst_args=dict(common,revision=BURST_REVISION,sdk_revision=(revision if common['runtime']=='host' and not args['sdk_revision'] else args['sdk_revision']),
                         reuse_build=args.get('reuse_burst_build',False),reuse_staged=args.get('reuse_burst_staged',False),
                         resume_failed=args.get('resume_burst_failed',False))
         with (work/'burst-prepare.log').open('w') as log,contextlib.redirect_stdout(log):
@@ -95,11 +98,11 @@ def main(args):
             assert registered.returncode==0,'SCHEDULER_REGISTRATION_FAILED'
             report['scheduler']=json.loads(registered.stdout)
             assert report['scheduler']['state']=='Ready' and report['scheduler']['trigger_count']==0,'SCHEDULER_NOT_PAUSED_READY'
-        report.update(status='PREPARED_PAUSED',expected_cases=320,phase_cases={'base':72,'groups32':36,'groups64':72,'ratio':108,'tails':24,'burst':8},
+        report.update(runtime=common['runtime'],status='PREPARED_PAUSED',expected_cases=320,phase_cases={'base':72,'groups32':36,'groups64':72,'ratio':108,'tails':24,'burst':8},
                       rounds={'warmup':5,'samples':5},artifacts=artifacts,runner_sha256=hashes,
                       starter=str(work/'start-nightly.py'),command_file=str(work/'run-nightly.cmd'),
                       task_name=task_name,status_command=str(work/'status-nightly.cmd'),case_timeout_seconds=120,retry_failed=1,max_wall_seconds=28800,
-                      candidate_root='/workspace/tilexr-dispatch-86d5-'+revision[:12])
+                      candidate_root=('/tmp/tilexr-native-86d5-' if common['runtime']=='host' else '/workspace/tilexr-dispatch-86d5-')+revision[:12])
     except Exception as exc:
         report['error_type']=type(exc).__name__
         report['reason']=str(exc)[:100] if isinstance(exc,AssertionError) else None

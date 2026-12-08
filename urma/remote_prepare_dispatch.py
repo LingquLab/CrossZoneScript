@@ -1,17 +1,26 @@
 """在指定 POD 容器中构建固定提交，准备运行脚本；不启动 NPU 用例。"""
 import json
 import subprocess
+import pathlib
+import shutil
+import sys
 
 QUERY = r'''
 import hashlib, json, os, pathlib, shutil, subprocess, tarfile
 
-root = pathlib.Path('/workspace/tilexr-dispatch-86d5-' + REVISION[:12])
+root = pathlib.Path(('/tmp/tilexr-native-86d5-' if RUNTIME=='host' else '/workspace/tilexr-dispatch-86d5-') + REVISION[:12])
 root.mkdir(exist_ok=True)
 logs = root / 'logs'
 logs.mkdir(exist_ok=True)
 source = root / 'source'
-report = {'revision': REVISION, 'root': str(root), 'container': 'deepep_test_zzy', 'status': 'RUNNING', 'npu_test_run': False, 'steps': {}}
+report = {'revision': REVISION, 'root': str(root), 'runtime':RUNTIME,'container': None if RUNTIME=='host' else 'deepep_test_zzy', 'status': 'RUNNING', 'npu_test_run': False, 'steps': {}}
 env = dict(os.environ, GIT_TERMINAL_PROMPT='0')
+
+def extract_legacy(bundle,destination):
+    for member in bundle.getmembers():
+        name=pathlib.PurePosixPath(member.name)
+        assert not name.is_absolute() and '..' not in name.parts and (member.isfile() or member.isdir()),'UNSAFE_ARCHIVE'
+    bundle.extractall(destination)
 
 def save():
     (root / 'prepare-report.json').write_text(json.dumps(report, indent=2))
@@ -27,17 +36,21 @@ def step(name, argv, timeout=60, cwd=None):
         raise RuntimeError(name)
 
 try:
-    setup = pathlib.Path('/workspace/tilexr-env-86d5-q66rqjah/env.sh')
+    setup = pathlib.Path('/usr/local/Ascend/cann-9.3.0/set_env.sh' if RUNTIME=='host' else '/workspace/tilexr-env-86d5-q66rqjah/env.sh')
     assert setup.is_file()
     p = subprocess.run(['bash', '-c', 'source "$1" >/dev/null 2>&1\nenv -0', 'prepare', str(setup)], capture_output=True, timeout=10)
     assert p.returncode == 0
     env.update(dict(part.split('=', 1) for part in p.stdout.decode().split('\0') if '=' in part))
     assert pathlib.Path(env['ASCEND_HOME_PATH']).resolve() == pathlib.Path('/usr/local/Ascend/cann-9.3.0')
+    env.setdefault('ASCEND_DRIVER_PATH','/usr/local/Ascend/driver')
+    if RUNTIME=='host':
+        env['LD_LIBRARY_PATH']='/usr/lib64:/usr/local/Ascend/driver/lib64/driver:/usr/local/Ascend/driver/lib64/common:'+env.get('LD_LIBRARY_PATH','')
+    cmake='/usr/bin/cmake' if RUNTIME=='host' and pathlib.Path('/usr/bin/cmake').is_file() else 'cmake'
     archive = pathlib.Path(ARCHIVE)
     assert hashlib.sha256(archive.read_bytes()).hexdigest() == ARCHIVE_SHA256
     source.mkdir(exist_ok=True)
     with tarfile.open(archive) as bundle:
-        bundle.extractall(source, filter='data')
+        bundle.extractall(source, filter='data') if hasattr(tarfile,'data_filter') else extract_legacy(bundle,source)
     report['verified_revision'] = REVISION
     report['source_archive_sha256'] = ARCHIVE_SHA256
     driver = pathlib.Path('/usr/local/Ascend/driver')
@@ -52,8 +65,9 @@ try:
         env['ASCEND_DRIVER_PATH'] = str(shim)
     install = root / 'install'
     if SDK_REVISION:
-        previous = pathlib.Path('/workspace/tilexr-dispatch-86d5-' + SDK_REVISION[:12])
+        previous = pathlib.Path(('/tmp/tilexr-native-86d5-' if RUNTIME=='host' else '/workspace/tilexr-dispatch-86d5-') + SDK_REVISION[:12])
         previous_report = json.loads((previous / 'prepare-report.json').read_text())
+        assert previous_report.get('runtime','container')==RUNTIME
         assert previous_report['status'] == 'PASS' and previous_report['verified_revision'] == SDK_REVISION
         report['active_stage'] = 'sdk_reuse'
         shutil.copytree(previous / 'install', install, symlinks=True, dirs_exist_ok=True)
@@ -61,13 +75,13 @@ try:
         report['sdk_source_revision'] = SDK_REVISION
         save()
     else:
-        step('sdk_configure', ['cmake', '-S', str(source), '-B', str(root / 'build/sdk'), '-DCMAKE_INSTALL_PREFIX=' + str(install), '-DTILEXR_BUILD_UNITEST=OFF', '-DTILEXR_BUILD_EP=OFF', '-DBUILD_TESTING=OFF', '-DTILEXR_BUILD_DIAGNOSTICS=ON', '-DTILEXR_DIAGNOSTICS_SOC_TYPE=Ascend950'], timeout=90)
-        step('sdk_build', ['cmake', '--build', str(root / 'build/sdk'), '-j', '4'], timeout=360)
-        step('sdk_install', ['cmake', '--install', str(root / 'build/sdk')], timeout=30)
+        step('sdk_configure', [cmake, '-S', str(source), '-B', str(root / 'build/sdk'), '-DCMAKE_INSTALL_PREFIX=' + str(install), '-DTILEXR_BUILD_UNITEST=OFF', '-DTILEXR_BUILD_EP=OFF', '-DBUILD_TESTING=OFF', '-DTILEXR_BUILD_DIAGNOSTICS=ON', '-DTILEXR_DIAGNOSTICS_SOC_TYPE=Ascend950'], timeout=90)
+        step('sdk_build', [cmake, '--build', str(root / 'build/sdk'), '-j', '4'], timeout=360)
+        step('sdk_install', [cmake, '--install', str(root / 'build/sdk')], timeout=30)
     env['TILEXR_INSTALL'] = str(install)
     env['LD_LIBRARY_PATH'] = str(install / 'lib') + ':' + str(install / 'lib64') + ':' + env.get('LD_LIBRARY_PATH', '')
-    step('bench_configure', ['cmake', '-S', str(source / 'tools/urma_coalesce_bench'), '-B', str(root / 'build/urma_sgl'), '-DASCEND_HOME_PATH=' + env['ASCEND_HOME_PATH'], '-DTILEXR_INSTALL=' + str(install)], timeout=60)
-    step('bench_build', ['cmake', '--build', str(root / 'build/urma_sgl'), '--target', 'urma_bench', '-j', '4'], timeout=240)
+    step('bench_configure', [cmake, '-S', str(source / 'tools/urma_coalesce_bench'), '-B', str(root / 'build/urma_sgl'), '-DASCEND_HOME_PATH=' + env['ASCEND_HOME_PATH'], '-DTILEXR_INSTALL=' + str(install)], timeout=60)
+    step('bench_build', [cmake, '--build', str(root / 'build/urma_sgl'), '--target', 'urma_bench', '-j', '4'], timeout=240)
     artifacts = [root / 'build/urma_sgl' / name for name in ('urma_bench', 'urma_coalesce_kernel.o')]
     report['artifacts'] = []
     for path in artifacts:
@@ -113,15 +127,24 @@ print(json.dumps(report))
 
 
 try:
-    root = '/workspace/tilexr-dispatch-86d5-' + TASK_REVISION[:12]
-    subprocess.run(['docker', 'exec', 'deepep_test_zzy', 'mkdir', '-p', root], check=True, capture_output=True, timeout=10)
-    subprocess.run(['docker', 'cp', TASK_ARCHIVE, 'deepep_test_zzy:' + root + '/source.tar'], check=True, capture_output=True, timeout=45)
-    source = 'SUITE = '+repr(globals().get('TASK_SUITE','dispatch'))+'\n'+'SDK_REVISION = ' + repr(TASK_SDK_REVISION) + '\nREVISION = ' + json.dumps(TASK_REVISION) + '\nARCHIVE = ' + json.dumps(root + '/source.tar') + '\nARCHIVE_SHA256 = ' + json.dumps(TASK_ARCHIVE_SHA256) + '\n' + QUERY
-    p = subprocess.run(['docker', 'exec', '-i', 'deepep_test_zzy', 'python3', '-'],
-                       input=source, capture_output=True, text=True, timeout=950)
-    report = {'probe': 'pod-dispatch-prepare-v1', 'container_exit': p.returncode}
-    if p.returncode == 0:
-        report['result'] = json.loads(p.stdout)
-except (OSError, ValueError, subprocess.TimeoutExpired, subprocess.CalledProcessError) as exc:
-    report = {'probe': 'pod-dispatch-prepare-v1', 'error': type(exc).__name__}
+    runtime=globals().get('TASK_RUNTIME','container');assert runtime in ('host','container')
+    root = ('/tmp/tilexr-native-86d5-' if runtime=='host' else '/workspace/tilexr-dispatch-86d5-') + TASK_REVISION[:12]
+    if runtime=='host':
+        pathlib.Path(root).mkdir(exist_ok=True)
+        shutil.copyfile(TASK_ARCHIVE,root+'/source.tar')
+    else:
+        subprocess.run(['docker','exec','deepep_test_zzy','mkdir','-p',root],check=True,capture_output=True,timeout=10)
+        subprocess.run(['docker','cp',TASK_ARCHIVE,'deepep_test_zzy:'+root+'/source.tar'],check=True,capture_output=True,timeout=45)
+    fields=dict(RUNTIME=runtime,SUITE=globals().get('TASK_SUITE','dispatch'),SDK_REVISION=TASK_SDK_REVISION,
+                REVISION=TASK_REVISION,ARCHIVE=root+'/source.tar',ARCHIVE_SHA256=TASK_ARCHIVE_SHA256)
+    source='\n'.join(key+'='+repr(value) for key,value in fields.items())+'\n'+QUERY
+    argv=[sys.executable,'-'] if runtime=='host' else ['docker','exec','-i','deepep_test_zzy','python3','-']
+    p=subprocess.run(argv,input=source,capture_output=True,text=True,timeout=950)
+    report=dict(probe='pod-dispatch-prepare-v1',runtime=runtime,target_exit=p.returncode,container_exit=p.returncode if runtime=='container' else None)
+    if p.returncode==0:report['result']=json.loads(p.stdout)
+    else:
+        pathlib.Path(root,'prepare-stderr.log').write_text(p.stdout+p.stderr)
+        report['error']='TARGET_PYTHON_FAILED'
+except (OSError,ValueError,subprocess.TimeoutExpired,subprocess.CalledProcessError) as exc:
+    report={'probe':'pod-dispatch-prepare-v1','error':type(exc).__name__}
 print(json.dumps(report))

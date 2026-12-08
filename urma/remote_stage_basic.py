@@ -3,6 +3,8 @@ import hashlib
 import json
 from pathlib import Path
 import subprocess
+import shutil
+import sys
 
 CONTAINER = 'deepep_test_zzy'
 
@@ -20,6 +22,7 @@ EXPORT = r'''
 import hashlib,json,pathlib,tarfile
 root=pathlib.Path(ROOT)
 ready=json.loads((root/'prepare-report.json').read_text())
+assert ready.get('runtime','container')==RUNTIME
 assert ready['status']=='PASS' and ready['verified_revision']==REVISION
 assert ready['rounds']==({'warmup':10,'samples':10} if SUITE=='burst' else {'warmup':5,'samples':5})
 assert ready['base_cases']==(8 if SUITE=='burst' else 72)
@@ -33,7 +36,7 @@ with tarfile.open(out,'w:gz',dereference=True) as archive:
         archive.add(root/name,arcname=name)
     nightly=root/'source/tools/urma_coalesce_bench/run_dispatch_nightly.py'
     if nightly.is_file():archive.add(nightly,arcname='source/tools/urma_coalesce_bench/run_dispatch_nightly.py')
-    archive.add('/workspace/tilexr-env-86d5-q66rqjah/lib/libibv_extend.so.4',arcname='lib/libibv_extend.so.4')
+    if RUNTIME!='host':archive.add('/workspace/tilexr-env-86d5-q66rqjah/lib/libibv_extend.so.4',arcname='lib/libibv_extend.so.4')
 print(json.dumps({'sha256':hashlib.sha256(out.read_bytes()).hexdigest(),'bytes':out.stat().st_size,'artifacts':ready['artifacts']}))
 '''
 
@@ -46,16 +49,21 @@ assert pathlib.Path('/usr/local/Ascend/cann-9.3.0/set_env.sh').is_file()
 assert all(os.access('/dev/davinci'+str(i),os.R_OK|os.W_OK) for i in range(8))
 assert os.access('/dev/uburma',os.R_OK|os.W_OK)
 with tarfile.open(bundle) as archive:
-    archive.extractall(root,filter='data')
+    if hasattr(tarfile,'data_filter'):archive.extractall(root,filter='data')
+    else:
+        for member in archive.getmembers():
+            name=pathlib.PurePosixPath(member.name)
+            assert not name.is_absolute() and '..' not in name.parts and (member.isfile() or member.isdir()),'UNSAFE_ARCHIVE'
+        archive.extractall(root)
 for item in ARTIFACTS:
     file=root/'build/urma_sgl'/item['name']
     assert hashlib.sha256(file.read_bytes()).hexdigest()==item['sha256']
 setup=root/'env.sh'
-setup.write_text('#!/usr/bin/env bash\nsource /usr/local/Ascend/cann-9.3.0/set_env.sh\nexport ASCEND_HOME_PATH=/usr/local/Ascend/cann-9.3.0\nexport ASCEND_OPP_PATH="$ASCEND_HOME_PATH/opp"\nexport ASCEND_DRIVER_PATH=/usr/local/Ascend/driver\nexport TILEXR_INSTALL='+str(root/'install')+'\nexport LD_LIBRARY_PATH="'+str(root/'lib')+':$TILEXR_INSTALL/lib:$TILEXR_INSTALL/lib64:$ASCEND_DRIVER_PATH/lib64/driver:$ASCEND_DRIVER_PATH/lib64/common:$ASCEND_HOME_PATH/lib64:$ASCEND_HOME_PATH/aarch64-linux/lib64:${LD_LIBRARY_PATH:-}"\n')
+setup.write_text('#!/usr/bin/env bash\nsource /usr/local/Ascend/cann-9.3.0/set_env.sh\nexport ASCEND_HOME_PATH=/usr/local/Ascend/cann-9.3.0\nexport ASCEND_OPP_PATH="$ASCEND_HOME_PATH/opp"\nexport ASCEND_DRIVER_PATH=/usr/local/Ascend/driver\nexport TILEXR_INSTALL='+str(root/'install')+'\nexport LD_LIBRARY_PATH="'+str(root/'lib')+':/usr/lib64:$TILEXR_INSTALL/lib:$TILEXR_INSTALL/lib64:$ASCEND_DRIVER_PATH/lib64/driver:$ASCEND_DRIVER_PATH/lib64/common:$ASCEND_HOME_PATH/lib64:$ASCEND_HOME_PATH/aarch64-linux/lib64:${LD_LIBRARY_PATH:-}"\n')
 launch=root/'run-base.sh'
 launch.write_text('#!/usr/bin/env bash\nset -e\nsource '+str(setup)+'\nexport NODE_INDEX='+str(NODE)+'\nexport BOOTSTRAP_IPV4='+SEED+'\nexec python3 '+str(root/'source/tools/urma_coalesce_bench/run_dispatch.py')+' --build '+str(root/'build/urma_sgl')+' --output '+str(root/'results/base')+' --nodes 8 --node-index "$NODE_INDEX" --comm-ip "$BOOTSTRAP_IPV4" --port 28700 "$@"\n')
 launch.chmod(0o700)
-report={'revision':REVISION,'node':NODE,'status':'FAIL','root':str(root),'npu_test_run':False,'occupancy_checked':False}
+report={'runtime':RUNTIME,'revision':REVISION,'node':NODE,'status':'FAIL','root':str(root),'npu_test_run':False,'occupancy_checked':False}
 def run(name,code,timeout=20):
     p=subprocess.run(['bash','-c','source "$1" >/dev/null 2>&1\n'+code,'check',str(setup)],capture_output=True,text=True,timeout=timeout)
     (root/(name+'.log')).write_text(p.stdout+p.stderr)
@@ -90,25 +98,32 @@ print(json.dumps(report))
 
 def main():
     revision = CONFIG['revision']
-    root = '/workspace/tilexr-dispatch-86d5-' + revision[:12]
+    runtime=CONFIG.get('runtime','container');assert runtime in ('host','container')
+    root = ('/tmp/tilexr-native-86d5-' if runtime=='host' else '/workspace/tilexr-dispatch-86d5-') + revision[:12]
+    def target_python(source,timeout):
+        return command([sys.executable,'-'] if runtime=='host' else ['docker','exec','-i',CONTAINER,'python3','-'],timeout,source)
     host_root = Path('/tmp/tilexr-basic-cluster-86d5-' + revision[:12])
     host_root.mkdir(mode=0o700, exist_ok=True)
-    report = dict(revision=revision, node=CONFIG['node'], action=CONFIG['action'], status='FAIL', npu_test_run=False)
+    report = dict(runtime=runtime,revision=revision, node=CONFIG['node'], action=CONFIG['action'], status='FAIL', npu_test_run=False)
     try:
         if CONFIG['action'] == 'export':
-            body = 'SUITE='+repr(CONFIG.get('suite','dispatch'))+'\nROOT=' + repr(root) + '\nREVISION=' + repr(revision) + '\n' + EXPORT
-            data = json.loads(command(['docker', 'exec', '-i', CONTAINER, 'python3', '-'], 60, body))
-            command(['docker', 'cp', CONTAINER + ':' + root + '/cluster-bundle.tar.gz', str(host_root / 'cluster-bundle.tar.gz')], 60)
+            body = 'RUNTIME='+repr(runtime)+'\nSUITE='+repr(CONFIG.get('suite','dispatch'))+'\nROOT=' + repr(root) + '\nREVISION=' + repr(revision) + '\n' + EXPORT
+            data = json.loads(target_python(body,60))
+            if runtime=='host':shutil.copyfile(root+'/cluster-bundle.tar.gz',host_root/'cluster-bundle.tar.gz')
+            else:command(['docker','cp',CONTAINER+':'+root+'/cluster-bundle.tar.gz',str(host_root/'cluster-bundle.tar.gz')],60)
             assert hashlib.sha256((host_root / 'cluster-bundle.tar.gz').read_bytes()).hexdigest() == data['sha256']
             report.update(data, status='PASS')
         elif CONFIG['action'] == 'mkdir':
             report['status'] = 'PASS'
         elif CONFIG['action'] == 'prepare':
             assert hashlib.sha256((host_root / 'cluster-bundle.tar.gz').read_bytes()).hexdigest() == CONFIG['sha256']
-            command(['docker', 'exec', CONTAINER, 'mkdir', '-p', root])
-            command(['docker', 'cp', str(host_root / 'cluster-bundle.tar.gz'), CONTAINER + ':' + root + '/cluster-bundle.tar.gz'], 60)
-            body = 'SUITE='+repr(CONFIG.get('suite','dispatch'))+'\nROOT=' + repr(root) + '\nREVISION=' + repr(revision) + '\nNODE=' + repr(CONFIG['node']) + '\nSEED=' + repr(CONFIG['seed']) + '\nSHA256=' + repr(CONFIG['sha256']) + '\nARTIFACTS=' + repr(CONFIG['artifacts']) + '\n' + PREPARE
-            report.update(json.loads(command(['docker', 'exec', '-i', CONTAINER, 'python3', '-'], 90, body)))
+            if runtime=='host':
+                Path(root).mkdir(exist_ok=True);shutil.copyfile(host_root/'cluster-bundle.tar.gz',root+'/cluster-bundle.tar.gz')
+            else:
+                command(['docker','exec',CONTAINER,'mkdir','-p',root])
+                command(['docker','cp',str(host_root/'cluster-bundle.tar.gz'),CONTAINER+':'+root+'/cluster-bundle.tar.gz'],60)
+            body = 'RUNTIME='+repr(runtime)+'\nSUITE='+repr(CONFIG.get('suite','dispatch'))+'\nROOT=' + repr(root) + '\nREVISION=' + repr(revision) + '\nNODE=' + repr(CONFIG['node']) + '\nSEED=' + repr(CONFIG['seed']) + '\nSHA256=' + repr(CONFIG['sha256']) + '\nARTIFACTS=' + repr(CONFIG['artifacts']) + '\n' + PREPARE
+            report.update(json.loads(target_python(body,90)))
     except (AssertionError, OSError, ValueError, RuntimeError, subprocess.TimeoutExpired) as exc:
         report.update(error_type=type(exc).__name__)
     (host_root / (CONFIG['action'] + '-report.json')).write_text(json.dumps(report, indent=2))

@@ -54,7 +54,7 @@ def main(args):
     def call(node,action,extra=None):
         directory,env,options,user,host,port=transport(node)
         try:
-            cfg=dict(suite=args.get('suite','dispatch'),revision=revision,node=node,action=action,seed=hosts[0],**(extra or {}))
+            cfg=dict(runtime=args.get('runtime','container'),suite=args.get('suite','dispatch'),revision=revision,node=node,action=action,seed=hosts[0],**(extra or {}))
             p=execute([str(ssh),'-T',*options,'-p',str(port),user+'@'+host,'python3 -'],input=('CONFIG='+repr(cfg)+'\n'+body).encode(),capture_output=True,env=env,timeout=180)
             (work/(str(node)+'-'+action+'.log')).write_bytes(p.stdout+p.stderr)
             if p.returncode:
@@ -77,11 +77,12 @@ def main(args):
                 raise RuntimeError(classify_error(p.stderr.decode('utf-8','replace')))
         finally:
             directory.cleanup()
-    report=dict(revision=revision,status='FAIL',npu_test_run=False,occupancy_checked=False,nodes=[])
+    report=dict(runtime=args.get('runtime','container'),revision=revision,status='FAIL',npu_test_run=False,occupancy_checked=False,nodes=[])
     try:
         previous={}
         if args.get('resume_failed',False):
             previous=json.loads((work/'summary.json').read_text())
+            assert previous.get('runtime','container')==args.get('runtime','container')
             assert previous['revision']==revision and len(previous['nodes'])==8
             exported={'sha256':previous['bundle_sha256'],'artifacts':previous['nodes'][0]['artifacts']}
         else:

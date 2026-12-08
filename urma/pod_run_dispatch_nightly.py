@@ -36,7 +36,7 @@ def main(args):
     wall_limit=args.get('max_wall_seconds',28800);assert 60<=wall_limit<=28800
     deadline=time.monotonic()+wall_limit
     lock=os.open(work/'active.lock',os.O_CREAT|os.O_EXCL|os.O_WRONLY,0o600);os.close(lock)
-    report=dict(revision=revision,controller_revision=args.get('controller_revision'),run_id=run_id,schema_version=2,
+    report=dict(runtime=args.get('runtime','container'),revision=revision,controller_revision=args.get('controller_revision'),run_id=run_id,schema_version=2,
                 status='PREFLIGHT',expected_cases=expected,cases_passed=0,cases_failed=0,cases_pending=expected,
                 npu_test_run=False,case_timeout_seconds=timeout,retry_failed=retries,max_wall_seconds=wall_limit,
                 concurrent_cases=1,controller_pid=os.getpid(),cases={},attempts=[])
@@ -77,7 +77,7 @@ def main(args):
 
 
     def call(node,action,extra=None,budget=60):
-        config=dict(suite=suite,revision=revision,run_id=run_id,node=node,action=action,seed=transport.hosts[0],adapter_sha256=args.get('burst_adapter_sha256'));config.update(extra or {})
+        config=dict(runtime=args.get('runtime','container'),suite=suite,revision=revision,run_id=run_id,node=node,action=action,seed=transport.hosts[0],adapter_sha256=args.get('burst_adapter_sha256'));config.update(extra or {})
         row=transport.call(node,'CONFIG='+repr(config)+'\n'+body,budget,action)
         if row.get('revision')!=revision or row.get('run_id')!=run_id:
             return dict(node=node,status='UNKNOWN',reason=row.get('reason','IDENTITY_NOT_VERIFIED'))
@@ -154,6 +154,7 @@ def main(args):
     try:
         save();assert shutil.disk_usage(work).free>=5*(1<<30),'LOCAL_DISK_SPACE_LOW'
         stage=json.loads((Path.cwd()/('basic-cluster-stage-'+revision[:12])/'summary.json').read_text())
+        assert stage.get('runtime','container')==args.get('runtime','container')
         assert stage['status']=='PASS' and stage['revision']==revision
         report['artifacts']=stage['nodes'][0]['artifacts']
         ready=calls(range(8),'nightly_prepare',{'artifacts':report['artifacts']},150);report['preflight']=ready
@@ -175,6 +176,7 @@ def main(args):
             assert re.fullmatch('[A-Za-z0-9_.-]{1,64}',resume) and resume!=run_id
             previous_root=Path.cwd()/('dispatch-nightly-'+resume);previous=json.loads((previous_root/'summary.json').read_text())
             assert previous['schema_version']==2 and previous['revision']==revision
+            assert previous.get('runtime','container')==args.get('runtime','container')
             old_pid=previous.get('controller_pid')
             if (previous_root/'active.lock').exists():
                 if os.name=='nt':
@@ -183,7 +185,7 @@ def main(args):
                 else:alive=bool(old_pid and Path('/proc',str(old_pid)).exists())
                 assert not alive,'PREVIOUS_CONTROLLER_STILL_RUNNING'
                 def recover(node):
-                    config=dict(suite=suite,revision=revision,run_id=resume,node=node,action='cleanup',seed=transport.hosts[0])
+                    config=dict(runtime=args.get('runtime','container'),suite=suite,revision=revision,run_id=resume,node=node,action='cleanup',seed=transport.hosts[0])
                     return transport.call(node,'CONFIG='+repr(config)+'\n'+body,45,'resume-cleanup')
                 with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:cleaned=list(pool.map(recover,range(8)))
                 assert all(r.get('run_id')==resume and r.get('revision')==revision and r.get('status')=='PASS' and r.get('owned_remaining')==0 for r in cleaned),'PREVIOUS_CLEANUP_NOT_CONFIRMED'

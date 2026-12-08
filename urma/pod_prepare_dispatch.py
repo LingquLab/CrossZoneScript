@@ -18,6 +18,7 @@ BRANCH = 'codex/dispatch-read-write-bandwidth'
 
 def main(args):
     revision = args['revision']
+    runtime=args.get('runtime','container');assert runtime in ('host','container')
     suite=args.get('suite','dispatch');assert suite in ('dispatch','burst')
     assert len(revision) == 40 and all(c in '0123456789abcdef' for c in revision)
     work = Path.cwd() / ('tilexr-basic-prepare-' + revision[:12])
@@ -29,7 +30,7 @@ def main(args):
     scp = ssh.with_name('scp.exe' if os.name == 'nt' else 'scp')
     known = Path.home() / '.ssh/known_hosts'
     assert known.is_file()
-    report = dict(revision=revision, host=host, status='FAIL', npu_test_run=False)
+    report = dict(revision=revision, host=host, status='FAIL', npu_test_run=False,runtime=runtime)
     stage = 'candidate_fetch'
 
     def git(argv, cwd=None, timeout=180):
@@ -107,10 +108,10 @@ def main(args):
                                 user + '@' + host + ':' + remote + '/source.tar'],
                                stdin=subprocess.DEVNULL, capture_output=True, env=env, timeout=180)
             assert p.returncode == 0, 'SCP_FAILED'
-            stage = 'container_compile'
-            assert args['container'] == 'deepep_test_zzy'
+            stage = 'host_compile' if runtime=='host' else 'container_compile'
+            assert runtime=='host' or args['container']=='deepep_test_zzy'
             body = Path(__file__).with_name('remote_prepare_dispatch.py').read_text()
-            script = 'TASK_SUITE = '+repr(suite)+'\n'+'TASK_SDK_REVISION = ' + repr(sdk_revision) + '\nTASK_REVISION = ' + repr(revision) + '\nTASK_ARCHIVE = ' + repr(remote + '/source.tar') + '\nTASK_ARCHIVE_SHA256 = ' + repr(sha) + '\n' + body
+            script = 'TASK_RUNTIME = '+repr(runtime)+'\n'+'TASK_SUITE = '+repr(suite)+'\n'+'TASK_SDK_REVISION = ' + repr(sdk_revision) + '\nTASK_REVISION = ' + repr(revision) + '\nTASK_ARCHIVE = ' + repr(remote + '/source.tar') + '\nTASK_ARCHIVE_SHA256 = ' + repr(sha) + '\n' + body
             report['remote'] = remote_exec(script, 1050)
             assert report['remote'].get('result', {}).get('status') == 'PASS'
         assert git(['status', '--porcelain', '--untracked-files=no'], repo) == ''
