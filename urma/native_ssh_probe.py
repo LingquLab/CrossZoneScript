@@ -154,7 +154,10 @@ def probe(args):
                     "askpass_local_exit_code": local.returncode, "askpass_matches_document": helper_matches,
                     "ssh_exit_code": result.returncode, "server_auth_methods": sorted(methods),
                     "ssh_failure_category": classify_error(stderr) if result.returncode else None}
-        remote = Path(__file__).with_name("remote_environment.py").read_bytes()
+        remote_script = args.get("remote_script", "remote_environment.py")
+        if remote_script not in {"remote_environment.py", "remote_connectivity.py"}:
+            raise ProbeError("REMOTE_SCRIPT_NOT_ALLOWED")
+        remote = Path(__file__).with_name(remote_script).read_bytes()
         try:
             result = subprocess.run(command, input=remote, capture_output=True, env=env, timeout=70)
         except subprocess.TimeoutExpired:
@@ -165,7 +168,8 @@ def probe(args):
         observations = json.loads(result.stdout.decode("utf-8"))
     except (ValueError, UnicodeDecodeError):
         raise ProbeError("REMOTE_RESPONSE_NOT_JSON") from None
-    if not isinstance(observations, dict) or observations.get("probe") != "urma-read-environment-v1":
+    expected = "pod-connectivity-v1" if remote_script == "remote_connectivity.py" else "urma-read-environment-v1"
+    if not isinstance(observations, dict) or observations.get("probe") != expected:
         raise ProbeError("REMOTE_RESPONSE_UNEXPECTED")
     return {"status": "CONNECTED", "host": host, "ssh_client": str(ssh), "environment": observations}
 
