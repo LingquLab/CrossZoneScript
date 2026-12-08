@@ -23,6 +23,9 @@ source = Path(ROOT)/'.megamoe-runs/analysis/pr22-provided-archive/full_statistic
 saved = json.loads(source.read_text(encoding='utf-8'))
 result = dict(read_only=True, archive=ARCHIVE, archive_sha256=saved['archive_sha256'],
               npu_workloads_started=False, cases=[], provenance=[], worker_configuration=[], summary_records=[])
+counterpart=Path(ARCHIVE).with_name('pr22-timer0.tar.gz')
+result['timer0_counterpart']=dict(path=str(counterpart),exists=counterpart.is_file())
+if counterpart.is_file(): result['timer0_counterpart']['bytes']=counterpart.stat().st_size
 for case in saved['rank_details']:
     ranks = case['ranks']
     def select(row):
