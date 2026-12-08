@@ -6,6 +6,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import time
 
 from native_ssh_probe import find_ssh, read_credentials, classify_error
 
@@ -39,10 +40,18 @@ class PodTransport:
                        '-o', 'ConnectionAttempts=1', '-o', 'NumberOfPasswordPrompts=1',
                        '-o', 'PreferredAuthentications=password', '-o', 'PubkeyAuthentication=no',
                        '-p', str(port), user + '@' + host, 'python3 -']
-            try:
-                result = subprocess.run(command, input=source.encode(), capture_output=True, env=env, timeout=timeout)
-            except subprocess.TimeoutExpired:
-                return dict(node=node, host=host, status='UNKNOWN', reason='SSH_TIMEOUT')
+            for attempt in range(2):
+                try:
+                    result = subprocess.run(command, input=source.encode(), capture_output=True, env=env, timeout=timeout)
+                except subprocess.TimeoutExpired:
+                    return dict(node=node, host=host, status='UNKNOWN', reason='SSH_TIMEOUT')
+                # 已观察到节点偶发拒绝同一组凭据；仅在认证失败、远端尚未执行时再连接一次。
+                auth_failed = result.returncode == 255 and not result.stdout and classify_error(result.stderr.decode('utf-8','replace')) == 'AUTHENTICATION_FAILED'
+                if attempt == 0 and auth_failed:
+                    (self.work / (str(node) + '-' + label + '-auth-attempt1.log')).write_bytes(result.stderr)
+                    time.sleep(5)
+                    continue
+                break
             (self.work / (str(node) + '-' + label + '.log')).write_bytes(result.stdout + result.stderr)
             try:
                 data = json.loads(result.stdout)

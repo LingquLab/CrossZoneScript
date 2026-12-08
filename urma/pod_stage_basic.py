@@ -10,7 +10,7 @@ import subprocess
 import sys
 import tempfile
 
-from native_ssh_probe import find_ssh, read_credentials
+from native_ssh_probe import find_ssh, read_credentials, classify_error
 
 
 def main(args):
@@ -48,7 +48,8 @@ def main(args):
             cfg=dict(revision=revision,node=node,action=action,seed=hosts[0],**(extra or {}))
             p=subprocess.run([str(ssh),'-T',*options,'-p',str(port),user+'@'+host,'python3 -'],input=('CONFIG='+repr(cfg)+'\n'+body).encode(),capture_output=True,env=env,timeout=180)
             (work/(str(node)+'-'+action+'.log')).write_bytes(p.stdout+p.stderr)
-            assert p.returncode==0
+            if p.returncode:
+                raise RuntimeError(classify_error(p.stderr.decode('utf-8','replace')))
             data=json.loads(p.stdout)
             assert data['revision']==revision and data['node']==node
             return dict(data,host=host)
@@ -62,25 +63,37 @@ def main(args):
             else:
                 paths=[str(work/'cluster-bundle.tar.gz'),user+'@'+host+':'+remote+'/cluster-bundle.tar.gz']
             p=subprocess.run([str(scp),'-q',*options,'-P',str(port),*paths],stdin=subprocess.DEVNULL,capture_output=True,env=env,timeout=120)
-            assert p.returncode==0
+            (work/(str(node)+'-copy.log')).write_bytes(p.stdout+p.stderr)
+            if p.returncode:
+                raise RuntimeError(classify_error(p.stderr.decode('utf-8','replace')))
         finally:
             directory.cleanup()
     report=dict(revision=revision,status='FAIL',npu_test_run=False,occupancy_checked=False,nodes=[])
     try:
-        exported=call(0,'export')
-        assert exported['status']=='PASS'
-        copy(0,download=True)
+        previous={}
+        if args.get('resume_failed',False):
+            previous=json.loads((work/'summary.json').read_text())
+            assert previous['revision']==revision and len(previous['nodes'])==8
+            exported={'sha256':previous['bundle_sha256'],'artifacts':previous['nodes'][0]['artifacts']}
+        else:
+            exported=call(0,'export')
+            assert exported['status']=='PASS'
+            copy(0,download=True)
         assert hashlib.sha256((work/'cluster-bundle.tar.gz').read_bytes()).hexdigest()==exported['sha256']
         report['bundle_sha256']=exported['sha256']
         def prepare(node):
             try:
+                if previous and previous['nodes'][node]['status']=='PASS':
+                    assert previous['nodes'][node]['artifacts']==exported['artifacts']
+                    return previous['nodes'][node]
                 if node:
                     ready=call(node,'mkdir')
                     assert ready['status']=='PASS'
                     copy(node)
                 return call(node,'prepare',dict(sha256=exported['sha256'],artifacts=exported['artifacts']))
             except Exception as exc:
-                return dict(node=node,host=hosts[node],status='FAIL',error_type=type(exc).__name__)
+                return dict(node=node,host=hosts[node],status='FAIL',error_type=type(exc).__name__,
+                            reason=str(exc) if isinstance(exc,RuntimeError) else None)
         with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
             report['nodes']=list(pool.map(prepare,range(8)))
         if all(node['status']=='PASS' for node in report['nodes']):report['status']='PASS'

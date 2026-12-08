@@ -27,13 +27,17 @@ def main(args):
     try:
         common={key:args[key] for key in ('revision','host','credential_file')}
         if not args.get('reuse_staged',False):
-            report['active_stage']='build'
-            with (work/'build.log').open('w') as output,contextlib.redirect_stdout(output):
-                code=pod_prepare_dispatch.main(dict(common,container='deepep_test_zzy',sdk_revision=args['sdk_revision']))
-            assert code==0,'BUILD_FAILED'
+            if args.get('reuse_build',False):
+                built=json.loads((Path.cwd()/('tilexr-basic-prepare-'+revision[:12])/'summary.json').read_text())
+                assert built['status']=='PASS' and built['revision']==revision,'BUILD_NOT_VERIFIED'
+            else:
+                report['active_stage']='build'
+                with (work/'build.log').open('w') as output,contextlib.redirect_stdout(output):
+                    code=pod_prepare_dispatch.main(dict(common,container='deepep_test_zzy',sdk_revision=args['sdk_revision']))
+                assert code==0,'BUILD_FAILED'
             report['active_stage']='stage'
             with (work/'stage.log').open('w') as output,contextlib.redirect_stdout(output):
-                code=pod_stage_basic.main(common)
+                code=pod_stage_basic.main(dict(common,resume_failed=args.get('reuse_build',False)))
             assert code==0,'STAGE_FAILED'
         stage=json.loads((Path.cwd()/('basic-cluster-stage-'+revision[:12])/'summary.json').read_text())
         assert stage['status']=='PASS' and stage['revision']==revision and len(stage['nodes'])==8

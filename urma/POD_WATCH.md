@@ -4,6 +4,8 @@
 
 `pod_prepare_dispatch_nightly.py` 接收 `host`、`credential_file`、TileXR `revision`、已验证的 `sdk_revision` 和本次 CrossZoneScript `controller_revision`，按固定提交构建 `urma_bench` 与设备ELF，部署到八节点并核对散列、版本、依赖、RootInfo和完整dry-run。SDK源文件相同时复用已有安装。`reuse_staged=true` 只用于构建与分发已通过、仅需重新核验的同一提交。此入口不会启动空闲监控或NPU用例。
 
+构建通过而部分节点分发失败时，传 `reuse_build=true`：要求同一提交已有构建PASS记录和散列一致的本地部署包，只向未通过节点重传与准备，然后重新核验八节点。SSH仅在明确认证失败、远端尚未执行且没有stdout时，间隔5秒再连接一次；已开始执行的命令或网络中断不会自动重放。
+
 成功后在会话目录 `dispatch-nightly-ready-<revision前12位>/` 保存 `cases.json`、八节点检查记录、带散列的 `runner/`、启动配置、`start-nightly.py` 与 `run-nightly.cmd`，状态为 `PREPARED_PAUSED`。
 
 夜间由用户运行 `python start-nightly.py --start`，或在绿区Windows启动 `run-nightly.cmd`。不带 `--start` 只打印暂停状态。该命令在前台运行，终端需要保持在线；不使用HAPI session job运行测试。
