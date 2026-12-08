@@ -1,4 +1,5 @@
 import json, pathlib, sys, tempfile
+import contextlib, io
 import run_pod94_99 as run
 ROOT='/mnt/share/megamoe_ep64_integrated_e261'
 run.SHARE_ROOT=ROOT
@@ -9,4 +10,9 @@ f.write_text(json.dumps(options))
 sys.argv=[sys.argv[0],'--args-file',str(f)]
 # This action only transfers sources, builds the Host extension and imports it on workers.
 # It never calls device initialization, allocation, kernel launch or an occupancy-dependent test.
-run.main()
+capture=io.StringIO()
+with contextlib.redirect_stdout(capture):
+    run.main()
+report=json.loads(capture.getvalue().strip().splitlines()[-1])
+assert report.get("status")=="PASS", "preparation failed; inspect saved green evidence"
+print(json.dumps(report))
