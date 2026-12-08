@@ -14,6 +14,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import datetime
 
 revision, attempt, cases = sys.argv[1], int(sys.argv[2]), json.loads(sys.argv[3])
 pattern = re.compile(r'error|fail|timeout|terminate|killed|abort|exception|507\d+|out of memory', re.I)
@@ -28,12 +29,17 @@ def snippets(path):
     matched=[line for line in lines if pattern.search(line)]
     chosen=matched[-4:] if matched else lines[-2:]
     return dict(exists=True, bytes=path.stat().st_size,
+                modified_utc=datetime.datetime.fromtimestamp(path.stat().st_mtime,datetime.timezone.utc).isoformat(),
                 excerpts=[re.sub(r'[\x00-\x1f\x7f]', ' ', line)[-240:] for line in chosen])
 
 rows=[]
+evidence_times=[]
 for bs, percent, mode in cases:
     root=Path('/root/ubx-ep16-hybrid-'+revision[:12]+('-core-total' if mode=='core-total' else ''))
     case=root/f'bs{bs}-{mode}-rdma{percent}-{attempt}'
+    related=list(case.glob('rank*/worker.log'))+list(case.glob('clock-calibration/*.log'))
+    related.append(root/(case.name+'-controller.log'))
+    evidence_times.extend(path.stat().st_mtime for path in related if path.is_file())
     clocks={}
     for device in (0,1,15):
         clocks[str(device)]=snippets(case/f'clock-calibration/local{device}.log')
@@ -61,9 +67,65 @@ for pid in sorted({pid for device in devices for pid in device['pids']}):
         continue
     fields={key:value.strip() for key,value in (line.split(':',1) for line in stat.read_text().splitlines() if ':' in line)}
     processes.append(dict(pid=pid, name=fields.get('Name'), state=fields.get('State'),rss=fields.get('VmRSS')))
+# Current cgroup counters are supporting evidence only; their historical totals are not attributed to this run.
+cgroups=[]
+for line in Path('/proc/self/cgroup').read_text().splitlines():
+    hierarchy,controllers,relative=line.split(':',2)
+    if hierarchy=='0' and not controllers:
+        base=Path('/sys/fs/cgroup')
+    elif 'memory' in controllers.split(','):
+        base=Path('/sys/fs/cgroup/memory')
+    else:
+        continue
+    target=base/relative.lstrip('/')
+    if not target.is_dir():
+        target=base
+    for directory in [target,*target.parents]:
+        if directory!=base and base not in directory.parents:
+            break
+        files={}
+        for name in ('memory.events','memory.events.local','memory.current','memory.peak','memory.max',
+                     'memory.high','memory.oom.group','memory.limit_in_bytes','memory.usage_in_bytes',
+                     'memory.max_usage_in_bytes','memory.failcnt','memory.oom_control'):
+            path=directory/name
+            if path.is_file():
+                value=path.read_text().strip()
+                if len(value)<=1500 and re.fullmatch(r'[a-zA-Z0-9_ \n]+',value):
+                    files[name]=value
+        if files:
+            cgroups.append(dict(path=str(directory),values=files))
+        if directory==base or len(cgroups)>=8:
+            break
+
+kernel_evidence={}
+if evidence_times:
+    first,last=min(evidence_times)-180,max(evidence_times)+30
+    argv=['journalctl','-k','--since','@'+str(int(first)),'--until','@'+str(int(last)),
+          '-n','400','--no-pager','-o','short-unix']
+    try:
+        proc=subprocess.run(argv,capture_output=True,text=True,timeout=20)
+        matches=[line for line in proc.stdout.splitlines() if re.search(
+            r'oom|out of memory|killed process|ubx_dispatch|ubx_clock|memory cgroup',line,re.I)]
+        kernel_evidence=dict(exit=proc.returncode,window_start=first,window_end=last,
+                             matching_lines=len(matches),excerpts=[line[-400:] for line in matches[-12:]])
+    except (OSError,subprocess.TimeoutExpired) as error:
+        kernel_evidence=dict(unavailable=type(error).__name__)
+    # A host without retained journald kernel entries may still have the same bounded dmesg window.
+    if not kernel_evidence.get('matching_lines'):
+        stamp=lambda value:datetime.datetime.fromtimestamp(value).astimezone().strftime('%Y-%m-%d %H:%M:%S')
+        try:
+            proc=subprocess.run(['dmesg','--since',stamp(first),'--until',stamp(last),'--time-format','iso'],
+                                capture_output=True,text=True,timeout=20)
+            matches=[line for line in proc.stdout.splitlines() if re.search(
+                r'oom|out of memory|killed process|ubx_dispatch|ubx_clock|memory cgroup',line,re.I)]
+            kernel_evidence['dmesg']=dict(exit=proc.returncode,matching_lines=len(matches),
+                                          excerpts=[line[-400:] for line in matches[-12:]])
+        except (OSError,subprocess.TimeoutExpired) as error:
+            kernel_evidence['dmesg']=dict(unavailable=type(error).__name__)
 meminfo=dict(line.split(':',1) for line in Path('/proc/meminfo').read_text().splitlines() if ':' in line)
 print(json.dumps(dict(revision=revision,attempt=attempt,cases=rows,devices=devices,processes=processes,
-                     memory={key:meminfo[key].strip() for key in ('MemTotal','MemAvailable','SwapFree')}),separators=(',',':')))
+                     memory={key:meminfo[key].strip() for key in ('MemTotal','MemAvailable','SwapFree')},
+                     cgroup_current=cgroups,kernel_evidence=kernel_evidence),separators=(',',':')))
 '''
 
 
