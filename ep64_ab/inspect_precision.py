@@ -13,9 +13,9 @@ def git(*args):
  r=subprocess.run(['git','-C',str(repo),*args],capture_output=True,text=True,timeout=15)
  return r.stdout.strip() if r.returncode==0 else 'UNAVAILABLE'
 lines=s.splitlines()
-keys=['precision','correct','skip','torchrun','python','ssh','rank','test','docker','source','BS_LIST','REPO_DIR']
+keys=['docker exec','check_close','assert_close','assert ','USE_DOCKER','IN_CONTAINER','RUN_ON_HOST','max_diff','diff =','cosine','allclose']
 selected=[(i+1,l[:220]) for i,l in enumerate(lines) if any(k.lower() in l.lower() for k in keys)]
-print(json.dumps({'candidate_commit':git('rev-parse','HEAD'),'candidate_status':git('status','--porcelain')[:1000],'script_lines':len(lines),'entry_excerpt':selected[:8],'referenced_scripts':sorted(set(re.findall(r'[\w./-]+\.(?:py|sh)',s)))}))
+print(json.dumps({'candidate_commit':git('rev-parse','HEAD'),'candidate_status':git('status','--porcelain')[:1000],'script_lines':len(lines),'precision_excerpt':selected[:8], 'control_variables': sorted(set(re.findall(r'\$\{([A-Z_][A-Z_0-9]*)',s))), 'worker_imports':[l.strip() for l in lines if l.startswith(('import ', 'from '))][:20],'referenced_scripts':sorted(set(re.findall(r'[\w./-]+\.(?:py|sh)',s)))}))
 '''
 rc,out,err=ssh_exec(h,u,pw,['python3','-c',code],timeout=40)
 assert rc==0 and not err, 'precision launcher inspection failed'
