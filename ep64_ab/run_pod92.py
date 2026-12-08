@@ -132,8 +132,10 @@ def run_ok(argv, stdin_file=None, timeout=600):
 
 # 1. Copy staged bundles & elfutils headers into master container
 run_ok(ctr_cmd(master, ['mkdir', '-p', f'{ctr_root}/bundles', f'{ctr_root}/elfutils-inc']), timeout=20)
+tmp_stage = pathlib.Path('/tmp/megamoe_stage_tmp')
+tmp_stage.mkdir(parents=True, exist_ok=True)
 for bname in (bundle_name, 'deep-jit.bundle', 'magic_enum.bundle'):
-    src_b = staged_src / bname
+    src_b = tmp_stage / bname if (tmp_stage / bname).is_file() else (staged_src / bname)
     if not src_b.is_file():
         raise RuntimeError(f'missing_bundle:{src_b}')
     run_ok(['docker', 'cp', str(src_b), f'{cname}:{ctr_root}/bundles/{bname}'], timeout=30)
@@ -180,7 +182,7 @@ timeout -k 10 540 bash "$wt/scripts/package_megamoe_run.sh" "$wt" {shlex.quote(r
         raise RuntimeError(f'bad_snap:{snap[:120]}')
 
     # Stream snapshot tarball to all 7 peers and verify import on all 8 nodes
-    tmp_tar = staged_src / f'snap-{variant}.tar.gz'
+    tmp_tar = tmp_stage / f'snap-{variant}.tar.gz'
     run_ok(['docker', 'cp', f'{cname}:{snap}.tar.gz', str(tmp_tar)], timeout=90)
     snap_parent = str(pathlib.Path(snap).parent)
     q_snap = shlex.quote(snap)

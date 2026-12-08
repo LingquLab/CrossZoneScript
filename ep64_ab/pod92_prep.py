@@ -340,7 +340,7 @@ def run_local(cmd, cwd=None, timeout=180):
     return p.stdout
 
 
-def build_and_upload_main_bundle(client, repo_url, upstream_url, revisions, remote_bundle_name):
+def build_and_upload_main_bundle(client, repo_url, upstream_url, revisions, remote_bundle_name, upload_dir=HANDOVER_DIR):
     cache = Path(tempfile.gettempdir()) / "megamoe-ep64-deepgemm-src"
     if not (cache / ".git").is_dir():
         run_local(["git", "clone", repo_url, str(cache)], timeout=240)
@@ -360,9 +360,12 @@ def build_and_upload_main_bundle(client, repo_url, upstream_url, revisions, remo
     bdir.mkdir(parents=True, exist_ok=True)
     bpath = bdir / remote_bundle_name
     run_local(["git", "bundle", "create", str(bpath), *revisions.keys()], cwd=str(cache), timeout=120)
+    stdin, out, err = client.exec_command(shlex.join(["mkdir", "-p", upload_dir]), timeout=15)
+    stdin.close()
+    out.channel.recv_exit_status()
     sftp = client.open_sftp()
     try:
-        sftp.put(str(bpath), f"{HANDOVER_DIR}/{remote_bundle_name}")
+        sftp.put(str(bpath), f"{upload_dir}/{remote_bundle_name}")
     finally:
         sftp.close()
     return bpath.stat().st_size
@@ -385,8 +388,12 @@ def main():
         upstream_url = options.get("upstream_url", "https://github.com/baimangmang3/DeepGEMM-Ascend-public.git")
         revisions = options["revisions"]
         bundle_name = options.get("bundle_name", "main-6a723ff.bundle")
+        upload_dir = options.get("upload_dir", HANDOVER_DIR)
         with ssh_connect_host(hosts[0], user, password, attempts=3) as ctrl:
-            bsize = 0 if options.get("skip_upload") else build_and_upload_main_bundle(ctrl, repo_url, upstream_url, revisions, bundle_name)
+            bsize = 0 if options.get("skip_upload") else build_and_upload_main_bundle(ctrl, repo_url, upstream_url, revisions, bundle_name, upload_dir=upload_dir)
+            if options.get("upload_only"):
+                print(json.dumps({"status": "PASS", "npu_work_started": False, "upload_dir": upload_dir, "bundle_name": bundle_name, "bundle_bytes": bsize, "revisions": revisions}, ensure_ascii=False))
+                return 0
             cmd = shlex.join(["python3", "-c", STAGE_HOST_PY, HANDOVER_DIR, bundle_name, json.dumps(revisions)])
             stdin, out, err = ctrl.exec_command(cmd, timeout=180)
             stdin.close()
