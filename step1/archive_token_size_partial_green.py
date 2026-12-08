@@ -10,7 +10,7 @@ p=subprocess.run([*pref,'python3 -'],input=(here/'remote_export_token_size_parti
 Path('token-size-partial-export.stdout.log').write_text(p.stdout);Path('token-size-partial-export.stderr.log').write_text(p.stderr)
 assert p.returncode==0,'Remote evidence packaging failed; no tests reexecuted'
 meta=json.loads(p.stdout);assert meta['status']=='PACKAGED_PARTIAL' and meta['accepted_cases']==3
-base=Path('D:/work/UBX\u653b\u5173');base.mkdir(parents=True,exist_ok=True)
+base=Path('D:/work/UBX\u653b\u5173/urma');base.mkdir(parents=True,exist_ok=True)
 dest=base/'2026-12-08-EP16-rank0-token-bytes-2130f90-partial'
 if dest.exists():dest=base/('2026-12-08-EP16-rank0-token-bytes-2130f90-partial-'+str(time.time_ns()))
 dest.mkdir();archive=dest/'archive.zip'
