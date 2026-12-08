@@ -10,7 +10,7 @@ for name,digest in receipt['artifacts'].items():assert hashlib.sha256((build/nam
 assert hashlib.sha256((root/'rootinfo-compatible.json').read_bytes()).hexdigest()==smoke['rootinfo']['sha256']
 sys.path.insert(0,str(root/'source-ffd3a83/dispatch/dispatch-release/tests/hardware'))
 from run_ep16_sixpeer import packet_count,incremental_bandwidth
-output=root/f'formal-{profile}-{size}';output.mkdir()
+output=root/f'formal-{profile}-{size}-r2';output.mkdir()
 records=[]
 setup='set -e\nsource /usr/local/Ascend/ascend-toolkit/set_env.sh\n'
 setup+='export LD_LIBRARY_PATH='+shlex.quote(str(root/'urma-install/lib'))+':/usr/local/Ascend/driver/lib64:/root/deepep-build-validation/frozen-A-sdk-host188-v1/shmem/lib:${LD_LIBRARY_PATH:-}\n'
