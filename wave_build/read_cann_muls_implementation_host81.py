@@ -7,11 +7,12 @@ CODE=r'''
 from pathlib import Path
 import json
 cann=Path('/usr/local/Ascend/cann-9.3.0')
-roots=[cann/'include/ascendc',cann/'compiler/tikcpp/tikcfw']
+roots=[cann.resolve()]
+root_dirs=[str(p) for p in cann.iterdir() if p.is_dir()][:25]
 seen=set();files=[]
 for root in roots:
  if not root.is_dir():continue
- for pattern in ['*vec_unary_scalar*impl.h','*vec_unary_scalar*intf.h']:
+ for pattern in ['*scalar*impl.h','*scalar*intf.h']:
   for p in root.rglob(pattern):
    if p.resolve() not in seen:seen.add(p.resolve());files.append(p)
 rows=[]
@@ -25,7 +26,7 @@ for p in files:
  for i in starts[:4]:snippets.append(dict(line=i+1,text='\n'.join(text[max(0,i-3):i+22])))
  rows.append(dict(path=str(p),snippets=snippets))
  if len(rows)>=9:break
-print(json.dumps(dict(read_only=True,device_launch=False,files_found=len(files),implementations=rows),separators=(',',':')))
+print(json.dumps(dict(read_only=True,device_launch=False,files_found=len(files),root_directories=root_dirs,matching_files=[str(p) for p in files][:24],implementations=rows),separators=(',',':')))
 '''
 q=subprocess.run([*find_ssh('90.90.93.81'),'python3 -'],input=CODE,capture_output=True,text=True,timeout=120)
 assert q.returncode==0,'CANN scalar multiply implementation query failed'
