@@ -3,7 +3,7 @@ import json
 import subprocess
 
 QUERY = r'''
-import hashlib, json, os, pathlib, subprocess
+import hashlib, json, os, pathlib, subprocess, tarfile
 
 root = pathlib.Path('/workspace/tilexr-dispatch-86d5-' + REVISION[:12])
 root.mkdir(exist_ok=True)
@@ -33,15 +33,13 @@ try:
     assert p.returncode == 0
     env.update(dict(part.split('=', 1) for part in p.stdout.decode().split('\0') if '=' in part))
     assert pathlib.Path(env['ASCEND_HOME_PATH']).resolve() == pathlib.Path('/usr/local/Ascend/cann-9.3.0')
-    if not source.exists():
-        step('git_init', ['git', 'init', str(source)])
-        step('git_origin', ['git', '-C', str(source), 'remote', 'add', 'origin', 'https://github.com/LingquLab/TileXR.git'])
-    step('git_fetch', ['git', '-C', str(source), 'fetch', '--depth', '1', 'origin', REVISION], timeout=120)
-    step('git_checkout', ['git', '-C', str(source), 'checkout', '--detach', REVISION])
-    actual = subprocess.run(['git', '-C', str(source), 'rev-parse', 'HEAD'], env=env, capture_output=True, text=True, timeout=8)
-    assert actual.stdout.strip() == REVISION
-    report['verified_revision'] = actual.stdout.strip()
-    step('submodules', ['git', '-C', str(source), 'submodule', 'update', '--init', '--depth', '1', '3rdparty/spdlog', '3rdparty/picojson'], timeout=150)
+    archive = pathlib.Path(ARCHIVE)
+    assert hashlib.sha256(archive.read_bytes()).hexdigest() == ARCHIVE_SHA256
+    source.mkdir(exist_ok=True)
+    with tarfile.open(archive) as bundle:
+        bundle.extractall(source, filter='data')
+    report['verified_revision'] = REVISION
+    report['source_archive_sha256'] = ARCHIVE_SHA256
     driver = pathlib.Path('/usr/local/Ascend/driver')
     driver_headers = pathlib.Path(env['ASCEND_HOME_PATH']) / 'aarch64-linux/include/driver'
     if not (driver / 'kernel/inc').is_dir() and driver_headers.is_dir():
@@ -59,32 +57,33 @@ try:
     env['TILEXR_INSTALL'] = str(install)
     env['LD_LIBRARY_PATH'] = str(install / 'lib') + ':' + str(install / 'lib64') + ':' + env.get('LD_LIBRARY_PATH', '')
     step('bench_configure', ['cmake', '-S', str(source / 'tools/urma_coalesce_bench'), '-B', str(root / 'build/urma_sgl'), '-DASCEND_HOME_PATH=' + env['ASCEND_HOME_PATH'], '-DTILEXR_INSTALL=' + str(install)], timeout=60)
-    step('bench_build', ['cmake', '--build', str(root / 'build/urma_sgl'), '-j', '4'], timeout=240)
-    artifacts = [root / 'build/urma_sgl' / name for name in ('urma_bench', 'urma_probe', 'urma_hybrid_bench', 'urma_coalesce_kernel.o', 'urma_hybrid_kernel.o')]
+    step('bench_build', ['cmake', '--build', str(root / 'build/urma_sgl'), '--target', 'urma_bench', '-j', '4'], timeout=240)
+    artifacts = [root / 'build/urma_sgl' / name for name in ('urma_bench', 'urma_coalesce_kernel.o')]
     report['artifacts'] = []
     for path in artifacts:
         assert path.is_file() and path.stat().st_size > 0
         report['artifacts'].append({'name': path.name, 'sha256': hashlib.sha256(path.read_bytes()).hexdigest(), 'bytes': path.stat().st_size})
-    for name in ('urma_bench', 'urma_probe', 'urma_hybrid_bench'):
+    for name in ('urma_bench',):
         p = subprocess.run(['ldd', str(root / 'build/urma_sgl' / name)], env=env, capture_output=True, text=True, timeout=10)
         (logs / (name + '-ldd.log')).write_text(p.stdout + p.stderr)
         assert p.returncode == 0 and 'not found' not in p.stdout
-    step('base_dry_run', [env.get('PYTHON', 'python3'), str(source / 'tools/urma_coalesce_bench/run_dispatch.py'), '--build', str(root / 'build/urma_sgl'), '--output', str(root / 'results/base'), '--nodes', '8', '--node-index', '0', '--comm-ip', '141.61.94.99', '--scenarios', 'clos_fullmesh', '--bs', '32', '64', '128', '256', '512', '1024', '--qps', '8:8', '8:0', '6:2', '4:4', '--batches', '8', '--mesh-transports', 'urma', 'mem', '--dry-run'])
+    step('base_dry_run', ['python3', str(source / 'tools/urma_coalesce_bench/run_dispatch.py'), '--build', str(root / 'build/urma_sgl'), '--output', str(root / 'results/base'), '--nodes', '8', '--node-index', '0', '--comm-ip', '141.61.94.99', '--directions', 'write', '--bs', '32', '64', '128', '256', '512', '1024', '--row-bytes', '5120', '5280', '10240', '--qps', '8:8', '16:8', '--batches', '8', '--mesh-transports', 'urma', 'mem', '--dry-run'])
     matrix = [json.loads(line) for line in (logs / 'base_dry_run.log').read_text().splitlines()]
     report['base_cases'] = sum(len(item['cases']) for item in matrix)
-    assert report['base_cases'] == 96 and len(matrix) == 4
+    assert report['base_cases'] == 72 and len(matrix) == 2 and all(len(item['cases']) == 36 for item in matrix)
     launch_env = root / 'env.sh'
     launch_env.write_text('#!/usr/bin/env bash\nsource ' + str(setup) + '\nexport ASCEND_DRIVER_PATH=' + env['ASCEND_DRIVER_PATH'] + '\nexport TILEXR_INSTALL=' + str(install) + '\nexport LD_LIBRARY_PATH="$TILEXR_INSTALL/lib:$TILEXR_INSTALL/lib64:${LD_LIBRARY_PATH:-}"\n')
-    for kind, script, parameters in (
-        ('base', 'run_dispatch.py', '--nodes 8 --port 28700 --timeout 300 --scenarios clos_fullmesh --bs 32 64 128 256 512 1024 --directions read write --qps 8:8 8:0 6:2 4:4 --builders single --packs 1 --batches 8 --mesh-transports urma mem'),
-        ('hybrid', 'run_hybrid_dispatch.py', '--port 29100 --timeout 1200 --exp all --bs 32 64 128 256 512 1024 --pause-us 0 --core-modes shared split --mem-pcts 0 20 40 60 80 100 --early-k 1 --warmup 10 --samples 10')):
-        launch = root / ('run-' + kind + '.sh')
-        launch.write_text('#!/usr/bin/env bash\nset -e\nsource ' + str(launch_env) + '\n: "${NODE_INDEX:?需要节点编号0到7}"\n: "${BOOTSTRAP_IPV4:?需要首节点IPv4}"\nexec python3 ' + str(source / 'tools/urma_coalesce_bench' / script) + ' --build ' + str(root / 'build/urma_sgl') + ' --output ' + str(root / 'results' / kind) + ' --node-index "$NODE_INDEX" --comm-ip "$BOOTSTRAP_IPV4" ' + parameters + ' "$@"\n')
-        launch.chmod(0o700)
-    report['launchers'] = [str(root / 'run-base.sh'), str(root / 'run-hybrid.sh')]
-    clean = subprocess.run(['git', '-C', str(source), 'status', '--porcelain'], env=env, capture_output=True, text=True, timeout=8)
-    assert clean.returncode == 0 and not clean.stdout.strip()
-    report['source_clean'] = True
+    launch = root / 'run-base.sh'
+    parameters = '--nodes 8 --port 28700 --timeout 300 --scenarios clos_fullmesh --bs 32 64 128 256 512 1024 --directions write --row-bytes 5120 5280 10240 --qps 8:8 16:8 --builders single --packs 1 --batches 8 --mesh-transports urma mem'
+    launch.write_text('#!/usr/bin/env bash\nset -e\nsource ' + str(launch_env) + '\n: "${NODE_INDEX:?需要节点编号0到7}"\n: "${BOOTSTRAP_IPV4:?需要首节点IPv4}"\nexec python3 ' + str(source / 'tools/urma_coalesce_bench/run_dispatch.py') + ' --build ' + str(root / 'build/urma_sgl') + ' --output ' + str(root / 'results/base') + ' --node-index "$NODE_INDEX" --comm-ip "$BOOTSTRAP_IPV4" ' + parameters + ' "$@"\n')
+    launch.chmod(0o700)
+    report['launchers'] = [str(launch)]
+    with tarfile.open(archive) as bundle:
+        for member in bundle:
+            if member.isfile():
+                original = bundle.extractfile(member).read()
+                assert hashlib.sha256((source / member.name).read_bytes()).digest() == hashlib.sha256(original).digest()
+    report['tracked_source_unchanged'] = True
     report['status'] = 'PASS'
 except (AssertionError, OSError, RuntimeError, subprocess.TimeoutExpired) as exc:
     report['status'] = 'FAIL'
@@ -96,12 +95,15 @@ print(json.dumps(report))
 
 
 try:
-    source = 'REVISION = ' + json.dumps(TASK_REVISION) + '\n' + QUERY
+    root = '/workspace/tilexr-dispatch-86d5-' + TASK_REVISION[:12]
+    subprocess.run(['docker', 'exec', 'deepep_test_zzy', 'mkdir', '-p', root], check=True, capture_output=True, timeout=10)
+    subprocess.run(['docker', 'cp', TASK_ARCHIVE, 'deepep_test_zzy:' + root + '/source.tar'], check=True, capture_output=True, timeout=45)
+    source = 'REVISION = ' + json.dumps(TASK_REVISION) + '\nARCHIVE = ' + json.dumps(root + '/source.tar') + '\nARCHIVE_SHA256 = ' + json.dumps(TASK_ARCHIVE_SHA256) + '\n' + QUERY
     p = subprocess.run(['docker', 'exec', '-i', 'deepep_test_zzy', 'python3', '-'],
-                       input=source, capture_output=True, text=True, timeout=1100)
+                       input=source, capture_output=True, text=True, timeout=950)
     report = {'probe': 'pod-dispatch-prepare-v1', 'container_exit': p.returncode}
     if p.returncode == 0:
         report['result'] = json.loads(p.stdout)
-except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
+except (OSError, ValueError, subprocess.TimeoutExpired, subprocess.CalledProcessError) as exc:
     report = {'probe': 'pod-dispatch-prepare-v1', 'error': type(exc).__name__}
 print(json.dumps(report))
