@@ -77,7 +77,7 @@ def main(args):
 
 
     def call(node,action,extra=None,budget=60):
-        config=dict(runtime=args.get('runtime','container'),suite=suite,revision=revision,run_id=run_id,node=node,action=action,seed=transport.hosts[0],adapter_sha256=args.get('burst_adapter_sha256'));config.update(extra or {})
+        config=dict(root_prefix=args.get('root_prefix'),runtime=args.get('runtime','container'),suite=suite,revision=revision,run_id=run_id,node=node,action=action,seed=transport.hosts[0],adapter_sha256=args.get('burst_adapter_sha256'));config.update(extra or {})
         row=transport.call(node,'CONFIG='+repr(config)+'\n'+body,budget,action)
         if row.get('revision')!=revision or row.get('run_id')!=run_id:
             return dict(node=node,status='UNKNOWN',reason=row.get('reason','IDENTITY_NOT_VERIFIED'))
@@ -185,7 +185,7 @@ def main(args):
                 else:alive=bool(old_pid and Path('/proc',str(old_pid)).exists())
                 assert not alive,'PREVIOUS_CONTROLLER_STILL_RUNNING'
                 def recover(node):
-                    config=dict(runtime=args.get('runtime','container'),suite=suite,revision=revision,run_id=resume,node=node,action='cleanup',seed=transport.hosts[0])
+                    config=dict(root_prefix=args.get('root_prefix'),runtime=args.get('runtime','container'),suite=suite,revision=revision,run_id=resume,node=node,action='cleanup',seed=transport.hosts[0])
                     return transport.call(node,'CONFIG='+repr(config)+'\n'+body,45,'resume-cleanup')
                 with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:cleaned=list(pool.map(recover,range(8)))
                 assert all(r.get('run_id')==resume and r.get('revision')==revision and r.get('status')=='PASS' and r.get('owned_remaining')==0 for r in cleaned),'PREVIOUS_CLEANUP_NOT_CONFIRMED'

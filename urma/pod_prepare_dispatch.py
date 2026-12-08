@@ -112,7 +112,7 @@ def main(args):
             stage = 'host_compile' if runtime=='host' else 'container_compile'
             assert runtime=='host' or args['container']=='deepep_test_zzy'
             body = Path(__file__).with_name('remote_prepare_dispatch.py').read_text()
-            script = 'TASK_RUNTIME = '+repr(runtime)+'\n'+'TASK_SUITE = '+repr(suite)+'\n'+'TASK_SDK_REVISION = ' + repr(sdk_revision) + '\nTASK_REVISION = ' + repr(revision) + '\nTASK_ARCHIVE = ' + repr(remote + '/source.tar') + '\nTASK_ARCHIVE_SHA256 = ' + repr(sha) + '\n' + body
+            script = 'TASK_ROOT_PREFIX = '+repr(args.get('root_prefix'))+'\n'+'TASK_RUNTIME = '+repr(runtime)+'\n'+'TASK_SUITE = '+repr(suite)+'\n'+'TASK_SDK_REVISION = ' + repr(sdk_revision) + '\nTASK_REVISION = ' + repr(revision) + '\nTASK_ARCHIVE = ' + repr(remote + '/source.tar') + '\nTASK_ARCHIVE_SHA256 = ' + repr(sha) + '\n' + body
             report['remote'] = remote_exec(script, 1050)
             assert report['remote'].get('result', {}).get('status') == 'PASS'
         assert git(['status', '--porcelain', '--untracked-files=no'], repo) == ''

@@ -36,6 +36,7 @@ def main(args):
                 npu_initialized=False,monitor_started=False,automatic_launch_enabled=False,nodes=[])
     try:
         common={key:args[key] for key in ('revision','host','credential_file')}
+        common['root_prefix']=args.get('root_prefix');common['full_source']=args.get('full_source',False)
         common['runtime']=args.get('runtime','container');assert common['runtime'] in ('host','container')
         if not args.get('reuse_staged',False):
             if args.get('reuse_build',False):
@@ -67,7 +68,7 @@ def main(args):
         body=Path(__file__).with_name('remote_dispatch_control.py').read_text()
         run_id='pod94-nightly-preflight-'+revision[:12]
         def call(node,action):
-            config=dict(runtime=common['runtime'],revision=revision,run_id=run_id,node=node,action=action,seed=transport.hosts[0],artifacts=artifacts)
+            config=dict(root_prefix=common['root_prefix'],runtime=common['runtime'],revision=revision,run_id=run_id,node=node,action=action,seed=transport.hosts[0],artifacts=artifacts)
             row=transport.call(node,'CONFIG='+repr(config)+'\n'+body,150,action)
             if row.get('revision')!=revision or row.get('run_id')!=run_id:
                 return dict(node=node,host=transport.hosts[node],status='UNKNOWN',reason=row.get('reason','IDENTITY_NOT_VERIFIED'))
@@ -102,7 +103,7 @@ def main(args):
             shutil.copyfile(Path(__file__).with_name(name),runner/name)
             hashes[name]=hashlib.sha256(content).hexdigest()
         task_name=write_launchers(work,revision,controller,dict(common,burst_revision=BURST_REVISION,burst_adapter_sha256=burst['adapter_sha256']))
-        if os.name=='nt':
+        if os.name=='nt' and args.get('register_scheduler',True):
             registered=subprocess.run([sys.executable,str(work/'scheduler.py'),'--register'],capture_output=True,text=True,timeout=45)
             (work/'scheduler-registration.log').write_text(registered.stdout+registered.stderr)
             assert registered.returncode==0,'SCHEDULER_REGISTRATION_FAILED'
@@ -112,7 +113,7 @@ def main(args):
                       rounds={'warmup':5,'samples':5},artifacts=artifacts,runner_sha256=hashes,
                       starter=str(work/'start-nightly.py'),command_file=str(work/'run-nightly.cmd'),
                       task_name=task_name,status_command=str(work/'status-nightly.cmd'),case_timeout_seconds=120,retry_failed=1,max_wall_seconds=28800,
-                      candidate_root=('/tmp/tilexr-native-86d5-' if common['runtime']=='host' else '/workspace/tilexr-dispatch-86d5-')+revision[:12])
+                      candidate_root=((common['root_prefix'] or '/tmp/tilexr-native-86d5-') if common['runtime']=='host' else '/workspace/tilexr-dispatch-86d5-')+revision[:12])
     except Exception as exc:
         report['error_type']=type(exc).__name__
         report['reason']=str(exc)[:100] if isinstance(exc,AssertionError) else None

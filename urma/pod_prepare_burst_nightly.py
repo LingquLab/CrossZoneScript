@@ -16,7 +16,7 @@ def main(args):
     work=Path.cwd()/('burst-nightly-ready-'+revision[:12]);work.mkdir(exist_ok=True)
     report=dict(revision=revision,status='FAIL',npu_test_run=False,npu_initialized=False,expected_cases=8,nodes=[])
     try:
-        common={key:args[key] for key in ('revision','host','credential_file')};common['suite']='burst';common['runtime']=args.get('runtime','container')
+        common={key:args[key] for key in ('revision','host','credential_file')};common['root_prefix']=args.get('root_prefix');common['full_source']=args.get('full_source',False);common['suite']='burst';common['runtime']=args.get('runtime','container')
         build=Path.cwd()/('tilexr-basic-prepare-'+revision[:12])/'summary.json'
         if not (args.get('reuse_build') or args.get('reuse_staged')):
             with (work/'build.log').open('w') as log,contextlib.redirect_stdout(log):
@@ -34,7 +34,7 @@ def main(args):
         transport=PodTransport(args,work);control=Path(__file__).with_name('remote_dispatch_control.py').read_text()
         run_id='burst-preflight-'+revision[:12]
         def prepare(node):
-            destination=('/tmp/tilexr-native-86d5-' if common['runtime']=='host' else '/workspace/tilexr-dispatch-86d5-')+revision[:12]+'/burst_matrix.py'
+            destination=((common['root_prefix'] or '/tmp/tilexr-native-86d5-') if common['runtime']=='host' else '/workspace/tilexr-dispatch-86d5-')+revision[:12]+'/burst_matrix.py'
             delivery='import json,subprocess,hashlib\n'
             delivery+='content='+repr(adapter)+'\nassert hashlib.sha256(content.encode()).hexdigest()=='+repr(sha)+'\n'
             if common['runtime']=='host':
@@ -43,7 +43,7 @@ def main(args):
                 delivery+='p=subprocess.run(["docker","exec","-i","deepep_test_zzy","python3","-c",'+repr('from pathlib import Path;import sys;Path('+repr(destination)+').write_text(sys.stdin.read())')+'],input=content,text=True,capture_output=True,timeout=15)\nassert p.returncode==0\n'
             delivery+='print(json.dumps({"status":"PASS","sha256":hashlib.sha256(content.encode()).hexdigest()}))'
             row=transport.call(node,delivery,45,'adapter-delivery');assert row.get('status')=='PASS' and row.get('sha256')==sha,'BURST_ADAPTER_DELIVERY_FAILED'
-            config=dict(runtime=common['runtime'],suite='burst',revision=revision,run_id=run_id,node=node,action='nightly_prepare',seed=transport.hosts[0],artifacts=artifacts,adapter_sha256=sha)
+            config=dict(root_prefix=common['root_prefix'],runtime=common['runtime'],suite='burst',revision=revision,run_id=run_id,node=node,action='nightly_prepare',seed=transport.hosts[0],artifacts=artifacts,adapter_sha256=sha)
             return transport.call(node,'CONFIG='+repr(config)+'\n'+control,150,'burst-preflight')
         with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:report['nodes']=list(pool.map(prepare,range(8)))
         assert all(row.get('revision')==revision and row.get('run_id')==run_id and row.get('status')=='PASS' and row.get('nightly_cases')==8 for row in report['nodes']),'BURST_PREFLIGHT_FAILED'

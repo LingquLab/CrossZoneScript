@@ -19,7 +19,7 @@ run_id = CONFIG['run_id']
 assert re.fullmatch('[0-9a-f]{40}', revision)
 assert re.fullmatch('[A-Za-z0-9_.-]{1,64}', run_id)
 runtime=CONFIG.get('runtime','container');assert runtime in ('host','container')
-root = Path(('/tmp/tilexr-native-86d5-' if runtime=='host' else '/workspace/tilexr-dispatch-86d5-') + revision[:12])
+root = Path(((CONFIG.get('root_prefix') or '/tmp/tilexr-native-86d5-') if runtime=='host' else '/workspace/tilexr-dispatch-86d5-') + revision[:12])
 host_root = Path('/tmp/tilexr-dispatch-watch-' + run_id)
 host_root.mkdir(exist_ok=True)
 report = dict(runtime=runtime,node=CONFIG['node'], revision=revision, run_id=run_id, action=CONFIG['action'], status='FAIL')
@@ -92,6 +92,7 @@ free_gib=shutil.disk_usage(root).free/(1<<30)
 assert free_gib>=5,'REMOTE_DISK_SPACE_LOW'
 ready=json.loads((root/'cluster-ready-node.json').read_text())
 assert ready.get('runtime','container')==RUNTIME
+assert ready['root']==str(root)
 assert ready['status']=='PASS' and ready['revision']==REVISION
 assert ready['rounds']==({'warmup':10,'samples':10} if SUITE=='burst' else {'warmup':5,'samples':5})
 for item in ARTIFACTS:

@@ -8,8 +8,8 @@ import sys
 QUERY = r'''
 import hashlib, json, os, pathlib, shutil, subprocess, tarfile
 
-root = pathlib.Path(('/tmp/tilexr-native-86d5-' if RUNTIME=='host' else '/workspace/tilexr-dispatch-86d5-') + REVISION[:12])
-root.mkdir(exist_ok=True)
+root = pathlib.Path(((ROOT_PREFIX or '/tmp/tilexr-native-86d5-') if RUNTIME=='host' else '/workspace/tilexr-dispatch-86d5-') + REVISION[:12])
+root.mkdir(parents=True,exist_ok=True)
 logs = root / 'logs'
 logs.mkdir(exist_ok=True)
 source = root / 'source'
@@ -65,7 +65,7 @@ try:
         env['ASCEND_DRIVER_PATH'] = str(shim)
     install = root / 'install'
     if SDK_REVISION:
-        previous = pathlib.Path(('/tmp/tilexr-native-86d5-' if RUNTIME=='host' else '/workspace/tilexr-dispatch-86d5-') + SDK_REVISION[:12])
+        previous = pathlib.Path(((ROOT_PREFIX or '/tmp/tilexr-native-86d5-') if RUNTIME=='host' else '/workspace/tilexr-dispatch-86d5-') + SDK_REVISION[:12])
         previous_report = json.loads((previous / 'prepare-report.json').read_text())
         assert previous_report.get('runtime','container')==RUNTIME
         assert previous_report['status'] == 'PASS' and previous_report['verified_revision'] == SDK_REVISION
@@ -128,14 +128,15 @@ print(json.dumps(report))
 
 try:
     runtime=globals().get('TASK_RUNTIME','container');assert runtime in ('host','container')
-    root = ('/tmp/tilexr-native-86d5-' if runtime=='host' else '/workspace/tilexr-dispatch-86d5-') + TASK_REVISION[:12]
+    prefix=globals().get('TASK_ROOT_PREFIX')
+    root = ((prefix or '/tmp/tilexr-native-86d5-') if runtime=='host' else '/workspace/tilexr-dispatch-86d5-') + TASK_REVISION[:12]
     if runtime=='host':
-        pathlib.Path(root).mkdir(exist_ok=True)
+        pathlib.Path(root).mkdir(parents=True,exist_ok=True)
         shutil.copyfile(TASK_ARCHIVE,root+'/source.tar')
     else:
         subprocess.run(['docker','exec','deepep_test_zzy','mkdir','-p',root],check=True,capture_output=True,timeout=10)
         subprocess.run(['docker','cp',TASK_ARCHIVE,'deepep_test_zzy:'+root+'/source.tar'],check=True,capture_output=True,timeout=45)
-    fields=dict(RUNTIME=runtime,SUITE=globals().get('TASK_SUITE','dispatch'),SDK_REVISION=TASK_SDK_REVISION,
+    fields=dict(ROOT_PREFIX=prefix,RUNTIME=runtime,SUITE=globals().get('TASK_SUITE','dispatch'),SDK_REVISION=TASK_SDK_REVISION,
                 REVISION=TASK_REVISION,ARCHIVE=root+'/source.tar',ARCHIVE_SHA256=TASK_ARCHIVE_SHA256)
     source='\n'.join(key+'='+repr(value) for key,value in fields.items())+'\n'+QUERY
     argv=[sys.executable,'-'] if runtime=='host' else ['docker','exec','-i','deepep_test_zzy','python3','-']

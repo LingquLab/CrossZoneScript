@@ -55,7 +55,7 @@ def main(args):
     def call(node,action,extra=None):
         directory,env,options,user,host,port=transport(node)
         try:
-            cfg=dict(runtime=args.get('runtime','container'),suite=args.get('suite','dispatch'),revision=revision,node=node,action=action,seed=hosts[0],**(extra or {}))
+            cfg=dict(root_prefix=args.get('root_prefix'),full_source=args.get('full_source',False),runtime=args.get('runtime','container'),suite=args.get('suite','dispatch'),revision=revision,node=node,action=action,seed=hosts[0],**(extra or {}))
             p=execute([str(ssh),'-T',*options,'-p',str(port),user+'@'+host,'python3 -'],input=('CONFIG='+repr(cfg)+'\n'+body).encode(),capture_output=True,env=env,timeout=180)
             (work/(str(node)+'-'+action+'.log')).write_bytes(p.stdout+p.stderr)
             if p.returncode:
