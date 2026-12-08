@@ -7,12 +7,19 @@ REVS={'base':'16cdc6b21273b80d7020d841c647481fedc4e4a0','candidate':'25cd25c5044
 BS=int(os.environ['COMPARE_BS']); assert BS in (32,64,128,256,512,1024)
 u,entries=parse_9499_hosts();h,pw=entries[0]
 run_dir=ROOT+f'/results/compare-bs{BS}-'+time.strftime('%Y%m%d-%H%M%S',time.gmtime())
+reuse=os.environ.get('COMPARE_REUSE_BASE_DIR')
+if reuse:
+ assert BS==512 and reuse==ROOT+'/results/compare-bs512-20261208-110253'
+ run_dir=reuse
 snaps={}
 for variant,rev in REVS.items():
  code='import pathlib; a=[p for p in pathlib.Path('+repr(ROOT+'/src/'+variant+'/.megamoe-runs/code')+').glob('+repr(rev+'-*')+') if p.is_dir()]; assert len(a)==1; print(a[0])'
  rc,out,_=ssh_exec(h,u,pw,['python3','-c',code],timeout=20); assert rc==0
  snaps[variant]=out.strip()
 rc,_,_=ssh_exec(h,u,pw,['mkdir','-p',run_dir],timeout=20); assert rc==0
+if reuse:
+ code="import pathlib; p=pathlib.Path("+repr(run_dir)+"); assert len(list(p.glob('base-rank*.json')))==64 and not list(p.glob('candidate-rank*.json')); assert all((p/f'base-rank{r:04d}-seed{s}.pt').is_file() for r in range(64) for s in (0,1))"
+ rc,_,_=ssh_exec(h,u,pw,['python3','-c',code],timeout=25);assert rc==0
 worker=r'''
 import hashlib,json,os,pathlib,sys
 import torch,torch.distributed as dist,torch_npu
@@ -31,6 +38,13 @@ def worker(local_rank):
  case=test.MegaMoECase(group,5120,2304,384,6,bs,1,activation_clamp=10.0,with_baseline=False,base=base,routing='balanced')
  case.combine_urma=pol.combine_urma
  weights=[digest(t) for pair in (case.transformed_l1_weights,case.transformed_l2_weights,case.transformed_shared_l1_weights,case.transformed_shared_l2_weights) for t in pair]
+ case.create_inputs(bs)
+ deep_gemm._C.set_dry_run(True)
+ try:
+  case.run_fused(low_latency=True)
+ finally:
+  deep_gemm._C.set_dry_run(False)
+ dist.barrier(group)
  stats=torch.arange(6,device='npu',dtype=torch.int32)+17; expected_stats=stats.clone()
  refs={}; reports=[]
  for epoch in range(12):
@@ -66,9 +80,9 @@ if __name__=='__main__':torch.multiprocessing.spawn(worker,nprocs=8)
 '''
 with ssh_connect_host(h,u,pw) as client:
  with client.open_sftp() as sftp:
-  with sftp.open(run_dir+'/compare_worker.py','w') as f:f.write(worker)
+  with sftp.open(run_dir+'/compare_worker_default_resume.py','w') as f:f.write(worker)
 all_nodes={}
-for vi,variant in enumerate(('base','candidate')):
+for vi,variant in ([(1,'candidate')] if reuse else enumerate(('base','candidate'))):
  deadline=time.monotonic()+120; consecutive_idle=0
  while time.monotonic()<deadline:
   occ=check_all_idle(entries,u)
@@ -79,7 +93,7 @@ for vi,variant in enumerate(('base','candidate')):
  def launch(item):
   ni,(host,password)=item
   env={'MASTER_ADDR':'173.27.3.99','MASTER_PORT':str(28711+2*vi),'HCCL_IF_BASE_PORT':str(60532+1000*vi),'BS':str(BS),'HCCL_NPU_SOCKET_PORT_RANGE':'auto','WORLD_SIZE':'8','RANK':str(ni),'SNAP':snaps[variant],'VARIANT':variant,'OUT':run_dir,'PYTHONPATH':snaps[variant],'DG_JIT_CACHE_DIR':'/tmp/megamoe-ep64-jit-cache'}
-  cmd='source '+shlex.quote(ROOT+'/worker_env.sh')+' && '+shlex.join(['env',*[k+'='+v for k,v in env.items()],'timeout','-k','20','900',PYTHON_BIN,run_dir+'/compare_worker.py'])+' > '+shlex.quote(run_dir+f'/{variant}-node{ni:02d}.log')+' 2>&1'
+  cmd='source '+shlex.quote(ROOT+'/worker_env.sh')+' && '+shlex.join(['env',*[k+'='+v for k,v in env.items()],'timeout','-k','20','900',PYTHON_BIN,run_dir+'/compare_worker_default_resume.py'])+' > '+shlex.quote(run_dir+f'/{variant}-default-resume-node{ni:02d}.log')+' 2>&1'
   rc,_,_=ctr_exec(host,u,password,cmd,timeout=950)
   return {'node':ni,'rc':rc}
  with ThreadPoolExecutor(max_workers=8) as pool: nodes=list(pool.map(launch,enumerate(entries)))
