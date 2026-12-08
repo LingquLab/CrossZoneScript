@@ -1,0 +1,17 @@
+"""Reuse saved wheel after a diagnosed HCCL port collision; no signals."""
+import json,subprocess
+from pathlib import Path
+from transport import find_ssh
+here=Path(__file__).resolve().parent
+root='/root/deepep-build-validation/ubx-ep16-urma-topology-validation-86d7606-host81-v1'
+pref=find_ssh('90.90.93.81');scripts=root+'/tail-scripts-fanout-v1'
+p=subprocess.run([*pref,'mkdir '+scripts],capture_output=True,text=True,timeout=30)
+assert p.returncode==0,'Fresh resume harness directory already exists or cannot be created; inspect before replay'
+for name in ['health.py','remote_rank0_fanout_tail.py']:
+ p=subprocess.run([*pref,'cat > '+scripts+'/'+name],input=(here/name).read_text(),capture_output=True,text=True,timeout=35)
+ assert p.returncode==0
+p=subprocess.run([*pref,'python3 '+scripts+'/remote_rank0_fanout_tail.py '+root+'/config.json'],capture_output=True,text=True,timeout=4300)
+Path('rank0-fanout-tail.stdout.log').write_text(p.stdout);Path('rank0-fanout-tail.stderr.log').write_text(p.stderr)
+assert p.returncode==0,'Port-isolated pilot incomplete; inspect saved receipt without replay or signals'
+d=json.loads(p.stdout);assert d['status']=='PASS' and d['completed_cases']==168
+print(json.dumps(d,ensure_ascii=True,separators=(',',':')))
