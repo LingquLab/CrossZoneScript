@@ -23,16 +23,20 @@ for revision,bs,percent,attempt in cases:
     events=json.loads(trace.read_bytes())['traceEvents']
     actual_mem={}
     actual_active=set()
+    decisions={}
     for event in events:
         if event['ph']!='i' or event['tid']>=24:continue
         key=(event['pid'],event['tid'])
         marker=event['args']['event']
         if marker==1553:actual_mem[key]=event['args']['token']
         if marker==109:actual_active.add(key)
+        if marker==1640:
+            decisions[(*key,event['args']['token'])]=(event['args']['route'],event['args']['fragment'])
     assert len(actual_mem)==384
     expected_mem={}
     expected_active=set()
     selected_total=0
+    expected_decisions={}
     def segment(n,parts,index):
         size,extra=divmod(n,parts)
         return index*size+min(index,extra),size+(index<extra)
@@ -40,6 +44,7 @@ for revision,bs,percent,attempt in cases:
         for group in range(4):
             first,count=segment(bs,4,group)
             candidates=0
+            slot=0
             for offset in range(count):
                 token=first+offset
                 experts=routes[(rank*bs+token)*8:(rank*bs+token+1)*8]
@@ -49,8 +54,10 @@ for revision,bs,percent,attempt in cases:
                 candidates+=bool(two)
                 selected=candidates*(2*percent)//200>before*(2*percent)//200
                 selected_total+=selected
+                slot+=selected
                 for lane in range(6):
                     key=(rank,group*6+lane)
+                    expected_decisions[(*key,token)]=(int(bool(two)),slot if selected else 0)
                     expected_mem.setdefault(key,0)
                     own,n=segment(count,6,lane)
                     if own<=offset<own+n:
@@ -60,12 +67,18 @@ for revision,bs,percent,attempt in cases:
     mismatches=[dict(rank=key[0],aiv=key[1],expected=expected_mem[key],actual=actual_mem[key])
                 for key in expected_mem if expected_mem[key]!=actual_mem[key]]
     active_diff=sorted(expected_active^actual_active)
+    decision_diff=[dict(rank=key[0],aiv=key[1],token=key[2],expected=expected_decisions[key],actual=value)
+                   for key,value in decisions.items() if value!=expected_decisions[key]]
+    decision_summary=dict(samples=len(decisions),mismatches=len(decision_diff),examples=decision_diff[:12])
+    if decisions:
+        decision_summary['rank0_group0']=[dict(token=t,candidate=decisions[(0,0,t)][0],
+            slot=decisions[(0,0,t)][1]) for t in range(bs//4)]
     results.append(dict(revision=revision,bs=bs,percent=percent,available=True,
         route_sha256=hashlib.sha256(raw).hexdigest(),selected_tokens_expected=selected_total,
         source_mem_expected=sum(expected_mem.values()),source_mem_actual=sum(actual_mem.values()),
         source_mem_mismatch_count=len(mismatches),source_mem_examples=mismatches[:8],
         active_expected=len(expected_active),active_actual=len(actual_active),
-        active_mismatch_count=len(active_diff),active_examples=active_diff[:8]))
+        active_mismatch_count=len(active_diff),active_examples=active_diff[:8],decisions=decision_summary))
 print(json.dumps(dict(results=results),separators=(',',':')))
 '''
 
