@@ -13,9 +13,20 @@ def git(*args):
  r=subprocess.run(['git','-C',str(repo),*args],capture_output=True,text=True,timeout=15)
  return r.stdout.strip() if r.returncode==0 else 'UNAVAILABLE'
 lines=s.splitlines()
-keys=['docker exec','check_close','assert_close','assert ','USE_DOCKER','IN_CONTAINER','RUN_ON_HOST','max_diff','diff =','cosine','allclose']
-selected=[(i+1,l[:220]) for i,l in enumerate(lines) if any(k.lower() in l.lower() for k in keys)]
-print(json.dumps({'candidate_commit':git('rev-parse','HEAD'),'candidate_status':git('status','--porcelain')[:1000],'script_lines':len(lines),'precision_excerpt':selected[:8], 'control_variables': sorted(set(re.findall(r'\$\{([A-Z_][A-Z_0-9]*)',s))), 'worker_imports':[l.strip() for l in lines if l.startswith(('import ', 'from '))][:20],'referenced_scripts':sorted(set(re.findall(r'[\w./-]+\.(?:py|sh)',s)))}))
+import ast
+blocks=re.findall(r"<<['\"]?(\w+)['\"]?\n(.*?)\n\1",s,re.S)
+workers=[]
+for _,body in blocks:
+ try: tree=ast.parse(body)
+ except SyntaxError: continue
+ calls=[]
+ for n in ast.walk(tree):
+  if isinstance(n,ast.Call):
+   name=ast.unparse(n.func)
+   if any(k in name for k in ['Case','correct','policy','run_fused','benchmark','Buffer']):
+    calls.append({'call':name,'args':[ast.unparse(x) for x in n.args], 'kwargs':{x.arg:ast.unparse(x.value) for x in n.keywords}})
+ workers.append(calls)
+print(json.dumps({'calls':workers,'sentinel_uses':[{'line':i+1,'kind':'assert' if l.strip().startswith('assert ') else 'other'} for i,l in enumerate(lines) if 'combine_sentinel' in l], 'runtime_settings':re.findall(r'(?:runtime|WORKER_RUNTIME)[^\n]{0,160}',s)[:8]}))
 '''
 rc,out,err=ssh_exec(h,u,pw,['python3','-c',code],timeout=40)
 assert rc==0 and not err, 'precision launcher inspection failed'
