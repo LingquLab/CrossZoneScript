@@ -131,6 +131,7 @@ def main():
             else:
                 clients[host]=client;channels[host]=channel
         started=china_now()
+        window_started_mono=time.monotonic()
         report['window_started_china']=started
         for host,(stdin,stdout,stderr) in channels.items():
             config=dict(window_seconds=duration,sample_interval_seconds=interval,devices=state['hosts'].get(host,{}))
@@ -145,6 +146,7 @@ def main():
                     for host in list(channels):
                         try:channels[host][0].write('STOP\n');channels[host][0].flush()
                         except Exception:pass
+        if not stop.is_set():stop.wait(max(0,window_started_mono+duration-time.monotonic()))
         report['window_ended_china']=china_now()
         report['cancelled']=stop.is_set()
         report['nodes']=[rows.get(host,dict(host=host,complete=False,error='missing_result',devices={})) for host in HOSTS]
