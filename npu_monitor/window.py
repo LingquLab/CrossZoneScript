@@ -13,6 +13,7 @@ import time
 
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'megamoe_pr22'))
 from common import HOSTS,connect
+from checkpoint import write_state
 
 
 def china_now():
@@ -64,14 +65,24 @@ def main():
     signal.signal(signal.SIGINT,lambda *_:stop.set())
     state_lock=threading.Lock()
     started=None
+    checkpoint_errors=[]
+    last_checkpoint_attempt=0.0
     report=dict(window_index=index,read_only=True,window_seconds=duration,sample_interval_seconds=interval,
         counting='sampled unique (boot_id,PID,start_ticks) per device; initial occupants excluded; cross-window deduplication',
         short_lived_processes_may_be_missed=True,npu_workloads_started=False)
 
-    def checkpoint():
-        tmp=path.with_suffix('.tmp')
-        tmp.write_text(json.dumps(state,indent=2),encoding='utf-8')
-        tmp.replace(path)
+    def checkpoint(force=False):
+        nonlocal last_checkpoint_attempt
+        now=time.monotonic()
+        if not force and now-last_checkpoint_attempt<5:return
+        last_checkpoint_attempt=now
+        try:
+            write_state(path,state)
+        except OSError as exc:
+            if len(checkpoint_errors)<8:
+                checkpoint_errors.append(dict(at_china=china_now(),error_type=type(exc).__name__,detail=str(exc)[:240]))
+            # 中间落盘失败不终止SSH读流；窗口结束必须成功保存去重状态。
+            if force:raise
 
     def prepare(host):
         client=None
@@ -91,19 +102,24 @@ def main():
     def collect(host):
         stdin,stdout,stderr=channels[host]
         row=dict(host=host,complete=False)
+        stage='read_sample'
         try:
             for line in stdout:
+                stage='parse_sample'
                 message=json.loads(line)
                 assert message.get('host')==host
                 if message.get('type') not in ('sample','final'):continue
                 with state_lock:
+                    stage='update_state'
                     state['hosts'][host]=message.pop('state')
                     row.update(message)
                     if message['type']=='sample':row['last_sample_received_china']=china_now()
+                    stage='checkpoint'
                     checkpoint()
                 if message['type']=='final':
                     row['complete']=message['completed_window']
                     break
+                stage='read_sample'
             # 当前查询异常不把上一次busy/idle状态冒充本窗口期末状态。
             code=stdout.channel.recv_exit_status()
             row['remote_exit_code']=code
@@ -117,6 +133,8 @@ def main():
         except Exception as exc:
             row['complete']=False
             row['error_type']=type(exc).__name__
+            row['error_stage']=stage
+            row['error_detail']=str(exc)[:240]
             for value in row.get('devices',{}).values():
                 value['last_has_process']=None
                 value['last_process_count']=None
@@ -154,7 +172,8 @@ def main():
         report['monitor_continues']=not stop.is_set()
         state['last_completed_window']=index
         state['last_report_ended_china']=report['window_ended_china']
-        checkpoint()
+        checkpoint(force=True)
+        report['state_checkpoint_errors']=checkpoint_errors
         destination.write_text(json.dumps(report,indent=2),encoding='utf-8')
         report['saved_report']=str(destination)
         print(json.dumps(report))
