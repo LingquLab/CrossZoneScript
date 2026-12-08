@@ -62,11 +62,14 @@ def main():
     if not known.exists():
         with known.open('x'):pass
     # 并行连接分别保存主机key会竞争同一文件；key先留每个client内存，结束后串行合并。
+    class RememberNewHost(paramiko.MissingHostKeyPolicy):
+        def missing_host_key(self,client,hostname,key):
+            client.get_host_keys().add(hostname,key.get_name(),key)
     def login(host):
         ssh=paramiko.SSHClient()
         ssh.load_system_host_keys()
         ssh.load_host_keys(str(known))
-        ssh.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+        ssh.set_missing_host_key_policy(RememberNewHost())
         result=dict(host=host,user='root',port=22,attempts=1,authenticated=False)
         try:
             ssh.connect(host,port=22,username='root',password=credentials[host],allow_agent=False,look_for_keys=False,
