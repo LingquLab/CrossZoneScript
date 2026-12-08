@@ -1,7 +1,7 @@
 import json,subprocess
 from pathlib import Path
 from transport import find_ssh
-phase='pair_fold-7168'
+phase='reduce8-7168'
 prefix=find_ssh('90.90.93.188');root='/root/ubx-sixpeer-e5c3f2fc/scripts-'+phase
 p=subprocess.run([*prefix,'mkdir '+root],capture_output=True,timeout=20);assert p.returncode==0
 for name in ['health.py','remote_phase.py']:

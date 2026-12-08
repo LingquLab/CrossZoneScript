@@ -3,7 +3,7 @@ import hashlib,json,os,pathlib,random,shlex,signal,socket,subprocess,sys,time
 from health import check_cards_idle
 root=pathlib.Path('/root/ubx-sixpeer-e5c3f2fc');build=root/'build-ffd3a83'
 revision='ffd3a83121f9628f281cc39c1bba114b137c0dcb'
-profile,size='pair_fold',7168
+profile,size='reduce8',7168
 smoke=json.loads((root/'smoke2.receipt.json').read_text());assert smoke['status']=='PASS' and smoke['revision']==revision
 receipt=json.loads((root/'build-ffd3a83.receipt.json').read_text())
 for name,digest in receipt['artifacts'].items():assert hashlib.sha256((build/name).read_bytes()).hexdigest()==digest
