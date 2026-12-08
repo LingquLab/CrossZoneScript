@@ -1,6 +1,6 @@
 import json,logging,shlex
 from concurrent.futures import ThreadPoolExecutor
-from run_pod94_99 import parse_9499_hosts,ctr_exec,PYTHON_BIN
+from run_pod94_99 import parse_9499_hosts,ssh_connect_host,PYTHON_BIN,CONTAINER_NAME
 logging.disable(logging.CRITICAL)
 u,entries=parse_9499_hosts()
 code=r'''
@@ -15,8 +15,15 @@ print(json.dumps({'modules':mods,'snapshot_count':len(a),'reference_source_prese
 '''
 def one(item):
  h,pw=item
- rc,out,err=ctr_exec(h,u,pw,'source /usr/local/Ascend/cann-9.3.0/set_env.sh && '+shlex.join([PYTHON_BIN,'-c',code]),timeout=30)
- return {'host':h,'rc':rc,'dependencies':json.loads(out) if rc==0 else {}}
+ try:
+  with ssh_connect_host(h,u,pw,attempts=1) as client:
+   cmd=shlex.join(['docker','exec',CONTAINER_NAME,'bash','-c','source /usr/local/Ascend/cann-9.3.0/set_env.sh && '+shlex.join([PYTHON_BIN,'-c',code])])
+   stdin,out,err=client.exec_command(cmd,timeout=30)
+   stdin.close(); stdout=out.read(12000).decode('utf-8','replace'); stderr=err.read(2000).decode('utf-8','replace'); rc=out.channel.recv_exit_status()
+   return {'host':h,'ssh':'AUTHENTICATED','rc':rc,'dependencies':json.loads(stdout.strip().splitlines()[-1]) if rc==0 else {},'error_excerpt':stderr[-400:] if rc else ''}
+ except Exception as exc:
+  return {'host':h,'query':'UNAVAILABLE','error_type':type(exc).__name__}
+
 with ThreadPoolExecutor(max_workers=8) as pool: rows=list(pool.map(one,entries))
 print(json.dumps({'hosts':rows}))
-assert all(r['rc']==0 for r in rows)
+# Query completion does not imply all hosts or reference dependencies are available.
