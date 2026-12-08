@@ -283,7 +283,7 @@ result.update(
 planning = defaultdict(lambda: defaultdict(list))
 for event in events:
     marker = event.get('args', {}).get('event', 0)
-    if event['ph'] == 'X' and 1560 <= marker <= 1620:
+    if event['ph'] == 'X' and 1560 <= marker <= 1632:
         role = 'sender' if event['tid'] < 24 else 'receiver'
         assert event['dur'] >= 0
         planning[role][event['name']].append(event['dur'])
