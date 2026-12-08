@@ -4,6 +4,7 @@ import datetime
 import json
 import os
 from pathlib import Path
+import select
 import signal
 import subprocess
 import sys
@@ -21,9 +22,12 @@ stop = threading.Event()
 signal.signal(signal.SIGTERM,lambda *_:stop.set())
 signal.signal(signal.SIGINT,lambda *_:stop.set())
 emit(dict(type='ready',host=HOST))
-raw = sys.stdin.readline()
-if not raw:
-    raise SystemExit(0)
+control = b''
+while b'\n' not in control:
+    chunk=os.read(sys.stdin.fileno(),65536)
+    if not chunk:raise SystemExit(0)
+    control+=chunk
+raw,control=control.split(b'\n',1)
 config = json.loads(raw)
 duration = config['window_seconds']
 interval = config['sample_interval_seconds']
@@ -33,15 +37,23 @@ counters = {d:DeviceCounter(prior.get(str(d))) for d in range(8)}
 boot = Path('/proc/sys/kernel/random/boot_id').read_text().strip()
 
 
-def watch_control():
-    for line in sys.stdin:
-        if line.strip() == 'STOP':
+def wait_control(seconds):
+    global control
+    limit=time.monotonic()+max(0,seconds)
+    while not stop.is_set():
+        while b'\n' in control:
+            line,control=control.split(b'\n',1)
+            if line.strip()==b'STOP':
+                stop.set()
+                return True
+        ready,_,_=select.select([sys.stdin.fileno()],[],[],max(0,limit-time.monotonic()))
+        if not ready:return stop.is_set()
+        chunk=os.read(sys.stdin.fileno(),65536)
+        if not chunk:
             stop.set()
-            return
-    stop.set()
-
-
-threading.Thread(target=watch_control,daemon=True).start()
+            return True
+        control+=chunk
+    return True
 
 
 def identity(pid):
@@ -76,7 +88,7 @@ last_sample = None
 error_counts = {}
 with ThreadPoolExecutor(max_workers=8) as pool:
     while not stop.is_set() and next_tick < deadline:
-        if stop.wait(max(0,next_tick-time.monotonic())):
+        if wait_control(max(0,next_tick-time.monotonic())):
             break
         if time.monotonic() >= deadline:
             break
@@ -95,7 +107,7 @@ with ThreadPoolExecutor(max_workers=8) as pool:
             next_tick += skipped*interval
             missed_ticks += skipped
     if not stop.is_set():
-        stop.wait(max(0,deadline-time.monotonic()))
+        wait_control(max(0,deadline-time.monotonic()))
 emit(dict(type='final',host=HOST,started_utc=started,
     ended_utc=datetime.datetime.now(datetime.timezone.utc).isoformat(),last_sample_utc=last_sample,
     completed_window=not stop.is_set(),sampling_attempts=attempts,missed_ticks=missed_ticks,
