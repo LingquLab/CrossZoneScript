@@ -1,0 +1,33 @@
+"""Read version-matched scalar multiply implementation, no device execution."""
+import json,runpy,subprocess
+from pathlib import Path
+HERE=Path(__file__).resolve().parent
+find_ssh=runpy.run_path(str(HERE.parent/'step1/transport.py'))['find_ssh']
+CODE=r'''
+from pathlib import Path
+import json
+cann=Path('/usr/local/Ascend/cann-9.3.0')
+roots=[cann/'include/ascendc',cann/'compiler/tikcpp/tikcfw']
+seen=set();files=[]
+for root in roots:
+ if not root.is_dir():continue
+ for pattern in ['*vec_unary_scalar*impl.h','*vec_unary_scalar*intf.h']:
+  for p in root.rglob(pattern):
+   if p.resolve() not in seen:seen.add(p.resolve());files.append(p)
+rows=[]
+for p in files:
+ text=p.read_text(errors='replace').splitlines()
+ starts=[i for i,s in enumerate(text) if ('void Muls(' in s or 'void MulsImpl(' in s)]
+ if not starts:continue
+ # Interface and target dav-3510/310 implementation only; retain path inventory.
+ if any(part in str(p) for part in ['dav_c220','dav_c200','dav_c100','dav_m200']):continue
+ snippets=[]
+ for i in starts[:4]:snippets.append(dict(line=i+1,text='\n'.join(text[max(0,i-3):i+22])))
+ rows.append(dict(path=str(p),snippets=snippets))
+ if len(rows)>=9:break
+print(json.dumps(dict(read_only=True,device_launch=False,files_found=len(files),implementations=rows),separators=(',',':')))
+'''
+q=subprocess.run([*find_ssh('90.90.93.81'),'python3 -'],input=CODE,capture_output=True,text=True,timeout=120)
+assert q.returncode==0,'CANN scalar multiply implementation query failed'
+assert len(q.stdout.encode())<30000
+print(q.stdout.strip())
