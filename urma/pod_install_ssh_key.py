@@ -47,6 +47,9 @@ def main(args):
     if args.get('action')=='status':
         print((work/'summary.json').read_text() if (work/'summary.json').is_file() else '{"status":"NOT_FOUND"}')
         return 0
+    selected=args.get('nodes',list(range(8)))
+    assert selected and len(set(selected))==len(selected) and all(type(n)==int and 0<=n<8 for n in selected)
+    saved_report=json.loads((work/'summary.json').read_text()) if (work/'summary.json').is_file() else {}
     report=dict(status='FAIL',npu_test_run=False,private_key_exported=False,nodes=[])
     prepared=Path.cwd()/('dispatch-nightly-ready-'+args.get('revision','')[:12])/'summary.json'
     if args.get('revision') and prepared.is_file():
@@ -81,6 +84,9 @@ def main(args):
         fingerprint=local([str(keygen),'-l','-f',str(pub)]).split()[1]
         assert re.fullmatch(r'SHA256:[A-Za-z0-9+/]+',fingerprint)
         report['fingerprint']=fingerprint
+        if len(selected)<8:
+            assert saved_report.get('fingerprint')==fingerprint,'RESUME_KEY_FINGERPRINT_MISMATCH'
+            assert len(saved_report.get('nodes',[]))==8,'RESUME_NODE_RECORDS_MISSING'
         def install(node):
             host=transport.hosts[node];user,_,port,allowed=read_credentials(args['credential_file'],host)
             assert host in allowed
@@ -104,7 +110,10 @@ def main(args):
         def safe_install(node):
             try:return install(node)
             except Exception as exc:return dict(node=node,host=transport.hosts[node],verified=False,error_type=type(exc).__name__)
-        with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:report['nodes']=list(pool.map(safe_install,range(8)))
+        with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:updated=list(pool.map(safe_install,selected))
+        merged={row['node']:row for row in saved_report.get('nodes',[]) if row['node'] not in selected} if len(selected)<8 else {}
+        merged.update({row['node']:row for row in updated});report['nodes']=[merged[node] for node in range(8)]
+        report['processed_nodes']=selected
         registry=dict(version=1,identity_file=str(identity),fingerprint=fingerprint,verified_hosts={row['identity']:True for row in report['nodes'] if row['verified']})
         old=registry_path()
         if old.is_file():
