@@ -15,8 +15,11 @@ from native_ssh_probe import find_ssh,read_credentials,classify_error
 
 
 def main(args):
-    target=args['host'];user,_,port,hosts=read_credentials(args['credential_file'],target)
     work=Path.cwd()/'node147-supplied-login';work.mkdir(exist_ok=True)
+    if args.get('action')=='status':
+        print((work/'summary.json').read_text() if (work/'summary.json').is_file() else '{"status":"NOT_FOUND"}')
+        return 0
+    target=args['host'];user,_,port,hosts=read_credentials(args['credential_file'],target)
     report=dict(status='FAIL',host=target,npu_test_run=False,remote_mutation=False)
     matches=[]
     for host in sorted(hosts,key=ipaddress.ip_address):
