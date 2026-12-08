@@ -279,4 +279,19 @@ result.update(
     sq_retry_max_wr=sq_retries[0] if sq_retries else None, cq_poll_mean_us=round(sum(poll_us)/len(poll_us),3) if poll_us else None,
     timing_mean_max_us=timings,
 )
+# Export only numeric Planning summaries. The full trace stays on the green workstation.
+planning = defaultdict(lambda: defaultdict(list))
+for event in events:
+    marker = event.get('args', {}).get('event', 0)
+    if event['ph'] == 'X' and 1560 <= marker <= 1620:
+        role = 'sender' if event['tid'] < 24 else 'receiver'
+        assert event['dur'] >= 0
+        planning[role][event['name']].append(event['dur'])
+if planning:
+    result['planning_detail_columns'] = ['samples', 'mean_us', 'max_us']
+    result['planning_details'] = {
+        role: {name: [len(values), round(sum(values) / len(values), 3), round(max(values), 3)]
+               for name, values in phases.items()}
+        for role, phases in planning.items()
+    }
 print(json.dumps(result, separators=(',', ':')))
