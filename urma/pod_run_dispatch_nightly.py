@@ -36,7 +36,7 @@ def main(args):
     wall_limit=args.get('max_wall_seconds',28800);assert 60<=wall_limit<=28800
     deadline=time.monotonic()+wall_limit
     lock=os.open(work/'active.lock',os.O_CREAT|os.O_EXCL|os.O_WRONLY,0o600);os.close(lock)
-    report=dict(runtime=args.get('runtime','container'),revision=revision,controller_revision=args.get('controller_revision'),run_id=run_id,schema_version=2,
+    report=dict(deployment_id=args.get('deployment_id'),runtime=args.get('runtime','container'),revision=revision,controller_revision=args.get('controller_revision'),run_id=run_id,schema_version=2,
                 status='PREFLIGHT',expected_cases=expected,cases_passed=0,cases_failed=0,cases_pending=expected,
                 npu_test_run=False,case_timeout_seconds=timeout,retry_failed=retries,max_wall_seconds=wall_limit,
                 concurrent_cases=1,controller_pid=os.getpid(),cases={},attempts=[])
@@ -177,6 +177,7 @@ def main(args):
             previous_root=Path.cwd()/('dispatch-nightly-'+resume);previous=json.loads((previous_root/'summary.json').read_text())
             assert previous['schema_version']==2 and previous['revision']==revision
             assert previous.get('runtime','container')==args.get('runtime','container')
+            assert previous.get('deployment_id')==args.get('deployment_id'),'RESUME_DEPLOYMENT_CHANGED'
             old_pid=previous.get('controller_pid')
             if (previous_root/'active.lock').exists():
                 if os.name=='nt':

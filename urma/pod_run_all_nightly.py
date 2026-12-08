@@ -15,7 +15,7 @@ def main(args):
     work=Path.cwd()/('all-nightly-'+run_id);work.mkdir(exist_ok=True)
     limit=args.get('max_wall_seconds',28800);assert 300<=limit<=28800
     end=time.monotonic()+limit
-    state=dict(run_id=run_id,status='RUNNING',expected_cases=320,suites=[],npu_test_run=False)
+    state=dict(deployment_id=args.get('deployment_id'),run_id=run_id,status='RUNNING',expected_cases=320,suites=[],npu_test_run=False)
     def save():
         state['updated_at']=time.strftime('%Y-%m-%dT%H:%M:%SZ',time.gmtime())
         path=work/'summary.tmp';path.write_text(json.dumps(state,indent=2));path.replace(work/'summary.json')
@@ -32,7 +32,7 @@ def main(args):
             path=Path.cwd()/('dispatch-nightly-'+suite['run_id'])/'results.csv'
             if path.is_file():
                 with path.open(newline='',encoding='utf-8') as f:
-                    rows.extend(dict(suite=suite['suite'],source_revision=suite['revision'],**row) for row in csv.DictReader(f))
+                    rows.extend(dict(deployment_id=args.get('deployment_id'),suite=suite['suite'],source_revision=suite['revision'],**row) for row in csv.DictReader(f))
         if rows:
             with (work/'results.tmp').open('w',newline='',encoding='utf-8') as f:
                 writer=csv.DictWriter(f,fieldnames=list(rows[0]));writer.writeheader();writer.writerows(rows)
