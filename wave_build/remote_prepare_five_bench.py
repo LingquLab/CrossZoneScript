@@ -32,7 +32,7 @@ try:
   donor=Path(cfg['third_party']);tp=src/'third-party';tp.mkdir(exist_ok=True)
   for name in ('deep_jit','fmt','catlass','shmem'):
    dest=tp/name
-   if dest.is_dir() and not any(dest.iterdir()):dest.rmdir()
+   if dest.is_dir() and not dest.is_symlink() and not any(dest.iterdir()):dest.rmdir()
    if not dest.exists() and (donor/name).is_dir():dest.symlink_to(donor/name,target_is_directory=True)
   wheels=root/(version+'-wheels');wheels.mkdir(exist_ok=True)
   if not completed(version+'-wheel'):run(version+'-wheel',shell([py,'-m','pip','wheel','--no-deps','--no-build-isolation','--no-cache-dir','--wheel-dir',wheels,'.'],src),1500)
