@@ -244,7 +244,14 @@ def summary(status):
 
 try:
     if phase == 'audit':
-        assert not task_processes() and len(state) == 56
+        assert not task_processes()
+        expected = {'correctness-30-p33280'} | {f'correctness-300-p{size}' for size in sizes}
+        expected |= {f'perf-single-r{repeat}-p{size}-{engine}' for repeat in range(5)
+                     for size in (2048, 32768, 33280) for engine in ('baseline', 'candidate')}
+        if any(label.startswith('perf-r') for label in state):
+            expected |= {f'perf-r{repeat}-p{size}-{engine}' for repeat in range(3)
+                         for size in (2048, 32768, 33280) for engine in ('baseline', 'candidate')}
+        assert set(state) == expected
         for name in ('tilexr_unitest_worker', 'libtile-comm.so', 'libtilexr-collectives.so'):
             paths = [next(Path(manifest['files'][engine]['install']).rglob(name)) for engine in ('baseline', 'candidate')]
             assert hashlib.sha256(paths[0].read_bytes()).digest() == hashlib.sha256(paths[1].read_bytes()).digest()
