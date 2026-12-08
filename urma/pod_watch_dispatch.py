@@ -53,17 +53,23 @@ def main(args):
     passed, failed = set(), set()
     active_attempt = None
 
+    def write_state(path, value):
+        temporary = path.with_suffix('.tmp')
+        temporary.write_text(json.dumps(value, indent=2))
+        temporary.replace(path)
+
     def save():
-        report.update(cases_passed=len(passed), cases_failed=len(failed), updated_at=time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()))
-        (work / 'summary.json').write_text(json.dumps(report, indent=2))
+        report.update(cases_passed=len(passed), cases_failed=len(failed), passed_cases=sorted(passed), failed_cases=sorted(failed), updated_at=time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()))
+        write_state(work / 'summary.json', report)
         heartbeat = {key: report[key] for key in ('run_id', 'revision', 'status', 'cases_passed', 'cases_failed', 'expected_cases', 'npu_test_run', 'updated_at')}
+        heartbeat.update({k: report[k] for k in ('poll_seconds', 'required_idle_checks', 'consecutive_idle', 'window_seconds', 'cooldown_seconds') if k in report})
         heartbeat['nodes'] = report.get('nodes', [])
         if active_attempt:
             heartbeat['active_attempt'] = active_attempt
-        (work / 'heartbeat.json').write_text(json.dumps(heartbeat, indent=2))
+        write_state(work / 'heartbeat.json', heartbeat)
 
     def call(node, action, extra=None, budget=60):
-        cfg = dict(revision=revision, run_id=run_id, node=node, action=action)
+        cfg = dict(revision=revision, run_id=run_id, node=node, action=action, seed=transport.hosts[0])
         cfg.update(extra or {})
         row = transport.call(node, 'CONFIG=' + repr(cfg) + '\n' + body, timeout=budget, label=action)
         if row.get('revision') != revision or row.get('run_id') != run_id:
@@ -75,101 +81,134 @@ def main(args):
             return list(pool.map(lambda node: call(node, action, extra, budget), range(8)))
 
     def wait_idle(deadline):
+        consecutive = 0
         while time.monotonic() < deadline:
             if (work / 'stop.requested').exists():
                 report['status'] = 'CANCELLED'
                 save()
                 return False
-            rows = all_call('gate')
+            started = time.monotonic()
+            rows = all_call('gate', budget=30)
             report['nodes'] = [dict(node=r['node'], host=r['host'], devices=r.get('devices', []), all_idle=r.get('all_idle', False)) for r in rows]
-            report['status'] = 'WAITING_IDLE'
+            consecutive = consecutive + 1 if all(r.get('all_idle', False) for r in rows) else 0
+            report.update(status='WAITING_IDLE', consecutive_idle=consecutive)
             save()
-            if all(r.get('all_idle', False) for r in rows):
-                # 再读一次，避免只凭一张旧占用快照开跑。
-                time.sleep(5)
-                confirm = all_call('gate')
-                if all(r.get('all_idle', False) for r in confirm):
-                    return True
-            time.sleep(min(60, max(0, deadline - time.monotonic())))
+            if consecutive >= 2:
+                return True
+            time.sleep(max(0, min(5 - (time.monotonic() - started), deadline - time.monotonic())))
         return False
 
     try:
         save()
         common = {key: args[key] for key in ('revision', 'host', 'credential_file')}
-        with (work / 'prepare.log').open('w') as log, contextlib.redirect_stdout(log):
-            code = pod_prepare_dispatch.main(dict(common, container='deepep_test_zzy', sdk_revision=args['sdk_revision']))
-        if code:
-            raise RuntimeError('CANDIDATE_PREPARE_FAILED')
-        with (work / 'stage.log').open('w') as log, contextlib.redirect_stdout(log):
-            code = pod_stage_basic.main(common)
-        if code:
-            raise RuntimeError('CLUSTER_STAGE_FAILED')
+        if not args.get('reuse_staged', False):
+            with (work / 'prepare.log').open('w') as log, contextlib.redirect_stdout(log):
+                code = pod_prepare_dispatch.main(dict(common, container='deepep_test_zzy', sdk_revision=args['sdk_revision']))
+            if code:
+                raise RuntimeError('CANDIDATE_PREPARE_FAILED')
+            with (work / 'stage.log').open('w') as log, contextlib.redirect_stdout(log):
+                code = pod_stage_basic.main(common)
+            if code:
+                raise RuntimeError('CLUSTER_STAGE_FAILED')
         stage = json.loads((Path.cwd() / ('basic-cluster-stage-' + revision[:12]) / 'summary.json').read_text())
+        assert stage['status'] == 'PASS' and stage['revision'] == revision
         artifacts = stage['nodes'][0]['artifacts']
         preparation = all_call('prepare', dict(artifacts=artifacts), 120)
         report['preparation'] = preparation
         if not all(row.get('status') == 'PASS' for row in preparation):
             raise RuntimeError('RUNTIME_PREPARE_FAILED')
+        planned = call(0, 'plan')
+        if planned.get('status') != 'PASS':
+            raise RuntimeError('PLAN_QUERY_FAILED')
+        groups = planned['groups']
+        expected = set().union(*(set(names) for names in groups.values()))
+        assert len(expected) == 72 and sum(map(len, groups.values())) == 72
+        resume = args.get('resume_run_id')
+        if resume:
+            assert re.fullmatch('[A-Za-z0-9_.-]{1,64}', resume) and resume != run_id
+            previous = json.loads((Path.cwd() / ('dispatch-watch-' + resume) / 'summary.json').read_text())
+            assert not (Path.cwd() / ('dispatch-watch-' + resume) / 'active.lock').exists()
+            assert previous['revision'] == revision
+            assert len(previous.get('cleanup', [])) == 8
+            assert all(row.get('owned_remaining') == 0 for row in previous['cleanup'])
+            passed.update(previous.get('passed_cases', []))
+            failed.update(previous.get('failed_cases', []))
+            assert not passed & failed and passed | failed <= expected
         deadline = time.monotonic() + monitor_seconds
-        for group, qps in enumerate(('8:8', '16:8')):
-            for attempt_index in range(1, 4):
-                if not wait_idle(deadline):
-                    if report['status'] != 'CANCELLED':
-                        report['status'] = 'WAIT_WINDOW_ENDED'
-                    save()
-                    break
-                active_attempt = 'qp' + qps.replace(':', '_') + '-attempt' + str(attempt_index)
-                extra = dict(qps=qps, attempt=active_attempt, seed=transport.hosts[0],
-                             skip_cases=sorted(passed | failed), port=28800 + group * 100 + attempt_index * 8,
-                             batch_timeout_seconds=300)
-                report.update(status='RUNNING', npu_test_run=True, active_attempt=active_attempt)
-                save()
-                stop_sent = False
-                rows = []
-                with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
-                    futures = {pool.submit(call, node, 'run', extra, 360): node for node in range(8)}
-                    for future in concurrent.futures.as_completed(futures):
-                        row = future.result()
-                        rows.append(row)
-                        interrupted = row.get('status') == 'BUSY' or row.get('reason') == 'FOREIGN_PROCESS_OR_UNKNOWN_OCCUPANCY'
-                        fatal = not row.get('batch_complete', False) and not row.get('passed_cases')
-                        if (interrupted or fatal) and not stop_sent:
-                            all_call('stop', dict(attempt=active_attempt), 45)
-                            stop_sent = True
-                rows.sort(key=lambda row: row['node'])
-                verified = set.intersection(*(set(row.get('passed_cases', [])) for row in rows))
-                passed.update(verified)
-                complete = all(row.get('batch_complete', False) for row in rows)
-                report['attempts'].append(dict(attempt=active_attempt, nodes=rows))
-                cleaned = all_call('cleanup', budget=45)
-                report['cleanup'] = cleaned
-                if not all(row.get('status') == 'PASS' and row.get('owned_remaining') == 0 for row in cleaned):
-                    raise RuntimeError('CLEANUP_NOT_CONFIRMED')
-                active_attempt = None
-                report.pop('active_attempt', None)
-                if (work / 'stop.requested').exists():
-                    report['status'] = 'CANCELLED'
-                    save()
-                    break
-                if complete:
-                    expected = {tuple(sorted(row['cases'])) for row in rows}
-                    if len(expected) != 1:
-                        raise RuntimeError('CASE_LISTS_DIFFER')
-                    failed.update(set(rows[0]['cases']) - verified)
-                    save()
-                    break
-                collision = any(row.get('status') == 'BUSY' or row.get('reason') == 'FOREIGN_PROCESS_OR_UNKNOWN_OCCUPANCY' for row in rows)
-                if not collision:
-                    raise RuntimeError('BATCH_FATAL_OR_INCOMPLETE')
-                if attempt_index == 3:
-                    raise RuntimeError('RESOURCE_COLLISION_LIMIT')
-                save()
-            if report['status'] in ('WAIT_WINDOW_ENDED', 'CANCELLED'):
+        runtime_budget = args.get('window_seconds', 180)
+        assert 60 <= runtime_budget <= 210
+        report.update(poll_seconds=5, required_idle_checks=2, window_seconds=runtime_budget,
+                      cooldown_seconds=60, metrics={})
+        no_progress = 0
+        while expected - passed - failed:
+            if not wait_idle(deadline):
+                if report['status'] != 'CANCELLED':
+                    report['status'] = 'WAIT_WINDOW_ENDED'
                 break
+            qps = next(q for q, names in groups.items() if set(names) - passed - failed)
+            index = len(report['attempts']) + 1
+            active_attempt = 'qp' + qps.replace(':', '_') + '-window' + str(index)
+            extra = dict(qps=qps, attempt=active_attempt, seed=transport.hosts[0],
+                         skip_cases=sorted(passed | failed), port=28800 + (index % 100) * 8,
+                         batch_timeout_seconds=runtime_budget)
+            report.update(status='LAUNCHING', active_attempt=active_attempt)
+            save()
+            stop_sent = False
+            rows = []
+            with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+                futures = [pool.submit(call, node, 'run', extra, runtime_budget + 75) for node in range(8)]
+                for future in concurrent.futures.as_completed(futures):
+                    row = future.result()
+                    rows.append(row)
+                    report['npu_test_run'] |= row.get('npu_test_run', False)
+                    interrupted = row.get('status') in ('BUSY', 'UNKNOWN') or row.get('reason') == 'FOREIGN_PROCESS_OR_UNKNOWN_OCCUPANCY'
+                    fatal = not row.get('batch_complete', False) and row.get('reason') not in ('WINDOW_ENDED', 'CLUSTER_STOP_REQUESTED')
+                    if (interrupted or fatal) and not stop_sent:
+                        all_call('stop', dict(attempt=active_attempt), 45)
+                        stop_sent = True
+            rows.sort(key=lambda row: row['node'])
+            verified = set.intersection(*(set(row.get('passed_cases', [])) for row in rows))
+            validation_failed = set().union(*(set(row.get('failed_cases', [])) for row in rows))
+            assert verified | validation_failed <= expected
+            before = len(passed | failed)
+            failed.update(validation_failed)
+            passed.update(verified - failed)
+            passed.difference_update(failed)
+            report['metrics'].update({name: metrics for row in rows for name, metrics in row.get('metrics', {}).items() if name in passed})
+            report['attempts'].append(dict(attempt=active_attempt, nodes=rows))
+            cleaned = all_call('cleanup', budget=45)
+            report['cleanup'] = cleaned
+            if not all(row.get('status') == 'PASS' and row.get('owned_remaining') == 0 for row in cleaned):
+                raise RuntimeError('CLEANUP_NOT_CONFIRMED')
+            active_attempt = None
+            report.pop('active_attempt', None)
+            report['passed_cases'] = sorted(passed)
+            report['failed_cases'] = sorted(failed)
+            save()
+            if (work / 'stop.requested').exists():
+                report['status'] = 'CANCELLED'
+                break
+            collision = any(row.get('status') == 'BUSY' or row.get('reason') == 'FOREIGN_PROCESS_OR_UNKNOWN_OCCUPANCY' for row in rows)
+            unknown = any(row.get('status') == 'UNKNOWN' for row in rows)
+            unexpected_exit = any(not row.get('batch_complete', False) and row.get('status') != 'BUSY'
+                                  and row.get('reason') not in ('WINDOW_ENDED', 'CLUSTER_STOP_REQUESTED', 'FOREIGN_PROCESS_OR_UNKNOWN_OCCUPANCY') for row in rows)
+            if unknown or unexpected_exit:
+                raise RuntimeError('BATCH_FATAL_OR_INCOMPLETE')
+            no_progress = no_progress + 1 if len(passed | failed) == before and not collision else 0
+            if no_progress >= 2:
+                raise RuntimeError('NO_PROGRESS_IN_TWO_WINDOWS')
+            if expected - passed - failed and time.monotonic() < deadline:
+                report['status'] = 'COOLDOWN'
+                save()
+                # 每个窗口后至少释放一分钟；之后重新累计两次空闲，不连续占用。
+                cooldown_end = time.monotonic() + 60
+                while time.monotonic() < cooldown_end and not (work / 'stop.requested').exists():
+                    time.sleep(min(5, cooldown_end - time.monotonic()))
         if len(passed | failed) == 72:
             report['status'] = 'PASS' if not failed else 'FAIL'
         elif report['status'] not in ('WAIT_WINDOW_ENDED', 'CANCELLED'):
             report['status'] = 'INCOMPLETE'
+
     except BaseException as exc:
         report.update(status='FAIL', reason=str(exc)[:100] if isinstance(exc, RuntimeError) else type(exc).__name__)
         if active_attempt:

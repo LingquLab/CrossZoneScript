@@ -87,6 +87,11 @@ for item in ARTIFACTS:
  p=root/'build/urma_sgl'/item['name'];assert hashlib.sha256(p.read_bytes()).hexdigest()==item['sha256']
 assert all(pathlib.Path('/dev/davinci'+str(i)).exists() for i in range(8))
 assert pathlib.Path('/dev/uburma').exists()
+versions={}
+for name in ('/usr/local/Ascend/cann-9.3.0/aarch64-linux/ascend_toolkit_install.info','/usr/local/Ascend/driver/version.info'):
+ versions[name]=[line.strip() for line in pathlib.Path(name).read_text().splitlines() if '=' in line and line.split('=',1)[0].strip().lower() in ('version','innerversion')]
+assert versions['/usr/local/Ascend/cann-9.3.0/aarch64-linux/ascend_toolkit_install.info']==['version=9.3.0','innerversion=V100R001C13B076']
+assert versions['/usr/local/Ascend/driver/version.info']==['Version=26.3.0.b061','Innerversion=V100R001C12SPC200B223']
 info=json.loads((root/'rootinfo.watch.json').read_text())
 assert int(info['rank_count'])==8 and len(info['rank_list'])==8
 assert pathlib.Path(info['topo_file_path']).is_file()
@@ -95,7 +100,23 @@ for target in ['urma_bench','/usr/lib64/libhrn5.so']:
  path=str(root/'build/urma_sgl'/target) if target=='urma_bench' else target
  p=subprocess.run(['bash','-c','source "$1" >/dev/null 2>&1; ldd "$2"','check',str(root/'env.sh'),path],capture_output=True,text=True,timeout=12)
  assert p.returncode==0 and 'not found' not in p.stdout
-print(json.dumps({'ready':True,'rootinfo_sha256':hashlib.sha256((root/'rootinfo.watch.json').read_bytes()).hexdigest()}))
+p=subprocess.run(['bash','-c','source "$1" >/dev/null 2>&1; exec python3 "$2" --build "$3" --output "$4" --nodes 8 --node-index "$5" --comm-ip "$6" --dry-run',
+ 'check',str(root/'env.sh'),str(root/'source/tools/urma_coalesce_bench/run_dispatch.py'),str(root/'build/urma_sgl'),str(root/'results/preflight'),str(NODE),SEED],capture_output=True,text=True,timeout=20)
+assert p.returncode==0
+matrix=[json.loads(line) for line in p.stdout.splitlines()]
+assert len(matrix)==2 and all(len(batch['cases'])==36 for batch in matrix)
+all_cases=[case for batch in matrix for case in batch['cases']]
+assert {case['row_bytes'] for case in all_cases}=={5120,5280,10240}
+assert {case['bs'] for case in all_cases}=={32,64,128,256,512,1024}
+assert {(case['six'],case['two']) for case in all_cases}=={(8,8),(16,8)}
+assert all(case['direction']=='write' for case in all_cases)
+assert {case['mesh_transport'] for case in all_cases}=={'urma','mem'}
+import sys
+sys.path.insert(0,str(root/'source/tools/urma_coalesce_bench'))
+import run as bench
+assert bench.DISPATCH_WARMUP==5 and bench.DISPATCH_SAMPLES==5
+print(json.dumps({'ready':True,'rootinfo_sha256':hashlib.sha256((root/'rootinfo.watch.json').read_bytes()).hexdigest(),
+ 'base_cases':72,'rounds':{'warmup':5,'samples':5},'matrix_dry_run':True,'versions':versions,'npu_initialized':False}))
 '''
 
 RUN = r'''
@@ -106,6 +127,9 @@ argv=['--build',str(root/'build/urma_sgl'),'--output',OUTPUT,'--nodes','8','--no
       '--comm-ip',SEED,'--port',str(PORT),'--timeout','15','--qps',QPS]
 _,args=bench.parse_args(argv,dispatch=True)
 matrix=[c for c in dict.fromkeys(bench.cases(args)) if c.name not in SKIP]
+if ONLY_CASE:
+ matrix=[c for c in matrix if c.name==ONLY_CASE]
+ assert len(matrix)==1
 assert matrix and all(c.direction=='write' and c.mesh_transport in ['urma','mem'] for c in matrix)
 ranks=list(range(NODE*8,(NODE+1)*8))
 code=bench.run_dispatch_batches(args,matrix,(args.build/'urma_bench').resolve(),(args.build/'urma_coalesce_kernel.o').resolve(),ranks)
@@ -133,7 +157,8 @@ manifest=batch/'cases.tsv'
 names={line.split('\t')[0] for line in manifest.read_text().splitlines()} if manifest.is_file() else set()
 logs={rank:(batch/('rank'+str(rank)+'.log')).read_text(errors='replace').splitlines()
       if (batch/('rank'+str(rank)+'.log')).is_file() else [] for rank in range(NODE*8,(NODE+1)*8)}
-summary={'cases':sorted(names),'passed_cases':[],'failed_cases':[],'batch_complete':False}
+summary={'cases':sorted(names),'passed_cases':[],'failed_cases':[],'pending_cases':[],'batch_complete':False}
+summary['metrics']={}
 state=batch/('node'+str(NODE)+'.json')
 if state.is_file():summary['batch_complete']=json.loads(state.read_text()).get('completed',False)
 blocks={};current=None
@@ -144,10 +169,15 @@ if NODE==0:
 for case in dict.fromkeys(bench.cases(args)):
  if case.name not in names:continue
  valid=all('URMA_CASE_PASS key='+case.name+' rank='+str(rank)+' warmup=5 samples=5' in text for rank,text in logs.items())
+ explicit_fail=any('URMA_CASE_FAIL key='+case.name+' rank='+str(rank)+' warmup=5 samples=5' in text for rank,text in logs.items())
  if valid and NODE==0:
-  try:bench.write_json(output/case.name/'result.json',bench.read_result(None,64,case,lines=blocks.get(case.name,[])))
+  try:
+   result=bench.read_result(None,64,case,lines=blocks.get(case.name,[]))
+   bench.write_json(output/case.name/'result.json',result)
+   summary['metrics'][case.name]={'p50_us':result['slowest_rank_us']['p50'],
+    'bandwidth_gb_s_per_rank':result['bandwidth_gb_s_per_rank'],'payload_bytes':result['payload_bytes']}
   except (ValueError,OSError):valid=False
- summary['passed_cases' if valid else 'failed_cases'].append(case.name)
+ summary['passed_cases' if valid else 'failed_cases' if explicit_fail else 'pending_cases'].append(case.name)
 print(json.dumps(summary))
 '''
 
@@ -165,8 +195,15 @@ try:
                 raise RuntimeError('ROOTINFO_AND_GENERATOR_MISSING')
             command([generator, 'rootinfo', '--output', str(destination)], 45)
         command(['docker', 'cp', str(destination), CONTAINER + ':' + str(root / 'rootinfo.watch.json')])
-        source = 'ROOT=' + repr(str(root)) + '\nREVISION=' + repr(revision) + '\nARTIFACTS=' + repr(CONFIG['artifacts']) + '\n' + PREPARE
+        fields = dict(ROOT=str(root), REVISION=revision, NODE=CONFIG['node'], SEED=CONFIG['seed'], ARTIFACTS=CONFIG['artifacts'])
+        source = '\n'.join(key + '=' + repr(value) for key, value in fields.items()) + '\n' + PREPARE
         report.update(json.loads(container_python(source, 50)), status='PASS', npu_test_run=False)
+    elif action == 'plan':
+        source = 'import pathlib,sys,json\nroot=pathlib.Path(' + repr(str(root)) + ')\n'
+        source += "sys.path.insert(0,str(root/'source/tools/urma_coalesce_bench'));import run as bench\n"
+        source += "_,args=bench.parse_args(['--build',str(root/'build/urma_sgl'),'--output',str(root/'results/plan'),'--nodes','8','--comm-ip'," + repr(CONFIG['seed']) + ",'--qps','8:8','16:8'],dispatch=True)\n"
+        source += "print(json.dumps({'groups':{q:[c.name for c in dict.fromkeys(bench.cases(args)) if (c.six,c.two)==tuple(map(int,q.split(':')))] for q in ['8:8','16:8']}}))\n"
+        report.update(json.loads(container_python(source)), status='PASS', npu_test_run=False)
     elif action == 'gate':
         rows = occupancy()
         report.update(status='OBSERVED', devices=rows, all_idle=all(x['state'] == 'idle' for x in rows))
@@ -192,7 +229,8 @@ try:
             setup += 'export TILEXR_WARMUP=5 TILEXR_SAMPLES=5; '
             params = dict(ROOT=str(root), NODE=CONFIG['node'], SEED=CONFIG['seed'], QPS=CONFIG['qps'],
                           SKIP=CONFIG.get('skip_cases', []), PORT=CONFIG['port'], OUTPUT=output,
-                          RUN_ID=run_id, ATTEMPT=attempt)
+                          RUN_ID=run_id, ATTEMPT=attempt, ONLY_CASE=CONFIG.get('case_name'))
+            assert 0 < CONFIG['batch_timeout_seconds'] <= 210
             source = '\n'.join(key + '=' + repr(value) for key, value in params.items()) + '\n' + RUN
             source_path = host_root / (attempt + '.py')
             source_path.write_text(source)
@@ -200,6 +238,9 @@ try:
             setup += 'exec python3 ' + shlex.quote(str(root / (attempt + '.py')))
             deadline = time.monotonic() + CONFIG['batch_timeout_seconds']
             reason = None
+            fields = dict(ROOT=str(root), OUTPUT=output, NODE=CONFIG['node'], SEED=CONFIG['seed'], QPS=CONFIG['qps'])
+            harvest_source = '\n'.join(key + '=' + repr(value) for key, value in fields.items()) + '\n' + HARVEST
+            next_harvest = time.monotonic() + 15
             with (host_root / (attempt + '.log')).open('w') as log:
                 process = subprocess.Popen(['docker', 'exec', CONTAINER, 'bash', '-c', setup], stdout=log, stderr=subprocess.STDOUT)
                 report['npu_test_run'] = True
@@ -209,7 +250,7 @@ try:
                             reason = 'CLUSTER_STOP_REQUESTED'
                             break
                         if time.monotonic() >= deadline:
-                            reason = 'BATCH_TIMEOUT'
+                            reason = 'WINDOW_ENDED'
                             break
                         time.sleep(5)
                         if process.poll() is not None:
@@ -218,6 +259,11 @@ try:
                         if any(x['state'] == 'unknown' or x['foreign'] for x in rows):
                             reason = 'FOREIGN_PROCESS_OR_UNKNOWN_OCCUPANCY'
                             break
+                        if time.monotonic() >= next_harvest:
+                            # 正常输出已逐项刷新到 rank 日志；运行中也保存结构化结果。
+                            progress = json.loads(container_python(harvest_source, 15))
+                            (host_root / (attempt + '-progress.json')).write_text(json.dumps(progress))
+                            next_harvest = time.monotonic() + 15
                 finally:
                     remaining = cleanup()
                     if process.poll() is None:
@@ -227,9 +273,8 @@ try:
                         except subprocess.TimeoutExpired:
                             process.kill()
                             process.wait(timeout=5)
-            fields = dict(ROOT=str(root), OUTPUT=output, NODE=CONFIG['node'], SEED=CONFIG['seed'], QPS=CONFIG['qps'])
-            source = '\n'.join(key + '=' + repr(value) for key, value in fields.items()) + '\n' + HARVEST
-            saved = json.loads(container_python(source, 30))
+            saved = json.loads(container_python(harvest_source, 30))
+            (host_root / (attempt + '-progress.json')).write_text(json.dumps(saved))
             report.update(saved, status='PASS' if saved.get('batch_complete') and not saved.get('failed_cases') and not reason and remaining == 0 else 'FAIL',
                           reason=reason, owned_remaining=remaining, output=output)
     else:

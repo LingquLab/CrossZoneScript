@@ -20,13 +20,16 @@ def main(args):
     assert not (work / 'heartbeat.json').exists(), 'RUN_ID_ALREADY_USED_READ_STATUS_FIRST'
     seconds = args.get('monitor_seconds', 28800)
     assert 60 <= seconds <= 86400
+    poll_seconds = args.get('poll_seconds', 5)
+    assert 5 <= poll_seconds <= 60
     transport = PodTransport(args, work)
     body = Path(__file__).with_name('remote_audit_dispatch.py').read_text()
     source = 'CONFIG=' + repr(dict(revisions=args['revisions'])) + '\n' + body
     deadline = time.monotonic() + seconds
     next_poll = time.monotonic()
     snapshots = 0
-    report = dict(run_id=run_id, status='MONITORING', npu_test_run=False, snapshots=0)
+    report = dict(run_id=run_id, status='MONITORING', npu_test_run=False, snapshots=0,
+                  poll_seconds=poll_seconds, consecutive_idle=0)
     while time.monotonic() < deadline:
         with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
             rows = list(pool.map(lambda node: transport.call(node, source, 60, 'occupancy'), range(8)))
@@ -37,10 +40,11 @@ def main(args):
                       idle_cards=idle, busy_cards=busy, unknown_cards=64-idle-busy,
                       connected_nodes=sum(row.get('status') == 'OBSERVED' for row in rows),
                       all_64_idle=idle == 64, nodes=rows)
+        report['consecutive_idle'] = report['consecutive_idle'] + 1 if idle == 64 else 0
         (work / 'heartbeat.json').write_text(json.dumps(report, indent=2))
         with (work / 'history.jsonl').open('a') as history:
             history.write(json.dumps({key: report[key] for key in ('updated_at','idle_cards','busy_cards','unknown_cards','connected_nodes')})+'\n')
-        next_poll += 60
+        next_poll = max(next_poll + poll_seconds, time.monotonic())
         time.sleep(max(0, min(next_poll, deadline)-time.monotonic()))
     report['status'] = 'MONITOR_WINDOW_ENDED'
     (work / 'heartbeat.json').write_text(json.dumps(report, indent=2))
