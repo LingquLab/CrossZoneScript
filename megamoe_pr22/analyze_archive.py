@@ -41,7 +41,7 @@ try:
                             if content and isinstance(content[0],dict): sample['item_keys']=list(content[0])[:50]
                         samples.append(sample)
                     elif name.endswith('.csv') and len(samples)<8:
-                        handle=io.TextIOWrapper(archive.extractfile(member),encoding='utf-8-sig',errors='replace',newline='')
+                        handle=io.StringIO(archive.extractfile(member).read().decode('utf-8-sig',errors='replace'),newline='')
                         header=next(csv.reader(handle),[])
                         samples.append(dict(name=member.name,csv_header=header[:60]))
                 if len(members)>=40 or declared>=512*1024*1024 or raw.tell()>=32*1024*1024:
