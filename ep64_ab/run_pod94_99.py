@@ -154,12 +154,19 @@ def host_cmd(host, argv):
 def ctr_cmd(host, argv):
     return host_cmd(host, ['docker', 'exec', '-i', cname, *argv])
 
-def run_ok(argv, timeout=600):
-    p = subprocess.run(argv, capture_output=True, text=True, timeout=timeout)
-    if p.returncode != 0:
+def run_ok(argv, timeout=600, retries=2):
+    last_err = None
+    for attempt in range(retries + 1):
+        p = subprocess.run(argv, capture_output=True, text=True, timeout=timeout)
+        if p.returncode == 0:
+            return p.stdout
         tail = ((p.stdout or '') + '\n' + (p.stderr or '')).splitlines()[-12:]
-        raise RuntimeError(f'rc={p.returncode}:' + ' | '.join(l[:140] for l in tail))
-    return p.stdout
+        last_err = f'rc={p.returncode}:' + ' | '.join(l[:140] for l in tail)
+        if attempt < retries and p.returncode == 255:
+            time.sleep(2)
+            continue
+        break
+    raise RuntimeError(last_err)
 
 prepared = []
 for variant, rev in revisions.items():
@@ -618,7 +625,7 @@ def main():
         revisions = options["revisions"]
         bundle_name = options.get("bundle_name", "main-v10.bundle")
         with ssh_connect_host(ctrl_host, user, ctrl_pw, attempts=3) as ctrl:
-            sizes = build_and_upload_bundles(ctrl, repo_url, upstream_url, revisions, bundle_name)
+            sizes = {} if options.get("skip_upload") else build_and_upload_bundles(ctrl, repo_url, upstream_url, revisions, bundle_name)
             cmd = shlex.join([
                 "python3", "-c", PREPARE_CTRL_PY,
                 json.dumps(hosts), SHARE_ROOT, bundle_name, json.dumps(revisions),
