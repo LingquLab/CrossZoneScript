@@ -9,10 +9,19 @@ def execute(pair):
  root='/root/deepep-build-validation/ep16-five-bench-f2d2240-host'+host.rsplit('.',1)[1]+'-bs'+str(bs)+'-v1'
  code='ROOT='+repr(root)+'\nCHECKER='+repr(CHECKER)+'\n'+REMOTE
  try:
-  q=subprocess.run([*find_ssh(host),'python3 -'],input=code,capture_output=True,text=True,timeout=4800)
+  q=subprocess.run([*find_ssh(host),'python3 -'],input=code,capture_output=True,text=True,timeout=6000)
   Path('five-benchmark-'+host.rsplit('.',1)[1]+'.stdout.log').write_text(q.stdout)
   Path('five-benchmark-'+host.rsplit('.',1)[1]+'.stderr.log').write_text(q.stderr)
-  d=json.loads(q.stdout);d['remote_exit_code']=q.returncode;return d
+  d=json.loads(q.stdout);d['remote_exit_code']=q.returncode
+  # Full per-rank error metrics stay in green receipts; export bounded aggregates.
+  for value in d.get('correctness',{}).values():
+   errors=[v for v in value.pop('model_errors',[]) if v]
+   if errors:
+    value['model_error_max_abs']=max(v['max_abs'] for v in errors)
+    value['model_error_max_relative']=max(v['max_relative_nonzero'] for v in errors)
+    value['model_error_max_normalized_l2']=max((v['normalized_l2'] for v in errors if v.get('normalized_l2') is not None),default=None)
+    value['model_error_min_cosine']=min((v['cosine'] for v in errors if v.get('cosine') is not None),default=None)
+  return d
  except Exception as exc:return dict(host=host,bs=bs,root=root,status='INCOMPLETE',error_type=type(exc).__name__)
 with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:rows=list(pool.map(execute,[('90.90.93.81',128),('90.90.93.79',256),('90.90.93.188',512)]))
 report=dict(planned_cases=15,environments=rows)

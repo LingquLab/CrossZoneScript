@@ -22,6 +22,7 @@ def admit():
   if clean==2:return True
   if time.monotonic()>=end:return False
   time.sleep(5)
+used_port_bases=set()
 def port():
  with socket.socket() as s:s.bind(('127.0.0.1',0));return s.getsockname()[1]
 try:
@@ -31,7 +32,7 @@ try:
    state['status']='WAITING_FOR_IDLE';break
   runtime=prepared['runtimes']['baseline' if version=='baseline' else 'wave'];py=runtime['python']
   output=root/'results'/version;assert not output.exists(),'Preserve previous output; do not replay'
-  master=port();bootstrap=port();base=random.randrange(400,590)*100
+  master=port();bootstrap=port();base=random.choice([n for n in range(40000,60000,500) if n not in used_port_bases]);used_port_bases.add(base)
   # Command-local ports; do not alter machine-wide HCCL/SHMEM configuration.
   values=dict(DEEPEP_SHMEM_ENDPOINT='tcp://127.0.0.1:'+str(bootstrap),DEEPEP_SHMEM_DENSE_QPS='0',TORCH_DEVICE_BACKEND_AUTOLOAD='0',OMP_NUM_THREADS='1',HCCL_NPU_SOCKET_PORT_RANGE=str(base)+'-'+str(base+199),HCCL_HOST_SOCKET_PORT_RANGE=str(base+200)+'-'+str(base+399),EP_JIT_CACHE_DIR=str(root/'jit-cache'/version))
   prefix='set -e\nsource '+shlex.quote(cfg['cann']+'/set_env.sh')+' >/dev/null 2>&1\n'
@@ -47,7 +48,7 @@ try:
    if proc.poll() is None:
     state['status']='RUNNING_AFTER_BUDGET';state['runs'][version]=dict(status='RUNNING',pid=proc.pid);save();break
   state['active']=None
-  state['runs'][version]=dict(exit_code=proc.returncode,status='EXITED',output=str(output))
+  state['runs'][version]=dict(exit_code=proc.returncode,status='EXITED',output=str(output),master_port=master,bootstrap_port=bootstrap,npu_port_base=base)
   state['post_occupancy']=occupancy()
   if proc.returncode:
    lines=log.read_text(errors='replace').splitlines()
