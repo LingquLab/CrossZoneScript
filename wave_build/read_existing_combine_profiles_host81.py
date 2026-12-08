@@ -19,6 +19,9 @@ for bs in [128,512]:
   csvs=list(root.rglob('*.csv'));selected=[]
   for rank in dict.fromkeys([0,slow] if slow is not None else [0]):
    files=[p for p in csvs if ('rank-'+str(rank)) in p.relative_to(root).parts and ('kernel_details' in p.name or 'op_summary' in p.name)]
+   # kernel_details and op_summary can export the same device events twice.
+   preferred=[p for p in files if 'kernel_details' in p.name]
+   files=(preferred or files)[:1]
    groups=collections.defaultdict(list);schemas=[]
    for file in files[:4]:
     with file.open(newline='',encoding='utf-8-sig') as stream:
