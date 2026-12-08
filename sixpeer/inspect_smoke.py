@@ -24,7 +24,7 @@ out['receipts']=[p.name for p in root.glob('*.receipt.json')]
 out['rootinfo_exists']=(root/'rootinfo-compatible.json').is_file()
 out['summaries']=[str(p) for p in root.glob('smoke2-*/summary.json')]
 import sys
-sys.path.insert(0,str(root/'scripts-smoke2'))
+sys.path.insert(0,str(root/'scripts-smoke3'))
 from health import check_cards_idle
 out['occupancy']=check_cards_idle()
 print(json.dumps(out))
@@ -32,6 +32,6 @@ print(json.dumps(out))
 p=subprocess.run([*find_ssh('90.90.93.79'),'python3 -'],input=remote,text=True,capture_output=True,timeout=45)
 assert p.returncode==0,'Read-only inspection failed'
 result=json.loads(p.stdout)
-error=Path('sixpeer-smoke2.stderr')
+error=Path('sixpeer-smoke3.stderr')
 if error.is_file():result['saved_remote_error']=error.read_text(errors='replace').splitlines()[-8:]
 print(json.dumps(result))
