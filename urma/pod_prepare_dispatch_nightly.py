@@ -54,7 +54,7 @@ def main(args):
         assert all(row['status']=='PASS' and row['artifacts']==artifacts for row in stage['nodes'])
         report['active_stage']='nightly_preflight'
         transport=PodTransport(args,work)
-        body=Path(__file__).with_name('remote_dispatch_control.py','pod_run_all_nightly.py','burst_matrix.py','nightly_status.py').read_text()
+        body=Path(__file__).with_name('remote_dispatch_control.py').read_text()
         run_id='pod94-nightly-preflight-'+revision[:12]
         def call(node,action):
             config=dict(runtime=common['runtime'],revision=revision,run_id=run_id,node=node,action=action,seed=transport.hosts[0],artifacts=artifacts)
