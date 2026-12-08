@@ -9,7 +9,7 @@ for name,digest in receipt['artifacts'].items():assert hashlib.sha256((build/nam
 assert hashlib.sha256((root/'rootinfo-compatible.json').read_bytes()).hexdigest()==smoke['rootinfo']['sha256']
 output=root/'full-68d5bb6';output.mkdir()
 setup='set -e\nsource /usr/local/Ascend/ascend-toolkit/set_env.sh\n'
-setup+='export LD_LIBRARY_PATH='+shlex.quote(str(root/'urma-install/lib'))+':/usr/local/Ascend/driver/lib64:${LD_LIBRARY_PATH:-}\n'
+setup+='export LD_LIBRARY_PATH='+shlex.quote(str(root/'urma-install/lib'))+':/usr/local/Ascend/driver/lib64:/root/deepep-build-validation/ep16-2x8p-5abd8cb157e1-host79-v1/source/third-party/shmem/install/shmem/lib:${LD_LIBRARY_PATH:-}\n'
 setup+='export TILEXR_UDMA_ROOTINFO_PATH='+shlex.quote(str(root/'rootinfo-compatible.json'))+'\n'
 def wait_idle(name):
  observations=[];deadline=time.monotonic()+120
