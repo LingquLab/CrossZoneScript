@@ -1,0 +1,462 @@
+diff --git a/include/host/init/shmem_host_init.h b/include/host/init/shmem_host_init.h
+index bdfaad9..e916b40 100644
+--- a/include/host/init/shmem_host_init.h
++++ b/include/host/init/shmem_host_init.h
+@@ -139,6 +139,16 @@ ACLSHMEM_HOST_API int aclshmemx_set_attr_uniqueid_args(
+  */
+ ACLSHMEM_HOST_API int aclshmemx_set_qp_num(data_op_engine_type_t engine, uint32_t qp_num);
+ 
++/** Configure direct UDMA peer-QP activation before initialization.
++ * Copies count masks; mask[peer] bit qp enables that channel. Self mask must be
++ * zero, count must equal initialization n_pes, and masks must fit configured
++ * UDMA qp_num. Both peers must enable the same channel. No compacted indexing.
++ * (nullptr, 0) clears the override. Changes/clear while initialized are rejected.
++ * An absent override retains dense public behavior. Relay builds reject masks.
++ */
++ACLSHMEM_HOST_API int aclshmemx_set_udma_peer_qp_masks(const uint64_t* masks, uint32_t count);
++
++
+ typedef enum : uint32_t {
+     ACLSHMEM_NET_LAYER_0 = 0U,                /**< Supported by aclshmemx_set_qp_net_layer; typically direct MESH. */
+     ACLSHMEM_NET_LAYER_1 = 1U,                /**< Supported by aclshmemx_set_qp_net_layer; typically switched CLOS. */
+diff --git a/src/host/init/shmem_init.cpp b/src/host/init/shmem_init.cpp
+index 91a8531..a3c7ab9 100644
+--- a/src/host/init/shmem_init.cpp
++++ b/src/host/init/shmem_init.cpp
+@@ -26,6 +26,7 @@
+ #include "shmemi_init.h"
+ #include "shmemi_user_buffer_heap.h"
+ #include "transport_def.h"
++#include "udma_peer_qp_masks.h"
+ #include "host/shmem_host_def.h"
+ #include "prof/prof_util.h"
+ #include "shmemi_scope_guard.h"
+@@ -768,6 +769,30 @@ int aclshmemx_set_attr_uniqueid_args(
+     return ACLSHMEM_SUCCESS;
+ }
+ 
++int aclshmemx_set_udma_peer_qp_masks(const uint64_t* masks, uint32_t count)
++{
++    std::lock_guard<std::mutex> lock(g_aclshmem_ctx_mutex);
++    if (g_qp_config_frozen) return ACLSHMEM_NOT_SUPPORTED;
++    if (masks == nullptr && count == 0) {
++        g_udma_qp_config.peerQpMasks.clear();
++        return ACLSHMEM_SUCCESS;
++    }
++    if (masks == nullptr || count == 0 || count > ACLSHMEM_MAX_PES) return ACLSHMEM_INVALID_VALUE;
++#if defined(ACLSHMEM_RELAY_SUPPORT)
++    return ACLSHMEM_NOT_SUPPORTED;
++#else
++    try {
++        std::vector<uint64_t> candidate(masks, masks + count);
++        if (!shm::transport::UdmaPeerMasksFitQps(candidate, g_udma_qp_config.qpNum))
++            return ACLSHMEM_INVALID_VALUE;
++        g_udma_qp_config.peerQpMasks = std::move(candidate);
++    } catch (const std::bad_alloc&) {
++        return ACLSHMEM_MALLOC_FAILED;
++    }
++    return ACLSHMEM_SUCCESS;
++#endif
++}
++
+ int aclshmemx_set_qp_num(data_op_engine_type_t engine, uint32_t qp_num)
+ {
+     std::lock_guard<std::mutex> lock(g_aclshmem_ctx_mutex);
+@@ -818,6 +843,10 @@ int aclshmemx_set_qp_num(data_op_engine_type_t engine, uint32_t qp_num)
+                                    << g_udma_qp_config.netLayerPolicy.rbegin()->first);
+                 return ACLSHMEM_INVALID_VALUE;
+             }
++            if (!shm::transport::UdmaPeerMasksFitQps(g_udma_qp_config.peerQpMasks, qp_num)) {
++                SHM_LOG_ERROR("UDMA qp num would invalidate configured peer-QP masks");
++                return ACLSHMEM_INVALID_VALUE;
++            }
+             g_udma_qp_config.qpNum = qp_num;
+             break;
+         default:
+@@ -1260,6 +1289,12 @@ static int32_t aclshmemi_init_attr_impl(
+         apply_runtime_config(runtime_config_request, shared_jetty_effective),
+         "Failed to apply the runtime configuration from the initialization attributes.");
+ 
++    if (!shm::transport::UdmaPeerMasksValid(g_udma_qp_config.peerQpMasks,
++            g_udma_qp_config.qpNum, attributes->my_pe, attributes->n_pes)) {
++        SHM_LOG_ERROR("UDMA peer masks must match n_pes, exclude self, and fit qp_num");
++        return ACLSHMEM_INVALID_VALUE;
++    }
++
+     // init bootstrap
+     ACLSHMEM_CHECK_RET(aclshmemi_bootstrap_init(bootstrap_flags, attributes));
+     bootstrap_initialized = true;
+diff --git a/src/host/transport/device_udma/device_udma_transport_manager.cpp b/src/host/transport/device_udma/device_udma_transport_manager.cpp
+index 7f292bf..84c872b 100644
+--- a/src/host/transport/device_udma/device_udma_transport_manager.cpp
++++ b/src/host/transport/device_udma/device_udma_transport_manager.cpp
+@@ -347,7 +347,12 @@ Result UdmaTransportManager::OpenDevice(const TransportOptions& options)
+         SHM_LOG_ERROR("Invalid UDMA QP count: " << qp_num);
+         return ACLSHMEM_INVALID_VALUE;
+     }
++    if (!UdmaPeerMasksValid(options.udmaQpConfig.peerQpMasks, qp_num, options.rankId, options.rankCount)) {
++        SHM_LOG_ERROR("Invalid direct UDMA peer-QP masks");
++        return ACLSHMEM_INVALID_VALUE;
++    }
+     if constexpr (ACLSHMEM_UDMA_RELAY_ENABLED) {
++        if (!options.udmaQpConfig.peerQpMasks.empty()) return ACLSHMEM_NOT_SUPPORTED;
+         if (qp_num != 1) {
+             SHM_LOG_ERROR("UDMA multi-QP is not supported when relay mode is enabled, qpNum = " << qp_num);
+             return ACLSHMEM_NOT_SUPPORTED;
+@@ -377,6 +382,7 @@ Result UdmaTransportManager::OpenDevice(const TransportOptions& options)
+     rank_count_ = options.rankCount;
+     role_ = options.role;
+     qp_num_ = qp_num;
++    peer_qp_masks_ = options.udmaQpConfig.peerQpMasks;
+     shared_jetty_enabled_ = options.udmaQpConfig.sharedJettyEnabled;
+     net_layer_policy_ = options.udmaQpConfig.netLayerPolicy;
+     multi_link_enabled_ = options.udmaQpConfig.multiLinkEnabled;
+@@ -549,7 +555,7 @@ Result UdmaTransportManager::GetQpNetLayer(
+         return ACLSHMEM_NOT_SUPPORTED;
+     }
+     const auto peer_it = peer_routes_.find(peer);
+-    if (peer_it == peer_routes_.end() || qp_idx >= peer_it->second.qp_routes.size()) {
++    if (peer_it == peer_routes_.end() || qp_idx >= peer_it->second.qp_routes.size() || !PeerQpActive(peer, qp_idx)) {
+         return ACLSHMEM_INVALID_VALUE;
+     }
+     net_layer = peer_it->second.qp_routes[qp_idx].net_layer;
+@@ -671,7 +677,7 @@ Result UdmaTransportManager::ReadChannelContexts(
+         const uint32_t dst_pe = channel_dst_pes[idx];
+         const uint32_t qp_idx = channel_qp_indices[idx];
+         if (slot >= slot_count || dst_pe >= rank_count_ || dst_pe == rank_id_ || qp_idx >= qp_num_ ||
+-            channel_ptrs[idx] == 0) {
++            channel_ptrs[idx] == 0 || (!ACLSHMEM_UDMA_RELAY_ENABLED && !PeerQpActive(dst_pe, qp_idx))) {
+             SHM_LOG_ERROR(
+                 "Invalid hcomm channel entity for slot " << slot << " qp_idx " << qp_idx << " dst_pe " << dst_pe
+                                                          << ", index = " << idx);
+@@ -932,7 +938,8 @@ Result UdmaTransportManager::BindQueueStateAddr(
+     return ACLSHMEM_SUCCESS;
+ }
+ 
+-void UdmaTransportManager::AppendRouteEndpointKeys(const PeerRouteInfo& routes, std::vector<EndpointKey>& keys) const
++void UdmaTransportManager::AppendRouteEndpointKeys(
++    uint32_t peer, const PeerRouteInfo& routes, std::vector<EndpointKey>& keys) const
+ {
+     const auto add_key = [&keys, this](uint32_t local_eid_index, uint32_t qp_idx) {
+         const EndpointKey key{local_eid_index, EndpointQpSlot(qp_idx)};
+@@ -942,7 +949,7 @@ void UdmaTransportManager::AppendRouteEndpointKeys(const PeerRouteInfo& routes,
+     };
+     if (!ACLSHMEM_UDMA_RELAY_ENABLED && !routes.qp_routes.empty()) {
+         for (uint32_t qp_idx = 0; qp_idx < routes.qp_routes.size(); ++qp_idx) {
+-            add_key(routes.qp_routes[qp_idx].local_eid_index, qp_idx);
++            if (PeerQpActive(peer, qp_idx)) add_key(routes.qp_routes[qp_idx].local_eid_index, qp_idx);
+         }
+     } else {
+         add_key(routes.default_route.local_eid_index, 0U);
+@@ -960,7 +967,7 @@ void UdmaTransportManager::PrintSharedJettyGrouping(
+     std::map<EndpointKey, std::vector<uint32_t>> endpoint_to_peers;
+     for (const auto& [peer_id, route_info] : peer_routes_) {
+         std::vector<EndpointKey> keys;
+-        AppendRouteEndpointKeys(route_info, keys);
++        AppendRouteEndpointKeys(peer_id, route_info, keys);
+         for (const auto& key : keys) {
+             auto& peers = endpoint_to_peers[key];
+             if (std::find(peers.begin(), peers.end(), peer_id) == peers.end()) {
+@@ -993,7 +1000,7 @@ void UdmaTransportManager::PrintSharedJettyGrouping(
+                 continue;
+             }
+             std::vector<EndpointKey> endpoints;
+-            AppendRouteEndpointKeys(route_it->second, endpoints);
++            AppendRouteEndpointKeys(dst_pes[i], route_it->second, endpoints);
+             for (size_t ep_idx = 0; ep_idx < endpoints.size(); ++ep_idx) {
+                 pe_list << (ep_idx == 0 ? "" : "|") << endpoints[ep_idx].eid_index;
+                 if (endpoints[ep_idx].qp_slot != 0) {
+@@ -1683,6 +1690,7 @@ Result UdmaTransportManager::BuildDirectChannels(const EndpointExchange& exchang
+             return ACLSHMEM_INNER_ERROR;
+         }
+         for (uint32_t qp_idx = 0; qp_idx < qp_num_; ++qp_idx) {
++            if (!PeerQpActive(peer, qp_idx)) continue;
+             const auto& route = route_it->second.qp_routes[qp_idx];
+             const auto policy_it = net_layer_policy_.find(qp_idx);
+             SHM_LOG_DEBUG(
+@@ -1954,6 +1962,7 @@ Result UdmaTransportManager::PrepareOpenDevice(uint32_t device_id, uint32_t rank
+             peer_route_info.qp_routes.push_back(QpRoute{
+                 route.localEidIndex, route.remoteEidIndex, route.netType, route.netLayer, route.netInstanceId,
+                 route.planeId, route.portCount});
++            if (!PeerQpActive(peer, route_idx)) continue;
+             // route_idx maps 1:1 to qp_idx on the direct build (route_count == qp_num_).
+             const EndpointKey key{route.localEidIndex, EndpointQpSlot(route_idx)};
+             if (!CreateEndpoint(key, route.localEidRaw)) {
+@@ -2269,6 +2278,7 @@ void UdmaTransportManager::CleanupResources()
+     peer_routes_.clear();
+     endpoint_desc_map_.clear();
+     endpoint_listen_port_map_.clear();
++    peer_qp_masks_.clear();
+     channel_handles_.clear();
+     connected_ = false;
+ }
+diff --git a/src/host/transport/device_udma/device_udma_transport_manager.h b/src/host/transport/device_udma/device_udma_transport_manager.h
+index 0808523..11c0f56 100644
+--- a/src/host/transport/device_udma/device_udma_transport_manager.h
++++ b/src/host/transport/device_udma/device_udma_transport_manager.h
+@@ -23,6 +23,7 @@
+ #endif
+ 
+ #include "transport_manager.h"
++#include "transport/udma_peer_qp_masks.h"
+ #include "transport/topo/topo_reader.h"
+ #include "hcomm_entity_compat.h"
+ #include "dl_hcomm_def.h"
+@@ -232,7 +233,7 @@ private:
+     void FreeQueueStateBuffers();
+     // Distinct local endpoint keys this peer's channels egress on: one per QP route on the direct
+     // build, the default route otherwise. Shared by the grouping log's expected/actual sides.
+-    void AppendRouteEndpointKeys(const PeerRouteInfo& routes, std::vector<EndpointKey>& keys) const;
++    void AppendRouteEndpointKeys(uint32_t peer, const PeerRouteInfo& routes, std::vector<EndpointKey>& keys) const;
+     // Log the expected grouping (peers per local endpoint key) next to the actual one (peers per
+     // queue state), so a mismatch between the two is visible without correlating per-slot DEBUG lines.
+     void PrintSharedJettyGrouping(
+@@ -261,6 +262,10 @@ private:
+     uint32_t rank_id_{0};
+     uint32_t rank_count_{1};
+     uint32_t qp_num_{1};
++    std::vector<uint64_t> peer_qp_masks_;
++    bool PeerQpActive(uint32_t peer, uint32_t qp) const {
++        return UdmaPeerQpActive(peer_qp_masks_, peer, qp);
++    }
+     // Runtime shared-jetty switch, read from TransportOptions::udmaQpConfig in OpenDevice
+     // (was the ACLSHMEM_UDMA_SHARED_JETTY_SUPPORT compile-time option).
+     bool shared_jetty_enabled_{false};
+diff --git a/src/host/transport/transport_def.h b/src/host/transport/transport_def.h
+index 7e1b354..4e7ad4e 100644
+--- a/src/host/transport/transport_def.h
++++ b/src/host/transport/transport_def.h
+@@ -46,6 +46,7 @@ enum TransportType {
+ 
+ struct UdmaQpConfig {
+     uint32_t qpNum{1};
++    std::vector<uint64_t> peerQpMasks{}; // copied into each entity/transport snapshot
+     bool sharedJettyEnabled{false};
+     std::map<uint32_t, uint32_t> netLayerPolicy{};
+ #ifdef ACLSHMEM_MULTI_LINK_SUPPORT
+diff --git a/tests/unittest/host/transport/device_udma/device_udma_transport_manager_test.cpp b/tests/unittest/host/transport/device_udma/device_udma_transport_manager_test.cpp
+index ec1fae5..36fa7fc 100644
+--- a/tests/unittest/host/transport/device_udma/device_udma_transport_manager_test.cpp
++++ b/tests/unittest/host/transport/device_udma/device_udma_transport_manager_test.cpp
+@@ -29,6 +29,22 @@ TEST(UdmaTransportManagerTest, RejectsInvalidQpCountBeforeOpeningDevice)
+     EXPECT_EQ(manager.OpenDevice(options), ACLSHMEM_INVALID_VALUE);
+ }
+ 
++TEST(UdmaTransportManagerTest, RejectsMalformedPeerMasksBeforeOpeningDevice)
++{
++    UdmaTransportManager manager;
++    TransportOptions options{};
++    options.rankId = 0;
++    options.rankCount = 16;
++    options.udmaQpConfig.qpNum = 8;
++    options.udmaQpConfig.peerQpMasks.assign(15, 1);
++    EXPECT_EQ(manager.OpenDevice(options), ACLSHMEM_INVALID_VALUE);
++    options.udmaQpConfig.peerQpMasks.assign(16, 1);
++    EXPECT_EQ(manager.OpenDevice(options), ACLSHMEM_INVALID_VALUE); // self must be zero
++    options.udmaQpConfig.peerQpMasks[0] = 0;
++    options.udmaQpConfig.peerQpMasks[1] = 256;
++    EXPECT_EQ(manager.OpenDevice(options), ACLSHMEM_INVALID_VALUE);
++}
++
+ #if defined(ACLSHMEM_RELAY_SUPPORT)
+ TEST(UdmaTransportManagerTest, RejectsMultipleQpsInRelayModeBeforeOpeningDevice)
+ {
+diff --git a/src/host/transport/udma_peer_qp_masks.h b/src/host/transport/udma_peer_qp_masks.h
+new file mode 100644
+index 0000000..d5cda57
+--- /dev/null
++++ b/src/host/transport/udma_peer_qp_masks.h
+@@ -0,0 +1,24 @@
++#pragma once
++#include <cstdint>
++#include <vector>
++namespace shm::transport {
++// An empty vector preserves the public dense-QP default. Bits refer to logical
++// QP indices; sparse activation never compacts the device peer*qpNum matrix.
++inline bool UdmaPeerMasksFitQps(const std::vector<uint64_t>& masks, uint32_t qpNum)
++{
++    if (qpNum == 0 || qpNum > 64) return false;
++    const uint64_t allowed = qpNum == 64 ? ~uint64_t{0} : (uint64_t{1} << qpNum) - 1;
++    for (uint64_t mask : masks) if ((mask & ~allowed) != 0) return false;
++    return true;
++}
++inline bool UdmaPeerMasksValid(const std::vector<uint64_t>& masks, uint32_t qpNum,
++                               uint32_t rank, uint32_t count)
++{
++    return masks.empty() || (count != 0 && rank < count && masks.size() == count &&
++                            masks[rank] == 0 && UdmaPeerMasksFitQps(masks, qpNum));
++}
++inline bool UdmaPeerQpActive(const std::vector<uint64_t>& masks, uint32_t peer, uint32_t qp)
++{
++    return masks.empty() || (peer < masks.size() && qp < 64 && (masks[peer] & (uint64_t{1} << qp)) != 0);
++}
++}
+diff --git a/tests/host_contract/test_udma_peer_qp_masks.py b/tests/host_contract/test_udma_peer_qp_masks.py
+new file mode 100644
+index 0000000..2627013
+--- /dev/null
++++ b/tests/host_contract/test_udma_peer_qp_masks.py
+@@ -0,0 +1,135 @@
++"""C++17 CPU contracts, executing the production setter and direct-channel loop.
++No CANN/hcomm runtime is simulated as passing: only calls/indices are recorded.
++"""
++import pathlib
++import subprocess
++import tempfile
++import unittest
++ROOT=pathlib.Path(__file__).resolve().parents[2]
++
++def function(path, signature):
++    text=(ROOT/path).read_text(); start=text.index(signature); opening=text.index('{',start)
++    level=1; end=opening+1
++    while level:
++        level+=(text[end]=='{')-(text[end]=='}');end+=1
++    return text[start:end]
++
++class Contracts(unittest.TestCase):
++    def test_production_paths(self):
++        setter=function('src/host/init/shmem_init.cpp','int aclshmemx_set_udma_peer_qp_masks(')
++        channels=function('src/host/transport/device_udma/device_udma_transport_manager.cpp','Result UdmaTransportManager::BuildDirectChannels(')
++        grouping=function('src/host/transport/device_udma/device_udma_transport_manager.cpp','void UdmaTransportManager::AppendRouteEndpointKeys(')
++        code=r'''
++#include <cassert>
++#include <algorithm>
++#include <cstdint>
++#include <vector>
++#include <map>
++#include <mutex>
++#include <string>
++#include <tuple>
++#include <set>
++#include <new>
++#include "src/host/transport/udma_peer_qp_masks.h"
++using namespace shm::transport;
++constexpr int ACLSHMEM_SUCCESS=0,ACLSHMEM_NOT_SUPPORTED=1,ACLSHMEM_INVALID_VALUE=2,ACLSHMEM_MALLOC_FAILED=3,ACLSHMEM_INNER_ERROR=4;
++constexpr uint32_t ACLSHMEM_MAX_PES=1024, ACLSHMEM_HCOMM_SINGLE_CHANNEL_NUM=1;
++std::mutex g_aclshmem_ctx_mutex;
++bool g_qp_config_frozen=false;
++struct Config {uint32_t qpNum=8;std::vector<uint64_t> peerQpMasks;};
++Config g_udma_qp_config;
++#define SHM_LOG_ERROR(x) do{}while(0)
++#define SHM_LOG_INFO(x) do{}while(0)
++#define SHM_LOG_DEBUG(x) do{}while(0)
++using Result=int;
++struct Route {uint32_t local_eid_index=0,remote_eid_index=0;};
++struct PeerRouteInfo {std::vector<Route> qp_routes;Route default_route;};
++using Routes=PeerRouteInfo;
++using EndpointKey=std::pair<uint32_t,uint32_t>;
++constexpr bool ACLSHMEM_UDMA_RELAY_ENABLED=false;
++struct EndpointExchange {};
++struct ChannelBuildState {std::vector<std::pair<uint32_t,uint32_t>> channels;};
++struct UdmaTransportManager {
++ uint32_t rank_count_=16,rank_id_=0,qp_num_=8;
++ std::vector<uint64_t> masks;
++ std::map<uint32_t,Routes> peer_routes_;
++ std::map<uint32_t,uint32_t> net_layer_policy_;
++ bool PeerQpActive(uint32_t peer,uint32_t qp)const{return UdmaPeerQpActive(masks,peer,qp);}
++ Result CreateChannelsForSlot(const EndpointExchange&,uint32_t,uint32_t,uint32_t slot,uint32_t peer,uint32_t qp,uint32_t count,ChannelBuildState& state){assert(slot==peer&&count==1);state.channels.emplace_back(peer,qp);return 0;}
++ uint32_t EndpointQpSlot(uint32_t qp)const{return qp;}
++ void AppendRouteEndpointKeys(uint32_t,const PeerRouteInfo&,std::vector<EndpointKey>&)const;
++ Result BuildDirectChannels(const EndpointExchange&,ChannelBuildState&);
++};
++'''+setter+'\n'+channels+'\n'+grouping+r'''
++int main(){
++ for(uint32_t rank=0;rank<16;++rank){
++  std::vector<uint64_t> masks(16);
++  for(uint32_t p=0;p<16;++p)masks[p]=p==rank?0:(p/4==rank/4?1:255);
++  assert(aclshmemx_set_udma_peer_qp_masks(masks.data(),16)==0);
++  masks[(rank+4)%16]=0;
++  assert(g_udma_qp_config.peerQpMasks[(rank+4)%16]==255); // setter owns copy
++  const auto saved=g_udma_qp_config.peerQpMasks;
++  assert(UdmaPeerMasksValid(saved,8,rank,16));
++  assert(!UdmaPeerMasksValid(saved,7,rank,16));
++  assert(!UdmaPeerMasksValid(saved,8,rank,15));
++  auto badSelf=saved;badSelf[rank]=1;assert(!UdmaPeerMasksValid(badSelf,8,rank,16));
++  g_qp_config_frozen=true;
++  assert(aclshmemx_set_udma_peer_qp_masks(nullptr,0)==1);
++  assert(aclshmemx_set_udma_peer_qp_masks(saved.data(),16)==1);
++  g_qp_config_frozen=false;
++  uint64_t bad=256;
++  assert(aclshmemx_set_udma_peer_qp_masks(&bad,1)==2);
++  assert(g_udma_qp_config.peerQpMasks==saved);
++  UdmaTransportManager manager;manager.rank_id_=rank;manager.masks=saved;
++  for(uint32_t p=0;p<16;++p){
++   manager.peer_routes_[p].qp_routes.resize(8);
++   for(auto& route:manager.peer_routes_[p].qp_routes)route.local_eid_index=p/4==rank/4?p:16;
++  }
++  std::set<EndpointKey> expectedGroups;
++  for(uint32_t p=0;p<16;++p){std::vector<EndpointKey> keys;manager.AppendRouteEndpointKeys(p,manager.peer_routes_[p],keys);expectedGroups.insert(keys.begin(),keys.end());}
++  assert(expectedGroups.size()==11);
++  ChannelBuildState state;
++  assert(manager.BuildDirectChannels({},state)==0);
++  assert(state.channels.size()==99); // 3 FM + 12 Clos * 8
++  std::vector<int> deviceSlots(16*8,0);
++  std::set<std::pair<uint32_t,uint32_t>> endpointKeys;
++  for(auto [p,q]:state.channels){
++   assert(p!=rank&&UdmaPeerQpActive(saved,p,q));
++   deviceSlots[p*8+q]=1;
++   // Explicit topology assumption: each FM peer has its own EID, Clos shares one EID.
++   endpointKeys.emplace(p/4==rank/4?p:16,q);
++  }
++  assert(endpointKeys.size()==11);
++  for(uint32_t p=0;p<16;++p)for(uint32_t q=0;q<8;++q)
++   assert(deviceSlots[p*8+q]==int(UdmaPeerQpActive(saved,p,q)));
++  manager.masks.clear();state.channels.clear();
++  assert(manager.BuildDirectChannels({},state)==0&&state.channels.size()==120);
++  assert(aclshmemx_set_udma_peer_qp_masks(nullptr,0)==0);
++  assert(g_udma_qp_config.peerQpMasks.empty());
++ }
++ assert(aclshmemx_set_udma_peer_qp_masks(nullptr,1)==2);
++ uint64_t zero=0;assert(aclshmemx_set_udma_peer_qp_masks(&zero,0)==2);
++ assert(UdmaPeerMasksFitQps({~uint64_t(0)},64));
++ assert(!UdmaPeerMasksFitQps({1},0));
++}
++'''
++        with tempfile.TemporaryDirectory() as tmp:
++            path=pathlib.Path(tmp);(path/'contract.cpp').write_text(code)
++            subprocess.run(['c++','-std=c++17','-Wall','-Wextra','-Werror','-Wno-unused-but-set-variable','-I'+str(ROOT),str(path/'contract.cpp'),'-o',str(path/'contract')],check=True)
++            subprocess.run([str(path/'contract')],check=True)
++            relay=code[:code.index('int main(){')]+r"""
++int main(){
++ uint64_t mask=1;
++ assert(aclshmemx_set_udma_peer_qp_masks(&mask,1)==ACLSHMEM_NOT_SUPPORTED);
++ assert(g_udma_qp_config.peerQpMasks.empty());
++ assert(aclshmemx_set_udma_peer_qp_masks(nullptr,0)==ACLSHMEM_SUCCESS);
++ g_qp_config_frozen=true;
++ assert(aclshmemx_set_udma_peer_qp_masks(nullptr,0)==ACLSHMEM_NOT_SUPPORTED);
++}
++"""
++            (path/'relay.cpp').write_text(relay)
++            subprocess.run(['c++','-std=c++17','-Wall','-Wextra','-Werror','-Wno-unused-but-set-variable','-DACLSHMEM_RELAY_SUPPORT','-I'+str(ROOT),str(path/'relay.cpp'),'-o',str(path/'relay')],check=True)
++            subprocess.run([str(path/'relay')],check=True)
++
++
++if __name__=='__main__':unittest.main()
+diff --git a/docs/ep16/compact11-peer-qp-masks.md b/docs/ep16/compact11-peer-qp-masks.md
+new file mode 100644
+index 0000000..1cc0bf6
+--- /dev/null
++++ b/docs/ep16/compact11-peer-qp-masks.md
+@@ -0,0 +1,22 @@
++# Direct UDMA per-peer QP masks
++
++Base: `b41a8fa`. Public default behavior remains dense when no mask override is set.
++
++`aclshmemx_set_udma_peer_qp_masks(const uint64_t*, uint32_t)` copies caller data before init. `(nullptr, 0)` clears it; either operation is rejected while any initialized instance freezes QP configuration. Configure `qp_num` first. Every mask must fit that width, and lowering `qp_num` cannot invalidate a stored mask. Initialization verifies count equals `n_pes` and self mask is zero. Relay builds reject nonempty overrides. Peers must configure reciprocal activation for channel rendezvous.
++
++For EP16 compact11, each rank supplies self=0, the other three ranks of its four-rank group=1, and the twelve other ranks=0xff, with eight QPs and shared Jettys enabled. This creates 99 logical channels per rank. It is intended to allocate three separate FM endpoint/QP pairs plus eight shared Clos endpoint/QP pairs. The physical count is **not established by the mask**: real topology routing and hcomm sharing must still pass DeepEP `InspectJettys` with allocated count <=11. No physical budget check has been bypassed.
++
++## Production paths
++
++- Public declaration uses existing `ACLSHMEM_HOST_API` default visibility and C linkage in `include/host/init/shmem_host_init.h`.
++- Process config owns a vector; init copies it to the entity snapshot, `bind_aclshmem_entity` copies that snapshot, and the existing transport assignment copies it to `TransportOptions`. `OpenDevice` validates and takes another owned copy.
++- `PrepareOpenDevice` retains the full `qp_routes[qp_num]` index domain but invokes `CreateEndpoint` only for active QPs. `BuildDirectChannels` skips the same inactive pairs before any channel allocation.
++- Host/device queue tables retain `peer * qp_num + qp` indexing. Existing `InitHostUdmaInfo` zero initialization and `qp_valid` checks leave inactive entries zero; `ReadChannelContexts` additionally rejects an inactive direct pair.
++- Expected endpoint-sharing groups exclude inactive QPs. Querying the net layer of an inactive QP now returns invalid value.
++- Failed init retains the caller's process configuration for retry, as existing QP config does. Partial channel/endpoint destruction uses recorded handles only. Manager cleanup clears its mask vector; last-instance finalize resets the entire process `UdmaQpConfig` and unfreezes setters.
++
++## CPU evidence and remaining validation
++
++`python3 tests/host_contract/test_udma_peer_qp_masks.py` passes with GCC C++17 and warnings-as-errors. It compiles the **production public setter body, production BuildDirectChannels body, and production AppendRouteEndpointKeys body**, using host-only call-recording scaffolding for hcomm. It checks all 16 compact layouts, 99 active logical channels, unchanged dense 120-channel behavior, dense-index holes, pointer-copy ownership, invalid mask preservation, self/count/bit validation, frozen/clear semantics, and relay rejection. Its 11 endpoint-key assertion explicitly models three distinct FM EIDs and one shared Clos EID; this is not device evidence.
++
++The existing gtest transport suite now includes invalid count/self/high-bit admission cases, but was not run here because CANN dependencies are unavailable. No full SDK build, exported-library inspection, NPU initialization, or physical Jetty validation was performed locally. They remain mandatory before using this SDK for benchmark results.
