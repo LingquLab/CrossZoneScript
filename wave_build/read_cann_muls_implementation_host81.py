@@ -29,12 +29,16 @@ for p in files:
  # Interface and target dav-3510/310 implementation only; retain path inventory.
  if any(part in str(p) for part in ['dav_c220','dav_c200','dav_c100','dav_m200']):continue
  snippets=[]
- for i in starts[:4]:snippets.append(dict(line=i+1,text='\n'.join(text[max(0,i-3):i+22])))
+ for i in starts[:2]:snippets.append(dict(line=i+1,text='\n'.join(text[max(0,i-2):i+12])))
  rows.append(dict(path=str(p),snippets=snippets))
- if len(rows)>=9:break
-print(json.dumps(dict(read_only=True,device_launch=False,files_found=len(files),root_directories=root_dirs,matching_files=[str(p) for p in files][:24],implementations=rows),separators=(',',':')))
+ if len(rows)>=6:break
+print(json.dumps(dict(read_only=True,device_launch=False,files_found=len(files),root_directories=root_dirs[:8],matching_files=[str(p) for p in files][:8],implementations=rows),separators=(',',':')))
 '''
 q=subprocess.run([*find_ssh('90.90.93.81'),'python3 -'],input=CODE,capture_output=True,text=True,timeout=120)
 assert q.returncode==0,'CANN scalar multiply implementation query failed'
-assert len(q.stdout.encode())<30000
-print(q.stdout.strip())
+d=json.loads(q.stdout)
+text=json.dumps(d,separators=(',',':'))
+while len(text.encode())>18000 and d['implementations']:
+ d['implementations'].pop();text=json.dumps(d,separators=(',',':'))
+assert len(text.encode())<18000
+print(text)
