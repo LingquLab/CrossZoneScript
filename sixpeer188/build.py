@@ -22,7 +22,7 @@ with archive.open('rb') as f:
 assert p.returncode==0,'Source upload failed'
 remote=Path(__file__).with_name('remote_build.py').read_text()
 p=subprocess.run([*prefix,'python3 -'],input=remote,text=True,capture_output=True,timeout=650)
-Path('sixpeer-build.stdout').write_text(p.stdout);Path('sixpeer-build.stderr').write_text(p.stderr)
+Path('sixpeer188-build-command.stdout').write_text(p.stdout);Path('sixpeer188-build-command.stderr').write_text(p.stderr)
 assert p.returncode==0,'Remote build failed; inspect /root/ubx-sixpeer-e5c3f2fc/build-ffd3a83.log without replay'
 result=json.loads(p.stdout)
 result.update(revision=revision,source_archive_sha256=hashlib.sha256(archive.read_bytes()).hexdigest())
