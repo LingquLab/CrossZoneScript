@@ -20,10 +20,9 @@ else:
  known={'bash','/bin/bash','/usr/bin/bash','sh','/bin/sh','-c','-l','-i','-lc','--login','sleep','infinity','tail','-f','/dev/null','while','true','do','done',';','&&','exec','service','sshd','ssh','start','/usr/sbin/sshd','-D','-e','/usr/bin/sleep','/usr/bin/tail','1','10','60','3600','1000000','--','-n'}
  structure=[]
  for value in argv:
-  try:words=shlex.split(value,punctuation_chars=True)
-  except (ValueError,TypeError):
-   try:words=list(shlex.shlex(value,posix=True,punctuation_chars=True))
-   except ValueError:words=[]
+  lexer=shlex.shlex(value,posix=True,punctuation_chars=True);lexer.whitespace_split=True
+  try:words=list(lexer)
+  except ValueError:words=[]
   structure.append([word if word in known else '<unrecognized>' for word in words[:32]])
  before=state['Running'];started=False
  if RESTORE and not before and safe:
