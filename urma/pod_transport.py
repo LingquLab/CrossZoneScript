@@ -44,11 +44,11 @@ class PodTransport:
             except subprocess.TimeoutExpired:
                 return dict(node=node, host=host, status='UNKNOWN', reason='SSH_TIMEOUT')
             (self.work / (str(node) + '-' + label + '.log')).write_bytes(result.stdout + result.stderr)
-            if result.returncode:
-                return dict(node=node, host=host, status='UNKNOWN', reason=classify_error(result.stderr.decode('utf-8', 'replace')))
             try:
                 data = json.loads(result.stdout)
                 assert isinstance(data, dict)
-                return dict(data, node=node, host=host)
+                assert 'node' not in data or data['node'] == node
+                return dict(data, node=node, host=host, transport_exit=result.returncode)
             except (ValueError, AssertionError):
-                return dict(node=node, host=host, status='UNKNOWN', reason='RESPONSE_NOT_JSON')
+                reason = classify_error(result.stderr.decode('utf-8', 'replace')) if result.returncode else 'RESPONSE_NOT_JSON'
+                return dict(node=node, host=host, status='UNKNOWN', reason=reason)
