@@ -88,7 +88,7 @@ class PodTransport:
         row=self.inventory[node];scp=self.ssh.with_name('scp')
         command=[str(scp),'-q','-o','BatchMode=yes','-o','StrictHostKeyChecking=yes',
                  '-o','UserKnownHostsFile='+str(self.known),'-o','ConnectTimeout=10','-o','PreferredAuthentications=publickey',
-                 '-o','PasswordAuthentication=no','-o','KbdInteractiveAuthentication=no']
+                 '-o','PasswordAuthentication=no','-o','KbdInteractiveAuthentication=no','-o','PubkeyAuthentication=yes']
         if self.args.get('identity_file'):command+=['-o','IdentitiesOnly=yes','-i',self.args['identity_file']]
         result=subprocess.run(command+['-P',str(row['port']),str(source),row['user']+'@'+row['host']+':'+str(destination)],capture_output=True,timeout=180)
         assert result.returncode==0,'SCP_FAILED_NODE_'+str(node)
