@@ -191,13 +191,15 @@ timeout -k 10 540 bash "$wt/scripts/package_megamoe_run.sh" "$wt" {shlex.quote(r
     def sync_and_verify(item):
         rk, host = item
         if rk > 0:
-            inst = (
-                f'set -eu; if test -d {q_snap}; then exit 0; fi; mkdir -p {q_parent}; '
-                f'tmp=$(mktemp -d {q_parent}/.receive.XXXXXXXX); '
-                'trap \'rm -rf -- "$tmp"\' EXIT; tar -xzf - -C "$tmp"; '
-                f'mv -T "$tmp" {q_snap} || test -d {q_snap}'
-            )
-            run_ok(ctr_cmd(host, ['bash', '-c', inst]), stdin_file=tmp_tar, timeout=120)
+            ex = subprocess.run(ctr_cmd(host, ['test', '-d', snap]), capture_output=True, text=True, timeout=30)
+            if ex.returncode != 0:
+                inst = (
+                    f'set -eu; mkdir -p {q_parent}; '
+                    f'tmp=$(mktemp -d {q_parent}/.receive.XXXXXXXX); '
+                    'trap \'rm -rf -- "$tmp"\' EXIT; tar -xzf - -C "$tmp"; '
+                    f'mv -T "$tmp" {q_snap} || test -d {q_snap}'
+                )
+                run_ok(ctr_cmd(host, ['bash', '-c', inst]), stdin_file=tmp_tar, timeout=120)
         chk = (
             f'source {shlex.quote(env_file)} && cd {q_snap} && '
             'export PYTHONPATH="$PWD${PYTHONPATH:+:$PYTHONPATH}" && '
@@ -205,7 +207,10 @@ timeout -k 10 540 bash "$wt/scripts/package_megamoe_run.sh" "$wt" {shlex.quote(r
                           'import pathlib, deep_gemm; '
                           'assert pathlib.Path(deep_gemm._C.__file__).resolve().parent == pathlib.Path.cwd() / "deep_gemm"'])
         )
-        run_ok(ctr_cmd(host, ['bash', '-c', chk]), timeout=90)
+        try:
+            run_ok(ctr_cmd(host, ['bash', '-c', chk]), timeout=90)
+        except Exception as exc:
+            raise RuntimeError(f'{host}:{exc}') from exc
         return host, 'ok'
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
