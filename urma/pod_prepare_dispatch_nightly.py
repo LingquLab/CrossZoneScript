@@ -27,8 +27,12 @@ def main(args):
         data=json.loads((work/'summary.json').read_text())
         print(json.dumps({key:value for key,value in data.items() if key not in ('runner_sha256','plan')}))
         return 0
+    previous={}
+    if args.get('reuse_preflight'):
+        previous=json.loads((work/'summary.json').read_text())
+        assert previous['revision']==revision and previous['controller_revision']==args['resume_preflight_controller'],'PREFLIGHT_SOURCE_MISMATCH'
     assert not (Path.cwd()/'nightly-suite.active.json').exists(),'NIGHTLY_ACTIVE_OR_RECOVERY_REQUIRED'
-    report=dict(revision=revision,controller_revision=controller,status='FAIL',npu_test_run=False,
+    report=dict(runtime=args.get('runtime','container'),revision=revision,controller_revision=controller,status='FAIL',npu_test_run=False,
                 npu_initialized=False,monitor_started=False,automatic_launch_enabled=False,nodes=[])
     try:
         common={key:args[key] for key in ('revision','host','credential_file')}
@@ -52,6 +56,12 @@ def main(args):
         assert stage['status']=='PASS' and stage['revision']==revision and len(stage['nodes'])==8
         artifacts=stage['nodes'][0]['artifacts']
         assert all(row['status']=='PASS' and row['artifacts']==artifacts for row in stage['nodes'])
+        report['artifacts']=artifacts
+        if previous.get('artifacts') is not None:assert previous['artifacts']==artifacts,'PREFLIGHT_ARTIFACTS_CHANGED'
+        cached={row['node']:row for row in previous.get('nodes',[])
+                if row.get('status')=='PASS' and row.get('runtime','container')==common['runtime'] and row.get('revision')==revision
+                and row.get('nightly_cases')==312 and row.get('local_cases')==(312 if row['node']<4 else 276)}
+        report['preflight_reused_nodes']=sorted(cached)
         report['active_stage']='nightly_preflight'
         transport=PodTransport(args,work)
         body=Path(__file__).with_name('remote_dispatch_control.py').read_text()
@@ -60,11 +70,11 @@ def main(args):
             config=dict(runtime=common['runtime'],revision=revision,run_id=run_id,node=node,action=action,seed=transport.hosts[0],artifacts=artifacts)
             row=transport.call(node,'CONFIG='+repr(config)+'\n'+body,150,action)
             if row.get('revision')!=revision or row.get('run_id')!=run_id:
-                return dict(node=node,status='UNKNOWN',reason=row.get('reason','IDENTITY_NOT_VERIFIED'))
+                return dict(node=node,host=transport.hosts[node],status='UNKNOWN',reason=row.get('reason','IDENTITY_NOT_VERIFIED'))
             return row
         with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
-            report['nodes']=list(pool.map(lambda node:call(node,'nightly_prepare'),range(8)))
-        assert all(row.get('status')=='PASS' and row.get('nightly_cases')==312 for row in report['nodes'])
+            report['nodes']=list(pool.map(lambda node:cached[node] if node in cached else call(node,'nightly_prepare'),range(8)))
+        assert all(row.get('status')=='PASS' and row.get('nightly_cases')==312 for row in report['nodes']),'NIGHTLY_PREFLIGHT_FAILED'
         plan=call(0,'nightly_plan')
         assert plan.get('status')=='PASS'
         phases=plan['phases']

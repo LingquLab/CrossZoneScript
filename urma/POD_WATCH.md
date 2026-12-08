@@ -17,6 +17,8 @@ Dispatch的BS为32/64/128/256/512/1024，行宽为5120/5280/10240B；每项5轮�
 
 准备依次完成CANN构建、八节点文件分发、版本/依赖/RootInfo/磁盘检查、312项dry-run和burst八项命令核验。构建通过后某些节点分发失败，可用 `reuse_build=true` 只重传未通过节点。Dispatch的 `reuse_staged=true` 仍要求同提交已有分发PASS；burst对应参数为 `reuse_burst_build`、`reuse_burst_staged`、`resume_burst_failed`。SSH仅在认证失败且远端尚未执行时，间隔5秒重试一次。
 
+如果只有个别节点的CPU预检查因认证失败而未完成，可在同提交、同runtime、同产物的前提下传 `reuse_preflight=true` 和上次 `resume_preflight_controller`，复用已通过节点，只补查失败节点。运行前仍会重新核验所有参与节点；这份准备记录不代替启动前占用检查。
+
 准备通过后，`dispatch-nightly-ready-<Dispatch提交前12位>/` 保存两套实际用例清单 `cases.json`、八节点检查、带SHA256的 `runner/`、启动配置、`start-nightly.py`、`run-nightly.cmd` 和计划任务配置，状态 `PREPARED_PAUSED`。Windows只注册当前用户拥有、无时间触发器的任务，不启动任务。注册失败会使准备失败。
 
 用户允许长任务后，在绿区Windows执行 `run-nightly.cmd`，由计划任务运行并保存 `scheduled-console.log`；关闭终端或Bridge后任务仍继续，运行期间保持Windows用户登录。计划任务不依赖HAPI session job，运行中阻止系统自动睡眠，结束后恢复。`python scheduler.py` 查看状态；`python scheduler.py --stop` 请求当前用例收尾后停止。单次任务最多8小时，计划任务9小时上限用于收尾。并发仅一个用例，另有会话级锁防止重复启动。
