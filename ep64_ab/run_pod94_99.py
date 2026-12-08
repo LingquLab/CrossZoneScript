@@ -150,17 +150,20 @@ def build_and_upload_bundles(ctrl, repo_url, upstream_url, revisions, bundle_nam
 def check_all_idle(entries, user):
     chk = (
         'for d in 0 1 2 3 4 5 6 7; do '
-        's=$(LC_ALL=C timeout 6 npu-smi info -t proc-mem -i "$d" 2>/dev/null) || { echo unk; continue; }; '
-        'if grep -qi "Process id" <<< "$s"; then echo busy; '
-        'elif grep -Fq "No process in device." <<< "$s"; then echo idle; else echo unk; fi; done'
+        'st=unk; '
+        'for r in 1 2; do '
+        's=$(LC_ALL=C timeout 12 npu-smi info -t proc-mem -i "$d" 2>/dev/null) || { sleep 1; continue; }; '
+        'if grep -qi "Process id" <<< "$s"; then st=busy; break; '
+        'elif grep -Fq "No process in device." <<< "$s"; then st=idle; break; fi; '
+        'sleep 1; done; echo "$st"; done'
     )
     def one(item):
         host, pw = item
-        rc, out, _ = ssh_exec(host, user, pw, ["bash", "-c", chk], timeout=45)
+        rc, out, _ = ssh_exec(host, user, pw, ["bash", "-c", chk], timeout=90)
         lines = [l.strip() for l in out.splitlines() if l.strip()]
-        busy = [i for i, st in enumerate(lines) if st != "idle"]
+        busy = [f"{i}:{st}" for i, st in enumerate(lines) if st != "idle"]
         if rc != 0 or len(lines) != 8:
-            busy = list(range(8))
+            busy = [f"rc={rc}:len={len(lines)}"]
         return host, busy
     with ThreadPoolExecutor(max_workers=8) as pool:
         return dict(pool.map(one, entries))
