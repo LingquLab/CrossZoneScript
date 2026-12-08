@@ -29,7 +29,7 @@ def worker(local_rank):
  base.prepare_combine_urma([r//8 for r in range(world)])
  case=test.MegaMoECase(group,5120,2304,384,6,256,1,activation_clamp=10.0,with_baseline=False,base=base,routing='balanced')
  case.combine_urma=True
- weights=[digest(t) for pair in (case.l1_weights,case.l2_weights,case.shared_l1_weights,case.shared_l2_weights) for t in pair]
+ weights=[digest(t) for pair in (case.l1_weights,case.l2_weights,case.transformed_shared_l1_weights,case.transformed_shared_l2_weights) for t in pair]
  stats=torch.arange(6,device='npu',dtype=torch.int32)+17; expected_stats=stats.clone()
  refs={}; reports=[]
  for epoch in range(12):
