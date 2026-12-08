@@ -1,5 +1,17 @@
 # POD 空闲窗口执行
 
+## 完整258项夜间准备
+
+`pod_prepare_dispatch_nightly.py` 接收 `host`、`credential_file`、TileXR `revision`、已验证的 `sdk_revision` 和本次 CrossZoneScript `controller_revision`，按固定提交构建 `urma_bench` 与设备ELF，部署到八节点并核对散列、版本、依赖、RootInfo和完整dry-run。SDK源文件相同时复用已有安装。`reuse_staged=true` 只用于构建与分发已通过、仅需重新核验的同一提交。此入口不会启动空闲监控或NPU用例。
+
+成功后在会话目录 `dispatch-nightly-ready-<revision前12位>/` 保存 `cases.json`、八节点检查记录、带散列的 `runner/`、启动配置、`start-nightly.py` 与 `run-nightly.cmd`，状态为 `PREPARED_PAUSED`。
+
+夜间由用户运行 `python start-nightly.py --start`，或在绿区Windows启动 `run-nightly.cmd`。不带 `--start` 只打印暂停状态。该命令在前台运行，终端需要保持在线；不使用HAPI session job运行测试。
+
+执行顺序为base72、groups32 36、groups64 72、ratio54、tails24，共258项、6批、每项5＋5轮。独立32P只使用节点0～3，其余阶段使用8节点；每批开始前每5秒读取占用，连续两次参与卡全空闲才启动。夜间入口允许用户已授权的连续占用，每批最长1800秒，和下文的180秒短窗口入口分开。
+
+每项原始结果立即落盘，每约15秒提取结构化结果。payload校验失败由benchmark同步跳过并继续；通信超时、设备或ACL错误结束当前批，清理本次标签及路径匹配的进程后继续其他批。无法确认清理完成则停止。未开始或中断的项保留pending；只有明确校验失败才计failed，全部参与rank均确认且样本完整才计passed。最终概况保存在 `dispatch-nightly-<run_id>/summary.json`。续跑使用新运行标识，并传 `start-nightly.py --start --resume-run-id <旧run_id>`；不重新运行已确认通过或校验失败的项。
+
 ## 先准备，保持暂停
 
 `pod_prepare_dispatch_paused.py` 只复核已部署的固定提交：八节点容器、二进制散列、CANN/Driver 版本、动态库依赖、RootInfo 和 72 项矩阵 dry-run。它不查询占用、不初始化 NPU、不启动用例或监控。参数包括 `host`、`credential_file`、`revision` 和本次 CrossZoneScript 的固定 `controller_revision`。

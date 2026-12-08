@@ -28,6 +28,8 @@ with tarfile.open(out,'w:gz',dereference=True) as archive:
                  'source/tools/urma_coalesce_bench/run.py','source/tools/urma_coalesce_bench/run_dispatch.py',
                  'source/tools/urma_coalesce_bench/DISPATCH_TESTING.md'):
         archive.add(root/name,arcname=name)
+    nightly=root/'source/tools/urma_coalesce_bench/run_dispatch_nightly.py'
+    if nightly.is_file():archive.add(nightly,arcname='source/tools/urma_coalesce_bench/run_dispatch_nightly.py')
     archive.add('/workspace/tilexr-env-86d5-q66rqjah/lib/libibv_extend.so.4',arcname='lib/libibv_extend.so.4')
 print(json.dumps({'sha256':hashlib.sha256(out.read_bytes()).hexdigest(),'bytes':out.stat().st_size,'artifacts':ready['artifacts']}))
 '''

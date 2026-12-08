@@ -119,18 +119,36 @@ print(json.dumps({'ready':True,'rootinfo_sha256':hashlib.sha256((root/'rootinfo.
  'base_cases':72,'rounds':{'warmup':5,'samples':5},'matrix_dry_run':True,'versions':versions,'npu_initialized':False}))
 '''
 
+NIGHTLY_PREPARE = r'''
+import json,pathlib,subprocess
+root=pathlib.Path(ROOT)
+p=subprocess.run(['bash','-c','source "$1" >/dev/null 2>&1; exec python3 "$2" --build "$3" --output "$4" --node-index "$5" --comm-ip "$6" --dry-run',
+ 'check',str(root/'env.sh'),str(root/'source/tools/urma_coalesce_bench/run_dispatch_nightly.py'),str(root/'build/urma_sgl'),str(root/'results/nightly-preflight'),str(NODE),SEED],capture_output=True,text=True,timeout=25)
+assert p.returncode==0
+plan=json.loads(p.stdout)
+assert plan['total_cases']==258 and plan['warmup']==5 and plan['samples']==5 and plan['data_as_flag'] is False
+assert [(p['phase'],p['nodes'],p['count']) for p in plan['phases']]==[('base',8,72),('groups32',4,36),('groups64',8,72),('ratio',8,54),('tails',8,24)]
+assert sum(len(p.get('cases',[])) for p in plan['phases'])==(258 if NODE<4 else 222)
+(root/'nightly-plan-node.json').write_text(json.dumps(plan,indent=2))
+print(json.dumps({'nightly_cases':258,'local_cases':258 if NODE<4 else 222,'nightly_dry_run':True,'npu_initialized':False}))
+'''
+
 RUN = r'''
 import json,os,pathlib,sys
 root=pathlib.Path(ROOT);sys.path.insert(0,str(root/'source/tools/urma_coalesce_bench'))
 import run as bench
-argv=['--build',str(root/'build/urma_sgl'),'--output',OUTPUT,'--nodes','8','--node-index',str(NODE),
+argv=['--build',str(root/'build/urma_sgl'),'--output',OUTPUT,'--nodes',str(NODES),'--node-index',str(NODE),
       '--comm-ip',SEED,'--port',str(PORT),'--timeout','15','--qps',QPS]
 _,args=bench.parse_args(argv,dispatch=True)
-matrix=[c for c in dict.fromkeys(bench.cases(args)) if c.name not in SKIP]
+if PHASE:
+ import run_dispatch_nightly as nightly
+ candidates=nightly.build_matrix(PHASE)
+else:candidates=list(dict.fromkeys(bench.cases(args)))
+matrix=[c for c in candidates if (c.six,c.two)==tuple(map(int,QPS.split(':'))) and c.name not in SKIP]
 if ONLY_CASE:
  matrix=[c for c in matrix if c.name==ONLY_CASE]
  assert len(matrix)==1
-assert matrix and all(c.direction=='write' and c.mesh_transport in ['urma','mem'] for c in matrix)
+assert matrix and all(c.direction=='write' and c.mesh_transport in ['urma','mem','all_urma','all_mem','all_mixed50','all_tail4k','all_tail8k'] for c in matrix)
 ranks=list(range(NODE*8,(NODE+1)*8))
 code=bench.run_dispatch_batches(args,matrix,(args.build/'urma_bench').resolve(),(args.build/'urma_coalesce_kernel.o').resolve(),ranks)
 summary={'exit':code,'cases':[c.name for c in matrix],'passed_cases':[],'failed_cases':[],'batch_complete':False}
@@ -150,7 +168,7 @@ import json,pathlib,sys
 root=pathlib.Path(ROOT);output=pathlib.Path(OUTPUT)
 sys.path.insert(0,str(root/'source/tools/urma_coalesce_bench'))
 import run as bench
-_,args=bench.parse_args(['--build',str(root/'build/urma_sgl'),'--output',OUTPUT,'--nodes','8',
+_,args=bench.parse_args(['--build',str(root/'build/urma_sgl'),'--output',OUTPUT,'--nodes',str(NODES),
  '--node-index',str(NODE),'--comm-ip',SEED,'--qps',QPS],dispatch=True)
 batch=output/'batches'/('qp'+QPS.replace(':','_'))
 manifest=batch/'cases.tsv'
@@ -166,13 +184,17 @@ if NODE==0:
  for line in logs[0]:
   if line.startswith('URMA_CASE_BEGIN '):current=line.split(' ',1)[1];blocks[current]=[]
   if current is not None:blocks[current].append(line)
-for case in dict.fromkeys(bench.cases(args)):
+if PHASE:
+ import run_dispatch_nightly as nightly
+ candidates=nightly.build_matrix(PHASE)
+else:candidates=list(dict.fromkeys(bench.cases(args)))
+for case in candidates:
  if case.name not in names:continue
  valid=all('URMA_CASE_PASS key='+case.name+' rank='+str(rank)+' warmup=5 samples=5' in text for rank,text in logs.items())
  explicit_fail=any('URMA_CASE_FAIL key='+case.name+' rank='+str(rank)+' warmup=5 samples=5' in text for rank,text in logs.items())
  if valid and NODE==0:
   try:
-   result=bench.read_result(None,64,case,lines=blocks.get(case.name,[]))
+   result=bench.read_result(None,NODES*8,case,lines=blocks.get(case.name,[]))
    bench.write_json(output/case.name/'result.json',result)
    summary['metrics'][case.name]={'p50_us':result['slowest_rank_us']['p50'],
     'bandwidth_gb_s_per_rank':result['bandwidth_gb_s_per_rank'],'payload_bytes':result['payload_bytes']}
@@ -183,7 +205,7 @@ print(json.dumps(summary))
 
 try:
     action = CONFIG['action']
-    if action == 'prepare':
+    if action in ('prepare', 'nightly_prepare'):
         canonical = Path('/etc/hccl_rootinfo.json')
         destination = host_root / 'rootinfo.json'
         if canonical.is_file():
@@ -198,11 +220,18 @@ try:
         fields = dict(ROOT=str(root), REVISION=revision, NODE=CONFIG['node'], SEED=CONFIG['seed'], ARTIFACTS=CONFIG['artifacts'])
         source = '\n'.join(key + '=' + repr(value) for key, value in fields.items()) + '\n' + PREPARE
         report.update(json.loads(container_python(source, 50)), status='PASS', npu_test_run=False)
+        if action == 'nightly_prepare':
+            report.update(json.loads(container_python('ROOT=' + repr(str(root)) + '\nNODE=' + repr(CONFIG['node']) + '\nSEED=' + repr(CONFIG['seed']) + '\n' + NIGHTLY_PREPARE, 40)))
     elif action == 'plan':
         source = 'import pathlib,sys,json\nroot=pathlib.Path(' + repr(str(root)) + ')\n'
         source += "sys.path.insert(0,str(root/'source/tools/urma_coalesce_bench'));import run as bench\n"
         source += "_,args=bench.parse_args(['--build',str(root/'build/urma_sgl'),'--output',str(root/'results/plan'),'--nodes','8','--comm-ip'," + repr(CONFIG['seed']) + ",'--qps','8:8','16:8'],dispatch=True)\n"
         source += "print(json.dumps({'groups':{q:[c.name for c in dict.fromkeys(bench.cases(args)) if (c.six,c.two)==tuple(map(int,q.split(':')))] for q in ['8:8','16:8']}}))\n"
+        report.update(json.loads(container_python(source)), status='PASS', npu_test_run=False)
+    elif action == 'nightly_plan':
+        source = 'import pathlib,sys,json\nroot=pathlib.Path(' + repr(str(root)) + ')\n'
+        source += "sys.path.insert(0,str(root/'source/tools/urma_coalesce_bench'));import run_dispatch_nightly as nightly\n"
+        source += "print(json.dumps({'phases':{phase:{'nodes':meta['nodes'],'groups':{q:[c.name for c in nightly.build_matrix(phase) if (c.six,c.two)==tuple(map(int,q.split(':')))] for q in ['8:8','16:8'] if any((c.six,c.two)==tuple(map(int,q.split(':'))) for c in nightly.build_matrix(phase))}} for phase,meta in nightly.PHASES.items()}}))\n"
         report.update(json.loads(container_python(source)), status='PASS', npu_test_run=False)
     elif action == 'gate':
         rows = occupancy()
@@ -229,8 +258,13 @@ try:
             setup += 'export TILEXR_WARMUP=5 TILEXR_SAMPLES=5; '
             params = dict(ROOT=str(root), NODE=CONFIG['node'], SEED=CONFIG['seed'], QPS=CONFIG['qps'],
                           SKIP=CONFIG.get('skip_cases', []), PORT=CONFIG['port'], OUTPUT=output,
-                          RUN_ID=run_id, ATTEMPT=attempt, ONLY_CASE=CONFIG.get('case_name'))
-            assert 0 < CONFIG['batch_timeout_seconds'] <= 210
+                          RUN_ID=run_id, ATTEMPT=attempt, ONLY_CASE=CONFIG.get('case_name'),
+                          PHASE=CONFIG.get('nightly_phase'), NODES=CONFIG.get('nodes', 8))
+            if CONFIG.get('nightly_phase'):
+                assert CONFIG['nightly_phase'] in ('base', 'groups32', 'groups64', 'ratio', 'tails')
+                assert CONFIG.get('nightly_long_run') is True and 0 < CONFIG['batch_timeout_seconds'] <= 1800
+            else:
+                assert 0 < CONFIG['batch_timeout_seconds'] <= 210
             source = '\n'.join(key + '=' + repr(value) for key, value in params.items()) + '\n' + RUN
             source_path = host_root / (attempt + '.py')
             source_path.write_text(source)
@@ -238,7 +272,8 @@ try:
             setup += 'exec python3 ' + shlex.quote(str(root / (attempt + '.py')))
             deadline = time.monotonic() + CONFIG['batch_timeout_seconds']
             reason = None
-            fields = dict(ROOT=str(root), OUTPUT=output, NODE=CONFIG['node'], SEED=CONFIG['seed'], QPS=CONFIG['qps'])
+            fields = dict(ROOT=str(root), OUTPUT=output, NODE=CONFIG['node'], SEED=CONFIG['seed'], QPS=CONFIG['qps'],
+                          PHASE=CONFIG.get('nightly_phase'), NODES=CONFIG.get('nodes', 8))
             harvest_source = '\n'.join(key + '=' + repr(value) for key, value in fields.items()) + '\n' + HARVEST
             next_harvest = time.monotonic() + 15
             with (host_root / (attempt + '.log')).open('w') as log:
@@ -250,7 +285,7 @@ try:
                             reason = 'CLUSTER_STOP_REQUESTED'
                             break
                         if time.monotonic() >= deadline:
-                            reason = 'WINDOW_ENDED'
+                            reason = 'PHASE_TIMEOUT' if CONFIG.get('nightly_phase') else 'WINDOW_ENDED'
                             break
                         time.sleep(5)
                         if process.poll() is not None:
