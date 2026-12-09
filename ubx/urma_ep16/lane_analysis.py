@@ -18,7 +18,7 @@ def main():
   elif e.get('ph')=='i' and 'event' in e.get('args',{}):markers[key][e['args']['event']].append(e['ts'])
  rows=[]
  for lane in range(6):
-  keys=[(r,c) for r in range(16) for c in range(lane,24,6)];names=sorted({name for key in keys for name in spans[key]})
+  keys=[(r,c) for r in range(16) for c in range(lane,24,6)];names=('Dispatch','planning','source_plan_compute','payload_stage','plan_to_submit','prepare','submit_window','send_issue','send_completion_wait','cq_poll','UB_reuse_wait','local_sync','watch_window','wqe_encode','doorbell','sq_body_publish')
   stages={}
   for name in names:
    totals=[sum(span[1] for span in spans[k].get(name,[])) for k in keys]
@@ -26,8 +26,8 @@ def main():
    if individual:stages[name]={'per_core':stat(totals),'single_max_us':round(max(individual),3),'spans':len(individual)}
   rows.append({'lane':lane+1,'cores':list(range(lane,24,6)),'stages':stages})
  examples=[]
- for rank in (0,1):
-  for core in range(24):
+ for rank in (0,):
+  for core in (0,1,2,3,4,5,11,17,23):
    key=(rank,core);dispatch=spans[key].get('Dispatch',[])
    origin=dispatch[0][0] if dispatch else 0
    stages=[]
