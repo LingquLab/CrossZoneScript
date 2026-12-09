@@ -4,7 +4,7 @@ from pathlib import Path
 build=Path('/root/deepep-build-validation/ep16-ready16-sdk-w16-3e6632c-build-v1')
 p=json.loads((build/'prepare-receipt.json').read_text());assert p['status']=='PREPARED' and p['revision']==MANIFEST['revision']
 cfg=json.loads((build/'config.json').read_text());plain_runtime=p['runtimes']['wave']
-root=build/'ready-bulk-publish-ab-v1';assert not root.exists(),'Inspect saved state without replay';root.mkdir()
+root=build/'ready-bulk-publish-ab-v2';assert not root.exists(),'Inspect saved state without replay';root.mkdir()
 state=dict(status='PREPARING',revision=p['revision'],host='90.90.93.84',completed=0,planned=6,cases=[],active=None)
 def save():(root/'receipt.json').write_text(json.dumps(state,indent=2))
 save()

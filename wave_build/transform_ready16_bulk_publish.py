@@ -6,8 +6,11 @@ def instrument(source):
                  epochMarker_,kReadyReplicas*kLine/sizeof(uint64_t));'''
  assert source.count(old)==1;source=source.replace(old,new)
  old='        for (uint32_t i=0;i<4;++i) epochMarker_.SetValue(i,epoch_);'
- new='''        static_assert(111*1024+kReadyReplicas*kLine<=kConfigUb);
+ new='''        static_assert(109*1024+kReadyReplicas*kLine<=111*1024);
         for (uint32_t i=0;i<kReadyReplicas*kLine/sizeof(uint64_t);++i)
             epochMarker_.SetValue(i,epoch_);'''
+ assert source.count(old)==1;source=source.replace(old,new)
+ old='        epochMarker_=ub_[111*1024].ReinterpretCast<uint64_t>();'
+ new='        epochMarker_=ub_[109*1024].ReinterpretCast<uint64_t>();'
  assert source.count(old)==1;return source.replace(old,new)
 def instrument_transport(source):return source
