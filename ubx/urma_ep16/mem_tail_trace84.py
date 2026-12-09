@@ -4,7 +4,7 @@ from pathlib import Path
 from delegated64_trace84 import BASE
 
 
-def load(path,digest):
+def load(path,digest,source_limit=64):
  data=path.read_bytes();assert hashlib.sha256(data).hexdigest()==digest
  groups=collections.defaultdict(list)
  for e in json.loads(data)['traceEvents']:
@@ -27,9 +27,10 @@ def load(path,digest):
    assert end(mem[0])<=end(dispatch[0])+1e-6
   source=[e['args']['token'] for e in db if end(e)<=end(ready[-1])+1e-6]
   later=[e['args']['token'] for e in db if end(e)>end(ready[-1])+1e-6]
-  assert len(source)<=3 and all(0<n<=64 for n in source)
+  assert len(source)<=3 and all(0<n<=source_limit for n in source)
   rows.append(dict(rank=rank,core=core,role='clos' if core%6<2 else 'fullmesh' if core%6<5 else 'producer',
-   source=source,later=later,urma_wqes=urma,mem_requests=count,batches=len(db),
+   source=source,source_db_end_us=[round(end(e),3) for e in db if end(e)<=end(ready[-1])+1e-6],
+   later=later,urma_wqes=urma,mem_requests=count,batches=len(db),
    first_db_us=end(db[0]) if db else None,last_db_us=end(db[-1]) if db else None,
    mem_issue_end_us=end(mem[0]) if mem else None,mem_issue_us=mem[0]['dur'] if mem else None))
  return rows
