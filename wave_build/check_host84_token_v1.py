@@ -24,10 +24,10 @@ code+='RUNNER='+repr(runner)+'\n'
 code+=r'''
 import contextlib,io,json,shutil
 from pathlib import Path
-build=Path('/root/deepep-build-validation/ep16-token-0238ebd-host84-build-v1')
-root=Path('/root/deepep-build-validation/ep16-token-0238ebd-host84-check-v1')
+build=Path('/root/deepep-build-validation/ep16-token-739850c-host84-build-v1')
+root=Path('/root/deepep-build-validation/ep16-token-739850c-host84-check-v1')
 assert not root.exists(),'Preserve saved checks; inspect without replay'
-p=json.loads((build/'prepare-receipt.json').read_text());assert p['status']=='PREPARED' and p['revision']=='0238ebd8aa16585f7d7420f05ef32bfc39533070'
+p=json.loads((build/'prepare-receipt.json').read_text());assert p['status']=='PREPARED' and p['revision']=='739850c38e55676057e8f68546634216f5b00044'
 root.mkdir();state=dict(status='PREPARING',completed=0,planned=2,revision=p['revision'],checks=[])
 def save():(root/'check-receipt.json').write_text(json.dumps(state,indent=2))
 save()
