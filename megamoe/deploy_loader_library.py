@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # 功能：仅继续未完成的 Host 库分发，复用已验证的编译产物，不重复源码应用或编译。
 # 资源：检查任务容器内进程后原子替换本任务库；保留原库与部署记录，不启动 NPU。
-import argparse, hashlib, json
+import argparse, base64, hashlib, json
 from pathlib import Path
 from pod_ops import Operations
 
@@ -14,6 +14,8 @@ def main():
     body=(op.state/'libtile-comm-rm-loader.so').read_bytes()
     library_sha=hashlib.sha256(body).hexdigest()
     assert library_sha=='45eb6b037b8382ac7c7a7694156f3ae248939ed7df6cd51cc0900f8eb5c7fd6a'
+    manifest=dict(manifest, files={path: {'after_sha256': row['after_sha256']}
+                                   for path, row in manifest['files'].items()})
     probe=(here/'container_idle_probe.py').read_text()
     code='''import hashlib,json,os,subprocess,sys
 from pathlib import Path
@@ -40,6 +42,7 @@ report=dict(library_sha256=LIBRARY_SHA,source_patch_sha256=manifest['patch_sha25
     for key,value in [('REMOTE_ROOT',op.remote_root),('MANIFEST',manifest),('SESSION',args['session_id']),('IDLE_PROBE',probe),('LIBRARY_SHA',library_sha)]:
         code=code.replace(key,repr(value))
     compile(code,'remote-deploy','exec')
+    assert len(base64.b64encode(code.encode())) < 7000, 'Windows cmd command length budget exceeded'
     rows=op.call(code,payload=body,timeout=45,label='loader-library-deployed-proc-all8')
     assert len(rows)==8 and all(row['library_sha256']==library_sha for row in rows)
     result=dict(status='PASS',stage='loader-compat-deployed',source_patch_sha256=manifest['patch_sha256'],
