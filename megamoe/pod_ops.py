@@ -609,26 +609,34 @@ with tarfile.open(fileobj=buffer,mode='w:gz') as archive:
   info=tarfile.TarInfo(rank.name+'/export_manifest.json');info.size=len(manifest);archive.addfile(info,io.BytesIO(manifest))
 body=buffer.getvalue();print(json.dumps(dict(payload=base64.b64encode(body).decode(),sha256=hashlib.sha256(body).hexdigest(),ranks=len(ranks))))
 '''.replace('REMOTE_ROOT', repr(self.remote_root))
-        exports = self.call(code, timeout=65, label='performance-raw-exports')
-        assert len(exports) == 8
         destination = self.state / 'performance-raw'
-        destination.mkdir(exist_ok=True)
-        for export in exports:
-            body = base64.b64decode(export['payload'])
-            assert hashlib.sha256(body).hexdigest() == export['sha256']
-            with tarfile.open(fileobj=io.BytesIO(body), mode='r:gz') as archive:
-                for member in archive:
-                    parts = member.name.split('/')
-                    assert member.isfile() and len(parts) == 2 and len(parts[0]) == 8
-                    assert parts[0].startswith('rank') and parts[0][4:].isdigit()
-                    assert parts[1] in ('capture.json', 'kernel_details.csv', 'export_manifest.json')
-                    path = destination.joinpath(*parts)
-                    path.parent.mkdir(exist_ok=True)
-                    content = archive.extractfile(member).read()
-                    if path.exists():
-                        assert path.read_bytes() == content, '同一 rank 存在不同导出结果'
-                    else:
-                        path.write_bytes(content)
+        if self.args.get('use_saved_profile_exports'):
+            for rank in range(64):
+                directory = destination / f'rank{rank:04d}'
+                manifest = json.loads((directory / 'export_manifest.json').read_text())
+                assert hashlib.sha256((directory / 'kernel_details.csv').read_bytes()).hexdigest() == manifest['csv_sha256']
+                assert (directory / 'capture.json').is_file()
+        else:
+            exports = self.call(code, timeout=65, label='performance-raw-exports')
+            assert len(exports) == 8
+            destination = self.state / 'performance-raw'
+            destination.mkdir(exist_ok=True)
+            for export in exports:
+                body = base64.b64decode(export['payload'])
+                assert hashlib.sha256(body).hexdigest() == export['sha256']
+                with tarfile.open(fileobj=io.BytesIO(body), mode='r:gz') as archive:
+                    for member in archive:
+                        parts = member.name.split('/')
+                        assert member.isfile() and len(parts) == 2 and len(parts[0]) == 8
+                        assert parts[0].startswith('rank') and parts[0][4:].isdigit()
+                        assert parts[1] in ('capture.json', 'kernel_details.csv', 'export_manifest.json')
+                        path = destination.joinpath(*parts)
+                        path.parent.mkdir(exist_ok=True)
+                        content = archive.extractfile(member).read()
+                        if path.exists():
+                            assert path.read_bytes() == content, '同一 rank 存在不同导出结果'
+                        else:
+                            path.write_bytes(content)
         path = Path(__file__).resolve().parent / 'collect_profile.py'
         spec = importlib.util.spec_from_file_location('megamoe_statistics', path)
         collector = importlib.util.module_from_spec(spec)
@@ -643,11 +651,11 @@ body=buffer.getvalue();print(json.dumps(dict(payload=base64.b64encode(body).deco
         fields = ['mean', 'median', 'min', 'max', 'p95', 'standard_deviation', 'coefficient_of_variation']
         with (reports / 'per_rank.csv').open('w', encoding='utf-8-sig', newline='') as stream:
             writer = csv.writer(stream)
-            writer.writerow(['kernel_name', 'task_type', 'rank', 'host_index', 'device', 'retained_samples',
+            writer.writerow(['kernel_name', 'task_type', 'task_type_source', 'rank', 'host_index', 'device', 'retained_samples',
                              *[field + '_us' if field != 'coefficient_of_variation' else field for field in fields]])
             for group in result['kernel_details']:
                 for rank in group['per_rank']:
-                    writer.writerow([group['kernel_name'], group['task_type'], rank['rank'], rank['host_index'], rank['device'], 25,
+                    writer.writerow([group['kernel_name'], group['task_type'], group['task_type_source'], rank['rank'], rank['host_index'], rank['device'], 25,
                                      *[rank['duration_us'][field] for field in fields]])
         with (reports / 'per_iteration.csv').open('w', encoding='utf-8-sig', newline='') as stream:
             writer = csv.writer(stream)
@@ -661,8 +669,9 @@ body=buffer.getvalue();print(json.dumps(dict(payload=base64.b64encode(body).deco
             end_to_end_latency=None, aiv_metadata_time=None, raw_record_directory=str(destination))
         for group in result['kernel_details']:
             summary['kernel_details'].append({key: group[key] for key in
-                ('kernel_name', 'task_type', 'pooled_duration_us', 'slowest_rank_duration_us',
-                 'fastest_mean_rank', 'slowest_mean_rank')})
+                ('kernel_name', 'task_type', 'task_type_source', 'pooled_duration_us', 'pooled_wait_us',
+                 'rank_mean_duration_us', 'slowest_rank_duration_us',
+                 'fastest_mean_rank', 'slowest_mean_rank', 'fastest_mean_duration_us', 'slowest_mean_duration_us')})
         capture.update(status='PASS', statistics=summary)
         (reports / 'test_identity.json').write_text(json.dumps(capture, indent=2))
         summary_file.write_text(json.dumps(capture, indent=2))

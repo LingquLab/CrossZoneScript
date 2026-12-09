@@ -33,9 +33,9 @@ def read_samples(directory):
         with path.open(encoding='utf-8-sig', newline='') as stream:
             reader = csv.DictReader(stream)
             columns = set(reader.fieldnames or [])
-            duration = next((k for k in ['Task Duration(us)', 'Task Duration(μs)'] if k in columns), None)
-            start = next((k for k in ['Task Start Time(us)', 'Task Start Time(ns)'] if k in columns), None)
-            kind = next((k for k in ['Task Type', 'TaskType'] if k in columns), None)
+            duration = next((k for k in ['Task Duration(us)', 'Task Duration(μs)', 'Duration(us)', 'Duration(μs)'] if k in columns), None)
+            start = next((k for k in ['Task Start Time(us)', 'Task Start Time(ns)', 'Start Time(us)', 'Start Time(ns)'] if k in columns), None)
+            kind = next((k for k in ['Task Type', 'TaskType', 'Accelerator Core'] if k in columns), None)
             names = [k for k in ['Kernel Name', 'KernelName', 'kernelName', 'Op Name', 'OP Type', 'Op Type', 'Name'] if k in columns]
             if not duration or not start or not kind or not names:
                 raise ValueError(f'{path}: 缺少名称、Task Type、开始时间或耗时字段')
@@ -43,10 +43,12 @@ def read_samples(directory):
                 name = next((row[k] for k in names if row.get(k) and 'mega_moe' in row[k].lower()), None)
                 if name is None:
                     continue
-                wait = row.get('Task Wait Time(us)')
+                wait_column = next((k for k in ['Task Wait Time(us)', 'Wait Time(us)'] if k in columns), None)
+                wait = row.get(wait_column) if wait_column else None
                 value = dict(start_us=float(row[start]) / (1000 if start.endswith('(ns)') else 1),
                     duration_us=float(row[duration]),
-                    wait_us=float(wait) if wait not in (None, '') else None)
+                    wait_us=float(wait) if wait not in (None, '', 'N/A') else None,
+                    task_type_source=kind)
                 if (not math.isfinite(value['start_us']) or value['start_us'] < 0 or
                         not math.isfinite(value['duration_us']) or value['duration_us'] <= 0):
                     raise ValueError(f'{path}: 非法开始时间或 duration')
@@ -112,8 +114,16 @@ def collect(root):
         fastest = min(rank_results, key=lambda row: row['duration_us']['mean'])
         slowest = max(rank_results, key=lambda row: row['duration_us']['mean'])
         pooled = [row['duration_us'] for rows in selected.values() for row in rows]
-        details.append(dict(kernel_name=key[0], task_type=key[1], per_rank=rank_results,
+        pooled_wait = [row['wait_us'] for rows in selected.values() for row in rows]
+        sources = {row['task_type_source'] for record in ranks.values() for row in record['groups'][key]}
+        if len(sources) != 1:
+            raise ValueError(f'{key}: 任务分类来源列不同')
+        details.append(dict(kernel_name=key[0], task_type=key[1], task_type_source=sources.pop(), per_rank=rank_results,
             pooled_duration_us=describe(pooled), per_iteration=paired,
+            pooled_wait_us=describe(pooled_wait) if all(v is not None for v in pooled_wait) else None,
+            rank_mean_duration_us=describe([row['duration_us']['mean'] for row in rank_results]),
+            fastest_mean_duration_us=fastest['duration_us']['mean'],
+            slowest_mean_duration_us=slowest['duration_us']['mean'],
             slowest_rank_duration_us=describe([row['max_us'] for row in paired]),
             cross_rank_range_us=describe([row['range_us'] for row in paired]),
             fastest_mean_rank=fastest['rank'], slowest_mean_rank=slowest['rank']))
