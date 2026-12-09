@@ -8,7 +8,7 @@ p=root/(label+'-phase.txt');controller=root/(label+'-controller.log')
 def hits(path):
  if not path.is_file():return []
  lines=path.read_text(errors='replace').splitlines()
- selected=[line.strip() for line in lines if re.search(r'error|failed|timeout|mismatch|unsupported|invalid|AssertionError|RuntimeError|Traceback|File |set device|download:|\b5\d{5}\b',line,re.I)]
+ selected=[line.strip() for line in lines if re.search(r'error|failed|timeout|mismatch|unsupported|invalid|AssertionError|RuntimeError|Traceback|File |set device|download:|queue snapshot:|\b5\d{5}\b',line,re.I)]
  return [re.sub(r'[\x00-\x1f\x7f]',' ',line).replace(str(root),'<run>')[:260] for line in selected[-4:]]
 worker_errors={}
 for log in sorted(case.glob('rank*/worker.log')):
@@ -26,6 +26,14 @@ for file in sorted(case.glob('rank*/failure-round*.json')):
  except json.JSONDecodeError as error:
   validation_files[file.parent.name]={'bytes':file.stat().st_size,'parse_error':str(error)[:120]}
   continue
+ queue_file=file.parent/f"failure-queues-round{row['round']}.json"
+ if queue_file.exists():
+  assert queue_file.stat().st_size<65536
+  try:
+   queues=json.loads(queue_file.read_text());assert queues['round']==row['round']
+   row.update(queues)
+  except json.JSONDecodeError as error:
+   validation_files[file.parent.name+'/queues']={'bytes':queue_file.stat().st_size,'parse_error':str(error)[:120]}
  cores=row['cores']
  invalid=[[i,int(p[2]),int(p[3])] for i,p in enumerate(cores) if p[3]!=1 or p[2]!=0 or p[0]>=p[1]]
  validation[file.parent.name]={'round':row['round'],'output_matches':row['output_matches'],

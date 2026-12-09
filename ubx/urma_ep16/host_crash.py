@@ -7,15 +7,26 @@ root=pathlib.Path(sys.argv[1]);case=root/sys.argv[2]
 phase=root/(sys.argv[2]+'-phase.txt');since=phase.stat().st_mtime-120
 pattern=pathlib.Path('/proc/sys/kernel/core_pattern').read_text().strip()
 report={'core_handler':pattern.startswith('|'),'core_limit':list(resource.getrlimit(resource.RLIMIT_CORE)),
- 'stack_limit':list(resource.getrlimit(resource.RLIMIT_STACK)),'matching_cores':0,'backtrace':[]}
+ 'stack_limit':list(resource.getrlimit(resource.RLIMIT_STACK)),'matching_cores':0,'backtrace':[],
+ 'gdb_available':bool(shutil.which('gdb'))}
 binary=root/'dispatch-build/ubx_dispatch_hardware_ep16'
 folders=[root,case,pathlib.Path('/root')]+list(case.glob('rank*'))
+if pattern.startswith('/') and '%' not in str(pathlib.Path(pattern).parent):
+ folders.append(pathlib.Path(pattern).parent)
+names=['core*']
+if not pattern.startswith('|'):
+ name=pathlib.Path(pattern).name
+ if re.fullmatch(r'[A-Za-z0-9_.%+-]+',name):names.append(re.sub(r'%[A-Za-z]','*',name))
 candidates=[]
 for folder in folders:
- for path in itertools.islice(folder.glob('core*'),64):
-  if path.is_file() and path.stat().st_mtime>=since:candidates.append(path)
-for path in candidates[:16]:
- result=subprocess.run(['file',str(path)],capture_output=True,text=True,timeout=8)
+ for name in names:
+  for path in itertools.islice(folder.glob(name),64):
+   if path.is_file() and path.stat().st_mtime>=since:candidates.append(path)
+candidates=sorted(set(candidates),key=lambda p:p.stat().st_mtime,reverse=True)
+report['candidate_files']=len(candidates)
+for path in candidates[:8]:
+ if not re.fullmatch(r'[A-Za-z0-9_./+-]+',str(path)):continue
+ result=subprocess.run(['file',str(path)],capture_output=True,text=True,timeout=3)
  if str(root) not in result.stdout or 'ubx_dispatch' not in result.stdout:continue
  report['matching_cores']+=1
  if not shutil.which('gdb'):continue
