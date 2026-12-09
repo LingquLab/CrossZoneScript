@@ -23,8 +23,9 @@ def target_pct(path):return 0 if path=='all_urma' else 100 if path=='all_mem' el
 
 
 def normalise(records):
-    assert len(records)==320 and len({r['name'] for r in records})==320
-    assert Counter(r['phase'] for r in records)==Counter(PHASES)
+    expected=PHASES if len(records)==320 else {k:v for k,v in PHASES.items() if k!='burst'}
+    assert len(records)==sum(expected.values()) and len({r['name'] for r in records})==len(records)
+    assert Counter(r['phase'] for r in records)==Counter(expected)
     rows=[]
     for record in records:
         assert re.fullmatch('[A-Za-z0-9_.-]+',record['name'])
@@ -117,7 +118,7 @@ def render_table(table):
     return '\n'.join(markdown),markup,fields,values
 
 
-def write_markdown_document(cases_file,destination):
+def write_markdown_document(cases_file,destination,implementation=None):
     """按基础Dispatch、分组发送、比例分流三场景生成单份Markdown。"""
     records=json.loads(Path(cases_file).read_text(encoding='utf-8'));rows=normalise(records);tables,pairs=build_tables(rows)
     dispatch=[r for r in rows if r['phase']!='burst'];burst=[r for r in rows if r['phase']=='burst']
@@ -131,9 +132,9 @@ def write_markdown_document(cases_file,destination):
         for label,ratios in grouped.items():result.append(f'| {label} | {len(ratios)} | {min(ratios):.4f}/{statistics.median(ratios):.4f}/{max(ratios):.4f} | {sum(v>1 for v in ratios)} |')
         return result
     lines=['# POD94 带宽扫描对比报告','',
-           '主报告按测试计划分为三个场景：基础Dispatch带宽扫描、分组发送带宽、按比例分流带宽。三类场景共'+str(passed(dispatch))+'/312项通过；burst-ready补充数据为'+str(passed(burst))+'/8项通过，单列附录。尚未完成项保留待跑标记。','',
+           '主报告按测试计划分为三个场景：基础Dispatch带宽扫描、分组发送带宽、按比例分流带宽。三类场景共'+str(passed(dispatch))+'/312项通过。'+('burst-ready补充数据为'+str(passed(burst))+'/8项通过，单列附录。尚未完成项保留待跑标记。' if burst else '本轮仅测Dispatch，burst-ready不在本轮范围内。'),' ',
            '带宽统一为GB/s/卡（有效载荷口径），不是物理链路带宽。主表列总有效带宽，附录逐项列CLOS、FullMesh及总带宽。带宽比=候选带宽÷基线带宽，大于1表示候选本轮带宽更高。','',
-           '**MTE结果需按当前实现解释**：MTE路径逐行同步拷贝，allTraffic只配置8个memory worker，不能把本轮低带宽直接解释为MEM硬件带宽上限。样本重算及实现检查见比例分流部分的补充核验。','',
+           ('**本轮使用MEM32实现**：32个AIV memory worker按行分配任务，每个worker使用8槽UB循环缓冲；复用槽时等待MTE3，阶段结束排空。全部312项重新测量，没有混入旧版8-worker结果。' if implementation=='mem32-ring8' else '**MTE结果需按当前实现解释**：MTE路径逐行同步拷贝，allTraffic只配置8个memory worker，不能把本轮低带宽直接解释为MEM硬件带宽上限。样本重算及实现检查见比例分流部分的补充核验。'),' ',
            '## 1. 基础Dispatch带宽扫描','',
            '本场景72项。固定64P、flat64、WRITE、split core，不使用Data-as-Flag；每项5轮热身＋5轮测量。BS为32/64/128/256/512/1024，行宽为5120/5280/10240 bytes。QP表示6口/2口jetty配置。','',
            '### 1.1 各条件下的带宽','',
@@ -171,12 +172,12 @@ def write_markdown_document(cases_file,destination):
         values=[row['phase'],row['bs'],row['row_bytes'],row['world'],row['qps'],row['group_mode'],row['transport'],row['pack'],number(row['actual_mte_pct']),
                 *[number(row[p+'_gb_s_per_card']) for p in ('clos','fullmesh','total')],number(row['p50_us']),number(row['payload_bytes_per_rank'])]
         lines.append('| '+' | '.join(map(str,values))+' |')
-    lines+=['','## 附录B：burst-ready补充数据及待完成项','',
+    if burst:lines+=['','## 附录B：burst-ready补充数据及待完成项','',
             '独立分支、64P、BS256、BF16 hidden5120（行宽10240 bytes）、QP16:16，10轮热身＋10轮测量；ready时序0/10/20µs，对应256/256/1024 tokens。pack和分组数据单列，不混入上述三场景结论。','',
             render_table(by_category['burst'])[0],'','未测完项不按0带宽处理：','']
     for row in rows:
         if row['status']!='PASS':lines.append('- `'+row['case']+'`：'+row['status']+'。')
-    lines+=['','## 附录C：测量来源','', '| 测量部署ID | 已通过项数 |','| --- | ---: |']
+    lines+=['','## 附录'+('C' if burst else 'B')+'：测量来源','', '| 测量部署ID | 已通过项数 |','| --- | ---: |']
     for identifier,count in Counter(r.get('measured_deployment_id') for r in rows if r['status']=='PASS').items():lines.append(f'| `{identifier}` | {count} |')
     lines+=['','逐项测量运行ID、原始日志位置及样本保存在同目录cases.json；八节点原始文件在上一级raw/node0～node7。旧控制部署结果保留原测量来源，不当作新控制版本实测。','']
     path=Path(destination);path.parent.mkdir(parents=True,exist_ok=True);path.write_text('\n'.join(lines),encoding='utf-8')

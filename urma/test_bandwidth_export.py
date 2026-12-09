@@ -14,6 +14,8 @@ from pod_transport import PodTransport
 from scan_data_archive import export_plan,package_node,sha256_file
 from scan_timing_audit import audit_memory_timing
 import test_nightly_report
+import mem32_data_export
+from mem32_compact_report import write_compact_report
 
 
 class BandwidthExportTests(unittest.TestCase):
@@ -47,6 +49,51 @@ class BandwidthExportTests(unittest.TestCase):
         self.assertEqual(sum(line.startswith('| ') for line in appendix.splitlines()),317)
         self.assertIn('CLOS GB/s/卡',appendix);self.assertIn('FullMesh GB/s/卡',appendix)
         self.assertEqual(text.count('`h5120-bs256-write-bf16-'),5)
+
+    def test_dispatch_only_mem32_report_has_no_old_implementation_warning(self):
+        records=[r for r in self.records if r['phase']!='burst']
+        source=self.root/'mem32-cases.json';source.write_text(json.dumps(records))
+        target=self.root/'mem32-report.md'
+        result=comparison.write_markdown_document(source,target,implementation='mem32-ring8')
+        text=target.read_text()
+        self.assertEqual(result['dispatch_passed'],312);self.assertEqual(result['detail_rows'],312)
+        self.assertIn('32个AIV memory worker',text)
+        self.assertNotIn('只配置8个memory worker',text)
+        self.assertNotIn('burst-ready补充数据及待完成项',text)
+        self.assertEqual(len([s for s in text.splitlines() if s.startswith(('## 1.','## 2.','## 3.'))]),3)
+
+    def test_mem32_archive_covers_current_run_only(self):
+        base=self.root;home=base/'mem32-bulk';suite=base/'mem32-canary/suites/589a3af5ca92';run='pod94-mem32-bulk-fixture'
+        folder=suite/'results/watch'/run/'batch0001-base';folder.mkdir(parents=True)
+        for rank in range(8):(folder/('rank'+str(rank)+'.log')).write_text('current result\n')
+        state=home/'state'/('dispatch-nightly-'+run);state.mkdir(parents=True)
+        for name in ('summary.json','results.csv','failures.json'):(state/name).write_text('{}')
+        for name in ('MANIFEST.json','latest.json'):(home/name).write_text('{}')
+        (home/'cluster.json').write_text('NOT_EXPORTED')
+        with patch.multiple(mem32_data_export,BASE=base,HOME=home,SUITE=suite):
+            result=mem32_data_export.package_node(0,run,[folder.relative_to(base).as_posix()])
+            again=mem32_data_export.package_node(0,run,[folder.relative_to(base).as_posix()])
+        self.assertEqual(result,again)
+        with tarfile.open(result['archive']) as tar:
+            self.assertFalse(any(name.endswith('/cluster.json') for name in tar.getnames()))
+        extract_verified(result['archive'],base/'unpacked-mem32',0,result)
+        self.assertEqual(result['file_count'],13)
+
+    def test_compact_report_includes_specs_and_parallel_values(self):
+        records=[dict(r,measured_run_id='new-run',measured_deployment_id='d'*64) for r in self.records if r['phase']!='burst']
+        source=self.root/'compact-cases.json';source.write_text(json.dumps(records));target=self.root/'compact.md'
+        metadata=dict(run_id='new-run',deployment_id='d'*64,baseline_revision='c'*40,
+                      batches=[dict(npu_window_seconds=40)]*6)
+        result=write_compact_report(source,target,metadata);text=target.read_text()
+        self.assertEqual(result['detail_rows'],312)
+        self.assertIn('T_P50 [URMA/MEM]',text)
+        self.assertIn('BW_total [0/20/40/60/80/100]',text)
+        self.assertIn('不是两个独立32P communicator',text)
+        self.assertIn('32个AIV worker',text)
+        self.assertIn('本轮没有额外stage pause',text)
+        self.assertIn('1000 × 该轮最慢rank耗时μs × world',text)
+        self.assertIn('**20.00**',text)
+        self.assertEqual(sum(result['ratio_best_observed'].values()),18)
 
     def test_saved_event_samples_reproduce_metrics(self):
         folder='suites/r/results/watch/pod94-batch-fixture/batch0001-base';local=self.root/'raw/node0'/folder;local.mkdir(parents=True)
