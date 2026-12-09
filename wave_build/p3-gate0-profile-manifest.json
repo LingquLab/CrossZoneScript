@@ -1,0 +1,7 @@
+{
+  "revision": "b9eaad13e11e2f47f369e5e5ff8e216842ddd126",
+  "production_kernel_sha256": "eaafc9e441a4d11c61f31d807616314175b61b92cf79e8a5385a047df872b5e1",
+  "production_transport_sha256": "8765c25b0ffa59437f33cb2739c7000c26778e0a40ece626756f8e395df51fa8",
+  "schema": 3,
+  "record_bytes": 416
+}
