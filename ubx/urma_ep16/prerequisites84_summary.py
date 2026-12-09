@@ -18,7 +18,8 @@ def main():
   mpi_paths=[s[:160] for s in row.get('binaries',[]) if Path(s).name in ('mpirun','mpiexec')][:2],
   hccl_binary=row.get('system_hccl_binaries',[None])[0],
   hccl_docs=[r['path'][:160] for r in row.get('hccl_documentation',[])[:2]],
-  tools=row.get('tools',{}),topology={k:topology[k] for k in ('path','exists','generation_exit_code','bytes') if k in topology})
+  tools=row.get('tools',{}),topology={k:topology[k] for k in ('path','generation_exit_code','bytes') if k in topology})
+ output['topology']['available']=bool(topology.get('bytes'))
  text=json.dumps(output,separators=(',',':'));assert len(text.encode())<2500
  print(text)
 
