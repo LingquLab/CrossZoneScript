@@ -97,6 +97,9 @@ assert ready['status']=='PASS' and ready['revision']==REVISION
 assert ready['rounds']==({'warmup':10,'samples':10} if SUITE=='burst' else {'warmup':5,'samples':5})
 for item in ARTIFACTS:
  p=root/'build/urma_sgl'/item['name'];assert hashlib.sha256(p.read_bytes()).hexdigest()==item['sha256']
+for item in SDK_ARTIFACTS:
+ p=pathlib.PurePosixPath(item['path']);assert not p.is_absolute() and '..' not in p.parts and p.parts[0]=='install'
+ assert hashlib.sha256((root/p).read_bytes()).hexdigest()==item['sha256'],'SDK_ARTIFACT_MISMATCH'
 assert all(pathlib.Path('/dev/davinci'+str(i)).exists() for i in range(8))
 assert pathlib.Path('/dev/uburma').exists()
 versions={}
@@ -277,7 +280,7 @@ try:
                 raise RuntimeError('ROOTINFO_AND_GENERATOR_MISSING')
             command([generator, 'rootinfo', '--output', str(destination)], 45)
         target_copy(destination,root/'rootinfo.watch.json')
-        fields = dict(RUNTIME=runtime,SUITE=suite, ROOT=str(root), REVISION=revision, NODE=CONFIG['node'], SEED=CONFIG['seed'], ARTIFACTS=CONFIG['artifacts'],ADAPTER_SHA256=CONFIG.get('adapter_sha256'))
+        fields = dict(RUNTIME=runtime,SUITE=suite, ROOT=str(root), REVISION=revision, NODE=CONFIG['node'], SEED=CONFIG['seed'], ARTIFACTS=CONFIG['artifacts'],ADAPTER_SHA256=CONFIG.get('adapter_sha256'),SDK_ARTIFACTS=CONFIG.get('sdk_artifacts',{}).get(suite,[]))
         source = '\n'.join(key + '=' + repr(value) for key, value in fields.items()) + '\n' + PREPARE
         report.update(json.loads(container_python(source, 50)), status='PASS', npu_test_run=False)
         if action == 'nightly_prepare':

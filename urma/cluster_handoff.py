@@ -118,12 +118,14 @@ print(json.dumps(ready))
         suites={}
         for suite in ('dispatch','burst'):
             revision,root=self.native(suite);_,stage=self.stage(suite)
-            suites[suite]=dict(base_revision=revision,source_tree_sha256=tree_hash(root/'source'),artifacts=stage['nodes'][0]['artifacts'])
+            sdk=[dict(path=str(p.relative_to(root)),sha256=hashlib.sha256(p.read_bytes()).hexdigest())
+                 for p in sorted((root/'install').rglob('*.so*')) if p.is_file()]
+            suites[suite]=dict(base_revision=revision,source_tree_sha256=tree_hash(root/'source'),artifacts=stage['nodes'][0]['artifacts'],sdk_artifacts=sdk)
         deployment=dict(suites=suites,controller_tree_sha256=tree_hash(self.root/'controller'))
         identifier=hashlib.sha256(json.dumps(deployment,sort_keys=True).encode()).hexdigest()
         deployment.update(deployment_id=identifier,status='PREPARED_PAUSED',expected_cases=320)
         deployment['archives']={suite:self.stage(suite)[1].get('bundle_path',str(self.native(suite)[1]/'cluster-bundle.tar.gz')) for suite in ('dispatch','burst')}
-        self.config['deployment_id']=identifier;atomic(self.root/'cluster.json',self.config)
+        self.config.update(deployment_id=identifier,sdk_artifacts={suite:meta['sdk_artifacts'] for suite,meta in suites.items()});atomic(self.root/'cluster.json',self.config)
         start=json.loads((self.ready/'start-args.json').read_text());start.update(self.config,start=True);atomic(self.ready/'start-args.json',start)
         ready=json.loads((self.ready/'summary.json').read_text())
         for name in ready['runner_sha256']:

@@ -77,7 +77,7 @@ def main(args):
 
 
     def call(node,action,extra=None,budget=60):
-        config=dict(root_prefix=args.get('root_prefix'),runtime=args.get('runtime','container'),suite=suite,revision=revision,run_id=run_id,node=node,action=action,seed=transport.hosts[0],adapter_sha256=args.get('burst_adapter_sha256'));config.update(extra or {})
+        config=dict(root_prefix=args.get('root_prefix'),runtime=args.get('runtime','container'),suite=suite,revision=revision,run_id=run_id,node=node,action=action,seed=transport.hosts[0],adapter_sha256=args.get('burst_adapter_sha256'),sdk_artifacts=args.get('sdk_artifacts',{}));config.update(extra or {})
         row=transport.call(node,'CONFIG='+repr(config)+'\n'+body,budget,action)
         if row.get('revision')!=revision or row.get('run_id')!=run_id:
             return dict(node=node,status='UNKNOWN',reason=row.get('reason','IDENTITY_NOT_VERIFIED'))
