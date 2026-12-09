@@ -199,6 +199,118 @@ report={'interhost_ssh_exitcodes':codes,'all_interhost_ssh_ready':all(code==0 fo
         assert len(mpi) == 1
         return dict(stage='runtime-preparation-observed', hosts=reports, mpi=mpi[0], tests_started=False)
 
+    def start_runtime(self):
+        inventory = json.loads((self.state / 'clusters.json').read_text(encoding='utf-8-sig'))
+        cluster = inventory['clusters']['megamoe-pod64']
+        targets = [host['address'] for host in cluster['hosts']]
+        environments = json.loads((self.state / 'env_list.json').read_text(encoding='utf-8-sig'))
+        assert environments['version'] == 1 and len(environments['environments']) == 8
+        devices = environments['defaults']['devices']
+        assert devices == list(range(8))
+        assert all(row.get('devices', devices) == devices for row in environments['environments'])
+        assert {row['host'] for row in environments['environments']} == set(targets)
+        code = '''import concurrent.futures,datetime,json,re,shutil,subprocess
+from pathlib import Path
+work=Path(REMOTE_ROOT)
+binary=shutil.which('npu-smi') or '/usr/local/Ascend/driver/tools/npu-smi'
+def check(device):
+ try:
+  r=subprocess.run([binary,'info','-t','proc-mem','-i',str(device)],capture_output=True,text=True,timeout=6)
+  text=r.stdout+'\\n'+r.stderr
+  state='indeterminate'
+  if r.returncode==0:
+   if re.search(r'Process id\\s*:',text):state='busy'
+   elif re.search(r'NPU ID\\s*:\\s*'+str(device)+r'(\\s|$)',text):state='idle'
+  return {'device':device,'state':state,'query_exit':r.returncode}
+ except Exception as error:return {'device':device,'state':'indeterminate','error_type':type(error).__name__}
+with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:status=list(pool.map(check,DEVICES))
+try:
+ health=subprocess.run([binary,'info'],capture_output=True,text=True,timeout=8)
+ (work/'runtime/npu-health.txt').write_text((health.stdout+'\\n'+health.stderr)[:262144]);health_exit=health.returncode
+except Exception as error:
+ (work/'runtime/npu-health.txt').write_text(type(error).__name__);health_exit=None
+report={'checked_at_utc':datetime.datetime.now(datetime.timezone.utc).isoformat(),'devices':status,'all_idle':all(row['state']=='idle' for row in status),'health_capture_exit':health_exit,'health_is_launch_gate':False}
+(work/'runtime/occupancy.json').write_text(json.dumps(report,indent=2));print(json.dumps(report))
+'''
+        code = code.replace('REMOTE_ROOT', repr(self.remote_root)).replace('DEVICES', repr(devices))
+        occupancy = self.call(code, timeout=25, label='pre-runtime-occupancy')
+        assert len(occupancy) == 8
+        if not all(row['all_idle'] for row in occupancy):
+            return dict(stage='waiting-for-idle', occupancy=occupancy, retry_after_seconds=60,
+                        npu_workload_started=False)
+        directory = Path(__file__).resolve().parent
+        sources = {name: (directory / name).read_text() for name in
+                   ('runtime_env.sh', 'mpi_ssh.py', 'mpi_probe.c', 'profile_full64.py', 'collect_profile.py')}
+        config = dict(hosts=targets, user=cluster.get('user', 'root'),
+                      container='megamoe-full64-979aa1f-a1')
+        code = '''import glob,json,os,shlex,stat,subprocess
+from pathlib import Path
+work=Path(REMOTE_ROOT);runtime=work/'runtime';config=CONFIG
+prepare=json.loads((runtime/'prepare.json').read_text())
+assert prepare['rootinfo_ready'] and prepare['cpu_probe']['import_exit']==0
+assert not any(prepare['cpu_probe']['missing_libraries'].values())
+for name,source in SOURCES.items():
+ target=runtime/name;target.write_text(source);target.chmod(0o755)
+(runtime/'mpi_hosts.json').write_text(json.dumps(config))
+(runtime/'hostfile').write_text(''.join(host+':8\\n' for host in config['hosts']))
+r=subprocess.run(['ip','-j','-4','addr','show'],capture_output=True,text=True,check=True,timeout=5)
+interfaces=[row['ifname'] for row in json.loads(r.stdout) if any(info.get('local') in config['hosts'] for info in row.get('addr_info',[]))]
+assert len(interfaces)==1
+(runtime/'node_env.sh').write_text('export HCCL_SOCKET_IFNAME='+shlex.quote(interfaces[0])+'\\n')
+name=config['container']
+query=subprocess.run(['docker','inspect','--format','{{json .Config.Labels}}',name],capture_output=True,text=True,timeout=10)
+if query.returncode==0:
+ labels=json.loads(query.stdout);assert labels.get('cross-zone-session')==SESSION and labels.get('purpose')=='megamoe-full64'
+ running=subprocess.run(['docker','inspect','--format','{{.State.Running}}',name],capture_output=True,text=True,check=True,timeout=10)
+ assert running.stdout.strip()=='true','owned container stopped; inspect before recreating'
+else:
+ command=['docker','run','-d','--name',name,'--runtime=runc','--network=host','--shm-size=2g','--ulimit','memlock=-1:-1','--label','cross-zone-session='+SESSION,'--label','purpose=megamoe-full64','-e','ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7','-e','LD_LIBRARY_PATH=/usr/local/mpich-4.1.3/lib:/work/output/compiler-runtime','-v',str(work)+':/work','-v','/usr/local/Ascend/driver:/usr/local/Ascend/driver:ro','-v','/usr/local/mpich-4.1.3:/usr/local/mpich-4.1.3:ro','-v','/usr/local/Ascend/cann-9.3.0/tools/hccl_test:/opt/hccl_test:ro','-v',str(runtime/'rootinfo.json')+':/etc/hccl_rootinfo.json:ro']
+ candidates=['/dev/davinci'+str(device) for device in range(8)]+['/dev/davinci_manager','/dev/devmm_svm','/dev/hisi_hdc']+glob.glob('/dev/uburma/*')+glob.glob('/dev/infiniband/*')
+ for device in candidates:
+  if os.path.exists(device) and stat.S_ISCHR(os.stat(device).st_mode):command+=['--device',device+':'+device]
+ command += [IMAGE,'sleep','7200']
+ subprocess.run(command,capture_output=True,check=True,timeout=25)
+compile=subprocess.run(['docker','exec',name,'/usr/local/mpich-4.1.3/bin/mpicc','/work/runtime/mpi_probe.c','-o','/work/runtime/mpi_probe'],capture_output=True,text=True,timeout=25)
+(runtime/'mpi-probe-compile.log').write_text(compile.stdout+'\\n'+compile.stderr)
+report={'container':name,'container_ready':True,'mpi_probe_compile_exit':compile.returncode,'npu_workload_started':False}
+if compile.returncode:report['diagnostics']=compile.stderr.splitlines()[-3:]
+(runtime/'container-ready.json').write_text(json.dumps(report,indent=2));print(json.dumps(report))
+'''
+        for key, value in {'REMOTE_ROOT': self.remote_root, 'CONFIG': config, 'SOURCES': sources,
+                           'SESSION': self.args['session_id'], 'IMAGE': self.image}.items():
+            code = code.replace(key, repr(value))
+        containers = self.call(code, timeout=80, label='runtime-containers-all8')
+        assert len(containers) == 8 and all(row['mpi_probe_compile_exit'] == 0 for row in containers)
+        code = '''import json,os,re,subprocess
+from pathlib import Path
+work=Path(REMOTE_ROOT);runtime=work/'runtime';reportfile=runtime/'mpi-probe-result.json'
+if reportfile.is_file():
+ saved=json.loads(reportfile.read_text());assert saved['status']=='PASS','previous MPI probe needs inspection'
+ print(json.dumps(dict(saved,reused=True)))
+else:
+ readiness=json.loads((runtime/'mpi-bootstrap-readiness.json').read_text())
+ assert readiness['all_interhost_ssh_ready'] and readiness['autofork_option_present']
+ reportfile.write_text(json.dumps({'status':'RUNNING'}))
+ env=os.environ.copy();env['HYDRA_LAUNCHER_AUTOFORK']='0';env['LD_LIBRARY_PATH']='/usr/local/mpich-4.1.3/lib:'+env.get('LD_LIBRARY_PATH','')
+ command=['/usr/local/mpich-4.1.3/bin/mpirun','-iface',readiness['master_interfaces'][0],'-launcher','ssh','-launcher-exec',str(runtime/'mpi_ssh.py'),'-f',str(runtime/'hostfile'),'-ppn','8','-n','64','-genvnone','/work/runtime/runtime_env.sh','/work/runtime/mpi_probe']
+ report={'npu_workload_started':False}
+ try:
+  result=subprocess.run(command,capture_output=True,text=True,env=env,timeout=75)
+  (runtime/'mpi-probe.log').write_text(result.stdout+'\\n'+result.stderr)
+  ranks=[(int(a),int(b)) for a,b in re.findall(r'MPI_PROBE rank=(\\d+) world=(\\d+)',result.stdout)]
+  report.update(exit_code=result.returncode,rank_records=len(ranks),all_64_ranks=sorted(ranks)==[(rank,64) for rank in range(64)])
+  report['status']='PASS' if result.returncode==0 and report['all_64_ranks'] else 'FAIL'
+  report['diagnostics']=[s[:300] for s in result.stderr.splitlines() if any(k in s.lower() for k in ('error','failed','not found','traceback','assertion'))][-4:]
+ except subprocess.TimeoutExpired as error:
+  (runtime/'mpi-probe.log').write_bytes((error.stdout or b'')+b'\\n'+(error.stderr or b''))
+  report.update(status='TIMED_OUT',cleanup_required=True)
+ reportfile.write_text(json.dumps(report,indent=2));print(json.dumps(report))
+'''.replace('REMOTE_ROOT', repr(self.remote_root))
+        probe = self.call(code, cluster='builder', timeout=95, label='mpi-rank-probe')
+        assert len(probe) == 1
+        return dict(stage='runtime-start-observed', occupancy=occupancy, containers=containers,
+                    mpi=probe[0], npu_workload_started=False)
+
 
 def main():
     parser = argparse.ArgumentParser()
@@ -207,7 +319,8 @@ def main():
     args = json.loads(options.args_file.read_text(encoding='utf-8-sig'))
     operation = Operations(args)
     try:
-        phases = {'stage-runtime': operation.stage_runtime, 'prepare-runtime': operation.prepare_runtime}
+        phases = {'stage-runtime': operation.stage_runtime, 'prepare-runtime': operation.prepare_runtime,
+                  'start-runtime': operation.start_runtime}
         result = phases[args['phase']]()
         (operation.state / f"{args['phase']}-result.json").write_text(json.dumps(result, indent=2))
         print(json.dumps(result))
