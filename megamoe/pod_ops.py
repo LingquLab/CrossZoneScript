@@ -215,9 +215,11 @@ report={'interhost_ssh_exitcodes':codes,'all_interhost_ssh_ready':all(code==0 fo
 from pathlib import Path
 work=Path(REMOTE_ROOT)
 binary=shutil.which('npu-smi') or '/usr/local/Ascend/driver/tools/npu-smi'
-owner=subprocess.run(['docker','inspect','--format','{{.Id}} {{index .Config.Labels "cross-zone-session"}}','megamoe-full64-979aa1f-a2'],capture_output=True,text=True,timeout=8)
-identity=owner.stdout.split()
-container=identity[0] if owner.returncode==0 and len(identity)==2 and identity[1]==SESSION else None
+containers=[]
+for name in ('megamoe-full64-979aa1f-a1','megamoe-full64-979aa1f-a2'):
+ owner=subprocess.run(['docker','inspect','--format','{{.Id}} {{index .Config.Labels "cross-zone-session"}}',name],capture_output=True,text=True,timeout=8)
+ identity=owner.stdout.split()
+ if owner.returncode==0 and len(identity)==2 and identity[1]==SESSION:containers.append(identity[0])
 def check(device):
  try:
   r=subprocess.run([binary,'info','-t','proc-mem','-i',str(device)],capture_output=True,text=True,timeout=6)
@@ -231,7 +233,7 @@ def check(device):
    try:
     group=Path('/proc')/pid/'cgroup'
     content=group.read_text()
-    kind='unknown_processes' if container is None else ('owned_processes' if container in content else 'external_processes')
+    kind='unknown_processes' if not containers else ('owned_processes' if any(container in content for container in containers) else 'external_processes')
    except OSError:kind='unknown_processes'
    counts[kind]+=1
   return dict(device=device,state=state,query_exit=r.returncode,**counts)
@@ -338,8 +340,8 @@ else:
     def wait_runtime(self):
         for index in range(5):
             next_check = time.monotonic() + 60
-            result = self.start_runtime()
-            if result['stage'] != 'waiting-for-idle':
+            result = self.repair_ummu() if self.args.get('environment_repair') == 'map-ummu' else self.start_runtime()
+            if result.get('stage') != 'waiting-for-idle':
                 return result
             devices = [device for host in result['occupancy'] for device in host['devices']]
             counts = {key: sum(device.get(key, 0) for device in devices) for key in
@@ -454,10 +456,6 @@ print(json.dumps({'ranks':rows}))
 
     def repair_ummu(self):
         assert self.args.get('environment_repair') == 'map-ummu'
-        occupancy = self.check_occupancy()
-        if not all(row['all_idle'] for row in occupancy):
-            return dict(stage='waiting-for-idle', occupancy=occupancy, retry_after_seconds=60,
-                        npu_workload_started=False)
         code = '''import glob,json,stat
 from pathlib import Path
 paths=[]
