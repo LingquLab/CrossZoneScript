@@ -8,7 +8,7 @@ phase=root/(sys.argv[2]+'-phase.txt');since=phase.stat().st_mtime-120
 pattern=pathlib.Path('/proc/sys/kernel/core_pattern').read_text().strip()
 report={'core_handler':pattern.startswith('|'),'core_limit':list(resource.getrlimit(resource.RLIMIT_CORE)),
  'stack_limit':list(resource.getrlimit(resource.RLIMIT_STACK)),'matching_cores':0,'backtrace':[],
- 'gdb_available':bool(shutil.which('gdb'))}
+ 'gdb_available':bool(shutil.which('gdb')),'copy_registers':[]}
 binary=root/'dispatch-build/ubx_dispatch_hardware_ep16'
 folders=[root,case,pathlib.Path('/root')]+list(case.glob('rank*'))
 if pattern.startswith('/') and '%' not in str(pathlib.Path(pattern).parent):
@@ -32,9 +32,11 @@ for path in candidates[:8]:
  if not shutil.which('gdb'):continue
  result=subprocess.run(['gdb','-q','-nx','--batch','-ex','set print frame-arguments none',
   '-ex','set auto-load safe-path /nonexistent','-ex','set pagination off',
-  '-ex','file '+str(binary),'-ex','core-file '+str(path),'-ex','bt 10'],capture_output=True,text=True,timeout=25)
+  '-ex','file '+str(binary),'-ex','core-file '+str(path),
+  '-ex','info registers rdi rsi rdx','-ex','bt 26'],capture_output=True,text=True,timeout=25)
  report['backtrace']=[line[:240].replace(str(root),'<run>') for line in result.stdout.splitlines()
-  if re.match(r'^#\d+|^Program terminated|^.*SIGSEGV',line)][:12]
+  if re.match(r'^#\d+|^Program terminated|^.*SIGSEGV',line)][:28]
+ report['copy_registers']=[line[:180] for line in result.stdout.splitlines() if re.match(r'^(rdi|rsi|rdx)\s',line)]
  break
 print(json.dumps(report,separators=(',',':')))
 '''
