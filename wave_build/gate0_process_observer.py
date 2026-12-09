@@ -2,6 +2,8 @@
 import concurrent.futures,re,subprocess,time
 from pathlib import Path
 
+_known_owner_ids={}
+
 def observe_processes(owner):
     def descendants():
         rows={};identities={}
@@ -16,7 +18,19 @@ def observe_processes(owner):
         own={owner};changed=True
         while changed:
             new={pid for pid,parent in rows.items() if parent in own};changed=not new<=own;own.update(new)
-        return set().union(*(identities.get(pid,{pid}) for pid in own))
+        aliases=set().union(*(identities.get(pid,{pid}) for pid in own))
+        # Device contexts may be registered by a worker thread rather than its
+        # process leader. Include task IDs and namespace aliases for our tree.
+        for pid in own:
+            try:tasks=list((Path('/proc')/str(pid)/'task').iterdir())
+            except OSError:continue
+            for task in tasks:
+                aliases.add(int(task.name))
+                try:lines=(task/'status').read_text().splitlines()
+                except OSError:continue
+                for line in lines:
+                    if line.startswith(('NSpid:','NStgid:')):aliases.update(map(int,line.split()[1:]))
+        return aliases
     before=descendants()
     def probe(device):
         try:q=subprocess.run(['npu-smi','info','-t','proc-mem','-i',str(device)],capture_output=True,text=True,timeout=5)
@@ -25,7 +39,8 @@ def observe_processes(owner):
         recognized=q.returncode==0 and (bool(pids) or re.search(r'NPU ID\s*:\s*'+str(device)+r'\b',q.stdout))
         return device,pids,bool(recognized)
     with concurrent.futures.ThreadPoolExecutor(max_workers=16) as pool:rows=list(pool.map(probe,range(16)))
-    own=before|descendants()
+    own=_known_owner_ids.setdefault(owner,set())
+    own.update(before|descendants())
     return dict(monotonic=time.monotonic(),owner_pid=owner,device_processes={str(d):sorted(pids) for d,pids,ok in rows},unclassified_devices=[d for d,pids,ok in rows if pids-own],unrecognized_devices=[d for d,pids,ok in rows if not ok])
 
 def record_observation(root,state,owner):
