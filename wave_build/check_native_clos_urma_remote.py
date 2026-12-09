@@ -39,7 +39,7 @@ try:
   for key,value in values.items():prefix+='export '+key+'='+shlex.quote(value)+'\n'
   args=[runtime['python'],'-m','torch.distributed.run','--nproc-per-node=16','--master-addr=127.0.0.1','--master-port='+str(master),p['harness'],'--clos-urma','--check-only','--require-clock-alignment','--tokens',str(bs),'--capacity','512','--hidden','3584','--topk','8','--experts','384','--seed','1','--warmup','5','--iters','20','--perf-tail','20','--output',str(output)]
   log=root/('bs'+str(bs)+'.log');case=dict(bs=bs,status='RUNNING');state['cases'].append(case)
-  observation=dict(process_observation={})
+  observation={}
   with log.open('wb') as stream:
    process=subprocess.Popen(['bash','--noprofile','--norc','-c',prefix+shlex.join(args)],cwd=root,stdout=stream,stderr=subprocess.STDOUT,start_new_session=True)
    state.update(status='RUNNING',device_launch=True,active=dict(pid=process.pid,bs=bs));save()
