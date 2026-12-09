@@ -130,6 +130,13 @@ for d in sorted(output.glob('rank*'),key=lambda p:int(p.name[4:])):
     assert trace['metadata']['source_plan_protocol']=='source_plan_v1'
     assert trace['metadata']['receiver_schedule']=='count_prefix_sources_v1'
     assert trace['metadata']['revision']==revision and trace['metadata']['round']==59 and trace['metadata']['clock_aligned']
+    if trace['metadata'].get('source_plan_frame_layout')=='actual_tokens_v1':
+        lengths=[128+64*(bs//24+int(core<bs%24)) for core in range(24)]
+        assert trace['metadata']['source_plan_frame_lengths']==lengths
+        assert trace['metadata']['source_plan_frame_bytes']==max(lengths)
+        assert trace['metadata']['source_plan_slot_bytes']==1152
+        assert trace['metadata']['source_plan_wire_bytes']==2*sum(lengths)
+
     if verify_control_cq_tail:
         timed=[e for e in trace['traceEvents'] if e.get('ph')=='X']
         completions=[e for e in timed if e['name']=='rdma_control_completion_wait']
@@ -157,6 +164,9 @@ for d in sorted(output.glob('rank*'),key=lambda p:int(p.name[4:])):
 artifacts={p:hashlib.sha256((root/'build'/p).read_bytes()).hexdigest() for p in
            ('ubx_dispatch_ep32.o','ubx_dispatch_round_barrier.o','libubx_dispatch_host.so','ubx_dispatch_hardware_ep32','ubx_clock_wait.o')}
 summary={'test_harness_revision':harness,'host_index':index,'bs':bs,'revision':revision,'output':str(output),'passed':True,'warmup':10,'measured':50,
-         'clock_aligned':True,'profile_mode':mode,'trace_round':59,'ranks':ranks,'rounds':rounds,'traces':traces,'artifacts':artifacts,'mte_issue_counts':mte_counts,'mte_counts_verified':mode=='full','control_cq_tail_verified':verify_control_cq_tail,'control_cq_checks':control_cq_checks}
+         'clock_aligned':True,'profile_mode':mode,'trace_round':59,'ranks':ranks,'rounds':rounds,'traces':traces,'artifacts':artifacts,'mte_issue_counts':mte_counts,'mte_counts_verified':mode=='full','control_cq_tail_verified':verify_control_cq_tail,'control_cq_checks':control_cq_checks,
+         'source_plan_frame_layout':trace['metadata'].get('source_plan_frame_layout'),
+         'source_plan_wire_bytes':trace['metadata'].get('source_plan_wire_bytes'),
+         'source_plan_frame_lengths':trace['metadata'].get('source_plan_frame_lengths')}
 (output/'case-summary.json').write_text(json.dumps(summary),encoding='utf-8')
 print(json.dumps({'host_index':index,'bs':bs,'passed':True,'output':str(output),'trace_count':len(traces),'rank_means_us':[r['mean_us'] for r in ranks]},separators=(',',':')))
