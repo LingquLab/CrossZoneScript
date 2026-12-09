@@ -57,7 +57,7 @@ try:
  pytest_pth=Path(prior['runtimes']['wave']['python']).parents[1]/'lib/python3.11/site-packages/pytest-donor-dependencies.pth'
  if pytest_pth.is_file():shutil.copy2(pytest_pth,site/pytest_pth.name)
  run('runtime-install',shell([rp,'-m','pip','install','--no-index','--no-deps','--ignore-installed',found[0]]),timeout=120)
- probe='import torch,torch_npu,deep_ep,sysconfig;from pathlib import Path;from deep_ep import ep16_wave_plan;from deep_ep._native import require_native;assert Path(deep_ep.__file__).resolve().parent==Path(sysconfig.get_path("purelib"))/"deep_ep";assert ep16_wave_plan._ABI==4;assert hasattr(require_native("ABI-v4 build"),"prepare_ep16_wave");assert require_native("clock v2").low_latency_clock_alignment_version==2;assert not torch.npu.is_initialized();print("ABI4_CPU_IMPORT_PASS")'
+ probe='import torch,torch_npu,pytest,deep_ep,sysconfig;from pathlib import Path;from deep_ep import ep16_wave_plan;from deep_ep._native import require_native;assert Path(deep_ep.__file__).resolve().parent==Path(sysconfig.get_path("purelib"))/"deep_ep";assert ep16_wave_plan._ABI==4;assert hasattr(require_native("ABI-v4 build"),"prepare_ep16_wave");assert require_native("clock v2").low_latency_clock_alignment_version==2;assert not torch.npu.is_initialized();print("ABI4_CPU_IMPORT_PASS")'
  run('cpu-import',shell([rp,'-c',probe]),root,timeout=90)
  # Ready for a separate, explicitly idle-admitted device test. No NPU touched.
  config=dict(cfg,root=str(root),bs=256,sdk=str(sdk),wave_revision=OVERLAY['revision']);(root/'config.json').write_text(json.dumps(config,indent=2))
