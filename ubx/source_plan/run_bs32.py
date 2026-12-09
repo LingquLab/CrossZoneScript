@@ -52,7 +52,7 @@ python3 - "$@" <<'REMOTE_PY'
 def run(item):
  index,host=item;root=state['hosts'][host]['root']
  command=['ssh','-o','BatchMode=yes','-o','ConnectTimeout=8','root@'+host,
-  'bash -s -- '+root+' '+str(index)+' 32 '+state['revision']+' '+str(attempt)+' run '+str(port)+' full '+state['revision']+' '+hosts[0]]
+  'bash -s -- '+root+' '+str(index)+' 32 '+state['revision']+' '+str(attempt)+' run '+str(port)+' full '+state['revision']+' '+hosts[0]+' '+str(int(cfg.get('verify_control_cq_tail',False))) ]
  p=subprocess.run(command,input=wrapper.encode(),capture_output=True,timeout=850)
  (namespace/('bs32-host'+str(index)+'-attempt'+str(attempt)+'.stdout')).write_bytes(p.stdout)
  (namespace/('bs32-host'+str(index)+'-attempt'+str(attempt)+'.stderr')).write_bytes(p.stderr)

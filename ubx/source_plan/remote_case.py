@@ -73,6 +73,8 @@ assert len(result['ranks'])==16
 sys.path.insert(0,str(runner.parent))
 from clock_results import corrected_entry,schedule_targets
 ranks=[];rounds={};traces=[];mte_counts=[]
+verify_control_cq_tail=len(sys.argv)>11 and sys.argv[11]=='1'
+control_cq_checks=0
 source_bytes=(root/'operator/dispatch/dispatch-release/testcase/ep32-full'/f'bs{bs}'/'expert_ids.bin').read_bytes()
 assert len(source_bytes)==32*bs*8*4
 source_routes=struct.unpack('<'+'I'*(32*bs*8),source_bytes)
@@ -128,6 +130,19 @@ for d in sorted(output.glob('rank*'),key=lambda p:int(p.name[4:])):
     assert trace['metadata']['source_plan_protocol']=='source_plan_v1'
     assert trace['metadata']['receiver_schedule']=='count_prefix_sources_v1'
     assert trace['metadata']['revision']==revision and trace['metadata']['round']==59 and trace['metadata']['clock_aligned']
+    if verify_control_cq_tail:
+        timed=[e for e in trace['traceEvents'] if e.get('ph')=='X']
+        completions=[e for e in timed if e['name']=='rdma_control_completion_wait']
+        assert Counter(e['tid'] for e in completions)=={core:1 for core in (*range(24),*range(40,56))}
+        for completion in completions:
+            core=completion['tid']
+            drain_name='send_completion_wait' if core<24 else 'final_output_drain'
+            drains=[e for e in timed if e['tid']==core and e['name']==drain_name]
+            syncs=[e for e in timed if e['tid']==core and e['name']=='local_sync']
+            assert drains and len(syncs)==1
+            assert max(e['ts']+e['dur'] for e in drains)<=completion['ts']+1e-6, f'CQ before payload drain rank={model["rank"]} core={core}'
+            assert completion['ts']+completion['dur']<=syncs[0]['ts']+1e-6, f'CQ after round sync rank={model["rank"]} core={core}'
+            control_cq_checks+=1
     if mode=='full':
         actual=Counter((event['tid'],event.get('args',{}).get('forwarding_source','rdma'))
             for event in trace['traceEvents'] if event.get('ph')=='X' and event.get('name')=='send_mte3_issue')
@@ -142,6 +157,6 @@ for d in sorted(output.glob('rank*'),key=lambda p:int(p.name[4:])):
 artifacts={p:hashlib.sha256((root/'build'/p).read_bytes()).hexdigest() for p in
            ('ubx_dispatch_ep32.o','ubx_dispatch_round_barrier.o','libubx_dispatch_host.so','ubx_dispatch_hardware_ep32','ubx_clock_wait.o')}
 summary={'test_harness_revision':harness,'host_index':index,'bs':bs,'revision':revision,'output':str(output),'passed':True,'warmup':10,'measured':50,
-         'clock_aligned':True,'profile_mode':mode,'trace_round':59,'ranks':ranks,'rounds':rounds,'traces':traces,'artifacts':artifacts,'mte_issue_counts':mte_counts,'mte_counts_verified':mode=='full'}
+         'clock_aligned':True,'profile_mode':mode,'trace_round':59,'ranks':ranks,'rounds':rounds,'traces':traces,'artifacts':artifacts,'mte_issue_counts':mte_counts,'mte_counts_verified':mode=='full','control_cq_tail_verified':verify_control_cq_tail,'control_cq_checks':control_cq_checks}
 (output/'case-summary.json').write_text(json.dumps(summary),encoding='utf-8')
 print(json.dumps({'host_index':index,'bs':bs,'passed':True,'output':str(output),'trace_count':len(traces),'rank_means_us':[r['mean_us'] for r in ranks]},separators=(',',':')))

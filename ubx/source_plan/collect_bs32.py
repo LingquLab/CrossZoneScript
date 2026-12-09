@@ -63,6 +63,10 @@ matching_devices={name:summaries[0]['artifacts'][name]==summaries[1]['artifacts'
 assert all(matching_devices.values())
 assert all(s['revision']==state['revision'] and s['mte_counts_verified'] and s['clock_aligned'] for s in summaries)
 assert sum(len(s['mte_issue_counts']) for s in summaries)==1536
+control_cq_tail=all(s.get('control_cq_tail_verified',False) for s in summaries)
+control_cq_checks=sum(s.get('control_cq_checks',0) for s in summaries)
+if cfg.get('verify_control_cq_tail'):
+ assert control_cq_tail and control_cq_checks==1280
 traces=[]
 for s,c in zip(summaries,collections):
  for t in s['traces']:
@@ -91,7 +95,7 @@ result={'test_harness_revision':state.get('test_harness_revision'),'revision':st
         'rank_stats':sorted([r for s in summaries for r in s['ranks']],key=lambda r:r['rank']),
         'collection':str(destination.resolve()),'archives':collections,'artifacts':{c['host']:s['artifacts'] for c,s in zip(collections,summaries)},'matching_device_binaries':matching_devices}
 result.update(source_plan_protocol='source_plan_v1',source_plan_qps_per_rank=48,source_plan_frame_bytes=1152,
-              mte_counts_verified=True,mte_checks=1536,device_binding=binding,environment=json.loads((namespace/'preflight.json').read_text()))
+              mte_counts_verified=True,mte_checks=1536,control_cq_tail_verified=control_cq_tail,control_cq_checks=control_cq_checks,device_binding=binding,environment=json.loads((namespace/'preflight.json').read_text()))
 (destination/'verified-summary.json').write_text(json.dumps(result,indent=2),encoding='utf-8')
 # Export only the final traces and a compact manifest to the user's result directory.
 trace_destination=Path(r'D:\ChenBohao\09-Tackle\01-BUX-disp-comb\result-trace')/('ep32-source-plan-'+state['revision'][:7]+'-bs32-84-184-round59')
@@ -112,4 +116,4 @@ manifest_path.write_text(json.dumps(manifest,indent=2),encoding='utf-8')
 print(json.dumps(dict(revision=state['revision'],bs=32,passed=True,warmup=10,measured=50,rank_rounds=1600,
  trace_count=32,last_trace_round=59,clock_aligned=True,profile_mode='full',mte_checks=1536,mte_counts_verified=True,
  slowest_rank=result['slowest_rank'],rank_entry_skew=result['rank_entry_skew'],matching_device_binaries=matching_devices,
- source_plan_qps_per_rank=48,destination=str(trace_destination.resolve()),manifest=str(manifest_path.resolve())),separators=(',',':')))
+ source_plan_qps_per_rank=48,control_cq_tail_verified=control_cq_tail,control_cq_checks=control_cq_checks,destination=str(trace_destination.resolve()),manifest=str(manifest_path.resolve())),separators=(',',':')))
