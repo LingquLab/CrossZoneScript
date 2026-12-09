@@ -17,7 +17,7 @@ assert cfg['deployment_id']==EXPECTED_DEPLOYMENT,'UNEXPECTED_DEPLOYMENT'
 ready=state/('dispatch-nightly-ready-'+cfg['revision'][:12]);current=ready/'current-run.json'
 assert json.loads(current.read_text())['run_id']==PREVIOUS_RUN
 child=json.loads((state/('dispatch-nightly-'+PREVIOUS_RUN+'-d')/'summary.json').read_text())
-assert child['cases_passed']==0 and len(child['cleanup'])==8 and all(r['status']=='PASS' and r['owned_remaining']==0 for r in child['cleanup'])
+assert len(child['cleanup'])==8 and all(r['status']=='PASS' and r['owned_remaining']==0 for r in child['cleanup'])
 sys.path.insert(0,str(root/'controller'))
 from cluster_handoff import Cluster
 cluster=Cluster(root)
@@ -43,7 +43,8 @@ cluster.refresh_deployment()
 check=cluster.check();assert check['status']=='PASS'
 current.rename(ready/('current-run.before-'+UPDATE_NAME+'.json'))
 (root/'NEEDS_SYNC.json').unlink()
-report={'node':0,'status':'PASS','deployment_id':cluster.config['deployment_id'],'nodes':rows,'check':check,'npu_test_run':False}
+report={'node':0,'status':'PASS','deployment_id':cluster.config['deployment_id'],'nodes':rows,'check':check,'npu_test_run':False,
+        'previous_run':PREVIOUS_RUN,'previous_results_preserved':True,'previous_passes_not_carried_to_new_deployment':child['cases_passed']}
 (root/(UPDATE_NAME+'-update.json')).write_text(json.dumps(report,indent=2))
 print(json.dumps(report))
 """

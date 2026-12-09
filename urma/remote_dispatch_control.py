@@ -89,6 +89,18 @@ def occupancy():
         return list(pool.map(device_state, range(8)))
 
 
+def confirm_occupancy(rows):
+    # 不把查询到的PID列表与随后已退出进程的空元数据直接判为外部任务。
+    # 明确存活的外部进程立即阻止运行；不明确时只做一次新的设备查询。
+    ambiguous=any(row['state']=='unknown' or row['foreign'] for row in rows)
+    external=any(p.get('program') and not (p.get('task_tag') and p.get('test_path'))
+                 for row in rows for p in row.get('processes',[]))
+    if ambiguous and not external:
+        time.sleep(0.5)
+        return occupancy(),True
+    return rows,False
+
+
 def container_python(source, timeout=30):
     return command([sys.executable,'-'] if runtime=='host' else ['docker','exec','-i',CONTAINER,'python3','-'],timeout,source)
 
@@ -373,8 +385,12 @@ try:
                         rows = occupancy()
                         snapshot=dict(updated_at=time.strftime('%Y-%m-%dT%H:%M:%SZ',time.gmtime()),devices=rows)
                         (host_root/(attempt+'-occupancy.json')).write_text(json.dumps(snapshot))
+                        rows,rechecked=confirm_occupancy(rows)
+                        if rechecked:
+                            report['occupancy_recheck']=dict(first=snapshot,confirmed=rows)
+                            (host_root/(attempt+'-occupancy-recheck.json')).write_text(json.dumps(report['occupancy_recheck']))
                         if any(x['state'] == 'unknown' or x['foreign'] for x in rows):
-                            report['occupancy_at_stop']=snapshot
+                            report['occupancy_at_stop']=dict(updated_at=time.strftime('%Y-%m-%dT%H:%M:%SZ',time.gmtime()),devices=rows)
                             reason = 'FOREIGN_PROCESS_OR_UNKNOWN_OCCUPANCY'
                             break
                         if time.monotonic() >= next_harvest:
