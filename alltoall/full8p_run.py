@@ -34,6 +34,7 @@ import time
 
 root=Path(sys.argv[1])
 revision=sys.argv[2]
+resume=sys.argv[3]=="resume"
 manifest=json.loads((root/"manifest.json").read_text())
 assert manifest["revision"]==revision and manifest["profiling"] is False
 install=root/"install-off"
@@ -54,8 +55,17 @@ for name in ("TILEXR_KERNEL_VARIANT","TILEXR_PROFILING_OUTPUT_DIR"):
 case=install/"share/tilexr-unitest/cases/alltoall_full_8p_512b_peer_npu.json"
 assert case.is_file() and Path(env["TILEXR_UDMA_ROOTINFO_PATH"]).is_file()
 result_dir=root/"native-full-validation"
-result_dir.mkdir(exist_ok=False)
+result_dir.mkdir(exist_ok=resume)
 state={"revision":revision,"root":str(root),"kernel_sha256":manifest["files"]["tilexr_alltoall_urma_jetty_peers_full_kernel.o"],"cases":{}}
+if resume:
+    previous=json.loads((result_dir/"summary.json").read_text())
+    assert previous["revision"]==revision and previous["kernel_sha256"]==state["kernel_sha256"]
+    assert previous["stage"]=="occupancy_blocked"
+    assert previous["cases"]["single"]["status"]=="passed"
+    assert previous["cases"]["single"]["last_validated_ranks"]==8
+    assert previous["cases"]["single"]["released_ranks"]==8
+    assert not (result_dir/"correctness").exists()
+    state["cases"]["single"]=previous["cases"]["single"]
 def probe(device):
     p=subprocess.run(["npu-smi","info","-t","proc-mem","-i",str(device)],capture_output=True,text=True,timeout=10)
     if p.returncode!=0:
@@ -110,6 +120,8 @@ def summarize(folder,rc):
         summary["diagnostic"]=excerpts[:5]
     return summary
 for mode,iterations in (("single",1),("correctness",100)):
+    if resume and mode=="single":
+        continue
     ok,ready,unknown=wait_idle()
     if not ok:
         state.update(stage="occupancy_blocked",idle=ready,indeterminate=unknown)
@@ -135,7 +147,7 @@ state.update(idle_after=ready,indeterminate_after=unknown)
 (result_dir/"summary.json").write_text(json.dumps(state,indent=2)+"\n")
 print(json.dumps(state,separators=(",",":")))
 '''
-command="source /usr/local/Ascend/ascend-toolkit/set_env.sh && "+shlex.join(["python3","-",root,revision])
+command="source /usr/local/Ascend/ascend-toolkit/set_env.sh && "+shlex.join(["python3","-",root,revision,"resume" if args.get("resume") else "fresh"])
 result=subprocess.run([*ssh,command],input=remote.encode(),capture_output=True,timeout=1300)
 (workspace/"run-output.log").write_bytes(result.stdout+result.stderr)
 if result.returncode==0:
