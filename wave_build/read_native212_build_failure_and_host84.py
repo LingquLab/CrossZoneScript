@@ -12,9 +12,9 @@ log=root/'native-wheel.log';lines=log.read_text(errors='replace').splitlines()
 # Prefer compiler/linker diagnostics over optional CMake feature probes and pip wrappers.
 strong=[i for i,s in enumerate(lines) if any(x in s for x in ['fatal error:',' error:','undefined reference','CMake Error','ninja: build stopped','FAILED:']) and 'subprocess-exited-with-error' not in s]
 excerpts=[]
-for i in strong[:4]:
- excerpts.append(dict(line=i+1,text='\n'.join(s[:300] for s in lines[max(0,i-1):min(len(lines),i+2)])))
-r=dict(host='90.90.93.184',read_only=True,device_launch=False,build={k:p.get(k) for k in ['status','phase','revision','error_type']},checks=p.get('checks'),log_bytes=log.stat().st_size,diagnostics=excerpts,tail=[s[:220] for s in lines[-8:]])
+for i in strong[:3]:
+ excerpts.append(dict(line=i+1,text='\n'.join(s[:200] for s in lines[i:min(len(lines),i+2)])))
+r=dict(host='90.90.93.184',read_only=True,device_launch=False,build={k:p.get(k) for k in ['status','phase','revision','error_type']},checks=p.get('checks'),log_bytes=log.stat().st_size,diagnostics=excerpts,tail=[s[:160] for s in lines[-4:]])
 text=json.dumps(r,separators=(',',':'));assert len(text.encode())<=3000;print(text)
 '''
 CAPACITY=r'''
