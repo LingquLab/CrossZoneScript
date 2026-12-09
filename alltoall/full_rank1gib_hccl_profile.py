@@ -85,7 +85,7 @@ def occupancy():
         return list(pool.map(probe,hosts))
 
 def wait_idle():
-    end=time.monotonic()+120
+    end=time.monotonic()+600
     count=0
     while time.monotonic()<end:
         states=occupancy()
@@ -230,7 +230,7 @@ summary["rootinfo_verified_ranks"]=len(summary["profile_rows"])
 print(json.dumps(summary,separators=(",",":")))
 '''
 cmd=ssh+["root@"+hosts[0],"source /usr/local/Ascend/ascend-toolkit/set_env.sh >/dev/null 2>&1 && python3 - "+str(rank_count)]
-run=subprocess.run(cmd,input=remote.encode(),capture_output=True,timeout=1600)
+run=subprocess.run(cmd,input=remote.encode(),capture_output=True,timeout=2300)
 (workspace/"output.log").write_bytes(run.stdout+run.stderr)
 if run.returncode==0:
     print(run.stdout.decode().strip())
