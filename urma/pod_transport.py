@@ -92,3 +92,25 @@ class PodTransport:
         if self.args.get('identity_file'):command+=['-o','IdentitiesOnly=yes','-i',self.args['identity_file']]
         result=subprocess.run(command+['-P',str(row['port']),str(source),row['user']+'@'+row['host']+':'+str(destination)],capture_output=True,timeout=180)
         assert result.returncode==0,'SCP_FAILED_NODE_'+str(node)
+
+    def download_file(self,node,source,destination,timeout=180):
+        """使用已验证key把文件写到调用机器，二进制不进入返回消息或日志。"""
+        host=self.hosts[node];source=str(source);destination=Path(destination)
+        assert __import__('re').fullmatch(r'/opt/tilexr-comm-nightly-86d5/exports/[A-Za-z0-9_./-]+',source) and '..' not in Path(source).parts
+        if self.inventory:
+            row=self.inventory[node];user,port=row['user'],row['port']
+            options=['-o','PreferredAuthentications=publickey']
+            if self.args.get('identity_file'):options+=['-o','IdentitiesOnly=yes','-i',str(self.args['identity_file'])]
+        else:
+            user,_,port,allowed=read_credentials(self.args['credential_file'],host);assert host in allowed
+            options=auth_options(dict(self.args,ssh_auth='key'),host,user,port)
+        command=[str(self.ssh),'-T','-o','BatchMode=yes','-o','StrictHostKeyChecking=yes',
+                 '-o','UserKnownHostsFile='+self.known.as_posix(),'-o','ConnectTimeout=10','-o','ConnectionAttempts=1',
+                 '-o','PasswordAuthentication=no','-o','KbdInteractiveAuthentication=no',*options,'-p',str(port),user+'@'+host,'python3 -']
+        code='import pathlib,shutil,sys\nwith pathlib.Path('+repr(source)+').open("rb") as stream:shutil.copyfileobj(stream,sys.stdout.buffer,1024*1024)\n'
+        destination.parent.mkdir(parents=True,exist_ok=True);partial=destination.with_suffix(destination.suffix+'.part')
+        with partial.open('wb') as output:
+            result=subprocess.run(command,input=code.encode(),stdout=output,stderr=subprocess.PIPE,timeout=timeout)
+        assert result.returncode==0,'DOWNLOAD_FAILED_NODE_'+str(node)
+        partial.replace(destination)
+        return destination.stat().st_size
