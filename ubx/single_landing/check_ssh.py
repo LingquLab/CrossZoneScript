@@ -1,6 +1,9 @@
 """Check authenticated SSH command execution on the two EP32 test hosts."""
 import concurrent.futures
+import argparse
+import ipaddress
 import json
+from pathlib import Path
 import subprocess
 import time
 
@@ -10,7 +13,8 @@ def check(host):
     try:
         result = subprocess.run(
             ['ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=8',
-             '-o', 'ConnectionAttempts=1', 'root@' + host, 'true'],
+             '-o', 'ConnectionAttempts=1', '-o', 'StrictHostKeyChecking=accept-new',
+             'root@' + host, 'true'],
             capture_output=True, timeout=15)
         error = result.stderr.decode('utf-8', errors='replace').lower()
         status = 'connected' if result.returncode == 0 else (
@@ -28,7 +32,13 @@ def check(host):
         return {'host': host, 'connected': False, 'status': type(error).__name__}
 
 
+parser = argparse.ArgumentParser()
+parser.add_argument('--args-file', type=Path)
+args = parser.parse_args()
+hosts = (json.loads(args.args_file.read_text(encoding='utf-8'))['hosts'] if args.args_file
+         else ['90.90.93.188', '90.90.93.79'])
+assert len(hosts) == 2 and all(str(ipaddress.IPv4Address(host)) == host for host in hosts)
 with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
-    results = list(pool.map(check, ('90.90.93.188', '90.90.93.79')))
+    results = list(pool.map(check, hosts))
 assert len(results) == 2
 print(json.dumps({'check': 'authenticated SSH true', 'hosts': results}, separators=(',', ':')))
