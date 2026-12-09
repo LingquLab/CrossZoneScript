@@ -9,7 +9,10 @@ import sys
 import tarfile
 
 BASE = Path('/opt/tilexr-comm-nightly-86d5')
-HOME = BASE / 'mem32-canary'
+experiment=CONFIG.get('experiment','mem32-canary')
+assert experiment in ('mem32-canary','shared-core-canary')
+HOME = BASE / experiment
+IMPLEMENTATION=CONFIG.get('implementation','mem32-ring8')
 REVISION = '589a3af5ca92d774a29097f712854b68c88f1afd'
 OLD = BASE / 'suites' / REVISION[:12]
 ROOT = HOME / 'suites' / REVISION[:12]
@@ -46,7 +49,7 @@ def main():
     else:
         assert not receipt.exists(), 'INSPECT_PREVIOUS_PREPARATION_BEFORE_REPLAY'
     report = dict(status='PREPARING', baseline_revision=REVISION, npu_test_run=False,
-                  implementation='mem32-ring8', selected_cases=CONFIG['selected_cases'])
+                  implementation=IMPLEMENTATION, selected_cases=CONFIG['selected_cases'])
     def save():
         receipt.write_text(json.dumps(report, indent=2))
     save()
@@ -57,10 +60,15 @@ def main():
             assert Path(name).name == name
             (HOME / 'controller' / name).write_text(text)
         sys.path.insert(0, str(HOME / 'controller'))
-        from mem32_overlay import apply
+        import importlib
+        overlay_name=CONFIG.get('overlay_module','mem32_overlay')
+        assert overlay_name in ('mem32_overlay','shared_core_overlay')
+        apply=importlib.import_module(overlay_name).apply
         from pod_transport import PodTransport
         cfg = json.loads((BASE / 'cluster.json').read_text())
-        old_summary=json.loads((BASE/'state/dispatch-nightly-pod94-batch-20261209T085418Z-87258a-d/summary.json').read_text())
+        baseline=CONFIG.get('baseline_summary','state/dispatch-nightly-pod94-batch-20261209T085418Z-87258a-d/summary.json')
+        assert baseline in ('state/dispatch-nightly-pod94-batch-20261209T085418Z-87258a-d/summary.json','mem32-bulk/state/dispatch-nightly-pod94-mem32-bulk-20261209T111649Z-d73f95/summary.json')
+        old_summary=json.loads((BASE/baseline).read_text())
         assert len(CONFIG['selected_cases'])==1
         old_case=old_summary['cases'][CONFIG['selected_cases'][0]]
         assert old_case['status']=='PASS' and old_case.get('metrics'), 'BASELINE_CANARY_MISSING'
@@ -124,9 +132,12 @@ print(json.dumps(dict(node=NODE,status='PASS',npu_test_run=False)))
         artifacts = [dict(name=name, sha256=digest(ROOT/'build/urma_sgl'/name),
                           bytes=(ROOT/'build/urma_sgl'/name).stat().st_size)
                      for name in ('urma_bench','urma_coalesce_kernel.o')]
+        if CONFIG.get('executable_name')=='python3':
+            (ROOT/'build/urma_sgl/python3').hardlink_to(ROOT/'build/urma_sgl/urma_bench')
+            artifacts.append(dict(name='python3',sha256=digest(ROOT/'build/urma_sgl/python3'),bytes=(ROOT/'build/urma_sgl/python3').stat().st_size))
         report['artifacts'] = artifacts
         bundle = HOME / 'candidate.tar.gz'
-        with tarfile.open(bundle, 'w:gz') as tar:
+        with tarfile.open(bundle, 'w:gz',dereference=True) as tar:
             for name in report['overlay_files_sha256']:
                 tar.add(bench/name,arcname='source/tools/urma_coalesce_bench/'+name)
             for item in artifacts:
@@ -148,7 +159,7 @@ with tarfile.open(archive) as tar:
  for member in tar.getmembers():
   p=root/member.name;p.parent.mkdir(parents=True,exist_ok=True)
   p.write_bytes(tar.extractfile(member).read())
-  if p.name=='urma_bench':p.chmod(0o700)
+  if p.name in ('urma_bench','python3'):p.chmod(0o700)
 for item in ARTIFACTS:
  assert hashlib.sha256((root/'build/urma_sgl'/item['name']).read_bytes()).hexdigest()==item['sha256']
 for name,expected in OVERLAY.items():
@@ -156,14 +167,14 @@ for name,expected in OVERLAY.items():
 for item in SDK:
  assert hashlib.sha256((root/item['path']).read_bytes()).hexdigest()==item['sha256']
 ready=json.loads((root/'cluster-ready-node.json').read_text())
-ready.update(root=str(root),artifacts=ARTIFACTS,implementation='mem32-ring8',baseline_revision=REVISION,overlay_files_sha256=OVERLAY)
+ready.update(root=str(root),artifacts=ARTIFACTS,implementation=IMPLEMENTATION,baseline_revision=REVISION,overlay_files_sha256=OVERLAY)
 (root/'cluster-ready-node.json').write_text(json.dumps(ready,indent=2))
 p=subprocess.run(['bash','-c','source "$1" >/dev/null 2>&1; ldd "$2"','mem32',str(root/'env.sh'),str(root/'build/urma_sgl/urma_bench')],capture_output=True,text=True,timeout=15)
 assert p.returncode==0 and 'not found' not in p.stdout
 print(json.dumps(dict(node=NODE,status='PASS',npu_test_run=False)))
 '''
             fields = dict(ROOT=str(ROOT),NODE=node,BUNDLE_HASH=bundle_hash,ARTIFACTS=artifacts,
-                          OVERLAY=report['overlay_files_sha256'],SDK=report['sdk_artifacts'],REVISION=REVISION)
+                          OVERLAY=report['overlay_files_sha256'],SDK=report['sdk_artifacts'],REVISION=REVISION,IMPLEMENTATION=IMPLEMENTATION)
             row = transport.call(node,'\n'.join(k+'='+repr(v) for k,v in fields.items())+'\n'+source,90,'mem32-deploy')
             assert row.get('status') == 'PASS', 'DEPLOY_FAILED'
             check = dict(cfg,root_prefix=str(HOME/'suites')+'/',node=node,revision=REVISION,
@@ -180,9 +191,10 @@ print(json.dumps(dict(node=NODE,status='PASS',npu_test_run=False)))
         identifier = hashlib.sha256(json.dumps(identity,sort_keys=True).encode()).hexdigest()
         cfg.update(root_prefix=str(HOME/'suites')+'/',deployment_id=identifier,
                    sdk_artifacts={'dispatch':report['sdk_artifacts']},
-                   implementation='mem32-ring8',baseline_revision=REVISION,
+                   implementation=IMPLEMENTATION,baseline_revision=REVISION,
                    overlay_files_sha256=report['overlay_files_sha256'],selected_case_names=CONFIG['selected_cases'],
-                   batch_mode=True,batch_size=1,batch_window_seconds=270,cooldown_seconds=60,retry_failed=0)
+                   batch_mode=True,batch_size=1,batch_window_seconds=CONFIG.get('window_seconds',270),cooldown_seconds=60,retry_failed=0)
+        if CONFIG.get('controller_revision'):cfg['controller_revision']=CONFIG['controller_revision']
         (HOME/'cluster.json').write_text(json.dumps(cfg,indent=2))
         stage = HOME/'state'/('basic-cluster-stage-'+REVISION[:12]);stage.mkdir()
         (stage/'summary.json').write_text(json.dumps(dict(status='PASS',runtime='host',revision=REVISION,
@@ -190,6 +202,9 @@ print(json.dumps(dict(node=NODE,status='PASS',npu_test_run=False)))
         (HOME/'MANIFEST.json').write_text(json.dumps(dict(identity,deployment_id=identifier),indent=2))
         report.update(status='CANARY_PREPARED_PAUSED',deployment_id=identifier,
                       mem_workers=32,ub_slots=8,ub_slot_bytes=11264,baseline_untouched=True)
+        if experiment=='shared-core-canary':
+            report.pop('mem_workers',None)
+            report.update(shared_workers=31,dedicated_mem_workers=0,executable_name='python3')
     except Exception as exc:
         report.update(status='FAIL',reason=type(exc).__name__+':'+str(exc)[:200])
     finally:
