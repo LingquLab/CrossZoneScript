@@ -15,13 +15,24 @@ preflight=json.loads((namespace/'preflight.json').read_text())
 inventory=json.loads(Path(__file__).with_name('env_list.json').read_text())
 hosts=[row['host'] for row in inventory['environments']]
 assert [row['host'] for row in preflight]==hosts and all(row['exit']==0 for row in preflight)
-state_path=namespace/'prepare-state.json';assert not state_path.exists(),'Inspect previous preparation before repeating'
-work=Path(tempfile.mkdtemp(prefix='source-archives-',dir=namespace)).resolve()
-state=dict(revision=revision,test_harness_revision=revision,status='RUNNING',stage='fetch',green_work=str(work),hosts={})
+state_path=namespace/'prepare-state.json'
+resume=cfg.get('resume_fetch_after_diagnosis') is True
+log_prefix='resume1-' if resume else ''
+if resume:
+ state=json.loads(state_path.read_text())
+ assert state['revision']==revision and state['status']=='FAILED' and state['stage']=='fetch-clock' and not state['hosts']
+ work=Path(state['green_work']);assert work.is_dir() and work.parent.resolve()==namespace.resolve()
+ prior=namespace/'prepare-state-before-resume1.json';assert not prior.exists(),'Inspect previous recovery before retrying'
+ prior.write_text(json.dumps(state,indent=2),encoding='utf-8')
+ state.update(status='RUNNING',stage='resume-fetch');state.pop('error',None)
+else:
+ assert not state_path.exists(),'Inspect previous preparation before repeating'
+ work=Path(tempfile.mkdtemp(prefix='source-archives-',dir=namespace)).resolve()
+ state=dict(revision=revision,test_harness_revision=revision,status='RUNNING',stage='fetch',green_work=str(work),hosts={})
 def save():state_path.write_text(json.dumps(state,indent=2),encoding='utf-8')
 def command(name,args,timeout,input=None):
  p=subprocess.run(args,input=input,capture_output=True,timeout=timeout)
- (work/(name+'.stdout')).write_bytes(p.stdout);(work/(name+'.stderr')).write_bytes(p.stderr)
+ (work/(log_prefix+name+'.stdout')).write_bytes(p.stdout);(work/(log_prefix+name+'.stderr')).write_bytes(p.stderr)
  if p.returncode:raise RuntimeError(name+' failed; inspect saved diagnostics')
  return p.stdout
 save()
@@ -34,9 +45,11 @@ try:
  archives=[]
  for name,url,rev,paths in revisions:
   state['stage']='fetch-'+name;save();repo=work/(name+'-git')
-  command(name+'-init',['git','init',str(repo)],15)
-  command(name+'-fetch',['git','-C',str(repo),'-c','http.sslVerify=false','fetch','--depth=1',url,rev],150)
-  assert command(name+'-sha',['git','-C',str(repo),'rev-parse','FETCH_HEAD'],15).decode().strip()==rev
+  if not (repo/'.git').is_dir(): command(name+'-init',['git','init',str(repo)],15)
+  present=subprocess.run(['git','-C',str(repo),'cat-file','-e',rev+'^{commit}'],capture_output=True,timeout=15)
+  if present.returncode:
+   command(name+'-fetch',['git','-C',str(repo),'-c','http.sslVerify=false','-c','http.version=HTTP/1.1','fetch','--depth=1',url,rev],150)
+  assert command(name+'-sha',['git','-C',str(repo),'rev-parse',rev+'^{commit}'],15).decode().strip()==rev
   archive=work/(name+'.tar.gz')
   command(name+'-archive',['git','-C',str(repo),'archive','--format=tar.gz','-o',str(archive),rev,*paths],45)
   archives.append(archive)
