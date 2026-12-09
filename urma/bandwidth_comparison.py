@@ -102,7 +102,7 @@ def build_tables(rows):
 
 
 def render_table(table):
-    fields=['pack'] if table['category']=='burst' else ['BS','row_bytes']
+    fields=['每包token数'] if table['category']=='burst' else ['批大小（token/rank）','行宽（字节）']
     fields+=table['variants']+['本轮最高带宽配置']
     values=[]
     for entry in table['entries']:
@@ -164,7 +164,7 @@ def write_markdown_document(cases_file,destination,implementation=None):
             '- 使用本任务目录内SDK兼容副本，两处未调用符号作可选加载修补。不等同于未修补SDK基线通过，系统库与正式通信API未改。',
             '- 原始日志含未采纳的中断批次，正式状态以cases.json为准。报告只读取已导出的数据，不运行NPU。','',
             '## 附录A：全部已通过用例的拆分带宽','',
-            '| 阶段 | BS | row_bytes | world | QP | 分组 | 通路 | pack | 实际MTE % | CLOS GB/s/卡 | FullMesh GB/s/卡 | 总 GB/s/卡 | P50 µs | payload bytes/卡 |',
+            '| 阶段 | 批大小（token/rank） | 行宽（字节） | rank数量 | 队列配置 | 分组 | 通路 | 每包token数 | 实际MEM比例（%） | 跨节点带宽（GB/s/rank） | 同节点带宽（GB/s/rank） | 总带宽（GB/s/rank） | 通信耗时P50（μs） | 有效载荷（字节/rank） |',
             '| --- | ---: | ---: | ---: | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |']
     number=lambda value:'—' if value is None else f'{value:.3f}'
     for row in rows:

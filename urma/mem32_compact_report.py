@@ -36,7 +36,7 @@ def write_compact_report(cases_file,destination,metadata):
            f'- **源码基线**：`{metadata["baseline_revision"]}`；MEM32另加本任务的32-worker、8槽流水修改，具体文件SHA256见 `SOURCE_MANIFEST.json`。',
            f'- **测量部署ID**：`{metadata["deployment_id"]}`。',
            '- **读表方式**：单元格按表前指定的方案顺序以 `/` 分隔；同行耗时最小值、带宽最大值加粗。`—`表示未定义的测试组合，不代表0带宽。',
-           '- **带宽单位**：GB/s/卡，按十进制有效payload计；耗时单位为μs。表内比较均固定BS与行宽。','',
+           '- **单位与统计**：耗时列为通信耗时中位数P50（μs）；带宽列为每rank平均有效带宽（GB/s/rank），已经除以rank数量，不是集群总带宽。耗时与带宽各取5轮中位数，二者不能直接比较数值大小。表内比较均固定BS与行宽。','',
            '## 测试与统计口径','']
     lines+=specs([
         ('通信方向','Dispatch WRITE；源rank向目标expert推送，direct布局、scope=expert_peer，不使用Data-as-Flag。'),
@@ -49,9 +49,9 @@ def write_compact_report(cases_file,destination,metadata):
         ('stage与节拍','本轮没有额外stage pause或ready节拍；不扫描wait、pack或合并stage。与10μs stage节拍参考报告属于不同实验。'),
         ('热身与采样','每项5轮热身＋5轮测量，源slot轮换；热身结束及最后一轮后校验接收payload，所有参与rank通过才采纳。'),
         ('计时范围','同stream ACL event包围通信kernel，包含kernel内WQE构造、传输与完成等待；不含communicator初始化、Host准备/上传、Host barrier、报告收集。'),
-        ('T_P50','每轮取全部rank中最大的event耗时，再对5轮取中位数；不是rank耗时的平均值。'),
-        ('BW_total','每轮 BW = 全部rank实际payload bytes ÷ (1000 × 该轮最慢rank耗时μs × world)，表中为5轮带宽中位数。'),
-        ('BW_FullMesh与CLOS','两个平面的payload使用同一轮kernel耗时作分母，不是两个平面各自独立测时的链路峰值。逐平面结果见CSV。'),
+        ('通信耗时P50（μs）','每轮取全部rank中最大的event耗时，再对5轮取中位数。P50在这一列表示时间，不是带宽。'),
+        ('每rank总有效带宽（GB/s/rank）','每轮先用全部rank实际传输总字节数除以该轮耗时，再除以rank数量；表中展示5轮带宽的中位数。总带宽包含CLOS＋FullMesh。'),
+        ('同节点与跨节点带宽（GB/s/rank）','FullMesh为同节点平面，CLOS为跨节点平面。两者各自的字节数使用同一轮kernel耗时和rank数量计算；同一轮总带宽=跨节点带宽＋同节点带宽。逐平面结果见CSV。'),
         ('结果边界','不展示Act BW：本轮没有参考报告中的stage节拍窗口，也未定义可用于相减的活跃传输窗口。不同BS、行宽、world不可直接用带宽比代表同工作量加速。'),
     ])
     lines+=['## 1. 基础Dispatch带宽扫描','',
@@ -60,7 +60,7 @@ def write_compact_report(cases_file,destination,metadata):
                   ('固定项','WRITE、single、pack=1、batch=8、5＋5轮；BS=32/64/128/256/512/1024，行宽=5120/5280/10240 bytes。'),
                   ('变量','Jetty=8+8 / 16+8；FullMesh=URMA / MEM。两列的CLOS始终走URMA。'),
                   ('数量','6 BS × 3行宽 × 2 Jetty × 2 FullMesh通路 = 72项。'),
-                  ('单元格顺序','URMA / MEM，仅表示FullMesh通路。BW_total是CLOS＋FullMesh总有效带宽。')])
+                  ('单元格顺序','URMA / MEM，仅表示FullMesh通路。每rank总有效带宽包含CLOS＋FullMesh。')])
     for bs in (32,64,128,256,512,1024):
         lines += [f'### BS={bs}','']
         body=[]
@@ -68,7 +68,7 @@ def write_compact_report(cases_file,destination,metadata):
             for qp in ('8:8','16:8'):
                 values=[find('base',bs,width,path,qp=qp) for path in ('urma','mem')]
                 body.append([width,qp.replace(':','+'),cells(values,'p50_us',True),cells(values,'total_gb_s_per_card'),cells(values,'fullmesh_gb_s_per_card')])
-        lines+=table(['行宽 bytes','Jetty','T_P50 [URMA/MEM]','BW_total [URMA/MEM]','BW_FullMesh [URMA/MEM]'],body)
+        lines+=table(['行宽（字节）','队列配置（六口组＋两口组）','通信耗时P50（μs）[URMA/MEM]','每rank总有效带宽（GB/s/rank）[URMA/MEM]','每rank同节点带宽（GB/s/rank）[URMA/MEM]'],body)
     lines+=['**同条件比较**：','',
             '- Jetty 8+8，FullMesh MEM / URMA：'+pair_note('FullMesh_MTE_vs_URMA_QP8:8'),
             '- Jetty 16+8，FullMesh MEM / URMA：'+pair_note('FullMesh_MTE_vs_URMA_QP16:8'),
@@ -90,7 +90,7 @@ def write_compact_report(cases_file,destination,metadata):
             for path in ('all_urma','all_mem'):
                 values=[find('groups32',bs,width,path,mode='standalone32'),find('groups64',bs,width,path),find('groups64',bs,width,path,mode='group32')]
                 body.append([width,'全URMA' if path=='all_urma' else '全MEM',cells(values,'p50_us',True),cells(values,'total_gb_s_per_card')])
-        lines+=table(['行宽 bytes','通路','T_P50 [32P/64P/group32]','BW_total [32P/64P/group32]'],body)
+        lines+=table(['行宽（字节）','通路','通信耗时P50（μs）[32P/64P/双32分组]','每rank总有效带宽（GB/s/rank）[32P/64P/双32分组]'],body)
     lines+=['**同条件比较**：','',
             '- 全URMA，64P group32 / flat64：'+pair_note('dual32_vs_flat64_all_urma'),
             '- 全MEM，64P group32 / flat64：'+pair_note('dual32_vs_flat64_all_mem'),
@@ -105,7 +105,7 @@ def write_compact_report(cases_file,destination,metadata):
                   ('切分布局','5120=4096+1024，5280=4096+1184，10240=2×4096+2048或8192+2048。本矩阵未定义5120/5280的8KiB切分用例。'),
                   ('切分扫描数量','6 BS × 4种行宽/切分组合 = 24项；全URMA/MEM基线引用108项比例扫描，不重复计数。')])
     lines+=['### 3.1 整token比例扫描','',
-            '单元格顺序为目标MEM比例 **0 / 20 / 40 / 60 / 80 / 100%**；“本轮最优比例”按同行BW_total选择。','']
+            '单元格顺序为目标MEM比例 **0 / 20 / 40 / 60 / 80 / 100%**；“本轮最优比例”按同行每rank总有效带宽选择。','']
     wins=Counter()
     for bs in (32,64,128,256,512,1024):
         lines += [f'#### BS={bs}',''];body=[]
@@ -113,7 +113,7 @@ def write_compact_report(cases_file,destination,metadata):
             values=[find('ratio',bs,width,path) for path in ('all_urma','all_mixed20','all_mixed40','all_mixed60','all_mixed80','all_mem')]
             best=max(range(6),key=lambda i:values[i]['total_gb_s_per_card']);pct=(0,20,40,60,80,100)[best];wins[pct]+=1
             body.append([width,cells(values,'p50_us',True),cells(values,'total_gb_s_per_card'),str(pct)+'%'])
-        lines+=table(['行宽 bytes','T_P50 [0/20/40/60/80/100]','BW_total [0/20/40/60/80/100]','本轮最优比例'],body)
+        lines+=table(['行宽（字节）','通信耗时P50（μs）[0/20/40/60/80/100%]','每rank总有效带宽（GB/s/rank）[0/20/40/60/80/100%]','本轮最优MEM比例'],body)
     lines+=['**本轮观察**：18个固定BS/行宽坐标中，'+ '，'.join(f'MEM {pct}%在{count}组最高' for pct,count in sorted(wins.items()))+'。最高配置只代表本轮观察，不代表稳定最优比例。','',
             '### 3.2 URMA前缀＋MEM余尾','',
             '单元格顺序为 **全URMA / 全MEM / 4KiB切分 / 8KiB切分**；整行基线均来自第三部分相同BS、行宽的比例扫描。','']
@@ -122,7 +122,7 @@ def write_compact_report(cases_file,destination,metadata):
         for width in (5120,5280,10240):
             values=[find('ratio',bs,width,'all_urma'),find('ratio',bs,width,'all_mem'),find('tails',bs,width,'all_tail4k'),find('tails',bs,width,'all_tail8k')]
             body.append([width,cells(values,'p50_us',True),cells(values,'total_gb_s_per_card')])
-        lines+=table(['行宽 bytes','T_P50 [URMA/MEM/4KiB/8KiB]','BW_total [URMA/MEM/4KiB/8KiB]'],body)
+        lines+=table(['行宽（字节）','通信耗时P50（μs）[URMA/MEM/4KiB/8KiB]','每rank总有效带宽（GB/s/rank）[URMA/MEM/4KiB/8KiB]'],body)
     lines+=['## 结果文件与验证范围','',
             '- [逐条件带宽CSV](bandwidth_by_condition.csv)：312项配置、CLOS/FullMesh/总带宽、P50、实际MEM比例、每卡payload和测量来源。',
             '- [逐对比较CSV](bandwidth_pairs.csv)：匹配条件的带宽比，保留双方world、payload、耗时，避免跨工作量误比。',

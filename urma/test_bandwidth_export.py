@@ -47,7 +47,7 @@ class BandwidthExportTests(unittest.TestCase):
                          ['## 1. 基础Dispatch带宽扫描','## 2. 分组发送的带宽','## 3. 按比例分流的带宽'])
         appendix=text.split('## 附录A：',1)[1].split('## 附录B：',1)[0]
         self.assertEqual(sum(line.startswith('| ') for line in appendix.splitlines()),317)
-        self.assertIn('CLOS GB/s/卡',appendix);self.assertIn('FullMesh GB/s/卡',appendix)
+        self.assertIn('跨节点带宽（GB/s/rank）',appendix);self.assertIn('同节点带宽（GB/s/rank）',appendix)
         self.assertEqual(text.count('`h5120-bs256-write-bf16-'),5)
 
     def test_dispatch_only_mem32_report_has_no_old_implementation_warning(self):
@@ -86,12 +86,12 @@ class BandwidthExportTests(unittest.TestCase):
                       batches=[dict(npu_window_seconds=40)]*6)
         result=write_compact_report(source,target,metadata);text=target.read_text()
         self.assertEqual(result['detail_rows'],312)
-        self.assertIn('T_P50 [URMA/MEM]',text)
-        self.assertIn('BW_total [0/20/40/60/80/100]',text)
+        self.assertIn('通信耗时P50（μs）[URMA/MEM]',text)
+        self.assertIn('每rank总有效带宽（GB/s/rank）[0/20/40/60/80/100%]',text)
         self.assertIn('不是两个独立32P communicator',text)
         self.assertIn('32个AIV worker',text)
         self.assertIn('本轮没有额外stage pause',text)
-        self.assertIn('1000 × 该轮最慢rank耗时μs × world',text)
+        self.assertIn('已经除以rank数量',text)
         self.assertIn('**20.00**',text)
         self.assertEqual(sum(result['ratio_best_observed'].values()),18)
 
