@@ -16,6 +16,8 @@ def summarize_profiles(profiles):
   c0=next(r for r in rows if r[2]==0)
   mem.append([x/1000 for x in c0[8:11]]+[c0[11]])
   for w in range(8):
+   for r in reducers:
+    assert all(not r[16+w*20+10+g] or r[16+w*20+13+g]>=r[16+w*20+10+g] for g in range(3))
    issue=[maximum(reducers,w,10+g) for g in range(3)];complete=[maximum(reducers,w,13+g) for g in range(3)]
    # Every issue must have a subsequent existing synchronization observation.
    assert all(not a or b>=a for a,b in zip(issue,complete))
