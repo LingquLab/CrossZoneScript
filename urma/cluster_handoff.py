@@ -128,6 +128,8 @@ print(json.dumps(ready))
         self.config.update(deployment_id=identifier,sdk_artifacts={suite:meta['sdk_artifacts'] for suite,meta in suites.items()});atomic(self.root/'cluster.json',self.config)
         start=json.loads((self.ready/'start-args.json').read_text());start.update(self.config,start=True);atomic(self.ready/'start-args.json',start)
         ready=json.loads((self.ready/'summary.json').read_text())
+        for name in ('nightly_records.py','pod_run_grouped_nightly.py'):
+            if (self.root/'controller'/name).is_file():ready['runner_sha256'].setdefault(name,'pending')
         for name in ready['runner_sha256']:
             data=(self.root/'controller'/name).read_bytes();(self.ready/'runner'/name).write_bytes(data)
             ready['runner_sha256'][name]=hashlib.sha256(data).hexdigest()

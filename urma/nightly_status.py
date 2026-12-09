@@ -27,7 +27,8 @@ def read_status(ready):
         if child.is_file():
             live=json.loads(child.read_text());suites.append(live)
             result.update(active_suite=summary.get('active_suite'),active_case=live.get('active_case'),
-                          active_status=live.get('status'))
+                          active_status=live.get('status'),active_cases=live.get('active_cases'),
+                          npu_may_be_active=live.get('npu_may_be_active'))
     passed=sum(row.get('cases_passed',0) for row in suites);failed=sum(row.get('cases_failed',0) for row in suites)
     result.update(status=summary['status'],cases_passed=passed,cases_failed=failed,cases_pending=320-passed-failed,
                   npu_test_run=summary.get('npu_test_run',False) or any(row.get('npu_test_run',False) for row in suites),

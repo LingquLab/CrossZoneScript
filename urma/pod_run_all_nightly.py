@@ -65,7 +65,7 @@ def main(args):
         for suite,revision,suffix in [('dispatch',args['revision'],'-d'),('burst',args['burst_revision'],'-b')]:
             if (work/'stop.requested').exists():state.update(status='INCOMPLETE',reason='STOP_REQUESTED');break
             left=int(end-time.monotonic())
-            if left<300:state.update(status='INCOMPLETE',reason='TOTAL_TIME_LIMIT');break
+            if left<(120 if args.get('batch_mode') else 300):state.update(status='INCOMPLETE',reason='TOTAL_TIME_LIMIT');break
             child=dict(args,suite=suite,revision=revision,run_id=run_id+suffix,max_wall_seconds=left)
             child.pop('resume_run_id',None)
             if args.get('resume_run_id'):
@@ -79,7 +79,13 @@ def main(args):
                 while process.poll() is None:
                     if (work/'stop.requested').exists():
                         target=Path.cwd()/('dispatch-nightly-'+child['run_id']);target.mkdir(exist_ok=True);(target/'stop.requested').touch()
-                    merge();time.sleep(5)
+                    live=Path.cwd()/('dispatch-nightly-'+child['run_id'])/'summary.json'
+                    running=json.loads(live.read_text()) if args.get('batch_mode') and live.is_file() else {}
+                    if running.get('status')=='RUNNING':
+                        state['active_progress']={k:running.get(k) for k in ('status','active_case','active_cases','cases_passed','cases_failed','cases_pending')}
+                        save()
+                    else:merge()
+                    time.sleep(5)
             result_path=Path.cwd()/('dispatch-nightly-'+child['run_id'])/'summary.json'
             assert result_path.is_file(),'CHILD_RESULT_MISSING'
             result=json.loads(result_path.read_text())

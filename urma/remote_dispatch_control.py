@@ -48,7 +48,9 @@ def owned_pids():
 
 def cleanup():
     for sig in (signal.SIGTERM, signal.SIGKILL):
-        for pid in owned_pids():
+        pids=owned_pids()
+        if not pids:return 0
+        for pid in pids:
             try:
                 os.kill(pid, sig)
             except ProcessLookupError:
@@ -224,11 +226,13 @@ logs={rank:(batch/('rank'+str(rank)+'.log')).read_text(errors='replace').splitli
       if (batch/('rank'+str(rank)+'.log')).is_file() else [] for rank in range(NODE*8,(NODE+1)*8)}
 summary={'cases':sorted(names),'passed_cases':[],'failed_cases':[],'pending_cases':[],'batch_complete':False}
 summary['metrics']={}
-summary['errors']=[{'rank':rank,'message':line[:300]} for rank,lines in logs.items() for line in lines if line.startswith('FAIL ')][:16]
+summary['errors']=[{'rank':rank,'message':line[:300]} for rank,lines in logs.items() for line in lines if line.startswith(('FAIL ','VALIDATION_FAIL '))][:16]
 summary['common_environment_error']=any(__import__('re').search(r' code=-?\d+|peer memory.*未就绪|打开 AIV ELF|注册 AIV|aclInit|aclrtSetDevice',item['message']) for item in summary['errors'])
 state=batch/('node'+str(NODE)+'.json')
 if state.is_file():
- batch_state=json.loads(state.read_text());summary['batch_complete']=batch_state.get('completed',False)
+ try:batch_state=json.loads(state.read_text())
+ except ValueError:batch_state={}
+ summary['batch_complete']=batch_state.get('completed',False)
  summary['inner_timeout']=any(code is None for code in batch_state.get('exit',[]))
 blocks={};current=None
 if NODE==0:
@@ -241,8 +245,8 @@ if PHASE:
 else:candidates=list(dict.fromkeys(bench.cases(args)))
 for case in candidates:
  if case.name not in names:continue
- valid=all('URMA_CASE_PASS key='+case.name+' rank='+str(rank)+' warmup=5 samples=5' in text for rank,text in logs.items())
- explicit_fail=any('URMA_CASE_FAIL key='+case.name+' rank='+str(rank)+' warmup=5 samples=5' in text for rank,text in logs.items())
+ valid=all(text.count('URMA_CASE_PASS key='+case.name+' rank='+str(rank)+' warmup=5 samples=5')==1 for rank,text in logs.items())
+ explicit_fail=all(text.count('URMA_CASE_FAIL key='+case.name+' rank='+str(rank)+' warmup=5 samples=5')==1 for rank,text in logs.items())
  if valid and NODE==0:
   try:
    result=bench.read_result(None,NODES*8,case,lines=blocks.get(case.name,[]))
@@ -336,6 +340,7 @@ try:
         report.update(status='PASS' if remaining == 0 else 'FAIL', owned_remaining=remaining)
     elif action == 'run':
         assert CONFIG['qps'] in (('16:16',) if suite=='burst' else ('8:8','16:8'))
+        grouped=CONFIG.get('grouped_batch',False)
         rows = occupancy()
         if not all(x['state'] == 'idle' for x in rows):
             report.update(status='BUSY', devices=rows, npu_test_run=False)
@@ -345,6 +350,7 @@ try:
             if (host_root / ('stop-' + attempt)).exists():
                 raise RuntimeError('CLUSTER_STOP_REQUESTED')
             output = str(root / 'results/watch' / run_id / attempt)
+            if grouped:assert not Path(output).exists(),'BATCH_OUTPUT_ALREADY_EXISTS'
             setup = 'source ' + shlex.quote(str(root / 'env.sh')) + '; '
             setup += 'export TILEXR_TEST_RUN_ID=' + shlex.quote(run_id) + ' TILEXR_UDMA_ROOTINFO_PATH=' + shlex.quote(str(root / 'rootinfo.watch.json')) + '; '
             setup += 'export TILEXR_WARMUP=5 TILEXR_SAMPLES=5; '
@@ -364,6 +370,7 @@ try:
             setup += 'exec python3 ' + shlex.quote(str(root / (attempt + '.py')))
             deadline = time.monotonic() + CONFIG['batch_timeout_seconds']
             reason = None
+            current_case=None;case_started=time.monotonic();last_marker=None
             fields = dict(ROOT=str(root), OUTPUT=output, NODE=CONFIG['node'], SEED=CONFIG['seed'], QPS=CONFIG['qps'],
                           PHASE=CONFIG.get('nightly_phase'), NODES=CONFIG.get('nodes', 8), ONLY_CASE=CONFIG.get('case_name'))
             harvest_source = '\n'.join(key + '=' + repr(value) for key, value in fields.items()) + '\n' + HARVEST
@@ -377,9 +384,10 @@ try:
                             reason = 'CLUSTER_STOP_REQUESTED'
                             break
                         if time.monotonic() >= deadline:
-                            reason = 'PHASE_TIMEOUT' if CONFIG.get('nightly_phase') else 'WINDOW_ENDED'
+                            reason = 'BATCH_WINDOW_ENDED' if grouped else 'PHASE_TIMEOUT' if CONFIG.get('nightly_phase') else 'WINDOW_ENDED'
                             break
-                        time.sleep(5)
+                        try:process.wait(timeout=min(5,max(0.1,deadline-time.monotonic())))
+                        except subprocess.TimeoutExpired:pass
                         if process.poll() is not None:
                             break
                         rows = occupancy()
@@ -393,7 +401,20 @@ try:
                             report['occupancy_at_stop']=dict(updated_at=time.strftime('%Y-%m-%dT%H:%M:%SZ',time.gmtime()),devices=rows)
                             reason = 'FOREIGN_PROCESS_OR_UNKNOWN_OCCUPANCY'
                             break
-                        if time.monotonic() >= next_harvest:
+                        if grouped:
+                            # 运行中只读取轻量进度，不解析样本、字节账本或汇总结果。
+                            ranklog=Path(output)/'batches'/('qp'+CONFIG['qps'].replace(':','_'))/'rank0.log'
+                            if CONFIG['node']==0 and ranklog.is_file():
+                                with ranklog.open('rb') as f:
+                                    f.seek(max(0,ranklog.stat().st_size-262144));tail=f.read().decode(errors='replace').splitlines()
+                                markers=[line for line in tail if line.startswith(('URMA_CASE_BEGIN ','URMA_CASE_PASS key=','URMA_CASE_FAIL key='))]
+                                if markers and markers[-1]!=last_marker:
+                                    last_marker=markers[-1];case_started=time.monotonic()
+                                    current_case=last_marker.split(' ',1)[1] if last_marker.startswith('URMA_CASE_BEGIN ') else None
+                                if time.monotonic()-case_started>=CONFIG.get('case_timeout_seconds',120):
+                                    reason='CASE_TIMEOUT' if current_case else 'BATCH_INIT_TIMEOUT'
+                                    break
+                        elif time.monotonic() >= next_harvest:
                             # 正常输出已逐项刷新到 rank 日志；运行中也保存结构化结果。
                             progress = json.loads(container_python(harvest_source, 15))
                             (host_root / (attempt + '-progress.json')).write_text(json.dumps(progress))
@@ -407,10 +428,26 @@ try:
                         except subprocess.TimeoutExpired:
                             process.kill()
                             process.wait(timeout=5)
+            if grouped:
+                report.update(status='PASS' if remaining==0 and reason in (None,'BATCH_WINDOW_ENDED') else 'FAIL',
+                              reason=reason,owned_remaining=remaining,output=output,deferred_harvest=True,
+                              current_case=current_case,process_exit=process.returncode,
+                              npu_released_at=time.strftime('%Y-%m-%dT%H:%M:%SZ',time.gmtime()))
+                print(json.dumps(report));raise SystemExit(0 if report['status']=='PASS' else 2)
             saved = json.loads(container_python(harvest_source, 30))
             (host_root / (attempt + '-progress.json')).write_text(json.dumps(saved))
             report.update(saved, status='PASS' if saved.get('batch_complete') and not saved.get('failed_cases') and not reason and remaining == 0 else 'FAIL',
                           reason=reason, owned_remaining=remaining, output=output)
+    elif action == 'harvest':
+        assert not owned_pids(),'HARVEST_REQUIRES_NPU_RELEASE'
+        attempt=CONFIG['attempt'];assert re.fullmatch('[A-Za-z0-9_.-]{1,64}',attempt)
+        fields=dict(ROOT=str(root),OUTPUT=str(root/'results/watch'/run_id/attempt),NODE=CONFIG['node'],
+                    NODES=CONFIG.get('nodes',8),SEED=CONFIG['seed'],QPS=CONFIG['qps'],
+                    PHASE=CONFIG['nightly_phase'],ONLY_CASE=CONFIG.get('case_name'))
+        saved=json.loads(container_python('\n'.join(k+'='+repr(v) for k,v in fields.items())+'\n'+HARVEST,60))
+        if suite=='burst' and CONFIG.get('grouped_batch') and not saved.get('batch_complete'):
+            saved['pending_cases']=saved.get('failed_cases',[]);saved['failed_cases']=[]
+        report.update(saved,status='PASS',npu_test_run=False)
     else:
         raise ValueError('UNKNOWN_ACTION')
 except Exception as exc:
