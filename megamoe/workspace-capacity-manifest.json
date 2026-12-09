@@ -1,0 +1,75 @@
+{
+  "repositories": {
+    "TileXR-pr-268": {
+      "base_revision": "365cb557d05ffa9d94e5d04b41596d08a3df0385",
+      "patch_file": "TileXR-pr-268.patch",
+      "patch_sha256": "2c2c062b3cc9c903ce3717f16725e13a59480cf626f02862972885abdf5b889f",
+      "files": {
+        "docs/UDMA_INTEGRATION_SUMMARY.md": {
+          "before_sha256": [
+            "9b22978f6087318d86061a8508e5a57c8450b45f0428278c88349d182c8cc27d",
+            "7a2a6bc9d7a7478a4d5f6c4292b04c43eb16d29738c4a0d96616bcb33b5c903a"
+          ],
+          "after_sha256": "47a139e261859eefd244672f82a597bd0f5fdc1f7fbaf7664f9a5c2934db3cdb"
+        },
+        "include/tilexr/comm/api.h": {
+          "before_sha256": [
+            "4b5a93b8ad745cccf15923d179d98bcc02998638cd4a659e1817a213d41b43b0"
+          ],
+          "after_sha256": "aebd9cf6ad84dfd78a4ddaf411daedc39e61f59291e45244afe53c370b1130be"
+        },
+        "src/comm/comm_wrap.cpp": {
+          "before_sha256": [
+            "994ed3d6388c0cf09aa02f5005cd3fbaaf1f0453ec4f6a33c7e92f09339f314e"
+          ],
+          "after_sha256": "15905cbc8f2962ce90cf010cc3549f2a358862c00795935f24b50e5ba53e5446"
+        },
+        "src/comm/udma/tilexr_hccp_loader.cpp": {
+          "before_sha256": [
+            "333d3809244e3fed25c940e32616dcb69015223c90fe1d0bcd5efef9a41f9d4d",
+            "d06b67dbf389ebc938faa3b5aee20a8ac9bec335a59d3d41ce14e5dc6239b558"
+          ],
+          "after_sha256": "d06b67dbf389ebc938faa3b5aee20a8ac9bec335a59d3d41ce14e5dc6239b558"
+        },
+        "src/comm/udma/tilexr_hccp_loader.h": {
+          "before_sha256": [
+            "6225814f4f7ba189a2b6e2461b46f6b969d7e92024992d22e715ca8c9bd77d20",
+            "15ab011089b1a4c05f0ea2e4bf01c6a354325b495f7e15cc31013f51f64b76e5"
+          ],
+          "after_sha256": "15ab011089b1a4c05f0ea2e4bf01c6a354325b495f7e15cc31013f51f64b76e5"
+        }
+      }
+    },
+    "DeepGEMM-Ascend-pr3": {
+      "base_revision": "979aa1f51663b56ead489d59e2debe163c9c0515",
+      "patch_file": "DeepGEMM-Ascend-pr3.patch",
+      "patch_sha256": "7a0509df6fe5f273e1c5be77d48002937152d8f3804294e9ee8aa6770359bf7b",
+      "files": {
+        "csrc/backends/tilexr_dispatch.hpp": {
+          "before_sha256": [
+            "6930adcdf28bab164862d66b82e015b14fe325aeba1031ca3ee52a8a7b21e426"
+          ],
+          "after_sha256": "0ef90990604d2e884b428a04253525248e95987b45c1d360782d03b04fadfb16"
+        },
+        "csrc/backends/tilexr_registration.hpp": {
+          "before_sha256": [
+            null
+          ],
+          "after_sha256": "8bcdbbefc88df259dc3d45b9f11e5c4bdf5ea34a2523f133b27690a8bdeadd6c"
+        },
+        "docs/tilexr-dispatch.md": {
+          "before_sha256": [
+            "d05984d8c186f0121ccbf35102d5e732549739f854559d79bbd5b4586632aee3"
+          ],
+          "after_sha256": "a83913e8443140013c7b5de153a499115ba25593733ef87ba814161c22b4013c"
+        },
+        "tests/megamoe_tilexr_dispatch.py": {
+          "before_sha256": [
+            "1f34a73c4a15a39a249b4832165129648d7ad520192573f76b4940e8b2769aa2"
+          ],
+          "after_sha256": "88a80d3e95888a10ecf4556fa4ea70fee510d30afc53f7929c70f3283923ff3f"
+        }
+      }
+    }
+  }
+}
