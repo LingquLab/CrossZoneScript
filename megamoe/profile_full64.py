@@ -42,6 +42,11 @@ def main():
     assert world == 64
     torch.npu.set_device(local_rank)
     dist.init_process_group('hccl', timeout=timedelta(seconds=300))
+    # HCCL 首次 collective 才创建 RA；在 TileXR 域前完成初始化，由 HCCL 持有 RA。
+    collective = torch.ones(128, dtype=torch.float32, device='npu')
+    dist.all_reduce(collective, op=dist.ReduceOp.SUM)
+    torch.npu.synchronize()
+    os.environ['TILEXR_UDMA_ATTACH_EXISTING_RA'] = '1'
     os.environ['TILEXR_COMM_ID'] = f"{os.environ['MASTER_ADDR']}:{args.tilexr_port}"
     directory = args.output / f'rank{rank:04d}'
     directory.mkdir(parents=True, exist_ok=False)
@@ -61,7 +66,6 @@ def main():
     reference_stats = torch.zeros_like(stats)
     padding = torch.full((20000, 30000), .125, dtype=torch.float32, device='npu')
     padding_output = torch.empty_like(padding)
-    collective = torch.ones(128, dtype=torch.float32, device='npu')
     try:
         with DispatchDomain(RankInfo(rank, world), prefix, tilexr / 'include',
                 (e, capacity, k, h, intermediate, shared), 7420, True,
@@ -136,7 +140,8 @@ def main():
                 dispatch='tilexr-urma', combine='tilexr-urma-v0', low_latency=True,
                 timer=False, clock_align=False, padding_shape=[20000, 30000],
                 padding_dtype='float32', padding_calls=20, submitted_calls=30,
-                padding_prepare_warmup_calls=1,
+                padding_prepare_warmup_calls=1, allreduce_prepare_calls=1,
+                allreduce_prepare_synchronizations=1, ra_owner='HCCL; TileXR explicit attach',
                 routed_calls_including_preparation=32, final_expert_counts=final_stats.tolist(),
                 discarded_calls=5, retained_calls=25,
                 sequence='AllReduce -> torch.npu.synchronize -> 20 exp -> 30 full',
