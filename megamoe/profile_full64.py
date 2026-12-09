@@ -80,6 +80,8 @@ def main():
             reference = reference_output.cpu()
             torch.testing.assert_close(output.cpu(), reference, rtol=0, atol=0)
             assert torch.isfinite(reference.float()).all().item()
+            # 提前加载同形状的 exp，避免首次算子准备进入连续提交窗口。
+            torch.exp(padding, out=padding_output)
             launch()
             torch.npu.synchronize()
             domain.control.barrier()
@@ -124,6 +126,7 @@ def main():
                 dispatch='tilexr-urma', combine='tilexr-urma-v0', low_latency=True,
                 timer=False, clock_align=False, padding_shape=[20000, 30000],
                 padding_dtype='float32', padding_calls=20, submitted_calls=30,
+                padding_prepare_warmup_calls=1,
                 discarded_calls=5, retained_calls=25,
                 sequence='AllReduce -> torch.npu.synchronize -> 20 exp -> 30 full',
                 measurement='profiler raw kernel/task records; no per-call event',

@@ -385,7 +385,8 @@ assert stamp['hccl_test_sha256'] and stamp['mpi_library_sha256'] and stamp['driv
             saved = json.loads(path.read_text(encoding='utf-8-sig'))
             if saved.get('environment_id') == identity:
                 if saved.get('status') == 'PASS':
-                    return dict(saved, reused=True)
+                    return dict({key: value for key, value in saved.items()
+                                 if key not in ('environment', 'per_rank')}, reused=True)
                 return dict(status='BLOCKED', reason='该环境已有未通过或未完成的 HCCL 资格认证，禁止重跑',
                             environment_id=identity, retained_report=str(path))
         assert not reportfile.exists(), '已有其他环境的资格认证记录；需检查身份后继续'
@@ -435,6 +436,101 @@ print(json.dumps({'ranks':rows}))
                                               row.get('explicit_hccl_failure')), None)
         return summary
 
+    def run_full(self, phase):
+        assert phase in ('correctness', 'performance')
+        qualification = json.loads((self.state / 'hccl-qualification-result.json').read_text())
+        assert qualification['status'] == 'PASS', 'HCCL 资格认证未通过，停止算子测试'
+        summary_file = self.state / f'full-{phase}-summary.json'
+        if summary_file.exists():
+            saved = json.loads(summary_file.read_text())
+            assert saved['status'] == 'PASS', '上次尝试需检查保存证据，禁止重复启动'
+            return dict(saved, reused=True)
+        if phase == 'performance':
+            previous = json.loads((self.state / 'full-correctness-summary.json').read_text())
+            assert previous['status'] == 'PASS' and previous['passed_ranks'] == 64
+        occupancy = self.check_occupancy()
+        if not all(row['all_idle'] for row in occupancy):
+            return dict(stage='waiting-for-idle', occupancy=occupancy, retry_after_seconds=60,
+                        npu_workload_started=False)
+        inventory = json.loads((self.state / 'clusters.json').read_text(encoding='utf-8-sig'))
+        targets = [host['address'] for host in inventory['clusters']['megamoe-pod64']['hosts']]
+        source_directory = Path(__file__).resolve().parent
+        sources = {name: (source_directory / name).read_text() for name in
+                   ('test_node.py', 'profile_full64.py', 'collect_profile.py')}
+        code = '''import hashlib,json
+from pathlib import Path
+work=Path(REMOTE_ROOT)
+identities={}
+for name,source in SOURCES.items():
+ path=work/'runtime'/name;path.write_text(source);identities[name]=hashlib.sha256(path.read_bytes()).hexdigest()
+print(json.dumps({'scripts':identities}))
+'''.replace('REMOTE_ROOT', repr(self.remote_root)).replace('SOURCES', repr(sources))
+        installed = self.call(code, timeout=20, label=f'{phase}-scripts')
+        assert len(installed) == 8 and all(row == installed[0] for row in installed)
+        code = '''import json,os,socket,subprocess
+from pathlib import Path
+work=Path(REMOTE_ROOT);runtime=work/'runtime';phase=PHASE;targets=TARGETS
+assert not (runtime/('full-'+phase+'-launch.json')).exists(),'launch already attempted; inspect saved result'
+ports=None
+for first in range(25300,25400,2):
+ sockets=[]
+ try:
+  for port in (first,first+1,first+41,first+7421):
+   sock=socket.socket();sockets.append(sock);sock.bind((targets[0],port))
+  ports=(first,first+1);break
+ except OSError:pass
+ finally:
+  for sock in sockets:sock.close()
+assert ports is not None,'no free rendezvous ports in task range'
+(runtime/'node-hostfile').write_text(''.join(host+':1\\n' for host in targets))
+readiness=json.loads((runtime/'mpi-bootstrap-readiness.json').read_text())
+env=os.environ.copy();env['HYDRA_LAUNCHER_AUTOFORK']='0';env['LD_LIBRARY_PATH']='/usr/local/mpich-4.1.3/lib:'+env.get('LD_LIBRARY_PATH','')
+command=['/usr/local/mpich-4.1.3/bin/mpirun','-iface',readiness['master_interfaces'][0],'-launcher','ssh','-launcher-exec',str(runtime/'mpi_ssh.py'),'-f',str(runtime/'node-hostfile'),'-ppn','1','-n','8','-genvnone','/work/runtime/runtime_env.sh','python3','/work/runtime/test_node.py',phase,'--master',targets[0],'--port',str(ports[0]),'--tilexr-port',str(ports[1])]
+report={'status':'RUNNING','phase':phase,'master_port':ports[0],'tilexr_port':ports[1],'command':command,'npu_launch_attempted':True}
+marker=runtime/('full-'+phase+'-launch.json');marker.write_text(json.dumps(report,indent=2))
+log=runtime/('full-'+phase+'-launch.log')
+try:
+ with log.open('w') as stream:result=subprocess.run(command,stdout=stream,stderr=subprocess.STDOUT,env=env,timeout=600)
+ report.update(status='EXITED',exit_code=result.returncode)
+except subprocess.TimeoutExpired:report.update(status='TIMED_OUT',exit_code=None,cleanup_required=True)
+marker.write_text(json.dumps(report,indent=2));print(json.dumps(report))
+'''
+        for key, value in {'REMOTE_ROOT': self.remote_root, 'PHASE': phase, 'TARGETS': targets}.items():
+            code = code.replace(key, repr(value))
+        summary_file.write_text(json.dumps(dict(status='RUNNING', phase=phase, npu_launch_attempted=True)))
+        launches = self.call(code, cluster='builder', timeout=630, label=f'full-{phase}-launch')
+        assert len(launches) == 1
+        result = dict(status='FAIL', phase=phase, launch=launches[0],
+            hidden=5120, intermediate_hidden=2304, batch_size=1024, topk=6,
+            experts=384, shared_experts=1, ep=64, op_mode='full', routing='balanced',
+            deepgemm_revision='979aa1f51663b56ead489d59e2debe163c9c0515',
+            tilexr_revision='365cb557d05ffa9d94e5d04b41596d08a3df0385',
+            script_hashes=installed[0]['scripts'], npu_launch_attempted=True)
+        if phase == 'correctness':
+            code = '''import json
+from pathlib import Path
+root=Path(REMOTE_ROOT)/'output/correctness'
+rows=[]
+for path in sorted(root.glob('rank*_tilexr_dispatch.json')):rows.extend(json.loads(path.read_text()))
+print(json.dumps({'records':rows}))
+'''.replace('REMOTE_ROOT', repr(self.remote_root))
+            hosts = self.call(code, timeout=20, label='full-correctness-records')
+            rows = [row for host in hosts for row in host['records']]
+            expected = dict(world_size=64, tokens_per_rank=1024, op_mode='full', rounds=3,
+                dispatch='tilexr-udma-write', combine='tilexr-urma-v0', mte_combine_reference='PASS',
+                finite_output='PASS', repeated_output='PASS', expert_counts='PASS', cleanup_completed=True)
+            passed = [row for row in rows if all(row.get(key) == value for key, value in expected.items())]
+            all_ranks = sorted(row['rank'] for row in passed) == list(range(64))
+            result.update(passed_ranks=len(passed), rank_records=len(rows), all_ranks_present=all_ranks,
+                correctness_basis='三轮输入复用；MTE Combine逐元素一致；有限输出；专家计数和远端发送行数',
+                status='PASS' if all_ranks and launches[0].get('exit_code') == 0 else 'FAIL')
+            (self.state / 'full-correctness-ranks.json').write_text(json.dumps(rows, indent=2))
+        else:
+            result.update(status='CAPTURED' if launches[0].get('exit_code') == 0 else 'FAIL',
+                          statistics_status='NOT_COLLECTED')
+        summary_file.write_text(json.dumps(result, indent=2))
+        return result
+
 
 def main():
     parser = argparse.ArgumentParser()
@@ -445,7 +541,9 @@ def main():
     try:
         phases = {'stage-runtime': operation.stage_runtime, 'prepare-runtime': operation.prepare_runtime,
                   'start-runtime': operation.start_runtime, 'wait-runtime': operation.wait_runtime,
-                  'qualify-hccl': operation.qualify_hccl}
+                  'qualify-hccl': operation.qualify_hccl,
+                  'full-correctness': lambda: operation.run_full('correctness'),
+                  'full-performance': lambda: operation.run_full('performance')}
         result = phases[args['phase']]()
         (operation.state / f"{args['phase']}-result.json").write_text(json.dumps(result, indent=2))
         print(json.dumps(result))
