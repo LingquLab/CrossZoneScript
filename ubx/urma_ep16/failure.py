@@ -41,6 +41,11 @@ for file in sorted(case.glob('rank*/failure-round*.json')):
   'abort_after_batch':row['abort_after_batch'],'core_status_counts':dict(collections.Counter(str(p[2]) for p in cores)),
   'invalid_core_count':len(invalid),'first_invalid_cores':invalid[:4]}
  item=validation[file.parent.name]
+ if 'urma_cqe_errors' in row:
+  errors=row['urma_cqe_errors']
+  item['urma_cqe_error_count']=len(errors)
+  item['urma_cqe_status_counts']=dict(collections.Counter(str(q[7])+'/'+str(q[8]) for q in errors))
+  item['first_urma_cqe_errors']=errors[:2]
  durations=[p[1]-p[0] for p in cores if p[2]!=0 and p[1]>=p[0]]
  if durations:item['error_core_ticks']={'min':min(durations),'max':max(durations)}
  urma=row.get('urma_queues_after_batch',[]);nda=row.get('nda_queues_after_batch',[])
@@ -49,7 +54,7 @@ for file in sorted(case.glob('rank*/failure-round*.json')):
  if nda:
   item['nda_queues']={'count':len(nda),'errors':sum(q[1]!=0 for q in nda),'pending':sum(q[3]!=q[4] for q in nda)}
  if file.parent.name in ('rank0','rank2','rank3','rank8'):
-  item['urma_pending_details']=[[q[0],q[3],q[4],q[5],q[7],q[8],q[9],q[10]] for q in urma if q[3]!=q[4]][:4]
+  item['urma_pending_details']=[[q[0],q[3],q[4],q[5],q[6]] for q in urma if q[3]!=q[4]][:4]
   item['nda_error_details']=[q for q in nda if q[1]!=0][:4]
 active=collections.Counter()
 for path in pathlib.Path('/proc').glob('[0-9]*/cmdline'):
