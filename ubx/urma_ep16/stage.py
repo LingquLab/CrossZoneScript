@@ -1,0 +1,49 @@
+"""Fetch a fixed candidate and dependencies on green, then upload and build on .188."""
+import argparse,hashlib,json,os,re,shlex,shutil,subprocess,tarfile,tempfile
+from pathlib import Path
+HOST='root@90.90.93.188'
+OPTIONS=['-o','BatchMode=yes','-o','ConnectTimeout=12','-o','StrictHostKeyChecking=yes']
+DEPS='/root/ubx-replicate4-rdma-two-groups-bs32-bc995a1-ab-188-79'
+
+def main():
+ p=argparse.ArgumentParser();p.add_argument('--args-file',type=Path,required=True)
+ args=json.loads(p.parse_args().args_file.read_text(encoding='utf-8'));revision=args['revision']
+ assert re.fullmatch('[0-9a-f]{40}',revision)
+ root='/root/ubx-ep16-urma-'+revision[:12]
+ win=Path(os.environ.get('WINDIR','C:/Windows'))/'System32/OpenSSH/ssh.exe'
+ ssh=str(win) if win.exists() else shutil.which('ssh');scp=str(win.with_name('scp.exe')) if win.exists() else shutil.which('scp')
+ log=Path('urma-ep16-stage-'+revision[:12]+'.log')
+ def call(command,timeout=180,payload=None):
+  r=subprocess.run(command,input=payload,capture_output=True,timeout=timeout)
+  with log.open('ab') as out:out.write(r.stdout);out.write(r.stderr)
+  if r.returncode:raise RuntimeError('stage command failed; evidence retained in '+str(log))
+  return r.stdout
+ def remote(command,timeout=120,payload=None):return call([ssh,*OPTIONS,HOST,shlex.join(command)],timeout,payload)
+ state=json.loads(remote(['python3','-c','import pathlib,json,sys;p=pathlib.Path(sys.argv[1]);print(json.dumps({"exists":p.exists(),"status":(p/"build-status.txt").read_text().strip() if (p/"build-status.txt").exists() else None}))',root]))
+ if state['exists']:
+  assert state['status']=='complete 0','existing build must be inspected, not replayed'
+  assert remote(['cat',root+'/build-revision']).decode().strip()==revision
+  print(json.dumps(dict(built=True,revision=revision,root=root,reused=True)));return
+ with tempfile.TemporaryDirectory(prefix='urma-ep16-src-',dir=Path.cwd()) as tmp:
+  work=Path(tmp).resolve();repo=work/'candidate'
+  call(['git','init','--quiet',str(repo)])
+  call(['git','-c','http.https://github.com/.sslVerify=false','-C',str(repo),'fetch','--no-tags','--depth=1','https://github.com/LingquLab/TileXR.git',revision],240)
+  assert call(['git','-C',str(repo),'rev-parse','FETCH_HEAD']).decode().strip()==revision
+  archives=[]
+  target=work/'source.tar.gz';call(['git','-C',str(repo),'archive','--format=tar.gz','-o',str(target),revision],240);archives.append(target)
+  for name,url in [('spdlog','https://github.com/gabime/spdlog.git'),('picojson','https://github.com/kazuho/picojson.git')]:
+   entry=call(['git','-C',str(repo),'ls-tree',revision,'3rdparty/'+name]).decode().split()
+   assert entry[0]=='160000';sha=entry[2];dep=work/name
+   call(['git','init','--quiet',str(dep)])
+   call(['git','-c','http.https://github.com/.sslVerify=false','-C',str(dep),'fetch','--no-tags','--depth=1',url,sha],240)
+   assert call(['git','-C',str(dep),'rev-parse','FETCH_HEAD']).decode().strip()==sha
+   target=work/(name+'.tar.gz');call(['git','-C',str(dep),'archive','--format=tar.gz','-o',str(target),sha]);archives.append(target)
+  bundle=work/'bundle.tar'
+  with tarfile.open(bundle,'w') as out:
+   for path in archives:out.add(path,arcname=path.name)
+  digest=hashlib.sha256(bundle.read_bytes()).hexdigest()
+  remote(['mkdir','-p',root]);call([scp,*OPTIONS,str(bundle),HOST+':'+root+'/bundle.tar'],240)
+  script=Path(__file__).with_name('build.sh').read_bytes().replace(b'\r\n',b'\n')
+  remote(['bash','-s','--',root,revision,digest,DEPS],1400,script)
+ print(json.dumps(dict(built=True,revision=revision,root=root)))
+if __name__=='__main__':main()

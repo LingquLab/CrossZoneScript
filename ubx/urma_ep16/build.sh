@@ -1,0 +1,46 @@
+set -eo pipefail
+root=$1
+revision=$2
+digest=$3
+deps=$4
+exec 3>&1 >"$root/build.log" 2>&1
+phase=extract
+trap 'code=$?; printf "%s %s\n" "$phase" "$code" > "$root/build-status.txt"; exit "$code"' EXIT
+printf '%s  %s\n' "$digest" "$root/bundle.tar" | sha256sum --check --status
+mkdir -p "$root/archives" "$root/source"
+tar -xf "$root/bundle.tar" -C "$root/archives"
+python3 - "$root/archives/source.tar.gz" "$revision" <<'PY'
+import sys,tarfile
+with tarfile.open(sys.argv[1]) as a:assert a.pax_headers['comment']==sys.argv[2]
+PY
+tar -xzf "$root/archives/source.tar.gz" -C "$root/source"
+for name in spdlog picojson; do
+ mkdir -p "$root/source/3rdparty/$name"
+ tar -xzf "$root/archives/$name.tar.gz" -C "$root/source/3rdparty/$name"
+done
+phase=prerequisites
+source /usr/local/Ascend/cann-9.2.T101/set_env.sh
+# Reuse the prior qualification; never launch HCCL again for this environment.
+test -s /root/ubx-hccl-qualification/839f2fe249db2e7dab67/record.json
+test -s "$deps/clock-source/.ubx-clock-revision"
+test -s "$deps/clock-install/include/tilexr_straggler.h"
+phase=runtime-configure
+cmake -S "$root/source" -B "$root/runtime-build" -DCMAKE_BUILD_TYPE=Release \
+ -DBUILD_TESTING=OFF -DTILEXR_BUILD_TESTS=OFF -DTILEXR_BUILD_UNITEST=OFF \
+ -DTILEXR_BUILD_COLLECTIVES=OFF -DTILEXR_BUILD_EP=OFF -DTILEXR_BUILD_DIAGNOSTICS=OFF \
+ -DCMAKE_INSTALL_PREFIX="$root/runtime-install"
+phase=runtime-build
+cmake --build "$root/runtime-build" -j8
+cmake --install "$root/runtime-build"
+phase=dispatch-configure
+cmake -S "$root/source/dispatch/dispatch-release" -B "$root/dispatch-build" \
+ -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF -DUBX_EP_SIZE=16 -DUBX_BUILD_HARDWARE_TESTS=ON \
+ -DTILEXR_INSTALL="$root/runtime-install" -DUBX_BUILD_CLOCK_CALIBRATOR=ON \
+ -DUBX_CLOCK_TILEXR_SOURCE="$deps/clock-source" -DUBX_CLOCK_TILEXR_INSTALL="$deps/clock-install"
+phase=dispatch-build
+cmake --build "$root/dispatch-build" -j8
+phase=fixtures
+python3 "$root/source/dispatch/dispatch-release/testcase/generate_cases.py" --mode ep16 --output "$root/fixtures"
+printf '%s\n' "$revision" > "$root/build-revision"
+phase=complete
+printf '{"built":true}\n' >&3
