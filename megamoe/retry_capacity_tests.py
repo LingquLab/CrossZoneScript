@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # 功能：核对容量适配部署，归档上次注册边界失败证据，继续既定64卡正确性与性能测试。
 # 资源：只整理本任务证据；复用 HCCL 资格认证，等待设备空闲，不停止其他负载。
-import argparse,json
+import argparse,json,time
 from pathlib import Path
 from pod_ops import Operations
 
@@ -56,8 +56,20 @@ print(json.dumps(dict(ready=True,source_patches=metadata['source_patches'],old_e
             source=op.state/name;target=archive/name
             if source.exists():assert not target.exists();source.rename(target)
         marker.write_text(json.dumps(dict(source_patches=deployed['source_patches'],ready_hosts=8),indent=2))
+    if args.get('wait_before_poll'):
+        time.sleep(60)
     result=op.finish_tests()
-    (op.state/'capacity-tests-result.json').write_text(json.dumps(result,indent=2));print(json.dumps(result))
+    (op.state/'capacity-tests-result.json').write_text(json.dumps(result,indent=2))
+    if result.get('stage')=='waiting-for-idle':
+        devices=[device for host in result['occupancy'] for device in host['devices']]
+        display=dict(stage='waiting-for-idle',next_phase=result['next_phase'],
+            checked_at_utc=max(host['checked_at_utc'] for host in result['occupancy']),
+            requested_devices=len(devices),idle_devices=sum(d['state']=='idle' for d in devices),
+            busy_devices=sum(d['state']=='busy' for d in devices),
+            owned_processes=sum(d.get('owned_processes',0) for d in devices),
+            retry_after_seconds=60,npu_workload_started=False)
+    else:display=result
+    print(json.dumps(display))
     if result.get('status') in ('FAIL','BLOCKED','TIMED_OUT'):raise SystemExit(1)
 
 
