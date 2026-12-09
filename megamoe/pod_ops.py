@@ -117,6 +117,64 @@ print(json.dumps(dict(wheel_installed=True,extension=str(extension),missing_libr
         assert len(reports) == 8
         return dict(stage='runtime-staged', bundle=bundle, hosts=reports, tests_started=False)
 
+    def prepare_runtime(self):
+        probe = '''import importlib.util,json,os,pathlib,subprocess,sys
+root=pathlib.Path('/work/output');env=os.environ.copy()
+libraries=[str(pathlib.Path(importlib.util.find_spec(name).origin).parent/'lib') for name in ('torch','torch_npu')]
+env['LD_LIBRARY_PATH']=':'.join(libraries+['/usr/local/mpich-4.1.3/lib',env.get('LD_LIBRARY_PATH','')])
+env['PYTHONPATH']=str(root/'python')
+extension=next((root/'python/deep_gemm').glob('_C*.so'))
+missing={}
+for name,path in [('deep_gemm',extension),('hccl_test',pathlib.Path('/opt/hccl_test/bin/all_reduce_test'))]:
+ result=subprocess.run(['ldd',str(path)],capture_output=True,text=True,env=env,timeout=10)
+ missing[name]=[s.strip() for s in result.stdout.splitlines() if 'not found' in s]
+code='import json,torch,torch_npu,deep_gemm; print(json.dumps(dict(version=deep_gemm.__version__,module=deep_gemm.__file__)))'
+result=subprocess.run([sys.executable,'-c',code],capture_output=True,text=True,env=env,timeout=30)
+report=dict(missing_libraries=missing,import_exit=result.returncode)
+if result.returncode==0:report['import']=json.loads(result.stdout)
+else:report['diagnostics']=[s[:350] for s in result.stderr.splitlines() if 'Error' in s or 'not found' in s][-4:]
+print(json.dumps(report))
+'''
+        code = '''import hashlib,json,shutil,subprocess
+from pathlib import Path
+work=Path(REMOTE_ROOT);runtime=work/'runtime';runtime.mkdir(exist_ok=True)
+raw=runtime/'rootinfo-host.json';rootinfo=runtime/'rootinfo.json'
+report={'tests_started':False,'npu_devices_requested':False}
+if not raw.is_file():
+ command=shutil.which('mindcluster-tools');assert command
+ result=subprocess.run([command,'rootinfo','--output',str(raw)],capture_output=True,text=True,timeout=35)
+ (runtime/'rootinfo-generation.log').write_text(result.stdout+'\\n'+result.stderr)
+ report['rootinfo_generation_exit']=result.returncode
+else:report['rootinfo_generation_exit']=0;report['rootinfo_reused']=True
+if raw.is_file() and report['rootinfo_generation_exit']==0:
+ data=json.loads(raw.read_text());topology=Path(data['topo_file_path']);assert topology.is_file()
+ target=runtime/'topology.json';shutil.copyfile(topology,target)
+ data['topo_file_path']='/work/runtime/topology.json'
+ rootinfo.write_text(json.dumps(data,indent=2))
+ report['rootinfo_sha256']=hashlib.sha256(rootinfo.read_bytes()).hexdigest()
+ report['topology_sha256']=hashlib.sha256(target.read_bytes()).hexdigest()
+ report['rootinfo_ready']=True
+else:report['rootinfo_ready']=False
+mpi=Path('/usr/local/mpich-4.1.3');test=Path('/usr/local/Ascend/cann-9.3.0/tools/hccl_test')
+assert (mpi/'bin/mpirun').is_file() and (test/'bin/all_reduce_test').is_file()
+name='megamoe-runtime-check-a7'
+command=['docker','run','--rm','--name',name,'--runtime=runc','--network=none','-e','ASCEND_VISIBLE_DEVICES=void','-v',str(work)+':/work','-v','/usr/local/Ascend/driver:/usr/local/Ascend/driver:ro','-v',str(mpi)+':'+str(mpi)+':ro','-v',str(test)+':/opt/hccl_test:ro',IMAGE,'bash','-c','source /usr/local/Ascend/ascend-toolkit/set_env.sh >/dev/null 2>&1 || source /usr/local/Ascend/ascend-toolkit/latest/set_env.sh >/dev/null 2>&1; export LD_LIBRARY_PATH=/work/output/compiler-runtime:/usr/local/Ascend/driver/lib64:/usr/local/Ascend/driver/lib64/common:/usr/local/Ascend/driver/lib64/driver:${LD_LIBRARY_PATH}; exec python3 -c "$1"','bash',PROBE]
+try:
+ result=subprocess.run(command,capture_output=True,text=True,timeout=65)
+ (runtime/'cpu-import.log').write_text(result.stdout+'\\n'+result.stderr)
+ report['cpu_probe_exit']=result.returncode
+ if result.returncode==0:report['cpu_probe']=json.loads(result.stdout)
+ else:report['cpu_diagnostics']=[s[:300] for s in result.stderr.splitlines() if 'Error' in s][-3:]
+except subprocess.TimeoutExpired:
+ subprocess.run(['docker','stop','--time','5',name],capture_output=True,timeout=20);report['cpu_probe_timed_out']=True
+(runtime/'prepare.json').write_text(json.dumps(report,indent=2));print(json.dumps(report))
+'''
+        for key, value in {'REMOTE_ROOT': self.remote_root, 'IMAGE': self.image, 'PROBE': probe}.items():
+            code = code.replace(key, repr(value))
+        reports = self.call(code, timeout=140, label='runtime-prepare-all8')
+        assert len(reports) == 8
+        return dict(stage='runtime-preparation-observed', hosts=reports, tests_started=False)
+
 
 def main():
     parser = argparse.ArgumentParser()
@@ -125,9 +183,9 @@ def main():
     args = json.loads(options.args_file.read_text(encoding='utf-8-sig'))
     operation = Operations(args)
     try:
-        assert args['phase'] == 'stage-runtime'
-        result = operation.stage_runtime()
-        (operation.state / 'runtime-stage-result.json').write_text(json.dumps(result, indent=2))
+        phases = {'stage-runtime': operation.stage_runtime, 'prepare-runtime': operation.prepare_runtime}
+        result = phases[args['phase']]()
+        (operation.state / f"{args['phase']}-result.json").write_text(json.dumps(result, indent=2))
         print(json.dumps(result))
     except Exception as error:
         result = dict(phase=args['phase'], error_type=type(error).__name__, diagnostic=str(error)[:200])
