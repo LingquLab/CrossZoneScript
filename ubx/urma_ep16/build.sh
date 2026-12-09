@@ -3,6 +3,7 @@ root=$1
 revision=$2
 digest=$3
 deps=$4
+qualification=${5-/root/ubx-hccl-qualification/839f2fe249db2e7dab67/record.json}
 exec 3>&1 >"$root/build.log" 2>&1
 phase=extract
 trap 'code=$?; printf "%s %s\n" "$phase" "$code" > "$root/build-status.txt"; exit "$code"' EXIT
@@ -20,8 +21,9 @@ for name in spdlog picojson; do
 done
 phase=prerequisites
 source /usr/local/Ascend/cann-9.2.T101/set_env.sh
-# Reuse the prior qualification; never launch HCCL again for this environment.
-test -s /root/ubx-hccl-qualification/839f2fe249db2e7dab67/record.json
+# A build uses no NPU; a new host may still be locating its qualification.
+# The test runner must require a matching retained record before any NPU launch.
+if [ -n "$qualification" ]; then test -s "$qualification"; fi
 test -s "$deps/clock-source/.ubx-clock-revision"
 test -s "$deps/clock-install/include/tilexr_straggler.h"
 phase=runtime-configure

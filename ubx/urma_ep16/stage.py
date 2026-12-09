@@ -1,4 +1,4 @@
-"""Fetch a fixed candidate and dependencies on green, then upload and build on .188."""
+"""Fetch a fixed candidate and dependencies on green, then upload and build on the selected host."""
 import argparse,hashlib,json,os,re,shlex,shutil,subprocess,tarfile,tempfile
 from pathlib import Path
 HOST='root@90.90.93.188'
@@ -9,6 +9,9 @@ def main():
  p=argparse.ArgumentParser();p.add_argument('--args-file',type=Path,required=True)
  args=json.loads(p.parse_args().args_file.read_text(encoding='utf-8'));revision=args['revision']
  assert re.fullmatch('[0-9a-f]{40}',revision)
+ host=args.get('host',HOST);assert host in ('root@90.90.93.188','root@90.90.93.84')
+ deps=args.get('deps',DEPS)
+ qualification=args.get('qualification','/root/ubx-hccl-qualification/839f2fe249db2e7dab67/record.json')
  root='/root/ubx-ep16-urma-'+revision[:12]
  win=Path(os.environ.get('WINDIR','C:/Windows'))/'System32/OpenSSH/ssh.exe'
  ssh=str(win) if win.exists() else shutil.which('ssh');scp=str(win.with_name('scp.exe')) if win.exists() else shutil.which('scp')
@@ -18,12 +21,12 @@ def main():
   with log.open('ab') as out:out.write(r.stdout);out.write(r.stderr)
   if r.returncode:raise RuntimeError('stage command failed; evidence retained in '+str(log))
   return r.stdout
- def remote(command,timeout=120,payload=None):return call([ssh,*OPTIONS,HOST,shlex.join(command)],timeout,payload)
+ def remote(command,timeout=120,payload=None):return call([ssh,*OPTIONS,host,shlex.join(command)],timeout,payload)
  state=json.loads(remote(['python3','-c','import pathlib,json,sys;p=pathlib.Path(sys.argv[1]);print(json.dumps({"exists":p.exists(),"status":(p/"build-status.txt").read_text().strip() if (p/"build-status.txt").exists() else None}))',root]))
  if state['exists']:
   assert state['status']=='complete 0','existing build must be inspected, not replayed'
   assert remote(['cat',root+'/build-revision']).decode().strip()==revision
-  print(json.dumps(dict(built=True,revision=revision,root=root,reused=True)));return
+  print(json.dumps(dict(built=True,revision=revision,root=root,host=host,reused=True)));return
  with tempfile.TemporaryDirectory(prefix='urma-ep16-src-',dir=Path.cwd()) as tmp:
   work=Path(tmp).resolve();repo=work/'candidate'
   call(['git','init','--quiet',str(repo)])
@@ -42,8 +45,8 @@ def main():
   with tarfile.open(bundle,'w') as out:
    for path in archives:out.add(path,arcname=path.name)
   digest=hashlib.sha256(bundle.read_bytes()).hexdigest()
-  remote(['mkdir','-p',root]);call([scp,*OPTIONS,str(bundle),HOST+':'+root+'/bundle.tar'],240)
+  remote(['mkdir','-p',root]);call([scp,*OPTIONS,str(bundle),host+':'+root+'/bundle.tar'],240)
   script=Path(__file__).with_name('build.sh').read_bytes().replace(b'\r\n',b'\n')
-  remote(['bash','-s','--',root,revision,digest,DEPS],1400,script)
- print(json.dumps(dict(built=True,revision=revision,root=root)))
+  remote(['bash','-s','--',root,revision,digest,deps,qualification],1400,script)
+ print(json.dumps(dict(built=True,revision=revision,root=root,host=host)))
 if __name__=='__main__':main()
