@@ -32,7 +32,8 @@ def summary(values):
 
 reports=[]
 for case in state['cases']:
-    if case['revision']!=candidate or case['profile_mode']!='full': continue
+    if case['profile_mode']!='full': continue
+    revision=case['revision']
     bs=case['bs'];collection=Path(case['collection'])
     snapshots={}
     for rank in range(32):
@@ -41,7 +42,7 @@ for case in state['cases']:
         last=records[-1];assert last['round']==59
         models=json.loads((directory/'clock-models.json').read_text(encoding='utf-8'))
         trace=json.loads((directory/'dispatch.last.trace.json').read_text(encoding='utf-8'))
-        assert trace['metadata']['revision']==candidate and trace['metadata']['round']==59
+        assert trace['metadata']['revision']==revision and trace['metadata']['round']==59
         origin=min(core['start'] for core in last['cores'])
         events={}
         for event in trace['traceEvents']:
@@ -57,15 +58,19 @@ for case in state['cases']:
     def window(rank,core,name):
         start,end=snapshots[rank]['events'][core,name]
         return dict(start_us=round(time_us(start),3),end_us=round(time_us(end),3),duration_us=round(float((end-start)/Decimal(1000)),3))
-    senders=[];bounds=[]
+    senders=[];bounds=[];local_issues=[];peer_ready=[];remote_completed=[]
     for source in range(32):
         if source//16!=target//16:
             core=40+target%16
             senders.append(dict(source=source,**window(source,core,'count_rdma_send')))
             writer,worker=source,target%16
+            remote_completed.append(dict(source=source,time_us=window(source,core,'count_all_wait')['start_us']))
         else:
             worker=next(w for w in range(16) if count_destination(source%16,w)==target%16)
             writer=source if worker<10 else source^2
+            local_issues.append(dict(source=source,time_us=window(source,40+worker,'count_local_publish')['end_us']))
+            if worker>=10:
+                peer_ready.append(dict(source=source,writer_rank=writer,writer_core=40+worker,time_us=window(writer,40+worker,'count_peer_wait')['end_us']))
         start=snapshots[writer]['events'][40+worker,'count_all_wait'][0]
         bounds.append(dict(source=source,writer_rank=writer,writer_core=40+worker,time_us=round(time_us(start),3)))
     groups=[]
@@ -75,12 +80,26 @@ for case in state['cases']:
             end=summary([r['end_us'] for r in rows]),duration=summary([r['duration_us'] for r in rows])))
     remote_latest=max(senders,key=lambda r:r['end_us'])
     latest_bound=max(bounds,key=lambda r:r['time_us'])
-    reports.append(dict(bs=bs,rank=target,reference='rank0 first core entry; frozen clock models',
+    worst=[dict(rank=rank,core=core,**window(rank,core,'count_all_wait')) for rank in range(32) for core in range(24,56)]
+    worst.sort(key=lambda row:row['duration_us'],reverse=True)
+    reports.append(dict(revision=revision,bs=bs,rank=target,worst_waiters=worst[:2],
+        latest_local_publication=max(local_issues,key=lambda r:r['time_us']),
+        latest_local_peer_ready=max(peer_ready,key=lambda r:r['time_us']),
+        latest_remote_sender_receiver_entry=max(remote_completed,key=lambda r:r['time_us']),reference='rank0 first core entry; frozen clock models',
         remote_cnt_submission_end=summary([r['end_us'] for r in senders]),latest_remote_submission=remote_latest,
         sender_exchange_complete_upper_bound=latest_bound,
         receiver_groups=groups,rank0_aiv24=window(0,24,'count_all_wait'),rank0_aiv40=window(0,40,'count_all_wait')))
-result=dict(source='saved candidate full-profile round59 traces only',new_tests_run=False,cases=reports,
+result=dict(source='saved baseline/candidate full-profile round59 traces only',new_tests_run=False,cases=reports,
     caveat='submission is not remote arrival; sender exchange completion is a conservative bound; individual CNT flag observations are not recorded')
 (namespace/'saved-count-wait-analysis.json').write_text(json.dumps(result,indent=2),encoding='utf-8')
-output=json.dumps(result,separators=(',',':'));assert len(output.encode())<6200
+compact=[]
+for row in reports:
+    compact.append(dict(revision=row['revision'][:7],bs=row['bs'],rank0_remote_submit_end_us=
+        [row['remote_cnt_submission_end']['min_us'],row['remote_cnt_submission_end']['max_us']],
+        rank0_latest_local_publication=row['latest_local_publication'],
+        rank0_latest_local_peer_ready=row['latest_local_peer_ready'],
+        rank0_latest_remote_sender_receiver_entry=row['latest_remote_sender_receiver_entry'],
+        rank0_aiv24=row['rank0_aiv24'],rank0_aiv40=row['rank0_aiv40'],worst_waiters=row['worst_waiters']))
+output=json.dumps(dict(new_tests_run=False,reference='frozen model time relative to rank0 first core entry',cases=compact,
+    caveat=result['caveat']),separators=(',',':'));assert len(output.encode())<6500
 print(output)
