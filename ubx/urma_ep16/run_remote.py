@@ -19,6 +19,29 @@ def identity(pid):
  try:return (Path('/proc')/str(pid)/'stat').read_text().rsplit(') ',1)[1].split()[19]
  except (FileNotFoundError,ProcessLookupError):return None
 
+def stop_observed_supervisor():
+ # Target only the test supervisor observed in the saved occupancy evidence.
+ expected_pid,expected_start,expected_name=2353082,'49497877','aclshmem_unitte'
+ if identity(expected_pid)!=expected_start:return {'supervisor_term_sent':0,'supervisor_kill_sent':0}
+ stat=(Path('/proc')/str(expected_pid)/'stat').read_text()
+ assert stat.split(' (',1)[1].rsplit(') ',1)[0]==expected_name
+ related=False
+ for child in all_occupants():
+  current=child
+  for _ in range(5):
+   if current==expected_pid:related=True;break
+   if current<=1:break
+   try:current=int((Path('/proc')/str(current)/'stat').read_text().rsplit(') ',1)[1].split()[1])
+   except (FileNotFoundError,ProcessLookupError):break
+ assert related,'observed supervisor no longer owns an NPU occupant'
+ report={'supervisor_term_sent':0,'supervisor_kill_sent':0}
+ for sig,label in [(signal.SIGTERM,'supervisor_term_sent'),(signal.SIGKILL,'supervisor_kill_sent')]:
+  if identity(expected_pid)!=expected_start:break
+  try:os.kill(expected_pid,sig);report[label]+=1
+  except ProcessLookupError:break
+  time.sleep(2)
+ return report
+
 def release():
  counts={'term_sent':0,'kill_sent':0}
  for _ in range(5):
@@ -66,7 +89,8 @@ def main():
  os.environ['TILEXR_UDMA_USE_PEER_MEM']='0'
  nics=[f'hrn5_{device//2}' for device in range(16)]
  assert all((Path('/sys/class/infiniband')/nic).exists() for nic in set(nics))
- mark('cleanup');cleanup['before_calibration']=release()
+ mark('cleanup');cleanup['observed_supervisor']=stop_observed_supervisor()
+ cleanup['before_calibration']=release()
  (root/(label+'-cleanup.json')).write_text(json.dumps(cleanup))
  mark('port selection');port=available_port()
  release_dir=root/'source/dispatch/dispatch-release';sys.path.insert(0,str(release_dir/'tests/hardware'))
