@@ -66,8 +66,20 @@ def device_state(device):
         valid = p.returncode == 0 and named and int(named.group(1)) == device
         valid = valid and bool(pids or 'No process in device.' in p.stdout)
         own = sum(own_process(pid) for pid in pids)
+        processes=[]
+        for pid in pids:
+            proc=Path('/proc')/str(pid)
+            item=dict(pid=pid,exists=proc.exists())
+            try:
+                argv=(proc/'cmdline').read_bytes().split(b'\0')
+                env=(proc/'environ').read_bytes().split(b'\0')
+                item.update(program=Path(argv[0].decode(errors='replace')).name if argv else '',
+                            task_tag=('TILEXR_TEST_RUN_ID='+run_id).encode() in env,
+                            test_path=any(str(root).encode() in part for part in argv))
+            except OSError:item['metadata_read']='UNAVAILABLE'
+            processes.append(item)
         return dict(device=device, state=('busy' if pids else 'idle') if valid else 'unknown',
-                    own=own, foreign=len(pids) - own)
+                    own=own, foreign=len(pids) - own,processes=processes,probe_exit=p.returncode)
     except (OSError, subprocess.TimeoutExpired):
         return dict(device=device, state='unknown', own=0, foreign=0)
 
@@ -357,7 +369,10 @@ try:
                         if process.poll() is not None:
                             break
                         rows = occupancy()
+                        snapshot=dict(updated_at=time.strftime('%Y-%m-%dT%H:%M:%SZ',time.gmtime()),devices=rows)
+                        (host_root/(attempt+'-occupancy.json')).write_text(json.dumps(snapshot))
                         if any(x['state'] == 'unknown' or x['foreign'] for x in rows):
+                            report['occupancy_at_stop']=snapshot
                             reason = 'FOREIGN_PROCESS_OR_UNKNOWN_OCCUPANCY'
                             break
                         if time.monotonic() >= next_harvest:
