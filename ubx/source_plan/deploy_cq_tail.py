@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 import re
 import subprocess
+import sys
 
 parser=argparse.ArgumentParser();parser.add_argument('--args-file',type=Path,required=True)
 cfg=json.loads(parser.parse_args().args_file.read_text(encoding='utf-8'))
@@ -71,7 +72,7 @@ state.update(results=results,status='EXITED',stage='build-finished' if all(r['ex
 assert all(r['exit']==0 for r in results),'Inspect retained deployment diagnostics'
 def phase(name,entry,args,timeout):
  args_file=n/(name+'-args.json');args_file.write_text(json.dumps(args),encoding='utf-8')
- p=subprocess.run(['python',str(Path(__file__).with_name(entry)),'--args-file',str(args_file)],capture_output=True,timeout=timeout)
+ p=subprocess.run([sys.executable,str(Path(__file__).with_name(entry)),'--args-file',str(args_file)],capture_output=True,timeout=timeout)
  (n/(name+'.stdout')).write_bytes(p.stdout);(n/(name+'.stderr')).write_bytes(p.stderr)
  (n/'launch-stage.json').write_text(json.dumps(dict(stage=name,exit=p.returncode)),encoding='utf-8')
  assert p.returncode==0,name+' failed; inspect saved evidence'
