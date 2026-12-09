@@ -70,7 +70,10 @@ shutil.copytree(old/'source',root/'source',ignore=shutil.ignore_patterns('.git',
 # SDK只读复用，不改变已经验证过的任务副本。
 (root/'install').symlink_to(old/'install',target_is_directory=True)
 for name in ('env.sh','rootinfo.watch.json','cluster-ready-node.json'):
- text=(old/name).read_text().replace(str(old),str(root))
+ text=(old/name).read_text()
+ if name=='env.sh':text=text.replace(str(old/'install'),str(root/'install'))
+ if name=='cluster-ready-node.json':
+  ready=json.loads(text);ready['root']=str(root);text=json.dumps(ready,indent=2)
  (root/name).write_text(text)
 (root/'build/urma_sgl').mkdir(parents=True)
 (root/'results').mkdir()
