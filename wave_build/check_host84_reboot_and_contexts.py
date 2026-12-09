@@ -2,17 +2,21 @@
 import ast,json,runpy,subprocess,time
 from pathlib import Path
 HERE=Path(__file__).resolve().parent
-ssh=runpy.run_path(str(HERE.parent/'step1/transport.py'))['find_ssh']('90.90.93.84')
-old='65f55791-9a6e-4e07-8c26-f4228cdb768e';deadline=time.monotonic()+900;new=None;attempts=0
+find_ssh=runpy.run_path(str(HERE.parent/'step1/transport.py'))['find_ssh']
+ssh=None
+old='65f55791-9a6e-4e07-8c26-f4228cdb768e';deadline=time.monotonic()+600;new=None;attempts=0
 while time.monotonic()<deadline:
  attempts+=1
- try:q=subprocess.run([*ssh,'cat /proc/sys/kernel/random/boot_id'],capture_output=True,text=True,timeout=20)
- except subprocess.TimeoutExpired:q=None
+ try:
+  if ssh is None:ssh=find_ssh('90.90.93.84')
+  q=subprocess.run([*ssh,'cat /proc/sys/kernel/random/boot_id'],capture_output=True,text=True,timeout=20)
+ except (subprocess.TimeoutExpired,RuntimeError):q=None
+ if q is None or q.returncode!=0:ssh=None
  if q is not None and q.returncode==0:
   value=q.stdout.strip()
   if len(value)==36 and value!=old:new=value;break
  time.sleep(30)
-assert new is not None,'No changed boot ID observed in 15 minutes; do not reissue reboot'
+assert new is not None,'No changed boot ID observed within the bounded reconnect window; do not reissue reboot'
 Path('reboot-confirmation.json').write_text(json.dumps(dict(host='90.90.93.84',old_boot_id=old,new_boot_id=new,attempts=attempts)))
 tree=ast.parse((HERE/'probe_host84_device_contexts.py').read_text())
 code=next(ast.literal_eval(n.value) for n in tree.body if isinstance(n,ast.Assign) and any(isinstance(t,ast.Name) and t.id=='CODE' for t in n.targets))
