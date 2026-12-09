@@ -88,12 +88,18 @@ MEMORY_LOOP = '''            // 循环槽仅在复用时等待MTE3，允许下�
             Sync<HardEvent::MTE3_S>();'''
 
 
+def baseline_bytes(data, expected, name):
+    # Windows导出的CRLF与Git里的LF代表同一源码；其他字节差异仍拒绝。
+    normal = data.replace(b'\r\n', b'\n')
+    assert hashlib.sha256(normal).hexdigest() == expected, 'BASE_SOURCE_CHANGED: ' + name
+    return normal
+
+
 def transform(bench):
     bench = Path(bench)
     texts = {}
     for name, expected in BASE_HASHES.items():
-        data = (bench / name).read_bytes()
-        assert hashlib.sha256(data).hexdigest() == expected, 'BASE_SOURCE_CHANGED: ' + name
+        data = baseline_bytes((bench / name).read_bytes(), expected, name)
         texts[name] = data.decode()
     plan = texts['host/plan.cpp']
     first = plan.index('    if (c.IsMeshMixed() || (c.allTraffic && c.meshMem)) {')

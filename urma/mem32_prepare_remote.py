@@ -35,7 +35,16 @@ def main():
     assert json.loads((BASE / 'cluster.json').read_text())['deployment_id'] == CONFIG['previous_deployment_id']
     HOME.mkdir(exist_ok=True)
     receipt = HOME / 'prepare.json'
-    assert not receipt.exists(), 'INSPECT_PREVIOUS_PREPARATION_BEFORE_REPLAY'
+    resume = CONFIG.get('resume_after_line_endings') is True
+    if resume:
+        previous=json.loads(receipt.read_text())
+        assert previous['status']=='FAIL' and previous['npu_test_run'] is False
+        assert previous['reason']=='AssertionError:BASE_SOURCE_CHANGED: host/plan.cpp'
+        assert len(previous['isolated_nodes'])==8 and all(n.get('status')=='PASS' for n in previous['isolated_nodes'])
+        assert not (HOME/'prepare.before-lf-fix.json').exists(),'RESUME_ALREADY_ATTEMPTED'
+        (HOME/'prepare.before-lf-fix.json').write_bytes(receipt.read_bytes())
+    else:
+        assert not receipt.exists(), 'INSPECT_PREVIOUS_PREPARATION_BEFORE_REPLAY'
     report = dict(status='PREPARING', baseline_revision=REVISION, npu_test_run=False,
                   implementation='mem32-ring8', selected_cases=CONFIG['selected_cases'])
     def save():
@@ -64,6 +73,15 @@ def main():
             source = r'''
 import hashlib,json,pathlib,shutil
 old=pathlib.Path(OLD);root=pathlib.Path(ROOT)
+if RESUME:
+ assert root.is_dir() and (root/'install').resolve()==(old/'install').resolve()
+ assert not any(p.is_file() for p in (root/'results').rglob('*')),'UNEXPECTED_PREVIOUS_EXECUTION'
+ for name,expected in HASHES.items():
+  for parent in (old,root):
+   data=(parent/'source/tools/urma_coalesce_bench'/name).read_bytes().replace(b'\r\n',b'\n')
+   assert hashlib.sha256(data).hexdigest()==expected,'RESUME_SOURCE_CHANGED'
+ print(json.dumps(dict(node=NODE,status='PASS',npu_test_run=False,reused_isolated_directory=True)))
+ raise SystemExit(0)
 assert not root.exists(),'CANDIDATE_ALREADY_PRESENT'
 root.mkdir(parents=True)
 shutil.copytree(old/'source',root/'source',ignore=shutil.ignore_patterns('.git','__pycache__','*.pyc'))
@@ -79,7 +97,8 @@ for name in ('env.sh','rootinfo.watch.json','cluster-ready-node.json'):
 (root/'results').mkdir()
 print(json.dumps(dict(node=NODE,status='PASS',npu_test_run=False)))
 '''
-            fields = dict(OLD=str(OLD), ROOT=str(ROOT), NODE=node)
+            from mem32_overlay import BASE_HASHES
+            fields = dict(OLD=str(OLD), ROOT=str(ROOT), NODE=node, RESUME=resume, HASHES=BASE_HASHES)
             return transport.call(node, '\n'.join(k+'='+repr(v) for k,v in fields.items())+'\n'+source, 120, 'mem32-isolate')
         with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
             report['isolated_nodes'] = list(pool.map(initialise, range(8)))

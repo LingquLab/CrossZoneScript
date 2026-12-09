@@ -1,13 +1,19 @@
 """核对单例选择、源码基线保护与控制器筛选，设备正确性仍由实机payload校验确认。"""
 import json
+import hashlib
 from pathlib import Path
 import tempfile
 import unittest
-from mem32_overlay import select_case,transform
+from mem32_overlay import baseline_bytes,select_case,transform
 from pod_prepare_mem32_canary import CASE,single_case_controller
 
 
 class Mem32Tests(unittest.TestCase):
+    def test_accepts_only_line_ending_differences(self):
+        source=b'first\nsecond\n';expected=hashlib.sha256(source).hexdigest()
+        self.assertEqual(baseline_bytes(source.replace(b'\n',b'\r\n'),expected,'test'),source)
+        with self.assertRaisesRegex(AssertionError,'BASE_SOURCE_CHANGED'):
+            baseline_bytes(b'other\r\nsecond\r\n',expected,'test')
     def test_matrix_selection(self):
         cases=json.loads(Path(__file__).with_name('nightly_cases.json').read_text())['cases']
         selected=[c for c in cases if c.get('native_suite')!='burst' and select_case(c)]

@@ -59,7 +59,7 @@ print(json.dumps(report))
     files={name:Path(__file__).with_name(name).read_text() for name in names}
     files['pod_run_grouped_nightly.py']=single_case_controller(files['pod_run_grouped_nightly.py'])
     fields=dict(previous_deployment_id='56a19fce20ed877a8a634622a8aa596dd656e6f389404e34c77bee0f3a6a919c',
-                selected_cases=[CASE],files=files)
+                selected_cases=[CASE],files=files,resume_after_line_endings=args.get('resume_after_line_endings',False))
     body=Path(__file__).with_name('mem32_prepare_remote.py').read_text()
     row=transport.call(0,'CONFIG='+repr(fields)+'\n'+body,800,'mem32-prepare')
     (work/'summary.json').write_text(json.dumps(row,indent=2))
