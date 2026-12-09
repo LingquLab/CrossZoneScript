@@ -1,0 +1,37 @@
+"""Sample NPU process IDs privately; export counts, not other process identities."""
+import concurrent.futures,re,subprocess,time
+from pathlib import Path
+
+def observe_processes(owner):
+    def descendants():
+        rows={};identities={}
+        for p in Path('/proc').iterdir():
+            if not p.name.isdigit():continue
+            try:lines=(p/'status').read_text().splitlines()
+            except (OSError,ProcessLookupError):continue
+            parent=next((s.split()[1] for s in lines if s.startswith('PPid:')),None)
+            aliases=next((s.split()[1:] for s in lines if s.startswith('NSpid:')),[])
+            rows[int(p.name)]=int(parent) if parent else -1
+            identities[int(p.name)]={int(p.name),*(int(x) for x in aliases)}
+        own={owner};changed=True
+        while changed:
+            new={pid for pid,parent in rows.items() if parent in own};changed=not new<=own;own.update(new)
+        return set().union(*(identities.get(pid,{pid}) for pid in own))
+    before=descendants()
+    def probe(device):
+        try:q=subprocess.run(['npu-smi','info','-t','proc-mem','-i',str(device)],capture_output=True,text=True,timeout=5)
+        except (OSError,subprocess.TimeoutExpired):return device,set(),False
+        pids={int(x) for x in re.findall(r'Process id\s*:\s*(\d+)',q.stdout,re.I)}
+        recognized=q.returncode==0 and (bool(pids) or re.search(r'NPU ID\s*:\s*'+str(device)+r'\b',q.stdout))
+        return device,pids,bool(recognized)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=16) as pool:rows=list(pool.map(probe,range(16)))
+    own=before|descendants()
+    return dict(monotonic=time.monotonic(),owner_pid=owner,device_processes={str(d):sorted(pids) for d,pids,ok in rows},unclassified_devices=[d for d,pids,ok in rows if pids-own],unrecognized_devices=[d for d,pids,ok in rows if not ok])
+
+def record_observation(root,state,owner):
+    import json
+    sample=observe_processes(owner)
+    with (root/'private-process-observations.jsonl').open('a') as f:f.write(json.dumps(sample)+'\n')
+    summary=state.setdefault('process_observation',dict(samples=0,unclassified_devices=[],unrecognized_devices=[]))
+    summary['samples']+=1
+    for key in ['unclassified_devices','unrecognized_devices']:summary[key]=sorted(set(summary[key])|set(sample[key]))
