@@ -13,7 +13,7 @@ for directory,suffix in [('fixed-graph-evidence-v8','graph-evidence-v8'),('fixed
   except ValueError:
    if attempt==2:raise
    time.sleep(.1)
- entry.update({k:receipt.get(k) for k in ('status','stage','error','previous_v8_status')});entry['cases']=[]
+ entry.update({k:(str(receipt[k])[:500] if k=='error' and receipt.get(k) else receipt.get(k)) for k in ('status','stage','error','previous_v8_status')});entry['cases']=[]
  for row in receipt.get('cases',[]):
   brief={k:row.get(k) for k in ('variant','batch','status','exit_code','elapsed_seconds','clock_acceptance','profiling_enabled') if k in row}
   if row.get('status')=='RUNNING':
@@ -28,7 +28,7 @@ for directory,suffix in [('fixed-graph-evidence-v8','graph-evidence-v8'),('fixed
     except ValueError:continue
    else:continue
    phases[last.get('phase','unknown')]+=1
-   if last.get('phase')=='failed' and len(failures)<2:failures.append({k:last.get(k) for k in ('rank','failed_phase','error')})
+   if last.get('phase')=='failed' and len(failures)<2:failures.append({k:(str(last.get(k))[:500] if k=='error' else last.get(k)) for k in ('rank','failed_phase','error')})
   brief['rank_phases']=dict(phases);brief['failure_examples']=failures
   if row.get('status')=='FAIL':
    stderr=case/'stderr.log'
@@ -44,7 +44,9 @@ for directory,suffix in [('fixed-graph-evidence-v8','graph-evidence-v8'),('fixed
     if idx is not None:brief['primary_trace']='\n'.join(lines[idx:idx+32])[:3800]
   entry['cases'].append(brief)
  result['runs'].append(entry)
-print(json.dumps(result,separators=(',',':')))
+output=json.dumps(result,separators=(',',':'))
+assert len(output.encode())<30000, 'Compact report exceeds its 30KB budget'
+print(output)
 '''
 p=subprocess.run([*find_ssh('90.90.93.184'),'python3 -'],input=REMOTE,capture_output=True,text=True,timeout=90)
 if p.returncode:raise RuntimeError(p.stderr[-400:])
