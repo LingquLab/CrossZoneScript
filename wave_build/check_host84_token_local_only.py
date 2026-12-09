@@ -3,7 +3,7 @@ import runpy,subprocess,json
 from pathlib import Path
 HERE=Path(__file__).resolve().parent
 ns=runpy.run_path(str(HERE/'check_host84_token_v1.py'),run_name='load_only')
-code=ns['code'];code=code.replace('ep16-token-739850c-host84-check-v1','ep16-token-739850c-host84-local-check-v2').replace('planned=2','planned=1').replace('for bs in (256,512):','for bs in (256,):')
+code=ns['code'];code=code.replace('ep16-token-739850c-host84-check-v1','ep16-token-739850c-host84-local-check-v3').replace('planned=2','planned=1').replace('for bs in (256,512):','for bs in (256,):')
 needle="  fixture=Path(prepared['harness']).parent/'token_combine_fixture.py';text=fixture.read_text()"
 inject=r'''
   fixture=Path(prepared['harness']).parent/'token_combine_fixture.py'
@@ -24,6 +24,7 @@ def prepare_token(buffer,handle,expert,output_bs,reference,routes,args,rank):
   rows=bs*8
   registered=token.allocate_registered_expert_view(rows)
   pattern=(torch.arange(3584,device=expert.device,dtype=torch.float32)%16/16).bfloat16()
+  torch.npu.synchronize()
   with torch.npu.stream(runtime.stream):registered.copy_(pattern.expand(rows,-1))
   runtime.stream.synchronize()
   output=torch.empty((bs,3584),dtype=torch.bfloat16,device=expert.device)
@@ -35,6 +36,10 @@ def prepare_token(buffer,handle,expert,output_bs,reference,routes,args,rank):
   anchor='                expert = wave.expert'
   assert harness.count(anchor)==1
   harness=harness.replace(anchor,anchor+"\n                expected = (torch.arange(3584,device=expert.device,dtype=torch.float32)%16/16).bfloat16().expand(bs,-1).clone().cpu()")
+  marker='    reference.agree_check(lambda: torch.testing.assert_close(eager.cpu(), expected, **tolerance), args, rank)'
+  diagnostic="    if rank == 0:\n        print('TOKEN_LOCAL_SYNTHETIC '+json.dumps(dict(input=expert[:1,:8].cpu().float().tolist(),output=eager[:1,:8].cpu().float().tolist(),expected=expected[:1,:8].float().tolist())),flush=True)\n"
+  assert harness.count(marker)==1
+  harness=harness.replace(marker,diagnostic+marker)
   entry.write_text(harness)
   text=fixture.read_text()
 '''
