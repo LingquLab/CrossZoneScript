@@ -1,5 +1,6 @@
 """构建固定源码的Host wheel并检查依赖链接，不导入deep_gemm或执行设备代码。"""
 import importlib.metadata
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -13,6 +14,10 @@ import time
 stage = Path(STAGE)
 source = stage / 'source'
 logs = stage / 'logs'
+resume = globals().get('RESUME', False)
+attempt = globals().get('ATTEMPT', 'initial')
+if resume:
+    logs = stage / ('logs-resume-' + attempt)
 logs.mkdir(exist_ok=False)
 deadline = time.monotonic() + 860
 environment = dict(os.environ, PYTHONDONTWRITEBYTECODE='1', MAX_JOBS='2', DG_SKIP_BUILD='0', DG_USE_LOCAL_VERSION='0')
@@ -21,10 +26,15 @@ report = dict(source=str(source), build_root=str(stage), revision=REVISION, npu_
 
 
 def run(name, argv, seconds=30, cwd=None, data=None, check=True):
+    report['last_command'] = name
     remaining = deadline - time.monotonic()
     assert remaining > 0, 'build_stage_deadline_reached'
-    result = subprocess.run(argv, cwd=cwd, env=environment, input=data,
-                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=min(seconds, remaining))
+    try:
+        result = subprocess.run(argv, cwd=cwd, env=environment, input=data,
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=min(seconds, remaining))
+    except subprocess.TimeoutExpired as exc:
+        (logs / (name + '.log')).write_bytes((exc.stdout or b'') + (exc.stderr or b''))
+        raise
     (logs / (name + '.log')).write_bytes(result.stdout + result.stderr)
     if check and result.returncode:
         report['command_exit_code'] = result.returncode
@@ -73,7 +83,11 @@ try:
     report['compiler_version'] = run('compiler-version', [selected, '--version']).stdout.decode().splitlines()[0]
     report['phase'] = 'isolated_dependencies'
     venv = stage / 'venv'
-    run('create-venv', [sys.executable, '-m', 'venv', '--system-site-packages', str(venv)], seconds=60)
+    if resume:
+        assert (venv / 'bin/python').is_file() and (venv / 'pyvenv.cfg').is_file(), 'resume_venv_missing'
+        assert not (stage / 'work').exists(), 'resume_already_reached_build_inspect_before_replay'
+    else:
+        run('create-venv', [sys.executable, '-m', 'venv', '--system-site-packages', str(venv)], seconds=60)
     python = str(venv / 'bin/python')
     environment['PATH'] = str(venv / 'bin') + ':' + environment.get('PATH', '')
     missing = []
@@ -83,10 +97,17 @@ try:
         except importlib.metadata.PackageNotFoundError:
             missing.append(name + '==' + pin)
     if missing:
-        run('install-parsers', [python, '-m', 'pip', 'install', '--no-input', '--disable-pip-version-check',
-            '--no-deps', '--only-binary=:all:', '--timeout', '20', '--retries', '1',
-            '--index-url', 'https://pypi.org/simple', '--trusted-host', 'pypi.org',
-            '--trusted-host', 'files.pythonhosted.org', *missing], seconds=150)
+        if globals().get('OFFLINE_DIR'):
+            offline = Path(OFFLINE_DIR)
+            for name, digest in OFFLINE_HASHES.items():
+                assert hashlib.sha256((offline / name).read_bytes()).hexdigest() == digest, 'offline_wheel_hash_mismatch'
+            run('install-parsers-offline', [python, '-m', 'pip', 'install', '--no-input', '--disable-pip-version-check',
+                '--ignore-installed', '--no-deps', '--no-index', '--find-links', str(offline), *missing], seconds=60)
+        else:
+            run('install-parsers', [python, '-m', 'pip', 'install', '--no-input', '--disable-pip-version-check',
+                '--no-deps', '--only-binary=:all:', '--timeout', '20', '--retries', '1',
+                '--index-url', 'https://pypi.org/simple', '--trusted-host', 'pypi.org',
+                '--trusted-host', 'files.pythonhosted.org', *missing], seconds=150)
     report['venv'] = str(venv)
     report['installed_isolated_dependencies'] = missing
     report['phase'] = 'archive_fixed_sources'
@@ -142,12 +163,15 @@ except Exception as exc:
     report.update(status='failed', error_type=type(exc).__name__,
                   reason=str(exc) if isinstance(exc, AssertionError) else 'inspect_container_logs')
     excerpts = []
-    for log in sorted(logs.glob('*.log')):
+    failed_log = logs / (report.get('last_command', '') + '.log')
+    for log in [failed_log] if failed_log.is_file() else []:
         for line in log.read_text(errors='replace').splitlines():
             if re.search(r'fatal error:|error:|ModuleNotFoundError:|ImportError:|not found|undefined symbol|cannot find', line):
                 excerpts.append(dict(log=log.name, message=line[:260]))
     report['first_errors'] = excerpts[:3]
 report['logs'] = str(logs)
-(stage / 'result.json').write_text(json.dumps(report, indent=2), encoding='utf-8')
+receipt = stage / ('result-resume-' + attempt + '.json' if resume else 'result.json')
+report['saved_report'] = str(receipt)
+receipt.write_text(json.dumps(report, indent=2), encoding='utf-8')
 print('PR3_BUILD_JSON=' + json.dumps(report), flush=True)
 raise SystemExit(0 if report['status'] == 'passed' else 1)
