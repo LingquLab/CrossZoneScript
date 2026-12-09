@@ -12,15 +12,15 @@ for name in ['test.stdout.log','test.stderr.log']:
  for line in lines:
   if pattern.search(line):
    line=re.sub(r'\x1b\[[0-9;]*m','',line)
-   if line[:700] not in picked:picked.append(line[:700])
- out['evidence'].append({'file':str(p),'lines':picked[:32]})
+   if line[:700] not in picked:picked.append(line[:450])
+ out['evidence'].append({'file':str(p),'lines':picked[:12]})
 for p in sorted((root/'output').glob('**/progress_rank_*.jsonl'))[:16]:
  for line in p.read_text(errors='replace').splitlines():
   try:d=json.loads(line)
   except ValueError:continue
   if d.get('phase')=='failed':out['rank_failures'].append({k:d[k] for k in ['rank','phase','failed_phase','error'] if k in d})
 start=r['started']-30;end=r['started']+r['elapsed_seconds']+30
-for base in [root, pathlib.Path('/root/ascend/log'),pathlib.Path('/root/log/ascend'),pathlib.Path('/var/log/npu')]:
+for base in [root, pathlib.Path('/root/ascend/log'),pathlib.Path('/root/log/ascend'),pathlib.Path('/var/log/npu'),pathlib.Path('/root/shmem/log')]:
  if not base.is_dir():continue
  checked=0
  for p in base.rglob('*'):
@@ -29,6 +29,17 @@ for base in [root, pathlib.Path('/root/ascend/log'),pathlib.Path('/root/log/asce
   if p.is_file() and start<=p.stat().st_mtime<=end and p.suffix in ['.log','.txt']:
    out['log_candidates'].append({'file':str(p),'bytes':p.stat().st_size})
    if len(out['log_candidates'])>=25:break
+sdk_errors=[]
+for item in out['log_candidates']:
+ p=pathlib.Path(item['file'])
+ if 'shmem' not in str(p).lower():continue
+ lines=p.read_text(errors='replace')[-250000:].splitlines()
+ for line in lines:
+  if re.search(r'error|failed|invalid|alloc.*mem|bootstrap|netaddr',line,re.I):
+   sdk_errors.append({'file':str(p),'line':line[:500]})
+   if len(sdk_errors)>=16:break
+ if len(sdk_errors)>=16:break
+out['sdk_errors']=sdk_errors
 text=json.dumps(out,separators=(',',':'));assert len(text.encode())<32000
 print(text)
 '''
