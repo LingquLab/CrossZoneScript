@@ -23,6 +23,12 @@ root = Path(((CONFIG.get('root_prefix') or '/tmp/tilexr-native-86d5-') if runtim
 host_root = Path('/tmp/tilexr-dispatch-watch-' + run_id)
 host_root.mkdir(exist_ok=True)
 report = dict(runtime=runtime,node=CONFIG['node'], revision=revision, run_id=run_id, action=CONFIG['action'], status='FAIL')
+verified_processes={}
+
+
+def process_state(pid):
+    fields=(Path('/proc')/str(pid)/'stat').read_text().rsplit(')',1)[1].split()
+    return fields[0],fields[19]
 
 
 def command(argv, timeout=20, source=None):
@@ -37,9 +43,27 @@ def own_process(pid):
     try:
         proc = Path('/proc') / str(pid)
         tag = ('TILEXR_TEST_RUN_ID=' + run_id).encode()
-        return tag in (proc / 'environ').read_bytes().split(b'\0') and str(root).encode() in (proc / 'cmdline').read_bytes()
-    except OSError:
+        started=process_state(pid)[1]
+        owned=tag in (proc / 'environ').read_bytes().split(b'\0') and str(root).encode() in (proc / 'cmdline').read_bytes()
+        state,after=process_state(pid)
+        owned=owned and started==after and state!='Z'
+        if owned:verified_processes[pid]=(started,time.monotonic())
+        return owned
+    except (OSError,IndexError):
         return False
+
+
+def verified_task_exit(pid):
+    previous=verified_processes.get(pid)
+    if previous is None or time.monotonic()-previous[1]>15:return False
+    try:
+        state,started=process_state(pid)
+        return state=='Z' and started==previous[0]
+    except OSError:
+        # 只处理先前已验证的、本次任务PID短暂留在设备查询结果中的情况。
+        # 新的活进程必须重新匹配启动时间，下一批空闲检查也不会使用此缓存。
+        return not (Path('/proc')/str(pid)).exists()
+    except IndexError:return False
 
 
 def owned_pids():
@@ -67,11 +91,13 @@ def device_state(device):
         pids = [int(v) for v in re.findall(r'Process id:\s*(\d+)', p.stdout)]
         valid = p.returncode == 0 and named and int(named.group(1)) == device
         valid = valid and bool(pids or 'No process in device.' in p.stdout)
-        own = sum(own_process(pid) for pid in pids)
+        ownership={pid:own_process(pid) for pid in pids}
+        exits={pid:False if ownership[pid] else verified_task_exit(pid) for pid in pids}
+        own=sum(ownership[pid] or exits[pid] for pid in pids)
         processes=[]
         for pid in pids:
             proc=Path('/proc')/str(pid)
-            item=dict(pid=pid,exists=proc.exists())
+            item=dict(pid=pid,exists=proc.exists(),verified_task_exit=exits[pid])
             try:
                 argv=(proc/'cmdline').read_bytes().split(b'\0')
                 env=(proc/'environ').read_bytes().split(b'\0')

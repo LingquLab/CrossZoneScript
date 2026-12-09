@@ -12,6 +12,16 @@ from nightly_records import atomic,save_records
 from pod_transport import PodTransport
 
 
+def validate_control_adoption(args,previous_id):
+    assert args.get('adopt_control_deployment')==previous_id,'RESUME_DEPLOYMENT_CHANGED'
+    current=args['deployment_id']
+    assert all(re.fullmatch('[0-9a-f]{64}',value) for value in (previous_id,current))
+    directory=Path(args['root_prefix']).parent/'deployments'
+    old=json.loads((directory/previous_id/'manifest.json').read_text())
+    new=json.loads((directory/current/'manifest.json').read_text())
+    assert old['suites']==new['suites'],'MEASUREMENT_SOURCES_SDK_OR_BINARIES_CHANGED'
+
+
 def main(args):
     revision,run_id=args['revision'],args['run_id'];suite=args.get('suite','dispatch')
     assert re.fullmatch('[0-9a-f]{40}',revision) and re.fullmatch('[A-Za-z0-9_.-]{1,64}',run_id)
@@ -95,7 +105,8 @@ def main(args):
             metrics=seed.get('metrics',{}).get(name)
             item.update(logs={str(r['node']):r.get('output') for r in rows},last_execution=active,
                         wall_seconds=None,batch_wall_seconds=record['npu_window_seconds'])
-            if passed and metrics:item.update(status='PASS',reason=None,metrics=metrics);complete+=1
+            if passed and metrics:
+                item.update(status='PASS',reason=None,metrics=metrics,measured_deployment_id=report['deployment_id'],measured_run_id=run_id);complete+=1
             elif failed:
                 errors=[e for r in parsed for e in r.get('errors',[]) if 'key='+name+' ' in e.get('message','')][:16]
                 item.update(status='FAIL',reason='PAYLOAD_VALIDATION_FAILED',failed_attempts=item.get('failed_attempts',0)+1,errors=errors);complete+=1
@@ -126,7 +137,15 @@ def main(args):
         if args.get('resume_run_id'):
             old_id=args['resume_run_id'];assert re.fullmatch('[A-Za-z0-9_.-]{1,64}',old_id) and old_id!=run_id
             oldroot=Path.cwd()/('dispatch-nightly-'+old_id);previous=json.loads((oldroot/'summary.json').read_text())
-            assert previous['deployment_id']==report['deployment_id'] and previous['revision']==revision and previous['runtime']==report['runtime']
+            assert previous['revision']==revision and previous['runtime']==report['runtime']
+            if previous['deployment_id']!=report['deployment_id']:
+                validate_control_adoption(args,previous['deployment_id'])
+                before=json.loads((oldroot/'config.json').read_text())
+                changed={'run_id','max_wall_seconds','controller_revision','deployment_id','resume_run_id','adopt_control_deployment'}
+                assert {k:v for k,v in before['arguments'].items() if k not in changed}=={k:v for k,v in args.items() if k not in changed},'MEASUREMENT_POLICY_CHANGED'
+                assert before['plan']==plan['phases'],'MEASUREMENT_MATRIX_CHANGED'
+                assert previous['artifacts']==report['artifacts'],'MEASUREMENT_ARTIFACTS_CHANGED'
+                report['adopted_control_deployment']=previous['deployment_id']
             if (oldroot/'active.lock').exists():
                 pid=previous.get('controller_pid');assert os.name=='posix' and pid and not Path('/proc',str(pid)).exists(),'PREVIOUS_CONTROLLER_STILL_RUNNING_OR_UNKNOWN'
                 def recover(node):
@@ -138,6 +157,12 @@ def main(args):
             assert len(previous.get('cleanup',[]))==8 and all(r.get('status')=='PASS' and r.get('owned_remaining')==0 for r in previous['cleanup'])
             assert set(previous['cases'])==set(report['cases'])
             for name,item in previous['cases'].items():
+                assert item['config']==report['cases'][name]['config'],'CASE_CONFIG_CHANGED'
+                if item['status']=='PASS':
+                    item.setdefault('measured_deployment_id',previous['deployment_id'])
+                    path=Path(item.get('logs',{}).get('0') or '')
+                    source=path.parts[path.parts.index('watch')+1] if 'watch' in path.parts else old_id
+                    item.setdefault('measured_run_id',source)
                 report['cases'][name]=item
                 if item['status'] not in ('PASS','FAIL'):item['status']='PENDING'
             report['resumed_from']=old_id

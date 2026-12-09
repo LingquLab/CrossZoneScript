@@ -20,7 +20,8 @@ def confirmed_foreign_interruption(child,allow_unreadable=False):
   if len(devices)!=8 or any(d.get('state')=='unknown' for d in devices):return False
   identified=any(d.get('foreign',0)>0 and any(p.get('exists') and p.get('program') and not p.get('task_tag') and not p.get('test_path') for p in d.get('processes',[])) for d in devices)
   unreadable=allow_unreadable and any(d.get('foreign',0)>0 and any(p.get('exists') and p.get('program')=='' and p.get('task_tag') is False and p.get('test_path') is False for p in d.get('processes',[])) for d in devices)
-  if not (identified or unreadable):return False
+  disappeared=allow_unreadable and any(d.get('foreign',0)>0 and any(p.get('exists') is False and p.get('metadata_read')=='UNAVAILABLE' for p in d.get('processes',[])) for d in devices)
+  if not (identified or unreadable or disappeared):return False
  parsed=batch.get('harvest',[])
  return bool(parsed) and all(n.get('status')=='PASS' and not n.get('common_environment_error') and not n.get('errors') for n in parsed)
 root=pathlib.Path('/opt/tilexr-comm-nightly-86d5');state=root/'state'
@@ -34,7 +35,10 @@ current=ready/'current-run.json';previous=None
 if current.is_file():
  previous=json.loads(current.read_text())['run_id'];assert re.fullmatch('[A-Za-z0-9_.-]{1,60}',previous)
  p=state/('all-nightly-'+previous)/'summary.json';old=json.loads(p.read_text())
- assert old['deployment_id']==cfg['deployment_id'],'RESUME_DEPLOYMENT_CHANGED'
+ if old['deployment_id']!=cfg['deployment_id']:
+  sys.path.insert(0,str(root/'controller'))
+  from pod_run_grouped_nightly import validate_control_adoption
+  validate_control_adoption(dict(cfg,adopt_control_deployment=ADOPT_CONTROL_DEPLOYMENT),old['deployment_id'])
  if old['status']=='BLOCKED' and (ALLOW_CONFIRMED_FOREIGN_RESUME or ALLOW_INSPECTED_OCCUPANCY_RESUME):
   checked=[]
   for suffix in ('-d','-b'):
@@ -59,6 +63,7 @@ if current.is_file():
   print(json.dumps({'node':0,'status':'MATRIX_COMPLETED','progress':old}));raise SystemExit(0)
 run='pod94-batch-'+time.strftime('%Y%m%dT%H%M%SZ',time.gmtime())+'-'+uuid.uuid4().hex[:6]
 settings=dict(cfg,run_id=run,start=True,max_wall_seconds=MONITOR_SECONDS)
+if ADOPT_CONTROL_DEPLOYMENT:settings['adopt_control_deployment']=ADOPT_CONTROL_DEPLOYMENT
 if previous:settings['resume_run_id']=previous
 work=root/'batch-watch';work.mkdir(exist_ok=True)
 config=work/(run+'.json');config.write_text(json.dumps(settings,indent=2))
@@ -71,7 +76,7 @@ for suffix in ('-d','-b'):
  p=state/('dispatch-nightly-'+run+suffix)/'summary.json'
  if p.is_file():
   child=json.loads(p.read_text());clean &= len(child.get('cleanup',[]))==8 and all(n.get('status')=='PASS' and n.get('owned_remaining')==0 for n in child['cleanup'])
-report={k:summary.get(k) for k in ('run_id','status','reason','deployment_id','cases_passed','cases_failed','cases_pending','npu_test_run','suites')}
+report={k:summary.get(k) for k in ('run_id','status','reason','deployment_id','cases_passed','cases_carried','cases_failed','cases_pending','npu_test_run','suites')}
 report.update(node=0,cleanup_confirmed=clean,results_directory=str(state/('all-nightly-'+run)),batch_window_seconds=270,cooldown_seconds=60)
 (work/'latest.json').write_text(json.dumps(report,indent=2))
 print(json.dumps(report))
@@ -80,7 +85,7 @@ print(json.dumps(report))
 def main(args):
     work=Path.cwd()/'five-minute-batch-run';transport=PodTransport(args,work)
     seconds=args.get('monitor_seconds',900);assert 600<=seconds<=28800
-    fields='MONITOR_SECONDS='+repr(seconds)+'\nALLOW_CONFIRMED_FOREIGN_RESUME='+repr(args.get('resume_after_confirmed_foreign',False))+'\nALLOW_INSPECTED_OCCUPANCY_RESUME='+repr(args.get('resume_after_inspected_occupancy',False))+'\n'
+    fields='\n'.join(k+'='+repr(v) for k,v in dict(MONITOR_SECONDS=seconds,ALLOW_CONFIRMED_FOREIGN_RESUME=args.get('resume_after_confirmed_foreign',False),ALLOW_INSPECTED_OCCUPANCY_RESUME=args.get('resume_after_inspected_occupancy',False),ADOPT_CONTROL_DEPLOYMENT=args.get('adopt_control_deployment')).items())+'\n'
     result=transport.call(0,fields+REMOTE,seconds+240,'batch-run')
     (work/'summary.json').write_text(json.dumps(result,indent=2));print(json.dumps(result))
     safe=result.get('cleanup_confirmed',result.get('status')=='MATRIX_COMPLETED')

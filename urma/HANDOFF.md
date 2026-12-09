@@ -84,4 +84,4 @@ status、check、rebuild、deploy均不初始化NPU、不执行通信kernel。ru
 ./run.sh                   # 获得新的实测授权后再执行
 ```
 
-重建或部分同步后会写 `NEEDS_SYNC.json`，阻止混用旧产物启动。同步完成生成新的deployment_id，旧记录仍保留。修改后不能从旧部署的检查点跳过用例；新部署从头验证，避免把旧结果当成修复结果。整个任务目录应保留，尤其是state、logs、packages和deployments，不要只留CSV。
+重建或部分同步后会写 `NEEDS_SYNC.json`，阻止混用旧产物启动。同步完成生成新的deployment_id，旧记录仍保留。修改源码、SDK、产物、用例或测量配置后必须重新验证。仅修改调度控制时，可显式指定adopt_control_deployment采用旧检查点；控制器必须核对两次部署的源码、SDK和产物散列，以及完整用例计划和测量配置相同。旧PASS保留measured_deployment_id和measured_run_id，单独统计cases_carried，不能称为新控制版本的实测通过。整个任务目录应保留，尤其是state、logs、packages和deployments，不要只留CSV。

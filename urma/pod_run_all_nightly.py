@@ -40,6 +40,7 @@ def main(args):
         (work/'failures.json').write_text(json.dumps([row for row in rows if row['status'] in ('FAIL','BLOCKED')],indent=2))
         state['cases_passed']=sum(int(s.get('cases_passed',0)) for s in visible)
         state['cases_failed']=sum(int(s.get('cases_failed',0)) for s in visible)
+        state['cases_carried']=sum(row['status']=='PASS' and bool(row.get('measured_deployment_id')) and row['measured_deployment_id']!=args.get('deployment_id') for row in rows)
         state['cases_pending']=320-state['cases_passed']-state['cases_failed']
         save()
     lock=Path.cwd()/'nightly-suite.active.json'

@@ -28,6 +28,8 @@ Dispatch源码在 `suites/589a3af5ca92/source/tools/urma_coalesce_bench/`；burs
 
 用户明确允许占用NPU后才运行 `./run.sh`。需要调查可用 `--foreground`；已有同部署运行中断时用 `--resume-run-id`。修改产物后必须新建运行，不继承旧部署的PASS。普通单例错误记录后继续，公共环境错误停止；不得无限重试、修改系统PAM/SSH/CANN配置、重置设备或杀其他任务。
 
+只改控制脚本而不改测量内容时，可在pod_run_all_nightly.py的参数JSON中显式提供adopt_control_deployment（旧部署ID）及resume_run_id（旧主运行ID），并使用唯一的新run_id。先核对没有NEEDS_SYNC和活动控制器，旧运行八节点清理均为PASS且owned_remaining为0。控制器会检查deployments下两份清单的源码、SDK及二进制散列相同，并检查完整计划和测量参数相同；不满足就停止，不得放宽断言。采用的旧PASS保留原测量部署、运行和日志路径，以cases_carried单独报告；它们不是新控制脚本的实测结果。被占用保护中断的整批保持PENDING，不因日志里出现PASS而自行改判。
+
 报告必须指出实际完成的用例数、配置、部署ID、日志位置以及未验证部分。CPU构建和模拟检查不能代替实际32P/64P验证。
 
 批量调度入口为controller/pod_run_grouped_nightly.py，原生批量循环复用初始化。remote_dispatch_control.py只负责有界启动、占用保护、清理与释放后的harvest，nightly_records.py统一写检查点和CSV。不能因整批缺少结束标记而丢掉此前已在所有rank完成的有效前缀，也不能把部分rank的PASS当成全体通过。270秒批次超时后的未完成项保持PENDING；公共错误停止而非无限重建。收集前必须八节点清理确认，不在NPU运行期间反复完整解析日志。
