@@ -8,7 +8,7 @@ phase=root/(sys.argv[2]+'-phase.txt');since=phase.stat().st_mtime-120
 pattern=pathlib.Path('/proc/sys/kernel/core_pattern').read_text().strip()
 report={'core_handler':pattern.startswith('|'),'core_limit':list(resource.getrlimit(resource.RLIMIT_CORE)),
  'stack_limit':list(resource.getrlimit(resource.RLIMIT_STACK)),'matching_cores':0,'backtrace':[],
- 'gdb_available':bool(shutil.which('gdb')),'copy_registers':[]}
+ 'gdb_available':bool(shutil.which('gdb')),'copy_registers':[],'caller_instructions':[]}
 binary=root/'dispatch-build/ubx_dispatch_hardware_ep16'
 folders=[root,case,pathlib.Path('/root')]+list(case.glob('rank*'))
 if pattern.startswith('/') and '%' not in str(pathlib.Path(pattern).parent):
@@ -33,10 +33,13 @@ for path in candidates[:8]:
  result=subprocess.run(['gdb','-q','-nx','--batch','-ex','set print frame-arguments none',
   '-ex','set auto-load safe-path /nonexistent','-ex','set pagination off',
   '-ex','file '+str(binary),'-ex','core-file '+str(path),
-  '-ex','info registers rdi rsi rdx','-ex','bt 26'],capture_output=True,text=True,timeout=25)
+  '-ex','info registers rdi rsi rdx','-ex','bt 26',
+  '-ex','frame 15','-ex','set disassembly-flavor intel','-ex','x/22i $pc'],capture_output=True,text=True,timeout=25)
  report['backtrace']=[line[:240].replace(str(root),'<run>') for line in result.stdout.splitlines()
   if re.match(r'^#\d+|^Program terminated|^.*SIGSEGV',line)][:28]
  report['copy_registers']=[line[:180] for line in result.stdout.splitlines() if re.match(r'^(rdi|rsi|rdx)\s',line)]
+ report['caller_instructions']=[re.sub(r'<.*?>','',line).strip()[:200] for line in result.stdout.splitlines()
+  if re.match(r'^\s*(?:=>\s*)?0x[0-9a-f]+.*:',line)][:22]
  break
 print(json.dumps(report,separators=(',',':')))
 '''
