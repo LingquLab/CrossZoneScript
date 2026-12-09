@@ -23,6 +23,16 @@ def main():
     assert prior['stage'] == 'build-finished'
     assert all(row.get('exit') == 0 for row in prior['results'])
     record = dict(stage='starting', revisions=revisions, namespace=str(namespace), builds=[])
+    if cfg.get('reuse_preparation'):
+        reuse = cfg['reuse_preparation']
+        assert re.fullmatch(r'ep32-planning-[0-9a-f]{7}', reuse)
+        saved = json.loads((Path(reuse) / 'prepare-state.json').read_text(encoding='utf-8'))
+        assert saved['stage'] in ('FAILED', 'build-finished')
+        baseline = saved['builds'][0]
+        assert baseline['revision'] == revisions[0]
+        assert set(baseline['hosts']) == {'90.90.93.188', '90.90.93.79'}
+        assert len(baseline['results']) == 2 and all(r['exit'] == 0 for r in baseline['results'])
+        record['builds'].append(baseline)
     work = Path(tempfile.mkdtemp(prefix='source-', dir=namespace))
 
     def save():
@@ -37,7 +47,7 @@ def main():
 
     save()
     try:
-        for revision in revisions:
+        for revision in revisions[len(record['builds']):]:
             record['stage'] = 'fetch-' + revision[:7]
             save()
             repo = work / revision[:7]
