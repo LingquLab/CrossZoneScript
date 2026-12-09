@@ -64,5 +64,12 @@ def audit_markdown(audit):
             '- device/bench.cpp的MTE热路径逐行执行GM→单个UB缓冲→远端GM，每行等待MTE2_MTE3和MTE3_MTE2事件，下一行不能与上一行传输重叠。源码未在该路径做双缓冲或多行合并。',
             '- host/round.cpp按每行生成MeshTask；host/plan.cpp的allTraffic路径只创建8个memory worker，并按peer取模分配。高负载QP16:8的URMA路径可有24个CLOS队列和7个FullMesh队列，活跃队列/核数不等价。',
             '- host/main.cpp的ACL起止事件包住kernel，初始化、输入准备、Host barrier和样本AllGather在计时外；run.py使用实际字节账本除以全体最慢rank耗时及world。现有代码未见明显的初始化误计入或ms/µs换算错误。','',
+            '与TileXR现有Memory Dispatch的对照（src/ep/kernels/tilexr_ep_dispatch_memory_kernel.h）：','',
+            '| 项目 | 当前bench MTE | TileXR MoeDispatchMemory发送端 |','| --- | --- | --- |',
+            '| 输入/发送缓冲 | 单个约11KiB scratch逐行复用 | BUFFER_NUM=2输入队列；发送槽由剩余UB容量决定，最多8个 |',
+            '| 等待位置 | 每行读后等、写后等，再处理下一行 | TokenToExpert只在复用循环发送槽时等待对应MTE3_V，发出后递增槽号 |',
+            '| 完成确认 | 行内等待，末尾MTE3_S | SendToMoeExpert末尾逐槽等待，保证在途发送排空 |',
+            '| 并行任务划分 | 固定8个memory worker、按peer取模 | 按moeUsedAivNum_对route交错分配 |','',
+            '因此当前bench没有复现库内MEM发送调度，不能作为TileXR MEM性能基线。修正应借鉴循环多缓冲、延迟到槽位复用时等待和按AIV分摊任务，同时保持本次无Data-as-Flag、相同payload及完成校验语义；不能为了提速省略必要的同步或直接引入整套算子计数、量化、flag开销。','',
             '当前判断：数据首先反映这套逐行同步、有限worker的MTE实现，而非MTE硬件峰值；实现效率和测量口径均需标注。尚未用单路径、多行合并/流水及独立设备内计时对照隔离具体占比，因此不把全部差距归因于单一原因，也不据此宣布MEM硬件异常。','']
     return '\n'.join(lines)
