@@ -5,7 +5,15 @@ EVIDENCE=r'''
 import collections,json,pathlib,re,sys
 root=pathlib.Path(sys.argv[1]);p=root/'build-status.txt';log=root/'build.log'
 text=log.read_text(errors='replace') if log.exists() else ''
-errors=[re.sub(r'[\x00-\x1f\x7f]',' ',line).replace(str(root),'<run>')[:240] for line in text.splitlines() if re.search(r'error:|fatal error:|CMake Error|undefined reference',line,re.I)]
+def compact(line):
+ line=re.sub(r'[\x00-\x1f\x7f]',' ',line).replace(str(root),'<run>')
+ return re.sub(r'/usr/local/Ascend/[^ :]+/([^/ :]+\.h)',r'<CANN>/\1',line)[:600]
+lines=text.splitlines()
+error_indices=[i for i,line in enumerate(lines) if re.search(r'error:|fatal error:|CMake Error|undefined reference',line,re.I)]
+errors=[compact(lines[i]) for i in error_indices]
+context=[]
+for i in error_indices[-2:]:
+ context.append([compact(line) for line in lines[max(0,i-2):i+4]])
 active=collections.Counter()
 for item in pathlib.Path('/proc').glob('[0-9]*/cmdline'):
  try:cmd=item.read_bytes().replace(b'\0',b' ').decode(errors='replace')
@@ -17,7 +25,7 @@ cases=[]
 for phase in root.glob('bs512-*-phase.txt'):
  label=phase.name[:-10];case=root/label
  cases.append({'label':label,'phase':phase.read_text().strip(),'clocks':len(list((case/'clock-calibration').glob('local*.model'))),'workers':len(list(case.glob('rank*/worker.log'))),'summary':(case/'summary.json').exists()})
-print(json.dumps({'root_exists':root.exists(),'build':p.read_text().strip() if p.exists() else None,'build_errors':errors[-6:],'active':dict(active),'cases':cases}))
+print(json.dumps({'root_exists':root.exists(),'build':p.read_text().strip() if p.exists() else None,'build_errors':errors[-6:],'error_context':context,'active':dict(active),'cases':cases}))
 '''
 def main():
  p=argparse.ArgumentParser();p.add_argument('--args-file',type=Path,required=True);a=json.loads(p.parse_args().args_file.read_text(encoding='utf-8'))
