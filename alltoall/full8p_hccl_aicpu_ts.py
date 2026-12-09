@@ -25,7 +25,7 @@ remote=r'''
 import fcntl, hashlib, json, math, os, re, signal, statistics, subprocess, sys, time, uuid
 from pathlib import Path
 root=Path(sys.argv[1]).resolve()
-work=root/"hccl-aicpu_ts"
+work=root/"hccl-aicpu"
 prep=json.loads((work/"preparation.json").read_text())
 binary=Path(prep["binary"])
 assert hashlib.sha256(binary.read_bytes()).hexdigest()==prep["binary_sha256"]=="533f2a43c1c37e5357731881effa10128d7fa331f4a443ae7228705bb515666d"
