@@ -1,5 +1,5 @@
 """Summarize saved BS512 trace by sender lane without rerunning hardware work."""
-import argparse,collections,hashlib,json,statistics
+import argparse,collections,hashlib,json,re,statistics
 from pathlib import Path
 
 def stat(values):
@@ -7,8 +7,11 @@ def stat(values):
 
 def main():
  p=argparse.ArgumentParser();p.add_argument('--args-file',type=Path,required=True);a=json.loads(p.parse_args().args_file.read_text(encoding='utf-8'))
- path=Path(r'D:\ChenBohao\09-Tackle\01-BUX-disp-comb\result-trace\d0004a7\bs512-urma-nda32p5-attempt1.last.trace.json')
- data=path.read_bytes();assert hashlib.sha256(data).hexdigest()=='691e1e37914dd714ef9b2b2af4993eb524ed7085c3bfed77a4c6bcb48db611a3'
+ revision=a.get('revision','d0004a7f6b624afead78a1b10758da8777877dc1');attempt=int(a.get('attempt',1))
+ digest=a.get('trace_sha256','691e1e37914dd714ef9b2b2af4993eb524ed7085c3bfed77a4c6bcb48db611a3')
+ assert re.fullmatch('[0-9a-f]{40}',revision) and re.fullmatch('[0-9a-f]{64}',digest) and 1<=attempt<=99
+ path=Path(r'D:\ChenBohao\09-Tackle\01-BUX-disp-comb\result-trace')/revision[:7]/f'bs512-urma-nda32p5-attempt{attempt}.last.trace.json'
+ data=path.read_bytes();assert hashlib.sha256(data).hexdigest()==digest
  events=json.loads(data)['traceEvents'];spans=collections.defaultdict(lambda:collections.defaultdict(list));markers=collections.defaultdict(lambda:collections.defaultdict(list))
  for e in events:
   rank,core=e.get('pid'),e.get('tid')
@@ -19,6 +22,7 @@ def main():
  rows=[]
  for lane in range(6):
   keys=[(r,c) for r in range(16) for c in range(lane,24,6)];names=('Dispatch','planning','source_plan_compute','payload_stage','plan_to_submit','prepare','submit_window','send_issue','send_completion_wait','cq_poll','UB_reuse_wait','local_sync','watch_window','wqe_encode','doorbell','sq_body_publish')
+  if a.get('compact'):names=('Dispatch','planning','submit_window','send_issue','send_completion_wait','local_sync')
   stages={}
   for name in names:
    totals=[sum(span[1] for span in spans[k].get(name,[])) for k in keys]
@@ -37,5 +41,5 @@ def main():
    points={str(m):[round(t-origin,3) for t in markers[key].get(m,[])[:2]] for m in (38,39,64,65,1546,1547,1000,1001)}
    examples.append({'rank':rank,'core':core,'stages':stages,'markers':points})
  # Keep compact output: stage families with no matching events are omitted.
- print(json.dumps({'trace_sha_verified':True,'lanes':rows,'examples':examples},separators=(',',':')))
+ print(json.dumps({'revision':revision,'trace_sha_verified':True,'lanes':rows,'examples':[] if a.get('compact') else examples},separators=(',',':')))
 if __name__=='__main__':main()
