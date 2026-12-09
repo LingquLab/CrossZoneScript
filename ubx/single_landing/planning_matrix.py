@@ -1,5 +1,6 @@
 """Run pinned EP32 comparisons and final trace checks; clean NPU occupiers only when explicitly authorized."""
 import argparse
+import concurrent.futures
 import hashlib
 import json
 from pathlib import Path
@@ -7,6 +8,41 @@ import re
 import shutil
 import subprocess
 import sys
+
+
+def select_bootstrap_port(hosts,bs,mode,revision_index,directory):
+    # Keep listeners below both hosts' ephemeral ranges; inspect socket state instead of changing sysctl.
+    code=r"""import json,re,subprocess
+from pathlib import Path
+low=int(Path('/proc/sys/net/ipv4/ip_local_port_range').read_text().split()[0])
+p=subprocess.run(['ss','-H','-tan'],capture_output=True,text=True,timeout=10)
+assert p.returncode==0,'Cannot inspect bootstrap socket state'
+ports=set()
+for line in p.stdout.splitlines():
+ fields=line.split()
+ if len(fields)<5: continue
+ match=re.search(r':(\d+)$',fields[3])
+ if match and 8000<=int(match.group(1))<=25050: ports.add(int(match.group(1)))
+print(json.dumps({'ephemeral_low':low,'occupied_ports':sorted(ports)},separators=(',',':')))
+"""
+    def inspect(host):
+        result=subprocess.run(['ssh','-o','BatchMode=yes','-o','ConnectTimeout=8','root@'+host,'python3 -'],
+            input=code.encode(),capture_output=True,timeout=25)
+        assert result.returncode==0,'Bootstrap port inspection failed'
+        return dict(host=host,**json.loads(result.stdout))
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+        snapshots=list(pool.map(inspect,hosts))
+    group=((32,64,128,256).index(bs)*4+int(mode=='core-total')*2+revision_index)%6
+    selected=None
+    for advance in range(6):
+        port=8000+((group+advance)%6)*3000
+        if all(port+2050<row['ephemeral_low'] and not any(port<=p<=port+2050 for p in row['occupied_ports'])
+               for row in snapshots):
+            selected=port
+            break
+    (directory/'bootstrap-port-state.json').write_text(json.dumps(dict(selected=selected,hosts=snapshots),indent=2),encoding='utf-8')
+    assert selected is not None,'No idle bootstrap port group below the ephemeral ranges'
+    return selected
 
 
 def main():
@@ -64,12 +100,12 @@ def main():
                 (directory/'single-active-state.json').write_text(json.dumps(build),encoding='utf-8')
                 state['stage'] = 'run-' + label
                 save()
-                # Reserve 3000 ports per revision: CNT bootstrap endpoints extend through base+2044.
-                # The remote runner adds BS_index*1000; compensate here to keep groups disjoint.
-                base_port = cfg.get('port_start',10000) + (32,64,128,256).index(bs)*11000 + int(mode=='core-total')*6000 + revision_index*3000
-                arguments = dict(bs=bs,profile_mode=mode,attempt=attempt,port_base=base_port)
                 if cfg.get('cleanup_occupied',False):
                     invoke('planning_clear_occupancy.py',dict(authorized=True),directory,'cleanup',100)
+                physical_port=select_bootstrap_port(hosts,bs,mode,revision_index,directory)
+                # The remote runner adds BS_index*1000; retain its established argument interface.
+                base_port=physical_port-(32,64,128,256).index(bs)*1000
+                arguments = dict(bs=bs,profile_mode=mode,attempt=attempt,port_base=base_port)
                 invoke('planning_run_case.py',arguments,directory,'run',1000)
                 state['stage'] = 'collect-' + label
                 save()
