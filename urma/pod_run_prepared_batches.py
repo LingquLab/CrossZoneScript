@@ -5,8 +5,8 @@ from pathlib import Path
 from pod_transport import PodTransport
 
 REMOTE=r'''
-import json,pathlib,re,subprocess,sys,time,uuid
-def confirmed_foreign_interruption(child):
+import calendar,json,pathlib,re,subprocess,sys,time,uuid
+def confirmed_foreign_interruption(child,allow_unreadable=False):
  if child.get('reason')!='COMMON_ENVIRONMENT_FAILURE':return False
  clean=child.get('cleanup',[])
  if len(clean)!=8 or not all(n.get('status')=='PASS' and n.get('owned_remaining')==0 for n in clean):return False
@@ -18,7 +18,9 @@ def confirmed_foreign_interruption(child):
   if node.get('status')!='FAIL' or node.get('reason')!='FOREIGN_PROCESS_OR_UNKNOWN_OCCUPANCY':return False
   devices=node.get('occupancy_at_stop',{}).get('devices',[])
   if len(devices)!=8 or any(d.get('state')=='unknown' for d in devices):return False
-  if not any(d.get('foreign',0)>0 and any(p.get('exists') and p.get('program') and not p.get('task_tag') and not p.get('test_path') for p in d.get('processes',[])) for d in devices):return False
+  identified=any(d.get('foreign',0)>0 and any(p.get('exists') and p.get('program') and not p.get('task_tag') and not p.get('test_path') for p in d.get('processes',[])) for d in devices)
+  unreadable=allow_unreadable and any(d.get('foreign',0)>0 and any(p.get('exists') and p.get('program')=='' and p.get('task_tag') is False and p.get('test_path') is False for p in d.get('processes',[])) for d in devices)
+  if not (identified or unreadable):return False
  parsed=batch.get('harvest',[])
  return bool(parsed) and all(n.get('status')=='PASS' and not n.get('common_environment_error') and not n.get('errors') for n in parsed)
 root=pathlib.Path('/opt/tilexr-comm-nightly-86d5');state=root/'state'
@@ -33,19 +35,26 @@ if current.is_file():
  previous=json.loads(current.read_text())['run_id'];assert re.fullmatch('[A-Za-z0-9_.-]{1,60}',previous)
  p=state/('all-nightly-'+previous)/'summary.json';old=json.loads(p.read_text())
  assert old['deployment_id']==cfg['deployment_id'],'RESUME_DEPLOYMENT_CHANGED'
- if old['status']=='BLOCKED' and ALLOW_CONFIRMED_FOREIGN_RESUME:
+ if old['status']=='BLOCKED' and (ALLOW_CONFIRMED_FOREIGN_RESUME or ALLOW_INSPECTED_OCCUPANCY_RESUME):
   checked=[]
   for suffix in ('-d','-b'):
    p=state/('dispatch-nightly-'+previous+suffix)/'summary.json'
    if p.is_file():
     child=json.loads(p.read_text())
     if child['status']=='BLOCKED':
-     assert confirmed_foreign_interruption(child),'BLOCKER_IS_NOT_CONFIRMED_FOREIGN_WORKLOAD'
+     assert confirmed_foreign_interruption(child,ALLOW_INSPECTED_OCCUPANCY_RESUME),'BLOCKER_IS_NOT_INSPECTED_OCCUPANCY_INTERRUPTION'
      checked.append(child['run_id'])
   assert checked,'BLOCKED_CHILD_EVIDENCE_MISSING'
   audit=root/'batch-watch';audit.mkdir(exist_ok=True)
-  (audit/(previous+'-foreign-resume-audit.json')).write_text(json.dumps({'previous_run':previous,'checked_children':checked,'requires_two_fresh_idle_checks':True},indent=2))
+  (audit/(previous+'-foreign-resume-audit.json')).write_text(json.dumps({'previous_run':previous,'checked_children':checked,'allows_unreadable_identity_retry':ALLOW_INSPECTED_OCCUPANCY_RESUME,'requires_two_fresh_idle_checks':True,'interrupted_batch_remains_pending':True},indent=2))
  else:assert old['status'] in ('INCOMPLETE','PASS','FAIL'),'PREVIOUS_COMMON_FAILURE_REQUIRES_INSPECTION'
+ for suffix in ('-d','-b'):
+  p=state/('dispatch-nightly-'+previous+suffix)/'summary.json'
+  if p.is_file():
+   released=json.loads(p.read_text()).get('npu_released_at')
+   if released:
+    remaining=calendar.timegm(time.strptime(released,'%Y-%m-%dT%H:%M:%SZ'))+60-time.time()
+    if remaining>0:time.sleep(min(60,remaining))
  if old.get('cases_pending')==0 and old['status'] in ('PASS','FAIL') and len(old.get('suites',[]))==2:
   print(json.dumps({'node':0,'status':'MATRIX_COMPLETED','progress':old}));raise SystemExit(0)
 run='pod94-batch-'+time.strftime('%Y%m%dT%H%M%SZ',time.gmtime())+'-'+uuid.uuid4().hex[:6]
@@ -71,7 +80,7 @@ print(json.dumps(report))
 def main(args):
     work=Path.cwd()/'five-minute-batch-run';transport=PodTransport(args,work)
     seconds=args.get('monitor_seconds',900);assert 600<=seconds<=28800
-    fields='MONITOR_SECONDS='+repr(seconds)+'\nALLOW_CONFIRMED_FOREIGN_RESUME='+repr(args.get('resume_after_confirmed_foreign',False))+'\n'
+    fields='MONITOR_SECONDS='+repr(seconds)+'\nALLOW_CONFIRMED_FOREIGN_RESUME='+repr(args.get('resume_after_confirmed_foreign',False))+'\nALLOW_INSPECTED_OCCUPANCY_RESUME='+repr(args.get('resume_after_inspected_occupancy',False))+'\n'
     result=transport.call(0,fields+REMOTE,seconds+240,'batch-run')
     (work/'summary.json').write_text(json.dumps(result,indent=2));print(json.dumps(result))
     safe=result.get('cleanup_confirmed',result.get('status')=='MATRIX_COMPLETED')
