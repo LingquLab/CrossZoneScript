@@ -12,7 +12,7 @@ def main():
  win=Path(os.environ.get('WINDIR','C:/Windows'))/'System32/OpenSSH/ssh.exe'
  ssh=str(win) if win.exists() else shutil.which('ssh');scp=str(win.with_name('scp.exe')) if win.exists() else shutil.which('scp')
  log=Path(f'urma-ep16-bs512-{revision[:7]}{suffix}-{attempt}.green.log')
- config={k:args[k] for k in ('qualification','rootinfo','clock_install') if k in args}
+ config={k:args[k] for k in ('qualification','rootinfo','clock_install','skip_qualification') if k in args}
  config['host']=host
  remote=('set -e\nsource /usr/local/Ascend/cann-9.2.T101/set_env.sh >/dev/null 2>&1\n'
   'export LD_LIBRARY_PATH='+shlex.quote(root+'/runtime-install/lib:'+root+'/runtime-install/lib64:'+root+'/dispatch-build')+':"${LD_LIBRARY_PATH:-}"\n'

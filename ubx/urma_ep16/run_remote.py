@@ -85,7 +85,11 @@ def main():
  assert (root/'build-revision').read_text().strip()==revision
  assert (root/'build-status.txt').read_text().strip()=='complete 0'
  assert not target84 or all(k in config for k in ('qualification','rootinfo','clock_install'))
- qualification=Path(config.get('qualification','/root/ubx-hccl-qualification/839f2fe249db2e7dab67/record.json'));assert qualification.is_file()
+ if config.get('skip_qualification'):
+  # The user explicitly requested operator-only testing on .84.
+  assert target84
+ else:
+  qualification=Path(config.get('qualification','/root/ubx-hccl-qualification/839f2fe249db2e7dab67/record.json'));assert qualification.is_file()
  label=f'bs512-full-nda32p5-urma-{attempt}';case=root/label;assert not case.exists(),'case already exists; inspect retained evidence'
  phase=root/(label+'-phase.txt');cleanup={}
  def mark(value):phase.write_text(value)
