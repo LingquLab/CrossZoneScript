@@ -24,6 +24,7 @@ for name,flags in [('control',[]),('search',['-L'+str(library.parent)]),('prefix
  q=subprocess.run(['bash','--noprofile','--norc','-c',prefix+shlex.join(args)],capture_output=True,text=True,timeout=120,cwd=cwd)
  (root/(name+'.stdout.log')).write_text(q.stdout);(root/(name+'.stderr.log')).write_text(q.stderr)
  row=dict(name=name,flags=flags,exit_code=q.returncode,errors=[s[:240] for s in q.stderr.splitlines() if 'error:' in s][:2]);results.append(row)
+ if name=='control':assert q.returncode!=0 and 'libc_sec.so' in q.stderr and 'Is a directory' in q.stderr,'Control did not reproduce the saved linker failure'
  if name!='control' and q.returncode==0:selected=flags;break
 state=dict(status='PASS' if selected is not None else 'FAIL',host='90.90.93.84',device_launch=False,scope='CPU linker only; no NPU or library execution',object_count=len(objects),library=str(library.resolve()),library_sha256=hashlib.sha256(library.read_bytes()).hexdigest(),results=results,selected_flags=selected)
 (root/'receipt.json').write_text(json.dumps(state,indent=2));print(json.dumps(state,separators=(',',':')))
