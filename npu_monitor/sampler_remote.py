@@ -99,7 +99,9 @@ with ThreadPoolExecutor(max_workers=8) as pool:
         last_sample = datetime.datetime.now(datetime.timezone.utc).isoformat()
         emit(dict(type='sample',host=HOST,at_utc=last_sample,
                   devices={str(d):counters[d].summary() for d in range(8)},
-                  state={str(d):counters[d].state() for d in range(8)}))
+                  state={str(d):counters[d].state() for d in range(8)},
+                  sampling_attempts=attempts,missed_ticks=missed_ticks,
+                  error_counts=error_counts))
         next_tick += interval
         now = time.monotonic()
         if now > next_tick:

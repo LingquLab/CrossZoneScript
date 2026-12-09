@@ -123,7 +123,7 @@ def main():
             # 当前查询异常不把上一次busy/idle状态冒充本窗口期末状态。
             code=stdout.channel.recv_exit_status()
             row['remote_exit_code']=code
-            stderr.read()
+            row['remote_stderr_bytes']=len(stderr.read())
             if code or row.get('type')!='final':
                 row['complete']=False
                 row['error']='sampler_did_not_finish_cleanly'
@@ -138,6 +138,10 @@ def main():
             for value in row.get('devices',{}).values():
                 value['last_has_process']=None
                 value['last_process_count']=None
+        transport=clients[host].get_transport()
+        row['ssh_transport_active']=bool(transport and transport.is_active())
+        transport_error=transport.get_exception() if transport else None
+        row['ssh_transport_error_type']=type(transport_error).__name__ if transport_error else None
         return row
 
     try:
@@ -177,6 +181,7 @@ def main():
         destination.write_text(json.dumps(report,indent=2),encoding='utf-8')
         report['saved_report']=str(destination)
         print(json.dumps(report))
+        return 0 if report['all_hosts_completed'] else 1
     finally:
         for host,client in clients.items():
             try:channels[host][0].write('STOP\n');channels[host][0].flush()
@@ -185,4 +190,4 @@ def main():
         lock.close()
 
 
-if __name__=='__main__':main()
+if __name__=='__main__':sys.exit(main())
