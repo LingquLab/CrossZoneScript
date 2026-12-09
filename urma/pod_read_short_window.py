@@ -29,9 +29,34 @@ if current.is_file():
    if child.is_file():
     data=json.loads(child.read_text());row={k:data.get(k) for k in ('run_id','status','reason','npu_test_run','cases_passed','cases_failed','cases_pending','cleanup')}
     row['preflight']=[{k:r.get(k) for k in ('node','status','reason','error_type','transport_exit','nightly_cases')} for r in data.get('preflight',[])]
-    row['failed']=[dict(name=n,**{k:c.get(k) for k in ('status','reason','errors','logs')}) for n,c in data.get('cases',{}).items() if c['status'] in ('FAIL','BLOCKED')][:2]
+    row['failed']=[dict(name=n,**{k:c.get(k) for k in ('status','reason')}) for n,c in data.get('cases',{}).items() if c['status'] in ('FAIL','BLOCKED')][:2]
+    row['attempts']=[dict(execution=a.get('execution'),nodes=[{k:n.get(k) for k in ('node','status','reason','error_type','transport_exit','common_environment_error','errors','owned_remaining','output')} for n in a.get('nodes',[])]) for a in data.get('attempts',[])][-1:]
     children.append(row)
   report['children']=children
+if DETAILS and report.get('children'):
+ import sys,concurrent.futures
+ sys.path.insert(0,str(root/'controller'))
+ from pod_transport import PodTransport
+ transport=PodTransport(cfg,root/'short-watch/transport')
+ child=report['children'][0];attempts=child.get('attempts',[])
+ if attempts:
+  attempt=attempts[-1]['execution'];run=child['run_id']
+  def read_node(node):
+   source="""import pathlib,json,re
+root=pathlib.Path(ROOT);base=pathlib.Path('/tmp/tilexr-dispatch-watch-'+RUN)
+paths=[base/(ATTEMPT+'.log'),base/'run-command.log',root/'results/watch'/RUN/ATTEMPT/'batches/qp8_8'/('rank'+str(NODE*8)+'.log')]
+result=[]
+for path in paths:
+ row={'file':path.name,'exists':path.is_file()}
+ if path.is_file():
+  lines=path.read_text(errors='replace').splitlines()
+  row.update(bytes=path.stat().st_size,errors=[line[:300] for line in lines if re.search(r'FAIL |Error:|error:|Traceback|failed|Failed|Aborted|terminate',line)][:6])
+ result.append(row)
+print(json.dumps({'node':NODE,'logs':result}))
+"""
+   fields=dict(ROOT=str(root/'suites'/cfg['revision'][:12]),RUN=run,ATTEMPT=attempt,NODE=node)
+   return transport.call(node,'\n'.join(k+'='+repr(v) for k,v in fields.items())+'\n'+source,25,'read-attempt')
+  with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:report['saved_node_logs']=list(pool.map(read_node,range(8)))
 print(json.dumps(report))
 '''
 
@@ -45,7 +70,7 @@ def main(args):
         lines=log.read_text(errors='replace').splitlines()
         report['saved_error_excerpt']=[line[:220] for line in lines if re.search(r'Error:|Exception:|Traceback|AssertionError',line)][:8]
     transport=PodTransport(args,work)
-    report['current']=transport.call(0,REMOTE,45,'read-status')
+    report['current']=transport.call(0,'DETAILS='+repr(args.get('details',False))+'\n'+REMOTE,75,'read-status')
     print(json.dumps(report))
     return 0
 
