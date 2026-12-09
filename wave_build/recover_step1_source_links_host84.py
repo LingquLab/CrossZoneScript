@@ -1,6 +1,10 @@
 """Recover only the failed Step1 source closure; preserve all prior effects."""
 from pathlib import Path
+import os
 HERE=Path(__file__).resolve().parent
+local=Path.cwd()/'step1-source-link-recovery-local-v2'
+assert not local.exists(),'Recovery local state exists; inspect without replay'
+local.mkdir();os.chdir(local)
 prepare=(HERE/'prepare_step1_baseline_host84.py').read_text()
 assert prepare.count("with tarfile.open(archive,'w:gz') as t:")==1
 prepare=prepare.replace("with tarfile.open(archive,'w:gz') as t:","with tarfile.open(archive,'w:gz',dereference=True) as t:")
