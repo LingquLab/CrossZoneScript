@@ -5,15 +5,15 @@ from pathlib import Path
 REMOTE=r'''
 import json,os,pathlib,re,subprocess
 root=pathlib.Path('/root');candidates=[]
-selected=[p for p in root.iterdir() if p.is_dir() and any(s in p.name.lower() for s in ('qualif','hccl','replacement'))]
-for parent in sorted(selected):
+selected=sorted([p for p in root.iterdir() if p.is_dir() and any(s in p.name.lower() for s in ('qualif','hccl','replacement'))],key=lambda p:(0 if 'qualif' in p.name.lower() else 1 if 'replacement' in p.name.lower() else 2,str(p)))
+for parent in selected:
  for directory,children,files in os.walk(parent):
   depth=len(pathlib.Path(directory).relative_to(parent).parts)
   children[:]=[n for n in children if n not in ('src','source','include','examples','.git','CMakeFiles','3rdparty')] if depth<3 else []
   for name in files:
    if name=='CMakeCache.txt' or not name.endswith(('.log','.json')):continue
    file=pathlib.Path(directory)/name
-   if not any(s in str(file).lower() for s in ('hccl','qualif','replacement')):continue
+   if not any(s in str(file).lower() for s in ('hccl','qualif')):continue
    if len(candidates)>=32:break
    candidates.append({'path':str(file),'bytes':file.stat().st_size})
   if len(candidates)>=32:break
