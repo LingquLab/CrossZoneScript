@@ -200,7 +200,7 @@ report={'interhost_ssh_exitcodes':codes,'all_interhost_ssh_ready':all(code==0 fo
         assert len(mpi) == 1
         return dict(stage='runtime-preparation-observed', hosts=reports, mpi=mpi[0], tests_started=False)
 
-    def start_runtime(self):
+    def check_occupancy(self):
         inventory = json.loads((self.state / 'clusters.json').read_text(encoding='utf-8-sig'))
         cluster = inventory['clusters']['megamoe-pod64']
         targets = [host['address'] for host in cluster['hosts']]
@@ -248,6 +248,13 @@ report={'checked_at_utc':datetime.datetime.now(datetime.timezone.utc).isoformat(
         code = code.replace('SESSION', repr(self.args['session_id']))
         occupancy = self.call(code, timeout=25, label='pre-runtime-occupancy')
         assert len(occupancy) == 8
+        return occupancy
+
+    def start_runtime(self):
+        inventory = json.loads((self.state / 'clusters.json').read_text(encoding='utf-8-sig'))
+        cluster = inventory['clusters']['megamoe-pod64']
+        targets = [host['address'] for host in cluster['hosts']]
+        occupancy = self.check_occupancy()
         if not all(row['all_idle'] for row in occupancy):
             return dict(stage='waiting-for-idle', occupancy=occupancy, retry_after_seconds=60,
                         npu_workload_started=False)
@@ -345,6 +352,89 @@ else:
                 time.sleep(max(0, min(60, next_check - time.monotonic())))
         return result
 
+    def qualify_hccl(self):
+        occupancy = self.check_occupancy()
+        if not all(row['all_idle'] for row in occupancy):
+            return dict(stage='waiting-for-idle', occupancy=occupancy, retry_after_seconds=60,
+                        npu_workload_started=False)
+        source = (Path(__file__).resolve().parent / 'hccl_rank.py').read_text()
+        code = '''import hashlib,json,subprocess
+from pathlib import Path
+work=Path(REMOTE_ROOT);runtime=work/'runtime';name='megamoe-full64-979aa1f-a1'
+(runtime/'hccl_rank.py').write_text(SOURCE)
+image=subprocess.run(['docker','inspect','--format','{{.Image}}',name],capture_output=True,text=True,check=True,timeout=8).stdout.strip()
+host_config=json.loads(subprocess.run(['docker','inspect','--format','{{json .HostConfig}}',name],capture_output=True,text=True,check=True,timeout=8).stdout)
+paths={'hccl_test':'/usr/local/Ascend/cann-9.3.0/tools/hccl_test/bin/all_reduce_test','mpi_library':'/usr/local/mpich-4.1.3/lib/libmpi.so.12','driver_version':'/usr/local/Ascend/driver/version.info','firmware_version':'/usr/local/Ascend/firmware/version.info','rootinfo':str(runtime/'rootinfo.json'),'topology':str(runtime/'topology.json'),'cxx_runtime':str(work/'output/compiler-runtime/libstdc++.so.6')}
+stamp={'image_id':image,'devices':list(range(8)),'algorithm':'aiv_only'}
+stamp['container_access']={key:host_config.get(key) for key in ('Devices','Runtime','ShmSize','IpcMode','Ulimits','CapAdd','SecurityOpt','Privileged')}
+for key,value in paths.items():
+ path=Path(value);stamp[key+'_sha256']=hashlib.sha256(path.read_bytes()).hexdigest() if path.is_file() else None
+assert stamp['hccl_test_sha256'] and stamp['mpi_library_sha256'] and stamp['driver_version_sha256']
+(runtime/'hccl-environment.json').write_text(json.dumps(stamp,indent=2));print(json.dumps(stamp))
+'''.replace('REMOTE_ROOT', repr(self.remote_root)).replace('SOURCE', repr(source))
+        stamps = self.call(code, timeout=30, label='hccl-environment')
+        assert len(stamps) == 8
+        identity = hashlib.sha256(json.dumps(stamps, sort_keys=True).encode()).hexdigest()
+        reportfile = self.state / 'hccl-qualification-result.json'
+        retained = [reportfile]
+        for directory in (self.state, self.workspace, Path.cwd()):
+            retained += list(directory.glob('*hccl*qualification*.json'))[:20]
+        for path in dict.fromkeys(retained):
+            if not path.is_file() or path.stat().st_size > 65536:
+                continue
+            saved = json.loads(path.read_text(encoding='utf-8-sig'))
+            if saved.get('environment_id') == identity:
+                if saved.get('status') == 'PASS':
+                    return dict(saved, reused=True)
+                return dict(status='BLOCKED', reason='该环境已有未通过或未完成的 HCCL 资格认证，禁止重跑',
+                            environment_id=identity, retained_report=str(path))
+        assert not reportfile.exists(), '已有其他环境的资格认证记录；需检查身份后继续'
+        reportfile.write_text(json.dumps(dict(status='RUNNING', environment_id=identity,
+            environment=stamps, algorithm='aiv_only', world_size=64, npu_launch_attempted=True), indent=2))
+        code = '''import json,os,subprocess
+from pathlib import Path
+work=Path(REMOTE_ROOT);runtime=work/'runtime'
+probe=json.loads((runtime/'mpi-probe-v2-result.json').read_text());assert probe['status']=='PASS' and probe['all_64_ranks']
+assert not (runtime/'hccl-launch.json').exists(),'HCCL launch already attempted; inspect saved result'
+readiness=json.loads((runtime/'mpi-bootstrap-readiness.json').read_text())
+env=os.environ.copy();env['HYDRA_LAUNCHER_AUTOFORK']='0';env['LD_LIBRARY_PATH']='/usr/local/mpich-4.1.3/lib:'+env.get('LD_LIBRARY_PATH','')
+command=['/usr/local/mpich-4.1.3/bin/mpirun','-iface',readiness['master_interfaces'][0],'-launcher','ssh','-launcher-exec',str(runtime/'mpi_ssh.py'),'-f',str(runtime/'hostfile'),'-ppn','8','-n','64','-genvnone','/work/runtime/runtime_env.sh','python3','/work/runtime/hccl_rank.py']
+report={'status':'RUNNING','command':command,'npu_launch_attempted':True}
+(runtime/'hccl-launch.json').write_text(json.dumps(report,indent=2))
+log=runtime/'hccl-launch.log'
+try:
+ with log.open('w') as stream:result=subprocess.run(command,stdout=stream,stderr=subprocess.STDOUT,env=env,timeout=450)
+ report.update(status='EXITED',exit_code=result.returncode)
+except subprocess.TimeoutExpired:report.update(status='TIMED_OUT',exit_code=None,cleanup_required=True)
+(runtime/'hccl-launch.json').write_text(json.dumps(report,indent=2));print(json.dumps(report))
+'''.replace('REMOTE_ROOT', repr(self.remote_root))
+        launches = self.call(code, cluster='builder', timeout=480, label='hccl-launch')
+        assert len(launches) == 1
+        code = '''import json
+from pathlib import Path
+directory=Path(REMOTE_ROOT)/'runtime/hccl-qualification'
+rows=[json.loads(path.read_text()) for path in sorted(directory.glob('rank*.json'))]
+print(json.dumps({'ranks':rows}))
+'''.replace('REMOTE_ROOT', repr(self.remote_root))
+        hosts = self.call(code, timeout=20, label='hccl-rank-results')
+        rows = [row for host in hosts for row in host['ranks']]
+        all_ranks = sorted(row['rank'] for row in rows) == list(range(64))
+        exits_ok = all_ranks and all(row.get('exit_code') == 0 for row in rows)
+        explicit_failure = any(row.get('explicit_hccl_failure', False) for row in rows)
+        success_rows = sum(len(row.get('correctness_success_lines', [])) for row in rows)
+        passed = launches[0].get('exit_code') == 0 and exits_ok and success_rows > 0 and not explicit_failure
+        result = dict(status='PASS' if passed else 'FAIL', environment_id=identity, environment=stamps,
+            algorithm='aiv_only', world_size=64, rank_records=len(rows), all_ranks_present=all_ranks,
+            zero_exit_ranks=sum(row.get('exit_code') == 0 for row in rows),
+            correctness_success_rows=success_rows, explicit_hccl_failure=explicit_failure,
+            launch=launches[0], npu_launch_attempted=True, per_rank=rows)
+        reportfile.write_text(json.dumps(result, indent=2))
+        summary = {key: value for key, value in result.items() if key not in ('environment', 'per_rank')}
+        summary['report'] = str(reportfile)
+        summary['first_failed_rank'] = next((row for row in rows if row.get('exit_code') != 0 or
+                                              row.get('explicit_hccl_failure')), None)
+        return summary
+
 
 def main():
     parser = argparse.ArgumentParser()
@@ -354,10 +444,13 @@ def main():
     operation = Operations(args)
     try:
         phases = {'stage-runtime': operation.stage_runtime, 'prepare-runtime': operation.prepare_runtime,
-                  'start-runtime': operation.start_runtime, 'wait-runtime': operation.wait_runtime}
+                  'start-runtime': operation.start_runtime, 'wait-runtime': operation.wait_runtime,
+                  'qualify-hccl': operation.qualify_hccl}
         result = phases[args['phase']]()
         (operation.state / f"{args['phase']}-result.json").write_text(json.dumps(result, indent=2))
         print(json.dumps(result))
+        if result.get('status') in ('FAIL', 'BLOCKED', 'TIMED_OUT'):
+            raise SystemExit(1)
     except Exception as error:
         result = dict(phase=args['phase'], error_type=type(error).__name__, diagnostic=str(error)[:200])
         (operation.state / f"{args['phase']}-result.json").write_text(json.dumps(result, indent=2))
