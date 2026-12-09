@@ -65,7 +65,7 @@ def main():
  win=Path(os.environ.get('WINDIR','C:/Windows'))/'System32/OpenSSH/ssh.exe'
  ssh=str(win) if win.exists() else shutil.which('ssh')
  result=subprocess.run([ssh,'-o','BatchMode=yes','-o','ConnectTimeout=12','-o','StrictHostKeyChecking=yes',
-  'root@90.90.93.84',shlex.join(['python3','-'])],input=REMOTE.encode(),capture_output=True,timeout=80)
+  'root@90.90.93.84',shlex.join(['python3','-'])],input=REMOTE.encode(),capture_output=True,timeout=150)
  Path('urma-ep16-84-prerequisites.green.log').write_bytes(result.stdout+result.stderr)
  assert result.returncode==0
  print(json.dumps(json.loads(result.stdout),separators=(',',':')))
