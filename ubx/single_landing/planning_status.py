@@ -34,20 +34,30 @@ from pathlib import Path
 root=Path(sys.argv[1]);bs=sys.argv[2];mode=sys.argv[3];failed=sys.argv[4]=='1';suffix=sys.argv[5] if len(sys.argv)>5 and sys.argv[5]!='none' else ''
 out=root/('results-bs'+bs+'-'+mode+suffix)
 directories=list(out.glob('rank*'))
-lengths=[]
+lengths=[];batch_started=0;workers_passed=0;mr_errors=0
+def tail(path,limit=65536):
+ if not path.is_file(): return ''
+ with path.open('rb') as stream:
+  stream.seek(max(0,path.stat().st_size-limit))
+  return stream.read(limit).decode(errors='replace')
 for d in directories:
  p=d/'rounds.jsonl'
  lengths.append(sum(1 for _ in p.open()) if p.is_file() else 0)
+ text=tail(d/'worker.log')
+ batch_started+=int('dispatch_batch_begin node=' in text)
+ workers_passed+=int('DISPATCH_PASS node=' in text)
+ mr_errors+=int('RDMA MR registration failed errno=' in text)
 result={'clock_models':len(list((out/'clock-calibration').glob('*.model'))),'rank_directories':len(directories),
- 'rounds_min':min(lengths,default=0),'rounds_max':max(lengths,default=0),'host_result':(out/'host-result.json').is_file()}
+ 'rounds_min':min(lengths,default=0),'rounds_max':max(lengths,default=0),'host_result':(out/'host-result.json').is_file(),
+ 'dispatch_batch_started':batch_started,'workers_passed':workers_passed,'mr_errors':mr_errors}
 if failed:
  p=root/('bs'+bs+'-'+mode+suffix+'-controller.log')
- if p.is_file(): result['controller_tail']=p.read_text(errors='replace').splitlines()[-8:]
+ if p.is_file(): result['controller_tail']=tail(p).splitlines()[-8:]
  logs=[]
  for d in directories:
   p=d/'worker.log'
   if not p.is_file(): continue
-  lines=p.read_text(errors='replace').splitlines()
+  lines=tail(p).splitlines()
   selected=[s for s in lines if any(term in s.lower() for term in ('failed','error','timeout','mismatch','exception','507046'))]
   if selected:
    logs.append({'rank':d.name,'error_lines':selected[-3:]})
