@@ -18,7 +18,7 @@ new='            ids += (identifiers[:, 2].to(torch.int64) + 8) * 32 + identifie
 assert s.count(old)==1, 'Unexpected identifier decoding'
 s=s.replace(old,new);compile(s,str(p),'exec');p.write_text(s)
 node=next(n for n in ast.parse(s).body if isinstance(n,ast.FunctionDef) and n.name=='payload')
-probe=ast.unparse(node)+'''
+probe=ast.unparse(node)+"""
 import torch,json
 results=[]
 for b in (128,256,512):
@@ -31,7 +31,7 @@ for b in (128,256,512):
  assert len(decoded.unique())==16*b
  results.append({'batch':b,'rows':16*b,'exact_fp8_roundtrip':True,'unique_ids':len(decoded.unique())})
 print(json.dumps(results))
-'''
+"""
 q=subprocess.run([cfg['baseline_python'],'-c',probe],capture_output=True,text=True,timeout=50,env={**os.environ,'TORCH_DEVICE_BACKEND_AUTOLOAD':'0'})
 assert q.returncode==0, q.stderr[-400:]
 r={'device_launch':False,'corrected_test_script':str(p),'corrected_test_sha256':hashlib.sha256(p.read_bytes()).hexdigest(),'original_test_sha256':cfg['test_script_sha256'],'cpu_validation':json.loads(q.stdout),'devices':[],'ancestors':[],'checked_at':time.time()}
