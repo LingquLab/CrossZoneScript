@@ -13,14 +13,14 @@ lines=log.read_text(errors='replace').splitlines()
 r=dict(read_only=True,device_launch=False,test_reexecuted=False,host='90.90.93.84',status=s['status'],log_bytes=log.stat().st_size)
 indices=[i for i,x in enumerate(lines) if any(k in x for k in ['RuntimeError:','507033','[ERROR]','ERR001','Inner Error','EI000'])]
 if indices:
- i=indices[0];r['first_error_context']=[x[:240] for x in lines[max(0,i-2):min(len(lines),i+7)]]
-r['python_frames']=[x[:230] for x in lines if 'File "' in x][:3]
+ i=indices[0];r['first_error_context']=[x[:200] for x in lines[max(0,i-1):min(len(lines),i+4)]]
+r['python_frames']=[x[:180] for x in lines if 'File "' in x][:2]
 text='\n'.join(lines);pids=list(dict.fromkeys(re.findall(r'PID[:= ]+(\d+)',text)+re.findall(r'pid\s*:\s*(\d+)',text)))[:2]
 r['plogs']=[]
 for pid in pids:
- for p in sorted(Path('/root/ascend/log').glob('**/plog-'+pid+'*.log'))[:2]:
+ for p in sorted(Path('/root/ascend/log').glob('**/plog-'+pid+'*.log'))[:1]:
   if p.stat().st_size>8*1024*1024:continue
-  rows=p.read_text(errors='replace').splitlines();errors=[x[:300] for x in rows if '[ERROR]' in x][:3]
+  rows=p.read_text(errors='replace').splitlines();errors=[x[:240] for x in rows if '[ERROR]' in x][:2]
   r['plogs'].append(dict(file=p.name,bytes=p.stat().st_size,first_errors=errors))
 def health(device):
  try:q=subprocess.run(['npu-smi','info','-t','health','-i',str(device)],capture_output=True,text=True,timeout=8)
@@ -30,7 +30,7 @@ def health(device):
 with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:views=list(pool.map(health,range(16)))
 (root/'current-health-read.json').write_text(json.dumps(views,indent=2))
 r['health_ok_devices']=[v['device'] for v in views if any(re.search(r'Health Status\s*:\s*OK\b',x) for x in v.get('rows',[]))]
-r['health_other']=[v for v in views if v['device'] not in r['health_ok_devices']][:4]
+r['health_other']=[v for v in views if v['device'] not in r['health_ok_devices']][:2]
 q=subprocess.run(['python3','-c',CHECKER,'-'],input=json.dumps({'version':1,'defaults':{'devices':list(range(16))},'environments':[{'name':'90.90.93.84','ssh':'local'}]}),capture_output=True,text=True,timeout=45)
 assert q.returncode in (0,1,3);d=json.loads(q.stdout)['environments'][0];r['occupancy']=dict(status=d['status'],busy_or_unknown=[x['id'] for x in d['devices'] if x['state']!='idle'])
 text=json.dumps(r,separators=(',',':'));assert len(text.encode())<=4096;print(text)
