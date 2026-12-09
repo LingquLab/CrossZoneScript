@@ -1,4 +1,4 @@
-"""Run only BS32/full on the authorized pair, after common-object binding and authorized cleanup."""
+"""Run one supported BS/full case on the authorized pair, after common-object binding and authorized cleanup."""
 import argparse
 import concurrent.futures
 import json
@@ -9,6 +9,7 @@ import subprocess
 
 parser=argparse.ArgumentParser();parser.add_argument('--args-file',type=Path,required=True)
 cfg=json.loads(parser.parse_args().args_file.read_text(encoding='utf-8'))
+bs=cfg.get('bs',32);assert bs in (32,64,128,256)
 namespace=Path(cfg['namespace']);assert re.fullmatch(r'ep32-source-plan-[a-z0-9-]+',str(namespace))
 state=json.loads((namespace/'prepare-state.json').read_text())
 binding=json.loads((namespace/'device-binding.json').read_text())
@@ -17,9 +18,9 @@ assert cfg.get('clear_occupancy_authorized') is True
 inventory=json.loads(Path(__file__).with_name('env_list.json').read_text())
 hosts=[r['host'] for r in inventory['environments']];assert list(state['hosts'])==hosts
 attempt=cfg.get('attempt',1);assert type(attempt) is int and attempt>=1
-receipt=namespace/('bs32-attempt'+str(attempt)+'-execution.json')
+receipt=namespace/('bs'+str(bs)+'-attempt'+str(attempt)+'-execution.json')
 assert not receipt.exists(),'Inspect retained attempt and logs before repeating'
-record=dict(revision=state['revision'],bs=32,profile_mode='full',attempt=attempt,status='RUNNING',stage='cleanup',hosts=state['hosts'])
+record=dict(revision=state['revision'],bs=bs,profile_mode='full',attempt=attempt,status='RUNNING',stage='cleanup',hosts=state['hosts'])
 def save():receipt.write_text(json.dumps(record,indent=2),encoding='utf-8')
 save()
 cleanup=Path(__file__).with_name('cleanup_remote.py').read_bytes()
@@ -27,7 +28,7 @@ def clean(host):
  p=subprocess.run(['ssh','-o','BatchMode=yes','-o','ConnectTimeout=8','root@'+host,
   'python3 - '+shlex.quote(json.dumps(inventory['defaults']['devices']))],input=cleanup,capture_output=True,timeout=70)
  evidence=json.loads(p.stdout) if p.stdout else {}
- (namespace/('cleanup-'+host+'-attempt'+str(attempt)+'.json')).write_text(json.dumps(dict(exit=p.returncode,evidence=evidence,
+ (namespace/('cleanup-bs'+str(bs)+'-'+host+'-attempt'+str(attempt)+'.json')).write_text(json.dumps(dict(exit=p.returncode,evidence=evidence,
   stderr=p.stderr.decode(errors='replace')),indent=2),encoding='utf-8')
  return dict(host=host,exit=p.returncode,terminated=evidence.get('terminated',[]),forced=evidence.get('forced',[]),idle=evidence.get('idle',False))
 with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool: cleared=list(pool.map(clean,hosts))
@@ -52,14 +53,14 @@ python3 - "$@" <<'REMOTE_PY'
 def run(item):
  index,host=item;root=state['hosts'][host]['root']
  command=['ssh','-o','BatchMode=yes','-o','ConnectTimeout=8','root@'+host,
-  'bash -s -- '+root+' '+str(index)+' 32 '+state['revision']+' '+str(attempt)+' run '+str(port)+' full '+state['revision']+' '+hosts[0]+' '+str(int(cfg.get('verify_control_cq_tail',False))) ]
+  'bash -s -- '+root+' '+str(index)+' '+str(bs)+' '+state['revision']+' '+str(attempt)+' run '+str(port)+' full '+state['revision']+' '+hosts[0]+' '+str(int(cfg.get('verify_control_cq_tail',False))) ]
  p=subprocess.run(command,input=wrapper.encode(),capture_output=True,timeout=850)
- (namespace/('bs32-host'+str(index)+'-attempt'+str(attempt)+'.stdout')).write_bytes(p.stdout)
- (namespace/('bs32-host'+str(index)+'-attempt'+str(attempt)+'.stderr')).write_bytes(p.stderr)
+ (namespace/('bs'+str(bs)+'-host'+str(index)+'-attempt'+str(attempt)+'.stdout')).write_bytes(p.stdout)
+ (namespace/('bs'+str(bs)+'-host'+str(index)+'-attempt'+str(attempt)+'.stderr')).write_bytes(p.stderr)
  summary=json.loads(p.stdout) if p.returncode==0 else dict(error='Read retained controller and worker diagnostics')
  return dict(host=host,exit=p.returncode,summary=summary)
 with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool: results=list(pool.map(run,enumerate(hosts)))
 record.update(stage='complete' if all(r['exit']==0 for r in results) else 'FAILED',status='EXITED',results=results);save()
-if all(r['exit']==0 for r in results):(namespace/'bs32-success.json').write_text(json.dumps(record,indent=2),encoding='utf-8')
+if all(r['exit']==0 for r in results):(namespace/('bs'+str(bs)+'-success.json')).write_text(json.dumps(record,indent=2),encoding='utf-8')
 print(json.dumps(record,separators=(',',':')))
 assert all(r['exit']==0 for r in results),'Read saved evidence before any retry'

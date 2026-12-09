@@ -12,7 +12,7 @@ import subprocess
 import sys
 
 root=Path(sys.argv[1]);index=int(sys.argv[2]);bs=int(sys.argv[3]);revision=sys.argv[4]
-assert bs==32
+assert bs in (32,64,128,256)
 attempt=int(sys.argv[5]) if len(sys.argv)>5 else 1
 suffix=f'-attempt{attempt}' if attempt>1 else ''
 mode=sys.argv[8]
@@ -31,7 +31,7 @@ if not read_only:
     with concurrent.futures.ThreadPoolExecutor(max_workers=16) as pool:
         assert all(pool.map(idle,range(16))),'NPU occupied or probe indeterminate'
     port_base=int(sys.argv[7]) if len(sys.argv)>7 else 22000
-    port=port_base+(32,64,128,256).index(bs)*(600 if port_base==22000 else 1000)
+    port=port_base
     command=['python3',str(runner),'--host-index',str(index),'--local-ranks','16','--devices',*map(str,range(16)),
              '--nics',*[f'hrn5_{i//2}' for i in range(16)],'--coordinator',sys.argv[10],'--port',str(port),
              '--build',str(root/'build'),'--output',str(output),'--bs',str(bs),'--tick-hz','1000000000',

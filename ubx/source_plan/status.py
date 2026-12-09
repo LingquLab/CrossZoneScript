@@ -12,7 +12,7 @@ namespace=Path(cfg['namespace']);assert re.fullmatch(r'ep32-source-plan-[a-z0-9-
 state_path=namespace/'prepare-state.json'
 state=json.loads(state_path.read_text()) if state_path.is_file() else {}
 receipts=[]
-for p in sorted(namespace.glob('bs32-attempt*-execution.json')):
+for p in sorted(namespace.glob('bs*-attempt*-execution.json')):
  r=json.loads(p.read_text());receipts.append(dict(file=p.name,status=r.get('status'),stage=r.get('stage'),cleanup=r.get('cleanup'),results=r.get('results')))
 remote='''import json,sys
 from pathlib import Path
@@ -31,7 +31,7 @@ if active.is_file():
  a=json.loads(active.read_text());o=Path(a['output']);dirs=list(o.glob('rank*'))
  counts=[sum(1 for _ in (d/'rounds.jsonl').open()) if (d/'rounds.jsonl').is_file() else 0 for d in dirs]
  result['case']=dict(output=str(o),rank_directories=len(dirs),rounds_min=min(counts,default=0),rounds_max=max(counts,default=0),host_result=(o/'host-result.json').is_file())
- log=r/('bs32-full'+('-attempt'+str(sys.argv[2]) if int(sys.argv[2])>1 else '')+'-controller.log')
+ log=r/('bs'+str(a['bs'])+'-full'+('-attempt'+str(sys.argv[2]) if int(sys.argv[2])>1 else '')+'-controller.log')
  if log.is_file():result['controller_tail']=log.read_text(errors='replace').splitlines()[-7:]
  worker_errors=[]
  for d in sorted(dirs):
@@ -47,7 +47,8 @@ def check(item):
  p=subprocess.run(['ssh','-o','BatchMode=yes','-o','ConnectTimeout=8','root@'+host,'python3 - '+entry['root']+' '+str(cfg.get('attempt',1))],input=remote.encode(),capture_output=True,timeout=35)
  return dict(host=host,exit=p.returncode,evidence=json.loads(p.stdout) if p.returncode==0 else dict(error='Scoped SSH read failed'))
 with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool: hosts=list(pool.map(check,state.get('hosts',{}).items()))
-report=dict(revision=state.get('revision'),status=state.get('status'),stage=state.get('stage'),build_results=state.get('results'),receipts=receipts,hosts=hosts)
+matrix=namespace/'sizes-matrix-state.json'
+report=dict(matrix=json.loads(matrix.read_text()) if matrix.is_file() else None,revision=state.get('revision'),status=state.get('status'),stage=state.get('stage'),build_results=state.get('results'),receipts=receipts,hosts=hosts)
 (namespace/'last-status.json').write_text(json.dumps(report,indent=2),encoding='utf-8')
 payload=json.dumps(report,separators=(',',':'))
 if len(payload.encode('utf-8'))>6500:
