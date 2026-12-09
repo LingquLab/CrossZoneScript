@@ -43,7 +43,7 @@ try:
   sha=hashlib.sha256((Path(p['sdk'])/'lib/libshmem.so').read_bytes()).hexdigest()
   if sdk_hash is None:sdk_hash=sha;cann_path=cfg['cann']
   assert sha==sdk_hash and cfg['cann']==cann_path
-  probe='import hashlib,json,torch,deep_ep;from pathlib import Path;from deep_ep._native import require_native;n=require_native("A/B provenance");p=Path(n.shmem_library_path()).resolve();assert n.low_latency_clock_alignment_version==2;assert not torch.npu.is_initialized();print(json.dumps(dict(shmem_library_path=str(p),shmem_sha256=hashlib.sha256(p.read_bytes()).hexdigest(),clock_protocol=n.low_latency_clock_alignment_version)))'
+  probe='import hashlib,json,torch,torch_npu,deep_ep;from pathlib import Path;from deep_ep._native import require_native;n=require_native("A/B provenance");p=Path(n.shmem_library_path()).resolve();assert n.low_latency_clock_alignment_version==2;assert not torch.npu.is_initialized();print(json.dumps(dict(shmem_library_path=str(p),shmem_sha256=hashlib.sha256(p.read_bytes()).hexdigest(),clock_protocol=n.low_latency_clock_alignment_version)))'
   prefix='set -e\nsource '+shlex.quote(cfg['cann']+'/set_env.sh')+' >/dev/null 2>&1\nexport TORCH_DEVICE_BACKEND_AUTOLOAD=0\n'
   args=['bash','--noprofile','--norc','-c',prefix+shlex.join([p['runtimes']['wave']['python'],'-c',probe])]
   q=subprocess.run(args,capture_output=True,text=True,timeout=90,cwd=parent)
