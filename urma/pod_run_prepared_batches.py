@@ -15,6 +15,11 @@ def confirmed_foreign_interruption(child,allow_unreadable=False):
  batch=attempts[-1];bad=[n for n in batch.get('nodes',[]) if n.get('status')!='PASS']
  if not bad:return False
  for node in bad:
+  if allow_unreadable and node.get('status')=='BUSY':
+   devices=node.get('devices',[])
+   if node.get('npu_test_run') is not False or len(devices)!=8:return False
+   if any(d.get('state') not in ('idle','busy') for d in devices) or not any(d.get('state')=='busy' for d in devices):return False
+   continue
   if node.get('status')!='FAIL' or node.get('reason')!='FOREIGN_PROCESS_OR_UNKNOWN_OCCUPANCY':return False
   devices=node.get('occupancy_at_stop',{}).get('devices',[])
   if len(devices)!=8 or any(d.get('state')=='unknown' for d in devices):return False
