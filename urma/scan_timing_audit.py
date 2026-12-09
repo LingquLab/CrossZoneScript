@@ -76,7 +76,7 @@ def audit_markdown(audit):
             '确认的执行方式：Host预先编表，kernel在UB构造WQE，经MTE3写入SQ，等待发布完成后用st_dev敲doorbell；普通Dispatch每8条WQE提交一批，每条请求CQE，先提交本队列全部批次，再逐CQE排空。single入口实际使用SIMD构包。','',
             '发现的缺口与限制：','',
             '- CQ错误检查缺口：device/bench.cpp的正常Drain只依据owner位回收，没有像SDK UDMAPollCQ那样校验status/substatus和完成entryIdx。owner翻转并不等于成功完成；这是代码层面可确认的防错缺口，但尚无证据表明已采纳样本实际出现过错误CQE。',
-            '- 完成契约尚需对齐：普通bench WQE使用COMPLETION=0x20，SDK UDMAWrite默认ORDERED_COMPLETION=0x22；另有优化路径的阶段尾0x2D。不能把这些标志无条件视为等价，也不能未经语义核验就直接替换某个数值。',
+            '- 完成与排序要求尚需对齐：普通bench WQE使用COMPLETION=0x20，SDK UDMAWrite默认ORDERED_COMPLETION=0x22；另有优化路径的阶段尾0x2D。不能把这些标志无条件视为等价，也不能未经语义核验就直接替换某个数值。',
             '- 并行度不同：QP16:8时URMA可有24个CLOS及7个FullMesh活跃队列/block，全MTE固定8个memory worker。混合分流还可能同时运行两类block，因此比例变化也改变资源分配。',
             '- 性能优化程度不同：普通URMA描述符生产采用逐批MTE2→SIMD→MTE3同步，共用缓冲；并未复用优化多jetty路径的双缓冲描述符生产。NIC已提交的数据仍能与后续构包重叠，不能因此说整个URMA数据面完全串行。每条WQE的CQE回收成本也计入测量，不能称为URMA峰值。','',
             '原始Host planner的CPU核验（固定提交589a3af5ca92，rank0、64P、行宽10240、QP16:8；没有启动NPU）：','',
