@@ -105,7 +105,7 @@ try:
     root=run([*ssh, 'umask 077; mktemp -d "$PWD/tilexr-full-8p.XXXXXXXX"'],30).decode().strip()
     assert re.fullmatch(r"/.*/tilexr-full-8p\.[A-Za-z0-9]+",root)
     state["root"]=root
-    (workspace/"build.sh").write_text(build, encoding="utf-8")
+    (workspace/"build.sh").write_bytes(build.encode("utf-8"))
     payload=workspace/"payload.tar.gz"
     with tarfile.open(payload,"w:gz") as archive:
         for name in ("source.tar","spdlog.tar","picojson.tar","build.sh"):
