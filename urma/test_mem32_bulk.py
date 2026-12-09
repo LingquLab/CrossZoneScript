@@ -10,10 +10,17 @@ import unittest
 from unittest.mock import patch
 
 from pod_run_mem32_bulk import batch_controller,REMOTE
+from pod_run_shared_scan import ratio_controller
 
 
 class BulkTests(unittest.TestCase):
     def test_fresh_full_matrix_scheduling_and_release(self):
+        self.check_scheduling(False)
+
+    def test_shared_ratio_subset_does_not_run_other_phases(self):
+        self.check_scheduling(True)
+
+    def check_scheduling(self, ratio_only):
         cases=json.loads(Path(__file__).with_name('nightly_cases.json').read_text())['cases']
         cases=[c for c in cases if c['phase']!='burst']
         phases={}
@@ -47,21 +54,23 @@ class BulkTests(unittest.TestCase):
                 return row
         self_outer=self
         original=Path(__file__).with_name('pod_run_grouped_nightly.py').read_text()
-        text=batch_controller(original);namespace={'__name__':'tested_bulk','__file__':str(Path(__file__))}
+        selected=[c['name'] for c in cases if not ratio_only or c['phase']=='ratio']
+        text=(ratio_controller if ratio_only else batch_controller)(original)
+        namespace={'__name__':'tested_bulk','__file__':str(Path(__file__))}
         with tempfile.TemporaryDirectory() as temp:
             work=Path(temp);stage=work/'basic-cluster-stage-589a3af5ca92';stage.mkdir()
             (stage/'summary.json').write_text(json.dumps(dict(status='PASS',revision='589a3af5ca92d774a29097f712854b68c88f1afd',runtime='host',nodes=[dict(artifacts=[])])))
             def sleep(seconds):clock[0]+=seconds
             with patch.dict(sys.modules,{'pod_transport':SimpleNamespace(PodTransport=Transport)}),patch('os.getcwd',return_value=str(work)),patch('time.monotonic',side_effect=lambda:clock[0]),patch('time.sleep',side_effect=sleep):
                 exec(compile(text,'bulk-controller','exec'),namespace)
-                code=namespace['main'](dict(revision='589a3af5ca92d774a29097f712854b68c88f1afd',run_id='cpu-full-scan',runtime='host',start=True,batch_size=108,batch_window_seconds=570,cooldown_seconds=60,retry_failed=0,max_wall_seconds=1800,deployment_id='a'*64))
+                code=namespace['main'](dict(revision='589a3af5ca92d774a29097f712854b68c88f1afd',run_id='cpu-full-scan',runtime='host',start=True,batch_size=108,batch_window_seconds=570,cooldown_seconds=60,retry_failed=0,max_wall_seconds=1800,deployment_id='a'*64,selected_case_names=selected))
             self.assertEqual(code,0)
             flat=[n for group in runs for n in group]
-            self.assertEqual(len(flat),312);self.assertEqual(len(set(flat)),312)
-            self.assertEqual(set(flat),{c['name'] for c in cases})
-            self.assertEqual(len(runs),6)
+            self.assertEqual(len(flat),len(selected));self.assertEqual(len(set(flat)),len(selected))
+            self.assertEqual(set(flat),set(selected))
+            self.assertEqual(len(runs),1 if ratio_only else 6)
             self.assertLessEqual(max(map(len,runs)),108)
-            self.assertEqual(len(events),12)
+            self.assertEqual(len(events),2 if ratio_only else 12)
 
     def test_remote_script_compiles(self):
         compile(REMOTE,'bulk-remote','exec')

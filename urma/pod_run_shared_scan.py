@@ -1,0 +1,72 @@
+"""复用共核单例二进制，空闲后重新测量108项比例扫描。"""
+import argparse
+import json
+from pathlib import Path
+import re
+
+from pod_prepare_mem32_canary import single_case_controller
+from pod_run_mem32_bulk import batch_controller
+from pod_transport import PodTransport
+
+
+def ratio_controller(text):
+    text = single_case_controller(batch_controller(text))
+    old = "assert expected==1 and suite=='dispatch','CANARY_MUST_SELECT_ONE_DISPATCH_CASE'"
+    assert text.count(old) == 1
+    text = text.replace(old, "assert expected==108 and suite=='dispatch','RATIO_SCAN_MUST_SELECT_108_CASES'")
+    compile(text, 'shared-ratio-controller', 'exec')
+    return text
+
+
+INSPECT = r'''
+import json,pathlib
+home=pathlib.Path('/opt/tilexr-comm-nightly-86d5/shared-core-scan')
+report=dict(scope='saved shared-core scan evidence only',npu_test_run=False)
+for name in ('setup.json','admission.json','latest.json'):
+ p=home/name
+ if p.is_file():report[name]=json.loads(p.read_text())
+lock=home/'watch.lock'
+if lock.is_file():
+ pid=lock.read_text().strip();report['watch_lock']=dict(pid_exists=pid.isdigit() and pathlib.Path('/proc',pid).exists())
+p=home/'latest.json'
+if p.is_file() and json.loads(p.read_text()).get('run_id'):
+ run=json.loads(p.read_text())['run_id'];p=home/'state'/('dispatch-nightly-'+run)/'summary.json'
+ if p.is_file():
+  data=json.loads(p.read_text());report['progress']={k:data.get(k) for k in ('status','reason','cases_passed','cases_failed','cases_pending','npu_may_be_active','cleanup')}
+  report['last_nodes']=[{k:n.get(k) for k in ('node','status','reason','current_case')} for b in data.get('attempts',[])[-1:] for n in b.get('nodes',[])]
+for p in (home/'logs').glob('*.log'):
+ report[p.name]=[s[:220] for s in p.read_text(errors='replace').splitlines() if any(v in s for v in ('Error','Traceback','AssertionError'))][-6:]
+print(json.dumps(report))
+'''
+
+
+def main(args):
+    work = Path.cwd() / 'shared-core-scan'
+    work.mkdir(exist_ok=True)
+    transport = PodTransport(args, work)
+    if args.get('inspect'):
+        print(json.dumps(transport.call(0, INSPECT, 60, 'read-shared-scan')))
+        return 0
+    assert re.fullmatch('[0-9a-f]{40}', args['controller_revision'])
+    selected = [c for c in json.loads(Path(__file__).with_name('nightly_cases.json').read_text())['cases'] if c['phase'] == 'ratio']
+    assert len(selected) == 108 and len({c['name'] for c in selected}) == 108
+    assert all(c['world'] == 64 and c['six'] == 16 and c['two'] == 8 for c in selected)
+    names = ('pod_transport.py', 'native_ssh_probe.py', 'pod_ssh_auth.py', 'nightly_records.py',
+             'remote_dispatch_control.py', 'pod_run_grouped_nightly.py', 'shared_scan_remote.py')
+    files = {n: Path(__file__).with_name(n).read_text() for n in names}
+    files['pod_run_grouped_nightly.py'] = ratio_controller(files['pod_run_grouped_nightly.py'])
+    old = "code=bench.run_dispatch_batches(args,matrix,(args.build/'urma_bench').resolve(),"
+    assert files['remote_dispatch_control.py'].count(old) == 1
+    files['remote_dispatch_control.py'] = files['remote_dispatch_control.py'].replace(old, old.replace('urma_bench', 'python3'))
+    config = dict(controller_revision=args['controller_revision'], selected_case_names=[c['name'] for c in selected])
+    source = 'FILES=' + repr(files) + '\nCONFIG=' + repr(config) + '\n' + files['shared_scan_remote.py']
+    row = transport.call(0, source, 2200, 'run-shared-scan')
+    (work / 'summary.json').write_text(json.dumps(row, indent=2))
+    print(json.dumps(row))
+    return 0 if row.get('transport_exit') == 0 and row.get('status') in ('PASS', 'WAITING_IDLE_WINDOW_ENDED', 'STOP_REQUESTED') else 2
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--args-file', required=True)
+    raise SystemExit(main(json.loads(Path(parser.parse_args().args_file).read_text(encoding='utf-8'))))
