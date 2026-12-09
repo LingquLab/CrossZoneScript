@@ -11,7 +11,7 @@ receipt=build/'prepare-receipt.json'
 if receipt.is_file():
  r=json.loads(receipt.read_text());result['build']={k:r.get(k) for k in ('status','revision','phase','error_type','checks') if r.get(k) is not None}
  result['build']['updated_seconds_ago']=round(time.time()-receipt.stat().st_mtime,1)
-root=build/'recovery-host-ab-v1';path=root/'receipt.json'
+root=build/('recovery-host-ab-v2' if (build/'recovery-host-ab-v2/receipt.json').is_file() else 'recovery-host-ab-v1');path=root/'receipt.json'
 if path.is_file():
  r=json.loads(path.read_text());result['screen']={k:r.get(k) for k in ('status','completed','planned','phase','error_type','error') if r.get(k) is not None}
  result['screen']['updated_seconds_ago']=round(time.time()-path.stat().st_mtime,1)
