@@ -1,8 +1,8 @@
 """Inspect two bounded NPU occupancy samples and process identities; do not signal anything."""
-import argparse,json,os,shlex,shutil,subprocess
+import argparse,json,os,re,shlex,shutil,subprocess
 from pathlib import Path
 REMOTE=r'''
-import concurrent.futures,json,pathlib,re,subprocess,time
+import concurrent.futures,json,pathlib,re,subprocess,sys,time
 proc=pathlib.Path('/proc')
 def process(pid):
  try:
@@ -29,12 +29,25 @@ def sample():
   chains.append(chain)
  return {'devices':devices,'chains':chains}
 first=sample();time.sleep(1);second=sample()
-print(json.dumps({'first':first,'second':second}))
+row={'first':first,'second':second}
+if len(sys.argv)==3:
+ root=pathlib.Path(sys.argv[1]);label=sys.argv[2]
+ cleanup=root/(label+'-cleanup.json')
+ if cleanup.is_file():
+  assert cleanup.stat().st_size<4096
+  row['retained_cleanup']=json.loads(cleanup.read_text())
+ phase=root/(label+'-phase.txt')
+ row['retained_phase']=phase.read_text().strip() if phase.is_file() else None
+print(json.dumps(row))
 '''
 def main():
- p=argparse.ArgumentParser();p.add_argument('--args-file');p.parse_args()
+ p=argparse.ArgumentParser();p.add_argument('--args-file',type=Path,required=True);a=json.loads(p.parse_args().args_file.read_text(encoding='utf-8'))
+ remote=['python3','-']
+ if 'revision' in a:
+  revision=a['revision'];attempt=int(a.get('attempt',1));assert re.fullmatch('[0-9a-f]{40}',revision) and 1<=attempt<=99
+  remote.extend(['/root/ubx-ep16-urma-'+revision[:12],f'bs512-full-nda32p5-urma-{attempt}'])
  win=Path(os.environ.get('WINDIR','C:/Windows'))/'System32/OpenSSH/ssh.exe';ssh=str(win) if win.exists() else shutil.which('ssh')
- r=subprocess.run([ssh,'-o','BatchMode=yes','-o','ConnectTimeout=12','-o','StrictHostKeyChecking=yes','root@90.90.93.188',shlex.join(['python3','-'])],input=REMOTE.encode(),capture_output=True,timeout=60)
+ r=subprocess.run([ssh,'-o','BatchMode=yes','-o','ConnectTimeout=12','-o','StrictHostKeyChecking=yes','root@90.90.93.188',shlex.join(remote)],input=REMOTE.encode(),capture_output=True,timeout=60)
  Path('urma-ep16-occupancy.green.log').write_bytes(r.stdout+r.stderr);assert r.returncode==0
  print(json.dumps(json.loads(r.stdout),separators=(',',':')))
 if __name__=='__main__':main()
