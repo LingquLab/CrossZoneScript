@@ -4,6 +4,7 @@
 import argparse
 import base64
 import hashlib
+import importlib.util
 import io
 import json
 import os
@@ -552,6 +553,7 @@ marker.write_text(json.dumps(report,indent=2));print(json.dumps(report))
         launches = self.call(code, cluster='builder', timeout=630, label=f'full-{phase}-launch')
         assert len(launches) == 1
         result = dict(status='FAIL', phase=phase, launch=launches[0],
+            qualification_environment_id=qualification['environment_id'],
             hidden=5120, intermediate_hidden=2304, batch_size=1024, topk=6,
             experts=384, shared_experts=1, ep=64, op_mode='full', routing='balanced',
             deepgemm_revision='979aa1f51663b56ead489d59e2debe163c9c0515',
@@ -582,6 +584,88 @@ print(json.dumps({'records':rows}))
         summary_file.write_text(json.dumps(result, indent=2))
         return result
 
+    def collect_performance(self):
+        summary_file = self.state / 'full-performance-summary.json'
+        capture = json.loads(summary_file.read_text())
+        assert capture['status'] in ('CAPTURED', 'PASS') and capture['launch']['exit_code'] == 0
+        code = '''import base64,hashlib,io,json,tarfile,time
+from pathlib import Path
+root=Path(REMOTE_ROOT)/'output/performance'
+deadline=time.monotonic()+45
+while True:
+ ranks=sorted(root.glob('rank[0-9][0-9][0-9][0-9]'))
+ ready=len(ranks)==8 and all((rank/'capture.json').is_file() and len(list(rank.rglob('kernel_details.csv')))==1 for rank in ranks)
+ if ready or time.monotonic()>deadline:break
+ time.sleep(1)
+assert ready,'profiler output incomplete or kernel_details.csv not unique'
+buffer=io.BytesIO()
+with tarfile.open(fileobj=buffer,mode='w:gz') as archive:
+ for rank in ranks:
+  csv=next(rank.rglob('kernel_details.csv'))
+  for name,path in [('capture.json',rank/'capture.json'),('kernel_details.csv',csv)]:
+   body=path.read_bytes();info=tarfile.TarInfo(rank.name+'/'+name);info.size=len(body);archive.addfile(info,io.BytesIO(body))
+  manifest=json.dumps(dict(source_csv=str(csv),csv_sha256=hashlib.sha256(csv.read_bytes()).hexdigest())).encode()
+  info=tarfile.TarInfo(rank.name+'/export_manifest.json');info.size=len(manifest);archive.addfile(info,io.BytesIO(manifest))
+body=buffer.getvalue();print(json.dumps(dict(payload=base64.b64encode(body).decode(),sha256=hashlib.sha256(body).hexdigest(),ranks=len(ranks))))
+'''.replace('REMOTE_ROOT', repr(self.remote_root))
+        exports = self.call(code, timeout=65, label='performance-raw-exports')
+        assert len(exports) == 8
+        destination = self.state / 'performance-raw'
+        destination.mkdir(exist_ok=True)
+        for export in exports:
+            body = base64.b64decode(export['payload'])
+            assert hashlib.sha256(body).hexdigest() == export['sha256']
+            with tarfile.open(fileobj=io.BytesIO(body), mode='r:gz') as archive:
+                for member in archive:
+                    parts = member.name.split('/')
+                    assert member.isfile() and len(parts) == 2 and len(parts[0]) == 8
+                    assert parts[0].startswith('rank') and parts[0][4:].isdigit()
+                    assert parts[1] in ('capture.json', 'kernel_details.csv', 'export_manifest.json')
+                    path = destination.joinpath(*parts)
+                    path.parent.mkdir(exist_ok=True)
+                    content = archive.extractfile(member).read()
+                    if path.exists():
+                        assert path.read_bytes() == content, '同一 rank 存在不同导出结果'
+                    else:
+                        path.write_bytes(content)
+        path = Path(__file__).resolve().parent / 'collect_profile.py'
+        spec = importlib.util.spec_from_file_location('megamoe_statistics', path)
+        collector = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(collector)
+        result = collector.collect(destination)
+        reports = self.workspace / 'megamoe-full64-report'
+        reports.mkdir(exist_ok=True)
+        (reports / 'kernel_details.json').write_text(json.dumps(result, indent=2))
+        (reports / 'environment_qualification.json').write_bytes((self.state / 'hccl-qualification-result.json').read_bytes())
+        import csv
+        fields = ['mean', 'median', 'min', 'max', 'p95', 'standard_deviation', 'coefficient_of_variation']
+        with (reports / 'per_rank.csv').open('w', encoding='utf-8-sig', newline='') as stream:
+            writer = csv.writer(stream)
+            writer.writerow(['kernel_name', 'task_type', 'rank', 'retained_samples',
+                             *[field + '_us' if field != 'coefficient_of_variation' else field for field in fields]])
+            for group in result['kernel_details']:
+                for rank in group['per_rank']:
+                    writer.writerow([group['kernel_name'], group['task_type'], rank['rank'], 25,
+                                     *[rank['duration_us'][field] for field in fields]])
+        with (reports / 'per_iteration.csv').open('w', encoding='utf-8-sig', newline='') as stream:
+            writer = csv.writer(stream)
+            columns = ['call_index', 'min_us', 'max_us', 'median_us', 'range_us', 'fastest_rank', 'slowest_rank']
+            writer.writerow(['kernel_name', 'task_type', *columns])
+            for group in result['kernel_details']:
+                for row in group['per_iteration']:
+                    writer.writerow([group['kernel_name'], group['task_type'], *[row[key] for key in columns]])
+        summary = dict(status='PASS', phase='performance', ranks=64, submitted_per_rank=30,
+            retained_per_rank=25, padding_calls=20, kernel_details=[], report_directory=str(reports),
+            end_to_end_latency=None, aiv_metadata_time=None, raw_record_directory=str(destination))
+        for group in result['kernel_details']:
+            summary['kernel_details'].append({key: group[key] for key in
+                ('kernel_name', 'task_type', 'pooled_duration_us', 'slowest_rank_duration_us',
+                 'fastest_mean_rank', 'slowest_mean_rank')})
+        capture.update(status='PASS', statistics=summary)
+        (reports / 'test_identity.json').write_text(json.dumps(capture, indent=2))
+        summary_file.write_text(json.dumps(capture, indent=2))
+        return summary
+
 
 def main():
     parser = argparse.ArgumentParser()
@@ -595,7 +679,8 @@ def main():
                   'qualify-hccl': operation.qualify_hccl,
                   'repair-ummu': operation.repair_ummu,
                   'full-correctness': lambda: operation.run_full('correctness'),
-                  'full-performance': lambda: operation.run_full('performance')}
+                  'full-performance': lambda: operation.run_full('performance'),
+                  'collect-performance': operation.collect_performance}
         result = phases[args['phase']]()
         (operation.state / f"{args['phase']}-result.json").write_text(json.dumps(result, indent=2))
         print(json.dumps(result))

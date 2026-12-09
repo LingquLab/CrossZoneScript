@@ -70,7 +70,9 @@ def collect(root):
         experts=384, shared_experts=1, topk=6, batch_size=1024,
         op_mode='full', routing='balanced', activation='swiglu',
         activation_clamp=7., output_dtype='bfloat16', timer=False, clock_align=False,
-        dispatch='tilexr-urma', combine='tilexr-urma-v0', low_latency=True)
+        dispatch='tilexr-urma', combine='tilexr-urma-v0', low_latency=True,
+        padding_prepare_warmup_calls=1, routed_calls_including_preparation=32,
+        final_expert_counts=[32768] * 6)
     for rank in range(64):
         directory = root / f'rank{rank:04d}'
         metadata = json.loads((directory / 'capture.json').read_text())

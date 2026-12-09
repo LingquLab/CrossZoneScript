@@ -106,6 +106,10 @@ def main():
                 # 连续窗口结束；退出 profiler 后才停止/导出、读回和校验。
             actual = output.cpu()
             torch.testing.assert_close(actual, reference, rtol=0, atol=0)
+            routed_per_expert = world * capacity * k // e
+            final_stats = stats.cpu()
+            torch.testing.assert_close(final_stats, torch.full((e // world,),
+                routed_per_expert * 32, dtype=torch.int32, device='cpu'), rtol=0, atol=0)
             def headers_digest(include):
                 digest = hashlib.sha256()
                 for path in sorted(include.rglob('*.hpp')):
@@ -127,6 +131,7 @@ def main():
                 timer=False, clock_align=False, padding_shape=[20000, 30000],
                 padding_dtype='float32', padding_calls=20, submitted_calls=30,
                 padding_prepare_warmup_calls=1,
+                routed_calls_including_preparation=32, final_expert_counts=final_stats.tolist(),
                 discarded_calls=5, retained_calls=25,
                 sequence='AllReduce -> torch.npu.synchronize -> 20 exp -> 30 full',
                 measurement='profiler raw kernel/task records; no per-call event',
