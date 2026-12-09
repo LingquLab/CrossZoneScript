@@ -3,6 +3,8 @@ import argparse
 import concurrent.futures
 import hashlib
 import json
+import ntpath
+import os
 from pathlib import Path,PurePosixPath
 import shutil
 import tarfile
@@ -15,8 +17,17 @@ from scan_data_archive import sha256_file
 ROOT='/opt/tilexr-comm-nightly-86d5'
 
 
+def windows_extended_name(path):
+    """仅改变本进程传给文件API的路径，不修改Windows注册表或系统设置。"""
+    if path.startswith("\\\\?\\"):return path
+    assert ntpath.isabs(path)
+    return "\\\\?\\UNC\\"+path[2:] if path.startswith("\\\\") else "\\\\?\\"+path
+
+
 def extract_verified(archive,directory,node,metadata):
-    directory=Path(directory);directory.mkdir(parents=True,exist_ok=True)
+    directory=Path(directory).absolute()
+    if os.name=='nt':directory=Path(windows_extended_name(str(directory)))
+    directory.mkdir(parents=True,exist_ok=True)
     with tarfile.open(archive) as bundle:
         members=bundle.getmembers();paths=set()
         for member in members:

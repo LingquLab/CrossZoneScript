@@ -9,7 +9,7 @@ import unittest
 from unittest.mock import patch
 
 import bandwidth_comparison as comparison
-from pod_export_bandwidth_scan import extract_verified
+from pod_export_bandwidth_scan import extract_verified,windows_extended_name
 from pod_transport import PodTransport
 from scan_data_archive import export_plan,package_node,sha256_file
 import test_nightly_report
@@ -81,6 +81,12 @@ class BandwidthExportTests(unittest.TestCase):
                 if kind=='duplicate':bundle.addfile(item,io.BytesIO())
             with self.subTest(kind=kind),self.assertRaises(AssertionError):extract_verified(path,self.root/'unpack',0,{'run_id':'x'})
         self.assertFalse((self.root/'escape').exists())
+
+    def test_windows_long_path_names(self):
+        self.assertEqual(windows_extended_name(r'D:\project\测试结果\raw'),r'\\?\D:\project\测试结果\raw')
+        self.assertEqual(windows_extended_name(r'\\server\share\results'),r'\\?\UNC\server\share\results')
+        self.assertEqual(windows_extended_name(r'\\?\D:\results'),r'\\?\D:\results')
+        with self.assertRaises(AssertionError):windows_extended_name('relative/path')
 
     def test_download_stream_is_not_returned_as_output(self):
         transport=object.__new__(PodTransport);transport.hosts=['host'];transport.inventory=None;transport.args={'credential_file':'local-only'};transport.ssh=Path('/ssh');transport.known=Path('/known')
