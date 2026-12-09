@@ -669,7 +669,7 @@ body=buffer.getvalue();print(json.dumps(dict(payload=base64.b64encode(body).deco
         return summary
 
     def finish_tests(self):
-        polls_left = 5
+        polls_left = self.args.get('idle_polls', 5)
         for phase in ('correctness', 'performance'):
             while True:
                 path = self.state / f'full-{phase}-summary.json'
