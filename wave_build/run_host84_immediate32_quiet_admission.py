@@ -15,5 +15,6 @@ for admission_sample in range(7):
  if admission_sample<6:time.sleep(10)
 case_specs='''
 insert="source=source.replace('save()\\ncase_specs=',"+repr(guard)+")\n"+needle
+insert=insert.replace(chr(92),chr(92)*2)
 assert s.count(needle)==1;s=s.replace(needle,insert)
 exec(s,dict(__file__=str(HERE/'run_host84_immediate32_clean_screen.py'),__name__='__main__'))
