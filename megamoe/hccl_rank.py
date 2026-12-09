@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 # 功能：保存本 rank 的一次 HCCL Test 输出与退出状态；保留 Hydra 的 PMI 文件描述符。
 import json
+import argparse
 import os
 from pathlib import Path
 import re
@@ -8,14 +9,19 @@ import subprocess
 import sys
 
 rank = int(os.environ['PMI_RANK'])
-directory = Path('/work/runtime/hccl-qualification')
-directory.mkdir(exist_ok=True)
+parser = argparse.ArgumentParser()
+parser.add_argument('--environment-id', required=True)
+options = parser.parse_args()
+assert re.fullmatch(r'[0-9a-f]{64}', options.environment_id)
+directory = Path('/work/runtime/hccl-qualifications') / options.environment_id
+directory.mkdir(parents=True, exist_ok=True)
 record = directory / f'rank{rank:04d}.json'
 assert not record.exists(), '该 rank 的 HCCL Test 已尝试；先检查保存结果'
 command = ['/opt/hccl_test/bin/all_reduce_test', '-a', 'aiv_only', '-p', '8',
            '-b', '8K', '-e', '8K', '-n', '1', '-w', '0', '-d', 'fp32', '-o', 'sum', '-c', '2']
 report = dict(rank=rank, expected_world_size=64, expected_local_device=rank % 8,
-              command=command, status='RUNNING', npu_launch_attempted=True)
+              environment_id=options.environment_id, command=command, status='RUNNING',
+              npu_launch_attempted=True)
 record.write_text(json.dumps(report, indent=2))
 log = directory / f'rank{rank:04d}.log'
 try:

@@ -214,7 +214,7 @@ report={'interhost_ssh_exitcodes':codes,'all_interhost_ssh_ready':all(code==0 fo
 from pathlib import Path
 work=Path(REMOTE_ROOT)
 binary=shutil.which('npu-smi') or '/usr/local/Ascend/driver/tools/npu-smi'
-owner=subprocess.run(['docker','inspect','--format','{{.Id}} {{index .Config.Labels "cross-zone-session"}}','megamoe-full64-979aa1f-a1'],capture_output=True,text=True,timeout=8)
+owner=subprocess.run(['docker','inspect','--format','{{.Id}} {{index .Config.Labels "cross-zone-session"}}','megamoe-full64-979aa1f-a2'],capture_output=True,text=True,timeout=8)
 identity=owner.stdout.split()
 container=identity[0] if owner.returncode==0 and len(identity)==2 and identity[1]==SESSION else None
 def check(device):
@@ -262,7 +262,7 @@ report={'checked_at_utc':datetime.datetime.now(datetime.timezone.utc).isoformat(
         sources = {name: (directory / name).read_text() for name in
                    ('runtime_env.sh', 'mpi_ssh.py', 'mpi_probe.c', 'profile_full64.py', 'collect_profile.py')}
         config = dict(hosts=targets, user=cluster.get('user', 'root'),
-                      container='megamoe-full64-979aa1f-a1')
+                      container='megamoe-full64-979aa1f-a2')
         code = '''import glob,json,os,shlex,stat,subprocess
 from pathlib import Path
 work=Path(REMOTE_ROOT);runtime=work/'runtime';config=CONFIG
@@ -285,7 +285,7 @@ if query.returncode==0:
  assert running.stdout.strip()=='true','owned container stopped; inspect before recreating'
 else:
  command=['docker','run','-d','--name',name,'--runtime=runc','--network=host','--shm-size=2g','--ulimit','memlock=-1:-1','--label','cross-zone-session='+SESSION,'--label','purpose=megamoe-full64','-e','ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7','-e','LD_LIBRARY_PATH=/usr/local/mpich-4.1.3/lib:/work/output/compiler-runtime','-v',str(work)+':/work','-v','/usr/local/Ascend/driver:/usr/local/Ascend/driver:ro','-v','/usr/local/mpich-4.1.3:/usr/local/mpich-4.1.3:ro','-v','/usr/local/Ascend/cann-9.3.0/tools/hccl_test:/opt/hccl_test:ro','-v',str(runtime/'rootinfo.json')+':/etc/hccl_rootinfo.json:ro']
- candidates=['/dev/davinci'+str(device) for device in range(8)]+['/dev/davinci_manager','/dev/devmm_svm','/dev/hisi_hdc']+glob.glob('/dev/uburma/*')+glob.glob('/dev/infiniband/*')
+ candidates=['/dev/davinci'+str(device) for device in range(8)]+['/dev/davinci_manager','/dev/devmm_svm','/dev/hisi_hdc']+glob.glob('/dev/uburma/*')+glob.glob('/dev/ummu*')+glob.glob('/dev/ummu/*')+glob.glob('/dev/infiniband/*')
  for device in candidates:
   if os.path.exists(device) and stat.S_ISCHR(os.stat(device).st_mode):command+=['--device',device+':'+device]
  command += [IMAGE,'sleep','7200']
@@ -360,7 +360,7 @@ else:
         source = (Path(__file__).resolve().parent / 'hccl_rank.py').read_text()
         code = '''import hashlib,json,subprocess
 from pathlib import Path
-work=Path(REMOTE_ROOT);runtime=work/'runtime';name='megamoe-full64-979aa1f-a1'
+work=Path(REMOTE_ROOT);runtime=work/'runtime';name='megamoe-full64-979aa1f-a2'
 (runtime/'hccl_rank.py').write_text(SOURCE)
 image=subprocess.run(['docker','inspect','--format','{{.Image}}',name],capture_output=True,text=True,check=True,timeout=8).stdout.strip()
 host_config=json.loads(subprocess.run(['docker','inspect','--format','{{json .HostConfig}}',name],capture_output=True,text=True,check=True,timeout=8).stdout)
@@ -374,6 +374,9 @@ assert stamp['hccl_test_sha256'] and stamp['mpi_library_sha256'] and stamp['driv
 '''.replace('REMOTE_ROOT', repr(self.remote_root)).replace('SOURCE', repr(source))
         stamps = self.call(code, timeout=30, label='hccl-environment')
         assert len(stamps) == 8
+        if self.args.get('environment_repair') == 'map-ummu':
+            assert all(any(device['PathOnHost'].startswith('/dev/ummu') for device in
+                           stamp['container_access']['Devices']) for stamp in stamps)
         identity = hashlib.sha256(json.dumps(stamps, sort_keys=True).encode()).hexdigest()
         reportfile = self.state / 'hccl-qualification-result.json'
         retained = [reportfile]
@@ -389,34 +392,45 @@ assert stamp['hccl_test_sha256'] and stamp['mpi_library_sha256'] and stamp['driv
                                  if key not in ('environment', 'per_rank')}, reused=True)
                 return dict(status='BLOCKED', reason='该环境已有未通过或未完成的 HCCL 资格认证，禁止重跑',
                             environment_id=identity, retained_report=str(path))
-        assert not reportfile.exists(), '已有其他环境的资格认证记录；需检查身份后继续'
+        if reportfile.exists():
+            previous = json.loads(reportfile.read_text())
+            old_id = previous['environment_id']
+            assert len(old_id) == 64 and all(char in '0123456789abcdef' for char in old_id)
+            assert previous['status'] == 'FAIL' and old_id != identity
+            assert self.args.get('environment_repair') == 'map-ummu', '未记录实质环境修复，禁止再次资格验证'
+            archived = self.state / f'hccl-qualification-{old_id}.json'
+            if archived.exists():
+                assert archived.read_bytes() == reportfile.read_bytes()
+            else:
+                archived.write_bytes(reportfile.read_bytes())
         reportfile.write_text(json.dumps(dict(status='RUNNING', environment_id=identity,
             environment=stamps, algorithm='aiv_only', world_size=64, npu_launch_attempted=True), indent=2))
         code = '''import json,os,subprocess
 from pathlib import Path
-work=Path(REMOTE_ROOT);runtime=work/'runtime'
+work=Path(REMOTE_ROOT);runtime=work/'runtime';identity=ENVIRONMENT_ID
 probe=json.loads((runtime/'mpi-probe-v2-result.json').read_text());assert probe['status']=='PASS' and probe['all_64_ranks']
-assert not (runtime/'hccl-launch.json').exists(),'HCCL launch already attempted; inspect saved result'
+marker=runtime/('hccl-launch-'+identity+'.json')
+assert not marker.exists(),'HCCL launch already attempted in this environment; inspect saved result'
 readiness=json.loads((runtime/'mpi-bootstrap-readiness.json').read_text())
 env=os.environ.copy();env['HYDRA_LAUNCHER_AUTOFORK']='0';env['LD_LIBRARY_PATH']='/usr/local/mpich-4.1.3/lib:'+env.get('LD_LIBRARY_PATH','')
-command=['/usr/local/mpich-4.1.3/bin/mpirun','-iface',readiness['master_interfaces'][0],'-launcher','ssh','-launcher-exec',str(runtime/'mpi_ssh.py'),'-f',str(runtime/'hostfile'),'-ppn','8','-n','64','-genvnone','/work/runtime/runtime_env.sh','python3','/work/runtime/hccl_rank.py']
+command=['/usr/local/mpich-4.1.3/bin/mpirun','-iface',readiness['master_interfaces'][0],'-launcher','ssh','-launcher-exec',str(runtime/'mpi_ssh.py'),'-f',str(runtime/'hostfile'),'-ppn','8','-n','64','-genvnone','/work/runtime/runtime_env.sh','python3','/work/runtime/hccl_rank.py','--environment-id',identity]
 report={'status':'RUNNING','command':command,'npu_launch_attempted':True}
-(runtime/'hccl-launch.json').write_text(json.dumps(report,indent=2))
-log=runtime/'hccl-launch.log'
+marker.write_text(json.dumps(report,indent=2))
+log=runtime/('hccl-launch-'+identity+'.log')
 try:
  with log.open('w') as stream:result=subprocess.run(command,stdout=stream,stderr=subprocess.STDOUT,env=env,timeout=450)
  report.update(status='EXITED',exit_code=result.returncode)
 except subprocess.TimeoutExpired:report.update(status='TIMED_OUT',exit_code=None,cleanup_required=True)
-(runtime/'hccl-launch.json').write_text(json.dumps(report,indent=2));print(json.dumps(report))
-'''.replace('REMOTE_ROOT', repr(self.remote_root))
+marker.write_text(json.dumps(report,indent=2));print(json.dumps(report))
+'''.replace('REMOTE_ROOT', repr(self.remote_root)).replace('ENVIRONMENT_ID', repr(identity))
         launches = self.call(code, cluster='builder', timeout=480, label='hccl-launch')
         assert len(launches) == 1
         code = '''import json
 from pathlib import Path
-directory=Path(REMOTE_ROOT)/'runtime/hccl-qualification'
+directory=Path(REMOTE_ROOT)/'runtime/hccl-qualifications'/ENVIRONMENT_ID
 rows=[json.loads(path.read_text()) for path in sorted(directory.glob('rank*.json'))]
 print(json.dumps({'ranks':rows}))
-'''.replace('REMOTE_ROOT', repr(self.remote_root))
+'''.replace('REMOTE_ROOT', repr(self.remote_root)).replace('ENVIRONMENT_ID', repr(identity))
         hosts = self.call(code, timeout=20, label='hccl-rank-results')
         rows = [row for host in hosts for row in host['ranks']]
         all_ranks = sorted(row['rank'] for row in rows) == list(range(64))
@@ -425,6 +439,7 @@ print(json.dumps({'ranks':rows}))
         success_rows = sum(len(row.get('correctness_success_lines', [])) for row in rows)
         passed = launches[0].get('exit_code') == 0 and exits_ok and success_rows > 0 and not explicit_failure
         result = dict(status='PASS' if passed else 'FAIL', environment_id=identity, environment=stamps,
+            environment_repair=self.args.get('environment_repair'),
             algorithm='aiv_only', world_size=64, rank_records=len(rows), all_ranks_present=all_ranks,
             zero_exit_ranks=sum(row.get('exit_code') == 0 for row in rows),
             correctness_success_rows=success_rows, explicit_hccl_failure=explicit_failure,
@@ -435,6 +450,42 @@ print(json.dumps({'ranks':rows}))
         summary['first_failed_rank'] = next((row for row in rows if row.get('exit_code') != 0 or
                                               row.get('explicit_hccl_failure')), None)
         return summary
+
+    def repair_ummu(self):
+        assert self.args.get('environment_repair') == 'map-ummu'
+        occupancy = self.check_occupancy()
+        if not all(row['all_idle'] for row in occupancy):
+            return dict(stage='waiting-for-idle', occupancy=occupancy, retry_after_seconds=60,
+                        npu_workload_started=False)
+        code = '''import glob,json,stat
+from pathlib import Path
+paths=[]
+for candidate in glob.glob('/dev/ummu*')+glob.glob('/dev/ummu/*'):
+ path=Path(candidate)
+ if path.exists() and stat.S_ISCHR(path.stat().st_mode):paths.append(candidate)
+print(json.dumps({'ummu_devices':sorted(set(paths))}))
+'''
+        devices = self.call(code, timeout=15, label='ummu-host-devices')
+        assert len(devices) == 8 and all(row['ummu_devices'] for row in devices), '有主机缺少 UMMU 控制节点'
+        code = '''import json,subprocess
+from pathlib import Path
+name='megamoe-full64-979aa1f-a1';work=Path(REMOTE_ROOT)
+result=subprocess.run(['docker','inspect','--format','{{json .Config.Labels}}',name],capture_output=True,text=True,timeout=8)
+assert result.returncode==0 and json.loads(result.stdout).get('cross-zone-session')==SESSION
+state=subprocess.run(['docker','inspect','--format','{{.State.Running}}',name],capture_output=True,text=True,check=True,timeout=8).stdout.strip()
+if state=='true':subprocess.run(['docker','stop','--time','5',name],capture_output=True,check=True,timeout=20)
+report={'old_container':name,'old_container_stopped':True,'preserved_logs':str(work/'runtime/hccl-qualification'),'repair':'add UMMU device mapping to replacement task containers'}
+(work/'runtime/ummu-repair.json').write_text(json.dumps(report,indent=2));print(json.dumps(report))
+'''.replace('REMOTE_ROOT', repr(self.remote_root)).replace('SESSION', repr(self.args['session_id']))
+        stopped = self.call(code, timeout=35, label='stop-old-owned-containers')
+        assert len(stopped) == 8
+        result = self.start_runtime()
+        if result['stage'] == 'waiting-for-idle':
+            return result
+        assert result['mpi']['status'] == 'PASS'
+        result = self.qualify_hccl()
+        result['environment_repair'] = 'map-ummu'
+        return result
 
     def run_full(self, phase):
         assert phase in ('correctness', 'performance')
@@ -542,6 +593,7 @@ def main():
         phases = {'stage-runtime': operation.stage_runtime, 'prepare-runtime': operation.prepare_runtime,
                   'start-runtime': operation.start_runtime, 'wait-runtime': operation.wait_runtime,
                   'qualify-hccl': operation.qualify_hccl,
+                  'repair-ummu': operation.repair_ummu,
                   'full-correctness': lambda: operation.run_full('correctness'),
                   'full-performance': lambda: operation.run_full('performance')}
         result = phases[args['phase']]()
