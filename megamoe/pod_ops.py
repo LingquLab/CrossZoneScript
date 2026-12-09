@@ -270,6 +270,9 @@ else:
   if os.path.exists(device) and stat.S_ISCHR(os.stat(device).st_mode):command+=['--device',device+':'+device]
  command += [IMAGE,'sleep','7200']
  subprocess.run(command,capture_output=True,check=True,timeout=25)
+inspect_code='from pathlib import Path; print(sum(p.read_text().strip() in ("hydra_pmi_proxy","mpi_probe") for p in Path("/proc").glob("[0-9]*/comm") if p.is_file()))'
+inspect=subprocess.run(['docker','exec',name,'python3','-c',inspect_code],capture_output=True,text=True,timeout=10)
+assert inspect.returncode==0 and inspect.stdout.strip()=='0','old owned MPI processes need inspection before restart'
 compile=subprocess.run(['docker','exec',name,'/usr/local/mpich-4.1.3/bin/mpicc','/work/runtime/mpi_probe.c','-o','/work/runtime/mpi_probe'],capture_output=True,text=True,timeout=25)
 (runtime/'mpi-probe-compile.log').write_text(compile.stdout+'\\n'+compile.stderr)
 report={'container':name,'container_ready':True,'mpi_probe_compile_exit':compile.returncode,'npu_workload_started':False}
@@ -283,7 +286,7 @@ if compile.returncode:report['diagnostics']=compile.stderr.splitlines()[-3:]
         assert len(containers) == 8 and all(row['mpi_probe_compile_exit'] == 0 for row in containers)
         code = '''import json,os,re,subprocess
 from pathlib import Path
-work=Path(REMOTE_ROOT);runtime=work/'runtime';reportfile=runtime/'mpi-probe-result.json'
+work=Path(REMOTE_ROOT);runtime=work/'runtime';reportfile=runtime/'mpi-probe-v2-result.json'
 if reportfile.is_file():
  saved=json.loads(reportfile.read_text());assert saved['status']=='PASS','previous MPI probe needs inspection'
  print(json.dumps(dict(saved,reused=True)))
@@ -326,7 +329,7 @@ def main():
         print(json.dumps(result))
     except Exception as error:
         result = dict(phase=args['phase'], error_type=type(error).__name__, diagnostic=str(error)[:200])
-        (operation.state / 'runtime-stage-result.json').write_text(json.dumps(result, indent=2))
+        (operation.state / f"{args['phase']}-result.json").write_text(json.dumps(result, indent=2))
         print(json.dumps(result))
         raise SystemExit(1)
 
