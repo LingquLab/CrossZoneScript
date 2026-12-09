@@ -20,8 +20,9 @@ def identity(pid):
  except (FileNotFoundError,ProcessLookupError):return None
 
 def stop_observed_supervisor():
- # Target only the test supervisor observed in the saved occupancy evidence.
- expected_pid,expected_start,expected_name=2353082,'49497877','aclshmem_unitte'
+ # Target only the Python controller above the observed reduce_test/MPI occupants.
+ # Match PID, start time, name and a current NPU descendant; never stop its login shell.
+ expected_pid,expected_start,expected_name=166845,'200607','python3'
  if identity(expected_pid)!=expected_start:return {'supervisor_term_sent':0,'supervisor_kill_sent':0}
  stat=(Path('/proc')/str(expected_pid)/'stat').read_text()
  assert stat.split(' (',1)[1].rsplit(') ',1)[0]==expected_name
