@@ -17,10 +17,11 @@ r['libraries']=[]
 for p in sorted(paths):
  if not p.exists() and not p.is_symlink():continue
  kind='directory' if p.is_dir() else 'file' if p.is_file() else 'other'
- row=dict(path=str(p),kind=kind,resolved=str(p.resolve()))
+ row=dict(path=str(p),kind=kind)
+ if str(p.resolve())!=str(p):row['resolved']=str(p.resolve())
  if p.is_file():row.update(bytes=p.stat().st_size,sha256=hashlib.sha256(p.read_bytes()).hexdigest())
  r['libraries'].append(row)
- if len(r['libraries'])==8:break
+ if len(r['libraries'])==5:break
 r['link_arguments']=[]
 for p in list((root/'wave-source').rglob('link.txt')):
  if 'deepep_clos_kernels' not in str(p) and 'deepep_kernels' not in str(p):continue
@@ -30,7 +31,11 @@ for p in list((root/'wave-source').rglob('link.txt')):
 command='source '+shlex.quote(CANN+'/set_env.sh')+' >/dev/null 2>&1\n'+shlex.join([CANN+'/bin/bisheng','-print-file-name=libc_sec.so'])
 q=subprocess.run(['bash','--noprofile','--norc','-c',command],capture_output=True,text=True,timeout=20)
 r['compiler_lookup']=dict(exit_code=q.returncode,path=q.stdout.strip()[:240])
-text=json.dumps(r,separators=(',',':'));assert len(text.encode())<=1900
+text=json.dumps(r,separators=(',',':'))
+if len(text.encode())>1900:
+ r['link_arguments']=r['link_arguments'][-3:];r['libraries']=sorted(r['libraries'],key=lambda x:x['kind']!='file')[:3]
+ text=json.dumps(r,separators=(',',':'))
+assert len(text.encode())<=1900
 print(text)
 '''
 def read(item):
