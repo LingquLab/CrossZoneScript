@@ -51,10 +51,16 @@ with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool: evidence=list
 (namespace/'preflight.json').write_text(json.dumps(evidence,indent=2),encoding='utf-8')
 compact=[]
 for e in evidence:
+ toolkits=[];seen=set()
+ for t in e.get('toolkits',[]):
+  if t['resolved'] in seen:continue
+  seen.add(t['resolved'])
+  toolkits.append(dict(root=t['root'],resolved=t['resolved'],set_env=t['set_env'],
+   versions=[dict(file=v['file'],text=v['text'][:250]) for v in t['versions'][:2]]))
  compact.append(dict(host=e['host'],exit=e['exit'],idle=[d['device'] for d in e.get('devices',[]) if d['state']=='idle'],
-  busy=[dict(device=d['device'],output=d.get('output','')[:400]) for d in e.get('devices',[]) if d['state']=='busy'],
+  busy=[dict(device=d['device'],processes=re.findall(r'Process id\s*:\s*(\d+)\s+Process name:\s*(\S+)',d.get('output',''))) for d in e.get('devices',[]) if d['state']=='busy'],
   unknown=[d['device'] for d in e.get('devices',[]) if d['state']=='unknown'],
-  toolkits=e.get('toolkits',[]),nics=e.get('nics',[]),free_gib=e.get('free_gib'),
+  toolkits=toolkits[:4],nics=e.get('nics',[]),free_gib=e.get('free_gib'),
   qualification_records=e.get('qualification_records',[]),error=e.get('error')))
 output=json.dumps(dict(namespace=str(namespace),hosts=compact),separators=(',',':'))
 assert len(output.encode())<6500
