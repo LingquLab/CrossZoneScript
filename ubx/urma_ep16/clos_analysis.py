@@ -3,7 +3,8 @@ import argparse,collections,hashlib,json,statistics
 from pathlib import Path
 
 CASES=(('bd58a44',2,'79774d1b9b0fd9b249f6987aaf97e465d37486fd59257db34603509293845736',(0,)),
-       ('9cc750a',2,'26fe661614e8b96b13488adbe0671aee2e212745c9a33b4534185bf8f65bd7f1',(0,1)))
+       ('9cc750a',2,'26fe661614e8b96b13488adbe0671aee2e212745c9a33b4534185bf8f65bd7f1',(0,1)),
+       ('a0fc15e',2,'e38080ca4a39b49deadc95da3ce59a1697954ee74fae93c09288c31d297f6af5',(0,1)))
 
 def stats(values):
  return {'min':round(min(values),3),'mean':round(statistics.mean(values),3),
@@ -58,7 +59,7 @@ def main():
            'between_submit_windows_us','first_submit_us','last_submit_end_us','last_submit_to_nda_wait_us')
    lane_rows.append({'lane':lane+1,'fields':{field:stats([row[field] for row in selected if row[field] is not None]) for field in fields}})
   item={'revision':revision,'trace_sha_verified':True,'total_clos_wqes':sum(row['urma_wqes'] for row in rows),'lanes':lane_rows}
-  if revision=='9cc750a':
+  if revision in ('9cc750a','a0fc15e'):
    item['process1_aiv12_13']=[summary(events,1,core,True) for core in (12,13)]
    item['same_group_other_cores']=[summary(events,1,core) for core in (14,15,16,17)]
   output.append(item)
