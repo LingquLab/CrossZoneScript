@@ -17,7 +17,7 @@ revision = args["revision"]
 assert re.fullmatch("[a-f0-9]{40}", revision)
 key = Path(args["key"])
 assert key.is_file()
-ssh = [shutil.which("ssh"), "-T", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=accept-new",
+ssh = [shutil.which("ssh"), "-T", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=no",
        "-o", "ConnectTimeout=12", "-o", "ServerAliveInterval=15", "-i", str(key),
        "-p", str(args["port"]), args["user"] + "@" + args["host"]]
 os.environ.update(GIT_TERMINAL_PROMPT="0", GCM_INTERACTIVE="never", MSYS2_ARG_CONV_EXCL="*")
