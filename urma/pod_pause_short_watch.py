@@ -1,4 +1,4 @@
-"""请求旧短时监控收尾，确认任务进程清理后再允许切换批量调度。"""
+"""请求本任务监控与用例调度停止，并确认已有清理记录。"""
 import argparse
 import json
 from pathlib import Path
@@ -7,13 +7,17 @@ from pod_transport import PodTransport
 REMOTE=r'''
 import json,pathlib,re,time
 root=pathlib.Path('/opt/tilexr-comm-nightly-86d5');watch=root/'short-watch';state=root/'state'
-assert watch.is_dir()
-(watch/'stop.requested').touch()
-end=time.monotonic()+330
-while (watch/'active.lock').exists() and time.monotonic()<end:time.sleep(2)
-report={'node':0,'status':'STOP_NOT_CONFIRMED','watcher_active':(watch/'active.lock').exists(),'controller_active':(state/'nightly-suite.active.json').exists()}
+if watch.is_dir():(watch/'stop.requested').touch()
 cfg=json.loads((root/'cluster.json').read_text());ready=state/('dispatch-nightly-ready-'+cfg['revision'][:12])
 current=ready/'current-run.json'
+if current.is_file():
+ run=json.loads(current.read_text())['run_id'];assert re.fullmatch('[A-Za-z0-9_.-]{1,60}',run)
+ for name in ('all-nightly-'+run,'dispatch-nightly-'+run+'-d','dispatch-nightly-'+run+'-b'):
+  directory=state/name
+  if directory.is_dir():(directory/'stop.requested').touch()
+end=time.monotonic()+330
+while ((watch/'active.lock').exists() or (state/'nightly-suite.active.json').exists()) and time.monotonic()<end:time.sleep(2)
+report={'node':0,'status':'STOP_NOT_CONFIRMED','watcher_active':(watch/'active.lock').exists(),'controller_active':(state/'nightly-suite.active.json').exists()}
 if current.is_file():
  run=json.loads(current.read_text())['run_id'];assert re.fullmatch('[A-Za-z0-9_.-]{1,60}',run)
  report['run_id']=run;clean=[]
