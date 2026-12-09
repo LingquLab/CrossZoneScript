@@ -46,6 +46,19 @@ for file in sorted(case.glob('rank*/failure-round*.json')):
   item['urma_cqe_error_count']=len(errors)
   item['urma_cqe_status_counts']=dict(collections.Counter(str(q[7])+'/'+str(q[8]) for q in errors))
   item['first_urma_cqe_errors']=errors[:2]
+ if 'nda_cq_timeouts' in row:
+  timeouts=row['nda_cq_timeouts']
+  def cq_state(owner,operation,consumer,depth):
+   opcode=operation>>27
+   if owner>>31!=int(bool(consumer&depth)) or opcode==31:return 'pending'
+   return 'error' if opcode==30 else 'ready'
+  patterns=[]
+  for record in timeouts:
+   consumer=record[2]|(record[3]<<32)
+   patterns.append('/'.join(cq_state(record[i],record[i+1],consumer,record[4]) for i in (5,7,9)))
+  item['nda_cq_timeout_count']=len(timeouts)
+  item['nda_cq_snapshot_patterns']=dict(collections.Counter(patterns))
+  item['first_nda_cq_timeouts']=timeouts[:2]
  durations=[p[1]-p[0] for p in cores if p[2]!=0 and p[1]>=p[0]]
  if durations:item['error_core_ticks']={'min':min(durations),'max':max(durations)}
  urma=row.get('urma_queues_after_batch',[]);nda=row.get('nda_queues_after_batch',[])
