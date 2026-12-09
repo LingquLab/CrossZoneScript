@@ -86,7 +86,7 @@ def main():
  route=Path('/root/ubx-urma-bandwidth-397a33d9c9fe/same_zone_across_4p-rootinfo.json');assert route.is_file()
  copied=root/(label+'-rootinfo.json');copied.write_bytes(route.read_bytes())
  os.environ['TILEXR_UDMA_ROOTINFO_PATH']=str(copied)
- os.environ['TILEXR_UDMA_QP_ROUTE_SPEC']=','.join(['port_count:4','local_peer_xor:1','local_peer_xor:2','local_peer_xor:3']*4)
+ os.environ['TILEXR_UDMA_QP_ROUTE_SPEC']=','.join(['port_count:4','port_count:4','local_peer_xor:1','local_peer_xor:2','local_peer_xor:3']*4)
  os.environ['TILEXR_UDMA_USE_PEER_MEM']='0'
  nics=[f'hrn5_{device//2}' for device in range(16)]
  assert all((Path('/sys/class/infiniband')/nic).exists() for nic in set(nics))
