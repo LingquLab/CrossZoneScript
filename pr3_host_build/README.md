@@ -15,3 +15,5 @@
 `build.py --args-file <JSON>` 通过显式 `batch`、`hosts` 分批构建，首批仅143号。每台上传后重新核对全部artifact的SHA256，在独占目录建立无system-site-packages的Python3.11 venv，从固定pip wheel离线引导安装，再以带hash的requirements.lock离线安装完整依赖并执行pip check。从固定源码及两个子模块的Git归档创建独立构建树，使用现有CANN9.3 Host编译器构建wheel；通过pip check、ELF头和ldd核验，不导入deep_gemm、不JIT设备kernel。超时只收尾本命令创建的CPU辅助进程组，不触碰外部占用或申请设备锁。项目env.sh仅供显式加载，不修改系统或登录配置；编译通过不代表TileXR SDK、HCCL资格或8p/64p运行已通过。
 
 143号首次Host构建在导入Torch-NPU前因未设置ASCEND_OPP_PATH失败。后续构建在一次性shell中加载指定CANN9.3的vendor set_env.sh，只采集白名单路径变量，验证OPP目录存在；不关闭Torch后端检查来绕过错误。可选JSON字段 `resume_canary` 默认false，显式true仅接受该已确认环境失败的143号canary：先验证所有权、原回执、依赖锁、Git归档及没有活动任务辅助进程，再复用已安装依赖，从编译阶段续作。原回执和日志保留，新尝试独立保存。
+
+canary在完整CANN环境下已编译并安装Host wheel，后续pip check显示vendor Python包依赖缺失。`inspect_cann_requirements.py` 只读收集实际metadata约束；`extend_cache.py` 复用原下载，建立包含CANN依赖的新缓存，原缓存不变。`finish_canary.py` 只向原143号任务目录补传新增wheel，向私有venv离线安装，然后在完整CANN激活环境下做pip check和已有扩展的ldd/readelf检查，不重编wheel。后续新宿主批次显式传 `cann_dependencies=true` 才使用扩展缓存，默认false。包安装忽略系统pip目标配置，确保目标为任务venv，不改共享系统。

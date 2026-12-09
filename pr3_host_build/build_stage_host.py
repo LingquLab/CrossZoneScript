@@ -25,8 +25,9 @@ report = dict(host=HOST, execution_context='host', build_root=str(stage), source
     system_packages_installed=False, container_commands_run=False, phase='verify_inputs')
 environment = dict(os.environ, PYTHONDONTWRITEBYTECODE='1', PYTHONNOUSERSITE='1', MAX_JOBS='2',
                    DG_SKIP_BUILD='0', DG_USE_LOCAL_VERSION='0')
-for name in ('PYTHONPATH', 'PYTHONHOME'):
+for name in ('PYTHONPATH', 'PYTHONHOME', 'PIP_TARGET', 'PIP_PREFIX', 'PIP_USER'):
     environment.pop(name, None)
+environment['PIP_CONFIG_FILE'] = os.devnull
 deadline = time.monotonic() + 920
 
 
@@ -36,6 +37,7 @@ def interrupt(*_):
 
 signal.signal(signal.SIGTERM, interrupt)
 signal.signal(signal.SIGINT, interrupt)
+signal.signal(signal.SIGHUP, interrupt)
 
 
 def run(name, argv, seconds=30, cwd=None, data=None, check=True, env=None):

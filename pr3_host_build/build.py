@@ -19,11 +19,12 @@ PINS = {'deep-jit': '18fe520b0473fc45d32d2f0e86923da707de19ab',
 
 def main():
     parser = argparse.ArgumentParser(description='项目私有宿主环境与Host wheel编译，不进入容器或运行设备测试')
-    parser.add_argument('--args-file', type=Path, required=True, help='JSON指定batch、hosts；可选resume_canary默认false，仅续作143号已确认CANN环境失败的canary')
+    parser.add_argument('--args-file', type=Path, required=True, help='JSON指定batch、hosts；resume_canary和cann_dependencies默认false，分别续作原canary或选用已补齐CANN依赖的缓存')
     args = json.loads(parser.parse_args().args_file.read_text(encoding='utf-8'))
-    assert {'batch', 'hosts'} <= set(args) <= {'batch', 'hosts', 'resume_canary'} and args['batch'].isalnum()
+    assert {'batch', 'hosts'} <= set(args) <= {'batch', 'hosts', 'resume_canary', 'cann_dependencies'} and args['batch'].isalnum()
     resume = args.get('resume_canary', False)
-    assert type(resume) is bool
+    extended = args.get('cann_dependencies', False)
+    assert type(resume) is bool and type(extended) is bool
     assert 1 <= len(args['hosts']) <= 4 and len(set(args['hosts'])) == len(args['hosts'])
     assert set(args['hosts']) <= set(HOSTS)
     context = Path.cwd() / 'run/pr3-host-build-84048d5e3053'
@@ -36,7 +37,8 @@ def main():
         prior = json.loads((context / 'build-canary/result.json').read_text(encoding='utf-8'))['nodes'][0]
         assert prior['host'] == '141.61.94.143' and prior['status'] == 'failed' and prior['phase'] == 'build_host_wheel'
         resume_stage = prior['build_root']
-    cache = json.loads((Path.cwd() / 'run/pr3-host-dependencies-20261209/pc-cache-result.json').read_text(encoding='utf-8'))
+    cache_name = 'pc-cache-extended-result.json' if extended else 'pc-cache-result.json'
+    cache = json.loads((Path.cwd() / 'run/pr3-host-dependencies-20261209' / cache_name).read_text(encoding='utf-8'))
     assert cache['status'] == 'passed' and cache['linux_dependency_closure_verified']
     for item in cache['artifacts']:
         assert hashlib.sha256(Path(item['path']).read_bytes()).hexdigest() == item['sha256']
