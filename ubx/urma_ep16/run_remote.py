@@ -79,21 +79,25 @@ def available_port():
 
 def main():
  root=Path(sys.argv[1]);revision=sys.argv[2];attempt=int(sys.argv[3]);assert 1<=attempt<=99
+ config=json.loads(sys.argv[4]) if len(sys.argv)>4 else {}
+ host=config.get('host','root@90.90.93.188');assert host in ('root@90.90.93.188','root@90.90.93.84')
+ target84=host.endswith('.84')
  assert (root/'build-revision').read_text().strip()==revision
  assert (root/'build-status.txt').read_text().strip()=='complete 0'
- qualification=Path('/root/ubx-hccl-qualification/839f2fe249db2e7dab67/record.json');assert qualification.is_file()
+ assert not target84 or all(k in config for k in ('qualification','rootinfo','clock_install'))
+ qualification=Path(config.get('qualification','/root/ubx-hccl-qualification/839f2fe249db2e7dab67/record.json'));assert qualification.is_file()
  label=f'bs512-full-nda32p5-urma-{attempt}';case=root/label;assert not case.exists(),'case already exists; inspect retained evidence'
  phase=root/(label+'-phase.txt');cleanup={}
  def mark(value):phase.write_text(value)
  mark('preflight')
- route=Path('/root/ubx-urma-bandwidth-397a33d9c9fe/same_zone_across_4p-rootinfo.json');assert route.is_file()
+ route=Path(config.get('rootinfo','/root/ubx-urma-bandwidth-397a33d9c9fe/same_zone_across_4p-rootinfo.json'));assert route.is_file()
  copied=root/(label+'-rootinfo.json');copied.write_bytes(route.read_bytes())
  os.environ['TILEXR_UDMA_ROOTINFO_PATH']=str(copied)
  os.environ['TILEXR_UDMA_QP_ROUTE_SPEC']=','.join(['port_count:4','port_count:4','local_peer_xor:1','local_peer_xor:2','local_peer_xor:3']*4)
  os.environ['TILEXR_UDMA_USE_PEER_MEM']='0'
  nics=[f'hrn5_{device//2}' for device in range(16)]
  assert all((Path('/sys/class/infiniband')/nic).exists() for nic in set(nics))
- mark('cleanup');cleanup['observed_supervisor']=stop_observed_supervisor()
+ mark('cleanup');cleanup['observed_supervisor']={'supervisor_term_sent':0,'supervisor_kill_sent':0} if target84 else stop_observed_supervisor()
  cleanup['before_calibration']=release()
  (root/(label+'-cleanup.json')).write_text(json.dumps(cleanup))
  mark('port selection');port=available_port()
@@ -109,7 +113,7 @@ def main():
  sys.argv=[str(release_dir/'tests/hardware/run_dispatch_ep16.py'),'--build',str(root/'dispatch-build'),
   '--case-dir',str(root/'fixtures/ep16'),'--output',str(case),'--port',str(port),
   '--bs','512','--profile-mode','full','--warmup','10','--measured','50',
-  '--clock-install','/root/ubx-replicate4-rdma-two-groups-bs32-bc995a1-ab-188-79/clock-install',
+  '--clock-install',config.get('clock_install','/root/ubx-replicate4-rdma-two-groups-bs32-bc995a1-ab-188-79/clock-install'),
   '--rdma-two-hop-percent','32.5','--nics',*nics]
  with (root/(label+'-controller.log')).open('w') as log,redirect_stdout(log),redirect_stderr(log):
   runner.main()
@@ -125,7 +129,7 @@ def main():
  for rank in range(16):
   rows=[json.loads(line) for line in (case/f'rank{rank}/rounds.jsonl').read_text().splitlines()]
   assert len(rows)==60 and all(r['verified'] for r in rows)
- row=dict(passed=True,revision=revision,bs=512,percent=32.5,backend='urma-payload-plus-directed-nda',
+ row=dict(passed=True,revision=revision,host=host,bs=512,percent=32.5,backend='urma-payload-plus-directed-nda',
   profile_mode='full',warmup=10,measured=50,clock_aligned=True,round_end_barrier=True,
   rank_mean_us=summary['rank_mean_us'],round_max_mean_us=summary['round_rank_max_mean_us'],
   round_max_p95_us=summary['round_rank_max_p95_us'],skew_us=summary['max_rank_start_skew_us'],

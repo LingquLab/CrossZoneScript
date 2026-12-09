@@ -42,12 +42,13 @@ print(json.dumps(row))
 '''
 def main():
  p=argparse.ArgumentParser();p.add_argument('--args-file',type=Path,required=True);a=json.loads(p.parse_args().args_file.read_text(encoding='utf-8'))
+ host=a.get('host','root@90.90.93.188');assert host in ('root@90.90.93.188','root@90.90.93.84')
  remote=['python3','-']
  if 'revision' in a:
   revision=a['revision'];attempt=int(a.get('attempt',1));assert re.fullmatch('[0-9a-f]{40}',revision) and 1<=attempt<=99
   remote.extend(['/root/ubx-ep16-urma-'+revision[:12],f'bs512-full-nda32p5-urma-{attempt}'])
  win=Path(os.environ.get('WINDIR','C:/Windows'))/'System32/OpenSSH/ssh.exe';ssh=str(win) if win.exists() else shutil.which('ssh')
- r=subprocess.run([ssh,'-o','BatchMode=yes','-o','ConnectTimeout=12','-o','StrictHostKeyChecking=yes','root@90.90.93.188',shlex.join(remote)],input=REMOTE.encode(),capture_output=True,timeout=60)
+ r=subprocess.run([ssh,'-o','BatchMode=yes','-o','ConnectTimeout=12','-o','StrictHostKeyChecking=yes',host,shlex.join(remote)],input=REMOTE.encode(),capture_output=True,timeout=60)
  Path('urma-ep16-occupancy.green.log').write_bytes(r.stdout+r.stderr);assert r.returncode==0
  print(json.dumps(json.loads(r.stdout),separators=(',',':')))
 if __name__=='__main__':main()
