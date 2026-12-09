@@ -38,16 +38,17 @@ def release():
  return counts
 
 def available_port():
- for port in range(18000,46000,1500):
+ # Only the controller and four communicator bootstrap listeners consume fixed ports.
+ # Probe serially; do not retain 1300 sockets or hide EMFILE as port occupancy.
+ import errno
+ for port in range(18000,46000,377):
   try:
-   probes=[]
-   for offset in range(1300):
-    s=socket.socket();probes.append(s);s.bind(('0.0.0.0',port+offset))
+   for offset in (0,23,42,64,214):
+    with socket.socket() as probe:probe.bind(('0.0.0.0',port+offset))
    return port
-  except OSError:pass
-  finally:
-   for s in probes:s.close()
- raise RuntimeError('no coordination ports available')
+  except OSError as error:
+   if error.errno!=errno.EADDRINUSE:raise
+ raise RuntimeError('required coordination port set unavailable')
 
 def main():
  root=Path(sys.argv[1]);revision=sys.argv[2];attempt=int(sys.argv[3]);assert 1<=attempt<=99
@@ -66,6 +67,8 @@ def main():
  nics=[f'hrn5_{device//2}' for device in range(16)]
  assert all((Path('/sys/class/infiniband')/nic).exists() for nic in set(nics))
  mark('cleanup');cleanup['before_calibration']=release()
+ (root/(label+'-cleanup.json')).write_text(json.dumps(cleanup))
+ mark('port selection');port=available_port()
  release_dir=root/'source/dispatch/dispatch-release';sys.path.insert(0,str(release_dir/'tests/hardware'))
  import run_dispatch_ep16 as runner
  original=runner.calibrate_local
@@ -76,7 +79,7 @@ def main():
   mark('dispatch warmup and measured rounds');return result
  runner.calibrate_local=calibrate_then_release
  sys.argv=[str(release_dir/'tests/hardware/run_dispatch_ep16.py'),'--build',str(root/'dispatch-build'),
-  '--case-dir',str(root/'fixtures/ep16'),'--output',str(case),'--port',str(available_port()),
+  '--case-dir',str(root/'fixtures/ep16'),'--output',str(case),'--port',str(port),
   '--bs','512','--profile-mode','full','--warmup','10','--measured','50',
   '--clock-install','/root/ubx-replicate4-rdma-two-groups-bs32-bc995a1-ab-188-79/clock-install',
   '--rdma-two-hop-percent','32.5','--nics',*nics]
