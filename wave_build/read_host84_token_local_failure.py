@@ -5,9 +5,10 @@ HERE=Path(__file__).resolve().parent
 code=r'''
 import json,re
 from pathlib import Path
-root=Path('/root/deepep-build-validation/ep16-token-739850c-host84-local-check-v2/bs256')
+root=Path('/root/deepep-build-validation/ep16-token-739850c-host84-local-check-v3/bs256')
 p=root/'token-4x4-bs256-benchmark.log';lines=p.read_text(errors='replace').splitlines()
 r=dict(read_only=True,device_launch=False,test_reexecuted=False,revision='739850c38e55676057e8f68546634216f5b00044',log_bytes=p.stat().st_size)
+r['synthetic_values']=[s[:1800] for s in lines if s.startswith('TOKEN_LOCAL_SYNTHETIC ')][:1]
 r['numerical_errors']=[s[:350] for s in lines if any(k in s for k in ('check failed:','Mismatched elements:','Greatest absolute difference:','Greatest relative difference:'))][:16]
 frames=[]
 for i,s in enumerate(lines):
