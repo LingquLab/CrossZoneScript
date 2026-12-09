@@ -49,7 +49,7 @@ def report(adapter):
   assert harness.count(point)==1
   harness=harness.replace(point,"    if rank == 0:\n        from token_trace_reader import report\n        report(wave)\n"+point)
   entry.write_text(harness)
-'''.strip()
+'''.strip('\n')
 assert code.count(anchor)==1;code=code.replace(anchor,reader)
 # Extract only bounded synthetic trace after the runner has exited, even on numerical failure.
 anchor="save();text=json.dumps(state,separators=(',',':'))"
