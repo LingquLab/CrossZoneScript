@@ -41,7 +41,16 @@ def observe_processes(owner):
     with concurrent.futures.ThreadPoolExecutor(max_workers=16) as pool:rows=list(pool.map(probe,range(16)))
     own=_known_owner_ids.setdefault(owner,set())
     own.update(before|descendants())
-    return dict(monotonic=time.monotonic(),owner_pid=owner,device_processes={str(d):sorted(pids) for d,pids,ok in rows},unclassified_devices=[d for d,pids,ok in rows if pids-own],unrecognized_devices=[d for d,pids,ok in rows if not ok])
+    # Preserve classification evidence locally while processes still exist.
+    unknown={pid for d,pids,ok in rows for pid in pids-own}
+    identity_evidence={}
+    for pid in unknown:
+        try:
+            lines=(Path('/proc')/str(pid)/'status').read_text().splitlines()
+            identity_evidence[str(pid)]={line.split(':',1)[0]:line.split(':',1)[1].strip()
+                for line in lines if line.startswith(('Pid:','PPid:','Tgid:','NSpid:','NStgid:'))}
+        except OSError:identity_evidence[str(pid)]={'state':'not_visible_at_sample'}
+    return dict(known_owner_ids=sorted(own),unclassified_identity_evidence=identity_evidence,monotonic=time.monotonic(),owner_pid=owner,device_processes={str(d):sorted(pids) for d,pids,ok in rows},unclassified_devices=[d for d,pids,ok in rows if pids-own],unrecognized_devices=[d for d,pids,ok in rows if not ok])
 
 def record_observation(root,state,owner):
     import json
