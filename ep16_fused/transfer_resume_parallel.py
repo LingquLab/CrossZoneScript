@@ -77,7 +77,7 @@ def execute(host):
  suffix=host.rsplit('.',1)[1];ssh=find_ssh(host)
  code='SUFFIX='+repr(suffix)+'\nSIZE='+str(meta['bytes'])+'\nSHA='+repr(meta['sha256'])+'\nREV='+repr(REV)+'\n'+TRANSFER
  with archive.open('rb') as stream:
-  transfer=subprocess.run([*ssh,'python3 -c '+shlex.quote(code)],stdin=stream,capture_output=True,timeout=240)
+  transfer=subprocess.run([*ssh,shlex.quote(HOSTS[host]+'/wave-runtime/bin/python')+' -c '+shlex.quote(code)],stdin=stream,capture_output=True,timeout=240)
  pathlib.Path('transfer-host'+suffix+'.stdout.log').write_bytes(transfer.stdout);pathlib.Path('transfer-host'+suffix+'.stderr.log').write_bytes(transfer.stderr)
  if transfer.returncode:return {'host':host,'status':'TRANSFER_FAILED','exit_code':transfer.returncode,'error':'Read target transfer receipt/partial files before retry'}
  assert json.loads(transfer.stdout)['revision']==REV
