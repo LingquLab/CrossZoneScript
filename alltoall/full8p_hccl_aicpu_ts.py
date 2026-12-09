@@ -225,9 +225,26 @@ def run_point(repeat, peer_bytes, engine):
 status="complete"
 error=""
 try:
+    interruptions=0
+    if any(point.get("status")=="interrupted" for point in state.values()):
+        archive_interruption()
     for repeat in range(3):
         for size in sizes:
-            if not run_point(repeat,size,"aicpu_ts"):
+            while True:
+                try:
+                    completed=run_point(repeat,size,"aicpu_ts")
+                    break
+                except RuntimeError:
+                    label=f"r{repeat}-p{size}-aicpu_ts"
+                    point=state.get(label,{})
+                    if point.get("status")!="interrupted" or point.get("reason")!="foreign_process_detected":
+                        raise
+                    archive_interruption()
+                    interruptions+=1
+                    if interruptions>=8:
+                        completed=False
+                        break
+            if not completed:
                 status="waiting_for_idle"
                 break
         if status != "complete": break
