@@ -117,6 +117,73 @@ def render_table(table):
     return '\n'.join(markdown),markup,fields,values
 
 
+def write_markdown_document(cases_file,destination):
+    """按基础Dispatch、分组发送、比例分流三场景生成单份Markdown。"""
+    records=json.loads(Path(cases_file).read_text(encoding='utf-8'));rows=normalise(records);tables,pairs=build_tables(rows)
+    dispatch=[r for r in rows if r['phase']!='burst'];burst=[r for r in rows if r['phase']=='burst']
+    passed=lambda values:sum(r['status']=='PASS' for r in values)
+    by_category={t['category']:t for t in tables}
+    def pair_summary(prefixes):
+        grouped={}
+        for pair in pairs:
+            if pair['comparison'].startswith(prefixes):grouped.setdefault(pair['comparison'],[]).append(pair['bandwidth_ratio'])
+        result=['| 对比 | 配对数 | 带宽比最小/中位/最大 | 候选更高的配对数 |','| --- | ---: | --- | ---: |']
+        for label,ratios in grouped.items():result.append(f'| {label} | {len(ratios)} | {min(ratios):.4f}/{statistics.median(ratios):.4f}/{max(ratios):.4f} | {sum(v>1 for v in ratios)} |')
+        return result
+    lines=['# POD94 带宽扫描对比报告','',
+           '主报告按测试计划分为三个场景：基础Dispatch带宽扫描、分组发送带宽、按比例分流带宽。三类场景共'+str(passed(dispatch))+'/312项通过；burst-ready补充数据为'+str(passed(burst))+'/8项通过，单列附录。尚未完成项保留待跑标记。','',
+           '带宽统一为GB/s/卡（有效载荷口径），不是物理链路带宽。主表列总有效带宽，附录逐项列CLOS、FullMesh及总带宽。带宽比=候选带宽÷基线带宽，大于1表示候选本轮带宽更高。','',
+           '**MTE结果需按当前实现解释**：MTE路径逐行同步拷贝，allTraffic只配置8个memory worker，不能把本轮低带宽直接解释为MEM硬件带宽上限。样本重算及实现检查见比例分流部分的补充核验。','',
+           '## 1. 基础Dispatch带宽扫描','',
+           '本场景72项。固定64P、flat64、WRITE、split core，不使用Data-as-Flag；每项5轮热身＋5轮测量。BS为32/64/128/256/512/1024，行宽为5120/5280/10240 bytes。QP表示6口/2口jetty配置。','',
+           '### 1.1 各条件下的带宽','',
+           'CLOS保持URMA，比较FullMesh的URMA/MTE通路及QP8:8、16:8。每行固定BS和行宽。','',render_table(by_category['base'])[0],
+           '','### 1.2 匹配条件的通路与QP对比','',
+           '只配对相同BS、行宽及其余参数的结果。FullMesh_MTE_vs_URMA表示替换FullMesh通路；QP16_vs_QP8表示6口jetty配置由8改为16，2口保持8。','']
+    lines+=pair_summary(('FullMesh_','QP16_'))
+    lines+=['','## 2. 分组发送的带宽','',
+            '本场景108项：独立32P的36项，加上64P flat64与双32分组的72项。固定QP16:8，同时测试all_urma及all_mem，后者同时覆盖CLOS和FullMesh。','',
+            '### 2.1 不同world与分组下的带宽','',render_table(by_category['topology'])[0],
+            '','### 2.2 匹配BS、行宽和通路的分组对比','',
+            'dual32_vs_flat64表示64P内双32分组相对flat64；dual32_vs_standalone32表示64P双32分组相对独立32P。world与通信对象可能改变每卡payload，带宽比不等于同工作量耗时加速比。附录保留每卡payload。','']
+    lines+=pair_summary(('dual32_',))
+    lines+=['','## 3. 按比例分流的带宽','',
+            '本场景包含整token比例分流108项，以及URMA前缀/MTE余尾切分24项。分流粒度分别展示；基线重复引用，不重复计作新用例。','',
+            '### 3.1 整token比例分流','',
+            '固定64P flat64、QP16:8，目标MTE token比例为0/20/40/60/80/100%。0%为全URMA，100%为全MTE，作用于两个通信平面。目标比例按token数量配置，实际payload比例见附录。','',render_table(by_category['ratio'])[0],
+            '','### 3.2 比例分流相对全URMA的带宽变化','']
+    lines+=pair_summary(('mixed_',))
+    lines+=['','### 3.3 按行切分的分流补充实验','',
+            '固定64P flat64、QP16:8。整行URMA/MTE基线来自相同BS和行宽的比例扫描，不能与只改变FullMesh的基础表混用。切分使用URMA前缀与MTE余尾：5120=4096+1024，5280=4096+1184，10240=2×4096+2048或8192+2048。','',render_table(by_category['tails'])[0],
+            '','### 3.4 切分相对整行基线的带宽变化','']
+    lines+=pair_summary(('4KiB','8KiB'))
+    lines+=['','### 结果解释范围','',
+            '- 最高值仅为当前已测条件中的本轮观察值。样本较少且跨多个空闲窗口，不证明统计显著性或稳定优势。',
+            '- 不用不同BS、行宽或拓扑的阶段中位数替代逐条件带宽；对比时保持其余条件一致。',
+            '- 使用本任务目录内SDK兼容副本，两处未调用符号作可选加载修补。不等同于未修补SDK基线通过，系统库与正式通信API未改。',
+            '- 原始日志含未采纳的中断批次，正式状态以cases.json为准。报告只读取已导出的数据，不运行NPU。','',
+            '## 附录A：全部已通过用例的拆分带宽','',
+            '| 阶段 | BS | row_bytes | world | QP | 分组 | 通路 | pack | 实际MTE % | CLOS GB/s/卡 | FullMesh GB/s/卡 | 总 GB/s/卡 | P50 µs | payload bytes/卡 |',
+            '| --- | ---: | ---: | ---: | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |']
+    number=lambda value:'—' if value is None else f'{value:.3f}'
+    for row in rows:
+        if row['status']!='PASS':continue
+        values=[row['phase'],row['bs'],row['row_bytes'],row['world'],row['qps'],row['group_mode'],row['transport'],row['pack'],number(row['actual_mte_pct']),
+                *[number(row[p+'_gb_s_per_card']) for p in ('clos','fullmesh','total')],number(row['p50_us']),number(row['payload_bytes_per_rank'])]
+        lines.append('| '+' | '.join(map(str,values))+' |')
+    lines+=['','## 附录B：burst-ready补充数据及待完成项','',
+            '独立分支、64P、BS256、BF16 hidden5120（行宽10240 bytes）、QP16:16，10轮热身＋10轮测量；ready时序0/10/20µs，对应256/256/1024 tokens。pack和分组数据单列，不混入上述三场景结论。','',
+            render_table(by_category['burst'])[0],'','未测完项不按0带宽处理：','']
+    for row in rows:
+        if row['status']!='PASS':lines.append('- `'+row['case']+'`：'+row['status']+'。')
+    lines+=['','## 附录C：测量来源','', '| 测量部署ID | 已通过项数 |','| --- | ---: |']
+    for identifier,count in Counter(r.get('measured_deployment_id') for r in rows if r['status']=='PASS').items():lines.append(f'| `{identifier}` | {count} |')
+    lines+=['','逐项测量运行ID、原始日志位置及样本保存在同目录cases.json；八节点原始文件在上一级raw/node0～node7。旧控制部署结果保留原测量来源，不当作新控制版本实测。','']
+    path=Path(destination);path.parent.mkdir(parents=True,exist_ok=True);path.write_text('\n'.join(lines),encoding='utf-8')
+    return dict(file=str(path.resolve()),dispatch_passed=passed(dispatch),burst_passed=passed(burst),pending=sum(r['status'] not in ('PASS','FAIL') for r in rows),
+                detail_rows=sum(r['status']=='PASS' for r in rows),sha256=hashlib.sha256(path.read_bytes()).hexdigest(),npu_test_run=False)
+
+
 def write_comparison(cases_file,destination):
     cases_file=Path(cases_file);destination=Path(destination);destination.mkdir(parents=True,exist_ok=True)
     records=json.loads(cases_file.read_text(encoding='utf-8'));rows=normalise(records);tables,pairs=build_tables(rows)

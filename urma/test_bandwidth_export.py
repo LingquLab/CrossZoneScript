@@ -12,6 +12,7 @@ import bandwidth_comparison as comparison
 from pod_export_bandwidth_scan import extract_verified,windows_extended_name
 from pod_transport import PodTransport
 from scan_data_archive import export_plan,package_node,sha256_file
+from scan_timing_audit import audit_memory_timing
 import test_nightly_report
 
 
@@ -35,6 +36,32 @@ class BandwidthExportTests(unittest.TestCase):
         self.assertEqual(sum(bool(r['total_gb_s_per_card']) for r in csv_rows),315)
         self.assertEqual(len(csv_rows),320)
         text=(self.root/'comparison/BANDWIDTH_COMPARISON.html').read_text();self.assertNotIn('src="http',text);self.assertIn('clos_gb_s_per_card',text)
+
+    def test_single_markdown_has_three_scenarios_and_all_details(self):
+        source=self.root/'cases.json';source.write_text(json.dumps(self.records));output=self.root/'report.md'
+        result=comparison.write_markdown_document(source,output);text=output.read_text()
+        self.assertEqual(result['detail_rows'],315)
+        self.assertEqual([line for line in text.splitlines() if line.startswith(('## 1.','## 2.','## 3.'))],
+                         ['## 1. 基础Dispatch带宽扫描','## 2. 分组发送的带宽','## 3. 按比例分流的带宽'])
+        appendix=text.split('## 附录A：',1)[1].split('## 附录B：',1)[0]
+        self.assertEqual(sum(line.startswith('| ') for line in appendix.splitlines()),317)
+        self.assertIn('CLOS GB/s/卡',appendix);self.assertIn('FullMesh GB/s/卡',appendix)
+        self.assertEqual(text.count('`h5120-bs256-write-bf16-'),5)
+
+    def test_saved_event_samples_reproduce_metrics(self):
+        folder='suites/r/results/watch/pod94-batch-fixture/batch0001-base';local=self.root/'raw/node0'/folder;local.mkdir(parents=True)
+        lines=[]
+        for record in self.records:
+            if record['status']!='PASS' or record['phase']=='burst':continue
+            latency=record['metrics']['p50_us'];world=record['nodes']*8
+            record['metrics']['bandwidth_gb_s_per_rank']['total']['p50']=1000/(1000*latency*world)
+            record['logs']['0']='/opt/tilexr-comm-nightly-86d5/'+folder
+            lines.append('URMA_CASE_BEGIN '+record['name'])
+            lines.extend('URMA_SAMPLE '+json.dumps([latency]*world) for _ in range(5))
+        source=self.root/'cases.json';source.write_text(json.dumps(self.records));(local/'rank0.log').write_text('\n'.join(lines))
+        result=audit_memory_timing(source,self.root)
+        self.assertEqual(result['pairs_checked'],6)
+        self.assertTrue(all(r['mem_timing']['worst_to_median_rank']==1 and r['payload_equal'] for r in result['cases']))
 
     def test_archive_hashes_and_credential_exclusion(self):
         folder=self.root/'suites'/('c'*12)/'results/watch/pod94-batch-fixture/batch0001-base'
