@@ -30,7 +30,13 @@ try:
         rows = [line for line in p.stdout.decode(errors='replace').splitlines() if line.startswith('PR3_BUILD_JSON=')]
         row = dict(requested_python=python, exit_code=p.returncode)
         if p.returncode == 0 and rows:
-            row['environment'] = json.loads(rows[-1].split('=', 1)[1])
+            env = json.loads(rows[-1].split('=', 1)[1])
+            env['package_locations'] = {name: item['location'] for name, item in env['packages'].items()
+                                        if item and name in ('torch', 'torch-npu', 'tilelang')}
+            env['packages'] = {name: item['version'] if item else None for name, item in env['packages'].items()}
+            env['toolkits'] = list({item['realpath']: item for item in env['toolkits']}.values())
+            env['sources'] = env['sources'][:8]
+            row['environment'] = env
         environments.append(row)
     result['python_environments'] = environments
 
@@ -49,14 +55,14 @@ try:
     if p.returncode == 0:
         related = [row for row in json.loads(p.stdout).get('locks', []) if any(word in str(row.get('path', '')).lower()
             for word in ('npu', 'tilexr', 'deepgemm', 'megamoe'))]
-        result['visible_related_file_locks'] = related[:32]
+        result['visible_related_file_locks'] = related[:8]
     records = []
     for parent in (root / '.megamoe-runs', root / 'results',
                    Path('/home/c00996840/ai/DeepGEMM-Ascend-public/.megamoe-runs'),
                    Path('/home/c00996840/ai/DeepGEMM-Ascend-public/results')):
         for pattern in ('*hccl*', '*/*hccl*', '*/*/*hccl*', '*qualification*', '*/*qualification*'):
             for file in parent.glob(pattern):
-                if len(records) >= 24 or not file.is_file() or file.suffix not in ('.json', '.log', '.txt'):
+                if len(records) >= 8 or not file.is_file() or file.suffix not in ('.json', '.log', '.txt'):
                     continue
                 records.append(dict(path=str(file), size=file.stat().st_size))
     result['hccl_record_candidates'] = records

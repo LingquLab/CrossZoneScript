@@ -32,6 +32,7 @@ def main():
             values = dict(HOST=host, RUN_ID=run_id, METADATA=metadata)
             program = '\n'.join(k + '=' + repr(v) for k, v in values.items()) + '\n' + counts + '\n' + worker
             client = connect(host)
+            client.get_transport().set_keepalive(15)
             stdin, stdout, stderr = client.exec_command(
                 'timeout -k 10s 440s python3 -u -B -c ' + shlex.quote(program), timeout=455)
             stdin.channel.shutdown_write()
