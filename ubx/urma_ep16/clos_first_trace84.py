@@ -13,7 +13,7 @@ EXPECTED_OLD=((10346,4387),(10289,4396),(10292,4502),(10292,4474))
 EXPECTED_NEW=((8926,7196),(8860,7240),(10292,4502),(10292,4474))
 
 
-def analyze(revision,attempt,digest,expected):
+def analyze(revision,attempt,digest,expected,allow_source_drain=False,detail=False):
     folder=BASE/'server84'/revision[:7]
     path=folder/f'bs512-urma-nda32p5-attempt{attempt}.last.trace.json'
     receipt=json.loads((folder/f'bs512-urma-nda32p5-attempt{attempt}-receipt.json').read_text())
@@ -34,7 +34,17 @@ def analyze(revision,attempt,digest,expected):
             selected=[e for e in spans if e['name']==name];assert len(selected)==1
             row[key]=selected[0]['ts']-origin
         later=row['later'];body=later[1:] if len(later)>1 and later[0]==1 else later
-        assert all(n==32 for n in body[:-1]) and (not body or body[-1] in (1,32))
+        if allow_source_drain:
+            assert all(0<n<=32 for n in later)
+        else:
+            assert all(n==32 for n in body[:-1]) and (not body or body[-1] in (1,32))
+        if detail:
+            def named(name):return [e for e in spans if e['name']==name]
+            ready=named('urma_payload_ready');assert len(ready)==3
+            row['planning_us']=sum(e['dur'] for e in named('planning'))
+            row['source_tasks_us']=sum(e['dur'] for e in named('source_tasks_finish'))
+            row['source_ready_end_us']=max(e['ts']+e['dur'] for e in ready)-origin
+            row['submit_active_us']=sum(e['dur'] for e in named('submit_window') if e.get('args',{}).get('token',0)>0)
     output=[]
     for group in range(4):
         selected=[r for r in rows if r['core']//6==group]
@@ -47,6 +57,9 @@ def analyze(revision,attempt,digest,expected):
             entry[role]=dict(requests=total,batches=sum(r['batches'] for r in own),
                 source_wqes=sum(sum(r['source']) for r in own),first_db_us=mean('first_db_us'),
                 last_db_us=mean('last_db_us'),nda_wait_begin_us=mean('nda_wait_begin_us'))
+        if detail:
+            entry['phase_means_us']={k:round(statistics.mean(r[k] for r in selected),3) for k in ('planning_us','source_tasks_us','source_ready_end_us','submit_active_us')}
+            entry['later_partial_hist']=dict(sorted(collections.Counter(n for r in selected for n in r['later'] if n<32).items()))
         slow=max(selected,key=lambda r:r['sync_begin_us'])
         entry['latest_sync_begin']=[slow['rank'],slow['core'],slow['role'],round(slow['sync_begin_us'],3)]
         output.append(entry)
