@@ -1,4 +1,4 @@
-"""Run scoped EP32 baseline/candidate cases, verify traffic and preserve final traces without external cleanup."""
+"""Run pinned EP32 comparisons and final trace checks; clean NPU occupiers only when explicitly authorized."""
 import argparse
 import hashlib
 import json
@@ -67,6 +67,8 @@ def main():
                 # Distinct port groups for every BS/mode/revision. The remote runner adds BS_index*1000.
                 base_port = cfg.get('port_start',30000 if attempt==1 else 42000) + (32,64,128,256).index(bs)*2000 + int(mode=='core-total')*1200 + revision_index*400
                 arguments = dict(bs=bs,profile_mode=mode,attempt=attempt,port_base=base_port)
+                if cfg.get('cleanup_occupied',False):
+                    invoke('planning_clear_occupancy.py',dict(authorized=True),directory,'cleanup',100)
                 invoke('planning_run_case.py',arguments,directory,'run',1000)
                 state['stage'] = 'collect-' + label
                 save()
