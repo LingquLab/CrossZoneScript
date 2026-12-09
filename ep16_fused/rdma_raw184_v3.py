@@ -186,7 +186,7 @@ if state['status'] != 'DIAGNOSTIC_DONE':
 '''
 
 result = subprocess.run([*find_ssh('90.90.93.184'), 'python3 -'], input=REMOTE,
-                        text=True, capture_output=True, timeout=1600)
+                        text=True, capture_output=True, timeout=1800)
 if result.returncode:
     raise RuntimeError('Remote diagnostic failed: ' + result.stderr[-500:])
 print(result.stdout.strip())
