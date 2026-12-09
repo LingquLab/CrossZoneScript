@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import subprocess
 import tarfile
+import time
 
 
 def records(text):
@@ -213,6 +214,9 @@ report={'interhost_ssh_exitcodes':codes,'all_interhost_ssh_ready':all(code==0 fo
 from pathlib import Path
 work=Path(REMOTE_ROOT)
 binary=shutil.which('npu-smi') or '/usr/local/Ascend/driver/tools/npu-smi'
+owner=subprocess.run(['docker','inspect','--format','{{.Id}} {{index .Config.Labels "cross-zone-session"}}','megamoe-full64-979aa1f-a1'],capture_output=True,text=True,timeout=8)
+identity=owner.stdout.split()
+container=identity[0] if owner.returncode==0 and len(identity)==2 and identity[1]==SESSION else None
 def check(device):
  try:
   r=subprocess.run([binary,'info','-t','proc-mem','-i',str(device)],capture_output=True,text=True,timeout=6)
@@ -221,7 +225,15 @@ def check(device):
   if r.returncode==0:
    if re.search(r'Process id\\s*:',text):state='busy'
    elif re.search(r'NPU ID\\s*:\\s*'+str(device)+r'(\\s|$)',text):state='idle'
-  return {'device':device,'state':state,'query_exit':r.returncode}
+  counts={'owned_processes':0,'external_processes':0,'unknown_processes':0}
+  for pid in re.findall(r'Process id\\s*:\\s*(\\d+)',text):
+   try:
+    group=Path('/proc')/pid/'cgroup'
+    content=group.read_text()
+    kind='unknown_processes' if container is None else ('owned_processes' if container in content else 'external_processes')
+   except OSError:kind='unknown_processes'
+   counts[kind]+=1
+  return dict(device=device,state=state,query_exit=r.returncode,**counts)
  except Exception as error:return {'device':device,'state':'indeterminate','error_type':type(error).__name__}
 with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:status=list(pool.map(check,DEVICES))
 try:
@@ -233,6 +245,7 @@ report={'checked_at_utc':datetime.datetime.now(datetime.timezone.utc).isoformat(
 (work/'runtime/occupancy.json').write_text(json.dumps(report,indent=2));print(json.dumps(report))
 '''
         code = code.replace('REMOTE_ROOT', repr(self.remote_root)).replace('DEVICES', repr(devices))
+        code = code.replace('SESSION', repr(self.args['session_id']))
         occupancy = self.call(code, timeout=25, label='pre-runtime-occupancy')
         assert len(occupancy) == 8
         if not all(row['all_idle'] for row in occupancy):
@@ -314,6 +327,24 @@ else:
         return dict(stage='runtime-start-observed', occupancy=occupancy, containers=containers,
                     mpi=probe[0], npu_workload_started=False)
 
+    def wait_runtime(self):
+        for index in range(5):
+            next_check = time.monotonic() + 60
+            result = self.start_runtime()
+            if result['stage'] != 'waiting-for-idle':
+                return result
+            devices = [device for host in result['occupancy'] for device in host['devices']]
+            counts = {key: sum(device.get(key, 0) for device in devices) for key in
+                      ('owned_processes', 'external_processes', 'unknown_processes')}
+            print(json.dumps(dict(poll=index + 1, busy=sum(d['state'] == 'busy' for d in devices),
+                                  idle=sum(d['state'] == 'idle' for d in devices), **counts)), flush=True)
+            if counts['owned_processes']:
+                result['owned_process_inspection_needed'] = True
+                return result
+            if index < 4:
+                time.sleep(max(0, min(60, next_check - time.monotonic())))
+        return result
+
 
 def main():
     parser = argparse.ArgumentParser()
@@ -323,7 +354,7 @@ def main():
     operation = Operations(args)
     try:
         phases = {'stage-runtime': operation.stage_runtime, 'prepare-runtime': operation.prepare_runtime,
-                  'start-runtime': operation.start_runtime}
+                  'start-runtime': operation.start_runtime, 'wait-runtime': operation.wait_runtime}
         result = phases[args['phase']]()
         (operation.state / f"{args['phase']}-result.json").write_text(json.dumps(result, indent=2))
         print(json.dumps(result))
