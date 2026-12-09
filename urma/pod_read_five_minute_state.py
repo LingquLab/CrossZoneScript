@@ -9,7 +9,7 @@ REMOTE=r'''
 import json,pathlib,re
 root=pathlib.Path('/opt/tilexr-comm-nightly-86d5');state=root/'state'
 report={'node':0,'scope':'read-only batch deployment, checkpoints and saved logs'}
-for label,path in [('control_update',root/'verified-owner-backup/summary.json'),('marker',root/'NEEDS_SYNC.json'),('active',state/'nightly-suite.active.json'),('latest',root/'batch-watch/latest.json')]:
+for label,path in [('control_update',root/'verified-owner-backup/summary.json'),('admission',root/'batch-watch/admission-latest.json'),('marker',root/'NEEDS_SYNC.json'),('active',state/'nightly-suite.active.json'),('latest',root/'batch-watch/latest.json')]:
  if path.is_file():
   data=json.loads(path.read_text());report[label]=data
   if label=='active':report[label]['pid_exists']=pathlib.Path('/proc',str(data.get('pid',0))).exists()
