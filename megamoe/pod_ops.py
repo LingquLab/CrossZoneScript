@@ -635,15 +635,16 @@ body=buffer.getvalue();print(json.dumps(dict(payload=base64.b64encode(body).deco
         reports.mkdir(exist_ok=True)
         (reports / 'kernel_details.json').write_text(json.dumps(result, indent=2))
         (reports / 'environment_qualification.json').write_bytes((self.state / 'hccl-qualification-result.json').read_bytes())
+        (reports / 'device_inventory.json').write_bytes((self.state / 'env_list.json').read_bytes())
         import csv
         fields = ['mean', 'median', 'min', 'max', 'p95', 'standard_deviation', 'coefficient_of_variation']
         with (reports / 'per_rank.csv').open('w', encoding='utf-8-sig', newline='') as stream:
             writer = csv.writer(stream)
-            writer.writerow(['kernel_name', 'task_type', 'rank', 'retained_samples',
+            writer.writerow(['kernel_name', 'task_type', 'rank', 'host_index', 'device', 'retained_samples',
                              *[field + '_us' if field != 'coefficient_of_variation' else field for field in fields]])
             for group in result['kernel_details']:
                 for rank in group['per_rank']:
-                    writer.writerow([group['kernel_name'], group['task_type'], rank['rank'], 25,
+                    writer.writerow([group['kernel_name'], group['task_type'], rank['rank'], rank['host_index'], rank['device'], 25,
                                      *[rank['duration_us'][field] for field in fields]])
         with (reports / 'per_iteration.csv').open('w', encoding='utf-8-sig', newline='') as stream:
             writer = csv.writer(stream)
