@@ -32,7 +32,8 @@ def corrected(models, cycle):
 
 
 snapshots = {}
-names = ('relay_bitmap_wait', 'relay_bitmap_publish')
+names = ('relay_bitmap_wait', 'relay_bitmap_publish', 'route_peer_flag_wait',
+         'route_remote_load', 'route_send_to_doorbell', 'planning')
 for rank in range(32):
     directory = collection / ('host' + str(rank // 16)) / ('rank' + str(rank))
     records = json.loads((directory / 'core-total-records.json').read_text(encoding='utf-8'))
@@ -51,7 +52,7 @@ for rank in range(32):
         end = origin + round((event['ts'] + event['dur']) * 1000)
         events.setdefault(key, []).append((corrected(models, begin), corrected(models, end)))
     for core in range(24):
-        for name in names:
+        for name in ('relay_bitmap_wait', 'relay_bitmap_publish'):
             events[core, name].sort()
             assert len(events[core, name]) == (2 if core < 8 else 1)
     snapshots[rank] = dict(origin=corrected(models, origin), events=events)
@@ -104,5 +105,24 @@ output = json.dumps(dict(revision=candidate, bs=32, round=59, new_tests_run=Fals
                          groups=groups, rank0_columns=['core', 'phase', 'wait_start_us', 'wait_end_us',
                                                        'wait_duration_us', 'peer_publish_end_us'],
                          rank0=rank0, caveat=result['caveat']), separators=(',', ':'))
+if cfg.get('route_details', False):
+    def windows(rank, core, name):
+        return [[micros(begin-reference), micros(end-reference), micros(end-begin)]
+                for begin, end in snapshots[rank]['events'].get((core, name), [])]
+
+    consumers = [dict(rank=rank, source_rank=rank+16, route_holder_rank=0, core=core,
+                      windows={name: windows(rank, core, name) for name in
+                               ('route_peer_flag_wait', 'route_remote_load', 'planning',
+                                'relay_bitmap_publish', 'relay_bitmap_wait')})
+                 for rank in (0, 2) for core in (8, 12, 20)]
+    senders = [dict(rank=rank, core=20, destination_route_holder_rank=0,
+                    windows=windows(rank, 20, 'route_send_to_doorbell')) for rank in (16, 18)]
+    route_result = dict(revision=candidate, bs=32, round=59, new_tests_run=False,
+                        reference='frozen clock models; time relative to rank0 first core entry',
+                        window_columns=['start_us', 'end_us', 'duration_us'],
+                        consumers=consumers, senders=senders,
+                        caveat='route flag wait end is software observation, not NIC arrival; sender window ends at submission')
+    (namespace / 'saved-route-bitmap-chain.json').write_text(json.dumps(route_result, indent=2), encoding='utf-8')
+    output = json.dumps(route_result, separators=(',', ':'))
 assert len(output.encode('utf-8')) < 6500
 print(output)
