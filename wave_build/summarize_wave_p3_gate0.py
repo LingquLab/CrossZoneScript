@@ -17,7 +17,7 @@ def summarize_profiles(profiles):
             groups.setdefault((r['rank'],r['epoch']),[]).append(r)
     assert len(profiles)==16 and len(groups)==16*16
     selected={role:[] for role in ('sender','aggregator','follower','coordinator')}
-    critical=[]
+    critical=[];entry_spans=[];envelopes=[]
     for records in groups.values():
         assert len(records)==56 and sorted(r['core'] for r in records)==list(range(56))
         selected['sender'].append(max((r for r in records if r['core']<senders),key=lambda r:r['role']))
@@ -25,7 +25,9 @@ def summarize_profiles(profiles):
         selected['follower'].append(max((r for r in records if r['core']>senders),key=lambda r:r['role']))
         selected['coordinator'].append(next(r for r in records if r['core']==0))
         critical.append(max(r['duration'] for r in records))
+        entry_spans.append((max(r['begin'] for r in records)-min(r['begin'] for r in records))/1000)
+        envelopes.append((max(r['end'] for r in records)-min(r['begin'] for r in records))/1000)
     columns=('duration','role')+TIMES+COUNTS
     def med(rows,key):return round(statistics.median(r[key] for r in rows),3)
     roles={role:[med(rows,key) for key in columns] for role,rows in selected.items()}
-    return dict(ranks=16,epochs_per_rank=16,cores=56,send_cores=senders,columns=list(columns),roles=roles,median_max_core_duration_us=round(statistics.median(critical),3))
+    return dict(ranks=16,epochs_per_rank=16,cores=56,send_cores=senders,columns=list(columns),roles=roles,median_max_core_duration_us=round(statistics.median(critical),3),median_core_entry_span_us=round(statistics.median(entry_spans),3),median_core_clock_envelope_us=round(statistics.median(envelopes),3))
