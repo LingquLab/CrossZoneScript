@@ -26,7 +26,18 @@ for file in sorted(case.glob('rank*/failure-round*.json')):
  validation[file.parent.name]={'round':row['round'],'output_matches':row['output_matches'],
   'expected_rows':row['expected_rows'],'begin_offset':row['begin_offset'],'end_offset':row['end_offset'],
   'abort_after_batch':row['abort_after_batch'],'core_status_counts':dict(collections.Counter(str(p[2]) for p in cores)),
-  'invalid_core_count':len(invalid),'first_invalid_cores':invalid[:8]}
+  'invalid_core_count':len(invalid),'first_invalid_cores':invalid[:4]}
+ item=validation[file.parent.name]
+ durations=[p[1]-p[0] for p in cores if p[2]!=0 and p[1]>=p[0]]
+ if durations:item['error_core_ticks']={'min':min(durations),'max':max(durations)}
+ urma=row.get('urma_queues_after_batch',[]);nda=row.get('nda_queues_after_batch',[])
+ if urma:
+  item['urma_queues']={'count':len(urma),'pending':sum(q[3]!=q[4] for q in urma)}
+ if nda:
+  item['nda_queues']={'count':len(nda),'errors':sum(q[1]!=0 for q in nda),'pending':sum(q[3]!=q[4] for q in nda)}
+ if file.parent.name in ('rank0','rank2','rank3','rank8'):
+  item['urma_pending_details']=[[q[0],q[3],q[4],q[5],q[7],q[8],q[9],q[10]] for q in urma if q[3]!=q[4]][:4]
+  item['nda_error_details']=[q for q in nda if q[1]!=0][:4]
 active=collections.Counter()
 for path in pathlib.Path('/proc').glob('[0-9]*/cmdline'):
  try:cmd=path.read_bytes().replace(b'\0',b' ').decode(errors='replace')
