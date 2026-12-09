@@ -18,6 +18,15 @@ clock_errors={}
 for log in sorted((case/'clock-calibration').glob('*.log')):
  found=hits(log)
  if found:clock_errors[log.name]=found[-2:]
+validation={}
+for file in sorted(case.glob('rank*/failure-round*.json')):
+ assert file.stat().st_size<65536
+ row=json.loads(file.read_text());cores=row['cores']
+ invalid=[[i,int(p[2]),int(p[3])] for i,p in enumerate(cores) if p[3]!=1 or p[2]!=0 or p[0]>=p[1]]
+ validation[file.parent.name]={'round':row['round'],'output_matches':row['output_matches'],
+  'expected_rows':row['expected_rows'],'begin_offset':row['begin_offset'],'end_offset':row['end_offset'],
+  'abort_after_batch':row['abort_after_batch'],'core_status_counts':dict(collections.Counter(str(p[2]) for p in cores)),
+  'invalid_core_count':len(invalid),'first_invalid_cores':invalid[:8]}
 active=collections.Counter()
 for path in pathlib.Path('/proc').glob('[0-9]*/cmdline'):
  try:cmd=path.read_bytes().replace(b'\0',b' ').decode(errors='replace')
@@ -25,7 +34,7 @@ for path in pathlib.Path('/proc').glob('[0-9]*/cmdline'):
  if str(root) not in cmd:continue
  for role in ('ubx_dispatch_hardware_ep16','ubx_clock_calibrate','run_dispatch_ep16'):
   if role in cmd:active[role]+=1;break
-print(json.dumps({'phase':p.read_text().strip() if p.exists() else None,'controller':hits(controller),'worker_errors':worker_errors,'clock_errors':clock_errors,'clock_models':len(list((case/'clock-calibration').glob('*.model'))),'rank_logs':len(list(case.glob('rank*/worker.log'))),'summary':(case/'summary.json').exists(),'trace':(case/'dispatch.last.trace.json').exists(),'active':dict(active),'rootinfo_exists':pathlib.Path('/root/ubx-urma-bandwidth-397a33d9c9fe/same_zone_across_4p-rootinfo.json').is_file(),'nics_present':[i for i in range(8) if pathlib.Path('/sys/class/infiniband/hrn5_'+str(i)).exists()]}))
+print(json.dumps({'phase':p.read_text().strip() if p.exists() else None,'controller':hits(controller),'worker_errors':worker_errors,'validation_failures':validation,'clock_errors':clock_errors,'clock_models':len(list((case/'clock-calibration').glob('*.model'))),'rank_logs':len(list(case.glob('rank*/worker.log'))),'summary':(case/'summary.json').exists(),'trace':(case/'dispatch.last.trace.json').exists(),'active':dict(active),'rootinfo_exists':pathlib.Path('/root/ubx-urma-bandwidth-397a33d9c9fe/same_zone_across_4p-rootinfo.json').is_file(),'nics_present':[i for i in range(8) if pathlib.Path('/sys/class/infiniband/hrn5_'+str(i)).exists()]}))
 '''
 def main():
  p=argparse.ArgumentParser();p.add_argument('--args-file',type=Path,required=True);a=json.loads(p.parse_args().args_file.read_text(encoding='utf-8'))
