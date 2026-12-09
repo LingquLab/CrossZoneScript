@@ -1,0 +1,107 @@
+"""Run one BS512 clock-aligned full-profile batch with scoped NPU process cleanup."""
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import redirect_stdout,redirect_stderr
+from pathlib import Path
+import hashlib,json,os,re,signal,socket,sys,time,traceback
+import subprocess
+
+def occupants(device):
+ text=subprocess.check_output(['npu-smi','info','-t','proc-mem','-i',str(device)],text=True,timeout=12)
+ assert re.search(rf'NPU ID\s*:\s*{device}\b',text),'device identity indeterminate'
+ pids={int(p) for p in re.findall(r'Process id\s*:\s*(\d+)',text,re.I)}
+ assert pids or 'No process in device' in text,'occupancy indeterminate'
+ return pids
+
+def all_occupants():
+ with ThreadPoolExecutor(max_workers=8) as pool:return set().union(*pool.map(occupants,range(16)))
+
+def identity(pid):
+ try:return (Path('/proc')/str(pid)/'stat').read_text().rsplit(') ',1)[1].split()[19]
+ except (FileNotFoundError,ProcessLookupError):return None
+
+def release():
+ counts={'term_sent':0,'kill_sent':0}
+ for _ in range(5):
+  pids=all_occupants()
+  if not pids:break
+  assert not pids.intersection({0,1,os.getpid(),os.getppid()})
+  identities={p:identity(p) for p in pids}
+  for sig,label in [(signal.SIGTERM,'term_sent'),(signal.SIGKILL,'kill_sent')]:
+   for p,stamp in identities.items():
+    if stamp is None or identity(p)!=stamp:continue
+    try:os.kill(p,sig);counts[label]+=1
+    except ProcessLookupError:pass
+   time.sleep(3)
+ assert not all_occupants(),'NPU occupation persists after cleanup'
+ # Confirm a second idle sample. Do not classify an unrecognized probe as idle.
+ time.sleep(2);assert not all_occupants(),'NPU devices did not stay idle'
+ return counts
+
+def available_port():
+ for port in range(18000,46000,1500):
+  try:
+   probes=[]
+   for offset in range(1300):
+    s=socket.socket();probes.append(s);s.bind(('0.0.0.0',port+offset))
+   return port
+  except OSError:pass
+  finally:
+   for s in probes:s.close()
+ raise RuntimeError('no coordination ports available')
+
+def main():
+ root=Path(sys.argv[1]);revision=sys.argv[2];attempt=int(sys.argv[3]);assert 1<=attempt<=99
+ assert (root/'build-revision').read_text().strip()==revision
+ assert (root/'build-status.txt').read_text().strip()=='complete 0'
+ qualification=Path('/root/ubx-hccl-qualification/839f2fe249db2e7dab67/record.json');assert qualification.is_file()
+ label=f'bs512-full-nda32p5-urma-{attempt}';case=root/label;assert not case.exists(),'case already exists; inspect retained evidence'
+ phase=root/(label+'-phase.txt');cleanup={}
+ def mark(value):phase.write_text(value)
+ mark('preflight')
+ route=Path('/root/ubx-urma-bandwidth-397a33d9c9fe/same_zone_across_4p-rootinfo.json');assert route.is_file()
+ copied=root/(label+'-rootinfo.json');copied.write_bytes(route.read_bytes())
+ os.environ['TILEXR_UDMA_ROOTINFO_PATH']=str(copied)
+ os.environ['TILEXR_UDMA_QP_ROUTE_SPEC']=','.join(['port_count:4','local_peer_xor:1','local_peer_xor:2','local_peer_xor:3']*4)
+ os.environ['TILEXR_UDMA_USE_PEER_MEM']='0'
+ nics=[f'hrn5_{device//2}' for device in range(16)]
+ assert all((Path('/sys/class/infiniband')/nic).exists() for nic in set(nics))
+ mark('cleanup');cleanup['before_calibration']=release()
+ release_dir=root/'source/dispatch/dispatch-release';sys.path.insert(0,str(release_dir/'tests/hardware'))
+ import run_dispatch_ep16 as runner
+ original=runner.calibrate_local
+ def calibrate_then_release(args,nics):
+  mark('clock calibration');result=original(args,nics)
+  mark('post-calibration cleanup');cleanup['after_calibration']=release()
+  (root/(label+'-cleanup.json')).write_text(json.dumps(cleanup))
+  mark('dispatch warmup and measured rounds');return result
+ runner.calibrate_local=calibrate_then_release
+ sys.argv=[str(release_dir/'tests/hardware/run_dispatch_ep16.py'),'--build',str(root/'dispatch-build'),
+  '--case-dir',str(root/'fixtures/ep16'),'--output',str(case),'--port',str(available_port()),
+  '--bs','512','--profile-mode','full','--warmup','10','--measured','50',
+  '--clock-install','/root/ubx-replicate4-rdma-two-groups-bs32-bc995a1-ab-188-79/clock-install',
+  '--rdma-two-hop-percent','32.5','--nics',*nics]
+ with (root/(label+'-controller.log')).open('w') as log,redirect_stdout(log),redirect_stderr(log):
+  runner.main()
+ mark('validate')
+ summary=json.loads((case/'summary.json').read_bytes())
+ assert summary['passed'] and summary['clock_aligned'] and summary['round_end_barrier']
+ assert summary['stage_details_enabled'] and summary['profile_mode']=='full'
+ assert (summary['bs'],summary['warmup'],summary['measured'],summary['rdma_two_hop_percent'])==(512,10,50,32.5)
+ trace=case/'dispatch.last.trace.json';data=trace.read_bytes();events=json.loads(data)['traceEvents']
+ assert {(e['pid'],e['tid']) for e in events if e['name']=='Dispatch'}=={(r,c) for r in range(16) for c in range(56)}
+ assert {e['pid'] for e in events if e['name']=='Round barrier'}==set(range(16))
+ assert sum(1 for e in events if e.get('cat')=='internal')>0
+ for rank in range(16):
+  rows=[json.loads(line) for line in (case/f'rank{rank}/rounds.jsonl').read_text().splitlines()]
+  assert len(rows)==60 and all(r['verified'] for r in rows)
+ row=dict(passed=True,revision=revision,bs=512,percent=32.5,backend='urma-payload-plus-directed-nda',
+  profile_mode='full',warmup=10,measured=50,clock_aligned=True,round_end_barrier=True,
+  rank_mean_us=summary['rank_mean_us'],round_max_mean_us=summary['round_rank_max_mean_us'],
+  round_max_p95_us=summary['round_rank_max_p95_us'],skew_us=summary['max_rank_start_skew_us'],
+  route_sha256=summary['route_sha256'],event_count=summary['event_count'],trace=str(trace),
+  trace_sha256=hashlib.sha256(data).hexdigest(),cleanup=cleanup)
+ (root/(label+'-receipt.json')).write_text(json.dumps(row));mark('complete');print(json.dumps(row,separators=(',',':')))
+if __name__=='__main__':
+ try:main()
+ except Exception:
+  traceback.print_exc();raise SystemExit(1)
