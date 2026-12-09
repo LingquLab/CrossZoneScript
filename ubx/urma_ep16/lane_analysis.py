@@ -1,0 +1,41 @@
+"""Summarize saved BS512 trace by sender lane without rerunning hardware work."""
+import argparse,collections,hashlib,json,statistics
+from pathlib import Path
+
+def stat(values):
+ return {'count':len(values),'mean_us':round(statistics.mean(values),3),'max_us':round(max(values),3)} if values else None
+
+def main():
+ p=argparse.ArgumentParser();p.add_argument('--args-file',type=Path,required=True);a=json.loads(p.parse_args().args_file.read_text(encoding='utf-8'))
+ path=Path(r'D:\ChenBohao\09-Tackle\01-BUX-disp-comb\result-trace\d0004a7\bs512-urma-nda32p5-attempt1.last.trace.json')
+ data=path.read_bytes();assert hashlib.sha256(data).hexdigest()=='691e1e37914dd714ef9b2b2af4993eb524ed7085c3bfed77a4c6bcb48db611a3'
+ events=json.loads(data)['traceEvents'];spans=collections.defaultdict(lambda:collections.defaultdict(list));markers=collections.defaultdict(lambda:collections.defaultdict(list))
+ for e in events:
+  rank,core=e.get('pid'),e.get('tid')
+  if not isinstance(rank,int) or not isinstance(core,int) or not (0<=rank<16 and 0<=core<24):continue
+  key=(rank,core)
+  if e.get('ph')=='X':spans[key][e['name']].append((e['ts'],e['dur'],e.get('args',{})))
+  elif e.get('ph')=='i' and 'event' in e.get('args',{}):markers[key][e['args']['event']].append(e['ts'])
+ rows=[]
+ for lane in range(6):
+  keys=[(r,c) for r in range(16) for c in range(lane,24,6)];names=sorted({name for key in keys for name in spans[key]})
+  stages={}
+  for name in names:
+   totals=[sum(span[1] for span in spans[k].get(name,[])) for k in keys]
+   individual=[s[1] for k in keys for s in spans[k].get(name,[])]
+   if individual:stages[name]={'per_core':stat(totals),'single_max_us':round(max(individual),3),'spans':len(individual)}
+  rows.append({'lane':lane+1,'cores':list(range(lane,24,6)),'stages':stages})
+ examples=[]
+ for rank in (0,1):
+  for core in range(24):
+   key=(rank,core);dispatch=spans[key].get('Dispatch',[])
+   origin=dispatch[0][0] if dispatch else 0
+   stages=[]
+   for name in ('Dispatch','payload_stage','planning','send_issue','submit_window','send_completion_wait','cq_poll','UB_reuse_wait','local_sync','watch_window'):
+    blocks=spans[key].get(name,[])
+    if blocks:stages.append({'name':name,'sum_us':round(sum(x[1] for x in blocks),3),'count':len(blocks),'first_start_us':round(min(x[0] for x in blocks)-origin,3),'last_end_us':round(max(x[0]+x[1] for x in blocks)-origin,3)})
+   points={str(m):[round(t-origin,3) for t in markers[key].get(m,[])[:2]] for m in (38,39,64,65,1546,1547,1000,1001)}
+   examples.append({'rank':rank,'core':core,'stages':stages,'markers':points})
+ # Keep compact output: stage families with no matching events are omitted.
+ print(json.dumps({'trace_sha_verified':True,'lanes':rows,'examples':examples},separators=(',',':')))
+if __name__=='__main__':main()
