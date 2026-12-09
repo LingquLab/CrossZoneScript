@@ -14,14 +14,14 @@ if p.exists():
    time.sleep(0.1)
  r.update({k:d.get(k) for k in ['status','stage','previous_v8_status','error','stopped_for_occupancy','stopped_for_profiler','stopped_for_interference','neighbor_cleanup']})
  r['cases']=[]
- for case in d.get('cases',[]):
+ for repeat,case in enumerate(d.get('cases',[])):
   row={k:case.get(k) for k in ['variant','batch','status','exit_code','elapsed_seconds','correctness','performance','slowest_rank_mean_us','posttest_idle','occupancy_samples','external_interference','error'] if k in case}
   if case.get('status')=='RUNNING':
    row['elapsed_now']=round(time.time()-case['started'],1)
    if case.get('pid'):
     q=subprocess.run(['ps','-p',str(case['pid']),'-o','stat=,etime='],capture_output=True,text=True,timeout=5)
     row['process_state']=q.stdout.strip() or 'absent'
-   case_root=root/(case['variant']+'-bs'+str(case['batch'])+'-m512-exact512-v2')
+   case_root=root/(case['variant']+'-bs'+str(case['batch'])+'-m512-repeat512-v1-r'+str(repeat))
    phases={}
    for log in case_root.glob('output/*/case_00000/normal/progress_rank_*.jsonl'):
     lines=log.read_text(errors='replace').splitlines()
