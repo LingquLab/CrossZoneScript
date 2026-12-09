@@ -556,7 +556,7 @@ marker.write_text(json.dumps(report,indent=2));print(json.dumps(report))
             experts=384, shared_experts=1, ep=64, op_mode='full', routing='balanced',
             deepgemm_revision='979aa1f51663b56ead489d59e2debe163c9c0515',
             tilexr_revision='365cb557d05ffa9d94e5d04b41596d08a3df0385',
-            tilexr_patch_sha256=json.loads((self.state / 'loader-compat-result.json').read_text())['source_patch_sha256'],
+            source_patches=json.loads((self.state / 'capacity-deployment-result.json').read_text())['source_patches'],
             script_hashes=installed[0]['scripts'], npu_launch_attempted=True)
         if phase == 'correctness':
             code = '''import json

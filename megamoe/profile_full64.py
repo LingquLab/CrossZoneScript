@@ -21,8 +21,10 @@ def main():
     source = work / 'DeepGEMM-Ascend-pr3'
     tilexr = work / 'TileXR-pr-268'
     prefix = work / 'output/install'
-    tilexr_candidate = json.loads((work / 'runtime/tilexr-loader-deployment.json').read_text())
-    assert tilexr_candidate['source_patch_sha256'] == '3467a6c56ff127e6f01cee2beed25dfe4b041297ae3c8b369c2c1ea342d83523'
+    tilexr_candidate = json.loads((work / 'runtime/workspace-capacity-deployment.json').read_text())
+    assert tilexr_candidate['source_patches'] == {
+        'TileXR-pr-268': '2c2c062b3cc9c903ce3717f16725e13a59480cf626f02862972885abdf5b889f',
+        'DeepGEMM-Ascend-pr3': '7a0509df6fe5f273e1c5be77d48002937152d8f3804294e9ee8aa6770359bf7b'}
     assert hashlib.sha256((prefix / 'lib64/libtile-comm.so').read_bytes()).hexdigest() == tilexr_candidate['library_sha256']
     sys.path.insert(0, str(source / 'tests'))
     os.environ['ASCEND_LAUNCH_BLOCKING'] = '0'
@@ -30,6 +32,7 @@ def main():
     import torch.distributed as dist
     import torch_npu
     import deep_gemm
+    assert hashlib.sha256(Path(deep_gemm._C.__file__).read_bytes()).hexdigest() == tilexr_candidate['extension_sha256']
     from megamoe_tilexr_control import RankInfo
     from megamoe_tilexr_dispatch import DispatchDomain
     from test_mega_moe import make_npu_fp4, make_npu_fp8, make_topk
@@ -142,8 +145,10 @@ def main():
                 correctness='MTE Combine reference, exact; final captured output exact',
                 deepgemm_revision='979aa1f51663b56ead489d59e2debe163c9c0515',
                 tilexr_revision='365cb557d05ffa9d94e5d04b41596d08a3df0385',
-                tilexr_patch_sha256=tilexr_candidate['source_patch_sha256'],
-                tilexr_candidate='PR268 + RM loader compatibility patch',
+                tilexr_patch_sha256=tilexr_candidate['source_patches']['TileXR-pr-268'],
+                deepgemm_patch_sha256=tilexr_candidate['source_patches']['DeepGEMM-Ascend-pr3'],
+                tilexr_candidate='PR268 + RM loader and explicit capacity',
+                deepgemm_candidate='PR3 + workspace capacity and 64-bit registration bounds',
                 torch_version=torch.__version__, torch_npu_version=importlib.metadata.version('torch_npu'),
                 cann_root=os.environ.get('ASCEND_HOME_PATH'),
                 header_sha256=package_headers, source_header_sha256=source_headers,

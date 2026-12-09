@@ -81,7 +81,7 @@ def collect(root):
         ranks[rank] = dict(metadata=metadata, groups=read_samples(directory))
     keys = set(ranks[0]['groups'])
     identity_fields = ['deepgemm_revision', 'tilexr_revision', 'header_sha256',
-                       'extension_sha256', 'tilexr_library_sha256', 'tilexr_patch_sha256']
+                       'extension_sha256', 'tilexr_library_sha256', 'tilexr_patch_sha256', 'deepgemm_patch_sha256']
     for rank, record in ranks.items():
         if set(record['groups']) != keys:
             raise ValueError(f'rank {rank}: kernel/Task Type 集合不同')
