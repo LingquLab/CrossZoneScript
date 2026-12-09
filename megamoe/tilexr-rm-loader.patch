@@ -1,0 +1,93 @@
+diff --git a/docs/UDMA_INTEGRATION_SUMMARY.md b/docs/UDMA_INTEGRATION_SUMMARY.md
+index 75899986..21fb3a81 100644
+--- a/docs/UDMA_INTEGRATION_SUMMARY.md
++++ b/docs/UDMA_INTEGRATION_SUMMARY.md
+@@ -13,6 +13,12 @@ The implementation is aligned with the TileXR design direction: use device-visib
+ 
+ ### Host Runtime
+ 
++当前 RM 路径只加载实际调用的 RA/TSD API，每项依次尝试 CamelCase 和 snake_case 导出名。
++`RaCtxQpBind` / `RaCtxQpUnbind` 在此路径没有调用点，不作为初始化依赖；
++实际使用的 API 缺失仍返回 `TILEXR_ERROR_NOT_FOUND`，不得填入空实现继续运行。
++排查加载失败时，先核对实际加载的库路径和首个缺失符号。
++模拟动态库只能验证加载与失败处理；数据传输正确性仍需在 A5 / Ascend950 上验证。
++
+ - `TileXRComm::InitUDMA()` attempts UDMA initialization for multi-rank communicators.
+ - `TileXRUDMATransport` dynamically loads HCCP/RA runtime symbols from CANN libraries:
+   - `libhccl.so`
+diff --git a/src/comm/udma/tilexr_hccp_loader.cpp b/src/comm/udma/tilexr_hccp_loader.cpp
+index 8a458fe8..0f7266ee 100644
+--- a/src/comm/udma/tilexr_hccp_loader.cpp
++++ b/src/comm/udma/tilexr_hccp_loader.cpp
+@@ -1,5 +1,8 @@
+ /*
+  * Copyright (c) 2026 TileXR Project.
++ * 功能：加载 RM 传输实际使用的 RA/TSD API，兼容两种导出符号拼写。
++ * 调用关系：由 UDMA transport 初始化调用；必要符号齐全后才发布 loaded 状态。
++ * 资源：持有动态库句柄，Unload 清空函数指针并关闭句柄。
+  */
+ 
+ #include "udma/tilexr_hccp_loader.h"
+@@ -58,12 +61,10 @@ int TileXRHccpLoader::Load()
+     ret |= LoadSymbol(raHandle_, RaCtxQpCreate, "RaCtxQpCreate", "ra_ctx_qp_create");
+     ret |= LoadSymbol(raHandle_, RaCtxTokenIdAlloc, "RaCtxTokenIdAlloc", "ra_ctx_token_id_alloc");
+     ret |= LoadSymbol(raHandle_, RaCtxQpImport, "RaCtxQpImport", "ra_ctx_qp_import");
+-    ret |= LoadSymbol(raHandle_, RaCtxQpBind, "RaCtxQpBind", "ra_ctx_qp_bind");
+     ret |= LoadSymbol(raHandle_, RaCtxLmemRegister, "RaCtxLmemRegister", "ra_ctx_lmem_register");
+     ret |= LoadSymbol(raHandle_, RaCtxRmemImport, "RaCtxRmemImport", "ra_ctx_rmem_import");
+     ret |= LoadSymbol(raHandle_, RaCtxRmemUnimport, "RaCtxRmemUnimport", "ra_ctx_rmem_unimport");
+     ret |= LoadSymbol(raHandle_, RaCtxLmemUnregister, "RaCtxLmemUnregister", "ra_ctx_lmem_unregister");
+-    ret |= LoadSymbol(raHandle_, RaCtxQpUnbind, "RaCtxQpUnbind", "ra_ctx_qp_unbind");
+     ret |= LoadSymbol(raHandle_, RaCtxQpUnimport, "RaCtxQpUnimport", "ra_ctx_qp_unimport");
+     ret |= LoadSymbol(raHandle_, RaCtxTokenIdFree, "RaCtxTokenIdFree", "ra_ctx_token_id_free");
+     ret |= LoadSymbol(raHandle_, RaCtxQpDestroy, "RaCtxQpDestroy", "ra_ctx_qp_destroy");
+@@ -93,12 +94,10 @@ void TileXRHccpLoader::ResetSymbols()
+     RaCtxQpCreate = nullptr;
+     RaCtxTokenIdAlloc = nullptr;
+     RaCtxQpImport = nullptr;
+-    RaCtxQpBind = nullptr;
+     RaCtxLmemRegister = nullptr;
+     RaCtxRmemImport = nullptr;
+     RaCtxRmemUnimport = nullptr;
+     RaCtxLmemUnregister = nullptr;
+-    RaCtxQpUnbind = nullptr;
+     RaCtxQpUnimport = nullptr;
+     RaCtxTokenIdFree = nullptr;
+     RaCtxQpDestroy = nullptr;
+diff --git a/src/comm/udma/tilexr_hccp_loader.h b/src/comm/udma/tilexr_hccp_loader.h
+index 6ceb0a0a..7c05b95a 100644
+--- a/src/comm/udma/tilexr_hccp_loader.h
++++ b/src/comm/udma/tilexr_hccp_loader.h
+@@ -1,5 +1,6 @@
+ /*
+  * Copyright (c) 2026 TileXR Project.
++ * 为 RM 传输声明必需的 RA/TSD 函数指针；本类持有并释放对应动态库句柄。
+  */
+ 
+ #ifndef TILEXR_HCCP_LOADER_H
+@@ -26,12 +27,10 @@ using RaCtxCqCreateFunc = int (*)(void*, CqInfoT*, void**);
+ using RaCtxQpCreateFunc = int (*)(void*, QpCreateAttr*, QpCreateInfo*, void**);
+ using RaCtxTokenIdAllocFunc = int (*)(void*, HccpTokenId*, void**);
+ using RaCtxQpImportFunc = int (*)(void*, QpImportInfoT*, void**);
+-using RaCtxQpBindFunc = int (*)(void*, void*);
+ using RaCtxLmemRegisterFunc = int (*)(void*, MrRegInfoT*, void**);
+ using RaCtxRmemImportFunc = int (*)(void*, MrImportInfoT*, void**);
+ using RaCtxRmemUnimportFunc = int (*)(void*, void*);
+ using RaCtxLmemUnregisterFunc = int (*)(void*, void*);
+-using RaCtxQpUnbindFunc = int (*)(void*);
+ using RaCtxQpUnimportFunc = int (*)(void*, void*);
+ using RaCtxTokenIdFreeFunc = int (*)(void*, void*);
+ using RaCtxQpDestroyFunc = int (*)(void*);
+@@ -57,12 +56,10 @@ public:
+     RaCtxQpCreateFunc RaCtxQpCreate = nullptr;
+     RaCtxTokenIdAllocFunc RaCtxTokenIdAlloc = nullptr;
+     RaCtxQpImportFunc RaCtxQpImport = nullptr;
+-    RaCtxQpBindFunc RaCtxQpBind = nullptr;
+     RaCtxLmemRegisterFunc RaCtxLmemRegister = nullptr;
+     RaCtxRmemImportFunc RaCtxRmemImport = nullptr;
+     RaCtxRmemUnimportFunc RaCtxRmemUnimport = nullptr;
+     RaCtxLmemUnregisterFunc RaCtxLmemUnregister = nullptr;
+-    RaCtxQpUnbindFunc RaCtxQpUnbind = nullptr;
+     RaCtxQpUnimportFunc RaCtxQpUnimport = nullptr;
+     RaCtxTokenIdFreeFunc RaCtxTokenIdFree = nullptr;
+     RaCtxQpDestroyFunc RaCtxQpDestroy = nullptr;
