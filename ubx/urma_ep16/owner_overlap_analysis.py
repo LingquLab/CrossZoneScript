@@ -72,6 +72,8 @@ def main():
  cases=[analyze(*baseline),analyze(revision,attempt,digest)]
  totals=[{(r['rank'],r['core']):r['wqes'] for r in c['rows']} for c in cases]
  assert totals[0]==totals[1],'per-Jetty WQE totals changed'
+ source_batches=[{(r['rank'],r['core']):r['source_wqe_counts'] for r in c['rows']} for c in cases]
+ assert source_batches[0]==source_batches[1],'own-source batch counts changed'
  if args.get('require_delegated64'):
   for row in cases[1]['rows']:
    counts=row['after_source_wqe_counts']
@@ -88,6 +90,6 @@ def main():
  print(json.dumps(dict(time_reference='each core Dispatch start; microseconds; last saved round only',
   note='send_issue spans include Scalar owner preparation in new candidate; shorter post-issue gap alone does not prove an earlier doorbell',
   delegated64_verified=bool(args.get('require_delegated64')),
-  per_jetty_wqe_totals_match=True,cases=result,saved_rows=768,json_path=str(target)),separators=(',',':')))
+  per_jetty_wqe_totals_match=True,own_source_batches_match=True,cases=result,saved_rows=768,json_path=str(target)),separators=(',',':')))
 
 if __name__=='__main__':main()
