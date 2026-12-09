@@ -586,6 +586,8 @@ print(json.dumps({'records':rows}))
         summary_file = self.state / 'full-performance-summary.json'
         capture = json.loads(summary_file.read_text())
         assert capture['status'] in ('CAPTURED', 'PASS') and capture['launch']['exit_code'] == 0
+        if capture['status'] == 'PASS':
+            return dict(capture['statistics'], reused=True)
         code = '''import base64,hashlib,io,json,tarfile,time
 from pathlib import Path
 root=Path(REMOTE_ROOT)/'output/performance'
@@ -665,6 +667,30 @@ body=buffer.getvalue();print(json.dumps(dict(payload=base64.b64encode(body).deco
         summary_file.write_text(json.dumps(capture, indent=2))
         return summary
 
+    def finish_tests(self):
+        polls_left = 5
+        for phase in ('correctness', 'performance'):
+            while True:
+                path = self.state / f'full-{phase}-summary.json'
+                if phase == 'performance' and path.exists():
+                    saved = json.loads(path.read_text())
+                    if saved['status'] == 'CAPTURED':
+                        break
+                next_check = time.monotonic() + 60
+                result = self.run_full(phase)
+                if result.get('stage') == 'waiting-for-idle':
+                    polls_left -= 1
+                    result['next_phase'] = phase
+                    if polls_left == 0:
+                        return result
+                    print(json.dumps(dict(waiting_for_idle=True, next_phase=phase)), flush=True)
+                    time.sleep(max(0, min(60, next_check - time.monotonic())))
+                    continue
+                if result['status'] not in ('PASS', 'CAPTURED'):
+                    return result
+                break
+        return self.collect_performance()
+
 
 def main():
     parser = argparse.ArgumentParser()
@@ -679,7 +705,8 @@ def main():
                   'repair-ummu': operation.repair_ummu,
                   'full-correctness': lambda: operation.run_full('correctness'),
                   'full-performance': lambda: operation.run_full('performance'),
-                  'collect-performance': operation.collect_performance}
+                  'collect-performance': operation.collect_performance,
+                  'finish-tests': operation.finish_tests}
         result = phases[args['phase']]()
         (operation.state / f"{args['phase']}-result.json").write_text(json.dumps(result, indent=2))
         print(json.dumps(result))
