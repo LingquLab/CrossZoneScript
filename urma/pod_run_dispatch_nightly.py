@@ -144,7 +144,7 @@ def main(args):
         if confirmed and metrics:
             item.update(status='PASS',reason=None,metrics=metrics)
         else:
-            timed_out=any(row.get('reason')=='PHASE_TIMEOUT' for row in rows)
+            timed_out=any(row.get('reason')=='PHASE_TIMEOUT' or row.get('inner_timeout') for row in rows)
             validation=any(name in row.get('failed_cases',[]) for row in rows)
             reason='CASE_TIMEOUT' if timed_out else 'PAYLOAD_VALIDATION_FAILED' if validation else 'CASE_ERROR_OR_INCOMPLETE_RESULT'
             item.update(status='FAIL',failed_attempts=item.get('failed_attempts',0)+1,reason=reason,errors=[e for row in rows for e in row.get('errors',[])])

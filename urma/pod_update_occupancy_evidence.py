@@ -1,4 +1,4 @@
-"""只更新本测试控制器的占用证据记录，核对清理后开始新的短时运行。"""
+"""更新获准的本测试控制脚本，核对旧版本及清理状态后开始短时运行。"""
 import argparse
 import hashlib
 import json
@@ -13,10 +13,10 @@ assert not (state/'nightly-suite.active.json').exists(),'ACTIVE_CONTROLLER'
 assert not (root/'short-watch/active.lock').exists(),'ACTIVE_WATCHER'
 assert not (root/'NEEDS_SYNC.json').exists(),'INCOMPLETE_DEPLOYMENT'
 cfg=json.loads((root/'cluster.json').read_text())
-assert cfg['deployment_id']=='8b752be303a383f1ef314b5650f1756e0851f057aa062261905336267f5f4aad','UNEXPECTED_DEPLOYMENT'
+assert cfg['deployment_id']==EXPECTED_DEPLOYMENT,'UNEXPECTED_DEPLOYMENT'
 ready=state/('dispatch-nightly-ready-'+cfg['revision'][:12]);current=ready/'current-run.json'
-assert json.loads(current.read_text())['run_id']=='pod94-short-20261209T062850Z'
-child=json.loads((state/'dispatch-nightly-pod94-short-20261209T062850Z-d/summary.json').read_text())
+assert json.loads(current.read_text())['run_id']==PREVIOUS_RUN
+child=json.loads((state/('dispatch-nightly-'+PREVIOUS_RUN+'-d')/'summary.json').read_text())
 assert child['cases_passed']==0 and len(child['cleanup'])==8 and all(r['status']=='PASS' and r['owned_remaining']==0 for r in child['cleanup'])
 sys.path.insert(0,str(root/'controller'))
 from cluster_handoff import Cluster
@@ -25,32 +25,38 @@ def update(node):
  body=r'''import hashlib,json,pathlib
 root=pathlib.Path(ROOT)
 assert not (root/'state/nightly-suite.active.json').exists()
-p=root/'controller/remote_dispatch_control.py'
-assert hashlib.sha256(p.read_bytes()).hexdigest()==PREVIOUS_SHA,'CONTROLLER_CHANGED'
-backup=root/'occupancy-evidence-before.py'
-assert not backup.exists(),'READ_PREVIOUS_UPDATE_BEFORE_REPLAY'
-backup.write_bytes(p.read_bytes());p.write_text(CONTENT)
-assert hashlib.sha256(p.read_bytes()).hexdigest()==NEW_SHA
+for name,content in FILES.items():
+ p=root/'controller'/name
+ assert hashlib.sha256(p.read_bytes()).hexdigest()==PREVIOUS_HASHES[name],'CONTROLLER_CHANGED'
+ backup=root/(UPDATE_NAME+'-before-'+name)
+ assert not backup.exists(),'READ_PREVIOUS_UPDATE_BEFORE_REPLAY'
+ backup.write_bytes(p.read_bytes());p.write_text(content)
+ assert hashlib.sha256(p.read_bytes()).hexdigest()==hashlib.sha256(content.encode()).hexdigest()
 print(json.dumps({'node':NODE,'status':'PASS','npu_test_run':False}))
 '''
- fields=dict(ROOT=str(root),NODE=node,PREVIOUS_SHA=PREVIOUS_SHA,NEW_SHA=hashlib.sha256(CONTENT.encode()).hexdigest(),CONTENT=CONTENT)
+ fields=dict(ROOT=str(root),NODE=node,FILES=FILES,PREVIOUS_HASHES=PREVIOUS_HASHES,UPDATE_NAME=UPDATE_NAME)
  return cluster.transport.call(node,'\n'.join(k+'='+repr(v) for k,v in fields.items())+'\n'+body,30,'update-evidence')
 (root/'NEEDS_SYNC.json').write_text(json.dumps({'reason':'OCCUPANCY_EVIDENCE_UPDATE'}))
 with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:rows=list(pool.map(update,range(8)))
 assert all(r.get('status')=='PASS' and r.get('transport_exit')==0 for r in rows),'UPDATE_INCOMPLETE'
 cluster.refresh_deployment()
 check=cluster.check();assert check['status']=='PASS'
-current.rename(ready/'current-run.before-occupancy-evidence.json')
+current.rename(ready/('current-run.before-'+UPDATE_NAME+'.json'))
 (root/'NEEDS_SYNC.json').unlink()
 report={'node':0,'status':'PASS','deployment_id':cluster.config['deployment_id'],'nodes':rows,'check':check,'npu_test_run':False}
-(root/'occupancy-evidence-update.json').write_text(json.dumps(report,indent=2))
+(root/(UPDATE_NAME+'-update.json')).write_text(json.dumps(report,indent=2))
 print(json.dumps(report))
 """
 
 def main(args):
     work=Path.cwd()/'occupancy-evidence-update';transport=PodTransport(args,work)
-    content=Path(__file__).with_name('remote_dispatch_control.py').read_text()
-    result=transport.call(0,'CONTENT='+repr(content)+'\nPREVIOUS_SHA='+repr(args['previous_sha256'])+'\n'+REMOTE,240,'update')
+    name=args.get('update_name','occupancy-evidence')
+    assert __import__('re').fullmatch('[a-z0-9-]{1,40}',name)
+    files={n:Path(__file__).with_name(n).read_text() for n in args['previous_hashes']}
+    assert set(files)<=set(('remote_dispatch_control.py','pod_run_dispatch_nightly.py'))
+    fields=dict(FILES=files,PREVIOUS_HASHES=args['previous_hashes'],UPDATE_NAME=name,
+                EXPECTED_DEPLOYMENT=args['expected_deployment'],PREVIOUS_RUN=args['previous_run'])
+    result=transport.call(0,'\n'.join(k+'='+repr(v) for k,v in fields.items())+'\n'+REMOTE,240,'update')
     (work/'summary.json').write_text(json.dumps(result,indent=2))
     if result.get('status')!='PASS' or result.get('transport_exit')!=0:
         print(json.dumps(result));return 2

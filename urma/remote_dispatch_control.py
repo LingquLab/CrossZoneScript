@@ -173,7 +173,7 @@ import json,os,pathlib,sys
 root=pathlib.Path(ROOT);sys.path.insert(0,str(root/'source/tools/urma_coalesce_bench'))
 import run as bench
 argv=['--build',str(root/'build/urma_sgl'),'--output',OUTPUT,'--nodes',str(NODES),'--node-index',str(NODE),
-      '--comm-ip',SEED,'--port',str(PORT),'--timeout','15','--qps',QPS]
+      '--comm-ip',SEED,'--port',str(PORT),'--timeout',str(CASE_TIMEOUT),'--qps',QPS]
 _,args=bench.parse_args(argv,dispatch=True)
 if PHASE:
  import run_dispatch_nightly as nightly
@@ -215,7 +215,9 @@ summary['metrics']={}
 summary['errors']=[{'rank':rank,'message':line[:300]} for rank,lines in logs.items() for line in lines if line.startswith('FAIL ')][:16]
 summary['common_environment_error']=any(__import__('re').search(r' code=-?\d+|peer memory.*未就绪|打开 AIV ELF|注册 AIV|aclInit|aclrtSetDevice',item['message']) for item in summary['errors'])
 state=batch/('node'+str(NODE)+'.json')
-if state.is_file():summary['batch_complete']=json.loads(state.read_text()).get('completed',False)
+if state.is_file():
+ batch_state=json.loads(state.read_text());summary['batch_complete']=batch_state.get('completed',False)
+ summary['inner_timeout']=any(code is None for code in batch_state.get('exit',[]))
 blocks={};current=None
 if NODE==0:
  for line in logs[0]:
@@ -337,7 +339,7 @@ try:
             params = dict(ROOT=str(root), NODE=CONFIG['node'], SEED=CONFIG['seed'], QPS=CONFIG['qps'],
                           SKIP=CONFIG.get('skip_cases', []), PORT=CONFIG['port'], OUTPUT=output,
                           RUN_ID=run_id, ATTEMPT=attempt, ONLY_CASE=CONFIG.get('case_name'),
-                          PHASE=CONFIG.get('nightly_phase'), NODES=CONFIG.get('nodes', 8))
+                          PHASE=CONFIG.get('nightly_phase'), NODES=CONFIG.get('nodes', 8),CASE_TIMEOUT=CONFIG['batch_timeout_seconds'])
             if CONFIG.get('nightly_phase'):
                 assert CONFIG['nightly_phase'] in ('base', 'groups32', 'groups64', 'ratio', 'tails','burst')
                 assert CONFIG.get('nightly_long_run') is True and 0 < CONFIG['batch_timeout_seconds'] <= 1800
