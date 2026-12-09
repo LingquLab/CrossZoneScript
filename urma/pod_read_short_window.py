@@ -30,7 +30,7 @@ if current.is_file():
     data=json.loads(child.read_text());row={k:data.get(k) for k in ('run_id','status','reason','npu_test_run','cases_passed','cases_failed','cases_pending','cleanup')}
     row['preflight']=[{k:r.get(k) for k in ('node','status','reason','error_type','transport_exit','nightly_cases')} for r in data.get('preflight',[])]
     row['failed']=[dict(name=n,**{k:c.get(k) for k in ('status','reason')}) for n,c in data.get('cases',{}).items() if c['status'] in ('FAIL','BLOCKED')][:2]
-    row['attempts']=[dict(execution=a.get('execution'),nodes=[{k:n.get(k) for k in ('node','status','reason','error_type','transport_exit','common_environment_error','errors','owned_remaining','output')} for n in a.get('nodes',[])]) for a in data.get('attempts',[])][-1:]
+    row['attempts']=[dict(execution=a.get('execution'),nodes=[{k:n.get(k) for k in ('node','status','reason','error_type','transport_exit','common_environment_error','errors','owned_remaining','output','occupancy_at_stop')} for n in a.get('nodes',[])]) for a in data.get('attempts',[])][-1:]
     children.append(row)
   report['children']=children
 if DETAILS and report.get('children'):
@@ -64,7 +64,14 @@ print(json.dumps(report))
 def main(args):
     work=Path.cwd()/'short-window-session';report={'scope':'saved evidence plus read-only seed state; no replay'}
     p=work/'summary.json'
-    if p.is_file():report['saved']=json.loads(p.read_text())
+    if p.is_file():
+        saved=json.loads(p.read_text());report['saved']={k:saved.get(k) for k in ('status','reason','windows','progress','cleanup_confirmed','npu_test_run')}
+    update=Path.cwd()/'occupancy-evidence-update'
+    if (update/'summary.json').is_file():
+        saved=json.loads((update/'summary.json').read_text());report['evidence_update']={k:saved.get(k) for k in ('status','reason','deployment_id','transport_exit','nodes')}
+    if (update/'0-update.log').is_file():
+        lines=(update/'0-update.log').read_text(errors='replace').splitlines()
+        report['update_error_excerpt']=[line[:220] for line in lines if re.search(r'Error:|Exception:|Traceback|AssertionError',line)][:8]
     log=work/'0-short-window.log'
     if log.is_file():
         lines=log.read_text(errors='replace').splitlines()
