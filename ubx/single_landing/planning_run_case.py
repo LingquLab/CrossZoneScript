@@ -62,7 +62,7 @@ if not recover:
 def run(item):
     index,host=item;root=state['hosts'][host]['root']
     p=subprocess.run(['ssh','-o','BatchMode=yes','-o','ConnectTimeout=10','root@'+host,
-                      f'bash -s -- {root} {index} {bs} '+state['revision']+' '+str(attempt)+(' recover' if recover else ' run')+' '+str(port_base)+' '+mode],input=remote.encode('utf-8'),capture_output=True,timeout=850)
+                      f'bash -s -- {root} {index} {bs} '+state['revision']+' '+str(attempt)+(' recover' if recover else ' run')+' '+str(port_base)+' '+mode+' '+state.get('test_harness_revision',state['revision'])],input=remote.encode('utf-8'),capture_output=True,timeout=850)
     Path(f'single-bs{bs}{suffix}-host{index}.stdout').write_bytes(p.stdout)
     Path(f'single-bs{bs}{suffix}-host{index}.stderr').write_bytes(p.stderr)
     return {'host':host,'exit':p.returncode,'summary':json.loads(p.stdout) if p.returncode==0 else {'error':p.stderr.decode('utf-8',errors='replace')[-500:]}}

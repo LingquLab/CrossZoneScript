@@ -14,12 +14,12 @@ state=json.loads((namespace/'matrix-state.json').read_text(encoding='utf-8'))
 report={key:state[key] for key in ('candidate','status','stage','error') if key in state}
 report['completed']=[{key:case[key] for key in ('revision','bs','profile_mode','slowest_rank','trace_count')}
                      for case in state.get('cases',[])]
-match=re.fullmatch(r'(?:run|collect)-([0-9a-f]{7})-bs(32|64|128|256)-(full|core-total)',state['stage'])
+match=re.fullmatch(r'(?:run|collect)-([0-9a-f]{7})-bs(32|64|128|256)-(full|core-total)(-attempt[0-9]+)?',state['stage'])
 if match:
-    short,bs,mode=match.groups();label=short+'-bs'+bs+'-'+mode
+    short,bs,mode,suffix=match.groups();suffix=suffix or '';label=short+'-bs'+bs+'-'+mode+suffix
     directory=namespace/'cases'/label
     active=json.loads((directory/'single-active-state.json').read_text())
-    receipt=directory/('single-bs'+bs+'-execution.json')
+    receipt=directory/('single-bs'+bs+suffix+'-execution.json')
     if receipt.is_file():
         row=json.loads(receipt.read_text(encoding='utf-8'))
         report['receipt']={key:row[key] for key in ('revision','bs','status','results') if key in row}
@@ -31,8 +31,8 @@ if match:
                 report['local_errors'][name]=path.read_text(encoding='utf-8',errors='replace')[-1400:]
     remote=r'''import json,sys
 from pathlib import Path
-root=Path(sys.argv[1]);bs=sys.argv[2];mode=sys.argv[3];failed=sys.argv[4]=='1'
-out=root/('results-bs'+bs+'-'+mode)
+root=Path(sys.argv[1]);bs=sys.argv[2];mode=sys.argv[3];failed=sys.argv[4]=='1';suffix=sys.argv[5] if len(sys.argv)>5 and sys.argv[5]!='none' else ''
+out=root/('results-bs'+bs+'-'+mode+suffix)
 directories=list(out.glob('rank*'))
 lengths=[]
 for d in directories:
@@ -41,7 +41,7 @@ for d in directories:
 result={'clock_models':len(list((out/'clock-calibration').glob('*.model'))),'rank_directories':len(directories),
  'rounds_min':min(lengths,default=0),'rounds_max':max(lengths,default=0),'host_result':(out/'host-result.json').is_file()}
 if failed:
- p=root/('bs'+bs+'-'+mode+'-controller.log')
+ p=root/('bs'+bs+'-'+mode+suffix+'-controller.log')
  if p.is_file(): result['controller_tail']=p.read_text(errors='replace').splitlines()[-8:]
  logs=[]
  for d in directories:
@@ -58,7 +58,7 @@ print(json.dumps(result,separators=(',',':')))
     def check(item):
         host,value=item
         result=subprocess.run(['ssh','-o','BatchMode=yes','-o','ConnectTimeout=8','root@'+host,
-            'python3 - '+value['root']+' '+bs+' '+mode+' '+str(int(state['status']!='RUNNING'))],
+            'python3 - '+value['root']+' '+bs+' '+mode+' '+str(int(state['status']!='RUNNING'))+' '+(suffix or 'none')],
             input=remote.encode(),capture_output=True,timeout=30)
         return dict(host=host,exit=result.returncode,evidence=json.loads(result.stdout) if result.returncode==0 else {})
     with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:

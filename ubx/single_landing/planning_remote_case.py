@@ -13,8 +13,11 @@ import sys
 
 root=Path(sys.argv[1]);index=int(sys.argv[2]);bs=int(sys.argv[3]);revision=sys.argv[4]
 attempt=int(sys.argv[5]) if len(sys.argv)>5 else 1
-suffix=f'-attempt{attempt}' if attempt>=3 else ''
+suffix=f'-attempt{attempt}' if attempt>1 else ''
 mode=sys.argv[8]
+harness=sys.argv[9] if len(sys.argv)>9 else revision
+marker=root/'.ubx-test-harness-revision'
+if marker.is_file(): assert marker.read_text().strip()==harness
 assert mode in ('full','core-total')
 output=root/(f'results-bs{bs}-{mode}'+suffix)
 runner=root/'operator/dispatch/dispatch-release/tests/hardware/run_dispatch_node.py'
@@ -117,6 +120,9 @@ for d in sorted(output.glob('rank*'),key=lambda p:int(p.name[4:])):
             'target':row['clock_target'],'start':str(min(starts)),'end':str(max(ends))})
     assert len(values)==50
     raw=(d/'dispatch.last.trace.json').read_bytes();trace=json.loads(raw)
+    trace['metadata']['test_harness_revision']=harness
+    raw=json.dumps(trace,separators=(',',':')).encode()
+    (d/'dispatch.last.trace.json').write_bytes(raw)
     assert trace['metadata']['revision']==revision and trace['metadata']['round']==59 and trace['metadata']['clock_aligned']
     if mode=='full':
         actual=Counter((event['tid'],event.get('args',{}).get('forwarding_source','rdma'))
@@ -131,7 +137,7 @@ for d in sorted(output.glob('rank*'),key=lambda p:int(p.name[4:])):
     ranks.append({'rank':model['rank'],'mean_us':statistics.mean(values),'min_us':min(values),'max_us':max(values)})
 artifacts={p:hashlib.sha256((root/'build'/p).read_bytes()).hexdigest() for p in
            ('ubx_dispatch_ep32.o','ubx_dispatch_round_barrier.o','libubx_dispatch_host.so','ubx_dispatch_hardware_ep32','ubx_clock_wait.o')}
-summary={'host_index':index,'bs':bs,'revision':revision,'output':str(output),'passed':True,'warmup':10,'measured':50,
+summary={'test_harness_revision':harness,'host_index':index,'bs':bs,'revision':revision,'output':str(output),'passed':True,'warmup':10,'measured':50,
          'clock_aligned':True,'profile_mode':mode,'trace_round':59,'ranks':ranks,'rounds':rounds,'traces':traces,'artifacts':artifacts,'mte_issue_counts':mte_counts,'mte_counts_verified':mode=='full'}
 (output/'case-summary.json').write_text(json.dumps(summary),encoding='utf-8')
 print(json.dumps({'host_index':index,'bs':bs,'passed':True,'output':str(output),'trace_count':len(traces),'rank_means_us':[r['mean_us'] for r in ranks]},separators=(',',':')))

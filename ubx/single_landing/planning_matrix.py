@@ -25,6 +25,11 @@ def main():
     assert hosts == ['90.90.93.188', '90.90.93.79']
     for build in preparation['builds']:
         assert set(build['hosts']) == set(hosts) and all(r['exit'] == 0 for r in build['results'])
+    attempt=cfg.get('attempt',1)
+    assert type(attempt) is int and attempt>=1
+    if cfg.get('harness'):
+        assert preparation.get('test_harness_revision')==cfg['harness']
+        assert all(b.get('test_harness_revision')==cfg['harness'] for b in preparation['builds'])
     requested = cfg['cases']
     assert requested and all(set(row) == {'bs', 'mode'} and row['bs'] in (32,64,128,256)
                              and row['mode'] in ('full','core-total') for row in requested)
@@ -32,6 +37,7 @@ def main():
     state = json.loads(state_file.read_text()) if state_file.is_file() else dict(candidate=candidate,cases=[])
     assert state['candidate'] == candidate and state.get('status') != 'RUNNING', 'Inspect active batch before replaying'
     state.update(status='RUNNING',stage='starting')
+    state.pop('error',None)
 
     def save():
         state_file.write_text(json.dumps(state,indent=2),encoding='utf-8')
@@ -51,7 +57,7 @@ def main():
             pair = []
             for revision_index, build in enumerate(preparation['builds']):
                 revision = build['revision']
-                label = revision[:7] + '-bs' + str(bs) + '-' + mode
+                label = revision[:7] + '-bs' + str(bs) + '-' + mode + (('-attempt'+str(attempt)) if attempt>1 else '')
                 directory = namespace / 'cases' / label
                 assert not directory.exists(), 'Inspect existing case instead of replaying: ' + label
                 directory.mkdir(parents=True)
@@ -59,8 +65,8 @@ def main():
                 state['stage'] = 'run-' + label
                 save()
                 # Distinct port groups for every BS/mode/revision. The remote runner adds BS_index*1000.
-                base_port = 30000 + (32,64,128,256).index(bs)*2000 + int(mode=='core-total')*1200 + revision_index*400
-                arguments = dict(bs=bs,profile_mode=mode,attempt=1,port_base=base_port)
+                base_port = cfg.get('port_start',30000 if attempt==1 else 42000) + (32,64,128,256).index(bs)*2000 + int(mode=='core-total')*1200 + revision_index*400
+                arguments = dict(bs=bs,profile_mode=mode,attempt=attempt,port_base=base_port)
                 invoke('planning_run_case.py',arguments,directory,'run',1000)
                 state['stage'] = 'collect-' + label
                 save()
@@ -95,7 +101,7 @@ def main():
                 if mode=='full': assert len(mte)==32*24*2
                 record = {key:result[key] for key in ('revision','bs','profile_mode','slowest_rank','global_model_span',
                           'rank_entry_skew','acl','collection','matching_device_binaries','trace_count','last_trace_round')}
-                record.update(passed=True,traffic=sorted(traffic,key=lambda t:t['rank']),mte_issue_counts=mte)
+                record.update(passed=True,test_harness_revision=build.get('test_harness_revision'),traffic=sorted(traffic,key=lambda t:t['rank']),mte_issue_counts=mte)
                 parent = Path(r'D:\ChenBohao\09-Tackle\01-BUX-disp-comb\result-trace')
                 assert parent.is_dir()
                 destination = parent/('ep32-planning-'+candidate[:7]+'-round59')/revision[:7]/mode/('bs'+str(bs))
