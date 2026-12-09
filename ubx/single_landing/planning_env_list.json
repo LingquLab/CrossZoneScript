@@ -1,0 +1,1 @@
+{"version":1,"defaults":{"user":"root","port":22,"devices":[0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15],"connect_timeout_seconds":8,"probe_timeout_seconds":10},"environments":[{"name":"ep32-188","host":"90.90.93.188"},{"name":"ep32-79","host":"90.90.93.79"}]}
