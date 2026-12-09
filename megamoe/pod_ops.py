@@ -131,7 +131,7 @@ for name,path in [('deep_gemm',extension),('hccl_test',pathlib.Path('/opt/hccl_t
 code='import json,torch,torch_npu,deep_gemm; print(json.dumps(dict(version=deep_gemm.__version__,module=deep_gemm.__file__)))'
 result=subprocess.run([sys.executable,'-c',code],capture_output=True,text=True,env=env,timeout=30)
 report=dict(missing_libraries=missing,import_exit=result.returncode)
-if result.returncode==0:report['import']=json.loads(result.stdout)
+if result.returncode==0:report['import']=next(json.loads(line) for line in result.stdout.splitlines() if line.startswith('{'))
 else:report['diagnostics']=[s[:350] for s in result.stderr.splitlines() if 'Error' in s or 'not found' in s][-4:]
 print(json.dumps(report))
 '''
@@ -173,7 +173,31 @@ except subprocess.TimeoutExpired:
             code = code.replace(key, repr(value))
         reports = self.call(code, timeout=140, label='runtime-prepare-all8')
         assert len(reports) == 8
-        return dict(stage='runtime-preparation-observed', hosts=reports, tests_started=False)
+        inventory = json.loads((self.state / 'clusters.json').read_text(encoding='utf-8-sig'))
+        cluster = inventory['clusters']['megamoe-pod64']
+        targets = [host['address'] for host in cluster['hosts']]
+        code = '''import concurrent.futures,json,subprocess
+from pathlib import Path
+work=Path(REMOTE_ROOT);targets=TARGETS
+known=work/'runtime/mpi-known-hosts'
+def check(host):
+ try:
+  result=subprocess.run(['ssh','-o','BatchMode=yes','-o','ConnectTimeout=3','-o','StrictHostKeyChecking=accept-new','-o','UserKnownHostsFile='+str(known),'root@'+host,'true'],capture_output=True,timeout=6)
+  return result.returncode
+ except subprocess.TimeoutExpired:return None
+with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:codes=list(pool.map(check,targets))
+mpi=Path('/usr/local/mpich-4.1.3/bin/mpiexec.hydra')
+version=subprocess.run(['/usr/local/mpich-4.1.3/bin/mpirun','-version'],capture_output=True,text=True,timeout=8)
+interface=subprocess.run(['ip','-j','-4','addr','show'],capture_output=True,text=True,timeout=5)
+interfaces=[row['ifname'] for row in json.loads(interface.stdout) if any(info.get('local')==targets[0] for info in row.get('addr_info',[]))] if interface.returncode==0 else []
+report={'interhost_ssh_exitcodes':codes,'all_interhost_ssh_ready':all(code==0 for code in codes),'master_interfaces':interfaces,'autofork_option_present':b'HYDRA_LAUNCHER_AUTOFORK' in mpi.read_bytes(),'mpich_version':[s.strip() for s in version.stdout.splitlines() if 'Version:' in s][:1],'tests_started':False}
+(work/'runtime/mpi-bootstrap-readiness.json').write_text(json.dumps(report,indent=2));print(json.dumps(report))
+'''
+        for key, value in {'REMOTE_ROOT': self.remote_root, 'TARGETS': targets}.items():
+            code = code.replace(key, repr(value))
+        mpi = self.call(code, cluster='builder', timeout=35, label='mpi-bootstrap-readiness')
+        assert len(mpi) == 1
+        return dict(stage='runtime-preparation-observed', hosts=reports, mpi=mpi[0], tests_started=False)
 
 
 def main():
