@@ -7,3 +7,7 @@
 源码与宿主日志位于 `/home/c00996840/ai/DeepGEMM-Ascend` 下的独立任务目录。后续复用实际宿主依赖，缺失项补入项目隔离环境，不复制容器二进制或包路径。下载失败可在单个下载命令中使用 `http://141.1.209.5:9999`，保留原版本与hash核验，不写全局代理。
 
 等待蓝区提供适配8p/64p后的新固定提交和明确命令。当前仅环境与构建准备，不因编译成功或资源空闲自动开始设备测试。未来仅本组单机8p正确性通过后才允许八机64p full，并需分别建立前后占用、资源锁、cleanup证据；不恢复历史矩阵。
+
+宿主环境版本不统一，计划使用系统Python3.11建立项目独立venv，并固定CPU Torch2.10.0、torch-npu2.10.0.post7及含Ascend命名空间的TileLang0.1.16。143号已有完整开发头文件，先在其宿主准备依赖缓存。直接下载其余包出现PyPI文件读取超时后，`prepare_pc_cache.py` 只复用已完成的CPU Torch wheel，改在绿区PC跨平台下载其余wheel，并按Linux/aarch64/Python3.11的metadata marker检查依赖闭包；不得将Windows解析结果直接当作Linux依赖齐备。
+
+`export_headers_host.py` 只读打包143号已安装RPM开发包的 `/usr/include` 头文件，记录包版本和逐文件SHA256，后续仅解包到项目私有sysroot；不执行RPM安装、不修改系统头文件或现有环境，不混用容器二进制。Windows依赖缓存也保存在 `D:/cross_zone/DeepGEMM-Ascend/deployments` 的独占目录。失败回执与已有下载保留，恢复先检查实际效果。
