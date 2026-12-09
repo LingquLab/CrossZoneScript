@@ -64,8 +64,9 @@ def main():
                 (directory/'single-active-state.json').write_text(json.dumps(build),encoding='utf-8')
                 state['stage'] = 'run-' + label
                 save()
-                # Distinct port groups for every BS/mode/revision. The remote runner adds BS_index*1000.
-                base_port = cfg.get('port_start',30000 if attempt==1 else 42000) + (32,64,128,256).index(bs)*2000 + int(mode=='core-total')*1200 + revision_index*400
+                # Reserve 3000 ports per revision: CNT bootstrap endpoints extend through base+2044.
+                # The remote runner adds BS_index*1000; compensate here to keep groups disjoint.
+                base_port = cfg.get('port_start',10000) + (32,64,128,256).index(bs)*11000 + int(mode=='core-total')*6000 + revision_index*3000
                 arguments = dict(bs=bs,profile_mode=mode,attempt=attempt,port_base=base_port)
                 if cfg.get('cleanup_occupied',False):
                     invoke('planning_clear_occupancy.py',dict(authorized=True),directory,'cleanup',100)
