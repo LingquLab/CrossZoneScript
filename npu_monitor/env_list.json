@@ -1,0 +1,20 @@
+{
+  "version": 1,
+  "defaults": {
+    "user": "root",
+    "port": 22,
+    "devices": [0, 1, 2, 3, 4, 5, 6, 7],
+    "connect_timeout_seconds": 10,
+    "probe_timeout_seconds": 4
+  },
+  "environments": [
+    {"name": "green-99", "host": "141.61.94.99"},
+    {"name": "green-103", "host": "141.61.94.103"},
+    {"name": "green-107", "host": "141.61.94.107"},
+    {"name": "green-111", "host": "141.61.94.111"},
+    {"name": "green-139", "host": "141.61.94.139"},
+    {"name": "green-143", "host": "141.61.94.143"},
+    {"name": "green-147", "host": "141.61.94.147"},
+    {"name": "green-151", "host": "141.61.94.151"}
+  ]
+}
