@@ -29,7 +29,7 @@ work=root/"hccl-aicpu"
 prep=json.loads((work/"preparation.json").read_text())
 binary=Path(prep["binary"])
 assert hashlib.sha256(binary.read_bytes()).hexdigest()==prep["binary_sha256"]=="533f2a43c1c37e5357731881effa10128d7fa331f4a443ae7228705bb515666d"
-out=work/"results-1gib-global-hccl-msprof-realpath"
+out=work/"results-1gib-global-hccl-msprof-v3"
 out.mkdir(exist_ok=True)
 state_file=out/"state.json"
 state=json.loads(state_file.read_text()) if state_file.exists() else {}
@@ -182,6 +182,7 @@ def command_for(engine, peer_bytes, folder):
             str(binary), "-p", "8", "-b", str(peer_bytes*8), "-e", str(peer_bytes*8), "-d", "int32",
             "-a", "aicpu_ts", "-t", "0", "-w", "30", "-n", "100", "-c", "1"]
     import shlex
+    (folder/"profile").mkdir()
     return ["msprof","--application="+shlex.join(application),"--output="+str(folder/"profile"),"--task-time=on","--aicpu=on","--hccl=on","--export=on"]
 
 
