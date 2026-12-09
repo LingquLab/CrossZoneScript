@@ -30,16 +30,16 @@ compile(text,str(entry),'exec');entry.write_text(text)
 ref=tests/'elastic/test_ep_low_latency.py';text=ref.read_text();original_hash=hashlib.sha256(text.encode()).hexdigest()
 needle='    rows = samples.cpu().tolist()\n    anchor = ll_clock_model.window_from_rows(rows, runtime.rank, window)'
 assert text.count(needle)==1
-text=text.replace(needle,'''    rows = samples.cpu().tolist()
+text=text.replace(needle,"""    rows = samples.cpu().tolist()
     diagnostic = dict(rank=runtime.rank,window=window,generation=generation,rows=rows)
     (Path(args.output)/f"rank-{runtime.rank}"/f"{operation}-clock-window-{window}.json").write_text(json.dumps(diagnostic))
-    anchor = ll_clock_model.window_from_rows(rows, runtime.rank, window)''')
+    anchor = ll_clock_model.window_from_rows(rows, runtime.rank, window)""")
 needle='    validate_clock_models(models, world, "calibration", rank, replay_id)'
 assert text.count(needle)==1
-text=text.replace(needle,'''    diagnostic = dict(rank=rank,models=models,samples=args.clock_align_samples,
+text=text.replace(needle,"""    diagnostic = dict(rank=rank,models=models,samples=args.clock_align_samples,
                       warmup=args.clock_align_warmup_samples,windows=count,gap_secs=gap)
     (Path(args.output)/f"rank-{rank}"/f"{operation}-clock-models.json").write_text(json.dumps(diagnostic))
-'''+needle)
+"""+needle)
 compile(text,str(ref),'exec');ref.write_text(text)
 settings=dict(samples=128,warmup_samples=16,calibration_windows=5,calibration_gap_secs=5,admission_rules='unchanged',residual_threshold='unchanged',valid_sample_fraction=.75)
 cfg=json.loads((build/'config.json').read_text());cfg.update(root=str(root),bs=256)
