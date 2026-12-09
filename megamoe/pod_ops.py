@@ -689,7 +689,20 @@ body=buffer.getvalue();print(json.dumps(dict(payload=base64.b64encode(body).deco
                 if result['status'] not in ('PASS', 'CAPTURED'):
                     return result
                 break
-        return self.collect_performance()
+        result = self.collect_performance()
+        code = '''import json,subprocess
+name='megamoe-full64-979aa1f-a2'
+labels=json.loads(subprocess.run(['docker','inspect','--format','{{json .Config.Labels}}',name],capture_output=True,text=True,check=True,timeout=8).stdout)
+assert labels.get('cross-zone-session')==SESSION and labels.get('purpose')=='megamoe-full64'
+subprocess.run(['docker','stop','--time','5',name],capture_output=True,check=True,timeout=20)
+running=subprocess.run(['docker','inspect','--format','{{.State.Running}}',name],capture_output=True,text=True,check=True,timeout=8).stdout.strip()
+assert running=='false'
+print(json.dumps({'owned_container_stopped':True,'artifacts_preserved':True}))
+'''.replace('SESSION', repr(self.args['session_id']))
+        cleanup = self.call(code, timeout=40, label='stop-completed-owned-containers')
+        assert len(cleanup) == 8
+        result['stopped_owned_containers'] = 8
+        return result
 
 
 def main():
