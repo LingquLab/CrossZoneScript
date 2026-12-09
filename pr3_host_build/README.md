@@ -13,3 +13,5 @@
 `export_headers_host.py` 只读打包143号已安装RPM开发包的 `/usr/include` 头文件，记录包版本和逐文件SHA256，后续仅解包到项目私有sysroot；不执行RPM安装、不修改系统头文件或现有环境，不混用容器二进制。Windows依赖缓存也保存在 `D:/cross_zone/DeepGEMM-Ascend/deployments` 的独占目录。失败回执与已有下载保留，恢复先检查实际效果。
 
 `build.py --args-file <JSON>` 通过显式 `batch`、`hosts` 分批构建，首批仅143号。每台上传后重新核对全部artifact的SHA256，在独占目录建立无system-site-packages的Python3.11 venv，从固定pip wheel离线引导安装，再以带hash的requirements.lock离线安装完整依赖并执行pip check。从固定源码及两个子模块的Git归档创建独立构建树，使用现有CANN9.3 Host编译器构建wheel；通过pip check、ELF头和ldd核验，不导入deep_gemm、不JIT设备kernel。超时只收尾本命令创建的CPU辅助进程组，不触碰外部占用或申请设备锁。项目env.sh仅供显式加载，不修改系统或登录配置；编译通过不代表TileXR SDK、HCCL资格或8p/64p运行已通过。
+
+143号首次Host构建在导入Torch-NPU前因未设置ASCEND_OPP_PATH失败。后续构建在一次性shell中加载指定CANN9.3的vendor set_env.sh，只采集白名单路径变量，验证OPP目录存在；不关闭Torch后端检查来绕过错误。可选JSON字段 `resume_canary` 默认false，显式true仅接受该已确认环境失败的143号canary：先验证所有权、原回执、依赖锁、Git归档及没有活动任务辅助进程，再复用已安装依赖，从编译阶段续作。原回执和日志保留，新尝试独立保存。
