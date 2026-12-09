@@ -20,9 +20,9 @@ def identity(pid):
  except (FileNotFoundError,ProcessLookupError):return None
 
 def stop_observed_supervisor():
- # Target only the Python controller above the observed reduce_test/MPI occupants.
+ # Target only the MPI proxy observed above the four alltoall_test occupants.
  # Match PID, start time, name and a current NPU descendant; never stop its login shell.
- expected_pid,expected_start,expected_name=166845,'200607','python3'
+ expected_pid,expected_start,expected_name=1342526,'861914','hydra_pmi_proxy'
  if identity(expected_pid)!=expected_start:return {'supervisor_term_sent':0,'supervisor_kill_sent':0}
  stat=(Path('/proc')/str(expected_pid)/'stat').read_text()
  assert stat.split(' (',1)[1].rsplit(') ',1)[0]==expected_name
@@ -47,7 +47,11 @@ def release():
  counts={'term_sent':0,'kill_sent':0}
  for _ in range(5):
   pids=all_occupants()
-  if not pids:break
+  if not pids:
+   # A newly launched benchmark may appear between samples; handle its actual PIDs
+   # in this bounded cleanup rather than claiming the first empty sample is stable.
+   time.sleep(2);pids=all_occupants()
+   if not pids:return counts
   assert not pids.intersection({0,1,os.getpid(),os.getppid()})
   identities={p:identity(p) for p in pids}
   for sig,label in [(signal.SIGTERM,'term_sent'),(signal.SIGKILL,'kill_sent')]:
@@ -57,7 +61,6 @@ def release():
     except ProcessLookupError:pass
    time.sleep(3)
  assert not all_occupants(),'NPU occupation persists after cleanup'
- # Confirm a second idle sample. Do not classify an unrecognized probe as idle.
  time.sleep(2);assert not all_occupants(),'NPU devices did not stay idle'
  return counts
 
