@@ -7,17 +7,24 @@ assert prepared['revision']==EXPECTED_REV and prepared['plan_abi']==EXPECTED_ABI
 assert all(c['mode']!='baseline' for c in CASES)
 cfg=json.loads((root/'config.json').read_text());bs=cfg['bs']
 assert bs==256
+settings=dict(warmup=10,iters=50,perf_tail=50)
+overrides=globals().get('BENCHMARK_SETTINGS',{})
+assert set(overrides)<=set(settings),'Unknown benchmark setting'
+settings.update(overrides)
+assert all(type(x) is int for x in settings.values())
+assert settings['warmup']>=0 and 1<=settings['perf_tail']<=settings['iters']
 receipt=root/'benchmark-receipt.json'
 previous=json.loads(receipt.read_text()) if receipt.is_file() else None
 if previous:
  assert previous.get('status')=='WAITING_FOR_IDLE' and not previous.get('active'), 'Inspect active/failed cases; never replay'
  assert previous.get('requested_cases')==CASES, 'Preserve existing matrix identity'
+ assert all(previous['settings'][k]==v for k,v in settings.items()), 'Do not change sampling settings while resuming'
  completed=set(previous.get('results',{}))
  assert completed==set(previous.get('runs',{}))==set(previous.get('correctness',{})), 'Incomplete case evidence; do not replay'
  assert all(r.get('status')=='EXITED' and r.get('exit_code')==0 for r in previous.get('runs',{}).values())
  assert all(r.get('status')=='EXACT_PASS' for r in previous.get('correctness',{}).values())
  (root/('benchmark-receipt-before-resume-'+str(time.time_ns())+'.json')).write_text(receipt.read_text())
-state=dict(host=cfg['host'],bs=bs,status='STARTING',device_launch=False,signals_sent=False,results={},correctness={},runs={},settings=dict(ep=16,hidden=3584,experts=384,topk=8,capacity=512,seed=1,warmup=10,iters=50,perf_tail=50,clock_lead_us=2000000,clock_interval_us=10000),runtimes=prepared['runtimes'])
+state=dict(host=cfg['host'],bs=bs,status='STARTING',device_launch=False,signals_sent=False,results={},correctness={},runs={},settings=dict(ep=16,hidden=3584,experts=384,topk=8,capacity=512,seed=1,warmup=settings['warmup'],iters=settings['iters'],perf_tail=settings['perf_tail'],clock_lead_us=2000000,clock_interval_us=10000),runtimes=prepared['runtimes'])
 if previous:state=previous
 versions=[case['name'] for case in CASES]
 state['requested_cases']=CASES
@@ -55,7 +62,7 @@ try:
   values=dict(DEEPEP_SHMEM_ENDPOINT='tcp://127.0.0.1:'+str(bootstrap),DEEPEP_SHMEM_DENSE_QPS='0',TORCH_DEVICE_BACKEND_AUTOLOAD='0',OMP_NUM_THREADS='1',HCCL_NPU_SOCKET_PORT_RANGE=str(base)+'-'+str(base+199),HCCL_HOST_SOCKET_PORT_RANGE=str(base+200)+'-'+str(base+399),EP_JIT_CACHE_DIR=str(root/'jit-cache'/version))
   prefix='set -e\nsource '+shlex.quote(cfg['cann']+'/set_env.sh')+' >/dev/null 2>&1\n'
   for key,value in values.items():prefix+='export '+key+'='+shlex.quote(value)+'\n'
-  args=[py,'-m','torch.distributed.run','--nproc-per-node=16','--master-addr=127.0.0.1','--master-port='+str(master),prepared['harness'],'--combine-version',mode,'--wave-fm',case['fm'],'--wave-tokens',str(case['wave_tokens']),'--wave-clos-owners',str(case['clos_owners']),'--tokens',str(bs),'--capacity','512','--hidden','3584','--topk','8','--experts','384','--seed','1','--warmup','10','--iters','50','--perf-tail','50','--clock-lead-us','2000000','--clock-interval-us','10000','--require-clock-alignment','--output',str(output)]
+  args=[py,'-m','torch.distributed.run','--nproc-per-node=16','--master-addr=127.0.0.1','--master-port='+str(master),prepared['harness'],'--combine-version',mode,'--wave-fm',case['fm'],'--wave-tokens',str(case['wave_tokens']),'--wave-clos-owners',str(case['clos_owners']),'--tokens',str(bs),'--capacity','512','--hidden','3584','--topk','8','--experts','384','--seed','1','--warmup',str(settings['warmup']),'--iters',str(settings['iters']),'--perf-tail',str(settings['perf_tail']),'--clock-lead-us','2000000','--clock-interval-us','10000','--require-clock-alignment','--output',str(output)]
   command=prefix+shlex.join(args)
   log=root/(version+'-benchmark.log')
   with log.open('wb') as out:

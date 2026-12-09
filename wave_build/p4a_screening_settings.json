@@ -1,0 +1,5 @@
+{
+  "warmup": 5,
+  "iters": 20,
+  "perf_tail": 20
+}
