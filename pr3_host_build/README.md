@@ -11,3 +11,5 @@
 宿主环境版本不统一，计划使用系统Python3.11建立项目独立venv，并固定CPU Torch2.10.0、torch-npu2.10.0.post7及含Ascend命名空间的TileLang0.1.16。143号已有完整开发头文件，先在其宿主准备依赖缓存。直接下载其余包出现PyPI文件读取超时后，`prepare_pc_cache.py` 只复用已完成的CPU Torch wheel，改在绿区PC跨平台下载其余wheel，并按Linux/aarch64/Python3.11的metadata marker检查依赖闭包；不得将Windows解析结果直接当作Linux依赖齐备。
 
 `export_headers_host.py` 只读打包143号已安装RPM开发包的 `/usr/include` 头文件，记录包版本和逐文件SHA256，后续仅解包到项目私有sysroot；不执行RPM安装、不修改系统头文件或现有环境，不混用容器二进制。Windows依赖缓存也保存在 `D:/cross_zone/DeepGEMM-Ascend/deployments` 的独占目录。失败回执与已有下载保留，恢复先检查实际效果。
+
+`build.py --args-file <JSON>` 通过显式 `batch`、`hosts` 分批构建，首批仅143号。每台上传后重新核对全部artifact的SHA256，在独占目录建立无system-site-packages的Python3.11 venv，从固定pip wheel离线引导安装，再以带hash的requirements.lock离线安装完整依赖并执行pip check。从固定源码及两个子模块的Git归档创建独立构建树，使用现有CANN9.3 Host编译器构建wheel；通过pip check、ELF头和ldd核验，不导入deep_gemm、不JIT设备kernel。超时只收尾本命令创建的CPU辅助进程组，不触碰外部占用或申请设备锁。项目env.sh仅供显式加载，不修改系统或登录配置；编译通过不代表TileXR SDK、HCCL资格或8p/64p运行已通过。
