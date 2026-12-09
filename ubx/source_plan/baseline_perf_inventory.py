@@ -13,7 +13,7 @@ for name in ('dense-core-total-e0dad77','hidden-scales-3sge-a860371'):
    dirs[:]=[d for d in dirs if depth<5 and not (current/d).is_symlink()]
    for filename in files:
     p=current/filename
-    if not filename.endswith(('.json','.md','.csv')) or 'trace' in filename.lower() or filename in ('cores.csv','rounds.csv'):continue
+    if not filename.endswith(('.json','.md','.csv')) or ('trace' in filename.lower() and 'manifest' not in filename.lower()) or filename in ('cores.csv','rounds.csv'):continue
     if len(entries)>=35:continue
     row=dict(file=str(p.relative_to(base)),bytes=p.stat().st_size)
     if p.suffix=='.json' and p.stat().st_size<2000000:
