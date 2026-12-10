@@ -51,8 +51,8 @@ import torch_npu
 sys.path.insert(0, os.getcwd())
 sys.path.insert(0, os.path.join(os.getcwd(), 'tests'))
 from deep_gemm.mega.pod_union_policy import select_pod_union_flash_policy
+from deep_gemm.testing.envs import init_dist
 from test_mega_moe import MegaMoECase, check_output, sync_before_forward
-from utils import init_dist
 
 
 def tensor_digest(t):
@@ -416,7 +416,7 @@ def main():
         return json.loads(r["stdout"]) if r.get("ok") else ["unknown"] * 8
 
     wait_limit = int(args.get("wait_idle_seconds", 600))
-    poll_s = 15
+    poll_s = 5
     deadline = time.monotonic() + wait_limit
     consec_idle = 0
     counts = Counter()
