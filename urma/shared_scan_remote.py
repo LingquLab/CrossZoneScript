@@ -108,9 +108,7 @@ def execute(passed):
     return watch_and_run(cfg, baseline_data, old_cases, run_controller, transport, FILES['remote_dispatch_control.py'])
 
 
-def load_waiting_scan():
-    assert not (HOME / 'latest.json').exists(), 'SCAN_ALREADY_LAUNCHED_INSPECT_ONLY'
-    assert not list((HOME / 'state').glob('dispatch-nightly-*')), 'EXECUTION_STATE_ALREADY_EXISTS'
+def load_prepared_scan():
     manifest = json.loads((HOME / 'MANIFEST.json').read_text())
     cfg = json.loads((HOME / 'cluster.json').read_text())
     assert manifest['canary_deployment_id'] == '9b08a18f05f9d8f2ff7320c29eb2c799c53b26af1af55073f292c5ef819d8d85'
@@ -129,8 +127,56 @@ def load_waiting_scan():
     return cfg, manifest
 
 
+def load_waiting_scan():
+    assert not (HOME / 'latest.json').exists(), 'SCAN_ALREADY_LAUNCHED_INSPECT_ONLY'
+    assert not list((HOME / 'state').glob('dispatch-nightly-*')), 'EXECUTION_STATE_ALREADY_EXISTS'
+    return load_prepared_scan()
+
+
+def confirm_foreign_abort(data):
+    assert data.get('status') == 'BLOCKED' and data.get('reason') == 'COMMON_ENVIRONMENT_FAILURE'
+    assert data.get('npu_may_be_active') is False, 'PREVIOUS_NPU_STATE_UNKNOWN'
+    clean = data.get('cleanup', [])
+    assert len(clean) == 8 and {r.get('node') for r in clean} == set(range(8))
+    assert all(r.get('status') == 'PASS' and r.get('owned_remaining') == 0 for r in clean), 'PREVIOUS_CLEANUP_UNCONFIRMED'
+    batch = data['attempts'][-1]
+    nodes = batch.get('nodes', [])
+    assert len(nodes) == 8 and {r.get('node') for r in nodes} == set(range(8))
+    bad = [r for r in nodes if r.get('status') != 'PASS']
+    assert bad, 'NO_FOREIGN_INTERRUPTION_EVIDENCE'
+    for row in bad:
+        assert row.get('status') == 'FAIL' and row.get('reason') == 'FOREIGN_PROCESS_OR_UNKNOWN_OCCUPANCY'
+        devices = (row.get('occupancy_at_stop') or {}).get('devices', [])
+        assert len(devices) == 8 and all(d.get('state') in ('idle', 'busy') for d in devices)
+        assert any(d.get('foreign', 0) > 0 and any(p.get('exists') is True and p.get('program') and
+                   p.get('task_tag') is False and p.get('test_path') is False for p in d.get('processes', []))
+                   for d in devices), 'FOREIGN_PROCESS_NOT_IDENTIFIED'
+    parsed = batch.get('harvest', [])
+    assert len(parsed) == 8 and {r.get('node') for r in parsed} == set(range(8))
+    assert all(r.get('status') == 'PASS' and not r.get('failed_cases') and not r.get('common_environment_error') and
+               not r.get('errors') for r in parsed), 'INTERRUPTION_HAS_ADDITIONAL_ERRORS'
+
+
+def load_foreign_resume(previous):
+    cfg, manifest = load_prepared_scan()
+    latest = json.loads((HOME / 'latest.json').read_text())
+    assert latest.get('run_id') == previous and latest.get('cleanup_confirmed') is True, 'PREVIOUS_RUN_CHANGED'
+    work = HOME / 'state' / ('dispatch-nightly-' + previous)
+    assert not (work / 'active.lock').exists(), 'PREVIOUS_CONTROLLER_ACTIVE'
+    data = json.loads((work / 'summary.json').read_text())
+    assert data['run_id'] == previous and data['deployment_id'] == cfg['deployment_id']
+    assert set(data['cases']) == set(cfg['selected_case_names']) and data['expected_cases'] == 108
+    confirm_foreign_abort(data)
+    audit = dict(previous_run=previous, reason='CONFIRMED_FOREIGN_OCCUPANCY', cleanup_confirmed=True,
+                 previous_summary_sha256=hashlib.sha256((work / 'summary.json').read_bytes()).hexdigest(),
+                 requires_new_stable_idle_seconds=60, sources_and_artifacts_unchanged=True)
+    (HOME / ('foreign-resume-audit-' + previous + '.json')).write_text(json.dumps(audit, indent=2))
+    return dict(cfg, resume_run_id=previous), manifest
+
+
 def resume_waiting():
-    cfg, manifest = load_waiting_scan()
+    previous = CONFIG.get('resume_after_foreign_run')
+    cfg, manifest = load_foreign_resume(previous) if previous else load_waiting_scan()
     baseline = BASE / 'mem32-bulk/state/dispatch-nightly-pod94-mem32-bulk-20261209T111649Z-d73f95/summary.json'
     assert hashlib.sha256(baseline.read_bytes()).hexdigest() == manifest['split_summary_sha256'], 'SPLIT_COMPARISON_CHANGED'
     baseline_data = json.loads(baseline.read_text())

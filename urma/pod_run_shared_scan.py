@@ -71,7 +71,11 @@ def main(args):
         print(json.dumps(report))
         return 0
     if args.get('watch_only'):
-        source = 'CONFIG=' + repr(dict(watch_only=True)) + '\n' + Path(__file__).with_name('shared_scan_remote.py').read_text()
+        watch = dict(watch_only=True)
+        if args.get('resume_after_foreign_run'):
+            assert re.fullmatch(r'pod94-shared-scan-[A-Za-z0-9-]{1,48}', args['resume_after_foreign_run'])
+            watch['resume_after_foreign_run'] = args['resume_after_foreign_run']
+        source = 'CONFIG=' + repr(watch) + '\n' + Path(__file__).with_name('shared_scan_remote.py').read_text()
         row = transport.call(0, source, 2200, 'watch-prepared-shared-scan')
         (work / 'summary.json').write_text(json.dumps(row, indent=2))
         print(json.dumps(row))

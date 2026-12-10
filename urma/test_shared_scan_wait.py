@@ -55,5 +55,37 @@ class WaitingScanTests(unittest.TestCase):
             scan.load_waiting_scan()
 
 
+class ForeignAbortTests(unittest.TestCase):
+    def evidence(self):
+        devices = [dict(state='idle', foreign=0, processes=[]) for _ in range(8)]
+        devices[0] = dict(state='busy', foreign=1, processes=[dict(exists=True, program='VLLM::Worker', task_tag=False, test_path=False)])
+        nodes = [dict(node=n, status='PASS') for n in range(8)]
+        nodes[3].update(status='FAIL', reason='FOREIGN_PROCESS_OR_UNKNOWN_OCCUPANCY', occupancy_at_stop=dict(devices=devices))
+        return dict(status='BLOCKED', reason='COMMON_ENVIRONMENT_FAILURE', npu_may_be_active=False,
+                    cleanup=[dict(node=n, status='PASS', owned_remaining=0) for n in range(8)],
+                    attempts=[dict(nodes=nodes, harvest=[dict(node=n, status='PASS', errors=[], failed_cases=[]) for n in range(8)])])
+
+    def test_accepts_identified_foreign_abort_after_clean_release(self):
+        scan.confirm_foreign_abort(self.evidence())
+
+    def test_rejects_uncertain_ownership(self):
+        data = self.evidence()
+        data['attempts'][0]['nodes'][3]['occupancy_at_stop']['devices'][0]['processes'][0]['program'] = ''
+        with self.assertRaisesRegex(AssertionError, 'FOREIGN_PROCESS_NOT_IDENTIFIED'):
+            scan.confirm_foreign_abort(data)
+
+    def test_rejects_additional_execution_errors(self):
+        data = self.evidence()
+        data['attempts'][0]['harvest'][0]['errors'] = [dict(message='payload failure')]
+        with self.assertRaisesRegex(AssertionError, 'INTERRUPTION_HAS_ADDITIONAL_ERRORS'):
+            scan.confirm_foreign_abort(data)
+
+    def test_rejects_unconfirmed_cleanup(self):
+        data = self.evidence()
+        data['cleanup'][0]['owned_remaining'] = 1
+        with self.assertRaisesRegex(AssertionError, 'PREVIOUS_CLEANUP_UNCONFIRMED'):
+            scan.confirm_foreign_abort(data)
+
+
 if __name__ == '__main__':
     unittest.main()
