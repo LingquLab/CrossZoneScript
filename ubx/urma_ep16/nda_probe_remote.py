@@ -76,7 +76,7 @@ def main():
     # The retained eight-card HCCL timeout does not establish this 16-card path.
     qualification=Path(config['qualification']);record=json.loads(qualification.read_bytes())
     assert record['identity']['host']=='90.90.93.79' and record['timed_out'] and record['success_rows']==0
-    assert_idle()
+    assert_idle(settle_seconds=20)
     hardware=root/'source/dispatch/dispatch-release/tests/hardware';sys.path.insert(0,str(hardware))
     from clock_calibration import calibrate_local
     from control_plane import Gate,Handler,Server
@@ -90,7 +90,7 @@ def main():
     os.environ['TILEXR_UDMA_QP_ROUTE_SPEC']=','.join(['port_count:4','port_count:4','local_peer_xor:1','local_peer_xor:2','local_peer_xor:3']*4)
     calibration=SimpleNamespace(output=out,build=build,clock_install=Path(config['clock_install']),devices=list(range(16)),port=port_set())
     calibrate_local(calibration,nics)
-    assert_idle()
+    assert_idle(settle_seconds=20)
     cases=config.get('cases',[[0,3776,1],[0,3808,1],[0,4064,1],[0,4096,1],[1,3776,1],[2,3808,1]])
     assert 1<=len(cases)<=8
     reports=[]
