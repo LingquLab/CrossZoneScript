@@ -75,9 +75,11 @@ def main():
     assert 1<=len(cases)<=8
     reports=[]
     for case_index,case_spec in enumerate(cases):
-        assert len(case_spec) in (3,4)
+        assert len(case_spec) in (3,4,5)
         mode,length,count=case_spec[:3]
-        capture_before=case_spec[3] if len(case_spec)==4 else 1
+        capture_before=case_spec[3] if len(case_spec)>=4 else 1
+        late_observe=case_spec[4] if len(case_spec)==5 else 0
+        assert late_observe in (0,1)
         assert capture_before in (0,1)
         assert (mode,length) in ((0,3776),(0,3808),(0,4064),(0,4096),(1,3776),(2,3808)) and 1<=count<=64
         case=out/f'case{case_index}-mode{mode}-bytes{length}-count{count}-capture{capture_before}';case.mkdir();port=port_set()
@@ -90,6 +92,7 @@ def main():
                     worker_env=env.copy();worker_env['TILEXR_RDMA_DEVICE']=nics[rank]
                     command=[binary,rank,rank,port,elf,mode,length,count,directory,
                              calibration.clock_models/f'local{rank}.model',calibration.clock_kernel,1000000000,capture_before]
+                    if len(case_spec)==5:command.append(late_observe)
                     workers.append(subprocess.Popen(list(map(str,command)),stdout=log,stderr=subprocess.STDOUT,env=worker_env))
                 deadline=time.monotonic()+85
                 while any(w.poll() is None for w in workers):
@@ -103,6 +106,18 @@ def main():
                              cq_ok=sum(q['post']==q['wait']==q['state_error']==0 for r in rows for q in r['queues']),queues=384,
                              **{key:sum(r[key] for r in rows) for key in ('wire_bad','data_bad','guard_bad','source_bad')})
                 bad=[dict(rank=r['rank'],**q) for r in rows for q in r['queues'] if q['post'] or q['wait'] or q['wire_bad'] or q['data_bad'] or q['guard_bad']]
+                timings=[q['wait_us'] for r in rows for q in r['queues'] if 'wait_us' in q]
+                if timings:summary['original_wait_us_range']=[min(timings),max(timings)]
+                late=[r.get('late_observations',[]) for r in rows]
+                assert len({len(samples) for samples in late})==1
+                if late[0]:
+                    summary['late_observations']=[]
+                    for sample in range(len(late[0])):
+                        values=[samples[sample] for samples in late]
+                        assert len({v['requested_after_ms'] for v in values})==1
+                        summary['late_observations'].append(dict(requested_after_ms=values[0]['requested_after_ms'],
+                            elapsed_ms_range=[min(v['elapsed_ms'] for v in values),max(v['elapsed_ms'] for v in values)],
+                            **{key:sum(v[key] for v in values) for key in ('cq_ready','cq_error','received_full','received_untouched','received_partial')}))
                 summary['examples']=bad[:3];reports.append(summary)
                 (case/'summary.json').write_text(json.dumps(summary))
             finally:
