@@ -10,7 +10,10 @@ def process(pid):
   return {'pid':pid,'name':text.split(' (',1)[1].rsplit(') ',1)[0],'state':words[0],'ppid':int(words[1]),'pgrp':int(words[2]),'session':int(words[3]),'start':words[19]}
  except (OSError,IndexError,ValueError):return {'pid':pid,'exists':False}
 def query(device):
- r=subprocess.run(['npu-smi','info','-t','proc-mem','-i',str(device)],capture_output=True,text=True,timeout=12)
+ try:
+  r=subprocess.run(['npu-smi','info','-t','proc-mem','-i',str(device)],capture_output=True,text=True,timeout=12)
+ except (OSError,subprocess.TimeoutExpired) as error:
+  return {'device':device,'state':'unknown','error':type(error).__name__}
  if r.returncode:return {'device':device,'state':'unknown'}
  pids=sorted({int(p) for p in re.findall(r'Process id\s*:\s*(\d+)',r.stdout,re.I)})
  valid=re.search(rf'NPU ID\s*:\s*{device}\b',r.stdout) and (pids or 'No process in device' in r.stdout)
@@ -48,7 +51,7 @@ def main():
   revision=a['revision'];attempt=int(a.get('attempt',1));assert re.fullmatch('[0-9a-f]{40}',revision) and 1<=attempt<=99
   remote.extend(['/root/ubx-ep16-urma-'+revision[:12],f'bs512-full-nda32p5-urma-{attempt}'])
  win=Path(os.environ.get('WINDIR','C:/Windows'))/'System32/OpenSSH/ssh.exe';ssh=str(win) if win.exists() else shutil.which('ssh')
- r=subprocess.run([ssh,'-o','BatchMode=yes','-o','ConnectTimeout=12','-o','StrictHostKeyChecking=yes',host,shlex.join(remote)],input=REMOTE.encode(),capture_output=True,timeout=60)
+ r=subprocess.run([ssh,'-o','BatchMode=yes','-o','ConnectTimeout=12','-o','StrictHostKeyChecking=yes',host,shlex.join(remote)],input=REMOTE.encode(),capture_output=True,timeout=75)
  Path('urma-ep16-occupancy.green.log').write_bytes(r.stdout+r.stderr);assert r.returncode==0
  row=json.loads(r.stdout)
  if a.get('compact'):

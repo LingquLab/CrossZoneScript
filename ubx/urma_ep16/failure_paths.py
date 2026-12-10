@@ -42,7 +42,7 @@ print(json.dumps({'wait_paths':dict(wait_paths),'wait_masks':dict(wait_masks),'w
 def main():
  p=argparse.ArgumentParser();p.add_argument('--args-file',type=Path,required=True);a=json.loads(p.parse_args().args_file.read_text(encoding='utf-8'))
  revision=a['revision'];assert re.fullmatch('[a-f0-9]{40}',revision);attempt=int(a.get('attempt',1))
- host=a['host'];assert host=='root@90.90.93.184'
+ host=a['host'];assert host in ('root@90.90.93.184','root@90.90.93.84')
  win=Path(os.environ.get('WINDIR','C:/Windows'))/'System32/OpenSSH/ssh.exe';ssh=str(win) if win.exists() else shutil.which('ssh')
  command=['python3','-','/root/ubx-ep16-urma-'+revision[:12],f'bs512-full-nda32p5-urma-{attempt}']
  r=subprocess.run([ssh,'-o','BatchMode=yes','-o','ConnectTimeout=12','-o','StrictHostKeyChecking=yes',host,shlex.join(command)],input=REMOTE.encode(),capture_output=True,timeout=45)
