@@ -13,18 +13,31 @@ def nda_selected(source,token):
   peers=[routes[(source*512+t)*8+k]//24 for k in range(8)]
   before=count;count+=any(source//4!=p//4 and ((source^p)&2) for p in peers)
  return count*65//200>before*65//200
+def classify(dest,source,token):
+ if source==dest:return 'source_local_mem'
+ if source//4==dest//4 or not((source^dest)&2):return 'source_urma_direct'
+ if nda_selected(source,token):return 'nda'
+ return 'relay_mem_fullmesh_second' if not(token&1) else 'relay_mem_clos_second'
 paths=collections.Counter();offsets=collections.Counter();examples=[];total=0
+wait_paths=collections.Counter();wait_masks=collections.Counter();wait_examples=[]
 for file in sorted(case.glob('rank*/failure-round0.json')):
  row=json.loads(file.read_bytes());dest=row['rank'];fields=row.get('output_fields',{});total+=fields.get('hidden_bad_rows',0)
  for item in fields.get('first',[]):
   expert,source,token=item['expected_identity'];assert expert//24==dest
-  if source==dest:path='source_local_mem'
-  elif source//4==dest//4 or not((source^dest)&2):path='source_urma_direct'
-  elif nda_selected(source,token):path='nda'
-  else:path='relay_mem_fullmesh_second' if not(token&1) else 'relay_mem_clos_second'
+  path=classify(dest,source,token)
   paths[path]+=1;offsets[str(item['first_byte'][0])]+=1
   if len(examples)<8:examples.append([dest,source,token,path,*item['first_byte']])
-print(json.dumps({'hidden_bad_rows':total,'retained_samples':sum(paths.values()),'paths':dict(paths),'offsets':dict(offsets),'examples':examples},separators=(',',':')))
+ for record in row.get('urma_wait_timeouts',[]):
+  if record[2]!=1:continue
+  source,local_expert=record[8],record[9];own=routes[source*512*8:(source+1)*512*8]
+  prefix=sum(dest*24<=expert<dest*24+local_expert for expert in own)
+  ordinal=record[7]-source*512*8-prefix
+  hits=[(position//8,position%8) for position,expert in enumerate(own) if expert==dest*24+local_expert]
+  assert 0<=ordinal<len(hits)
+  token,lane=hits[ordinal];path=classify(dest,source,token)
+  wait_paths[path]+=1;wait_masks[str(record[10])]+=1
+  if len(wait_examples)<4:wait_examples.append({'rank':dest,'epoch':record[1],'source':source,'token':token,'expert':local_expert,'path':path,'covered_mask':record[10]})
+print(json.dumps({'wait_paths':dict(wait_paths),'wait_masks':dict(wait_masks),'wait_examples':wait_examples,'hidden_bad_rows':total,'retained_samples':sum(paths.values()),'paths':dict(paths),'offsets':dict(offsets),'examples':examples},separators=(',',':')))
 '''
 def main():
  p=argparse.ArgumentParser();p.add_argument('--args-file',type=Path,required=True);a=json.loads(p.parse_args().args_file.read_text(encoding='utf-8'))
