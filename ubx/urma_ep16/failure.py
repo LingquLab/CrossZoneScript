@@ -41,6 +41,7 @@ for file in sorted(case.glob('rank*/failure-round*.json')):
   'abort_after_batch':row['abort_after_batch'],'core_status_counts':dict(collections.Counter(str(p[2]) for p in cores)),
   'invalid_core_count':len(invalid),'first_invalid_cores':invalid[:4]}
  item=validation[file.parent.name]
+ if 'output_fields' in row:item['output_fields']=row['output_fields']
  if 'urma_cqe_errors' in row:
   errors=row['urma_cqe_errors']
   item['urma_cqe_error_count']=len(errors)

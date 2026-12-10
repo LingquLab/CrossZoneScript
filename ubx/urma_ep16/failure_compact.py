@@ -26,7 +26,11 @@ def main():
   occupancy=[dict(busy=[d['device'] for d in status[k]['devices'] if d['state']=='busy'],
    unknown=[d['device'] for d in status[k]['devices'] if d['state']=='unknown']) for k in ('first','second')],
   cleanup=status.get('retained_cleanup'))
- text=json.dumps(output,separators=(',',':'));assert len(text.encode())<3000
+ field_rows=[dict(rank=int(name[4:]),**r['output_fields']) for name,r in sorted(rows.items()) if 'output_fields' in r]
+ if field_rows:
+  output['output_field_totals']={k:sum(r[k] for r in field_rows) for k in ('rows','hidden_bad_rows','weights_bad_rows','identity_bad_rows')}
+  output['first_rank_output_fields']=field_rows[0]
+ text=json.dumps(output,separators=(',',':'));assert len(text.encode())<3800
  print(text)
 
 
