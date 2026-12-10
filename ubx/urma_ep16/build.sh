@@ -59,7 +59,9 @@ if [ "$build_mode" = full ]; then
  phase=fixtures
  python3 "$root/source/dispatch/dispatch-release/testcase/generate_cases.py" --mode ep16 --output "$root/fixtures"
 else
- cmake --build "$root/dispatch-build" --target ubx_dispatch_ep16_urma_sge_probe -j8
+ cmake --build "$root/dispatch-build" --target ubx_dispatch_ep16_urma_sge_probe ubx_dispatch_hardware_ep16 -j8
+ phase=fixtures
+ python3 "$root/source/dispatch/dispatch-release/testcase/generate_cases.py" --mode ep16 --output "$root/fixtures"
 fi
 printf '%s\n' "$revision" > "$root/build-revision"
 phase=complete
