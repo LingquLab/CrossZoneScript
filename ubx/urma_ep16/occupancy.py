@@ -42,7 +42,7 @@ print(json.dumps(row))
 '''
 def main():
  p=argparse.ArgumentParser();p.add_argument('--args-file',type=Path,required=True);a=json.loads(p.parse_args().args_file.read_text(encoding='utf-8'))
- host=a.get('host','root@90.90.93.188');assert host in ('root@90.90.93.188','root@90.90.93.84')
+ host=a.get('host','root@90.90.93.188');assert host in ('root@90.90.93.188','root@90.90.93.84','root@90.90.93.184')
  remote=['python3','-']
  if 'revision' in a:
   revision=a['revision'];attempt=int(a.get('attempt',1));assert re.fullmatch('[0-9a-f]{40}',revision) and 1<=attempt<=99
@@ -50,5 +50,15 @@ def main():
  win=Path(os.environ.get('WINDIR','C:/Windows'))/'System32/OpenSSH/ssh.exe';ssh=str(win) if win.exists() else shutil.which('ssh')
  r=subprocess.run([ssh,'-o','BatchMode=yes','-o','ConnectTimeout=12','-o','StrictHostKeyChecking=yes',host,shlex.join(remote)],input=REMOTE.encode(),capture_output=True,timeout=60)
  Path('urma-ep16-occupancy.green.log').write_bytes(r.stdout+r.stderr);assert r.returncode==0
- print(json.dumps(json.loads(r.stdout),separators=(',',':')))
+ row=json.loads(r.stdout)
+ if a.get('compact'):
+  processes={}
+  for chain in row['second']['chains']:
+   for p in chain:
+    if p['pid'] not in processes:processes[p['pid']]=p
+  row={'samples':[{ 'busy':[[d['device'],d.get('pids',[])] for d in row[key]['devices'] if d['state']=='busy'],
+    'unknown':[d['device'] for d in row[key]['devices'] if d['state']=='unknown']} for key in ('first','second')],
+    'processes':list(processes.values())[:10],'process_count':len(processes),'phase':row.get('retained_phase')}
+ text=json.dumps(row,separators=(',',':'));assert not a.get('compact') or len(text.encode())<3000
+ print(text)
 if __name__=='__main__':main()
