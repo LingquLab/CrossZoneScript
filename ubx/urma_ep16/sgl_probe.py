@@ -12,7 +12,14 @@ from control_plane import Gate,Handler,Server
 run=str(port);server=Server(('127.0.0.1',port),Handler);server.gate=Gate(run,nodes=16)
 thread=threading.Thread(target=server.serve_forever,daemon=True);thread.start()
 env=os.environ.copy();env['TILEXR_ENABLE_IPC']='1';env['TILEXR_ENABLE_UDMA']='1';env['TILEXR_UDMA_USE_PEER_MEM']='0'
-env['TILEXR_UDMA_ROOTINFO_PATH']='/root/ubx-ep16-urma-84-topology/same_zone_across_4p-rootinfo.json'
+rootinfo_candidates=[
+  '/root/ubx-ep16-urma-184-topology/same_zone_across_4p-rootinfo.json',
+  '/root/ubx-ep16-urma-84-topology/same_zone_across_4p-rootinfo.json',
+  '/root/ubx-urma-bandwidth-397a33d9c9fe/same_zone_across_4p-rootinfo.json',
+]
+rootinfo=next((p for p in rootinfo_candidates if pathlib.Path(p).is_file()),None)
+assert rootinfo,rootinfo_candidates
+env['TILEXR_UDMA_ROOTINFO_PATH']=rootinfo
 env['TILEXR_UDMA_QP_ROUTE_SPEC']=','.join(['port_count:4','port_count:4','local_peer_xor:1','local_peer_xor:2','local_peer_xor:3']*4)
 env['TILEXR_COMM_ID']='127.0.0.1:'+str(port+40)
 workers=[]
@@ -38,7 +45,7 @@ def main():
     parser=argparse.ArgumentParser();parser.add_argument('--args-file',type=Path,required=True)
     args=json.loads(parser.parse_args().args_file.read_text(encoding='utf-8'))
     revision=args['revision'];assert re.fullmatch('[a-f0-9]{40}',revision)
-    host=args.get('host','root@90.90.93.84');assert host.endswith('.84')
+    host=args.get('host','root@90.90.93.84');assert host in ('root@90.90.93.84','root@90.90.93.184')
     root='/root/ubx-ep16-urma-'+revision[:12]
     win=Path(os.environ.get('WINDIR','C:/Windows'))/'System32/OpenSSH/ssh.exe'
     ssh=str(win) if win.exists() else shutil.which('ssh')
