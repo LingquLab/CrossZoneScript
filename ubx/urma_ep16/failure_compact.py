@@ -1,7 +1,7 @@
 """Read saved failure and current occupancy; retain full evidence locally and export a compact summary."""
 import collections,contextlib,io,json
 from pathlib import Path
-import failure,occupancy
+import failure,occupancy,runtime_failure
 
 
 def capture(module):
@@ -30,7 +30,11 @@ def main():
  if field_rows:
   output['output_field_totals']={k:sum(r[k] for r in field_rows) for k in ('rows','hidden_bad_rows','weights_bad_rows','identity_bad_rows')}
   output['first_rank_output_fields']=field_rows[0]
- text=json.dumps(output,separators=(',',':'));assert len(text.encode())<3800
+ if any('507046' in message for message in output['worker_error_patterns']):
+  runtime=capture(runtime_failure)
+  output['runtime']={'matching_worker_plogs':runtime['matching_worker_plogs'],
+   'plogs':[dict(file=row['file'],errors=row['errors'][:6]) for row in runtime['plogs'][:1]]}
+ text=json.dumps(output,separators=(',',':'));assert len(text.encode())<6500
  print(text)
 
 
