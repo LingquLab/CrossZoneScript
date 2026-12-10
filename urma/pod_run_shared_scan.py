@@ -66,6 +66,9 @@ def read(node):
  root=pathlib.Path(records[node]['output'])
  allowed=pathlib.Path(cfg['root_prefix'])/cfg['revision'][:12]/'results/watch'/run
  assert root.is_relative_to(allowed),'UNEXPECTED_LOG_ROOT'
+ qps=data['cases'][data['attempts'][-1]['cases'][0]]['qps']
+ assert re.fullmatch(r'\d+:\d+',qps),'UNEXPECTED_QP_GROUP'
+ root=root/'batches'/('qp'+qps.replace(':','_'))
  body=r"""import json,pathlib,re
 root=pathlib.Path(ROOT);rows=[]
 for rank in RANKS:
