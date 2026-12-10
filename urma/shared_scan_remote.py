@@ -24,15 +24,45 @@ def main():
     passed = json.loads((CANARY / 'canary-run.json').read_text())
     assert passed['status'] == 'PASS' and passed['cases_passed'] == 1 and passed['cleanup_confirmed'], 'SHARED_CANARY_NOT_VALIDATED'
     assert passed['deployment_id'] == '9b08a18f05f9d8f2ff7320c29eb2c799c53b26af1af55073f292c5ef819d8d85'
-    assert not HOME.exists(), 'READ_EXISTING_SHARED_SCAN_BEFORE_REPLAY'
-    HOME.mkdir()
+    if CONFIG.get('watch_only'):
+        assert HOME.is_dir(), 'PREPARED_SCAN_MISSING'
+    else:
+        assert not HOME.exists(), 'READ_EXISTING_SHARED_SCAN_BEFORE_REPLAY'
+        HOME.mkdir()
     lock = os.open(HOME / 'watch.lock', os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
     os.write(lock, str(os.getpid()).encode())
     os.close(lock)
     try:
-        return execute(passed)
+        return resume_waiting() if CONFIG.get('watch_only') else execute(passed)
     finally:
         (HOME / 'watch.lock').unlink(missing_ok=True)
+
+
+def verify_artifacts(transport, prepared):
+    root = CANARY / 'suites/589a3af5ca92'
+    artifacts = prepared['artifacts']
+    assert any(a['name'] == 'python3' for a in artifacts), 'VALIDATED_ALIAS_MISSING'
+
+    def verify(node):
+        body = '''import hashlib,json,pathlib
+root=pathlib.Path(ROOT)
+for a in ARTIFACTS:
+ assert hashlib.sha256((root/'build/urma_sgl'/a['name']).read_bytes()).hexdigest()==a['sha256'],'VALIDATED_BINARY_CHANGED'
+for name,expected in OVERLAY.items():
+ assert hashlib.sha256((root/'source/tools/urma_coalesce_bench'/name).read_bytes()).hexdigest()==expected,'VALIDATED_SOURCE_CHANGED'
+for a in SDK:
+ assert hashlib.sha256((root/a['path']).read_bytes()).hexdigest()==a['sha256'],'SDK_CHANGED'
+print(json.dumps(dict(node=NODE,status='PASS',npu_test_run=False)))
+'''
+        fields = dict(ROOT=str(root), NODE=node, ARTIFACTS=artifacts,
+                      OVERLAY=prepared['overlay_files_sha256'], SDK=prepared['sdk_artifacts'])
+        return transport.call(node, '\n'.join(k + '=' + repr(v) for k, v in fields.items()) + '\n' + body, 60, 'verify-shared-reuse')
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+        nodes = list(pool.map(verify, range(8)))
+    verified = all(r.get('status') == 'PASS' and r.get('transport_exit') == 0 for r in nodes)
+    assert verified, 'ARTIFACT_VERIFICATION_FAILED'
+    return nodes
 
 
 def execute(passed):
@@ -57,30 +87,9 @@ def execute(passed):
     from pod_transport import PodTransport
     from pod_run_grouped_nightly import main as run_controller
     transport = PodTransport(cfg, HOME / 'transport')
-    root = CANARY / 'suites/589a3af5ca92'
     artifacts = prepared['artifacts']
-    assert any(a['name'] == 'python3' for a in artifacts), 'VALIDATED_ALIAS_MISSING'
-
-    def verify(node):
-        body = '''import hashlib,json,pathlib
-root=pathlib.Path(ROOT)
-for a in ARTIFACTS:
- assert hashlib.sha256((root/'build/urma_sgl'/a['name']).read_bytes()).hexdigest()==a['sha256'],'VALIDATED_BINARY_CHANGED'
-for name,expected in OVERLAY.items():
- assert hashlib.sha256((root/'source/tools/urma_coalesce_bench'/name).read_bytes()).hexdigest()==expected,'VALIDATED_SOURCE_CHANGED'
-for a in SDK:
- assert hashlib.sha256((root/a['path']).read_bytes()).hexdigest()==a['sha256'],'SDK_CHANGED'
-print(json.dumps(dict(node=NODE,status='PASS',npu_test_run=False)))
-'''
-        fields = dict(ROOT=str(root), NODE=node, ARTIFACTS=artifacts,
-                      OVERLAY=prepared['overlay_files_sha256'], SDK=prepared['sdk_artifacts'])
-        return transport.call(node, '\n'.join(k + '=' + repr(v) for k, v in fields.items()) + '\n' + body, 60, 'verify-shared-reuse')
-
-    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
-        nodes = list(pool.map(verify, range(8)))
-    verified = all(r.get('status') == 'PASS' and r.get('transport_exit') == 0 for r in nodes)
-    (HOME / 'setup.json').write_text(json.dumps(dict(status='VERIFIED' if verified else 'FAIL', nodes=nodes, npu_test_run=False), indent=2))
-    assert verified, 'ARTIFACT_VERIFICATION_FAILED'
+    nodes = verify_artifacts(transport, prepared)
+    (HOME / 'setup.json').write_text(json.dumps(dict(status='VERIFIED', nodes=nodes, npu_test_run=False), indent=2))
     identity = dict(canary_deployment_id=passed['deployment_id'], source_tree_sha256=prepared['source_tree_sha256'],
                     overlay_files_sha256=prepared['overlay_files_sha256'], artifacts=artifacts, sdk_artifacts=prepared['sdk_artifacts'],
                     controller_sha256={n: hashlib.sha256(t.encode()).hexdigest() for n, t in FILES.items()},
@@ -96,7 +105,48 @@ print(json.dumps(dict(node=NODE,status='PASS',npu_test_run=False)))
     (stage / 'summary.json').write_text(json.dumps(dict(status='PASS', revision=cfg['revision'], runtime='host',
         nodes=[dict(node=n, artifacts=artifacts) for n in range(8)])))
 
-    body = FILES['remote_dispatch_control.py']
+    return watch_and_run(cfg, baseline_data, old_cases, run_controller, transport, FILES['remote_dispatch_control.py'])
+
+
+def load_waiting_scan():
+    assert not (HOME / 'latest.json').exists(), 'SCAN_ALREADY_LAUNCHED_INSPECT_ONLY'
+    assert not list((HOME / 'state').glob('dispatch-nightly-*')), 'EXECUTION_STATE_ALREADY_EXISTS'
+    manifest = json.loads((HOME / 'MANIFEST.json').read_text())
+    cfg = json.loads((HOME / 'cluster.json').read_text())
+    assert manifest['canary_deployment_id'] == '9b08a18f05f9d8f2ff7320c29eb2c799c53b26af1af55073f292c5ef819d8d85'
+    assert manifest['deployment_id'] == cfg['deployment_id']
+    identity = {k: v for k, v in manifest.items() if k not in ('deployment_id', 'split_summary_sha256')}
+    assert hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest() == cfg['deployment_id'], 'MANIFEST_IDENTITY_CHANGED'
+    assert cfg['implementation'] == 'shared-urma-mem-ring8'
+    assert len(set(cfg['selected_case_names'])) == 108 and cfg['selected_case_names'] == manifest['selected_case_names']
+    assert cfg['batch_window_seconds'] == 570 and cfg['cooldown_seconds'] == 60 and cfg['batch_size'] == 108
+    assert cfg['root_prefix'] == str(CANARY / 'suites') + '/' and 'resume_run_id' not in cfg
+    for name, expected in manifest['controller_sha256'].items():
+        assert Path(name).name == name
+        assert hashlib.sha256((HOME / 'controller' / name).read_bytes()).hexdigest() == expected, 'PREPARED_CONTROLLER_CHANGED'
+    admission = json.loads((HOME / 'admission.json').read_text())
+    assert admission['status'] == 'WAITING_STABLE_IDLE' and admission['required_idle_seconds'] == 60
+    return cfg, manifest
+
+
+def resume_waiting():
+    cfg, manifest = load_waiting_scan()
+    baseline = BASE / 'mem32-bulk/state/dispatch-nightly-pod94-mem32-bulk-20261209T111649Z-d73f95/summary.json'
+    assert hashlib.sha256(baseline.read_bytes()).hexdigest() == manifest['split_summary_sha256'], 'SPLIT_COMPARISON_CHANGED'
+    baseline_data = json.loads(baseline.read_text())
+    old_cases = {n: baseline_data['cases'][n] for n in cfg['selected_case_names']}
+    sys.path.insert(0, str(HOME / 'controller'))
+    from pod_transport import PodTransport
+    from pod_run_grouped_nightly import main as run_controller
+    transport = PodTransport(cfg, HOME / 'transport')
+    verify_artifacts(transport, manifest)
+    body = (HOME / 'controller/remote_dispatch_control.py').read_text()
+    return watch_and_run(cfg, baseline_data, old_cases, run_controller, transport, body)
+
+
+def watch_and_run(cfg, baseline_data, old_cases, run_controller, transport, body):
+    state = HOME / 'state'
+    deployment = cfg['deployment_id']
     end = time.monotonic() + 900
     idle_since = None
     probe = 'shared-scan-idle-' + uuid.uuid4().hex[:12]

@@ -47,6 +47,12 @@ def main(args):
     if args.get('inspect'):
         print(json.dumps(transport.call(0, INSPECT, 60, 'read-shared-scan')))
         return 0
+    if args.get('watch_only'):
+        source = 'CONFIG=' + repr(dict(watch_only=True)) + '\n' + Path(__file__).with_name('shared_scan_remote.py').read_text()
+        row = transport.call(0, source, 2200, 'watch-prepared-shared-scan')
+        (work / 'summary.json').write_text(json.dumps(row, indent=2))
+        print(json.dumps(row))
+        return 0 if row.get('transport_exit') == 0 and row.get('status') in ('PASS', 'WAITING_IDLE_WINDOW_ENDED', 'STOP_REQUESTED') else 2
     assert re.fullmatch('[0-9a-f]{40}', args['controller_revision'])
     selected = [c for c in json.loads(Path(__file__).with_name('nightly_cases.json').read_text())['cases'] if c['phase'] == 'ratio']
     assert len(selected) == 108 and len({c['name'] for c in selected}) == 108
