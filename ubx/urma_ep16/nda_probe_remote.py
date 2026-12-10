@@ -1,0 +1,120 @@
+"""Collect clock-aligned NDA length comparisons with fresh workers and QPs per case.
+
+Only child PIDs created here may be terminated. Raw SQ, CQ and payload bytes stay
+on the target; stdout reports checks and bounded numeric examples.
+"""
+from contextlib import ExitStack
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import socket
+import subprocess
+import sys
+import threading
+import time
+from types import SimpleNamespace
+
+
+def occupants(device):
+    result=subprocess.run(['npu-smi','info','-t','proc-mem','-i',str(device)],capture_output=True,text=True,timeout=12)
+    assert result.returncode==0 and re.search(rf'NPU ID\s*:\s*{device}\b',result.stdout)
+    pids={int(p) for p in re.findall(r'Process id\s*:\s*(\d+)',result.stdout,re.I)}
+    assert pids or 'No process in device' in result.stdout
+    return pids
+
+
+def assert_idle():
+    from concurrent.futures import ThreadPoolExecutor
+    for _ in range(2):
+        with ThreadPoolExecutor(max_workers=8) as pool:rows=list(pool.map(occupants,range(16)))
+        assert not any(rows),'probe requires idle devices; no unrelated process was stopped'
+        time.sleep(.5)
+
+
+def port_set():
+    for port in range(19000,44000,359):
+        held=[]
+        try:
+            for offset in (0,208):
+                probe=socket.socket();held.append(probe);probe.bind(('127.0.0.1',port+offset))
+            return port
+        except OSError:pass
+        finally:
+            for probe in held:probe.close()
+    raise RuntimeError('no coordination port pair')
+
+
+def main():
+    root=Path(sys.argv[1]);revision=sys.argv[2];attempt=int(sys.argv[3]);config=json.loads(sys.argv[4])
+    assert (root/'build-revision').read_text().strip()==revision
+    assert (root/'build-status.txt').read_text().strip()=='complete 0'
+    build=root/'dispatch-build';binary=build/'ubx_nda_length_probe';elf=build/'ubx_nda_length_probe.o'
+    assert binary.is_file() and elf.is_file()
+    out=root/f'nda-length-probe-{attempt}';out.mkdir()
+    # The retained eight-card HCCL timeout does not establish this 16-card path.
+    qualification=Path(config['qualification']);record=json.loads(qualification.read_bytes())
+    assert record['identity']['host']=='90.90.93.79' and record['timed_out'] and record['success_rows']==0
+    assert_idle()
+    hardware=root/'source/dispatch/dispatch-release/tests/hardware';sys.path.insert(0,str(hardware))
+    from clock_calibration import calibrate_local
+    from control_plane import Gate,Handler,Server
+    nics=[f'hrn5_{rank//2}' for rank in range(16)]
+    assert all((Path('/sys/class/infiniband')/nic).exists() for nic in set(nics))
+    env=os.environ.copy();env.update(TILEXR_RDMA_MODE='aiv',TILEXR_RDMA_DMA_MODE='indep_ub',TILEXR_RDMA_DB_MODE='hard')
+    env.update(TILEXR_ENABLE_IPC='1',TILEXR_ENABLE_UDMA='0',TILEXR_UDMA_USE_PEER_MEM='0')
+    env.pop('ASCEND_VISIBLE_DEVICES',None);env.pop('ASCEND_RT_VISIBLE_DEVICES',None)
+    # Clock calibration uses the retained diagnostics library and RootInfo only.
+    os.environ['TILEXR_UDMA_ROOTINFO_PATH']=config['rootinfo']
+    os.environ['TILEXR_UDMA_QP_ROUTE_SPEC']=','.join(['port_count:4','port_count:4','local_peer_xor:1','local_peer_xor:2','local_peer_xor:3']*4)
+    calibration=SimpleNamespace(output=out,build=build,clock_install=Path(config['clock_install']),devices=list(range(16)),port=port_set())
+    calibrate_local(calibration,nics)
+    assert_idle()
+    cases=config.get('cases',[[0,3776,1],[0,3808,1],[0,4064,1],[0,4096,1],[1,3776,1],[2,3808,1]])
+    assert 1<=len(cases)<=8
+    reports=[]
+    for mode,length,count in cases:
+        assert (mode,length) in ((0,3776),(0,3808),(0,4064),(0,4096),(1,3776),(2,3808)) and 1<=count<=64
+        case=out/f'mode{mode}-bytes{length}-count{count}';case.mkdir();port=port_set()
+        with Server(('127.0.0.1',port),Handler) as server,ExitStack() as files:
+            server.gate=Gate(str(port),nodes=16)
+            thread=threading.Thread(target=server.serve_forever,daemon=True);thread.start();workers=[]
+            try:
+                for rank in range(16):
+                    directory=case/f'rank{rank}';directory.mkdir();log=files.enter_context((directory/'worker.log').open('wb'))
+                    worker_env=env.copy();worker_env['TILEXR_RDMA_DEVICE']=nics[rank]
+                    command=[binary,rank,rank,port,elf,mode,length,count,directory,
+                             calibration.clock_models/f'local{rank}.model',calibration.clock_kernel,1000000000]
+                    workers.append(subprocess.Popen(list(map(str,command)),stdout=log,stderr=subprocess.STDOUT,env=worker_env))
+                deadline=time.monotonic()+85
+                while any(w.poll() is None for w in workers):
+                    if any(w.poll() not in (None,0,10) for w in workers):raise RuntimeError('probe worker setup or collection failed')
+                    if time.monotonic()>deadline:raise TimeoutError('probe worker deadline')
+                    time.sleep(.2)
+                statuses=[w.returncode for w in workers];assert all(s in (0,10) for s in statuses)
+                rows=[json.loads((case/f'rank{rank}/result.json').read_text()) for rank in range(16)]
+                assert all(r['clock_aligned'] and len(r['queues'])==24 for r in rows)
+                summary=dict(mode=mode,bytes=length,count=count,passed=all(r['passed'] for r in rows),
+                             cq_ok=sum(q['post']==q['wait']==q['state_error']==0 for r in rows for q in r['queues']),queues=384,
+                             **{key:sum(r[key] for r in rows) for key in ('wire_bad','data_bad','guard_bad','source_bad')})
+                bad=[dict(rank=r['rank'],**q) for r in rows for q in r['queues'] if q['post'] or q['wait'] or q['wire_bad'] or q['data_bad'] or q['guard_bad']]
+                summary['examples']=bad[:3];reports.append(summary)
+                (case/'summary.json').write_text(json.dumps(summary))
+            finally:
+                server.gate.abort('probe case ended')
+                for worker in workers:
+                    if worker.poll() is None:worker.terminate()
+                for worker in workers:
+                    try:worker.wait(timeout=5)
+                    except subprocess.TimeoutExpired:worker.kill();worker.wait(timeout=5)
+                server.shutdown();thread.join(timeout=5)
+        # Never reuse a failed QP. Its process exited before the next case starts.
+        assert_idle()
+    result=dict(collection_complete=True,passed=all(r['passed'] for r in reports),revision=revision,host='root@90.90.93.79',
+                clock_aligned=True,qualification_status='not_covered_retained_8card_timeout',cases=reports,evidence=str(out),
+                executable_sha256=hashlib.sha256(binary.read_bytes()).hexdigest(),kernel_sha256=hashlib.sha256(elf.read_bytes()).hexdigest())
+    (out/'summary.json').write_text(json.dumps(result));print(json.dumps(result,separators=(',',':')))
+
+
+if __name__=='__main__':main()

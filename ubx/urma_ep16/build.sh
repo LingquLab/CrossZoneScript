@@ -34,7 +34,7 @@ printf 'CANN environment %s, ASCEND_HOME_PATH=%s\n' "$cann_env" "$ASCEND_HOME_PA
 # A build uses no NPU; a new host may still be locating its qualification.
 # The test runner must require a matching retained record before any NPU launch.
 if [ -n "$qualification" ]; then test -s "$qualification"; fi
-if [ "$build_mode" = full ]; then
+if [ "$build_mode" = full ] || [ "$build_mode" = nda-probe ]; then
  test -s "$deps/clock-source/.ubx-clock-revision"
  test -s "$deps/clock-install/include/tilexr_straggler.h"
 fi
@@ -47,16 +47,20 @@ phase=runtime-build
 cmake --build "$root/runtime-build" -j8
 cmake --install "$root/runtime-build"
 phase=dispatch-configure
+probe_options=()
+if [ "$build_mode" = nda-probe ]; then probe_options=(-DUBX_BUILD_NDA_PROBE=ON); fi
 clock_options=(-DUBX_BUILD_CLOCK_CALIBRATOR=OFF)
-if [ "$build_mode" = full ]; then
+if [ "$build_mode" = full ] || [ "$build_mode" = nda-probe ]; then
  clock_options=(-DUBX_BUILD_CLOCK_CALIBRATOR=ON
   -DUBX_CLOCK_TILEXR_SOURCE="$deps/clock-source" -DUBX_CLOCK_TILEXR_INSTALL="$deps/clock-install")
 fi
 cmake -S "$root/source/dispatch/dispatch-release" -B "$root/dispatch-build" \
  -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF -DUBX_EP_SIZE=16 -DUBX_BUILD_HARDWARE_TESTS=ON \
- -DTILEXR_INSTALL="$root/runtime-install" -DUBX_EP16_TAIL_DIAGNOSTICS="$tail_diagnostics" "${clock_options[@]}"
+ -DTILEXR_INSTALL="$root/runtime-install" -DUBX_EP16_TAIL_DIAGNOSTICS="$tail_diagnostics" "${clock_options[@]}" "${probe_options[@]}"
 phase=dispatch-build
-if [ "$build_mode" = full ]; then
+if [ "$build_mode" = nda-probe ]; then
+ cmake --build "$root/dispatch-build" --target ubx_nda_length_probe ubx_clock_calibrate ubx_clock_wait_kernel -j8
+elif [ "$build_mode" = full ]; then
  cmake --build "$root/dispatch-build" -j8
  phase=fixtures
  python3 "$root/source/dispatch/dispatch-release/testcase/generate_cases.py" --mode ep16 --output "$root/fixtures"

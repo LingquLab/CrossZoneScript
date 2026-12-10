@@ -13,6 +13,8 @@ def main():
  deps=args.get('deps',DEPS)
  qualification=args.get('qualification','/root/ubx-hccl-qualification/839f2fe249db2e7dab67/record.json')
  probe_only=args.get('probe_only',False);assert isinstance(probe_only,bool)
+ nda_probe=args.get('nda_probe',False);assert isinstance(nda_probe,bool)
+ build_mode='nda-probe' if nda_probe else ('probe' if probe_only else 'full')
  tail_diagnostics=args.get('tail_diagnostics',False);assert isinstance(tail_diagnostics,bool)
  tail_mode='ON' if tail_diagnostics else 'OFF'
  root='/root/ubx-ep16-urma-'+revision[:12]
@@ -57,6 +59,6 @@ def main():
   digest=hashlib.sha256(bundle.read_bytes()).hexdigest()
   remote(['mkdir','-p',root]);call([scp,*OPTIONS,str(bundle),host+':'+root+'/bundle.tar'],240)
   script=Path(__file__).with_name('build.sh').read_bytes().replace(b'\r\n',b'\n')
-  remote(['bash','-s','--',root,revision,digest,deps,qualification,'probe' if probe_only else 'full',tail_mode],1400,script)
+  remote(['bash','-s','--',root,revision,digest,deps,qualification,build_mode,tail_mode],1400,script)
  print(json.dumps(dict(built=True,revision=revision,root=root,host=host,tail_diagnostics=tail_diagnostics)))
 if __name__=='__main__':main()
