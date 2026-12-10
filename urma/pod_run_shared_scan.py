@@ -49,11 +49,50 @@ for p in (home/'logs').glob('*.log'):
 print(json.dumps(report))
 '''
 
+INIT_INSPECT = r'''
+import concurrent.futures,json,pathlib,re,sys
+home=pathlib.Path('/opt/tilexr-comm-nightly-86d5/shared-core-scan')
+cfg=json.loads((home/'cluster.json').read_text())
+latest=json.loads((home/'latest.json').read_text());run=latest['run_id']
+assert run=='pod94-shared-scan-20261210T021129Z-42c110','INSPECTED_RUN_CHANGED'
+data=json.loads((home/'state'/('dispatch-nightly-'+run)/'summary.json').read_text())
+assert data['status']=='BLOCKED' and data['npu_may_be_active'] is False
+assert len(data['cleanup'])==8 and all(r.get('status')=='PASS' and r.get('owned_remaining')==0 for r in data['cleanup'])
+sys.path.insert(0,str(home/'controller'))
+from pod_transport import PodTransport
+transport=PodTransport(cfg,home/'transport')
+records={r['node']:r for r in data['attempts'][-1]['nodes']}
+def read(node):
+ root=pathlib.Path(records[node]['output'])
+ allowed=pathlib.Path(cfg['root_prefix'])/cfg['revision'][:12]/'results/watch'/run
+ assert root.is_relative_to(allowed),'UNEXPECTED_LOG_ROOT'
+ body=r"""import json,pathlib,re
+root=pathlib.Path(ROOT);rows=[]
+for rank in RANKS:
+ p=root/('rank'+str(rank)+'.log');row=dict(rank=rank,exists=p.is_file())
+ if p.is_file():
+  size=p.stat().st_size
+  with p.open('rb') as f:
+   f.seek(max(0,size-262144));text=f.read().decode('utf-8','replace')
+  row.update(bytes=size,case_begins=text.count('URMA_DISPATCH_CASE_BEGIN'),batch_end='URMA_DISPATCH_BATCH_END' in text,
+   errors=[s[:240] for s in text.splitlines() if re.search(r'\bERROR\b|\bFAIL\b',s)][:8])
+ rows.append(row)
+print(json.dumps(dict(node=NODE,status='OBSERVED',npu_test_run=False,logs=rows)))
+"""
+ fields=dict(ROOT=str(root),RANKS=[node*8,node*8+1],NODE=node)
+ return transport.call(node,'\n'.join(k+'='+repr(v) for k,v in fields.items())+'\n'+body,40,'read-shared-init')
+with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:rows=list(pool.map(read,(0,4)))
+print(json.dumps(dict(scope='saved initialization logs only',run_id=run,npu_test_run=False,nodes=rows)))
+'''
+
 
 def main(args):
     work = Path.cwd() / 'shared-core-scan'
     work.mkdir(exist_ok=True)
     transport = PodTransport(args, work)
+    if args.get('inspect_init'):
+        print(json.dumps(transport.call(0, INIT_INSPECT, 75, 'read-shared-init-evidence')))
+        return 0
     if args.get('inspect'):
         report = dict(scope='saved scan state and green-local continuation errors only', npu_test_run=False)
         report['current'] = transport.call(0, INSPECT, 60, 'read-shared-scan')
