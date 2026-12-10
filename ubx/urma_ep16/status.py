@@ -25,7 +25,7 @@ cases=[]
 for phase in root.glob('bs512-*-phase.txt'):
  label=phase.name[:-10];case=root/label
  cases.append({'label':label,'phase':phase.read_text().strip(),'clocks':len(list((case/'clock-calibration').glob('local*.model'))),'workers':len(list(case.glob('rank*/worker.log'))),'summary':(case/'summary.json').exists()})
-print(json.dumps({'root_exists':root.exists(),'build':p.read_text().strip() if p.exists() else None,'build_errors':errors[-6:],'error_context':context,'active':dict(active),'cases':cases}))
+print(json.dumps({'root_exists':root.exists(),'build':p.read_text().strip() if p.exists() else None,'build_errors':errors[-6:],'log_tail':[compact(line) for line in lines[-16:]],'cann_env_exists':pathlib.Path('/usr/local/Ascend/cann-9.2.T101/set_env.sh').is_file(),'error_context':context,'active':dict(active),'cases':cases}))
 '''
 def main():
  p=argparse.ArgumentParser();p.add_argument('--args-file',type=Path,required=True);a=json.loads(p.parse_args().args_file.read_text(encoding='utf-8'))
