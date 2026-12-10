@@ -74,9 +74,13 @@ def main():
     cases=config.get('cases',[[0,3776,1],[0,3808,1],[0,4064,1],[0,4096,1],[1,3776,1],[2,3808,1]])
     assert 1<=len(cases)<=8
     reports=[]
-    for mode,length,count in cases:
+    for case_spec in cases:
+        assert len(case_spec) in (3,4)
+        mode,length,count=case_spec[:3]
+        capture_before=case_spec[3] if len(case_spec)==4 else 1
+        assert capture_before in (0,1)
         assert (mode,length) in ((0,3776),(0,3808),(0,4064),(0,4096),(1,3776),(2,3808)) and 1<=count<=64
-        case=out/f'mode{mode}-bytes{length}-count{count}';case.mkdir();port=port_set()
+        case=out/f'mode{mode}-bytes{length}-count{count}-capture{capture_before}';case.mkdir();port=port_set()
         with Server(('127.0.0.1',port),Handler) as server,ExitStack() as files:
             server.gate=Gate(str(port),nodes=16)
             thread=threading.Thread(target=server.serve_forever,daemon=True);thread.start();workers=[]
@@ -85,7 +89,7 @@ def main():
                     directory=case/f'rank{rank}';directory.mkdir();log=files.enter_context((directory/'worker.log').open('wb'))
                     worker_env=env.copy();worker_env['TILEXR_RDMA_DEVICE']=nics[rank]
                     command=[binary,rank,rank,port,elf,mode,length,count,directory,
-                             calibration.clock_models/f'local{rank}.model',calibration.clock_kernel,1000000000]
+                             calibration.clock_models/f'local{rank}.model',calibration.clock_kernel,1000000000,capture_before]
                     workers.append(subprocess.Popen(list(map(str,command)),stdout=log,stderr=subprocess.STDOUT,env=worker_env))
                 deadline=time.monotonic()+85
                 while any(w.poll() is None for w in workers):
@@ -95,7 +99,7 @@ def main():
                 statuses=[w.returncode for w in workers];assert all(s in (0,10) for s in statuses)
                 rows=[json.loads((case/f'rank{rank}/result.json').read_text()) for rank in range(16)]
                 assert all(r['clock_aligned'] and len(r['queues'])==24 for r in rows)
-                summary=dict(mode=mode,bytes=length,count=count,passed=all(r['passed'] for r in rows),
+                summary=dict(mode=mode,bytes=length,count=count,capture_before=bool(capture_before),passed=all(r['passed'] for r in rows),
                              cq_ok=sum(q['post']==q['wait']==q['state_error']==0 for r in rows for q in r['queues']),queues=384,
                              **{key:sum(r[key] for r in rows) for key in ('wire_bad','data_bad','guard_bad','source_bad')})
                 bad=[dict(rank=r['rank'],**q) for r in rows for q in r['queues'] if q['post'] or q['wait'] or q['wire_bad'] or q['data_bad'] or q['guard_bad']]
