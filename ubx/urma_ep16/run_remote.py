@@ -86,6 +86,9 @@ def main():
  target84=host.endswith('.84');target184=host.endswith('.184')
  assert (root/'build-revision').read_text().strip()==revision
  assert (root/'build-status.txt').read_text().strip()=='complete 0'
+ tail_diagnostics=config.get('tail_diagnostics',False);assert isinstance(tail_diagnostics,bool)
+ saved_mode=(root/'build-tail-diagnostics').read_text().strip() if (root/'build-tail-diagnostics').exists() else 'OFF'
+ assert saved_mode==('ON' if tail_diagnostics else 'OFF'),'build diagnostic mode differs'
  if target184:
   previous=Path(config['clock_artifacts']);assert previous==Path('/root/ubx-ep32-source-00ed054.iNcRKRtv')
   clock_revision=(previous/'clock/.ubx-clock-revision').read_text().strip()
@@ -149,7 +152,7 @@ def main():
  for rank in range(16):
   rows=[json.loads(line) for line in (case/f'rank{rank}/rounds.jsonl').read_text().splitlines()]
   assert len(rows)==60 and all(r['verified'] for r in rows)
- row=dict(passed=True,revision=revision,host=host,bs=512,percent=percent,backend='urma-payload-plus-directed-nda' if percent else 'urma-payload-plus-mem-relay',
+ row=dict(passed=True,revision=revision,host=host,bs=512,percent=percent,tail_diagnostics=tail_diagnostics,backend='urma-payload-plus-directed-nda' if percent else 'urma-payload-plus-mem-relay',
   profile_mode='full',warmup=10,measured=50,clock_aligned=True,round_end_barrier=True,
   rank_mean_us=summary['rank_mean_us'],round_max_mean_us=summary['round_rank_max_mean_us'],
   round_max_p95_us=summary['round_rank_max_p95_us'],skew_us=summary['max_rank_start_skew_us'],

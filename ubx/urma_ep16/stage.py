@@ -13,6 +13,8 @@ def main():
  deps=args.get('deps',DEPS)
  qualification=args.get('qualification','/root/ubx-hccl-qualification/839f2fe249db2e7dab67/record.json')
  probe_only=args.get('probe_only',False);assert isinstance(probe_only,bool)
+ tail_diagnostics=args.get('tail_diagnostics',False);assert isinstance(tail_diagnostics,bool)
+ tail_mode='ON' if tail_diagnostics else 'OFF'
  root='/root/ubx-ep16-urma-'+revision[:12]
  win=Path(os.environ.get('WINDIR','C:/Windows'))/'System32/OpenSSH/ssh.exe'
  ssh=str(win) if win.exists() else shutil.which('ssh');scp=str(win.with_name('scp.exe')) if win.exists() else shutil.which('scp')
@@ -28,10 +30,12 @@ def main():
   if probe_only and args.get('resume_prerequisites',False) and state['status']=='prerequisites 1':
    digest=remote(['sha256sum',root+'/bundle.tar']).decode().split()[0]
    script=Path(__file__).with_name('build.sh').read_bytes().replace(b'\r\n',b'\n')
-   remote(['bash','-s','--',root,revision,digest,deps,qualification,'probe'],1400,script)
+   remote(['bash','-s','--',root,revision,digest,deps,qualification,'probe',tail_mode],1400,script)
    print(json.dumps(dict(built=True,revision=revision,root=root,host=host,resumed=True)));return
   assert state['status']=='complete 0','existing build must be inspected, not replayed'
   assert remote(['cat',root+'/build-revision']).decode().strip()==revision
+  saved_mode=remote(['python3','-c','import pathlib,sys;p=pathlib.Path(sys.argv[1]);print(p.read_text().strip() if p.exists() else "OFF")',root+'/build-tail-diagnostics']).decode().strip()
+  assert saved_mode==tail_mode,'existing build diagnostic mode differs; inspect instead of rebuilding'
   print(json.dumps(dict(built=True,revision=revision,root=root,host=host,reused=True)));return
  with tempfile.TemporaryDirectory(prefix='urma-ep16-src-',dir=Path.cwd(),ignore_cleanup_errors=True) as tmp:
   work=Path(tmp).resolve();repo=work/'candidate'
@@ -53,6 +57,6 @@ def main():
   digest=hashlib.sha256(bundle.read_bytes()).hexdigest()
   remote(['mkdir','-p',root]);call([scp,*OPTIONS,str(bundle),host+':'+root+'/bundle.tar'],240)
   script=Path(__file__).with_name('build.sh').read_bytes().replace(b'\r\n',b'\n')
-  remote(['bash','-s','--',root,revision,digest,deps,qualification,'probe' if probe_only else 'full'],1400,script)
- print(json.dumps(dict(built=True,revision=revision,root=root,host=host)))
+  remote(['bash','-s','--',root,revision,digest,deps,qualification,'probe' if probe_only else 'full',tail_mode],1400,script)
+ print(json.dumps(dict(built=True,revision=revision,root=root,host=host,tail_diagnostics=tail_diagnostics)))
 if __name__=='__main__':main()

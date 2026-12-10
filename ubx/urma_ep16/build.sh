@@ -6,6 +6,8 @@ digest=$3
 deps=$4
 qualification=${5-/root/ubx-hccl-qualification/839f2fe249db2e7dab67/record.json}
 build_mode=${6-full}
+tail_diagnostics=${7-OFF}
+[[ "$tail_diagnostics" = ON || "$tail_diagnostics" = OFF ]]
 exec 3>&1 >"$root/build.log" 2>&1
 phase=extract
 trap 'code=$?; printf "%s %s\n" "$phase" "$code" > "$root/build-status.txt"; exit "$code"' EXIT
@@ -52,7 +54,7 @@ if [ "$build_mode" = full ]; then
 fi
 cmake -S "$root/source/dispatch/dispatch-release" -B "$root/dispatch-build" \
  -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF -DUBX_EP_SIZE=16 -DUBX_BUILD_HARDWARE_TESTS=ON \
- -DTILEXR_INSTALL="$root/runtime-install" "${clock_options[@]}"
+ -DTILEXR_INSTALL="$root/runtime-install" -DUBX_EP16_TAIL_DIAGNOSTICS="$tail_diagnostics" "${clock_options[@]}"
 phase=dispatch-build
 if [ "$build_mode" = full ]; then
  cmake --build "$root/dispatch-build" -j8
@@ -64,5 +66,6 @@ else
  python3 "$root/source/dispatch/dispatch-release/testcase/generate_cases.py" --mode ep16 --output "$root/fixtures"
 fi
 printf '%s\n' "$revision" > "$root/build-revision"
+printf '%s\n' "$tail_diagnostics" > "$root/build-tail-diagnostics"
 phase=complete
 printf '{"built":true}\n' >&3

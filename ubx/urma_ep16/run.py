@@ -15,7 +15,7 @@ def main():
  ssh=str(win) if win.exists() else shutil.which('ssh');scp=str(win.with_name('scp.exe')) if win.exists() else shutil.which('scp')
  if percent==0:suffix+='-nda0'
  log=Path(f'urma-ep16-bs512-{revision[:7]}{suffix}-{attempt}.green.log')
- config={k:args[k] for k in ('qualification','rootinfo','clock_install','clock_artifacts','skip_qualification','percent') if k in args}
+ config={k:args[k] for k in ('qualification','rootinfo','clock_install','clock_artifacts','skip_qualification','percent','tail_diagnostics') if k in args}
  config['host']=host
  remote=('set -e\nfor candidate in /usr/local/Ascend/cann-9.2.T101/set_env.sh /usr/local/Ascend/cann/set_env.sh /usr/local/Ascend/ascend-toolkit/set_env.sh; do\n if [ -f "$candidate" ]; then source "$candidate" >/dev/null 2>&1; break; fi\ndone\n'
   'export LD_LIBRARY_PATH='+shlex.quote(root+'/runtime-install/lib:'+root+'/runtime-install/lib64:'+root+'/dispatch-build')+':"${LD_LIBRARY_PATH:-}"\n'
