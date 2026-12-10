@@ -25,6 +25,11 @@ def main():
  def remote(command,timeout=120,payload=None):return call([ssh,*OPTIONS,host,shlex.join(command)],timeout,payload)
  state=json.loads(remote(['python3','-c','import pathlib,json,sys;p=pathlib.Path(sys.argv[1]);print(json.dumps({"exists":p.exists(),"status":(p/"build-status.txt").read_text().strip() if (p/"build-status.txt").exists() else None}))',root]))
  if state['exists']:
+  if probe_only and args.get('resume_prerequisites',False) and state['status']=='prerequisites 1':
+   digest=remote(['sha256sum',root+'/bundle.tar']).decode().split()[0]
+   script=Path(__file__).with_name('build.sh').read_bytes().replace(b'\r\n',b'\n')
+   remote(['bash','-s','--',root,revision,digest,deps,qualification,'probe'],1400,script)
+   print(json.dumps(dict(built=True,revision=revision,root=root,host=host,resumed=True)));return
   assert state['status']=='complete 0','existing build must be inspected, not replayed'
   assert remote(['cat',root+'/build-revision']).decode().strip()==revision
   print(json.dumps(dict(built=True,revision=revision,root=root,host=host,reused=True)));return

@@ -22,7 +22,13 @@ for name in spdlog picojson; do
  tar -xzf "$root/archives/$name.tar.gz" -C "$root/source/3rdparty/$name"
 done
 phase=prerequisites
-source /usr/local/Ascend/cann-9.2.T101/set_env.sh
+cann_env=
+for candidate in /usr/local/Ascend/cann-9.2.T101/set_env.sh /usr/local/Ascend/cann/set_env.sh /usr/local/Ascend/ascend-toolkit/set_env.sh /usr/local/Ascend/ascend-toolkit/latest/set_env.sh; do
+ if [ -f "$candidate" ]; then cann_env=$candidate; break; fi
+done
+test -n "$cann_env"
+source "$cann_env"
+printf 'CANN environment %s, ASCEND_HOME_PATH=%s\n' "$cann_env" "$ASCEND_HOME_PATH"
 # A build uses no NPU; a new host may still be locating its qualification.
 # The test runner must require a matching retained record before any NPU launch.
 if [ -n "$qualification" ]; then test -s "$qualification"; fi
