@@ -5,6 +5,8 @@ from pathlib import Path
 import tempfile
 import unittest
 from unittest.mock import patch
+from types import SimpleNamespace
+import ast
 
 import shared_scan_remote as scan
 
@@ -85,6 +87,50 @@ class ForeignAbortTests(unittest.TestCase):
         data['cleanup'][0]['owned_remaining'] = 1
         with self.assertRaisesRegex(AssertionError, 'PREVIOUS_CLEANUP_UNCONFIRMED'):
             scan.confirm_foreign_abort(data)
+
+    def init_evidence(self):
+        data = self.evidence()
+        data.update(run_id='pod94-shared-scan-20261210T021129Z-42c110', cases_passed=0, cases_failed=0)
+        data['attempts'][0]['harvest'][4].update(common_environment_error=True,
+            errors=[dict(message='FAIL 创建 communicator code=-4')])
+        return data
+
+    def test_inspected_init_disconnect_requires_explicit_exception(self):
+        data = self.init_evidence()
+        with self.assertRaisesRegex(AssertionError, 'INTERRUPTION_HAS_ADDITIONAL_ERRORS'):
+            scan.confirm_foreign_abort(data)
+        scan.confirm_foreign_abort(data, inspected_init_disconnect=True)
+
+    def test_inspection_does_not_allow_payload_or_other_init_errors(self):
+        data = self.init_evidence()
+        data['attempts'][0]['harvest'][4]['errors'][0]['message'] = 'FAIL payload validation'
+        with self.assertRaisesRegex(AssertionError, 'UNINSPECTED_INIT_ERROR'):
+            scan.confirm_foreign_abort(data, inspected_init_disconnect=True)
+
+
+class IdleWindowTests(unittest.TestCase):
+    def test_requires_full_three_minutes_before_controller_start(self):
+        with tempfile.TemporaryDirectory() as temp:
+            home = Path(temp)
+            (home / 'state').mkdir()
+            (home / 'logs').mkdir()
+            clock = [0.0]
+            cfg = dict(revision='589a3af5ca92d774a29097f712854b68c88f1afd', host='seed', deployment_id='a' * 64)
+
+            def gate(node, source, timeout, label):
+                fields = ast.literal_eval(source.split('\n', 1)[0].split('=', 1)[1])
+                return dict(node=node, status='OBSERVED', run_id=fields['run_id'], revision=cfg['revision'],
+                            transport_exit=0, devices=[dict(state='idle') for _ in range(8)])
+
+            def launch(settings):
+                self.assertGreaterEqual(clock[0], 180)
+                raise RuntimeError('LAUNCH_OBSERVED')
+
+            with patch.object(scan, 'HOME', home), patch.object(scan, 'CONFIG', dict(stable_idle_seconds=180), create=True), \
+                 patch('time.monotonic', side_effect=lambda: clock[0]), \
+                 patch('time.sleep', side_effect=lambda seconds: clock.__setitem__(0, clock[0]+seconds)):
+                with self.assertRaisesRegex(RuntimeError, 'LAUNCH_OBSERVED'):
+                    scan.watch_and_run(cfg, {}, {}, launch, SimpleNamespace(call=gate), 'pass')
 
 
 if __name__ == '__main__':

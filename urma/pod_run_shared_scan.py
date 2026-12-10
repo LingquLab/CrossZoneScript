@@ -114,6 +114,12 @@ def main(args):
         return 0
     if args.get('watch_only'):
         watch = dict(watch_only=True)
+        if args.get('stable_idle_seconds') is not None:
+            assert args['stable_idle_seconds'] in (60, 180, 300)
+            watch['stable_idle_seconds'] = args['stable_idle_seconds']
+        if args.get('inspected_init_abort_run'):
+            assert args['inspected_init_abort_run'] == 'pod94-shared-scan-20261210T021129Z-42c110'
+            watch['inspected_init_abort_run'] = args['inspected_init_abort_run']
         if args.get('resume_after_foreign_run'):
             assert re.fullmatch(r'pod94-shared-scan-[A-Za-z0-9-]{1,48}', args['resume_after_foreign_run'])
             watch['resume_after_foreign_run'] = args['resume_after_foreign_run']

@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import statistics
 import sys
 import time
@@ -123,7 +124,7 @@ def load_prepared_scan():
         assert Path(name).name == name
         assert hashlib.sha256((HOME / 'controller' / name).read_bytes()).hexdigest() == expected, 'PREPARED_CONTROLLER_CHANGED'
     admission = json.loads((HOME / 'admission.json').read_text())
-    assert admission['status'] == 'WAITING_STABLE_IDLE' and admission['required_idle_seconds'] == 60
+    assert admission['status'] == 'WAITING_STABLE_IDLE' and admission['required_idle_seconds'] in (60, 180, 300)
     return cfg, manifest
 
 
@@ -133,7 +134,7 @@ def load_waiting_scan():
     return load_prepared_scan()
 
 
-def confirm_foreign_abort(data):
+def confirm_foreign_abort(data, inspected_init_disconnect=False):
     assert data.get('status') == 'BLOCKED' and data.get('reason') == 'COMMON_ENVIRONMENT_FAILURE'
     assert data.get('npu_may_be_active') is False, 'PREVIOUS_NPU_STATE_UNKNOWN'
     clean = data.get('cleanup', [])
@@ -153,8 +154,15 @@ def confirm_foreign_abort(data):
                    for d in devices), 'FOREIGN_PROCESS_NOT_IDENTIFIED'
     parsed = batch.get('harvest', [])
     assert len(parsed) == 8 and {r.get('node') for r in parsed} == set(range(8))
-    assert all(r.get('status') == 'PASS' and not r.get('failed_cases') and not r.get('common_environment_error') and
-               not r.get('errors') for r in parsed), 'INTERRUPTION_HAS_ADDITIONAL_ERRORS'
+    for row in parsed:
+        assert row.get('status') == 'PASS' and not row.get('failed_cases'), 'INTERRUPTION_HAS_ADDITIONAL_ERRORS'
+        errors = row.get('errors', [])
+        if errors or row.get('common_environment_error'):
+            assert inspected_init_disconnect and errors and not row.get('passed_cases'), 'INTERRUPTION_HAS_ADDITIONAL_ERRORS'
+            assert all(re.fullmatch(r'FAIL 创建 communicator code=-4', e.get('message', '')) for e in errors), 'UNINSPECTED_INIT_ERROR'
+    if inspected_init_disconnect:
+        assert data['run_id'] == 'pod94-shared-scan-20261210T021129Z-42c110'
+        assert data['cases_passed'] == 0 and data['cases_failed'] == 0, 'INITIALIZATION_ONLY_RETRY_REQUIRED'
 
 
 def load_foreign_resume(previous):
@@ -166,10 +174,14 @@ def load_foreign_resume(previous):
     data = json.loads((work / 'summary.json').read_text())
     assert data['run_id'] == previous and data['deployment_id'] == cfg['deployment_id']
     assert set(data['cases']) == set(cfg['selected_case_names']) and data['expected_cases'] == 108
-    confirm_foreign_abort(data)
+    inspected = CONFIG.get('inspected_init_abort_run') == previous
+    if inspected:
+        assert previous == 'pod94-shared-scan-20261210T021129Z-42c110'
+    confirm_foreign_abort(data, inspected)
     audit = dict(previous_run=previous, reason='CONFIRMED_FOREIGN_OCCUPANCY', cleanup_confirmed=True,
                  previous_summary_sha256=hashlib.sha256((work / 'summary.json').read_bytes()).hexdigest(),
-                 requires_new_stable_idle_seconds=60, sources_and_artifacts_unchanged=True)
+                 requires_new_stable_idle_seconds=CONFIG.get('stable_idle_seconds', 60), sources_and_artifacts_unchanged=True,
+                 inspected_init_disconnect=inspected, init_error_cause_proven=False)
     (HOME / ('foreign-resume-audit-' + previous + '.json')).write_text(json.dumps(audit, indent=2))
     return dict(cfg, resume_run_id=previous), manifest
 
@@ -193,6 +205,8 @@ def resume_waiting():
 def watch_and_run(cfg, baseline_data, old_cases, run_controller, transport, body):
     state = HOME / 'state'
     deployment = cfg['deployment_id']
+    required_idle = CONFIG.get('stable_idle_seconds', 60)
+    assert required_idle in (60, 180, 300)
     end = time.monotonic() + 900
     idle_since = None
     probe = 'shared-scan-idle-' + uuid.uuid4().hex[:12]
@@ -214,14 +228,15 @@ def watch_and_run(cfg, baseline_data, old_cases, run_controller, transport, body
         now = time.monotonic()
         all_idle = all(d['state'] == 'idle' for r in rows for d in r['devices'])
         idle_since = (idle_since if idle_since is not None else now) if all_idle else None
-        (HOME / 'admission.json').write_text(json.dumps(dict(status='WAITING_STABLE_IDLE', required_idle_seconds=60,
+        (HOME / 'admission.json').write_text(json.dumps(dict(status='WAITING_STABLE_IDLE', required_idle_seconds=required_idle,
             idle_seconds=0 if idle_since is None else now-idle_since,
             nodes=[dict(node=r['node'], states=[d['state'] for d in r['devices']]) for r in rows]), indent=2))
-        if idle_since is not None and now-idle_since >= 60:
+        if idle_since is not None and now-idle_since >= required_idle:
             break
         time.sleep(max(0, 5-(time.monotonic()-tick)))
     else:
-        print(json.dumps(dict(status='WAITING_IDLE_WINDOW_ENDED', npu_test_run=False, expected_cases=108, monitor_seconds=900)))
+        print(json.dumps(dict(status='WAITING_IDLE_WINDOW_ENDED', npu_test_run=False, expected_cases=108, monitor_seconds=900,
+                              required_idle_seconds=required_idle)))
         return 0
 
     run = 'pod94-shared-scan-' + time.strftime('%Y%m%dT%H%M%SZ', time.gmtime()) + '-' + uuid.uuid4().hex[:6]
