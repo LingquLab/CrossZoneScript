@@ -97,7 +97,7 @@ if row['status']=='passed':
         row=json.loads(out); row['remote_exit_code']=rc
         if execute and row.get('status')=='passed' and row.get('run_status')=='passed': row['status']='passed'
         return row
-    except Exception as exc: return dict(host=host,status='blocked',error_type=type(exc).__name__,reason='inspect_saved_logs',npu_tests_run=False)
+    except Exception as exc: return dict(host=host,status='blocked',error_type=type(exc).__name__,reason=str(exc)[:300],npu_tests_run=False)
     finally:
         if client: client.close()
 
