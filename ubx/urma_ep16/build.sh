@@ -7,6 +7,8 @@ deps=$4
 qualification=${5-/root/ubx-hccl-qualification/839f2fe249db2e7dab67/record.json}
 build_mode=${6-full}
 tail_diagnostics=${7-OFF}
+sq_diagnostics=${8-OFF}
+[[ "$sq_diagnostics" = ON || "$sq_diagnostics" = OFF ]]
 [[ "$tail_diagnostics" = ON || "$tail_diagnostics" = OFF ]]
 exec 3>&1 >"$root/build.log" 2>&1
 phase=extract
@@ -56,7 +58,7 @@ if [ "$build_mode" = full ] || [ "$build_mode" = nda-probe ]; then
 fi
 cmake -S "$root/source/dispatch/dispatch-release" -B "$root/dispatch-build" \
  -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF -DUBX_EP_SIZE=16 -DUBX_BUILD_HARDWARE_TESTS=ON \
- -DTILEXR_INSTALL="$root/runtime-install" -DUBX_EP16_TAIL_DIAGNOSTICS="$tail_diagnostics" "${clock_options[@]}" "${probe_options[@]}"
+ -DTILEXR_INSTALL="$root/runtime-install" -DUBX_EP16_TAIL_DIAGNOSTICS="$tail_diagnostics" -DUBX_EP16_SQ_DIAGNOSTICS="$sq_diagnostics" "${clock_options[@]}" "${probe_options[@]}"
 phase=dispatch-build
 if [ "$build_mode" = nda-probe ]; then
  cmake --build "$root/dispatch-build" --target ubx_nda_length_probe ubx_clock_calibrate ubx_clock_wait_kernel -j8
@@ -71,5 +73,6 @@ else
 fi
 printf '%s\n' "$revision" > "$root/build-revision"
 printf '%s\n' "$tail_diagnostics" > "$root/build-tail-diagnostics"
+printf '%s\n' "$sq_diagnostics" > "$root/build-sq-diagnostics"
 phase=complete
 printf '{"built":true}\n' >&3

@@ -17,6 +17,8 @@ def main():
  build_mode='nda-probe' if nda_probe else ('probe' if probe_only else 'full')
  tail_diagnostics=args.get('tail_diagnostics',False);assert isinstance(tail_diagnostics,bool)
  tail_mode='ON' if tail_diagnostics else 'OFF'
+ sq_diagnostics=args.get('sq_diagnostics',False);assert isinstance(sq_diagnostics,bool)
+ sq_mode='ON' if sq_diagnostics else 'OFF'
  root='/root/ubx-ep16-urma-'+revision[:12]
  win=Path(os.environ.get('WINDIR','C:/Windows'))/'System32/OpenSSH/ssh.exe'
  ssh=str(win) if win.exists() else shutil.which('ssh');scp=str(win.with_name('scp.exe')) if win.exists() else shutil.which('scp')
@@ -59,6 +61,6 @@ def main():
   digest=hashlib.sha256(bundle.read_bytes()).hexdigest()
   remote(['mkdir','-p',root]);call([scp,*OPTIONS,str(bundle),host+':'+root+'/bundle.tar'],240)
   script=Path(__file__).with_name('build.sh').read_bytes().replace(b'\r\n',b'\n')
-  remote(['bash','-s','--',root,revision,digest,deps,qualification,build_mode,tail_mode],1400,script)
+  remote(['bash','-s','--',root,revision,digest,deps,qualification,build_mode,tail_mode,sq_mode],1400,script)
  print(json.dumps(dict(built=True,revision=revision,root=root,host=host,tail_diagnostics=tail_diagnostics)))
 if __name__=='__main__':main()
