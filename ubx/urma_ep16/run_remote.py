@@ -106,13 +106,26 @@ def main():
  assert not (target84 or target184) or all(k in config for k in ('qualification','rootinfo','clock_install'))
  if config.get('skip_qualification'):
   # The user requested operator-only testing and authorized NPU cleanup.
-  assert target84 or target184
+  assert target84 or target184 or host=='root@90.90.93.79'
  else:
   qualification=Path(config.get('qualification','/root/ubx-hccl-qualification/839f2fe249db2e7dab67/record.json'));assert qualification.is_file()
  label=f'bs512-full-nda{tag}-urma-{attempt}';case=root/label;assert not case.exists(),'case already exists; inspect retained evidence'
  phase=root/(label+'-phase.txt');cleanup={}
  def mark(value):phase.write_text(value)
  mark('preflight')
+ qualification_status='retained_record'
+ if host=='root@90.90.93.79':
+  # The user explicitly requested an operator comparison on this host. Its retained
+  # eight-card timeout does not qualify this sixteen-card run; preserve that gap.
+  assert config.get('skip_qualification')
+  saved=Path(config['qualification']);assert saved.is_file() and saved.stat().st_size<8192
+  record=json.loads(saved.read_bytes())
+  assert record['identity']['host']=='90.90.93.79'
+  assert record['identity']['physical_devices']==[0,1,4,5,8,9,12,13]
+  assert record['timed_out'] and record['success_rows']==0
+  qualification_status='not_covered_retained_8card_timeout'
+  (root/(label+'-qualification.json')).write_text(json.dumps(dict(status=qualification_status,record=str(saved),
+   retained_devices=record['identity']['physical_devices'],requested_devices=list(range(16)))))
  route=Path(config.get('rootinfo','/root/ubx-urma-bandwidth-397a33d9c9fe/same_zone_across_4p-rootinfo.json'));assert route.is_file()
  copied=root/(label+'-rootinfo.json');copied.write_bytes(route.read_bytes())
  os.environ['TILEXR_UDMA_ROOTINFO_PATH']=str(copied)
@@ -123,7 +136,7 @@ def main():
  nics=config.get('nics',[f'hrn5_{device//2}' for device in range(16)])
  assert isinstance(nics,list) and len(nics)==16 and all(isinstance(nic,str) and re.fullmatch(r'[A-Za-z0-9_]+',nic) for nic in nics),'invalid logical-rank NIC list'
  assert all((Path('/sys/class/infiniband')/nic).exists() for nic in set(nics))
- mark('cleanup');cleanup['observed_supervisor']={'supervisor_term_sent':0,'supervisor_kill_sent':0} if target84 or target184 else stop_observed_supervisor()
+ mark('cleanup');cleanup['observed_supervisor']={'supervisor_term_sent':0,'supervisor_kill_sent':0} if host!='root@90.90.93.188' else stop_observed_supervisor()
  cleanup['before_calibration']=release()
  (root/(label+'-cleanup.json')).write_text(json.dumps(cleanup))
  mark('port selection');port=available_port()
@@ -156,7 +169,7 @@ def main():
   rows=[json.loads(line) for line in (case/f'rank{rank}/rounds.jsonl').read_text().splitlines()]
   assert len(rows)==60 and all(r['verified'] for r in rows)
  row=dict(passed=True,revision=revision,host=host,bs=512,percent=percent,tail_diagnostics=tail_diagnostics,route_layout=route_layout,backend='urma-payload-plus-directed-nda' if percent else 'urma-payload-plus-mem-relay',
-  profile_mode='full',warmup=10,measured=50,clock_aligned=True,round_end_barrier=True,
+  profile_mode='full',warmup=10,measured=50,clock_aligned=True,round_end_barrier=True,qualification_status=qualification_status,
   rank_mean_us=summary['rank_mean_us'],round_max_mean_us=summary['round_rank_max_mean_us'],
   round_max_p95_us=summary['round_rank_max_p95_us'],skew_us=summary['max_rank_start_skew_us'],
   route_sha256=summary['route_sha256'],event_count=summary['event_count'],trace=str(trace),
