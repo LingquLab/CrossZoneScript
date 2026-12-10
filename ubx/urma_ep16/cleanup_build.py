@@ -12,7 +12,8 @@ def main():
     win=Path(os.environ.get('WINDIR','C:/Windows'))/'System32/OpenSSH/ssh.exe'
     ssh=str(win) if win.exists() else shutil.which('ssh')
     remote="import pathlib,shutil,sys; p=pathlib.Path(sys.argv[1]); s=p/'build-status.txt'; status=s.read_text().strip() if s.exists() else None; assert status != 'complete 0', status; shutil.rmtree(p); print('removed',p)"
-    result=subprocess.run([ssh,'-o','BatchMode=yes','-o','ConnectTimeout=12','-o','StrictHostKeyChecking=yes',host,'python3','-c',remote,root],capture_output=True,timeout=45)
+    remote_command=shlex.join(['python3','-c',remote,root])
+    result=subprocess.run([ssh,'-o','BatchMode=yes','-o','ConnectTimeout=12','-o','StrictHostKeyChecking=yes',host,remote_command],capture_output=True,timeout=45)
     Path('urma-ep16-cleanup-184.green.log').write_bytes(result.stdout+result.stderr)
     if result.returncode: raise RuntimeError('cleanup failed; evidence retained in urma-ep16-cleanup-184.green.log')
     print(json.dumps({'host':host,'removed':root},separators=(',',':')))
