@@ -19,13 +19,13 @@ def classify(dest,source,token):
  if nda_selected(source,token):return 'nda'
  return 'relay_mem_fullmesh_second' if not(token&1) else 'relay_mem_clos_second'
 paths=collections.Counter();offsets=collections.Counter();examples=[];total=0
-wait_paths=collections.Counter();wait_masks=collections.Counter();wait_examples=[]
+wait_paths=collections.Counter();wait_masks=collections.Counter();wait_examples=[];field_paths=collections.Counter()
 for file in sorted(case.glob('rank*/failure-round*.json')):
  row=json.loads(file.read_bytes());dest=row['rank'];fields=row.get('output_fields',{});total+=fields.get('hidden_bad_rows',0)
  for item in fields.get('first',[]):
   expert,source,token=item['expected_identity'];assert expert//24==dest
   path=classify(dest,source,token)
-  paths[path]+=1;offsets[str(item['first_byte'][0])]+=1
+  paths[path]+=1;offsets[str(item['first_byte'][0])]+=1;field_paths[path+'/'+str(item['matches_mask'])]+=1
   if len(examples)<8:examples.append([dest,source,token,path,*item['first_byte']])
  for record in row.get('urma_wait_timeouts',[]):
   if record[2]!=1:continue
@@ -37,7 +37,7 @@ for file in sorted(case.glob('rank*/failure-round*.json')):
   token,lane=hits[ordinal];path=classify(dest,source,token)
   wait_paths[path]+=1;wait_masks[str(record[10])]+=1
   if len(wait_examples)<4:wait_examples.append({'rank':dest,'epoch':record[1],'source':source,'token':token,'expert':local_expert,'path':path,'covered_mask':record[10]})
-print(json.dumps({'wait_paths':dict(wait_paths),'wait_masks':dict(wait_masks),'wait_examples':wait_examples,'hidden_bad_rows':total,'retained_samples':sum(paths.values()),'paths':dict(paths),'offsets':dict(offsets),'examples':examples},separators=(',',':')))
+print(json.dumps({'field_paths_by_match_mask':dict(field_paths),'wait_paths':dict(wait_paths),'wait_masks':dict(wait_masks),'wait_examples':wait_examples,'hidden_bad_rows':total,'retained_samples':sum(paths.values()),'paths':dict(paths),'offsets':dict(offsets),'examples':examples},separators=(',',':')))
 '''
 def main():
  p=argparse.ArgumentParser();p.add_argument('--args-file',type=Path,required=True);a=json.loads(p.parse_args().args_file.read_text(encoding='utf-8'))
