@@ -8,7 +8,8 @@ def main():
     args=json.loads(p.parse_args().args_file.read_text(encoding='utf-8'))
     revision=args['revision'];assert re.fullmatch('[a-f0-9]{40}',revision)
     names=[f'urma-ep16-build-and-run-{revision[:12]}-build.green.log',
-           f'urma-ep16-stage-{revision[:12]}.log']
+           f'urma-ep16-stage-{revision[:12]}.log',
+           f'urma-ep16-build-and-run-{revision[:12]}-test.green.log']
     result=[]
     for name in names:
         path=Path(name);row=dict(name=name,exists=path.is_file())
