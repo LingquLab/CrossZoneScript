@@ -21,7 +21,8 @@ def main():
                 line=re.sub(r'https?://\S+','<url>',line)
                 line=re.sub(r'[\x00-\x1f\x7f]',' ',line)
                 return line[-260:]
-            row.update(bytes=path.stat().st_size,errors=[clean(line) for line in selected[-6:]])
+            row.update(bytes=path.stat().st_size,errors=[clean(line) for line in selected[-6:]],
+                       tail=[clean(line) for line in lines[-12:]])
         result.append(row)
     text=json.dumps(result,separators=(',',':'));assert len(text.encode())<3500
     print(text)
