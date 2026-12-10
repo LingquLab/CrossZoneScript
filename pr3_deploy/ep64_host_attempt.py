@@ -61,7 +61,7 @@ try:
     row['devices']=states
     row['status']='passed' if row['source_clean'] and row['script_syntax_exit']==0 and not forbidden and all(d['state']=='idle' for d in states) else 'blocked'
 except Exception as exc:
-    row.update(status='blocked',reason=str(exc)[:180],error_type=type(exc).__name__)
+    row.update(status='blocked',reason=str(exc)[:300],error_type=type(exc).__name__)
 print(json.dumps(row))
 '''
 
