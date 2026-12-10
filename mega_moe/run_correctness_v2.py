@@ -50,6 +50,7 @@ import torch_npu
 
 sys.path.insert(0, os.getcwd())
 sys.path.insert(0, os.path.join(os.getcwd(), 'tests'))
+import deep_gemm
 from deep_gemm.mega.pod_union_policy import select_pod_union_flash_policy
 from deep_gemm.testing.envs import init_dist
 from test_mega_moe import MegaMoECase, check_output, sync_before_forward
@@ -66,96 +67,134 @@ def worker(local_rank, spec_path, out_dir):
     out_root = pathlib.Path(out_dir)
     out_root.mkdir(parents=True, exist_ok=True)
     records = []
+    rank_hosts = [r // 8 for r in range(num_ranks)]
 
-    for item in spec['cases']:
-        cname = item['name']
-        routing = item['routing']
-        policy_mode = item['combine_policy']
-        rms_norm = bool(item.get('rms_norm', False))
-        rms_eps = item.get('rms_eps', 1e-6 if rms_norm else None)
-        check_ll0 = bool(item.get('check_ll0', False))
-        tokens_list = item['tokens']
+    # Allocate one shared base SymmBuffer (union_sync=None covers BS 32..256 mte & v0)
+    max_tokens_all = max(bs for item in spec['cases'] for bs in item['tokens'])
+    base_buf = deep_gemm.SymmBuffer(
+        group, 384, max_tokens_all, 6, 5120, 2304,
+        num_shared_experts=1, union_sync=None, union_port_ids=None)
+    need_urma = any(
+        select_pod_union_flash_policy(
+            bs, ep=num_ranks, local_ranks=8, hidden=5120,
+            intermediate_hidden=2304, experts=384, topk=6, shared=1,
+            low_latency=True, force_mte=(item['combine_policy'] == 'mte')
+        ).combine_urma
+        for item in spec['cases'] for bs in item['tokens']
+    )
+    if need_urma:
+        base_buf.prepare_combine_urma(rank_hosts)
 
-        policies = {
-            bs: select_pod_union_flash_policy(
-                bs, ep=num_ranks, local_ranks=8, hidden=5120,
-                intermediate_hidden=2304, experts=384, topk=6, shared=1,
-                low_latency=True, force_mte=(policy_mode == 'mte'))
-            for bs in tokens_list
-        }
-        bases = {sync: 2 * sync for sync in {p.union_sync for p in policies.values()}}
-        max_bs = max(tokens_list)
-        case = MegaMoECase(
-            group, 5120, 2304, 384, 6, max_bs, 1,
-            activation_clamp=10.0, with_baseline=False,
-            base=bases[policies[max_bs].union_sync], routing=routing,
-            rms_norm=rms_norm, rms_eps=rms_eps, out_dtype=torch.bfloat16)
+    try:
+        for item in spec['cases']:
+            cname = item['name']
+            routing = item['routing']
+            policy_mode = item['combine_policy']
+            rms_norm = bool(item.get('rms_norm', False))
+            rms_eps = item.get('rms_eps', 1e-6 if rms_norm else None)
+            check_ll0 = bool(item.get('check_ll0', False))
+            tokens_list = item['tokens']
 
-        for bs in tokens_list:
-            pol = policies[bs]
-            case.set_tokens(bs, pol.combine_urma, pol.urma_version,
-                            pod_union=pol.pod_union, base=bases[pol.union_sync])
-            sync_before_forward(group)
-
-            stats = torch.arange(384 // num_ranks, device=case.y.device, dtype=torch.int32) + 17
-            expected_stats = stats.clone()
-            case.create_inputs(bs, seed_offset=0)
-            topk_idx = case.topk_idx.cpu().flatten()
-            topk_idx = topk_idx[(topk_idx >= 0) & (topk_idx < 384)]
-            recv_counts = torch.bincount(topk_idx, minlength=384).to(device=case.y.device, dtype=torch.int32)
-            dist.all_reduce(recv_counts, group=group)
-            recv_counts = recv_counts.reshape(num_ranks, -1)[rank]
-
-            # Run 3 NaN-poisoned passes to verify bit-exact determinism and stats
-            first_out = None
-            for run_i in range(3):
-                case.y.fill_(float('nan'))
-                out = case.run_fused(stats, low_latency=True)
-                expected_stats += recv_counts
-                assert torch.isfinite(out).all(), f'{cname} bs={bs} rank={rank} non-finite on run {run_i}'
-                assert torch.equal(stats, expected_stats), f'{cname} bs={bs} rank={rank} stats mismatch'
-                if first_out is None:
-                    first_out = out.clone()
-                else:
-                    assert torch.equal(out.view(torch.int16), first_out.view(torch.int16)), (
-                        f'{cname} bs={bs} rank={rank} non-deterministic on run {run_i}'
-                    )
-
-            ll0_match = None
-            if check_ll0 and not pol.combine_urma:
-                alt = case.run_fused(out=torch.full_like(first_out, float('nan')), low_latency=False)
-                ll0_match = bool(torch.equal(alt.view(torch.int16), first_out.view(torch.int16)))
-                assert ll0_match, f'{cname} bs={bs} rank={rank} LL=1 != LL=0'
-
-            rms_ok = None
-            if rms_norm:
-                unnorm = case.run_fused(out=torch.full_like(first_out, float('nan')),
-                                        use_rms_norm=False, low_latency=True)
-                check_output(first_out, unnorm, case.rms_weight, case.rms_eps)
-                rms_ok = True
-
-            digest = tensor_digest(first_out)
-            f32 = first_out.float()
-            rec = {
-                'case': cname,
-                'bs': bs,
-                'rank': rank,
-                'backend': pol.backend_name,
-                'combine_urma': pol.combine_urma,
-                'urma_version': pol.urma_version,
-                'sha256': digest,
-                'l2': float(f32.norm().item()),
-                'max_abs': float(f32.abs().max().item()),
-                'll0_bit_exact': ll0_match,
-                'rms_check_ok': rms_ok,
+            policies = {
+                bs: select_pod_union_flash_policy(
+                    bs, ep=num_ranks, local_ranks=8, hidden=5120,
+                    intermediate_hidden=2304, experts=384, topk=6, shared=1,
+                    low_latency=True, force_mte=(policy_mode == 'mte'))
+                for bs in tokens_list
             }
-            records.append(rec)
-            # Save rank 0 tensor for detailed numeric diff if needed
-            if rank == 0 and item.get('save_rank0'):
-                torch.save(first_out.cpu(), out_root / f'{cname}_bs{bs}_rank0.pt')
+            max_bs = max(tokens_list)
+            case = MegaMoECase(
+                group, 5120, 2304, 384, 6, max_bs, 1,
+                activation_clamp=10.0, with_baseline=False,
+                base=base_buf, routing=routing,
+                rms_norm=rms_norm, rms_eps=rms_eps, out_dtype=torch.bfloat16)
 
-        del case
-        torch.npu.empty_cache()
+            def prepare_bs(bs, seed_offset=0):
+                pol = policies[bs]
+                case.buffer.destroy()
+                case.combine_urma = pol.combine_urma
+                case.buffer = deep_gemm.SymmBuffer(
+                    group, 384, bs, 6, 5120, 2304,
+                    num_shared_experts=1, base=base_buf)
+                case.create_inputs(bs, seed_offset=seed_offset)
+                return pol
+
+            try:
+                # Sharded dry-run JIT compilation across local 8 ranks
+                deep_gemm._C.set_dry_run(True)
+                try:
+                    for bs in tokens_list[local_rank::8]:
+                        pol = prepare_bs(bs, seed_offset=0)
+                        case.run_fused(low_latency=True)
+                        if rms_norm:
+                            case.run_fused(use_rms_norm=False, low_latency=True)
+                        if check_ll0 and not pol.combine_urma:
+                            case.run_fused(low_latency=False)
+                finally:
+                    deep_gemm._C.set_dry_run(False)
+                dist.barrier(group)
+
+                for bs in tokens_list:
+                    pol = prepare_bs(bs, seed_offset=0)
+                    sync_before_forward(group)
+
+                    stats = torch.arange(384 // num_ranks, device=case.y.device, dtype=torch.int32) + 17
+                    expected_stats = stats.clone()
+                    topk_idx = case.topk_idx.cpu().flatten()
+                    topk_idx = topk_idx[(topk_idx >= 0) & (topk_idx < 384)]
+                    recv_counts = torch.bincount(topk_idx, minlength=384).to(device=case.y.device, dtype=torch.int32)
+                    dist.all_reduce(recv_counts, group=group)
+                    recv_counts = recv_counts.reshape(num_ranks, -1)[rank]
+
+                    first_out = None
+                    for run_i in range(3):
+                        case.y.fill_(float('nan'))
+                        out = case.run_fused(stats, low_latency=True)
+                        expected_stats += recv_counts
+                        assert torch.isfinite(out).all(), f'{cname} bs={bs} rank={rank} non-finite on run {run_i}'
+                        assert torch.equal(stats, expected_stats), f'{cname} bs={bs} rank={rank} stats mismatch'
+                        if first_out is None:
+                            first_out = out.clone()
+                        else:
+                            assert torch.equal(out.view(torch.int16), first_out.view(torch.int16)), (
+                                f'{cname} bs={bs} rank={rank} non-deterministic on run {run_i}'
+                            )
+
+                    ll0_match = None
+                    if check_ll0 and not pol.combine_urma:
+                        alt = case.run_fused(out=torch.full_like(first_out, float('nan')), low_latency=False)
+                        ll0_match = bool(torch.equal(alt.view(torch.int16), first_out.view(torch.int16)))
+                        assert ll0_match, f'{cname} bs={bs} rank={rank} LL=1 != LL=0'
+
+                    rms_ok = None
+                    if rms_norm:
+                        unnorm = case.run_fused(out=torch.full_like(first_out, float('nan')),
+                                                use_rms_norm=False, low_latency=True)
+                        check_output(first_out, unnorm, case.rms_weight, case.rms_eps)
+                        rms_ok = True
+
+                    digest = tensor_digest(first_out)
+                    f32 = first_out.float()
+                    records.append({
+                        'case': cname,
+                        'bs': bs,
+                        'rank': rank,
+                        'backend': pol.backend,
+                        'combine_urma': pol.combine_urma,
+                        'union_sync': pol.union_sync,
+                        'sha256': digest,
+                        'l2': float(f32.norm().item()),
+                        'max_abs': float(f32.abs().max().item()),
+                        'll0_bit_exact': ll0_match,
+                        'rms_check_ok': rms_ok,
+                    })
+                    if rank == 0 and item.get('save_rank0'):
+                        torch.save(first_out.cpu(), out_root / f'{cname}_bs{bs}_rank0.pt')
+            finally:
+                case.destroy()
+                torch.npu.empty_cache()
+    finally:
+        base_buf.destroy()
 
     (out_root / f'rank{rank:04d}.json').write_text(json.dumps(records))
     dist.barrier(group)
