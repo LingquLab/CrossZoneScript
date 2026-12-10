@@ -45,7 +45,20 @@ def main(args):
     work.mkdir(exist_ok=True)
     transport = PodTransport(args, work)
     if args.get('inspect'):
-        print(json.dumps(transport.call(0, INSPECT, 60, 'read-shared-scan')))
+        report = dict(scope='saved scan state and green-local continuation errors only', npu_test_run=False)
+        report['current'] = transport.call(0, INSPECT, 60, 'read-shared-scan')
+        report['continuation_errors'] = []
+        for name in ('0-watch-prepared-shared-scan.log', '0-run-shared-scan.log'):
+            path = work / name
+            if path.is_file():
+                # 只返回错误类型和断言标签，不导出传输原文或命令参数。
+                tags = []
+                for line in path.read_text(errors='replace').splitlines():
+                    match = re.fullmatch(r'(AssertionError|RuntimeError|KeyError|FileNotFoundError|TypeError)(?:: ([A-Z][A-Z0-9_]{1,100}))?', line.strip())
+                    if match:
+                        tags.append(match.group(0))
+                report['continuation_errors'].append(dict(file=name, bytes=path.stat().st_size, tags=tags[-6:]))
+        print(json.dumps(report))
         return 0
     if args.get('watch_only'):
         source = 'CONFIG=' + repr(dict(watch_only=True)) + '\n' + Path(__file__).with_name('shared_scan_remote.py').read_text()
