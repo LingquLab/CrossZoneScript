@@ -13,7 +13,7 @@ from common import HOSTS, connect
 
 REPO = '/home/c00996840/ai/DeepGEMM-Ascend-public'
 SCRIPT = REPO + '/scripts/pull_and_run_megamoe_ep64.sh'
-TASK = 'pr3-ep64-host-attempt-20261210-r3'
+TASK = 'pr3-ep64-host-attempt-20261210-r4'
 
 REMOTE_PREFLIGHT = r'''
 import hashlib,json,os,re,subprocess
