@@ -36,7 +36,7 @@ def main():
  with tempfile.TemporaryDirectory(prefix='urma-ep16-src-',dir=Path.cwd(),ignore_cleanup_errors=True) as tmp:
   work=Path(tmp).resolve();repo=work/'candidate'
   call(['git','init','--quiet',str(repo)])
-  call(['git','-c','http.https://github.com/.sslVerify=false','-C',str(repo),'fetch','--no-tags','--depth=1','https://github.com/LingquLab/TileXR.git',revision],240)
+  call(['git','-c','http.version=HTTP/1.1','-c','http.https://github.com/.sslVerify=false','-C',str(repo),'fetch','--no-tags','--depth=1','https://github.com/LingquLab/TileXR.git',revision],240)
   assert call(['git','-C',str(repo),'rev-parse','FETCH_HEAD']).decode().strip()==revision
   archives=[]
   target=work/'source.tar.gz';call(['git','-C',str(repo),'archive','--format=tar.gz','-o',str(target),revision],240);archives.append(target)
@@ -44,7 +44,7 @@ def main():
    entry=call(['git','-C',str(repo),'ls-tree',revision,'3rdparty/'+name]).decode().split()
    assert entry[0]=='160000';sha=entry[2];dep=work/name
    call(['git','init','--quiet',str(dep)])
-   call(['git','-c','http.https://github.com/.sslVerify=false','-C',str(dep),'fetch','--no-tags','--depth=1',url,sha],240)
+   call(['git','-c','http.version=HTTP/1.1','-c','http.https://github.com/.sslVerify=false','-C',str(dep),'fetch','--no-tags','--depth=1',url,sha],240)
    assert call(['git','-C',str(dep),'rev-parse','FETCH_HEAD']).decode().strip()==sha
    target=work/(name+'.tar.gz');call(['git','-C',str(dep),'archive','--format=tar.gz','-o',str(target),sha]);archives.append(target)
   bundle=work/'bundle.tar'
