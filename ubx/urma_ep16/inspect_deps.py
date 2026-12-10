@@ -3,13 +3,16 @@ from pathlib import Path
 
 REMOTE=r'''import json,pathlib,sys
 roots=[]
+matches=[]
 for p in sorted(pathlib.Path('/root').glob('**/.ubx-clock-revision')):
-    p=p.parent.parent
+    matches.append(str(p))
+for p in sorted(pathlib.Path('/root').glob('*')):
+    if not p.is_dir(): continue
     rows={'path':str(p),'exists':p.is_dir()}
     rows['clock_revision']=(p/'clock-source/.ubx-clock-revision').is_file()
     rows['straggler']=(p/'clock-install/include/tilexr_straggler.h').is_file()
     roots.append(rows)
-print(json.dumps({'roots':roots},separators=(',',':')))
+print(json.dumps({'roots':roots,'revision_files':matches[:32]},separators=(',',':')))
 '''
 
 def main():
