@@ -81,8 +81,8 @@ print(json.dumps({'phase':p.read_text().strip() if p.exists() else None,'control
 def main():
  p=argparse.ArgumentParser();p.add_argument('--args-file',type=Path,required=True);a=json.loads(p.parse_args().args_file.read_text(encoding='utf-8'))
  rev=a['revision'];attempt=int(a.get('attempt',1));assert re.fullmatch('[0-9a-f]{40}',rev)
- host=a.get('host','root@90.90.93.188');assert host in ('root@90.90.93.188','root@90.90.93.84')
- suffix='-84' if host.endswith('.84') else ''
+ host=a.get('host','root@90.90.93.188');assert host in ('root@90.90.93.188','root@90.90.93.84','root@90.90.93.184')
+ suffix='-'+host.rsplit('.',1)[1] if not host.endswith('.188') else ''
  log=Path(f'urma-ep16-bs512-{rev[:7]}{suffix}-{attempt}.green.log');local=[]
  if log.is_file():
   selected=[line.strip() for line in log.read_text(errors='replace').splitlines() if re.search(r'AssertionError|RuntimeError|File |Traceback|Error:',line)]

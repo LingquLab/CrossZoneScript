@@ -21,8 +21,8 @@ def main():
   ranks_columns=['rank','output_matches','invalid_cores','urma_pending','urma_cqe_errors','nda_timeouts'],
   ranks=[[int(name[4:]),r['output_matches'],r['invalid_core_count'],r.get('urma_queues',{}).get('pending'),
     r.get('urma_cqe_error_count'),r.get('nda_cq_timeout_count')] for name,r in sorted(rows.items(),key=lambda item:int(item[0][4:]))],
-  nda_snapshots=dict(patterns),controller=remote['controller'],clock_errors=remote['clock_errors'],
-  summary=remote['summary'],trace=remote['trace'],active=remote['active'],
+  nda_snapshots=dict(patterns),controller=remote['controller'][-2:],clock_error_ranks=len(remote['clock_errors']),clock_error_patterns=list(dict.fromkeys(m for rows in remote['clock_errors'].values() for m in rows))[:3],
+  summary=remote['summary'],trace=remote['trace'],active=remote['active'],clock_models=remote['clock_models'],rank_logs=remote['rank_logs'],
   occupancy=[dict(busy=[d['device'] for d in status[k]['devices'] if d['state']=='busy'],
    unknown=[d['device'] for d in status[k]['devices'] if d['state']=='unknown']) for k in ('first','second')],
   cleanup=status.get('retained_cleanup'))
