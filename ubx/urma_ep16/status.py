@@ -31,7 +31,7 @@ def main():
  p=argparse.ArgumentParser();p.add_argument('--args-file',type=Path,required=True);a=json.loads(p.parse_args().args_file.read_text(encoding='utf-8'))
  rev=a['revision'];assert re.fullmatch('[a-f0-9]{40}',rev)
  root='/root/ubx-ep16-urma-'+rev[:12]
- host=a.get('host','root@90.90.93.188');assert host in ('root@90.90.93.188','root@90.90.93.84')
+ host=a.get('host','root@90.90.93.188');assert host in ('root@90.90.93.188','root@90.90.93.84','root@90.90.93.184')
  win=Path(os.environ.get('WINDIR','C:/Windows'))/'System32/OpenSSH/ssh.exe';ssh=str(win) if win.exists() else shutil.which('ssh')
  r=subprocess.run([ssh,'-o','BatchMode=yes','-o','ConnectTimeout=12','-o','StrictHostKeyChecking=yes',host,shlex.join(['python3','-',root])],input=EVIDENCE.encode(),capture_output=True,timeout=45)
  Path('urma-ep16-status.green.log').write_bytes(r.stdout+r.stderr);assert r.returncode==0
