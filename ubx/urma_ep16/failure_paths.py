@@ -18,10 +18,11 @@ def classify(dest,source,token):
  if source//4==dest//4 or not((source^dest)&2):return 'source_urma_direct'
  if nda_selected(source,token):return 'nda'
  return 'relay_mem_fullmesh_second' if not(token&1) else 'relay_mem_clos_second'
-paths=collections.Counter();offsets=collections.Counter();examples=[];total=0
+paths=collections.Counter();offsets=collections.Counter();examples=[];total=0;rounds=[]
 wait_paths=collections.Counter();wait_masks=collections.Counter();wait_examples=[];field_paths=collections.Counter()
 for file in sorted(case.glob('rank*/failure-round*.json')):
  row=json.loads(file.read_bytes());dest=row['rank'];fields=row.get('output_fields',{});total+=fields.get('hidden_bad_rows',0)
+ rounds.append([dest,row['round'],fields.get('hidden_bad_rows'),fields.get('weights_bad_rows'),fields.get('identity_bad_rows')])
  for item in fields.get('first',[]):
   expert,source,token=item['expected_identity'];assert expert//24==dest
   path=classify(dest,source,token)
@@ -37,17 +38,17 @@ for file in sorted(case.glob('rank*/failure-round*.json')):
   token,lane=hits[ordinal];path=classify(dest,source,token)
   wait_paths[path]+=1;wait_masks[str(record[10])]+=1
   if len(wait_examples)<4:wait_examples.append({'rank':dest,'epoch':record[1],'source':source,'token':token,'expert':local_expert,'path':path,'covered_mask':record[10]})
-print(json.dumps({'field_paths_by_match_mask':dict(field_paths),'wait_paths':dict(wait_paths),'wait_masks':dict(wait_masks),'wait_examples':wait_examples,'hidden_bad_rows':total,'retained_samples':sum(paths.values()),'paths':dict(paths),'offsets':dict(offsets),'examples':examples},separators=(',',':')))
+print(json.dumps({'failure_round_columns':['rank','round','hidden_bad','weights_bad','identity_bad'],'failure_rounds':rounds,'field_paths_by_match_mask':dict(field_paths),'wait_paths':dict(wait_paths),'wait_masks':dict(wait_masks),'wait_examples':wait_examples,'hidden_bad_rows':total,'retained_samples':sum(paths.values()),'paths':dict(paths),'offsets':dict(offsets),'examples':examples},separators=(',',':')))
 '''
 def main():
  p=argparse.ArgumentParser();p.add_argument('--args-file',type=Path,required=True);a=json.loads(p.parse_args().args_file.read_text(encoding='utf-8'))
  percent=float(a.get('percent',32.5));assert percent in (0.0,32.5)
  tag='32p5' if percent==32.5 else '0'
  revision=a['revision'];assert re.fullmatch('[a-f0-9]{40}',revision);attempt=int(a.get('attempt',1))
- host=a['host'];assert host in ('root@90.90.93.184','root@90.90.93.84')
+ host=a['host'];assert host in ('root@90.90.93.184','root@90.90.93.84','root@90.90.93.188','root@90.90.93.79')
  win=Path(os.environ.get('WINDIR','C:/Windows'))/'System32/OpenSSH/ssh.exe';ssh=str(win) if win.exists() else shutil.which('ssh')
  command=['python3','-','/root/ubx-ep16-urma-'+revision[:12],f'bs512-full-nda{tag}-urma-{attempt}',str(percent)]
  r=subprocess.run([ssh,'-o','BatchMode=yes','-o','ConnectTimeout=12','-o','StrictHostKeyChecking=yes',host,shlex.join(command)],input=REMOTE.encode(),capture_output=True,timeout=45)
  Path('ep16-sgl-failure-paths.green.log').write_bytes(r.stdout+r.stderr);assert r.returncode==0,'read retained path samples failed'
- text=json.dumps(json.loads(r.stdout),separators=(',',':'));assert len(text.encode())<2500;print(text)
+ text=json.dumps(json.loads(r.stdout),separators=(',',':'));assert len(text.encode())<4500;print(text)
 if __name__=='__main__':main()
