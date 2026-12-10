@@ -103,8 +103,8 @@ if row['status']=='passed':
 
 
 def main():
-    root=Path.cwd()/'run'/TASK; root.mkdir(parents=True,exist_ok=False)
     run_id=datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%S')+'-'+uuid.uuid4().hex[:8]
+    root=Path.cwd()/'run'/TASK/run_id; root.mkdir(parents=True,exist_ok=False)
     with ThreadPoolExecutor(max_workers=8) as pool:
         rows=list(pool.map(lambda h:remote(h,root,False),HOSTS))
     report=dict(task_id=TASK,phase='preflight',repo=REPO,script=SCRIPT,hosts=HOSTS,started_china=china_now(),nodes=rows,npu_tests_run=False,run_started=False)
