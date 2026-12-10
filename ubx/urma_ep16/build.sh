@@ -41,6 +41,7 @@ cmake -S "$root/source/dispatch/dispatch-release" -B "$root/dispatch-build" \
  -DUBX_CLOCK_TILEXR_SOURCE="$deps/clock-source" -DUBX_CLOCK_TILEXR_INSTALL="$deps/clock-install"
 phase=dispatch-build
 cmake --build "$root/dispatch-build" -j8
+cmake --build "$root/dispatch-build" --target ubx_dispatch_ep16_urma_sge_probe -j8
 phase=fixtures
 python3 "$root/source/dispatch/dispatch-release/testcase/generate_cases.py" --mode ep16 --output "$root/fixtures"
 printf '%s\n' "$revision" > "$root/build-revision"
