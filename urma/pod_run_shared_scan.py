@@ -32,8 +32,18 @@ p=home/'latest.json'
 if p.is_file() and json.loads(p.read_text()).get('run_id'):
  run=json.loads(p.read_text())['run_id'];p=home/'state'/('dispatch-nightly-'+run)/'summary.json'
  if p.is_file():
-  data=json.loads(p.read_text());report['progress']={k:data.get(k) for k in ('status','reason','cases_passed','cases_failed','cases_pending','npu_may_be_active','cleanup')}
+  data=json.loads(p.read_text());report['progress']={k:data.get(k) for k in ('status','reason','cases_passed','cases_failed','cases_pending','npu_may_be_active')}
+  clean=data.get('cleanup',[]);report['cleanup']=dict(nodes=len(clean),confirmed=len(clean)==8 and all(n.get('status')=='PASS' and n.get('owned_remaining')==0 for n in clean))
   report['last_nodes']=[{k:n.get(k) for k in ('node','status','reason','current_case')} for b in data.get('attempts',[])[-1:] for n in b.get('nodes',[])]
+  report['occupancy_evidence']=[]
+  report['harvest_evidence']=[]
+  for b in data.get('attempts',[])[-1:]:
+   for n in b.get('nodes',[]):
+    snap=n.get('occupancy_at_stop') or {};devices=snap.get('devices',[])
+    if devices:
+     foreign=[dict(device=d.get('device'),state=d.get('state'),own=d.get('own'),foreign=d.get('foreign'),processes=[{k:p.get(k) for k in ('pid','exists','program','task_tag','test_path','verified_task_exit','metadata_read') if k in p} for p in d.get('processes',[]) if not p.get('task_tag')][:2]) for d in devices if d.get('foreign') or d.get('state')=='unknown']
+     report['occupancy_evidence'].append(dict(node=n['node'],updated_at=snap.get('updated_at'),foreign_devices=foreign[:4]))
+   report['harvest_evidence']=[dict(node=n.get('node'),status=n.get('status'),passed=len(n.get('passed_cases',[])),failed=len(n.get('failed_cases',[])),common_environment_error=n.get('common_environment_error'),errors=n.get('errors',[])[:2]) for n in b.get('harvest',[])]
 for p in (home/'logs').glob('*.log'):
  report[p.name]=[s[:220] for s in p.read_text(errors='replace').splitlines() if any(v in s for v in ('Error','Traceback','AssertionError'))][-6:]
 print(json.dumps(report))
