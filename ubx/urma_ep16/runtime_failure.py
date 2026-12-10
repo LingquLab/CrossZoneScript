@@ -33,14 +33,19 @@ selected_logs=[]
 for path in sorted(set(candidates),key=lambda p:p.stat().st_mtime):
  with path.open('rb') as file:
   size=path.stat().st_size;file.seek(max(0,size-2*1024*1024));lines=file.read().decode(errors='replace').splitlines()
- hits=[clean(line) for line in lines if pattern.search(line)]
- if hits:selected_logs.append(dict(file=path.name,bytes=size,errors=hits[:14]))
+ if not any('ubx_dispatch' in line for line in lines):continue
+ hits=[clean(line) for line in lines if re.search(r'\[ERROR\]|507046|AIC_ERROR|AIV_ERROR|aicore.*exception|vector.*exception|mte.*error|error.*pc|current.*pc',line,re.I)]
+ if hits:
+  priority=sum(bool(re.search(r'507046|AIC_ERROR|AIV_ERROR|aicore.*exception|vector.*exception',line,re.I)) for line in hits)
+  selected_logs.append(dict(file=path.name,bytes=size,priority=priority,errors=hits[:40]))
 full=dict(revision=revision,attempt=attempt,worker_errors=workers,window=[since,until],plog_candidates=len(candidates),plogs=selected_logs)
 (case/'runtime-failure-evidence.json').write_text(json.dumps(full),encoding='utf-8')
 summary=dict(revision=revision,attempt=attempt,rank8=next((row for row in workers if row['rank']==8),None),
  worker_error_ranks=sum(bool(row['errors']) for row in workers),plog_candidates=len(candidates),plogs=[])
-for row in selected_logs[:3]:
- summary['plogs'].append(dict(file=row['file'],errors=row['errors'][:3]))
+ordered=sorted(selected_logs,key=lambda row:row['priority'],reverse=True)
+summary['matching_worker_plogs']=len(ordered)
+for index,row in enumerate(ordered[:2]):
+ summary['plogs'].append(dict(file=row['file'],error_count=len(row['errors']),errors=row['errors'][:(8 if index==0 else 2)]))
 text=json.dumps(summary,separators=(',',':'));assert len(text.encode())<5200
 print(text)
 '''
