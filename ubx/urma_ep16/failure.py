@@ -42,6 +42,11 @@ for file in sorted(case.glob('rank*/failure-round*.json')):
   'invalid_core_count':len(invalid),'first_invalid_cores':invalid[:4]}
  item=validation[file.parent.name]
  if 'output_fields' in row:item['output_fields']=row['output_fields']
+ if 'urma_wait_timeouts' in row:
+  waits=row['urma_wait_timeouts']
+  item['wait_timeout_count']=len(waits)
+  item['wait_timeout_stage_counts']=dict(collections.Counter(str(record[2]) for record in waits))
+  item['first_wait_timeout_records']=[record for stage in (1,2) for record in [r for r in waits if r[2]==stage][:2]]
  if 'urma_cqe_errors' in row:
   errors=row['urma_cqe_errors']
   item['urma_cqe_error_count']=len(errors)

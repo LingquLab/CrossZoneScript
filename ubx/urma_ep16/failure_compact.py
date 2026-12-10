@@ -30,6 +30,17 @@ def main():
  if field_rows:
   output['output_field_totals']={k:sum(r[k] for r in field_rows) for k in ('rows','hidden_bad_rows','weights_bad_rows','identity_bad_rows')}
   output['first_rank_output_fields']=field_rows[0]
+ wait_counts=collections.Counter();wait_examples=[]
+ for rank,row in sorted(rows.items(),key=lambda item:int(item[0][4:])):
+  wait_counts.update(row.get('wait_timeout_stage_counts',{}))
+  for record in row.get('first_wait_timeout_records',[]):
+   if sum(sample['record'][2]==record[2] for sample in wait_examples)<2:
+    wait_examples.append({'rank':int(rank[4:]),'record':record})
+ if wait_counts:
+  output['wait_timeout_stage_counts']=dict(wait_counts)
+  output['wait_timeout_record_columns']={'receiver':['index','epoch','stage','core','remaining','issued','task','input_slot','source','expert','covered_mask','head0','head7','tail0','tail7','status'],
+   'sender':['index','epoch','stage','worker','bank_states','remaining','bank','token','sq_submitted','sq_prepared','sq_retired','covered_mask','head0','head7','complete','status']}
+  output['wait_timeout_examples']=wait_examples
  if any('507046' in message for message in output['worker_error_patterns']):
   runtime=capture(runtime_failure)
   output['runtime']={'matching_worker_plogs':runtime['matching_worker_plogs'],
