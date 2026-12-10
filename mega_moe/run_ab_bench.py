@@ -37,7 +37,7 @@ import csv, json, math, os, pathlib, signal, subprocess, sys, time
 ROOT = pathlib.Path('/workspace/codex-8767a12a-mte-ab')
 REVISIONS = {
     'base': '501ed15b12bf1fcaf4adbf1fccb9d38f9fc9293e',
-    'candidate': '897c7e4491b0f588c2b830db266f4d5e6ae6ee5f',
+    'candidate': '30127dd3e0fb41d086d8efe71242bfda51ea3731',
 }
 SPEC = json.loads(sys.argv[1])
 TAG = SPEC['segment']

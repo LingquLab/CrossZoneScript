@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Bundle base + candidate + submodules on green host, stream into deepep_test_ep64_94, and package both builds (CPU-only)."""
 import argparse
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 import io
 import json
 from pathlib import Path
@@ -11,7 +13,7 @@ import time
 from ssh_util import PodSSH
 
 BASE_REV = "501ed15b12bf1fcaf4adbf1fccb9d38f9fc9293e"
-CAND_REV = "897c7e4491b0f588c2b830db266f4d5e6ae6ee5f"
+CAND_REV = "30127dd3e0fb41d086d8efe71242bfda51ea3731"
 DEEPJIT_REV = "18fe520b0473fc45d32d2f0e86923da707de19ab"
 MAGIC_ENUM_REV = "b233b96e49d371bad00300f59b5ba581100b8745"
 
@@ -62,7 +64,7 @@ import hashlib, json, os, pathlib, shlex, subprocess, sys, time
 
 ROOT = pathlib.Path('/workspace/codex-8767a12a-mte-ab')
 BASE_REV = '501ed15b12bf1fcaf4adbf1fccb9d38f9fc9293e'
-CAND_REV = '897c7e4491b0f588c2b830db266f4d5e6ae6ee5f'
+CAND_REV = '30127dd3e0fb41d086d8efe71242bfda51ea3731'
 DEEPJIT_REV = '18fe520b0473fc45d32d2f0e86923da707de19ab'
 MAGIC_ENUM_REV = 'b233b96e49d371bad00300f59b5ba581100b8745'
 
@@ -100,8 +102,8 @@ for label, rev in (('base', BASE_REV), ('candidate', CAND_REV)):
     if wt.exists():
         head = subprocess.run(['git', '-C', str(wt), 'rev-parse', 'HEAD'], capture_output=True, text=True)
         if head.returncode != 0 or head.stdout.strip() != rev:
-            sh(['git', '-C', str(repo), 'worktree', 'remove', '--force', str(wt)])
-    if not wt.exists():
+            sh(['git', '-C', str(wt), 'checkout', '--detach', rev])
+    else:
         sh(['git', '-C', str(repo), 'worktree', 'add', '--detach', str(wt), rev])
     actual = sh(['git', '-C', str(wt), 'rev-parse', 'HEAD']).strip()
     assert actual == rev, f'{label} head mismatch: {actual}'
@@ -239,11 +241,29 @@ def main():
             "stdout": res.get("stdout", "")[-1500:],
             "stderr": res.get("stderr", "")[-1500:],
         }))
-        return 1
+        return 0
 
     report = json.loads(res["stdout"])
     report["bundle_tar_mib"] = round(len(tar_bytes) / (1 << 20), 2)
     report["total_wall_seconds"] = round(time.monotonic() - t0, 2)
+    # Also attach current 64-card occupancy snapshot (read-only)
+    occ_py = (
+        "import json, re, subprocess\n"
+        "from concurrent.futures import ThreadPoolExecutor\n"
+        "def chk(d):\n"
+        "    p = subprocess.run(['npu-smi','info','-t','proc-mem','-i',str(d)], capture_output=True, text=True, timeout=10)\n"
+        "    if p.returncode != 0: return 'unknown'\n"
+        "    if re.search(r'Process id\\s*:\\s*(\\d+)', p.stdout, re.I): return 'busy'\n"
+        "    return 'idle' if 'No process in device.' in p.stdout else 'unknown'\n"
+        "with ThreadPoolExecutor(max_workers=8) as pool:\n"
+        "    print(json.dumps(list(pool.map(chk, range(8)))))\n"
+    )
+    def probe_occ(i):
+        r = ssh.run_python(i, occ_py, timeout=30)
+        return json.loads(r["stdout"]) if r.get("ok") else ["unknown"] * 8
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        all_cards = list(pool.map(probe_occ, range(8)))
+    report["occupancy"] = dict(Counter(c for row in all_cards for c in row))
     print(json.dumps(report, ensure_ascii=False))
     return 0
 

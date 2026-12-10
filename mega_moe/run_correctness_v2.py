@@ -231,7 +231,7 @@ def get_snap(variant, prefix):
 
 snaps = {
     'base': get_snap('base', '501ed15b'),
-    'candidate': get_snap('candidate', '897c7e44'),
+    'candidate': get_snap('candidate', '30127dd3'),
 }
 
 def sync_snap(snap):
@@ -431,7 +431,7 @@ for bs in (32, 128):
 out = {
     'status': 'PASS' if all_exact else 'CHECK_DIFF',
     'base_revision': '501ed15b12bf1fcaf4adbf1fccb9d38f9fc9293e',
-    'cand_revision': '897c7e4491b0f588c2b830db266f4d5e6ae6ee5f',
+    'cand_revision': '30127dd3e0fb41d086d8efe71242bfda51ea3731',
     'base_wall_seconds': r_base['wall_seconds'],
     'cand_wall_seconds': r_cand['wall_seconds'],
     'sync': sync_info,
