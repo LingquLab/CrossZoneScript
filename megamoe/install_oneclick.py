@@ -17,7 +17,7 @@ def main():
     parser=argparse.ArgumentParser();parser.add_argument('--args-file',type=Path,required=True)
     args=json.loads(parser.parse_args().args_file.read_text(encoding='utf-8-sig'))
     archive=Path(__file__).with_name('megamoe-oneclick.zip').read_bytes()
-    if hashlib.sha256(archive).hexdigest()!='9dd6eae1374dbcc27ab8fa5f6a505d398675190dea50f9391a555320b8fc8cf4':
+    if hashlib.sha256(archive).hexdigest()!='2dd3642043e1fd01e75a5ee4b99491389adc3f6983446b26b235103fab558a10':
         raise RuntimeError('脚本包哈希不一致')
     workspace=Path(args['workspace']);target=workspace/'megamoe-oneclick'
     state=Path.cwd()/'pod64-preflight'
