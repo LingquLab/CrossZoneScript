@@ -49,7 +49,9 @@ def main():
  remote=['python3','-']
  if 'revision' in a:
   revision=a['revision'];attempt=int(a.get('attempt',1));assert re.fullmatch('[0-9a-f]{40}',revision) and 1<=attempt<=99
-  remote.extend(['/root/ubx-ep16-urma-'+revision[:12],f'bs512-full-nda32p5-urma-{attempt}'])
+  percent=float(a.get('percent',32.5));assert percent in (0.0,32.5)
+  tag='32p5' if percent==32.5 else '0'
+  remote.extend(['/root/ubx-ep16-urma-'+revision[:12],f'bs512-full-nda{tag}-urma-{attempt}'])
  win=Path(os.environ.get('WINDIR','C:/Windows'))/'System32/OpenSSH/ssh.exe';ssh=str(win) if win.exists() else shutil.which('ssh')
  r=subprocess.run([ssh,'-o','BatchMode=yes','-o','ConnectTimeout=12','-o','StrictHostKeyChecking=yes',host,shlex.join(remote)],input=REMOTE.encode(),capture_output=True,timeout=75)
  Path('urma-ep16-occupancy.green.log').write_bytes(r.stdout+r.stderr);assert r.returncode==0

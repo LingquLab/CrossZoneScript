@@ -80,6 +80,8 @@ def available_port():
 def main():
  root=Path(sys.argv[1]);revision=sys.argv[2];attempt=int(sys.argv[3]);assert 1<=attempt<=99
  config=json.loads(sys.argv[4]) if len(sys.argv)>4 else {}
+ percent=float(config.get('percent',32.5));assert percent in (0.0,32.5)
+ tag='32p5' if percent==32.5 else '0'
  host=config.get('host','root@90.90.93.188');assert host in ('root@90.90.93.188','root@90.90.93.84','root@90.90.93.184')
  target84=host.endswith('.84');target184=host.endswith('.184')
  assert (root/'build-revision').read_text().strip()==revision
@@ -104,7 +106,7 @@ def main():
   assert target84 or target184
  else:
   qualification=Path(config.get('qualification','/root/ubx-hccl-qualification/839f2fe249db2e7dab67/record.json'));assert qualification.is_file()
- label=f'bs512-full-nda32p5-urma-{attempt}';case=root/label;assert not case.exists(),'case already exists; inspect retained evidence'
+ label=f'bs512-full-nda{tag}-urma-{attempt}';case=root/label;assert not case.exists(),'case already exists; inspect retained evidence'
  phase=root/(label+'-phase.txt');cleanup={}
  def mark(value):phase.write_text(value)
  mark('preflight')
@@ -132,14 +134,14 @@ def main():
   '--case-dir',str(root/'fixtures/ep16'),'--output',str(case),'--port',str(port),
   '--bs','512','--profile-mode','full','--warmup','10','--measured','50',
   '--clock-install',config.get('clock_install','/root/ubx-replicate4-rdma-two-groups-bs32-bc995a1-ab-188-79/clock-install'),
-  '--rdma-two-hop-percent','32.5','--nics',*nics]
+  '--rdma-two-hop-percent',str(percent),'--nics',*nics]
  with (root/(label+'-controller.log')).open('w') as log,redirect_stdout(log),redirect_stderr(log):
   runner.main()
  mark('validate')
  summary=json.loads((case/'summary.json').read_bytes())
  assert summary['passed'] and summary['clock_aligned'] and summary['round_end_barrier']
  assert summary['stage_details_enabled'] and summary['profile_mode']=='full'
- assert (summary['bs'],summary['warmup'],summary['measured'],summary['rdma_two_hop_percent'])==(512,10,50,32.5)
+ assert (summary['bs'],summary['warmup'],summary['measured'],summary['rdma_two_hop_percent'])==(512,10,50,percent)
  trace=case/'dispatch.last.trace.json';data=trace.read_bytes();events=json.loads(data)['traceEvents']
  assert {(e['pid'],e['tid']) for e in events if e['name']=='Dispatch'}=={(r,c) for r in range(16) for c in range(56)}
  assert {e['pid'] for e in events if e['name']=='Round barrier'}==set(range(16))
@@ -147,7 +149,7 @@ def main():
  for rank in range(16):
   rows=[json.loads(line) for line in (case/f'rank{rank}/rounds.jsonl').read_text().splitlines()]
   assert len(rows)==60 and all(r['verified'] for r in rows)
- row=dict(passed=True,revision=revision,host=host,bs=512,percent=32.5,backend='urma-payload-plus-directed-nda',
+ row=dict(passed=True,revision=revision,host=host,bs=512,percent=percent,backend='urma-payload-plus-directed-nda' if percent else 'urma-payload-plus-mem-relay',
   profile_mode='full',warmup=10,measured=50,clock_aligned=True,round_end_barrier=True,
   rank_mean_us=summary['rank_mean_us'],round_max_mean_us=summary['round_rank_max_mean_us'],
   round_max_p95_us=summary['round_rank_max_p95_us'],skew_us=summary['max_rank_start_skew_us'],

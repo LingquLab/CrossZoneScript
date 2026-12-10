@@ -6,7 +6,8 @@ REMOTE=r'''
 import datetime,itertools,json,pathlib,re,sys
 root=pathlib.Path(sys.argv[1]);revision=sys.argv[2];attempt=int(sys.argv[3])
 assert (root/'build-revision').read_text().strip()==revision
-case=root/('bs512-full-nda32p5-urma-'+str(attempt))
+percent=float(sys.argv[4]);tag='32p5' if percent==32.5 else '0'
+case=root/('bs512-full-nda'+tag+'-urma-'+str(attempt))
 workers=[];timestamps=[];pids=set();pattern=re.compile(r'507046|error|exception|fault|timeout|failed|overflow|illegal|assert',re.I)
 def clean(line):
  return re.sub(r'[\x00-\x1f\x7f]',' ',line).replace(str(root),'<run>')[:420]
@@ -54,13 +55,14 @@ def main():
  parser=argparse.ArgumentParser();parser.add_argument('--args-file',type=Path,required=True)
  args=json.loads(parser.parse_args().args_file.read_text(encoding='utf-8'))
  revision=args['revision'];attempt=int(args.get('attempt',1));host=args['host']
+ percent=float(args.get('percent',32.5));assert percent in (0.0,32.5)
  assert re.fullmatch('[a-f0-9]{40}',revision) and 1<=attempt<=99
  assert host in ('root@90.90.93.184','root@90.90.93.84','root@90.90.93.188')
  win=Path(os.environ.get('WINDIR','C:/Windows'))/'System32/OpenSSH/ssh.exe'
  ssh=str(win) if win.exists() else shutil.which('ssh')
  root='/root/ubx-ep16-urma-'+revision[:12]
  result=subprocess.run([ssh,'-o','BatchMode=yes','-o','ConnectTimeout=12','-o','StrictHostKeyChecking=yes',host,
-  shlex.join(['python3','-',root,revision,str(attempt)])],input=REMOTE.encode(),capture_output=True,timeout=75)
+  shlex.join(['python3','-',root,revision,str(attempt),str(percent)])],input=REMOTE.encode(),capture_output=True,timeout=75)
  Path('urma-runtime-failure.green.log').write_bytes(result.stdout+result.stderr)
  assert result.returncode==0,'runtime evidence read failed; saved green log'
  print(json.dumps(json.loads(result.stdout),separators=(',',':')))
