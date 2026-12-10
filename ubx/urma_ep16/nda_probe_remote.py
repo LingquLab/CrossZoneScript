@@ -74,13 +74,13 @@ def main():
     cases=config.get('cases',[[0,3776,1],[0,3808,1],[0,4064,1],[0,4096,1],[1,3776,1],[2,3808,1]])
     assert 1<=len(cases)<=8
     reports=[]
-    for case_spec in cases:
+    for case_index,case_spec in enumerate(cases):
         assert len(case_spec) in (3,4)
         mode,length,count=case_spec[:3]
         capture_before=case_spec[3] if len(case_spec)==4 else 1
         assert capture_before in (0,1)
         assert (mode,length) in ((0,3776),(0,3808),(0,4064),(0,4096),(1,3776),(2,3808)) and 1<=count<=64
-        case=out/f'mode{mode}-bytes{length}-count{count}-capture{capture_before}';case.mkdir();port=port_set()
+        case=out/f'case{case_index}-mode{mode}-bytes{length}-count{count}-capture{capture_before}';case.mkdir();port=port_set()
         with Server(('127.0.0.1',port),Handler) as server,ExitStack() as files:
             server.gate=Gate(str(port),nodes=16)
             thread=threading.Thread(target=server.serve_forever,daemon=True);thread.start();workers=[]
