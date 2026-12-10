@@ -13,7 +13,7 @@ from common import HOSTS, connect
 
 REPO = '/home/c00996840/ai/DeepGEMM-Ascend-public'
 SCRIPT = REPO + '/scripts/pull_and_run_megamoe_ep64.sh'
-TASK = 'pr3-ep64-host-attempt-20261210-r4'
+TASK = 'pr3-ep64-host-attempt-20261210-r5'
 
 REMOTE_PREFLIGHT = r'''
 import hashlib,json,os,re,subprocess
@@ -70,11 +70,11 @@ def china_now():
     return datetime.now(timezone(timedelta(hours=8))).isoformat()
 
 
-def remote(host, task_dir, execute):
+def remote(host, task_dir, execute, run_id):
     client=None
     try:
         client=connect(host); client.get_transport().set_keepalive(15)
-        values=dict(HOST=host, REPO=REPO, HOSTS=HOSTS)
+        values=dict(HOST=host, REPO=REPO, HOSTS=HOSTS, RUN_ID=run_id)
         code='\n'.join(k+'='+repr(v) for k,v in values.items())+'\n'+REMOTE_PREFLIGHT
         if execute:
             code += r'''
@@ -88,7 +88,7 @@ if row['status']=='passed':
     row['run_exit_code']=p.returncode; row['run_log']=str(log); row['npu_tests_run']=True
     row['run_status']='passed' if p.returncode==0 else 'failed'
 '''
-        values2={'TASK_DIR':REPO+'/run/'+TASK+'-'+host.rsplit('.',1)[1]+'-'+RUN_ID,'RUN_ID':RUN_ID}
+        values2={'TASK_DIR':REPO+'/run/'+TASK+'-'+host.rsplit('.',1)[1]+'-'+run_id}
         code='\n'.join(k+'='+repr(v) for k,v in values2.items())+'\n'+code
         command='timeout -k 15s '+('1530s' if execute else '90s')+' python3 -u -B -c '+shlex.quote(code)
         stdin,stdout,stderr=client.exec_command(command,timeout=1550 if execute else 110)
@@ -106,13 +106,13 @@ def main():
     run_id=datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%S')+'-'+uuid.uuid4().hex[:8]
     root=Path.cwd()/'run'/TASK/run_id; root.mkdir(parents=True,exist_ok=False)
     with ThreadPoolExecutor(max_workers=8) as pool:
-        rows=list(pool.map(lambda h:remote(h,root,False),HOSTS))
+        rows=list(pool.map(lambda h:remote(h,root,False,run_id),HOSTS))
     report=dict(task_id=TASK,phase='preflight',repo=REPO,script=SCRIPT,hosts=HOSTS,started_china=china_now(),nodes=rows,npu_tests_run=False,run_started=False)
     all_idle=all(row.get('status')=='passed' for row in rows)
     report['preflight_status']='passed' if all_idle else 'blocked'
     if all_idle:
         with ThreadPoolExecutor(max_workers=8) as pool:
-            run_rows=list(pool.map(lambda h:remote(h,root,True),HOSTS))
+            run_rows=list(pool.map(lambda h:remote(h,root,True,run_id),HOSTS))
         report['run_started']=True; report['npu_tests_run']=True; report['phase']='default_script_run'; report['nodes']=run_rows
         report['run_status']='passed' if all(row.get('run_status')=='passed' for row in run_rows) else 'failed'
     report['ended_china']=china_now(); report['saved_report']=str(root/'result.json')
