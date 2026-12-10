@@ -8,7 +8,7 @@ p=root/(label+'-phase.txt');controller=root/(label+'-controller.log')
 def hits(path):
  if not path.is_file():return []
  lines=path.read_text(errors='replace').splitlines()
- selected=[line.strip() for line in lines if re.search(r'error|failed|timeout|mismatch|unsupported|invalid|AssertionError|RuntimeError|Traceback|File |set device|download:|queue snapshot:|\b5\d{5}\b',line,re.I)]
+ selected=[line.strip() for line in lines if re.search(r'error|failed|timeout|mismatch|unsupported|invalid|AssertionError|RuntimeError|Traceback|File |set device|download:|queue snapshot:|open EP16 NDA provider:|dispatch completion:',line,re.I)]
  return [re.sub(r'[\x00-\x1f\x7f]',' ',line).replace(str(root),'<run>')[:260] for line in selected[-4:]]
 worker_errors={}
 for log in sorted(case.glob('rank*/worker.log')):
