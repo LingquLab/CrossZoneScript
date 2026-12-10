@@ -1,9 +1,11 @@
+# Build a pinned runtime and either the isolated SGE probe or the full clock-aligned suite.
 set -eo pipefail
 root=$1
 revision=$2
 digest=$3
 deps=$4
 qualification=${5-/root/ubx-hccl-qualification/839f2fe249db2e7dab67/record.json}
+build_mode=${6-full}
 exec 3>&1 >"$root/build.log" 2>&1
 phase=extract
 trap 'code=$?; printf "%s %s\n" "$phase" "$code" > "$root/build-status.txt"; exit "$code"' EXIT
@@ -24,8 +26,10 @@ source /usr/local/Ascend/cann-9.2.T101/set_env.sh
 # A build uses no NPU; a new host may still be locating its qualification.
 # The test runner must require a matching retained record before any NPU launch.
 if [ -n "$qualification" ]; then test -s "$qualification"; fi
-test -s "$deps/clock-source/.ubx-clock-revision"
-test -s "$deps/clock-install/include/tilexr_straggler.h"
+if [ "$build_mode" = full ]; then
+ test -s "$deps/clock-source/.ubx-clock-revision"
+ test -s "$deps/clock-install/include/tilexr_straggler.h"
+fi
 phase=runtime-configure
 cmake -S "$root/source" -B "$root/runtime-build" -DCMAKE_BUILD_TYPE=Release \
  -DBUILD_TESTING=OFF -DTILEXR_BUILD_TESTS=OFF -DTILEXR_BUILD_UNITEST=OFF \
@@ -35,15 +39,22 @@ phase=runtime-build
 cmake --build "$root/runtime-build" -j8
 cmake --install "$root/runtime-build"
 phase=dispatch-configure
+clock_options=(-DUBX_BUILD_CLOCK_CALIBRATOR=OFF)
+if [ "$build_mode" = full ]; then
+ clock_options=(-DUBX_BUILD_CLOCK_CALIBRATOR=ON
+  -DUBX_CLOCK_TILEXR_SOURCE="$deps/clock-source" -DUBX_CLOCK_TILEXR_INSTALL="$deps/clock-install")
+fi
 cmake -S "$root/source/dispatch/dispatch-release" -B "$root/dispatch-build" \
  -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF -DUBX_EP_SIZE=16 -DUBX_BUILD_HARDWARE_TESTS=ON \
- -DTILEXR_INSTALL="$root/runtime-install" -DUBX_BUILD_CLOCK_CALIBRATOR=ON \
- -DUBX_CLOCK_TILEXR_SOURCE="$deps/clock-source" -DUBX_CLOCK_TILEXR_INSTALL="$deps/clock-install"
+ -DTILEXR_INSTALL="$root/runtime-install" "${clock_options[@]}"
 phase=dispatch-build
-cmake --build "$root/dispatch-build" -j8
-cmake --build "$root/dispatch-build" --target ubx_dispatch_ep16_urma_sge_probe -j8
-phase=fixtures
-python3 "$root/source/dispatch/dispatch-release/testcase/generate_cases.py" --mode ep16 --output "$root/fixtures"
+if [ "$build_mode" = full ]; then
+ cmake --build "$root/dispatch-build" -j8
+ phase=fixtures
+ python3 "$root/source/dispatch/dispatch-release/testcase/generate_cases.py" --mode ep16 --output "$root/fixtures"
+else
+ cmake --build "$root/dispatch-build" --target ubx_dispatch_ep16_urma_sge_probe -j8
+fi
 printf '%s\n' "$revision" > "$root/build-revision"
 phase=complete
 printf '{"built":true}\n' >&3

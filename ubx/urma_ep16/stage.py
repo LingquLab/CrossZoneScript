@@ -12,10 +12,11 @@ def main():
  host=args.get('host',HOST);assert host in ('root@90.90.93.188','root@90.90.93.84','root@90.90.93.184')
  deps=args.get('deps',DEPS)
  qualification=args.get('qualification','/root/ubx-hccl-qualification/839f2fe249db2e7dab67/record.json')
+ probe_only=args.get('probe_only',False);assert isinstance(probe_only,bool)
  root='/root/ubx-ep16-urma-'+revision[:12]
  win=Path(os.environ.get('WINDIR','C:/Windows'))/'System32/OpenSSH/ssh.exe'
  ssh=str(win) if win.exists() else shutil.which('ssh');scp=str(win.with_name('scp.exe')) if win.exists() else shutil.which('scp')
- log=Path('urma-ep16-stage-'+revision[:12]+'.log')
+ log=Path('urma-ep16-stage-'+host.rsplit('.',1)[1]+'-'+revision[:12]+'.log')
  def call(command,timeout=180,payload=None):
   r=subprocess.run(command,input=payload,capture_output=True,timeout=timeout)
   with log.open('ab') as out:out.write(r.stdout);out.write(r.stderr)
@@ -27,7 +28,7 @@ def main():
   assert state['status']=='complete 0','existing build must be inspected, not replayed'
   assert remote(['cat',root+'/build-revision']).decode().strip()==revision
   print(json.dumps(dict(built=True,revision=revision,root=root,host=host,reused=True)));return
- with tempfile.TemporaryDirectory(prefix='urma-ep16-src-',dir=Path.cwd()) as tmp:
+ with tempfile.TemporaryDirectory(prefix='urma-ep16-src-',dir=Path.cwd(),ignore_cleanup_errors=True) as tmp:
   work=Path(tmp).resolve();repo=work/'candidate'
   call(['git','init','--quiet',str(repo)])
   call(['git','-c','http.https://github.com/.sslVerify=false','-C',str(repo),'fetch','--no-tags','--depth=1','https://github.com/LingquLab/TileXR.git',revision],240)
@@ -47,6 +48,6 @@ def main():
   digest=hashlib.sha256(bundle.read_bytes()).hexdigest()
   remote(['mkdir','-p',root]);call([scp,*OPTIONS,str(bundle),host+':'+root+'/bundle.tar'],240)
   script=Path(__file__).with_name('build.sh').read_bytes().replace(b'\r\n',b'\n')
-  remote(['bash','-s','--',root,revision,digest,deps,qualification],1400,script)
+  remote(['bash','-s','--',root,revision,digest,deps,qualification,'probe' if probe_only else 'full'],1400,script)
  print(json.dumps(dict(built=True,revision=revision,root=root,host=host)))
 if __name__=='__main__':main()
