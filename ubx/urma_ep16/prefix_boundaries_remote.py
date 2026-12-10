@@ -111,7 +111,7 @@ for round_id in range(2):
                 boundary='receiver_business_ub_bad_later_gm_good' if receiver_gm==expected else 'receiver_prefix_bad_after_good_upstream'
             else:boundary='output_bad_after_good_receiver_ub'
             boundaries[boundary]+=1
-            if len(examples)<8:
+            if len(examples)<8 and (not boundary.startswith('missing_') or sum(e['boundary'].startswith('missing_') for e in examples)<2):
                 example=dict(round=round_id,dest=dest,source=source,token=token,expert=expert,path=name,relay=relay,boundary=boundary,
                     output_first_diff=first_diff(output,expected),receiver_format_ok=format_ok,
                     relay_ub_ok=None if relay_ub is None else relay_ub==expected,
