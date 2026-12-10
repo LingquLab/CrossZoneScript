@@ -82,7 +82,7 @@ def main():
  config=json.loads(sys.argv[4]) if len(sys.argv)>4 else {}
  percent=float(config.get('percent',32.5));assert percent in (0.0,32.5)
  tag='32p5' if percent==32.5 else '0'
- host=config.get('host','root@90.90.93.188');assert host in ('root@90.90.93.188','root@90.90.93.84','root@90.90.93.184')
+ host=config.get('host','root@90.90.93.188');assert host in ('root@90.90.93.188','root@90.90.93.84','root@90.90.93.184','root@90.90.93.79')
  target84=host.endswith('.84');target184=host.endswith('.184')
  assert (root/'build-revision').read_text().strip()==revision
  assert (root/'build-status.txt').read_text().strip()=='complete 0'

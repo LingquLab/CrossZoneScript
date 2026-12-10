@@ -57,7 +57,7 @@ def main():
  revision=args['revision'];attempt=int(args.get('attempt',1));host=args['host']
  percent=float(args.get('percent',32.5));assert percent in (0.0,32.5)
  assert re.fullmatch('[a-f0-9]{40}',revision) and 1<=attempt<=99
- assert host in ('root@90.90.93.184','root@90.90.93.84','root@90.90.93.188')
+ assert host in ('root@90.90.93.184','root@90.90.93.84','root@90.90.93.188','root@90.90.93.79')
  win=Path(os.environ.get('WINDIR','C:/Windows'))/'System32/OpenSSH/ssh.exe'
  ssh=str(win) if win.exists() else shutil.which('ssh')
  root='/root/ubx-ep16-urma-'+revision[:12]

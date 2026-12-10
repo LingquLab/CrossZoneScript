@@ -8,8 +8,8 @@ def main():
  tag='32p5' if percent==32.5 else '0'
  revision=args['revision'];attempt=int(args.get('attempt',1));assert re.fullmatch('[a-f0-9]{40}',revision)
  root='/root/ubx-ep16-urma-'+revision[:12];host=args.get('host','root@90.90.93.188')
- assert host in ('root@90.90.93.188','root@90.90.93.84','root@90.90.93.184')
- target84=host.endswith('.84');target184=host.endswith('.184');suffix='-'+host.rsplit('.',1)[1] if target84 or target184 else ''
+ assert host in ('root@90.90.93.188','root@90.90.93.84','root@90.90.93.184','root@90.90.93.79')
+ target84=host.endswith('.84');target184=host.endswith('.184');suffix='-'+host.rsplit('.',1)[1] if host!='root@90.90.93.188' else ''
  options=['-o','BatchMode=yes','-o','ConnectTimeout=12','-o','StrictHostKeyChecking=yes','-o','ServerAliveInterval=15','-o','ServerAliveCountMax=4']
  win=Path(os.environ.get('WINDIR','C:/Windows'))/'System32/OpenSSH/ssh.exe'
  ssh=str(win) if win.exists() else shutil.which('ssh');scp=str(win.with_name('scp.exe')) if win.exists() else shutil.which('scp')
@@ -28,7 +28,7 @@ def main():
  if result.returncode:raise RuntimeError('test failed; saved green log '+str(log))
  row=json.loads(result.stdout);assert row['passed'] and row['revision']==revision
  destination=Path(r'D:\ChenBohao\09-Tackle\01-BUX-disp-comb\result-trace')
- if target84 or target184:destination=destination/('server'+host.rsplit('.',1)[1])
+ if host!='root@90.90.93.188':destination=destination/('server'+host.rsplit('.',1)[1])
  destination=destination/revision[:7];destination.mkdir(parents=True,exist_ok=True)
  target=destination/f'bs512-urma-nda{tag}-attempt{attempt}.last.trace.json';partial=target.with_suffix('.part')
  assert row['trace'].startswith(root+'/') and row['trace'].endswith('/dispatch.last.trace.json')

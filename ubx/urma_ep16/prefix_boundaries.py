@@ -6,7 +6,7 @@ def main():
     parser=argparse.ArgumentParser();parser.add_argument('--args-file',type=Path,required=True)
     args=json.loads(parser.parse_args().args_file.read_text(encoding='utf-8'))
     revision=args['revision'];assert re.fullmatch('[a-f0-9]{40}',revision)
-    host=args['host'];assert host in ('root@90.90.93.188','root@90.90.93.184','root@90.90.93.84')
+    host=args['host'];assert host in ('root@90.90.93.188','root@90.90.93.184','root@90.90.93.84','root@90.90.93.79')
     attempt=int(args.get('attempt',1));assert 1<=attempt<=99
     assert float(args.get('percent',32.5))==32.5
     win=Path(os.environ.get('WINDIR','C:/Windows'))/'System32/OpenSSH/ssh.exe'

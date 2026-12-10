@@ -28,7 +28,7 @@ print(json.dumps({'root_exists':root.exists(),'build':status.read_text().strip()
 def main():
  parser=argparse.ArgumentParser();parser.add_argument('--args-file',type=Path,required=True)
  args=json.loads(parser.parse_args().args_file.read_text(encoding='utf-8'));revision=args['revision'];host=args['host']
- assert re.fullmatch('[0-9a-f]{40}',revision) and host in ('root@90.90.93.84','root@90.90.93.184')
+ assert re.fullmatch('[0-9a-f]{40}',revision) and host in ('root@90.90.93.84','root@90.90.93.184','root@90.90.93.79')
  local=[]
  for name in (f'urma-ep16-build-and-run-{revision[:12]}-build.green.log',f'urma-ep16-stage-{host.rsplit(".",1)[1]}-{revision[:12]}.log'):
   path=Path(name)
