@@ -25,12 +25,32 @@ def occupants(device):
     return pids
 
 
-def assert_idle():
+def assert_idle(settle_seconds=0):
     from concurrent.futures import ThreadPoolExecutor
-    for _ in range(2):
+    deadline=time.monotonic()+settle_seconds;empty=0
+    while empty<2:
         with ThreadPoolExecutor(max_workers=8) as pool:rows=list(pool.map(occupants,range(16)))
-        assert not any(rows),'probe requires idle devices; no unrelated process was stopped'
-        time.sleep(.5)
+        if any(rows):
+            empty=0
+            assert time.monotonic()<deadline,'probe requires idle devices; no unrelated process was stopped'
+            time.sleep(1)
+        else:
+            empty+=1;time.sleep(.5)
+
+
+def nic_counters():
+    result={}
+    for nic in sorted(Path('/sys/class/infiniband').glob('hrn5_*')):
+        values={};unreadable=[]
+        for group in ('counters','hw_counters'):
+            for field in sorted((nic/'ports/1'/group).glob('*')):
+                if not field.is_file():continue
+                try:
+                    content=field.read_text().strip()
+                    if re.fullmatch(r'[0-9]+',content):values[group+'/'+field.name]=int(content)
+                except OSError:unreadable.append(group+'/'+field.name)
+        result[nic.name]={'values':values,'unreadable':unreadable}
+    return result
 
 
 def port_set():
@@ -83,6 +103,7 @@ def main():
         assert capture_before in (0,1)
         assert (mode,length) in ((0,3776),(0,3808),(0,4064),(0,4096),(1,3776),(2,3808)) and 1<=count<=64
         case=out/f'case{case_index}-mode{mode}-bytes{length}-count{count}-capture{capture_before}';case.mkdir();port=port_set()
+        counters_before=nic_counters();(case/'nic-before.json').write_text(json.dumps(counters_before))
         with Server(('127.0.0.1',port),Handler) as server,ExitStack() as files:
             server.gate=Gate(str(port),nodes=16)
             thread=threading.Thread(target=server.serve_forever,daemon=True);thread.start();workers=[]
@@ -118,6 +139,18 @@ def main():
                         summary['late_observations'].append(dict(requested_after_ms=values[0]['requested_after_ms'],
                             elapsed_ms_range=[min(v['elapsed_ms'] for v in values),max(v['elapsed_ms'] for v in values)],
                             **{key:sum(v[key] for v in values) for key in ('cq_ready','cq_error','received_full','received_untouched','received_partial')}))
+                counters_after=nic_counters();(case/'nic-after.json').write_text(json.dumps(counters_after))
+                deltas={}
+                for nic,after in counters_after.items():
+                    before=counters_before.get(nic,{}).get('values',{})
+                    for name,value in after['values'].items():
+                        if name in before and value!=before[name]:deltas[nic+'/'+name]=value-before[name]
+                (case/'nic-deltas.json').write_text(json.dumps(deltas))
+                relevant={name:value for name,value in deltas.items() if re.search(r'err|retry|retrans|drop|discard|nak|timeout|cnp|pause|ecn|seq|rnr',name,re.I)}
+                summary['nic_changed_counter_count']=len(deltas)
+                summary['nic_relevant_deltas']=dict(list(relevant.items())[:24])
+                summary['nic_relevant_delta_count']=len(relevant)
+                summary['nic_readable_counter_count']=sum(len(row['values']) for row in counters_before.values())
                 summary['examples']=bad[:3];reports.append(summary)
                 (case/'summary.json').write_text(json.dumps(summary))
             finally:
@@ -129,7 +162,7 @@ def main():
                     except subprocess.TimeoutExpired:worker.kill();worker.wait(timeout=5)
                 server.shutdown();thread.join(timeout=5)
         # Never reuse a failed QP. Its process exited before the next case starts.
-        assert_idle()
+        assert_idle(settle_seconds=20)
     result=dict(collection_complete=True,passed=all(r['passed'] for r in reports),revision=revision,host='root@90.90.93.79',
                 clock_aligned=True,qualification_status='not_covered_retained_8card_timeout',cases=reports,evidence=str(out),
                 executable_sha256=hashlib.sha256(binary.read_bytes()).hexdigest(),kernel_sha256=hashlib.sha256(elf.read_bytes()).hexdigest())
