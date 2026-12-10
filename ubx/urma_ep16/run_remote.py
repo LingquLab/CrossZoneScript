@@ -118,7 +118,8 @@ def main():
  os.environ['TILEXR_UDMA_ROOTINFO_PATH']=str(copied)
  os.environ['TILEXR_UDMA_QP_ROUTE_SPEC']=','.join(['port_count:4','port_count:4','local_peer_xor:1','local_peer_xor:2','local_peer_xor:3']*4)
  os.environ['TILEXR_UDMA_USE_PEER_MEM']='0'
- nics=[f'hrn5_{device//2}' for device in range(16)]
+ nics=config.get('nics',[f'hrn5_{device//2}' for device in range(16)])
+ assert isinstance(nics,list) and len(nics)==16 and all(isinstance(nic,str) and re.fullmatch(r'[A-Za-z0-9_]+',nic) for nic in nics),'invalid logical-rank NIC list'
  assert all((Path('/sys/class/infiniband')/nic).exists() for nic in set(nics))
  mark('cleanup');cleanup['observed_supervisor']={'supervisor_term_sent':0,'supervisor_kill_sent':0} if target84 or target184 else stop_observed_supervisor()
  cleanup['before_calibration']=release()
