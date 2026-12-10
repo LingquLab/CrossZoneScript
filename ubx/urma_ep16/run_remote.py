@@ -2,7 +2,7 @@
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import redirect_stdout,redirect_stderr
 from pathlib import Path
-import hashlib,json,os,re,signal,socket,sys,time,traceback
+import hashlib,json,os,re,shutil,signal,socket,sys,time,traceback
 import subprocess
 
 def occupants(device):
@@ -80,14 +80,28 @@ def available_port():
 def main():
  root=Path(sys.argv[1]);revision=sys.argv[2];attempt=int(sys.argv[3]);assert 1<=attempt<=99
  config=json.loads(sys.argv[4]) if len(sys.argv)>4 else {}
- host=config.get('host','root@90.90.93.188');assert host in ('root@90.90.93.188','root@90.90.93.84')
- target84=host.endswith('.84')
+ host=config.get('host','root@90.90.93.188');assert host in ('root@90.90.93.188','root@90.90.93.84','root@90.90.93.184')
+ target84=host.endswith('.84');target184=host.endswith('.184')
  assert (root/'build-revision').read_text().strip()==revision
  assert (root/'build-status.txt').read_text().strip()=='complete 0'
- assert not target84 or all(k in config for k in ('qualification','rootinfo','clock_install'))
+ if target184:
+  previous=Path(config['clock_artifacts']);assert previous==Path('/root/ubx-ep32-source-00ed054.iNcRKRtv')
+  clock_revision=(previous/'clock/.ubx-clock-revision').read_text().strip()
+  assert clock_revision=='3c7195b5fc8bc1584fcb05f891bc32d07e359dff','unexpected retained clock revision'
+  assert Path(config['clock_install'])==previous/'clock-install'
+  for name in ('ubx_clock_calibrate','ubx_clock_wait.o'):
+   source=previous/'build'/name;target=root/'dispatch-build'/name
+   assert source.is_file()
+   if target.exists():assert hashlib.sha256(target.read_bytes()).digest()==hashlib.sha256(source.read_bytes()).digest()
+   else:shutil.copy2(source,target)
+  symbols=subprocess.check_output(['readelf','-sW',str(root/'dispatch-build/ubx_clock_wait.o')],text=True,timeout=15)
+  assert 'ubx_clock_probe' in symbols and 'TileXRClockSleepAt' in symbols,'retained clock ELF missing required entry'
+  provenance={'revision':clock_revision,'source_root':str(previous),'artifacts':{name:hashlib.sha256((root/'dispatch-build'/name).read_bytes()).hexdigest() for name in ('ubx_clock_calibrate','ubx_clock_wait.o')}}
+  (root/'clock-artifacts.json').write_text(json.dumps(provenance))
+ assert not (target84 or target184) or all(k in config for k in ('qualification','rootinfo','clock_install'))
  if config.get('skip_qualification'):
-  # The user explicitly requested operator-only testing on .84.
-  assert target84
+  # The user requested operator-only testing and authorized NPU cleanup.
+  assert target84 or target184
  else:
   qualification=Path(config.get('qualification','/root/ubx-hccl-qualification/839f2fe249db2e7dab67/record.json'));assert qualification.is_file()
  label=f'bs512-full-nda32p5-urma-{attempt}';case=root/label;assert not case.exists(),'case already exists; inspect retained evidence'
@@ -101,7 +115,7 @@ def main():
  os.environ['TILEXR_UDMA_USE_PEER_MEM']='0'
  nics=[f'hrn5_{device//2}' for device in range(16)]
  assert all((Path('/sys/class/infiniband')/nic).exists() for nic in set(nics))
- mark('cleanup');cleanup['observed_supervisor']={'supervisor_term_sent':0,'supervisor_kill_sent':0} if target84 else stop_observed_supervisor()
+ mark('cleanup');cleanup['observed_supervisor']={'supervisor_term_sent':0,'supervisor_kill_sent':0} if target84 or target184 else stop_observed_supervisor()
  cleanup['before_calibration']=release()
  (root/(label+'-cleanup.json')).write_text(json.dumps(cleanup))
  mark('port selection');port=available_port()
