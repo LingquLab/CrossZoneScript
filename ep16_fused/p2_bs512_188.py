@@ -1,5 +1,19 @@
-"""Prepare and run P2 ac81daf BS512 correctness + 3x100 graph replay on host188."""
-import json, os, pathlib, subprocess, sys
+"""Prepare and run P2 ac81daf BS512 correctness + 3x100 graph replay on host188 (no .184 dependency)."""
+import base64, hashlib, json, os, pathlib, subprocess, sys, urllib.request
+
+REV = 'ac81daf2dc25e6e080567f598b1515fd6b9c043f'
+EXPECTED = {
+    'impls/ep/dispatch_ep16.hpp': 'acd42fce60f1483f01fad30fb42bbdc1770a23358609c9b3bc5695267fe8e3cb',
+    'layout/ep/ep16_hybrid.hpp': '4f877583484263f8b24eeb253b2298c8a3fd76199152c8b26ae8604175ee4ef8',
+}
+headers = {}
+for rel, digest in EXPECTED.items():
+    url = f'https://raw.githubusercontent.com/qizhiliu0639/DeepEP/{REV}/deep_ep/include/deep_ep/{rel}'
+    with urllib.request.urlopen(url, timeout=30) as resp:
+        raw = resp.read()
+    got = hashlib.sha256(raw).hexdigest()
+    assert got == digest, f'SHA256 mismatch for {rel}: {got} != {digest}'
+    headers[rel] = base64.b64encode(raw).decode('ascii')
 
 windir = os.environ.get('WINDIR') or 'C:\\Windows'
 ssh_exe = str(pathlib.Path(windir) / 'System32' / 'OpenSSH' / 'ssh.exe')
@@ -10,23 +24,6 @@ opts = [
     '-o', 'ConnectTimeout=10', '-o', 'ServerAliveInterval=15', '-o', 'ServerAliveCountMax=4',
     '-i', key, '-o', 'IdentitiesOnly=yes',
 ]
-
-SRC_184 = r'''
-import base64, hashlib, json, pathlib
-root = pathlib.Path('/root/deepep-build-validation/ep16-compare-a2c66dc-755a14e5-host184-v1')
-inc = root / 'p2-stage-submit512-v1/candidate-runtime/lib/python3.11/site-packages/deep_ep/include/deep_ep'
-expected = {
-    'impls/ep/dispatch_ep16.hpp': 'acd42fce60f1483f01fad30fb42bbdc1770a23358609c9b3bc5695267fe8e3cb',
-    'layout/ep/ep16_hybrid.hpp': '4f877583484263f8b24eeb253b2298c8a3fd76199152c8b26ae8604175ee4ef8',
-}
-headers = {}
-for rel, digest in expected.items():
-    raw = (inc / rel).read_bytes()
-    assert hashlib.sha256(raw).hexdigest() == digest, rel
-    headers[rel] = base64.b64encode(raw).decode('ascii')
-cmd = json.loads(pathlib.Path('/root/deepep-build-validation/ep16-fused-rdma-a2c66dc-host184-v1/ll-st-bs32-m256-clock-v1/test-command-attempt9.json').read_text())
-print(json.dumps({'headers': headers, 'cmd': cmd}))
-'''
 
 REMOTE_188 = r'''
 import base64, concurrent.futures, hashlib, ipaddress, json, os, pathlib, re, shlex, shutil, signal, subprocess, sys, time
@@ -102,14 +99,16 @@ def foreign_npu_processes(launcher):
                 foreign.append({'device': row['device'], 'pid': pid, 'identity': current})
     return foreign
 
-payload = json.loads(PAYLOAD_STR)
-headers_b64 = payload['headers']
-REF_CMD = payload['cmd']
+headers_b64 = json.loads(HEADERS_JSON)
 
 donor_root = pathlib.Path('/root/deepep-build-validation/ep16-fused-rdma-a2c66dc-host188-v2')
 assert (donor_root / 'prepare-receipt.json').is_file(), 'Missing donor prepare-receipt on host188'
 donor_cfg = json.loads((donor_root / 'prepare-receipt.json').read_text())
 assert donor_cfg['status'] == 'PREPARED'
+
+cmd_candidates = sorted(donor_root.glob('*/command.json'))
+assert cmd_candidates, 'No reference command.json found under donor_root'
+REF_CMD = json.loads(cmd_candidates[-1].read_text())
 
 d = pathlib.Path('/root/deepep-build-validation/ep16-p2-ac81daf-host188-v1')
 assert not d.exists(), 'Inspect existing ep16-p2-ac81daf-host188-v1 before retrying'
@@ -239,19 +238,21 @@ try:
     args = list(REF_CMD['argv'])
     args[0] = python_bin
     args[2] = str(test_script)
-    args.append('--skip-perf-test')
-    args.extend(['--correctness-repeats', '12'])
-    if '--clock-align-replays' in args:
-        args[args.index('--clock-align-replays') + 1] = '3'
-    else:
-        args.extend(['--clock-align-replays', '3'])
+    if '--skip-perf-test' not in args:
+        args.append('--skip-perf-test')
+    def set_opt(flag, val):
+        if flag in args:
+            args[args.index(flag) + 1] = val
+        else:
+            args.extend([flag, val])
     for key, val in {
+        '--correctness-repeats': '12', '--clock-align-replays': '3',
         '--num-tokens': '512', '--num-max-tokens-per-rank': '512',
         '--output-dir': str(case_dir / 'output'), '--run-name': name,
         '--master-port': '27942', '--shmem-port': '27943',
         '--clock-align-lead-us': '10000000', '--clock-align-interval-us': '1000'
     }.items():
-        args[args.index(key) + 1] = val
+        set_opt(key, val)
 
     exports = dict(REF_CMD['exports'])
     exports.update(
@@ -348,12 +349,7 @@ if state['status'] != 'PASS':
     raise SystemExit(1)
 '''
 
-q = subprocess.run([ssh_exe, *opts, 'root@90.90.93.184', 'python3 -'], input=SRC_184, text=True, capture_output=True, timeout=60)
-if q.returncode != 0:
-    sys.stderr.write('Fetch P2 headers from .184 failed: ' + q.stderr[-500:])
-    sys.exit(1)
-
-full_remote = 'PAYLOAD_STR=' + repr(q.stdout) + '\n' + REMOTE_188
+full_remote = 'HEADERS_JSON=' + repr(json.dumps(headers)) + '\n' + REMOTE_188
 p = subprocess.run([ssh_exe, *opts, 'root@90.90.93.188', 'python3 -'], input=full_remote, text=True, capture_output=True, timeout=960)
 if p.stdout.strip():
     print(p.stdout.strip())
