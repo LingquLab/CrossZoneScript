@@ -22,6 +22,7 @@ from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 import json
 from pathlib import Path
+import time
 
 from ssh_util import PodSSH
 
@@ -414,12 +415,30 @@ def main():
         r = ssh.run_python(idx, REMOTE_OCC, timeout=30)
         return json.loads(r["stdout"]) if r.get("ok") else ["unknown"] * 8
 
-    with ThreadPoolExecutor(max_workers=8) as pool:
-        all_cards = list(pool.map(probe_node, range(8)))
-    counts = Counter(c for row in all_cards for c in row)
-    if counts["idle"] != 64:
-        print(json.dumps({"status": "NOT_RUN", "reason": "devices_not_all_idle", "counts": dict(counts)}))
-        return 0
+    wait_limit = int(args.get("wait_idle_seconds", 600))
+    poll_s = 15
+    deadline = time.monotonic() + wait_limit
+    consec_idle = 0
+    counts = Counter()
+    waited_s = 0.0
+    t_wait = time.monotonic()
+    while True:
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            all_cards = list(pool.map(probe_node, range(8)))
+        counts = Counter(c for row in all_cards for c in row)
+        if counts["idle"] == 64:
+            consec_idle += 1
+            if consec_idle >= 2:
+                waited_s = round(time.monotonic() - t_wait, 1)
+                break
+        else:
+            consec_idle = 0
+        if time.monotonic() >= deadline:
+            print(json.dumps({"status": "NOT_RUN", "reason": "devices_not_all_idle_after_wait",
+                              "waited_seconds": round(time.monotonic() - t_wait, 1),
+                              "counts": dict(counts)}))
+            return 0
+        time.sleep(min(poll_s, max(1.0, deadline - time.monotonic())))
 
     container_script = CONTAINER_DRIVER.replace("__WORKER_SRC__", repr(WORKER_PY))
     driver = (
