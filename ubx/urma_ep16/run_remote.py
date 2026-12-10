@@ -116,7 +116,9 @@ def main():
  route=Path(config.get('rootinfo','/root/ubx-urma-bandwidth-397a33d9c9fe/same_zone_across_4p-rootinfo.json'));assert route.is_file()
  copied=root/(label+'-rootinfo.json');copied.write_bytes(route.read_bytes())
  os.environ['TILEXR_UDMA_ROOTINFO_PATH']=str(copied)
- os.environ['TILEXR_UDMA_QP_ROUTE_SPEC']=','.join(['port_count:4','port_count:4','local_peer_xor:1','local_peer_xor:2','local_peer_xor:3']*4)
+ route_layout=config.get('route_layout','shared20');assert route_layout in ('shared16','shared20')
+ group=['port_count:4']*(1 if route_layout=='shared16' else 2)+['local_peer_xor:1','local_peer_xor:2','local_peer_xor:3']
+ os.environ['TILEXR_UDMA_QP_ROUTE_SPEC']=','.join(group*4)
  os.environ['TILEXR_UDMA_USE_PEER_MEM']='0'
  nics=config.get('nics',[f'hrn5_{device//2}' for device in range(16)])
  assert isinstance(nics,list) and len(nics)==16 and all(isinstance(nic,str) and re.fullmatch(r'[A-Za-z0-9_]+',nic) for nic in nics),'invalid logical-rank NIC list'
@@ -153,7 +155,7 @@ def main():
  for rank in range(16):
   rows=[json.loads(line) for line in (case/f'rank{rank}/rounds.jsonl').read_text().splitlines()]
   assert len(rows)==60 and all(r['verified'] for r in rows)
- row=dict(passed=True,revision=revision,host=host,bs=512,percent=percent,tail_diagnostics=tail_diagnostics,backend='urma-payload-plus-directed-nda' if percent else 'urma-payload-plus-mem-relay',
+ row=dict(passed=True,revision=revision,host=host,bs=512,percent=percent,tail_diagnostics=tail_diagnostics,route_layout=route_layout,backend='urma-payload-plus-directed-nda' if percent else 'urma-payload-plus-mem-relay',
   profile_mode='full',warmup=10,measured=50,clock_aligned=True,round_end_barrier=True,
   rank_mean_us=summary['rank_mean_us'],round_max_mean_us=summary['round_rank_max_mean_us'],
   round_max_p95_us=summary['round_rank_max_p95_us'],skew_us=summary['max_rank_start_skew_us'],
