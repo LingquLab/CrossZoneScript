@@ -3,7 +3,8 @@ from pathlib import Path
 
 REMOTE=r'''import json,pathlib,sys
 roots=[]
-for p in sorted(pathlib.Path('/root').glob('ubx-replicate4*')):
+for p in sorted(pathlib.Path('/root').glob('**/.ubx-clock-revision')):
+    p=p.parent.parent
     rows={'path':str(p),'exists':p.is_dir()}
     rows['clock_revision']=(p/'clock-source/.ubx-clock-revision').is_file()
     rows['straggler']=(p/'clock-install/include/tilexr_straggler.h').is_file()
