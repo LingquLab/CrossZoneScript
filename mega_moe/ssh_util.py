@@ -274,6 +274,41 @@ class PodSSH:
                 "stderr": res.stderr.decode("utf-8", errors="replace")[:2000],
             }
 
+    def run_cmd_bytes(self, node_idx, remote_cmd, stdin_bytes=b"", timeout=300):
+        host = self.hosts[node_idx]
+        for key in candidate_identities(self.user, host, self.port):
+            cmd = [
+                str(self.ssh),
+                *self._base_opts(),
+                "-o", "BatchMode=yes",
+                "-o", "PreferredAuthentications=publickey",
+                "-o", "PubkeyAuthentication=yes",
+                "-o", "PasswordAuthentication=no",
+                "-o", "KbdInteractiveAuthentication=no",
+                "-o", "IdentitiesOnly=yes",
+                "-i", key.as_posix(),
+                "-p", str(self.port),
+                f"{self.user}@{host}",
+                remote_cmd,
+            ]
+            try:
+                res = subprocess.run(cmd, input=stdin_bytes, capture_output=True, timeout=timeout)
+            except subprocess.TimeoutExpired:
+                return {"ok": False, "node": node_idx, "host": host, "error": "SSH_TIMEOUT"}
+            stderr_txt = res.stderr.decode("utf-8", errors="replace")
+            if res.returncode == 255 and "permission denied" in stderr_txt.lower():
+                continue
+            return {
+                "ok": res.returncode == 0,
+                "returncode": res.returncode,
+                "node": node_idx,
+                "host": host,
+                "auth": f"key:{key.name}",
+                "stdout": res.stdout.decode("utf-8", errors="replace"),
+                "stderr": stderr_txt[:2000],
+            }
+        return {"ok": False, "node": node_idx, "host": host, "error": "KEY_AUTH_FAILED"}
+
 
 def _askpass_main():
     prompt = " ".join(sys.argv[2:]).lower()
