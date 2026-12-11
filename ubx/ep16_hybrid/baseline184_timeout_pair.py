@@ -17,7 +17,7 @@ HOST='root@90.90.93.184'
 OPTIONS=['-o','BatchMode=yes','-o','ConnectTimeout=12','-o','StrictHostKeyChecking=yes']
 
 
-def main(reverse=False,path_warm=False):
+def main(reverse=False,path_warm=False,clean_path=False):
     parser=argparse.ArgumentParser();parser.add_argument('--args-file',type=Path,required=True)
     supplied=json.loads(parser.parse_args().args_file.read_text(encoding='utf-8'))
     assert supplied=={'host':HOST,'bs':512,'revision':BASE,'task_audit_revision':REVISION}
@@ -25,10 +25,17 @@ def main(reverse=False,path_warm=False):
     ssh=str(win) if win.exists() else shutil.which('ssh')
     scp=str(win.with_name('scp.exe')) if win.exists() else shutil.which('scp')
     assert ssh and scp
+    assert not clean_path or path_warm
     assert not (reverse and path_warm)
-    case_order=((11,18),(12,18)) if path_warm else (((9,19),(10,18)) if reverse else ((7,18),(8,19)))
+    if clean_path:
+        case_order=((13,18),(14,18));label='path-clean'
+    elif path_warm:
+        case_order=((11,18),(12,18));label='path-warm'
+    elif reverse:
+        case_order=((9,19),(10,18));label='timeout-reverse'
+    else:
+        case_order=((7,18),(8,19));label='timeout-pair'
     reuse=reverse or path_warm
-    label='path-warm' if path_warm else ('timeout-reverse' if reverse else 'timeout-pair')
     log=Path('ep16-baseline184-'+label+'-prepare.green.log')
     def call(command,payload=None,timeout=180):
         completed=subprocess.run(command,input=payload,capture_output=True,timeout=timeout)
@@ -69,7 +76,8 @@ for attempt in json.loads(sys.argv[3]):
         for attempt,timeout in case_order:
             args={**supplied,'audit_attempt':attempt,'query_qp_attributes':True,
                   'capture_nic_counters':True,'qp_timeout_probe':timeout}
-            if path_warm:args['path_warmup']=attempt==11
+            if path_warm:args['path_warmup']=attempt==case_order[0][0]
+            if clean_path:args['occupancy_guard']=True
             args_file=work/('timeout-'+str(timeout)+'.json');args_file.write_text(json.dumps(args))
             completed=subprocess.run([sys.executable,str(Path(__file__).with_name('baseline512.py')),
                                       '--args-file',str(args_file)],capture_output=True,timeout=1200 if path_warm else 720)
@@ -98,19 +106,28 @@ for attempt in json.loads(sys.argv[3]):
                   'provenance':row['provenance'],
                   'later_rounds_submitted':any(any(index>0 for index in rounds) for rounds in row['submitted_rounds_per_rank'])}
             if path_warm:
-                case.update(path_warmup=row['path_warmup'],cooldown=row['cooldown'],path_warmup_enabled=attempt==11)
+                case.update(path_warmup=row['path_warmup'],cooldown=row['cooldown'],path_warmup_enabled=args['path_warmup'])
+            if clean_path:case['occupancy_observations']=row['occupancy_observations']
             cases.append(case)
             Path('ep16-baseline184-'+label+'-partial.json').write_text(json.dumps(cases))
-            assert row['collection_complete'] and len(snapshots)==16, 'incomplete first-warmup capture; next case not launched'
+            if not row['collection_complete'] or len(snapshots)!=16:
+                detail={'attempt':attempt,'captured_ranks':len(snapshots),'phase':row['baseline_phase'],
+                        'error':row['baseline_error'],'occupancy':row.get('occupancy_observations')}
+                raise RuntimeError('incomplete first-warmup capture; later case not launched; '+json.dumps(detail,separators=(',',':')))
             assert row['first_warmup_only'] and not case['later_rounds_submitted']
             assert row['qp_query_count']==384 and row['qp_query_status_counts']=={'0':384}
             assert row['qp_submitted_timeouts']=={str(timeout):384} and row['qp_observed_timeouts']=={str(timeout):384}
             assert row.get('qp_peer_psn_mismatch_count')==0
             if path_warm:
                 assert row['cooldown']['age_before_calibration_seconds']>=360
-                if attempt==11:assert row['path_warmup']['successful_paths']==24
+                if args['path_warmup']:assert row['path_warmup']['successful_paths']==24
                 else:assert row['path_warmup']['control_delay_ms']==cases[0]['path_warmup']['elapsed_ms']
+            if clean_path:
+                observations=row['occupancy_observations']
+                assert set(observations)=={'initialized','round0_snapshot_captured'}
+                assert all(record['clean'] and record['worker_count']==16 for record in observations.values()),'concurrent or unidentified activity invalidated the control'
     output={'experiment_completed':True,'diagnostic_only':True,'host':HOST,'bs':512,
+            'occupancy_guard_enabled':clean_path,
             'timeout_order':[case['timeout'] for case in cases],
             'baseline_revision':BASE,'host_diagnostic_revision':REVISION,'cases':cases,
             'scope':'one initial BS512 warmup per case; intentional stop, no full 10+50 baseline qualification'}

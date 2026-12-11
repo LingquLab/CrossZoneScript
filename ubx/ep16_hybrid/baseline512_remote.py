@@ -89,7 +89,11 @@ def main():
             ('66f0ddf9bb7c76b4b171b8ba13f4781a13f92c47',9),
             ('66f0ddf9bb7c76b4b171b8ba13f4781a13f92c47',10),
             ('66f0ddf9bb7c76b4b171b8ba13f4781a13f92c47',11),
-            ('66f0ddf9bb7c76b4b171b8ba13f4781a13f92c47',12))
+            ('66f0ddf9bb7c76b4b171b8ba13f4781a13f92c47',12),
+            ('66f0ddf9bb7c76b4b171b8ba13f4781a13f92c47',13),
+            ('66f0ddf9bb7c76b4b171b8ba13f4781a13f92c47',14))
+        if attempt in (13,14):
+            assert config.get('occupancy_guard') is True and 'path_warmup' in config
         assert BUILD==Path('/root/ubx-ep16-task-audit-'+config['task_audit_revision'][:12]+'/host-build')
         provenance=json.loads((BUILD/'baseline-host-provenance.json').read_text())
         assert provenance['task_audit_revision']==config['task_audit_revision']
@@ -120,8 +124,12 @@ def main():
     idle()
     cooldown=None
     if 'path_warmup' in config:
-        assert (attempt,config['path_warmup']) in ((11,True),(12,False))
+        assert (attempt,config['path_warmup']) in ((11,True),(12,False),(13,True),(14,False))
         previous=ROOT/('bs512-full-rdma31.5-'+str(attempt-1)+'-receipt.json')
+        if attempt==13:
+            previous=ROOT/'bs512-path-control-cleanup.json'
+            cleanup=json.loads(previous.read_text())
+            assert cleanup['cleanup_completed'] and cleanup['phase']=='complete' and cleanup['ready']
         assert previous.is_file(),'missing preceding-run completion evidence'
         reference_time=previous.stat().st_mtime;waiting_started=time.monotonic()
         while time.time()-reference_time<360:
@@ -129,7 +137,8 @@ def main():
             assert time.monotonic()-waiting_started<370,'cooldown clock did not advance as expected'
             time.sleep(max(0,min(30,remaining)))
         idle()
-        cooldown={'minimum_seconds_since_previous_receipt':360,'reference_attempt':attempt-1,
+        cooldown={'minimum_seconds_since_previous_receipt':360,'reference_attempt':attempt-1 if attempt!=13 else None,
+                  'reference':'authorized cleanup' if attempt==13 else 'previous case receipt',
                   'waited_seconds':round(time.monotonic()-waiting_started,3),
                   'age_before_calibration_seconds':round(time.time()-reference_time,3)}
     pci_order=['0000:05:00.0','0000:35:00.0','0000:a5:00.0','0000:d5:00.0',
@@ -150,21 +159,26 @@ def main():
     if 'path_warmup' in config:
         original_arrive=runner.Gate.arrive
         def arrive_with_path_warmup(gate,row):
-            if row['phase']=='initialized':
+            if row['phase'] in ('initialized','round0_snapshot_captured'):
                 with gate.condition:
                     state=gate.pending.get(row['sequence'])
                     if state and len(state['nodes'])==15:
-                        assert state['phase']=='initialized' and gate.nodes==16
+                        assert state['phase']==row['phase'] and gate.nodes==16
+                        if config.get('occupancy_guard'):
+                            observe_ep16_occupancy(CASE,row['phase'])
+                        if row['phase']!='initialized':
+                            return original_arrive(gate,row)
                         if config['path_warmup']:
                             warm_ep16_paths(CASE,nics)
                         else:
-                            reference=json.loads((ROOT/'bs512-full-rdma31.5-11/path-warmup.json').read_text())
+                            reference_attempt=attempt-1
+                            reference=json.loads((ROOT/('bs512-full-rdma31.5-'+str(reference_attempt))/'path-warmup.json').read_text())
                             assert reference['successful_paths']==24 and 0<reference['elapsed_ms']<30000
                             started=time.monotonic();time.sleep(reference['elapsed_ms']/1000)
                             (CASE/'path-warmup.json').write_text(json.dumps({'enabled':False,
                                 'control_delay_ms':reference['elapsed_ms'],
                                 'actual_delay_ms':round((time.monotonic()-started)*1000,3),
-                                'reference_attempt':11,'scope':'same Host delay without sending warmup probes'}))
+                                'reference_attempt':reference_attempt,'scope':'same Host delay without sending warmup probes'}))
             return original_arrive(gate,row)
         runner.Gate.arrive=arrive_with_path_warmup
     original=runner.calibrate_local
@@ -175,7 +189,7 @@ def main():
         result=original(args,nics)
         idle()
         if config.get('capture_nic_counters'):
-            assert host=='root@90.90.93.184' and attempt in (5,6,7,8,9,10,11,12)
+            assert host=='root@90.90.93.184' and attempt in (5,6,7,8,9,10,11,12,13,14)
             before_counters=nic_counters(CASE,'before-dispatch',nics)
         phase='dispatch warmup and measured rounds'
         return result
@@ -184,13 +198,13 @@ def main():
     if config.get('task_audit_revision'):os.environ['UBX_EP16_TASK_AUDIT']='1'
     else:os.environ.pop('UBX_EP16_TASK_AUDIT',None)
     if config.get('query_qp_attributes'):
-        assert host=='root@90.90.93.184' and attempt in (6,7,8,9,10,11,12)
+        assert host=='root@90.90.93.184' and attempt in (6,7,8,9,10,11,12,13,14)
         os.environ['UBX_EP16_QP_AUDIT']='1'
     else:os.environ.pop('UBX_EP16_QP_AUDIT',None)
     for name in ('UBX_EP16_QP_TIMEOUT_PROBE','UBX_EP16_FIRST_WARMUP_ONLY'):
         os.environ.pop(name,None)
     if 'qp_timeout_probe' in config:
-        assert (attempt,config['qp_timeout_probe']) in ((7,18),(8,19),(9,19),(10,18),(11,18),(12,18))
+        assert (attempt,config['qp_timeout_probe']) in ((7,18),(8,19),(9,19),(10,18),(11,18),(12,18),(13,18),(14,18))
         assert config.get('query_qp_attributes') and config.get('task_audit_revision')=='66f0ddf9bb7c76b4b171b8ba13f4781a13f92c47'
         os.environ['UBX_EP16_QP_TIMEOUT_PROBE']=str(config['qp_timeout_probe'])
         os.environ['UBX_EP16_FIRST_WARMUP_ONLY']='1'
@@ -227,6 +241,7 @@ def main():
         result.update(diagnostic_only=True,qp_timeout_probe=config['qp_timeout_probe'],first_warmup_only=True)
     if cooldown is not None:
         result['cooldown']=cooldown;result['path_warmup_enabled']=config['path_warmup']
+    if config.get('occupancy_guard'):result['occupancy_guard_enabled']=True
     if provenance:result['task_audit_provenance' if config.get('task_audit_revision') else 'private_provider_provenance']=provenance
     if before_counters is not None:
         after=nic_counters(CASE,'after-dispatch',nics)
