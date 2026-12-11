@@ -16,7 +16,7 @@ def main():
     parser=argparse.ArgumentParser();parser.add_argument('--args-file',type=Path,required=True)
     args=json.loads(parser.parse_args().args_file.read_text(encoding='utf-8'))
     assert args['host']=='root@90.90.93.79' and args['bs']==512 and args['revision']=='ccfe74629aad0a1dc612fec11df6ac2bca5269b6'
-    attempt=args.get('attempt',1);assert type(attempt) is int and attempt in (1,2)
+    attempt=args.get('attempt',1);assert type(attempt) is int and attempt in (1,2,3)
     prefix='ep16-baseline79-bs512-attempt'+str(attempt)
     for key in ('clock_source','clock_install'):
         assert isinstance(args[key],str) and args[key].startswith('/root/ubx-') and '..' not in Path(args[key]).parts

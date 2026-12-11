@@ -3,15 +3,34 @@ from contextlib import redirect_stdout,redirect_stderr
 from pathlib import Path
 import hashlib
 import json
+import math
 import os
 import re
 import socket
+import shutil
 import statistics
 import subprocess
 import sys
+import time
 import traceback
 
 BASE='ccfe74629aad0a1dc612fec11df6ac2bca5269b6'
+MODEL_REVISION='3c7195b5fc8bc1584fcb05f891bc32d07e359dff'
+
+
+def reusable_models(directory,now_ms):
+    models=[]
+    for rank in range(16):
+        path=directory/f'local{rank}.model';words=path.read_text().split()
+        assert len(words)==13 and words[:2]==['ubx-clock-v1',MODEL_REVISION]
+        assert int(words[2])==rank and int(words[3])==2 and int(words[7])==1000000000
+        assert int(words[8])>=20000000000 and int(words[9])>=4 and int(words[10])==20000000 and int(words[11])>0
+        assert math.isfinite(float(words[5])) and math.isfinite(float(words[6])) and abs(float(words[6]))<.001
+        age=now_ms-int(words[12]);assert age>=0,'saved model creation time is in the future'
+        models.append((path,age))
+    # Native worker Load rejects models older than 300 seconds. Leave 60 seconds
+    # for initialization, retain the original model bytes and validate again there.
+    return models if max(age for _,age in models)<=240000 else None
 
 
 def read_rounds(path):
@@ -28,13 +47,13 @@ def main():
     config=json.loads(sys.argv[1]);assert config['host']=='root@90.90.93.79' and config['bs']==512
     assert config['revision']==BASE and socket.gethostname()=='root-79'
     root=Path('/root/ubx-ep16-urma-'+BASE[:12]);build=root/'dispatch-build'
-    attempt=config.get('attempt',1);assert type(attempt) is int and attempt in (1,2)
+    attempt=config.get('attempt',1);assert type(attempt) is int and attempt in (1,2,3)
     case=root/('bs512-full-rdma31.5-server79-'+str(attempt))
     assert (root/'build-revision').read_text().strip()==BASE
     assert (root/'build-status.txt').read_text().strip()=='complete 0'
     assert not case.exists(),'case already exists; inspect saved results before replay'
-    if attempt==2:
-        previous=root/'bs512-full-rdma31.5-server79-1'
+    if attempt in (2,3):
+        previous=root/('bs512-full-rdma31.5-server79-'+str(attempt-1))
         receipt=json.loads((root/(previous.name+'-receipt.json')).read_text())
         assert receipt['phase']=='clock calibration' and not receipt['test_passed']
         assert not list(previous.glob('rank*/worker.log')),'previous dispatch launched; inspect before another batch'
@@ -73,10 +92,25 @@ def main():
                     observations[row['phase']]=observe(case,build,row['phase'])
         return original_arrive(gate,row)
     runner.Gate.arrive=arrive
-    original_calibrate=runner.calibrate_local;phase='clock calibration'
+    original_calibrate=runner.calibrate_local;phase='clock calibration';calibration={'mode':'fresh'}
     def calibrate(args,nics):
         nonlocal phase
-        result=original_calibrate(args,nics);idle(root,case.name+'-after-calibration')
+        models=reusable_models(previous/'clock-calibration',round(time.time()*1000)) if attempt==3 else None
+        if models is not None:
+            directory=case/'clock-calibration';directory.mkdir()
+            hashes={}
+            for source,age in models:
+                target=directory/source.name;shutil.copy2(source,target)
+                hashes[source.name]=hashlib.sha256(source.read_bytes()).hexdigest()
+                assert hashlib.sha256(target.read_bytes()).hexdigest()==hashes[source.name]
+            args.clock_models=directory;args.clock_kernel=build/'ubx_clock_wait.o';result=None
+            calibration.update(mode='reused_saved_models',reference_case=previous.name,
+                               maximum_age_ms_at_copy=max(age for _,age in models),sha256=hashes,
+                               reference_run_had_external_occupancy=True)
+        else:
+            if attempt==3:calibration['mode']='fresh_after_saved_models_expired'
+            result=original_calibrate(args,nics)
+        idle(root,case.name+'-after-calibration')
         phase='dispatch warmup and measured rounds';return result
     runner.calibrate_local=calibrate
     sys.argv=[str(hardware/'run_dispatch_ep16.py'),'--build',str(build),'--case-dir',str(root/'fixtures/ep16'),
@@ -103,7 +137,7 @@ def main():
         'backend':'baseline MEM forwarding and directed RDMA/NDA','verified_rounds_per_rank':counts,
         'invalid_round_records':invalid,'worker_errors':worker_errors[:4],'nda_provider_selection_log_count':nda_selections,
         'clock_models':len(list((case/'clock-calibration').glob('local*.model'))),
-        'occupancy_observations':observations,'provenance':provenance,'evidence':str(case),'fixed_wait_seconds':0}
+        'occupancy_observations':observations,'provenance':provenance,'calibration':calibration,'evidence':str(case),'fixed_wait_seconds':0}
     if passed:
         assert counts==[60]*16 and nda_selections>=16
         assert summary['clock_aligned'] and summary['round_end_barrier'] and summary['stage_details_enabled']
