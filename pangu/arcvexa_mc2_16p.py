@@ -4,6 +4,7 @@ import base64
 import concurrent.futures
 import contextlib
 from datetime import datetime, timezone
+import hashlib
 import json
 from pathlib import Path
 import shlex
@@ -20,6 +21,8 @@ REMOTE_ROOT = '/home/c00996840/ai/ArcVexa'
 PYTHON = '/home/ma-user/anaconda3/envs/PyTorch-2.10.0/bin/python3'
 CANN = '/usr/local/Ascend/cann-9.2.2'
 MASTER_PORT = 29671
+REMOTE_MARKER = 'ARCVEXA_REMOTE_RESULT '
+CAPTURE_DIR = None
 
 OCCUPANCY = r'''
 import json,os,pathlib,re,socket,subprocess,sys
@@ -46,7 +49,8 @@ try:
           combine_api=callable(getattr(torch_npu,'npu_moe_distribute_combine_v2',None)))
 except Exception as x:e['import_error']=type(x).__name__+': '+str(x)[:600]
 e['ready']=e['occupancy']['all_idle'] and e.get('dispatch_api',False) and e.get('combine_api',False) and e['source_commit']=='1003a6212d0445e991863caf7984d6c02bb4f974'
-print(json.dumps(e))
+print()
+print('ARCVEXA_REMOTE_RESULT '+json.dumps(e))
 '''
 
 LOCKED_WORKER = '#!' + PYTHON + '\n' + OCCUPANCY + r'''
@@ -72,9 +76,23 @@ def remote(host, source, timeout=40, activate=False):
     try:
         p = subprocess.run(['ssh', '-T', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=8', host, command],
                            input=source.encode(), capture_output=True, timeout=timeout)
+        captures = {}
+        if CAPTURE_DIR is not None:
+            name = host + '-' + hashlib.sha256(source.encode()).hexdigest()[:12]
+            for kind, raw in (('stdout',p.stdout),('stderr',p.stderr)):
+                path = CAPTURE_DIR / (name + '.' + kind + '.log')
+                path.write_bytes(raw)
+                captures[kind] = str(path)
         if p.returncode:
-            return {'exit_code': p.returncode, 'error_tail': p.stderr.decode('utf-8','replace')[-1400:]}
-        return json.loads(p.stdout)
+            return {'exit_code': p.returncode, 'captures': captures,
+                    'error_tail': p.stderr.decode('utf-8','replace')[-1400:]}
+        text = p.stdout.decode('utf-8','strict')
+        rows = [line[len(REMOTE_MARKER):] for line in text.splitlines() if line.startswith(REMOTE_MARKER)]
+        if len(rows) != 1:
+            return {'error':'expected_one_marked_result','marked_results':len(rows),'captures':captures}
+        result = json.loads(rows[0])
+        result['stdout_noise_lines'] = sum(bool(line.strip()) and not line.startswith(REMOTE_MARKER) for line in text.splitlines())
+        return result
     except (OSError, ValueError, subprocess.TimeoutExpired) as e:
         return {'error': type(e).__name__ + ': ' + str(e)[:300]}
 
@@ -87,7 +105,7 @@ with socket.socket() as s:
  c,a=s.accept()
  with c:
   c.settimeout(5);assert c.recv(64)==b"arcvexa-mc2-preflight";c.sendall(b"ok")
-print(json.dumps({"ready":True,"peer":a[0]}))
+print('ARCVEXA_REMOTE_RESULT '+json.dumps({"ready":True,"peer":a[0]}))
 '''
     client = '''import json,socket,time
 deadline=time.monotonic()+7
@@ -99,7 +117,7 @@ while True:
  except OSError:
   if time.monotonic()>deadline:raise
   time.sleep(0.25)
-print(json.dumps({"ready":True}))
+print('ARCVEXA_REMOTE_RESULT '+json.dumps({"ready":True}))
 '''
     with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
         pending = pool.submit(remote, HOSTS[0], server, 25)
@@ -125,12 +143,15 @@ def case_definition(wrapper):
 
 
 def main():
+    global CAPTURE_DIR
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--args-file', type=Path, help='Bridge 参数文件；本小例固定使用 ma-0/ma-1，各 8 张卡')
     parser.parse_args()
     job_id = 'mc2-16p-' + datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ-') + uuid.uuid4().hex[:8]
     job = PC_ROOT / 'run/experiments' / job_id
     job.mkdir(parents=True, exist_ok=False)
+    CAPTURE_DIR = job / 'ssh-captures'
+    CAPTURE_DIR.mkdir()
     result = {'job_id': job_id,'source_commit':SOURCE,'hosts':list(HOSTS),'world_size':16,
               'npu_launch_attempted':False,'status':'blocked','job_directory':str(job),'formal_benchmark':False}
 
@@ -162,7 +183,7 @@ def main():
     if not result['network']['ready']:
         result['reason']='node_tcp_connectivity_failed';save();return
     wrapper = REMOTE_ROOT + '/run/scripts/' + job_id + '/locked_python'
-    installer = 'import base64,json,pathlib\np=pathlib.Path(' + repr(wrapper) + ')\np.parent.mkdir(parents=True,exist_ok=False)\np.write_bytes(base64.b64decode(' + repr(base64.b64encode(LOCKED_WORKER.encode()).decode()) + '))\np.chmod(0o700)\nprint(json.dumps({"ready":True}))\n'
+    installer = 'import base64,json,pathlib\np=pathlib.Path(' + repr(wrapper) + ')\np.parent.mkdir(parents=True,exist_ok=False)\np.write_bytes(base64.b64decode(' + repr(base64.b64encode(LOCKED_WORKER.encode()).decode()) + '))\np.chmod(0o700)\nprint("ARCVEXA_REMOTE_RESULT "+json.dumps({"ready":True}))\n'
     installed = {h:remote(h,installer) for h in HOSTS}
     result['worker_guards'] = installed
     if not all(e.get('ready') for e in installed.values()):
@@ -204,7 +225,7 @@ def main():
     except Exception as e:
         result.update(status='failed',error=type(e).__name__+': '+str(e)[:800])
     finally:
-        post=OCCUPANCY+'\nprint(json.dumps(occupancy()))\n'
+        post=OCCUPANCY+'\nprint("ARCVEXA_REMOTE_RESULT "+json.dumps(occupancy()))\n'
         result['occupancy_after']={h:remote(h,post) for h in HOSTS}
         save()
 
