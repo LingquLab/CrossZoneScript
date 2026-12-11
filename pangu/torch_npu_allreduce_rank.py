@@ -13,6 +13,8 @@ import socket
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--output', type=Path, required=True, help='本节点实验结果目录')
+    parser.add_argument('--expected-world-size', type=int, choices=(8, 16), default=16,
+                        help='预期总 rank 数，默认双机 16；单机为 8')
     args = parser.parse_args()
     rank = int(os.environ['RANK'])
     local = int(os.environ['LOCAL_RANK'])
@@ -42,7 +44,7 @@ def main():
         result['environment'] = {key: os.environ.get(key) for key in (
             'MASTER_ADDR', 'MASTER_PORT', 'HCCL_SOCKET_IFNAME', 'HCCL_OP_EXPANSION_MODE',
             'HCCL_CONNECT_TIMEOUT', 'HCCL_EXEC_TIMEOUT', 'LD_PRELOAD', 'LD_AUDIT')}
-        assert world == 16 and 0 <= local < 8 and rank % 8 == local, 'Expected two nodes with eight ranks each'
+        assert world == args.expected_world_size and 0 <= rank < world and 0 <= local < 8 and rank % 8 == local, 'Unexpected rank topology'
         torch.npu.set_device(local)
         result['device'] = local
         dist = torch.distributed

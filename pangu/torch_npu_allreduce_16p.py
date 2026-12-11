@@ -1,4 +1,4 @@
-"""绿区控制端分别启动双机 torchrun，节点之间只用 IP 网络；检查占用、收集本轮结果并保留日志。"""
+"""绿区控制端启动单机或双机 torchrun，检查占用、收集本轮结果并保留日志；节点间不使用 SSH。"""
 import argparse
 import base64
 import concurrent.futures
@@ -13,11 +13,12 @@ import uuid
 import arcvexa_mc2_16p as host
 
 
-def launch_command(worker, script, output, node_rank, port, mode, audit=None):
+def launch_command(worker, script, output, node_rank, port, mode, audit=None, *, nnodes=2, master_addr=None):
     command = ['timeout', '--signal=TERM', '--kill-after=10', '210', worker,
-               '-m', 'torch.distributed.run', '--nnodes=2', '--nproc-per-node=8',
-               '--node-rank=' + str(node_rank), '--master-addr=' + host.ADDRESSES[0],
-               '--master-port=' + str(port), '--max-restarts=0', script, '--output', output]
+               '-m', 'torch.distributed.run', '--nnodes=' + str(nnodes), '--nproc-per-node=8',
+               '--node-rank=' + str(node_rank), '--master-addr=' + (master_addr or host.ADDRESSES[0]),
+               '--master-port=' + str(port), '--max-restarts=0', script, '--output', output,
+               '--expected-world-size', str(nnodes * 8)]
     environment = dict(HCCL_SOCKET_IFNAME='ens0f0', HCCL_CONNECT_TIMEOUT='120',
                        HCCL_EXEC_TIMEOUT='45', ASCEND_LAUNCH_BLOCKING='1')
     if mode is not None:
@@ -30,16 +31,18 @@ def launch_command(worker, script, output, node_rank, port, mode, audit=None):
     return 'bash -lc ' + shlex.quote(setup)
 
 
-def accepted(records, nodes):
-    return (len(nodes) == 2 and all(n.get('exit_code') == 0 for n in nodes) and
-            len(records) == 16 and {r.get('rank') for r in records} == set(range(16)) and
-            len({r.get('hostname') for r in records}) == 2 and
-            all(r.get('world_size') == 16 and r.get('local_rank') == r['rank'] % 8 and
+def accepted(records, nodes, nnodes=2):
+    world = nnodes * 8
+    expected_sum = world * (world + 1) // 2
+    return (len(nodes) == nnodes and all(n.get('exit_code') == 0 for n in nodes) and
+            len(records) == world and {r.get('rank') for r in records} == set(range(world)) and
+            len({r.get('hostname') for r in records}) == nnodes and
+            all(r.get('world_size') == world and r.get('local_rank') == r['rank'] % 8 and
                 r.get('status') == 'passed' and r.get('cleanup') == 'completed' and
                 len(r.get('checks', [])) == 9 and
                 {(c.get('elements'), c.get('iteration')) for c in r['checks']} ==
                 {(size, iteration) for size in (1, 1024, 65536) for iteration in range(3)} and
-                all(c.get('passed') and c.get('expected') == 136 * (c['iteration'] + 1) and
+                all(c.get('passed') and c.get('expected') == expected_sum * (c['iteration'] + 1) and
                     c.get('first_value') == c['expected'] for c in r['checks']) for r in records))
 
 
@@ -48,28 +51,35 @@ def main():
     parser.add_argument('--args-file', type=Path, help='Bridge 参数文件，字段对应下列命令行参数')
     parser.add_argument('--hccl-mode', choices=('AIV', 'AI_CPU'), default=None, help='默认沿用 CANN 展开模式')
     parser.add_argument('--master-port', type=int, default=29711, help='torchrun master TCP 端口，默认 29711')
+    parser.add_argument('--hosts', nargs='+', choices=host.HOSTS, default=list(host.HOSTS),
+                        help='参与主机，各 8 张卡；默认 ma-0 ma-1，单机可指定 --hosts ma-0')
     parser.add_argument('--trace-verbs', action='store_true', help='在本次进程内记录 CQ 参数、errno 和 VmPin；默认关闭，不修改 provider')
     parser.add_argument('--memlock-bytes', type=int, default=None,
                         help='仅为本次进程及子进程设置 memlock，默认不调整；显式范围为大于 64 MiB 至 1 GiB')
     args = parser.parse_args()
     fields = json.loads(args.args_file.read_text(encoding='utf-8')) if args.args_file else {}
-    assert isinstance(fields, dict) and not set(fields) - {'hccl_mode', 'master_port', 'trace_verbs', 'memlock_bytes'}
+    assert isinstance(fields, dict) and not set(fields) - {'hccl_mode', 'master_port', 'trace_verbs', 'memlock_bytes', 'hosts'}
     mode = fields.get('hccl_mode', args.hccl_mode)
     port = fields.get('master_port', args.master_port)
     trace = fields.get('trace_verbs', args.trace_verbs)
     requested = fields.get('memlock_bytes', args.memlock_bytes)
+    hosts = fields.get('hosts', args.hosts)
+    assert isinstance(hosts, list) and 1 <= len(hosts) <= 2 and len(set(hosts)) == len(hosts) and all(h in host.HOSTS for h in hosts)
+    nnodes = len(hosts)
+    world = nnodes * 8
+    master_addr = '127.0.0.1' if nnodes == 1 else host.ADDRESSES[host.HOSTS.index(hosts[0])]
     assert requested is None or (type(requested) is int and 67108864 < requested <= 1073741824)
     assert type(trace) is bool
     assert mode in (None, 'AIV', 'AI_CPU') and type(port) is int and 1024 <= port <= 65535
-    identity = 'torch-npu-allreduce-16p-' + datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ-') + uuid.uuid4().hex[:8]
+    identity = 'torch-npu-allreduce-' + str(world) + 'p-' + datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ-') + uuid.uuid4().hex[:8]
     job = host.PC_ROOT / 'run/experiments' / identity
     job.mkdir(parents=True, exist_ok=False)
     host.CAPTURE_DIR = job / 'ssh-captures'
     host.CAPTURE_DIR.mkdir()
     result = dict(job_directory=str(job), status='blocked', launch_attempted=False,
-                  node_to_node_ssh=False, control_pc_to_nodes_ssh=True, world_size=16,
+                  node_to_node_ssh=False, control_pc_to_nodes_ssh=True, world_size=world, hosts=hosts,
                   backend='hccl', dtype='float32', elements=[1, 1024, 65536], iterations=3,
-                  interface='ens0f0', master_port=port, hccl_mode=mode or 'CANN default')
+                  interface='ens0f0', master_addr=master_addr, master_port=port, hccl_mode=mode or 'CANN default')
     result['trace_verbs'] = trace
     result['trace_method'] = 'glibc_audit' if trace else None
     result['requested_memlock_bytes'] = requested
@@ -101,22 +111,24 @@ try:
  e['npu_count']=torch.npu.device_count()
 except Exception as x:e['import_error']=type(x).__name__+': '+str(x)[:400]
 try:
- p=subprocess.run(['ping','-I','ens0f0','-c','2','-W','2',PEER],capture_output=True,text=True,timeout=7)
- e['peer_ping']={'exit_code':p.returncode,'tail':(p.stdout+p.stderr)[-600:]}
+ if PEER is None:e['peer_ping']={'not_required':True,'reason':'single_node'}
+ else:
+  p=subprocess.run(['ping','-I','ens0f0','-c','2','-W','2',PEER],capture_output=True,text=True,timeout=7)
+  e['peer_ping']={'exit_code':p.returncode,'tail':(p.stdout+p.stderr)[-600:]}
 except (OSError,subprocess.TimeoutExpired) as x:e['peer_ping']={'error':type(x).__name__}
 e['ready']=e['occupancy']['all_idle'] and e.get('npu_count')==8 and not e.get('import_error')
 print('ARCVEXA_REMOTE_RESULT '+json.dumps(e))
 '''
     with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
-        checks = list(pool.map(lambda i: host.remote(host.HOSTS[i], 'PEER=' + repr(host.ADDRESSES[1-i]) + '\n' + preflight, activate=True), range(2)))
-    result['preflight'] = dict(zip(host.HOSTS, checks))
-    if not all(c.get('ready') for c in checks) or len({c.get('boot_id') for c in checks}) != 2:
+        checks = list(pool.map(lambda i: host.remote(hosts[i], 'PEER=' + repr(None if nnodes == 1 else host.ADDRESSES[host.HOSTS.index(hosts[1-i])]) + '\n' + preflight, activate=True), range(nnodes)))
+    result['preflight'] = dict(zip(hosts, checks))
+    if not all(c.get('ready') for c in checks) or len({c.get('boot_id') for c in checks}) != nnodes:
         result['reason'] = 'preflight_not_ready'
         return finish()
     if requested is not None:
         with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
-            permission = list(pool.map(lambda h: host.check_scoped_memlock(h, requested), host.HOSTS))
-        result['scoped_memlock_permission'] = dict(zip(host.HOSTS, permission))
+            permission = list(pool.map(lambda h: host.check_scoped_memlock(h, requested), hosts))
+        result['scoped_memlock_permission'] = dict(zip(hosts, permission))
         if not all(p.get('ready') for p in permission):
             result['reason'] = 'scoped_memlock_change_not_available'
             return finish()
@@ -141,25 +153,26 @@ print('ARCVEXA_REMOTE_RESULT '+json.dumps({'ready':p.returncode==0,'compiler_exi
 '''
     else:
         install += "print('ARCVEXA_REMOTE_RESULT '+json.dumps({'ready':True}))\n"
-    result['setup'] = {h: host.remote(h, install) for h in host.HOSTS}
+    result['setup'] = {h: host.remote(h, install) for h in hosts}
     if not all(v.get('ready') for v in result['setup'].values()):
         result['reason'] = 'setup_failed'
         return finish()
 
     def launch(index):
-        command = launch_command(worker, script, output, index, port, mode, root + '/trace_ibv_cq.so' if trace else None)
-        with (job / (host.HOSTS[index] + '.log')).open('wb') as log:
+        command = launch_command(worker, script, output, index, port, mode, root + '/trace_ibv_cq.so' if trace else None,
+                                 nnodes=nnodes, master_addr=master_addr)
+        with (job / (hosts[index] + '.log')).open('wb') as log:
             try:
                 process = subprocess.run(['ssh', '-T', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=8',
-                                          host.HOSTS[index], command], stdin=subprocess.DEVNULL,
+                                          hosts[index], command], stdin=subprocess.DEVNULL,
                                          stdout=log, stderr=subprocess.STDOUT, timeout=240)
-                return dict(host=host.HOSTS[index], exit_code=process.returncode)
+                return dict(host=hosts[index], exit_code=process.returncode)
             except subprocess.TimeoutExpired:
-                return dict(host=host.HOSTS[index], error='controller_ssh_timeout')
+                return dict(host=hosts[index], error='controller_ssh_timeout')
 
     result['launch_attempted'] = True
     with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
-        result['nodes'] = list(pool.map(launch, range(2)))
+        result['nodes'] = list(pool.map(launch, range(nnodes)))
     collect = '''import json,pathlib
 r=pathlib.Path(OUTPUT)
 records=[json.loads(p.read_text()) for p in sorted(r.glob('allreduce-rank-*.json'))]
@@ -173,14 +186,14 @@ for record in records:
   if record['rank'] in (0,8):record['verbs_trace']=trace
 print('ARCVEXA_REMOTE_RESULT '+json.dumps({'records':records}))
 '''
-    result['results'] = {h: host.remote(h, 'OUTPUT=' + repr(output) + '\n' + collect) for h in host.HOSTS}
+    result['results'] = {h: host.remote(h, 'OUTPUT=' + repr(output) + '\n' + collect) for h in hosts}
     records = [r for v in result['results'].values() for r in v.get('records', [])]
-    result['requested_memlock_observed'] = (len(records) == 16 and all(host.memlock_matches(r.get('memlock'), requested)
+    result['requested_memlock_observed'] = (len(records) == world and all(host.memlock_matches(r.get('memlock'), requested)
                                                                    for r in records)) if requested is not None else None
-    result['allreduce_passed'] = accepted(records, result['nodes']) and (requested is None or result['requested_memlock_observed'])
-    result['all_rank_cleanup_recorded'] = len(records) == 16 and all(r.get('cleanup') == 'completed' for r in records)
+    result['allreduce_passed'] = accepted(records, result['nodes'], nnodes) and (requested is None or result['requested_memlock_observed'])
+    result['all_rank_cleanup_recorded'] = len(records) == world and all(r.get('cleanup') == 'completed' for r in records)
     post = host.OCCUPANCY + '\nprint("ARCVEXA_REMOTE_RESULT "+json.dumps(occupancy()))\n'
-    result['occupancy_after'] = {h: host.remote(h, post) for h in host.HOSTS}
+    result['occupancy_after'] = {h: host.remote(h, post) for h in hosts}
     result['status'] = 'passed' if result['allreduce_passed'] else 'failed'
     if result['status'] == 'failed':
         result['reason'] = 'allreduce_or_cleanup_failed'

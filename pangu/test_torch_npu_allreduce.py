@@ -1,8 +1,14 @@
 """蓝区检查双机启动边界及完整结果验收；不声称覆盖 NPU 实机通信。"""
 import copy
+import contextlib
+import io
+import json
 from pathlib import Path
 import shlex
+import tempfile
+import types
 import unittest
+from unittest.mock import patch
 
 import torch_npu_allreduce_16p as controller
 
@@ -66,6 +72,57 @@ class AllReduceTests(unittest.TestCase):
         self.assertNotIn('LD_AUDIT', normal)
         traced = controller.launch_command('/tmp/worker', '/tmp/rank.py', '/tmp/results', 0, 29711, None, '/tmp/trace.so')
         self.assertIn('LD_AUDIT=/tmp/trace.so"${LD_AUDIT:+:${LD_AUDIT}}"', shlex.split(traced)[2])
+
+    def single_records(self):
+        records = copy.deepcopy(self.records[:8])
+        for record in records:
+            record['world_size'] = 8
+            for check in record['checks']:
+                check['expected'] = check['first_value'] = 36 * (check['iteration'] + 1)
+        return records
+
+    def test_single_host_acceptance_rejects_wrong_sum_and_missing_rank(self):
+        records = self.single_records()
+        self.assertTrue(controller.accepted(records, self.nodes[:1], 1))
+        self.assertFalse(controller.accepted(records[:-1], self.nodes[:1], 1))
+        records[0]['checks'][0].update(expected=136, first_value=136)
+        self.assertFalse(controller.accepted(records, self.nodes[:1], 1))
+
+    def test_single_node_main_never_contacts_second_host(self):
+        records = self.single_records()
+
+        def remote(name, source, **kwargs):
+            self.assertEqual(name, 'ma-0')
+            if source.startswith('PEER='):
+                self.assertTrue(source.startswith('PEER=None\n'))
+                compile(source, '<preflight>', 'exec')
+                return dict(ready=True, boot_id='one-host')
+            if 'p.write_bytes' in source:
+                compile(source, '<install>', 'exec')
+                return dict(ready=True)
+            if 'records=[json.loads' in source:
+                compile(source, '<collect>', 'exec')
+                return dict(records=records)
+            return dict(all_idle=True)
+
+        with tempfile.TemporaryDirectory() as directory, \
+                patch.object(controller.host, 'PC_ROOT', Path(directory)), \
+                patch.object(controller.host, 'CAPTURE_DIR', None), \
+                patch.object(controller.host, 'remote', side_effect=remote), \
+                patch.object(controller.subprocess, 'run', return_value=types.SimpleNamespace(returncode=0)) as launch, \
+                patch('sys.argv', ['allreduce', '--hosts', 'ma-0']), \
+                contextlib.redirect_stdout(io.StringIO()) as stream:
+            self.assertEqual(controller.main(), 0)
+            result = json.loads(stream.getvalue())
+            self.assertEqual(result['world_size'], 8)
+            self.assertEqual(result['hosts'], ['ma-0'])
+            self.assertTrue(result['allreduce_passed'])
+            self.assertEqual(launch.call_count, 1)
+            argv = launch.call_args.args[0]
+            self.assertEqual(argv[-2], 'ma-0')
+            self.assertIn('--nnodes=1', argv[-1])
+            self.assertIn('--master-addr=127.0.0.1', argv[-1])
+            self.assertNotIn('ma-1', argv[-1])
 
 
 if __name__ == '__main__':
