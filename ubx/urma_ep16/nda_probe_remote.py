@@ -38,9 +38,10 @@ def assert_idle(settle_seconds=0):
             empty+=1;time.sleep(.5)
 
 
-def nic_counters():
+def nic_counters(nics):
     result={}
-    for nic in sorted(Path('/sys/class/infiniband').glob('hrn5_*')):
+    for name in sorted(set(nics)):
+        nic=Path('/sys/class/infiniband')/name
         values={};unreadable=[]
         for group in ('counters','hw_counters'):
             for field in sorted((nic/'ports/1'/group).glob('*')):
@@ -75,12 +76,26 @@ def main():
     out=root/f'nda-length-probe-{attempt}';out.mkdir()
     # The retained eight-card HCCL timeout does not establish this 16-card path.
     qualification=Path(config['qualification']);record=json.loads(qualification.read_bytes())
-    assert record['identity']['host']=='90.90.93.79' and record['timed_out'] and record['success_rows']==0
+    host=config['host'];assert host in ('root@90.90.93.79','root@90.90.93.188')
+    if host.endswith('.79'):
+        assert record['identity']['host']=='90.90.93.79' and record['timed_out'] and record['success_rows']==0
+        qualification_status='not_covered_retained_8card_timeout'
+    else:
+        # Coverage is supplied explicitly after reviewing the retained host record.
+        assert config['qualification_status']=='not_established_retained_record'
+        qualification_status=config['qualification_status']
     assert_idle(settle_seconds=20)
     hardware=root/'source/dispatch/dispatch-release/tests/hardware';sys.path.insert(0,str(hardware))
     from clock_calibration import calibrate_local
     from control_plane import Gate,Handler,Server
-    nics=[f'hrn5_{rank//2}' for rank in range(16)]
+    pci_order=['0000:05:00.0','0000:35:00.0','0000:a5:00.0','0000:d5:00.0',
+               '0001:05:00.0','0001:35:00.0','0001:a5:00.0','0001:d5:00.0']
+    by_pci={}
+    for nic in Path('/sys/class/infiniband').iterdir():
+        pci=(nic/'device').resolve().name.lower()
+        assert pci not in by_pci,'ambiguous NIC PCI mapping'
+        by_pci[pci]=nic.name
+    nics=[by_pci[pci_order[rank//2]] for rank in range(16)]
     assert all((Path('/sys/class/infiniband')/nic).exists() for nic in set(nics))
     env=os.environ.copy();env.update(TILEXR_RDMA_MODE='aiv',TILEXR_RDMA_DMA_MODE='indep_ub',TILEXR_RDMA_DB_MODE='hard')
     env.update(TILEXR_ENABLE_IPC='1',TILEXR_ENABLE_UDMA='0',TILEXR_UDMA_USE_PEER_MEM='0')
@@ -103,7 +118,7 @@ def main():
         assert capture_before in (0,1)
         assert (mode,length) in ((0,3776),(0,3808),(0,4064),(0,4096),(1,3776),(2,3808)) and 1<=count<=64
         case=out/f'case{case_index}-mode{mode}-bytes{length}-count{count}-capture{capture_before}';case.mkdir();port=port_set()
-        counters_before=nic_counters();(case/'nic-before.json').write_text(json.dumps(counters_before))
+        counters_before=nic_counters(nics);(case/'nic-before.json').write_text(json.dumps(counters_before))
         with Server(('127.0.0.1',port),Handler) as server,ExitStack() as files:
             server.gate=Gate(str(port),nodes=16)
             thread=threading.Thread(target=server.serve_forever,daemon=True);thread.start();workers=[]
@@ -139,7 +154,7 @@ def main():
                         summary['late_observations'].append(dict(requested_after_ms=values[0]['requested_after_ms'],
                             elapsed_ms_range=[min(v['elapsed_ms'] for v in values),max(v['elapsed_ms'] for v in values)],
                             **{key:sum(v[key] for v in values) for key in ('cq_ready','cq_error','received_full','received_untouched','received_partial')}))
-                counters_after=nic_counters();(case/'nic-after.json').write_text(json.dumps(counters_after))
+                counters_after=nic_counters(nics);(case/'nic-after.json').write_text(json.dumps(counters_after))
                 deltas={}
                 for nic,after in counters_after.items():
                     before=counters_before.get(nic,{}).get('values',{})
@@ -163,8 +178,8 @@ def main():
                 server.shutdown();thread.join(timeout=5)
         # Never reuse a failed QP. Its process exited before the next case starts.
         assert_idle(settle_seconds=20)
-    result=dict(collection_complete=True,passed=all(r['passed'] for r in reports),revision=revision,host='root@90.90.93.79',
-                clock_aligned=True,qualification_status='not_covered_retained_8card_timeout',cases=reports,evidence=str(out),
+    result=dict(collection_complete=True,passed=all(r['passed'] for r in reports),revision=revision,host=host,
+                clock_aligned=True,qualification_status=qualification_status,cases=reports,evidence=str(out),
                 executable_sha256=hashlib.sha256(binary.read_bytes()).hexdigest(),kernel_sha256=hashlib.sha256(elf.read_bytes()).hexdigest())
     (out/'summary.json').write_text(json.dumps(result));print(json.dumps(result,separators=(',',':')))
 

@@ -13,7 +13,8 @@ def main():
     parser=argparse.ArgumentParser();parser.add_argument('--args-file',type=Path,required=True)
     args=json.loads(parser.parse_args().args_file.read_text(encoding='utf-8'))
     revision=args['revision'];assert re.fullmatch('[0-9a-f]{40}',revision)
-    host=args['host'];assert host=='root@90.90.93.79'
+    host=args['host'];assert host in ('root@90.90.93.79','root@90.90.93.188')
+    host_tag=host.rsplit('.',1)[1]
     attempt=int(args.get('attempt',1));assert 1<=attempt<=99
     win=Path(os.environ.get('WINDIR','C:/Windows'))/'System32/OpenSSH/ssh.exe'
     ssh=str(win) if win.exists() else shutil.which('ssh')
@@ -27,7 +28,7 @@ source /usr/local/Ascend/cann-9.2.T101/set_env.sh >/dev/null 2>&1
     source=Path(__file__).with_name('nda_probe_progress_remote.py' if analysis_only else 'nda_probe_remote.py').read_bytes()
     result=subprocess.run([ssh,'-o','BatchMode=yes','-o','ConnectTimeout=12','-o','StrictHostKeyChecking=yes',host,shlex.join(command)],
                           input=source,capture_output=True,timeout=850)
-    log=Path(('ep16-nda-progress-79-' if analysis_only else 'ep16-nda-length-probe-79-')+revision[:12]+'-'+str(attempt)+'.green.log')
+    log=Path(('ep16-nda-progress-' if analysis_only else 'ep16-nda-length-probe-')+host_tag+'-'+revision[:12]+'-'+str(attempt)+'.green.log')
     log.write_bytes(result.stdout+result.stderr)
     if result.returncode:raise RuntimeError('probe collection failed; retained evidence '+str(log))
     output=result.stdout.decode().strip();assert len(output.encode())<11000
