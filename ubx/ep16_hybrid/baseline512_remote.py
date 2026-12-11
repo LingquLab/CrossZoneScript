@@ -87,7 +87,9 @@ def main():
             ('66f0ddf9bb7c76b4b171b8ba13f4781a13f92c47',7),
             ('66f0ddf9bb7c76b4b171b8ba13f4781a13f92c47',8),
             ('66f0ddf9bb7c76b4b171b8ba13f4781a13f92c47',9),
-            ('66f0ddf9bb7c76b4b171b8ba13f4781a13f92c47',10))
+            ('66f0ddf9bb7c76b4b171b8ba13f4781a13f92c47',10),
+            ('66f0ddf9bb7c76b4b171b8ba13f4781a13f92c47',11),
+            ('66f0ddf9bb7c76b4b171b8ba13f4781a13f92c47',12))
         assert BUILD==Path('/root/ubx-ep16-task-audit-'+config['task_audit_revision'][:12]+'/host-build')
         provenance=json.loads((BUILD/'baseline-host-provenance.json').read_text())
         assert provenance['task_audit_revision']==config['task_audit_revision']
@@ -116,6 +118,20 @@ def main():
             'baseline worker did not resolve the compatible runtime'
     assert not CASE.exists(),'result directory already exists; do not replay'
     idle()
+    cooldown=None
+    if 'path_warmup' in config:
+        assert (attempt,config['path_warmup']) in ((11,True),(12,False))
+        previous=ROOT/('bs512-full-rdma31.5-'+str(attempt-1)+'-receipt.json')
+        assert previous.is_file(),'missing preceding-run completion evidence'
+        reference_time=previous.stat().st_mtime;waiting_started=time.monotonic()
+        while time.time()-reference_time<360:
+            remaining=360-(time.time()-reference_time)
+            assert time.monotonic()-waiting_started<370,'cooldown clock did not advance as expected'
+            time.sleep(max(0,min(30,remaining)))
+        idle()
+        cooldown={'minimum_seconds_since_previous_receipt':360,'reference_attempt':attempt-1,
+                  'waited_seconds':round(time.monotonic()-waiting_started,3),
+                  'age_before_calibration_seconds':round(time.time()-reference_time,3)}
     pci_order=['0000:05:00.0','0000:35:00.0','0000:a5:00.0','0000:d5:00.0',
                '0001:05:00.0','0001:35:00.0','0001:a5:00.0','0001:d5:00.0']
     by_pci={(p/'device').resolve().name.lower():p.name for p in Path('/sys/class/infiniband').iterdir()}
@@ -131,6 +147,17 @@ def main():
     hardware=ROOT/'source/dispatch/dispatch-release/tests/hardware'
     sys.path.insert(0,str(hardware))
     import run_dispatch_ep16 as runner
+    if config.get('path_warmup'):
+        original_arrive=runner.Gate.arrive
+        def arrive_with_path_warmup(gate,row):
+            if row['phase']=='initialized':
+                with gate.condition:
+                    state=gate.pending.get(row['sequence'])
+                    if state and len(state['nodes'])==15:
+                        assert state['phase']=='initialized' and gate.nodes==16
+                        warm_ep16_paths(CASE,nics)
+            return original_arrive(gate,row)
+        runner.Gate.arrive=arrive_with_path_warmup
     original=runner.calibrate_local
     phase='clock calibration'
     before_counters=None
@@ -139,7 +166,7 @@ def main():
         result=original(args,nics)
         idle()
         if config.get('capture_nic_counters'):
-            assert host=='root@90.90.93.184' and attempt in (5,6,7,8,9,10)
+            assert host=='root@90.90.93.184' and attempt in (5,6,7,8,9,10,11,12)
             before_counters=nic_counters(CASE,'before-dispatch',nics)
         phase='dispatch warmup and measured rounds'
         return result
@@ -148,13 +175,13 @@ def main():
     if config.get('task_audit_revision'):os.environ['UBX_EP16_TASK_AUDIT']='1'
     else:os.environ.pop('UBX_EP16_TASK_AUDIT',None)
     if config.get('query_qp_attributes'):
-        assert host=='root@90.90.93.184' and attempt in (6,7,8,9,10)
+        assert host=='root@90.90.93.184' and attempt in (6,7,8,9,10,11,12)
         os.environ['UBX_EP16_QP_AUDIT']='1'
     else:os.environ.pop('UBX_EP16_QP_AUDIT',None)
     for name in ('UBX_EP16_QP_TIMEOUT_PROBE','UBX_EP16_FIRST_WARMUP_ONLY'):
         os.environ.pop(name,None)
     if 'qp_timeout_probe' in config:
-        assert (attempt,config['qp_timeout_probe']) in ((7,18),(8,19),(9,19),(10,18))
+        assert (attempt,config['qp_timeout_probe']) in ((7,18),(8,19),(9,19),(10,18),(11,18),(12,18))
         assert config.get('query_qp_attributes') and config.get('task_audit_revision')=='66f0ddf9bb7c76b4b171b8ba13f4781a13f92c47'
         os.environ['UBX_EP16_QP_TIMEOUT_PROBE']=str(config['qp_timeout_probe'])
         os.environ['UBX_EP16_FIRST_WARMUP_ONLY']='1'
@@ -189,6 +216,8 @@ def main():
     result['host_sha256']=hashlib.sha256((BUILD/'ubx_dispatch_hardware_ep16').read_bytes()).hexdigest()
     if 'qp_timeout_probe' in config:
         result.update(diagnostic_only=True,qp_timeout_probe=config['qp_timeout_probe'],first_warmup_only=True)
+    if cooldown is not None:
+        result['cooldown']=cooldown;result['path_warmup_enabled']=config['path_warmup']
     if provenance:result['task_audit_provenance' if config.get('task_audit_revision') else 'private_provider_provenance']=provenance
     if before_counters is not None:
         after=nic_counters(CASE,'after-dispatch',nics)

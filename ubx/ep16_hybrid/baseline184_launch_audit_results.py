@@ -6,9 +6,9 @@ import re
 import sys
 
 ROOT=Path('/root/ubx-ep16-urma-ccfe74629aad')
-attempt=int(sys.argv[1]) if len(sys.argv)>1 else 4;assert attempt in (4,5,6,7,8,9,10)
+attempt=int(sys.argv[1]) if len(sys.argv)>1 else 4;assert attempt in (4,5,6,7,8,9,10,11,12)
 CASE=ROOT/('bs512-full-rdma31.5-'+str(attempt))
-audit_prefix='66f0ddf9bb7c' if attempt in (7,8,9,10) else ('f74342cefbf6' if attempt==6 else '44fd4add3bed')
+audit_prefix='66f0ddf9bb7c' if attempt in (7,8,9,10,11,12) else ('f74342cefbf6' if attempt==6 else '44fd4add3bed')
 provenance_path=Path('/root/ubx-ep16-task-audit-'+audit_prefix+'/host-build/baseline-host-provenance.json')
 receipt_path=ROOT/(CASE.name+'-receipt.json')
 receipt=json.loads(receipt_path.read_text()) if receipt_path.exists() else None
@@ -84,7 +84,7 @@ summary['queue_state_count']=queue_count;summary['queue_error_counts']=dict(queu
 summary['profile_status_counts']=dict(profile_errors);summary['queue_cq_boundaries']=dict(queue_boundary)
 summary['queue_error_examples']=queue_examples
 summary['submitted_rounds_per_rank']=submitted_rounds
-if attempt in (6,7,8,9,10):
+if attempt in (6,7,8,9,10,11,12):
     good=[row for row in qp_queries if row['query_rc']==0]
     summary['qp_query_count']=len(qp_queries);summary['qp_query_parse_errors']=qp_parse_errors
     summary['qp_query_status_counts']=dict(collections.Counter(str(row['query_rc']) for row in qp_queries))
@@ -107,7 +107,7 @@ if attempt in (6,7,8,9,10):
         summary['qp_peer_psn_mismatch_examples']=mismatches[:4]
 if receipt:
     summary['nic_counters']={key:value for key,value in receipt.items() if key.startswith('nic_')}
-if attempt in (7,8,9,10):
+if attempt in (7,8,9,10,11,12):
     summary['first_warmup_only']=bool(receipt and receipt.get('first_warmup_only'))
     summary['qp_timeout_probe']=receipt.get('qp_timeout_probe') if receipt else None
     deltas_path=CASE/'nic-counter-deltas.json'
@@ -115,5 +115,9 @@ if attempt in (7,8,9,10):
         deltas=json.loads(deltas_path.read_text())
         summary['nic_mac_packet_deltas']={bucket:sum(value for name,value in deltas.items() if name.endswith('/'+bucket))
             for bucket in ('mac_tx_4096_8191_oct_pkt_num','mac_rx_4096_8191_oct_pkt_num','mac_tx_65_127_oct_pkt_num','mac_rx_65_127_oct_pkt_num')}
+if attempt in (11,12):
+    warm_path=CASE/'path-warmup.json'
+    summary['path_warmup']=json.loads(warm_path.read_text()) if warm_path.is_file() else None
+    summary['cooldown']=receipt.get('cooldown') if receipt else None
 if CASE.exists():(CASE/'task-launch-audit-summary.json').write_text(json.dumps(summary))
 print(json.dumps(summary,separators=(',',':')))

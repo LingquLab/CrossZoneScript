@@ -49,26 +49,34 @@ def main():
             ('66f0ddf9bb7c76b4b171b8ba13f4781a13f92c47',7),
             ('66f0ddf9bb7c76b4b171b8ba13f4781a13f92c47',8),
             ('66f0ddf9bb7c76b4b171b8ba13f4781a13f92c47',9),
-            ('66f0ddf9bb7c76b4b171b8ba13f4781a13f92c47',10))
+            ('66f0ddf9bb7c76b4b171b8ba13f4781a13f92c47',10),
+            ('66f0ddf9bb7c76b4b171b8ba13f4781a13f92c47',11),
+            ('66f0ddf9bb7c76b4b171b8ba13f4781a13f92c47',12))
         config['task_audit_revision']=args['task_audit_revision']
         config['build']='/root/ubx-ep16-task-audit-'+args['task_audit_revision'][:12]+'/host-build'
         config['attempt']=args.get('audit_attempt',2)
         if args.get('capture_nic_counters'):
-            assert config['attempt'] in (5,6,7,8,9,10)
+            assert config['attempt'] in (5,6,7,8,9,10,11,12)
             config['capture_nic_counters']=True
         if args.get('query_qp_attributes'):
-            assert config['attempt'] in (6,7,8,9,10)
+            assert config['attempt'] in (6,7,8,9,10,11,12)
             config['query_qp_attributes']=True
         if 'qp_timeout_probe' in args:
-            assert (config['attempt'],args['qp_timeout_probe']) in ((7,18),(8,19),(9,19),(10,18))
+            assert (config['attempt'],args['qp_timeout_probe']) in ((7,18),(8,19),(9,19),(10,18),(11,18),(12,18))
             config['qp_timeout_probe']=args['qp_timeout_probe']
+        if 'path_warmup' in args:
+            assert (config['attempt'],args['path_warmup']) in ((11,True),(12,False))
+            config['path_warmup']=args['path_warmup']
     win=Path(os.environ.get('WINDIR','C:/Windows'))/'System32/OpenSSH/ssh.exe'
     ssh=str(win) if win.exists() else shutil.which('ssh')
     setup='set -e\nsource '+shlex.quote(toolkit)+' >/dev/null 2>&1\n'
     setup+='export LD_LIBRARY_PATH='+shlex.quote(runtime+'/lib:'+runtime+'/lib64:'+config.get('build',config['root']+'/dispatch-build'))+':"${LD_LIBRARY_PATH:-}"\n'
     setup+='exec '+shlex.join(['python3','-',json.dumps(config,separators=(',',':'))])+'\n'
+    payload=Path(__file__).with_name('baseline512_remote.py').read_bytes()
+    if config.get('path_warmup'):
+        payload=Path(__file__).with_name('baseline184_path_warm_helper.py').read_bytes()+b'\n'+payload
     result=subprocess.run([ssh,'-o','BatchMode=yes','-o','ConnectTimeout=12','-o','StrictHostKeyChecking=yes',args['host'],shlex.join(['bash','-lc',setup])],
-                          input=Path(__file__).with_name('baseline512_remote.py').read_bytes(),capture_output=True,timeout=650)
+                          input=payload,capture_output=True,timeout=1100 if 'path_warmup' in config else 650)
     log=Path('ep16-baseline-bs512-ccfe746-'+args['host'].rsplit('.',1)[1]+'-'+str(config['attempt'])+'.green.log');log.write_bytes(result.stdout+result.stderr)
     if result.returncode:
         try:
