@@ -118,8 +118,14 @@ def main():
     for name in ('ubx_dispatch_hardware_ep16','ubx_dispatch_ep16.o','ubx_dispatch_round_barrier.o','ubx_clock_wait.o','ubx_clock_calibrate'):
         assert (build/name).is_file(),'incomplete retained full-suite build'
     attempt=config.get('attempt',1);assert type(attempt) is int and attempt in ((1,2) if bs==32 or percent==0 else (1,))
+    post_reboot=config.get('post_reboot',False);assert type(post_reboot) is bool
+    boot_id=Path('/proc/sys/kernel/random/boot_id').read_text().strip()
+    if post_reboot:
+        assert (bs,percent,attempt)==(512,32.5,1)
+        assert boot_id==config['expected_boot_id'],'boot ID differs from the confirmed server79 reboot'
     label='bs32-full-nda0-urma-'+str(attempt) if bs==32 else 'bs512-full-nda32p5-urma-after-bs32-'+str(attempt)
     if bs==512 and percent==0:label='bs512-full-nda0-urma-bs512-control-'+str(attempt)
+    if post_reboot:label='bs512-full-nda32p5-urma-post-reboot-'+str(attempt)
     case=root/label
     assert not case.exists(),'case exists; inspect saved evidence, do not replay'
     if bs==32 and attempt==2:
@@ -209,6 +215,7 @@ def main():
     passed=error is None and bool(summary and summary.get('passed')) and not invalid_records
     stage_tokens=0 if bs<128 or percent==0 else ((bs+3)//4)*int(percent*2)//200
     result={'host':config['host'],'revision':REVISION,'bs':bs,'ep_size':16,'attempt':attempt,'test_passed':passed,
+            'boot_id':boot_id,'post_reboot':post_reboot,
             'phase':phase,'error':error,'warmup':10,'measured':50,'rdma_percent':percent,'nda_stage_tokens':stage_tokens,
             'nda_provider_selection_log_count':nda_logs,
             'backend':'URMA three-SGE source payload and MEM relay'+(' plus directed three-SGE NDA' if stage_tokens else ''),

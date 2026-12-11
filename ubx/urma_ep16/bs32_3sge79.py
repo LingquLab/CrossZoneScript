@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shlex
 import shutil
 import subprocess
@@ -19,8 +20,13 @@ def main():
     assert (bs,percent) in ((32,0),(512,0),(512,32.5))
     assert args['revision']=='904079d14f44ad990b995f453849021d4f528d25'
     attempt=args.get('attempt',1);assert type(attempt) is int and attempt in ((1,2) if bs==32 or percent==0 else (1,))
+    post_reboot=args.get('post_reboot',False);assert type(post_reboot) is bool
+    if post_reboot:
+        assert (bs,percent,attempt)==(512,32.5,1)
+        assert re.fullmatch('[0-9a-f-]{36}',args['expected_boot_id'])
     log_prefix='ep16-bs'+str(bs)+'-3sge79-'+('after-bs32-' if bs==512 else '')+'attempt'+str(attempt)
     if bs==512 and percent==0:log_prefix='ep16-bs512-3sge79-nda0-control-attempt'+str(attempt)
+    if post_reboot:log_prefix='ep16-bs512-3sge79-post-reboot-attempt'+str(attempt)
     assert args['rootinfo']=='/root/ubx-ep16-urma-79-topology/same_zone_across_4p-rootinfo.json'
     for key in ('clock_source','clock_install'):
         assert isinstance(args[key],str) and args[key].startswith('/root/ubx-') and '..' not in Path(args[key]).parts
@@ -55,6 +61,7 @@ def main():
     row['build_reused']=bool(staged_result.get('reused'))
     label='bs32-full-nda0-urma-'+str(attempt) if bs==32 else 'bs512-full-nda32p5-urma-after-bs32-'+str(attempt)
     if bs==512 and percent==0:label='bs512-full-nda0-urma-bs512-control-'+str(attempt)
+    if post_reboot:label='bs512-full-nda32p5-urma-post-reboot-'+str(attempt)
     assert row['trace'].startswith(root+'/'+label+'/') and row['trace'].endswith('/dispatch.last.trace.json')
     destination=Path(log_prefix+'-results');destination.mkdir(exist_ok=True)
     trace=destination/'dispatch.last.trace.json'
