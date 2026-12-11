@@ -44,6 +44,21 @@ def main():
     CASE=ROOT/f'bs512-full-rdma31.5-{attempt}'
     assert (ROOT/'build-revision').read_text().strip()==REVISION
     assert (ROOT/'build-status.txt').read_text().strip()=='complete 0'
+    runtime_revision=config.get('runtime_revision')
+    if runtime_revision:
+        import subprocess
+        runtime_root=Path(config['runtime_root'])
+        assert runtime_root.name=='ubx-ep16-urma-'+runtime_revision[:12]
+        assert (runtime_root/'build-revision').read_text().strip()==runtime_revision
+        assert (runtime_root/'build-status.txt').read_text().strip()=='complete 0'
+        assert (runtime_root/'build-mode').read_text().strip()=='runtime'
+        linked=subprocess.run(['ldd',str(ROOT/'dispatch-build/ubx_dispatch_hardware_ep16')],
+                              capture_output=True,text=True,timeout=15)
+        assert linked.returncode==0,'cannot resolve baseline worker libraries'
+        libraries=[line.split()[2] for line in linked.stdout.splitlines()
+                   if line.strip().startswith('libtile-comm.so =>') and len(line.split())>=3]
+        assert (len(libraries)==1 and runtime_root.resolve() in Path(libraries[0]).resolve().parents), \
+            'baseline worker did not resolve the compatible runtime'
     assert not CASE.exists(),'result directory already exists; do not replay'
     idle()
     pci_order=['0000:05:00.0','0000:35:00.0','0000:a5:00.0','0000:d5:00.0',
@@ -93,10 +108,15 @@ def main():
         assert (summary['bs'],summary['warmup'],summary['measured'],summary['rdma_two_hop_percent'])==(512,10,50,31.5)
         assert verified==[60]*16
     result={'revision':REVISION,'host':host,'bs':512,'rdma_percent':31.5,
+            'compat_runtime_revision':runtime_revision,
             'warmup':10,'measured':50,'test_passed':passed,'phase':phase,'error':error,
             'verified_rounds_per_rank':verified,'worker_error_patterns':list(patterns)[:5],
             'clock_models':len(list((CASE/'clock-calibration').glob('local*.model'))),'evidence':str(CASE),
             'kernel_sha256':hashlib.sha256((ROOT/'dispatch-build/ubx_dispatch_ep16.o').read_bytes()).hexdigest()}
+    result['host_sha256']=hashlib.sha256((ROOT/'dispatch-build/ubx_dispatch_hardware_ep16').read_bytes()).hexdigest()
+    if runtime_revision:
+        result['runtime_loader_resolution']=libraries[0]
+        result['runtime_sha256']=hashlib.sha256(Path(libraries[0]).read_bytes()).hexdigest()
     if summary:
         result['timing']={k:summary.get(k) for k in ('rank_mean_us','round_rank_max_mean_us','round_rank_max_p95_us')}
     (ROOT/(CASE.name+'-receipt.json')).write_text(json.dumps(result))

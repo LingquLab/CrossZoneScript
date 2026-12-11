@@ -50,6 +50,14 @@ cmake -S "$root/source" -B "$root/runtime-build" -DCMAKE_BUILD_TYPE=Release \
 phase=runtime-build
 cmake --build "$root/runtime-build" -j8
 cmake --install "$root/runtime-build"
+if [ "$build_mode" = runtime ]; then
+ printf '%s\n' "$revision" > "$root/build-revision"
+ printf '%s\n' "$build_mode" > "$root/build-mode"
+ printf '%s\n' "$tail_diagnostics" > "$root/build-tail-diagnostics"
+ phase=complete
+ printf '{"built":true}\n' >&3
+ exit 0
+fi
 phase=dispatch-configure
 probe_options=()
 if [ "$build_mode" = nda-probe ]; then probe_options=(-DUBX_BUILD_NDA_PROBE=ON); fi
@@ -74,6 +82,7 @@ else
  python3 "$root/source/dispatch/dispatch-release/testcase/generate_cases.py" --mode ep16 --output "$root/fixtures"
 fi
 printf '%s\n' "$revision" > "$root/build-revision"
+printf '%s\n' "$build_mode" > "$root/build-mode"
 printf '%s\n' "$tail_diagnostics" > "$root/build-tail-diagnostics"
 printf '%s\n' "$sq_diagnostics" > "$root/build-sq-diagnostics"
 phase=complete

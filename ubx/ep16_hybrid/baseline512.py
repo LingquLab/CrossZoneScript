@@ -23,6 +23,14 @@ def main():
                 'clock_install':'/root/ubx-replicate4-rdma-two-groups-bs32-bc995a1-ab-188-79/clock-install','attempt':11}
         toolkit='/usr/local/Ascend/cann-9.2.T101/set_env.sh'
         runtime='/root/ubx-replicate4-rdma-two-groups-bs32-bc995a1-ab-188-79/runtime-install'
+    if 'compat_runtime_revision' in args:
+        import re
+        revision=args['compat_runtime_revision'];assert re.fullmatch('[0-9a-f]{40}',revision)
+        assert args['host']=='root@90.90.93.188'
+        config['runtime_revision']=revision
+        config['runtime_root']='/root/ubx-ep16-urma-'+revision[:12]
+        config['attempt']=12
+        runtime=config['runtime_root']+'/runtime-install'
     win=Path(os.environ.get('WINDIR','C:/Windows'))/'System32/OpenSSH/ssh.exe'
     ssh=str(win) if win.exists() else shutil.which('ssh')
     setup='set -e\nsource '+shlex.quote(toolkit)+' >/dev/null 2>&1\n'

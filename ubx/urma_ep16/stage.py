@@ -16,7 +16,9 @@ def main():
  qualification=args.get('qualification','/root/ubx-hccl-qualification/839f2fe249db2e7dab67/record.json')
  probe_only=args.get('probe_only',False);assert isinstance(probe_only,bool)
  nda_probe=args.get('nda_probe',False);assert isinstance(nda_probe,bool)
- build_mode='nda-probe' if nda_probe else ('probe' if probe_only else 'full')
+ runtime_only=args.get('runtime_only',False);assert isinstance(runtime_only,bool)
+ assert not runtime_only or not (nda_probe or probe_only)
+ build_mode='runtime' if runtime_only else ('nda-probe' if nda_probe else ('probe' if probe_only else 'full'))
  tail_diagnostics=args.get('tail_diagnostics',False);assert isinstance(tail_diagnostics,bool)
  tail_mode='ON' if tail_diagnostics else 'OFF'
  sq_diagnostics=args.get('sq_diagnostics',False);assert isinstance(sq_diagnostics,bool)
@@ -40,6 +42,8 @@ def main():
    print(json.dumps(dict(built=True,revision=revision,root=root,host=host,resumed=True)));return
   assert state['status']=='complete 0','existing build must be inspected, not replayed'
   assert remote(['cat',root+'/build-revision']).decode().strip()==revision
+  saved_build=remote(['python3','-c','import pathlib,sys;p=pathlib.Path(sys.argv[1]);print(p.read_text().strip() if p.exists() else "")',root+'/build-mode']).decode().strip()
+  assert not saved_build or saved_build==build_mode,'existing build mode differs'
   saved_mode=remote(['python3','-c','import pathlib,sys;p=pathlib.Path(sys.argv[1]);print(p.read_text().strip() if p.exists() else "OFF")',root+'/build-tail-diagnostics']).decode().strip()
   assert saved_mode==tail_mode,'existing build diagnostic mode differs; inspect instead of rebuilding'
   print(json.dumps(dict(built=True,revision=revision,root=root,host=host,reused=True)));return
