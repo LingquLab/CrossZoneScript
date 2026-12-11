@@ -89,6 +89,27 @@ def main():
  tail_diagnostics=config.get('tail_diagnostics',False);assert isinstance(tail_diagnostics,bool)
  saved_mode=(root/'build-tail-diagnostics').read_text().strip() if (root/'build-tail-diagnostics').exists() else 'OFF'
  assert saved_mode==('ON' if tail_diagnostics else 'OFF'),'build diagnostic mode differs'
+ late_observe=config.get('nda_late_observe',False);assert isinstance(late_observe,bool)
+ if late_observe:
+  os.environ['UBX_EP16_NDA_LATE_OBSERVE']='1'
+ else:os.environ.pop('UBX_EP16_NDA_LATE_OBSERVE',None)
+ if 'kernel_reference_root' in config:
+  assert late_observe,'retained kernels are only used by the late-observation experiment'
+  reference=Path(config['kernel_reference_root'])
+  assert reference==Path('/root/ubx-ep16-urma-904079d14f44') and reference!=root
+  assert (reference/'build-revision').read_text().strip()=='904079d14f44ad990b995f453849021d4f528d25'
+  assert (reference/'build-status.txt').read_text().strip()=='complete 0'
+  provenance={}
+  for name in ('ubx_dispatch_ep16.o','ubx_dispatch_round_barrier.o'):
+   source=reference/'dispatch-build'/name;target=root/'dispatch-build'/name
+   assert source.is_file() and target.is_file()
+   backup=target.with_name(name+'.generated')
+   if not backup.exists():shutil.copy2(target,backup)
+   shutil.copy2(source,target)
+   source_hash=hashlib.sha256(source.read_bytes()).hexdigest()
+   assert hashlib.sha256(target.read_bytes()).hexdigest()==source_hash
+   provenance[name]=source_hash
+  (root/'retained-kernel-provenance.json').write_text(json.dumps({'reference':str(reference),'sha256':provenance}))
  if target184:
   previous=Path(config['clock_artifacts']);assert previous==Path('/root/ubx-ep32-source-00ed054.iNcRKRtv')
   clock_revision=(previous/'clock/.ubx-clock-revision').read_text().strip()
