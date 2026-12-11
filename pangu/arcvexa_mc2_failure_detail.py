@@ -34,7 +34,8 @@ for p in files:
      text=raw.decode('utf-8','replace')
      hits=[{'line':i,'text':line[:450]} for i,line in enumerate(text.splitlines(),1)
            if re.search(r'\bERROR\b|EI\d{4}|EE\d{4}|invalid|failed|error code|timeout',line,re.I)]
-     logs.append({'path':str(f),'bytes':f.stat().st_size,'matching_lines':len(hits),'first_errors':hits[:8]})
+     modes=[{'line':i,'text':line[:450]} for i,line in enumerate(text.splitlines(),1) if re.search(r'OP_EXPANSION_MODE|opExpansionMode',line)]
+     logs.append({'path':str(f),'bytes':f.stat().st_size,'matching_lines':len(hits),'first_errors':hits[:8],'mode_lines':modes[:3]})
      if len(logs)>=2:break
     if len(logs)>=2:break
    if len(logs)>=2:break
@@ -61,9 +62,18 @@ def collect(node):
 
 
 def main():
+    global JOB
     parser=argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--args-file',type=Path,help='Bridge 参数文件；只读取指定失败任务')
-    parser.parse_args()
+    parser.add_argument('--args-file',type=Path,help='Bridge JSON 参数文件，支持 job_directory')
+    parser.add_argument('--job-directory',type=Path,default=JOB,help='要读取的失败任务目录；默认是原始 AICPU_TS 失败记录')
+    args=parser.parse_args()
+    selected=args.job_directory
+    if args.args_file:
+        fields=json.loads(args.args_file.read_text(encoding='utf-8'))
+        assert isinstance(fields,dict) and not set(fields)-{'job_directory'},'Unsupported diagnostic arguments'
+        selected=Path(fields.get('job_directory',str(selected)))
+    assert selected.resolve().is_relative_to(Path('D:/cross_zone/ArcVexa/run/experiments').resolve()),'Task directory outside authorized experiments'
+    JOB=selected
     original=json.loads((JOB/'result.json').read_text(encoding='utf-8'))
     nodes=original.get('nodes',[])
     with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
