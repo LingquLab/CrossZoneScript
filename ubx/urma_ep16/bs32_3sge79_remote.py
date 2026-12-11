@@ -15,7 +15,7 @@ import time
 import traceback
 
 REVISION='904079d14f44ad990b995f453849021d4f528d25'
-PROFILE_REVISION='7c51d6bb10e290fb9f9c32d749160d5e96661140'
+PROFILE_REVISION='08c82ae4d05665f3e7610602670b92c57fab6cb4'
 
 
 def round_records(path):
@@ -217,7 +217,7 @@ def main():
     label='bs32-full-nda0-urma-'+str(attempt) if bs==32 else 'bs512-full-nda32p5-urma-after-bs32-'+str(attempt)
     if bs==512 and percent==0:label='bs512-full-nda0-urma-bs512-control-'+str(attempt)
     if post_reboot:label='bs512-full-nda32p5-urma-post-reboot-'+str(attempt)
-    if diagnostic:label='bs512-full-nda32p5-urma-first-doorbell-profile-1'
+    if diagnostic:label='bs512-full-nda32p5-urma-first-doorbell-profile-capture-1'
     case=root/label
     assert not case.exists(),'case exists; inspect saved evidence, do not replay'
     if bs==32 and attempt==2:
@@ -250,6 +250,8 @@ def main():
     group=['port_count:4','port_count:4','local_peer_xor:1','local_peer_xor:2','local_peer_xor:3']
     os.environ['TILEXR_UDMA_QP_ROUTE_SPEC']=','.join(group*4)
     os.environ['TILEXR_UDMA_USE_PEER_MEM']='0'
+    if diagnostic:os.environ['UBX_EP16_CAPTURE_SOURCE_GAP']='1'
+    else:os.environ.pop('UBX_EP16_CAPTURE_SOURCE_GAP',None)
     for key in ('UBX_EP16_NDA_LATE_OBSERVE','UBX_EP16_TASK_AUDIT','UBX_EP16_QP_AUDIT','UBX_EP16_QP_TIMEOUT_PROBE','UBX_EP16_FIRST_WARMUP_ONLY'):
         os.environ.pop(key,None)
     linked=subprocess.run(['ldd',str(build/'ubx_dispatch_hardware_ep16')],capture_output=True,text=True,timeout=15)
