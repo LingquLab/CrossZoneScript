@@ -147,10 +147,12 @@ print('ARCVEXA_REMOTE_RESULT '+json.dumps({"ready":True}))
     return {'server': listener, 'client': peer, 'ready': listener.get('ready',False) and peer.get('ready',False)}
 
 
-def case_definition(wrapper):
+def case_definition(wrapper, hccl_mode=None):
     env = {'ARCVEXA_MC2_PYTHON': PYTHON, 'ARCVEXA_COMMON_PYTHON': PYTHON,
            'ARCVEXA_MC2_CANN_HOME': CANN, 'HCCL_SOCKET_IFNAME': 'ens0f0',
            'HCCL_CONNECT_TIMEOUT': '120', 'HCCL_EXEC_TIMEOUT': '45'}
+    if hccl_mode is not None:
+        env['HCCL_OP_EXPANSION_MODE']=hccl_mode
     return {'name': 'mc2-dispatch-16p-bf16-balanced', 'workload': 'mc2', 'operation': 'dispatch', 'mode': 'api',
             'timeout': 180, 'hosts': [{'ssh': h, 'address': a, 'root': REMOTE_ROOT, 'python': wrapper, 'env': dict(env)}
                                      for h,a in zip(HOSTS,ADDRESSES)],
@@ -166,8 +168,16 @@ def main():
     global CAPTURE_DIR
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--args-file', type=Path, help='Bridge 参数文件；本小例固定使用 ma-0/ma-1，各 8 张卡')
-    parser.parse_args()
-    job_id = 'mc2-16p-' + datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ-') + uuid.uuid4().hex[:8]
+    parser.add_argument('--hccl-mode',choices=('AIV','AI_CPU'),default=None,
+                        help='本次进程的 HCCL 展开模式；默认不设置，使用 CANN 默认模式')
+    args=parser.parse_args()
+    mode=args.hccl_mode
+    if args.args_file:
+        fields=json.loads(args.args_file.read_text(encoding='utf-8'))
+        assert isinstance(fields,dict) and not set(fields)-{'hccl_mode'},'Unsupported smoke arguments'
+        mode=fields.get('hccl_mode',mode)
+    assert mode in (None,'AIV','AI_CPU'),'Unsupported HCCL mode'
+    job_id = 'mc2-16p-' + ((mode.lower()+'-') if mode else '') + datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ-') + uuid.uuid4().hex[:8]
     job = PC_ROOT / 'run/experiments' / job_id
     job.mkdir(parents=True, exist_ok=False)
     CAPTURE_DIR = job / 'ssh-captures'
@@ -211,10 +221,11 @@ def main():
     # 使用 checkout 原有 controller、Worker、MC2 adapter；仅 Worker 入口增加资源锁和占用门控。
     sys.path.insert(0,str(PC_ROOT/'src'))
     from arcvexa.control import cases,controller
-    case = cases.normalize(case_definition(wrapper))
+    case = cases.normalize(case_definition(wrapper,mode))
     (job/'case.json').write_text(json.dumps(case,indent=2),encoding='utf-8')
     result['input'] = case['input'];result['execution'] = case['execution']
-    result['communication']={'backend':'hccl','interface':'ens0f0','connect_timeout_seconds':120,'execute_timeout_seconds':45}
+    result['communication']={'backend':'hccl','interface':'ens0f0','connect_timeout_seconds':120,
+                             'execute_timeout_seconds':45,'op_expansion_mode':mode or 'CANN default'}
     result['npu_launch_attempted']=True
     try:
         with (job/'controller.log').open('w',encoding='utf-8') as log, contextlib.redirect_stdout(log):
