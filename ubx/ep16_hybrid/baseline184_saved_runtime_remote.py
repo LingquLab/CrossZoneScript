@@ -40,7 +40,8 @@ for tool in tools[:3]:
             for line in lines[start:]:
                 if re.search(r'^[0-9a-fA-F]+\s+<[^>]+>:',line):break
                 if line.strip():body.append(line)
-            item['sleep_instruction_lines']=len(body);item['sleep_excerpt']=body[-9:]
+            item['sleep_instruction_lines']=len(body);item['sleep_loop_excerpt']=body[-18:-9]
+            item['clock_counter_instruction_count']=sum(bool(re.search(r'SYS.?CNT|CNTVCT|CNT[P]?CT|SYSTEM.?CYCLE',line,re.I)) for line in body)
     disassembly.append(item)
     if result.returncode==0 and item.get('sleep_symbols'):break
 print(json.dumps({'saved_only':True,'npu_work_launched':False,'plogs':plogs,'objdump_tools':[str(path) for path in tools],
