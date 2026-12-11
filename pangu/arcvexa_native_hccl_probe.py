@@ -136,7 +136,7 @@ print('ARCVEXA_REMOTE_RESULT '+json.dumps({'records':records}))
     result['native_results']={h:smoke.remote(h,'OUTPUT='+repr(output)+'\n'+collect) for h in smoke.HOSTS}
     records=[r for v in result['native_results'].values() for r in v.get('records',[])]
     result['allgather_passed']=len(records)==16 and all(r['status']=='passed' and r['cleanup']=='completed' for r in records)
-    result['requested_memlock_observed']=(len(records)==16 and all(r.get('memlock_at_collective')==[requested,requested] for r in records)) if requested is not None else None
+    result['requested_memlock_observed']=(len(records)==16 and all(smoke.memlock_matches(r.get('memlock_at_collective'),requested) for r in records)) if requested is not None else None
     result['all_rank_cleanup_recorded']=len(records)==16 and all(r['cleanup']=='completed' for r in records)
     post=smoke.OCCUPANCY+'\nprint("ARCVEXA_REMOTE_RESULT "+json.dumps(occupancy()))\n'
     result['occupancy_after']={h:smoke.remote(h,post) for h in smoke.HOSTS}
