@@ -13,7 +13,7 @@ import uuid
 import arcvexa_mc2_16p as host
 
 
-def launch_command(worker, script, output, node_rank, port, mode, preload=None):
+def launch_command(worker, script, output, node_rank, port, mode, audit=None):
     command = ['timeout', '--signal=TERM', '--kill-after=10', '210', worker,
                '-m', 'torch.distributed.run', '--nnodes=2', '--nproc-per-node=8',
                '--node-rank=' + str(node_rank), '--master-addr=' + host.ADDRESSES[0],
@@ -24,8 +24,8 @@ def launch_command(worker, script, output, node_rank, port, mode, preload=None):
         environment['HCCL_OP_EXPANSION_MODE'] = mode
     setup = 'source ' + shlex.quote(host.CANN + '/set_env.sh') + ' >/dev/null 2>&1 && '
     setup += ' '.join(k + '=' + shlex.quote(v) for k, v in environment.items()) + ' '
-    if preload is not None:
-        setup += 'LD_PRELOAD=' + shlex.quote(preload) + '"${LD_PRELOAD:+:${LD_PRELOAD}}" '
+    if audit is not None:
+        setup += 'LD_AUDIT=' + shlex.quote(audit) + '"${LD_AUDIT:+:${LD_AUDIT}}" '
     setup += shlex.join(command)
     return 'bash -lc ' + shlex.quote(setup)
 
@@ -67,6 +67,7 @@ def main():
                   backend='hccl', dtype='float32', elements=[1, 1024, 65536], iterations=3,
                   interface='ens0f0', master_port=port, hccl_mode=mode or 'CANN default')
     result['trace_verbs'] = trace
+    result['trace_method'] = 'glibc_audit' if trace else None
 
     def finish():
         (job / 'result.json').write_text(json.dumps(result, indent=2), encoding='utf-8')
@@ -77,6 +78,11 @@ def main():
                       for node in result.get('results', {}).values() for r in node.get('records', []) if r.get('error')]
             detail = {k: result.get(k) for k in ('status', 'reason', 'job_directory')}
             detail['rank_errors'] = errors[:2]
+            leaders = [r for node in result.get('results', {}).values() for r in node.get('records', [])
+                       if r.get('rank') in (0, 8)]
+            detail['cq_failures'] = [dict(rank=r['rank'], **call) for r in leaders for call in r.get('verbs_trace', [])
+                                     if call.get('event') == 'ibv_create_cq' and not call.get('created')][:2]
+            detail['trace_captured_calls'] = sum(r.get('verbs_trace_summary', {}).get('captured_cq_calls', 0) for r in leaders)
             print(json.dumps(detail), file=sys.stderr)
         return 0 if result['status'] == 'passed' else 1
 

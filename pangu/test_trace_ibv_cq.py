@@ -23,15 +23,19 @@ void *ibv_create_cq(void *c,int n,void *q,void *h,int v) {
 }
 ''')
             caller = root / 'caller.c'
-            caller.write_text('''#include <errno.h>
+            caller.write_text('''#define _GNU_SOURCE
+#include <errno.h>
 #include <assert.h>
 #include <stddef.h>
-extern void *ibv_create_cq(void*,int,void*,void*,int);
-int main(void){
+#include <dlfcn.h>
+int main(int argc,char **argv){
+ (void)argc;
+ void *library=dlopen(argv[1],RTLD_NOW|RTLD_DEEPBIND);assert(library);
+ void *(*create)(void*,int,void*,void*,int)=dlsym(library,"ibv_create_cq");assert(create);
  int context=1;
- void *p=ibv_create_cq(&context,16,NULL,&context,0);
+ void *p=create(&context,16,NULL,&context,0);
  assert(p==&context && errno==11);
- p=ibv_create_cq(&context,65536,NULL,&context,0);
+ p=create(&context,65536,NULL,&context,0);
  assert(p==NULL && errno==1);return 0;
 }
 ''')
@@ -39,17 +43,18 @@ int main(void){
             subprocess.run(common + ['-shared', '-fPIC', str(provider), '-o', str(root / 'libfakecq.so')], check=True)
             subprocess.run(common + ['-shared', '-fPIC', '-pthread', '-DTRACE_DIR="' + str(root) + '"',
                                     str(source), '-o', str(root / 'trace.so'), '-ldl'], check=True)
-            subprocess.run(common + [str(caller), '-L' + str(root), '-lfakecq', '-Wl,-rpath,' + str(root),
+            subprocess.run(common + [str(caller), '-ldl',
                                     '-o', str(root / 'caller')], check=True)
-            env = dict(os.environ, LD_PRELOAD=str(root / 'trace.so'))
-            run = subprocess.run([str(root / 'caller')], env=env, check=True, capture_output=True)
+            env = dict(os.environ, LD_AUDIT=str(root / 'trace.so'))
+            run = subprocess.run([str(root / 'caller'), str(root / 'libfakecq.so')], env=env, check=True, capture_output=True)
             self.assertEqual(run.stdout, b'')
             self.assertEqual(run.stderr, b'')
             traces = [json.loads(line) for file in root.glob('verbs-trace-*.jsonl') for line in file.read_text().splitlines()]
-            self.assertEqual(traces[0], {'event': 'trace_loaded'})
+            self.assertEqual(traces[0], {'event': 'trace_loaded', 'method': 'glibc_audit'})
             first, second = traces[1:]
             self.assertEqual((first['cqe'], first['created'], first['errno'], first['forwarded']), (16, True, 0, True))
             self.assertEqual((second['cqe'], second['created'], second['errno'], second['forwarded']), (65536, False, 1, True))
+            self.assertTrue(second['errno_known'])
 
 
 if __name__ == '__main__':
