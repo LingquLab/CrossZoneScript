@@ -87,8 +87,8 @@ def main():
     result={'job_id':identity,'job_directory':str(job),'independent_native_hccl':True,'mc2_called':False,
             'world_size':16,'dtype':'int64','elements_per_rank':1,'collective_calls':1,
             'launch_attempted':False,'preflight':dict(zip(smoke.HOSTS,before))}
-    if not all(x.get('ready') for x in before):
-        result['reason']='preflight_not_ready'
+    if not all(x.get('ready') for x in before) or len({x.get('boot_id') for x in before})!=2:
+        result['reason']='preflight_not_ready_or_hosts_not_distinct'
         (job/'result.json').write_text(json.dumps(result,indent=2),encoding='utf-8');print(json.dumps(result));return
     root=smoke.REMOTE_ROOT+'/run/scripts/'+identity
     output=smoke.REMOTE_ROOT+'/run/experiments/'+identity
