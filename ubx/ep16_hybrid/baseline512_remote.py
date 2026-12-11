@@ -82,7 +82,8 @@ def main():
             ('b299cc8a9e0bb0a1ac936e504794dab22f64adbd',2),
             ('5577b76027980fce523ee868e2221e62aed6a1be',3),
             ('44fd4add3bed52f91c7ef5206e0ea8efbccb60db',4),
-            ('44fd4add3bed52f91c7ef5206e0ea8efbccb60db',5))
+            ('44fd4add3bed52f91c7ef5206e0ea8efbccb60db',5),
+            ('f74342cefbf62a21b4585dac83630189da4028d6',6))
         assert BUILD==Path('/root/ubx-ep16-task-audit-'+config['task_audit_revision'][:12]+'/host-build')
         provenance=json.loads((BUILD/'baseline-host-provenance.json').read_text())
         assert provenance['task_audit_revision']==config['task_audit_revision']
@@ -134,7 +135,7 @@ def main():
         result=original(args,nics)
         idle()
         if config.get('capture_nic_counters'):
-            assert host=='root@90.90.93.184' and attempt==5
+            assert host=='root@90.90.93.184' and attempt in (5,6)
             before_counters=nic_counters(CASE,'before-dispatch',nics)
         phase='dispatch warmup and measured rounds'
         return result
@@ -142,6 +143,10 @@ def main():
     os.environ.pop('UBX_EP16_NDA_LATE_OBSERVE',None)
     if config.get('task_audit_revision'):os.environ['UBX_EP16_TASK_AUDIT']='1'
     else:os.environ.pop('UBX_EP16_TASK_AUDIT',None)
+    if config.get('query_qp_attributes'):
+        assert host=='root@90.90.93.184' and attempt==6
+        os.environ['UBX_EP16_QP_AUDIT']='1'
+    else:os.environ.pop('UBX_EP16_QP_AUDIT',None)
     sys.argv=[str(hardware/'run_dispatch_ep16.py'),'--build',str(BUILD),
               '--case-dir',str(ROOT/'fixtures/ep16'),'--output',str(CASE),'--port',str(port),
               '--bs','512','--profile-mode','full','--warmup','10','--measured','50',

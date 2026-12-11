@@ -6,15 +6,23 @@ import re
 import sys
 
 ROOT=Path('/root/ubx-ep16-urma-ccfe74629aad')
-attempt=int(sys.argv[1]) if len(sys.argv)>1 else 4;assert attempt in (4,5)
+attempt=int(sys.argv[1]) if len(sys.argv)>1 else 4;assert attempt in (4,5,6)
 CASE=ROOT/('bs512-full-rdma31.5-'+str(attempt))
-provenance_path=Path('/root/ubx-ep16-task-audit-44fd4add3bed/host-build/baseline-host-provenance.json')
+provenance_path=Path('/root/ubx-ep16-task-audit-'+('f74342cefbf6' if attempt==6 else '44fd4add3bed')+'/host-build/baseline-host-provenance.json')
 receipt_path=ROOT/(CASE.name+'-receipt.json')
 receipt=json.loads(receipt_path.read_text()) if receipt_path.exists() else None
 counts=[];matches=[];unmatched=[];query_errors=[];first=[];snapshots_seen=set()
 sync_calls=[];round0_snapshots=[];last_records=[]
 queue_errors=collections.Counter();profile_errors=collections.Counter();queue_boundary=collections.Counter();queue_examples=[];queue_count=0
+qp_queries=[];qp_parse_errors=0
 for rank in range(16):
+    worker_log=CASE/f'rank{rank}/worker.log'
+    if worker_log.is_file():
+        for line in worker_log.read_text(errors='replace').splitlines():
+            if 'EP16_QP_QUERY ' not in line:continue
+            try:
+                qp=json.loads(line.split('EP16_QP_QUERY ',1)[1]);qp['rank']=rank;qp_queries.append(qp)
+            except ValueError:qp_parse_errors+=1
     path=CASE/f'rank{rank}/task-launches.jsonl'
     rows=[json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
     counts.append(len(rows))
@@ -73,6 +81,25 @@ summary['last_records']=last_records
 summary['queue_state_count']=queue_count;summary['queue_error_counts']=dict(queue_errors)
 summary['profile_status_counts']=dict(profile_errors);summary['queue_cq_boundaries']=dict(queue_boundary)
 summary['queue_error_examples']=queue_examples
+if attempt==6:
+    good=[row for row in qp_queries if row['query_rc']==0]
+    summary['qp_query_count']=len(qp_queries);summary['qp_query_parse_errors']=qp_parse_errors
+    summary['qp_query_status_counts']=dict(collections.Counter(str(row['query_rc']) for row in qp_queries))
+    summary['qp_effective_parameters']=dict(collections.Counter(
+        f"state{row['state']}/timeout{row['timeout']}/retry{row['retry']}/rnr{row['rnr_retry']}/mtu{row['mtu_enum']}" for row in good))
+    summary['qp_timeout_mismatch_count']=sum(row['timeout']!=row['requested_timeout'] for row in good)
+    summary['qp_query_examples']=qp_queries[:6]
+    by_rank=[[row for row in good if row['rank']==rank] for rank in range(16)]
+    if all(len(rows)==24 for rows in by_rank):
+        mismatches=[]
+        for rank,rows in enumerate(by_rank):
+            for worker,qp in enumerate(rows):
+                peer_index=worker%6;peer=rank^((peer_index//2+1)*4+2+peer_index%2)
+                if qp['sq_psn']!=by_rank[peer][worker]['rq_psn']:
+                    mismatches.append({'rank':rank,'worker':worker,'peer':peer,'sq_psn':qp['sq_psn'],
+                                       'peer_rq_psn':by_rank[peer][worker]['rq_psn']})
+        summary['qp_peer_psn_mismatch_count']=len(mismatches)
+        summary['qp_peer_psn_mismatch_examples']=mismatches[:4]
 if receipt:
     summary['nic_counters']={key:value for key,value in receipt.items() if key.startswith('nic_')}
 if CASE.exists():(CASE/'task-launch-audit-summary.json').write_text(json.dumps(summary))

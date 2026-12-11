@@ -10,7 +10,7 @@ import subprocess
 import sys
 import tempfile
 
-REVISION='44fd4add3bed52f91c7ef5206e0ea8efbccb60db'
+REVISION='f74342cefbf62a21b4585dac83630189da4028d6'
 ROOT='/root/ubx-ep16-task-audit-'+REVISION[:12]
 HOST='root@90.90.93.184'
 OPTIONS=['-o','BatchMode=yes','-o','ConnectTimeout=12','-o','StrictHostKeyChecking=yes']
@@ -22,7 +22,7 @@ def main():
     assert args['host']==HOST and args['bs']==512
     assert args['revision']=='ccfe74629aad0a1dc612fec11df6ac2bca5269b6'
     assert args['task_audit_revision']==REVISION
-    assert args['audit_attempt']==4
+    assert args['audit_attempt']==6 and args['query_qp_attributes'] is True
     win=Path(os.environ.get('WINDIR','C:/Windows'))/'System32/OpenSSH/ssh.exe'
     ssh=str(win) if win.exists() else shutil.which('ssh')
     scp=str(win.with_name('scp.exe')) if win.exists() else shutil.which('scp')
@@ -49,7 +49,7 @@ def main():
                        capture_output=True,timeout=720)
     Path('ep16-baseline184-task-audit-run.green.log').write_bytes(run.stdout+run.stderr)
     # A reproduced baseline failure remains a failure; successful evidence collection is reported separately.
-    collected=remote(['python3','-'],Path(__file__).with_name('baseline184_launch_audit_results.py').read_bytes(),timeout=90)
+    collected=remote(['python3','-','6'],Path(__file__).with_name('baseline184_launch_audit_results.py').read_bytes(),timeout=90)
     row=json.loads(collected);row['baseline_runner_exit_code']=run.returncode
     print(json.dumps(row,separators=(',',':')))
 

@@ -8,9 +8,9 @@ import sys
 import tarfile
 
 BASE='ccfe74629aad0a1dc612fec11df6ac2bca5269b6'
-REVISION='44fd4add3bed52f91c7ef5206e0ea8efbccb60db'
+REVISION='f74342cefbf62a21b4585dac83630189da4028d6'
 BASE_ROOT=Path('/root/ubx-ep16-urma-ccfe74629aad')
-ROOT=Path('/root/ubx-ep16-task-audit-44fd4add3bed')
+ROOT=Path('/root/ubx-ep16-task-audit-f74342cefbf6')
 SOURCE=ROOT/'source';BUILD=ROOT/'host-build'
 
 
