@@ -89,6 +89,43 @@ os.execv('/home/ma-user/anaconda3/envs/PyTorch-2.10.0/bin/python3',
 '''
 
 
+def locked_worker_source(memlock_bytes=None):
+    """默认保持原限额；显式指定时只提升本次 Worker 及其子进程的限额。"""
+    if memlock_bytes is None:
+        return LOCKED_WORKER
+    assert type(memlock_bytes) is int and 67108864 < memlock_bytes <= 1073741824, 'Requested memlock outside bounded test range'
+    code = '''import resource
+target=__REQUESTED_BYTES__
+before=resource.getrlimit(resource.RLIMIT_MEMLOCK)
+p=subprocess.run(['sudo','-n','/usr/bin/prlimit','--pid',str(os.getpid()),'--memlock='+str(target)+':'+str(target)],capture_output=True,text=True,timeout=6)
+after=resource.getrlimit(resource.RLIMIT_MEMLOCK)
+print('ARCVEXA_PROCESS_MEMLOCK '+json.dumps({'before':before,'after':after,'uid':os.getuid(),'change_exit':p.returncode}),flush=True)
+if p.returncode or after!=(target,target):
+ print('Scoped memlock change failed: '+p.stderr[-500:],file=sys.stderr);raise SystemExit(43)
+'''.replace('__REQUESTED_BYTES__', str(memlock_bytes))
+    return LOCKED_WORKER.replace('os.execv(',code+'\nos.execv(',1)
+
+
+def check_scoped_memlock(host, memlock_bytes):
+    """在短命自有进程中核对提升/恢复能力；不分配锁页或创建通信资源。"""
+    assert type(memlock_bytes) is int and 67108864 < memlock_bytes <= 1073741824
+    source = '''import json,os,resource,subprocess
+target=__REQUESTED_BYTES__
+original=resource.getrlimit(resource.RLIMIT_MEMLOCK)
+result={'uid':os.getuid(),'original':list(original),'requested':target,'ready':False}
+try:
+ p=subprocess.run(['sudo','-n','/usr/bin/prlimit','--pid',str(os.getpid()),'--memlock='+str(target)+':'+str(target)],capture_output=True,text=True,timeout=6)
+ result['change_exit']=p.returncode;result['change_error']=p.stderr[-600:]
+ result['changed']=list(resource.getrlimit(resource.RLIMIT_MEMLOCK))
+finally:
+ if resource.getrlimit(resource.RLIMIT_MEMLOCK)!=original:resource.setrlimit(resource.RLIMIT_MEMLOCK,original)
+ result['restored']=list(resource.getrlimit(resource.RLIMIT_MEMLOCK))
+result['ready']=result['change_exit']==0 and result['changed']==[target,target] and result['restored']==list(original)
+print('ARCVEXA_REMOTE_RESULT '+json.dumps(result))
+'''.replace('__REQUESTED_BYTES__', str(memlock_bytes))
+    return remote(host,source,timeout=20)
+
+
 def remote(host, source, timeout=40, activate=False):
     command = 'python3 -'
     if activate:
