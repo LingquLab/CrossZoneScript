@@ -138,6 +138,11 @@ def main():
         (job/'result.json').write_text(json.dumps(result,indent=2),encoding='utf-8')
         assert len(json.dumps(result).encode()) < 60000, 'Detailed results retained in the job directory'
         print(json.dumps(result))
+        if result['status'] != 'passed':
+            errors=[{'rank':r.get('rank'),'error':str(r.get('error',''))[:300]} for r in result.get('ranks',[]) if r.get('error')]
+            print(json.dumps({'status':result['status'],'reason':result.get('reason',result.get('error')),
+                              'job_directory':str(job),'rank_errors':errors[:3]}),file=sys.stderr)
+            raise SystemExit(1)
 
     pc_sha = subprocess.run(['git','-C',str(PC_ROOT),'rev-parse','HEAD'],capture_output=True,text=True,timeout=10)
     if pc_sha.returncode or pc_sha.stdout.strip() != SOURCE:
