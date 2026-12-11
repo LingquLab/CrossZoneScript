@@ -8,7 +8,7 @@ import shutil
 import subprocess
 
 
-def main():
+def main(remote_name='baseline184_driver_static_remote.py', log_name='ep16-baseline184-driver-static.green.log'):
     parser = argparse.ArgumentParser()
     parser.add_argument('--args-file', type=Path, required=True)
     args = json.loads(parser.parse_args().args_file.read_text(encoding='utf-8'))
@@ -19,10 +19,10 @@ def main():
     result = subprocess.run(
         [ssh, '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=12', '-o', 'StrictHostKeyChecking=yes',
          args['host'], shlex.join(['python3', '-'])],
-        input=Path(__file__).with_name('baseline184_driver_static_remote.py').read_bytes(),
+        input=Path(__file__).with_name(remote_name).read_bytes(),
         capture_output=True, timeout=140)
-    Path('ep16-baseline184-driver-static.green.log').write_bytes(result.stdout + result.stderr)
-    assert result.returncode == 0, 'static module audit failed; saved ep16-baseline184-driver-static.green.log'
+    Path(log_name).write_bytes(result.stdout + result.stderr)
+    assert result.returncode == 0, 'static module audit failed; saved ' + log_name
     data = json.loads(result.stdout)
     assert data['hostname'] == 'root-184' and data['read_only']
     output = json.dumps(data, separators=(',', ':'))
