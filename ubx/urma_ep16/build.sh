@@ -8,6 +8,8 @@ qualification=${5-/root/ubx-hccl-qualification/839f2fe249db2e7dab67/record.json}
 build_mode=${6-full}
 tail_diagnostics=${7-OFF}
 sq_diagnostics=${8-OFF}
+clock_source=${9-"$deps/clock-source"}
+clock_install=${10-"$deps/clock-install"}
 [[ "$sq_diagnostics" = ON || "$sq_diagnostics" = OFF ]]
 [[ "$tail_diagnostics" = ON || "$tail_diagnostics" = OFF ]]
 exec 3>&1 >"$root/build.log" 2>&1
@@ -37,8 +39,8 @@ printf 'CANN environment %s, ASCEND_HOME_PATH=%s\n' "$cann_env" "$ASCEND_HOME_PA
 # The test runner must require a matching retained record before any NPU launch.
 if [ -n "$qualification" ]; then test -s "$qualification"; fi
 if [ "$build_mode" = full ] || [ "$build_mode" = nda-probe ]; then
- test -s "$deps/clock-source/.ubx-clock-revision"
- test -s "$deps/clock-install/include/tilexr_straggler.h"
+ test -s "$clock_source/.ubx-clock-revision"
+ test -s "$clock_install/include/tilexr_straggler.h"
 fi
 phase=runtime-configure
 cmake -S "$root/source" -B "$root/runtime-build" -DCMAKE_BUILD_TYPE=Release \
@@ -54,7 +56,7 @@ if [ "$build_mode" = nda-probe ]; then probe_options=(-DUBX_BUILD_NDA_PROBE=ON);
 clock_options=(-DUBX_BUILD_CLOCK_CALIBRATOR=OFF)
 if [ "$build_mode" = full ] || [ "$build_mode" = nda-probe ]; then
  clock_options=(-DUBX_BUILD_CLOCK_CALIBRATOR=ON
-  -DUBX_CLOCK_TILEXR_SOURCE="$deps/clock-source" -DUBX_CLOCK_TILEXR_INSTALL="$deps/clock-install")
+  -DUBX_CLOCK_TILEXR_SOURCE="$clock_source" -DUBX_CLOCK_TILEXR_INSTALL="$clock_install")
 fi
 cmake -S "$root/source/dispatch/dispatch-release" -B "$root/dispatch-build" \
  -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF -DUBX_EP_SIZE=16 -DUBX_BUILD_HARDWARE_TESTS=ON \

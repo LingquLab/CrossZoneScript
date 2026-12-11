@@ -11,6 +11,8 @@ def main():
  assert re.fullmatch('[0-9a-f]{40}',revision)
  host=args.get('host',HOST);assert host in ('root@90.90.93.188','root@90.90.93.84','root@90.90.93.184','root@90.90.93.79')
  deps=args.get('deps',DEPS)
+ clock_source=args.get('clock_source',deps+'/clock-source')
+ clock_install=args.get('clock_install',deps+'/clock-install')
  qualification=args.get('qualification','/root/ubx-hccl-qualification/839f2fe249db2e7dab67/record.json')
  probe_only=args.get('probe_only',False);assert isinstance(probe_only,bool)
  nda_probe=args.get('nda_probe',False);assert isinstance(nda_probe,bool)
@@ -34,7 +36,7 @@ def main():
   if probe_only and args.get('resume_prerequisites',False) and state['status']=='prerequisites 1':
    digest=remote(['sha256sum',root+'/bundle.tar']).decode().split()[0]
    script=Path(__file__).with_name('build.sh').read_bytes().replace(b'\r\n',b'\n')
-   remote(['bash','-s','--',root,revision,digest,deps,qualification,'probe',tail_mode],1400,script)
+   remote(['bash','-s','--',root,revision,digest,deps,qualification,'probe',tail_mode,sq_mode,clock_source,clock_install],1400,script)
    print(json.dumps(dict(built=True,revision=revision,root=root,host=host,resumed=True)));return
   assert state['status']=='complete 0','existing build must be inspected, not replayed'
   assert remote(['cat',root+'/build-revision']).decode().strip()==revision
@@ -61,6 +63,6 @@ def main():
   digest=hashlib.sha256(bundle.read_bytes()).hexdigest()
   remote(['mkdir','-p',root]);call([scp,*OPTIONS,str(bundle),host+':'+root+'/bundle.tar'],240)
   script=Path(__file__).with_name('build.sh').read_bytes().replace(b'\r\n',b'\n')
-  remote(['bash','-s','--',root,revision,digest,deps,qualification,build_mode,tail_mode,sq_mode],1400,script)
+  remote(['bash','-s','--',root,revision,digest,deps,qualification,build_mode,tail_mode,sq_mode,clock_source,clock_install],1400,script)
  print(json.dumps(dict(built=True,revision=revision,root=root,host=host,tail_diagnostics=tail_diagnostics)))
 if __name__=='__main__':main()

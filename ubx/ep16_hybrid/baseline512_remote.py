@@ -12,10 +12,7 @@ import sys
 import time
 import traceback
 
-ROOT=Path('/root/ubx-ep16-hybrid-ccfe74629aad')
 REVISION='ccfe74629aad0a1dc612fec11df6ac2bca5269b6'
-CASE=ROOT/'bs512-full-rdma31.5-11'
-CLOCK=Path('/root/ubx-replicate4-rdma-two-groups-bs32-bc995a1-ab-188-79/clock-install')
 
 
 def occupants(device):
@@ -39,6 +36,12 @@ def idle():
 
 
 def main():
+    config=json.loads(sys.argv[1]);host=config['host']
+    assert host in ('root@90.90.93.188','root@90.90.93.184')
+    ROOT=Path(config['root']);CLOCK=Path(config['clock_install'])
+    attempt=int(config['attempt']);assert 1<=attempt<=99
+    assert ROOT.name in ('ubx-ep16-hybrid-ccfe74629aad','ubx-ep16-urma-ccfe74629aad')
+    CASE=ROOT/f'bs512-full-rdma31.5-{attempt}'
     assert (ROOT/'build-revision').read_text().strip()==REVISION
     assert (ROOT/'build-status.txt').read_text().strip()=='complete 0'
     assert not CASE.exists(),'result directory already exists; do not replay'
@@ -89,7 +92,7 @@ def main():
         assert summary['clock_aligned'] and summary['round_end_barrier'] and summary['stage_details_enabled']
         assert (summary['bs'],summary['warmup'],summary['measured'],summary['rdma_two_hop_percent'])==(512,10,50,31.5)
         assert verified==[60]*16
-    result={'revision':REVISION,'host':'root@90.90.93.188','bs':512,'rdma_percent':31.5,
+    result={'revision':REVISION,'host':host,'bs':512,'rdma_percent':31.5,
             'warmup':10,'measured':50,'test_passed':passed,'phase':phase,'error':error,
             'verified_rounds_per_rank':verified,'worker_error_patterns':list(patterns)[:5],
             'clock_models':len(list((CASE/'clock-calibration').glob('local*.model'))),'evidence':str(CASE),

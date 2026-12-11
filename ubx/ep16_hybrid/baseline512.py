@@ -11,17 +11,26 @@ import subprocess
 def main():
     parser=argparse.ArgumentParser();parser.add_argument('--args-file',type=Path,required=True)
     args=json.loads(parser.parse_args().args_file.read_text(encoding='utf-8'))
-    assert args=={'host':'root@90.90.93.188','revision':'ccfe74629aad0a1dc612fec11df6ac2bca5269b6','bs':512}
+    assert args['host'] in ('root@90.90.93.188','root@90.90.93.184')
+    assert args['revision']=='ccfe74629aad0a1dc612fec11df6ac2bca5269b6' and args['bs']==512
+    if args['host'].endswith('.184'):
+        config={'host':args['host'],'root':'/root/ubx-ep16-urma-ccfe74629aad',
+                'clock_install':'/root/ubx-ep32-source-00ed054.iNcRKRtv/clock-install','attempt':1}
+        toolkit='/usr/local/Ascend/cann-9.3.0/set_env.sh'
+        runtime=config['root']+'/runtime-install'
+    else:
+        config={'host':args['host'],'root':'/root/ubx-ep16-hybrid-ccfe74629aad',
+                'clock_install':'/root/ubx-replicate4-rdma-two-groups-bs32-bc995a1-ab-188-79/clock-install','attempt':11}
+        toolkit='/usr/local/Ascend/cann-9.2.T101/set_env.sh'
+        runtime='/root/ubx-replicate4-rdma-two-groups-bs32-bc995a1-ab-188-79/runtime-install'
     win=Path(os.environ.get('WINDIR','C:/Windows'))/'System32/OpenSSH/ssh.exe'
     ssh=str(win) if win.exists() else shutil.which('ssh')
-    setup='''set -e
-source /usr/local/Ascend/cann-9.2.T101/set_env.sh >/dev/null 2>&1
-export LD_LIBRARY_PATH=/root/ubx-replicate4-rdma-two-groups-bs32-bc995a1-ab-188-79/runtime-install/lib:/root/ubx-replicate4-rdma-two-groups-bs32-bc995a1-ab-188-79/runtime-install/lib64:/root/ubx-ep16-hybrid-ccfe74629aad/dispatch-build:"${LD_LIBRARY_PATH:-}"
-exec python3 -
-'''
+    setup='set -e\nsource '+shlex.quote(toolkit)+' >/dev/null 2>&1\n'
+    setup+='export LD_LIBRARY_PATH='+shlex.quote(runtime+'/lib:'+runtime+'/lib64:'+config['root']+'/dispatch-build')+':"${LD_LIBRARY_PATH:-}"\n'
+    setup+='exec '+shlex.join(['python3','-',json.dumps(config,separators=(',',':'))])+'\n'
     result=subprocess.run([ssh,'-o','BatchMode=yes','-o','ConnectTimeout=12','-o','StrictHostKeyChecking=yes',args['host'],shlex.join(['bash','-lc',setup])],
                           input=Path(__file__).with_name('baseline512_remote.py').read_bytes(),capture_output=True,timeout=650)
-    log=Path('ep16-baseline-bs512-ccfe746-11.green.log');log.write_bytes(result.stdout+result.stderr)
+    log=Path('ep16-baseline-bs512-ccfe746-'+args['host'].rsplit('.',1)[1]+'-'+str(config['attempt'])+'.green.log');log.write_bytes(result.stdout+result.stderr)
     if result.returncode:
         try:
             row=json.loads(result.stdout)
@@ -29,6 +38,7 @@ exec python3 -
         except (ValueError,KeyError):detail=result.stderr.decode(errors='replace')[-1600:]
         raise RuntimeError('BS512 baseline failed; saved '+str(log)+'; '+detail)
     row=json.loads(result.stdout);assert row['test_passed'] and row['revision']==args['revision']
+    row['cann_environment_script']=toolkit;row['runtime_install']=runtime
     print(json.dumps(row,separators=(',',':')))
 
 
