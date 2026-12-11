@@ -56,6 +56,16 @@ def read_device_counters(nic):
     return row
 with ThreadPoolExecutor(max_workers=8) as pool:
     result['sysfs_counters'] = list(pool.map(read_device_counters, sorted(Path('/sys/class/infiniband').glob('hrn5_*'))))
+schemas = {}
+for nic in result['sysfs_counters']:
+    for entry in nic['directories']:
+        schemas.setdefault(entry['relative_path'], set()).update(entry['relevant_values'])
+result['counter_columns'] = {relative: sorted(names) for relative, names in schemas.items() if names}
+for nic in result['sysfs_counters']:
+    for entry in nic['directories']:
+        values = entry.pop('relevant_values')
+        if entry['relative_path'] in result['counter_columns']:
+            entry['values'] = [values.get(name) for name in result['counter_columns'][entry['relative_path']]]
 result['counter_scope'] = 'current cumulative values; no failed-run attribution or delta established'
 output = json.dumps(result, separators=(',', ':'))
 assert len(output.encode()) < 20000
