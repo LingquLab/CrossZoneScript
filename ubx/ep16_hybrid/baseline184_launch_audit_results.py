@@ -3,9 +3,11 @@ import collections
 import json
 from pathlib import Path
 import re
+import sys
 
 ROOT=Path('/root/ubx-ep16-urma-ccfe74629aad')
-CASE=ROOT/'bs512-full-rdma31.5-4'
+attempt=int(sys.argv[1]) if len(sys.argv)>1 else 4;assert attempt in (4,5)
+CASE=ROOT/('bs512-full-rdma31.5-'+str(attempt))
 provenance_path=Path('/root/ubx-ep16-task-audit-44fd4add3bed/host-build/baseline-host-provenance.json')
 receipt_path=ROOT/(CASE.name+'-receipt.json')
 receipt=json.loads(receipt_path.read_text()) if receipt_path.exists() else None
@@ -71,5 +73,7 @@ summary['last_records']=last_records
 summary['queue_state_count']=queue_count;summary['queue_error_counts']=dict(queue_errors)
 summary['profile_status_counts']=dict(profile_errors);summary['queue_cq_boundaries']=dict(queue_boundary)
 summary['queue_error_examples']=queue_examples
+if receipt:
+    summary['nic_counters']={key:value for key,value in receipt.items() if key.startswith('nic_')}
 if CASE.exists():(CASE/'task-launch-audit-summary.json').write_text(json.dumps(summary))
 print(json.dumps(summary,separators=(',',':')))

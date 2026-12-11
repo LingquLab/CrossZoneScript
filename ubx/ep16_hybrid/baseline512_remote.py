@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import re
 import socket
+import subprocess
 import sys
 import time
 import traceback
@@ -35,6 +36,29 @@ def idle():
         else:empty+=1;time.sleep(.5)
 
 
+def nic_counters(case,label,nics):
+    def read(nic):
+        root=Path('/sys/class/infiniband')/nic
+        names={p.name for p in (root/'device/net').glob('*')}
+        for path in (root/'ports/1/gid_attrs/ndevs').glob('*'):
+            try:name=path.read_text().strip()
+            except OSError:continue
+            if name:names.add(name)
+        assert len(names)==1,'expected one netdev per requested NIC'
+        netdev=names.pop();assert re.fullmatch('[A-Za-z0-9_.:-]{1,64}',netdev)
+        result=subprocess.run(['ethtool','-S',netdev],capture_output=True,text=True,timeout=15)
+        assert result.returncode==0,'NIC statistics query failed: '+nic
+        values={}
+        for line in result.stdout.splitlines():
+            match=re.fullmatch(r'\s*([^:]+):\s*(\d+)\s*',line)
+            if match:values[match[1].strip()]=int(match[2])
+        assert values,'NIC statistics returned no counters'
+        return nic,{'netdev':netdev,'values':values}
+    with ThreadPoolExecutor(max_workers=8) as pool:rows=dict(pool.map(read,sorted(set(nics))))
+    (case/('nic-'+label+'.json')).write_text(json.dumps(rows))
+    return rows
+
+
 def main():
     config=json.loads(sys.argv[1]);host=config['host']
     assert host in ('root@90.90.93.188','root@90.90.93.184')
@@ -57,7 +81,8 @@ def main():
         assert (config['task_audit_revision'],attempt) in (
             ('b299cc8a9e0bb0a1ac936e504794dab22f64adbd',2),
             ('5577b76027980fce523ee868e2221e62aed6a1be',3),
-            ('44fd4add3bed52f91c7ef5206e0ea8efbccb60db',4))
+            ('44fd4add3bed52f91c7ef5206e0ea8efbccb60db',4),
+            ('44fd4add3bed52f91c7ef5206e0ea8efbccb60db',5))
         assert BUILD==Path('/root/ubx-ep16-task-audit-'+config['task_audit_revision'][:12]+'/host-build')
         provenance=json.loads((BUILD/'baseline-host-provenance.json').read_text())
         assert provenance['task_audit_revision']==config['task_audit_revision']
@@ -103,10 +128,15 @@ def main():
     import run_dispatch_ep16 as runner
     original=runner.calibrate_local
     phase='clock calibration'
+    before_counters=None
     def calibrate(args,nics):
-        nonlocal phase
+        nonlocal phase,before_counters
         result=original(args,nics)
-        idle();phase='dispatch warmup and measured rounds'
+        idle()
+        if config.get('capture_nic_counters'):
+            assert host=='root@90.90.93.184' and attempt==5
+            before_counters=nic_counters(CASE,'before-dispatch',nics)
+        phase='dispatch warmup and measured rounds'
         return result
     runner.calibrate_local=calibrate
     os.environ.pop('UBX_EP16_NDA_LATE_OBSERVE',None)
@@ -142,6 +172,21 @@ def main():
             'kernel_sha256':hashlib.sha256((BUILD/'ubx_dispatch_ep16.o').read_bytes()).hexdigest()}
     result['host_sha256']=hashlib.sha256((BUILD/'ubx_dispatch_hardware_ep16').read_bytes()).hexdigest()
     if provenance:result['task_audit_provenance' if config.get('task_audit_revision') else 'private_provider_provenance']=provenance
+    if before_counters is not None:
+        after=nic_counters(CASE,'after-dispatch',nics)
+        deltas={}
+        for nic,row in before_counters.items():
+            for name,value in row['values'].items():
+                current=after[nic]['values'].get(name)
+                if current is not None and current!=value:deltas[nic+'/'+name]=current-value
+        relevant=re.compile(r'rdma|roce|retry|retrans|nack|timeout|doorbell|drop|discard|rnr|ecn|cnp|pfc|pause|error|cq_|qp_',re.I)
+        selected={key:value for key,value in deltas.items() if relevant.search(key)}
+        (CASE/'nic-counter-deltas.json').write_text(json.dumps(deltas))
+        result['nic_counter_delta_count']=len(deltas)
+        result['nic_relevant_delta_count']=len(selected)
+        result['nic_relevant_deltas']=dict(list(selected.items())[:24])
+        result['nic_other_delta_examples']=dict([(key,value) for key,value in deltas.items() if key not in selected][:12])
+        result['nic_readable_counter_count']=sum(len(row['values']) for row in before_counters.values())
     if runtime_revision:
         result['runtime_loader_resolution']=libraries[0]
         result['runtime_sha256']=hashlib.sha256(Path(libraries[0]).read_bytes()).hexdigest()

@@ -43,10 +43,14 @@ def main():
         assert (args['task_audit_revision'],args.get('audit_attempt',2)) in (
             ('b299cc8a9e0bb0a1ac936e504794dab22f64adbd',2),
             ('5577b76027980fce523ee868e2221e62aed6a1be',3),
-            ('44fd4add3bed52f91c7ef5206e0ea8efbccb60db',4))
+            ('44fd4add3bed52f91c7ef5206e0ea8efbccb60db',4),
+            ('44fd4add3bed52f91c7ef5206e0ea8efbccb60db',5))
         config['task_audit_revision']=args['task_audit_revision']
         config['build']='/root/ubx-ep16-task-audit-'+args['task_audit_revision'][:12]+'/host-build'
         config['attempt']=args.get('audit_attempt',2)
+        if args.get('capture_nic_counters'):
+            assert config['attempt']==5
+            config['capture_nic_counters']=True
     win=Path(os.environ.get('WINDIR','C:/Windows'))/'System32/OpenSSH/ssh.exe'
     ssh=str(win) if win.exists() else shutil.which('ssh')
     setup='set -e\nsource '+shlex.quote(toolkit)+' >/dev/null 2>&1\n'
