@@ -1,0 +1,37 @@
+"""Read saved help and binary string descriptors; never execute an unknown vendor subcommand."""
+import hashlib
+import json
+from pathlib import Path
+import re
+import shutil
+import socket
+import subprocess
+
+assert socket.gethostname() == 'root-184'
+root = Path('/root/ubx-ep16-urma-ccfe74629aad/bs512-full-rdma31.5-6/driver-static-audit')
+prior = json.loads((root / 'summary.json').read_text())
+help_text = (root / 'hiroce5-help.txt').read_text()
+assert len(help_text.encode()) < 16000
+module = Path(prior['module_path'])
+assert hashlib.sha256(module.read_bytes()).hexdigest() == prior['module_sha256']
+result = {'hostname': socket.gethostname(), 'host': 'root@90.90.93.184', 'read_only': True,
+          'npu_work_launched': False, 'vendor_subcommands_executed': 0,
+          'top_level_help': help_text.splitlines()[:80],
+          'help_total_lines': len(help_text.splitlines()), 'binaries': []}
+tool = shutil.which('strings')
+assert tool, 'strings unavailable'
+related = re.compile(r'retry|retrans|resend|rnr|nack|nak|out_of_seq|outofseq|duplicate|tclass|counter|statistic', re.I)
+for name, path in (('hiroce5', Path('/usr/bin/hiroce5')), ('driver', module)):
+    row = subprocess.run([tool, '-n', '5', str(path)], capture_output=True, text=True, timeout=20)
+    assert row.returncode == 0 and len(row.stdout.encode()) < 12 * 1024 * 1024
+    lines = sorted(set(line for line in row.stdout.splitlines() if related.search(line)))
+    (root / (name + '-counter-related-strings.txt')).write_text('\n'.join(lines))
+    identifiers = [line for line in lines if re.fullmatch(r'[A-Za-z_][A-Za-z0-9_:-]{4,100}', line)]
+    counters = [line for line in identifiers if not re.search(r'^roce5_|^hinic5_|^tclass_', line)]
+    result['binaries'].append({'name': name, 'matching_string_count': len(lines),
+        'counter_identifiers': counters[:64], 'other_identifiers': [line for line in identifiers if line not in counters][:24],
+        'usage_lines': [line[:200] for line in lines if re.search(r'usage|--?stat|--?counter|query.*stat|show.*stat', line, re.I)][:8]})
+output = json.dumps(result, separators=(',', ':'))
+assert len(output.encode()) < 20000
+(root / 'counter-interface-summary.json').write_text(output)
+print(output)
