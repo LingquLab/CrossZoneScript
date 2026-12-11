@@ -6,15 +6,16 @@ import re
 import sys
 
 ROOT=Path('/root/ubx-ep16-urma-ccfe74629aad')
-attempt=int(sys.argv[1]) if len(sys.argv)>1 else 4;assert attempt in (4,5,6)
+attempt=int(sys.argv[1]) if len(sys.argv)>1 else 4;assert attempt in (4,5,6,7,8)
 CASE=ROOT/('bs512-full-rdma31.5-'+str(attempt))
-provenance_path=Path('/root/ubx-ep16-task-audit-'+('f74342cefbf6' if attempt==6 else '44fd4add3bed')+'/host-build/baseline-host-provenance.json')
+audit_prefix='66f0ddf9bb7c' if attempt in (7,8) else ('f74342cefbf6' if attempt==6 else '44fd4add3bed')
+provenance_path=Path('/root/ubx-ep16-task-audit-'+audit_prefix+'/host-build/baseline-host-provenance.json')
 receipt_path=ROOT/(CASE.name+'-receipt.json')
 receipt=json.loads(receipt_path.read_text()) if receipt_path.exists() else None
 counts=[];matches=[];unmatched=[];query_errors=[];first=[];snapshots_seen=set()
 sync_calls=[];round0_snapshots=[];last_records=[]
 queue_errors=collections.Counter();profile_errors=collections.Counter();queue_boundary=collections.Counter();queue_examples=[];queue_count=0
-qp_queries=[];qp_parse_errors=0
+qp_queries=[];qp_parse_errors=0;submitted_rounds=[]
 for rank in range(16):
     worker_log=CASE/f'rank{rank}/worker.log'
     if worker_log.is_file():
@@ -26,6 +27,7 @@ for rank in range(16):
     path=CASE/f'rank{rank}/task-launches.jsonl'
     rows=[json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
     counts.append(len(rows))
+    submitted_rounds.append(sorted({row['round'] for row in rows if row['stage']=='dispatch'}))
     query_errors.extend(row for row in rows if row['query_rc']!=0)
     if rows:
         first.append({'rank':rank,'round0':[[row['stage'],row['stream_id'],row['task_id']] for row in rows
@@ -81,7 +83,8 @@ summary['last_records']=last_records
 summary['queue_state_count']=queue_count;summary['queue_error_counts']=dict(queue_errors)
 summary['profile_status_counts']=dict(profile_errors);summary['queue_cq_boundaries']=dict(queue_boundary)
 summary['queue_error_examples']=queue_examples
-if attempt==6:
+summary['submitted_rounds_per_rank']=submitted_rounds
+if attempt in (6,7,8):
     good=[row for row in qp_queries if row['query_rc']==0]
     summary['qp_query_count']=len(qp_queries);summary['qp_query_parse_errors']=qp_parse_errors
     summary['qp_query_status_counts']=dict(collections.Counter(str(row['query_rc']) for row in qp_queries))
@@ -89,6 +92,8 @@ if attempt==6:
         f"state{row['state']}/timeout{row['timeout']}/retry{row['retry']}/rnr{row['rnr_retry']}/mtu{row['mtu_enum']}" for row in good))
     summary['qp_timeout_mismatch_count']=sum(row['timeout']!=row['requested_timeout'] for row in good)
     summary['qp_query_examples']=qp_queries[:6]
+    summary['qp_submitted_timeouts']=dict(collections.Counter(str(row.get('submitted_timeout',row['requested_timeout'])) for row in good))
+    summary['qp_observed_timeouts']=dict(collections.Counter(str(row['timeout']) for row in good))
     by_rank=[[row for row in good if row['rank']==rank] for rank in range(16)]
     if all(len(rows)==24 for rows in by_rank):
         mismatches=[]
@@ -102,5 +107,13 @@ if attempt==6:
         summary['qp_peer_psn_mismatch_examples']=mismatches[:4]
 if receipt:
     summary['nic_counters']={key:value for key,value in receipt.items() if key.startswith('nic_')}
+if attempt in (7,8):
+    summary['first_warmup_only']=bool(receipt and receipt.get('first_warmup_only'))
+    summary['qp_timeout_probe']=receipt.get('qp_timeout_probe') if receipt else None
+    deltas_path=CASE/'nic-counter-deltas.json'
+    if deltas_path.is_file():
+        deltas=json.loads(deltas_path.read_text())
+        summary['nic_mac_packet_deltas']={bucket:sum(value for name,value in deltas.items() if name.endswith('/'+bucket))
+            for bucket in ('mac_tx_4096_8191_oct_pkt_num','mac_rx_4096_8191_oct_pkt_num','mac_tx_65_127_oct_pkt_num','mac_rx_65_127_oct_pkt_num')}
 if CASE.exists():(CASE/'task-launch-audit-summary.json').write_text(json.dumps(summary))
 print(json.dumps(summary,separators=(',',':')))

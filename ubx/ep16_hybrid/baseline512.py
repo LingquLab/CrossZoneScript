@@ -45,16 +45,21 @@ def main():
             ('5577b76027980fce523ee868e2221e62aed6a1be',3),
             ('44fd4add3bed52f91c7ef5206e0ea8efbccb60db',4),
             ('44fd4add3bed52f91c7ef5206e0ea8efbccb60db',5),
-            ('f74342cefbf62a21b4585dac83630189da4028d6',6))
+            ('f74342cefbf62a21b4585dac83630189da4028d6',6),
+            ('66f0ddf9bb7c76b4b171b8ba13f4781a13f92c47',7),
+            ('66f0ddf9bb7c76b4b171b8ba13f4781a13f92c47',8))
         config['task_audit_revision']=args['task_audit_revision']
         config['build']='/root/ubx-ep16-task-audit-'+args['task_audit_revision'][:12]+'/host-build'
         config['attempt']=args.get('audit_attempt',2)
         if args.get('capture_nic_counters'):
-            assert config['attempt'] in (5,6)
+            assert config['attempt'] in (5,6,7,8)
             config['capture_nic_counters']=True
         if args.get('query_qp_attributes'):
-            assert config['attempt']==6
+            assert config['attempt'] in (6,7,8)
             config['query_qp_attributes']=True
+        if 'qp_timeout_probe' in args:
+            assert (config['attempt'],args['qp_timeout_probe']) in ((7,18),(8,19))
+            config['qp_timeout_probe']=args['qp_timeout_probe']
     win=Path(os.environ.get('WINDIR','C:/Windows'))/'System32/OpenSSH/ssh.exe'
     ssh=str(win) if win.exists() else shutil.which('ssh')
     setup='set -e\nsource '+shlex.quote(toolkit)+' >/dev/null 2>&1\n'

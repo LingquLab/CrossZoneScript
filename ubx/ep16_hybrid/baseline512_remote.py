@@ -83,7 +83,9 @@ def main():
             ('5577b76027980fce523ee868e2221e62aed6a1be',3),
             ('44fd4add3bed52f91c7ef5206e0ea8efbccb60db',4),
             ('44fd4add3bed52f91c7ef5206e0ea8efbccb60db',5),
-            ('f74342cefbf62a21b4585dac83630189da4028d6',6))
+            ('f74342cefbf62a21b4585dac83630189da4028d6',6),
+            ('66f0ddf9bb7c76b4b171b8ba13f4781a13f92c47',7),
+            ('66f0ddf9bb7c76b4b171b8ba13f4781a13f92c47',8))
         assert BUILD==Path('/root/ubx-ep16-task-audit-'+config['task_audit_revision'][:12]+'/host-build')
         provenance=json.loads((BUILD/'baseline-host-provenance.json').read_text())
         assert provenance['task_audit_revision']==config['task_audit_revision']
@@ -135,7 +137,7 @@ def main():
         result=original(args,nics)
         idle()
         if config.get('capture_nic_counters'):
-            assert host=='root@90.90.93.184' and attempt in (5,6)
+            assert host=='root@90.90.93.184' and attempt in (5,6,7,8)
             before_counters=nic_counters(CASE,'before-dispatch',nics)
         phase='dispatch warmup and measured rounds'
         return result
@@ -144,9 +146,16 @@ def main():
     if config.get('task_audit_revision'):os.environ['UBX_EP16_TASK_AUDIT']='1'
     else:os.environ.pop('UBX_EP16_TASK_AUDIT',None)
     if config.get('query_qp_attributes'):
-        assert host=='root@90.90.93.184' and attempt==6
+        assert host=='root@90.90.93.184' and attempt in (6,7,8)
         os.environ['UBX_EP16_QP_AUDIT']='1'
     else:os.environ.pop('UBX_EP16_QP_AUDIT',None)
+    for name in ('UBX_EP16_QP_TIMEOUT_PROBE','UBX_EP16_FIRST_WARMUP_ONLY'):
+        os.environ.pop(name,None)
+    if 'qp_timeout_probe' in config:
+        assert (attempt,config['qp_timeout_probe']) in ((7,18),(8,19))
+        assert config.get('query_qp_attributes') and config.get('task_audit_revision')=='66f0ddf9bb7c76b4b171b8ba13f4781a13f92c47'
+        os.environ['UBX_EP16_QP_TIMEOUT_PROBE']=str(config['qp_timeout_probe'])
+        os.environ['UBX_EP16_FIRST_WARMUP_ONLY']='1'
     sys.argv=[str(hardware/'run_dispatch_ep16.py'),'--build',str(BUILD),
               '--case-dir',str(ROOT/'fixtures/ep16'),'--output',str(CASE),'--port',str(port),
               '--bs','512','--profile-mode','full','--warmup','10','--measured','50',
@@ -176,6 +185,8 @@ def main():
             'clock_models':len(list((CASE/'clock-calibration').glob('local*.model'))),'evidence':str(CASE),
             'kernel_sha256':hashlib.sha256((BUILD/'ubx_dispatch_ep16.o').read_bytes()).hexdigest()}
     result['host_sha256']=hashlib.sha256((BUILD/'ubx_dispatch_hardware_ep16').read_bytes()).hexdigest()
+    if 'qp_timeout_probe' in config:
+        result.update(diagnostic_only=True,qp_timeout_probe=config['qp_timeout_probe'],first_warmup_only=True)
     if provenance:result['task_audit_provenance' if config.get('task_audit_revision') else 'private_provider_provenance']=provenance
     if before_counters is not None:
         after=nic_counters(CASE,'after-dispatch',nics)
