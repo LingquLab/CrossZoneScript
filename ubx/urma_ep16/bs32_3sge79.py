@@ -22,11 +22,13 @@ def main():
     with tempfile.TemporaryDirectory(prefix='ep16-bs32-3sge79-',dir=Path.cwd(),ignore_cleanup_errors=True) as tmp:
         stage_args=Path(tmp)/'stage.json'
         stage_args.write_text(json.dumps({'host':args['host'],'revision':args['revision'],
-            'clock_source':args['clock_source'],'clock_install':args['clock_install'],'qualification':''}))
+            'clock_source':args['clock_source'],'clock_install':args['clock_install'],'qualification':'',
+            'tail_diagnostics':True}))
         staged=subprocess.run([sys.executable,str(Path(__file__).with_name('stage.py')),'--args-file',str(stage_args)],
                               capture_output=True,timeout=1800)
-    Path('ep16-bs32-3sge79-stage.green.log').write_bytes(staged.stdout+staged.stderr)
+    Path('ep16-bs32-3sge79-stage-retained.green.log').write_bytes(staged.stdout+staged.stderr)
     assert staged.returncode==0,'BS32 candidate build failed; inspect saved stage evidence before another action'
+    staged_result=json.loads(staged.stdout)
     win=Path(os.environ.get('WINDIR','C:/Windows'))/'System32/OpenSSH/ssh.exe'
     ssh=str(win) if win.exists() else shutil.which('ssh');scp=str(win.with_name('scp.exe')) if win.exists() else shutil.which('scp')
     assert ssh and scp
@@ -37,13 +39,14 @@ def main():
     setup+='exec '+shlex.join(['python3','-',json.dumps(args,separators=(',',':'))])+'\n'
     run=subprocess.run([ssh,*options,args['host'],shlex.join(['bash','-lc',setup])],
         input=Path(__file__).with_name('bs32_3sge79_remote.py').read_bytes(),capture_output=True,timeout=650)
-    Path('ep16-bs32-3sge79-run.green.log').write_bytes(run.stdout+run.stderr)
+    Path('ep16-bs32-3sge79-run-retained.green.log').write_bytes(run.stdout+run.stderr)
     if run.returncode:
         try:
             row=json.loads(run.stdout);detail={key:row[key] for key in ('phase','error','verified_rounds_per_rank','worker_errors')}
         except (ValueError,KeyError):detail={'remote_stderr':run.stderr.decode(errors='replace')[-1800:]}
         raise RuntimeError('BS32 test failed; '+json.dumps(detail,separators=(',',':')))
     row=json.loads(run.stdout);assert row['test_passed'] and row['bs']==32 and row['rdma_percent']==0
+    row['build_reused']=bool(staged_result.get('reused'))
     assert row['trace'].startswith(root+'/bs32-full-nda0-urma-1/') and row['trace'].endswith('/dispatch.last.trace.json')
     destination=Path('ep16-bs32-3sge79-results');destination.mkdir(exist_ok=True)
     trace=destination/'dispatch.last.trace.json'

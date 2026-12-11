@@ -63,10 +63,15 @@ def main():
     root=Path('/root/ubx-ep16-urma-'+REVISION[:12]);build=root/'dispatch-build'
     assert (root/'build-revision').read_text().strip()==REVISION
     assert (root/'build-status.txt').read_text().strip()=='complete 0'
-    assert (root/'build-mode').read_text().strip()=='full'
-    for filename in ('build-tail-diagnostics','build-sq-diagnostics'):
-        path=root/filename
-        assert not path.exists() or path.read_text().strip()=='OFF','unexpected diagnostic build mode'
+    # The retained full build predates the build-mode marker. Bind its completed
+    # revision and required full-suite artifacts rather than rewriting metadata.
+    mode=root/'build-mode'
+    assert not mode.exists() or mode.read_text().strip()=='full'
+    assert (root/'build-tail-diagnostics').read_text().strip()=='ON','expected the inspected retained diagnostic build'
+    sq_mode=root/'build-sq-diagnostics'
+    assert not sq_mode.exists() or sq_mode.read_text().strip()=='OFF','unexpected SQ diagnostics'
+    for name in ('ubx_dispatch_hardware_ep16','ubx_dispatch_ep16.o','ubx_dispatch_round_barrier.o','ubx_clock_wait.o','ubx_clock_calibrate'):
+        assert (build/name).is_file(),'incomplete retained full-suite build'
     case=root/'bs32-full-nda0-urma-1'
     assert not case.exists(),'case exists; inspect saved evidence, do not replay'
     route=Path(config['rootinfo']);assert route==Path('/root/ubx-ep16-urma-79-topology/same_zone_across_4p-rootinfo.json') and route.is_file()
@@ -93,6 +98,8 @@ def main():
     libraries=[line.split()[2] for line in linked.stdout.splitlines() if line.strip().startswith('libtile-comm.so =>')]
     assert linked.returncode==0 and len(libraries)==1 and (root/'runtime-install').resolve() in Path(libraries[0]).resolve().parents
     provenance={'revision':REVISION,'cann_home':os.environ.get('ASCEND_HOME_PATH'),
+                'build_mode':mode.read_text().strip() if mode.exists() else 'retained full-suite artifacts; no mode marker',
+                'tail_diagnostics':True,'sq_diagnostics':False,
                 'runtime_sha256':hashlib.sha256(Path(libraries[0]).read_bytes()).hexdigest(),
                 'artifacts':{name:hashlib.sha256((build/name).read_bytes()).hexdigest() for name in
                     ('ubx_dispatch_hardware_ep16','ubx_dispatch_ep16.o','ubx_dispatch_round_barrier.o','ubx_clock_wait.o','ubx_clock_calibrate')}}
