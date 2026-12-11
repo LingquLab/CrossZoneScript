@@ -23,7 +23,7 @@ def verify_source(path,sha,line_endings):
     # Git on Windows can export CRLF for text without an explicit eol attribute.
     # Accept only this exact text conversion; binary fixtures remain byte-exact.
     text=(path.suffix in {'.md','.h','.cpp','.json','.py','.html','.txt','.cmake','.profiling'} or
-          path.name in {'.gitattributes','CMakeLists.txt'})
+          path.name in {'.gitattributes','.gitignore','CMakeLists.txt'})
     if text and b'\0' not in data:
         data.decode('utf-8')
         if hashlib.sha256(data.replace(b'\r\n',b'\n')).hexdigest()==sha:
@@ -38,12 +38,17 @@ def main():
     assert (CANDIDATE/'build-status.txt').read_text().strip()=='complete 0'
     assert (CANDIDATE/'build-mode').read_text().strip()=='runtime'
     expected=json.loads(MANIFEST)
-    line_endings=[]
-    for name,sha in expected['baseline_dispatch'].items():
-        verify_source(SOURCE/name,sha,line_endings)
-        verify_source(ROOT/'source'/name,sha,line_endings)
-    for name,sha in expected['provider'].items():
-        verify_source(SOURCE/name,sha,line_endings)
+    line_endings=[];mismatches=[]
+    checks=[(root/name,sha) for name,sha in expected['baseline_dispatch'].items() for root in (SOURCE,ROOT/'source')]
+    checks.extend((SOURCE/name,sha) for name,sha in expected['provider'].items())
+    for path,sha in checks:
+        try:verify_source(path,sha,line_endings)
+        except (AssertionError,UnicodeDecodeError,OSError) as error:
+            mismatches.append({'path':str(path),'error':str(error)[:300]})
+    audit={'files_checked':len(checks),'mismatch_count':len(mismatches),'mismatches':mismatches,
+           'line_ending_only_files':line_endings}
+    (CANDIDATE/'baseline-source-audit.json').write_text(json.dumps(audit))
+    assert not mismatches,'source audit failed: '+json.dumps({'mismatch_count':len(mismatches),'first':mismatches[:6]})
     # Exclusive directory creation prevents replay over an earlier build or test.
     BUILD.mkdir()
     command=['cmake','-S',str(SOURCE/'dispatch/dispatch-release'),'-B',str(BUILD),
