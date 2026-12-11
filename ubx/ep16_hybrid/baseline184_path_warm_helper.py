@@ -40,7 +40,7 @@ def warm_ep16_paths(case,nics):
                         if str(ipaddress.ip_address(entry['dst']))==gids[destination]]
                 rows.append({'source_nic_index':source,'destination_nic_index':destination,'states':states})
         return rows
-    result={'phase':'after all ranks initialized; before choosing first common clock target',
+    result={'enabled':True,'phase':'after all ranks initialized; before choosing first common clock target',
             'before':read_neighbors(),'paths':[],'probe_requests_per_path':2,
             'scope':'ICMP probes warm neighbor and forwarding paths together; they do not isolate either mechanism'}
     def probe_source(source):
@@ -72,4 +72,5 @@ def warm_ep16_paths(case,nics):
                                    for row in result['paths'])
     (case/'path-warmup.json').write_text(json.dumps(result))
     assert len(result['paths'])==24 and result['successful_paths']==24,'NIC path warmup incomplete; BS512 dispatch was not released'
+    assert 0<result['elapsed_ms']<30000,'warmup exceeded the bounded Host delay control'
     return result

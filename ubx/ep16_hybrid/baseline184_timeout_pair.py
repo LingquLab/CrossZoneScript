@@ -109,6 +109,7 @@ for attempt in json.loads(sys.argv[3]):
             if path_warm:
                 assert row['cooldown']['age_before_calibration_seconds']>=360
                 if attempt==11:assert row['path_warmup']['successful_paths']==24
+                else:assert row['path_warmup']['control_delay_ms']==cases[0]['path_warmup']['elapsed_ms']
     output={'experiment_completed':True,'diagnostic_only':True,'host':HOST,'bs':512,
             'timeout_order':[case['timeout'] for case in cases],
             'baseline_revision':BASE,'host_diagnostic_revision':REVISION,'cases':cases,

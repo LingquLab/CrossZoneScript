@@ -147,7 +147,7 @@ def main():
     hardware=ROOT/'source/dispatch/dispatch-release/tests/hardware'
     sys.path.insert(0,str(hardware))
     import run_dispatch_ep16 as runner
-    if config.get('path_warmup'):
+    if 'path_warmup' in config:
         original_arrive=runner.Gate.arrive
         def arrive_with_path_warmup(gate,row):
             if row['phase']=='initialized':
@@ -155,7 +155,16 @@ def main():
                     state=gate.pending.get(row['sequence'])
                     if state and len(state['nodes'])==15:
                         assert state['phase']=='initialized' and gate.nodes==16
-                        warm_ep16_paths(CASE,nics)
+                        if config['path_warmup']:
+                            warm_ep16_paths(CASE,nics)
+                        else:
+                            reference=json.loads((ROOT/'bs512-full-rdma31.5-11/path-warmup.json').read_text())
+                            assert reference['successful_paths']==24 and 0<reference['elapsed_ms']<30000
+                            started=time.monotonic();time.sleep(reference['elapsed_ms']/1000)
+                            (CASE/'path-warmup.json').write_text(json.dumps({'enabled':False,
+                                'control_delay_ms':reference['elapsed_ms'],
+                                'actual_delay_ms':round((time.monotonic()-started)*1000,3),
+                                'reference_attempt':11,'scope':'same Host delay without sending warmup probes'}))
             return original_arrive(gate,row)
         runner.Gate.arrive=arrive_with_path_warmup
     original=runner.calibrate_local
