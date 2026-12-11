@@ -1,4 +1,4 @@
-"""Run one requested EP16 BS32 or BS512 batch on server79 with the retained three-SGE build."""
+"""Run a pinned EP16 batch on server79; optionally collect the first-doorbell diagnostic and authorized occupancy cleanup."""
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import redirect_stdout,redirect_stderr
 from collections import Counter
@@ -15,6 +15,7 @@ import time
 import traceback
 
 REVISION='904079d14f44ad990b995f453849021d4f528d25'
+PROFILE_REVISION='7c51d6bb10e290fb9f9c32d749160d5e96661140'
 
 
 def round_records(path):
@@ -100,13 +101,103 @@ def observe(case,build,phase):
     return {key:result[key] for key in ('phase','clean','worker_count','sample_start_epoch_ms','sample_end_epoch_ms','scope')}
 
 
+def clear_occupants(root,label):
+    """Apply the user's cleanup authority only to revalidated occupying NPU PIDs."""
+    import signal
+    with ThreadPoolExecutor(max_workers=8) as pool:rows=list(pool.map(query,range(16)))
+    assert all(row['valid'] for row in rows),'unreadable device; no cleanup signals sent'
+    def identity(pid):
+        try:
+            directory=Path('/proc')/str(pid);parts=(directory/'stat').read_text().rsplit(') ',1)[1].split()
+            return (parts[19],str((directory/'exe').resolve(strict=True)))
+        except FileNotFoundError:return None
+    targets={pid:identity(pid) for row in rows for pid in row['pids']}
+    targets={pid:value for pid,value in targets.items() if value and value[1]!=str(root/'dispatch-build/ubx_clock_calibrate')}
+    if not targets:return
+    journal=root/(label+'-cleanup.json')
+    assert not journal.exists(),'cleanup journal exists; inspect before repeating effects'
+    receipt=dict(authorization='user allowed cleanup of occupying tasks',phase='prepared',targets=targets,signals=[])
+    def save():journal.write_text(json.dumps(receipt))
+    def send(pid,number):
+        current=identity(pid)
+        if current is None:return
+        assert current==targets[pid],'occupant identity changed; stop cleanup'
+        try:os.kill(pid,number)
+        except ProcessLookupError:return
+        receipt['signals'].append(dict(pid=pid,signal=signal.Signals(number).name));save()
+    save()
+    try:
+        for pid in targets:send(pid,signal.SIGTERM)
+        deadline=time.monotonic()+5
+        while any(identity(pid)==value for pid,value in targets.items()) and time.monotonic()<deadline:time.sleep(.2)
+        for pid in targets:send(pid,signal.SIGKILL)
+        receipt['phase']='signals_complete'
+    except BaseException as error:
+        receipt.update(phase='failed',error=type(error).__name__+': '+str(error));save();raise
+    save()
+
+
+def analyze_first_doorbell(events):
+    """Match raw markers and spans per owner; retain nesting instead of summing parents."""
+    from collections import defaultdict
+    grouped=defaultdict(list)
+    for event in events:
+        if event.get('ph')=='X':grouped[event['pid'],event['tid']].append(event)
+    labels=('urma_entry_check','urma_context_setup','urma_source_setup','urma_source_metadata',
+            'urma_metadata_handoff','urma_metadata_write_issue','urma_owner_init','urma_owner_queue_load',
+            'urma_owner_scratch_init','urma_owner_peer_table','urma_source_targets_issue','urma_source_targets_wait',
+            'urma_source_descriptors','urma_source_ready','urma_source_publish_prepare','urma_source_publish_ready',
+            'urma_source_first_progress','urma_owner_publications','urma_owner_collect','submit_window',
+            'urma_first_wqe_encode','urma_first_sq_write_issue','urma_first_sq_write_wait',
+            'urma_first_sq_head_publish','urma_nda_to_urma_entry')
+    owners={(rank,core) for rank in range(16) for core in range(24) if core%6<5}
+    entries=[]
+    for key,spans in grouped.items():
+        dbs=sorted((e for e in spans if e['name']=='urma_doorbell'),key=lambda e:e['ts'])
+        if not dbs:continue
+        assert key in owners
+        first=dbs[0];at=first['ts']
+        nda=[e for e in spans if e['name']=='doorbell' and e['ts']+e['dur']<=at]
+        previous=max((e['ts']+e['dur'] for e in nda),default=None)
+        detail=[]
+        for e in spans:
+            if e['name'] not in labels or e['ts']>at:continue
+            if previous is not None and e['ts']+e['dur']<previous:continue
+            detail.append(dict(name=e['name'],begin_us=e['ts'],end_us=e['ts']+e['dur'],duration_us=e['dur'],
+                               before_first_db_us=max(0,min(at,e['ts']+e['dur'])-max(e['ts'],previous if previous is not None else e['ts'])),
+                               count=e.get('args',{}).get('token')))
+        names={e['name'] for e in detail}
+        required=set(labels[:16])|{'urma_first_wqe_encode','urma_first_sq_write_issue','urma_first_sq_write_wait','urma_first_sq_head_publish'}
+        assert required<=names,dict(rank=key[0],core=key[1],missing=sorted(required-names))
+        entries.append(dict(rank=key[0],core=key[1],first_urma_db_us=at,last_nda_db_end_us=previous,
+                            nda_to_urma_gap_us=at-previous if previous is not None else None,
+                            first_wqes=first['args']['token'],spans=sorted(detail,key=lambda e:e['begin_us'])))
+    assert {(e['rank'],e['core']) for e in entries}==owners
+    # Every raw new begin/end must have exported a matching span on its track.
+    pairs={start:start+1 for start in range(1764,1804,2)}
+    for begin,end in pairs.items():
+        assert sum(e.get('name')=='event_'+str(begin) for e in events)==sum(e.get('name')=='event_'+str(end) for e in events)
+    first=min(entries,key=lambda e:e['first_urma_db_us']);matched=[e for e in entries if e['nda_to_urma_gap_us'] is not None]
+    assert matched
+    longest=max(matched,key=lambda e:e['nda_to_urma_gap_us'])
+    def compact(e):return {k:v for k,v in e.items() if k!='spans'}
+    summary=dict(time_reference='us relative to common calibrated clock_target; issue and Scalar observations only',
+                 owner_count=len(entries),owners_with_nda=len(matched),first=compact(first),
+                 gap_us=dict(min=min(e['nda_to_urma_gap_us'] for e in matched),median=statistics.median(e['nda_to_urma_gap_us'] for e in matched),max=longest['nda_to_urma_gap_us']),
+                 first_core_stages=first['spans'],longest_gap_owner=compact(longest))
+    return dict(summary=summary,owners=entries)
+
+
 def main():
     config=json.loads(sys.argv[1]);assert config['host']=='root@90.90.93.79'
     bs=config['bs'];percent=config.get('rdma_percent',0 if bs==32 else 32.5)
     assert (bs,percent) in ((32,0),(512,0),(512,32.5))
-    assert config['revision']==REVISION and socket.gethostname()=='root-79'
-    root=Path('/root/ubx-ep16-urma-'+REVISION[:12]);build=root/'dispatch-build'
-    assert (root/'build-revision').read_text().strip()==REVISION
+    diagnostic=config.get('doorbell_profile',False);assert type(diagnostic) is bool
+    revision=PROFILE_REVISION if diagnostic else REVISION
+    assert config['revision']==revision and socket.gethostname()=='root-79'
+    if diagnostic:assert (bs,percent,config.get('attempt',1))==(512,32.5,1)
+    root=Path('/root/ubx-ep16-urma-'+revision[:12]);build=root/'dispatch-build'
+    assert (root/'build-revision').read_text().strip()==revision
     assert (root/'build-status.txt').read_text().strip()=='complete 0'
     # The retained full build predates the build-mode marker. Bind its completed
     # revision and required full-suite artifacts rather than rewriting metadata.
@@ -126,6 +217,7 @@ def main():
     label='bs32-full-nda0-urma-'+str(attempt) if bs==32 else 'bs512-full-nda32p5-urma-after-bs32-'+str(attempt)
     if bs==512 and percent==0:label='bs512-full-nda0-urma-bs512-control-'+str(attempt)
     if post_reboot:label='bs512-full-nda32p5-urma-post-reboot-'+str(attempt)
+    if diagnostic:label='bs512-full-nda32p5-urma-first-doorbell-profile-1'
     case=root/label
     assert not case.exists(),'case exists; inspect saved evidence, do not replay'
     if bs==32 and attempt==2:
@@ -144,6 +236,7 @@ def main():
     assert (clock/'include/tilexr_straggler.h').is_file()
     nics=[f'hrn5_{rank//2}' for rank in range(16)]
     assert all((Path('/sys/class/infiniband')/nic).exists() for nic in set(nics))
+    if diagnostic:clear_occupants(root,case.name+'-before-calibration')
     idle(root,case.name+'-before-calibration')
     port=None
     for candidate in range(18000,46000,377):
@@ -161,17 +254,25 @@ def main():
         os.environ.pop(key,None)
     linked=subprocess.run(['ldd',str(build/'ubx_dispatch_hardware_ep16')],capture_output=True,text=True,timeout=15)
     libraries=[line.split()[2] for line in linked.stdout.splitlines() if line.strip().startswith('libtile-comm.so =>')]
-    assert linked.returncode==0 and len(libraries)==1 and (root/'runtime-install').resolve() in Path(libraries[0]).resolve().parents
-    provenance={'revision':REVISION,'cann_home':os.environ.get('ASCEND_HOME_PATH'),
+    runtime_root=Path('/root/ubx-ep16-urma-'+REVISION[:12]) if diagnostic else root
+    assert linked.returncode==0 and len(libraries)==1 and (runtime_root/'runtime-install').resolve() in Path(libraries[0]).resolve().parents
+    provenance={'revision':revision,'cann_home':os.environ.get('ASCEND_HOME_PATH'),
                 'build_mode':mode.read_text().strip() if mode.exists() else 'retained full-suite artifacts; no mode marker',
                 'tail_diagnostics':True,'sq_diagnostics':False,
                 'runtime_sha256':hashlib.sha256(Path(libraries[0]).read_bytes()).hexdigest(),
                 'artifacts':{name:hashlib.sha256((build/name).read_bytes()).hexdigest() for name in
                     ('ubx_dispatch_hardware_ep16','ubx_dispatch_ep16.o','ubx_dispatch_round_barrier.o','ubx_clock_wait.o','ubx_clock_calibrate')}}
     if bs==512:
-        reference=json.loads((root/'bs32-full-nda0-urma-2-receipt.json').read_text())
+        reference_root=Path('/root/ubx-ep16-urma-'+REVISION[:12]) if diagnostic else root
+        reference_case='bs512-full-nda32p5-urma-post-reboot-1' if diagnostic else 'bs32-full-nda0-urma-2'
+        reference=json.loads((reference_root/(reference_case+'-receipt.json')).read_text())
         assert reference['test_passed'] and reference['verified_rounds_per_rank']==[60]*16
-        assert provenance==reference['provenance'],'artifacts or environment changed since the passing BS32 batch'
+        if diagnostic:
+            for key in ('cann_home','tail_diagnostics','sq_diagnostics','runtime_sha256'):
+                assert provenance[key]==reference['provenance'][key],key+' changed since the passing batch'
+            for name in ('ubx_dispatch_round_barrier.o','ubx_clock_wait.o','ubx_clock_calibrate'):
+                assert provenance['artifacts'][name]==reference['provenance']['artifacts'][name],name+' changed'
+        else:assert provenance==reference['provenance'],'artifacts or environment changed since the passing BS32 batch'
     hardware=root/'source/dispatch/dispatch-release/tests/hardware';sys.path.insert(0,str(hardware))
     import run_dispatch_ep16 as runner
     observations={};coordinator_errors=[];original_arrive=runner.Gate.arrive
@@ -192,7 +293,9 @@ def main():
     original_calibrate=runner.calibrate_local;phase='clock calibration'
     def calibrate(args,nics):
         nonlocal phase
-        result=original_calibrate(args,nics);idle(root,case.name+'-after-calibration');phase='dispatch warmup and measured rounds';return result
+        result=original_calibrate(args,nics)
+        if diagnostic:clear_occupants(root,case.name+'-after-calibration')
+        idle(root,case.name+'-after-calibration');phase='dispatch warmup and measured rounds';return result
     runner.calibrate_local=calibrate
     sys.argv=[str(hardware/'run_dispatch_ep16.py'),'--build',str(build),'--case-dir',str(root/'fixtures/ep16'),
               '--output',str(case),'--port',str(port),'--bs',str(bs),'--profile-mode','full','--warmup','10','--measured','50',
@@ -214,7 +317,7 @@ def main():
     summary_path=case/'summary.json';summary=json.loads(summary_path.read_text()) if summary_path.exists() else None
     passed=error is None and bool(summary and summary.get('passed')) and not invalid_records
     stage_tokens=0 if bs<128 or percent==0 else ((bs+3)//4)*int(percent*2)//200
-    result={'host':config['host'],'revision':REVISION,'bs':bs,'ep_size':16,'attempt':attempt,'test_passed':passed,
+    result={'host':config['host'],'revision':revision,'doorbell_profile':diagnostic,'bs':bs,'ep_size':16,'attempt':attempt,'test_passed':passed,
             'boot_id':boot_id,'post_reboot':post_reboot,
             'phase':phase,'error':error,'warmup':10,'measured':50,'rdma_percent':percent,'nda_stage_tokens':stage_tokens,
             'nda_provider_selection_log_count':nda_logs,
@@ -251,6 +354,15 @@ def main():
         result['round_rank_max_p95_us']=summary['round_rank_max_p95_us']
         trace=case/'dispatch.last.trace.json';data=trace.read_bytes()
         result.update(trace=str(trace),trace_sha256=hashlib.sha256(data).hexdigest(),event_count=summary['event_count'],route_sha256=summary['route_sha256'])
+        if diagnostic:
+            assert summary['route_sha256']==reference['route_sha256']
+            result['analysis_complete']=False
+            (root/(case.name+'-receipt.json')).write_text(json.dumps(result))
+            analysis=analyze_first_doorbell(json.loads(data)['traceEvents'])
+            (case/'first-doorbell-breakdown.json').write_text(json.dumps(analysis,indent=2))
+            result['analysis_complete']=True
+            result['first_doorbell_analysis']=analysis['summary']
+            result['breakdown_sha256']=hashlib.sha256((case/'first-doorbell-breakdown.json').read_bytes()).hexdigest()
     (root/(case.name+'-receipt.json')).write_text(json.dumps(result))
     print(json.dumps(result,separators=(',',':')))
     return 0 if passed else 10
