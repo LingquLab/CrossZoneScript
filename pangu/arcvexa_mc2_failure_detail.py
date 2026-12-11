@@ -18,7 +18,7 @@ for p in files:
  summary.append({k:x.get(k) for k in ('rank','world_size','device','status','cleanup','coordination_backend')})
  if x.get('rank') in SELECTED:
   error=str(x.get('error',''))
-  item={'rank':x.get('rank'),'error':error[:5000],'cleanup_errors':x.get('cleanup_errors'),
+  item={'rank':x.get('rank'),'error':error[:5000],'cleanup_errors':[str(v)[:500] for v in (x.get('cleanup_errors') or [])[:3]],
         'sdk':x.get('sdk'),'correctness':x.get('correctness'),'dispatch_correctness':x.get('dispatch_correctness')}
   pids=set(re.findall(r'PID\s*[:=]\s*(\d+)',error,re.I))
   roots={pathlib.Path.home()/'ascend/log/debug/plog',pathlib.Path.home()/'ascend/log/run/plog'}
@@ -32,12 +32,12 @@ for p in files:
      if not f.is_file() or f.stat().st_mtime<artifact.stat().st_mtime-10:continue
      with f.open('rb') as stream:raw=stream.read(1000000)
      text=raw.decode('utf-8','replace')
-     hits=[{'line':i,'text':line[:600]} for i,line in enumerate(text.splitlines(),1)
+     hits=[{'line':i,'text':line[:450]} for i,line in enumerate(text.splitlines(),1)
            if re.search(r'\bERROR\b|EI\d{4}|EE\d{4}|invalid|failed|error code|timeout',line,re.I)]
      logs.append({'path':str(f),'bytes':f.stat().st_size,'matching_lines':len(hits),'first_errors':hits[:8]})
-     if len(logs)>=3:break
-    if len(logs)>=3:break
-   if len(logs)>=3:break
+     if len(logs)>=2:break
+    if len(logs)>=2:break
+   if len(logs)>=2:break
   item['pid_matches']=sorted(pids);item['plogs']=logs;detail.append(item)
 print('ARCVEXA_DETAIL '+json.dumps({'hostname':socket.gethostname(),'artifact_dir':str(artifact),'rank_states':summary,
  'selected_rank_errors':detail,'occupancy_now':occupancy()}))
@@ -70,7 +70,9 @@ def main():
         hosts=list(pool.map(collect,nodes))
     rank_states=[]
     for rank in original.get('ranks',[]):
-        rank_states.append({k:rank.get(k) for k in ('rank','device','status','cleanup','coordination_backend','error','dispatch_correctness')})
+        state={k:rank.get(k) for k in ('rank','device','status','cleanup','coordination_backend','error','dispatch_correctness')}
+        if isinstance(state.get('error'),str):state['error']=state['error'][:400]
+        rank_states.append(state)
     result={'read_only':True,'workloads_launched':False,'original_status':original['status'],
             'job_directory':str(JOB),'nodes':nodes,'rank_states':rank_states,'hosts':hosts,
             'occupancy_after_original':original.get('occupancy_after')}
