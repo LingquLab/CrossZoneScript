@@ -11,12 +11,14 @@ import ctypes,ctypes.util,errno,fcntl,resource,signal
 state=occupancy()
 result={'hostname':socket.gethostname(),'occupancy':state,'memlock':list(resource.getrlimit(resource.RLIMIT_MEMLOCK)),
         'device':'hrn5_0','cq_entries':16,'network_data_sent':False,'npu_collective_launched':False,'attempts':[]}
-held=[];devices=None;context=None;channel=None;cq=None;lib=None
+held=[];devices=None;context=None;channel=None;cq=None;lib=None;provider=None
 def interrupted(signum,frame):raise TimeoutError('bounded CQ probe exceeded 15 seconds')
 signal.signal(signal.SIGALRM,interrupted)
 def error_state():
  e=ctypes.get_errno()
  return {'errno':e,'error_name':errno.errorcode.get(e),'error_text':os.strerror(e) if e else None}
+def memory_state():
+ return [line for line in pathlib.Path('/proc/self/status').read_text().splitlines() if line.startswith(('VmLck:','VmPin:'))]
 try:
  if not state['all_idle']:raise RuntimeError('Devices not confirmed idle; probe skipped')
  lock_root=pathlib.Path('/tmp/shmem-benchmark-npu-locks');lock_root.mkdir(exist_ok=True)
@@ -24,10 +26,13 @@ try:
   fd=os.open(lock_root/('npu-'+str(i)+'.lock'),os.O_RDWR|os.O_CREAT,0o600)
   held.append(fd);fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
  signal.alarm(15)
- name=ctypes.util.find_library('ibverbs')
- result['library_lookup']=name
- if not name:raise RuntimeError('libibverbs not located; no CQ probe performed')
- lib=ctypes.CDLL(name,use_errno=True)
+ name='/host-lib64/libibverbs.so.1.14.50.0'
+ provider_name='/host-lib64/libhrn5-rdmav34.so'
+ assert pathlib.Path(name).is_file() and pathlib.Path(provider_name).is_file(),'Observed native HCCL libraries not present'
+ result['library_path']=name;result['provider_path']=provider_name
+ lib=ctypes.CDLL(name,mode=ctypes.RTLD_GLOBAL,use_errno=True)
+ provider=ctypes.CDLL(provider_name,mode=ctypes.RTLD_GLOBAL,use_errno=True)
+ result['memory_before_context']=memory_state()
  signatures={
   'ibv_get_device_list':(ctypes.POINTER(ctypes.c_void_p),[ctypes.POINTER(ctypes.c_int)]),
   'ibv_get_device_name':(ctypes.c_char_p,[ctypes.c_void_p]),
@@ -49,6 +54,7 @@ try:
  if selected is None:raise RuntimeError('hrn5_0 was not returned by libibverbs')
  ctypes.set_errno(0);context=lib.ibv_open_device(selected)
  result['open_context']={'success':bool(context),**error_state()}
+ result['memory_after_context']=memory_state()
  if not context:raise RuntimeError('RDMA context open failed')
  ctypes.set_errno(0);channel=lib.ibv_create_comp_channel(context)
  result['completion_channel']={'success':bool(channel),**error_state()}
@@ -56,6 +62,7 @@ try:
  for mode,notify in modes:
   ctypes.set_errno(0);cq=lib.ibv_create_cq(context,16,None,notify,0)
   entry={'mode':mode,'created':bool(cq),**error_state()}
+  entry['memory_at_attempt']=memory_state()
   if cq:
    entry['destroy_return']=lib.ibv_destroy_cq(cq)
    if entry['destroy_return']!=0:raise RuntimeError('CQ destroy failed; preserve diagnostic state')
