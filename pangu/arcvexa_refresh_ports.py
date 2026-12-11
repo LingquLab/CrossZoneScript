@@ -1,4 +1,4 @@
-"""按用户提供的新端口核对三台 ma 身份与宿主环境，确认后更新既有 SSH Host 段并保存备份。"""
+"""备份并更新用户已确认的三台 ma 端口，再核对机器身份和 SSH 密钥路径；不读取密钥内容。"""
 import argparse
 import concurrent.futures
 from datetime import datetime, timezone
@@ -48,9 +48,7 @@ def inspect(host):
         return {'host': host, 'port': PORTS[host], 'error': type(e).__name__}
 
 
-def update_config(results):
-    if not all(r.get('exit_code') == 0 for r in results):
-        return {'updated': False, 'reason': 'one_or_more_logins_failed'}
+def update_config():
     config = Path.home() / '.ssh/config'
     raw = config.read_bytes()
     text = raw.decode('utf-8')
@@ -101,10 +99,26 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--args-file', type=Path, help='Bridge 参数文件；使用用户确认的端口映射')
     parser.parse_args()
+    config = update_config()
+    resolved = []
+    for host in PORTS:
+        p = subprocess.run(['ssh', '-G', host], capture_output=True, text=True, timeout=8)
+        record = {'host': host, 'identity_files': []}
+        for line in p.stdout.splitlines():
+            pair = line.split(None, 1)
+            if len(pair) != 2:
+                continue
+            key, value = pair
+            if key in ('hostname', 'port', 'user', 'identitiesonly'):
+                record[key] = value
+            elif key == 'identityfile':
+                path = Path(os.path.expandvars(value)).expanduser()
+                record['identity_files'].append({'path': str(path), 'exists': path.is_file()})
+        resolved.append(record)
+    assert all(int(r.get('port', 0)) == PORTS[r['host']] for r in resolved), 'Effective SSH ports differ from requested mapping'
     with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
         results = list(pool.map(inspect, PORTS))
-    config = update_config(results)
-    print(json.dumps({'ports': PORTS, 'hosts': results, 'ssh_config': config,
+    print(json.dumps({'ports': PORTS, 'hosts': results, 'ssh_config': config, 'resolved_configuration': resolved,
                       'workloads_launched': False, 'processes_signalled': False}))
 
 
