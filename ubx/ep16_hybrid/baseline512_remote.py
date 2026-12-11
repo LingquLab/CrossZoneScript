@@ -53,8 +53,11 @@ def main():
         assert provenance['private_provider_revision']==config['private_provider_revision']
         assert provenance['baseline_revision']==REVISION
     elif config.get('task_audit_revision'):
-        assert host=='root@90.90.93.184' and attempt==2
-        assert BUILD==Path('/root/ubx-ep16-task-audit-b299cc8a9e0b/host-build')
+        assert host=='root@90.90.93.184'
+        assert (config['task_audit_revision'],attempt) in (
+            ('b299cc8a9e0bb0a1ac936e504794dab22f64adbd',2),
+            ('5577b76027980fce523ee868e2221e62aed6a1be',3))
+        assert BUILD==Path('/root/ubx-ep16-task-audit-'+config['task_audit_revision'][:12]+'/host-build')
         provenance=json.loads((BUILD/'baseline-host-provenance.json').read_text())
         assert provenance['task_audit_revision']==config['task_audit_revision']
         assert provenance['baseline_revision']==REVISION

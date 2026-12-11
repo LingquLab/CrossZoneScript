@@ -10,7 +10,7 @@ import subprocess
 import sys
 import tempfile
 
-REVISION='b299cc8a9e0bb0a1ac936e504794dab22f64adbd'
+REVISION='5577b76027980fce523ee868e2221e62aed6a1be'
 ROOT='/root/ubx-ep16-task-audit-'+REVISION[:12]
 HOST='root@90.90.93.184'
 OPTIONS=['-o','BatchMode=yes','-o','ConnectTimeout=12','-o','StrictHostKeyChecking=yes']
@@ -22,6 +22,7 @@ def main():
     assert args['host']==HOST and args['bs']==512
     assert args['revision']=='ccfe74629aad0a1dc612fec11df6ac2bca5269b6'
     assert args['task_audit_revision']==REVISION
+    assert args['audit_attempt']==3
     win=Path(os.environ.get('WINDIR','C:/Windows'))/'System32/OpenSSH/ssh.exe'
     ssh=str(win) if win.exists() else shutil.which('ssh')
     scp=str(win.with_name('scp.exe')) if win.exists() else shutil.which('scp')

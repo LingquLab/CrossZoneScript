@@ -40,10 +40,12 @@ def main():
         assert config['attempt'] in (13,14)
     if 'task_audit_revision' in args:
         assert args['host']=='root@90.90.93.184' and 'private_provider_revision' not in args
-        assert args['task_audit_revision']=='b299cc8a9e0bb0a1ac936e504794dab22f64adbd'
+        assert (args['task_audit_revision'],args.get('audit_attempt',2)) in (
+            ('b299cc8a9e0bb0a1ac936e504794dab22f64adbd',2),
+            ('5577b76027980fce523ee868e2221e62aed6a1be',3))
         config['task_audit_revision']=args['task_audit_revision']
-        config['build']='/root/ubx-ep16-task-audit-b299cc8a9e0b/host-build'
-        config['attempt']=2
+        config['build']='/root/ubx-ep16-task-audit-'+args['task_audit_revision'][:12]+'/host-build'
+        config['attempt']=args.get('audit_attempt',2)
     win=Path(os.environ.get('WINDIR','C:/Windows'))/'System32/OpenSSH/ssh.exe'
     ssh=str(win) if win.exists() else shutil.which('ssh')
     setup='set -e\nsource '+shlex.quote(toolkit)+' >/dev/null 2>&1\n'

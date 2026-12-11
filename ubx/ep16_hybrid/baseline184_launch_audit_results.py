@@ -5,18 +5,24 @@ from pathlib import Path
 import re
 
 ROOT=Path('/root/ubx-ep16-urma-ccfe74629aad')
-CASE=ROOT/'bs512-full-rdma31.5-2'
-provenance_path=Path('/root/ubx-ep16-task-audit-b299cc8a9e0b/host-build/baseline-host-provenance.json')
+CASE=ROOT/'bs512-full-rdma31.5-3'
+provenance_path=Path('/root/ubx-ep16-task-audit-5577b7602798/host-build/baseline-host-provenance.json')
 receipt_path=ROOT/(CASE.name+'-receipt.json')
 receipt=json.loads(receipt_path.read_text()) if receipt_path.exists() else None
 counts=[];matches=[];unmatched=[];query_errors=[];first=[];snapshots_seen=set()
+sync_calls=[];round0_snapshots=[];last_records=[]
 for rank in range(16):
     path=CASE/f'rank{rank}/task-launches.jsonl'
     rows=[json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
     counts.append(len(rows))
     query_errors.extend(row for row in rows if row['query_rc']!=0)
     if rows:
-        first.append({'rank':rank,'round0':[[row['stage'],row['stream_id'],row['task_id']] for row in rows if row['round']==0]})
+        first.append({'rank':rank,'round0':[[row['stage'],row['stream_id'],row['task_id']] for row in rows
+                     if row['round']==0 and row['stage'] in ('sleep_at','dispatch','round_barrier')]})
+        last_records.append(rows[-1])
+    sync_calls.extend(row for row in rows if row['stage']=='warmup_sync_end')
+    snapshot=CASE/f'rank{rank}/round0-sync-snapshot.json'
+    if snapshot.is_file():round0_snapshots.append(json.loads(snapshot.read_text()))
     pids={row['pid'] for row in rows}
     for pid in pids:
         paths=[]
@@ -32,7 +38,8 @@ for rank in range(16):
                 stream,task=map(int,ids.groups());key=(pid,stream,task)
                 if key in snapshots_seen:continue
                 snapshots_seen.add(key)
-                candidates=[row for row in rows if row['query_rc']==0 and row['stream_id']==stream and row['task_id']==task]
+                candidates=[row for row in rows if row['query_rc']==0 and row['stream_id']==stream and row['task_id']==task
+                            and row['stage'] in ('sleep_at','dispatch','round_barrier')]
                 if len(candidates)==1:
                     row=dict(candidates[0]);row['plog']=plog.name;matches.append(row)
                 else:unmatched.append({'rank':rank,'pid':pid,'stream_id':stream,'task_id':task,'candidate_count':len(candidates)})
@@ -45,5 +52,7 @@ summary={'collection_complete':receipt is not None and any(counts),'host':'root@
          'timeout_stage_counts':dict(collections.Counter(row['stage'] for row in matches)),
          'timeout_matches':matches[:16],'unmatched_timeouts':unmatched[:16],
          'first_round_launches':first,'provenance':json.loads(provenance_path.read_text())}
+summary['sync_calls']=sync_calls[:48];summary['round0_sync_snapshots']=round0_snapshots
+summary['last_records']=last_records
 if CASE.exists():(CASE/'task-launch-audit-summary.json').write_text(json.dumps(summary))
 print(json.dumps(summary,separators=(',',':')))
