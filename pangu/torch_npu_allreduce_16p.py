@@ -49,12 +49,16 @@ def main():
     parser.add_argument('--hccl-mode', choices=('AIV', 'AI_CPU'), default=None, help='默认沿用 CANN 展开模式')
     parser.add_argument('--master-port', type=int, default=29711, help='torchrun master TCP 端口，默认 29711')
     parser.add_argument('--trace-verbs', action='store_true', help='在本次进程内记录 CQ 参数、errno 和 VmPin；默认关闭，不修改 provider')
+    parser.add_argument('--memlock-bytes', type=int, default=None,
+                        help='仅为本次进程及子进程设置 memlock，默认不调整；显式范围为大于 64 MiB 至 1 GiB')
     args = parser.parse_args()
     fields = json.loads(args.args_file.read_text(encoding='utf-8')) if args.args_file else {}
-    assert isinstance(fields, dict) and not set(fields) - {'hccl_mode', 'master_port', 'trace_verbs'}
+    assert isinstance(fields, dict) and not set(fields) - {'hccl_mode', 'master_port', 'trace_verbs', 'memlock_bytes'}
     mode = fields.get('hccl_mode', args.hccl_mode)
     port = fields.get('master_port', args.master_port)
     trace = fields.get('trace_verbs', args.trace_verbs)
+    requested = fields.get('memlock_bytes', args.memlock_bytes)
+    assert requested is None or (type(requested) is int and 67108864 < requested <= 1073741824)
     assert type(trace) is bool
     assert mode in (None, 'AIV', 'AI_CPU') and type(port) is int and 1024 <= port <= 65535
     identity = 'torch-npu-allreduce-16p-' + datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ-') + uuid.uuid4().hex[:8]
@@ -68,6 +72,7 @@ def main():
                   interface='ens0f0', master_port=port, hccl_mode=mode or 'CANN default')
     result['trace_verbs'] = trace
     result['trace_method'] = 'glibc_audit' if trace else None
+    result['requested_memlock_bytes'] = requested
 
     def finish():
         (job / 'result.json').write_text(json.dumps(result, indent=2), encoding='utf-8')
@@ -108,11 +113,18 @@ print('ARCVEXA_REMOTE_RESULT '+json.dumps(e))
     if not all(c.get('ready') for c in checks) or len({c.get('boot_id') for c in checks}) != 2:
         result['reason'] = 'preflight_not_ready'
         return finish()
+    if requested is not None:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            permission = list(pool.map(lambda h: host.check_scoped_memlock(h, requested), host.HOSTS))
+        result['scoped_memlock_permission'] = dict(zip(host.HOSTS, permission))
+        if not all(p.get('ready') for p in permission):
+            result['reason'] = 'scoped_memlock_change_not_available'
+            return finish()
     # ICMP 结果是独立证据；实际 TCP/HCCL 是否可用由本次 torchrun 和 AllReduce 判定。
     root = host.REMOTE_ROOT + '/run/scripts/' + identity
     output = host.REMOTE_ROOT + '/run/experiments/' + identity
     worker, script = root + '/locked_python', root + '/allreduce_rank.py'
-    payloads = {'locked_python': host.locked_worker_source().encode(),
+    payloads = {'locked_python': host.locked_worker_source(requested).encode(),
                 'allreduce_rank.py': Path(__file__).with_name('torch_npu_allreduce_rank.py').read_bytes()}
     if trace:
         payloads['trace_ibv_cq.c'] = Path(__file__).with_name('trace_ibv_cq.c').read_bytes()
@@ -163,7 +175,9 @@ print('ARCVEXA_REMOTE_RESULT '+json.dumps({'records':records}))
 '''
     result['results'] = {h: host.remote(h, 'OUTPUT=' + repr(output) + '\n' + collect) for h in host.HOSTS}
     records = [r for v in result['results'].values() for r in v.get('records', [])]
-    result['allreduce_passed'] = accepted(records, result['nodes'])
+    result['requested_memlock_observed'] = (len(records) == 16 and all(host.memlock_matches(r.get('memlock'), requested)
+                                                                   for r in records)) if requested is not None else None
+    result['allreduce_passed'] = accepted(records, result['nodes']) and (requested is None or result['requested_memlock_observed'])
     result['all_rank_cleanup_recorded'] = len(records) == 16 and all(r.get('cleanup') == 'completed' for r in records)
     post = host.OCCUPANCY + '\nprint("ARCVEXA_REMOTE_RESULT "+json.dumps(occupancy()))\n'
     result['occupancy_after'] = {h: host.remote(h, post) for h in host.HOSTS}
