@@ -17,17 +17,41 @@ REVISION='904079d14f44ad990b995f453849021d4f528d25'
 
 
 def query(device):
-    p=subprocess.run(['npu-smi','info','-t','proc-mem','-i',str(device)],capture_output=True,text=True,timeout=12)
+    try:
+        p=subprocess.run(['npu-smi','info','-t','proc-mem','-i',str(device)],capture_output=True,text=True,timeout=3)
+    except (OSError,subprocess.TimeoutExpired) as error:
+        return {'device':device,'valid':False,'pids':[],'error':type(error).__name__}
     pids=sorted({int(pid) for pid in re.findall(r'Process id\s*:\s*(\d+)',p.stdout,re.I)})
     valid=p.returncode==0 and bool(re.search(rf'NPU ID\s*:\s*{device}\b',p.stdout)) and bool(pids or 'No process in device' in p.stdout)
     return {'device':device,'valid':valid,'pids':pids}
 
 
-def idle():
-    for _ in range(2):
+def idle(root,label):
+    # A calibrator may have exited while the driver still reports its context.
+    # Recheck briefly; retain every observation and never release another task here.
+    path=root/(label+'-idle-observations.json')
+    assert not path.exists(),'idle observation log exists; inspect before replay'
+    observations=[];empty=0;deadline=time.monotonic()+5
+    while True:
         with ThreadPoolExecutor(max_workers=8) as pool:rows=list(pool.map(query,range(16)))
-        assert all(row['valid'] and not row['pids'] for row in rows),'devices occupied or unreadable; batch not launched'
-        time.sleep(.5)
+        for row in rows:
+            states=[]
+            for pid in row['pids']:
+                directory=Path('/proc')/str(pid)
+                try:
+                    stat=(directory/'stat').read_text();parts=stat.rsplit(') ',1)[1].split()
+                    executable=(directory/'exe').resolve(strict=True)
+                    states.append({'pid':pid,'exists':True,'name':stat.split(' (',1)[1].rsplit(') ',1)[0],
+                                   'start':parts[19],'executable_basename':executable.name,
+                                   'matches_this_calibrator':executable==root/'dispatch-build/ubx_clock_calibrate'})
+                except OSError:states.append({'pid':pid,'exists':False})
+            row['processes']=states
+        observations.append({'epoch_ms':round(time.time()*1000),'devices':rows})
+        path.write_text(json.dumps(observations))
+        empty=empty+1 if all(row['valid'] and not row['pids'] for row in rows) else 0
+        if empty>=2:return
+        assert time.monotonic()<deadline,'devices occupied or unreadable after short recheck; see '+path.name
+        time.sleep(.25)
 
 
 def observe(case,build,phase):
@@ -72,14 +96,20 @@ def main():
     assert not sq_mode.exists() or sq_mode.read_text().strip()=='OFF','unexpected SQ diagnostics'
     for name in ('ubx_dispatch_hardware_ep16','ubx_dispatch_ep16.o','ubx_dispatch_round_barrier.o','ubx_clock_wait.o','ubx_clock_calibrate'):
         assert (build/name).is_file(),'incomplete retained full-suite build'
-    case=root/'bs32-full-nda0-urma-1'
+    attempt=config.get('attempt',1);assert type(attempt) is int and attempt in (1,2)
+    case=root/('bs32-full-nda0-urma-'+str(attempt))
     assert not case.exists(),'case exists; inspect saved evidence, do not replay'
+    if attempt==2:
+        previous=root/'bs32-full-nda0-urma-1'
+        receipt=json.loads((root/(previous.name+'-receipt.json')).read_text())
+        assert receipt['phase']=='clock calibration' and not receipt['test_passed']
+        assert not list(previous.glob('rank*/worker.log')),'previous dispatch launched; inspect before starting another batch'
     route=Path(config['rootinfo']);assert route==Path('/root/ubx-ep16-urma-79-topology/same_zone_across_4p-rootinfo.json') and route.is_file()
     clock=Path(config['clock_install']);assert str(clock).startswith('/root/ubx-')
     assert (clock/'include/tilexr_straggler.h').is_file()
     nics=[f'hrn5_{rank//2}' for rank in range(16)]
     assert all((Path('/sys/class/infiniband')/nic).exists() for nic in set(nics))
-    idle()
+    idle(root,case.name+'-before-calibration')
     port=None
     for candidate in range(18000,46000,377):
         try:
@@ -118,13 +148,13 @@ def main():
     original_calibrate=runner.calibrate_local;phase='clock calibration'
     def calibrate(args,nics):
         nonlocal phase
-        result=original_calibrate(args,nics);idle();phase='dispatch warmup and measured rounds';return result
+        result=original_calibrate(args,nics);idle(root,case.name+'-after-calibration');phase='dispatch warmup and measured rounds';return result
     runner.calibrate_local=calibrate
     sys.argv=[str(hardware/'run_dispatch_ep16.py'),'--build',str(build),'--case-dir',str(root/'fixtures/ep16'),
               '--output',str(case),'--port',str(port),'--bs','32','--profile-mode','full','--warmup','10','--measured','50',
               '--clock-install',str(clock),'--rdma-two-hop-percent','0','--nics',*nics]
     error=None
-    with (root/'bs32-full-nda0-urma-1-controller.log').open('x') as log,redirect_stdout(log),redirect_stderr(log):
+    with (root/(case.name+'-controller.log')).open('x') as log,redirect_stdout(log),redirect_stderr(log):
         try:runner.main()
         except Exception as exc:error=type(exc).__name__+': '+str(exc);traceback.print_exc()
     counts=[];nda_logs=0;errors=[]
@@ -138,11 +168,23 @@ def main():
             if hits:errors.append({'rank':rank,'errors':hits[-2:]})
     summary_path=case/'summary.json';summary=json.loads(summary_path.read_text()) if summary_path.exists() else None
     passed=error is None and bool(summary and summary.get('passed'))
-    result={'host':config['host'],'revision':REVISION,'bs':32,'ep_size':16,'test_passed':passed,
+    result={'host':config['host'],'revision':REVISION,'bs':32,'ep_size':16,'attempt':attempt,'test_passed':passed,
             'phase':phase,'error':error,'warmup':10,'measured':50,'rdma_percent':0,'nda_stage_tokens':0,
             'nda_provider_selection_log_count':nda_logs,'backend':'URMA three-SGE source payload and MEM relay',
             'verified_rounds_per_rank':counts,'worker_errors':errors[:4],'occupancy_observations':observations,
             'evidence':str(case),'provenance':provenance,'fixed_wait_seconds':0}
+    result['idle_prechecks']={}
+    for label in ('before-calibration','after-calibration'):
+        path=root/(case.name+'-'+label+'-idle-observations.json')
+        if not path.exists():continue
+        samples=json.loads(path.read_text());devices=[d for sample in samples for d in sample['devices']]
+        processes=[p for d in devices for p in d['processes']]
+        result['idle_prechecks'][label]={
+            'samples':len(samples),'busy_devices_observed':sorted({d['device'] for d in devices if d['pids']}),
+            'unreadable_devices_observed':sorted({d['device'] for d in devices if not d['valid']}),
+            'process_names_observed':sorted({p['name'] for p in processes if p.get('exists')}),
+            'exited_pid_observations':sum(not p['exists'] for p in processes),
+            'this_calibrator_observations':sum(p.get('matches_this_calibrator',False) for p in processes)}
     if passed:
         assert counts==[60]*16 and nda_logs==0
         assert summary['clock_aligned'] and summary['round_end_barrier'] and summary['stage_details_enabled']
@@ -157,7 +199,7 @@ def main():
         result['round_rank_max_p95_us']=summary['round_rank_max_p95_us']
         trace=case/'dispatch.last.trace.json';data=trace.read_bytes()
         result.update(trace=str(trace),trace_sha256=hashlib.sha256(data).hexdigest(),event_count=summary['event_count'],route_sha256=summary['route_sha256'])
-    (root/'bs32-full-nda0-urma-1-receipt.json').write_text(json.dumps(result))
+    (root/(case.name+'-receipt.json')).write_text(json.dumps(result))
     print(json.dumps(result,separators=(',',':')))
     return 0 if passed else 10
 
