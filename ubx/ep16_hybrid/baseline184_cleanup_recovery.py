@@ -28,7 +28,9 @@ def main():
     cwd=Path.cwd().resolve();roots=[p for p in (cwd,*cwd.parents)
         if p.name=='85a94db2-3a94-40ae-9a34-715a35632a19' and (p/'runs').is_dir()]
     assert len(roots)==1
-    candidates=[roots[0]/'ep16-baseline184-clear-blocking-test.green.log',
+    candidates=[roots[0]/'ep16-baseline184-clear-blocking-test-v2.green.log',
+        roots[0]/'ep16-baseline184-clear-blocking-test.green.log',
+        roots[0]/'runs/ep16-baseline184-clear-identified-hccl-test/2/execution/ep16-baseline184-clear-blocking-test-v2.green.log',
         roots[0]/'runs/ep16-baseline184-clear-identified-hccl-test/1/execution/ep16-baseline184-clear-blocking-test.green.log']
     logs=[p for p in candidates if p.is_file()];assert logs
     text=max(logs,key=lambda p:p.stat().st_mtime).read_bytes()[-16000:].decode(errors='replace')
