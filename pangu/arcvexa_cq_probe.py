@@ -7,7 +7,7 @@ from pathlib import Path
 import arcvexa_mc2_16p as smoke
 
 PROBE = smoke.OCCUPANCY + r'''
-import ctypes,ctypes.util,errno,fcntl,resource,signal
+import ctypes,errno,fcntl,resource,signal
 state=occupancy()
 result={'hostname':socket.gethostname(),'occupancy':state,'memlock':list(resource.getrlimit(resource.RLIMIT_MEMLOCK)),
         'device':'hrn5_0','cq_entries':16,'network_data_sent':False,'npu_collective_launched':False,'attempts':[]}
@@ -91,13 +91,13 @@ def main():
     parser.add_argument('--args-file',type=Path,help='Bridge 参数文件；固定探测两台已授权主机的 hrn5_0')
     parser.parse_args()
     job=Path('D:/cross_zone/ArcVexa/run/experiments/mc2-16p-20261211T113944Z-08f8ffa0')
-    smoke.CAPTURE_DIR=job/'cq-probe-captures'
+    smoke.CAPTURE_DIR=job/'cq-vendor-probe-captures'
     smoke.CAPTURE_DIR.mkdir(exist_ok=True)
     with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
         hosts=list(pool.map(lambda h:smoke.remote(h,PROBE,timeout=35,activate=True),smoke.HOSTS))
     result={'temporary_rdma_resource_probe':True,'npu_collective_launched':False,
             'network_data_sent':False,'hosts':dict(zip(smoke.HOSTS,hosts))}
-    (job/'cq-probe.json').write_text(json.dumps(result,indent=2),encoding='utf-8')
+    (job/'cq-vendor-probe.json').write_text(json.dumps(result,indent=2),encoding='utf-8')
     assert len(json.dumps(result).encode())<40000
     print(json.dumps(result))
 
