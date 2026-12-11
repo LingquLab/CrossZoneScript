@@ -91,6 +91,7 @@ def run_host(host, archive):
 
 parser = argparse.ArgumentParser()
 parser.add_argument("--phase", choices=("deploy",), default="deploy")
+parser.add_argument("--args-file", type=pathlib.Path, help="Bridge-provided argument file; phase is already validated")
 args = parser.parse_args()
 with tempfile.TemporaryDirectory(prefix="arcvexa-stage-") as temp:
     checkout = pathlib.Path(temp) / "ArcVexa"
