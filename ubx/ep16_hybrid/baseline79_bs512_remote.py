@@ -28,10 +28,16 @@ def main():
     config=json.loads(sys.argv[1]);assert config['host']=='root@90.90.93.79' and config['bs']==512
     assert config['revision']==BASE and socket.gethostname()=='root-79'
     root=Path('/root/ubx-ep16-urma-'+BASE[:12]);build=root/'dispatch-build'
-    case=root/'bs512-full-rdma31.5-server79-1'
+    attempt=config.get('attempt',1);assert type(attempt) is int and attempt in (1,2)
+    case=root/('bs512-full-rdma31.5-server79-'+str(attempt))
     assert (root/'build-revision').read_text().strip()==BASE
     assert (root/'build-status.txt').read_text().strip()=='complete 0'
     assert not case.exists(),'case already exists; inspect saved results before replay'
+    if attempt==2:
+        previous=root/'bs512-full-rdma31.5-server79-1'
+        receipt=json.loads((root/(previous.name+'-receipt.json')).read_text())
+        assert receipt['phase']=='clock calibration' and not receipt['test_passed']
+        assert not list(previous.glob('rank*/worker.log')),'previous dispatch launched; inspect before another batch'
     clock=Path(config['clock_install']);assert str(clock).startswith('/root/ubx-')
     assert (clock/'include/tilexr_straggler.h').is_file()
     idle(root,case.name+'-before-calibration')
@@ -92,7 +98,7 @@ def main():
             if hits:worker_errors.append({'rank':rank,'errors':hits[-2:]})
     summary_path=case/'summary.json';summary=json.loads(summary_path.read_text()) if summary_path.exists() else None
     passed=error is None and bool(summary and summary.get('passed')) and not invalid
-    result={'host':config['host'],'revision':BASE,'bs':512,'ep_size':16,'test_passed':passed,'phase':phase,'error':error,
+    result={'host':config['host'],'revision':BASE,'bs':512,'ep_size':16,'attempt':attempt,'test_passed':passed,'phase':phase,'error':error,
         'warmup':10,'measured':50,'rdma_percent':31.5,'rdma_sge_count':1,'rdma_packet_bytes':4096,
         'backend':'baseline MEM forwarding and directed RDMA/NDA','verified_rounds_per_rank':counts,
         'invalid_round_records':invalid,'worker_errors':worker_errors[:4],'nda_provider_selection_log_count':nda_selections,
