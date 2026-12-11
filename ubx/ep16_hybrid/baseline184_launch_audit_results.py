@@ -1,0 +1,49 @@
+"""Match same-run task audit rows to worker PID, stream ID and task ID in retained plog."""
+import collections
+import json
+from pathlib import Path
+import re
+
+ROOT=Path('/root/ubx-ep16-urma-ccfe74629aad')
+CASE=ROOT/'bs512-full-rdma31.5-2'
+provenance_path=Path('/root/ubx-ep16-task-audit-b299cc8a9e0b/host-build/baseline-host-provenance.json')
+receipt_path=ROOT/(CASE.name+'-receipt.json')
+receipt=json.loads(receipt_path.read_text()) if receipt_path.exists() else None
+counts=[];matches=[];unmatched=[];query_errors=[];first=[];snapshots_seen=set()
+for rank in range(16):
+    path=CASE/f'rank{rank}/task-launches.jsonl'
+    rows=[json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+    counts.append(len(rows))
+    query_errors.extend(row for row in rows if row['query_rc']!=0)
+    if rows:
+        first.append({'rank':rank,'round0':[[row['stage'],row['stream_id'],row['task_id']] for row in rows if row['round']==0]})
+    pids={row['pid'] for row in rows}
+    for pid in pids:
+        paths=[]
+        for directory in (Path('/root/ascend/log/run/plog'),Path('/root/ascend/log/debug/plog')):
+            paths.extend(directory.glob('plog-'+str(pid)+'_*.log'))
+        for plog in sorted(paths,key=lambda item:item.stat().st_mtime,reverse=True)[:4]:
+            if path.exists() and plog.stat().st_mtime<path.stat().st_mtime-10:continue
+            text=plog.read_bytes()[-2*1024*1024:].decode(errors='replace')
+            for line in text.splitlines():
+                if 'PrintStreamTimeoutSnapshotInfo:' not in line or 'KERNEL_AIVEC' not in line:continue
+                ids=re.search(r'stream_id=(\d+),\s*task_id=(\d+)',line)
+                if not ids:continue
+                stream,task=map(int,ids.groups());key=(pid,stream,task)
+                if key in snapshots_seen:continue
+                snapshots_seen.add(key)
+                candidates=[row for row in rows if row['query_rc']==0 and row['stream_id']==stream and row['task_id']==task]
+                if len(candidates)==1:
+                    row=dict(candidates[0]);row['plog']=plog.name;matches.append(row)
+                else:unmatched.append({'rank':rank,'pid':pid,'stream_id':stream,'task_id':task,'candidate_count':len(candidates)})
+summary={'collection_complete':receipt is not None and any(counts),'host':'root@90.90.93.184','evidence':str(CASE),
+         'baseline_test_passed':receipt.get('test_passed') if receipt else None,
+         'baseline_phase':receipt.get('phase') if receipt else 'not recorded; baseline may not have launched',
+         'baseline_error':receipt.get('error') if receipt else None,
+         'verified_rounds_per_rank':receipt.get('verified_rounds_per_rank') if receipt else None,
+         'task_records_per_rank':counts,'task_query_error_count':len(query_errors),
+         'timeout_stage_counts':dict(collections.Counter(row['stage'] for row in matches)),
+         'timeout_matches':matches[:16],'unmatched_timeouts':unmatched[:16],
+         'first_round_launches':first,'provenance':json.loads(provenance_path.read_text())}
+if CASE.exists():(CASE/'task-launch-audit-summary.json').write_text(json.dumps(summary))
+print(json.dumps(summary,separators=(',',':')))

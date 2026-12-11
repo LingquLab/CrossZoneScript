@@ -52,6 +52,13 @@ def main():
         provenance=json.loads((BUILD/'baseline-host-provenance.json').read_text())
         assert provenance['private_provider_revision']==config['private_provider_revision']
         assert provenance['baseline_revision']==REVISION
+    elif config.get('task_audit_revision'):
+        assert host=='root@90.90.93.184' and attempt==2
+        assert BUILD==Path('/root/ubx-ep16-task-audit-b299cc8a9e0b/host-build')
+        provenance=json.loads((BUILD/'baseline-host-provenance.json').read_text())
+        assert provenance['task_audit_revision']==config['task_audit_revision']
+        assert provenance['baseline_revision']==REVISION
+    if provenance:
         for name,digest in provenance['retained_artifacts'].items():
             assert hashlib.sha256((BUILD/name).read_bytes()).hexdigest()==digest
             assert hashlib.sha256((ROOT/'dispatch-build'/name).read_bytes()).hexdigest()==digest
@@ -99,6 +106,8 @@ def main():
         return result
     runner.calibrate_local=calibrate
     os.environ.pop('UBX_EP16_NDA_LATE_OBSERVE',None)
+    if config.get('task_audit_revision'):os.environ['UBX_EP16_TASK_AUDIT']='1'
+    else:os.environ.pop('UBX_EP16_TASK_AUDIT',None)
     sys.argv=[str(hardware/'run_dispatch_ep16.py'),'--build',str(BUILD),
               '--case-dir',str(ROOT/'fixtures/ep16'),'--output',str(CASE),'--port',str(port),
               '--bs','512','--profile-mode','full','--warmup','10','--measured','50',
@@ -128,7 +137,7 @@ def main():
             'clock_models':len(list((CASE/'clock-calibration').glob('local*.model'))),'evidence':str(CASE),
             'kernel_sha256':hashlib.sha256((BUILD/'ubx_dispatch_ep16.o').read_bytes()).hexdigest()}
     result['host_sha256']=hashlib.sha256((BUILD/'ubx_dispatch_hardware_ep16').read_bytes()).hexdigest()
-    if provenance:result['private_provider_provenance']=provenance
+    if provenance:result['task_audit_provenance' if config.get('task_audit_revision') else 'private_provider_provenance']=provenance
     if runtime_revision:
         result['runtime_loader_resolution']=libraries[0]
         result['runtime_sha256']=hashlib.sha256(Path(libraries[0]).read_bytes()).hexdigest()
