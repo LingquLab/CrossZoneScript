@@ -1,0 +1,158 @@
+"""Run one EP16 BS32 batch on server79, with the retained three-SGE code and no NDA traffic."""
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import redirect_stdout,redirect_stderr
+from pathlib import Path
+import hashlib
+import json
+import os
+import re
+import socket
+import statistics
+import subprocess
+import sys
+import time
+import traceback
+
+REVISION='904079d14f44ad990b995f453849021d4f528d25'
+
+
+def query(device):
+    p=subprocess.run(['npu-smi','info','-t','proc-mem','-i',str(device)],capture_output=True,text=True,timeout=12)
+    pids=sorted({int(pid) for pid in re.findall(r'Process id\s*:\s*(\d+)',p.stdout,re.I)})
+    valid=p.returncode==0 and bool(re.search(rf'NPU ID\s*:\s*{device}\b',p.stdout)) and bool(pids or 'No process in device' in p.stdout)
+    return {'device':device,'valid':valid,'pids':pids}
+
+
+def idle():
+    for _ in range(2):
+        with ThreadPoolExecutor(max_workers=8) as pool:rows=list(pool.map(query,range(16)))
+        assert all(row['valid'] and not row['pids'] for row in rows),'devices occupied or unreadable; batch not launched'
+        time.sleep(.5)
+
+
+def observe(case,build,phase):
+    expected={};start=round(time.time()*1000)
+    for directory in Path('/proc').iterdir():
+        if not directory.name.isdecimal():continue
+        try:
+            if (directory/'exe').resolve()!=build/'ubx_dispatch_hardware_ep16':continue
+            args=[s.decode() for s in (directory/'cmdline').read_bytes().split(b'\0') if s]
+            if len(args)<7:continue
+            rank,device=int(args[1]),int(args[2])
+            if args[6]!=str(case/f'rank{rank}'):continue
+            assert rank==device and 0<=rank<16 and device not in expected
+            expected[device]=int(directory.name)
+        except (OSError,ValueError):continue
+    own=set(expected.values())
+    with ThreadPoolExecutor(max_workers=8) as pool:rows=list(pool.map(query,range(16)))
+    for row in rows:
+        row['foreign_pids']=sorted(set(row['pids'])-own)
+        row['own_pid_present']=expected.get(row['device']) in row['pids']
+    clean=len(expected)==16 and all(row['valid'] and not row['foreign_pids'] and row['own_pid_present'] for row in rows)
+    result={'phase':phase,'clean':clean,'worker_count':len(expected),'devices':rows,
+            'sample_start_epoch_ms':start,'sample_end_epoch_ms':round(time.time()*1000),
+            'scope':'occupancy at batch boundaries; no exclusive hardware reservation'}
+    (case/('occupancy-'+phase+'.json')).write_text(json.dumps(result))
+    assert clean,'concurrent or unidentified NPU process at '+phase+'; discard measurement'
+    return {key:result[key] for key in ('phase','clean','worker_count','sample_start_epoch_ms','sample_end_epoch_ms','scope')}
+
+
+def main():
+    config=json.loads(sys.argv[1]);assert config['host']=='root@90.90.93.79' and config['bs']==32
+    assert config['revision']==REVISION and socket.gethostname()=='root-79'
+    root=Path('/root/ubx-ep16-urma-'+REVISION[:12]);build=root/'dispatch-build'
+    assert (root/'build-revision').read_text().strip()==REVISION
+    assert (root/'build-status.txt').read_text().strip()=='complete 0'
+    assert (root/'build-mode').read_text().strip()=='full'
+    for filename in ('build-tail-diagnostics','build-sq-diagnostics'):
+        path=root/filename
+        assert not path.exists() or path.read_text().strip()=='OFF','unexpected diagnostic build mode'
+    case=root/'bs32-full-nda0-urma-1'
+    assert not case.exists(),'case exists; inspect saved evidence, do not replay'
+    route=Path(config['rootinfo']);assert route==Path('/root/ubx-ep16-urma-79-topology/same_zone_across_4p-rootinfo.json') and route.is_file()
+    clock=Path(config['clock_install']);assert str(clock).startswith('/root/ubx-')
+    assert (clock/'include/tilexr_straggler.h').is_file()
+    nics=[f'hrn5_{rank//2}' for rank in range(16)]
+    assert all((Path('/sys/class/infiniband')/nic).exists() for nic in set(nics))
+    idle()
+    port=None
+    for candidate in range(18000,46000,377):
+        try:
+            for offset in (0,23,42,64,214):
+                with socket.socket() as sock:sock.bind(('0.0.0.0',candidate+offset))
+            port=candidate;break
+        except OSError:pass
+    assert port is not None
+    os.environ['TILEXR_UDMA_ROOTINFO_PATH']=str(route)
+    group=['port_count:4','port_count:4','local_peer_xor:1','local_peer_xor:2','local_peer_xor:3']
+    os.environ['TILEXR_UDMA_QP_ROUTE_SPEC']=','.join(group*4)
+    os.environ['TILEXR_UDMA_USE_PEER_MEM']='0'
+    for key in ('UBX_EP16_NDA_LATE_OBSERVE','UBX_EP16_TASK_AUDIT','UBX_EP16_QP_AUDIT','UBX_EP16_QP_TIMEOUT_PROBE','UBX_EP16_FIRST_WARMUP_ONLY'):
+        os.environ.pop(key,None)
+    linked=subprocess.run(['ldd',str(build/'ubx_dispatch_hardware_ep16')],capture_output=True,text=True,timeout=15)
+    libraries=[line.split()[2] for line in linked.stdout.splitlines() if line.strip().startswith('libtile-comm.so =>')]
+    assert linked.returncode==0 and len(libraries)==1 and (root/'runtime-install').resolve() in Path(libraries[0]).resolve().parents
+    provenance={'revision':REVISION,'cann_home':os.environ.get('ASCEND_HOME_PATH'),
+                'runtime_sha256':hashlib.sha256(Path(libraries[0]).read_bytes()).hexdigest(),
+                'artifacts':{name:hashlib.sha256((build/name).read_bytes()).hexdigest() for name in
+                    ('ubx_dispatch_hardware_ep16','ubx_dispatch_ep16.o','ubx_dispatch_round_barrier.o','ubx_clock_wait.o','ubx_clock_calibrate')}}
+    hardware=root/'source/dispatch/dispatch-release/tests/hardware';sys.path.insert(0,str(hardware))
+    import run_dispatch_ep16 as runner
+    observations={};original_arrive=runner.Gate.arrive
+    def arrive(gate,row):
+        if row['phase'] in ('initialized','completed'):
+            with gate.condition:
+                state=gate.pending.get(row['sequence'])
+                if state and len(state['nodes'])==15:
+                    assert state['phase']==row['phase'] and gate.nodes==16
+                    observations[row['phase']]=observe(case,build,row['phase'])
+        return original_arrive(gate,row)
+    runner.Gate.arrive=arrive
+    original_calibrate=runner.calibrate_local;phase='clock calibration'
+    def calibrate(args,nics):
+        nonlocal phase
+        result=original_calibrate(args,nics);idle();phase='dispatch warmup and measured rounds';return result
+    runner.calibrate_local=calibrate
+    sys.argv=[str(hardware/'run_dispatch_ep16.py'),'--build',str(build),'--case-dir',str(root/'fixtures/ep16'),
+              '--output',str(case),'--port',str(port),'--bs','32','--profile-mode','full','--warmup','10','--measured','50',
+              '--clock-install',str(clock),'--rdma-two-hop-percent','0','--nics',*nics]
+    error=None
+    with (root/'bs32-full-nda0-urma-1-controller.log').open('x') as log,redirect_stdout(log),redirect_stderr(log):
+        try:runner.main()
+        except Exception as exc:error=type(exc).__name__+': '+str(exc);traceback.print_exc()
+    counts=[];nda_logs=0;errors=[]
+    for rank in range(16):
+        directory=case/f'rank{rank}';records=directory/'rounds.jsonl';log=directory/'worker.log'
+        rows=[json.loads(line) for line in records.read_text().splitlines()] if records.exists() else []
+        counts.append(sum(row.get('verified') is True for row in rows))
+        if log.exists():
+            text=log.read_text(errors='replace');nda_logs+=text.count('RDMA selected ')
+            hits=[line.strip()[:200] for line in text.splitlines() if re.search(r'error|failed|timeout|mismatch|unsupported|invalid',line,re.I)]
+            if hits:errors.append({'rank':rank,'errors':hits[-2:]})
+    summary_path=case/'summary.json';summary=json.loads(summary_path.read_text()) if summary_path.exists() else None
+    passed=error is None and bool(summary and summary.get('passed'))
+    result={'host':config['host'],'revision':REVISION,'bs':32,'ep_size':16,'test_passed':passed,
+            'phase':phase,'error':error,'warmup':10,'measured':50,'rdma_percent':0,'nda_stage_tokens':0,
+            'nda_provider_selection_log_count':nda_logs,'backend':'URMA three-SGE source payload and MEM relay',
+            'verified_rounds_per_rank':counts,'worker_errors':errors[:4],'occupancy_observations':observations,
+            'evidence':str(case),'provenance':provenance,'fixed_wait_seconds':0}
+    if passed:
+        assert counts==[60]*16 and nda_logs==0
+        assert summary['clock_aligned'] and summary['round_end_barrier'] and summary['stage_details_enabled']
+        assert (summary['bs'],summary['warmup'],summary['measured'],summary['rdma_two_hop_percent'])==(32,10,50,0)
+        assert set(observations)=={'initialized','completed'} and all(row['clean'] for row in observations.values())
+        scale=1e6/1e9;means=[]
+        for rank in range(16):
+            rows=[json.loads(line) for line in (case/f'rank{rank}/rounds.jsonl').read_text().splitlines()][10:]
+            means.append(statistics.mean((max(end for _,end in row['cores'])-min(start for start,_ in row['cores']))*scale for row in rows))
+        result['rank_mean_us']={'median':statistics.median(means),'min':min(means),'max':max(means)}
+        result['round_rank_max_mean_us']=summary['round_rank_max_mean_us']
+        result['round_rank_max_p95_us']=summary['round_rank_max_p95_us']
+        trace=case/'dispatch.last.trace.json';data=trace.read_bytes()
+        result.update(trace=str(trace),trace_sha256=hashlib.sha256(data).hexdigest(),event_count=summary['event_count'],route_sha256=summary['route_sha256'])
+    (root/'bs32-full-nda0-urma-1-receipt.json').write_text(json.dumps(result))
+    print(json.dumps(result,separators=(',',':')))
+    return 0 if passed else 10
+
+
+if __name__=='__main__':raise SystemExit(main())
