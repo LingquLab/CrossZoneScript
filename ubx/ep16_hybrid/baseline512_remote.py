@@ -85,7 +85,9 @@ def main():
             ('44fd4add3bed52f91c7ef5206e0ea8efbccb60db',5),
             ('f74342cefbf62a21b4585dac83630189da4028d6',6),
             ('66f0ddf9bb7c76b4b171b8ba13f4781a13f92c47',7),
-            ('66f0ddf9bb7c76b4b171b8ba13f4781a13f92c47',8))
+            ('66f0ddf9bb7c76b4b171b8ba13f4781a13f92c47',8),
+            ('66f0ddf9bb7c76b4b171b8ba13f4781a13f92c47',9),
+            ('66f0ddf9bb7c76b4b171b8ba13f4781a13f92c47',10))
         assert BUILD==Path('/root/ubx-ep16-task-audit-'+config['task_audit_revision'][:12]+'/host-build')
         provenance=json.loads((BUILD/'baseline-host-provenance.json').read_text())
         assert provenance['task_audit_revision']==config['task_audit_revision']
@@ -137,7 +139,7 @@ def main():
         result=original(args,nics)
         idle()
         if config.get('capture_nic_counters'):
-            assert host=='root@90.90.93.184' and attempt in (5,6,7,8)
+            assert host=='root@90.90.93.184' and attempt in (5,6,7,8,9,10)
             before_counters=nic_counters(CASE,'before-dispatch',nics)
         phase='dispatch warmup and measured rounds'
         return result
@@ -146,13 +148,13 @@ def main():
     if config.get('task_audit_revision'):os.environ['UBX_EP16_TASK_AUDIT']='1'
     else:os.environ.pop('UBX_EP16_TASK_AUDIT',None)
     if config.get('query_qp_attributes'):
-        assert host=='root@90.90.93.184' and attempt in (6,7,8)
+        assert host=='root@90.90.93.184' and attempt in (6,7,8,9,10)
         os.environ['UBX_EP16_QP_AUDIT']='1'
     else:os.environ.pop('UBX_EP16_QP_AUDIT',None)
     for name in ('UBX_EP16_QP_TIMEOUT_PROBE','UBX_EP16_FIRST_WARMUP_ONLY'):
         os.environ.pop(name,None)
     if 'qp_timeout_probe' in config:
-        assert (attempt,config['qp_timeout_probe']) in ((7,18),(8,19))
+        assert (attempt,config['qp_timeout_probe']) in ((7,18),(8,19),(9,19),(10,18))
         assert config.get('query_qp_attributes') and config.get('task_audit_revision')=='66f0ddf9bb7c76b4b171b8ba13f4781a13f92c47'
         os.environ['UBX_EP16_QP_TIMEOUT_PROBE']=str(config['qp_timeout_probe'])
         os.environ['UBX_EP16_FIRST_WARMUP_ONLY']='1'
