@@ -13,7 +13,7 @@ import uuid
 import arcvexa_mc2_16p as host
 
 
-def launch_command(worker, script, output, node_rank, port, mode):
+def launch_command(worker, script, output, node_rank, port, mode, preload=None):
     command = ['timeout', '--signal=TERM', '--kill-after=10', '210', worker,
                '-m', 'torch.distributed.run', '--nnodes=2', '--nproc-per-node=8',
                '--node-rank=' + str(node_rank), '--master-addr=' + host.ADDRESSES[0],
@@ -23,7 +23,10 @@ def launch_command(worker, script, output, node_rank, port, mode):
     if mode is not None:
         environment['HCCL_OP_EXPANSION_MODE'] = mode
     setup = 'source ' + shlex.quote(host.CANN + '/set_env.sh') + ' >/dev/null 2>&1 && '
-    setup += ' '.join(k + '=' + shlex.quote(v) for k, v in environment.items()) + ' ' + shlex.join(command)
+    setup += ' '.join(k + '=' + shlex.quote(v) for k, v in environment.items()) + ' '
+    if preload is not None:
+        setup += 'LD_PRELOAD=' + shlex.quote(preload) + '"${LD_PRELOAD:+:${LD_PRELOAD}}" '
+    setup += shlex.join(command)
     return 'bash -lc ' + shlex.quote(setup)
 
 
@@ -45,11 +48,14 @@ def main():
     parser.add_argument('--args-file', type=Path, help='Bridge 参数文件，字段对应下列命令行参数')
     parser.add_argument('--hccl-mode', choices=('AIV', 'AI_CPU'), default=None, help='默认沿用 CANN 展开模式')
     parser.add_argument('--master-port', type=int, default=29711, help='torchrun master TCP 端口，默认 29711')
+    parser.add_argument('--trace-verbs', action='store_true', help='在本次进程内记录 CQ 参数、errno 和 VmPin；默认关闭，不修改 provider')
     args = parser.parse_args()
     fields = json.loads(args.args_file.read_text(encoding='utf-8')) if args.args_file else {}
-    assert isinstance(fields, dict) and not set(fields) - {'hccl_mode', 'master_port'}
+    assert isinstance(fields, dict) and not set(fields) - {'hccl_mode', 'master_port', 'trace_verbs'}
     mode = fields.get('hccl_mode', args.hccl_mode)
     port = fields.get('master_port', args.master_port)
+    trace = fields.get('trace_verbs', args.trace_verbs)
+    assert type(trace) is bool
     assert mode in (None, 'AIV', 'AI_CPU') and type(port) is int and 1024 <= port <= 65535
     identity = 'torch-npu-allreduce-16p-' + datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ-') + uuid.uuid4().hex[:8]
     job = host.PC_ROOT / 'run/experiments' / identity
@@ -60,6 +66,7 @@ def main():
                   node_to_node_ssh=False, control_pc_to_nodes_ssh=True, world_size=16,
                   backend='hccl', dtype='float32', elements=[1, 1024, 65536], iterations=3,
                   interface='ens0f0', master_port=port, hccl_mode=mode or 'CANN default')
+    result['trace_verbs'] = trace
 
     def finish():
         (job / 'result.json').write_text(json.dumps(result, indent=2), encoding='utf-8')
@@ -101,19 +108,28 @@ print('ARCVEXA_REMOTE_RESULT '+json.dumps(e))
     worker, script = root + '/locked_python', root + '/allreduce_rank.py'
     payloads = {'locked_python': host.locked_worker_source().encode(),
                 'allreduce_rank.py': Path(__file__).with_name('torch_npu_allreduce_rank.py').read_bytes()}
+    if trace:
+        payloads['trace_ibv_cq.c'] = Path(__file__).with_name('trace_ibv_cq.c').read_bytes()
     encoded = {name: base64.b64encode(data).decode() for name, data in payloads.items()}
     install = 'import base64,json,pathlib\nr=pathlib.Path(' + repr(root) + ')\nr.mkdir(parents=True,exist_ok=False)\npayloads=' + repr(encoded) + '''
 for name,data in payloads.items():
  p=r/name;p.write_bytes(base64.b64decode(data));p.chmod(0o700)
-print('ARCVEXA_REMOTE_RESULT '+json.dumps({'ready':True}))
 '''
+    if trace:
+        install += 'import subprocess\no=pathlib.Path(' + repr(output) + ')\no.mkdir(parents=True,exist_ok=False)\n'
+        install += '''p=subprocess.run(['cc','-shared','-fPIC','-O2','-Wall','-Wextra','-Werror','-pthread',
+ '-DTRACE_DIR="'+str(o)+'"',str(r/'trace_ibv_cq.c'),'-o',str(r/'trace_ibv_cq.so'),'-ldl'],capture_output=True,text=True,timeout=30)
+print('ARCVEXA_REMOTE_RESULT '+json.dumps({'ready':p.returncode==0,'compiler_exit':p.returncode,'compiler_error':p.stderr[-1000:]}))
+'''
+    else:
+        install += "print('ARCVEXA_REMOTE_RESULT '+json.dumps({'ready':True}))\n"
     result['setup'] = {h: host.remote(h, install) for h in host.HOSTS}
     if not all(v.get('ready') for v in result['setup'].values()):
         result['reason'] = 'setup_failed'
         return finish()
 
     def launch(index):
-        command = launch_command(worker, script, output, index, port, mode)
+        command = launch_command(worker, script, output, index, port, mode, root + '/trace_ibv_cq.so' if trace else None)
         with (job / (host.HOSTS[index] + '.log')).open('wb') as log:
             try:
                 process = subprocess.run(['ssh', '-T', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=8',
@@ -129,6 +145,14 @@ print('ARCVEXA_REMOTE_RESULT '+json.dumps({'ready':True}))
     collect = '''import json,pathlib
 r=pathlib.Path(OUTPUT)
 records=[json.loads(p.read_text()) for p in sorted(r.glob('allreduce-rank-*.json'))]
+for record in records:
+ p=r/('verbs-trace-'+str(record['pid'])+'.jsonl')
+ if p.is_file():
+  with p.open() as stream:trace=[json.loads(line) for _,line in zip(range(64),stream)]
+  calls=[c for c in trace if c.get('event')=='ibv_create_cq']
+  record['verbs_trace_summary']={'loaded':any(c.get('event')=='trace_loaded' for c in trace),'captured_cq_calls':len(calls),
+    'failed_calls':sum(not c['created'] for c in calls),'max_cqe':max((c['cqe'] for c in calls),default=None)}
+  if record['rank'] in (0,8):record['verbs_trace']=trace
 print('ARCVEXA_REMOTE_RESULT '+json.dumps({'records':records}))
 '''
     result['results'] = {h: host.remote(h, 'OUTPUT=' + repr(output) + '\n' + collect) for h in host.HOSTS}

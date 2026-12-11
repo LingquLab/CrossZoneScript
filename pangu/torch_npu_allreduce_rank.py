@@ -41,7 +41,7 @@ def main():
         result['versions'] = dict(torch=str(torch.__version__), torch_npu=str(torch_npu.__version__))
         result['environment'] = {key: os.environ.get(key) for key in (
             'MASTER_ADDR', 'MASTER_PORT', 'HCCL_SOCKET_IFNAME', 'HCCL_OP_EXPANSION_MODE',
-            'HCCL_CONNECT_TIMEOUT', 'HCCL_EXEC_TIMEOUT')}
+            'HCCL_CONNECT_TIMEOUT', 'HCCL_EXEC_TIMEOUT', 'LD_PRELOAD')}
         assert world == 16 and 0 <= local < 8 and rank % 8 == local, 'Expected two nodes with eight ranks each'
         torch.npu.set_device(local)
         result['device'] = local

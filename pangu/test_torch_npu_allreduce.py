@@ -61,6 +61,12 @@ class AllReduceTests(unittest.TestCase):
         self.assertNotIn('all_gather', source)
         self.assertIn('dist.all_reduce(', source)
 
+    def test_trace_is_explicit_and_preserves_existing_preload(self):
+        normal = controller.launch_command('/tmp/worker', '/tmp/rank.py', '/tmp/results', 0, 29711, None)
+        self.assertNotIn('LD_PRELOAD', normal)
+        traced = controller.launch_command('/tmp/worker', '/tmp/rank.py', '/tmp/results', 0, 29711, None, '/tmp/trace.so')
+        self.assertIn('LD_PRELOAD=/tmp/trace.so"${LD_PRELOAD:+:${LD_PRELOAD}}"', shlex.split(traced)[2])
+
 
 if __name__ == '__main__':
     unittest.main()
