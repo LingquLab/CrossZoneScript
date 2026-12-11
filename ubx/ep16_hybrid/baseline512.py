@@ -36,7 +36,8 @@ def main():
         assert args['private_provider_revision']=='3cd06b0f40d222adcddae35a2205113fde7219be'
         config['private_provider_revision']=args['private_provider_revision']
         config['build']='/root/ubx-ep16-urma-3cd06b0f40d2/baseline-host-build'
-        config['attempt']=13
+        config['attempt']=args.get('baseline_attempt',13)
+        assert config['attempt'] in (13,14)
     win=Path(os.environ.get('WINDIR','C:/Windows'))/'System32/OpenSSH/ssh.exe'
     ssh=str(win) if win.exists() else shutil.which('ssh')
     setup='set -e\nsource '+shlex.quote(toolkit)+' >/dev/null 2>&1\n'

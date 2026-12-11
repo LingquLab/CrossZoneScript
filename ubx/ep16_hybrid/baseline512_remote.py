@@ -47,7 +47,7 @@ def main():
     assert (ROOT/'build-status.txt').read_text().strip()=='complete 0'
     provenance=None
     if config.get('private_provider_revision'):
-        assert host=='root@90.90.93.188' and attempt==13
+        assert host=='root@90.90.93.188' and attempt in (13,14)
         assert BUILD==Path('/root/ubx-ep16-urma-3cd06b0f40d2/baseline-host-build')
         provenance=json.loads((BUILD/'baseline-host-provenance.json').read_text())
         assert provenance['private_provider_revision']==config['private_provider_revision']
@@ -56,6 +56,7 @@ def main():
             assert hashlib.sha256((BUILD/name).read_bytes()).hexdigest()==digest
             assert hashlib.sha256((ROOT/'dispatch-build'/name).read_bytes()).hexdigest()==digest
         assert hashlib.sha256((BUILD/'ubx_dispatch_hardware_ep16').read_bytes()).hexdigest()==provenance['host_sha256']
+        assert os.access(BUILD/'ubx_clock_calibrate',os.X_OK),'copied clock calibrator is not executable'
     else:assert BUILD==ROOT/'dispatch-build'
     runtime_revision=config.get('runtime_revision')
     if runtime_revision:

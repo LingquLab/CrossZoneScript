@@ -18,15 +18,20 @@ def main():
     win=Path(os.environ.get('WINDIR','C:/Windows'))/'System32/OpenSSH/ssh.exe'
     ssh=str(win) if win.exists() else shutil.which('ssh')
     setup='set -e\nsource /usr/local/Ascend/cann-9.2.T101/set_env.sh >/dev/null 2>&1\nexec python3 -\n'
-    manifest=Path(__file__).with_name('baseline512_private_provider_manifest.json').read_text(encoding='ascii')
-    payload=b'MANIFEST = '+repr(manifest).encode('ascii')+b'\n'
-    payload+=Path(__file__).with_name('baseline512_private_provider_remote.py').read_bytes()
+    repair=args.get('repair_calibrator_permissions',False);assert isinstance(repair,bool)
+    if repair:
+        assert args['baseline_attempt']==14
+        payload=Path(__file__).with_name('baseline512_calibrator_permissions.py').read_bytes()
+    else:
+        manifest=Path(__file__).with_name('baseline512_private_provider_manifest.json').read_text(encoding='ascii')
+        payload=b'MANIFEST = '+repr(manifest).encode('ascii')+b'\n'
+        payload+=Path(__file__).with_name('baseline512_private_provider_remote.py').read_bytes()
     result=subprocess.run([ssh,'-o','BatchMode=yes','-o','ConnectTimeout=12','-o','StrictHostKeyChecking=yes',
                            args['host'],shlex.join(['bash','-lc',setup])],
                           input=payload,
                           capture_output=True,timeout=900)
-    log=Path('ep16-baseline-private-provider-build.green.log');log.write_bytes(result.stdout+result.stderr)
-    assert result.returncode==0,'private-provider build failed; saved '+str(log)+'; '+result.stderr.decode(errors='replace')[-1600:]
+    log=Path('ep16-baseline-private-provider-prepare.green.log');log.write_bytes(result.stdout+result.stderr)
+    assert result.returncode==0,'private-provider preparation failed; saved '+str(log)+'; '+result.stderr.decode(errors='replace')[-1600:]
     result=subprocess.run([sys.executable,str(Path(__file__).with_name('baseline512.py')),'--args-file',str(path)],
                           capture_output=True,timeout=720)
     Path('ep16-baseline-private-provider-run.green.log').write_bytes(result.stdout+result.stderr)

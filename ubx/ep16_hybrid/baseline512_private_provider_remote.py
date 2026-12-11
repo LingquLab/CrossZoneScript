@@ -61,7 +61,9 @@ def main():
     with (BUILD/'host-build.log').open('x') as log:
         subprocess.run(command,stdout=log,stderr=subprocess.STDOUT,check=True,timeout=180)
         # Seed declared device outputs after configure so building the Host target need not recompile kernels.
-        for name in names:shutil.copyfile(ROOT/'dispatch-build'/name,BUILD/name)
+        for name in names:
+            shutil.copyfile(ROOT/'dispatch-build'/name,BUILD/name)
+            shutil.copymode(ROOT/'dispatch-build'/name,BUILD/name)
         subprocess.run(['cmake','--build',str(BUILD),'--target','ubx_dispatch_hardware_ep16','-j8'],
                        stdout=log,stderr=subprocess.STDOUT,check=True,timeout=600)
     for name,sha in retained.items():assert digest(BUILD/name)==sha,'retained device/clock artifact changed: '+name
