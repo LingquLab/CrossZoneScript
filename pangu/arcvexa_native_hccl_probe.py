@@ -110,7 +110,9 @@ records=[]
 for p in sorted(r.glob('native-rank-*.json')):
  x=json.loads(p.read_text())
  if isinstance(x.get('error'),str):x['error']=x['error'][:1800]
+ if isinstance(x.get('cleanup_error'),str):x['cleanup_error']=x['cleanup_error'][:500]
  if x.get('rank') not in (0,8):
+  if isinstance(x.get('error'),str):x['error']=x['error'][:800]
   x.pop('loaded_communication_libraries',None);x.pop('global_verbs_symbols',None);x.pop('env',None)
  records.append(x)
 print('ARCVEXA_REMOTE_RESULT '+json.dumps({'records':records}))
