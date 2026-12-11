@@ -38,6 +38,7 @@ print(json.dumps(data))
 def inspect(host):
     try:
         p = subprocess.run(['ssh', '-T', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=8',
+                            '-o', 'StrictHostKeyChecking=accept-new',
                             '-p', str(PORTS[host]), host, 'python3 -'], input=INSPECT.encode(),
                            capture_output=True, timeout=35)
         return {'host': host, 'port': PORTS[host], 'exit_code': p.returncode,
