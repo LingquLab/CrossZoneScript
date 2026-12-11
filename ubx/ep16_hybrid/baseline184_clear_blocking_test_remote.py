@@ -8,7 +8,10 @@ import time
 
 TARGETS={855029:('python','7958182'),900602:('sh','8036944'),
          900603:('mpirun','8036944'),900605:('hydra_pmi_proxy','8036944'),
-         900607:('batch_send_recv','8036944'),900609:('batch_send_recv','8036944')}
+         900606:('batch_send_recv','8036944'),900607:('batch_send_recv','8036944'),
+         900608:('batch_send_recv','8036944'),900609:('batch_send_recv','8036944'),
+         900610:('batch_send_recv','8036944'),900611:('batch_send_recv','8036944'),
+         900612:('batch_send_recv','8036944'),900613:('batch_send_recv','8036944')}
 
 
 def read_pid(pid):
@@ -48,7 +51,7 @@ for pid,row in observed.items():
     arguments=[part.decode(errors='replace') for part in (directory/'cmdline').read_bytes().split(b'\0') if part]
     if pid==855029:
         assert cwd=='batchsendrecv' and any(Path(arg).name=='run_tests.py' for arg in arguments)
-    elif pid in (900607,900609):
+    elif pid in range(900606,900614):
         assert executable=='batch_send_recv_test' and cwd=='hccl_test'
     elif pid==900603:assert executable=='mpiexec.hydra' and cwd=='hccl_test'
     elif pid==900605:assert executable=='hydra_pmi_proxy' and cwd=='hccl_test'
@@ -91,7 +94,7 @@ try:
     row=read_pid(855029)
     if row is not None and row['state']!='Z':
         signal_exact(855029,signal.SIGKILL,result['signals']);save()
-    for pid in (900603,900605,900607,900609,900602):
+    for pid in (900603,900605,*range(900606,900614),900602):
         signal_exact(pid,signal.SIGTERM,result['signals']);save()
     deadline=time.monotonic()+8
     while time.monotonic()<deadline:
