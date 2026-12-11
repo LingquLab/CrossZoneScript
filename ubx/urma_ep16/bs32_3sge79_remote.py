@@ -83,6 +83,14 @@ def observe(case,build,phase):
     for row in rows:
         row['foreign_pids']=sorted(set(row['pids'])-own)
         row['own_pid_present']=expected.get(row['device']) in row['pids']
+        row['foreign_processes']=[]
+        for pid in row['foreign_pids']:
+            directory=Path('/proc')/str(pid)
+            try:
+                stat=(directory/'stat').read_text();parts=stat.rsplit(') ',1)[1].split()
+                row['foreign_processes'].append({'pid':pid,'name':stat.split(' (',1)[1].rsplit(') ',1)[0],
+                    'start':parts[19],'ppid':int(parts[1]),'executable_basename':(directory/'exe').resolve(strict=True).name})
+            except OSError:row['foreign_processes'].append({'pid':pid,'exists':False})
     clean=len(expected)==16 and all(row['valid'] and not row['foreign_pids'] and row['own_pid_present'] for row in rows)
     result={'phase':phase,'clean':clean,'worker_count':len(expected),'devices':rows,
             'sample_start_epoch_ms':start,'sample_end_epoch_ms':round(time.time()*1000),
@@ -109,7 +117,7 @@ def main():
     assert not sq_mode.exists() or sq_mode.read_text().strip()=='OFF','unexpected SQ diagnostics'
     for name in ('ubx_dispatch_hardware_ep16','ubx_dispatch_ep16.o','ubx_dispatch_round_barrier.o','ubx_clock_wait.o','ubx_clock_calibrate'):
         assert (build/name).is_file(),'incomplete retained full-suite build'
-    attempt=config.get('attempt',1);assert type(attempt) is int and attempt in ((1,2) if bs==32 else (1,))
+    attempt=config.get('attempt',1);assert type(attempt) is int and attempt in ((1,2) if bs==32 or percent==0 else (1,))
     label='bs32-full-nda0-urma-'+str(attempt) if bs==32 else 'bs512-full-nda32p5-urma-after-bs32-'+str(attempt)
     if bs==512 and percent==0:label='bs512-full-nda0-urma-bs512-control-'+str(attempt)
     case=root/label
@@ -119,6 +127,12 @@ def main():
         receipt=json.loads((root/(previous.name+'-receipt.json')).read_text())
         assert receipt['phase']=='clock calibration' and not receipt['test_passed']
         assert not list(previous.glob('rank*/worker.log')),'previous dispatch launched; inspect before starting another batch'
+    if bs==512 and percent==0 and attempt==2:
+        previous=root/'bs512-full-nda0-urma-bs512-control-1'
+        receipt=json.loads((root/(previous.name+'-receipt.json')).read_text())
+        ownership=json.loads((previous/'occupancy-initialized.json').read_text())
+        assert not receipt['test_passed'] and receipt['verified_rounds_per_rank']==[0]*16
+        assert ownership['clean'] is False,'the first control reached a clean initialized gate; inspect before retry'
     route=Path(config['rootinfo']);assert route==Path('/root/ubx-ep16-urma-79-topology/same_zone_across_4p-rootinfo.json') and route.is_file()
     clock=Path(config['clock_install']);assert str(clock).startswith('/root/ubx-')
     assert (clock/'include/tilexr_straggler.h').is_file()
@@ -154,14 +168,19 @@ def main():
         assert provenance==reference['provenance'],'artifacts or environment changed since the passing BS32 batch'
     hardware=root/'source/dispatch/dispatch-release/tests/hardware';sys.path.insert(0,str(hardware))
     import run_dispatch_ep16 as runner
-    observations={};original_arrive=runner.Gate.arrive
+    observations={};coordinator_errors=[];original_arrive=runner.Gate.arrive
     def arrive(gate,row):
         if row['phase'] in ('initialized','completed'):
             with gate.condition:
                 state=gate.pending.get(row['sequence'])
                 if state and len(state['nodes'])==15:
                     assert state['phase']==row['phase'] and gate.nodes==16
-                    observations[row['phase']]=observe(case,build,row['phase'])
+                    try:observations[row['phase']]=observe(case,build,row['phase'])
+                    except Exception as exception:
+                        path=case/('occupancy-'+row['phase']+'.json')
+                        if path.exists():observations[row['phase']]=json.loads(path.read_text())
+                        coordinator_errors.append({'phase':row['phase'],'error':type(exception).__name__+': '+str(exception)})
+                        raise
         return original_arrive(gate,row)
     runner.Gate.arrive=arrive
     original_calibrate=runner.calibrate_local;phase='clock calibration'
@@ -194,6 +213,7 @@ def main():
             'nda_provider_selection_log_count':nda_logs,
             'backend':'URMA three-SGE source payload and MEM relay'+(' plus directed three-SGE NDA' if stage_tokens else ''),
             'verified_rounds_per_rank':counts,'worker_errors':errors[:4],'occupancy_observations':observations,
+            'coordinator_errors':coordinator_errors,
             'worker_error_patterns':dict(Counter(message for row in errors for message in row['errors'])),
             'invalid_round_records':invalid_records,
             'evidence':str(case),'provenance':provenance,'fixed_wait_seconds':0}

@@ -18,7 +18,7 @@ def main():
     bs=args['bs'];percent=args.get('rdma_percent',0 if bs==32 else 32.5)
     assert (bs,percent) in ((32,0),(512,0),(512,32.5))
     assert args['revision']=='904079d14f44ad990b995f453849021d4f528d25'
-    attempt=args.get('attempt',1);assert type(attempt) is int and attempt in ((1,2) if bs==32 else (1,))
+    attempt=args.get('attempt',1);assert type(attempt) is int and attempt in ((1,2) if bs==32 or percent==0 else (1,))
     log_prefix='ep16-bs'+str(bs)+'-3sge79-'+('after-bs32-' if bs==512 else '')+'attempt'+str(attempt)
     if bs==512 and percent==0:log_prefix='ep16-bs512-3sge79-nda0-control-attempt'+str(attempt)
     assert args['rootinfo']=='/root/ubx-ep16-urma-79-topology/same_zone_across_4p-rootinfo.json'
@@ -48,7 +48,7 @@ def main():
     Path(log_prefix+'-run.green.log').write_bytes(run.stdout+run.stderr)
     if run.returncode:
         try:
-            row=json.loads(run.stdout);detail={key:row.get(key) for key in ('phase','error','verified_rounds_per_rank','worker_errors','worker_error_patterns','invalid_round_records','idle_prechecks')}
+            row=json.loads(run.stdout);detail={key:row.get(key) for key in ('phase','error','verified_rounds_per_rank','worker_errors','worker_error_patterns','coordinator_errors','invalid_round_records','idle_prechecks')}
         except (ValueError,KeyError):detail={'remote_stderr':run.stderr.decode(errors='replace')[-1800:]}
         raise RuntimeError('BS'+str(bs)+' test failed; '+json.dumps(detail,separators=(',',':')))
     row=json.loads(run.stdout);assert row['test_passed'] and row['bs']==bs and row['rdma_percent']==percent
