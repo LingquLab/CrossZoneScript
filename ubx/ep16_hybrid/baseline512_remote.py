@@ -39,11 +39,24 @@ def main():
     config=json.loads(sys.argv[1]);host=config['host']
     assert host in ('root@90.90.93.188','root@90.90.93.184')
     ROOT=Path(config['root']);CLOCK=Path(config['clock_install'])
+    BUILD=Path(config.get('build',str(ROOT/'dispatch-build')))
     attempt=int(config['attempt']);assert 1<=attempt<=99
     assert ROOT.name in ('ubx-ep16-hybrid-ccfe74629aad','ubx-ep16-urma-ccfe74629aad')
     CASE=ROOT/f'bs512-full-rdma31.5-{attempt}'
     assert (ROOT/'build-revision').read_text().strip()==REVISION
     assert (ROOT/'build-status.txt').read_text().strip()=='complete 0'
+    provenance=None
+    if config.get('private_provider_revision'):
+        assert host=='root@90.90.93.188' and attempt==13
+        assert BUILD==Path('/root/ubx-ep16-urma-3cd06b0f40d2/baseline-host-build')
+        provenance=json.loads((BUILD/'baseline-host-provenance.json').read_text())
+        assert provenance['private_provider_revision']==config['private_provider_revision']
+        assert provenance['baseline_revision']==REVISION
+        for name,digest in provenance['retained_artifacts'].items():
+            assert hashlib.sha256((BUILD/name).read_bytes()).hexdigest()==digest
+            assert hashlib.sha256((ROOT/'dispatch-build'/name).read_bytes()).hexdigest()==digest
+        assert hashlib.sha256((BUILD/'ubx_dispatch_hardware_ep16').read_bytes()).hexdigest()==provenance['host_sha256']
+    else:assert BUILD==ROOT/'dispatch-build'
     runtime_revision=config.get('runtime_revision')
     if runtime_revision:
         import subprocess
@@ -85,7 +98,7 @@ def main():
         return result
     runner.calibrate_local=calibrate
     os.environ.pop('UBX_EP16_NDA_LATE_OBSERVE',None)
-    sys.argv=[str(hardware/'run_dispatch_ep16.py'),'--build',str(ROOT/'dispatch-build'),
+    sys.argv=[str(hardware/'run_dispatch_ep16.py'),'--build',str(BUILD),
               '--case-dir',str(ROOT/'fixtures/ep16'),'--output',str(CASE),'--port',str(port),
               '--bs','512','--profile-mode','full','--warmup','10','--measured','50',
               '--clock-install',str(CLOCK),'--rdma-two-hop-percent','31.5','--nics',*nics]
@@ -112,8 +125,9 @@ def main():
             'warmup':10,'measured':50,'test_passed':passed,'phase':phase,'error':error,
             'verified_rounds_per_rank':verified,'worker_error_patterns':list(patterns)[:5],
             'clock_models':len(list((CASE/'clock-calibration').glob('local*.model'))),'evidence':str(CASE),
-            'kernel_sha256':hashlib.sha256((ROOT/'dispatch-build/ubx_dispatch_ep16.o').read_bytes()).hexdigest()}
-    result['host_sha256']=hashlib.sha256((ROOT/'dispatch-build/ubx_dispatch_hardware_ep16').read_bytes()).hexdigest()
+            'kernel_sha256':hashlib.sha256((BUILD/'ubx_dispatch_ep16.o').read_bytes()).hexdigest()}
+    result['host_sha256']=hashlib.sha256((BUILD/'ubx_dispatch_hardware_ep16').read_bytes()).hexdigest()
+    if provenance:result['private_provider_provenance']=provenance
     if runtime_revision:
         result['runtime_loader_resolution']=libraries[0]
         result['runtime_sha256']=hashlib.sha256(Path(libraries[0]).read_bytes()).hexdigest()

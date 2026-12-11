@@ -31,10 +31,16 @@ def main():
         config['runtime_root']='/root/ubx-ep16-urma-'+revision[:12]
         config['attempt']=12
         runtime=config['runtime_root']+'/runtime-install'
+    if 'private_provider_revision' in args:
+        assert 'compat_runtime_revision' not in args and args['host']=='root@90.90.93.188'
+        assert args['private_provider_revision']=='3cd06b0f40d222adcddae35a2205113fde7219be'
+        config['private_provider_revision']=args['private_provider_revision']
+        config['build']='/root/ubx-ep16-urma-3cd06b0f40d2/baseline-host-build'
+        config['attempt']=13
     win=Path(os.environ.get('WINDIR','C:/Windows'))/'System32/OpenSSH/ssh.exe'
     ssh=str(win) if win.exists() else shutil.which('ssh')
     setup='set -e\nsource '+shlex.quote(toolkit)+' >/dev/null 2>&1\n'
-    setup+='export LD_LIBRARY_PATH='+shlex.quote(runtime+'/lib:'+runtime+'/lib64:'+config['root']+'/dispatch-build')+':"${LD_LIBRARY_PATH:-}"\n'
+    setup+='export LD_LIBRARY_PATH='+shlex.quote(runtime+'/lib:'+runtime+'/lib64:'+config.get('build',config['root']+'/dispatch-build'))+':"${LD_LIBRARY_PATH:-}"\n'
     setup+='exec '+shlex.join(['python3','-',json.dumps(config,separators=(',',':'))])+'\n'
     result=subprocess.run([ssh,'-o','BatchMode=yes','-o','ConnectTimeout=12','-o','StrictHostKeyChecking=yes',args['host'],shlex.join(['bash','-lc',setup])],
                           input=Path(__file__).with_name('baseline512_remote.py').read_bytes(),capture_output=True,timeout=650)
