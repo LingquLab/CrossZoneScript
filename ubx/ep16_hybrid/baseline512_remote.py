@@ -56,7 +56,8 @@ def main():
         assert host=='root@90.90.93.184'
         assert (config['task_audit_revision'],attempt) in (
             ('b299cc8a9e0bb0a1ac936e504794dab22f64adbd',2),
-            ('5577b76027980fce523ee868e2221e62aed6a1be',3))
+            ('5577b76027980fce523ee868e2221e62aed6a1be',3),
+            ('44fd4add3bed52f91c7ef5206e0ea8efbccb60db',4))
         assert BUILD==Path('/root/ubx-ep16-task-audit-'+config['task_audit_revision'][:12]+'/host-build')
         provenance=json.loads((BUILD/'baseline-host-provenance.json').read_text())
         assert provenance['task_audit_revision']==config['task_audit_revision']

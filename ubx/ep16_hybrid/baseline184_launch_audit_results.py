@@ -5,12 +5,13 @@ from pathlib import Path
 import re
 
 ROOT=Path('/root/ubx-ep16-urma-ccfe74629aad')
-CASE=ROOT/'bs512-full-rdma31.5-3'
-provenance_path=Path('/root/ubx-ep16-task-audit-5577b7602798/host-build/baseline-host-provenance.json')
+CASE=ROOT/'bs512-full-rdma31.5-4'
+provenance_path=Path('/root/ubx-ep16-task-audit-44fd4add3bed/host-build/baseline-host-provenance.json')
 receipt_path=ROOT/(CASE.name+'-receipt.json')
 receipt=json.loads(receipt_path.read_text()) if receipt_path.exists() else None
 counts=[];matches=[];unmatched=[];query_errors=[];first=[];snapshots_seen=set()
 sync_calls=[];round0_snapshots=[];last_records=[]
+queue_errors=collections.Counter();profile_errors=collections.Counter();queue_boundary=collections.Counter();queue_examples=[];queue_count=0
 for rank in range(16):
     path=CASE/f'rank{rank}/task-launches.jsonl'
     rows=[json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
@@ -22,7 +23,20 @@ for rank in range(16):
         last_records.append(rows[-1])
     sync_calls.extend(row for row in rows if row['stage']=='warmup_sync_end')
     snapshot=CASE/f'rank{rank}/round0-sync-snapshot.json'
-    if snapshot.is_file():round0_snapshots.append(json.loads(snapshot.read_text()))
+    if snapshot.is_file():
+        captured=json.loads(snapshot.read_text())
+        for status,count in captured.get('profile_status_counts',{}).items():profile_errors[status]+=count
+        captured['bad_profile_count']=len(captured.get('bad_profiles',[]))
+        captured['bad_profile_examples']=captured.pop('bad_profiles',[])[:2]
+        round0_snapshots.append(captured)
+    queue_path=CASE/f'rank{rank}/round0-queues.json'
+    if queue_path.is_file():
+        queues=json.loads(queue_path.read_text())
+        for values in queues['rows']:
+            queue_count+=1;queue=dict(zip(queues['columns'],values));queue['rank']=rank
+            queue_errors[str(queue['error'])]+=1
+            queue_boundary[f"error{queue['error']}/cq_ready{queue['cq_ready']}/opcode{queue['cq_opcode']}"]+=1
+            if queue['error'] and len(queue_examples)<6:queue_examples.append(queue)
     pids={row['pid'] for row in rows}
     for pid in pids:
         paths=[]
@@ -54,5 +68,8 @@ summary={'collection_complete':receipt is not None and any(counts),'host':'root@
          'first_round_launches':first,'provenance':json.loads(provenance_path.read_text())}
 summary['sync_calls']=sync_calls[:48];summary['round0_sync_snapshots']=round0_snapshots
 summary['last_records']=last_records
+summary['queue_state_count']=queue_count;summary['queue_error_counts']=dict(queue_errors)
+summary['profile_status_counts']=dict(profile_errors);summary['queue_cq_boundaries']=dict(queue_boundary)
+summary['queue_error_examples']=queue_examples
 if CASE.exists():(CASE/'task-launch-audit-summary.json').write_text(json.dumps(summary))
 print(json.dumps(summary,separators=(',',':')))
