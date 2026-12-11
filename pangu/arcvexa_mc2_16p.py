@@ -39,16 +39,36 @@ def occupancy():
 '''
 
 PREFLIGHT = OCCUPANCY + r'''
+import fcntl,time
 root=pathlib.Path('/home/c00996840/ai/ArcVexa')
 e={'hostname':socket.gethostname(),'boot_id':pathlib.Path('/proc/sys/kernel/random/boot_id').read_text().strip(),'occupancy':occupancy()}
 e['source_commit']=(root/'.arcvexa/deployed-commit').read_text().strip()
+active=[];deadline=time.monotonic()+3;complete=True
+for p in pathlib.Path('/proc').iterdir():
+ if not p.name.isdecimal():continue
+ if time.monotonic()>deadline:complete=False;break
+ try:
+  if p.stat().st_uid!=os.getuid():continue
+  args=(p/'cmdline').read_bytes().replace(b'\0',b' ')
+  if str(root).encode() in args and (b'_operator' in args or b'_worker' in args):active.append(int(p.name))
+ except (OSError,ValueError):pass
+held=[];locks_free=True
+try:
+ for i in range(8):
+  path=pathlib.Path('/tmp/shmem-benchmark-npu-locks')/('npu-'+str(i)+'.lock')
+  if not path.exists():continue
+  fd=os.open(path,os.O_RDONLY);held.append(fd);fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
+except (OSError,BlockingIOError):locks_free=False
+finally:
+ for fd in held:os.close(fd)
+e['prior_process_recovery']={'matching_active_pids':active,'scan_completed':complete,'all_device_locks_available':locks_free}
 try:
  import torch,torch_npu
  e.update(torch=str(torch.__version__),torch_npu=str(torch_npu.__version__),python=sys.executable,
           dispatch_api=callable(getattr(torch_npu,'npu_moe_distribute_dispatch_v2',None)),
           combine_api=callable(getattr(torch_npu,'npu_moe_distribute_combine_v2',None)))
 except Exception as x:e['import_error']=type(x).__name__+': '+str(x)[:600]
-e['ready']=e['occupancy']['all_idle'] and e.get('dispatch_api',False) and e.get('combine_api',False) and e['source_commit']=='1003a6212d0445e991863caf7984d6c02bb4f974'
+e['ready']=complete and not active and locks_free and e['occupancy']['all_idle'] and e.get('dispatch_api',False) and e.get('combine_api',False) and e['source_commit']=='1003a6212d0445e991863caf7984d6c02bb4f974'
 print()
 print('ARCVEXA_REMOTE_RESULT '+json.dumps(e))
 '''
@@ -130,9 +150,9 @@ print('ARCVEXA_REMOTE_RESULT '+json.dumps({"ready":True}))
 def case_definition(wrapper):
     env = {'ARCVEXA_MC2_PYTHON': PYTHON, 'ARCVEXA_COMMON_PYTHON': PYTHON,
            'ARCVEXA_MC2_CANN_HOME': CANN, 'HCCL_SOCKET_IFNAME': 'ens0f0',
-           'HCCL_CONNECT_TIMEOUT': '45', 'HCCL_EXEC_TIMEOUT': '45'}
+           'HCCL_CONNECT_TIMEOUT': '120', 'HCCL_EXEC_TIMEOUT': '45'}
     return {'name': 'mc2-dispatch-16p-bf16-balanced', 'workload': 'mc2', 'operation': 'dispatch', 'mode': 'api',
-            'timeout': 120, 'hosts': [{'ssh': h, 'address': a, 'root': REMOTE_ROOT, 'python': wrapper, 'env': dict(env)}
+            'timeout': 180, 'hosts': [{'ssh': h, 'address': a, 'root': REMOTE_ROOT, 'python': wrapper, 'env': dict(env)}
                                      for h,a in zip(HOSTS,ADDRESSES)],
             'input': {'source':'synthetic','tokens_per_rank':64,'hidden_size':7168,'num_experts':64,
                       'topk':2,'dtype':'bfloat16','seed':20261211,'weights':'uniform',
@@ -194,6 +214,7 @@ def main():
     case = cases.normalize(case_definition(wrapper))
     (job/'case.json').write_text(json.dumps(case,indent=2),encoding='utf-8')
     result['input'] = case['input'];result['execution'] = case['execution']
+    result['communication']={'backend':'hccl','interface':'ens0f0','connect_timeout_seconds':120,'execute_timeout_seconds':45}
     result['npu_launch_attempted']=True
     try:
         with (job/'controller.log').open('w',encoding='utf-8') as log, contextlib.redirect_stdout(log):
