@@ -1,4 +1,5 @@
 """Read saved help and binary string descriptors; never execute an unknown vendor subcommand."""
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 from pathlib import Path
@@ -31,6 +32,31 @@ for name, path in (('hiroce5', Path('/usr/bin/hiroce5')), ('driver', module)):
     result['binaries'].append({'name': name, 'matching_string_count': len(lines),
         'counter_identifiers': counters[:64], 'other_identifiers': [line for line in identifiers if line not in counters][:24],
         'usage_lines': [line[:200] for line in lines if re.search(r'usage|--?stat|--?counter|query.*stat|show.*stat', line, re.I)][:8]})
+def read_device_counters(nic):
+    row = {'nic': nic.name, 'directories': []}
+    for relative in ('hw_counters', 'counters', 'ports/1/hw_counters', 'ports/1/counters'):
+        directory = nic / relative
+        entry = {'relative_path': relative, 'exists': directory.is_dir(), 'relevant_values': {}, 'unreadable': []}
+        if directory.is_dir():
+            fields = sorted(directory.iterdir())
+            assert len(fields) < 512
+            entry['field_count'] = len(fields)
+            for field in fields:
+                if not re.search(r'retry|retrans|resend|rnr|nak|nack|timeout|seq|drop|discard|err', field.name, re.I):
+                    continue
+                if not field.is_file():
+                    continue
+                try:
+                    value = field.read_text().strip()
+                    assert len(value) < 160
+                    entry['relevant_values'][field.name] = int(value) if value.isdecimal() else value
+                except OSError as exc:
+                    entry['unreadable'].append({'field': field.name, 'errno': exc.errno})
+        row['directories'].append(entry)
+    return row
+with ThreadPoolExecutor(max_workers=8) as pool:
+    result['sysfs_counters'] = list(pool.map(read_device_counters, sorted(Path('/sys/class/infiniband').glob('hrn5_*'))))
+result['counter_scope'] = 'current cumulative values; no failed-run attribution or delta established'
 output = json.dumps(result, separators=(',', ':'))
 assert len(output.encode()) < 20000
 (root / 'counter-interface-summary.json').write_text(output)
