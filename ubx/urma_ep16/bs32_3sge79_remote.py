@@ -1,4 +1,4 @@
-"""Run one EP16 BS32 batch on server79, with the retained three-SGE code and no NDA traffic."""
+"""Run one requested EP16 BS32 or BS512 batch on server79 with the retained three-SGE build."""
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import redirect_stdout,redirect_stderr
 from pathlib import Path
@@ -82,7 +82,9 @@ def observe(case,build,phase):
 
 
 def main():
-    config=json.loads(sys.argv[1]);assert config['host']=='root@90.90.93.79' and config['bs']==32
+    config=json.loads(sys.argv[1]);assert config['host']=='root@90.90.93.79'
+    bs=config['bs'];percent=config.get('rdma_percent',0 if bs==32 else 32.5)
+    assert (bs,percent) in ((32,0),(512,32.5))
     assert config['revision']==REVISION and socket.gethostname()=='root-79'
     root=Path('/root/ubx-ep16-urma-'+REVISION[:12]);build=root/'dispatch-build'
     assert (root/'build-revision').read_text().strip()==REVISION
@@ -96,10 +98,11 @@ def main():
     assert not sq_mode.exists() or sq_mode.read_text().strip()=='OFF','unexpected SQ diagnostics'
     for name in ('ubx_dispatch_hardware_ep16','ubx_dispatch_ep16.o','ubx_dispatch_round_barrier.o','ubx_clock_wait.o','ubx_clock_calibrate'):
         assert (build/name).is_file(),'incomplete retained full-suite build'
-    attempt=config.get('attempt',1);assert type(attempt) is int and attempt in (1,2)
-    case=root/('bs32-full-nda0-urma-'+str(attempt))
+    attempt=config.get('attempt',1);assert type(attempt) is int and attempt in ((1,2) if bs==32 else (1,))
+    label='bs32-full-nda0-urma-'+str(attempt) if bs==32 else 'bs512-full-nda32p5-urma-after-bs32-'+str(attempt)
+    case=root/label
     assert not case.exists(),'case exists; inspect saved evidence, do not replay'
-    if attempt==2:
+    if bs==32 and attempt==2:
         previous=root/'bs32-full-nda0-urma-1'
         receipt=json.loads((root/(previous.name+'-receipt.json')).read_text())
         assert receipt['phase']=='clock calibration' and not receipt['test_passed']
@@ -133,6 +136,10 @@ def main():
                 'runtime_sha256':hashlib.sha256(Path(libraries[0]).read_bytes()).hexdigest(),
                 'artifacts':{name:hashlib.sha256((build/name).read_bytes()).hexdigest() for name in
                     ('ubx_dispatch_hardware_ep16','ubx_dispatch_ep16.o','ubx_dispatch_round_barrier.o','ubx_clock_wait.o','ubx_clock_calibrate')}}
+    if bs==512:
+        reference=json.loads((root/'bs32-full-nda0-urma-2-receipt.json').read_text())
+        assert reference['test_passed'] and reference['verified_rounds_per_rank']==[60]*16
+        assert provenance==reference['provenance'],'artifacts or environment changed since the passing BS32 batch'
     hardware=root/'source/dispatch/dispatch-release/tests/hardware';sys.path.insert(0,str(hardware))
     import run_dispatch_ep16 as runner
     observations={};original_arrive=runner.Gate.arrive
@@ -151,8 +158,8 @@ def main():
         result=original_calibrate(args,nics);idle(root,case.name+'-after-calibration');phase='dispatch warmup and measured rounds';return result
     runner.calibrate_local=calibrate
     sys.argv=[str(hardware/'run_dispatch_ep16.py'),'--build',str(build),'--case-dir',str(root/'fixtures/ep16'),
-              '--output',str(case),'--port',str(port),'--bs','32','--profile-mode','full','--warmup','10','--measured','50',
-              '--clock-install',str(clock),'--rdma-two-hop-percent','0','--nics',*nics]
+              '--output',str(case),'--port',str(port),'--bs',str(bs),'--profile-mode','full','--warmup','10','--measured','50',
+              '--clock-install',str(clock),'--rdma-two-hop-percent',str(percent),'--nics',*nics]
     error=None
     with (root/(case.name+'-controller.log')).open('x') as log,redirect_stdout(log),redirect_stderr(log):
         try:runner.main()
@@ -168,9 +175,11 @@ def main():
             if hits:errors.append({'rank':rank,'errors':hits[-2:]})
     summary_path=case/'summary.json';summary=json.loads(summary_path.read_text()) if summary_path.exists() else None
     passed=error is None and bool(summary and summary.get('passed'))
-    result={'host':config['host'],'revision':REVISION,'bs':32,'ep_size':16,'attempt':attempt,'test_passed':passed,
-            'phase':phase,'error':error,'warmup':10,'measured':50,'rdma_percent':0,'nda_stage_tokens':0,
-            'nda_provider_selection_log_count':nda_logs,'backend':'URMA three-SGE source payload and MEM relay',
+    stage_tokens=0 if bs<128 or percent==0 else ((bs+3)//4)*int(percent*2)//200
+    result={'host':config['host'],'revision':REVISION,'bs':bs,'ep_size':16,'attempt':attempt,'test_passed':passed,
+            'phase':phase,'error':error,'warmup':10,'measured':50,'rdma_percent':percent,'nda_stage_tokens':stage_tokens,
+            'nda_provider_selection_log_count':nda_logs,
+            'backend':'URMA three-SGE source payload and MEM relay'+(' plus directed three-SGE NDA' if stage_tokens else ''),
             'verified_rounds_per_rank':counts,'worker_errors':errors[:4],'occupancy_observations':observations,
             'evidence':str(case),'provenance':provenance,'fixed_wait_seconds':0}
     result['idle_prechecks']={}
@@ -186,9 +195,10 @@ def main():
             'exited_pid_observations':sum(not p['exists'] for p in processes),
             'this_calibrator_observations':sum(p.get('matches_this_calibrator',False) for p in processes)}
     if passed:
-        assert counts==[60]*16 and nda_logs==0
+        assert counts==[60]*16
+        assert nda_logs==0 if bs==32 else nda_logs>=16
         assert summary['clock_aligned'] and summary['round_end_barrier'] and summary['stage_details_enabled']
-        assert (summary['bs'],summary['warmup'],summary['measured'],summary['rdma_two_hop_percent'])==(32,10,50,0)
+        assert (summary['bs'],summary['warmup'],summary['measured'],summary['rdma_two_hop_percent'])==(bs,10,50,percent)
         assert set(observations)=={'initialized','completed'} and all(row['clean'] for row in observations.values())
         scale=1e6/1e9;means=[]
         for rank in range(16):

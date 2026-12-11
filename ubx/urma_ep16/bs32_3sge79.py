@@ -1,4 +1,4 @@
-"""Build/reuse the pinned three-SGE candidate and run only BS32 on server79."""
+"""Reuse the pinned three-SGE candidate for one requested BS32 or BS512 batch on server79."""
 import argparse
 import hashlib
 import json
@@ -14,10 +14,12 @@ import tempfile
 def main():
     parser=argparse.ArgumentParser();parser.add_argument('--args-file',type=Path,required=True)
     args=json.loads(parser.parse_args().args_file.read_text(encoding='utf-8'))
-    assert args['host']=='root@90.90.93.79' and args['bs']==32
+    assert args['host']=='root@90.90.93.79'
+    bs=args['bs'];percent=args.get('rdma_percent',0 if bs==32 else 32.5)
+    assert (bs,percent) in ((32,0),(512,32.5))
     assert args['revision']=='904079d14f44ad990b995f453849021d4f528d25'
-    attempt=args.get('attempt',1);assert type(attempt) is int and attempt in (1,2)
-    log_prefix='ep16-bs32-3sge79-attempt'+str(attempt)
+    attempt=args.get('attempt',1);assert type(attempt) is int and attempt in ((1,2) if bs==32 else (1,))
+    log_prefix='ep16-bs'+str(bs)+'-3sge79-'+('after-bs32-' if bs==512 else '')+'attempt'+str(attempt)
     assert args['rootinfo']=='/root/ubx-ep16-urma-79-topology/same_zone_across_4p-rootinfo.json'
     for key in ('clock_source','clock_install'):
         assert isinstance(args[key],str) and args[key].startswith('/root/ubx-') and '..' not in Path(args[key]).parts
@@ -29,8 +31,9 @@ def main():
         staged=subprocess.run([sys.executable,str(Path(__file__).with_name('stage.py')),'--args-file',str(stage_args)],
                               capture_output=True,timeout=1800)
     Path(log_prefix+'-stage.green.log').write_bytes(staged.stdout+staged.stderr)
-    assert staged.returncode==0,'BS32 candidate build failed; inspect saved stage evidence before another action'
+    assert staged.returncode==0,'candidate build reuse failed; inspect saved stage evidence before another action'
     staged_result=json.loads(staged.stdout)
+    if bs==512:assert staged_result.get('reused'),'BS512 must reuse the binary validated by BS32'
     win=Path(os.environ.get('WINDIR','C:/Windows'))/'System32/OpenSSH/ssh.exe'
     ssh=str(win) if win.exists() else shutil.which('ssh');scp=str(win.with_name('scp.exe')) if win.exists() else shutil.which('scp')
     assert ssh and scp
@@ -46,10 +49,11 @@ def main():
         try:
             row=json.loads(run.stdout);detail={key:row.get(key) for key in ('phase','error','verified_rounds_per_rank','worker_errors','idle_prechecks')}
         except (ValueError,KeyError):detail={'remote_stderr':run.stderr.decode(errors='replace')[-1800:]}
-        raise RuntimeError('BS32 test failed; '+json.dumps(detail,separators=(',',':')))
-    row=json.loads(run.stdout);assert row['test_passed'] and row['bs']==32 and row['rdma_percent']==0
+        raise RuntimeError('BS'+str(bs)+' test failed; '+json.dumps(detail,separators=(',',':')))
+    row=json.loads(run.stdout);assert row['test_passed'] and row['bs']==bs and row['rdma_percent']==percent
     row['build_reused']=bool(staged_result.get('reused'))
-    assert row['trace'].startswith(root+'/bs32-full-nda0-urma-'+str(attempt)+'/') and row['trace'].endswith('/dispatch.last.trace.json')
+    label='bs32-full-nda0-urma-'+str(attempt) if bs==32 else 'bs512-full-nda32p5-urma-after-bs32-'+str(attempt)
+    assert row['trace'].startswith(root+'/'+label+'/') and row['trace'].endswith('/dispatch.last.trace.json')
     destination=Path(log_prefix+'-results');destination.mkdir(exist_ok=True)
     trace=destination/'dispatch.last.trace.json'
     copied=subprocess.run([scp,*options,args['host']+':'+row['trace'],str(trace)],capture_output=True,timeout=180)
