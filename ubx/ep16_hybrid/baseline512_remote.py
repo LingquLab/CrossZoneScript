@@ -1,0 +1,104 @@
+"""Run exactly one retained BS512 baseline batch, preserving its code and artifacts."""
+from contextlib import redirect_stdout, redirect_stderr
+from concurrent.futures import ThreadPoolExecutor
+import collections
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import socket
+import sys
+import time
+import traceback
+
+ROOT=Path('/root/ubx-ep16-hybrid-ccfe74629aad')
+REVISION='ccfe74629aad0a1dc612fec11df6ac2bca5269b6'
+CASE=ROOT/'bs512-full-rdma31.5-11'
+CLOCK=Path('/root/ubx-replicate4-rdma-two-groups-bs32-bc995a1-ab-188-79/clock-install')
+
+
+def occupants(device):
+    import subprocess
+    result=subprocess.run(['npu-smi','info','-t','proc-mem','-i',str(device)],capture_output=True,text=True,timeout=12)
+    assert result.returncode==0 and re.search(rf'NPU ID\s*:\s*{device}\b',result.stdout)
+    pids={int(pid) for pid in re.findall(r'Process id\s*:\s*(\d+)',result.stdout,re.I)}
+    assert pids or 'No process in device' in result.stdout,'unrecognized occupancy'
+    return pids
+
+
+def idle():
+    deadline=time.monotonic()+30;empty=0
+    while empty<2:
+        with ThreadPoolExecutor(max_workers=8) as pool:rows=list(pool.map(occupants,range(16)))
+        if any(rows):
+            empty=0
+            assert time.monotonic()<deadline,'devices occupied; baseline was not launched'
+            time.sleep(2)
+        else:empty+=1;time.sleep(.5)
+
+
+def main():
+    assert (ROOT/'build-revision').read_text().strip()==REVISION
+    assert (ROOT/'build-status.txt').read_text().strip()=='complete 0'
+    assert not CASE.exists(),'result directory already exists; do not replay'
+    idle()
+    pci_order=['0000:05:00.0','0000:35:00.0','0000:a5:00.0','0000:d5:00.0',
+               '0001:05:00.0','0001:35:00.0','0001:a5:00.0','0001:d5:00.0']
+    by_pci={(p/'device').resolve().name.lower():p.name for p in Path('/sys/class/infiniband').iterdir()}
+    nics=[by_pci[pci_order[rank//2]] for rank in range(16)]
+    port=None
+    for candidate in range(18000,46000,377):
+        try:
+            for offset in (0,23,42,64,214):
+                with socket.socket() as sock:sock.bind(('0.0.0.0',candidate+offset))
+            port=candidate;break
+        except OSError:pass
+    assert port is not None
+    hardware=ROOT/'source/dispatch/dispatch-release/tests/hardware'
+    sys.path.insert(0,str(hardware))
+    import run_dispatch_ep16 as runner
+    original=runner.calibrate_local
+    phase='clock calibration'
+    def calibrate(args,nics):
+        nonlocal phase
+        result=original(args,nics)
+        idle();phase='dispatch warmup and measured rounds'
+        return result
+    runner.calibrate_local=calibrate
+    os.environ.pop('UBX_EP16_NDA_LATE_OBSERVE',None)
+    sys.argv=[str(hardware/'run_dispatch_ep16.py'),'--build',str(ROOT/'dispatch-build'),
+              '--case-dir',str(ROOT/'fixtures/ep16'),'--output',str(CASE),'--port',str(port),
+              '--bs','512','--profile-mode','full','--warmup','10','--measured','50',
+              '--clock-install',str(CLOCK),'--rdma-two-hop-percent','31.5','--nics',*nics]
+    log=ROOT/(CASE.name+'-controller.log');error=None
+    with log.open('x') as stream,redirect_stdout(stream),redirect_stderr(stream):
+        try:runner.main()
+        except Exception as exc:error=type(exc).__name__+': '+str(exc);traceback.print_exc()
+    patterns=collections.Counter();verified=[]
+    for rank in range(16):
+        directory=CASE/f'rank{rank}';worker=directory/'worker.log';records=directory/'rounds.jsonl'
+        if worker.exists():
+            hits=[line.strip()[:240] for line in worker.read_text(errors='replace').splitlines()
+                  if re.search(r'error|failed|timeout|mismatch|unsupported|invalid|open EP16 NDA provider',line,re.I)]
+            patterns.update(hits[-2:])
+        verified.append(sum(bool(json.loads(line).get('verified')) for line in records.read_text().splitlines()) if records.exists() else 0)
+    summary_path=CASE/'summary.json';summary=json.loads(summary_path.read_text()) if summary_path.exists() else None
+    passed=error is None and bool(summary and summary.get('passed'))
+    if passed:
+        assert summary['clock_aligned'] and summary['round_end_barrier'] and summary['stage_details_enabled']
+        assert (summary['bs'],summary['warmup'],summary['measured'],summary['rdma_two_hop_percent'])==(512,10,50,31.5)
+        assert verified==[60]*16
+    result={'revision':REVISION,'host':'root@90.90.93.188','bs':512,'rdma_percent':31.5,
+            'warmup':10,'measured':50,'test_passed':passed,'phase':phase,'error':error,
+            'verified_rounds_per_rank':verified,'worker_error_patterns':list(patterns)[:5],
+            'clock_models':len(list((CASE/'clock-calibration').glob('local*.model'))),'evidence':str(CASE),
+            'kernel_sha256':hashlib.sha256((ROOT/'dispatch-build/ubx_dispatch_ep16.o').read_bytes()).hexdigest()}
+    if summary:
+        result['timing']={k:summary.get(k) for k in ('rank_mean_us','round_rank_max_mean_us','round_rank_max_p95_us')}
+    (ROOT/(CASE.name+'-receipt.json')).write_text(json.dumps(result))
+    print(json.dumps(result,separators=(',',':')))
+    return 0 if passed else 10
+
+
+if __name__=='__main__':raise SystemExit(main())
