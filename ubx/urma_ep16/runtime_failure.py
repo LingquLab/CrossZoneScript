@@ -8,7 +8,7 @@ root=pathlib.Path(sys.argv[1]);revision=sys.argv[2];attempt=int(sys.argv[3])
 assert (root/'build-revision').read_text().strip()==revision
 percent=float(sys.argv[4]);tag='32p5' if percent==32.5 else '0'
 label=sys.argv[5] if len(sys.argv)>5 else 'bs512-full-nda'+tag+'-urma-'+str(attempt)
-assert re.fullmatch(r'bs512-full-(?:nda(?:0|32p5)-urma|rdma31\.5)-[0-9]+',label)
+assert re.fullmatch(r'bs512-full-(?:nda(?:0|32p5)-urma|rdma31\.5(?:-server79)?)-[0-9]+',label)
 case=root/label
 workers=[];timestamps=[];worker_mtimes=[];pids=set();pattern=re.compile(r'507046|error|exception|fault|timeout|failed|overflow|illegal|assert',re.I)
 def clean(line):
@@ -24,13 +24,19 @@ for path in sorted(case.glob('rank*/worker.log')):
   if found:
    timestamps.append(datetime.datetime.strptime(' '.join(found.groups()),'%Y-%m-%d %H:%M:%S').timestamp());break
  for found in re.findall(r'\bPID[:= ]+(\d+)', '\n'.join(lines),re.I):pids.add(found)
+ownership=case/'occupancy-initialized.json'
+if ownership.is_file() and ownership.stat().st_size<65536:
+ observed=json.loads(ownership.read_text())
+ if observed.get('clean') and observed.get('worker_count')==16:
+  pids.update(str(pid) for row in observed['devices'] for pid in row['pids'])
 if not timestamps:timestamps=[(case/'rank8/worker.log').stat().st_mtime-600]
 since=min(timestamps)-10;until=max(worker_mtimes)+15 if worker_mtimes else max(timestamps)+660
 folders=[pathlib.Path('/root/ascend/log/run/plog'),pathlib.Path('/root/ascend/log/debug/plog')]
 candidates=[]
 for folder in folders:
  if not folder.is_dir():continue
- for path in itertools.islice(folder.glob('*.log'),1024):
+ paths=(path for pid in sorted(pids) for path in itertools.islice(folder.glob('plog-'+pid+'_*.log'),8)) if pids else itertools.islice(folder.glob('*.log'),1024)
+ for path in paths:
   if path.is_file() and since<=path.stat().st_mtime<=until:
    candidates.append(path)
 selected_logs=[]
@@ -51,7 +57,15 @@ ordered=sorted(selected_logs,key=lambda row:row['priority'],reverse=True)
 summary['matching_worker_plogs']=len(ordered)
 for index,row in enumerate(ordered[:2]):
  summary['plogs'].append(dict(file=row['file'],error_count=len(row['errors']),errors=row['errors'][:(8 if index==0 else 2)],kernel_evidence=row['kernel_evidence'][-4:]))
-text=json.dumps(summary,separators=(',',':'));assert len(text.encode())<5200
+all_workers=len(sys.argv)>6 and sys.argv[6]=='all'
+if all_workers:
+ summary['worker_errors']=[{'rank':row['rank'],'errors':[line[:240] for line in row['errors'][-2:]]} for row in workers]
+ receipt=root/(label+'-receipt.json')
+ if receipt.is_file():
+  saved=json.loads(receipt.read_text())
+  summary['receipt']={key:saved.get(key) for key in ('phase','error','verified_rounds_per_rank','calibration','occupancy_observations','provenance')}
+ summary['worker_pid_count']=len(pids)
+text=json.dumps(summary,separators=(',',':'));assert len(text.encode())<(22000 if all_workers else 5200)
 print(text)
 '''
 
@@ -67,9 +81,12 @@ def main():
  root='/root/ubx-ep16-urma-'+revision[:12]
  command=['python3','-',root,revision,str(attempt),str(percent)]
  if 'case_label' in args:command.append(args['case_label'])
+ if args.get('all_workers'):
+  assert 'case_label' in args
+  command.append('all')
  result=subprocess.run([ssh,'-o','BatchMode=yes','-o','ConnectTimeout=12','-o','StrictHostKeyChecking=yes',host,
   shlex.join(command)],input=REMOTE.encode(),capture_output=True,timeout=75)
- Path('urma-runtime-failure.green.log').write_bytes(result.stdout+result.stderr)
+ Path('urma-runtime-failure-'+revision[:7]+'-'+str(attempt)+'.green.log').write_bytes(result.stdout+result.stderr)
  assert result.returncode==0,'runtime evidence read failed; saved green log'
  print(json.dumps(json.loads(result.stdout),separators=(',',':')))
 
