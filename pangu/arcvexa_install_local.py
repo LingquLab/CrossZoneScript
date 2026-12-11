@@ -98,11 +98,21 @@ def deploy(host):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--args-file', type=Path, help='Bridge 参数文件；无额外参数')
-    parser.parse_args()
+    parser.add_argument('--hosts', nargs='+', choices=HOSTS, default=list(HOSTS),
+                        help='部署目标，默认 ma-0 ma-1 ma-2；可显式指定已恢复登录的节点')
+    args = parser.parse_args()
+    selected = args.hosts
+    if args.args_file:
+        fields = json.loads(args.args_file.read_text(encoding='utf-8'))
+        assert isinstance(fields, dict) and not set(fields) - {'hosts'}, 'Unsupported deployment arguments'
+        selected = fields.get('hosts', selected)
+    assert isinstance(selected, list) and selected and len(set(selected)) == len(selected), 'Invalid host list'
+    assert all(host in HOSTS for host in selected), 'Deployment host outside authorized set'
     assert ARCHIVE.is_file() and hashlib.sha256(ARCHIVE.read_bytes()).hexdigest() == SHA, 'Green PC archive missing or changed'
     with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
-        results = list(pool.map(deploy, HOSTS))
-    result = {'hosts': results, 'all_deployed': all(r['status'] == 'deployed' for r in results),
+        results = list(pool.map(deploy, selected))
+    result = {'selected_hosts': selected, 'hosts': results,
+              'all_selected_deployed': all(r['status'] == 'deployed' for r in results),
               'workloads_launched': False, 'servers_downloaded': False}
     (ARCHIVE.parent / 'deployment-result.json').write_text(json.dumps(result, indent=2), encoding='utf-8')
     print(json.dumps(result))
