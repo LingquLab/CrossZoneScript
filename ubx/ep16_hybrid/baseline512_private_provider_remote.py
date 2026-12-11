@@ -17,6 +17,20 @@ RUNTIME=Path('/root/ubx-replicate4-rdma-two-groups-bs32-bc995a1-ab-188-79/runtim
 def digest(path):return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+def verify_source(path,sha,line_endings):
+    data=path.read_bytes()
+    if hashlib.sha256(data).hexdigest()==sha:return
+    # Git on Windows can export CRLF for text without an explicit eol attribute.
+    # Accept only this exact text conversion; binary fixtures remain byte-exact.
+    text=(path.suffix in {'.md','.h','.cpp','.json','.py','.html','.txt','.cmake','.profiling'} or
+          path.name in {'.gitattributes','CMakeLists.txt'})
+    if text and b'\0' not in data:
+        data.decode('utf-8')
+        if hashlib.sha256(data.replace(b'\r\n',b'\n')).hexdigest()==sha:
+            line_endings.append(str(path));return
+    raise AssertionError('source content mismatch: '+str(path)+'; sha256='+hashlib.sha256(data).hexdigest())
+
+
 def main():
     assert (ROOT/'build-revision').read_text().strip()==BASE
     assert (ROOT/'build-status.txt').read_text().strip()=='complete 0'
@@ -24,11 +38,12 @@ def main():
     assert (CANDIDATE/'build-status.txt').read_text().strip()=='complete 0'
     assert (CANDIDATE/'build-mode').read_text().strip()=='runtime'
     expected=json.loads(MANIFEST)
+    line_endings=[]
     for name,sha in expected['baseline_dispatch'].items():
-        assert digest(SOURCE/name)==sha,'candidate baseline source mismatch: '+name
-        assert digest(ROOT/'source'/name)==sha,'retained baseline source mismatch: '+name
+        verify_source(SOURCE/name,sha,line_endings)
+        verify_source(ROOT/'source'/name,sha,line_endings)
     for name,sha in expected['provider'].items():
-        assert digest(SOURCE/name)==sha,'provider source mismatch: '+name
+        verify_source(SOURCE/name,sha,line_endings)
     # Exclusive directory creation prevents replay over an earlier build or test.
     BUILD.mkdir()
     command=['cmake','-S',str(SOURCE/'dispatch/dispatch-release'),'-B',str(BUILD),
@@ -57,6 +72,7 @@ def main():
     assert not any('not found' in line for line in linked.stdout.splitlines()),'unresolved Host dependency'
     provenance={'baseline_revision':BASE,'private_provider_revision':PROVIDER,
                 'baseline_source_files_checked':len(expected['baseline_dispatch']),
+                'line_ending_only_file_count':len(line_endings),'line_ending_only_examples':line_endings[:6],
                 'provider_source_hashes':expected['provider'],'retained_artifacts':retained,
                 'host_sha256':digest(BUILD/'ubx_dispatch_hardware_ep16'),
                 'runtime_loader_resolution':libraries[0],'runtime_sha256':digest(Path(libraries[0]))}
