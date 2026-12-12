@@ -256,7 +256,7 @@ VERIFY_HEADER = r"""import hashlib, sys
 from pathlib import Path
 
 root = Path('deep_gemm/include/deep_gemm')
-for name, expected in zip(('mega_moe.hpp', 'simd/mega_moe.hpp'), sys.argv[1:]):
+for name, expected in zip(('mega_moe.hpp', 'simd/mega_moe.hpp', 'scheduler/mega_moe.hpp'), sys.argv[1:]):
     header = (root / name).read_bytes()
     digest = hashlib.sha256(header.replace(b'\r\n', b'\n')).hexdigest()
     if digest != expected:
@@ -299,6 +299,10 @@ def sample(kind, pct, bs, label=None, checkout=None, candidate_cache=None, kerne
                 simd_digest = cfg["simd_headers"][kernel_sha256]
                 assert re.fullmatch(r"[0-9a-f]{64}", simd_digest)
                 digests.append(simd_digest)
+                if "scheduler_headers" in cfg:
+                    scheduler_digest = cfg["scheduler_headers"][kernel_sha256]
+                    assert re.fullmatch(r"[0-9a-f]{64}", scheduler_digest)
+                    digests.append(scheduler_digest)
             verify = shlex.join([cfg["python"], "-c", VERIFY_HEADER, *digests])
         log = output + "/worker.log"
         phase = shlex.join([cfg["python"], "-c", WORKER_PHASE, log])

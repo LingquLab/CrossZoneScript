@@ -103,8 +103,11 @@ def run(cluster, directory, plan_factory=make_plan, predecessor="ep64-prefetch-2
             if min(result["outer"]["gain_us"].values()) >= 2:
                 skew = measure("skew", [dict(candidate, kind="check", routing="skew", bs=[32, 64, 128])])
                 result["skew_correctness"] = skew["correctness"]
-    timers = measure("timers", [dict(c, kind="timer", bs=[64]) for c in screen.get("timer_routes", (historical, candidate))])
+    timer_cases = [dict(c, kind="timer", bs=[64]) for c in screen.get("timer_routes", (historical, candidate))]
+    timers = measure("timers", timer_cases + screen.get("diagnostic_latency", []))
     result["timers_bs64"] = timers["timer"]
+    if timers.get("latency_us"):
+        result["diagnostic_latency_us"] = timers["latency_us"]
     print(json.dumps(result))
 
 

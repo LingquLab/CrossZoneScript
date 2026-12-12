@@ -15,7 +15,7 @@ def read_rank(path, rank):
     opener = gzip.open if path.suffix == ".gz" else open
     families = {"KERNEL_TIMING", "AIC_GMM2_ISSUE", "AIV_SHARED_GMM2_WAIT",
                 "AIV_COMBINE_BLOCK", "AIV_COMBINE_URMA_SEND", "AIV_COMBINE_CQE_WAIT",
-                "AIV_COMBINE_MTE_DRAIN", "AIV_FINAL_REDUCE_POLL", "AIV_REDUCE_ISSUE"}
+                "AIV_COMBINE_MTE_DRAIN", "AIV_FINAL_REDUCE_POLL", "AIV_REDUCE_ISSUE", "AIV1_SCHED_POLL"}
     with opener(path, "rt", newline="") as stream:
         for row in csv.DictReader(stream):
             assert int(row["rank"]) == rank
@@ -34,9 +34,17 @@ def read_rank(path, rank):
 def core_metrics(events):
     result = {}
     kernel = [window for (family, _), windows in events.items() if family == "KERNEL_TIMING" for window in windows]
+    sends = events.get(("AIV_COMBINE_URMA_SEND", "AIV1"), []) + events.get(("AIV_COMBINE_BLOCK", "AIV1"), [])
     if kernel:
         origin = min(start for start, _ in kernel)
         result["core_span"] = max(end for _, end in kernel) - origin
+        if sends:
+            first_send = min(start for start, _ in sends)
+            result["first_send_from_core_start"] = first_send - origin
+            result["last_submit_from_core_start"] = max(end for _, end in sends) - origin
+            polls = events.get(("AIV1_SCHED_POLL", "AIV1"), [])
+            result["sched_poll_before_first_send_AIV1"] = sum(
+                max(0, min(end, first_send) - max(start, origin)) for start, end in polls)
         for family, lane, key in (("AIC_GMM2_ISSUE", "AIC", "last_gmm2_issue"),
                                   ("AIV_SHARED_GMM2_WAIT", "AIV1", "last_shared_credit")):
             marks = events.get((family, lane), [])
@@ -53,14 +61,10 @@ def core_metrics(events):
             result["poll_start_to_first_issue_" + lane] = first - min(begin for begin, _ in polls)
         if lane != "AIV1" or not issues:
             continue
-        sends = events.get(("AIV_COMBINE_URMA_SEND", lane), []) + events.get(("AIV_COMBINE_BLOCK", lane), [])
         if sends:
             last = max(end for _, end in sends)
             result["last_submit_to_first_issue_AIV1"] = first - last
             result["last_submit_to_poll_end_AIV1"] = max(end for _, end in polls) - last
-            if kernel:
-                result["first_send_from_core_start"] = min(begin for begin, _ in sends) - origin
-                result["last_submit_from_core_start"] = last - origin
             credits = events.get(("AIV_SHARED_GMM2_WAIT", lane), [])
             if credits:
                 result["last_shared_credit_minus_last_submit_AIV1"] = max(end for _, end in credits) - last
