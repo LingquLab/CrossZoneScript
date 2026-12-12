@@ -1,0 +1,74 @@
+"""固定候选下BS1024 URMA Dispatch+URMA6 Combine full探针；不重跑失败MTE Combine。"""
+import argparse
+import contextlib
+import hashlib
+import json
+from pathlib import Path
+import time
+
+from run_full_statistics_diagnostic import TEMPLATE_SHA,SDK_COMMIT,SDK_LIBRARY_SHA,DEADLINE
+
+WORKER_SHA='bd90ee2726ef89a03720dd96750786df8573554ef2c034ec2ac526bca3606ac4'
+CANDIDATE='718e93f0fdfb5ff2d759bb2463849f94593a6a0a'
+
+
+def main():
+    parser=argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--args-file',type=Path,required=True,help='显式JSON；preflight_only默认false，true只读CPU预检；固定BS1024/T0/T1/C1、URMA6、09:30截止')
+    args=parser.parse_args();config=json.loads(args.args_file.read_text(encoding='utf-8'))
+    assert config.get('deadline_epoch',DEADLINE)==DEADLINE
+    output=args.args_file.resolve().parent;runs=Path.cwd()/'runs'
+    previous=json.loads((runs/'pr3-pod2-sized-dispatch-stage-isolation-20261213/4/execution/sized-stage-summary.json').read_text(encoding='utf-8'))
+    assert previous['status']=='PASS' and previous['op_mode']=='dispatch-combine' and previous['transport']=='urma6' and previous['cleanup_confirmed']
+    assert previous['candidate']==CANDIDATE and previous['sdk_commit']==SDK_COMMIT
+    source=(runs/'pr3-pod2-sized-dispatch-regression-20261213/1/execution/script.py').read_text(encoding='utf-8')
+    assert hashlib.sha256(source.encode()).hexdigest()==TEMPLATE_SHA
+    marker="requested=dict(backend='tilexr',transport='mte',trial='R1'";assert source.count(marker)==1
+    setup=dict(__name__='sized_urma_full_setup',__file__=str(output/'setup.py'))
+    exec(compile(source[:source.index(marker)],'verified-sized-setup','exec'),setup)
+    sdk=setup['sdk'];assert sdk['sdk_commit']==SDK_COMMIT and sdk['sdk_library_sha256']==SDK_LIBRARY_SHA
+    payload=setup['PAYLOAD'];assert hashlib.sha256(payload['worker'].encode()).hexdigest()==WORKER_SHA
+    host=payload['host'];assert host.count('seconds=min(1800,')==1
+    payload['host']=host.replace('seconds=min(1800,','seconds=min(600,')
+    compile(payload['host'],'urma-full-host','exec');compile(setup['controller'],'urma-full-controller','exec')
+    if config.get('preflight_only',False):
+        print(json.dumps(dict(status='PASS',purpose='sized-urma-full-preflight',worker_sha256=WORKER_SHA,
+            expected_workspace_bytes=setup['expected_workspace'],sdk_commit=SDK_COMMIT,host_adaptation='PASS',
+            npu_workloads_started=False,host_commands_run=False)),flush=True)
+        return
+    assert time.time()<DEADLINE-360,'deadline too close; do not launch'
+    phase=output/'R1';phase.mkdir()
+    requested=dict(backend='tilexr',transport='urma6',trial='R1',dispatch_urma_write=True,batches=[1024],deadline_epoch=DEADLINE,
+        expected_workspace=setup['expected_workspace'],**{k:sdk[k] for k in ('sdk_commit','sdk_library_sha256','test_source_commit','host_publish_dir')})
+    (output/'phase-status.json').write_text(json.dumps(dict(stage='running',mode='full',transport='urma6',dispatch_urma_write=True))+'\n',encoding='utf-8')
+    namespace=dict(__name__='sized_urma_full_window',__file__=str(phase/'script.py'),PAYLOAD=payload,REQUESTED=requested)
+    exec(compile(setup['controller'],'urma-full-controller','exec'),namespace)
+    with (phase/'coordinator.log').open('w',encoding='utf-8') as log,contextlib.redirect_stdout(log):namespace['main']()
+    window=json.loads((phase/'full-window-summary.json').read_text(encoding='utf-8'))
+    assert window['status']=='PASS' and len(window['cases'])==2 and window['worker_sha256']==WORKER_SHA and window['candidate']==CANDIDATE
+    from direct_ssh import DirectSSH
+    from session_ssh import HELPER
+    from deploy_four_direct import remote_script
+    verify="""import json
+from pathlib import Path
+root=Path(CONTROL);native=Path('/share/c00996840/ai/DeepGEMM-Ascend/pr3-green64-20261212/work/runs/ep32-perf-full-mte-A1-bdcb18463a')
+baseline=json.loads((native/'summary.json').read_text());assert baseline['status']=='PASS' and baseline['candidate']=='718e93f0fdfb5ff2d759bb2463849f94593a6a0a' and baseline['backend']=='native' and baseline['transport']=='mte' and baseline['world_size']==32
+actual=json.loads((root/'output-hashes.json').read_text());expected=json.loads((native/'output-hashes.json').read_text())
+assert len(actual)==2 and all(actual[k]==expected[k] for k in actual),'native MTE mathematical output reference mismatch'
+for node in range(4):
+ row=json.loads((root/f'node{node}-result.json').read_text());assert row['status']=='PASS' and row['cleanup_confirmed'] and row['cases_verified']==2 and row['ranks_verified']==8
+ assert all(v=='idle' for v in row['occupancy_after'].values())
+print(json.dumps(dict(native_mte_output_sha256_match=True,cleanup_confirmed=True)))
+"""
+    with DirectSSH(output/'reference-logs',HELPER) as ssh:proof=ssh.run('7.248.102.65',remote_script(verify,'CONTROL='+repr(window['control_dir'])+'\n'),'verify-full-urma6-output',timeout=45)
+    assert proof.get('native_mte_output_sha256_match') and proof.get('cleanup_confirmed'),proof
+    report=dict(status='PASS',world_size=32,op_mode='full',dispatch_urma_write=True,transport='urma6',bs=1024,timers=[0,1],clock=1,
+        align_mode='at-first',candidate=CANDIDATE,sdk_commit=SDK_COMMIT,worker_sha256=WORKER_SHA,control_dir=window['control_dir'],
+        native_mte_output_sha256_match=True,cleanup_confirmed=True,formal_abba_completed=False,root_cause_closed=False,
+        statistics_policy='original full measurement passes stats=None; no diagnostic monkeypatch',
+        scope='BS1024 only; Native MTE output reference, no Native same-Dispatch-algorithm performance pairing')
+    (output/'sized-urma-full-summary.json').write_text(json.dumps(report,indent=2)+'\n',encoding='utf-8')
+    (output/'phase-status.json').write_text(json.dumps(report)+'\n',encoding='utf-8');print(json.dumps(report),flush=True)
+
+
+if __name__=='__main__':main()
