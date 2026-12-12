@@ -34,11 +34,19 @@ def adapt_host(host,sdk):
 
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--args-file',type=Path,required=True,help='显式JSON：op_mode=dispatch/no-combine/dispatch-combine；preflight_only默认false，true仅CPU预检；固定BS1024/T0/T1/C1，09:30截止')
+    parser.add_argument('--args-file',type=Path,required=True,help='显式JSON：op_mode=dispatch/no-combine/dispatch-combine；transport默认mte，dispatch-combine可显式urma6；preflight_only默认false，true仅CPU预检；固定BS1024/T0/T1/C1，09:30截止')
     args=parser.parse_args();config=json.loads(args.args_file.read_text(encoding='utf-8'))
     mode=config.get('op_mode','dispatch');assert mode in ('dispatch','no-combine','dispatch-combine')
+    transport=config.get('transport','mte');assert transport in ('mte','urma6')
+    assert transport=='mte' or mode=='dispatch-combine'
     assert config.get('deadline_epoch',DEADLINE)==DEADLINE
     output=args.args_file.resolve().parent;runs=Path.cwd()/'runs'
+    if transport=='urma6':
+        failed=runs/'pr3-pod2-sized-dispatch-stage-isolation-20261213/3/execution/dispatch-combine'
+        failed_config=json.loads((failed/'active-window.json').read_text(encoding='utf-8'))
+        failed_nodes=json.loads((failed/'nodes.json').read_text(encoding='utf-8'))['nodes']
+        assert failed_config['run_id']=='ep32-perf-dispatch-combine-mte-R1-0f5b785ccb'
+        assert len(failed_nodes)==4 and all(n['status']=='FAIL' and n['exit_code']==1 and n['cleanup_confirmed'] is False for n in failed_nodes)
     if mode!='dispatch':
         required_iteration,required_mode=(1,'dispatch') if mode=='no-combine' else (2,'no-combine')
         passed=json.loads((runs/f'pr3-pod2-sized-dispatch-stage-isolation-20261213/{required_iteration}/execution/sized-stage-summary.json').read_text(encoding='utf-8'))
@@ -67,13 +75,13 @@ def main():
     payload=setup['PAYLOAD'];payload['host']=adapt_host(payload['host'],sdk)
     compile(payload['host'],'sized-stage-host','exec');compile(setup['controller'],'sized-stage-controller','exec')
     if config.get('preflight_only',False):
-        print(json.dumps(dict(status='PASS',purpose='sized-dispatch-stage-preflight',op_mode=mode,worker_sha256=WORKER_SHA,
+        print(json.dumps(dict(status='PASS',purpose='sized-dispatch-stage-preflight',op_mode=mode,transport=transport,worker_sha256=WORKER_SHA,
             expected_workspace_bytes=workspace,sdk_commit=SDK_COMMIT,host_adaptation='PASS',npu_workloads_started=False,host_commands_run=False)),flush=True)
         return
     assert time.time()<DEADLINE-360,'deadline too close; do not launch'
     phase=output/mode;phase.mkdir()
     stages={'dispatch':['dispatch'],'no-combine':['dispatch','gmm'],'dispatch-combine':['dispatch','combine']}[mode]
-    requested=dict(backend='tilexr',transport='mte',trial='R1',mode=mode,stages=stages,
+    requested=dict(backend='tilexr',transport=transport,trial='R1',mode=mode,stages=stages,
         dispatch_urma_write=True,batches=[1024],deadline_epoch=DEADLINE,expected_workspace=workspace,
         **{k:sdk[k] for k in ('sdk_commit','sdk_library_sha256','test_source_commit','host_publish_dir')})
     (output/'phase-status.json').write_text(json.dumps(dict(stage='running',mode=mode,dispatch_urma_write=True))+'\n',encoding='utf-8')
@@ -82,7 +90,7 @@ def main():
     with (phase/'coordinator.log').open('w',encoding='utf-8') as log,contextlib.redirect_stdout(log):namespace['main']()
     window=json.loads((phase/'mode-window-summary.json').read_text(encoding='utf-8'))
     assert window['status']=='PASS' and len(window['cases'])==2 and window['worker_sha256']==WORKER_SHA and window['candidate']==CANDIDATE
-    report=dict(status='PASS',world_size=32,op_mode=mode,dispatch_urma_write=True,bs=1024,timers=[0,1],clock=1,
+    report=dict(status='PASS',world_size=32,op_mode=mode,transport=transport,dispatch_urma_write=True,bs=1024,timers=[0,1],clock=1,
         align_mode='at-first',candidate=CANDIDATE,sdk_commit=SDK_COMMIT,worker_sha256=WORKER_SHA,
         control_dir=window['control_dir'],cleanup_confirmed=True,formal_abba_completed=False,root_cause_closed=False,
         preparation='Each correctness seed and first replay preparation still runs full with statistics enabled outside event',
