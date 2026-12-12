@@ -192,6 +192,9 @@ for n, batch in enumerate(map(int,batches),1):
             assert starts and ends
             group[r]={'rank':r,'span_us':(max(ends)-min(starts))/1000,'max_core_sum_us':{family:round(max((v for (f,_,_),v in lanes.items() if f==family),default=0),3) for family in sorted(selected)}}
             group[r]['rows']=dict(rows)
+            traffic = Path(str(prefix) + '_combine_traffic.json')
+            if traffic.is_file():
+                group[r]['traffic'] = json.loads(traffic.read_text())
             group[r]['last_end_us']={label:round((b-min(starts))/1000,3) for label,b in last.items()}
             group[r]['last_reduce_start_us']={label:round((a-min(starts))/1000,3) for label,a in reduce_starts.items()}
             trace=Path(str(prefix)+'_timer.json')
@@ -209,8 +212,8 @@ print(json.dumps(answer))
 """
 
 def worker_args(kind, pct, bs, output, routing="balanced"):
-    if routing != "balanced" and (kind != "check" or routing not in ("skew", "uniform")):
-        raise ValueError("The latency and timer comparison uses balanced routing")
+    if routing not in ("balanced", "skew", "uniform"):
+        raise ValueError(f"Unknown routing mode: {routing}")
     argv = [cfg["python"],"tests/test_mega_moe.py","--num-processes","8","--hidden","5120","--intermediate-hidden","2304",
             "--num-experts","384","--num-topk","6","--num-shared-experts","1","--activation-clamp","10","--routing",routing,
             "--low-latency","1","--clock-align","1","--num-tokens",*map(str,bs)]
@@ -259,6 +262,23 @@ for name, expected in zip(('mega_moe.hpp', 'simd/mega_moe.hpp'), sys.argv[1:]):
         raise SystemExit(f'{name} verification failed: expected {expected}, got {digest}')
 """
 
+TIMER_TRAFFIC_DRIVER = r"""from pathlib import Path
+import sys
+driver = Path(sys.argv[1]).read_text(encoding='utf-8')
+anchor = '                        count = export_trace(timer.cpu().numpy(), trace_dir, rank=rank, clock_alignment=alignment)'
+if driver.count(anchor) != 1:
+    raise ValueError('Cannot locate timer export in the pinned benchmark driver')
+capture = '''
+                        counts = case.buffer.expert_recv_count.cpu()
+                        total_rows = int(counts.sum())
+                        self_rows = int(counts[rank].sum())
+                        (trace_dir / f'rank{rank:04d}_combine_traffic.json').write_text(json.dumps(dict(
+                            rank=rank, routing=args.routing, total_rows=total_rows, self_rows=self_rows,
+                            row_bytes=2 * case.buffer.hidden)), encoding='utf-8')
+'''
+Path(sys.argv[2]).write_text(driver.replace(anchor, anchor + capture), encoding='utf-8')
+"""
+
 def sample(kind, pct, bs, label=None, checkout=None, candidate_cache=None, kernel_sha256=None, routing="balanced"):
     label = label or ("upstream" if pct is None else "mte"+str(pct))
     tag = kind+"-"+label
@@ -281,9 +301,17 @@ def sample(kind, pct, bs, label=None, checkout=None, candidate_cache=None, kerne
             verify = shlex.join([cfg["python"], "-c", VERIFY_HEADER, *digests])
         log = output + "/worker.log"
         phase = shlex.join([cfg["python"], "-c", WORKER_PHASE, log])
-        command = "\n".join(["set -e","cd "+q(where),runtime_env,verify,env,"export PYTHONUNBUFFERED=1","mkdir -p "+q(output),
+        launch = shlex.join(args)
+        prepare_driver = ":"
+        if kind == "timer":
+            # Keep __file__ next to the original driver's resources for spawned workers.
+            prepare_driver = "\n".join(["timer_driver=$(mktemp tests/ep64_traffic_XXXXXXXX.py)",
+                                        """trap 'rm -f -- "$timer_driver"' EXIT""",
+                                        shlex.join([args[0], "-c", TIMER_TRAFFIC_DRIVER, args[1]]) + ' "$timer_driver"'])
+            launch = q(args[0]) + ' "$timer_driver" ' + shlex.join(args[2:])
+        command = "\n".join(["set -e","cd "+q(where),runtime_env,verify,env,"export PYTHONUNBUFFERED=1","mkdir -p "+q(output),prepare_driver,
                             "started=$(date +%s)",
-                            "timeout -k 18 2100 "+shlex.join(args)+" >"+q(log)+" 2>&1 || { rc=$?; "+phase+' "$rc" "$started"; tail -35 '+q(log)+'; exit "$rc"; }'])
+                            "timeout -k 18 2100 "+launch+" >"+q(log)+" 2>&1 || { rc=$?; "+phase+' "$rc" "$started"; tail -35 '+q(log)+'; exit "$rc"; }'])
         if kind == "check" or (kind == "latency" and cfg.get("check_before_timing")):
             command += "\n" + "test \"$(grep -Ec '(^|[[:space:]])PASS[[:space:]]*$' "+q(log)+")\" -eq "+str(len(bs))
         if kind!="check":
@@ -294,10 +322,10 @@ def sample(kind, pct, bs, label=None, checkout=None, candidate_cache=None, kerne
     if kind == "check" or (kind == "latency" and cfg.get("check_before_timing")):
         st["correctness"][label]={"reference":"DeepEP + grouped GEMMs", "ranks":len(hosts)*8,"bs":bs,"routing":routing}
     if kind != "check":
-        st["timer" if kind=="timer" else "latency_us"][label]=summarize(kind,bs,outputs)
+        st["timer" if kind=="timer" else "latency_us"][label]=summarize(kind,bs,outputs,routing,require_traffic=kind=="timer")
     record("finished:"+tag,bs)
 
-def summarize(kind, bs, outputs):
+def summarize(kind, bs, outputs, routing="balanced", require_traffic=False):
     reports=[json.loads(t.strip().splitlines()[-1]) for t in outputs]
     stats={}
     for b in bs:
@@ -305,26 +333,43 @@ def summarize(kind, bs, outputs):
         assert sorted(ranks)==list(range(len(hosts)*8))
         if kind=="timer":
             slow=max(ranks.values(),key=lambda v:v["span_us"])
-            stats[b]={key:value for key,value in slow.items() if key!='aligned'}
+            stats[b]={key:value for key,value in slow.items() if key not in ('aligned','traffic')}
             world=len(ranks)
             assert len({v['aligned']['reference'] for v in ranks.values()})==1
-            starts=[v['aligned']['first_send'] for v in ranks.values() if v['aligned']['first_send'] is not None]
             mte_rows=sum(v['rows'].get('AIV_COMBINE_BLOCK',0) for v in ranks.values())
             dispatch_rows=sum(v['rows'].get('AIV_DISPATCH_BLOCK',0) for v in ranks.values())
-            if len(starts)==world and dispatch_rows==world*b*6:
+            starts = []
+            if require_traffic or any('traffic' in v for v in ranks.values()):
+                payload_bytes = 0
+                for rank, v in ranks.items():
+                    traffic = v['traffic']
+                    assert traffic['rank'] == rank and traffic['routing'] == routing
+                    rows, local = traffic['total_rows'], traffic['self_rows']
+                    assert 0 <= local <= rows == v['rows'].get('AIV_DISPATCH_BLOCK', 0)
+                    assert traffic['row_bytes'] == 2 * 5120
+                    payload_bytes += (rows - local) * traffic['row_bytes']
+                    if rows:
+                        assert v['aligned']['first_send'] is not None
+                        starts.append(v['aligned']['first_send'])
+                source = 'expert_recv_count'
+            elif routing == 'balanced' and dispatch_rows == world * b * 6 and b * 6 % world == 0:
+                # Compatibility with earlier balanced captures that predate the per-rank counts.
+                payload_bytes = world * (b * 6 - b * 6 // world) * 10240
+                starts = [v['aligned']['first_send'] for v in ranks.values()]
+                assert all(t is not None for t in starts)
+                source = 'balanced_route_ids'
+            if starts:
                 first=min(starts)
                 last=max(v['aligned']['kernel_end'] for v in ranks.values())
                 assert last>first and 0<=mte_rows<=dispatch_rows
-                # Balanced route_ids enumerates each destination equally for these BS values.
-                assert b*6 % world==0
-                remote_bytes=(b*6-b*6//world)*10240
                 marks={}
                 for v in ranks.values():
                     for name,cycle in v['aligned']['last'].items():
                         marks[name]=max(marks.get(name,cycle),cycle)
                 stats[b]['fleet']={'payload_rows':dispatch_rows,'mte_rows':mte_rows,
                                    'first_send_to_kernel_end_us':round((last-first)/1000,3),
-                                   'nonself_payload_GBs_per_rank':round(remote_bytes/(last-first),3),
+                                   'nonself_payload_bytes':payload_bytes,'byte_count_source':source,
+                                   'nonself_payload_GBs_per_rank':round(payload_bytes/world/(last-first),3),
                                    'last_end_us_from_first_send':{k:round((v-first)/1000,3) for k,v in marks.items()}}
         else:
             assert len({ref for _,ref in ranks.values()})==1
@@ -361,7 +406,7 @@ print(json.dumps(found))"""
             return run_node(i,docker(cmd),180)
         outputs=checked("read-"+case["tag"],many(collect))
         key = "latency_us" if case["kind"]=="latency" else "timer"
-        st[key][case.get("label",case["revision"])]=summarize(case["kind"],bs,outputs)
+        st[key][case.get("label",case["revision"])]=summarize(case["kind"],bs,outputs,case.get("routing","balanced"))
     result = {"ranks_per_completed_case":len(hosts)*8,"latency_us":st["latency_us"],"timer":st["timer"]}
     if "observe" in cfg:
         observed = json.loads((root/cfg["observe"]/"state.json").read_text(encoding="utf-8"))
