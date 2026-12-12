@@ -42,10 +42,9 @@ $b=[Text.Encoding]::UTF8.GetBytes($c.GetNetworkCredential().Password)
                  timeout=8, banner_timeout=8, auth_timeout=8)
     return jump
 
-def execute(jump, node, argv, *, data=None, archive=None, timeout=60, container=True):
-    remote = (["docker","exec","-i","deepep_test"] if container else []) + argv
+def execute(jump, node, argv, *, data=None, archive=None, timeout=60):
     cmd = shlex.join(["ssh","-T","-o","BatchMode=yes","-o","StrictHostKeyChecking=yes",
-                      "-o","UpdateHostKeys=no","-o","ConnectTimeout=8","root@"+str(IPv4Address(node)),shlex.join(remote)])
+                      "-o","UpdateHostKeys=no","-o","ConnectTimeout=8","root@"+str(IPv4Address(node)),shlex.join(argv)])
     channel = jump.get_transport().open_session(timeout=10)
     with channel:
         channel.settimeout(timeout)

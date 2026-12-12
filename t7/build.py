@@ -1,13 +1,19 @@
 """Build the pinned T7 profiling binary on the leader while the NPUs are occupied."""
 import concurrent.futures
+import hashlib
+import json
 import os
 from pathlib import Path
+import ssl
 import subprocess
+import tarfile
+import urllib.request
+import zipfile
 from connection import inputs, connect, execute
 
 REV = "0f0d98c0fbf68461652e9e4f8caae5ad3377c19c"
-BASE = "/var/tmp/tilexr-t7-9e2917e9-" + REV[:10]
-ROOT = Path.cwd() / ("t7-source-" + REV[:10])
+BASE = "/var/tmp/tilexr-t7-host-9e2917e9-" + REV[:10]
+ROOT = Path.cwd() / ("t7-host-source-" + REV[:10])
 ROOT.mkdir(exist_ok=True)
 trees = [
     ("TileXR","https://github.com/LingquLab/TileXR.git",REV,"",
@@ -37,7 +43,8 @@ def pack(item):
     return output
 
 INSPECT = r"""
-for tool in mpirun mpicc cmake python3 git msprof; do
+printf 'T7 arch %s\n' "$(uname -m)"
+for tool in mpirun mpicc cmake python3 git msprof gcc g++ make; do
     p=$(command -v "$tool") && printf 'T7 tool %s %s\n' "$tool" "$p"
 done
 for p in /usr/local/Ascend/*/set_env.sh /usr/local/Ascend/set_env.sh; do test ! -f "$p" || printf 'T7 cann %s\n' "$p"; done
@@ -45,10 +52,40 @@ for p in /shared /workspace /mnt/share /data /home/work; do
     if test -d "$p"; then printf 'T7 workspace %s ' "$p"; findmnt -T "$p" -n -o FSTYPE,TARGET | head -1; fi
 done
 findmnt -rn -t nfs,nfs4,lustre,ceph,beegfs,fuse.dpc,fuse.dpcfs -o TARGET,FSTYPE | head -15 | sed 's/^/T7 shared_mount /'
-if command -v sshd >/dev/null; then sshd -T 2>/dev/null | awk '$1=="port"{print "T7 container_sshd_port",$2}'; fi
 if test -r /usr/local/Ascend/driver/version.info; then grep -m1 '^Version=' /usr/local/Ascend/driver/version.info | sed 's/^/T7 driver /'; fi
 df -Pm /var/tmp | awk 'NR==2{print "T7 scratch_free_MiB",$4}'
 """
+def cmake_package(arch):
+    if arch not in {"aarch64", "x86_64"}:
+        raise ValueError("Unsupported host architecture for the CMake wheel")
+    tls = ssl._create_unverified_context()
+    with urllib.request.urlopen("https://pypi.org/pypi/cmake/3.28.4/json", context=tls, timeout=30) as response:
+        links = json.load(response)["urls"]
+    item = next(link for link in links if link["filename"].endswith(arch + ".whl")
+                and "manylinux" in link["filename"] and "musllinux" not in link["filename"])
+    if not item["url"].startswith("https://files.pythonhosted.org/") or item["size"] > 70_000_000:
+        raise ValueError("Unexpected CMake wheel URL or size")
+    wheel = ROOT / item["filename"]
+    with urllib.request.urlopen(item["url"], context=tls, timeout=90) as response:
+        data = response.read(item["size"] + 1)
+    if len(data) != item["size"] or hashlib.sha256(data).hexdigest() != item["digests"]["sha256"]:
+        raise ValueError("CMake wheel failed the release digest check")
+    wheel.write_bytes(data)
+    output = ROOT / ("cmake-" + arch + ".tar.gz")
+    with zipfile.ZipFile(wheel) as source, tarfile.open(output, "w:gz", compresslevel=1) as dest:
+        for entry in source.infolist():
+            if entry.is_dir() or not entry.filename.startswith("cmake/data/"):
+                continue
+            name = entry.filename[len("cmake/data/"):]
+            if name.startswith("/") or ".." in name.split("/"):
+                raise ValueError("Invalid CMake wheel entry")
+            info = tarfile.TarInfo("tools/cmake/" + name)
+            info.size = entry.file_size
+            info.mode = 0o755 if name.startswith("bin/") else 0o644
+            with source.open(entry) as stream:
+                dest.addfile(info, stream)
+    return output
+
 BUILD = r"""
 set -eo pipefail
 base=$1
@@ -56,7 +93,13 @@ cd "$base"
 for f in /usr/local/Ascend/cann/set_env.sh /usr/local/Ascend/cann-9.2.0/set_env.sh /usr/local/Ascend/ascend-toolkit/set_env.sh /usr/local/Ascend/ascend-toolkit/latest/set_env.sh; do
     if test -r "$f"; then source "$f" >/dev/null 2>&1 || true; break; fi
 done
-if ! command -v cmake >/dev/null; then printf 'T7 missing cmake in deepep_test\n'; exit 3; fi
+export PATH="$base/tools/cmake/bin:$PATH"
+if ! command -v cmake >/dev/null; then printf 'T7 missing cmake on host\n'; exit 3; fi
+if ! command -v c++ >/dev/null && ! command -v g++ >/dev/null && ! command -v clang++ >/dev/null; then
+    for compiler in "$ASCEND_HOME_PATH"/compiler/ccec_compiler/bin/bisheng "$ASCEND_HOME_PATH"/bin/bisheng; do
+        if test -x "$compiler"; then export CXX="$compiler"; break; fi
+    done
+fi
 printf 'T7 build_env arch=%s cann=%s\n' "$(uname -m)" "$ASCEND_HOME_PATH"
 record_error() {
     rc=$?
@@ -82,9 +125,13 @@ def main():
         leader=nodes[0]
         info=execute(jump,leader,["bash","-lc",INSPECT])
         for line in info: print(line,flush=True)
+        execute(jump,leader,["mkdir","-p",BASE+"/src"])
         with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
             archives=list(pool.map(pack,trees))
-        execute(jump,leader,["mkdir","-p",BASE+"/src"])
+        if not any(line.startswith("tool cmake ") for line in info):
+            arch = next(line.split()[1] for line in info if line.startswith("arch "))
+            cmake = cmake_package(arch)
+            execute(jump,leader,["tar","-xzf","-","-C",BASE],archive=cmake,timeout=180)
         for file in archives:
             execute(jump,leader,["tar","-xzf","-","-C",BASE+"/src"],archive=file,timeout=100)
         for line in execute(jump,leader,["timeout","1100","bash","-s","--",BASE],data=BUILD.encode(),timeout=1150):
