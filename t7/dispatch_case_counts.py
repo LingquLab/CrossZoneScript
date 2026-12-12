@@ -40,13 +40,31 @@ for p in Path('/proc').glob('[0-9]*'):
             launchers+=1
     except OSError:
         pass
-print('T7 '+json.dumps({'batches':res,'workers':active,'launchers':launchers}))
+receipt={}
+if output=='results-final':
+    folder=root/output/'launcher'/phase_name
+    exit_file=folder/'exit'
+    receipt['exit']=exit_file.read_text().strip() if exit_file.exists() else None
+    logfile=folder/'console.log'
+    if logfile.is_file():
+        with logfile.open('rb') as stream:
+            stream.seek(max(0,logfile.stat().st_size-3000))
+            lines=stream.read().decode(errors='replace').splitlines()
+        last=lines[-1] if lines else ''
+        if last.startswith('{'):
+            try:
+                row=json.loads(last)
+                receipt['last_case']={k:row[k] for k in ('name','passed','error') if k in row}
+            except ValueError:
+                pass
+        receipt['termination']=[s[:180] for s in lines if re.search(r'terminated|SIGTERM|job cancel|preempt|time limit|killed',s,re.I)][-2:]
+print('T7 '+json.dumps({'batches':res,'workers':active,'launchers':launchers,'receipt':receipt}))
 """
 def main():
     args,nodes=inputs()
     output=args.get("output","results")
     phase_name=args.get("phase","ratio_bs32_128")
-    if output not in ("results","results-resume") or phase_name not in ("ratio_bs32_128","pure_bs256_1024","mem_split"):
+    if output not in ("results","results-resume","results-final") or phase_name not in ("ratio_bs32_128","pure_bs256_1024","mem_split"):
         raise ValueError("Unexpected dispatch phase or output")
     with connect(args) as jump:
         jump.get_transport().set_keepalive(20)
@@ -73,6 +91,9 @@ def main():
             with f.open(ROOT+"/status.json","rb") as fh:
                 state=json.load(fh)
             for i in range(8):
+                if output=="results-final":
+                    terminals.append(reports[i]["receipt"])
+                    continue
                 logfile=(output+"-" if output=="results-resume" else "")+phase_name+"-node%d.log"%i
                 with f.open(ROOT+"/"+logfile,"rb") as fh:
                     fh.seek(max(0,fh.stat().st_size-2800))
