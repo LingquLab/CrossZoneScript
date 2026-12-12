@@ -148,7 +148,7 @@ def wait_free(label):
         record("waiting-for-64-cards", {"next":label,"busy_nodes":busy,"unknown_nodes":unknown})
         time.sleep(max(0, 5-(time.monotonic()-start)))
 
-COLLECT = r"""import csv, hashlib, json, math, re, sys
+COLLECT = r"""import csv, gzip, hashlib, json, math, re, sys
 from collections import defaultdict
 from pathlib import Path
 folder, mode, node, *batches = sys.argv[1:]
@@ -171,7 +171,8 @@ for n, batch in enumerate(map(int,batches),1):
             selected={'AIV_COMBINE_URMA_SEND','AIV_COMBINE_CQE_WAIT','AIV_COMBINE_MTE_DRAIN','AIV_FINAL_REDUCE_POLL','AIV_REDUCE_ISSUE','AIC_GMM2_WAIT','AIV_SWIGLU_TILE'}
             lanes=defaultdict(float)
             starts=[]; ends=[]
-            with open(str(prefix)+'_timer.csv',newline='') as f:
+            timer_csv=Path(str(prefix)+'_timer.csv')
+            with (timer_csv.open(newline='') if timer_csv.exists() else gzip.open(str(timer_csv)+'.gz','rt',newline='')) as f:
                 for v in csv.DictReader(f):
                     family=v['family']; a=int(v['start_cycle']); b=int(v['end_cycle'])
                     if family=='KERNEL_TIMING': starts.append(a);ends.append(b)
@@ -217,19 +218,41 @@ def sample(kind, pct, bs, label=None, checkout=None, candidate_cache=None):
     if kind == "check":
         st["correctness"][label]={"reference":"DeepEP + grouped GEMMs", "ranks":len(hosts)*8,"bs":bs}
     else:
-        reports=[json.loads(t.strip().splitlines()[-1]) for t in outputs]
-        stats={}
-        for b in bs:
-            ranks = {int(r):v for part in reports for r,v in part[str(b)].items()}
-            assert sorted(ranks)==list(range(len(hosts)*8))
-            if kind=="timer":
-                stats[b]=max(ranks.values(),key=lambda v:v["span_us"])
-            else:
-                assert len({ref for _,ref in ranks.values()})==1
-                maxima=sorted(max(it) for it in zip(*(samples for samples,_ in ranks.values())))
-                stats[b]={"p50":round(statistics.median(maxima),3),"p95":round(maxima[27]*0.45+maxima[28]*0.55,3)}
-        st["timer" if kind=="timer" else "latency_us"][label]=stats
+        st["timer" if kind=="timer" else "latency_us"][label]=summarize(kind,bs,outputs)
     record("finished:"+tag,bs)
+
+def summarize(kind, bs, outputs):
+    reports=[json.loads(t.strip().splitlines()[-1]) for t in outputs]
+    stats={}
+    for b in bs:
+        ranks = {int(r):v for part in reports for r,v in part[str(b)].items()}
+        assert sorted(ranks)==list(range(len(hosts)*8))
+        if kind=="timer":
+            stats[b]=max(ranks.values(),key=lambda v:v["span_us"])
+        else:
+            assert len({ref for _,ref in ranks.values()})==1
+            maxima=sorted(max(it) for it in zip(*(samples for samples,_ in ranks.values())))
+            stats[b]={"p50":round(statistics.median(maxima),3),"p95":round(maxima[27]*0.45+maxima[28]*0.55,3)}
+    return stats
+
+def recover():
+    for case in cfg["recover"]:
+        state = json.loads((root/case["run"]/"state.json").read_text(encoding="utf-8"))
+        assert state["candidate"]==case["revision"]
+        folder = "/tmp/dg-"+case["run"]+"/"+case["tag"]
+        def collect(i):
+            cmd=shlex.join([cfg["python"],"-c",COLLECT,folder,case["kind"],str(i),*map(str,case["bs"])])
+            return run_node(i,docker(cmd),180)
+        outputs=checked("read-"+case["tag"],many(collect))
+        key = "latency_us" if case["kind"]=="latency" else "timer"
+        st[key][case["revision"]]=summarize(case["kind"],case["bs"],outputs)
+    result = {"verified_ranks":len(hosts)*8,"latency_us":st["latency_us"],"timer":st["timer"]}
+    if "observe" in cfg:
+        observed = json.loads((root/cfg["observe"]/"state.json").read_text(encoding="utf-8"))
+        result["comparison"]={key:observed.get(key) for key in ("stage","detail","latency_us","correctness")}
+        result["comparison"]["timer"]={k:v for k,v in observed["timer"].items() if k in ("row20","historical-native-mte")}
+    record("complete")
+    print(json.dumps(result,ensure_ascii=True))
 
 BUILD = r"""set -e
 target_dir=$1
@@ -282,7 +305,7 @@ def prepare():
         return
     if "built_run" in cfg:
         previous = json.loads((root / cfg["built_run"] / "state.json").read_text(encoding="utf-8"))
-        assert (previous["base"], previous["candidate"], previous["stage"]) == (base, candidate, "failed:probe")
+        assert (previous["base"], previous["candidate"], previous["stage"]) == (base, candidate, cfg.get("built_stage","failed:probe"))
         record("reusing-build", cfg["built_run"])
         return
     record("base-source")
@@ -354,7 +377,8 @@ def sweep():
         prior_state = root / cfg["after_run"] / "state.json"
         while True:
             prior = json.loads(prior_state.read_text(encoding="utf-8"))
-            if prior["stage"] == "complete" or prior["stage"].startswith("failed:"):
+            done = prior["stage"] in cfg["after_terminal"] if "after_terminal" in cfg else prior["stage"] == "complete" or prior["stage"].startswith("failed:")
+            if done:
                 break
             time.sleep(5)
     elif "hccl_npu_ports" in cfg:
@@ -363,7 +387,7 @@ def sweep():
         st["failures"] = {}
         for case in cfg["comparison"]:
             try:
-                sample(case["kind"], case["route"], tokens, case["label"], case.get("checkout"), case.get("cache"))
+                sample(case["kind"], case["route"], case.get("bs", tokens), case["label"], case.get("checkout"), case.get("cache"))
             except RuntimeError:
                 if not st["stage"].startswith("failed:"):
                     raise
@@ -405,7 +429,10 @@ if "hccl_npu_ports" in cfg:
 if __name__ == "__main__":
     client=connect()
     try:
-        sweep()
+        if "recover" in cfg:
+            recover()
+        else:
+            sweep()
     except Exception as exc:
         if not st.get("stage","").startswith("failed:"):
             record("failed:"+st.get("stage","start"), {"error":type(exc).__name__,"message":str(exc)[:300]})
