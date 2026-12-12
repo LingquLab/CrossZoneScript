@@ -97,10 +97,10 @@ def checkpoint(state):
     temp.write_text(json.dumps(state))
     temp.replace(ROOT / "status.json")
 
-def run_node_phase(node, phase, args):
+def run_node_phase(node, output, phase, args):
     # Keep the exit receipt and console output on the node for short, reconnectable SSH polls.
-    directory="results-final/launcher/"+phase
-    launch = """mkdir -p results-final/launcher
+    directory=output+"/launcher/"+phase
+    launch = """mkdir -p "$(dirname "$1")"
 mkdir -- "$1"
 work=$1
 shift
@@ -133,19 +133,21 @@ def run(reuse_staged, resume_cases):
             from dispatch_prepare_resume import prepare
             prior_state=json.loads((ROOT/"status.json").read_text())
             phase=prior_state["phase"]
-            previous="results"
-            if phase=="pure_bs256_1024":
-                previous,output="results-resume","results-final"
-                summaries=prior_state["completed"]
-                first,count=PHASES[0]
-                if summaries.get(first)!={"passed":count,"participating_nodes":8}:
-                    raise RuntimeError("Missing completed first-phase evidence")
+            positions=[name for name,_ in PHASES]
+            position=positions.index(phase)
+            outputs=("results","results-resume","results-final","results-complete")
+            previous,output=outputs[position:position+2]
+            summaries=prior_state["completed"]
+            expected={name:{"passed":count,"participating_nodes":len(nodes)} for name,count in PHASES[:position]}
+            if summaries!=expected:
+                raise RuntimeError("Completed phase evidence differs from the nightly plan")
             checkpoint({"state":"recovering_case_results","phase":phase,"completed":summaries})
             recovered=prepare(nodes,pool,phase,previous,output)
             if summaries:
                 def link_completed(node):
-                    remote(node,node_command('test -s "$1/$3/resume_state_node$4.json" && ln -s "../$1/$3" "$2/$3"',
-                                   previous,output,first,nodes.index(node)),capture_output=True)
+                    for name in summaries:
+                        remote(node,node_command('test -s "$1/$3/resume_state_node$4.json" && ln -s "../$1/$3" "$2/$3"',
+                                       previous,output,name,nodes.index(node)),capture_output=True)
                 list(pool.map(link_completed,nodes))
             (ROOT/"recovery.json").write_text(json.dumps({"phase":phase,"validated_cases":recovered,"output":output}))
         else:
@@ -165,8 +167,8 @@ def run(reuse_staged, resume_cases):
                         "--node-index", str(index), "--devices", *map(str, range(8))]
                 if resume_cases:
                     args.extend(["--resume", "--max-cases-per-batch", "16"])
-                if output=="results-final":
-                    return run_node_phase(node,phase,args)
+                if output in ("results-final","results-complete"):
+                    return run_node_phase(node,output,phase,args)
                 command = ssh(node, node_command('exec timeout -k 30 8h "$@"', *args))
                 command[1:1] = ["-o","ServerAliveInterval=15","-o","ServerAliveCountMax=4"]
                 with (ROOT / f"{output}-{phase}-node{index}.log").open("wb") as log:
