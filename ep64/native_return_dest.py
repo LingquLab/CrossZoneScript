@@ -45,7 +45,7 @@ def previous_winner(runs, extra_trials=()):
         assert all(s["candidate"] == commit and s["stage"] == "complete" for s in (reverse, outer))
         gains = [gain(s, label) for s in (reverse, outer)]
         if set(gains[0]) == {"32", "64", "128"} and set(gains[1]) == {"32", "128"} and all(min(g.values()) >= 2 for g in gains):
-            return dict(candidate=commit, reverse_gain_us=gains[0], outer_gain_us=gains[1], skew=check)
+            return dict(run=name, label=label, candidate=commit, reverse_gain_us=gains[0], outer_gain_us=gains[1], skew=check)
 
 
 if __name__ == "__main__":

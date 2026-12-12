@@ -314,11 +314,17 @@ def sample(kind, pct, bs, label=None, checkout=None, candidate_cache=None, kerne
         phase = shlex.join([cfg["python"], "-c", WORKER_PHASE, log])
         launch = shlex.join(args)
         prepare_driver = ":"
-        if kind == "timer":
+        driver_builder = None
+        if cfg.get("routing_fixture") == "expert-boundaries":
+            assert kind == "check" and routing == "skew"
+            driver_builder = Path(__file__).with_name("expert_boundary_driver.py").read_text(encoding="utf-8")
+        elif kind == "timer":
+            driver_builder = TIMER_TRAFFIC_DRIVER
+        if driver_builder is not None:
             # Keep __file__ next to the original driver's resources for spawned workers.
             prepare_driver = "\n".join(["timer_driver=$(mktemp tests/ep64_traffic_XXXXXXXX.py)",
                                         """trap 'rm -f -- "$timer_driver"' EXIT""",
-                                        shlex.join([args[0], "-c", TIMER_TRAFFIC_DRIVER, args[1]]) + ' "$timer_driver"'])
+                                        shlex.join([args[0], "-c", driver_builder, args[1]]) + ' "$timer_driver"'])
             launch = q(args[0]) + ' "$timer_driver" ' + shlex.join(args[2:])
         command = "\n".join(["set -e","cd "+q(where),runtime_env,verify,env,"export PYTHONUNBUFFERED=1","mkdir -p "+q(output),prepare_driver,
                             "started=$(date +%s)",
