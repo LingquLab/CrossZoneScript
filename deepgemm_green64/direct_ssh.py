@@ -98,6 +98,8 @@ class DirectSSH:
             return dict(host=host,port=port,stage='output',status='unverified',reason='invalid structured output')
         if data.get('host',host) != host:
             raise RuntimeError('remote reply has an unexpected host')
-        data.update(host=host,port=port)
+        data['host']=host
+        data['ssh_port']=port
+        data.setdefault('port',port)
         data.setdefault('status','queried')
         return data

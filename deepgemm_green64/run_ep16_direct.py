@@ -34,7 +34,7 @@ for _ in range(32):
         continue
 else:
     raise RuntimeError('could not select bootstrap port')
-print(json.dumps(dict(run_id=run_id,control=str(control),port=port,domain=domain)))
+print(json.dumps(dict(run_id=run_id,control=str(control),bootstrap_port=port,domain=domain)))
 '''
 
 
@@ -64,7 +64,8 @@ def main():
             initial='HOST='+repr(hosts[0])+'\nTRANSPORT='+repr(transport)+'\n'+INITIALIZE
             initialized=ssh.run(hosts[0],initial,'initialize-'+transport,timeout=35)
             assert initialized['status']=='queried',initialized
-            config={k:initialized[k] for k in ('run_id','control','port','domain')}
+            assert initialized['bootstrap_port']!=initialized['ssh_port']
+            config={k:initialized[k] for k in ('run_id','control','bootstrap_port','domain')}
             config.update(hosts=hosts,transport=transport)
             def launch(item):
                 i,host=item
@@ -86,7 +87,8 @@ print(json.dumps(dict(nodes=nodes)))
 """
             collected=ssh.run(hosts[0],retrieve,'collect-'+transport,timeout=35)
             nodes=collected.get('nodes',[])
-            report=dict(transport=transport,control_dir=config['control'],nodes=nodes)
+            report=dict(transport=transport,control_dir=config['control'],
+                        bootstrap_port=config['bootstrap_port'],nodes=nodes)
             (args.args_file.parent/('ep16-'+transport+'.json')).write_text(json.dumps(report,indent=2))
             if len(nodes)!=2 or not all(n.get('status')=='PASS' and n.get('image')==IMAGE
                     and n.get('ranks_verified')==8 for n in nodes):

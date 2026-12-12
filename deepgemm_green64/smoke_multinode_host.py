@@ -46,7 +46,7 @@ def main():
         before=helpers.occupancy()
         assert all(value=='idle' for value in before.values()),'NPU cards are busy or indeterminate'
         if node==0:
-            for port in (CONFIG['port'],CONFIG['port']+CONFIG['domain']):
+            for port in (CONFIG['bootstrap_port'],CONFIG['bootstrap_port']+CONFIG['domain']):
                 with socket.socket() as check:
                     check.bind((host,port))
         write(ready,dict(host=host,node=node,identity=identity,image=image,occupancy=before))
@@ -80,7 +80,7 @@ def main():
               '/run/pr3-out/'+CONFIG['run_id']+'/samples']
         if urma:
             args+=['--dispatch-urma-write','--urma-ports','6']
-        environment=['env','MASTER_ADDR='+hosts[0],'MASTER_PORT='+str(CONFIG['port']),
+        environment=['env','MASTER_ADDR='+hosts[0],'MASTER_PORT='+str(CONFIG['bootstrap_port']),
                      'WORLD_SIZE='+str(len(hosts)),'RANK='+str(node),'OMP_NUM_THREADS=1',
                      'DG_JIT_CACHE_DIR=/run/pr3-out/'+CONFIG['run_id']+'/jit']
         shell='set -e; source /opt/pr3/runtime.env.sh; cd /opt/pr3; '+shlex.join(environment+args)
