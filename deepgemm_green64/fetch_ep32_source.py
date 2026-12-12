@@ -5,7 +5,7 @@ import os
 from pathlib import Path
 import subprocess
 
-CANDIDATE='0fae66abc27c8ecdd930f4636c8b178e476a3d67'
+CANDIDATE='6eecf7c3b0dbc57b4468be31de391053ed5d8201'
 
 
 def prepare(log_dir):

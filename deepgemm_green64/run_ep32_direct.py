@@ -10,8 +10,8 @@ from direct_ssh import DirectSSH
 from run_ep16_direct import INITIALIZE
 from session_ssh import HELPER
 from wait_and_run_ep16 import RESOURCE_QUERY
+from fetch_ep32_source import CANDIDATE
 
-CANDIDATE='0fae66abc27c8ecdd930f4636c8b178e476a3d67'
 IMAGE='sha256:f8d97d2a40c1a3cc94c1f906d29e7ec26c81e7ee8d193508d1b64dcae1efe435'
 HOSTS=['7.248.102.'+str(i) for i in (65,66,67,68)]
 
@@ -49,8 +49,10 @@ def main():
     wait_seconds=int(requested.get('wait_seconds',900))
     assert build_iteration>=1 and 15<=wait_seconds<=1800
     runs=Path.cwd()/'runs'
-    build=json.loads((runs/'pr3-green32-host-build-20261212'/str(build_iteration)/
-                      'execution/build-result.json').read_text(encoding='utf-8'))
+    build_file=args.args_file.parent/'build-result.json'
+    if not build_file.is_file():
+        build_file=runs/'pr3-green32-host-build-20261212'/str(build_iteration)/'execution/build-result.json'
+    build=json.loads(build_file.read_text(encoding='utf-8'))
     assert build.get('candidate')==CANDIDATE and build.get('wheel_sha256'),build
     assert build['imported']['protocol_version']==2
     previous=json.loads((runs/'pr3-green65-66-ep16-mte-urma-20261212/3/execution/ep16-result.json').

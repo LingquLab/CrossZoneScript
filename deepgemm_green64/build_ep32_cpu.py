@@ -15,7 +15,6 @@ logs=work/'logs'
 logs.mkdir(exist_ok=True)
 archive=work/'source.tar'
 assert hashlib.sha256(archive.read_bytes()).hexdigest()==CONFIG['archive_sha256']
-assert CONFIG['candidate']=='0fae66abc27c8ecdd930f4636c8b178e476a3d67'
 assert (Path('/opt/pr3/TileXR/install/lib64/libtile-comm.so')).is_file()
 shutil.copytree('/opt/pr3/DeepGEMM-Ascend',source,dirs_exist_ok=True)
 with tarfile.open(archive,'r:') as saved:

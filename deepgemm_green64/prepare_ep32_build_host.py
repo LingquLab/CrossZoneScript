@@ -36,13 +36,15 @@ spec=json.loads((bundle/'config.json').read_text())
 assert spec['annotations']['pr3.image']==BASE_IMAGE and spec['annotations']['pr3.host']=='7.248.102.65'
 mount=dict(destination='/run/pr3-ep32-build',type='bind',source=str(work),options=['rbind','rw'])
 previous=[p for p in spec['mounts'] if p['destination']==mount['destination']]
-if previous:
-    assert previous==[mount],'unexpected build directory already mounted'
-else:
+if previous!=[mount]:
+    if previous:
+        assert len(previous)==1
+        prior=Path(previous[0]['source'])
+        assert prior.parent==root/'work' and prior.name.startswith('ep32-'),'unexpected build directory already mounted'
     pids=json.loads(cli(runtime+['ps','--format','json',CID]))
     assert pids==[current['pid']],'task container has active workers'
     assert (Path('/proc')/str(current['pid'])/'cmdline').read_bytes().split(b'\0')[:2]==[b'/bin/sleep',b'infinity']
-    (bundle/'config.before-ep32-build.json').write_text(json.dumps(spec,indent=2)+'\n')
+    (bundle/('config.before-ep32-build-'+CONFIG['candidate'][:12]+'.json')).write_text(json.dumps(spec,indent=2)+'\n')
     for sig in ('TERM','KILL'):
         assert json.loads(cli(runtime+['ps','--format','json',CID]))==pids
         cli(runtime+['kill',CID,sig])
@@ -55,7 +57,7 @@ else:
         break
     assert state()['status']=='stopped'
     cli(runtime+['delete',CID])
-    spec['mounts'].append(mount)
+    spec['mounts']=[m for m in spec['mounts'] if m['destination']!=mount['destination']]+[mount]
     spec['annotations']['pr3.build_candidate']=CONFIG['candidate']
     (bundle/'config.json').write_text(json.dumps(spec,indent=2)+'\n')
     with (bundle.parent/'ep32-build-start.log').open('wb') as log:
