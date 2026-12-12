@@ -70,7 +70,8 @@ def main():
              "--warmup","5","--rounds","20","--verify","first-last"]
     for case in sorted(CASES): command+=["--case",case,"--profile-case",case]
     (ROOT/"launch.json").write_text(json.dumps({"command":command,"source":REV,"routes_sha256":route_hash,"archive_sha256":expected,
-                                                "worker_environment":{"TILEXR_UDMA_ATTACH_EXISTING_RA":"1","TILEXR_CLOCK_TRANSPORT":"mte"}}))
+                                                "worker_environment":{"TILEXR_UDMA_ATTACH_EXISTING_RA":"1","TILEXR_CLOCK_TRANSPORT":"mte",
+                                                                      "TILEXR_CLOCK_DRIFT_TRACK":"1","TILEXR_CLOCK_DRIFT_WINDOW_US":"10000000"}}))
     with (ROOT/"t7.log").open("wb") as log:
         p=subprocess.run(command,stdout=log,stderr=subprocess.STDOUT,timeout=55000)
     if p.returncode:
@@ -90,6 +91,9 @@ def main():
                 syncs=list((directory/stage_name/f"rank-{rank}"/"capture.clock"/f"rank{rank}").glob("clock_sync_generation*.json"))
                 if not syncs or any(json.loads(x.read_text())["cycles_per_second"]!=1_000_000_000 for x in syncs):
                     raise RuntimeError(f"Clock frequency verification failed: {case} {stage_name} {rank}")
+                latest=json.loads((syncs[0].parent/"clock_drift_latest.json").read_text())
+                if {m["rank"] for m in latest["drift_models"] if m["state"]==2}!=set(range(64)):
+                    raise RuntimeError(f"Incomplete clock fit: {case} {stage_name} {rank}")
         phases=json.loads((typical/"phase_metrics.json").read_text())
         if len(phases["ranks"])!=64 or not (typical/f"{case}.perfetto.json").stat().st_size:
             raise RuntimeError("Incomplete profiling export")

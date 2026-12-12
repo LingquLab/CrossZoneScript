@@ -55,6 +55,14 @@ for meta in sorted(cases.glob('*/*/meta.json')):
                 findings.setdefault(msg,p.parent.name)
     s={"rank_logs":len(ranks),"clock_files":len(list(d.glob('rank-*/capture.clock/rank*/clock_sync_generation*.json'))),
        "record_files":len(list(d.glob('rank-*/*.records'))),"rank_errors":findings}
+    latest=next(d.glob('rank-*/capture.clock/rank*/clock_drift_latest.json'),None)
+    if latest:
+        clock=json.loads(latest.read_text())
+        models=clock["drift_models"]
+        s["drift"]={"generation":clock["generation"],"states":dict(collections.Counter(x["state"] for x in models)),
+                    "min_fit_points":min(x["initial_fit_samples"] for x in models),
+                    "min_span_us":min(x["initial_fit_span_cycles"] for x in models)*1e6/clock["cycles_per_second"],
+                    "precision_bound_ns":clock["precision_ns"]}
     if part=='jump':
         s['launcher']=messages(d/'launcher.log')
         node_errors={}

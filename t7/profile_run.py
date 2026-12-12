@@ -4,7 +4,7 @@ import shlex
 import sys
 from connection import connect, inputs
 
-ROOT = "/var/tmp/tilexr-t7-run-9e2917e9-074f32cdf9-host92-mte"
+ROOT = "/var/tmp/tilexr-t7-run-9e2917e9-074f32cdf9-mte10s"
 FILES = ("run_jump.py", "t7_launch.py", "bundle.py", "prepare_node.sh")
 
 
@@ -51,6 +51,8 @@ def launch(args, nodes):
                             if "rank_errors" in stage:
                                 print(node,name,"records",stage["record_files"],"clock_files",stage["clock_files"],
                                       " ".join(stage["rank_errors"])[:700],file=sys.stderr)
+                                if stage.get("drift"):
+                                    print(node,"clock",json.dumps(stage["drift"]),file=sys.stderr)
                     except (OSError,RuntimeError,ValueError):
                         print(node,"diagnostic unavailable",file=sys.stderr)
                 return status
