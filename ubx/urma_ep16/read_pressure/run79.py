@@ -1,4 +1,4 @@
-"""Build matching Shared24 runtime/kernel on server79, run one profiled BS512 batch, retain bounded receipts."""
+"""Run one profiled BS512 batch; an explicit retained retry checks the saved init failure and reuses the build."""
 import argparse
 import hashlib
 import json
@@ -27,11 +27,18 @@ def emit(row):
 
 
 def main():
+    global LABEL
     parser=argparse.ArgumentParser();parser.add_argument('--args-file',type=Path,required=True)
     config=json.loads(parser.parse_args().args_file.read_text())
     assert config['host']==HOST and config['revision']==REVISION
     assert (config['bs'],config['rdma_percent'],config['attempt'])==(512,32.5,1)
     assert config.get('post_reboot') is False
+    retained_retry=config.pop('retained_retry',False)
+    assert type(retained_retry) is bool
+    if retained_retry:
+        LABEL='bs512-full-nda32p5-urma-vector-prefilter-quiet0-2'
+        config['case_label']=LABEL
+    artifact_stem='bs512-urma-nda32p5-vector-prefilter-quiet0-'+('2' if retained_retry else '1')
     config['doorbell_profile']=True
     root='/root/ubx-ep16-urma-'+REVISION[:12]
     win=Path(os.environ.get('WINDIR','C:/Windows'))/'System32/OpenSSH/ssh.exe'
@@ -39,35 +46,39 @@ def main():
     assert ssh and scp
     here=Path(__file__).resolve().parent
     # Bridge may run entries in the shared session cwd; only this task-owned child is an execution marker.
-    work=Path.cwd()/(TASK+'-2')
+    work=Path.cwd()/(TASK+('-retained-retry' if retained_retry else '-2'))
     assert not work.exists(),'this task execution was already attempted; inspect its saved effects'
     work.mkdir();os.chdir(work)
-    stage_args=work/'stage-args.json'
-    assert not stage_args.exists(),'this execution directory was already attempted'
-    stage_args.write_text(json.dumps(dict(host=HOST,revision=REVISION,qualification='',
-        clock_source=config['clock_source'],clock_install=config['clock_install'],tail_diagnostics=True)))
-    staged=subprocess.run([sys.executable,str(here.parent/'shared24/stage.py'),'--args-file',str(stage_args)],
-        capture_output=True,timeout=2200)
-    Path('build.green.log').write_bytes(staged.stdout+staged.stderr)
-    if staged.returncode:
-        query="""import json,pathlib,re,sys
+    if retained_retry:
+        # remote79 verifies retained revision, complete build, prior init failure and fresh case.
+        built=dict(revision=REVISION,reused=True)
+    else:
+        stage_args=work/'stage-args.json'
+        assert not stage_args.exists(),'this execution directory was already attempted'
+        stage_args.write_text(json.dumps(dict(host=HOST,revision=REVISION,qualification='',
+            clock_source=config['clock_source'],clock_install=config['clock_install'],tail_diagnostics=True)))
+        staged=subprocess.run([sys.executable,str(here.parent/'shared24/stage.py'),'--args-file',str(stage_args)],
+            capture_output=True,timeout=2200)
+        Path('build.green.log').write_bytes(staged.stdout+staged.stderr)
+        if staged.returncode:
+            query="""import json,pathlib,re,sys
 p=pathlib.Path(sys.argv[1]);s=p/'build-status.txt';l=p/'build.log'
 lines=l.read_text(errors='replace').splitlines() if l.exists() else []
 e=[x.strip()[:220] for x in lines if re.search(r'error:|fatal error|undefined reference|CMake Error|overflow|failed',x,re.I)]
 print(json.dumps(dict(build_status=s.read_text().strip() if s.exists() else None,errors=e[:8])))
 """
-        read=subprocess.run([ssh,*OPTIONS,HOST,shlex.join(['python3','-c',query,root])],capture_output=True,timeout=30)
-        Path('build-status.green.log').write_bytes(read.stdout+read.stderr)
-        detail=json.loads(read.stdout) if read.returncode==0 else dict(status_read_exit=read.returncode)
-        emit(dict(host=HOST,revision=REVISION,phase='build',test_passed=False,npu_work_launched=False,
-                  build_exit=staged.returncode,detail=detail,green_log='build.green.log',stop_after_failure=True))
-        return 10
-    built=json.loads(staged.stdout)
-    assert built['revision']==REVISION
-    resource=here.parent.parent/'urma_bandwidth/release_devices79_compatible.py'
-    copied=subprocess.run([scp,*OPTIONS,str(resource),HOST+':'+root+'/read-pressure-release.py'],capture_output=True,timeout=60)
-    Path('release-upload.green.log').write_bytes(copied.stdout+copied.stderr)
-    assert copied.returncode==0,'resource helper upload failed; no test launched'
+            read=subprocess.run([ssh,*OPTIONS,HOST,shlex.join(['python3','-c',query,root])],capture_output=True,timeout=30)
+            Path('build-status.green.log').write_bytes(read.stdout+read.stderr)
+            detail=json.loads(read.stdout) if read.returncode==0 else dict(status_read_exit=read.returncode)
+            emit(dict(host=HOST,revision=REVISION,phase='build',test_passed=False,npu_work_launched=False,
+                      build_exit=staged.returncode,detail=detail,green_log='build.green.log',stop_after_failure=True))
+            return 10
+        built=json.loads(staged.stdout)
+        assert built['revision']==REVISION
+        resource=here.parent.parent/'urma_bandwidth/release_devices79_compatible.py'
+        copied=subprocess.run([scp,*OPTIONS,str(resource),HOST+':'+root+'/read-pressure-release.py'],capture_output=True,timeout=60)
+        Path('release-upload.green.log').write_bytes(copied.stdout+copied.stderr)
+        assert copied.returncode==0,'resource helper upload failed; no test launched'
     setup='set -e\nfor candidate in /usr/local/Ascend/cann-9.2.T101/set_env.sh /usr/local/Ascend/cann/set_env.sh /usr/local/Ascend/ascend-toolkit/set_env.sh /usr/local/Ascend/ascend-toolkit/latest/set_env.sh; do\n if [ -f "$candidate" ]; then source "$candidate" >/dev/null 2>&1; break; fi\ndone\n'
     setup+='export LD_LIBRARY_PATH='+shlex.quote(root+'/runtime-install/lib:'+root+'/runtime-install/lib64:'+root+'/dispatch-build')+':"${LD_LIBRARY_PATH:-}"\n'
     setup+='exec '+shlex.join(['python3','-',json.dumps(config,separators=(',',':'))])+'\n'
@@ -96,8 +107,8 @@ print(json.dumps(dict(build_status=s.read_text().strip() if s.exists() else None
     destination=Path(r'D:\ChenBohao\09-Tackle\01-BUX-disp-comb\result-trace\server79')/REVISION[:7]
     destination.mkdir(parents=True,exist_ok=True)
     artifacts={}
-    for source,name,key in ((row['trace'],'bs512-urma-nda32p5-vector-prefilter-quiet0-1.last.trace.json','trace_sha256'),
-        (root+'/'+LABEL+'/first-doorbell-breakdown.json','bs512-urma-nda32p5-vector-prefilter-quiet0-1.breakdown.json','breakdown_sha256')):
+    for source,name,key in ((row['trace'],artifact_stem+'.last.trace.json','trace_sha256'),
+        (root+'/'+LABEL+'/first-doorbell-breakdown.json',artifact_stem+'.breakdown.json','breakdown_sha256')):
         assert source.startswith(root+'/'+LABEL+'/')
         target=destination/name
         assert not target.exists(),'artifact exists; do not repeat or overwrite'
@@ -105,12 +116,12 @@ print(json.dumps(dict(build_status=s.read_text().strip() if s.exists() else None
         Path(key+'-copy.green.log').write_bytes(copied.stdout+copied.stderr)
         assert copied.returncode==0 and hashlib.sha256(target.read_bytes()).hexdigest()==row[key]
         artifacts[key]=str(target)
-    target=destination/'bs512-urma-nda32p5-vector-prefilter-quiet0-1.summary.json'
+    target=destination/(artifact_stem+'.summary.json')
     assert not target.exists()
     copied=subprocess.run([scp,*OPTIONS,HOST+':'+root+'/'+LABEL+'/summary.json',str(target)],capture_output=True,timeout=60)
     assert copied.returncode==0
     selected.update(trace_saved_on_green=True,local_trace=artifacts['trace_sha256'],local_breakdown=artifacts['breakdown_sha256'],local_summary=str(target))
-    (destination/'bs512-urma-nda32p5-vector-prefilter-quiet0-1.receipt.json').write_text(json.dumps(row))
+    (destination/(artifact_stem+'.receipt.json')).write_text(json.dumps(row))
     emit(selected);return 0
 
 

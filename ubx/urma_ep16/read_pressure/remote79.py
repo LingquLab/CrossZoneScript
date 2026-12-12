@@ -186,7 +186,16 @@ def main():
     label='bs32-full-nda0-urma-'+str(attempt) if bs==32 else 'bs512-full-nda32p5-urma-after-bs32-'+str(attempt)
     if bs==512 and percent==0:label='bs512-full-nda0-urma-bs512-control-'+str(attempt)
     if post_reboot:label='bs512-full-nda32p5-urma-post-reboot-'+str(attempt)
-    if diagnostic:label='bs512-full-nda32p5-urma-vector-prefilter-quiet0-1'
+    if diagnostic:
+        label=config.get('case_label','bs512-full-nda32p5-urma-vector-prefilter-quiet0-1')
+        assert label in ('bs512-full-nda32p5-urma-vector-prefilter-quiet0-1',
+                         'bs512-full-nda32p5-urma-vector-prefilter-quiet0-2')
+        if label.endswith('-2'):
+            previous=root/'bs512-full-nda32p5-urma-vector-prefilter-quiet0-1'
+            saved=json.loads((root/(previous.name+'-receipt.json')).read_text())
+            assert saved['revision']==revision and not saved['test_passed']
+            assert saved['verified_rounds_per_rank']==[0]*16
+            assert 'TsdProcessOpen failed: 31' in (previous/'rank14/worker.log').read_text()
     case=root/label
     assert not case.exists(),'case exists; inspect saved evidence, do not replay'
     if bs==32 and attempt==2:
