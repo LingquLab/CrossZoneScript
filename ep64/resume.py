@@ -293,12 +293,13 @@ runtime_env = "\n".join([
     'export LD_LIBRARY_PATH="$(dirname "$stdlib"):${LD_LIBRARY_PATH:-}"',
     "export PATH="+q(str(PurePosixPath(cfg["python"]).parent))+':"$PATH" PYTHONPATH="$PWD${PYTHONPATH:+:$PYTHONPATH}" DG_USE_LOCAL_VERSION=0',
 ])
-client=connect()
-try:
-    sweep()
-except Exception as exc:
-    if not st.get("stage","").startswith("failed:"):
-        record("failed:"+st.get("stage","start"), {"error":type(exc).__name__,"message":str(exc)[:300]})
-    raise
-finally:
-    client.close()
+if __name__ == "__main__":
+    client=connect()
+    try:
+        sweep()
+    except Exception as exc:
+        if not st.get("stage","").startswith("failed:"):
+            record("failed:"+st.get("stage","start"), {"error":type(exc).__name__,"message":str(exc)[:300]})
+        raise
+    finally:
+        client.close()
