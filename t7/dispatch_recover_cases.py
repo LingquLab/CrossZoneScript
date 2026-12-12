@@ -11,10 +11,10 @@ sys.path.insert(0, str(root/"src/tools/urma_coalesce_bench"))
 import run as bench
 from run_dispatch_nightly import build_matrix
 
-phase="ratio_bs32_128"
+phase,source_output,new_output=sys.argv[4:7]
 cases={c.name:c for c in build_matrix(phase)}
-batches=root/"results"/phase/"batches"
-destination=root/"results-resume"/phase
+batches=root/source_output/phase/"batches"
+destination=root/new_output/phase
 
 def collect():
     passed=set()
@@ -75,7 +75,7 @@ def main():
         if node_index==0:
             bench.write_json(folder/"result.json",rank0_results[name])
         bench.write_json(folder/f"node{node_index}.json",{"name":name,"node":node_index,"passed":True,
-                         "evidence":"original batch rank logs","source_output":"results/"+phase})
+                         "evidence":"original batch rank logs","source_output":source_output+"/"+phase})
         if not bench.is_case_completed(destination,cases[name],node_index):
             raise RuntimeError("Entry did not meet the branch resume contract")
     print(len(accepted))

@@ -97,6 +97,33 @@ def checkpoint(state):
     temp.write_text(json.dumps(state))
     temp.replace(ROOT / "status.json")
 
+def run_node_phase(node, phase, args):
+    # Keep the exit receipt and console output on the node for short, reconnectable SSH polls.
+    directory="results-final/launcher/"+phase
+    launch = """mkdir -p results-final/launcher
+mkdir -- "$1"
+work=$1
+shift
+nohup bash -c 'work=$1; shift; timeout -k 30 8h "$@"; code=$?; echo "$code" > "$work/exit.tmp"; mv "$work/exit.tmp" "$work/exit"' nightly "$work" "$@" >"$work/console.log" 2>&1 </dev/null &
+echo "$!" > "$work/pid"
+"""
+    remote(node,node_command(launch,directory,*args),capture_output=True,timeout=25)
+    deadline=time.monotonic()+8*3600+90
+    while time.monotonic()<deadline:
+        try:
+            status=remote(node,["bash","-c",
+                'if test -f "$1/exit"; then cat "$1/exit"; elif kill -0 "$(cat "$1/pid")" 2>/dev/null; then echo running; else echo missing; fi',
+                "nightly-status",ROOT/directory],capture_output=True,timeout=20).stdout.strip()
+        except (OSError,subprocess.SubprocessError):
+            time.sleep(5)
+            continue
+        if status.isdigit():
+            return int(status)
+        if status!=b"running":
+            raise RuntimeError(f"{node} lost the node launcher for {phase} without an exit receipt")
+        time.sleep(8)
+    raise TimeoutError(f"Nightly phase {phase} exceeded the node monitoring window on {node}")
+
 def run(reuse_staged, resume_cases):
     nodes = read_nodes()
     summaries = {}
@@ -104,13 +131,29 @@ def run(reuse_staged, resume_cases):
     with ThreadPoolExecutor(max_workers=8) as pool:
         if resume_cases:
             from dispatch_prepare_resume import prepare
-            checkpoint({"state": "recovering_case_results"})
-            recovered = prepare(nodes, pool)
-            (ROOT/"recovery.json").write_text(json.dumps({"validated_cases": recovered, "output": output}))
+            prior_state=json.loads((ROOT/"status.json").read_text())
+            phase=prior_state["phase"]
+            previous="results"
+            if phase=="pure_bs256_1024":
+                previous,output="results-resume","results-final"
+                summaries=prior_state["completed"]
+                first,count=PHASES[0]
+                if summaries.get(first)!={"passed":count,"participating_nodes":8}:
+                    raise RuntimeError("Missing completed first-phase evidence")
+            checkpoint({"state":"recovering_case_results","phase":phase,"completed":summaries})
+            recovered=prepare(nodes,pool,phase,previous,output)
+            if summaries:
+                def link_completed(node):
+                    remote(node,node_command('test -s "$1/$3/resume_state_node$4.json" && ln -s "../$1/$3" "$2/$3"',
+                                   previous,output,first,nodes.index(node)),capture_output=True)
+                list(pool.map(link_completed,nodes))
+            (ROOT/"recovery.json").write_text(json.dumps({"phase":phase,"validated_cases":recovered,"output":output}))
         else:
             checkpoint({"state": "staging"})
             stage(nodes, pool, reuse_staged)
         for phase_index, (phase, count) in enumerate(PHASES):
+            if phase in summaries:
+                continue
             checkpoint({"state": "waiting_for_idle", "phase": phase, "completed": summaries})
             wait_idle(nodes, pool, phase)
             checkpoint({"state": "running", "phase": phase, "completed": summaries})
@@ -122,6 +165,8 @@ def run(reuse_staged, resume_cases):
                         "--node-index", str(index), "--devices", *map(str, range(8))]
                 if resume_cases:
                     args.extend(["--resume", "--max-cases-per-batch", "16"])
+                if output=="results-final":
+                    return run_node_phase(node,phase,args)
                 command = ssh(node, node_command('exec timeout -k 30 8h "$@"', *args))
                 command[1:1] = ["-o","ServerAliveInterval=15","-o","ServerAliveCountMax=4"]
                 with (ROOT / f"{output}-{phase}-node{index}.log").open("wb") as log:
