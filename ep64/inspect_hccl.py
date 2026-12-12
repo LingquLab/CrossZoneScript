@@ -1,13 +1,91 @@
-import json, shlex
+"""Read the failed local-rank process on each node and return genuine error records."""
+import json
+import shlex
+
 import resume as job
 
-probe = "import json, os, re, socket\nfrom pathlib import Path\np=Path('/tmp/dg-hybrid-98e042a-r2/latency-upstream')\nlog=p/'worker.log'; stamp=log.stat().st_mtime; text=log.read_text(errors='replace')[-250000:]\npids=set(re.findall(r'(?:Terminating process\\s+|\\bPID\\s*[:=]\\s*)(\\d{2,})',text,re.I))\nfailure=re.compile(r'\\[ERROR\\]|(?:fail(?:ed|ure)|denied|not support|not found|unreachable|timeout|invalid|cannot|not permitted|exhaust|refused|out of memory)',re.I)\nrelevant=re.compile(r'hccl|hcomm|ub.?mem|urma|ubcore|drv[Mm]em|socket|endpoint|notif|devmm|symmetric|map.*memory',re.I)\ndef clean(s):\n    s=re.sub(r'0x[0-9a-f]{9,}', '0x...', s, flags=re.I)\n    if re.search(r'password|passwd|credential|private.key|authorization:|://[^/ ]+@',s,re.I): return ''\n    return s.strip()[:420]\nworker=[]\nfor l in text.splitlines():\n    if failure.search(l) and relevant.search(l) and not l.startswith('  File'):\n        val=clean(l)\n        if val and val not in worker: worker.append(val)\nroots=[Path.home()/'ascend/log/debug/plog',Path.home()/'ascend/log/run/plog',Path('/var/log/npu/slog/debug/plog'),Path('/var/log/npu/slog/run/plog')]\nif os.getenv('ASCEND_PROCESS_LOG_PATH'):\n    root=Path(os.environ['ASCEND_PROCESS_LOG_PATH']);roots[:0]=[root/'debug/plog',root/'run/plog',root/'plog']\nfiles=[]\nfor root in roots:\n    if root.is_dir():\n        for f in root.glob('plog*'):\n            if f.is_file() and stamp-300<=f.stat().st_mtime<=stamp+45:\n                match=re.search(r'plog[-_](\\d+)',f.name)\n                files.append((0 if match and match[1] in pids else 1,abs(stamp-f.stat().st_mtime),f))\nevidence=[]\nfor _,__,f in sorted(files)[:24]:\n    with f.open('rb') as stream:\n        stream.seek(max(0,f.stat().st_size-384*1024));lines=stream.read().decode(errors='replace').splitlines()\n    if not any('HcclChannelAcquire' in l or 'deep_gemm_mega_moe' in l for l in lines): continue\n    anchor=next((i for i,l in enumerate(lines) if 'HcclChannelAcquire' in l and failure.search(l)),len(lines)-1)\n    ls=[clean(l) for l in lines[max(0,anchor-160):anchor+2] if failure.search(l) and relevant.search(l)]\n    ls=list(dict.fromkeys(v for v in ls if v))\n    if ls:\n        evidence.append({'file':f.name,'first':ls[:3],'near_acquire':ls[-3:]})\n        if len(evidence)==2: break\nprint(json.dumps({'host':socket.gethostname(),'worker':worker[:3]+worker[-1:],'plog_candidates':len(files),'plog':evidence,'samples':len(list(p.glob('case*/rank*_msprof.csv'))),'mapped_uburma_devices':len(list(Path('/dev/uburma').glob('*'))),'shm_MiB':int(os.statvfs('/dev/shm').f_bavail*os.statvfs('/dev/shm').f_frsize/1048576),'hccl_env':{k:os.getenv(k) for k in ('HCCL_SOCKET_IFNAME','HCCL_HOST_SOCKET_PORT_RANGE','HCCL_NPU_SOCKET_PORT_RANGE','HCCL_INTER_HCCS_DISABLE','HCCL_SOCKET_FAMILY','HCCL_OP_EXPANSION_MODE') if os.getenv(k)}}))"
-job.client = job.connect()
+PROBE = r'''
+import json, os, re, socket, sys
+from collections import Counter
+from pathlib import Path
+
+case=Path(sys.argv[1]); node=int(sys.argv[2])
+worker=case/"worker.log"
+last=worker.stat().st_mtime
+with worker.open("rb") as f:
+    f.seek(max(0,f.stat().st_size-512*1024))
+    log=f.read().decode(errors="replace")
+match=re.search(r"-- Process (\d+) terminated with the following error:",log)
+local=int(match[1]) if match else None
+group_rank=node*8+local if local is not None else None
+rank_tag=f"userRank[{group_rank}]"
+roots=[Path.home()/"ascend/log",Path("/var/log/npu/slog")]
+if os.environ.get("ASCEND_PROCESS_LOG_PATH"): roots.insert(0,Path(os.environ["ASCEND_PROCESS_LOG_PATH"]))
+paths={f for root in roots for sub in ("debug/plog","run/plog","plog") for f in (root/sub).glob("plog*")
+       if f.is_file() and last-360<=f.stat().st_mtime<=last+45}
+
+def read(path):
+    with path.open("rb") as f:
+        f.seek(max(0,path.stat().st_size-6*1024*1024))
+        return f.read().decode(errors="replace").splitlines()
+
+def clean(line):
+    if re.search(r"password|passwd|credential|private.key|authorization:|://[^/ ]+@",line,re.I): return ""
+    line=re.sub(r"0x[0-9a-f]{9,}","0x...",line,flags=re.I)
+    return line.strip()[:440]
+
+files=[]; worker_pids=set()
+for path in sorted(paths,key=lambda p:abs(p.stat().st_mtime-last)):
+    lines=read(path)
+    if not any(rank_tag in line and "userRankSize[64]" in line for line in lines): continue
+    m=re.search(r"plog[-_](\d+)",path.name)
+    if m: worker_pids.add(m[1])
+    files.append((path,lines))
+if worker_pids:
+    already={p for p,_ in files}
+    for path in sorted(paths-already):
+        if any(re.search(r"plog[-_]"+pid+r"[_\-.]",path.name) for pid in worker_pids):
+            files.append((path,read(path)))
+severity=re.compile(r"^\s*\[(ERROR|FATAL|ERR|WARN(?:ING)?)\]",re.I)
+bad_warn=re.compile(r"\bfailed\b|\berrno\b|\bnot supported\b|\bcan(?:not|'t)\b|\bdenied\b|\brefused\b|\bret\[(?!0\])",re.I)
+key=re.compile(r"\bHCCL\b|\bHCOMM\b|\bDRV\b|\bRUNTIME\b|\bASCENDCL\b|\bDEVMM\b|ChannelAcquire|U[Bb][Mm]em|IpcMem|endpoint|ra_ub|HDC",re.I)
+counts=Counter(); rows=[]
+for path,lines in files:
+    init=next((n for n,v in enumerate(lines) if "InitCollComm" in v and rank_tag in v),0)
+    for n,line in enumerate(lines):
+        sev=severity.search(line)
+        if not sev: continue
+        if sev[1].upper().startswith("WARN") and not bad_warn.search(line): continue
+        counts[sev[1]]+=1
+        if n>=init and key.search(line):
+            v=clean(line)
+            if v: rows.append((path.name,n,v))
+rows.sort(key=lambda item: (re.search(r"\d{4}-\d{2}-\d{2}-\d{2}:\d{2}:\d{2}\.\d+",item[2]) or [""])[0])
+unique=[]; seen=set()
+for name,n,v in rows:
+    signature=re.sub(r"^.*?(?=\[[\w./-]+\.(?:cc|cpp|c|h):\d+\])","",v)
+    if signature not in seen:
+        seen.add(signature);unique.append(v)
+acq=[]
+if not unique:
+    for path,lines in files:
+        matches=[clean(v) for v in lines if re.search(r"HcclChannelAcquire|ChannelMgr|ChannelManager|AllocChannel|CreateChannel|Transport.*Error|HcommChannel",v,re.I)]
+        acq.extend(v for v in matches[-3:] if v)
+print(json.dumps({"node":node,"rank":group_rank,"pids":sorted(worker_pids),"files":[p.name for p,l in files],
+    "levels":dict(counts),"first_errors":unique[:6],"last_errors":unique[-2:] if len(unique)>6 else [],
+    "channel_records":acq[:3],"pmu_files":len(list(case.glob("case*/rank*_msprof.csv")))},ensure_ascii=True))
+'''
+
+def node_diagnostic(i):
+    case=job.remote+"/latency-upstream"
+    cmd=shlex.join([job.cfg["python"],"-c",PROBE,case,str(i)])
+    return job.run_node(i,job.docker(cmd),75)
+
+job.client=job.connect()
 try:
-    shell = job.docker("source "+shlex.quote(job.cfg["cann"])+" >/dev/null && "+shlex.join([job.cfg["python"],"-c",probe]))
-    rows = job.many(lambda i: job.run_node(i,shell,50))
-    summaries = [json.loads(text.strip().splitlines()[-1]) if rc == 0 else {"probe_rc":rc} for rc,text in rows]
-    print(json.dumps(summaries,ensure_ascii=True))
-    if any(rc != 0 for rc,_ in rows): raise SystemExit(2)
+    rows=job.many(node_diagnostic)
+    reports=[json.loads(out.strip().splitlines()[-1]) if rc==0 else {"node":i,"probe_rc":rc} for i,(rc,out) in enumerate(rows)]
+    print(json.dumps(reports,ensure_ascii=True))
+    if any(rc for rc,_ in rows): raise SystemExit(2)
 finally:
     job.client.close()
