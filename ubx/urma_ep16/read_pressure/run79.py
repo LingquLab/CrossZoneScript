@@ -32,13 +32,18 @@ def main():
     config=json.loads(parser.parse_args().args_file.read_text())
     assert config['host']==HOST and config['revision']==REVISION
     assert (config['bs'],config['rdma_percent'],config['attempt'])==(512,32.5,1)
-    assert config.get('post_reboot') is False
+    post_reboot=config.get('post_reboot',False)
+    assert type(post_reboot) is bool
     retained_retry=config.pop('retained_retry',False)
     assert type(retained_retry) is bool
+    assert not post_reboot or retained_retry
+    if post_reboot:
+        assert config['expected_boot_id']!='a6731042-b330-4ead-a770-335b5f752a33'
     if retained_retry:
-        LABEL='bs512-full-nda32p5-urma-vector-prefilter-quiet0-2'
+        LABEL=('bs512-full-nda32p5-urma-vector-prefilter-quiet0-post-reboot7-1' if post_reboot else
+               'bs512-full-nda32p5-urma-vector-prefilter-quiet0-2')
         config['case_label']=LABEL
-    artifact_stem='bs512-urma-nda32p5-vector-prefilter-quiet0-'+('2' if retained_retry else '1')
+    artifact_stem='bs512-urma-nda32p5-vector-prefilter-quiet0-'+('post-reboot7-1' if post_reboot else '2' if retained_retry else '1')
     config['doorbell_profile']=True
     root='/root/ubx-ep16-urma-'+REVISION[:12]
     win=Path(os.environ.get('WINDIR','C:/Windows'))/'System32/OpenSSH/ssh.exe'
@@ -46,7 +51,7 @@ def main():
     assert ssh and scp
     here=Path(__file__).resolve().parent
     # Bridge may run entries in the shared session cwd; only this task-owned child is an execution marker.
-    work=Path.cwd()/(TASK+('-retained-retry' if retained_retry else '-2'))
+    work=Path.cwd()/(TASK+('-post-reboot7' if post_reboot else '-retained-retry' if retained_retry else '-2'))
     assert not work.exists(),'this task execution was already attempted; inspect its saved effects'
     work.mkdir();os.chdir(work)
     if retained_retry:
@@ -90,7 +95,7 @@ print(json.dumps(dict(build_status=s.read_text().strip() if s.exists() else None
         emit(dict(host=HOST,revision=REVISION,phase='run',test_passed=False,exit_code=run.returncode,
             error=run.stderr.decode(errors='replace')[-900:],green_log='run.green.log',stop_after_failure=True))
         return 10
-    keys=('host','revision','bs','ep_size','test_passed','boot_id','phase','error','warmup','measured',
+    keys=('host','revision','bs','ep_size','test_passed','boot_id','post_reboot','phase','error','warmup','measured',
         'rdma_percent','nda_stage_tokens','nda_provider_selection_log_count','verified_rounds_per_rank',
         'worker_errors','coordinator_errors','invalid_round_records','evidence','provenance','fixed_wait_seconds',
         'rank_mean_us','round_rank_max_mean_us','round_rank_max_p95_us','trace_sha256','event_count',

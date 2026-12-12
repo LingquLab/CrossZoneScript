@@ -189,7 +189,9 @@ def main():
     if diagnostic:
         label=config.get('case_label','bs512-full-nda32p5-urma-vector-prefilter-quiet0-1')
         assert label in ('bs512-full-nda32p5-urma-vector-prefilter-quiet0-1',
-                         'bs512-full-nda32p5-urma-vector-prefilter-quiet0-2')
+                         'bs512-full-nda32p5-urma-vector-prefilter-quiet0-2',
+                         'bs512-full-nda32p5-urma-vector-prefilter-quiet0-post-reboot7-1')
+        assert post_reboot == ('post-reboot7' in label)
         if label.endswith('-2'):
             previous=root/'bs512-full-nda32p5-urma-vector-prefilter-quiet0-1'
             saved=json.loads((root/(previous.name+'-receipt.json')).read_text())
