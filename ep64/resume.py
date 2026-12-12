@@ -65,11 +65,12 @@ def checked(name, rows):
     for i, (rc, output) in enumerate(rows):
         if rc:
             (job / f"{name}-{i}.log").write_text(output, encoding="utf-8")
-            lines = [s[:340] for s in output.splitlines() if re.search(r"fatal error|error:|undefined reference|ModuleNotFound|RuntimeError|Error:|missing|not found|failed|No such file|timed out", s, re.I)]
+            lines = [s[:340] for s in output.splitlines() if re.search(r"worker_phase=|fatal error|error:|undefined reference|ModuleNotFound|RuntimeError|Error:|missing|not found|failed|No such file|timed out", s, re.I)]
             failures.append({"node": i, "rc": rc, "diagnostic": (lines[:3] or ["see worker.log"])})
     if failures:
         record("failed:" + name, failures)
-        raise RuntimeError(name + " failed on " + str([f["node"] for f in failures]))
+        phases = [s for f in failures for s in f["diagnostic"] if s.startswith("worker_phase=")]
+        raise RuntimeError(name + " failed on " + str([f["node"] for f in failures]) + ("; " + phases[0] if phases else ""))
     return [out for _, out in rows]
 
 def baseline_archive():
@@ -215,13 +216,37 @@ def worker_args(kind, pct, bs, output):
         argv += ["--combine-policy", "mte"]
     elif pct is not None:
         argv += ["--remote-mte-percent",str(pct)]
-    if kind == "check":
-        return argv+["--skip-prof","--skip-baseline-timing","--num-correctness-tests","2"]
+    if kind == "check" or (kind == "latency" and cfg.get("check_before_timing")):
+        argv += ["--skip-prof","--skip-baseline-timing","--num-correctness-tests","2"]
+        if kind == "latency":
+            argv += ["--measure-timer","--samples-dir",output]
+        return argv
     if kind == "timer":
         return argv+["--skip-baseline","--skip-prof","--timer-dir",output]
     return argv+["--skip-baseline","--skip-prof","--measure-timer","--samples-dir",output]
 
-def sample(kind, pct, bs, label=None, checkout=None, candidate_cache=None):
+WORKER_PHASE = r"""import json, re, sys, time
+from pathlib import Path
+log = Path(sys.argv[1])
+if not log.is_file():
+    print('worker_phase=' + json.dumps({'log_exists': False}))
+    raise SystemExit(0)
+with log.open('rb') as stream:
+    head = stream.read(65536).decode(errors='replace')
+    stream.seek(max(0, log.stat().st_size - 65536))
+    tail = stream.read().decode(errors='replace')
+text = head if log.stat().st_size <= 65536 else head + '\n' + tail
+passed = bool(re.search(r'\bPASS\s*$', text, re.M))
+entered = bool(re.search(r'\[\s*\d+/\d+\].*?tokens=', text))
+phase = ('reference_passed' if passed else 'case_entered' if entered else
+         'parent_initialized' if 'Initializing ' in text else 'before_parent_marker')
+numbers = dict(phase=phase, bytes=log.stat().st_size)
+if len(sys.argv) > 2:
+    numbers.update(rc=int(sys.argv[2]), seconds=int(time.time()) - int(sys.argv[3]))
+print('worker_phase=' + json.dumps(numbers))
+"""
+
+def sample(kind, pct, bs, label=None, checkout=None, candidate_cache=None, kernel_sha256=None):
     label = label or ("upstream" if pct is None else "mte"+str(pct))
     tag = kind+"-"+label
     output = run_output+"/"+tag
@@ -232,16 +257,25 @@ def sample(kind, pct, bs, label=None, checkout=None, candidate_cache=None):
         env = f"export MASTER_ADDR={q(hosts[0])} MASTER_PORT={int(cfg['master_port'])} WORLD_SIZE={len(hosts)} RANK={i} EP_DISABLE_BARRIER_PROFILING=0"
         env += " DG_JIT_CACHE_DIR=" + q(candidate_cache or remote + ("/jit-base" if pct is None else "/jit-candidate"))
         args = worker_args(kind,pct,bs,output)
-        command = "\n".join(["set -e","cd "+q(where),runtime_env,env,"mkdir -p "+q(output),
-                                "timeout -k 18 2100 "+shlex.join(args)+" >"+q(output+"/worker.log")+" 2>&1 || { rc=$?; tail -35 "+q(output+"/worker.log")+"; exit \"$rc\"; }"])
+        verify = ":"
+        if kernel_sha256:
+            assert re.fullmatch(r"[0-9a-f]{64}", kernel_sha256)
+            verify = "sha256sum --check --status <<< " + q(kernel_sha256 + "  deep_gemm/include/deep_gemm/mega_moe.hpp")
+        log = output + "/worker.log"
+        phase = shlex.join([cfg["python"], "-c", WORKER_PHASE, log])
+        command = "\n".join(["set -e","cd "+q(where),verify,runtime_env,env,"export PYTHONUNBUFFERED=1","mkdir -p "+q(output),
+                            "started=$(date +%s)",
+                            "timeout -k 18 2100 "+shlex.join(args)+" >"+q(log)+" 2>&1 || { rc=$?; "+phase+' "$rc" "$started"; tail -35 '+q(log)+'; exit "$rc"; }'])
+        if kind == "check" or (kind == "latency" and cfg.get("check_before_timing")):
+            command += "\n" + "test \"$(grep -Ec '(^|[[:space:]])PASS[[:space:]]*$' "+q(log)+")\" -eq "+str(len(bs))
         if kind!="check":
             command += "\n"+shlex.join([cfg["python"],"-c",COLLECT,output,kind,str(i),*map(str,bs)])
             command += "\n"+shlex.join(["find",output,"-type","f","(","-name","*timer.json","-o","-name","*timer.csv","-o","-name","msprof_*.json",")","-exec","gzip","-1","--","{}","+"])
         return run_node(i,docker(command),2400)
     outputs = checked(tag,many(worker))
-    if kind == "check":
+    if kind == "check" or (kind == "latency" and cfg.get("check_before_timing")):
         st["correctness"][label]={"reference":"DeepEP + grouped GEMMs", "ranks":len(hosts)*8,"bs":bs}
-    else:
+    if kind != "check":
         st["timer" if kind=="timer" else "latency_us"][label]=summarize(kind,bs,outputs)
     record("finished:"+tag,bs)
 
@@ -438,6 +472,13 @@ def sweep():
     if cfg.get("previous_evidence"):
         prior=json.loads((root/cfg["previous_evidence"]/"state.json").read_text(encoding="utf-8"))
         st["previous"]={k:prior.get(k) for k in ("candidate","stage","failures","latency_us","correctness")}
+        if cfg.get("previous_worker"):
+            prior_log = "/tmp/dg-" + cfg["previous_evidence"] + "/" + cfg["previous_worker"] + "/worker.log"
+            cmd = shlex.join([cfg["python"], "-c", WORKER_PHASE, prior_log])
+            rows = many(lambda i: run_node(i, docker(cmd), 30))
+            st["previous"]["workers"] = [
+                json.loads(out.strip().splitlines()[-1].removeprefix("worker_phase=")) if rc == 0 else {"probe_rc": rc}
+                for rc, out in rows]
     prepare()
     if "after_run" in cfg:
         record("waiting-for-prior-sweep", cfg["after_run"])
@@ -454,7 +495,7 @@ def sweep():
         st["failures"] = {}
         for case in cfg["comparison"]:
             try:
-                sample(case["kind"], case["route"], case.get("bs", tokens), case["label"], case.get("checkout"), case.get("cache"))
+                sample(case["kind"], case["route"], case.get("bs", tokens), case["label"], case.get("checkout"), case.get("cache"), case.get("kernel_sha256"))
             except RuntimeError:
                 if not st["stage"].startswith("failed:"):
                     raise
