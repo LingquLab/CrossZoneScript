@@ -47,7 +47,7 @@ def main():
   saved_mode=remote(['python3','-c','import pathlib,sys;p=pathlib.Path(sys.argv[1]);print(p.read_text().strip() if p.exists() else "OFF")',root+'/build-tail-diagnostics']).decode().strip()
   assert saved_mode==tail_mode,'existing build diagnostic mode differs; inspect instead of rebuilding'
   print(json.dumps(dict(built=True,revision=revision,root=root,host=host,reused=True)));return
- with tempfile.TemporaryDirectory(prefix='urma-ep16-src-',dir=Path.cwd(),ignore_cleanup_errors=True) as tmp:
+ with tempfile.TemporaryDirectory(prefix='ubx79-',ignore_cleanup_errors=True) as tmp:
   work=Path(tmp).resolve();repo=work/'candidate'
   call(['git','init','--quiet',str(repo)])
   call(['git','-c','http.version=HTTP/1.1','-c','http.https://github.com/.sslVerify=false','-C',str(repo),'fetch','--no-tags','--depth=1','https://github.com/LingquLab/TileXR.git',revision],240)
