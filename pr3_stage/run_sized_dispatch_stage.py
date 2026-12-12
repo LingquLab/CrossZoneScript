@@ -34,14 +34,15 @@ def adapt_host(host,sdk):
 
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--args-file',type=Path,required=True,help='显式JSON：op_mode=dispatch/no-combine；preflight_only默认false，true仅CPU预检；固定BS1024/T0/T1/C1，09:30截止')
+    parser.add_argument('--args-file',type=Path,required=True,help='显式JSON：op_mode=dispatch/no-combine/dispatch-combine；preflight_only默认false，true仅CPU预检；固定BS1024/T0/T1/C1，09:30截止')
     args=parser.parse_args();config=json.loads(args.args_file.read_text(encoding='utf-8'))
-    mode=config.get('op_mode','dispatch');assert mode in ('dispatch','no-combine')
+    mode=config.get('op_mode','dispatch');assert mode in ('dispatch','no-combine','dispatch-combine')
     assert config.get('deadline_epoch',DEADLINE)==DEADLINE
     output=args.args_file.resolve().parent;runs=Path.cwd()/'runs'
-    if mode=='no-combine':
-        passed=json.loads((runs/'pr3-pod2-sized-dispatch-stage-isolation-20261213/1/execution/sized-stage-summary.json').read_text(encoding='utf-8'))
-        assert passed['status']=='PASS' and passed['op_mode']=='dispatch' and passed['cleanup_confirmed']
+    if mode!='dispatch':
+        required_iteration,required_mode=(1,'dispatch') if mode=='no-combine' else (2,'no-combine')
+        passed=json.loads((runs/f'pr3-pod2-sized-dispatch-stage-isolation-20261213/{required_iteration}/execution/sized-stage-summary.json').read_text(encoding='utf-8'))
+        assert passed['status']=='PASS' and passed['op_mode']==required_mode and passed['cleanup_confirmed']
         assert passed['candidate']==CANDIDATE and passed['sdk_commit']==SDK_COMMIT and passed['worker_sha256']==WORKER_SHA
     # 前一统计实验已停止于retained；不从仍在运行的窗口接续。
     previous=runs/'pr3-pod2-full-statistics-diagnostic-20261213/1/execution/retained'
@@ -71,7 +72,8 @@ def main():
         return
     assert time.time()<DEADLINE-360,'deadline too close; do not launch'
     phase=output/mode;phase.mkdir()
-    requested=dict(backend='tilexr',transport='mte',trial='R1',mode=mode,stages=['dispatch'] if mode=='dispatch' else ['dispatch','gmm'],
+    stages={'dispatch':['dispatch'],'no-combine':['dispatch','gmm'],'dispatch-combine':['dispatch','combine']}[mode]
+    requested=dict(backend='tilexr',transport='mte',trial='R1',mode=mode,stages=stages,
         dispatch_urma_write=True,batches=[1024],deadline_epoch=DEADLINE,expected_workspace=workspace,
         **{k:sdk[k] for k in ('sdk_commit','sdk_library_sha256','test_source_commit','host_publish_dir')})
     (output/'phase-status.json').write_text(json.dumps(dict(stage='running',mode=mode,dispatch_urma_write=True))+'\n',encoding='utf-8')
