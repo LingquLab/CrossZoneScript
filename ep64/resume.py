@@ -186,7 +186,9 @@ def worker_args(kind, pct, bs, output):
     argv = [cfg["python"],"tests/test_mega_moe.py","--num-processes","8","--hidden","5120","--intermediate-hidden","2304",
             "--num-experts","384","--num-topk","6","--num-shared-experts","1","--activation-clamp","10","--routing","balanced",
             "--low-latency","1","--clock-align","1","--num-tokens",*map(str,bs)]
-    if pct is not None:
+    if pct == "native-mte":
+        argv += ["--combine-policy", "mte"]
+    elif pct is not None:
         argv += ["--remote-mte-percent",str(pct)]
     if kind == "check":
         return argv+["--skip-prof","--skip-baseline-timing","--num-correctness-tests","2"]
@@ -194,16 +196,16 @@ def worker_args(kind, pct, bs, output):
         return argv+["--skip-baseline","--skip-prof","--timer-dir",output]
     return argv+["--skip-baseline","--skip-prof","--measure-timer","--samples-dir",output]
 
-def sample(kind, pct, bs):
-    label = "upstream" if pct is None else "mte"+str(pct)
+def sample(kind, pct, bs, label=None, checkout=None, candidate_cache=None):
+    label = label or ("upstream" if pct is None else "mte"+str(pct))
     tag = kind+"-"+label
     output = run_output+"/"+tag
-    where = source if pct is not None else baseline_source
+    where = checkout or (source if pct is not None else baseline_source)
     wait_free(tag)
     record("running:"+tag,bs)
     def worker(i):
         env = f"export MASTER_ADDR={q(hosts[0])} MASTER_PORT={int(cfg['master_port'])} WORLD_SIZE={len(hosts)} RANK={i} EP_DISABLE_BARRIER_PROFILING=0"
-        env += " DG_JIT_CACHE_DIR=" + q(remote + ("/jit-base" if pct is None else "/jit-candidate"))
+        env += " DG_JIT_CACHE_DIR=" + q(candidate_cache or remote + ("/jit-base" if pct is None else "/jit-candidate"))
         args = worker_args(kind,pct,bs,output)
         command = "\n".join(["set -e","cd "+q(where),runtime_env,env,"mkdir -p "+q(output),
                                 "timeout -k 18 2100 "+shlex.join(args)+" >"+q(output+"/worker.log")+" 2>&1 || { rc=$?; tail -35 "+q(output+"/worker.log")+"; exit \"$rc\"; }"])
@@ -259,11 +261,12 @@ done
 
 def prepare():
     if "candidate_archive_sha256" in cfg:
-        previous = json.loads((root / cfg["after_run"] / "state.json").read_text(encoding="utf-8"))
+        previous = json.loads((root / cfg.get("reference_run", cfg["after_run"]) / "state.json").read_text(encoding="utf-8"))
         assert previous["base"] == base and previous["candidate"] == cfg["source_revision"]
         record("candidate-source")
         archive = job / "candidate.tar.gz"
-        url = "https://codeload.github.com/sixer567/DeepGEMM-Ascend-public/tar.gz/" + candidate
+        owner = cfg.get("archive_owner", "sixer567")
+        url = f"https://codeload.github.com/{owner}/DeepGEMM-Ascend-public/tar.gz/{candidate}"
         subprocess.run(["curl.exe", "--fail", "--location", "--silent", "--show-error", "--insecure", "--proxy-insecure",
                         "--retry", "2", "--connect-timeout", "12", "--max-time", "120", "-o", str(archive), url],
                        check=True, capture_output=True, timeout=390)
@@ -356,6 +359,23 @@ def sweep():
             time.sleep(5)
     elif "hccl_npu_ports" in cfg:
         check_channels()
+    if "comparison" in cfg:
+        st["failures"] = {}
+        for case in cfg["comparison"]:
+            try:
+                sample(case["kind"], case["route"], tokens, case["label"], case.get("checkout"), case.get("cache"))
+            except RuntimeError:
+                if not st["stage"].startswith("failed:"):
+                    raise
+                st["failures"][st["stage"]] = st["detail"]
+                record("case-recorded")
+        record("failed:comparison" if st["failures"] else "complete", list(st["failures"]))
+        print(json.dumps({"candidate":candidate,"base":base,"stage":st["stage"],"latency_us":st["latency_us"],
+                          "timer_available":list(st["timer"]),"correctness":st["correctness"],
+                          "failed_cases":list(st["failures"]),"archive":str(job)}))
+        if st["failures"]:
+            raise SystemExit(1)
+        return
     sample("latency",None,tokens)
     for pct in ratios:
         sample("latency",pct,tokens)
