@@ -1,4 +1,4 @@
-"""Read the existing latency worker evidence for the receive-window and prefetch runs."""
+"""Read the saved worker evidence for revision-pinned native MTE latency failures."""
 import json
 import re
 import shlex
@@ -52,6 +52,7 @@ def main():
     subjects = {
         "reduce-window-f0a8767-r14": ("f0a87672879909c0bad2d684fc59cc52d0a9cc20", "latency-window-mte100"),
         "routed-prefetch-2fa2c1b-r15": ("2fa2c1b38941cded26d589e70e9c99dbd0374fb7", "latency-prefetch-mte100"),
+        "native-aiv0-a4046f5-r16": ("a4046f56ed0f655555843d243a0d0634b031f1e4", "latency-historical-native-mte"),
     }
     candidate, tag = subjects[cfg["run"]]
     assert cfg["container"] == "deepep_test" and len(set(cfg["nodes"])) == 8
@@ -80,6 +81,14 @@ def main():
         for field in ("messages","frames"):
             for value in dict.fromkeys([*worker.get(field, []),*saved.get(field, [])]):
                 groups.setdefault(field, {}).setdefault(value, []).append(node)
+    if cfg["run"] == "native-aiv0-a4046f5-r16":
+        from native_receive_owners import retryable_clock_failure
+        print(json.dumps(dict(run=cfg["run"], case=tag, tested_revision="03a7fc0635941c502278352ea5e519f19180b07b",
+                              candidate=candidate, stage=state["stage"], workers=rows,
+                              automatic_retry_eligible=retryable_clock_failure(resume.job, "historical-native-mte", failures),
+                              messages=dict(list(groups.get("messages", {}).items())[:12]),
+                              frames=dict(list(groups.get("frames", {}).items())[:12]))))
+        return
     baseline = json.loads((resume.root / "reduce-window-f0a8767-r14" / "state.json").read_text(encoding="utf-8"))
     assert baseline["base"] == state["base"] and baseline["candidate"] == subjects["reduce-window-f0a8767-r14"][0]
     urma = baseline.get("timer", {}).get("upstream-v0", {}).get("64", {})
