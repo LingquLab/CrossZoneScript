@@ -86,7 +86,7 @@ def baseline_archive():
     if not git("cat-file","-e",base+"^{commit}",check=False).returncode:
         for pathspec in ("third-party/deep-jit","third-party/magic_enum"):
             assert git("rev-parse",base+":"+pathspec).stdout == git("rev-parse",candidate+":"+pathspec).stdout
-        git("archive","--format=tar.gz","--prefix=base/","--output="+str(path),base)
+        git("-c","core.autocrlf=false","archive","--format=tar.gz","--prefix=base/","--output="+str(path),base)
     else:
         subprocess.run(["curl.exe","--fail","--location","--silent","--show-error","--insecure","--proxy-insecure",
                         "--connect-timeout","12","--max-time","90","--output",str(path),cfg["base_archive_url"]],
@@ -246,6 +246,15 @@ if len(sys.argv) > 2:
 print('worker_phase=' + json.dumps(numbers))
 """
 
+VERIFY_HEADER = r"""import hashlib, sys
+from pathlib import Path
+
+header = Path('deep_gemm/include/deep_gemm/mega_moe.hpp').read_bytes()
+digest = hashlib.sha256(header.replace(b'\r\n', b'\n')).hexdigest()
+if digest != sys.argv[1]:
+    raise SystemExit(f'kernel header verification failed: expected {sys.argv[1]}, got {digest}')
+"""
+
 def sample(kind, pct, bs, label=None, checkout=None, candidate_cache=None, kernel_sha256=None):
     label = label or ("upstream" if pct is None else "mte"+str(pct))
     tag = kind+"-"+label
@@ -260,10 +269,10 @@ def sample(kind, pct, bs, label=None, checkout=None, candidate_cache=None, kerne
         verify = ":"
         if kernel_sha256:
             assert re.fullmatch(r"[0-9a-f]{64}", kernel_sha256)
-            verify = "sha256sum --check --status <<< " + q(kernel_sha256 + "  deep_gemm/include/deep_gemm/mega_moe.hpp")
+            verify = shlex.join([cfg["python"], "-c", VERIFY_HEADER, kernel_sha256])
         log = output + "/worker.log"
         phase = shlex.join([cfg["python"], "-c", WORKER_PHASE, log])
-        command = "\n".join(["set -e","cd "+q(where),verify,runtime_env,env,"export PYTHONUNBUFFERED=1","mkdir -p "+q(output),
+        command = "\n".join(["set -e","cd "+q(where),runtime_env,verify,env,"export PYTHONUNBUFFERED=1","mkdir -p "+q(output),
                             "started=$(date +%s)",
                             "timeout -k 18 2100 "+shlex.join(args)+" >"+q(log)+" 2>&1 || { rc=$?; "+phase+' "$rc" "$started"; tail -35 '+q(log)+'; exit "$rc"; }'])
         if kind == "check" or (kind == "latency" and cfg.get("check_before_timing")):
@@ -494,6 +503,9 @@ def sweep():
     if "comparison" in cfg:
         st["failures"] = {}
         for case in cfg["comparison"]:
+            if (cfg.get("check_before_timing") and case["kind"] == "timer"
+                    and "failed:latency-" + case["label"] in st["failures"]):
+                continue
             try:
                 sample(case["kind"], case["route"], case.get("bs", tokens), case["label"], case.get("checkout"), case.get("cache"), case.get("kernel_sha256"))
             except RuntimeError:
