@@ -38,7 +38,7 @@ def jump_password(path):
     return match.group(1)
 
 
-def run_jump(args, command):
+def run_jump(args, command, *, input_file=None, timeout=150):
     git = shutil.which('git')
     git_ssh = Path(git).resolve().parent.parent / 'usr/bin/ssh.exe' if git else None
     ssh = str(git_ssh) if git_ssh and git_ssh.is_file() else shutil.which('ssh')
@@ -64,7 +64,7 @@ def run_jump(args, command):
         cmd = [ssh, '-T', '-o', 'StrictHostKeyChecking=accept-new', '-o', 'ConnectTimeout=8',
                '-o', 'PubkeyAuthentication=no', '-o', 'PreferredAuthentications=password',
                '-o', 'NumberOfPasswordPrompts=1', '-p', str(args['port']), 'root@' + args['jump'], command]
-        result = subprocess.run(cmd, env=env, capture_output=True, stdin=subprocess.DEVNULL, timeout=150)
+        result = subprocess.run(cmd, env=env, capture_output=True, stdin=input_file if input_file is not None else subprocess.DEVNULL, timeout=timeout)
     if result.returncode:
         err = result.stderr.decode(errors='replace').lower()
         hint = next((s for s in ['permission denied', 'connection timed out', 'host key verification failed',
