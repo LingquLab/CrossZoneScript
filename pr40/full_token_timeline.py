@@ -123,14 +123,23 @@ def lane_for(row, token):
     return row['lanes'][f'AIV{token % 2}:{(token % 64)//2}']
 
 
+def summary_json(value):
+    def compact(v):
+        if isinstance(v, float): return round(v, 3)
+        if isinstance(v, dict): return {k:compact(x) for k,x in v.items()}
+        if isinstance(v, (list, tuple)): return [compact(x) for x in v]
+        return v
+    return json.dumps(compact(value), separators=(',', ':'))
+
+
 def summarize(rows, mode, backend):
     selected = ['kernel_anchor', 'weight_exit', 'scheduler_exit', 'send_loop_exit', 'reduce_enter',
                 'reduce_poll_enter', 'poll_epilogue_enter', 'poll_epilogue_complete', 'shared_gate_enter',
                 'shared_gate_first_miss', 'shared_gate_ready', 'metadata_wait_enter', 'metadata_wait_complete',
                 'initial_reduce_credit_issue', 'first_payload_attempt', 'first_output_store_issue', 'output_drain_complete']
-    print('STAGES', mode, backend, json.dumps({name: median(lane_for(r, 0)['stages'][name] for r in rows)
+    print('STAGES', mode, backend, summary_json({name: median(lane_for(r, 0)['stages'][name] for r in rows)
                                              for name in selected}), flush=True)
-    print('TOKENS', mode, backend, json.dumps({str(token): dict(
+    print('TOKENS', mode, backend, summary_json({str(token): dict(
         attempt=median(r['tokens'][str(token)][0] for r in rows),
         confirmed=median(r['tokens'][str(token)][3] for r in rows),
         first_attempt=median(r['tokens'][str(token)][4] for r in rows)) for token in (0, 127)}), flush=True)
@@ -140,11 +149,11 @@ def summarize(rows, mode, backend):
                    if str(sample) in lane['rows']]
         assert len(senders) == 1, ('sender_identity', sample, len(senders))
         sender, lane_name, lane = senders[0]
-        print('ROW', mode, backend, json.dumps(dict(token=0 if sample < 6 else 127, slot=sample % 6,
+        print('ROW', mode, backend, summary_json(dict(token=0 if sample < 6 else 127, slot=sample % 6,
             src_rank=sender['rank'], lane=lane_name, selected_submit=sender['sends'][str(sample)],
             send=lane['rows'][str(sample)], probe=dst['probes'][str(sample)],
             cross_rank_error_bound_us=round(sender['error_us'] + dst['error_us'], 3))), flush=True)
-    print('RANK0_CORE0', mode, backend, json.dumps({k: dict(stages=dst['lanes'][k]['stages'], shared=dst['lanes'][k]['blocks']['6'], tokens=dst['lanes'][k]['tokens']) for k in ('AIV0:0', 'AIV1:0')}), flush=True)
+    print('RANK0_CORE0', mode, backend, summary_json({k: dict(stages={n:dst['lanes'][k]['stages'][n] for n in selected}, shared=dst['lanes'][k]['blocks']['6'], token=dst['lanes'][k]['tokens']['0' if k=='AIV0:0' else '1']) for k in ('AIV0:0', 'AIV1:0')}), flush=True)
 
 
 def compare(mem, urma, mode):
@@ -167,7 +176,7 @@ def compare(mem, urma, mode):
         out['token_attempt_to_confirmed'] = dict(
             mem=median(r['tokens'][str(token)][3]-r['tokens'][str(token)][0] for r in mem),
             urma=median(r['tokens'][str(token)][3]-r['tokens'][str(token)][0] for r in urma))
-        print('PAIRED_INTERVALS', mode, token, json.dumps(out), flush=True)
+        print('PAIRED_INTERVALS', mode, token, summary_json(out), flush=True)
 
 
 active_tag = None
