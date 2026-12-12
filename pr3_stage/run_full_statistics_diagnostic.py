@@ -43,7 +43,7 @@ def main():
     config=json.loads(args.args_file.read_text(encoding='utf-8'))
     assert config.get('deadline_epoch',DEADLINE)==DEADLINE
     output=args.args_file.resolve().parent;runs=Path.cwd()/'runs'
-    prior=json.loads((runs/'pr3-pod2-auto-ports-phase-capability-20261213/2/execution/capability-smoke-summary.json').read_text(encoding='utf-8'))
+    prior=json.loads((runs/'pr3-pod2-auto-ports-phase-capability-20261213/3/execution/capability-smoke-summary.json').read_text(encoding='utf-8'))
     assert prior['status']=='PASS' and len(prior['capabilities'])==3
     assert prior['world_size']==32 and prior['candidate']=='718e93f0fdfb5ff2d759bb2463849f94593a6a0a'
     assert prior['worker_sha256']=='b43e456db13296bfdbf60e371d98019ffe002b31db630f4a2259a40ed5bb24a6'

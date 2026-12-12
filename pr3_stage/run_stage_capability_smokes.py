@@ -19,6 +19,9 @@ def adapt_controller(controller):
 
 
 def adapt_host(host):
+    old="assert info['port_mode']==(6 if CONFIG['ports']=='6' else 8)"
+    assert host.count(old)==1
+    host=host.replace(old,"assert info['port_mode']==(0 if CONFIG['ports']=='auto' and CONFIG['backend']=='native' else (6 if CONFIG['ports']=='6' else 8))")
     old="        if CONFIG.get('dispatch_urma_write'):args.append('--dispatch-urma-write')"
     assert host.count(old)==1
     host=host.replace(old,old+"\n        if CONFIG.get('phase_trace'):args.append('--dispatch-phase')")
@@ -51,6 +54,13 @@ def main():
     assert config.get('deadline_epoch',DEADLINE)==DEADLINE
     output=args.args_file.resolve().parent
     runs=Path.cwd()/'runs'
+    recovered=None
+    if config.get('reuse_native_revalidation'):
+        recovered=json.loads((runs/'pr3-pod2-auto-phase-native-revalidation-20261213/1/execution/native-revalidation-summary.json').read_text(encoding='utf-8'))
+        assert recovered['status']=='PASS' and recovered['read_only'] and not recovered['npu_workloads_started']
+        assert recovered['window']['worker_sha256']==WORKER_SHA and recovered['window']['candidate']==CANDIDATE
+        assert recovered['window']['original_window_status']=='FAIL' and recovered['window']['validation_origin']=='saved_native_revalidation'
+        assert recovered['all_ranks_validated']==32 and recovered['cleanup_confirmed']
     prior=runs/'pr3-pod2-urma-stage-matrix-20261213/1/execution/stage-matrix-summary.json'
     previous=json.loads(prior.read_text(encoding='utf-8'))
     assert previous['status']=='PASS' and previous['all_requested_pairs_completed'] and len(previous['completed_pairs'])==12
@@ -74,6 +84,9 @@ def main():
     for mode,stages,phase_trace in PLAN:
         windows=[]
         for backend,trial in [('native','A1'),('tilexr','B1')]:
+            if recovered is not None and mode=='dispatch-combine' and backend=='native':
+                windows.append(recovered['window'])
+                continue
             import time
             assert time.time()<DEADLINE-240,'deadline too close; do not launch another window'
             phase=output/mode/trial;phase.mkdir(parents=True)
@@ -94,7 +107,7 @@ def main():
                               bs=32,timers=[0,1],clock=1,align_mode='at-first',warmups=10,iterations_per_side=30,
                               reference_agreement=True,all_windows_cleanup_confirmed=True,worker_sha256=WORKER_SHA,
                               native_entry='existing-native-no-dispatch-api' if mode=='no-dispatch' else 'new-native-stage-crop',
-                              windows=[{k:w[k] for k in ('backend','trial','control_dir')} for w in windows]))
+                              windows=[{k:w[k] for k in ('backend','trial','control_dir','validation_origin','original_window_status') if k in w} for w in windows]))
         (output/'completed-capabilities.json').write_text(json.dumps(completed,indent=2)+'\n',encoding='utf-8')
     report=dict(status='PASS',world_size=32,candidate=CANDIDATE,worker_sha256=WORKER_SHA,capabilities=completed,
                 scope='BS32/T0/T1/C1；阶段trace只覆盖dispatch-combine、no-combine；no-dispatch保留既有旧API，只补auto端口',
