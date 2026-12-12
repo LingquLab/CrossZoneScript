@@ -70,7 +70,7 @@ def main():
              "--warmup","5","--rounds","20","--verify","first-last"]
     for case in sorted(CASES): command+=["--case",case,"--profile-case",case]
     (ROOT/"launch.json").write_text(json.dumps({"command":command,"source":REV,"routes_sha256":route_hash,"archive_sha256":expected,
-                                                "worker_environment":{"TILEXR_UDMA_ATTACH_EXISTING_RA":"1","TILEXR_CLOCK_TRANSPORT":"rdma"}}))
+                                                "worker_environment":{"TILEXR_UDMA_ATTACH_EXISTING_RA":"1","TILEXR_CLOCK_TRANSPORT":"mte"}}))
     with (ROOT/"t7.log").open("wb") as log:
         p=subprocess.run(command,stdout=log,stderr=subprocess.STDOUT,timeout=55000)
     if p.returncode:

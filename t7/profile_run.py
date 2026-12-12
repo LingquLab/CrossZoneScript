@@ -4,7 +4,7 @@ import shlex
 import sys
 from connection import connect, inputs
 
-ROOT = "/var/tmp/tilexr-t7-run-9e2917e9-074f32cdf9-host92-ra"
+ROOT = "/var/tmp/tilexr-t7-run-9e2917e9-074f32cdf9-host92-mte"
 FILES = ("run_jump.py", "t7_launch.py", "bundle.py", "prepare_node.sh")
 
 

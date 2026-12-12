@@ -9,7 +9,7 @@ READER = r"""
 import collections, json, pathlib, re, sys
 root=pathlib.Path(sys.argv[1])
 part=sys.argv[2]
-diagnostic=re.compile(r'(?i)failed|failure|error|exception|cannot|not found|timeout|invalid|unsupported|mismatch|killed|aborted|does not|no such|not ready|not permitted|permission denied|address already|terminate called|bad alloc|assert|out of memory|no space|unavailable')
+diagnostic=re.compile(r'(?i)returned -\d+|drift_model|requires READY|failed|failure|error|exception|cannot|not found|timeout|invalid|unsupported|mismatch|killed|aborted|does not|no such|not ready|not permitted|permission denied|address already|terminate called|bad alloc|assert|out of memory|no space|unavailable')
 def messages(path):
     try:
         with path.open('rb') as f:
