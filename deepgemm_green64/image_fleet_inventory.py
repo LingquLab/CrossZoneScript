@@ -110,7 +110,7 @@ def ssh_options():
             '-o','UpdateHostKeys=no','-o','ServerAliveInterval=15','-o','ServerAliveCountMax=2']
 
 
-def call(endpoint, command, stdin=None):
+def call(endpoint, command, stdin=None, timeout=720):
     env=os.environ.copy()
     opts=ssh_options()
     if env.get('SSH_ASKPASS'):
@@ -126,7 +126,7 @@ def call(endpoint, command, stdin=None):
         argv.extend(['-o','ProxyCommand='+proxy,'-p',str(port),'root@'+host])
     else:
         argv.extend(['-p','8120',JUMP])
-    r=subprocess.run([*argv,command],input=stdin or b'',capture_output=True,timeout=720,env=env)
+    r=subprocess.run([*argv,command],input=stdin or b'',capture_output=True,timeout=timeout,env=env)
     if r.returncode:
         err=r.stderr.decode(errors='replace').lower()
         reason=next((s for s in ('permission denied','host key verification failed',
