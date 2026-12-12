@@ -60,6 +60,11 @@ def compare(cluster, directory, plan_factory, predecessor):
         traces = run_phase(recovery, directory)
         print(json.dumps(dict(archive=recovery["run"], timer=traces["timer"])), flush=True)
         raise
+    compare_urma_and_skew(screen, historical, candidate, runs, directory)
+
+
+def compare_urma_and_skew(screen, historical, candidate, runs, directory):
+    run_name = screen["run"]
     skew_path = runs / (run_name + "-skew") / "state.json"
     if skew_path.is_file():
         skew = json.loads(skew_path.read_text(encoding="utf-8-sig"))

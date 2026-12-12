@@ -55,6 +55,24 @@ def retryable_clock_failure(folder, label, workers):
     return True
 
 
+def qualify(first_gain, historical, candidate, measure):
+    result = {}
+    if first_gain < 2:
+        return result
+    label = candidate["label"]
+    for name, sizes, endpoints in (("reverse", [32,64,128], (candidate, historical)),
+                                   ("outer", [32,128], (historical, candidate))):
+        paired = measure(name, [dict(c, kind="latency", bs=sizes) for c in endpoints])
+        gains = gain(paired, label)
+        assert set(gains) == set(map(str, sizes))
+        result[name] = {"latency_us": paired["latency_us"], "gain_us": gains}
+        if min(gains.values()) < 2:
+            return result
+    skew = measure("skew", [dict(candidate, kind="check", routing="skew", bs=[32,64,128])])
+    result["skew_correctness"] = skew["correctness"]
+    return result
+
+
 def run(cluster, directory, plan_factory=make_plan, predecessor="ep64-prefetch-2fa2c1b-r15"):
     screen, historical, candidate = plan_factory(cluster)
     wait_for_previous(directory, predecessor)
@@ -94,15 +112,7 @@ def run(cluster, directory, plan_factory=make_plan, predecessor="ep64-prefetch-2
                   archives=archives, screen_bs64=first["latency_us"], correctness=first["correctness"],
                   gain_bs64_us=first_gain)
     print(json.dumps(result), flush=True)
-    if first_gain >= 2:
-        reverse = measure("reverse", [dict(c, kind="latency", bs=[32, 64, 128]) for c in (candidate, historical)])
-        result["reverse"] = {"latency_us": reverse["latency_us"], "gain_us": gain(reverse, label)}
-        if min(result["reverse"]["gain_us"].values()) >= 2:
-            outer = measure("outer", [dict(c, kind="latency", bs=[32, 128]) for c in (historical, candidate)])
-            result["outer"] = {"latency_us": outer["latency_us"], "gain_us": gain(outer, label)}
-            if min(result["outer"]["gain_us"].values()) >= 2:
-                skew = measure("skew", [dict(candidate, kind="check", routing="skew", bs=[32, 64, 128])])
-                result["skew_correctness"] = skew["correctness"]
+    result.update(qualify(first_gain, historical, candidate, measure))
     timer_cases = [dict(c, kind="timer", bs=[64]) for c in screen.get("timer_routes", (historical, candidate))]
     timers = measure("timers", timer_cases + screen.get("extra_timer_cases", []) + screen.get("diagnostic_latency", []))
     result["timers_bs64"] = timers["timer"]
