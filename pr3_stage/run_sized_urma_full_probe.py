@@ -14,18 +14,25 @@ CANDIDATE='718e93f0fdfb5ff2d759bb2463849f94593a6a0a'
 
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--args-file',type=Path,required=True,help='显式JSON；batches默认[1024]，continue_remaining默认false，显式开启可补URMA6其余五BS；preflight_only默认false，true只读CPU预检；固定T0/T1/C1，09:30截止')
+    parser.add_argument('--args-file',type=Path,required=True,help='显式JSON；transport默认urma6，可显式urma6p2；batches默认[1024]，continue_remaining默认false，显式开启可补其余BS或6+2路径；preflight_only默认false，true只读CPU预检；固定T0/T1/C1，09:30截止')
     args=parser.parse_args();config=json.loads(args.args_file.read_text(encoding='utf-8'))
     assert config.get('deadline_epoch',DEADLINE)==DEADLINE
     output=args.args_file.resolve().parent;runs=Path.cwd()/'runs'
+    transport=config.get('transport','urma6');assert transport in ('urma6','urma6p2')
     batches=config.get('batches',[1024])
     assert isinstance(batches,list) and batches and len(batches)==len(set(batches))
     assert all(type(bs) is int and bs in (32,64,128,256,512,1024) for bs in batches)
-    if batches!=[1024]:
-        assert config.get('continue_remaining') is True and 1024 not in batches
+    if batches!=[1024] or transport=='urma6p2':
+        assert config.get('continue_remaining') is True
+        if transport=='urma6':assert 1024 not in batches
         full=json.loads((runs/'pr3-pod2-sized-urma-full-probe-20261213/1/execution/sized-urma-full-summary.json').read_text(encoding='utf-8'))
         assert full['status']=='PASS' and full['bs']==1024 and full['transport']=='urma6' and full['cleanup_confirmed']
         assert full['candidate']==CANDIDATE and full['sdk_commit']==SDK_COMMIT and full['worker_sha256']==WORKER_SHA
+    if transport=='urma6p2':
+        rest=json.loads((runs/'pr3-pod2-sized-urma-full-probe-20261213/2/execution/sized-urma-full-summary.json').read_text(encoding='utf-8'))
+        assert rest['status']=='PASS' and rest['batches']==[32,64,128,256,512] and rest['transport']=='urma6'
+        assert rest['cleanup_confirmed'] and rest['native_mte_output_sha256_match'] and rest['worker_sha256']==WORKER_SHA
+        assert rest['candidate']==CANDIDATE and rest['sdk_commit']==SDK_COMMIT
     previous=json.loads((runs/'pr3-pod2-sized-dispatch-stage-isolation-20261213/4/execution/sized-stage-summary.json').read_text(encoding='utf-8'))
     assert previous['status']=='PASS' and previous['op_mode']=='dispatch-combine' and previous['transport']=='urma6' and previous['cleanup_confirmed']
     assert previous['candidate']==CANDIDATE and previous['sdk_commit']==SDK_COMMIT
@@ -41,15 +48,15 @@ def main():
     payload['host']=host.replace('seconds=min(1800,',f'seconds=min({window_seconds},')
     compile(payload['host'],'urma-full-host','exec');compile(setup['controller'],'urma-full-controller','exec')
     if config.get('preflight_only',False):
-        print(json.dumps(dict(status='PASS',purpose='sized-urma-full-preflight',batches=batches,worker_sha256=WORKER_SHA,
+        print(json.dumps(dict(status='PASS',purpose='sized-urma-full-preflight',transport=transport,batches=batches,worker_sha256=WORKER_SHA,
             expected_workspace_bytes=setup['expected_workspace'],sdk_commit=SDK_COMMIT,host_adaptation='PASS',
             npu_workloads_started=False,host_commands_run=False)),flush=True)
         return
     assert time.time()<DEADLINE-360,'deadline too close; do not launch'
     phase=output/'R1';phase.mkdir()
-    requested=dict(backend='tilexr',transport='urma6',trial='R1',dispatch_urma_write=True,batches=batches,deadline_epoch=DEADLINE,
+    requested=dict(backend='tilexr',transport=transport,trial='R1',dispatch_urma_write=True,batches=batches,deadline_epoch=DEADLINE,
         expected_workspace=setup['expected_workspace'],**{k:sdk[k] for k in ('sdk_commit','sdk_library_sha256','test_source_commit','host_publish_dir')})
-    (output/'phase-status.json').write_text(json.dumps(dict(stage='running',mode='full',transport='urma6',dispatch_urma_write=True))+'\n',encoding='utf-8')
+    (output/'phase-status.json').write_text(json.dumps(dict(stage='running',mode='full',transport=transport,dispatch_urma_write=True))+'\n',encoding='utf-8')
     namespace=dict(__name__='sized_urma_full_window',__file__=str(phase/'script.py'),PAYLOAD=payload,REQUESTED=requested)
     exec(compile(setup['controller'],'urma-full-controller','exec'),namespace)
     with (phase/'coordinator.log').open('w',encoding='utf-8') as log,contextlib.redirect_stdout(log):namespace['main']()
@@ -72,7 +79,7 @@ print(json.dumps(dict(native_mte_output_sha256_match=True,cleanup_confirmed=True
 """
     with DirectSSH(output/'reference-logs',HELPER) as ssh:proof=ssh.run('7.248.102.65',remote_script(verify,'CONTROL='+repr(window['control_dir'])+'\nCASE_COUNT='+repr(len(batches)*2)+'\n'),'verify-full-urma6-output',timeout=45)
     assert proof.get('native_mte_output_sha256_match') and proof.get('cleanup_confirmed'),proof
-    report=dict(status='PASS',world_size=32,op_mode='full',dispatch_urma_write=True,transport='urma6',batches=batches,timers=[0,1],clock=1,
+    report=dict(status='PASS',world_size=32,op_mode='full',dispatch_urma_write=True,transport=transport,batches=batches,timers=[0,1],clock=1,
         align_mode='at-first',candidate=CANDIDATE,sdk_commit=SDK_COMMIT,worker_sha256=WORKER_SHA,control_dir=window['control_dir'],
         native_mte_output_sha256_match=True,cleanup_confirmed=True,formal_abba_completed=False,root_cause_closed=False,
         statistics_policy='original full measurement passes stats=None; no diagnostic monkeypatch',
