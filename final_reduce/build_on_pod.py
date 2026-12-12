@@ -80,10 +80,7 @@ echo "BUILD_AND_IMPORT_OK $(sha256sum "${libs[0]}" | cut -d' ' -f1)"
 """
 
 
-def main():
-    parser = argparse.ArgumentParser()
-    parser.add_argument('--args-file', required=True)
-    args = json.loads(Path(parser.parse_args().args_file).read_text(encoding='utf-8'))
+def build(args):
     cache = Path.cwd() / 'reduce-6989-package'
     cache.mkdir(exist_ok=True)
     archive(cache/'repo', 'WUHUastronaut/DeepGEMM-Ascend-public', REV, cache/'source.tar', '')
@@ -114,4 +111,7 @@ def main():
 
 
 if __name__ == '__main__':
-    main()
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--args-file', required=True)
+    args = json.loads(Path(parser.parse_args().args_file).read_text(encoding='utf-8'))
+    build(args)
