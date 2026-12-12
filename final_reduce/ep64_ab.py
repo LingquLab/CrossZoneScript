@@ -11,7 +11,7 @@ import uuid
 from build_on_pod import make_bundle, stage_and_build, in_container
 from idle_ab import PROBE, remote_python, SIZES
 
-REVISION = '82a8c6b5c2c6c8a2e25a616fd7c170a06bc8d461'
+REVISION = 'c7a1efd70272c934a5f46340795838a165ac5462'
 
 WORKER = r"""
 set -eo pipefail
@@ -26,6 +26,7 @@ elif [[ -f /usr/local/Ascend/cann/set_env.sh ]]; then
     source /usr/local/Ascend/cann/set_env.sh
 fi
 export PYTHONPATH="$PWD:${PYTHONPATH:-}" DG_JIT_CACHE_DIR="$root/jit"
+export DEEP_GEMM_POD_UNION_URMA_MIN_TOKENS=32 HCCL_NPU_SOCKET_PORT_RANGE=auto
 export MASTER_ADDR="$3" MASTER_PORT="$4" RANK="$5" WORLD_SIZE=8
 out="$root/$6"
 mkdir "$out"
@@ -33,7 +34,7 @@ py=$(cat "$root/python.txt")
 if ! timeout -k 10 560 "$py" tests/test_mega_moe.py --num-processes 8 --num-tokens 32 64 128 256 512 1024 \
     --hidden 5120 --intermediate-hidden 2304 --num-experts 384 --num-topk 6 --num-shared-experts 1 \
     --activation-clamp 10 --low-latency 1 --clock-align 1 --routing balanced --skip-baseline \
-    --final-reduce-ab --samples-dir "$out" >"$out/run.log" 2>&1; then
+    --pr19-reduce-ab --samples-dir "$out" >"$out/run.log" 2>&1; then
     echo "FAILED node $RANK"
     grep -iE 'RuntimeError|AssertionError|ImportError|error:|ValueError|timeout' "$out/run.log" | cut -c1-300 | tail -5 || true
     exit 0
@@ -47,7 +48,7 @@ results=[]
 for idx,bs in enumerate([32,64,128,256,512,1024],1):
     case=root/f'case{idx:03d}_bs{bs}_shared1'
     for rank in range(node*8,node*8+8):
-        for policy in ('all_ready','token_ready'):
+        for policy in ('prefix','sentinel'):
             for metric in ('msprof','call'):
                 with (case/policy/f'rank{rank:04d}_{metric}.csv').open() as f:
                     values=[float(row['duration_us']) for row in csv.DictReader(f)]
@@ -55,6 +56,7 @@ for idx,bs in enumerate([32,64,128,256,512,1024],1):
     if node==0:
         r=json.loads((case/'comparison.json').read_text())
         assert r['ranks']==64 and r['tokens_per_rank']==bs and r['output_bitwise_equal'] and len(r['call_p50_us'])==2
+        assert r['backend']==('v5' if bs>=512 else 'v0')
         results.append(r)
 print('VERIFIED '+json.dumps(results))
 VALIDATE
@@ -73,7 +75,7 @@ def main():
 
     def prepare(i):
         cfg=dict(args,nodes=[nodes[i]])
-        root=f'/workspace/final-reduce-6989-ep64-node{i}'
+        root=f'/workspace/final-reduce-6989-pr19-node{i}'
         probe='cd '+root+' 2>/dev/null && test "$(cat revision.txt)" = '+REVISION+' && test -s python.txt && compgen -G "src/deep_gemm/_C*.so" >/dev/null && echo READY || echo BUILD'
         if in_container(cfg,probe,timeout=30).strip()!='READY':
             stage_and_build(cfg,bundle,digest,root,REVISION)
