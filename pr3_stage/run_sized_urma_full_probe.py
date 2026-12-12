@@ -1,4 +1,4 @@
-"""固定候选下BS1024 URMA Dispatch+URMA6 Combine full探针；不重跑失败MTE Combine。"""
+"""固定候选的URMA Dispatch+URMA6/6+2 full缺项验证；不重跑失败MTE Combine。"""
 import argparse
 import contextlib
 import hashlib
