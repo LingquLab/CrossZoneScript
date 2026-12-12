@@ -43,11 +43,15 @@ report = {'checked_utc':timestamp(__import__('time').time()), 'run_id':run.name 
 if run:
     commands = list(run.glob('commands-server-*.json'))
     report['commands_written_utc'] = timestamp(min(p.stat().st_mtime for p in commands)) if commands else None
+    logs = list(run.glob('rank-*.log'))
+    report['last_native_log_write_utc'] = timestamp(max(p.stat().st_mtime for p in logs)) if logs else None
+    reference = datetime.datetime(2026, 12, 12, 4, 31, 23, tzinfo=datetime.timezone.utc).timestamp()
+    report['overlap_evidence_at_reference'] = bool(commands and logs and min(p.stat().st_mtime for p in commands) <= reference <= max(p.stat().st_mtime for p in logs))
     result_file = run / 'worker-result.json'
     if result_file.is_file():
         result = json.loads(result_file.read_text())
         report['worker_result'] = {'owned_remaining':result.get('owned_remaining'), 'elapsed_seconds':result.get('elapsed_seconds'), 'error':result.get('error'), 'saved_utc':timestamp(result_file.stat().st_mtime)}
-report['released'] = bool(run and not owned and not report['active_lock'] and report.get('worker_result', {}).get('owned_remaining') == 0)
+report['released'] = bool(run and report.get('commands_written_utc') and not owned and not report['active_lock'] and report.get('worker_result', {}).get('owned_remaining', 0) == 0)
 print(json.dumps(report))
 '''
 
