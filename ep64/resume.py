@@ -26,6 +26,7 @@ ratios = cfg["ratios"]
 remote = "/tmp/dg-" + cfg.get("built_run", cfg["run"])
 source = "/tmp/dg-" + cfg["source_dir"]
 run_output = "/tmp/dg-" + cfg["run"]
+baseline_source = "/tmp/dg-" + cfg.get("baseline_build", cfg.get("built_run", cfg["run"])) + "/base"
 q = shlex.quote
 job.mkdir(parents=True, exist_ok=True)
 st = {"candidate": candidate, "base": base, "latency_us": {}, "timer": {}, "correctness": {}}
@@ -197,7 +198,7 @@ def sample(kind, pct, bs):
     label = "upstream" if pct is None else "mte"+str(pct)
     tag = kind+"-"+label
     output = run_output+"/"+tag
-    where = source if pct is not None else remote+"/base"
+    where = source if pct is not None else baseline_source
     wait_free(tag)
     record("running:"+tag,bs)
     def worker(i):
@@ -229,12 +230,13 @@ def sample(kind, pct, bs):
     record("finished:"+tag,bs)
 
 BUILD = r"""set -e
-run_dir=$1
+target_dir=$1
 source_dir=$2
 py=$3
 env_file=$4
-mkdir -p "$run_dir/base"
-cd "$run_dir/base"
+shift 4
+mkdir -p "$target_dir"
+cd "$target_dir"
 tar --no-same-owner --strip-components=1 -xzf -
 for dep in deep-jit magic_enum; do
     test -d "$source_dir/third-party/$dep/include"
@@ -249,13 +251,32 @@ export CPATH="${CPATH:+$CPATH:}/usr/include"
 stdlib=$("$CXX" -print-file-name=libstdc++.so.6)
 export LD_LIBRARY_PATH="$(dirname "$stdlib"):${LD_LIBRARY_PATH:-}"
 "$CXX" -std=c++20 -E -x c++ - >/dev/null <<< '#include <format>'
-for src in "$source_dir" "$run_dir/base"; do
+for src in "$target_dir" "$@"; do
     cd "$src"
     ("$py" setup.py build_ext --inplace && PYTHONPATH="$PWD${PYTHONPATH:+:$PYTHONPATH}" "$py" -c 'from pathlib import Path; import deep_gemm; assert Path(deep_gemm._C.__file__).resolve().parent == Path.cwd()/"deep_gemm"') > "$src/build-r2.log" 2>&1 || { rc=$?; awk '/fatal error:|: error:|undefined reference|cannot find|No space|[Kk]illed|ModuleNotFound|RuntimeError:/{if(n++<5)print substr($0,1,320)}' "$src/build-r2.log"; exit "$rc"; }
 done
 """
 
 def prepare():
+    if "candidate_archive_sha256" in cfg:
+        previous = json.loads((root / cfg["after_run"] / "state.json").read_text(encoding="utf-8"))
+        assert previous["base"] == base and previous["candidate"] == cfg["source_revision"]
+        record("candidate-source")
+        archive = job / "candidate.tar.gz"
+        url = "https://codeload.github.com/sixer567/DeepGEMM-Ascend-public/tar.gz/" + candidate
+        subprocess.run(["curl.exe", "--fail", "--location", "--silent", "--show-error", "--insecure", "--proxy-insecure",
+                        "--retry", "2", "--connect-timeout", "12", "--max-time", "120", "-o", str(archive), url],
+                       check=True, capture_output=True, timeout=390)
+        assert hashlib.sha256(archive.read_bytes()).hexdigest() == cfg["candidate_archive_sha256"]
+        incoming = remote + "-candidate.tar.gz"
+        with client.open_sftp() as sftp:
+            sftp.put(str(archive), incoming)
+        record("build-candidate", candidate)
+        deps = "/tmp/dg-" + old
+        script = shlex.join(["bash", "-c", BUILD, "build", source, deps, cfg["python"], cfg["cann"]])
+        checked("build-candidate", many(lambda i: run_node(i, docker(script, True), 2400, incoming)))
+        record("candidate-built", candidate)
+        return
     if "built_run" in cfg:
         previous = json.loads((root / cfg["built_run"] / "state.json").read_text(encoding="utf-8"))
         assert (previous["base"], previous["candidate"], previous["stage"]) == (base, candidate, "failed:probe")
@@ -267,7 +288,7 @@ def prepare():
     with client.open_sftp() as sftp:
         sftp.put(str(archive), incoming)
     record("build")
-    script = shlex.join(["bash","-c",BUILD,"build",remote,source,cfg["python"],cfg["cann"]])
+    script = shlex.join(["bash","-c",BUILD,"build",remote+"/base",source,cfg["python"],cfg["cann"],source])
     checked("build",many(lambda i: run_node(i,docker(script,True),2400,incoming)))
 
 SMOKE = r"""import ctypes
@@ -312,7 +333,7 @@ def check_channels():
     record("running:baseline-ubmem", {"ports":cfg["hccl_npu_ports"]})
     def check(i):
         env = f"export MASTER_ADDR={q(hosts[0])} MASTER_PORT={int(cfg['master_port'])} WORLD_SIZE={len(hosts)} RANK={i}"
-        cmd = "\n".join(["set -e","cd "+q(remote+"/base"),runtime_env,env,"mkdir -p "+q(output),
+        cmd = "\n".join(["set -e","cd "+q(baseline_source),runtime_env,env,"mkdir -p "+q(output),
                           "cat > "+q(output+"/check.py")+" <<'PY_EP64_CHECK'",SMOKE,"PY_EP64_CHECK",
                           "timeout -k 15 210 "+shlex.join([cfg["python"],output+"/check.py"])+" >"+q(output+"/worker.log")+" 2>&1 || { rc=$?; tail -45 "+q(output+"/worker.log")+"; exit \"$rc\"; }",
                           "grep -F "+q('"channel_ok_rank"')+" "+q(output+"/worker.log")])
@@ -325,7 +346,15 @@ def check_channels():
 
 def sweep():
     prepare()
-    if "hccl_npu_ports" in cfg:
+    if "after_run" in cfg:
+        record("waiting-for-prior-sweep", cfg["after_run"])
+        prior_state = root / cfg["after_run"] / "state.json"
+        while True:
+            prior = json.loads(prior_state.read_text(encoding="utf-8"))
+            if prior["stage"] == "complete" or prior["stage"].startswith("failed:"):
+                break
+            time.sleep(5)
+    elif "hccl_npu_ports" in cfg:
         check_channels()
     sample("latency",None,tokens)
     for pct in ratios:
@@ -340,7 +369,8 @@ def sweep():
     for pct in ratios:
         sample("check",pct,tokens)
     record("complete")
-    print(json.dumps(st,ensure_ascii=True))
+    print(json.dumps({k: st[k] for k in ("candidate","base","stage","latency_us","correctness")} |
+                     {"timer_available":list(st["timer"]), "archive":str(job)}, ensure_ascii=True))
 
 runtime_env = "\n".join([
     "source "+q(cfg["cann"])+" >/dev/null",
