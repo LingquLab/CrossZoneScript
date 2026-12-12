@@ -171,7 +171,7 @@ for n, batch in enumerate(map(int,batches),1):
             selected={'AIV_COMBINE_URMA_SEND','AIV_COMBINE_CQE_WAIT','AIV_COMBINE_MTE_DRAIN','AIV_FINAL_REDUCE_POLL','AIV_REDUCE_ISSUE','AIC_GMM2_WAIT','AIV_SWIGLU_TILE','AIV_COMBINE_BLOCK'}
             lanes=defaultdict(float)
             starts=[]; ends=[]
-            rows=defaultdict(int); last={}; reduce_starts={}
+            rows=defaultdict(int); last={}; reduce_starts={}; first_payload=[]
             timer_csv=Path(str(prefix)+'_timer.csv')
             with (timer_csv.open(newline='') if timer_csv.exists() else gzip.open(str(timer_csv)+'.gz','rt',newline='')) as f:
                 for v in csv.DictReader(f):
@@ -180,7 +180,11 @@ for n, batch in enumerate(map(int,batches),1):
                     if family in selected: lanes[(family,v['core'],v['lane'])]+=(b-a)/1000
                     if family in ('AIV_DISPATCH_BLOCK','AIV_COMBINE_BLOCK'):
                         rows[family]+=int(v.get('rows') or 0)
-                    if family in ('AIV_COMBINE_BLOCK','AIV_COMBINE_URMA_SEND','AIV_COMBINE_CQE_WAIT','AIC_GMM2_ISSUE','AIV_FINAL_REDUCE_POLL'):
+                    if family in ('AIV_COMBINE_BLOCK','AIV_COMBINE_URMA_SEND'):
+                        first_payload.append(a)
+                    if family in ('AIV_COMBINE_BLOCK','AIV_COMBINE_URMA_SEND','AIV_COMBINE_CQE_WAIT',
+                                  'AIV_COMBINE_MTE_DRAIN','AIV_COMBINE_WAIT','AIV_SHARED_GMM2_WAIT',
+                                  'AIC_GMM2_ISSUE','AIV_FINAL_REDUCE_POLL'):
                         label=family+'-'+v['lane']
                         last[label]=max(last.get(label,b),b)
                         if family=='AIV_FINAL_REDUCE_POLL': reduce_starts[label]=max(reduce_starts.get(label,a),a)
@@ -189,6 +193,16 @@ for n, batch in enumerate(map(int,batches),1):
             group[r]['rows']=dict(rows)
             group[r]['last_end_us']={label:round((b-min(starts))/1000,3) for label,b in last.items()}
             group[r]['last_reduce_start_us']={label:round((a-min(starts))/1000,3) for label,a in reduce_starts.items()}
+            trace=Path(str(prefix)+'_timer.json')
+            with (trace.open() if trace.exists() else gzip.open(str(trace)+'.gz','rt')) as f:
+                meta=json.load(f)['metadata']
+            alignment=meta['clock_alignment']
+            assert alignment and 'release_skew_cycles' in alignment and meta['cycles_per_us']==1000
+            correction=alignment['offset_cycles']-alignment['reference_cycle']
+            group[r]['aligned']={'reference':alignment['reference_cycle'],
+                                 'first_send':min(first_payload)+correction if first_payload else None,
+                                 'kernel_end':max(ends)+correction,
+                                 'last':{name:t+correction for name,t in last.items()}}
     answer[batch]=group
 print(json.dumps(answer))
 """
@@ -238,7 +252,28 @@ def summarize(kind, bs, outputs):
         ranks = {int(r):v for part in reports for r,v in part[str(b)].items()}
         assert sorted(ranks)==list(range(len(hosts)*8))
         if kind=="timer":
-            stats[b]=max(ranks.values(),key=lambda v:v["span_us"])
+            slow=max(ranks.values(),key=lambda v:v["span_us"])
+            stats[b]={key:value for key,value in slow.items() if key!='aligned'}
+            world=len(ranks)
+            assert len({v['aligned']['reference'] for v in ranks.values()})==1
+            starts=[v['aligned']['first_send'] for v in ranks.values() if v['aligned']['first_send'] is not None]
+            mte_rows=sum(v['rows'].get('AIV_COMBINE_BLOCK',0) for v in ranks.values())
+            dispatch_rows=sum(v['rows'].get('AIV_DISPATCH_BLOCK',0) for v in ranks.values())
+            if len(starts)==world and dispatch_rows==world*b*6:
+                first=min(starts)
+                last=max(v['aligned']['kernel_end'] for v in ranks.values())
+                assert last>first and 0<=mte_rows<=dispatch_rows
+                # Balanced route_ids enumerates each destination equally for these BS values.
+                assert b*6 % world==0
+                remote_bytes=(b*6-b*6//world)*10240
+                marks={}
+                for v in ranks.values():
+                    for name,cycle in v['aligned']['last'].items():
+                        marks[name]=max(marks.get(name,cycle),cycle)
+                stats[b]['fleet']={'payload_rows':dispatch_rows,'mte_rows':mte_rows,
+                                   'first_send_to_kernel_end_us':round((last-first)/1000,3),
+                                   'nonself_payload_GBs_per_rank':round(remote_bytes/(last-first),3),
+                                   'last_end_us_from_first_send':{k:round((v-first)/1000,3) for k,v in marks.items()}}
         else:
             assert len({ref for _,ref in ranks.values()})==1
             maxima=sorted(max(it) for it in zip(*(samples for samples,_ in ranks.values())))
@@ -400,6 +435,9 @@ def check_channels():
     record("baseline-ubmem-ok")
 
 def sweep():
+    if cfg.get("previous_evidence"):
+        prior=json.loads((root/cfg["previous_evidence"]/"state.json").read_text(encoding="utf-8"))
+        st["previous"]={k:prior.get(k) for k in ("candidate","stage","failures","latency_us","correctness")}
     prepare()
     if "after_run" in cfg:
         record("waiting-for-prior-sweep", cfg["after_run"])
@@ -421,10 +459,13 @@ def sweep():
                 if not st["stage"].startswith("failed:"):
                     raise
                 st["failures"][st["stage"]] = st["detail"]
+                if cfg.get("stop_on_error"):
+                    raise
                 record("case-recorded")
         record("failed:comparison" if st["failures"] else "complete", list(st["failures"]))
         print(json.dumps({"candidate":candidate,"base":base,"stage":st["stage"],"latency_us":st["latency_us"],
                           "timer_available":list(st["timer"]),"correctness":st["correctness"],
+                          "phase_windows":st["timer"] if cfg.get("return_windows") else {},
                           "failed_cases":list(st["failures"]),"archive":str(job)}))
         if st["failures"]:
             raise SystemExit(1)
