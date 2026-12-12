@@ -11,21 +11,34 @@ from pod_probe import run_jump
 
 
 PROBE = r"""
-import concurrent.futures, re, subprocess
-def idle(i):
+import concurrent.futures, json, os, re, subprocess, sys
+def state(i):
     try:
-        p = subprocess.run(['timeout','8','npu-smi','info','-t','proc-mem','-i',str(i)],
-                           capture_output=True,text=True,timeout=12)
-    except (OSError, subprocess.TimeoutExpired):
-        return False
-    return p.returncode == 0 and not p.stderr.strip() and bool(re.search(
-        rf'(?im)^\s*NPU ID\s*:\s*{i}\s*$', p.stdout)) and not re.search(
-        r'(?i)process id\s*:',p.stdout) and 'No process in device' in p.stdout
+        p = subprocess.run(['npu-smi','info','-t','proc-mem','-i',str(i)],
+                           capture_output=True,text=True,timeout=10,env=dict(os.environ,LC_ALL='C'))
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return type(e).__name__
+    if p.returncode:
+        return 'exit_'+str(p.returncode)
+    if re.search(r'(?i)process id\s*:',p.stdout):
+        return 'busy'
+    ids=re.findall(r'(?im)^\s*NPU ID\s*:\s*(\d+)',p.stdout)
+    if ids and set(ids)!={str(i)}:
+        return 'wrong_id'
+    if ids or re.fullmatch(r'\s*No process in device\.?\s*',p.stdout,re.I):
+        return 'idle'
+    # Preserve the field names only for unrecognized output, never process records.
+    fields=re.findall(r'(?m)^\s*([A-Za-z][A-Za-z ()_-]{1,32})\s*:',p.stdout)
+    return 'unknown_'+','.join(fields[:3]) if fields else 'unknown_format'
 with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
-    ready = list(pool.map(idle,range(8)))
+    states=list(pool.map(state,range(8)))
 container = subprocess.run(['docker','inspect','-f','{{.State.Running}}','deepep_test'],
                            capture_output=True,text=True,timeout=8)
-print('IDLE8' if all(ready) and container.stdout.strip()=='true' else 'UNAVAILABLE')
+running=container.returncode==0 and container.stdout.strip()=='true'
+if len(sys.argv)>1:
+    print(json.dumps(dict(cards=states,container=running)))
+else:
+    print('IDLE8' if states==['idle']*8 and running else 'UNAVAILABLE')
 """
 CHECK = shlex.join(['python3','-c',PROBE])
 RUN = r"""
@@ -83,16 +96,24 @@ def main():
     p.add_argument('--args-file',required=True)
     args=json.loads(Path(p.parse_args().args_file).read_text(encoding='utf-8'))
     node=None
-    for host in args['nodes']:
-        try:
-            state=run_jump(args,ssh(host,CHECK),timeout=40).strip()
-        except SystemExit:
-            continue
-        if state=='IDLE8':
-            node=host
+    deadline=time.monotonic()+180
+    while node is None:
+        inventory={}
+        for host in args['nodes']:
+            try:
+                row=json.loads(run_jump(args,ssh(host,CHECK+' inventory'),timeout=40))
+            except (SystemExit, ValueError, TimeoutError) as e:
+                row={'probe_error':str(e)[:110]}
+            inventory[host]=row
+            if row.get('cards')==['idle']*8 and row['container']:
+                node=host
+                break
+        if node is not None:
             break
-    if node is None:
-        sys.exit('No confirmed idle EP8 node with the test container.')
+        may_free=any(row.get('container') and 'busy' in row.get('cards',[]) for row in inventory.values())
+        if not may_free or time.monotonic()>=deadline:
+            sys.exit('No EP8 launch. '+json.dumps(inventory,separators=(',',':')))
+        time.sleep(10)
     print('selected',node,flush=True)
     build(dict(args,nodes=[node]))
     docker=shlex.join(['docker','exec','deepep_test','bash','-lc',RUN,'run',REV])
