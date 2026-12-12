@@ -103,3 +103,34 @@ class DirectSSH:
         data.setdefault('port',port)
         data.setdefault('status','queried')
         return data
+
+    def upload(self, host, source, target, label, timeout=180):
+        if host not in PORTS:
+            raise ValueError('host outside deployment inventory')
+        source=Path(source)
+        prompts=self.local/label
+        prompts.mkdir()
+        env=os.environ.copy()
+        env.update(SSH_ASKPASS=str(self.helper),SSH_ASKPASS_REQUIRE='force',DISPLAY='pr3-direct',
+                   TASK_SSH_LOGIN_PASSWORD=self.secret,TASK_SSH_PROMPTS=str(prompts),
+                   TASK_SSH_ALLOWED_HOSTS=','.join(PORTS))
+        executable=Path(os.environ.get('WINDIR','C:/Windows'))/'System32/OpenSSH/scp.exe'
+        argv=[str(executable),'-F','none','-o','ProxyCommand=none','-o','ProxyJump=none',
+              '-o','ControlPath=none','-o','ControlMaster=no','-o','BatchMode=no',
+              '-o','NumberOfPasswordPrompts=1','-o','StrictHostKeyChecking=accept-new',
+              '-o','UpdateHostKeys=no','-o','ConnectTimeout=6',
+              '-o','ServerAliveInterval=8','-o','ServerAliveCountMax=1',
+              '-P',str(PORTS[host]),source.name,'root@'+host+':'+target]
+        with (self.output/(label+'.log')).open('wb') as log:
+            child=subprocess.Popen(argv,cwd=str(source.parent),env=env,stdin=subprocess.DEVNULL,
+                                   stdout=log,stderr=log,creationflags=subprocess.CREATE_NO_WINDOW)
+            try:
+                result=child.wait(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                subprocess.run(['taskkill.exe','/PID',str(child.pid),'/T','/F'],
+                               stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=6,
+                               creationflags=subprocess.CREATE_NO_WINDOW)
+                child.wait(timeout=4)
+                raise RuntimeError('SCP timeout; inspect partial file before retry')
+        if result:
+            raise RuntimeError('SCP failed; inspect the saved transfer log')
