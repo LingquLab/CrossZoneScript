@@ -32,10 +32,13 @@ def main():
         execute(jump, nodes[0], ["mkdir", "-p", BASE + "/src"])
         sources = [
             ("TileXR", "https://github.com/LingquLab/TileXR.git", REV, "",
-             ["CMakeLists.txt", "3rdparty/open_source", "include", "src", "tools", "cmake", "scripts"]),
+             ["CMakeLists.txt", "LICENSE", "examples/profiling", "3rdparty/open_source", "include", "src", "tools", "cmake", "scripts"]),
             ("spdlog", "https://github.com/gabime/spdlog.git", "d5275e3343c4dca4feb9fa772199181509f2a657", "3rdparty/spdlog/", []),
             ("picojson", "https://github.com/kazuho/picojson.git", "25fc213cca61ea22b3c2e4db8def9927562ba5f7", "3rdparty/picojson/", []),
         ]
+        if args.get("resume_install"):
+            execute(jump, nodes[0], ["test", "-s", BASE + "/build/sdk/src/profiling/cmake_install.cmake"])
+            sources = [(*sources[0][:-1], ["LICENSE", "examples/profiling"])]
         for item in sources:
             archive = fetch_archive(Path(temp), *item)
             execute(jump, nodes[0], ["tar", "-xzf", "-", "-C", BASE + "/src"], archive=archive, timeout=150)
