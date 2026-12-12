@@ -25,6 +25,7 @@ tokens = cfg["bs"]
 ratios = cfg["ratios"]
 remote = "/tmp/dg-" + cfg.get("built_run", cfg["run"])
 source = "/tmp/dg-" + cfg["source_dir"]
+run_output = "/tmp/dg-" + cfg["run"]
 q = shlex.quote
 job.mkdir(parents=True, exist_ok=True)
 st = {"candidate": candidate, "base": base, "latency_us": {}, "timer": {}, "correctness": {}}
@@ -195,7 +196,7 @@ def worker_args(kind, pct, bs, output):
 def sample(kind, pct, bs):
     label = "upstream" if pct is None else "mte"+str(pct)
     tag = kind+"-"+label
-    output = remote+"/"+tag
+    output = run_output+"/"+tag
     where = source if pct is not None else remote+"/base"
     wait_free(tag)
     record("running:"+tag,bs)
@@ -269,8 +270,63 @@ def prepare():
     script = shlex.join(["bash","-c",BUILD,"build",remote,source,cfg["python"],cfg["cann"]])
     checked("build",many(lambda i: run_node(i,docker(script,True),2400,incoming)))
 
+SMOKE = r"""import ctypes
+import json
+import os
+
+import torch
+import torch.distributed as dist
+import torch.multiprocessing as mp
+
+import deep_gemm
+from deep_gemm.testing.envs import init_dist
+
+def run(local):
+    rank, world, group = init_dist(local, 8)
+    name = group._get_backend(torch.device("npu")).get_hccl_comm_name(rank)
+    size, _ = deep_gemm._C.get_symm_buffer_size_for_mega_moe(world,384,1024,6,5120,2304,"fp8xfp4","swiglu",1)
+    try:
+        handle = deep_gemm._C.SymmBuffer(rank,world,name,size)
+    except RuntimeError:
+        try:
+            acl=ctypes.CDLL("libascendcl.so")
+            recent=acl.aclGetRecentErrMsg
+            recent.restype=ctypes.c_char_p
+            note=(recent() or b"").decode(errors="replace")
+            print(json.dumps({"channel_failure_rank":rank,"pid":os.getpid(),"memory_bytes":size,"recent":note[:2400]}),flush=True)
+        finally:
+            raise
+    dist.barrier(group)
+    print(json.dumps({"channel_ok_rank":rank,"memory_bytes":size}),flush=True)
+    del handle
+    dist.destroy_process_group()
+
+if __name__ == "__main__":
+    mp.spawn(run,nprocs=8,join=True)
+"""
+
+
+def check_channels():
+    wait_free("baseline-ubmem")
+    output = run_output + "/ubmem"
+    record("running:baseline-ubmem", {"ports":cfg["hccl_npu_ports"]})
+    def check(i):
+        env = f"export MASTER_ADDR={q(hosts[0])} MASTER_PORT={int(cfg['master_port'])} WORLD_SIZE={len(hosts)} RANK={i}"
+        cmd = "\n".join(["set -e","cd "+q(remote+"/base"),runtime_env,env,"mkdir -p "+q(output),
+                          "cat > "+q(output+"/check.py")+" <<'PY_EP64_CHECK'",SMOKE,"PY_EP64_CHECK",
+                          "timeout -k 15 210 "+shlex.join([cfg["python"],output+"/check.py"])+" >"+q(output+"/worker.log")+" 2>&1 || { rc=$?; tail -45 "+q(output+"/worker.log")+"; exit \"$rc\"; }",
+                          "grep -F "+q('"channel_ok_rank"')+" "+q(output+"/worker.log")])
+        return run_node(i,docker(cmd),240)
+    rows = checked("baseline-ubmem", many(check))
+    ranks = sorted(int(r) for text in rows for r in re.findall(r'"channel_ok_rank":\s*(\d+)',text))
+    assert ranks == list(range(len(hosts)*8)), "incomplete UBMEM rank set"
+    st["ubmem_smoke"]={"ranks":len(ranks),"hccl_npu_socket_port_range":cfg["hccl_npu_ports"]}
+    record("baseline-ubmem-ok")
+
 def sweep():
     prepare()
+    if "hccl_npu_ports" in cfg:
+        check_channels()
     sample("latency",None,tokens)
     for pct in ratios:
         sample("latency",pct,tokens)
@@ -293,6 +349,9 @@ runtime_env = "\n".join([
     'export LD_LIBRARY_PATH="$(dirname "$stdlib"):${LD_LIBRARY_PATH:-}"',
     "export PATH="+q(str(PurePosixPath(cfg["python"]).parent))+':"$PATH" PYTHONPATH="$PWD${PYTHONPATH:+:$PYTHONPATH}" DG_USE_LOCAL_VERSION=0',
 ])
+if "hccl_npu_ports" in cfg:
+    runtime_env += "\nexport HCCL_NPU_SOCKET_PORT_RANGE="+q(cfg["hccl_npu_ports"])
+
 if __name__ == "__main__":
     client=connect()
     try:
