@@ -5,6 +5,7 @@ import os
 import shlex
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import receive_overlap
@@ -29,25 +30,64 @@ def paired_cores(before, after):
     return result
 
 
-def collect(bench, state, trials):
+def read_node(bench, node, command):
+    from paramiko.ssh_exception import ChannelException
+    for attempt in range(3):
+        try:
+            if bench.client is None:
+                bench.client = bench.connect()
+            rc, output = bench.run_node(node, bench.docker(command), 300)
+            if rc:
+                raise RuntimeError(f"BS64 timer archive read failed on node {node}, rc={rc}")
+            return [json.loads(line) for line in output.splitlines() if line.startswith("{")]
+        except (ChannelException, EOFError, ConnectionResetError, TimeoutError) as exc:
+            if isinstance(exc, ChannelException) and exc.code not in (2, 4):
+                raise
+            if attempt == 2:
+                raise
+            if bench.client is not None:
+                bench.client.close()
+                bench.client = None
+            time.sleep(2 ** (attempt + 1))
+
+
+def collect(bench, state, trials, directory):
     program = Path(receive_overlap.__file__).read_text(encoding="utf-8")
     labels = [trial[2] for trial in trials]
     folders = {label: bench.run_output + "/timer-" + label for label in labels}
+    # Iterations of this diagnostic share completed nodes for the same pinned archive.
+    cache_dir = directory.parents[1] / "reduce-stage-cache" / bench.cfg["run"]
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    expected_cores = {str(i) for i in range(32)}
 
-    def fetch(node, args):
-        cmd = shlex.join([bench.cfg["python"], "-c", *args])
-        rc, output = bench.run_node(node, bench.docker(cmd), 240)
-        if rc:
-            raise RuntimeError(f"BS64 timer archive read failed on node {node}, rc={rc}")
-        return json.loads(output.strip().splitlines()[-1])
-
-    nodes = bench.many(lambda node: fetch(node, [program, "--node", str(node), json.dumps(folders)]))
+    nodes = []
+    for node in range(8):
+        cache = cache_dir / f"node-{node}.json"
+        if cache.exists():
+            parts = read(cache)
+        else:
+            programs = [[program, "--node", str(node), json.dumps(folders)]]
+            programs.extend([bench.COLLECT, folders[label], "timer", str(node), "64"] for label in labels)
+            commands = [shlex.join([bench.cfg["python"], "-c", *args]) for args in programs]
+            parts = read_node(bench, node, "\n".join(["set -e", *commands]))
+        core_rows, *rank_rows = parts
+        expected = {str(node * 8 + offset) for offset in range(8)}
+        assert set(core_rows) == set(labels) and len(rank_rows) == len(labels)
+        assert all(set(core_rows[label]) == expected for label in labels)
+        assert all(set(cores) == expected_cores for label in labels for cores in core_rows[label].values())
+        for row in rank_rows:
+            assert set(row["64"]) == expected
+            assert all(v["rank"] == int(r) and v["timer_protocol"] == 11 for r, v in row["64"].items())
+        if not cache.exists():
+            pending = cache.with_suffix(".tmp")
+            pending.write_text(json.dumps(parts, separators=(",", ":")), encoding="utf-8")
+            pending.replace(cache)
+        nodes.append((core_rows, dict(zip(labels, rank_rows))))
     ends, cores, finishes = {}, {}, {}
     for label in labels:
-        cores[label] = {(int(rank), int(core)): fields for node in nodes for rank, rows in node[label].items()
+        cores[label] = {(int(rank), int(core)): fields for core_rows, _ in nodes for rank, rows in core_rows[label].items()
                         for core, fields in rows.items()}
-        samples = bench.many(lambda node: fetch(node, [bench.COLLECT, folders[label], "timer", str(node), "64"]))
-        ranks = {int(r): entry for node in samples for r, entry in node["64"].items()}
+        ranks = {int(r): entry for _, rows in nodes for r, entry in rows[label]["64"].items()}
         fleet = state["timer"][label]["64"]["fleet"]
         summary, ends[label] = lane_summary(ranks, fleet)
         finishes[label] = dict(last_reduce={lane: summary[lane] for lane in LANES},
@@ -93,7 +133,8 @@ def inspect_trial(directory, key):
             continue
         manifest = execution / (name + ".json")
         plan = read(manifest)
-        assert plan["built_run"] == run and plan["candidate"] == revision and plan["matched_bs64_windows"]
+        assert (plan["run"], plan["built_run"], plan["candidate"]) == (name, run, revision)
+        assert plan["matched_bs64_windows"]
         endpoints = {c["label"]: c for c in plan["comparison"] if c["kind"] == "timer"}
         assert all(endpoints[tag]["route"] == "native-mte" for tag in (parent, label))
         if key == "r26":
@@ -108,14 +149,15 @@ def inspect_trial(directory, key):
         assert original["kernel_sha256"] == endpoints[parent]["kernel_sha256"]
         sys.argv = [sys.argv[0], "--args-file", str(manifest)]
         import resume
-        resume.client = resume.connect()
+        resume.client = None
         try:
-            report.update(trace_archive=name, **collect(resume, state, trials))
+            report.update(trace_archive=name, **collect(resume, state, trials, directory))
         finally:
-            resume.client.close()
+            if resume.client is not None:
+                resume.client.close()
         break
     report["direct_pair_available"] = "trace_archive" in report
-    print(json.dumps(report, separators=(",", ":")), flush=True)
+    return report
 
 
 if __name__ == "__main__":
@@ -124,7 +166,7 @@ if __name__ == "__main__":
     parser.add_argument("--trial", choices=PAIRS)
     args = parser.parse_args()
     if args.trial:
-        inspect_trial(args.args_file.parent, args.trial)
+        print(json.dumps(inspect_trial(args.args_file.parent, args.trial), separators=(",", ":")), flush=True)
     else:
         for key, (_, trial) in PAIRS.items():
             wait_for_previous(args.args_file.parent, "ep64-" + trial[0])
