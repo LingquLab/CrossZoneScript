@@ -13,7 +13,7 @@ import time
 import uuid
 
 HOST='7.248.102.65'
-CID='pr3-2ff3f36-green-65'
+CID='deepep-tilexr-pr3'
 LOCAL=Path('/run')/CID
 IMAGE_INFO=Path('/share/c00996840/ai/DeepGEMM-Ascend/pr3-green64-20261212/images/deepep-pr3-green64-2ff3f36-cann921-20261212.json')
 
@@ -43,7 +43,8 @@ def runtime():
         return cmd+['exec',CID],expected
     info=json.loads(subprocess.check_output(['docker','container','inspect',CID],timeout=15))[0]
     assert info['State']['Running'] and info['Image']==expected
-    assert info['Config']['Labels']['pr3.deployment']==CID
+    assert info['Name']=='/'+CID
+    assert info['Config']['Labels']['pr3.deployment'] in (CID,'pr3-2ff3f36-green-'+HOST.rsplit('.',1)[1])
     return ['docker','exec',CID],expected
 
 

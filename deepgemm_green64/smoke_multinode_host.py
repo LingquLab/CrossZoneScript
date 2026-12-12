@@ -20,7 +20,7 @@ hosts=CONFIG['hosts']
 world=len(hosts)*8
 assert world==16 and host==hosts[node]
 helpers.HOST=host
-helpers.CID='pr3-2ff3f36-green-'+host.rsplit('.',1)[1]
+helpers.CID='deepep-tilexr-pr3'
 execute,image=helpers.runtime()
 local=Path('/run')/helpers.CID/'out'/CONFIG['run_id']
 local.mkdir()

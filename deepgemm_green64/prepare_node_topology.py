@@ -8,7 +8,7 @@ import shutil
 import subprocess
 
 exec(ROOTINFO_FILTER)
-local=Path('/run')/('pr3-2ff3f36-green-'+HOST.rsplit('.',1)[1])
+local=Path('/run/deepep-tilexr-pr3')
 topology=local/'topology'
 topology.mkdir(exist_ok=True)
 root=Path('/share/c00996840/ai/DeepGEMM-Ascend/pr3-green64-20261212/images/rootfs')
@@ -56,7 +56,7 @@ proc=subprocess.run([compiler,'-std=c++17','-I',str(comm),str(comm/'udma/tilexr_
                      '-x','c++','-','-o',str(compiled)],input=cpp.encode(),capture_output=True,timeout=90)
 if proc.returncode:
     raise RuntimeError('RootInfo parser compilation failed: '+proc.stderr.decode(errors='replace')[-900:])
-node='pr3-2ff3f36-green-'+HOST.rsplit('.',1)[1]
+node='deepep-tilexr-pr3'
 runtime=['/usr/bin/runc','--root','/run/pr3-portable-state']
 state=subprocess.run(runtime+['state',node],capture_output=True,text=True,timeout=15)
 executor=runtime+['exec',node] if state.returncode==0 else ['docker','exec',node]
