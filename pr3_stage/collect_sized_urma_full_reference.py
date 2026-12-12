@@ -70,7 +70,8 @@ print(json.dumps(dict(display_rows=rows,native_worker_sha256=native['worker_sha2
         npu_workloads_started=False,read_only=True,
         limitation='Different Dispatch algorithms and backend/SDK implementations; separate windows, no same-algorithm speedup or single-variable attribution',
         row_columns=['bs','native_p50_t0','native_p50_t1','tilexr_p50_t0','tilexr_p50_t1','delta_percent_t0','delta_percent_t1','native_p95_t0','native_p95_t1','tilexr_p95_t0','tilexr_p95_t1','native_max_t0','native_max_t1','tilexr_max_t0','tilexr_max_t1'],
-        duration_decimal_places=3,percent_decimal_places=2,**result)
+        duration_decimal_places=3,percent_decimal_places=2,
+        **{k:result[k] for k in ('display_rows','native_worker_sha256','wheel_sha256','windows_verified','cleanup_confirmed')})
     (output/'full-performance-reference.json').write_text(json.dumps(report,indent=2)+'\n',encoding='utf-8')
     print(json.dumps(report),flush=True)
 
