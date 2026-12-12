@@ -7,7 +7,7 @@ from pathlib import Path
 
 CANDIDATE='718e93f0fdfb5ff2d759bb2463849f94593a6a0a'
 TEMPLATE_SHA='051fdd85ed76bead270fd9d081ccc016428448a416e23049de454e25539eff79'
-WORKER_SHA='52cfbd53ddf729468dd8e9de8e68ba59e17a7333ecbc740b881d58e282ed2bc2'
+WORKER_SHA='b43e456db13296bfdbf60e371d98019ffe002b31db630f4a2259a40ed5bb24a6'
 DEADLINE=1797125400
 PLAN=[('dispatch-combine',['dispatch','combine'],True),('no-combine',['dispatch','gmm'],True),('no-dispatch',['gmm','combine'],False)]
 
@@ -26,7 +26,8 @@ def adapt_host(host):
     assert host.count(old)==1
     checks="""                        assert CONFIG['ports']=='auto'
                         info=record['transport_info']
-                        assert info['port_mode']==8 and info['endpoint_widths']==[6,2]
+                        assert info['port_mode']==(0 if CONFIG['backend']=='native' else 8)
+                        assert info['endpoint_widths']==[6,2]
                         if CONFIG['backend']=='tilexr':
                             assert info['requested']=='auto' and info['six_port_qps']==56 and info['two_port_qps']==8
                         if CONFIG.get('phase_trace'):
@@ -88,7 +89,7 @@ def main():
             assert row['status']=='PASS' and len(row['cases'])==2 and row['candidate']==CANDIDATE and row['worker_sha256']==WORKER_SHA
             if windows:assert row['reference_evidence_sha256']==windows[0]['reference_evidence_sha256']
             windows.append(row)
-        completed.append(dict(op_mode=mode,status='PASS',requested_ports='auto',actual_port_mode=8,endpoint_widths=[6,2],
+        completed.append(dict(op_mode=mode,status='PASS',requested_ports='auto',actual_port_mode=dict(native=0,tilexr=8),endpoint_widths=[6,2],
                               phase_trace=phase_trace,phase_source='native_gm_timer_projection' if phase_trace else None,
                               bs=32,timers=[0,1],clock=1,align_mode='at-first',warmups=10,iterations_per_side=30,
                               reference_agreement=True,all_windows_cleanup_confirmed=True,worker_sha256=WORKER_SHA,

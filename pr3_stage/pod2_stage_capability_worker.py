@@ -25,7 +25,7 @@ def native_worker(local_rank,args,plan):
         clock=ClockAlign(group,args.lead_us)
         transport=base.handle.combine_urma_info if counters is not None else None
         if transport is not None:
-            assert transport['port_mode']==(6 if args.urma_ports=='6' else 8)
+            assert transport['port_mode']==({'auto':0,'6':6,'6+2':8}[args.urma_ports])
             assert transport['endpoint_widths']==([6] if args.urma_ports=='6' else [6,2]),transport
         for item in plan:
             bs,mode,routing,policy=item['tokens'],item['mode'],item['routing'],item['policy']
@@ -161,7 +161,8 @@ def tilexr_worker(local_rank,args,plan):
                 record['comparison_reference']=dict(kind=reference['output_reference'],sha256=digest)
                 if item['policy']=='urma-v0':
                     info=record['transport_info']
-                    assert info['port_mode']==(6 if args.urma_ports=='6' else 8)
+                    expected_port_mode=0 if native and args.urma_ports=='auto' else (6 if args.urma_ports=='6' else 8)
+                    assert info['port_mode']==expected_port_mode
                     assert info['endpoint_widths']==([6] if args.urma_ports=='6' else [6,2])
                 (root/f'rank{rank:04d}_benchmark.json').write_text(json.dumps(record,indent=2)+'\n')
                 if rank==0:print(json.dumps(dict(event='case_passed',backend=args.backend,mode=item['mode'],case=item['id'],timer=timer_on,ranks=world)),flush=True)
