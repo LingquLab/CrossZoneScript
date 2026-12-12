@@ -62,7 +62,9 @@ def main():
     config=json.loads(parser.parse_args().args_file.read_text())
     assert config['host']=='root@90.90.93.79' and config['revision']==REVISION
     assert (config['bs'],config['rdma_percent'],config['attempt'],config['urma_quiet_us'])==(512,27.5,1,25)
-    here=Path(__file__).resolve().parent;work=Path.cwd()/TASK
+    # Git for Windows creates .git/objects below the staging temporary directory.
+    # Keep this task root short instead of nesting the full protocol task ID.
+    here=Path(__file__).resolve().parent;work=Path.cwd()/'q25r8'
     assert not work.exists(),'reboot/build/test already attempted; inspect saved effects, never replay'
     work.mkdir();os.chdir(work)
     for name,source in sources(here).items():(work/name).write_text(source)
