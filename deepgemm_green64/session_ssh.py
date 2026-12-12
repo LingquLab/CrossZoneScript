@@ -39,3 +39,22 @@ class SessionSSH:
             raise RuntimeError(str(detail)[-2400:].replace(self.secret,'[REDACTED]'))
         if not isinstance(last,dict) or not last:raise RuntimeError('SSH returned no structured result')
         return last
+
+    def upload(self,host,source,remote,label,timeout=600):
+        """在绿区内部上传固定归档；二进制不经蓝区返回。"""
+        if host not in HOSTS:raise ValueError('host outside authorized inventory')
+        source=pathlib.Path(source)
+        prompts=self.root/label;prompts.mkdir()
+        env=os.environ.copy();env.update(SSH_ASKPASS=str(self.helper),SSH_ASKPASS_REQUIRE='force',DISPLAY='cross-zone-ssh',TASK_SSH_LOGIN_PASSWORD=self.secret,TASK_SSH_PROMPTS=str(prompts),TASK_SSH_ALLOWED_HOSTS=','.join(['7.221.134.132']+HOSTS))
+        executable=pathlib.Path(os.environ.get('WINDIR','C:/Windows'))/'System32/OpenSSH/scp.exe'
+        if not executable.is_file():raise RuntimeError('Windows OpenSSH scp is unavailable')
+        command=[str(executable),'-o','UpdateHostKeys=no','-o','StrictHostKeyChecking=accept-new','-o','ConnectTimeout=8','-o','NumberOfPasswordPrompts=1','-o','ServerAliveInterval=15','-o','ServerAliveCountMax=2','-J','root@7.221.134.132:8120',source.name,'root@'+host+':'+remote]
+        with (self.output/(label+'.log')).open('wb') as log:
+            process=subprocess.Popen(command,cwd=str(source.parent),env=env,stdin=subprocess.DEVNULL,stdout=log,stderr=subprocess.STDOUT,creationflags=subprocess.CREATE_NO_WINDOW)
+            try:rc=process.wait(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                subprocess.run(['taskkill.exe','/PID',str(process.pid),'/T','/F'],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=6,creationflags=subprocess.CREATE_NO_WINDOW);process.wait(timeout=4)
+                rc=124
+        if rc:
+            message=(self.output/(label+'.log')).read_text(encoding='utf-8',errors='replace')[-1800:].replace(self.secret,'[REDACTED]')
+            raise RuntimeError('SCP failed rc='+str(rc)+' '+message)

@@ -4,7 +4,7 @@ root=pathlib.Path(CONFIG['root']);local=pathlib.Path('/run/tilexr-pr3-green64/no
 command=['/usr/bin/runc','--root','/run/tilexr-pr3-green64/state']
 state=json.loads(subprocess.check_output(command+['state',cid],timeout=15));assert state['status']=='running'
 spec=json.loads((local/'bundle/config.json').read_text());assert spec['annotations']['com.codex.pr3.image']==CONFIG['image_id']
-payload='CONFIG='+repr(CONFIG)+'\nCANN_PROBE='+repr(CANN_PROBE)+'\n'+CONTAINER_PREPARE
+payload='CONFIG='+repr(CONFIG)+'\nCANN_PROBE='+repr(CANN_PROBE)+'\n'+OFFLINE_IMPORT+'\n'+CONTAINER_PREPARE
 path=root/'cpu-prepare-outer.log'
 with path.open('wb') as log:
     process=subprocess.run(command+['exec',cid,'/usr/local/python3.12.16/bin/python3','-'],input=payload.encode('utf-8'),stdout=log,stderr=subprocess.STDOUT,timeout=6000)
