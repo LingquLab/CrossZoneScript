@@ -1,4 +1,4 @@
-"""Locate the first failed phase of the R14 candidate from its existing worker evidence."""
+"""Read the existing latency worker evidence for the receive-window and prefetch runs."""
 import json
 import re
 import shlex
@@ -19,6 +19,8 @@ def inspect_log(text):
         if re.search(r"password|credential|secret|Authorization:|://[^ ]+@", line, re.I):
             continue
         line = line.strip()
+        if "Terminating process " in line and "via signal SIGTERM" in line:
+            continue
         if re.search(pattern, line, re.I) and not line.startswith(("raise ", "if ", "return ")):
             message = re.sub(r'0x[0-9a-f]{8,}', '0x...', line[:380], flags=re.I)
             if message not in evidence:
@@ -47,11 +49,14 @@ def tail_worker():
 def main():
     import resume
     cfg = resume.cfg
-    run = "reduce-window-f0a8767-r14"
-    tag = "latency-window-mte100"
-    assert cfg["run"] == run and cfg["container"] == "deepep_test" and len(cfg["nodes"]) == 8
+    subjects = {
+        "reduce-window-f0a8767-r14": ("f0a87672879909c0bad2d684fc59cc52d0a9cc20", "latency-window-mte100"),
+        "routed-prefetch-2fa2c1b-r15": ("2fa2c1b38941cded26d589e70e9c99dbd0374fb7", "latency-prefetch-mte100"),
+    }
+    candidate, tag = subjects[cfg["run"]]
+    assert cfg["container"] == "deepep_test" and len(set(cfg["nodes"])) == 8
     state = json.loads((resume.job / "state.json").read_text(encoding="utf-8"))
-    assert state["candidate"] == cfg["candidate"] == "f0a87672879909c0bad2d684fc59cc52d0a9cc20"
+    assert state["candidate"] == cfg["candidate"] == candidate
     assert state["base"] == cfg["base"] == "d488218ad678a81497a6422849d03894a1886b1c"
     failures = state["failures"]["failed:" + tag]
     program = Path(__file__).read_text(encoding="utf-8")
@@ -75,7 +80,12 @@ def main():
         for field in ("messages","frames"):
             for value in dict.fromkeys([*worker.get(field, []),*saved.get(field, [])]):
                 groups.setdefault(field, {}).setdefault(value, []).append(node)
-    print(json.dumps(dict(stage=state["stage"], workers=rows,
+    baseline = json.loads((resume.root / "reduce-window-f0a8767-r14" / "state.json").read_text(encoding="utf-8"))
+    assert baseline["base"] == state["base"] and baseline["candidate"] == subjects["reduce-window-f0a8767-r14"][0]
+    urma = baseline.get("timer", {}).get("upstream-v0", {}).get("64", {})
+    print(json.dumps(dict(candidate=candidate, case=tag, stage=state["stage"], workers=rows,
+                          bs64_us={k: v["64"] for k, v in state["latency_us"].items() if "64" in v},
+                          r14_urma_bs64={k: urma[k] for k in ("rank", "span_us", "fleet") if k in urma},
                           messages=dict(list(groups.get("messages", {}).items())[:20]),
                           frames=dict(list(groups.get("frames", {}).items())[:24]))))
 
