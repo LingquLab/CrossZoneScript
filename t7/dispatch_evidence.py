@@ -25,11 +25,11 @@ for proc in Path("/proc").glob("[0-9]*"):
     except OSError:
         continue
 report["phases"]={}
-output=root/"results-resume"
-if not output.is_dir():
-    output=root/"results"
+output=next((root/name for name in ("results-final","results-resume","results") if (root/name).is_dir()),root/"results")
 report["output"]=output.name
 for phase in output.glob("*"):
+    if phase.name not in ("ratio_bs32_128","pure_bs256_1024","mem_split"):
+        continue
     logs=list(phase.glob("batches/*/rank*.log"))
     successes=list(phase.glob("*/result.json"))
     report["phases"][phase.name]={"rank_logs":len(logs),"result_files":len(successes)}
