@@ -39,6 +39,10 @@ def main():
     mode=config.get('op_mode','dispatch');assert mode in ('dispatch','no-combine')
     assert config.get('deadline_epoch',DEADLINE)==DEADLINE
     output=args.args_file.resolve().parent;runs=Path.cwd()/'runs'
+    if mode=='no-combine':
+        passed=json.loads((runs/'pr3-pod2-sized-dispatch-stage-isolation-20261213/1/execution/sized-stage-summary.json').read_text(encoding='utf-8'))
+        assert passed['status']=='PASS' and passed['op_mode']=='dispatch' and passed['cleanup_confirmed']
+        assert passed['candidate']==CANDIDATE and passed['sdk_commit']==SDK_COMMIT and passed['worker_sha256']==WORKER_SHA
     # 前一统计实验已停止于retained；不从仍在运行的窗口接续。
     previous=runs/'pr3-pod2-full-statistics-diagnostic-20261213/1/execution/retained'
     old_config=json.loads((previous/'active-window.json').read_text(encoding='utf-8'))
