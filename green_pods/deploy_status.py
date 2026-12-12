@@ -33,6 +33,9 @@ for name,item in FILES.items():
     if not target.is_file() or target.read_bytes()!=data:target.write_bytes(data)
     if name.endswith('.sh'):target.chmod(0o755)
     assert hashlib.sha256(target.read_bytes()).hexdigest()==item['sha256']
+    old_misnamed=root/name.replace('/',chr(92))
+    if old_misnamed!=target and old_misnamed.is_file() and not old_misnamed.is_symlink():
+        if hashlib.sha256(old_misnamed.read_bytes()).hexdigest()==item['sha256']:old_misnamed.unlink()
     written.append(dict(path=str(target),sha256=item['sha256']))
 def findmnt(args):
     p=subprocess.run(['findmnt','--json','--list','-o','TARGET,SOURCE,FSTYPE',*args],capture_output=True,text=True,timeout=8)
@@ -70,9 +73,11 @@ with tempfile.TemporaryDirectory(prefix='codex-podc-deploy-') as directory:
         except Exception as exc:return dict(host=host['host'],pass_=False,error_type=type(exc).__name__,error=str(exc)[-900:])
     with ThreadPoolExecutor(max_workers=8) as pool:nodes=list(pool.map(deploy,HOSTS))
     logs=pathlib.Path('/home/hzy/npu-status/results')/STAMP;logs.mkdir(parents=True,exist_ok=True)
+    (logs/'deployment-inventory.json').write_text(json.dumps(dict(bastion=bastion,nodes=nodes),indent=2))
     began=time.monotonic()
     p=subprocess.run(['/home/hzy/check-podc-status.sh'],capture_output=True,text=True,timeout=35)
     (logs/'checker.stdout.json').write_text(p.stdout);(logs/'checker.stderr.log').write_text(p.stderr)
+    assert p.stdout.strip(), 'Checker produced no JSON; exit='+str(p.returncode)+'; see '+str(logs/'checker.stderr.log')
     status=json.loads(p.stdout)
     assert p.returncode in (0,1,3),'invalid checker exit status'
     assert status['summary']['environments']==8 and status['summary']['devices']==64,'incomplete Pod-C coverage'
@@ -118,7 +123,7 @@ print(json.dumps(dict(pass_=True)))
 
 def main():
     here=Path(__file__).parent
-    files={str(p.relative_to(here/'status_payload')):dict(sha256=hashlib.sha256(p.read_bytes()).hexdigest(),data=base64.b64encode(p.read_bytes()).decode())
+    files={p.relative_to(here/'status_payload').as_posix():dict(sha256=hashlib.sha256(p.read_bytes()).hexdigest(),data=base64.b64encode(p.read_bytes()).decode())
            for p in (here/'status_payload').rglob('*') if p.is_file()}
     hosts=json.loads((here/'status_payload/podc-env-list.json').read_text())['environments']
     hosts=[dict(**h,port=22) for h in hosts]
