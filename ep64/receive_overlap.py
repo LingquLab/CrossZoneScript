@@ -105,10 +105,10 @@ def core_metrics(events):
     return result
 
 
-def scan_node(node, fixtures):
+def scan_node(node, fixtures, batch=64):
     answer = {}
     for label, folder in fixtures.items():
-        case, = Path(folder).glob("case*_bs64_shared1")
+        case, = Path(folder).glob(f"case*_bs{batch}_shared1")
         ranks = {}
         for rank in range(8 * node, 8 * node + 8):
             path = case / f"rank{rank:04d}_timer.csv.gz"
@@ -208,6 +208,7 @@ def collect():
 
 if __name__ == "__main__":
     if sys.argv[1:2] == ["--node"]:
-        print(json.dumps(scan_node(int(sys.argv[2]), json.loads(sys.argv[3])), separators=(",", ":")))
+        batch = int(sys.argv[4]) if len(sys.argv) > 4 else 64
+        print(json.dumps(scan_node(int(sys.argv[2]), json.loads(sys.argv[3]), batch), separators=(",", ":")))
     else:
         collect()

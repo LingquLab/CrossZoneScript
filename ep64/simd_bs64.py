@@ -50,7 +50,7 @@ def run_phase(plan, directory):
     manifest.write_text(json.dumps(plan), encoding="utf-8")
     with (directory / (plan["run"] + ".log")).open("wb") as log:
         cmd = [sys.executable, str(Path(__file__).with_name("resume.py")), "--args-file", str(manifest)]
-        rc = subprocess.call(cmd, stdout=log)
+        rc = subprocess.call(cmd, stdout=log, stderr=subprocess.STDOUT)
     state_file = Path(os.environ["LOCALAPPDATA"]) / "MegaMoEBridge" / "runs" / plan["run"] / "state.json"
     if not state_file.is_file():
         raise RuntimeError(f'{plan["run"]} exited {rc} before recording state')

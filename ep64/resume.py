@@ -341,15 +341,17 @@ def sample(kind, pct, bs, label=None, checkout=None, candidate_cache=None, kerne
     if kind != "check":
         st["timer" if kind=="timer" else "latency_us"][label]=summarize(kind,bs,outputs,routing,require_traffic=kind=="timer",
                                                                           protocol=11 if cfg.get("matched_bs64_windows") else None)
-    if kind == "timer" and cfg.get("matched_bs64_windows") and 64 in bs:
-        st["timer"][label][64]["core_windows"] = matched_windows(output)
+    if kind == "timer" and cfg.get("matched_bs64_windows"):
+        for batch in cfg.get("core_window_batches", [64]):
+            if batch in bs:
+                st["timer"][label][batch]["core_windows"] = matched_windows(output, batch)
     record("finished:"+tag,bs)
 
-def matched_windows(folder):
+def matched_windows(folder, batch):
     from receive_overlap import summarize as summarize_cores
     program = Path(__file__).with_name("receive_overlap.py").read_text(encoding="utf-8")
     def fetch(node):
-        command = shlex.join([cfg["python"], "-c", program, "--node", str(node), json.dumps({"sample": folder})])
+        command = shlex.join([cfg["python"], "-c", program, "--node", str(node), json.dumps({"sample": folder}), str(batch)])
         return run_node(node, docker(command), 180)
     cores = {}
     for node, output in enumerate(checked("read-core-windows", many(fetch))):
