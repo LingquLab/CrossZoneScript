@@ -1,8 +1,7 @@
 """Check the CANN runtime and loader API needed by this benchmark on each node."""
-from concurrent.futures import ThreadPoolExecutor
 import json
 import shlex
-from connection import connect, execute, inputs
+from connection import connect, inputs
 
 SYMBOLS = r"""
 import ctypes, hashlib, json, os, re, shutil, sys
@@ -29,7 +28,7 @@ print("T7 "+json.dumps(result))
 SCRIPT = r"""
 set -e
 declare -A checked
-for f in /usr/local/Ascend/{cann,cann-*,ascend-toolkit,ascend-toolkit/latest}/set_env.sh /opt/{Ascend/,}cann*/set_env.sh; do
+for f in /usr/local/Ascend/{cann,cann-*,ascend-toolkit,ascend-toolkit/*}/set_env.sh /opt/{Ascend/,}cann*/set_env.sh; do
     test -r "$f" || continue
     real=$(readlink -f "$f")
     test -z "${checked[$real]}" || continue
@@ -38,18 +37,38 @@ for f in /usr/local/Ascend/{cann,cann-*,ascend-toolkit,ascend-toolkit/latest}/se
 done
 """.replace("__PY__",shlex.quote(SYMBOLS))
 
+RUN_ON_JUMP = r"""
+import json, shlex, subprocess, time
+from pathlib import Path
+root=Path("/var/tmp/tilexr-t7-run-9e2917e9-074f32cdf9")
+groups={}
+for node in nodes:
+    data={}
+    for label,command in (("host",["bash","-s"]),("container",["docker","exec","-i","deepep_test","bash","-s"])):
+        cmd=["ssh","-T","-o","BatchMode=yes","-o","StrictHostKeyChecking=yes","-o","UpdateHostKeys=no",
+             "-o","ConnectTimeout=6","root@"+node,shlex.join(command)]
+        for attempt in range(2):
+            try:
+                p=subprocess.run(cmd,input=script.encode(),capture_output=True,timeout=28)
+                data[label]=[json.loads(s[3:]) for s in p.stdout.decode(errors="replace").splitlines() if s.startswith("T7 ")]
+                if p.returncode==0 and data[label]: break
+                data[label]={"probe_exit":p.returncode,"rows":data[label]}
+            except subprocess.TimeoutExpired:
+                data[label]={"probe_timeout":True}
+            if attempt==0: time.sleep(1)
+    (root/("cann-inventory-"+node+".json")).write_text(json.dumps(data,indent=2))
+    groups.setdefault(json.dumps(data,sort_keys=True),[]).append(node)
+print(json.dumps([{"nodes":entries,"runtimes":json.loads(key)} for key,entries in groups.items()],separators=(",",":")))
+"""
+
 if __name__=="__main__":
     args,nodes=inputs()
     with connect(args) as jump:
-        def check(node):
-            data={}
-            for label,prefix in (("host",[]),("container",["docker","exec","-i","deepep_test"])):
-                rows=execute(jump,node,[*prefix,"bash","-s"],data=SCRIPT.encode(),timeout=70)
-                data[label]=[json.loads(s) for s in rows]
-            return node,data
-        with ThreadPoolExecutor(max_workers=8) as pool:
-            report=dict(pool.map(check,nodes))
-    groups={}
-    for node,runtimes in report.items():
-        groups.setdefault(json.dumps(runtimes,sort_keys=True),[]).append(node)
-    print(json.dumps([{"nodes":entries,"runtimes":json.loads(key)} for key,entries in groups.items()],separators=(",",":")))
+        jump.get_transport().set_keepalive(20)
+        stdin,stdout,_=jump.exec_command("python3 -",timeout=1050)
+        stdin.write("nodes="+repr(nodes)+"\nscript="+repr(SCRIPT)+"\n"+RUN_ON_JUMP)
+        stdin.channel.shutdown_write()
+        reply=json.loads(stdout.read())
+        if stdout.channel.recv_exit_status() or sorted(n for item in reply for n in item["nodes"])!=sorted(nodes):
+            raise RuntimeError("incomplete single-channel inventory")
+        print(json.dumps(reply,separators=(",",":")))
