@@ -58,8 +58,11 @@ else:
     spec['mounts'].append(mount)
     spec['annotations']['pr3.build_candidate']=CONFIG['candidate']
     (bundle/'config.json').write_text(json.dumps(spec,indent=2)+'\n')
-    cli(runtime+['run','--detach','--bundle',str(bundle),
-                 '--pid-file',str(bundle.parent/'init.pid'),CID],90)
+    with (bundle.parent/'ep32-build-start.log').open('wb') as log:
+        started=subprocess.run(runtime+['run','--detach','--bundle',str(bundle),
+                                        '--pid-file',str(bundle.parent/'init.pid'),CID],
+                               stdin=subprocess.DEVNULL,stdout=log,stderr=log,timeout=90)
+    assert started.returncode==0,'container startup failed; inspect ep32-build-start.log'
     assert state()['status']=='running'
 logs=work/'logs'
 logs.mkdir(exist_ok=True)
