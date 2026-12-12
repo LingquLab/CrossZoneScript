@@ -18,10 +18,15 @@ host=CONFIG['host']
 node=CONFIG['node']
 hosts=CONFIG['hosts']
 world=len(hosts)*8
-assert world==16 and host==hosts[node]
+assert world in (16,32) and host==hosts[node]
 helpers.HOST=host
 helpers.CID='deepep-tilexr-pr3'
 execute,image=helpers.runtime()
+if CONFIG.get('candidate'):
+    build=json.loads((Path(CONFIG['host_work'])/'build-result.json').read_text())
+    assert build['candidate']==CONFIG['candidate'] and build['wheel_sha256']==CONFIG['wheel_sha256']
+    wheel=Path(CONFIG['host_work'])/'wheels'/Path(build['wheel']).name
+    assert hashlib.sha256(wheel.read_bytes()).hexdigest()==CONFIG['wheel_sha256']
 local=Path('/run')/helpers.CID/'out'/CONFIG['run_id']
 local.mkdir()
 control=Path(CONFIG['control'])
@@ -68,7 +73,8 @@ def main():
         assert json.loads(release.read_text())['identity']==identity
         assert all(value=='idle' for value in helpers.occupancy().values()),'cards occupied before launch'
         urma=CONFIG['transport']=='urma'
-        args=['/opt/pr3/venv/bin/python3','/opt/pr3/DeepGEMM-Ascend/tests/test_mega_moe.py',
+        args=[CONFIG.get('python','/opt/pr3/venv/bin/python3'),
+              CONFIG.get('test_source','/opt/pr3/DeepGEMM-Ascend')+'/tests/test_mega_moe.py',
               '--num-processes','8','--hidden','5120','--intermediate-hidden','2304',
               '--num-experts','384','--num-topk','6','--num-shared-experts','1',
               '--activation-clamp','10','--num-tokens','32','--routing','balanced',
@@ -83,7 +89,10 @@ def main():
         environment=['env','MASTER_ADDR='+hosts[0],'MASTER_PORT='+str(CONFIG['bootstrap_port']),
                      'WORLD_SIZE='+str(len(hosts)),'RANK='+str(node),'OMP_NUM_THREADS=1',
                      'DG_JIT_CACHE_DIR=/run/pr3-out/'+CONFIG['run_id']+'/jit']
-        shell='set -e; source /opt/pr3/runtime.env.sh; cd /opt/pr3; '+shlex.join(environment+args)
+        setup='set -e; source /opt/pr3/runtime.env.sh; cd /opt/pr3; '
+        if CONFIG.get('python_site'):
+            setup+='export PYTHONPATH='+shlex.quote(CONFIG['python_site']+':/usr/local/python3.12.16/lib/python3.12/site-packages')+'; '
+        shell=setup+shlex.join(environment+args)
         log=local/'worker.log'
         with log.open('wb') as stream:
             proc=subprocess.run(execute+['/usr/bin/timeout','-k','20s','900s',
@@ -117,7 +126,8 @@ def main():
                     assert transport['endpoint_widths']==[6] and transport['protocol_version']==2
                     record.update(urma_rows=sum(row['urma_rows']),transport=transport)
                 rows.append(record)
-        report=dict(host=host,node=node,image=image,world_size=world,rounds=3,transport=CONFIG['transport'],
+        report=dict(host=host,node=node,image=image,candidate=CONFIG.get('candidate','2ff3f36a450a721cce0439cbf674c31a67ec8a6d'),
+                    wheel_sha256=CONFIG.get('wheel_sha256'),world_size=world,rounds=3,transport=CONFIG['transport'],
                     run_dir=str(local),log=str(log),exit_code=proc.returncode,ranks_verified=len(rows),
                     occupancy_before=before,occupancy_after=after,records=rows,npu_workloads_started=True)
         report['status']='PASS' if proc.returncode==0 and all(v=='idle' for v in after.values()) else 'FAIL'
@@ -126,7 +136,7 @@ def main():
                                    if re.search(r'error:|Error:|Exception:|failed:|AssertionError',line)][:4]
         write(result_file,report)
         print(json.dumps(report),flush=True)
-        assert report['status']=='PASS','EP16 worker failed; inspect '+str(result_file)
+        assert report['status']=='PASS',f'EP{world} worker failed; inspect '+str(result_file)
 
 
 try:

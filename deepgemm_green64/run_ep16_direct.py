@@ -16,10 +16,11 @@ INITIALIZE = r'''
 import json,pathlib,socket,uuid
 root=pathlib.Path('/share/c00996840/ai/DeepGEMM-Ascend/pr3-green64-20261212/work/runs')
 root.mkdir(exist_ok=True)
-run_id='ep16-'+TRANSPORT+'-'+uuid.uuid4().hex[:12]
+world=globals().get('WORLD',16)
+run_id='ep'+str(world)+'-'+TRANSPORT+'-'+uuid.uuid4().hex[:12]
 control=root/run_id
 control.mkdir()
-domain=121
+domain=121 if world==16 else 122
 for _ in range(32):
     with socket.socket() as sock:
         sock.bind((HOST,0))
