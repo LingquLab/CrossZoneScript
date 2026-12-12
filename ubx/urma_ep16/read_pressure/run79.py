@@ -20,7 +20,7 @@ def emit(row):
     output=json.dumps(row,separators=(',',':'),ensure_ascii=True)
     assert len(output.encode())<9000,'compact result exceeds local budget'
     envelope=dict(protocol='cross-zone/v3',type='RESULT',event_id='green-'+'0'*64,
-        task_id=TASK,iteration=1,status='PASS',execution=dict(status='EXITED',exit_code=0),
+        task_id=TASK,iteration=2,status='PASS',execution=dict(status='EXITED',exit_code=0),
         summary='Direct EXEC (no AI review):\n'+output)
     assert len(('CROSS_ZONE\n'+json.dumps(envelope,separators=(',',':'))).encode())<30000
     print(output)
@@ -38,7 +38,11 @@ def main():
     ssh=str(win) if win.exists() else shutil.which('ssh');scp=str(win.with_name('scp.exe')) if win.exists() else shutil.which('scp')
     assert ssh and scp
     here=Path(__file__).resolve().parent
-    stage_args=Path.cwd()/'stage-args.json'
+    # Bridge may run entries in the shared session cwd; only this task-owned child is an execution marker.
+    work=Path.cwd()/(TASK+'-2')
+    assert not work.exists(),'this task execution was already attempted; inspect its saved effects'
+    work.mkdir();os.chdir(work)
+    stage_args=work/'stage-args.json'
     assert not stage_args.exists(),'this execution directory was already attempted'
     stage_args.write_text(json.dumps(dict(host=HOST,revision=REVISION,qualification='',
         clock_source=config['clock_source'],clock_install=config['clock_install'],tail_diagnostics=True)))
