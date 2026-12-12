@@ -1,0 +1,101 @@
+{
+  "version": 1,
+  "defaults": {
+    "user": "root",
+    "port": 22,
+    "devices": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7
+    ],
+    "connect_timeout_seconds": 8,
+    "probe_timeout_seconds": 15
+  },
+  "environments": [
+    {
+      "name": "Pod-A-53",
+      "host": "7.248.102.53",
+      "port": 2222
+    },
+    {
+      "name": "Pod-A-54",
+      "host": "7.248.102.54",
+      "port": 22
+    },
+    {
+      "name": "Pod-A-55",
+      "host": "7.248.102.55",
+      "port": 22
+    },
+    {
+      "name": "Pod-A-56",
+      "host": "7.248.102.56",
+      "port": 22
+    },
+    {
+      "name": "Pod-B-65",
+      "host": "7.248.102.65",
+      "port": 22
+    },
+    {
+      "name": "Pod-B-66",
+      "host": "7.248.102.66",
+      "port": 22
+    },
+    {
+      "name": "Pod-B-67",
+      "host": "7.248.102.67",
+      "port": 22
+    },
+    {
+      "name": "Pod-B-68",
+      "host": "7.248.102.68",
+      "port": 22
+    },
+    {
+      "name": "Pod-C-57",
+      "host": "7.248.102.57",
+      "port": 22
+    },
+    {
+      "name": "Pod-C-58",
+      "host": "7.248.102.58",
+      "port": 22
+    },
+    {
+      "name": "Pod-C-59",
+      "host": "7.248.102.59",
+      "port": 22
+    },
+    {
+      "name": "Pod-C-60",
+      "host": "7.248.102.60",
+      "port": 22
+    },
+    {
+      "name": "Pod-C-61",
+      "host": "7.248.102.61",
+      "port": 22
+    },
+    {
+      "name": "Pod-C-62",
+      "host": "7.248.102.62",
+      "port": 22
+    },
+    {
+      "name": "Pod-C-63",
+      "host": "7.248.102.63",
+      "port": 22
+    },
+    {
+      "name": "Pod-C-64",
+      "host": "7.248.102.64",
+      "port": 22
+    }
+  ]
+}
