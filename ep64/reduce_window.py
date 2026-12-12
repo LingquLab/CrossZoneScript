@@ -29,9 +29,9 @@ def make_screen(cluster):
     return plan, historical, candidate
 
 
-def gain(state):
+def gain(state, label="window-mte100"):
     times = state["latency_us"]
-    return {bs: round(sample["p50"] - times["window-mte100"][bs]["p50"], 3)
+    return {bs: round(sample["p50"] - times[label][bs]["p50"], 3)
             for bs, sample in times["historical-native-mte"].items()}
 
 
@@ -42,32 +42,31 @@ def followup(screen, suffix, cases, port):
     return plan
 
 
-def main():
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--args-file", required=True, type=Path)
-    args = parser.parse_args()
-    plan, historical, candidate = make_screen(json.loads(args.args_file.read_text(encoding="utf-8-sig")))
-    directory = args.args_file.parent
+def compare(plan, historical, candidate, directory):
+    label = candidate["label"]
     screen = run_phase(plan, directory)
     result = {key: screen[key] for key in ("candidate", "base", "latency_us", "correctness")}
-    result["gain_us"] = gain(screen)
+    result["gain_us"] = gain(screen, label)
     result["timer_bs64"] = screen["timer"]
     result["archive"] = plan["run"]
     if result["gain_us"]["64"] >= 2:
         reverse = followup(plan, "reverse", [dict(case, kind="latency", bs=[32,64,128])
-                                             for case in (candidate, historical)], 38676)
+                                             for case in (candidate, historical)], plan["master_port"] + 1)
         second = run_phase(reverse, directory)
-        result["reverse"] = {"gain_us": gain(second), "latency_us": second["latency_us"], "archive": reverse["run"]}
+        result["reverse"] = {"gain_us": gain(second, label), "latency_us": second["latency_us"], "archive": reverse["run"]}
         if min(result["reverse"]["gain_us"].values()) >= 2:
             outer = followup(plan, "outer", [dict(case, kind="latency", bs=[32,128])
-                                              for case in (historical, candidate)], 38677)
+                                              for case in (historical, candidate)], plan["master_port"] + 2)
             third = run_phase(outer, directory)
-            result["outer"] = {"gain_us": gain(third), "latency_us": third["latency_us"], "archive": outer["run"]}
+            result["outer"] = {"gain_us": gain(third, label), "latency_us": third["latency_us"], "archive": outer["run"]}
             if min(result["outer"]["gain_us"].values()) >= 2:
-                skew = followup(plan, "skew", [dict(candidate, kind="check", routing="skew", bs=[32,64,128])], 38678)
+                skew = followup(plan, "skew", [dict(candidate, kind="check", routing="skew", bs=[32,64,128])], plan["master_port"] + 3)
                 result["skew_correctness"] = run_phase(skew, directory)["correctness"]
     print(json.dumps(result))
 
 
 if __name__ == "__main__":
-    main()
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--args-file", required=True, type=Path)
+    args = parser.parse_args()
+    compare(*make_screen(json.loads(args.args_file.read_text(encoding="utf-8-sig"))), args.args_file.parent)
