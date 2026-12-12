@@ -25,7 +25,11 @@ for proc in Path("/proc").glob("[0-9]*"):
     except OSError:
         continue
 report["phases"]={}
-for phase in (root/"results").glob("*"):
+output=root/"results-resume"
+if not output.is_dir():
+    output=root/"results"
+report["output"]=output.name
+for phase in output.glob("*"):
     logs=list(phase.glob("batches/*/rank*.log"))
     successes=list(phase.glob("*/result.json"))
     report["phases"][phase.name]={"rank_logs":len(logs),"result_files":len(successes)}
@@ -65,7 +69,13 @@ def main():
                 return {"probe_error":type(exc).__name__}
         with ThreadPoolExecutor(max_workers=3) as pool:
             reports=dict(zip(nodes,pool.map(check,nodes)))
-        print(json.dumps({"status":json.loads(status) if status else None,"frames":frames,"diagnostic":diagnostic,
+        recovery=read("recovery.json",1024)
+        for report in reports.values():
+            if "active_workers" in report and "recovery" in args:
+                for key in list(report):
+                    if key not in ("active_workers","output","phases"):
+                        del report[key]
+        print(json.dumps({"status":json.loads(status) if status else None,"recovery":json.loads(recovery) if recovery else None,"frames":frames,"diagnostic":diagnostic,
                           "occupancy":read("occupancy.jsonl",900).splitlines()[-1:],"nodes":reports}))
 if __name__=="__main__":
     main()
