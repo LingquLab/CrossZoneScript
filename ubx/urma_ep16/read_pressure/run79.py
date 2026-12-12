@@ -37,13 +37,17 @@ def main():
     retained_retry=config.pop('retained_retry',False)
     assert type(retained_retry) is bool
     assert not post_reboot or retained_retry
+    post_reboot_repeat=config.pop('post_reboot_repeat',False)
+    assert type(post_reboot_repeat) is bool
+    assert not post_reboot_repeat or post_reboot
+    post_reboot_tag='post-reboot7-'+('2' if post_reboot_repeat else '1')
     if post_reboot:
         assert config['expected_boot_id']!='a6731042-b330-4ead-a770-335b5f752a33'
     if retained_retry:
-        LABEL=('bs512-full-nda32p5-urma-vector-prefilter-quiet0-post-reboot7-1' if post_reboot else
+        LABEL=('bs512-full-nda32p5-urma-vector-prefilter-quiet0-'+post_reboot_tag if post_reboot else
                'bs512-full-nda32p5-urma-vector-prefilter-quiet0-2')
         config['case_label']=LABEL
-    artifact_stem='bs512-urma-nda32p5-vector-prefilter-quiet0-'+('post-reboot7-1' if post_reboot else '2' if retained_retry else '1')
+    artifact_stem='bs512-urma-nda32p5-vector-prefilter-quiet0-'+(post_reboot_tag if post_reboot else '2' if retained_retry else '1')
     config['doorbell_profile']=True
     root='/root/ubx-ep16-urma-'+REVISION[:12]
     win=Path(os.environ.get('WINDIR','C:/Windows'))/'System32/OpenSSH/ssh.exe'
@@ -51,7 +55,7 @@ def main():
     assert ssh and scp
     here=Path(__file__).resolve().parent
     # Bridge may run entries in the shared session cwd; only this task-owned child is an execution marker.
-    work=Path.cwd()/(TASK+('-post-reboot7' if post_reboot else '-retained-retry' if retained_retry else '-2'))
+    work=Path.cwd()/(TASK+('-'+post_reboot_tag if post_reboot else '-retained-retry' if retained_retry else '-2'))
     assert not work.exists(),'this task execution was already attempted; inspect its saved effects'
     work.mkdir();os.chdir(work)
     if retained_retry:

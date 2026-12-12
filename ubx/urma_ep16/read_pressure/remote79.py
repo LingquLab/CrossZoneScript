@@ -190,9 +190,17 @@ def main():
         label=config.get('case_label','bs512-full-nda32p5-urma-vector-prefilter-quiet0-1')
         assert label in ('bs512-full-nda32p5-urma-vector-prefilter-quiet0-1',
                          'bs512-full-nda32p5-urma-vector-prefilter-quiet0-2',
-                         'bs512-full-nda32p5-urma-vector-prefilter-quiet0-post-reboot7-1')
+                         'bs512-full-nda32p5-urma-vector-prefilter-quiet0-post-reboot7-1',
+                         'bs512-full-nda32p5-urma-vector-prefilter-quiet0-post-reboot7-2')
         assert post_reboot == ('post-reboot7' in label)
-        if label.endswith('-2'):
+        if label=='bs512-full-nda32p5-urma-vector-prefilter-quiet0-post-reboot7-2':
+            previous=root/'bs512-full-nda32p5-urma-vector-prefilter-quiet0-post-reboot7-1'
+            saved=json.loads((root/(previous.name+'-receipt.json')).read_text())
+            assert saved['revision']==revision and saved['boot_id']==boot_id
+            assert saved['phase']=='clock calibration' and not saved['test_passed']
+            assert saved['verified_rounds_per_rank']==[0]*16
+            assert not list(previous.glob('rank*/worker.log')),'prior dispatch launched; inspect saved effects'
+        if label=='bs512-full-nda32p5-urma-vector-prefilter-quiet0-2':
             previous=root/'bs512-full-nda32p5-urma-vector-prefilter-quiet0-1'
             saved=json.loads((root/(previous.name+'-receipt.json')).read_text())
             assert saved['revision']==revision and not saved['test_passed']
