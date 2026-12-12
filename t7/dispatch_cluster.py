@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 import re
 import subprocess
+import sys
 import time
 
 from t7_launch import read_nodes, ssh
@@ -30,29 +31,36 @@ export TILEXR_CLOCK_DRIFT_WINDOW_US=10000000
 def node_command(script, *args):
     return ["bash", "-c", ENV + script, "dispatch", ROOT, *args]
 
-def stage(nodes, pool):
+def stage(nodes, pool, reuse_staged):
     archive = ROOT / "runtime.tar.gz"
     info = remote(nodes[0], ["bash", "-c",
         'cd "$1" && test "$(cat build.ok)" = "$2" && sha256sum dispatch-runtime.tar.gz',
         "verify", BUILD, REV], capture_output=True)
     digest = info.stdout.decode().split()[0]
-    with archive.open("xb") as stream:
-        remote(nodes[0], ["cat", BUILD / "dispatch-runtime.tar.gz"], stdout=stream)
+    if not reuse_staged:
+        with archive.open("xb") as stream:
+            remote(nodes[0], ["cat", BUILD / "dispatch-runtime.tar.gz"], stdout=stream)
     if hashlib.sha256(archive.read_bytes()).hexdigest() != digest:
         raise RuntimeError("Archive verification failed on jump host")
     def deploy(node):
-        remote(node, ["mkdir", "-m", "700", ROOT])
-        script = """cat > runtime.tar.gz
+        if not reuse_staged:
+            remote(node, ["mkdir", "-m", "700", ROOT])
+            with archive.open("rb") as stream:
+                remote(node, node_command("cat > runtime.tar.gz"), stdin=stream, capture_output=True)
+        script = """test ! -e results
 echo "$1  runtime.tar.gz" | sha256sum -c - >/dev/null
 tar -xzf runtime.tar.gz
 sha256sum -c artifacts.sha256 >/dev/null
 ldd build/urma_sgl/urma_bench > runtime-deps.log
 if grep -q 'not found' runtime-deps.log; then exit 1; fi
-grep -F 'libtile-comm.so' runtime-deps.log | grep -Fq "$PWD/install/"
-grep -F 'libtilexr-diagnostics.so' runtime-deps.log | grep -Fq "$PWD/install/"
+for lib in libtile-comm.so libtilexr-diagnostics.so; do
+    resolved=$(awk -v name="$lib" '$1 == name && $2 == "=>" {print $3}' runtime-deps.log)
+    packaged=$(find install/lib64 install/lib -name "$lib" -print -quit 2>/dev/null || true)
+    test -n "$resolved" && test -n "$packaged"
+    cmp -- "$resolved" "$packaged"
+done
 """
-        with archive.open("rb") as stream:
-            remote(node, node_command(script, digest), stdin=stream, capture_output=True)
+        remote(node, node_command(script, digest), capture_output=True)
     list(pool.map(deploy, nodes))
 
 def idle_node(node):
@@ -89,12 +97,12 @@ def checkpoint(state):
     temp.write_text(json.dumps(state))
     temp.replace(ROOT / "status.json")
 
-def run():
+def run(reuse_staged):
     nodes = read_nodes()
     summaries = {}
     with ThreadPoolExecutor(max_workers=8) as pool:
         checkpoint({"state": "staging"})
-        stage(nodes, pool)
+        stage(nodes, pool, reuse_staged)
         for phase_index, (phase, count) in enumerate(PHASES):
             checkpoint({"state": "waiting_for_idle", "phase": phase, "completed": summaries})
             wait_idle(nodes, pool, phase)
@@ -127,4 +135,4 @@ def run():
                 "leader_results": str(ROOT/"results"), "warmup": 5, "samples": 5})
 
 if __name__ == "__main__":
-    run()
+    run("--reuse-staged" in sys.argv[1:])

@@ -10,17 +10,24 @@ ROOT = "/var/tmp/tilexr-nightly-9e2917e9-8d90bdcbc22a"
 
 def main():
     args, nodes = inputs()
+    reuse = args.get("reuse_staged", False)
     with connect(args) as jump:
         jump.get_transport().set_keepalive(20)
         with jump.open_sftp() as sftp:
-            sftp.mkdir(ROOT, mode=0o700)
+            if reuse:
+                with sftp.open(ROOT + "/status.json", "rb") as stream:
+                    if json.load(stream).get("state") != "staging":
+                        raise RuntimeError("Expected the interrupted staging checkpoint")
+            else:
+                sftp.mkdir(ROOT, mode=0o700)
             for name in ("dispatch_cluster.py", "t7_launch.py"):
                 with sftp.open(ROOT + "/" + name, "wb") as dest:
                     dest.write(Path(__file__).with_name(name).read_text(encoding="utf-8").encode())
             with sftp.open(ROOT + "/hosts", "wb") as dest:
                 dest.write(("\n".join(nodes) + "\n").encode())
-        command = 'cd "$1" && umask 077 && exec python3 -Bu dispatch_cluster.py >controller.log 2>&1'
-        _, out, _ = jump.exec_command(shlex.join(["bash", "-c", command, "nightly", ROOT]), timeout=222000)
+        command = 'cd "$1" && shift && umask 077 && exec flock -n controller.lock python3 -Bu dispatch_cluster.py "$@" >>controller.log 2>&1'
+        argv = ["bash", "-c", command, "nightly", ROOT] + (["--reuse-staged"] if reuse else [])
+        _, out, _ = jump.exec_command(shlex.join(argv), timeout=222000)
         code = out.channel.recv_exit_status()
         with jump.open_sftp() as sftp:
             if code:
