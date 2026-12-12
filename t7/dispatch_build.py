@@ -26,7 +26,7 @@ def fetch_archive(directory, name, url, revision, prefix, paths):
 
 def main():
     args, nodes = inputs()
-    script = Path(__file__).with_name("dispatch_build.sh").read_bytes()
+    script = Path(__file__).with_name("dispatch_build.sh").read_text(encoding="utf-8").encode()
     with connect(args) as jump, tempfile.TemporaryDirectory() as temp:
         jump.get_transport().set_keepalive(20)
         execute(jump, nodes[0], ["mkdir", "-p", BASE + "/src"])
