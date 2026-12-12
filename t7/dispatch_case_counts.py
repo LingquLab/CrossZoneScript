@@ -27,6 +27,23 @@ for phase in (root/output).glob(phase_name):
             seen+=1
             lines=f.read_text(errors='replace').splitlines()
             passed=set(re.findall(r'^URMA_CASE_PASS key=(\S+) rank='+str(rank)+r' warmup=5 samples=5$', '\n'.join(lines),re.M))
+            if rank==0 and output=='results-complete':
+                sys.path.insert(0,str(root/'src/tools/urma_coalesce_bench'))
+                import run as bench
+                from run_dispatch_nightly import build_matrix
+                cases={c.name:c for c in build_matrix(phase_name)}
+                blocks={}
+                current=None
+                for line in lines:
+                    if line.startswith('URMA_CASE_BEGIN '):
+                        current=blocks.setdefault(line.split(' ',1)[1],[])
+                    if current is not None:
+                        current.append(line)
+                for name in tuple(passed):
+                    try:
+                        bench.read_result(None,64,cases[name],lines=blocks[name])
+                    except (KeyError,ValueError,TypeError,IndexError):
+                        passed.remove(name)
             shared &= passed
             if len(errors)<2:
                 errors += [s[:200] for s in lines if 'failed=0' not in s and re.search(r'(Error|failed|Exception|exceeded|killed|失败|超时|校验错误)',s,re.I)][-2:]
@@ -41,10 +58,13 @@ for p in Path('/proc').glob('[0-9]*'):
     except OSError:
         pass
 receipt={}
-if output=='results-final':
+if output in ('results-final','results-complete'):
     folder=root/output/'launcher'/phase_name
     exit_file=folder/'exit'
     receipt['exit']=exit_file.read_text().strip() if exit_file.exists() else None
+    if exit_file.exists() and (folder/'pid').exists():
+        receipt['exit_unix']=int(exit_file.stat().st_mtime)
+        receipt['launcher_elapsed_seconds']=round(exit_file.stat().st_mtime-(folder/'pid').stat().st_mtime,1)
     logfile=folder/'console.log'
     if logfile.is_file():
         with logfile.open('rb') as stream:
@@ -64,7 +84,7 @@ def main():
     args,nodes=inputs()
     output=args.get("output","results")
     phase_name=args.get("phase","ratio_bs32_128")
-    if output not in ("results","results-resume","results-final") or phase_name not in ("ratio_bs32_128","pure_bs256_1024","mem_split"):
+    if output not in ("results","results-resume","results-final","results-complete") or phase_name not in ("ratio_bs32_128","pure_bs256_1024","mem_split"):
         raise ValueError("Unexpected dispatch phase or output")
     with connect(args) as jump:
         jump.get_transport().set_keepalive(20)
@@ -91,7 +111,7 @@ def main():
             with f.open(ROOT+"/status.json","rb") as fh:
                 state=json.load(fh)
             for i in range(8):
-                if output=="results-final":
+                if output in ("results-final","results-complete"):
                     terminals.append(reports[i]["receipt"])
                     continue
                 logfile=(output+"-" if output=="results-resume" else "")+phase_name+"-node%d.log"%i
