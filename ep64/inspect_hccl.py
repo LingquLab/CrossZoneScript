@@ -13,7 +13,7 @@ case=Path(sys.argv[1]); node=int(sys.argv[2])
 worker=case/"worker.log"
 last=worker.stat().st_mtime
 with worker.open("rb") as f:
-    f.seek(max(0,f.stat().st_size-512*1024))
+    f.seek(max(0,worker.stat().st_size-512*1024))
     log=f.read().decode(errors="replace")
 match=re.search(r"-- Process (\d+) terminated with the following error:",log)
 local=int(match[1]) if match else None
