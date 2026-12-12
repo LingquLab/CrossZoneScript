@@ -69,7 +69,8 @@ def main():
              "--output",str(ROOT/"results"),"--timeout","54000","--mpirun",str(ROOT/"t7_launch.py"),
              "--warmup","5","--rounds","20","--verify","first-last"]
     for case in sorted(CASES): command+=["--case",case,"--profile-case",case]
-    (ROOT/"launch.json").write_text(json.dumps({"command":command,"source":REV,"routes_sha256":route_hash,"archive_sha256":expected}))
+    (ROOT/"launch.json").write_text(json.dumps({"command":command,"source":REV,"routes_sha256":route_hash,"archive_sha256":expected,
+                                                "worker_environment":{"TILEXR_UDMA_ATTACH_EXISTING_RA":"1","TILEXR_CLOCK_TRANSPORT":"rdma"}}))
     with (ROOT/"t7.log").open("wb") as log:
         p=subprocess.run(command,stdout=log,stderr=subprocess.STDOUT,timeout=55000)
     if p.returncode:

@@ -16,6 +16,7 @@ STAGES = {"performance", "profile_typical"}
 ENV = r'''source /usr/local/Ascend/cann-9.2.0/set_env.sh >/dev/null 2>&1 || true
 export LD_LIBRARY_PATH="$1/runtime/lib:$LD_LIBRARY_PATH"
 export TILEXR_CLOCK_TRANSPORT=rdma
+export TILEXR_UDMA_ATTACH_EXISTING_RA=1
 cd "$1" || exit 70
 shift
 exec "$@"'''
