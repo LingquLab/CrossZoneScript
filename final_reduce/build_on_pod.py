@@ -80,13 +80,13 @@ echo "BUILD_AND_IMPORT_OK $(sha256sum "${libs[0]}" | cut -d' ' -f1)"
 """
 
 
-def build(args):
+def make_bundle(revision=REV):
     cache = Path.cwd() / 'reduce-6989-package'
     cache.mkdir(exist_ok=True)
-    archive(cache/'repo', 'WUHUastronaut/DeepGEMM-Ascend-public', REV, cache/'source.tar', '')
+    archive(cache/'repo', 'WUHUastronaut/DeepGEMM-Ascend-public', revision, cache/'source.tar', '')
     parts = [cache/'source.tar']
     for path, repo in DEPS:
-        pin = git(cache/'repo', 'rev-parse', REV+':'+path)
+        pin = git(cache/'repo', 'rev-parse', revision+':'+path)
         name = path.split('/')[-1]
         part = cache/(name+'.tar')
         archive(cache/name, repo, pin, part, path+'/', 'include')
@@ -98,16 +98,24 @@ def build(args):
                 for member in src:
                     out.addfile(member, src.extractfile(member) if member.isfile() else None)
     digest = hashlib.sha256(bundle.read_bytes()).hexdigest()
-    stage = ('set -eu; mkdir -p '+ROOT+'/src; cd '+ROOT+'; cat > sources.tgz; '
+    return bundle,digest
+
+
+def stage_and_build(args, bundle, digest, root=ROOT, revision=REV):
+    stage = ('set -eu; mkdir -p '+root+'/src; cd '+root+'; cat > sources.tgz; '
              'echo "'+digest+'  sources.tgz" | sha256sum -c - >/dev/null; '
-             'tar xzf sources.tgz -C src; echo '+REV+' > revision.txt; echo SOURCE_OK')
+             'tar xzf sources.tgz -C src; echo '+revision+' > revision.txt; echo SOURCE_OK')
     with bundle.open('rb') as stream:
         res = in_container(args, stage, input_file=stream, timeout=240)
     assert 'SOURCE_OK' in res
-    result = in_container(args, 'timeout -k 10 680 bash -c '+shlex.quote(BUILD), timeout=710)
+    result = in_container(args, 'timeout -k 10 680 bash -c '+shlex.quote(BUILD.replace(ROOT,root)), timeout=710)
     if 'BUILD_AND_IMPORT_OK' not in result:
-        raise SystemExit('source verified at '+REV+'; '+result.strip()[-1300:])
-    print(REV, result.strip())
+        raise SystemExit('source verified at '+revision+'; '+result.strip()[-1300:])
+    print(revision, result.strip())
+
+
+def build(args):
+    stage_and_build(args,*make_bundle())
 
 
 if __name__ == '__main__':
