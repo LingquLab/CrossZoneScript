@@ -11,9 +11,11 @@ import json,os,pathlib,shutil,stat,subprocess,time
 assert os.geteuid()==0
 started=datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')
 work=pathlib.Path('/home/hzy/test-runs')/('disk61-log-image-cleanup-'+started)
-work.mkdir(parents=True,exist_ok=False)
+# Root may be full: create evidence only after clearing authorized log files.
 r=dict(host='7.248.102.61',stage='cleanup_started',started_at_utc=datetime.now(timezone.utc).isoformat(),evidence_dir=str(work),authorized_scope=['/var/log regular log files','Docker images unreferenced by any container'],container_removal=False)
 def save():
+    if r['stage']=='cleanup_started':return
+    work.mkdir(parents=True,exist_ok=True)
     (work/'state.json').write_text(json.dumps(r,indent=2))
 def cmd(argv,timeout):
     try:
@@ -102,7 +104,7 @@ raise SystemExit(0 if r['pass_'] else 1)
 
 def main():
     compile(PROBE,'cleanup_disk61_remote','exec')
-    source="import subprocess\np=subprocess.run(['ssh','-T','-o','BatchMode=yes','-o','UpdateHostKeys=no','-o','ConnectTimeout=8','-o','ProxyCommand=none','-o','ProxyJump=none','root@7.248.102.61','python3 -'],input="+repr(PROBE)+",capture_output=True,text=True,timeout=340)\nprint(p.stdout,end='')\nraise SystemExit(p.returncode)\n"
+    source="import subprocess\np=subprocess.run(['ssh','-T','-o','BatchMode=yes','-o','UpdateHostKeys=no','-o','ConnectTimeout=8','-o','ProxyCommand=none','-o','ProxyJump=none','root@7.248.102.61','python3 -'],input="+repr(PROBE)+",capture_output=True,text=True,timeout=340)\nprint(p.stdout,end='')\nif p.returncode and not p.stdout.strip():\n import json; print(json.dumps(dict(stage='remote_cleanup_failed_before_summary',exit_code=p.returncode,error_excerpt=p.stderr.splitlines()[-10:])))\nraise SystemExit(p.returncode)\n"
     candidate=Path(os.environ.get('WINDIR','C:/Windows'))/'System32/OpenSSH/ssh.exe'
     ssh=str(candidate) if candidate.is_file() else shutil.which('ssh')
     work=Path('D:/7_server_check/crose-zone/disk61-cleanup-948612e9')/datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')
