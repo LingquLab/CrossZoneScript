@@ -1,0 +1,289 @@
+import argparse
+import concurrent.futures
+import hashlib
+import json
+import os
+import re
+import shlex
+import statistics
+import subprocess
+import time
+from pathlib import Path, PurePosixPath
+
+import paramiko
+
+parser = argparse.ArgumentParser()
+parser.add_argument("--args-file", type=Path, required=True)
+cfg = json.loads(parser.parse_args().args_file.read_text(encoding="utf-8-sig"))
+old = cfg["source_run"]
+root = Path(os.environ["LOCALAPPDATA"]) / "MegaMoEBridge" / "runs"
+job = root / cfg["run"]
+candidate = cfg["candidate"]
+base = cfg["base"]
+hosts = cfg["nodes"]
+tokens = cfg["bs"]
+ratios = cfg["ratios"]
+remote = "/tmp/dg-" + cfg["run"]
+source = "/tmp/dg-" + cfg["source_dir"]
+q = shlex.quote
+job.mkdir(parents=True, exist_ok=True)
+st = {"candidate": candidate, "base": base, "latency_us": {}, "timer": {}, "correctness": {}}
+
+def record(stage, detail=None):
+    st.update(stage=stage, detail=detail, time=time.time())
+    tmp = job / "state.tmp"
+    tmp.write_text(json.dumps(st), encoding="utf-8")
+    os.replace(tmp, job / "state.json")
+
+def run_node(i, shell, seconds, upload=None):
+    ssh = ["ssh", "-T", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes", "-o", "ConnectTimeout=8",
+           cfg["user"] + "@" + hosts[i], shell]
+    cmd = shlex.join(ssh)
+    if upload:
+        cmd += " < " + q(upload)
+    ch = client.get_transport().open_session(timeout=15)
+    try:
+        ch.set_combine_stderr(True)
+        ch.settimeout(seconds)
+        ch.exec_command(cmd)
+        output = ch.makefile("rb").read().decode("utf-8", "replace")
+        return ch.recv_exit_status(), output
+    finally:
+        ch.close()
+
+def docker(script, feed=False):
+    return shlex.join(["docker", "exec", *(["-i"] if feed else []), cfg["container"], "bash", "-lc", script])
+
+def many(fun):
+    with concurrent.futures.ThreadPoolExecutor(len(hosts)) as pool:
+        return list(pool.map(fun, range(len(hosts))))
+
+def checked(name, rows):
+    failures = []
+    for i, (rc, output) in enumerate(rows):
+        if rc:
+            (job / f"{name}-{i}.log").write_text(output, encoding="utf-8")
+            lines = [s[:340] for s in output.splitlines() if re.search(r"fatal error|error:|undefined reference|ModuleNotFound|RuntimeError|Error:|missing|not found|failed|No such file|timed out", s, re.I)]
+            failures.append({"node": i, "rc": rc, "diagnostic": (lines[:3] or ["see worker.log"])})
+    if failures:
+        record("failed:" + name, failures)
+        raise RuntimeError(name + " failed on " + str([f["node"] for f in failures]))
+    return [out for _, out in rows]
+
+def baseline_archive():
+    repo = root / old / "repo"
+    path = job / "base.tar.gz"
+    def git(*args, check=True):
+        return subprocess.run(["git", "-C", str(repo), *args], capture_output=True, timeout=100, check=check,
+                              env={**os.environ, "GIT_TERMINAL_PROMPT": "0"})
+    assert git("rev-parse","HEAD").stdout.decode().strip() == candidate
+    if git("cat-file","-e",base+"^{commit}",check=False).returncode:
+        url = git("remote","get-url","origin").stdout.decode().strip()
+        git("-c",f"http.{url}.sslVerify=false","fetch","--depth=1","origin",base,check=False)
+    if not git("cat-file","-e",base+"^{commit}",check=False).returncode:
+        for pathspec in ("third-party/deep-jit","third-party/magic_enum"):
+            assert git("rev-parse",base+":"+pathspec).stdout == git("rev-parse",candidate+":"+pathspec).stdout
+        git("archive","--format=tar.gz","--prefix=base/","--output="+str(path),base)
+    else:
+        subprocess.run(["curl.exe","--fail","--location","--silent","--show-error","--insecure","--proxy-insecure",
+                        "--connect-timeout","12","--max-time","90","--output",str(path),cfg["base_archive_url"]],
+                       check=True,timeout=100,capture_output=True)
+        assert hashlib.sha256(path.read_bytes()).hexdigest() == cfg["base_archive_sha256"]
+    return path
+
+def connect():
+    endpoint = cfg["jump"]
+    port = cfg["port"]
+    location = Path(os.environ["LOCALAPPDATA"]) / "GreenSSH" / f"ep64-{endpoint}-{port}.ssh.xml"
+    ps = "$c=Import-Clixml -LiteralPath $env:EP64_CRED_PATH; [Console]::OutputEncoding=[Text.UTF8Encoding]::new($false); [Console]::Write($c.GetNetworkCredential().Password)"
+    pw = subprocess.check_output(["powershell.exe","-NoProfile","-NonInteractive","-Command",ps],
+                                 env={**os.environ,"EP64_CRED_PATH":str(location)},stderr=subprocess.DEVNULL,timeout=15).decode()
+    c = paramiko.SSHClient()
+    c.load_system_host_keys()
+    known = Path(os.environ.get("ProgramData","C:/ProgramData"))/"ssh/ssh_known_hosts"
+    if known.is_file():
+        c.load_system_host_keys(str(known))
+    c.connect(endpoint,port=port,username=cfg["user"],password=pw,look_for_keys=False,allow_agent=False,
+              timeout=12,auth_timeout=12,banner_timeout=12)
+    c.get_transport().set_keepalive(20)
+    return c
+
+PROBE = r"""set -eu
+probe_dir=$(mktemp -d)
+trap 'rm -f "$probe_dir"/dev-?; rmdir "$probe_dir"' EXIT
+for dev in {0..7}; do
+    (LC_ALL=C timeout 5 npu-smi info -t proc-mem -i "$dev" > "$probe_dir/dev-$dev") & pids[dev]=$!
+done
+busy=0
+for dev in {0..7}; do
+    wait "${pids[dev]}"
+    if grep -Eiq 'Process id[[:space:]]*:' "$probe_dir/dev-$dev"; then
+        busy=1
+    elif ! grep -Eq "NPU ID[[:space:]]*:[[:space:]]*$dev([[:space:]]|$)" "$probe_dir/dev-$dev"; then
+        exit 4
+    fi
+done
+echo "$busy"
+"""
+
+def wait_free(label):
+    record("waiting-for-64-cards", label)
+    while True:
+        start = time.monotonic()
+        rows = many(lambda i: run_node(i, shlex.join(["bash","-c",PROBE]), 16))
+        states = [s.strip().splitlines()[-1] for s in checked("probe",rows)]
+        assert all(v in ("0", "1") for v in states), "unrecognized NPU occupancy"
+        busy = [i for i, value in enumerate(states) if value == "1"]
+        if not busy:
+            return
+        record("waiting-for-64-cards", {"next":label,"busy_nodes":busy})
+        time.sleep(max(0, 5-(time.monotonic()-start)))
+
+COLLECT = r"""import csv, hashlib, json, math, re, sys
+from collections import defaultdict
+from pathlib import Path
+folder, mode, node, *batches = sys.argv[1:]
+answer = {}
+for n, batch in enumerate(map(int,batches),1):
+    case = Path(folder)/f'case{n:03d}_bs{batch}_shared1'
+    group = {}
+    for r in range(int(node)*8, int(node)*8+8):
+        prefix = case/f'rank{r:04d}'
+        if mode == 'latency':
+            with open(str(prefix)+'_msprof.csv', newline='') as f: data = list(csv.DictReader(f))
+            assert [int(v['iteration']) for v in data]==list(range(1,31))
+            times = [float(v['duration_us']) for v in data]
+            assert all(math.isfinite(v) and v>0 for v in times)
+            clocks=json.loads(Path(str(prefix)+'_clock_samples.json').read_text())
+            releases=[v['reference_cycle'] for v in clocks['samples']]
+            assert clocks['clock_align'] and clocks['timer']==0 and len(releases)==len(times)
+            group[r]=[times,hashlib.sha256(json.dumps(releases).encode()).hexdigest()]
+        else:
+            selected={'AIV_COMBINE_URMA_SEND','AIV_COMBINE_CQE_WAIT','AIV_COMBINE_MTE_DRAIN','AIV_FINAL_REDUCE_POLL','AIV_REDUCE_ISSUE','AIC_GMM2_WAIT','AIV_SWIGLU_TILE'}
+            lanes=defaultdict(float)
+            starts=[]; ends=[]
+            with open(str(prefix)+'_timer.csv',newline='') as f:
+                for v in csv.DictReader(f):
+                    family=v['family']; a=int(v['start_cycle']); b=int(v['end_cycle'])
+                    if family=='KERNEL_TIMING': starts.append(a);ends.append(b)
+                    if family in selected: lanes[(family,v['core'],v['lane'])]+=(b-a)/1000
+            assert starts and ends
+            group[r]={'rank':r,'span_us':(max(ends)-min(starts))/1000,'max_core_sum_us':{family:round(max((v for (f,_,_),v in lanes.items() if f==family),default=0),3) for family in sorted(selected)}}
+    answer[batch]=group
+print(json.dumps(answer))
+"""
+
+def worker_args(kind, pct, bs, output):
+    argv = [cfg["python"],"tests/test_mega_moe.py","--num-processes","8","--hidden","5120","--intermediate-hidden","2304",
+            "--num-experts","384","--num-topk","6","--num-shared-experts","1","--activation-clamp","10","--routing","balanced",
+            "--low-latency","1","--clock-align","1","--num-tokens",*map(str,bs)]
+    if pct is not None:
+        argv += ["--remote-mte-percent",str(pct)]
+    if kind == "check":
+        return argv+["--skip-prof","--skip-baseline-timing","--num-correctness-tests","2"]
+    if kind == "timer":
+        return argv+["--skip-baseline","--skip-prof","--timer-dir",output]
+    return argv+["--skip-baseline","--skip-prof","--measure-timer","--samples-dir",output]
+
+def sample(kind, pct, bs):
+    label = "upstream" if pct is None else "mte"+str(pct)
+    tag = kind+"-"+label
+    output = remote+"/"+tag
+    where = source if pct is not None else remote+"/base"
+    wait_free(tag)
+    record("running:"+tag,bs)
+    def worker(i):
+        env = f"export MASTER_ADDR={q(hosts[0])} MASTER_PORT={int(cfg['master_port'])} WORLD_SIZE={len(hosts)} RANK={i} EP_DISABLE_BARRIER_PROFILING=0"
+        env += " DG_JIT_CACHE_DIR=" + q(remote + ("/jit-base" if pct is None else "/jit-candidate"))
+        args = worker_args(kind,pct,bs,output)
+        command = "\n".join(["set -e","cd "+q(where),runtime_env,env,"mkdir -p "+q(output),
+                                "timeout -k 18 2100 "+shlex.join(args)+" >"+q(output+"/worker.log")+" 2>&1 || { rc=$?; tail -35 "+q(output+"/worker.log")+"; exit \"$rc\"; }"])
+        if kind!="check":
+            command += "\n"+shlex.join([cfg["python"],"-c",COLLECT,output,kind,str(i),*map(str,bs)])
+            command += "\n"+shlex.join(["find",output,"-type","f","(","-name","*timer.json","-o","-name","*timer.csv","-o","-name","msprof_*.json",")","-exec","gzip","-1","--","{}","+"])
+        return run_node(i,docker(command),2400)
+    outputs = checked(tag,many(worker))
+    if kind == "check":
+        st["correctness"][label]={"reference":"DeepEP + grouped GEMMs", "ranks":len(hosts)*8,"bs":bs}
+    else:
+        reports=[json.loads(t.strip().splitlines()[-1]) for t in outputs]
+        stats={}
+        for b in bs:
+            ranks = {int(r):v for part in reports for r,v in part[str(b)].items()}
+            assert sorted(ranks)==list(range(len(hosts)*8))
+            if kind=="timer":
+                stats[b]=max(ranks.values(),key=lambda v:v["span_us"])
+            else:
+                assert len({ref for _,ref in ranks.values()})==1
+                maxima=sorted(max(it) for it in zip(*(samples for samples,_ in ranks.values())))
+                stats[b]={"p50":round(statistics.median(maxima),3),"p95":round(maxima[27]*0.45+maxima[28]*0.55,3)}
+        st["timer" if kind=="timer" else "latency_us"][label]=stats
+    record("finished:"+tag,bs)
+
+BUILD = r"""set -e
+run_dir=$1
+source_dir=$2
+py=$3
+env_file=$4
+mkdir -p "$run_dir/base"
+cd "$run_dir/base"
+tar --no-same-owner --strip-components=1 -xzf -
+for dep in deep-jit magic_enum; do
+    test -d "$source_dir/third-party/$dep/include"
+    mkdir -p "third-party/$dep"
+    cp -a "$source_dir/third-party/$dep/include" "third-party/$dep/"
+done
+source "$env_file" >/dev/null
+export PATH="$(dirname "$py"):$PATH" MAX_JOBS=4 DG_USE_LOCAL_VERSION=0
+toolchain="$ASCEND_HOME_PATH/tools/hcc/bin/$(uname -m)-target-linux-gnu"
+export CXX="$toolchain-g++" CC="$toolchain-gcc"
+export CPATH="${CPATH:+$CPATH:}/usr/include"
+stdlib=$("$CXX" -print-file-name=libstdc++.so.6)
+export LD_LIBRARY_PATH="$(dirname "$stdlib"):${LD_LIBRARY_PATH:-}"
+"$CXX" -std=c++20 -E -x c++ - >/dev/null <<< '#include <format>'
+for src in "$source_dir" "$run_dir/base"; do
+    cd "$src"
+    ("$py" setup.py build_ext --inplace && PYTHONPATH="$PWD${PYTHONPATH:+:$PYTHONPATH}" "$py" -c 'from pathlib import Path; import deep_gemm; assert Path(deep_gemm._C.__file__).resolve().parent == Path.cwd()/"deep_gemm"') > "$src/build-r2.log" 2>&1 || { rc=$?; awk '/fatal error:|: error:|undefined reference|cannot find|No space|[Kk]illed|ModuleNotFound|RuntimeError:/{if(n++<5)print substr($0,1,320)}' "$src/build-r2.log"; exit "$rc"; }
+done
+"""
+
+def sweep():
+    record("base-source")
+    archive=baseline_archive()
+    incoming = remote+"-base.tar.gz"
+    with client.open_sftp() as sftp:
+        sftp.put(str(archive), incoming)
+    record("build")
+    script = shlex.join(["bash","-c",BUILD,"build",remote,source,cfg["python"],cfg["cann"]])
+    checked("build",many(lambda i: run_node(i,docker(script,True),2400,incoming)))
+    sample("latency",None,tokens)
+    for pct in ratios:
+        sample("latency",pct,tokens)
+    values=st["latency_us"]
+    slower={p:[b for b in tokens if values["mte"+str(p)][b]["p50"]>values["upstream"][b]["p50"]] for p in ratios}
+    paired=sorted(set(b for batches in slower.values() for b in batches))
+    if paired:
+        sample("timer",None,paired)
+        for p,bs in slower.items():
+            if bs: sample("timer",p,bs)
+    for pct in ratios:
+        sample("check",pct,tokens)
+    record("complete")
+    print(json.dumps(st,ensure_ascii=True))
+
+runtime_env = "\n".join([
+    "source "+q(cfg["cann"])+" >/dev/null",
+    'toolchain="$ASCEND_HOME_PATH/tools/hcc/bin/$(uname -m)-target-linux-gnu-g++"',
+    'stdlib=$("$toolchain" -print-file-name=libstdc++.so.6)',
+    'export LD_LIBRARY_PATH="$(dirname "$stdlib"):${LD_LIBRARY_PATH:-}"',
+    "export PATH="+q(str(PurePosixPath(cfg["python"]).parent))+':"$PATH" PYTHONPATH="$PWD${PYTHONPATH:+:$PYTHONPATH}" DG_USE_LOCAL_VERSION=0',
+])
+client=connect()
+try:
+    sweep()
+except Exception as exc:
+    if not st.get("stage","").startswith("failed:"):
+        record("failed:"+st.get("stage","start"), {"error":type(exc).__name__,"message":str(exc)[:300]})
+    raise
+finally:
+    client.close()
