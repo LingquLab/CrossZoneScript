@@ -9,17 +9,17 @@ from reduce_window import followup, gain, make_screen
 from simd_bs64 import run_phase
 
 
-def wait_for_prefetch(directory):
-    receipt = directory.parents[2] / "ep64-prefetch-2fa2c1b-r15" / "1" / "execution" / "execution.json"
+def wait_for_previous(directory, task):
+    receipt = directory.parents[2] / task / "1" / "execution" / "execution.json"
     deadline = time.monotonic() + 18000
     while time.monotonic() < deadline:
         status = json.loads(receipt.read_text(encoding="utf-8-sig"))["status"]
         if status == "EXITED":
             return
         if status not in {"STARTING", "RUNNING"}:
-            raise RuntimeError(f"R15 fleet handoff unresolved ({status})")
+            raise RuntimeError(f"{task} fleet handoff unresolved ({status})")
         time.sleep(10)
-    raise TimeoutError("R15 fleet handoff timed out")
+    raise TimeoutError(f"{task} fleet handoff timed out")
 
 
 def make_plan(cluster):
@@ -52,9 +52,9 @@ def retryable_clock_failure(folder, label, workers):
     return True
 
 
-def run(cluster, directory):
-    screen, historical, candidate = make_plan(cluster)
-    wait_for_prefetch(directory)
+def run(cluster, directory, plan_factory=make_plan, predecessor="ep64-prefetch-2fa2c1b-r15"):
+    screen, historical, candidate = plan_factory(cluster)
+    wait_for_previous(directory, predecessor)
     runs = Path(os.environ["LOCALAPPDATA"]) / "MegaMoEBridge" / "runs"
     ports = iter(range(screen["master_port"] + 1, screen["master_port"] + 10))
     built_stage = "complete"
