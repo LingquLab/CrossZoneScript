@@ -54,7 +54,8 @@ def compare(cluster, directory, plan_factory, predecessor):
         if state["candidate"] != screen["candidate"] or state["stage"] not in ("complete", "failed:comparison"):
             raise
         eligible = [c for c in screen["timer_routes"] if c != candidate or c["label"] in state["correctness"]]
-        recovery = followup(screen, "trace-recovery", [dict(c, kind="timer", bs=[64]) for c in eligible], screen["master_port"] + 12)
+        timer_cases = [dict(c, kind="timer", bs=[64]) for c in eligible]
+        recovery = followup(screen, "trace-recovery", timer_cases + screen.get("extra_timer_cases", []), screen["master_port"] + 12)
         recovery.update(built_stage=state["stage"], after_terminal=[state["stage"]])
         traces = run_phase(recovery, directory)
         print(json.dumps(dict(archive=recovery["run"], timer=traces["timer"])), flush=True)

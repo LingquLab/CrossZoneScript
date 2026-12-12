@@ -14,11 +14,8 @@ PREVIOUS = "ep64-native-local-ready-ab6b542-r21"
 R21 = ("native-local-ready-ab6b542-r21", "ab6b542b8d75f85da1e05fc686bc7f65af601f77", "local-ready-native-mte")
 
 
-def make_plan(cluster):
-    plan, historical, candidate = matched_plan(
-        cluster, "native-ready-burst-c8d5fdd-r22", "c8d5fdd3c7c540eeff0d6da66361890e9b707ef2",
-        "7c5dbb0ce055105b2cb299a65ac1ccb855f7e72ee0b29521083e4bbbcc979432", "ready-burst-native-mte",
-        "1461ded30a974fd3acdbe285fa4f9d1d1747b6368bc670ae69efcfa59ee45ac9", 38811)
+def simd_plan(cluster, name, revision, archive, label, header, port):
+    plan, historical, candidate = matched_plan(cluster, name, revision, archive, label, header, port)
     r17, _, simd = full_route_plan(cluster)
     simd = dict(simd, cache="/tmp/dg-" + plan["run"] + "/jit-r17", kind="latency")
     urma = plan["timer_routes"][-1]
@@ -30,6 +27,13 @@ def make_plan(cluster):
     plan["comparison"] = [c for c in plan["comparison"] if c["route"] is not None]
     plan["diagnostic_latency"] = [simd, dict(urma, kind="latency")]
     return plan, historical, candidate
+
+
+def make_plan(cluster):
+    return simd_plan(
+        cluster, "native-ready-burst-c8d5fdd-r22", "c8d5fdd3c7c540eeff0d6da66361890e9b707ef2",
+        "7c5dbb0ce055105b2cb299a65ac1ccb855f7e72ee0b29521083e4bbbcc979432", "ready-burst-native-mte",
+        "1461ded30a974fd3acdbe285fa4f9d1d1747b6368bc670ae69efcfa59ee45ac9", 38811)
 
 
 if __name__ == "__main__":

@@ -56,8 +56,12 @@ def core_metrics(events):
         if not polls:
             continue
         result["issue_count_" + lane] = len(issues)
+        if kernel:
+            result["poll_start_from_core_start_" + lane] = min(start for start, _ in polls) - origin
         if issues:
             first = min(begin for begin, _ in issues)
+            if kernel:
+                result["first_issue_from_core_start_" + lane] = first - origin
             result["poll_start_to_first_issue_" + lane] = first - min(begin for begin, _ in polls)
         if lane != "AIV1" or not issues:
             continue

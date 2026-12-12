@@ -495,6 +495,9 @@ def prepare():
             control = cfg["control_build"]
             st["control_revision"] = control["revision"]
             build_source("control", control["revision"], control["archive_sha256"], remote + "-control-src")
+        if "simd_parent_build" in cfg:
+            parent = cfg["simd_parent_build"]
+            build_source("simd-parent", parent["revision"], parent["archive_sha256"], remote + "-simd-parent-src")
         build_source("candidate", candidate, cfg["candidate_archive_sha256"], source)
         return
     if "built_run" in cfg:
