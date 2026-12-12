@@ -14,7 +14,7 @@ PROBE = r"""
 import concurrent.futures, json, os, re, subprocess, sys
 def state(i):
     try:
-        p = subprocess.run(['npu-smi','info','-t','proc-mem','-i',str(i)],
+        p = subprocess.run(['/usr/local/sbin/npu-smi','info','-t','proc-mem','-i',str(i)],
                            capture_output=True,text=True,timeout=10,env=dict(os.environ,LC_ALL='C'))
     except (OSError, subprocess.TimeoutExpired) as e:
         return type(e).__name__
@@ -95,36 +95,40 @@ def main():
     p=argparse.ArgumentParser()
     p.add_argument('--args-file',required=True)
     args=json.loads(Path(p.parse_args().args_file).read_text(encoding='utf-8'))
-    node=None
-    deadline=time.monotonic()+180
-    while node is None:
-        inventory={}
+    docker=shlex.join(['docker','exec','deepep_test','bash','-lc',RUN,'run',REV])
+    # Use precisely the same host-side Python probe for selection and final admission.
+    gate = ('exec 9>/tmp/final-reduce-6989-ab.lock; flock -n 9 || { echo LOCK_BUSY; exit 0; }; '
+            'for i in {1..7}; do row=$('+CHECK+' inventory); '
+            'if ! python3 -c '+shlex.quote("import json,sys; r=json.loads(sys.argv[1]); sys.exit(0 if r['container'] and r['cards']==['idle']*8 else 1)")+
+            ' "$row"; then echo "GATE_BUSY $row"; exit 0; fi; '
+            'if test "$i" -lt 7; then sleep 10; fi; done; '+docker)
+    artifact = ('cd /workspace/final-reduce-6989 && test "$(cat revision.txt)" = '+REV+
+                ' && test -s python.txt && test -x "$(cat python.txt)" && test -s import.log'
+                ' && compgen -G "src/deep_gemm/_C*.so" >/dev/null && echo READY || echo NEED_BUILD')
+    inventory={}
+    deadline=time.monotonic()+900
+    while time.monotonic()<deadline:
         for host in args['nodes']:
             try:
                 row=json.loads(run_jump(args,ssh(host,CHECK+' inventory'),timeout=40))
             except (SystemExit, ValueError, TimeoutError) as e:
                 row={'probe_error':str(e)[:110]}
             inventory[host]=row
-            if row.get('cards')==['idle']*8 and row['container']:
-                node=host
-                break
-        if node is not None:
-            break
-        may_free=any(row.get('container') and 'busy' in row.get('cards',[]) for row in inventory.values())
-        if not may_free or time.monotonic()>=deadline:
-            sys.exit('No EP8 launch. '+json.dumps(inventory,separators=(',',':')))
+            if row.get('cards')!=['idle']*8 or not row.get('container'):
+                continue
+            ready=run_jump(args,ssh(host,shlex.join(['docker','exec','deepep_test','bash','-lc',artifact])),timeout=30)
+            if ready.strip()!='READY':
+                build(dict(args,nodes=[host]))
+            report=run_jump(args,ssh(host,shlex.join(['bash','-c',gate])),timeout=800).strip()
+            if report.startswith(('GATE_BUSY','LOCK_BUSY')):
+                inventory[host]={'last_gate':report[:400]}
+                continue
+            if 'AB_RESULT ' not in report:
+                sys.exit('node '+host+' '+report[-1600:])
+            print('node',host,report,flush=True)
+            return
         time.sleep(10)
-    print('selected',node,flush=True)
-    build(dict(args,nodes=[node]))
-    docker=shlex.join(['docker','exec','deepep_test','bash','-lc',RUN,'run',REV])
-    # Hold a task lock through the final host-side occupancy checks and the foreground run.
-    gate = ('exec 9>/tmp/final-reduce-6989-ab.lock; flock -n 9 || { echo LOCK_BUSY; exit 0; }; '
-            'for i in {1..7}; do test "$('+CHECK+')" = IDLE8 || { echo GATE_BUSY; exit 0; }; '
-            'if test "$i" -lt 7; then sleep 10; fi; done; '+docker)
-    report=run_jump(args,ssh(node,shlex.join(['bash','-c',gate])),timeout=740)
-    if 'AB_RESULT ' not in report:
-        sys.exit('node '+node+' '+report[-1600:])
-    print('node',node,report.strip(),flush=True)
+    sys.exit('Idle window expired before launch. '+json.dumps(inventory,separators=(',',':')))
 
 
 if __name__=='__main__':
