@@ -1,4 +1,4 @@
-"""Read paired R18 sender traces and the saved state of the following native-MTE trials."""
+"""Compare archived BS64 native MTE sender traces on matching ranks and cores."""
 import argparse
 import json
 import math
@@ -27,7 +27,7 @@ def distribution(cycles):
                 p95_us=round(ordered[math.ceil(0.95 * len(ordered)) - 1] / 1000, 3))
 
 
-def compare(nodes, labels):
+def compare(nodes, labels, candidate_key="cached_dest"):
     cores = {}
     for label in labels:
         samples = {}
@@ -39,12 +39,27 @@ def compare(nodes, labels):
                 samples.update({(int(rank), int(core)): marks for core, marks in lanes.items()})
         assert len(samples) == 2048
         cores[label] = samples
+    # BS64, shared1 and H5120 give one M block and 20 N blocks of width 256.
+    # The trace records FIX credit before the corresponding shared-ready count update.
+    for samples in cores.values():
+        for rank in range(64):
+            rows = [samples[rank, core] for core in range(32)]
+            credits = [r["shared_credit_end"] for r in rows if "shared_credit_end" in r]
+            if len(credits) == 5120 // 256:
+                last_credit = max(credits)
+                for marks in rows:
+                    for lane in ("aiv0", "aiv1"):
+                        key = "first_reduce_" + lane
+                        if key in marks:
+                            marks[key + "_from_rank_credit"] = marks[key] - last_credit
     output = {}
     for name, end, start in (("first_block_start_from_rank_start", "first_bank_start", None),
                              ("last_block_end_from_rank_start", "last_bank_submit", None),
                              ("last_block_end_to_first_reduce_AIV1", "first_reduce_aiv1", "last_bank_submit"),
                              ("last_block_end_to_last_shared_credit", "shared_credit_end", "last_bank_submit"),
-                             ("last_shared_issue_to_last_credit", "issue_to_credit", None)):
+                             ("last_shared_issue_to_last_credit", "issue_to_credit", None),
+                             ("last_rank_credit_to_first_reduce_AIV0", "first_reduce_aiv0_from_rank_credit", None),
+                             ("last_rank_credit_to_first_reduce_AIV1", "first_reduce_aiv1_from_rank_credit", None)):
         def available(marks):
             return end in marks and (start is None or start in marks)
         baseline, candidate = (cores[label] for label in labels)
@@ -55,7 +70,7 @@ def compare(nodes, labels):
         def values(samples):
             return [samples[k][end] - (samples[k][start] if start else 0) for k in pairs]
         before, after = values(baseline), values(candidate)
-        output[name] = {"historical": distribution(before), "cached_dest": distribution(after),
+        output[name] = {"historical": distribution(before), candidate_key: distribution(after),
                         "paired_candidate_minus_historical": distribution([b-a for a,b in zip(before, after)])}
     return output
 
@@ -94,7 +109,8 @@ def later_states(runs, tasks):
 def main(args_file):
     tasks = args_file.parent.parents[2]
     runs = Path(os.environ["LOCALAPPDATA"]) / "MegaMoEBridge" / "runs"
-    name, revision, candidate_label = R18
+    round_id = read(args_file).get("round", "r18")
+    name, revision, candidate_label = {"r18": R18, "r19": R19}[round_id]
     manifest = tasks / ("ep64-" + name) / "1" / "execution" / (name + "-timers.json")
     plan = read(manifest)
     assert (plan["run"], plan["candidate"], plan["base"]) == (name + "-timers", revision, BASE)
@@ -110,15 +126,17 @@ def main(args_file):
         cmd = shlex.join([plan["python"], "-c", program, "--node", resume.run_output, "64", str(i), *labels])
         rc, output = resume.run_node(i, resume.docker(cmd), 180)
         if rc:
-            raise RuntimeError(f"R18 timer read failed on node {i} (rc={rc})")
+            raise RuntimeError(f"{name} timer read failed on node {i} (rc={rc})")
         return json.loads(output.strip().splitlines()[-1])
     resume.client = resume.connect()
     try:
-        pairs = compare(resume.many(fetch), labels)
+        pairs = compare(resume.many(fetch), labels, "cached_dest" if round_id == "r18" else "single_ready")
     finally:
         resume.client.close()
-    print(json.dumps(dict(candidate=revision, bs=64, ranks=64, r18_block_end="after_per_block_mte3_wait",
-                          r18_pair=pairs, next_trials=later_states(runs, tasks)), separators=(",", ":")))
+    output = dict(candidate=revision, bs=64, ranks=64, next_trials=later_states(runs, tasks))
+    output[round_id + "_block_end"] = "after_per_block_mte3_wait"
+    output[round_id + "_pair"] = pairs
+    print(json.dumps(output, separators=(",", ":")))
 
 
 if __name__ == "__main__":
