@@ -81,7 +81,8 @@ try:
     if not (virtual/'bin/python3').exists():venv.EnvBuilder(system_site_packages=True,with_pip=True).create(virtual)
     for path in [work/'tmp',work/'cache/pip',work/'wheels',sdk/'install']:path.mkdir(parents=True,exist_ok=True)
     envfile=work/'runtime.env.sh'
-    lines=[setup(cann).rstrip('; '), 'export CC='+shlex.quote(gcc),'export CXX='+shlex.quote(gpp),'export CPPFLAGS="-isystem /usr/include"','export CXXFLAGS="-isystem /usr/include"','export MAX_JOBS=2','export PYTHONPATH='+shlex.quote(str(virtual/'lib/python3.12/site-packages'))+':"$PYTHONPATH"','export LD_LIBRARY_PATH='+shlex.quote(str(sdk/'install/lib64'))+':"$LD_LIBRARY_PATH"','unset DG_JIT_DEBUG DG_JIT_DUMP_ASM DG_JIT_KERNEL_DEBUG_INFO DG_JIT_LAUNCH_TIMEOUT DG_JIT_PRINT_COMPILER_COMMAND DG_JIT_PRINT_LOAD_TIME']
+    include_flags=' '.join('-isystem '+shlex.quote(path) for path in chosen['system_include_dirs'])
+    lines=[setup(cann).rstrip('; '), 'export CC='+shlex.quote(gcc),'export CXX='+shlex.quote(gpp),'export CPPFLAGS='+shlex.quote(include_flags),'export CXXFLAGS='+shlex.quote(include_flags),'export MAX_JOBS=2','export PYTHONPATH='+shlex.quote(str(virtual/'lib/python3.12/site-packages'))+':"$PYTHONPATH"','export LD_LIBRARY_PATH='+shlex.quote(str(sdk/'install/lib64'))+':"$LD_LIBRARY_PATH"','unset DG_JIT_DEBUG DG_JIT_DUMP_ASM DG_JIT_KERNEL_DEBUG_INFO DG_JIT_LAUNCH_TIMEOUT DG_JIT_PRINT_COMPILER_COMMAND DG_JIT_PRINT_LOAD_TIME']
     envfile.write_text('\n'.join(lines)+'\n')
     def shell(args,label,cwd=None,timeout=1200):
         command_text='set -e; source '+shlex.quote(str(envfile))+'; export TMPDIR='+shlex.quote(str(work/'tmp'))+' PIP_CACHE_DIR='+shlex.quote(str(work/'cache/pip'))+'; '+shlex.join(args)
