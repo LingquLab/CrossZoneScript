@@ -40,6 +40,12 @@ if __name__=="__main__":
         def probe(node):
             rows=execute(jump,node,["python3","-",ROOT],data=SAMPLE.encode(),timeout=55)
             return node,json.loads(rows[-1])
-        with ThreadPoolExecutor(max_workers=8) as pool:
+        with ThreadPoolExecutor(max_workers=2) as pool:
             results=dict(pool.map(probe,nodes))
-    print(json.dumps(results,separators=(",",":")))
+    compact={}
+    for node,sample in results.items():
+        overview=sample["overview"]
+        count=sum("No running processes found in NPU " in row for row in overview["process_headers_or_empty"])
+        compact[node]={"watch":sample["watch_probe"],"overview_exit":overview["exit"],
+                       "devices_explicitly_empty":count,"device0":sample["device0"],"device7":sample["device7"]}
+    print(json.dumps(compact,separators=(",",":")))
