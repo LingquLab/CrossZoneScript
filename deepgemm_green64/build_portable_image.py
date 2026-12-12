@@ -10,6 +10,7 @@ import subprocess
 import tarfile
 import tempfile
 import time
+import uuid
 
 ROOT = Path('/share/c00996840/ai/DeepGEMM-Ascend/pr3-green64-20261212')
 WORK = ROOT/'work'
@@ -19,6 +20,12 @@ OUTPUT = ROOT/'images'
 FINAL = OUTPUT/'deepep-pr3-green64-2ff3f36-cann921-20261212.tar'
 PARSER = {'tree_sitter-0.27.0-': '61a7637786ca2efead67e9861746a2876b3e5ef5fa2542ed278f4dbe5976bfa7',
           'tree_sitter_cpp-0.23.4-': 'ccc43ddf1279d5d5a4ef190373f4cb16522801bec4492bcd4754edf2aeba2b7b'}
+
+def checkpoint(stage):
+    p=OUTPUT/'portable-stage.json'
+    temporary=p.with_suffix('.tmp')
+    temporary.write_text(json.dumps(dict(stage=stage,updated=time.time()))+'\n')
+    temporary.replace(p)
 
 
 def digest(path):
@@ -84,6 +91,7 @@ def main():
         assert shutil.disk_usage('/dev/shm').free>source.stat().st_size*3+16*1024**3
         assert shutil.disk_usage(OUTPUT).free>source.stat().st_size*2
         with tempfile.TemporaryDirectory(dir=OUTPUT,prefix='.pr3-context-') as tmp:
+            checkpoint('preparing_context')
             folder=Path(tmp);context(folder,result)
             ram=Path(tempfile.mkdtemp(dir='/dev/shm',prefix='pr3-portable-'))
             (ram/'config.json').write_text('{}')
@@ -105,8 +113,10 @@ def main():
                         try:cli(['info','--format','{{.Driver}}'],4);break
                         except (subprocess.CalledProcessError,subprocess.TimeoutExpired):time.sleep(1)
                     else:raise RuntimeError('private daemon unavailable')
+                    checkpoint('loading_base_image')
                     cli(['load','-i',str(source)],1800)
                     assert cli(['image','inspect','--format','{{.Id}}','deepep_test:zzy'],30)==BASE
+                    checkpoint('building_compiled_image')
                     subprocess.run(docker+['build','--network=none','--pull=false','-t',TAG,str(folder)],
                                    stdout=log,stderr=log,check=True,timeout=1200,env=dict(os.environ,DOCKER_BUILDKIT='0'))
                     image_id=cli(['image','inspect','--format','{{.Id}}',TAG],30)
@@ -125,10 +135,50 @@ for key,path in [('wheel_sha256',next((root/'wheels').glob('deep_gemm-*.whl'))),
 print('verified')
 """
                     assert cli(['run','--rm','--network=none','--entrypoint','/opt/pr3/venv/bin/python3',TAG,'-c',probe],120)=='verified'
+                    checkpoint('saving_compiled_image')
                     saved=folder/'image.tar'
                     cli(['save','-o',str(saved),TAG],1800)
+                    checkpoint('exporting_shared_image_rootfs')
+                    rootfs=OUTPUT/'rootfs'
+                    assert not rootfs.exists(),'existing_shared_image_rootfs_requires_inspection'
+                    stage=OUTPUT/('.rootfs-'+uuid.uuid4().hex[:10])
+                    stage.mkdir()
+                    metadata=json.loads(cli(['image','inspect',TAG],30))[0]
+                    create=['create','--name','pr3-portable-export','--entrypoint','/bin/true']
+                    for i,destination in enumerate((metadata['Config'].get('Volumes') or {}).keys()):
+                        empty=ram/('volume-'+str(i));empty.mkdir()
+                        create+=['--mount','type=bind,src='+str(empty)+',dst='+destination]
+                    cli(create+[image_id],60)
+                    flags=['--anchored',*[f'--exclude={prefix}{name}/*' for name in ('dev','proc','sys') for prefix in ('','./')]]
+                    sender=subprocess.Popen(docker+['export','pr3-portable-export'],stdout=subprocess.PIPE,stderr=log)
+                    receiver=subprocess.Popen(['tar','--no-same-owner',*flags,'-xpf','-','-C',str(stage)],
+                                              stdin=sender.stdout,stdout=log,stderr=log)
+                    sender.stdout.close()
+                    try:
+                        assert receiver.wait(timeout=1500)==0 and sender.wait(timeout=60)==0,'image_rootfs_export_failed'
+                    finally:
+                        for process in (receiver,sender):
+                            if process.poll() is None:
+                                process.terminate()
+                                try:process.wait(timeout=10)
+                                except subprocess.TimeoutExpired:process.kill();process.wait(timeout=5)
+                    cli(['rm','pr3-portable-export'],30)
+                    for rel in ('run','tmp','var/log','root/ascend','usr/local/Ascend/driver'):
+                        current=stage
+                        for part in Path(rel).parts:
+                            current=current/part
+                            assert not current.is_symlink(),'runtime_mountpoint_symlink'
+                            current.mkdir(exist_ok=True)
+                    for rel in ('etc/hccn.conf','etc/ascend_install.info'):
+                        if not (stage/rel).exists():(stage/rel).touch()
+                    assert (stage/'usr/include/sys/cdefs.h').is_file()
+                    assert (stage/'opt/pr3/build.json').is_file()
+                    stage.rename(rootfs)
+                    runtime_file=OUTPUT/'image-runtime.json'
+                    runtime_file.write_text(json.dumps(dict(image_id=image_id,env=metadata['Config']['Env']))+'\n')
                     report=dict(tag=TAG,image_id=image_id,image_size=size,base=BASE,archive=str(FINAL),archive_bytes=saved.stat().st_size,
-                                archive_sha256=digest(saved),wheel_sha256=result['wheel_sha256'],npu_workloads_started=False)
+                                archive_sha256=digest(saved),rootfs=str(rootfs),image_runtime=str(runtime_file),
+                                wheel_sha256=result['wheel_sha256'],npu_workloads_started=False)
                 finally:
                     if daemon.poll() is None:
                         daemon.terminate();daemon.wait(timeout=90)
@@ -140,6 +190,7 @@ print('verified')
                     shutil.rmtree(ram)
                 pending=folder/'result.json';pending.write_text(json.dumps(report,indent=2)+'\n')
                 saved.rename(FINAL);pending.replace(marker)
+                checkpoint('completed')
                 print(json.dumps(report))
 
 

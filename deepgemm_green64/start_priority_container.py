@@ -24,38 +24,48 @@ def docker(*args, timeout=60, optional=False):
     return p.stdout.decode().strip()
 
 assert archive.is_file() and archive.stat().st_size==REPORT['archive_bytes']
-prior=docker('image','inspect','--format','{{.Id}}',tag,optional=True)
+devices=[Path('/dev/davinci'+str(i)) for i in range(8)]+[Path('/dev/davinci_manager'),Path('/dev/ummu/tid')]
+ub=sorted(p for p in Path('/dev/uburma').glob('*') if p.is_char_device())
+assert ub and all(p.is_char_device() for p in devices)
+devices+=ub+[Path(p) for p in ('/dev/hisi_hdc','/dev/devmm_svm') if Path(p).is_char_device()]
+for path in ('/usr/local/Ascend/driver','/etc/ascend_install.info','/etc/hccn.conf'):
+    assert Path(path).exists(),path
+topology=local/'topology'
+topology.mkdir(exist_ok=True)
+output=local/'out'
+output.mkdir(exist_ok=True)
+
+prior=docker('image','inspect','--format','{{.Id}}',tag,optional=True) if shutil.which('docker') else None
 if prior is not None and prior!=image:
     raise RuntimeError('existing tag points to another image')
+mode='docker'
 if prior!=image:
-    data=Path(docker('info','--format','{{.DockerRootDir}}'))
-    free=shutil.disk_usage(data).free
-    # 系统Docker会在data-root展开归档再恢复各层，空间不足时转共享rootfs部署。
+    storage=docker('info','--format','{{.DockerRootDir}}',optional=True) if shutil.which('docker') else None
+    free=shutil.disk_usage(storage).free if storage else 0
     if free < REPORT['image_size']+REPORT['archive_bytes']+4*1024**3:
-        print(json.dumps(dict(host=HOST,status='needs_shared_rootfs',docker_free=free)))
-        raise SystemExit(0)
-    docker('load','-i',str(archive),timeout=1800)
-assert docker('image','inspect','--format','{{.Id}}',tag)==image
-existing=docker('container','inspect','--format','{{.Image}} {{index .Config.Labels "pr3.deployment"}} {{.State.Status}}',node,optional=True)
-if existing is not None:
-    assert existing==image+' '+node+' running','existing container requires inspection'
+        mode='runc'
+    else:
+        docker('load','-i',str(archive),timeout=1800)
+if mode=='runc':
+    exec(compile(SHARED_RUNC,'shared-image-container','exec'))
 else:
-    devices=[Path('/dev/davinci'+str(i)) for i in range(8)]+[Path('/dev/davinci_manager'),Path('/dev/ummu/tid')]
-    ub=sorted(p for p in Path('/dev/uburma').glob('*') if p.is_char_device())
-    assert ub and all(p.is_char_device() for p in devices)
-    devices+=ub+[Path(p) for p in ('/dev/hisi_hdc','/dev/devmm_svm') if Path(p).is_char_device()]
-    topology=local/'topology';topology.mkdir(exist_ok=True)
-    output=local/'out';output.mkdir(exist_ok=True)
-    argv=['run','-d','--label','pr3.deployment='+node,'--name',node,'--network','host','--shm-size','16g',
-          '--ulimit','nofile=65536:65536','--tmpfs','/tmp:rw,nosuid,nodev,size=8g',
-          '--env','TILEXR_UDMA_ROOTINFO_PATH=/run/pr3-topology/clos.json',
-          '--env','DG_JIT_CACHE_DIR=/run/pr3-out/jit','--volume',str(output)+':/run/pr3-out:rw',
-          '--volume',str(topology)+':/run/pr3-topology:ro']
-    for p in devices:argv+=['--device',str(p)]
-    for p in ('/usr/local/Ascend/driver','/etc/ascend_install.info','/etc/hccn.conf'):
-        assert Path(p).exists(),p
-        argv+=['--volume',p+':'+p+':ro']
-    docker(*argv,'--entrypoint','/bin/sleep',image,'infinity',timeout=120)
+    assert docker('image','inspect','--format','{{.Id}}',tag)==image
+    existing=docker('container','inspect','--format','{{.Image}} {{index .Config.Labels "pr3.deployment"}} {{.State.Status}}',node,optional=True)
+    if existing is not None:
+        assert existing==image+' '+node+' running','existing container requires inspection'
+    else:
+        argv=['run','-d','--label','pr3.deployment='+node,'--name',node,'--network','host','--shm-size','16g',
+              '--ulimit','nofile=65536:65536','--tmpfs','/tmp:rw,nosuid,nodev,size=8g',
+              '--env','TILEXR_UDMA_ROOTINFO_PATH=/run/pr3-topology/clos.json',
+              '--env','DG_JIT_CACHE_DIR=/run/pr3-out/jit','--volume',str(output)+':/run/pr3-out:rw',
+              '--volume',str(topology)+':/run/pr3-topology:ro']
+        for path in devices:
+            argv+=['--device',str(path)]
+        for path in ('/usr/local/Ascend/driver','/etc/ascend_install.info','/etc/hccn.conf'):
+            argv+=['--volume',path+':'+path+':ro']
+        docker(*argv,'--entrypoint','/bin/sleep',image,'infinity',timeout=120)
+    def container_exec(*args):
+        return docker('exec',node,*args)
 probe="""import hashlib,importlib.metadata as m,json,pathlib
 from pathlib import Path
 root=Path('/opt/pr3')
@@ -68,5 +78,5 @@ assert Path('/dev/ummu/tid').is_char_device() and any(p.is_char_device() for p i
 assert not any(p.is_char_device() for p in Path('/dev/infiniband').glob('*'))
 print(json.dumps(b))
 """
-evidence=json.loads(docker('exec',node,'/opt/pr3/venv/bin/python3','-c',probe))
-print(json.dumps(dict(host=HOST,container=node,image=image,status='running',artifacts=evidence,npu_workloads_started=False)))
+evidence=json.loads(container_exec('/opt/pr3/venv/bin/python3','-c',probe))
+print(json.dumps(dict(host=HOST,container=node,image=image,runtime=mode,status='running',artifacts=evidence,npu_workloads_started=False)))
