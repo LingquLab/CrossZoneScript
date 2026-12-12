@@ -97,12 +97,19 @@ def checkpoint(state):
     temp.write_text(json.dumps(state))
     temp.replace(ROOT / "status.json")
 
-def run(reuse_staged):
+def run(reuse_staged, resume_cases):
     nodes = read_nodes()
     summaries = {}
+    output = "results-resume" if resume_cases else "results"
     with ThreadPoolExecutor(max_workers=8) as pool:
-        checkpoint({"state": "staging"})
-        stage(nodes, pool, reuse_staged)
+        if resume_cases:
+            from dispatch_prepare_resume import prepare
+            checkpoint({"state": "recovering_case_results"})
+            recovered = prepare(nodes, pool)
+            (ROOT/"recovery.json").write_text(json.dumps({"validated_cases": recovered, "output": output}))
+        else:
+            checkpoint({"state": "staging"})
+            stage(nodes, pool, reuse_staged)
         for phase_index, (phase, count) in enumerate(PHASES):
             checkpoint({"state": "waiting_for_idle", "phase": phase, "completed": summaries})
             wait_idle(nodes, pool, phase)
@@ -110,29 +117,33 @@ def run(reuse_staged):
             def worker(item):
                 index, node = item
                 args = ["python3", "-B", "-u", "src/tools/urma_coalesce_bench/run_dispatch_nightly.py",
-                        "--phase", phase, "--build", "build/urma_sgl", "--output", "results",
+                        "--phase", phase, "--build", "build/urma_sgl", "--output", output,
                         "--comm-ip", nodes[0], "--port", str(38110 + phase_index * 300),
                         "--node-index", str(index), "--devices", *map(str, range(8))]
-                with (ROOT / f"{phase}-node{index}.log").open("wb") as log:
-                    p = subprocess.run(ssh(node, node_command('exec timeout -k 30 8h "$@"', *args)),
+                if resume_cases:
+                    args.extend(["--resume", "--max-cases-per-batch", "16"])
+                command = ssh(node, node_command('exec timeout -k 30 8h "$@"', *args))
+                command[1:1] = ["-o","ServerAliveInterval=15","-o","ServerAliveCountMax=4"]
+                with (ROOT / f"{output}-{phase}-node{index}.log").open("wb") as log:
+                    p = subprocess.run(command,
                                        stdout=log, stderr=subprocess.STDOUT, timeout=28920)
                 return p.returncode
             codes = list(pool.map(worker, enumerate(nodes)))
             def evidence(item):
                 i, node = item
-                data = remote(node, ["cat", ROOT / "results" / phase / f"resume_state_node{i}.json"],
+                data = remote(node, ["cat", ROOT / output / phase / f"resume_state_node{i}.json"],
                               capture_output=True).stdout
                 return json.loads(data)
             if any(codes):
                 checkpoint({"state": "failed", "phase": phase, "codes": codes, "completed": summaries})
                 raise RuntimeError(f"{phase} node exit codes {codes}, see logs in {ROOT}")
             records = list(pool.map(evidence, enumerate(nodes)))
-            if not all(s["total"] == s["ran_passed"] == count and s["remaining"] == s["ran_failed"] == 0
+            if not all(s["total"] == s["ran_passed"] + s["skipped_completed"] == count and s["remaining"] == s["ran_failed"] == 0
                        for s in records):
                 raise RuntimeError("Incomplete rank evidence in " + phase)
             summaries[phase] = {"passed": count, "participating_nodes": len(records)}
     checkpoint({"state": "passed", "revision": REV, "completed": summaries,
-                "leader_results": str(ROOT/"results"), "warmup": 5, "samples": 5})
+                "leader_results": str(ROOT/output), "warmup": 5, "samples": 5})
 
 if __name__ == "__main__":
-    run("--reuse-staged" in sys.argv[1:])
+    run("--reuse-staged" in sys.argv[1:], "--resume-cases" in sys.argv[1:])

@@ -11,22 +11,29 @@ ROOT = "/var/tmp/tilexr-nightly-9e2917e9-8d90bdcbc22a"
 def main():
     args, nodes = inputs()
     reuse = args.get("reuse_staged", False)
+    resume = args.get("resume_cases", False)
     with connect(args) as jump:
         jump.get_transport().set_keepalive(20)
         with jump.open_sftp() as sftp:
-            if reuse:
+            if reuse or resume:
                 with sftp.open(ROOT + "/status.json", "rb") as stream:
-                    if json.load(stream).get("state") != "staging":
-                        raise RuntimeError("Expected the interrupted staging checkpoint")
+                    state = json.load(stream).get("state")
+                    if state != ("failed" if resume else "staging"):
+                        raise RuntimeError("Unexpected nightly controller checkpoint: " + str(state))
             else:
                 sftp.mkdir(ROOT, mode=0o700)
-            for name in ("dispatch_cluster.py", "t7_launch.py"):
+            files = ["dispatch_cluster.py", "t7_launch.py"]
+            if resume:
+                files += ["dispatch_recover_cases.py", "dispatch_prepare_resume.py"]
+            for name in files:
                 with sftp.open(ROOT + "/" + name, "wb") as dest:
                     dest.write(Path(__file__).with_name(name).read_text(encoding="utf-8").encode())
             with sftp.open(ROOT + "/hosts", "wb") as dest:
                 dest.write(("\n".join(nodes) + "\n").encode())
         command = 'cd "$1" && shift && umask 077 && exec flock -n controller.lock python3 -Bu dispatch_cluster.py "$@" >>controller.log 2>&1'
         argv = ["bash", "-c", command, "nightly", ROOT] + (["--reuse-staged"] if reuse else [])
+        if resume:
+            argv.append("--resume-cases")
         _, out, _ = jump.exec_command(shlex.join(argv), timeout=222000)
         code = out.channel.recv_exit_status()
         with jump.open_sftp() as sftp:
