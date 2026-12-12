@@ -201,6 +201,7 @@ for n, batch in enumerate(map(int,batches),1):
             with (trace.open() if trace.exists() else gzip.open(str(trace)+'.gz','rt')) as f:
                 meta=json.load(f)['metadata']
             alignment=meta['clock_alignment']
+            group[r]['timer_protocol'] = meta['timer_protocol']
             assert alignment and 'release_skew_cycles' in alignment and meta['cycles_per_us']==1000
             correction=alignment['offset_cycles']-alignment['reference_cycle']
             group[r]['aligned']={'reference':alignment['reference_cycle'],
@@ -322,16 +323,37 @@ def sample(kind, pct, bs, label=None, checkout=None, candidate_cache=None, kerne
     if kind == "check" or (kind == "latency" and cfg.get("check_before_timing")):
         st["correctness"][label]={"reference":"DeepEP + grouped GEMMs", "ranks":len(hosts)*8,"bs":bs,"routing":routing}
     if kind != "check":
-        st["timer" if kind=="timer" else "latency_us"][label]=summarize(kind,bs,outputs,routing,require_traffic=kind=="timer")
+        st["timer" if kind=="timer" else "latency_us"][label]=summarize(kind,bs,outputs,routing,require_traffic=kind=="timer",
+                                                                          protocol=11 if cfg.get("matched_bs64_windows") else None)
+    if kind == "timer" and cfg.get("matched_bs64_windows") and 64 in bs:
+        st["timer"][label][64]["core_windows"] = matched_windows(output)
     record("finished:"+tag,bs)
 
-def summarize(kind, bs, outputs, routing="balanced", require_traffic=False):
+def matched_windows(folder):
+    from receive_overlap import summarize as summarize_cores
+    program = Path(__file__).with_name("receive_overlap.py").read_text(encoding="utf-8")
+    def fetch(node):
+        command = shlex.join([cfg["python"], "-c", program, "--node", str(node), json.dumps({"sample": folder})])
+        return run_node(node, docker(command), 180)
+    cores = {}
+    for node, output in enumerate(checked("read-core-windows", many(fetch))):
+        ranks = json.loads(output.strip().splitlines()[-1])["sample"]
+        assert {int(rank) for rank in ranks} == set(range(8 * node, 8 * node + 8))
+        for rank, lanes in ranks.items():
+            assert {int(core) for core in lanes} == set(range(32))
+            cores.update({(int(rank), int(core)): values for core, values in lanes.items()})
+    assert len(cores) == 64 * 32
+    return summarize_cores(cores)
+
+def summarize(kind, bs, outputs, routing="balanced", require_traffic=False, protocol=None):
     reports=[json.loads(t.strip().splitlines()[-1]) for t in outputs]
     stats={}
     for b in bs:
         ranks = {int(r):v for part in reports for r,v in part[str(b)].items()}
         assert sorted(ranks)==list(range(len(hosts)*8))
         if kind=="timer":
+            if protocol is not None:
+                assert {v["timer_protocol"] for v in ranks.values()} == {protocol}, "Mismatched timer protocol"
             slow=max(ranks.values(),key=lambda v:v["span_us"])
             stats[b]={key:value for key,value in slow.items() if key not in ('aligned','traffic')}
             world=len(ranks)

@@ -61,6 +61,12 @@ def core_metrics(events):
             if kernel:
                 result["first_send_from_core_start"] = min(begin for begin, _ in sends) - origin
                 result["last_submit_from_core_start"] = last - origin
+            credits = events.get(("AIV_SHARED_GMM2_WAIT", lane), [])
+            if credits:
+                result["last_shared_credit_minus_last_submit_AIV1"] = max(end for _, end in credits) - last
+            drains = events.get(("AIV_COMBINE_MTE_DRAIN", lane), [])
+            if drains:
+                result["first_issue_minus_last_drain_end_AIV1"] = first - max(end for _, end in drains)
         cqe = events.get(("AIV_COMBINE_CQE_WAIT", lane), [])
         observed = [(max(s, ps), min(e, pe)) for s, e in cqe for ps, pe in polls if max(s, ps) < min(e, pe)]
         if observed:
