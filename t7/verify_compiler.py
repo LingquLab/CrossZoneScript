@@ -23,6 +23,7 @@ fi
 base=/var/tmp/tilexr-t7-host-9e2917e9-0f0d98c0fb
 if test -s "$base/build.log"; then tail -3 "$base/build.log" | cut -c1-220 | sed 's/^/T7 build /'; fi
 """
-args,nodes=inputs()
-with connect(args) as jump:
-    print("\n".join(execute(jump,nodes[0],["bash","-s"],data=PROBE.encode(),timeout=35)))
+if __name__ == "__main__":
+    args,nodes=inputs()
+    with connect(args) as jump:
+        print("\n".join(execute(jump,nodes[0],["bash","-s"],data=PROBE.encode(),timeout=35)))

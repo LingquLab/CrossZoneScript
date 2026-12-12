@@ -1,17 +1,12 @@
 """Build the pinned T7 profiling binary on the leader while the NPUs are occupied."""
 import concurrent.futures
-import hashlib
-import json
 import os
 from pathlib import Path
-import ssl
 import subprocess
-import tarfile
-import urllib.request
-import zipfile
 from connection import inputs, connect, execute
+from verify_compiler import PROBE
 
-REV = "0f0d98c0fbf68461652e9e4f8caae5ad3377c19c"
+REV = "074f32cdf932b336bfe7b3f47dc0f771d5d63f90"
 BASE = "/var/tmp/tilexr-t7-host-9e2917e9-" + REV[:10]
 ROOT = Path.cwd() / ("t7-host-source-" + REV[:10])
 ROOT.mkdir(exist_ok=True)
@@ -24,6 +19,10 @@ trees = [
 
 def pack(item):
     name,url,sha,prefix,paths = item
+    prior = Path.cwd() / "t7-host-source-0f0d98c0fb"
+    if name != "TileXR" and (prior/(name+".tar.gz")).is_file():
+        if subprocess.run(["git","-C",str(prior/name),"cat-file","-e",sha+"^{commit}"],capture_output=True).returncode == 0:
+            return prior/(name+".tar.gz")
     repo = ROOT/name
     repo.mkdir(exist_ok=True)
     cli = ["git","-C",str(repo)]
@@ -40,50 +39,6 @@ def pack(item):
         raise RuntimeError("unexpected commit for "+name)
     output=ROOT/(name+".tar.gz")
     git("archive","--format=tar.gz","--prefix="+prefix,"-o",str(output),sha, *paths)
-    return output
-
-INSPECT = r"""
-printf 'T7 arch %s\n' "$(uname -m)"
-for tool in mpirun mpicc cmake python3 git msprof gcc g++ make; do
-    p=$(command -v "$tool") && printf 'T7 tool %s %s\n' "$tool" "$p"
-done
-for p in /usr/local/Ascend/*/set_env.sh /usr/local/Ascend/set_env.sh; do test ! -f "$p" || printf 'T7 cann %s\n' "$p"; done
-for p in /shared /workspace /mnt/share /data /home/work; do
-    if test -d "$p"; then printf 'T7 workspace %s ' "$p"; findmnt -T "$p" -n -o FSTYPE,TARGET | head -1; fi
-done
-findmnt -rn -t nfs,nfs4,lustre,ceph,beegfs,fuse.dpc,fuse.dpcfs -o TARGET,FSTYPE | head -15 | sed 's/^/T7 shared_mount /'
-if test -r /usr/local/Ascend/driver/version.info; then grep -m1 '^Version=' /usr/local/Ascend/driver/version.info | sed 's/^/T7 driver /'; fi
-df -Pm /var/tmp | awk 'NR==2{print "T7 scratch_free_MiB",$4}'
-"""
-def cmake_package(arch):
-    if arch not in {"aarch64", "x86_64"}:
-        raise ValueError("Unsupported host architecture for the CMake wheel")
-    tls = ssl._create_unverified_context()
-    with urllib.request.urlopen("https://pypi.org/pypi/cmake/3.28.4/json", context=tls, timeout=30) as response:
-        links = json.load(response)["urls"]
-    item = next(link for link in links if link["filename"].endswith(arch + ".whl")
-                and "manylinux" in link["filename"] and "musllinux" not in link["filename"])
-    if not item["url"].startswith("https://files.pythonhosted.org/") or item["size"] > 70_000_000:
-        raise ValueError("Unexpected CMake wheel URL or size")
-    wheel = ROOT / item["filename"]
-    with urllib.request.urlopen(item["url"], context=tls, timeout=90) as response:
-        data = response.read(item["size"] + 1)
-    if len(data) != item["size"] or hashlib.sha256(data).hexdigest() != item["digests"]["sha256"]:
-        raise ValueError("CMake wheel failed the release digest check")
-    wheel.write_bytes(data)
-    output = ROOT / ("cmake-" + arch + ".tar.gz")
-    with zipfile.ZipFile(wheel) as source, tarfile.open(output, "w:gz", compresslevel=1) as dest:
-        for entry in source.infolist():
-            if entry.is_dir() or not entry.filename.startswith("cmake/data/"):
-                continue
-            name = entry.filename[len("cmake/data/"):]
-            if name.startswith("/") or ".." in name.split("/"):
-                raise ValueError("Invalid CMake wheel entry")
-            info = tarfile.TarInfo("tools/cmake/" + name)
-            info.size = entry.file_size
-            info.mode = 0o755 if name.startswith("bin/") else 0o644
-            with source.open(entry) as stream:
-                dest.addfile(info, stream)
     return output
 
 BUILD = r"""
@@ -114,28 +69,63 @@ cmake --build build --target tilexr_combine_ht_test -j6 >> build.log 2>&1
 binary=build/src/moonep/combine_ht/tilexr_combine_ht_test
 test -x "$binary"
 grep -q '^TILEXR_ENABLE_PROFILING:BOOL=ON' build/CMakeCache.txt
+ldd "$binary" > build/linked-libraries.log
+if grep -q 'not found' build/linked-libraries.log; then
+    grep 'not found' build/linked-libraries.log | head -4 | sed 's/^/T7 missing library /'
+    exit 6
+fi
+"$binary" --mode host >> build.log 2>&1
+printf 'T7 executable host-contract pass\n'
 printf 'T7 binary %s/%s\n' "$base" "$binary"
 printf 'T7 sha256 %s\n' "$(sha256sum "$binary" | cut -d' ' -f1)"
 printf 'T7 build-complete\n'
+"""
+
+BORROW_CMAKE = r"""
+set -e
+base=$1
+if command -v cmake >/dev/null; then echo 'T7 host CMake ready'; exit 0; fi
+if test -x "$base/tools/cmake/bin/cmake" && "$base/tools/cmake/bin/cmake" --version >/dev/null; then
+    echo 'T7 task CMake ready'; exit 0
+fi
+src=$(docker exec deepep_test sh -lc 'readlink -f "$(command -v cmake)"')
+version=$(docker exec deepep_test "$src" --version | awk 'NR==1{split($3,v,"."); print v[1]"."v[2]}')
+share=$(printf '%s\n' 'message("${CMAKE_ROOT}")' | docker exec -i deepep_test sh -c 'f=$(mktemp); cat > "$f"; "$1" -P "$f" 2>&1; rc=$?; rm -f "$f"; exit "$rc"' sh "$src")
+test -n "$version" && test -n "$share"
+mkdir -p "$base/tools/cmake/bin" "$base/tools/cmake/share/cmake-$version"
+docker cp -L "deepep_test:$src" "$base/tools/cmake/bin/cmake"
+docker cp -L "deepep_test:$share/." "$base/tools/cmake/share/cmake-$version/"
+"$base/tools/cmake/bin/cmake" --version | head -1 | sed 's/^/T7 copied /'
+test -x "$base/tools/cmake/bin/cmake" && "$base/tools/cmake/bin/cmake" --version >/dev/null
 """
 
 def main():
     args,nodes=inputs()
     with connect(args) as jump:
         leader=nodes[0]
-        info=execute(jump,leader,["bash","-lc",INSPECT])
+        info=execute(jump,leader,["bash","-s"],data=PROBE.encode(),timeout=40)
         for line in info: print(line,flush=True)
         execute(jump,leader,["mkdir","-p",BASE+"/src"])
         with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
             archives=list(pool.map(pack,trees))
-        if not any(line.startswith("tool cmake ") for line in info):
-            arch = next(line.split()[1] for line in info if line.startswith("arch "))
-            cmake = cmake_package(arch)
-            execute(jump,leader,["tar","-xzf","-","-C",BASE],archive=cmake,timeout=180)
         for file in archives:
             execute(jump,leader,["tar","-xzf","-","-C",BASE+"/src"],archive=file,timeout=100)
-        for line in execute(jump,leader,["timeout","1100","bash","-s","--",BASE],data=BUILD.encode(),timeout=1150):
-            print(line,flush=True)
+        host_cmd=["timeout","1100","bash","-s","--",BASE]
+        try:
+            execute(jump,leader,["bash","-s","--",BASE],data=BORROW_CMAKE.encode(),timeout=90)
+            evidence=execute(jump,leader,host_cmd,data=BUILD.encode(),timeout=1150)
+            build_location="host"
+        except RuntimeError as error:
+            print("Host build attempt:",str(error)[:1000],flush=True)
+            execute(jump,leader,["docker","exec","deepep_test","mkdir","-p",BASE+"/src"])
+            execute(jump,leader,["docker","cp",BASE+"/src/.","deepep_test:"+BASE+"/src/"],timeout=180)
+            evidence=execute(jump,leader,["docker","exec","-i","deepep_test",*host_cmd],data=BUILD.encode(),timeout=1150)
+            copy='set -e; cd "$1"; if test -d build; then mv build "host-build-attempt-$(date +%s)"; fi; mkdir build; docker cp "deepep_test:$1/build/." build/'
+            execute(jump,leader,["bash","-c",copy,"t7",BASE],timeout=180)
+            build_location="deepep_test"
+        print("Build location:",build_location,flush=True)
+        print("\n".join(evidence),flush=True)
+        execute(jump,leader,["bash","-c",'set -e; cd "$1"; test -x build/src/moonep/combine_ht/tilexr_combine_ht_test; printf "%s %s\n" "$2" "$3" > build.ok',"t7",BASE,REV,build_location])
 
 if __name__=="__main__":
     main()
