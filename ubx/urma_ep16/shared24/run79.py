@@ -1,0 +1,110 @@
+"""Build matching Shared24 runtime/kernel on server79, run one profiled BS512 batch, retain bounded receipts."""
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import shlex
+import shutil
+import subprocess
+import sys
+
+REVISION='a0d48abe47dfba53aef0ada4269cbfc5d060629e'
+HOST='root@90.90.93.79'
+TASK='ep16-urma3sge-bs512-server79-shared24'
+LABEL='bs512-full-nda32p5-urma-shared24-1'
+OPTIONS=['-o','BatchMode=yes','-o','ConnectTimeout=12','-o','StrictHostKeyChecking=yes']
+
+
+def emit(row):
+    output=json.dumps(row,separators=(',',':'),ensure_ascii=True)
+    assert len(output.encode())<9000,'compact result exceeds local budget'
+    envelope=dict(protocol='cross-zone/v3',type='RESULT',event_id='green-'+'0'*64,
+        task_id=TASK,iteration=1,status='PASS',execution=dict(status='EXITED',exit_code=0),
+        summary='Direct EXEC (no AI review):\n'+output)
+    assert len(('CROSS_ZONE\n'+json.dumps(envelope,separators=(',',':'))).encode())<30000
+    print(output)
+
+
+def main():
+    parser=argparse.ArgumentParser();parser.add_argument('--args-file',type=Path,required=True)
+    config=json.loads(parser.parse_args().args_file.read_text())
+    assert config['host']==HOST and config['revision']==REVISION
+    assert (config['bs'],config['rdma_percent'],config['attempt'])==(512,32.5,1)
+    assert config.get('post_reboot') is False
+    config['doorbell_profile']=True
+    root='/root/ubx-ep16-urma-'+REVISION[:12]
+    win=Path(os.environ.get('WINDIR','C:/Windows'))/'System32/OpenSSH/ssh.exe'
+    ssh=str(win) if win.exists() else shutil.which('ssh');scp=str(win.with_name('scp.exe')) if win.exists() else shutil.which('scp')
+    assert ssh and scp
+    here=Path(__file__).resolve().parent
+    stage_args=Path.cwd()/'stage-args.json'
+    assert not stage_args.exists(),'this execution directory was already attempted'
+    stage_args.write_text(json.dumps(dict(host=HOST,revision=REVISION,qualification='',
+        clock_source=config['clock_source'],clock_install=config['clock_install'],tail_diagnostics=True)))
+    staged=subprocess.run([sys.executable,str(here/'stage.py'),'--args-file',str(stage_args)],
+        capture_output=True,timeout=1900)
+    Path('build.green.log').write_bytes(staged.stdout+staged.stderr)
+    if staged.returncode:
+        query="""import json,pathlib,re,sys
+p=pathlib.Path(sys.argv[1]);s=p/'build-status.txt';l=p/'build.log'
+lines=l.read_text(errors='replace').splitlines() if l.exists() else []
+e=[x.strip()[:220] for x in lines if re.search(r'error:|fatal error|undefined reference|CMake Error|overflow|failed',x,re.I)]
+print(json.dumps(dict(build_status=s.read_text().strip() if s.exists() else None,errors=e[:8])))
+"""
+        read=subprocess.run([ssh,*OPTIONS,HOST,shlex.join(['python3','-c',query,root])],capture_output=True,timeout=30)
+        Path('build-status.green.log').write_bytes(read.stdout+read.stderr)
+        detail=json.loads(read.stdout) if read.returncode==0 else dict(status_read_exit=read.returncode)
+        emit(dict(host=HOST,revision=REVISION,phase='build',test_passed=False,npu_work_launched=False,
+                  build_exit=staged.returncode,detail=detail,green_log='build.green.log',stop_after_failure=True))
+        return 10
+    built=json.loads(staged.stdout)
+    assert built['revision']==REVISION
+    setup='set -e\nfor candidate in /usr/local/Ascend/cann-9.2.T101/set_env.sh /usr/local/Ascend/cann/set_env.sh /usr/local/Ascend/ascend-toolkit/set_env.sh /usr/local/Ascend/ascend-toolkit/latest/set_env.sh; do\n if [ -f "$candidate" ]; then source "$candidate" >/dev/null 2>&1; break; fi\ndone\n'
+    setup+='export LD_LIBRARY_PATH='+shlex.quote(root+'/runtime-install/lib:'+root+'/runtime-install/lib64:'+root+'/dispatch-build')+':"${LD_LIBRARY_PATH:-}"\n'
+    setup+='exec '+shlex.join(['python3','-',json.dumps(config,separators=(',',':'))])+'\n'
+    run=subprocess.run([ssh,*OPTIONS,HOST,shlex.join(['bash','-lc',setup])],
+        input=(here/'remote.py').read_bytes(),capture_output=True,timeout=700)
+    Path('run.green.log').write_bytes(run.stdout+run.stderr)
+    try:row=json.loads(run.stdout)
+    except ValueError:
+        emit(dict(host=HOST,revision=REVISION,phase='run',test_passed=False,exit_code=run.returncode,
+            error=run.stderr.decode(errors='replace')[-900:],green_log='run.green.log',stop_after_failure=True))
+        return 10
+    keys=('host','revision','bs','ep_size','test_passed','boot_id','phase','error','warmup','measured',
+        'rdma_percent','nda_stage_tokens','nda_provider_selection_log_count','verified_rounds_per_rank',
+        'worker_errors','coordinator_errors','invalid_round_records','evidence','provenance','fixed_wait_seconds',
+        'rank_mean_us','round_rank_max_mean_us','round_rank_max_p95_us','trace_sha256','event_count',
+        'route_sha256','clock_aligned','round_end_barrier','stage_details_enabled','profile_mode','clock_model_count',
+        'queues_per_rank','analysis_complete','first_doorbell_analysis')
+    selected={key:row[key] for key in keys if key in row}
+    selected['occupancy_clean']={phase:observation['clean'] for phase,observation in row.get('occupancy_observations',{}).items()}
+    selected['build_reused']=bool(built.get('reused'))
+    if run.returncode or not row.get('test_passed'):
+        selected.update(stop_after_failure=True,additional_analysis=False,retry=False)
+        emit(selected);return 10
+    assert row['verified_rounds_per_rank']==[60]*16 and row['queues_per_rank']==24
+    destination=Path(r'D:\ChenBohao\09-Tackle\01-BUX-disp-comb\result-trace\server79')/REVISION[:7]
+    destination.mkdir(parents=True,exist_ok=True)
+    artifacts={}
+    for source,name,key in ((row['trace'],'bs512-urma-nda32p5-shared24-1.last.trace.json','trace_sha256'),
+        (root+'/'+LABEL+'/first-doorbell-breakdown.json','bs512-urma-nda32p5-shared24-1.breakdown.json','breakdown_sha256')):
+        assert source.startswith(root+'/'+LABEL+'/')
+        target=destination/name
+        assert not target.exists(),'artifact exists; do not repeat or overwrite'
+        copied=subprocess.run([scp,*OPTIONS,HOST+':'+source,str(target)],capture_output=True,timeout=180)
+        Path(key+'-copy.green.log').write_bytes(copied.stdout+copied.stderr)
+        assert copied.returncode==0 and hashlib.sha256(target.read_bytes()).hexdigest()==row[key]
+        artifacts[key]=str(target)
+    selected.update(trace_saved_on_green=True,local_trace=artifacts['trace_sha256'],local_breakdown=artifacts['breakdown_sha256'])
+    (destination/'bs512-urma-nda32p5-shared24-1.receipt.json').write_text(json.dumps(row))
+    emit(selected);return 0
+
+
+if __name__=='__main__':
+    try:code=main()
+    except Exception as error:
+        emit(dict(host=HOST,revision=REVISION,phase='entry',test_passed=False,error=type(error).__name__+': '+str(error)[:700],
+                  stop_after_failure=True,green_log_directory=str(Path.cwd())))
+        code=10
+    raise SystemExit(code)
