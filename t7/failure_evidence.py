@@ -76,10 +76,10 @@ def main():
         if stdout.channel.recv_exit_status(): raise RuntimeError("controller diagnostic failed")
         result={"jump":json.loads(value.split("T7 ",1)[1])}
         def node_report(node):
-            rows=execute(jump,node,["docker","exec","-i","deepep_test","python3","-",ROOT,"node"],
+            rows=execute(jump,node,["python3","-",ROOT,"node"],
                          data=READER.encode(),timeout=30)
             return node,json.loads(rows[-1])
-        with ThreadPoolExecutor(max_workers=8) as pool:
+        with ThreadPoolExecutor(max_workers=2) as pool:
             result["nodes"]=dict(pool.map(node_report,nodes))
     print(json.dumps(result,separators=(",",":")))
 

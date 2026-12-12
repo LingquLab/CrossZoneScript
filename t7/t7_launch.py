@@ -13,7 +13,7 @@ import time
 ROOT = Path(__file__).resolve().parent
 CASES = {"T7-2-dedicated-final24", "T7-2-reuse-all64"}
 STAGES = {"performance", "profile_typical"}
-ENV = r'''source /usr/local/Ascend/cann/set_env.sh >/dev/null 2>&1 || true
+ENV = r'''source /usr/local/Ascend/cann-9.2.0/set_env.sh >/dev/null 2>&1 || true
 export LD_LIBRARY_PATH="$1/runtime/lib:$LD_LIBRARY_PATH"
 export TILEXR_CLOCK_TRANSPORT=rdma
 cd "$1" || exit 70

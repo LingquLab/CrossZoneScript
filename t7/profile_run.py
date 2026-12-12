@@ -4,12 +4,16 @@ import shlex
 import sys
 from connection import connect, inputs
 
-ROOT = "/var/tmp/tilexr-t7-run-9e2917e9-074f32cdf9"
+ROOT = "/var/tmp/tilexr-t7-run-9e2917e9-074f32cdf9-host92"
 FILES = ("run_jump.py", "t7_launch.py", "bundle.py", "prepare_node.sh")
 
 
 def main():
     args, nodes = inputs()
+    return launch(args, nodes)
+
+
+def launch(args, nodes):
     with connect(args) as jump:
         jump.get_transport().set_keepalive(25)
         with jump.open_sftp() as sftp:
@@ -30,12 +34,12 @@ def main():
                 with sftp.open(ROOT+"/controller.log","rb") as log:
                     tail=log.readlines()[-2:]
                 # The terminal diagnostic is task-local; keep full tracebacks on the jump host.
-                print(f"T7 controller exit {status}; logs {ROOT}/controller.log",flush=True)
+                print(f"T7 controller exit {status}; logs {ROOT}/controller.log",file=sys.stderr,flush=True)
                 for line in tail:
                     if isinstance(line,bytes):
                         line=line.decode("utf-8","replace")
                     if line.startswith(("RuntimeError:", "FileNotFoundError:", "ValueError:", "ImportError:", "ModuleNotFoundError:")):
-                        print(line.strip()[:450])
+                        print(line.strip()[:450],file=sys.stderr)
                 return status
             with sftp.open(ROOT+"/bench-summary.json","rb") as stream:
                 print(stream.read(16384).decode())

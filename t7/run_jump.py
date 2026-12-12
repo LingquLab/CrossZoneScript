@@ -11,7 +11,7 @@ import statistics
 from t7_launch import CASES, ROOT, ssh, read_nodes
 
 REV="074f32cdf932b336bfe7b3f47dc0f771d5d63f90"
-BUILD=Path("/var/tmp/tilexr-t7-host-9e2917e9-"+REV[:10])
+BUILD=Path("/var/tmp/tilexr-t7-cann92-build-9e2917e9-"+REV[:10])
 def call(node,argv,**opts):
     return subprocess.run(ssh(node,argv),check=True,timeout=opts.pop("timeout",120),**opts)
 
@@ -49,20 +49,14 @@ def main():
         call(node,["mkdir","-p",ROOT])
         with (ROOT/"t7_launch.py").open("rb") as f:
             call(node,["bash","-c",'cat > "$1"',"t7",ROOT/"t7_launch.py"],stdin=f)
-        network=call(node,["docker","inspect","-f","{{.HostConfig.NetworkMode}}","deepep_test"],capture_output=True)
-        locations=["container","host"] if network.stdout.strip()==b"host" else ["host"]
-        failures=[]
-        for location in locations:
-            prefix=["docker","exec","-i","deepep_test"] if location=="container" else []
-            with stage.open("rb") as f, (ROOT/f"prepare-{node}-{location}.log").open("wb") as log:
-                result=subprocess.run(ssh(node,[*prefix,"bash","-c",(ROOT/"prepare_node.sh").read_text(),"t7",
-                                               ROOT,digest,node]),stdin=f,stdout=log,stderr=subprocess.STDOUT,timeout=220)
-            data=(ROOT/f"prepare-{node}-{location}.log").read_text(errors="replace")
-            rows=[line[11:] for line in data.splitlines() if line.startswith("T7 runtime ")]
-            if result.returncode==0 and len(rows)==1:
-                return node,{"location":location,"cann":rows[0]}
-            failures.append((location,result.returncode))
-        raise RuntimeError(f"{node} runtime preflight failed {failures}; see {ROOT}/prepare-{node}-*.log")
+        path=ROOT/f"prepare-{node}-host.log"
+        with stage.open("rb") as f, path.open("wb") as log:
+            result=subprocess.run(ssh(node,["bash","-c",(ROOT/"prepare_node.sh").read_text(),"t7",
+                                           ROOT,digest,node]),stdin=f,stdout=log,stderr=subprocess.STDOUT,timeout=220)
+        rows=[line[11:] for line in path.read_text(errors="replace").splitlines() if line.startswith("T7 runtime ")]
+        if result.returncode or rows!=["/usr/local/Ascend/cann-9.2.0"]:
+            raise RuntimeError(f"{node} host preflight exit {result.returncode}; see {path}")
+        return node,{"location":"host","cann":rows[0]}
     with ThreadPoolExecutor(max_workers=8) as pool:
         runtimes=dict(pool.map(deploy,nodes))
     (ROOT/"runtimes.json").write_text(json.dumps(runtimes,indent=2))

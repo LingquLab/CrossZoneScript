@@ -5,12 +5,12 @@ import sys
 import tarfile
 
 commit = "074f32cdf932b336bfe7b3f47dc0f771d5d63f90"
-base = Path("/var/tmp/tilexr-t7-host-9e2917e9-"+commit[:10])
+base = Path("/var/tmp/tilexr-t7-cann92-build-9e2917e9-"+commit[:10])
 build = base/"build"
 exe = build/"src/moonep/combine_ht/tilexr_combine_ht_test"
-if (base/"build.ok").read_text().split() != [commit, "deepep_test"]:
-    sys.exit("Expected the verified container build")
-if hashlib.sha256(exe.read_bytes()).hexdigest() != "c3c4999f6ace65cc8083b72879454e548aae58209a1e1442c68bc056dee3b6d2":
+if (base/"build.ok").read_text().split() != [commit, "host-cann-9.2.0"]:
+    sys.exit("Expected the verified CANN 9.2.0 host build")
+if hashlib.sha256(exe.read_bytes()).hexdigest() != (base/"binary.sha256").read_text().split()[0]:
     sys.exit("The compiled binary differs from the verified build")
 if not exe.is_file() or "TILEXR_ENABLE_PROFILING:BOOL=ON" not in (build/"CMakeCache.txt").read_text():
     sys.exit("The profiling build is unavailable.")
