@@ -13,6 +13,9 @@ def wait_for_previous(directory, task):
     receipt = directory.parents[2] / task / "1" / "execution" / "execution.json"
     deadline = time.monotonic() + 18000
     while time.monotonic() < deadline:
+        if not receipt.is_file():
+            time.sleep(10)
+            continue
         status = json.loads(receipt.read_text(encoding="utf-8-sig"))["status"]
         if status == "EXITED":
             return
