@@ -39,10 +39,10 @@ else:
     linux['namespaces']=[n for n in linux['namespaces'] if n['type']!='network']
     linux['cgroupsPath']='/pr3-portable/'+node
     mounts=[m for m in config['mounts'] if m['destination'] not in ('/run','/tmp','/var/log','/root/ascend','/dev/shm')]
-    for destination,size,mode in [('/run','8g','755'),('/tmp','8g','1777'),('/var/log','512m','755'),
+    for destination,size,mount_mode in [('/run','8g','755'),('/tmp','8g','1777'),('/var/log','512m','755'),
                                   ('/root/ascend','512m','755'),('/dev/shm','16g','1777')]:
         mounts.append(dict(destination=destination,type='tmpfs',source='tmpfs',
-                           options=['nosuid','nodev','mode='+mode,'size='+size]))
+                           options=['nosuid','nodev','mode='+mount_mode,'size='+size]))
     mounts+= [
         dict(destination='/run/pr3-out',type='bind',source=str(output),options=['rbind','rw']),
         dict(destination='/run/pr3-topology',type='bind',source=str(topology),options=['rbind','ro'])]
