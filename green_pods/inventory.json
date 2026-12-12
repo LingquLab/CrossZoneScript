@@ -1,0 +1,113 @@
+{
+  "version": 1,
+  "updated": "2026-12-12",
+  "source": "User-provided green-zone server inventory",
+  "jump": {
+    "host": "7.221.134.132",
+    "port": 8120,
+    "user": "root"
+  },
+  "hosts": [
+    {
+      "pod": "Pod-A",
+      "host": "7.248.102.53",
+      "port": 2222,
+      "user": "root"
+    },
+    {
+      "pod": "Pod-A",
+      "host": "7.248.102.54",
+      "port": 22,
+      "user": "root"
+    },
+    {
+      "pod": "Pod-A",
+      "host": "7.248.102.55",
+      "port": 22,
+      "user": "root"
+    },
+    {
+      "pod": "Pod-A",
+      "host": "7.248.102.56",
+      "port": 22,
+      "user": "root"
+    },
+    {
+      "pod": "Pod-B",
+      "host": "7.248.102.65",
+      "port": 22,
+      "user": "root"
+    },
+    {
+      "pod": "Pod-B",
+      "host": "7.248.102.66",
+      "port": 22,
+      "user": "root"
+    },
+    {
+      "pod": "Pod-B",
+      "host": "7.248.102.67",
+      "port": 22,
+      "user": "root"
+    },
+    {
+      "pod": "Pod-B",
+      "host": "7.248.102.68",
+      "port": 22,
+      "user": "root"
+    },
+    {
+      "pod": "Pod-C",
+      "host": "7.248.102.57",
+      "port": 22,
+      "user": "root"
+    },
+    {
+      "pod": "Pod-C",
+      "host": "7.248.102.58",
+      "port": 22,
+      "user": "root"
+    },
+    {
+      "pod": "Pod-C",
+      "host": "7.248.102.59",
+      "port": 22,
+      "user": "root"
+    },
+    {
+      "pod": "Pod-C",
+      "host": "7.248.102.60",
+      "port": 22,
+      "user": "root"
+    },
+    {
+      "pod": "Pod-C",
+      "host": "7.248.102.61",
+      "port": 22,
+      "user": "root"
+    },
+    {
+      "pod": "Pod-C",
+      "host": "7.248.102.62",
+      "port": 22,
+      "user": "root"
+    },
+    {
+      "pod": "Pod-C",
+      "host": "7.248.102.63",
+      "port": 22,
+      "user": "root"
+    },
+    {
+      "pod": "Pod-C",
+      "host": "7.248.102.64",
+      "port": 22,
+      "user": "root"
+    }
+  ],
+  "access_check": {
+    "status": "pending",
+    "perspective": "green controller via ProxyJump"
+  },
+  "npu_devices_per_host": null
+}
