@@ -13,7 +13,7 @@ from pathlib import Path
 def read_rank(path, rank):
     groups = defaultdict(lambda: defaultdict(list))
     opener = gzip.open if path.suffix == ".gz" else open
-    families = {"KERNEL_TIMING", "AIC_GMM2_ISSUE", "AIV_SHARED_GMM2_WAIT",
+    families = {"KERNEL_TIMING", "AIC_GMM2_ISSUE", "AIC_SHARED_GMM2_ISSUE", "AIV_SHARED_GMM2_WAIT",
                 "AIV_COMBINE_BLOCK", "AIV_COMBINE_URMA_SEND", "AIV_COMBINE_CQE_WAIT",
                 "AIV_COMBINE_MTE_DRAIN", "AIV_FINAL_REDUCE_POLL", "AIV_REDUCE_ISSUE", "AIV1_SCHED_POLL"}
     with opener(path, "rt", newline="") as stream:
@@ -34,7 +34,27 @@ def read_rank(path, rank):
 def core_metrics(events):
     result = {}
     kernel = [window for (family, _), windows in events.items() if family == "KERNEL_TIMING" for window in windows]
-    sends = events.get(("AIV_COMBINE_URMA_SEND", "AIV1"), []) + events.get(("AIV_COMBINE_BLOCK", "AIV1"), [])
+    doorbells = events.get(("AIV_COMBINE_URMA_SEND", "AIV1"), [])
+    sends = doorbells + events.get(("AIV_COMBINE_BLOCK", "AIV1"), [])
+    credits = events.get(("AIV_SHARED_GMM2_WAIT", "AIV1"), [])
+    shared = events.get(("AIC_SHARED_GMM2_ISSUE", "AIC"), [])
+    if shared and len(credits) == len(shared):
+        result["last_shared_issue_to_credit"] = max(e for _, e in credits) - max(e for _, e in shared)
+    if doorbells:
+        last_doorbell = max(e for _, e in doorbells)
+        polls = events.get(("AIV_FINAL_REDUCE_POLL", "AIV1"), [])
+        cqe = events.get(("AIV_COMBINE_CQE_WAIT", "AIV1"), [])
+        # The final checkpoint is polled from inside combine_reduce. Earlier synchronous retirements
+        # do not establish when the software observed the final completion.
+        final_cqe = [e for s, e in cqe if s >= last_doorbell and any(a <= s <= e <= b for a, b in polls)]
+        if final_cqe:
+            observed = max(final_cqe)
+            result["doorbell_to_observed_cqe"] = observed - last_doorbell
+            issues = events.get(("AIV_REDUCE_ISSUE", "AIV1"), [])
+            result["reduce_issues_after_doorbell_before_cqe"] = sum(last_doorbell <= s < observed for s, _ in issues)
+            result["credits_after_doorbell_before_cqe"] = sum(last_doorbell <= e < observed for _, e in credits)
+            if issues:
+                result["first_reduce_minus_last_doorbell"] = min(s for s, _ in issues) - last_doorbell
     if kernel:
         origin = min(start for start, _ in kernel)
         result["core_span"] = max(end for _, end in kernel) - origin
@@ -69,7 +89,6 @@ def core_metrics(events):
             last = max(end for _, end in sends)
             result["last_submit_to_first_issue_AIV1"] = first - last
             result["last_submit_to_poll_end_AIV1"] = max(end for _, end in polls) - last
-            credits = events.get(("AIV_SHARED_GMM2_WAIT", lane), [])
             if credits:
                 result["last_shared_credit_minus_last_submit_AIV1"] = max(end for _, end in credits) - last
             drains = events.get(("AIV_COMBINE_MTE_DRAIN", lane), [])
@@ -105,7 +124,10 @@ def summarize(cores):
             columns[name].append(value)
     out = {}
     for name, values in columns.items():
-        if name.startswith("issue_count"):
+        if name in ("reduce_issues_after_doorbell_before_cqe", "credits_after_doorbell_before_cqe"):
+            out[name] = {"lanes": len(values), "lanes_with_events": sum(v > 0 for v in values),
+                         "events": sum(values)}
+        elif name.startswith("issue_count"):
             out[name] = {"lanes": len(values), "attempts": sum(values), "lanes_with_retries": sum(x > 1 for x in values)}
         elif name in ("first_issue_before_drain_start", "observed_cqe_with_issue"):
             out[name] = {"observed_lanes": len(values), "lanes_true": sum(values)}
