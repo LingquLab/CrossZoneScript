@@ -249,10 +249,12 @@ print('worker_phase=' + json.dumps(numbers))
 VERIFY_HEADER = r"""import hashlib, sys
 from pathlib import Path
 
-header = Path('deep_gemm/include/deep_gemm/mega_moe.hpp').read_bytes()
-digest = hashlib.sha256(header.replace(b'\r\n', b'\n')).hexdigest()
-if digest != sys.argv[1]:
-    raise SystemExit(f'kernel header verification failed: expected {sys.argv[1]}, got {digest}')
+root = Path('deep_gemm/include/deep_gemm')
+for name, expected in zip(('mega_moe.hpp', 'simd/mega_moe.hpp'), sys.argv[1:]):
+    header = (root / name).read_bytes()
+    digest = hashlib.sha256(header.replace(b'\r\n', b'\n')).hexdigest()
+    if digest != expected:
+        raise SystemExit(f'{name} verification failed: expected {expected}, got {digest}')
 """
 
 def sample(kind, pct, bs, label=None, checkout=None, candidate_cache=None, kernel_sha256=None):
@@ -269,7 +271,12 @@ def sample(kind, pct, bs, label=None, checkout=None, candidate_cache=None, kerne
         verify = ":"
         if kernel_sha256:
             assert re.fullmatch(r"[0-9a-f]{64}", kernel_sha256)
-            verify = shlex.join([cfg["python"], "-c", VERIFY_HEADER, kernel_sha256])
+            digests = [kernel_sha256]
+            if "simd_headers" in cfg:
+                simd_digest = cfg["simd_headers"][kernel_sha256]
+                assert re.fullmatch(r"[0-9a-f]{64}", simd_digest)
+                digests.append(simd_digest)
+            verify = shlex.join([cfg["python"], "-c", VERIFY_HEADER, *digests])
         log = output + "/worker.log"
         phase = shlex.join([cfg["python"], "-c", WORKER_PHASE, log])
         command = "\n".join(["set -e","cd "+q(where),runtime_env,verify,env,"export PYTHONUNBUFFERED=1","mkdir -p "+q(output),
@@ -389,26 +396,33 @@ for src in "$target_dir" "$@"; do
 done
 """
 
+def build_source(label, revision, digest, checkout):
+    record(label + "-source", revision)
+    archive = job / (label + ".tar.gz")
+    owner = cfg.get("archive_owner", "sixer567")
+    url = f"https://codeload.github.com/{owner}/DeepGEMM-Ascend-public/tar.gz/{revision}"
+    subprocess.run(["curl.exe", "--fail", "--location", "--silent", "--show-error", "--insecure", "--proxy-insecure",
+                    "--retry", "2", "--connect-timeout", "12", "--max-time", "120", "-o", str(archive), url],
+                   check=True, capture_output=True, timeout=390)
+    assert hashlib.sha256(archive.read_bytes()).hexdigest() == digest
+    incoming = remote + "-" + label + ".tar.gz"
+    with client.open_sftp() as sftp:
+        sftp.put(str(archive), incoming)
+    record("build-" + label, revision)
+    deps = "/tmp/dg-" + old
+    script = shlex.join(["bash", "-c", BUILD, "build", checkout, deps, cfg["python"], cfg["cann"]])
+    checked("build-" + label, many(lambda i: run_node(i, docker(script, True), 2400, incoming)))
+    record(label + "-built", revision)
+
 def prepare():
     if "candidate_archive_sha256" in cfg:
         previous = json.loads((root / cfg.get("reference_run", cfg["after_run"]) / "state.json").read_text(encoding="utf-8"))
         assert previous["base"] == base and previous["candidate"] == cfg["source_revision"]
-        record("candidate-source")
-        archive = job / "candidate.tar.gz"
-        owner = cfg.get("archive_owner", "sixer567")
-        url = f"https://codeload.github.com/{owner}/DeepGEMM-Ascend-public/tar.gz/{candidate}"
-        subprocess.run(["curl.exe", "--fail", "--location", "--silent", "--show-error", "--insecure", "--proxy-insecure",
-                        "--retry", "2", "--connect-timeout", "12", "--max-time", "120", "-o", str(archive), url],
-                       check=True, capture_output=True, timeout=390)
-        assert hashlib.sha256(archive.read_bytes()).hexdigest() == cfg["candidate_archive_sha256"]
-        incoming = remote + "-candidate.tar.gz"
-        with client.open_sftp() as sftp:
-            sftp.put(str(archive), incoming)
-        record("build-candidate", candidate)
-        deps = "/tmp/dg-" + old
-        script = shlex.join(["bash", "-c", BUILD, "build", source, deps, cfg["python"], cfg["cann"]])
-        checked("build-candidate", many(lambda i: run_node(i, docker(script, True), 2400, incoming)))
-        record("candidate-built", candidate)
+        if "control_build" in cfg:
+            control = cfg["control_build"]
+            st["control_revision"] = control["revision"]
+            build_source("control", control["revision"], control["archive_sha256"], remote + "-control-src")
+        build_source("candidate", candidate, cfg["candidate_archive_sha256"], source)
         return
     if "built_run" in cfg:
         previous = json.loads((root / cfg["built_run"] / "state.json").read_text(encoding="utf-8"))
@@ -500,6 +514,8 @@ def sweep():
             time.sleep(5)
     elif "hccl_npu_ports" in cfg:
         check_channels()
+    if "paired_routes" in cfg:
+        cfg["comparison"] = [dict(case, kind=kind) for kind in ("latency", "timer") for case in cfg["paired_routes"]]
     if "comparison" in cfg:
         st["failures"] = {}
         for case in cfg["comparison"]:
