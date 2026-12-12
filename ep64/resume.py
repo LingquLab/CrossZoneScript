@@ -23,7 +23,7 @@ base = cfg["base"]
 hosts = cfg["nodes"]
 tokens = cfg["bs"]
 ratios = cfg["ratios"]
-remote = "/tmp/dg-" + cfg["run"]
+remote = "/tmp/dg-" + cfg.get("built_run", cfg["run"])
 source = "/tmp/dg-" + cfg["source_dir"]
 q = shlex.quote
 job.mkdir(parents=True, exist_ok=True)
@@ -116,11 +116,11 @@ for dev in {0..7}; do
 done
 busy=0
 for dev in {0..7}; do
-    wait "${pids[dev]}"
+    if ! wait "${pids[dev]}"; then busy=unknown; continue; fi
     if grep -Eiq 'Process id[[:space:]]*:' "$probe_dir/dev-$dev"; then
         busy=1
     elif ! grep -Eq "NPU ID[[:space:]]*:[[:space:]]*$dev([[:space:]]|$)" "$probe_dir/dev-$dev"; then
-        exit 4
+        busy=unknown
     fi
 done
 echo "$busy"
@@ -128,15 +128,22 @@ echo "$busy"
 
 def wait_free(label):
     record("waiting-for-64-cards", label)
+    command = shlex.join(["bash","-c",PROBE])
+    def poll(i):
+        try:
+            rc, output = run_node(i, command, 16)
+        except (OSError, EOFError, paramiko.SSHException):
+            return "unknown"
+        last = output.rstrip().rsplit("\n", 1)[-1].strip()
+        return last if rc == 0 and last in ("0","1") else "unknown"
     while True:
         start = time.monotonic()
-        rows = many(lambda i: run_node(i, shlex.join(["bash","-c",PROBE]), 16))
-        states = [s.strip().splitlines()[-1] for s in checked("probe",rows)]
-        assert all(v in ("0", "1") for v in states), "unrecognized NPU occupancy"
+        states = many(poll)
         busy = [i for i, value in enumerate(states) if value == "1"]
-        if not busy:
+        unknown = [i for i, value in enumerate(states) if value == "unknown"]
+        if not busy and not unknown:
             return
-        record("waiting-for-64-cards", {"next":label,"busy_nodes":busy})
+        record("waiting-for-64-cards", {"next":label,"busy_nodes":busy,"unknown_nodes":unknown})
         time.sleep(max(0, 5-(time.monotonic()-start)))
 
 COLLECT = r"""import csv, hashlib, json, math, re, sys
@@ -247,7 +254,12 @@ for src in "$source_dir" "$run_dir/base"; do
 done
 """
 
-def sweep():
+def prepare():
+    if "built_run" in cfg:
+        previous = json.loads((root / cfg["built_run"] / "state.json").read_text(encoding="utf-8"))
+        assert (previous["base"], previous["candidate"], previous["stage"]) == (base, candidate, "failed:probe")
+        record("reusing-build", cfg["built_run"])
+        return
     record("base-source")
     archive=baseline_archive()
     incoming = remote+"-base.tar.gz"
@@ -256,6 +268,9 @@ def sweep():
     record("build")
     script = shlex.join(["bash","-c",BUILD,"build",remote,source,cfg["python"],cfg["cann"]])
     checked("build",many(lambda i: run_node(i,docker(script,True),2400,incoming)))
+
+def sweep():
+    prepare()
     sample("latency",None,tokens)
     for pct in ratios:
         sample("latency",pct,tokens)
