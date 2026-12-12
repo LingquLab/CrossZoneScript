@@ -53,7 +53,7 @@ for meta in sorted(cases.glob('*/*/meta.json')):
         for msg in messages(p):
             if len(findings)<4:
                 findings.setdefault(msg,p.parent.name)
-    s={"rank_logs":len(ranks),"clock_files":len(list(d.glob('rank-*/capture.clock/clock_sync_generation*.json'))),
+    s={"rank_logs":len(ranks),"clock_files":len(list(d.glob('rank-*/capture.clock/rank*/clock_sync_generation*.json'))),
        "record_files":len(list(d.glob('rank-*/*.records'))),"rank_errors":findings}
     if part=='jump':
         s['launcher']=messages(d/'launcher.log')

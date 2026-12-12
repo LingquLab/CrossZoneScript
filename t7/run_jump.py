@@ -87,7 +87,7 @@ def main():
             raise RuntimeError("Incomplete timing or profiling evidence")
         for stage_name in ("performance","profile_typical"):
             for rank in range(64):
-                syncs=list((directory/stage_name/f"rank-{rank}"/"capture.clock").glob("clock_sync_generation*.json"))
+                syncs=list((directory/stage_name/f"rank-{rank}"/"capture.clock"/f"rank{rank}").glob("clock_sync_generation*.json"))
                 if not syncs or any(json.loads(x.read_text())["cycles_per_second"]!=1_000_000_000 for x in syncs):
                     raise RuntimeError(f"Clock frequency verification failed: {case} {stage_name} {rank}")
         phases=json.loads((typical/"phase_metrics.json").read_text())

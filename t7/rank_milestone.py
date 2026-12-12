@@ -9,7 +9,7 @@ base=pathlib.Path(sys.argv[1])/"results"/"T7-2-dedicated-final24"/"performance"
 rank=base/"rank-0"
 deadline=time.monotonic()+220
 while True:
-    clocks=list((rank/"capture.clock").glob("clock_sync_generation*.json"))
+    clocks=list((rank/"capture.clock/rank0").glob("clock_sync_generation*.json"))
     records=list(rank.glob("*.records"))
     log=rank/"stdout.log"
     lines=[]
