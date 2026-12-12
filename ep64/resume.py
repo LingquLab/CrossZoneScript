@@ -208,9 +208,11 @@ for n, batch in enumerate(map(int,batches),1):
 print(json.dumps(answer))
 """
 
-def worker_args(kind, pct, bs, output):
+def worker_args(kind, pct, bs, output, routing="balanced"):
+    if routing != "balanced" and (kind != "check" or routing not in ("skew", "uniform")):
+        raise ValueError("The latency and timer comparison uses balanced routing")
     argv = [cfg["python"],"tests/test_mega_moe.py","--num-processes","8","--hidden","5120","--intermediate-hidden","2304",
-            "--num-experts","384","--num-topk","6","--num-shared-experts","1","--activation-clamp","10","--routing","balanced",
+            "--num-experts","384","--num-topk","6","--num-shared-experts","1","--activation-clamp","10","--routing",routing,
             "--low-latency","1","--clock-align","1","--num-tokens",*map(str,bs)]
     if pct == "native-mte":
         argv += ["--combine-policy", "mte"]
@@ -257,7 +259,7 @@ for name, expected in zip(('mega_moe.hpp', 'simd/mega_moe.hpp'), sys.argv[1:]):
         raise SystemExit(f'{name} verification failed: expected {expected}, got {digest}')
 """
 
-def sample(kind, pct, bs, label=None, checkout=None, candidate_cache=None, kernel_sha256=None):
+def sample(kind, pct, bs, label=None, checkout=None, candidate_cache=None, kernel_sha256=None, routing="balanced"):
     label = label or ("upstream" if pct is None else "mte"+str(pct))
     tag = kind+"-"+label
     output = run_output+"/"+tag
@@ -267,7 +269,7 @@ def sample(kind, pct, bs, label=None, checkout=None, candidate_cache=None, kerne
     def worker(i):
         env = f"export MASTER_ADDR={q(hosts[0])} MASTER_PORT={int(cfg['master_port'])} WORLD_SIZE={len(hosts)} RANK={i} EP_DISABLE_BARRIER_PROFILING=0"
         env += " DG_JIT_CACHE_DIR=" + q(candidate_cache or remote + ("/jit-base" if pct is None else "/jit-candidate"))
-        args = worker_args(kind,pct,bs,output)
+        args = worker_args(kind,pct,bs,output,routing)
         verify = ":"
         if kernel_sha256:
             assert re.fullmatch(r"[0-9a-f]{64}", kernel_sha256)
@@ -290,7 +292,7 @@ def sample(kind, pct, bs, label=None, checkout=None, candidate_cache=None, kerne
         return run_node(i,docker(command),2400)
     outputs = checked(tag,many(worker))
     if kind == "check" or (kind == "latency" and cfg.get("check_before_timing")):
-        st["correctness"][label]={"reference":"DeepEP + grouped GEMMs", "ranks":len(hosts)*8,"bs":bs}
+        st["correctness"][label]={"reference":"DeepEP + grouped GEMMs", "ranks":len(hosts)*8,"bs":bs,"routing":routing}
     if kind != "check":
         st["timer" if kind=="timer" else "latency_us"][label]=summarize(kind,bs,outputs)
     record("finished:"+tag,bs)
@@ -523,7 +525,7 @@ def sweep():
                     and "failed:latency-" + case["label"] in st["failures"]):
                 continue
             try:
-                sample(case["kind"], case["route"], case.get("bs", tokens), case["label"], case.get("checkout"), case.get("cache"), case.get("kernel_sha256"))
+                sample(case["kind"], case["route"], case.get("bs", tokens), case["label"], case.get("checkout"), case.get("cache"), case.get("kernel_sha256"), case.get("routing","balanced"))
             except RuntimeError:
                 if not st["stage"].startswith("failed:"):
                     raise
