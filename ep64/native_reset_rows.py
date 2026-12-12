@@ -18,6 +18,11 @@ def make_plan(cluster):
         cluster, "native-reset-rows-67b1af2-r23", "67b1af2593694075a6344981bab4d1ebbd57797d",
         "e4a79a48fd8e53e9f0bd80ef8ced6970bd2566a55ed6af74467e61eaefee19ba", "reset-rows-native-mte",
         "106d4b41c0f8099bbf39b9ef70c6968ee42990b128df5c35132e868bdb6d4656", 38831)
+    add_simd_parent(plan)
+    return plan, historical, candidate
+
+
+def add_simd_parent(plan):
     folder = "/tmp/dg-" + plan["run"]
     simd = plan["diagnostic_latency"][0]
     header = "b41d72d221ad4478741a2a1c8755dd8fe1b02508c3c6e5cb0523f1ea64ab6ae3"
@@ -27,7 +32,6 @@ def make_plan(cluster):
     plan["scheduler_headers"][header] = plan["scheduler_headers"][simd["kernel_sha256"]]
     plan["extra_timer_cases"] = [dict(simd, label="matched-full-route-native-mte", kind="timer", bs=[64],
                                       kernel_sha256=header, checkout=folder + "-simd-parent-src", cache=folder + "/jit-r17-timer")]
-    return plan, historical, candidate
 
 
 if __name__ == "__main__":
