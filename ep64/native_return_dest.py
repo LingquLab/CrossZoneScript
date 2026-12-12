@@ -25,12 +25,12 @@ def make_plan(cluster):
     return screen, historical, candidate
 
 
-def previous_winner(runs):
+def previous_winner(runs, extra_trials=()):
     trials = (
         ("native-aiv0-a4046f5-r16", "a4046f56ed0f655555843d243a0d0634b031f1e4", "aiv0-native-mte"),
         ("native-full-route-06e781f-r17", "06e781f9849b04db13cb13a0935755d0f5f53b54", "full-route-native-mte"),
     )
-    for name, commit, label in trials:
+    for name, commit, label in trials + extra_trials:
         skew_file = runs / (name + "-skew") / "state.json"
         if not skew_file.is_file():
             continue
