@@ -154,7 +154,7 @@ from pathlib import Path
 folder, mode, node, *batches = sys.argv[1:]
 answer = {}
 for n, batch in enumerate(map(int,batches),1):
-    case = Path(folder)/f'case{n:03d}_bs{batch}_shared1'
+    case, = Path(folder).glob(f'case*_bs{batch}_shared1')
     group = {}
     for r in range(int(node)*8, int(node)*8+8):
         prefix = case/f'rank{r:04d}'
@@ -168,17 +168,27 @@ for n, batch in enumerate(map(int,batches),1):
             assert clocks['clock_align'] and clocks['timer']==0 and len(releases)==len(times)
             group[r]=[times,hashlib.sha256(json.dumps(releases).encode()).hexdigest()]
         else:
-            selected={'AIV_COMBINE_URMA_SEND','AIV_COMBINE_CQE_WAIT','AIV_COMBINE_MTE_DRAIN','AIV_FINAL_REDUCE_POLL','AIV_REDUCE_ISSUE','AIC_GMM2_WAIT','AIV_SWIGLU_TILE'}
+            selected={'AIV_COMBINE_URMA_SEND','AIV_COMBINE_CQE_WAIT','AIV_COMBINE_MTE_DRAIN','AIV_FINAL_REDUCE_POLL','AIV_REDUCE_ISSUE','AIC_GMM2_WAIT','AIV_SWIGLU_TILE','AIV_COMBINE_BLOCK'}
             lanes=defaultdict(float)
             starts=[]; ends=[]
+            rows=defaultdict(int); last={}; reduce_starts={}
             timer_csv=Path(str(prefix)+'_timer.csv')
             with (timer_csv.open(newline='') if timer_csv.exists() else gzip.open(str(timer_csv)+'.gz','rt',newline='')) as f:
                 for v in csv.DictReader(f):
                     family=v['family']; a=int(v['start_cycle']); b=int(v['end_cycle'])
                     if family=='KERNEL_TIMING': starts.append(a);ends.append(b)
                     if family in selected: lanes[(family,v['core'],v['lane'])]+=(b-a)/1000
+                    if family in ('AIV_DISPATCH_BLOCK','AIV_COMBINE_BLOCK'):
+                        rows[family]+=int(v.get('rows') or 0)
+                    if family in ('AIV_COMBINE_BLOCK','AIV_COMBINE_URMA_SEND','AIV_COMBINE_CQE_WAIT','AIC_GMM2_ISSUE','AIV_FINAL_REDUCE_POLL'):
+                        label=family+'-'+v['lane']
+                        last[label]=max(last.get(label,b),b)
+                        if family=='AIV_FINAL_REDUCE_POLL': reduce_starts[label]=max(reduce_starts.get(label,a),a)
             assert starts and ends
             group[r]={'rank':r,'span_us':(max(ends)-min(starts))/1000,'max_core_sum_us':{family:round(max((v for (f,_,_),v in lanes.items() if f==family),default=0),3) for family in sorted(selected)}}
+            group[r]['rows']=dict(rows)
+            group[r]['last_end_us']={label:round((b-min(starts))/1000,3) for label,b in last.items()}
+            group[r]['last_reduce_start_us']={label:round((a-min(starts))/1000,3) for label,a in reduce_starts.items()}
     answer[batch]=group
 print(json.dumps(answer))
 """
@@ -238,19 +248,38 @@ def summarize(kind, bs, outputs):
 def recover():
     for case in cfg["recover"]:
         state = json.loads((root/case["run"]/"state.json").read_text(encoding="utf-8"))
-        assert state["candidate"]==case["revision"]
+        assert state["candidate"]==case.get("run_revision",case["revision"])
+        if "source_run" in case:
+            source_state=json.loads((root/case["source_run"]/"state.json").read_text(encoding="utf-8"))
+            assert source_state["candidate"]==case["revision"]
         folder = "/tmp/dg-"+case["run"]+"/"+case["tag"]
+        bs=case["bs"]
+        if case.get("available_only"):
+            probe = """from pathlib import Path
+import re,sys,json
+folder=Path(sys.argv[1])
+found={}
+for batch in map(int,sys.argv[2:]):
+    files=list(folder.glob(f'case*_bs{batch}_shared1/rank*_timer.json*'))
+    found[batch]=len({f.name.split('_')[0] for f in files if f.stat().st_size})
+print(json.dumps(found))"""
+            cmd=shlex.join([cfg["python"],"-c",probe,folder,*map(str,bs)])
+            counts=[json.loads(v.strip().splitlines()[-1]) for v in checked("inventory",many(lambda i:run_node(i,docker(cmd),45)))]
+            bs=[b for b in bs if all(c.get(str(b))==8 for c in counts)]
+            if not bs:
+                st["timer"][case.get("label",case["revision"])]={}
+                continue
         def collect(i):
-            cmd=shlex.join([cfg["python"],"-c",COLLECT,folder,case["kind"],str(i),*map(str,case["bs"])])
+            cmd=shlex.join([cfg["python"],"-c",COLLECT,folder,case["kind"],str(i),*map(str,bs)])
             return run_node(i,docker(cmd),180)
         outputs=checked("read-"+case["tag"],many(collect))
         key = "latency_us" if case["kind"]=="latency" else "timer"
-        st[key][case["revision"]]=summarize(case["kind"],case["bs"],outputs)
-    result = {"verified_ranks":len(hosts)*8,"latency_us":st["latency_us"],"timer":st["timer"]}
+        st[key][case.get("label",case["revision"])]=summarize(case["kind"],bs,outputs)
+    result = {"ranks_per_completed_case":len(hosts)*8,"latency_us":st["latency_us"],"timer":st["timer"]}
     if "observe" in cfg:
         observed = json.loads((root/cfg["observe"]/"state.json").read_text(encoding="utf-8"))
         result["comparison"]={key:observed.get(key) for key in ("stage","detail","latency_us","correctness")}
-        result["comparison"]["timer"]={k:v for k,v in observed["timer"].items() if k in ("row20","historical-native-mte")}
+        result["comparison"]["timer"]={k:v for k,v in observed["timer"].items() if k in cfg.get("include_timers",("row20","historical-native-mte"))}
     record("complete")
     print(json.dumps(result,ensure_ascii=True))
 
