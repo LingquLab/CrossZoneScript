@@ -49,7 +49,7 @@ def main():
                 raise ValueError("expected a local suite")
             files = ["local_run.py","matrix.py","occupancy.py"]
             if campaign:
-                files.extend(["selected.py","campaign.py","batch50.py","mpi_rank.py"])
+                files.extend(["checkpoint.py","cluster_recovery.py","selected.py","campaign.py","batch50.py","mpi_rank.py"])
             for name in files:
                 execute(jump,nodes[0],["bash","-c",'set -e; cd "$1"; cat > "$2.new"; mv "$2.new" "$2"',"tilexr",base,name],data=(HERE/name).read_bytes())
             runner = r'''set -eo pipefail

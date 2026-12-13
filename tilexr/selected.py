@@ -12,9 +12,18 @@ def main():
     src, suite, selection, *options = sys.argv[1:]
     src = Path(src).resolve()
     ids = json.loads(Path(selection).read_text())
-    expected = set(ids)
     suite_main = entry(src,suite)
     out = Path(options[options.index("--output")+1])
+    checkpoints = {}
+    if "--dry-run" not in options:
+        from checkpoint import recover, attach
+        checkpoints = recover(src.parent, out.parent.parent, suite, ids)
+        ids = [cid for cid in ids if cid not in checkpoints]
+        (out.parent/"hardware-selection.json").write_text(json.dumps(ids))
+        if not ids:
+            attach(out,checkpoints)
+            return
+    expected = set(ids)
     if suite in CLUSTER:
         for cid in ids:
             options.extend(["--case",cid])
@@ -38,7 +47,11 @@ def main():
             return code
     subprocess.Popen = RankProcess
     sys.argv = [str(suite_main),*options]
-    runpy.run_path(str(suite_main),run_name="__main__")
+    try:
+        runpy.run_path(str(suite_main),run_name="__main__")
+    finally:
+        if checkpoints:
+            attach(out,checkpoints)
 
 
 if __name__=="__main__":
