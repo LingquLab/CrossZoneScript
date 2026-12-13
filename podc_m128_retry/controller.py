@@ -4,6 +4,8 @@ from datetime import datetime,timezone
 import json,math,pathlib,select,shlex,statistics,subprocess,sys,time
 ROOT=pathlib.Path(__file__).parent
 HOSTS=['7.248.102.'+str(n) for n in range(57,65)]
+RESOURCE_WAIT_SECONDS=600
+RESOURCE_POLL_SECONDS=10
 
 def ssh(host,source,timeout=30):
  p=subprocess.run(['ssh','-T','-o','BatchMode=yes','-o','UpdateHostKeys=no','-o','ConnectTimeout=8','root@'+host,'python3 -'],input=source,capture_output=True,text=True,timeout=timeout)
@@ -53,8 +55,8 @@ def acquire(argv):
    for p in clients:
     try:p.communicate(timeout=45)
     except subprocess.TimeoutExpired:p.terminate();p.communicate(timeout=10)
-  if time.monotonic()-started>=300:raise RuntimeError('Did not acquire all eight idle hosts within 300 seconds')
-  time.sleep(min(10,max(0,300-(time.monotonic()-started))))
+  if time.monotonic()-started>=RESOURCE_WAIT_SECONDS:raise RuntimeError(f'Did not acquire all eight idle hosts within {RESOURCE_WAIT_SECONDS} seconds')
+  time.sleep(min(RESOURCE_POLL_SECONDS,max(0,RESOURCE_WAIT_SECONDS-(time.monotonic()-started))))
 
 def collect(host,node,run_id):
  probe='''import json,pathlib
@@ -112,7 +114,7 @@ def main():
  if previous.is_file():
   old=json.loads(previous.read_text());assert old['stage']!='benchmark_running'
   history=ROOT/'state-history';history.mkdir(exist_ok=True);(history/(datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%S%fZ')+'-benchmark-state.json')).write_bytes(previous.read_bytes())
- state=dict(stage='benchmark_starting',pass_=False,commits=deployment['commits'],world=64,hosts=HOSTS,batch_sizes=[256,1024],topk=6,num_experts=384,hidden=5120,intermediate_hidden=2304,shared_experts=1,routing='balanced',dispatch_urma=False,combine_urma=True,combine_version='v0',clock_alignment=True,warmups=50,iterations=50,runtime_jit_compilation=False,source_modified=False,cases=[])
+ state=dict(stage='benchmark_starting',pass_=False,resource_wait_timeout_seconds=RESOURCE_WAIT_SECONDS,resource_poll_interval_seconds=RESOURCE_POLL_SECONDS,commits=deployment['commits'],world=64,hosts=HOSTS,batch_sizes=[256,1024],topk=6,num_experts=384,hidden=5120,intermediate_hidden=2304,shared_experts=1,routing='balanced',dispatch_urma=False,combine_urma=True,combine_version='v0',clock_alignment=True,warmups=50,iterations=50,runtime_jit_compilation=False,source_modified=False,cases=[])
  def save():state['observed_at_utc']=datetime.now(timezone.utc).isoformat();(ROOT/'benchmark-state.json').write_text(json.dumps(state,indent=2))
  save()
  try:
