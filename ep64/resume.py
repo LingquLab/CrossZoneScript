@@ -195,6 +195,9 @@ for n, batch in enumerate(map(int,batches),1):
             traffic = Path(str(prefix) + '_combine_traffic.json')
             if traffic.is_file():
                 group[r]['traffic'] = json.loads(traffic.read_text())
+            routes = Path(str(prefix) + '_tail_routes.json')
+            if routes.is_file():
+                group[r]['tail_routes'] = json.loads(routes.read_text())
             group[r]['last_end_us']={label:round((b-min(starts))/1000,3) for label,b in last.items()}
             group[r]['last_reduce_start_us']={label:round((a-min(starts))/1000,3) for label,a in reduce_starts.items()}
             trace=Path(str(prefix)+'_timer.json')
@@ -279,6 +282,21 @@ capture = '''
                             rank=rank, routing=args.routing, total_rows=total_rows, self_rows=self_rows,
                             row_bytes=2 * case.buffer.hidden)), encoding='utf-8')
 '''
+if sys.argv[3:] == ['tail-block']:
+    capture += '''
+                        import csv
+                        from collections import Counter
+                        by_block = {family: Counter() for family in ('AIV_DISPATCH_BLOCK', 'AIV_COMBINE_BLOCK')}
+                        with (trace_dir / f'rank{rank:04d}_timer.csv').open(newline='') as stream:
+                            for event in csv.DictReader(stream):
+                                if event['family'] in by_block:
+                                    by_block[event['family']][int(event['m_block'])] += int(event['rows'])
+                        actual_urma = case.buffer._combine_urma_rows.cpu()
+                        assert (actual_urma >= 0).all()
+                        (trace_dir / f'rank{rank:04d}_tail_routes.json').write_text(json.dumps(dict(
+                            dispatched=by_block['AIV_DISPATCH_BLOCK'], mte=by_block['AIV_COMBINE_BLOCK'],
+                            urma=int(actual_urma.sum()))), encoding='utf-8')
+'''
 Path(sys.argv[2]).write_text(driver.replace(anchor, anchor + capture), encoding='utf-8')
 """
 
@@ -292,6 +310,10 @@ def sample(kind, pct, bs, label=None, checkout=None, candidate_cache=None, kerne
     def worker(i):
         env = f"export MASTER_ADDR={q(hosts[0])} MASTER_PORT={int(cfg['master_port'])} WORLD_SIZE={len(hosts)} RANK={i} EP_DISABLE_BARRIER_PROFILING=0"
         env += " DG_JIT_CACHE_DIR=" + q(candidate_cache or remote + ("/jit-base" if pct is None else "/jit-candidate"))
+        if label in cfg.get("last_block_mte_percent", {}):
+            percent = cfg["last_block_mte_percent"][label]
+            assert percent in (0, 50, 100)
+            env += f" DG_LAST_BLOCK_MTE_PERCENT={percent}"
         args = worker_args(kind,pct,bs,output,routing)
         verify = ":"
         if kernel_sha256:
@@ -322,9 +344,10 @@ def sample(kind, pct, bs, label=None, checkout=None, candidate_cache=None, kerne
             driver_builder = TIMER_TRAFFIC_DRIVER
         if driver_builder is not None:
             # Keep __file__ next to the original driver's resources for spawned workers.
+            mode = " tail-block" if kind == "timer" and label in cfg.get("last_block_mte_percent", {}) else ""
             prepare_driver = "\n".join(["timer_driver=$(mktemp tests/ep64_traffic_XXXXXXXX.py)",
                                         """trap 'rm -f -- "$timer_driver"' EXIT""",
-                                        shlex.join([args[0], "-c", driver_builder, args[1]]) + ' "$timer_driver"'])
+                                        shlex.join([args[0], "-c", driver_builder, args[1]]) + ' "$timer_driver"' + mode])
             launch = q(args[0]) + ' "$timer_driver" ' + shlex.join(args[2:])
         command = "\n".join(["set -e","cd "+q(where),runtime_env,verify,env,"export PYTHONUNBUFFERED=1","mkdir -p "+q(output),prepare_driver,
                             "started=$(date +%s)",
@@ -374,6 +397,8 @@ def summarize(kind, bs, outputs, routing="balanced", require_traffic=False, prot
                 assert {v["timer_protocol"] for v in ranks.values()} == {protocol}, "Mismatched timer protocol"
             slow=max(ranks.values(),key=lambda v:v["span_us"])
             stats[b]={key:value for key,value in slow.items() if key not in ('aligned','traffic')}
+            if "tail_routes" in slow:
+                stats[b]["tail_routes"] = {rank: v["tail_routes"] for rank, v in ranks.items()}
             world=len(ranks)
             assert len({v['aligned']['reference'] for v in ranks.values()})==1
             mte_rows=sum(v['rows'].get('AIV_COMBINE_BLOCK',0) for v in ranks.values())
