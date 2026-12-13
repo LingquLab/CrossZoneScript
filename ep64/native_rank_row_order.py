@@ -1,0 +1,134 @@
+"""Measure BS128 rank-staggered sends and recover the aligned comparisons by batch size."""
+import argparse
+import json
+import os
+import shlex
+import sys
+from pathlib import Path
+
+import ready_tail_and_checkpoint as tail
+import split_prefix_validation as split
+from last_block_v0_sentinel import chunks_by_route
+from native_saved_tail import distribution, read
+from reduce_window import followup
+from r33_failed_workers import sample_log
+
+SHA = "d538e5f777992dfbf680a2909f709d3e0230d94f"
+RUN = "native-rank-row-order-d538e5f-r36"
+LABEL = "rank-staggered-native-mte"
+HEADER = "80ea755b4c710fca0735eb74110267410532d613d94e77db94b8d7e955c68952"
+ARCHIVE = "2cc654c4bc59392337910ba7855f2e3c30030cbbd5896180d24fb7a63b09b1a9"
+
+
+def make_plan(old):
+    assert (old["run"],old["candidate"],old["control_build"]["revision"],old["base"],old["aligned_split_revision"]) == (
+        tail.RUN+"-with-split-retry",tail.PURE,tail.MIXED,tail.BASE,split.SHA)
+    endpoints = {c["label"]:c for c in old["comparison"] if c["kind"] == "latency"}
+    assert set(endpoints) == {tail.V0,tail.N,tail.P,tail.M,tail.ALL,tail.SPLIT}
+    parent = endpoints[tail.N]
+    endpoints[LABEL] = dict(parent, label=LABEL, checkout="/tmp/dg-"+RUN+"-src",
+                            cache="/tmp/dg-"+RUN+"/jit-order", kernel_sha256=HEADER)
+    config = dict(old,run=RUN,candidate=SHA,candidate_archive_sha256=ARCHIVE,
+                  after_run=old["run"],reference_run=old["run"],source_revision=tail.PURE,
+                  after_terminal=["failed:comparison"],source_dir=RUN+"-src",master_port=39441,
+                  simd_headers={**old["simd_headers"],HEADER:old["simd_headers"][parent["kernel_sha256"]]})
+    for key in ("control_build","built_run","built_stage","stop_after_failed_cases"):
+        config.pop(key,None)
+    assert config["check_before_timing"] and config["stop_on_error"] is False
+    return config,endpoints
+
+
+def cases_for(endpoints,batch):
+    labels = [LABEL,tail.N,tail.V0,tail.SPLIT,tail.ALL,tail.P,tail.M] if batch == 128 else [
+        tail.SPLIT,tail.V0,tail.ALL,tail.N,tail.P,tail.M]
+    return [dict(endpoints[label],kind=kind,bs=[batch]) for kind in ("latency","timer") for label in labels]
+
+
+def record(plan,state,batch):
+    info = tail.report(state,[batch])
+    info.update(run=plan["run"],bs=batch,timer={},workers={},reference=state["correctness"])
+    roots = Path(os.environ["LOCALAPPDATA"]) / "MegaMoEBridge" / "runs"
+    b = str(batch)
+    for label,sizes in state["timer"].items():
+        f = sizes[b]["fleet"]
+        assert (f["byte_count_source"],f["nonself_payload_bytes"]) == ("expert_recv_count",batch*3870720)
+        if label in (LABEL,tail.N,tail.P):
+            assert f["mte_rows"] == f["payload_rows"] == batch*384
+        info["timer"][label] = {k:f[k] for k in ("first_send_to_kernel_end_us","nonself_payload_GBs_per_rank")}
+    if tail.V0 in state["timer"]:
+        tags = [k for k in (tail.V0,tail.ALL,tail.SPLIT) if k in state["timer"]]
+        info["last_block_512B_units"] = chunks_by_route(state,b,tags)
+    for key,workers in state.get("failures",{}).items():
+        grouped = {}
+        for w in workers:
+            path = roots/plan["run"]/(key.removeprefix("failed:")+"-"+str(w["node"])+".log")
+            log = sample_log(path)
+            sig = dict(rc=w["rc"],phase=log.get("phase",{}).get("phase"),signals=log.get("signals",[]),
+                       diagnostics=log.get("diagnostics",[])[:1])
+            grouped.setdefault(json.dumps(sig,sort_keys=True),[]).append(w["node"])
+        info["workers"][key] = [dict(nodes=nodes,**json.loads(sig)) for sig,nodes in grouped.items()]
+    print(json.dumps(info,separators=(",",":")),flush=True)
+    return info
+
+
+def sender_times(directory,plan,state):
+    import send_row_intervals
+    from reduce_stage_pairs import read_node
+    program = Path(send_row_intervals.__file__).read_text(encoding="utf-8")
+    sys.argv = [sys.argv[0],"--args-file",str(directory/(plan["run"]+".json"))]
+    import resume
+    result = {}
+    resume.client = None
+    try:
+        for label in (LABEL,tail.N):
+            if label not in state["timer"]:
+                continue
+            folder = json.dumps({label:resume.run_output+"/timer-"+label})
+            ranks = []
+            for node in range(8):
+                command = shlex.join(["nice","-n","19",plan["python"],"-c",program,str(node),folder,"--final-block","128"])
+                part, = read_node(resume,node,command)
+                assert set(map(int,part["128"])) == set(range(8*node,8*node+8))
+                ranks.extend(part["128"].values())
+            result[label] = {k:distribution([r["metrics"][k] for r in ranks]) for k in
+                             ("rank_span","submits","inter_row","previous_block_remaining","after_previous_to_first")}
+    finally:
+        if resume.client is not None:
+            resume.client.close()
+    print(json.dumps(dict(run=plan["run"],bs128_final_senders=result)),flush=True)
+
+
+def main(directory):
+    previous = "ep64-r34-r35-and-fixed-split-after-r33"
+    loc = directory.parents[2]/previous/"1"/"execution"
+    assert read(loc/"execution.json")["status"] == "EXITED"
+    old = read(loc/(tail.RUN+"-with-split-retry.json"))
+    plan,endpoints = make_plan(old)
+    plan.update(bs=[128],comparison=cases_for(endpoints,128))
+    first = tail.measure(directory,plan)
+    summaries = [record(plan,first,128)]
+    def phase(name,cases,port,batch):
+        conf = followup(plan,name,cases,port)
+        conf.update(bs=[batch],built_stage=first["stage"],after_terminal=[first["stage"]])
+        result = tail.measure(directory,conf)
+        summaries.append(record(conf,result,batch))
+        return result
+    small = phase("bs64",cases_for(endpoints,64),39442,64)
+    for batch,forward,port in ((128,first,39443),(64,small,39444)):
+        labels = [c["label"] for c in cases_for(endpoints,batch) if c["kind"]=="latency" and c["label"] in forward["latency_us"]]
+        if tail.V0 in labels and len(labels)>1:
+            phase("reverse-"+str(batch),[dict(endpoints[k],kind="latency",bs=[batch]) for k in reversed(labels)],port,batch)
+    if LABEL in first["latency_us"]:
+        phase("skew",[dict(endpoints[k],kind="check",routing="skew",bs=[128]) for k in (tail.N,LABEL)],39445,128)
+    if first["timer"]:
+        sender_times(directory,plan,first)
+    failed = {s["run"]:s["failed"] for s in summaries if s["failed"]}
+    if failed:
+        print(json.dumps(dict(candidate=SHA,failed=failed,archives=[s["run"] for s in summaries])),file=sys.stderr)
+        raise SystemExit(1)
+
+
+if __name__ == "__main__":
+    p = argparse.ArgumentParser()
+    p.add_argument("--args-file",type=Path,required=True)
+    main(p.parse_args().args_file.parent)

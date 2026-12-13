@@ -171,9 +171,9 @@ def final_block(rows, events, batch):
     return dict(metrics=metrics, lane_leads=lane_leads, all_gaps=all_gaps)
 
 
-def final_block_nodes(node,folder):
+def final_block_nodes(node,folder,batches=(64,128)):
     result = {}
-    for batch in (64,128):
+    for batch in batches:
         case, = Path(folder).glob(f"case*_bs{batch}_shared1")
         result[batch] = {}
         for rank in range(8*node,8*node+8):
@@ -245,8 +245,10 @@ def summarize(nodes, tag, prefetch_enabled, batch_size=64):
 
 if __name__ == "__main__":
     node, folders = int(sys.argv[1]), json.loads(sys.argv[2])
-    if sys.argv[3:] == ["--final-block"]:
-        result = final_block_nodes(node,folders["native-mte-512"])
+    if sys.argv[3:4] == ["--final-block"]:
+        batches = tuple(map(int,sys.argv[4:])) or (64,128)
+        assert set(batches) <= {64,128} and len(folders) == 1
+        result = final_block_nodes(node,next(iter(folders.values())),batches)
     elif sys.argv[3:] == ["--rank-tail"]:
         result = slow_senders(node, folders)
     else:
