@@ -18,7 +18,7 @@ def main():
     destination.mkdir(parents=True, exist_ok=False)
     windows = Path(os.environ.get('WINDIR', 'C:/Windows'))/'System32/OpenSSH/scp.exe'
     scp = str(windows) if windows.exists() else shutil.which('scp')
-    source = (f'root@90.90.93.184:/root/ubx-ep16-urma-{revision[:12]}/'
+    source = (f'root@90.90.93.79:/root/ubx-ep16-urma-{revision[:12]}/'
               f'operator-head-{trial}/groups4-bs512/rank*.jsonl.trace.jsonl')
     result = subprocess.run([scp, '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=12',
         '-o', 'StrictHostKeyChecking=yes', '-X', 'buffer=16384', '-X', 'nrequests=1',

@@ -1,4 +1,4 @@
-"""Reboot explicitly authorized server184 once and confirm a new boot before testing.
+"""Reboot explicitly authorized server79 once and confirm a new boot before testing.
 
 Keep a green-local journal so an interrupted reboot is inspected instead of replayed.
 Only query recovery state; device resets and unrelated cleanup are not performed.
@@ -14,7 +14,7 @@ import subprocess
 import time
 
 IDENTITY = '''import json,os,pathlib,socket
-assert os.geteuid()==0
+assert os.geteuid()==0 and socket.gethostname()=='root-79'
 print(json.dumps({'hostname':socket.gethostname(),'boot_id':pathlib.Path('/proc/sys/kernel/random/boot_id').read_text().strip(),'uptime_seconds':float(pathlib.Path('/proc/uptime').read_text().split()[0])}))
 '''
 
@@ -23,9 +23,9 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--args-file', required=True)
     args = json.loads(Path(parser.parse_args().args_file).read_text(encoding='utf-8'))
-    assert args['host'] == 'root@90.90.93.184'
+    assert args['host'] == 'root@90.90.93.79'
     request = args['request_id']
-    assert re.fullmatch('server184-head-cq-reboot-[1-9][0-9]*', request)
+    assert re.fullmatch('server79-head-cq-reboot-[1-9][0-9]*', request)
     journal = Path(request+'.green.json')
     assert not journal.exists(), 'reboot journal exists; inspect boot ID rather than replaying reboot'
     windows = Path(os.environ.get('WINDIR', 'C:/Windows'))/'System32/OpenSSH/ssh.exe'

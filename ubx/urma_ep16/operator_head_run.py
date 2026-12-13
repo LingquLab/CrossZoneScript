@@ -11,9 +11,9 @@ import subprocess
 REMOTE = r'''
 set -eo pipefail
 root=__ROOT__
-source /usr/local/Ascend/cann-9.3.0/set_env.sh
+source /usr/local/Ascend/cann-9.2.T101/set_env.sh
 export LD_LIBRARY_PATH="$root/runtime-install/lib:$root/runtime-install/lib64:$LD_LIBRARY_PATH"
-export TILEXR_UDMA_ROOTINFO_PATH=/root/ubx-ep16-urma-11ef6f3eb3a9/sgl-probe-topology/same_zone_across_4p-rootinfo.json
+export TILEXR_UDMA_ROOTINFO_PATH=/root/ubx-ep16-urma-79-topology/same_zone_across_4p-rootinfo.json
 test -r "$TILEXR_UDMA_ROOTINFO_PATH"
 test -x "$root/dispatch-build/ubx_operator_head"
 test -r "$root/dispatch-build/ubx_operator_head.o"
@@ -27,7 +27,7 @@ for kind in ('ctx','qp'):
  assert r.returncode==0,'RDMA occupancy query failed: '+kind
  assert not [x for x in json.loads(r.stdout) if int(x.get('pid',0))>0 and str(x.get('ifname',x.get('dev','hrn5_'))).startswith('hrn5_')],'RDMA occupied: '+kind
 CHECK
-python3 "$root/source/dispatch/dispatch-release/tests/hardware/run_operator_head.py" --worker "$root/dispatch-build/ubx_operator_head" --kernel "$root/dispatch-build/ubx_operator_head.o" --fixture /root/ubx-ep16-urma-810350bb2a90/fixtures/ep16/bs512/expert_ids.bin --output "$root/operator-head-__TRIAL__" --timeout 1800 > "$root/operator-head-__TRIAL__-run.log" 2>&1
+python3 "$root/source/dispatch/dispatch-release/tests/hardware/run_operator_head.py" --worker "$root/dispatch-build/ubx_operator_head" --kernel "$root/dispatch-build/ubx_operator_head.o" --fixture "$root/fixtures/ep16/bs512/expert_ids.bin" --bs 512 --rounds 61 --warmup 10 --output "$root/operator-head-__TRIAL__" --timeout 1800 > "$root/operator-head-__TRIAL__-run.log" 2>&1
 '''
 
 
@@ -41,7 +41,7 @@ def main():
  win=Path(os.environ.get('WINDIR','C:/Windows'))/'System32/OpenSSH/ssh.exe'
  ssh=str(win) if win.exists() else shutil.which('ssh')
  def call(command,payload=None,timeout=2100):
-  return subprocess.run([ssh,'-o','BatchMode=yes','-o','ConnectTimeout=12','-o','StrictHostKeyChecking=yes','root@90.90.93.184',shlex.join(command)],input=payload,capture_output=True,timeout=timeout)
+  return subprocess.run([ssh,'-o','BatchMode=yes','-o','ConnectTimeout=12','-o','StrictHostKeyChecking=yes','root@90.90.93.79',shlex.join(command)],input=payload,capture_output=True,timeout=timeout)
  run=None
  if not saved_only:
   script=REMOTE.replace('__ROOT__',shlex.quote(root)).replace('__TRIAL__',trial)
