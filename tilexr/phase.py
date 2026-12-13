@@ -31,7 +31,7 @@ while True:
 """
 
 
-def main():
+def main(retest_case=None):
     args, nodes = inputs()
     info = json.loads((SESSION/"build.json").read_text())
     if info["revision"] != REV or info["shared_nodes"] != 8:
@@ -61,7 +61,8 @@ export PATH="/usr/local/mpi/bin:$PATH" LD_LIBRARY_PATH="/usr/local/mpi/lib:$LD_L
 chmod 700 mpi_rank.py
 exec python3 -u "$@"'''
             script = "campaign.py" if campaign else "local_run.py"
-            rows = execute(jump,nodes[0],["timeout","85400","bash","-c",runner,"tilexr",base,script,*suites], timeout=85500)
+            selection = ["--retest-case", retest_case] if campaign and retest_case else suites
+            rows = execute(jump,nodes[0],["timeout","85400","bash","-c",runner,"tilexr",base,script,*selection], timeout=85500)
         if not rows:
             raise RuntimeError("no benchmark status returned")
         print(rows[-1])

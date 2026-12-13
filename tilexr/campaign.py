@@ -1,5 +1,6 @@
 """Schedule the remaining T1–T9 cases in durable batches of fifty."""
 from concurrent.futures import ThreadPoolExecutor
+import argparse
 import csv
 import fcntl
 import hashlib
@@ -31,6 +32,18 @@ def launcher_terminated(path):
         stream.seek(max(0, path.stat().st_size - 65536))
         tail = stream.read()
     return bool(re.search(rb"\b(?:SIGTERM|SIGKILL|KILLED BY SIGNAL\s*:?\s*(?:9|15))\b", tail, re.I))
+
+
+def cluster_worker_status(folder):
+    launches = [*folder.glob("batch-*/launcher.log"), *folder.glob("*/performance/launcher.log")]
+    if not launches:
+        return {}, False
+    last = max(launches, key=lambda path: path.stat().st_mtime_ns)
+    codes = {path.stem: int(path.read_text()) for path in last.parent.glob("worker-*.exit")}
+    signal_codes = {-9, -15, 137, 143}
+    failed = set(codes.values()) - {0}
+    interrupted = not (failed - signal_codes) and (bool(failed) or launcher_terminated(last))
+    return codes, interrupted
 
 
 def restore_cooldown(state):
@@ -166,6 +179,13 @@ def run_piece(suite, ids, attempt, number, config, state):
     killed=by_signal or worker.returncode in (-9,137,-15,143) or any(c in (-9,137,-15,143) for c in codes.values())
     if worker.returncode and not killed:
         killed = launcher_terminated(log)
+    if suite in CLUSTER and worker.returncode:
+        cluster_codes, cluster_killed = cluster_worker_status(folder)
+        codes.update(cluster_codes)
+        if set(cluster_codes.values()) - {0, -9, -15, 137, 143}:
+            killed = False
+        else:
+            killed = killed or cluster_killed
     new=[cid for cid in ids if output_ok(folder,cid,world)]
     for cid in new:
         if cid not in state["passed"]:
@@ -182,6 +202,9 @@ def run_piece(suite, ids, attempt, number, config, state):
 
 
 def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--retest-case")
+    retest_case = parser.parse_args().retest_case
     SERIES.mkdir(exist_ok=True)
     lock=(OUT/"scheduler.lock").open("a")
     fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
@@ -199,6 +222,8 @@ def main():
         plan=make_batches(SRC,state["passed"])
         save(plan_file,plan)
     plan=json.loads(plan_file.read_text())
+    if retest_case and not any(row["id"] == retest_case for batch in plan for row in batch):
+        raise ValueError("retest case is outside the campaign plan")
     for number,rows in enumerate(plan,1):
         if all(row["id"] in state["passed"] for row in rows):
             continue
@@ -217,11 +242,11 @@ def main():
                 attempt.mkdir()
                 state["active"]=number
                 save(STATE,state)
-                ok,killed=run_piece(suite,pending,attempt,number,config,state)
+                selection = [retest_case] if retest_case in pending else pending
+                ok,killed=run_piece(suite,selection,attempt,number,config,state)
                 state.update(active=None,next_check=time.time()+(900 if killed else 0))
                 save(STATE,state)
-                if ok: break
-                if not killed:
+                if not ok and not killed:
                     raise RuntimeError(f"{suite} failed in batch {number}; evidence {attempt}")
         save(directory/"complete.json",{"ids":[r["id"] for r in rows],"passed":len(state["passed"])})
         state["next_check"]=time.time()+60

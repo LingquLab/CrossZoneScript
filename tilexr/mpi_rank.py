@@ -4,9 +4,11 @@ import base64
 import json
 import os
 from pathlib import Path
+import runpy
 import socket
 import subprocess
 import sys
+import time
 
 BASE = Path(__file__).resolve().parent
 MPI = "/usr/local/mpi/bin/mpirun"
@@ -44,7 +46,60 @@ def worker(command):
     env.update(fields, TILEXR_CLOCK_TRANSPORT="mte", TILEXR_UDMA_ATTACH_EXISTING_RA="1",
                TMPDIR=str(BASE/"tmp"), PYTHONDONTWRITEBYTECODE="1")
     shell = 'source /usr/local/Ascend/cann-9.2.0/set_env.sh >/dev/null 2>&1; exec python3 "$@"'
+    if Path(path).resolve() == COMMON/"cluster_bench.py":
+        path, arguments = str(Path(__file__).resolve()), ["cluster-worker", *arguments]
     os.execvpe("bash", ["bash","-c",shell,"tilexr",path,*arguments], env)
+
+
+def cluster_worker(arguments):
+    script = COMMON / "cluster_bench.py"
+    rank = int(os.environ["OMPI_COMM_WORLD_RANK"])
+    receipt = Path(arguments[-1]).parent / f"worker-{rank}.exit"
+    sys.path.insert(0, str(COMMON))
+    sys.argv = [str(script), *arguments]
+    status = 1
+    try:
+        runpy.run_path(str(script), run_name="__main__")
+        status = 0
+    except SystemExit as exc:
+        if exc.code is None:
+            status = 0
+        elif isinstance(exc.code, int):
+            status = exc.code
+        else:
+            print(exc.code, file=sys.stderr, flush=True)
+    finally:
+        tmp = receipt.with_suffix(".tmp")
+        tmp.write_text(str(status))
+        tmp.replace(receipt)
+    return 128 - status if status < 0 else status
+
+
+def check_cluster_outputs(document):
+    run = json.loads(document.read_text())
+    directories = [Path(item["perf_dir"]) for item in run["cases"]] if "cases" in run else [document.parent]
+    ranks = range(run["world"])
+    pending = {path / f"rank-{rank}" / "stdout.log" for path in directories for rank in ranks}
+    missing_ranks = set(ranks)
+    deadline = time.monotonic() + 60
+    while True:
+        for rank in sorted(missing_ranks):
+            receipt = document.parent / f"worker-{rank}.exit"
+            try:
+                status = int(receipt.read_text())
+            except FileNotFoundError:
+                continue
+            if status:
+                raise RuntimeError(f"cluster worker {rank} exited with status {status}")
+            missing_ranks.remove(rank)
+        pending = {path for path in pending if not path.is_file()}
+        if not missing_ranks and not pending:
+            return
+        if time.monotonic() >= deadline:
+            first = str(min(pending)) if pending else "none"
+            raise RuntimeError(f"after MPI exit, missing worker exits={sorted(missing_ranks)}, "
+                               f"missing rank logs={len(pending)}, first={first}")
+        time.sleep(1)
 
 
 def launch(command):
@@ -72,8 +127,14 @@ def main(argv):
     if window is not None:
         extra["TILEXR_CLOCK_DRIFT_WINDOW_US"] = window
     encoded = base64.urlsafe_b64encode(json.dumps(extra).encode()).decode()
-    return launch([encoded, *argv[idx+1:]])
+    command = argv[idx+1:]
+    status = launch([encoded, *command])
+    if not status and Path(command[0]).resolve() == COMMON / "cluster_bench.py":
+        check_cluster_outputs(Path(command[-1]))
+    return 128 - status if status < 0 else status
 
 
 if __name__ == "__main__":
+    if sys.argv[1:2] == ["cluster-worker"]:
+        sys.exit(cluster_worker(sys.argv[2:]))
     sys.exit(main(sys.argv[1:]))
