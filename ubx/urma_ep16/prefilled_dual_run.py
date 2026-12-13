@@ -1,0 +1,61 @@
+"""Run pinned concurrent URMA/RDMA with 15% cross-token offload after occupancy checks."""
+import argparse
+import json
+import os
+from pathlib import Path
+import shlex
+import shutil
+import subprocess
+
+REVISION = 'f5d77b3c69e1624db734ead262df4c9aef0775eb'
+ROOT = '/root/ubx-ep16-urma-'+REVISION[:12]
+REMOTE = r'''
+set -eo pipefail
+root=__ROOT__
+source /usr/local/Ascend/cann-9.3.0/set_env.sh
+export LD_LIBRARY_PATH="$root/runtime-install/lib:$root/runtime-install/lib64:$LD_LIBRARY_PATH"
+python3 - <<'CHECK'
+import json,subprocess,re
+for device in range(16):
+ r=subprocess.run(['npu-smi','info','-t','proc-mem','-i',str(device)],capture_output=True,text=True,timeout=15)
+ assert r.returncode==0 and 'No process in device' in r.stdout and not re.search(r'Process id\s*:',r.stdout,re.I), 'NPU busy or unknown: '+str(device)
+for kind in ('ctx','qp'):
+ r=subprocess.run(['rdma','-j','resource','show',kind],capture_output=True,text=True,timeout=15)
+ assert r.returncode==0, 'RDMA occupancy query failed: '+kind
+ rows=json.loads(r.stdout)
+ busy=[x for x in rows if int(x.get('pid',0))>0 and str(x.get('ifname',x.get('dev','hrn5_'))).startswith('hrn5_')]
+ assert not busy,'RDMA resources have process owners: '+kind
+CHECK
+python3 "$root/source/dispatch/dispatch-release/tests/hardware/run_prefilled_dual.py" --worker "$root/dispatch-build/ubx_prefilled_dual" --kernel "$root/dispatch-build/ubx_prefilled_dual.o" --fixture /root/ubx-ep16-urma-810350bb2a90/fixtures/ep16/bs512/expert_ids.bin --output "$root/prefilled-dual15-trial1" --timeout 1800 > "$root/prefilled-dual15-trial1-run.log" 2>&1
+'''
+
+
+def main():
+ p=argparse.ArgumentParser();p.add_argument('--args-file',required=True);p.parse_args()
+ win=Path(os.environ.get('WINDIR','C:/Windows'))/'System32/OpenSSH/ssh.exe'
+ ssh=str(win) if win.exists() else shutil.which('ssh')
+ def call(command,payload=None,timeout=2100):
+  return subprocess.run([ssh,'-o','BatchMode=yes','-o','ConnectTimeout=12','-o','StrictHostKeyChecking=yes','root@90.90.93.184',shlex.join(command)],input=payload,capture_output=True,timeout=timeout)
+ run=call(['bash','-s'],REMOTE.replace('__ROOT__',shlex.quote(ROOT)).encode())
+ Path('prefilled-dual15-run.green.log').write_bytes(run.stdout+run.stderr)
+ query=r'''import json,pathlib,re
+root=pathlib.Path('__ROOT__'); run=root/'prefilled-dual15-trial1'; p=run/'summary.json'
+if p.exists():
+ s=json.loads(p.read_text());s['ranks']={k:{n:v for n,v in g.items() if n in ('urma','rdma','all','mean_doorbell_skew_us','max_doorbell_skew_us','mean_overlap_us')} for k,g in s['ranks'].items()};out={'summary':s}
+else:
+ logs={}
+ for p in [root/'prefilled-dual15-trial1-run.log',*run.glob('rank*.log')]:
+  if p.is_file():
+   lines=p.read_text(errors='replace').splitlines();hits=[x[-300:] for x in lines if re.search('error|fail|invalid|timeout|mismatch|requires',x,re.I)]
+   logs[p.name]=hits[-5:] or lines[-3:]
+ out={'summary':None,'logs':logs,'round_records':{p.name:len(p.read_text().splitlines()) for p in run.glob('rank*.jsonl')}}
+out['evidence']=str(run);print(json.dumps(out))
+'''
+ saved=call(['python3','-c',query.replace('__ROOT__',ROOT)],timeout=60);assert saved.returncode==0
+ row=json.loads(saved.stdout);row.update(remote_exit=run.returncode,revision=REVISION)
+ if run.returncode and not (row.get('logs') or {}):row['launch_error']=(run.stdout+run.stderr).decode(errors='replace')[-1200:]
+ text=json.dumps(row);assert len(text.encode())<24000;print(text)
+ raise SystemExit(0 if run.returncode==0 and row['summary'] else 10)
+
+
+if __name__=='__main__':main()
