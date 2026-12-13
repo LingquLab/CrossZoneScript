@@ -39,7 +39,8 @@ def main():
  root='/root/ubx-ep16-urma-'+args['revision'][:12]
  result=remote(args['host'],['python3','-',root,args['trial']],QUERY.encode(),timeout=120)
  Path('operator-full-failure.green.log').write_bytes(result.stdout+result.stderr)
- assert result.returncode==0,'failed evidence read; local log retained'
+ if result.returncode:
+  print(json.dumps({'evidence_read':False,'remote_exit':result.returncode,'diagnostic':result.stderr.decode(errors='replace')[-1600:]}));return
  print(result.stdout.decode().strip())
 
 if __name__=='__main__':main()
