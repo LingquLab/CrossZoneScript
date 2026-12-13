@@ -7,7 +7,7 @@ import shlex
 import shutil
 import subprocess
 
-REVISION = '971a18647236e8fb4d4915887a1a599d6c8d04bc'
+REVISION = '618d8dd95259842acfbb10827df9b191c4d62355'
 ROOT = '/root/ubx-ep16-urma-'+REVISION[:12]
 REMOTE = r'''
 set -eo pipefail
