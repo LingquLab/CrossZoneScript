@@ -123,7 +123,7 @@ def analyze_first_doorbell(events):
         previous=max((e['ts']+e['dur'] for e in nda),default=None)
         drains=[e['ts']+e['dur'] for e in spans if e['name']=='local_sender_completion_wait']
         reclaims=[e['ts']+e['dur'] for e in spans if e['name']=='urma_owner_reclaim']
-        forwarding=[e['ts'] for e in spans if e['name']=='urma_control_build']
+        forwarding=[e['ts'] for e in spans if e['name']=='urma_control_bitmap_issue']
         assert drains and reclaims and forwarding and max(reclaims)<=min(forwarding)+1e-6,dict(track=key,drains=drains,reclaim_first=min(reclaims,default=None))
         stages=[dict(name=e['name'],duration_us=e['dur']) for e in spans
                 if e['name'] in ('urma_source_descriptors','urma_source_metadata','urma_owner_init','urma_first_wqe_encode')]
