@@ -5,7 +5,7 @@ from transport import WORK,ROOT,COMMITS,jump
 
 def main():
  state=json.loads((WORK/'prepare-state.json').read_text(encoding='utf-8'));assert state['pass_'] and state['commits']==COMMITS
- scripts=['worker.py','request_abort.py','profile_analysis.py','launch.py','lease.py','occupancy.py','ownership_guard.py','verify_server.py','cache_tools.py','extract_prepared.py','deploy_host.py']
+ scripts=['worker.py','request_abort.py','measurement_finished.py','profile_analysis.py','launch.py','lease.py','occupancy.py','ownership_guard.py','verify_server.py','cache_tools.py','extract_prepared.py','deploy_host.py']
  here=Path(__file__).parent
  payloads={name:(here/name).read_bytes() for name in scripts+['controller.py','deploy_bastion.py']}
  cfg=dict(commits=COMMITS,builds=state['build_result']['branches'],script_hashes={name:hashlib.sha256(payloads[name]).hexdigest() for name in scripts})

@@ -11,6 +11,7 @@ def main():
  assert branch in ('faststart',) and bs in ('256','512','1024') and mode in ('baseline',) and node in tuple(map(str,range(8)))
  assert all(c.isalnum() or c in '-_' for c in run_id) and 1024<int(port)<65536
  cmd=['docker','exec','deepep_test','bash','-c','. /usr/local/Ascend/cann-9.3.0.P257/set_env.sh >/dev/null 2>&1 && exec python3 '+shlex.join([str(ROOT/'launch.py'),branch,bs,mode,run_id,node,port])]
+ completion_cmd=['docker','exec','deepep_test','python3',str(ROOT/'measurement_finished.py'),run_id,node,branch,bs]
  abort_cmd=['docker','exec','-i','deepep_test','python3',str(ROOT/'request_abort.py'),run_id]
  with open('/tmp/megamoe-eight-npu.lock','a') as lock:
   try:fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
@@ -29,12 +30,20 @@ def main():
   print('LEASE_READY',flush=True)
   if not select.select([sys.stdin],[],[],40)[0] or sys.stdin.readline().strip()!='RUN':return 75
   output=ROOT/'results'/run_id;output.mkdir(parents=True,exist_ok=True)
-  observations=[];began=time.monotonic()
+  observations=[];began=time.monotonic();measurement_finished=False
   with (output/('host-node'+node+'.log')).open('w') as stream:
    p=subprocess.Popen(cmd,stdout=stream,stderr=subprocess.STDOUT)
    while True:
     try:p.wait(timeout=5);break
     except subprocess.TimeoutExpired:pass
+    if not measurement_finished:
+     completion=subprocess.run(completion_cmd,capture_output=True,text=True,timeout=15)
+     measurement_finished=completion.returncode==0 and json.loads(completion.stdout).get('measurement_finished') is True
+     if measurement_finished:
+      observations.append(dict(observed_at_utc=datetime.now(timezone.utc).isoformat(),phase='measurement_complete_waiting_for_teardown'))
+      (output/('host-node'+node+'-ownership-monitor.json')).write_text(json.dumps(observations,indent=2))
+    # External work arriving after verified measurements cannot invalidate their Events.
+    if measurement_finished and time.monotonic()-began<=630:continue
     status=inspect_devices();guard=inspect_ownership(status,ROOT,run_id)
     observed=dict(observed_at_utc=datetime.now(timezone.utc).isoformat(),counts=status['counts'],**guard)
     observations.append(observed)
