@@ -66,6 +66,10 @@ else:
   if hits:logs[str(f.relative_to(root))]=list(dict.fromkeys(hits[:4]+hits[-3:]))
  out['logs']=dict(list(logs.items())[:17])
  out['round_records']={str(f.relative_to(run)):len(f.read_text().splitlines()) for f in run.rglob('rank*.jsonl') if 'trace' not in f.name}
+ out['failure_samples']=[]
+ for f in sorted(run.rglob('rank0.jsonl.failure.json')):
+  d=json.loads(f.read_text());out['failure_samples'].append(dict(file=str(f.relative_to(run)),phase=d['phase'],rank=d['rank'],round=d['round'],core_words=d['core_words'][:2]+d['core_words'][-1:],queue_words=d['queue_words'][:6]+d['queue_words'][-2:]))
+
 print(json.dumps(out))
 '''
  saved=call(['python3','-c',query.replace('__ROOT__',root).replace('__TRIAL__',trial)],timeout=90)
