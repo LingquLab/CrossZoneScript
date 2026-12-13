@@ -1,4 +1,4 @@
-"""Recover stage and error evidence from the four failed R33 cases."""
+"""Recover stage and worker evidence for the R33 or R34/R35 comparison."""
 import argparse
 import json
 import os
@@ -73,24 +73,32 @@ def probe(root,tags):
     return dict(cases=samples,tmp_free_mib=shutil.disk_usage(root if root.exists() else root.parent).free//2**20)
 
 
-def collect(directory):
-    from native_domain_half import LABEL,RUN,SHA
+def collect(directory, trial="r33"):
+    import native_domain_half as half
     from last_block_v0_sentinel import NATIVE
     from native_saved_tail import BASE,read
     from reduce_stage_pairs import read_node
-    task = "ep64-native-domain-half-37673ef-r33"
+    if trial == "r34-r35":
+        import ready_tail_and_checkpoint as tail
+        run, sha, control = tail.RUN, tail.PURE, tail.MIXED
+        identities = dict(pure=sha,pure_parent=NATIVE,hybrid=control,hybrid_parent=tail.OLD_SHA)
+        tags = ["latency-"+c for c in (tail.V0,tail.N,tail.P,tail.ALL,tail.M)]
+    else:
+        run, sha, control = half.RUN, half.SHA, NATIVE
+        identities = dict(candidate=sha,parent=control)
+        tags = ["latency-upstream-v0","latency-"+half.LABEL,"latency-native-mte-512","check-skew-domain-half"]
+    task = "ep64-" + run
     location = directory.parents[2] / task / "1" / "execution"
     assert read(location/"execution.json")["status"] == "EXITED"
-    manifest = location / (RUN+".json")
+    manifest = location / (run+".json")
     plan = read(manifest)
-    assert (plan["run"],plan["candidate"],plan["base"],plan["control_build"]["revision"]) == (RUN,SHA,BASE,NATIVE)
+    assert (plan["run"],plan["candidate"],plan["base"],plan["control_build"]["revision"]) == (run,sha,BASE,control)
     roots = Path(os.environ["LOCALAPPDATA"]) / "MegaMoEBridge" / "runs"
-    saved = roots / RUN
+    saved = roots / run
     state = read(saved / "state.json")
-    assert (state["candidate"],state["base"],state["stage"]) == (SHA,BASE,"failed:comparison")
-    tags = ("latency-upstream-v0","latency-"+LABEL,"latency-native-mte-512","check-skew-domain-half")
+    assert (state["candidate"],state["base"],state["stage"]) == (sha,BASE,"failed:comparison")
     assert set(state["failures"]) == {"failed:"+tag for tag in tags}
-    result = {"run":RUN,"candidate":SHA,"parent":NATIVE,"urma":BASE,"failures":{},"nodes":{}}
+    result = dict(run=run,urma=BASE,failures={},nodes={},**identities)
     for tag in tags:
         result["failures"][tag] = {entry["node"]:dict(rc=entry["rc"],saved=sample_log(saved/f"{tag}-{entry['node']}.log"))
                                    for entry in state["failures"]["failed:"+tag]}
@@ -119,6 +127,15 @@ def collect(directory):
             groups.setdefault(encoded,[]).append(node)
         result["failures"][tag] = [dict(nodes=nodes,**json.loads(encoded)) for encoded,nodes in groups.items()]
     result["nodes"] = {node:{k:v for k,v in r.items() if k!="cases"} for node,r in result["nodes"].items()}
+    if trial == "r34-r35":
+        retry = roots / (half.RUN+"-retry-143") / "state.json"
+        if retry.is_file():
+            current = read(retry)
+            assert (current["candidate"],current["base"]) == (half.SHA,BASE)
+            result["r33_retry"] = dict(stage=current["stage"], baseline=current["latency_us"].get(tail.V0),
+                                       reference=current["correctness"].get(tail.V0))
+        else:
+            result["r33_retry"] = dict(state_available=False)
     return result
 
 
@@ -128,5 +145,10 @@ if __name__ == "__main__":
     parser.add_argument("--root",type=Path)
     parser.add_argument("--cases",nargs="+")
     args = parser.parse_args()
-    result = probe(args.root,args.cases) if args.root is not None else collect(args.args_file.parent)
+    if args.root is not None:
+        result = probe(args.root,args.cases)
+    else:
+        trial = json.loads(args.args_file.read_text(encoding="utf-8-sig")).get("trial","r33")
+        assert trial in ("r33","r34-r35")
+        result = collect(args.args_file.parent,trial)
     print(json.dumps(result,separators=(",",":")))

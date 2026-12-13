@@ -143,6 +143,15 @@ def main(directory):
             result["qualification"] = dict(measurements=report(qual,[32,64,128]),reference=qual["correctness"])
     print(json.dumps(result,separators=(",",":")),flush=True)
     print(json.dumps(dict(run=RUN,tail_timing=ranked_tails(plan,directory/(RUN+".json"),first)),separators=(",",":")))
+    phases = {"forward": forward}
+    if "reverse" in result:
+        phases["reverse"] = result["reverse"]
+    if "qualification" in result:
+        phases["qualification"] = result["qualification"]["measurements"]
+    failed = {name:phase["failed"] for name,phase in phases.items() if phase["stage"] != "complete"}
+    if failed:
+        print(json.dumps(dict(run=RUN,pure=PURE,hybrid=MIXED,failed=failed)), file=sys.stderr)
+        raise SystemExit(1)
 
 
 if __name__ == "__main__":
