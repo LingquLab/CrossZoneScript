@@ -12,7 +12,7 @@ BASE = Path(__file__).resolve().parent
 MPI = "/usr/local/mpi/bin/mpirun"
 COMMON = BASE/"src/tests/moonep_combine_ht/perf_suite/common"
 ALLOWED_ENV = {"TILEXR_COMM_ID", "TILEXR_ENABLE_UDMA", "TILEXR_UDMA_SHARED_QP_COUNT",
-               "TILEXR_UDMA_SHARED_QP_SIX_PORT_COUNT"}
+               "TILEXR_UDMA_SHARED_QP_SIX_PORT_COUNT", "TILEXR_CLOCK_DRIFT_WINDOW_US"}
 
 
 def placement():
@@ -68,6 +68,9 @@ def main(argv):
         raise ValueError("expected an eight-node EP64 launch")
     idx = next(i for i, val in enumerate(argv) if Path(val).name.startswith("python"))
     extra = dict(argv[j+1].split("=",1) for j in range(idx) if argv[j]=="-x")
+    window = os.environ.get("TILEXR_CLOCK_DRIFT_WINDOW_US")
+    if window is not None:
+        extra["TILEXR_CLOCK_DRIFT_WINDOW_US"] = window
     encoded = base64.urlsafe_b64encode(json.dumps(extra).encode()).decode()
     return launch([encoded, *argv[idx+1:]])
 

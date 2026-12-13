@@ -101,12 +101,17 @@ def run_piece(suite, ids, attempt, number, config, state):
                 "--comm-id",config["nodes"][0]+":"+str(39000+number*10)]
     if suite in CLUSTER:
         cmd += ["--cycles-per-us","1000","--git-revision",REV,"--driver-version",config["driver"],"--cann-version","9.2.0"]
-    save(attempt/"invocation.json",{"revision":REV,"command":cmd,"cases":ids})
+    env = os.environ.copy()
+    clock_env = {}
+    if suite in DISTRIBUTED:
+        clock_env["TILEXR_CLOCK_DRIFT_WINDOW_US"] = "2000000"
+        env.update(clock_env)
+    save(attempt/"invocation.json",{"revision":REV,"command":cmd,"cases":ids,"clock_env":clock_env})
     monitor=Measured(ids,world,number)
     log=attempt/"launcher.log"
     event("started",batch=number,suite=suite,count=len(ids),attempt=str(attempt))
     with log.open("wb") as stream:
-        worker=subprocess.Popen(cmd,stdout=stream,stderr=subprocess.STDOUT,start_new_session=True)
+        worker=subprocess.Popen(cmd,stdout=stream,stderr=subprocess.STDOUT,start_new_session=True,env=env)
         try:
             while worker.poll() is None:
                 monitor.read(folder)
