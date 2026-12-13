@@ -14,6 +14,9 @@ set -eo pipefail
 root=__ROOT__
 source /usr/local/Ascend/cann-9.3.0/set_env.sh
 export LD_LIBRARY_PATH="$root/runtime-install/lib:$root/runtime-install/lib64:$LD_LIBRARY_PATH"
+# URMA explicit routes require the same proven 16-rank RootInfo used by the standalone run.
+export TILEXR_UDMA_ROOTINFO_PATH=/root/ubx-ep16-urma-11ef6f3eb3a9/sgl-probe-topology/same_zone_across_4p-rootinfo.json
+test -r "$TILEXR_UDMA_ROOTINFO_PATH"
 python3 - <<'CHECK'
 import json,subprocess,re
 for device in range(16):
@@ -26,7 +29,7 @@ for kind in ('ctx','qp'):
  busy=[x for x in rows if int(x.get('pid',0))>0 and str(x.get('ifname',x.get('dev','hrn5_'))).startswith('hrn5_')]
  assert not busy,'RDMA resources have process owners: '+kind
 CHECK
-python3 "$root/source/dispatch/dispatch-release/tests/hardware/run_prefilled_dual.py" --worker "$root/dispatch-build/ubx_prefilled_dual" --kernel "$root/dispatch-build/ubx_prefilled_dual.o" --fixture /root/ubx-ep16-urma-810350bb2a90/fixtures/ep16/bs512/expert_ids.bin --output "$root/prefilled-dual15-trial1" --timeout 1800 > "$root/prefilled-dual15-trial1-run.log" 2>&1
+python3 "$root/source/dispatch/dispatch-release/tests/hardware/run_prefilled_dual.py" --worker "$root/dispatch-build/ubx_prefilled_dual" --kernel "$root/dispatch-build/ubx_prefilled_dual.o" --fixture /root/ubx-ep16-urma-810350bb2a90/fixtures/ep16/bs512/expert_ids.bin --output "$root/prefilled-dual15-trial2" --timeout 1800 > "$root/prefilled-dual15-trial2-run.log" 2>&1
 '''
 
 
@@ -39,12 +42,12 @@ def main():
  run=call(['bash','-s'],REMOTE.replace('__ROOT__',shlex.quote(ROOT)).encode())
  Path('prefilled-dual15-run.green.log').write_bytes(run.stdout+run.stderr)
  query=r'''import json,pathlib,re
-root=pathlib.Path('__ROOT__'); run=root/'prefilled-dual15-trial1'; p=run/'summary.json'
+root=pathlib.Path('__ROOT__'); run=root/'prefilled-dual15-trial2'; p=run/'summary.json'
 if p.exists():
  s=json.loads(p.read_text());s['ranks']={k:{n:v for n,v in g.items() if n in ('urma','rdma','all','mean_doorbell_skew_us','max_doorbell_skew_us','mean_overlap_us')} for k,g in s['ranks'].items()};out={'summary':s}
 else:
  logs={}
- for p in [root/'prefilled-dual15-trial1-run.log',*run.glob('rank*.log')]:
+ for p in [root/'prefilled-dual15-trial2-run.log',*run.glob('rank*.log')]:
   if p.is_file():
    lines=p.read_text(errors='replace').splitlines();hits=[x[-300:] for x in lines if re.search('error|fail|invalid|timeout|mismatch|requires',x,re.I)]
    logs[p.name]=hits[-5:] or lines[-3:]
