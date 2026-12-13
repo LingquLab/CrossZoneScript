@@ -13,6 +13,7 @@ import traceback
 
 import run_urma_stage_performance as stage
 from run_queued64_full import BASE_SHA
+from timer_store_drain_overlay import BASE_HEADER_SHA
 
 
 REMOTE=r'''
@@ -35,6 +36,12 @@ for p in trace_paths:
  row = json.loads(p.read_text())
  assert row['decoder_error_preserved'] is True
  trace_records.append(row)
+witness_paths = sorted((root/'samples').glob('combine-trace-witness-rank*.json'))
+assert len(witness_paths) <= 8
+witness_records = []
+for p in witness_paths:
+ assert p.stat().st_size < 8192
+ witness_records.append(json.loads(p.read_text()))
 resource=types.ModuleType('resources');exec(compile(RESOURCE_CODE,'resource','exec'),resource.__dict__)
 result=root/'result.json';saved=json.loads(result.read_text()) if result.exists() else {}
 overlay=[]
@@ -47,7 +54,8 @@ if overlay:
  if installed.is_file():
   installed_header_sha256=hashlib.sha256(installed.read_text().encode()).hexdigest()
 print(json.dumps(dict(status='PASS',npu_workloads_started=False,invalid_timer_records=invalid,
- trace_invalid_records=trace_records, timer_overlay_records=overlay, installed_timer_header_sha256=installed_header_sha256,
+ trace_invalid_records=trace_records, witness_records=witness_records, timer_overlay_records=overlay,
+ installed_timer_header_sha256=installed_header_sha256,
  node_result={k:saved[k] for k in ('status','exit_code','cleanup_confirmed','ranks_verified','cases_verified','npu_workloads_started') if k in saved},
  resource=resource.snapshot())),flush=True)
 '''
@@ -69,12 +77,14 @@ def read_node_evidence(runs,output,active):
 
 def main():
     p=argparse.ArgumentParser(description=__doc__)
-    p.add_argument('--args-file', type=Path, required=True, help='显式JSON可选capture_trace_lanes（默认false，开启时只跑T1并采集异常lane两次读数）、timer_store_drain_probe（默认false，与capture_trace_lanes互斥）、stop_at_epoch（默认当前时间加900秒）。固定E384/32p/Combine URMA6/BS32/C1/at-first，Host最多300秒。原解码校验不改，不计正式进度。')
+    p.add_argument('--args-file', type=Path, required=True, help='显式JSON可选capture_trace_lanes（默认false，开启时只跑T1并采集异常lane两次读数）、timer_end_witness（默认false，开启时记录设备写回前的采样值和写回后读数）、timer_store_drain_probe（默认false，与capture_trace_lanes互斥）、stop_at_epoch（默认当前时间加900秒）。固定E384/32p/Combine URMA6/BS32/C1/at-first，Host最多300秒。')
     args=p.parse_args();config=json.loads(args.args_file.read_text(encoding='utf-8'))
-    assert set(config) <= {'timer_store_drain_probe', 'capture_trace_lanes', 'stop_at_epoch'}
+    assert set(config) <= {'timer_store_drain_probe', 'capture_trace_lanes', 'timer_end_witness', 'stop_at_epoch'}
     store_probe=config.get('timer_store_drain_probe',False);assert type(store_probe) is bool
     trace_lanes = config.get('capture_trace_lanes', False)
     assert type(trace_lanes) is bool and not (trace_lanes and store_probe)
+    witness = config.get('timer_end_witness', False)
+    assert type(witness) is bool and (not witness or trace_lanes)
     cutoff = config.get('stop_at_epoch', int(time.time()) + 900)
     assert type(cutoff) is int and time.time() + 360 < cutoff, 'BS32/T1诊断已到时限'
     timers = [1] if trace_lanes else [0, 1]
@@ -100,7 +110,7 @@ def main():
     params=output/'window-args.json';params.write_text(json.dumps(dict(op_mode='combine',batches=[32],timers=timers,
         launch_deadline_epoch=min(cutoff, int(time.time())+900), preflight_only=False,collect_saved=False,
         verify_prelaunch_resources=True,combine_timer_diagnostic=True,timer_store_drain_probe=store_probe,
-        capture_trace_lanes=trace_lanes))+'\n',encoding='utf-8')
+        capture_trace_lanes=trace_lanes,timer_end_witness=witness))+'\n',encoding='utf-8')
     state_path=output/'e384-combine-diagnostic-state.json'
     state_path.write_text(json.dumps(dict(stage='RUNNING_OR_WAITING_FOR_ADMISSION',num_experts=384,batches=[32],timers=timers,window_seconds=300))+'\n',encoding='utf-8')
     original=sys.argv;error=None;error_detail=None;error_origin=None
@@ -137,6 +147,20 @@ def main():
     state_path.write_text(json.dumps(dict(stage='DIAGNOSTIC_TERMINAL',workload_status=report['workload_status']))+'\n',encoding='utf-8')
     report['timer_store_drain_probe']=store_probe
     report['capture_trace_lanes'] = trace_lanes
+    report['timer_end_witness'] = witness
+    if witness and (output/'combine/active-window.json').exists():
+        if 'nodes' not in report:
+            active = json.loads((output/'combine/active-window.json').read_text(encoding='utf-8'))
+            report['nodes'] = read_node_evidence(runs, output, active)
+        overlay = [row for node in report['nodes'] for row in node.get('timer_overlay_records', [])]
+        witness_rows = [row for node in report['nodes'] for row in node.get('witness_records', [])]
+        report['overlay_header_sha256'] = sorted({row['overlay_header_sha256'] for row in overlay})
+        report['overlay_observed_ranks'] = sorted(row['rank'] for row in overlay)
+        report['overlay_base_matches'] = bool(overlay) and all(row['base_header_sha256'] == BASE_HEADER_SHA for row in overlay)
+        report['witness_observed_ranks'] = sorted(row['rank'] for row in witness_rows)
+        report['witness_sampled_nonzero'] = sum(row['sampled_nonzero'] for row in witness_rows)
+        report['witness_mismatched_lanes'] = sum(row['mismatched_lanes'] for row in witness_rows)
+        report['witness_disagreements'] = [row for row in witness_rows if row['mismatched_lanes']][:8]
     if store_probe and (output/'combine/active-window.json').exists():
         if 'nodes' not in report:
             active=json.loads((output/'combine/active-window.json').read_text(encoding='utf-8'))
@@ -156,6 +180,9 @@ def main():
             node['trace_invalid_records'] = [dict(row, lanes=row['lanes'][:2]) for row in rows[:2]]
             rows = node.pop('invalid_timer_records', [])
             node['invalid_combine_sample_ranks'] = [row['rank'] for row in rows]
+            node.pop('witness_records', None)
+            if witness:
+                node.pop('timer_overlay_records', None)
     assert len(json.dumps(report).encode())<40000
     print(json.dumps(report),flush=True)
 

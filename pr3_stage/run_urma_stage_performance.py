@@ -74,6 +74,8 @@ def main():
     store_probe=config.get('timer_store_drain_probe',False);assert type(store_probe) is bool and (not store_probe or diagnostic)
     trace_lanes = config.get('capture_trace_lanes', False)
     assert type(trace_lanes) is bool and (not trace_lanes or (diagnostic and not store_probe))
+    witness = config.get('timer_end_witness', False)
+    assert type(witness) is bool and (not witness or trace_lanes)
     timers=config.get('timers',[0,1])
     assert isinstance(timers,list) and timers and len(set(timers))==len(timers) and all(type(t) is int and t in (0,1) for t in timers)
     window_seconds=config.get('window_seconds',1200);assert type(window_seconds) is int and 300<=window_seconds<=1200
@@ -100,10 +102,10 @@ def main():
     payload=setup['PAYLOAD']
     if diagnostic:
         from combine_timer_failure_capture import inject_worker
-        payload['worker']=inject_worker(payload['worker'], trace_lanes=trace_lanes)
-    if store_probe:
+        payload['worker']=inject_worker(payload['worker'], trace_lanes=trace_lanes, witness=witness)
+    if store_probe or witness:
         from timer_store_drain_overlay import inject_worker
-        payload['worker']=inject_worker(payload['worker'])
+        payload['worker']=inject_worker(payload['worker'], witness=witness)
     actual_worker_sha=hashlib.sha256(payload['worker'].encode()).hexdigest()
     payload['host']=add_prelaunch_diagnostics(adapt_host(payload['host'],sdk))
     assert payload['host'].count('seconds=min(600,')==1

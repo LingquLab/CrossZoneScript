@@ -4,6 +4,7 @@ import inspect
 from pathlib import Path
 
 BASE_HEADER_SHA='6e8b139e3e56f06d8819608e49cfce5f9a092ee2b1110330c3cb1962fe8bad7a'
+DRAIN_HEADER_SHA='e4d52b49a61227a87b0e7a43f1d766679539c2c3e652c3e17f66dc62efc63232'
 
 
 def patch_header(source):
@@ -14,7 +15,25 @@ def patch_header(source):
         '        // 实验候选：完成timer标量GM写回后再离开本lane。').replace(marker,marker+'\n        asc_sync_data_barrier(DSB_DDR);')
 
 
-def prepare_overlay(output,rank):
+def patch_end_witness(source):
+    assert hashlib.sha256(source.encode()).hexdigest() == BASE_HEADER_SHA
+    marker = '''        asc_store_dev(data_ + lane_ * COUNTERS_PER_CORE + 2 * slot + end,
+                      static_cast<int64_t>(asc_get_system_cycle()));'''
+    assert source.count(marker) == 1
+    replacement = '''        auto address = data_ + lane_ * COUNTERS_PER_CORE + 2 * slot + end;
+        const auto cycle = static_cast<int64_t>(asc_get_system_cycle());
+        asc_store_dev(address, cycle);
+        if (slot == KERNEL_TIMING_IDX && end) {
+            static_assert(DYNAMIC_ITER_PER_CORE >= DYNAMIC_TYPE_COUNT_ENUM + 2);
+            auto witness = data_ + N_TIMING_COUNTER + lane_ * DYNAMIC_ITER_PER_CORE + DYNAMIC_TYPE_COUNT_ENUM;
+            asc_store_dev(witness, cycle);
+            asc_sync_data_barrier(DSB_DDR);
+            asc_store_dev(witness + 1, asc_load_dev(address));
+        }'''
+    return source.replace(marker, replacement)
+
+
+def prepare_overlay(output,rank,witness=False):
     import fcntl
     import hashlib
     import json
@@ -23,13 +42,11 @@ def prepare_overlay(output,rank):
     base=Path('/run/pr3-ep32-build/venv/lib/python3.12/site-packages/deep_gemm')
     relative=Path('include/deep_gemm/mega_moe_timer_device.hpp')
     original=(base/relative).read_text()
-    expected='6e8b139e3e56f06d8819608e49cfce5f9a092ee2b1110330c3cb1962fe8bad7a'
-    assert hashlib.sha256(original.encode()).hexdigest()==expected
-    marker='        asc_store_dev(data_ + lane_ * COUNTERS_PER_CORE + VERSION_OFFSET, int64_t{TIMER_PROTOCOL_VERSION});'
-    assert original.count(marker)==1
-    patched=original.replace('        // 主机在 kernel/stream 完成后读取；不为 timer 额外 drain。',
-        '        // 实验候选：完成timer标量GM写回后再离开本lane。').replace(marker,marker+'\n        asc_sync_data_barrier(DSB_DDR);')
-    assert hashlib.sha256(patched.encode()).hexdigest()=='e4d52b49a61227a87b0e7a43f1d766679539c2c3e652c3e17f66dc62efc63232'
+    expected = BASE_HEADER_SHA
+    patched = patch_end_witness(original) if witness else patch_header(original)
+    patched_sha = hashlib.sha256(patched.encode()).hexdigest()
+    if not witness:
+        assert patched_sha == DRAIN_HEADER_SHA
     root=Path(output)/'timer-store-drain-overlay';root.mkdir(parents=True,exist_ok=True)
     target=root/'deep_gemm'
     with (root/'prepare.lock').open('w') as lock:
@@ -45,16 +62,17 @@ def prepare_overlay(output,rank):
     assert extension_sha=='219437f600bfbc449ceb9a522c4899dcc2aca4cc95a193ff95546bad4f11370d'
     assert hashlib.sha256((base/relative).read_text().encode()).hexdigest()==expected
     (Path(output)/f'timer-store-drain-rank{rank:04d}.json').write_text(json.dumps(dict(
-        rank=rank,base_header_sha256=expected,overlay_header_sha256=hashlib.sha256(patched.encode()).hexdigest(),
+        rank=rank,base_header_sha256=expected,overlay_header_sha256=patched_sha,
         host_extension_sha256=extension_sha,overlay_package=str(target),installed_header_unchanged=True))+'\n',encoding='utf-8')
     return root
 
 
-def inject_worker(worker):
-    source=inspect.getsource(prepare_overlay)
+def inject_worker(worker,witness=False):
+    source = '\n\n'.join(('import hashlib', f'BASE_HEADER_SHA = {BASE_HEADER_SHA!r}', f'DRAIN_HEADER_SHA = {DRAIN_HEADER_SHA!r}',
+                           inspect.getsource(patch_header), inspect.getsource(patch_end_witness), inspect.getsource(prepare_overlay)))
     marker='    import torch,torch_npu,deep_gemm';assert worker.count(marker)==1
     setup="    timer_overlay={}\n    exec(compile("+repr(source)+",'timer-store-drain-overlay','exec'),timer_overlay)\n"
-    setup+="    overlay_root=timer_overlay['prepare_overlay'](args.output,int(os.environ['RANK'])*8+local_rank)\n"
+    setup+="    overlay_root=timer_overlay['prepare_overlay'](args.output,int(os.environ['RANK'])*8+local_rank,"+repr(witness)+")\n"
     setup+="    sys.path.insert(0,str(overlay_root))\n    os.environ['DG_JIT_CACHE_DIR']=str(args.output/'timer-store-drain-jit')\n"
     check="\n    assert Path(deep_gemm.get_library_root_path()).resolve()==(overlay_root/'deep_gemm').resolve()"
     result=worker.replace(marker,setup+marker+check);compile(result,'store-drain-worker','exec')

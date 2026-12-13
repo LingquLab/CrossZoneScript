@@ -20,7 +20,7 @@ def install(module,output):
     module.summarize_combine_rows=summarize
 
 
-def install_trace_capture(module, output):
+def install_trace_capture(module, output, witness=False):
     output = Path(output)
 
     original_allocate = module.allocate_timer
@@ -34,6 +34,25 @@ def install_trace_capture(module, output):
         return timer
 
     def decode(raw, rank=0):
+        if witness and len(raw) == module.TOTAL_BUFFER_SIZE:
+            examples = []
+            present = 0
+            differences = 0
+            for lane in range(module.N_CORE_COUNT):
+                end = int(raw[lane * module.COUNTERS_PER_CORE + 1])
+                base = module.N_TIMING_COUNTER + lane * module.DYNAMIC_ITER_PER_CORE + len(module.DYNAMIC_NAMES)
+                sampled, readback = int(raw[base]), int(raw[base + 1])
+                present += sampled > 0
+                if not 0 < end == sampled == readback:
+                    differences += 1
+                    if len(examples) < 4:
+                        examples.append(dict(lane=lane, end=end, sampled=sampled, immediate_readback=readback))
+            try:
+                (output/f'combine-trace-witness-rank{rank:04d}.json').write_text(
+                    json.dumps(dict(rank=rank, lane_count=module.N_CORE_COUNT, sampled_nonzero=present,
+                                    mismatched_lanes=differences, examples=examples))+'\n',encoding='utf-8')
+            except OSError as evidence_error:
+                print(f'combine trace witness write failed: {type(evidence_error).__name__}', flush=True)
         try:
             return original_decode(raw, rank)
         except ValueError as error:
@@ -82,7 +101,8 @@ def install_trace_capture(module, output):
     module.decode = decode
 
 
-def inject_worker(worker,trace_lanes=False):
+def inject_worker(worker,trace_lanes=False,witness=False):
+    assert not witness or trace_lanes
     source='import json\nfrom pathlib import Path\n\n'+inspect.getsource(install)
     marker="    assert deep_gemm._C._tilexr_combine_protocol_version==2"
     assert worker.count(marker)==1
@@ -90,6 +110,6 @@ def inject_worker(worker,trace_lanes=False):
         source += '\nimport weakref\n\n' + inspect.getsource(install_trace_capture)
     setup="\n    from deep_gemm.mega import timer as timer_module\n    capture={}\n    exec(compile("+repr(source)+",'combine-timer-capture','exec'),capture)\n    capture['install'](timer_module,args.output)"
     if trace_lanes:
-        setup += "\n    capture['install_trace_capture'](timer_module,args.output)"
+        setup += "\n    capture['install_trace_capture'](timer_module,args.output," + repr(witness) + ")"
     result=worker.replace(marker,marker+setup);compile(result,'combine-diagnostic-worker','exec')
     return result
