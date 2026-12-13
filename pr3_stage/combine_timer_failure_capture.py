@@ -5,9 +5,11 @@ from pathlib import Path
 import weakref
 
 
-def install(module,output):
+def install(module,output,witness=False):
     original=module.summarize_combine_rows
     output=Path(output)
+    active_timer = None
+
     def summarize(rows,rank=0):
         try:return original(rows,rank)
         except ValueError as error:
@@ -15,9 +17,35 @@ def install(module,output):
                 if row[0]!=module.TIMER_PROTOCOL_VERSION or not 0<row[1]<=row[2]]
             report=dict(status='FAIL',error=str(error),rank=rank,timer_protocol=module.TIMER_PROTOCOL_VERSION,
                 invalid_lanes=invalid,total_lanes=len(rows),decoder_error_preserved=True)
+            if witness and active_timer is not None and invalid:
+                selected = invalid[:8]
+                offsets = []
+                for row in selected:
+                    base = module.N_TIMING_COUNTER + row['lane'] * module.DYNAMIC_ITER_PER_CORE + len(module.DYNAMIC_NAMES)
+                    offsets.extend((base, base + 1))
+                try:
+                    import torch
+                    indices = torch.tensor(offsets, dtype=torch.int64, device=active_timer.device)
+                    values = active_timer.index_select(0, indices).cpu().tolist()
+                    for index, row in enumerate(selected):
+                        row['sampled_cycle'], row['immediate_readback'] = values[2*index:2*index+2]
+                except Exception as gather_error:
+                    report['witness_gather_error'] = type(gather_error).__name__
             (output/f'combine-timer-invalid-rank{rank:04d}.json').write_text(json.dumps(report,indent=2)+'\n',encoding='utf-8')
             raise
     module.summarize_combine_rows=summarize
+    if witness:
+        original_collect = module.collect_combine_sample
+
+        def collect(timer, rank=0):
+            nonlocal active_timer
+            active_timer = timer
+            try:
+                return original_collect(timer, rank)
+            finally:
+                active_timer = None
+
+        module.collect_combine_sample = collect
 
 
 def install_trace_capture(module, output, witness=False):
@@ -108,7 +136,7 @@ def inject_worker(worker,trace_lanes=False,witness=False):
     assert worker.count(marker)==1
     if trace_lanes:
         source += '\nimport weakref\n\n' + inspect.getsource(install_trace_capture)
-    setup="\n    from deep_gemm.mega import timer as timer_module\n    capture={}\n    exec(compile("+repr(source)+",'combine-timer-capture','exec'),capture)\n    capture['install'](timer_module,args.output)"
+    setup="\n    from deep_gemm.mega import timer as timer_module\n    capture={}\n    exec(compile("+repr(source)+",'combine-timer-capture','exec'),capture)\n    capture['install'](timer_module,args.output," + repr(witness) + ")"
     if trace_lanes:
         setup += "\n    capture['install_trace_capture'](timer_module,args.output," + repr(witness) + ")"
     result=worker.replace(marker,marker+setup);compile(result,'combine-diagnostic-worker','exec')

@@ -13,7 +13,7 @@ import traceback
 
 import run_urma_stage_performance as stage
 from run_queued64_full import BASE_SHA
-from timer_store_drain_overlay import BASE_HEADER_SHA
+from timer_store_drain_overlay import DISPATCH_TIMER_HEADER, DISPATCH_TIMER_SHA
 
 
 REMOTE=r'''
@@ -156,7 +156,9 @@ def main():
         witness_rows = [row for node in report['nodes'] for row in node.get('witness_records', [])]
         report['overlay_header_sha256'] = sorted({row['overlay_header_sha256'] for row in overlay})
         report['overlay_observed_ranks'] = sorted(row['rank'] for row in overlay)
-        report['overlay_base_matches'] = bool(overlay) and all(row['base_header_sha256'] == BASE_HEADER_SHA for row in overlay)
+        report['overlay_base_matches'] = bool(overlay) and all(
+            row['base_header_sha256'] == DISPATCH_TIMER_SHA and row['timer_header'] == DISPATCH_TIMER_HEADER
+            for row in overlay)
         report['witness_observed_ranks'] = sorted(row['rank'] for row in witness_rows)
         report['witness_sampled_nonzero'] = sum(row['sampled_nonzero'] for row in witness_rows)
         report['witness_mismatched_lanes'] = sum(row['mismatched_lanes'] for row in witness_rows)
@@ -180,6 +182,8 @@ def main():
             node['trace_invalid_records'] = [dict(row, lanes=row['lanes'][:2]) for row in rows[:2]]
             rows = node.pop('invalid_timer_records', [])
             node['invalid_combine_sample_ranks'] = [row['rank'] for row in rows]
+            if witness:
+                node['invalid_combine_sample_records'] = [dict(row, invalid_lanes=row['invalid_lanes'][:2]) for row in rows[:2]]
             node.pop('witness_records', None)
             if witness:
                 node.pop('timer_overlay_records', None)

@@ -5,6 +5,8 @@ from pathlib import Path
 
 BASE_HEADER_SHA='6e8b139e3e56f06d8819608e49cfce5f9a092ee2b1110330c3cb1962fe8bad7a'
 DRAIN_HEADER_SHA='e4d52b49a61227a87b0e7a43f1d766679539c2c3e652c3e17f66dc62efc63232'
+DISPATCH_TIMER_HEADER = 'include/deep_gemm/ep64_dispatch/native_timer.hpp'
+DISPATCH_TIMER_SHA = 'e97586ea413a9005402fad067960208a94ba9d2452f9f4ed6b305db7206cb5d1'
 
 
 def patch_header(source):
@@ -16,20 +18,17 @@ def patch_header(source):
 
 
 def patch_end_witness(source):
-    assert hashlib.sha256(source.encode()).hexdigest() == BASE_HEADER_SHA
-    marker = '''        asc_store_dev(data_ + lane_ * COUNTERS_PER_CORE + 2 * slot + end,
-                      static_cast<int64_t>(asc_get_system_cycle()));'''
+    assert hashlib.sha256(source.encode()).hexdigest() == DISPATCH_TIMER_SHA
+    marker = '            asc_store_dev(data + lane * COUNTERS_PER_CORE + 1, static_cast<int64_t>(asc_get_system_cycle()));'
     assert source.count(marker) == 1
-    replacement = '''        auto address = data_ + lane_ * COUNTERS_PER_CORE + 2 * slot + end;
-        const auto cycle = static_cast<int64_t>(asc_get_system_cycle());
-        asc_store_dev(address, cycle);
-        if (slot == KERNEL_TIMING_IDX && end) {
+    replacement = '''            auto address = data + lane * COUNTERS_PER_CORE + 1;
+            const auto cycle = static_cast<int64_t>(asc_get_system_cycle());
+            asc_store_dev(address, cycle);
             static_assert(DYNAMIC_ITER_PER_CORE >= DYNAMIC_TYPE_COUNT_ENUM + 2);
-            auto witness = data_ + N_TIMING_COUNTER + lane_ * DYNAMIC_ITER_PER_CORE + DYNAMIC_TYPE_COUNT_ENUM;
+            auto witness = data + N_TIMING_COUNTER + lane * DYNAMIC_ITER_PER_CORE + DYNAMIC_TYPE_COUNT_ENUM;
             asc_store_dev(witness, cycle);
             asc_sync_data_barrier(DSB_DDR);
-            asc_store_dev(witness + 1, asc_load_dev(address));
-        }'''
+            asc_store_dev(witness + 1, asc_load_dev(address));'''
     return source.replace(marker, replacement)
 
 
@@ -40,9 +39,9 @@ def prepare_overlay(output,rank,witness=False):
     import shutil
     from pathlib import Path
     base=Path('/run/pr3-ep32-build/venv/lib/python3.12/site-packages/deep_gemm')
-    relative=Path('include/deep_gemm/mega_moe_timer_device.hpp')
+    relative = Path(DISPATCH_TIMER_HEADER if witness else 'include/deep_gemm/mega_moe_timer_device.hpp')
     original=(base/relative).read_text()
-    expected = BASE_HEADER_SHA
+    expected = DISPATCH_TIMER_SHA if witness else BASE_HEADER_SHA
     patched = patch_end_witness(original) if witness else patch_header(original)
     patched_sha = hashlib.sha256(patched.encode()).hexdigest()
     if not witness:
@@ -63,12 +62,14 @@ def prepare_overlay(output,rank,witness=False):
     assert hashlib.sha256((base/relative).read_text().encode()).hexdigest()==expected
     (Path(output)/f'timer-store-drain-rank{rank:04d}.json').write_text(json.dumps(dict(
         rank=rank,base_header_sha256=expected,overlay_header_sha256=patched_sha,
+        timer_header=relative.as_posix(),
         host_extension_sha256=extension_sha,overlay_package=str(target),installed_header_unchanged=True))+'\n',encoding='utf-8')
     return root
 
 
 def inject_worker(worker,witness=False):
     source = '\n\n'.join(('import hashlib', f'BASE_HEADER_SHA = {BASE_HEADER_SHA!r}', f'DRAIN_HEADER_SHA = {DRAIN_HEADER_SHA!r}',
+                           f'DISPATCH_TIMER_SHA = {DISPATCH_TIMER_SHA!r}', f'DISPATCH_TIMER_HEADER = {DISPATCH_TIMER_HEADER!r}',
                            inspect.getsource(patch_header), inspect.getsource(patch_end_witness), inspect.getsource(prepare_overlay)))
     marker='    import torch,torch_npu,deep_gemm';assert worker.count(marker)==1
     setup="    timer_overlay={}\n    exec(compile("+repr(source)+",'timer-store-drain-overlay','exec'),timer_overlay)\n"
