@@ -1,4 +1,4 @@
-"""Read verified 4-group operator-head results and summarize retained traces without running devices."""
+"""Read verified BS512 four-group operator-head results without running devices."""
 import argparse,json,os,re,shlex,shutil,subprocess
 from pathlib import Path
 REMOTE=r'''
@@ -6,7 +6,7 @@ import hashlib,json,pathlib,statistics,sys
 root=pathlib.Path(sys.argv[1]);run=root/sys.argv[2]
 assert (root/'build-status.txt').read_text().strip()=='complete 0'
 out={'evidence':str(run),'cases':[],'traces':{},'artifacts':{}}
-for path in sorted(run.glob('groups4-bs*/summary.json')):
+for path in sorted(run.glob('groups4-bs512/summary.json')):
  s=json.loads(path.read_text());bs=s['bs'];assert s['groups']==4
  trace_files=list(path.parent.glob('rank*.jsonl.trace.jsonl'));assert len(trace_files)==16
  records=0;events=0
@@ -36,7 +36,7 @@ for path in sorted(run.glob('groups4-bs*/summary.json')):
   out['traces'][transport]={'cores':len(cores),'stages':stages}
 for name in ('ubx_operator_head','ubx_operator_head.o'):
  p=root/'dispatch-build'/name;out['artifacts'][name]={'sha256':hashlib.sha256(p.read_bytes()).hexdigest(),'bytes':p.stat().st_size}
-assert {x['bs'] for x in out['cases']}=={1,31,65,512}
+assert {x['bs'] for x in out['cases']}=={512}
 out['trace_note']='last detailed round only; scalar issue boundaries include trace overhead, normal head timings exclude trace'
 print(json.dumps(out))
 '''

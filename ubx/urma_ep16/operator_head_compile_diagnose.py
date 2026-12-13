@@ -18,7 +18,7 @@ using namespace ubxhead_device;
 extern "C" __global__ __aicore__ void probe(GM_ADDR address){
  TPipe pipe;TBuf<QuePosition::VECCALC> b;pipe.InitBuffer(b,kWorkspace);auto w=b.Get<uint8_t>();
  const auto* g=reinterpret_cast<const __gm__ ubxhead::Args*>(address);ubxhead::Args a;
- a.rank=g->rank;a.bs=g->bs;a.groups=g->groups;a.epoch=g->epoch;a.arena=g->arena;
+ a.rank=g->rank;a.bs=g->bs;a.epoch=g->epoch;a.arena=g->arena;
  ubx::Ep16Segment segment{0U,a.bs<128U?a.bs:128U};Read(g->expertIds,w,kWorkspace);
 '''
 variants={'select':'Select(w,a.bs,a.rank);','controls_urma':'Controls<false>(w,a,segment);','controls_rdma':'Controls<true>(w,a,segment);',
