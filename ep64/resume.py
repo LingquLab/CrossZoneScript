@@ -337,7 +337,11 @@ def sample(kind, pct, bs, label=None, checkout=None, candidate_cache=None, kerne
         launch = shlex.join(args)
         prepare_driver = ":"
         driver_builder = None
-        if cfg.get("routing_fixture") == "expert-boundaries":
+        if label in cfg.get("split_snapshot_cases", []):
+            assert kind == "check" and routing == "balanced"
+            env += " DG_SPLIT_SNAPSHOT_DIR=" + q(output) + " OMP_NUM_THREADS=1"
+            driver_builder = Path(__file__).with_name("split_snapshot_driver.py").read_text(encoding="utf-8")
+        elif cfg.get("routing_fixture") == "expert-boundaries":
             assert kind == "check" and routing == "skew"
             driver_builder = Path(__file__).with_name("expert_boundary_driver.py").read_text(encoding="utf-8")
         elif kind == "timer":
