@@ -1,0 +1,150 @@
+"""Read same-rank and same-core timing of the last Combine block in the aligned run."""
+import argparse
+import csv
+import gzip
+import json
+import os
+import shlex
+import sys
+from collections import defaultdict
+from pathlib import Path
+
+
+def rank_timing(rows, rank, bs):
+    tail = defaultdict(list)
+    doorbells = defaultdict(list)
+    cqe = defaultdict(list)
+    polls = defaultdict(list)
+    gmm2 = []
+    kernel = []
+    for row in rows:
+        assert int(row["rank"]) == rank
+        family, lane = row["family"], row["lane"]
+        core = int(row["core"])
+        start, end = int(row["start_cycle"]), int(row["end_cycle"])
+        if family == "AIV_COMBINE_BLOCK" and int(row["m_block"]) == 5:
+            assert lane == "AIV1"
+            tail[core].append((start, int(row["producer_end_cycle"]), int(row["rows"])))
+        elif family == "AIV_COMBINE_URMA_SEND" and lane == "AIV1":
+            doorbells[core].append(end)
+        elif family == "AIV_COMBINE_CQE_WAIT" and lane == "AIV1":
+            cqe[core].append((start, end))
+        elif family == "AIV_FINAL_REDUCE_POLL":
+            polls[core, lane].append((start, end))
+        elif family == "AIC_GMM2_ISSUE" and lane == "AIC":
+            gmm2.append(end)
+        elif family == "KERNEL_TIMING":
+            kernel.append((start,end))
+    rows_sent = sum(n for events in tail.values() for _,_,n in events)
+    assert 0 < rows_sent <= int(bs) and gmm2 and len(kernel) == 96
+    assert {core for core,lane in polls if lane == "AIV1"} == set(range(32))
+    first = min(s for ev in tail.values() for s,_,_ in ev)
+    last = max(e for ev in tail.values() for _,e,_ in ev)
+    origin = min(s for s,_ in kernel)
+    reduce_end = max(e for ev in polls.values() for _,e in ev)
+    rank_events = dict(first_tail_mte_from_rank_start=first-origin, last_tail_mte_from_rank_start=last-origin,
+                       tail_mte_window=last-first, last_gmm2_issue_to_first_tail_mte=first-max(gmm2),
+                       last_tail_mte_to_last_reduce_poll_end=reduce_end-last)
+    lanes = defaultdict(list)
+    if doorbells:
+        final_doorbell = max(max(ev) for ev in doorbells.values())
+        rank_events["last_doorbell_minus_last_tail_mte"] = final_doorbell-last
+        rank_events["last_doorbell_to_last_reduce_poll_end"] = reduce_end-final_doorbell
+        for core in tail.keys() & doorbells.keys():
+            bell = max(doorbells[core])
+            tail_end = max(e for _,e,_ in tail[core])
+            lanes["last_doorbell_minus_own_tail_mte"].append(bell-tail_end)
+            final = [e for s,e in cqe[core] if s >= bell and any(a <= s <= e <= b for a,b in polls[core,"AIV1"])]
+            if final:
+                lanes["last_doorbell_to_observed_final_cqe"].append(max(final)-bell)
+    return dict(rows=rows_sent,rank_events=rank_events,lanes=lanes)
+
+
+def node_timing(node, folders):
+    result = {}
+    for label, folder in folders.items():
+        result[label] = {}
+        for bs in (64,128):
+            case, = Path(folder).glob(f"case*_bs{bs}_shared1")
+            ranks = []
+            for rank in range(node*8,node*8+8):
+                path = case / f"rank{rank:04d}_timer.csv.gz"
+                stream = gzip.open(path,"rt",newline="") if path.is_file() else path.with_suffix("").open(newline="")
+                with stream:
+                    ranks.append(rank_timing(csv.DictReader(stream),rank,bs))
+            result[label][str(bs)] = ranks
+    return result
+
+
+def collect(directory):
+    from last_block_transport import V0, ALL, SPLIT, BASE
+    from last_block_v0_sentinel import RUN, SHA, NATIVE, chunks_by_route
+    from native_receive_owners import wait_for_previous
+    from native_saved_tail import read, distribution
+    from reduce_stage_pairs import read_node
+    task = "ep64-last-block-512-and-native-2900fc8"
+    wait_for_previous(directory, task)
+    root = Path(os.environ["LOCALAPPDATA"]) / "MegaMoEBridge" / "runs"
+    state_path = root / RUN / "state.json"
+    if not state_path.is_file():
+        return {"run":RUN,"benchmark_state_available":False,"trace_available":False}
+    state = read(state_path)
+    assert (state["base"],state["candidate"]) == (BASE,SHA)
+    labels = (V0,ALL,SPLIT,"native-mte-512")
+    present = [label for label in labels if all(bs in state.get("timer",{}).get(label,{}) for bs in ("64","128"))]
+    if len(present) != len(labels):
+        return dict(run=RUN,stage=state["stage"],trace_available=False,complete_timer_cases=present)
+    for bs in ("64","128"):
+        chunks_by_route(state,bs)
+    manifest = directory.parents[2] / task / "1" / "execution" / (RUN+".json")
+    plan = read(manifest)
+    assert (plan["run"],plan["candidate"],plan["control_build"]["revision"]) == (RUN,SHA,NATIVE)
+    sys.argv = [sys.argv[0],"--args-file",str(manifest)]
+    import resume
+    folders = {label:resume.run_output+"/timer-"+label for label in labels}
+    program = Path(__file__).read_text(encoding="utf-8")
+    records = defaultdict(list)
+    resume.client = None
+    try:
+        for node in range(8):
+            command = shlex.join(["nice","-n","19",plan["python"],"-c",program,"--node",str(node),"--folders",json.dumps(folders)])
+            part, = read_node(resume,node,command)
+            for label in labels:
+                for bs in ("64","128"):
+                    ranks = part[label][bs]
+                    assert len(ranks) == 8
+                    for i,r in enumerate(ranks):
+                        rank = 8*node+i
+                        if label == "native-mte-512":
+                            assert r["rows"] == int(bs) and "last_doorbell_minus_last_tail_mte" not in r["rank_events"]
+                        else:
+                            count = state["timer"][label][bs]["tail_routes"][str(rank)]["mte"]["5"]
+                            assert r["rows"] == count and "last_doorbell_minus_last_tail_mte" in r["rank_events"]
+                    records[label,bs].extend(ranks)
+    finally:
+        if resume.client is not None:
+            resume.client.close()
+    result = {}
+    for (label,bs), ranks in records.items():
+        assert len(ranks) == 64
+        rank_fields = {k:distribution([r["rank_events"][k] for r in ranks]) for k in ranks[0]["rank_events"]}
+        lane_values = defaultdict(list)
+        for r in ranks:
+            for key, values in r["lanes"].items():
+                lane_values[key].extend(values)
+        lanes = {k:distribution(v) for k,v in lane_values.items() if v}
+        if "last_doorbell_minus_own_tail_mte" in lanes:
+            gaps = lane_values["last_doorbell_minus_own_tail_mte"]
+            lanes["lanes_with_final_doorbell_after_own_tail_mte"] = sum(v > 0 for v in gaps)
+        result.setdefault(label,{})[bs] = dict(ranks=rank_fields,lanes=lanes)
+    return dict(run=RUN,candidate=SHA,urma=BASE,native=NATIVE,trace_available=True,timing=result)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--args-file",type=Path)
+    parser.add_argument("--node",type=int)
+    parser.add_argument("--folders")
+    args = parser.parse_args()
+    out = collect(args.args_file.parent) if args.node is None else node_timing(args.node,json.loads(args.folders))
+    print(json.dumps(out,separators=(",",":")))
