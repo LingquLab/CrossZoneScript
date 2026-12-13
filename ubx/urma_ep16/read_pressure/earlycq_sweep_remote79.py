@@ -403,7 +403,7 @@ def main():
                 assert 0<full_tokens<=pre_tokens
                 roles[role]=dict(prefilter_batches=len(pre),fullcheck_batches=len(full),prefilter_tokens=pre_tokens,fullcheck_tokens=full_tokens,
                     fullcheck_fraction=full_tokens/pre_tokens,logical_sample_bytes=pre_tokens*(32 if role=='sender' else 64)+full_tokens*224)
-            result['read_pressure_analysis']=dict(round=59,roles=roles,quiet_spans=quiet['quiet_spans'],
+            result['read_pressure_analysis']=dict(round=59,roles=roles,quiet_spans=quiet_result['quiet_spans'],
                 scope='logical requested flag bytes in final profiled round; includes repeats; excludes cache-line amplification and payload')
             result['analysis_complete']=True
             result['first_doorbell_analysis']=analysis['summary']
