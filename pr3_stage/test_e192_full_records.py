@@ -1,10 +1,12 @@
 """核验模型/cleanup边界及60轮原样本合并，不需要NPU或远程主机。"""
 import copy
+import hashlib
 import json
 from pathlib import Path
 import statistics
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import e192_full_records as full
 
@@ -66,6 +68,24 @@ class FullRecordsTests(unittest.TestCase):
         _,changed=full.load_window_records(self.window,[32]);self.assertNotEqual(changed,fingerprint)
         self.write(self.root/'node0/duplicate/rank0000_benchmark.json',row)
         with self.assertRaises(AssertionError):full.load_window_records(self.window,[32])
+    def test_missing_alignment_requires_exact_worker_contract_without_mutating_record(self):
+        source="def tilexr_worker():\n worker=SimpleNamespace(align_mode='at-first')\n"
+        row=dict(clock_align=True,clock_alignment=[dict(control_backend='tilexr-bootstrap',reference_cycle=1,release_cycle=2,error_bound_cycles=0)])
+        before=copy.deepcopy(row)
+        with self.assertRaises(AssertionError):full.verify_alignment(row,'tilexr')
+        with self.assertRaises(AssertionError):full.verify_alignment(row,'native',source)
+        with patch.object(full,'FULL_WORKER_SHA',hashlib.sha256(source.encode()).hexdigest()):
+            full.verify_alignment(row,'tilexr',source)
+            with self.assertRaises(AssertionError):full.verify_alignment(row,'tilexr',source+'\n')
+            wrong=dict(row,align_mode='every')
+            with self.assertRaises(AssertionError):full.verify_alignment(wrong,'tilexr',source)
+        self.assertEqual(row,before)
+    def test_clock_control_and_release_evidence_are_required(self):
+        row=dict(clock_align=True,align_mode='at-first',clock_alignment=[dict(control_backend='tilexr-bootstrap',reference_cycle=10,release_cycle=11,error_bound_cycles=0)])
+        full.verify_alignment(row,'tilexr')
+        for key,value in [('control_backend','gloo'),('reference_cycle',0),('release_cycle',9),('error_bound_cycles',-1)]:
+            wrong=copy.deepcopy(row);wrong['clock_alignment'][0][key]=value
+            with self.subTest(key=key),self.assertRaises(AssertionError):full.verify_alignment(wrong,'tilexr')
 
 
 if __name__=='__main__':unittest.main()

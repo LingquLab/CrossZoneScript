@@ -131,9 +131,9 @@ def main():
         from session_ssh import HELPER
         from deploy_four_direct import remote_script
         utility=Path(__file__).with_name('e192_full_records.py').read_text(encoding='utf-8')
-        operation=utility+"\nrecords,digest=load_window_records(WINDOW,BATCHES)\nprint(json.dumps(dict(status='PASS',output_hashes_sha256=digest,records_verified=len(records),cleanup_confirmed=True,num_experts=192,npu_workloads_started=False)))\n"
+        operation=utility+"\nrecords,digest=load_window_records(WINDOW,BATCHES,WORKER_SOURCE)\nprint(json.dumps(dict(status='PASS',output_hashes_sha256=digest,records_verified=len(records),cleanup_confirmed=True,num_experts=192,npu_workloads_started=False)))\n"
         with DirectSSH(output/'verify-output-logs',HELPER) as ssh:
-            checked=ssh.run(hosts[0],remote_script(operation,'WINDOW='+repr(window)+'\nBATCHES='+repr(BATCHES)+'\n'),'verify-full192',timeout=120)
+            checked=ssh.run(hosts[0],remote_script(operation,'WINDOW='+repr(window)+'\nBATCHES='+repr(BATCHES)+'\nWORKER_SOURCE='+repr(payload['worker'])+'\n'),'verify-full192',timeout=120)
         assert checked.get('status')=='PASS' and checked['records_verified']==384,checked
         if reference:assert checked['output_hashes_sha256']==reference['output_hashes_sha256'],'E192 full output fingerprints disagree with Native A1'
         report=dict(window);report.update(plan,cleanup_confirmed=True,npu_workloads_started=True,

@@ -1,4 +1,5 @@
 """只读核验E192 full窗口的逐rank记录，生成输出指纹并合并真实采样。"""
+import ast
 import copy
 import hashlib
 import json
@@ -10,7 +11,24 @@ CANDIDATE='718e93f0fdfb5ff2d759bb2463849f94593a6a0a'
 FULL_WORKER_SHA='6dfe1edaba26b46ddb12fbfbe07854fcca5d09a0902c3f00c65375f1f10f48b5'
 
 
-def load_window_records(window,batches):
+def verify_alignment(row,backend,worker_source=None):
+    """字段缺失仅接受已知worker源码证明；不补写字段或默认推断。"""
+    assert row['clock_align']==1
+    if 'align_mode' in row:
+        assert row['align_mode']=='at-first'
+    else:
+        assert backend=='tilexr' and isinstance(worker_source,str),'missing align_mode needs pinned TileXR worker source'
+        assert hashlib.sha256(worker_source.encode()).hexdigest()==FULL_WORKER_SHA,'alignment worker source hash mismatch'
+        fn=next(n for n in ast.parse(worker_source).body if isinstance(n,ast.FunctionDef) and n.name=='tilexr_worker')
+        calls=[n for n in ast.walk(fn) if isinstance(n,ast.Call) and isinstance(n.func,ast.Name) and n.func.id=='SimpleNamespace']
+        assert len(calls)==1 and any(k.arg=='align_mode' and isinstance(k.value,ast.Constant) and k.value.value=='at-first' for k in calls[0].keywords)
+    if backend=='tilexr':
+        alignments=row['clock_alignment'];assert alignments
+        assert all(a['control_backend']=='tilexr-bootstrap' and a['reference_cycle']>0 and
+            a['release_cycle']>=a['reference_cycle'] and a['error_bound_cycles']>=0 for a in alignments)
+
+
+def load_window_records(window,batches,worker_source=None):
     root=Path(window['control_dir'])
     assert root.parent==RESULT_ROOT and re.fullmatch(r'ep32-e192-perf-full-(mte|urma6|urma6p2)-(A1|B1|B2|A2)-[0-9a-f]{10}',root.name)
     summary=json.loads((root/'summary.json').read_text())
@@ -33,7 +51,7 @@ def load_window_records(window,batches):
         assert row['world_size']==32 and row['candidate']==CANDIDATE and row['correctness']=='PASS'
         assert row['num_experts']==192 and row['experts_per_rank']==6 and row['model_variant']=='e192'
         assert case['mode']=='full' and case['num_experts']==192 and row['allocation_capacity']==1024
-        assert row['clock_align']==1 and row['align_mode']=='at-first'
+        verify_alignment(row,window['backend'],worker_source)
         assert row['validation_control']==('hccl' if window['backend']=='native' else 'tilexr-bootstrap')
         assert row['torch_process_group_initialized']==(window['backend']=='native')
         assert len(row['measurement']['samples'])==30 and row['measurement']['timer']==bool(timer)
@@ -41,6 +59,11 @@ def load_window_records(window,batches):
         records[key]=row
         fingerprints[f'{bs}/{timer}/{rank}']=digest
     assert set(records)=={(r,bs,t) for r in range(32) for bs in batches for t in (0,1)}
+    if window['backend']=='tilexr':
+        for bs in batches:
+            for timer in (0,1):
+                reference=[a['reference_cycle'] for a in records[(0,bs,timer)]['clock_alignment']]
+                assert all([a['reference_cycle'] for a in records[(rank,bs,timer)]['clock_alignment']]==reference for rank in range(32))
     digest=hashlib.sha256(json.dumps(fingerprints,sort_keys=True,separators=(',',':')).encode()).hexdigest()
     return records,digest
 
