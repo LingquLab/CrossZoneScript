@@ -77,13 +77,15 @@ def main():
     witness = config.get('timer_end_witness', False)
     assert type(witness) is bool and (not witness or trace_lanes)
     skip_open_end_clear = config.get('skip_open_end_clear', False)
-    assert type(skip_open_end_clear) is bool and (not skip_open_end_clear or trace_lanes)
+    assert type(skip_open_end_clear) is bool
     timers=config.get('timers',[0,1])
     assert isinstance(timers,list) and timers and len(set(timers))==len(timers) and all(type(t) is int and t in (0,1) for t in timers)
     window_seconds=config.get('window_seconds',1200);assert type(window_seconds) is int and 300<=window_seconds<=1200
     batches=config['batches'];assert batches and len(set(batches))==len(batches)
     assert all(type(bs) is int and bs in (32,64,256,512,1024) for bs in batches)
     if diagnostic:assert mode=='combine' and batches==[32] and timers==([1] if trace_lanes else [0,1])
+    if skip_open_end_clear:
+        assert not store_probe and mode == 'combine' and batches == [32] and timers == [1]
     if mode=='dispatch-combine':assert 1024 not in batches,'passed BS1024 reused separately'
     deadline=config['launch_deadline_epoch'];assert type(deadline) is int and time.time()+360<deadline<=time.time()+3600
     output=args.args_file.resolve().parent;runs=Path.cwd()/'runs'
@@ -148,7 +150,7 @@ def main():
         batches=batches,timers=timers,clock=1,align_mode='at-first',phase_trace=False,candidate=CANDIDATE,
         sdk_commit=SDK_COMMIT,worker_sha256=actual_worker_sha,control_dir=window['control_dir'],cases=window['cases'],
         combine_timer_diagnostic=diagnostic,num_experts=384,
-        timer_store_drain_probe=store_probe,
+        timer_store_drain_probe=store_probe,skip_open_end_clear=skip_open_end_clear,
         cleanup_confirmed=True,formal_abba_completed=False,root_cause_closed=False,
         scope='仅显式新批次单窗30轮；BS128和已通过dispatch-combine BS1024另行只读复用，不是ABBA')
     (output/'stage-performance-summary.json').write_text(json.dumps(report,indent=2)+'\n',encoding='utf-8')
