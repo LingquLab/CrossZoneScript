@@ -18,7 +18,7 @@ def main():
     args=parser.parse_args();transport=json.loads(args.args_file.read_text(encoding='utf-8')).get('transport','urma6')
     assert transport in NATIVE
     output=args.args_file.resolve().parent;runs=Path.cwd()/'runs';windows=[]
-    for iteration in ((1,2) if transport=='urma6' else (3,)):
+    for iteration in ((1,2) if transport=='urma6' else (4,)):
         root=runs/f'pr3-pod2-sized-urma-full-probe-20261213/{iteration}/execution'
         row=json.loads((root/'sized-urma-full-summary.json').read_text(encoding='utf-8'))
         assert row['status']=='PASS' and row['cleanup_confirmed'] and row['native_mte_output_sha256_match']

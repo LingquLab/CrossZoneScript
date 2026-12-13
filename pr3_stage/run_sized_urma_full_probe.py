@@ -7,6 +7,7 @@ from pathlib import Path
 import time
 
 from run_full_statistics_diagnostic import TEMPLATE_SHA,SDK_COMMIT,SDK_LIBRARY_SHA,DEADLINE
+from bootstrap_ports import adapt_controller as safe_bootstrap_controller
 
 WORKER_SHA='bd90ee2726ef89a03720dd96750786df8573554ef2c034ec2ac526bca3606ac4'
 CANDIDATE='718e93f0fdfb5ff2d759bb2463849f94593a6a0a'
@@ -14,11 +15,18 @@ CANDIDATE='718e93f0fdfb5ff2d759bb2463849f94593a6a0a'
 
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--args-file',type=Path,required=True,help='显式JSON；transport默认urma6，可显式urma6p2；batches默认[1024]，continue_remaining默认false，显式开启可补其余BS或6+2路径；preflight_only默认false，true只读CPU预检；固定T0/T1/C1，09:30截止')
+    parser.add_argument('--args-file',type=Path,required=True,help='显式JSON；transport默认urma6；batches默认[1024]；continue_remaining默认false；retry_bind_failure默认false，显式true绑定已确认bind失败并避开客户端临时端口；preflight_only默认false；固定T0/T1/C1，09:30截止')
     args=parser.parse_args();config=json.loads(args.args_file.read_text(encoding='utf-8'))
     assert config.get('deadline_epoch',DEADLINE)==DEADLINE
     output=args.args_file.resolve().parent;runs=Path.cwd()/'runs'
     transport=config.get('transport','urma6');assert transport in ('urma6','urma6p2')
+    retry_bind=config.get('retry_bind_failure',False)
+    if retry_bind:
+        assert transport=='urma6p2'
+        audit=json.loads((runs/'pr3-pod2-urma6p2-full-failure-evidence-20261213/2/execution/partial-reference-bootstrap-evidence.json').read_text(encoding='utf-8'))
+        assert audit['status']=='PASS' and audit['npu_workloads_started'] is False and len(audit['nodes'])==4
+        assert all(n['original_window_status']=='FAIL' and len(n['partial_cases'])==3 for n in audit['nodes'])
+        assert any('Server side bind 41300 failed' in line for n in audit['nodes'] for line in n['first_sdk_errors'])
     batches=config.get('batches',[1024])
     assert isinstance(batches,list) and batches and len(batches)==len(set(batches))
     assert all(type(bs) is int and bs in (32,64,128,256,512,1024) for bs in batches)
@@ -46,10 +54,12 @@ def main():
     host=payload['host'];assert host.count('seconds=min(1800,')==1
     window_seconds=600 if len(batches)==1 else 1200
     payload['host']=host.replace('seconds=min(1800,',f'seconds=min({window_seconds},')
-    compile(payload['host'],'urma-full-host','exec');compile(setup['controller'],'urma-full-controller','exec')
+    controller=safe_bootstrap_controller(setup['controller'],len(batches)*2) if retry_bind else setup['controller']
+    compile(payload['host'],'urma-full-host','exec');compile(controller,'urma-full-controller','exec')
     if config.get('preflight_only',False):
         print(json.dumps(dict(status='PASS',purpose='sized-urma-full-preflight',transport=transport,batches=batches,worker_sha256=WORKER_SHA,
             expected_workspace_bytes=setup['expected_workspace'],sdk_commit=SDK_COMMIT,host_adaptation='PASS',
+            bootstrap_port_policy='outside-client-ephemeral-range' if retry_bind else 'original',
             npu_workloads_started=False,host_commands_run=False)),flush=True)
         return
     assert time.time()<DEADLINE-360,'deadline too close; do not launch'
@@ -58,7 +68,7 @@ def main():
         expected_workspace=setup['expected_workspace'],**{k:sdk[k] for k in ('sdk_commit','sdk_library_sha256','test_source_commit','host_publish_dir')})
     (output/'phase-status.json').write_text(json.dumps(dict(stage='running',mode='full',transport=transport,dispatch_urma_write=True))+'\n',encoding='utf-8')
     namespace=dict(__name__='sized_urma_full_window',__file__=str(phase/'script.py'),PAYLOAD=payload,REQUESTED=requested)
-    exec(compile(setup['controller'],'urma-full-controller','exec'),namespace)
+    exec(compile(controller,'urma-full-controller','exec'),namespace)
     with (phase/'coordinator.log').open('w',encoding='utf-8') as log,contextlib.redirect_stdout(log):namespace['main']()
     window=json.loads((phase/'full-window-summary.json').read_text(encoding='utf-8'))
     assert window['status']=='PASS' and len(window['cases'])==len(batches)*2 and window['worker_sha256']==WORKER_SHA and window['candidate']==CANDIDATE
@@ -84,6 +94,10 @@ print(json.dumps(dict(native_mte_output_sha256_match=True,cleanup_confirmed=True
         native_mte_output_sha256_match=True,cleanup_confirmed=True,formal_abba_completed=False,root_cause_closed=False,
         statistics_policy='original full measurement passes stats=None; no diagnostic monkeypatch',
         scope='Only explicitly requested batches; Native MTE output reference, no Native same-Dispatch-algorithm performance pairing')
+    if retry_bind:
+        active=json.loads((phase/'active-window.json').read_text(encoding='utf-8'))
+        report.update(bootstrap_port_policy=active['bootstrap_port_policy'],bootstrap_port=active['bootstrap_port'],
+            client_ephemeral_range=active['client_ephemeral_range'],prior_failed_window_preserved=True)
     (output/'sized-urma-full-summary.json').write_text(json.dumps(report,indent=2)+'\n',encoding='utf-8')
     (output/'phase-status.json').write_text(json.dumps(report)+'\n',encoding='utf-8');print(json.dumps(report),flush=True)
 

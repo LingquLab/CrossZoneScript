@@ -9,6 +9,7 @@ import time
 from run_stage_capability_smokes import TEMPLATE_SHA,CANDIDATE,DEADLINE
 from run_sized_dispatch_stage import adapt_host as adapt_sized_host
 from run_full_statistics_diagnostic import SDK_COMMIT,SDK_LIBRARY_SHA
+from bootstrap_ports import adapt_controller as safe_bootstrap_controller
 
 WORKER_SHA='5658e5ffea5fa7b53035a10a019af5c5c0181d8f97ac940f14ae0146f066cdf9'
 PLAN=[dict(mode=m,stages=s) for m,s in (
@@ -22,7 +23,8 @@ def adapt_controller(controller):
     assert controller.count(old)==1
     controller=controller.replace(old,"plan=[dict(id=entry['mode']+'-bs0128',mode=entry['mode'],tokens=128,routing='balanced',policy=policy,stages=entry['stages']) for entry in requested['mode_plan']]")
     assert controller.count('range(12)')==1 and controller.count('port+147>=65536')==1
-    return controller.replace('range(12)','range(14)').replace('port+147>=65536','port+151>=65536')
+    controller=controller.replace('range(12)','range(14)').replace('port+147>=65536','port+151>=65536')
+    return safe_bootstrap_controller(controller,14)
 
 
 def adapt_host(host,sdk):
@@ -55,7 +57,7 @@ def main():
     assert config.get('deadline_epoch',DEADLINE)==DEADLINE
     assert config.get('enable_phase',False) is True,'phase stays disabled unless enable_phase=true'
     output=args.args_file.resolve().parent;runs=Path.cwd()/'runs'
-    previous=json.loads((runs/'pr3-pod2-sized-urma-full-probe-20261213/3/execution/sized-urma-full-summary.json').read_text(encoding='utf-8'))
+    previous=json.loads((runs/'pr3-pod2-sized-urma-full-probe-20261213/4/execution/sized-urma-full-summary.json').read_text(encoding='utf-8'))
     assert previous['status']=='PASS' and previous['transport']=='urma6p2' and previous['batches']==[32,64,128,256,512,1024]
     assert previous['cleanup_confirmed'] and previous['native_mte_output_sha256_match'] and previous['candidate']==CANDIDATE and previous['sdk_commit']==SDK_COMMIT
     assert previous['world_size']==32 and previous['worker_sha256']=='bd90ee2726ef89a03720dd96750786df8573554ef2c034ec2ac526bca3606ac4'
