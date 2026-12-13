@@ -29,14 +29,17 @@ def patch_end_witness(source, skip_open_end_clear=False):
             asc_store_dev(witness, cycle);
             asc_sync_data_barrier(DSB_DDR);
             asc_store_dev(witness + 1, asc_load_dev(address));'''
-    patched = source.replace(marker, replacement)
-    if skip_open_end_clear:
-        # The benchmark clears the timer on the launch stream before each invocation.
-        opening = '            fixed(AscendTimer::KERNEL_TIMING_IDX, asc_get_system_cycle(), 0);'
-        assert patched.count(opening) == 1
-        patched = patched.replace(opening, '''            asc_store_dev(data + lane * AscendTimer::COUNTERS_PER_CORE,
+    patched = patch_open_end_clear(source) if skip_open_end_clear else source
+    return patched.replace(marker, replacement)
+
+
+def patch_open_end_clear(source):
+    assert hashlib.sha256(source.encode()).hexdigest() == DISPATCH_TIMER_SHA
+    # The benchmark clears the timer on the launch stream before each invocation.
+    opening = '            fixed(AscendTimer::KERNEL_TIMING_IDX, asc_get_system_cycle(), 0);'
+    assert source.count(opening) == 1
+    return source.replace(opening, '''            asc_store_dev(data + lane * AscendTimer::COUNTERS_PER_CORE,
                           static_cast<int64_t>(asc_get_system_cycle()));''')
-    return patched
 
 
 def prepare_overlay(output,rank,witness=False,skip_open_end_clear=False):
@@ -46,13 +49,18 @@ def prepare_overlay(output,rank,witness=False,skip_open_end_clear=False):
     import shutil
     from pathlib import Path
     base=Path('/run/pr3-ep32-build/venv/lib/python3.12/site-packages/deep_gemm')
-    relative = Path(DISPATCH_TIMER_HEADER if witness else 'include/deep_gemm/mega_moe_timer_device.hpp')
+    dispatch_timer = witness or skip_open_end_clear
+    relative = Path(DISPATCH_TIMER_HEADER if dispatch_timer else 'include/deep_gemm/mega_moe_timer_device.hpp')
     original=(base/relative).read_text()
-    expected = DISPATCH_TIMER_SHA if witness else BASE_HEADER_SHA
-    assert not skip_open_end_clear or witness
-    patched = patch_end_witness(original, skip_open_end_clear) if witness else patch_header(original)
+    expected = DISPATCH_TIMER_SHA if dispatch_timer else BASE_HEADER_SHA
+    if witness:
+        patched = patch_end_witness(original, skip_open_end_clear)
+    elif skip_open_end_clear:
+        patched = patch_open_end_clear(original)
+    else:
+        patched = patch_header(original)
     patched_sha = hashlib.sha256(patched.encode()).hexdigest()
-    if not witness:
+    if not dispatch_timer:
         assert patched_sha == DRAIN_HEADER_SHA
     root=Path(output)/'timer-store-drain-overlay';root.mkdir(parents=True,exist_ok=True)
     target=root/'deep_gemm'
@@ -78,7 +86,8 @@ def prepare_overlay(output,rank,witness=False,skip_open_end_clear=False):
 def inject_worker(worker,witness=False,skip_open_end_clear=False):
     source = '\n\n'.join(('import hashlib', f'BASE_HEADER_SHA = {BASE_HEADER_SHA!r}', f'DRAIN_HEADER_SHA = {DRAIN_HEADER_SHA!r}',
                            f'DISPATCH_TIMER_SHA = {DISPATCH_TIMER_SHA!r}', f'DISPATCH_TIMER_HEADER = {DISPATCH_TIMER_HEADER!r}',
-                           inspect.getsource(patch_header), inspect.getsource(patch_end_witness), inspect.getsource(prepare_overlay)))
+                           inspect.getsource(patch_header), inspect.getsource(patch_end_witness),
+                           inspect.getsource(patch_open_end_clear), inspect.getsource(prepare_overlay)))
     marker='    import torch,torch_npu,deep_gemm';assert worker.count(marker)==1
     setup="    timer_overlay={}\n    exec(compile("+repr(source)+",'timer-store-drain-overlay','exec'),timer_overlay)\n"
     setup += ("    overlay_root=timer_overlay['prepare_overlay'](args.output,int(os.environ['RANK'])*8+local_rank,"
