@@ -109,6 +109,18 @@ def main():
         if reference is not None:assert report['output_hashes_sha256']==reference['output_hashes_sha256'],'same-profile Native A1 output fingerprints mismatch'
         report.update(formal_abba_completed=False,prior_failed_mte_window_preserved=True,
             reference_a1_match=True if reference is not None else None,scope='本次单窗12case；原MTE失败不改写，完整ABBA须独立合并四窗')
+        report['configuration']=dict(hidden=5120,intermediate_hidden=2304,experts=384,topk=6,shared_experts=1,
+            clamp=10,low_latency=1,routing='balanced',output='BF16',allocation_capacity=1024,
+            dispatch='MTE',combine=transport,input_bytes_per_token=5280,routing_metadata_bytes_per_token=72,
+            combine_bytes_per_route=10240,configured_aic=32,configured_aiv=64,actual_active_lanes='未采集',
+            transfer_payload_bytes='未采集；不能用input大小代替实际传输payload',
+            ccu_payload_loop_ms_bank='不适用',per_peer_bandwidth='未采集',
+            topology='64rank；逻辑上限63peer/rank、2016无向对/4032方向；跨机56peer/rank、1792对/3584方向；实际激活peer/卡对、瞬时双向并发未采集',
+            statistics='同轮64rank最大NPU stream event耗时的Min/P50/P95/Max，单位us；每case10预热+30正式',
+            timing_boundary='full准备、JIT、clock校准及校验在event外；C1/at-first/lead200000us',
+            control='Native HCCL；TileXR同域Host bootstrap，无Gloo',
+            container_image='sha256:6894d9e1a4ddcaf28a062520d74e289a8d85d0aebf0f5d76ed5431418b754b2e',
+            sdk_identity='沿用原64p已验收容器；本回执未重新导出SDK库哈希')
         (output/'queued64-full-summary.json').write_text(json.dumps(report,indent=2)+'\n',encoding='utf-8')
         state.write_text(json.dumps(dict(stage='WINDOW_PASS',control_dir=report['control_dir'],timer_cases=12))+'\n',encoding='utf-8')
         # 完整端点及逐rank内容留在绿区；跨区仅返回每case统计和固定身份。
