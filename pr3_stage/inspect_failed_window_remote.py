@@ -93,6 +93,7 @@ def main():
         errors = list(dict.fromkeys(errors))
         r['log_scan'] = dict(total_bytes=size, scanned_bytes=len(data), complete=size <= 4 * 1024 * 1024,
             matching_error_lines=len(errors), first_errors=errors[:5], last_errors=errors[-2:] if len(errors)>5 else [],
+            primary_errors=[line for line in errors if re.search(r'[A-Za-z_]+Error:|\berror:',line) and 'Terminating process' not in line][:8],
             traceback_frames=list(dict.fromkeys(frames))[:4], event_count=len(events), last_events=events[-4:])
     pids = sorted({pid for card in state['cards'] for pid in card['pids']})
     boot = next(float(line.split()[1]) for line in Path('/proc/stat').read_text().splitlines() if line.startswith('btime '))

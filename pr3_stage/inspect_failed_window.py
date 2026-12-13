@@ -20,6 +20,8 @@ SUBJECTS = {
         phase='window', run_prefix='ep64-perf-full-urma6p2-B1-', host_start=57, count=8),
     'native64_urma_mte_small': dict(task='pr3-green64-native-urma-dispatch-small-20261213', iteration=2,
         phase='native-A1', run_prefix='ep64-native-urma-dispatch-full-mte-A1-', host_start=57, count=8),
+    'native64_public_cq_queued': dict(task='pr3-green64-native-urma-dispatch-small-20261213', iteration=4,
+        queued_attempt=True,run_prefix='ep64-native-urma-dispatch-full-mte-A1-',host_start=57,count=8),
 }
 
 
@@ -51,6 +53,7 @@ def compact_node(node):
     result['log_scan'] = {k: log[k] for k in ('total_bytes', 'scanned_bytes', 'complete',
         'matching_error_lines', 'event_count') if k in log}
     result['log_scan'].update(first_errors=[str(x)[:280] for x in log.get('first_errors', [])[:3]],
+        primary_errors=[str(x)[:360] for x in log.get('primary_errors',[])[:6]],
         last_errors=[str(x)[:280] for x in log.get('last_errors', [])[:1]],
         traceback_frames=[str(x)[:220] for x in log.get('traceback_frames', [])[:2]],
         last_events=log.get('last_events', [])[-1:])
@@ -88,21 +91,33 @@ def export_summary(report):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--args-file', type=Path, required=True,
-        help='显式JSON subject=combine32/b1_64/native64_6p2/tilexr64_6p2_bs64/native64_urma_mte_small；不接受任意run或主机，不启动NPU或清理进程')
+        help='显式JSON subject=combine32/b1_64/native64_6p2/tilexr64_6p2_bs64/native64_urma_mte_small/native64_public_cq_queued；固定失败窗，第4轮从受限attempt目录解析；不接受任意run/主机，不启动NPU或清理进程')
     args = parser.parse_args()
     config = json.loads(args.args_file.read_text(encoding='utf-8'))
     spec = SUBJECTS[config['subject']]
     output = args.args_file.resolve().parent
     runs = Path.cwd() / 'runs'
-    phase = runs / spec['task'] / str(spec['iteration']) / 'execution' / spec['phase']
+    execution=runs/spec['task']/str(spec['iteration'])/'execution'
+    if spec.get('queued_attempt'):
+        state=json.loads((execution/'candidate-queue-state.json').read_text(encoding='utf-8'))
+        assert state['stage']=='STOPPED_WITH_UNVERIFIED_OR_WORKLOAD_EFFECTS'
+        name=Path(state['window_directory']).name
+        assert re.fullmatch(r'attempt[0-9]{3}',name)
+        assert Path(state['window_directory']).resolve()==(execution/name).resolve()
+        phase=execution/name/'native-A1'
+    else:phase=execution/spec['phase']
     active = json.loads((phase / 'active-window.json').read_text(encoding='utf-8'))
     hosts = ['7.248.102.' + str(i) for i in range(spec['host_start'], spec['host_start'] + spec['count'])]
     assert active['hosts'] == hosts and active['candidate'] == CANDIDATE
-    if config['subject']=='native64_urma_mte_small':
+    if config['subject'] in ('native64_urma_mte_small','native64_public_cq_queued'):
         assert re.fullmatch(re.escape(spec['run_prefix'])+'[0-9a-f]{10}',active['run_id'])
         assert (active['backend'],active['transport'],active['trial'])==('native','mte','A1')
         assert active['dispatch_urma_write'] is True and active['batches']==[32] and active['timer_order']==[0]
-        assert active['worker_sha256']=='4a10dd59d1d294451c6fe9fe965a6b4da9037d0910c3f29fbecaa5a8d2ba723f'
+        expected='caa02454cdec58cdabfa864d8814f8c10f1ac3beb502a03f5ad6f63db3af8ce6' if spec.get('queued_attempt') else '4a10dd59d1d294451c6fe9fe965a6b4da9037d0910c3f29fbecaa5a8d2ba723f'
+        assert active['worker_sha256']==expected
+        if spec.get('queued_attempt'):
+            assert active['writer_overlay']=='public-batch-cq-retired'
+            assert active['writer_overlay_sha256']=='31863543864f747c79e88488ead5b8be50a3f48d7f7293f04012cf2f766ede6a'
         assert len(active['plan'])==1 and active['plan'][0]['tokens']==32 and active['plan'][0]['policy']=='mte'
     elif config['subject'] in ('native64_6p2', 'tilexr64_6p2_bs64'):
         assert re.fullmatch(re.escape(spec['run_prefix']) + '[0-9a-f]{10}', active['run_id'])
@@ -139,7 +154,12 @@ def main():
     report = dict(status='PASS', purpose='bounded read-only failure evidence; not workload PASS',
         subject=config['subject'], npu_workloads_started=False, window_identity={key: active[key] for key in
         ('run_id', 'control', 'backend', 'transport', 'mode', 'trial', 'worker_sha256', 'candidate',
-         'batches', 'timer_order', 'bootstrap_port', 'window_seconds', 'deadline_epoch') if key in active}, nodes=nodes)
+         'batches', 'timer_order', 'bootstrap_port', 'window_seconds', 'deadline_epoch','writer_overlay','writer_overlay_sha256') if key in active}, nodes=nodes)
+    if spec.get('queued_attempt'):
+        report['queue_state']=state
+        p=execution/'previous-admission-proof.json'
+        previous=json.loads(p.read_text(encoding='utf-8'))
+        report['previous_iteration3_no_launch_verified']=previous.get('no_release_verified') is True and previous.get('npu_workloads_started') is False
     # Host可能在创建本地result之前失败，保留控制器已经保存的有限错误摘要。
     for name in ('nodes.json', 'nodes-with-records.json'):
         p = phase / name

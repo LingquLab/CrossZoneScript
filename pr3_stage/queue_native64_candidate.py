@@ -93,7 +93,8 @@ def main():
                 try:proof=prove_no_launch(phase,ssh)
                 except Exception as evidence_error:
                     save('STOPPED_WITH_UNVERIFIED_OR_WORKLOAD_EFFECTS',window_directory=str(folder),npu_launch_confirmed=None)
-                    error.add_note('未满足仅资源拒绝的自动重排边界：'+str(evidence_error))
+                    add_note=getattr(error,'add_note',None)
+                    if callable(add_note):add_note('未满足仅资源拒绝的自动重排边界：'+str(evidence_error))
                     raise error from evidence_error
                 evidence.append(proof)
                 (output/'admission-rejections.json').write_text(json.dumps(evidence,indent=2)+'\n',encoding='utf-8')
