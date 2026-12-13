@@ -375,7 +375,9 @@ def sample(kind, pct, bs, label=None, checkout=None, candidate_cache=None, kerne
         if driver_builder is not None:
             # Keep __file__ next to the original driver's resources for spawned workers.
             mode = " tail-block" if kind == "timer" and label in cfg.get("last_block_mte_percent", {}) else ""
-            prepare_driver = "\n".join(["timer_driver=$(mktemp tests/ep64_traffic_XXXXXXXX.py)",
+            driver_dir = paths.get("timer_tests", "tests") if kind == "timer" else "tests"
+            template = q(driver_dir + "/ep64_traffic_XXXXXXXX.py")
+            prepare_driver = "\n".join(["timer_driver=$(mktemp " + template + ")",
                                         """trap 'rm -f -- "$timer_driver"' EXIT""",
                                         shlex.join([args[0], "-c", driver_builder, args[1]]) + ' "$timer_driver"' + mode])
             launch = q(args[0]) + ' "$timer_driver" ' + shlex.join(args[2:])
