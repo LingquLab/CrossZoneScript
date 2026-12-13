@@ -4,7 +4,6 @@ import ast
 import hashlib
 import json
 from pathlib import Path
-import re
 
 from bootstrap_ports import adapt_controller as safe_bootstrap_controller
 from run_e192_stage_pair import change
@@ -24,27 +23,60 @@ def extract_controller(tree):
     return call.args[0].value
 
 
+class ConfigureFullHost(ast.NodeTransformer):
+    def __init__(self):self.counts=dict(timeout=0,worker_write=0,arguments=0,model_validation=0)
+    def visit_Assign(self,node):
+        self.generic_visit(node)
+        if any(isinstance(t,ast.Name) and t.id=='seconds' for t in node.targets):
+            for call in ast.walk(node.value):
+                if not (isinstance(call,ast.Call) and isinstance(call.func,ast.Name) and call.func.id=='min'
+                        and 'deadline_epoch' in ast.unparse(call)):continue
+                for index,arg in enumerate(call.args):
+                    if isinstance(arg,ast.Constant) and type(arg.value) is int and 60<=arg.value<=7200:
+                        call.args[index]=ast.parse("CONFIG['window_seconds']",mode='eval').body
+                        self.counts['timeout']+=1
+        if (any(isinstance(t,ast.Name) and t.id=='args' for t in node.targets)
+                and isinstance(node.value,ast.List)
+                and any(isinstance(e,ast.Constant) and e.value=='--backend' for e in node.value.elts)):
+            node.value.elts.extend([ast.Constant(value='--num-experts'),ast.Constant(value='192')])
+            self.counts['arguments']+=1
+        if (isinstance(node.value,ast.Subscript) and isinstance(node.value.value,ast.Name)
+                and node.value.value.id=='record' and isinstance(node.value.slice,ast.Constant)
+                and node.value.slice.value=='measurement'):
+            checks=ast.parse("assert record['num_experts']==192 and record['experts_per_rank']==6\nassert record['model_variant']=='e192' and record['case']['num_experts']==192\nassert record['requires_same_experts_reference'] is True").body
+            self.counts['model_validation']+=1
+            return checks+[node]
+        return node
+    def visit_Expr(self,node):
+        self.generic_visit(node)
+        call=node.value
+        if (isinstance(call,ast.Call) and isinstance(call.func,ast.Attribute) and call.func.attr=='write_text'
+                and len(call.args)>0 and isinstance(call.args[0],ast.Name) and call.args[0].id=='WORKER_CODE'):
+            check=ast.parse("library=Path(CONFIG['host_publish_dir'])/'sdk-install/lib64/libtile-comm.so'\nassert hashlib.sha256(library.read_bytes()).hexdigest()==CONFIG['sdk_library_sha256']").body
+            self.counts['worker_write']+=1
+            return check+[node]
+        return node
+    def visit_Compare(self,node):
+        self.generic_visit(node)
+        if (isinstance(node.left,ast.Subscript) and isinstance(node.left.value,ast.Name)
+                and node.left.value.id=='record' and isinstance(node.left.slice,ast.Constant)
+                and node.left.slice.value=='case' and len(node.ops)==1 and isinstance(node.ops[0],ast.Eq)
+                and isinstance(node.comparators[0],ast.Name) and node.comparators[0].id=='case'):
+            node.comparators[0]=ast.parse('dict(case,num_experts=192)',mode='eval').body
+        return node
+
+
 def adapt_full_host(host,sdk):
     for old,new in [
         ("'--tilexr-source','/opt/pr3/TileXR/source'","'--tilexr-source',"+repr(sdk['sdk_source'])),
         ("'--tilexr-install','/opt/pr3/TileXR/install'","'--tilexr-install',"+repr(sdk['sdk_install'])),
         ("'cd /opt/pr3; '",repr('export LD_LIBRARY_PATH='+sdk['sdk_install']+'/lib64:"$LD_LIBRARY_PATH"; cd /opt/pr3; '))]:
         host=change(host,old,new)
-    host,count=re.subn(r'seconds=min\((?:600|900|1500),',"seconds=min(CONFIG['window_seconds'],",host)
-    assert count==1,'full host timeout boundary missing or ambiguous'
-    marker="    (local/'worker.py').write_text(WORKER_CODE)"
-    host=change(host,marker,"    library=Path(CONFIG['host_publish_dir'])/'sdk-install/lib64/libtile-comm.so'\n    assert hashlib.sha256(library.read_bytes()).hexdigest()==CONFIG['sdk_library_sha256']\n"+marker)
-    marker="        if CONFIG.get('dispatch_urma_write'):args.append('--dispatch-urma-write')"
-    host=change(host,marker,"        args+=['--num-experts','192']\n"+marker)
-    marker="                        measurement=record['measurement']"
-    checks="""                        assert record['num_experts']==192 and record['experts_per_rank']==6
-                        assert record['model_variant']=='e192' and record['case']['num_experts']==192
-                        assert record['requires_same_experts_reference'] is True
-"""
-    host=change(host,marker,checks+marker)
-    host=host.replace("record['case']==case","record['case']==dict(case,num_experts=192)")
-    host=host.replace("record['case'] == case","record['case'] == dict(case,num_experts=192)")
-    return add_prelaunch_diagnostics(host)
+    marker="        before=helpers.occupancy()\n        assert all(v=='idle' for v in before.values())"
+    if marker in host:host=add_prelaunch_diagnostics(host)
+    transform=ConfigureFullHost();tree=transform.visit(ast.parse(host));ast.fix_missing_locations(tree)
+    assert all(n==1 for n in transform.counts.values()),'full host adaptation boundaries: '+str(transform.counts)
+    return ast.unparse(tree)+'\n',transform.counts
 
 
 class ConfigureFull(ast.NodeTransformer):
@@ -80,7 +112,7 @@ def main():
     assert proof['status']=='PASS' and not proof['npu_workloads_started']
     worker=(prepared/'worker_full_e192.py').read_text(encoding='utf-8')
     assert hashlib.sha256(worker.encode()).hexdigest()==FULL_SHA
-    payload['worker']=worker;payload['host']=adapt_full_host(payload['host'],proof['sdk'])
+    payload['worker']=worker;payload['host'],host_counts=adapt_full_host(payload['host'],proof['sdk'])
     original=extract_controller(tree)
     (output/'full-controller-original.py').write_text(original,encoding='utf-8',newline='\n')
     controller=safe_bootstrap_controller(original,12)
@@ -103,7 +135,7 @@ def main():
         host_commands_run=False,npu_workloads_started=False,full_order_supported=reverse_supported,
         full_order=['native-A1','tilexr-B1','tilexr-B2','native-A2'],worker_sha256=FULL_SHA,
         host_sha256=hashlib.sha256(payload['host'].encode()).hexdigest(),controller_sha256=hashlib.sha256(controller.encode()).hexdigest(),
-        sdk=proof['sdk'],deadline_replacements=transform.deadlines,config_identity_updates=transform.config_updates,
+        sdk=proof['sdk'],host_adaptation_counts=host_counts,deadline_replacements=transform.deadlines,config_identity_updates=transform.config_updates,
         functions=functions,summary_json_names=sorted({s for s in constants if s.endswith('.json') and '/' not in s and len(s)<90}),
         native_entry='原生既有MegaMoECase.run_fused full入口；TileXR对应full测试入口，保持E192独立参考',
         limitation='仅CPU适配；尚未实机验证full、ABBA、其他BS或端口；当前GMM窗口不受影响')
