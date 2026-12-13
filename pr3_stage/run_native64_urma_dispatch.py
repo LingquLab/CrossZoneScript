@@ -48,14 +48,35 @@ def adapt_templates(host,controller):
     return host,controller
 
 
+def verify_idle_rejection(previous):
+    state=json.loads((previous/'native64-urma-state.json').read_text(encoding='utf-8'))
+    phase=previous/'native-A1'
+    assert state['stage']=='STOPPED_WITHOUT_PASS' and state['active_window_exists'] is False
+    assert not (phase/'active-window.json').exists(), 'previous window identity exists; inspect effects instead of relaunch'
+    assert not (phase/'full-window-summary.json').exists()
+    assert not (previous/'native64-urma-summary.json').exists()
+    wait=json.loads((phase/'resource-wait.json').read_text(encoding='utf-8'))
+    assert type(wait['stable']) is int and wait['stable']<6
+    return dict(previous_stage=state['stage'],stable=wait['stable'],
+        no_active_window_verified=True,npu_workloads_started=False,
+        reason='previous attempt ended at idle gate before window initialization')
+
+
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--args-file',type=Path,required=True,help='显式JSON；preflight_only默认false；queue_wait_seconds默认120，上限600；window_seconds默认600，上限900。固定57–64各0–7、原生URMA Dispatch/MTE Combine/BS32/T0/C1/phase0，10预热30正式；不启动TileXR、不计算后端百分比。')
+    parser.add_argument('--args-file',type=Path,required=True,help='显式JSON；preflight_only默认false；queue_wait_seconds默认120，上限3600；window_seconds默认600，上限900；resume_after_idle_iteration默认null，显式正整数时必须先核对前轮在idle gate结束且没有active-window，再继续等待。固定57–64各0–7、原生URMA Dispatch/MTE Combine/BS32/T0/C1/phase0，10预热30正式；不启动TileXR、不计算后端百分比。')
     args=parser.parse_args();config=json.loads(args.args_file.read_text(encoding='utf-8'))
-    assert set(config)<=set(('preflight_only','queue_wait_seconds','window_seconds'))
+    assert set(config)<=set(('preflight_only','queue_wait_seconds','window_seconds','resume_after_idle_iteration'))
     wait=config.get('queue_wait_seconds',120);seconds=config.get('window_seconds',600)
-    assert type(wait) is int and 120<=wait<=600 and type(seconds) is int and 600<=seconds<=900
+    assert type(wait) is int and 120<=wait<=3600 and type(seconds) is int and 600<=seconds<=900
     output=args.args_file.resolve().parent;runs=Path.cwd()/'runs'
+    previous_iteration=config.get('resume_after_idle_iteration')
+    if previous_iteration is not None:
+        assert type(previous_iteration) is int and previous_iteration>0
+        previous=runs/'pr3-green64-native-urma-dispatch-small-20261213'/str(previous_iteration)/'execution'
+        assert previous.resolve()!=output.resolve()
+        proof=verify_idle_rejection(previous)
+        (output/'previous-idle-rejection-proof.json').write_text(json.dumps(proof,indent=2)+'\n',encoding='utf-8')
     original=(runs/'pr3-green64-full-main-matrix-20261213/3/execution/script.py').read_text(encoding='utf-8')
     assert hashlib.sha256(original.encode()).hexdigest()==SOURCE_SHA
     saved=literal_assignments(original)
