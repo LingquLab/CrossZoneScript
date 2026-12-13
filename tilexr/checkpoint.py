@@ -16,18 +16,20 @@ class SavedLines:
         return "\n".join(self.rows)
 
 
-def local_samples(bench, suite, case, manifests, ranks, lib):
+def local_samples(bench, suite, case, manifests, ranks, lib, batch_dir=None, hosts=()):
     cid = case["case_id"]
     warm, rounds = manifests["warmup"], manifests["rounds"]
     result = []
     for rank in range(ranks):
         log = bench/"batch"/f"server-0-rank-{rank}.log"
         if suite in DISTRIBUTED:
-            candidates = [p for p in bench.glob(f"batch*/rank-{rank}.log")
-                          if (p.parent/"commands.json").is_file() and
-                          cid in json.loads((p.parent/"commands.json").read_text()).get("case_ids",[])]
-            if len(candidates)!=1: return None
-            log=candidates[0]
+            if batch_dir is None: return None
+            log=batch_dir/f"rank-{rank}.log"
+            meta=log.with_suffix(".host.json")
+            if not meta.is_file(): return None
+            binding=json.loads(meta.read_text())
+            if binding.get("host")!=hosts[rank//8] or binding.get("device")!=manifests["devices"][rank%8]:
+                return None
         if not log.is_file():
             return None
         lines=lib.split_batch_log(log,[cid])[cid]
@@ -59,7 +61,9 @@ def recover(base, group, suite, ids):
         if not remaining: break
         bench=attempt/"bench"
         outcome=attempt/"outcome.json"
-        if not outcome.is_file() or not json.loads(outcome.read_text()).get("killed"):
+        if not outcome.is_file(): continue
+        status=json.loads(outcome.read_text())
+        if not status.get("killed") and not (suite in {"T4","T5"} and status.get("exit_code") not in (None,0)):
             continue
         invocation=json.loads((attempt/"invocation.json").read_text())
         if invocation["revision"]!=revision or not (bench/"manifest.json").is_file(): continue
@@ -70,11 +74,19 @@ def recover(base, group, suite, ids):
             from cluster_recovery import recover_cluster
             recover_cluster(base,bench,dest,remaining,manifest,revision,digest)
             continue
+        groups={}
+        hosts=()
+        if suite in DISTRIBUTED:
+            hosts=json.loads((base/"placement.json").read_text())["names"]
+            for commands in bench.glob("batch-*/commands.json"):
+                for cid in json.loads(commands.read_text()).get("case_ids",[]):
+                    if cid in groups: raise ValueError(f"duplicate native group for {cid}")
+                    groups[cid]=commands.parent
         rows=json.loads((bench/"cases.json").read_text())["cases"]
         for case in rows:
             cid=case["case_id"]
             if cid not in remaining or cid not in invocation["cases"]: continue
-            samples=local_samples(bench,suite,case,manifest,ranks,lib)
+            samples=local_samples(bench,suite,case,manifest,ranks,lib,groups.get(cid),hosts)
             if samples is None: continue
             per_round,summary=lib.statistics_by_round(samples,range(ranks),20)
             with tempfile.TemporaryDirectory(dir=dest) as tmp:
@@ -86,7 +98,9 @@ def recover(base, group, suite, ids):
                 lib.write_json(stage/"meta.json",{**manifest,**case,"source_attempt":str(attempt)})
                 lib.write_json(stage/"recovery.json",{"case":cid,"revision":revision,"binary_sha256":digest,
                     "attempt":str(attempt),"source_manifest":str(bench/"manifest.json"),
-                    "group_status":"interrupted","ranks":ranks,"warmup":5,"rounds":20,"clock_align":True})
+                    "group_status":"interrupted" if status.get("killed") else "failed",
+                    "clock_env":invocation.get("clock_env",{}),
+                    "ranks":ranks,"warmup":5,"rounds":20,"clock_align":True})
                 try: stage.rename(dest/cid)
                 except FileExistsError: pass
     return {cid:dest/cid for cid in ids if (dest/cid/"recovery.json").is_file()}

@@ -1,4 +1,4 @@
-"""Read the saved evidence for the first distributed T4 attempt in batch six."""
+"""Inspect a completed T4 attempt in batch six and optionally validate saved rounds."""
 import json
 import re
 import sys
@@ -12,7 +12,7 @@ def errors(path):
         lines = stream.read().decode("utf-8", "replace").splitlines()
     found = []
     for line in lines:
-        if not re.search(r"fail|error|exception|mismatch|invalid|unsupported|unrecognized|cannot|not found|requires|killed|signal|timed out|return code|exit status", line, re.I):
+        if "correctness=pass" in line or not re.search(r"fail|error|exception|mismatch|invalid|unsupported|unrecognized|cannot|not found|requires|killed|signal|timeout|timed out|return code|exit status|deadline|abort|expired|exceed", line, re.I):
             continue
         if re.search(r"password|secret|token|authorization|private key|https?://", line, re.I):
             continue
@@ -27,9 +27,9 @@ def errors(path):
     return found[-8:]
 
 
-def inspect(base):
+def inspect(base, number=1):
     out = base / "results"
-    attempt = out / "batches-50/batch-006/T4-attempt-001"
+    attempt = out / "batches-50/batch-006" / f"T4-attempt-{number:03d}"
     outcome = json.loads((attempt / "outcome.json").read_text())
     selection = json.loads((attempt / "selection.json").read_text())
     messages = Counter()
@@ -39,33 +39,62 @@ def inspect(base):
         logs = list(bench.glob("T4-*/rank-*.log"))
     for log in logs:
         messages.update(errors(log))
+    native_groups = []
+    for commands in sorted(bench.glob("batch-*/commands.json")):
+        cases = json.loads(commands.read_text())["case_ids"]
+        native_groups.append({"group":commands.parent.name,"first":cases[0],"last":cases[-1],
+                              "rank_logs":len(list(commands.parent.glob("rank-*.log")))})
     return {
         "exit_code": outcome["exit_code"], "killed": outcome["killed"],
         "rank_exit_counts": dict(Counter(outcome["rank_exits"].values())),
         "selected": len(selection), "validated": outcome["validated"],
         "campaign_passed": len(set(json.loads((out / "scheduler.json").read_text())["passed"])),
-        "rank_logs": len(logs), "rank_errors": messages.most_common(8),
+        "rank_logs": len(logs), "rank_errors": messages.most_common(10), "groups": native_groups,
         "launcher_errors": errors(attempt / "launcher.log"),
     }
 
 
 def main():
-    from build import SESSION
+    from build import HERE, SESSION
     from connection import connect, execute
+    from phase import WATCH
 
     saved = Path("runs/tilexr-ep64-t1-t9-batch50/1/execution/args.json")
     binding = json.loads(saved.read_text(encoding="utf-8"))
     base = json.loads((SESSION / "build.json").read_text())["base"]
+    args = json.loads(Path(sys.argv[sys.argv.index("--args-file")+1]).read_text(encoding="utf-8"))
+    number = int(args.get("attempt",1))
     with connect(binding) as jump:
-        rows = execute(jump, binding["nodes"][0], ["python3", "-B", "-", "--inspect", base],
+        node = binding["nodes"][0]
+        rows = execute(jump, node, ["python3", "-B", "-", "--inspect", base, str(number)],
                        data=Path(__file__).read_bytes(), timeout=90)
-    if len(rows) != 1:
-        raise ValueError("missing T4 attempt evidence")
-    print(rows[0])
+        if len(rows) != 1:
+            raise ValueError("missing T4 attempt evidence")
+        report = json.loads(rows[0])
+        if args.get("recover"):
+            recover_code = (HERE/"checkpoint.py").read_bytes() + b"""
+base=Path.cwd()
+group=base/'results/batches-50/batch-006'
+ids=[r['id'] for r in json.loads((group/'cases.json').read_text()) if r['suite']=='T4']
+hits=recover(base,group,'T4',ids)
+passed=set(json.loads((base/'results/scheduler.json').read_text())['passed'])
+print('T7 '+json.dumps({'saved_cases':sorted(hits),'checked_total':len(passed|set(hits))}))
+"""
+            check = execute(jump,node,["bash","-c",'cd "$1" && exec python3 -B -',"tilexr",base],
+                            data=recover_code, timeout=180)
+            if len(check)!=1: raise ValueError("missing checkpoint counts")
+            report.update(json.loads(check[0]))
+        if "cursor" in args:
+            watch = execute(jump,node,["python3","-B","-c",WATCH,base,str(int(args["cursor"])),"0"])
+            if len(watch)!=1: raise ValueError("missing journal cursor")
+            journal = json.loads(watch[0])
+            report.update(cursor=journal["cursor"],last=journal["last"],
+                          measured=[e["case"] for e in journal["events"] if e["event"]=="case_measured"])
+    print(json.dumps(report,separators=(",",":")))
 
 
 if __name__ == "__main__":
     if sys.argv[1:2] == ["--inspect"]:
-        print("T7 " + json.dumps(inspect(Path(sys.argv[2]))))
+        print("T7 " + json.dumps(inspect(Path(sys.argv[2]), int(sys.argv[3]))))
     else:
         main()
