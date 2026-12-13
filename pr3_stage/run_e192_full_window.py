@@ -35,14 +35,16 @@ def main():
     assert type(prerequisite) is int and prerequisite in (4,5)
     prerequisite_mode={4:'no-combine',5:'no-dispatch'}[prerequisite]
     output=args.args_file.resolve().parent;runs=Path.cwd()/'runs'
-    assets=runs/'pr3-pod2-e192-full-assets-20261213/4/execution'
+    recovery=runs/'pr3-pod2-e192-full-failure-evidence-20261213/3/execution'
+    assets=recovery/'corrected-assets'
     proof=json.loads((assets/'e192-full-assets-proof.json').read_text(encoding='utf-8'))
     assert proof['status']=='PASS' and proof['full_order_supported'] and proof['npu_workloads_started'] is False
+    assert proof['candidate']==CANDIDATE and proof['wheel_sha256']==CURRENT_WHEEL and proof['identity_replacements']==2
     payload=json.loads((assets/'payload_full_e192.json').read_text(encoding='utf-8'))
     controller=(assets/'controller_full_e192.py').read_text(encoding='utf-8')
     assert hashlib.sha256(payload['worker'].encode()).hexdigest()==proof['worker_sha256']==FULL_SHA
     assert hashlib.sha256(payload['host'].encode()).hexdigest()==proof['host_sha256']=='0d150ded4f216d4197b5053ffc4f802a05a570963e6d923e49f275eb67e65e58'
-    assert hashlib.sha256(controller.encode()).hexdigest()==proof['controller_sha256']=='a0ca2b1d8cc8c24e0dfd39ea7733dea5fe296520e72cb8869ce0a406610442b2'
+    assert hashlib.sha256(controller.encode()).hexdigest()==proof['controller_sha256']=='57d961eeaae4c44f28738f8805e2633f5a424a872b65e046c3af05ba10763d6d'
     original=(runs/'pr3-pod2-full-mte-native-A1-20261212/1/execution/script.py').read_text(encoding='utf-8')
     assert hashlib.sha256(original.encode()).hexdigest()==BASE_SHA
     tree=ast.parse(original)
@@ -68,7 +70,8 @@ def main():
         assert reference['batches']==BATCHES and reference['worker_sha256']==FULL_SHA
     plan=dict(world_size=32,num_experts=192,experts_per_rank=6,op_mode='full',backend=backend,trial=trial,transport=transport,
         batches=BATCHES,timer_order=[1,0] if trial in ('B2','A2') else [0,1],clock=1,align_mode='at-first',phase_trace=False,
-        warmups=10,iterations=30,candidate=CANDIDATE,worker_sha256=FULL_SHA,window_seconds=seconds,
+        warmups=10,iterations=30,candidate=CANDIDATE,wheel_sha256=namespace['WHEEL'],
+        actual_controller_candidate=namespace['CANDIDATE'],worker_sha256=FULL_SHA,window_seconds=seconds,
         reference_iteration=iteration,prerequisite_stage_iteration=prerequisite,full_order=proof['full_order'],formal_abba_completed=False)
     (output/'e192-full-plan.json').write_text(json.dumps(plan,indent=2)+'\n',encoding='utf-8')
     summary_keys=sorted({k.arg for n in ast.walk(ast.parse(controller)) if isinstance(n,ast.Call) and isinstance(n.func,ast.Name) and n.func.id=='dict' for k in n.keywords if k.arg})
@@ -77,6 +80,16 @@ def main():
             host_commands_run=False,plan=plan,controller_summary_fields=summary_keys,
             raw_samples_aggregation='另用e192_full_records合并每侧两窗原始采样，不平均分位数')),flush=True)
         return
+    failed=json.loads((recovery/'evidence/failed-window-evidence.json').read_text(encoding='utf-8'))
+    assert failed['window_identity']['run_id']=='ep32-e192-perf-full-mte-A1-a2ab6a8ad5'
+    assert failed['window_identity']['candidate']=='6eecf7c3b0dbc57b4468be31de391053ed5d8201'
+    assert len(failed['nodes'])==4
+    for node in failed['nodes']:
+        assert node['resource']['all_idle'] is True and not node['resource']['controller_pids'] and not node['resource']['controller_scan_uncertain']
+        assert not node['process_scan_uncertain'] and not node['target_named_processes_and_descendants']
+        assert not node['device_processes'] and not node['cases'] and node['final_cleanup_records']==0
+        assert 'worker.log' not in node['files'] and 'result.json' not in node['files']
+    assert failed['nodes'][0]['shared_prelaunch_markers']['ready_count']==0
     current=json.loads((runs/f'pr3-pod2-e192-stage-pair-20261213/{prerequisite}/execution/e192-stage-pair-summary.json').read_text(encoding='utf-8'))
     assert current['status']=='PASS' and current['cleanup_confirmed'] and current['num_experts']==192 and current['paired_timer_cases']==12
     assert current['op_mode']==prerequisite_mode and current['transport']=='mte' and current['batches']==BATCHES
