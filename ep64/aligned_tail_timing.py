@@ -46,6 +46,12 @@ def rank_timing(rows, rank, bs):
                        tail_mte_window=last-first, last_gmm2_issue_to_first_tail_mte=first-max(gmm2),
                        last_tail_mte_to_last_reduce_poll_end=reduce_end-last)
     lanes = defaultdict(list)
+    for events in tail.values():
+        if len(events) > 1 and all(n == 1 for _,_,n in events):
+            ordered = sorted(events)
+            gaps = [b[0]-a[1] for a,b in zip(ordered,ordered[1:])]
+            assert min(gaps) >= 0
+            lanes["tail_same_core_row_gap"].extend(gaps)
     last_send = last
     if doorbells:
         final_doorbell = max(max(ev) for ev in doorbells.values())
