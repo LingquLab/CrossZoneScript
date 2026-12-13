@@ -2,7 +2,7 @@
 import json,tarfile
 from pathlib import Path
 ROOT=Path(__file__).parent
-CANN='/usr/local/Ascend/cann-9.3.0.P257'
+CANN='/usr/local/Ascend/cann-9.3.0'
 
 def main():
  for branch in ['m128']:

@@ -3,7 +3,7 @@ import contextlib,hashlib,io,json,os,subprocess,sys
 from pathlib import Path
 import cache_tools
 ROOT=Path(__file__).parent
-CANN=Path('/usr/local/Ascend/cann-9.3.0.P257')
+CANN=Path('/usr/local/Ascend/cann-9.3.0')
 
 def sha(p):return hashlib.sha256(Path(p).read_bytes()).hexdigest()
 
@@ -21,9 +21,9 @@ def main():
   for name in ['bisheng','ld.lld']:assert subprocess.run([str(task/'jit/runtime-cann/bin'/name),'--forbidden-compile'],capture_output=True).returncode==78
   env=dict(os.environ,PYTHONPATH=str(snapshot),PYTHONDONTWRITEBYTECODE='1',DG_JIT_CACHE_DIR=str(task/'jit'))
   env['LD_LIBRARY_PATH']=str(CANN/'tools/hcc/aarch64-target-linux-gnu/lib64')+':'+env.get('LD_LIBRARY_PATH','')
-  p=subprocess.run([sys.executable,'-c','import torch,torch_npu,deep_gemm; assert not torch.npu.is_initialized(); print("HOST_IMPORT_NO_NPU_OK")'],cwd=snapshot,env=env,capture_output=True,text=True,timeout=35)
+  p=subprocess.run([sys.executable,'-c','import torch,torch_npu,deep_gemm; assert not torch.npu.is_initialized(); import json; print(json.dumps(dict(torch_version=torch.__version__,torch_npu_version=torch_npu.__version__,npu_initialized=torch.npu.is_initialized())))'],cwd=snapshot,env=env,capture_output=True,text=True,timeout=35)
   assert p.returncode==0,'Host import failed: '+p.stderr[-1800:]
-  branches.append(dict(branch=branch,commit=manifest['commit'],native_sha256=sha(native),cache_entries=6,source_matches=True,runtime_compile_guard_verified=True,host_import_without_npu=True))
+  branches.append(dict(branch=branch,commit=manifest['commit'],native_sha256=sha(native),cache_entries=6,source_matches=True,environment=json.loads(p.stdout),runtime_compile_guard_verified=True,host_import_without_npu=True))
  result=dict(pass_=True,branches=branches,npu_initialized=False)
  (ROOT/'runtime-verified.json').write_text(json.dumps(result,indent=2));print(json.dumps(result))
 

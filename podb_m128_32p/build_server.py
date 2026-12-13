@@ -4,7 +4,7 @@ from pathlib import Path
 import cache_tools
 from offline_cache import prepare
 ROOT=Path(__file__).parent
-CANN=Path('/usr/local/Ascend/cann-9.3.0.P257')
+CANN=Path('/usr/local/Ascend/cann-9.3.0')
 COMMIT='409f609c672d16b368ea97001daa91b7e8c94012'
 
 def sha(p):return hashlib.sha256(Path(p).read_bytes()).hexdigest()
@@ -16,9 +16,16 @@ def main():
         manifest=json.loads((snapshot/'source-manifest.json').read_text());assert manifest['commit']==COMMIT
         for path,digest in manifest['files'].items():assert sha(snapshot/path)==digest,path
         origin=json.loads((ROOT/'reused-host-input.json').read_text());native=next((snapshot/'deep_gemm').glob('_C*.so'))
-        assert sha(native)==origin['native_sha256'];r.update(host_extension_reused=True,native_sha256=sha(native))
+        assert sha(native)==origin['native_sha256'];r.update(host_extension_reused=False,original_host_extension_sha256=sha(native),target_cann=str(CANN))
         cxx=CANN/'tools/hcc/bin/aarch64-target-linux-gnu-g++'
-        env=dict(os.environ,CPATH='/usr/include')
+        env=dict(os.environ,CPATH='/usr/include',CXX=str(cxx),MAX_JOBS='4',DG_USE_LOCAL_VERSION='0',PYTHONDONTWRITEBYTECODE='1')
+        runtime=subprocess.check_output([str(cxx),'-print-file-name=libstdc++.so.6'],text=True).strip()
+        env['LD_LIBRARY_PATH']=str(Path(runtime).resolve().parent)+':'+env.get('LD_LIBRARY_PATH','')
+        r['stage']='host_extension_build'
+        with (task/'host-build.log').open('w') as log:
+            p=subprocess.run([__import__('sys').executable,'setup.py','build_ext','--inplace','--force'],cwd=snapshot,env=env,stdout=log,stderr=subprocess.STDOUT,timeout=500)
+        assert p.returncode==0,'Host extension build failed: '+str(task/'host-build.log')
+        r['native_sha256']=sha(next((snapshot/'deep_gemm').glob('_C*.so')))
         with (task/'native-key-build.log').open('w') as log:
             p=subprocess.run([str(cxx),'-std=c++20','-shared','-fPIC','-I'+str(snapshot/'third-party/deep-jit/include'),str(ROOT/'native_key.cpp'),'-ldl','-o',str(task/'native-key.so')],env=env,stdout=log,stderr=subprocess.STDOUT,timeout=60)
         assert p.returncode==0,'Native cache-key verifier build failed'
@@ -39,6 +46,6 @@ def main():
         r.update(stage='offline_prepared',pass_=True,prepared_cache=ready,archive_sha256=sha(archive),archive_bytes=archive.stat().st_size,source_file_count=len(manifest['files']))
     except Exception as exc:
         r.update(stage='offline_failed',error_type=type(exc).__name__,error=str(exc)[-900:])
-        r['first_errors']=[line[:900] for f in [task/'native-key-build.log',task/'workspace-build.log',*sorted((task/'jit').glob('offline-*/build.log'))] if f.is_file() for line in f.read_text(errors='replace').splitlines() if 'error:' in line][:6]
+        r['first_errors']=[line[:900] for f in [task/'host-build.log',task/'native-key-build.log',task/'workspace-build.log',*sorted((task/'jit').glob('offline-*/build.log'))] if f.is_file() for line in f.read_text(errors='replace').splitlines() if 'error:' in line][:6]
     r['seconds']=round(time.monotonic()-began,3);(ROOT/'prepare-result.json').write_text(json.dumps(r,indent=2));print(json.dumps(r));return 0 if r['pass_'] else 1
 if __name__=='__main__':raise SystemExit(main())

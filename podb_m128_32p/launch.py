@@ -2,7 +2,7 @@
 import json,os,signal,subprocess,sys,time
 from pathlib import Path
 ROOT=Path(__file__).parent
-CANN='/usr/local/Ascend/cann-9.3.0.P257'
+CANN='/usr/local/Ascend/cann-9.3.0'
 
 def main():
  branch,bs,mode,run_id,node,port=sys.argv[1:];task=ROOT/branch;output=ROOT/'results'/run_id;output.mkdir(parents=True,exist_ok=True)
