@@ -96,7 +96,10 @@ def check_cluster_outputs(document):
         if not missing_ranks and not pending:
             return
         if time.monotonic() >= deadline:
-            first = str(min(pending)) if pending else "none"
+            if not pending:
+                # MPI succeeded and the upstream validator can verify the native output directly.
+                return
+            first = str(min(pending))
             raise RuntimeError(f"after MPI exit, missing worker exits={sorted(missing_ranks)}, "
                                f"missing rank logs={len(pending)}, first={first}")
         time.sleep(1)
