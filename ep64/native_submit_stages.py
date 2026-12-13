@@ -4,6 +4,7 @@ import json
 import os
 import shlex
 import sys
+import time
 from collections import Counter
 from pathlib import Path
 
@@ -47,6 +48,35 @@ def recover_r36(root):
             state = read(path)
             assert (state["candidate"], state["base"]) == (r36.SHA, tail.BASE)
             result[path.parent.name] = dict(tail.report(state, [batch]), reference=state["correctness"])
+    return result
+
+
+def watch_bs64(directory):
+    root = Path(os.environ["LOCALAPPDATA"]) / "MegaMoEBridge" / "runs"
+    run = r36.RUN + "-bs64"
+    watched = (tail.SPLIT, tail.ALL, tail.V0)
+    deadline = time.monotonic() + 1800
+    while True:
+        phases = recover_r36(root)
+        small = phases.get(run, {})
+        latency = small.get("latency_us", {})
+        failures = small.get("failed", [])
+        if (all(k in latency or "failed:latency-" + k in failures for k in watched)
+                or small.get("stage") in ("complete", "failed:comparison")
+                or time.monotonic() >= deadline):
+            break
+        receipt = directory.parents[2] / ("ep64-" + r36.RUN) / "1/execution/execution.json"
+        if receipt.is_file() and read(receipt)["status"] == "EXITED":
+            break
+        time.sleep(15)
+    result = dict(urma=tail.BASE, fixed_split=r36.split.SHA, full_mte=tail.OLD_SHA,
+                  r36=r36.SHA, phases=phases)
+    path = root / RUN / "state.json"
+    if path.is_file():
+        state = read(path)
+        assert (state["candidate"], state["base"]) == (SHA, tail.BASE)
+        result["r37"] = dict(stage=state["stage"], failed=list(state.get("failures", {})),
+                             timer_cases=list(state["timer"]))
     return result
 
 
@@ -111,4 +141,8 @@ def main(directory):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--args-file", type=Path, required=True)
-    main(parser.parse_args().args_file.parent)
+    args_file = parser.parse_args().args_file
+    if read(args_file).get("watch_bs64") is True:
+        print(json.dumps(watch_bs64(args_file.parent), separators=(",", ":")))
+    else:
+        main(args_file.parent)
