@@ -4,6 +4,7 @@ import json
 import os
 import shlex
 import sys
+import time
 from pathlib import Path
 
 import ready_tail_and_checkpoint as tail
@@ -78,6 +79,7 @@ def sender_times(directory,plan,state):
     sys.argv = [sys.argv[0],"--args-file",str(directory/(plan["run"]+".json"))]
     import resume
     result = {}
+    by_rank = {}
     resume.client = None
     try:
         for label in (LABEL,tail.N):
@@ -89,13 +91,49 @@ def sender_times(directory,plan,state):
                 command = shlex.join(["nice","-n","19",plan["python"],"-c",program,str(node),folder,"--final-block","128"])
                 part, = read_node(resume,node,command)
                 assert set(map(int,part["128"])) == set(range(8*node,8*node+8))
-                ranks.extend(part["128"].values())
+                ranks.extend(part["128"][str(i)] for i in range(8*node,8*node+8))
+            by_rank[label] = ranks
             result[label] = {k:distribution([r["metrics"][k] for r in ranks]) for k in
-                             ("rank_span","submits","inter_row","previous_block_remaining","after_previous_to_first")}
+                             ("rank_span","submits","inter_row","previous_block_remaining","after_previous_to_first",
+                              "submit_1","submit_2","submit_3","submit_4","longest_submit")}
+            result[label]["longest_by_submit_position"] = [
+                sum(r["longest_positions"] == [i] for r in ranks) for i in range(1,5)]
+            result[label]["longest_tied"] = sum(len(r["longest_positions"]) > 1 for r in ranks)
     finally:
         if resume.client is not None:
             resume.client.close()
-    print(json.dumps(dict(run=plan["run"],bs128_final_senders=result)),flush=True)
+    if LABEL in by_rank and tail.N in by_rank:
+        pairs = list(zip(by_rank[LABEL],by_rank[tail.N]))
+        result["paired_rank_delta_us"] = {key:distribution([a["metrics"][key]-b["metrics"][key] for a,b in pairs])
+                                          for key in ("rank_span","submits","inter_row","longest_submit")}
+        result["ranks_with_same_last_core"] = sum(a["last_core"]==b["last_core"] for a,b in pairs)
+    return result
+
+
+def watch_senders(directory):
+    roots = Path(os.environ["LOCALAPPDATA"])/"MegaMoEBridge"/"runs"
+    original = directory.parents[2]/("ep64-"+RUN)/"1"/"execution"
+    plan = read(original/(RUN+".json"))
+    assert (plan["run"],plan["candidate"],plan["base"],plan["aligned_split_revision"]) == (RUN,SHA,tail.BASE,split.SHA)
+    deadline = time.monotonic()+1800
+    while True:
+        state = read(roots/RUN/"state.json")
+        assert (state["candidate"],state["base"]) == (SHA,tail.BASE)
+        done = all(k in state["timer"] or any("failed:"+kind+"-"+k in state.get("failures",{})
+                   for kind in ("latency","timer")) for k in (LABEL,tail.N))
+        if done or state["stage"] in ("complete","failed:comparison") or time.monotonic()>=deadline:
+            break
+        time.sleep(10)
+    result = dict(run=RUN,candidate=SHA,urma=tail.BASE,split=split.SHA)
+    if any(k in state["timer"] for k in (LABEL,tail.N)):
+        result["bs128_final_senders"] = sender_times(original,plan,state)
+    for batch,suffix in ((128,""),(64,"-bs64")):
+        path=roots/(RUN+suffix)/"state.json"
+        if path.is_file():
+            live=read(path)
+            assert (live["candidate"],live["base"]) == (SHA,tail.BASE)
+            result[str(batch)] = tail.report(live,[batch])
+    return result
 
 
 def main(directory):
@@ -121,7 +159,7 @@ def main(directory):
     if LABEL in first["latency_us"]:
         phase("skew",[dict(endpoints[k],kind="check",routing="skew",bs=[128]) for k in (tail.N,LABEL)],39445,128)
     if first["timer"]:
-        sender_times(directory,plan,first)
+        print(json.dumps(dict(run=RUN,bs128_final_senders=sender_times(directory,plan,first))),flush=True)
     failed = {s["run"]:s["failed"] for s in summaries if s["failed"]}
     if failed:
         print(json.dumps(dict(candidate=SHA,failed=failed,archives=[s["run"] for s in summaries])),file=sys.stderr)
@@ -131,4 +169,8 @@ def main(directory):
 if __name__ == "__main__":
     p = argparse.ArgumentParser()
     p.add_argument("--args-file",type=Path,required=True)
-    main(p.parse_args().args_file.parent)
+    args = p.parse_args()
+    if read(args.args_file).get("watch_senders") is True:
+        print(json.dumps(watch_senders(args.args_file.parent),separators=(",",":")))
+    else:
+        main(args.args_file.parent)

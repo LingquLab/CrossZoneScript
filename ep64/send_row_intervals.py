@@ -156,6 +156,10 @@ def final_block(rows, events, batch):
     metrics = dict(rank_span=rank_end-origin, previous_block_remaining=max(0,prior_end-origin),
                    after_previous_to_first=own_start-last_prev, submits=sum(e-s for s,e in tail),
                    inter_row=sum(b-a for a,b in own_gaps), fixed_start_gap_savings=rank_end-packed_end)
+    ordinal_durations = [e-s for s,e in tail]
+    for pos,ticks in enumerate(ordinal_durations,1):
+        metrics[f"submit_{pos}"] = ticks
+    metrics["longest_submit"] = max(ordinal_durations)
     assert metrics["rank_span"] == sum(metrics[k] for k in ("previous_block_remaining","after_previous_to_first","submits","inter_row"))
     assert 0 <= metrics["fixed_start_gap_savings"] <= metrics["inter_row"]
     for name,windows in (("before_own_first",[(last_prev,own_start)]),("inter_row",own_gaps)):
@@ -168,7 +172,8 @@ def final_block(rows, events, batch):
         for family in ("scheduler_poll_span","routed_gmm2_credit","shared_gmm2_credit","swiglu_span","shared_swiglu_span"):
             metrics[name+"_"+family] = union_length(clips[family])
         metrics[name+"_outside_named"] = sum(b-a for a,b in windows)-union_length([x for intervals in clips.values() for x in intervals])
-    return dict(metrics=metrics, lane_leads=lane_leads, all_gaps=all_gaps)
+    return dict(metrics=metrics, lane_leads=lane_leads, all_gaps=all_gaps,
+                last_core=last_core, longest_positions=[i for i,v in enumerate(ordinal_durations,1) if v==max(ordinal_durations)])
 
 
 def final_block_nodes(node,folder,batches=(64,128)):
