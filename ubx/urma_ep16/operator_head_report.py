@@ -28,7 +28,7 @@ for path in sorted(run.glob('groups4-bs512/summary.json')):
   for rank in s['traces'].values():
    cores.extend(v for c,v in rank['cores'].items() if transport=='all' or ((int(c)%8>=4)==(transport=='rdma')))
   stages={}
-  for stage in ('input','selection','histogram','prefix','stable','ordinals','control','control_publish','first_doorbell','last_doorbell'):
+  for stage in ('input','selection','queue_prefetch','queue_prefetch_wait','histogram','prefix','stable','ordinals','control','control_publish','first_doorbell','last_doorbell'):
    values=[c['stages'][stage] for c in cores if stage in c['stages']]
    if values:stages[stage]={'median_us':statistics.median(values),'mean_us':statistics.mean(values),'min_us':min(values),'max_us':max(values)}
   encodes=[sum(q['encode_us'] for q in c['queues'].values()) for c in cores]

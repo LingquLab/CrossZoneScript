@@ -13,12 +13,15 @@ STAGES = {
     5: 'control_ready', 6: 'control_published', 7: 'tasks_ready',
     8: 'encode_begin', 9: 'encode_end', 10: 'sq_published',
     11: 'doorbell_begin', 12: 'doorbell_end', 13: 'end',
+    14: 'queue_prefetch_begin', 15: 'queue_prefetch_issued',
+    16: 'queue_prefetch_wait_begin', 17: 'queue_prefetch_ready',
     32: 'histogram_begin', 33: 'histogram_end', 34: 'prefix_begin',
     35: 'prefix_end', 36: 'stable_begin', 37: 'stable_end',
 }
 PHASES = (
     ('input', 1, 2), ('selection_13pct', 2, 3), ('ordinals', 3, 4),
     ('control_build', 4, 5), ('control_publish', 5, 6),
+    ('queue_prefetch', 14, 15), ('queue_prefetch_wait', 16, 17),
     ('histogram', 32, 33), ('prefix', 34, 35), ('stable_order', 36, 37),
 )
 NOTE = ('Final detailed round. Times in microseconds from each rank\'s first '
@@ -69,7 +72,7 @@ def convert_rank(path, rank):
             if begin in first and end in first:
                 span(name, first[begin], first[end])
 
-        cursor = first.get(6)
+        cursor = first.get(17, first.get(6))
         queue_ready = {}
         encode = {}
         encoded = {}
