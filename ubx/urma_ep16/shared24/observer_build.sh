@@ -72,8 +72,10 @@ cmake -S "$root/source/dispatch/dispatch-release" -B "$root/dispatch-build" \
  -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF -DUBX_EP_SIZE=16 -DUBX_BUILD_HARDWARE_TESTS="$hardware_tests" \
  -DTILEXR_INSTALL="$root/runtime-install" -DUBX_EP16_EARLY_CQ_DIAGNOSTICS=OFF -DUBX_EP16_CQ_OBSERVER_DIAGNOSTICS=ON -DUBX_EP16_TAIL_DIAGNOSTICS="$tail_diagnostics" -DUBX_EP16_SQ_DIAGNOSTICS="$sq_diagnostics" "${clock_options[@]}" "${probe_options[@]}"
 phase=dispatch-build
-if [ "$build_mode" = operator ]; then
- cmake --build "$root/dispatch-build" --target ubx_operator_head_kernel ubx_dispatch_host -j8
+if [ "$build_mode" = operator ] || [ "$build_mode" = operator-test ]; then
+ operator_targets=(ubx_operator_head_kernel ubx_dispatch_host)
+ if [ "$build_mode" = operator-test ]; then operator_targets+=(ubx_operator_full_test); fi
+ cmake --build "$root/dispatch-build" --target "${operator_targets[@]}" -j8
  phase=operator-artifacts
  readelf --wide --symbols "$root/dispatch-build/ubx_operator_head.o" | grep -w ubx_operator_full > "$root/operator-full-symbol.txt"
  nm -D --defined-only "$root/dispatch-build/libubx_dispatch_host.so" | grep -w ubxOperatorFullLaunch > "$root/operator-full-host-symbol.txt"
