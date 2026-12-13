@@ -226,6 +226,10 @@ for n, batch in enumerate(map(int,batches),1):
 print(json.dumps(answer))
 """
 
+def check_reference(kind):
+    return (kind == "check" or (kind == "latency" and cfg.get("check_before_timing")) or
+            (kind == "timer" and cfg.get("check_during_timer")))
+
 def worker_args(kind, pct, bs, output, routing="balanced"):
     if routing not in ("balanced", "skew", "uniform"):
         raise ValueError(f"Unknown routing mode: {routing}")
@@ -236,10 +240,12 @@ def worker_args(kind, pct, bs, output, routing="balanced"):
         argv += ["--combine-policy", "mte"]
     elif pct is not None:
         argv += ["--remote-mte-percent",str(pct)]
-    if kind == "check" or (kind == "latency" and cfg.get("check_before_timing")):
+    if check_reference(kind):
         argv += ["--skip-prof","--skip-baseline-timing","--num-correctness-tests","2"]
         if kind == "latency":
             argv += ["--measure-timer","--samples-dir",output]
+        elif kind == "timer":
+            argv += ["--timer-dir", output]
         return argv
     if kind == "timer":
         return argv+["--skip-baseline","--skip-prof","--timer-dir",output]
@@ -367,7 +373,7 @@ def sample(kind, pct, bs, label=None, checkout=None, candidate_cache=None, kerne
         command = "\n".join(["set -e","cd "+q(where),runtime_env,verify,env,"export PYTHONUNBUFFERED=1","mkdir -p "+q(output),prepare_driver,
                             "started=$(date +%s)",
                             "timeout -k 18 2100 "+launch+" >"+q(log)+" 2>&1 || { rc=$?; "+phase+' "$rc" "$started"; tail -35 '+q(log)+'; exit "$rc"; }'])
-        if kind == "check" or (kind == "latency" and cfg.get("check_before_timing")):
+        if check_reference(kind):
             command += "\n" + "test \"$(grep -Ec '(^|[[:space:]])PASS[[:space:]]*$' "+q(log)+")\" -eq "+str(len(bs))
         if kind!="check":
             command += "\n"+shlex.join([cfg["python"],"-c",COLLECT,output,kind,str(i),*map(str,bs)])
@@ -377,7 +383,7 @@ def sample(kind, pct, bs, label=None, checkout=None, candidate_cache=None, kerne
             launch_on_node = observe_termination(launch_on_node)
         return run_node(i,launch_on_node,2400)
     outputs = checked(tag,many(worker))
-    if kind == "check" or (kind == "latency" and cfg.get("check_before_timing")):
+    if check_reference(kind):
         st["correctness"][label]={"reference":"DeepEP + grouped GEMMs", "ranks":len(hosts)*8,"bs":bs,"routing":routing}
     if kind != "check":
         st["timer" if kind=="timer" else "latency_us"][label]=summarize(kind,bs,outputs,routing,require_traffic=kind=="timer",
