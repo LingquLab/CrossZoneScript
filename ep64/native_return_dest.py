@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 
 from native_receive_owners import run, wait_for_previous
+from native_pair_status import BASE, snapshot
 from reduce_window import gain, make_screen
 
 PREVIOUS = "ep64-native-full-route-06e781f-r17"
@@ -43,9 +44,15 @@ def previous_winner(runs, extra_trials=()):
         reverse = json.loads((runs / (name + "-reverse") / "state.json").read_text(encoding="utf-8-sig"))
         outer = json.loads((runs / (name + "-outer") / "state.json").read_text(encoding="utf-8-sig"))
         assert all(s["candidate"] == commit and s["stage"] == "complete" for s in (reverse, outer))
-        gains = [gain(s, label) for s in (reverse, outer)]
+        if any(s.get("base") != BASE or "upstream-v0" not in s["latency_us"] for s in (reverse, outer)):
+            continue
+        screen_gain = snapshot(runs, name, commit, label).get("gain_vs_urma_us")
+        if screen_gain is None or screen_gain["p50"] < 2:
+            continue
+        gains = [gain(s, label, "upstream-v0") for s in (reverse, outer)]
         if set(gains[0]) == {"32", "64", "128"} and set(gains[1]) == {"32", "128"} and all(min(g.values()) >= 2 for g in gains):
-            return dict(run=name, label=label, candidate=commit, reverse_gain_us=gains[0], outer_gain_us=gains[1], skew=check)
+            return dict(run=name, label=label, candidate=commit, baseline="upstream-v0", baseline_revision=BASE,
+                        reverse_gain_us=gains[0], outer_gain_us=gains[1], skew=check)
 
 
 if __name__ == "__main__":

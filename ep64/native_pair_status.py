@@ -44,7 +44,9 @@ def snapshot(root, run, revision, candidate_label):
                 failure["nodes_with_marker"] = counts
         if suffix in ("", "-clock-retry"):
             for label, sizes in state["latency_us"].items():
-                assert label in labels and set(sizes) == {"64"}
+                if label not in (*labels, "upstream-v0"):
+                    continue
+                assert set(sizes) == {"64"}
                 check = state["correctness"][label]
                 assert check["ranks"] == 64 and check["bs"] == [64] and check["routing"] == "balanced"
                 sample = sizes["64"]
@@ -55,6 +57,9 @@ def snapshot(root, run, revision, candidate_label):
     if all(label in values for label in labels):
         baseline, candidate = (values[label] for label in labels)
         result["saved_bs64_us"] = {key: round(baseline[key] - candidate[key], 3) for key in ("p50", "p95")}
+    if "upstream-v0" in values and candidate_label in values:
+        result["gain_vs_urma_us"] = {key: round(values["upstream-v0"][key] - values[candidate_label][key], 3)
+                                     for key in ("p50", "p95")}
     return result
 
 

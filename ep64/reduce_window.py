@@ -6,6 +6,12 @@ from pathlib import Path
 from simd_bs64 import make_plan, run_phase
 
 
+def upstream_v0(run):
+    return dict(label="upstream-v0", route=None, checkout="/tmp/dg-hybrid-98e042a-r2/base",
+                cache="/tmp/dg-" + run + "/jit-v0",
+                kernel_sha256="e148b89f3c97b6618d82df0a5326cd4b6509f27633c96be1ad706114e653607b")
+
+
 def make_screen(cluster):
     previous = make_plan(cluster)
     prior = {case["label"]: case for case in previous["paired_routes"]}
@@ -16,8 +22,7 @@ def make_screen(cluster):
     parent = dict(prior["simd-mte100"])
     candidate = dict(label="window-mte100", route=100, checkout=folder + "-src", cache=folder + "/jit-window",
                      kernel_sha256="3bfc434d5405872285f022b0105ccb0a723e4d1399462aa167716aed12fb9002")
-    urma = dict(label="upstream-v0", route=None, checkout="/tmp/dg-hybrid-98e042a-r2/base", cache=folder + "/jit-v0",
-                kernel_sha256="e148b89f3c97b6618d82df0a5326cd4b6509f27633c96be1ad706114e653607b")
+    urma = upstream_v0(run)
     plan.update(run=run, source_dir=run + "-src", after_run=previous["run"], after_terminal=["failed:comparison","complete"],
                 source_revision=previous["candidate"], candidate="f0a87672879909c0bad2d684fc59cc52d0a9cc20",
                 candidate_archive_sha256="5a0c38b7320aa845e17ab1d56db00b9b9ef554e481d69b3127b12e8179d1d9a9",
@@ -29,10 +34,10 @@ def make_screen(cluster):
     return plan, historical, candidate
 
 
-def gain(state, label="window-mte100"):
+def gain(state, label="window-mte100", baseline="historical-native-mte"):
     times = state["latency_us"]
     return {bs: round(sample["p50"] - times[label][bs]["p50"], 3)
-            for bs, sample in times["historical-native-mte"].items()}
+            for bs, sample in times[baseline].items()}
 
 
 def followup(screen, suffix, cases, port):

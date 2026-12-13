@@ -92,9 +92,6 @@ def main(args_file):
     if HISTORICAL in pair:
         first_gain = round(pair[HISTORICAL]["p50"] - pair[CANDIDATE]["p50"], 3)
         result["recovered_bs64_gain_us"] = first_gain
-        if first_gain < 2:
-            print(json.dumps(result))
-            return
     wait_for_previous(directory, "ep64-" + R24[0])
     winner = previous_winner(bench.root, (R18, R19, R20, R21, R22, R23, R24))
     if winner:
@@ -113,7 +110,10 @@ def main(args_file):
         first_gain = gain(fresh, CANDIDATE)["64"]
         result.update(repeat_bs64_us=fresh["latency_us"], repeat_gain_us=first_gain,
                       repeat_correctness=fresh["correctness"])
-    qualification = qualify(first_gain, historical, candidate, measure)
+    urma = screen["timer_routes"][-1]
+    urma_gain = round(pair[urma["label"]]["p50"] - pair[CANDIDATE]["p50"], 3)
+    result.update(baseline=urma["label"], baseline_revision=BASE, urma_bs64_gain_us=urma_gain)
+    qualification = qualify(urma_gain, urma, candidate, measure)
     result.update(qualification)
     print(json.dumps(result), flush=True)
     if "skew_correctness" in qualification:

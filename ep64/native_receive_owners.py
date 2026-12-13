@@ -5,7 +5,8 @@ import os
 import time
 from pathlib import Path
 
-from reduce_window import followup, gain, make_screen
+from native_pair_status import BASE
+from reduce_window import followup, gain, make_screen, upstream_v0
 from simd_bs64 import run_phase
 
 
@@ -55,15 +56,16 @@ def retryable_clock_failure(folder, label, workers):
     return True
 
 
-def qualify(first_gain, historical, candidate, measure):
+def qualify(first_gain, urma, candidate, measure):
+    assert urma["label"] == "upstream-v0" and urma["route"] is None
     result = {}
     if first_gain < 2:
         return result
     label = candidate["label"]
-    for name, sizes, endpoints in (("reverse", [32,64,128], (candidate, historical)),
-                                   ("outer", [32,128], (historical, candidate))):
+    for name, sizes, endpoints in (("reverse", [32,64,128], (candidate, urma)),
+                                   ("outer", [32,128], (urma, candidate))):
         paired = measure(name, [dict(c, kind="latency", bs=sizes) for c in endpoints])
-        gains = gain(paired, label)
+        gains = gain(paired, label, urma["label"])
         assert set(gains) == set(map(str, sizes))
         result[name] = {"latency_us": paired["latency_us"], "gain_us": gains}
         if min(gains.values()) < 2:
@@ -75,6 +77,12 @@ def qualify(first_gain, historical, candidate, measure):
 
 def run(cluster, directory, plan_factory=make_plan, predecessor="ep64-prefetch-2fa2c1b-r15"):
     screen, historical, candidate = plan_factory(cluster)
+    assert screen["base"] == BASE
+    urma = upstream_v0(screen["run"])
+    paired_labels = {urma["label"], candidate["label"]}
+    diagnostics = [case for case in screen["comparison"] + screen.get("diagnostic_latency", [])
+                   if case["kind"] != "latency" or case["label"] not in paired_labels]
+    screen["comparison"] = [dict(c, kind="latency") for c in (urma, candidate)]
     wait_for_previous(directory, predecessor)
     runs = Path(os.environ["LOCALAPPDATA"]) / "MegaMoEBridge" / "runs"
     ports = iter(range(screen["master_port"] + 1, screen["master_port"] + 10))
@@ -107,14 +115,14 @@ def run(cluster, directory, plan_factory=make_plan, predecessor="ep64-prefetch-2
         archives.append(screen["run"] + "-clock-retry")
 
     label = candidate["label"]
-    first_gain = gain(first, label)["64"]
-    result = dict(candidate=screen["candidate"], parent="03a7fc0635941c502278352ea5e519f19180b07b",
+    first_gain = gain(first, label, urma["label"])["64"]
+    result = dict(candidate=screen["candidate"], baseline=urma["label"], baseline_revision=BASE,
                   archives=archives, screen_bs64=first["latency_us"], correctness=first["correctness"],
                   gain_bs64_us=first_gain)
     print(json.dumps(result), flush=True)
-    result.update(qualify(first_gain, historical, candidate, measure))
+    result.update(qualify(first_gain, urma, candidate, measure))
     timer_cases = [dict(c, kind="timer", bs=[64]) for c in screen.get("timer_routes", (historical, candidate))]
-    timers = measure("timers", timer_cases + screen.get("extra_timer_cases", []) + screen.get("diagnostic_latency", []))
+    timers = measure("timers", timer_cases + screen.get("extra_timer_cases", []) + diagnostics)
     result["timers_bs64"] = timers["timer"]
     if timers.get("latency_us"):
         result["diagnostic_latency_us"] = timers["latency_us"]

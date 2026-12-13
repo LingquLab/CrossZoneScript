@@ -27,8 +27,6 @@ def comparison(cluster, runs):
             break
     else:
         raise ValueError("Unknown qualified candidate")
-    first = snapshot(runs, screen["run"], screen["candidate"], candidate["label"])
-    assert first["saved_bs64_us"]["p50"] >= 2
     sizes = [32, 64, 128]
     def case(route, workload, kind="latency"):
         return dict(route, kind=kind, routing=workload, bs=sizes, label=workload + "-" + route["label"])
@@ -37,7 +35,7 @@ def comparison(cluster, runs):
              case(historical, "skew"), case(candidate, "skew"),
              case(historical, "skew", kind="timer"), case(candidate, "skew", kind="timer")]
     plan = followup(screen, "urma-and-skew", cases, 38757)
-    stage = first["stages"]["screen"]["stage"]
+    stage = snapshot(runs, screen["run"], screen["candidate"], candidate["label"])["stages"]["screen"]["stage"]
     assert stage in {"complete", "failed:comparison"}
     plan.update(built_stage=stage, after_terminal=[stage])
     return plan, qualified

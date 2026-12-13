@@ -73,7 +73,7 @@ def compare_urma_and_skew(screen, historical, candidate, runs, directory):
         assert skew["correctness"][label] == dict(reference="DeepEP + grouped GEMMs", ranks=64, bs=[32,64,128], routing="skew")
         for suffix, sizes in (("reverse", {"32","64","128"}), ("outer", {"32","128"})):
             paired = json.loads((runs / (run_name + "-" + suffix) / "state.json").read_text(encoding="utf-8-sig"))
-            gains = gain(paired, label)
+            gains = gain(paired, label, "upstream-v0")
             assert paired["candidate"] == screen["candidate"] and set(gains) == sizes and min(gains.values()) >= 2
         matched, _, urma = screen["timer_routes"]
         cases = []
