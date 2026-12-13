@@ -38,16 +38,27 @@ def main():
   assert not reference.buffer.dispatch_urma_write and reference.buffer._union_sync_mode==0
   case.buffer.prepare_combine_urma([r//8 for r in range(64)]);case.combine_urma=True
   clock=ClockAlign(group,200000);timer=timing.allocate_timer('npu') if args.mode=='profile' else None
-  launches=0
+  launches=0;alignment_rejections=[]
   def call(label,*,stats=None,out=None,urma=True,active_timer=None,events=None):
    nonlocal launches
-   with clock.launch(label) as (info,align):
-    def before():
-     align()
-     if events:events[0].record()
-    y=(case if urma else reference).run_fused(cumulative_local_expert_recv_stats=stats,out=out,low_latency=True,combine_urma=urma,timer=active_timer,before_launch=before)
-    if events:events[1].record();events[1].synchronize()
-   launches+=1;return y,dict(info)
+   while True:
+    try:
+     with clock.launch(label) as (info,align):
+      def before():
+       align()
+       if events:events[0].record()
+      y=(case if urma else reference).run_fused(cumulative_local_expert_recv_stats=stats,out=out,low_latency=True,combine_urma=urma,timer=active_timer,before_launch=before)
+      if events:events[1].record();events[1].synchronize()
+     launches+=1;return y,dict(info)
+    except RuntimeError as exc:
+     # This error is collectively reported after the kernel and all-rank gather finish.
+     # It invalidates synchronization, so keep the lead fixed and reject the sample.
+     if ': missed clock-align deadline on ranks [' not in str(exc):raise
+     alignment_rejections.append(dict(operation=label,error=str(exc),reference_cycle=info.get('reference_cycle')))
+     row['alignment_rejections']=alignment_rejections;save()
+     if len(alignment_rejections)>5:raise
+     if stats is not None:stats.zero_()
+     dist.barrier(group=control)
   row['stage']='correctness';save();references={}
   for index,seed in enumerate([0,1,0]):
    case.create_inputs(args.bs,seed_offset=seed);reference.create_inputs(args.bs,seed_offset=seed);case.y.fill_(float('nan'))
@@ -78,7 +89,7 @@ def main():
     fixed.append(values)
   assert bool(torch.isfinite(case.y).all().item()) and torch.equal(case.y.view(torch.int16),references[0]),'Measured output differs'
   assert launches==106
-  row.update(durations_us=durations,clock_samples=samples,verified_aligned_launches=launches,max_measured_release_skew_us=max(i['release_skew_cycles'] for i in samples)/timing.CYCLES_PER_US,max_calibration_error_bound_us=max(i['error_bound_cycles'] for i in samples)/timing.CYCLES_PER_US,output_verified_after_measurement=True)
+  row.update(alignment_rejections=alignment_rejections,rejected_alignment_count=len(alignment_rejections),total_fused_launches=launches+len(alignment_rejections),durations_us=durations,clock_samples=samples,verified_aligned_launches=launches,max_measured_release_skew_us=max(i['release_skew_cycles'] for i in samples)/timing.CYCLES_PER_US,max_calibration_error_bound_us=max(i['error_bound_cycles'] for i in samples)/timing.CYCLES_PER_US,output_verified_after_measurement=True)
   if timer is not None:
    row['stage']='export_profile';save();raw=timer.cpu().numpy();protocol,events=timing._decode(raw,rank)
    profile=summarize(events);profile.update(timer_protocol=protocol,trace_iteration=50,event_duration_us=durations[-1],event_outside_native_timer_us=durations[-1]-profile['kernel_span_us'])
@@ -92,6 +103,7 @@ def main():
    del raw,events
   row.update(stage='complete',pass_=True);save();dist.barrier(group=control)
   reference.destroy();case.destroy();base.destroy();dist.destroy_process_group(control);dist.destroy_process_group();return 0
- except Exception as exc:row.update(error_type=type(exc).__name__,error=str(exc)[-1400:]);save();raise
+ except Exception as exc:
+  row.update(error_type=type(exc).__name__,error=str(exc)[-1400:],partial_valid_durations_us=locals().get('durations',[]),partial_clock_samples=locals().get('samples',[]));save();raise
 
 if __name__=='__main__':raise SystemExit(main())

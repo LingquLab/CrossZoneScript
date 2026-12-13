@@ -74,9 +74,11 @@ def summarize(rows,branch,bs,mode):
  rows=sorted(rows,key=lambda r:r['rank']);refs=[s['reference_cycle'] for s in rows[0]['clock_samples']]
  assert len(refs)==50 and all([s['reference_cycle'] for s in r['clock_samples']]==refs for r in rows)
  assert all(len(r['durations_us'])==50 and r['verified_aligned_launches']==106 for r in rows)
+ signatures=[[(e['operation'],e['error']) for e in row['alignment_rejections']] for row in rows]
+ assert all(sig==signatures[0] for sig in signatures), 'Ranks disagree on rejected alignment attempts'
  rounds=[max(r['durations_us'][i] for r in rows) for i in range(50)]
  assert all(row['source_modified'] and row['source_patch']==rows[0]['source_patch'] for row in rows)
- r=dict(source_modified=True,source_patch=rows[0]['source_patch'],branch=branch,commit=rows[0]['commit'],bs=bs,mode=mode,validated_rank_count=64,correctness=dict(rounds=3,finite_output='PASS',repeated_output='PASS',mte_reference='PASS',expert_counts='PASS'),metrics=stats(rounds),round_max_us=rounds,aggregate_tokens_per_second=64*bs/(statistics.mean(rounds)/1e6),clock_alignment=dict(status='PASS',measured_rounds=50,aligned_launches_per_rank=106,lead_us=200000,wait_in_event=False,max_release_skew_us=max(row['max_measured_release_skew_us'] for row in rows),max_calibration_error_bound_us=max(row['max_calibration_error_bound_us'] for row in rows)))
+ r=dict(rejected_alignment_count=rows[0]['rejected_alignment_count'],alignment_rejections=rows[0]['alignment_rejections'],total_fused_launches=rows[0]['total_fused_launches'],source_modified=True,source_patch=rows[0]['source_patch'],branch=branch,commit=rows[0]['commit'],bs=bs,mode=mode,validated_rank_count=64,correctness=dict(rounds=3,finite_output='PASS',repeated_output='PASS',mte_reference='PASS',expert_counts='PASS'),metrics=stats(rounds),round_max_us=rounds,aggregate_tokens_per_second=64*bs/(statistics.mean(rounds)/1e6),clock_alignment=dict(status='PASS',measured_rounds=50,aligned_launches_per_rank=106,lead_us=200000,wait_in_event=False,max_release_skew_us=max(row['max_measured_release_skew_us'] for row in rows),max_calibration_error_bound_us=max(row['max_calibration_error_bound_us'] for row in rows)))
  if mode=='profile':
   critical=max(rows,key=lambda row:row['durations_us'][-1]);families=sorted({f['family'] for row in rows for f in row['profile']['families']})
   family_summary=[]
@@ -95,6 +97,10 @@ def summarize(rows,branch,bs,mode):
 
 def main():
  deployment=json.loads((ROOT/'deployment-state.json').read_text());assert deployment['pass_']
+ previous=ROOT/'benchmark-state.json'
+ if previous.is_file():
+  old=json.loads(previous.read_text());assert old['stage']!='benchmark_running'
+  history=ROOT/'state-history';history.mkdir(exist_ok=True);(history/(datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%S%fZ')+'-benchmark-state.json')).write_bytes(previous.read_bytes())
  state=dict(stage='benchmark_starting',pass_=False,commits=deployment['commits'],world=64,hosts=HOSTS,batch_sizes=[256,512,1024],topk=6,num_experts=384,hidden=5120,intermediate_hidden=2304,shared_experts=1,routing='balanced',dispatch_urma=True,combine_urma=True,combine_version='v0',clock_alignment=True,warmups=50,iterations=50,runtime_jit_compilation=False,cases=[])
  def save():state['observed_at_utc']=datetime.now(timezone.utc).isoformat();(ROOT/'benchmark-state.json').write_text(json.dumps(state,indent=2))
  save()
@@ -105,7 +111,7 @@ def main():
     for mode in ['baseline']:
      index+=1;run_id=datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')+'-'+branch+'-bs'+str(bs)+'-'+mode
      state.update(stage='waiting_resources',active_run=run_id);save()
-     clients,polls=acquire([branch,str(bs),mode,run_id,str(33140+index)])
+     clients,polls=acquire([branch,str(bs),mode,run_id,str(33150+index)])
      state.update(stage='benchmark_running',test_started=True);save()
      def wait(p):
       stdout,stderr=p.communicate(timeout=675);return dict(exit_code=p.returncode,markers=stdout.splitlines()[-2:],diagnostics=stderr.splitlines()[-2:])

@@ -6,7 +6,7 @@ from pathlib import Path
 import re
 import subprocess
 
-HOST_TASK = Path('/home/hzy/test-runs/pr43-m256-m128-64p-20261213/ownership')
+HOST_TASK = Path('/home/hzy/test-runs/pr43-fast-start-ec797c0-compilefix-64p-20261213/ownership')
 
 
 def inspect_devices():
@@ -39,7 +39,7 @@ def inspect_devices():
         path = HOST_TASK / ('partial-' + datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%S%fZ') + '.json')
         path.write_text(json.dumps(dict(observed_at_utc=now, devices=devices, ownership=details), indent=2))
         result['ownership_evidence'] = str(path)
-        result['occupant_sources'] = ['this_task' if 'pr43-m256-m128-64p-20261213' in d.get('command', '') else 'other_or_unknown_task' for d in details]
+        result['occupant_sources'] = ['this_task' if 'pr43-fast-start-ec797c0-compilefix-64p-20261213' in d.get('command', '') else 'other_or_unknown_task' for d in details]
     return result
 
 

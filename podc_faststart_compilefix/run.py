@@ -5,7 +5,7 @@ from transport import WORK,ROOT,COMMITS,jump
 def main():
  deployment=json.loads((WORK/'deployment-state.json').read_text(encoding='utf-8'))
  assert deployment['pass_'] and deployment['commits']==COMMITS and len(deployment['nodes'])==8
- source='import subprocess,sys\np=subprocess.run(["python3",'+repr(ROOT+'/controller.py')+'],capture_output=True,text=True,timeout=8200)\nsys.stdout.write(p.stdout)\nsys.stderr.write(p.stderr)\nraise SystemExit(p.returncode)\n'
+ source='import json,subprocess,sys\np=subprocess.run(["python3",'+repr(ROOT+'/controller.py')+'],capture_output=True,text=True,timeout=8200)\nresult=json.loads(p.stdout)\nresult["controller_exit_code"]=p.returncode\nprint(json.dumps(result))\n'
  result=jump(source,8250)
  (WORK/'benchmark-state.json').write_text(json.dumps(result,indent=2),encoding='utf-8')
  export=json.loads(json.dumps(result))
