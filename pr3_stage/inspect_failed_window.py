@@ -1,25 +1,85 @@
-"""补查固定32p Combine或64p B1失败窗；仅日志、落盘记录和进程身份，不重跑。"""
+"""补查指定32p/64p失败窗；仅日志、落盘记录和进程身份，不重跑。"""
 import argparse
 import concurrent.futures
 import hashlib
 import json
 from pathlib import Path
+import re
 import sys
 
-from run_queued64_full import SOURCE_SHA, literal_assignments
+from run_queued64_full import CANDIDATE, SOURCE_SHA, WORKER_SHA, literal_assignments
 
 SUBJECTS = {
     'combine32': dict(task='pr3-pod2-resumed-urma-stage-performance-20261213', iteration=6,
         phase='combine', run_id='ep32-perf-combine-urma6-R1-6288681aa5', host_start=65, count=4),
     'b1_64': dict(task='pr3-green64-resumed-full-20261213', iteration=2,
         phase='window', run_id='ep64-perf-full-urma6-B1-fdc7dfae47', host_start=57, count=8),
+    'native64_6p2': dict(task='pr3-green64-resumed-full-20261213', iteration=3,
+        phase='window', run_prefix='ep64-perf-full-urma6p2-A1-', host_start=57, count=8),
 }
+
+
+def compact_node(node):
+    """绿区保留完整选字段报告，跨区只返回有界摘要，避免重复导出大字段。"""
+    result = {k: node[k] for k in ('host', 'observed_utc', 'root_exists',
+        'final_cleanup_records', 'process_scan_uncertain') if k in node}
+    for name in ('result.json', 'failed.json'):
+        if name in node:
+            result[name] = {k: v for k, v in node[name].items() if k not in ('occupancy_before', 'occupancy_after')}
+    result['file_times'] = {k: v for k, v in node.get('files', {}).items()
+        if k in ('config.json', 'result.json', 'worker.log')}
+    resource = node.get('resource', {})
+    result['resource'] = dict(all_idle=resource.get('all_idle'),
+        cards={str(c.get('device')): ('idle' if c.get('idle') is True else
+            ('busy' if c.get('query_rc') == 0 and c.get('pids') else 'unknown')) for c in resource.get('cards', [])},
+        controller_count=len(resource.get('controller_pids', [])),
+        controller_scan_uncertain=resource.get('controller_scan_uncertain'))
+    cases = node.get('cases', [])
+    result['saved_case_count'] = len(cases)
+    result['cases'] = [{k: c[k] for k in ('case', 'records', 'local_ranks_match',
+        'correctness_samples_passed', 'cleanup_flags_true', 'newest_record_utc') if k in c} for c in cases[:12]]
+    log = node.get('log_scan', {})
+    result['log_scan'] = {k: log[k] for k in ('total_bytes', 'scanned_bytes', 'complete',
+        'matching_error_lines', 'event_count') if k in log}
+    result['log_scan'].update(first_errors=[str(x)[:280] for x in log.get('first_errors', [])[:3]],
+        last_errors=[str(x)[:280] for x in log.get('last_errors', [])[:1]],
+        traceback_frames=[str(x)[:220] for x in log.get('traceback_frames', [])[:2]],
+        last_events=log.get('last_events', [])[-1:])
+    processes = node.get('device_processes', [])
+    result['device_process_count'] = len(processes)
+    result['device_process_match_counts'] = {key: sum(p.get(key) is True for p in processes)
+        for key in ('argv_contains_target_run', 'torch_spawn', 'master_address_matches',
+                    'master_port_in_target_case_set', 'jit_cache_contains_target_run')}
+    result['device_processes_sample'] = [{k: p[k] for k in ('pid', 'parent_pid', 'start_utc',
+        'argv_contains_target_run', 'master_port_in_target_case_set', 'query_error') if k in p} for p in processes[:2]]
+    result['device_process_query_errors'] = sum('query_error' in p for p in processes)
+    matched = node.get('target_named_processes_and_descendants', [])
+    result['target_named_process_count'] = len(matched)
+    result['target_named_processes_sample'] = matched[:2]
+    return result
+
+
+def export_summary(report):
+    exported = {key: value for key, value in report.items() if key != 'nodes'}
+    exported['nodes'] = [compact_node(node) for node in report['nodes']]
+    for name in ('nodes.json', 'nodes-with-records.json'):
+        exported[name] = [{key: str(value)[:350] if key == 'reason' else value
+            for key, value in row.items()} for row in report.get(name, [])]
+    if len(json.dumps(exported).encode()) >= 50000:
+        for node in exported['nodes']:
+            log = node['log_scan']
+            log.update(first_errors=[line[:200] for line in log['first_errors'][:1]],
+                       last_errors=[], traceback_frames=[line[:180] for line in log['traceback_frames'][:1]])
+            node['device_processes_sample'] = []
+        exported['stdout_fields_compacted'] = True
+    assert len(json.dumps(exported).encode()) < 55000, 'selected output too large; read saved evidence without rerun'
+    return exported
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--args-file', type=Path, required=True,
-        help='显式JSON subject=combine32/b1_64；不接受任意run或主机，不启动NPU或清理进程')
+        help='显式JSON subject=combine32/b1_64/native64_6p2；不接受任意run或主机，不启动NPU或清理进程')
     args = parser.parse_args()
     config = json.loads(args.args_file.read_text(encoding='utf-8'))
     spec = SUBJECTS[config['subject']]
@@ -28,8 +88,14 @@ def main():
     phase = runs / spec['task'] / str(spec['iteration']) / 'execution' / spec['phase']
     active = json.loads((phase / 'active-window.json').read_text(encoding='utf-8'))
     hosts = ['7.248.102.' + str(i) for i in range(spec['host_start'], spec['host_start'] + spec['count'])]
-    assert active['hosts'] == hosts and active['run_id'] == spec['run_id']
-    assert active['backend'] == 'tilexr' and active['transport'] == 'urma6'
+    assert active['hosts'] == hosts and active['candidate'] == CANDIDATE
+    if config['subject'] == 'native64_6p2':
+        assert re.fullmatch(re.escape(spec['run_prefix']) + '[0-9a-f]{10}', active['run_id'])
+        assert (active['backend'], active['transport'], active['trial']) == ('native', 'urma6p2', 'A1')
+        assert active['worker_sha256'] == WORKER_SHA
+    else:
+        assert active['run_id'] == spec['run_id']
+        assert active['backend'] == 'tilexr' and active['transport'] == 'urma6'
     source = (runs / 'pr3-green64-full-main-matrix-20261213/3/execution/script.py').read_text(encoding='utf-8')
     assert hashlib.sha256(source.encode()).hexdigest() == SOURCE_SHA
     resource = literal_assignments(source)['RESOURCE_CODE']
@@ -44,7 +110,7 @@ def main():
     with direct_ssh.DirectSSH(output / 'read-only-logs', HELPER) as ssh:
         def query(item):
             node, host = item
-            values = dict(RUN_ID=spec['run_id'], HOST=host, NODE=node, TARGET_MASTER=hosts[0], RESOURCE_CODE=resource)
+            values = dict(RUN_ID=active['run_id'], HOST=host, NODE=node, TARGET_MASTER=hosts[0], RESOURCE_CODE=resource)
             prelude = ''.join(key + '=' + repr(value) + '\n' for key, value in values.items())
             return ssh.run(host, remote_script(remote, prelude), 'failure-' + str(node), timeout=75)
         with concurrent.futures.ThreadPoolExecutor(max_workers=spec['count']) as pool:
@@ -61,17 +127,9 @@ def main():
             data = json.loads(p.read_text(encoding='utf-8'))
             rows = data.get('nodes', []) if isinstance(data, dict) else data
             report[name] = [{key: row[key] for key in ('host', 'node', 'status', 'stage', 'reason',
-                'exit_code', 'cleanup_confirmed') if key in row} for row in rows]
+                'exit_code', 'cleanup_confirmed') if key in row} for row in rows[:8]]
     (output / 'failed-window-evidence.json').write_text(json.dumps(report, indent=2) + '\n', encoding='utf-8', newline='\n')
-    # PID很多时保留全量安全选字段于绿区；跨区返回分类计数和前8条。
-    for node in nodes:
-        node['device_process_count'] = len(node['device_processes'])
-        node['device_process_match_counts'] = {key: sum(p.get(key) is True for p in node['device_processes'])
-            for key in ('argv_contains_target_run', 'torch_spawn', 'master_address_matches',
-                        'master_port_in_target_case_set', 'jit_cache_contains_target_run')}
-        node['device_processes'] = node['device_processes'][:8]
-    assert len(json.dumps(report).encode()) < 60000, 'selected output too large; read saved evidence without rerun'
-    print(json.dumps(report), flush=True)
+    print(json.dumps(export_summary(report)), flush=True)
 
 
 if __name__ == '__main__':
