@@ -1,4 +1,4 @@
-"""Run the shared complete verifier without reboot; retain one verified merged .trace."""
+"""Run the shared complete verifier, optionally after an authorized reboot, and retain one trace."""
 import argparse
 from contextlib import redirect_stdout
 import hashlib
@@ -61,29 +61,37 @@ def main():
     args = json.loads(Path(parser.parse_args().args_file).read_text(encoding='utf-8'))
     assert args['host'] == 'root@90.90.93.79'
     assert args['revision'] == REVISION and args['operator_revision'] == OPERATOR
-    assert args['trial'] == 'trial2'
+    assert args['trial'] in ('trial2','trial3')
+    reboot = args.get('reboot_before_test',False)
+    assert isinstance(reboot,bool) and reboot == (args['trial']=='trial3')
+    if reboot:
+        assert args['request_id']=='server79-full-bs512-reboot-1'
     directory = Path(args['directory'])
     assert not directory.exists(), 'destination exists; do not rerun'
     folder = Path(__file__).resolve().parent
     capture = io.StringIO()
     status = dict(host=args['host'],revision=REVISION,operator_revision=OPERATOR,
-                  reboot=False,rerun=False,phase='build-test-collect')
-    receipt = Path('server79-full-'+REVISION[:12]+'-trial2.green.json')
+                  reboot=reboot,rerun=False,phase='reboot' if reboot else 'build-test-collect')
+    receipt = Path('server79-full-'+REVISION[:12]+'-'+args['trial']+'.green.json')
     assert not receipt.exists(), 'execution receipt exists; do not replay'
     receipt.write_text(json.dumps(status),encoding='utf-8')
     exit_code = 0
     try:
         with redirect_stdout(capture):
+            if reboot:
+                runpy.run_path(str(folder/'operator_full_reboot79.py'),run_name='__main__')
             runpy.run_path(str(folder/'operator_full_build_measure.py'),run_name='__main__')
     except SystemExit as result:
         exit_code = result.code or 0
     except Exception as error:
         status['error_type'] = type(error).__name__
         exit_code = 10
-    Path('server79-full-'+REVISION[:12]+'-trial2.green.log').write_text(capture.getvalue(),encoding='utf-8')
+    Path('server79-full-'+REVISION[:12]+'-'+args['trial']+'.green.log').write_text(capture.getvalue(),encoding='utf-8')
     try:
         for line in capture.getvalue().splitlines():
             row = json.loads(line)
+            if 'reboot_confirmed' in row:
+                status['reboot_details'] = row
             if 'built' in row:
                 status['build'] = row
             if 'remote_exit' in row:
@@ -92,7 +100,7 @@ def main():
             if 'converted' in row:
                 status['trace_coverage'] = row['ranks']
             if 'validation_passed' in row:
-                status.update(row)
+                status.update({k:v for k,v in row.items() if k!='reboot'})
         if (directory/'operator-full-bs512.trace.json').is_file():
             status['phase'] = 'verify-trace'
             namespace = runpy.run_path(str(folder/'operator_full_run.py'))
