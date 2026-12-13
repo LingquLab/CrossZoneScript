@@ -36,14 +36,17 @@ OUTER=r'''
 import json,subprocess,types
 from pathlib import Path
 helpers=types.ModuleType('runtime');exec(compile(COMMON,'verified-common','exec'),helpers.__dict__)
-helpers.HOST=HOST;helpers.IMAGE_INFO=Path('/share/c00996840/ai/DeepGEMM-Ascend/pr3-green64-20261212/images/rootfs-verified32.json')
+helpers.HOST=HOST
+# 复用原32p已通过运行器的镜像清单及runtime身份验证，不混用64p镜像。
 execute,image=helpers.runtime()
-assert image=='sha256:6894d9e1a4ddcaf28a062520d74e289a8d85d0aebf0f5d76ed5431418b754b2e'
+assert image==json.loads(helpers.IMAGE_INFO.read_text())['image_id'],'verified32 runtime/manifest mismatch'
 result=subprocess.run(execute+['/bin/bash','--noprofile','--norc','-c',SHELL],stdin=subprocess.DEVNULL,capture_output=True,text=True,timeout=80)
 if result.returncode:
  errors=[line[:240] for line in result.stderr.splitlines() if any(x in line for x in ('Error','Assertion','File '))]
  report=dict(cpu_layout_status='FAIL',exit_code=result.returncode,errors=errors[-5:],npu_workloads_started=False)
 else:report=json.loads(result.stdout.splitlines()[-1])
+report['container_image']=image
+report['container_manifest']=str(helpers.IMAGE_INFO)
 print(json.dumps(report),flush=True)
 '''
 
@@ -80,21 +83,22 @@ def main():
     from direct_ssh import DirectSSH
     from session_ssh import HELPER
     from deploy_four_direct import remote_script
-    shell='set -e\nsource /opt/pr3/runtime.env.sh\n'+shlex.join(['/usr/local/python3.12.16/bin/python3','-B','-c',INNER])
+    shell='set -e\nsource /opt/pr3/runtime.env.sh\n'+shlex.join(['/run/pr3-ep32-build/venv/bin/python3','-B','-c',INNER])
     with DirectSSH(output/'e192-cpu-layout-logs',HELPER) as ssh:
         def query(host):
             prelude='HOST='+repr(host)+'\nCOMMON='+repr(payload['common'])+'\nSHELL='+repr(shell)+'\n'
             return ssh.run(host,remote_script(OUTER,prelude),'e192-layout-'+host.rsplit('.',1)[1],timeout=110)
         with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
             nodes=list(pool.map(query,['7.248.102.'+str(i) for i in range(65,69)]))
-    report=dict(status='PASS',purpose='E192 worker and CPU layout preparation only; no device PASS',
+    layout_ok=all(n.get('cpu_layout_status')=='PASS' and n.get('npu_initialized') is False for n in nodes)
+    report=dict(status='PASS' if layout_ok else 'FAIL',purpose='E192 worker and CPU layout preparation only; no device PASS',
         num_experts=192,experts_per_rank=6,priority='E192 before furtherE384 windows',npu_workloads_started=False,
         workers=dict(full_sha256=hashlib.sha256(full.encode()).hexdigest(),stage_sha256=hashlib.sha256(stage.encode()).hexdigest()),
         sdk={k:v for k,v in setup['sdk'].items() if k in ('sdk_commit','sdk_library_sha256','sdk_source','sdk_install','test_source_commit','host_publish_dir')},
         nodes=nodes,actual_domain_registration='NOT_RUN',device_validation='NOT_RUN',
         reference_policy='All192: newlayout/newreference/newhash; never reuse384 performance or correctnesshash')
     (output/'e192-preflight-proof.json').write_text(json.dumps(report,indent=2)+'\n',encoding='utf-8')
-    assert all(n.get('cpu_layout_status')=='PASS' and n['npu_initialized'] is False for n in nodes),'E192 CPU layout unavailable; no device launch'
+    assert layout_ok,'E192 CPU layout unavailable; no device launch'
     assert len({n['host_extension_sha256'] for n in nodes})==1,'Host extensions differ'
     assert all(n['rows']==nodes[0]['rows'] for n in nodes),'E192 layouts differ acrosshosts'
     # 精确控制模板的适配契约，最多8行本任务自有源码片段；不导出完整脚本。
