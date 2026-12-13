@@ -12,7 +12,7 @@ from pathlib import Path
 root = Path(sys.argv[1]) / "results"
 cursor = int(sys.argv[2])
 until = time.monotonic() + int(sys.argv[3])
-types = {"case_pass","killed","batch_fail","phase_complete","interrupted","phase_fail"}
+types = {"case_measured","case_pass","killed","batch_fail","phase_complete","interrupted","phase_fail"}
 while True:
     lines = (root/"events.jsonl").read_text().splitlines() if (root/"events.jsonl").exists() else []
     events = []
@@ -43,18 +43,25 @@ def main():
             seconds = max(0, min(1200, int(args.get("seconds",240))))
             rows = execute(jump,nodes[0],["python3","-c",WATCH,base,str(int(args.get("cursor",0))),str(seconds)],timeout=seconds+30)
         else:
-            suites = args["suites"]
-            if not suites or not set(suites) <= {"T1","T2","T3","T7a"}:
+            campaign = args["mode"] == "campaign50"
+            suites = [] if campaign else args["suites"]
+            if not campaign and (not suites or not set(suites) <= {"T1","T2","T3","T7a"}):
                 raise ValueError("expected a local suite")
-            for name in ("local_run.py","matrix.py","occupancy.py"):
+            files = ["local_run.py","matrix.py","occupancy.py"]
+            if campaign:
+                files.extend(["selected.py","campaign.py","batch50.py","mpi_rank.py"])
+            for name in files:
                 execute(jump,nodes[0],["bash","-c",'set -e; cd "$1"; cat > "$2.new"; mv "$2.new" "$2"',"tilexr",base,name],data=(HERE/name).read_bytes())
             runner = r'''set -eo pipefail
 cd "$1"
 shift
 source /usr/local/Ascend/cann-9.2.0/set_env.sh >/dev/null 2>&1 || test -n "$ASCEND_HOME_PATH"
 export TILEXR_UDMA_ATTACH_EXISTING_RA=1 TILEXR_CLOCK_TRANSPORT=mte TMPDIR="$PWD/tmp" PYTHONDONTWRITEBYTECODE=1
-exec python3 -u local_run.py "$@"'''
-            rows = execute(jump,nodes[0],["timeout","85400","bash","-c",runner,"tilexr",base,*suites], timeout=85500)
+export PATH="/usr/local/mpi/bin:$PATH" LD_LIBRARY_PATH="/usr/local/mpi/lib:$LD_LIBRARY_PATH"
+chmod 700 mpi_rank.py
+exec python3 -u "$@"'''
+            script = "campaign.py" if campaign else "local_run.py"
+            rows = execute(jump,nodes[0],["timeout","85400","bash","-c",runner,"tilexr",base,script,*suites], timeout=85500)
         if not rows:
             raise RuntimeError("no benchmark status returned")
         print(rows[-1])

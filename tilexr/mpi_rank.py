@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Place eight official TileXR rank workers on each of the configured eight nodes."""
+import base64
 import json
 import os
 from pathlib import Path
-import re
 import socket
 import subprocess
 import sys
@@ -35,7 +35,7 @@ def worker(command):
         print("TILEXR_RANK",rank,socket.gethostname(), flush=True)
         return
     override, path, *arguments = command
-    fields = json.loads(override)
+    fields = json.loads(base64.urlsafe_b64decode(override))
     if fields.keys() - ALLOWED_ENV or Path(path).resolve() not in {COMMON/"inter_benchmark.py",COMMON/"cluster_bench.py"}:
         raise ValueError("expected the pinned TileXR worker")
     document = Path(arguments[-1]).resolve()
@@ -68,7 +68,8 @@ def main(argv):
         raise ValueError("expected an eight-node EP64 launch")
     idx = next(i for i, val in enumerate(argv) if Path(val).name.startswith("python"))
     extra = dict(argv[j+1].split("=",1) for j in range(idx) if argv[j]=="-x")
-    return launch([json.dumps(extra), *argv[idx+1:]])
+    encoded = base64.urlsafe_b64encode(json.dumps(extra).encode()).decode()
+    return launch([encoded, *argv[idx+1:]])
 
 
 if __name__ == "__main__":

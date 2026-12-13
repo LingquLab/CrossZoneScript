@@ -19,3 +19,7 @@ def idle_from_table(output):
 def node_idle():
     proc = subprocess.run(["npu-smi","info"],capture_output=True,text=True,timeout=15,check=True)
     return idle_from_table(proc.stdout)
+
+
+if __name__=="__main__":
+    print("IDLE" if node_idle() else "BUSY")

@@ -1,0 +1,45 @@
+"""Run the pinned suite with an exact selection of cases and capture local rank exit codes."""
+import json
+from pathlib import Path
+import runpy
+import subprocess
+import sys
+
+from matrix import CLUSTER, case_id, entry
+
+
+def main():
+    src, suite, selection, *options = sys.argv[1:]
+    src = Path(src).resolve()
+    ids = json.loads(Path(selection).read_text())
+    expected = set(ids)
+    suite_main = entry(src,suite)
+    out = Path(options[options.index("--output")+1])
+    if suite in CLUSTER:
+        for cid in ids:
+            options.extend(["--case",cid])
+    else:
+        sys.path.insert(0,str(src/"tests/moonep_combine_ht"))
+        from perf_suite.common import benchmark
+        original = benchmark.benchmark
+        def selected(parser, args, cases, *rest, **kw):
+            subset = [row for row in cases if case_id(row) in expected]
+            if len(subset)!=len(expected) or {case_id(row) for row in subset}!=expected:
+                raise ValueError("selected IDs differ from the upstream matrix")
+            return original(parser,args,subset,*rest,**kw)
+        benchmark.benchmark = selected
+    class RankProcess(subprocess.Popen):
+        def wait(self, *args, **kwargs):
+            code = super().wait(*args,**kwargs)
+            cmd = self.args
+            if isinstance(cmd,(list,tuple)) and "--rank" in cmd and cmd[0]=="timeout":
+                rank = int(cmd[cmd.index("--rank")+1])
+                (out.parent/f"rank-{rank}.exit").write_text(str(code))
+            return code
+    subprocess.Popen = RankProcess
+    sys.argv = [str(suite_main),*options]
+    runpy.run_path(str(suite_main),run_name="__main__")
+
+
+if __name__=="__main__":
+    main()

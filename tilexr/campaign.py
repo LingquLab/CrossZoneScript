@@ -1,0 +1,203 @@
+"""Schedule the remaining T1–T9 cases in durable batches of fifty."""
+from concurrent.futures import ThreadPoolExecutor
+import csv
+import fcntl
+import hashlib
+import itertools
+import json
+import os
+from pathlib import Path
+import re
+import shlex
+import shutil
+import signal
+import subprocess
+import sys
+import time
+
+from batch50 import make_batches
+from local_run import BASE, BIN, OUT, REV, SRC, STATE, event, failure, nap, save
+from matrix import CLUSTER, DISTRIBUTED, options
+from occupancy import node_idle
+
+SERIES = OUT/"batches-50"
+TOTAL = 470
+
+
+def all_idle(nodes):
+    def probe(node):
+        cmd = shlex.join(["python3",str(BASE/"occupancy.py")])
+        proc = subprocess.run(["ssh","-nT","-oBatchMode=yes","-oStrictHostKeyChecking=yes",
+                               "-oConnectTimeout=5","root@"+node,cmd],capture_output=True,text=True,timeout=20)
+        if proc.returncode or not proc.stdout.splitlines() or proc.stdout.splitlines()[-1] not in ("IDLE","BUSY"):
+            raise RuntimeError("occupancy query failed for node "+node)
+        return proc.stdout.splitlines()[-1]=="IDLE"
+    with ThreadPoolExecutor(max_workers=len(nodes)) as pool:
+        return all(list(pool.map(probe,nodes)))
+
+
+def acquire(suite,nodes):
+    while True:
+        before=time.monotonic()
+        ready = all_idle(nodes) if suite in DISTRIBUTED else node_idle()
+        if ready:
+            return
+        time.sleep(max(0,5-(time.monotonic()-before)))
+
+
+def output_ok(folder, cid, n):
+    summary, rounds = folder/cid/"summary.json", folder/cid/"raw_rounds.csv"
+    if not summary.is_file() or not rounds.is_file():
+        return False
+    try:
+        with rounds.open() as f:
+            rows=[(int(r["rank"]),int(r["round"])) for r in csv.DictReader(f)]
+        return (len(rows)==20*n and set(rows)=={(r,i) for r in range(n) for i in range(20)}
+                and bool(json.loads(summary.read_text())) and json.loads((folder/"manifest.json").read_text())["clock_align"] is True)
+    except (OSError,ValueError,KeyError):
+        return False
+
+
+class Measured:
+    def __init__(self, ids, n, batch):
+        self.ids=set(ids)
+        self.n=n
+        self.batch=batch
+        self.offsets={}
+        self.seen={}
+
+    def read(self,folder):
+        paths=itertools.chain(folder.glob("batch/*.log"),folder.glob("batch-*/*.log"),
+                              folder.glob("batch-*/*/stdout.log"))
+        for path in paths:
+            with path.open("rb") as stream:
+                stream.seek(self.offsets.get(path,0))
+                for raw in stream:
+                    if not raw.endswith(b"\n"):
+                        break
+                    self.offsets[path]=stream.tell()
+                    if b"correctness=pass" not in raw or b"round=24 " not in raw:
+                        continue
+                    fields=dict(x.split("=",1) for x in raw.decode(errors="replace").split() if "=" in x)
+                    cid=fields.get("case_id")
+                    if cid not in self.ids or not fields.get("rank","").isdigit():
+                        continue
+                    ranks=self.seen.setdefault(cid,set())
+                    ranks.add(int(fields["rank"]))
+                    if len(ranks)==self.n:
+                        event("case_measured",case=cid,batch=self.batch,ranks=self.n)
+                        self.ids.remove(cid)
+
+
+def run_piece(suite, ids, attempt, number, config, state):
+    folder=attempt/"bench"
+    selection=attempt/"selection.json"
+    save(selection,ids)
+    world=64 if suite in DISTRIBUTED else 8
+    cmd=[sys.executable,str(BASE/"selected.py"),str(SRC),suite,str(selection),
+         "--binary",str(BIN),"--routes",str(BASE/"routes.u8"),"--output",str(folder),*options(suite)]
+    if suite in DISTRIBUTED:
+        cmd += ["--mpirun",str(BASE/"mpi_rank.py"),"--hostfile",str(BASE/"mpi.hosts"),
+                "--comm-id",config["nodes"][0]+":"+str(39000+number*10)]
+    if suite in CLUSTER:
+        cmd += ["--cycles-per-us","1000","--git-revision",REV,"--driver-version",config["driver"],"--cann-version","9.2.0"]
+    save(attempt/"invocation.json",{"revision":REV,"command":cmd,"cases":ids})
+    monitor=Measured(ids,world,number)
+    log=attempt/"launcher.log"
+    event("started",batch=number,suite=suite,count=len(ids),attempt=str(attempt))
+    with log.open("wb") as stream:
+        worker=subprocess.Popen(cmd,stdout=stream,stderr=subprocess.STDOUT,start_new_session=True)
+        try:
+            while worker.poll() is None:
+                monitor.read(folder)
+                time.sleep(2)
+        finally:
+            if worker.poll() is None:
+                os.killpg(worker.pid,signal.SIGTERM)
+                try: worker.wait(timeout=15)
+                except subprocess.TimeoutExpired:
+                    os.killpg(worker.pid,signal.SIGKILL)
+                    worker.wait()
+    monitor.read(folder)
+    codes={p.stem:int(p.read_text()) for p in attempt.glob("rank-*.exit")}
+    by_signal,reasons=failure(folder,log)
+    for ranklog in sorted(folder.glob("batch/*.log")):
+        with ranklog.open("rb") as stream:
+            stream.seek(max(0,ranklog.stat().st_size-1600))
+            lines=stream.read().decode("utf8","replace").splitlines()
+        tail=[line for line in lines[-3:] if line and len(line)<200 and "correctness=pass" not in line]
+        for line in tail:
+            if line not in reasons and len(reasons)<8: reasons.append(line)
+    killed=by_signal or worker.returncode in (-9,137,-15,143) or any(c in (-9,137,-15,143) for c in codes.values())
+    new=[cid for cid in ids if output_ok(folder,cid,world)]
+    for cid in new:
+        if cid not in state["passed"]:
+            state["passed"].append(cid)
+            save(STATE,state)
+            event("case_pass",case=cid,batch=number,passed=len(state["passed"]),total=TOTAL,path=str(folder/cid),clock_align=True)
+    ok=worker.returncode==0 and len(new)==len(ids)
+    save(attempt/"outcome.json",dict(exit_code=worker.returncode,rank_exits=codes,validated=new,killed=killed,error=reasons))
+    if not ok:
+        event("killed" if killed else "batch_fail",batch=number,suite=suite,rc=worker.returncode,
+              rank_exits=codes,validated=len(new),pending=[cid for cid in ids if cid not in new],
+              error=reasons,path=str(attempt))
+    return ok,killed
+
+
+def main():
+    SERIES.mkdir(exist_ok=True)
+    lock=(OUT/"scheduler.lock").open("a")
+    fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+    if (BASE/"build.ok").read_text().split()!=[REV,hashlib.sha256(BIN.read_bytes()).hexdigest()]:
+        raise ValueError("pinned binary digest mismatch")
+    config=json.loads((BASE/"mpi.ok").read_text())
+    state=json.loads(STATE.read_text())
+    if state["active"]:
+        state.update(active=None,next_check=time.time()+900)
+        save(STATE,state)
+        event("interrupted",detail="interrupted run; cooldown before checking cards")
+    plan_file=SERIES/"plan.json"
+    if not plan_file.exists():
+        plan=make_batches(SRC,state["passed"])
+        save(plan_file,plan)
+    plan=json.loads(plan_file.read_text())
+    for number,rows in enumerate(plan,1):
+        if all(row["id"] in state["passed"] for row in rows):
+            continue
+        directory=SERIES/f"batch-{number:03}"
+        directory.mkdir(exist_ok=True)
+        save(directory/"cases.json",rows)
+        for suite,group in itertools.groupby(rows,key=lambda r:r["suite"]):
+            ids=[r["id"] for r in group]
+            while pending := [cid for cid in ids if cid not in state["passed"]]:
+                nap(state["next_check"])
+                if shutil.disk_usage(BASE).free<64*1024**3:
+                    raise RuntimeError("remaining space is below 64 GiB")
+                event("waiting_idle",batch=number,suite=suite)
+                acquire(suite,config["nodes"])
+                attempt=directory/(suite+"-attempt-%03d"%(1+len(list(directory.glob(suite+"-attempt-*")))))
+                attempt.mkdir()
+                state["active"]=number
+                save(STATE,state)
+                ok,killed=run_piece(suite,pending,attempt,number,config,state)
+                state.update(active=None,next_check=time.time()+(900 if killed else 0))
+                save(STATE,state)
+                if ok: break
+                if not killed:
+                    raise RuntimeError(f"{suite} failed in batch {number}; evidence {attempt}")
+        save(directory/"complete.json",{"ids":[r["id"] for r in rows],"passed":len(state["passed"])})
+        state["next_check"]=time.time()+60
+        save(STATE,state)
+        event("batch_pass",batch=number,passed=len(state["passed"]),total=TOTAL)
+    if len(set(state["passed"]))!=TOTAL: raise RuntimeError("campaign incomplete")
+    event("phase_complete",passed=TOTAL,total=TOTAL)
+    print('T7 '+json.dumps({"passed":TOTAL,"total":TOTAL,"results":str(SERIES)}),flush=True)
+
+
+if __name__=="__main__":
+    try: main()
+    except Exception as exc:
+        message=f"{type(exc).__name__}: {str(exc)[:350]}"
+        event("phase_fail",error=message)
+        print("T7 "+message,flush=True)
+        raise SystemExit(1)
