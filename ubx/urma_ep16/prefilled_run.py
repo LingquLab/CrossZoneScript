@@ -3,7 +3,7 @@ import argparse,json,os,shlex,shutil,subprocess
 from pathlib import Path
 REMOTE=r'''
 set -eo pipefail
-root=/root/ubx-ep16-urma-cbb8c9097379
+root=/root/ubx-ep16-urma-128441caf56d
 source /usr/local/Ascend/cann-9.3.0/set_env.sh
 export LD_LIBRARY_PATH="$root/runtime-install/lib:$root/runtime-install/lib64:$LD_LIBRARY_PATH"
 python3 - <<'CHECK'
@@ -20,9 +20,9 @@ def main():
  def call(command,payload=None,timeout=2100):
   return subprocess.run([ssh,'-o','BatchMode=yes','-o','ConnectTimeout=12','-o','StrictHostKeyChecking=yes','root@90.90.93.184',shlex.join(command)],input=payload,capture_output=True,timeout=timeout)
  r=call(['bash','-s'],REMOTE.encode());Path('prefilled-run.green.log').write_bytes(r.stdout+r.stderr)
- query="import json,pathlib; p=pathlib.Path('/root/ubx-ep16-urma-cbb8c9097379/prefilled-trial1'); s=p/'summary.json'; print(json.dumps({'summary':{k:{n:v for n,v in g.items() if n in ('mean_GBps','median_GBps')} for k,g in json.loads(s.read_text())['groups'].items() if k.endswith(('_mesh','_clos','_all'))} if s.exists() else None,'logs':{f.name:f.read_text(errors='replace').splitlines()[-4:] for f in p.glob('rank*.log')} if not s.exists() else {},'evidence':str(p)}))"
+ query="import json,pathlib; p=pathlib.Path('/root/ubx-ep16-urma-128441caf56d/prefilled-trial1'); s=p/'summary.json'; print(json.dumps({'summary':{k:{n:v for n,v in g.items() if n in ('mean_GBps','median_GBps')} for k,g in json.loads(s.read_text())['groups'].items() if k.endswith(('_mesh','_clos','_all'))} if s.exists() else None,'logs':{f.name:f.read_text(errors='replace').splitlines()[-4:] for f in p.glob('rank*.log')} if not s.exists() else {},'evidence':str(p)}))"
  q=call(['python3','-c',query],timeout=60);assert q.returncode==0
- row=json.loads(q.stdout);row['remote_exit']=r.returncode;row['revision']='cbb8c90973798ebe8e82f3103ebd2a7bff3a06cd'
+ row=json.loads(q.stdout);row['remote_exit']=r.returncode;row['revision']='128441caf56dfdb241671c953022f422badaabfb'
  text=json.dumps(row);assert len(text.encode())<12000;print(text)
  raise SystemExit(0 if r.returncode==0 and row['summary'] else 10)
 if __name__=='__main__':main()
