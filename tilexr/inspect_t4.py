@@ -1,4 +1,4 @@
-"""Inspect a completed T4 attempt in batch six and optionally validate saved rounds."""
+"""Inspect a completed inter-send attempt and optionally validate saved rounds."""
 import json
 import re
 import sys
@@ -27,16 +27,16 @@ def errors(path):
     return found[-8:]
 
 
-def inspect(base, number=1):
+def inspect(base, number=1, batch=6, suite="T4"):
     out = base / "results"
-    attempt = out / "batches-50/batch-006" / f"T4-attempt-{number:03d}"
+    attempt = out / "batches-50" / f"batch-{batch:03d}" / f"{suite}-attempt-{number:03d}"
     outcome = json.loads((attempt / "outcome.json").read_text())
     selection = json.loads((attempt / "selection.json").read_text())
     messages = Counter()
     bench = attempt / "bench"
     logs = list(bench.glob("batch-*/rank-*.log"))
     if not logs:
-        logs = list(bench.glob("T4-*/rank-*.log"))
+        logs = list(bench.glob(f"{suite}-*/rank-*.log"))
     for log in logs:
         messages.update(errors(log))
     native_groups = []
@@ -64,29 +64,36 @@ def main():
     base = json.loads((SESSION / "build.json").read_text())["base"]
     args = json.loads(Path(sys.argv[sys.argv.index("--args-file")+1]).read_text(encoding="utf-8"))
     number = int(args.get("attempt",1))
+    batch = int(args.get("batch",6))
+    suite = args.get("suite","T4")
+    if suite not in {"T4","T5"}:
+        raise ValueError("expected an inter-send suite")
+    attempt_args = [base, str(number), str(batch), suite]
     with connect(binding) as jump:
         node = binding["nodes"][0]
-        rows = execute(jump, node, ["python3", "-B", "-", "--inspect", base, str(number)],
+        rows = execute(jump, node, ["python3", "-B", "-", "--inspect", *attempt_args],
                        data=Path(__file__).read_bytes(), timeout=90)
         if len(rows) != 1:
             raise ValueError("missing T4 attempt evidence")
         report = json.loads(rows[0])
         if args.get("rank_tails"):
-            details = execute(jump, node, ["python3", "-B", "-", "--tails", base, str(number)],
+            details = execute(jump, node, ["python3", "-B", "-", "--tails", *attempt_args],
                               data=(HERE / "t4_peer_exit.py").read_bytes(), timeout=90)
             if len(details) != 1:
                 raise ValueError("missing final rank and round evidence")
             report.update(json.loads(details[0]))
         if args.get("recover"):
             recover_code = (HERE/"checkpoint.py").read_bytes() + b"""
+import sys
 base=Path.cwd()
-group=base/'results/batches-50/batch-006'
-ids=[r['id'] for r in json.loads((group/'cases.json').read_text()) if r['suite']=='T4']
-hits=recover(base,group,'T4',ids)
+group=base/'results/batches-50'/f'batch-{int(sys.argv[1]):03d}'
+suite=sys.argv[2]
+ids=[r['id'] for r in json.loads((group/'cases.json').read_text()) if r['suite']==suite]
+hits=recover(base,group,suite,ids)
 passed=set(json.loads((base/'results/scheduler.json').read_text())['passed'])
 print('T7 '+json.dumps({'saved_cases':sorted(hits),'checked_total':len(passed|set(hits))}))
 """
-            check = execute(jump,node,["bash","-c",'cd "$1" && exec python3 -B -',"tilexr",base],
+            check = execute(jump,node,["bash","-c",'cd "$1" && shift && exec python3 -B - "$@"',"tilexr",base,str(batch),suite],
                             data=recover_code, timeout=180)
             if len(check)!=1: raise ValueError("missing checkpoint counts")
             report.update(json.loads(check[0]))
@@ -101,6 +108,6 @@ print('T7 '+json.dumps({'saved_cases':sorted(hits),'checked_total':len(passed|se
 
 if __name__ == "__main__":
     if sys.argv[1:2] == ["--inspect"]:
-        print("T7 " + json.dumps(inspect(Path(sys.argv[2]), int(sys.argv[3]))))
+        print("T7 " + json.dumps(inspect(Path(sys.argv[2]), int(sys.argv[3]), int(sys.argv[4]), sys.argv[5])))
     else:
         main()

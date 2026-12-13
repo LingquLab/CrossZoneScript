@@ -9,8 +9,8 @@ import subprocess
 import sys
 
 
-def rank_tails(base, attempt):
-    folder = base / "results/batches-50/batch-006" / f"T4-attempt-{attempt:03d}"
+def rank_tails(base, attempt, batch=6, suite="T4"):
+    folder = base / "results/batches-50" / f"batch-{batch:03d}" / f"{suite}-attempt-{attempt:03d}"
     finished = next(e["unix"] for line in (base / "results/events.jsonl").read_text().splitlines()
                     for e in [json.loads(line)] if e.get("path") == str(folder) and e["event"] in {"batch_fail", "killed"})
     source = base / "src/tests/moonep_combine_ht"
@@ -70,7 +70,9 @@ def main():
             rows = execute(jump,node,["python3","-B","-",mode,*params],data=Path(__file__).read_bytes(),timeout=45)
             if len(rows)!=1: raise RuntimeError("missing T4 diagnostic record")
             return json.loads(rows[0])
-        result = read(nodes[0],"--tails",base,str(int(args["attempt"])))
+        suite = args.get("suite","T4")
+        if suite not in {"T4","T5"}: raise ValueError("expected an inter-send suite")
+        result = read(nodes[0],"--tails",base,str(int(args["attempt"])),str(int(args.get("batch",6))),suite)
         with ThreadPoolExecutor(max_workers=len(nodes)) as pool:
             result["kernel_by_host_index"] = list(pool.map(lambda n: read(n,"--kernel",str(result["failure_unix"])),nodes))
     print(json.dumps(result,separators=(",",":")))
@@ -78,7 +80,7 @@ def main():
 
 if __name__ == "__main__":
     if sys.argv[1:2] == ["--tails"]:
-        print("T7 " + json.dumps(rank_tails(Path(sys.argv[2]),int(sys.argv[3]))))
+        print("T7 " + json.dumps(rank_tails(Path(sys.argv[2]),int(sys.argv[3]),int(sys.argv[4]),sys.argv[5])))
     elif sys.argv[1:2] == ["--kernel"]:
         print("T7 " + json.dumps(kernel_records(int(sys.argv[2]))))
     else:
