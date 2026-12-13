@@ -92,7 +92,8 @@ def main():
             raise ValueError("missing T4 attempt evidence")
         report = json.loads(rows[0])
         if args.get("rank_tails"):
-            details = execute(jump, node, ["python3", "-B", "-", "--tails", *attempt_args],
+            mode = "--tails-and-excerpts" if args.get("excerpts") else "--tails"
+            details = execute(jump, node, ["python3", "-B", "-", mode, *attempt_args],
                               data=(HERE / "t4_peer_exit.py").read_bytes(), timeout=90)
             if len(details) != 1:
                 raise ValueError("missing final rank and round evidence")

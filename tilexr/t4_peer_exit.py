@@ -117,8 +117,11 @@ def rank_tails(base, attempt, batch=6, suite="T4"):
         for line in lines:
             if line.startswith("world=64 ") and "correctness=pass" in line:
                 fields = dict(v.split("=", 1) for v in line.split() if "=" in v)
-                if fields.get("case_id") in cases and fields.get("round", "").isdigit():
-                    last = fields["case_id"] + "/round-" + fields["round"]
+                cid = fields.get("case_id")
+                if not cid and log.parent.parent.name == "performance":
+                    cid = log.parent.parent.parent.name
+                if cid in cases and fields.get("round", "").isdigit():
+                    last = cid + "/round-" + fields["round"]
             elif line.strip() in labels:
                 errors.setdefault(line.strip(), set()).add(rank)
             elif match := re.fullmatch(r"([\w -]{2,90}) returned (-?\d+)", line.strip()):
@@ -194,6 +197,11 @@ def main():
 if __name__ == "__main__":
     if sys.argv[1:2] == ["--excerpt"]:
         print("T7 " + json.dumps(attempt_excerpt(Path(sys.argv[2]), int(sys.argv[3]), int(sys.argv[4]), sys.argv[5])))
+    elif sys.argv[1:2] == ["--tails-and-excerpts"]:
+        args = (Path(sys.argv[2]), int(sys.argv[3]), int(sys.argv[4]), sys.argv[5])
+        report = rank_tails(*args)
+        report["excerpts"] = attempt_excerpt(*args)
+        print("T7 " + json.dumps(report))
     elif sys.argv[1:2] == ["--tails"]:
         print("T7 " + json.dumps(rank_tails(Path(sys.argv[2]),int(sys.argv[3]),int(sys.argv[4]),sys.argv[5])))
     elif sys.argv[1:2] == ["--kernel"]:
