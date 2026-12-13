@@ -10,21 +10,30 @@ def ssh(host,source,timeout=30):
  assert p.returncode==0,p.stderr[-700:];return json.loads(p.stdout)
 
 def occupancy():
- p=subprocess.run(['/home/hzy/check-podc-status.sh'],capture_output=True,text=True,timeout=35)
- assert p.returncode in (0,1,3)
- r=json.loads(p.stdout);assert r['summary']['devices']==64
+ try:
+  p=subprocess.run(['/home/hzy/check-podc-status.sh'],capture_output=True,text=True,timeout=35)
+  assert p.returncode in (0,1,3),p.stderr[-900:]
+  r=json.loads(p.stdout);assert r['summary']['devices']==64
+ except Exception as exc:
+  return dict(safe_to_use=False,summary=dict(environments=8,devices=64,idle=0,busy=0,unknown=64),environments=[],resource_check_error=type(exc).__name__+': '+str(exc)[-1200:])
  partial=[e for e in r['environments'] if 0<sum(d['state']=='busy' for d in e['devices'])<8]
  def inspect(e):
   host=e['endpoint'].split('@')[-1].split(':')[0]
-  return ssh(host,'import subprocess,sys\np=subprocess.run(["python3",'+repr(str(ROOT/'occupancy.py'))+'],capture_output=True,text=True,timeout=20)\nsys.stdout.write(p.stdout)\nraise SystemExit(p.returncode)\n')
+  source='import subprocess,sys\np=subprocess.run(["python3",'+repr(str(ROOT/'occupancy.py'))+'],capture_output=True,text=True,timeout=20)\nsys.stdout.write(p.stdout)\nsys.stderr.write(p.stderr)\nraise SystemExit(p.returncode)\n'
+  try:return dict(host=host,status='observed',evidence=ssh(host,source))
+  except Exception as exc:return dict(host=host,status='unknown',observed_at_utc=datetime.now(timezone.utc).isoformat(),error_type=type(exc).__name__,error=str(exc)[-1600:])
  if partial:
   with ThreadPoolExecutor(max_workers=8) as pool:r['partial_ownership']=list(pool.map(inspect,partial))
+  if any(row['status']=='unknown' for row in r['partial_ownership']):r['safe_to_use']=False
+  folder=ROOT/'ownership';folder.mkdir(parents=True,exist_ok=True)
+  path=folder/('partial-probe-'+datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%S%fZ')+'.json');path.write_text(json.dumps(r['partial_ownership'],indent=2));r['partial_ownership_record']=str(path)
  return r
 
 def acquire(argv):
  started=time.monotonic();polls=[]
  while True:
-  snap=occupancy();polls.append(dict(observed_at_utc=datetime.now(timezone.utc).isoformat(),summary=snap['summary'],partial_ownership=snap.get('partial_ownership',[])))
+  snap=occupancy();polls.append(dict(observed_at_utc=datetime.now(timezone.utc).isoformat(),summary=snap['summary'],partial_ownership=snap.get('partial_ownership',[]),resource_check_error=snap.get('resource_check_error'),quiet_elapsed_seconds=snap.get('quiet_elapsed_seconds'),safe_to_use=snap['safe_to_use']))
+  (ROOT/'resource-polls.json').write_text(json.dumps(polls))
   if snap['safe_to_use']:
    clients=[]
    for node,host in enumerate(HOSTS):
@@ -33,6 +42,7 @@ def acquire(argv):
     clients.append(subprocess.Popen(['ssh','-T','-o','BatchMode=yes','-o','UpdateHostKeys=no','-o','ConnectTimeout=8','root@'+host,remote],stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True))
    def ready(p):return p.stdout.readline().strip() if select.select([p.stdout],[],[],30)[0] else 'LEASE_TIMEOUT'
    with ThreadPoolExecutor(max_workers=8) as pool:markers=list(pool.map(ready,clients))
+   (ROOT/'last-lease-markers.json').write_text(json.dumps(dict(markers=markers)))
    if markers==['LEASE_READY']*8:
     for p in clients:p.stdin.write('RUN\n');p.stdin.flush()
     return clients,polls
@@ -122,6 +132,7 @@ def main():
    if quiet['since'] is None:quiet['since']=now
    r['safe_to_use']=now-quiet['since']>=30
   else:quiet['since']=None
+  r['quiet_elapsed_seconds']=round(now-quiet['since'],3) if quiet['since'] is not None else 0
   return r
  globals()['occupancy']=quiet_occupancy
  try:
