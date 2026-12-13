@@ -61,7 +61,7 @@ def main():
     args = json.loads(Path(parser.parse_args().args_file).read_text(encoding='utf-8'))
     assert args['host'] == 'root@90.90.93.79'
     assert args['revision'] == REVISION and args['operator_revision'] == OPERATOR
-    assert args['trial'] in ('trial2','trial3')
+    assert args['trial'] in ('trial2','trial3','trial4')
     reboot = args.get('reboot_before_test',False)
     assert isinstance(reboot,bool) and reboot == (args['trial']=='trial3')
     if reboot:
