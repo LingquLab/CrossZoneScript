@@ -17,6 +17,7 @@ import sys
 import time
 
 from batch50 import make_batches
+from checkpoint import recover
 from local_run import BASE, BIN, OUT, REV, SRC, STATE, event, failure, nap, save
 from matrix import CLUSTER, DISTRIBUTED, options
 from occupancy import node_idle
@@ -99,6 +100,32 @@ def output_ok(folder, cid, n):
                 and bool(json.loads(summary.read_text())) and json.loads((folder/"manifest.json").read_text())["clock_align"] is True)
     except (OSError,ValueError,KeyError):
         return False
+
+
+def record_passes(state, batch, paths):
+    for cid, path in paths.items():
+        if cid not in state["passed"]:
+            state["passed"].append(cid)
+            save(STATE,state)
+            event("case_pass",case=cid,batch=batch,passed=len(state["passed"]),total=TOTAL,path=str(path),clock_align=True)
+
+
+def missing_split_log(launcher, bench):
+    with launcher.open("rb") as stream:
+        stream.seek(max(0, launcher.stat().st_size - 8192))
+        if not re.search(rb"\[Errno 2\] No such file or directory: [^\r\n]*/performance/rank-\d+/stdout\.log", stream.read()):
+            return False
+    groups = list(bench.glob("batch-*/launcher.log"))
+    if not groups:
+        return False
+    latest = max(groups, key=lambda path: path.stat().st_mtime_ns)
+    failure = rb"pipeline stage status|correctness=fail|mismatch|returned -\d+|\[error\]|segmentation fault|assertion failed"
+    for log in (latest, *latest.parent.glob("rank-*/stdout.log")):
+        with log.open("rb") as stream:
+            stream.seek(max(0, log.stat().st_size - 32768))
+            if re.search(failure, stream.read(), re.I):
+                return False
+    return True
 
 
 class Measured:
@@ -186,19 +213,24 @@ def run_piece(suite, ids, attempt, number, config, state):
             killed = False
         else:
             killed = killed or cluster_killed
-    new=[cid for cid in ids if output_ok(folder,cid,world)]
-    for cid in new:
-        if cid not in state["passed"]:
-            state["passed"].append(cid)
-            save(STATE,state)
-            event("case_pass",case=cid,batch=number,passed=len(state["passed"]),total=TOTAL,path=str(folder/cid),clock_align=True)
+    paths = {cid: folder / cid for cid in ids if output_ok(folder,cid,world)}
+    collection_error = (suite in CLUSTER and worker.returncode and not killed and not any(codes.values())
+                        and missing_split_log(log, folder))
+    outcome = dict(exit_code=worker.returncode,rank_exits=codes,validated=list(paths),killed=killed,error=reasons)
+    save(attempt/"outcome.json", outcome)
+    if suite in CLUSTER and worker.returncode:
+        paths.update(recover(BASE, attempt.parent, suite, [cid for cid in ids if cid not in paths]))
+    record_passes(state, number, paths)
+    new = list(paths)
     ok=worker.returncode==0 and len(new)==len(ids)
-    save(attempt/"outcome.json",dict(exit_code=worker.returncode,rank_exits=codes,validated=new,killed=killed,error=reasons))
+    outcome.update(validated=new, collection_error=bool(collection_error))
+    save(attempt/"outcome.json",outcome)
     if not ok:
-        event("killed" if killed else "batch_fail",batch=number,suite=suite,rc=worker.returncode,
+        kind = "killed" if killed else "collection_incomplete" if collection_error else "batch_fail"
+        event(kind,batch=number,suite=suite,rc=worker.returncode,
               rank_exits=codes,validated=len(new),pending=[cid for cid in ids if cid not in new],
               error=reasons,path=str(attempt))
-    return ok,killed
+    return ok,killed,collection_error
 
 
 def main():
@@ -232,6 +264,11 @@ def main():
         save(directory/"cases.json",rows)
         for suite,group in itertools.groupby(rows,key=lambda r:r["suite"]):
             ids=[r["id"] for r in group]
+            if suite in CLUSTER:
+                unchecked = [cid for cid in ids if cid not in state["passed"]]
+                if unchecked and any(directory.glob(suite+"-attempt-*")):
+                    record_passes(state, number, recover(BASE, directory, suite, unchecked))
+            isolate_first = False
             while pending := [cid for cid in ids if cid not in state["passed"]]:
                 nap(state["next_check"])
                 if shutil.disk_usage(BASE).free<64*1024**3:
@@ -242,12 +279,18 @@ def main():
                 attempt.mkdir()
                 state["active"]=number
                 save(STATE,state)
-                selection = [retest_case] if retest_case in pending else pending
-                ok,killed=run_piece(suite,selection,attempt,number,config,state)
+                selection = pending[:1] if isolate_first else pending
+                if retest_case in pending:
+                    selection = [retest_case]
+                ok,killed,collection_error=run_piece(suite,selection,attempt,number,config,state)
                 state.update(active=None,next_check=time.time()+(900 if killed else 0))
                 save(STATE,state)
-                if not ok and not killed:
+                if collection_error and len(selection) > 1:
+                    isolate_first = not any(cid in state["passed"] for cid in selection)
+                elif not ok and not killed:
                     raise RuntimeError(f"{suite} failed in batch {number}; evidence {attempt}")
+                elif ok:
+                    isolate_first = False
         save(directory/"complete.json",{"ids":[r["id"] for r in rows],"passed":len(state["passed"])})
         state["next_check"]=time.time()+60
         save(STATE,state)

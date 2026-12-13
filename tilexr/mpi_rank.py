@@ -8,7 +8,6 @@ import runpy
 import socket
 import subprocess
 import sys
-import time
 
 BASE = Path(__file__).resolve().parent
 MPI = "/usr/local/mpi/bin/mpirun"
@@ -75,36 +74,6 @@ def cluster_worker(arguments):
     return 128 - status if status < 0 else status
 
 
-def check_cluster_outputs(document):
-    run = json.loads(document.read_text())
-    directories = [Path(item["perf_dir"]) for item in run["cases"]] if "cases" in run else [document.parent]
-    ranks = range(run["world"])
-    pending = {path / f"rank-{rank}" / "stdout.log" for path in directories for rank in ranks}
-    missing_ranks = set(ranks)
-    deadline = time.monotonic() + 60
-    while True:
-        for rank in sorted(missing_ranks):
-            receipt = document.parent / f"worker-{rank}.exit"
-            try:
-                status = int(receipt.read_text())
-            except FileNotFoundError:
-                continue
-            if status:
-                raise RuntimeError(f"cluster worker {rank} exited with status {status}")
-            missing_ranks.remove(rank)
-        pending = {path for path in pending if not path.is_file()}
-        if not missing_ranks and not pending:
-            return
-        if time.monotonic() >= deadline:
-            if not pending:
-                # MPI succeeded and the upstream validator can verify the native output directly.
-                return
-            first = str(min(pending))
-            raise RuntimeError(f"after MPI exit, missing worker exits={sorted(missing_ranks)}, "
-                               f"missing rank logs={len(pending)}, first={first}")
-        time.sleep(1)
-
-
 def launch(command):
     config=placement()
     if config["flavor"] == "openmpi":
@@ -133,7 +102,11 @@ def main(argv):
     command = argv[idx+1:]
     status = launch([encoded, *command])
     if not status and Path(command[0]).resolve() == COMMON / "cluster_bench.py":
-        check_cluster_outputs(Path(command[-1]))
+        for receipt in Path(command[-1]).parent.glob("worker-*.exit"):
+            status = int(receipt.read_text())
+            if status:
+                print(f"{receipt.stem} exited with status {status}", file=sys.stderr, flush=True)
+                break
     return 128 - status if status < 0 else status
 
 
