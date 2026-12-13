@@ -1,0 +1,95 @@
+"""回到E384：固定BS32的Combine timer有界诊断，保存原异常与lane原值。"""
+import argparse
+import ast
+import concurrent.futures
+import contextlib
+import hashlib
+import json
+from pathlib import Path
+import re
+import sys
+import time
+
+import run_urma_stage_performance as stage
+from run_queued64_full import BASE_SHA
+
+
+REMOTE=r'''
+import json,types
+from pathlib import Path
+root=Path('/run/deepep-tilexr-pr3/out')/RUN_ID
+config=json.loads((root/'config.json').read_text())
+assert config['run_id']==RUN_ID and config['candidate']==CANDIDATE and config['worker_sha256']==WORKER_SHA
+paths=sorted((root/'samples').glob('combine-timer-invalid-rank*.json'));assert len(paths)<=8
+invalid=[]
+for p in paths:
+ assert p.stat().st_size<131072
+ row=json.loads(p.read_text());assert row['decoder_error_preserved'] is True
+ invalid.append(row)
+resource=types.ModuleType('resources');exec(compile(RESOURCE_CODE,'resource','exec'),resource.__dict__)
+result=root/'result.json';saved=json.loads(result.read_text()) if result.exists() else {}
+print(json.dumps(dict(status='PASS',npu_workloads_started=False,invalid_timer_records=invalid,
+ node_result={k:saved[k] for k in ('status','exit_code','cleanup_confirmed','ranks_verified','cases_verified') if k in saved},
+ resource=resource.snapshot())),flush=True)
+'''
+
+
+def main():
+    p=argparse.ArgumentParser(description=__doc__)
+    p.add_argument('--args-file',type=Path,required=True,help='显式空JSON；E384/32p/65–68，Combine URMA6，仅BS32/T0,T1/C1/at-first，phase关闭；原计时与解码校验不改，异常时保存lane CPU原值后原样抛出。Host最多300秒；先核实E192取消任务cleanup/进程边界，运行前仍执行资源检查和锁；不重跑旧窗，不计入正式缺项进度。')
+    args=p.parse_args();assert json.loads(args.args_file.read_text(encoding='utf-8'))=={}
+    output=args.args_file.resolve().parent;runs=Path.cwd()/'runs'
+    proof=json.loads((runs/'pr3-pod2-e192-cancelled-stage6-evidence-20261214/1/execution/cancelled-stage6-evidence.json').read_text(encoding='utf-8'))
+    a,b=proof['phases'];assert a['trial']=='A1' and b['trial']=='B1' and b['active'] is None
+    assert len(a['nodes'])==4
+    for n in a['nodes']:
+        assert n['result.json']['cleanup_confirmed'] and n['final_cleanup_records']==8
+        assert n['resource']['all_idle'] and not n['resource']['controller_pids'] and not n['resource']['controller_scan_uncertain']
+        assert not n['target_named_processes_and_descendants'] and not n['device_processes'] and not n['process_scan_uncertain']
+    params=output/'window-args.json';params.write_text(json.dumps(dict(op_mode='combine',batches=[32],launch_deadline_epoch=int(time.time())+900,
+        preflight_only=False,collect_saved=False,verify_prelaunch_resources=True,combine_timer_diagnostic=True))+'\n',encoding='utf-8')
+    state_path=output/'e384-combine-diagnostic-state.json'
+    state_path.write_text(json.dumps(dict(stage='RUNNING_OR_WAITING_FOR_ADMISSION',num_experts=384,batches=[32],timers=[0,1],window_seconds=300))+'\n',encoding='utf-8')
+    original=sys.argv;error=None
+    try:
+        sys.argv=[stage.__file__,'--args-file',str(params)]
+        with (output/'stage-wrapper.log').open('w',encoding='utf-8') as log,contextlib.redirect_stdout(log):stage.main()
+    except BaseException as caught:error=type(caught).__name__
+    finally:sys.argv=original
+    summary_path=output/'stage-performance-summary.json'
+    if error is None:
+        window=json.loads(summary_path.read_text(encoding='utf-8'))
+        assert window['status']=='PASS' and window['num_experts']==384 and window['cleanup_confirmed'] and len(window['cases'])==2
+        report=dict(status='PASS',purpose='bounded E384 Combine timer diagnostic; not accepted performance matrix progress',workload_status='PASS',
+            npu_workloads_started=True,formal_performance_eligible=False,num_experts=384,batches=[32],window=window,
+            conclusion='旧异常在本有界窗口未复现；不据此声称根因已关闭')
+    else:
+        phase=output/'combine';active_path=phase/'active-window.json'
+        if not active_path.exists():
+            report=dict(status='PASS',purpose='E384 diagnostic admission failure evidence; not workload PASS',workload_status='FAIL',
+                npu_workloads_started=False,formal_performance_eligible=False,error=error,active_window_exists=False)
+        else:
+            active=json.loads(active_path.read_text(encoding='utf-8'))
+            assert active['candidate']==stage.CANDIDATE and active['backend']=='tilexr' and active['transport']=='urma6'
+            assert re.fullmatch('ep32-perf-combine-urma6-R1-[0-9a-f]{10}',active['run_id'])
+            source=(runs/'pr3-pod2-full-mte-native-A1-20261212/1/execution/script.py').read_text(encoding='utf-8')
+            assert hashlib.sha256(source.encode()).hexdigest()==BASE_SHA
+            payload=next(ast.literal_eval(n.value) for n in ast.parse(source).body if isinstance(n,ast.Assign) and any(isinstance(t,ast.Name) and t.id=='PAYLOAD' for t in n.targets))
+            sys.path.insert(0,str(runs/'pr3-verified32-standalone-image-backup-20261212/1/execution/source/deepgemm_green64'))
+            from direct_ssh import DirectSSH
+            from session_ssh import HELPER
+            from deploy_four_direct import remote_script
+            values=dict(RUN_ID=active['run_id'],CANDIDATE=stage.CANDIDATE,WORKER_SHA=active['worker_sha256'],RESOURCE_CODE=payload['resource'])
+            with DirectSSH(output/'diagnostic-evidence-logs',HELPER) as ssh:
+                def query(host):return ssh.run(host,remote_script(REMOTE,''.join(k+'='+repr(v)+'\n' for k,v in values.items())),'timer-'+host.rsplit('.',1)[1],timeout=60)
+                with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:nodes=list(pool.map(query,['7.248.102.'+str(i) for i in range(65,69)]))
+            report=dict(status='PASS',purpose='E384 diagnostic failure evidence; workload FAIL preserved',workload_status='FAIL',
+                npu_workloads_started=True,formal_performance_eligible=False,error=error,active_window_exists=True,
+                run_id=active['run_id'],num_experts=384,worker_sha256=active['worker_sha256'],nodes=nodes)
+    state_path.write_text(json.dumps(dict(stage='DIAGNOSTIC_TERMINAL',workload_status=report['workload_status']))+'\n',encoding='utf-8')
+    (output/'e384-combine-diagnostic-summary.json').write_text(json.dumps(report,indent=2)+'\n',encoding='utf-8')
+    assert len(json.dumps(report).encode())<40000
+    print(json.dumps(report),flush=True)
+
+
+if __name__=='__main__':main()
