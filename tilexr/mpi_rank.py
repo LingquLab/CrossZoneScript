@@ -1,0 +1,75 @@
+#!/usr/bin/env python3
+"""Place eight official TileXR rank workers on each of the configured eight nodes."""
+import json
+import os
+from pathlib import Path
+import re
+import socket
+import subprocess
+import sys
+
+BASE = Path(__file__).resolve().parent
+MPI = "/usr/local/mpi/bin/mpirun"
+COMMON = BASE/"src/tests/moonep_combine_ht/perf_suite/common"
+ALLOWED_ENV = {"TILEXR_COMM_ID", "TILEXR_ENABLE_UDMA", "TILEXR_UDMA_SHARED_QP_COUNT",
+               "TILEXR_UDMA_SHARED_QP_SIX_PORT_COUNT"}
+
+
+def placement():
+    return json.loads((BASE/"placement.json").read_text())
+
+
+def worker(command):
+    config = placement()
+    env = os.environ.copy()
+    if config["flavor"] == "hydra":
+        rank, total = int(env["PMI_RANK"]), int(env["PMI_SIZE"])
+        env.update(OMPI_COMM_WORLD_RANK=str(rank), OMPI_COMM_WORLD_SIZE=str(total),
+                   OMPI_COMM_WORLD_LOCAL_RANK=str(rank % 8), OMPI_COMM_WORLD_LOCAL_SIZE="8")
+    rank = int(env["OMPI_COMM_WORLD_RANK"])
+    if not (0 <= rank < 64 and int(env["OMPI_COMM_WORLD_SIZE"]) == 64 and
+            int(env["OMPI_COMM_WORLD_LOCAL_RANK"]) == rank % 8 and int(env["OMPI_COMM_WORLD_LOCAL_SIZE"]) == 8 and
+            socket.gethostname() == config["names"][rank//8]):
+        raise RuntimeError("unexpected EP64 rank placement")
+    if command == ["smoke"]:
+        print("TILEXR_RANK",rank,socket.gethostname(), flush=True)
+        return
+    override, path, *arguments = command
+    fields = json.loads(override)
+    if fields.keys() - ALLOWED_ENV or Path(path).resolve() not in {COMMON/"inter_benchmark.py",COMMON/"cluster_bench.py"}:
+        raise ValueError("expected the pinned TileXR worker")
+    document = Path(arguments[-1]).resolve()
+    if not document.is_relative_to(BASE/"results") or document.suffix != ".json":
+        raise ValueError("expected a batch result manifest")
+    env.update(fields, TILEXR_CLOCK_TRANSPORT="mte", TILEXR_UDMA_ATTACH_EXISTING_RA="1",
+               TMPDIR=str(BASE/"tmp"), PYTHONDONTWRITEBYTECODE="1")
+    shell = 'source /usr/local/Ascend/cann-9.2.0/set_env.sh >/dev/null 2>&1; exec python3 "$@"'
+    os.execvpe("bash", ["bash","-c",shell,"tilexr",path,*arguments], env)
+
+
+def launch(command):
+    config=placement()
+    if config["flavor"] == "openmpi":
+        prefix=[MPI,"--prefix","/usr/local/mpi","--hostfile",str(BASE/"mpi.hosts"),"-np","64",
+                "--map-by","ppr:8:node","--rank-by","slot","--bind-to","none","--oversubscribe"]
+    else:
+        prefix=[MPI,"-launcher","ssh","-f",str(BASE/"hydra.hosts"),"-ppn","8","-n","64"]
+    return subprocess.call([*prefix,"python3",str(Path(__file__).resolve()),"worker",*command],
+                           env=dict(os.environ,OMPI_ALLOW_RUN_AS_ROOT="1",OMPI_ALLOW_RUN_AS_ROOT_CONFIRM="1"))
+
+
+def main(argv):
+    if argv[:1] == ["worker"]:
+        worker(argv[1:])
+        return 0
+    if argv == ["smoke"]:
+        return launch(["smoke"])
+    if argv[argv.index("-np")+1] != "64" or Path(argv[argv.index("--hostfile")+1]).resolve()!=BASE/"mpi.hosts":
+        raise ValueError("expected an eight-node EP64 launch")
+    idx = next(i for i, val in enumerate(argv) if Path(val).name.startswith("python"))
+    extra = dict(argv[j+1].split("=",1) for j in range(idx) if argv[j]=="-x")
+    return launch([json.dumps(extra), *argv[idx+1:]])
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
