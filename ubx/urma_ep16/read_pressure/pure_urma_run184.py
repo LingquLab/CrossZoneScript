@@ -3,11 +3,11 @@ import argparse,json,os,shlex,subprocess
 from pathlib import Path
 p=argparse.ArgumentParser();p.add_argument('--args-file',required=True);a=p.parse_args()
 c=json.loads(Path(a.args_file).read_text());assert c['host']=='root@90.90.93.184'
-assert c['revision']=='1c36242d1e4b3161e9dc0d011054e6320cc932b1'
+assert c['revision']=='810350bb2a90942367ef116f136ea47e49e39cf5'
 assert (c['bs'],c['rdma_percent'])==(512,0)
-mode=c['mode'];assert mode in ('control','scan-only')
+mode=c['mode'];assert mode in ('control','scan-only','receiver-scan','both-scan')
 trial=c['trial'];assert isinstance(trial,int) and trial>0
-tag=f'server184-pure-urma-{mode}-trial{trial}'
+tag=f'server184-pure-urma-810350b-{mode}-trial{trial}'
 c['doorbell_profile']=True
 c['case_label']=f'bs512-pure-urma-{mode}-trial{trial}'
 work=Path(tag+'-evidence');assert not work.exists();work.mkdir()
@@ -34,7 +34,7 @@ probe='import pathlib;print(int(pathlib.Path('+repr(remote_trace)+').is_file()))
 check=subprocess.run([ssh,'-o','BatchMode=yes','-o','ConnectTimeout=12',c['host'],'python3 -'],input=probe.encode(),capture_output=True,timeout=30)
 out['trace_download']={'downloaded':False,'reason':'trace existence check failed'}
 if check.returncode==0 and check.stdout.strip()==b'1':
- target=Path('D:/ChenBohao/09-Tackle/01-BUX-disp-comb/result-trace/server184/1c36242')/('bs512-'+tag+'.trace.json')
+ target=Path('D:/ChenBohao/09-Tackle/01-BUX-disp-comb/result-trace/server184/810350b')/('bs512-'+tag+'.trace.json')
  target.parent.mkdir(parents=True,exist_ok=True)
  assert not target.exists(),'do not overwrite a previous trace'
  partial=target.with_suffix('.json.part')

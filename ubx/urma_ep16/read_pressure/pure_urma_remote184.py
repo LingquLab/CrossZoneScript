@@ -1,4 +1,4 @@
-"""Run and validate a pure-URMA control or scan-only batch on server184; preserve bounded evidence."""
+"""Run and validate a pure-URMA four-mode batch on server184; preserve bounded evidence."""
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import redirect_stdout,redirect_stderr
 from collections import Counter
@@ -14,7 +14,7 @@ import sys
 import time
 import traceback
 
-REVISION='1c36242d1e4b3161e9dc0d011054e6320cc932b1'
+REVISION='810350bb2a90942367ef116f136ea47e49e39cf5'
 
 
 def round_records(path):
@@ -104,7 +104,7 @@ def main():
     config=json.loads(sys.argv[1])
     assert config['host']=='root@90.90.93.184' and socket.gethostname()=='root-184'
     assert config['revision']==REVISION
-    mode=config['mode'];assert mode in ('control','scan-only')
+    mode=config['mode'];assert mode in ('control','scan-only','receiver-scan','both-scan')
     trial=config['trial'];assert isinstance(trial,int) and trial>0
     label=f'bs512-pure-urma-{mode}-trial{trial}'
     root=Path('/root/ubx-ep16-urma-'+REVISION[:12]);build=root/'dispatch-build';case=root/label
@@ -158,7 +158,7 @@ def main():
     with (root/(label+'-controller.log')).open('x') as log,redirect_stdout(log),redirect_stderr(log):
         try:runner.main()
         except Exception as exc:error=type(exc).__name__+': '+str(exc);traceback.print_exc()
-    counts=[];errors=[];invalid=[];observer_invalid=[]
+    counts=[];errors=[];invalid=[];observer_invalid=[];scan_totals=[];scan_remaining=[];cq_gaps=[]
     for rank in range(16):
         directory=case/f'rank{rank}'
         rows,bad=round_records(directory/'rounds.jsonl')
@@ -170,6 +170,15 @@ def main():
             assert row['cq_observer']['mode']==mode
             assert row['validation_scope']=='transport-diagnostic'
             assert all(q['observer_aiv']==q['queue']+24 and q['sender_aiv']==q['queue'] for q in row['cq_observer']['queues'])
+        if rows:
+            model=json.loads((directory/'clock.json').read_text())
+            scale=(1+float(model['rate']))/float(model['frequency'])*1e6
+            for row in rows[10:60]:
+                cq_gaps.extend(q['max_poll_gap_cycles']*scale for q in row['cq_observer']['queues'])
+                scans=row['cq_observer']['receiver_scans']
+                assert len(scans)==(32 if mode in ('receiver-scan','both-scan') else 0)
+                scan_totals.extend(s['total'] for s in scans)
+                scan_remaining.extend(s['remaining'] for s in scans)
         rejected=[row['round'] for row in rows if not row['cq_observer']['valid']]
         if rejected:observer_invalid.append(dict(rank=rank,rounds=rejected))
         log=directory/'worker.log'
@@ -186,6 +195,10 @@ def main():
     if summary:
         result.update({key:summary[key] for key in ('cq_observer_valid','cq_observer_rank_GB_per_s',
                      'cq_observer_first_poll_complete_queues','round_rank_max_mean_us','round_rank_max_p95_us')})
+    if cq_gaps:
+        result['cq_poll_gap_us']=dict(mean=statistics.mean(cq_gaps),max=max(cq_gaps))
+    if scan_totals:
+        result['receiver_scan']=dict(core_round_samples=len(scan_totals),total_slots=sum(scan_totals),remaining=sum(scan_remaining))
     if passed:
         assert all(x['clean'] for x in observations.values()) and len(observations)==2
         rates=summary['cq_observer_rank_GB_per_s'];assert len(rates)==16 and all(x and x>0 for x in rates)
