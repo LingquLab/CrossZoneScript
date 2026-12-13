@@ -13,7 +13,7 @@ def directory_probe(directory):
 
 
 def directory_stream(directory):
- return "import pathlib,sys,tarfile\nbase=pathlib.Path("+repr(directory)+")\nassert base.is_dir()\nfiles=sorted(p for p in base.rglob('*') if p.is_file() and not p.is_symlink())\nassert len(files)<10000\nwith tarfile.open(fileobj=sys.stdout.buffer,mode='w|gz',compresslevel=3,dereference=True) as archive:\n for p in files:archive.add(p,arcname=str(p.relative_to(base)),recursive=False)"
+ return "import gzip,pathlib,sys,tarfile\nbase=pathlib.Path("+repr(directory)+")\nassert base.is_dir()\nfiles=sorted(p for p in base.rglob('*') if p.is_file() and not p.is_symlink())\nassert len(files)<10000\nwith gzip.GzipFile(fileobj=sys.stdout.buffer,mode='wb',compresslevel=3) as compressed:\n with tarfile.open(fileobj=compressed,mode='w|',dereference=True) as archive:\n  for p in files:archive.add(p,arcname=str(p.relative_to(base)),recursive=False)"
 
 
 def ssh_command(host,argv):
