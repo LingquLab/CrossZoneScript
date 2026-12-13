@@ -647,6 +647,8 @@ def sweep():
                 if not st["stage"].startswith("failed:"):
                     raise
                 st["failures"][st["stage"]] = st["detail"]
+                if st["stage"] in cfg.get("stop_after_failed_cases", ()):
+                    break
                 if cfg.get("stop_on_error"):
                     raise
                 record("case-recorded")

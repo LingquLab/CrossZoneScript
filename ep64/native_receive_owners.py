@@ -10,9 +10,9 @@ from reduce_window import followup, gain, make_screen, upstream_v0
 from simd_bs64 import run_phase
 
 
-def wait_for_previous(directory, task):
+def wait_for_previous(directory, task, seconds=18000):
     receipt = directory.parents[2] / task / "1" / "execution" / "execution.json"
-    deadline = time.monotonic() + 18000
+    deadline = time.monotonic() + seconds
     while time.monotonic() < deadline:
         if not receipt.is_file():
             time.sleep(10)

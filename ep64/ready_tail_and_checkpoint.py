@@ -50,7 +50,7 @@ def measure(directory,plan):
         run = subprocess.run([sys.executable,str(Path(__file__).with_name("resume.py")),"--args-file",str(manifest)],
                              stdout=log,stderr=subprocess.STDOUT)
     state = read(Path(os.environ["LOCALAPPDATA"])/"MegaMoEBridge"/"runs"/plan["run"]/"state.json")
-    assert (state["candidate"],state["base"]) == (PURE,BASE)
+    assert (state["candidate"],state["base"]) == (plan["candidate"],plan["base"])
     assert state["stage"] in ("complete","failed:comparison"), state["stage"]
     assert (run.returncode == 0) == (state["stage"] == "complete")
     return state

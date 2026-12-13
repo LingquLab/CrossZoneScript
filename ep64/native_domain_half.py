@@ -3,6 +3,7 @@ import argparse
 import csv
 import gzip
 import json
+import os
 import shlex
 import sys
 from collections import defaultdict
@@ -58,9 +59,9 @@ def node_counts(node, folder):
 def counts(directory, plan):
     from native_saved_tail import distribution
     from reduce_stage_pairs import read_node
-    sys.argv = [sys.argv[0], "--args-file", str(directory / (RUN+".json"))]
+    sys.argv = [sys.argv[0], "--args-file", str(directory / (plan["run"]+".json"))]
     import resume
-    assert resume.candidate == SHA and resume.cfg["run"] == RUN
+    assert resume.candidate == SHA and resume.cfg["run"] == plan["run"]
     script = Path(__file__).read_text(encoding="utf-8")
     samples = {}
     resume.client = None
@@ -97,19 +98,65 @@ def make_plan(cluster):
     return plan, urma, candidate, native
 
 
-def main(directory):
+def retry_plan(old, state):
+    from last_block_v0_sentinel import NATIVE
+    from native_saved_tail import BASE
+    from reduce_window import followup
+    assert (old["run"],old["base"],old["candidate"],old["control_build"]["revision"]) == (RUN,BASE,SHA,NATIVE)
+    assert (state["stage"],state["base"],state["candidate"]) == ("failed:comparison",BASE,SHA)
+    assert not any(state.get(k) for k in ("correctness","latency_us","timer"))
+    expected = {"failed:"+c["kind"]+"-"+c["label"] for c in old["comparison"] if c["kind"] != "timer"}
+    assert set(state["failures"]) == expected
+    for workers in state["failures"].values():
+        assert sorted((w["node"],w["rc"]) for w in workers) == [(i,143) for i in range(8)]
+    cases = old["comparison"]
+    assert (cases[0]["kind"],cases[0]["label"]) == ("latency","upstream-v0")
+    plan = followup(old,"retry-143",cases,39371)
+    plan.update(built_stage=state["stage"],after_terminal=[state["stage"]],stop_on_error=False,
+                stop_after_failed_cases=["failed:latency-upstream-v0"])
+    return plan
+
+
+def main(directory, retry=False):
     import last_block_transport as old
     from last_block_v0_sentinel import NATIVE
     from native_receive_owners import qualify, wait_for_previous
     from native_saved_tail import BASE, read
     from reduce_window import followup
     from simd_bs64 import run_phase
-    wait_for_previous(directory, "ep64-last-block-512-and-native-2900fc8")
+    if retry:
+        wait_for_previous(directory, "ep64-aligned-tail-four-checkpoint-r34-r35", seconds=43200)
+    else:
+        wait_for_previous(directory, "ep64-last-block-512-and-native-2900fc8")
     loc = directory.parents[2] / "ep64-last-block-mte-and-split-176b6c9" / "1" / "execution"
     cluster = read(loc / (old.RUN+".json"))
     assert (cluster["candidate"],cluster["base"]) == (old.SHA,BASE)
     plan, urma, candidate, native = make_plan(cluster)
-    state = run_phase(plan, directory)
+    if retry:
+        from r33_failed_workers import summarize
+        from ready_tail_and_checkpoint import measure as measure_retry
+        runs = Path(os.environ["LOCALAPPDATA"]) / "MegaMoEBridge" / "runs"
+        first_loc = directory.parents[2] / ("ep64-"+RUN) / "1" / "execution"
+        original = read(first_loc / (RUN+".json"))
+        assert read(first_loc/"execution.json")["status"] == "EXITED"
+        plan = retry_plan(original, read(runs/RUN/"state.json"))
+        state = measure_retry(directory,plan)
+        if state["stage"] != "complete":
+            failures = {}
+            for tag, nodes in state["failures"].items():
+                groups = {}
+                for w in nodes:
+                    path = runs / plan["run"] / (tag.removeprefix("failed:")+"-"+str(w["node"])+".log")
+                    log = summarize(path.read_text(encoding="utf-8",errors="replace")) if path.is_file() else {}
+                    info = dict(rc=w["rc"],phase=log.get("phase",{}).get("phase"),signals=log.get("signals",[]),
+                                diagnostics=log.get("diagnostics",[])[:1])
+                    groups.setdefault(json.dumps(info,sort_keys=True),[]).append(w["node"])
+                failures[tag] = [dict(nodes=group,**json.loads(key)) for key,group in groups.items()]
+            print(json.dumps(dict(run=plan["run"],candidate=SHA,benchmark_stage=state["stage"],
+                                  latency_us=state["latency_us"],correctness=state["correctness"],failures=failures)))
+            return
+    else:
+        state = run_phase(plan, directory)
     gain = round(state["latency_us"][urma["label"]]["64"]["p50"] - state["latency_us"][LABEL]["64"]["p50"], 3)
     fleet = {}
     for c in (urma,candidate,native):
@@ -121,7 +168,7 @@ def main(directory):
             assert f["mte_rows"] == f["payload_rows"] == 24576
         fleet[label] = {key:f[key] for key in ("first_send_to_kernel_end_us","nonself_payload_GBs_per_rank")}
     assert state["correctness"]["skew-domain-half"] == dict(reference="DeepEP + grouped GEMMs",ranks=64,bs=[32,64,128],routing="skew")
-    print(json.dumps(dict(candidate=SHA,parent=NATIVE,urma=BASE,run=RUN,bs64_latency_us=state["latency_us"],
+    print(json.dumps(dict(candidate=SHA,parent=NATIVE,urma=BASE,run=plan["run"],bs64_latency_us=state["latency_us"],
                           gain_p50_vs_urma_us=gain,fleet=fleet,correctness=state["correctness"]),separators=(",",":")),flush=True)
     def measure(name, cases):
         if name == "skew":
@@ -129,7 +176,7 @@ def main(directory):
         phase = followup(plan,name,cases,plan["master_port"]+{"reverse":1,"outer":2}[name])
         return run_phase(phase,directory)
     qualified = qualify(gain,urma,candidate,measure)
-    print(json.dumps(dict(run=RUN,half_sends=counts(directory,plan),qualification=qualified),separators=(",",":")))
+    print(json.dumps(dict(run=plan["run"],half_sends=counts(directory,plan),qualification=qualified),separators=(",",":")))
 
 
 if __name__ == "__main__":
@@ -139,6 +186,7 @@ if __name__ == "__main__":
     parser.add_argument("--folder")
     args = parser.parse_args()
     if args.node is None:
-        main(args.args_file.parent)
+        request = json.loads(args.args_file.read_text(encoding="utf-8-sig"))
+        main(args.args_file.parent, retry=request.get("retry_fleet_143") is True)
     else:
         print(json.dumps(node_counts(args.node,args.folder),separators=(",",":")))
