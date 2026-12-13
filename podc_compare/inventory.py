@@ -69,6 +69,10 @@ def main():
  p=subprocess.run([ssh,'-T','-o','BatchMode=yes','-o','UpdateHostKeys=no','-o','ConnectTimeout=8','-p','8120','root@7.221.134.132','python3 -'],input=source,capture_output=True,text=True,encoding='utf-8',errors='replace',timeout=185)
  (work/'inventory.stdout.json').write_text(p.stdout,encoding='utf-8');(work/'inventory.stderr.log').write_text(p.stderr,encoding='utf-8')
  assert p.returncode==0,'Inventory failed; read saved output'
- r=json.loads(p.stdout);r['pc_state_path']=str(work/'inventory.stdout.json');print(json.dumps(r))
+ r=json.loads(p.stdout);r['pc_state_path']=str(work/'inventory.stdout.json')
+ git_env=dict(os.environ,GIT_TERMINAL_PROMPT='0')
+ q=subprocess.run(['git','ls-remote','https://github.com/SilentEmotion/DeepGEMM-Ascend-private.git','refs/heads/codex/pr43-m256-issue-timer','refs/heads/codex/pr43-urma-m128'],capture_output=True,text=True,timeout=25,env=git_env)
+ r['pc_private_git_access']=dict(exit_code=q.returncode,heads=q.stdout.splitlines()[:2])
+ print(json.dumps(r))
 
 if __name__=='__main__':main()
