@@ -3,6 +3,7 @@ import argparse
 import json
 import os
 from pathlib import Path
+import re
 import shlex
 import shutil
 import subprocess
@@ -17,8 +18,11 @@ export LD_LIBRARY_PATH="$root/runtime-install/lib:$root/runtime-install/lib64:$L
 # URMA explicit routes require the same proven 16-rank RootInfo used by the standalone run.
 export TILEXR_UDMA_ROOTINFO_PATH=/root/ubx-ep16-urma-11ef6f3eb3a9/sgl-probe-topology/same_zone_across_4p-rootinfo.json
 test -r "$TILEXR_UDMA_ROOTINFO_PATH"
-python3 - <<'CHECK'
-import json,subprocess,re
+python3 - "$root" <<'CHECK'
+import json,subprocess,re,pathlib,sys
+root=pathlib.Path(sys.argv[1])
+assert (root/'build-revision').read_text().strip()=='141096b65d69861d89dd1cdf3888d19f5ca7546e','retained revision mismatch'
+assert (root/'build-status.txt').read_text().strip()=='complete 0','retained build incomplete'
 for device in range(16):
  r=subprocess.run(['npu-smi','info','-t','proc-mem','-i',str(device)],capture_output=True,text=True,timeout=15)
  assert r.returncode==0 and 'No process in device' in r.stdout and not re.search(r'Process id\s*:',r.stdout,re.I), 'NPU busy or unknown: '+str(device)
@@ -34,13 +38,19 @@ python3 "$root/source/dispatch/dispatch-release/tests/hardware/run_prefilled_dua
 
 
 def main():
- p=argparse.ArgumentParser();p.add_argument('--args-file',required=True);p.parse_args()
+ p=argparse.ArgumentParser();p.add_argument('--args-file',required=True)
+ args=json.loads(Path(p.parse_args().args_file).read_text(encoding='utf-8'))
+ trial=args.get('trial','trial1');assert re.fullmatch('trial[1-9][0-9]*',trial)
+ saved_only=args.get('saved_only',False);assert isinstance(saved_only,bool)
+ label='prefilled-dual13-'+trial
  win=Path(os.environ.get('WINDIR','C:/Windows'))/'System32/OpenSSH/ssh.exe'
  ssh=str(win) if win.exists() else shutil.which('ssh')
  def call(command,payload=None,timeout=2100):
   return subprocess.run([ssh,'-o','BatchMode=yes','-o','ConnectTimeout=12','-o','StrictHostKeyChecking=yes','root@90.90.93.184',shlex.join(command)],input=payload,capture_output=True,timeout=timeout)
- run=call(['bash','-s'],REMOTE.replace('__ROOT__',shlex.quote(ROOT)).encode())
- Path('prefilled-dual13-run.green.log').write_bytes(run.stdout+run.stderr)
+ run=None
+ if not saved_only:
+  run=call(['bash','-s'],REMOTE.replace('__ROOT__',shlex.quote(ROOT)).replace('prefilled-dual13-trial1',label).encode())
+  Path(label+'-run.green.log').write_bytes(run.stdout+run.stderr)
  query=r'''import json,pathlib,re
 root=pathlib.Path('__ROOT__'); run=root/'prefilled-dual13-trial1'; p=run/'summary.json'
 if p.exists():
@@ -54,11 +64,11 @@ else:
  out={'summary':None,'logs':logs,'round_records':{p.name:len(p.read_text().splitlines()) for p in run.glob('rank*.jsonl')}}
 out['evidence']=str(run);print(json.dumps(out))
 '''
- saved=call(['python3','-c',query.replace('__ROOT__',ROOT)],timeout=60);assert saved.returncode==0
- row=json.loads(saved.stdout);row.update(remote_exit=run.returncode,revision=REVISION)
- if run.returncode and not (row.get('logs') or {}):row['launch_error']=(run.stdout+run.stderr).decode(errors='replace')[-1200:]
+ saved=call(['python3','-c',query.replace('__ROOT__',ROOT).replace('prefilled-dual13-trial1',label)],timeout=60);assert saved.returncode==0
+ row=json.loads(saved.stdout);row.update(remote_exit=run.returncode if run else None,revision=REVISION,saved_only=saved_only)
+ if run and run.returncode and not (row.get('logs') or {}):row['launch_error']=(run.stdout+run.stderr).decode(errors='replace')[-1200:]
  text=json.dumps(row);assert len(text.encode())<24000;print(text)
- raise SystemExit(0 if run.returncode==0 and row['summary'] else 10)
+ raise SystemExit(0 if saved_only or (run.returncode==0 and row['summary']) else 10)
 
 
 if __name__=='__main__':main()
