@@ -10,6 +10,8 @@ import sys
 from run_queued64_full import CANDIDATE, SOURCE_SHA, WORKER_SHA, literal_assignments
 
 SUBJECTS = {
+    'e384_combine_diag3': dict(task='pr3-pod2-e384-combine-timer-diagnostic-20261214',iteration=3,
+        phase='combine',run_id='ep32-perf-combine-urma6-R1-fbd470e276',host_start=65,count=4),
     'e384_combine_diag2': dict(task='pr3-pod2-e384-combine-timer-diagnostic-20261214',iteration=2,
         phase='combine',run_id='ep32-perf-combine-urma6-R1-95e7b6b115',host_start=65,count=4),
     'combine32': dict(task='pr3-pod2-resumed-urma-stage-performance-20261213', iteration=6,
@@ -98,7 +100,7 @@ def export_summary(report):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--args-file', type=Path, required=True,
-        help='显式JSON subject=combine32/e384_combine_diag2/b1_64/native64_6p2/tilexr64_6p2_bs64/native64_urma_mte_small/native64_public_cq_queued/e192_full_mte_a1；固定失败窗，不接受任意run/主机，不启动NPU或清理进程。')
+        help='显式JSON subject=combine32/e384_combine_diag2/e384_combine_diag3/b1_64/native64_6p2/tilexr64_6p2_bs64/native64_urma_mte_small/native64_public_cq_queued/e192_full_mte_a1；固定失败窗，不接受任意run/主机，不启动NPU或清理进程。')
     args = parser.parse_args()
     config = json.loads(args.args_file.read_text(encoding='utf-8'))
     spec = SUBJECTS[config['subject']]
@@ -148,12 +150,24 @@ def main():
     if config['subject']=='e384_combine_diag2':
         assert active['worker_sha256']=='85fde9c3ac330938c3fafa18fd9c48f5d89e3113998555b83e07dd0b3485e9e8'
         assert active['batches']==[32] and active['timer_order']==[0,1] and active['mode']=='combine'
+    if config['subject']=='e384_combine_diag3':
+        assert active['worker_sha256']=='76c18f3972b25c52f3e96af0dffa9572fc0b9956694a473c8e3fb5d4a27e7017'
+        assert active['batches']==[32] and active['timer_order']==[0,1] and active['mode']=='combine'
     source = (runs / 'pr3-green64-full-main-matrix-20261213/3/execution/script.py').read_text(encoding='utf-8')
     assert hashlib.sha256(source.encode()).hexdigest() == SOURCE_SHA
     resource = literal_assignments(source)['RESOURCE_CODE']
     remote = Path(__file__).with_name('inspect_failed_window_remote.py').read_text(encoding='utf-8')
-    if config['subject']=='e384_combine_diag2':
+    common=None
+    if config['subject'] in ('e384_combine_diag2','e384_combine_diag3'):
         extra=Path(__file__).with_name('e384_timeout_excerpt.py').read_text(encoding='utf-8')
+        if config['subject']=='e384_combine_diag3':
+            from run_queued64_full import BASE_SHA
+            import ast
+            base=(runs/'pr3-pod2-full-mte-native-A1-20261212/1/execution/script.py').read_text(encoding='utf-8')
+            assert hashlib.sha256(base.encode()).hexdigest()==BASE_SHA
+            payload=next(ast.literal_eval(n.value) for n in ast.parse(base).body if isinstance(n,ast.Assign) and any(isinstance(t,ast.Name) and t.id=='PAYLOAD' for t in n.targets))
+            common=payload['common']
+            extra+='\n'+Path(__file__).with_name('e384_overlay_provenance_excerpt.py').read_text(encoding='utf-8')
         marker='    print(json.dumps(r), flush=True)';assert remote.count(marker)==1
         remote=remote.replace(marker,'    '+extra.replace('\n','\n    ')+'\n'+marker)
     compile(remote, 'failed-window-remote', 'exec')
@@ -167,6 +181,7 @@ def main():
         def query(item):
             node, host = item
             values = dict(RUN_ID=active['run_id'], HOST=host, NODE=node, TARGET_MASTER=hosts[0], RESOURCE_CODE=resource)
+            if common is not None:values['COMMON_CODE']=common
             prelude = ''.join(key + '=' + repr(value) + '\n' for key, value in values.items())
             return ssh.run(host, remote_script(remote, prelude), 'failure-' + str(node), timeout=75)
         with concurrent.futures.ThreadPoolExecutor(max_workers=spec['count']) as pool:
@@ -191,10 +206,11 @@ def main():
                 'exit_code', 'cleanup_confirmed') if key in row} for row in rows[:8]]
     (output / 'failed-window-evidence.json').write_text(json.dumps(report, indent=2) + '\n', encoding='utf-8', newline='\n')
     exported=export_summary(report)
-    if config['subject']=='e384_combine_diag2':
+    if config['subject'] in ('e384_combine_diag2','e384_combine_diag3'):
         for selected,complete in zip(exported['nodes'],nodes):
             selected['worker_boundary_excerpt']=complete.get('worker_boundary_excerpt',[])
             selected['diagnostic_file_inventory']=complete.get('diagnostic_file_inventory',[])
+            if 'container_overlay_provenance' in complete:selected['container_overlay_provenance']=complete['container_overlay_provenance']
             for case in selected['cases']:case.pop('model_identity_192_verified',None)
     if config['subject']=='e192_full_mte_a1':
         for selected,complete in zip(exported['nodes'],nodes):
