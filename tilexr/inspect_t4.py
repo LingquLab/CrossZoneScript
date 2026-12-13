@@ -71,6 +71,12 @@ def main():
         if len(rows) != 1:
             raise ValueError("missing T4 attempt evidence")
         report = json.loads(rows[0])
+        if args.get("rank_tails"):
+            details = execute(jump, node, ["python3", "-B", "-", "--tails", base, str(number)],
+                              data=(HERE / "t4_peer_exit.py").read_bytes(), timeout=90)
+            if len(details) != 1:
+                raise ValueError("missing final rank and round evidence")
+            report.update(json.loads(details[0]))
         if args.get("recover"):
             recover_code = (HERE/"checkpoint.py").read_bytes() + b"""
 base=Path.cwd()
