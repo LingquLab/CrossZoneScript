@@ -1,5 +1,5 @@
 """Hold the existing cooperative host resource lock only while running a prepared case."""
-import fcntl,json,select,shlex,subprocess,sys
+import fcntl,json,select,shlex,sqlite3,subprocess,sys
 from pathlib import Path
 from occupancy import inspect_devices
 ROOT=Path(__file__).parent
@@ -12,6 +12,15 @@ def main():
  with open('/tmp/megamoe-eight-npu.lock','a') as lock:
   try:fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
   except BlockingIOError:print('LEASE_BUSY',flush=True);return 75
+  database=Path('/tmp/mindie-npu-coordinator/v1/coordinator.sqlite3')
+  if database.is_file():
+   db=sqlite3.connect('file:'+str(database)+'?mode=ro',uri=True,timeout=3)
+   terminal={'released','cancelled','failed','expired','rejected','completed','succeeded'}
+   blocked=any(row[0] not in terminal for row in db.execute('SELECT state FROM tasks'))
+   blocked=blocked or any(row[0] not in terminal for row in db.execute('SELECT state FROM holds'))
+   blocked=blocked or db.execute('SELECT COUNT(*) FROM ports').fetchone()[0]>0
+   db.close()
+   if blocked:print('LEASE_COORDINATOR_RESERVED',flush=True);return 75
   status=inspect_devices()
   if not status['all_idle']:print('LEASE_OCCUPIED '+json.dumps(status),flush=True);return 75
   print('LEASE_READY',flush=True)
