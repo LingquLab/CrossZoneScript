@@ -20,11 +20,11 @@ def main():
     with tarfile.open(src) as archive:archive.extractall(snapshot,filter='data')
    manifest=json.loads((snapshot/'source-manifest.json').read_text());r['commit']=manifest['commit']
    for path,digest in manifest['files'].items():assert sha(snapshot/path)==digest,path
-   candidates=[shutil.which('g++')]
+   candidates=[str(CANN/'tools/hcc/bin/aarch64-target-linux-gnu-g++'),shutil.which('g++')]
    for base in ['/usr/local','/opt/rh','/opt']:
     candidates += [str(p) for p in Path(base).glob('gcc*/bin/g++')]+[str(p) for p in Path(base).glob('gcc*/root/usr/bin/g++')]
    cxx=None
-   for compiler in dict.fromkeys(c for c in candidates if c):
+   for compiler in dict.fromkeys(c for c in candidates if c and Path(c).is_file()):
     p=subprocess.run([compiler,'-std=c++20','-x','c++','-','-o',str(task/'format-probe')],input='#include <format>\nint main(){auto s=std::format("{}",1);}\n',capture_output=True,text=True,timeout=20)
     if p.returncode==0:cxx=compiler;break
    assert cxx,'No existing C++20 std::format compiler found'
@@ -32,6 +32,7 @@ def main():
    r.update(stage='host_build',cxx=cxx,cxx_runtime_dir=str(Path(runtime_lib).resolve().parent))
    env=dict(os.environ,CXX=cxx,MAX_JOBS='4',DG_USE_LOCAL_VERSION='0',PYTHONDONTWRITEBYTECODE='1')
    env['LD_LIBRARY_PATH']=r['cxx_runtime_dir']+':'+env.get('LD_LIBRARY_PATH','')
+   if Path('/usr/include/elfutils/libdwfl.h').is_file():env['CPATH']='/usr/include'+(':'+env['CPATH'] if env.get('CPATH') else '')
    with log.open('w') as stream:
     p=subprocess.run([sys.executable,'setup.py','build_ext','--inplace'],cwd=snapshot,env=env,stdout=stream,stderr=subprocess.STDOUT,timeout=500)
    assert p.returncode==0,'Host build failed: '+str(log)
