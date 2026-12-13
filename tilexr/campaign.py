@@ -24,6 +24,36 @@ SERIES = OUT/"batches-50"
 TOTAL = 470
 
 
+def launcher_terminated(path):
+    if not path.is_file():
+        return False
+    with path.open("rb") as stream:
+        stream.seek(max(0, path.stat().st_size - 65536))
+        tail = stream.read()
+    return bool(re.search(rb"\b(?:SIGTERM|SIGKILL|KILLED BY SIGNAL\s*:?\s*(?:9|15))\b", tail, re.I))
+
+
+def restore_cooldown(state):
+    journal = OUT / "events.jsonl"
+    if not journal.exists():
+        return
+    for line in reversed(journal.read_text().splitlines()):
+        record = json.loads(line)
+        if record["event"] in {"started", "batch_pass", "phase_complete"}:
+            return
+        if record["event"] not in {"killed", "batch_fail"}:
+            continue
+        # Event times are truncated to whole seconds.
+        until = record["unix"] + 901
+        if until <= max(time.time(), state["next_check"]):
+            return
+        if record["event"] == "killed" or launcher_terminated(Path(record["path"]) / "launcher.log"):
+            state["next_check"] = until
+            save(STATE, state)
+            event("cooldown", batch=record["batch"], until=until, path=record["path"])
+        return
+
+
 def all_idle(nodes):
     def probe(node):
         cmd = shlex.join(["python3",str(BASE/"occupancy.py")])
@@ -134,6 +164,8 @@ def run_piece(suite, ids, attempt, number, config, state):
         for line in tail:
             if line not in reasons and len(reasons)<8: reasons.append(line)
     killed=by_signal or worker.returncode in (-9,137,-15,143) or any(c in (-9,137,-15,143) for c in codes.values())
+    if worker.returncode and not killed:
+        killed = launcher_terminated(log)
     new=[cid for cid in ids if output_ok(folder,cid,world)]
     for cid in new:
         if cid not in state["passed"]:
@@ -161,6 +193,7 @@ def main():
         state.update(active=None,next_check=time.time()+900)
         save(STATE,state)
         event("interrupted",detail="interrupted run; cooldown before checking cards")
+    restore_cooldown(state)
     plan_file=SERIES/"plan.json"
     if not plan_file.exists():
         plan=make_batches(SRC,state["passed"])
