@@ -13,6 +13,9 @@ def main():
     src = Path(src).resolve()
     ids = json.loads(Path(selection).read_text())
     suite_main = entry(src,suite)
+    timeout_option = "--timeout" if suite in CLUSTER else "--case-timeout"
+    if timeout_option not in options:
+        options.extend([timeout_option, "7200"])
     out = Path(options[options.index("--output")+1])
     checkpoints = {}
     if "--dry-run" not in options:
