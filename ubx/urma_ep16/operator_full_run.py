@@ -1,0 +1,141 @@
+"""Run one fixed full-operator BS512 experiment and collect bounded saved evidence.
+
+Builds and artifacts belong to a commit-specific directory. No reset, reboot,
+fallback to operator_head, or retry of an existing experiment is performed.
+"""
+import argparse
+import json
+import os
+from pathlib import Path
+import re
+import runpy
+import shlex
+import shutil
+import subprocess
+import sys
+
+OPTIONS = ['-o', 'BatchMode=yes', '-o', 'ConnectTimeout=12', '-o', 'StrictHostKeyChecking=yes']
+
+
+def ssh_tool():
+    windows = Path(os.environ.get('WINDIR', 'C:/Windows'))/'System32/OpenSSH/ssh.exe'
+    return str(windows) if windows.exists() else shutil.which('ssh')
+
+
+def remote(host, command, payload=None, timeout=120):
+    return subprocess.run([ssh_tool(), *OPTIONS, host, shlex.join(command)],
+                          input=payload, capture_output=True, timeout=timeout)
+
+
+REMOTE = r'''set -eo pipefail
+root=$1
+operator_root=$2
+trial=$3
+cann_env=$4
+rootinfo=$5
+fixture=$6
+source "$cann_env"
+export LD_LIBRARY_PATH="$root/dispatch-build:$root/runtime-install/lib:$root/runtime-install/lib64:$LD_LIBRARY_PATH"
+export TILEXR_UDMA_ROOTINFO_PATH="$rootinfo"
+test -r "$rootinfo"
+test -r "$fixture"
+test -x "$root/dispatch-build/ubx_operator_full_test"
+test -r "$root/dispatch-build/ubx_operator_head.o"
+test ! -e "$root/operator-full-$trial"
+# Assert this is a harness-only revision of the already-built operator.
+python3 - "$root" "$operator_root" <<'SOURCES'
+import hashlib,json,pathlib,sys
+root,baseline=(pathlib.Path(p) for p in sys.argv[1:])
+checked=0
+for directory in ('kernel','include','host'):
+ left=baseline/'source/dispatch/dispatch-release'/directory
+ right=root/'source/dispatch/dispatch-release'/directory
+ before={str(p.relative_to(left)):hashlib.sha256(p.read_bytes()).hexdigest() for p in left.rglob('*') if p.is_file()}
+ after={str(p.relative_to(right)):hashlib.sha256(p.read_bytes()).hexdigest() for p in right.rglob('*') if p.is_file()}
+ assert before and before==after,'operator implementation changed: '+directory
+ checked+=len(before)
+(root/'operator-source-equivalence.json').write_text(json.dumps({'matches':True,'files':checked,'baseline':str(baseline)}))
+SOURCES
+# The versioned NPU checker has just established idle devices; also reject live NIC contexts/QPs.
+python3 - <<'NIC'
+import json,subprocess
+for kind in ('ctx','qp'):
+ r=subprocess.run(['rdma','-j','resource','show',kind],capture_output=True,text=True,timeout=15)
+ assert r.returncode==0,'RDMA occupancy unknown: '+kind
+ assert not [x for x in json.loads(r.stdout) if int(x.get('pid',0))>0 and str(x.get('ifname',x.get('dev','hrn5_'))).startswith('hrn5_')],'RDMA occupied: '+kind
+NIC
+python3 "$root/source/dispatch/dispatch-release/tests/hardware/run_operator_full.py" \
+ --worker "$root/dispatch-build/ubx_operator_full_test" \
+ --kernel "$root/dispatch-build/ubx_operator_head.o" --fixture "$fixture" \
+ --output "$root/operator-full-$trial" --timeout 1800 \
+ > "$root/operator-full-$trial-run.log" 2>&1
+'''
+
+QUERY = r'''import hashlib,json,pathlib,re,sys
+root=pathlib.Path(sys.argv[1]);trial=sys.argv[2];folder=root/('operator-full-'+trial)
+out={'evidence':str(folder),'summary':None}
+summary=folder/'summary.json'
+if summary.is_file():
+ data=json.loads(summary.read_text());out['summary']={k:v for k,v in data.items() if k not in ('ranks','traces')}
+ if 'cases' in out['summary']:
+  out['summary']['cases']=[{k:v for k,v in case.items() if k not in ('ranks','traces')} for case in data['cases']]
+logs={}
+for path in [root/('operator-full-'+trial+'-run.log'),*sorted(folder.rglob('rank*.log'))]:
+ if not path.is_file():continue
+ lines=path.read_text(errors='replace').splitlines()
+ hits=[re.sub(r'[\x00-\x1f\x7f]',' ',line)[-340:] for line in lines if re.search(r'error|fail|timeout|mismatch|invalid|requires|overflow',line,re.I)]
+ if hits:logs[str(path.relative_to(root))]=list(dict.fromkeys(hits[:1]+hits[-1:]))
+out['logs']=logs
+out['round_records']={str(p.relative_to(folder)):len(p.read_text().splitlines()) for p in sorted(folder.rglob('rank*.jsonl')) if 'trace' not in p.name}
+traces=sorted(folder.rglob('rank*.jsonl.trace.jsonl'));out['trace_count']=len(traces)
+out['trace_records']={p.name:len(p.read_text().splitlines()) for p in traces}
+out['artifacts']={}
+for name in ('ubx_operator_head.o','libubx_dispatch_host.so','ubx_operator_full_test'):
+ p=root/'dispatch-build'/name
+ if p.is_file():out['artifacts'][name]={'bytes':p.stat().st_size,'sha256':hashlib.sha256(p.read_bytes()).hexdigest()}
+p=root/'operator-source-equivalence.json'
+if p.is_file():out['operator_source_equivalence']=json.loads(p.read_text())
+print(json.dumps(out,separators=(',',':')))
+'''
+
+
+def main():
+    parser = argparse.ArgumentParser();parser.add_argument('--args-file', required=True)
+    args = json.loads(Path(parser.parse_args().args_file).read_text(encoding='utf-8'))
+    revision, operator_revision = args['revision'], args['operator_revision']
+    assert all(re.fullmatch('[0-9a-f]{40}', value) for value in (revision, operator_revision))
+    host, trial = args['host'], args.get('trial', 'trial1')
+    assert host in ('root@90.90.93.184', 'root@90.90.93.79') and re.fullmatch('trial[0-9]+', trial)
+    root, operator_root = ('/root/ubx-ep16-urma-'+value[:12] for value in (revision, operator_revision))
+    folder = Path(__file__).resolve().parent
+    run = None
+    if not args.get('saved_only', False):
+        inventory = {'version': 1, 'defaults': {'user': 'root', 'devices': list(range(16)),
+                     'probe_timeout_seconds': 30},
+                     'environments': [{'name': 'operator-full', 'host': host.split('@')[1]}]}
+        env_file = Path('operator-full-env-list.json');env_file.write_text(json.dumps(inventory), encoding='utf-8')
+        checked = subprocess.run([sys.executable, str(folder/'npu_status_check.py'), str(env_file),
+            '--wait-timeout', '120', '--interval', '5'], capture_output=True, timeout=150)
+        Path('operator-full-idle.green.json').write_bytes(checked.stdout)
+        assert checked.returncode==0 and json.loads(checked.stdout)['safe_to_use'], 'NPU devices busy or indeterminate; no workload launched'
+        for key in ('cann_env','rootinfo','fixture'):
+            assert str(args[key]).startswith('/') and '\n' not in args[key]
+        command = ['bash','-s','--',root,operator_root,trial,args['cann_env'],args['rootinfo'],args['fixture']]
+        run = remote(host, command, REMOTE.encode(), timeout=2100)
+        Path('operator-full-'+trial+'.green.log').write_bytes(run.stdout+run.stderr)
+    saved = remote(host, ['python3','-',root,trial], QUERY.encode(), timeout=120)
+    Path('operator-full-'+trial+'-saved.green.log').write_bytes(saved.stdout+saved.stderr)
+    assert saved.returncode==0, 'saved result read failed; green log retained'
+    output = json.loads(saved.stdout)
+    output.update(revision=revision, operator_revision=operator_revision, host=host,
+                  saved_only=args.get('saved_only',False), remote_exit=run.returncode if run else None)
+    if run and run.returncode and not output['logs']:
+        output['launch_error']=(run.stdout+run.stderr).decode(errors='replace')[-1200:]
+    value = json.dumps(output, separators=(',',':'));assert len(value.encode())<26000
+    Path('operator-full-'+revision[:12]+'-'+trial+'.green.json').write_text(value, encoding='utf-8')
+    print(value)
+    raise SystemExit(0 if args.get('saved_only') or (run.returncode==0 and output['summary']) else 10)
+
+
+if __name__ == '__main__':
+    main()
