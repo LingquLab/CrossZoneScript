@@ -29,7 +29,7 @@ for p in paths:
 resource=types.ModuleType('resources');exec(compile(RESOURCE_CODE,'resource','exec'),resource.__dict__)
 result=root/'result.json';saved=json.loads(result.read_text()) if result.exists() else {}
 print(json.dumps(dict(status='PASS',npu_workloads_started=False,invalid_timer_records=invalid,
- node_result={k:saved[k] for k in ('status','exit_code','cleanup_confirmed','ranks_verified','cases_verified') if k in saved},
+ node_result={k:saved[k] for k in ('status','exit_code','cleanup_confirmed','ranks_verified','cases_verified','npu_workloads_started') if k in saved},
  resource=resource.snapshot())),flush=True)
 '''
 
@@ -83,8 +83,9 @@ def main():
             with DirectSSH(output/'diagnostic-evidence-logs',HELPER) as ssh:
                 def query(host):return ssh.run(host,remote_script(REMOTE,''.join(k+'='+repr(v)+'\n' for k,v in values.items())),'timer-'+host.rsplit('.',1)[1],timeout=60)
                 with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:nodes=list(pool.map(query,['7.248.102.'+str(i) for i in range(65,69)]))
+            launched=any(n.get('node_result',{}).get('npu_workloads_started') is True for n in nodes)
             report=dict(status='PASS',purpose='E384 diagnostic failure evidence; workload FAIL preserved',workload_status='FAIL',
-                npu_workloads_started=True,formal_performance_eligible=False,error=error,active_window_exists=True,
+                npu_workloads_started=True if launched else None,formal_performance_eligible=False,error=error,active_window_exists=True,
                 run_id=active['run_id'],num_experts=384,worker_sha256=active['worker_sha256'],nodes=nodes)
     state_path.write_text(json.dumps(dict(stage='DIAGNOSTIC_TERMINAL',workload_status=report['workload_status']))+'\n',encoding='utf-8')
     (output/'e384-combine-diagnostic-summary.json').write_text(json.dumps(report,indent=2)+'\n',encoding='utf-8')
