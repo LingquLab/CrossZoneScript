@@ -1,24 +1,37 @@
 # BS512 full operator experiment
 
-Source harness: TileXR `13d76c14490546e0e910709a0d4308047e61a4d1`.
+Source candidate: TileXR `8e2afd705c51566c0c31fa62d2b4a6f54c943da3`.
 Operator implementation baseline: `8d800f8f9bae706a4e76b54e034d8dd55671e2c1`.
-Only the hardware verifier, runner, CMake target and documentation differ; kernel,
-include and host trees match. The run script compares those trees on the target
-before any worker launch. The original compiled baseline directory must remain.
+The worker selects a 2 MiB aligned subarena inside the MEM allocation, exchanges
+owner-selected byte offsets, and registers that same subarena with URMA and RDMA.
+The full Host API applies those offsets to each IPC mapping. Relative to the
+baseline, the only allowed changes within kernel/include/host are
+`host/operator_full.cpp` and `include/ubx/operator_full_launch.h`. The script
+requires the exact declared set of changed files before worker launch; Kernel and
+device headers must match. The original baseline directory must remain.
+
+The Host-only LaunchConfig now carries a version/size prefix and arenaOffsets.
+Rebuild the worker and Host library together. Device Args remain ABI 2 / 416 B.
+The previous harness-only candidate was `13d76c1`; it failed during registration
+before any Kernel launch. This alignment fix still requires hardware validation.
 
 `operator_full_build_measure.py` accepts Bridge `--args-file` JSON:
 
 ```json
 {
   "host": "root@90.90.93.184",
-  "revision": "13d76c14490546e0e910709a0d4308047e61a4d1",
+  "revision": "8e2afd705c51566c0c31fa62d2b4a6f54c943da3",
   "operator_revision": "8d800f8f9bae706a4e76b54e034d8dd55671e2c1",
+  "expected_operator_changes": [
+    "host/operator_full.cpp",
+    "include/ubx/operator_full_launch.h"
+  ],
   "qualification": "",
-  "trial": "trial1",
+  "trial": "trial2",
   "cann_env": "/usr/local/Ascend/cann-9.3.0/set_env.sh",
   "rootinfo": "/root/ubx-ep16-urma-11ef6f3eb3a9/sgl-probe-topology/same_zone_across_4p-rootinfo.json",
   "fixture": "/root/ubx-ep16-urma-810350bb2a90/fixtures/ep16/bs512/expert_ids.bin",
-  "directory": "D:\\ChenBohao\\09-Tackle\\01-BUX-disp-comb\\result-trace\\server184\\operator-full-bs512-13d76c1-trial1"
+  "directory": "D:\\ChenBohao\\09-Tackle\\01-BUX-disp-comb\\result-trace\\server184\\operator-full-bs512-8e2afd7-trial2"
 }
 ```
 
@@ -36,7 +49,7 @@ entry is `source/dispatch/dispatch-release/tests/hardware/run_operator_full.py`:
 python3 "$root/source/dispatch/dispatch-release/tests/hardware/run_operator_full.py" \
   --worker "$root/dispatch-build/ubx_operator_full_test" \
   --kernel "$root/dispatch-build/ubx_operator_head.o" \
-  --fixture "$fixture" --output "$root/operator-full-trial1" --timeout 1800
+  --fixture "$fixture" --output "$root/operator-full-trial2" --timeout 1800
 ```
 
 The experiment is fixed at16 ranks, four sender groups, 13% RDMA, two SGEs,
@@ -44,7 +57,7 @@ The experiment is fixed at16 ranks, four sender groups, 13% RDMA, two SGEs,
 trace round. The worker calls the production full Host API, maintains arena
 markers across rounds, and validates final output plus all core/CQ states.
 
-Output is under `/root/ubx-ep16-urma-13d76c144905/operator-full-trial1/groups4-bs512`.
+Output is under `/root/ubx-ep16-urma-8e2afd705c51/operator-full-trial2/groups4-bs512`.
 Raw `rankN.jsonl.trace.jsonl` files are downloaded into the exclusive configured
 local directory without checksum verification. `operator_full_trace_convert.py`
 and `operator_full_trace_stages.json` generate `operator-full-bs512.trace.json`
