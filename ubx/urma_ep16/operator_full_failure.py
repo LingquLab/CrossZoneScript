@@ -11,15 +11,15 @@ out={'evidence':str(folder),'ranks':{}}
 for rank in range(16):
  item={};log=folder/('rank'+str(rank)+'.log')
  if log.is_file():
-  lines=[re.sub(r'[\x00-\x1f\x7f]',' ',v)[-260:] for v in log.read_text(errors='replace').splitlines()]
+  lines=[re.sub(r'[\x00-\x1f\x7f]',' ',v)[-180:] for v in log.read_text(errors='replace').splitlines()]
   relevant=[v for v in lines if re.search(r'validation|mismatch|failure|failed|exception|status|MEM arena|HostAgree',v,re.I)]
-  item['log']=list(dict.fromkeys(relevant[:1]+relevant[-2:]+lines[-1:]))
+  item['log']=list(dict.fromkeys(relevant[:1]+relevant[-1:]))
  result=folder/('rank'+str(rank)+'.jsonl')
  if result.is_file():
   rows=[json.loads(v) for v in result.read_text().splitlines()]
   if rows:
    row=rows[-1];item.update(round=row['round'],verified=row['verified'],elapsed=row['full_elapsed_us'])
-   item['bad_cores']=[{'core':v['core'],'status':v['status']} for v in row['cores'] if v['status']]
+   item['bad_cores']=[{'core':v['core'],'status':v['status']} for v in row['cores'] if v['status']][:4]
    item['bad_queues']=[{k:v[k] for k in ('core','local_queue','peer','status','requests','wqes','first','producer','completed','cq')} for v in row['queues'] if v['status'] or v['completed']!=v['producer']][:1]
    item['receiver_status']=row['receiver_status']
  failure=folder/('rank'+str(rank)+'.jsonl.failure.json')
