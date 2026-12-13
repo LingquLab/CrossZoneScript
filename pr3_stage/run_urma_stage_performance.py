@@ -72,12 +72,14 @@ def main():
     mode=config['op_mode'];assert mode in STAGES
     diagnostic=config.get('combine_timer_diagnostic',False);assert type(diagnostic) is bool
     store_probe=config.get('timer_store_drain_probe',False);assert type(store_probe) is bool and (not store_probe or diagnostic)
+    trace_lanes = config.get('capture_trace_lanes', False)
+    assert type(trace_lanes) is bool and (not trace_lanes or (diagnostic and not store_probe))
     timers=config.get('timers',[0,1])
     assert isinstance(timers,list) and timers and len(set(timers))==len(timers) and all(type(t) is int and t in (0,1) for t in timers)
     window_seconds=config.get('window_seconds',1200);assert type(window_seconds) is int and 300<=window_seconds<=1200
     batches=config['batches'];assert batches and len(set(batches))==len(batches)
     assert all(type(bs) is int and bs in (32,64,256,512,1024) for bs in batches)
-    if diagnostic:assert mode=='combine' and batches==[32] and timers==[0,1]
+    if diagnostic:assert mode=='combine' and batches==[32] and timers==([1] if trace_lanes else [0,1])
     if mode=='dispatch-combine':assert 1024 not in batches,'passed BS1024 reused separately'
     deadline=config['launch_deadline_epoch'];assert type(deadline) is int and time.time()+360<deadline<=time.time()+3600
     output=args.args_file.resolve().parent;runs=Path.cwd()/'runs'
@@ -98,7 +100,7 @@ def main():
     payload=setup['PAYLOAD']
     if diagnostic:
         from combine_timer_failure_capture import inject_worker
-        payload['worker']=inject_worker(payload['worker'])
+        payload['worker']=inject_worker(payload['worker'], trace_lanes=trace_lanes)
     if store_probe:
         from timer_store_drain_overlay import inject_worker
         payload['worker']=inject_worker(payload['worker'])

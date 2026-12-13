@@ -27,15 +27,27 @@ for p in paths:
  assert p.stat().st_size<131072
  row=json.loads(p.read_text());assert row['decoder_error_preserved'] is True
  invalid.append(row)
+trace_paths = sorted((root/'samples').glob('combine-trace-invalid-rank*.json'))
+assert len(trace_paths) <= 8
+trace_records = []
+for p in trace_paths:
+ assert p.stat().st_size < 32768
+ row = json.loads(p.read_text())
+ assert row['decoder_error_preserved'] is True
+ trace_records.append(row)
 resource=types.ModuleType('resources');exec(compile(RESOURCE_CODE,'resource','exec'),resource.__dict__)
 result=root/'result.json';saved=json.loads(result.read_text()) if result.exists() else {}
 overlay=[]
 for path in sorted((root/'samples').glob('timer-store-drain-rank*.json')):
  assert path.stat().st_size<16384;overlay.append(json.loads(path.read_text()))
-installed=Path('/run/pr3-ep32-build/venv/lib/python3.12/site-packages/deep_gemm/include/deep_gemm/mega_moe_timer_device.hpp')
-import hashlib
+installed_header_sha256 = None
+if overlay:
+ import hashlib
+ installed=Path('/run/pr3-ep32-build/venv/lib/python3.12/site-packages/deep_gemm/include/deep_gemm/mega_moe_timer_device.hpp')
+ if installed.is_file():
+  installed_header_sha256=hashlib.sha256(installed.read_text().encode()).hexdigest()
 print(json.dumps(dict(status='PASS',npu_workloads_started=False,invalid_timer_records=invalid,
- timer_overlay_records=overlay,installed_timer_header_sha256=hashlib.sha256(installed.read_text().encode()).hexdigest(),
+ trace_invalid_records=trace_records, timer_overlay_records=overlay, installed_timer_header_sha256=installed_header_sha256,
  node_result={k:saved[k] for k in ('status','exit_code','cleanup_confirmed','ranks_verified','cases_verified','npu_workloads_started') if k in saved},
  resource=resource.snapshot())),flush=True)
 '''
@@ -57,10 +69,19 @@ def read_node_evidence(runs,output,active):
 
 def main():
     p=argparse.ArgumentParser(description=__doc__)
-    p.add_argument('--args-file',type=Path,required=True,help='显式JSON可选timer_store_drain_probe，默认false；true要求已保存CANN9.2.1/API与基线头哈希证据，在任务私有package/JIT缓存验证DDR写回屏障，不覆盖安装包。固定E384/32p/65–68/Combine URMA6/BS32/T0,T1/C1/at-first/phase0、10预热30正式、Host最多300秒。原解码校验不改，不计正式进度。')
-    args=p.parse_args();config=json.loads(args.args_file.read_text(encoding='utf-8'));assert set(config)<= {'timer_store_drain_probe'}
+    p.add_argument('--args-file', type=Path, required=True, help='显式JSON可选capture_trace_lanes（默认false，开启时只跑T1并采集异常lane两次读数）、timer_store_drain_probe（默认false，与capture_trace_lanes互斥）、stop_at_epoch（默认当前时间加900秒）。固定E384/32p/Combine URMA6/BS32/C1/at-first，Host最多300秒。原解码校验不改，不计正式进度。')
+    args=p.parse_args();config=json.loads(args.args_file.read_text(encoding='utf-8'))
+    assert set(config) <= {'timer_store_drain_probe', 'capture_trace_lanes', 'stop_at_epoch'}
     store_probe=config.get('timer_store_drain_probe',False);assert type(store_probe) is bool
+    trace_lanes = config.get('capture_trace_lanes', False)
+    assert type(trace_lanes) is bool and not (trace_lanes and store_probe)
+    cutoff = config.get('stop_at_epoch', int(time.time()) + 900)
+    assert type(cutoff) is int and time.time() + 360 < cutoff, 'BS32/T1诊断已到时限'
+    timers = [1] if trace_lanes else [0, 1]
     output=args.args_file.resolve().parent;runs=Path.cwd()/'runs'
+    if trace_lanes:
+        last = json.loads((runs/'pr3-pod2-e384-remaining-cases-20261214/9/execution/e384-case-summary.json').read_text(encoding='utf-8'))
+        assert last['workload_status'] == 'PASS' and last['safe_to_continue'] and (last['bs'], last['timer']) == (1024, 1)
     proof=json.loads((runs/'pr3-pod2-e192-cancelled-stage6-evidence-20261214/1/execution/cancelled-stage6-evidence.json').read_text(encoding='utf-8'))
     a,b=proof['phases'];assert a['trial']=='A1' and b['trial']=='B1' and b['active'] is None
     assert len(a['nodes'])==4
@@ -76,10 +97,12 @@ def main():
         assert previous['window_identity']['run_id']=='ep32-perf-combine-urma6-R1-95e7b6b115'
         for n in previous['nodes']:
             assert n['resource']['all_idle'] and not n['target_named_processes_and_descendants'] and not n['device_processes'] and not n['process_scan_uncertain']
-    params=output/'window-args.json';params.write_text(json.dumps(dict(op_mode='combine',batches=[32],launch_deadline_epoch=int(time.time())+900,
-        preflight_only=False,collect_saved=False,verify_prelaunch_resources=True,combine_timer_diagnostic=True,timer_store_drain_probe=store_probe))+'\n',encoding='utf-8')
+    params=output/'window-args.json';params.write_text(json.dumps(dict(op_mode='combine',batches=[32],timers=timers,
+        launch_deadline_epoch=min(cutoff, int(time.time())+900), preflight_only=False,collect_saved=False,
+        verify_prelaunch_resources=True,combine_timer_diagnostic=True,timer_store_drain_probe=store_probe,
+        capture_trace_lanes=trace_lanes))+'\n',encoding='utf-8')
     state_path=output/'e384-combine-diagnostic-state.json'
-    state_path.write_text(json.dumps(dict(stage='RUNNING_OR_WAITING_FOR_ADMISSION',num_experts=384,batches=[32],timers=[0,1],window_seconds=300))+'\n',encoding='utf-8')
+    state_path.write_text(json.dumps(dict(stage='RUNNING_OR_WAITING_FOR_ADMISSION',num_experts=384,batches=[32],timers=timers,window_seconds=300))+'\n',encoding='utf-8')
     original=sys.argv;error=None;error_detail=None;error_origin=None
     try:
         sys.argv=[stage.__file__,'--args-file',str(params)]
@@ -92,7 +115,7 @@ def main():
     summary_path=output/'stage-performance-summary.json'
     if error is None:
         window=json.loads(summary_path.read_text(encoding='utf-8'))
-        assert window['status']=='PASS' and window['num_experts']==384 and window['cleanup_confirmed'] and len(window['cases'])==2
+        assert window['status']=='PASS' and window['num_experts']==384 and window['cleanup_confirmed'] and len(window['cases'])==len(timers)
         report=dict(status='PASS',purpose='bounded E384 Combine timer diagnostic; not accepted performance matrix progress',workload_status='PASS',
             npu_workloads_started=True,formal_performance_eligible=False,num_experts=384,batches=[32],window=window,
             conclusion='旧异常在本有界窗口未复现；不据此声称根因已关闭')
@@ -104,6 +127,7 @@ def main():
         else:
             active=json.loads(active_path.read_text(encoding='utf-8'))
             assert active['candidate']==stage.CANDIDATE and active['backend']=='tilexr' and active['transport']=='urma6'
+            assert active['batches'] == [32] and active['timer_order'] == timers
             assert re.fullmatch('ep32-perf-combine-urma6-R1-[0-9a-f]{10}',active['run_id'])
             nodes=read_node_evidence(runs,output,active)
             launched=any(n.get('node_result',{}).get('npu_workloads_started') is True for n in nodes)
@@ -112,6 +136,7 @@ def main():
                 run_id=active['run_id'],num_experts=384,worker_sha256=active['worker_sha256'],nodes=nodes)
     state_path.write_text(json.dumps(dict(stage='DIAGNOSTIC_TERMINAL',workload_status=report['workload_status']))+'\n',encoding='utf-8')
     report['timer_store_drain_probe']=store_probe
+    report['capture_trace_lanes'] = trace_lanes
     if store_probe and (output/'combine/active-window.json').exists():
         if 'nodes' not in report:
             active=json.loads((output/'combine/active-window.json').read_text(encoding='utf-8'))
@@ -124,6 +149,13 @@ def main():
             r['overlay_header_sha256']=='e4d52b49a61227a87b0e7a43f1d766679539c2c3e652c3e17f66dc62efc63232' and
             r['host_extension_sha256']=='219437f600bfbc449ceb9a522c4899dcc2aca4cc95a193ff95546bad4f11370d' for r in rows))
     (output/'e384-combine-diagnostic-summary.json').write_text(json.dumps(report,indent=2)+'\n',encoding='utf-8')
+    if trace_lanes:
+        for node in report.get('nodes', []):
+            rows = node.pop('trace_invalid_records', [])
+            node['trace_invalid_ranks'] = [row['rank'] for row in rows]
+            node['trace_invalid_records'] = [dict(row, lanes=row['lanes'][:2]) for row in rows[:2]]
+            rows = node.pop('invalid_timer_records', [])
+            node['invalid_combine_sample_ranks'] = [row['rank'] for row in rows]
     assert len(json.dumps(report).encode())<40000
     print(json.dumps(report),flush=True)
 
