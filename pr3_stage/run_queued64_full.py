@@ -1,4 +1,4 @@
-"""64p恢复排队：每窗六BS×T0/T1，64卡持续空闲后启动，窗口结束即返回进度。"""
+"""64p恢复排队：默认六BS×T0/T1，可显式拆分BS；64卡持续空闲后启动，每窗独立验收。"""
 import argparse
 import ast
 import contextlib
@@ -24,7 +24,7 @@ def literal_assignments(source):
         and isinstance(n.value,ast.Constant) and isinstance(n.value.value,str)}
 
 
-def adapt_controller(source):
+def adapt_controller(source,case_count=12):
     changes=[('DEADLINE=1797105000','DEADLINE=QUEUE_DEADLINE'),
         ('stable=0;poll=0;deadline=time.monotonic()+120',
          "stable=0;poll=0;deadline=time.monotonic()+requested['queue_wait_seconds']"),
@@ -35,7 +35,7 @@ def adapt_controller(source):
     marker="        (output/'active-window.json').write_text(json.dumps(config,indent=2)+'\\n')"
     assert source.count(marker)==1
     source=source.replace(marker,marker+"\n        QUEUE_STATUS('STARTING_WINDOW',config)")
-    return safe_bootstrap_controller(source,12)
+    return safe_bootstrap_controller(source,case_count)
 
 
 def adapt_host(source):
@@ -47,11 +47,15 @@ def adapt_host(source):
 
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--args-file',type=Path,required=True,help='显式JSON：backend必填native/tilexr；transport默认urma6，可选urma6p2；trial默认A1；固定六BS/T0/T1/C1、MTE Dispatch、phase关闭；queue_wait_seconds默认14400，空闲等待上限4小时；window_seconds默认1800；preflight_only默认false；reference_iteration默认null，后续同profile窗口须引用已通过A1')
+    parser.add_argument('--args-file',type=Path,required=True,help='显式JSON：backend必填native/tilexr；transport默认urma6，可选urma6p2；trial默认A1；batches默认[32,64,128,256,512,1024]，可显式选择非空无重复子集，每BS固定T0/T1/C1、MTE Dispatch、phase关闭；queue_wait_seconds默认14400，空闲等待上限4小时；window_seconds默认1800；preflight_only默认false；reference_iteration默认null，后续同profile窗口须引用同批次且已通过的A1')
     args=parser.parse_args();config=json.loads(args.args_file.read_text(encoding='utf-8'))
     backend=config['backend'];transport=config.get('transport','urma6');trial=config.get('trial','A1')
     assert backend in ('native','tilexr') and transport in ('urma6','urma6p2')
     assert (backend,trial) in (('native','A1'),('tilexr','B1'),('tilexr','B2'),('native','A2'))
+    batches=config.get('batches',BATCHES)
+    assert type(batches) is list and batches and all(type(bs) is int and bs in BATCHES for bs in batches)
+    assert len(batches)==len(set(batches)),'batches must be a nonempty unique supported subset'
+    expected_pairs={(bs,t) for bs in batches for t in (0,1)};timer_cases=len(expected_pairs)
     wait=config.get('queue_wait_seconds',14400);seconds=config.get('window_seconds',1800)
     assert type(wait) is int and 120<=wait<=14400
     assert type(seconds) is int and 600<=seconds<=1800
@@ -67,9 +71,9 @@ def main():
     validation=json.loads((runs/'pr3-green64-full-bs32-clock1-validation-20261213/2/execution/green64-bs32-validation.json').read_text(encoding='utf-8'))
     assert validation['status']=='PASS' and validation['native_tilexr_sha256_match'] and validation['candidate']==CANDIDATE
     assert len(validation['stages'])==2 and all(s['all_nodes_cleanup_confirmed'] for s in validation['stages'])
-    # 原MTE失败窗口不重放；本入口仅恢复尚未执行的两个URMA Combine profile。
+    # 原失败窗口保留；拆分批次仍执行原worker、输出及最终cleanup检查。
     payload['host']=adapt_host(saved['HOST_CODE']);payload['resource']=saved['RESOURCE_CODE']
-    controller=adapt_controller(saved['CONTROLLER'])
+    controller=adapt_controller(saved['CONTROLLER'],timer_cases)
     compile(payload['host'],'queued64-host','exec');compile(controller,'queued64-controller','exec')
     reference=None
     if trial!='A1':
@@ -77,8 +81,9 @@ def main():
         reference=json.loads((runs/f'pr3-green64-resumed-full-20261213/{iteration}/execution/queued64-full-summary.json').read_text(encoding='utf-8'))
         assert reference['status']=='PASS' and reference['transport']==transport and reference['trial']=='A1'
         assert reference['candidate']==CANDIDATE and reference['worker_sha256']==WORKER_SHA
-        assert reference['all_nodes_cleanup_confirmed'] and len(reference['cases'])==12
-    plan=dict(backend=backend,transport=transport,trial=trial,batches=BATCHES,timer_cases=12,
+        assert reference['all_nodes_cleanup_confirmed'] and len(reference['cases'])==timer_cases
+        assert {(c['bs'],c['timer']) for c in reference['cases']}==expected_pairs,'reference A1 batches mismatch'
+    plan=dict(backend=backend,transport=transport,trial=trial,batches=batches,timer_cases=timer_cases,
         world_size=64,hosts=['7.248.102.'+str(i) for i in range(57,65)],devices_per_host=list(range(8)),
         queue_wait_seconds=wait,window_seconds=seconds,clock=1,align_mode='at-first',lead_us=200000,
         warmups=10,iterations_per_side_per_case=30,dispatch_urma_write=False,phase_trace=False,
@@ -89,7 +94,7 @@ def main():
             npu_workloads_started=False,host_commands_run=False,host_adaptation='PASS',controller_adaptation='PASS')),flush=True)
         return
     snapshot=runs/'pr3-verified32-standalone-image-backup-20261212/1/execution/source/deepgemm_green64';sys.path.insert(0,str(snapshot))
-    requested=dict(backend=backend,transport=transport,trial=trial,batches=BATCHES,
+    requested=dict(backend=backend,transport=transport,trial=trial,batches=batches,
         queue_wait_seconds=wait,window_seconds=seconds,dispatch_urma_write=False,purpose='resumed64p-full-performance')
     phase=output/'window';phase.mkdir()
     state=output/'queue-state.json'
@@ -104,11 +109,12 @@ def main():
         with (phase/'coordinator.log').open('w',encoding='utf-8') as log,contextlib.redirect_stdout(log):namespace['main']()
         report=json.loads((phase/'full-window-summary.json').read_text(encoding='utf-8'))
         assert report['status']=='PASS' and report['world_size']==64 and report['all_nodes_cleanup_confirmed']
-        assert len(report['cases'])==12 and report['candidate']==CANDIDATE and report['worker_sha256']==WORKER_SHA
-        assert {(c['bs'],c['timer']) for c in report['cases']}=={(bs,t) for bs in BATCHES for t in (0,1)}
+        assert len(report['cases'])==timer_cases and report['candidate']==CANDIDATE and report['worker_sha256']==WORKER_SHA
+        assert {(c['bs'],c['timer']) for c in report['cases']}==expected_pairs
         if reference is not None:assert report['output_hashes_sha256']==reference['output_hashes_sha256'],'same-profile Native A1 output fingerprints mismatch'
         report.update(formal_abba_completed=False,prior_failed_mte_window_preserved=True,
-            reference_a1_match=True if reference is not None else None,scope='本次单窗12case；原MTE失败不改写，完整ABBA须独立合并四窗')
+            reference_a1_match=True if reference is not None else None,requested_batches=batches,timer_cases=timer_cases,
+            scope=f'本次独立窗口{timer_cases}case；原失败不改写，拆窗不冒充六BS完整矩阵或ABBA，完整ABBA须独立核验四窗')
         report['configuration']=dict(hidden=5120,intermediate_hidden=2304,experts=384,topk=6,shared_experts=1,
             clamp=10,low_latency=1,routing='balanced',output='BF16',allocation_capacity=1024,
             dispatch='MTE',combine=transport,input_bytes_per_token=5280,routing_metadata_bytes_per_token=72,
@@ -122,7 +128,7 @@ def main():
             container_image='sha256:6894d9e1a4ddcaf28a062520d74e289a8d85d0aebf0f5d76ed5431418b754b2e',
             sdk_identity='沿用原64p已验收容器；本回执未重新导出SDK库哈希')
         (output/'queued64-full-summary.json').write_text(json.dumps(report,indent=2)+'\n',encoding='utf-8')
-        state.write_text(json.dumps(dict(stage='WINDOW_PASS',control_dir=report['control_dir'],timer_cases=12))+'\n',encoding='utf-8')
+        state.write_text(json.dumps(dict(stage='WINDOW_PASS',control_dir=report['control_dir'],timer_cases=timer_cases))+'\n',encoding='utf-8')
         # 完整端点及逐rank内容留在绿区；跨区仅返回每case统计和固定身份。
         exported={k:v for k,v in report.items() if k!='cases'}
         exported['cases']=[{k:c[k] for k in ('bs','timer','clock','slowest_rank_us','rank_range_us') if k in c}
