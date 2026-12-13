@@ -51,10 +51,11 @@ print(json.dumps(dict(snapshot=snapshot,secondary_occupancy=before,npu_workloads
 
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--args-file',type=Path,required=True,help='显式JSON：op_mode必填；batches必填，可选32/64/256/512/1024，不重跑128；launch_deadline_epoch必填且未来最多1小时；preflight_only默认false；collect_saved默认false；verify_prelaunch_resources默认false；combine_timer_diagnostic默认false，true仅允许E384/combine/BS32，原解码拒绝时保存lane原值并保持异常，Host窗口上限300秒；固定URMA6/T0/T1/C1/phase关闭')
+    parser.add_argument('--args-file',type=Path,required=True,help='显式JSON：op_mode/batches/launch_deadline_epoch必填；preflight_only/collect_saved/verify_prelaunch_resources默认false；combine_timer_diagnostic默认false，仅E384/combine/BS32，异常保存原值且不放宽校验，Host最多300秒；timer_store_drain_probe默认false，须显式同时开启diagnostic，在任务私有package和JIT缓存测试timer DDR写回屏障；不改安装包。URMA6/T0,T1/C1/phase关闭。')
     args=parser.parse_args();config=json.loads(args.args_file.read_text(encoding='utf-8'))
     mode=config['op_mode'];assert mode in STAGES
     diagnostic=config.get('combine_timer_diagnostic',False);assert type(diagnostic) is bool
+    store_probe=config.get('timer_store_drain_probe',False);assert type(store_probe) is bool and (not store_probe or diagnostic)
     batches=config['batches'];assert batches and len(set(batches))==len(batches)
     assert all(type(bs) is int and bs in (32,64,256,512,1024) for bs in batches)
     if diagnostic:assert mode=='combine' and batches==[32]
@@ -78,6 +79,9 @@ def main():
     payload=setup['PAYLOAD']
     if diagnostic:
         from combine_timer_failure_capture import inject_worker
+        payload['worker']=inject_worker(payload['worker'])
+    if store_probe:
+        from timer_store_drain_overlay import inject_worker
         payload['worker']=inject_worker(payload['worker'])
     actual_worker_sha=hashlib.sha256(payload['worker'].encode()).hexdigest()
     payload['host']=add_prelaunch_diagnostics(adapt_host(payload['host'],sdk))
@@ -117,6 +121,7 @@ def main():
         batches=batches,timers=[0,1],clock=1,align_mode='at-first',phase_trace=False,candidate=CANDIDATE,
         sdk_commit=SDK_COMMIT,worker_sha256=actual_worker_sha,control_dir=window['control_dir'],cases=window['cases'],
         combine_timer_diagnostic=diagnostic,num_experts=384,
+        timer_store_drain_probe=store_probe,
         cleanup_confirmed=True,formal_abba_completed=False,root_cause_closed=False,
         scope='仅显式新批次单窗30轮；BS128和已通过dispatch-combine BS1024另行只读复用，不是ABBA')
     (output/'stage-performance-summary.json').write_text(json.dumps(report,indent=2)+'\n',encoding='utf-8')

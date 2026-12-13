@@ -29,16 +29,37 @@ for p in paths:
  invalid.append(row)
 resource=types.ModuleType('resources');exec(compile(RESOURCE_CODE,'resource','exec'),resource.__dict__)
 result=root/'result.json';saved=json.loads(result.read_text()) if result.exists() else {}
+overlay=[]
+for path in sorted((root/'samples').glob('timer-store-drain-rank*.json')):
+ assert path.stat().st_size<16384;overlay.append(json.loads(path.read_text()))
+installed=Path('/run/pr3-ep32-build/venv/lib/python3.12/site-packages/deep_gemm/include/deep_gemm/mega_moe_timer_device.hpp')
+import hashlib
 print(json.dumps(dict(status='PASS',npu_workloads_started=False,invalid_timer_records=invalid,
+ timer_overlay_records=overlay,installed_timer_header_sha256=hashlib.sha256(installed.read_text().encode()).hexdigest(),
  node_result={k:saved[k] for k in ('status','exit_code','cleanup_confirmed','ranks_verified','cases_verified','npu_workloads_started') if k in saved},
  resource=resource.snapshot())),flush=True)
 '''
 
 
+def read_node_evidence(runs,output,active):
+    source=(runs/'pr3-pod2-full-mte-native-A1-20261212/1/execution/script.py').read_text(encoding='utf-8')
+    assert hashlib.sha256(source.encode()).hexdigest()==BASE_SHA
+    payload=next(ast.literal_eval(n.value) for n in ast.parse(source).body if isinstance(n,ast.Assign) and any(isinstance(t,ast.Name) and t.id=='PAYLOAD' for t in n.targets))
+    sys.path.insert(0,str(runs/'pr3-verified32-standalone-image-backup-20261212/1/execution/source/deepgemm_green64'))
+    from direct_ssh import DirectSSH
+    from session_ssh import HELPER
+    from deploy_four_direct import remote_script
+    values=dict(RUN_ID=active['run_id'],CANDIDATE=stage.CANDIDATE,WORKER_SHA=active['worker_sha256'],RESOURCE_CODE=payload['resource'])
+    with DirectSSH(output/'diagnostic-evidence-logs',HELPER) as ssh:
+        def query(host):return ssh.run(host,remote_script(REMOTE,''.join(k+'='+repr(v)+'\n' for k,v in values.items())),'timer-'+host.rsplit('.',1)[1],timeout=60)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:return list(pool.map(query,['7.248.102.'+str(i) for i in range(65,69)]))
+
+
 def main():
     p=argparse.ArgumentParser(description=__doc__)
-    p.add_argument('--args-file',type=Path,required=True,help='显式空JSON；E384/32p/65–68，Combine URMA6，仅BS32/T0,T1/C1/at-first，phase关闭；原计时与解码校验不改，异常时保存lane CPU原值后原样抛出。Host最多300秒；先核实E192取消任务cleanup/进程边界，运行前仍执行资源检查和锁；不重跑旧窗，不计入正式缺项进度。')
-    args=p.parse_args();assert json.loads(args.args_file.read_text(encoding='utf-8'))=={}
+    p.add_argument('--args-file',type=Path,required=True,help='显式JSON可选timer_store_drain_probe，默认false；true要求已保存CANN9.2.1/API与基线头哈希证据，在任务私有package/JIT缓存验证DDR写回屏障，不覆盖安装包。固定E384/32p/65–68/Combine URMA6/BS32/T0,T1/C1/at-first/phase0、10预热30正式、Host最多300秒。原解码校验不改，不计正式进度。')
+    args=p.parse_args();config=json.loads(args.args_file.read_text(encoding='utf-8'));assert set(config)<= {'timer_store_drain_probe'}
+    store_probe=config.get('timer_store_drain_probe',False);assert type(store_probe) is bool
     output=args.args_file.resolve().parent;runs=Path.cwd()/'runs'
     proof=json.loads((runs/'pr3-pod2-e192-cancelled-stage6-evidence-20261214/1/execution/cancelled-stage6-evidence.json').read_text(encoding='utf-8'))
     a,b=proof['phases'];assert a['trial']=='A1' and b['trial']=='B1' and b['active'] is None
@@ -47,8 +68,16 @@ def main():
         assert n['result.json']['cleanup_confirmed'] and n['final_cleanup_records']==8
         assert n['resource']['all_idle'] and not n['resource']['controller_pids'] and not n['resource']['controller_scan_uncertain']
         assert not n['target_named_processes_and_descendants'] and not n['device_processes'] and not n['process_scan_uncertain']
+    if store_probe:
+        api=json.loads((runs/'pr3-pod2-e384-timer-store-api-20261214/1/execution/timer-store-api-evidence.json').read_text(encoding='utf-8'))
+        assert api['status']=='PASS' and api['timer_header_matches_blue'] and api['timer_header_sha256']=='6e8b139e3e56f06d8819608e49cfce5f9a092ee2b1110330c3cb1962fe8bad7a'
+        assert api['container_image']=='sha256:f8d97d2a40c1a3cc94c1f906d29e7ec26c81e7ee8d193508d1b64dcae1efe435'
+        previous=json.loads((runs/'pr3-pod2-e384-diagnostic2-failure-evidence-20261214/1/execution/failed-window-evidence.json').read_text(encoding='utf-8'))
+        assert previous['window_identity']['run_id']=='ep32-perf-combine-urma6-R1-95e7b6b115'
+        for n in previous['nodes']:
+            assert n['resource']['all_idle'] and not n['target_named_processes_and_descendants'] and not n['device_processes'] and not n['process_scan_uncertain']
     params=output/'window-args.json';params.write_text(json.dumps(dict(op_mode='combine',batches=[32],launch_deadline_epoch=int(time.time())+900,
-        preflight_only=False,collect_saved=False,verify_prelaunch_resources=True,combine_timer_diagnostic=True))+'\n',encoding='utf-8')
+        preflight_only=False,collect_saved=False,verify_prelaunch_resources=True,combine_timer_diagnostic=True,timer_store_drain_probe=store_probe))+'\n',encoding='utf-8')
     state_path=output/'e384-combine-diagnostic-state.json'
     state_path.write_text(json.dumps(dict(stage='RUNNING_OR_WAITING_FOR_ADMISSION',num_experts=384,batches=[32],timers=[0,1],window_seconds=300))+'\n',encoding='utf-8')
     original=sys.argv;error=None;error_detail=None;error_origin=None
@@ -76,22 +105,24 @@ def main():
             active=json.loads(active_path.read_text(encoding='utf-8'))
             assert active['candidate']==stage.CANDIDATE and active['backend']=='tilexr' and active['transport']=='urma6'
             assert re.fullmatch('ep32-perf-combine-urma6-R1-[0-9a-f]{10}',active['run_id'])
-            source=(runs/'pr3-pod2-full-mte-native-A1-20261212/1/execution/script.py').read_text(encoding='utf-8')
-            assert hashlib.sha256(source.encode()).hexdigest()==BASE_SHA
-            payload=next(ast.literal_eval(n.value) for n in ast.parse(source).body if isinstance(n,ast.Assign) and any(isinstance(t,ast.Name) and t.id=='PAYLOAD' for t in n.targets))
-            sys.path.insert(0,str(runs/'pr3-verified32-standalone-image-backup-20261212/1/execution/source/deepgemm_green64'))
-            from direct_ssh import DirectSSH
-            from session_ssh import HELPER
-            from deploy_four_direct import remote_script
-            values=dict(RUN_ID=active['run_id'],CANDIDATE=stage.CANDIDATE,WORKER_SHA=active['worker_sha256'],RESOURCE_CODE=payload['resource'])
-            with DirectSSH(output/'diagnostic-evidence-logs',HELPER) as ssh:
-                def query(host):return ssh.run(host,remote_script(REMOTE,''.join(k+'='+repr(v)+'\n' for k,v in values.items())),'timer-'+host.rsplit('.',1)[1],timeout=60)
-                with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:nodes=list(pool.map(query,['7.248.102.'+str(i) for i in range(65,69)]))
+            nodes=read_node_evidence(runs,output,active)
             launched=any(n.get('node_result',{}).get('npu_workloads_started') is True for n in nodes)
             report=dict(status='PASS',purpose='E384 diagnostic failure evidence; workload FAIL preserved',workload_status='FAIL',
                 npu_workloads_started=True if launched else None,formal_performance_eligible=False,error=error,error_detail=error_detail,error_origin=error_origin,active_window_exists=True,
                 run_id=active['run_id'],num_experts=384,worker_sha256=active['worker_sha256'],nodes=nodes)
     state_path.write_text(json.dumps(dict(stage='DIAGNOSTIC_TERMINAL',workload_status=report['workload_status']))+'\n',encoding='utf-8')
+    report['timer_store_drain_probe']=store_probe
+    if store_probe and (output/'combine/active-window.json').exists():
+        if 'nodes' not in report:
+            active=json.loads((output/'combine/active-window.json').read_text(encoding='utf-8'))
+            report['nodes']=read_node_evidence(runs,output,active)
+        report['installed_headers_unchanged']=all(n.get('installed_timer_header_sha256')=='6e8b139e3e56f06d8819608e49cfce5f9a092ee2b1110330c3cb1962fe8bad7a' for n in report['nodes'])
+        rows=[r for n in report['nodes'] for r in n.get('timer_overlay_records',[])]
+        report['overlay_rank_records']=len(rows)
+        report['overlay_identity_verified']=(sorted(r['rank'] for r in rows)==list(range(32)) and all(
+            r['base_header_sha256']=='6e8b139e3e56f06d8819608e49cfce5f9a092ee2b1110330c3cb1962fe8bad7a' and
+            r['overlay_header_sha256']=='e4d52b49a61227a87b0e7a43f1d766679539c2c3e652c3e17f66dc62efc63232' and
+            r['host_extension_sha256']=='219437f600bfbc449ceb9a522c4899dcc2aca4cc95a193ff95546bad4f11370d' for r in rows))
     (output/'e384-combine-diagnostic-summary.json').write_text(json.dumps(report,indent=2)+'\n',encoding='utf-8')
     assert len(json.dumps(report).encode())<40000
     print(json.dumps(report),flush=True)
