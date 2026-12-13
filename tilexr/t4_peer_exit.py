@@ -33,6 +33,56 @@ def launcher_summary(path):
             "diagnostics": diagnostic_labels(tail)}
 
 
+def attempt_excerpt(base, attempt, batch, suite):
+    folder = base / "results/batches-50" / f"batch-{batch:03d}" / f"{suite}-attempt-{attempt:03d}"
+    bench = folder / "bench"
+    config = json.loads((base / "placement.json").read_text())
+    hosts = sorted(set(config["nodes"] + config["names"]), key=len, reverse=True)
+
+    def lines(path):
+        with path.open("rb") as stream:
+            stream.seek(max(0, path.stat().st_size - 8192))
+            raw = stream.read()
+        encoding = "utf-16" if raw.startswith((b"\xff\xfe", b"\xfe\xff")) else "utf-8"
+        excerpts = []
+        for line in raw.decode(encoding, errors="replace").splitlines():
+            if "correctness=pass" in line or re.search(
+                r"password|passwd|secret|authorization|bearer\s|private key|credential|token\s*[:=]|://",
+                line, re.I
+            ):
+                continue
+            line = re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", line)
+            line = " ".join(line.split())
+            if not line or not line.isprintable() or not any(c.isalnum() for c in line):
+                continue
+            for host in hosts:
+                line = re.sub(r"(?<![\w.-])" + re.escape(host) + r"(?![\w.-])", "<host>", line, flags=re.I)
+            line = re.sub(r"(?:\d{1,3}\.){3}\d{1,3}", "<host>", line)
+            line = re.sub(r"0x[0-9a-fA-F]{6,}", "<addr>", line)
+            line = re.sub(r"(?<!\w)/(?:[\w.-]+/)*([\w.-]+)", r"<path>/\1", line)
+            if len(line) > 240:
+                line = line[:90] + " ... " + line[-145:]
+            excerpts.append(line)
+        return excerpts[-8:]
+
+    nested = sorted([*bench.glob("batch-*/launcher.log"), *bench.glob("*/performance/launcher.log")],
+                    key=lambda path: path.stat().st_mtime)
+    ranks = list(bench.glob("batch-*/rank-*/stdout.log")) or list(bench.glob("*/performance/rank-*/stdout.log"))
+    endings = Counter()
+    samples = {}
+    for path in sorted(ranks):
+        rank = int(path.parent.name.split("-")[-1])
+        excerpt = lines(path)
+        if excerpt:
+            message = re.sub(r"(?i)\brank\s*[:= ]\s*\d+", "rank=<n>", excerpt[-1])
+            endings[message] += 1
+            if rank % 8 == 0:
+                samples[rank] = excerpt[-3:]
+    return {"attempt": attempt, "launcher": lines(folder / "launcher.log"),
+            "native_launcher": [lines(path) for path in nested[-2:]], "rank_samples": samples,
+            "rank_endings": endings.most_common(12)}
+
+
 def rank_tails(base, attempt, batch=6, suite="T4"):
     folder = base / "results/batches-50" / f"batch-{batch:03d}" / f"{suite}-attempt-{attempt:03d}"
     journal = [json.loads(line) for line in (base / "results/events.jsonl").read_text().splitlines()
@@ -127,6 +177,11 @@ def main():
             return json.loads(rows[0])
         suite = args.get("suite","T4")
         if suite not in {"T4","T5","T6","T7b","T8","T9"}: raise ValueError("expected a distributed suite")
+        if args.get("excerpts"):
+            attempt = int(args["attempt"])
+            report = read(nodes[0], "--excerpt", base, str(attempt), str(int(args["batch"])), suite)
+            print(json.dumps(report, separators=(",", ":")))
+            return
         result = read(nodes[0],"--tails",base,str(int(args["attempt"])),str(int(args.get("batch",6))),suite)
         with ThreadPoolExecutor(max_workers=len(nodes)) as pool:
             times = [str(result["failure_unix"])]
@@ -137,7 +192,9 @@ def main():
 
 
 if __name__ == "__main__":
-    if sys.argv[1:2] == ["--tails"]:
+    if sys.argv[1:2] == ["--excerpt"]:
+        print("T7 " + json.dumps(attempt_excerpt(Path(sys.argv[2]), int(sys.argv[3]), int(sys.argv[4]), sys.argv[5])))
+    elif sys.argv[1:2] == ["--tails"]:
         print("T7 " + json.dumps(rank_tails(Path(sys.argv[2]),int(sys.argv[3]),int(sys.argv[4]),sys.argv[5])))
     elif sys.argv[1:2] == ["--kernel"]:
         print("T7 " + json.dumps(kernel_records(*map(int, sys.argv[2:]))))
