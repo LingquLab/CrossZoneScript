@@ -77,14 +77,16 @@ def read_node_evidence(runs,output,active):
 
 def main():
     p=argparse.ArgumentParser(description=__doc__)
-    p.add_argument('--args-file', type=Path, required=True, help='显式JSON可选capture_trace_lanes（默认false，开启时只跑T1并采集异常lane两次读数）、timer_end_witness（默认false，开启时记录设备写回前的采样值和写回后读数）、timer_store_drain_probe（默认false，与capture_trace_lanes互斥）、stop_at_epoch（默认当前时间加900秒）。固定E384/32p/Combine URMA6/BS32/C1/at-first，Host最多300秒。')
+    p.add_argument('--args-file', type=Path, required=True, help='显式JSON可选capture_trace_lanes、timer_end_witness、timer_store_drain_probe、skip_open_end_clear（须开启timer_end_witness），默认均为false。stop_at_epoch默认当前时间加900秒。固定E384/32p/Combine URMA6/BS32/C1/at-first，Host最多300秒。')
     args=p.parse_args();config=json.loads(args.args_file.read_text(encoding='utf-8'))
-    assert set(config) <= {'timer_store_drain_probe', 'capture_trace_lanes', 'timer_end_witness', 'stop_at_epoch'}
+    assert set(config) <= {'timer_store_drain_probe', 'capture_trace_lanes', 'timer_end_witness', 'skip_open_end_clear', 'stop_at_epoch'}
     store_probe=config.get('timer_store_drain_probe',False);assert type(store_probe) is bool
     trace_lanes = config.get('capture_trace_lanes', False)
     assert type(trace_lanes) is bool and not (trace_lanes and store_probe)
     witness = config.get('timer_end_witness', False)
     assert type(witness) is bool and (not witness or trace_lanes)
+    skip_open_end_clear = config.get('skip_open_end_clear', False)
+    assert type(skip_open_end_clear) is bool and (not skip_open_end_clear or witness)
     cutoff = config.get('stop_at_epoch', int(time.time()) + 900)
     assert type(cutoff) is int and time.time() + 360 < cutoff, 'BS32/T1诊断已到时限'
     timers = [1] if trace_lanes else [0, 1]
@@ -110,7 +112,7 @@ def main():
     params=output/'window-args.json';params.write_text(json.dumps(dict(op_mode='combine',batches=[32],timers=timers,
         launch_deadline_epoch=min(cutoff, int(time.time())+900), preflight_only=False,collect_saved=False,
         verify_prelaunch_resources=True,combine_timer_diagnostic=True,timer_store_drain_probe=store_probe,
-        capture_trace_lanes=trace_lanes,timer_end_witness=witness))+'\n',encoding='utf-8')
+        capture_trace_lanes=trace_lanes,timer_end_witness=witness,skip_open_end_clear=skip_open_end_clear))+'\n',encoding='utf-8')
     state_path=output/'e384-combine-diagnostic-state.json'
     state_path.write_text(json.dumps(dict(stage='RUNNING_OR_WAITING_FOR_ADMISSION',num_experts=384,batches=[32],timers=timers,window_seconds=300))+'\n',encoding='utf-8')
     original=sys.argv;error=None;error_detail=None;error_origin=None
@@ -148,6 +150,7 @@ def main():
     report['timer_store_drain_probe']=store_probe
     report['capture_trace_lanes'] = trace_lanes
     report['timer_end_witness'] = witness
+    report['skip_open_end_clear'] = skip_open_end_clear
     if witness and (output/'combine/active-window.json').exists():
         if 'nodes' not in report:
             active = json.loads((output/'combine/active-window.json').read_text(encoding='utf-8'))
@@ -158,6 +161,7 @@ def main():
         report['overlay_observed_ranks'] = sorted(row['rank'] for row in overlay)
         report['overlay_base_matches'] = bool(overlay) and all(
             row['base_header_sha256'] == DISPATCH_TIMER_SHA and row['timer_header'] == DISPATCH_TIMER_HEADER
+            and row['skip_open_end_clear'] == skip_open_end_clear
             for row in overlay)
         report['witness_observed_ranks'] = sorted(row['rank'] for row in witness_rows)
         report['witness_sampled_nonzero'] = sum(row['sampled_nonzero'] for row in witness_rows)
