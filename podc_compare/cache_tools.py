@@ -76,8 +76,8 @@ def sha(path):
 def compiler_info(cann):
     compiler, linker = cann/'bin/bisheng', cann/'bin/ld.lld'
     return dict(path=str(compiler),linker_path=str(linker),
-                version=subprocess.check_output([str(compiler),'--version'],text=True),
-                linker_version=subprocess.check_output([str(linker),'--version'],text=True))
+                version=subprocess.check_output([str(compiler),'--version'],text=True,stderr=subprocess.STDOUT),
+                linker_version=subprocess.check_output([str(linker),'--version'],text=True,stderr=subprocess.STDOUT))
 
 
 def make_guard(cann, cache):
