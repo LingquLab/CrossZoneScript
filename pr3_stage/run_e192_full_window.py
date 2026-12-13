@@ -15,6 +15,9 @@ FULL_SHA='6dfe1edaba26b46ddb12fbfbe07854fcca5d09a0902c3f00c65375f1f10f48b5'
 BATCHES=[32,64,128,256,512,1024]
 ORDER=[('native','A1'),('tilexr','B1'),('tilexr','B2'),('native','A2')]
 CURRENT_WHEEL='72d1d44a36522a2a115386644c90f4f99a50f17f6554eba6e2643f4d1a6266b5'
+READY_TASK='pr3-pod2-e192-current-ready-20261213/1/execution'
+READY_SHA='8963e193bc95f457fd1b2b6d84f1d08c4411488f6a5071a24c8be4a804e2dc78'
+CONTROLLER_SHA='2df49b1b665ed7a41477a0a3bc23f3e269825a47e58a9bb2425c29db4aeb48ec'
 
 
 def validate_full_identity(namespace):
@@ -36,15 +39,27 @@ def main():
     prerequisite_mode={4:'no-combine',5:'no-dispatch'}[prerequisite]
     output=args.args_file.resolve().parent;runs=Path.cwd()/'runs'
     recovery=runs/'pr3-pod2-e192-full-failure-evidence-20261213/3/execution'
-    assets=recovery/'corrected-assets'
+    readiness=runs/READY_TASK
+    assets=readiness/'corrected-assets'
     proof=json.loads((assets/'e192-full-assets-proof.json').read_text(encoding='utf-8'))
     assert proof['status']=='PASS' and proof['full_order_supported'] and proof['npu_workloads_started'] is False
     assert proof['candidate']==CANDIDATE and proof['wheel_sha256']==CURRENT_WHEEL and proof['identity_replacements']==2
+    assert proof['semantic_ready_gate_passed_before_any_host_call'] is True and proof['ready_wheel_checks']==1
+    ready_path=runs/READY_TASK/'current-ready.json'
+    assert proof['ready_snapshot']=='runs/'+READY_TASK+'/current-ready.json'
+    assert hashlib.sha256(ready_path.read_bytes()).hexdigest()==proof['ready_snapshot_sha256']==READY_SHA
+    ready=json.loads(ready_path.read_text(encoding='utf-8'))
+    assert [n['host'] for n in ready]==['7.248.102.'+str(i) for i in range(65,69)]
+    assert all(n['status']=='ready' and n['candidate']==CANDIDATE and n['wheel_sha256']==CURRENT_WHEEL for n in ready)
+    readiness_proof=json.loads((readiness/'current-ready-proof.json').read_text(encoding='utf-8'))
+    assert readiness_proof['status']=='PASS' and readiness_proof['npu_workloads_started'] is False
+    assert readiness_proof['semantic_ready_gate_passed_before_any_host_call'] is True
+    assert readiness_proof['failed_second_attempt_no_active_window'] is True
     payload=json.loads((assets/'payload_full_e192.json').read_text(encoding='utf-8'))
     controller=(assets/'controller_full_e192.py').read_text(encoding='utf-8')
     assert hashlib.sha256(payload['worker'].encode()).hexdigest()==proof['worker_sha256']==FULL_SHA
     assert hashlib.sha256(payload['host'].encode()).hexdigest()==proof['host_sha256']=='0d150ded4f216d4197b5053ffc4f802a05a570963e6d923e49f275eb67e65e58'
-    assert hashlib.sha256(controller.encode()).hexdigest()==proof['controller_sha256']=='57d961eeaae4c44f28738f8805e2633f5a424a872b65e046c3af05ba10763d6d'
+    assert hashlib.sha256(controller.encode()).hexdigest()==proof['controller_sha256']==CONTROLLER_SHA
     original=(runs/'pr3-pod2-full-mte-native-A1-20261212/1/execution/script.py').read_text(encoding='utf-8')
     assert hashlib.sha256(original.encode()).hexdigest()==BASE_SHA
     tree=ast.parse(original)
@@ -72,6 +87,7 @@ def main():
         batches=BATCHES,timer_order=[1,0] if trial in ('B2','A2') else [0,1],clock=1,align_mode='at-first',phase_trace=False,
         warmups=10,iterations=30,candidate=CANDIDATE,wheel_sha256=namespace['WHEEL'],
         actual_controller_candidate=namespace['CANDIDATE'],worker_sha256=FULL_SHA,window_seconds=seconds,
+        ready_snapshot=proof['ready_snapshot'],ready_snapshot_sha256=READY_SHA,controller_sha256=CONTROLLER_SHA,
         reference_iteration=iteration,prerequisite_stage_iteration=prerequisite,full_order=proof['full_order'],formal_abba_completed=False)
     (output/'e192-full-plan.json').write_text(json.dumps(plan,indent=2)+'\n',encoding='utf-8')
     summary_keys=sorted({k.arg for n in ast.walk(ast.parse(controller)) if isinstance(n,ast.Call) and isinstance(n.func,ast.Name) and n.func.id=='dict' for k in n.keywords if k.arg})
@@ -90,6 +106,10 @@ def main():
         assert not node['device_processes'] and not node['cases'] and node['final_cleanup_records']==0
         assert 'worker.log' not in node['files'] and 'result.json' not in node['files']
     assert failed['nodes'][0]['shared_prelaunch_markers']['ready_count']==0
+    second=runs/'pr3-pod2-e192-full-window-20261213/2/execution'
+    second_state=json.loads((second/'e192-full-state.json').read_text(encoding='utf-8'))
+    assert second_state['stage']=='STOPPED_WITHOUT_VERIFIED_PASS' and second_state['active_window_exists'] is False
+    assert not (second/'window/active-window.json').exists() and not (second/'window/full-window-summary.json').exists()
     current=json.loads((runs/f'pr3-pod2-e192-stage-pair-20261213/{prerequisite}/execution/e192-stage-pair-summary.json').read_text(encoding='utf-8'))
     assert current['status']=='PASS' and current['cleanup_confirmed'] and current['num_experts']==192 and current['paired_timer_cases']==12
     assert current['op_mode']==prerequisite_mode and current['transport']=='mte' and current['batches']==BATCHES
