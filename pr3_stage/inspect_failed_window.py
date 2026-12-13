@@ -10,6 +10,8 @@ import sys
 from run_queued64_full import CANDIDATE, SOURCE_SHA, WORKER_SHA, literal_assignments
 
 SUBJECTS = {
+    'e384_combine_diag2': dict(task='pr3-pod2-e384-combine-timer-diagnostic-20261214',iteration=2,
+        phase='combine',run_id='ep32-perf-combine-urma6-R1-95e7b6b115',host_start=65,count=4),
     'combine32': dict(task='pr3-pod2-resumed-urma-stage-performance-20261213', iteration=6,
         phase='combine', run_id='ep32-perf-combine-urma6-R1-6288681aa5', host_start=65, count=4),
     'b1_64': dict(task='pr3-green64-resumed-full-20261213', iteration=2,
@@ -96,7 +98,7 @@ def export_summary(report):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--args-file', type=Path, required=True,
-        help='显式JSON subject=combine32/b1_64/native64_6p2/tilexr64_6p2_bs64/native64_urma_mte_small/native64_public_cq_queued/e192_full_mte_a1；固定失败窗，不接受任意run/主机，不启动NPU或清理进程；E192固定首个full NativeA1。')
+        help='显式JSON subject=combine32/e384_combine_diag2/b1_64/native64_6p2/tilexr64_6p2_bs64/native64_urma_mte_small/native64_public_cq_queued/e192_full_mte_a1；固定失败窗，不接受任意run/主机，不启动NPU或清理进程。')
     args = parser.parse_args()
     config = json.loads(args.args_file.read_text(encoding='utf-8'))
     spec = SUBJECTS[config['subject']]
@@ -143,10 +145,17 @@ def main():
     else:
         assert active['run_id'] == spec['run_id']
         assert active['backend'] == 'tilexr' and active['transport'] == 'urma6'
+    if config['subject']=='e384_combine_diag2':
+        assert active['worker_sha256']=='85fde9c3ac330938c3fafa18fd9c48f5d89e3113998555b83e07dd0b3485e9e8'
+        assert active['batches']==[32] and active['timer_order']==[0,1] and active['mode']=='combine'
     source = (runs / 'pr3-green64-full-main-matrix-20261213/3/execution/script.py').read_text(encoding='utf-8')
     assert hashlib.sha256(source.encode()).hexdigest() == SOURCE_SHA
     resource = literal_assignments(source)['RESOURCE_CODE']
     remote = Path(__file__).with_name('inspect_failed_window_remote.py').read_text(encoding='utf-8')
+    if config['subject']=='e384_combine_diag2':
+        extra=Path(__file__).with_name('e384_timeout_excerpt.py').read_text(encoding='utf-8')
+        marker='    print(json.dumps(r), flush=True)';assert remote.count(marker)==1
+        remote=remote.replace(marker,'    '+extra.replace('\n','\n    ')+'\n'+marker)
     compile(remote, 'failed-window-remote', 'exec')
     snapshot = runs / 'pr3-verified32-standalone-image-backup-20261212/1/execution/source/deepgemm_green64'
     sys.path.insert(0, str(snapshot))
@@ -182,6 +191,11 @@ def main():
                 'exit_code', 'cleanup_confirmed') if key in row} for row in rows[:8]]
     (output / 'failed-window-evidence.json').write_text(json.dumps(report, indent=2) + '\n', encoding='utf-8', newline='\n')
     exported=export_summary(report)
+    if config['subject']=='e384_combine_diag2':
+        for selected,complete in zip(exported['nodes'],nodes):
+            selected['worker_boundary_excerpt']=complete.get('worker_boundary_excerpt',[])
+            selected['diagnostic_file_inventory']=complete.get('diagnostic_file_inventory',[])
+            for case in selected['cases']:case.pop('model_identity_192_verified',None)
     if config['subject']=='e192_full_mte_a1':
         for selected,complete in zip(exported['nodes'],nodes):
             selected['failure_traceback_tail']=complete.get('log_scan',{}).get('traceback_frames',[])[-8:]
