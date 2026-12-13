@@ -23,7 +23,9 @@ SUBJECTS = {
     'native64_public_cq_queued': dict(task='pr3-green64-native-urma-dispatch-small-20261213', iteration=4,
         queued_attempt=True,run_prefix='ep64-native-urma-dispatch-full-mte-A1-',host_start=57,count=8),
     'e192_full_mte_a1': dict(task='pr3-pod2-e192-full-window-20261213',iteration=1,phase='window',
-        run_id='ep32-e192-perf-full-mte-A1-a2ab6a8ad5',host_start=65,count=4),
+        run_id='ep32-e192-perf-full-mte-A1-a2ab6a8ad5',host_start=65,count=4,
+        expected_candidate='6eecf7c3b0dbc57b4468be31de391053ed5d8201',
+        expected_wheel='06ebbfd75e4b999f23614bea103aea27cd3f4375057e9a4e632ede4256b5a81b'),
 }
 
 
@@ -41,6 +43,7 @@ def compact_node(node):
             if isinstance(occupancy, dict) and set(occupancy) == {str(i) for i in range(8)} else None)
     result['file_times'] = {k: v for k, v in node.get('files', {}).items()
         if k in ('config.json', 'result.json', 'worker.log')}
+    if 'shared_prelaunch_markers' in node:result['shared_prelaunch_markers']=node['shared_prelaunch_markers']
     resource = node.get('resource', {})
     result['resource'] = dict(all_idle=resource.get('all_idle'),
         cards={str(c.get('device')): ('idle' if c.get('idle') is True else
@@ -110,9 +113,10 @@ def main():
     else:phase=execution/spec['phase']
     active = json.loads((phase / 'active-window.json').read_text(encoding='utf-8'))
     hosts = ['7.248.102.' + str(i) for i in range(spec['host_start'], spec['host_start'] + spec['count'])]
-    assert active['hosts'] == hosts and active['candidate'] == CANDIDATE
+    assert active['hosts'] == hosts and active['candidate'] == spec.get('expected_candidate',CANDIDATE)
     if config['subject']=='e192_full_mte_a1':
         assert active['run_id']==spec['run_id']
+        assert active['wheel_sha256']==spec['expected_wheel']
         assert (active['backend'],active['transport'],active['trial'])==('native','mte','A1')
         assert active['num_experts']==192 and active['worker_sha256']=='6dfe1edaba26b46ddb12fbfbe07854fcca5d09a0902c3f00c65375f1f10f48b5'
         assert active['timer_order']==[0,1] and [row['tokens'] for row in active['plan']]==[32,64,128,256,512,1024]

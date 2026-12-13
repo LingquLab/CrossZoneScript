@@ -34,6 +34,10 @@ def main():
     r = dict(host=HOST, run_id=RUN_ID, read_only=True, npu_workloads_started=False,
              root_exists=root.is_dir(), observed_utc=utc(__import__('time').time()),
              resource=state, files={}, cases=[])
+    if HOST.endswith('.65') and RUN_ID=='ep32-e192-perf-full-mte-A1-a2ab6a8ad5':
+        control=Path('/share/c00996840/ai/DeepGEMM-Ascend/pr3-green64-20261212/work/runs')/RUN_ID
+        r['shared_prelaunch_markers']=dict(ready_count=len(list(control.glob('node*-ready.json'))),
+            result_count=len(list(control.glob('node*-result.json'))),release_exists=(control/'release.json').exists())
     for name in ('config.json', 'result.json', 'failed.json', 'worker.log', 'plan.json'):
         p = root / name
         if p.is_file():

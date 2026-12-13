@@ -14,6 +14,13 @@ from run_urma_stage_performance import check_prelaunch_resources
 FULL_SHA='6dfe1edaba26b46ddb12fbfbe07854fcca5d09a0902c3f00c65375f1f10f48b5'
 BATCHES=[32,64,128,256,512,1024]
 ORDER=[('native','A1'),('tilexr','B1'),('tilexr','B2'),('native','A2')]
+CURRENT_WHEEL='72d1d44a36522a2a115386644c90f4f99a50f17f6554eba6e2643f4d1a6266b5'
+
+
+def validate_full_identity(namespace):
+    assert namespace.get('HOSTS')==['7.248.102.'+str(i) for i in range(65,69)],'full controller host scope changed; no NPU launch'
+    assert namespace.get('CANDIDATE')==CANDIDATE,'full controller candidate differs from pinned718; no host commands'
+    assert namespace.get('WHEEL')==CURRENT_WHEEL,'full controller wheel differs from pinned72d; no host commands'
 
 
 def main():
@@ -50,7 +57,7 @@ def main():
     namespace=dict(__name__='e192_full_window',__file__=str(phase/'script.py'),REQUESTED=requested,PAYLOAD=payload)
     exec(compile(controller,'e192-full-window-controller','exec'),namespace)
     hosts=['7.248.102.'+str(i) for i in range(65,69)]
-    assert namespace.get('HOSTS')==hosts,'full controller host scope unavailable or changed; no NPU launch'
+    validate_full_identity(namespace)
     reference=None
     iteration=config.get('reference_iteration')
     if trial!='A1' and not config.get('preflight_only',False):
@@ -83,6 +90,7 @@ def main():
         assert window['worker_sha256']==FULL_SHA and len(window['cases'])==12
         active=json.loads((phase/'active-window.json').read_text(encoding='utf-8'))
         assert active['hosts']==hosts and active['num_experts']==192
+        assert active['candidate']==CANDIDATE and active['wheel_sha256']==CURRENT_WHEEL
         assert active['timer_order']==plan['timer_order']
         expected=list(reversed(BATCHES)) if trial in ('B2','A2') else BATCHES
         assert [row['tokens'] for row in active['plan']]==expected

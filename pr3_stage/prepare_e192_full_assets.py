@@ -7,10 +7,13 @@ from pathlib import Path
 
 from bootstrap_ports import adapt_controller as safe_bootstrap_controller
 from run_e192_stage_pair import change
-from run_queued64_full import BASE_SHA,WORKER_SHA
+from run_queued64_full import BASE_SHA,WORKER_SHA,CANDIDATE
 from run_urma_stage_performance import add_prelaunch_diagnostics
 
 FULL_SHA='6dfe1edaba26b46ddb12fbfbe07854fcca5d09a0902c3f00c65375f1f10f48b5'
+CURRENT_WHEEL='72d1d44a36522a2a115386644c90f4f99a50f17f6554eba6e2643f4d1a6266b5'
+LEGACY_CANDIDATE='6eecf7c3b0dbc57b4468be31de391053ed5d8201'
+LEGACY_WHEEL='06ebbfd75e4b999f23614bea103aea27cd3f4375057e9a4e632ede4256b5a81b'
 
 
 def extract_controller(tree):
@@ -77,6 +80,9 @@ class ConfigureFullHost(ast.NodeTransformer):
 
 
 def adapt_full_host(host,sdk):
+    host=host.replace(LEGACY_CANDIDATE,CANDIDATE)
+    host=host.replace(LEGACY_CANDIDATE[:12],CANDIDATE[:12])
+    host=host.replace(LEGACY_WHEEL,CURRENT_WHEEL)
     for old,new in [
         ("'--tilexr-source','/opt/pr3/TileXR/source'","'--tilexr-source',"+repr(sdk['sdk_source'])),
         ("'--tilexr-install','/opt/pr3/TileXR/install'","'--tilexr-install',"+repr(sdk['sdk_install'])),
@@ -90,9 +96,13 @@ def adapt_full_host(host,sdk):
 
 
 class ConfigureFull(ast.NodeTransformer):
-    def __init__(self):self.deadlines=0;self.config_updates=0
+    def __init__(self):self.deadlines=0;self.config_updates=0;self.identities=0
     def visit_Assign(self,node):
         self.generic_visit(node)
+        for target,old,new in [('CANDIDATE',LEGACY_CANDIDATE,CANDIDATE),('WHEEL',LEGACY_WHEEL,CURRENT_WHEEL)]:
+            if any(isinstance(t,ast.Name) and t.id==target for t in node.targets):
+                assert isinstance(node.value,ast.Constant) and node.value.value==old,'pinned legacy identity changed: '+target
+                node.value=ast.Constant(value=new);self.identities+=1
         if any(isinstance(t,ast.Name) and t.id=='DEADLINE' for t in node.targets) and isinstance(node.value,ast.Constant) and type(node.value.value) is int:
             node.value=ast.parse("REQUESTED['deadline_epoch']",mode='eval').body;self.deadlines+=1
         return node
@@ -132,8 +142,10 @@ def main():
         assert controller.count('ep32-perf-full-')==1,'full run prefix missing or ambiguous'
         controller=controller.replace('ep32-perf-full-','ep32-e192-perf-full-')
     transform=ConfigureFull();ctree=transform.visit(ast.parse(controller));ast.fix_missing_locations(ctree)
-    assert transform.config_updates==1,'expected one full config identity update'
+    assert transform.config_updates==1 and transform.identities==2,'full candidate/wheel/config identity update incomplete'
     controller=ast.unparse(ctree)+'\n'
+    controller=controller.replace(LEGACY_CANDIDATE[:12],CANDIDATE[:12])
+    assert LEGACY_CANDIDATE[:12] not in controller and LEGACY_WHEEL not in controller
     compile(controller,'e192-full-controller','exec');compile(payload['host'],'e192-full-host','exec');compile(worker,'e192-full-worker','exec')
     functions=[n.name for n in ctree.body if isinstance(n,ast.FunctionDef)]
     assert 'main' in functions,'full controller main missing'
@@ -143,6 +155,7 @@ def main():
     (output/'payload_full_e192.json').write_text(json.dumps(payload),encoding='utf-8')
     report=dict(status='PASS',purpose='E192 full/ABBA CPU adaptation only; no device PASS',world_size=32,num_experts=192,
         host_commands_run=False,npu_workloads_started=False,full_order_supported=reverse_supported,
+        candidate=CANDIDATE,wheel_sha256=CURRENT_WHEEL,identity_replacements=transform.identities,
         full_order=['native-A1','tilexr-B1','tilexr-B2','native-A2'],worker_sha256=FULL_SHA,
         host_sha256=hashlib.sha256(payload['host'].encode()).hexdigest(),controller_sha256=hashlib.sha256(controller.encode()).hexdigest(),
         sdk=proof['sdk'],host_adaptation_counts=host_counts,deadline_replacements=transform.deadlines,config_identity_updates=transform.config_updates,
