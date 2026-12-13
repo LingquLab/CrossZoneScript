@@ -51,12 +51,19 @@ def main():
       if events:events[1].record();events[1].synchronize()
      launches+=1;return y,dict(info)
     except RuntimeError as exc:
-     # This error is collectively reported after the kernel and all-rank gather finish.
-     # It invalidates synchronization, so keep the lead fixed and reject the sample.
-     if ': missed clock-align deadline on ranks [' not in str(exc):raise
-     alignment_rejections.append(dict(operation=label,error=str(exc),reference_cycle=info.get('reference_cycle')))
+     # Calibration errors are collective and happen before the fused launch.
+     # Deadline errors are collective and happen after the fused launch finishes.
+     # Keep the lead fixed and retain raw evidence for either rejected attempt.
+     kind='deadline' if ': missed clock-align deadline on ranks [' in str(exc) else 'calibration' if ': clock calibration failed on ranks [' in str(exc) else None
+     if kind is None:raise
+     diagnostic=dict(operation=label,error=str(exc),kind=kind,clock_info=dict(info))
+     try:diagnostic['samples']=clock.samples.cpu().tolist()
+     except Exception as read_error:diagnostic['sample_read_error']=str(read_error)[-400:]
+     diagnostics=output/'alignment-diagnostics';diagnostics.mkdir(exist_ok=True)
+     evidence=diagnostics/('rank'+format(rank,'04d')+'-attempt'+str(len(alignment_rejections)+1)+'.json');evidence.write_text(json.dumps(diagnostic))
+     alignment_rejections.append(dict(operation=label,error=str(exc),kind=kind,reference_cycle=info.get('reference_cycle'),evidence=str(evidence)))
      row['alignment_rejections']=alignment_rejections;save()
-     if len(alignment_rejections)>5:raise
+     if len(alignment_rejections)>5 or sum(e['kind']=='calibration' for e in alignment_rejections)>2:raise
      if stats is not None:stats.zero_()
      dist.barrier(group=control)
   row['stage']='correctness';save();references={}
@@ -89,7 +96,7 @@ def main():
     fixed.append(values)
   assert bool(torch.isfinite(case.y).all().item()) and torch.equal(case.y.view(torch.int16),references[0]),'Measured output differs'
   assert launches==106
-  row.update(alignment_rejections=alignment_rejections,rejected_alignment_count=len(alignment_rejections),total_fused_launches=launches+len(alignment_rejections),durations_us=durations,clock_samples=samples,verified_aligned_launches=launches,max_measured_release_skew_us=max(i['release_skew_cycles'] for i in samples)/timing.CYCLES_PER_US,max_calibration_error_bound_us=max(i['error_bound_cycles'] for i in samples)/timing.CYCLES_PER_US,output_verified_after_measurement=True)
+  row.update(alignment_rejections=alignment_rejections,rejected_alignment_count=len(alignment_rejections),total_fused_launches=launches+sum(e['kind']=='deadline' for e in alignment_rejections),calibration_retry_count=sum(e['kind']=='calibration' for e in alignment_rejections),durations_us=durations,clock_samples=samples,verified_aligned_launches=launches,max_measured_release_skew_us=max(i['release_skew_cycles'] for i in samples)/timing.CYCLES_PER_US,max_calibration_error_bound_us=max(i['error_bound_cycles'] for i in samples)/timing.CYCLES_PER_US,output_verified_after_measurement=True)
   if timer is not None:
    row['stage']='export_profile';save();raw=timer.cpu().numpy();protocol,events=timing._decode(raw,rank)
    profile=summarize(events);profile.update(timer_protocol=protocol,trace_iteration=50,event_duration_us=durations[-1],event_outside_native_timer_us=durations[-1]-profile['kernel_span_us'])

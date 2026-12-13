@@ -1,5 +1,5 @@
 """Container supervisor for a prepared case. Actual JIT is blocked by compiler wrappers."""
-import json,os,signal,subprocess,sys
+import json,os,signal,subprocess,sys,time
 from pathlib import Path
 ROOT=Path(__file__).parent
 CANN='/usr/local/Ascend/cann-9.3.0.P257'
@@ -21,8 +21,12 @@ def main():
     try:proc.wait(timeout=10)
     except subprocess.TimeoutExpired:os.killpg(proc.pid,signal.SIGKILL);proc.wait(timeout=10)
   signal.signal(signal.SIGTERM,stop);signal.signal(signal.SIGINT,stop)
-  try:code=proc.wait(timeout=600)
-  except subprocess.TimeoutExpired:stop();code=124
+  began=time.monotonic()
+  while True:
+   try:code=proc.wait(timeout=1);break
+   except subprocess.TimeoutExpired:pass
+   if (output/'abort-request.json').is_file():stop();code=125;break
+   if time.monotonic()-began>=600:stop();code=124;break
  (output/('node'+node+'-exit.json')).write_text(json.dumps(dict(exit_code=code)))
  return code
 
