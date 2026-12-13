@@ -46,8 +46,9 @@ def read_failure(runs,output,active):
 
 def main():
     p=argparse.ArgumentParser(description=__doc__)
-    p.add_argument('--args-file',type=Path,required=True,help='显式JSON case_index=1～9；固定顺序：五BS的T0后其余四BS的T1，排除BS32/T1；原718基线、URMA6/C1/at-first/phase关闭，10预热30正式、Host最多600秒。每次仅一case；前窗失败且收尾未核清则停止。')
-    args=p.parse_args();config=json.loads(args.args_file.read_text(encoding='utf-8'));assert set(config)=={'case_index'}
+    p.add_argument('--args-file',type=Path,required=True,help='显式JSON case_index=1～9；stop_at_epoch可选，指定绝对截止时间，默认使用本窗时限。固定顺序：五BS的T0后其余四BS的T1，排除BS32/T1；原718基线、URMA6/C1/at-first/phase关闭，10预热30正式、Host最多600秒。每次仅一case；前窗失败且收尾未核清则停止。')
+    args=p.parse_args();config=json.loads(args.args_file.read_text(encoding='utf-8'))
+    assert {'case_index'} <= config.keys() <= {'case_index','stop_at_epoch'}
     index=config['case_index'];assert type(index) is int and 1<=index<=len(ORDER)
     bs,timer=ORDER[index-1];output=args.args_file.resolve().parent;runs=Path.cwd()/'runs'
     assert output.parent.name==str(index) and output.parent.parent.name==TASK
@@ -56,10 +57,21 @@ def main():
     if index>1:
         previous=json.loads((runs/TASK/str(index-1)/'execution/e384-case-summary.json').read_text(encoding='utf-8'))
         assert previous['safe_to_continue'] is True,'前窗资源/归属未核清，不启动后续case'
+    local_deadline = int(time.time()) + 1800
+    stop_at = config.get('stop_at_epoch', local_deadline)
+    assert type(stop_at) is int
+    launch_deadline = min(stop_at, local_deadline)
     state=output/'e384-case-state.json'
+    report=dict(status='PASS',purpose='单case执行与有界终态证据；以workload_status判断实际结果',
+        case_index=index,bs=bs,timer=timer,num_experts=384,world_size=32,op_mode='combine',transport='urma6',
+        deferred_case=dict(bs=32,timer=1),experimental_overlay=False,candidate=stage.CANDIDATE,worker_sha256=WORKER_SHA)
+    if time.time() + 360 >= launch_deadline:
+        report.update(workload_status='STOPPED_AT_CUTOFF',npu_workloads_started=False,safe_to_continue=False)
+        save_terminal(output, state, report)
+        return
     state.write_text(json.dumps(dict(stage='RUNNING_OR_WAITING_FOR_ADMISSION',num_experts=384,batches=[bs],timers=[timer]))+'\n',encoding='utf-8')
     params=output/'window-args.json';params.write_text(json.dumps(dict(op_mode='combine',batches=[bs],timers=[timer],window_seconds=600,
-        launch_deadline_epoch=int(time.time())+1800,verify_prelaunch_resources=True))+'\n',encoding='utf-8')
+        launch_deadline_epoch=launch_deadline,verify_prelaunch_resources=True))+'\n',encoding='utf-8')
     original=sys.argv;error=None
     try:
         sys.argv=[stage.__file__,'--args-file',str(params)]
@@ -68,9 +80,6 @@ def main():
         error=dict(error=type(caught).__name__,detail=str(caught)[:400])
         (output/'stage-exception.log').write_text(traceback.format_exc(),encoding='utf-8')
     finally:sys.argv=original
-    report=dict(status='PASS',purpose='单case执行与有界终态证据；以workload_status判断实际结果',
-        case_index=index,bs=bs,timer=timer,num_experts=384,world_size=32,op_mode='combine',transport='urma6',
-        deferred_case=dict(bs=32,timer=1),experimental_overlay=False,candidate=stage.CANDIDATE,worker_sha256=WORKER_SHA)
     if error is None:
         window=json.loads((output/'stage-performance-summary.json').read_text(encoding='utf-8'))
         assert window['cleanup_confirmed'] is True and len(window['cases'])==1 and window['worker_sha256']==WORKER_SHA
@@ -87,7 +96,11 @@ def main():
             report.update(run_id=active['run_id'],safe_to_continue=safe,nodes=[compact_node(n) for n in nodes])
             if any(n.get('result.json',{}).get('npu_workloads_started') is True for n in nodes):report['npu_workloads_started']=True
         else:report['npu_workloads_started']=False
-    state.write_text(json.dumps(dict(stage='CASE_TERMINAL',workload_status=report['workload_status'],num_experts=384,batches=[bs],timers=[timer]))+'\n',encoding='utf-8')
+    save_terminal(output, state, report)
+
+
+def save_terminal(output, state, report):
+    state.write_text(json.dumps(dict(stage='CASE_TERMINAL',workload_status=report['workload_status'],num_experts=384,batches=[report['bs']],timers=[report['timer']]))+'\n',encoding='utf-8')
     (output/'e384-case-summary.json').write_text(json.dumps(report,indent=2)+'\n',encoding='utf-8')
     assert len(json.dumps(report).encode())<50000
     print(json.dumps(report),flush=True)
