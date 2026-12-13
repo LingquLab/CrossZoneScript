@@ -48,13 +48,14 @@ assert len(set(digests))==1
 cases=[]
 for bs in BATCHES:
  for timer in (0,1):
-  native=measure.summarize_rank_samples(merge_rank_measurements(loaded[0],loaded[3],bs,timer),32)
-  tilexr=measure.summarize_rank_samples(merge_rank_measurements(loaded[1],loaded[2],bs,timer),32)
+  native=summarize_merged_rank_samples(measure,loaded[0],loaded[3],bs,timer)
+  tilexr=summarize_merged_rank_samples(measure,loaded[1],loaded[2],bs,timer)
   assert native['slowest_rank_us']['count']==tilexr['slowest_rank_us']['count']==60
   cases.append(dict(bs=bs,timer=timer,clock=1,native=native,tilexr=tilexr,
    tilexr_vs_native_percent=(tilexr['slowest_rank_us']['p50']/native['slowest_rank_us']['p50']-1)*100))
 print(json.dumps(dict(status='PASS',world_size=32,num_experts=192,cases=cases,output_hashes_sha256=digests[0],
- cleanup_confirmed=True,original_samples_modified=False,npu_workloads_started=False,iterations_per_side=60)),flush=True)
+ cleanup_confirmed=True,original_samples_modified=False,npu_workloads_started=False,iterations_per_side=60,
+ sampler_sha256=hashlib.sha256(MEASURE_CODE.encode()).hexdigest())),flush=True)
 '''
     sys.path.insert(0,str(runs/'pr3-verified32-standalone-image-backup-20261212/1/execution/source/deepgemm_green64'))
     from direct_ssh import DirectSSH

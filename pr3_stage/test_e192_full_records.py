@@ -30,7 +30,7 @@ class FullRecordsTests(unittest.TestCase):
                     correctness='PASS',num_experts=192,experts_per_rank=6,model_variant='e192',
                     case=dict(mode='full',tokens=32,num_experts=192),timer=timer,allocation_capacity=1024,
                     clock_align=1,align_mode='at-first',validation_control='hccl',torch_process_group_initialized=True,
-                    output_sha256=f'{rank:064x}',measurement=dict(timer=bool(timer),samples=[
+                    output_sha256=f'{rank:064x}',measurement=dict(timing='fixture-stream-event',warmups=10,measured=30,timer=bool(timer),samples=[
                         dict(iteration=i+1,duration_us=1.0 if i<29 else 1000.0) for i in range(30)])))
     def tearDown(self):
         full.RESULT_ROOT=self.original_root
@@ -51,6 +51,7 @@ class FullRecordsTests(unittest.TestCase):
         self.assertEqual(len(merged),32)
         values=[s['duration_us'] for s in merged[0]['samples']]
         self.assertEqual(len(values),60)
+        self.assertEqual(merged[0]['measured'],60)
         self.assertEqual(statistics.median(values),100.0)
         self.assertNotEqual(statistics.median(values),(1.0+100.0)/2)
         self.assertEqual([s['iteration'] for s in merged[0]['samples']],list(range(1,61)))

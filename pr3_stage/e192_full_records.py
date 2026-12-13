@@ -74,12 +74,20 @@ def merge_rank_measurements(first,second,bs,timer):
     for rank in range(32):
         a=first[(rank,bs,timer)]['measurement'];b=second[(rank,bs,timer)]['measurement']
         assert len(a['samples'])==len(b['samples'])==30
+        assert a['measured']==b['measured']==30 and a['warmups']==b['warmups']==10 and a['timing']==b['timing']
+        assert [s['iteration'] for s in a['samples']]==[s['iteration'] for s in b['samples']]==list(range(1,31))
         assert a['timer']==b['timer']==bool(timer)
         merged=copy.deepcopy(a);merged['samples']=copy.deepcopy(a['samples']+b['samples'])
         for index,sample in enumerate(merged['samples'],1):
             if isinstance(sample,dict) and 'iteration' in sample:sample['iteration']=index
-        for key in ('iterations','measured_iterations','num_samples'):
+        for key in ('iterations','measured','measured_iterations','num_samples'):
             if key in merged:merged[key]=60
         assert len(merged['samples'])==60
         result[rank]=merged
     return result
+
+
+def summarize_merged_rank_samples(measure,first,second,bs,timer):
+    """显式使用60轮元数据和真实sampler的60轮校验契约。"""
+    records=merge_rank_measurements(first,second,bs,timer)
+    return measure.summarize_rank_samples(records,32,iterations=60)
