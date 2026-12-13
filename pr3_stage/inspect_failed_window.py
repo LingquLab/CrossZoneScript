@@ -16,6 +16,8 @@ SUBJECTS = {
         phase='window', run_id='ep64-perf-full-urma6-B1-fdc7dfae47', host_start=57, count=8),
     'native64_6p2': dict(task='pr3-green64-resumed-full-20261213', iteration=3,
         phase='window', run_prefix='ep64-perf-full-urma6p2-A1-', host_start=57, count=8),
+    'tilexr64_6p2_bs64': dict(task='pr3-green64-resumed-full-20261213', iteration=5,
+        phase='window', run_prefix='ep64-perf-full-urma6p2-B1-', host_start=57, count=8),
 }
 
 
@@ -26,6 +28,11 @@ def compact_node(node):
     for name in ('result.json', 'failed.json'):
         if name in node:
             result[name] = {k: v for k, v in node[name].items() if k not in ('occupancy_before', 'occupancy_after')}
+    saved = node.get('result.json', {})
+    for key in ('occupancy_before', 'occupancy_after'):
+        occupancy = saved.get(key)
+        result[key + '_all_idle'] = (all(v == 'idle' for v in occupancy.values())
+            if isinstance(occupancy, dict) and set(occupancy) == {str(i) for i in range(8)} else None)
     result['file_times'] = {k: v for k, v in node.get('files', {}).items()
         if k in ('config.json', 'result.json', 'worker.log')}
     resource = node.get('resource', {})
@@ -79,7 +86,7 @@ def export_summary(report):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--args-file', type=Path, required=True,
-        help='显式JSON subject=combine32/b1_64/native64_6p2；不接受任意run或主机，不启动NPU或清理进程')
+        help='显式JSON subject=combine32/b1_64/native64_6p2/tilexr64_6p2_bs64；不接受任意run或主机，不启动NPU或清理进程')
     args = parser.parse_args()
     config = json.loads(args.args_file.read_text(encoding='utf-8'))
     spec = SUBJECTS[config['subject']]
@@ -89,10 +96,15 @@ def main():
     active = json.loads((phase / 'active-window.json').read_text(encoding='utf-8'))
     hosts = ['7.248.102.' + str(i) for i in range(spec['host_start'], spec['host_start'] + spec['count'])]
     assert active['hosts'] == hosts and active['candidate'] == CANDIDATE
-    if config['subject'] == 'native64_6p2':
+    if config['subject'] in ('native64_6p2', 'tilexr64_6p2_bs64'):
         assert re.fullmatch(re.escape(spec['run_prefix']) + '[0-9a-f]{10}', active['run_id'])
-        assert (active['backend'], active['transport'], active['trial']) == ('native', 'urma6p2', 'A1')
+        identity = ('native', 'urma6p2', 'A1') if config['subject'] == 'native64_6p2' else ('tilexr', 'urma6p2', 'B1')
+        assert (active['backend'], active['transport'], active['trial']) == identity
         assert active['worker_sha256'] == WORKER_SHA
+        if config['subject'] == 'tilexr64_6p2_bs64':
+            assert active['batches'] == [64]
+            assert len(active['plan']) == 1 and active['plan'][0]['tokens'] == 64 and active['plan'][0]['mode'] == 'full'
+            assert active['timer_order'] == [0, 1]
     else:
         assert active['run_id'] == spec['run_id']
         assert active['backend'] == 'tilexr' and active['transport'] == 'urma6'
@@ -119,7 +131,7 @@ def main():
     report = dict(status='PASS', purpose='bounded read-only failure evidence; not workload PASS',
         subject=config['subject'], npu_workloads_started=False, window_identity={key: active[key] for key in
         ('run_id', 'control', 'backend', 'transport', 'mode', 'trial', 'worker_sha256', 'candidate',
-         'bootstrap_port', 'window_seconds', 'deadline_epoch') if key in active}, nodes=nodes)
+         'batches', 'timer_order', 'bootstrap_port', 'window_seconds', 'deadline_epoch') if key in active}, nodes=nodes)
     # Host可能在创建本地result之前失败，保留控制器已经保存的有限错误摘要。
     for name in ('nodes.json', 'nodes-with-records.json'):
         p = phase / name
