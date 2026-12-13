@@ -132,6 +132,57 @@ def slow_senders(node, folders):
     return ranks
 
 
+def final_block(rows, events, batch):
+    assert batch in (64,128) and set(rows) == set(range(32))
+    tails = {core:sorted((s,e) for s,e,b in seq if b == 5) for core,seq in rows.items()}
+    assert all(len(seq) == batch//32 for seq in tails.values())
+    origin = min(seq[0][0] for seq in tails.values())
+    last_core = max(tails, key=lambda i:(tails[i][-1][1],-i))
+    rank_end = tails[last_core][-1][1]
+    packed_end = max(seq[0][0] + sum(e-s for s,e in seq) for seq in tails.values())
+    lane_leads, all_gaps = [], []
+    for core,seq in tails.items():
+        lead = seq[0][0]-origin
+        lane_leads.append(lead)
+        gaps = [(e,s) for (_,e),(s,_) in zip(seq,seq[1:])]
+        assert all(s <= e for s,e in seq) and all(a<=b for a,b in gaps)
+        all_gaps.extend(b-a for a,b in gaps)
+    tail = tails[last_core]
+    own_start = tail[0][0]
+    prior_end = max(e for _,e,b in rows[last_core] if b == 4)
+    assert prior_end <= own_start
+    last_prev = max(origin,prior_end)
+    own_gaps = [(e,s) for (_,e),(s,_) in zip(tail,tail[1:])]
+    metrics = dict(rank_span=rank_end-origin, previous_block_remaining=max(0,prior_end-origin),
+                   after_previous_to_first=own_start-last_prev, submits=sum(e-s for s,e in tail),
+                   inter_row=sum(b-a for a,b in own_gaps), fixed_start_gap_savings=rank_end-packed_end)
+    assert metrics["rank_span"] == sum(metrics[k] for k in ("previous_block_remaining","after_previous_to_first","submits","inter_row"))
+    assert 0 <= metrics["fixed_start_gap_savings"] <= metrics["inter_row"]
+    for name,windows in (("before_own_first",[(last_prev,own_start)]),("inter_row",own_gaps)):
+        clips = defaultdict(list)
+        for a,b in windows:
+            for lo,hi,label in events[last_core]:
+                start,end = max(a,lo),min(b,hi)
+                if start < end:
+                    clips[label].append((start,end))
+        for family in ("scheduler_poll_span","routed_gmm2_credit","shared_gmm2_credit","swiglu_span","shared_swiglu_span"):
+            metrics[name+"_"+family] = union_length(clips[family])
+        metrics[name+"_outside_named"] = sum(b-a for a,b in windows)-union_length([x for intervals in clips.values() for x in intervals])
+    return dict(metrics=metrics, lane_leads=lane_leads, all_gaps=all_gaps)
+
+
+def final_block_nodes(node,folder):
+    result = {}
+    for batch in (64,128):
+        case, = Path(folder).glob(f"case*_bs{batch}_shared1")
+        result[batch] = {}
+        for rank in range(8*node,8*node+8):
+            path = case / f"rank{rank:04d}_timer.csv.gz"
+            rows,events = scan_rank(path if path.exists() else path.with_suffix(""),rank)
+            result[batch][rank] = final_block(rows,events,batch)
+    return result
+
+
 def node_report(node, folders, batch_size=64):
     report = {}
     for tag, folder in folders.items():
@@ -194,7 +245,9 @@ def summarize(nodes, tag, prefetch_enabled, batch_size=64):
 
 if __name__ == "__main__":
     node, folders = int(sys.argv[1]), json.loads(sys.argv[2])
-    if sys.argv[3:] == ["--rank-tail"]:
+    if sys.argv[3:] == ["--final-block"]:
+        result = final_block_nodes(node,folders["native-mte-512"])
+    elif sys.argv[3:] == ["--rank-tail"]:
         result = slow_senders(node, folders)
     else:
         batch = int(sys.argv[3]) if len(sys.argv) == 4 else 64

@@ -192,6 +192,57 @@ def collect(directory, recover_completed=False):
     return result
 
 
+def final_block_report(directory):
+    import native_domain_half
+    import ready_tail_and_checkpoint as retry
+    import send_row_intervals
+    from last_block_v0_sentinel import RUN, SHA, NATIVE
+    from native_saved_tail import BASE, distribution, read
+    from reduce_stage_pairs import read_node
+    label = retry.N
+    roots = Path(os.environ["LOCALAPPDATA"]) / "MegaMoEBridge" / "runs"
+    original = directory.parents[2] / "ep64-last-block-512-and-native-2900fc8" / "1" / "execution"
+    manifest = original / (RUN+".json")
+    plan = read(manifest)
+    state = read(roots / RUN / "state.json")
+    assert (plan["run"],plan["candidate"],plan["control_build"]["revision"],plan["base"]) == (RUN,SHA,NATIVE,BASE)
+    assert (state["candidate"],state["base"]) == (SHA,BASE)
+    assert state["correctness"][label] == dict(ranks=64,bs=[64,128],reference="DeepEP + grouped GEMMs",routing="balanced")
+    sys.argv = [sys.argv[0],"--args-file",str(manifest)]
+    import resume
+    folders = {label:resume.run_output+"/timer-"+label}
+    script = Path(send_row_intervals.__file__).read_text(encoding="utf-8")
+    records = defaultdict(list)
+    resume.client = None
+    try:
+        for node in range(8):
+            command = shlex.join(["nice","-n","19",plan["python"],"-c",script,str(node),json.dumps(folders),"--final-block"])
+            data, = read_node(resume,node,command)
+            for batch in ("64","128"):
+                assert set(map(int,data[batch])) == set(range(node*8,node*8+8))
+                records[batch].extend(data[batch].values())
+    finally:
+        if resume.client is not None:
+            resume.client.close()
+    result = dict(archive=RUN,native=NATIVE,urma=BASE,bs={},job_stages={})
+    for batch,rows in records.items():
+        metrics = {key:distribution([r["metrics"][key] for r in rows]) for key in rows[0]["metrics"]}
+        leads = [v for row in rows for v in row["lane_leads"]]
+        gaps = [v for row in rows for v in row["all_gaps"]]
+        assert len(rows)==64 and len(leads)==2048 and len(gaps)==64*(int(batch)-32)
+        result["bs"][batch] = dict(last_finishing_sender=metrics, all_lane_first_submits=distribution(leads),
+                                   all_lane_inter_row_gaps=distribution(gaps))
+    for run,sha in ((native_domain_half.RUN+"-retry-143",native_domain_half.SHA),(retry.RUN+"-with-split-retry",retry.PURE)):
+        path = roots / run / "state.json"
+        if path.is_file():
+            live = read(path)
+            assert (live["candidate"],live["base"]) == (sha,BASE)
+            result["job_stages"][run] = dict(stage=live["stage"],latency_us=live["latency_us"])
+        else:
+            result["job_stages"][run] = dict(state_available=False)
+    return result
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--args-file",type=Path)
@@ -200,7 +251,10 @@ if __name__ == "__main__":
     args = parser.parse_args()
     if args.node is None:
         request = json.loads(args.args_file.read_text(encoding="utf-8-sig"))
-        out = collect(args.args_file.parent, request.get("recover_completed") is True)
+        if request.get("final_block_senders") is True:
+            out = final_block_report(args.args_file.parent)
+        else:
+            out = collect(args.args_file.parent, request.get("recover_completed") is True)
     else:
         out = node_timing(args.node,json.loads(args.folders))
     print(json.dumps(out,separators=(",",":")))
