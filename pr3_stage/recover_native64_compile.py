@@ -75,7 +75,7 @@ helpers.HOST='7.248.102.57';helpers.IMAGE_INFO=Path('/share/c00996840/ai/DeepGEM
 execute,image=helpers.runtime();assert image=='sha256:6894d9e1a4ddcaf28a062520d74e289a8d85d0aebf0f5d76ed5431418b754b2e'
 r=subprocess.run(execute+['/bin/bash','--noprofile','--norc','-c',SHELL],stdin=subprocess.DEVNULL,capture_output=True,text=True,timeout=45)
 assert r.returncode==0,'read-only CPU artifact query unavailable'
-print(r.stdout,flush=True)
+print(json.dumps(json.loads(r.stdout)),flush=True)
 """
     sys.path.insert(0,str(runs/'pr3-verified32-standalone-image-backup-20261212/1/execution/source/deepgemm_green64'))
     from direct_ssh import DirectSSH
