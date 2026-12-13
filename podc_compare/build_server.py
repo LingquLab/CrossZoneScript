@@ -33,9 +33,14 @@ def main():
    env=dict(os.environ,CXX=cxx,MAX_JOBS='4',DG_USE_LOCAL_VERSION='0',PYTHONDONTWRITEBYTECODE='1')
    env['LD_LIBRARY_PATH']=r['cxx_runtime_dir']+':'+env.get('LD_LIBRARY_PATH','')
    if Path('/usr/include/elfutils/libdwfl.h').is_file():env['CPATH']='/usr/include'+(':'+env['CPATH'] if env.get('CPATH') else '')
-   with log.open('w') as stream:
-    p=subprocess.run([sys.executable,'setup.py','build_ext','--inplace'],cwd=snapshot,env=env,stdout=stream,stderr=subprocess.STDOUT,timeout=500)
-   assert p.returncode==0,'Host build failed: '+str(log)
+   prior=json.loads((task/'prepare-result.json').read_text()) if (task/'prepare-result.json').is_file() else {}
+   extensions=list((snapshot/'deep_gemm').glob('_C*.so'))
+   reused=bool(extensions and prior.get('commit')==manifest['commit'] and prior.get('native_sha256')==sha(extensions[0]))
+   r['host_extension_reused']=reused
+   if not reused:
+    with log.open('w') as stream:
+     p=subprocess.run([sys.executable,'setup.py','build_ext','--inplace'],cwd=snapshot,env=env,stdout=stream,stderr=subprocess.STDOUT,timeout=500)
+    assert p.returncode==0,'Host build failed: '+str(log)
    r['native_sha256']=sha(next((snapshot/'deep_gemm').glob('_C*.so')))
    r['stage']='offline_device_compile'
    os.environ['CXX']=cxx
@@ -48,7 +53,7 @@ def main():
    r.update(stage='offline_prepared',pass_=True,archive=str(archive_path),archive_sha256=sha(archive_path),archive_bytes=archive_path.stat().st_size)
   except Exception as exc:
    r.update(error_type=type(exc).__name__,error=str(exc)[-1200:])
-   r['first_errors']=[line[:900] for f in [log,*sorted((task/'jit').glob('offline-*/build.log'))] if f.is_file() for line in f.read_text(errors='replace').splitlines() if any(v in line for v in ['error:','fatal error:','RuntimeError:'])][:8]
+   r['first_errors']=[line[:900] for f in [log,task/'workspace-build.log',*sorted((task/'jit').glob('offline-*/build.log'))] if f.is_file() for line in f.read_text(errors='replace').splitlines() if any(v in line for v in ['error:','fatal error:','RuntimeError:'])][:8]
   r['seconds']=round(time.monotonic()-began,3);(task/'prepare-result.json').write_text(json.dumps(r,indent=2));records.append(r)
   if not r['pass_']:break
  result=dict(stage='two_branches_offline_preparation',pass_=len(records)==2 and all(r['pass_'] for r in records),branches=records,npu_operator_launched=False,occupancy_checked=False)

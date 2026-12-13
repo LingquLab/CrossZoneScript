@@ -7,8 +7,8 @@ from transport import WORK,ROOT,COMMITS,put_file,rpc,inside
 def main():
  state=json.loads((WORK/'prepare-state.json').read_text(encoding='utf-8'))
  assert state['commits']==COMMITS and state['stage']=='offline_failed'
- # Prior evidence proves source transfer finished and no compiler was launched.
- for name in ['build_server.py']:
+ # Prior evidence proves transfer finished and no NPU kernel was launched.
+ for name in ['build_server.py','offline_cache.py']:
   dst=ROOT+'/'+name;put_file('7.248.102.57',Path(__file__).parent/name,dst)
   source='import subprocess,json\np=subprocess.run(["docker","cp",'+repr(dst)+',"deepep_test:"+'+repr(dst)+'],capture_output=True,text=True,timeout=60);assert p.returncode==0,p.stderr[-700:]\nprint(json.dumps(dict(pass_=True)))\n'
   rpc('7.248.102.57',source,75)
