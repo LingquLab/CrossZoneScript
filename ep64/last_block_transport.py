@@ -71,12 +71,17 @@ def main(directory):
     cluster = read(old / (R30 + ".json"))
     assert (cluster["run"], cluster["candidate"], cluster["base"]) == (R30, "ce6dcae472c5c31da96e90d69d3acf17c9e73ba3", BASE)
     plan, endpoints = make_plan(cluster)
+    result = compare(directory, plan, endpoints)
+    print(json.dumps(dict(run=RUN, candidate=SHA, urma=BASE, native=CONTROL_SHA, bs=result), separators=(",", ":")))
+
+
+def compare(directory, plan, endpoints, count_routes=routes):
     state = run_phase(plan, directory)
-    reverse = followup(plan, "reverse", [dict(c, kind="latency", bs=[128,64]) for c in reversed(endpoints)], 39152)
+    reverse = followup(plan, "reverse", [dict(c, kind="latency", bs=[128,64]) for c in reversed(endpoints)], plan["master_port"] + 1)
     repeated = run_phase(reverse, directory)
     results = {}
     for bs in ("64", "128"):
-        results[bs] = dict(rows=routes(state, bs), measurements={})
+        results[bs] = dict(rows=count_routes(state, bs), measurements={})
         for c in endpoints:
             tag = c["label"]
             for phase, sizes in ((state, [64,128]), (repeated, [128,64])):
@@ -87,7 +92,7 @@ def main(directory):
                 gain_vs_urma_p50_us=[round(phase["latency_us"][V0][bs]["p50"]-phase["latency_us"][tag][bs]["p50"],3)
                                      for phase in (state, repeated)],
                 first_send_to_kernel_end_us=fleet["first_send_to_kernel_end_us"], GBs_per_rank=fleet["nonself_payload_GBs_per_rank"])
-    print(json.dumps(dict(run=RUN, candidate=SHA, urma=BASE, native=CONTROL_SHA, bs=results), separators=(",", ":")))
+    return results
 
 
 if __name__ == "__main__":
