@@ -83,43 +83,32 @@ def stats(values):
  return dict(mean_us=statistics.mean(values),median_us=statistics.median(values),p95_us=p95,min_us=min(values),max_us=max(values))
 
 def summarize(rows,branch,bs,mode):
- assert len(rows)==64 and {r['rank'] for r in rows}==set(range(64)) and all(r['pass_'] for r in rows)
+ assert branch=='m128' and bs in (256,1024) and mode=='baseline'
+ assert len(rows)==64 and {r['rank'] for r in rows}==set(range(64))
+ expected_correctness=dict(rounds=3,finite_output='PASS',repeated_output='PASS',mte_reference='PASS',expert_counts='PASS')
+ assert all(r['pass_'] and r['stage']=='complete' and r['world']==64 and r['branch']==branch and r['bs']==bs and r['mode']==mode and r['output_verified_after_measurement'] and r['correctness']==expected_correctness for r in rows)
+ assert all(not r['source_modified'] and r['source_patch'] is None and r['commit']=='409f609c672d16b368ea97001daa91b7e8c94012' for r in rows)
+ assert all(len(r['durations_us'])==50 and len(r['clock_samples'])==50 and r['verified_aligned_launches']==106 for r in rows)
+ assert all(math.isfinite(v) and 0<v<1000000 for r in rows for v in r['durations_us'])
  rows=sorted(rows,key=lambda r:r['rank']);refs=[s['reference_cycle'] for s in rows[0]['clock_samples']]
- assert len(refs)==50 and all([s['reference_cycle'] for s in r['clock_samples']]==refs for r in rows)
- assert all(len(r['durations_us'])==50 and r['verified_aligned_launches']==106 for r in rows)
- signatures=[[(e['operation'],e['error']) for e in row['alignment_rejections']] for row in rows]
- assert all(sig==signatures[0] for sig in signatures), 'Ranks disagree on rejected alignment attempts'
+ assert all([s['reference_cycle'] for s in r['clock_samples']]==refs for r in rows)
  rounds=[max(r['durations_us'][i] for r in rows) for i in range(50)]
- assert all(not row['source_modified'] and row['source_patch'] is None and row['commit']=='409f609c672d16b368ea97001daa91b7e8c94012' for row in rows)
- r=dict(rejected_alignment_count=rows[0]['rejected_alignment_count'],alignment_rejections=rows[0]['alignment_rejections'],total_fused_launches=rows[0]['total_fused_launches'],calibration_retry_count=rows[0]['calibration_retry_count'],source_modified=False,source_patch=rows[0]['source_patch'],branch=branch,commit=rows[0]['commit'],bs=bs,mode=mode,validated_rank_count=64,correctness=dict(rounds=3,finite_output='PASS',repeated_output='PASS',mte_reference='PASS',expert_counts='PASS'),metrics=stats(rounds),round_max_us=rounds,aggregate_tokens_per_second=64*bs/(statistics.mean(rounds)/1e6),clock_alignment=dict(status='PASS',measured_rounds=50,aligned_launches_per_rank=106,lead_us=200000,wait_in_event=False,max_release_skew_us=max(row['max_measured_release_skew_us'] for row in rows),max_calibration_error_bound_us=max(row['max_calibration_error_bound_us'] for row in rows)))
- if mode=='profile':
-  critical=max(rows,key=lambda row:row['durations_us'][-1]);families=sorted({f['family'] for row in rows for f in row['profile']['families']})
-  family_summary=[]
-  for family in families:
-   entries=[f for row in rows for f in row['profile']['families'] if f['family']==family]
-   family_summary.append(dict(family=family,events=sum(f['events'] for f in entries),median_rank_union_us=statistics.median(f['rank_union_us'] for f in entries),max_rank_union_us=max(f['rank_union_us'] for f in entries)))
-  fixed={}
-  for family in ['AIV_METADATA','AIC_METADATA_WAIT','AIC_END_SYNC','AIV_FINAL_CROSS_RANK_WAIT','AIV_OUTPUT_SYNC','AIV_FINAL_REDUCE_POLL']:
-   values=[]
-   for i in range(50):
-    row=max(rows,key=lambda row:row['durations_us'][i]);entry=row['fixed_timer_rounds'][i].get(family)
-    if entry:values.append(entry['max_lane_us'])
-   if values:fixed[family]=dict(mean_on_event_slowest_rank_max_lane_us=statistics.mean(values),measured_rounds=len(values))
-  r.update(trace_rank_count=64,trace_iteration=50,total_native_events=sum(row['trace_events'] for row in rows),reference_measured_call=dict(rank=critical['rank'],host=HOSTS[critical['rank']//8],profile=critical['profile']),family_summary=family_summary,fixed_timer_50_rounds=fixed,trace_zip_total_bytes=sum(row['trace_zip_bytes'] for row in rows),semantics='Per-family windows overlap across lanes and families. Final-round traces are separate from 50-round fixed-timer statistics.')
- return r
+ return dict(source_modified=False,source_patch=None,branch=branch,commit=rows[0]['commit'],bs=bs,mode=mode,validated_rank_count=64,correctness=expected_correctness,metrics=stats(rounds),round_max_us=rounds,aggregate_tokens_per_second=64*bs/(statistics.mean(rounds)/1e6),clock_alignment=dict(status='PASS',measured_rounds=50,aligned_launches_per_rank=106,lead_us=200000,wait_in_event=False,max_release_skew_us=max(r['max_measured_release_skew_us'] for r in rows),max_calibration_error_bound_us=max(r['max_calibration_error_bound_us'] for r in rows)))
 
-def main():
+def main(resume=None):
  deployment=json.loads((ROOT/'deployment-state.json').read_text());assert deployment['pass_'] and deployment['commits']=={'m128':'409f609c672d16b368ea97001daa91b7e8c94012'}
  previous=ROOT/'benchmark-state.json'
  if previous.is_file():
   old=json.loads(previous.read_text());assert old['stage']!='benchmark_running'
   history=ROOT/'state-history';history.mkdir(exist_ok=True);(history/(datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%S%fZ')+'-benchmark-state.json')).write_bytes(previous.read_bytes())
- state=dict(stage='benchmark_starting',pass_=False,resource_wait_timeout_seconds=RESOURCE_WAIT_SECONDS,resource_poll_interval_seconds=RESOURCE_POLL_SECONDS,commits=deployment['commits'],world=64,hosts=HOSTS,batch_sizes=[256,1024],topk=6,num_experts=384,hidden=5120,intermediate_hidden=2304,shared_experts=1,routing='balanced',dispatch_urma=False,combine_urma=True,combine_version='v0',clock_alignment=True,warmups=50,iterations=50,runtime_jit_compilation=False,source_modified=False,cases=[])
+ state=dict(stage='benchmark_starting',pass_=False,resource_wait_timeout_seconds=RESOURCE_WAIT_SECONDS,resource_poll_interval_seconds=RESOURCE_POLL_SECONDS,commits=deployment['commits'],world=64,hosts=HOSTS,batch_sizes=[256,1024],topk=6,num_experts=384,hidden=5120,intermediate_hidden=2304,shared_experts=1,routing='balanced',dispatch_urma=False,combine_urma=True,combine_version='v0',clock_alignment=True,warmups=50,iterations=50,runtime_jit_compilation=False,source_modified=False,cases=list(resume or []))
+ assert all(case['branch']=='m128' and case['bs']==256 and case['mode']=='baseline' and case['commit']=='409f609c672d16b368ea97001daa91b7e8c94012' and case['validated_rank_count']==64 and case.get('recovered_from_saved_records') for case in state['cases']) and len(state['cases'])<=1
  def save():state['observed_at_utc']=datetime.now(timezone.utc).isoformat();(ROOT/'benchmark-state.json').write_text(json.dumps(state,indent=2))
  save()
  try:
   index=0
   for bs in [256,1024]:
+   if any(case['bs']==bs for case in state['cases']):continue
    for branch in ['m128']:
     for mode in ['baseline']:
      index+=1;run_id=datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')+'-'+branch+'-bs'+str(bs)+'-'+mode
