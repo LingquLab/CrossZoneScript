@@ -1,4 +1,4 @@
-# Build a pinned runtime and either the isolated SGE probe or the full clock-aligned suite.
+# Build a pinned runtime and selected operator/probe/suite targets; never launch kernels.
 set -eo pipefail
 root=$1
 revision=$2
@@ -62,15 +62,22 @@ phase=dispatch-configure
 probe_options=()
 if [ "$build_mode" = nda-probe ]; then probe_options=(-DUBX_BUILD_NDA_PROBE=ON); fi
 clock_options=(-DUBX_BUILD_CLOCK_CALIBRATOR=OFF)
+hardware_tests=ON
+if [ "$build_mode" = operator ]; then hardware_tests=OFF; fi
 if [ "$build_mode" = full ] || [ "$build_mode" = nda-probe ]; then
  clock_options=(-DUBX_BUILD_CLOCK_CALIBRATOR=ON
   -DUBX_CLOCK_TILEXR_SOURCE="$clock_source" -DUBX_CLOCK_TILEXR_INSTALL="$clock_install")
 fi
 cmake -S "$root/source/dispatch/dispatch-release" -B "$root/dispatch-build" \
- -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF -DUBX_EP_SIZE=16 -DUBX_BUILD_HARDWARE_TESTS=ON \
+ -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF -DUBX_EP_SIZE=16 -DUBX_BUILD_HARDWARE_TESTS="$hardware_tests" \
  -DTILEXR_INSTALL="$root/runtime-install" -DUBX_EP16_EARLY_CQ_DIAGNOSTICS=OFF -DUBX_EP16_CQ_OBSERVER_DIAGNOSTICS=ON -DUBX_EP16_TAIL_DIAGNOSTICS="$tail_diagnostics" -DUBX_EP16_SQ_DIAGNOSTICS="$sq_diagnostics" "${clock_options[@]}" "${probe_options[@]}"
 phase=dispatch-build
-if [ "$build_mode" = nda-probe ]; then
+if [ "$build_mode" = operator ]; then
+ cmake --build "$root/dispatch-build" --target ubx_operator_head_kernel ubx_dispatch_host -j8
+ phase=operator-artifacts
+ readelf --wide --symbols "$root/dispatch-build/ubx_operator_head.o" | grep -w ubx_operator_full > "$root/operator-full-symbol.txt"
+ nm -D --defined-only "$root/dispatch-build/libubx_dispatch_host.so" | grep -w ubxOperatorFullLaunch > "$root/operator-full-host-symbol.txt"
+elif [ "$build_mode" = nda-probe ]; then
  cmake --build "$root/dispatch-build" --target ubx_nda_length_probe ubx_clock_calibrate ubx_clock_wait_kernel -j8
 elif [ "$build_mode" = full ]; then
  cmake --build "$root/dispatch-build" -j8
