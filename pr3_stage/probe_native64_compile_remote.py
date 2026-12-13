@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import re
+import signal
 import subprocess
 import time
 import uuid
@@ -36,7 +37,8 @@ def main():
     assert '9.2.1' in str(cann.resolve()),'selected target CANN changed'
     compiler=cann/'bin/bisheng';adv=cann/'aarch64-linux/asc/include/adv_api'
     assert compiler.is_file() and adv.is_dir()
-    root=Path('/home/c00996840/ai/DeepGEMM-Ascend')/('pr3-native64-urma-compile-20261213-'+uuid.uuid4().hex[:10])
+    # 复用已验证容器的专属可写结果挂载；这里只保存诊断副本，不部署或覆盖仓库。
+    root=Path('/run/pr3-out')/('pr3-native64-urma-compile-20261213-'+uuid.uuid4().hex[:10])
     root.mkdir(parents=True);(root/'tmp').mkdir()
     env=os.environ.copy();env.update(TMPDIR=str(root/'tmp'),XDG_CACHE_HOME=str(root/'cache'))
     fixed=root/'include/deep_gemm/ep64_dispatch/token_writer.hpp';fixed.parent.mkdir(parents=True)
@@ -63,15 +65,18 @@ def main():
         inc=([str(root/'include')] if patched else [])+[str(include),str(adv)]
         command=[str(compiler),*flags,*['-I'+v for v in inc],str(p),'-o',str(folder/'kernel.rel.o')]
         start=time.monotonic()
-        try:
-            result=subprocess.run(command,cwd=folder,env=env,stdin=subprocess.DEVNULL,capture_output=True,text=True,timeout=seconds)
-            (folder/'stdout.log').write_text(result.stdout);(folder/'stderr.log').write_text(result.stderr)
-            failures=[safe(l) for l in result.stderr.splitlines() if 'error:' in l or 'Error' in l]
-            row=dict(name=name,exit_code=result.returncode,elapsed_seconds=round(time.monotonic()-start,3),
-                errors=failures[:8],source_sha256=hashlib.sha256(source.encode()).hexdigest(),patched=patched,
-                object_exists=(folder/'kernel.rel.o').is_file())
-        except subprocess.TimeoutExpired:
-            row=dict(name=name,exit_code=124,elapsed_seconds=round(time.monotonic()-start,3),patched=patched,errors=['CPU compiler timeout'])
+        with (folder/'stdout.log').open('wb') as stdout,(folder/'stderr.log').open('wb') as stderr:
+            child=subprocess.Popen(command,cwd=folder,env=env,stdin=subprocess.DEVNULL,stdout=stdout,stderr=stderr,start_new_session=True)
+            try:code=child.wait(timeout=seconds)
+            except subprocess.TimeoutExpired:
+                os.killpg(child.pid,signal.SIGTERM)
+                try:child.wait(timeout=5)
+                except subprocess.TimeoutExpired:os.killpg(child.pid,signal.SIGKILL);child.wait(timeout=3)
+                code=124
+        failures=[safe(l) for l in (folder/'stderr.log').read_text(errors='replace').splitlines() if 'error:' in l or 'Error' in l]
+        row=dict(name=name,exit_code=code,elapsed_seconds=round(time.monotonic()-start,3),
+            errors=failures[:8],source_sha256=hashlib.sha256(source.encode()).hexdigest(),patched=patched,
+            object_exists=(folder/'kernel.rel.o').is_file())
         results.append(row);return row
     probe='#include <deep_gemm/ascend.hpp>\n#include <deep_gemm/ep64_dispatch/token_writer.hpp>\nextern "C" __global__ __aicore__ void writer_compile_probe() {}\n'
     baseline=compile_case('baseline-header',probe,False)
