@@ -13,19 +13,19 @@ for rank in range(16):
  if log.is_file():
   lines=[re.sub(r'[\x00-\x1f\x7f]',' ',v)[-260:] for v in log.read_text(errors='replace').splitlines()]
   relevant=[v for v in lines if re.search(r'validation|mismatch|failure|failed|exception|status|MEM arena|HostAgree',v,re.I)]
-  item['log']=list(dict.fromkeys(relevant[:2]+relevant[-4:]+lines[-2:]))
+  item['log']=list(dict.fromkeys(relevant[:1]+relevant[-2:]+lines[-1:]))
  result=folder/('rank'+str(rank)+'.jsonl')
  if result.is_file():
   rows=[json.loads(v) for v in result.read_text().splitlines()]
   if rows:
    row=rows[-1];item.update(round=row['round'],verified=row['verified'],elapsed=row['full_elapsed_us'])
-   item['bad_cores']=[v for v in row['cores'] if v['status']][:4]
-   item['bad_queues']=[{k:v[k] for k in ('core','local_queue','peer','status','requests','wqes','first','producer','completed','cq')} for v in row['queues'] if v['status'] or v['completed']!=v['producer']][:4]
+   item['bad_cores']=[{'core':v['core'],'status':v['status']} for v in row['cores'] if v['status']]
+   item['bad_queues']=[{k:v[k] for k in ('core','local_queue','peer','status','requests','wqes','first','producer','completed','cq')} for v in row['queues'] if v['status'] or v['completed']!=v['producer']][:1]
    item['receiver_status']=row['receiver_status']
  failure=folder/('rank'+str(rank)+'.jsonl.failure.json')
  if failure.is_file():
   snap=json.loads(failure.read_text());item['failure_rc']={k:v for k,v in snap.items() if k.endswith('_rc')}
-  item['receiver_words']=[{'receiver':i,'words':v} for i,v in enumerate(snap.get('receiver_words',[])) if any(v)][:3]
+  item['receiver_words']=[{'receiver':i,'words':v} for i,v in enumerate(snap.get('receiver_words',[])) if any(v)][:1]
  out['ranks'][str(rank)]=item
 value=json.dumps(out,separators=(',',':'));assert len(value.encode())<24000
 print(value)
