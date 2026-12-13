@@ -56,6 +56,17 @@ def run_node(i, shell, seconds, upload=None):
 def docker(script, feed=False):
     return shlex.join(["docker", "exec", *(["-i"] if feed else []), cfg["container"], "bash", "-lc", script])
 
+
+def observe_termination(command):
+    query = ["timeout", "8", "docker", "events", "--filter", "type=container",
+             "--filter", "container="+cfg["container"]]
+    for action in ("kill", "stop", "die", "oom", "restart"):
+        query.extend(["--filter", "event="+action])
+    query.extend(["--format", 'container_event={{.Action}} signal={{index .Actor.Attributes "signal"}} exit={{index .Actor.Attributes "exitCode"}}'])
+    return "\n".join(["started=$(date +%s)", "rc=0", command+" || rc=$?", 'if [ "$rc" -eq 143 ]; then',
+                      "query_rc=0", shlex.join(query)+' --since "$started" --until "$(( $(date +%s) + 1 ))" || query_rc=$?',
+                      'echo "container_event_query_rc=$query_rc"', "fi", 'exit "$rc"'])
+
 def many(fun):
     with concurrent.futures.ThreadPoolExecutor(len(hosts)) as pool:
         return list(pool.map(fun, range(len(hosts))))
@@ -361,7 +372,10 @@ def sample(kind, pct, bs, label=None, checkout=None, candidate_cache=None, kerne
         if kind!="check":
             command += "\n"+shlex.join([cfg["python"],"-c",COLLECT,output,kind,str(i),*map(str,bs)])
             command += "\n"+shlex.join(["find",output,"-type","f","(","-name","*timer.json","-o","-name","*timer.csv","-o","-name","msprof_*.json",")","-exec","gzip","-1","--","{}","+"])
-        return run_node(i,docker(command),2400)
+        launch_on_node = docker(command)
+        if cfg.get("observe_worker_termination"):
+            launch_on_node = observe_termination(launch_on_node)
+        return run_node(i,launch_on_node,2400)
     outputs = checked(tag,many(worker))
     if kind == "check" or (kind == "latency" and cfg.get("check_before_timing")):
         st["correctness"][label]={"reference":"DeepEP + grouped GEMMs", "ranks":len(hosts)*8,"bs":bs,"routing":routing}
