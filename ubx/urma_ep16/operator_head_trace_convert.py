@@ -15,6 +15,7 @@ STAGES = {
     11: 'doorbell_begin', 12: 'doorbell_end', 13: 'end',
     14: 'queue_prefetch_begin', 15: 'queue_prefetch_issued',
     16: 'queue_prefetch_wait_begin', 17: 'queue_prefetch_ready',
+    18: 'cq_poll_begin', 19: 'cq_observed', 20: 'cq_timeout', 21: 'cq_error', 22: 'cq_poll_end',
     32: 'histogram_begin', 33: 'histogram_end', 34: 'prefix_begin',
     35: 'prefix_end', 36: 'stable_begin', 37: 'stable_end',
 }
@@ -24,10 +25,13 @@ PHASES = (
     ('queue_prefetch', 14, 15), ('queue_prefetch_wait', 16, 17),
     ('histogram', 32, 33), ('prefix', 34, 35), ('stable_order', 36, 37),
 )
-NOTE = ('Final detailed round. Times in microseconds from each rank\'s first '
+NOTE = ('Last attempted round (full planning marks on the configured final round; '
+        'CQ/doorbell timestamps retained on earlier failure). Times in microseconds from each rank\'s first '
         'recorded point; rank clocks are not aligned across devices. Phase boundaries '
         'measure scalar issue times and include trace overhead. Async completion '
-        'stalls belong to the following synchronization; head excludes CQ drain.')
+        'stalls belong to the following synchronization; head ends at the last doorbell. '
+        'CQ is polled in the same kernel after that core submits both queues. '
+        'Observed completion latency is an upper bound; timeout/error has no bandwidth.')
 
 
 def convert_rank(path, rank):
@@ -51,8 +55,8 @@ def convert_rank(path, rank):
         events.append(dict(ph='M', name='thread_sort_index', pid=rank, tid=core,
                            args={'sort_index': core}))
 
-        def span(name, begin, end, **extra):
-            events.append(dict(ph='X', name=name, cat=transport, pid=rank, tid=core,
+        def span(name, begin, end, track=None, **extra):
+            events.append(dict(ph='X', name=name, cat=transport, pid=rank, tid=core if track is None else track,
                                ts=(begin['tick']-origin)/1000,
                                dur=(end['tick']-begin['tick'])/1000,
                                args=dict(common, **extra)))
@@ -78,6 +82,8 @@ def convert_rank(path, rank):
         encoded = {}
         published = {}
         doorbell = {}
+        db_points = {}
+        cq_starts = {}
         prepared = set()
         for point in points:
             stage, queue = point['stage'], point['queue']
@@ -100,16 +106,31 @@ def convert_rank(path, rank):
                 span('sq_publish', encoded.pop(queue), point, queue=queue, batch=point['amount'])
                 published[queue] = point
             elif stage == 11:
-                if queue not in prepared:
+                if queue not in prepared and queue in queue_ready:
                     span('queue_prepare', queue_ready[queue], point, queue=queue)
                 elif queue in published:
                     span('queue_state_publish', published[queue], point, queue=queue)
                 doorbell[queue] = point
+                db_points[queue] = point
             elif stage == 12:
                 span('doorbell', doorbell.pop(queue), point, queue=queue)
                 cursor = point
             elif stage == 13 and cursor is not None:
                 span('head_finish', cursor, point)
+            elif stage == 18:
+                cq_starts[queue] = point
+            elif stage in (19, 20, 21) and queue in db_points:
+                track = 128+core*2+queue % 2
+                events.append(dict(ph='M', name='thread_name', pid=rank, tid=track,
+                                   args={'name': f'core {core:02d} / slot {queue} / {transport} CQ'}))
+                begin = db_points[queue]
+                elapsed = (point['tick']-begin['tick'])/1000
+                fields = dict(queue=queue, bytes=begin['amount'], status=point['amount'],
+                              completed=stage == 19, observed_us=elapsed,
+                              GBps=begin['amount']/elapsed/1000 if stage == 19 and elapsed else None)
+                span('transfer_until_cq' if stage == 19 else STAGES[stage], begin, point, track=track, **fields)
+                if queue in cq_starts:
+                    span('cq_poll', cq_starts[queue], point, track=track, queue=queue)
     return events
 
 

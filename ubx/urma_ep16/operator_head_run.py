@@ -47,7 +47,7 @@ def main():
   script=REMOTE.replace('__ROOT__',shlex.quote(root)).replace('__TRIAL__',trial)
   run=call(['bash','-s'],script.encode())
   Path('operator-head-'+trial+'.green.log').write_bytes(run.stdout+run.stderr)
- query=r'''import hashlib,json,pathlib,re
+ query=r'''import hashlib,json,pathlib,re,importlib.util,statistics
 root=pathlib.Path('__ROOT__');run=root/'operator-head-__TRIAL__';p=run/'summary.json'
 out={'evidence':str(run)}
 if p.exists():
@@ -66,16 +66,20 @@ else:
   if hits:logs[str(f.relative_to(root))]=list(dict.fromkeys(hits[:4]+hits[-3:]))
  out['logs']=dict(list(logs.items())[:17])
  out['round_records']={str(f.relative_to(run)):len(f.read_text().splitlines()) for f in run.rglob('rank*.jsonl') if 'trace' not in f.name}
+ spec=importlib.util.spec_from_file_location('head_report',root/'source/dispatch/dispatch-release/tests/hardware/run_operator_head.py')
+ report=importlib.util.module_from_spec(spec);spec.loader.exec_module(report)
+ latest={}
+ for f in sorted(run.glob('groups4-bs512/rank*.jsonl.cq.jsonl')):
+  lines=f.read_text().splitlines()
+  if lines:latest[f.stem]=report.completion_round(json.loads(lines[-1]))
+ out['last_attempt_completion']={'scope':'last attempted round; not a steady-state performance baseline','rank_count':len(latest),'transports':{}}
+ for name in ('urma','rdma','all'):
+  values=[r[name] for r in latest.values()];valid=[r for r in values if r['transfer_us'] is not None]
+  out['last_attempt_completion']['transports'][name]={'completed_ranks':len(valid),'active_queues':sum(r['active_queues'] for r in values),'completed_queues':sum(r['completed_queues'] for r in values),'failed_queues':sum(r['failed_queues'] for r in values),'mean_rank_bytes':statistics.mean(r['bytes'] for r in values) if values else None,'completed_rank_latency_us':report.stats([r['transfer_us'] for r in valid]) if valid else None,'mean_completed_rank_GBps':statistics.mean(r['GBps'] for r in valid) if valid else None}
  out['failure_samples']=[]
  for f in sorted(run.rglob('rank0.jsonl.failure.json')):
   d=json.loads(f.read_text());out['failure_samples'].append(dict(file=str(f.relative_to(run)),phase=d['phase'],rank=d['rank'],round=d['round'],core_words=d['core_words'][:2]+d['core_words'][-1:],queue_words=d['queue_words'][:6]+d['queue_words'][-2:]))
- out['rdma_debug']=[]
- for f in sorted(run.rglob('*.rdma-debug.json')):
-  rows=json.loads(f.read_text());bad=[r for r in rows if r['status']];different=[r for r in rows if r['used']!=r['expected']]
-  entry={'file':str(f.relative_to(run)),'failed':len(bad),'view_mismatches':len(different)}
-  if len(out['rdma_debug'])<2:
-   entry['samples']=(different[:1] or bad[:1])
-  out['rdma_debug'].append(entry)
+ out['trace_files']={str(f.relative_to(run)):{'bytes':f.stat().st_size} for f in run.rglob('*.jsonl.trace.jsonl')}
 
 print(json.dumps(out))
 '''
