@@ -22,6 +22,19 @@ NATIVE={
 NATIVE_MTE={'dispatch':'ep32-perf-dispatch-mte-A1-3c9b4ef387',
     'no-combine':'ep32-perf-no-combine-mte-A1-293702aeb0'}
 
+
+def verify_saved_identity(row,config,mode,transport):
+    """旧摘要未保存transport时，必须由原窗口配置证明，不猜测默认值。"""
+    assert row['status']=='PASS' and row['cleanup_confirmed'] and row['op_mode']==mode
+    assert config['mode']==mode and config['transport']==transport and config['backend']=='tilexr'
+    if 'transport' in row:assert row['transport']==config['transport']
+    assert row['control_dir']==config['control'] and config['batches']==[1024]
+    assert row['candidate']==config['candidate']==CANDIDATE
+    assert row['worker_sha256']==config['worker_sha256']==WORKER_SHA
+    assert config['dispatch_urma_write'] is True
+    return config['transport']
+
+
 REMOTE='''import json,math,types
 from pathlib import Path
 measure=types.ModuleType('stream_measurement')
@@ -75,15 +88,18 @@ def collect(output):
     raw=json.loads((runs/'pr3-pod2-raw-urma-phase-capability-20261213/1/execution/raw-phase-capability-summary.json').read_text(encoding='utf-8'))
     assert raw['status']=='PASS' and raw['cleanup_confirmed'] and raw['full_native_mte_output_match']
     assert raw['candidate']==CANDIDATE and raw['worker_sha256']==PHASE_WORKER_SHA and len(raw['cases'])==14
+    assert raw['transport']=='urma6'
     windows=[dict(control_dir=raw['control_dir'],worker_sha256=PHASE_WORKER_SHA,case_count=14,
         cases=[(p['mode'],128) for p in PLAN],transport='urma6',phase_trace=True,
         source_task='pr3-pod2-raw-urma-phase-capability-20261213/1')]
     for iteration,mode,transport in ((1,'dispatch','mte'),(2,'no-combine','mte'),(4,'dispatch-combine','urma6')):
-        row=json.loads((runs/f'pr3-pod2-sized-dispatch-stage-isolation-20261213/{iteration}/execution/sized-stage-summary.json').read_text(encoding='utf-8'))
-        assert row['status']=='PASS' and row['cleanup_confirmed'] and row['op_mode']==mode and row['transport']==transport
-        assert row['candidate']==CANDIDATE and row['worker_sha256']==WORKER_SHA
+        execution=runs/f'pr3-pod2-sized-dispatch-stage-isolation-20261213/{iteration}/execution'
+        row=json.loads((execution/'sized-stage-summary.json').read_text(encoding='utf-8'))
+        config=json.loads((execution/mode/'active-window.json').read_text(encoding='utf-8'))
+        verified_transport=verify_saved_identity(row,config,mode,transport)
         windows.append(dict(control_dir=row['control_dir'],worker_sha256=WORKER_SHA,case_count=2,
-            cases=[(mode,1024)],transport=transport,phase_trace=False,
+            cases=[(mode,1024)],transport=verified_transport,phase_trace=False,
+            transport_evidence=f'{mode}/active-window.json',
             source_task=f'pr3-pod2-sized-dispatch-stage-isolation-20261213/{iteration}'))
     source=(runs/'pr3-pod2-full-mte-native-A1-20261212/1/execution/script.py').read_text(encoding='utf-8')
     assert hashlib.sha256(source.encode()).hexdigest()=='62035c2f41045a00e7d3bf7b7ac16928306feb71bc475560cba41ee51ac1e847'
