@@ -57,10 +57,18 @@ def main():
     assert config.get('deadline_epoch',DEADLINE)==DEADLINE
     assert config.get('enable_phase',False) is True,'phase stays disabled unless enable_phase=true'
     output=args.args_file.resolve().parent;runs=Path.cwd()/'runs'
-    previous=json.loads((runs/'pr3-pod2-sized-urma-full-probe-20261213/4/execution/sized-urma-full-summary.json').read_text(encoding='utf-8'))
-    assert previous['status']=='PASS' and previous['transport']=='urma6p2' and previous['batches']==[32,64,128,256,512,1024]
-    assert previous['cleanup_confirmed'] and previous['native_mte_output_sha256_match'] and previous['candidate']==CANDIDATE and previous['sdk_commit']==SDK_COMMIT
-    assert previous['world_size']==32 and previous['worker_sha256']=='bd90ee2726ef89a03720dd96750786df8573554ef2c034ec2ac526bca3606ac4'
+    covered=[]
+    for iteration in (1,2):
+        previous=json.loads((runs/f'pr3-pod2-sized-urma-full-probe-20261213/{iteration}/execution/sized-urma-full-summary.json').read_text(encoding='utf-8'))
+        assert previous['status']=='PASS' and previous['transport']=='urma6' and previous['cleanup_confirmed']
+        assert previous['native_mte_output_sha256_match'] and previous['candidate']==CANDIDATE and previous['sdk_commit']==SDK_COMMIT
+        assert previous['world_size']==32 and previous['worker_sha256']=='bd90ee2726ef89a03720dd96750786df8573554ef2c034ec2ac526bca3606ac4'
+        covered.extend(previous.get('batches',[previous.get('bs')]))
+    assert sorted(covered)==[32,64,128,256,512,1024]
+    # 6+2失败独立保留；仅确认其拥有的运行器已返回，当前空闲再由控制器六次复核。
+    stopped=json.loads((runs/'pr3-pod2-sized-urma-full-probe-20261213/4/execution/R1/nodes.json').read_text(encoding='utf-8'))['nodes']
+    assert len(stopped)==4 and all(n['status']=='FAIL' and n['exit_code']==1 for n in stopped)
+    assert all(all(v=='idle' for v in n['occupancy_after'].values()) for n in stopped)
     source=(runs/'pr3-pod2-dispatch-mte-pair-20261213/1/execution/script.py').read_text(encoding='utf-8')
     assert hashlib.sha256(source.encode()).hexdigest()==TEMPLATE_SHA
     worker=Path(__file__).with_name('pod2_raw_phase_worker.py').read_text(encoding='utf-8');assert hashlib.sha256(worker.encode()).hexdigest()==WORKER_SHA
