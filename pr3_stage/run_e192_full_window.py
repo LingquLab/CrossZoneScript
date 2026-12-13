@@ -18,12 +18,15 @@ ORDER=[('native','A1'),('tilexr','B1'),('tilexr','B2'),('native','A2')]
 
 def main():
     p=argparse.ArgumentParser(description=__doc__)
-    p.add_argument('--args-file',type=Path,required=True,help='显式JSON：backend默认native，trial默认A1，transport默认mte，可选urma6/urma6p2；window_seconds默认1800、600～1800；preflight_only默认false；reference_iteration默认null，B1/B2/A2须引用同profile已通过Native A1。固定65–68/E192/full六BS/T0,T1/C1/at-first/phase0；仅一窗，失败不重试。实际启动前必须确认E192 no-combine第4轮PASS/cleanup；CPU预检不等待或访问设备。')
+    p.add_argument('--args-file',type=Path,required=True,help='显式JSON：backend默认native，trial默认A1，transport默认mte，可选urma6/urma6p2；window_seconds默认1800、600～1800；preflight_only默认false；reference_iteration默认null，B1/B2/A2须引用同profile已通过Native A1；prerequisite_stage_iteration默认4，可选4/no-combine或5/no-dispatch，实际启动前须对应整组PASS/cleanup。固定65–68/E192/full六BS/T0,T1/C1/at-first/phase0；仅一窗，失败不重试。CPU预检不等待或访问设备。')
     args=p.parse_args();config=json.loads(args.args_file.read_text(encoding='utf-8'))
-    assert set(config)<=set(('backend','trial','transport','window_seconds','preflight_only','reference_iteration'))
+    assert set(config)<=set(('backend','trial','transport','window_seconds','preflight_only','reference_iteration','prerequisite_stage_iteration'))
     backend=config.get('backend','native');trial=config.get('trial','A1');transport=config.get('transport','mte');seconds=config.get('window_seconds',1800)
     assert (backend,trial) in ORDER and transport in ('mte','urma6','urma6p2')
     assert type(seconds) is int and 600<=seconds<=1800
+    prerequisite=config.get('prerequisite_stage_iteration',4)
+    assert type(prerequisite) is int and prerequisite in (4,5)
+    prerequisite_mode={4:'no-combine',5:'no-dispatch'}[prerequisite]
     output=args.args_file.resolve().parent;runs=Path.cwd()/'runs'
     assets=runs/'pr3-pod2-e192-full-assets-20261213/4/execution'
     proof=json.loads((assets/'e192-full-assets-proof.json').read_text(encoding='utf-8'))
@@ -59,7 +62,7 @@ def main():
     plan=dict(world_size=32,num_experts=192,experts_per_rank=6,op_mode='full',backend=backend,trial=trial,transport=transport,
         batches=BATCHES,timer_order=[1,0] if trial in ('B2','A2') else [0,1],clock=1,align_mode='at-first',phase_trace=False,
         warmups=10,iterations=30,candidate=CANDIDATE,worker_sha256=FULL_SHA,window_seconds=seconds,
-        reference_iteration=iteration,full_order=proof['full_order'],formal_abba_completed=False)
+        reference_iteration=iteration,prerequisite_stage_iteration=prerequisite,full_order=proof['full_order'],formal_abba_completed=False)
     (output/'e192-full-plan.json').write_text(json.dumps(plan,indent=2)+'\n',encoding='utf-8')
     summary_keys=sorted({k.arg for n in ast.walk(ast.parse(controller)) if isinstance(n,ast.Call) and isinstance(n.func,ast.Name) and n.func.id=='dict' for k in n.keywords if k.arg})
     if config.get('preflight_only',False):
@@ -67,9 +70,9 @@ def main():
             host_commands_run=False,plan=plan,controller_summary_fields=summary_keys,
             raw_samples_aggregation='另用e192_full_records合并每侧两窗原始采样，不平均分位数')),flush=True)
         return
-    current=json.loads((runs/'pr3-pod2-e192-stage-pair-20261213/4/execution/e192-stage-pair-summary.json').read_text(encoding='utf-8'))
+    current=json.loads((runs/f'pr3-pod2-e192-stage-pair-20261213/{prerequisite}/execution/e192-stage-pair-summary.json').read_text(encoding='utf-8'))
     assert current['status']=='PASS' and current['cleanup_confirmed'] and current['num_experts']==192 and current['paired_timer_cases']==12
-    assert current['op_mode']=='no-combine' and current['transport']=='mte' and current['batches']==BATCHES
+    assert current['op_mode']==prerequisite_mode and current['transport']=='mte' and current['batches']==BATCHES
     check_prelaunch_resources(payload,output)
     status_path=output/'e192-full-state.json'
     status_path.write_text(json.dumps(dict(stage='STARTING_WINDOW',plan=plan,npu_launch_confirmed=None))+'\n',encoding='utf-8')
