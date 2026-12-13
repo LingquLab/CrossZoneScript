@@ -72,6 +72,60 @@ def accumulate(core_rows, events, durations, coverage, first_row_by_block):
         coverage[kind]["outside_named_spans"] += b - a - covered
 
 
+def first_rows(rows):
+    first = {}
+    for sequence in rows.values():
+        for start, _, block in sequence:
+            first[block] = min(start, first.get(block, start))
+    return first
+
+
+def rank_tail(rows, events, parent_lane=None):
+    assert set(rows) == set(range(32))
+    first = first_rows(rows)
+    last = {core: max(end for _, end, _ in sequence) for core, sequence in rows.items()}
+    tail = min(core for core, end in last.items() if end == max(last.values()))
+    def metrics(core):
+        durations = defaultdict(list)
+        coverage = defaultdict(Counter)
+        accumulate(rows[core], events[core], durations, coverage, first)
+        cross = sum(durations["cross_block_gap"])
+        ready = sum(durations["cross_gap_after_observed_ready"])
+        busy = coverage["cross_gap_after_observed_ready"]
+        send = sum(durations["submit"])
+        same = sum(durations["same_block_gap"])
+        lead = min(start for start, _, _ in rows[core]) - min(first.values())
+        finish = last[core] - min(first.values())
+        assert finish == lead + send + same + cross
+        return dict(rank_first_to_last_submit=finish, rank_first_to_lane_first_submit=lead,
+                    row_submit=send, same_block_gap=same, cross_block_gap=cross,
+                    cross_gap_after_observed_ready=ready, ready_gap_routed_credit=busy["routed_gmm2_credit"],
+                    ready_gap_shared_credit=busy["shared_gmm2_credit"], ready_gap_poll=busy["scheduler_poll_span"],
+                    ready_gap_outside_named=busy["outside_named_spans"])
+    result = dict(lane=tail, latest=metrics(tail))
+    if parent_lane is not None:
+        result["parent_lane"] = metrics(parent_lane) if parent_lane != tail else result["latest"]
+    return result
+
+
+def slow_senders(node, folders):
+    assert len(folders) == 2
+    cases = {}
+    for tag, folder in folders.items():
+        cases[tag], = Path(folder).glob("case*_bs64_shared1")
+    ranks = {}
+    for rank in range(8 * node, 8 * node + 8):
+        tails = {}
+        parent_lane = None
+        for tag, case in cases.items():
+            path = case / f"rank{rank:04d}_timer.csv.gz"
+            rows, events = scan_rank(path if path.exists() else path.with_suffix(""), rank)
+            tails[tag] = rank_tail(rows, events, parent_lane)
+            parent_lane = tails[tag]["lane"]
+        ranks[rank] = tails
+    return ranks
+
+
 def node_report(node, folders):
     report = {}
     for tag, folder in folders.items():
@@ -83,10 +137,7 @@ def node_report(node, folders):
             path = case / f"rank{rank:04d}_timer.csv.gz"
             rows, events = scan_rank(path if path.exists() else path.with_suffix(""), rank)
             assert set(rows) == set(range(32))
-            first_row_by_block = {}
-            for sequence in rows.values():
-                for start, _, block in sequence:
-                    first_row_by_block[block] = min(start, first_row_by_block.get(block, start))
+            first_row_by_block = first_rows(rows)
             for core, sequence in rows.items():
                 accumulate(sequence, events[core], durations, coverage, first_row_by_block)
                 prefetch_count += sum(name == "prefetch_submit" for _, _, name in events[core])
@@ -127,4 +178,5 @@ def summarize(nodes, tag, prefetch_enabled):
 
 
 if __name__ == "__main__":
-    print(json.dumps(node_report(int(sys.argv[1]), json.loads(sys.argv[2])), separators=(",", ":")))
+    collect = slow_senders if sys.argv[3:] == ["--rank-tail"] else node_report
+    print(json.dumps(collect(int(sys.argv[1]), json.loads(sys.argv[2])), separators=(",", ":")))
