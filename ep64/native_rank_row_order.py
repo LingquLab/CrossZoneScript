@@ -2,6 +2,7 @@
 import argparse
 import json
 import os
+import re
 import shlex
 import sys
 import time
@@ -136,6 +137,78 @@ def watch_senders(directory):
     return result
 
 
+def recover_parent_and_workers(directory):
+    from last_block_v0_sentinel import RUN as archive, SHA as archive_sha, NATIVE
+    from reduce_stage_pairs import read_node
+    roots = Path(os.environ["LOCALAPPDATA"])/"MegaMoEBridge"/"runs"
+    tasks = directory.parents[2]
+    previous = tasks/"ep64-last-block-512-and-native-2900fc8"/"1"/"execution"
+    plan = read(previous/(archive+".json"))
+    base_state = read(roots/archive/"state.json")
+    assert (plan["run"],plan["candidate"],plan["control_build"]["revision"],plan["base"]) == (archive,archive_sha,NATIVE,tail.BASE)
+    assert (base_state["candidate"],base_state["base"]) == (archive_sha,tail.BASE)
+    assert base_state["correctness"][tail.N] == dict(reference="DeepEP + grouped GEMMs",ranks=64,bs=[64,128],routing="balanced")
+    report = dict(parent_trace_archive=archive,parent=NATIVE,parent_bs128=sender_times(previous,plan,base_state)[tail.N])
+    current = read(tasks/("ep64-"+RUN)/"1"/"execution"/(RUN+".json"))
+    assert (current["candidate"],current["base"],current["aligned_split_revision"]) == (SHA,tail.BASE,split.SHA)
+    assert all(current[k]==plan[k] for k in ("nodes","container","python"))
+    state = read(roots/RUN/"state.json")
+    assert (state["candidate"],state["base"]) == (SHA,tail.BASE)
+    cases = {case["kind"]+"-"+case["label"] for case in current["comparison"]}
+    failed = {k.removeprefix("failed:"):v for k,v in state.get("failures",{}).items()}
+    assert failed.keys() <= cases and {"timer-"+LABEL,"timer-"+tail.N} <= failed.keys()
+    # Read only terminal case directories. The outer job can still be collecting the other routes.
+    probe = """import json,sys
+from pathlib import Path
+node=int(sys.argv[1])
+root=Path(sys.argv[2])
+out={}
+for tag in sys.argv[3:]:
+    files=set()
+    for folder in (root/tag).glob('case*_bs128_shared1'):
+        files.update(p.name.removesuffix('.gz') for p in folder.glob('rank*') if p.is_file() and p.stat().st_size)
+    out[tag]={kind:sum(f'rank{r:04d}_{kind}' in files for r in range(8*node,8*node+8)) for kind in ('timer.csv','timer.json','msprof.csv','clock_samples.json')}
+print(json.dumps(out))"""
+    import resume
+    samples = {}
+    resume.client = None
+    try:
+        for node in range(8):
+            command = shlex.join(["nice","-n","19",plan["python"],"-c",probe,str(node),"/tmp/dg-"+RUN,*sorted(failed)])
+            try:
+                samples[node], = read_node(resume,node,command)
+            except (OSError,EOFError,RuntimeError) as exc:
+                samples[node] = {tag:{"read_error":type(exc).__name__} for tag in failed}
+    finally:
+        if resume.client is not None:
+            resume.client.close()
+    report.update(run=RUN,candidate=SHA,workers={},bs128=tail.report(state,[128]),rank_files={})
+    for tag,workers in failed.items():
+        report["rank_files"][tag] = {node:samples[node][tag] for node in samples}
+        groups = {}
+        for w in workers:
+            node=w["node"]
+            path=roots/RUN/(tag+"-"+str(node)+".log")
+            log=sample_log(path)
+            text=""
+            if path.is_file():
+                with path.open("rb") as stream:
+                    stream.seek(max(0,path.stat().st_size-8192))
+                    text=stream.read().decode("utf-8",errors="replace")
+            group = dict(rc=w["rc"],phase=log.get("phase",{}),signals=log.get("signals",[]),codes=log.get("codes",[]),
+                         diagnostics=log.get("diagnostics",[]),
+                         container_query_rc=re.findall(r"(?m)^container_event_query_rc=(\d+)\s*$",text),
+                         container_events=re.findall(r"(?m)^container_event=(kill|stop|die|oom|restart) signal=(\w*) exit=(\d*)\s*$",text)[:8])
+            groups.setdefault(json.dumps(group,sort_keys=True),[]).append(node)
+        report["workers"][tag]=[dict(nodes=nodes,**json.loads(key)) for key,nodes in groups.items()]
+    path=roots/(RUN+"-bs64")/"state.json"
+    if path.is_file():
+        small=read(path)
+        assert (small["candidate"],small["base"])==(SHA,tail.BASE)
+        report["bs64"]=tail.report(small,[64])
+    return report
+
+
 def main(directory):
     previous = "ep64-r34-r35-and-fixed-split-after-r33"
     loc = directory.parents[2]/previous/"1"/"execution"
@@ -170,7 +243,10 @@ if __name__ == "__main__":
     p = argparse.ArgumentParser()
     p.add_argument("--args-file",type=Path,required=True)
     args = p.parse_args()
-    if read(args.args_file).get("watch_senders") is True:
+    request = read(args.args_file)
+    if request.get("recover_parent_and_workers") is True:
+        print(json.dumps(recover_parent_and_workers(args.args_file.parent),separators=(",",":")))
+    elif request.get("watch_senders") is True:
         print(json.dumps(watch_senders(args.args_file.parent),separators=(",",":")))
     else:
         main(args.args_file.parent)
