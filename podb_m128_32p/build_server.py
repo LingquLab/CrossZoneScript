@@ -16,20 +16,25 @@ def main():
         manifest=json.loads((snapshot/'source-manifest.json').read_text());assert manifest['commit']==COMMIT
         for path,digest in manifest['files'].items():assert sha(snapshot/path)==digest,path
         origin=json.loads((ROOT/'reused-host-input.json').read_text());native=next((snapshot/'deep_gemm').glob('_C*.so'))
-        assert sha(native)==origin['native_sha256'];r.update(host_extension_reused=False,original_host_extension_sha256=sha(native),target_cann=str(CANN))
+        previous=json.loads((ROOT/'prepare-result.json').read_text()) if (ROOT/'prepare-result.json').is_file() else {}
+        reused=(previous.get('commit')==COMMIT and previous.get('target_cann')==str(CANN) and previous.get('native_sha256')==sha(native))
+        assert reused or sha(native)==origin['native_sha256'],'Unexpected Host extension bytes'
+        r.update(host_extension_reused=reused,original_host_extension_sha256=origin['native_sha256'],target_cann=str(CANN))
         cxx=CANN/'tools/hcc/bin/aarch64-target-linux-gnu-g++'
         env=dict(os.environ,CPATH='/usr/include',CXX=str(cxx),MAX_JOBS='4',DG_USE_LOCAL_VERSION='0',PYTHONDONTWRITEBYTECODE='1')
         runtime=subprocess.check_output([str(cxx),'-print-file-name=libstdc++.so.6'],text=True).strip()
         env['LD_LIBRARY_PATH']=str(Path(runtime).resolve().parent)+':'+env.get('LD_LIBRARY_PATH','')
         r['stage']='host_extension_build'
-        with (task/'host-build.log').open('w') as log:
-            p=subprocess.run([__import__('sys').executable,'setup.py','build_ext','--inplace','--force'],cwd=snapshot,env=env,stdout=log,stderr=subprocess.STDOUT,timeout=500)
-        assert p.returncode==0,'Host extension build failed: '+str(task/'host-build.log')
+        if not reused:
+            with (task/'host-build.log').open('w') as log:
+                p=subprocess.run([__import__('sys').executable,'setup.py','build_ext','--inplace','--force'],cwd=snapshot,env=env,stdout=log,stderr=subprocess.STDOUT,timeout=500)
+            assert p.returncode==0,'Host extension build failed: '+str(task/'host-build.log')
         r['native_sha256']=sha(next((snapshot/'deep_gemm').glob('_C*.so')))
         with (task/'native-key-build.log').open('w') as log:
-            p=subprocess.run([str(cxx),'-std=c++20','-shared','-fPIC','-I'+str(snapshot/'third-party/deep-jit/include'),str(ROOT/'native_key.cpp'),'-ldl','-o',str(task/'native-key.so')],env=env,stdout=log,stderr=subprocess.STDOUT,timeout=60)
+            p=subprocess.run([str(cxx),'-std=c++20','-shared','-fPIC','-I'+str(snapshot/'third-party/deep-jit/include'),str(ROOT/'native_key.cpp'),'-Wl,-rpath,'+str(Path(runtime).resolve().parent),'-ldl','-o',str(task/'native-key.so')],env=env,stdout=log,stderr=subprocess.STDOUT,timeout=60)
         assert p.returncode==0,'Native cache-key verifier build failed'
         r['stage']='offline_device_compile';ready=prepare(task,CANN)
+        r['stage']='native_cache_key_verification'
         native_key=ctypes.CDLL(str(task/'native-key.so')).native_key;native_key.argtypes=[ctypes.c_char_p]*7;native_key.restype=ctypes.c_char_p
         for entry in ready['entries']:
             folder=task/'jit/cache'/entry['entry'];meta=json.loads((folder/'meta.json').read_text());cf,lf=cache_tools.flags(meta['compiler_options'])
