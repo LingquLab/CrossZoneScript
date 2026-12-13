@@ -1,0 +1,125 @@
+"""64p恢复排队：每窗六BS×T0/T1，64卡持续空闲后启动，窗口结束即返回进度。"""
+import argparse
+import ast
+import contextlib
+import hashlib
+import json
+from pathlib import Path
+import sys
+import time
+
+from bootstrap_ports import adapt_controller as safe_bootstrap_controller
+from run_urma_stage_performance import add_prelaunch_diagnostics
+
+CANDIDATE='718e93f0fdfb5ff2d759bb2463849f94593a6a0a'
+WORKER_SHA='bd90ee2726ef89a03720dd96750786df8573554ef2c034ec2ac526bca3606ac4'
+SOURCE_SHA='6b073942633cead9198f6f639f1e4ddce855fd1cc29449138c0262232153d17a'
+BASE_SHA='62035c2f41045a00e7d3bf7b7ac16928306feb71bc475560cba41ee51ac1e847'
+BATCHES=[32,64,128,256,512,1024]
+
+
+def literal_assignments(source):
+    return {n.targets[0].id:ast.literal_eval(n.value) for n in ast.parse(source).body
+        if isinstance(n,ast.Assign) and len(n.targets)==1 and isinstance(n.targets[0],ast.Name)
+        and isinstance(n.value,ast.Constant) and isinstance(n.value.value,str)}
+
+
+def adapt_controller(source):
+    changes=[('DEADLINE=1797105000','DEADLINE=QUEUE_DEADLINE'),
+        ('stable=0;poll=0;deadline=time.monotonic()+120',
+         "stable=0;poll=0;deadline=time.monotonic()+requested['queue_wait_seconds']"),
+        ('timeout=1080)','timeout=WINDOW_SECONDS+360)')]
+    for old,new in changes:
+        assert source.count(old)==1,old
+        source=source.replace(old,new)
+    marker="        (output/'active-window.json').write_text(json.dumps(config,indent=2)+'\\n')"
+    assert source.count(marker)==1
+    source=source.replace(marker,marker+"\n        QUEUE_STATUS('STARTING_WINDOW',config)")
+    return safe_bootstrap_controller(source,12)
+
+
+def adapt_host(source):
+    old="seconds=min(900,int(CONFIG['deadline_epoch']-time.time())-60)"
+    assert source.count(old)==1
+    source=source.replace(old,"seconds=min(CONFIG['window_seconds'],int(CONFIG['deadline_epoch']-time.time())-60)")
+    return add_prelaunch_diagnostics(source)
+
+
+def main():
+    parser=argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--args-file',type=Path,required=True,help='显式JSON：backend必填native/tilexr；transport默认urma6，可选urma6p2；trial默认A1；固定六BS/T0/T1/C1、MTE Dispatch、phase关闭；queue_wait_seconds默认14400，空闲等待上限4小时；window_seconds默认1800；preflight_only默认false；reference_iteration默认null，后续同profile窗口须引用已通过A1')
+    args=parser.parse_args();config=json.loads(args.args_file.read_text(encoding='utf-8'))
+    backend=config['backend'];transport=config.get('transport','urma6');trial=config.get('trial','A1')
+    assert backend in ('native','tilexr') and transport in ('urma6','urma6p2')
+    assert (backend,trial) in (('native','A1'),('tilexr','B1'),('tilexr','B2'),('native','A2'))
+    wait=config.get('queue_wait_seconds',14400);seconds=config.get('window_seconds',1800)
+    assert type(wait) is int and 120<=wait<=14400
+    assert type(seconds) is int and 600<=seconds<=1800
+    output=args.args_file.resolve().parent;runs=Path.cwd()/'runs'
+    previous=runs/'pr3-green64-full-main-matrix-20261213/3/execution/script.py'
+    source=previous.read_text(encoding='utf-8');assert hashlib.sha256(source.encode()).hexdigest()==SOURCE_SHA
+    saved=literal_assignments(source)
+    base=(runs/'pr3-pod2-full-mte-native-A1-20261212/1/execution/script.py').read_text(encoding='utf-8')
+    assert hashlib.sha256(base.encode()).hexdigest()==BASE_SHA
+    payload=next(ast.literal_eval(n.value) for n in ast.parse(base).body if isinstance(n,ast.Assign)
+        and any(isinstance(t,ast.Name) and t.id=='PAYLOAD' for t in n.targets))
+    assert hashlib.sha256(payload['worker'].encode()).hexdigest()==WORKER_SHA
+    validation=json.loads((runs/'pr3-green64-full-bs32-clock1-validation-20261213/2/execution/green64-bs32-validation.json').read_text(encoding='utf-8'))
+    assert validation['status']=='PASS' and validation['native_tilexr_sha256_match'] and validation['candidate']==CANDIDATE
+    assert len(validation['stages'])==2 and all(s['all_nodes_cleanup_confirmed'] for s in validation['stages'])
+    # 原MTE失败窗口不重放；本入口仅恢复尚未执行的两个URMA Combine profile。
+    payload['host']=adapt_host(saved['HOST_CODE']);payload['resource']=saved['RESOURCE_CODE']
+    controller=adapt_controller(saved['CONTROLLER'])
+    compile(payload['host'],'queued64-host','exec');compile(controller,'queued64-controller','exec')
+    reference=None
+    if trial!='A1':
+        iteration=config['reference_iteration'];assert type(iteration) is int and iteration>0
+        reference=json.loads((runs/f'pr3-green64-resumed-full-20261213/{iteration}/execution/queued64-full-summary.json').read_text(encoding='utf-8'))
+        assert reference['status']=='PASS' and reference['transport']==transport and reference['trial']=='A1'
+        assert reference['candidate']==CANDIDATE and reference['worker_sha256']==WORKER_SHA
+        assert reference['all_nodes_cleanup_confirmed'] and len(reference['cases'])==12
+    plan=dict(backend=backend,transport=transport,trial=trial,batches=BATCHES,timer_cases=12,
+        world_size=64,hosts=['7.248.102.'+str(i) for i in range(57,65)],devices_per_host=list(range(8)),
+        queue_wait_seconds=wait,window_seconds=seconds,clock=1,align_mode='at-first',lead_us=200000,
+        warmups=10,iterations_per_side_per_case=30,dispatch_urma_write=False,phase_trace=False,
+        candidate=CANDIDATE,worker_sha256=WORKER_SHA,prior_failed_mte_window_preserved=True)
+    (output/'queued64-plan.json').write_text(json.dumps(plan,indent=2)+'\n',encoding='utf-8')
+    if config.get('preflight_only',False):
+        print(json.dumps(dict(status='PASS',purpose='64p-queue-preflight',plan=plan,
+            npu_workloads_started=False,host_commands_run=False,host_adaptation='PASS',controller_adaptation='PASS')),flush=True)
+        return
+    snapshot=runs/'pr3-verified32-standalone-image-backup-20261212/1/execution/source/deepgemm_green64';sys.path.insert(0,str(snapshot))
+    requested=dict(backend=backend,transport=transport,trial=trial,batches=BATCHES,
+        queue_wait_seconds=wait,window_seconds=seconds,dispatch_urma_write=False,purpose='resumed64p-full-performance')
+    phase=output/'window';phase.mkdir()
+    state=output/'queue-state.json'
+    state.write_text(json.dumps(dict(stage='WAITING_FOR_IDLE',plan=plan,npu_workloads_started=False))+'\n',encoding='utf-8')
+    def queue_status(stage,active):
+        state.write_text(json.dumps(dict(stage=stage,plan=plan,control_dir=active['control'],
+            note='Host仍须通过锁及空闲检查，是否已启动NPU以节点记录为准'))+'\n',encoding='utf-8')
+    namespace=dict(__name__='queued64_window',__file__=str(phase/'script.py'),PAYLOAD=payload,REQUESTED=requested,
+        QUEUE_DEADLINE=int(time.time())+wait+seconds+900,WINDOW_SECONDS=seconds,QUEUE_STATUS=queue_status)
+    exec(compile(controller,'queued64-controller','exec'),namespace)
+    try:
+        with (phase/'coordinator.log').open('w',encoding='utf-8') as log,contextlib.redirect_stdout(log):namespace['main']()
+        report=json.loads((phase/'full-window-summary.json').read_text(encoding='utf-8'))
+        assert report['status']=='PASS' and report['world_size']==64 and report['all_nodes_cleanup_confirmed']
+        assert len(report['cases'])==12 and report['candidate']==CANDIDATE and report['worker_sha256']==WORKER_SHA
+        assert {(c['bs'],c['timer']) for c in report['cases']}=={(bs,t) for bs in BATCHES for t in (0,1)}
+        if reference is not None:assert report['output_hashes_sha256']==reference['output_hashes_sha256'],'same-profile Native A1 output fingerprints mismatch'
+        report.update(formal_abba_completed=False,prior_failed_mte_window_preserved=True,
+            reference_a1_match=True if reference is not None else None,scope='本次单窗12case；原MTE失败不改写，完整ABBA须独立合并四窗')
+        (output/'queued64-full-summary.json').write_text(json.dumps(report,indent=2)+'\n',encoding='utf-8')
+        state.write_text(json.dumps(dict(stage='WINDOW_PASS',control_dir=report['control_dir'],timer_cases=12))+'\n',encoding='utf-8')
+        # 完整端点及逐rank内容留在绿区；跨区仅返回每case统计和固定身份。
+        exported={k:v for k,v in report.items() if k!='cases'}
+        exported['cases']=[{k:c[k] for k in ('bs','timer','clock','slowest_rank_us','rank_range_us') if k in c}
+            for c in report['cases']]
+        print(json.dumps(exported),flush=True)
+    except BaseException:
+        state.write_text(json.dumps(dict(stage='STOPPED_WITHOUT_PASS',active_window_exists=(phase/'active-window.json').is_file(),
+            note='保存原始异常；具体是否启动NPU及退出清理必须从节点记录核实，不自动重试'))+'\n',encoding='utf-8')
+        raise
+
+
+if __name__=='__main__':main()
