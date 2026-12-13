@@ -96,7 +96,7 @@ def adapt_full_host(host,sdk):
 
 
 class ConfigureFull(ast.NodeTransformer):
-    def __init__(self):self.deadlines=0;self.config_updates=0;self.identities=0
+    def __init__(self):self.deadlines=0;self.config_updates=0;self.identities=0;self.ready_wheel_checks=0
     def visit_Assign(self,node):
         self.generic_visit(node)
         for target,old,new in [('CANDIDATE',LEGACY_CANDIDATE,CANDIDATE),('WHEEL',LEGACY_WHEEL,CURRENT_WHEEL)]:
@@ -105,6 +105,13 @@ class ConfigureFull(ast.NodeTransformer):
                 node.value=ast.Constant(value=new);self.identities+=1
         if any(isinstance(t,ast.Name) and t.id=='DEADLINE' for t in node.targets) and isinstance(node.value,ast.Constant) and type(node.value.value) is int:
             node.value=ast.parse("REQUESTED['deadline_epoch']",mode='eval').body;self.deadlines+=1
+        return node
+    def visit_Assert(self,node):
+        self.generic_visit(node)
+        text=ast.unparse(node.test)
+        if 'ready' in text and 'CANDIDATE' in text and 'HOSTS' in text:
+            node.test=ast.BoolOp(op=ast.And(),values=[node.test,ast.parse("all(n['wheel_sha256']==WHEEL for n in ready)",mode='eval').body])
+            self.ready_wheel_checks+=1
         return node
     def visit_Call(self,node):
         self.generic_visit(node)
@@ -119,9 +126,16 @@ class ConfigureFull(ast.NodeTransformer):
 
 def main():
     p=argparse.ArgumentParser(description=__doc__)
-    p.add_argument('--args-file',type=Path,required=True,help='显式空JSON；仅读绿区既有pinned full模板、E192 CPU证明和worker，生成独立full/ABBA运行器资产并做语法/身份检查；无主机命令、无NPU、无修改安装包。')
-    args=p.parse_args();assert json.loads(args.args_file.read_text(encoding='utf-8'))=={}
+    p.add_argument('--args-file',type=Path,required=True,help='显式JSON必须包含ready_snapshot：本会话新建的current-ready.json相对路径；仅读pinned模板和四机当前版本证明，生成独立full/ABBA资产；无主机命令、无NPU、不改安装包或旧就绪清单。')
+    args=p.parse_args();config=json.loads(args.args_file.read_text(encoding='utf-8'))
+    assert set(config)=={'ready_snapshot'}
     output=args.args_file.resolve().parent;runs=Path.cwd()/'runs'
+    ready_path=(Path.cwd()/config['ready_snapshot']).resolve()
+    assert ready_path.is_relative_to(runs.resolve()) and ready_path.name=='current-ready.json'
+    ready=json.loads(ready_path.read_text(encoding='utf-8'))
+    assert [n['host'] for n in ready]==['7.248.102.'+str(i) for i in range(65,69)]
+    assert all(n['status']=='ready' and n['candidate']==CANDIDATE and n['wheel_sha256']==CURRENT_WHEEL for n in ready)
+    assert all(n['host_extension_sha256']=='219437f600bfbc449ceb9a522c4899dcc2aca4cc95a193ff95546bad4f11370d' for n in ready)
     base=(runs/'pr3-pod2-full-mte-native-A1-20261212/1/execution/script.py').read_text(encoding='utf-8')
     assert hashlib.sha256(base.encode()).hexdigest()==BASE_SHA
     tree=ast.parse(base)
@@ -136,13 +150,16 @@ def main():
     original=extract_controller(tree)
     (output/'full-controller-original.py').write_text(original,encoding='utf-8',newline='\n')
     controller=safe_bootstrap_controller(original,12)
+    legacy_ready='runs/pr3-pod2-container-full-prepare-20261212/2/execution/pod2-containers-ready.json'
+    assert controller.count(legacy_ready)==1,'legacy ready snapshot binding unavailable'
+    controller=controller.replace(legacy_ready,ready_path.relative_to(Path.cwd().resolve()).as_posix())
     if "run_id='ep32-perf-full-'" in controller:
         controller=change(controller,"run_id='ep32-perf-full-'","run_id='ep32-e192-perf-full-'")
     else:
         assert controller.count('ep32-perf-full-')==1,'full run prefix missing or ambiguous'
         controller=controller.replace('ep32-perf-full-','ep32-e192-perf-full-')
     transform=ConfigureFull();ctree=transform.visit(ast.parse(controller));ast.fix_missing_locations(ctree)
-    assert transform.config_updates==1 and transform.identities==2,'full candidate/wheel/config identity update incomplete'
+    assert transform.config_updates==1 and transform.identities==2 and transform.ready_wheel_checks==1,'full candidate/wheel/ready identity update incomplete'
     controller=ast.unparse(ctree)+'\n'
     controller=controller.replace(LEGACY_CANDIDATE[:12],CANDIDATE[:12])
     assert LEGACY_CANDIDATE[:12] not in controller and LEGACY_WHEEL not in controller
@@ -156,6 +173,8 @@ def main():
     report=dict(status='PASS',purpose='E192 full/ABBA CPU adaptation only; no device PASS',world_size=32,num_experts=192,
         host_commands_run=False,npu_workloads_started=False,full_order_supported=reverse_supported,
         candidate=CANDIDATE,wheel_sha256=CURRENT_WHEEL,identity_replacements=transform.identities,
+        ready_snapshot=ready_path.relative_to(Path.cwd().resolve()).as_posix(),
+        ready_snapshot_sha256=hashlib.sha256(ready_path.read_bytes()).hexdigest(),ready_wheel_checks=transform.ready_wheel_checks,
         full_order=['native-A1','tilexr-B1','tilexr-B2','native-A2'],worker_sha256=FULL_SHA,
         host_sha256=hashlib.sha256(payload['host'].encode()).hexdigest(),controller_sha256=hashlib.sha256(controller.encode()).hexdigest(),
         sdk=proof['sdk'],host_adaptation_counts=host_counts,deadline_replacements=transform.deadlines,config_identity_updates=transform.config_updates,

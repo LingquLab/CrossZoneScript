@@ -25,6 +25,16 @@ class IdentityTests(unittest.TestCase):
             with self.subTest(key=key),self.assertRaises(AssertionError):validate_full_identity(bad)
     def test_unknown_legacy_source_not_silently_rewritten(self):
         with self.assertRaises(AssertionError):ConfigureFull().visit(ast.parse("CANDIDATE='unexpected'"))
+    def test_cached_preparation_candidate_and_wheel_rejected_before_host_boundary(self):
+        source=f"CANDIDATE={LEGACY_CANDIDATE!r}\nWHEEL={LEGACY_WHEEL!r}\nHOSTS=['node0','node1']\ndef check(ready):\n assert [n['host'] for n in ready]==HOSTS and all(n['status']=='ready' and n['candidate']==CANDIDATE for n in ready)\n return 'host-boundary'\n"
+        transform=ConfigureFull();tree=transform.visit(ast.parse(source));ast.fix_missing_locations(tree)
+        namespace={};exec(compile(tree,'ready-binding-regression','exec'),namespace)
+        self.assertEqual(transform.ready_wheel_checks,1)
+        good=[dict(host=h,status='ready',candidate=CANDIDATE,wheel_sha256=CURRENT_WHEEL) for h in ('node0','node1')]
+        self.assertEqual(namespace['check'](good),'host-boundary')
+        for key,value in [('candidate',LEGACY_CANDIDATE),('wheel_sha256',LEGACY_WHEEL)]:
+            bad=[dict(n) for n in good];bad[0][key]=value
+            with self.subTest(key=key),self.assertRaises(AssertionError):namespace['check'](bad)
 
 
 if __name__=='__main__':unittest.main()
