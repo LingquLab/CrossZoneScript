@@ -1,5 +1,5 @@
 """Generate all requested kernel variants from the pinned JIT templates, CPU only."""
-import copy,hashlib,json,os,re,shlex,subprocess,tempfile
+import copy,hashlib,json,os,re,shlex,shutil,subprocess,tempfile
 from pathlib import Path
 import cache_tools
 
@@ -11,7 +11,7 @@ def prepare(task,cann):
  geometry='// MegaMoE geometry:' in (snapshot/'csrc/jit_kernels/mega_moe.hpp').read_text()
  cpp.write_text('#include <cstdio>\n#include <initializer_list>\n#include <deep_gemm/layout/mega_moe.hpp>\nint main(){using namespace deep_gemm::mega_moe::layout; for(unsigned bs:{256u,1024u}){Workspace w{Config{64,384,1,bs,6,5120,2304},0,false}; std::printf("%u %u %u %u %u %llu %llu %u %u %u %u\\n",bs,BLOCK_M,BLOCK_N,GEOMETRY_K,w.num_max_progress_blocks,(unsigned long long)w.num_aligned_bytes,(unsigned long long)w.dispatch_storage.base,w.dispatch_storage.capacity,w.dispatch_storage.experts,w.dispatch_storage.hidden,return_batch_width(bs));}}\n'.replace('GEOMETRY_K','BLOCK_K' if geometry else '0'))
  with (task/'workspace-build.log').open('w') as log:
-  p=subprocess.run([os.environ.get('CXX','g++'),'-std=c++20','-I'+str(snapshot/'deep_gemm/include'),str(cpp),'-o',str(exe)],stdout=log,stderr=subprocess.STDOUT,timeout=40)
+  p=subprocess.run([shutil.which('g++') or '/usr/bin/g++','-std=c++20','-I'+str(snapshot/'deep_gemm/include'),str(cpp),'-o',str(exe)],stdout=log,stderr=subprocess.STDOUT,timeout=40)
  assert p.returncode==0,'CPU workspace probe failed: '+str(task/'workspace-build.log')
  rows=[list(map(int,line.split())) for line in subprocess.check_output([str(exe)],text=True).splitlines()]
  template=re.findall(r'std::format\(R"\((.*?)\)"',(snapshot/'csrc/jit_kernels/mega_moe.hpp').read_text(),re.S)
