@@ -76,3 +76,19 @@ If execution fails, use `operator_full_run.py` with the same arguments plus
 `build_failure.py` reads saved compilation errors. Download/convert can be called
 separately when trace files exist. A failed test exits nonzero even after evidence
 collection succeeds. Do not treat collection as successful validation.
+
+## Validate the identity load/store dependency
+
+Candidate TileXR `1bd90e31a8725aa0386e2e13ae163ebb58b3b62c` adds a
+`VEC_LOAD -> VEC_STORE` LocalMemBar before the receiver overwrites the RDMA token
+with identity fields. The worker now prints actual/expected identity on failure.
+The runner and the original 61-round schedule remain unchanged.
+
+For this candidate set `operator_revision` to
+`8e2afd705c51566c0c31fa62d2b4a6f54c943da3` and
+`expected_operator_changes` to `["include/ubx/operator_full_receiver.h"]`.
+The comparison requires exactly that device-header difference; it reports
+`kernel_and_device_headers_match=false` while unchanged kernel source files
+still report `kernel_sources_match=true`. The compiled kernel must be rebuilt.
+Use a new trial and local trace directory. A passing run supports the fix within
+that run's coverage; it does not prove a common cause for prior CQ or EID failures.
