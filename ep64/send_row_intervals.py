@@ -26,13 +26,19 @@ def union_length(intervals):
     return length
 
 
-def scan_rank(path, rank):
+def scan_rank(path, rank, producer=None):
     rows = defaultdict(list)
     events = defaultdict(list)
     opener = gzip.open if path.suffix == ".gz" else open
     with opener(path, "rt", newline="") as stream:
         for row in csv.DictReader(stream):
             assert int(row["rank"]) == rank
+            if producer is not None and row["lane"] == "AIC":
+                if row["family"] == "KERNEL_TIMING":
+                    producer["kernel_start"].append(int(row["start_cycle"]))
+                elif row["family"] == "AIC_GMM2_ISSUE":
+                    producer["issue_start"].append(int(row["start_cycle"]))
+                    producer["issue_end"].append(int(row["end_cycle"]))
             if row["lane"] != "AIV1":
                 continue
             core = int(row["core"])
@@ -135,9 +141,17 @@ def node_report(node, folders):
         case, = Path(folder).glob("case*_bs64_shared1")
         for rank in range(8 * node, 8 * node + 8):
             path = case / f"rank{rank:04d}_timer.csv.gz"
-            rows, events = scan_rank(path if path.exists() else path.with_suffix(""), rank)
+            producer = defaultdict(list)
+            rows, events = scan_rank(path if path.exists() else path.with_suffix(""), rank, producer)
             assert set(rows) == set(range(32))
             first_row_by_block = first_rows(rows)
+            assert len(producer["kernel_start"]) == 32
+            assert set(first_row_by_block) == set(range(6))
+            origin = min(producer["kernel_start"])
+            durations["first_routed_gmm2_issue_from_rank_start"].append(min(producer["issue_start"]) - origin)
+            durations["last_routed_gmm2_issue_end_from_rank_start"].append(max(producer["issue_end"]) - origin)
+            for block, first in sorted(first_row_by_block.items()):
+                durations[f"block_{block}_first_submit_from_rank_start"].append(first - origin)
             for core, sequence in rows.items():
                 accumulate(sequence, events[core], durations, coverage, first_row_by_block)
                 prefetch_count += sum(name == "prefetch_submit" for _, _, name in events[core])
