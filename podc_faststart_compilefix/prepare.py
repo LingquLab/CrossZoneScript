@@ -1,6 +1,6 @@
 """Fetch private source on green PC, transfer through bastion, build offline on .57."""
 from datetime import datetime,timezone
-import hashlib,io,json,subprocess,tarfile
+import hashlib,io,json,shutil,subprocess,tarfile
 from pathlib import Path
 from transport import WORK,ROOT,COMMITS,run,rpc,inside,put_file
 
@@ -13,6 +13,21 @@ def fetch(repo,url,commit,ref):
  assert run(['git','-C',str(repo),'rev-parse',ref],text=True).strip()==commit
 
 def source_archive(name,commit):
+ # Reuse the complete, previously fetched exact source instead of retrying GitHub.
+ saved=Path('D:/7_server_check/crose-zone/podc-fast-start-ec797c0-64p-948612e9')/(name+'-source.tar.gz')
+ if saved.is_file():
+  with tarfile.open(saved) as archive:
+   manifest=json.loads(archive.extractfile('source-manifest.json').read())
+   assert manifest['commit']==commit
+   observed={}
+   for member in archive:
+    assert not Path(member.name).is_absolute() and '..' not in Path(member.name).parts
+    if member.isfile() and member.name!='source-manifest.json':
+     observed[member.name]=hashlib.sha256(archive.extractfile(member).read()).hexdigest()
+   assert observed==manifest['files'],'Saved archive does not match its complete source manifest'
+  target=WORK/(name+'-source.tar.gz');shutil.copyfile(saved,target)
+  assert hashlib.sha256(target.read_bytes()).digest()==hashlib.sha256(saved.read_bytes()).digest()
+  return target
  repo=WORK/'source.git';fetch(repo,REPO,commit,'refs/candidates/'+name)
  streams=[run(['git','-c','core.autocrlf=false','-c','core.eol=lf','-C',str(repo),'archive','--format=tar',commit],100)]
  pins={}
