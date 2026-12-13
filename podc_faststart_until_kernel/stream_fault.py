@@ -47,17 +47,18 @@ def main():
  try:
   folder=ROOT+'/results/'+RUN
   inspect=directory_probe(folder)
-  source='import json,subprocess\ncode='+repr(inspect)+'\np=subprocess.run(["docker","exec","deepep_test","python3","-c",code],capture_output=True,text=True,timeout=30)\nassert p.returncode==0\ncontainer=json.loads(p.stdout)\np=subprocess.run(["python3","-c",code],capture_output=True,text=True,timeout=30)\nassert p.returncode==0\nprint(json.dumps(dict(container=container,host=json.loads(p.stdout))))'
+  source='import json,subprocess\ncode='+repr(inspect)+'\np=subprocess.run(["docker","exec","deepep_test","python3","-c",code],capture_output=True,text=True,timeout=30)\nassert p.returncode==0\ncontainer=json.loads(p.stdout)\np=subprocess.run(["python3","-c",code],capture_output=True,text=True,timeout=30)\nassert p.returncode==0\nprint(json.dumps(dict(container=container,host_logs=json.loads(p.stdout))))'
   def one(host):
    p=subprocess.run(ssh_command(host,['python3','-c',source]),capture_output=True,text=True,encoding='utf-8',errors='replace',timeout=85)
    assert p.returncode==0,host+': source log inspection failed'
-   return dict(host=host,**json.loads(p.stdout))
+   data=json.loads(p.stdout);assert set(data)=={'container','host_logs'}
+   return dict(host=host,**data)
   with ThreadPoolExecutor(max_workers=8) as pool:metadata=list(pool.map(one,HOSTS))
-  required_bytes=2*sum(row[k]['bytes'] for row in metadata for k in ['container','host'])+1024*1024*1024
+  required_bytes=2*sum(row[k]['bytes'] for row in metadata for k in ['container','host_logs'])+1024*1024*1024
   assert shutil.disk_usage(target).free>required_bytes,'Insufficient green PC space; source logs untouched'
   ledger.update(stage='streaming',source_metadata=metadata,pc_free_bytes=shutil.disk_usage(target).free);save()
   for node,row in enumerate(metadata):
-   for component in ['container','host']:
+   for component in ['container','host_logs']:
     destination=target/('node'+str(node)+'-'+component+'.tar.gz')
     required='node'+str(node)+'-worker.log' if component=='container' else 'host-node'+str(node)+'-ownership-monitor.json'
     if not destination.exists():
