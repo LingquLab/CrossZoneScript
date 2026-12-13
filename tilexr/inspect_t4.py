@@ -91,7 +91,7 @@ def main():
         if len(rows) != 1:
             raise ValueError("missing T4 attempt evidence")
         report = json.loads(rows[0])
-        if args.get("rank_tails") and suite in {"T4","T5"}:
+        if args.get("rank_tails"):
             details = execute(jump, node, ["python3", "-B", "-", "--tails", *attempt_args],
                               data=(HERE / "t4_peer_exit.py").read_bytes(), timeout=90)
             if len(details) != 1:

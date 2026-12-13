@@ -20,8 +20,13 @@ def rank_tails(base, attempt, batch=6, suite="T4"):
     cases = set(json.loads((folder / "selection.json").read_text()))
     last_pass = Counter()
     errors = {}
-    for log in sorted((folder / "bench").glob("batch-*/rank-*.log")):
-        rank = int(log.stem.split("-")[-1])
+    bench = folder / "bench"
+    logs = list(bench.glob("batch-*/rank-*.log"))
+    if suite in {"T6", "T7b", "T8", "T9"}:
+        logs = list(bench.glob("batch-*/rank-*/stdout.log")) or list(bench.glob("*/performance/rank-*/stdout.log"))
+    for log in sorted(logs):
+        rank_name = log.parent.name if log.name == "stdout.log" else log.stem
+        rank = int(rank_name.split("-")[-1])
         with log.open("rb") as stream:
             stream.seek(max(0, log.stat().st_size - 32768))
             lines = stream.read().decode("utf-8", "replace").splitlines()

@@ -63,7 +63,7 @@ def recover(base, group, suite, ids):
         outcome=attempt/"outcome.json"
         if not outcome.is_file(): continue
         status=json.loads(outcome.read_text())
-        if not status.get("killed") and not (suite in {"T4","T5"} and status.get("exit_code") not in (None,0)):
+        if not status.get("killed") and not (suite in DISTRIBUTED and status.get("exit_code") not in (None,0)):
             continue
         invocation=json.loads((attempt/"invocation.json").read_text())
         if invocation["revision"]!=revision or not (bench/"manifest.json").is_file(): continue
@@ -72,7 +72,11 @@ def recover(base, group, suite, ids):
         if manifest.get("routes_sha256")!=hashlib.sha256((base/"routes.u8").read_bytes()).hexdigest(): continue
         if suite in CLUSTER:
             from cluster_recovery import recover_cluster
-            recover_cluster(base,bench,dest,remaining,manifest,revision,digest)
+            if manifest.get("commit") != revision or manifest.get("binary_sha256") != digest:
+                continue
+            selected = set(invocation["cases"]).intersection(remaining)
+            if selected:
+                recover_cluster(base,bench,dest,selected,manifest,revision,digest)
             continue
         groups={}
         hosts=()
