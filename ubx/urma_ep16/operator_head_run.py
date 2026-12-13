@@ -36,14 +36,17 @@ def main():
  args=json.loads(Path(p.parse_args().args_file).read_text(encoding='utf-8'))
  revision=args['revision'];assert re.fullmatch('[0-9a-f]{40}',revision)
  trial=args.get('trial','trial1');assert re.fullmatch('trial[0-9]+',trial)
+ saved_only=args.get('saved_only',False);assert isinstance(saved_only,bool)
  root='/root/ubx-ep16-urma-'+revision[:12]
  win=Path(os.environ.get('WINDIR','C:/Windows'))/'System32/OpenSSH/ssh.exe'
  ssh=str(win) if win.exists() else shutil.which('ssh')
  def call(command,payload=None,timeout=2100):
   return subprocess.run([ssh,'-o','BatchMode=yes','-o','ConnectTimeout=12','-o','StrictHostKeyChecking=yes','root@90.90.93.184',shlex.join(command)],input=payload,capture_output=True,timeout=timeout)
- script=REMOTE.replace('__ROOT__',shlex.quote(root)).replace('__TRIAL__',trial)
- run=call(['bash','-s'],script.encode())
- Path('operator-head-'+trial+'.green.log').write_bytes(run.stdout+run.stderr)
+ run=None
+ if not saved_only:
+  script=REMOTE.replace('__ROOT__',shlex.quote(root)).replace('__TRIAL__',trial)
+  run=call(['bash','-s'],script.encode())
+  Path('operator-head-'+trial+'.green.log').write_bytes(run.stdout+run.stderr)
  query=r'''import hashlib,json,pathlib,re
 root=pathlib.Path('__ROOT__');run=root/'operator-head-__TRIAL__';p=run/'summary.json'
 out={'evidence':str(run)}
@@ -67,14 +70,14 @@ print(json.dumps(out))
 '''
  saved=call(['python3','-c',query.replace('__ROOT__',root).replace('__TRIAL__',trial)],timeout=90)
  assert saved.returncode==0
- row=json.loads(saved.stdout);row.update(remote_exit=run.returncode,revision=revision)
- if run.returncode and not row.get('logs'):row['launch_error']=(run.stdout+run.stderr).decode(errors='replace')[-1000:]
+ row=json.loads(saved.stdout);row.update(saved_only=saved_only,remote_exit=run.returncode if run else None,revision=revision)
+ if run and run.returncode and not row.get('logs'):row['launch_error']=(run.stdout+run.stderr).decode(errors='replace')[-1000:]
  # Full per-core trace remains on the server. Export aggregate timings and trace hashes only.
  traces=row.get('trace_files',{});row['trace_count']=len(traces)
  if traces:row['trace_sample']=dict(list(traces.items())[:4]);del row['trace_files']
  result=json.dumps(row);assert len(result.encode())<26000
  print(result)
- raise SystemExit(0 if run.returncode==0 and row['summary'] else 10)
+ raise SystemExit(0 if saved_only or (run.returncode==0 and row['summary']) else 10)
 
 
 if __name__=='__main__':main()
