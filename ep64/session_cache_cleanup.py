@@ -1,5 +1,6 @@
 """Remove rebuildable files belonging to terminal EP64 runs in this Bridge session."""
 import argparse
+import filecmp
 import gzip
 import json
 import os
@@ -97,7 +98,10 @@ def cleanup(spec, tmp=Path("/tmp")):
     for name in sources:
         build = tmp / name / "build"
         if build.resolve() == build:
-            roots.extend(("build", p) for p in build.glob("temp.*"))
+            base = build / "pod" if spec.get("pod_only") else build
+            roots.extend(("build", p) for p in base.glob("temp.*"))
+            if spec.get("pod_only"):
+                roots.extend(("build_extension", p) for p in base.glob("lib.*"))
     for name in runs:
         run = tmp / name
         if run.resolve() == run:
@@ -106,16 +110,21 @@ def cleanup(spec, tmp=Path("/tmp")):
               for line in Path("/proc/self/mountinfo").read_text().splitlines()]
     before = os.statvfs(tmp)
     dev = tmp.stat().st_dev
-    removed = {kind: dict(files=0, allocated_bytes=0) for kind in ("jit", "build", "duplicate_timer")}
+    kinds = ("build", "build_extension") if spec.get("pod_only") else ("jit", "build", "duplicate_timer")
+    removed = {kind: dict(files=0, allocated_bytes=0) for kind in kinds}
     errors = []
     for kind, root in roots:
         if not root.is_dir() or root.resolve() != root or root.stat().st_dev != dev:
             continue
         if any(m == root or root in m.parents or (m in root.parents and tmp in m.parents) for m in mounts):
             continue
-        for _, _, files, fd in os.fwalk(root, follow_symlinks=False):
+        for directory, _, files, fd in os.fwalk(root, follow_symlinks=False):
             for name in files:
                 if kind == "build" and not name.endswith((".o", ".obj", ".o.d", ".d", ".ninja_deps", ".ninja_log")):
+                    continue
+                if kind == "build_extension" and (Path(directory).parent != root or
+                        Path(directory).name not in ("deep_gemm", "deep_gemm_pod") or
+                        not re.fullmatch(r"_C(?:\.[A-Za-z0-9_-]+)*\.so", name)):
                     continue
                 if kind == "duplicate_timer" and not re.fullmatch(r"rank\d+_timer\.(csv|json)", name):
                     continue
@@ -125,6 +134,11 @@ def cleanup(spec, tmp=Path("/tmp")):
                     info = os.stat(name, dir_fd=fd, follow_symlinks=False)
                     if not stat.S_ISREG(info.st_mode) or info.st_dev != dev or info.st_nlink != 1:
                         continue
+                    if kind == "build_extension":
+                        installed = root.parents[2] / "deep_gemm" / name
+                        if (installed.resolve() != installed or not installed.is_file() or
+                                not filecmp.cmp(installed, Path(directory) / name, shallow=False)):
+                            continue
                     if kind == "duplicate_timer":
                         packed = os.stat(name+".gz", dir_fd=fd, follow_symlinks=False)
                         if not stat.S_ISREG(packed.st_mode) or not identical_gzip(fd, name):
@@ -155,12 +169,20 @@ def cleanup(spec, tmp=Path("/tmp")):
                 after_free_inodes=fs.f_favail, removed=removed, errors=errors, scratch=alternate)
 
 
-def run(directory):
+def run(directory, pod_only=False):
     import native_submit_stages as stages
     tasks = directory.parents[2]
     archive = Path(os.environ["LOCALAPPDATA"]) / "MegaMoEBridge/runs"
     spec = scope(tasks, archive)
-    assert spec["runs"]
+    if pod_only:
+        original = tasks / "ep64-session-cache-cleanup" / "1/execution"
+        assert json.loads((original/"execution.json").read_text(encoding="utf-8-sig"))["status"] == "EXITED"
+        initial = json.loads((original/"cleanup-scope.json").read_text(encoding="utf-8"))
+        sources = sorted(set(spec["sources"]) & set(initial["sources"]))
+        assert sources and all(n.endswith("-src") for n in sources)
+        spec.update(sources=sources, runs=[], caches=[], pod_only=True)
+    else:
+        assert spec["runs"]
     (directory/"cleanup-scope.json").write_text(json.dumps(spec), encoding="utf-8")
     manifest = tasks / ("ep64-"+stages.RUN) / "1/execution" / (stages.RUN+".json")
     sys.argv = [sys.argv[0], "--args-file", str(manifest)]
@@ -180,7 +202,9 @@ def run(directory):
     finally:
         resume.client.close()
     errors = any(row.get("rc") or row.get("errors") for row in report.values())
-    print(json.dumps(dict(scoped_runs=len(spec["runs"]), nodes=report),separators=(",",":")),
+    if pod_only:
+        report = {node:{k:v for k,v in row.items() if k != "scratch"} for node,row in report.items()}
+    print(json.dumps(dict(scoped_runs=len(spec["runs"]), scoped_checkouts=len(spec["sources"]), nodes=report),separators=(",",":")),
           file=sys.stderr if errors else sys.stdout)
     return int(errors)
 
@@ -194,4 +218,5 @@ if __name__ == "__main__":
     if args.node_spec:
         print(json.dumps(cleanup(json.loads(args.node_spec)),separators=(",",":")))
     else:
-        raise SystemExit(run(args.args_file.parent))
+        options = json.loads(args.args_file.read_text(encoding="utf-8-sig"))
+        raise SystemExit(run(args.args_file.parent, pod_only=options.get("pod_builds_only") is True))
