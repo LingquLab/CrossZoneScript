@@ -6,7 +6,7 @@ from pathlib import Path
 import re
 import subprocess
 
-HOST_TASK = Path('/home/hzy/test-runs/pr43-m128-podb-32p-20261213/ownership')
+HOST_TASK = Path('/home/hzy/test-runs/pr43-m128-podb-32p-p257-20261213/ownership')
 
 
 def safe(s):

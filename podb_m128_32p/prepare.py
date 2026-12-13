@@ -1,8 +1,8 @@
 """Publish only test infrastructure; never initialize NPU or wait for resources here."""
 import base64,hashlib,json,os,subprocess,sys
 from pathlib import Path
-ROOT='/home/hzy/test-runs/pr43-m128-podb-32p-20261213'
-WORK=Path('D:/7_server_check/crose-zone/podb-m128-32p-948612e9')
+ROOT='/home/hzy/test-runs/pr43-m128-podb-32p-p257-20261213'
+WORK=Path('D:/7_server_check/crose-zone/podb-m128-32p-p257-948612e9')
 
 def jump(source,timeout):
     candidate=Path(os.environ.get('WINDIR','C:/Windows'))/'System32/OpenSSH/ssh.exe'

@@ -4,7 +4,7 @@ from pathlib import Path
 import cache_tools
 from offline_cache import prepare
 ROOT=Path(__file__).parent
-CANN=Path('/usr/local/Ascend/cann-9.3.0')
+CANN=Path('/usr/local/Ascend/cann-9.3.0.P257')
 COMMIT='409f609c672d16b368ea97001daa91b7e8c94012'
 
 def sha(p):return hashlib.sha256(Path(p).read_bytes()).hexdigest()

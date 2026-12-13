@@ -13,7 +13,7 @@ def main():
  cfg=json.loads((ROOT/'deployment-input.json').read_text())
  for row in cfg['builds']:
   p=ROOT/(row['branch']+'-prepared.tar.gz')
-  command(['ssh','-o','BatchMode=yes','root@'+HOSTS[0],'docker cp deepep_test_zzy:'+str(p)+' '+str(p)])
+  command(['ssh','-o','BatchMode=yes','root@'+HOSTS[0],'docker cp openeuler-vllm-ascend-26.3.0.B063:'+str(p)+' '+str(p)])
   command(['scp','-o','BatchMode=yes','root@'+HOSTS[0]+':'+str(p),str(p)])
   assert hashlib.sha256(p.read_bytes()).hexdigest()==row['archive_sha256']
  def deploy(host):

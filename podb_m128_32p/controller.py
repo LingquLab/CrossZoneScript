@@ -65,7 +65,7 @@ if p.is_file():
    if len(errors)>=5:break
 print(json.dumps(dict(rows=rows,errors=errors,log=str(p))))
 '''.replace('ROOT_VALUE',repr(str(ROOT))).replace('RUN_VALUE',repr(run_id)).replace('NODE_VALUE',str(node))
- wrapper='import subprocess,sys\np=subprocess.run(["docker","exec","-i","deepep_test_zzy","python3","-"],input='+repr(probe)+',capture_output=True,text=True,timeout=30)\nsys.stdout.write(p.stdout)\nraise SystemExit(p.returncode)\n'
+ wrapper='import subprocess,sys\np=subprocess.run(["docker","exec","-i","openeuler-vllm-ascend-26.3.0.B063","python3","-"],input='+repr(probe)+',capture_output=True,text=True,timeout=30)\nsys.stdout.write(p.stdout)\nraise SystemExit(p.returncode)\n'
  return ssh(host,wrapper,45)
 
 def stats(values):

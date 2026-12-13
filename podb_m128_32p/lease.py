@@ -18,7 +18,7 @@ for rank in range(int(NODE_VALUE)*8,(int(NODE_VALUE)+1)*8):
  if f.is_file():rows.append(json.loads(f.read_text()))
 print(json.dumps(dict(supervisor=json.loads(p.read_text()) if p.is_file() else None,rows=rows)))
 '''.replace('ROOT_VALUE',repr(str(ROOT))).replace('RUN_VALUE',repr(run_id)).replace('NODE_VALUE',repr(node))
-    p=subprocess.run(['docker','exec','-i','deepep_test_zzy','python3','-'],input=source,capture_output=True,text=True,timeout=12)
+    p=subprocess.run(['docker','exec','-i','openeuler-vllm-ascend-26.3.0.B063','python3','-'],input=source,capture_output=True,text=True,timeout=12)
     assert p.returncode==0,'Cannot read task-owned container records'
     return json.loads(p.stdout)
 
@@ -27,7 +27,7 @@ def main():
     branch,bs,mode,run_id,node,port=sys.argv[1:]
     assert branch=='m128' and bs in ('256','1024') and mode=='baseline' and node in ('0','1','2','3')
     assert all(c.isalnum() or c in '-_' for c in run_id) and 1024<int(port)<65536
-    cmd=['docker','exec','deepep_test_zzy','bash','-c','. /usr/local/Ascend/cann-9.3.0/set_env.sh >/dev/null 2>&1 && exec python3 '+shlex.join([str(ROOT/'launch.py'),branch,bs,mode,run_id,node,port])]
+    cmd=['docker','exec','openeuler-vllm-ascend-26.3.0.B063','bash','-c','. /usr/local/Ascend/cann-9.3.0.P257/set_env.sh >/dev/null 2>&1 && exec python3 '+shlex.join([str(ROOT/'launch.py'),branch,bs,mode,run_id,node,port])]
     with open('/tmp/megamoe-eight-npu.lock','a') as lock:
         try:fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
         except BlockingIOError:print('LEASE_BUSY',flush=True);return 75
@@ -40,7 +40,7 @@ def main():
             if blocked:print('LEASE_COORDINATOR_RESERVED',flush=True);return 75
         status=inspect_devices()
         if not status['all_idle']:print('LEASE_OCCUPIED '+json.dumps(status),flush=True);return 75
-        c=json.loads(subprocess.check_output(['docker','inspect','--format','{{json .State}}','deepep_test_zzy'],text=True))
+        c=json.loads(subprocess.check_output(['docker','inspect','--format','{{json .State}}','openeuler-vllm-ascend-26.3.0.B063'],text=True))
         namespace=(Path('/proc')/str(c['Pid'])/'ns/pid').readlink().as_posix()
         print('LEASE_READY',flush=True)
         if not select.select([sys.stdin],[],[],40)[0] or sys.stdin.readline().strip()!='RUN':return 75
@@ -67,7 +67,7 @@ def main():
                 if reason:
                     # The marker is read by launch.py and only its own child process group is stopped.
                     source='import json,pathlib; p=pathlib.Path('+repr(str(output/'abort-request.json'))+'); p.parent.mkdir(parents=True,exist_ok=True); p.write_text(json.dumps('+repr(dict(reason=reason,node=node))+'))'
-                    p=subprocess.run(['docker','exec','deepep_test_zzy','python3','-c',source],capture_output=True,text=True,timeout=12)
+                    p=subprocess.run(['docker','exec','openeuler-vllm-ascend-26.3.0.B063','python3','-c',source],capture_output=True,text=True,timeout=12)
                     assert p.returncode==0,'Failed to stop own run via supervisor'
                     proc.wait(timeout=40);break
         print('RUN_EXIT '+str(proc.returncode),flush=True);return proc.returncode

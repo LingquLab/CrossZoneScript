@@ -6,7 +6,7 @@ ROOT=pathlib.Path(__file__).parent
 OLD='/home/hzy/test-runs/pr43-m256-m128-64p-20261213'
 HOSTS=['7.248.102.'+str(n) for n in range(65,69)]
 COMMIT='409f609c672d16b368ea97001daa91b7e8c94012'
-CANN='/usr/local/Ascend/cann-9.3.0'
+CANN='/usr/local/Ascend/cann-9.3.0.P257'
 
 def command(argv,timeout=60,**kwargs):
     p=subprocess.run(argv,capture_output=True,text=True,timeout=timeout,**kwargs)
@@ -16,7 +16,7 @@ def rpc(host,source,timeout=60):
     return json.loads(command(['ssh','-T','-o','BatchMode=yes','-o','UpdateHostKeys=no','-o','ConnectTimeout=8','root@'+host,'python3 -'],timeout,input=source))
 
 def container(host,source,timeout=60):
-    selected='deepep_test' if host=='7.248.102.57' else 'deepep_test_zzy'
+    selected='deepep_test' if host=='7.248.102.57' else 'openeuler-vllm-ascend-26.3.0.B063'
     cann='/usr/local/Ascend/cann-9.3.0.P257' if host=='7.248.102.57' else CANN
     wrapper='import subprocess,sys\np=subprocess.run('+repr(['docker','exec','-i',selected,'bash','-c','. '+cann+'/set_env.sh >/dev/null 2>&1 && exec python3 -'])+',input='+repr(source)+',capture_output=True,text=True,timeout='+str(timeout)+')\nsys.stdout.write(p.stdout);sys.stderr.write(p.stderr);raise SystemExit(p.returncode)'
     return rpc(host,wrapper,timeout+15)
@@ -27,8 +27,10 @@ def main():
         state['observed_at_utc']=datetime.now(timezone.utc).isoformat();(ROOT/'offline-state.json').write_text(json.dumps(state,indent=2))
     save()
     try:
-        probe='import json,subprocess\nc=json.loads(subprocess.check_output(["docker","inspect","deepep_test_zzy"],text=True))[0];assert c["State"]["Running"] and c["HostConfig"]["NetworkMode"]=="host";print(json.dumps(dict(container=c["Id"][:12],running=True,network_mode="host")))'
+        expected_ids={'7.248.102.65':'f79e1d4a24774e61e76919b20bdedcd8aa78fb15a19390e1325321df41e71364','7.248.102.66':'be293ef0c6f98b2f7e272c937f9f9ff8b8087e2a919de6793216054b677faf98','7.248.102.67':'c26d50500f24858e68e4852853e86ef3278cdc46d0f2c164ed86fe190377858e','7.248.102.68':'ca0b87601eb0f9edc384afb0be59df9630fdab5c8b6558ea07d6cbff4fb8e74c'}
+        probe='import json,subprocess\nc=json.loads(subprocess.check_output(["docker","inspect","openeuler-vllm-ascend-26.3.0.B063"],text=True))[0];assert c["State"]["Running"] and c["HostConfig"]["NetworkMode"]=="host";print(json.dumps(dict(container=c["Id"],running=True,network_mode="host")))'
         with ThreadPoolExecutor(max_workers=4) as pool:environments=list(pool.map(lambda h:dict(host=h,**rpc(h,probe)),HOSTS))
+        assert all(row['container']==expected_ids[row['host']] for row in environments),'Existing container identity changed'
         state['environments']=environments;state['stage']='reuse_pinned_source';save()
         pack='''import hashlib,json,pathlib,tarfile
 old=pathlib.Path(OLD_VALUE);root=pathlib.Path(ROOT_VALUE);root.mkdir(parents=True,exist_ok=True)
@@ -51,10 +53,10 @@ print(json.dumps(dict(pass_=True,archive_sha256=hashlib.sha256(archive.read_byte
         command(['scp','-o','BatchMode=yes',*[str(ROOT/n) for n in files],'root@'+HOSTS[0]+':'+str(ROOT)+'/'],90)
         stage='''import hashlib,json,pathlib,subprocess,tarfile
 root=pathlib.Path(ROOT_VALUE);files=FILES_VALUE
-subprocess.run(['docker','exec','deepep_test_zzy','mkdir','-p',str(root)],check=True,capture_output=True)
-for name in files:subprocess.run(['docker','cp',str(root/name),'deepep_test_zzy:'+str(root/name)],check=True,capture_output=True,timeout=60)
+subprocess.run(['docker','exec','openeuler-vllm-ascend-26.3.0.B063','mkdir','-p',str(root)],check=True,capture_output=True)
+for name in files:subprocess.run(['docker','cp',str(root/name),'openeuler-vllm-ascend-26.3.0.B063:'+str(root/name)],check=True,capture_output=True,timeout=60)
 source="import pathlib,tarfile; root=pathlib.Path("+repr(str(root))+"); archive=tarfile.open(root/'m128-source-snapshot.tar.gz'); archive.extractall(root,filter='data')"
-subprocess.run(['docker','exec','deepep_test_zzy','python3','-c',source],capture_output=True,check=True,timeout=60)
+subprocess.run(['docker','exec','openeuler-vllm-ascend-26.3.0.B063','python3','-c',source],capture_output=True,check=True,timeout=60)
 print(json.dumps(dict(pass_=True)))
 '''.replace('ROOT_VALUE',repr(str(ROOT))).replace('FILES_VALUE',repr(files))
         rpc(HOSTS[0],stage,160);state['stage']='offline_compilation';save()

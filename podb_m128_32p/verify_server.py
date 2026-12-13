@@ -3,7 +3,7 @@ import contextlib,hashlib,io,json,os,subprocess,sys
 from pathlib import Path
 import cache_tools
 ROOT=Path(__file__).parent
-CANN=Path('/usr/local/Ascend/cann-9.3.0')
+CANN=Path('/usr/local/Ascend/cann-9.3.0.P257')
 
 def sha(p):return hashlib.sha256(Path(p).read_bytes()).hexdigest()
 
