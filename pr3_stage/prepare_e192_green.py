@@ -14,11 +14,13 @@ from run_stage_capability_smokes import TEMPLATE_SHA,WORKER_SHA as STAGE_SHA
 
 
 INNER=r'''
-import hashlib,json
+import hashlib,json,sys
 from pathlib import Path
+sys.path.insert(0,'/run/pr3-ep32-build/venv/lib/python3.12/site-packages')
 import torch,torch_npu,deep_gemm
 assert not torch.npu.is_initialized(),'CPU preflight must not initialize NPU'
-assert Path(deep_gemm._C.__file__).resolve().is_relative_to(Path('/run/pr3-ep32-build/venv').resolve())
+loaded_extension=Path(deep_gemm._C.__file__).resolve()
+assert loaded_extension.is_relative_to(Path('/run/pr3-ep32-build/venv').resolve()),'wrong Host extension: '+str(loaded_extension)
 rows=[]
 for dispatch in (False,True):
  for bs in (32,64,128,256,512,1024):
@@ -29,7 +31,7 @@ assert not torch.npu.is_initialized(),'layout computation initialized NPU unexpe
 assert all(r['uint32_registration_bound_pass'] for r in rows)
 print(json.dumps(dict(cpu_layout_status='PASS',npu_workloads_started=False,npu_initialized=False,
  rows=rows,actual_domain_registration='NOT_RUN',device_validation='NOT_RUN',
- host_extension_sha256=hashlib.sha256(Path(deep_gemm._C.__file__).read_bytes()).hexdigest())),flush=True)
+ host_extension_path=str(loaded_extension),host_extension_sha256=hashlib.sha256(loaded_extension.read_bytes()).hexdigest())),flush=True)
 '''
 
 OUTER=r'''
@@ -98,7 +100,9 @@ def main():
         nodes=nodes,actual_domain_registration='NOT_RUN',device_validation='NOT_RUN',
         reference_policy='All192: newlayout/newreference/newhash; never reuse384 performance or correctnesshash')
     (output/'e192-preflight-proof.json').write_text(json.dumps(report,indent=2)+'\n',encoding='utf-8')
-    assert layout_ok,'E192 CPU layout unavailable; no device launch'
+    failures=[{k:n[k] for k in ('host','status','reason','cpu_layout_status','errors') if k in n}
+        for n in nodes if n.get('cpu_layout_status')!='PASS']
+    assert layout_ok,'E192 CPU layout unavailable; no device launch: '+json.dumps(failures)[:3000]
     assert len({n['host_extension_sha256'] for n in nodes})==1,'Host extensions differ'
     assert all(n['rows']==nodes[0]['rows'] for n in nodes),'E192 layouts differ acrosshosts'
     # 精确控制模板的适配契约，最多8行本任务自有源码片段；不导出完整脚本。
