@@ -13,7 +13,9 @@ def main():
     result=subprocess.run([ssh,'-o','BatchMode=yes','-o','ConnectTimeout=12','-o','StrictHostKeyChecking=yes',host,
         shlex.join(['python3','-'])],input=script,capture_output=True,timeout=150)
     Path('ep16-host-ready-'+host.rsplit('.',1)[1]+'.green.log').write_bytes(result.stdout+result.stderr)
-    assert result.returncode==0,'host prerequisites inspection failed; see retained green log'
+    if result.returncode:
+        print(json.dumps({'host':host,'inspection_succeeded':False,'remote_exit':result.returncode,
+                          'diagnostic':result.stderr.decode(errors='replace')[-1400:]}));return
     row=json.loads(result.stdout);row['host']=host
     text=json.dumps(row,separators=(',',':'));assert len(text.encode())<6500
     print(text)
