@@ -104,6 +104,11 @@ def main():
     # 精确控制模板的适配契约，最多8行本任务自有源码片段；不导出完整脚本。
     report['host_contract_lines']=[x.strip()[:450] for x in setup['PAYLOAD']['host'].splitlines() if any(k in x for k in ('args=','args =','num_experts','384','WORKER_CODE'))][:4]
     report['controller_contract_lines']=[x.strip()[:450] for x in setup['controller'].splitlines() if any(k in x for k in ('run_id=','WORKER_SHA','worker_sha256','reference','384'))][:4]
+    report['full_template_structure']=dict(payload_keys=sorted(payload),
+        string_assignments=[dict(name=t.id,bytes=len(n.value.value)) for n in ast.parse(base).body
+            if isinstance(n,ast.Assign) and isinstance(n.value,ast.Constant) and isinstance(n.value.value,str)
+            for t in n.targets if isinstance(t,ast.Name)],
+        functions=[n.name for n in ast.parse(base).body if isinstance(n,ast.FunctionDef)])
     for n in report['nodes'][1:]:n['rows']='identical to firsthost'
     print(json.dumps(report),flush=True)
 
