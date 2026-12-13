@@ -63,7 +63,7 @@ else:
  for f in [root/'operator-head-__TRIAL__-run.log',*run.rglob('rank*.log')]:
   if not f.is_file():continue
   lines=f.read_text(errors='replace').splitlines();hits=[x[-280:] for x in lines if re.search('error|fail|invalid|timeout|mismatch|requires',x,re.I)]
-  if hits:logs[str(f.relative_to(root))]=hits[-3:]
+  if hits:logs[str(f.relative_to(root))]=list(dict.fromkeys(hits[:4]+hits[-3:]))
  out['logs']=dict(list(logs.items())[:17])
  out['round_records']={str(f.relative_to(run)):len(f.read_text().splitlines()) for f in run.rglob('rank*.jsonl') if 'trace' not in f.name}
 print(json.dumps(out))
