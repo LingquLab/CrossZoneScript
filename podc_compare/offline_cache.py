@@ -24,14 +24,14 @@ def prepare(task,cann):
  options=dict(optimize_level='2',arch=3510,debug_info=False,dump_asm=False,bisheng_flags=['--cce-aicore-only','-mllvm','-enable-hiipu-vf-loop-unroll','-mllvm','-cce-aicore-dcpreload-args=false'],linker_flags=['-m','aicorelinux','-Ttext','0','--no-mmap-output-file'],extra_bisheng_flags=['--cce-disable-vf-stack-reserved-ubuf','-std=c++20'],extra_linker_flags=[])
  kernels=[]
  for bs,bm,bn,bk,progress,workspace,base,capacity,experts,hidden,batch in rows:
-  assert batch>1
+  assert batch in (1,4)
   for urma,timer in [(True,False),(True,True),(False,False)]:
-   values=[int(urma),int(urma),64,384,1,bs,6,5120,2304,'true',progress,'bfloat16_t','false',str(timer).lower(),0,'false','false',base,capacity,experts,hidden]
+   values=[int(urma),int(urma and batch>1),64,384,1,bs,6,5120,2304,'true',progress,'bfloat16_t','false',str(timer).lower(),0,'false','false',base,capacity,experts,hidden]
    if '// MegaMoE geometry:' in template:values=[bm,bn,bk]+values
    source=template.format(*values)
    current=copy.deepcopy(options)
    if urma:current['extra_bisheng_flags'].append('-std=c++17')
-   kernels.append(('mega_moe',source,current,dict(bs=bs,block_m=bm,combine_urma=urma,timer=timer,dispatch_urma=False,combine_version='v0',workspace_bytes=workspace)))
+   kernels.append(('mega_moe',source,current,dict(bs=bs,block_m=bm,combine_urma=urma,packed_combine=bool(urma and batch>1),timer=timer,dispatch_urma=False,combine_version='v0',workspace_bytes=workspace)))
  for name,source in clocks:kernels.append((name,source,copy.deepcopy(options),dict(clock_alignment=True)))
  records=[]
  for name,source,current,labels in kernels:
