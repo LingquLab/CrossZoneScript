@@ -132,13 +132,13 @@ def slow_senders(node, folders):
     return ranks
 
 
-def node_report(node, folders):
+def node_report(node, folders, batch_size=64):
     report = {}
     for tag, folder in folders.items():
         durations = defaultdict(list)
         coverage = defaultdict(Counter)
         prefetch_count = 0
-        case, = Path(folder).glob("case*_bs64_shared1")
+        case, = Path(folder).glob(f"case*_bs{batch_size}_shared1")
         for rank in range(8 * node, 8 * node + 8):
             path = case / f"rank{rank:04d}_timer.csv.gz"
             producer = defaultdict(list)
@@ -159,7 +159,7 @@ def node_report(node, folders):
     return report
 
 
-def summarize(nodes, tag, prefetch_enabled):
+def summarize(nodes, tag, prefetch_enabled, batch_size=64):
     assert len(nodes) == 8
     durations = defaultdict(list)
     coverage = defaultdict(Counter)
@@ -171,8 +171,9 @@ def summarize(nodes, tag, prefetch_enabled):
             durations[kind].extend(values)
         for kind, values in row["coverage"].items():
             coverage[kind].update(values)
-    assert len(durations["submit"]) == 24576 and len(durations["first_to_last"]) == 2048
-    assert len(durations["same_block_gap"]) + len(durations["cross_block_gap"]) == 24576 - 2048
+    row_count = 6 * 64 * batch_size
+    assert len(durations["submit"]) == row_count and len(durations["first_to_last"]) == 2048
+    assert len(durations["same_block_gap"]) + len(durations["cross_block_gap"]) == row_count - 2048
     assert len(durations["cross_gap_after_observed_ready"]) == len(durations["cross_block_gap"]) == 10240
     assert prefetch == (len(durations["same_block_gap"]) if prefetch_enabled else 0)
     result = {}
@@ -192,5 +193,11 @@ def summarize(nodes, tag, prefetch_enabled):
 
 
 if __name__ == "__main__":
-    collect = slow_senders if sys.argv[3:] == ["--rank-tail"] else node_report
-    print(json.dumps(collect(int(sys.argv[1]), json.loads(sys.argv[2])), separators=(",", ":")))
+    node, folders = int(sys.argv[1]), json.loads(sys.argv[2])
+    if sys.argv[3:] == ["--rank-tail"]:
+        result = slow_senders(node, folders)
+    else:
+        batch = int(sys.argv[3]) if len(sys.argv) == 4 else 64
+        assert batch in (64,128)
+        result = node_report(node, folders, batch)
+    print(json.dumps(result, separators=(",", ":")))

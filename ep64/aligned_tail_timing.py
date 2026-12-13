@@ -24,7 +24,7 @@ def rank_timing(rows, rank, bs):
         start, end = int(row["start_cycle"]), int(row["end_cycle"])
         if family == "AIV_COMBINE_BLOCK" and int(row["m_block"]) == 5:
             assert lane == "AIV1"
-            tail[core].append((start, int(row["producer_end_cycle"]), int(row["rows"])))
+            tail[core].append((start, int(row.get("producer_end_cycle") or end), int(row["rows"])))
         elif family == "AIV_COMBINE_URMA_SEND" and lane == "AIV1":
             doorbells[core].append(end)
         elif family == "AIV_COMBINE_CQE_WAIT" and lane == "AIV1":
@@ -46,8 +46,10 @@ def rank_timing(rows, rank, bs):
                        tail_mte_window=last-first, last_gmm2_issue_to_first_tail_mte=first-max(gmm2),
                        last_tail_mte_to_last_reduce_poll_end=reduce_end-last)
     lanes = defaultdict(list)
+    last_send = last
     if doorbells:
         final_doorbell = max(max(ev) for ev in doorbells.values())
+        last_send = max(last, final_doorbell)
         rank_events["last_doorbell_minus_last_tail_mte"] = final_doorbell-last
         rank_events["last_doorbell_to_last_reduce_poll_end"] = reduce_end-final_doorbell
         for core in tail.keys() & doorbells.keys():
@@ -57,6 +59,10 @@ def rank_timing(rows, rank, bs):
             final = [e for s,e in cqe[core] if s >= bell and any(a <= s <= e <= b for a,b in polls[core,"AIV1"])]
             if final:
                 lanes["last_doorbell_to_observed_final_cqe"].append(max(final)-bell)
+    kernel_end = max(e for _,e in kernel)
+    rank_events["last_send_marker_from_rank_start"] = last_send-origin
+    rank_events["last_send_marker_to_kernel_end"] = kernel_end-last_send
+    rank_events["last_reduce_poll_end_to_kernel_end"] = kernel_end-reduce_end
     return dict(rows=rows_sent,rank_events=rank_events,lanes=lanes)
 
 
@@ -76,7 +82,7 @@ def node_timing(node, folders):
     return result
 
 
-def collect(directory):
+def collect(directory, recover_completed=False):
     from last_block_transport import V0, ALL, SPLIT, BASE
     from last_block_v0_sentinel import RUN, SHA, NATIVE, chunks_by_route
     from native_receive_owners import wait_for_previous
@@ -92,10 +98,16 @@ def collect(directory):
     assert (state["base"],state["candidate"]) == (BASE,SHA)
     labels = (V0,ALL,SPLIT,"native-mte-512")
     present = [label for label in labels if all(bs in state.get("timer",{}).get(label,{}) for bs in ("64","128"))]
-    if len(present) != len(labels):
+    if recover_completed:
+        assert state["stage"] == "failed:comparison" and set(state["failures"]) == {"failed:latency-last-block-split"}
+        assert set(present) == {V0, ALL, "native-mte-512"}
+        labels = tuple(present)
+    elif len(present) != len(labels):
         return dict(run=RUN,stage=state["stage"],trace_available=False,complete_timer_cases=present)
-    for bs in ("64","128"):
-        chunks_by_route(state,bs)
+    route_counts = {bs:chunks_by_route(state,bs,[label for label in labels if label != "native-mte-512"])
+                    for bs in ("64","128")}
+    for label in labels:
+        assert state["correctness"][label] == dict(reference="DeepEP + grouped GEMMs",ranks=64,routing="balanced",bs=[64,128])
     manifest = directory.parents[2] / task / "1" / "execution" / (RUN+".json")
     plan = read(manifest)
     assert (plan["run"],plan["candidate"],plan["control_build"]["revision"]) == (RUN,SHA,NATIVE)
@@ -137,7 +149,41 @@ def collect(directory):
             gaps = lane_values["last_doorbell_minus_own_tail_mte"]
             lanes["lanes_with_final_doorbell_after_own_tail_mte"] = sum(v > 0 for v in gaps)
         result.setdefault(label,{})[bs] = dict(ranks=rank_fields,lanes=lanes)
-    return dict(run=RUN,candidate=SHA,urma=BASE,native=NATIVE,trace_available=True,timing=result)
+    paired = {}
+    for label in labels:
+        if label == V0:
+            continue
+        paired[label] = {}
+        for bs in ("64","128"):
+            pairs = list(zip(records[label,bs], records[V0,bs]))
+            fields = ("last_send_marker_from_rank_start","last_send_marker_to_kernel_end","last_reduce_poll_end_to_kernel_end")
+            paired[label][bs] = {k:distribution([c["rank_events"][k]-v["rank_events"][k] for c,v in pairs])
+                                 for k in fields}
+    fleet = {label:{bs:{k:state["timer"][label][bs]["fleet"][k] for k in
+                        ("nonself_payload_bytes","first_send_to_kernel_end_us","nonself_payload_GBs_per_rank")}
+                    for bs in ("64","128")} for label in labels}
+    result = dict(run=RUN,candidate=SHA,urma=BASE,native=NATIVE,trace_available=True,timer_cases=labels,
+                  missing_timer_cases=[label for label in (V0,ALL,SPLIT,"native-mte-512") if label not in labels],
+                  route_counts=route_counts,fleet=fleet,timing=result,same_rank_delta_vs_urma_us=paired)
+    if recover_completed:
+        import send_row_intervals
+        script = Path(send_row_intervals.__file__).read_text(encoding="utf-8")
+        native = "native-mte-512"
+        result["native_sender"] = {}
+        for bs in (64,128):
+            nodes = []
+            resume.client = None
+            try:
+                for node in range(8):
+                    command = shlex.join(["nice","-n","19",plan["python"],"-c",script,str(node),
+                                          json.dumps({native:folders[native]}),str(bs)])
+                    row, = read_node(resume,node,command)
+                    nodes.append(row)
+            finally:
+                if resume.client is not None:
+                    resume.client.close()
+            result["native_sender"][bs] = send_row_intervals.summarize(nodes,native,False,bs)
+    return result
 
 
 if __name__ == "__main__":
@@ -146,5 +192,9 @@ if __name__ == "__main__":
     parser.add_argument("--node",type=int)
     parser.add_argument("--folders")
     args = parser.parse_args()
-    out = collect(args.args_file.parent) if args.node is None else node_timing(args.node,json.loads(args.folders))
+    if args.node is None:
+        request = json.loads(args.args_file.read_text(encoding="utf-8-sig"))
+        out = collect(args.args_file.parent, request.get("recover_completed") is True)
+    else:
+        out = node_timing(args.node,json.loads(args.folders))
     print(json.dumps(out,separators=(",",":")))

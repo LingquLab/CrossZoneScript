@@ -32,10 +32,10 @@ def make_plan(cluster):
     return plan, endpoints
 
 
-def chunks_by_route(state, bs):
+def chunks_by_route(state, bs, tags=(original.V0, original.ALL, original.SPLIT)):
     size = int(bs)
     block_ids = set(map(str, range(6)))
-    cases = {tag: state["timer"][tag][bs]["tail_routes"] for tag in (original.V0, original.ALL, original.SPLIT)}
+    cases = {tag: state["timer"][tag][bs]["tail_routes"] for tag in tags}
     results = {}
     for tag, ranks in cases.items():
         assert set(ranks) == set(map(str, range(64)))
