@@ -62,7 +62,7 @@ print(json.dumps(dict(stage='podc_existing_runtime_inventory',observed_at_utc=da
 '''
 
 def main():
- source=BASTION.replace('HOST_VALUE',repr(HOST)).replace('PROBE_VALUE',repr(PROBE))
+ source=BASTION.replace('PROBE_VALUE',repr(PROBE),1).replace('HOST_VALUE',repr(HOST),1)
  compile(source,'bastion_inventory','exec');compile(HOST.replace('HOST_VALUE',repr('host')).replace('PROBE_VALUE',repr(PROBE)),'host_inventory','exec');compile(PROBE,'runtime_inventory','exec')
  pth=Path(os.environ.get('WINDIR','C:/Windows'))/'System32/OpenSSH/ssh.exe';ssh=str(pth) if pth.is_file() else shutil.which('ssh')
  work=Path('D:/7_server_check/crose-zone/podc-branch-compare-948612e9');work.mkdir(parents=True,exist_ok=True)
