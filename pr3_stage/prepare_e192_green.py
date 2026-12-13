@@ -29,13 +29,13 @@ for dispatch in (False,True):
    workspace_bytes=size,planned_registration_bytes=size+(4<<20),uint32_registration_bound_pass=0<size<size+(4<<20)<=2**32-1))
 assert not torch.npu.is_initialized(),'layout computation initialized NPU unexpectedly'
 assert all(r['uint32_registration_bound_pass'] for r in rows)
-print(json.dumps(dict(cpu_layout_status='PASS',npu_workloads_started=False,npu_initialized=False,
+print('E192_CPU_LAYOUT_RESULT='+json.dumps(dict(cpu_layout_status='PASS',npu_workloads_started=False,npu_initialized=False,
  rows=rows,actual_domain_registration='NOT_RUN',device_validation='NOT_RUN',
  host_extension_path=str(loaded_extension),host_extension_sha256=hashlib.sha256(loaded_extension.read_bytes()).hexdigest())),flush=True)
 '''
 
 OUTER=r'''
-import json,subprocess,types
+import json,subprocess,types,uuid
 from pathlib import Path
 helpers=types.ModuleType('runtime');exec(compile(COMMON,'verified-common','exec'),helpers.__dict__)
 helpers.HOST=HOST
@@ -43,10 +43,21 @@ helpers.HOST=HOST
 execute,image=helpers.runtime()
 assert image==json.loads(helpers.IMAGE_INFO.read_text())['image_id'],'verified32 runtime/manifest mismatch'
 result=subprocess.run(execute+['/bin/bash','--noprofile','--norc','-c',SHELL],stdin=subprocess.DEVNULL,capture_output=True,text=True,timeout=80)
-if result.returncode:
+capture=Path('/run/deepep-tilexr-pr3/out')/('e192-cpu-layout-'+uuid.uuid4().hex[:12])
+capture.mkdir()
+(capture/'stdout.log').write_text(result.stdout)
+(capture/'stderr.log').write_text(result.stderr)
+(capture/'receipt.json').write_text(json.dumps(dict(exit_code=result.returncode,npu_workloads_started=False,
+ stdout_bytes=len(result.stdout.encode()),stderr_bytes=len(result.stderr.encode())))+'\n')
+try:
+ if len(result.stdout.encode())>2*1024*1024:raise ValueError('CPU output capture exceeds selected parse bound')
+ report=parse_cpu_layout_output(result.stdout,result.returncode)
+except (ValueError,KeyError,TypeError) as error:
  errors=[line[:240] for line in result.stderr.splitlines() if any(x in line for x in ('Error','Assertion','File '))]
- report=dict(cpu_layout_status='FAIL',exit_code=result.returncode,errors=errors[-5:],npu_workloads_started=False)
-else:report=json.loads(result.stdout.splitlines()[-1])
+ report=dict(cpu_layout_status='FAIL',exit_code=result.returncode,errors=errors[-5:],parser_error=str(error)[:240],npu_workloads_started=False)
+report['capture_directory']=str(capture)
+report['cpu_probe_exit_code']=result.returncode
+report['trailing_nonresult_lines']=sum(bool(line.strip()) for line in result.stdout.splitlines() if not line.startswith('E192_CPU_LAYOUT_RESULT='))
 report['container_image']=image
 report['container_manifest']=str(helpers.IMAGE_INFO)
 print(json.dumps(report),flush=True)
@@ -89,7 +100,8 @@ def main():
     with DirectSSH(output/'e192-cpu-layout-logs',HELPER) as ssh:
         def query(host):
             prelude='HOST='+repr(host)+'\nCOMMON='+repr(payload['common'])+'\nSHELL='+repr(shell)+'\n'
-            return ssh.run(host,remote_script(OUTER,prelude),'e192-layout-'+host.rsplit('.',1)[1],timeout=110)
+            parser_source=Path(__file__).with_name('e192_cpu_result.py').read_text(encoding='utf-8')
+            return ssh.run(host,remote_script(parser_source+'\n'+OUTER,prelude),'e192-layout-'+host.rsplit('.',1)[1],timeout=110)
         with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
             nodes=list(pool.map(query,['7.248.102.'+str(i) for i in range(65,69)]))
     layout_ok=all(n.get('cpu_layout_status')=='PASS' and n.get('npu_initialized') is False for n in nodes)
@@ -100,7 +112,7 @@ def main():
         nodes=nodes,actual_domain_registration='NOT_RUN',device_validation='NOT_RUN',
         reference_policy='All192: newlayout/newreference/newhash; never reuse384 performance or correctnesshash')
     (output/'e192-preflight-proof.json').write_text(json.dumps(report,indent=2)+'\n',encoding='utf-8')
-    failures=[{k:n[k] for k in ('host','status','reason','cpu_layout_status','errors') if k in n}
+    failures=[{k:n[k] for k in ('host','status','reason','cpu_layout_status','errors','parser_error','capture_directory') if k in n}
         for n in nodes if n.get('cpu_layout_status')!='PASS']
     assert layout_ok,'E192 CPU layout unavailable; no device launch: '+json.dumps(failures)[:3000]
     assert len({n['host_extension_sha256'] for n in nodes})==1,'Host extensions differ'
