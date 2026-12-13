@@ -27,14 +27,6 @@ class ConfigureFullHost(ast.NodeTransformer):
     def __init__(self):self.counts=dict(timeout=0,worker_write=0,arguments=0,model_validation=0)
     def visit_Assign(self,node):
         self.generic_visit(node)
-        if any(isinstance(t,ast.Name) and t.id=='seconds' for t in node.targets):
-            for call in ast.walk(node.value):
-                if not (isinstance(call,ast.Call) and isinstance(call.func,ast.Name) and call.func.id=='min'
-                        and 'deadline_epoch' in ast.unparse(call)):continue
-                for index,arg in enumerate(call.args):
-                    if isinstance(arg,ast.Constant) and type(arg.value) is int and 60<=arg.value<=7200:
-                        call.args[index]=ast.parse("CONFIG['window_seconds']",mode='eval').body
-                        self.counts['timeout']+=1
         if (any(isinstance(t,ast.Name) and t.id=='args' for t in node.targets)
                 and isinstance(node.value,ast.List)
                 and any(isinstance(e,ast.Constant) and e.value=='--backend' for e in node.value.elts)):
@@ -46,6 +38,24 @@ class ConfigureFullHost(ast.NodeTransformer):
             checks=ast.parse("assert record['num_experts']==192 and record['experts_per_rank']==6\nassert record['model_variant']=='e192' and record['case']['num_experts']==192\nassert record['requires_same_experts_reference'] is True").body
             self.counts['model_validation']+=1
             return checks+[node]
+        return node
+    def visit_Call(self,node):
+        self.generic_visit(node)
+        if not (isinstance(node.func,ast.Attribute) and isinstance(node.func.value,ast.Name)
+                and node.func.value.id=='subprocess' and node.func.attr=='run' and node.args):return node
+        command_lists=[x for x in ast.walk(node.args[0]) if isinstance(x,ast.List)
+            and any(isinstance(e,ast.Constant) and e.value=='/usr/bin/timeout' for e in x.elts)]
+        if not command_lists:return node
+        assert len(command_lists)==1,'full timeout command ambiguous'
+        command=command_lists[0]
+        limits=[i for i,e in enumerate(command.elts) if isinstance(e,ast.Constant) and e.value=='1800s']
+        assert len(limits)==1,'pinned full timeout executable limit changed'
+        assert any(isinstance(e,ast.Constant) and e.value=='20s' for e in command.elts),'kill grace changed'
+        outer=[k for k in node.keywords if k.arg=='timeout']
+        assert len(outer)==1 and isinstance(outer[0].value,ast.Constant) and outer[0].value.value==1840,'pinned full subprocess timeout changed'
+        command.elts[limits[0]]=ast.parse("str(CONFIG['window_seconds'])+'s'",mode='eval').body
+        outer[0].value=ast.parse("CONFIG['window_seconds']+40",mode='eval').body
+        self.counts['timeout']+=1
         return node
     def visit_Expr(self,node):
         self.generic_visit(node)
