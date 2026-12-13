@@ -1,5 +1,4 @@
 """Run local eight-card groups with persistent native batches and a durable event journal."""
-from concurrent.futures import ThreadPoolExecutor
 import csv
 import fcntl
 import hashlib
@@ -14,6 +13,7 @@ import sys
 import time
 
 from matrix import entry, make_plan, options
+from occupancy import node_idle
 
 BASE = Path.cwd()
 SRC = BASE / "src"
@@ -41,28 +41,12 @@ def event(kind, **facts):
         os.fsync(stream.fileno())
 
 
-def device(index):
-    result = subprocess.run(["npu-smi","info","-t","proc-mem","-i",str(index)],
-                            capture_output=True, text=True, timeout=9)
-    if result.returncode or not re.search(rf"NPU ID\s*:\s*{index}\b", result.stdout):
-        raise ValueError("unrecognized occupancy response for device " + str(index))
-    values = re.findall(r"^\s*Process id[ \t]*:([^\r\n]*)", result.stdout, re.I | re.M)
-    for value in values:
-        token = value.strip().lower()
-        if token.isdecimal() and int(token) > 0:
-            return True
-        if token not in ("0","none","-","n/a") and not token.isdecimal():
-            raise ValueError("unrecognized process field")
-    return False
-
-
 def wait_idle():
-    with ThreadPoolExecutor(max_workers=8) as pool:
-        while True:
-            tick = time.monotonic()
-            if not any(list(pool.map(device, range(8)))):
-                return
-            time.sleep(max(0, 5-(time.monotonic()-tick)))
+    while True:
+        tick = time.monotonic()
+        if node_idle():
+            return
+        time.sleep(max(0, 5-(time.monotonic()-tick)))
 
 
 def nap(until):

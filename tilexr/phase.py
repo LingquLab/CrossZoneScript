@@ -46,7 +46,7 @@ def main():
             suites = args["suites"]
             if not suites or not set(suites) <= {"T1","T2","T3","T7a"}:
                 raise ValueError("expected a local suite")
-            for name in ("local_run.py","matrix.py"):
+            for name in ("local_run.py","matrix.py","occupancy.py"):
                 execute(jump,nodes[0],["bash","-c",'set -e; cd "$1"; cat > "$2.new"; mv "$2.new" "$2"',"tilexr",base,name],data=(HERE/name).read_bytes())
             runner = r'''set -eo pipefail
 cd "$1"
