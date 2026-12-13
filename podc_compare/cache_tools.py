@@ -37,7 +37,7 @@ class Hash:
         return f'{mix(self.a):016x}{mix(self.b):016x}'
 
 
-def source_hash(code, config, memo=None):
+def source_hash(code, config, memo=None, *, legacy_newline_normalization=False):
     memo = {} if memo is None else memo
     result = Hash().update(code)
     for line in code.splitlines():
@@ -47,7 +47,8 @@ def source_hash(code, config, memo=None):
         name = match[1]
         if name not in memo:
             path = next(Path(p)/name for p in config['include_dirs'] if (Path(p)/name).is_file())
-            memo[name] = source_hash(path.read_text(), config, memo)
+            header = path.read_text() if legacy_newline_normalization else path.read_bytes().decode()
+            memo[name] = source_hash(header, config, memo, legacy_newline_normalization=legacy_newline_normalization)
         result.update(memo[name])
     return result.digest()
 
@@ -60,13 +61,13 @@ def flags(options):
     return compile_flags, (options['linker_flags'] or []) + options['extra_linker_flags']
 
 
-def cache_key(source, meta):
+def cache_key(source, meta, *, legacy_newline_normalization=False):
     info, config = meta['compiler_info'], meta['config']
     compiler = Hash().update(info['version']).update(info['linker_version']).digest()
     compile_flags, link_flags = flags(meta['compiler_options'])
     return (Hash().update(config['extra_signature']).update(compiler)
             .update(' '.join(compile_flags)).update(' '.join(link_flags)).update('')
-            .update(source_hash(source, config)).digest())
+            .update(source_hash(source, config, legacy_newline_normalization=legacy_newline_normalization)).digest())
 
 
 def sha(path):

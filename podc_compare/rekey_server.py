@@ -33,14 +33,14 @@ def main():
   assert sha(next((task/'snapshot/deep_gemm').glob('_C*.so')))==ready['extension_sha256']
   for entry in ready['entries']:
    old=task/'jit/cache'/entry['entry'];source=(old/'kernel.asc').read_text();meta=json.loads((old/'meta.json').read_text())
-   assert cache_tools.cache_key(source,meta)==entry['entry'].split('.',1)[1] and sha(old/'kernel.o')==entry['sha256']
+   assert cache_tools.cache_key(source,meta,legacy_newline_normalization=True)==entry['entry'].split('.',1)[1] and sha(old/'kernel.o')==entry['sha256']
    meta['compiler_info']=info;new_key=cache_tools.cache_key(source,meta);cf,lf=cache_tools.flags(meta['compiler_options'])
    values=[str(old/'kernel.asc'),str(task/'snapshot/deep_gemm/include'),meta['config']['extra_signature'],info['version'],info['linker_version'],' '.join(cf),' '.join(lf)]
    assert native(*(value.encode() for value in values)).decode()==new_key,'Native/Python key mismatch'
    target=task/'jit/cache'/(entry['entry'].split('.',1)[0]+'.'+new_key)
    if target!=old:
     if not target.exists():shutil.copytree(old,target)
-    meta['identity_rekeyed_from']=entry['entry'];meta['identity_capture']='DeepJIT call_external_command: combined stdout and stderr'
+    meta['identity_rekeyed_from']=entry['entry'];meta['identity_capture']='DeepJIT: combined compiler stdout/stderr and original header bytes (preserve CRLF)'
     (target/'meta.json').write_text(json.dumps(meta,indent=2))
    assert sha(target/'kernel.o')==entry['sha256'] and (target/'.committed').is_file()
    changes.append(dict(old_entry=entry['entry'],new_entry=target.name,binary_reused=True,native_key_matches=True))
@@ -54,7 +54,7 @@ def main():
    for entry in ready['entries']:out.add(task/'jit/cache'/entry['entry'],arcname=branch+'/jit/cache/'+entry['entry'])
   record.update(prepared_cache=ready,archive_sha256=sha(archive),archive_bytes=archive.stat().st_size,cache_identity_correction=changes,native_cache_key_check='PASS',device_recompiled=False)
   (task/'prepare-result.json').write_text(json.dumps(record,indent=2));builds.append(record)
- r=dict(stage='compiler_identity_corrected_offline',pass_=True,branches=builds,npu_operator_launched=False,occupancy_checked=False,compiled_kernel_binaries_reused=True,compiler_version_captured_with_stderr=True)
+ r=dict(stage='compiler_identity_corrected_offline',pass_=True,branches=builds,npu_operator_launched=False,occupancy_checked=False,compiled_kernel_binaries_reused=True,compiler_version_captured_with_stderr=True,header_crlf_preserved=True)
  (ROOT/'prepare-result.json').write_text(json.dumps(r,indent=2));print(json.dumps(r))
 
 if __name__=='__main__':main()
