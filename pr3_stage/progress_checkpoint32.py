@@ -5,12 +5,13 @@ import json
 from pathlib import Path
 import time
 
-TARGETS={'e384-combine-diagnostic':('pr3-pod2-e384-combine-timer-diagnostic-20261214','e384-combine-diagnostic-summary.json','e384-combine-diagnostic-state.json')}
+TARGETS={'e384-combine-diagnostic':('pr3-pod2-e384-combine-timer-diagnostic-20261214','e384-combine-diagnostic-summary.json','e384-combine-diagnostic-state.json'),
+    'e384-remaining-case':('pr3-pod2-e384-remaining-cases-20261214','e384-case-summary.json','e384-case-state.json')}
 
 
 def main():
     p=argparse.ArgumentParser(description=__doc__)
-    p.add_argument('--args-file',type=Path,required=True,help='显式JSON：target=e384-combine-diagnostic；target_iteration必填；observe_seconds默认480、60～480。只读本会话本任务状态，终态或8分钟返回一个检查点，不访问服务器、不启动NPU、不输出原始日志。')
+    p.add_argument('--args-file',type=Path,required=True,help='显式JSON：target=e384-combine-diagnostic或e384-remaining-case；target_iteration必填；observe_seconds默认480、60～480。只读本会话本任务状态，终态或8分钟返回一个检查点，不访问服务器、不启动NPU、不输出原始日志。')
     args=p.parse_args();config=json.loads(args.args_file.read_text(encoding='utf-8'))
     assert set(config)<= {'target','target_iteration','observe_seconds'}
     task,summary_name,state_name=TARGETS[config['target']];iteration=config['target_iteration'];seconds=config.get('observe_seconds',480)

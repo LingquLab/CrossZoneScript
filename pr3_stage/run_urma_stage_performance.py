@@ -17,6 +17,22 @@ STAGES={'dispatch':['dispatch'],'no-combine':['dispatch','gmm'],
     'combine':['combine'],'dispatch-combine':['dispatch','combine']}
 
 
+def adapt_timer_subset(controller,host,timers):
+    assert isinstance(timers,list) and timers and len(set(timers))==len(timers)
+    assert all(type(t) is int and t in (0,1) for t in timers)
+    if timers==[0,1]:return controller,host
+    marker='timer_order=[1,0] if reverse else [0,1]'
+    assert controller.count(marker)==1
+    controller=controller.replace(marker,"timer_order=list(requested['timers'])")
+    marker="len(config['plan'])*2"
+    assert controller.count(marker)==2
+    controller=controller.replace(marker,"len(config['plan'])*len(config['timer_order'])")
+    marker="len(CONFIG['plan'])*2"
+    assert host.count(marker)==1
+    host=host.replace(marker,"len(CONFIG['plan'])*len(CONFIG['timer_order'])")
+    return controller,host
+
+
 def add_prelaunch_diagnostics(host):
     marker="        before=helpers.occupancy()\n        assert all(v=='idle' for v in before.values())"
     replacement="""        before=helpers.occupancy()
@@ -51,14 +67,17 @@ print(json.dumps(dict(snapshot=snapshot,secondary_occupancy=before,npu_workloads
 
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--args-file',type=Path,required=True,help='显式JSON：op_mode/batches/launch_deadline_epoch必填；preflight_only/collect_saved/verify_prelaunch_resources默认false；combine_timer_diagnostic默认false，仅E384/combine/BS32，异常保存原值且不放宽校验，Host最多300秒；timer_store_drain_probe默认false，须显式同时开启diagnostic，在任务私有package和JIT缓存测试timer DDR写回屏障；不改安装包。URMA6/T0,T1/C1/phase关闭。')
+    parser.add_argument('--args-file',type=Path,required=True,help='显式JSON：op_mode/batches/launch_deadline_epoch必填；timers默认[0,1]，可显式[0]或[1]隔离单case；window_seconds默认1200，范围300～1200；preflight_only/collect_saved/verify_prelaunch_resources默认false；combine_timer_diagnostic默认false，仅E384/combine/BS32，异常保存原值且不放宽校验，Host最多300秒；timer_store_drain_probe默认false，须显式同时开启diagnostic，在任务私有package和JIT缓存测试timer DDR写回屏障；不改安装包。URMA6/C1/phase关闭。')
     args=parser.parse_args();config=json.loads(args.args_file.read_text(encoding='utf-8'))
     mode=config['op_mode'];assert mode in STAGES
     diagnostic=config.get('combine_timer_diagnostic',False);assert type(diagnostic) is bool
     store_probe=config.get('timer_store_drain_probe',False);assert type(store_probe) is bool and (not store_probe or diagnostic)
+    timers=config.get('timers',[0,1])
+    assert isinstance(timers,list) and timers and len(set(timers))==len(timers) and all(type(t) is int and t in (0,1) for t in timers)
+    window_seconds=config.get('window_seconds',1200);assert type(window_seconds) is int and 300<=window_seconds<=1200
     batches=config['batches'];assert batches and len(set(batches))==len(batches)
     assert all(type(bs) is int and bs in (32,64,256,512,1024) for bs in batches)
-    if diagnostic:assert mode=='combine' and batches==[32]
+    if diagnostic:assert mode=='combine' and batches==[32] and timers==[0,1]
     if mode=='dispatch-combine':assert 1024 not in batches,'passed BS1024 reused separately'
     deadline=config['launch_deadline_epoch'];assert type(deadline) is int and time.time()+360<deadline<=time.time()+3600
     output=args.args_file.resolve().parent;runs=Path.cwd()/'runs'
@@ -86,8 +105,9 @@ def main():
     actual_worker_sha=hashlib.sha256(payload['worker'].encode()).hexdigest()
     payload['host']=add_prelaunch_diagnostics(adapt_host(payload['host'],sdk))
     assert payload['host'].count('seconds=min(600,')==1
-    payload['host']=payload['host'].replace('seconds=min(600,','seconds=min(300,' if diagnostic else 'seconds=min(1200,')
+    payload['host']=payload['host'].replace('seconds=min(600,','seconds=min(300,' if diagnostic else f'seconds=min({window_seconds},')
     controller=safe_bootstrap_controller(setup['controller'],12)
+    controller,payload['host']=adapt_timer_subset(controller,payload['host'],timers)
     compile(payload['host'],'resumed-stage-host','exec');compile(controller,'resumed-stage-controller','exec')
     resource_proof=check_prelaunch_resources(payload,output) if config.get('verify_prelaunch_resources',False) else None
     if config.get('collect_saved',False):
@@ -98,27 +118,28 @@ def main():
         print(json.dumps(dict(status='PASS',purpose='resumed32p-stage-performance-preflight',op_mode=mode,
             batches=batches,transport='urma6',worker_sha256=actual_worker_sha,combine_timer_diagnostic=diagnostic,host_adaptation='PASS',controller_adaptation='PASS',
             launch_deadline_epoch=deadline,bootstrap_port_policy='outside-client-ephemeral-range',
-            npu_workloads_started=False,host_commands_run=bool(config.get('collect_saved',False) or resource_proof),
+            timers=timers,npu_workloads_started=False,host_commands_run=bool(config.get('collect_saved',False) or resource_proof),
             npu_host_runner_started=False,
             prelaunch_resources=resource_proof,
             saved_performance=collected if config.get('collect_saved',False) else None)),flush=True)
         return
     phase=output/mode;phase.mkdir()
     requested=dict(backend='tilexr',transport='urma6',trial='R1',mode=mode,stages=STAGES[mode],
-        dispatch_urma_write=True,phase_trace=False,batches=batches,deadline_epoch=deadline,expected_workspace=workspace,
+        dispatch_urma_write=True,phase_trace=False,batches=batches,timers=timers,deadline_epoch=deadline,expected_workspace=workspace,
         **{k:sdk[k] for k in ('sdk_commit','sdk_library_sha256','test_source_commit','host_publish_dir')})
     (output/'phase-status.json').write_text(json.dumps(dict(stage='running',mode=mode,batches=batches))+'\n',encoding='utf-8')
     namespace=dict(__name__='resumed_stage_window',__file__=str(phase/'script.py'),PAYLOAD=payload,REQUESTED=requested)
     exec(compile(controller,'resumed-stage-controller','exec'),namespace)
     with (phase/'coordinator.log').open('w',encoding='utf-8') as log,contextlib.redirect_stdout(log):namespace['main']()
     window=json.loads((phase/'mode-window-summary.json').read_text(encoding='utf-8'))
-    assert window['status']=='PASS' and len(window['cases'])==len(batches)*2
+    assert window['status']=='PASS' and len(window['cases'])==len(batches)*len(timers)
+    assert {(c['bs'],c['timer']) for c in window['cases']}=={(b,t) for b in batches for t in timers}
     assert window['candidate']==CANDIDATE and window['worker_sha256']==actual_worker_sha
     nodes=json.loads((phase/'nodes.json').read_text(encoding='utf-8'))['nodes']
     assert len(nodes)==4 and all(n['status']=='PASS' and n['exit_code']==0 and n['cleanup_confirmed'] for n in nodes)
     assert all(all(v=='idle' for v in n['occupancy_after'].values()) for n in nodes)
     report=dict(status='PASS',world_size=32,op_mode=mode,transport='urma6',dispatch_urma_write=True,
-        batches=batches,timers=[0,1],clock=1,align_mode='at-first',phase_trace=False,candidate=CANDIDATE,
+        batches=batches,timers=timers,clock=1,align_mode='at-first',phase_trace=False,candidate=CANDIDATE,
         sdk_commit=SDK_COMMIT,worker_sha256=actual_worker_sha,control_dir=window['control_dir'],cases=window['cases'],
         combine_timer_diagnostic=diagnostic,num_experts=384,
         timer_store_drain_probe=store_probe,
