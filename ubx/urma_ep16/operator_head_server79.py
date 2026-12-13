@@ -13,7 +13,7 @@ import subprocess
 REVISION = '79ba0048a26574beeb8eb2ea98efc86b1ea0aff7'
 PREFLIGHT = '''import json,os,pathlib,socket
 assert os.geteuid()==0 and socket.gethostname()=='root-79'
-required=['/usr/local/Ascend/cann-9.2.T101/set_env.sh',
+required=['/usr/local/Ascend/cann-9.3.0/set_env.sh',
 '/root/ubx-ep16-urma-79-topology/same_zone_across_4p-rootinfo.json',
 '/root/ubx-replicate4-rdma-two-groups-bs32-bc995a1-ab-188-79/clock-source/.ubx-clock-revision',
 '/root/ubx-replicate4-rdma-two-groups-bs32-bc995a1-ab-188-79/clock-install/include/tilexr_straggler.h']

@@ -11,7 +11,7 @@ import subprocess
 REMOTE = r'''
 set -eo pipefail
 root=__ROOT__
-source /usr/local/Ascend/cann-9.2.T101/set_env.sh
+source /usr/local/Ascend/cann-9.3.0/set_env.sh
 export LD_LIBRARY_PATH="$root/runtime-install/lib:$root/runtime-install/lib64:$LD_LIBRARY_PATH"
 export TILEXR_UDMA_ROOTINFO_PATH=/root/ubx-ep16-urma-79-topology/same_zone_across_4p-rootinfo.json
 test -r "$TILEXR_UDMA_ROOTINFO_PATH"
