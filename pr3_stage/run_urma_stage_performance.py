@@ -1,5 +1,6 @@
 """恢复32p六口URMA阶段性能补测；显式模式和批次，复用已通过的BS128及部分BS1024。"""
 import argparse
+import concurrent.futures
 import contextlib
 import hashlib
 import json
@@ -16,9 +17,41 @@ STAGES={'dispatch':['dispatch'],'no-combine':['dispatch','gmm'],
     'combine':['combine'],'dispatch-combine':['dispatch','combine']}
 
 
+def add_prelaunch_diagnostics(host):
+    marker="        before=helpers.occupancy()\n        assert all(v=='idle' for v in before.values())"
+    replacement="""        before=helpers.occupancy()
+        write(local/'prelaunch-resource.json',dict(snapshot=snapshot,occupancy=before,npu_workloads_started=False))
+        assert all(v=='idle' for v in before.values()),'prelaunch occupancy check failed: '+json.dumps(before,sort_keys=True)"""
+    assert host.count(marker)==1
+    return host.replace(marker,replacement)
+
+
+def check_prelaunch_resources(payload,output):
+    """只读运行原有两套占用检查；不初始化通信域或执行NPU算子。"""
+    from direct_ssh import DirectSSH
+    from session_ssh import HELPER
+    from deploy_four_direct import remote_script
+    code='''import datetime,json,types
+resources=types.ModuleType('resources');exec(compile(RESOURCE,'resource-probe','exec'),resources.__dict__)
+helpers=types.ModuleType('helpers');exec(compile(COMMON,'occupancy-probe','exec'),helpers.__dict__)
+snapshot=resources.snapshot();before=helpers.occupancy()
+print(json.dumps(dict(snapshot=snapshot,secondary_occupancy=before,npu_workloads_started=False,observed_utc=datetime.datetime.now(datetime.timezone.utc).isoformat())),flush=True)
+'''
+    prelude='RESOURCE='+repr(payload['resource'])+'\nCOMMON='+repr(payload['common'])+'\n'
+    with DirectSSH(output/'prelaunch-resource-logs',HELPER) as ssh:
+        def query(host):return ssh.run(host,remote_script(code,prelude),'prelaunch-'+host.rsplit('.',1)[1],timeout=45)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+            nodes=list(pool.map(query,['7.248.102.'+str(i) for i in range(65,69)]))
+    (output/'prelaunch-resource-proof.json').write_text(json.dumps(dict(nodes=nodes),indent=2)+'\n',encoding='utf-8')
+    assert len(nodes)==4 and all(n.get('status')=='queried' for n in nodes),nodes
+    assert all(n['snapshot']['all_idle'] and not n['snapshot']['controller_pids'] and not n['snapshot']['controller_scan_uncertain'] for n in nodes),nodes
+    assert all(all(s=='idle' for s in n['secondary_occupancy'].values()) for n in nodes),nodes
+    return nodes
+
+
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--args-file',type=Path,required=True,help='显式JSON：op_mode必填；batches必填，可选32/64/256/512/1024，不重跑128；launch_deadline_epoch必填且未来最多1小时；preflight_only默认false；collect_saved默认false；固定URMA6/T0/T1/C1/phase关闭')
+    parser.add_argument('--args-file',type=Path,required=True,help='显式JSON：op_mode必填；batches必填，可选32/64/256/512/1024，不重跑128；launch_deadline_epoch必填且未来最多1小时；preflight_only默认false；collect_saved默认false；verify_prelaunch_resources默认false，true只读核对两套占用探针；固定URMA6/T0/T1/C1/phase关闭')
     args=parser.parse_args();config=json.loads(args.args_file.read_text(encoding='utf-8'))
     mode=config['op_mode'];assert mode in STAGES
     batches=config['batches'];assert batches and len(set(batches))==len(batches)
@@ -40,11 +73,12 @@ def main():
     layout=json.loads((runs/'pr3-pod2-dispatch-layout-capacity-20261213/1/execution/layout-capacity.json').read_text(encoding='utf-8'))
     entry=next(r for r in layout['rows'] if r['world_size']==32 and r['capacity']==1024 and r['dispatch'])
     workspace=entry['registration_required_bytes']-(4<<20)
-    payload=setup['PAYLOAD'];payload['host']=adapt_host(payload['host'],sdk)
+    payload=setup['PAYLOAD'];payload['host']=add_prelaunch_diagnostics(adapt_host(payload['host'],sdk))
     assert payload['host'].count('seconds=min(600,')==1
     payload['host']=payload['host'].replace('seconds=min(600,','seconds=min(1200,')
     controller=safe_bootstrap_controller(setup['controller'],12)
     compile(payload['host'],'resumed-stage-host','exec');compile(controller,'resumed-stage-controller','exec')
+    resource_proof=check_prelaunch_resources(payload,output) if config.get('verify_prelaunch_resources',False) else None
     if config.get('collect_saved',False):
         from collect_saved_stage_performance import collect
         collected=collect(output)
@@ -53,8 +87,9 @@ def main():
         print(json.dumps(dict(status='PASS',purpose='resumed32p-stage-performance-preflight',op_mode=mode,
             batches=batches,transport='urma6',worker_sha256=WORKER_SHA,host_adaptation='PASS',controller_adaptation='PASS',
             launch_deadline_epoch=deadline,bootstrap_port_policy='outside-client-ephemeral-range',
-            npu_workloads_started=False,host_commands_run=bool(config.get('collect_saved',False)),
+            npu_workloads_started=False,host_commands_run=bool(config.get('collect_saved',False) or resource_proof),
             npu_host_runner_started=False,
+            prelaunch_resources=resource_proof,
             saved_performance=collected if config.get('collect_saved',False) else None)),flush=True)
         return
     phase=output/mode;phase.mkdir()
