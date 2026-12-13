@@ -48,12 +48,17 @@ def scan_rank(path, rank):
     return rows, events
 
 
-def accumulate(core_rows, events, durations, coverage):
+def accumulate(core_rows, events, durations, coverage, first_row_by_block):
     ordered = sorted(core_rows)
     windows = [("submit", a, b) for a, b, _ in ordered]
     for (_, end, block), (start, _, next_block) in zip(ordered, ordered[1:]):
         assert start >= end
         windows.append(("same_block_gap" if next_block == block else "cross_block_gap", end, start))
+        if next_block != block:
+            # A peer core on this rank could only start its row after observing all block credits.
+            ready = first_row_by_block[next_block]
+            assert ready <= start
+            windows.append(("cross_gap_after_observed_ready", max(end, ready), start))
     durations["first_to_last"].append(ordered[-1][1] - ordered[0][0])
     for kind, a, b in windows:
         durations[kind].append(b - a)
@@ -77,8 +82,13 @@ def node_report(node, folders):
         for rank in range(8 * node, 8 * node + 8):
             path = case / f"rank{rank:04d}_timer.csv.gz"
             rows, events = scan_rank(path if path.exists() else path.with_suffix(""), rank)
+            assert set(rows) == set(range(32))
+            first_row_by_block = {}
+            for sequence in rows.values():
+                for start, _, block in sequence:
+                    first_row_by_block[block] = min(start, first_row_by_block.get(block, start))
             for core, sequence in rows.items():
-                accumulate(sequence, events[core], durations, coverage)
+                accumulate(sequence, events[core], durations, coverage, first_row_by_block)
                 prefetch_count += sum(name == "prefetch_submit" for _, _, name in events[core])
         report[tag] = dict(durations=durations, coverage=coverage, prefetch_count=prefetch_count)
     return report
@@ -98,6 +108,7 @@ def summarize(nodes, tag, prefetch_enabled):
             coverage[kind].update(values)
     assert len(durations["submit"]) == 24576 and len(durations["first_to_last"]) == 2048
     assert len(durations["same_block_gap"]) + len(durations["cross_block_gap"]) == 24576 - 2048
+    assert len(durations["cross_gap_after_observed_ready"]) == len(durations["cross_block_gap"]) == 10240
     assert prefetch == (len(durations["same_block_gap"]) if prefetch_enabled else 0)
     result = {}
     for kind, values in durations.items():
@@ -108,7 +119,11 @@ def summarize(nodes, tag, prefetch_enabled):
         if total and kind in coverage:
             result[kind]["percent_of_cycles_in_span"] = {
                 key: round(100 * count / total, 2) for key, count in sorted(coverage[kind].items())}
-    return dict(prefetch_events=prefetch, intervals=result)
+    known_ready = sum(durations["cross_gap_after_observed_ready"])
+    cross_gap = sum(durations["cross_block_gap"])
+    assert 0 <= known_ready <= cross_gap and cross_gap > 0
+    return dict(prefetch_events=prefetch, intervals=result,
+                cross_gap_cycles_after_observed_ready_pct=round(100 * known_ready / cross_gap, 2))
 
 
 if __name__ == "__main__":
