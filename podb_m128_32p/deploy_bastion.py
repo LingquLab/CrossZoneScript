@@ -3,6 +3,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime,timezone
 import hashlib,json,pathlib,subprocess
 ROOT=pathlib.Path(__file__).parent
+BUILDER='7.248.102.57'
 HOSTS=['7.248.102.'+str(n) for n in range(65,69)]
 
 def command(argv,timeout=60):
@@ -13,8 +14,8 @@ def main():
  cfg=json.loads((ROOT/'deployment-input.json').read_text())
  for row in cfg['builds']:
   p=ROOT/(row['branch']+'-prepared.tar.gz')
-  command(['ssh','-o','BatchMode=yes','root@'+HOSTS[0],'docker cp openeuler-vllm-ascend-26.3.0.B063:'+str(p)+' '+str(p)])
-  command(['scp','-o','BatchMode=yes','root@'+HOSTS[0]+':'+str(p),str(p)])
+  command(['ssh','-o','BatchMode=yes','root@'+BUILDER,'docker cp deepep_test:'+str(p)+' '+str(p)])
+  command(['scp','-o','BatchMode=yes','root@'+BUILDER+':'+str(p),str(p)])
   assert hashlib.sha256(p.read_bytes()).hexdigest()==row['archive_sha256']
  def deploy(host):
   try:

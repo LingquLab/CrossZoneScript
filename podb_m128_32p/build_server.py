@@ -14,6 +14,8 @@ def main():
     task=ROOT/'m128';snapshot=task/'snapshot';began=time.monotonic()
     try:
         manifest=json.loads((snapshot/'source-manifest.json').read_text());assert manifest['commit']==COMMIT
+        target_info=json.loads((ROOT/'target-compiler-info.json').read_text())
+        assert cache_tools.compiler_info(CANN)==target_info,'Build/runtime compiler identities differ'
         for path,digest in manifest['files'].items():assert sha(snapshot/path)==digest,path
         origin=json.loads((ROOT/'reused-host-input.json').read_text());native=next((snapshot/'deep_gemm').glob('_C*.so'))
         previous=json.loads((ROOT/'prepare-result.json').read_text()) if (ROOT/'prepare-result.json').is_file() else {}
