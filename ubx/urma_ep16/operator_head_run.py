@@ -69,6 +69,13 @@ else:
  out['failure_samples']=[]
  for f in sorted(run.rglob('rank0.jsonl.failure.json')):
   d=json.loads(f.read_text());out['failure_samples'].append(dict(file=str(f.relative_to(run)),phase=d['phase'],rank=d['rank'],round=d['round'],core_words=d['core_words'][:2]+d['core_words'][-1:],queue_words=d['queue_words'][:6]+d['queue_words'][-2:]))
+ out['rdma_debug']=[]
+ for f in sorted(run.rglob('*.rdma-debug.json')):
+  rows=json.loads(f.read_text());bad=[r for r in rows if r['status']];different=[r for r in rows if r['used']!=r['expected']]
+  entry={'file':str(f.relative_to(run)),'failed':len(bad),'view_mismatches':len(different)}
+  if len(out['rdma_debug'])<2:
+   entry['samples']=(different[:1] or bad[:1])
+  out['rdma_debug'].append(entry)
 
 print(json.dumps(out))
 '''
