@@ -1,4 +1,4 @@
-"""Inspect a completed inter-send attempt and optionally validate saved rounds."""
+"""Inspect a completed distributed attempt and optionally validate saved rounds."""
 import json
 import re
 import sys
@@ -12,7 +12,7 @@ def errors(path):
         lines = stream.read().decode("utf-8", "replace").splitlines()
     found = []
     for line in lines:
-        if "correctness=pass" in line or not re.search(r"fail|error|exception|mismatch|invalid|unsupported|unrecognized|cannot|not found|requires|killed|signal|timeout|timed out|return code|exit status|deadline|abort|expired|exceed", line, re.I):
+        if "correctness=pass" in line or not re.search(r"fail|error|exception|mismatch|invalid|unsupported|unrecognized|cannot|not found|requires|killed|signal|SIGTERM|SIGKILL|SIGSEGV|timeout|timed out|return code|exit status|deadline|abort|expired|exceed", line, re.I):
             continue
         if re.search(r"password|secret|token|authorization|private key|https?://", line, re.I):
             continue
@@ -34,7 +34,13 @@ def inspect(base, number=1, batch=6, suite="T4"):
     selection = json.loads((attempt / "selection.json").read_text())
     messages = Counter()
     bench = attempt / "bench"
-    logs = list(bench.glob("batch-*/rank-*.log"))
+    cluster = suite in {"T6", "T7b", "T8", "T9"}
+    if cluster:
+        logs = list(bench.glob("batch-*/rank-*/stdout.log"))
+        if not logs:
+            logs = list(bench.glob(f"{suite}-*/performance/rank-*/stdout.log"))
+    else:
+        logs = list(bench.glob("batch-*/rank-*.log"))
     if not logs:
         logs = list(bench.glob(f"{suite}-*/rank-*.log"))
     for log in logs:
@@ -44,7 +50,7 @@ def inspect(base, number=1, batch=6, suite="T4"):
         cases = json.loads(commands.read_text())["case_ids"]
         native_groups.append({"group":commands.parent.name,"first":cases[0],"last":cases[-1],
                               "rank_logs":len(list(commands.parent.glob("rank-*.log")))})
-    return {
+    report = {
         "exit_code": outcome["exit_code"], "killed": outcome["killed"],
         "rank_exit_counts": dict(Counter(outcome["rank_exits"].values())),
         "selected": len(selection), "validated": outcome["validated"],
@@ -52,6 +58,15 @@ def inspect(base, number=1, batch=6, suite="T4"):
         "rank_logs": len(logs), "rank_errors": messages.most_common(10), "groups": native_groups,
         "launcher_errors": errors(attempt / "launcher.log"),
     }
+    if cluster:
+        launches = [*bench.glob("batch-*/launcher.log"), *bench.glob("*/performance/launcher.log")]
+        launch_errors = Counter()
+        for log in launches:
+            launch_errors.update(errors(log))
+        report.update(native_launches=len(launches), native_launcher_errors=launch_errors.most_common(10),
+                      manifest_written=(bench / "manifest.json").is_file(),
+                      cases_with_summary=len(list(bench.glob("*/summary.json"))))
+    return report
 
 
 def main():
@@ -66,8 +81,8 @@ def main():
     number = int(args.get("attempt",1))
     batch = int(args.get("batch",6))
     suite = args.get("suite","T4")
-    if suite not in {"T4","T5"}:
-        raise ValueError("expected an inter-send suite")
+    if suite not in {"T4","T5","T6","T7b","T8","T9"}:
+        raise ValueError("expected a distributed suite")
     attempt_args = [base, str(number), str(batch), suite]
     with connect(binding) as jump:
         node = binding["nodes"][0]
@@ -76,7 +91,7 @@ def main():
         if len(rows) != 1:
             raise ValueError("missing T4 attempt evidence")
         report = json.loads(rows[0])
-        if args.get("rank_tails"):
+        if args.get("rank_tails") and suite in {"T4","T5"}:
             details = execute(jump, node, ["python3", "-B", "-", "--tails", *attempt_args],
                               data=(HERE / "t4_peer_exit.py").read_bytes(), timeout=90)
             if len(details) != 1:
