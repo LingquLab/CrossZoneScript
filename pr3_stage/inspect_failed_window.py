@@ -18,6 +18,8 @@ SUBJECTS = {
         phase='window', run_prefix='ep64-perf-full-urma6p2-A1-', host_start=57, count=8),
     'tilexr64_6p2_bs64': dict(task='pr3-green64-resumed-full-20261213', iteration=5,
         phase='window', run_prefix='ep64-perf-full-urma6p2-B1-', host_start=57, count=8),
+    'native64_urma_mte_small': dict(task='pr3-green64-native-urma-dispatch-small-20261213', iteration=2,
+        phase='native-A1', run_prefix='ep64-native-urma-dispatch-full-mte-A1-', host_start=57, count=8),
 }
 
 
@@ -86,7 +88,7 @@ def export_summary(report):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--args-file', type=Path, required=True,
-        help='显式JSON subject=combine32/b1_64/native64_6p2/tilexr64_6p2_bs64；不接受任意run或主机，不启动NPU或清理进程')
+        help='显式JSON subject=combine32/b1_64/native64_6p2/tilexr64_6p2_bs64/native64_urma_mte_small；不接受任意run或主机，不启动NPU或清理进程')
     args = parser.parse_args()
     config = json.loads(args.args_file.read_text(encoding='utf-8'))
     spec = SUBJECTS[config['subject']]
@@ -96,7 +98,13 @@ def main():
     active = json.loads((phase / 'active-window.json').read_text(encoding='utf-8'))
     hosts = ['7.248.102.' + str(i) for i in range(spec['host_start'], spec['host_start'] + spec['count'])]
     assert active['hosts'] == hosts and active['candidate'] == CANDIDATE
-    if config['subject'] in ('native64_6p2', 'tilexr64_6p2_bs64'):
+    if config['subject']=='native64_urma_mte_small':
+        assert re.fullmatch(re.escape(spec['run_prefix'])+'[0-9a-f]{10}',active['run_id'])
+        assert (active['backend'],active['transport'],active['trial'])==('native','mte','A1')
+        assert active['dispatch_urma_write'] is True and active['batches']==[32] and active['timer_order']==[0]
+        assert active['worker_sha256']=='4a10dd59d1d294451c6fe9fe965a6b4da9037d0910c3f29fbecaa5a8d2ba723f'
+        assert len(active['plan'])==1 and active['plan'][0]['tokens']==32 and active['plan'][0]['policy']=='mte'
+    elif config['subject'] in ('native64_6p2', 'tilexr64_6p2_bs64'):
         assert re.fullmatch(re.escape(spec['run_prefix']) + '[0-9a-f]{10}', active['run_id'])
         identity = ('native', 'urma6p2', 'A1') if config['subject'] == 'native64_6p2' else ('tilexr', 'urma6p2', 'B1')
         assert (active['backend'], active['transport'], active['trial']) == identity
