@@ -12,13 +12,15 @@ from run_queued64_full import SOURCE_SHA,literal_assignments
 
 def main():
     p=argparse.ArgumentParser(description=__doc__)
-    p.add_argument('--args-file',type=Path,required=True,help='显式JSON：observe_seconds默认120、60～600；interval_seconds默认60、30～60；stop_at_epoch可选，绝对截止时间，默认仅使用观察时长。固定57–64，仅读取指定批次进程/目录/状态；不将短暂空闲当整批结束，不启动NPU，不操作65–68。')
+    p.add_argument('--args-file',type=Path,required=True,help='显式JSON：observe_seconds默认120、60～600；interval_seconds默认60、30～60；stop_at_epoch可选，绝对截止时间，默认仅使用观察时长；compact_stdout默认false，开启后省略目录、旧失败栈和进程路径。固定57–64，仅观察指定批次和卡占用。')
     args=p.parse_args();config=json.loads(args.args_file.read_text(encoding='utf-8'))
-    assert set(config)<= {'observe_seconds','interval_seconds','stop_at_epoch'}
+    assert set(config)<= {'observe_seconds','interval_seconds','stop_at_epoch','compact_stdout'}
     seconds=config.get('observe_seconds',120);interval=config.get('interval_seconds',60)
     assert type(seconds) is int and 60<=seconds<=600 and type(interval) is int and 30<=interval<=60
     stop_at=config.get('stop_at_epoch')
     assert stop_at is None or type(stop_at) is int
+    compact_stdout = config.get('compact_stdout', False)
+    assert type(compact_stdout) is bool
     output=args.args_file.resolve().parent;runs=Path.cwd()/'runs'
     source=(runs/'pr3-green64-full-main-matrix-20261213/3/execution/script.py').read_text(encoding='utf-8')
     assert hashlib.sha256(source.encode()).hexdigest()==SOURCE_SHA
@@ -63,6 +65,16 @@ def main():
         next_step='Use observed scheduler/status evidence to pin entirebatch completion rule before extended watch/resume; no idle-only launch')
     if stop_at is not None:
         report.update(stop_at_epoch=stop_at, cutoff_reached=time.time()>=stop_at)
+    if compact_stdout and report['master_detail'] is not None:
+        master = report['master_detail']
+        report['master_detail'] = {
+            'matching_processes': [
+                dict(pid=proc['pid'], parent_pid=proc['parent_pid'], executable=proc['executable'],
+                     script_names=[Path(path).name for path in proc['script_paths']])
+                for proc in master['matching_processes']
+            ],
+            'status_candidate_count': len(master['status_candidates']),
+        }
     (output/'batch-watch-observations.json').write_text(json.dumps(observations,indent=2)+'\n',encoding='utf-8')
     assert len(json.dumps(report).encode())<55000
     print(json.dumps(report),flush=True)
