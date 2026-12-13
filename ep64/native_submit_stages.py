@@ -81,14 +81,14 @@ def watch_bs64(directory):
 
 
 def analyze(directory, plan):
-    sys.argv = [sys.argv[0], "--args-file", str(directory / (RUN + ".json"))]
+    sys.argv = [sys.argv[0], "--args-file", str(directory / (plan["run"] + ".json"))]
     import resume
     program = Path(rows.__file__).read_text(encoding="utf-8")
-    folder = resume.run_output + "/timer-" + LABEL
     ranks = []
     resume.client = None
     try:
         for node in range(8):
+            folder = resume.node_output(node) + "/timer-" + LABEL
             cmd = shlex.join(["nice", "-n", "19", plan["python"], "-c", program, str(node), folder])
             part, = read_node(resume, node, cmd)
             assert set(map(int, part)) == set(range(node * 8, node * 8 + 8))

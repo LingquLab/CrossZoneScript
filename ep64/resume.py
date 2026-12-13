@@ -145,7 +145,8 @@ def wait_free(label):
     command = shlex.join(["bash","-c",PROBE])
     def poll(i):
         try:
-            rc, output = run_node(i, command, 16)
+            probe = ("TMPDIR=/dev/shm " + command) if str(i) in cfg.get("worker_paths", {}) else command
+            rc, output = run_node(i, probe, 16)
         except (OSError, EOFError, paramiko.SSHException):
             return "unknown"
         last = output.rstrip().rsplit("\n", 1)[-1].strip()
@@ -317,16 +318,24 @@ if sys.argv[3:] == ['tail-block']:
 Path(sys.argv[2]).write_text(driver.replace(anchor, anchor + capture), encoding='utf-8')
 """
 
+def node_output(i):
+    return cfg.get("worker_paths", {}).get(str(i), {}).get("output", run_output)
+
+
 def sample(kind, pct, bs, label=None, checkout=None, candidate_cache=None, kernel_sha256=None, routing="balanced"):
     label = label or ("upstream" if pct is None else "mte"+str(pct))
     tag = kind+"-"+label
-    output = run_output+"/"+tag
-    where = checkout or (source if pct is not None else baseline_source)
+    default_checkout = checkout or (source if pct is not None else baseline_source)
     wait_free(tag)
     record("running:"+tag,bs)
     def worker(i):
+        paths = cfg.get("worker_paths", {}).get(str(i), {})
+        output = node_output(i) + "/" + tag
+        where = paths.get("checkouts", {}).get(label, default_checkout)
+        setup = ["export TMPDIR=" + q(paths["tmpdir"]) + " PYTHONDONTWRITEBYTECODE=1"] if paths else []
         env = f"export MASTER_ADDR={q(hosts[0])} MASTER_PORT={int(cfg['master_port'])} WORLD_SIZE={len(hosts)} RANK={i} EP_DISABLE_BARRIER_PROFILING=0"
-        env += " DG_JIT_CACHE_DIR=" + q(candidate_cache or remote + ("/jit-base" if pct is None else "/jit-candidate"))
+        cache = paths.get("caches", {}).get(label, candidate_cache)
+        env += " DG_JIT_CACHE_DIR=" + q(cache or remote + ("/jit-base" if pct is None else "/jit-candidate"))
         if label in cfg.get("last_block_mte_percent", {}):
             percent = cfg["last_block_mte_percent"][label]
             assert percent in (0, 50, 100)
@@ -370,7 +379,7 @@ def sample(kind, pct, bs, label=None, checkout=None, candidate_cache=None, kerne
                                         """trap 'rm -f -- "$timer_driver"' EXIT""",
                                         shlex.join([args[0], "-c", driver_builder, args[1]]) + ' "$timer_driver"' + mode])
             launch = q(args[0]) + ' "$timer_driver" ' + shlex.join(args[2:])
-        command = "\n".join(["set -e","cd "+q(where),runtime_env,verify,env,"export PYTHONUNBUFFERED=1","mkdir -p "+q(output),prepare_driver,
+        command = "\n".join(["set -e",*setup,"cd "+q(where),runtime_env,verify,env,"export PYTHONUNBUFFERED=1","mkdir -p "+q(output),prepare_driver,
                             "started=$(date +%s)",
                             "timeout -k 18 2100 "+launch+" >"+q(log)+" 2>&1 || { rc=$?; "+phase+' "$rc" "$started"; tail -35 '+q(log)+'; exit "$rc"; }'])
         if check_reference(kind):
@@ -391,13 +400,14 @@ def sample(kind, pct, bs, label=None, checkout=None, candidate_cache=None, kerne
     if kind == "timer" and cfg.get("matched_bs64_windows"):
         for batch in cfg.get("core_window_batches", [64]):
             if batch in bs:
-                st["timer"][label][batch]["core_windows"] = matched_windows(output, batch)
+                st["timer"][label][batch]["core_windows"] = matched_windows(tag, batch)
     record("finished:"+tag,bs)
 
-def matched_windows(folder, batch):
+def matched_windows(tag, batch):
     from receive_overlap import summarize as summarize_cores
     program = Path(__file__).with_name("receive_overlap.py").read_text(encoding="utf-8")
     def fetch(node):
+        folder = node_output(node) + "/" + tag
         command = shlex.join([cfg["python"], "-c", program, "--node", str(node), json.dumps({"sample": folder}), str(batch)])
         return run_node(node, docker(command), 180)
     cores = {}
