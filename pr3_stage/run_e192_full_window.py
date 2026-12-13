@@ -1,0 +1,108 @@
+"""执行一个E192 full窗口；逐窗停止核验，四窗完成后另行合并ABBA。"""
+import argparse
+import ast
+import contextlib
+import hashlib
+import json
+from pathlib import Path
+import sys
+import time
+
+from run_queued64_full import BASE_SHA,CANDIDATE
+from run_urma_stage_performance import check_prelaunch_resources
+
+FULL_SHA='6dfe1edaba26b46ddb12fbfbe07854fcca5d09a0902c3f00c65375f1f10f48b5'
+BATCHES=[32,64,128,256,512,1024]
+ORDER=[('native','A1'),('tilexr','B1'),('tilexr','B2'),('native','A2')]
+
+
+def main():
+    p=argparse.ArgumentParser(description=__doc__)
+    p.add_argument('--args-file',type=Path,required=True,help='显式JSON：backend默认native，trial默认A1，transport默认mte，可选urma6/urma6p2；window_seconds默认1800、600～1800；preflight_only默认false；reference_iteration默认null，B1/B2/A2须引用同profile已通过Native A1。固定65–68/E192/full六BS/T0,T1/C1/at-first/phase0；仅一窗，失败不重试。实际启动前必须确认E192 no-combine第4轮PASS/cleanup；CPU预检不等待或访问设备。')
+    args=p.parse_args();config=json.loads(args.args_file.read_text(encoding='utf-8'))
+    assert set(config)<=set(('backend','trial','transport','window_seconds','preflight_only','reference_iteration'))
+    backend=config.get('backend','native');trial=config.get('trial','A1');transport=config.get('transport','mte');seconds=config.get('window_seconds',1800)
+    assert (backend,trial) in ORDER and transport in ('mte','urma6','urma6p2')
+    assert type(seconds) is int and 600<=seconds<=1800
+    output=args.args_file.resolve().parent;runs=Path.cwd()/'runs'
+    assets=runs/'pr3-pod2-e192-full-assets-20261213/4/execution'
+    proof=json.loads((assets/'e192-full-assets-proof.json').read_text(encoding='utf-8'))
+    assert proof['status']=='PASS' and proof['full_order_supported'] and proof['npu_workloads_started'] is False
+    payload=json.loads((assets/'payload_full_e192.json').read_text(encoding='utf-8'))
+    controller=(assets/'controller_full_e192.py').read_text(encoding='utf-8')
+    assert hashlib.sha256(payload['worker'].encode()).hexdigest()==proof['worker_sha256']==FULL_SHA
+    assert hashlib.sha256(payload['host'].encode()).hexdigest()==proof['host_sha256']=='0d150ded4f216d4197b5053ffc4f802a05a570963e6d923e49f275eb67e65e58'
+    assert hashlib.sha256(controller.encode()).hexdigest()==proof['controller_sha256']=='a0ca2b1d8cc8c24e0dfd39ea7733dea5fe296520e72cb8869ce0a406610442b2'
+    original=(runs/'pr3-pod2-full-mte-native-A1-20261212/1/execution/script.py').read_text(encoding='utf-8')
+    assert hashlib.sha256(original.encode()).hexdigest()==BASE_SHA
+    tree=ast.parse(original)
+    requested=next(ast.literal_eval(n.value) for n in tree.body if isinstance(n,ast.Assign) and any(isinstance(t,ast.Name) and t.id=='REQUESTED' for t in n.targets))
+    sdk=proof['sdk']
+    requested.update(backend=backend,trial=trial,transport=transport,batches=BATCHES,hosts=['7.248.102.'+str(i) for i in range(65,69)],
+        num_experts=192,model_variant='e192',dispatch_urma_write=False,phase_trace=False,
+        window_seconds=seconds,deadline_epoch=int(time.time())+seconds+600,
+        **{k:sdk[k] for k in ('sdk_commit','sdk_library_sha256','test_source_commit','host_publish_dir')})
+    snapshot=runs/'pr3-verified32-standalone-image-backup-20261212/1/execution/source/deepgemm_green64';sys.path.insert(0,str(snapshot))
+    phase=output/'window';phase.mkdir()
+    namespace=dict(__name__='e192_full_window',__file__=str(phase/'script.py'),REQUESTED=requested,PAYLOAD=payload)
+    exec(compile(controller,'e192-full-window-controller','exec'),namespace)
+    hosts=['7.248.102.'+str(i) for i in range(65,69)]
+    assert namespace.get('HOSTS')==hosts,'full controller host scope unavailable or changed; no NPU launch'
+    reference=None
+    iteration=config.get('reference_iteration')
+    if trial!='A1' and not config.get('preflight_only',False):
+        assert type(iteration) is int and iteration>0
+        reference=json.loads((runs/f'pr3-pod2-e192-full-window-20261213/{iteration}/execution/e192-full-window-summary.json').read_text(encoding='utf-8'))
+        assert reference['status']=='PASS' and reference['backend']=='native' and reference['trial']=='A1'
+        assert reference['num_experts']==192 and reference['transport']==transport and reference['cleanup_confirmed']
+        assert reference['batches']==BATCHES and reference['worker_sha256']==FULL_SHA
+    plan=dict(world_size=32,num_experts=192,experts_per_rank=6,op_mode='full',backend=backend,trial=trial,transport=transport,
+        batches=BATCHES,timer_order=[1,0] if trial in ('B2','A2') else [0,1],clock=1,align_mode='at-first',phase_trace=False,
+        warmups=10,iterations=30,candidate=CANDIDATE,worker_sha256=FULL_SHA,window_seconds=seconds,
+        reference_iteration=iteration,full_order=proof['full_order'],formal_abba_completed=False)
+    (output/'e192-full-plan.json').write_text(json.dumps(plan,indent=2)+'\n',encoding='utf-8')
+    summary_keys=sorted({k.arg for n in ast.walk(ast.parse(controller)) if isinstance(n,ast.Call) and isinstance(n.func,ast.Name) and n.func.id=='dict' for k in n.keywords if k.arg})
+    if config.get('preflight_only',False):
+        print(json.dumps(dict(status='PASS',purpose='E192 full window runner CPU preflight only',npu_workloads_started=False,
+            host_commands_run=False,plan=plan,controller_summary_fields=summary_keys,
+            raw_samples_aggregation='另用e192_full_records合并每侧两窗原始采样，不平均分位数')),flush=True)
+        return
+    current=json.loads((runs/'pr3-pod2-e192-stage-pair-20261213/4/execution/e192-stage-pair-summary.json').read_text(encoding='utf-8'))
+    assert current['status']=='PASS' and current['cleanup_confirmed'] and current['num_experts']==192 and current['paired_timer_cases']==12
+    assert current['op_mode']=='no-combine' and current['transport']=='mte' and current['batches']==BATCHES
+    check_prelaunch_resources(payload,output)
+    status_path=output/'e192-full-state.json'
+    status_path.write_text(json.dumps(dict(stage='STARTING_WINDOW',plan=plan,npu_launch_confirmed=None))+'\n',encoding='utf-8')
+    try:
+        with (phase/'coordinator.log').open('w',encoding='utf-8') as log,contextlib.redirect_stdout(log):namespace['main']()
+        window=json.loads((phase/'full-window-summary.json').read_text(encoding='utf-8'))
+        assert window['status']=='PASS' and window['world_size']==32 and window['candidate']==CANDIDATE
+        assert window['worker_sha256']==FULL_SHA and len(window['cases'])==12
+        active=json.loads((phase/'active-window.json').read_text(encoding='utf-8'))
+        assert active['hosts']==hosts and active['num_experts']==192
+        assert active['timer_order']==plan['timer_order']
+        expected=list(reversed(BATCHES)) if trial in ('B2','A2') else BATCHES
+        assert [row['tokens'] for row in active['plan']]==expected
+        from direct_ssh import DirectSSH
+        from session_ssh import HELPER
+        from deploy_four_direct import remote_script
+        utility=Path(__file__).with_name('e192_full_records.py').read_text(encoding='utf-8')
+        operation=utility+"\nrecords,digest=load_window_records(WINDOW,BATCHES)\nprint(json.dumps(dict(status='PASS',output_hashes_sha256=digest,records_verified=len(records),cleanup_confirmed=True,num_experts=192,npu_workloads_started=False)))\n"
+        with DirectSSH(output/'verify-output-logs',HELPER) as ssh:
+            checked=ssh.run(hosts[0],remote_script(operation,'WINDOW='+repr(window)+'\nBATCHES='+repr(BATCHES)+'\n'),'verify-full192',timeout=120)
+        assert checked.get('status')=='PASS' and checked['records_verified']==384,checked
+        if reference:assert checked['output_hashes_sha256']==reference['output_hashes_sha256'],'E192 full output fingerprints disagree with Native A1'
+        report=dict(window);report.update(plan,cleanup_confirmed=True,npu_workloads_started=True,
+            output_hashes_sha256=checked['output_hashes_sha256'],output_records_verified=384,host_model_assertions_all_ranks=True,
+            reference_a1_match=True if reference else None,paired_performance_eligible=False,
+            scope='仅本窗12项；正式ABBA须四窗均通过并从原始采样合并每侧60轮后验收')
+        (output/'e192-full-window-summary.json').write_text(json.dumps(report,indent=2)+'\n',encoding='utf-8')
+        status_path.write_text(json.dumps(dict(stage='WINDOW_PASS_VERIFIED',trial=trial,cleanup_confirmed=True))+'\n',encoding='utf-8')
+        print(json.dumps(report),flush=True)
+    except BaseException:
+        status_path.write_text(json.dumps(dict(stage='STOPPED_WITHOUT_VERIFIED_PASS',trial=trial,
+            active_window_exists=(phase/'active-window.json').exists(),note='保留原窗口终态与首错，不自动重跑或接续依赖窗'))+'\n',encoding='utf-8')
+        raise
+
+
+if __name__=='__main__':main()
