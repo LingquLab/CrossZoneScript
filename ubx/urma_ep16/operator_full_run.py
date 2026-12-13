@@ -34,6 +34,7 @@ trial=$3
 cann_env=$4
 rootinfo=$5
 fixture=$6
+expected_changes=$7
 source "$cann_env"
 export LD_LIBRARY_PATH="$root/dispatch-build:$root/runtime-install/lib:$root/runtime-install/lib64:$LD_LIBRARY_PATH"
 export TILEXR_UDMA_ROOTINFO_PATH="$rootinfo"
@@ -42,19 +43,24 @@ test -r "$fixture"
 test -x "$root/dispatch-build/ubx_operator_full_test"
 test -r "$root/dispatch-build/ubx_operator_head.o"
 test ! -e "$root/operator-full-$trial"
-# Assert this is a harness-only revision of the already-built operator.
-python3 - "$root" "$operator_root" <<'SOURCES'
+# Require the declared Host-only differences; all other operator files must match.
+python3 - "$root" "$operator_root" "$expected_changes" <<'SOURCES'
 import hashlib,json,pathlib,sys
-root,baseline=(pathlib.Path(p) for p in sys.argv[1:])
-checked=0
+root,baseline=(pathlib.Path(p) for p in sys.argv[1:3])
+expected=set(json.loads(sys.argv[3]));changed=set();checked=0
+assert expected <= {'host/operator_full.cpp','include/ubx/operator_full_launch.h'}
 for directory in ('kernel','include','host'):
  left=baseline/'source/dispatch/dispatch-release'/directory
  right=root/'source/dispatch/dispatch-release'/directory
  before={str(p.relative_to(left)):hashlib.sha256(p.read_bytes()).hexdigest() for p in left.rglob('*') if p.is_file()}
  after={str(p.relative_to(right)):hashlib.sha256(p.read_bytes()).hexdigest() for p in right.rglob('*') if p.is_file()}
- assert before and before==after,'operator implementation changed: '+directory
+ assert before and after,'operator source unavailable: '+directory
+ changed.update(directory+'/'+p for p in before.keys()|after.keys() if before.get(p)!=after.get(p))
  checked+=len(before)
-(root/'operator-source-equivalence.json').write_text(json.dumps({'matches':True,'files':checked,'baseline':str(baseline)}))
+assert changed==expected,'unexpected operator source changes: '+str(sorted(changed^expected))
+(root/'operator-source-equivalence.json').write_text(json.dumps({'matches':not changed,
+ 'expected_changes_match':True,'kernel_and_device_headers_match':True,
+ 'changed_paths':sorted(changed),'files':checked,'baseline':str(baseline)}))
 SOURCES
 # The versioned NPU checker has just established idle devices; also reject live NIC contexts/QPs.
 python3 - <<'NIC'
@@ -120,7 +126,9 @@ def main():
         assert checked.returncode==0 and json.loads(checked.stdout)['safe_to_use'], 'NPU devices busy or indeterminate; no workload launched'
         for key in ('cann_env','rootinfo','fixture'):
             assert str(args[key]).startswith('/') and '\n' not in args[key]
-        command = ['bash','-s','--',root,operator_root,trial,args['cann_env'],args['rootinfo'],args['fixture']]
+        expected = args.get('expected_operator_changes', [])
+        assert isinstance(expected,list) and set(expected) <= {'host/operator_full.cpp','include/ubx/operator_full_launch.h'}
+        command = ['bash','-s','--',root,operator_root,trial,args['cann_env'],args['rootinfo'],args['fixture'],json.dumps(expected)]
         run = remote(host, command, REMOTE.encode(), timeout=2100)
         Path('operator-full-'+trial+'.green.log').write_bytes(run.stdout+run.stderr)
     saved = remote(host, ['python3','-',root,trial], QUERY.encode(), timeout=120)

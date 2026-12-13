@@ -7,7 +7,7 @@ import json
 from pathlib import Path
 import runpy
 
-REVISION = '13d76c14490546e0e910709a0d4308047e61a4d1'
+REVISION = '8e2afd705c51566c0c31fa62d2b4a6f54c943da3'
 OPERATOR = '8d800f8f9bae706a4e76b54e034d8dd55671e2c1'
 
 
@@ -61,14 +61,14 @@ def main():
     args = json.loads(Path(parser.parse_args().args_file).read_text(encoding='utf-8'))
     assert args['host'] == 'root@90.90.93.79'
     assert args['revision'] == REVISION and args['operator_revision'] == OPERATOR
-    assert args['trial'] == 'trial1'
+    assert args['trial'] == 'trial2'
     directory = Path(args['directory'])
     assert not directory.exists(), 'destination exists; do not rerun'
     folder = Path(__file__).resolve().parent
     capture = io.StringIO()
     status = dict(host=args['host'],revision=REVISION,operator_revision=OPERATOR,
                   reboot=False,rerun=False,phase='build-test-collect')
-    receipt = Path('server79-full-'+REVISION[:12]+'-trial1.green.json')
+    receipt = Path('server79-full-'+REVISION[:12]+'-trial2.green.json')
     assert not receipt.exists(), 'execution receipt exists; do not replay'
     receipt.write_text(json.dumps(status),encoding='utf-8')
     exit_code = 0
@@ -80,7 +80,7 @@ def main():
     except Exception as error:
         status['error_type'] = type(error).__name__
         exit_code = 10
-    Path('server79-full-'+REVISION[:12]+'-trial1.green.log').write_text(capture.getvalue(),encoding='utf-8')
+    Path('server79-full-'+REVISION[:12]+'-trial2.green.log').write_text(capture.getvalue(),encoding='utf-8')
     try:
         for line in capture.getvalue().splitlines():
             row = json.loads(line)
