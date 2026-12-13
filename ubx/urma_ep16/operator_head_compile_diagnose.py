@@ -1,7 +1,7 @@
 """Isolate operator-head Vector compilation without starting devices or altering candidate sources."""
 import argparse,json,os,re,shlex,shutil,subprocess
 from pathlib import Path
-REMOTE=r'''
+REMOTE=r"""
 set -eo pipefail
 source /usr/local/Ascend/cann-9.3.0/set_env.sh
 python3 - __ROOT__ <<'PY'
@@ -38,7 +38,7 @@ for name,body in variants.items():
  results[name]={'exit':r.returncode,'errors':selected[:5]}
 print(json.dumps({'revision_root':str(root),'build_context':interesting[-10:],'variants':results,'evidence':str(folder)}))
 PY
-'''
+"""
 def main():
  p=argparse.ArgumentParser();p.add_argument('--args-file',required=True);args=json.loads(Path(p.parse_args().args_file).read_text())
  revision=args['revision'];assert re.fullmatch('[0-9a-f]{40}',revision)
