@@ -1,4 +1,5 @@
 """在原解码器拒绝timer时记录CPU lane原值，保持原异常及全部校验。"""
+import inspect
 import json
 from pathlib import Path
 
@@ -19,11 +20,9 @@ def install(module,output):
 
 
 def inject_worker(worker):
-    source=Path(__file__).read_text(encoding='utf-8')
+    source='import json\nfrom pathlib import Path\n\n'+inspect.getsource(install)
     marker="    assert deep_gemm._C._tilexr_combine_protocol_version==2"
     assert worker.count(marker)==1
     setup="\n    from deep_gemm.mega import timer as timer_module\n    capture={}\n    exec(compile("+repr(source)+",'combine-timer-capture','exec'),capture)\n    capture['install'](timer_module,args.output)"
-    # 模块源码中的inject_worker不会被执行；补足其定义所需的__file__绑定。
-    setup=setup.replace("capture={}","capture={'__file__':'combine-timer-capture.py'}")
     result=worker.replace(marker,marker+setup);compile(result,'combine-diagnostic-worker','exec')
     return result

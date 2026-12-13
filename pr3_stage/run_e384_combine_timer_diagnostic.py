@@ -9,6 +9,7 @@ from pathlib import Path
 import re
 import sys
 import time
+import traceback
 
 import run_urma_stage_performance as stage
 from run_queued64_full import BASE_SHA
@@ -50,11 +51,14 @@ def main():
         preflight_only=False,collect_saved=False,verify_prelaunch_resources=True,combine_timer_diagnostic=True))+'\n',encoding='utf-8')
     state_path=output/'e384-combine-diagnostic-state.json'
     state_path.write_text(json.dumps(dict(stage='RUNNING_OR_WAITING_FOR_ADMISSION',num_experts=384,batches=[32],timers=[0,1],window_seconds=300))+'\n',encoding='utf-8')
-    original=sys.argv;error=None
+    original=sys.argv;error=None;error_detail=None;error_origin=None
     try:
         sys.argv=[stage.__file__,'--args-file',str(params)]
         with (output/'stage-wrapper.log').open('w',encoding='utf-8') as log,contextlib.redirect_stdout(log):stage.main()
-    except BaseException as caught:error=type(caught).__name__
+    except BaseException as caught:
+        error=type(caught).__name__;error_detail=str(caught)[:400]
+        if isinstance(caught,SyntaxError):error_origin=dict(file=Path(caught.filename).name,line=caught.lineno)
+        (output/'stage-exception.log').write_text(traceback.format_exc(),encoding='utf-8')
     finally:sys.argv=original
     summary_path=output/'stage-performance-summary.json'
     if error is None:
@@ -67,7 +71,7 @@ def main():
         phase=output/'combine';active_path=phase/'active-window.json'
         if not active_path.exists():
             report=dict(status='PASS',purpose='E384 diagnostic admission failure evidence; not workload PASS',workload_status='FAIL',
-                npu_workloads_started=False,formal_performance_eligible=False,error=error,active_window_exists=False)
+                npu_workloads_started=False,formal_performance_eligible=False,error=error,error_detail=error_detail,error_origin=error_origin,active_window_exists=False)
         else:
             active=json.loads(active_path.read_text(encoding='utf-8'))
             assert active['candidate']==stage.CANDIDATE and active['backend']=='tilexr' and active['transport']=='urma6'
@@ -85,7 +89,7 @@ def main():
                 with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:nodes=list(pool.map(query,['7.248.102.'+str(i) for i in range(65,69)]))
             launched=any(n.get('node_result',{}).get('npu_workloads_started') is True for n in nodes)
             report=dict(status='PASS',purpose='E384 diagnostic failure evidence; workload FAIL preserved',workload_status='FAIL',
-                npu_workloads_started=True if launched else None,formal_performance_eligible=False,error=error,active_window_exists=True,
+                npu_workloads_started=True if launched else None,formal_performance_eligible=False,error=error,error_detail=error_detail,error_origin=error_origin,active_window_exists=True,
                 run_id=active['run_id'],num_experts=384,worker_sha256=active['worker_sha256'],nodes=nodes)
     state_path.write_text(json.dumps(dict(stage='DIAGNOSTIC_TERMINAL',workload_status=report['workload_status']))+'\n',encoding='utf-8')
     (output/'e384-combine-diagnostic-summary.json').write_text(json.dumps(report,indent=2)+'\n',encoding='utf-8')
