@@ -62,6 +62,7 @@ def main():
             correctness_samples_passed=bool(rows) and all(x.get('correctness') == 'PASS' and
                 len(x.get('measurement', {}).get('samples', [])) == 30 for x in rows),
             cleanup_flags_true=sum(x.get('cleanup_completed') is True for x in rows),
+            model_identity_192_verified=bool(rows) and all(x.get('num_experts')==192 and x.get('experts_per_rank')==6 for x in rows),
             newest_record_utc=utc(max(p.stat().st_mtime for p in files)) if files else None,
             directory_mtime_utc=utc(folder.stat().st_mtime)))
     log = root / 'worker.log'
@@ -94,7 +95,7 @@ def main():
         r['log_scan'] = dict(total_bytes=size, scanned_bytes=len(data), complete=size <= 4 * 1024 * 1024,
             matching_error_lines=len(errors), first_errors=errors[:5], last_errors=errors[-2:] if len(errors)>5 else [],
             primary_errors=[line for line in errors if re.search(r'[A-Za-z_]+Error:|\berror:',line) and 'Terminating process' not in line][:8],
-            traceback_frames=list(dict.fromkeys(frames))[:4], event_count=len(events), last_events=events[-4:])
+            traceback_frames=list(dict.fromkeys(frames))[-8:], event_count=len(events), last_events=events[-4:])
     pids = sorted({pid for card in state['cards'] for pid in card['pids']})
     boot = next(float(line.split()[1]) for line in Path('/proc/stat').read_text().splitlines() if line.startswith('btime '))
     hz = os.sysconf('SC_CLK_TCK')

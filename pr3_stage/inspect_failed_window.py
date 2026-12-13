@@ -22,6 +22,8 @@ SUBJECTS = {
         phase='native-A1', run_prefix='ep64-native-urma-dispatch-full-mte-A1-', host_start=57, count=8),
     'native64_public_cq_queued': dict(task='pr3-green64-native-urma-dispatch-small-20261213', iteration=4,
         queued_attempt=True,run_prefix='ep64-native-urma-dispatch-full-mte-A1-',host_start=57,count=8),
+    'e192_full_mte_a1': dict(task='pr3-pod2-e192-full-window-20261213',iteration=1,phase='window',
+        run_id='ep32-e192-perf-full-mte-A1-a2ab6a8ad5',host_start=65,count=4),
 }
 
 
@@ -48,7 +50,7 @@ def compact_node(node):
     cases = node.get('cases', [])
     result['saved_case_count'] = len(cases)
     result['cases'] = [{k: c[k] for k in ('case', 'records', 'local_ranks_match',
-        'correctness_samples_passed', 'cleanup_flags_true', 'newest_record_utc') if k in c} for c in cases[:12]]
+        'correctness_samples_passed', 'cleanup_flags_true', 'newest_record_utc','model_identity_192_verified') if k in c} for c in cases[:12]]
     log = node.get('log_scan', {})
     result['log_scan'] = {k: log[k] for k in ('total_bytes', 'scanned_bytes', 'complete',
         'matching_error_lines', 'event_count') if k in log}
@@ -91,7 +93,7 @@ def export_summary(report):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--args-file', type=Path, required=True,
-        help='显式JSON subject=combine32/b1_64/native64_6p2/tilexr64_6p2_bs64/native64_urma_mte_small/native64_public_cq_queued；固定失败窗，第4轮从受限attempt目录解析；不接受任意run/主机，不启动NPU或清理进程')
+        help='显式JSON subject=combine32/b1_64/native64_6p2/tilexr64_6p2_bs64/native64_urma_mte_small/native64_public_cq_queued/e192_full_mte_a1；固定失败窗，不接受任意run/主机，不启动NPU或清理进程；E192固定首个full NativeA1。')
     args = parser.parse_args()
     config = json.loads(args.args_file.read_text(encoding='utf-8'))
     spec = SUBJECTS[config['subject']]
@@ -109,7 +111,13 @@ def main():
     active = json.loads((phase / 'active-window.json').read_text(encoding='utf-8'))
     hosts = ['7.248.102.' + str(i) for i in range(spec['host_start'], spec['host_start'] + spec['count'])]
     assert active['hosts'] == hosts and active['candidate'] == CANDIDATE
-    if config['subject'] in ('native64_urma_mte_small','native64_public_cq_queued'):
+    if config['subject']=='e192_full_mte_a1':
+        assert active['run_id']==spec['run_id']
+        assert (active['backend'],active['transport'],active['trial'])==('native','mte','A1')
+        assert active['num_experts']==192 and active['worker_sha256']=='6dfe1edaba26b46ddb12fbfbe07854fcca5d09a0902c3f00c65375f1f10f48b5'
+        assert active['timer_order']==[0,1] and [row['tokens'] for row in active['plan']]==[32,64,128,256,512,1024]
+        assert all(row['mode']=='full' and row['policy']=='mte' for row in active['plan'])
+    elif config['subject'] in ('native64_urma_mte_small','native64_public_cq_queued'):
         assert re.fullmatch(re.escape(spec['run_prefix'])+'[0-9a-f]{10}',active['run_id'])
         assert (active['backend'],active['transport'],active['trial'])==('native','mte','A1')
         assert active['dispatch_urma_write'] is True and active['batches']==[32] and active['timer_order']==[0]
@@ -154,7 +162,7 @@ def main():
     report = dict(status='PASS', purpose='bounded read-only failure evidence; not workload PASS',
         subject=config['subject'], npu_workloads_started=False, window_identity={key: active[key] for key in
         ('run_id', 'control', 'backend', 'transport', 'mode', 'trial', 'worker_sha256', 'candidate',
-         'batches', 'timer_order', 'bootstrap_port', 'window_seconds', 'deadline_epoch','writer_overlay','writer_overlay_sha256') if key in active}, nodes=nodes)
+         'batches', 'timer_order', 'bootstrap_port', 'window_seconds', 'deadline_epoch','writer_overlay','writer_overlay_sha256','num_experts','model_variant','sdk_commit') if key in active}, nodes=nodes)
     if spec.get('queued_attempt'):
         report['queue_state']=state
         p=execution/'previous-admission-proof.json'
@@ -169,7 +177,12 @@ def main():
             report[name] = [{key: row[key] for key in ('host', 'node', 'status', 'stage', 'reason',
                 'exit_code', 'cleanup_confirmed') if key in row} for row in rows[:8]]
     (output / 'failed-window-evidence.json').write_text(json.dumps(report, indent=2) + '\n', encoding='utf-8', newline='\n')
-    print(json.dumps(export_summary(report)), flush=True)
+    exported=export_summary(report)
+    if config['subject']=='e192_full_mte_a1':
+        for selected,complete in zip(exported['nodes'],nodes):
+            selected['failure_traceback_tail']=complete.get('log_scan',{}).get('traceback_frames',[])[-8:]
+    assert len(json.dumps(exported).encode())<55000
+    print(json.dumps(exported), flush=True)
 
 
 if __name__ == '__main__':
