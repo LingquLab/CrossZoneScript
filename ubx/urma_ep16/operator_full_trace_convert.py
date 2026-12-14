@@ -31,7 +31,7 @@ PAIRS = [(IDS[name], IDS[name[:-5]+'End'], label(name[:-5]))
          for name in IDS if name != 'Begin' and name.endswith('Begin') and name[:-5]+'End' in IDS]
 PAIRS += [(IDS[a], IDS[b], name) for a, b, name in (
     ('Begin','End','source_operator_head'), ('Begin','RoundEnd','full_round'),
-    ('Begin','InputReady','input'), ('InputReady','SelectionReady','selection_13pct'),
+    ('Begin','InputReady','input'), ('InputReady','SelectionReady','selection'),
     ('SelectionReady','OrdinalsReady','ordinals'), ('OrdinalsReady','ControlReady','control_build'),
     ('ControlReady','ControlPublished','control_publish'),
     ('RelayBegin','RelayBitmapReady','relay_bitmap_wait'),
