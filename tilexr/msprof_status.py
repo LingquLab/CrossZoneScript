@@ -21,6 +21,8 @@ def processes(base, root):
             if kind.startswith("python") and any(os.fsencode(root / "controller" / name) in argv
                                                  for name in ("campaign.py","msprof_pipeline.py")):
                 found["scheduler"] += 1
+            elif os.fsencode(root / "controller/batch_devices.py") in argv and b"--hold" in argv:
+                found["reservation"] += 1
             elif argv[0] == binary:
                 found["benchmark"] += 1
             elif any(prefix in arg for arg in argv) and any(
@@ -59,6 +61,16 @@ def snapshot(base, leader):
         result["verified_at_switch"] = pipeline["verified"]
         result["devices_acquired"] = sum(row["event"] == "batch_acquired" for row in events)
         result["devices_released"] = sum(row["event"] == "devices_released" for row in events)
+        keys = ("event","unix","suite","batch","count","devices","interrupted","validating","rc","passed")
+        history = [row for row in events if row["unix"] >= pipeline["unix"]]
+        result["pipeline_events"] = [{k:r[k] for k in keys if k in r} for r in history[-18:]]
+        result["reservation_signalled"] = any(row.get("detail") == "device reservation signalled" for row in history)
+        plan = json.loads((root / "batches-20/plan.json").read_text())
+        acquired = next((row for row in reversed(history) if row["event"] == "batch_acquired"), None)
+        if acquired:
+            batch_ids = [r["id"] for r in plan[acquired["batch"]-1]]
+            pending = [cid for cid in batch_ids if cid not in state.get("passed", ())]
+            result.update(planned_in_batch=len(batch_ids), pending_in_batch=len(pending), next_pending=pending[:1])
     timings = []
     wait = start = None
     for row in events:
@@ -93,6 +105,10 @@ def snapshot(base, leader):
         result["attempt"] = attempt.name
         result["selection"] = selection[:1]
         result["outcome_exists"] = (attempt / "outcome.json").is_file()
+        result["device_complete"] = (attempt / "device-complete").is_file()
+        if result["outcome_exists"]:
+            outcome = json.loads((attempt / "outcome.json").read_text())
+            result["outcome"] = {key:outcome[key] for key in ("exit_code","validated","killed") if key in outcome}
         result["msprof_csv_count"] = sum(1 for pat in ("op_summary*.csv", "kernel_details*.csv")
                                           for _ in (attempt / "bench").rglob(pat))
     return result
