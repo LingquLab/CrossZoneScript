@@ -10,13 +10,14 @@ import sys
 import time
 
 from bootstrap_ports import adapt_controller as safe_bootstrap_controller
-from run_urma_stage_performance import add_prelaunch_diagnostics
+from run_urma_stage_performance import STAGES, add_prelaunch_diagnostics
 
 CANDIDATE='718e93f0fdfb5ff2d759bb2463849f94593a6a0a'
 WORKER_SHA='bd90ee2726ef89a03720dd96750786df8573554ef2c034ec2ac526bca3606ac4'
 SOURCE_SHA='6b073942633cead9198f6f639f1e4ddce855fd1cc29449138c0262232153d17a'
 BASE_SHA='62035c2f41045a00e7d3bf7b7ac16928306feb71bc475560cba41ee51ac1e847'
 BATCHES=[32,64,128,256,512,1024]
+STAGE_WORKER_SHA='b43e456db13296bfdbf60e371d98019ffe002b31db630f4a2259a40ed5bb24a6'
 
 
 def literal_assignments(source):
@@ -50,10 +51,31 @@ def adapt_host(source, require_runc=False):
     return add_prelaunch_diagnostics(source)
 
 
-def read_reference(config,runs,transport,expected_pairs):
+def adapt_stage(controller,host):
+    plan="plan=[dict(id='full-bs'+str(bs).zfill(4),mode='full',"
+    assert controller.count(plan)==1
+    controller=controller.replace(plan,"plan=[dict(id=requested['op_mode']+'-bs'+str(bs).zfill(4),mode=requested['op_mode'],")
+    marker="        initialized=ssh.run(HOSTS[0],prelude+initialize,'initialize-window',timeout=30)"
+    assert controller.count(marker)==1
+    controller=controller.replace(marker,"        prelude+='MODE='+repr(requested['op_mode'])+'\\n'\n"+marker)
+    label="run_id='ep64-perf-full-'+TRANSPORT"
+    assert controller.count(label)==1
+    controller=controller.replace(label,"run_id='ep64-perf-'+MODE+'-'+TRANSPORT")
+    output="fingerprints[str(rank)]=row['output_sha256']"
+    assert controller.count(output)==1
+    controller=controller.replace(output,"fingerprints[str(rank)]=row['comparison_reference']")
+    check="assert record['allocation_capacity']==1024 and record['output_sha256']"
+    assert host.count(check)==1
+    host=host.replace(check,"""assert record['allocation_capacity']==1024 and record['comparison_reference']['kind']
+                        has_gmm='gmm' in CONFIG['stages']
+                        assert (record['comparison_reference']['sha256'] is not None)==has_gmm""")
+    return controller,host
+
+
+def read_reference(config,runs,transport,expected_pairs,mode,worker_sha):
     task=config.get('reference_task')
     iteration=config.get('reference_iteration')
-    if transport=='mte' and task is None and iteration is None:
+    if mode=='full' and transport=='mte' and task is None and iteration is None:
         path=runs/'pr3-green64-full-main-matrix-20261213/1/execution/mte/A1/full-window-summary.json'
     else:
         assert type(iteration) is int and iteration>0
@@ -63,7 +85,8 @@ def read_reference(config,runs,transport,expected_pairs):
     reference=json.loads(path.read_text(encoding='utf-8'))
     assert reference['status']=='PASS' and reference['transport']==transport and reference['trial']=='A1'
     assert reference['backend']=='native' and reference['world_size']==64
-    assert reference['candidate']==CANDIDATE and reference['worker_sha256']==WORKER_SHA
+    assert reference['candidate']==CANDIDATE and reference['worker_sha256']==worker_sha
+    assert reference.get('op_mode','full')==mode,'reference A1 operator mode mismatch'
     assert reference['all_nodes_cleanup_confirmed'] and len(reference['cases'])==len(expected_pairs)
     assert {(c['bs'],c['timer']) for c in reference['cases']}==expected_pairs,'reference A1 batches mismatch'
     return reference
@@ -74,13 +97,18 @@ def main():
     parser.add_argument('--args-file',type=Path,required=True,help=(
         '显式 JSON。backend 必填 native/tilexr，transport 默认 urma6，可选 mte/urma6p2。'
         'trial 默认 A1。batches 默认 [32,64,128,256,512,1024]，每 BS 固定 T0/T1/C1、MTE Dispatch、phase 关闭。'
+        'op_mode 默认 full，可选六种非 full 阶段裁剪，关闭 Combine 的模式使用 mte。'
         'queue_wait_seconds 默认 14400，window_seconds 默认 1800。preflight_only 和 require_runc 默认 false。'
         'stop_at_epoch 默认 null，设置后限制新窗口启动和节点运行期限。'
         '后续窗口须引用同批次 A1，reference_task 默认历史任务，reference_iteration 默认 null。'
         '全批次 mte 未指定参考时使用已验收的历史 A1。'))
     args=parser.parse_args();config=json.loads(args.args_file.read_text(encoding='utf-8'))
     backend=config['backend'];transport=config.get('transport','urma6');trial=config.get('trial','A1')
+    mode=config.get('op_mode','full')
     assert backend in ('native','tilexr') and transport in ('mte','urma6','urma6p2')
+    assert mode=='full' or mode in STAGES
+    if mode!='full' and 'combine' not in STAGES[mode]:
+        assert transport=='mte','无 Combine 阶段只安排 MTE'
     assert (backend,trial) in (('native','A1'),('tilexr','B1'),('tilexr','B2'),('native','A2'))
     batches=config.get('batches',BATCHES)
     assert type(batches) is list and batches and all(type(bs) is int and bs in BATCHES for bs in batches)
@@ -110,13 +138,19 @@ def main():
     # 原失败窗口保留；拆分批次仍执行原worker、输出及最终cleanup检查。
     payload['host']=adapt_host(saved['HOST_CODE'],require_runc);payload['resource']=saved['RESOURCE_CODE']
     controller=adapt_controller(saved['CONTROLLER'],timer_cases)
+    worker_sha=WORKER_SHA
+    if mode!='full':
+        payload['worker']=Path(__file__).with_name('pod2_stage_capability_worker.py').read_text(encoding='utf-8')
+        assert hashlib.sha256(payload['worker'].encode()).hexdigest()==STAGE_WORKER_SHA
+        worker_sha=STAGE_WORKER_SHA
+        controller,payload['host']=adapt_stage(controller,payload['host'])
     compile(payload['host'],'queued64-host','exec');compile(controller,'queued64-controller','exec')
-    reference=None if trial=='A1' else read_reference(config,runs,transport,expected_pairs)
+    reference=None if trial=='A1' else read_reference(config,runs,transport,expected_pairs,mode,worker_sha)
     plan=dict(backend=backend,transport=transport,trial=trial,batches=batches,timer_cases=timer_cases,
         world_size=64,hosts=['7.248.102.'+str(i) for i in range(57,65)],devices_per_host=list(range(8)),
         queue_wait_seconds=wait,window_seconds=seconds,clock=1,align_mode='at-first',lead_us=200000,
         warmups=10,iterations_per_side_per_case=30,dispatch_urma_write=False,phase_trace=False,
-        candidate=CANDIDATE,worker_sha256=WORKER_SHA,prior_failed_mte_window_preserved=True)
+        candidate=CANDIDATE,worker_sha256=worker_sha,op_mode=mode,prior_failed_mte_window_preserved=True)
     if cutoff is not None:
         plan['stop_at_epoch']=cutoff
     if require_runc:
@@ -129,6 +163,8 @@ def main():
     snapshot=runs/'pr3-verified32-standalone-image-backup-20261212/1/execution/source/deepgemm_green64';sys.path.insert(0,str(snapshot))
     requested=dict(backend=backend,transport=transport,trial=trial,batches=batches,
         queue_wait_seconds=wait,window_seconds=seconds,dispatch_urma_write=False,purpose='resumed64p-full-performance')
+    if mode!='full':
+        requested.update(op_mode=mode,stages=STAGES[mode],purpose='resumed64p-stage-performance')
     phase=output/'window';phase.mkdir()
     state=output/'queue-state.json'
     state.write_text(json.dumps(dict(stage='WAITING_FOR_IDLE',plan=plan,npu_workloads_started=False))+'\n',encoding='utf-8')
@@ -147,11 +183,11 @@ def main():
         with (phase/'coordinator.log').open('w',encoding='utf-8') as log,contextlib.redirect_stdout(log):namespace['main']()
         report=json.loads((phase/'full-window-summary.json').read_text(encoding='utf-8'))
         assert report['status']=='PASS' and report['world_size']==64 and report['all_nodes_cleanup_confirmed']
-        assert len(report['cases'])==timer_cases and report['candidate']==CANDIDATE and report['worker_sha256']==WORKER_SHA
+        assert len(report['cases'])==timer_cases and report['candidate']==CANDIDATE and report['worker_sha256']==worker_sha
         assert {(c['bs'],c['timer']) for c in report['cases']}==expected_pairs
         if reference is not None:assert report['output_hashes_sha256']==reference['output_hashes_sha256'],'same-profile Native A1 output fingerprints mismatch'
         report.update(formal_abba_completed=False,prior_failed_mte_window_preserved=True,
-            reference_a1_match=True if reference is not None else None,requested_batches=batches,timer_cases=timer_cases,
+            reference_a1_match=True if reference is not None else None,requested_batches=batches,timer_cases=timer_cases,op_mode=mode,
             scope=f'本次独立窗口{timer_cases}case；原失败不改写，拆窗不冒充六BS完整矩阵或ABBA，完整ABBA须独立核验四窗')
         report['configuration']=dict(hidden=5120,intermediate_hidden=2304,experts=384,topk=6,shared_experts=1,
             clamp=10,low_latency=1,routing='balanced',output='BF16',allocation_capacity=1024,
@@ -165,6 +201,10 @@ def main():
             control='Native HCCL；TileXR同域Host bootstrap，无Gloo',
             container_image='sha256:6894d9e1a4ddcaf28a062520d74e289a8d85d0aebf0f5d76ed5431418b754b2e',
             sdk_identity='沿用原64p已验收容器；本回执未重新导出SDK库哈希')
+        if mode!='full':
+            report['configuration'].update(dispatch='MTE' if 'dispatch' in STAGES[mode] else '-',
+                combine=transport if 'combine' in STAGES[mode] else '-',
+                timing_boundary='阶段准备、JIT、clock校准及校验在event外；C1/at-first/lead200000us')
         (output/'queued64-full-summary.json').write_text(json.dumps(report,indent=2)+'\n',encoding='utf-8')
         state.write_text(json.dumps(dict(stage='WINDOW_PASS',control_dir=report['control_dir'],timer_cases=timer_cases))+'\n',encoding='utf-8')
         # 完整端点及逐rank内容留在绿区；跨区仅返回每case统计和固定身份。
