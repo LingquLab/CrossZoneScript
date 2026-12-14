@@ -11,6 +11,9 @@ assert socket.gethostname()=='root-188'
 root=pathlib.Path('/root/ubx-ep16-urma-78ae49aa1f99')
 case=root/'operator-full-trial1/groups4-bs512'
 out={'read_only':True,'rank_logs':{},'ports':[],'resources':{},'processes':[]}
+def read_attribute(path):
+    try:return path.read_text().strip()
+    except OSError as error:return {'read_error':error.errno}
 for rank in range(16):
     path=case/f'rank{rank}.log'
     if not path.is_file():continue
@@ -27,12 +30,13 @@ for nic in sorted(pathlib.Path('/sys/class/infiniband').iterdir()):
     for index in range(4):
         gid=port/'gids'/str(index);kind=port/'gid_attrs/types'/str(index);net=port/'gid_attrs/ndevs'/str(index)
         if not gid.is_file():continue
-        value=gid.read_text().strip()
-        gids.append({'index':index,'nonzero':bool(value.replace('0','').replace(':','')),
-            'type':kind.read_text().strip() if kind.is_file() else None,
-            'netdev':net.read_text().strip() if net.is_file() else None})
+        value=read_attribute(gid)
+        gids.append({'index':index,'nonzero':bool(value.replace('0','').replace(':','')) if isinstance(value,str) else None,
+            'gid_read_error':value.get('read_error') if isinstance(value,dict) else None,
+            'type':read_attribute(kind) if kind.is_file() else None,
+            'netdev':read_attribute(net) if net.is_file() else None})
     out['ports'].append({'nic':nic.name,'pci':(nic/'device').resolve().name,
-        'state':(port/'state').read_text().strip(),'physical':(port/'phys_state').read_text().strip(),'gids':gids})
+        'state':read_attribute(port/'state'),'physical':read_attribute(port/'phys_state'),'gids':gids})
 pids=set()
 for kind in ('ctx','qp'):
     result=subprocess.run(['rdma','-j','resource','show',kind],capture_output=True,text=True,timeout=20)
