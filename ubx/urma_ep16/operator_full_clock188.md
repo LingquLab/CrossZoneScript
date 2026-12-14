@@ -17,3 +17,9 @@ python ubx/urma_ep16/operator_full_clock188.py --args-file ubx/urma_ep16/operato
 脚本保存每个阶段的 `.green.json` 和 `.green.log`；失败退出非零，不能将证据收集成功解释成测试通过。不得重放已有 trial。继续测试时为 `trial` 和 `directory` 同时指定新的值，先检查此前副作用。脚本不重启、不 reset、不终止其他工作负载。
 
 默认 trial4 使用新的证据目录。设备打点统计覆盖800个rank样本、44800个core样本及50个每轮最慢rank样本，分别给出均值、P95；trace 仅取相同轮次的时间戳，核对全部同步到达和返回顺序。
+
+## 用户指定的后续重试规则
+
+使用 `operator188_retry_until_pass.py` 和同名 args 示例。每次先读取16张卡和八个NIC的占用，记录PID、starttime和exe，发送信号前重新核对身份，先TERM，必要时KILL。仅清理本次查询到的用户NPU/NIC占用进程，保留驱动服务及所有测试证据，不重启或reset。清理后资源未知或仍忙时不启动负载。
+
+固定源码与校时、BS512、10轮预热、50轮测量、首末轮详细打点参数。当前批次使用trial5到trial14，最多进行10轮清理和测试；失败直接继续，不调用诊断脚本，不根据错误修改参数。首次完整通过即停止。每轮结果和批次状态独立保存，成功trace仍是目录中唯一文件。批次ID、trial及目标目录已使用时拒绝重放；用`operator188_retry_status.py`只读获取已保存状态。

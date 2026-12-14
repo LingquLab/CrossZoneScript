@@ -1,0 +1,11 @@
+{
+  "host": "root@90.90.93.188",
+  "revision": "43f6c399881e47d4593a2e35932a0daf88b1a56f",
+  "batch_id": "local-sync-clean-retry1",
+  "start_trial": 5,
+  "max_attempts": 10,
+  "authorize_cleanup": true,
+  "clock_sync": true,
+  "reboot_before_test": false,
+  "directory_base": "D:/ChenBohao/09-Tackle/01-BUX-disp-comb/result-trace/server188"
+}
