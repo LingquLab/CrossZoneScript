@@ -7,15 +7,17 @@ import runpy
 
 parser=argparse.ArgumentParser();parser.add_argument('--args-file',required=True)
 args=json.loads(Path(parser.parse_args().args_file).read_text(encoding='utf-8'))
-assert args['host']=='root@90.90.93.79'
+assert args['host'] in ('root@90.90.93.79','root@90.90.93.188')
+revision=args.get('revision','f58a9a00d28181eade4397188d58ae52417a005e')
+assert re.fullmatch('[0-9a-f]{40}',revision)
 trial=args.get('trial','trial1')
 assert re.fullmatch('trial[0-9]+',trial)
-prefix='server79-full-mixed-f58a9a00d281-'+trial
+prefix='server'+args['host'].rsplit('.',1)[1]+'-full-mixed-'+revision[:12]+'-'+trial
 path=Path(prefix+'.green.json')
 out=dict(saved_only=True,new_workload_launched=False,new_reboot_issued=False,receipt_exists=path.exists())
 if path.is_file():out['receipt']=json.loads(path.read_text(encoding='utf-8'))
 out['green_errors']={}
-for suffix in ('.green.log','-clock-build.green.log','-calibration.green.log','-remote.green.log','-saved.green.log'):
+for suffix in ('.green.log','-prerequisites.green.log','-clock-build.green.log','-calibration.green.log','-remote.green.log','-saved.green.log'):
     log=Path(prefix+suffix)
     if not log.is_file():continue
     lines=log.read_text(encoding='utf-8',errors='replace').splitlines()
@@ -48,7 +50,7 @@ for path in sorted(calibration.glob('local*.log')):
     out['calibration']['logs'][path.name]=dict(bytes=path.stat().st_size,messages=list(dict.fromkeys(hits))[-2:])
 print(json.dumps(out,separators=(',',':')))
 '''
-query=query.replace('trial1',trial)
+query=query.replace('trial1',trial).replace('f58a9a00d281',revision[:12])
 result=remote(args['host'],['python3','-I','-'],query.encode(),timeout=90)
 Path(prefix+'-recovery.green.log').write_bytes(result.stdout+result.stderr)
 assert result.returncode==0,'saved server state query failed'
