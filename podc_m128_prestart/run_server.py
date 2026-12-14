@@ -28,6 +28,13 @@ def line(proc, timeout):
     return value
 
 
+def wait_lease(proc):
+    # communicate() closes stdin; leases need that channel to remain open while running.
+    proc.wait(timeout=675)
+    stdout, stderr = proc.communicate(timeout=10)
+    return dict(exit_code=proc.returncode, stdout_tail=stdout[-200:], stderr_tail=stderr[-500:])
+
+
 def cleanup():
     code = '''import pathlib,json
 root=pathlib.Path(ROOT_VALUE);active=[]
@@ -118,11 +125,8 @@ def main():
             acquire(clients, state, save)
             state.update(stage='running', test_started=True)
             save()
-            def wait(proc):
-                stdout, stderr = proc.communicate(timeout=675)
-                return dict(exit_code=proc.returncode, stdout_tail=stdout[-200:], stderr_tail=stderr[-500:])
             with ThreadPoolExecutor(max_workers=8) as pool:
-                exits = list(pool.map(wait, clients))
+                exits = list(pool.map(wait_lease, clients))
             state['lease_exits'] = exits
             with ThreadPoolExecutor(max_workers=8) as pool:
                 nodes = list(pool.map(lambda item: controller.collect(item[1], item[0], run), enumerate(controller.HOSTS)))

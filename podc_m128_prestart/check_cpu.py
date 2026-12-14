@@ -5,6 +5,7 @@ import io
 import json
 import os
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 import threading
@@ -87,6 +88,9 @@ class Client:
         self.returncode = None
     def poll(self):
         return self.returncode
+    def wait(self, timeout):
+        self.returncode = 0
+        return 0
     def communicate(self, timeout):
         self.returncode = 0
         return 'RUN_EXIT 0', ''
@@ -179,6 +183,26 @@ def check_host_lease(stop):
             assert events == ['cpu_ready', 'occupancy', 'occupancy', 'node0-start.json', 'monitor']
 
 
+def check_live_control_pipe():
+    child = '''import select,sys,time
+assert sys.stdin.readline().strip()=='RUN'
+time.sleep(.1)
+if select.select([sys.stdin],[],[],0)[0] and not sys.stdin.readline():raise SystemExit(37)
+print('RUN_EXIT 0')
+'''
+    for old in [True, False]:
+        proc = subprocess.Popen([sys.executable, '-B', '-c', child], stdin=subprocess.PIPE,
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        proc.stdin.write('RUN\n')
+        proc.stdin.flush()
+        if old:
+            proc.communicate(timeout=5)
+            assert proc.returncode == 37, 'Regression fixture must reproduce premature EOF'
+        else:
+            result = run_server.wait_lease(proc)
+            assert result['exit_code'] == 0 and 'RUN_EXIT 0' in result['stdout_tail']
+
+
 if __name__ == '__main__':
     check_gate()
     check_source()
@@ -187,8 +211,10 @@ if __name__ == '__main__':
     check_partial_gate()
     check_host_lease(False)
     check_host_lease(True)
+    check_live_control_pipe()
     print(json.dumps(dict(pass_=True, npu_initialized=False, checks=[
         'unchanged m128 computation and validation', 'CPU gate blocks until permission',
         'initialization/abort/timeout rejects release', 'all workers ready before occupancy polling',
         'resource locks required before RUN', 'partial leases released before retry',
-        'wait timeout stops own prestarted workers', 'original 64-rank performance summary'])))
+        'wait timeout stops own prestarted workers', 'original 64-rank performance summary',
+        'real subprocess reproduces old EOF and verifies live control pipe'])))

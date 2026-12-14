@@ -26,3 +26,9 @@ worker 和占用记录保存在本轮 results 目录。
 蓝区检查：`python3 -B podc_m128_prestart/check_cpu.py`。
 这些检查覆盖启动顺序、放行条件、部分取锁释放、等待超时清理、原计算
 函数一致性和原 64-rank 汇总；实际 NPU 行为以绿区测试结果为准。
+
+首轮预启动已确认 64 个 worker 在未初始化 NPU 时就绪，但控制器的
+`communicate()` 提前关闭 stdin，使远端将正常运行误判为断连。修正后先
+`wait()` 等远端退出，再读取 stdout/stderr；真实子进程回归覆盖这个 EOF
+问题。`execute_retry.py` 在新的 `-v2` 目录执行，保留首轮回执和日志，并
+要求首轮状态已结束且八台清理确认通过。
