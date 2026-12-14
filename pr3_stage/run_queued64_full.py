@@ -5,6 +5,7 @@ import contextlib
 import hashlib
 import json
 from pathlib import Path
+import re
 import sys
 import time
 
@@ -38,19 +39,48 @@ def adapt_controller(source,case_count=12):
     return safe_bootstrap_controller(source,case_count)
 
 
-def adapt_host(source):
+def adapt_host(source, require_runc=False):
     old="seconds=min(900,int(CONFIG['deadline_epoch']-time.time())-60)"
     assert source.count(old)==1
     source=source.replace(old,"seconds=min(CONFIG['window_seconds'],int(CONFIG['deadline_epoch']-time.time())-60)")
+    if require_runc:
+        marker='execute,image=helpers.runtime()'
+        assert source.count(marker)==1
+        source=source.replace(marker,marker+"\nassert Path(execute[0]).name=='runc','overview runc container required'")
     return add_prelaunch_diagnostics(source)
+
+
+def read_reference(config,runs,transport,expected_pairs):
+    task=config.get('reference_task')
+    iteration=config.get('reference_iteration')
+    if transport=='mte' and task is None and iteration is None:
+        path=runs/'pr3-green64-full-main-matrix-20261213/1/execution/mte/A1/full-window-summary.json'
+    else:
+        assert type(iteration) is int and iteration>0
+        task=task or 'pr3-green64-resumed-full-20261213'
+        assert re.fullmatch(r'[a-z0-9-]{1,80}',task),'invalid reference task ID'
+        path=runs/task/str(iteration)/'execution/queued64-full-summary.json'
+    reference=json.loads(path.read_text(encoding='utf-8'))
+    assert reference['status']=='PASS' and reference['transport']==transport and reference['trial']=='A1'
+    assert reference['backend']=='native' and reference['world_size']==64
+    assert reference['candidate']==CANDIDATE and reference['worker_sha256']==WORKER_SHA
+    assert reference['all_nodes_cleanup_confirmed'] and len(reference['cases'])==len(expected_pairs)
+    assert {(c['bs'],c['timer']) for c in reference['cases']}==expected_pairs,'reference A1 batches mismatch'
+    return reference
 
 
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--args-file',type=Path,required=True,help='显式JSON：backend必填native/tilexr；transport默认urma6，可选urma6p2；trial默认A1；batches默认[32,64,128,256,512,1024]，可显式选择非空无重复子集，每BS固定T0/T1/C1、MTE Dispatch、phase关闭；queue_wait_seconds默认14400，空闲等待上限4小时；window_seconds默认1800；preflight_only默认false；reference_iteration默认null，后续同profile窗口须引用同批次且已通过的A1')
+    parser.add_argument('--args-file',type=Path,required=True,help=(
+        '显式 JSON。backend 必填 native/tilexr，transport 默认 urma6，可选 mte/urma6p2。'
+        'trial 默认 A1。batches 默认 [32,64,128,256,512,1024]，每 BS 固定 T0/T1/C1、MTE Dispatch、phase 关闭。'
+        'queue_wait_seconds 默认 14400，window_seconds 默认 1800。preflight_only 和 require_runc 默认 false。'
+        'stop_at_epoch 默认 null，设置后限制新窗口启动和节点运行期限。'
+        '后续窗口须引用同批次 A1，reference_task 默认历史任务，reference_iteration 默认 null。'
+        '全批次 mte 未指定参考时使用已验收的历史 A1。'))
     args=parser.parse_args();config=json.loads(args.args_file.read_text(encoding='utf-8'))
     backend=config['backend'];transport=config.get('transport','urma6');trial=config.get('trial','A1')
-    assert backend in ('native','tilexr') and transport in ('urma6','urma6p2')
+    assert backend in ('native','tilexr') and transport in ('mte','urma6','urma6p2')
     assert (backend,trial) in (('native','A1'),('tilexr','B1'),('tilexr','B2'),('native','A2'))
     batches=config.get('batches',BATCHES)
     assert type(batches) is list and batches and all(type(bs) is int and bs in BATCHES for bs in batches)
@@ -59,6 +89,12 @@ def main():
     wait=config.get('queue_wait_seconds',14400);seconds=config.get('window_seconds',1800)
     assert type(wait) is int and 120<=wait<=14400
     assert type(seconds) is int and 600<=seconds<=1800
+    cutoff=config.get('stop_at_epoch')
+    require_runc=config.get('require_runc',False)
+    assert type(require_runc) is bool
+    started=int(time.time())
+    if cutoff is not None:
+        assert type(cutoff) is int and started+wait+seconds+390<cutoff,'64p窗口剩余时间不足'
     output=args.args_file.resolve().parent;runs=Path.cwd()/'runs'
     previous=runs/'pr3-green64-full-main-matrix-20261213/3/execution/script.py'
     source=previous.read_text(encoding='utf-8');assert hashlib.sha256(source.encode()).hexdigest()==SOURCE_SHA
@@ -72,22 +108,19 @@ def main():
     assert validation['status']=='PASS' and validation['native_tilexr_sha256_match'] and validation['candidate']==CANDIDATE
     assert len(validation['stages'])==2 and all(s['all_nodes_cleanup_confirmed'] for s in validation['stages'])
     # 原失败窗口保留；拆分批次仍执行原worker、输出及最终cleanup检查。
-    payload['host']=adapt_host(saved['HOST_CODE']);payload['resource']=saved['RESOURCE_CODE']
+    payload['host']=adapt_host(saved['HOST_CODE'],require_runc);payload['resource']=saved['RESOURCE_CODE']
     controller=adapt_controller(saved['CONTROLLER'],timer_cases)
     compile(payload['host'],'queued64-host','exec');compile(controller,'queued64-controller','exec')
-    reference=None
-    if trial!='A1':
-        iteration=config['reference_iteration'];assert type(iteration) is int and iteration>0
-        reference=json.loads((runs/f'pr3-green64-resumed-full-20261213/{iteration}/execution/queued64-full-summary.json').read_text(encoding='utf-8'))
-        assert reference['status']=='PASS' and reference['transport']==transport and reference['trial']=='A1'
-        assert reference['candidate']==CANDIDATE and reference['worker_sha256']==WORKER_SHA
-        assert reference['all_nodes_cleanup_confirmed'] and len(reference['cases'])==timer_cases
-        assert {(c['bs'],c['timer']) for c in reference['cases']}==expected_pairs,'reference A1 batches mismatch'
+    reference=None if trial=='A1' else read_reference(config,runs,transport,expected_pairs)
     plan=dict(backend=backend,transport=transport,trial=trial,batches=batches,timer_cases=timer_cases,
         world_size=64,hosts=['7.248.102.'+str(i) for i in range(57,65)],devices_per_host=list(range(8)),
         queue_wait_seconds=wait,window_seconds=seconds,clock=1,align_mode='at-first',lead_us=200000,
         warmups=10,iterations_per_side_per_case=30,dispatch_urma_write=False,phase_trace=False,
         candidate=CANDIDATE,worker_sha256=WORKER_SHA,prior_failed_mte_window_preserved=True)
+    if cutoff is not None:
+        plan['stop_at_epoch']=cutoff
+    if require_runc:
+        plan['container_runtime']='runc'
     (output/'queued64-plan.json').write_text(json.dumps(plan,indent=2)+'\n',encoding='utf-8')
     if config.get('preflight_only',False):
         print(json.dumps(dict(status='PASS',purpose='64p-queue-preflight',plan=plan,
@@ -100,10 +133,15 @@ def main():
     state=output/'queue-state.json'
     state.write_text(json.dumps(dict(stage='WAITING_FOR_IDLE',plan=plan,npu_workloads_started=False))+'\n',encoding='utf-8')
     def queue_status(stage,active):
+        if cutoff is not None:
+            assert time.time()+seconds+240<cutoff,'64p窗口准备时间不足'
         state.write_text(json.dumps(dict(stage=stage,plan=plan,control_dir=active['control'],
             note='Host仍须通过锁及空闲检查，是否已启动NPU以节点记录为准'))+'\n',encoding='utf-8')
+    deadline=int(time.time())+wait+seconds+900
+    if cutoff is not None:
+        deadline=min(deadline,cutoff)
     namespace=dict(__name__='queued64_window',__file__=str(phase/'script.py'),PAYLOAD=payload,REQUESTED=requested,
-        QUEUE_DEADLINE=int(time.time())+wait+seconds+900,WINDOW_SECONDS=seconds,QUEUE_STATUS=queue_status)
+        QUEUE_DEADLINE=deadline,WINDOW_SECONDS=seconds,QUEUE_STATUS=queue_status)
     exec(compile(controller,'queued64-controller','exec'),namespace)
     try:
         with (phase/'coordinator.log').open('w',encoding='utf-8') as log,contextlib.redirect_stdout(log):namespace['main']()
