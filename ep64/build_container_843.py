@@ -6,7 +6,7 @@ import shlex
 import subprocess
 from prepare_843 import ROOT, REV, SSH
 
-REMOTE = "/share/codex-megamoe-ep64-843-20261214"
+REMOTE = "/home/codex-megamoe-ep64-843-20261214"
 SHA = "bf6553a4f6f2c2e43889bcd3730c77d4465ed4292ce773fbc4932c0fcbdcf6d1"
 SIZE = 176291840
 ARCHIVE = ROOT / "offline-build.tar"
@@ -131,11 +131,11 @@ def bind(code):
 
 
 assert ARCHIVE.stat().st_size == SIZE and digest(ARCHIVE) == SHA
-preflight = call(bind(PRECHECK), "build57-precheck", 30)
+preflight = call(bind(PRECHECK), "build57-home-precheck", 30)
 if preflight["existing_archive_sha256"] != SHA:
     assert preflight["existing_archive_sha256"] is None, "Different archive exists; do not overwrite"
     with ARCHIVE.open("rb") as stream:
-        call(bind(TRANSFER), "build57-transfer", 600, stream)
-result = call(bind(BUILD), "build57-result", 1100)
+        call(bind(TRANSFER), "build57-home-transfer", 600, stream)
+result = call(bind(BUILD), "build57-home-result", 1100)
 (ROOT / "container-build-result.json").write_text(json.dumps(result, indent=2), encoding="utf-8")
 print(json.dumps({key: value for key, value in result.items() if key != "headers"}))
