@@ -4,6 +4,7 @@ from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
+import re
 import sys
 import time
 
@@ -31,6 +32,22 @@ def processes(base, root):
         except (FileNotFoundError, ProcessLookupError, PermissionError):
             continue
     return dict(found)
+
+
+def reservation_log(path):
+    if not path.is_file():
+        return {"present": False}
+    size = path.stat().st_size
+    with path.open("rb") as stream:
+        stream.seek(max(0,size-32768))
+        tail = stream.read().decode("utf-8","replace")
+    labels = ("Permission denied", "Connection timed out", "Connection reset", "Broken pipe",
+              "Host key verification failed", "No such file or directory", "out of memory",
+              "resource temporarily unavailable", "device is busy", "Traceback", "Segmentation fault",
+              "SIGTERM", "SIGKILL", "undefined symbol", "cannot open shared object file")
+    codes = re.findall(r"\b(acl[A-Za-z0-9_]+) returned (-?\d+)\b",tail)
+    return {"present":True,"bytes":size,"mtime_unix":int(path.stat().st_mtime),
+            "acl_return_codes":codes[-6:],"diagnostics":[s for s in labels if s.lower() in tail.lower()]}
 
 
 def snapshot(base, leader):
@@ -71,6 +88,10 @@ def snapshot(base, leader):
             batch_ids = [r["id"] for r in plan[acquired["batch"]-1]]
             pending = [cid for cid in batch_ids if cid not in state.get("passed", ())]
             result.update(planned_in_batch=len(batch_ids), pending_in_batch=len(pending), next_pending=pending[:1])
+        waiting = next((row for row in reversed(history) if row["event"] == "waiting_idle"), None)
+        if waiting:
+            directory = root / "batches-20" / f"batch-{waiting['batch']:03}"
+            result["reservation_log"] = reservation_log(directory / "device-reservation.log")
     timings = []
     wait = start = None
     for row in events:
