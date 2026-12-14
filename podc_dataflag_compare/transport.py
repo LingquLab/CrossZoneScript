@@ -2,7 +2,7 @@
 from pathlib import Path
 import hashlib,json,os,shlex,shutil,subprocess
 
-WORK=Path('D:/7_server_check/crose-zone/podc-dataflag64-0c2c637-948612e9')
+WORK=Path('D:/7_server_check/crose-zone/podc-dataflag64-685c8ac-948612e9')
 from constants import ROOT,CANN,COMMITS
 HOSTS=['7.248.102.'+str(n) for n in range(57,65)]
 
