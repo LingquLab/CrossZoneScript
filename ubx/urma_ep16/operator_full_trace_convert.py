@@ -13,7 +13,7 @@ import re
 
 NAMES = {int(k): v for k, v in json.loads(Path(__file__).with_name('operator_full_trace_stages.json').read_text()).items()}
 IDS = {v: k for k, v in NAMES.items()}
-NOTE = ('Full operator, BS512, 32 senders +24 receivers. Rank clocks have independent origins. '
+NOTE = ('Full operator, 32 senders +24 receivers. Rank clocks have independent origins. '
         'Instants preserve all exported marks; slices measure Scalar issue boundaries and include trace overhead. '
         'MTE2/MTE3/Vector work can overlap; an issue-end mark is not DMA completion. '
         'CQ tracks preserve actual poll begin and completion observation; observed latency is an upper bound. '
@@ -145,11 +145,13 @@ def write_trace(path, events, clock_metadata=None):
 def main():
     parser = argparse.ArgumentParser();parser.add_argument('--args-file', required=True)
     args = json.loads(Path(parser.parse_args().args_file).read_text(encoding='utf-8'))
+    bs=args.get('bs',512);assert bs in (32,64,128,256,512)
     directory = Path(args['directory']);merged, ranks = [], []
     clock_metadata = None
     if args.get('clock_aligned',False):
         clock_metadata = [json.loads((directory/f'rank{rank}.jsonl.clock.json').read_text(encoding='utf-8'))
                           for rank in range(16)]
+        assert all(m.get('bs',512)==bs for m in clock_metadata), 'clock metadata BS mismatch'
         assert len({(m['round'],m['clock_target']) for m in clock_metadata}) == 1, 'trace attempts/targets differ'
     for rank in range(16):
         source = directory/f'rank{rank}.jsonl.trace.jsonl'
@@ -160,8 +162,8 @@ def main():
         events, info = convert_rank(source, rank, clock_metadata[rank] if clock_metadata else None)
         write_trace(directory/f'rank{rank}.trace.json', events, clock_metadata[rank] if clock_metadata else None);merged.extend(events);ranks.append(info)
     assert merged, 'no retained trace marks to convert'
-    output = directory/'operator-full-bs512.trace.json';write_trace(output, merged, clock_metadata)
-    (directory/'README.txt').write_text('Open operator-full-bs512.trace.json in Perfetto.\n'+('Calibrated rank0 timebase. ' if clock_metadata else '')+NOTE.replace('Rank clocks have independent origins.', 'Clock mode is recorded in trace otherData.')+'\n'+
+    output = directory/f'operator-full-bs{bs}.trace.json';write_trace(output, merged, clock_metadata)
+    (directory/'README.txt').write_text(f'Open operator-full-bs{bs}.trace.json in Perfetto.\n'+('Calibrated rank0 timebase. ' if clock_metadata else '')+NOTE.replace('Rank clocks have independent origins.', 'Clock mode is recorded in trace otherData.')+'\n'+
         json.dumps(ranks, indent=2)+'\n', encoding='utf-8')
     print(json.dumps({'converted': True, 'timeline': str(output), 'ranks': ranks,
                       'clock_aligned': clock_metadata is not None, 'device_run': False, 'checksum': 'not requested'}, separators=(',', ':')))

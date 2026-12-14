@@ -1,4 +1,4 @@
-"""Build once, then clean and run at most ten independent BS512 trials; stop at the first full pass."""
+"""Build once, then clean and run at most ten independent trials for one BS; stop at the first full pass."""
 import argparse
 import contextlib
 import json
@@ -15,17 +15,18 @@ def main():
     assert args['host']=='root@90.90.93.79'
     assert args.get('clock_aligned') is True and args.get('profile_mode')=='core-total'
     folder=Path(__file__).resolve().parent
-    label='operator-full-rdma14-repeat-'+args['revision'][:12]
+    bs=args.get('bs',512);assert bs in (32,64,128,256,512)
+    label='operator-full-rdma14-repeat-'+args['revision'][:12]+'-bs'+str(bs)
     journal=Path(label+'.green.json')
     state={'revision':args['revision'],'host':args['host'],'rdma_percent_requested':14,
-           'attempt_limit':10,'attempts':[],'passed':False,'reboot':False,'phase':'building'}
+           'bs':bs,'attempt_limit':10,'attempts':[],'passed':False,'reboot':False,'phase':'building'}
     with journal.open('x',encoding='utf-8') as out:json.dump(state,out)
     stage=dict(args,operator_only=False,operator_test=True,qualification='',tail_diagnostics=False,sq_diagnostics=False)
     with Path(label+'-build.green.log').open('x',encoding='utf-8') as log,contextlib.redirect_stdout(log),contextlib.redirect_stderr(log):
         invoke(folder/'shared24/observer_stage.py',stage,label+'-build.args.json')
     state['phase']='running';journal.write_text(json.dumps(state),encoding='utf-8')
     for attempt in range(1,11):
-        trial='trial'+str(attempt)
+        trial='trial'+str(bs*100+attempt)
         current=dict(args,trial=trial,clear_occupants=True,directory=str(Path(args['directory'])/trial))
         current.pop('previous_trial',None)
         exit_code=0;error=None
@@ -40,9 +41,9 @@ def main():
         saved=json.loads(report.read_text(encoding='utf-8')) if report.is_file() else {}
         summary=saved.get('summary') or {}
         passed=(saved.get('remote_exit')==0 and summary.get('status')=='PASS' and
-                summary.get('rdma_percent_requested')==14 and summary.get('profile_mode')=='core-total' and
+                summary.get('bs')==bs and summary.get('rdma_percent_requested')==14 and summary.get('profile_mode')=='core-total' and
                 summary.get('clock_aligned') is True and summary.get('rounds')==61 and summary.get('measured_rounds')==50)
-        record={'attempt':attempt,'trial':trial,'passed':passed,'exit_code':exit_code,
+        record={'bs':bs,'attempt':attempt,'trial':trial,'passed':passed,'exit_code':exit_code,
                 'evidence':saved.get('evidence'),'trace_count':saved.get('trace_count',0)}
         if error:record['error']=error
         state['attempts'].append(record);state['passed']=passed

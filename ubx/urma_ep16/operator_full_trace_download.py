@@ -17,7 +17,8 @@ def main():
     directory=Path(args['directory']);directory.mkdir(parents=True,exist_ok=False)
     windows=Path(os.environ.get('WINDIR','C:/Windows'))/'System32/OpenSSH/scp.exe'
     scp=str(windows) if windows.exists() else shutil.which('scp')
-    source=f'{host}:/root/ubx-ep16-urma-{revision[:12]}/operator-full-{trial}/groups4-bs512/rank*.jsonl.trace.jsonl'
+    bs=args.get('bs',512);assert bs in (32,64,128,256,512)
+    source=f'{host}:/root/ubx-ep16-urma-{revision[:12]}/operator-full-{trial}/groups4-bs{bs}/rank*.jsonl.trace.jsonl'
     result=subprocess.run([scp,'-o','BatchMode=yes','-o','ConnectTimeout=12','-o','StrictHostKeyChecking=yes',
         '-X','buffer=16384','-X','nrequests=1',source,str(directory.resolve())],capture_output=True,timeout=300)
     Path('operator-full-trace-download.green.log').write_bytes(result.stdout+result.stderr)
