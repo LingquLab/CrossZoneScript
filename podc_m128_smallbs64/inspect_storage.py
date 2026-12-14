@@ -20,7 +20,7 @@ if root.is_dir():
  for line in p.stdout.splitlines():
   size,sep,path=line.partition('\t')
   if sep and size.isdecimal():sizes.append(dict(path=path,allocated_bytes=int(size)))
- out['largest_directories']=sorted(sizes,key=lambda x:x['allocated_bytes'],reverse=True)[:55]
+ out['largest_directories']=sorted(sizes,key=lambda x:x['allocated_bytes'],reverse=True)[:35]
  files=[];visited=0;truncated=False
  for folder,dirs,names in os.walk(root,followlinks=False):
   dirs[:]=[d for d in dirs if not pathlib.Path(folder,d).is_symlink()]
@@ -36,7 +36,7 @@ if root.is_dir():
     files.append(dict(path=str(path),bytes=s.st_size,allocated_bytes=s.st_blocks*512,mtime_utc=__import__('datetime').datetime.fromtimestamp(s.st_mtime,__import__('datetime').timezone.utc).isoformat(),device=s.st_dev,inode=s.st_ino,hardlinks=s.st_nlink,kind=kind))
    except OSError:pass
   if truncated:break
- out.update(large_files=sorted(files,key=lambda x:x['allocated_bytes'],reverse=True)[:60],scanned_files=visited,file_scan_truncated=truncated)
+ out.update(large_files=sorted(files,key=lambda x:x['allocated_bytes'],reverse=True)[:40],scanned_files=visited,file_scan_truncated=truncated)
 references=[];denied=0
 for proc in pathlib.Path('/proc').iterdir():
  if not proc.name.isdecimal():continue
