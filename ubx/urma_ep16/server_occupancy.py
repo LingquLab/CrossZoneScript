@@ -1,4 +1,5 @@
-"""One-shot read-only NPU and NIC process occupancy on explicitly requested server79."""
+"""One-shot read-only NPU and NIC process occupancy on explicitly requested server79 or server184."""
+import argparse
 import json
 from pathlib import Path
 import runpy
@@ -6,7 +7,7 @@ import subprocess
 import sys
 
 REMOTE = '''import concurrent.futures,json,pathlib,re,socket,subprocess,sys
-assert socket.gethostname()=='root-79'
+assert socket.gethostname()==sys.argv[2]
 out={'read_only':True,'nic_resources':{},'processes':[]}
 pids=set()
 # The checker identifies busy cards; query only these again for their process IDs.
@@ -54,20 +55,26 @@ print(json.dumps(out,separators=(',',':')))
 
 
 def main():
+    parser=argparse.ArgumentParser();parser.add_argument('--args-file')
+    supplied=parser.parse_args()
+    args=json.loads(Path(supplied.args_file).read_text(encoding='utf-8')) if supplied.args_file else {}
+    host=args.get('host','root@90.90.93.79')
+    assert host in ('root@90.90.93.79','root@90.90.93.184')
+    suffix=host.rsplit('.',1)[1]
     folder=Path(__file__).resolve().parent
     inventory={'version':1,'defaults':{'user':'root','devices':list(range(16)),
                'connect_timeout_seconds':8,'probe_timeout_seconds':35},
-               'environments':[{'name':'server79','host':'90.90.93.79'}]}
-    env=Path('server79-occupancy-env-list.json')
+               'environments':[{'name':'server'+suffix,'host':host.split('@')[1]}]}
+    env=Path('server'+suffix+'-occupancy-env-list.json')
     env.write_text(json.dumps(inventory),encoding='utf-8')
     checked=subprocess.run([sys.executable,str(folder/'npu_status_check.py'),str(env)],capture_output=True,timeout=50)
-    Path('server79-occupancy-npu.green.log').write_bytes(checked.stdout+checked.stderr)
+    Path('server'+suffix+'-occupancy-npu.green.log').write_bytes(checked.stdout+checked.stderr)
     npu=json.loads(checked.stdout)
     remote=runpy.run_path(str(folder/'operator_full_run.py'))['remote']
     busy=[device['id'] for env in npu.get('environments',[]) for device in env['devices'] if device['state']=='busy']
-    queried=remote('root@90.90.93.79',['python3','-I','-',json.dumps(busy)],REMOTE.encode(),timeout=75)
-    Path('server79-occupancy-nic.green.log').write_bytes(queried.stdout+queried.stderr)
-    out={'host':'root@90.90.93.79','read_only':True,'npu_checker_exit':checked.returncode,
+    queried=remote(host,['python3','-I','-',json.dumps(busy),'root-'+suffix],REMOTE.encode(),timeout=75)
+    Path('server'+suffix+'-occupancy-nic.green.log').write_bytes(queried.stdout+queried.stderr)
+    out={'host':host,'read_only':True,'npu_checker_exit':checked.returncode,
          'npu':npu,'nic_probe_exit':queried.returncode}
     if queried.returncode==0:out['nic_and_processes']=json.loads(queried.stdout)
     result=json.dumps(out,separators=(',',':'))
