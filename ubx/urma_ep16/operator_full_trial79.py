@@ -1,4 +1,4 @@
-"""在 .79 构建固定提交的纯 URMA 完整算子，检查占用后运行一次 BS512。
+"""在 .79 构建固定提交的完整算子，检查占用后运行一次 BS512。
 
 源码与依赖由绿区拉取并上传；不重启、不重试已有 trial。完整证据留在任务目录，
 成功或失败都保留实际状态；可用的 trace 下载校验后仅保留一个 .trace 文件。
@@ -17,6 +17,7 @@ RUN = r'''set -eo pipefail
 root=$1
 trial=$2
 revision=$3
+urma_only=$4
 source /usr/local/Ascend/cann-9.3.0/set_env.sh
 export LD_LIBRARY_PATH="$root/dispatch-build:$root/runtime-install/lib:$root/runtime-install/lib64:$LD_LIBRARY_PATH"
 export TILEXR_UDMA_ROOTINFO_PATH=/root/ubx-ep16-urma-79-topology/same_zone_across_4p-rootinfo.json
@@ -26,15 +27,29 @@ test "$(cat "$root/build-status.txt")" = 'complete 0'
 test -r "$TILEXR_UDMA_ROOTINFO_PATH"
 test -r "$fixture"
 test ! -e "$root/operator-full-$trial"
-python3 - "$root/dispatch-build/ubx_operator_full_test" <<'CHECK'
+python3 - "$root/dispatch-build/ubx_operator_full_test" "$urma_only" <<'CHECK'
 import subprocess,sys
 symbols=subprocess.run(['nm','-C',sys.argv[1]],capture_output=True,text=True,check=True).stdout
-assert not any(name in symbols for name in ('MakeEp16RdmaProvider','Ep16RdmaSetQueueLimit')), 'NDA provider linked into pure URMA worker'
+has_provider='MakeEp16RdmaProvider' in symbols
+assert has_provider == (sys.argv[2] == '0'), 'worker transport does not match requested configuration'
 CHECK
+python3 - <<'NIC'
+import json,subprocess
+for kind in ('ctx','qp'):
+    result=subprocess.run(['rdma','-j','resource','show',kind],capture_output=True,text=True,timeout=15)
+    assert result.returncode==0,'NIC occupancy unknown: '+kind
+    assert not [row for row in json.loads(result.stdout) if int(row.get('pid',0))>0
+        and str(row.get('ifname',row.get('dev','hrn5_'))).startswith('hrn5_')], 'NIC occupied: '+kind
+NIC
+barrier=()
+if [ "$urma_only" = 0 ]; then
+ test -r "$root/dispatch-build/ubx_dispatch_round_barrier.o"
+ barrier=(--barrier-kernel "$root/dispatch-build/ubx_dispatch_round_barrier.o")
+fi
 python3 "$root/source/dispatch/dispatch-release/tests/hardware/run_operator_full.py" \
  --worker "$root/dispatch-build/ubx_operator_full_test" \
  --kernel "$root/dispatch-build/ubx_operator_head.o" --fixture "$fixture" \
- --output "$root/operator-full-$trial" --timeout 1800 \
+ --output "$root/operator-full-$trial" --timeout 1800 "${barrier[@]}" \
  > "$root/operator-full-$trial-run.log" 2>&1
 '''
 
@@ -46,14 +61,15 @@ def main():
     host, revision, trial = (args[key] for key in ('host', 'revision', 'trial'))
     assert host == 'root@90.90.93.79'
     assert re.fullmatch('[0-9a-f]{40}', revision) and re.fullmatch('trial[0-9]+', trial)
-    assert args.get('urma_only') is True and not args.get('reboot_before_test', False)
+    urma_only = args['urma_only']
+    assert isinstance(urma_only, bool) and not args.get('reboot_before_test', False)
     directory = Path(args['directory'])
     folder = Path(__file__).resolve().parent
-    prefix = 'server79-urma-only-'+revision[:12]+'-'+trial
+    prefix = 'server79-'+('urma-only-' if urma_only else 'full-mixed-')+revision[:12]+'-'+trial
     receipt = Path(prefix+'.green.json')
     assert not receipt.exists() and not directory.exists(), 'saved state exists; inspect without replay'
     state = dict(host=host, revision=revision, trial=trial, reboot=False, workload_launched=False,
-                 phase='build', validation_passed=False)
+                 phase='build', validation_passed=False, urma_only=urma_only)
     receipt.write_text(json.dumps(state), encoding='utf-8')
     namespace = runpy.run_path(str(folder/'operator_full_run.py'))
     remote = namespace['remote']
@@ -80,7 +96,7 @@ def main():
             state['phase'] = 'test'
             receipt.write_text(json.dumps(state), encoding='utf-8')
             state['workload_launched'] = None  # SSH interruption cannot prove whether launch occurred.
-            result = remote(host, ['bash','-s','--',root,trial,revision], RUN.encode(), timeout=2100)
+            result = remote(host, ['bash','-s','--',root,trial,revision,str(int(urma_only))], RUN.encode(), timeout=2100)
             Path(prefix+'-remote.green.log').write_bytes(result.stdout+result.stderr)
             state['remote_exit'] = result.returncode
             query = remote(host, ['python3','-',root,trial], namespace['QUERY'].encode(), timeout=120)
@@ -93,8 +109,10 @@ def main():
             state['round_record_counts'] = sorted(set(saved['round_records'].values()))
             summary = saved['summary'] or {}
             state['validation_passed'] = (result.returncode == 0 and summary.get('status') == 'PASS'
-                and summary.get('backend') == 'URMA+MEM' and summary.get('aiv_cores') == 40
-                and summary.get('sender_cores') == 16 and summary.get('rdma_qps_per_rank') == 0
+                and summary.get('backend') == ('URMA+MEM' if urma_only else 'URMA+RDMA NDA+MEM')
+                and summary.get('aiv_cores') == (40 if urma_only else 56)
+                and summary.get('sender_cores') == (16 if urma_only else 32)
+                and summary.get('rdma_qps_per_rank') == (0 if urma_only else 32)
                 and summary.get('measured_rounds') == 50 and state['round_record_counts'] == [61]
                 and len(saved['round_records']) == 32 and saved['trace_count'] == 16)
             if saved['trace_count']:

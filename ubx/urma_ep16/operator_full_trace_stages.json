@@ -119,5 +119,13 @@
   "184": "ReceiveDrainBegin",
   "185": "ReceiveDrainEnd",
   "186": "ReceiveStatusBegin",
-  "187": "ReceiveStatusEnd"
+  "187": "ReceiveStatusEnd",
+  "192": "ReceivePrefixFinishBegin",
+  "193": "ReceivePrefixFinishEnd",
+  "194": "CountRelayWaitBegin",
+  "195": "CountRelayWaitEnd",
+  "196": "CountRelayReadBegin",
+  "197": "CountRelayReadEnd",
+  "198": "CountRelaySendBegin",
+  "199": "CountRelaySendEnd"
 }
