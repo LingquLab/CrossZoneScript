@@ -42,8 +42,8 @@ calibration=root/'operator-full-trial1-calibration/clock-calibration'
 out['calibration']={'model_count':len(list(calibration.glob('local*.model'))),'logs':{}}
 for path in sorted(calibration.glob('local*.log')):
     lines=path.read_text(errors='replace').splitlines()
-    hits=[line[-300:] for line in lines if re.search(r'error|failed|rejected|deadline|READY|synchronize|fit|invalid|mismatch',line,re.I)]
-    out['calibration']['logs'][path.name]=dict(bytes=path.stat().st_size,messages=list(dict.fromkeys(hits))[-4:])
+    hits=[line[-220:] for line in lines if re.search(r'error|failed|rejected|deadline|READY|synchronize|fit|invalid|mismatch',line,re.I)]
+    out['calibration']['logs'][path.name]=dict(bytes=path.stat().st_size,messages=list(dict.fromkeys(hits))[-2:])
 print(json.dumps(out,separators=(',',':')))
 '''
 result=remote(args['host'],['python3','-I','-'],query.encode(),timeout=90)
