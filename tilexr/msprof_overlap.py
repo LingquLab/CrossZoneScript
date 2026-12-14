@@ -15,7 +15,8 @@ def inspect(root):
     overlaps = []
     pairs = 0
     for (i, prior), (j, following) in zip(starts, starts[1:]):
-        if prior.parent != following.parent:
+        if prior.parent != following.parent or any(e["event"] in {"devices_released","batch_acquired"}
+                                                   for e in events[i+1:j]):
             continue
         a, = json.loads((prior / "selection.json").read_text())
         b, = json.loads((following / "selection.json").read_text())
@@ -47,11 +48,14 @@ def main():
     from build import SESSION
     from connection import connect,execute
     binding = Path("runs/tilexr-ep64-t1-t9-batch50/1/execution/args.json")
+    request = json.loads(Path(sys.argv[sys.argv.index("--args-file")+1]).read_text(encoding="utf-8"))
+    seconds = max(1,min(14400,int(request.get("seconds",900))))
     endpoint = json.loads(binding.read_text(encoding="utf-8"))
     base = json.loads((SESSION/"build.json").read_text())["base"]
     with connect(endpoint) as jump:
-        rows = execute(jump,endpoint["nodes"][0],["python3","-B","-","--observe",base],
-                       data=Path(__file__).read_bytes(),timeout=980)
+        jump.get_transport().set_keepalive(20)
+        rows = execute(jump,endpoint["nodes"][0],["python3","-B","-","--observe",base,str(seconds)],
+                       data=Path(__file__).read_bytes(),timeout=seconds+80)
     if len(rows) != 1:
         raise RuntimeError("missing pipeline observation")
     print(rows[0])
@@ -60,13 +64,13 @@ def main():
 if __name__ == "__main__":
     if sys.argv[1:2] == ["--observe"]:
         root = Path(sys.argv[2])/"results/msprof-01"
-        deadline = time.monotonic()+900
+        deadline = time.monotonic()+int(sys.argv[3])
         while True:
             result = inspect(root)
             if (result["examples"] or result["adjacent_pairs"] >= 2 or time.monotonic() >= deadline
-                or result["last_event"] in {"killed", "batch_fail", "phase_fail", "phase_complete"}):
+                or result["last_event"] in {"batch_fail", "phase_fail", "phase_complete"}):
                 print("T7 "+json.dumps(result,separators=(",",":")),flush=True)
                 break
-            time.sleep(3)
+            time.sleep(5)
     else:
         main()
