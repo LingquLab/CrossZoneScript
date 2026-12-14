@@ -22,7 +22,7 @@ try:
  import torch,torch_npu
  out['host_import_without_npu']=not torch.npu.is_initialized()
 except Exception as exc:out.update(host_import_without_npu=False,error_type=type(exc).__name__,error=str(exc)[-500:])
-print(json.dumps(out))
+print('ENV_RESULT='+json.dumps(out))
 ''')+'''
 for name in names:
  p=subprocess.run(['docker','inspect',name],capture_output=True,text=True,timeout=15);assert p.returncode==0
@@ -30,7 +30,10 @@ for name in names:
  if item['HostConfig']['NetworkMode']!='host':continue
  p=subprocess.run(['docker','exec','-i',name,'python3','-B','-'],input=probe,capture_output=True,text=True,timeout=40)
  row=dict(container=name,id=item['Id'],network_mode='host',running=item['State']['Running'])
- if p.returncode==0:row.update(json.loads(p.stdout))
+ if p.returncode==0:
+  values=[line[len('ENV_RESULT='):] for line in p.stdout.splitlines() if line.startswith('ENV_RESULT=')]
+  assert len(values)==1,'Missing or ambiguous environment result marker'
+  row.update(json.loads(values[0]))
  else:row.update(query_failed=True,error_tail=p.stderr[-600:])
  out['candidates'].append(row)
 s=os.statvfs('/home/hzy');out['host_available_bytes']=s.f_bavail*s.f_frsize
