@@ -7,17 +7,17 @@ import time
 import smoke64_843 as driver
 
 BASE = driver.ROOT
-CONTROL = BASE / "continuous64-01-control"
+CONTROL = BASE / "continuous64-02-control"
 CONTROL.mkdir(exist_ok=True)
 assert not any((CONTROL / name).exists() for name in ('launched.json','launch-result.json','result.json')), 'Inspect prior launch before resuming'
 driver.ROOT = CONTROL
-driver.RUN = driver.REMOTE + "/continuous64-01"
-driver.RUNNER = (driver.RUNNER.replace("smoke64-01", "continuous64-01")
+driver.RUN = driver.REMOTE + "/continuous64-02"
+driver.RUNNER = (driver.RUNNER.replace("smoke64-01", "continuous64-02")
                  .replace("192.168.0.50", "7.248.102.57").replace("data0.505", "bond0.700")
-                 .replace("49830", "49836").replace("900s", "1500s").replace("/smoke.py", "/benchmark.py")
-                 .replace('DG_JIT_CACHE_DIR="$MEGAMOE_RUN_ROOT/jit"','DG_JIT_CACHE_DIR="$r/kernel64-01/jit"'))
+                 .replace("49830", "49837").replace("900s", "1500s").replace("/smoke.py", "/benchmark.py")
+)
 SETUP = r'''
-import hashlib,json,shutil,sys
+import hashlib,json,shutil,sys,os
 from pathlib import Path
 r=Path(REMOTE);ready=json.loads((r/'runtime-ready.json').read_text())
 assert ready['revision']==REV and ready['extension_sha256']==EXTENSION_SHA
@@ -27,13 +27,22 @@ assert not any((run/name).exists() for name in ('started.json','node-result.json
 payload=json.load(sys.stdin)
 small_disk=shutil.disk_usage(r).free<1024**3
 if small_disk:
- assert shutil.disk_usage(r).free>128*1024**2,'Insufficient disk for JIT binaries'
- scratch=Path('/dev/shm/codex-megamoe-ep64-843-20261214-continuous64-01')
+ assert not (os.statvfs('/dev/shm').f_flag & os.ST_NOEXEC),'Shared-memory executable mapping unavailable'
+ scratch=Path('/dev/shm/codex-megamoe-ep64-843-20261214-continuous64-02')
  assert shutil.disk_usage(scratch.parent).free>4*1024**3,'Insufficient task scratch capacity'
  assert not scratch.exists(),'Inspect existing task scratch before resuming'
 else:
  assert shutil.disk_usage(r).free>250*1024**2,'Insufficient profiler/JIT space'
-run.mkdir(exist_ok=True)
+if small_disk:
+ scratch.mkdir()
+ assert not run.exists() and not run.is_symlink(),'Inspect existing run before relocation'
+ run.symlink_to(scratch,target_is_directory=True)
+else:run.mkdir(exist_ok=True)
+cache=r/'kernel64-01/jit'
+assert len(list(cache.rglob('.committed')))>=5,'Expected verified cache missing'
+shutil.copytree(cache,run/'jit')
+for source in cache.rglob('*'):
+ if source.is_file():assert hashlib.sha256(source.read_bytes()).digest()==hashlib.sha256((run/'jit'/source.relative_to(cache)).read_bytes()).digest(),'Cache copy mismatch'
 for name,body in payload.items():
  assert name in ('benchmark.py','run-node.sh')
  p=run/name
@@ -42,14 +51,8 @@ for name,body in payload.items():
 manifest=json.loads((r/'runtime/runtime-manifest.json').read_text())
 for name,expected in manifest['files'].items():
  assert hashlib.sha256((r/'runtime'/name).read_bytes()).hexdigest()==expected,name
-if small_disk:
- scratch.mkdir()
- for name in ('results','tmp','device-logs','device-work','torchrun-logs'):
-  target=scratch/name;target.mkdir()
-  assert not (run/name).exists()
-  (run/name).symlink_to(target,target_is_directory=True)
 print(json.dumps(dict(prepared=True,free_bytes=shutil.disk_usage(r).free,
- external_scratch=str(scratch) if small_disk else None,jit_on_disk=True)))
+ external_scratch=str(scratch) if small_disk else None,jit_on_disk=not small_disk)))
 '''
 
 
@@ -62,7 +65,7 @@ def main():
     script = Path(__file__).with_name("continuous64_benchmark_843.py").read_text()
     payload = json.dumps({"benchmark.py": script, "run-node.sh": driver.RUNNER}).encode()
     with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
-        setup = list(pool.map(lambda alias: driver.remote(alias, driver.bind(SETUP), alias + "-resume-setup", payload=payload), driver.HOSTS))
+        list(pool.map(lambda alias: driver.remote(alias, driver.bind(SETUP), alias + "-resume-setup", payload=payload), driver.HOSTS))
     for attempt in range(11):
         with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
             occupancy = list(pool.map(lambda alias: dict(alias=alias, **driver.remote(alias, driver.PROBE, alias + "-occupancy")), driver.HOSTS))
