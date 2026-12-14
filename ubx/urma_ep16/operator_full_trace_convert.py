@@ -37,7 +37,7 @@ PAIRS += [(IDS[a], IDS[b], name) for a, b, name in (
     ('CountPublishBegin','CountPublishIssued','count_publish_issue'))]
 
 
-def convert_rank(path, rank):
+def convert_rank(path, rank, urma_only=False):
     rows = [json.loads(line) for line in path.read_text(encoding='utf-8').splitlines() if line.strip()]
     if not rows:
         return [], {'rank': rank, 'cores': 0, 'events': 0, 'partial': True}
@@ -50,10 +50,16 @@ def convert_rank(path, rank):
                    aux=(raw['meta'] >> 16) & 0xffff, amount=raw['meta'] >> 32)
         by_core[row['core']].append(row)
     complete = True
+    senders = 16 if urma_only else 32
+    total_cores = senders + 24
+    pairs = [(a, b, name) for a, b, name in PAIRS
+             if not urma_only or name not in ('selection_13pct', 'ordinals')]
+    if urma_only:
+        pairs.append((IDS['InputReady'], IDS['OrdinalsReady'], 'ordinals'))
     for core, points in sorted(by_core.items()):
         points.sort(key=lambda p: p['index'])
-        role = 'RECEIVER' if core >= 32 else ('RDMA' if core % 8 >= 4 else 'URMA')
-        name = f'receiver {core-32:02d}' if core >= 32 else f'group {core//8} / {role}'
+        role = 'RECEIVER' if core >= senders else ('URMA' if urma_only or core % 8 < 4 else 'RDMA')
+        name = f'receiver {core-senders:02d}' if core >= senders else f'group {core//(4 if urma_only else 8)} / {role}'
         events.append(dict(ph='M', name='thread_name', pid=rank, tid=core,
                            args={'name': f'core {core:02d} / {name}'}))
         events.append(dict(ph='M', name='thread_sort_index', pid=rank, tid=core, args={'sort_index': core}))
@@ -70,8 +76,8 @@ def convert_rank(path, rank):
                 cat=role, pid=rank, tid=core, ts=(point['tick']-origin)/1000,
                 args=dict(common, round=point['round'], index=point['index'], stage=point['stage'],
                           aux=point['aux'], amount=point['amount'], raw_tick=point['tick'], raw_meta=point['meta'])))
-        for begin, end, name in PAIRS:
-            if core >= 32 and name == 'source_operator_head':
+        for begin, end, name in pairs:
+            if core >= senders and name == 'source_operator_head':
                 continue
             pending = None
             for point in points:
@@ -79,7 +85,7 @@ def convert_rank(path, rank):
                     pending = point
                 elif point['stage'] == end and pending is not None:
                     span(name, pending, point);pending = None
-        if core < 32:
+        if core < senders:
             starts, cq_start = {}, {}
             for point in points:
                 slot = point['aux']
@@ -100,27 +106,30 @@ def convert_rank(path, rank):
                         span('cq_poll', cq_start[slot], point, track=track, slot=slot)
         complete &= points[-1]['stage'] == IDS['RoundEnd']
     return events, {'rank': rank, 'cores': len(by_core), 'events': len(rows),
-                    'partial': len(by_core) != 56 or not complete}
+                    'partial': len(by_core) != total_cores or not complete}
 
 
-def write_trace(path, events):
-    path.write_text(json.dumps(dict(traceEvents=events, displayTimeUnit='us', otherData={'note': NOTE}),
+def write_trace(path, events, note=NOTE):
+    path.write_text(json.dumps(dict(traceEvents=events, displayTimeUnit='us', otherData={'note': note}),
                               ensure_ascii=False, separators=(',', ':'))+'\n', encoding='utf-8')
 
 
 def main():
     parser = argparse.ArgumentParser();parser.add_argument('--args-file', required=True)
     args = json.loads(Path(parser.parse_args().args_file).read_text(encoding='utf-8'))
+    urma_only = args.get('urma_only', False)
+    assert isinstance(urma_only, bool)
+    note = NOTE.replace('32 senders +24 receivers', '16 URMA senders +24 receivers') if urma_only else NOTE
     directory = Path(args['directory']);merged, ranks = [], []
     for rank in range(16):
         source = directory/f'rank{rank}.jsonl.trace.jsonl'
         if not source.is_file():
             ranks.append({'rank': rank, 'cores': 0, 'events': 0, 'partial': True});continue
-        events, info = convert_rank(source, rank)
-        write_trace(directory/f'rank{rank}.trace.json', events);merged.extend(events);ranks.append(info)
+        events, info = convert_rank(source, rank, urma_only)
+        write_trace(directory/f'rank{rank}.trace.json', events, note);merged.extend(events);ranks.append(info)
     assert merged, 'no retained trace marks to convert'
-    output = directory/'operator-full-bs512.trace.json';write_trace(output, merged)
-    (directory/'README.txt').write_text('Open operator-full-bs512.trace.json in Perfetto.\n'+NOTE+'\n'+
+    output = directory/'operator-full-bs512.trace.json';write_trace(output, merged, note)
+    (directory/'README.txt').write_text('Open operator-full-bs512.trace.json in Perfetto.\n'+note+'\n'+
         json.dumps(ranks, indent=2)+'\n', encoding='utf-8')
     print(json.dumps({'converted': True, 'timeline': str(output), 'ranks': ranks,
                       'device_run': False, 'checksum': 'not requested'}, separators=(',', ':')))
