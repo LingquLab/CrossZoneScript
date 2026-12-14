@@ -83,7 +83,13 @@ def main():
         owners=remote(args['host'],['python3','-'],module['QUERY'].encode(),timeout=80)
         Path('operator-full-diagnose-rdma.green.log').write_bytes(owners.stdout+owners.stderr)
         assert owners.returncode==0,'RDMA owner read failed; log retained'
-        print(owners.stdout.decode().strip())
+        data=json.loads(owners.stdout)
+        for resource in data['resources'].values():
+            resource['owner_count']=len(resource['owners'])
+            resource['owners']=[{k:item.get(k) for k in ('pid','alive','state','name','resource_count')}
+                                for item in resource['owners'][:16]]
+        value=json.dumps(data,separators=(',',':'));assert len(value.encode())<6000
+        print(value)
 
 
 if __name__=='__main__':
