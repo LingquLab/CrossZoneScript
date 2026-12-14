@@ -68,7 +68,7 @@ def run(config):
         if (output/'run.log').exists():
             logs += '\n'+(output/'run.log').read_text(errors='replace')
         selected = [row[:350] for row in logs.splitlines() if any(word in row for word in
-            ('fatal error:', 'AssertionError', 'RuntimeError:', 'Error:', 'OUTPUT_CHECK_FAILED', 'URMA_ROW_COUNT', 'ERROR]', 'TEST_EXIT', 'occupied or unknown'))]
+            ('fatal error:', 'AssertionError', 'RuntimeError:', 'Error:', 'OUTPUT_CHECK_FAILED', 'URMA_ROW_COUNT', 'ERROR]', 'TEST_EXIT', 'occupied or unknown', 'IMAGE_CLEANUP', 'image_cleanup'))]
         return dict(result, status='FAIL', diagnostics=selected[:6])
     assert mounts == 0, 'TEMPORARY_MOUNT_LEAK'
     assert (output/'exit').read_text().strip() == '0'
