@@ -11,7 +11,8 @@ import kernel64_collect_843 as collector
 
 BASE = driver.ROOT
 CONTROL = BASE / "kernel64-01-control"
-CONTROL.mkdir(exist_ok=False)
+CONTROL.mkdir(exist_ok=True)
+assert not any((CONTROL / name).exists() for name in ('launched.json','launch-result.json','result.json')), 'Inspect prior launch before resuming'
 driver.ROOT = CONTROL
 driver.RUN = driver.REMOTE + "/kernel64-01"
 driver.RUNNER = (driver.RUNNER.replace("smoke64-01", "kernel64-01")
@@ -23,16 +24,34 @@ from pathlib import Path
 r=Path(REMOTE);ready=json.loads((r/'runtime-ready.json').read_text())
 assert ready['revision']==REV and ready['extension_sha256']==EXTENSION_SHA
 assert hashlib.sha256(Path(ready['extension']).read_bytes()).hexdigest()==EXTENSION_SHA
-run=Path(RUN);assert not run.exists(),'Kernel attempt already prepared; inspect saved state'
-assert shutil.disk_usage(r).free>250*1024**2,'Insufficient profiler/JIT space'
-run.mkdir();payload=json.load(sys.stdin)
+run=Path(RUN)
+assert not any((run/name).exists() for name in ('started.json','node-result.json','results')), 'Inspect prior run before resuming'
+payload=json.load(sys.stdin)
+small_disk=shutil.disk_usage(r).free<1024**3
+if small_disk:
+ assert shutil.disk_usage(r).free>128*1024**2,'Insufficient disk for JIT binaries'
+ scratch=Path('/dev/shm/codex-megamoe-ep64-843-20261214-kernel64-01')
+ assert shutil.disk_usage(scratch.parent).free>4*1024**3,'Insufficient task scratch capacity'
+ assert not scratch.exists(),'Inspect existing task scratch before resuming'
+else:
+ assert shutil.disk_usage(r).free>250*1024**2,'Insufficient profiler/JIT space'
+run.mkdir(exist_ok=True)
 for name,body in payload.items():
  assert name in ('benchmark.py','run-node.sh')
- (run/name).write_text(body)
+ p=run/name
+ if p.exists():assert p.read_text()==body,'Prepared script identity mismatch: '+name
+ else:p.write_text(body)
 manifest=json.loads((r/'runtime/runtime-manifest.json').read_text())
 for name,expected in manifest['files'].items():
  assert hashlib.sha256((r/'runtime'/name).read_bytes()).hexdigest()==expected,name
-print(json.dumps(dict(prepared=True,free_bytes=shutil.disk_usage(r).free)))
+if small_disk:
+ scratch.mkdir()
+ for name in ('results','tmp','device-logs','device-work','torchrun-logs'):
+  target=scratch/name;target.mkdir()
+  assert not (run/name).exists()
+  (run/name).symlink_to(target,target_is_directory=True)
+print(json.dumps(dict(prepared=True,free_bytes=shutil.disk_usage(r).free,
+ external_scratch=str(scratch) if small_disk else None,jit_on_disk=True)))
 '''
 PACKAGE = r'''
 import hashlib,json,tarfile
@@ -95,7 +114,7 @@ def main():
     script = Path(__file__).with_name("kernel64_benchmark_843.py").read_text()
     payload = json.dumps({"benchmark.py": script, "run-node.sh": driver.RUNNER}).encode()
     with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
-        setup = list(pool.map(lambda alias: driver.remote(alias, driver.bind(SETUP), alias + "-setup", payload=payload), driver.HOSTS))
+        setup = list(pool.map(lambda alias: driver.remote(alias, driver.bind(SETUP), alias + "-resume-setup", payload=payload), driver.HOSTS))
     for attempt in range(11):
         with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
             occupancy = list(pool.map(lambda alias: dict(alias=alias, **driver.remote(alias, driver.PROBE, alias + "-occupancy")), driver.HOSTS))
