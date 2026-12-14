@@ -121,17 +121,23 @@ def remote(i,code,timeout=40,container=False):
  assert p.returncode==0,'REMOTE_DIAGNOSTIC_FAILED_NODE_'+str(i)
  return json.loads(p.stdout.strip().splitlines()[-1])
 
-report={'batch':BATCH,'run_id':RUN_ID,'started_npu':False,'results':[]}
-deadline=time.monotonic()+120;stable=0
+report={'batch':BATCH,'run_id':RUN_ID,'started_npu':False,'results':[],'idle_wait_budget_seconds':900}
+wait_started=time.monotonic();deadline=wait_started+900;stable=0;polls=0
 while time.monotonic()<deadline:
+ poll_started=time.monotonic()
  snapshot=occupancy()
+ polls+=1
  if snapshot.get('safe_to_use'):stable+=1
  else:stable=0
  if stable>=2:break
- time.sleep(5)
+ time.sleep(min(max(0,5-(time.monotonic()-poll_started)),max(0,deadline-time.monotonic())))
+report['idle_polls']=polls
+report['idle_wait_seconds']=round(time.monotonic()-wait_started,2)
+report['occupancy_checked_at']=snapshot.get('checked_at')
 if stable<2:
  report['state']='WAITING_IDLE_WINDOW_ENDED'
  report['occupancy']={row['name']:row['status'] for row in snapshot.get('environments',snapshot.get('targets',[]))}
+ report['nonidle_devices']={row['name']:[{'id':d['id'],'state':d['state']} for d in row['devices'] if d['state']!='idle'] for row in snapshot.get('environments',[]) if row['status']!='idle'}
 else:
  fresh=occupancy()
  if not fresh.get('safe_to_use'):report['state']='FRESH_GATE_NOT_IDLE'
@@ -176,7 +182,7 @@ def main():
     code='BATCH='+str(batch)+'\nRUN_ID='+repr(run_id)+'\nNPU_SOURCE='+repr(NPU_SOURCE)+'\nSUPERVISOR='+repr(SUPERVISOR)+'\nHOST='+repr(HOST)+'\nCOLLECT='+repr(COLLECT)+'\n'+JUMP
     with tempfile.TemporaryFile() as stream:
         stream.write(code.encode());stream.seek(0)
-        result=json.loads(run_jump(args,'python3 -',input_file=stream,timeout=850))
+        result=json.loads(run_jump(args,'python3 -',input_file=stream,timeout=1800))
     (Path.cwd()/('hybrid-run-batch'+str(batch)+'.json')).write_text(json.dumps(result))
     print(json.dumps(result,separators=(',',':')))
     if result.get('state') not in ('BATCH_COMPLETE','WAITING_IDLE_WINDOW_ENDED','FRESH_GATE_NOT_IDLE'):raise SystemExit(1)
