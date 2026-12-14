@@ -7,7 +7,7 @@ sys.path.append(str(Path(__file__).parent.parent/'podc_dataflag_compare'))
 from transport import jump
 
 HOST='''import datetime,json,pathlib,subprocess
-root=pathlib.Path(ROOT_VALUE);run=RUN_VALUE;node=NODE_VALUE
+root=pathlib.Path(RUNTIME_VALUE);run=CASE_VALUE;node=INDEX_VALUE
 folder=root/'results'/run
 p=folder/('host-node'+str(node)+'-ownership-monitor.json')
 samples=json.loads(p.read_text()) if p.is_file() else []
@@ -39,7 +39,7 @@ def source():
     return '''from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime,timezone
 import json,pathlib,subprocess
-assets=pathlib.Path(ROOT_VALUE);root=assets/'runtime'
+assets=pathlib.Path(ASSETS_VALUE);root=assets/'runtime'
 state=json.loads((assets/'benchmark-state.json').read_text());active=state.get('active_case',{});run=active.get('run_id');assert run
 out=dict(read_only=True,test_relaunched=False,observed_at_utc=datetime.now(timezone.utc).isoformat(),stage=state['stage'],completed_bs=state['completed_bs'],active={k:active.get(k) for k in ['run_id','bs','stage','cpu_ready_at_utc','run_signal_at_utc','test_started','pass_','classification']})
 polls=root/(run+'-resource-polls.json')
@@ -51,7 +51,7 @@ out['last_all_idle_at_utc']=latest
 if latest and signal:out['idle_observed_to_run_signal_ms']=(datetime.fromisoformat(signal)-datetime.fromisoformat(latest)).total_seconds()*1000
 def one(pair):
  node,host=pair
- code=HOST_CODE.replace('ROOT_VALUE',repr(str(root))).replace('RUN_VALUE',repr(run)).replace('NODE_VALUE',str(node))
+ code=HOST_CODE.replace('RUNTIME_VALUE',repr(str(root))).replace('CASE_VALUE',repr(run)).replace('INDEX_VALUE',str(node))
  p=subprocess.run(['ssh','-T','-o','BatchMode=yes','-o','ConnectTimeout=8','root@'+host,'python3 -B -'],input=code,capture_output=True,text=True,timeout=25)
  if p.returncode:return dict(host=host,query_failed=True,error_tail=p.stderr[-500:])
  return dict(host=host,**json.loads(p.stdout))
@@ -62,7 +62,7 @@ if releases and signal:
  out['run_signal_to_rank_release_ms']=dict(min=(datetime.fromisoformat(min(releases))-datetime.fromisoformat(signal)).total_seconds()*1000,max=(datetime.fromisoformat(max(releases))-datetime.fromisoformat(signal)).total_seconds()*1000)
 out['first_fused_launch_absolute_timestamp_available']=False
 print(json.dumps(out))
-'''.replace('ROOT_VALUE',repr(config.ROOT)).replace('HOST_CODE',repr(HOST)).replace('HOSTS_VALUE',repr(config.HOSTS))
+'''.replace('ASSETS_VALUE',repr(config.ROOT)).replace('HOST_CODE',repr(HOST)).replace('HOSTS_VALUE',repr(config.HOSTS))
 
 
 if __name__=='__main__':
