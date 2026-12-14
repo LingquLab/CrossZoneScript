@@ -1,4 +1,4 @@
-from constants import COMMITS
+from constants import COMMITS,ARTIFACTS
 """Pinned public API, aligned 50/50 Event sampling, correctness validation."""
 from datetime import timedelta,datetime,timezone
 import argparse,json,os
@@ -8,7 +8,7 @@ import sys,traceback
 ROOT=Path(__file__).parent
 p=argparse.ArgumentParser();p.add_argument('branch',choices=['faststart','dataflag']);p.add_argument('bs',type=int,choices=[256,512,1024]);p.add_argument('mode',choices=['baseline']);p.add_argument('run_id');args=p.parse_args()
 dispatch_enabled=True
-task=ROOT/args.branch;snapshot=task/'snapshot';sys.path.insert(0,str(snapshot));sys.path.insert(0,str(snapshot/'tests'))
+task=Path(ARTIFACTS[args.branch]);snapshot=task/'snapshot';sys.path.insert(0,str(snapshot));sys.path.insert(0,str(snapshot/'tests'))
 import torch
 import torch_npu
 import torch.distributed as dist

@@ -6,7 +6,8 @@ from pathlib import Path
 import re
 import subprocess
 
-HOST_TASK = Path('/share/hzy-test-runs/pr43-dataflag-0c2c637-64p-948612e9-20261213/ownership')
+from constants import ROOT
+HOST_TASK = Path(ROOT)/'ownership'
 
 
 def safe(s):

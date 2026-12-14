@@ -10,7 +10,7 @@ def main():
  with tempfile.TemporaryDirectory() as directory:
   root=Path(directory);(root/'worker.py').write_text('prepared')
   digest=hashlib.sha256((root/'worker.py').read_bytes()).hexdigest()
-  cfg=dict(script_hashes={'worker.py':digest},builds={});(root/'deployment-input.json').write_text(json.dumps(cfg))
+  cfg=dict(script_hashes={'worker.py':digest},builds={'faststart':dict(existing_artifacts_reused=True,native_sha256='baseline')});(root/'deployment-input.json').write_text(json.dumps(cfg))
   calls=[]
   def command(argv,timeout=30):
    calls.append(argv)
@@ -31,7 +31,15 @@ def main():
     ast.parse(shlex.split(argv[-1])[-1]);return '[]'
    raise AssertionError('Shared file must not be copied again')
   with patch.object(prepare_bastion,'ROOT',root),patch.object(prepare_bastion,'command',side_effect=sync_command):prepare_bastion.sync('host',['worker.py'])
-  assert len(calls)==1
+  assert len(calls)==2
+  calls.clear()
+  def reject_storage(argv,timeout):
+   calls.append(argv);raise AssertionError('Insufficient original test storage')
+  with patch.object(prepare_bastion,'ROOT',root),patch.object(prepare_bastion,'command',side_effect=reject_storage):
+   try:prepare_bastion.sync('host',['worker.py'])
+   except AssertionError:pass
+   else:raise AssertionError('Low space must stop before copying')
+  assert len(calls)==1 and calls[0][0]=='ssh'
   for module in [run,diagnostics]:
    def jump(source,timeout):ast.parse(source);return dict(pass_=True)
    with patch.object(module,'jump',side_effect=jump),contextlib.redirect_stdout(io.StringIO()):
@@ -42,6 +50,6 @@ def main():
  assignment=next(n for n in ast.walk(tree) if isinstance(n,ast.Assign) and any(isinstance(t,ast.Name) and t.id=='host_code' for t in n.targets))
  source=eval(compile(ast.Expression(assignment.value),'<host-template>','eval'),dict(ROOT=Path('/share/task'),build_files=['file.py'],CANN='/usr/local/Ascend/cann'))
  ast.parse(source)
- print(json.dumps(dict(pass_=True,npu_initialized=False,checks=['all modules parse','shared container paths skip docker cp','shared host paths skip scp','build host template parses','run and diagnostic remote commands parse'])))
+ print(json.dumps(dict(pass_=True,npu_initialized=False,checks=['baseline reused without archive','low space stops before copying','all modules parse','shared container paths skip docker cp','shared host paths skip scp','build host template parses','run and diagnostic remote commands parse'])))
 
 if __name__=='__main__':main()

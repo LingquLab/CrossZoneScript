@@ -13,7 +13,8 @@ def main():
  assert container['State']['Running'] and container['HostConfig']['NetworkMode']=='host'
  command(['docker','exec','deepep_test','mkdir','-p',str(ROOT)])
  files=dict(cfg['script_hashes']);files['deployment-input.json']=hashlib.sha256((ROOT/'deployment-input.json').read_bytes()).hexdigest()
- for branch,build in cfg['builds'].items():files[branch+'-prepared.tar.gz']=build['archive_sha256']
+ for branch,build in cfg['builds'].items():
+  if build.get('archive_sha256'):files[branch+'-prepared.tar.gz']=build['archive_sha256']
  for name,digest in files.items():
   path=ROOT/name;assert hashlib.sha256(path.read_bytes()).hexdigest()==digest,name
   probe='import hashlib,pathlib; p=pathlib.Path('+repr(str(path))+'); print(hashlib.sha256(p.read_bytes()).hexdigest() if p.is_file() else "missing")'

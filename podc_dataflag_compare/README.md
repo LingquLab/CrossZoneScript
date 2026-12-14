@@ -1,16 +1,19 @@
 # Pod-C 64P whole-branch comparison
 
 Candidate: `codex/urma-dispatch-data-as-flag-ep16`, fixed at
-`0c2c637934d0ac235a97cf42e1aa843b43815352`.
+`685c8ac49ad4eb8aad2fd7a995e5b18180578d95`.
 Baseline: MegaMoE fast-start, `6ed077d7fc75c46ca328fd1b08f9997caa4ca719`.
 The candidate uses M256/N256; baseline uses M128/N512. Scheduling also differs,
 so these measurements compare complete branches, not the isolated data-as-flag change.
 
 `prepare.py` runs on the green PC: fetch pinned source, reuse existing baseline
-artifacts, build candidate Host and eight device variants on CPU, validate native
+artifacts in place, build candidate Host and eight device variants on CPU, validate native
 cache identities, then sequentially deploy into existing `deepep_test` containers.
 No NPU initialization, resource wait or environment installation occurs here.
-Files live under the task-specific `/share` directory; content hashes detect
+Candidate files and logs live under the original `/home/hzy/test-runs` hierarchy;
+baseline artifacts stay in their existing directory. Before deployment, the original
+filesystem must fit the candidate archive and unpacked files plus a 256MiB reserve.
+Content hashes detect
 shared visibility before copying. Per-node abort markers prevent shared-path collisions.
 
 After an offline PASS, `run.py` executes one bounded foreground chunk. Pod-C
@@ -23,7 +26,7 @@ Runtime compiler wrappers prohibit actual JIT; cache misses stop the test.
 
 Order: candidate256, baseline256, baseline512, candidate512, candidate1024,
 baseline1024. One 50-round run per branch and size does not establish long-term
-variance. Resource gates poll every10 seconds for up to600 seconds per attempt.
+variance. Resource gates poll every10 seconds for up to1800 seconds per attempt; a resource wait timeout ends the round.
 Proven occupancy conflicts retry after30 seconds and confirmed task cleanup.
 Kernel execution/correctness faults, unknown post-launch failures and unclassified
 initialization failures stop the controller and retain records, tracebacks,

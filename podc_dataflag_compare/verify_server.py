@@ -1,7 +1,7 @@
 """Verify both branch snapshots, artifacts, native cache keys and imports without NPU init."""
 from pathlib import Path
 import hashlib,json,os,subprocess,sys
-from constants import COMMITS,CANN as CANN_PATH
+from constants import COMMITS,ARTIFACTS,CANN as CANN_PATH
 import cache_tools
 ROOT=Path(__file__).parent;CANN=Path(CANN_PATH)
 
@@ -10,7 +10,7 @@ def sha(p):return hashlib.sha256(Path(p).read_bytes()).hexdigest()
 def main():
  rows=[]
  for branch,commit in COMMITS.items():
-  task=ROOT/branch;snapshot=task/'snapshot';ready=json.loads((task/'jit/prepared.json').read_text());manifest=json.loads((snapshot/'source-manifest.json').read_text())
+  task=Path(ARTIFACTS[branch]);snapshot=task/'snapshot';ready=json.loads((task/'jit/prepared.json').read_text());manifest=json.loads((snapshot/'source-manifest.json').read_text())
   assert manifest['commit']==commit and not manifest.get('source_modified') and manifest.get('source_patch') is None
   for name,digest in manifest['files'].items():assert sha(snapshot/name)==digest,name
   assert ready['world']==64 and ready['batch_sizes']==[256,512,1024] and ready['native_cache_key_check']=='PASS' and len(ready['entries'])==8
@@ -22,7 +22,10 @@ def main():
    folder=task/'jit/cache'/entry['entry'];meta=json.loads((folder/'meta.json').read_text())
    assert entry['native_cache_key_verified'] and (folder/'.committed').is_file() and sha(folder/'kernel.o')==entry['sha256']
    assert cache_tools.cache_key((folder/'kernel.asc').read_bytes().decode(),meta)==entry['entry'].split('.',1)[1]
-   if 'bs' in entry:assert (entry['block_m'],entry['block_n'])==expected and not entry['timer']
+   if 'bs' in entry:
+    assert not entry['timer']
+    if branch=='dataflag':assert (entry['block_m'],entry['block_n'])==expected
+    else:assert '// MegaMoE geometry: M128 N512 ' in (folder/'kernel.asc').read_text()
   for tool in ['bisheng','ld.lld']:assert subprocess.run([str(task/'jit/runtime-cann/bin'/tool),'--forbidden-compile'],capture_output=True).returncode==78
   env=dict(os.environ,PYTHONPATH=str(snapshot),DG_JIT_CACHE_DIR=str(task/'jit'),PYTHONDONTWRITEBYTECODE='1',TMPDIR=str(ROOT/'scratch/verify'))
   Path(env['TMPDIR']).mkdir(parents=True,exist_ok=True)

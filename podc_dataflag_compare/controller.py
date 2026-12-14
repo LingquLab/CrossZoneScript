@@ -1,11 +1,10 @@
-from constants import COMMITS
+from constants import COMMITS,RESOURCE_WAIT_SECONDS
 """Bastion coordinator: all preparation is complete before waiting or taking locks."""
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime,timezone
 import json,math,pathlib,select,shlex,statistics,subprocess,sys,time
 ROOT=pathlib.Path(__file__).parent
 HOSTS=['7.248.102.'+str(n) for n in range(57,65)]
-RESOURCE_WAIT_SECONDS=600
 
 def ssh(host,source,timeout=30):
  p=subprocess.run(['ssh','-T','-o','BatchMode=yes','-o','UpdateHostKeys=no','-o','ConnectTimeout=8','root@'+host,'python3 -'],input=source,capture_output=True,text=True,timeout=timeout)
@@ -55,7 +54,7 @@ def acquire(argv):
    for p in clients:
     try:p.communicate(timeout=45)
     except subprocess.TimeoutExpired:p.terminate();p.communicate(timeout=10)
-  if time.monotonic()-started>=RESOURCE_WAIT_SECONDS:raise RuntimeError('Did not acquire all eight idle hosts within 600 seconds')
+  if time.monotonic()-started>=RESOURCE_WAIT_SECONDS:raise RuntimeError(f'Did not acquire all eight idle hosts within {RESOURCE_WAIT_SECONDS} seconds')
   time.sleep(min(10,max(0,RESOURCE_WAIT_SECONDS-(time.monotonic()-started))))
 
 def collect(host,node,run_id):

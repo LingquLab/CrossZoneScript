@@ -43,8 +43,19 @@ def scenario(kernel_failure=False):
    assert not calls,'Completed comparison must not replay'
 
 
+def timeout_scenario():
+ with tempfile.TemporaryDirectory() as directory:
+  root=Path(directory);(root/'deployment-state.json').write_text(json.dumps(dict(pass_=True,commits=retry_bastion.COMMITS)))
+  error=RuntimeError('Did not acquire all eight idle hosts within 1800 seconds')
+  with patch.object(retry_bastion,'ROOT',root),patch.object(retry_bastion,'cleanup_evidence',return_value=[]),patch.object(controller,'acquire',side_effect=error) as acquire,patch.object(controller,'occupancy',return_value=dict(summary=dict(idle=0,busy=64,unknown=0))),patch.object(retry_bastion.time,'sleep') as sleep,contextlib.redirect_stdout(io.StringIO()) as capture:
+   assert retry_bastion.main()==1
+  state=json.loads(capture.getvalue());assert state['stage']=='stopped_resource_wait_timeout' and state['resource_wait_timeout_seconds']==1800
+  assert acquire.call_count==1 and not sleep.called and not state['continue_required']
+  assert controller.RESOURCE_WAIT_SECONDS==1800 and retry_bastion.RESOURCE_WAIT_SECONDS==1800
+
+
 def main():
- scenario();scenario(kernel_failure=True)
+ scenario();scenario(kernel_failure=True);timeout_scenario()
  for branch in retry_bastion.COMMITS:
   case=controller.summarize(rows(256,branch),branch,256,'baseline');assert case['commit']==retry_bastion.COMMITS[branch]
   changed=rows(256,branch);changed[0]['commit']='bad'
@@ -79,6 +90,6 @@ def main():
   with patch.object(controller,'ssh',side_effect=capture_collect):controller.collect('host',node,'run')
   assert "abort-node" in captured[-1] and "abort-request.json" not in captured[-1]
  for p in Path(__file__).parent.glob('*.py'):ast.parse(p.read_text())
- print(json.dumps(dict(pass_=True,npu_initialized=False,checks=['conflict retries same case after cleanup and 30s','successful cases not replayed','kernel correctness fault overrides conflict and stops','device exception overrides conflict','unclassified post-launch failure stops','fault record retained','rank maximum statistics','nested remote scripts parse'])))
+ print(json.dumps(dict(pass_=True,npu_initialized=False,checks=['30-minute wait timeout ends the round without retry','conflict retries same case after cleanup and 30s','successful cases not replayed','kernel correctness fault overrides conflict and stops','device exception overrides conflict','unclassified post-launch failure stops','fault record retained','rank maximum statistics','nested remote scripts parse'])))
 
 if __name__=='__main__':main()

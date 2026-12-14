@@ -6,9 +6,9 @@ import fcntl,json,time
 import controller
 from failure_kind import classify
 ROOT=Path(__file__).parent
-from constants import COMMITS
+from constants import COMMITS,RESOURCE_WAIT_SECONDS
 PLAN=[('dataflag',256),('faststart',256),('faststart',512),('dataflag',512),('dataflag',1024),('faststart',1024)]
-CHUNK_SECONDS=2400
+CHUNK_SECONDS=6300
 RETRY_DELAY_SECONDS=30
 
 
@@ -43,8 +43,8 @@ def attempt(branch,bs,number):
  try:
   clients,polls=controller.acquire([branch,str(bs),'baseline',run,str(36910+number)])
  except RuntimeError as exc:
-  if 'Did not acquire all eight idle hosts within 600 seconds' not in str(exc):raise
-  record.update(stage='resource_wait_timeout',retry=True,error=str(exc),cleanup=cleanup_evidence());save(state);return 'retry'
+  if f'Did not acquire all eight idle hosts within {RESOURCE_WAIT_SECONDS} seconds' not in str(exc):raise
+  record.update(stage='resource_wait_timeout',retry=False,error=str(exc),cleanup=cleanup_evidence());state.update(stage='stopped_resource_wait_timeout',pass_=False,continue_required=False);save(state);return 'stop'
  state['stage']='benchmark_running';record['stage']='running';save(state)
  def wait(proc):
   stdout,stderr=proc.communicate(timeout=675)
@@ -80,7 +80,7 @@ def main():
  with Path('/tmp/podc-dataflag64-948612e9-controller.lock').open('a') as lock:
   fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
   previous=ROOT/'retry-state.json'
-  state=json.loads(previous.read_text()) if previous.exists() else dict(stage='ready',pass_=False,commits=COMMITS,world=64,batch_sizes=[256,512,1024],source_modified=False,runtime_jit_compilation=False,dispatch_urma=True,combine_urma=True,combine_version='v0',default_fast_start=dict(pre_packets=8,send_cores=32,experts=1,chunks=1),num_experts=384,topk=6,hidden=5120,intermediate_hidden=2304,shared_experts=1,resource_wait_timeout_seconds=600,resource_poll_interval_seconds=10,retry_delay_seconds=RETRY_DELAY_SECONDS,cases=[],attempts=[],completed_kernel_rank_count=0)
+  state=json.loads(previous.read_text()) if previous.exists() else dict(stage='ready',pass_=False,commits=COMMITS,world=64,batch_sizes=[256,512,1024],source_modified=False,runtime_jit_compilation=False,dispatch_urma=True,combine_urma=True,combine_version='v0',default_fast_start=dict(pre_packets=8,send_cores=32,experts=1,chunks=1),num_experts=384,topk=6,hidden=5120,intermediate_hidden=2304,shared_experts=1,resource_wait_timeout_seconds=RESOURCE_WAIT_SECONDS,resource_poll_interval_seconds=10,retry_delay_seconds=RETRY_DELAY_SECONDS,cases=[],attempts=[],completed_kernel_rank_count=0)
   assert state['commits']==COMMITS and state['world']==64
   deployment=json.loads((ROOT/'deployment-state.json').read_text());assert deployment['pass_'] and deployment['commits']==COMMITS
   if state['stage']!='benchmark_complete' and not state['stage'].startswith('stopped_'):
@@ -90,7 +90,7 @@ def main():
     for branch,bs in PLAN:
      if any(case['branch']==branch and case['bs']==bs for case in state['cases']):continue
      while True:
-      if CHUNK_SECONDS-(time.monotonic()-began)<1500:
+      if CHUNK_SECONDS-(time.monotonic()-began)<2700:
        state.update(stage='retry_pending',pass_=False,continue_required=True);save(state);break
       decision=attempt(branch,bs,len(state['attempts'])+1)
       if decision=='success':break
