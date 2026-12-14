@@ -121,8 +121,8 @@ def remote(i,code,timeout=40,container=False):
  assert p.returncode==0,'REMOTE_DIAGNOSTIC_FAILED_NODE_'+str(i)
  return json.loads(p.stdout.strip().splitlines()[-1])
 
-report={'batch':BATCH,'run_id':RUN_ID,'started_npu':False,'results':[],'idle_wait_budget_seconds':900}
-wait_started=time.monotonic();deadline=wait_started+900;stable=0;polls=0
+report={'batch':BATCH,'run_id':RUN_ID,'started_npu':False,'results':[],'idle_wait_budget_seconds':3600}
+wait_started=time.monotonic();deadline=wait_started+3600;stable=0;polls=0
 while time.monotonic()<deadline:
  poll_started=time.monotonic()
  snapshot=occupancy()
@@ -182,7 +182,7 @@ def main():
     code='BATCH='+str(batch)+'\nRUN_ID='+repr(run_id)+'\nNPU_SOURCE='+repr(NPU_SOURCE)+'\nSUPERVISOR='+repr(SUPERVISOR)+'\nHOST='+repr(HOST)+'\nCOLLECT='+repr(COLLECT)+'\n'+JUMP
     with tempfile.TemporaryFile() as stream:
         stream.write(code.encode());stream.seek(0)
-        result=json.loads(run_jump(args,'python3 -',input_file=stream,timeout=1800))
+        result=json.loads(run_jump(args,'python3 -',input_file=stream,timeout=4500))
     (Path.cwd()/('hybrid-run-batch'+str(batch)+'.json')).write_text(json.dumps(result))
     print(json.dumps(result,separators=(',',':')))
     if result.get('state') not in ('BATCH_COMPLETE','WAITING_IDLE_WINDOW_ENDED','FRESH_GATE_NOT_IDLE'):raise SystemExit(1)
