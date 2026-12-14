@@ -38,6 +38,12 @@ paths=['/root/ubx-replicate4-rdma-two-groups-bs32-bc995a1-ab-188-79/clock-source
        '/root/ubx-ep32-source-00ed054.iNcRKRtv/clock-install']
 out['clock_paths']={path:pathlib.Path(path).is_dir() for path in paths}
 out['round_record_counts']={path.name:len(path.read_text().splitlines()) for path in (root/'operator-full-trial1/groups4-bs512').glob('rank*.jsonl') if 'trace' not in path.name}
+calibration=root/'operator-full-trial1-calibration/clock-calibration'
+out['calibration']={'model_count':len(list(calibration.glob('local*.model'))),'logs':{}}
+for path in sorted(calibration.glob('local*.log')):
+    lines=path.read_text(errors='replace').splitlines()
+    hits=[line[-300:] for line in lines if re.search(r'error|failed|rejected|deadline|READY|synchronize|fit|invalid|mismatch',line,re.I)]
+    out['calibration']['logs'][path.name]=dict(bytes=path.stat().st_size,messages=list(dict.fromkeys(hits))[-4:])
 print(json.dumps(out,separators=(',',':')))
 '''
 result=remote(args['host'],['python3','-I','-'],query.encode(),timeout=90)
