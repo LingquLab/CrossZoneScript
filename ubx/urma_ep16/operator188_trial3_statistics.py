@@ -41,14 +41,63 @@ out=dict(read_only=True,revision='8c9b4181d8bdd9b55b4a1f338a877ce666346cfa',tria
 print(json.dumps(out,separators=(',',':')))
 '''
 
+TAIL_QUERY=QUERY.rsplit("print(json.dumps(out,separators=(',',':')))",1)[0]+r'''
+import importlib.util
+runner_path=root/'source/dispatch/dispatch-release/tests/hardware/run_operator_full.py'
+spec=importlib.util.spec_from_file_location('measured_runner',runner_path)
+runner=importlib.util.module_from_spec(spec);spec.loader.exec_module(runner)
+rounds=[];paired_gaps=[]
+for index in range(10,60):
+    current=[rows[rank][index] for rank in range(16)]
+    values=[row['full_elapsed_us'] for row in current]
+    metrics=[runner.round_metrics(row) for row in current]
+    entries=[runner.clock_time_us(row,min(core['begin'] for core in row['cores'])) for row in current]
+    work=[]
+    for row in current:
+        begin=min(core['begin'] for core in row['cores'])
+        last=max(max(core['end'] for core in row['cores'] if core['core']>=32),
+                 max(queue['cq_poll_end'] for queue in row['queues']))
+        work.append((last-begin)/1000)
+    gaps=[value-duration for value,duration in zip(values,work)];paired_gaps.extend(gaps)
+    rounds.append(dict(round=index,acl_mean=statistics.mean(values),acl_min=min(values),acl_max=max(values),
+        ranks_gt150=sum(value>150 for value in values),ranks_gt250=sum(value>250 for value in values),
+        work_mean=statistics.mean(work),acl_minus_work_mean=statistics.mean(gaps),
+        receiver_mean=statistics.mean(metric['receiver_output_complete_us'] for metric in metrics),
+        urma_cq_mean=statistics.mean(metric['urma_doorbell_to_cq_us'] for metric in metrics),
+        rdma_cq_mean=statistics.mean(metric['rdma_doorbell_to_cq_us'] for metric in metrics),
+        last_doorbell_mean=statistics.mean(metric['head_last_doorbell_us'] for metric in metrics),
+        entry_spread=max(entries)-min(entries)))
+def rounded(row):return {key:round(value,3) if isinstance(value,float) else value for key,value in row.items()}
+bands=[]
+for low,high in ((0,110),(110,150),(150,200),(200,300),(300,float('inf'))):
+    values=[value for value in pooled if low<=value<high]
+    bands.append(dict(range_us=str(low)+'..'+str(high),samples=len(values),
+        mean_us=round(statistics.mean(values),3) if values else None,
+        sum_share_pct=round(sum(values)/sum(pooled)*100,3)))
+top=sorted(rounds,key=lambda row:row['acl_mean'],reverse=True)
+baseline=[row for row in rounds if row['acl_mean']<110]
+result=dict(read_only=True,trial='trial3',rounds='10..59',samples=800,
+    pooled_mean_us=statistics.mean(pooled),pooled_median_us=statistics.median(pooled),bands=bands,
+    round_mean_below110=dict(rounds=len(baseline),mean_us=statistics.mean(row['acl_mean'] for row in baseline) if baseline else None),
+    elevated_rounds=[row['round'] for row in rounds if row['acl_mean']>150],
+    top12_rounds=[rounded(row) for row in top[:12]],
+    round_means=[[row['round'],round(row['acl_mean'],3),row['ranks_gt150']] for row in rounds],
+    timing_boundary=dict(mean_acl_minus_work_us=statistics.mean(paired_gaps),
+                         p95_acl_minus_work_us=p95(paired_gaps)),
+    interpretation='work boundary=max(last receiver end,last CQ poll end)-earliest core begin; no barrier')
+print(json.dumps(result,separators=(',',':')))
+'''
+
 
 def main():
     parser=argparse.ArgumentParser();parser.add_argument('--args-file',required=True)
     args=json.loads(Path(parser.parse_args().args_file).read_text(encoding='utf-8'))
     assert args['host']=='root@90.90.93.188'
     remote=runpy.run_path(str(Path(__file__).with_name('operator_full_run.py')))['remote']
-    result=remote(args['host'],['python3','-I','-'],QUERY.encode(),timeout=90)
-    Path('server188-trial3-statistics.green.log').write_bytes(result.stdout+result.stderr)
+    tails=args.get('tails',False)
+    assert isinstance(tails,bool)
+    result=remote(args['host'],['python3','-I','-'],(TAIL_QUERY if tails else QUERY).encode(),timeout=90)
+    Path('server188-trial3-'+('tails' if tails else 'statistics')+'.green.log').write_bytes(result.stdout+result.stderr)
     assert result.returncode==0,'saved measurement statistics unavailable'
     value=json.dumps(json.loads(result.stdout),separators=(',',':'))
     assert len(value.encode())<8000
