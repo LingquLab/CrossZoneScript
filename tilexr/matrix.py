@@ -17,9 +17,9 @@ def entry(src, suite):
     return folder / ("run_standalone.py" if suite == "T7a" else "run.py")
 
 
-def options(suite):
+def options(suite, msprof=False):
     return ["--dispatch-ep", "64", "--skip-idle-check", "--verify", "first-last"] + (
-        [] if suite in CLUSTER else ["--no-msprof"])
+        ["--msprof", "msprof"] if msprof else [] if suite in CLUSTER else ["--no-msprof"])
 
 
 def enumerate_cases(src, suite, selectors=()):

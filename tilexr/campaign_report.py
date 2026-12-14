@@ -14,9 +14,11 @@ LOCAL = {"T1", "T2", "T3", "T7a"}
 OPERATOR = {"T6", "T7b", "T8", "T9"}
 
 
-def case_medians(directory, suite):
+def case_medians(directory, suite, msprof=False):
     ranks = 8 if suite in LOCAL else 64
     fields = ["acl_us", "operator_us"] if suite in OPERATOR else ["acl_us"]
+    if msprof:
+        fields.append("kernel_us")
     slowest = {field: [0.0] * 20 for field in fields}
     seen = set()
     with (directory / "raw_rounds.csv").open(newline="") as stream:
@@ -25,6 +27,8 @@ def case_medians(directory, suite):
             if not (0 <= rank < ranks and 0 <= index < 20) or (rank, index) in seen:
                 raise ValueError(f"invalid rank/round pair in {directory.name}")
             seen.add((rank, index))
+            if msprof and (int(row["iteration"]) != index + 5 or not math.isfinite(float(row["kernel_start_us"]))):
+                raise ValueError(f"invalid msprof iteration or start time in {directory.name}")
             for field in fields:
                 value = float(row[field])
                 if not math.isfinite(value) or value <= 0:
@@ -35,9 +39,11 @@ def case_medians(directory, suite):
     return {field: median(values) for field, values in slowest.items()}
 
 
-def report(base):
+def report(base, msprof=False):
     results = base / "results"
     plan = json.loads((results / "plan.json").read_text())
+    if msprof:
+        results = results / "msprof-01"
     suites = {}
     for group in plan:
         for cid in group["cases"]:
@@ -46,21 +52,30 @@ def report(base):
             suites[cid] = group["suite"]
     if Counter(suites.values()) != EXPECTED:
         raise ValueError("suite inventory differs from the EP64 campaign plan")
-    passed = json.loads((results / "scheduler.json").read_text())["passed"]
+    state = json.loads((results / "scheduler.json").read_text())
+    passed = state["passed"]
     if len(passed) != len(suites) or set(passed) != set(suites):
         raise ValueError(f"campaign has {len(set(passed))} unique passes")
     events = [json.loads(line) for line in (results / "events.jsonl").read_text().splitlines() if line.strip()]
-    if not any(e["event"] == "phase_complete" and e.get("passed") == e.get("total") == len(suites) for e in events):
+    if not msprof and not any(e["event"] == "phase_complete" and e.get("passed") == e.get("total") == len(suites) for e in events):
         raise ValueError("awaiting the full campaign completion event")
     by_case = {e["case"]: e for e in events if e["event"] == "case_pass"}
     metrics = defaultdict(lambda: defaultdict(list))
     recovered = Counter()
+    case_values = {}
     for cid, suite in suites.items():
-        event = by_case[cid]
-        if event.get("clock_align") is not True:
+        event = by_case.get(cid, {})
+        if not msprof and event.get("clock_align") is not True:
             raise ValueError(f"clock alignment is unconfirmed for {cid}")
-        directory = Path(event["path"]).resolve(strict=True)
-        for field, value in case_medians(directory, suite).items():
+        directory = Path(state["case_paths"][cid] if msprof else event["path"]).resolve(strict=True)
+        if msprof and not directory.is_relative_to(results.resolve()):
+            raise ValueError(f"case outside the msprof run: {cid}")
+        if msprof and (directory.name != cid or json.loads((directory.parent / "manifest.json").read_text())["clock_align"] is not True):
+            raise ValueError(f"unexpected case or clock configuration for {cid}")
+        values = case_medians(directory, suite, msprof)
+        if msprof:
+            case_values[cid] = values["kernel_us"]
+        for field, value in values.items():
             metrics[suite][field].append((value, cid))
         if (directory / "recovery.json").is_file():
             recovered[suite] += 1
@@ -73,6 +88,13 @@ def report(base):
                                   "median": median(v for v, _ in ordered), "max": ordered[-1][0],
                                   "slowest_case": ordered[-1][1]}
     revision, sha256 = (base / "build.ok").read_text().split()
+    if msprof:
+        detail = results / "msprof-cases.csv"
+        with detail.with_suffix(".tmp").open("w", newline="") as stream:
+            writer = csv.writer(stream)
+            writer.writerow(["suite", "case_id", "kernel_us"])
+            writer.writerows((suites[cid], cid, case_values[cid]) for cid in suites)
+        detail.with_suffix(".tmp").replace(detail)
     return {"passed": len(suites), "complete": True, "revision": revision, "binary_sha256": sha256,
             "measured_rank_rounds": sum((8 if s in LOCAL else 64) * 20 * n for s, n in EXPECTED.items()),
             "suites": rows, "results": str(results)}

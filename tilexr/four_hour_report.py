@@ -8,15 +8,20 @@ import sys
 import time
 
 
-def wait_for_report(base, cursor, seconds):
+def wait_for_report(base, cursor, seconds, msprof=False):
     results = base / "results"
+    if msprof:
+        results = results / "msprof-01"
     deadline = time.monotonic() + seconds
     passed = set()
     measured = set()
     interruptions = 0
     terminal = None
     failure = {}
-    with (results / "events.jsonl").open("rb") as journal:
+    journal_path = results / "events.jsonl"
+    while msprof and not journal_path.exists() and time.monotonic() < deadline:
+        time.sleep(2)
+    with journal_path.open("rb") as journal:
         for _ in range(cursor):
             if not journal.readline().endswith(b"\n"):
                 raise ValueError("cursor exceeds the complete campaign journal")
@@ -94,7 +99,7 @@ def main():
             execute(jump, leader, ["bash", "-c", install, "tilexr", base],
                     data=(HERE / "selected.py").read_bytes())
         rows = execute(jump, leader, ["python3", "-B", "-", "--watch", base,
-                                     str(int(args["cursor"])), str(seconds)],
+                                     str(int(args["cursor"])), str(seconds), *(["--msprof"] if args.get("msprof") else [])],
                        data=Path(__file__).read_bytes(), timeout=seconds + 120)
     if len(rows) != 1:
         raise RuntimeError("missing four-hour campaign report")
@@ -103,7 +108,7 @@ def main():
 
 if __name__ == "__main__":
     if sys.argv[1:2] == ["--watch"]:
-        report = wait_for_report(Path(sys.argv[2]), int(sys.argv[3]), int(sys.argv[4]))
+        report = wait_for_report(Path(sys.argv[2]), int(sys.argv[3]), int(sys.argv[4]), "--msprof" in sys.argv[5:])
         print("T7 " + json.dumps(report, separators=(",", ":")), flush=True)
     else:
         main()

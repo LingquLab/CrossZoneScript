@@ -31,7 +31,7 @@ while True:
 """
 
 
-def main(retest_case=None):
+def main(retest_case=None, msprof=False):
     args, nodes = inputs()
     info = json.loads((SESSION/"build.json").read_text())
     if info["revision"] != REV or info["shared_nodes"] != 8:
@@ -50,19 +50,29 @@ def main(retest_case=None):
             files = ["local_run.py","matrix.py","occupancy.py"]
             if campaign:
                 files.extend(["checkpoint.py","cluster_recovery.py","selected.py","campaign.py","batch50.py","mpi_rank.py"])
+            scripts = base
+            if msprof:
+                if not campaign:
+                    raise ValueError("msprof requires the EP64 campaign endpoint binding")
+                scripts = base + "/results/msprof-01/controller"
+                execute(jump, nodes[0], ["mkdir", "-p", scripts])
+                files.remove("mpi_rank.py")
+                files.append("campaign_report.py")
             for name in files:
-                execute(jump,nodes[0],["bash","-c",'set -e; cd "$1"; cat > "$2.new"; mv "$2.new" "$2"',"tilexr",base,name],data=(HERE/name).read_bytes())
+                execute(jump,nodes[0],["bash","-c",'set -e; cd "$1"; tmp=$(mktemp .install.XXXXXXXX); cat > "$tmp"; mv "$tmp" "$2"',"tilexr",scripts,name],data=(HERE/name).read_bytes())
             runner = r'''set -eo pipefail
 cd "$1"
 shift
 source /usr/local/Ascend/cann-9.2.0/set_env.sh >/dev/null 2>&1 || test -n "$ASCEND_HOME_PATH"
 export TILEXR_UDMA_ATTACH_EXISTING_RA=1 TILEXR_CLOCK_TRANSPORT=mte TMPDIR="$PWD/tmp" PYTHONDONTWRITEBYTECODE=1
 export PATH="/usr/local/mpi/bin:$PATH" LD_LIBRARY_PATH="/usr/local/mpi/lib:$LD_LIBRARY_PATH"
-chmod 700 mpi_rank.py
+if [[ ${TILEXR_CAMPAIGN_TIMING:-} != msprof ]]; then chmod 700 mpi_rank.py; fi
 exec python3 -u "$@"'''
             script = "campaign.py" if campaign else "local_run.py"
             selection = ["--retest-case", retest_case] if campaign and retest_case else suites
-            rows = execute(jump,nodes[0],["timeout","85400","bash","-c",runner,"tilexr",base,script,*selection], timeout=85500)
+            budget = 7 * 86400 if msprof else 85400
+            env = ["env","TILEXR_CAMPAIGN_TIMING=msprof"] if msprof else []
+            rows = execute(jump,nodes[0],["timeout",str(budget),*env,"bash","-c",runner,"tilexr",base,scripts+"/"+script,*selection], timeout=budget+100)
         if not rows:
             raise RuntimeError("no benchmark status returned")
         print(rows[-1])

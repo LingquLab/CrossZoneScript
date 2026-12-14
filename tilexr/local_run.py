@@ -18,6 +18,9 @@ from occupancy import node_idle
 BASE = Path.cwd()
 SRC = BASE / "src"
 OUT = BASE / "results"
+MSPROF_RUN = os.environ.get("TILEXR_CAMPAIGN_TIMING") == "msprof"
+if MSPROF_RUN:
+    OUT = OUT / "msprof-01"
 BIN = BASE / "build/src/moonep/combine_ht/tilexr_combine_ht_test"
 REV = "5f0838f27f9248387eb35609b5b751f1f8706abb"
 JOURNAL = OUT / "events.jsonl"

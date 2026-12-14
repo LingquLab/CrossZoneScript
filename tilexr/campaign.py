@@ -18,7 +18,7 @@ import time
 
 from batch50 import make_batches
 from checkpoint import recover
-from local_run import BASE, BIN, OUT, REV, SRC, STATE, event, failure, nap, save
+from local_run import BASE, BIN, MSPROF_RUN, OUT, REV, SRC, STATE, event, failure, nap, save
 from matrix import CLUSTER, DISTRIBUTED, options
 from occupancy import node_idle
 
@@ -105,6 +105,8 @@ def output_ok(folder, cid, n):
 def record_passes(state, batch, paths):
     for cid, path in paths.items():
         if cid not in state["passed"]:
+            if MSPROF_RUN:
+                state["case_paths"][cid] = str(path)
             state["passed"].append(cid)
             save(STATE,state)
             event("case_pass",case=cid,batch=batch,passed=len(state["passed"]),total=TOTAL,path=str(path),clock_align=True)
@@ -164,8 +166,8 @@ def run_piece(suite, ids, attempt, number, config, state):
     selection=attempt/"selection.json"
     save(selection,ids)
     world=64 if suite in DISTRIBUTED else 8
-    cmd=[sys.executable,str(BASE/"selected.py"),str(SRC),suite,str(selection),
-         "--binary",str(BIN),"--routes",str(BASE/"routes.u8"),"--output",str(folder),*options(suite)]
+    cmd=[sys.executable,str(Path(__file__).with_name("selected.py")),str(SRC),suite,str(selection),
+         "--binary",str(BIN),"--routes",str(BASE/"routes.u8"),"--output",str(folder),*options(suite, MSPROF_RUN)]
     if suite in DISTRIBUTED:
         cmd += ["--mpirun",str(BASE/"mpi_rank.py"),"--hostfile",str(BASE/"mpi.hosts"),
                 "--comm-id",config["nodes"][0]+":"+str(39000+number*10)]
@@ -214,11 +216,15 @@ def run_piece(suite, ids, attempt, number, config, state):
         else:
             killed = killed or cluster_killed
     paths = {cid: folder / cid for cid in ids if output_ok(folder,cid,world)}
-    collection_error = (suite in CLUSTER and worker.returncode and not killed and not any(codes.values())
+    if MSPROF_RUN:
+        from campaign_report import case_medians
+        for path in paths.values():
+            case_medians(path, suite, msprof=True)
+    collection_error = (not MSPROF_RUN and suite in CLUSTER and worker.returncode and not killed and not any(codes.values())
                         and missing_split_log(log, folder))
     outcome = dict(exit_code=worker.returncode,rank_exits=codes,validated=list(paths),killed=killed,error=reasons)
     save(attempt/"outcome.json", outcome)
-    if suite in CLUSTER and worker.returncode:
+    if not MSPROF_RUN and suite in CLUSTER and worker.returncode:
         paths.update(recover(BASE, attempt.parent, suite, [cid for cid in ids if cid not in paths]))
     record_passes(state, number, paths)
     new = list(paths)
@@ -237,12 +243,18 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--retest-case")
     retest_case = parser.parse_args().retest_case
-    SERIES.mkdir(exist_ok=True)
+    SERIES.mkdir(parents=True,exist_ok=True)
     lock=(OUT/"scheduler.lock").open("a")
     fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
     if (BASE/"build.ok").read_text().split()!=[REV,hashlib.sha256(BIN.read_bytes()).hexdigest()]:
         raise ValueError("pinned binary digest mismatch")
     config=json.loads((BASE/"mpi.ok").read_text())
+    if MSPROF_RUN:
+        expected = "2c33b293411f648e944f13952fd41c4318072587558892faf0d8c3c36c34288c"
+        if (BASE/"build.ok").read_text().split() != [REV, expected] or not shutil.which("msprof"):
+            raise RuntimeError("expected the original EP64 binary and CANN msprof executable")
+        if not STATE.exists():
+            save(STATE, {"active":None,"next_check":0,"passed":[],"case_paths":{}})
     state=json.loads(STATE.read_text())
     if state["active"]:
         state.update(active=None,next_check=time.time()+900)
@@ -251,7 +263,11 @@ def main():
     restore_cooldown(state)
     plan_file=SERIES/"plan.json"
     if not plan_file.exists():
-        plan=make_batches(SRC,state["passed"])
+        plan=make_batches(SRC,[] if MSPROF_RUN else state["passed"])
+        if MSPROF_RUN:
+            expected_ids = {cid for group in json.loads((BASE/"results/plan.json").read_text()) for cid in group["cases"]}
+            if len(expected_ids) != TOTAL or {row["id"] for group in plan for row in group} != expected_ids:
+                raise ValueError("msprof case inventory differs from the original campaign")
         save(plan_file,plan)
     plan=json.loads(plan_file.read_text())
     if retest_case and not any(row["id"] == retest_case for batch in plan for row in batch):
@@ -264,7 +280,7 @@ def main():
         save(directory/"cases.json",rows)
         for suite,group in itertools.groupby(rows,key=lambda r:r["suite"]):
             ids=[r["id"] for r in group]
-            if suite in CLUSTER:
+            if suite in CLUSTER and not MSPROF_RUN:
                 unchecked = [cid for cid in ids if cid not in state["passed"]]
                 if unchecked and any(directory.glob(suite+"-attempt-*")):
                     record_passes(state, number, recover(BASE, directory, suite, unchecked))
@@ -279,7 +295,7 @@ def main():
                 attempt.mkdir()
                 state["active"]=number
                 save(STATE,state)
-                selection = pending[:1] if isolate_first else pending
+                selection = pending[:1] if isolate_first or MSPROF_RUN else pending
                 if retest_case in pending:
                     selection = [retest_case]
                 ok,killed,collection_error=run_piece(suite,selection,attempt,number,config,state)
@@ -296,8 +312,14 @@ def main():
         save(STATE,state)
         event("batch_pass",batch=number,passed=len(state["passed"]),total=TOTAL)
     if len(set(state["passed"]))!=TOTAL: raise RuntimeError("campaign incomplete")
+    if MSPROF_RUN:
+        from campaign_report import report
+        result = report(BASE, msprof=True)
+        save(OUT/"report.json", result)
+    else:
+        result = {"passed":TOTAL,"total":TOTAL,"results":str(SERIES)}
     event("phase_complete",passed=TOTAL,total=TOTAL)
-    print('T7 '+json.dumps({"passed":TOTAL,"total":TOTAL,"results":str(SERIES)}),flush=True)
+    print("T7 "+json.dumps(result, separators=(",", ":")),flush=True)
 
 
 if __name__=="__main__":
