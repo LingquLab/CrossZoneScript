@@ -6,7 +6,7 @@ import mixed_config as cfg
 
 TASK='smallbs64-mixed-pods-offline-deploy-20261214'
 
-if __name__=='__main__':
+def main():
     out=dict(stage='mixed_pods_saved_offline_diagnostics',read_only=True,test_relaunched=False,pc_saved=None)
     path=WORK/'mixed-offline-state.json'
     if path.is_file():out['pc_saved']=json.loads(path.read_text(encoding='utf-8'))
@@ -30,3 +30,7 @@ print(json.dumps(out))
     out['saved']=jump(code,30)
     payload=json.dumps(out);assert len(payload.encode())<60000
     print(payload)
+
+
+if __name__=='__main__':
+    main()
