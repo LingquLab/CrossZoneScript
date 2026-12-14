@@ -76,7 +76,7 @@ def adapt_stage(controller,host):
     return controller,host
 
 
-def read_reference(config,runs,transport,expected_pairs,mode,worker_sha):
+def read_reference(config,runs,transport,mode):
     task=config.get('reference_task')
     iteration=config.get('reference_iteration')
     if mode=='full' and transport=='mte' and task is None and iteration is None:
@@ -86,17 +86,19 @@ def read_reference(config,runs,transport,expected_pairs,mode,worker_sha):
         task=task or 'pr3-green64-resumed-full-20261213'
         assert re.fullmatch(r'[a-z0-9-]{1,80}',task),'invalid reference task ID'
         path=runs/task/str(iteration)/'execution/queued64-full-summary.json'
-    reference=json.loads(path.read_text(encoding='utf-8'))
+    return json.loads(path.read_text(encoding='utf-8'))
+
+
+def validate_reference(reference,transport,expected_pairs,mode,worker_sha):
     assert reference['status']=='PASS' and reference['transport']==transport and reference['trial']=='A1'
     assert reference['backend']=='native' and reference['world_size']==64
     assert reference['candidate']==CANDIDATE and reference['worker_sha256']==worker_sha
     assert reference.get('op_mode','full')==mode,'reference A1 operator mode mismatch'
     assert reference['all_nodes_cleanup_confirmed'] and len(reference['cases'])==len(expected_pairs)
     assert {(c['bs'],c['timer']) for c in reference['cases']}==expected_pairs,'reference A1 batches mismatch'
-    return reference
 
 
-def main():
+def main(argv=None,reference_summary=None):
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--args-file',type=Path,required=True,help=(
         '显式 JSON。backend 必填 native/tilexr，transport 默认 urma6，可选 mte/urma6p2。'
@@ -106,7 +108,7 @@ def main():
         'stop_at_epoch 默认 null，设置后限制新窗口启动和节点运行期限。'
         '后续窗口须引用同批次 A1，reference_task 默认历史任务，reference_iteration 默认 null。'
         '全批次 mte 未指定参考时使用已验收的历史 A1。'))
-    args=parser.parse_args();config=json.loads(args.args_file.read_text(encoding='utf-8'))
+    args=parser.parse_args(argv);config=json.loads(args.args_file.read_text(encoding='utf-8'))
     backend=config['backend'];transport=config.get('transport','urma6');trial=config.get('trial','A1')
     mode=config.get('op_mode','full')
     assert backend in ('native','tilexr') and transport in ('mte','urma6','urma6p2')
@@ -151,7 +153,10 @@ def main():
         worker_sha=STAGE_WORKER_SHA
         controller,payload['host']=adapt_stage(controller,payload['host'])
     compile(payload['host'],'queued64-host','exec');compile(controller,'queued64-controller','exec')
-    reference=None if trial=='A1' else read_reference(config,runs,transport,expected_pairs,mode,worker_sha)
+    reference=None
+    if trial!='A1':
+        reference=reference_summary if reference_summary is not None else read_reference(config,runs,transport,mode)
+        validate_reference(reference,transport,expected_pairs,mode,worker_sha)
     plan=dict(backend=backend,transport=transport,trial=trial,batches=batches,timer_cases=timer_cases,
         world_size=64,hosts=['7.248.102.'+str(i) for i in range(57,65)],devices_per_host=list(range(8)),
         queue_wait_seconds=wait,window_seconds=seconds,clock=1,align_mode='at-first',lead_us=200000,
@@ -193,7 +198,9 @@ def main():
         assert report['status']=='PASS' and report['world_size']==64 and report['all_nodes_cleanup_confirmed']
         assert len(report['cases'])==timer_cases and report['candidate']==CANDIDATE and report['worker_sha256']==worker_sha
         assert {(c['bs'],c['timer']) for c in report['cases']}==expected_pairs
-        if reference is not None:assert report['output_hashes_sha256']==reference['output_hashes_sha256'],'same-profile Native A1 output fingerprints mismatch'
+        if reference is not None:
+            assert report['wheel_sha256']==reference['wheel_sha256'],'same-profile Native A1 wheel mismatch'
+            assert report['output_hashes_sha256']==reference['output_hashes_sha256'],'same-profile Native A1 output fingerprints mismatch'
         report.update(formal_abba_completed=False,prior_failed_mte_window_preserved=True,
             reference_a1_match=True if reference is not None else None,requested_batches=batches,timer_cases=timer_cases,op_mode=mode,
             scope=f'本次独立窗口{timer_cases}case；原失败不改写，拆窗不冒充六BS完整矩阵或ABBA，完整ABBA须独立核验四窗')
