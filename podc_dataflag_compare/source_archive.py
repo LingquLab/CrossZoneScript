@@ -11,12 +11,12 @@ def fetch(repo,url,commit,ref):
  assert run(['git','-C',str(repo),'rev-parse',ref],text=True).strip()==commit
 
 def source_archive(name,commit):
- cache=Path('D:/7_server_check/crose-zone/podc-branch-compare-948612e9');cache.mkdir(parents=True,exist_ok=True);repo=cache/'source.git';fetch(repo,REPO,commit,'refs/candidates/'+name)
+ cache=Path('D:/7_server_check/crose-zone/podc-branch-compare-948612e9');cache.mkdir(parents=True,exist_ok=True);repo=cache/'source.git';fetch(repo,REPO,commit,'refs/candidates/'+name+'-'+commit)
  streams=[run(['git','-C',str(repo),'archive','--format=tar',commit],100)]
  pins={}
  for path,url in SUBMODULES.items():
   pin=run(['git','-C',str(repo),'rev-parse',commit+':'+path],text=True).strip();pins[path]=pin
-  sub=cache/(Path(path).name+'.git');fetch(sub,url,pin,'refs/candidates/pinned')
+  sub=cache/(Path(path).name+'.git');fetch(sub,url,pin,'refs/candidates/pinned-'+pin)
   streams.append(run(['git','-C',str(sub),'archive','--format=tar','--prefix='+path+'/',pin,'include'],100))
  target=WORK/(name+'-source.tar.gz');digests={}
  with tarfile.open(target,'w:gz') as out:
