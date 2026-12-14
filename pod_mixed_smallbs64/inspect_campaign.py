@@ -1,9 +1,12 @@
 """Collect saved campaign evidence and finish exact-run cleanup after its fixed deadline."""
+import ast
 import json
 from pathlib import Path
 import mixed_config as cfg
 from prepare import WORK,jump
-from campaign_server import EMERGENCY_CLEANUP
+_server=ast.parse((Path(__file__).parent/'campaign_server.py').read_text(encoding='utf-8'))
+EMERGENCY_CLEANUP=next(ast.literal_eval(n.value) for n in _server.body if isinstance(n,ast.Assign)
+    and any(isinstance(t,ast.Name) and t.id=='EMERGENCY_CLEANUP' for t in n.targets))
 
 TASK='smallbs64-b32-c32-bounded-campaign-20261214'
 
