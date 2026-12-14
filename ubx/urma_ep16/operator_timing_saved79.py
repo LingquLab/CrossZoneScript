@@ -52,6 +52,38 @@ out=dict(read_only=True,host='root@90.90.93.79',revision='bac66bbde93c4455b5612d
 print(json.dumps(out,separators=(',',':')))
 '''
 
+MEANS_QUERY = QUERY.split('normal=[];last=[]')[0] + r'''
+by_core={core:[] for core in range(56)}
+roles={'urma':[],'rdma':[],'receiver':[]}
+rank_rows=[];all_values=[];rank_maxima=[]
+def role(core):return 'receiver' if core>=32 else ('urma' if core%8<4 else 'rdma')
+for rank in range(16):
+    events=[json.loads(line) for line in (folder/f'rank{rank}.jsonl.trace.jsonl').read_text().splitlines()]
+    assert events and all(event['round']==60 for event in events)
+    origin=min(event['tick'] for event in events)
+    final={}
+    for event in events:
+        core=event['core']
+        if core not in final or event['index']>final[core]['index']:final[core]=event
+    assert set(final)==set(range(56)) and all(event['meta']&65535==66 for event in final.values())
+    values={core:(event['tick']-origin)/1000 for core,event in final.items()}
+    for core,value in values.items():
+        by_core[core].append(value);roles[role(core)].append(value);all_values.append(value)
+    rank_maxima.append(max(values.values()))
+    rank_rows.append(dict(rank=rank,mean_us=round(statistics.mean(values.values()),6),
+        max_us=round(max(values.values()),6),
+        roles={name:round(statistics.mean(value for core,value in values.items() if role(core)==name),6) for name in roles}))
+def stats(values):
+    return dict(count=len(values),mean_us=round(statistics.mean(values),6),
+                min_us=round(min(values),6),max_us=round(max(values),6))
+out=dict(read_only=True,revision='bac66bbde93c4455b5612d65bf5235e87ac4337a',round=60,
+    scope='last mark per core minus earliest trace tick on its own rank; microseconds; no barrier',
+    all_cores=stats(all_values),roles={name:stats(values) for name,values in roles.items()},
+    rank_latest_core=stats(rank_maxima),per_rank=rank_rows,
+    per_core=[dict(core=core,role=role(core),**stats(values)) for core,values in by_core.items()])
+print(json.dumps(out,separators=(',',':')))
+'''
+
 
 def main():
     parser=argparse.ArgumentParser()
@@ -59,8 +91,12 @@ def main():
     args=json.loads(Path(parser.parse_args().args_file).read_text(encoding='utf-8'))
     assert args['host']=='root@90.90.93.79'
     remote=runpy.run_path(str(Path(__file__).with_name('operator_full_run.py')))['remote']
-    result=remote(args['host'],['python3','-I','-'],QUERY.encode(),timeout=120)
-    Path('server79-bac66bb-trial1-timing.green.log').write_bytes(result.stdout+result.stderr)
+    core_means=args.get('core_means',False)
+    assert isinstance(core_means,bool)
+    query=MEANS_QUERY if core_means else QUERY
+    result=remote(args['host'],['python3','-I','-'],query.encode(),timeout=120)
+    suffix='core-means' if core_means else 'timing'
+    Path('server79-bac66bb-trial1-'+suffix+'.green.log').write_bytes(result.stdout+result.stderr)
     assert result.returncode==0,'saved timing analysis failed; logs retained'
     value=json.loads(result.stdout)
     output=json.dumps(value,separators=(',',':'))
