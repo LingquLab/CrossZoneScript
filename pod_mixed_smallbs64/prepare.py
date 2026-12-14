@@ -28,6 +28,16 @@ if not ready.is_file():
    if m.issym():assert m.linkname.startswith('/usr/local/Ascend/cann-9.3.0.P257/')
   source.extractall(artifacts,filter='fully_trusted')
 data=json.loads(ready.read_text());assert data['world']==64 and data['batch_sizes']==[32,64,128] and len(data['entries'])==8
+legacy=pathlib.Path('/home/hzy/test-runs/pr43-m256-m128-64p-20261213/m128/snapshot/deep_gemm/include')
+headers={'deep_gemm/clock_align.hpp':'70d94d2c7b23b7a2d4d43ec2b89c8ec01237fd33042ba4897ee99df8d85b0bf3','deep_gemm/common.hpp':'2b97f9683e4d96858b3beee2177af17a78d8ea7af9f92d7e1f8df6e0c79b9bd6','deep_gemm/layout/sym_buffer.hpp':'cd2cb5ec33c47d6bee0638682fac68ca8ce9ee6c261e6f1bc6a19a8fbc0b44ab'}
+for name,digest in headers.items():
+ target=legacy/name
+ if target.exists():assert hashlib.sha256(target.read_bytes()).hexdigest()==digest,'Existing clock dependency differs: '+name
+ else:
+  source=artifacts/'m128/snapshot/deep_gemm/include'/name;content=source.read_bytes()
+  assert hashlib.sha256(content).hexdigest()==digest,'Clock dependency differs from prepared C reference: '+name
+  target.parent.mkdir(parents=True,exist_ok=True)
+  with target.open('xb') as stream:stream.write(content)
 assert pathlib.Path('/sys/class/net/bond0.700').is_dir(),'Expected HCCL/Gloo network interface missing'
 print(json.dumps(dict(pass_=True,npu_initialized=False)))
 '''
