@@ -94,8 +94,39 @@ def validate_reference(reference,transport,expected_pairs,mode,worker_sha):
     assert reference['backend']=='native' and reference['world_size']==64
     assert reference['candidate']==CANDIDATE and reference['worker_sha256']==worker_sha
     assert reference.get('op_mode','full')==mode,'reference A1 operator mode mismatch'
-    assert reference['all_nodes_cleanup_confirmed'] and len(reference['cases'])==len(expected_pairs)
-    assert {(c['bs'],c['timer']) for c in reference['cases']}==expected_pairs,'reference A1 batches mismatch'
+    assert reference['all_nodes_cleanup_confirmed']
+    actual={(c['bs'],c['timer']) for c in reference['cases']}
+    assert len(actual)==len(reference['cases']) and expected_pairs<=actual,'reference A1 batches mismatch'
+    return actual!=expected_pairs
+
+
+def subset_hash(reference,mode,expected_pairs,output):
+    from direct_ssh import DirectSSH, PORTS
+    from deploy_four_direct import remote_script
+    from session_ssh import HELPER
+
+    root=reference['control_dir']
+    prefix='/share/c00996840/ai/DeepGEMM-Ascend/pr3-green64-20261212/work/runs/'
+    prefix+=f'ep64-perf-{mode}-{reference["transport"]}-A1-'
+    assert re.fullmatch(re.escape(prefix)+r'[0-9a-f]{10}',root)
+    names=[f'{mode}-bs{bs:04d}-t{timer}' for bs,timer in sorted(expected_pairs)]
+    remote='''import hashlib,json
+from pathlib import Path
+raw=(Path(ROOT)/'output-hashes.json').read_bytes()
+assert len(raw)<1024*1024 and hashlib.sha256(raw).hexdigest()==EXPECTED
+all_hashes=json.loads(raw)
+subset={name:all_hashes[name] for name in NAMES}
+assert all(set(ranks)=={str(rank) for rank in range(64)} for ranks in subset.values())
+encoded=(json.dumps(subset,sort_keys=True,indent=2)+'\\n').encode()
+print(json.dumps(dict(status='verified',subset_sha=hashlib.sha256(encoded).hexdigest())),flush=True)
+'''
+    host='7.248.102.57'
+    PORTS[host]=22
+    prelude=f'ROOT={root!r}\nEXPECTED={reference["output_hashes_sha256"]!r}\nNAMES={names!r}\n'
+    with DirectSSH(output/'reference-logs',HELPER) as ssh:
+        reply=ssh.run(host,remote_script(remote,prelude),'reference-subset',timeout=35)
+    assert reply.get('status')=='verified' and re.fullmatch('[0-9a-f]{64}',reply.get('subset_sha',''))
+    return reply['subset_sha']
 
 
 def main(argv=None,reference_summary=None):
@@ -107,7 +138,7 @@ def main(argv=None,reference_summary=None):
         'queue_wait_seconds 默认 14400，window_seconds 默认 1800。preflight_only 和 require_runc 默认 false。'
         'stop_at_epoch 默认 null，设置后限制新窗口启动和节点运行期限。'
         '后续窗口须引用同批次 A1，reference_task 默认历史任务，reference_iteration 默认 null。'
-        '全批次 mte 未指定参考时使用已验收的历史 A1。'))
+        'mte 未指定参考时使用已验收的历史 A1。拆分 BS 在 57 节点核查原生清单后校验所选指纹。'))
     args=parser.parse_args(argv);config=json.loads(args.args_file.read_text(encoding='utf-8'))
     backend=config['backend'];transport=config.get('transport','urma6');trial=config.get('trial','A1')
     mode=config.get('op_mode','full')
@@ -154,9 +185,10 @@ def main(argv=None,reference_summary=None):
         controller,payload['host']=adapt_stage(controller,payload['host'])
     compile(payload['host'],'queued64-host','exec');compile(controller,'queued64-controller','exec')
     reference=None
+    reference_subset=False
     if trial!='A1':
         reference=reference_summary if reference_summary is not None else read_reference(config,runs,transport,mode)
-        validate_reference(reference,transport,expected_pairs,mode,worker_sha)
+        reference_subset=validate_reference(reference,transport,expected_pairs,mode,worker_sha)
     plan=dict(backend=backend,transport=transport,trial=trial,batches=batches,timer_cases=timer_cases,
         world_size=64,hosts=['7.248.102.'+str(i) for i in range(57,65)],devices_per_host=list(range(8)),
         queue_wait_seconds=wait,window_seconds=seconds,clock=1,align_mode='at-first',lead_us=200000,
@@ -174,6 +206,10 @@ def main(argv=None,reference_summary=None):
             npu_workloads_started=False,host_commands_run=False,host_adaptation='PASS',controller_adaptation='PASS')),flush=True)
         return
     snapshot=runs/'pr3-verified32-standalone-image-backup-20261212/1/execution/source/deepgemm_green64';sys.path.insert(0,str(snapshot))
+    if reference_subset:
+        reference_digest=subset_hash(reference,mode,expected_pairs,output)
+    elif reference is not None:
+        reference_digest=reference['output_hashes_sha256']
     requested=dict(backend=backend,transport=transport,trial=trial,batches=batches,
         queue_wait_seconds=wait,window_seconds=seconds,dispatch_urma_write=False,purpose='resumed64p-full-performance')
     if mode!='full':
@@ -200,7 +236,7 @@ def main(argv=None,reference_summary=None):
         assert {(c['bs'],c['timer']) for c in report['cases']}==expected_pairs
         if reference is not None:
             assert report['wheel_sha256']==reference['wheel_sha256'],'same-profile Native A1 wheel mismatch'
-            assert report['output_hashes_sha256']==reference['output_hashes_sha256'],'same-profile Native A1 output fingerprints mismatch'
+            assert report['output_hashes_sha256']==reference_digest,'same-profile Native A1 output fingerprints mismatch'
         report.update(formal_abba_completed=False,prior_failed_mte_window_preserved=True,
             reference_a1_match=True if reference is not None else None,requested_batches=batches,timer_cases=timer_cases,op_mode=mode,
             scope=f'本次独立窗口{timer_cases}case；原失败不改写，拆窗不冒充六BS完整矩阵或ABBA，完整ABBA须独立核验四窗')

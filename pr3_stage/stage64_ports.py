@@ -12,6 +12,12 @@ PORT_TEST_SETUP = '''\
             for item in source_tests.glob('*.py'):
                 assert item.is_file() and item.stat().st_size <= 1024*1024, item.name
                 shutil.copyfile(item,stage_tests/item.name)
+            policy=Path('deep_gemm/mega/pod_union_policy.py')
+            policy_bytes=(source_tests.parent/policy).read_bytes()
+            assert hashlib.sha256(policy_bytes).hexdigest()=='07631ed523116e8e32600616f01fbd563932a753e2dc63c897cc7cbe305bb4a3'
+            target_policy=stage_tests.parent/policy
+            target_policy.parent.mkdir(parents=True)
+            target_policy.write_bytes(policy_bytes)
             updates={
                 'megamoe_tilexr_dispatch.py': (
                     'a07881373c0596293abb52723dea795df0da6a6bd5455f045fba489086adfe44',
