@@ -22,6 +22,7 @@ def main():
  dual_test=args.get('dual_test',False);assert isinstance(dual_test,bool)
  assert sum((runtime_only,operator_only,operator_test,dual_test,nda_probe,probe_only))<=1
  build_mode='dual-test' if dual_test else ('operator-test' if operator_test else ('operator' if operator_only else ('runtime' if runtime_only else ('nda-probe' if nda_probe else ('probe' if probe_only else 'full')))))
+ if operator_test and args.get('clock_aligned',False):build_mode='operator-clock-test'
  tail_diagnostics=args.get('tail_diagnostics',False);assert isinstance(tail_diagnostics,bool)
  tail_mode='ON' if tail_diagnostics else 'OFF'
  sq_diagnostics=args.get('sq_diagnostics',False);assert isinstance(sq_diagnostics,bool)
@@ -41,7 +42,7 @@ def main():
   if probe_only and args.get('resume_prerequisites',False) and state['status']=='prerequisites 1':
    digest=remote(['sha256sum',root+'/bundle.tar']).decode().split()[0]
    script=Path(__file__).with_name('observer_build.sh').read_bytes().replace(b'\r\n',b'\n')
-   remote(['bash','-s','--',root,revision,digest,deps,qualification,'probe',tail_mode,sq_mode,clock_source,clock_install],1400,script)
+   remote(['bash','-s','--',root,revision,digest,deps,qualification,'probe',tail_mode,sq_mode,clock_source,clock_install,args.get('cann_env','')],1400,script)
    print(json.dumps(dict(built=True,revision=revision,root=root,host=host,resumed=True)));return
   assert remote(['cat',root+'/build-cq-observer-diagnostics']).decode().strip()=='ON'
   assert state['status']=='complete 0','existing build must be inspected, not replayed'
@@ -71,6 +72,6 @@ def main():
   digest=hashlib.sha256(bundle.read_bytes()).hexdigest()
   remote(['mkdir','-p',root]);call([scp,*OPTIONS,'-X','buffer=16384','-X','nrequests=1',str(bundle),host+':'+root+'/bundle.tar'],240)
   script=Path(__file__).with_name('observer_build.sh').read_bytes().replace(b'\r\n',b'\n')
-  remote(['bash','-s','--',root,revision,digest,deps,qualification,build_mode,tail_mode,sq_mode,clock_source,clock_install],1400,script)
+  remote(['bash','-s','--',root,revision,digest,deps,qualification,build_mode,tail_mode,sq_mode,clock_source,clock_install,args.get('cann_env','')],1400,script)
  print(json.dumps(dict(built=True,revision=revision,root=root,host=host,tail_diagnostics=tail_diagnostics)))
 if __name__=='__main__':main()

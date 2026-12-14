@@ -22,6 +22,12 @@ def main():
         '-X','buffer=16384','-X','nrequests=1',source,str(directory.resolve())],capture_output=True,timeout=300)
     Path('operator-full-trace-download.green.log').write_bytes(result.stdout+result.stderr)
     assert result.returncode==0,'trace download failed; transfer log retained'
+    if args.get('clock_aligned',False):
+        models=source.replace('rank*.jsonl.trace.jsonl','rank*.jsonl.clock.json')
+        result=subprocess.run([scp,'-o','BatchMode=yes','-o','ConnectTimeout=12','-o','StrictHostKeyChecking=yes',
+            '-X','buffer=16384','-X','nrequests=1',models,str(directory.resolve())],capture_output=True,timeout=120)
+        Path('operator-full-clock-download.green.log').write_bytes(result.stdout+result.stderr)
+        assert result.returncode==0,'clock metadata download failed; transfer log retained'
     print(json.dumps({'downloaded':True,'destination':str(directory.resolve()),'verification':'not requested'}))
 
 

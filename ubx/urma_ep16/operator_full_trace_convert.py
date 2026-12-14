@@ -1,10 +1,12 @@
 """Convert retained full-operator marks into named Perfetto/Chrome timelines.
 
 Keep every raw event, pair repeated internal phases by core, and normalize each
-rank independently. Conversion reads local files only and performs no checksum.
+rank on the requested local or calibrated common timebase. Conversion reads local files only and performs no checksum.
 """
 import argparse
 from collections import defaultdict
+from decimal import Decimal
+import math
 import json
 from pathlib import Path
 import re
@@ -17,7 +19,7 @@ NOTE = ('Full operator, BS512, 32 senders +24 receivers. Rank clocks have indepe
         'CQ tracks preserve actual poll begin and completion observation; observed latency is an upper bound. '
         'New per-core CQ builds omit relay_gate and keep the independent round barrier outside the timed operator; '
         'older producers may include relay_gate and round synchronization in full_round. '
-        'Detailed marks are enabled only on the configured final round; earlier-failure snapshots may be partial. '
+        'Detailed marks are enabled on configured rounds; earlier-failure snapshots may be partial. '
         'No device run or checksum is performed by this converter.')
 
 
@@ -39,13 +41,34 @@ PAIRS += [(IDS[a], IDS[b], name) for a, b, name in (
     ('CountPublishBegin','CountPublishIssued','count_publish_issue'))]
 
 
-def convert_rank(path, rank):
+def convert_rank(path, rank, metadata=None):
     rows = [json.loads(line) for line in path.read_text(encoding='utf-8').splitlines() if line.strip()]
     if not rows:
         return [], {'rank': rank, 'cores': 0, 'events': 0, 'partial': True}
     origin = min(row['tick'] for row in rows)
+    rate = 0
+    if metadata is not None:
+        model = metadata['model']
+        if (metadata['schema'] != 'ubx-full-clock-v1' or metadata['rank'] != rank or
+                metadata['clock_revision'] != '3c7195b5fc8bc1584fcb05f891bc32d07e359dff' or
+                model['rank'] != rank or model['state'] != 2 or model['samples'] < 4 or
+                model['frequency'] != 1000000000 or model['window_us'] != 20000000 or
+                model['span'] < 20000000000 or not model['generation'] or
+                not math.isfinite(model['offset']) or not math.isfinite(model['rate']) or abs(model['rate']) >= .001 or
+                {row['round'] for row in rows} != {metadata['round']}):
+            raise ValueError('invalid clock binding/model/trace round')
+        origin = metadata['clock_target']
+        rate = Decimal(str(model['rate']))
+    def timestamp(tick):
+        if metadata is None:
+            return (tick-origin)/1000
+        return float((Decimal(tick-origin)+Decimal(str(model['offset']))+
+                      rate*Decimal(tick-model['anchor']))/1000)
+    def duration(first, last):
+        return float(Decimal(last-first)*(1+rate)/1000)
+    timebase = 'rank0 calibrated timebase' if metadata is not None else 'independent origin'
     events = [dict(ph='M', name='process_name', pid=rank, tid=0,
-                   args={'name': f'rank {rank} / independent origin'})]
+                   args={'name': f'rank {rank} / {timebase}'})]
     by_core = defaultdict(list)
     for raw in rows:
         row = dict(raw, stage=raw['meta'] & 0xffff,
@@ -64,12 +87,12 @@ def convert_rank(path, rank):
             if last['tick'] < first['tick']:
                 raise ValueError('negative trace interval')
             events.append(dict(ph='X', name=name, cat=role, pid=rank, tid=track,
-                ts=(first['tick']-origin)/1000, dur=(last['tick']-first['tick'])/1000,
+                ts=timestamp(first['tick']), dur=duration(first['tick'],last['tick']),
                 args=dict(common, begin_aux=first['aux'], begin_amount=first['amount'],
                           end_aux=last['aux'], end_amount=last['amount'], **args)))
         for point in points:
             events.append(dict(ph='i', s='t', name=label(NAMES.get(point['stage'], f"stage_{point['stage']}")),
-                cat=role, pid=rank, tid=core, ts=(point['tick']-origin)/1000,
+                cat=role, pid=rank, tid=core, ts=timestamp(point['tick']),
                 args=dict(common, round=point['round'], index=point['index'], stage=point['stage'],
                           aux=point['aux'], amount=point['amount'], raw_tick=point['tick'], raw_meta=point['meta'])))
         for begin, end, name in PAIRS:
@@ -93,11 +116,11 @@ def convert_rank(path, rank):
                     track = 128+core*2+slot % 2
                     events.append(dict(ph='M', name='thread_name', pid=rank, tid=track,
                                        args={'name': f'core {core:02d} / slot {slot} CQ'}))
-                    duration = (point['tick']-starts[slot]['tick'])/1000
+                    transfer_us = duration(starts[slot]['tick'],point['tick'])
                     success = point['stage'] == 19
                     span('transfer_until_cq' if success else label(NAMES[point['stage']]), starts[slot], point,
                          track=track, slot=slot, completed=success,
-                         observed_GBps=starts[slot]['amount']/duration/1000 if success and duration else None)
+                         observed_GBps=starts[slot]['amount']/transfer_us/1000 if success and transfer_us else None)
                     if slot in cq_start:
                         span('cq_poll', cq_start[slot], point, track=track, slot=slot)
         complete &= points[-1]['stage'] == IDS['RoundEnd']
@@ -105,8 +128,8 @@ def convert_rank(path, rank):
                     'partial': len(by_core) != 56 or not complete}
 
 
-def write_trace(path, events):
-    path.write_text(json.dumps(dict(traceEvents=events, displayTimeUnit='us', otherData={'note': NOTE}),
+def write_trace(path, events, clock_metadata=None):
+    path.write_text(json.dumps(dict(traceEvents=events, displayTimeUnit='us', otherData={'note': NOTE if clock_metadata is None else NOTE.replace('Rank clocks have independent origins.', 'All ranks use frozen calibration models and the common rank0 target; model error remains.'), 'clock_models':clock_metadata}),
                               ensure_ascii=False, separators=(',', ':'))+'\n', encoding='utf-8')
 
 
@@ -114,18 +137,25 @@ def main():
     parser = argparse.ArgumentParser();parser.add_argument('--args-file', required=True)
     args = json.loads(Path(parser.parse_args().args_file).read_text(encoding='utf-8'))
     directory = Path(args['directory']);merged, ranks = [], []
+    clock_metadata = None
+    if args.get('clock_aligned',False):
+        clock_metadata = [json.loads((directory/f'rank{rank}.jsonl.clock.json').read_text(encoding='utf-8'))
+                          for rank in range(16)]
+        assert len({(m['round'],m['clock_target']) for m in clock_metadata}) == 1, 'trace attempts/targets differ'
     for rank in range(16):
         source = directory/f'rank{rank}.jsonl.trace.jsonl'
         if not source.is_file():
+            if clock_metadata is not None:
+                raise ValueError(f'missing calibrated trace rank{rank}')
             ranks.append({'rank': rank, 'cores': 0, 'events': 0, 'partial': True});continue
-        events, info = convert_rank(source, rank)
-        write_trace(directory/f'rank{rank}.trace.json', events);merged.extend(events);ranks.append(info)
+        events, info = convert_rank(source, rank, clock_metadata[rank] if clock_metadata else None)
+        write_trace(directory/f'rank{rank}.trace.json', events, clock_metadata[rank] if clock_metadata else None);merged.extend(events);ranks.append(info)
     assert merged, 'no retained trace marks to convert'
-    output = directory/'operator-full-bs512.trace.json';write_trace(output, merged)
-    (directory/'README.txt').write_text('Open operator-full-bs512.trace.json in Perfetto.\n'+NOTE+'\n'+
+    output = directory/'operator-full-bs512.trace.json';write_trace(output, merged, clock_metadata)
+    (directory/'README.txt').write_text('Open operator-full-bs512.trace.json in Perfetto.\n'+('Calibrated rank0 timebase. ' if clock_metadata else '')+NOTE.replace('Rank clocks have independent origins.', 'Clock mode is recorded in trace otherData.')+'\n'+
         json.dumps(ranks, indent=2)+'\n', encoding='utf-8')
     print(json.dumps({'converted': True, 'timeline': str(output), 'ranks': ranks,
-                      'device_run': False, 'checksum': 'not requested'}, separators=(',', ':')))
+                      'clock_aligned': clock_metadata is not None, 'device_run': False, 'checksum': 'not requested'}, separators=(',', ':')))
 
 
 if __name__ == '__main__':

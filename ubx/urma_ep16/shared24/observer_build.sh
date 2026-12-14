@@ -10,6 +10,7 @@ tail_diagnostics=${7-OFF}
 sq_diagnostics=${8-OFF}
 clock_source=${9-"$deps/clock-source"}
 clock_install=${10-"$deps/clock-install"}
+requested_cann_env=${11-}
 [[ "$sq_diagnostics" = ON || "$sq_diagnostics" = OFF ]]
 [[ "$tail_diagnostics" = ON || "$tail_diagnostics" = OFF ]]
 exec 3>&1 >"$root/build.log" 2>&1
@@ -29,7 +30,7 @@ for name in spdlog picojson; do
 done
 phase=prerequisites
 cann_env=
-for candidate in /usr/local/Ascend/cann-9.2.T101/set_env.sh /usr/local/Ascend/cann/set_env.sh /usr/local/Ascend/ascend-toolkit/set_env.sh /usr/local/Ascend/ascend-toolkit/latest/set_env.sh; do
+for candidate in "$requested_cann_env" /usr/local/Ascend/cann-9.2.T101/set_env.sh /usr/local/Ascend/cann/set_env.sh /usr/local/Ascend/ascend-toolkit/set_env.sh /usr/local/Ascend/ascend-toolkit/latest/set_env.sh; do
  if [ -f "$candidate" ]; then cann_env=$candidate; break; fi
 done
 test -n "$cann_env"
@@ -38,7 +39,7 @@ printf 'CANN environment %s, ASCEND_HOME_PATH=%s\n' "$cann_env" "$ASCEND_HOME_PA
 # A build uses no NPU; a new host may still be locating its qualification.
 # The test runner must require a matching retained record before any NPU launch.
 if [ -n "$qualification" ]; then test -s "$qualification"; fi
-if [ "$build_mode" = full ] || [ "$build_mode" = nda-probe ]; then
+if [ "$build_mode" = full ] || [ "$build_mode" = nda-probe ] || [ "$build_mode" = operator-clock-test ]; then
  test -s "$clock_source/.ubx-clock-revision"
  test -s "$clock_install/include/tilexr_straggler.h"
 fi
@@ -64,7 +65,7 @@ if [ "$build_mode" = nda-probe ]; then probe_options=(-DUBX_BUILD_NDA_PROBE=ON);
 clock_options=(-DUBX_BUILD_CLOCK_CALIBRATOR=OFF)
 hardware_tests=ON
 if [ "$build_mode" = operator ]; then hardware_tests=OFF; fi
-if [ "$build_mode" = full ] || [ "$build_mode" = nda-probe ]; then
+if [ "$build_mode" = full ] || [ "$build_mode" = nda-probe ] || [ "$build_mode" = operator-clock-test ]; then
  clock_options=(-DUBX_BUILD_CLOCK_CALIBRATOR=ON
   -DUBX_CLOCK_TILEXR_SOURCE="$clock_source" -DUBX_CLOCK_TILEXR_INSTALL="$clock_install")
 fi
@@ -72,9 +73,10 @@ cmake -S "$root/source/dispatch/dispatch-release" -B "$root/dispatch-build" \
  -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF -DUBX_EP_SIZE=16 -DUBX_BUILD_HARDWARE_TESTS="$hardware_tests" \
  -DTILEXR_INSTALL="$root/runtime-install" -DUBX_EP16_EARLY_CQ_DIAGNOSTICS=OFF -DUBX_EP16_CQ_OBSERVER_DIAGNOSTICS=ON -DUBX_EP16_TAIL_DIAGNOSTICS="$tail_diagnostics" -DUBX_EP16_SQ_DIAGNOSTICS="$sq_diagnostics" "${clock_options[@]}" "${probe_options[@]}"
 phase=dispatch-build
-if [ "$build_mode" = operator ] || [ "$build_mode" = operator-test ]; then
+if [ "$build_mode" = operator ] || [ "$build_mode" = operator-test ] || [ "$build_mode" = operator-clock-test ]; then
  operator_targets=(ubx_operator_head_kernel ubx_dispatch_host)
- if [ "$build_mode" = operator-test ]; then operator_targets+=(ubx_operator_full_test); fi
+ if [ "$build_mode" != operator ]; then operator_targets+=(ubx_operator_full_test); fi
+ if [ "$build_mode" = operator-clock-test ]; then operator_targets+=(ubx_clock_calibrate ubx_clock_wait_kernel); fi
  cmake --build "$root/dispatch-build" --target "${operator_targets[@]}" -j8
  phase=operator-artifacts
  readelf --wide --symbols "$root/dispatch-build/ubx_operator_head.o" | grep -w ubx_operator_full > "$root/operator-full-symbol.txt"
