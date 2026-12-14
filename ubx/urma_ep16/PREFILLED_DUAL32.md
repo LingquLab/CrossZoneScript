@@ -62,3 +62,21 @@ failure snapshots remain available under the commit-specific server directory.
 This changes memory origin and payload alignment together; keep conclusions
 limited to the tested combination. Actual compilation and hardware results
 remain pending until that EXEC finishes.
+
+## Same-arena dual registration control
+
+Candidate `3263fa48587188c72085ddb7b31c7d632f18822c` matches the full worker's
+registration order: comm0, MEM domain73 owner-aligned subarena, URMA registration
+of the full 264MiB, NDA provider and 32 QP creation/connection, then RDMA registration
+of exactly the same base/extent. It checks all peers against the URMA registry.
+Both transports actively use this registered arena, not an idle extra registration.
+
+RDMA retains [0,132MiB). URMA occupies [132,184MiB), using a dual-only 3MiB group
+stride (192 slots/core; fixed workload max134) to avoid overlap inside264MiB.
+Traffic and prefilled RDMA encoding/publication/CQ remain; standalone URMA keeps
+its10MiB default stride. Record the URMA placement change when interpreting timing.
+This does not run real MEM forwarding or production dynamic WQE encoding.
+
+Use the same entry/revision/trial1. The collector requires16 DUAL records on
+success and checks URMA/RDMA base/length equality against the MEM owner records.
+No reboot, reset, fallback or automatic retry. Hardware validation is pending.
