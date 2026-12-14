@@ -43,12 +43,12 @@ test -r "$fixture"
 test -x "$root/dispatch-build/ubx_operator_full_test"
 test -r "$root/dispatch-build/ubx_operator_head.o"
 test ! -e "$root/operator-full-$trial"
-# Require the declared Host-only differences; all other operator files must match.
+# Require the declared differences; all other operator files must match.
 python3 - "$root" "$operator_root" "$expected_changes" <<'SOURCES'
 import hashlib,json,pathlib,sys
 root,baseline=(pathlib.Path(p) for p in sys.argv[1:3])
 expected=set(json.loads(sys.argv[3]));changed=set();checked=0
-assert expected <= {'host/operator_full.cpp','include/ubx/operator_full_launch.h'}
+assert expected <= {'host/operator_full.cpp','include/ubx/operator_full_launch.h','include/ubx/operator_full_receiver.h','include/ubx/operator_head_wqe.h'}
 for directory in ('kernel','include','host'):
  left=baseline/'source/dispatch/dispatch-release'/directory
  right=root/'source/dispatch/dispatch-release'/directory
@@ -59,7 +59,9 @@ for directory in ('kernel','include','host'):
  checked+=len(before)
 assert changed==expected,'unexpected operator source changes: '+str(sorted(changed^expected))
 (root/'operator-source-equivalence.json').write_text(json.dumps({'matches':not changed,
- 'expected_changes_match':True,'kernel_and_device_headers_match':True,
+ 'expected_changes_match':True,
+ 'kernel_sources_match':not any(p.startswith('kernel/') for p in changed),
+ 'kernel_and_device_headers_match':not any(p.startswith('kernel/') or (p.startswith('include/') and p!='include/ubx/operator_full_launch.h') for p in changed),
  'changed_paths':sorted(changed),'files':checked,'baseline':str(baseline)}))
 SOURCES
 # The versioned NPU checker has just established idle devices; also reject live NIC contexts/QPs.
@@ -127,7 +129,7 @@ def main():
         for key in ('cann_env','rootinfo','fixture'):
             assert str(args[key]).startswith('/') and '\n' not in args[key]
         expected = args.get('expected_operator_changes', [])
-        assert isinstance(expected,list) and set(expected) <= {'host/operator_full.cpp','include/ubx/operator_full_launch.h'}
+        assert isinstance(expected,list) and set(expected) <= {'host/operator_full.cpp','include/ubx/operator_full_launch.h','include/ubx/operator_full_receiver.h','include/ubx/operator_head_wqe.h'}
         command = ['bash','-s','--',root,operator_root,trial,args['cann_env'],args['rootinfo'],args['fixture'],json.dumps(expected)]
         run = remote(host, command, REMOTE.encode(), timeout=2100)
         Path('operator-full-'+trial+'.green.log').write_bytes(run.stdout+run.stderr)

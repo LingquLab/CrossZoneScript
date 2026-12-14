@@ -7,7 +7,7 @@ import json
 from pathlib import Path
 import runpy
 
-REVISION = '8e2afd705c51566c0c31fa62d2b4a6f54c943da3'
+REVISION = '48783d03849b7abce18aab8bc4683e7eeeb69ae0'
 OPERATOR = '8d800f8f9bae706a4e76b54e034d8dd55671e2c1'
 
 
@@ -61,7 +61,7 @@ def main():
     args = json.loads(Path(parser.parse_args().args_file).read_text(encoding='utf-8'))
     assert args['host'] == 'root@90.90.93.79'
     assert args['revision'] == REVISION and args['operator_revision'] == OPERATOR
-    assert args['trial'] in ('trial2','trial3','trial4','trial5','trial6','trial7')
+    assert args['trial'] in ('trial2','trial3','trial4','trial5','trial6','trial7','trial8')
     reboot = args.get('reboot_before_test',False)
     assert isinstance(reboot,bool) and reboot == (args['trial']=='trial3')
     if reboot:
