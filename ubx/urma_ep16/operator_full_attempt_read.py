@@ -18,7 +18,7 @@ for name in ('summary.json','partial_summary.json'):
 log=root/('operator-full-'+trial+'-run.log')
 if log.is_file():
  lines=log.read_text(errors='replace').splitlines()
- result['runner_tail']=[re.sub(r'[\x00-\x1f\x7f]',' ',s)[-500:] for s in lines[-12:]]
+ result['runner_tail']=[re.sub(r'[\x00-\x1f\x7f]',' ',s)[-240:] for s in lines[-6:]]
 for rank in range(16):
  item={};path=case/f'rank{rank}.jsonl'
  rows=[]
@@ -38,14 +38,14 @@ for rank in range(16):
   item['queue_timing_nonzero']=sum(any(q.get(k,0) for k in ('begin','end','cq_poll_begin','cq_observed','cq_poll_end','polls')) for q in r['queues'])
  log=case/f'rank{rank}.log'
  if log.is_file():
-  hits=[re.sub(r'[\x00-\x1f\x7f]',' ',s)[-450:] for s in log.read_text(errors='replace').splitlines() if re.search(r'validation|mismatch|fail|missed|invalid|error|timeout|deadline',s,re.I)]
-  item['errors']=list(dict.fromkeys(hits))[:3]
+  hits=[re.sub(r'[\x00-\x1f\x7f]',' ',s)[-200:] for s in log.read_text(errors='replace').splitlines() if re.search(r'validation|mismatch|fail|missed|invalid|error|timeout|deadline',s,re.I)]
+  item['errors']=list(dict.fromkeys(hits))[:2]
  trace=case/f'rank{rank}.jsonl.trace.jsonl'
  if trace.is_file():item['trace_records']=len(trace.read_text().splitlines())
  result['ranks'][str(rank)]=item
 p=root/'operator-source-equivalence.json'
 if p.is_file():result['source_equivalence']=json.loads(p.read_text())
-value=json.dumps(result,separators=(',',':'));assert len(value.encode())<24000
+value=json.dumps(result,separators=(',',':'));assert len(value.encode())<15000
 print(value)
 '''
 

@@ -24,14 +24,18 @@ def main():
     parser=argparse.ArgumentParser();parser.add_argument('--args-file',required=True)
     args=json.loads(Path(parser.parse_args().args_file).read_text(encoding='utf-8'))
     folder=Path(__file__).resolve().parent
+    if args.get('previous_trial'):
+        invoke(folder/'operator_full_attempt_read.py',dict(args,trial=args['previous_trial']),
+               'operator-full-previous-attempt.args.json')
     stage=dict(args,operator_only=False,operator_test=True,qualification='',tail_diagnostics=False,sq_diagnostics=False)
     invoke(folder/'shared24/observer_stage.py',stage,'operator-full-stage.args.json')
     if args.get('clear_occupants',False):
         # The user explicitly authorized terminating holders before this experiment.
-        assert args['host']=='root@90.90.93.184', 'cleanup restricted to the authorized server'
+        assert args['host'] in ('root@90.90.93.184','root@90.90.93.79'), 'cleanup restricted to authorized servers'
+        expected_host='root-'+args['host'].rsplit('.',1)[1]
         label='operator-full-'+args['revision'][:12]+'-'+args.get('trial','trial1')+'-release'
         remote=runpy.run_path(str(folder/'operator_full_run.py'))['remote']
-        release=remote(args['host'],['python3','-I','-',label,'root-184'],
+        release=remote(args['host'],['python3','-I','-',label,expected_host],
                        (folder/'shared24/release_devices79.py').read_bytes(),timeout=160)
         Path(label+'.green.log').write_bytes(release.stdout+release.stderr)
         assert release.returncode==0, 'resource cleanup failed; retained receipt; no test launched'
