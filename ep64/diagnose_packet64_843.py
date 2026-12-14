@@ -1,4 +1,5 @@
 """Isolate continuous 64P execution without the profiler; no performance claim."""
+from collections import Counter
 import concurrent.futures
 import json
 from pathlib import Path
@@ -123,9 +124,12 @@ print(json.dumps(dict(snapshots=rows)))
     with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
         all_snapshots=[row for group in pool.map(snapshots,range(8)) for row in group]
     expected={};received={};snapshot_errors=[]
+    expected_rows={rank:Counter() for rank in range(64)};received_rows={}
     for row in all_snapshots:
         if 'error' in row:
             snapshot_errors.append(dict(rank=row['rank'],error=row['error']));continue
+        for peer,digest in row['routed_expected']:expected_rows[peer][digest]+=1
+        received_rows[row['rank']]=Counter(row['routed_received'])
         for packet in row['expected']:
             key=(packet['source'],packet['destination'],packet['expert'],packet['chunk'])
             assert key not in expected,'Duplicate expected packet'
@@ -139,11 +143,19 @@ print(json.dumps(dict(snapshots=rows)))
         exp=expected.get(key);got=received.get(key)
         fields=['missing'] if exp is None or got is None else [name for name in ('expert','chunk','rows','epoch','prefix','x_sha','sf_sha') if exp[name]!=got[name]]
         if fields:mismatches.append(dict(key=key,fields=fields,expected=exp,received=got))
-    packet_report=dict(status='FAIL' if snapshot_errors or mismatches else 'PASS',
+    routed_mismatches=[]
+    for rank in range(64):
+        wanted=expected_rows[rank];actual=received_rows.get(rank,Counter())
+        missing=wanted-actual;unexpected=actual-wanted
+        if sum(wanted.values())!=6144 or sum(actual.values())!=6144 or missing or unexpected:
+            routed_mismatches.append(dict(rank=rank,expected_rows=sum(wanted.values()),received_rows=sum(actual.values()),
+                missing_rows=sum(missing.values()),unexpected_rows=sum(unexpected.values()),
+                examples_missing=list(missing.items())[:4],examples_unexpected=list(unexpected.items())[:4]))
+    packet_report=dict(status='FAIL' if snapshot_errors or mismatches or routed_mismatches else 'PASS',
         expected_packets=len(expected),received_packets=len(received),snapshot_errors=snapshot_errors,
-        mismatch_count=len(mismatches),examples=mismatches[:20],after_kernel_completion=True)
+        mismatch_count=len(mismatches),examples=mismatches[:20],routed_input_mismatches=routed_mismatches,after_kernel_completion=True)
     (CONTROL/'packet_snapshot_comparison.json').write_text(json.dumps(packet_report,indent=2))
-    assert all(row['exit']==0 for row in exits), '64P numerical/continuous diagnostic failed; postcompletion packet mismatches='+str(len(mismatches))+'; snapshot errors='+str(len(snapshot_errors))+'; read saved evidence'
+    assert all(row['exit']==0 for row in exits), '64P numerical/continuous diagnostic failed; postcompletion packet mismatches='+str(len(mismatches))+'; routed input ranks='+str(len(routed_mismatches))+'; snapshot errors='+str(len(snapshot_errors))+'; read saved evidence'
     assert packet_report['status']=='PASS','Packet integrity failed; inspect saved comparison'
 
     read_results = r"""
