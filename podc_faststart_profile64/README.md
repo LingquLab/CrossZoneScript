@@ -30,3 +30,10 @@ Combine URMA v0。结果对比的是整个分支和后端配置，不是单独�
 
 `check_runtime_cpu.py` 覆盖三 case 顺序、完成后不重放、kernel 故障停止、
 trace 及 fast packet 检查、进程清理和原生统计汇总。
+
+`collect_profiles.py` 在测试组结束后只读汇集现有文件，直接流传至绿区 PC，
+不在远端写入归档副本。逐文件 SHA256、rank ZIP 的 CRC、timer v11、
+64-rank 最终轮次共同 reference cycle 和 kernel span 均须通过校验。
+完整结果包含 192 份 rank profile（各含 CSV/JSON）、192 份 rank 记录、
+3 份合并时间线和汇总 CSV。中途停止时只收集已经通过的 profile case，
+不会把部分归档成功表述为完整 benchmark 通过。
