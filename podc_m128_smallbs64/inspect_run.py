@@ -14,7 +14,11 @@ def main():
     out=dict(stage='m128_smallbs64_saved_run_diagnostics',read_only=True,test_relaunched=False,pc_saved={})
     for name in ['offline-state.json',*[f'bs{bs}-group-state.json' for bs in (32,64,128)]]:
         path=WORK/name
-        if path.is_file():out['pc_saved'][name]=json.loads(path.read_text(encoding='utf-8'))
+        if path.is_file():
+            value=json.loads(path.read_text(encoding='utf-8'))
+            if name=='offline-state.json':
+                value={key:value.get(key) for key in ['stage','pass_','commits','world','batch_sizes','observed_at_utc','build_reused']}
+            out['pc_saved'][name]=value
     runs=next((p for p in Path(__file__).resolve().parents if p.name=='runs'),None)
     if runs:
         capture=runs/TASK/'1'/'execution'
@@ -32,6 +36,9 @@ for name in ['offline-state.json','deployment-state.json','runtime-preparation-s
  if p.is_file():
   value=json.loads(p.read_text());out[name]=value
   if name=='benchmark-state.json':state=value
+  else:
+   out[name]={k:value.get(k) for k in ['stage','pass_','commits','world','batch_sizes','observed_at_utc','npu_initialized'] if k in value}
+   out[name]['verified_hosts']=len(value.get('nodes',value.get('deployment',{}).get('nodes',[])))
 active=[]
 for p in pathlib.Path('/proc').iterdir():
  if not p.name.isdecimal():continue
