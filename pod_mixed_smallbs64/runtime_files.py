@@ -18,7 +18,7 @@ def files():
     output['constants.py']=('from pathlib import Path\nCOMMITS='+repr({'m128':cfg.COMMIT})+'\nROOT='+repr(cfg.ROOT)
         +'\nCANN='+repr(cfg.CANN)+'\nARTIFACTS='+repr({'m128':cfg.ARTIFACT_ROOT+'/m128'})
         +'\nHOSTS='+repr(cfg.HOSTS)+'\nPORTS='+repr(cfg.PORTS)+'\nCONTAINERS='+repr(cfg.CONTAINERS)
-        +'\nGROUPS='+repr(cfg.GROUPS)+'\nRESOURCE_WAIT_SECONDS=1800\n')
+        +'\nGROUPS='+repr(cfg.GROUPS)+'\nRESOURCE_WAIT_SECONDS=1800\nCOMPILER_OVERRIDE="+-U__cpp_concepts"\n')
     controller=output['controller.py'].replace("HOSTS=['7.248.102.'+str(n) for n in range(57,65)]",'from constants import HOSTS,PORTS,CONTAINERS')
     controller=function(controller,'ssh','''def ssh(host,source,timeout=30):
  source=source.replace('"deepep_test"',repr(CONTAINERS[host]))
@@ -44,6 +44,8 @@ def files():
     output['lease.py']=lease
     launch=output['launch.py'].replace("'--master-addr=7.248.102.57'", "'--master-addr='+os.environ['MEGAMOE_TEST_MASTER']")
     launch=launch.replace("PYTHONPATH=str(task/'snapshot')+':'+str(task/'snapshot/tests'),", "PYTHONPATH=str(task/'snapshot')+':'+str(task/'snapshot/tests')+':'+"+repr(cfg.DEPENDENCIES)+",")
+    launch=launch.replace('from constants import ARTIFACTS','from constants import ARTIFACTS,COMPILER_OVERRIDE')
+    launch=launch.replace("env.update(ASCEND_HOME_PATH=", "env.update(CCC_OVERRIDE_OPTIONS=COMPILER_OVERRIDE,ASCEND_HOME_PATH=")
     output['launch.py']=launch
     runner=output['run_server.py']
     runner='from constants import PORTS,CONTAINERS\n'+runner
@@ -52,6 +54,8 @@ def files():
     output['run_server.py']=runner
     output['verify_server.py']=output['verify_server.py'].replace('PYTHONPATH=str(snapshot),',"PYTHONPATH=str(snapshot)+':'+str(snapshot/'tests')+':'+"+repr(cfg.DEPENDENCIES)+",")
     output['verify_server.py']=output['verify_server.py'].replace('import torch,torch_npu,deep_gemm;assert', 'import torch,torch_npu,deep_gemm,test_mega_moe;assert')
+    output['verify_server.py']=('import os\nfrom constants import COMPILER_OVERRIDE\nos.environ["CCC_OVERRIDE_OPTIONS"]=COMPILER_OVERRIDE\n'
+        +output['verify_server.py'])
     output['campaign_policy.py']=(Path(__file__).parent.parent/'podc_m128_smallbs64/bounded_campaign_server.py').read_text()
     for name,code in output.items():ast.parse(code,filename=name)
     return output
