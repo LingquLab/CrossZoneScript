@@ -59,6 +59,13 @@ def run(config):
     script += ' MEGAMOE_PROFILE='+str(int(profile))+' MEGAMOE_CHECK_OUTPUT='+str(int(profile))+'\n'
     script += shlex.join(args)+'\n'
     host_log = ROOT/'logs'/(case+'-node'+str(rank)+'.log')
+    if host_log.exists():
+        for attempt in range(1,100):
+            backup=host_log.with_name(host_log.name+'.attempt'+str(attempt))
+            if not backup.exists():
+                host_log.rename(backup)
+                break
+        else:raise RuntimeError('HOST_LOG_BACKUP_LIMIT')
     with host_log.open('w') as log:
         execution = sp.run(['timeout','-k','20s','620s','bash',str(RUNTIME),'/bin/bash','-c',script],stdout=log,stderr=sp.STDOUT,timeout=650)
     mounts = sum('/home/cyj/verified32-sentinel/.image-run.' in row for row in Path('/proc/self/mountinfo').read_text().splitlines())
@@ -71,6 +78,17 @@ def run(config):
             ('fatal error:', 'AssertionError', 'RuntimeError:', 'Error:', 'OUTPUT_CHECK_FAILED', 'URMA_ROW_COUNT', 'ERROR]', 'TEST_EXIT', 'occupied or unknown', 'IMAGE_CLEANUP', 'image_cleanup'))]
         return dict(result, status='FAIL', diagnostics=selected[:6])
     assert mounts == 0, 'TEMPORARY_MOUNT_LEAK'
+    return validate_result(config,result)
+
+
+def validate_result(config,result):
+    case=config['case']
+    assert re.fullmatch(r'(sentinel|pr3)-32p-bs(32|64|128|256)-[a-z0-9.-]+-(mte|urma)',case)
+    rank,bs,phase=config['rank'],config['bs'],config['phase']
+    assert rank in range(4) and bs in (32,64,128,256) and phase in ('smoke','perf','profile')
+    output=ROOT/case/('node'+str(rank))
+    warmups,rounds=(10,30) if phase=='perf' else (2,1) if phase=='profile' else (1,1)
+    profile=phase!='perf'
     assert (output/'exit').read_text().strip() == '0'
     validated, captured = 0, 0
     for global_rank in range(rank*8, rank*8+8):
@@ -97,6 +115,7 @@ def main():
     parser.add_argument('--setup', action='store_true')
     parser.add_argument('--idle', action='store_true')
     parser.add_argument('--config-json')
+    parser.add_argument('--verify-json')
     args = parser.parse_args()
     if args.setup:
         setup()
@@ -104,6 +123,11 @@ def main():
     if args.idle:
         states = occupancy()
         print(json.dumps(dict(occupancy=states)))
+        return 0
+    if args.verify_json:
+        config=json.loads(args.verify_json)
+        result=validate_result(config,dict(case_summary=True,case=config['case'],node_rank=config['rank'],exit_code=0,verified_existing=True))
+        print(json.dumps(result))
         return 0
     config = json.loads(args.config_json)
     result = run(config)

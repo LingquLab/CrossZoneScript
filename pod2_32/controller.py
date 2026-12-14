@@ -59,13 +59,21 @@ def main():
     parser=argparse.ArgumentParser()
     parser.add_argument('--phase',choices=('smoke','matrix'),required=True)
     parser.add_argument('--batch',required=True)
+    parser.add_argument('--resume',action='store_true')
     args=parser.parse_args()
     import re
     assert re.fullmatch('[a-z0-9.-]{1,32}',args.batch)
     report=ROOT/'reports'/args.batch
-    assert not report.exists(),'EXISTING_BATCH_NOT_REPLAYED'
-    report.mkdir(parents=True)
-    (report/'start.json').write_text(json.dumps(dict(phase=args.phase,batch=args.batch,started=datetime.datetime.now(datetime.timezone.utc).isoformat())))
+    cached=[]
+    if args.resume:
+        start=json.loads((report/'start.json').read_text())
+        assert start['phase']==args.phase and start['batch']==args.batch
+        if (report/'progress.json').exists():cached=json.loads((report/'progress.json').read_text())
+        assert len({row['case'] for row in cached})==len(cached)
+    else:
+        assert not report.exists(),'EXISTING_BATCH_NOT_REPLAYED'
+        report.mkdir(parents=True)
+        (report/'start.json').write_text(json.dumps(dict(phase=args.phase,batch=args.batch,started=datetime.datetime.now(datetime.timezone.utc).isoformat())))
     extract="import pathlib,sys,tarfile,shutil; root=pathlib.Path('/home/cyj/combine32-compare/recipe'); root.mkdir(parents=True,exist_ok=True)\nwith tarfile.open(fileobj=sys.stdin.buffer,mode='r|') as tar:\n for member in tar:\n  assert member.isfile() and member.name in ('node_case.py','make_bench.py','controller.py')\n  with tar.extractfile(member) as source,(root/member.name).open('wb') as dest: shutil.copyfileobj(source,dest)\n"
     def setup(node):
         code,out,err=remote(node,'python3 -c '+shlex.quote(extract)+' && python3 /home/cyj/combine32-compare/recipe/node_case.py --setup',input_file=ROOT/'recipe/suite.tar',timeout=60)
@@ -84,6 +92,18 @@ def main():
                     sequence+=1
                     prefix='sentinel' if variant=='sentinel' else 'pr3'
                     name=f'{prefix}-32p-bs{bs}-{args.batch}-{phase}-{backend}'
+                    if name in {row['case'] for row in cached}:
+                        def verify(node):
+                            config=dict(case=name,rank=NODES.index(node),backend=backend,bs=bs,phase=phase)
+                            code,out,err=remote(node,'python3 /home/cyj/combine32-compare/recipe/node_case.py --verify-json '+shlex.quote(json.dumps(config)),timeout=30)
+                            (report/(name+'-node'+str(node)+'-resume-check.log')).write_text(out+'\n'+err)
+                            return dict(exit_code=code,status='PASS' if code==0 else 'FAILED_VERIFY')
+                        verified=collect_parallel(verify)
+                        assert all(row['exit_code']==0 for row in verified),'CACHED_CASE_VALIDATION_FAILED'
+                        summary=next(row for row in cached if row['case']==name)
+                        cases.append(summary)
+                        print(json.dumps(dict(summary,reused=True)),flush=True)
+                        continue
                     states,ready=wait_idle()
                     (report/(name+'-idle.json')).write_text(json.dumps(states))
                     if not ready:

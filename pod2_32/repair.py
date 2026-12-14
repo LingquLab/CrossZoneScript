@@ -17,7 +17,7 @@ def main(recovery='clock'):
     bundle=stage/(tag+'.tar')
     files={'clock':('node_build.py','node_repair.py','cleanup_image.py'),
            'cleanup':('node_finish_cleanup.py','cleanup_image.py'),
-           'runtime':('node_prepare_runtime.py','cleanup_image.py')}[recovery]
+           'runtime':('node_prepare_runtime.py','cleanup_image.py','runtime_anchor.py')}[recovery]
     with tarfile.open(bundle,'w') as tar:
         for name in files:
             tar.add(Path(__file__).with_name(name),arcname=name)

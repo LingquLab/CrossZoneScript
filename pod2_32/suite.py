@@ -14,9 +14,11 @@ def main():
     parser.add_argument('--args-file',type=Path)
     args=parser.parse_args()
     params=json.loads(args.args_file.read_text(encoding='utf-8')) if args.args_file else {}
-    assert set(params)<= {'phase','batch'}
+    assert set(params)<= {'phase','batch','resume'}
     phase=params.get('phase','smoke')
     batch=params.get('batch','smoke01')
+    resume=params.get('resume',False)
+    assert isinstance(resume,bool)
     assert phase in ('smoke','matrix') and re.fullmatch('[a-z0-9.-]{1,32}',batch)
     stage=Path('D:/1-code/261209_mega/sentinel32-compare')
     bundle=stage/(batch+'-suite.tar')
@@ -35,9 +37,17 @@ def main():
         r=sp.run([*base,'cat > /home/cyj/combine32-compare/recipe/suite.tar'],stdin=stream,capture_output=True,timeout=60)
     assert r.returncode==0,'BASTION_RECIPE_TRANSFER_FAILED'
     command='python3 /home/cyj/combine32-compare/recipe/controller.py --phase '+phase+' --batch '+batch
+    if resume:command+=' --resume'
     budget=3300 if phase=='smoke' else 27000
+    relay=stage/(batch+'-relay.log')
+    if resume and relay.exists():
+        for number in range(1,100):
+            backup=stage/(batch+'-relay-before-resume'+str(number)+'.log')
+            if not backup.exists():break
+        else:raise RuntimeError('RESUME_LOG_BACKUP_LIMIT')
+        shutil.copy2(relay,backup)
     r=sp.run([*base,command],stdin=sp.DEVNULL,capture_output=True,text=True,timeout=budget)
-    (stage/(batch+'-relay.log')).write_text(r.stdout+'\n'+r.stderr,encoding='utf-8')
+    relay.write_text(r.stdout+'\n'+r.stderr,encoding='utf-8')
     for line in r.stdout.splitlines():
         if line.startswith('{'):
             value=json.loads(line)
@@ -52,7 +62,7 @@ def main():
                     for node in value['nodes']:
                         print('NODE_FAILURE',node.get('node'),node.get('status',node.get('exit_code')),
                               '; '.join(node.get('diagnostics',[])[:2])[:500],file=sys.stderr)
-                else:
+                elif value.get('stage'):
                     print('SUITE_FAILURE',value.get('stage'),value.get('detail',''),file=sys.stderr)
     return r.returncode
 

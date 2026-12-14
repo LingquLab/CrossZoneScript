@@ -10,7 +10,7 @@ import collect
 def main():
     stage=Path('D:/1-code/261209_mega/sentinel32-compare')
     args=stage/'matrix01-args.json'
-    args.write_text(json.dumps(dict(phase='matrix',batch='matrix01')),encoding='utf-8')
+    args.write_text(json.dumps(dict(phase='matrix',batch='matrix01',resume=True)),encoding='utf-8')
     sys.argv=[str(Path(suite.__file__)),'--args-file',str(args)]
     status=suite.main()
     completed=[]
@@ -20,11 +20,11 @@ def main():
         if row.get('ranks')==32 and row.get('phase') in ('perf','profile'):completed.append(row['case'])
     assert len(completed)==len(set(completed))
     if completed:
-        args=stage/'matrix01-export01-args.json'
-        args.write_text(json.dumps(dict(export_id='matrix01-export01',cases=completed)),encoding='utf-8')
+        args=stage/'matrix01-export02-args.json'
+        args.write_text(json.dumps(dict(export_id='matrix01-export02',cases=completed)),encoding='utf-8')
         sys.argv=[str(Path(collect.__file__)),'--args-file',str(args)]
         assert collect.main()==0
-        out=stage/'reports/matrix01-export01'
+        out=stage/'reports/matrix01-export02'
         summary=json.loads((out/'summary.json').read_text(encoding='utf-8'))
         print(json.dumps(dict(stage='MATRIX_RESULTS',completed_runs=len(completed),performance_cases=summary['performance_cases'],
             profiling_cases=summary['profiling_cases'],comparison=summary['comparison'],root=str(out))),flush=True)
