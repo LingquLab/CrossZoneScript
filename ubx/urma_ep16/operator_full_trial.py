@@ -1,4 +1,4 @@
-"""在 .79 构建固定提交的完整算子，检查占用后运行一次 BS512。
+"""在指定UBX服务器构建固定提交的完整算子，检查占用后运行一次BS512。
 
 源码与依赖由绿区拉取并上传；不重启、不重试已有 trial。完整证据留在任务目录，
 成功或失败都保留实际状态；可用的 trace 下载校验后仅保留一个 .trace 文件。
@@ -19,10 +19,15 @@ trial=$2
 revision=$3
 urma_only=$4
 clock_sync=$5
-source /usr/local/Ascend/cann-9.3.0/set_env.sh
+cann_env=$6
+rootinfo=$7
+fixture=$8
+explicit_nics=$9
+nic_names=${10}
+source "$cann_env"
+unset ASCEND_VISIBLE_DEVICES ASCEND_RT_VISIBLE_DEVICES
 export LD_LIBRARY_PATH="$root/dispatch-build:$root/runtime-install/lib:$root/runtime-install/lib64:$LD_LIBRARY_PATH"
-export TILEXR_UDMA_ROOTINFO_PATH=/root/ubx-ep16-urma-79-topology/same_zone_across_4p-rootinfo.json
-fixture=/root/ubx-ep16-urma-79ba0048a265/fixtures/ep16/bs512/expert_ids.bin
+export TILEXR_UDMA_ROOTINFO_PATH="$rootinfo"
 test "$(cat "$root/build-revision")" = "$revision"
 test "$(cat "$root/build-status.txt")" = 'complete 0'
 test -r "$TILEXR_UDMA_ROOTINFO_PATH"
@@ -35,12 +40,22 @@ has_provider='MakeEp16RdmaProvider' in symbols
 assert has_provider == (sys.argv[2] == '0'), 'worker transport does not match requested configuration'
 CHECK
 python3 - <<'NIC'
-import json,subprocess
+import json,pathlib,subprocess
+nics={path.name for path in pathlib.Path('/sys/class/infiniband').iterdir()}
 for kind in ('ctx','qp'):
     result=subprocess.run(['rdma','-j','resource','show',kind],capture_output=True,text=True,timeout=15)
     assert result.returncode==0,'NIC occupancy unknown: '+kind
-    assert not [row for row in json.loads(result.stdout) if int(row.get('pid',0))>0
-        and str(row.get('ifname',row.get('dev','hrn5_'))).startswith('hrn5_')], 'NIC occupied: '+kind
+    owners=[]
+    def collect(value,inherited=None):
+        if isinstance(value,list):
+            for row in value:collect(row,inherited)
+        elif isinstance(value,dict):
+            device=str(value.get('ifname',value.get('dev',inherited))).split('/')[0]
+            if device in nics and int(value.get('pid',0))>0:owners.append(value['pid'])
+            for child in value.values():
+                if isinstance(child,(dict,list)):collect(child,device)
+    collect(json.loads(result.stdout))
+    assert not owners,'NIC occupied: '+kind
 NIC
 barrier=()
 if [ "$urma_only" = 0 ]; then
@@ -51,10 +66,16 @@ clock=()
 if [ "$clock_sync" = 1 ]; then
  clock=(--clock-models "$root/operator-full-$trial-calibration/clock-calibration" --clock-kernel "$root/clock-build/ubx_clock_wait.o")
 fi
+nic_args=()
+if [ "$explicit_nics" = 1 ]; then
+ read -r -a nics <<< "$nic_names"
+ test "${#nics[@]}" = 16
+ nic_args=(--nics "${nics[@]}")
+fi
 python3 "$root/source/dispatch/dispatch-release/tests/hardware/run_operator_full.py" \
  --worker "$root/dispatch-build/ubx_operator_full_test" \
  --kernel "$root/dispatch-build/ubx_operator_head.o" --fixture "$fixture" \
- --output "$root/operator-full-$trial" --timeout 1800 "${barrier[@]}" "${clock[@]}" \
+ --output "$root/operator-full-$trial" --timeout 1800 "${barrier[@]}" "${clock[@]}" "${nic_args[@]}" \
  > "$root/operator-full-$trial-run.log" 2>&1
 '''
 
@@ -79,15 +100,18 @@ def main():
     parser.add_argument('--args-file', required=True)
     args = json.loads(Path(parser.parse_args().args_file).read_text(encoding='utf-8'))
     host, revision, trial = (args[key] for key in ('host', 'revision', 'trial'))
-    assert host == 'root@90.90.93.79'
+    assert host in ('root@90.90.93.79','root@90.90.93.188')
+    suffix=host.rsplit('.',1)[1]
+    folder = Path(__file__).resolve().parent
+    sites=json.loads((folder/'operator_full_sites.json').read_text(encoding='utf-8'))
+    args=dict(sites[host],**args)
     assert re.fullmatch('[0-9a-f]{40}', revision) and re.fullmatch('trial[0-9]+', trial)
     urma_only = args['urma_only']
     assert isinstance(urma_only, bool) and not args.get('reboot_before_test', False)
     clock_sync = args.get('clock_sync', False)
     assert isinstance(clock_sync, bool) and not (clock_sync and urma_only)
     directory = Path(args['directory'])
-    folder = Path(__file__).resolve().parent
-    prefix = 'server79-'+('urma-only-' if urma_only else 'full-mixed-')+revision[:12]+'-'+trial
+    prefix = 'server'+suffix+'-'+('urma-only-' if urma_only else 'full-mixed-')+revision[:12]+'-'+trial
     receipt = Path(prefix+'.green.json')
     assert not receipt.exists() and not directory.exists(), 'saved state exists; inspect without replay'
     state = dict(host=host, revision=revision, trial=trial, reboot=False, workload_launched=False,
@@ -105,16 +129,24 @@ def main():
                          tail_diagnostics=False, sq_diagnostics=False)
             invoke(folder/'shared24/observer_stage.py', stage, prefix+'-stage.args.json')
             state['built'] = True
+            state['phase'] = 'prerequisites'
+            prepared=remote(host,['python3','-',root,trial,json.dumps(args)],
+                (folder/'operator_test_preflight.py').read_bytes(),timeout=60)
+            Path(prefix+'-prerequisites.green.log').write_bytes(prepared.stdout+prepared.stderr)
+            assert prepared.returncode==0,'test prerequisites unavailable'
+            state['preflight']=json.loads(prepared.stdout)
+            nics=state['preflight']['nics']
             if clock_sync:
                 state['phase'] = 'clock-build'
-                built = remote(host, ['bash','-s','--',root],
-                    (folder/'operator_clock_build79.sh').read_bytes().replace(b'\r\n',b'\n'), timeout=900)
+                manifest=(folder/'operator_bac66bb_sources.json').read_text(encoding='utf-8')
+                built = remote(host, ['bash','-s','--',root,args['cann_env'],args['clock_source'],args['clock_install'],manifest],
+                    (folder/'operator_clock_build.sh').read_bytes().replace(b'\r\n',b'\n'), timeout=900)
                 Path(prefix+'-clock-build.green.log').write_bytes(built.stdout+built.stderr)
                 assert built.returncode == 0, 'clock tools build or baseline identity check failed'
                 state['clock_build'] = json.loads(built.stdout)
             state['phase'] = 'occupancy'
             inventory = dict(version=1, defaults=dict(user='root', devices=list(range(16)),
-                             probe_timeout_seconds=30), environments=[dict(name='server79', host='90.90.93.79')])
+                             probe_timeout_seconds=30), environments=[dict(name='server'+suffix, host=host.split('@')[1])])
             env_file = Path(prefix+'-env-list.json')
             env_file.write_text(json.dumps(inventory), encoding='utf-8')
             checked = subprocess.run([sys.executable, str(folder/'npu_status_check.py'), str(env_file),
@@ -126,9 +158,9 @@ def main():
                 state['phase'] = 'clock-calibration'
                 receipt.write_text(json.dumps(state), encoding='utf-8')
                 calibrated = remote(host, ['bash','-c',
-                    'source /usr/local/Ascend/cann-9.3.0/set_env.sh && exec python3 - "$@"',
-                    'clock-calibration',root,trial],
-                    (folder/'operator_clock_calibrate79.py').read_bytes(), timeout=250)
+                    'source "$1" >&2 && shift && exec python3 - "$@"',
+                    'clock-calibration',args['cann_env'],root,trial,args['clock_install'],json.dumps(nics)],
+                    (folder/'operator_clock_calibrate.py').read_bytes(), timeout=250)
                 Path(prefix+'-calibration.green.log').write_bytes(calibrated.stdout+calibrated.stderr)
                 assert calibrated.returncode == 0, 'clock calibration failed'
                 state['clock_calibration'] = json.loads(calibrated.stdout)
@@ -139,7 +171,9 @@ def main():
             state['phase'] = 'test'
             receipt.write_text(json.dumps(state), encoding='utf-8')
             state['workload_launched'] = None  # SSH interruption cannot prove whether launch occurred.
-            result = remote(host, ['bash','-s','--',root,trial,revision,str(int(urma_only)),str(int(clock_sync))], RUN.encode(), timeout=2100)
+            command=['bash','-s','--',root,trial,revision,str(int(urma_only)),str(int(clock_sync)),
+                args['cann_env'],args['rootinfo'],args['fixture'],str(int(args['explicit_nics'])),' '.join(nics)]
+            result = remote(host, command, RUN.encode(), timeout=2100)
             Path(prefix+'-remote.green.log').write_bytes(result.stdout+result.stderr)
             state['remote_exit'] = result.returncode
             query_script = namespace['QUERY']

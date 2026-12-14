@@ -10,6 +10,7 @@ REMOTE = '''import concurrent.futures,json,pathlib,re,socket,subprocess,sys
 assert socket.gethostname()==sys.argv[2]
 out={'read_only':True,'nic_resources':{},'processes':[]}
 pids=set()
+nics={path.name for path in pathlib.Path('/sys/class/infiniband').iterdir()}
 # The checker identifies busy cards; query only these again for their process IDs.
 def detail(device):
  r=subprocess.run(['npu-smi','info','-t','proc-mem','-i',str(device)],capture_output=True,text=True,timeout=10)
@@ -29,8 +30,8 @@ for kind in ('ctx','qp'):
    if isinstance(value,list):
     for child in value:collect(child,inherited)
    elif isinstance(value,dict):
-    device=value.get('ifname',value.get('dev',inherited))
-    if device and str(device).startswith('hrn5_') and ('pid' in value or 'res' in value):
+    device=str(value.get('ifname',value.get('dev',inherited))).split('/')[0]
+    if device in nics and ('pid' in value or 'res' in value):
      pid=int(value.get('pid',0));entries.append({'nic':device,'pid':pid})
      if pid>0:pids.add(pid)
     for child in value.values():

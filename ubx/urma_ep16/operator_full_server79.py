@@ -12,16 +12,17 @@ OPERATOR = '8d800f8f9bae706a4e76b54e034d8dd55671e2c1'
 
 
 def finalize(directory, host, revision, trial, remote):
+    assert host in ('root@90.90.93.79','root@90.90.93.184','root@90.90.93.188')
     source = directory/'operator-full-bs512.trace.json'
     target = directory/'operator-full-bs512.trace'
     assert source.is_file() and not target.exists(), 'trace missing or final file exists; inspect saved state'
     raw = sorted(directory.glob('rank*.jsonl.trace.jsonl'))
     assert raw, 'no downloaded marks'
     query = '''import hashlib,json,pathlib,socket
-assert socket.gethostname()=='root-79'
+assert socket.gethostname()=='__HOSTNAME__'
 p=pathlib.Path('/root/ubx-ep16-urma-__REV__/operator-full-__TRIAL__/groups4-bs512')
 print(json.dumps({f.name:hashlib.sha256(f.read_bytes()).hexdigest() for f in p.glob('rank*.jsonl.trace.jsonl')}))
-'''.replace('__REV__',revision[:12]).replace('__TRIAL__',trial)
+'''.replace('__REV__',revision[:12]).replace('__TRIAL__',trial).replace('__HOSTNAME__','root-'+host.rsplit('.',1)[1])
     checked = remote(host,['python3','-I','-'],query.encode(),timeout=60)
     assert checked.returncode == 0, 'source hash query failed; files preserved'
     hashes = json.loads(checked.stdout)

@@ -1,0 +1,18 @@
+{
+  "root@90.90.93.79": {
+    "cann_env": "/usr/local/Ascend/cann-9.3.0/set_env.sh",
+    "rootinfo": "/root/ubx-ep16-urma-79-topology/same_zone_across_4p-rootinfo.json",
+    "fixture": "/root/ubx-ep16-urma-79ba0048a265/fixtures/ep16/bs512/expert_ids.bin",
+    "clock_source": "/root/ubx-replicate4-rdma-two-groups-bs32-bc995a1-ab-188-79/clock-source",
+    "clock_install": "/root/ubx-replicate4-rdma-two-groups-bs32-bc995a1-ab-188-79/clock-install",
+    "explicit_nics": false
+  },
+  "root@90.90.93.188": {
+    "cann_env": "/usr/local/Ascend/cann-9.2.T101/set_env.sh",
+    "rootinfo": "/root/ubx-urma-bandwidth-397a33d9c9fe/same_zone_across_4p-rootinfo.json",
+    "fixture": "/root/ubx-ep16-hybrid-1bb1d82cf850/fixtures/ep16/bs512/expert_ids.bin",
+    "clock_source": "/root/ubx-ep32-bitmap-8931082.Epr62WHH/clock",
+    "clock_install": "/root/ubx-ep32-bitmap-8931082.Epr62WHH/clock-install",
+    "explicit_nics": true
+  }
+}
