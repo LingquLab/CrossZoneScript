@@ -41,17 +41,17 @@ def main():
  audit=root/'startup-opt-default-auto';audit.mkdir(exist_ok=True)
  guard=audit/'initial.json';assert not guard.exists(),'AUTO_SEQUENCE_ALREADY_ATTEMPTED_INSPECT_STATE'
  guard.write_text(json.dumps(previous))
+ spec=importlib.util.spec_from_file_location('startup_auto_config',Path(__file__).with_name('run.py'))
+ module=importlib.util.module_from_spec(spec);spec.loader.exec_module(module);runner=module.configure()
+ base_jump=runner.jump_source
  end=time.monotonic()+3600;history=[]
  for number in range(2,34):
   budget=int(end-time.monotonic())
   if budget<10:break
   label='startup_default_retry'+str(number)
-  spec=importlib.util.spec_from_file_location('startup_auto_config_'+str(number),Path(__file__).with_name('run.py'))
-  module=importlib.util.module_from_spec(spec);spec.loader.exec_module(module);runner=module.configure()
   runner.MATRIX[1]=[(label,'startup',module.CAND,{})]
-  original=runner.jump_source
   def jump():
-   source=original()
+   source=base_jump()
    assert source.count('deadline=wait_started+3600')==1
    return source.replace('deadline=wait_started+3600','deadline=wait_started+'+str(budget)).replace("'idle_wait_budget_seconds':3600","'idle_wait_budget_seconds':"+str(budget))
   runner.jump_source=jump
