@@ -92,3 +92,23 @@ The comparison requires exactly that device-header difference; it reports
 still report `kernel_sources_match=true`. The compiled kernel must be rebuilt.
 Use a new trial and local trace directory. A passing run supports the fix within
 that run's coverage; it does not prove a common cause for prior CQ or EID failures.
+
+## Restore the RDMA slot origin
+
+Candidate TileXR `48783d03849b7abce18aab8bc4683e7eeeb69ae0` restores RDMA
+writes and payload reads to slot offset 0, and epoch sampling to offset 3776.
+URMA retains offset 288 and its marker at 4064. The identity LocalMemBar and
+actual/expected failure logging remain. The standalone head reference follows
+the new RDMA destination; the full runner and 61-round schedule are unchanged.
+
+Use `operator_revision=1bd90e31a8725aa0386e2e13ae163ebb58b3b62c` and declare
+exactly these `expected_operator_changes`:
+
+```json
+["include/ubx/operator_head_wqe.h", "include/ubx/operator_full_receiver.h"]
+```
+
+The comparison must report unchanged kernel sources and changed device headers.
+Rebuild the kernel, use `trial1` under the new commit root and an exclusive local
+trace directory. This candidate still requires target compilation and final
+output validation; the previous identity barrier candidate failed at round 8.

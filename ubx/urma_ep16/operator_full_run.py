@@ -48,7 +48,7 @@ python3 - "$root" "$operator_root" "$expected_changes" <<'SOURCES'
 import hashlib,json,pathlib,sys
 root,baseline=(pathlib.Path(p) for p in sys.argv[1:3])
 expected=set(json.loads(sys.argv[3]));changed=set();checked=0
-assert expected <= {'host/operator_full.cpp','include/ubx/operator_full_launch.h','include/ubx/operator_full_receiver.h'}
+assert expected <= {'host/operator_full.cpp','include/ubx/operator_full_launch.h','include/ubx/operator_full_receiver.h','include/ubx/operator_head_wqe.h'}
 for directory in ('kernel','include','host'):
  left=baseline/'source/dispatch/dispatch-release'/directory
  right=root/'source/dispatch/dispatch-release'/directory
@@ -129,7 +129,7 @@ def main():
         for key in ('cann_env','rootinfo','fixture'):
             assert str(args[key]).startswith('/') and '\n' not in args[key]
         expected = args.get('expected_operator_changes', [])
-        assert isinstance(expected,list) and set(expected) <= {'host/operator_full.cpp','include/ubx/operator_full_launch.h','include/ubx/operator_full_receiver.h'}
+        assert isinstance(expected,list) and set(expected) <= {'host/operator_full.cpp','include/ubx/operator_full_launch.h','include/ubx/operator_full_receiver.h','include/ubx/operator_head_wqe.h'}
         command = ['bash','-s','--',root,operator_root,trial,args['cann_env'],args['rootinfo'],args['fixture'],json.dumps(expected)]
         run = remote(host, command, REMOTE.encode(), timeout=2100)
         Path('operator-full-'+trial+'.green.log').write_bytes(run.stdout+run.stderr)
