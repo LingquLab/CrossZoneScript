@@ -24,6 +24,7 @@ rootinfo=$7
 fixture=$8
 explicit_nics=$9
 nic_names=${10}
+trace_first=${11}
 source "$cann_env"
 unset ASCEND_VISIBLE_DEVICES ASCEND_RT_VISIBLE_DEVICES
 export LD_LIBRARY_PATH="$root/dispatch-build:$root/runtime-install/lib:$root/runtime-install/lib64:$LD_LIBRARY_PATH"
@@ -72,10 +73,12 @@ if [ "$explicit_nics" = 1 ]; then
  test "${#nics[@]}" = 16
  nic_args=(--nics "${nics[@]}")
 fi
+trace_args=()
+if [ "$trace_first" = 1 ]; then trace_args=(--trace-first-round); fi
 python3 "$root/source/dispatch/dispatch-release/tests/hardware/run_operator_full.py" \
  --worker "$root/dispatch-build/ubx_operator_full_test" \
  --kernel "$root/dispatch-build/ubx_operator_head.o" --fixture "$fixture" \
- --output "$root/operator-full-$trial" --timeout 1800 "${barrier[@]}" "${clock[@]}" "${nic_args[@]}" \
+ --output "$root/operator-full-$trial" --timeout 1800 "${barrier[@]}" "${clock[@]}" "${nic_args[@]}" "${trace_args[@]}" \
  > "$root/operator-full-$trial-run.log" 2>&1
 '''
 
@@ -110,12 +113,15 @@ def main():
     assert isinstance(urma_only, bool) and not args.get('reboot_before_test', False)
     clock_sync = args.get('clock_sync', False)
     assert isinstance(clock_sync, bool) and not (clock_sync and urma_only)
+    trace_first = args.get('trace_first_round', False)
+    assert isinstance(trace_first, bool)
     directory = Path(args['directory'])
     prefix = 'server'+suffix+'-'+('urma-only-' if urma_only else 'full-mixed-')+revision[:12]+'-'+trial
     receipt = Path(prefix+'.green.json')
     assert not receipt.exists() and not directory.exists(), 'saved state exists; inspect without replay'
     state = dict(host=host, revision=revision, trial=trial, reboot=False, workload_launched=False,
-                 phase='build', validation_passed=False, urma_only=urma_only, clock_sync=clock_sync)
+                 phase='build', validation_passed=False, urma_only=urma_only, clock_sync=clock_sync,
+                 trace_first_round=trace_first)
     receipt.write_text(json.dumps(state), encoding='utf-8')
     namespace = runpy.run_path(str(folder/'operator_full_run.py'))
     remote = namespace['remote']
@@ -172,7 +178,7 @@ def main():
             receipt.write_text(json.dumps(state), encoding='utf-8')
             state['workload_launched'] = None  # SSH interruption cannot prove whether launch occurred.
             command=['bash','-s','--',root,trial,revision,str(int(urma_only)),str(int(clock_sync)),
-                args['cann_env'],args['rootinfo'],args['fixture'],str(int(args['explicit_nics'])),' '.join(nics)]
+                args['cann_env'],args['rootinfo'],args['fixture'],str(int(args['explicit_nics'])),' '.join(nics),str(int(trace_first))]
             result = remote(host, command, RUN.encode(), timeout=2100)
             Path(prefix+'-remote.green.log').write_bytes(result.stdout+result.stderr)
             state['remote_exit'] = result.returncode
