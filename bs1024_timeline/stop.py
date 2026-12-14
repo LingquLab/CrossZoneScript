@@ -73,8 +73,11 @@ def main():
  p=argparse.ArgumentParser();p.add_argument('--args-file',required=True)
  args=json.loads(Path(p.parse_args().args_file).read_text(encoding='utf-8'));assert args['run_id']==RUN
  marker=Path.cwd()/'bs1024-timeline-paused.json'
+ previous_marker=json.loads(marker.read_text()) if marker.is_file() else {}
+ iteration=args.get('driver_iteration',previous_marker.get('driver_iteration',1))
+ assert isinstance(iteration,int) and 1<=iteration<=1000,'INVALID_DRIVER_ITERATION'
  marker.write_text(json.dumps({'run_id':RUN,'user_requested_pause':True,'resume_authorized':False,'state':'STOPPING','data_preserved':True}))
- execution=Path.cwd()/'runs/bs1024-timeline-run/1/execution/execution.json'
+ execution=Path.cwd()/'runs/bs1024-timeline-run'/str(iteration)/'execution/execution.json'
  terminal={'EXITED','CANCELLED','TIMED_OUT','NOT_STARTED','START_FAILED'}
  state={}
  for _ in range(10):
@@ -85,7 +88,7 @@ def main():
   f.write(('RUN='+repr(RUN)+'\nHOST='+repr(HOST)+'\n'+JUMP).encode());f.seek(0)
   result=json.loads(run_jump(args,'python3 -',input_file=f,timeout=55))
  if execution.is_file():state=json.loads(execution.read_text())
- result['driver_execution_status']=state.get('status');result['driver_termination_confirmed']=state.get('status') in terminal
+ result['driver_iteration']=iteration;result['driver_execution_status']=state.get('status');result['driver_termination_confirmed']=state.get('status') in terminal
  clear=result['jump_controllers_remaining']==0 and len(result['nodes'])==8 and all(n.get('owned_remaining')==0 and n.get('own_npu_pids')==0 and n.get('npu_queries_ok') for n in result['nodes'])
  result['paused']=bool(clear and result['driver_termination_confirmed']);result['resume_authorized']=False
  (Path.cwd()/'bs1024-timeline-stop-report.json').write_text(json.dumps(result))
