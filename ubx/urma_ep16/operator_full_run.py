@@ -36,6 +36,7 @@ rootinfo=$5
 fixture=$6
 expected_changes=$7
 clock_aligned=$8
+profile_mode=$9
 source "$cann_env"
 export LD_LIBRARY_PATH="$root/dispatch-build:$root/runtime-install/lib:$root/runtime-install/lib64:$LD_LIBRARY_PATH"
 export TILEXR_UDMA_ROOTINFO_PATH="$rootinfo"
@@ -73,16 +74,19 @@ for kind in ('ctx','qp'):
  assert r.returncode==0,'RDMA occupancy unknown: '+kind
  assert not [x for x in json.loads(r.stdout) if int(x.get('pid',0))>0 and str(x.get('ifname',x.get('dev','hrn5_'))).startswith('hrn5_')],'RDMA occupied: '+kind
 NIC
+profile_args=()
+if [ "$profile_mode" = core-total ]; then profile_args=(--profile-mode core-total); fi
 clock_args=()
 if [ "$clock_aligned" = true ]; then
  clock_args=(--clock-models "$root/operator-full-$trial-clock/clock-calibration"
-  --clock-kernel "$root/dispatch-build/ubx_clock_wait.o" --trace-first-round)
+  --clock-kernel "$root/dispatch-build/ubx_clock_wait.o")
+ if [ "$profile_mode" = standard ]; then clock_args+=(--trace-first-round); fi
 fi
 python3 "$root/source/dispatch/dispatch-release/tests/hardware/run_operator_full.py" \
  --worker "$root/dispatch-build/ubx_operator_full_test" \
  --kernel "$root/dispatch-build/ubx_operator_head.o" --fixture "$fixture" \
  --barrier-kernel "$root/dispatch-build/ubx_dispatch_round_barrier.o" \
- --output "$root/operator-full-$trial" --timeout 1800 "${clock_args[@]}" \
+ --output "$root/operator-full-$trial" --timeout 1800 "${profile_args[@]}" "${clock_args[@]}" \
  > "$root/operator-full-$trial-run.log" 2>&1
 '''
 
@@ -149,9 +153,11 @@ def main():
             assert checked.returncode==0 and json.loads(checked.stdout)['safe_to_use'], 'NPU devices not idle after calibration'
         for key in ('cann_env','rootinfo','fixture'):
             assert str(args[key]).startswith('/') and '\n' not in args[key]
+        profile_mode = args.get('profile_mode','standard')
+        assert profile_mode in ('standard','core-total')
         expected = args.get('expected_operator_changes', [])
         assert isinstance(expected,list) and set(expected) <= {'host/operator_full.cpp','include/ubx/operator_full_launch.h','include/ubx/operator_full_receiver.h','include/ubx/operator_head_wqe.h','kernel/operator_head.cpp','include/ubx/operator_full.h','include/ubx/operator_full_sync.h','kernel/dispatch.cpp','include/ubx/ep16_receiver_control.h','include/ubx/operator_full_trace.h'}
-        command = ['bash','-s','--',root,operator_root,trial,args['cann_env'],args['rootinfo'],args['fixture'],json.dumps(expected),json.dumps(bool(args.get('clock_aligned',False)))]
+        command = ['bash','-s','--',root,operator_root,trial,args['cann_env'],args['rootinfo'],args['fixture'],json.dumps(expected),json.dumps(bool(args.get('clock_aligned',False))),profile_mode]
         run = remote(host, command, REMOTE.encode(), timeout=2100)
         Path('operator-full-'+trial+'.green.log').write_bytes(run.stdout+run.stderr)
     saved = remote(host, ['python3','-',root,trial], QUERY.encode(), timeout=120)

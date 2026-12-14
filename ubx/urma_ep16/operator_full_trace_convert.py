@@ -129,7 +129,16 @@ def convert_rank(path, rank, metadata=None):
 
 
 def write_trace(path, events, clock_metadata=None):
-    path.write_text(json.dumps(dict(traceEvents=events, displayTimeUnit='us', otherData={'note': NOTE if clock_metadata is None else NOTE.replace('Rank clocks have independent origins.', 'All ranks use frozen calibration models and the common rank0 target; model error remains.'), 'clock_models':clock_metadata}),
+    note = NOTE
+    if clock_metadata is not None:
+        note = NOTE.replace('Rank clocks have independent origins.',
+                            'All ranks use frozen calibration models and the common rank0 target; model error remains.')
+        models = clock_metadata if isinstance(clock_metadata,list) else [clock_metadata]
+        if all(m.get('profile_mode') == 'core-total' for m in models):
+            note = ('Core entry/exit only, after own CQ and DMA drain; independent round barrier excluded. '
+                    'Frozen calibration models map all ranks to the common rank0 timebase; model error remains. '
+                    'No internal stages, queue performance marks, device rerun or checksum.')
+    path.write_text(json.dumps(dict(traceEvents=events, displayTimeUnit='us', otherData={'note': note, 'clock_models':clock_metadata}),
                               ensure_ascii=False, separators=(',', ':'))+'\n', encoding='utf-8')
 
 
