@@ -6,13 +6,11 @@ import re
 import subprocess
 from prepare_843 import GIT, ENV, inspect
 
-base = (Path.home() / "Downloads/harness-main/harness-main/plugins/cross-zone-development/.state/"
-        "5e1b04d2-3936-4406-9039-e83c95357b00/runs/green64-7248-prepare843-20261214-01/1")
-errors = list(base.rglob("submodules.stderr"))
-assert len(errors) == 1, "Saved submodule evidence not uniquely found"
-root = errors[0].parent
+root = Path.cwd() / "ep64-843-preparation"
+error_file = root / "submodules.stderr"
+assert error_file.is_file(), "Saved submodule log absent from session working directory"
 repo = root / "candidate"
-text = errors[0].read_text(encoding="utf-8", errors="replace")
+text = error_file.read_text(encoding="utf-8", errors="replace")
 # Limit the returned evidence to Git failures and associated submodule paths.
 lines = [line for line in text.splitlines()
          if any(word in line.lower() for word in ("fatal:", "error:", "failed", "unable", "invalid", "timed out"))]
