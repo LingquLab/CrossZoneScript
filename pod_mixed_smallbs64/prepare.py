@@ -13,7 +13,7 @@ WORK=Path('D:/7_server_check/crose-zone/podc-m128-mixedpods64-948612e9')
 ARCHIVE_SHA='bf4e837b0b3260355482fcdd1a830fc2f4d9b7f3ea97b821552c33f80fb883a9'
 TARGET_HOSTS=cfg.HOSTS
 
-EXTRACT=r'''import hashlib,json,os,pathlib,tarfile
+EXTRACT=r'''import base64,hashlib,json,os,pathlib,tarfile
 root=pathlib.Path(MIX_ROOT);artifacts=pathlib.Path(ARTIFACT_ROOT);container=CONTAINER_VALUE
 for name,expected in FILE_HASHES.items():assert hashlib.sha256((root/'runtime'/name).read_bytes()).hexdigest()==expected,name
 archive=root/'m128-prepared.tar.gz';assert hashlib.sha256(archive.read_bytes()).hexdigest()==ARCHIVE_DIGEST
@@ -34,7 +34,7 @@ for name,digest in headers.items():
  target=legacy/name
  if target.exists():assert hashlib.sha256(target.read_bytes()).hexdigest()==digest,'Existing clock dependency differs: '+name
  else:
-  source=artifacts/'m128/snapshot/deep_gemm/include'/name;content=source.read_bytes()
+  content=base64.b64decode(CLOCK_INPUTS[name])
   assert hashlib.sha256(content).hexdigest()==digest,'Clock dependency differs from prepared C reference: '+name
   target.parent.mkdir(parents=True,exist_ok=True)
   with target.open('xb') as stream:stream.write(content)
@@ -46,7 +46,7 @@ print(json.dumps(dict(pass_=True,npu_initialized=False)))
 def source(expected):
     files={name:dict(data=base64.b64encode(code.encode()).decode(),sha256=hashlib.sha256(code.encode()).hexdigest()) for name,code in runtime_files.files().items()}
     install=r'''import base64,hashlib,json,os,pathlib,subprocess
-root=pathlib.Path(MIX_ROOT);container=CONTAINER_VALUE
+root=pathlib.Path(MIX_ROOT);container=CONTAINER_VALUE;clock_headers=CLOCK_VALUE
 p=subprocess.run(['docker','inspect',container],capture_output=True,text=True,timeout=15);assert p.returncode==0
 item=json.loads(p.stdout)[0];assert item['Id']==EXPECTED_ID and item['State']['Running'] and item['HostConfig']['NetworkMode']=='host'
 p=subprocess.run(['docker','exec',container,'bash','-c','test -f /usr/local/Ascend/cann-9.3.0.P257/set_env.sh && test -x /usr/local/Ascend/cann-9.3.0.P257/bin/bisheng'],capture_output=True,text=True,timeout=15)
@@ -65,6 +65,7 @@ for path in [archive,*[root/'runtime'/name for name in FILES]]:
  if p.stdout.strip()!=digest:
   p=subprocess.run(['docker','cp',str(path),container+':'+str(path)],capture_output=True,text=True,timeout=40);assert p.returncode==0,p.stderr[-500:]
 extract=EXTRACT_SOURCE
+extract=extract.replace('CLOCK_INPUTS',repr(clock_headers))
 p=subprocess.run(['docker','exec','-i',container,'python3','-B','-'],input=extract,capture_output=True,text=True,timeout=90);assert p.returncode==0,p.stderr[-1000:]
 p=subprocess.run(['docker','exec',container,'bash','-c','. /usr/local/Ascend/cann-9.3.0.P257/set_env.sh >/dev/null 2>&1 && exec python3 -B '+str(root/'runtime/verify_server.py')],capture_output=True,text=True,timeout=150)
 assert p.returncode==0,'CPU cache/import verification failed: '+p.stderr[-1400:]+' '+p.stdout[-500:]
@@ -86,6 +87,11 @@ archive=old/'m128-prepared.tar.gz';assert hashlib.sha256(archive.read_bytes()).h
 root.mkdir(parents=True,exist_ok=True)
 (root/'original-deadline.json').write_text(json.dumps(receipt,indent=2))
 files=FILES_VALUE
+clock_probe="import base64,json,pathlib;r=pathlib.Path('/home/hzy/test-runs/pr43-m256-m128-64p-20261213/m128/snapshot/deep_gemm/include');print(json.dumps({n:base64.b64encode((r/n).read_bytes()).decode() for n in ['deep_gemm/clock_align.hpp','deep_gemm/common.hpp','deep_gemm/layout/sym_buffer.hpp']}))"
+clock_host='import subprocess;subprocess.run('+repr(['docker','exec','deepep_test','python3','-B','-c',clock_probe])+',check=True,timeout=15)'
+p=subprocess.run(['ssh','-T','-o','BatchMode=yes','-o','ConnectTimeout=8','root@7.248.102.61','python3 -B -'],input=clock_host,capture_output=True,text=True,timeout=30)
+assert p.returncode==0,p.stderr[-800:]
+clock_headers=json.loads(p.stdout)
 (root/'runtime').mkdir(exist_ok=True)
 for name,entry in files.items():
  data=base64.b64decode(entry['data']);assert hashlib.sha256(data).hexdigest()==entry['sha256'];(root/'runtime'/name).write_bytes(data)
@@ -94,7 +100,7 @@ def one(host):
   port=PORTS_VALUE[host];container=CONTAINERS_VALUE[host]
   p=subprocess.run(['ssh','-T','-p',str(port),'-o','BatchMode=yes','-o','ConnectTimeout=8','root@'+host,'mkdir -p '+str(root)],capture_output=True,text=True,timeout=20);assert p.returncode==0,p.stderr[-600:]
   p=subprocess.run(['scp','-P',str(port),'-o','BatchMode=yes',str(archive),'root@'+host+':'+str(root/'m128-prepared.tar.gz')],capture_output=True,text=True,timeout=75);assert p.returncode==0,p.stderr[-600:]
-  code=INSTALL_SOURCE.replace('CONTAINER_VALUE',repr(container)).replace('EXPECTED_ID',repr(EXPECTED_VALUE[host]))
+  code=INSTALL_SOURCE.replace('CONTAINER_VALUE',repr(container)).replace('EXPECTED_ID',repr(EXPECTED_VALUE[host])).replace('CLOCK_VALUE',repr(clock_headers))
   p=subprocess.run(['ssh','-T','-p',str(port),'-o','BatchMode=yes','-o','ConnectTimeout=8','root@'+host,'python3 -B -'],input=code,capture_output=True,text=True,timeout=330);assert p.returncode==0,p.stderr[-1600:]
   return dict(host=host,**json.loads(p.stdout))
  except Exception as exc:return dict(host=host,pass_=False,error_type=type(exc).__name__,error=str(exc)[-1700:])
