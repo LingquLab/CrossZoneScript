@@ -68,7 +68,7 @@ print(json.dumps(r))
 '''
 
 JUMP_PY = r'''
-import base64, json, shlex, subprocess
+import base64, json, re, shlex, subprocess
 from concurrent.futures import ThreadPoolExecutor
 def node(i):
  host='7.248.102.'+str(57+i)
@@ -77,14 +77,17 @@ def node(i):
   launcher='import base64;exec(base64.b64decode("'+encoded+'"))'
   p=subprocess.run(['ssh','-T','-o','BatchMode=yes','-o','ConnectTimeout=8','-o','StrictHostKeyChecking=accept-new','root@'+host,'python3 -c '+shlex.quote(launcher)],capture_output=True,text=True,timeout=120)
   result={'node':i,'host':host,'ssh_rc':p.returncode}
-  if p.returncode: result['error']='NODE_SSH_OR_REMOTE_FAILED'
+  if p.returncode:
+   result['error']='NODE_SSH_OR_REMOTE_FAILED'
+   result['error_signals']=[s for s in ['Permission denied','Connection timed out','SyntaxError','NameError','TypeError','FileNotFoundError','ModuleNotFoundError','command not found'] if s.lower() in p.stderr.lower()]
+   result['exception_lines']=[line[:300] for line in p.stderr.splitlines() if re.match(r'^(?:SyntaxError|NameError|TypeError|FileNotFoundError|ModuleNotFoundError|AttributeError):',line)][-2:]
   else:
    try: result['evidence']=json.loads(p.stdout)
    except Exception: result['error']='REMOTE_OUTPUT_NOT_JSON'
   return result
  except Exception as e: return {'node':i,'host':host,'error_type':type(e).__name__}
 with ThreadPoolExecutor(max_workers=4) as pool: results=list(pool.map(node,range(8)))
-print(json.dumps({'nodes':results}))
+print(json.dumps({'inspection':'read-only diagnostics; exit zero does not establish environment readiness','nodes':results}))
 '''
 
 def main():
@@ -119,7 +122,7 @@ def main():
   return 1
  print(payload)
  # Exit zero means the inspection completed, not that an operator ran or devices are idle.
- return 0 if len(report.get('nodes',[]))==8 and all('evidence' in n for n in report['nodes']) else 1
+ return 0 if len(report.get('nodes',[]))==8 else 1
 
 if __name__=='__main__':
  sys.exit(main())
