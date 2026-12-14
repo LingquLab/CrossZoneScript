@@ -44,6 +44,8 @@ __global__ __vector__ void packet_transfer_litmus(
     uint32_t rank, uint32_t mode, uint64_t output_offset, uint64_t status_offset) {
     asc_init();
     const uint32_t core = static_cast<uint32_t>(block_idx);
+    if (core >= 32) return;
+    asc_atomic_add(reinterpret_cast<__gm__ uint32_t*>(buffer + status_offset + 256) + core, uint32_t{1});
     const uint32_t header = mode == 2 ? 128 : 32;
     const uint32_t sf_stride = mode == 2 ? 256 : 160;
     const uint32_t commit_offset = header + 16 * (5120 + sf_stride);
@@ -179,8 +181,10 @@ for mode,name in enumerate(('original','out_cache_quiet','aligned_128')):
  torch.npu.synchronize();dist.barrier()
  actual_packets=packets.cpu().numpy();consumed=raw[output_offset:output_offset+2048*5280].cpu().numpy().reshape(128,16,5280)
  status=raw[status_offset:status_offset+32*8].view(torch.int64).cpu().tolist()
+ participation=raw[status_offset+256:status_offset+384].view(torch.int32).cpu().tolist()
  result=dict(case=name,mode=mode,rank=rank,header_bytes=header,sf_stride_bytes=sf_stride,packet_bytes=packet_bytes,
              expected_epoch=1,timeout_cores=[i for i,v in enumerate(status) if v],timeout_codes=[v for v in status if v],
+             block_errors=[dict(block=i,entries=v) for i,v in enumerate(participation) if v!=1],
              packet_mismatch_bytes=0,packet_control_errors=0,consumed_mismatch_bytes=0,consumed_poison_bytes=0,bad_rows=0,examples=[])
  for source in range(64):
   if source//8==rank//8:continue
@@ -198,7 +202,7 @@ for mode,name in enumerate(('original','out_cache_quiet','aligned_128')):
      result['bad_rows']+=1;result['consumed_mismatch_bytes']+=len(xd)+len(sd)
      poison=int(np.count_nonzero(ax[xd]==165))+int(np.count_nonzero(ss[sd]==165));result['consumed_poison_bytes']+=poison
      if len(result['examples'])<4:result['examples'].append(dict(source=source,expert=expert,row=row,x_bad_bytes=len(xd),sf_bad_bytes=len(sd),poison_bytes=poison,x_first_bad=int(xd[0]) if len(xd) else None,sf_first_bad=int(sd[0]) if len(sd) else None))
- result['status']='FAIL' if any(result[k] for k in ('timeout_cores','packet_mismatch_bytes','packet_control_errors','consumed_mismatch_bytes')) else 'PASS'
+ result['status']='FAIL' if any(result[k] for k in ('timeout_cores','block_errors','packet_mismatch_bytes','packet_control_errors','consumed_mismatch_bytes')) else 'PASS'
  results.append(result)
  # Every rank completes each diagnostic case, including observed byte mismatches.
  dist.barrier();print(json.dumps(dict(rank=rank,stage='case_end',case=name,status=result['status'],bad_rows=result['bad_rows'])),flush=True)
@@ -214,7 +218,7 @@ import hashlib,json,os,subprocess,sys
 from pathlib import Path
 p=json.load(sys.stdin);r=Path(REMOTE);sdk=Path('/usr/local/Ascend/cann-9.3.0.P257')
 assert not (os.statvfs('/dev/shm').f_flag & os.ST_NOEXEC)
-opts=['-O2','--npu-arch=dav-3510','--cce-disable-vf-stack-reserved-ubuf','-std=c++17','-fPIC','-shared',
+opts=['-O2','--npu-arch=dav-3510','--cce-disable-vf-stack-reserved-ubuf','-mllvm','-cce-aicore-dcpreload-args=false','-std=c++17','-fPIC','-shared',
       '-I'+str(sdk/'include'),'-I'+str(sdk/'compiler/asc/include'),
       '-L'+str(sdk/'lib64'),'-lascendcl','-Wl,-rpath,'+str(sdk/'lib64')]
 signature=hashlib.sha256((p['source']+json.dumps(opts)).encode()).hexdigest()
@@ -330,7 +334,7 @@ print(json.dumps(dict(ranks=rows)))
         summaries.append(dict(case=name,completed_ranks=len(rows),bad_ranks=[r['rank'] for r in rows if r['status']=='FAIL'],
                               packet_mismatch_bytes=sum(r['packet_mismatch_bytes'] for r in rows),packet_control_errors=sum(r['packet_control_errors'] for r in rows),
                               consumed_mismatch_bytes=sum(r['consumed_mismatch_bytes'] for r in rows),consumed_poison_bytes=sum(r['consumed_poison_bytes'] for r in rows),
-                              timeout_cores=sum(len(r['timeout_cores']) for r in rows),examples=[dict(rank=r['rank'],**e) for r in rows for e in r['examples']][:4]))
+                              timeout_cores=sum(len(r['timeout_cores']) for r in rows),block_errors=sum(len(r['block_errors']) for r in rows),examples=[dict(rank=r['rank'],**e) for r in rows for e in r['examples']][:4]))
     report=dict(status='PASS' if all(s['completed_ranks']==64 and not s['bad_ranks'] for s in summaries) and all(e['exit']==0 for e in exits) else 'FAIL',
                 diagnostic_only=True,performance_measurement=False,fixture=built['fixture'],cases=summaries,launch_exits=exits,npu_workload_started=True)
     (control/'rank-results.json').write_text(json.dumps(ranks,indent=2));(control/'result.json').write_text(json.dumps(report,indent=2))
