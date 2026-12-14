@@ -1,0 +1,53 @@
+"""绿区入口：传输测试配方，再由跳板机协调四机。"""
+import argparse
+import json
+from pathlib import Path
+import re
+import shutil
+import subprocess as sp
+import sys
+import tarfile
+
+
+def main():
+    parser=argparse.ArgumentParser()
+    parser.add_argument('--args-file',type=Path)
+    args=parser.parse_args()
+    params=json.loads(args.args_file.read_text(encoding='utf-8')) if args.args_file else {}
+    assert set(params)<= {'phase','batch'}
+    phase=params.get('phase','smoke')
+    batch=params.get('batch','smoke01')
+    assert phase in ('smoke','matrix') and re.fullmatch('[a-z0-9.-]{1,32}',batch)
+    stage=Path('D:/1-code/261209_mega/sentinel32-compare')
+    bundle=stage/(batch+'-suite.tar')
+    with tarfile.open(bundle,'w') as tar:
+        for name in ('node_case.py','make_bench.py','controller.py'):
+            tar.add(Path(__file__).with_name(name),arcname=name)
+    opts=['-o','BatchMode=yes','-o','StrictHostKeyChecking=yes','-o','UpdateHostKeys=no','-o','ForwardAgent=no','-o','ConnectTimeout=8']
+    ssh=shutil.which('ssh.exe') or shutil.which('ssh')
+    base=[ssh,'-i','C:/Users/c00838614/.ssh/codex_tilexr_ep_demo_ed25519','-p','8120',*opts,'root@7.221.134.132']
+    import shlex
+    extract="import pathlib,sys,tarfile,shutil; root=pathlib.Path('/home/cyj/combine32-compare/recipe'); root.mkdir(parents=True,exist_ok=True)\nwith tarfile.open(fileobj=sys.stdin.buffer,mode='r|') as tar:\n for member in tar:\n  assert member.isfile() and member.name in ('node_case.py','make_bench.py','controller.py')\n  with tar.extractfile(member) as source,(root/member.name).open('wb') as dest: shutil.copyfileobj(source,dest)\n"
+    with bundle.open('rb') as stream:
+        r=sp.run([*base,'python3 -c '+shlex.quote(extract)],stdin=stream,capture_output=True,timeout=60)
+    assert r.returncode==0,'BASTION_RECIPE_EXTRACT_FAILED'
+    with bundle.open('rb') as stream:
+        r=sp.run([*base,'cat > /home/cyj/combine32-compare/recipe/suite.tar'],stdin=stream,capture_output=True,timeout=60)
+    assert r.returncode==0,'BASTION_RECIPE_TRANSFER_FAILED'
+    command='python3 /home/cyj/combine32-compare/recipe/controller.py --phase '+phase+' --batch '+batch
+    budget=3300 if phase=='smoke' else 27000
+    r=sp.run([*base,command],stdin=sp.DEVNULL,capture_output=True,text=True,timeout=budget)
+    (stage/(batch+'-relay.log')).write_text(r.stdout+'\n'+r.stderr,encoding='utf-8')
+    for line in r.stdout.splitlines():
+        if line.startswith('{'):
+            value=json.loads(line)
+            print(json.dumps(value,separators=(',',':')),flush=True)
+    return r.returncode
+
+
+if __name__=='__main__':
+    try:
+        sys.exit(main())
+    except Exception as error:
+        print('GREEN_SUITE_ERROR',type(error).__name__,str(error)[:180])
+        sys.exit(1)
