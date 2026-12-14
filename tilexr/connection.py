@@ -44,7 +44,8 @@ $b=[Text.Encoding]::UTF8.GetBytes($c.GetNetworkCredential().Password)
 
 def execute(jump, node, argv, *, data=None, archive=None, timeout=60):
     cmd = shlex.join(["ssh","-T","-o","BatchMode=yes","-o","StrictHostKeyChecking=yes",
-                      "-o","UpdateHostKeys=no","-o","ConnectTimeout=8","root@"+str(IPv4Address(node)),shlex.join(argv)])
+                      "-o","UpdateHostKeys=no","-o","ConnectTimeout=8","-o","ServerAliveInterval=30",
+                      "-o","ServerAliveCountMax=4","root@"+str(IPv4Address(node)),shlex.join(argv)])
     channel = jump.get_transport().open_session(timeout=10)
     with channel:
         channel.settimeout(timeout)
@@ -67,5 +68,12 @@ def execute(jump, node, argv, *, data=None, archive=None, timeout=60):
         text = b"".join(chunks).decode("utf-8", "replace").splitlines()
     evidence = [line[3:] for line in text if line.startswith("T7 ")]
     if status:
+        if status == 255 and not evidence:
+            diagnostics = "\n".join(text).lower()
+            known = ("connection timed out", "operation timed out", "connection refused",
+                     "connection reset", "connection closed", "broken pipe", "no route to host",
+                     "network is unreachable", "permission denied", "host key verification failed",
+                     "timeout, server", "kex_exchange_identification", "connection to")
+            evidence = [next((label for label in known if label in diagnostics), "unspecified SSH failure")]
         raise RuntimeError(f"{node} exit {status}: " + " | ".join(evidence[-10:]))
     return evidence

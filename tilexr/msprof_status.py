@@ -1,0 +1,106 @@
+"""Inspect the existing msprof campaign after a lost SSH receipt."""
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
+import json
+import os
+from pathlib import Path
+import sys
+import time
+
+
+def processes(base, root):
+    found = Counter()
+    prefix = os.fsencode(str(root)) + b"/"
+    binary = os.fsencode(base / "build/src/moonep/combine_ht/tilexr_combine_ht_test")
+    for proc in Path("/proc").glob("[0-9]*"):
+        try:
+            argv = (proc / "cmdline").read_bytes().split(b"\0")
+            if not argv[0]:
+                continue
+            kind = Path(os.fsdecode(argv[0])).name
+            if kind.startswith("python") and os.fsencode(root / "controller/campaign.py") in argv:
+                found["scheduler"] += 1
+            elif argv[0] == binary:
+                found["benchmark"] += 1
+            elif any(prefix in arg for arg in argv) and any(
+                    word in arg for arg in argv for word in (b"msprof", b"selected.py", b"mpi_rank.py")):
+                found["related"] += 1
+        except (FileNotFoundError, ProcessLookupError, PermissionError):
+            continue
+    return dict(found)
+
+
+def snapshot(base, leader):
+    import fcntl
+    root = base / "results/msprof-01"
+    result = {"processes": processes(base, root)}
+    if not leader:
+        return result
+    state_path = root / "scheduler.json"
+    state = json.loads(state_path.read_text()) if state_path.exists() else {}
+    lock_path = root / "scheduler.lock"
+    locked = False
+    if lock_path.exists():
+        with lock_path.open("rb") as stream:
+            try:
+                fcntl.flock(stream, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            except BlockingIOError:
+                locked = True
+    event_path = root / "events.jsonl"
+    events = []
+    if event_path.exists():
+        with event_path.open("rb") as stream:
+            events = [json.loads(line) for line in stream if line.endswith(b"\n")]
+    started = next((row for row in reversed(events) if row["event"] == "started"), {})
+    result.update(verified=len(set(state.get("passed", []))), ledger_exists=bool(state),
+                  lock_held=locked, active_batch=state.get("active"),
+                  installed_files=len(list((root / "controller").glob("*.py"))),
+                  cursor=len(events), cooldown_seconds=max(0, round(state.get("next_check", 0)-time.time())),
+                  recent=[{k: e[k] for k in ("event","suite","batch","case","passed","rc") if k in e}
+                          for e in events[-6:]], report_exists=(root / "report.json").is_file())
+    if started:
+        attempt = Path(started["attempt"]).resolve(strict=True)
+        if not attempt.is_relative_to(root.resolve()):
+            raise ValueError("unexpected attempt directory")
+        selection = json.loads((attempt / "selection.json").read_text())
+        result["attempt"] = attempt.name
+        result["selection"] = selection[:1]
+        result["outcome_exists"] = (attempt / "outcome.json").is_file()
+        result["msprof_csv_count"] = sum(1 for pat in ("op_summary*.csv", "kernel_details*.csv")
+                                          for _ in (attempt / "bench").rglob(pat))
+    return result
+
+
+def main():
+    from build import REV, SESSION
+    from connection import connect, execute
+    binding = Path("runs/tilexr-ep64-t1-t9-batch50/1/execution/args.json")
+    endpoint = json.loads(binding.read_text(encoding="utf-8"))
+    info = json.loads((SESSION / "build.json").read_text())
+    if info["revision"] != REV:
+        raise ValueError("unexpected build")
+    script = Path(__file__).read_bytes()
+    with connect(endpoint) as jump:
+        def probe(item):
+            index, node = item
+            mode = "leader" if index == 0 else "worker"
+            try:
+                rows = execute(jump, node, ["python3", "-B", "-", "--probe", info["base"], mode],
+                               data=script, timeout=60)
+                if len(rows) != 1:
+                    raise ValueError("missing status")
+                return {"node_index": index, "reachable": True, **json.loads(rows[0])}
+            except RuntimeError as error:
+                return {"node_index": index, "reachable": False, "diagnostic": str(error).partition(" exit ")[2][:140]}
+            except (OSError, ValueError, EOFError) as error:
+                return {"node_index": index, "reachable": False, "diagnostic": type(error).__name__}
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            statuses = list(pool.map(probe, enumerate(endpoint["nodes"])))
+    print(json.dumps({"nodes":statuses}, separators=(",",":")))
+
+
+if __name__ == "__main__":
+    if sys.argv[1:2] == ["--probe"]:
+        print("T7 " + json.dumps(snapshot(Path(sys.argv[2]), sys.argv[3] == "leader")))
+    else:
+        main()
