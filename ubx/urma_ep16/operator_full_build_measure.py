@@ -26,6 +26,22 @@ def main():
     folder=Path(__file__).resolve().parent
     stage=dict(args,operator_only=False,operator_test=True,qualification='',tail_diagnostics=False,sq_diagnostics=False)
     invoke(folder/'shared24/observer_stage.py',stage,'operator-full-stage.args.json')
+    if args.get('clear_occupants',False):
+        # The user explicitly authorized terminating holders before this experiment.
+        assert args['host']=='root@90.90.93.184', 'cleanup restricted to the authorized server'
+        label='operator-full-'+args['revision'][:12]+'-'+args.get('trial','trial1')+'-release'
+        remote=runpy.run_path(str(folder/'operator_full_run.py'))['remote']
+        release=remote(args['host'],['python3','-I','-',label,'root-184'],
+                       (folder/'shared24/release_devices79.py').read_bytes(),timeout=160)
+        Path(label+'.green.log').write_bytes(release.stdout+release.stderr)
+        assert release.returncode==0, 'resource cleanup failed; retained receipt; no test launched'
+        receipt=json.loads(release.stdout)
+        assert receipt['ready'] and receipt['phase']=='complete'
+        print(json.dumps({'resource_cleanup':{'host':receipt['host'],'ready':True,
+            'before_process_count':receipt['before']['process_count'],
+            'after_process_count':receipt['after']['process_count'],
+            'signaled_pids':sorted({row['pid'] for row in receipt['signals']}),
+            'receipt':'/root/'+label+'.json'}}),flush=True)
     test_exit=0
     try:
         invoke(folder/'operator_full_run.py',args,'operator-full-run.args.json')

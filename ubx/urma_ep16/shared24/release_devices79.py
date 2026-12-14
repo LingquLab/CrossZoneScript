@@ -6,7 +6,9 @@ import json,os,re,signal,socket,subprocess,sys,time
 TASK=sys.argv[1]
 assert re.fullmatch(r'[A-Za-z0-9_.-]{1,180}',TASK)
 JOURNAL=Path('/root')/(TASK+'.json')
-assert socket.gethostname()=='root-79' and os.geteuid()==0
+EXPECTED_HOST=sys.argv[2] if len(sys.argv)>2 else 'root-79'
+assert EXPECTED_HOST in ('root-79','root-184')
+assert socket.gethostname()==EXPECTED_HOST and os.geteuid()==0
 assert not JOURNAL.exists(),'cleanup receipt exists; inspect saved effects, do not replay'
 NICS={'hrn5_'+str(i) for i in range(8)}
 
@@ -81,7 +83,7 @@ def snapshot():
             'resource_owner_entries':{kind:count for kind,_,count in resources},
             'device_handles':opened,'processes':live}
 
-state={'host':'root@90.90.93.79','boot_id':Path('/proc/sys/kernel/random/boot_id').read_text().strip(),
+state={'host':'root@90.90.93.'+EXPECTED_HOST.split('-')[1],'boot_id':Path('/proc/sys/kernel/random/boot_id').read_text().strip(),
        'authorization':'user requested NPU and NIC occupancy cleanup before BS512 test',
        'phase':'checking','npu_work_launched':False,'configuration_changed':False,'signals':[]}
 def save():
