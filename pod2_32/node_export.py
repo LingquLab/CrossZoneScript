@@ -1,0 +1,66 @@
+"""仅打包指定测试结果；归档和元数据仍保留在绿区。"""
+import hashlib
+import json
+from pathlib import Path
+import re
+import subprocess as sp
+import sys
+import tarfile
+
+ROOT=Path('/home/cyj/combine32-compare')
+
+
+def main():
+    config=json.loads(sys.argv[1])
+    export_id=config['export_id'];node=config['node'];rank=config['rank'];cases=config['cases']
+    assert re.fullmatch('[a-z0-9.-]{1,40}',export_id) and node in (65,66,67,68) and rank==(node-65)
+    assert cases and len(cases)<=40 and len(cases)==len(set(cases))
+    members=[]
+    for case in cases:
+        assert re.fullmatch(r'(sentinel|pr3)-32p-bs(32|64|128|256)-[a-z0-9.-]+-(mte|urma)',case)
+        output=ROOT/case/('node'+str(rank))
+        assert (output/'exit').read_text().strip()=='0','INNER_TEST_NOT_SUCCESSFUL'
+        for global_rank in range(rank*8,rank*8+8):
+            path=output/('rank%02d.json'%global_rank)
+            records=json.loads(path.read_text())
+            assert records and all(row['rank']==global_rank and row['world_size']==32 for row in records)
+            members.append((path,'cases/'+case+'/'+output.name+'/'+path.name))
+            if records[-1]['profiled']:
+                last=records[-1]
+                assert last['mismatch']==last['nan']==last['tail_mismatch']==0
+                meta=output/('rank%02d-phase.json'%global_rank)
+                info=json.loads(meta.read_text())
+                assert info['complete'] and info['records']>0 and info['dropped']==0
+                for item in (meta,meta.with_suffix('.npy')):
+                    assert item.is_file()
+                    members.append((item,'cases/'+case+'/'+output.name+'/'+item.name))
+        members.append((output/'exit','cases/'+case+'/'+output.name+'/exit'))
+    for name in ('phase-names-sentinel.json','phase-names-original.json','benchmark-plan.json'):
+        members.append((ROOT/'recipe'/name,'meta/'+name))
+    for variant in ('sentinel','original'):
+        members.append((ROOT/variant/'ep32-build-source.json','meta/'+variant+'-build-source.json'))
+    for path,name in members:
+        assert path.is_file() and not path.is_symlink() and path.resolve().is_relative_to(ROOT)
+    folder=ROOT/'artifacts';folder.mkdir(exist_ok=True)
+    archive=folder/(export_id+'-node'+str(node)+'.tar.gz')
+    assert not archive.exists(),'EXISTING_ARCHIVE_NOT_OVERWRITTEN'
+    with tarfile.open(archive,'x:gz',compresslevel=1) as tar:
+        for path,name in members:tar.add(path,arcname=name,recursive=False)
+    with archive.open('rb') as stream:digest=hashlib.file_digest(stream,'sha256').hexdigest()
+    occupancy=[]
+    for device in range(8):
+        try:
+            r=sp.run(['timeout','5','npu-smi','info','-t','proc-mem','-i',str(device)],capture_output=True,text=True,timeout=7)
+            occupancy.append('busy' if re.search(r'Process id\s*:\s*\d+',r.stdout) else 'idle' if r.returncode==0 and 'No process in device.' in r.stdout else 'unknown')
+        except sp.TimeoutExpired:occupancy.append('unknown')
+    print(json.dumps(dict(node=node,archive=str(archive),sha256=digest,bytes=archive.stat().st_size,
+        expanded_bytes=sum(p.stat().st_size for p,_ in members),files=len(members),cases=cases,occupancy=occupancy,
+        temporary_mounts=sum('/home/cyj/verified32-sentinel/.image-run.' in line for line in Path('/proc/self/mountinfo').read_text().splitlines()))))
+    return 0
+
+
+if __name__=='__main__':
+    try:raise SystemExit(main())
+    except Exception as error:
+        print(json.dumps(dict(error=type(error).__name__,detail=str(error)[:180])))
+        raise SystemExit(1)

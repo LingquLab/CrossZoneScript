@@ -43,7 +43,12 @@ def main():
             value=json.loads(line)
             print(json.dumps(value,separators=(',',':')),flush=True)
             if r.returncode:
-                if 'nodes' in value:
+                if value.get('stage')=='WAITING_FOR_IDLE':
+                    for node in value.get('nodes',[]):
+                        states=list(node.get('occupancy',{}).values())
+                        print('WAITING_FOR_IDLE',node['node'],'idle='+str(states.count('idle')),
+                              'busy='+str(states.count('busy')),'unknown='+str(states.count('unknown')),file=sys.stderr)
+                elif 'nodes' in value:
                     for node in value['nodes']:
                         print('NODE_FAILURE',node.get('node'),node.get('status',node.get('exit_code')),
                               '; '.join(node.get('diagnostics',[])[:2])[:500],file=sys.stderr)
