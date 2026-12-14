@@ -19,8 +19,9 @@ def main():
  runtime_only=args.get('runtime_only',False);assert isinstance(runtime_only,bool)
  operator_only=args.get('operator_only',False);assert isinstance(operator_only,bool)
  operator_test=args.get('operator_test',False);assert isinstance(operator_test,bool)
- assert sum((runtime_only,operator_only,operator_test,nda_probe,probe_only))<=1
- build_mode='operator-test' if operator_test else ('operator' if operator_only else ('runtime' if runtime_only else ('nda-probe' if nda_probe else ('probe' if probe_only else 'full'))))
+ dual_test=args.get('dual_test',False);assert isinstance(dual_test,bool)
+ assert sum((runtime_only,operator_only,operator_test,dual_test,nda_probe,probe_only))<=1
+ build_mode='dual-test' if dual_test else ('operator-test' if operator_test else ('operator' if operator_only else ('runtime' if runtime_only else ('nda-probe' if nda_probe else ('probe' if probe_only else 'full')))))
  tail_diagnostics=args.get('tail_diagnostics',False);assert isinstance(tail_diagnostics,bool)
  tail_mode='ON' if tail_diagnostics else 'OFF'
  sq_diagnostics=args.get('sq_diagnostics',False);assert isinstance(sq_diagnostics,bool)

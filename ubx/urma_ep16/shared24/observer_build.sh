@@ -79,6 +79,8 @@ if [ "$build_mode" = operator ] || [ "$build_mode" = operator-test ]; then
  phase=operator-artifacts
  readelf --wide --symbols "$root/dispatch-build/ubx_operator_head.o" | grep -w ubx_operator_full > "$root/operator-full-symbol.txt"
  nm -D --defined-only "$root/dispatch-build/libubx_dispatch_host.so" | grep -w ubxOperatorFullLaunch > "$root/operator-full-host-symbol.txt"
+elif [ "$build_mode" = dual-test ]; then
+ cmake --build "$root/dispatch-build" --target ubx_prefilled_dual -j8
 elif [ "$build_mode" = nda-probe ]; then
  cmake --build "$root/dispatch-build" --target ubx_nda_length_probe ubx_clock_calibrate ubx_clock_wait_kernel -j8
 elif [ "$build_mode" = full ]; then
