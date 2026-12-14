@@ -14,7 +14,9 @@ IDS = {v: k for k, v in NAMES.items()}
 NOTE = ('Full operator, BS512, 32 senders +24 receivers. Rank clocks have independent origins. '
         'Instants preserve all exported marks; slices measure Scalar issue boundaries and include trace overhead. '
         'MTE2/MTE3/Vector work can overlap; an issue-end mark is not DMA completion. '
-        'CQ polling starts after rank-local last MEM relay instruction issuance; observed latency is an upper bound. '
+        'CQ tracks preserve actual poll begin and completion observation; observed latency is an upper bound. '
+        'New per-core CQ builds omit relay_gate and keep the independent round barrier outside the timed operator; '
+        'older producers may include relay_gate and round synchronization in full_round. '
         'Detailed marks are enabled only on the configured final round; earlier-failure snapshots may be partial. '
         'No device run or checksum is performed by this converter.')
 

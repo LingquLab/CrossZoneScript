@@ -48,7 +48,7 @@ python3 - "$root" "$operator_root" "$expected_changes" <<'SOURCES'
 import hashlib,json,pathlib,sys
 root,baseline=(pathlib.Path(p) for p in sys.argv[1:3])
 expected=set(json.loads(sys.argv[3]));changed=set();checked=0
-assert expected <= {'host/operator_full.cpp','include/ubx/operator_full_launch.h','include/ubx/operator_full_receiver.h','include/ubx/operator_head_wqe.h'}
+assert expected <= {'host/operator_full.cpp','include/ubx/operator_full_launch.h','include/ubx/operator_full_receiver.h','include/ubx/operator_head_wqe.h','kernel/operator_head.cpp','include/ubx/operator_full.h','include/ubx/operator_full_sync.h'}
 for directory in ('kernel','include','host'):
  left=baseline/'source/dispatch/dispatch-release'/directory
  right=root/'source/dispatch/dispatch-release'/directory
@@ -75,6 +75,7 @@ NIC
 python3 "$root/source/dispatch/dispatch-release/tests/hardware/run_operator_full.py" \
  --worker "$root/dispatch-build/ubx_operator_full_test" \
  --kernel "$root/dispatch-build/ubx_operator_head.o" --fixture "$fixture" \
+ --barrier-kernel "$root/dispatch-build/ubx_dispatch_round_barrier.o" \
  --output "$root/operator-full-$trial" --timeout 1800 \
  > "$root/operator-full-$trial-run.log" 2>&1
 '''
@@ -98,7 +99,7 @@ out['round_records']={str(p.relative_to(folder)):len(p.read_text().splitlines())
 traces=sorted(folder.rglob('rank*.jsonl.trace.jsonl'));out['trace_count']=len(traces)
 out['trace_records']={p.name:len(p.read_text().splitlines()) for p in traces}
 out['artifacts']={}
-for name in ('ubx_operator_head.o','libubx_dispatch_host.so','ubx_operator_full_test'):
+for name in ('ubx_operator_head.o','ubx_dispatch_round_barrier.o','libubx_dispatch_host.so','ubx_operator_full_test'):
  p=root/'dispatch-build'/name
  if p.is_file():out['artifacts'][name]={'bytes':p.stat().st_size,'sha256':hashlib.sha256(p.read_bytes()).hexdigest()}
 p=root/'operator-source-equivalence.json'
@@ -129,7 +130,7 @@ def main():
         for key in ('cann_env','rootinfo','fixture'):
             assert str(args[key]).startswith('/') and '\n' not in args[key]
         expected = args.get('expected_operator_changes', [])
-        assert isinstance(expected,list) and set(expected) <= {'host/operator_full.cpp','include/ubx/operator_full_launch.h','include/ubx/operator_full_receiver.h','include/ubx/operator_head_wqe.h'}
+        assert isinstance(expected,list) and set(expected) <= {'host/operator_full.cpp','include/ubx/operator_full_launch.h','include/ubx/operator_full_receiver.h','include/ubx/operator_head_wqe.h','kernel/operator_head.cpp','include/ubx/operator_full.h','include/ubx/operator_full_sync.h'}
         command = ['bash','-s','--',root,operator_root,trial,args['cann_env'],args['rootinfo'],args['fixture'],json.dumps(expected)]
         run = remote(host, command, REMOTE.encode(), timeout=2100)
         Path('operator-full-'+trial+'.green.log').write_bytes(run.stdout+run.stderr)
