@@ -1,6 +1,7 @@
 """Verify the campaign ledger and aggregate the selected per-case timing records."""
 from collections import Counter, defaultdict
 import csv
+import hashlib
 import json
 import math
 from pathlib import Path
@@ -14,7 +15,7 @@ LOCAL = {"T1", "T2", "T3", "T7a"}
 OPERATOR = {"T6", "T7b", "T8", "T9"}
 
 
-def case_medians(directory, suite, msprof=False):
+def case_medians(directory, suite, msprof=False, acl_p95=False):
     ranks = 8 if suite in LOCAL else 64
     fields = ["acl_us", "operator_us"] if suite in OPERATOR else ["acl_us"]
     if msprof:
@@ -36,10 +37,13 @@ def case_medians(directory, suite, msprof=False):
                 slowest[field][index] = max(slowest[field][index], value)
     if len(seen) != ranks * 20:
         raise ValueError(f"incomplete timing records in {directory.name}")
-    return {field: median(values) for field, values in slowest.items()}
+    values = {field: median(times) for field, times in slowest.items()}
+    if acl_p95:
+        values["acl_p95_us"] = sorted(slowest["acl_us"])[18]
+    return values
 
 
-def report(base, msprof=False):
+def report(base, msprof=False, acl_cases=False):
     results = base / "results"
     plan = json.loads((results / "plan.json").read_text())
     if msprof:
@@ -63,6 +67,7 @@ def report(base, msprof=False):
     metrics = defaultdict(lambda: defaultdict(list))
     recovered = Counter()
     case_values = {}
+    comparisons = {}
     for cid, suite in suites.items():
         event = by_case.get(cid, {})
         if not msprof and event.get("clock_align") is not True:
@@ -72,13 +77,24 @@ def report(base, msprof=False):
             raise ValueError(f"case outside the msprof run: {cid}")
         if msprof and (directory.name != cid or json.loads((directory.parent / "manifest.json").read_text())["clock_align"] is not True):
             raise ValueError(f"unexpected case or clock configuration for {cid}")
-        values = case_medians(directory, suite, msprof)
+        values = case_medians(directory, suite, msprof, acl_p95=acl_cases)
+        if acl_cases:
+            comparisons[cid] = [round(values["acl_us"], 6), round(values.pop("acl_p95_us"), 6)]
+            continue
         if msprof:
             case_values[cid] = values["kernel_us"]
         for field, value in values.items():
             metrics[suite][field].append((value, cid))
         if (directory / "recovery.json").is_file():
             recovered[suite] += 1
+    if acl_cases:
+        ordered = sorted(suites)
+        key_hash = hashlib.sha256("\n".join(ordered).encode("utf-8")).hexdigest()
+        revision, binary = (base / "build.ok").read_text().split()
+        return {"revision": revision, "binary_sha256": binary, "passed": len(ordered),
+                "order": "sorted UTF-8 case IDs, LF joined, no trailing LF", "case_id_sha256": key_hash,
+                "columns": ["acl_median_us", "acl_p95_us"],
+                "rows": [comparisons[cid] for cid in ordered]}
     rows = {}
     for suite, total in EXPECTED.items():
         rows[suite] = {"passed": total, "from_checkpoint": recovered[suite]}
@@ -105,9 +121,12 @@ def main():
     from connection import connect, execute
     binding = Path("runs/tilexr-ep64-t1-t9-batch50/1/execution/args.json")
     endpoint = json.loads(binding.read_text(encoding="utf-8"))
+    args = (json.loads(Path(sys.argv[sys.argv.index("--args-file")+1]).read_text(encoding="utf-8"))
+            if "--args-file" in sys.argv else {})
     base = json.loads((SESSION / "build.json").read_text())["base"]
     with connect(endpoint) as jump:
-        rows = execute(jump, endpoint["nodes"][0], ["python3", "-B", "-", "--report", base],
+        rows = execute(jump, endpoint["nodes"][0], ["python3", "-B", "-", "--report", base,
+                       *(["--acl-cases"] if args.get("acl_cases") else [])],
                        data=Path(__file__).read_bytes(), timeout=420)
     if len(rows) != 1:
         raise RuntimeError("missing campaign report")
@@ -117,7 +136,7 @@ def main():
 if __name__ == "__main__":
     if sys.argv[1:2] == ["--report"]:
         try:
-            print("T7 " + json.dumps(report(Path(sys.argv[2])), separators=(",", ":")))
+            print("T7 " + json.dumps(report(Path(sys.argv[2]), acl_cases="--acl-cases" in sys.argv[3:]), separators=(",", ":")))
         except (KeyError, OSError, ValueError) as error:
             print("T7 " + str(error)[:400])
             raise SystemExit(1)
