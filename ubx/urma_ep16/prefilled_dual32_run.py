@@ -56,6 +56,14 @@ for p in folder.glob('rank*.log'):
  for sq,cq in re.findall(r'QP rank=\d+ peer=\d+ qpn=\d+ sq=(\d+) cq=(\d+)',p.read_text(errors='replace')):
   key='sq'+sq+'-cq'+cq;capacities[key]=capacities.get(key,0)+1
 out['observed_queue_depths']=capacities
+mem_arenas=[]
+for p in folder.glob('rank*.log'):
+ for fields in re.findall(r'MEM arena rank=(\d+) logical=(\d+) owner_offset=(\d+) registration=(\d+) alignment=(\d+) bytes=(\d+) used_bytes=(\d+)',p.read_text(errors='replace')):
+  mem_arenas.append(dict(zip(('rank','logical','owner_offset','registration','alignment','bytes','used_bytes'),map(int,fields))))
+if mem_arenas:out['mem_arenas']=sorted(mem_arenas,key=lambda v:v['rank'])
+if out['summary'] and out['summary'].get('rdma_payload_offset')==0:
+ assert {v['rank'] for v in mem_arenas}==set(range(16)) and len(mem_arenas)==16,'missing MEM arena evidence'
+ assert all(v['registration']==v['logical']+v['owner_offset'] and v['alignment']==2097152 and v['registration']%v['alignment']==0 and v['bytes']==276824064 and v['used_bytes']==138412032 for v in mem_arenas),'unexpected MEM layout'
 if out['summary']:assert sum(capacities.values())==512,'missing queue capacity evidence'
 out['artifacts']={}
 for name in ('ubx_prefilled_dual','ubx_prefilled_dual.o'):

@@ -44,3 +44,21 @@ Use the same entry with that revision and a fresh commit-specific `trial1`.
 The collector also reports a histogram of actual SQ/CQ depths from all 512 QP
 initialization lines; a successful test requires that capacity evidence.
 No hardware result is asserted before execution.
+
+## MEM subarena and slot-start control
+
+Candidate `3a5eb2cbd621cb0fd01ac86938f2861e36540f10` uses the full operator's
+MEM domain73 and owner-offset alignment for the RDMA allocation. Register the
+full 276824064B subarena; retain the prefilled layout within its first 138412032B.
+RDMA payload destination offset is 0, with a 4096B-aligned start, and the Host
+oracle follows that layout including the unwritten 288B tail. The scalar prefill,
+SQ publication, SendFour doorbells/CQ code, 32 QPs and queue limit4096 remain.
+URMA keeps its separate allocation. No dual URMA registration of the MEM arena
+or real MEM forwarding occurs in this control.
+
+Use the same entry with the new revision and trial1. The collector reports all
+16 MEM allocation/alignment records and checks them on success. Error logs and
+failure snapshots remain available under the commit-specific server directory.
+This changes memory origin and payload alignment together; keep conclusions
+limited to the tested combination. Actual compilation and hardware results
+remain pending until that EXEC finishes.
