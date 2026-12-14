@@ -17,3 +17,23 @@ Unknown or foreign occupancy stops own workers; no automatic failure retry.
 Each case checks correctness three times, warms up 50 times and measures 50
 aligned launches, taking max latency over 64 ranks each round.
 Actual runtime JIT is forbidden; cache misses fail and release task resources.
+
+## User-authorized two-hour campaign
+
+`run_bounded_campaign.py` resumes the saved `20261214T155617391815Z` resource
+timeout after checking cleanup, redeploying/verifying the prepared runtime, and
+creating a new one-use receipt. It does not rebuild kernels or change business
+source. The deadline is set once before runtime verification and remains fixed.
+
+The green bastion polls occupancy every 10 seconds. Each new round waits at most
+1800 seconds, capped by the remaining 7200-second total budget. A confirmed
+resource conflict may retry even after a fused launch, provided there are no
+rank errors or device/correctness/cache failure classification and all eight
+nodes confirm own-process cleanup. Resource-wait timeouts may also start a new
+round inside the same total budget. Retries pause for 10 seconds.
+
+Successful batch sizes are retained and skipped. Other failures stop the
+campaign. At the fixed deadline, grant/response/worker waits are bounded and own
+workers are stopped; final cleanup may require a short grace period. Full
+attempt states remain in `state-history`, while the final response bounds its
+attempt list. Blue does not perform the polling and need not remain executing.
