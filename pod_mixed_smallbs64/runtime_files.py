@@ -43,13 +43,14 @@ def files():
     lease=lease.replace("['docker', 'exec', CONTAINER, 'bash'", "['docker', 'exec', '-e', 'MEGAMOE_TEST_MASTER='+os.environ['MEGAMOE_TEST_MASTER'], CONTAINER, 'bash'")
     output['lease.py']=lease
     launch=output['launch.py'].replace("'--master-addr=7.248.102.57'", "'--master-addr='+os.environ['MEGAMOE_TEST_MASTER']")
+    launch=launch.replace("PYTHONPATH=str(task/'snapshot')+':'+str(task/'snapshot/tests'),", "PYTHONPATH=str(task/'snapshot')+':'+str(task/'snapshot/tests')+':'+"+repr(cfg.DEPENDENCIES)+",")
     output['launch.py']=launch
     runner=output['run_server.py']
     runner='from constants import PORTS,CONTAINERS\n'+runner
     runner=runner.replace("['python3', '-B', str(ROOT / 'lease.py')", "['env', 'MEGAMOE_TEST_CONTAINER='+CONTAINERS[host], 'MEGAMOE_TEST_MASTER='+controller.HOSTS[0], 'python3', '-B', str(ROOT / 'lease.py')")
     runner=runner.replace("['ssh', '-T', '-o', 'BatchMode=yes'", "['ssh', '-T', '-p', str(PORTS[host]), '-o', 'BatchMode=yes'")
     output['run_server.py']=runner
-    output['verify_server.py']=output['verify_server.py'].replace('PYTHONPATH=str(snapshot),',"PYTHONPATH=str(snapshot)+':'+str(snapshot/'tests'),")
+    output['verify_server.py']=output['verify_server.py'].replace('PYTHONPATH=str(snapshot),',"PYTHONPATH=str(snapshot)+':'+str(snapshot/'tests')+':'+"+repr(cfg.DEPENDENCIES)+",")
     output['verify_server.py']=output['verify_server.py'].replace('import torch,torch_npu,deep_gemm;assert', 'import torch,torch_npu,deep_gemm,test_mega_moe;assert')
     output['campaign_policy.py']=(Path(__file__).parent.parent/'podc_m128_smallbs64/bounded_campaign_server.py').read_text()
     for name,code in output.items():ast.parse(code,filename=name)

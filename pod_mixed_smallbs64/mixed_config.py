@@ -6,4 +6,5 @@ GROUPS={g:['7.248.102.'+str(n) for n in numbers] for g,numbers in
         [('A32',range(53,57)),('B32',range(65,69)),('C32',range(61,65))]}
 HOSTS=[h for group in GROUPS.values() for h in group]
 PORTS={h:2222 if h.endswith('.53') else 22 for h in HOSTS}
-CONTAINERS={h:'deepep_test' if h in GROUPS['C32'] else 'deepep_test_zzy' for h in HOSTS}
+CONTAINERS={h:('deepep_test' if h in GROUPS['C32'] else 'openeuler-vllm-ascend-26.3.0.B063' if h in GROUPS['B32'] else 'deepep_test_zzy') for h in HOSTS}
+DEPENDENCIES='/home/hzy/test-runs/pr43-m128-podb-32p-p257-20261213/deps'

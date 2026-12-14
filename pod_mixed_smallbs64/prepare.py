@@ -11,6 +11,7 @@ from transport import jump
 
 WORK=Path('D:/7_server_check/crose-zone/podc-m128-mixedpods64-948612e9')
 ARCHIVE_SHA='bf4e837b0b3260355482fcdd1a830fc2f4d9b7f3ea97b821552c33f80fb883a9'
+TARGET_HOSTS=cfg.HOSTS
 
 EXTRACT=r'''import hashlib,json,os,pathlib,tarfile
 root=pathlib.Path(MIX_ROOT);artifacts=pathlib.Path(ARTIFACT_ROOT);container=CONTAINER_VALUE
@@ -38,6 +39,8 @@ def source(expected):
 root=pathlib.Path(MIX_ROOT);container=CONTAINER_VALUE
 p=subprocess.run(['docker','inspect',container],capture_output=True,text=True,timeout=15);assert p.returncode==0
 item=json.loads(p.stdout)[0];assert item['Id']==EXPECTED_ID and item['State']['Running'] and item['HostConfig']['NetworkMode']=='host'
+p=subprocess.run(['docker','exec',container,'bash','-c','test -f /usr/local/Ascend/cann-9.3.0.P257/set_env.sh && test -x /usr/local/Ascend/cann-9.3.0.P257/bin/bisheng'],capture_output=True,text=True,timeout=15)
+assert p.returncode==0,'Target CANN setup script/compiler missing in selected existing container'
 assert os.statvfs('/home/hzy').f_bavail*os.statvfs('/home/hzy').f_frsize>350*1024*1024,'Insufficient host space'
 (root/'runtime').mkdir(parents=True,exist_ok=True)
 for name,entry in FILES.items():
@@ -54,7 +57,7 @@ for path in [archive,*[root/'runtime'/name for name in FILES]]:
 extract=EXTRACT_SOURCE
 p=subprocess.run(['docker','exec','-i',container,'python3','-B','-'],input=extract,capture_output=True,text=True,timeout=90);assert p.returncode==0,p.stderr[-1000:]
 p=subprocess.run(['docker','exec',container,'bash','-c','. /usr/local/Ascend/cann-9.3.0.P257/set_env.sh >/dev/null 2>&1 && exec python3 -B '+str(root/'runtime/verify_server.py')],capture_output=True,text=True,timeout=150)
-assert p.returncode==0,p.stderr[-1400:]
+assert p.returncode==0,'CPU cache/import verification failed: '+p.stderr[-1400:]+' '+p.stdout[-500:]
 result=json.loads(p.stdout);assert result['pass_'] and result['npu_initialized'] is False
 result.update(container=container,container_id=item['Id'])
 print(json.dumps(result))
@@ -92,15 +95,15 @@ result=dict(stage='mixed_groups_offline_ready',pass_=len(groups)>=2,commits={'m1
 (root/'offline-state.json').write_text(json.dumps(result,indent=2))
 print(json.dumps(result))
 '''
-    return code.replace('MIX_ROOT',repr(cfg.ROOT)).replace('ARTIFACT_ROOT',repr(cfg.ARTIFACT_ROOT)).replace('ARCHIVE_DIGEST',repr(ARCHIVE_SHA)).replace('FILES_VALUE',repr(files)).replace('PORTS_VALUE',repr(cfg.PORTS)).replace('CONTAINERS_VALUE',repr(cfg.CONTAINERS)).replace('EXPECTED_VALUE',repr(expected)).replace('HOSTS_VALUE',repr(cfg.HOSTS)).replace('GROUPS_VALUE',repr(cfg.GROUPS)).replace('COMMIT_VALUE',repr(cfg.COMMIT)).replace('INSTALL_SOURCE',repr(install))
+    return code.replace('MIX_ROOT',repr(cfg.ROOT)).replace('ARTIFACT_ROOT',repr(cfg.ARTIFACT_ROOT)).replace('ARCHIVE_DIGEST',repr(ARCHIVE_SHA)).replace('FILES_VALUE',repr(files)).replace('PORTS_VALUE',repr(cfg.PORTS)).replace('CONTAINERS_VALUE',repr(cfg.CONTAINERS)).replace('EXPECTED_VALUE',repr(expected)).replace('HOSTS_VALUE',repr(TARGET_HOSTS)).replace('GROUPS_VALUE',repr(cfg.GROUPS)).replace('COMMIT_VALUE',repr(cfg.COMMIT)).replace('INSTALL_SOURCE',repr(install))
 
 
-if __name__=='__main__':
+def main():
     merged={}
     for filename in ['environment-inventory.json','environment-inventory-b32.json']:
         for row in json.loads((WORK/filename).read_text(encoding='utf-8'))['nodes']:merged[row['host']]=row
     expected={}
-    for host in cfg.HOSTS:
+    for host in TARGET_HOSTS:
         rows=merged[host]['evidence']['candidates']
         row=next(r for r in rows if r['container']==cfg.CONTAINERS[host])
         assert row['host_import_without_npu'] and row['cann_exists'] and row['packages']['torch']=='2.10.0+cpu'
@@ -108,4 +111,8 @@ if __name__=='__main__':
     result=jump(source(expected),1400)
     (WORK/'mixed-offline-state.json').write_text(json.dumps(result,indent=2),encoding='utf-8')
     print(json.dumps(result))
-    raise SystemExit(0 if result['pass_'] else 1)
+    return 0 if result['pass_'] else 1
+
+
+if __name__=='__main__':
+    raise SystemExit(main())
