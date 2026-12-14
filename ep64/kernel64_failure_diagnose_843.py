@@ -40,4 +40,10 @@ if __name__ == '__main__':
             alias, driver.bind(CHECK), alias+'-kernel-diagnose', 60)), driver.HOSTS))
     report = dict(read_only=True,launch_exits=exits,hosts=hosts,tests_repeated=False)
     (control / 'failure-diagnostic.json').write_text(json.dumps(report,indent=2))
+    if len(json.dumps(report).encode()) > 60000:
+        for host in hosts:
+            for rank in host['rank_details']:
+                rank['errors'] = [line[:280] for line in rank['errors'][-1:]]
+                rank['last_stages'] = rank['last_stages'][-2:]
+    assert len(json.dumps(report).encode()) <= 60000, 'Read saved diagnostic with narrower fields'
     print(json.dumps(report))
