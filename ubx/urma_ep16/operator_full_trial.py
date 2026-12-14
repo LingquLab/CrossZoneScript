@@ -83,16 +83,18 @@ python3 "$root/source/dispatch/dispatch-release/tests/hardware/run_operator_full
 '''
 
 CLOCK_METADATA = r'''
-models={};targets=[]
+models={};targets=[];round_records={}
 for rank in range(16):
     path=folder/'groups4-bs512'/f'rank{rank}.jsonl'
     if not path.is_file() or not path.stat().st_size:continue
     row=json.loads(path.read_text().splitlines()[-1])
+    if row.get('rank_end'):
+        round_records[str(rank)]={key:row[key] for key in ('round','rank_begin','rank_end','barrier','cores')}
     if row.get('clock_aligned'):
         models[str(rank)]=row['clock_model'];targets.append(row['clock_target'])
 out['clock_metadata']={}
 if len(models)==16 and len(set(targets))==1:
-    out['clock_metadata']=dict(clock_models=models,clock_target=targets[0])
+    out['clock_metadata']=dict(clock_models=models,clock_target=targets[0],round_records=round_records)
 assert not out['trace_count'] or (len(models)==16 and len(set(targets))==1),'trace clock metadata incomplete or targets differ'
 print(json.dumps(out,separators=(',',':')))
 '''
@@ -144,7 +146,7 @@ def main():
             nics=state['preflight']['nics']
             if clock_sync:
                 state['phase'] = 'clock-build'
-                manifest=(folder/'operator_bac66bb_sources.json').read_text(encoding='utf-8')
+                manifest=(folder/args.get('source_manifest','operator_bac66bb_sources.json')).read_text(encoding='utf-8')
                 built = remote(host, ['bash','-s','--',root,args['cann_env'],args['clock_source'],args['clock_install'],manifest],
                     (folder/'operator_clock_build.sh').read_bytes().replace(b'\r\n',b'\n'), timeout=900)
                 Path(prefix+'-clock-build.green.log').write_bytes(built.stdout+built.stderr)
@@ -205,8 +207,16 @@ def main():
                 alignment = summary.get('clock_alignment', {})
                 state['clock_alignment'] = alignment
                 state['metrics'] = {key:value for key,value in summary.get('aggregate', {}).items()
-                    if key in ('full_elapsed_us','round_barrier_us','head_last_doorbell_us',
+                    if key in ('rank_elapsed_us','acl_elapsed_us','core_elapsed_mean_us','local_sync_wait_mean_us','round_barrier_us','head_last_doorbell_us',
                                'urma_doorbell_to_cq_us','rdma_doorbell_to_cq_us','receiver_output_complete_us')}
+                if args.get('require_local_sync'):
+                    state['device_timing_statistics']=summary.get('device_timing_statistics',{})
+                    state['validation_passed'] &= (summary.get('full_abi')==3
+                        and summary.get('primary_metric')=='rank_elapsed_us'
+                        and state['device_timing_statistics'].get('rank_samples',{}).get('samples')==800
+                        and state['device_timing_statistics'].get('slowest_rank_per_round',{}).get('samples')==50
+                        and state['device_timing_statistics'].get('core_samples',{}).get('samples')==44800
+                        and len(saved['clock_metadata'].get('round_records',{}))==16)
                 state['validation_passed'] &= (alignment.get('enabled') is True
                     and alignment.get('shared_targets_verified') == 61 and alignment.get('missed_targets') == 0)
             if saved['trace_count']:

@@ -46,6 +46,8 @@
   "64": "ReceiveBegin",
   "65": "ReceiveEnd",
   "66": "RoundEnd",
+  "67": "LocalSyncBegin",
+  "68": "LocalSyncEnd",
   "80": "RelayPendingBegin",
   "81": "RelayPendingEnd",
   "82": "RelaySetupBegin",

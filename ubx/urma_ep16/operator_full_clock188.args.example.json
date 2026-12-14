@@ -1,10 +1,12 @@
 {
   "host": "root@90.90.93.188",
-  "revision": "8c9b4181d8bdd9b55b4a1f338a877ce666346cfa",
-  "trial": "trial3",
+  "revision": "43f6c399881e47d4593a2e35932a0daf88b1a56f",
+  "trial": "trial4",
   "urma_only": false,
   "clock_sync": true,
   "reboot_before_test": false,
-  "directory": "D:/ChenBohao/09-Tackle/01-BUX-disp-comb/result-trace/server188/operator-full-bs512-clock-sync-8c9b418-trial3",
-  "trace_first_round": true
+  "directory": "D:/ChenBohao/09-Tackle/01-BUX-disp-comb/result-trace/server188/operator-full-bs512-clock-sync-43f6c39-trial4",
+  "trace_first_round": true,
+  "require_local_sync": true,
+  "source_manifest": "operator_local_sync_sources.json"
 }
