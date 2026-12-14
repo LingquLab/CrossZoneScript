@@ -42,6 +42,13 @@ def main():
         if line.startswith('{'):
             value=json.loads(line)
             print(json.dumps(value,separators=(',',':')),flush=True)
+            if r.returncode:
+                if 'nodes' in value:
+                    for node in value['nodes']:
+                        print('NODE_FAILURE',node.get('node'),node.get('status',node.get('exit_code')),
+                              '; '.join(node.get('diagnostics',[])[:2])[:500],file=sys.stderr)
+                else:
+                    print('SUITE_FAILURE',value.get('stage'),value.get('detail',''),file=sys.stderr)
     return r.returncode
 
 

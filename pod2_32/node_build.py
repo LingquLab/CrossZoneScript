@@ -80,6 +80,13 @@ def prepare(variant):
         text = change(text, 'rank < peers.size() and peers.size() == 16', 'rank < peers.size() and (peers.size() == 16 or peers.size() == 32)')
     text = change(text, 'config.num_ranks == 16 or config.num_ranks == 2 * kNumAICores', 'config.num_ranks == 16 or config.num_ranks == 32 or config.num_ranks == 2 * kNumAICores')
     api.write_text(text)
+    clock = target / 'csrc/apis/tilexr_clock.hpp'
+    text = clock.read_text()
+    if variant == 'sentinel':
+        text = change(text, '(world == 8 || world == 16)', '(world == 8 || world == 16 || world == 32)')
+    else:
+        text = change(text, 'world == 16 &&', '(world == 16 || world == 32) &&')
+    clock.write_text(text)
     aclnn = target / 'csrc/apis/aclnn.hpp'
     text = change(aclnn.read_text(), '#include <aclnnop/aclnn_gemm_syrk.h>\n', '')
     start = text.index('static void batched_syrk(')
@@ -88,7 +95,7 @@ def prepare(variant):
     aclnn.write_text(text)
     assert all(digest(target / name) == value for name, value in kernels.items())
     manifest.write_text(json.dumps(dict(original_revision=SENTINEL if variant == 'sentinel' else BASELINE,
-        tilexr=TILE_PIN, kernel_sha256=kernels, local_host_changes=['EP32 TileXR bridge guards', 'CANN921 batched_syrk unavailable'],
+        tilexr=TILE_PIN, kernel_sha256=kernels, local_host_changes=['EP32 TileXR bridge guards', 'EP32 borrowed clock mailbox guard', 'CANN921 batched_syrk unavailable'],
         test_mode='combine-only; no Dispatch traffic or GEMM compute'), indent=2))
     return target
 
