@@ -40,7 +40,44 @@ def case_medians(directory, suite, msprof=False, acl_p95=False):
     values = {field: median(times) for field, times in slowest.items()}
     if acl_p95:
         values["acl_p95_us"] = sorted(slowest["acl_us"])[18]
+        if msprof:
+            values["kernel_p95_us"] = sorted(slowest["kernel_us"])[18]
     return values
+
+
+def partial_msprof_report(base):
+    results = base / "results"
+    profile = results / "msprof-01"
+    state = json.loads((profile / "scheduler.json").read_text())
+    plan = json.loads((results / "plan.json").read_text())
+    suites = {cid: group["suite"] for group in plan for cid in group["cases"]}
+    if Counter(suites.values()) != EXPECTED:
+        raise ValueError("unexpected EP64 plan")
+    passed = state["passed"]
+    if len(set(passed)) != len(passed) or set(passed) != set(state["case_paths"]):
+        raise ValueError("msprof case paths and ledger disagree")
+    baseline = {}
+    for line in (results / "events.jsonl").read_text().splitlines():
+        event = json.loads(line)
+        if event["event"] == "case_pass" and event.get("clock_align") is True:
+            baseline[event["case"]] = Path(event["path"])
+    rows = []
+    for cid in passed:
+        suite = suites[cid]
+        directory = Path(state["case_paths"][cid]).resolve(strict=True)
+        if directory.name != cid or not directory.is_relative_to(profile.resolve()):
+            raise ValueError(f"unexpected msprof path for {cid}")
+        manifest = json.loads((directory.parent / "manifest.json").read_text())
+        if (manifest["warmup"], manifest["rounds"], manifest["clock_align"]) != (5,20,True):
+            raise ValueError(f"unexpected sampling parameters for {cid}")
+        current = case_medians(directory, suite, msprof=True, acl_p95=True)
+        original = case_medians(baseline[cid], suite, acl_p95=True)
+        ranks = 8 if suite in LOCAL else 64
+        rows.append(dict(case=cid, ranks=ranks, baseline_acl_us=original["acl_us"],
+                         baseline_acl_p95_us=original["acl_p95_us"], **current))
+    rev, binary = (base / "build.ok").read_text().split()
+    return dict(passed=len(rows), total=len(suites), revision=rev, binary_sha256=binary,
+                measured_rank_rounds=sum(row["ranks"]*20 for row in rows), cases=rows)
 
 
 def report(base, msprof=False, acl_cases=False):
@@ -125,8 +162,8 @@ def main():
             if "--args-file" in sys.argv else {})
     base = json.loads((SESSION / "build.json").read_text())["base"]
     with connect(endpoint) as jump:
-        rows = execute(jump, endpoint["nodes"][0], ["python3", "-B", "-", "--report", base,
-                       *(["--acl-cases"] if args.get("acl_cases") else [])],
+        options = ["--msprof-partial"] if args.get("msprof_partial") else ["--acl-cases"] if args.get("acl_cases") else []
+        rows = execute(jump, endpoint["nodes"][0], ["python3", "-B", "-", "--report", base, *options],
                        data=Path(__file__).read_bytes(), timeout=420)
     if len(rows) != 1:
         raise RuntimeError("missing campaign report")
@@ -136,7 +173,9 @@ def main():
 if __name__ == "__main__":
     if sys.argv[1:2] == ["--report"]:
         try:
-            print("T7 " + json.dumps(report(Path(sys.argv[2]), acl_cases="--acl-cases" in sys.argv[3:]), separators=(",", ":")))
+            base = Path(sys.argv[2])
+            data = partial_msprof_report(base) if "--msprof-partial" in sys.argv[3:] else report(base, acl_cases="--acl-cases" in sys.argv[3:])
+            print("T7 " + json.dumps(data, separators=(",", ":")))
         except (KeyError, OSError, ValueError) as error:
             print("T7 " + str(error)[:400])
             raise SystemExit(1)
