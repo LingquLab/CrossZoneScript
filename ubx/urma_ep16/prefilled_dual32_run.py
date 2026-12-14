@@ -63,7 +63,8 @@ for p in folder.glob('rank*.log'):
 if mem_arenas:out['mem_arenas']=sorted(mem_arenas,key=lambda v:v['rank'])
 if out['summary'] and out['summary'].get('rdma_payload_offset')==0:
  assert {v['rank'] for v in mem_arenas}==set(range(16)) and len(mem_arenas)==16,'missing MEM arena evidence'
- assert all(v['registration']==v['logical']+v['owner_offset'] and v['alignment']==2097152 and v['registration']%v['alignment']==0 and v['bytes']==276824064 and v['used_bytes']==138412032 for v in mem_arenas),'unexpected MEM layout'
+ used_bytes=276824064 if out['summary'].get('shared_receive_pool') else 138412032
+ assert all(v['registration']==v['logical']+v['owner_offset'] and v['alignment']==2097152 and v['registration']%v['alignment']==0 and v['bytes']==276824064 and v['used_bytes']==used_bytes for v in mem_arenas),'unexpected MEM layout'
 dual=[]
 for p in folder.glob('rank*.log'):
  for fields in re.findall(r'DUAL registration rank=(\d+) urma_base=(\d+) rdma_base=(\d+) urma_bytes=(\d+) rdma_bytes=(\d+) urma_offset=(\d+) urma_data_bytes=(\d+)',p.read_text(errors='replace')):
@@ -72,7 +73,9 @@ if dual:out['dual_registrations']=sorted(dual,key=lambda v:v['rank'])
 if out['summary'] and out['summary'].get('shared_registration'):
  assert len(dual)==16 and {v['rank'] for v in dual}==set(range(16)),'missing shared registration evidence'
  owners={v['rank']:v['registration'] for v in mem_arenas}
- assert all(v['urma_base']==v['rdma_base']==owners[v['rank']] and v['urma_bytes']==v['rdma_bytes']==276824064 and v['urma_offset']==138412032 and v['urma_data_bytes']==54525952 for v in dual),'shared registration mismatch'
+ shared_pool=out['summary'].get('shared_receive_pool',False)
+ urma_offset,urma_bytes=(0,276824064) if shared_pool else (138412032,54525952)
+ assert all(v['urma_base']==v['rdma_base']==owners[v['rank']] and v['urma_bytes']==v['rdma_bytes']==276824064 and v['urma_offset']==urma_offset and v['urma_data_bytes']==urma_bytes for v in dual),'shared registration mismatch'
 if out['summary']:assert sum(capacities.values())==512,'missing queue capacity evidence'
 out['artifacts']={}
 for name in ('ubx_prefilled_dual','ubx_prefilled_dual.o'):

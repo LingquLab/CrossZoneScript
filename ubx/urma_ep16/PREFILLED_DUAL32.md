@@ -80,3 +80,22 @@ This does not run real MEM forwarding or production dynamic WQE encoding.
 Use the same entry/revision/trial1. The collector requires16 DUAL records on
 success and checks URMA/RDMA base/length equality against the MEM owner records.
 No reboot, reset, fallback or automatic retry. Hardware validation is pending.
+
+## Production shared receive slots
+
+Candidate `73eef8d9733e1cb8369b549bff7398dae876cae6` removes transport-specific
+receive windows. Final slot index is `originalSource*4096+stableOrdinal`, with
+RDMA offset0 and URMA offset288. Mirror slots remain at256MiB+token*4096.
+The Host plans from the original fixture, preserves all prior per-core traffic,
+and validates the whole258MiB final/mirror pool, including empty slots.
+
+Same264MiB dual registration,32QP/4096 limit,40-core gate and61 rounds remain.
+Prepare computes the production source/destination offsets while retaining
+scalar prefilled WQE publication; Send/CQ paths are unchanged. Second-hop data
+is prefilled in a separate source bank beyond the full control flags, so this
+control still has no live forwarding or production receiver-ready checks.
+The worker now also receives the fixture path from the runner.
+
+Use the same entry with this revision and trial1. Collector checks shared-pool
+metadata and full-arena usage instead of the previous disjoint-window extents.
+CANN compilation and hardware validation are pending until EXEC completes.
