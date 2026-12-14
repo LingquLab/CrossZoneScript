@@ -1,4 +1,4 @@
-"""One-shot read-only NPU and NIC process occupancy on explicitly requested server79 or server184."""
+"""One-shot read-only NPU and NIC process occupancy on an explicitly requested UBX server."""
 import argparse
 import json
 from pathlib import Path
@@ -59,7 +59,7 @@ def main():
     supplied=parser.parse_args()
     args=json.loads(Path(supplied.args_file).read_text(encoding='utf-8')) if supplied.args_file else {}
     host=args.get('host','root@90.90.93.79')
-    assert host in ('root@90.90.93.79','root@90.90.93.184')
+    assert host in ('root@90.90.93.79','root@90.90.93.184','root@90.90.93.188')
     suffix=host.rsplit('.',1)[1]
     folder=Path(__file__).resolve().parent
     inventory={'version':1,'defaults':{'user':'root','devices':list(range(16)),
