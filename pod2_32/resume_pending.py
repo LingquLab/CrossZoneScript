@@ -64,7 +64,8 @@ with cf.ThreadPoolExecutor(max_workers=4) as pool:
 def main():
     preserve_interrupted()
     args = STAGE/'matrix01-args.json'
-    args.write_text(json.dumps(dict(phase='matrix', batch='matrix01', resume=True)), encoding='utf-8')
+    args.write_text(json.dumps(dict(phase='matrix', batch='matrix01', resume=True,
+        idle_timeout_seconds=3600, idle_interval_seconds=30)), encoding='utf-8')
     sys.argv = [str(Path(suite.__file__)), '--args-file', str(args)]
     diagnostics = io.StringIO()
     with contextlib.redirect_stderr(diagnostics):

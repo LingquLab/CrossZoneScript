@@ -44,15 +44,18 @@ def idle():
     return rows, all(row['exit_code']==0 and set(row['occupancy'].values())=={'idle'} for row in rows)
 
 
-def wait_idle():
-    deadline=time.monotonic()+120
+def wait_idle(timeout=120, interval=5, state_file=None):
+    deadline=time.monotonic()+timeout
     while True:
         rows,ready=idle()
+        if state_file is not None:
+            state_file.write_text(json.dumps(dict(checked_at=datetime.datetime.now(datetime.timezone.utc).isoformat(),
+                ready=ready,remaining_seconds=max(0,round(deadline-time.monotonic())),nodes=rows),indent=2))
         if ready or time.monotonic()>=deadline:
             return rows,ready
         if any(row['exit_code'] or 'unknown' in row.get('occupancy',{}).values() for row in rows):
             return rows,False
-        time.sleep(5)
+        time.sleep(min(interval,max(0,deadline-time.monotonic())))
 
 
 def main():
@@ -60,7 +63,10 @@ def main():
     parser.add_argument('--phase',choices=('smoke','matrix'),required=True)
     parser.add_argument('--batch',required=True)
     parser.add_argument('--resume',action='store_true')
+    parser.add_argument('--idle-timeout',type=int,default=120)
+    parser.add_argument('--idle-interval',type=int,default=5)
     args=parser.parse_args()
+    assert 1<=args.idle_timeout<=21600 and 1<=args.idle_interval<=60
     import re
     assert re.fullmatch('[a-z0-9.-]{1,32}',args.batch)
     report=ROOT/'reports'/args.batch
@@ -104,7 +110,7 @@ def main():
                         cases.append(summary)
                         print(json.dumps(dict(summary,reused=True)),flush=True)
                         continue
-                    states,ready=wait_idle()
+                    states,ready=wait_idle(args.idle_timeout,args.idle_interval,report/'idle-monitor.json')
                     (report/(name+'-idle.json')).write_text(json.dumps(states))
                     if not ready:
                         print(json.dumps(dict(stage='WAITING_FOR_IDLE',case=name,nodes=states)))

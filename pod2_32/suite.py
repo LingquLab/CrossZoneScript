@@ -14,10 +14,14 @@ def main():
     parser.add_argument('--args-file',type=Path)
     args=parser.parse_args()
     params=json.loads(args.args_file.read_text(encoding='utf-8')) if args.args_file else {}
-    assert set(params)<= {'phase','batch','resume'}
+    assert set(params)<= {'phase','batch','resume','idle_timeout_seconds','idle_interval_seconds'}
     phase=params.get('phase','smoke')
     batch=params.get('batch','smoke01')
     resume=params.get('resume',False)
+    idle_timeout=params.get('idle_timeout_seconds',120)
+    idle_interval=params.get('idle_interval_seconds',5)
+    assert isinstance(idle_timeout,int) and 1<=idle_timeout<=21600
+    assert isinstance(idle_interval,int) and 1<=idle_interval<=60
     assert isinstance(resume,bool)
     assert phase in ('smoke','matrix') and re.fullmatch('[a-z0-9.-]{1,32}',batch)
     stage=Path('D:/1-code/261209_mega/sentinel32-compare')
@@ -37,6 +41,7 @@ def main():
         r=sp.run([*base,'cat > /home/cyj/combine32-compare/recipe/suite.tar'],stdin=stream,capture_output=True,timeout=60)
     assert r.returncode==0,'BASTION_RECIPE_TRANSFER_FAILED'
     command='python3 /home/cyj/combine32-compare/recipe/controller.py --phase '+phase+' --batch '+batch
+    command+=' --idle-timeout '+str(idle_timeout)+' --idle-interval '+str(idle_interval)
     if resume:command+=' --resume'
     budget=3300 if phase=='smoke' else 27000
     relay=stage/(batch+'-relay.log')
