@@ -44,14 +44,20 @@ def idle():
     return rows, all(row['exit_code']==0 and set(row['occupancy'].values())=={'idle'} for row in rows)
 
 
-def wait_idle(timeout=120, interval=5, state_file=None):
+def wait_idle(timeout=120, interval=5, state_file=None, stable_seconds=0):
     deadline=time.monotonic()+timeout
+    ready_since=None
     while True:
-        rows,ready=idle()
+        rows,all_idle=idle()
+        now=time.monotonic()
+        ready_since=(now if ready_since is None else ready_since) if all_idle else None
+        stable_for=0 if ready_since is None else now-ready_since
+        ready=all_idle and stable_for>=stable_seconds
         if state_file is not None:
             state_file.write_text(json.dumps(dict(checked_at=datetime.datetime.now(datetime.timezone.utc).isoformat(),
-                ready=ready,remaining_seconds=max(0,round(deadline-time.monotonic())),nodes=rows),indent=2))
-        if ready or time.monotonic()>=deadline:
+                ready=ready,all_idle=all_idle,stable_seconds=round(stable_for),
+                remaining_seconds=max(0,round(deadline-now)),nodes=rows),indent=2))
+        if ready or now>=deadline:
             return rows,ready
         if any(row['exit_code'] or 'unknown' in row.get('occupancy',{}).values() for row in rows):
             return rows,False
@@ -65,8 +71,9 @@ def main():
     parser.add_argument('--resume',action='store_true')
     parser.add_argument('--idle-timeout',type=int,default=120)
     parser.add_argument('--idle-interval',type=int,default=5)
+    parser.add_argument('--idle-stable',type=int,default=0)
     args=parser.parse_args()
-    assert 1<=args.idle_timeout<=21600 and 1<=args.idle_interval<=60
+    assert 1<=args.idle_timeout<=21600 and 1<=args.idle_interval<=60 and 0<=args.idle_stable<=120
     import re
     assert re.fullmatch('[a-z0-9.-]{1,32}',args.batch)
     report=ROOT/'reports'/args.batch
@@ -110,7 +117,7 @@ def main():
                         cases.append(summary)
                         print(json.dumps(dict(summary,reused=True)),flush=True)
                         continue
-                    states,ready=wait_idle(args.idle_timeout,args.idle_interval,report/'idle-monitor.json')
+                    states,ready=wait_idle(args.idle_timeout,args.idle_interval,report/'idle-monitor.json',args.idle_stable)
                     (report/(name+'-idle.json')).write_text(json.dumps(states))
                     if not ready:
                         print(json.dumps(dict(stage='WAITING_FOR_IDLE',case=name,nodes=states)))

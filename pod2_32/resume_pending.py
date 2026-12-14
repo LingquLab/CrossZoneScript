@@ -15,7 +15,7 @@ OPTS = ['-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=yes', '-o', 'UpdateH
 ARCHIVE = r'''import datetime,json,os,pathlib,re
 root=pathlib.Path('/home/cyj/combine32-compare')
 assert re.fullmatch(r'pr3-32p-bs(64|128|256)-matrix01-(perf|profile)-(mte|urma)',settings['case'])
-assert settings['iteration']==19
+assert settings['iteration']==21
 case=root/settings['case']
 rank=node-65
 source=case/('node'+str(rank))
@@ -47,8 +47,8 @@ def preserve_interrupted():
     compile(ARCHIVE, '<preserve-task-owned-results>', 'exec')
     rows = [json.loads(line) for line in (STAGE/'matrix01-relay.log').read_text(encoding='utf-8').splitlines() if line.startswith('{')]
     failures = [row for row in rows if row.get('stage') in ('CASE_FAILED','WAITING_FOR_IDLE')]
-    assert len(failures)==1 and failures[0]['case']=='pr3-32p-bs256-matrix01-perf-mte', 'UNEXPECTED_INTERRUPTED_CASE'
-    settings = dict(case=failures[0]['case'],iteration=19)
+    assert len(failures)==1 and failures[0]['case']=='pr3-32p-bs256-matrix01-perf-urma', 'UNEXPECTED_INTERRUPTED_CASE'
+    settings = dict(case=failures[0]['case'],iteration=21)
     remote = 'import concurrent.futures as cf,json,subprocess as sp\nopts='+repr(OPTS)+'\nprogram='+repr(ARCHIVE)+'\nsettings='+repr(settings)+'\n'
     remote += '''def one(node):
  code='node='+str(node)+'\\nsettings='+repr(settings)+'\\n'+program
@@ -60,7 +60,7 @@ with cf.ThreadPoolExecutor(max_workers=4) as pool:
     compile(remote, '<bastion-preserve>', 'exec')
     ssh = shutil.which('ssh.exe') or shutil.which('ssh')
     result = sp.run([ssh, '-i', 'C:/Users/c00838614/.ssh/codex_tilexr_ep_demo_ed25519', '-p', '8120', *OPTS, 'root@7.221.134.132', 'python3 -c "import sys;exec(sys.stdin.read())"'], input=remote, capture_output=True, text=True, timeout=65)
-    (STAGE/'interrupted19-preserve.log').write_text(result.stdout+'\n'+result.stderr, encoding='utf-8')
+    (STAGE/'interrupted21-preserve.log').write_text(result.stdout+'\n'+result.stderr, encoding='utf-8')
     rows = [json.loads(line) for line in result.stdout.splitlines() if line.startswith('{')]
     for row in rows:
         print(json.dumps(row), flush=True)
@@ -71,7 +71,7 @@ def main():
     preserve_interrupted()
     args = STAGE/'matrix01-args.json'
     args.write_text(json.dumps(dict(phase='matrix', batch='matrix01', resume=True,
-        idle_timeout_seconds=3600, idle_interval_seconds=30)), encoding='utf-8')
+        idle_timeout_seconds=3600, idle_interval_seconds=15, idle_stable_seconds=30)), encoding='utf-8')
     sys.argv = [str(Path(suite.__file__)), '--args-file', str(args)]
     diagnostics = io.StringIO()
     with contextlib.redirect_stderr(diagnostics):
