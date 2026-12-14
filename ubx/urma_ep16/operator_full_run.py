@@ -27,6 +27,27 @@ def remote(host, command, payload=None, timeout=120):
                           input=payload, capture_output=True, timeout=timeout)
 
 
+SOURCE_QUERY = r'''import hashlib,json,pathlib,sys
+root,baseline=(pathlib.Path(p) for p in sys.argv[1:3])
+expected=set(json.loads(sys.argv[3]));changed=set();checked=0
+assert expected <= {'host/operator_full.cpp','include/ubx/operator_full_launch.h','include/ubx/operator_full_receiver.h','include/ubx/operator_head_wqe.h','include/ubx/operator_head_plan.h','kernel/operator_head.cpp','include/ubx/operator_full.h','include/ubx/operator_full_sync.h','kernel/dispatch.cpp','include/ubx/ep16_receiver_control.h','include/ubx/operator_full_trace.h'}
+for directory in ('kernel','include','host'):
+ left=baseline/'source/dispatch/dispatch-release'/directory
+ right=root/'source/dispatch/dispatch-release'/directory
+ before={str(p.relative_to(left)):hashlib.sha256(p.read_bytes()).hexdigest() for p in left.rglob('*') if p.is_file()}
+ after={str(p.relative_to(right)):hashlib.sha256(p.read_bytes()).hexdigest() for p in right.rglob('*') if p.is_file()}
+ assert before and after,'operator source unavailable: '+directory
+ changed.update(directory+'/'+p for p in before.keys()|after.keys() if before.get(p)!=after.get(p))
+ checked+=len(before)
+assert changed==expected,'unexpected operator source changes: '+str(sorted(changed^expected))
+(root/'operator-source-equivalence.json').write_text(json.dumps({'matches':not changed,
+ 'expected_changes_match':True,
+ 'kernel_sources_match':not any(p.startswith('kernel/') for p in changed),
+ 'kernel_and_device_headers_match':not any(p.startswith('kernel/') or (p.startswith('include/') and p!='include/ubx/operator_full_launch.h') for p in changed),
+ 'changed_paths':sorted(changed),'files':checked,'baseline':str(baseline)}))
+'''
+
+
 REMOTE = r'''set -eo pipefail
 root=$1
 operator_root=$2
@@ -49,25 +70,7 @@ test -r "$root/dispatch-build/ubx_operator_head.o"
 test ! -e "$root/operator-full-$trial"
 # Require the declared differences; all other operator files must match.
 python3 - "$root" "$operator_root" "$expected_changes" <<'SOURCES'
-import hashlib,json,pathlib,sys
-root,baseline=(pathlib.Path(p) for p in sys.argv[1:3])
-expected=set(json.loads(sys.argv[3]));changed=set();checked=0
-assert expected <= {'host/operator_full.cpp','include/ubx/operator_full_launch.h','include/ubx/operator_full_receiver.h','include/ubx/operator_head_wqe.h','include/ubx/operator_head_plan.h','kernel/operator_head.cpp','include/ubx/operator_full.h','include/ubx/operator_full_sync.h','kernel/dispatch.cpp','include/ubx/ep16_receiver_control.h','include/ubx/operator_full_trace.h'}
-for directory in ('kernel','include','host'):
- left=baseline/'source/dispatch/dispatch-release'/directory
- right=root/'source/dispatch/dispatch-release'/directory
- before={str(p.relative_to(left)):hashlib.sha256(p.read_bytes()).hexdigest() for p in left.rglob('*') if p.is_file()}
- after={str(p.relative_to(right)):hashlib.sha256(p.read_bytes()).hexdigest() for p in right.rglob('*') if p.is_file()}
- assert before and after,'operator source unavailable: '+directory
- changed.update(directory+'/'+p for p in before.keys()|after.keys() if before.get(p)!=after.get(p))
- checked+=len(before)
-assert changed==expected,'unexpected operator source changes: '+str(sorted(changed^expected))
-(root/'operator-source-equivalence.json').write_text(json.dumps({'matches':not changed,
- 'expected_changes_match':True,
- 'kernel_sources_match':not any(p.startswith('kernel/') for p in changed),
- 'kernel_and_device_headers_match':not any(p.startswith('kernel/') or (p.startswith('include/') and p!='include/ubx/operator_full_launch.h') for p in changed),
- 'changed_paths':sorted(changed),'files':checked,'baseline':str(baseline)}))
-SOURCES
+''' + SOURCE_QUERY + r'''SOURCES
 # NPU contexts and NIC resources can disappear at different times after calibration.
 # Keep the NIC guard, but wait for observed resource holders to drain before launch.
 python3 - "$root" "$trial" <<'NIC'

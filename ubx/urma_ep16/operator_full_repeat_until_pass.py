@@ -25,6 +25,9 @@ def main():
     stage=dict(args,operator_only=False,operator_test=True,qualification='',tail_diagnostics=False,sq_diagnostics=False)
     with Path(label+'-build.green.log').open('x',encoding='utf-8') as log,contextlib.redirect_stdout(log),contextlib.redirect_stderr(log):
         invoke(folder/'shared24/observer_stage.py',stage,label+'-build.args.json')
+    state['phase']='source-preflight';journal.write_text(json.dumps(state),encoding='utf-8')
+    with Path(label+'-source-check.green.log').open('x',encoding='utf-8') as log,contextlib.redirect_stdout(log),contextlib.redirect_stderr(log):
+        invoke(folder/'operator_full_source_check.py',args,label+'-source-check.args.json')
     state['phase']='running';journal.write_text(json.dumps(state),encoding='utf-8')
     for attempt in range(1,11):
         trial='trial'+str(bs*10000+quiet*100+attempt) if quiet else 'trial'+str(bs*100+attempt)
