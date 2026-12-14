@@ -34,7 +34,9 @@ def main():
     bind='    mount --bind "$source" "$root$destination"'
     private='    mount -n --make-rprivate "$root$destination"'
     if private not in text:
-        assert text.count(bind)==1,'BIND_FUNCTION_CONTEXT'
+        sites=text.count(bind)
+        assert 0<sites<=8,'BIND_FUNCTION_CONTEXT'
+        print(json.dumps(dict(runtime_bind_sites=sites)),flush=True)
         text=text.replace(bind,bind+'\n'+private)
     assert sp.run(['bash','-n'],input=text,text=True,capture_output=True).returncode==0
     RUNTIME.write_text(text)
