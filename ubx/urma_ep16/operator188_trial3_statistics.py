@@ -88,6 +88,42 @@ result=dict(read_only=True,trial='trial3',rounds='10..59',samples=800,
 print(json.dumps(result,separators=(',',':')))
 '''
 
+DEVICE_QUERY=QUERY.split('rows={};per_rank=[];pooled=[]')[0]+r'''
+def device_span(row):
+    begin=min(core['begin'] for core in row['cores'])
+    end=max(max(core['end'] for core in row['cores'] if core['core']>=32),
+            max(queue['cq_poll_end'] for queue in row['queues']))
+    return (end-begin)/1000
+rows={};pooled=[];per_rank=[]
+for rank in range(16):
+    records=[json.loads(line) for line in (folder/f'rank{rank}.jsonl').read_text().splitlines()]
+    assert [row['round'] for row in records]==list(range(61)) and all(row['verified'] for row in records)
+    rows[rank]=records
+    measured=records[10:60]
+    assert not any(row['trace_enabled'] for row in measured)
+    assert all(core['status']==0 for row in measured for core in row['cores'])
+    assert all(queue['status']==0 and queue['completed']==queue['producer'] for row in measured for queue in row['queues'])
+    values=[device_span(row) for row in measured];pooled.extend(values)
+    per_rank.append(dict(rank=rank,**stats(values)))
+maxima=[max(device_span(rows[rank][index]) for rank in range(16)) for index in range(10,60)]
+traced=[]
+for rank in range(16):
+    events=[json.loads(line) for line in (folder/f'rank{rank}.jsonl.trace.jsonl').read_text().splitlines()]
+    assert events and all(event['round']==60 for event in events)
+    ends=[event for event in events if event['meta']&65535==66]
+    assert len(ends)==56 and {event['core'] for event in ends}==set(range(56))
+    traced.append((max(event['tick'] for event in ends)-min(event['tick'] for event in events))/1000)
+out=dict(read_only=True,trial='trial3',metric='device_recorded_completion_span',measured_rounds='10..59',
+    formula='(max(last receiver end,last CQ poll end)-min(core begin))/1000',
+    scope='device GetSystemCycle marks only; no ACL events, sleep_at or barrier; excludes unrecorded sender drain and kernel epilogue',
+    rank_samples=stats(pooled),per_rank=per_rank,slowest_rank_per_round=stats(maxima),
+    thresholds={str(threshold):dict(samples=sum(value>=threshold for value in pooled),
+        fraction=sum(value>=threshold for value in pooled)/len(pooled)) for threshold in (150,200,300)},
+    traced_round60=dict(metric='earliest Begin to last RoundEnd; detailed trace overhead included; separate round',
+                       rank_samples=stats(traced)))
+print(json.dumps(out,separators=(',',':')))
+'''
+
 
 def main():
     parser=argparse.ArgumentParser();parser.add_argument('--args-file',required=True)
@@ -95,9 +131,12 @@ def main():
     assert args['host']=='root@90.90.93.188'
     remote=runpy.run_path(str(Path(__file__).with_name('operator_full_run.py')))['remote']
     tails=args.get('tails',False)
-    assert isinstance(tails,bool)
-    result=remote(args['host'],['python3','-I','-'],(TAIL_QUERY if tails else QUERY).encode(),timeout=90)
-    Path('server188-trial3-'+('tails' if tails else 'statistics')+'.green.log').write_bytes(result.stdout+result.stderr)
+    device_marks=args.get('device_marks',False)
+    assert isinstance(tails,bool) and isinstance(device_marks,bool) and not(tails and device_marks)
+    query=DEVICE_QUERY if device_marks else TAIL_QUERY if tails else QUERY
+    result=remote(args['host'],['python3','-I','-'],query.encode(),timeout=90)
+    label='device-marks' if device_marks else 'tails' if tails else 'statistics'
+    Path('server188-trial3-'+label+'.green.log').write_bytes(result.stdout+result.stderr)
     assert result.returncode==0,'saved measurement statistics unavailable'
     value=json.dumps(json.loads(result.stdout),separators=(',',':'))
     assert len(value.encode())<8000
