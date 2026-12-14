@@ -96,9 +96,13 @@ def main():
         x = case.buffer.x.view(torch.uint8).cpu().numpy().tobytes()
         sf = case.buffer.x_sf.view(torch.uint8).cpu().numpy().tobytes()
         def digest(blob): return hashlib.sha256(blob).hexdigest()
-        expected, received = [], []
+        expected, received, routed_expected = [], [], []
         for expert, count in enumerate(source_counts):
             peer = expert // 6
+            for slot in range(count):
+                token = routes[expert * layout['slots_per_expert'] + slot] // 6
+                assert 0 <= token < 1024
+                routed_expected.append([peer,digest(x[token*5120:(token+1)*5120] + sf[token*160:(token+1)*160])])
             if peer // 8 == rank // 8:
                 continue
             for first in range(0, count, 16):
@@ -124,8 +128,14 @@ def main():
                     chunk=descriptor >> 32,rows=n,epoch=int.from_bytes(blob[layout['commit_offset']:layout['commit_offset']+8],'little'),
                     prefix=prefix,expected_expert=rank*6+local_expert,
                     x_sha=digest(blob[32:32+n*5120]),sf_sha=digest(blob[32+n*5120:32+n*(5120+160)])))
+        # This balanced shape has6144routed rows, below the12288-row ring capacity.
+        # Compare row multisets so the legal row permutation does not affect the check.
+        routed_x = case.buffer.l1_acts[:6144].view(torch.uint8).cpu().numpy().tobytes()
+        routed_sf = case.buffer.l1_acts_sf[:6144].view(torch.uint8).cpu().numpy().tobytes()
+        routed_received = [digest(routed_x[row*5120:(row+1)*5120] + routed_sf[row*160:(row+1)*160]) for row in range(6144)]
         (directory/'packet_snapshot.json').write_text(json.dumps(dict(rank=rank,epoch=epoch,
-            expected=expected,received=received,after_kernel_completion=True),indent=2))
+            expected=expected,received=received,routed_expected=routed_expected,
+            routed_received=routed_received,after_kernel_completion=True),indent=2))
 
     stage("prepare_reference", pid=os.getpid(), libraries=loaded_communication_libraries)
     native = dg.SymmBuffer(group, 384, 1024, 6, 5120, 2304, num_shared_experts=1)
