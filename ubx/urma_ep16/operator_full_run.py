@@ -66,13 +66,23 @@ assert changed==expected,'unexpected operator source changes: '+str(sorted(chang
  'kernel_and_device_headers_match':not any(p.startswith('kernel/') or (p.startswith('include/') and p!='include/ubx/operator_full_launch.h') for p in changed),
  'changed_paths':sorted(changed),'files':checked,'baseline':str(baseline)}))
 SOURCES
-# The versioned NPU checker has just established idle devices; also reject live NIC contexts/QPs.
-python3 - <<'NIC'
-import json,subprocess
-for kind in ('ctx','qp'):
- r=subprocess.run(['rdma','-j','resource','show',kind],capture_output=True,text=True,timeout=15)
- assert r.returncode==0,'RDMA occupancy unknown: '+kind
- assert not [x for x in json.loads(r.stdout) if int(x.get('pid',0))>0 and str(x.get('ifname',x.get('dev','hrn5_'))).startswith('hrn5_')],'RDMA occupied: '+kind
+# NPU contexts and NIC resources can disappear at different times after calibration.
+# Keep the NIC guard, but wait for observed resource holders to drain before launch.
+python3 - "$root" "$trial" <<'NIC'
+import json,pathlib,subprocess,sys,time
+started=time.monotonic();deadline=started+120
+while True:
+ occupied={}
+ for kind in ('ctx','qp'):
+  r=subprocess.run(['rdma','-j','resource','show',kind],capture_output=True,text=True,timeout=15)
+  assert r.returncode==0,'RDMA occupancy unknown: '+kind
+  owners=sorted({int(x['pid']) for x in json.loads(r.stdout) if int(x.get('pid',0))>0 and str(x.get('ifname',x.get('dev','hrn5_'))).startswith('hrn5_')})
+  if owners:occupied[kind]=owners
+ if not occupied:break
+ assert time.monotonic()<deadline,'RDMA occupied after bounded wait: '+json.dumps(occupied)
+ time.sleep(2)
+receipt={'ready':True,'wait_seconds':round(time.monotonic()-started,3),'ctx_user_pids':[],'qp_user_pids':[]}
+(pathlib.Path(sys.argv[1])/('operator-full-'+sys.argv[2]+'-rdma-ready.json')).write_text(json.dumps(receipt))
 NIC
 profile_args=()
 if [ "$profile_mode" = core-total ]; then profile_args=(--profile-mode core-total); fi
@@ -93,6 +103,8 @@ python3 "$root/source/dispatch/dispatch-release/tests/hardware/run_operator_full
 QUERY = r'''import hashlib,json,pathlib,re,sys
 root=pathlib.Path(sys.argv[1]);trial=sys.argv[2];folder=root/('operator-full-'+trial)
 out={'evidence':str(folder),'summary':None}
+p=root/('operator-full-'+trial+'-rdma-ready.json')
+if p.is_file():out['rdma_ready']=json.loads(p.read_text())
 summary=folder/'summary.json'
 if summary.is_file():
  data=json.loads(summary.read_text());out['summary']={k:v for k,v in data.items() if k not in ('ranks','traces')}
