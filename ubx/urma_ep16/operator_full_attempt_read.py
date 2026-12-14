@@ -8,6 +8,16 @@ import runpy
 QUERY = r'''import collections,json,pathlib,re,sys
 root=pathlib.Path(sys.argv[1]);trial=sys.argv[2];output=root/('operator-full-'+trial);case=output/'groups4-bs512'
 result={'evidence':str(output),'read_only':True,'ranks':{}}
+receipt=root.parent/('operator-full-'+root.name.rsplit('-',1)[1]+'-'+trial+'-release.json')
+if receipt.is_file():
+ data=json.loads(receipt.read_text())
+ result['cleanup']={k:data.get(k) for k in ('ready','phase','configuration_changed')}
+ result['cleanup'].update(before_process_count=len(data.get('before',{}).get('processes',{})),
+                          after_process_count=len(data.get('after',{}).get('processes',{})),
+                          signaled_pids=sorted({row['pid'] for row in data.get('signals',[])}))
+calibration=root/('operator-full-'+trial+'-clock')/'clock-calibration'
+result['clock_model_count']=len(list(calibration.glob('local*.model')))
+
 for name in ('build-status.txt','build-revision','build-mode'):
  p=root/name
  if p.is_file():result[name]=p.read_text().strip()
