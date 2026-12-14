@@ -125,7 +125,9 @@ def main():
             if clock_sync:
                 state['phase'] = 'clock-calibration'
                 receipt.write_text(json.dumps(state), encoding='utf-8')
-                calibrated = remote(host, ['python3','-',root,trial],
+                calibrated = remote(host, ['bash','-c',
+                    'source /usr/local/Ascend/cann-9.3.0/set_env.sh && exec python3 - "$@"',
+                    'clock-calibration',root,trial],
                     (folder/'operator_clock_calibrate79.py').read_bytes(), timeout=250)
                 Path(prefix+'-calibration.green.log').write_bytes(calibrated.stdout+calibrated.stderr)
                 assert calibrated.returncode == 0, 'clock calibration failed'

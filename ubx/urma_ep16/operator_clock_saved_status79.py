@@ -8,7 +8,9 @@ import runpy
 parser=argparse.ArgumentParser();parser.add_argument('--args-file',required=True)
 args=json.loads(Path(parser.parse_args().args_file).read_text(encoding='utf-8'))
 assert args['host']=='root@90.90.93.79'
-prefix='server79-full-mixed-f58a9a00d281-trial1'
+trial=args.get('trial','trial1')
+assert re.fullmatch('trial[0-9]+',trial)
+prefix='server79-full-mixed-f58a9a00d281-'+trial
 path=Path(prefix+'.green.json')
 out=dict(saved_only=True,new_workload_launched=False,new_reboot_issued=False,receipt_exists=path.exists())
 if path.is_file():out['receipt']=json.loads(path.read_text(encoding='utf-8'))
@@ -46,6 +48,7 @@ for path in sorted(calibration.glob('local*.log')):
     out['calibration']['logs'][path.name]=dict(bytes=path.stat().st_size,messages=list(dict.fromkeys(hits))[-2:])
 print(json.dumps(out,separators=(',',':')))
 '''
+query=query.replace('trial1',trial)
 result=remote(args['host'],['python3','-I','-'],query.encode(),timeout=90)
 Path(prefix+'-recovery.green.log').write_bytes(result.stdout+result.stderr)
 assert result.returncode==0,'saved server state query failed'
