@@ -25,6 +25,19 @@ assert hashlib.sha256(Path(ready['extension']).read_bytes()).hexdigest()==EXTENS
 run=Path(RUN)
 assert not any((run/name).exists() for name in ('started.json','node-result.json','results')), 'Inspect prior run before resuming'
 payload=json.load(sys.stdin)
+if run.exists():
+ for name,body in payload.items():
+  assert name in ('benchmark.py','run-node.sh')
+  assert (run/name).is_file() and (run/name).read_text()==body,'Prepared script mismatch: '+name
+ manifest=json.loads((r/'runtime/runtime-manifest.json').read_text())
+ for name,expected in manifest['files'].items():
+  assert hashlib.sha256((r/'runtime'/name).read_bytes()).hexdigest()==expected,name
+ cache=r/'kernel64-01/jit'
+ assert len(list((run/'jit').rglob('.committed')))>=5
+ for source in cache.rglob('*'):
+  if source.is_file():assert hashlib.sha256(source.read_bytes()).digest()==hashlib.sha256((run/'jit'/source.relative_to(cache)).read_bytes()).digest(),'Prepared cache mismatch'
+ print(json.dumps(dict(prepared=True,reused=True,external_scratch=str(run.resolve()) if run.is_symlink() else None)))
+ sys.exit(0)
 small_disk=shutil.disk_usage(r).free<1024**3
 if small_disk:
  assert not (os.statvfs('/dev/shm').f_flag & os.ST_NOEXEC),'Shared-memory executable mapping unavailable'
@@ -65,10 +78,15 @@ def main():
     script = Path(__file__).with_name("continuous64_benchmark_843.py").read_text()
     payload = json.dumps({"benchmark.py": script, "run-node.sh": driver.RUNNER}).encode()
     with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
-        list(pool.map(lambda alias: driver.remote(alias, driver.bind(SETUP), alias + "-resume-setup", payload=payload), driver.HOSTS))
+        list(pool.map(lambda alias: driver.remote(alias, driver.bind(SETUP), alias + "-verified-setup", payload=payload), driver.HOSTS))
+    def occupancy_one(alias):
+        try:
+            return dict(alias=alias, **driver.remote(alias, driver.PROBE, alias + '-occupancy'))
+        except (AssertionError, OSError, subprocess.TimeoutExpired) as exc:
+            return dict(alias=alias,all_idle=False,state='unknown',probe_error=type(exc).__name__)
     for attempt in range(11):
         with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
-            occupancy = list(pool.map(lambda alias: dict(alias=alias, **driver.remote(alias, driver.PROBE, alias + "-occupancy")), driver.HOSTS))
+            occupancy = list(pool.map(occupancy_one, driver.HOSTS))
         (CONTROL / "occupancy.json").write_text(json.dumps(occupancy, indent=2))
         if all(row['all_idle'] for row in occupancy):
             break
