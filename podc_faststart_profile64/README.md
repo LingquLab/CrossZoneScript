@@ -20,3 +20,13 @@ Combine URMA v0。结果对比的是整个分支和后端配置，不是单独�
 取得离线通过结果后，才部署运行入口、预启动 64 个 CPU worker，并执行
 资源等待。每 10 秒复核、最多 30 分钟；八台锁和占用检查均通过后统一放行。
 正式运行禁止实际 JIT。所有源码、产物和运行日志与历史任务分开保存。
+
+运行入口 `run_bs256.py`、`run_bs512.py`、`run_bs1024.py` 分组执行；每组依次
+测试 faststart timer-off、m128 timer-off、faststart timer-on。每组资源等待
+共用 1800 秒预算，64 个 CPU worker 就绪后才开始计入等待时间。已完成组
+不重跑，失败组须先检查保存状态；任何 kernel 故障都会停止后续 case。
+打点组必须包含 64 份最终轮次 trace、timer protocol v11，以及实际观测到
+的非零 fast packet，才算取得已开启 fast-start 的原生打点。
+
+`check_runtime_cpu.py` 覆盖三 case 顺序、完成后不重放、kernel 故障停止、
+trace 及 fast packet 检查、进程清理和原生统计汇总。
