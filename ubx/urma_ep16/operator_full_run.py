@@ -38,6 +38,7 @@ expected_changes=$7
 clock_aligned=$8
 profile_mode=$9
 bs=${10-512}
+receiver_quiet_us=${11-0}
 source "$cann_env"
 export LD_LIBRARY_PATH="$root/dispatch-build:$root/runtime-install/lib:$root/runtime-install/lib64:$LD_LIBRARY_PATH"
 export TILEXR_UDMA_ROOTINFO_PATH="$rootinfo"
@@ -88,6 +89,7 @@ NIC
 profile_args=()
 if [ "$bs" != 512 ]; then profile_args+=(--bs "$bs"); fi
 if [ "$profile_mode" = core-total ]; then profile_args+=(--profile-mode core-total); fi
+if [ "$receiver_quiet_us" != 0 ]; then profile_args+=(--receiver-quiet-us "$receiver_quiet_us"); fi
 clock_args=()
 if [ "$clock_aligned" = true ]; then
  clock_args=(--clock-models "$root/operator-full-$trial-clock/clock-calibration"
@@ -168,11 +170,12 @@ def main():
         for key in ('cann_env','rootinfo','fixture'):
             assert str(args[key]).startswith('/') and '\n' not in args[key]
         bs=args.get('bs',512);assert bs in (32,64,128,256,512)
+        receiver_quiet_us=args.get('receiver_quiet_us',0);assert receiver_quiet_us in (0,10,20)
         profile_mode = args.get('profile_mode','standard')
         assert profile_mode in ('standard','core-total')
         expected = args.get('expected_operator_changes', [])
         assert isinstance(expected,list) and set(expected) <= {'host/operator_full.cpp','include/ubx/operator_full_launch.h','include/ubx/operator_full_receiver.h','include/ubx/operator_head_wqe.h','include/ubx/operator_head_plan.h','kernel/operator_head.cpp','include/ubx/operator_full.h','include/ubx/operator_full_sync.h','kernel/dispatch.cpp','include/ubx/ep16_receiver_control.h','include/ubx/operator_full_trace.h'}
-        command = ['bash','-s','--',root,operator_root,trial,args['cann_env'],args['rootinfo'],args['fixture'],json.dumps(expected),json.dumps(bool(args.get('clock_aligned',False))),profile_mode,str(bs)]
+        command = ['bash','-s','--',root,operator_root,trial,args['cann_env'],args['rootinfo'],args['fixture'],json.dumps(expected),json.dumps(bool(args.get('clock_aligned',False))),profile_mode,str(bs),str(receiver_quiet_us)]
         run = remote(host, command, REMOTE.encode(), timeout=2100)
         Path('operator-full-'+trial+'.green.log').write_bytes(run.stdout+run.stderr)
     saved = remote(host, ['python3','-',root,trial], QUERY.encode(), timeout=120)

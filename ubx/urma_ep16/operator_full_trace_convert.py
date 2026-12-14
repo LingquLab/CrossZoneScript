@@ -145,13 +145,14 @@ def write_trace(path, events, clock_metadata=None):
 def main():
     parser = argparse.ArgumentParser();parser.add_argument('--args-file', required=True)
     args = json.loads(Path(parser.parse_args().args_file).read_text(encoding='utf-8'))
+    receiver_quiet_us=args.get('receiver_quiet_us',0);assert receiver_quiet_us in (0,10,20)
     bs=args.get('bs',512);assert bs in (32,64,128,256,512)
     directory = Path(args['directory']);merged, ranks = [], []
     clock_metadata = None
     if args.get('clock_aligned',False):
         clock_metadata = [json.loads((directory/f'rank{rank}.jsonl.clock.json').read_text(encoding='utf-8'))
                           for rank in range(16)]
-        assert all(m.get('bs',512)==bs for m in clock_metadata), 'clock metadata BS mismatch'
+        assert all(m.get('bs',512)==bs and m.get('receiver_quiet_us',0)==receiver_quiet_us for m in clock_metadata), 'clock metadata BS/quiet mismatch'
         assert len({(m['round'],m['clock_target']) for m in clock_metadata}) == 1, 'trace attempts/targets differ'
     for rank in range(16):
         source = directory/f'rank{rank}.jsonl.trace.jsonl'

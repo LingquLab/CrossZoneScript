@@ -11,6 +11,9 @@ sq_diagnostics=${8-OFF}
 clock_source=${9-"$deps/clock-source"}
 clock_install=${10-"$deps/clock-install"}
 requested_cann_env=${11-}
+source_kind=${12-tilexr}
+runtime_revision=${13-"$revision"}
+[[ "$source_kind" = tilexr || "$source_kind" = ubx ]]
 [[ "$sq_diagnostics" = ON || "$sq_diagnostics" = OFF ]]
 [[ "$tail_diagnostics" = ON || "$tail_diagnostics" = OFF ]]
 exec 3>&1 >"$root/build.log" 2>&1
@@ -24,10 +27,22 @@ import sys,tarfile
 with tarfile.open(sys.argv[1]) as a:assert a.pax_headers['comment']==sys.argv[2]
 PY
 tar -xzf "$root/archives/source.tar.gz" -C "$root/source"
+runtime_source="$root/source"
+if [ "$source_kind" = ubx ]; then
+ runtime_source="$root/source/third_party/TileXR"
+ python3 - "$root/archives/runtime.tar.gz" "$runtime_revision" <<'RUNTIME_SOURCE'
+import sys,tarfile
+with tarfile.open(sys.argv[1]) as a:assert a.pax_headers['comment']==sys.argv[2]
+RUNTIME_SOURCE
+ mkdir -p "$runtime_source"
+ tar -xzf "$root/archives/runtime.tar.gz" -C "$runtime_source"
+fi
 for name in spdlog picojson; do
- mkdir -p "$root/source/3rdparty/$name"
- tar -xzf "$root/archives/$name.tar.gz" -C "$root/source/3rdparty/$name"
+ mkdir -p "$runtime_source/3rdparty/$name"
+ tar -xzf "$root/archives/$name.tar.gz" -C "$runtime_source/3rdparty/$name"
 done
+printf '%s\n' "$runtime_revision" > "$root/build-runtime-revision"
+printf '%s\n' "$source_kind" > "$root/build-source-kind"
 phase=prerequisites
 cann_env=
 for candidate in "$requested_cann_env" /usr/local/Ascend/cann-9.2.T101/set_env.sh /usr/local/Ascend/cann/set_env.sh /usr/local/Ascend/ascend-toolkit/set_env.sh /usr/local/Ascend/ascend-toolkit/latest/set_env.sh; do
@@ -44,7 +59,7 @@ if [ "$build_mode" = full ] || [ "$build_mode" = nda-probe ] || [ "$build_mode" 
  test -s "$clock_install/include/tilexr_straggler.h"
 fi
 phase=runtime-configure
-cmake -S "$root/source" -B "$root/runtime-build" -DCMAKE_BUILD_TYPE=Release \
+cmake -S "$runtime_source" -B "$root/runtime-build" -DCMAKE_BUILD_TYPE=Release \
  -DBUILD_TESTING=OFF -DTILEXR_BUILD_TESTS=OFF -DTILEXR_BUILD_UNITEST=OFF \
  -DTILEXR_BUILD_COLLECTIVES=OFF -DTILEXR_BUILD_EP=OFF -DTILEXR_BUILD_DIAGNOSTICS=OFF \
  -DCMAKE_INSTALL_PREFIX="$root/runtime-install"

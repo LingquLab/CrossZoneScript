@@ -127,5 +127,7 @@
   "196": "CountRelayReadBegin",
   "197": "CountRelayReadEnd",
   "198": "CountRelaySendBegin",
-  "199": "CountRelaySendEnd"
+  "199": "CountRelaySendEnd",
+  "200": "ReceiveQuietBegin",
+  "201": "ReceiveQuietEnd"
 }
