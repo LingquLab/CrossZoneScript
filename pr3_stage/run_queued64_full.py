@@ -11,6 +11,7 @@ import time
 
 from bootstrap_ports import adapt_controller as safe_bootstrap_controller
 from run_urma_stage_performance import STAGES, add_prelaunch_diagnostics
+from stage64_ports import PORT_SOURCE_COMMIT, PORT_TEST_SETUP
 
 CANDIDATE='718e93f0fdfb5ff2d759bb2463849f94593a6a0a'
 WORKER_SHA='bd90ee2726ef89a03720dd96750786df8573554ef2c034ec2ac526bca3606ac4'
@@ -69,6 +70,9 @@ def adapt_stage(controller,host):
     host=host.replace(check,"""assert record['allocation_capacity']==1024 and record['comparison_reference']['kind']
                         has_gmm='gmm' in CONFIG['stages']
                         assert (record['comparison_reference']['sha256'] is not None)==has_gmm""")
+    sources="        source='/run/pr3-ep32-build/source'\n"
+    assert host.count(sources)==1
+    host=host.replace(sources,sources+PORT_TEST_SETUP)
     return controller,host
 
 
@@ -118,8 +122,10 @@ def main():
     assert type(wait) is int and 120<=wait<=14400
     assert type(seconds) is int and 600<=seconds<=1800
     cutoff=config.get('stop_at_epoch')
-    require_runc=config.get('require_runc',False)
+    require_runc=config.get('require_runc',mode!='full')
     assert type(require_runc) is bool
+    if mode!='full':
+        assert require_runc,'64p阶段复用overview runc容器'
     started=int(time.time())
     if cutoff is not None:
         assert type(cutoff) is int and started+wait+seconds+390<cutoff,'64p窗口剩余时间不足'
@@ -155,6 +161,8 @@ def main():
         plan['stop_at_epoch']=cutoff
     if require_runc:
         plan['container_runtime']='runc'
+    if mode!='full' and transport!='mte':
+        plan['stage_tests_port_source_commit']=PORT_SOURCE_COMMIT
     (output/'queued64-plan.json').write_text(json.dumps(plan,indent=2)+'\n',encoding='utf-8')
     if config.get('preflight_only',False):
         print(json.dumps(dict(status='PASS',purpose='64p-queue-preflight',plan=plan,
@@ -205,6 +213,8 @@ def main():
             report['configuration'].update(dispatch='MTE' if 'dispatch' in STAGES[mode] else '-',
                 combine=transport if 'combine' in STAGES[mode] else '-',
                 timing_boundary='阶段准备、JIT、clock校准及校验在event外；C1/at-first/lead200000us')
+            if transport!='mte':
+                report['configuration']['stage_tests_port_source_commit']=PORT_SOURCE_COMMIT
         (output/'queued64-full-summary.json').write_text(json.dumps(report,indent=2)+'\n',encoding='utf-8')
         state.write_text(json.dumps(dict(stage='WINDOW_PASS',control_dir=report['control_dir'],timer_cases=timer_cases))+'\n',encoding='utf-8')
         # 完整端点及逐rank内容留在绿区；跨区仅返回每case统计和固定身份。
