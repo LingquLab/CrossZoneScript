@@ -11,11 +11,13 @@ import tarfile
 
 
 def main(recovery='clock'):
-    assert recovery in ('clock','cleanup')
+    assert recovery in ('clock','cleanup','runtime')
     stage=Path('D:/1-code/261209_mega/sentinel32-compare')
-    tag='clock32-repair' if recovery=='clock' else 'cleanup32-repair'
+    tag={'clock':'clock32-repair','cleanup':'cleanup32-repair','runtime':'runtime32-prepare'}[recovery]
     bundle=stage/(tag+'.tar')
-    files=('node_build.py','node_repair.py','cleanup_image.py') if recovery=='clock' else ('node_finish_cleanup.py','cleanup_image.py')
+    files={'clock':('node_build.py','node_repair.py','cleanup_image.py'),
+           'cleanup':('node_finish_cleanup.py','cleanup_image.py'),
+           'runtime':('node_prepare_runtime.py','cleanup_image.py')}[recovery]
     with tarfile.open(bundle,'w') as tar:
         for name in files:
             tar.add(Path(__file__).with_name(name),arcname=name)
@@ -26,7 +28,7 @@ def main(recovery='clock'):
     with bundle.open('rb') as stream:
         transfer=sp.run([*base,'cat > /home/cyj/combine32-compare/recipe/'+tag+'.tar'],stdin=stream,capture_output=True,timeout=60)
     assert transfer.returncode==0,'REPAIR_RELAY_TRANSFER_FAILED'
-    entry='node_repair.py' if recovery=='clock' else 'node_finish_cleanup.py'
+    entry={'clock':'node_repair.py','cleanup':'node_finish_cleanup.py','runtime':'node_prepare_runtime.py'}[recovery]
     command='python3 -c '+shlex.quote(extract)+' && python3 /home/cyj/combine32-compare/recipe/'+entry
     remote='import concurrent.futures as cf,json,pathlib,subprocess as sp\nopts='+repr(opts)+'\ncommand='+repr(command)+'\ntag='+repr(tag)+'\n'
     remote+='''def one(n):
@@ -42,7 +44,7 @@ print(json.dumps(rows))
 raise SystemExit(0 if all(row['exit_code']==0 for row in rows) else 1)
 '''
     result=sp.run([*base,'python3 -c "import sys;exec(sys.stdin.read())"'],input=remote,capture_output=True,text=True,timeout=1420)
-    (stage/('clock32-repair.log' if recovery=='clock' else 'cleanup32-repair.log')).write_text(result.stdout+'\n'+result.stderr,encoding='utf-8')
+    (stage/(tag+'.log')).write_text(result.stdout+'\n'+result.stderr,encoding='utf-8')
     rows=json.JSONDecoder().raw_decode(result.stdout.lstrip())[0]
     for row in rows:
         print(json.dumps(row,separators=(',',':')),flush=True)
@@ -51,6 +53,9 @@ raise SystemExit(0 if all(row['exit_code']==0 for row in rows) else 1)
             if row['exit_code']:
                 print('NODE_REPAIR_FAILURE',row['node'],'; '.join(row.get('evidence',[])[-2:])[:600],file=sys.stderr)
         return result.returncode
+    if recovery=='runtime':
+        import matrix
+        return matrix.main()
     batch='smoke02' if recovery=='clock' else 'smoke03'
     args=stage/(batch+'-args.json')
     args.write_text(json.dumps(dict(phase='smoke',batch=batch)),encoding='utf-8')
