@@ -161,7 +161,7 @@ class Measured:
                         self.ids.remove(cid)
 
 
-def run_piece(suite, ids, attempt, number, config, state):
+def run_piece(suite, ids, attempt, number, config, state, *, pipeline=False):
     folder=attempt/"bench"
     selection=attempt/"selection.json"
     save(selection,ids)
@@ -174,6 +174,8 @@ def run_piece(suite, ids, attempt, number, config, state):
     if suite in CLUSTER:
         cmd += ["--cycles-per-us","1000","--git-revision",REV,"--driver-version",config["driver"],"--cann-version","9.2.0"]
     env = os.environ.copy()
+    if pipeline:
+        env["TILEXR_MSPROF_PIPELINE"] = "1"
     clock_env = {}
     if suite in DISTRIBUTED:
         clock_env["TILEXR_CLOCK_DRIFT_WINDOW_US"] = "2000000"
@@ -187,7 +189,7 @@ def run_piece(suite, ids, attempt, number, config, state):
         try:
             while worker.poll() is None:
                 monitor.read(folder)
-                time.sleep(2)
+                time.sleep(0.2 if pipeline else 2)
         finally:
             if worker.poll() is None:
                 os.killpg(worker.pid,signal.SIGTERM)
@@ -226,7 +228,8 @@ def run_piece(suite, ids, attempt, number, config, state):
     save(attempt/"outcome.json", outcome)
     if not MSPROF_RUN and suite in CLUSTER and worker.returncode:
         paths.update(recover(BASE, attempt.parent, suite, [cid for cid in ids if cid not in paths]))
-    record_passes(state, number, paths)
+    if not pipeline:
+        record_passes(state, number, paths)
     new = list(paths)
     ok=worker.returncode==0 and len(new)==len(ids)
     outcome.update(validated=new, collection_error=bool(collection_error))
@@ -236,6 +239,8 @@ def run_piece(suite, ids, attempt, number, config, state):
         event(kind,batch=number,suite=suite,rc=worker.returncode,
               rank_exits=codes,validated=len(new),pending=[cid for cid in ids if cid not in new],
               error=reasons,path=str(attempt))
+    if pipeline:
+        return ok, killed, paths
     return ok,killed,collection_error
 
 

@@ -1,5 +1,6 @@
 """Run the pinned suite with an exact selection of cases and capture local rank exit codes."""
 import json
+import os
 from pathlib import Path
 import runpy
 import shlex
@@ -18,6 +19,15 @@ def main():
     if timeout_option not in options:
         options.extend([timeout_option, "7200"])
     out = Path(options[options.index("--output")+1])
+    if os.environ.get("TILEXR_MSPROF_PIPELINE") == "1":
+        from msprof_pipeline import mark_validation
+        mark_validation(src, suite, ids, options, out.parent)
+    elif os.environ.get("TILEXR_CAMPAIGN_TIMING") == "msprof":
+        gate = Path(__file__).with_name("pipeline-handoff.request")
+        if gate.exists():
+            from msprof_pipeline import handoff
+            if handoff(gate, out.parent):
+                return
     checkpoints = {}
     if "--dry-run" not in options and "--msprof" not in options:
         from checkpoint import recover, attach

@@ -18,7 +18,8 @@ def processes(base, root):
             if not argv[0]:
                 continue
             kind = Path(os.fsdecode(argv[0])).name
-            if kind.startswith("python") and os.fsencode(root / "controller/campaign.py") in argv:
+            if kind.startswith("python") and any(os.fsencode(root / "controller" / name) in argv
+                                                 for name in ("campaign.py","msprof_pipeline.py")):
                 found["scheduler"] += 1
             elif argv[0] == binary:
                 found["benchmark"] += 1
@@ -52,6 +53,32 @@ def snapshot(base, leader):
         with event_path.open("rb") as stream:
             events = [json.loads(line) for line in stream if line.endswith(b"\n")]
     started = next((row for row in reversed(events) if row["event"] == "started"), {})
+    pipeline = next((row for row in reversed(events) if row["event"] == "pipeline_started"), {})
+    if pipeline:
+        result["batch_size"] = pipeline["batch_size"]
+        result["verified_at_switch"] = pipeline["verified"]
+        result["devices_acquired"] = sum(row["event"] == "batch_acquired" for row in events)
+        result["devices_released"] = sum(row["event"] == "devices_released" for row in events)
+    timings = []
+    wait = start = None
+    for row in events:
+        if row["event"] == "pipeline_started":
+            break
+        if row["event"] == "waiting_idle":
+            wait = row["unix"]
+        elif row["event"] == "started":
+            start = row["unix"]
+        elif row["event"] == "case_pass" and start is not None and wait is not None:
+            path = Path(row["path"])
+            if path.is_relative_to(root) and path.name == row["case"]:
+                exports = [csv.stat().st_mtime for pat in ("op_summary*.csv","kernel_details*.csv")
+                           for csv in path.rglob(pat)]
+                timings.append({"case":row["case"],"wait_idle_s":start-wait,
+                                "start_to_pass_s":row["unix"]-start,
+                                "last_csv_to_pass_s":round(row["unix"]-max(exports),1) if exports else None})
+            start = wait = None
+    if timings:
+        result["serial_case_timings"] = timings[-6:]
     result.update(verified=len(set(state.get("passed", []))), ledger_exists=bool(state),
                   lock_held=locked, active_batch=state.get("active"),
                   installed_files=len(list((root / "controller").glob("*.py"))),

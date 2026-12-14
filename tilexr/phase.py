@@ -31,7 +31,7 @@ while True:
 """
 
 
-def main(retest_case=None, msprof=False):
+def main(retest_case=None, msprof=False, pipeline=False):
     args, nodes = inputs()
     info = json.loads((SESSION/"build.json").read_text())
     if info["revision"] != REV or info["shared_nodes"] != 8:
@@ -58,6 +58,9 @@ def main(retest_case=None, msprof=False):
                 execute(jump, nodes[0], ["mkdir", "-p", scripts])
                 files.remove("mpi_rank.py")
                 files.append("campaign_report.py")
+                if pipeline:
+                    files.insert(0,"msprof_pipeline.py")
+                    files.insert(0,"batch_devices.py")
             for name in files:
                 execute(jump,nodes[0],["bash","-c",'set -e; cd "$1"; tmp=$(mktemp .install.XXXXXXXX); cat > "$tmp"; mv "$tmp" "$2"',"tilexr",scripts,name],data=(HERE/name).read_bytes())
             runner = r'''set -eo pipefail
@@ -69,6 +72,8 @@ export PATH="/usr/local/mpi/bin:$PATH" LD_LIBRARY_PATH="/usr/local/mpi/lib:$LD_L
 if [[ ${TILEXR_CAMPAIGN_TIMING:-} != msprof ]]; then chmod 700 mpi_rank.py; fi
 exec python3 -u "$@"'''
             script = "campaign.py" if campaign else "local_run.py"
+            if pipeline:
+                script = "msprof_pipeline.py"
             selection = ["--retest-case", retest_case] if campaign and retest_case else suites
             budget = 7 * 86400 if msprof else 85400
             env = ["env","TILEXR_CAMPAIGN_TIMING=msprof"] if msprof else []
