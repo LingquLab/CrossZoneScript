@@ -39,6 +39,21 @@ def main():
     exec(files['constants.py'], module.__dict__)
     assert module.COMMITS == config.COMMITS
     assert module.ARTIFACTS == {branch: config.ROOT + '/' + branch for branch in config.COMMITS}
+    builder = types.ModuleType('generated_builder')
+    # Load only the manifest check; other functions need the protected build environment.
+    parsed = ast.parse(files['build_server.py'])
+    function = next(node for node in parsed.body if isinstance(node, ast.FunctionDef) and node.name == 'require_manifest')
+    builder.COMMITS = config.COMMITS
+    exec(compile(ast.Module(body=[function], type_ignores=[]), '<manifest-check>', 'exec'), builder.__dict__)
+    builder.require_manifest(dict(commit=config.COMMITS['m128'], files={}), 'm128')
+    builder.require_manifest(dict(commit=config.COMMITS['faststart'], source_modified=False, source_patch=None), 'faststart')
+    for invalid in [dict(commit='wrong'), dict(commit=config.COMMITS['m128'], source_modified=True), dict(commit=config.COMMITS['m128'], source_patch='patch')]:
+        try:
+            builder.require_manifest(invalid, 'm128')
+        except AssertionError:
+            pass
+        else:
+            raise AssertionError('Invalid source manifest accepted')
     # Storage rejection must precede transfers in the actual generated deployment helper.
     with tempfile.TemporaryDirectory() as directory:
         path = Path(directory) / 'prepare_bastion.py'

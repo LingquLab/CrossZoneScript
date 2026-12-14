@@ -21,6 +21,12 @@ def sha(path):
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
 
 
+def require_manifest(manifest, branch):
+    assert manifest['commit'] == COMMITS[branch]
+    assert manifest.get('source_modified', False) is False
+    assert manifest.get('source_patch') is None
+
+
 def main():
     records = []
     for branch in COMMITS:
@@ -36,7 +42,7 @@ def main():
                 if branch == 'm128':
                     original = Path(BASELINE_ARTIFACTS)
                     old = json.loads((original / 'snapshot/source-manifest.json').read_text())
-                    assert old['commit'] == COMMITS[branch] and not old['source_modified'] and old['source_patch'] is None
+                    require_manifest(old, branch)
                     shutil.copytree(original / 'snapshot', snapshot, ignore=shutil.ignore_patterns('build', '__pycache__'))
                     ready = json.loads((original / 'jit/prepared.json').read_text())
                     assert sha(next((snapshot / 'deep_gemm').glob('_C*.so'))) == ready['extension_sha256']
@@ -51,7 +57,7 @@ def main():
                     with tarfile.open(ROOT / 'faststart-source.tar.gz') as archive:
                         archive.extractall(snapshot, filter='data')
             manifest = json.loads((snapshot / 'source-manifest.json').read_text())
-            assert manifest['commit'] == COMMITS[branch] and not manifest['source_modified'] and manifest['source_patch'] is None
+            require_manifest(manifest, branch)
             for name, digest in manifest['files'].items():
                 assert sha(snapshot / name) == digest, name
             if branch == 'faststart':
