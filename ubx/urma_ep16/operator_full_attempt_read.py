@@ -17,6 +17,8 @@ if receipt.is_file():
                           signaled_pids=sorted({row['pid'] for row in data.get('signals',[])}))
 calibration=root/('operator-full-'+trial+'-clock')/'clock-calibration'
 result['clock_model_count']=len(list(calibration.glob('local*.model')))
+p=root/('operator-full-'+trial+'-rdma-ready.json')
+if p.is_file():result['rdma_ready']=json.loads(p.read_text())
 
 for name in ('build-status.txt','build-revision','build-mode'):
  p=root/name
@@ -69,7 +71,19 @@ def main():
     result=remote(args['host'],['python3','-','/root/ubx-ep16-urma-'+args['revision'][:12],args['trial']],QUERY.encode(),timeout=120)
     Path('operator-full-attempt-read.green.log').write_bytes(result.stdout+result.stderr)
     assert result.returncode==0,'retained evidence read failed; local log retained'
-    print(result.stdout.decode().strip())
+    evidence=json.loads(result.stdout)
+    report=Path('operator-full-'+args['revision'][:12]+'-'+args['trial']+'.green.json')
+    if report.is_file():
+        saved=json.loads(report.read_text(encoding='utf-8'))
+        evidence['green_launch']={k:saved.get(k) for k in ('launch_error','remote_exit','logs','trace_count')}
+    value=json.dumps(evidence,separators=(',',':'));assert len(value.encode())<19000
+    print(value,flush=True)
+    if args.get('inspect_rdma_owners',False):
+        module=runpy.run_path(str(Path(__file__).with_name('operator_full_rdma_owners.py')))
+        owners=remote(args['host'],['python3','-'],module['QUERY'].encode(),timeout=80)
+        Path('operator-full-diagnose-rdma.green.log').write_bytes(owners.stdout+owners.stderr)
+        assert owners.returncode==0,'RDMA owner read failed; log retained'
+        print(owners.stdout.decode().strip())
 
 
 if __name__=='__main__':
