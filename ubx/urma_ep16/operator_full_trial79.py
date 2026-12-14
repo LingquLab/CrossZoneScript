@@ -18,6 +18,7 @@ root=$1
 trial=$2
 revision=$3
 urma_only=$4
+clock_sync=$5
 source /usr/local/Ascend/cann-9.3.0/set_env.sh
 export LD_LIBRARY_PATH="$root/dispatch-build:$root/runtime-install/lib:$root/runtime-install/lib64:$LD_LIBRARY_PATH"
 export TILEXR_UDMA_ROOTINFO_PATH=/root/ubx-ep16-urma-79-topology/same_zone_across_4p-rootinfo.json
@@ -46,11 +47,30 @@ if [ "$urma_only" = 0 ]; then
  test -r "$root/dispatch-build/ubx_dispatch_round_barrier.o"
  barrier=(--barrier-kernel "$root/dispatch-build/ubx_dispatch_round_barrier.o")
 fi
+clock=()
+if [ "$clock_sync" = 1 ]; then
+ clock=(--clock-models "$root/operator-full-$trial-calibration/clock-calibration" --clock-kernel "$root/clock-build/ubx_clock_wait.o")
+fi
 python3 "$root/source/dispatch/dispatch-release/tests/hardware/run_operator_full.py" \
  --worker "$root/dispatch-build/ubx_operator_full_test" \
  --kernel "$root/dispatch-build/ubx_operator_head.o" --fixture "$fixture" \
- --output "$root/operator-full-$trial" --timeout 1800 "${barrier[@]}" \
+ --output "$root/operator-full-$trial" --timeout 1800 "${barrier[@]}" "${clock[@]}" \
  > "$root/operator-full-$trial-run.log" 2>&1
+'''
+
+CLOCK_METADATA = r'''
+models={};targets=[]
+for rank in range(16):
+    path=folder/'groups4-bs512'/f'rank{rank}.jsonl'
+    if not path.is_file() or not path.stat().st_size:continue
+    row=json.loads(path.read_text().splitlines()[-1])
+    if row.get('clock_aligned'):
+        models[str(rank)]=row['clock_model'];targets.append(row['clock_target'])
+out['clock_metadata']={}
+if len(models)==16 and len(set(targets))==1:
+    out['clock_metadata']=dict(clock_models=models,clock_target=targets[0])
+assert not out['trace_count'] or (len(models)==16 and len(set(targets))==1),'trace clock metadata incomplete or targets differ'
+print(json.dumps(out,separators=(',',':')))
 '''
 
 
@@ -63,13 +83,15 @@ def main():
     assert re.fullmatch('[0-9a-f]{40}', revision) and re.fullmatch('trial[0-9]+', trial)
     urma_only = args['urma_only']
     assert isinstance(urma_only, bool) and not args.get('reboot_before_test', False)
+    clock_sync = args.get('clock_sync', False)
+    assert isinstance(clock_sync, bool) and not (clock_sync and urma_only)
     directory = Path(args['directory'])
     folder = Path(__file__).resolve().parent
     prefix = 'server79-'+('urma-only-' if urma_only else 'full-mixed-')+revision[:12]+'-'+trial
     receipt = Path(prefix+'.green.json')
     assert not receipt.exists() and not directory.exists(), 'saved state exists; inspect without replay'
     state = dict(host=host, revision=revision, trial=trial, reboot=False, workload_launched=False,
-                 phase='build', validation_passed=False, urma_only=urma_only)
+                 phase='build', validation_passed=False, urma_only=urma_only, clock_sync=clock_sync)
     receipt.write_text(json.dumps(state), encoding='utf-8')
     namespace = runpy.run_path(str(folder/'operator_full_run.py'))
     remote = namespace['remote']
@@ -83,6 +105,13 @@ def main():
                          tail_diagnostics=False, sq_diagnostics=False)
             invoke(folder/'shared24/observer_stage.py', stage, prefix+'-stage.args.json')
             state['built'] = True
+            if clock_sync:
+                state['phase'] = 'clock-build'
+                built = remote(host, ['bash','-s','--',root],
+                    (folder/'operator_clock_build79.sh').read_bytes().replace(b'\r\n',b'\n'), timeout=900)
+                Path(prefix+'-clock-build.green.log').write_bytes(built.stdout+built.stderr)
+                assert built.returncode == 0, 'clock tools build or baseline identity check failed'
+                state['clock_build'] = json.loads(built.stdout)
             state['phase'] = 'occupancy'
             inventory = dict(version=1, defaults=dict(user='root', devices=list(range(16)),
                              probe_timeout_seconds=30), environments=[dict(name='server79', host='90.90.93.79')])
@@ -93,18 +122,33 @@ def main():
             Path(prefix+'-idle.green.json').write_bytes(checked.stdout)
             assert checked.returncode == 0 and json.loads(checked.stdout)['safe_to_use'], 'NPU busy or unknown'
             state['npu_idle'] = True
+            if clock_sync:
+                state['phase'] = 'clock-calibration'
+                receipt.write_text(json.dumps(state), encoding='utf-8')
+                calibrated = remote(host, ['python3','-',root,trial],
+                    (folder/'operator_clock_calibrate79.py').read_bytes(), timeout=250)
+                Path(prefix+'-calibration.green.log').write_bytes(calibrated.stdout+calibrated.stderr)
+                assert calibrated.returncode == 0, 'clock calibration failed'
+                state['clock_calibration'] = json.loads(calibrated.stdout)
+                checked = subprocess.run([sys.executable, str(folder/'npu_status_check.py'), str(env_file),
+                    '--wait-timeout', '120', '--interval', '5'], capture_output=True, timeout=150)
+                Path(prefix+'-post-calibration-idle.green.json').write_bytes(checked.stdout)
+                assert checked.returncode == 0 and json.loads(checked.stdout)['safe_to_use'], 'NPU busy or unknown after calibration'
             state['phase'] = 'test'
             receipt.write_text(json.dumps(state), encoding='utf-8')
             state['workload_launched'] = None  # SSH interruption cannot prove whether launch occurred.
-            result = remote(host, ['bash','-s','--',root,trial,revision,str(int(urma_only))], RUN.encode(), timeout=2100)
+            result = remote(host, ['bash','-s','--',root,trial,revision,str(int(urma_only)),str(int(clock_sync))], RUN.encode(), timeout=2100)
             Path(prefix+'-remote.green.log').write_bytes(result.stdout+result.stderr)
             state['remote_exit'] = result.returncode
-            query = remote(host, ['python3','-',root,trial], namespace['QUERY'].encode(), timeout=120)
+            query_script = namespace['QUERY']
+            if clock_sync:
+                query_script = query_script.replace("print(json.dumps(out,separators=(',',':')))", CLOCK_METADATA)
+            query = remote(host, ['python3','-',root,trial], query_script.encode(), timeout=120)
             Path(prefix+'-saved.green.log').write_bytes(query.stdout+query.stderr)
             assert query.returncode == 0, 'saved evidence read failed'
             saved = json.loads(query.stdout)
             Path(prefix+'-run.green.json').write_text(json.dumps(saved), encoding='utf-8')
-            state['run'] = {k:v for k,v in saved.items() if k not in ('round_records','trace_records')}
+            state['run'] = {k:v for k,v in saved.items() if k not in ('round_records','trace_records','clock_metadata')}
             state['workload_launched'] = bool(saved['round_records'] or saved['logs'])
             state['round_record_counts'] = sorted(set(saved['round_records'].values()))
             summary = saved['summary'] or {}
@@ -115,10 +159,21 @@ def main():
                 and summary.get('rdma_qps_per_rank') == (0 if urma_only else 32)
                 and summary.get('measured_rounds') == 50 and state['round_record_counts'] == [61]
                 and len(saved['round_records']) == 32 and saved['trace_count'] == 16)
+            if clock_sync:
+                alignment = summary.get('clock_alignment', {})
+                state['clock_alignment'] = alignment
+                state['metrics'] = {key:value for key,value in summary.get('aggregate', {}).items()
+                    if key in ('full_elapsed_us','round_barrier_us','head_last_doorbell_us',
+                               'urma_doorbell_to_cq_us','rdma_doorbell_to_cq_us','receiver_output_complete_us')}
+                state['validation_passed'] &= (alignment.get('enabled') is True
+                    and alignment.get('shared_targets_verified') == 61 and alignment.get('missed_targets') == 0)
             if saved['trace_count']:
                 state['phase'] = 'trace'
                 invoke(folder/'operator_full_trace_download.py', args, prefix+'-download.args.json')
-                invoke(folder/'operator_full_trace_convert.py', args, prefix+'-convert.args.json')
+                convert_args = dict(args)
+                if clock_sync:
+                    convert_args.update(saved['clock_metadata'])
+                invoke(folder/'operator_full_trace_convert.py', convert_args, prefix+'-convert.args.json')
                 finalize = runpy.run_path(str(folder/'operator_full_server79.py'))['finalize']
                 state['trace'] = finalize(directory, host, revision, trial, remote)
             code = 0 if state['validation_passed'] else 10

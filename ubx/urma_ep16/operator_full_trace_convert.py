@@ -5,6 +5,7 @@ rank independently. Conversion reads local files only and performs no checksum.
 """
 import argparse
 from collections import defaultdict
+from decimal import Decimal, localcontext
 import json
 from pathlib import Path
 import re
@@ -37,13 +38,22 @@ PAIRS += [(IDS[a], IDS[b], name) for a, b, name in (
     ('CountPublishBegin','CountPublishIssued','count_publish_issue'))]
 
 
-def convert_rank(path, rank, urma_only=False):
+def convert_rank(path, rank, urma_only=False, clock_model=None, clock_target=None):
     rows = [json.loads(line) for line in path.read_text(encoding='utf-8').splitlines() if line.strip()]
     if not rows:
         return [], {'rank': rank, 'cores': 0, 'events': 0, 'partial': True}
     origin = min(row['tick'] for row in rows)
+    def position(tick):
+        if clock_model is None:
+            return (tick-origin)/1000
+        with localcontext() as context:
+            context.prec = 40
+            value = Decimal(tick)
+            corrected = value+Decimal(str(clock_model['offset']))+Decimal(str(clock_model['rate']))*(value-clock_model['anchor'])
+            return float((corrected-clock_target)/1000)
+    clock_name = 'common calibrated target' if clock_model else 'independent origin'
     events = [dict(ph='M', name='process_name', pid=rank, tid=0,
-                   args={'name': f'rank {rank} / independent origin'})]
+                   args={'name': f'rank {rank} / {clock_name}'})]
     by_core = defaultdict(list)
     for raw in rows:
         row = dict(raw, stage=raw['meta'] & 0xffff,
@@ -68,12 +78,12 @@ def convert_rank(path, rank, urma_only=False):
             if last['tick'] < first['tick']:
                 raise ValueError('negative trace interval')
             events.append(dict(ph='X', name=name, cat=role, pid=rank, tid=track,
-                ts=(first['tick']-origin)/1000, dur=(last['tick']-first['tick'])/1000,
+                ts=position(first['tick']), dur=position(last['tick'])-position(first['tick']),
                 args=dict(common, begin_aux=first['aux'], begin_amount=first['amount'],
                           end_aux=last['aux'], end_amount=last['amount'], **args)))
         for point in points:
             events.append(dict(ph='i', s='t', name=label(NAMES.get(point['stage'], f"stage_{point['stage']}")),
-                cat=role, pid=rank, tid=core, ts=(point['tick']-origin)/1000,
+                cat=role, pid=rank, tid=core, ts=position(point['tick']),
                 args=dict(common, round=point['round'], index=point['index'], stage=point['stage'],
                           aux=point['aux'], amount=point['amount'], raw_tick=point['tick'], raw_meta=point['meta'])))
         for begin, end, name in pairs:
@@ -97,7 +107,7 @@ def convert_rank(path, rank, urma_only=False):
                     track = 128+core*2+slot % 2
                     events.append(dict(ph='M', name='thread_name', pid=rank, tid=track,
                                        args={'name': f'core {core:02d} / slot {slot} CQ'}))
-                    duration = (point['tick']-starts[slot]['tick'])/1000
+                    duration = position(point['tick'])-position(starts[slot]['tick'])
                     success = point['stage'] == 19
                     span('transfer_until_cq' if success else label(NAMES[point['stage']]), starts[slot], point,
                          track=track, slot=slot, completed=success,
@@ -120,12 +130,22 @@ def main():
     urma_only = args.get('urma_only', False)
     assert isinstance(urma_only, bool)
     note = NOTE.replace('32 senders +24 receivers', '16 URMA senders +24 receivers') if urma_only else NOTE
+    models = args.get('clock_models')
+    target = args.get('clock_target')
+    if models:
+        assert set(models) == {str(rank) for rank in range(16)} and isinstance(target, int) and target > 0
+        assert all(model['rank'] == int(rank) and model['state'] == 2 and model['frequency'] == 1000000000
+                   for rank, model in models.items())
+        note = note.replace('Rank clocks have independent origins.',
+                            'Rank clocks use frozen affine models relative to one common target; physical clock accuracy is not independently measured.')
+        note = note.replace('CQ polling starts after rank-local last MEM relay instruction issuance;',
+                            'Each core polls its own CQ after issuing its own tasks;')
     directory = Path(args['directory']);merged, ranks = [], []
     for rank in range(16):
         source = directory/f'rank{rank}.jsonl.trace.jsonl'
         if not source.is_file():
             ranks.append({'rank': rank, 'cores': 0, 'events': 0, 'partial': True});continue
-        events, info = convert_rank(source, rank, urma_only)
+        events, info = convert_rank(source, rank, urma_only, models[str(rank)] if models else None, target)
         write_trace(directory/f'rank{rank}.trace.json', events, note);merged.extend(events);ranks.append(info)
     assert merged, 'no retained trace marks to convert'
     output = directory/'operator-full-bs512.trace.json';write_trace(output, merged, note)
