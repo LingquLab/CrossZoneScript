@@ -14,7 +14,7 @@ for p in pathlib.Path('/proc').iterdir():
  except OSError:pass
 out=dict(active_task_processes=active)
 if run:
- code="import pathlib,json;root=pathlib.Path("+repr(str(root))+" )/'results'/"+repr(run)+";rows=[]\nfor rank in range("+str(node*8)+","+str((node+1)*8)+"):\n p=root/('rank'+format(rank,'04d')+'.json')\n if p.is_file():\n  r=json.loads(p.read_text());rows.append(dict(rank=r['rank'],stage=r['stage'],pass_=r['pass_'],error_type=r.get('error_type'),error=r.get('error'),valid_rounds=len(r.get('durations_us',[]))))\np=root/('node"+str(node)+"-exit.json');print(json.dumps(dict(rows=rows,exit=json.loads(p.read_text()) if p.is_file() else None)))"
+ code="import pathlib,json;root=pathlib.Path("+repr(str(root))+" )/'results'/"+repr(run)+";rows=[]\nfor rank in range("+str(node*8)+","+str((node+1)*8)+"):\n p=root/('rank'+format(rank,'04d')+'.json')\n if p.is_file():\n  r=json.loads(p.read_text());rows.append(dict(rank=r['rank'],stage=r['stage'],pass_=r['pass_'],error_type=r.get('error_type'),error=(r.get('error') or '')[-900:] if rank%8<2 else None,valid_rounds=len(r.get('durations_us',[]))))\np=root/('node"+str(node)+"-exit.json');print(json.dumps(dict(rows=rows,exit=json.loads(p.read_text()) if p.is_file() else None)))"
  import subprocess
  p=subprocess.run(['docker','exec','deepep_test','python3','-B','-c',code],capture_output=True,text=True,timeout=15)
  out['container']=json.loads(p.stdout) if p.returncode==0 else dict(query_failed=True,exit_code=p.returncode)
