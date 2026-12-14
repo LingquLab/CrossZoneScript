@@ -12,15 +12,17 @@ def main():
     original = diagnostics.remote_source
     def source():
         extra = "\np=root/" + repr(ATTEMPT + '-receipt.json') + "\nout['explicit_retry_receipt']=json.loads(p.read_text()) if p.is_file() else None\n"
-        return original().replace('print(json.dumps(out))', extra + 'print(json.dumps(out))')
+        prefix, final_print = original().rsplit('print(json.dumps(out))', 1)
+        return prefix + extra + 'print(json.dumps(out))' + final_print
     diagnostics.remote_source = source
     with contextlib.redirect_stdout(io.StringIO()) as capture:
         diagnostics.main()
     result = json.loads(capture.getvalue())
     result['stage'] = 'm128_explicit_retry_saved_diagnostics'
-    execution = Path(__file__).resolve().parents[5] / 'podc-m128-bs256-explicit-retry-20261214-1' / '1' / 'execution'
+    runs = next((path for path in Path(__file__).resolve().parents if path.name == 'runs'), None)
+    execution = runs / 'podc-m128-bs256-explicit-retry-20261214-1' / '1' / 'execution' if runs else None
     result['bridge_capture_files'] = []
-    if execution.is_dir():
+    if execution and execution.is_dir():
         for path in sorted(execution.iterdir()):
             if not path.is_file():
                 continue
