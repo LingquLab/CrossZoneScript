@@ -1,5 +1,6 @@
 """Read-only MegaMoE Pod inspection using the previously verified auth helper."""
 import argparse
+import base64
 import json
 from pathlib import Path
 import shlex
@@ -67,12 +68,14 @@ print(json.dumps(r))
 '''
 
 JUMP_PY = r'''
-import json, shlex, subprocess
+import base64, json, shlex, subprocess
 from concurrent.futures import ThreadPoolExecutor
 def node(i):
  host='7.248.102.'+str(57+i)
  try:
-  p=subprocess.run(['ssh','-T','-o','BatchMode=yes','-o','ConnectTimeout=8','-o','StrictHostKeyChecking=accept-new','root@'+host,'python3 -c '+shlex.quote(HOST_PY)],capture_output=True,text=True,timeout=120)
+  encoded=base64.b64encode(HOST_PY.encode()).decode('ascii')
+  launcher='import base64;exec(base64.b64decode("'+encoded+'"))'
+  p=subprocess.run(['ssh','-T','-o','BatchMode=yes','-o','ConnectTimeout=8','-o','StrictHostKeyChecking=accept-new','root@'+host,'python3 -c '+shlex.quote(launcher)],capture_output=True,text=True,timeout=120)
   result={'node':i,'host':host,'ssh_rc':p.returncode}
   if p.returncode: result['error']='NODE_SSH_OR_REMOTE_FAILED'
   else:
@@ -91,7 +94,9 @@ def main():
  host='CONTAINER_PY='+repr(CONTAINER_PY)+'\n'+HOST_PY
  jump='HOST_PY='+repr(host)+'\n'+JUMP_PY
  try:
-  output=run_jump(args,'python3 -c '+shlex.quote(jump),timeout=270)
+  encoded=base64.b64encode(jump.encode()).decode('ascii')
+  launcher='import base64;exec(base64.b64decode("'+encoded+'"))'
+  output=run_jump(args,'python3 -c '+shlex.quote(launcher),timeout=270)
   report=json.loads(output)
  except (Exception,SystemExit) as e:
   print(json.dumps({'stage':'jump_or_report','error_type':type(e).__name__}))
