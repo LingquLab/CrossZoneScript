@@ -43,7 +43,7 @@ def in_container(args, cmd, **kwargs):
 
 BUILD = r"""
 set -eo pipefail
-root=/workspace/final-reduce-6989
+root=/workspace/hybrid-e5b6781b-node0
 cd "$root/src"
 if [[ -f /opt/deepgemm-ep64/etc/worker-env.sh ]]; then
     source /opt/deepgemm-ep64/etc/worker-env.sh
@@ -120,7 +120,7 @@ def stage_and_build(args, bundle, digest, root=ROOT, revision=REV):
 
 
 
-REVISIONS=[('main','d488218ad678a81497a6422849d03894a1886b1c'),('candidate','fa9e97627875957c17720740470b12a8804819b6')]
+REVISIONS=[('main','d488218ad678a81497a6422849d03894a1886b1c'),('parent','f53d8bb78fed6342c6140e6429ed0a716cc37f33'),('candidate','fa9e97627875957c17720740470b12a8804819b6')]
 
 def main():
     parser=argparse.ArgumentParser();parser.add_argument('--args-file',required=True)
