@@ -61,11 +61,11 @@ def main():
     args = json.loads(Path(parser.parse_args().args_file).read_text(encoding='utf-8'))
     assert args['host'] == 'root@90.90.93.79'
     assert args['revision'] == REVISION and args['operator_revision'] == OPERATOR
-    assert args['trial'] in ('trial2','trial3','trial4','trial5','trial6','trial7','trial8')
+    assert args['trial'] in ('trial2','trial3','trial4','trial5','trial6','trial7','trial8','trial9')
     reboot = args.get('reboot_before_test',False)
-    assert isinstance(reboot,bool) and reboot == (args['trial']=='trial3')
+    assert isinstance(reboot,bool) and reboot == (args['trial'] in ('trial3','trial9'))
     if reboot:
-        assert args['request_id']=='server79-full-bs512-reboot-1'
+        assert args['request_id']==('server79-full-bs512-reboot-2' if args['trial']=='trial9' else 'server79-full-bs512-reboot-1')
     directory = Path(args['directory'])
     assert not directory.exists(), 'destination exists; do not rerun'
     folder = Path(__file__).resolve().parent
