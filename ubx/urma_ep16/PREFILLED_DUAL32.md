@@ -34,3 +34,13 @@ Failure-only direction counts cover ranks with saved failure snapshots, not
 necessarily all 512 active QPs. Initialization failure may have no queue records.
 `build_failure.py` reads retained build errors if compilation fails. Exit 10
 means the experiment failed even if evidence collection succeeded.
+
+## Queue-capacity control
+
+Candidate `7c2fa2248fdfbed46e40168da9f4421fa83f598d` changes only the
+worker's queue limit from 256 to 4096 and the summary configuration label.
+The prefilled kernel, QP task partition and 61-round test are unchanged.
+Use the same entry with that revision and a fresh commit-specific `trial1`.
+The collector also reports a histogram of actual SQ/CQ depths from all 512 QP
+initialization lines; a successful test requires that capacity evidence.
+No hardware result is asserted before execution.

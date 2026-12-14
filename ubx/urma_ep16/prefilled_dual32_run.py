@@ -51,6 +51,12 @@ else:
    key=str(rank//4)+'->'+str(q['peer']//4);cell=cells.setdefault(key,{'active':0,'failed':0});cell['active']+=1;cell['failed']+=bool(q['status'])
    if q['status'] and len(bad)<16:bad.append(dict(rank=rank,round=s['round'],**q))
  out['failure_samples']=bad;out['failure_files_4p_cells']=cells
+capacities={}
+for p in folder.glob('rank*.log'):
+ for sq,cq in re.findall(r'QP rank=\d+ peer=\d+ qpn=\d+ sq=(\d+) cq=(\d+)',p.read_text(errors='replace')):
+  key='sq'+sq+'-cq'+cq;capacities[key]=capacities.get(key,0)+1
+out['observed_queue_depths']=capacities
+if out['summary']:assert sum(capacities.values())==512,'missing queue capacity evidence'
 out['artifacts']={}
 for name in ('ubx_prefilled_dual','ubx_prefilled_dual.o'):
  p=root/'dispatch-build'/name
