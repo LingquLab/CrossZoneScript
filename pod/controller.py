@@ -24,7 +24,10 @@ def remote(i,mode):
     try:
         host=mode=='occupancy'
         name=mode if mode in ('occupancy','harvest') else 'worker'
-        inp='cfg='+repr(dict(cfg,node=i,mode=mode))+'\n'+scripts[name]
+        launch_cfg=dict(cfg,node=i,mode=mode)
+        if mode=='paused':
+            launch_cfg['run']='dispatch-3a04090e-r02'
+        inp='cfg='+repr(launch_cfg)+'\n'+scripts[name]
         shell='source /usr/local/Ascend/ascend-toolkit/latest/set_env.sh >/dev/null 2>&1 && exec /usr/local/python3.12.13/bin/python3 -B -'
         command='python3 -' if host else shlex.join(['docker','exec','-i','deepep_test','bash','-lc',shell])
         proc=subprocess.run(['ssh','-T','-o','BatchMode=yes','-o','ConnectTimeout=7','root@'+hosts[i],command],
@@ -64,7 +67,22 @@ def gate():
         time.sleep(7)
     return False
 
+def recover_cancelled_wait():
+    previous='dispatch-3a04090e-r02'
+    if not lock.exists() or lock.read_text()!=previous:
+        return
+    old=cache/previous/'status.json'
+    saved=json.loads(old.read_text())
+    assert saved['run']==previous and saved['root']==cfg['root'] and saved['revision']==cfg['sha']
+    assert not saved['started'] and saved['state'] in ('WAITING','WAITING_IDLE_WINDOW_ENDED')
+    assert time.time()-old.stat().st_mtime>90
+    assert all(r.get('valid') for r in all_nodes('paused'))
+    assert lock.read_text()==previous and json.loads(old.read_text())==saved
+    lock.rename(work/'cancelled-r02.lock')
+    result['retired_cancelled_wait']=True
+
 def run():
+    recover_cancelled_wait()
     with lock.open('x') as f:
         f.write(cfg['run'])
     pre=all_nodes('check')

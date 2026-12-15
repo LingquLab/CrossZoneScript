@@ -45,6 +45,9 @@ def worker(c):
         (out/'stop').touch()
         return dict(remaining=cleanup(root, run))
     assert (root/'revision.txt').read_text().strip() == c['sha']
+    if c['mode'] == 'paused':
+        return dict(valid=(out/'stop').is_file() and not (out/'owned.json').exists()
+                    and not owned(root, run))
     assert hashlib.sha256((root/'artifacts.sha256').read_bytes()).hexdigest() == c['manifest']
     subprocess.run(['sha256sum', '-c', 'artifacts.sha256'], cwd=root, check=True, stdout=subprocess.DEVNULL)
     if c['mode'] == 'check':
