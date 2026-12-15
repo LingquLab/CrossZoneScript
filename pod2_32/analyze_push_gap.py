@@ -50,7 +50,7 @@ def cases():
         summary = json.loads((RANDOM/name).read_text(encoding='utf-8'))
         raw = Path(summary['raw'])
         for row in summary['profiling']:
-            if row['bs'] == bs:
+            if '-bs'+str(bs)+'-' in row['case']:
                 result.append(('random', raw, raw/'cases'/row['case']))
     assert len(result) == 20, 'EXPECTED_TWENTY_PAIRED_PROFILE_CASES'
     assert len({folder.name for _, _, folder in result}) == 20
