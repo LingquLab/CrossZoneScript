@@ -35,8 +35,10 @@ print(json.dumps(result))
 def main():
     parser=argparse.ArgumentParser();parser.add_argument('--args-file',required=True)
     args=json.loads(Path(parser.parse_args().args_file).read_text());root=Path.cwd();here=Path(__file__).resolve().parent
-    execution=root/'runs/combine-slice-split-run/1/execution'
-    assert json.loads((execution/'script-source.json').read_text())['commit']=='aa6d98dd1053a631aa4d91505ab9215dfa7ecdcc'
+    iteration=args.get('subject_iteration',1);assert iteration in [1,2]
+    execution=root/'runs/combine-slice-split-run'/str(iteration)/'execution'
+    expected='aa6d98dd1053a631aa4d91505ab9215dfa7ecdcc' if iteration==1 else args['expected_commit']
+    assert json.loads((execution/'script-source.json').read_text())['commit']==expected
     driver=json.loads((execution/'execution.json').read_text())
     path=root/'combine-slice-split-full.json';report=json.loads(path.read_text()) if path.exists() else {}
     fields=['group','bs','p50_us','p95_us','batch_mean_max_rank_us','correctness','bitwise_reference','max_diff','urma_rows_correct','interference_detected']
@@ -45,7 +47,7 @@ def main():
                 pending_jobs=[j['id'] for j in report.get('pending_jobs',[])],
                 results=[{k:r[k] for k in fields if k in r} for r in report.get('results',[])],
                 last_attempts=report.get('attempts',[])[-6:])
-    active=root/'combine-slice-split-audit/active.json'
+    active=root/('combine-slice-split-audit' if iteration==1 else 'combine-slice-split-resume1-audit')/'active.json'
     if active.exists():
         current=json.loads(active.read_text());result['active']=current
         sys.path.insert(0,str(here));spec=importlib.util.spec_from_file_location('slice_split_status_helpers',here/'run.py')

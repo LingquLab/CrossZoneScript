@@ -9,7 +9,7 @@ else:
         cfg=dict(node=node,root=root,source=root+'/'+JOB['kind']+'-'+JOB['revision'][:7]+'/src',
                  data='/dev/shm/'+RUN_ID+'-node'+str(node),label=label,revision=JOB['revision'],
                  run_id=RUN_ID,kind=JOB['kind'],bs=JOB['bs'],variants=JOB['variants'],
-                 experiment_env={},port=60700+ATTEMPT,timeout=400,capture_timer1=False)
+                 experiment_env={},port=PORT_BASE+ATTEMPT,timeout=400,capture_timer1=False)
         code='CFG='+repr(cfg)+'\nSUPERVISOR='+repr(SUPERVISOR)+'\n'+HOST
         try:return remote(node,code,timeout=465)
         except Exception as error:return dict(node=node,error_type=type(error).__name__,owned_remaining=None)

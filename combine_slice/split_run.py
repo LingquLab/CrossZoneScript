@@ -24,8 +24,9 @@ for package in PACKAGES:
  for name,want in package['source_hashes'].items():
   p=folder/'src'/name
   assert (not p.exists()) if want is None else hashlib.sha256(p.read_bytes()).hexdigest()==want
-target=root/'worker_split.py';assert not target.exists(),'SPLIT_ALREADY_PREPARED_INSPECT_STATE'
-compile(WORKER,'worker_split.py','exec');target.write_text(WORKER)
+target=root/'worker_split.py';compile(WORKER,'worker_split.py','exec')
+if target.exists():assert hashlib.sha256(target.read_bytes()).hexdigest()==hashlib.sha256(WORKER.encode()).hexdigest(),'SPLIT_WORKER_VERSION_CHANGED'
+else:target.write_text(WORKER)
 print(json.dumps(dict(node=NODE,ready=True,worker_sha256=hashlib.sha256(WORKER.encode()).hexdigest())))
 '''
 PREPARE_REMOTE=r'''
@@ -56,6 +57,18 @@ def jobs(kind):
     return result
 
 
+def missing_jobs(kind, completed_keys):
+    done=set(completed_keys)
+    return [dict(job,id=v['group']+'_bs'+str(job['bs'])+'_isolated',variants=[v])
+            for job in jobs(kind) for v in job['variants'] if v['group']+'/bs'+str(job['bs']) not in done]
+
+
+def combination_jobs(selection, completed_keys):
+    done=set(completed_keys)
+    return [dict(id='G5_bs'+str(bs),kind='candidate',revision=REV,bs=bs,variants=[dict(group='G5',env=selection['env'])])
+            for bs in SIZES if selection['run'] and 'G5/bs'+str(bs) not in done]
+
+
 def source(here):
     original=(here/'runtime.py').read_text();marker="else:\n    report['started_npu'] = True"
     assert original.count(marker)==1
@@ -75,7 +88,19 @@ def compact(report):
 def main():
     parser=argparse.ArgumentParser();parser.add_argument('--args-file',required=True);args=json.loads(Path(parser.parse_args().args_file).read_text())
     root=Path.cwd();here=Path(__file__).resolve().parent
-    assert not (root/'combine-slice-split-full.json').exists(),'SPLIT_ALREADY_STARTED_INSPECT_STATE'
+    resuming=args.get('resume_split',False);assert isinstance(resuming,bool)
+    if resuming:
+        old=root/'runs/combine-slice-split-run/1/execution'
+        assert json.loads((old/'script-source.json').read_text())['commit']=='aa6d98dd1053a631aa4d91505ab9215dfa7ecdcc'
+        stopped=json.loads((old/'execution.json').read_text());assert stopped['status']=='EXITED' and stopped['exit_code']==1
+        resumed=json.loads((root/'combine-slice-split-full.json').read_text())
+        assert resumed['state'] in ['PARTIAL_COMPLETE','AUTO_BUDGET_ENDED'] and resumed['all_finished_owned_remaining_zero']
+        assert len(resumed['completed_keys'])==len(set(resumed['completed_keys']))
+        assert set(resumed['completed_keys'])=={r['group']+'/bs'+str(r['bs']) for r in resumed['results'] if r['group']!='G0'}
+        assert all(r['correctness'] and r['bitwise_reference'] and r['max_diff']==0 and r['urma_rows_correct'] for r in resumed['results'])
+        assert not (root/'combine-slice-split-resume1-audit').exists(),'SPLIT_RESUME_ALREADY_ATTEMPTED'
+    else:
+        assert not (root/'combine-slice-split-full.json').exists(),'SPLIT_ALREADY_STARTED_INSPECT_STATE'
     execution=root/'runs/combine-slice-run/9/execution'
     assert json.loads((execution/'script-source.json').read_text())['commit']=='3f001ea6332e5ed60e75a6d7854c0fe5b3557f54'
     driver=json.loads((execution/'execution.json').read_text());assert driver['status']=='EXITED' and driver['exit_code']==1
@@ -94,28 +119,40 @@ def main():
     supervisor=supervisor.replace('if owned():cleanup()','for _ in range(3):\n  if not owned():break\n  cleanup()')
     host=policy.record_only_host(engine.HOST);compile(supervisor,'split-supervisor','exec')
     runtime=source(here);compile(runtime,'split-controller','exec')
-    report=dict(state='STARTING',results=previous['results'][:],completed_keys=[],failed_jobs=[],attempts=[],all_finished_owned_remaining_zero=True)
-    audit=root/'combine-slice-split-audit';audit.mkdir(exist_ok=True);deadline=time.monotonic()+3600
+    report=resumed if resuming else dict(state='STARTING',results=previous['results'][:],completed_keys=[],failed_jobs=[],attempts=[],all_finished_owned_remaining_zero=True)
+    audit=root/('combine-slice-split-resume1-audit' if resuming else 'combine-slice-split-audit');audit.mkdir(exist_ok=True)
+    if resuming:
+        (audit/'previous-report.json').write_text(json.dumps(resumed))
+        report['historical_failed_jobs']=report.get('historical_failed_jobs',[])+report['failed_jobs']
+        report['failed_jobs']=[]
+    deadline=time.monotonic()+3600
 
     def save(state):
         report['state']=state;(root/'combine-slice-split-full.json').write_text(json.dumps(report))
         summary=json.dumps(compact(report),separators=(',',':'));assert len(summary.encode())<16000
         (root/'combine-slice-split-summary.json').write_text(summary);return summary
 
-    queue=jobs('candidate');post=jobs('main');attempt=0;selection_done=False
+    queue=missing_jobs('candidate',report['completed_keys']) if resuming else jobs('candidate')
+    post=missing_jobs('main',report['completed_keys']) if resuming else jobs('main')
+    attempt=0;selection_done=False
+    if not queue:
+        report['selection']=choose_combination(report['results'])
+        queue=combination_jobs(report['selection'],report['completed_keys'])+post;post=[];selection_done=True
     report['pending_jobs']=queue[:];save('WAITING_IDLE')
     while queue:
         remaining=int(deadline-time.monotonic())
         if remaining<520:print(save('AUTO_BUDGET_ENDED'));raise SystemExit(1)
-        job=queue.pop(0);attempt+=1;run='combine-slice-e5b6781b-20261215-split-a'+str(attempt)
+        job=queue.pop(0);attempt+=1;run='combine-slice-e5b6781b-20261215-split'+('-r1' if resuming else '')+'-a'+str(attempt)
         report['pending_jobs']=[job]+queue;save('WAITING_IDLE')
         (audit/'active.json').write_text(json.dumps(dict(run_id=run,job=job,attempt=attempt)))
-        code='RUN_ID='+repr(run)+'\nATTEMPT='+str(attempt)+'\nWAIT_BUDGET='+str(remaining-500)+'\nPLAN_SOURCE='+repr((here/'plan.py').read_text())+'\nNPU_SOURCE='+repr(engine.NPU_SOURCE)+'\nSUPERVISOR='+repr(supervisor)+'\nHOST='+repr(host)+'\nCOLLECT='+repr(COLLECT)+'\nJOB='+repr(job)+'\n'+runtime
+        code='RUN_ID='+repr(run)+'\nATTEMPT='+str(attempt)+'\nPORT_BASE='+str(60900 if resuming else 60700)+'\nWAIT_BUDGET='+str(remaining-500)+'\nPLAN_SOURCE='+repr((here/'plan.py').read_text())+'\nNPU_SOURCE='+repr(engine.NPU_SOURCE)+'\nSUPERVISOR='+repr(supervisor)+'\nHOST='+repr(host)+'\nCOLLECT='+repr(COLLECT)+'\nJOB='+repr(job)+'\n'+runtime
         current=base.invoke(args,code,min(remaining+60,4200),run)
         (audit/(run+'.json')).write_text(json.dumps(current));report['last_attempt']=current
         report['attempts'].append(dict(job=job['id'],run_id=run,state=current['state'],bs=job['bs'],npu_window_seconds=current.get('npu_window_seconds'),result_count=len(current['results'])))
         if current['state']=='CLEANUP_UNCONFIRMED':
             report['all_finished_owned_remaining_zero']=False;print(save('CLEANUP_UNCONFIRMED'));raise SystemExit(1)
+        if current['state'] in ['FRESH_GATE_NOT_IDLE','WAITING_IDLE_WINDOW_ENDED']:
+            queue.insert(0,job);report['pending_jobs']=queue[:];save('WAITING_IDLE');continue
         for row in current['results']:
             key=row['group']+'/bs'+str(row['bs']);assert key not in report['completed_keys']
             report['results'].append(row);report['completed_keys'].append(key)
@@ -128,7 +165,7 @@ def main():
             if required<=present:
                 report['selection']=choose_combination(report['results'])
                 if report['selection']['run']:
-                    queue.extend(dict(id='G5_bs'+str(bs),kind='candidate',revision=REV,bs=bs,variants=[dict(group='G5',env=report['selection']['env'])]) for bs in SIZES)
+                    queue.extend(combination_jobs(report['selection'],report['completed_keys']))
             else:report['selection']=dict(run=False,reason='missing_candidate_cases')
             queue.extend(post);selection_done=True
         report['pending_jobs']=queue[:];save('CONTINUING')
