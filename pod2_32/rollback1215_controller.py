@@ -29,17 +29,21 @@ def configurations():
     return cases
 
 
-def main():
+def main(timing_only=False):
+    global REPORT
+    if timing_only:
+        REPORT = ROOT / 'rollback1215/reports/timing-only'
+    cases = [row for row in configurations() if not timing_only or row['phase']=='perf']
     REPORT.mkdir(parents=True,exist_ok=True)
     start = REPORT/'start.json'
-    identity = dict(revisions=PINS,cases=configurations(),test_script='original matrix01 generated script')
+    identity = dict(revisions=PINS,cases=cases,test_script='original matrix01 generated script')
     if start.exists(): assert json.loads(start.read_text())==identity
     else: start.write_text(json.dumps(identity,indent=2))
     progress = REPORT/'progress.json'
     completed = json.loads(progress.read_text()) if progress.exists() else []
     assert len({row['case'] for row in completed})==len(completed)
     deadline = time.monotonic()+3300
-    for config in configurations():
+    for config in cases:
         cached = next((row for row in completed if row['case']==config['case']),None)
         if not cached:
             remaining = deadline-time.monotonic()
@@ -74,9 +78,10 @@ def main():
         temporary = progress.with_suffix('.json.part')
         temporary.write_text(json.dumps(completed,indent=2));temporary.replace(progress)
         print(json.dumps(summary),flush=True)
-    assert len(completed)==8
+    assert len(completed)==len(cases)
     (REPORT/'complete.json').write_text(json.dumps(completed,indent=2))
-    print(json.dumps(dict(stage='ROLLBACK_TESTS_COMPLETE',cases=8,performance_runs=6,revisions=PINS)),flush=True)
+    print(json.dumps(dict(stage='ROLLBACK_TIMING_COMPLETE' if timing_only else 'ROLLBACK_TESTS_COMPLETE',
+                          cases=len(cases),performance_runs=6,revisions=PINS,output_checked=not timing_only)),flush=True)
     return 0
 
 
