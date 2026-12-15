@@ -15,7 +15,7 @@ import torch_npu
 import torch.distributed as dist
 
 ROOT = Path(os.environ["MEGAMOE_RUN_ROOT"])
-SOURCE = ROOT.parent / "runtime/source"
+SOURCE = Path(os.environ["MEGAMOE_RUNTIME_ROOT"]) / "runtime/source"
 OUT = ROOT / "results"
 sys.path[:0] = [str(SOURCE), str(SOURCE / "tests")]
 
