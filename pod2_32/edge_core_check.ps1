@@ -1,4 +1,4 @@
-param([string]$WebSocketUri, [string]$TraceRoot)
+param([string]$WebSocketUri, [string]$TraceRoot, [int]$ExpectedCases=16)
 $ErrorActionPreference = 'Stop'
 $socket = [System.Net.WebSockets.ClientWebSocket]::new()
 $token = [System.Threading.CancellationToken]::None
@@ -51,7 +51,7 @@ try {
 })()
 '@
     $verified = @()
-    foreach ($folder in (Get-ChildItem -LiteralPath $TraceRoot -Directory | Sort-Object Name)) {
+    foreach ($folder in (Get-ChildItem -LiteralPath $TraceRoot -Directory | Where-Object {$_.Name -match '^bs(32|64|128|256)_(mte|urma)_(org|sentinel)$'} | Sort-Object Name)) {
         foreach ($rank in @(0,31)) {
             $path = Join-Path $folder.FullName ('rank{0:D2}.json' -f $rank)
             $text = [System.IO.File]::ReadAllText($path)
@@ -72,8 +72,8 @@ try {
             $verified += @{case=$folder.Name; rank=$rank; aic=32; aiv=64; numeric_order=$true}
         }
     }
-    if ($verified.Count -ne 32) { throw 'Expected 32 Edge import checks' }
-    @{stage='EDGE_IMPORT_VERIFIED'; samples=32; case_folders=16; aic=32; aiv=64; numeric_order=$true} | ConvertTo-Json -Compress
+    if ($verified.Count -ne 2*$ExpectedCases) { throw 'Unexpected Edge import sample count' }
+    @{stage='EDGE_IMPORT_VERIFIED'; samples=$verified.Count; case_folders=$ExpectedCases; aic=32; aiv=64; numeric_order=$true} | ConvertTo-Json -Compress
 } finally {
     try { Invoke-Cdp 'Browser.close' @{} | Out-Null } catch {}
     $socket.Dispose()

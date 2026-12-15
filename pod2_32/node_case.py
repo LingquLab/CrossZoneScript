@@ -8,6 +8,7 @@ import subprocess as sp
 import sys
 
 ROOT = Path('/home/cyj/combine32-compare')
+RECIPE = ROOT/'recipe'
 RUNTIME = Path('/home/cyj/verified32-sentinel/run-image.sh')
 
 
@@ -53,8 +54,8 @@ def run(config):
     warmups, rounds = (10, 30) if phase == 'perf' else (2, 1) if phase == 'profile' else (1, 1)
     profile = phase != 'perf'
     import shlex
-    args = ['bash', str(ROOT/'recipe/run-case.sh'), str(ROOT), str(rank), case, str(config['port']), str(config['domain'])]
-    script = 'set -eo pipefail\nsource /home/cyj/combine32-compare/recipe/run-env.sh\n'
+    args = ['bash', str(RECIPE/'run-case.sh'), str(ROOT), str(rank), case, str(config['port']), str(config['domain'])]
+    script = 'set -eo pipefail\nsource '+shlex.quote(str(RECIPE/'run-env.sh'))+'\n'
     script += 'export MEGAMOE_BS='+str(bs)+' MEGAMOE_WARMUPS='+str(warmups)+' MEGAMOE_ROUNDS='+str(rounds)
     script += ' MEGAMOE_PROFILE='+str(int(profile))+' MEGAMOE_CHECK_OUTPUT='+str(int(profile))+'\n'
     script += shlex.join(args)+'\n'

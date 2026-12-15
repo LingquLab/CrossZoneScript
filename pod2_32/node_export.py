@@ -13,6 +13,8 @@ ROOT=Path('/home/cyj/combine32-compare')
 def main():
     config=json.loads(sys.argv[1])
     export_id=config['export_id'];node=config['node'];rank=config['rank'];cases=config['cases']
+    recipe=ROOT/config.get('recipe_subdir','recipe')
+    assert recipe.resolve().is_relative_to(ROOT) and not recipe.is_symlink()
     assert re.fullmatch('[a-z0-9.-]{1,40}',export_id) and node in (65,66,67,68) and rank==(node-65)
     assert cases and len(cases)<=40 and len(cases)==len(set(cases))
     members=[]
@@ -25,6 +27,13 @@ def main():
             records=json.loads(path.read_text())
             assert records and all(row['rank']==global_rank and row['world_size']==32 for row in records)
             members.append((path,'cases/'+case+'/'+output.name+'/'+path.name))
+            if config.get('include_routing',False):
+                routing=output/('rank%02d-routing.json'%global_rank)
+                info=json.loads(routing.read_text())
+                assert info['seed']==20261215+global_rank and len(info['permutation'])==256
+                assert all(row['routing']=='balanced-token-permutation' and row['permutation_sha256']==info['permutation_sha256']
+                    and row['routes_sha256']==info['routes_sha256'] for row in records)
+                members.append((routing,'cases/'+case+'/'+output.name+'/'+routing.name))
             if records[-1]['profiled']:
                 last=records[-1]
                 assert last['mismatch']==last['nan']==last['tail_mismatch']==0
@@ -36,7 +45,7 @@ def main():
                     members.append((item,'cases/'+case+'/'+output.name+'/'+item.name))
         members.append((output/'exit','cases/'+case+'/'+output.name+'/exit'))
     for name in ('phase-names-sentinel.json','phase-names-original.json','benchmark-plan.json'):
-        members.append((ROOT/'recipe'/name,'meta/'+name))
+        members.append((recipe/name,'meta/'+name))
     for variant in ('sentinel','original'):
         members.append((ROOT/variant/'ep32-build-source.json','meta/'+variant+'-build-source.json'))
     for path,name in members:

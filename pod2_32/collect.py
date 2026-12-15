@@ -21,7 +21,7 @@ def main():
     parser=argparse.ArgumentParser();parser.add_argument('--args-file',type=Path)
     args=parser.parse_args()
     params=json.loads(args.args_file.read_text(encoding='utf-8')) if args.args_file else {}
-    assert set(params)<= {'export_id','cases'}
+    assert set(params)<= {'export_id','cases','output_dir','recipe_subdir','include_routing','convert'}
     export_id=params.get('export_id','smoke02-export01')
     cases=params.get('cases',['sentinel-32p-bs32-smoke02-smoke-mte'])
     assert re.fullmatch('[a-z0-9.-]{1,40}',export_id)
@@ -34,7 +34,8 @@ def main():
             row=json.loads(line)
             if row.get('stage')=='WAITING_FOR_IDLE':
                 print(json.dumps(dict(stage='PREVIOUS_IDLE_GATE',case=row.get('case'),nodes=[dict(node=n['node'],idle=list(n.get('occupancy',{}).values()).count('idle'),busy=list(n.get('occupancy',{}).values()).count('busy'),unknown=list(n.get('occupancy',{}).values()).count('unknown')) for n in row['nodes']])))
-    out=stage/'reports'/export_id
+    out=Path(params['output_dir']) if 'output_dir' in params else stage/'reports'/export_id
+    assert out.resolve().is_relative_to(Path('D:/1-code/261209_mega').resolve())
     assert not out.exists(),'EXISTING_EXPORT_NOT_REPLAYED'
     out.mkdir(parents=True)
     opts=['-o','BatchMode=yes','-o','StrictHostKeyChecking=yes','-o','UpdateHostKeys=no','-o','ForwardAgent=no','-o','ConnectTimeout=8']
@@ -42,10 +43,11 @@ def main():
     base=[ssh,'-i','C:/Users/c00838614/.ssh/codex_tilexr_ep_demo_ed25519','-p','8120',*opts,'root@7.221.134.132']
     exporter=Path(__file__).with_name('node_export.py').read_text(encoding='utf-8')
     remote='import concurrent.futures as cf,hashlib,json,pathlib,shlex,subprocess as sp\nopts='+repr(opts)+'\nexporter='+repr(exporter)+'\nexport_id='+repr(export_id)+'\ncases='+repr(cases)+'\n'
+    remote+='extra='+repr({key:params[key] for key in ('recipe_subdir','include_routing') if key in params})+'\n'
     remote+='''root=pathlib.Path('/home/cyj/combine32-compare/artifacts')
 root.mkdir(exist_ok=True)
 def one(node):
- config=dict(export_id=export_id,node=node,rank=node-65,cases=cases)
+ config=dict(export_id=export_id,node=node,rank=node-65,cases=cases,**extra)
  command='python3 -c '+shlex.quote('import sys;exec(sys.stdin.read())')+' '+shlex.quote(json.dumps(config))
  r=sp.run(['ssh',*opts,'root@7.248.102.'+str(node),command],input=exporter,capture_output=True,text=True,timeout=300)
  if r.returncode:return dict(node=node,exit_code=r.returncode,detail=r.stdout[-250:])
@@ -84,6 +86,11 @@ raise SystemExit(0 if all(row['exit_code']==0 for row in rows) else 1)
                 else:
                     target.parent.mkdir(parents=True,exist_ok=True);target.write_bytes(data)
     (out/'archive-manifest.json').write_text(json.dumps(rows,indent=2)+'\n',encoding='utf-8')
+    if not params.get('convert',True):
+        print(json.dumps(dict(stage='RAW_ARTIFACTS_READY',root=str(out),cases=len(cases),
+            current_occupancy=[dict(node=r['node'],idle=r['occupancy'].count('idle'),busy=r['occupancy'].count('busy'),
+                unknown=r['occupancy'].count('unknown'),temporary_mounts=r['temporary_mounts']) for r in rows])))
+        return 0
     shutil.copy2(Path(__file__).with_name('native_trace.py'),out/'convert-traces.py')
     summary=native_trace.process(out)
     print(json.dumps(dict(stage='ARTIFACTS_READY',root=str(out),profiling_cases=summary['profiling_cases'],performance_cases=summary['performance_cases'],

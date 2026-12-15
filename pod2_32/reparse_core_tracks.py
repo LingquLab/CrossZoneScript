@@ -11,7 +11,7 @@ import urllib.parse
 import rank_bins
 
 
-def check_edge():
+def check_edge(expected_cases=16):
     edge=next(p for p in (Path('C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe'),
         Path('C:/Program Files/Microsoft/Edge/Application/msedge.exe')) if p.is_file())
     profile=Path(tempfile.mkdtemp(prefix='edge-core-check-',dir=rank_bins.ROOT))
@@ -42,7 +42,7 @@ def check_edge():
             assert websocket.scheme=='ws' and websocket.hostname in ('127.0.0.1','localhost') and websocket.port==port
             result=sp.run(['powershell.exe','-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-File',
                 str(Path(__file__).with_name('edge_core_check.ps1')),'-WebSocketUri',target['webSocketDebuggerUrl'],
-                '-TraceRoot',str(rank_bins.OUTPUT)],capture_output=True,text=True,timeout=360)
+                '-TraceRoot',str(rank_bins.OUTPUT),'-ExpectedCases',str(expected_cases)],capture_output=True,text=True,timeout=360)
             (rank_bins.ROOT/'edge-core-check.log').write_text(result.stdout+'\n'+result.stderr,encoding='utf-8')
             assert result.returncode==0, 'EDGE_IMPORT_CHECK_FAILED_SEE_GREEN_LOG'
             rows=[json.loads(line) for line in result.stdout.splitlines() if line.startswith('{')]
