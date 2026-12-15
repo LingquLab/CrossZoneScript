@@ -1,5 +1,6 @@
 """Check and release confirmed user NPU/RDMA resource holders; leave kernel QPs and configuration intact."""
 from concurrent.futures import ThreadPoolExecutor
+import ctypes,platform
 from pathlib import Path
 import json,os,re,signal,socket,subprocess,sys,time
 
@@ -11,6 +12,28 @@ assert EXPECTED_HOST in ('root-79','root-184')
 assert socket.gethostname()==EXPECTED_HOST and os.geteuid()==0
 assert not JOURNAL.exists(),'cleanup receipt exists; inspect saved effects, do not replay'
 NICS={'hrn5_'+str(i) for i in range(8)}
+
+def pidfd_syscall(number,*arguments):
+    # 老Python可能未暴露pidfd接口；仍通过Linux句柄发信号，不退回有PID复用窗口的kill(pid)。
+    assert platform.machine().lower() in ('x86_64','amd64','aarch64','arm64'),'unsupported pidfd syscall architecture'
+    libc=ctypes.CDLL(None,use_errno=True);libc.syscall.restype=ctypes.c_long
+    result=libc.syscall(ctypes.c_long(number),*arguments)
+    if result<0:
+        code=ctypes.get_errno();raise OSError(code,os.strerror(code))
+    return result
+
+
+def pidfd_open(pid):
+    native=getattr(os,'pidfd_open',None)
+    if native is not None:return native(pid)
+    return pidfd_syscall(434,ctypes.c_int(pid),ctypes.c_uint(0))
+
+
+def pidfd_send(fd,number):
+    native=getattr(signal,'pidfd_send_signal',None)
+    if native is not None:return native(fd,number)
+    return pidfd_syscall(424,ctypes.c_int(fd),ctypes.c_int(number),ctypes.c_void_p(),ctypes.c_uint(0))
+
 
 def command(args,timeout=6):
     r=subprocess.run(args,capture_output=True,text=True,timeout=timeout)
@@ -115,11 +138,11 @@ try:
         if current is None:return
         expected=targets[pid]
         assert (current['start_ticks'],current['executable'])==(expected['start_ticks'],expected['executable']),'PID identity changed; stop'
-        fd=os.pidfd_open(pid)
+        fd=pidfd_open(pid)
         try:
             again=identity(pid)
             assert again is not None and again['start_ticks']==expected['start_ticks'] and again['executable']==expected['executable'],'process changed while opening pidfd'
-            signal.pidfd_send_signal(fd,number)
+            pidfd_send(fd,number)
         except ProcessLookupError:return
         finally:os.close(fd)
         state['signals'].append({'pid':pid,'signal':signal.Signals(number).name});save()
