@@ -29,5 +29,5 @@ if __name__=='__main__':
     p=argparse.ArgumentParser()
     p.add_argument('--args-file',required=True)
     args=json.loads(Path(p.parse_args().args_file).read_text(encoding='utf-8'))
-    assert re.fullmatch('dispatch-3a04090e-r[0-9]{2}',args['run'])
+    assert re.fullmatch('dispatch-3a04090e-[rf][0-9]{2}',args['run'])
     print(json.dumps(jump(args,'run='+repr(args['run'])+'\n'+READ,30)))
