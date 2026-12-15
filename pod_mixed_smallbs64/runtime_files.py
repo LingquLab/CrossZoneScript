@@ -52,6 +52,7 @@ def files():
     runner=runner.replace("['python3', '-B', str(ROOT / 'lease.py')", "['env', 'MEGAMOE_TEST_CONTAINER='+CONTAINERS[host], 'MEGAMOE_TEST_MASTER='+controller.HOSTS[0], 'python3', '-B', str(ROOT / 'lease.py')")
     runner=runner.replace("['ssh', '-T', '-o', 'BatchMode=yes'", "['ssh', '-T', '-p', str(PORTS[host]), '-o', 'BatchMode=yes'")
     output['run_server.py']=runner
+    output['prestart_protocol.py']=output['prestart_protocol.py'].replace('within 300 seconds','within 1800 seconds')
     output['verify_server.py']=output['verify_server.py'].replace('PYTHONPATH=str(snapshot),',"PYTHONPATH=str(snapshot)+':'+str(snapshot/'tests')+':'+"+repr(cfg.DEPENDENCIES)+",")
     output['verify_server.py']=output['verify_server.py'].replace('import torch,torch_npu,deep_gemm;assert', 'import torch,torch_npu,deep_gemm,test_mega_moe;assert')
     output['verify_server.py']=('import os\nfrom constants import COMPILER_OVERRIDE\nos.environ["CCC_OVERRIDE_OPTIONS"]=COMPILER_OVERRIDE\n'

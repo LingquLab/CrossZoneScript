@@ -12,6 +12,7 @@ from transport import jump
 WORK=Path('D:/7_server_check/crose-zone/podc-m128-mixedpods64-948612e9')
 ARCHIVE_SHA='bf4e837b0b3260355482fcdd1a830fc2f4d9b7f3ea97b821552c33f80fb883a9'
 TARGET_HOSTS=cfg.HOSTS
+DEADLINE_ROOT=cfg.ARTIFACT_ROOT
 
 EXTRACT=r'''import base64,hashlib,json,os,pathlib,tarfile
 root=pathlib.Path(MIX_ROOT);artifacts=pathlib.Path(ARTIFACT_ROOT);container=CONTAINER_VALUE
@@ -80,7 +81,7 @@ print(json.dumps(result))
 from datetime import datetime,timezone
 import base64,hashlib,json,pathlib,subprocess
 root=pathlib.Path(MIX_ROOT);old=pathlib.Path(ARTIFACT_ROOT)
-receipt=json.loads((old/'two-hour-campaign-once.json').read_text())
+receipt=json.loads((pathlib.Path(DEADLINE_ROOT_VALUE)/'two-hour-campaign-once.json').read_text())
 assert datetime.now(timezone.utc)<datetime.fromisoformat(receipt['deadline_utc']),'Original campaign deadline reached'
 assert not (root/'benchmark-state.json').exists(),'Inspect existing mixed campaign before replay'
 archive=old/'m128-prepared.tar.gz';assert hashlib.sha256(archive.read_bytes()).hexdigest()==ARCHIVE_DIGEST
@@ -111,7 +112,7 @@ result=dict(stage='mixed_groups_offline_ready',pass_=len(groups)>=2,commits={'m1
 (root/'offline-state.json').write_text(json.dumps(result,indent=2))
 print(json.dumps(result))
 '''
-    return code.replace('MIX_ROOT',repr(cfg.ROOT)).replace('ARTIFACT_ROOT',repr(cfg.ARTIFACT_ROOT)).replace('ARCHIVE_DIGEST',repr(ARCHIVE_SHA)).replace('FILES_VALUE',repr(files)).replace('PORTS_VALUE',repr(cfg.PORTS)).replace('CONTAINERS_VALUE',repr(cfg.CONTAINERS)).replace('EXPECTED_VALUE',repr(expected)).replace('HOSTS_VALUE',repr(TARGET_HOSTS)).replace('GROUPS_VALUE',repr(cfg.GROUPS)).replace('COMMIT_VALUE',repr(cfg.COMMIT)).replace('INSTALL_SOURCE',repr(install))
+    return code.replace('MIX_ROOT',repr(cfg.ROOT)).replace('ARTIFACT_ROOT',repr(cfg.ARTIFACT_ROOT)).replace('DEADLINE_ROOT_VALUE',repr(DEADLINE_ROOT)).replace('ARCHIVE_DIGEST',repr(ARCHIVE_SHA)).replace('FILES_VALUE',repr(files)).replace('PORTS_VALUE',repr(cfg.PORTS)).replace('CONTAINERS_VALUE',repr(cfg.CONTAINERS)).replace('EXPECTED_VALUE',repr(expected)).replace('HOSTS_VALUE',repr(TARGET_HOSTS)).replace('GROUPS_VALUE',repr(cfg.GROUPS)).replace('COMMIT_VALUE',repr(cfg.COMMIT)).replace('INSTALL_SOURCE',repr(install))
 
 
 def main():
