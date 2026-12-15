@@ -21,8 +21,9 @@ def main():
     assert args['phase'] == 3 and args['variants'] == VARIANTS
     root = Path.cwd()
     prerequisite_iteration = args.get('prerequisite_iteration', 1)
-    assert prerequisite_iteration in [1, 2]
-    record = root / ('bs1024-ablate-phase3-continuation' + ('-resume1' if prerequisite_iteration == 2 else '') + '.json')
+    assert prerequisite_iteration in [1, 2, 3]
+    suffix = '-resume' + str(prerequisite_iteration - 1) if prerequisite_iteration > 1 else ''
+    record = root / ('bs1024-ablate-phase3-continuation' + suffix + '.json')
     assert not record.exists(), 'CONTINUATION_ALREADY_SUBMITTED_INSPECT_STATE'
     phase1 = json.loads((root / 'bs1024-ablate-phase1-full.json').read_text())
     assert phase1['state'] == 'BATCH_COMPLETE'
