@@ -21,13 +21,19 @@ root=pathlib.Path('/dev/shm')/(RUN+'-node'+str(NODE))/LABEL
 p=root/'worker.log'
 lines=p.read_text(errors='replace').splitlines() if p.exists() else []
 errors=[s[:600] for s in lines if any(t in s for t in ['RuntimeError:','AssertionError:','ProcessExitedException:','ValueError:','Config_Error'])]
-records=[json.loads(p.read_text()) for pattern in ['rank*.json','progress-rank*.json'] for p in root.glob(pattern)]
+paths={}
+for pattern in ['rank*.json','progress-rank*.json']:
+ for path in root.glob(pattern):
+  record=json.loads(path.read_text());rank=record['rank']
+  if rank not in paths or path.stat().st_mtime>paths[rank].stat().st_mtime:paths[rank]=path
+records=[json.loads(path.read_text()) for path in paths.values()]
 stages=dict(collections.Counter(r.get('stage','unknown') for r in records))
 keys=sorted({(c['group'],c['bs']) for r in records for c in r.get('cases',[])})
 audit=root/'cleanup-events.jsonl'
 events=[json.loads(s) for s in audit.read_text().splitlines() if s.strip()] if audit.exists() else []
 cleanup=dict(collections.Counter((e['reason']+':signal'+str(e['signal'])) for e in events))
-print(json.dumps({'node':NODE,'log_exists':p.exists(),'log_bytes':p.stat().st_size if p.exists() else None,'errors':([errors[0],errors[-1]] if errors else []),'tail':[s[:160] for s in lines[-2:]],'record_stages':stages,'case_keys':keys,'record_count':len(records),'cleanup_events':cleanup,'elapsed_seconds_max':max([r.get('elapsed_seconds',0) for r in records],default=None)}))
+retry_errors=sorted({e['error'] for r in records for e in r.get('timing_retries',[])})
+print(json.dumps({'node':NODE,'log_exists':p.exists(),'log_bytes':p.stat().st_size if p.exists() else None,'errors':([errors[0],errors[-1]] if errors else []),'tail':[s[:160] for s in lines[-2:]],'record_stages':stages,'case_keys':keys,'record_count':len(records),'cleanup_events':cleanup,'elapsed_seconds_max':max([r.get('elapsed_seconds',0) for r in records],default=None),'timing_retry_count':sum(len(r.get('timing_retries',[])) for r in records),'timing_retry_errors':retry_errors[:2]}))
 '''
 
 
@@ -36,8 +42,8 @@ def main():
     args=json.loads(Path(parser.parse_args().args_file).read_text())
     root=Path.cwd();here=Path(__file__).resolve().parent
     iteration=args.get('subject_iteration',3)
-    assert iteration in [3,4,5,7]
-    expected={3:'4e1dae546cfcd2a3bf580670bc8faa99e68243b0',4:'c660fb33e82d1e831198e1e92346aadf8d0ba0b3',5:'815e6a10593c622837181980fc63f245a1898a6b',7:'041be45649708240de674c01b2ab5bea276a0eea'}
+    assert iteration in [3,4,5,7,8]
+    expected={3:'4e1dae546cfcd2a3bf580670bc8faa99e68243b0',4:'c660fb33e82d1e831198e1e92346aadf8d0ba0b3',5:'815e6a10593c622837181980fc63f245a1898a6b',7:'041be45649708240de674c01b2ab5bea276a0eea',8:'c4f58ad3b02d2c5c37b08288d00cf67336ac7158'}
     execution=root/'runs/combine-slice-run'/str(iteration)/'execution'
     identity=json.loads((execution/'script-source.json').read_text())
     assert identity['commit']==expected[iteration]
@@ -47,7 +53,7 @@ def main():
     (root/'combine-slice-control.json').write_text(json.dumps(control))
     report=json.loads((root/'combine-slice-full.json').read_text())
     last=report['last_attempt'];run=last['run_id']
-    prefixes={3:'resume2',4:'idle5',5:'idle5-r2',7:'observe-r2'}
+    prefixes={3:'resume2',4:'idle5',5:'idle5-r2',7:'observe-r2',8:'clock-retry'}
     assert run.startswith('combine-slice-e5b6781b-20261215-'+prefixes[iteration]+'-a')
     worker=last['workers'][-1];label=worker.get('label')
     if label is None:
@@ -57,7 +63,7 @@ def main():
     module=importlib.util.module_from_spec(spec);spec.loader.exec_module(module)
     code='RUN='+repr(run)+'\nLABEL='+repr(label)+'\nHOST='+repr(HOST)+'\n'+REMOTE
     logs=module.invoke(args,code,60)
-    audits={3:'combine-slice-run-resume2-audit',4:'combine-slice-idle5-audit',5:'combine-slice-idle5-r2-audit',7:'combine-slice-observe-r2-audit'}
+    audits={3:'combine-slice-run-resume2-audit',4:'combine-slice-idle5-audit',5:'combine-slice-idle5-r2-audit',7:'combine-slice-observe-r2-audit',8:'combine-slice-clock-retry-audit'}
     logcheck=root/audits[iteration]/(run+'-logs.json')
     result=dict(tests_started=False,new_npu_work=False,stable_idle_seconds=5,driver=driver,
                 state=report['state'],completed_sessions=report['completed_sessions'],
