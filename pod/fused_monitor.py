@@ -32,4 +32,7 @@ if __name__=='__main__':
     if report['state']=='PASS':
         assert len(report['traces'])==8 and report['owned_remaining']==[0]*8
     print(json.dumps(report,separators=(',',':')),file=sys.stdout if ok else sys.stderr)
+    if report['state']=='PASS' and args.get('export_trace'):
+        import runpy
+        runpy.run_path(str(HERE/'fused_export.py'),run_name='__main__')
     sys.exit(0 if ok else 1)

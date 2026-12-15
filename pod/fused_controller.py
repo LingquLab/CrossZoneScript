@@ -83,6 +83,11 @@ def run():
         result.update(state='WAITING_IDLE_WINDOW_ENDED')
         lock.unlink()
         return
+    admission=all_nodes('occupancy')
+    if any(x!=['idle']*8 for x in admission):
+        result.update(state='BUSY_BEFORE_LAUNCH')
+        lock.unlink()
+        return
     result.update(state='RUNNING',started=True)
     checkpoint()
     start=time.monotonic()
@@ -118,6 +123,14 @@ def run():
         result['state']='CLEANUP_UNCONFIRMED'
         return
     lock.unlink()
+    if result['state']=='INTERFERENCE':
+        time.sleep(3)
+        after=check_targets(targets,8)
+        result.update(after_cleanup=after['summary'],after_time=after['checked_at'])
+        result.pop('last_device_states',None)
+        result['device_counts']={k:sum(x.count(k) for x in result['devices'] if isinstance(x,list))
+                                 for k in ('external','owned','unknown','idle')}
+        del result['devices']
     if result['state']!='FINISHED' or not all(x.get('remaining')==0 for x in result['workers']):
         return
     start=time.monotonic()
