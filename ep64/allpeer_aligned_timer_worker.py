@@ -1,7 +1,7 @@
 """Three isolated instrumented calls, each released by ClockAlign at launch."""
 from datetime import timedelta
 from pathlib import Path
-import hashlib,json,os,sys,time
+import csv,hashlib,json,os,sys,time
 import torch,torch_npu
 import torch.distributed as dist
 ROOT=Path(os.environ['MEGAMOE_RUN_ROOT']);SOURCE=Path(os.environ['MEGAMOE_RUNTIME_ROOT'])/'runtime/source'
@@ -53,6 +53,8 @@ def main():
  summaries=[]
  for sample in range(3):
   stage('timer_export',sample=sample);raw=timers[sample].cpu().tolist();out=d/f'native-timer-{sample:02d}';export_trace(raw,out,rank=rank,clock_alignment=alignments[sample]);del raw
+ for sample in range(3):
+  stage('trace_validation',sample=sample);out=d/f'native-timer-{sample:02d}'
   trace=json.loads((out/f'rank{rank:04d}_timer.json').read_text());events=trace['traceEvents'];meta=trace['metadata'];assert meta['timer_protocol']==11 and meta['clock']=='rank0-calibrated'
   mt=[e for e in events if e.get('ph')=='X' and e.get('name','').startswith('AIV_DISPATCH_MTE_TOKEN_SEND_')]
   ur=[e for e in events if e.get('ph')=='X' and e.get('name','').startswith('AIV_DISPATCH_WRITE_ISSUE_')]
@@ -70,7 +72,11 @@ def main():
    last=max(e['ts']+e['dur'] for e in sends);first=min((e['ts'] for e in receive),default=None);assert first is None or first+.001>=last
    percore.append(dict(core=core,last_send_end_us=last,first_recorded_receive_or_swiglu_start_us=first))
   md=[e for e in events if e.get('name')=='AIV_METADATA' and e.get('ph')=='X'];assert len(md)==32
-  ks=[e['ts'] for e in events if e.get('name')=='KERNEL_TIMING'];assert len(ks)==96
+  markers=[e for e in events if e.get('name')=='KERNEL_TIMING']
+  assert len(markers)==64 and {e['tid'] for e in markers}=={core*6+lane for core in range(32) for lane in (0,1)}
+  ks=[e['ts'] for e in markers]
+  with (out/f'rank{rank:04d}_timer.csv').open(newline='') as f:raw_kernel=[e for e in csv.DictReader(f) if e['family']=='KERNEL_TIMING']
+  assert len(raw_kernel)==96 and {(int(e['core']),e['lane']) for e in raw_kernel}=={(core,lane) for core in range(32) for lane in ('AIC','AIV0','AIV1')}
   summaries.append(dict(sample=sample,mte_chunks=132,urma_chunks=252,mte_barriers=132,packet_identity_unique=True,clock_alignment=alignments[sample],kernel_start_us=min(ks),kernel_span_us=meta['kernel_span_us'],metadata_duration_us=[e['dur'] for e in sorted(md,key=lambda e:e['tid'])],per_core_send_before_recorded_receive_and_swiglu=percore))
  metadata=dict(status='PASS',revision=REV,rank=rank,extension_sha256=hashlib.sha256(Path(dg._C.__file__).read_bytes()).hexdigest(),world_size=64,num_tokens=256,hidden=5120,intermediate_hidden=2304,topk=6,experts=384,shared_experts=1,routing='balanced',dispatch_urma_write=True,combine_urma=True,low_latency=True,union_sync=None,timer_diagnostic_samples=3,clock_alignment='ClockAlign per sample, callback immediately before fused kernel',timer_zeroing='inside run_fused, before ClockAlign callback and release',timer_readback_and_export='after all three captures',performance_measurement=False,diagnostic_sampling='isolated aligned calls; different from continuous performance window',local_dispatch='first two packets MTE then URMA; self all MTE',remote_dispatch='first two packets MTE then URMA',dispatch_send_first=True)
  (d/'metadata.json').write_text(json.dumps(metadata,indent=2));(d/'trace-validation.json').write_text(json.dumps(dict(status='PASS',samples=summaries),indent=2))
