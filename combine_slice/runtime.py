@@ -44,7 +44,7 @@ def remote(node, code, timeout=45, container=False):
 
 report = dict(run_id=RUN_ID, revision=REV, started_npu=False, results=[], traces=[],
               completed_sessions=[], workers=[], state='WAITING_IDLE', idle_wait_budget_seconds=WAIT_BUDGET,
-              stable_idle_seconds=5)
+              stable_idle_seconds=5, monitor_policy='record_only_after_launch')
 
 
 def save(state):
@@ -90,9 +90,9 @@ else:
         if number and remaining < {'main_before': 150, 'candidate': 500, 'main_after': 140}[session]:
             save('WINDOW_BUDGET_ENDED')
             break
-        if number and not occupancy().get('safe_to_use'):
-            save('EXTERNAL_BETWEEN_SESSIONS')
-            break
+        if number:
+            snapshot = occupancy()
+            report.setdefault('between_session_occupancy', []).append(dict(session=session, safe_to_use=snapshot.get('safe_to_use'), checked_at=snapshot.get('checked_at')))
         kind = 'candidate' if session == 'candidate' else 'main'
         revision = REV if kind == 'candidate' else MAIN
         label = session + '_a' + str(ATTEMPT)
@@ -115,9 +115,10 @@ else:
         with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
             states = list(pool.map(launch, range(8)))
         report['workers'].append(dict(session=session, label=label, nodes=states))
-        if any(n.get('rc') != 0 or n.get('owned_remaining') != 0 or n.get('interference') for n in states):
+        if any(n.get('rc') != 0 or n.get('owned_remaining') != 0 for n in states):
             save('WORKER_FAILED_OR_CLEANUP_UNCONFIRMED')
             break
+        interference_detected = any(n.get('interference') or n.get('interference_events') for n in states)
 
         def collect(node):
             return remote(node, 'DATA='+repr('/dev/shm/'+RUN_ID+'-node'+str(node))+
@@ -141,6 +142,7 @@ else:
         for name, bs in cases:
             row = aggregate(records, name, bs)
             row.update(revision=revision, session=session, capacity=1024 if bs > 512 else 512,
+                       interference_detected=interference_detected,
                        env=next(c['env'] for c in records[0]['cases'] if c['group'] == name and c['bs'] == bs))
             report['results'].append(row)
         if session == 'candidate':
@@ -156,6 +158,7 @@ else:
                     names = ['AIV_METADATA', 'AIC_METADATA_WAIT', 'AIC_GMM2_WAIT', 'AIV_COMBINE_URMA_SEND',
                              'AIV_COMBINE_CQE_WAIT', 'AIV_FINAL_REDUCE_POLL', 'AIC_END_SYNC']
                     report['traces'].append(dict(group=group_name, bs=bs, captures_per_rank=1,
+                        interference_detected=interference_detected,
                         warmups_timer1=10, correctness=True, timer_output_bitwise_equal=True,
                         span_us=max(ends)-min(starts), last_urma_submit_us=submit,
                         last_reduce_issue_end_us=reduce, submit_to_reduce_us=reduce-submit,

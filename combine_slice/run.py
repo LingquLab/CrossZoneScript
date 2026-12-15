@@ -45,16 +45,18 @@ def gates(rows):
                 regressions.append(dict(bs=bs, metric=metric, candidate=table['G1', bs][metric], main=reference,
                                         change_pct=(table['G1', bs][metric]/reference-1)*100))
     gains = {bs: (1-table['G1', bs]['p50_us']/table['G0', bs]['p50_us'])*100 for bs in [64, 128, 256, 512]}
-    return dict(main_drift_pct=drift, main_drift_under_half_percent=stable,
+    interference = any(row.get('interference_detected', False) for row in rows)
+    return dict(main_drift_pct=drift, main_drift_under_half_percent=stable, interference_detected=interference,
                 G1_regressions=regressions, G1_mid_bs_gain_pct=gains,
-                G1_independent_merge_gate=stable and not regressions and all(v >= 1 for v in gains.values()),
+                G1_independent_merge_gate=not interference and stable and not regressions and all(v >= 1 for v in gains.values()),
                 interpretation='Strict observed nonregression gate; small differences remain subject to measurement noise')
 
 
 def compact(report):
     keep = ['group', 'bs', 'p50_us', 'p95_us', 'batch_mean_max_rank_us', 'correctness',
-            'bitwise_reference', 'max_diff', 'urma_rows_correct', 'urma_rows_sum', 'expected_urma_rows_sum']
+            'bitwise_reference', 'max_diff', 'urma_rows_correct', 'urma_rows_sum', 'expected_urma_rows_sum', 'interference_detected']
     return dict(state=report['state'], revision=REV, completed_sessions=report['completed_sessions'],
+                monitor_policy=report.get('monitor_policy'),
                 group_configs={r['group']: dict(revision=r['revision'], env=r['env']) for r in report['results']},
                 results=[{key: row[key] for key in keep} for row in report['results']],
                 traces=report['traces'], selection=report.get('selection'), gates=report.get('gates'),
@@ -84,7 +86,7 @@ def main():
     external_resume = args.get('resume_external', False)
     assert isinstance(external_resume, bool) and not (external_resume and resuming)
     resume_from_iteration = args.get('resume_from_iteration', 3)
-    assert resume_from_iteration in [3, 4]
+    assert resume_from_iteration in [3, 4, 5]
     generation = args.get('resume_generation', 1)
     assert generation in [1, 2]
     recovery = None
@@ -118,7 +120,7 @@ def main():
         details = json.loads((root/'combine-slice-run-exit-diagnostic.json').read_text())
         assert len(details['worker_logs']) == 8 and all(any('ProcessExitedException:' in line and 'signal SIGTERM' in line for line in n['errors']) for n in details['worker_logs'])
         assert all(n['log_elapsed_from_parent_start_seconds'] < n['timeout'] for n in recovery['nodes'])
-    audit = root / (('combine-slice-idle5-r2-audit' if resume_from_iteration == 4 else 'combine-slice-idle5-audit') if external_resume else 'combine-slice-run-resume'+str(generation)+'-audit' if resuming else 'combine-slice-run-audit')
+    audit = root / (('combine-slice-observe-audit' if resume_from_iteration == 5 else 'combine-slice-idle5-r2-audit' if resume_from_iteration == 4 else 'combine-slice-idle5-audit') if external_resume else 'combine-slice-run-resume'+str(generation)+'-audit' if resuming else 'combine-slice-run-audit')
     audit.mkdir(exist_ok=True)
     assert not (audit/'initial.json').exists(), 'ALREADY_ATTEMPTED_INSPECT_SAVED_STATE'
     (audit/'initial.json').write_text(json.dumps(deployment))
@@ -145,13 +147,15 @@ def main():
         if resume_from_iteration == 3:
             assert seed_report['completed_sessions'] == [] and seed_report['results'] == []
         else:
-            assert json.loads((old_execution/'script-source.json').read_text())['commit'] == 'c660fb33e82d1e831198e1e92346aadf8d0ba0b3'
+            expected = {4:'c660fb33e82d1e831198e1e92346aadf8d0ba0b3',5:'815e6a10593c622837181980fc63f245a1898a6b'}
+            assert json.loads((old_execution/'script-source.json').read_text())['commit'] == expected[resume_from_iteration]
             assert seed_report['completed_sessions'] == ['main_before']
             assert [(r['group'], r['bs']) for r in seed_report['results']] == [('G0', bs) for bs in [32, 64, 128, 256, 512, 1024]]
             assert all(r['correctness'] and r['bitwise_reference'] and r['max_diff'] == 0 and r['urma_rows_correct'] for r in seed_report['results'])
             assert len(seed_report['completed_workers']) == 1 and all(len(w['nodes']) == 8 and all(n.get('rc') == 0 and n.get('owned_remaining') == 0 for n in w['nodes']) for w in seed_report['completed_workers'])
         last = seed_report['last_attempt']
-        assert last['run_id'] == ('combine-slice-e5b6781b-20261215-idle5-a6' if resume_from_iteration == 4 else 'combine-slice-e5b6781b-20261215-resume2-a1')
+        expected_runs={3:'combine-slice-e5b6781b-20261215-resume2-a1',4:'combine-slice-e5b6781b-20261215-idle5-a6',5:'combine-slice-e5b6781b-20261215-idle5-r2-a7'}
+        assert last['run_id'] == expected_runs[resume_from_iteration]
         interrupted = dict(state=last['state'], workers=[last['workers'][-1]])
         label = guard.assert_clean_external(interrupted)
         external_nodes = [n['node'] for n in interrupted['workers'][0]['nodes'] if 'external' in n.get('interference', [])]
@@ -168,7 +172,8 @@ def main():
     supervisor = supervisor.replace('def cleanup():', "def cleanup(reason='post_parent_exit'):")
     supervisor = supervisor.replace('try:os.kill(pid,sig)', "try:\n     with (out/'cleanup-events.jsonl').open('a') as stream:stream.write(json.dumps({'at_epoch':time.time(),'reason':reason,'signal':int(sig),'pid':pid,'start_time':start})+'\\n')\n     os.kill(pid,sig)")
     supervisor = supervisor.replace('rc=124;cleanup();', "rc=124;cleanup('worker_timeout');")
-    host = engine.HOST.replace(r"'\ncleanup()\n'", r"'\ncleanup(\"host_interference\")\n'")
+    policy = load('slice_monitor_policy', here/'monitor_policy.py')
+    host = policy.record_only_host(engine.HOST)
     compile(supervisor, 'slice-supervisor', 'exec')
     compile(host, 'slice-host-supervisor', 'exec')
     deadline = time.monotonic() + 3600
@@ -178,6 +183,7 @@ def main():
     if seed_report is not None:
         report = seed_report
     report['stable_idle_seconds'] = 5
+    report['monitor_policy'] = 'record_only_after_launch'
     if recovery:
         report['recovery'] = dict(source_run_id=recovery['source_run_id'], recovered_cases=[['G0', 32], ['G0', 64]],
                                   signal_source='unknown', controlled_resume_limit=1)
@@ -200,10 +206,10 @@ def main():
         budget = int(deadline-time.monotonic())
         if budget < 10:
             break
-        run = 'combine-slice-e5b6781b-20261215'+(('-idle5-r2' if resume_from_iteration == 4 else '-idle5') if external_resume else '-resume'+str(generation) if resuming else '')+'-a'+str(attempt)
+        run = 'combine-slice-e5b6781b-20261215'+(('-observe' if resume_from_iteration == 5 else '-idle5-r2' if resume_from_iteration == 4 else '-idle5') if external_resume else '-resume'+str(generation) if resuming else '')+'-a'+str(attempt)
         (audit/'active.json').write_text(json.dumps(dict(run_id=run, sessions=pending, attempt=attempt)))
         carry = dict(run_id='combine-slice-e5b6781b-20261215-a2', label='main_before_a2') if resuming or external_resume else None
-        code = 'RUN_ID='+repr(run)+'\nATTEMPT='+str(attempt)+'\nWAIT_BUDGET='+str(budget)+'\nSESSIONS='+repr(pending)+'\nPORT_BASE='+str(55700 if external_resume else 52100+generation*1200 if resuming else 52100)+'\nCARRY_SOURCE='+repr(carry)+'\nPLAN_SOURCE='+repr((here/'plan.py').read_text())+'\nNPU_SOURCE='+repr(engine.NPU_SOURCE)+'\nSUPERVISOR='+repr(supervisor)+'\nHOST='+repr(host)+'\nCOLLECT='+repr(engine.COLLECT)+'\n'+(here/'runtime.py').read_text()
+        code = 'RUN_ID='+repr(run)+'\nATTEMPT='+str(attempt)+'\nWAIT_BUDGET='+str(budget)+'\nSESSIONS='+repr(pending)+'\nPORT_BASE='+str(58100 if resume_from_iteration == 5 else 55700 if external_resume else 52100+generation*1200 if resuming else 52100)+'\nCARRY_SOURCE='+repr(carry)+'\nPLAN_SOURCE='+repr((here/'plan.py').read_text())+'\nNPU_SOURCE='+repr(engine.NPU_SOURCE)+'\nSUPERVISOR='+repr(supervisor)+'\nHOST='+repr(host)+'\nCOLLECT='+repr(engine.COLLECT)+'\n'+(here/'runtime.py').read_text()
         current = invoke(args, code, min(4250, budget+640), run)
         assert current['run_id'] == run
         (audit/(run+'.json')).write_text(json.dumps(current))

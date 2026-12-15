@@ -25,6 +25,16 @@ def channel11_constructor_interruption(text, external_nodes, empty_constructor_r
                 'inference.py' in text and 'test_mega_moe.py' in text)
 
 
+def shutdown_cleanup_interruption(text, external_nodes, empty_constructor_ranks, events):
+    import re
+    frames = re.findall(r'File "([^"]+)"', text)
+    return bool(external_nodes and empty_constructor_ranks == 8 and frames and
+                all('/torch_npu/' in path for path in frames) and
+                '_npu_shutdown(success)' in text and 'KeyboardInterrupt' in text and
+                not re.search(r'RuntimeError:|AssertionError:|ProcessExitedException:|Segmentation fault|MISMATCH|kernel execution failed', text) and
+                any(e.get('reason') == 'host_interference' and e.get('signal') == 15 for e in events))
+
+
 def recovered_constructor_record(record, previous, rank):
     source = f'/dev/shm/{CARRY_RUN}-node{rank//8}/main_before_a2/rank{rank:04d}.json'
     if not (record.get('rank') == rank and record.get('revision') == MAIN and
@@ -80,6 +90,10 @@ for path in base.glob('progress-rank*.json'):
  except (OSError,ValueError,KeyError):pass
 if not records and channel11_constructor_interruption(text,EXTERNAL_NODES,len(empty_ranks)):
  result.update(safe_interrupted_init=True,retry_reason='AIV_channel_acquire_tcp11_in_empty_constructor_with_rank0_external_occupancy')
+audit=base/'cleanup-events.jsonl'
+events=[json.loads(line) for line in audit.read_text().splitlines() if line.strip()] if audit.exists() else []
+if not records and shutdown_cleanup_interruption(text,EXTERNAL_NODES,len(empty_ranks),events):
+ result.update(safe_interrupted_init=True,retry_reason='torch_npu_shutdown_interrupted_after_audited_own_cleanup_before_measurements')
 result.update(node=NODE,known=True,log_bytes=p.stat().st_size,rank_records=len(records),
               verified_carried_constructor_records=len(records) if recovered_only else 0,
               verified_empty_constructor_ranks=len(empty_ranks))
