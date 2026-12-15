@@ -1,5 +1,6 @@
 """Build and validate the two 128B-marker variants before any timing experiment."""
 import json
+import argparse
 from pathlib import Path, PurePosixPath
 import shlex
 import subprocess as sp
@@ -39,10 +40,14 @@ def transfer():
     return extract, stage
 
 
-def main():
-    extract, stage = transfer()
+def main(resume=False):
+    if resume:
+        extract, stage = None, OUTPUT / 'arrival128'
+        assert stage.is_dir()
+    else:
+        extract, stage = transfer()
     remote = 'import concurrent.futures as cf,json,pathlib,shlex,subprocess as sp,sys\n'
-    remote += 'recipe=' + repr(str(REMOTE)) + '\nextract=' + repr(extract) + '\nopts=' + repr(OPTS) + '\n'
+    remote += 'recipe=' + repr(str(REMOTE)) + '\nextract=' + repr(extract) + '\nopts=' + repr(OPTS) + '\nresume=' + repr(resume) + '\n'
     remote += '''sys.path.insert(0,recipe)
 import controller
 root=pathlib.Path('/home/cyj/combine32-compare')
@@ -54,9 +59,10 @@ def setup(node):
   result=sp.run(['ssh',*opts,'root@7.248.102.'+str(node),command],stdin=source,stdout=output,stderr=sp.STDOUT,timeout=1800)
  rows=[json.loads(line) for line in log.read_text(errors='replace').splitlines() if line.startswith('{')]
  return dict(node=node,exit_code=result.returncode,evidence=rows[-4:])
-with cf.ThreadPoolExecutor(max_workers=4) as pool:rows=list(pool.map(setup,(65,66,67,68)))
-print(json.dumps(dict(stage='ARRIVAL128_BUILD_RESULTS',nodes=rows)),flush=True)
-if not all(row['exit_code']==0 and sum(r.get('stage')=='ARRIVAL128_NODE_READY' for r in row['evidence'])==2 for row in rows):raise SystemExit(1)
+if not resume:
+ with cf.ThreadPoolExecutor(max_workers=4) as pool:rows=list(pool.map(setup,(65,66,67,68)))
+ print(json.dumps(dict(stage='ARRIVAL128_BUILD_RESULTS',nodes=rows)),flush=True)
+ if not all(row['exit_code']==0 and sum(r.get('stage')=='ARRIVAL128_NODE_READY' for r in row['evidence'])==2 for row in rows):raise SystemExit(1)
 completed=[]
 for sequence,variant in enumerate(('old128','new128'),1):
  case='sentinel-32p-bs256-routepreload1215-new-arrival128-'+variant+'-profile1-mte'
@@ -103,4 +109,6 @@ print(json.dumps(dict(stage='ARRIVAL128_VALIDATION_COMPLETE',cases=completed,per
 
 
 if __name__ == '__main__':
-    raise SystemExit(main())
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--resume', action='store_true')
+    raise SystemExit(main(parser.parse_args().resume))
