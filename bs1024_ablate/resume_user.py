@@ -116,7 +116,8 @@ def main():
  stop=json.loads((root/'bs1024-ablate-stop-report.json').read_text());assert stop['paused'] and stop['cleanup_confirmed'] and stop['driver_termination_confirmed']
  assert stop['jump_controllers_remaining']==0 and len(stop['nodes'])==8 and all(n['owned_remaining']==0 and n['own_npu_pids']==0 and n['npu_queries_ok'] for n in stop['nodes'])
  preflight=json.loads((root/'bs1024-ablate-pause-checkpoint-status.json').read_text());assert preflight['resume1_driver']=='CANCELLED' and preflight['deployment_ready'] and preflight['nodes_verified']==8
- assert not preflight['checkpoint'].get('results'),'COMPLETED_REMOTE_CHECKPOINT_INSPECT_BEFORE_RESUME'
+ assert preflight['checkpoint']['state']=='BATCH_COMPLETE' and preflight['checkpoint']['run_id']=='bs1024-ablate-e5b6781b-20261215-p1-resume1-a2'
+ assert preflight['controller']['process_exists'] is False
  assert previous['completed_variants']==['main_before','cb_reference','Base','A1'] and len(previous['results'])==4
  assert all(r['correctness'] and r['bitwise_reference'] for r in previous['results'])
  assert len(previous['completed_workers'])==4 and all(len(w['nodes'])==8 and all(n['rc']==0 and n['owned_remaining']==0 for n in w['nodes']) for w in previous['completed_workers'])
@@ -126,6 +127,23 @@ def main():
  guard.CLASSIFIER=Path(__file__).with_name('init_guard.py').read_text()
  results=list(previous['results']);workers=list(previous['completed_workers']);attempts=list(previous['attempts']);complete=set(previous['completed_variants']);deadline=time.monotonic()+3600
  (root/'bs1024-ablate-phase1-before-user-resume2.json').write_text(json.dumps(previous))
+ checkpoint_code="import json,pathlib; p=pathlib.Path('/tmp/bs1024-ablate-e5b6781b-run/bs1024-ablate-e5b6781b-20261215-p1-resume1-a2-batch1.json'); print(p.read_text())"
+ recovered=invoke(args,checkpoint_code,25)
+ assert recovered['run_id']==preflight['checkpoint']['run_id'] and recovered['state']=='BATCH_COMPLETE'
+ assert len(recovered['results'])==1 and len(recovered['workers'])==1
+ recovered_group=recovered['workers'][0]
+ assert recovered_group['label']=='A2_p1_resume1_a2' and len(recovered_group['nodes'])==8
+ assert all(n.get('rc')==0 and n.get('owned_remaining')==0 for n in recovered_group['nodes'])
+ recovered_row=recovered['results'][0]
+ assert recovered_row['label']==recovered_group['label'] and recovered_row['revision']==REV and recovered_row['bs']==1024 and recovered_row['capacity']==1024
+ assert recovered_row['correctness'] and recovered_row['bitwise_reference'] and recovered_row['max_diff']==0
+ assert recovered_row['samples']==30 and recovered_row['ranks']==64 and recovered_row['continuous_checks_per_rank']==32 and recovered_row['batch_calls']==20
+ assert len(recovered_row['rank_p50_us'])==64 and 'A2' not in complete
+ recovered_row.update(variant='A2',experiment_env=experiment(DG_PUSH_EARLY_SUBMIT=0),recovered_from_pause_checkpoint=True)
+ results.append(recovered_row);workers.append(recovered_group);complete.add('A2')
+ attempts.append({'variant':'A2','run_id':recovered['run_id'],'state':'BATCH_COMPLETE','recovered_after_user_pause':True,'idle_wait_seconds':recovered.get('idle_wait_seconds'),'npu_window_seconds':recovered.get('npu_window_seconds')})
+ (audit/'recovered-A2-checkpoint.json').write_text(json.dumps(recovered))
+
  marker=root/'bs1024-ablate-paused.json';old_marker=json.loads(marker.read_text());assert old_marker['paused'] and not old_marker['resume_authorized']
  (root/'bs1024-ablate-pause-before-user-resume2.json').write_text(json.dumps(old_marker))
  marker.write_text(json.dumps({'paused':False,'resume_authorized':True,'user_requested_resume':True,'state':'WAITING_IDLE','driver_task':'bs1024-ablate-phase1-resume','driver_iteration':2,'resumed_at_epoch':time.time()}))
