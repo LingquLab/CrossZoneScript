@@ -42,6 +42,10 @@ def choose_pair(groups,status,attempt):
     pairs=[pair for pair in itertools.combinations(groups,2) if len({h for g in pair for h in groups[g]})==8]
     assert pairs and all(len(hosts)==4 for hosts in groups.values())
     available=[pair for pair in pairs if all(status.get(host,False) for g in pair for host in groups[g])]
+    available.sort(key=lambda pair:len({g.split('32',1)[0] for g in pair}))
+    if available:
+        width=len({g.split('32',1)[0] for g in available[0]})
+        available=[pair for pair in available if len({g.split('32',1)[0] for g in pair})==width]
     candidates=available or pairs
     pair=candidates[attempt%len(candidates)]
     hosts=[host for g in pair for host in groups[g]]
