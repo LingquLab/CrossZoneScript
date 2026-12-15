@@ -2,9 +2,11 @@
 import argparse
 import copy
 import csv
+import faulthandler
 import json
 import math
 import os
+import signal
 from pathlib import Path
 import sys
 import time
@@ -39,6 +41,18 @@ def worker(local_rank, cfg):
     path = out / f'rank{rank:04d}.json'
     record = dict(rank=rank, revision=expected_revision, label=cfg['label'], session=cfg['session'],
                   cases=[], traces=[], stage='constructing', complete=False, init_dist_seconds=time.monotonic()-started)
+    signal_log = (out / f'signal-rank{rank:04d}.log').open('a')
+    faulthandler.register(signal.SIGTERM, file=signal_log, all_threads=True, chain=True)
+    if cfg.get('carry_from'):
+        carry = cfg['carry_from']
+        assert cfg['session'] == 'main_before' and carry == {'run_id': 'combine-slice-e5b6781b-20261215-a2', 'label': 'main_before_a2'}
+        previous_path = Path('/dev/shm') / (carry['run_id']+f'-node{rank//8}') / carry['label'] / f'rank{rank:04d}.json'
+        previous = json.loads(previous_path.read_text())
+        assert previous['rank'] == rank and previous['revision'] == MAIN
+        assert [(c['group'], c['bs']) for c in previous['cases']] == [('G0', 32), ('G0', 64)]
+        assert all(c['correctness'] and c['bitwise_reference'] and c['max_diff'] == 0 and
+                   c['urma_rows'] == c['expected_urma_rows'] and len(c['samples_us']) == 30 for c in previous['cases'])
+        record['cases'] = [dict(c, recovered_from=str(previous_path)) for c in previous['cases']]
 
     def save(stage):
         record['stage'] = stage
@@ -138,6 +152,7 @@ def worker(local_rank, cfg):
         def measure(name, env, bs):
             set_env(env)
             for seed in [1, 0]:
+                save(f'{name}/bs{bs}/check_seed{seed}')
                 case = bind(bs, seed)
                 case.y.fill_(float('nan'))
                 case.buffer._combine_urma_rows.fill_(-1)
@@ -152,6 +167,7 @@ def worker(local_rank, cfg):
                 clocks.append(info)
 
             samples = out / f'{name}-bs{bs}-rank{rank:04d}.csv'
+            save(f'{name}/bs{bs}/timer0_measurement')
             bench_msprof(forward, kernel_names='mega_moe_impl', num_warmups=10, num_tests=30,
                          backend='fast', barrier_comm_profiling=True, sample_csv=samples)
             with samples.open(newline='') as stream:
@@ -168,6 +184,7 @@ def worker(local_rank, cfg):
                 case.run_fused(low_latency=True)
                 verify(case, bs, seed)
             case = bind(bs)
+            save(f'{name}/bs{bs}/batch20')
             torch.npu.synchronize()
             dist.barrier(group)
             start, end = torch.npu.Event(enable_timing=True), torch.npu.Event(enable_timing=True)
@@ -189,6 +206,8 @@ def worker(local_rank, cfg):
 
         for name, env, values in groups:
             for bs in values:
+                if any(c['group'] == name and c['bs'] == bs for c in record['cases']):
+                    continue
                 measure(name, env, bs)
 
         if cfg['session'] == 'candidate':
@@ -239,6 +258,8 @@ def worker(local_rank, cfg):
             large.destroy()
         small.destroy()
         dist.destroy_process_group()
+        faulthandler.unregister(signal.SIGTERM)
+        signal_log.close()
 
 
 def main():

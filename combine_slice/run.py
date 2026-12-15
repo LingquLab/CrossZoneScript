@@ -79,10 +79,32 @@ def main():
     assert prior['state'] == 'BATCH_COMPLETE' and all(n.get('rc') == 0 and n.get('owned_remaining') == 0 for w in prior['completed_workers'] for n in w['nodes'])
     prior_driver = json.loads((root / 'runs/bs1024-ablate-phase3/4/execution/execution.json').read_text())
     assert prior_driver['status'] == 'EXITED' and prior_driver['exit_code'] == 0
-    audit = root / 'combine-slice-run-audit'
+    resuming = args.get('resume', False)
+    assert isinstance(resuming, bool)
+    recovery = None
+    if resuming:
+        driver = json.loads((root/'runs/combine-slice-run/1/execution/execution.json').read_text())
+        assert driver['status'] == 'EXITED' and driver['exit_code'] == 1
+        previous = json.loads((root/'combine-slice-full.json').read_text())
+        assert previous['state'] == 'WORKER_FAILED_OR_CLEANUP_UNCONFIRMED' and previous['completed_sessions'] == [] and previous['results'] == []
+        last = previous['last_attempt']
+        assert last['run_id'] == 'combine-slice-e5b6781b-20261215-a2'
+        assert len(last['workers']) == 1 and last['workers'][0]['session'] == 'main_before'
+        assert len(last['workers'][0]['nodes']) == 8 and all(n['owned_remaining'] == 0 for n in last['workers'][0]['nodes'])
+        recovery = json.loads((root/'combine-slice-recovered-main-before.json').read_text())
+        assert recovery['read_only'] and not recovery['tests_started'] and recovery['records_verified'] == 64
+        assert recovery['source_run_id'] == last['run_id'] and [r['bs'] for r in recovery['recovered_results']] == [32, 64]
+        assert all(r['correctness'] and r['bitwise_reference'] and r['max_diff'] == 0 and r['urma_rows_sum'] == r['expected_urma_rows_sum'] for r in recovery['recovered_results'])
+        details = json.loads((root/'combine-slice-run-exit-diagnostic.json').read_text())
+        assert len(details['worker_logs']) == 8 and all(any('ProcessExitedException:' in line and 'signal SIGTERM' in line for line in n['errors']) for n in details['worker_logs'])
+        assert all(n['log_elapsed_from_parent_start_seconds'] < n['timeout'] for n in recovery['nodes'])
+    audit = root / ('combine-slice-run-resume1-audit' if resuming else 'combine-slice-run-audit')
     audit.mkdir(exist_ok=True)
     assert not (audit/'initial.json').exists(), 'ALREADY_ATTEMPTED_INSPECT_SAVED_STATE'
     (audit/'initial.json').write_text(json.dumps(deployment))
+    if resuming:
+        (audit/'previous-report.json').write_text(json.dumps(previous))
+        (audit/'recovered-main-before.json').write_text(json.dumps(recovery))
     engine = load('slice_supervised_engine', here.parent / 'hybrid_bench/run.py')
     guard = load('slice_external_guard', here.parent / 'early_shared/auto3.py')
     guard.CLASSIFIER = (here.parent / 'bs1024_ablate/init_guard.py').read_text()
@@ -92,11 +114,19 @@ def main():
     supervisor = supervisor.replace("env.update(CFG.get('experiment_env',{}))", "env.update(CFG.get('experiment_env',{}))\nenv.update(TMPDIR=str(root/'tmp'),TMP=str(root/'tmp'),TEMP=str(root/'tmp'))")
     assert supervisor.count('if owned():cleanup()') == 1
     supervisor = supervisor.replace('if owned():cleanup()', 'for _round in range(3):\n  if not owned():break\n  cleanup()')
+    supervisor = supervisor.replace('def cleanup():', "def cleanup(reason='post_parent_exit'):")
+    supervisor = supervisor.replace('try:os.kill(pid,sig)', "try:\n     with (out/'cleanup-events.jsonl').open('a') as stream:stream.write(json.dumps({'at_epoch':time.time(),'reason':reason,'signal':int(sig),'pid':pid,'start_time':start})+'\\n')\n     os.kill(pid,sig)")
+    supervisor = supervisor.replace('rc=124;cleanup();', "rc=124;cleanup('worker_timeout');")
+    host = engine.HOST.replace(r"'\ncleanup()\n'", r"'\ncleanup(\"host_interference\")\n'")
     compile(supervisor, 'slice-supervisor', 'exec')
+    compile(host, 'slice-host-supervisor', 'exec')
     deadline = time.monotonic() + 3600
     sessions = ['main_before', 'candidate', 'main_after']
     report = dict(state='WAITING_IDLE', revision=REV, results=[], traces=[], completed_sessions=[],
                   completed_workers=[], attempts=[], session_timings={})
+    if recovery:
+        report['recovery'] = dict(source_run_id=recovery['source_run_id'], recovered_cases=[['G0', 32], ['G0', 64]],
+                                  signal_source='unknown', controlled_resume_limit=1)
 
     def save(state):
         report['state'] = state
@@ -116,9 +146,10 @@ def main():
         budget = int(deadline-time.monotonic())
         if budget < 10:
             break
-        run = 'combine-slice-e5b6781b-20261215-a'+str(attempt)
+        run = 'combine-slice-e5b6781b-20261215'+('-resume1' if resuming else '')+'-a'+str(attempt)
         (audit/'active.json').write_text(json.dumps(dict(run_id=run, sessions=pending, attempt=attempt)))
-        code = 'RUN_ID='+repr(run)+'\nATTEMPT='+str(attempt)+'\nWAIT_BUDGET='+str(budget)+'\nSESSIONS='+repr(pending)+'\nPLAN_SOURCE='+repr((here/'plan.py').read_text())+'\nNPU_SOURCE='+repr(engine.NPU_SOURCE)+'\nSUPERVISOR='+repr(supervisor)+'\nHOST='+repr(engine.HOST)+'\nCOLLECT='+repr(engine.COLLECT)+'\n'+(here/'runtime.py').read_text()
+        carry = dict(run_id='combine-slice-e5b6781b-20261215-a2', label='main_before_a2') if resuming else None
+        code = 'RUN_ID='+repr(run)+'\nATTEMPT='+str(attempt)+'\nWAIT_BUDGET='+str(budget)+'\nSESSIONS='+repr(pending)+'\nPORT_BASE='+str(53300 if resuming else 52100)+'\nCARRY_SOURCE='+repr(carry)+'\nPLAN_SOURCE='+repr((here/'plan.py').read_text())+'\nNPU_SOURCE='+repr(engine.NPU_SOURCE)+'\nSUPERVISOR='+repr(supervisor)+'\nHOST='+repr(host)+'\nCOLLECT='+repr(engine.COLLECT)+'\n'+(here/'runtime.py').read_text()
         current = invoke(args, code, min(4250, budget+640), run)
         assert current['run_id'] == run
         (audit/(run+'.json')).write_text(json.dumps(current))

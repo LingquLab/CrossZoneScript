@@ -85,6 +85,10 @@ else:
         if remaining < 45:
             save('WINDOW_BUDGET_ENDED')
             break
+        # Keep the candidate session intact instead of killing it midway through G1..G5.
+        if number and remaining < {'main_before': 150, 'candidate': 500, 'main_after': 140}[session]:
+            save('WINDOW_BUDGET_ENDED')
+            break
         if number and not occupancy().get('safe_to_use'):
             save('EXTERNAL_BETWEEN_SESSIONS')
             break
@@ -98,7 +102,9 @@ else:
             cfg = dict(node=node, root=root, source=root+'/'+kind+'-'+revision[:7]+'/src',
                        data='/dev/shm/'+RUN_ID+'-node'+str(node), label=label, revision=revision,
                        run_id=RUN_ID, session=session, sizes=SIZES, kind=kind,
-                       experiment_env={}, port=52100+ATTEMPT*4+number, timeout=min(500, remaining))
+                       experiment_env={}, port=PORT_BASE+ATTEMPT*4+number, timeout=min(500, remaining))
+            if session == 'main_before' and CARRY_SOURCE:
+                cfg['carry_from'] = CARRY_SOURCE
             code = 'CFG='+repr(cfg)+'\nSUPERVISOR='+repr(SUPERVISOR)+'\n'+HOST
             try:
                 return remote(node, code, timeout=cfg['timeout']+65)
