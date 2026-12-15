@@ -1,0 +1,161 @@
+"""Run the fixed G0..G6 matrix in bounded, supervised batches with three revision sessions."""
+import argparse
+import hashlib
+import importlib.util
+import json
+from pathlib import Path
+import shlex
+import sys
+import tempfile
+import time
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'mega_env'))
+from pod_probe import run_jump
+
+from plan import MAIN, REV
+
+
+def load(name, path):
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def invoke(args, code, timeout, run=None):
+    compile(code, 'combine-slice-remote', 'exec')
+    command = 'python3 -' if run is None else shlex.join(['env', 'MEGAMOE_CONTROLLER_RUN_ID='+run,
+                                                       'MEGAMOE_CONTROLLER_BATCH=1', 'python3', '-'])
+    with tempfile.TemporaryFile() as stream:
+        stream.write(code.encode())
+        stream.seek(0)
+        return json.loads(run_jump(args, command, input_file=stream, timeout=timeout))
+
+
+def gates(rows):
+    table = {(r['group'], r['bs']): r for r in rows}
+    drift = {bs: (table['G6', bs]['p50_us']/table['G0', bs]['p50_us']-1)*100 for bs in [32, 64, 128, 1024]}
+    stable = all(abs(value) < .5 for value in drift.values())
+    metrics = ['p50_us', 'p95_us', 'batch_mean_max_rank_us']
+    regressions = []
+    for bs in [32, 64, 128, 256, 512, 1024]:
+        for metric in metrics:
+            reference = min(table[group, bs][metric] for group in ['G0', 'G6'] if (group, bs) in table)
+            if table['G1', bs][metric] > reference:
+                regressions.append(dict(bs=bs, metric=metric, candidate=table['G1', bs][metric], main=reference,
+                                        change_pct=(table['G1', bs][metric]/reference-1)*100))
+    gains = {bs: (1-table['G1', bs]['p50_us']/table['G0', bs]['p50_us'])*100 for bs in [64, 128, 256, 512]}
+    return dict(main_drift_pct=drift, main_drift_under_half_percent=stable,
+                G1_regressions=regressions, G1_mid_bs_gain_pct=gains,
+                G1_independent_merge_gate=stable and not regressions and all(v >= 1 for v in gains.values()),
+                interpretation='Strict observed nonregression gate; small differences remain subject to measurement noise')
+
+
+def compact(report):
+    keep = ['group', 'bs', 'p50_us', 'p95_us', 'batch_mean_max_rank_us', 'correctness',
+            'bitwise_reference', 'max_diff', 'urma_rows_correct', 'urma_rows_sum', 'expected_urma_rows_sum']
+    return dict(state=report['state'], revision=REV, completed_sessions=report['completed_sessions'],
+                group_configs={r['group']: dict(revision=r['revision'], env=r['env']) for r in report['results']},
+                results=[{key: row[key] for key in keep} for row in report['results']],
+                traces=report['traces'], selection=report.get('selection'), gates=report.get('gates'),
+                session_timings=report['session_timings'], last_attempts=report['attempts'][-8:],
+                all_completed_owned_remaining_zero=all(n.get('owned_remaining') == 0 for w in report['completed_workers'] for n in w['nodes']))
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--args-file', required=True)
+    args = json.loads(Path(parser.parse_args().args_file).read_text())
+    root, here = Path.cwd(), Path(__file__).resolve().parent
+    deployment = json.loads((root / 'combine-slice-deploy.json').read_text())
+    assert deployment['ready'] and len(deployment['nodes']) == 8
+    packages = json.loads((here / 'packages.json').read_text())
+    worker_hash = hashlib.sha256((here / 'worker.py').read_bytes()).hexdigest()
+    helper_hashes = {name: hashlib.sha256((here/name).read_bytes()).hexdigest() for name in ['plan.py', 'trace_summary.py']}
+    assert all(n['references_verified'] and n['worker_sha256'] == worker_hash and n['helper_sha256'] == helper_hashes and
+               [(p['label'], p['revision'], p['binary_sha256']) for p in n['packages']] ==
+               [(p['label'], p['revision'], p['binary_sha256']) for p in packages] for n in deployment['nodes'])
+    prior = json.loads((root / 'bs1024-ablate-phase3-full.json').read_text())
+    assert prior['state'] == 'BATCH_COMPLETE' and all(n.get('rc') == 0 and n.get('owned_remaining') == 0 for w in prior['completed_workers'] for n in w['nodes'])
+    prior_driver = json.loads((root / 'runs/bs1024-ablate-phase3/4/execution/execution.json').read_text())
+    assert prior_driver['status'] == 'EXITED' and prior_driver['exit_code'] == 0
+    audit = root / 'combine-slice-run-audit'
+    audit.mkdir(exist_ok=True)
+    assert not (audit/'initial.json').exists(), 'ALREADY_ATTEMPTED_INSPECT_SAVED_STATE'
+    (audit/'initial.json').write_text(json.dumps(deployment))
+    engine = load('slice_supervised_engine', here.parent / 'hybrid_bench/run.py')
+    guard = load('slice_external_guard', here.parent / 'early_shared/auto3.py')
+    guard.CLASSIFIER = (here.parent / 'bs1024_ablate/init_guard.py').read_text()
+    supervisor = engine.SUPERVISOR.replace("str(root/'worker.py')", "str(root/'worker_slice.py')")
+    assert supervisor.count("str(root/'jit'/CFG['label'])") == 1
+    supervisor = supervisor.replace("str(root/'jit'/CFG['label'])", "str(root/'jit'/CFG['kind'])")
+    supervisor = supervisor.replace("env.update(CFG.get('experiment_env',{}))", "env.update(CFG.get('experiment_env',{}))\nenv.update(TMPDIR=str(root/'tmp'),TMP=str(root/'tmp'),TEMP=str(root/'tmp'))")
+    assert supervisor.count('if owned():cleanup()') == 1
+    supervisor = supervisor.replace('if owned():cleanup()', 'for _round in range(3):\n  if not owned():break\n  cleanup()')
+    compile(supervisor, 'slice-supervisor', 'exec')
+    deadline = time.monotonic() + 3600
+    sessions = ['main_before', 'candidate', 'main_after']
+    report = dict(state='WAITING_IDLE', revision=REV, results=[], traces=[], completed_sessions=[],
+                  completed_workers=[], attempts=[], session_timings={})
+
+    def save(state):
+        report['state'] = state
+        (root/'combine-slice-full.json').write_text(json.dumps(report))
+        encoded = json.dumps(compact(report), separators=(',', ':'))
+        assert len(encoded.encode()) < 16000, 'COMPACT_REPORT_EXCEEDS_LIMIT'
+        (root/'combine-slice-summary.json').write_text(encoded)
+        return encoded
+
+    save('WAITING_IDLE')
+    for attempt in range(1, 40):
+        pending = [session for session in sessions if session not in report['completed_sessions']]
+        if not pending:
+            report['gates'] = gates(report['results'])
+            print(save('BATCH_COMPLETE'))
+            return
+        budget = int(deadline-time.monotonic())
+        if budget < 10:
+            break
+        run = 'combine-slice-e5b6781b-20261215-a'+str(attempt)
+        (audit/'active.json').write_text(json.dumps(dict(run_id=run, sessions=pending, attempt=attempt)))
+        code = 'RUN_ID='+repr(run)+'\nATTEMPT='+str(attempt)+'\nWAIT_BUDGET='+str(budget)+'\nSESSIONS='+repr(pending)+'\nPLAN_SOURCE='+repr((here/'plan.py').read_text())+'\nNPU_SOURCE='+repr(engine.NPU_SOURCE)+'\nSUPERVISOR='+repr(supervisor)+'\nHOST='+repr(engine.HOST)+'\nCOLLECT='+repr(engine.COLLECT)+'\n'+(here/'runtime.py').read_text()
+        current = invoke(args, code, min(4250, budget+640), run)
+        assert current['run_id'] == run
+        (audit/(run+'.json')).write_text(json.dumps(current))
+        report['last_attempt'] = current
+        report['attempts'].append(dict(attempt=attempt, run_id=run, state=current['state'],
+                                       completed_sessions=current['completed_sessions'],
+                                       idle_wait_seconds=current.get('idle_wait_seconds'),
+                                       npu_window_seconds=current.get('npu_window_seconds')))
+        for session in current['completed_sessions']:
+            assert session not in report['completed_sessions']
+            workers = next(w for w in current['workers'] if w['session'] == session)
+            assert len(workers['nodes']) == 8 and all(n.get('rc') == 0 and n.get('owned_remaining') == 0 for n in workers['nodes'])
+            report['completed_workers'].append(workers)
+            report['completed_sessions'].append(session)
+            report['results'] += [r for r in current['results'] if r['session'] == session]
+            report['session_timings'][session] = current['session_timings'][session]
+        if 'selection' in current:
+            report['selection'] = current['selection']
+            report['traces'] += current['traces']
+        save(current['state'])
+        if current['state'] in ['BATCH_COMPLETE', 'WINDOW_BUDGET_ENDED', 'EXTERNAL_BETWEEN_SESSIONS', 'FRESH_GATE_NOT_IDLE']:
+            continue
+        if current['state'] == 'WAITING_IDLE_WINDOW_ENDED':
+            print(save(current['state']))
+            return
+        assert current['state'] == 'WORKER_FAILED_OR_CLEANUP_UNCONFIRMED'
+        interrupted = dict(state=current['state'], workers=[current['workers'][-1]])
+        label = guard.assert_clean_external(interrupted)
+        external_nodes = [n['node'] for n in interrupted['workers'][0]['nodes'] if 'external' in n.get('interference', [])]
+        log_code = 'RUN='+repr(run)+'\nLABEL='+repr(label)+'\nEXTERNAL_NODES='+repr(external_nodes)+'\nCLASSIFIER='+repr(guard.CLASSIFIER)+'\n'+guard.LOG_CHECK
+        diagnostic = invoke(args, log_code, 45)
+        (audit/(run+'-logs.json')).write_text(json.dumps(diagnostic))
+        assert len(diagnostic['nodes']) == 8 and all(n.get('known') and (not n.get('error_signals') or n.get('safe_interrupted_init')) for n in diagnostic['nodes']), 'WORKER_ERROR_OR_UNKNOWN_LOG_STOP'
+        save('WAITING_IDLE_AFTER_EXTERNAL')
+    print(save('AUTO_BUDGET_ENDED'))
+    raise SystemExit(1)
+
+
+if __name__ == '__main__':
+    main()
