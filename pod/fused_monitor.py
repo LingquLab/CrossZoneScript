@@ -14,6 +14,8 @@ def program(args):
     assert re.fullmatch('[0-9a-f]{64}',cfg['manifest'])
     assert re.fullmatch('/dev/shm/dispatch-3a04090e-'+cfg['sha'][:9]+'-[a-z0-9-]{1,20}',cfg['root'])
     assert re.fullmatch('dispatch-3a04090e-[a-z0-9-]{1,24}',cfg['run'])
+    cfg['idle_seconds']=args.get('idle_seconds',5)
+    assert cfg['idle_seconds'] in (5,25)
     cfg['port']=args['master_port']
     assert 49000<=cfg['port']<=49999
     scripts={name:(HERE/(('' if name=='occupancy' else 'fused_')+name+'.py')).read_text(encoding='utf-8') for name in ['worker','occupancy','harvest']}

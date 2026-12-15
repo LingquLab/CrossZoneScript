@@ -14,7 +14,7 @@ for attempt in range(6):
     try:
         report=json.loads(path.read_text())
         assert report['run']==run
-        keep=('run','revision','started','state','checked_at','polls','occupancy','owned_remaining','epoch')
+        keep=('run','revision','started','state','checked_at','polls','occupancy','skipped_gaps','longest_skipped_s','stable_idle_seconds','owned_remaining','epoch')
         result={k:report[k] for k in keep if k in report}
         result['age_s']=int(time.time()-path.stat().st_mtime)
         print(json.dumps(result))

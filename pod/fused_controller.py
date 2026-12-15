@@ -17,7 +17,7 @@ work=cache/cfg['run']
 work.mkdir()
 lock=cache/'fused-idle5.lock'
 result=dict(run=cfg['run'],revision=cfg['sha'],root=cfg['root'],started=False,polls=0,state='CHECK',
-            stable_idle_seconds=5)
+            stable_idle_seconds=cfg['idle_seconds'],skipped_gaps=0,longest_skipped_s=0)
 def checkpoint():
     (work/'status.json').write_text(json.dumps(result))
 
@@ -63,11 +63,14 @@ def gate(jobs):
         if poll():
             if since is None:
                 since=time.monotonic()
-            if time.monotonic()-since>=5:
+            if time.monotonic()-since>=cfg['idle_seconds']:
                 if poll() and all(x==['idle']*8 for x in all_nodes('occupancy')):
                     return True
                 since=None
         else:
+            if since is not None:
+                result['skipped_gaps']+=1
+                result['longest_skipped_s']=max(result['longest_skipped_s'],round(time.monotonic()-since,1))
             since=None
         time.sleep(1)
     return False
