@@ -2,6 +2,7 @@
 import argparse
 import contextlib
 import json
+import re
 from pathlib import Path
 import runpy
 import traceback
@@ -50,13 +51,14 @@ print(json.dumps({'evidence':str(case),'samples':800,'metric':'last local core e
 def main():
     parser=argparse.ArgumentParser();parser.add_argument('--args-file',required=True)
     args=json.loads(Path(parser.parse_args().args_file).read_text(encoding='utf-8'))
-    assert args['revision']=='5ec5eaaee3c6375841643bacf5f4ed6568da872a'
+    assert re.fullmatch('[0-9a-f]{40}',args['revision'])
+    percent=args.get('rdma_percent_requested',14);assert percent in (13,14)
     assert args['host']=='root@90.90.93.79' and args['bs']==512 and args['receiver_quiet_us']==0
     assert args['source_repository']=='Choasp/UBX' and args['clock_aligned'] is True and args['profile_mode']=='standard'
     assert args['core_tracks_only'] is True and args['mixed_roles'] is True
     folder=Path(__file__).resolve().parent;prefix=args['revision'][:12];label='operator-full-assist-detail-'+prefix
     invoke=runpy.run_path(str(folder/'operator_full_build_measure.py'))['invoke']
-    state={'revision':args['revision'],'host':args['host'],'bs':512,'rdma_percent_requested':14,
+    state={'revision':args['revision'],'host':args['host'],'bs':512,'rdma_percent_requested':percent,
            'receiver_quiet_us':0,'profile_mode':'standard','clock_aligned':True,'core_tracks_only':True,
            'attempt_limit':10,'attempts':[],'passed':False,'reboot':False,'phase':'building'}
     journal=Path(label+'.green.json')
@@ -79,7 +81,7 @@ def main():
         passed=(saved.get('remote_exit')==0 and summary.get('status')=='PASS' and summary.get('full_abi')==4
                 and summary.get('receiver_workers')==32 and summary.get('relay_workers')==24
                 and summary.get('profile_mode')=='standard' and summary.get('clock_aligned') is True
-                and summary.get('rdma_percent_requested')==14 and summary.get('receiver_quiet_us')==0
+                and summary.get('rdma_percent_requested')==percent and summary.get('receiver_quiet_us')==0
                 and summary.get('bs')==512 and summary.get('rounds')==61 and summary.get('measured_rounds')==50)
         record={'attempt':attempt,'trial':trial,'passed':passed,'exit_code':code,'evidence':saved.get('evidence'),
                 'trace_count':saved.get('trace_count',0),'operator_launched':bool(saved.get('round_records'))}
