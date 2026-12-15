@@ -55,15 +55,16 @@ tar xzf sources.tgz -C src
 echo {sha} > revision.txt
 """, input_file=stream, timeout=150)
     report['stage']='compile'
-    build=shlex.quote((HERE/'build.sh').read_text(encoding='utf-8'))
+    fused_only=args.get('fused_compile_only',False)
+    build=shlex.quote((HERE/('fused_build.sh' if fused_only else 'build.sh')).read_text(encoding='utf-8'))
     result=container(f"""cd {root} || exit 1
-timeout -k 10 540 bash -c {build} >build.log 2>&1
+timeout -k 10 800 bash -c {build} >build.log 2>&1
 if [[ $? == 0 && -s artifacts.sha256 ]]; then
   sha256sum artifacts.sha256
 else
   echo BUILD_FAILURE
   grep -iE 'error:|undefined reference|no such file|not found|failed|NO_TORCH' build.log | head -8 | cut -c1-190
-fi""", timeout=580)
+fi""", timeout=840)
     if 'BUILD_FAILURE' in result:
         Path('dispatch-build-failure.txt').write_text(result, encoding='utf-8')
         report['diagnostics']=[re.sub(r'[^a-zA-Z0-9.:, +_()<>*/=-]', '', line)[:180]
@@ -71,6 +72,11 @@ fi""", timeout=580)
         return False
     manifest=result.strip().splitlines()[-1].split()[0]
     assert re.fullmatch('[a-f0-9]{64}',manifest)
+    if fused_only:
+        artifacts=container(f'cd {root} && sha256sum -c artifacts.sha256',timeout=40)
+        assert artifacts.count(': OK')==7
+        report.update(stage='offline_compiled',manifest=manifest,device_variants=6,host_extension=True)
+        return True
     report.update(stage='deploy',manifest=manifest)
     cfg=dict(root=root,sha=sha,hosts=hosts,manifest=manifest)
     report['deployment']=jump(args,'cfg='+repr(cfg)+'\n'+(HERE/'deploy.py').read_text(encoding='utf-8'),260)
@@ -91,5 +97,5 @@ if __name__=='__main__':
         import traceback
         report['line']=traceback.extract_tb(exc.__traceback__)[-1].lineno
     report['prepared']=ok
-    print(json.dumps(report,separators=(',',':')))
+    print(json.dumps(report,separators=(',',':')),file=sys.stdout if ok else sys.stderr)
     sys.exit(0 if ok else 1)
