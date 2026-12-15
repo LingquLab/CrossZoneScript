@@ -27,6 +27,27 @@ def remote(host, command, payload=None, timeout=120):
                           input=payload, capture_output=True, timeout=timeout)
 
 
+def check_idle(folder,args,env_file,label):
+    # 清理后仍可能有新任务进入；仅对已确认busy执行用户授权清理，unknown立即停止。
+    attempts=4 if args.get('clear_occupants',False) else 1
+    for attempt in range(1,attempts+1):
+        command=[sys.executable,str(folder/'npu_status_check.py'),str(env_file)]
+        if not args.get('clear_occupants',False):command+=['--wait-timeout','120','--interval','5']
+        checked=subprocess.run(command,capture_output=True,timeout=150)
+        Path(label+'.green.json').write_bytes(checked.stdout)
+        Path(label+'-'+str(attempt)+'.green.log').write_bytes(checked.stdout+checked.stderr)
+        data=json.loads(checked.stdout)
+        if checked.returncode==0 and data['safe_to_use']:return
+        assert checked.returncode==1 and data.get('status')=='busy' and data['summary']['unknown']==0, 'NPU occupancy indeterminate; no workload launched'
+        if not args.get('clear_occupants',False) or attempt==attempts:break
+        release_label='operator-full-'+args['revision'][:12]+'-'+args.get('trial','trial1')+'-'+label+'-'+str(attempt)+'-release'
+        released=remote(args['host'],['python3','-I','-',release_label,'root-'+args['host'].rsplit('.',1)[1]],
+            (folder/'shared24/release_devices79.py').read_bytes(),timeout=160)
+        Path(release_label+'.green.log').write_bytes(released.stdout+released.stderr)
+        assert released.returncode==0 and json.loads(released.stdout)['ready'], 'busy-gate resource cleanup failed; no workload launched'
+    raise AssertionError('NPU remains busy after bounded cleanup; no workload launched')
+
+
 SOURCE_QUERY = r'''import hashlib,json,pathlib,sys
 root,baseline=(pathlib.Path(p) for p in sys.argv[1:3])
 expected=set(json.loads(sys.argv[3]));changed=set();checked=0
@@ -153,10 +174,7 @@ def main():
                      'probe_timeout_seconds': 30},
                      'environments': [{'name': 'operator-full', 'host': host.split('@')[1]}]}
         env_file = Path('operator-full-env-list.json');env_file.write_text(json.dumps(inventory), encoding='utf-8')
-        checked = subprocess.run([sys.executable, str(folder/'npu_status_check.py'), str(env_file),
-            '--wait-timeout', '120', '--interval', '5'], capture_output=True, timeout=150)
-        Path('operator-full-idle.green.json').write_bytes(checked.stdout)
-        assert checked.returncode==0 and json.loads(checked.stdout)['safe_to_use'], 'NPU devices busy or indeterminate; no workload launched'
+        check_idle(folder,args,env_file,'operator-full-idle')
         if args.get('clock_aligned', False):
             previous = sys.argv
             try:
@@ -174,10 +192,7 @@ def main():
                 assert released.returncode==0,'post-calibration resource cleanup failed; full operator not launched'
                 assert json.loads(released.stdout)['ready'] is True
             # Calibration children have exited; wait for their contexts to disappear.
-            checked = subprocess.run([sys.executable, str(folder/'npu_status_check.py'), str(env_file),
-                '--wait-timeout', '120', '--interval', '5'], capture_output=True, timeout=150)
-            Path('operator-full-post-clock-idle.green.json').write_bytes(checked.stdout)
-            assert checked.returncode==0 and json.loads(checked.stdout)['safe_to_use'], 'NPU devices not idle after calibration'
+            check_idle(folder,args,env_file,'operator-full-post-clock-idle')
         for key in ('cann_env','rootinfo','fixture'):
             assert str(args[key]).startswith('/') and '\n' not in args[key]
         bs=args.get('bs',512);assert bs in (32,64,128,256,512)
