@@ -14,6 +14,7 @@ import node_case
 ROOT = node_case.ROOT
 RECIPE = ROOT / 'routepreload1215/recipe'
 PIN = 'e0de0a331975f414fa5b43b692c909920035ae66'
+TARGET = 'preload'
 CONTROLS = dict(original=node_build.BASELINE, sentinel=node_build.SENTINEL)
 node_case.RECIPE = RECIPE
 
@@ -38,7 +39,7 @@ def build():
     archive = RECIPE / 'candidate.tar'
     assert receipt['revision'] == PIN and receipt['download_zone'] == 'green'
     assert sha(archive) == receipt['archive_sha256']
-    target = ROOT / 'preload'
+    target = ROOT / TARGET
     if (target / 'ep32-build-source.json').exists():
         verify_source(target, PIN)
     else:
@@ -88,7 +89,7 @@ def build():
         (target / 'ep32-build-source.json').write_text(json.dumps(manifest, indent=2))
     library = target / 'deep_gemm/_C.cpython-312-aarch64-linux-gnu.so'
     if not library.exists():
-        assert node_build.run_build('preload', target), 'CANDIDATE_HOST_BUILD_FAILED'
+        assert node_build.run_build(TARGET, target), 'CANDIDATE_HOST_BUILD_FAILED'
     assert library.is_file()
     saved = verify_source(target, PIN)
     source = node_build.SOURCE / 'scripts/profiling/combine_only'
@@ -99,7 +100,7 @@ def build():
     bench = make_bench.once(bench, 'if args.check_output and iteration == args.warmups + args.rounds - 1:', 'if args.check_output:')
     (RECIPE / 'bench.py').write_text(bench)
     launcher = make_bench.launcher32(launcher_source)
-    launcher = make_bench.once(launcher, 'case "$case_name" in\n', 'case "$case_name" in\n    sentinel-*-new-*) snapshot="$result/preload"; work="$result/preload-work"; options=(--sentinel) ;;\n')
+    launcher = make_bench.once(launcher, 'case "$case_name" in\n', 'case "$case_name" in\n    sentinel-*-new-*) snapshot="$result/' + TARGET + '"; work="$result/' + TARGET + '-work"; options=(--sentinel) ;;\n')
     assert sp.run(['bash', '-n'], input=launcher, text=True, capture_output=True).returncode == 0
     (RECIPE / 'run-case.sh').write_text(launcher)
     (RECIPE / 'run-env.sh').write_text((ROOT / 'recipe/run-env.sh').read_text())

@@ -24,9 +24,9 @@ def base():
             *OPTS, 'root@7.221.134.132']
 
 
-def download():
-    OUTPUT.mkdir(parents=True, exist_ok=True)
-    repo = OUTPUT / 'candidate-git'
+def download(pin=PIN, branch='codex/megamoe-sentinel-route-preload', output=OUTPUT):
+    output.mkdir(parents=True, exist_ok=True)
+    repo = output / 'candidate-git'
     repo.mkdir(exist_ok=True)
     git = shutil.which('git.exe') or shutil.which('git')
     env = os.environ.copy()
@@ -42,22 +42,22 @@ def download():
 
     def command(args, timeout=180):
         result = sp.run([git, *flags, '-C', str(repo), *args], env=env, capture_output=True, timeout=timeout)
-        with (OUTPUT / 'candidate-fetch.log').open('ab') as log:
+        with (output / 'candidate-fetch.log').open('ab') as log:
             log.write(result.stderr)
         assert result.returncode == 0, 'CANDIDATE_GIT_EXIT_' + str(result.returncode)
         return result.stdout
 
     if not (repo / '.git').is_dir(): command(['init'])
     command(['fetch', '--depth=3', 'https://github.com/LingquLab/DeepGEMM-Ascend.git',
-             'refs/heads/codex/megamoe-sentinel-route-preload'])
-    command(['cat-file', '-e', PIN + '^{commit}'])
-    command(['merge-base', '--is-ancestor', PIN, 'FETCH_HEAD'])
-    archive = OUTPUT / 'candidate.tar'
-    command(['archive', '--format=tar', '--output=' + str(archive.resolve()), PIN])
+             'refs/heads/' + branch])
+    command(['cat-file', '-e', pin + '^{commit}'])
+    command(['merge-base', '--is-ancestor', pin, 'FETCH_HEAD'])
+    archive = output / 'candidate.tar'
+    command(['archive', '--format=tar', '--output=' + str(archive.resolve()), pin])
     with archive.open('rb') as stream:
         digest = hashlib.file_digest(stream, 'sha256').hexdigest()
-    manifest = OUTPUT / 'candidate-source.json'
-    manifest.write_text(json.dumps(dict(revision=PIN, download_zone='green', archive_sha256=digest), indent=2), encoding='utf-8')
+    manifest = output / 'candidate-source.json'
+    manifest.write_text(json.dumps(dict(revision=pin, download_zone='green', archive_sha256=digest), indent=2), encoding='utf-8')
     return archive, manifest
 
 
