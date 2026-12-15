@@ -1,0 +1,155 @@
+"""9c273009 baseline: EP64 V0, URMA Dispatch + Combine.
+
+Launch through torchrun on eight nodes with eight workers each. All setup,
+correctness and clock calibration are outside the measured window.
+"""
+from datetime import timedelta
+import hashlib
+import json
+import os
+from pathlib import Path
+import sys
+
+import torch
+import torch_npu
+import torch.distributed as dist
+
+ROOT = Path(os.environ["MEGAMOE_RUN_ROOT"])
+SOURCE = Path(os.environ["MEGAMOE_RUNTIME_ROOT"]) / "runtime/source"
+OUT = ROOT / "results"
+sys.path[:0] = [str(SOURCE), str(SOURCE / "tests")]
+
+
+def main():
+    rank, local = int(os.environ["RANK"]), int(os.environ["LOCAL_RANK"])
+    torch.npu.set_device(local)
+    dist.init_process_group("hccl", timeout=timedelta(seconds=600), device_id=torch.device(f"npu:{local}"))
+    group = dist.group.WORLD
+    assert group.size() == 64
+    # Match the successful minimum diagnostic before registering AIV channels.
+    print(json.dumps(dict(rank=rank,stage="initial_allreduce_begin")),flush=True)
+    initial_collective = torch.ones((1,), dtype=torch.float32, device=f"npu:{local}")
+    dist.all_reduce(initial_collective, group=group)
+    torch.npu.synchronize()
+    assert initial_collective.item() == 64
+    print(json.dumps(dict(rank=rank,stage="initial_allreduce_pass")),flush=True)
+    import deep_gemm as dg
+    from deep_gemm.mega.clock_align import ClockAlign
+    from test_mega_moe import MegaMoECase, check_output
+
+    directory = OUT / f"rank{rank:04d}"
+    directory.mkdir(parents=True, exist_ok=True)
+
+    def stage(name, **details):
+        print(json.dumps(dict(rank=rank, stage=name, **details)), flush=True)
+
+    loaded_communication_libraries = sorted({line.split()[-1] for line in Path("/proc/self/maps").read_text().splitlines()
+                                             if any(name in line for name in ("libhccl", "libhcomm"))})
+    stage("prepare_reference", pid=os.getpid(), libraries=loaded_communication_libraries)
+    native = dg.SymmBuffer(group, 384, 256, 6, 5120, 2304, num_shared_experts=1)
+    stage("clock_validation_begin")
+    clock = ClockAlign(group, 200000)
+    dg._C._clock_align_sleep_until(0, clock.release)
+    warm_cycles = clock.release.cpu().tolist()
+    assert min(warm_cycles) > 0 and warm_cycles[1] >= warm_cycles[0]
+    clock_checks = []
+    for repeat in range(3):
+        with clock.launch(f"64P standard clock validation {repeat}") as (clock_info, release):
+            release()
+        clock_checks.append(dict(clock_info))
+    (directory / "clock_validation.json").write_text(json.dumps(clock_checks, indent=2))
+    stage("clock_validation_pass", repetitions=3)
+
+    case = MegaMoECase(group, 5120, 2304, 384, 6, 256, 1,
+                      with_baseline=False, base=native, routing="balanced")
+    case.create_inputs(256)
+    native_view = case.buffer
+    dg._C.set_dry_run(True)
+    case.run_fused(use_rms_norm=False, low_latency=True)
+    dg._C.set_dry_run(False)
+    dist.barrier(group)
+    case.run_fused(use_rms_norm=False, low_latency=True)
+    torch.npu.synchronize()
+    reference = case.y.clone()
+    stage("prepare_urma")
+    base = dg.SymmBuffer(group, 384, 256, 6, 5120, 2304,
+                         num_shared_experts=1, dispatch_urma_write=True)
+    base.prepare_combine_urma([r // 8 for r in range(64)])
+    case.buffer = dg.SymmBuffer(group, 384, 256, 6, 5120, 2304,
+                                num_shared_experts=1, base=base)
+    assert case.buffer.dispatch_urma_write and case.buffer._union_port_ids is None
+    case.combine_urma = True
+    urma_view = case.buffer
+    case.create_inputs(256)
+    padding = torch.empty((20000, 30000), dtype=torch.bfloat16, device=case.y.device)
+    padding.fill_(0.125)
+    padding_out = torch.empty_like(padding)
+    allreduce = torch.ones((1,), dtype=torch.float32, device=case.y.device)
+    stage("compile_urma")
+    dg._C.set_dry_run(True)
+    case.run_fused(use_rms_norm=False, low_latency=True)
+    dg._C.set_dry_run(False)
+    dist.barrier(group)
+    stage("warmup_urma")
+    for _ in range(3):
+        case.run_fused(use_rms_norm=False, low_latency=True)
+        torch.npu.synchronize()
+    check_output(case.y, reference)
+    assert bool(torch.isfinite(case.y).all().item())
+    (directory / "correctness.json").write_text(json.dumps({
+        "status": "PASS", "reference": "same weights/inputs; native MTE Dispatch + Combine fused kernel",
+        "independent_math_reference": False,
+    }, indent=2))
+    # Ensure exp kernel initialization is outside the submitted sequence too.
+    torch.exp(padding, out=padding_out)
+    torch.npu.synchronize()
+    headers = {str(p.relative_to(SOURCE)): hashlib.sha256(p.read_bytes()).hexdigest()
+               for p in (SOURCE / "deep_gemm/include").rglob("*.hpp")}
+    metadata = dict(
+        initial_collective="single-element float32 AllReduce plus synchronize before SymmBuffer; outside profiler", runtime_root=os.environ["ASCEND_HOME_PATH"],
+        revision="9c2730099c5ce95548ef617218a0b4bd5b8d26a1", rank=rank,
+        torch=torch.__version__, torch_npu=torch_npu.__version__, extension=dg._C.__file__,
+        extension_sha256=hashlib.sha256(Path(dg._C.__file__).read_bytes()).hexdigest(),
+        communication_library_sha256={Path(path).name: hashlib.sha256(Path(path).read_bytes()).hexdigest()
+                                      for path in loaded_communication_libraries},
+        loaded_communication_libraries=loaded_communication_libraries,
+        headers=headers, world_size=64, num_tokens=256, hidden=5120, topk=6,
+        intermediate_hidden=2304, experts=384, shared_experts=1, routing="balanced",
+        dispatch_urma_write=True, combine_urma=True, low_latency=True, union_sync=None,
+        timer_in_performance=False, timer_diagnostic_samples=0, padding_dtype="bfloat16", padding_shape=[20000,30000],
+        padding_calls=20, submitted_calls=30, discarded_calls=5, retained_calls=25,
+        clock_alignment_scope="calibration and stream release before the allreduce/padding window; no per-call waits",
+        end_to_end_latency=None, clock_warmup="independent sleep_until(0) before three unchanged standard ClockAlign validations; outside performance",
+    )
+    (directory / "metadata.json").write_text(json.dumps(metadata, indent=2))
+    stage("performance")
+    experimental = torch_npu.profiler._ExperimentalConfig(
+        profiler_level=torch_npu.profiler.ProfilerLevel.Level0,
+        export_type=[torch_npu.profiler.ExportType.Text],
+    )
+    with clock.launch("continuous submission window") as (alignment, release):
+        # All clock calibration host/device synchronization happens here.
+        release()
+        with torch_npu.profiler.profile(
+            activities=[torch_npu.profiler.ProfilerActivity.CPU, torch_npu.profiler.ProfilerActivity.NPU],
+            record_shapes=False, profile_memory=False, with_stack=False,
+            on_trace_ready=torch_npu.profiler.tensorboard_trace_handler(str(directory / "profiler")),
+            experimental_config=experimental,
+        ):
+            dist.all_reduce(allreduce, group=group)
+            torch.npu.synchronize()
+            # Required uninterrupted submission window starts here.
+            for _ in range(20):
+                torch.exp(padding, out=padding_out)
+            for _ in range(30):
+                case.run_fused(use_rms_norm=False, low_latency=True)
+            # Export/synchronization is permitted only after the last submission.
+    (directory / "clock_alignment.json").write_text(json.dumps(alignment, indent=2))
+    torch.npu.synchronize()
+    stage("captured")
+    dist.barrier(group)
+    dist.destroy_process_group()
+
+
+if __name__ == "__main__":
+    main()
