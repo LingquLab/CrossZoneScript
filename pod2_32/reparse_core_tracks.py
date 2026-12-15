@@ -6,6 +6,7 @@ import subprocess as sp
 import tempfile
 import time
 import urllib.request
+import urllib.parse
 
 import rank_bins
 
@@ -17,7 +18,7 @@ def check_edge():
     log_path=rank_bins.ROOT/'edge-core-check-browser.log'
     with log_path.open('w',encoding='utf-8') as log:
         process=sp.Popen([str(edge),'--headless=new','--no-first-run','--disable-background-networking',
-            '--remote-debugging-address=127.0.0.1','--remote-debugging-port=0','--user-data-dir='+str(profile),'edge://tracing'],
+            '--remote-debugging-address=127.0.0.1','--remote-debugging-port=0','--user-data-dir='+str(profile),'about:blank'],
             stdin=sp.DEVNULL,stdout=log,stderr=sp.STDOUT)
         try:
             opener=urllib.request.build_opener(urllib.request.ProxyHandler({}))
@@ -30,11 +31,15 @@ def check_edge():
                     try:
                         with opener.open('http://127.0.0.1:'+str(port)+'/json/list',timeout=3) as response:
                             pages=json.load(response)
-                        target=next((row for row in pages if row.get('type')=='page' and 'tracing' in row.get('url','')),None)
+                        (rank_bins.ROOT/'edge-core-check-startup.json').write_text(json.dumps(
+                            [dict(type=row.get('type'),url=urllib.parse.urlsplit(row.get('url',''))._replace(query='',fragment='').geturl()) for row in pages]),encoding='utf-8')
+                        target=next((row for row in pages if row.get('type')=='page'),None)
                         if target:break
                     except (OSError,ValueError):pass
                 time.sleep(.5)
-            assert target and target['webSocketDebuggerUrl'].startswith('ws://127.0.0.1:'), 'EDGE_TRACING_TARGET_UNAVAILABLE'
+            assert target, 'EDGE_PAGE_TARGET_UNAVAILABLE'
+            websocket=urllib.parse.urlsplit(target['webSocketDebuggerUrl'])
+            assert websocket.scheme=='ws' and websocket.hostname in ('127.0.0.1','localhost') and websocket.port==port
             result=sp.run(['powershell.exe','-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-File',
                 str(Path(__file__).with_name('edge_core_check.ps1')),'-WebSocketUri',target['webSocketDebuggerUrl'],
                 '-TraceRoot',str(rank_bins.OUTPUT)],capture_output=True,text=True,timeout=360)

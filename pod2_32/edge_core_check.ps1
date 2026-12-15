@@ -30,6 +30,8 @@ function Invoke-Cdp([string]$Method, [hashtable]$Parameters) {
 }
 
 try {
+    $navigation = Invoke-Cdp 'Page.navigate' @{url='edge://tracing/'}
+    if ($navigation.errorText) { throw ('Edge tracing navigation failed: '+$navigation.errorText) }
     $ready = $false
     for ($attempt = 0; $attempt -lt 60; $attempt++) {
         $probe = Invoke-Cdp 'Runtime.evaluate' @{expression="typeof tr !== 'undefined' && !!tr.Model && !!tr.importer && !!tr.importer.Import"; returnByValue=$true}
