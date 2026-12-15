@@ -22,6 +22,9 @@ argv='''argv = ["/usr/local/python3.12.13/bin/python3", "-m", "torch.distributed
 supervisor=supervisor[:start]+argv+supervisor[end:]
 helper=adapt(helper).replace("__SUPERVISOR64__",base64.b64encode(supervisor.encode()).decode())
 controller=adapt(controller).replace("__HELPER64__",base64.b64encode(helper.encode()).decode())
+controller=controller.replace('result["rank0_summary"] = result["states"][0]["summaries"][0]',
+    'result["rank0_summary"] = [r for r in result["states"][0]["summaries"][0] if r["peer"] in (8,12)]')
+
 for name,source in [('supervisor',supervisor),('helper',helper),('controller',controller)]:
     compile(source,name,"exec")
 print(run_jump("python3 -",input_data=controller.encode(),timeout=1530))
