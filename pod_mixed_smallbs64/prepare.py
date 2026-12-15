@@ -52,7 +52,7 @@ p=subprocess.run(['docker','inspect',container],capture_output=True,text=True,ti
 item=json.loads(p.stdout)[0];assert item['Id']==EXPECTED_ID and item['State']['Running'] and item['HostConfig']['NetworkMode']=='host'
 p=subprocess.run(['docker','exec',container,'bash','-c','test -f /usr/local/Ascend/cann-9.3.0.P257/set_env.sh && test -x /usr/local/Ascend/cann-9.3.0.P257/bin/bisheng'],capture_output=True,text=True,timeout=15)
 assert p.returncode==0,'Target CANN setup script/compiler missing in selected existing container'
-assert os.statvfs('/home/hzy').f_bavail*os.statvfs('/home/hzy').f_frsize>350*1024*1024,'Insufficient host space'
+assert os.statvfs(root).f_bavail*os.statvfs(root).f_frsize>350*1024*1024,'Insufficient space on task filesystem'
 (root/'runtime').mkdir(parents=True,exist_ok=True)
 for name,entry in FILES.items():
  data=base64.b64decode(entry['data']);assert hashlib.sha256(data).hexdigest()==entry['sha256'];p=root/'runtime'/name

@@ -46,6 +46,7 @@ def files():
     launch=launch.replace("PYTHONPATH=str(task/'snapshot')+':'+str(task/'snapshot/tests'),", "PYTHONPATH=str(task/'snapshot')+':'+str(task/'snapshot/tests')+':'+"+repr(cfg.DEPENDENCIES)+",")
     launch=launch.replace('from constants import ARTIFACTS','from constants import ARTIFACTS,COMPILER_OVERRIDE')
     launch=launch.replace("env.update(ASCEND_HOME_PATH=", "env.update(CCC_OVERRIDE_OPTIONS=COMPILER_OVERRIDE,ASCEND_HOME_PATH=")
+    launch=launch.replace(" env['ASCEND_PROCESS_LOG_PATH']=", " env['TMPDIR']=str(output/'scratch');Path(env['TMPDIR']).mkdir(parents=True,exist_ok=True)\n env['ASCEND_PROCESS_LOG_PATH']=")
     output['launch.py']=launch
     runner=output['run_server.py']
     runner='from constants import PORTS,CONTAINERS\n'+runner

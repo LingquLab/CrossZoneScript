@@ -23,14 +23,17 @@ def one(device):
   except OSError:rows.append(dict(device=device,pid=pid,process_exited=True))
  return rows
 with ThreadPoolExecutor(max_workers=8) as pool:rows=[r for group in pool.map(one,DEVICES_VALUE) for r in group]
-folder=pathlib.Path('/home/hzy/npu-status/results')/STAMP_VALUE;folder.mkdir(parents=True,exist_ok=True)
+folder=pathlib.Path('/dev/shm/npu-status-evidence-948612e9')/STAMP_VALUE;folder.mkdir(parents=True,exist_ok=True)
 target=folder/'partial-ownership.json';target.write_text(json.dumps(dict(observed_at_utc=datetime.now(timezone.utc).isoformat(),processes=rows),indent=2))
 print(json.dumps(dict(evidence=str(target),process_count=len(rows))))
 '''
 
 def inspect_devices(selected):
     try:
-        p=subprocess.run(['/home/hzy/check-npu-status.sh'],capture_output=True,text=True,timeout=40)
+        checker=Path(ROOT)/'runtime/check_global128.py'
+        argv=['python3','-B',str(checker),'-'] if checker.is_file() else ['/home/hzy/check-npu-status.sh']
+        config=json.dumps(dict(version=1,defaults=dict(user='root',port=22,devices=list(range(8)),connect_timeout_seconds=8,probe_timeout_seconds=15),environments=ENVIRONMENTS)) if checker.is_file() else None
+        p=subprocess.run(argv,input=config,capture_output=True,text=True,timeout=40)
         assert p.returncode in (0,1,3)
         report=json.loads(p.stdout)
         assert report['summary']['devices']==128 and len(report['environments'])==16
