@@ -58,6 +58,8 @@ def files():
     output['verify_server.py']=output['verify_server.py'].replace('import torch,torch_npu,deep_gemm;assert', 'import torch,torch_npu,deep_gemm,test_mega_moe;assert')
     output['verify_server.py']=('import os\nfrom constants import COMPILER_OVERRIDE\nos.environ["CCC_OVERRIDE_OPTIONS"]=COMPILER_OVERRIDE\n'
         +output['verify_server.py'])
+    output['verify_server.py']=output['verify_server.py'].replace("  Path(env['TMPDIR']).mkdir(parents=True,exist_ok=True)","  Path(env['TMPDIR']).mkdir(parents=True,exist_ok=True)\n  env['ASCEND_PROCESS_LOG_PATH']=str(ROOT/'scratch/verify/npu-logs');Path(env['ASCEND_PROCESS_LOG_PATH']).mkdir(parents=True,exist_ok=True)")
+    output['verify_server.py']=output['verify_server.py'].replace("assert p.returncode==0,'Host import failed: '","assert p.returncode==0 and 'IMPORT_WITHOUT_NPU_OK' in p.stdout.splitlines(),'Host import incomplete or failed: '")
     output['campaign_policy.py']=(Path(__file__).parent.parent/'podc_m128_smallbs64/bounded_campaign_server.py').read_text()
     for name,code in output.items():ast.parse(code,filename=name)
     return output

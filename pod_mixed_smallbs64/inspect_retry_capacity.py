@@ -4,6 +4,7 @@ import retry_20261215 as retry
 from prepare import WORK,jump
 
 PROBE=r'''import importlib.metadata,json,os,pathlib
+pathlib.Path(os.environ['ASCEND_PROCESS_LOG_PATH']).mkdir(parents=True,exist_ok=True)
 import torch,torch_npu
 assert not torch.npu.is_initialized()
 cann=pathlib.Path('/usr/local/Ascend/cann-9.3.0.P257')
@@ -14,8 +15,8 @@ def source(hosts=None):
  host='''import json,os,subprocess
 p=subprocess.run(['docker','inspect','deepep_test'],capture_output=True,text=True,timeout=12);assert p.returncode==0,p.stderr[-700:]
 item=json.loads(p.stdout)[0];assert item['State']['Running']
-p=subprocess.run(['docker','exec','-i','-e','TMPDIR=/dev/shm','deepep_test','bash','-c','. /usr/local/Ascend/cann-9.3.0.P257/set_env.sh >/dev/null 2>&1 && exec python3 -B -'],input=PROBE_VALUE,capture_output=True,text=True,timeout=30);assert p.returncode==0,p.stderr[-1800:]
-rows=[json.loads(line[len('CAPACITY_RESULT='):]) for line in p.stdout.splitlines() if line.startswith('CAPACITY_RESULT=')];assert len(rows)==1
+p=subprocess.run(['docker','exec','-e','TMPDIR=/dev/shm','-e','ASCEND_PROCESS_LOG_PATH=/dev/shm/megamoe-import-probe-948612e9','deepep_test','bash','-c','. /usr/local/Ascend/cann-9.3.0.P257/set_env.sh >/dev/null 2>&1 && exec python3 -B -c "$1"','cpu-inventory',PROBE_VALUE],capture_output=True,text=True,timeout=30);assert p.returncode==0,p.stderr[-1800:]
+rows=[json.loads(line[len('CAPACITY_RESULT='):]) for line in p.stdout.splitlines() if line.startswith('CAPACITY_RESULT=')];assert len(rows)==1,'CPU completion marker missing; stdout: '+p.stdout[-1400:]
 row=dict(rows[0],container='deepep_test',id=item['Id'],running=item['State']['Running'],network_mode=item['HostConfig']['NetworkMode'])
 print(json.dumps(dict(candidates=[row],host_available_bytes=os.statvfs('/home/hzy').f_bavail*os.statvfs('/home/hzy').f_frsize)))
 '''.replace('PROBE_VALUE',repr(PROBE))
