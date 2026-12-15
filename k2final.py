@@ -1,7 +1,16 @@
 from pathlib import Path
 import statistics,json,traceback
 p=Path(__file__).with_name('k2h02.py')
-s=p.read_text().split('def scoped(s):
+s=p.read_text().split('def main():')[0].replace('host-03c3c3ffH01','host-4c6669aeH02').replace("if label=='H01'", "if label=='H02'")
+extra="""    case='alltoall_full_32p_'+size+'_npu.json'
+    assert 'alltoall_full_32p_1gib_rank_npu.json' in s
+    s=s.replace('alltoall_full_32p_1gib_rank_npu.json',case)
+    s=s.replace('33554432',str(peer)).replace('1073741824',str(peer*32))
+    print('case',size,'bytes_per_rank',peer*32,flush=True)
+"""
+s=s.replace('    if quick:',extra+'    if quick:')
+exec(compile(s,str(p),'exec'))
+def scoped(s):
     a=s.index('    // A synchronous native baseline:',s.index('int LaunchA5FullAllToAll('))
     b=s.index('    auto *workspace',a)
     return s[:a]+'''    // 同尺寸的 32P Full 只有在上轮所有 rank 确认完成后才能复用预填模板。
