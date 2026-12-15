@@ -3,7 +3,7 @@ import contextlib
 import csv
 import io
 import json
-from pathlib import Path
+from pathlib import Path,PurePosixPath
 import shlex
 import shutil
 import subprocess as sp
@@ -17,7 +17,7 @@ import reparse_core_tracks
 from route_permutation import balanced_routes,shuffled_routes
 
 OUTPUT=Path('D:/1-code/261209_mega/profiling/1215_randomshift')
-REMOTE=Path('/home/cyj/combine32-compare/randomshift1215/recipe')
+REMOTE=PurePosixPath('/home/cyj/combine32-compare/randomshift1215/recipe')
 FILES=('node_random.py','node_case.py','make_bench.py','route_permutation.py','controller.py','random_controller.py')
 OPTS=['-o','BatchMode=yes','-o','StrictHostKeyChecking=yes','-o','UpdateHostKeys=no','-o','ForwardAgent=no','-o','ConnectTimeout=8']
 
