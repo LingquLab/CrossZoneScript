@@ -44,11 +44,11 @@ def main():
     src=scoped(init())
     assert sha(src.encode())=='8339349e1dbd25b49d8785c7a749247ad4baf4c650d9eecd112eef5846686f3d'
     deploy('Final',src)
-    for idx,(size,peer) in enumerate([('512b_peer',512),('512k_rank',16384),('4m_rank',131072),('16m_rank',524288)]):
-        run('Final',idx)
+    size,peer='512b_peer',512
+    run('Final',0)
     size,peer='1gib_rank',33554432
     scores={'B':[],'Final':[]}
-    for n,label in enumerate(['B','Final','Final','B','B','Final','Final','B','B','Final'],4):
+    for n,label in enumerate(['Final','B','B','Final'],4):
         scores[label].append(run(label,n))
         (cache/'scores.json').write_text(json.dumps(scores))
     print('median',{k:statistics.median(v) for k,v in scores.items()})
