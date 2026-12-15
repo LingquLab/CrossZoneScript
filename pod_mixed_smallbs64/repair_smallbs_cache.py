@@ -60,7 +60,7 @@ out=dict(stage='smallbs_cache_repair_offline_complete',pass_=True,npu_initialize
 def source():
  payload={n:base64.b64encode(s.encode()).decode() for n,s in files().items()}
  build=BUILD_SOURCE.replace('BUILD_ROOT',repr(BUILD)).replace('ARTIFACT_ROOT',repr(retry.cfg.ARTIFACT_ROOT))
- host='''import base64,json,pathlib,subprocess
+ host=r'''import base64,json,pathlib,subprocess
 root=pathlib.Path(BUILD_ROOT)
 install='import base64,pathlib;r=pathlib.Path('+repr(str(root))+');r.mkdir(parents=True,exist_ok=True)\nfor n,b in '+repr(PAYLOAD_VALUE)+'.items():(r/n).write_bytes(base64.b64decode(b))\n'
 p=subprocess.run(['docker','exec','-i','deepep_test','python3','-B','-'],input=install,capture_output=True,text=True,timeout=20);assert p.returncode==0,p.stderr[-900:]
