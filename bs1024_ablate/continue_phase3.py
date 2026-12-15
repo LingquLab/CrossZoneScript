@@ -20,7 +20,9 @@ def main():
     args = json.loads(Path(parser.parse_args().args_file).read_text())
     assert args['phase'] == 3 and args['variants'] == VARIANTS
     root = Path.cwd()
-    record = root / 'bs1024-ablate-phase3-continuation.json'
+    prerequisite_iteration = args.get('prerequisite_iteration', 1)
+    assert prerequisite_iteration in [1, 2]
+    record = root / ('bs1024-ablate-phase3-continuation' + ('-resume1' if prerequisite_iteration == 2 else '') + '.json')
     assert not record.exists(), 'CONTINUATION_ALREADY_SUBMITTED_INSPECT_STATE'
     phase1 = json.loads((root / 'bs1024-ablate-phase1-full.json').read_text())
     assert phase1['state'] == 'BATCH_COMPLETE'
@@ -30,7 +32,7 @@ def main():
     drift = abs(rows['Base']['p50_us'] - rows['Base_after']['p50_us'])
     assert gain >= 5 and gain > drift and rows['A3']['p95_us'] < min(rows['Base']['p95_us'], rows['Base_after']['p95_us']), 'NO_CONFIRMED_A3_GAIN'
     deadline = time.monotonic() + 9000
-    driver_path = root / 'runs/bs1024-ablate-phase2/1/execution/execution.json'
+    driver_path = root / 'runs/bs1024-ablate-phase2' / str(prerequisite_iteration) / 'execution/execution.json'
     phase_path = root / 'bs1024-ablate-phase2-full.json'
     while True:
         marker = json.loads((root / 'bs1024-ablate-paused.json').read_text())
@@ -38,7 +40,7 @@ def main():
         driver = json.loads(driver_path.read_text()) if driver_path.exists() else {}
         phase = json.loads(phase_path.read_text()) if phase_path.exists() else {}
         status = {'state': 'WAITING_PHASE2_DRIVER', 'subject_task': 'bs1024-ablate-phase2',
-                  'subject_iteration': 1, 'driver_status': driver.get('status'),
+                  'subject_iteration': prerequisite_iteration, 'driver_status': driver.get('status'),
                   'phase2_state': phase.get('state'), 'completed_variants': phase.get('completed_variants'),
                   'a3_gain_us': gain, 'base_drift_us': drift,
                   'tests_started': False, 'updated_at_epoch': time.time()}
