@@ -165,6 +165,14 @@ def main():
                 runpy.run_path(str(folder/'operator_full_clock_calibrate.py'), run_name='__main__')
             finally:
                 sys.argv = previous
+            # 校准子进程退出后，按用户授权再清理一次期间新进入的占用；独立receipt保留信号记录。
+            if args.get('clear_occupants',False):
+                label='operator-full-'+revision[:12]+'-'+trial+'-post-clock-release'
+                released=remote(host,['python3','-I','-',label,'root-'+host.rsplit('.',1)[1]],
+                    (folder/'shared24/release_devices79.py').read_bytes(),timeout=160)
+                Path(label+'.green.log').write_bytes(released.stdout+released.stderr)
+                assert released.returncode==0,'post-calibration resource cleanup failed; full operator not launched'
+                assert json.loads(released.stdout)['ready'] is True
             # Calibration children have exited; wait for their contexts to disappear.
             checked = subprocess.run([sys.executable, str(folder/'npu_status_check.py'), str(env_file),
                 '--wait-timeout', '120', '--interval', '5'], capture_output=True, timeout=150)

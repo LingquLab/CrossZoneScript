@@ -55,6 +55,8 @@ def main():
     assert re.fullmatch('[0-9a-f]{40}',args['revision'])
     percent=args.get('rdma_percent_requested',14);assert percent in (13,14)
     expected_abi=args.get('expected_full_abi',4);assert expected_abi in (4,5)
+    attempt_limit=args.get('attempt_limit',10);assert isinstance(attempt_limit,int) and 1<=attempt_limit<=10
+    first_trial=args.get('first_trial',51201);assert isinstance(first_trial,int) and 51201<=first_trial<=51291
     assert args['host']=='root@90.90.93.79' and args['bs']==512 and args['receiver_quiet_us']==0
     assert args['source_repository']=='Choasp/UBX' and args['clock_aligned'] is True and args['profile_mode']=='standard'
     assert args['core_tracks_only'] is True and args['mixed_roles'] is True
@@ -62,7 +64,7 @@ def main():
     invoke=runpy.run_path(str(folder/'operator_full_build_measure.py'))['invoke']
     state={'revision':args['revision'],'host':args['host'],'bs':512,'rdma_percent_requested':percent,
            'receiver_quiet_us':0,'profile_mode':'standard','clock_aligned':True,'core_tracks_only':True,
-           'attempt_limit':10,'attempts':[],'passed':False,'reboot':False,'phase':'building'}
+           'attempt_limit':attempt_limit,'attempts':[],'passed':False,'reboot':False,'phase':'building'}
     journal=Path(label+'.green.json')
     with journal.open('x',encoding='utf-8') as out:json.dump(state,out)
     stage=dict(args,operator_only=False,operator_test=True,qualification='',tail_diagnostics=False,sq_diagnostics=False)
@@ -70,8 +72,8 @@ def main():
         invoke(folder/'shared24/observer_stage.py',stage,label+'-build.args.json')
         invoke(folder/'operator_full_source_check.py',args,label+'-source.args.json')
     state['phase']='running';journal.write_text(json.dumps(state),encoding='utf-8')
-    for attempt in range(1,11):
-        trial='trial'+str(51200+attempt);code=0;error=None
+    for attempt in range(1,attempt_limit+1):
+        trial='trial'+str(first_trial+attempt-1);code=0;error=None
         current=dict(args,trial=trial,directory=str(Path(args['directory'])/trial),clear_occupants=True)
         with Path(label+'-'+trial+'.green.log').open('x',encoding='utf-8') as log,contextlib.redirect_stdout(log),contextlib.redirect_stderr(log):
             try:invoke(folder/'operator_full_build_measure.py',current,label+'-'+trial+'.args.json')
