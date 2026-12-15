@@ -92,9 +92,10 @@ def export(completed):
     plan = json.loads((raw / 'meta/benchmark-plan.json').read_text())
     assert plan['candidate_revision'] == PIN and plan['routing'] == 'balanced_route_ids, unchanged'
     performance, profiles = [], []
-    names = json.loads((raw / 'meta/phase-names-sentinel.json').read_text())
     for case in completed:
         folder = raw / 'cases' / case['case']
+        names_variant = 'original' if case['variant'] == 'original' else 'sentinel'
+        names = json.loads((raw / ('meta/phase-names-' + names_variant + '.json')).read_text())
         if case['phase'] == 'perf':
             row = native_trace.convert_case(folder, raw, names)
             performance.append(dict(row, variant=case['variant'], repeat=case['repeat']))
