@@ -28,6 +28,10 @@ def remote(host, command, payload=None, timeout=120):
 
 
 def check_idle(folder,args,env_file,label):
+    if args.get('allow_unknown_npu_query',False):
+        assert args['host']=='root@90.90.93.79' and args['clear_occupants']
+        Path(label+'.green.json').write_text(json.dumps({'npu_status':'unknown','user_authorized_direct_test':True}))
+        return
     # 清理后仍可能有新任务进入；仅对已确认busy执行用户授权清理，unknown立即停止。
     attempts=4 if args.get('clear_occupants',False) else 1
     for attempt in range(1,attempts+1):
@@ -186,7 +190,7 @@ def main():
             # 校准子进程退出后，按用户授权再清理一次期间新进入的占用；独立receipt保留信号记录。
             if args.get('clear_occupants',False):
                 label='operator-full-'+revision[:12]+'-'+trial+'-post-clock-release'
-                released=remote(host,['python3','-I','-',label,'root-'+host.rsplit('.',1)[1]],
+                released=remote(host,['python3','-I','-',label,'root-'+host.rsplit('.',1)[1]]+(['allow-npu-query-unknown'] if args.get('allow_unknown_npu_query') else []),
                     (folder/'shared24/release_devices79.py').read_bytes(),timeout=160)
                 Path(label+'.green.log').write_bytes(released.stdout+released.stderr)
                 assert released.returncode==0,'post-calibration resource cleanup failed; full operator not launched'

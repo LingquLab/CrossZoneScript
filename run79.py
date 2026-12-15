@@ -23,8 +23,8 @@ raise RuntimeError('no matching fixture')
 def main():
     parser=argparse.ArgumentParser();parser.add_argument('--args-file',required=True)
     a=json.loads(Path(parser.parse_args().args_file).read_text(encoding='utf-8'))
-    assert a==dict(revision=revision,host=host,attempt_limit=10,clear_occupants=True)
-    root=Path('ready-cq-'+revision[:12]).resolve()
+    assert a==dict(revision=revision,host=host,attempt_limit=10,clear_occupants=True,allow_unknown_npu_query=True)
+    root=Path('ready-cq-'+revision[:12]+'-resume11').resolve()
     root.mkdir();os.chdir(root)
     remote=runpy.run_path(str(here/'operator_full_run.py'))['remote']
     probe_result=remote(host,['python3','-'],probe.encode(),timeout=60)
@@ -34,8 +34,8 @@ def main():
     a.update(source_repository='Choasp/UBX',runtime_revision='67e7f1da3dfcb934fc7ef6bcf8a758fd7748dd57',
         operator_revision='5ec5eaaee3c6375841643bacf5f4ed6568da872a',
         expected_operator_changes=['include/ubx/ep16_flag_pipeline.h','include/ubx/operator_full_relay.h','include/ubx/receiver_engine.h','kernel/operator_head.cpp'],
-        directory=r'D:\ChenBohao\09-Tackle\01-BUX-disp-comb\result-trace\server79\operator-full-bs512-rdma14-ready-cq-d208c9a',
-        first_trial=51201,bs=512,profile_mode='standard',clock_aligned=True,receiver_quiet_us=0,
+        directory=r'D:\ChenBohao\09-Tackle\01-BUX-disp-comb\result-trace\server79\operator-full-bs512-rdma14-ready-cq-d208c9a-resume11',
+        first_trial=51211,bs=512,profile_mode='standard',clock_aligned=True,receiver_quiet_us=0,
         core_tracks_only=True,mixed_roles=True,trace_only=False,expected_full_abi=4,rdma_percent_requested=14)
     invoke=runpy.run_path(str(here/'operator_full_build_measure.py'))['invoke']
     with open('campaign.log','x',encoding='utf-8') as log,contextlib.redirect_stdout(log),contextlib.redirect_stderr(log):
@@ -53,6 +53,7 @@ def main():
             err=item.get('error','').lower()
             entry['phase']=next((v for v in ('cleanup','idle','calibrat','ssh','timeout') if v in err),'trial')
         out['attempts'].append(entry)
+    out['npu_query']='unknown; user authorized direct test'
     out['cleanup_signal_count']=0
     for file in Path('.').glob('*release.green.log'):
         try:out['cleanup_signal_count']+=len(json.loads(file.read_bytes())['signals'])

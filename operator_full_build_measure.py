@@ -35,7 +35,7 @@ def main():
         expected_host='root-'+args['host'].rsplit('.',1)[1]
         label='operator-full-'+args['revision'][:12]+'-'+args.get('trial','trial1')+'-release'
         remote=runpy.run_path(str(folder/'operator_full_run.py'))['remote']
-        release=remote(args['host'],['python3','-I','-',label,expected_host],
+        release=remote(args['host'],['python3','-I','-',label,expected_host]+(['allow-npu-query-unknown'] if args.get('allow_unknown_npu_query') else []),
                        (folder/'shared24/release_devices79.py').read_bytes(),timeout=160)
         Path(label+'.green.log').write_bytes(release.stdout+release.stderr)
         assert release.returncode==0, 'resource cleanup failed; retained receipt; no test launched'

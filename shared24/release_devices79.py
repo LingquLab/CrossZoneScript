@@ -11,6 +11,8 @@ EXPECTED_HOST=sys.argv[2] if len(sys.argv)>2 else 'root-79'
 assert EXPECTED_HOST in ('root-79','root-184')
 assert socket.gethostname()==EXPECTED_HOST and os.geteuid()==0
 assert not JOURNAL.exists(),'cleanup receipt exists; inspect saved effects, do not replay'
+ALLOW_UNKNOWN=len(sys.argv)>3 and sys.argv[3]=='allow-npu-query-unknown'
+assert not ALLOW_UNKNOWN or EXPECTED_HOST=='root-79'
 NICS={'hrn5_'+str(i) for i in range(8)}
 
 def pidfd_syscall(number,*arguments):
@@ -41,6 +43,8 @@ def command(args,timeout=6):
     return r.stdout
 
 def npu(device):
+    # 用户已授权在管理查询卡住时直接测试，记录unknown，依靠可见设备句柄和RDMA资源清理。
+    if ALLOW_UNKNOWN:return {'device':device,'pids':[],'state':'unknown_query_skipped_by_user'}
     text=command(['npu-smi','info','-t','proc-mem','-i',str(device)],4)
     pids=sorted({int(x) for x in re.findall(r'Process id\s*:\s*(\d+)',text,re.I)})
     assert re.search(rf'NPU ID\s*:\s*{device}\b',text) and (pids or 'No process in device' in text),'unknown NPU occupancy'
@@ -91,6 +95,7 @@ def handles():
                 try:target=os.readlink(fd)
                 except FileNotFoundError:continue
                 if target.startswith('/dev/infiniband/') and Path(target).name in names:found.add(Path(target).name)
+                if ALLOW_UNKNOWN and re.fullmatch(r'/dev/davinci(?:[0-9]|1[0-5])',target):found.add(Path(target).name)
         except FileNotFoundError:continue
         if found:owners[int(p.name)]=sorted(found)
     return owners
@@ -103,6 +108,7 @@ def snapshot():
     for _,owners,_ in resources:pids.update(owners)
     live={pid:info for pid in sorted(pids) if (info:=identity(pid)) is not None}
     return {'npu_busy':[row for row in cards if row['pids']],
+            'npu_query_unknown':[row['device'] for row in cards if row.get('state','').startswith('unknown')],
             'resource_owner_entries':{kind:count for kind,_,count in resources},
             'device_handles':opened,'processes':live}
 
@@ -112,7 +118,7 @@ state={'host':'root@90.90.93.'+EXPECTED_HOST.split('-')[1],'boot_id':Path('/proc
 def save():
     temporary=JOURNAL.with_suffix('.tmp');temporary.write_text(json.dumps(state));temporary.replace(JOURNAL)
 def compact(s):
-    return {'npu_busy':s['npu_busy'],'resource_owner_entries':s['resource_owner_entries'],
+    return {'npu_busy':s['npu_busy'],'npu_query_unknown':s.get('npu_query_unknown',[]),'resource_owner_entries':s['resource_owner_entries'],
             'handle_holder_count':len(s['device_handles']),
             'processes':[{k:v for k,v in row.items() if k!='executable'}|{'executable_basename':Path(row['executable']).name}
                          for row in list(s['processes'].values())[:24]],'process_count':len(s['processes'])}
@@ -138,12 +144,15 @@ try:
         if current is None:return
         expected=targets[pid]
         assert (current['start_ticks'],current['executable'])==(expected['start_ticks'],expected['executable']),'PID identity changed; stop'
-        fd=pidfd_open(pid)
+        try:fd=pidfd_open(pid)
+        except ProcessLookupError:return
         try:
             again=identity(pid)
             assert again is not None and again['start_ticks']==expected['start_ticks'] and again['executable']==expected['executable'],'process changed while opening pidfd'
             pidfd_send(fd,number)
         except ProcessLookupError:return
+        except OSError:
+            if identity(pid) is not None:raise
         finally:os.close(fd)
         state['signals'].append({'pid':pid,'signal':signal.Signals(number).name});save()
     for pid in targets:
@@ -165,10 +174,10 @@ try:
         p=Path('/sys/class/infiniband')/nic/'ports/1';link=(p/'state').read_text().strip()
         assert link.startswith('4:'),'NIC not ACTIVE'
         ports.append({'nic':nic,'state':link,'rate':(p/'rate').read_text().strip()})
-    state.update(phase='complete',ready=True,nic_ports=ports);save()
+    state.update(phase='complete',ready=True,nic_ports=ports,npu_query_unknown_allowed=ALLOW_UNKNOWN);save()
     output={k:v for k,v in state.items() if k not in ('before','after')}
     output.update(before=compact(state['before']),after=compact(state['after']),
-                  scope='live NPU process and user RDMA resource ownership; kernel resources retained; no exclusive reservation')
+                  scope='observed device handles and user RDMA ownership; NPU query unknown when explicitly allowed; no exclusive reservation')
     text=json.dumps(output,separators=(',',':'),ensure_ascii=True);assert len(text.encode())<11000
     print(text)
 except Exception as error:
