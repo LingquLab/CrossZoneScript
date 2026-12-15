@@ -14,7 +14,7 @@ def source(hosts=None):
  host='''import json,os,subprocess
 p=subprocess.run(['docker','inspect','deepep_test'],capture_output=True,text=True,timeout=12);assert p.returncode==0,p.stderr[-700:]
 item=json.loads(p.stdout)[0];assert item['State']['Running']
-p=subprocess.run(['docker','exec','-i','-e','TMPDIR=/dev/shm','deepep_test','python3','-B','-'],input=PROBE_VALUE,capture_output=True,text=True,timeout=30);assert p.returncode==0,p.stderr[-900:]
+p=subprocess.run(['docker','exec','-i','-e','TMPDIR=/dev/shm','deepep_test','bash','-c','. /usr/local/Ascend/cann-9.3.0.P257/set_env.sh >/dev/null 2>&1 && exec python3 -B -'],input=PROBE_VALUE,capture_output=True,text=True,timeout=30);assert p.returncode==0,p.stderr[-1800:]
 rows=[json.loads(line[len('CAPACITY_RESULT='):]) for line in p.stdout.splitlines() if line.startswith('CAPACITY_RESULT=')];assert len(rows)==1
 row=dict(rows[0],container='deepep_test',id=item['Id'],running=item['State']['Running'],network_mode=item['HostConfig']['NetworkMode'])
 print(json.dumps(dict(candidates=[row],host_available_bytes=os.statvfs('/home/hzy').f_bavail*os.statvfs('/home/hzy').f_frsize)))
@@ -24,7 +24,7 @@ from datetime import datetime,timezone
 import json,subprocess
 def one(host):
  p=subprocess.run(['ssh','-T','-o','BatchMode=yes','-o','ConnectTimeout=8','root@'+host,'python3 -B -'],input=HOST_CODE,capture_output=True,text=True,timeout=50)
- if p.returncode:return dict(host=host,query_failed=True,error=p.stderr[-1000:])
+ if p.returncode:return dict(host=host,query_failed=True,error=p.stderr[-2200:])
  return dict(host=host,evidence=json.loads(p.stdout))
 with ThreadPoolExecutor(max_workers=5) as pool:nodes=list(pool.map(one,HOSTS_VALUE))
 print(json.dumps(dict(read_only=True,npu_initialized=False,occupancy_checked=False,files_deleted=0,observed_at_utc=datetime.now(timezone.utc).isoformat(),nodes=nodes)))

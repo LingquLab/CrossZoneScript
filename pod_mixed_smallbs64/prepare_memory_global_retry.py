@@ -38,7 +38,10 @@ def main():
    assert fs['mount_types']==['tmpfs'] and fs['available_bytes']>512*1024*1024
  assert all(r['host']['filesystems'][-1]['device']==r['container']['filesystems'][-1]['device'] for r in memory['nodes'])
  result=jump(inspect_retry_capacity.source(['7.248.102.58','7.248.102.64']),70)
- assert all(not r.get('query_failed') for r in result['nodes'])
+ (work/'low-disk-cpu-inventory.json').write_text(json.dumps(result,indent=2),encoding='utf-8')
+ if any(r.get('query_failed') for r in result['nodes']):
+  print(json.dumps(dict(stage='low_disk_cpu_inventory_failed',pass_=False,test_started=False,evidence=result)))
+  return 1
  chosen={r['host']:r for r in result['nodes']}
  data=json.loads((setup.PREVIOUS_WORK/'environment-inventory.json').read_text(encoding='utf-8'))
  data['nodes']=[r for r in data['nodes'] if r['host'] not in chosen]+list(chosen.values())
