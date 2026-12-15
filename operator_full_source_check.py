@@ -10,7 +10,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--args-file', required=True)
     args = json.loads(Path(parser.parse_args().args_file).read_text(encoding='utf-8'))
-    assert args['host'] in ('root@90.90.93.79', 'root@90.90.93.184')
+    assert args['host'] in ('root@90.90.93.79', 'root@90.90.93.184', 'root@90.90.93.188')
     revisions = (args['revision'], args['operator_revision'])
     assert all(re.fullmatch('[0-9a-f]{40}', value) for value in revisions)
     root, baseline = ('/root/ubx-ep16-urma-' + value[:12] for value in revisions)

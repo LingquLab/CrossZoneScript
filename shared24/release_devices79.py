@@ -8,12 +8,17 @@ TASK=sys.argv[1]
 assert re.fullmatch(r'[A-Za-z0-9_.-]{1,180}',TASK)
 JOURNAL=Path('/root')/(TASK+'.json')
 EXPECTED_HOST=sys.argv[2] if len(sys.argv)>2 else 'root-79'
-assert EXPECTED_HOST in ('root-79','root-184')
+assert EXPECTED_HOST in ('root-79','root-184','root-188')
 assert socket.gethostname()==EXPECTED_HOST and os.geteuid()==0
 assert not JOURNAL.exists(),'cleanup receipt exists; inspect saved effects, do not replay'
 ALLOW_UNKNOWN=len(sys.argv)>3 and sys.argv[3]=='allow-npu-query-unknown'
 assert not ALLOW_UNKNOWN or EXPECTED_HOST=='root-79'
 NICS={'hrn5_'+str(i) for i in range(8)}
+if EXPECTED_HOST=='root-188':
+    # 映射历史已确认的八个PCI位置，限定只清理本次测试使用的网卡。
+    pci_order=['0000:05:00.0','0000:35:00.0','0000:a5:00.0','0000:d5:00.0','0001:05:00.0','0001:35:00.0','0001:a5:00.0','0001:d5:00.0']
+    by_pci={(p/'device').resolve().name.lower():p.name for p in Path('/sys/class/infiniband').iterdir()}
+    NICS={by_pci[pci] for pci in pci_order}
 
 def pidfd_syscall(number,*arguments):
     # 老Python可能未暴露pidfd接口；仍通过Linux句柄发信号，不退回有PID复用窗口的kill(pid)。
@@ -106,7 +111,15 @@ def snapshot():
     opened=handles();pids=set(opened)
     for card in cards:pids.update(card['pids'])
     for _,owners,_ in resources:pids.update(owners)
-    live={pid:info for pid in sorted(pids) if (info:=identity(pid)) is not None}
+    # RDMA导出的pid可能是线程ID。归一到Tgid后再打开pidfd，避免对非线程组长调用时报EINVAL。
+    leaders=set()
+    for pid in pids:
+        try:
+            status=(Path('/proc')/str(pid)/'status').read_text()
+            match=re.search(r'^Tgid:\s*(\d+)',status,re.M)
+            if match:leaders.add(int(match.group(1)))
+        except FileNotFoundError:pass
+    live={pid:info for pid in sorted(leaders) if (info:=identity(pid)) is not None}
     return {'npu_busy':[row for row in cards if row['pids']],
             'npu_query_unknown':[row['device'] for row in cards if row.get('state','').startswith('unknown')],
             'resource_owner_entries':{kind:count for kind,_,count in resources},

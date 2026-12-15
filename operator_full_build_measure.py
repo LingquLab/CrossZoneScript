@@ -31,7 +31,7 @@ def main():
     invoke(folder/'shared24/observer_stage.py',stage,'operator-full-stage.args.json')
     if args.get('clear_occupants',False):
         # The user explicitly authorized terminating holders before this experiment.
-        assert args['host'] in ('root@90.90.93.184','root@90.90.93.79'), 'cleanup restricted to authorized servers'
+        assert args['host'] in ('root@90.90.93.184','root@90.90.93.79','root@90.90.93.188'), 'cleanup restricted to authorized servers'
         expected_host='root-'+args['host'].rsplit('.',1)[1]
         label='operator-full-'+args['revision'][:12]+'-'+args.get('trial','trial1')+'-release'
         remote=runpy.run_path(str(folder/'operator_full_run.py'))['remote']

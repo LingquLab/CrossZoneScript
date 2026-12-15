@@ -12,7 +12,7 @@ def main():
     parser=argparse.ArgumentParser();parser.add_argument('--args-file',required=True)
     args=json.loads(Path(parser.parse_args().args_file).read_text(encoding='utf-8'))
     host,revision,trial=args['host'],args['revision'],args['trial']
-    assert host in ('root@90.90.93.184','root@90.90.93.79')
+    assert host in ('root@90.90.93.184','root@90.90.93.79','root@90.90.93.188')
     assert re.fullmatch('[0-9a-f]{40}',revision) and re.fullmatch('trial[0-9]+',trial)
     directory=Path(args['directory']);directory.mkdir(parents=True,exist_ok=False)
     windows=Path(os.environ.get('WINDIR','C:/Windows'))/'System32/OpenSSH/scp.exe'

@@ -58,7 +58,7 @@ def main():
     expected_abi=args.get('expected_full_abi',4);assert expected_abi in (4,5)
     attempt_limit=args.get('attempt_limit',10);assert isinstance(attempt_limit,int) and 1<=attempt_limit<=10
     first_trial=args.get('first_trial',51201);assert isinstance(first_trial,int) and 51201<=first_trial<=51291
-    assert args['host']=='root@90.90.93.79' and args['bs']==512 and args['receiver_quiet_us']==0
+    assert args['host'] in ('root@90.90.93.79','root@90.90.93.188') and args['bs']==512 and args['receiver_quiet_us']==0
     assert args['source_repository']=='Choasp/UBX' and args['clock_aligned'] is True and args['profile_mode']=='standard'
     assert args['core_tracks_only'] is True and args['mixed_roles'] is True
     folder=Path(__file__).resolve().parent;prefix=args['revision'][:12];label='operator-full-assist-detail-'+prefix

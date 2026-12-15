@@ -25,7 +25,11 @@ while True:
         break
 args = SimpleNamespace(output=output, build=root/'dispatch-build',
                        clock_install=Path(sys.argv[3]), devices=list(range(16)), port=port-208)
-calibrate_local(args, ['hrn5_'+str(device//2) for device in args.devices])
+# 校准使用业务控制器固定的同一份物理设备到网卡映射。
+nics=json.loads(sys.argv[4]) if len(sys.argv)>4 else []
+nics=nics or ['hrn5_'+str(device//2) for device in args.devices]
+assert len(nics)==16
+calibrate_local(args,nics)
 models = []
 for rank in range(16):
     fields = (args.clock_models/f'local{rank}.model').read_text().split()

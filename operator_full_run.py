@@ -85,6 +85,7 @@ clock_aligned=$8
 profile_mode=$9
 bs=${10-512}
 receiver_quiet_us=${11-0}
+nics_json=${12-"[]"}
 source "$cann_env"
 export LD_LIBRARY_PATH="$root/dispatch-build:$root/runtime-install/lib:$root/runtime-install/lib64:$LD_LIBRARY_PATH"
 export TILEXR_UDMA_ROOTINFO_PATH="$rootinfo"
@@ -101,12 +102,13 @@ python3 - "$root" "$operator_root" "$expected_changes" <<'SOURCES'
 python3 - "$root" "$trial" <<'NIC'
 import json,pathlib,subprocess,sys,time
 started=time.monotonic();deadline=started+120
+nics={p.name for p in pathlib.Path('/sys/class/infiniband').iterdir()}
 while True:
  occupied={}
  for kind in ('ctx','qp'):
   r=subprocess.run(['rdma','-j','resource','show',kind],capture_output=True,text=True,timeout=15)
   assert r.returncode==0,'RDMA occupancy unknown: '+kind
-  owners=sorted({int(x['pid']) for x in json.loads(r.stdout) if int(x.get('pid',0))>0 and str(x.get('ifname',x.get('dev','hrn5_'))).startswith('hrn5_')})
+  owners=sorted({int(x['pid']) for x in json.loads(r.stdout) if int(x.get('pid',0))>0 and str(x.get('ifname',x.get('dev',''))) in nics})
   if owners:occupied[kind]=owners
  if not occupied:break
  assert time.monotonic()<deadline,'RDMA occupied after bounded wait: '+json.dumps(occupied)
@@ -114,7 +116,13 @@ while True:
 receipt={'ready':True,'wait_seconds':round(time.monotonic()-started,3),'ctx_user_pids':[],'qp_user_pids':[]}
 (pathlib.Path(sys.argv[1])/('operator-full-'+sys.argv[2]+'-rdma-ready.json')).write_text(json.dumps(receipt))
 NIC
+# 保持逐rank顺序传递实际网卡名，避免名称排序改变设备映射。
+mapfile -t nics < <(python3 -c 'import json,sys;sys.stdout.write("".join(x+"\n" for x in json.loads(sys.argv[1])))' "$nics_json")
 profile_args=()
+if [ "${#nics[@]}" -gt 0 ]; then
+ test "${#nics[@]}" = 16
+ profile_args+=(--nics "${nics[@]}")
+fi
 if [ "$bs" != 512 ]; then profile_args+=(--bs "$bs"); fi
 if [ "$profile_mode" = core-total ]; then profile_args+=(--profile-mode core-total); fi
 if [ "$receiver_quiet_us" != 0 ]; then profile_args+=(--receiver-quiet-us "$receiver_quiet_us"); fi
@@ -169,7 +177,7 @@ def main():
     revision, operator_revision = args['revision'], args['operator_revision']
     assert all(re.fullmatch('[0-9a-f]{40}', value) for value in (revision, operator_revision))
     host, trial = args['host'], args.get('trial', 'trial1')
-    assert host in ('root@90.90.93.184', 'root@90.90.93.79') and re.fullmatch('trial[0-9]+', trial)
+    assert host in ('root@90.90.93.184', 'root@90.90.93.79', 'root@90.90.93.188') and re.fullmatch('trial[0-9]+', trial)
     root, operator_root = ('/root/ubx-ep16-urma-'+value[:12] for value in (revision, operator_revision))
     folder = Path(__file__).resolve().parent
     run = None
@@ -205,7 +213,7 @@ def main():
         assert profile_mode in ('standard','core-total')
         expected = args.get('expected_operator_changes', [])
         assert isinstance(expected,list) and set(expected) <= {'host/operator_full.cpp','include/ubx/operator_full_launch.h','include/ubx/operator_full_receiver.h','include/ubx/operator_head_wqe.h','include/ubx/operator_head_plan.h','kernel/operator_head.cpp','include/ubx/operator_full.h','include/ubx/operator_full_sync.h','kernel/dispatch.cpp','include/ubx/ep16_receiver_control.h','include/ubx/operator_full_trace.h','include/ubx/operator_full_relay.h','include/ubx/ep16_flag_pipeline.h','include/ubx/receiver_engine.h'}
-        command = ['bash','-s','--',root,operator_root,trial,args['cann_env'],args['rootinfo'],args['fixture'],json.dumps(expected),json.dumps(bool(args.get('clock_aligned',False))),profile_mode,str(bs),str(receiver_quiet_us)]
+        command = ['bash','-s','--',root,operator_root,trial,args['cann_env'],args['rootinfo'],args['fixture'],json.dumps(expected),json.dumps(bool(args.get('clock_aligned',False))),profile_mode,str(bs),str(receiver_quiet_us),json.dumps(args.get("nics",[]))]
         run = remote(host, command, REMOTE.encode(), timeout=2100)
         Path('operator-full-'+trial+'.green.log').write_bytes(run.stdout+run.stderr)
     saved = remote(host, ['python3','-',root,trial], QUERY.encode(), timeout=120)
