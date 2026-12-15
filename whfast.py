@@ -40,10 +40,12 @@ def run(w,folder,digest,count=3):
     return bw
 def main():
     import whjetty as w
+    done=True
     for k,i in [('offset',1),('bell',2),('order',1)]:
         d=Path.cwd()/('runs/whcl5-'+k)/str(i)/'execution'
         p=d/'execution.json'
         state=json.loads(p.read_text(encoding='utf-8-sig')) if p.exists() else {}
+        done=done and state.get("status")=="EXITED" and state.get("exit_code")==0
         print(k,state.get('status'),state.get('exit_code'),flush=True)
     d=w.r/'huabei3-32p-tilexr-perf/1/execution'
     s=transform((d/'script.py').read_text(encoding='utf-8'),'host-2f9260aaFinal',w.base,3,w.base)
@@ -56,4 +58,5 @@ def main():
     logs=sorted((w.r.parent/'host-060ed512').glob('*.log'),key=lambda x:x.stat().st_mtime)
     ts=[f.stat().st_mtime for f in logs]
     if len(ts)>1:print('previous sample intervals', [round(b-a,1) for a,b in zip(ts,ts[1:])])
+    if done:run(w,"host-2f9260aaFinal",w.base,3)
 if __name__=='__main__':main()
