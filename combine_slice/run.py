@@ -81,6 +81,8 @@ def main():
     assert prior_driver['status'] == 'EXITED' and prior_driver['exit_code'] == 0
     resuming = args.get('resume', False)
     assert isinstance(resuming, bool)
+    external_resume = args.get('resume_external', False)
+    assert isinstance(external_resume, bool) and not (external_resume and resuming)
     generation = args.get('resume_generation', 1)
     assert generation in [1, 2]
     recovery = None
@@ -114,7 +116,7 @@ def main():
         details = json.loads((root/'combine-slice-run-exit-diagnostic.json').read_text())
         assert len(details['worker_logs']) == 8 and all(any('ProcessExitedException:' in line and 'signal SIGTERM' in line for line in n['errors']) for n in details['worker_logs'])
         assert all(n['log_elapsed_from_parent_start_seconds'] < n['timeout'] for n in recovery['nodes'])
-    audit = root / ('combine-slice-run-resume'+str(generation)+'-audit' if resuming else 'combine-slice-run-audit')
+    audit = root / ('combine-slice-idle5-audit' if external_resume else 'combine-slice-run-resume'+str(generation)+'-audit' if resuming else 'combine-slice-run-audit')
     audit.mkdir(exist_ok=True)
     assert not (audit/'initial.json').exists(), 'ALREADY_ATTEMPTED_INSPECT_SAVED_STATE'
     (audit/'initial.json').write_text(json.dumps(deployment))
@@ -126,6 +128,27 @@ def main():
     engine = load('slice_supervised_engine', here.parent / 'hybrid_bench/run.py')
     guard = load('slice_external_guard', here.parent / 'early_shared/auto3.py')
     guard.CLASSIFIER = (here.parent / 'bs1024_ablate/init_guard.py').read_text()
+    carry_guard = load('slice_carried_record_guard', here/'log_guard.py')
+
+    def check_logs(run, label, external_nodes):
+        code = 'RUN='+repr(run)+'\nLABEL='+repr(label)+'\nEXTERNAL_NODES='+repr(external_nodes)+'\nCLASSIFIER='+repr(guard.CLASSIFIER)+'\nCARRY_GUARD='+repr(carry_guard.source())+'\nCPU='+repr(carry_guard.CPU)+'\n'+carry_guard.LOG_CHECK
+        return invoke(args, code, 45)
+
+    seed_report = None
+    if external_resume:
+        old_driver = json.loads((root/'runs/combine-slice-run/3/execution/execution.json').read_text())
+        assert old_driver['status'] == 'EXITED' and old_driver['exit_code'] == 1
+        seed_report = json.loads((root/'combine-slice-full.json').read_text())
+        assert seed_report['completed_sessions'] == [] and seed_report['results'] == []
+        last = seed_report['last_attempt']
+        assert last['run_id'] == 'combine-slice-e5b6781b-20261215-resume2-a1'
+        interrupted = dict(state=last['state'], workers=[last['workers'][-1]])
+        label = guard.assert_clean_external(interrupted)
+        external_nodes = [n['node'] for n in interrupted['workers'][0]['nodes'] if 'external' in n.get('interference', [])]
+        diagnostic = check_logs(last['run_id'], label, external_nodes)
+        (audit/'prior-init-check.json').write_text(json.dumps(diagnostic))
+        assert len(diagnostic['nodes']) == 8 and all(n.get('known') and (not n.get('error_signals') or n.get('safe_interrupted_init')) for n in diagnostic['nodes']), 'PRIOR_INIT_ERROR_NOT_RETRYABLE'
+        (audit/'previous-report.json').write_text(json.dumps(seed_report))
     supervisor = engine.SUPERVISOR.replace("str(root/'worker.py')", "str(root/'worker_slice.py')")
     assert supervisor.count("str(root/'jit'/CFG['label'])") == 1
     supervisor = supervisor.replace("str(root/'jit'/CFG['label'])", "str(root/'jit'/CFG['kind'])")
@@ -142,6 +165,9 @@ def main():
     sessions = ['main_before', 'candidate', 'main_after']
     report = dict(state='WAITING_IDLE', revision=REV, results=[], traces=[], completed_sessions=[],
                   completed_workers=[], attempts=[], session_timings={})
+    if seed_report is not None:
+        report = seed_report
+    report['stable_idle_seconds'] = 5
     if recovery:
         report['recovery'] = dict(source_run_id=recovery['source_run_id'], recovered_cases=[['G0', 32], ['G0', 64]],
                                   signal_source='unknown', controlled_resume_limit=1)
@@ -164,10 +190,10 @@ def main():
         budget = int(deadline-time.monotonic())
         if budget < 10:
             break
-        run = 'combine-slice-e5b6781b-20261215'+('-resume'+str(generation) if resuming else '')+'-a'+str(attempt)
+        run = 'combine-slice-e5b6781b-20261215'+('-idle5' if external_resume else '-resume'+str(generation) if resuming else '')+'-a'+str(attempt)
         (audit/'active.json').write_text(json.dumps(dict(run_id=run, sessions=pending, attempt=attempt)))
-        carry = dict(run_id='combine-slice-e5b6781b-20261215-a2', label='main_before_a2') if resuming else None
-        code = 'RUN_ID='+repr(run)+'\nATTEMPT='+str(attempt)+'\nWAIT_BUDGET='+str(budget)+'\nSESSIONS='+repr(pending)+'\nPORT_BASE='+str(52100+generation*1200 if resuming else 52100)+'\nCARRY_SOURCE='+repr(carry)+'\nPLAN_SOURCE='+repr((here/'plan.py').read_text())+'\nNPU_SOURCE='+repr(engine.NPU_SOURCE)+'\nSUPERVISOR='+repr(supervisor)+'\nHOST='+repr(host)+'\nCOLLECT='+repr(engine.COLLECT)+'\n'+(here/'runtime.py').read_text()
+        carry = dict(run_id='combine-slice-e5b6781b-20261215-a2', label='main_before_a2') if resuming or external_resume else None
+        code = 'RUN_ID='+repr(run)+'\nATTEMPT='+str(attempt)+'\nWAIT_BUDGET='+str(budget)+'\nSESSIONS='+repr(pending)+'\nPORT_BASE='+str(55700 if external_resume else 52100+generation*1200 if resuming else 52100)+'\nCARRY_SOURCE='+repr(carry)+'\nPLAN_SOURCE='+repr((here/'plan.py').read_text())+'\nNPU_SOURCE='+repr(engine.NPU_SOURCE)+'\nSUPERVISOR='+repr(supervisor)+'\nHOST='+repr(host)+'\nCOLLECT='+repr(engine.COLLECT)+'\n'+(here/'runtime.py').read_text()
         current = invoke(args, code, min(4250, budget+640), run)
         assert current['run_id'] == run
         (audit/(run+'.json')).write_text(json.dumps(current))
@@ -197,8 +223,7 @@ def main():
         interrupted = dict(state=current['state'], workers=[current['workers'][-1]])
         label = guard.assert_clean_external(interrupted)
         external_nodes = [n['node'] for n in interrupted['workers'][0]['nodes'] if 'external' in n.get('interference', [])]
-        log_code = 'RUN='+repr(run)+'\nLABEL='+repr(label)+'\nEXTERNAL_NODES='+repr(external_nodes)+'\nCLASSIFIER='+repr(guard.CLASSIFIER)+'\n'+guard.LOG_CHECK
-        diagnostic = invoke(args, log_code, 45)
+        diagnostic = check_logs(run, label, external_nodes)
         (audit/(run+'-logs.json')).write_text(json.dumps(diagnostic))
         assert len(diagnostic['nodes']) == 8 and all(n.get('known') and (not n.get('error_signals') or n.get('safe_interrupted_init')) for n in diagnostic['nodes']), 'WORKER_ERROR_OR_UNKNOWN_LOG_STOP'
         save('WAITING_IDLE_AFTER_EXTERNAL')

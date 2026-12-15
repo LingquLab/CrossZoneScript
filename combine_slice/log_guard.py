@@ -1,0 +1,73 @@
+"""Recognize carried reference cases without hiding measurements from the current run."""
+MAIN = 'd488218ad678a81497a6422849d03894a1886b1c'
+CARRY_RUN = 'combine-slice-e5b6781b-20261215-a2'
+
+
+def recovered_constructor_record(record, previous, rank):
+    source = f'/dev/shm/{CARRY_RUN}-node{rank//8}/main_before_a2/rank{rank:04d}.json'
+    if not (record.get('rank') == rank and record.get('revision') == MAIN and
+            record.get('session') == 'main_before' and record.get('stage') == 'constructing' and
+            record.get('complete') is False and record.get('traces') == [] and
+            not any(k in record for k in ['buffers_ready_seconds', 'ready_seconds'])):
+        return False
+    cases = record.get('cases', [])
+    if [(c.get('group'), c.get('bs')) for c in cases] != [('G0', 32), ('G0', 64)]:
+        return False
+    if previous.get('rank') != rank or previous.get('revision') != MAIN:
+        return False
+    if [{k: v for k, v in c.items() if k != 'recovered_from'} for c in cases] != previous.get('cases'):
+        return False
+    return all(c.get('recovered_from') == source and c.get('correctness') and
+               c.get('bitwise_reference') and c.get('max_diff') == 0 and
+               c.get('urma_rows') == c.get('expected_urma_rows') and
+               len(c.get('samples_us', [])) == 30 for c in cases)
+
+
+CPU = r'''
+import json,pathlib,re
+exec(CLASSIFIER)
+exec(CARRY_GUARD)
+base=pathlib.Path('/dev/shm')/(RUN+'-node'+str(NODE))/LABEL
+p=base/'worker.log'
+if not p.is_file():
+ print(json.dumps({'node':NODE,'known':False}));raise SystemExit(0)
+with p.open('rb') as stream:
+ stream.seek(max(0,p.stat().st_size-96000));text=stream.read().decode('utf-8',errors='replace')
+plog=''
+for pid in sorted(set(re.findall(r'PID:(\d+)',text)))[:8]:
+ for directory in ['/root/ascend/log/debug/plog','/root/ascend/log/run/plog']:
+  for path in sorted(pathlib.Path(directory).glob('plog-'+pid+'*'))[-4:]:
+   if path.is_file():
+    with path.open('rb') as stream:
+     stream.seek(max(0,path.stat().st_size-131072));plog+=stream.read().decode('utf-8',errors='replace')
+records=list(base.glob('rank*.json'))
+recovered_only=bool(records)
+for path in records:
+ try:
+  record=json.loads(path.read_text());rank=record['rank']
+  assert rank//8==NODE and path.name==f'rank{rank:04d}.json'
+  previous=pathlib.Path('/dev/shm')/(CARRY_RUN+'-node'+str(NODE))/'main_before_a2'/path.name
+  recovered_only &= recovered_constructor_record(record,json.loads(previous.read_text()),rank)
+ except (OSError,ValueError,KeyError,AssertionError):recovered_only=False
+result=classify(text,plog,EXTERNAL_NODES,0 if recovered_only else len(records))
+result.update(node=NODE,known=True,log_bytes=p.stat().st_size,rank_records=len(records),
+              verified_carried_constructor_records=len(records) if recovered_only else 0)
+print(json.dumps(result))
+'''
+
+LOG_CHECK = r'''
+import concurrent.futures,json,subprocess
+def one(node):
+ code='RUN='+repr(RUN)+'\nLABEL='+repr(LABEL)+'\nNODE='+str(node)+'\nEXTERNAL_NODES='+repr(EXTERNAL_NODES)+'\nCLASSIFIER='+repr(CLASSIFIER)+'\nCARRY_GUARD='+repr(CARRY_GUARD)+'\n'+CPU
+ try:
+  p=subprocess.run(['ssh','-T','-o','BatchMode=yes','-o','ConnectTimeout=8','root@7.248.102.'+str(57+node),'docker exec -i deepep_test /usr/local/python3.12.13/bin/python3 -B -'],input=code,text=True,capture_output=True,timeout=30)
+  return json.loads(p.stdout) if p.returncode==0 else {'node':node,'known':False}
+ except Exception:return {'node':node,'known':False}
+with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:nodes=list(pool.map(one,range(8)))
+print(json.dumps({'nodes':nodes}))
+'''
+
+
+def source():
+    from pathlib import Path
+    return Path(__file__).read_text().split('\nCPU = ', 1)[0]
