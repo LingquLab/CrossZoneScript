@@ -39,7 +39,7 @@ print(json.dumps(dict(matched_count=len(items),active_task_processes=[i['pid'] f
 
 
 def choose_pair(groups,status,attempt):
-    pairs=list(itertools.combinations(groups,2))
+    pairs=[pair for pair in itertools.combinations(groups,2) if len({h for g in pair for h in groups[g]})==8]
     assert pairs and all(len(hosts)==4 for hosts in groups.values())
     available=[pair for pair in pairs if all(status.get(host,False) for g in pair for host in groups[g])]
     candidates=available or pairs
@@ -53,6 +53,7 @@ def retry_allowed(active,hosts):
     cleanup=active.get('cleanup',[])
     if active.get('cleanup_error') or len(cleanup)!=8 or {r['host'] for r in cleanup}!=set(hosts) or any(r['active_task_processes'] for r in cleanup):return False
     if active.get('error_type')=='TimeoutError' and not active.get('test_started') and not active.get('run_signal_at_utc'):return True
+    if active.get('error_type')=='ResourcePlacementChanged' and not active.get('test_started') and not active.get('run_signal_at_utc'):return True
     result=active.get('classification',{})
     return result.get('kind')=='resource_conflict' and result.get('retry') is True and not result.get('errors')
 
@@ -79,6 +80,15 @@ def main():
         state=dict(stage='ready',pass_=False,commits=COMMITS,world=64,batch_sizes=[32,64,128],cases=[],completed_bs=[],
             prepared_groups=groups,campaign_deadline_utc=deadline_utc.isoformat(),resource_wait_timeout_seconds=1800,
             resource_poll_interval_seconds=10,source_modified=False,runtime_jit_compilation=False,campaign_attempts=[])
+        seed_path=assets/'continuation-seed.json'
+        if seed_path.is_file():
+            seed=json.loads(seed_path.read_text())
+            assert seed['commits']==COMMITS and seed['world']==64 and seed['campaign_deadline_utc']==deadline_utc.isoformat()
+            completed=seed.get('completed_bs',[])
+            cases=[c for c in seed.get('cases',[]) if c['bs'] in completed]
+            assert all(c['commit']==COMMITS['m128'] and c['validated_rank_count']==64 for c in cases)
+            assert {c['bs'] for c in cases}==set(completed)
+            state.update(cases=cases,completed_bs=completed,continued_from=seed.get('continued_from'))
         def save():
             state['observed_at_utc']=datetime.now(timezone.utc).isoformat()
             temp=path.with_suffix('.tmp');temp.write_text(json.dumps(state,indent=2));temp.replace(path)
@@ -110,12 +120,35 @@ def main():
             return dict(exit_code=proc.returncode,stdout_tail=stdout[-200:],stderr_tail=stderr[-600:])
         runner.protocol.wait_lease=wait_lease
 
-        prepared=[h for group in groups.values() for h in group]
+        if (root/'global_occupancy.py').is_file():
+            import global_occupancy
+            runner.controller.occupancy=lambda:global_occupancy.inspect_devices(runner.controller.HOSTS)
+            state['occupancy_scope_devices']=128
+            class ResourcePlacementChanged(RuntimeError):pass
+            runner.protocol.ResourcePlacementChanged=ResourcePlacementChanged
+            def alternate(snapshot):
+                status={n['host']:n['all_idle'] for n in snapshot['environments']}
+                pair,hosts=choose_pair(groups,status,0)
+                return dict(groups=pair,hosts=hosts) if all(status.get(h,False) for h in hosts) else None
+            runner.protocol.alternate=alternate
+            acquire=inspect.getsource(runner.protocol.acquire)
+            before="        if snapshot['safe_to_use']:"
+            assert acquire.count(before)==1
+            acquire=acquire.replace(before,"""        proposal=alternate(snapshot)
+        if not snapshot['safe_to_use'] and proposal and proposal['hosts']!=controller.HOSTS:
+            state['placement_change_requested']=proposal
+            save()
+            raise ResourcePlacementChanged('Another complete prepared 64P placement became idle before RUN')
+"""+before)
+            exec(compile(acquire,'<global128_acquire>','exec'),runner.protocol.__dict__)
+
+        prepared=list(dict.fromkeys(h for group in groups.values() for h in group))
         runner.controller.HOSTS=prepared
         runner.protocol.cleanup()
         save()
         attempt=0;stopped=False
         for bs in [32,64,128]:
+            if bs in state['completed_bs']:continue
             while time.monotonic()<deadline:
                 # This is only placement selection. Real locks/grant happen after CPU readiness.
                 runner.controller.HOSTS=prepared
@@ -150,7 +183,8 @@ def main():
                 if time.monotonic()>=deadline:break
                 if not allowed:
                     state.update(stage='stopped_non_resource_failure',pass_=False);stopped=True;save();break
-                state['stage']='retry_delay';save();time.sleep(min(10,max(0,deadline-time.monotonic())))
+                delay=0 if active.get('error_type')=='ResourcePlacementChanged' else 10
+                state['stage']='retry_delay';save();time.sleep(min(delay,max(0,deadline-time.monotonic())))
             if stopped or bs not in state['completed_bs']:break
         if len(state['completed_bs'])==3:state.update(stage='benchmark_complete',pass_=True)
         elif not stopped:state.update(stage='campaign_deadline_reached',pass_=False)

@@ -108,7 +108,7 @@ def one(host):
 with ThreadPoolExecutor(max_workers=4) as pool:nodes=list(pool.map(one,HOSTS_VALUE))
 ready={n['host'] for n in nodes if n['pass_']}
 groups={g:hosts for g,hosts in GROUPS_VALUE.items() if set(hosts)<=ready}
-result=dict(stage='mixed_groups_offline_ready',pass_=len(groups)>=2,commits={'m128':COMMIT_VALUE},world=64,batch_sizes=[32,64,128],prepared_groups=groups,nodes=nodes,deadline_utc=receipt['deadline_utc'],npu_initialized=False,occupancy_checked=False,source_modified=False,runtime_jit_compilation=False,runtime_hashes={name:e['sha256'] for name,e in files.items()})
+result=dict(stage='mixed_groups_offline_ready',pass_=any(len(set(a+b))==8 for g,a in groups.items() for h,b in groups.items() if g<h),commits={'m128':COMMIT_VALUE},world=64,batch_sizes=[32,64,128],prepared_groups=groups,nodes=nodes,deadline_utc=receipt['deadline_utc'],npu_initialized=False,occupancy_checked=False,source_modified=False,runtime_jit_compilation=False,runtime_hashes={name:e['sha256'] for name,e in files.items()})
 (root/'offline-state.json').write_text(json.dumps(result,indent=2))
 print(json.dumps(result))
 '''
