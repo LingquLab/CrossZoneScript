@@ -86,6 +86,12 @@ topology = json.loads(run_jump("python3 -", input_data=remote.encode(), timeout=
 result = dict(peer_duration_us=grouping, topology=topology)
 (root / "peer-topology-evidence.json").write_text(json.dumps(result, indent=2),
                                                encoding="utf-8")
+for row in topology:
+    row["smi_topology"]["lines"] = [line[:180] for line in row["smi_topology"]["lines"][:14]]
+    for file in row["topology"].get("files", []):
+        file.pop("samples", None)
+        if "keys" in file:
+            file["keys"] = file["keys"][:12]
 output = json.dumps(result)
-assert len(output.encode()) < 12000
+assert len(output.encode()) < 6500
 print(output)
