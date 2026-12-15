@@ -1,4 +1,4 @@
-"""Keep one clock-aligned .trace for the passed13% trial; remove only its known local intermediates."""
+"""Keep one clock-aligned .trace; remove only known local intermediates after verification."""
 import argparse
 import json
 from pathlib import Path
@@ -9,7 +9,7 @@ SOURCE='operator-full-bs512.trace.json'
 TARGET='operator-full-bs512-rdma13-cores-only.trace'
 
 
-def filter_trace(data):
+def filter_trace(data, provenance=None):
     events=data['traceEvents'];tracks={};removed_tracks=0;removed_cq_intervals=0;kept=[]
     for event in events:
         rank,core=event.get('pid'),event.get('tid')
@@ -32,16 +32,17 @@ def filter_trace(data):
     assert all(m.get('bs',512)==512 and m.get('receiver_quiet_us',0)==0 for m in models)
     result=dict(data,traceEvents=kept,otherData=dict(data['otherData']))
     result['otherData']['note']=('Only56 physical core tracks per rank; calibrated rank0 timebase retained. '
-        'Standalone CQ tracks and CQ/transfer duration slices removed; CQ raw instant marks and all other core stages retained. '
-        'Source: a2fbcfc164c8517e9a18055ce1c77af4f424df1f, trial51202, BS512, RDMA13%, quiet0. '
+        'Standalone CQ tracks and CQ/transfer duration slices removed; CQ raw instant marks and all other core stages retained. '+
+        (provenance or 'Source: a2fbcfc164c8517e9a18055ce1c77af4f424df1f, trial51202, BS512, RDMA13%, quiet0. ')+
         'No device rerun; original server evidence retained.')
     return result,{'events_before':len(events),'events_after':len(kept),
                    'removed_standalone_track_events':removed_tracks,'removed_cq_duration_events':removed_cq_intervals}
 
 
-def finalize(directory):
+def finalize(directory, target_name=TARGET, provenance=None):
+    assert re.fullmatch(r'operator-full-bs512-[a-z0-9-]+\.trace',target_name)
     assert directory.is_dir() and not directory.is_symlink()
-    source=directory/SOURCE;target=directory/TARGET;temporary=directory/(TARGET+'.partial')
+    source=directory/SOURCE;target=directory/target_name;temporary=directory/(target_name+'.partial')
     assert source.is_file() and not source.is_symlink() and not target.exists() and not temporary.exists()
     files=list(directory.iterdir())
     for path in files:
@@ -49,7 +50,7 @@ def finalize(directory):
         allowed=(path.name in (SOURCE,'README.txt') or
                  re.fullmatch(r'rank(?:[0-9]|1[0-5])(?:\.jsonl\.trace\.jsonl|\.jsonl\.clock\.json|\.trace\.json)',path.name))
         assert allowed,'unexpected file; no cleanup: '+path.name
-    result,counts=filter_trace(json.loads(source.read_text(encoding='utf-8')))
+    result,counts=filter_trace(json.loads(source.read_text(encoding='utf-8')),provenance)
     with temporary.open('x',encoding='utf-8') as out:
         json.dump(result,out,ensure_ascii=False,separators=(',',':'));out.write('\n')
     saved=json.loads(temporary.read_text(encoding='utf-8'))
@@ -60,7 +61,7 @@ def finalize(directory):
     temporary.replace(target)
     # 新trace落盘且可解析后，才逐个删除本目录内已识别的JSON/JSONL/README中间文件。
     for path in files:path.unlink()
-    assert {p.name for p in directory.iterdir()}=={TARGET}
+    assert {p.name for p in directory.iterdir()}=={target_name}
     return {'completed':True,'trace':str(target),'bytes':target.stat().st_size,'ranks':16,
             'core_tracks_per_rank':56,'standalone_cq_tracks':0,'cq_duration_slices':0,
             'clock_aligned':True,'raw_json_files_retained':0,'deleted_intermediate_files':len(files),

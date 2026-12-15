@@ -54,7 +54,8 @@ def main():
         test_exit=result.code or 0
     report=Path('operator-full-'+args['revision'][:12]+'-'+args.get('trial','trial1')+'.green.json')
     measured=json.loads(report.read_text(encoding='utf-8'))
-    if measured['trace_count']:
+    # 失败轮次的原始证据留在服务器；trace-only模式仅下载已验证通过的轮次。
+    if measured['trace_count'] and (not args.get('trace_only',False) or test_exit==0):
         invoke(folder/'operator_full_trace_download.py',args,'operator-full-download.args.json')
         invoke(folder/'operator_full_trace_convert.py',args,'operator-full-convert.args.json')
     else:
