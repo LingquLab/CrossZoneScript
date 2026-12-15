@@ -81,6 +81,8 @@ def setup():
     assert hashlib.sha256(bench_source.encode()).hexdigest() == 'a030943e18e5922d56fe9d2db94acd8c62db4b2c2a7a4416582424f7c012baca'
     assert hashlib.sha256(launcher_source.encode()).hexdigest() == '95cd8c4a052f3f8809800f2b696f9d888d09020cb7f422bc51d5c739d98c5821'
     bench, launcher = make_bench.bench32(bench_source), make_bench.launcher32(launcher_source)
+    # matrix01 的原入口只接受 BS32–256；后续大 BS 实验扩展了 CLI 枚举。
+    bench = make_bench.once(bench, 'choices=(32, 64, 128, 256, 512, 1024)', 'choices=(32, 64, 128, 256)')
     plan = json.loads((ROOT / 'recipe/benchmark-plan.json').read_text())
     assert plan['generated']['bench.py'] == hashlib.sha256(bench.encode()).hexdigest(), 'ORIGINAL_BENCH_IDENTITY_MISMATCH'
     assert plan['generated']['run-case.sh'] == hashlib.sha256(launcher.encode()).hexdigest(), 'ORIGINAL_LAUNCHER_IDENTITY_MISMATCH'
