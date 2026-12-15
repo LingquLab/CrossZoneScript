@@ -39,9 +39,9 @@ export PYTHONDONTWRITEBYTECODE=1 OMP_NUM_THREADS=1 MAX_JOBS=3 USE_LIBUV=0
 
 def run(config):
     case = config['case']
-    assert re.fullmatch(r'(sentinel|pr3)-32p-bs(32|64|128|256)-[a-z0-9.-]+-(mte|urma)', case)
+    assert re.fullmatch(r'(sentinel|pr3)-32p-bs(32|64|128|256|512|1024)-[a-z0-9.-]+-(mte|urma)', case)
     rank, bs, phase = config['rank'], config['bs'], config['phase']
-    assert rank in range(4) and bs in (32, 64, 128, 256) and phase in ('smoke', 'perf', 'profile')
+    assert rank in range(4) and bs in (32, 64, 128, 256, 512, 1024) and phase in ('smoke', 'perf', 'profile')
     assert config['backend'] in ('mte', 'urma') and case.endswith('-'+config['backend'])
     assert 1024 < config['port'] < 65535 and 0 < config['domain'] < 10000
     states = occupancy()
@@ -84,9 +84,9 @@ def run(config):
 
 def validate_result(config,result):
     case=config['case']
-    assert re.fullmatch(r'(sentinel|pr3)-32p-bs(32|64|128|256)-[a-z0-9.-]+-(mte|urma)',case)
+    assert re.fullmatch(r'(sentinel|pr3)-32p-bs(32|64|128|256|512|1024)-[a-z0-9.-]+-(mte|urma)',case)
     rank,bs,phase=config['rank'],config['bs'],config['phase']
-    assert rank in range(4) and bs in (32,64,128,256) and phase in ('smoke','perf','profile')
+    assert rank in range(4) and bs in (32,64,128,256,512,1024) and phase in ('smoke','perf','profile')
     output=ROOT/case/('node'+str(rank))
     warmups,rounds=(10,30) if phase=='perf' else (2,1) if phase=='profile' else (1,1)
     profile=phase!='perf'

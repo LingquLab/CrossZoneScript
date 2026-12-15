@@ -22,26 +22,28 @@ FILES=('node_random.py','node_case.py','make_bench.py','route_permutation.py','c
 OPTS=['-o','BatchMode=yes','-o','StrictHostKeyChecking=yes','-o','UpdateHostKeys=no','-o','ForwardAgent=no','-o','ConnectTimeout=8']
 
 
-def execute():
-    bundle=OUTPUT/'random-recipe.tar'
+def execute(run_name="randomshift1215",batches=(256,)):
+    remote=PurePosixPath("/home/cyj/combine32-compare")/run_name/"recipe"
+    bundle=OUTPUT/(run_name+"-recipe.tar")
     with tarfile.open(bundle,'w') as tar:
         for name in FILES:tar.add(Path(__file__).with_name(name),arcname=name)
     ssh=shutil.which('ssh.exe') or shutil.which('ssh')
     base=[ssh,'-i','C:/Users/c00838614/.ssh/codex_tilexr_ep_demo_ed25519','-p','8120',*OPTS,'root@7.221.134.132']
-    extract="import pathlib,sys,tarfile,shutil; root=pathlib.Path('/home/cyj/combine32-compare/randomshift1215/recipe'); root.mkdir(parents=True,exist_ok=True)\nwith tarfile.open(fileobj=sys.stdin.buffer,mode='r|') as tar:\n for member in tar:\n  assert member.isfile() and member.name in "+repr(FILES)+"\n  with tar.extractfile(member) as source,(root/member.name).open('wb') as dest:shutil.copyfileobj(source,dest)\n"
+    extract="import pathlib,sys,tarfile,shutil; root=pathlib.Path('__REMOTE__'); root.mkdir(parents=True,exist_ok=True)\nwith tarfile.open(fileobj=sys.stdin.buffer,mode='r|') as tar:\n for member in tar:\n  assert member.isfile() and member.name in "+repr(FILES)+"\n  with tar.extractfile(member) as source,(root/member.name).open('wb') as dest:shutil.copyfileobj(source,dest)\n"
+    extract=extract.replace('__REMOTE__',str(remote))
     with bundle.open('rb') as stream:
         result=sp.run([*base,'python3 -c '+shlex.quote(extract)],stdin=stream,capture_output=True,timeout=60)
     assert result.returncode==0,'RANDOM_BASTION_RECIPE_FAILED'
     with bundle.open('rb') as stream:
-        result=sp.run([*base,'cat > '+str(REMOTE/'bundle.tar')],stdin=stream,capture_output=True,timeout=60)
+        result=sp.run([*base,'cat > '+str(remote/'bundle.tar')],stdin=stream,capture_output=True,timeout=60)
     assert result.returncode==0,'RANDOM_BUNDLE_TRANSFER_FAILED'
-    log=OUTPUT/'run-relay.log'
+    log=OUTPUT/(run_name+'-relay.log')
     if log.exists():
         for number in range(1,100):
             backup=OUTPUT/f'run-relay.previous{number}.log'
             if not backup.exists():shutil.copy2(log,backup);break
         else:raise RuntimeError('RELAY_BACKUP_LIMIT')
-    result=sp.run([*base,'python3 '+str(REMOTE/'random_controller.py')],stdin=sp.DEVNULL,capture_output=True,text=True,timeout=18000)
+    result=sp.run([*base,'python3 '+str(remote/'random_controller.py')+' --run-name '+run_name+' --batches '+' '.join(map(str,batches))],stdin=sp.DEVNULL,capture_output=True,text=True,timeout=35000)
     log.write_text(result.stdout+'\n'+result.stderr,encoding='utf-8')
     rows=[json.loads(line) for line in result.stdout.splitlines() if line.startswith('{')]
     for row in rows:
@@ -57,7 +59,7 @@ def execute():
     return result.returncode,completed
 
 
-def convert(raw,completed):
+def convert(raw,completed,suffix=""):
     performance=[];profiles=[]
     for case in completed:
         folder=raw/'cases'/case['case']
@@ -65,7 +67,7 @@ def convert(raw,completed):
         if case['phase']=='perf':
             performance.append(native_trace.convert_case(folder,raw,names))
             continue
-        target=OUTPUT/('bs256_mte_'+('org' if case['variant']=='original' else 'sentinel'))
+        target=OUTPUT/('bs'+str(case['bs'])+'_mte_'+('org' if case['variant']=='original' else 'sentinel'))
         target.mkdir(exist_ok=True)
         ranks,_=native_trace.case_info(folder)
         rank_bins.ROOT=raw
@@ -81,20 +83,23 @@ def convert(raw,completed):
             files.append(rank_bins.convert_rank(binary,info,names,rank,target/f'rank{rank:02d}.bin',target/f'rank{rank:02d}.json'))
         assert len(files)==32
         assert {path.name for path in target.iterdir()}=={f'rank{rank:02d}.{ext}' for rank in range(32) for ext in ('bin','json')}
-        profiles.append(dict(case=case['case'],variant=case['variant'],folder=target.name,ranks=32,files=files,output_check='PASS'))
+        profiles.append(dict(case=case['case'],variant=case['variant'],bs=case['bs'],folder=target.name,ranks=32,files=files,output_check='PASS'))
     fields=['variant','backend','bs','ranks','samples','p50_us','p95_us','mean_us','stddev_us','metric']
-    with (OUTPUT/'performance.csv').open('w',newline='',encoding='utf-8-sig') as stream:
+    with (OUTPUT/('performance'+suffix+'.csv')).open('w',newline='',encoding='utf-8-sig') as stream:
         writer=csv.DictWriter(stream,fieldnames=fields,extrasaction='ignore');writer.writeheader();writer.writerows(performance)
     comparison=[]
-    if len(performance)==2:
-        org=next(row for row in performance if row['variant']=='original')
-        sentinel=next(row for row in performance if row['variant']=='sentinel')
-        comparison=[dict(bs=256,backend='mte',original_p50_us=org['p50_us'],sentinel_p50_us=sentinel['p50_us'],
-            speedup=org['p50_us']/sentinel['p50_us'],latency_reduction_percent=100*(1-sentinel['p50_us']/org['p50_us']))]
-        with (OUTPUT/'comparison.csv').open('w',newline='',encoding='utf-8-sig') as stream:
+    for bs in sorted({row['bs'] for row in performance}):
+        rows=[row for row in performance if row['bs']==bs]
+        if len(rows)!=2:continue
+        org=next(row for row in rows if row['variant']=='original')
+        sentinel=next(row for row in rows if row['variant']=='sentinel')
+        comparison.append(dict(bs=bs,backend='mte',original_p50_us=org['p50_us'],sentinel_p50_us=sentinel['p50_us'],
+            speedup=org['p50_us']/sentinel['p50_us'],latency_reduction_percent=100*(1-sentinel['p50_us']/org['p50_us'])))
+    if comparison:
+        with (OUTPUT/('comparison'+suffix+'.csv')).open('w',newline='',encoding='utf-8-sig') as stream:
             writer=csv.DictWriter(stream,fieldnames=list(comparison[0]));writer.writeheader();writer.writerows(comparison)
     summary=dict(performance=performance,profiling=profiles,comparison=comparison,raw=str(raw))
-    (OUTPUT/'summary.json').write_text(json.dumps(summary,indent=2)+'\n',encoding='utf-8')
+    (OUTPUT/('summary'+suffix+'.json')).write_text(json.dumps(summary,indent=2)+'\n',encoding='utf-8')
     return summary
 
 

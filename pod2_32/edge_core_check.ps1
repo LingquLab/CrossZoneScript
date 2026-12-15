@@ -51,7 +51,7 @@ try {
 })()
 '@
     $verified = @()
-    foreach ($folder in (Get-ChildItem -LiteralPath $TraceRoot -Directory | Where-Object {$_.Name -match '^bs(32|64|128|256)_(mte|urma)_(org|sentinel)$'} | Sort-Object Name)) {
+    foreach ($folder in (Get-ChildItem -LiteralPath $TraceRoot -Directory | Where-Object {$_.Name -match '^bs(32|64|128|256|512|1024)_(mte|urma)_(org|sentinel)$'} | Sort-Object Name)) {
         foreach ($rank in @(0,31)) {
             $path = Join-Path $folder.FullName ('rank{0:D2}.json' -f $rank)
             $text = [System.IO.File]::ReadAllText($path)

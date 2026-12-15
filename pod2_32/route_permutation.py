@@ -12,20 +12,22 @@ def checksum(value):
     return hashlib.sha256(json.dumps(value,separators=(',',':')).encode()).hexdigest()
 
 
-def balanced_routes():
-    return [[[(route%32)*12+(route//32)%12 for route in range(source*1536+token*6,source*1536+token*6+6)]
-        for token in range(256)] for source in range(32)]
+def balanced_routes(tokens=256):
+    assert tokens in (256,512,1024)
+    return [[[(route%32)*12+(route//32)%12 for route in range(source*tokens*6+token*6,source*tokens*6+token*6+6)]
+        for token in range(tokens)] for source in range(32)]
 
 
 def shuffled_routes(original):
-    assert original==balanced_routes(),'UNEXPECTED_BALANCED_ROUTING'
+    tokens=len(original[0])
+    assert original==balanced_routes(tokens),'UNEXPECTED_BALANCED_ROUTING'
     shuffled=[]
     metadata=[]
     for rank,table in enumerate(original):
-        permutation=list(range(256))
+        permutation=list(range(tokens))
         random.Random(BASE_SEED+rank).shuffle(permutation)
         output=[table[index][:] for index in permutation]
-        assert sorted(permutation)==list(range(256))
+        assert sorted(permutation)==list(range(tokens))
         assert collections.Counter(map(tuple,table))==collections.Counter(map(tuple,output))
         assert collections.Counter(expert for row in table for expert in row)==collections.Counter(expert for row in output for expert in row)
         shuffled.append(output)

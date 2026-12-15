@@ -47,7 +47,7 @@ def bench32(source):
     text = once(text, "                if iteration == args.warmups + args.rounds - 1:\n                    trace_path",
                 CHECK + "                if args.profile and iteration == args.warmups + args.rounds - 1:\n                    trace_path")
     text = once(text, "    parser.add_argument('--sentinel', action='store_true')",
-                "    parser.add_argument('--tokens', type=int, choices=(32, 64, 128, 256), required=True)\n    parser.add_argument('--profile', action='store_true')\n    parser.add_argument('--check-output', action='store_true')\n    parser.add_argument('--sentinel', action='store_true')")
+                "    parser.add_argument('--tokens', type=int, choices=(32, 64, 128, 256, 512, 1024), required=True)\n    parser.add_argument('--profile', action='store_true')\n    parser.add_argument('--check-output', action='store_true')\n    parser.add_argument('--sentinel', action='store_true')")
     compile(text, 'bench.py', 'exec')
     return text
 

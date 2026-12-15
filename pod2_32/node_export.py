@@ -19,7 +19,7 @@ def main():
     assert cases and len(cases)<=40 and len(cases)==len(set(cases))
     members=[]
     for case in cases:
-        assert re.fullmatch(r'(sentinel|pr3)-32p-bs(32|64|128|256)-[a-z0-9.-]+-(mte|urma)',case)
+        assert re.fullmatch(r'(sentinel|pr3)-32p-bs(32|64|128|256|512|1024)-[a-z0-9.-]+-(mte|urma)',case)
         output=ROOT/case/('node'+str(rank))
         assert (output/'exit').read_text().strip()=='0','INNER_TEST_NOT_SUCCESSFUL'
         for global_rank in range(rank*8,rank*8+8):
@@ -30,7 +30,7 @@ def main():
             if config.get('include_routing',False):
                 routing=output/('rank%02d-routing.json'%global_rank)
                 info=json.loads(routing.read_text())
-                assert info['seed']==20261215+global_rank and len(info['permutation'])==256
+                assert info['seed']==20261215+global_rank and len(info['permutation'])==records[-1]['tokens']
                 assert all(row['routing']=='balanced-token-permutation' and row['permutation_sha256']==info['permutation_sha256']
                     and row['routes_sha256']==info['routes_sha256'] for row in records)
                 members.append((routing,'cases/'+case+'/'+output.name+'/'+routing.name))

@@ -79,7 +79,7 @@ def case_info(directory):
     settings={(rows[-1]['tokens'],rows[-1]['sentinel'],rows[-1]['urma']) for _,rows in by_rank.values()}
     assert len(settings)==1
     bs,sentinel,urma=settings.pop()
-    assert bs in (32,64,128,256)
+    assert bs in (32,64,128,256,512,1024)
     return by_rank,dict(case=directory.name,bs=bs,variant='sentinel' if sentinel else 'original',backend='urma' if urma else 'mte',ranks=32)
 
 
