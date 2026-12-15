@@ -11,6 +11,22 @@ import sys
 parser = argparse.ArgumentParser()
 parser.add_argument("--output", type=Path, required=True)
 args = parser.parse_args()
+import ctypes
+out = args.output / ("rank%02d" % int(os.environ["RANK"]))
+out.mkdir(parents=True, exist_ok=False)
+observer = ctypes.CDLL(str(Path(__file__).resolve().parents[1] / "signal_observer.so"))
+observer.ep16_observe_sigterm.argtypes = [ctypes.c_char_p]
+observer.ep16_observe_sigterm.restype = ctypes.c_int
+signal_log = str(out / "sigterm-origin.log").encode()
+assert observer.ep16_observe_sigterm(signal_log) == 0
+
+def checkpoint(stage, **fields):
+    import time
+    assert observer.ep16_observe_sigterm(signal_log) == 0
+    (out / "progress.json").write_text(json.dumps(dict(stage=stage, pid=os.getpid(),
+                                                       time=time.time(), **fields)))
+
+checkpoint("torch_importing")
 import torch
 import torch_npu
 import torch.distributed as dist
@@ -30,17 +46,22 @@ class ProbeAlign(TileXRAlign):
 
 
 local = int(os.environ["LOCAL_RANK"])
+checkpoint("device_initializing")
 torch.npu.set_device(local)
+checkpoint("group_initializing")
 dist.init_process_group("hccl", timeout=timedelta(seconds=100))
 group = dist.group.WORLD
 rank = group.rank()
-out = args.output / ("rank%02d" % rank)
-out.mkdir(parents=True, exist_ok=False)
 comm = group._get_backend(torch.device("npu", local)).get_hccl_comm_name(rank)
+checkpoint("arena_initializing")
 arena = _C.SymmBuffer(rank, 16, comm, BUFFER_BYTES)
 ticks = torch.empty((16, 64), dtype=torch.int64, device="npu")
+checkpoint("clock_initializing")
 align = ProbeAlign(group)
+checkpoint("jit_compiling")
 _C._ep16_send_warmup()
+assert observer.ep16_observe_sigterm(signal_log) == 0
+checkpoint("ready")
 summary = []
 
 
@@ -55,6 +76,7 @@ try:
         for peer in [8, 12]:
             samples = []
             for iteration in range(13):
+                checkpoint("payload_preparing", policy=policy, peer=peer, iteration=iteration)
                 tag = peer + senders * 16 + iteration
                 source = b"".join(payload(rank, token, tag) for token in range(64))
                 reference = bytearray(BUFFER_BYTES - SOURCE_BYTES)
@@ -71,11 +93,13 @@ try:
                 ticks[0, 63] = peer | (senders << 8) | (policy << 16)
                 torch.npu.current_stream().synchronize()
                 dist.barrier()
+                checkpoint("clock_aligning", policy=policy, peer=peer, iteration=iteration)
                 with align.launch("probe") as (info, before):
                     before()
                     _C._ep16_send(arena, rank, 0, ticks, False)
                 torch.npu.synchronize()
                 dist.barrier()
+                checkpoint("verifying", policy=policy, peer=peer, iteration=iteration)
                 raw = ticks.cpu().tolist()
                 valid = torch.equal(arena.buffer[SOURCE_BYTES:].cpu(), expected)
                 active = rank < senders
@@ -105,6 +129,7 @@ try:
                           status="PASS")
             summary.append(record)
             (out / ("policy%d-peer%d-senders%d.json" % (policy, peer, senders))).write_text(json.dumps(samples))
+    checkpoint("measurements_complete")
     (out / "measurement-summary.json").write_text(json.dumps(summary))
     if rank == 0:
         print(json.dumps(summary), flush=True)
