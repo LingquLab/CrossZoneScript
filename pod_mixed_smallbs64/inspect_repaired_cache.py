@@ -9,7 +9,11 @@ old=json.loads((original/'jit/prepared.json').read_text());new=json.loads((build
 def tag(e):return (e.get('bs'),e.get('combine_urma'),e.get('dispatch_urma'),e['entry'].split('.',1)[0])
 old_by={tag(e):e for e in old['entries']};rows=[]
 for entry in new['entries']:
- prior=old_by[tag(entry)];a=original/'jit/cache'/prior['entry'];b=build/'jit/cache'/entry['entry']
+ prior=old_by.get(tag(entry));b=build/'jit/cache'/entry['entry']
+ if prior is None:
+  rows.append(dict(kind=tag(entry)[-1],bs=entry.get('bs'),combine_urma=entry.get('combine_urma'),dispatch_urma=entry.get('dispatch_urma'),timer=entry.get('timer'),new_key=entry['entry'],new_variant_not_in_original_manifest=True))
+  continue
+ a=original/'jit/cache'/prior['entry']
  before=(a/'kernel.asc').read_text();after=(b/'kernel.asc').read_text();ma=json.loads((a/'meta.json').read_text());mb=json.loads((b/'meta.json').read_text())
  pa=re.search(r'mega_moe_impl<([^>]+)>',before);pb=re.search(r'mega_moe_impl<([^>]+)>',after)
  arguments=[]

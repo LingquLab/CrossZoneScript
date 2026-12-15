@@ -18,6 +18,9 @@ def files():
  before="0,'false',str(bool(dispatch)).lower()"
  assert generator.count(before)==1
  generator=generator.replace(before,"0,str(bs<=32).lower(),str(bool(dispatch)).lower()")
+ # This repair always targets m128; its scratch directory name is unrelated to the branch.
+ assert generator.count("task.name=='m128'")==2
+ generator=generator.replace("task.name=='m128'",'True')
  generator=generator.replace('dict(bs=bs,block_m=bm','dict(interleave_nz=bs<=32,low_latency=True,bs=bs,block_m=bm')
  result['offline_cache.py']=generator
  return result
