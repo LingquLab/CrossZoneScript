@@ -19,7 +19,7 @@ for batch in j['event_batches']:
 assert all(x>0 for x in times)
 print(json.dumps(dict(stage='passed',validated_ranks=32,us=times)),flush=True)
 """.replace('COUNT',str(count))+s[b:]
-def run(w,folder,digest,count=3):
+def run(w,folder,digest,count=3,check_only=False):
     start=time.monotonic()
     d=w.r/'huabei3-32p-tilexr-perf'
     name=w.cache.name+'-'+folder+'-'+str(time.time_ns())+'.py'
@@ -27,8 +27,19 @@ def run(w,folder,digest,count=3):
     s=transform(p.read_text(encoding='utf-8'),folder,digest,count,w.base)
     p.with_name(name).write_text(s,encoding='utf-8')
     q=d/'3/execution/script.py'
-    q.with_name(name).write_text(q.read_text(encoding='utf-8').replace('"script.py"','"'+name+'"'),encoding='utf-8')
-    a=subprocess.run([sys.executable,'-X','utf8',str(q.with_name(name))],capture_output=True,timeout=900)
+    wrapper=q.read_text(encoding='utf-8').replace('"script.py"','"'+name+'"')
+    prefix=wrapper[:wrapper.index('exec(compile(source,')]
+    space={'__file__':str(q.with_name(name))}
+    exec(compile(prefix,'rpc-filter','exec'),space)
+    fixed=space['source']
+    compile(fixed,'batch','exec')
+    import ast
+    remote,=[node.value for node in ast.walk(ast.parse(fixed)) if isinstance(node,ast.Constant) and isinstance(node.value,str) and 'validated_ranks=32' in node.value]
+    compile(remote,'remote','exec')
+    p.with_name(name).write_text(fixed,encoding='utf-8')
+    print('batch syntax checked',flush=True)
+    if check_only:return
+    a=subprocess.run([sys.executable,'-X','utf8',str(p.with_name(name))],capture_output=True,timeout=900)
     (w.cache/(name+'.log')).write_bytes(a.stdout+a.stderr)
     rows=[json.loads(x) for x in a.stdout.decode(errors='replace').splitlines() if x.startswith('{')]
     print(folder,'wall_s',round(time.monotonic()-start,2),'exit',a.returncode,'stages',[x.get('stage') for x in rows],flush=True)
@@ -47,16 +58,8 @@ def main():
         state=json.loads(p.read_text(encoding='utf-8-sig')) if p.exists() else {}
         done=done and state.get("status")=="EXITED" and state.get("exit_code")==0
         print(k,state.get('status'),state.get('exit_code'),flush=True)
-    d=w.r/'huabei3-32p-tilexr-perf/1/execution'
-    s=transform((d/'script.py').read_text(encoding='utf-8'),'host-2f9260aaFinal',w.base,3,w.base)
-    import ast
-    compile(s,'batch','exec')
-    for node in ast.walk(ast.parse(s)):
-        if isinstance(node,ast.Constant) and isinstance(node.value,str) and 'validated_ranks=32' in node.value:
-            compile(node.value,'remote','exec')
-            print('batch syntax checked')
     logs=sorted((w.r.parent/'host-060ed512').glob('*.log'),key=lambda x:x.stat().st_mtime)
     ts=[f.stat().st_mtime for f in logs]
     if len(ts)>1:print('previous sample intervals', [round(b-a,1) for a,b in zip(ts,ts[1:])])
-    if done:run(w,"host-2f9260aaFinal",w.base,3)
+    run(w,"host-2f9260aaFinal",w.base,3,check_only=not done)
 if __name__=='__main__':main()
