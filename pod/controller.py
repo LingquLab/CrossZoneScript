@@ -26,6 +26,8 @@ def remote(i,mode):
         host=mode=='occupancy'
         name=mode if mode in ('occupancy','harvest') else 'worker'
         launch_cfg=dict(cfg,node=i,mode=mode)
+        if mode=='stop':
+            launch_cfg['stop_reason']=result['state']
         if mode=='paused':
             launch_cfg['run']='dispatch-3a04090e-r02'
         inp='cfg='+repr(launch_cfg)+'\n'+scripts[name]
@@ -105,11 +107,14 @@ def run():
                 done,pending=wait(jobs,timeout=5)
                 if any(job.result().get('rc')!=0 for job in done):
                     result['state']='WORKER_FAILED'
+                    result['first_completed']=[dict(node=i,**job.result()) for i,job in enumerate(jobs) if job in done]
                     break
                 if not pending:
                     result['state']='FINISHED'
                     break
                 states=all_nodes('occupancy')
+                result['last_device_states']=states
+                checkpoint()
                 if any(not isinstance(row,list) or len(row)!=8 or
                        set(row)-{'idle','owned'} for row in states):
                     result.update(state='INTERFERENCE',devices=states)

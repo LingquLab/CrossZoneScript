@@ -43,6 +43,7 @@ def worker(c):
     if c['mode'] == 'stop':
         out.mkdir(exist_ok=True)
         (out/'stop').touch()
+        (out/'stop-reason.json').write_text(json.dumps(dict(reason=c.get('stop_reason'),wall_time=time.time())))
         return dict(remaining=cleanup(root, run))
     assert (root/'revision.txt').read_text().strip() == c['sha']
     if c['mode'] == 'paused':
@@ -74,9 +75,14 @@ def worker(c):
             deadline = time.monotonic()+390
             while proc.poll() is None and not (out/'stop').exists() and time.monotonic() < deadline:
                 time.sleep(.5)
+            reason = 'launcher_exited' if proc.poll() is not None else (
+                'stop_marker' if (out/'stop').exists() else 'worker_timeout')
+            (out/'before-cleanup.json').write_text(json.dumps(dict(
+                reason=reason, launcher_rc=proc.poll(), remaining_seconds=deadline-time.monotonic(),
+                wall_time=time.time())))
         finally:
             left = cleanup(root,run)
-        result = dict(rc=proc.wait(timeout=10), remaining=left)
+        result = dict(rc=proc.wait(timeout=10), remaining=left, reason=reason)
         (out/'exit.json').write_text(json.dumps(result))
         return result
 
