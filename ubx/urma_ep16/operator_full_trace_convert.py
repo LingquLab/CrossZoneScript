@@ -41,7 +41,7 @@ PAIRS += [(IDS[a], IDS[b], name) for a, b, name in (
     ('CountPublishBegin','CountPublishIssued','count_publish_issue'))]
 
 
-def convert_rank(path, rank, metadata=None):
+def convert_rank(path, rank, metadata=None, core_tracks_only=False, mixed_roles=False):
     rows = [json.loads(line) for line in path.read_text(encoding='utf-8').splitlines() if line.strip()]
     if not rows:
         return [], {'rank': rank, 'cores': 0, 'events': 0, 'partial': True}
@@ -79,6 +79,8 @@ def convert_rank(path, rank, metadata=None):
         points.sort(key=lambda p: p['index'])
         role = 'RECEIVER' if core >= 32 else ('RDMA' if core % 8 >= 4 else 'URMA')
         name = f'receiver {core-32:02d}' if core >= 32 else f'group {core//8} / {role}'
+        if mixed_roles and core < 32:
+            name += ' / receiver '+str(24+(core//8)*2+core%8-6) if core%8 >= 6 else ' / relay '+str((core//8)*6+core%8)
         events.append(dict(ph='M', name='thread_name', pid=rank, tid=core,
                            args={'name': f'core {core:02d} / {name}'}))
         events.append(dict(ph='M', name='thread_sort_index', pid=rank, tid=core, args={'sort_index': core}))
@@ -113,9 +115,10 @@ def convert_rank(path, rank, metadata=None):
                 elif point['stage'] == 18:
                     cq_start[slot] = point
                 elif point['stage'] in (19, 20, 21) and slot in starts:
-                    track = 128+core*2+slot % 2
-                    events.append(dict(ph='M', name='thread_name', pid=rank, tid=track,
-                                       args={'name': f'core {core:02d} / slot {slot} CQ'}))
+                    track = core if core_tracks_only else 128+core*2+slot % 2
+                    if not core_tracks_only:
+                        events.append(dict(ph='M', name='thread_name', pid=rank, tid=track,
+                                           args={'name': f'core {core:02d} / slot {slot} CQ'}))
                     transfer_us = duration(starts[slot]['tick'],point['tick'])
                     success = point['stage'] == 19
                     span('transfer_until_cq' if success else label(NAMES[point['stage']]), starts[slot], point,
@@ -128,7 +131,7 @@ def convert_rank(path, rank, metadata=None):
                     'partial': len(by_core) != 56 or not complete}
 
 
-def write_trace(path, events, clock_metadata=None):
+def write_trace(path, events, clock_metadata=None, core_tracks_only=False, mixed_roles=False):
     note = NOTE
     if clock_metadata is not None:
         note = NOTE.replace('Rank clocks have independent origins.',
@@ -138,6 +141,11 @@ def write_trace(path, events, clock_metadata=None):
             note = ('Core entry/exit only, after own CQ and DMA drain; independent round barrier excluded. '
                     'Frozen calibration models map all ranks to the common rank0 timebase; model error remains. '
                     'No internal stages, queue performance marks, device rerun or checksum.')
+    if core_tracks_only:
+        note=note.replace('CQ tracks preserve', 'CQ events on owning core tracks preserve')
+        assert all(0 <= e['tid'] < 56 for e in events), 'unexpected non-core track'
+    if mixed_roles:
+        note=note.replace('32 senders +24 receivers.', '56 physical cores: 32 senders, 24 relay workers and 32 receiver workers including RDMA helpers.')
     path.write_text(json.dumps(dict(traceEvents=events, displayTimeUnit='us', otherData={'note': note, 'clock_models':clock_metadata}),
                               ensure_ascii=False, separators=(',', ':'))+'\n', encoding='utf-8')
 
@@ -147,6 +155,8 @@ def main():
     args = json.loads(Path(parser.parse_args().args_file).read_text(encoding='utf-8'))
     receiver_quiet_us=args.get('receiver_quiet_us',0);assert receiver_quiet_us in (0,10,20)
     bs=args.get('bs',512);assert bs in (32,64,128,256,512)
+    core_tracks_only=args.get('core_tracks_only',False);mixed_roles=args.get('mixed_roles',False)
+    assert isinstance(core_tracks_only,bool) and isinstance(mixed_roles,bool)
     directory = Path(args['directory']);merged, ranks = [], []
     clock_metadata = None
     if args.get('clock_aligned',False):
@@ -160,14 +170,14 @@ def main():
             if clock_metadata is not None:
                 raise ValueError(f'missing calibrated trace rank{rank}')
             ranks.append({'rank': rank, 'cores': 0, 'events': 0, 'partial': True});continue
-        events, info = convert_rank(source, rank, clock_metadata[rank] if clock_metadata else None)
-        write_trace(directory/f'rank{rank}.trace.json', events, clock_metadata[rank] if clock_metadata else None);merged.extend(events);ranks.append(info)
+        events, info = convert_rank(source, rank, clock_metadata[rank] if clock_metadata else None,core_tracks_only,mixed_roles)
+        write_trace(directory/f'rank{rank}.trace.json', events, clock_metadata[rank] if clock_metadata else None,core_tracks_only,mixed_roles);merged.extend(events);ranks.append(info)
     assert merged, 'no retained trace marks to convert'
-    output = directory/f'operator-full-bs{bs}.trace.json';write_trace(output, merged, clock_metadata)
-    (directory/'README.txt').write_text(f'Open operator-full-bs{bs}.trace.json in Perfetto.\n'+('Calibrated rank0 timebase. ' if clock_metadata else '')+NOTE.replace('Rank clocks have independent origins.', 'Clock mode is recorded in trace otherData.')+'\n'+
+    output = directory/f'operator-full-bs{bs}.trace.json';write_trace(output, merged, clock_metadata,core_tracks_only,mixed_roles)
+    (directory/'README.txt').write_text(f'Open operator-full-bs{bs}.trace.json in Perfetto.\n'+('Calibrated rank0 timebase. ' if clock_metadata else '')+json.loads(output.read_text(encoding='utf-8'))['otherData']['note']+'\n'+
         json.dumps(ranks, indent=2)+'\n', encoding='utf-8')
     print(json.dumps({'converted': True, 'timeline': str(output), 'ranks': ranks,
-                      'clock_aligned': clock_metadata is not None, 'device_run': False, 'checksum': 'not requested'}, separators=(',', ':')))
+                      'clock_aligned': clock_metadata is not None, 'core_tracks_only':core_tracks_only, 'mixed_roles':mixed_roles, 'device_run': False, 'checksum': 'not requested'}, separators=(',', ':')))
 
 
 if __name__ == '__main__':
