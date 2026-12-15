@@ -81,11 +81,27 @@ def main():
     assert prior_driver['status'] == 'EXITED' and prior_driver['exit_code'] == 0
     resuming = args.get('resume', False)
     assert isinstance(resuming, bool)
+    generation = args.get('resume_generation', 1)
+    assert generation in [1, 2]
     recovery = None
     if resuming:
         driver = json.loads((root/'runs/combine-slice-run/1/execution/execution.json').read_text())
         assert driver['status'] == 'EXITED' and driver['exit_code'] == 1
-        previous = json.loads((root/'combine-slice-full.json').read_text())
+        paused_report = None
+        if generation == 2:
+            paused_driver = json.loads((root/'runs/combine-slice-run/2/execution/execution.json').read_text())
+            assert paused_driver['status'] == 'CANCELLED'
+            preflight = json.loads((root/'combine-slice-resume-preflight.json').read_text())
+            assert preflight['cleanup_confirmed'] and preflight['driver_status'] == 'CANCELLED'
+            assert preflight['paused_run_checkpoint']['started_npu'] is False
+            assert preflight['checkpoint_result_count'] == 0 and preflight['checkpoint_worker_count'] == 0
+            paused_report = json.loads((root/'combine-slice-full.json').read_text())
+            assert paused_report['results'] == [] and paused_report['completed_sessions'] == []
+            previous = json.loads((root/'combine-slice-run-resume1-audit/previous-report.json').read_text())
+            marker = json.loads((root/'combine-slice-paused.json').read_text())
+            assert marker['resume_authorized'] and not marker['paused'], 'USER_PAUSED'
+        else:
+            previous = json.loads((root/'combine-slice-full.json').read_text())
         assert previous['state'] == 'WORKER_FAILED_OR_CLEANUP_UNCONFIRMED' and previous['completed_sessions'] == [] and previous['results'] == []
         last = previous['last_attempt']
         assert last['run_id'] == 'combine-slice-e5b6781b-20261215-a2'
@@ -98,13 +114,15 @@ def main():
         details = json.loads((root/'combine-slice-run-exit-diagnostic.json').read_text())
         assert len(details['worker_logs']) == 8 and all(any('ProcessExitedException:' in line and 'signal SIGTERM' in line for line in n['errors']) for n in details['worker_logs'])
         assert all(n['log_elapsed_from_parent_start_seconds'] < n['timeout'] for n in recovery['nodes'])
-    audit = root / ('combine-slice-run-resume1-audit' if resuming else 'combine-slice-run-audit')
+    audit = root / ('combine-slice-run-resume'+str(generation)+'-audit' if resuming else 'combine-slice-run-audit')
     audit.mkdir(exist_ok=True)
     assert not (audit/'initial.json').exists(), 'ALREADY_ATTEMPTED_INSPECT_SAVED_STATE'
     (audit/'initial.json').write_text(json.dumps(deployment))
     if resuming:
         (audit/'previous-report.json').write_text(json.dumps(previous))
         (audit/'recovered-main-before.json').write_text(json.dumps(recovery))
+        if paused_report is not None:
+            (audit/'paused-driver-report.json').write_text(json.dumps(paused_report))
     engine = load('slice_supervised_engine', here.parent / 'hybrid_bench/run.py')
     guard = load('slice_external_guard', here.parent / 'early_shared/auto3.py')
     guard.CLASSIFIER = (here.parent / 'bs1024_ablate/init_guard.py').read_text()
@@ -146,10 +164,10 @@ def main():
         budget = int(deadline-time.monotonic())
         if budget < 10:
             break
-        run = 'combine-slice-e5b6781b-20261215'+('-resume1' if resuming else '')+'-a'+str(attempt)
+        run = 'combine-slice-e5b6781b-20261215'+('-resume'+str(generation) if resuming else '')+'-a'+str(attempt)
         (audit/'active.json').write_text(json.dumps(dict(run_id=run, sessions=pending, attempt=attempt)))
         carry = dict(run_id='combine-slice-e5b6781b-20261215-a2', label='main_before_a2') if resuming else None
-        code = 'RUN_ID='+repr(run)+'\nATTEMPT='+str(attempt)+'\nWAIT_BUDGET='+str(budget)+'\nSESSIONS='+repr(pending)+'\nPORT_BASE='+str(53300 if resuming else 52100)+'\nCARRY_SOURCE='+repr(carry)+'\nPLAN_SOURCE='+repr((here/'plan.py').read_text())+'\nNPU_SOURCE='+repr(engine.NPU_SOURCE)+'\nSUPERVISOR='+repr(supervisor)+'\nHOST='+repr(host)+'\nCOLLECT='+repr(engine.COLLECT)+'\n'+(here/'runtime.py').read_text()
+        code = 'RUN_ID='+repr(run)+'\nATTEMPT='+str(attempt)+'\nWAIT_BUDGET='+str(budget)+'\nSESSIONS='+repr(pending)+'\nPORT_BASE='+str(52100+generation*1200 if resuming else 52100)+'\nCARRY_SOURCE='+repr(carry)+'\nPLAN_SOURCE='+repr((here/'plan.py').read_text())+'\nNPU_SOURCE='+repr(engine.NPU_SOURCE)+'\nSUPERVISOR='+repr(supervisor)+'\nHOST='+repr(host)+'\nCOLLECT='+repr(engine.COLLECT)+'\n'+(here/'runtime.py').read_text()
         current = invoke(args, code, min(4250, budget+640), run)
         assert current['run_id'] == run
         (audit/(run+'.json')).write_text(json.dumps(current))
