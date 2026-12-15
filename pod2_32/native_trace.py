@@ -136,7 +136,7 @@ def convert_case(directory, output, names):
                 rank_records+=len(rows)
             assert rank_records==info['records']
             records+=rank_records
-        stream.write('],"displayTimeUnit":"us","metadata":')
+        stream.write('],"metadata":')
         json.dump(dict(result,source='DeepGEMM native phase BIN',clock='rank0-calibrated',origin_cycle=origin,
             cycles_per_us=1000,records=records,dropped=0,output_check='PASS',
             semantics='Software issue and wait intervals; profiling launches are excluded from performance statistics',
