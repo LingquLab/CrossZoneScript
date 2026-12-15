@@ -11,9 +11,9 @@ import sys
 import time
 
 index, action = int(sys.argv[1]), sys.argv[2]
-run_id = "ep16-4abdd6b8-smoke-v3"
+run_id = "ep16-4abdd6b8-measure-v1"
 root = "/dev/shm/ep16-send-4abdd6b8-v1-node" + str(index)
-control = Path("/dev/shm/ep16-control-4abdd6b8-smoke-v3-node" + str(index))
+control = Path("/dev/shm/ep16-control-4abdd6b8-measure-v1-node" + str(index))
 supervisor64 = "__SUPERVISOR64__"
 
 
@@ -57,11 +57,11 @@ def snapshot():
 
 def container_read():
     code = ("from pathlib import Path;import json;root=Path(" + repr(root) + ");"
-            "p=root/'smoke-v3-state.json';"
+            "p=root/'measure-v1-state.json';"
             "state=json.loads(p.read_text()) if p.exists() else {'status':'NOT_STARTED'};"
             "state['summaries']=[json.loads(q.read_text()) for q in "
-            "(root/'smoke-v3').glob('rank*/summary.json')];"
-            "log=root/'logs/smoke-v3.log';"
+            "(root/'measure-v1').glob('rank*/summary.json')];"
+            "log=root/'logs/measure-v1.log';"
             "state['errors']=[l[:400] for l in log.read_text(errors='replace').splitlines() "
             "if any(w in l for w in ['Error','error:','failed','Traceback'])][-10:] "
             "if log.exists() else [];print(json.dumps(state))")
