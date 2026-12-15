@@ -117,8 +117,8 @@ def main():
   if p.is_file():assert json.loads(p.read_text())['state'] in ['BATCH_COMPLETE','WAITING_IDLE_WINDOW_ENDED','AUTO_BUDGET_ENDED'],'OTHER_PHASE_NOT_TERMINAL'
  generation=args.get('resume_generation',0);assert generation in [0,1,2]
  previous=None
- if generation:
-  assert phase==2
+ if generation:assert phase in [2,3]
+ if generation and phase==2:
   for task in ['bs1024-ablate-phase2','bs1024-ablate-phase3']:
    driver=json.loads((root/'runs'/task/str(generation)/'execution/execution.json').read_text());assert driver['status']=='EXITED' and driver['exit_code']==1,'PRIOR_DRIVER_NOT_TERMINAL'
   previous=json.loads((root/'bs1024-ablate-phase2-full.json').read_text())
@@ -133,18 +133,33 @@ def main():
    assert previous['state']=='AUTO_BUDGET_ENDED' and previous['last_attempt']['state']=='BATCH_COMPLETE'
    assert previous['last_attempt']['workers']==[previous['completed_workers'][-1]]
   details=json.loads((root/'bs1024-ablate-phase2-diagnostic.json').read_text());assert details['read_only'] and not details['tests_started'] and details['last_run_id']==previous['last_run_id']
+ if generation and phase==3:
+  assert generation==1
+  driver=json.loads((root/'runs/bs1024-ablate-phase3/3/execution/execution.json').read_text());assert driver['status']=='EXITED' and driver['exit_code']==1,'PRIOR_DRIVER_NOT_TERMINAL'
+  driver=json.loads((root/'runs/bs1024-ablate-phase2/3/execution/execution.json').read_text());assert driver['status']=='EXITED' and driver['exit_code']==0,'PHASE2_NOT_SUCCESSFUL'
+  previous=json.loads((root/'bs1024-ablate-phase3-full.json').read_text())
+  assert previous['state']=='WORKER_FAILED_OR_CLEANUP_UNCONFIRMED'
+  expected=['Base_scan','A5_priority','A5_priority_no_stagger','A5_priority_no_early']
+  groups=matrix(phase,args);assert [g[0] for g in groups]==expected+['A5_rowwise_control']
+  assert previous['completed_variants']==expected and len(previous['results'])==24
+  assert sorted((r['variant'],r['bs']) for r in previous['results'])==sorted((name,bs) for name in expected for bs in [32,64,128,256,512,1024])
+  configs={g[0]:g[3] for g in groups}
+  assert all(r['revision']==REV and r['correctness'] and r['bitwise_reference'] and r['max_diff']==0 and r['experiment_env']==configs[r['variant']] for r in previous['results'])
+  assert len(previous['completed_workers'])==4 and all(len(w['nodes'])==8 and all(n['rc']==0 and n['owned_remaining']==0 for n in w['nodes']) for w in previous['completed_workers'])
+  assert previous['last_run_id']=='bs1024-ablate-e5b6781b-20261215-p3-a6' and previous['last_attempt']['run_id']==previous['last_run_id']
+  details=json.loads((root/'bs1024-ablate-phase3-diagnostic.json').read_text());assert details['read_only'] and not details['tests_started'] and details['last_run_id']==previous['last_run_id']
  suffix='-resume'+str(generation) if generation else ''
  groups=matrix(phase,args);audit=root/f'bs1024-ablate-phase{phase}{suffix}-audit';audit.mkdir(exist_ok=True);assert not(audit/'initial.json').exists(),'PHASE_ALREADY_ATTEMPTED_INSPECT_STATE'
  (audit/'initial.json').write_text(json.dumps({'revision':REV,'matrix':groups,'worker_sha256':prepared['nodes'][0]['worker_sha256']}))
  runner=configure();base_jump=runner.jump_source;guard=load('ablate_init_guard',Path(__file__).resolve().parents[1]/'early_shared/auto3.py')
  guard.CLASSIFIER=Path(__file__).with_name('init_guard.py').read_text()
  if previous and generation==1:
-  last=previous['last_attempt'];assert guard.assert_clean_external(last)=='B_lookahead1_p2_a6'
+  last=previous['last_attempt'];prior_label='B_lookahead1_p2_a6' if phase==2 else 'A5_rowwise_control_p3_a6';assert guard.assert_clean_external(last)==prior_label
   external_nodes=[n['node'] for w in last['workers'] for n in w['nodes'] if 'external' in n.get('interference',[])]
-  code='RUN='+repr(last['run_id'])+'\nLABEL='+repr('B_lookahead1_p2_a6')+'\nEXTERNAL_NODES='+repr(external_nodes)+'\nCLASSIFIER='+repr(guard.CLASSIFIER)+'\n'+guard.LOG_CHECK
+  code='RUN='+repr(last['run_id'])+'\nLABEL='+repr(prior_label)+'\nEXTERNAL_NODES='+repr(external_nodes)+'\nCLASSIFIER='+repr(guard.CLASSIFIER)+'\n'+guard.LOG_CHECK
   diagnostic=invoke(args,code,45);(audit/'prior-interruption-log-check.json').write_text(json.dumps(diagnostic))
   assert len(diagnostic['nodes'])==8 and all(n.get('known') and (not n.get('error_signals') or n.get('safe_interrupted_init')) for n in diagnostic['nodes']),'PRIOR_ERROR_NOT_CONFIRMED_RETRYABLE'
- if previous:(audit/'previous-phase2.json').write_text(json.dumps(previous))
+ if previous:(audit/('previous-phase'+str(phase)+'.json')).write_text(json.dumps(previous))
  results=list(previous['results']) if previous else [];workers=list(previous['completed_workers']) if previous else [];attempts=list(previous['attempts']) if previous else [];complete=set(previous['completed_variants']) if previous else set();deadline=time.monotonic()+3600
  report={'state':'WAITING_IDLE','phase':phase,'revision':REV,'results':results,'completed_workers':workers,'attempts':attempts,'completed_variants':[]}
  def save(state,run=None):
