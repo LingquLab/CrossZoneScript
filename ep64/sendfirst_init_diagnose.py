@@ -23,11 +23,11 @@ for p in paths[:24]:
  if p.stat().st_size>64*1024**2:continue
  with p.open('rb') as f:
   f.seek(max(0,p.stat().st_size-1024*1024));lines=f.read().decode(errors='replace').splitlines()
- found=[x[:1200] for x in lines if re.search(r'\[(ERROR|EVENT)\]|error|failed|timeout|MemReg|memreg|ubmem',x,re.I)]
- if found:logs.append(dict(path=str(p.relative_to(r)),bytes=p.stat().st_size,lines=found[-5:]))
- if len(logs)==5:break
+ found=[x[:500] for x in lines if re.search(r'\[(ERROR|EVENT)\]|error|failed|timeout|MemReg|memreg|ubmem',x,re.I)]
+ if found:logs.append(dict(path=str(p.relative_to(r)),bytes=p.stat().st_size,lines=found[-3:]))
+ if len(logs)==2:break
 proc=subprocess.run(['npu-smi','info','-t','proc-mem','-i','0'],capture_output=True,text=True,timeout=15)
-print(json.dumps(dict(ranks=sorted(rows,key=lambda x:x['rank']),device_log_files=len(paths),logs=logs,device0_query_exit=proc.returncode,device0_no_process='No process in device.' in proc.stdout,root_free=shutil.disk_usage('/home').free if False else None)))
+print(json.dumps(dict(ranks=sorted(rows,key=lambda x:x['rank']),device_log_files=len(paths),logs=logs,device0_query_exit=proc.returncode,device0_no_process='No process in device.' in proc.stdout)))
 '''
 def one(n):
  p=subprocess.run([ssh,'-T','-o','BatchMode=yes','-o','ConnectTimeout=10',f'ep64-{n}','docker exec deepep_test python3 -c '+shlex.quote(CODE)],capture_output=True,text=True,timeout=65)
