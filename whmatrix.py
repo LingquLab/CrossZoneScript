@@ -1,9 +1,9 @@
 from pathlib import Path
 import traceback,sys,subprocess,json,re,statistics
 p=Path(__file__).with_name('k2h02.py')
-s=p.read_text().split('def main():')[0].replace('k2-templates','whcl5-templates').replace('hyperinstance-k2sqb','hyperinstance-whcl5').replace('[7,3,6,4]','[7,2,8,1]')
+s=p.read_text(encoding='utf-8').split('def main():')[0].replace('k2-templates','whcl5-templates').replace('hyperinstance-k2sqb','hyperinstance-whcl5').replace('[7,3,6,4]','[7,2,8,1]')
 exec(compile(s,str(p),'exec'))
-f=p.with_name('k2final.py').read_text()
+f=Path(__file__).resolve().with_name('k2final.py').read_text(encoding='utf-8')
 exec(f[f.index('def scoped('):f.index('\ndef main():')])
 def job(t,i,timeout):
     path=r/('huabei3-32p-'+t)/str(i)/'execution'
