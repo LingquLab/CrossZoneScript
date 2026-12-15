@@ -28,6 +28,9 @@ def main():
     assert {x.get('artifact') for x in staged if x.get('exits')==[0]*4}=={'tilexr','archive','hccl'}
     for i in range(4):
         assert call(i,'npu-smi info').lower().count(b'no running processes')==8
+    global build
+    if b'volume_ok' in call(0,'if test -w /home/ma-user/work; then echo volume_ok; fi'):
+        build='/home/ma-user/work/tilexr-opt/whcl5/host-cache-55c9329a'
     src=scoped(init())
     assert sha(src.encode())=='8339349e1dbd25b49d8785c7a749247ad4baf4c650d9eecd112eef5846686f3d'
     deploy('Final',src)
