@@ -1,0 +1,61 @@
+"""Set the next launch gate and inspect the stopped driver without starting NPU work."""
+import argparse
+import importlib.util
+import json
+from pathlib import Path
+import sys
+
+REMOTE = r'''
+import concurrent.futures,json,pathlib,subprocess
+def one(node):
+    code = 'RUN='+repr(RUN)+'\nLABEL='+repr(LABEL)+'\nNODE='+str(node)+'\n'+HOST
+    p=subprocess.run(['ssh','-T','-o','BatchMode=yes','-o','ConnectTimeout=8','root@7.248.102.'+str(57+node),'python3 -'],input=code,text=True,capture_output=True,timeout=35)
+    assert p.returncode==0, 'LOG_QUERY_FAILED_NODE_'+str(node)
+    return json.loads(p.stdout)
+with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool: rows=list(pool.map(one,range(8)))
+print(json.dumps({'nodes':rows}))
+'''
+HOST = r'''
+import json,pathlib
+root=pathlib.Path('/dev/shm')/(RUN+'-node'+str(NODE))/LABEL
+p=root/'worker.log'
+lines=p.read_text(errors='replace').splitlines() if p.exists() else []
+errors=[s[:500] for s in lines if any(t in s for t in ['RuntimeError:','AssertionError:','ProcessExitedException:','ValueError:','Config_Error','SIGTERM','SIGKILL'])]
+print(json.dumps({'node':NODE,'log_exists':p.exists(),'log_bytes':p.stat().st_size if p.exists() else None,'errors':errors[-2:],'tail':[s[:300] for s in lines[-2:]]}))
+'''
+
+
+def main():
+    parser=argparse.ArgumentParser();parser.add_argument('--args-file',required=True)
+    args=json.loads(Path(parser.parse_args().args_file).read_text())
+    root=Path.cwd();here=Path(__file__).resolve().parent
+    identity=json.loads((root/'runs/combine-slice-run/3/execution/script-source.json').read_text())
+    assert identity['commit']=='4e1dae546cfcd2a3bf580670bc8faa99e68243b0'
+    driver=json.loads((root/'runs/combine-slice-run/3/execution/execution.json').read_text())
+    assert driver['status']=='EXITED' and driver['exit_code']==1
+    control=dict(stable_idle_seconds=5,user_requested=True,requires_fresh_idle_check=True)
+    (root/'combine-slice-control.json').write_text(json.dumps(control))
+    report=json.loads((root/'combine-slice-full.json').read_text())
+    last=report['last_attempt'];run=last['run_id']
+    assert run.startswith('combine-slice-e5b6781b-20261215-resume2-a')
+    worker=last['workers'][-1];label=worker.get('label')
+    if label is None:
+        label=worker['session']+'_a'+run.rsplit('-a',1)[1]
+    sys.path.insert(0,str(here))
+    spec=importlib.util.spec_from_file_location('idle5_diagnostic_runner',here/'run.py')
+    module=importlib.util.module_from_spec(spec);spec.loader.exec_module(module)
+    code='RUN='+repr(run)+'\nLABEL='+repr(label)+'\nHOST='+repr(HOST)+'\n'+REMOTE
+    logs=module.invoke(args,code,60)
+    logcheck=root/'combine-slice-run-resume2-audit'/(run+'-logs.json')
+    result=dict(tests_started=False,new_npu_work=False,stable_idle_seconds=5,driver=driver,
+                state=report['state'],completed_sessions=report['completed_sessions'],
+                results=[{k:r[k] for k in ['group','bs','p50_us','correctness'] if k in r} for r in report['results']],
+                workers=last['workers'],worker_logs=logs['nodes'],
+                log_checks=json.loads(logcheck.read_text()) if logcheck.exists() else None)
+    (root/'combine-slice-idle5-diagnostic.json').write_text(json.dumps(result))
+    encoded=json.dumps(result,separators=(',',':'))
+    assert len(encoded.encode())<16000
+    print(encoded)
+
+
+if __name__=='__main__':main()

@@ -43,7 +43,8 @@ def remote(node, code, timeout=45, container=False):
 
 
 report = dict(run_id=RUN_ID, revision=REV, started_npu=False, results=[], traces=[],
-              completed_sessions=[], workers=[], state='WAITING_IDLE', idle_wait_budget_seconds=WAIT_BUDGET)
+              completed_sessions=[], workers=[], state='WAITING_IDLE', idle_wait_budget_seconds=WAIT_BUDGET,
+              stable_idle_seconds=5)
 
 
 def save(state):
@@ -65,14 +66,14 @@ while time.monotonic() < deadline:
     if snapshot.get('safe_to_use'):
         if idle_since is None:
             idle_since = time.monotonic()
-        if time.monotonic() - idle_since >= 10:
+        if time.monotonic() - idle_since >= 5:
             break
     else:
         idle_since = None
     time.sleep(min(max(0, 5-(time.monotonic()-tick)), max(0, deadline-time.monotonic())))
 report.update(idle_polls=polls, idle_wait_seconds=round(time.monotonic()-start, 2),
               occupancy_checked_at=snapshot.get('checked_at'))
-if idle_since is None or time.monotonic()-idle_since < 10:
+if idle_since is None or time.monotonic()-idle_since < 5:
     save('WAITING_IDLE_WINDOW_ENDED')
 elif not occupancy().get('safe_to_use'):
     save('FRESH_GATE_NOT_IDLE')
