@@ -46,6 +46,14 @@ def worker(c):
         (out/'stop-reason.json').write_text(json.dumps(dict(reason=c.get('stop_reason'),wall_time=time.time())))
         return dict(remaining=cleanup(root, run))
     assert (root/'revision.txt').read_text().strip() == c['sha']
+    if c['mode'] in ('ready','go'):
+        pids={pid for pid,_ in owned(root,run)}
+        prepared={int(x.name.split('-')[-1]) for x in out.glob('cpu-ready-*')}
+        ready=len(prepared & pids)
+        if c['mode']=='go':
+            assert ready==8 and not (out/'stop').exists()
+            (out/'go').touch(exist_ok=False)
+        return dict(ready=ready)
     if c['mode'] == 'paused':
         return dict(valid=(out/'stop').is_file() and not (out/'owned.json').exists()
                     and not owned(root, run))
@@ -65,7 +73,8 @@ def worker(c):
                DG_JIT_CACHE_DIR=str(root/'jit'), HCCL_NPU_SOCKET_PORT_RANGE='auto',
                PYTHONDONTWRITEBYTECODE='1', PYTHONUNBUFFERED='1')
     env.update(RANK=str(c['node']),WORLD_SIZE='8',MASTER_ADDR=c['master'],MASTER_PORT=str(c['port']))
-    command = [sys.executable,'tests/test_mega_moe.py','--dispatch-variant','inline','--num-processes','8',
+    (out/'preload.py').write_text(PRELOAD)
+    command = [sys.executable,str(out/'preload.py'),'--dispatch-variant','inline','--num-processes','8',
                '--hidden','5120','--intermediate-hidden','2304','--num-experts','384','--num-topk','6',
                '--num-tokens','1024','--num-shared-experts','1','--routing','balanced','--num-correctness-tests','2',
                '--skip-prof','--clock-align','1','--timer-warmups','3','--timer-dir',str(out/'traces')]
@@ -74,8 +83,10 @@ def worker(c):
                                 stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
         try:
             (out/'owned.json').write_text(json.dumps(dict(config=c, pid=proc.pid, processes=owned(root,run))))
-            deadline = time.monotonic()+390
+            deadline = time.monotonic()+1070
             while proc.poll() is None and not (out/'stop').exists() and time.monotonic() < deadline:
+                if (out/'go').is_file():
+                    deadline=min(deadline,time.monotonic()+390)
                 time.sleep(.5)
             reason = 'launcher_exited' if proc.poll() is not None else (
                 'stop_marker' if (out/'stop').exists() else 'worker_timeout')

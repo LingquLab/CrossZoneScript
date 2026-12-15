@@ -34,7 +34,7 @@ def remote(i,mode):
         shell='source /usr/local/Ascend/ascend-toolkit/latest/set_env.sh >/dev/null 2>&1 && exec /usr/local/python3.12.13/bin/python3 -B -'
         command='python3 -' if host else shlex.join(['docker','exec','-i','deepep_test','bash','-lc',shell])
         proc=subprocess.run(['ssh','-T','-o','BatchMode=yes','-o','ConnectTimeout=7','root@'+hosts[i],command],
-                            input=inp,text=True,capture_output=True,timeout=430 if mode=='launch' else 35)
+                            input=inp,text=True,capture_output=True,timeout=1500 if mode=='launch' else 35)
         (work/(mode+str(i)+'.log')).write_text(proc.stdout+'\n'+proc.stderr)
         if proc.returncode:
             return dict(error='remote',exit=proc.returncode)
@@ -54,15 +54,17 @@ def poll():
     checkpoint()
     return p['safe_to_use'] and p['summary']['idle']==64
 
-def gate():
+def gate(jobs):
     since=None
     end=time.monotonic()+900
     while time.monotonic()<end:
+        if any(job.done() for job in jobs):
+            return False
         if poll():
             if since is None:
                 since=time.monotonic()
             if time.monotonic()-since>=5:
-                if poll():
+                if poll() and all(x==['idle']*8 for x in all_nodes('occupancy')):
                     return True
                 since=None
         else:
@@ -78,23 +80,32 @@ def run():
         result.update(state='PREFLIGHT_FAILED',checks=pre)
         lock.unlink()
         return
-    result.update(state='WAITING')
-    if not gate():
-        result.update(state='WAITING_IDLE_WINDOW_ENDED')
-        lock.unlink()
-        return
-    admission=all_nodes('occupancy')
-    if any(x!=['idle']*8 for x in admission):
-        result.update(state='BUSY_BEFORE_LAUNCH')
-        lock.unlink()
-        return
-    result.update(state='RUNNING',started=True)
+    result.update(state='CPU_PRELOAD')
     checkpoint()
-    start=time.monotonic()
+    start=None
     with ThreadPoolExecutor(max_workers=8) as pool:
         jobs=[pool.submit(remote,i,'launch') for i in range(8)]
         try:
-            while True:
+            until=time.monotonic()+100
+            while time.monotonic()<until and not any(j.done() for j in jobs):
+                time.sleep(3)
+                result['cpu_ready']=[row.get('ready') for row in all_nodes('ready')]
+                checkpoint()
+                if result['cpu_ready']==[8]*8:
+                    break
+            if result.get('cpu_ready')!=[8]*8:
+                result.update(state='PRELOAD_FAILED')
+            else:
+                result.update(state='WAITING')
+                if gate(jobs):
+                    result.update(state='RUNNING',started=True)
+                    start=time.monotonic()
+                    checkpoint()
+                    if not all(row.get('ready')==8 for row in all_nodes('go')):
+                        result.update(state='RELEASE_FAILED')
+                else:
+                    result.update(state='PRELOAD_FAILED' if any(j.done() for j in jobs) else 'WAITING_IDLE_WINDOW_ENDED')
+            while result['state']=='RUNNING':
                 done,pending=wait(jobs,timeout=5)
                 if any(job.result().get('rc')!=0 for job in done):
                     result['state']='WORKER_FAILED'
@@ -118,7 +129,7 @@ def run():
             result['owned_remaining']=[row.get('remaining') for row in stopped]
             checkpoint()
         result['workers']=[job.result() for job in jobs]
-    result['npu_seconds']=round(time.monotonic()-start,2)
+    result['npu_seconds']=round(time.monotonic()-start,2) if start is not None else 0
     if result['owned_remaining']!=[0]*8:
         result['state']='CLEANUP_UNCONFIRMED'
         return
@@ -138,7 +149,7 @@ def run():
     if not all(x.get('valid') for x in data):
         result.update(state='HARVEST_FAILED',detail=data)
         return
-    result.update(state='PASS',collection_seconds=round(time.monotonic()-start,2),traces=data)
+    result.update(state='PASS',collection_seconds=round(time.monotonic()-start,2) if start is not None else 0,traces=data)
 
 try:
     run()

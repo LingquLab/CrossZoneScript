@@ -17,6 +17,7 @@ def program(args):
     cfg['port']=args['master_port']
     assert 49000<=cfg['port']<=49999
     scripts={name:(HERE/(('' if name=='occupancy' else 'fused_')+name+'.py')).read_text(encoding='utf-8') for name in ['worker','occupancy','harvest']}
+    scripts['worker']='PRELOAD='+repr((HERE/'fused_preload.py').read_text(encoding='utf8'))+'\n'+scripts['worker']
     return REMOTE_PROBE_SOURCE.split('report = check_targets(parse_config_data(inventory), 8)')[0] + (
         'cfg='+repr(cfg)+'\nscripts='+repr(scripts)+'\n'+(HERE/'fused_controller.py').read_text(encoding='utf-8'))
 
