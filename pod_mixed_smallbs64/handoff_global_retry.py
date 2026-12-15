@@ -39,14 +39,23 @@ while True:
    signal.pidfd_send_signal(fd,signal.SIGSTOP)
   state=json.loads((old/'benchmark-state.json').read_text());active=state.get('active_case',{})
   assert state['commits']==ready['commits'] and state['world']==64
+  certificate=root/'cache-repair-certificate.json';repaired_cache=False
+  if certificate.is_file():
+   cert=json.loads(certificate.read_text())
+   repaired_cache=(cert.get('prior_run_id')==active.get('run_id') and cert.get('blocked_exit_code')==78
+    and cert.get('verified_rank_count')==64 and cert.get('source_modified') is False
+    and cert.get('native_cache_key_check')=='PASS' and cert.get('archive_sha256')==ready.get('cache_repair_archive_sha256')
+    and ready.get('cache_repair_verified_hosts',0)>=8
+    and cert.get('native_sha256')=='1f88ebeb21e2378f4425bf86eb8ca325e39d45ba7b988d31deb518506fdceda4'
+    and (active.get('classification') or {}).get('kernel_launch_requested') is False)
   terminal=active.get('stage') in ('complete','failed_or_incomplete')
   waiting=not active.get('run_signal_at_utc') and not active.get('test_started')
   if not waiting and not terminal:
    signal.pidfd_send_signal(fd,signal.SIGCONT);os.close(fd);fd=None;time.sleep(1);continue
-  if state.get('stage')=='stopped_non_resource_failure':raise AssertionError('Existing campaign has a non-resource fault; inspect it before continuing')
+  if state.get('stage')=='stopped_non_resource_failure' and not repaired_cache:raise AssertionError('Existing campaign has a non-resource fault; inspect it before continuing')
   if terminal and active.get('run_signal_at_utc') and not active.get('pass_'):
    kind=active.get('classification') or {}
-   assert kind.get('kind')=='resource_conflict' and not kind.get('errors'),'Do not continue past an unclassified or non-resource running-case fault'
+   assert (kind.get('kind')=='resource_conflict' and not kind.get('errors')) or repaired_cache,'Do not continue past an unclassified or unrepaired running-case fault'
   with (root/'handoff-once.json').open('x') as stream:json.dump(dict(previous_root=str(old),run_id=active.get('run_id'),deadline_utc=receipt['deadline_utc']),stream)
   if fd is not None:
    signal.pidfd_send_signal(fd,signal.SIGTERM);signal.pidfd_send_signal(fd,signal.SIGCONT)
