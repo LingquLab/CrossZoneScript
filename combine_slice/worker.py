@@ -19,7 +19,7 @@ def retry_clock_deadline(operation, align, callback, on_retry):
     """Retry a rejected timing attempt collectively; never suppress operator failures."""
     original_lead = align.lead_us
     try:
-        for attempt, lead in enumerate([original_lead, max(original_lead, 500000), max(original_lead, 1000000)], 1):
+        for attempt, lead in enumerate([original_lead, max(original_lead * 2, 500000), max(original_lead * 4, 1000000)], 1):
             align.lead_us = lead
             try:
                 return callback()
@@ -154,7 +154,8 @@ def worker(local_rank, cfg):
                       for slice_on in [0, 1] for bs in [32, 64]]
         save('jit_warmup')
         warm(tasks)
-        align = ClockAlign(group, 200000)
+        align = ClockAlign(group, 500000)
+        record['timing_protocol'] = dict(clock_align_lead_us=500000, aligned_warmups=False, warmups=10, measured=30)
         record['ready_seconds'] = time.monotonic() - started
 
         def timing_retry(event):
@@ -183,9 +184,15 @@ def worker(local_rank, cfg):
                 case.run_fused(low_latency=True)
                 verify(case, bs, seed)
             clocks = []
+            forward_calls = 0
 
             def forward():
+                nonlocal forward_calls
+                forward_calls += 1
                 sync_before_forward(group)
+                if forward_calls <= 10:
+                    case.run_fused(low_latency=True)
+                    return
                 with align.launch(f'{name}/bs{bs}') as (info, release):
                     case.run_fused(low_latency=True, before_launch=release)
                 info['launch_lead_us'] = align.lead_us
@@ -194,6 +201,8 @@ def worker(local_rank, cfg):
             samples = out / f'{name}-bs{bs}-rank{rank:04d}.csv'
             save(f'{name}/bs{bs}/timer0_measurement')
             def profile_attempt():
+                nonlocal forward_calls
+                forward_calls = 0
                 clocks.clear()
                 samples.unlink(missing_ok=True)
                 old_work_path = os.environ.get('ASCEND_WORK_PATH')
@@ -239,6 +248,7 @@ def worker(local_rank, cfg):
                           batch_mean_us=mean, urma_rows=rows, expected_urma_rows=expected_rows[bs, 0], urma_rows_correct=True)
             result['timing_retries'] = [event for event in record.get('timing_retries', []) if event['operation'] == f'{name}/bs{bs}']
             result['clock_align_lead_us'] = clocks[-1]['launch_lead_us']
+            result['aligned_warmups'] = False
             record['cases'].append(result)
             save(f'{name}/bs{bs}/complete')
             dist.barrier(group)
