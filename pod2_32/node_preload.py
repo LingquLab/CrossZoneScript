@@ -133,6 +133,12 @@ def main():
     verify_source(source, PIN if config['variant'] == 'preload' else CONTROLS[config['variant']])
     result = (node_case.validate_result(config, dict(case_summary=True, case=config['case'], node_rank=config['rank'], exit_code=0))
               if args.verify_json else node_case.run(config))
+    if result.get('status') == 'PASS' and config['phase'] == 'profile':
+        folder = ROOT / config['case'] / ('node' + str(config['rank']))
+        for rank in range(config['rank'] * 8, config['rank'] * 8 + 8):
+            records = json.loads((folder / f'rank{rank:02d}.json').read_text())
+            assert len(records) == 3 and all(row['mismatch'] == row['nan'] == row['tail_mismatch'] == 0 for row in records)
+        result['checked_iterations_per_rank'] = 3
     print(json.dumps(dict(result, revision=PIN, variant=config['variant'])), flush=True)
     return result['exit_code']
 
