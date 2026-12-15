@@ -14,13 +14,15 @@ assert root.name == args["session"]
 database = root / "bridge.sqlite3"
 assert database.is_file()
 connection = sqlite3.connect(database.as_uri() + "?mode=ro", uri=True, timeout=5)
+previous = connection.execute("SELECT state FROM tasks WHERE task_id=? AND iteration=?",
+                              ("bridge-outbox-recovery", 1)).fetchone()
 pending = connection.execute(
     "SELECT rowid,id,length(text) FROM outbox WHERE sent=0 ORDER BY rowid").fetchall()
 connection.close()
 # Inspect bounded log tails only. Never export log text or pending bodies.
 candidates = []
 for parent in [root, root.parent, root.parent.parent]:
-    for pattern in ["*.log", "logs/*.log", "logs/*/*.log"]:
+    for pattern in ["*.log", "logs/*.log", "logs/*/*.log", ".cac/bridge-run-" + args["session"] + ".log"]:
         for path in parent.glob(pattern):
             if path.is_file() and path not in candidates:
                 candidates.append(path)
@@ -39,7 +41,15 @@ for path in candidates[:30]:
 evidence = dict(session=args["session"],pending=len(pending),
                 pending_sizes=[row[2] for row in pending[:8]],
                 inbound_execution=True,logs_with_403=matches)
-if pending and matches:
+receipt = root / "outbox-recovery" / (args["recovery_id"] + ".json")
+if receipt.is_file():
+    prior = json.loads(receipt.read_text())
+    print(json.dumps(dict(recovery="PREVIOUS_RECEIPT_FOUND_NO_REPLAY",
+                          original=prior,diagnosis=evidence,tests_started=False)))
+elif previous and previous[0] in ("RUNNING", "QUEUED"):
+    print(json.dumps(dict(recovery="PREVIOUS_REQUEST_STILL_ACTIVE",
+                          previous_state=previous[0],diagnosis=evidence,tests_started=False)))
+elif pending and matches:
     spec = importlib.util.spec_from_file_location(
         "outbox_recovery", Path(__file__).with_name("recover_outbox.py"))
     module = importlib.util.module_from_spec(spec)
