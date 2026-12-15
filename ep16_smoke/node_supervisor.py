@@ -7,18 +7,18 @@ import time
 
 index = int(os.environ["EP16_NODE"])
 root = Path("/dev/shm/ep16-send-4abdd6b8-v1-node" + str(index))
-run_id = "ep16-4abdd6b8-smoke-v2"
+run_id = "ep16-4abdd6b8-smoke-v3"
 revision = "45eeffdc144a182250ca12b277b474cebe62fed2"
 assert (root / "revision.txt").read_text().strip() == revision
 assert json.loads((root / "runtime_preflight.json").read_text())["exit"] == 0
-output = root / "smoke-v2"
-state_path = root / "smoke-v2-state.json"
+output = root / "smoke-v3"
+state_path = root / "smoke-v3-state.json"
 assert not state_path.exists() and not output.exists(), "no replay of previous smoke"
 env = dict(os.environ, PYTHONPATH=str(root / "src") + ":" + str(root / "site"),
            TMPDIR=str(root / "tmp"), PYTHONDONTWRITEBYTECODE="1",
            PYTHONUNBUFFERED="1", OMP_NUM_THREADS="1",
            HCCL_NPU_SOCKET_PORT_RANGE="auto",
-           DG_JIT_CACHE_DIR=str(root / "jit-smoke-v2"),
+           DG_JIT_CACHE_DIR=str(root / "jit-smoke-v3"),
            TILEXR_TEST_RUN_ID=run_id, MEGAMOE_TEST_RUN_ID=run_id,
            MEGAMOE_TEST_ROOT=str(root))
 argv = ["/usr/local/python3.12.13/bin/python3", "-m", "torch.distributed.run",
@@ -38,7 +38,7 @@ state = dict(run_id=run_id, revision=revision, node=index, started=time.time(),
              status="STARTING", output=str(output))
 state_path.write_text(json.dumps(state))
 try:
-    with (root / "logs/smoke-v2.log").open("x") as log:
+    with (root / "logs/smoke-v3.log").open("x") as log:
         process = subprocess.Popen(["bash", "-c", command], cwd=root / "src", env=env,
                                    stdin=subprocess.DEVNULL, stdout=log,
                                    stderr=subprocess.STDOUT, start_new_session=True)

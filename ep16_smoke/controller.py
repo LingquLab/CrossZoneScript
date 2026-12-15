@@ -7,7 +7,7 @@ import subprocess
 import time
 
 helper64 = "__HELPER64__"
-root = Path("/dev/shm/ep16-controller-4abdd6b8-smoke-v2")
+root = Path("/dev/shm/ep16-controller-4abdd6b8-smoke-v3")
 root.mkdir(exist_ok=False)
 
 
@@ -28,7 +28,7 @@ def pair(action):
         return list(pool.map(lambda i: call(i, action), [0, 1]))
 
 
-result = dict(run_id="ep16-4abdd6b8-smoke-v2", revision="45eeffdc144a182250ca12b277b474cebe62fed2",
+result = dict(run_id="ep16-4abdd6b8-smoke-v3", revision="45eeffdc144a182250ca12b277b474cebe62fed2",
               idle_required_seconds=5, phase="WAITING_IDLE", npu_started=False)
 started = False
 try:
