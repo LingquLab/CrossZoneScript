@@ -15,8 +15,9 @@ cache=Path('/tmp/dispatch-3a04090e')
 cache.mkdir(exist_ok=True,mode=0o700)
 work=cache/cfg['run']
 work.mkdir()
-lock=cache/'active.lock'
-result=dict(run=cfg['run'],revision=cfg['sha'],root=cfg['root'],started=False,polls=0,state='CHECK')
+lock=cache/'active-idle5.lock'
+result=dict(run=cfg['run'],revision=cfg['sha'],root=cfg['root'],started=False,polls=0,state='CHECK',
+            stable_idle_seconds=5)
 def checkpoint():
     (work/'status.json').write_text(json.dumps(result))
 
@@ -58,13 +59,13 @@ def gate():
         if poll():
             if since is None:
                 since=time.monotonic()
-            if time.monotonic()-since>=60:
+            if time.monotonic()-since>=5:
                 if poll():
                     return True
                 since=None
         else:
             since=None
-        time.sleep(7)
+        time.sleep(1)
     return False
 
 def recover_cancelled_wait():
@@ -82,7 +83,6 @@ def recover_cancelled_wait():
     result['retired_cancelled_wait']=True
 
 def run():
-    recover_cancelled_wait()
     with lock.open('x') as f:
         f.write(cfg['run'])
     pre=all_nodes('check')
