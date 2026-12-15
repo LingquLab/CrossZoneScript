@@ -11,6 +11,4 @@ controller = (here / "controller.py").read_text()
 controller = controller.replace("__HELPER64__", base64.b64encode(helper.encode()).decode())
 compile(helper, "host_helper", "exec")
 compile(controller, "controller", "exec")
-wrapper = "import base64;exec(base64.b64decode(" + repr(
-    base64.b64encode(controller.encode()).decode()) + "))"
-print(run_jump("python3 -c " + shlex.quote(wrapper), timeout=1530))
+print(run_jump("python3 -", input_data=controller.encode("utf-8"), timeout=1530))
