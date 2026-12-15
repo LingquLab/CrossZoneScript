@@ -30,6 +30,20 @@ def setup(batches=(256,)):
     assert hashlib.sha256(bench.encode()).hexdigest()=='a030943e18e5922d56fe9d2db94acd8c62db4b2c2a7a4416582424f7c012baca'
     assert hashlib.sha256(launcher.encode()).hexdigest()=='95cd8c4a052f3f8809800f2b696f9d888d09020cb7f422bc51d5c739d98c5821'
     bench=make_bench.bench32(bench)
+    capacity=None
+    if 1024 in batches:
+        capacity=json.loads((ROOT/'randomshift1215large/capacity/manifest.json').read_text())
+        assert capacity['data_mib']==2432 and capacity['native_kernel_sources']=='UNCHANGED'
+        assert hashlib.sha256(Path(capacity['library']).read_bytes()).hexdigest()==capacity['library_sha256']
+        for variant in PINS:assert (RECIPE/('capacity_'+variant+'.py')).is_file()
+        bench=make_bench.once(bench,'    from megamoe_tilexr_dispatch import DispatchDomain',
+            '''    if args.tokens == 1024:
+        if args.sentinel:
+            from capacity_sentinel import DispatchDomain
+        else:
+            from capacity_original import DispatchDomain
+    else:
+        from megamoe_tilexr_dispatch import DispatchDomain''')
     bench=make_bench.once(bench,'        assert rows_per_expert <= 256 and all(len(rows) == rows_per_expert for rows in buckets)',
         '''        assert rows_per_expert in (128, 256, 512) and all(len(rows) == rows_per_expert for rows in buckets)
         blocks_per_expert = (rows_per_expert + 255) // 256
@@ -52,6 +66,9 @@ def setup(batches=(256,)):
 ''')
     bench=make_bench.once(bench,'stats_sum=int(stats.sum().item()),',
         "routing='balanced-token-permutation', routing_seed=local_routing['seed'], permutation_sha256=local_routing['permutation_sha256'], routes_sha256=local_routing['routes_sha256'], stats_sum=int(stats.sum().item()),")
+    if capacity:
+        bench=make_bench.once(bench,'stats_sum=int(stats.sum().item()),',
+            "tilexr_registration_bytes=(2436*1024**2 if tokens==1024 else 2048*1024**2), stats_sum=int(stats.sum().item()),")
     compile(bench,'<randomshift-bench>','exec')
     (RECIPE/'bench.py').write_text(bench)
     (RECIPE/'run-case.sh').write_text(make_bench.launcher32(launcher))
@@ -62,6 +79,9 @@ def setup(batches=(256,)):
         performance=dict(warmups=10,rounds=30,phase_trace=False,output_check=False),
         profiling=dict(warmups=2,rounds=1,phase_trace=True,output_check=True),
         generated={name:hashlib.sha256((RECIPE/name).read_bytes()).hexdigest() for name in ('bench.py','run-case.sh','route_permutation.py')})
+    if capacity:
+        plan['bs1024_registration']={key:capacity[key] for key in
+            ('tilexr','data_mib','flag_bytes','registration_bytes','library','native_kernel_sources')}
     (RECIPE/'benchmark-plan.json').write_text(json.dumps(plan,indent=2))
     for variant in PINS:
         names=make_bench.phase_names(ROOT/variant/'deep_gemm/include/deep_gemm/ep64_dispatch/phase_trace.hpp')
@@ -82,6 +102,8 @@ def validate(config,result=None):
         records=json.loads((folder/f'rank{rank:02d}.json').read_text())
         assert all(row['routing']==MODE and row['routing_seed']==expected['seed'] and
             row['permutation_sha256']==expected['permutation_sha256'] and row['routes_sha256']==metadata['routes_sha256'] for row in records)
+        if config['bs']==1024:
+            assert all(row['tilexr_registration_bytes']==2436*1024**2 for row in records),'REGISTRATION_CAPACITY_MISMATCH'
     return dict(result,routing=MODE,routes_sha256=metadata['routes_sha256'])
 
 

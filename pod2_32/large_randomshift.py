@@ -62,6 +62,7 @@ def main():
     lines=['# BS512 / BS1024 MTE 固定 seed 随机置换补测','',
         '32p、LL1、Combine-only；H5120、I2304、E384、TopK6、Shared1、BF16。seed=20261215+rank，org/sentinel 每个 BS 使用相同路由。', '',
         'BS512 每专家 256 行，1 个 256 行 block；BS1024 每专家 512 行，2 个 block。测试预填实际 routed block 总数、shared block 偏移和 shared 就绪计数，并检查工作区 ring 足以容纳全部活动 block。两版内核源码保持不变。', '',
+        'BS1024 工作区超过默认 2 GiB 注册范围，两版均使用隔离的 TileXR Host 库，data 容量 2432 MiB，加 4 MiB flag 区；保留 shared QP 和原有工作区范围检查。BS512 使用原有库及 2 GiB 注册。', '',
         '性能预热 10 轮、测量 30 轮，取每轮 32 rank 最大延迟后统计 p50/p95。profiling 独立预热 2 轮、采集 1 轮，检查输出、NaN、Sentinel 恢复和 trace 无丢失。', '',
         '| BS/rank | 版本 | p50 / μs | p95 / μs |','|---:|---|---:|---:|']
     for row in summary['performance']:lines.append('| '+str(row['bs'])+' | '+row['variant']+' | '+format(row['p50_us'],'.3f')+' | '+format(row['p95_us'],'.3f')+' |')

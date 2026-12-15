@@ -46,6 +46,10 @@ def main():
         members.append((output/'exit','cases/'+case+'/'+output.name+'/exit'))
     for name in ('phase-names-sentinel.json','phase-names-original.json','benchmark-plan.json'):
         members.append((recipe/name,'meta/'+name))
+    if any('-bs1024-' in case for case in cases) and config.get('include_routing',False):
+        capacity=ROOT/'randomshift1215large/capacity/manifest.json'
+        assert json.loads(capacity.read_text())['data_mib']==2432
+        members.append((capacity,'meta/capacity-node'+str(node)+'.json'))
     for variant in ('sentinel','original'):
         members.append((ROOT/variant/'ep32-build-source.json','meta/'+variant+'-build-source.json'))
     for path,name in members:
