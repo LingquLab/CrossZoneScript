@@ -33,8 +33,8 @@ def main():
     args=json.loads(Path(parser.parse_args().args_file).read_text())
     root=Path.cwd();here=Path(__file__).resolve().parent
     iteration=args.get('subject_iteration',3)
-    assert iteration in [3,4]
-    expected={3:'4e1dae546cfcd2a3bf580670bc8faa99e68243b0',4:'c660fb33e82d1e831198e1e92346aadf8d0ba0b3'}
+    assert iteration in [3,4,5]
+    expected={3:'4e1dae546cfcd2a3bf580670bc8faa99e68243b0',4:'c660fb33e82d1e831198e1e92346aadf8d0ba0b3',5:'815e6a10593c622837181980fc63f245a1898a6b'}
     execution=root/'runs/combine-slice-run'/str(iteration)/'execution'
     identity=json.loads((execution/'script-source.json').read_text())
     assert identity['commit']==expected[iteration]
@@ -44,7 +44,8 @@ def main():
     (root/'combine-slice-control.json').write_text(json.dumps(control))
     report=json.loads((root/'combine-slice-full.json').read_text())
     last=report['last_attempt'];run=last['run_id']
-    assert run.startswith('combine-slice-e5b6781b-20261215-'+('idle5' if iteration==4 else 'resume2')+'-a')
+    prefixes={3:'resume2',4:'idle5',5:'idle5-r2'}
+    assert run.startswith('combine-slice-e5b6781b-20261215-'+prefixes[iteration]+'-a')
     worker=last['workers'][-1];label=worker.get('label')
     if label is None:
         label=worker['session']+'_a'+run.rsplit('-a',1)[1]
@@ -53,7 +54,8 @@ def main():
     module=importlib.util.module_from_spec(spec);spec.loader.exec_module(module)
     code='RUN='+repr(run)+'\nLABEL='+repr(label)+'\nHOST='+repr(HOST)+'\n'+REMOTE
     logs=module.invoke(args,code,60)
-    logcheck=root/('combine-slice-idle5-audit' if iteration==4 else 'combine-slice-run-resume2-audit')/(run+'-logs.json')
+    audits={3:'combine-slice-run-resume2-audit',4:'combine-slice-idle5-audit',5:'combine-slice-idle5-r2-audit'}
+    logcheck=root/audits[iteration]/(run+'-logs.json')
     result=dict(tests_started=False,new_npu_work=False,stable_idle_seconds=5,driver=driver,
                 state=report['state'],completed_sessions=report['completed_sessions'],
                 results=[{k:r[k] for k in ['group','bs','p50_us','correctness'] if k in r} for r in report['results']],
