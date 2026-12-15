@@ -39,7 +39,7 @@ def inspect_devices(selected):
         nodes=[]
         for env in ENVIRONMENTS:
             devices=by_name[env['name']]['devices'];assert len(devices)==8
-            counts={k:sum(d['state']==state for d in devices) for k,state in [('idle','idle'),('busy','busy'),('indeterminate','indeterminate')]}
+            counts={k:sum(d['state']==state for d in devices) for k,state in [('idle','idle'),('busy','busy'),('indeterminate','unknown')]}
             assert sum(counts.values())==8
             nodes.append(dict(host=env['host'],pod=env['name'].rsplit('-',1)[0],counts=counts,all_idle=counts['idle']==8,devices=devices))
     except Exception as exc:
