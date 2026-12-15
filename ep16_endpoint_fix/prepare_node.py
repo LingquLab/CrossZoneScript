@@ -38,7 +38,6 @@ stdlib=$("$CXX" -print-file-name=libstdc++.so.6)
 export LD_LIBRARY_PATH="$(dirname "$stdlib"):$LD_LIBRARY_PATH"
 exec /usr/local/python3.12.13/bin/python3 -c 'import deep_gemm,json;from deep_gemm import _C;print(json.dumps(dict(extension=_C.__file__,send=hasattr(_C,"_ep16_send"))))'
 """
-command=command.replace("\$","$")
 log=root/"logs/build.log"
 with log.open("w") as stream:
     r=subprocess.run(["bash","-c",command],cwd=source,env=env,stdout=stream,
