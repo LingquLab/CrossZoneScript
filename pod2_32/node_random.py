@@ -121,6 +121,9 @@ def main():
     if args.setup:
         setup(tuple(args.batches));return 0
     config=json.loads(args.verify_json or args.config_json)
+    if args.config_json and config['bs']==1024 and (ROOT/args.recipe_name/'BS1024.PAUSED').exists():
+        print(json.dumps(dict(case_summary=True,case=config['case'],status='PAUSED',exit_code=4)),flush=True)
+        return 4
     if args.verify_json:
         result=validate(config)
     else:

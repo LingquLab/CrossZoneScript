@@ -20,6 +20,9 @@ def main(batches=(256,),run_name="randomshift1215"):
     assert run_name in ("randomshift1215","randomshift1215large")
     RECIPE=ROOT/run_name/"recipe"
     REPORT=ROOT/run_name/"reports/run01"
+    if 1024 in batches and (ROOT/run_name/'BS1024.PAUSED').exists():
+        print(json.dumps(dict(stage='BS1024_PAUSED_BY_USER')),flush=True)
+        return 4
     routing={str(bs):shuffled_routes(balanced_routes(bs))[1]["routes_sha256"] for bs in batches}
     REPORT.mkdir(parents=True,exist_ok=True)
     start=REPORT/'start.json'
@@ -62,6 +65,9 @@ def main(batches=(256,),run_name="randomshift1215"):
             print(json.dumps(dict(cached,reused=True)),flush=True)
             continue
         states,ready=controller.wait_idle(3600,15,REPORT/'idle-monitor.json',30)
+        if bs==1024 and (ROOT/run_name/'BS1024.PAUSED').exists():
+            print(json.dumps(dict(stage='BS1024_PAUSED_BY_USER')),flush=True)
+            return 4
         (REPORT/(case+'-idle.json')).write_text(json.dumps(states,indent=2))
         if not ready:
             print(json.dumps(dict(stage='WAITING_FOR_IDLE',case=case,nodes=states)),flush=True)
