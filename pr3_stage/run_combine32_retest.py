@@ -36,7 +36,11 @@ def main():
     prefix=template[:template.index(marker)]
     # 所有历史依赖均已结束，避免本次只读准备等待历史任务。
     prefix=replace_once(prefix,'wait_deadline=time.monotonic()+600','wait_deadline=time.monotonic()')
-    setup=dict(__name__='combine32_retest_setup',__file__=str(output/'setup.py'))
+    worker=Path(__file__).with_name('pod2_stage_capability_worker.py').read_text(encoding='utf-8')
+    assert hashlib.sha256(worker.encode()).hexdigest()==WORKER_SHA
+    prefix=replace_once(prefix,"PAYLOAD['worker']=STAGE_WORKER",
+        "STAGE_WORKER=RETEST_WORKER\nPAYLOAD['worker']=STAGE_WORKER")
+    setup=dict(__name__='combine32_retest_setup',__file__=str(output/'setup.py'),RETEST_WORKER=worker)
     exec(compile(prefix,'verified32-stage-setup','exec'),setup)
     payload=setup['PAYLOAD']
     assert hashlib.sha256(payload['worker'].encode()).hexdigest()==WORKER_SHA
