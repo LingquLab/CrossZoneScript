@@ -51,13 +51,7 @@ print(json.dumps(result))
 if __name__ == '__main__':
     result = common.jump(source(), 1250)
     common.save('result.json', result)
-    try:
-        archive = common.jump(ARCHIVE.replace('ROOT_VALUE', repr(common.ROOT)).replace(
-            'PORTS_VALUE', repr(common.PORTS)), 150)
-        result['durable_evidence'] = archive
-        common.save('durable-evidence.json', archive)
-    except Exception as exc:
-        result['archive_error'] = str(exc)[-1600:]
+    result['raw_data_retention'] = 'Server-side originals; only Rank0 profiling may be sent separately.'
     common.save('result.json', result)
     print(json.dumps(result))
-    raise SystemExit(0 if result['pass_'] and not result.get('archive_error') else 1)
+    raise SystemExit(0 if result['pass_'] else 1)

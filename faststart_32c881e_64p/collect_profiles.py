@@ -11,6 +11,7 @@ import common
 
 
 def main():
+    raise RuntimeError('Disabled by user: never gather or merge all-rank profiling; collect only Rank0.')
     source = 'import json,pathlib;print((pathlib.Path('+repr(common.ROOT)+')/"benchmark-state.json").read_text())'
     state = common.jump(source, 30)
     assert state['commits'] == common.COMMITS

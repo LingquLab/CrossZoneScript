@@ -17,6 +17,7 @@ print(json.dumps(result))
 
 
 def archive_source():
+    raise RuntimeError('Disabled by user: raw server data must not be gathered automatically.')
     old = common.load('repeat_archive_v2', common.REPO / 'm128_bs256_repeat_20261215/run.py')
     code = old.ARCHIVE.replace(
         '/home/hzy/test-runs/pr43-m128-bs256-repeat-20261215-evidence',
@@ -29,12 +30,7 @@ def archive_source():
 if __name__ == '__main__':
     result = common.jump(source(), 6650)
     common.save('benchmark-result.json', result)
-    try:
-        evidence = common.jump(archive_source(), 300)
-        common.save('durable-evidence.json', evidence)
-        result['durable_evidence'] = evidence
-    except Exception as exc:
-        result['archive_error'] = str(exc)[-1800:]
+    result['raw_data_retention'] = 'Server-side originals; only Rank0 profiling may be sent separately.'
     common.save('benchmark-result.json', result)
     print(json.dumps(result))
-    raise SystemExit(0 if result['pass_'] and not result.get('archive_error') else 1)
+    raise SystemExit(0 if result['pass_'] else 1)

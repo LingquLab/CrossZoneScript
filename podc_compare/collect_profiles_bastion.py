@@ -10,6 +10,7 @@ def command(argv,timeout=60,input=None):
  p=subprocess.run(argv,input=input,capture_output=True,text=True,timeout=timeout);assert p.returncode==0,p.stderr[-1000:];return p.stdout
 
 def main():
+ raise RuntimeError('Disabled by user: never gather or merge all-rank profiling; collect only Rank0.')
  state=json.loads((ROOT/'benchmark-state.json').read_text());assert state['pass_'] and len(state['cases'])==8
  out=ROOT/'profiling';out.mkdir(exist_ok=True);profiles=[c for c in state['cases'] if c['mode']=='profile'];assert len(profiles)==4
  records={}

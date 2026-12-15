@@ -27,9 +27,6 @@ if __name__=='__main__':
         common.save('benchmark-result-before-resource-retry.json',old)
     result=common.jump(source(),6650)
     common.save('benchmark-result.json',result)
-    try:
-        archive=common.jump(run.archive_source(),300)
-        common.save('durable-evidence.json',archive);result['durable_evidence']=archive
-    except Exception as exc:result['archive_error']=str(exc)[-1800:]
+    result['raw_data_retention']='Server-side originals; only Rank0 profiling may be sent separately.'
     common.save('benchmark-result.json',result);print(json.dumps(result))
-    raise SystemExit(0 if result['pass_'] and not result.get('archive_error') else 1)
+    raise SystemExit(0 if result['pass_'] else 1)

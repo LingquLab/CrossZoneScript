@@ -71,4 +71,7 @@ def files():
     output['run_server.py'] = (here / 'run_server.py').read_text()
     for name, source in output.items():
         ast.parse(source, filename=name)
-    return output
+    import sys
+    sys.path.insert(0,str(root))
+    from profile_rank0_policy import apply
+    return apply(output)

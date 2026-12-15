@@ -4,6 +4,7 @@ from pathlib import Path
 from transport import WORK,ROOT,jump,run,ssh_program
 
 def main():
+ raise RuntimeError('Disabled by user: never gather or merge all-rank profiling; collect only Rank0.')
  data=(Path(__file__).parent/'collect_profiles_bastion.py').read_bytes();source='import base64,pathlib,json\np=pathlib.Path('+repr(ROOT+'/collect_profiles_bastion.py')+');p.write_bytes(base64.b64decode('+repr(base64.b64encode(data).decode())+'))\nprint(json.dumps(dict(pass_=True)))\n';jump(source,20)
  source='import subprocess,sys\np=subprocess.run(["python3",'+repr(ROOT+'/collect_profiles_bastion.py')+'],capture_output=True,text=True,timeout=580)\nsys.stdout.write(p.stdout)\nsys.stderr.write(p.stderr)\nraise SystemExit(p.returncode)\n'
  r=jump(source,600)

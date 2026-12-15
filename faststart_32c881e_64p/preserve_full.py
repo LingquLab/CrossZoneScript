@@ -13,6 +13,7 @@ from stream_fault import ssh_command,directory_probe,directory_stream,check_arch
 
 
 def main():
+    raise RuntimeError('Disabled by user: do not pull raw server data or profiling through full result archives.')
     state=common.jump('import pathlib;print((pathlib.Path('+repr(common.ROOT)+')/"benchmark-state.json").read_text())',30)
     assert state['commits']==common.COMMITS and state['stage']=='stopped_case_failure'
     active=state['active_case'];assert active['stage']=='failed_or_incomplete'

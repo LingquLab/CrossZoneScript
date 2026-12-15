@@ -74,4 +74,7 @@ def files():
     for name in list(output):
         output[name] = output[name].replace('256,512,1024','32,64,128').replace('256, 512, 1024','32, 64, 128').replace("('256','512','1024')","('32','64','128')")
     output['prestart_protocol.py'] = output['prestart_protocol.py'].replace('WAIT_SECONDS = 1800','WAIT_SECONDS = 300').replace('within 1800 seconds','within 300 seconds')
-    return output
+    import sys
+    sys.path.insert(0,str(root))
+    from profile_rank0_policy import apply
+    return apply(output)

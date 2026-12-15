@@ -169,6 +169,7 @@ def write_tables(state, output):
 
 
 def main():
+    raise RuntimeError('Disabled by user: never gather or merge all-rank profiling; collect only Rank0.')
     source = 'import json,pathlib\np=pathlib.Path(' + repr(config.ROOT) + ')/"benchmark-state.json"\nstate=json.loads(p.read_text());assert state["stage"] in ["benchmark_complete","group_complete","stopped_case_failure","cleanup_unconfirmed"]\nprint(json.dumps(state))'
     state = jump(source, 45)
     assert state['commits'] == config.COMMITS
