@@ -10,7 +10,7 @@ import sys
 index = int(sys.argv[1])
 files = json.load(sys.stdin)
 base = Path("/dev/shm/ep16-send-4abdd6b8-v1-node" + str(index))
-root = Path("/dev/shm/ep16-ipcpath-4abdd6b8-v1-node" + str(index))
+root = Path("/dev/shm/ep16-ipcpath-4abdd6b8-v2-node" + str(index))
 assert (base / "revision.txt").read_text().strip() == "45eeffdc144a182250ca12b277b474cebe62fed2"
 assert json.loads((base / "runtime_preflight.json").read_text())["exit"] == 0
 api = json.loads((base / "ipc-api-inspect.json").read_text())

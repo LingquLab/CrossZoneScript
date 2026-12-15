@@ -33,15 +33,16 @@ if not all(row["compile_exit"] == 0 and row["remote_exit"] == 0 for row in prepa
 
 templates = folder.parent / "ep16_smoke"
 def adapt(text):
-    return text.replace("ep16-send-4abdd6b8-v1-node", "ep16-ipcpath-4abdd6b8-v1-node").replace(
-        "measure-v1", "ipcpath-run-v1")
+    return text.replace("ep16-send-4abdd6b8-v1-node", "ep16-ipcpath-4abdd6b8-v2-node").replace(
+        "measure-v1", "ipcpath-run-v2")
 supervisor = adapt((templates / "node_supervisor.py").read_text())
 start = supervisor.index("argv = [")
 end = supervisor.index("command = ", start)
 supervisor = supervisor[:start] + '''argv = ["/usr/local/python3.12.13/bin/python3", "-m", "torch.distributed.run",
         "--nnodes=2", "--nproc-per-node=8", "--node-rank=" + str(index),
         "--master-addr=7.248.102.57", "--master-port=49548",
-        "probe_runner.py", "--output", str(output)]
+        "probe_runner.py", "--output", str(output),
+        "--modes", "ipc_multi_port", "--clock-timeout-ms", "15000"]
 ''' + supervisor[end:]
 helper = adapt((templates / "host_helper.py").read_text()).replace(
     "__SUPERVISOR64__", base64.b64encode(supervisor.encode()).decode())
@@ -50,7 +51,7 @@ controller = adapt((templates / "controller.py").read_text()).replace(
 for name, source in [("supervisor", supervisor), ("helper", helper), ("controller", controller)]:
     compile(source, name, "exec")
 result = json.loads(run_jump("python3 -", input_data=controller.encode(), timeout=1530))
-destination = Path("D:/project/moegaMoePod/benchMark测试/ep16-20261215-measure-v1/ipcpath-run-v1.json")
+destination = Path("D:/project/moegaMoePod/benchMark测试/ep16-20261215-measure-v1/ipcpath-run-v2.json")
 destination.write_text(json.dumps(dict(prepared=prepared, result=result), indent=2), encoding="utf-8")
 compact = {key: result[key] for key in ["run_id", "revision", "phase", "status", "npu_started",
            "interference_observed", "performance_contended", "rank0_summary"] if key in result}
@@ -63,7 +64,7 @@ compact["evidence_saved"] = str(destination)
 if result.get("status") != "PASS":
     compact["control_error"] = result.get("error")
     inspect = '''import concurrent.futures,json,shlex,subprocess
-code="from pathlib import Path;import json,os;root=Path('/dev/shm/ep16-ipcpath-4abdd6b8-v1-node'+os.environ['EP16_NODE']);files=sorted((root/'ipcpath-run-v1').glob('rank*/failure.json'));print(json.dumps(json.loads(files[0].read_text()) if files else {}))"
+code="from pathlib import Path;import json,os;root=Path('/dev/shm/ep16-ipcpath-4abdd6b8-v2-node'+os.environ['EP16_NODE']);files=sorted((root/'ipcpath-run-v2').glob('rank*/failure.json'));print(json.dumps(json.loads(files[0].read_text()) if files else {}))"
 def read(index):
     command='docker exec -e EP16_NODE='+str(index)+' deepep_test /usr/local/python3.12.13/bin/python3 -c '+shlex.quote(code)
     result=subprocess.run(['ssh','-o','BatchMode=yes','-o','ConnectTimeout=5','root@7.248.102.'+str(57+index),command],capture_output=True,text=True,timeout=20)

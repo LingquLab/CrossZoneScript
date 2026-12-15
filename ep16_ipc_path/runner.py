@@ -9,6 +9,9 @@ import sys
 
 parser = argparse.ArgumentParser()
 parser.add_argument("--output", type=Path, required=True)
+parser.add_argument("--modes", nargs="+", choices=["hccl", "ipc_default", "ipc_multi_port"],
+                    default=["hccl", "ipc_default", "ipc_multi_port"])
+parser.add_argument("--clock-timeout-ms", type=int, default=15000)
 args = parser.parse_args()
 import torch
 import torch_npu
@@ -26,12 +29,22 @@ sys.path.insert(0, str(base / "src/tests/ep16_send"))
 from model import payload, ROW_BYTES, SOURCE_BYTES, BUFFER_BYTES
 from alignment import TileXRAlign
 
+
+class ProbeAlign(TileXRAlign):
+    def __init__(self, group):
+        from tilexr import clock
+        self.group, self.lead_us = group, 200000
+        self.session = clock.Session(rank=group.rank(), world_size=group.size(),
+                                     device=torch.npu.current_device(),
+                                     endpoint="7.248.102.57:49716", domain=100,
+                                     transport="memory", timeout_ms=args.clock_timeout_ms)
+
 out = args.output / ("rank%02d" % rank)
 out.mkdir(parents=True, exist_ok=False)
 comm = group._get_backend(torch.device("npu", local)).get_hccl_comm_name(rank)
 arena = _C.SymmBuffer(rank, 16, comm, BUFFER_BYTES)
 ticks = torch.empty((16, 64), dtype=torch.int64, device="npu")
-align = TileXRAlign(group, 200000, "7.248.102.57:49716", 100, "memory")
+align = ProbeAlign(group)
 library = load_library(Path(__file__).resolve().parents[1] / "ipc_bridge.so")
 summary, mapping = [], None
 
@@ -44,7 +57,7 @@ def gather(value):
 
 try:
     _C._ep16_send_warmup()
-    for mode in ["hccl", "ipc_default", "ipc_multi_port"]:
+    for mode in args.modes:
         if mode != "hccl":
             if mapping is None:
                 mapping = Mapping(library, gather, rank, local, arena)
@@ -112,9 +125,10 @@ try:
             dist.barrier()
             torch.npu.synchronize()
             mapping.close()
-    mapping.finish()
-    mapping = None
-    assert len(summary) == 12 and all(r["samples"] == 10 for r in summary)
+    if mapping is not None:
+        mapping.finish()
+        mapping = None
+    assert len(summary) == len(args.modes) * 4 and all(r["samples"] == 10 for r in summary)
     (out / "summary.json").write_text(json.dumps(summary))
     if rank == 0:
         print(json.dumps(summary), flush=True)
