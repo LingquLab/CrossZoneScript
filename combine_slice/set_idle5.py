@@ -65,6 +65,10 @@ def main():
                 workers=last['workers'],worker_logs=logs['nodes'],npu_window_seconds=last.get('npu_window_seconds'),
                 log_checks=json.loads(logcheck.read_text()) if logcheck.exists() else None)
     (root/f'combine-slice-iteration{iteration}-diagnostic.json').write_text(json.dumps(result))
+    result['workers']=[dict(session=w['session'],label=w['label'],nodes=[
+        dict(**{k:n[k] for k in ['node','rc','owned_remaining','monitor_policy'] if k in n},
+             interference_detected=bool(n.get('interference') or n.get('interference_events')),
+             interference_event_count=len(n.get('interference_events',[]))) for n in w['nodes']]) for w in result['workers']]
     encoded=json.dumps(result,separators=(',',':'))
     assert len(encoded.encode())<16000
     print(encoded)

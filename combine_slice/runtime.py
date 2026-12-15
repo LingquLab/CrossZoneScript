@@ -168,6 +168,8 @@ else:
         report.setdefault('session_timings', {})[session] = dict(
             max_ready_seconds=max(r['ready_seconds'] for r in records),
             max_elapsed_seconds=max(r['elapsed_seconds'] for r in records),
+            timing_retry_count=sum(len(r.get('timing_retries', [])) for r in records),
+            max_clock_align_lead_us=max(c.get('clock_align_lead_us', 200000) for r in records for c in r['cases']),
             communicator_initializations_per_rank=1, urma_roots_per_rank=2, weight_transform_sets=1)
         report['completed_sessions'].append(session)
         save('CONTINUING')

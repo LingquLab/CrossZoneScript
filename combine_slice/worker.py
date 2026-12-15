@@ -6,12 +6,30 @@ import faulthandler
 import json
 import math
 import os
+import re
 import signal
 from pathlib import Path
 import sys
 import time
 
 from plan import DEFAULT, MAIN, REV, SIZES, aggregate, choose_combination, matrix
+
+
+def retry_clock_deadline(operation, align, callback, on_retry):
+    """Retry a rejected timing attempt collectively; never suppress operator failures."""
+    original_lead = align.lead_us
+    try:
+        for attempt, lead in enumerate([original_lead, max(original_lead, 500000), max(original_lead, 1000000)], 1):
+            align.lead_us = lead
+            try:
+                return callback()
+            except RuntimeError as error:
+                match = re.fullmatch(re.escape(operation)+r': missed clock-align deadline on ranks \[([0-9]+(?:, [0-9]+)*)\]', str(error))
+                if not match or any(not 0 <= int(rank) < 64 for rank in match.group(1).split(', ')) or attempt == 3:
+                    raise
+                on_retry(dict(operation=operation, attempt=attempt, lead_us=lead, error=str(error), discarded=True))
+    finally:
+        align.lead_us = original_lead
 
 
 def worker(local_rank, cfg):
@@ -139,6 +157,12 @@ def worker(local_rank, cfg):
         align = ClockAlign(group, 200000)
         record['ready_seconds'] = time.monotonic() - started
 
+        def timing_retry(event):
+            record.setdefault('timing_retries', []).append(event)
+            save('retry_clock_deadline')
+            torch.npu.synchronize()
+            dist.barrier(group)
+
         def verify(case, bs, seed):
             actual = case.y.cpu()
             assert torch.isfinite(actual).all().item(), 'NONFINITE_OUTPUT'
@@ -164,12 +188,25 @@ def worker(local_rank, cfg):
                 sync_before_forward(group)
                 with align.launch(f'{name}/bs{bs}') as (info, release):
                     case.run_fused(low_latency=True, before_launch=release)
+                info['launch_lead_us'] = align.lead_us
                 clocks.append(info)
 
             samples = out / f'{name}-bs{bs}-rank{rank:04d}.csv'
             save(f'{name}/bs{bs}/timer0_measurement')
-            bench_msprof(forward, kernel_names='mega_moe_impl', num_warmups=10, num_tests=30,
-                         backend='fast', barrier_comm_profiling=True, sample_csv=samples)
+            def profile_attempt():
+                clocks.clear()
+                samples.unlink(missing_ok=True)
+                old_work_path = os.environ.get('ASCEND_WORK_PATH')
+                try:
+                    return bench_msprof(forward, kernel_names='mega_moe_impl', num_warmups=10, num_tests=30,
+                                        backend='fast', barrier_comm_profiling=True, sample_csv=samples)
+                finally:
+                    if old_work_path is None:
+                        os.environ.pop('ASCEND_WORK_PATH', None)
+                    else:
+                        os.environ['ASCEND_WORK_PATH'] = old_work_path
+
+            retry_clock_deadline(f'{name}/bs{bs}', align, profile_attempt, timing_retry)
             with samples.open(newline='') as stream:
                 values = list(csv.DictReader(stream))
             assert [int(v['iteration']) for v in values] == list(range(1, 31))
@@ -200,6 +237,8 @@ def worker(local_rank, cfg):
                           env=dict(env), samples_us=durations, references=[i['reference_cycle'] for i in clocks[-30:]],
                           correctness=True, bitwise_reference=True, max_diff=0, continuous_checks=8, batch_calls=20,
                           batch_mean_us=mean, urma_rows=rows, expected_urma_rows=expected_rows[bs, 0], urma_rows_correct=True)
+            result['timing_retries'] = [event for event in record.get('timing_retries', []) if event['operation'] == f'{name}/bs{bs}']
+            result['clock_align_lead_us'] = clocks[-1]['launch_lead_us']
             record['cases'].append(result)
             save(f'{name}/bs{bs}/complete')
             dist.barrier(group)
@@ -235,8 +274,11 @@ def worker(local_rank, cfg):
                     dist.barrier(group)
                     case.y.fill_(float('nan'))
                     case.buffer._combine_urma_rows.fill_(-1)
-                    with align.launch(f'{name}/bs{bs}/timer1') as (info, release):
-                        case.run_fused(low_latency=True, timer=timer, before_launch=release)
+                    def capture_attempt():
+                        with align.launch(f'{name}/bs{bs}/timer1') as (capture_info, release):
+                            case.run_fused(low_latency=True, timer=timer, before_launch=release)
+                        return capture_info
+                    info = retry_clock_deadline(f'{name}/bs{bs}/timer1', align, capture_attempt, timing_retry)
                     rows = verify(case, bs, 0)
                     raw = timer.cpu().numpy()
                     protocol, events = _decode(raw, rank)
