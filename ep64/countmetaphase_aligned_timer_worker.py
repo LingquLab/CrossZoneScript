@@ -63,7 +63,7 @@ def main():
    offset=lane*timer_layout.COUNTERS_PER_CORE+2*timer_layout.FIXED_NAMES.index('AIV_METADATA')
    cores.append(dict(core=core,clock64_origin=origin,warp_phase_cycles=relative,system_metadata_cycles=int(raw[offset+1])-int(raw[offset])))
   out.mkdir(parents=True,exist_ok=True)
-  phases=dict(revision=REV,rank=rank,sample=sample,scope='Diagnostic SIMT clock64 snapshots, not a <20 us acceptance measurement',phase_names=['entry','bank_ready','routes_ready','source_directory_done','count_send_done','weights_done','count_reduce_done','ready_published','global_ready','vf_exit'],clock='SIMT clock64; raw cycles, no assumed conversion to system time',system_clock_cycles_per_us=1000,cores=cores)
+  phases=dict(revision=REV,rank=rank,sample=sample,scope='Diagnostic SIMT clock64 snapshots, not a <20 us acceptance measurement',phase_names=['entry','bank_ready','routes_ready','source_directory_done','count_send_done','weight_issue_done','count_reduce_done','ready_published','global_ready','vf_exit'],clock='SIMT clock64; raw cycles, no assumed conversion to system time',system_clock_cycles_per_us=1000,cores=cores)
   (out/f'rank{rank:04d}_metadata_phases.json').write_text(json.dumps(phases,indent=2))
   export_trace(raw,out,rank=rank,clock_alignment=alignments[sample]);del raw
  for sample in range(3):
