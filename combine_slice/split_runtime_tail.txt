@@ -1,0 +1,47 @@
+else:
+    report.update(started_npu=True,job=JOB,execution_mode='one_bs_one_moe_root')
+    window_start=time.monotonic()
+    label=JOB['id']+'_a'+str(ATTEMPT)
+    save('NPU_RUNNING_'+JOB['id'])
+
+    def launch(node):
+        root='/dev/shm/combine-slice-e5b6781b-node'+str(node)
+        cfg=dict(node=node,root=root,source=root+'/'+JOB['kind']+'-'+JOB['revision'][:7]+'/src',
+                 data='/dev/shm/'+RUN_ID+'-node'+str(node),label=label,revision=JOB['revision'],
+                 run_id=RUN_ID,kind=JOB['kind'],bs=JOB['bs'],variants=JOB['variants'],
+                 experiment_env={},port=60700+ATTEMPT,timeout=400,capture_timer1=False)
+        code='CFG='+repr(cfg)+'\nSUPERVISOR='+repr(SUPERVISOR)+'\n'+HOST
+        try:return remote(node,code,timeout=465)
+        except Exception as error:return dict(node=node,error_type=type(error).__name__,owned_remaining=None)
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:states=list(pool.map(launch,range(8)))
+    report['workers']=[dict(label=label,nodes=states)]
+    if not all(n.get('owned_remaining')==0 for n in states):
+        save('CLEANUP_UNCONFIRMED')
+    else:
+        def collect(node):
+            code='RUN='+repr(RUN_ID)+'\nLABEL='+repr(label)+'\nNODE='+str(node)+'\n'+COLLECT
+            return remote(node,code,timeout=40,container=True)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:collected=list(pool.map(collect,range(8)))
+        records=sum([r['records'] for r in collected],[])
+        report['progress']=[{k:v for k,v in node.items() if k!='records'} for node in collected]
+        contaminated=any(n.get('interference') or n.get('interference_events') for n in states)
+        if sorted(r['rank'] for r in records)==list(range(64)):
+            assert all(r['revision']==JOB['revision'] and r['bs']==JOB['bs'] and r['moe_roots']==1 for r in records)
+            for variant in JOB['variants']:
+                name=variant['group']
+                if all(any(c['group']==name and c['bs']==JOB['bs'] for c in r['cases']) for r in records):
+                    row=aggregate(records,name,JOB['bs'])
+                    row.update(revision=JOB['revision'],env=variant['env'],interference_detected=contaminated,
+                               execution_mode='one_bs_one_moe_root',capacity=1024 if JOB['bs']>512 else 512,
+                               clock_align_lead_us=max(next(c for c in r['cases'] if c['group']==name)['clock_align_lead_us'] for r in records),
+                               aligned_warmups=True,source_run_id=RUN_ID)
+                    report['results'].append(row)
+            report['all_ranks_complete']=all(r['complete'] for r in records)
+            report['timing_retry_count']=sum(len(r.get('timing_retries',[])) for r in records)
+        passed=all(n.get('rc')==0 for n in states) and report.get('all_ranks_complete',False) and len(report['results'])==len(JOB['variants'])
+        save('JOB_COMPLETE' if passed else 'JOB_FAILED')
+    report['npu_window_seconds']=round(time.monotonic()-window_start,2)
+    save(report['state'])
+    time.sleep(60)
+print(json.dumps(report,separators=(',',':')))
