@@ -21,6 +21,27 @@ def digest(path):
         return hashlib.file_digest(stream, 'sha256').hexdigest()
 
 
+def git_head(directory):
+    gitdir = directory / '.git'
+    if gitdir.is_file():
+        gitdir = (directory / gitdir.read_text().strip().split(': ', 1)[1]).resolve()
+    head = (gitdir / 'HEAD').read_text().strip()
+    if not head.startswith('ref: '):
+        return head
+    ref = head[5:]
+    common = (gitdir / 'commondir')
+    common = (gitdir / common.read_text().strip()).resolve() if common.is_file() else gitdir
+    for root in (gitdir, common):
+        if (root / ref).is_file():
+            return (root / ref).read_text().strip()
+        packed = root / 'packed-refs'
+        if packed.is_file():
+            for row in packed.read_text().splitlines():
+                if row.endswith(' ' + ref):
+                    return row.split()[0]
+    raise RuntimeError('SOURCE_REF_NOT_FOUND')
+
+
 def once(text, old, new):
     assert text.count(old) == 1, 'CAPACITY_PATCH_CONTEXT_' + old[:70]
     return text.replace(old, new)
@@ -117,8 +138,7 @@ def main():
     else:
         if not target.exists():
             # 从绿区已有仓库复制，构建目录与未跟踪产物不进入新副本。
-            probe = sp.run(['git', '-C', str(SOURCE), 'rev-parse', 'HEAD'], capture_output=True, text=True, check=True)
-            assert probe.stdout.strip() == PIN
+            assert git_head(SOURCE) == PIN, 'TILEXR_SOURCE_REVISION_MISMATCH'
             shutil.copytree(SOURCE, target, ignore=shutil.ignore_patterns('.git', '__pycache__', 'build', 'install', '*.so', '*.o'))
             header = target / 'include/tilexr/comm/api.h'
             wrapper = target / 'src/comm/comm_wrap.cpp'
