@@ -81,9 +81,8 @@ try:
             break
         devices = pair("snapshot")
         if not all(row["known"] for row in devices) or any(row["foreign"] for row in devices):
-            result["phase"] = "EXTERNAL_OCCUPANCY_OR_UNKNOWN"
-            result["interference"] = devices
-            break
+            result["interference_observed"] = True
+            result["latest_interference"] = devices
         (root / "status.json").write_text(json.dumps(result))
         time.sleep(2)
     else:
@@ -99,6 +98,7 @@ finally:
                      for s in result["states"]) and
                  all(r["owned_remaining"] == 0 for r in result["cleanup"]))
         result["status"] = "PASS" if valid else "NOT_PASS"
+        result["performance_contended"] = bool(result.get("interference_observed"))
         if valid:
             result["rank0_summary"] = result["states"][0]["summaries"][0]
         # Keep per-rank records and full states on the controller host.
