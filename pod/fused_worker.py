@@ -36,6 +36,25 @@ def cleanup(root, run):
     return len(owned(root, run))
 
 
+def competing_ranks(root,run):
+    # Report a count only. No command lines, IDs or environment values leave the container.
+    tags={f'MEGAMOE_TEST_ROOT={root}'.encode(), f'MEGAMOE_TEST_RUN_ID={run}'.encode()}
+    count=0
+    for proc in Path('/proc').glob('[0-9]*'):
+        try:
+            if (proc/'stat').read_text().rsplit(')',1)[1].split()[0]=='Z':
+                continue
+            fields=(proc/'environ').read_bytes().split(bytes(1))
+            if tags.issubset(fields):
+                continue
+            keys={field.split(b'=',1)[0] for field in fields}
+            if {b'MASTER_ADDR',b'MASTER_PORT',b'WORLD_SIZE',b'RANK'} <= keys or {b'RANK_TABLE_FILE',b'RANK_ID'} <= keys:
+                count+=1
+        except (FileNotFoundError,ProcessLookupError,PermissionError):
+            continue
+    return count
+
+
 def worker(c):
     root = Path(c['root'])
     run = c['run']
@@ -46,6 +65,8 @@ def worker(c):
         (out/'stop-reason.json').write_text(json.dumps(dict(reason=c.get('stop_reason'),wall_time=time.time())))
         return dict(remaining=cleanup(root, run))
     assert (root/'revision.txt').read_text().strip() == c['sha']
+    if c['mode']=='contenders':
+        return dict(count=competing_ranks(root,run))
     if c['mode'] in ('ready','go'):
         pids={pid for pid,_ in owned(root,run)}
         prepared={int(x.name.split('-')[-1]) for x in out.glob('cpu-ready-*')}

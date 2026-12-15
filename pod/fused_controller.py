@@ -54,17 +54,25 @@ def poll():
     checkpoint()
     return p['safe_to_use'] and p['summary']['idle']==64
 
+def clear_launchers():
+    counts=[x.get('count') for x in all_nodes('contenders')]
+    result['other_launch_nodes']=sum(x!=0 for x in counts)
+    if any(x!=0 for x in counts):
+        result['launch_holds']=result.get('launch_holds',0)+1
+        return False
+    return True
+
 def gate(jobs):
     since=None
     end=time.monotonic()+900
     while time.monotonic()<end:
         if any(job.done() for job in jobs):
             return False
-        if poll():
+        if poll() and clear_launchers():
             if since is None:
                 since=time.monotonic()
             if time.monotonic()-since>=cfg['idle_seconds']:
-                if poll() and all(x==['idle']*8 for x in all_nodes('occupancy')):
+                if poll() and clear_launchers() and all(x==['idle']*8 for x in all_nodes('occupancy')):
                     return True
                 since=None
         else:
