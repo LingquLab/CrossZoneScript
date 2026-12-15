@@ -1,6 +1,28 @@
 """Recognize carried reference cases without hiding measurements from the current run."""
 MAIN = 'd488218ad678a81497a6422849d03894a1886b1c'
 CARRY_RUN = 'combine-slice-e5b6781b-20261215-a2'
+REV = '7f679f38de4cbb7f2774c2691cf7211c8aa26e98'
+
+
+def empty_constructor_record(record, rank):
+    session = record.get('session')
+    expected = REV if session == 'candidate' else MAIN
+    return (session in ['main_before', 'candidate', 'main_after'] and
+            record.get('rank') == rank and record.get('revision') == expected and
+            record.get('stage') == 'constructing' and record.get('complete') is False and
+            record.get('cases') == [] and record.get('traces') == [] and
+            not any(k in record for k in ['buffers_ready_seconds', 'ready_seconds']))
+
+
+def channel11_constructor_interruption(text, external_nodes, empty_constructor_ranks):
+    import re
+    runtime = [line.strip() for line in text.splitlines() if line.strip().startswith('RuntimeError:')]
+    forbidden = re.search(r'AssertionError:|(?:ValueError|TypeError|NameError|KeyError|OSError|ImportError|ModuleNotFoundError):|Segmentation fault|MISMATCH|TIMER_OUTPUT_CHANGED|run_fused|in run_forward|kernel execution failed|vector exception|cube exception', text, re.I)
+    return bool(0 in external_nodes and empty_constructor_ranks == 8 and not forbidden and runtime and
+                all('HcclChannelAcquire(' in line and 'COMM_ENGINE_AIV' in line and
+                    'hccl.hpp:147' in line and line.endswith('failed: 11 (tcp connect fail)') for line in runtime) and
+                'in __init__' in text and 'HCCLSymmetricBuffer' in text and
+                'inference.py' in text and 'test_mega_moe.py' in text)
 
 
 def recovered_constructor_record(record, previous, rank):
@@ -50,8 +72,17 @@ for path in records:
   recovered_only &= recovered_constructor_record(record,json.loads(previous.read_text()),rank)
  except (OSError,ValueError,KeyError,AssertionError):recovered_only=False
 result=classify(text,plog,EXTERNAL_NODES,0 if recovered_only else len(records))
+empty_ranks=set()
+for path in base.glob('progress-rank*.json'):
+ try:
+  record=json.loads(path.read_text());rank=record['rank']
+  if rank//8==NODE and path.name==f'progress-rank{rank:04d}.json' and empty_constructor_record(record,rank):empty_ranks.add(rank)
+ except (OSError,ValueError,KeyError):pass
+if not records and channel11_constructor_interruption(text,EXTERNAL_NODES,len(empty_ranks)):
+ result.update(safe_interrupted_init=True,retry_reason='AIV_channel_acquire_tcp11_in_empty_constructor_with_rank0_external_occupancy')
 result.update(node=NODE,known=True,log_bytes=p.stat().st_size,rank_records=len(records),
-              verified_carried_constructor_records=len(records) if recovered_only else 0)
+              verified_carried_constructor_records=len(records) if recovered_only else 0,
+              verified_empty_constructor_ranks=len(empty_ranks))
 print(json.dumps(result))
 '''
 
