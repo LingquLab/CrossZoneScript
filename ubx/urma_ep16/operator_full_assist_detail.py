@@ -111,7 +111,7 @@ def main():
                 # 核轨道与校准模型验证完成后，再删除本轮已识别的本地中间文件。
                 finalize=runpy.run_path(str(folder/'operator_full_core_trace_only.py'))['finalize']
                 export=finalize(Path(current['directory']),
-                    f'operator-full-bs512-rdma{percent}-unified-cores-only.trace',
+                    f'operator-full-bs512-rdma{percent}-'+('unified' if expected_abi==5 else 'baseline')+'-cores-only.trace',
                     f"Source: {args['revision']}, {trial}, BS512, RDMA{percent}%, quiet0. ")
                 state['trace_export']=export
             remote=runpy.run_path(str(folder/'operator_full_run.py'))['remote']
