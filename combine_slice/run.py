@@ -58,7 +58,7 @@ def compact(report):
     return dict(state=report['state'], revision=REV, completed_sessions=report['completed_sessions'],
                 monitor_policy=report.get('monitor_policy'),
                 group_configs={r['group']: dict(revision=r['revision'], env=r['env']) for r in report['results']},
-                results=[{key: row[key] for key in keep} for row in report['results']],
+                results=[{key: (row.get(key, False) if key == 'interference_detected' else row[key]) for key in keep} for row in report['results']],
                 traces=report['traces'], selection=report.get('selection'), gates=report.get('gates'),
                 session_timings=report['session_timings'], last_attempts=report['attempts'][-8:],
                 all_completed_owned_remaining_zero=all(n.get('owned_remaining') == 0 for w in report['completed_workers'] for n in w['nodes']))
@@ -86,7 +86,7 @@ def main():
     external_resume = args.get('resume_external', False)
     assert isinstance(external_resume, bool) and not (external_resume and resuming)
     resume_from_iteration = args.get('resume_from_iteration', 3)
-    assert resume_from_iteration in [3, 4, 5]
+    assert resume_from_iteration in [3, 4, 5, 6]
     generation = args.get('resume_generation', 1)
     assert generation in [1, 2]
     recovery = None
@@ -120,7 +120,7 @@ def main():
         details = json.loads((root/'combine-slice-run-exit-diagnostic.json').read_text())
         assert len(details['worker_logs']) == 8 and all(any('ProcessExitedException:' in line and 'signal SIGTERM' in line for line in n['errors']) for n in details['worker_logs'])
         assert all(n['log_elapsed_from_parent_start_seconds'] < n['timeout'] for n in recovery['nodes'])
-    audit = root / (('combine-slice-observe-audit' if resume_from_iteration == 5 else 'combine-slice-idle5-r2-audit' if resume_from_iteration == 4 else 'combine-slice-idle5-audit') if external_resume else 'combine-slice-run-resume'+str(generation)+'-audit' if resuming else 'combine-slice-run-audit')
+    audit = root / (('combine-slice-observe-r2-audit' if resume_from_iteration == 6 else 'combine-slice-observe-audit' if resume_from_iteration == 5 else 'combine-slice-idle5-r2-audit' if resume_from_iteration == 4 else 'combine-slice-idle5-audit') if external_resume else 'combine-slice-run-resume'+str(generation)+'-audit' if resuming else 'combine-slice-run-audit')
     audit.mkdir(exist_ok=True)
     assert not (audit/'initial.json').exists(), 'ALREADY_ATTEMPTED_INSPECT_SAVED_STATE'
     (audit/'initial.json').write_text(json.dumps(deployment))
@@ -147,14 +147,17 @@ def main():
         if resume_from_iteration == 3:
             assert seed_report['completed_sessions'] == [] and seed_report['results'] == []
         else:
-            expected = {4:'c660fb33e82d1e831198e1e92346aadf8d0ba0b3',5:'815e6a10593c622837181980fc63f245a1898a6b'}
+            expected = {4:'c660fb33e82d1e831198e1e92346aadf8d0ba0b3',5:'815e6a10593c622837181980fc63f245a1898a6b',6:'46012f2b4281e6fc68846f654c0b44466ef8ae05'}
             assert json.loads((old_execution/'script-source.json').read_text())['commit'] == expected[resume_from_iteration]
+            if resume_from_iteration == 6:
+                assert not (root/'combine-slice-observe-audit/active.json').exists(), 'RECOVER_ACTIVE_ATTEMPT_BEFORE_RESUME'
+                assert seed_report['state'] == 'WAITING_IDLE' and seed_report['monitor_policy'] == 'record_only_after_launch'
             assert seed_report['completed_sessions'] == ['main_before']
             assert [(r['group'], r['bs']) for r in seed_report['results']] == [('G0', bs) for bs in [32, 64, 128, 256, 512, 1024]]
             assert all(r['correctness'] and r['bitwise_reference'] and r['max_diff'] == 0 and r['urma_rows_correct'] for r in seed_report['results'])
             assert len(seed_report['completed_workers']) == 1 and all(len(w['nodes']) == 8 and all(n.get('rc') == 0 and n.get('owned_remaining') == 0 for n in w['nodes']) for w in seed_report['completed_workers'])
         last = seed_report['last_attempt']
-        expected_runs={3:'combine-slice-e5b6781b-20261215-resume2-a1',4:'combine-slice-e5b6781b-20261215-idle5-a6',5:'combine-slice-e5b6781b-20261215-idle5-r2-a7'}
+        expected_runs={3:'combine-slice-e5b6781b-20261215-resume2-a1',4:'combine-slice-e5b6781b-20261215-idle5-a6',5:'combine-slice-e5b6781b-20261215-idle5-r2-a7',6:'combine-slice-e5b6781b-20261215-idle5-r2-a7'}
         assert last['run_id'] == expected_runs[resume_from_iteration]
         interrupted = dict(state=last['state'], workers=[last['workers'][-1]])
         label = guard.assert_clean_external(interrupted)
@@ -206,7 +209,7 @@ def main():
         budget = int(deadline-time.monotonic())
         if budget < 10:
             break
-        run = 'combine-slice-e5b6781b-20261215'+(('-observe' if resume_from_iteration == 5 else '-idle5-r2' if resume_from_iteration == 4 else '-idle5') if external_resume else '-resume'+str(generation) if resuming else '')+'-a'+str(attempt)
+        run = 'combine-slice-e5b6781b-20261215'+(('-observe-r2' if resume_from_iteration == 6 else '-observe' if resume_from_iteration == 5 else '-idle5-r2' if resume_from_iteration == 4 else '-idle5') if external_resume else '-resume'+str(generation) if resuming else '')+'-a'+str(attempt)
         (audit/'active.json').write_text(json.dumps(dict(run_id=run, sessions=pending, attempt=attempt)))
         carry = dict(run_id='combine-slice-e5b6781b-20261215-a2', label='main_before_a2') if resuming or external_resume else None
         code = 'RUN_ID='+repr(run)+'\nATTEMPT='+str(attempt)+'\nWAIT_BUDGET='+str(budget)+'\nSESSIONS='+repr(pending)+'\nPORT_BASE='+str(58100 if resume_from_iteration == 5 else 55700 if external_resume else 52100+generation*1200 if resuming else 52100)+'\nCARRY_SOURCE='+repr(carry)+'\nPLAN_SOURCE='+repr((here/'plan.py').read_text())+'\nNPU_SOURCE='+repr(engine.NPU_SOURCE)+'\nSUPERVISOR='+repr(supervisor)+'\nHOST='+repr(host)+'\nCOLLECT='+repr(engine.COLLECT)+'\n'+(here/'runtime.py').read_text()
