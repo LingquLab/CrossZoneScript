@@ -132,6 +132,7 @@ def analyze(case):
         rank_rows.append(dict(rank=rank, last_issue_us=max(row['last_issue_us'] for row in senders),
             first_issue_us=min(row['first_issue_us'] for row in senders)))
     bad_alignment = 0
+    adjacent_reduce = {0: [], 1: []}
     for (rank, aiv), lane in sorted(case['lanes'].items()):
         reductions = sorted(lane['events']['ReduceTail'])
         if not reductions:
@@ -139,6 +140,7 @@ def analyze(case):
             continue
         assert len(reductions) == len(range(aiv, bs, 64))
         assert {row[3] for row in reductions} == set(range(aiv, bs, 64))
+        adjacent_reduce[aiv % 2].extend((b[0]-a[0])/1000 for a,b in zip(reductions,reductions[1:]))
         begin, _, _, token, *_ = reductions[0]
         aligned = begin+case['alignments'][rank]['offset_cycles']
         producers = [posts[rank, token, slot] for slot in range(6)]
@@ -175,6 +177,7 @@ def analyze(case):
         even_after_required_issue_us=stats(row['after_required_issue_us'] for row in even),
         first_reduce_even_us=stats(row['first_reduce_us'] for row in even),
         first_reduce_odd_us=stats(row['first_reduce_us'] for row in odd),
+        adjacent_reduce_even_us=stats(adjacent_reduce[0]), adjacent_reduce_odd_us=stats(adjacent_reduce[1]),
         first_reduce_before_global_last_issue=sum(row['first_reduce_global_us'] < (max(global_last)-case['global_origin'])/1000 for row in lane_rows),
         calibration_max_error_us=round(max(row['clock_error_bound_us'] for row in lane_rows), 4),
         dependency_timing_outside_error_bound=bad_alignment,
@@ -224,6 +227,9 @@ def main():
                 odd_after_both_issue_p50_us=row['odd_after_both_issue_us']['p50'],
                 odd_after_both_issue_p95_us=row['odd_after_both_issue_us']['p95'],
                 even_after_required_issue_p50_us=row['even_after_required_issue_us']['p50'],
+                adjacent_reduce_odd_p50_us=row['adjacent_reduce_odd_us']['p50'] if row['adjacent_reduce_odd_us'] else None,
+                adjacent_reduce_even_p50_us=row['adjacent_reduce_even_us']['p50'] if row['adjacent_reduce_even_us'] else None,
+                reductions_before_global_last_issue=row['first_reduce_before_global_last_issue'],
                 timing_outside_error_bound=row['dependency_timing_outside_error_bound'],
                 calibration_error_bound_us=row['calibration_max_error_us'])
         pair = dict(routing=key[0], bs=key[1], backend=key[2], captures_per_variant=1, ranks=32,
