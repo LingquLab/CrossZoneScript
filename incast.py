@@ -38,7 +38,7 @@ exit $rc
 files=''
 for f in ['mte_incast.asc','mte_incast.py','mte_order.py']:
     files+="cat >"+f+" <<'SRC'\n"+Path(__file__).with_name(f).read_text()+"\nSRC\n"
-code=code.replace('FILES',files).replace('TAG',tag).replace('PORT mte_incast',str(29000+secrets.randbelow(800))+' mte_order')
+code=code.replace('FILES',files).replace('TAG',tag).replace('PORT mte_incast',str(29000+secrets.randbelow(800))+' mte_incast')
 jump(prefix+r'''
 echo TAG
 streak=0
