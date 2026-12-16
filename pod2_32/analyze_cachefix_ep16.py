@@ -136,13 +136,16 @@ def analyze(case):
                 push_active_us=sender['active_us'], push_to_first_reduce_us=(first-sender['end'])/1000,
                 after_own_and_required_issue_us=(aligned_first-max(required_issue,sender['end']+case['alignment'][rank]['offset_cycles']))/1000)
         if case['variant'] == 'sentinel':
-            assert len(drains) == 2 and drains[0][1] <= first and drains[1][0] >= last
-            assert not grouped['SentinelProbe'] or drains[0][1] <= min(event[0] for event in grouped['SentinelProbe'])
-            row.update(entry_drain_us=(drains[0][1]-drains[0][0])/1000,
-                exit_drain_us=(drains[1][1]-drains[1][0])/1000,
-                entry_drain_to_first_reduce_us=(first-drains[0][1])/1000,
-                last_reduce_to_exit_drain_us=(drains[1][0]-last)/1000,
-                between_drains_us=(drains[1][0]-drains[0][1])/1000)
+            expected_drains = 1 if case['revision'] == OLD else 2
+            assert len(drains) == expected_drains and drains[-1][0] >= last
+            row.update(exit_drain_us=(drains[-1][1]-drains[-1][0])/1000,
+                last_reduce_to_exit_drain_us=(drains[-1][0]-last)/1000)
+            if expected_drains == 2:
+                assert drains[0][1] <= first
+                assert not grouped['SentinelProbe'] or drains[0][1] <= min(event[0] for event in grouped['SentinelProbe'])
+                row.update(entry_drain_us=(drains[0][1]-drains[0][0])/1000,
+                    entry_drain_to_first_reduce_us=(first-drains[0][1])/1000,
+                    between_drains_us=(drains[-1][0]-drains[0][1])/1000)
         lane_rows.append(row)
     keys = ['reduce_first_us','reduce_last_end_us','reduce_sum_us','reduce_start_interval_us',
         'probe_count','probe_sum_us','route_load_sum_us','route_accumulate_sum_us',
