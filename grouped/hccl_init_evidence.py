@@ -9,12 +9,12 @@ roots=[Path('/root/ascend/log'),Path('/home/ma-user/ascend/log')]
 files=[]
 for root in roots:
  if root.exists(): files.extend(p for p in root.rglob('*') if p.is_file() and time.time()-p.stat().st_mtime<1800)
-files=sorted(files,key=lambda p:p.stat().st_mtime,reverse=True)[:12]
+files=[p for p in files if 'plog-132914' in p.name]
 rows=[]
 for p in files:
  try:
   text=p.read_bytes()[-1500000:].decode(errors='replace')
-  lines=[l[:800] for l in text.splitlines() if re.search(r'HcclGetRootInfo|GetRootInfo|\[ERROR\]|\bERROR\b|HCCL_SOCKET_IFNAME|No available|no available|error code',l)]
+  lines=[l[:800] for l in text.splitlines() if re.search(r'HcclGetRootInfo|GetRootInfo|ERROR|error|failed|invalid|HCCL_CONNECT_TIMEOUT|HCCL_SOCKET_IFNAME',l)]
   if lines: rows.append({'path':str(p),'lines':lines[-6:]})
  except OSError: pass
 def run(args):
