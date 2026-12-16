@@ -256,6 +256,7 @@ def main():
     build_env.pop('CCC_OVERRIDE_OPTIONS', None)
     build_env.update(
         CXX=cxx,
+        CPATH='/usr/include',
         PYTHONDONTWRITEBYTECODE='1',
         TMPDIR=str(scratch),
         TMP=str(scratch),
