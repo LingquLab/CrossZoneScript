@@ -38,7 +38,7 @@ for($i=0;$i -lt 20;$i++) {
 $bridges=@($all|Where-Object {$_.CommandLine -match '(?:^|\s)-m\s+cross_zone(?:\s|$)' -and $_.CommandLine -like '*__SESSION__*'}|ForEach-Object {
  $config=$null
  if($_.CommandLine -match '(?:^|\s)--config(?:\s+|=)("[^"]+"|[^\s]+)'){$config=$Matches[1].Trim('"')}
- [pscustomobject]@{pid=[int]$_.ProcessId;parent_pid=[int]$_.ParentProcessId;executable=$_.ExecutablePath;config_token=$config;is_ancestor=($ancestors -contains [int]$_.ProcessId)}
+ [pscustomobject]@{pid=[int]$_.ProcessId;parent_pid=[int]$_.ParentProcessId;executable=$_.ExecutablePath;config_token=$config;is_ancestor=($ancestors -contains [int]$_.ProcessId);ancestor_distance=[Array]::IndexOf($ancestors,[int]$_.ProcessId)}
 })
 $agents=@($all|Where-Object {$_.Name -match '^codeagent(cli)?(?:\.exe)?$'}|ForEach-Object {
  [pscustomobject]@{pid=[int]$_.ProcessId;executable=$_.ExecutablePath}
@@ -52,7 +52,8 @@ $agents=@($all|Where-Object {$_.Name -match '^codeagent(cli)?(?:\.exe)?$'}|ForEa
     bridges=state['bridge_processes']
     assert bridges,'BOUND_RUNNING_BRIDGE_NOT_FOUND'
     ancestors=[row for row in bridges if row['is_ancestor']]
-    selected=ancestors if ancestors else bridges
+    # Windows py.exe 启动器与实际 python.exe 可能同时保留 -m cross_zone 参数。
+    selected=sorted(ancestors,key=lambda row:row['ancestor_distance'])[:1] if ancestors else bridges
     assert len(selected)==1,'BOUND_BRIDGE_PROCESS_AMBIGUOUS'
     bridge=selected[0]
     token=bridge['config_token'] or 'config.local.json'
