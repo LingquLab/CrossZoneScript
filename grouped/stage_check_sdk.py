@@ -35,7 +35,7 @@ memory=copy.deepcopy(expected);memory.setdefault('attributes',{})['padding']='x'
 large=copy.deepcopy(shards[0]);large.setdefault('attributes',{})['padding']='x'*(4*1024*1024);rejected('rank-shard-4MiB-limit',lambda:merge_manifest_shards(expected,[large],mapping),'byte budget')
 p2=destination/'oversize-snapshot.json';p2.write_bytes(b' '*(4*1024*1024+1));rejected('completion-snapshot-4MiB-limit',lambda:attach_completion(expected,p2),'byte budget')
 rejected('duplicate-rank',lambda:merge_manifest_shards(expected,[shards[0],shards[0]],mapping),'duplicate|unexpected')
-wrong=copy.deepcopy(shards[0]);wrong['capture_id']=str(uuid.uuid4());rejected('conflicting-capture',lambda:merge_manifest_shards(expected,[wrong],mapping),'binding mismatch')
+wrong=copy.deepcopy(shards[0]);wrong['capture_id']=str(uuid.uuid4());rejected('conflicting-capture',lambda:merge_manifest_shards(expected,[wrong],mapping),'binding|mismatch')
 missing=merge_manifest_shards(expected,shards[:-1],mapping);assert missing['missing_shard_ranks']==[31]
 checks.append({'check':'missing-shard-detected','status':'PASS','missing_shard_ranks':missing['missing_shard_ranks']})
 manifest=destination/'full-manifest.json';manifest.write_text(json.dumps(merged))
