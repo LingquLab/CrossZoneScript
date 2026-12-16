@@ -137,7 +137,7 @@ def export(saved):
         performance=aggregates, per_run=runs, profiling=profiles, raw=str(raw),
         correctness=[row for row in saved['completed'] if row['phase'] == 'correctness'],
         aic_threads=32, aiv_threads=64, thread_order='numeric ascending', synthetic_duration_events=0)
-    if len(aggregates) == 2:
+    if len(aggregates) == 2 and {row['variant'] for row in aggregates} == {'original', 'sentinel'}:
         values = {row['variant']: row['p50_us'] for row in aggregates}
         summary['speedup'] = values['original'] / values['sentinel']
         summary['latency_reduction_percent'] = 100 * (1-values['sentinel']/values['original'])
