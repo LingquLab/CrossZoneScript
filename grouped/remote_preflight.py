@@ -9,6 +9,7 @@ source=p.read_text(encoding='utf-8-sig').split('sources =')[0]
 assert 'def cloud(' in source and 'def legacy(' in source
 for old_value,new_value in {'31661':'30760','10.129.106.75':'10.129.106.238','30011':'30087','10.129.106.57':'10.129.109.110','30067':'30088','10.129.109.2':'10.129.105.154','30068':'30094','10.129.110.74':'10.129.107.97','30083':'30095'}.items():
  source=source.replace(old_value,new_value)
+source=source.replace('StrictHostKeyChecking=yes','StrictHostKeyChecking=accept-new')
 ns={'__file__':str(p)}
 exec(compile(source.replace('"l00929943@"+host','"root@"+host'),str(p),'exec'),ns)
 evidence=root/'preflight'; evidence.mkdir(exist_ok=True)
