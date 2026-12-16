@@ -96,4 +96,27 @@ elif action=='run':
     result['status']='PASS' if result['exit']==0 and result['correctness_observed'] else 'NOT_PASS'
     (hostroot/'baseline-result.json').write_text(json.dumps(result,indent=2))
     print(json.dumps(result))
+elif action=='cleanup':
+    import signal
+    def owned():
+        values={}
+        for path in Path('/proc').iterdir():
+            if not path.name.isdigit():continue
+            try:
+                env=dict(v.split(b'=',1) for v in (path/'environ').read_bytes().split(bytes([0])) if b'=' in v)
+                tick=(path/'stat').read_text().rsplit(')',1)[1].split()[19]
+            except (OSError,ValueError,IndexError):continue
+            if env.get(b'TILEXR_TEST_RUN_ID')==config['run_id'].encode() and env.get(b'MEGAMOE_TEST_ROOT')==config['root'].encode():
+                values[int(path.name)]=tick
+        return values
+    captured=owned()
+    for sig in [signal.SIGTERM,signal.SIGKILL]:
+        current=owned()
+        for pid,tick in captured.items():
+            if current.get(pid)==tick:
+                try:os.kill(pid,sig)
+                except ProcessLookupError:pass
+        if sig==signal.SIGTERM and captured:time.sleep(3)
+    remaining=owned()
+    print(json.dumps(dict(captured=len(captured),owned_remaining=len(remaining),remaining_pids=sorted(remaining))))
 else:raise ValueError('Unknown qualification master action')

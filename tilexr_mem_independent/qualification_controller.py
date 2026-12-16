@@ -10,7 +10,7 @@ config=__CONFIG__
 root=Path(config['controller_root']);root.mkdir(exist_ok=False)
 
 def call(index,action,master=False,timeout=45):
-    node=config['nodes'][index]
+    node=config.get('coordinator',config['nodes'][index]) if master else config['nodes'][index]
     encoded=config['master64'] if master else config['helper64']
     wrapper='import base64;exec(base64.b64decode('+repr(encoded)+'))'
     command='python3 -c '+shlex.quote(wrapper)+' '+(action if master else str(index)+' '+action)
@@ -68,6 +68,9 @@ finally:
     try:
         # The CPU MPI smoke uses the same ownership tags; clear its remaining proxy if setup failed.
         result['cleanup']=pair('cleanup')
+        if 'coordinator' in config:
+            result['coordinator_cleanup']=call(0,'cleanup',master=True,timeout=25)
+            assert result['coordinator_cleanup']['owned_remaining']==0,'Coordinator cleanup remains incomplete'
         if len(result['cleanup'])!=2 or any(s['owned_remaining'] for s in result['cleanup']):
             result.update(phase='CLEANUP_FAILED',status='NOT_PASS')
     except Exception as exc:result.update(phase='CLEANUP_FAILED',status='NOT_PASS',error=str(exc)[:300])
