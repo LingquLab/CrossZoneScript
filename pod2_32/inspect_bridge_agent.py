@@ -82,5 +82,5 @@ $agents=@($all|Where-Object {$_.Name -match '^codeagent(cli)?(?:\.exe)?$'}|ForEa
 if __name__=='__main__':
     try:raise SystemExit(main())
     except Exception as error:
-        print(json.dumps(dict(stage='BRIDGE_AGENT_INSPECTION_FAILED',error=type(error).__name__,detail=str(error)[:220])),flush=True)
+        print(json.dumps(dict(stage='BRIDGE_AGENT_INSPECTION_FAILED',error=type(error).__name__,detail=str(error)[:220])),file=sys.stderr,flush=True)
         raise SystemExit(1)
