@@ -32,7 +32,9 @@ def one(node,kind):
  assert code==0 and len(rows)==1,'CONTROL_EXECUTION_FAILED_'+str(node)+'_'+out[-350:]
  return rows[0]
 for kind in ('oldcontrol','newcontrol'):
- states,ready=controller.wait_idle(120,5,report/'idle.json',15)
+ for idle_attempt in range(5):
+  states,ready=controller.wait_idle(120,5,report/'idle.json',15)
+  if ready or any(row['exit_code'] or 'unknown' in row.get('occupancy',{}).values() for row in states):break
  if not ready:
   print(json.dumps(dict(stage='TILEXR_REDUCE_CONTROL_WAITING',next_kind=kind,nodes=states)),flush=True)
   raise SystemExit(0)
