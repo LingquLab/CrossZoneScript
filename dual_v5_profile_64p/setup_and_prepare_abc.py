@@ -151,36 +151,47 @@ def scp_to(host, src, dst):
     subprocess.run(cmd, check=True, capture_output=True, text=True, timeout=180)
 
 
-# Step 1: Ensure unified image on Pod-A .53 and .54 by streaming directly from .55 and .56 in parallel
-def ensure_image_stream(pair):
-    src_host, dst_host = pair
+# Step 1: Ensure unified image on Pod-A .53 and .54 by exporting once from .67 (54G free on /) via jump /dev/shm
+need_img = []
+for dst_host in ('7.248.102.53', '7.248.102.54'):
     chk = subprocess.run(ssh_cmd(dst_host) + [f'docker image inspect {image} >/dev/null 2>&1'],
                          capture_output=True, text=True, timeout=20)
-    if chk.returncode == 0:
-        return {'host': dst_host, 'image': 'already_present'}
-    if dst_host == '7.248.102.53':
-        pipe_cmd = (
-            f'set -o pipefail; '
-            f'ssh -o BatchMode=yes -o UpdateHostKeys=no -o ConnectTimeout=8 root@{src_host} '
-            f'"docker save {image}" | docker load'
-        )
-    else:
-        dst_port = f'-p {ssh_ports[dst_host]}' if dst_host in ssh_ports else ''
-        pipe_cmd = (
-            f'set -o pipefail; '
-            f'ssh -o BatchMode=yes -o UpdateHostKeys=no -o ConnectTimeout=8 root@{src_host} '
-            f'"docker save {image}" | '
-            f'ssh -o BatchMode=yes -o UpdateHostKeys=no -o ConnectTimeout=8 {dst_port} root@{dst_host} '
-            f'"docker load"'
-        )
-    p = subprocess.run(['bash', '-c', pipe_cmd], capture_output=True, text=True, timeout=720)
-    if p.returncode != 0:
-        return {'host': dst_host, 'image': 'failed', 'error': (p.stderr or p.stdout or '')[-500:]}
-    return {'host': dst_host, 'image': 'loaded', 'detail': (p.stdout or '').strip()[-200:]}
+    if chk.returncode != 0:
+        need_img.append(dst_host)
 
+img_results = []
+if not need_img:
+    img_results = [{'host': h, 'image': 'already_present'} for h in ('7.248.102.53', '7.248.102.54')]
+else:
+    tmp_tar = pathlib.Path('/dev/shm/dsv41-r207-sync.tar')
+    try:
+        save_cmd = (
+            f'set -o pipefail; '
+            f'ssh -o BatchMode=yes -o UpdateHostKeys=no -o ConnectTimeout=8 root@7.248.102.67 '
+            f'"docker save {image}" > {tmp_tar}'
+        )
+        ps = subprocess.run(['bash', '-c', save_cmd], capture_output=True, text=True, timeout=600)
+        if ps.returncode != 0:
+            img_results = [{'host': h, 'image': 'save_failed', 'error': (ps.stderr or ps.stdout or '')[-500:]} for h in need_img]
+        else:
+            def load_one(dst_host):
+                if dst_host == '7.248.102.53':
+                    lcmd = f'docker load < {tmp_tar}'
+                else:
+                    dst_port = f'-p {ssh_ports[dst_host]}' if dst_host in ssh_ports else ''
+                    lcmd = f'ssh -o BatchMode=yes -o UpdateHostKeys=no -o ConnectTimeout=8 {dst_port} root@{dst_host} "docker load" < {tmp_tar}'
+                pl = subprocess.run(['bash', '-c', lcmd], capture_output=True, text=True, timeout=600)
+                if pl.returncode != 0:
+                    return {'host': dst_host, 'image': 'load_failed', 'error': (pl.stderr or pl.stdout or '')[-500:]}
+                return {'host': dst_host, 'image': 'loaded', 'detail': (pl.stdout or '').strip()[-200:]}
 
-with ThreadPoolExecutor(max_workers=2) as pool:
-    img_results = list(pool.map(ensure_image_stream, [('7.248.102.55', '7.248.102.53'), ('7.248.102.56', '7.248.102.54')]))
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                img_results = list(pool.map(load_one, need_img))
+    finally:
+        try:
+            tmp_tar.unlink()
+        except FileNotFoundError:
+            pass
 
 # Step 2: Ensure megamoe_hzy_p257 container running on Pod-A (.53-.56) and Pod-B (.65-.68)
 def ensure_ctr(host):
