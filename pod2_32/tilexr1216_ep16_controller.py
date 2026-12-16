@@ -13,6 +13,7 @@ import controller
 from node_tilexr1216_ep16 import PINS, RECIPE, ROOT
 
 REPORT = ROOT / 'tilexr1216-ep16/reports/run01'
+NODE_SCRIPT = 'node_tilexr1216_ep16.py'
 
 
 def configurations():
@@ -58,7 +59,7 @@ def wait_pair(selected, timeout=120):
 
 
 def execute():
-    # EP32 iteration 15 已正常结束。此锁防止后续 EP16 请求重复协调同一批次。
+    # 独立报告目录上的锁防止重复启动同一批次。
     lock = (REPORT / 'controller.lock').open('a')
     try:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -121,7 +122,7 @@ def run_cases():
         def one(node):
             params = dict(config, rank=selected.index(node), nodes=selected, master='7.248.102.'+str(selected[0]))
             option = '--verify-json' if cached else '--config-json'
-            command = 'python3 ' + str(RECIPE / 'node_tilexr1216_ep16.py') + ' ' + option + ' ' + shlex.quote(json.dumps(params))
+            command = 'python3 ' + str(RECIPE / NODE_SCRIPT) + ' ' + option + ' ' + shlex.quote(json.dumps(params))
             code, out, err = controller.remote(node, command)
             (REPORT / (config['case'] + f'-node{node}.log')).write_text(out + '\n' + err)
             rows = [json.loads(line) for line in out.splitlines() if line.startswith('{')]

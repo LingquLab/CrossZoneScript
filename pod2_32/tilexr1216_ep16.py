@@ -19,6 +19,10 @@ REMOTE = PurePosixPath('/home/cyj/combine32-compare/tilexr1216-ep16/recipe')
 FILES = ('node_tilexr1216_ep16.py', 'tilexr1216_ep16_controller.py', 'controller.py',
          'node_tilexr_reduce1216.py', 'node_build.py', 'node_case.py', 'make_bench.py',
          'node_preload_diagnose.py', 'node_preload.py')
+NODE_SCRIPT = 'node_tilexr1216_ep16.py'
+CONTROLLER_SCRIPT = 'tilexr1216_ep16_controller.py'
+EXPORT_PREFIX = 'tilexr1216-ep16'
+RECIPE_SUBDIR = 'tilexr1216-ep16/recipe'
 
 
 def relay(command, source=None, timeout=110, label='relay'):
@@ -46,9 +50,9 @@ def setup():
         result = sp.run([*base(), 'cat > ' + str(REMOTE / 'recipe.tar')], stdin=stream, capture_output=True, timeout=90)
     assert result.returncode == 0, 'EP16_BUNDLE_RELAY_FAILED'
     program = 'import concurrent.futures as cf,json,pathlib,shlex,subprocess as sp\n'
-    program += 'recipe=' + repr(str(REMOTE)) + '\nextract=' + repr(extract) + '\nopts=' + repr(OPTS) + '\n'
+    program += 'recipe=' + repr(str(REMOTE)) + '\nextract=' + repr(extract) + '\nopts=' + repr(OPTS) + '\nnode_script=' + repr(NODE_SCRIPT) + '\n'
     program += '''def one(node):
- command='python3 -c '+shlex.quote(extract)+' && python3 '+recipe+'/node_tilexr1216_ep16.py --prepare'
+ command='python3 -c '+shlex.quote(extract)+' && python3 '+recipe+'/'+node_script+' --prepare'
  with (pathlib.Path(recipe)/'recipe.tar').open('rb') as stream:
   result=sp.run(['ssh',*opts,'root@7.248.102.'+str(node),command],stdin=stream,capture_output=True,timeout=100)
  out=result.stdout.decode(errors='replace');err=result.stderr.decode(errors='replace')
@@ -83,8 +87,8 @@ def export(saved):
                if not (OUTPUT / 'raw' / f'export{number:02d}').exists())
     number = int(raw.name[-2:])
     args = OUTPUT / 'collect-args.json'
-    args.write_text(json.dumps(dict(export_id=f'tilexr1216-ep16-{number:02d}', cases=[row['case'] for row in selected],
-        nodes=saved['nodes'], world_size=16, output_dir=str(raw), recipe_subdir='tilexr1216-ep16/recipe',
+    args.write_text(json.dumps(dict(export_id=f'{EXPORT_PREFIX}-{number:02d}', cases=[row['case'] for row in selected],
+        nodes=saved['nodes'], world_size=16, output_dir=str(raw), recipe_subdir=RECIPE_SUBDIR,
         source_variants=TARGETS, convert=False)), encoding='utf-8')
     old = sys.argv
     try:
@@ -165,7 +169,7 @@ def main():
     code = 0
     rows = []
     if phase != 'export':
-        code, rows = relay('python3 ' + str(REMOTE / 'tilexr1216_ep16_controller.py'), timeout=3400, label='benchmark')
+        code, rows = relay('python3 ' + str(REMOTE / CONTROLLER_SCRIPT), timeout=3400, label='benchmark')
         assert code in (0, 1, 3), 'EP16_CONTROLLER_EXECUTION_UNCERTAIN'
     saved = progress()
     (OUTPUT / 'progress.json').write_text(json.dumps(saved, indent=2), encoding='utf-8')
