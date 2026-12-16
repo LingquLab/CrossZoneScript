@@ -19,10 +19,12 @@ def prepare(dst):
             s=s.replace("w.cache.name+'-'+folder+", "w.cache.name+'-'+folder.replace('/','_')+")
         if name=='whorder':
             s=s[:s.index('    receipt=')]+s[s.index('    s=Path(__file__)'):]
+            s=s.replace("env['build']='/home/ma-user/work/tilexr-opt/pktf2/host-cache-55c9329a'", """if b'volume_ok' in env['call'](0,'if test -w /home/ma-user/work; then echo volume_ok; fi'):
+        env['build']='/home/ma-user/work/tilexr-opt/pktf2/host-cache-55c9329a'""")
         compile(s,name,'exec')
         (dst/(name+'.py')).write_text(s,encoding='utf8')
 def main():
-    receipt=Path.cwd()/'runs/pktf2-stage/2/execution/execution.json'
+    receipt=Path.cwd()/'runs/pktf2-stage/3/execution/execution.json'
     for _ in range(240):
         if receipt.exists() and json.loads(receipt.read_text(encoding='utf-8-sig')).get('status')=='EXITED':break
         time.sleep(5)
