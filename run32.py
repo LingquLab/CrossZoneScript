@@ -22,7 +22,17 @@ rc=0
 timeout -k 12 170 python3 -m torch.distributed.run --nnodes 4 --nproc-per-node 8 --node-rank "$1" --master-addr "$2" --master-port PORT mte_order.py --lanes 16 --rounds 512 --modes C1 FAN1 FAN8 FAN16 >run.log 2>&1 || rc=$?
 echo status=$rc
 grep -E 'incomplete|bad_rows=[1-9]|Error:|Exception:|failed with' run.log |head -3|cut -c1-290
-grep -oE '(C1|FAN[0-9]+) pair=[0-9]+->[0-9]+ samples=[0-9]+ bad_rows=[0-9]+' run.log | awk '/pair=.*samples=.*bad_rows=/{n[$1]++;split($3,a,"=");s[$1]+=a[2];split($4,b,"=");bad[$1]+=b[2]}END{for(m in n)print m,n[m],s[m],bad[m]}'
+python3 - "$1" <<'VERIFY' || rc=3
+import re,sys
+from pathlib import Path
+node=int(sys.argv[1])
+log=Path('run.log').read_text(errors='replace')
+for m in ('C1','FAN1','FAN8','FAN16'):
+    found=re.findall(m+r' pair=(\d+)->(\d+) samples=8192 bad_rows=0 bad_by_512B=\['+', '.join(['0']*14)+r'\] first=None',log)
+    assert sorted((int(a),int(b)) for a,b in found)==[(i-16,i) for i in range(node*8,node*8+8) if i>=16],(m,found)
+    if found: print(m,len(found),'pairs OK',8192*len(found))
+assert 'incomplete (AIV' not in log
+VERIFY
 exit $rc
 '''
 files=''
@@ -31,12 +41,15 @@ for f in ['mte_order.asc','mte_order.py']:
 code=code.replace('FILES',files).replace('TAG',tag).replace('PORT mte_order',str(29000+secrets.randbelow(800))+' mte_order')
 jump(prefix+r'''
 echo TAG
-for k in 1 2; do
+streak=0
+until ((streak>=2)); do
+if ((SECONDS>200)); then echo busy "$i"; exit 75; fi
+((streak+=1))
 for i in 65 66 67 68; do
 n=$(node $i "npu-smi info|grep -c 'No running'" </dev/null || true)
-[[ "$n" == 8 ]] || { echo busy $i "$n"; exit 0; }
+[[ "$n" == 8 ]] || { streak=0; break; }
 done
-sleep 2
+if ((streak==0)); then sleep 8; else sleep 2; fi
 done
 pids=()
 for i in 65 66 67 68; do
@@ -54,4 +67,4 @@ done
 rc=0
 for p in "${pids[@]}"; do wait "$p" || rc=1; done
 exit $rc
-'''.replace('TAG',tag).replace('CODE',code),240)
+'''.replace('TAG',tag).replace('CODE',code),450)
