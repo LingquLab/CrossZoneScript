@@ -45,7 +45,7 @@ for p in sorted(root.glob('launcher-args-*.json'))[:2]:
 if args:r['launcher_arguments']=args
 for filename in ['smoke-mpi.log','baseline-mpi.log']:
  p=root/filename
- if p.exists():r[filename]=dict(bytes=p.stat().st_size,tail=[s[:250] for s in p.read_text(errors='replace').splitlines()[-4:]])
+ if p.exists():r[filename]=dict(bytes=p.stat().st_size,tail=[s[:250] for s in (p.read_text(errors='replace').splitlines()[:8]+p.read_text(errors='replace').splitlines()[-4:])])
 print(json.dumps(r))
 """
  wrapper='import base64;exec(base64.b64decode('+repr(base64.b64encode(host_code.encode()).decode())+'))'
@@ -54,6 +54,10 @@ print(json.dumps(r))
  r=json.loads(p.stdout) if p.returncode==0 else dict(read_exit=p.returncode)
  r['host']=node['host'];return r
 with ThreadPoolExecutor(max_workers=2) as pool:record['nodes']=list(pool.map(read_node,nodes))
+coordinator_probe="import json;from pathlib import Path;print(json.dumps(dict(mpi=Path('/usr/local/mpi/bin/mpiexec').is_file())))"
+command='python3 -c '+shlex.quote(coordinator_probe)
+p=subprocess.run(['ssh','-T','-o','BatchMode=yes','-o','ConnectTimeout=5','root@7.248.102.57',command],capture_output=True,text=True,timeout=15)
+record['coordinator57']=json.loads(p.stdout) if p.returncode==0 else dict(read_exit=p.returncode)
 print(json.dumps(record))
 '''.replace('NODES',repr(nodes))
 compile(remote,'observe-current-pure-tilexr-run','exec')
