@@ -6,12 +6,27 @@ import os
 from pathlib import Path
 import shlex
 import subprocess as sp
+import struct
 import sys
 
 ROOT = Path('/home/cyj/combine32-compare')
-FOLDER = ROOT / 'tilexr1216/offline-v2'
+FOLDER = ROOT / 'tilexr1216/offline-v3'
 SOURCE = ROOT / 'tilexr-reduce1216'
 PIN = 'c6b9053535e338f7173e74f3f0a4aa84900bfc06'
+
+
+def elf_interpreter(path):
+    data=path.read_bytes()
+    assert data[:6]==b'\x7fELF\x02\x01'
+    start=struct.unpack_from('<Q',data,32)[0]
+    size,count=struct.unpack_from('<HH',data,54)
+    for index in range(count):
+        entry=start+index*size
+        if struct.unpack_from('<I',data,entry)[0]==3:
+            offset=struct.unpack_from('<Q',data,entry+8)[0]
+            length=struct.unpack_from('<Q',data,entry+32)[0]
+            return data[offset:offset+length].rstrip(b'\0').decode()
+    return None
 
 
 def run_inside():
@@ -46,10 +61,27 @@ def run_inside():
             errors=[line[:350] for line in (result.stdout+'\n'+result.stderr).splitlines() if 'error:' in line or 'Error' in line]
             print(json.dumps(dict(stage='SENTINEL_OFFLINE_COMPILE_FAILED',command_index=index,errors=errors[:4])),flush=True)
             return result.returncode
-    result=sp.run([str(FOLDER/'probe-host'),'0',str(FOLDER/'probe.o')],capture_output=True,text=True,timeout=120)
+    host=FOLDER/'probe-host'
+    assert host.is_file(), 'OFFLINE_HOST_BINARY_MISSING'
+    interpreter=elf_interpreter(host)
+    command=[str(host),'0',str(FOLDER/'probe.o')]
+    loader=None
+    if interpreter is not None and not Path(interpreter).is_file():
+        # 仅在确认目标ELF解释器缺失时，显式使用本进程正在使用的解释器。
+        loader=elf_interpreter(Path(sys.executable))
+        assert loader is not None and Path(loader).is_file(), 'OFFLINE_SYSTEM_LOADER_UNAVAILABLE'
+        command.insert(0,loader)
+    print(json.dumps(dict(stage='SENTINEL_OFFLINE_HOST_LOADER',binary_exists=True,
+        binary_interpreter=interpreter,interpreter_exists=interpreter is None or Path(interpreter).is_file(),
+        explicit_loader=loader)),flush=True)
+    result=sp.run(command,capture_output=True,text=True,timeout=120)
     (FOLDER/'probe.log').write_text(result.stdout+'\n'+result.stderr)
     rows=[json.loads(line) for line in result.stdout.splitlines() if line.startswith('{')]
     for row in rows:print(json.dumps(row),flush=True)
+    if result.returncode:
+        print(json.dumps(dict(stage='SENTINEL_OFFLINE_RUN_FAILED',exit_code=result.returncode,
+            detail=result.stderr[-1000:])),flush=True)
+        return result.returncode
     assert result.returncode==0 and len(rows)==5 and all(row['pass'] for row in rows), 'OFFLINE_SCENARIO_FAILED'
     return 0
 
