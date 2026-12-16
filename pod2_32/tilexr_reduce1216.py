@@ -179,15 +179,21 @@ def main():
     parser.add_argument('--args-file', type=Path)
     args = parser.parse_args()
     params = json.loads(args.args_file.read_text(encoding='utf-8')) if args.args_file else {}
-    assert set(params) <= {'phase'}
+    assert set(params) <= {'phase', 'idle_attempts'}
     phase = params.get('phase', 'all')
     assert phase in ('all', 'build', 'run')
+    idle_attempts = params.get('idle_attempts', 1)
+    assert isinstance(idle_attempts, int) and 1 <= idle_attempts <= 5
     OUTPUT.mkdir(parents=True, exist_ok=True)
     if phase in ('all', 'build'):
         code = build()
         if code or phase=='build':
             return code
-    code, completed = execute()
+    for _ in range(idle_attempts):
+        code, completed = execute()
+        # 只继续已明确返回的资源等待或批次上限；任何执行失败立即返回。
+        if code != 3:
+            break
     summary = export(completed)
     if code==3:
         print(json.dumps(dict(stage='TILEXR_REDUCE_WAITING_OR_BATCH_LIMIT', completed_runs=len(completed), root=str(OUTPUT))), flush=True)
