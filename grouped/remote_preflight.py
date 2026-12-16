@@ -1,7 +1,7 @@
 # Copyright (c) 2026 TileXR Project.
 # 仅加载指定历史会话的连接函数，保存四机预检；不执行历史测试主体。
 from pathlib import Path
-import concurrent.futures,json,shlex,subprocess,sys
+import concurrent.futures,json,shlex,subprocess,sys,ast
 root=Path.cwd()
 old=root.parent/'b5357cc2-4e1c-4e39-8630-e1e1c35bc75b'
 p=old/'pktf2-templates/runs/huabei3-32p-three-bench-stage/1/execution/script.py'
@@ -11,7 +11,19 @@ for old_value,new_value in {'31661':'30760','10.129.106.75':'10.129.106.238','30
  source=source.replace(old_value,new_value)
 source=source.replace('StrictHostKeyChecking=yes','StrictHostKeyChecking=accept-new')
 ns={'__file__':str(p)}
-exec(compile(source.replace('"l00929943@"+host','"root@"+host'),str(p),'exec'),ns)
+class IdentityPath(ast.NodeTransformer):
+ def visit_Constant(self,node):
+  if isinstance(node.value,str) and node.value.lower().endswith('.pem'):
+   return ast.copy_location(ast.Constant(value=r'C:\Users\l00929943\Downloads\public_huabei3_fp8.pem'),node)
+  return node
+ def visit_List(self,node):
+  self.generic_visit(node)
+  for i,item in enumerate(node.elts[:-1]):
+   if isinstance(item,ast.Constant) and item.value=='-i':
+    node.elts[i+1]=ast.copy_location(ast.Constant(value=r'C:\Users\l00929943\Downloads\public_huabei3_fp8.pem'),node.elts[i+1])
+  return node
+tree=ast.fix_missing_locations(IdentityPath().visit(ast.parse(source.replace('"l00929943@"+host','"root@"+host'))))
+exec(compile(tree,str(p),'exec'),ns)
 evidence=root/'preflight'; evidence.mkdir(exist_ok=True)
 remote=r'''import json,os,socket,subprocess,shutil
 from pathlib import Path
