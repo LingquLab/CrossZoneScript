@@ -13,7 +13,7 @@ with p.tempfile.TemporaryDirectory() as tmp:
     prepare(p.Path(tmp))
     p.sys.path.insert(0,tmp)
     import whjetty as w
-    code="""import re
+    code=r"""import re
 from pathlib import Path
 from collections import Counter
 errors=Counter()
