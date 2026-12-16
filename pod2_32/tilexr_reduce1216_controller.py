@@ -34,11 +34,11 @@ def configurations():
     return cases
 
 
-def main():
+def main(test_script='original matrix01 benchmark; separate four-round correctness script'):
     cases = configurations()
     REPORT.mkdir(parents=True,exist_ok=True)
     start = REPORT/'start.json'
-    identity = dict(revisions=PINS,cases=cases,test_script='original matrix01 benchmark; separate four-round correctness script')
+    identity = dict(revisions=PINS,cases=cases,test_script=test_script)
     if start.exists(): assert json.loads(start.read_text())==identity
     else: start.write_text(json.dumps(identity,indent=2))
     progress = REPORT/'progress.json'
@@ -84,7 +84,9 @@ def main():
     assert len(completed)==len(cases)
     (REPORT/'complete.json').write_text(json.dumps(completed,indent=2))
     print(json.dumps(dict(stage='TILEXR_REDUCE_TESTS_COMPLETE',
-                          cases=len(cases),performance_runs=6,profiling_cases=2,correctness_cases=2,revisions=PINS)),flush=True)
+                          cases=len(cases),performance_runs=sum(row['phase']=='perf' for row in cases),
+                          profiling_cases=sum(row['phase']=='profile' for row in cases),
+                          correctness_cases=sum(row['phase']=='correctness' for row in cases),revisions=PINS)),flush=True)
     return 0
 
 

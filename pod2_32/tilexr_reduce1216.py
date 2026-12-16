@@ -95,7 +95,7 @@ def execute():
     return code, completed
 
 
-def export(completed):
+def export(completed, cold_validation=None):
     selected = [row for row in completed if row['phase'] in ('perf', 'profile')]
     if not selected:
         return None
@@ -159,18 +159,24 @@ def export(completed):
         correctness=[row for row in completed if row['phase']=='correctness'], raw=str(raw),
         metric='maximum rank latency per round; pooled across three alternating runs',
         synthetic_events=0, aic_threads=32, aiv_threads=64, thread_order='numeric ascending')
+    if cold_validation is not None:
+        assert cold_validation['sentinel_cold_status']=='FAIL' and cold_validation['original_cold_status']=='PASS'
+        summary.update(cold_validation=cold_validation, candidate_acceptance='FAIL: Sentinel cold correctness unresolved')
     if len(aggregates)==2:
         by_variant = {row['variant']: row['p50_us'] for row in aggregates}
         summary['speedup'] = by_variant['original']/by_variant['sentinel']
         summary['latency_reduction_percent'] = 100*(1-by_variant['sentinel']/by_variant['original'])
     (OUTPUT / 'summary.json').write_text(json.dumps(summary, indent=2)+'\n', encoding='utf-8')
     report = ['BS256 EP32 MTE balanced Combine', '', '性能与正式profiling使用原始benchmark；独立正确性用例逐轮检查四轮及两个bank。', '']
+    if cold_validation is not None:
+        report += ['独立冷启动校验：org 通过，旧、新 Sentinel 均失败。以下测量沿用原 warmup；冷启动问题未修复，候选版本正确性验收失败。', '']
     report += [f"{row['variant']}: p50 {row['p50_us']:.3f} us, p95 {row['p95_us']:.3f} us, {row['runs']} runs" for row in aggregates]
     report += ['', '每个case文件夹直接包含32对rank bin/json；AIC/AIV分开，编号递增，时间为rank-local，无合并或补造事件。']
     (OUTPUT / 'REPORT.md').write_text('\n'.join(report)+'\n', encoding='utf-8')
     print(json.dumps(dict(stage='TILEXR_REDUCE_RESULTS', root=str(OUTPUT), revisions=PINS,
         performance=aggregates, speedup=summary.get('speedup'), latency_reduction_percent=summary.get('latency_reduction_percent'),
-        profiling_cases=len(profiles), bin_files=32*len(profiles), json_files=32*len(profiles))), flush=True)
+        profiling_cases=len(profiles), bin_files=32*len(profiles), json_files=32*len(profiles),
+        cold_correctness=summary.get('cold_validation'),candidate_acceptance=summary.get('candidate_acceptance'))), flush=True)
     return summary
 
 
