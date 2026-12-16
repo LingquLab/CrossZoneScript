@@ -12,7 +12,7 @@ life=[]
 for path in sorted((root/'lifecycle-evidence').glob('*/summary.json')):life.append(json.loads(path.read_text()))
 summary={'cases':cases,'lifecycle':life,'profile':json.loads((root/'profile-evidence/summary.json').read_text()) if (root/'profile-evidence/summary.json').exists() else None,'sdk_boundaries':json.loads((root/'sdk-boundary-evidence/summary.json').read_text())}
 (out/'summary.json').write_text(json.dumps(summary,indent=2))
-print(json.dumps(summary),flush=True)
+if not args.get('remote_only',False):print(json.dumps(summary),flush=True)
 if args.get('inspect_remote',False):
  def query(i):
   code=r'''from pathlib import Path
@@ -41,4 +41,12 @@ print(json.dumps({'active_test_processes':active,'npu_code':smi.returncode,'npu_
   assert not d['active_test_processes'] and d['npu_code']==0
   return d
  with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:rows=list(pool.map(query,range(4)))
- (out/'remote.json').write_text(json.dumps(rows,indent=2));print(json.dumps({'remote':rows}))
+ (out/'remote.json').write_text(json.dumps(rows,indent=2))
+ compact=[]
+ for d in rows:
+  e=dict(d);logs=e.pop('lifecycle_raw_logs');artifacts=e.pop('artifact_hashes')
+  e['lifecycle_raw_logs']=[{k:v for k,v in row.items() if k!='error_excerpt'} for row in logs]
+  e['raw_error_examples']=list(dict.fromkeys(s for row in logs for s in row['error_excerpt']))[:8]
+  e['artifact_identity']={k:{'sha256_file_digest':hashlib.sha256(v.encode()).hexdigest(),'lines':len(v.splitlines())} for k,v in artifacts.items()}
+  compact.append(e)
+ print(json.dumps({'remote':compact}))
