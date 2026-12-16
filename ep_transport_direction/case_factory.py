@@ -2,14 +2,14 @@
 import base64
 from pathlib import Path
 
-REVISION = 'ca9264f1e74a9bc1042224062d81888811d81e5b'
+REVISION = '8b37b233b275103144ac78492db2892a860a4d5f'
 
 
 def make_case(pair_name, transport, sender, receiver, ordinal, runtime=None):
     assert pair_name in ('original', 'pod1') and transport in ('mem', 'urma')
     assert (sender, receiver) in ((57,58),(58,57),(55,56),(56,55))
-    name = '%s-%s-%dto%d-v1' % (pair_name, transport, sender, receiver)
-    root = ('/tmp' if pair_name == 'pod1' else '/dev/shm') + '/ep-transport-4abdd6b8-v1'
+    name = '%s-%s-%dto%d-v2' % (pair_name, transport, sender, receiver)
+    root = ('/tmp' if pair_name == 'pod1' else '/dev/shm') + '/ep-transport-4abdd6b8-v2'
     container = 'deepep_test_zzy' if pair_name == 'pod1' else 'deepep_test'
     python = '/usr/local/python3.12.16/bin/python3' if pair_name == 'pod1' else '/usr/local/python3.12.13/bin/python3'
     if runtime is not None:

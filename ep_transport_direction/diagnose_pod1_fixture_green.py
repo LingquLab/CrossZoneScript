@@ -7,13 +7,15 @@ sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'ep16_smoke'))
 from auth import run_jump
 
 destination=Path('D:/project/moegaMoePod/benchMark测试/transport-direction-20261216')
-p=destination/'pod1-prepared-v1.json'
+p=destination/'pod1-prepared-v2.json'
+if not p.exists():p=destination/'pod1-prepared-v1.json'
 if p.exists():
     record=json.loads(p.read_text(encoding='utf-8'))
 else:
     source='''import json
 from pathlib import Path
-p=Path('/dev/shm/ep-transport-pod1-fixture-4abdd6b8-v1/result.json')
+p=Path('/dev/shm/ep-transport-pod1-fixture-4abdd6b8-v2/result.json')
+if not p.exists():p=Path('/dev/shm/ep-transport-pod1-fixture-4abdd6b8-v1/result.json')
 if p.exists():print(p.read_text())
 else:print(json.dumps(dict(status='NO_FINAL_PREPARATION_RECEIPT',npu_started=False)))
 '''
@@ -32,6 +34,6 @@ if state.exists():
 # Keep full saved build hashes in the private receipt; return needed runtime facts.
 if 'build' in record:
     record['build']={k:record['build'][k] for k in ['revision','build_exit','status'] if k in record['build']}
-(destination/'diagnose-pod1-fixture-v1.json').write_text(json.dumps(record,indent=2),encoding='utf-8')
-record['evidence_saved']=str(destination/'diagnose-pod1-fixture-v1.json')
+(destination/'diagnose-pod1-fixture-v2.json').write_text(json.dumps(record,indent=2),encoding='utf-8')
+record['evidence_saved']=str(destination/'diagnose-pod1-fixture-v2.json')
 print(json.dumps(record))

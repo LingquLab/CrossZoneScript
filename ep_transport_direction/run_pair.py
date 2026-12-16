@@ -12,13 +12,13 @@ from case_factory import make_case
 from harvest_case import harvest
 
 pair=os.environ['EP_DIRECTION_PAIR']
-assert pair in ('original','pod1')
+assert pair == 'pod1', 'Use run_corrected_original_green.py for the original pair; retain passed MEM data'
 first,second=(57,58) if pair=='original' else (55,56)
 base_ordinal=0 if pair=='original' else 4
 destination=Path('D:/project/moegaMoePod/benchMark测试/transport-direction-20261216')
 runtime=None
 if pair=='pod1':
-    prep=json.loads((destination/'pod1-prepared-v1.json').read_text(encoding='utf-8'))
+    prep=json.loads((destination/'pod1-prepared-v2.json').read_text(encoding='utf-8'))
     assert prep['all_prepared'], 'POD1 fixture compatibility check has not passed'
     assert all(n['container']=='megamoepod-4abdd6b8-transport-v1' and
                n['python_alias']=='/opt/megamoepod/python3' for n in prep['nodes'])
@@ -32,12 +32,12 @@ else:
         diagnostic=json.loads((destination/'diagnose-prepare-v2.json').read_text(encoding='utf-8'))
         assert diagnostic['read_only'] and not diagnostic['npu_started']
         prep=diagnostic['receipt']
-assert prep['build']['revision']=='ca9264f1e74a9bc1042224062d81888811d81e5b'
+assert prep['build']['revision']=='8b37b233b275103144ac78492db2892a860a4d5f'
 assert prep['build']['build_exit']==0 and not prep['npu_started']
 for suffix in (first,second):
     row=next(n for n in prep.get('nodes',[]) if n['host']=='7.248.102.'+str(suffix))
     assert row['status']=='PREPARED' and row['cpu_preflight_exit']==0
-state_path=destination/(pair+'-state-v1.json')
+state_path=destination/(pair+'-state-v2.json')
 with state_path.open('x',encoding='utf-8') as f:f.write(json.dumps(dict(phase='STARTING',cases=[])))
 started=time.monotonic();results=[]
 plans=[('urma',first,second),('mem',second,first),('urma',second,first),('mem',first,second)]
