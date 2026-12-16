@@ -105,9 +105,10 @@ def export(saved):
         directory = raw / 'cases' / case['case']
         names = json.loads((raw / 'meta' / ('phase-names-' + case['variant'] + '.json')).read_text())
         if case['phase'] == 'perf':
-            runs.append(dict(native_trace.convert_case(directory, raw, names, world_size=16), repeat=case['repeat']))
+            runs.append(dict(native_trace.convert_case(directory, raw, names, world_size=16),
+                             variant=case['variant'], revision=PINS[case['variant']], repeat=case['repeat']))
             continue
-        dest = OUTPUT / ('bs256_mte_org' if case['variant'] == 'original' else 'bs256_mte_sentinel')
+        dest = OUTPUT / ('bs256_mte_org' if case['variant'] == 'original' else 'bs256_mte_' + case['variant'])
         dest.mkdir(exist_ok=True)
         ranks, _ = native_trace.case_info(directory, world_size=16)
         files = []
@@ -181,13 +182,17 @@ def main():
         failures = [row for row in rows if row.get('stage') in ('EP16_CASE_FAILED', 'EP16_CONTROLLER_ERROR')]
         print('EP16_TEST_FAILED ' + json.dumps(failures, separators=(',', ':'))[:2400], file=sys.stderr)
         return code
-    assert len(saved['completed']) == 10 and summary and len(summary['profiling']) == 2
-    assert len(summary['performance']) == 2 and all(row['runs'] == 3 and row['samples'] == 90 for row in summary['performance'])
+    variants = len(PINS)
+    assert len(saved['completed']) == 5 * variants and summary and len(summary['profiling']) == variants
+    assert len(summary['correctness']) == variants
+    assert len(summary['performance']) == variants and all(row['runs'] == 3 and row['samples'] == 90 for row in summary['performance'])
     rank_bins.ROOT = rank_bins.OUTPUT = OUTPUT
     from reparse_core_tracks import check_edge
-    check_edge(expected_cases=2, last_rank=15)
+    pattern = '^bs256_mte_(org|' + '|'.join(variant for variant in PINS if variant != 'original') + ')$'
+    check_edge(expected_cases=variants, case_pattern=pattern, last_rank=15)
     print(json.dumps(dict(stage='EP16_COMPLETE', nodes=saved['nodes'], root=str(OUTPUT), revisions=PINS,
-        correctness_cases=2, performance_runs=6, profiling_cases=2, bin_files=32, json_files=32,
+        correctness_cases=variants, performance_runs=3*variants, profiling_cases=variants,
+        bin_files=16*variants, json_files=16*variants,
         aic_threads=32, aiv_threads=64, numeric_order=True)), flush=True)
     return 0
 

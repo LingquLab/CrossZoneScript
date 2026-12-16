@@ -15,6 +15,7 @@ ROOT = source.ROOT
 RECIPE = ROOT / 'tilexr1216-ep16/recipe'
 PINS = source.PINS
 TARGETS = {'original': 'original', 'sentinel': source.TARGET}
+CASE_PATTERNS = {'original': 'pr3-16p-*', 'sentinel': 'sentinel-16p-*'}
 
 
 def prepare():
@@ -53,8 +54,11 @@ def prepare():
     correctness = make_bench.once(correctness, marker, replacement)
     compile(correctness, 'ep16_correctness_bench.py', 'exec')
     launcher = (source.RECIPE / 'run-case.sh').read_text()
-    launcher = make_bench.once(launcher, 'case "$case_name" in\n',
-        'case "$case_name" in\n    sentinel-16p-*) snapshot="$result/' + source.TARGET + '"; work="$result/' + source.TARGET + '-ep16-work"; options=(--sentinel) ;;\n    pr3-16p-*) snapshot="$result/original"; work="$result/original-ep16-work"; options=() ;;\n')
+    entries = ''
+    for variant, target in TARGETS.items():
+        options = '()' if variant == 'original' else '(--sentinel)'
+        entries += f'    {CASE_PATTERNS[variant]}) snapshot="$result/{target}"; work="$result/{target}-ep16-work"; options={options} ;;\n'
+    launcher = make_bench.once(launcher, 'case "$case_name" in\n', 'case "$case_name" in\n' + entries)
     assert sp.run(['bash', '-n'], input=launcher, text=True, capture_output=True).returncode == 0
     RECIPE.mkdir(parents=True, exist_ok=True)
     generated = {'bench.py': bench, 'correctness_bench.py': correctness, 'run-case.sh': launcher,
@@ -90,11 +94,11 @@ def validate(config):
         rows = json.loads((output / f'rank{rank:02d}.json').read_text())
         assert len(rows) == warmups + rounds
         assert all(row['rank'] == rank and row['world_size'] == 16 and row['tokens'] == 256
-            and row['sentinel'] == (config['variant'] == 'sentinel') and not row['urma']
+            and row['sentinel'] == (config['variant'] != 'original') and not row['urma']
             and row['duration_us'] > 0 for row in rows)
         assert sum(row['measured'] for row in rows) == rounds
         if phase == 'correctness':
-            assert [row['bank'] for row in rows] == ([0, 1, 0, 1] if config['variant'] == 'sentinel' else [0, 0, 0, 0])
+            assert [row['bank'] for row in rows] == ([0, 0, 0, 0] if config['variant'] == 'original' else [0, 1, 0, 1])
             assert all(row['mismatch'] == row['nan'] == row['tail_mismatch'] == 0 and not row['profiled'] for row in rows)
         elif phase == 'profile':
             assert rows[-1]['profiled'] and rows[-1]['mismatch'] == rows[-1]['nan'] == rows[-1]['tail_mismatch'] == 0

@@ -18,6 +18,8 @@ OUTPUT = Path('D:/1-code/261209_mega/profiling/1216_tilexr_reduce')
 REMOTE = PurePosixPath('/home/cyj/combine32-compare/tilexr1216/recipe')
 FILES = ('node_tilexr_reduce1216.py', 'tilexr_reduce1216_controller.py',
          'node_build.py', 'node_case.py', 'make_bench.py', 'controller.py')
+SOURCE_BRANCH = 'codex/megamoe-sentinel-tilexr-reduce'
+NODE_BUILD_SCRIPT = 'node_tilexr_reduce1216.py'
 
 
 def relay(command, log, timeout, source=None):
@@ -30,7 +32,7 @@ def relay(command, log, timeout, source=None):
 
 
 def build():
-    archive, manifest = download(PIN, 'codex/megamoe-sentinel-tilexr-reduce', OUTPUT)
+    archive, manifest = download(PIN, SOURCE_BRANCH, OUTPUT)
     names = FILES + ('candidate.tar', 'candidate-source.json')
     bundle = OUTPUT / 'build-recipe.tar'
     with tarfile.open(bundle, 'w') as tar:
@@ -47,10 +49,10 @@ def build():
         result = sp.run([*base(), 'cat > ' + str(REMOTE / 'bundle.tar')], stdin=stream, capture_output=True, timeout=120)
     assert result.returncode == 0, 'TILEXR_REDUCE_RELAY_TRANSFER_FAILED'
     remote = 'import concurrent.futures as cf,json,pathlib,shlex,subprocess as sp\n'
-    remote += 'opts=' + repr(OPTS) + '\nextract=' + repr(extract) + '\nrecipe=' + repr(str(REMOTE)) + '\n'
+    remote += 'opts=' + repr(OPTS) + '\nextract=' + repr(extract) + '\nrecipe=' + repr(str(REMOTE)) + '\nnode_script=' + repr(NODE_BUILD_SCRIPT) + '\n'
     remote += '''def one(node):
  log=pathlib.Path(recipe)/('node'+str(node)+'-build.log')
- command='python3 -c '+shlex.quote(extract)+' && python3 '+recipe+'/node_tilexr_reduce1216.py --build'
+ command='python3 -c '+shlex.quote(extract)+' && python3 '+recipe+'/'+node_script+' --build'
  with (pathlib.Path(recipe)/'bundle.tar').open('rb') as stream,log.open('wb') as out:
   result=sp.run(['ssh',*opts,'root@7.248.102.'+str(node),command],stdin=stream,stdout=out,stderr=sp.STDOUT,timeout=1100)
  rows=[json.loads(line) for line in log.read_text(errors='replace').splitlines() if line.startswith('{')]

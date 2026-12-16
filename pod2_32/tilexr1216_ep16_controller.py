@@ -148,7 +148,7 @@ def run_cases():
         temporary.write_text(json.dumps(completed, indent=2)); temporary.replace(progress)
         print(json.dumps(summary), flush=True)
     (REPORT / 'complete.json').write_text(json.dumps(completed, indent=2))
-    print(json.dumps(dict(stage='EP16_TESTS_COMPLETE', nodes=selected, cases=10, revisions=PINS)), flush=True)
+    print(json.dumps(dict(stage='EP16_TESTS_COMPLETE', nodes=selected, cases=len(cases), revisions=PINS)), flush=True)
     return 0
 
 

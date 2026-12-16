@@ -47,14 +47,15 @@ def main():
                     assert item.is_file()
                     members.append((item,'cases/'+case+'/'+output.name+'/'+item.name))
         members.append((output/'exit','cases/'+case+'/'+output.name+'/exit'))
-    for name in ('phase-names-sentinel.json','phase-names-original.json','benchmark-plan.json'):
+    variants = config.get('source_variants') or {'sentinel': 'sentinel', 'original': 'original'}
+    for name in ('benchmark-plan.json', *(f'phase-names-{variant}.json' for variant in variants)):
         members.append((recipe/name,'meta/'+name))
     if any('-bs1024-' in case for case in cases) and config.get('include_routing',False):
         capacity=ROOT/'randomshift1215large/capacity/manifest.json'
         assert json.loads(capacity.read_text())['data_mib']==2432
         members.append((capacity,'meta/capacity-node'+str(node)+'.json'))
-    for variant in ('sentinel','original'):
-        source=config.get('source_variants',{}).get(variant,variant)
+    for variant,source in variants.items():
+        assert re.fullmatch('[a-z0-9-]+',variant)
         assert re.fullmatch('[a-z0-9-]+',source)
         members.append((ROOT/source/'ep32-build-source.json','meta/'+variant+'-build-source.json'))
     for path,name in members:
