@@ -41,8 +41,11 @@ def owned():
 
 if action == "snapshot":
     def one(device):
-        result = subprocess.run(["/usr/local/sbin/npu-smi", "info", "-t", "proc-mem", "-i", str(device)],
-                                capture_output=True, text=True, timeout=8)
+        try:
+            result = subprocess.run(["/usr/local/sbin/npu-smi", "info", "-t", "proc-mem", "-i", str(device)],
+                                    capture_output=True, text=True, timeout=8)
+        except (OSError,subprocess.TimeoutExpired):
+            return dict(device=device,state='unknown',foreign=[])
         pids = sorted(set(map(int, re.findall(r"Process id\s*:\s*(\d+)", result.stdout))))
         known = result.returncode == 0 and bool(re.search(r"NPU ID\s*:\s*" + str(device) + r"(?:\s|$)", result.stdout))
         return dict(device=device, state=("busy" if pids else "idle") if known else "unknown",

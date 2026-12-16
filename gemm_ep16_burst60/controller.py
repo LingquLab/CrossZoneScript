@@ -39,13 +39,21 @@ def call(config, index, action):
     returned = subprocess.run(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "-p", str(node["port"]),
                                "root@" + node["host"], command], capture_output=True, text=True, timeout=35)
     if returned.returncode:
-        raise RuntimeError(node["host"] + " " + action + " failed (exit " + str(returned.returncode) + ")")
+        raise RuntimeError(node["host"] + " " + action + " failed (exit " + str(returned.returncode) + "): " + returned.stderr[-250:])
     return json.loads(returned.stdout)
 
 
 def group(config, action):
+    def one(index):
+        try:
+            return call(config,index,action)
+        except (RuntimeError,subprocess.TimeoutExpired) as exc:
+            if action != 'snapshot':raise
+            return dict(idle=False,known=False,foreign=[],
+                        devices=[dict(device=d,state='unknown') for d in range(8)],
+                        snapshot_error=str(exc)[:300])
     with concurrent.futures.ThreadPoolExecutor(max_workers=len(config["nodes"])) as pool:
-        return list(pool.map(lambda i: call(config, i, action), range(len(config["nodes"]))))
+        return list(pool.map(one, range(len(config["nodes"]))))
 
 
 def choose_mode(nodes, snapshots, idle_since, now, allow16):
@@ -73,7 +81,8 @@ try:
         now = time.monotonic()
         mode, indices = choose_mode(available, snapshots, idle_since, now, allow16)
         result["occupancy"] = [dict(host=node["host"], idle=s["idle"], known=s["known"],
-                                    busy_devices=[d["device"] for d in s["devices"] if d["state"] == "busy"])
+                                    busy_devices=[d["device"] for d in s["devices"] if d["state"] == "busy"],
+                                    snapshot_error=s.get('snapshot_error'))
                                for node, s in zip(available, snapshots)]
         if mode:
             selected = dict(mode=mode, nodes=[available[i] for i in indices],
