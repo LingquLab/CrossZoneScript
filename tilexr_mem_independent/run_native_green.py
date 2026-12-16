@@ -45,7 +45,7 @@ if record.get('status')=='PASS':
     path=output/'cases.csv'
     with path.open('w',encoding='utf-8',newline='') as f:
         writer=csv.DictWriter(f,fieldnames=['sender','peer','buffers','bytes','samples','p50_us','min_us','max_us'])
-        writer.writeheader();writer.writerows(record['cases'])
+        writer.writeheader();writer.writerows({k:row[k] for k in writer.fieldnames} for row in record['cases'])
 record['evidence_saved']=str(output/'run.json')
 print(json.dumps(record))
 if record.get('npu_started') and record.get('status')!='PASS':raise SystemExit(1)
