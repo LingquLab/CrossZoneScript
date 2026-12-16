@@ -27,7 +27,7 @@ print(json.dumps([{'name':p.name,'text':p.read_text(errors='replace')} for p in 
 results=[]
 for case in args['cases']:
  label=case['label'];assert re.fullmatch('[a-zA-Z0-9_.-]+',label)
- version=case.get('version','candidate');assert version in ['baseline','candidate','baseline-fixed','candidate-fixed']
+ version=case.get('version','candidate');assert version in ['baseline','candidate','baseline-fixed','candidate-fixed','candidate-v3']
  profile=case.get('profile',False);build=base+'/'+version+('/on-v2' if profile else '/off-v2')
  mode=case['mode'];assert mode in ['check','perf','profile']
  backend=case.get('backend','tilexr');assert backend in ['hccl','tilexr']
@@ -38,7 +38,7 @@ for case in args['cases']:
  env={'HCCL_SOCKET_IFNAME':'enp39s0f4v0','HCCL_OP_EXPANSION_MODE':'AI_CPU','HCCL_CONNECT_TIMEOUT':'120','HCCL_EXEC_TIMEOUT':'120','HCCL_WHITELIST_DISABLE':'1','TILEXR_COMM_ID':'10.255.4.84:29600','TILEXR_ENABLE_CREDIT_IPC':'1','TILEXR_ENABLE_SDMA':'1','TILEXR_UDMA_SHARED_QP_COUNT':'39','TILEXR_A5_NO_CREDIT':str(case.get('no_credit',1 if version.startswith('candidate') else 0))}
  if backend=='hccl':
   env={k:v for k,v in env.items() if not k.startswith('TILEXR_') and k!='HCCL_EXEC_TIMEOUT'}
- for key,name in [('magic_skip','VERIFY_MAGIC_SKIP'),('gap_us','VERIFY_CLOCK_GAP_US'),('period_us','VERIFY_CLOCK_PERIOD_US')]:
+ for key,name in [('overlap_copy','TILEXR_A5_OVERLAP_COPY'),('interleave','TILEXR_A5_INTERLEAVE'),('primary_1024','TILEXR_A5_PRIMARY_1024'),('magic_skip','VERIFY_MAGIC_SKIP'),('gap_us','VERIFY_CLOCK_GAP_US'),('period_us','VERIFY_CLOCK_PERIOD_US')]:
   if key in case:env[name]=str(case[key])
  if case.get('gap_us'):env['VERIFY_CLOCK_DIR']=outdir+'/clock'
  if profile:
@@ -54,7 +54,7 @@ for case in args['cases']:
    (planned/(str(ordinal)+'.json')).write_text(json.dumps(expected))
  exported=' '.join('-x '+shlex.quote(k+'='+v) for k,v in env.items())
  rounds=int(case.get('rounds',8));window=int(case.get('window',2))
- binary=build+('/alltoall_verify' if version.endswith('-fixed') else '/alltoall_verify-v3')
+ binary=build+('/alltoall_verify' if version not in ['baseline','candidate'] else '/alltoall_verify-v3')
  command='timeout --signal=TERM --kill-after=15 '+str(case.get('timeout',360))+' '+mpi+' '+exported+' '+base+'/rank_runner.sh '+outdir+' '+build+'/install/lib '+binary+' '+backend+' '+mode+' '+str(case.get('bytes',1073741824))+' '+str(rounds)+' '+str(window)+' '+str(case.get('delay_rank',-1))+' '+str(case.get('delay_ms',20))
  (evidence/(label+'-command.txt')).write_text(command)
  p=call(0,command,timeout=case.get('timeout',360)+30,label=label+'-run')

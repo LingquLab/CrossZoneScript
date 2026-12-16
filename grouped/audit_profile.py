@@ -2,7 +2,7 @@
 # 独立收集四机采样，用统一SDK核验预期参与者并按实际组划分网络/Ready/SDMA时间。
 from pathlib import Path
 from remote_preflight import ns,root
-import argparse,json,shlex,base64,tarfile,io,re,sys,subprocess,math,statistics,gc
+import argparse,json,shlex,base64,tarfile,io,re,sys,subprocess,math,statistics,gc,time,uuid
 a=argparse.ArgumentParser();a.add_argument('--args-file',type=Path,required=True);args=json.loads(a.parse_args().args_file.read_text())
 base='/cache/grouped-validation-d6ed91a6'
 source=root/'sources-v2/candidate-fixed'
@@ -63,8 +63,15 @@ for label in args['labels']:
    report=cap/'report'
    command=[sys.executable,'-m','tilexr_profiling','--mapping',str(mapping),'--manifest',str(manifest),'--output-dir',str(report),'--artifacts','perfetto','markdown','json']
    for p in records:command+=['--records',str(p)]
-   p=subprocess.run(command,env=dict(__import__('os').environ,PYTHONPATH=str(source/'tools/profiling/python')),capture_output=True,timeout=180)
-   (cap/'analysis-command.out').write_bytes(p.stdout);(cap/'analysis-command.err').write_bytes(p.stderr)
+   for attempt in range(3):
+    report=root/'profile-reports'/label/(str(ordinal)+'-'+uuid.uuid4().hex[:8])
+    report.parent.mkdir(parents=True,exist_ok=True)
+    command[command.index('--output-dir')+1]=str(report)
+    p=subprocess.run(command,env=dict(__import__('os').environ,PYTHONPATH=str(source/'tools/profiling/python')),capture_output=True,timeout=180)
+    (cap/('analysis-command-'+str(attempt)+'.out')).write_bytes(p.stdout);(cap/('analysis-command-'+str(attempt)+'.err')).write_bytes(p.stderr)
+    if p.returncode==0:break
+    if 'WinError 5' not in p.stderr.decode(errors='replace'):break
+    time.sleep(1)
    assert p.returncode==0,p.stderr.decode(errors='replace')[-1000:]
    analysis=json.loads((report/'analysis.json').read_text());prov=analysis['provenance'];comp=prov['completeness']
    assert prov['status']=='complete' and prov['health_status']=='complete',(prov['status'],prov['health_status'])
