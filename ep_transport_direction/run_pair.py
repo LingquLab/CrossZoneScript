@@ -35,17 +35,17 @@ with state_path.open('x',encoding='utf-8') as f:f.write(json.dumps(dict(phase='S
 started=time.monotonic();results=[]
 plans=[('urma',first,second),('mem',second,first),('urma',second,first),('mem',first,second)]
 for offset,(kind,sender,receiver) in enumerate(plans):
-    remaining=2100-(time.monotonic()-started)
-    if remaining<650:
+    remaining=2400-(time.monotonic()-started)
+    if remaining<900:
         results.append(dict(phase='PAIR_BUDGET_ENDED',transport=kind,sender=sender,receiver=receiver))
         break
     case=make_case(pair,kind,sender,receiver,base_ordinal+offset)
-    idle_budget=min(900,int(remaining)-650)
+    idle_budget=min(900,int(remaining)-900)
     source=case['controller'].replace('deadline = time.monotonic() + 900',
         'deadline = time.monotonic() + '+str(idle_budget))
     compile(source,case['name']+':bounded_controller','exec')
     state_path.write_text(json.dumps(dict(phase='RUNNING_CASE',current=case['name'],cases=results)),encoding='utf-8')
-    result=json.loads(run_jump('python3 -',input_data=source.encode(),timeout=idle_budget+650))
+    result=json.loads(run_jump('python3 -',input_data=source.encode(),timeout=idle_budget+850))
     case_destination=destination/case['name'];case_destination.mkdir(parents=True,exist_ok=True)
     (case_destination/'run.json').write_text(json.dumps(result,indent=2),encoding='utf-8')
     row={k:result[k] for k in ['run_id','phase','status','npu_started','performance_contended','error'] if k in result}
