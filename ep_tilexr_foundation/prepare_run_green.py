@@ -12,23 +12,8 @@ from auth import run_jump
 
 folder = Path(__file__).parent
 revision = '2affd6e8aa9e442d96bbd6bc5e13960eadfea4be'
-check = """import concurrent.futures,json,shlex,subprocess
-from pathlib import Path
-p=Path('/dev/shm/ep-mapping-controller-4abdd6b8-v1/result.json')
-assert p.exists(),'Prior mapping controller lacks a final receipt'
-r=json.loads(p.read_text())
-assert r['phase']=='FINISHED' and all(s.get('status')=='EXITED' for s in r['states'])
-assert len(r['cleanup'])==2 and all(s['owned_remaining']==0 for s in r['cleanup'])
-code="from pathlib import Path;import json;rows=[]\nfor p in Path('/proc').iterdir():\n if not p.name.isdigit():continue\n try:e=dict(v.split(b'=',1) for v in (p/'environ').read_bytes().split(b'\\0') if b'=' in v)\n except OSError:continue\n if e.get(b'TILEXR_TEST_RUN_ID') in [b'ep16-4abdd6b8-mapping-v1',b'ep32-4abdd6b8-urma-v1',b'ep32-4abdd6b8-urma-v2']:rows.append(int(p.name))\nprint(json.dumps(rows))"
-def inspect(i):
- x=subprocess.run(['ssh','-o','BatchMode=yes','-o','ConnectTimeout=5','root@7.248.102.'+str(57+i),'python3 -c '+shlex.quote(code)],capture_output=True,text=True,timeout=20)
- assert x.returncode==0
- assert not json.loads(x.stdout),'Prior owned processes remain'
- return dict(node=i,owned_remaining=0)
-with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:rows=list(pool.map(inspect,[0,1]))
-assert not Path('/dev/shm/ep-tilexr-foundation-controller-4abdd6b8-v1').exists(),'New controller already exists; do not replay'
-print(json.dumps(dict(prior_runs_closed=True,nodes=rows)))
-"""
+prior64 = base64.b64encode((folder / 'prior_node.py').read_bytes()).decode()
+check = "import concurrent.futures,json,shlex,subprocess\nfrom pathlib import Path\np=Path('/dev/shm/ep-mapping-controller-4abdd6b8-v1/result.json')\nassert p.exists(),'Prior mapping controller lacks a final receipt'\nr=json.loads(p.read_text())\nassert r['phase']=='FINISHED' and all(s.get('status')=='EXITED' for s in r['states'])\nassert len(r['cleanup'])==2 and all(s['owned_remaining']==0 for s in r['cleanup'])\nnode64=NODE64\ndef inspect(i):\n code='import base64;exec(base64.b64decode('+repr(node64)+'))'\n x=subprocess.run(['ssh','-o','BatchMode=yes','-o','ConnectTimeout=5','root@7.248.102.'+str(57+i),'python3 -c '+shlex.quote(code)],capture_output=True,text=True,timeout=20)\n assert x.returncode==0,'Prior ownership check failed on node '+str(i)\n row=json.loads(x.stdout);row['node']=i\n assert row['owned_remaining']==0\n return row\nwith concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:rows=list(pool.map(inspect,[0,1]))\nassert not Path('/dev/shm/ep-tilexr-foundation-controller-4abdd6b8-v1').exists(),'New controller already exists; do not replay'\nprint(json.dumps(dict(prior_runs_closed=True,nodes=rows)))\n".replace('NODE64',repr(prior64))
 prior=json.loads(run_jump('python3 -',input_data=check.encode(),timeout=40))
 assert prior['prior_runs_closed']
 clone = Path(tempfile.mkdtemp(prefix='mem-mapping-'))
