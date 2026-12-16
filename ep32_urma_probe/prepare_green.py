@@ -3,7 +3,6 @@ import base64
 import io
 import json
 from pathlib import Path
-import shlex
 import subprocess
 import sys
 import tarfile
@@ -14,6 +13,13 @@ from auth import run_jump
 
 revision = '75e09b844c59f304e5becfd04eda1f6b29910449'
 folder = Path(__file__).parent
+check = '''import json
+from pathlib import Path
+p=Path('/dev/shm/ep32-urma-prepare-4abdd6b8-v1')
+print(json.dumps(dict(stage_exists=p.exists(),result_exists=(p/'result.json').exists())))
+'''
+prior = json.loads(run_jump('python3 -', input_data=check.encode(), timeout=30))
+assert not prior['stage_exists'], 'Prior preparation state exists; inspect saved receipts before retry'
 clone = Path(tempfile.mkdtemp(prefix='ep32-urma-'))
 r = subprocess.run(['git', '-c', 'core.autocrlf=false', 'clone', '--depth', '1', '--branch',
                     'feat/ep32-mem-destination-probe',
@@ -28,11 +34,13 @@ with tarfile.open(fileobj=io.BytesIO(archive)) as source:
 remote = (folder / 'prepare_jump.py').read_text().replace(
     '__NODE64__', base64.b64encode((folder / 'prepare_node.py').read_bytes()).decode()).replace(
     '__REVISION__', revision)
+# Keep the SSH command short: Windows Git SSH can truncate long quoted argv.
+# The public archive and remote script both travel on standard input.
+assert remote.count('source = sys.stdin.buffer.read()') == 1
+remote = remote.replace('source = sys.stdin.buffer.read()',
+                        'source = base64.b64decode(' + repr(base64.b64encode(archive).decode()) + ')')
 compile(remote, 'prepare_jump', 'exec')
-wrapper = 'import base64;exec(base64.b64decode(' + repr(base64.b64encode(remote.encode()).decode()) + '))'
-command = 'python3 -c ' + shlex.quote(wrapper)
-assert len(command) < 24000
-record = json.loads(run_jump(command, input_data=archive, timeout=880))
+record = json.loads(run_jump('python3 -', input_data=remote.encode(), timeout=880))
 destination = Path('D:/project/moegaMoePod/benchMark测试/ep32-urmaprobe-20261216')
 destination.mkdir(parents=True, exist_ok=True)
 (destination / 'prepare.json').write_text(json.dumps(record, indent=2), encoding='utf-8')
