@@ -95,19 +95,48 @@ fi
 rm -f "$WORK/deep_gemm"
 ln -s "$DG_ROOT/deep_gemm" "$WORK/deep_gemm"
 
+cat > "$WORK/build_kernels.py" <<'PYEOF'
+import pathlib, sys
+sys.path.insert(0, "/share/mte-order-32p-crosspod/tests")
+sys.path.insert(0, "/share/mte-order-32p-crosspod")
+import mte_order as m
+for name, src in [("bin_order", "mte_order.asc"), ("bin_incast", "mte_incast.asc")]:
+    d = pathlib.Path("/share/mte-order-32p-crosspod") / name
+    d.mkdir(parents=True, exist_ok=True)
+    out = m.build(d, "/share/mte-order-32p-crosspod/tests/" + src)
+    print("BUILT:", out, out.stat().st_size)
+PYEOF
+
+cat > "$WORK/node_launch.sh" <<'SHEOF'
+#!/usr/bin/env bash
+set -euo pipefail
+idx="$1"
+label="$2"
+bin_path="$3"
+master_addr="$4"
+mport="$5"
+run_tag="$6"
+shift 6
+source /usr/local/Ascend/cann-9.3.0.P257/set_env.sh
+export PATH=/usr/local/python3.12.13/bin:$PATH
+cd /share/mte-order-32p-crosspod/tests
+export PYTHONPATH="/share/mte-order-32p-crosspod:${PYTHONPATH:-}" PYTHONDONTWRITEBYTECODE=1
+work="/dev/shm/${run_tag}_${label}_n${idx}"
+mkdir -p "$work/log" "$work/cache"
+export TMPDIR="$work" ASCEND_PROCESS_LOG_PATH="$work/log" DG_JIT_CACHE_DIR="$work/cache"
+IFACE=$(ip -o -4 addr show | awk '/7\.248\.102\./ {print $2; exit}' | sed 's/@.*//')
+echo "[node${idx}] IFACE=${IFACE}"
+export HCCL_SOCKET_IFNAME="=${IFACE}" HCCL_HOST_SOCKET_PORT_RANGE=auto GLOO_SOCKET_IFNAME="${IFACE}"
+export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 OMP_NUM_THREADS=1
+export MTE_BINARY="$bin_path"
+timeout -k 12 200 python3 -m torch.distributed.run --nnodes 4 --nproc-per-node 8 \
+  --node-rank "$idx" --master-addr "$master_addr" --master-port "$mport" "$@"
+SHEOF
+chmod +x "$WORK/node_launch.sh"
+
 echo "=== STEP 3: PRE-BUILD BOTH KERNELS ON ${NODES[0]} ==="
 ssh -n -o BatchMode=yes -o StrictHostKeyChecking=no -p 22 root@"${NODES[0]}" \
-  "docker exec $CONTAINER bash -c '
-    set -euo pipefail
-    source /usr/local/Ascend/cann-9.3.0.P257/set_env.sh
-    export PATH=/usr/local/python3.12.13/bin:\$PATH
-    export PYTHONPATH=$WORK:\${PYTHONPATH:-}
-    cd $WORK/tests
-    mkdir -p $WORK/bin_order $WORK/bin_incast
-    python3 -c \"import mte_order as m; m.build(m.Path('$WORK/bin_order'))\"
-    python3 -c \"import mte_order as m; m.build(m.Path('$WORK/bin_incast'), 'mte_incast.asc')\"
-    ls -la $WORK/bin_order/probe.o $WORK/bin_incast/probe.o
-  '"
+  "docker exec $CONTAINER bash -c 'source /usr/local/Ascend/cann-9.3.0.P257/set_env.sh && export PATH=/usr/local/python3.12.13/bin:\$PATH && python3 $WORK/build_kernels.py'"
 
 RUN_TAG="mte32_$(date +%s)"
 
@@ -115,7 +144,7 @@ run_32p() {
   local label="$1"
   local bin_path="$2"
   local mport="$3"
-  local cmd_args="$4"
+  shift 3
   echo "============================================================"
   echo "=== RUN $label (NODES=${NODES[*]}, MASTER=$MASTER_ADDR:$mport) ==="
   echo "============================================================"
@@ -123,24 +152,8 @@ run_32p() {
   for idx in 0 1 2 3; do
     local ip="${NODES[$idx]}"
     ssh -n -o BatchMode=yes -o StrictHostKeyChecking=no -p 22 root@"$ip" \
-      "docker exec $CONTAINER bash -c '
-        set -euo pipefail
-        source /usr/local/Ascend/cann-9.3.0.P257/set_env.sh
-        export PATH=/usr/local/python3.12.13/bin:\$PATH
-        cd $WORK/tests
-        export PYTHONPATH=$WORK:\${PYTHONPATH:-} PYTHONDONTWRITEBYTECODE=1
-        work=/dev/shm/${RUN_TAG}_${label}_n${idx}
-        mkdir -p \$work/log \$work/cache
-        export TMPDIR=\$work ASCEND_PROCESS_LOG_PATH=\$work/log DG_JIT_CACHE_DIR=\$work/cache
-        IFACE=\$(ip -o -4 addr show | awk \"/7\\.248\\.102\\./ {print \\\$2; exit}\" | sed \"s/@.*//\")
-        echo \"[node$idx $ip] IFACE=\$IFACE\"
-        export HCCL_SOCKET_IFNAME=\"=\$IFACE\" HCCL_HOST_SOCKET_PORT_RANGE=auto GLOO_SOCKET_IFNAME=\"\$IFACE\"
-        export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 OMP_NUM_THREADS=1
-        export MTE_BINARY=$bin_path
-        timeout -k 12 200 python3 -m torch.distributed.run --nnodes 4 --nproc-per-node 8 \
-          --node-rank $idx --master-addr $MASTER_ADDR --master-port $mport \
-          $cmd_args
-      '" > "/tmp/${RUN_TAG}_${label}_n${idx}.log" 2>&1 &
+      "docker exec $CONTAINER bash $WORK/node_launch.sh $idx $label $bin_path $MASTER_ADDR $mport $RUN_TAG $*" \
+      > "/tmp/${RUN_TAG}_${label}_n${idx}.log" 2>&1 &
     pids+=($!)
   done
   local any_fail=0
@@ -150,7 +163,7 @@ run_32p() {
     echo "--- $label node$idx (${NODES[$idx]}) rc=$rc ---"
     if [ "$rc" -ne 0 ]; then
       any_fail=1
-      tail -n 60 "/tmp/${RUN_TAG}_${label}_n${idx}.log"
+      grep -E 'IFACE=|MTE UBMEM|pair=|incomplete|bad_rows|FAIL|ERROR|Exception|Traceback|RuntimeError' "/tmp/${RUN_TAG}_${label}_n${idx}.log" | head -n 80 || tail -n 50 "/tmp/${RUN_TAG}_${label}_n${idx}.log"
     else
       grep -E 'IFACE=|MTE UBMEM|pair=|incomplete|bad_rows|FAIL|ERROR' "/tmp/${RUN_TAG}_${label}_n${idx}.log" || tail -n 30 "/tmp/${RUN_TAG}_${label}_n${idx}.log"
     fi
@@ -163,8 +176,8 @@ run_32p() {
 
 FAIL_ORDER=0
 FAIL_INCAST=0
-run_32p "mte_order" "$WORK/bin_order/probe.o" 29531 "mte_order.py --lanes 16 --rounds 512 --modes C1 FAN1 FAN8 FAN16" || FAIL_ORDER=$?
-run_32p "mte_incast" "$WORK/bin_incast/probe.o" 29532 "mte_incast.py" || FAIL_INCAST=$?
+run_32p "mte_order" "$WORK/bin_order/probe.o" 29531 mte_order.py --lanes 16 --rounds 512 --modes C1 FAN1 FAN8 FAN16 || FAIL_ORDER=$?
+run_32p "mte_incast" "$WORK/bin_incast/probe.o" 29532 mte_incast.py || FAIL_INCAST=$?
 echo "=== SUMMARY: FAIL_ORDER=$FAIL_ORDER FAIL_INCAST=$FAIL_INCAST ==="
 """
 
