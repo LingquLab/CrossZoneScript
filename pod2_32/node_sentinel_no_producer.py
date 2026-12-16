@@ -12,7 +12,7 @@ import sys
 ROOT=Path('/home/cyj/combine32-compare')
 SOURCE=ROOT/'tilexr-reduce1216'
 PIN='c6b9053535e338f7173e74f3f0a4aa84900bfc06'
-FOLDER=ROOT/'tilexr1216/correctness/no-producer-v1'
+FOLDER=ROOT/'tilexr1216/correctness/no-producer-v2'
 
 
 def compile_probe():
@@ -61,39 +61,49 @@ def run_inside(device):
     acl('aclrtBinaryGetFunction',binary,b'sentinel_no_producer',ct.byref(kernel))
     acl('aclrtCreateStream',ct.byref(stream))
     class Args(ct.Structure):
-        _fields_=[('banks',ct.c_void_p),('status',ct.c_void_p),('bank',ct.c_uint32)]
+        _fields_=[('banks',ct.c_void_p),('status',ct.c_void_p),('bank',ct.c_uint32),('mode',ct.c_uint32)]
     rows=[]
     try:
-        for bank in (0,1):
-            banks=torch.empty((2,7,256,5120),dtype=torch.int16,device='npu')
+        banks=torch.empty((2,7,256,5120),dtype=torch.int16,device='npu')
+        status=torch.zeros(512*128+3,dtype=torch.int32,device='npu')
+        bank=0
+        cases=[(repeat,mode) for repeat,order in enumerate(((-1,0,1),(1,0,-1),(-1,1,0))) for mode in order]
+        for repeat,mode in cases:
+            status.zero_();torch.npu.synchronize()
             # 与原域桥相同，先aclrtMemset零，再执行Torch fill_及原来的全量校验。
             size=banks.numel()*banks.element_size()
             acl('aclrtMemset',banks.data_ptr(),size,0,size)
             banks.fill_(0x7fc0)
             initial_all_sentinel=bool((banks==0x7fc0).all().item())
             assert initial_all_sentinel
-            status=torch.zeros(256*128+2,dtype=torch.int32,device='npu')
             torch.npu.synchronize()
-            args=Args(banks.data_ptr(),status.data_ptr(),bank)
-            acl('aclrtLaunchKernelWithHostArgs',kernel,1,stream,None,ct.byref(args),ct.sizeof(args),None,0)
-            acl('aclrtSynchronizeStream',stream)
+            if mode>=0:
+                args=Args(banks.data_ptr(),status.data_ptr(),bank,mode)
+                acl('aclrtLaunchKernelWithHostArgs',kernel,1,stream,None,ct.byref(args),ct.sizeof(args),None,0)
+                acl('aclrtSynchronizeStream',stream)
             values=status.cpu().tolist()
-            assert values[256*128+1]==0x53504e50,'NO_PRODUCER_KERNEL_COMPLETION_MARKER_MISSING'
-            false_tokens=[token for token in range(256) if values[token*128]!=0]
+            if mode>=0:assert values[512*128+1]==0x53504e50,'NO_PRODUCER_KERNEL_COMPLETION_MARKER_MISSING'
+            false_tokens=[token for token in range(512) if values[token*128]!=0]
             samples=[]
             for token in false_tokens[:4]:
                 ready=values[token*128]
                 slots=[dict(slot=slot,samples=values[token*128+1+slot*20:token*128+1+(slot+1)*20]) for slot in range(6) if ready&(1<<slot)]
-                samples.append(dict(token=token,ready=ready,slots=slots[:2]))
+                samples.append(dict(pass_index=token//256,token=token%256,ready=ready,slots=slots[:2]))
             after=banks[bank,:6,:,255::256].cpu()
             wrong=int((after!=0x7fc0).sum());zeros=int((after==0).sum())
             row=dict(stage='NO_PRODUCER_SCENARIO',bank=bank,initial_all_sentinel=True,
                 source_revision=PIN,tokens=256,topk=6,hidden=5120,producers=0,
+                repeat=repeat,mode={-1:'NO_PROBE',0:'NOTALLOC_DROP',1:'NORMAL_FIRST_VICTIM'}[mode],
                 false_ready_tokens=len(false_tokens),false_ready_routes=sum(values[token*128].bit_count() for token in false_tokens),
                 post_probe_tail_non_sentinel=wrong,post_probe_tail_zero=zeros,samples=samples,
-                notalloc_drop_enum=values[256*128],probe_expected_ready=0)
+                passes=[dict(pass_index=index,
+                    false_ready_tokens=sum(values[(index*256+token)*128]!=0 for token in range(256)),
+                    sampled_zero_tails=sum(values[(index*256+token)*128+122] for token in range(256)),
+                    sampled_non_sentinel_tails=sum(values[(index*256+token)*128+123] for token in range(256))) for index in range(2)] if mode>=0 else [],
+                notalloc_drop_enum=values[512*128] if mode>=0 else None,
+                normal_first_victim_enum=values[512*128+2] if mode>=0 else None,probe_expected_ready=0)
             rows.append(row);print(json.dumps(row),flush=True)
-            del banks,status
+        del banks,status
     finally:
         acl('aclrtDestroyStream',stream);acl('aclrtBinaryUnLoad',binary)
     (FOLDER/'scenarios.json').write_text(json.dumps(rows,indent=2))
@@ -123,7 +133,7 @@ def run_host(device):
         raise RuntimeError('NO_PRODUCER_RUN_FAILED_'+json.dumps(selected[-3:]))
     rows=[json.loads(line) for line in text.splitlines() if line.startswith('{')]
     scenarios=[row for row in rows if row.get('stage')=='NO_PRODUCER_SCENARIO']
-    assert len(scenarios)==2
+    assert len(scenarios)==9
     assert not any('/home/cyj/verified32-sentinel/.image-run.' in line for line in Path('/proc/self/mountinfo').read_text().splitlines())
     receipt=dict(stage='NO_PRODUCER_RESULTS',device=device,source_revision=PIN,scenarios=scenarios,
         false_readiness_without_producer=any(row['false_ready_tokens'] for row in scenarios),temporary_mounts=0,

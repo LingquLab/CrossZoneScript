@@ -30,7 +30,7 @@ if selected is None:
  print(json.dumps(dict(stage='NO_PRODUCER_WAITING_FOR_ONE_IDLE_DEVICE',nodes=states,performance='PAUSED')),flush=True)
  raise SystemExit(0)
 node,device=selected
-source='import pathlib,subprocess as sp,sys\\nroot=pathlib.Path("/home/cyj/combine32-compare/tilexr1216/correctness/no-producer-v1")\\nroot.mkdir(parents=True,exist_ok=True)\\nfiles='+repr(files)+'\\n'
+source='import pathlib,subprocess as sp,sys\\nroot=pathlib.Path("/home/cyj/combine32-compare/tilexr1216/correctness/no-producer-v2")\\nroot.mkdir(parents=True,exist_ok=True)\\nfiles='+repr(files)+'\\n'
 source+='for name,text in files.items():\\n path=root/name\\n if path.exists():assert path.read_text()==text,"EXISTING_NO_PRODUCER_RECIPE_DIFFERS"\\n else:path.write_text(text)\\n'
 source+='raise SystemExit(sp.run([sys.executable,str(root/"node_sentinel_no_producer.py"),"--device",'+repr(str(device))+'],timeout=650).returncode)\\n'
 result=sp.run(['ssh',*opts,'root@7.248.102.'+str(node),'python3 -c '+shlex.quote('import sys;exec(sys.stdin.read())')],input=source,capture_output=True,text=True,timeout=680)
@@ -53,7 +53,7 @@ print(json.dumps(dict(node=node,**rows[0])),flush=True)
         return result.returncode
     assert len(rows)==1
     if rows[0]['stage']=='NO_PRODUCER_RESULTS':
-        (OUTPUT/'no-producer-results.json').write_text(json.dumps(rows[0],indent=2),encoding='utf-8')
+        (OUTPUT/'no-producer-controls-results.json').write_text(json.dumps(rows[0],indent=2),encoding='utf-8')
     return 0
 
 
