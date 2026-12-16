@@ -44,10 +44,12 @@ def read_lanes(path, metadata):
     return result
 
 
-def capture(folder, raw, pin, world, label):
+def capture(folder, raw, pin, world, label, source_variant=None):
     ranks, config = native_trace.case_info(folder, world_size=world)
     assert config['bs'] == 256 and config['backend'] == 'mte'
-    variant = config['variant']
+    variant = source_variant or config['variant']
+    assert (variant == 'original') == (config['variant'] == 'original')
+    config['variant'] = variant
     saved = json.loads((raw/'meta'/(variant+'-build-source.json')).read_text())
     assert saved['original_revision'] == pin
     names = json.loads((raw/'meta'/('phase-names-'+variant+'.json')).read_text())
@@ -135,7 +137,7 @@ def analyze(case):
             row.update(push_end_us=sender['end_us'], push_span_us=sender['span_us'],
                 push_active_us=sender['active_us'], push_to_first_reduce_us=(first-sender['end'])/1000,
                 after_own_and_required_issue_us=(aligned_first-max(required_issue,sender['end']+case['alignment'][rank]['offset_cycles']))/1000)
-        if case['variant'] == 'sentinel':
+        if case['variant'] != 'original':
             expected_drains = 1 if case['revision'] == OLD else 2
             assert len(drains) == expected_drains and drains[-1][0] >= last
             row.update(exit_drain_us=(drains[-1][1]-drains[-1][0])/1000,
