@@ -262,7 +262,16 @@ if __name__=='__main__':
         while frame is not None:
             frames.append(dict(file=Path(frame.tb_frame.f_code.co_filename).name,
                 function=frame.tb_frame.f_code.co_name,line=frame.tb_lineno))
+            last_frame=frame.tb_frame
             frame=frame.tb_next
+        facts={key:last_frame.f_locals[key] for key in ('label','rank','aiv','variant','pin','world','bs',
+            'count','records','block','expert','source_row','rank_records','warmups','measured')
+            if key in last_frame.f_locals and isinstance(last_frame.f_locals[key],(str,int,float,bool))}
+        for key in ('reduce','drains','rows','issues','folders','references','posts'):
+            value=last_frame.f_locals.get(key)
+            if isinstance(value,(list,tuple,set,dict)):facts[key+'_count']=len(value)
+        meta=last_frame.f_locals.get('meta')
+        if isinstance(meta,dict):facts['meta']={key:meta.get(key) for key in ('complete','dropped','records','shape')}
         print('CACHEFIX_PROFILE_ANALYSIS_ERROR '+json.dumps(dict(error=type(error).__name__,
-            detail=str(error)[:450],frames=frames[-5:]),separators=(',',':')),file=sys.stderr)
+            detail=str(error)[:450],frames=frames[-5:],facts=facts),separators=(',',':')),file=sys.stderr)
         raise SystemExit(1)
