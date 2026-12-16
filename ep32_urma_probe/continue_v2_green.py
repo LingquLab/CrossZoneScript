@@ -40,10 +40,19 @@ remote = '''import base64,concurrent.futures,json,shlex,subprocess
 from pathlib import Path
 node64=NODE64
 payload=PAYLOAD
+def prior_state(i):
+ probe="import json;from pathlib import Path;p=Path('/dev/shm/ep32-urmaprobe-4abdd6b8-v2-node"+str(i)+"');print(json.dumps(dict(node="+str(i)+",stage_exists=p.exists())))"
+ command='docker exec deepep_test /usr/local/python3.12.13/bin/python3 -c '+shlex.quote(probe)
+ r=subprocess.run(['ssh','-o','BatchMode=yes','-o','ConnectTimeout=5','root@7.248.102.'+str(57+i),command],capture_output=True,text=True,timeout=20)
+ assert r.returncode==0,'Cannot verify prior preparation state on node '+str(i)
+ return json.loads(r.stdout)
+with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+ prior=list(pool.map(prior_state,range(4)))
+assert all(not row['stage_exists'] for row in prior),'Existing v2 preparation state: '+json.dumps(prior)
 def prepare(i):
  code='import base64;exec(base64.b64decode('+repr(node64)+'))'
  command='docker exec -i deepep_test /usr/local/python3.12.13/bin/python3 -c '+shlex.quote(code)+' '+str(i)
- r=subprocess.run(['ssh','-o','BatchMode=yes','-o','ConnectTimeout=5','root@7.248.102.'+str(57+i),command],input=payload.encode(),capture_output=True,text=True,timeout=100)
+ r=subprocess.run(['ssh','-o','BatchMode=yes','-o','ConnectTimeout=5','root@7.248.102.'+str(57+i),command],input=payload,capture_output=True,text=True,timeout=100)
  assert r.stdout.strip(),'No startup preparation receipt on node '+str(i)
  row=json.loads(r.stdout);row['remote_exit']=r.returncode
  return row
