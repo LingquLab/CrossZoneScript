@@ -33,6 +33,7 @@ def worker(i):
  procs=j.pop('processes'); j['active_test_processes']=[x for x in procs['out'].splitlines() if any(k in x.lower() for k in ['alltoall','collective','mpirun','orted','hccl'])]
  j['rank_node']=i
  return j
-with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:rows=list(pool.map(worker,range(4)))
-print(json.dumps(rows,ensure_ascii=True))
-if any(j.get('status') in ['failed','invalid_output'] for j in rows):sys.exit(2)
+if __name__=='__main__':
+ with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:rows=list(pool.map(worker,range(4)))
+ print(json.dumps(rows,ensure_ascii=True))
+ if any(j.get('status') in ['failed','invalid_output'] for j in rows):sys.exit(2)
