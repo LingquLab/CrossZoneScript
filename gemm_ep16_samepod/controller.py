@@ -12,6 +12,7 @@ prepared = json.loads((stage / "prepared.json").read_text())
 keys = ["host", "port", "container", "root", "python", "sdk_env", "ready16", "ready32", "compiler_environment", "pod", "revision"]
 available = [{k: row[k] for k in keys if k in row} for row in prepared["nodes"]]
 available = [n for n in available if n["ready16"]]
+available = [n for n in available if n['pod'] in __ALLOWED_PODS__]
 assert len(available) >= 2
 assert any(sum(n["pod"] == pod for n in available) >= 2 for pod in ["pod1", "pod2"])
 helper_template = base64.b64decode("__HELPER64__").decode()

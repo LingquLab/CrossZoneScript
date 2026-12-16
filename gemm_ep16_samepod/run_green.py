@@ -9,6 +9,7 @@ folder = Path(__file__).parent
 sys.path.insert(0,str(folder.parent/'ep16_smoke'))
 from auth import run_jump
 ATTEMPT = 1
+ALLOWED_PODS = ['pod1', 'pod2']
 
 base = Path('D:/project/moegaMoePod/benchMark测试/gemm-ep16-samepod-20261216')
 prepared = json.loads((base/'prepared-v1.json').read_text(encoding='utf-8'))
@@ -23,6 +24,7 @@ assert controller.count(helper_assignment)==controller.count(supervisor_assignme
 controller = controller.replace(helper_assignment,'helper_template = base64.b64decode('+repr(base64.b64encode(helper.encode()).decode())+').decode()')
 controller = controller.replace(supervisor_assignment,'supervisor64 = '+repr(base64.b64encode(supervisor.encode()).decode()))
 controller = controller.replace('__ATTEMPT__',str(ATTEMPT)).replace('__ALLOW16__','True')
+controller = controller.replace('__ALLOWED_PODS__',repr(ALLOWED_PODS))
 compile(controller,'gemm-samepod-controller','exec')
 result = json.loads(run_jump('python3 -',input_data=controller.encode(),timeout=1700))
 output = base/('run-v%d'%ATTEMPT)
