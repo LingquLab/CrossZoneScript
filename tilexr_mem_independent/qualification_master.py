@@ -40,7 +40,7 @@ def mpi(phase,timeout):
 if action=='prepare':
     hostroot.mkdir(exist_ok=False)
     launcher='''#!/usr/bin/python3
-import os,sys,shlex,json
+import os,sys,shlex,json,socket
 from pathlib import Path
 config=CONFIG
 args=sys.argv[1:]
@@ -54,6 +54,14 @@ assert rest,'Missing Hydra proxy command'
 # Hydra may quote the executable, or supply the entire remote command as one argument.
 rest=shlex.split(rest[0])+rest[1:]
 assert rest and rest[0]=='/usr/local/mpi/bin/hydra_pmi_proxy','Only the configured Hydra proxy launch is allowed'
+assert '--control-port' in rest,'Missing Hydra control endpoint'
+endpoint_index=rest.index('--control-port')+1
+assert endpoint_index<len(rest),'Missing Hydra control endpoint value'
+advertised,port=rest[endpoint_index].rsplit(':',1)
+coordinator=config.get('coordinator',config['nodes'][0])['host']
+assert advertised in {socket.gethostname(),coordinator},'Unexpected MPI coordinator'
+assert port.isdigit() and 52800<=int(port)<=52831,'Unexpected MPI control port'
+rest[endpoint_index]=coordinator+':'+port
 proxy=config['root']+'/qualification/mpi/bin/hydra_pmi_proxy'
 command='export LD_LIBRARY_PATH='+shlex.quote(config['root']+'/qualification/mpi/lib')+':${LD_LIBRARY_PATH:-}; exec '+shlex.join([proxy]+rest[1:])
 remote=shlex.join(['docker','exec','-i','-e','TILEXR_TEST_RUN_ID='+config['run_id'],'-e','MEGAMOE_TEST_ROOT='+config['root'],
