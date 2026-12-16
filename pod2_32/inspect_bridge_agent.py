@@ -6,18 +6,18 @@ from pathlib import Path
 import re
 import shutil
 import subprocess as sp
+import sys
 
 SESSION = 'afead24b-6c40-4fa6-9445-79f964d565a1'
 
 
 def package_root():
-    for path in Path(__file__).resolve().parents:
-        if (path/'cross_zone/__init__.py').is_file():return path
-    cache=Path('C:/Users/c00838614/.codex/plugins/cache/lingqulab/cross-zone-development')
     # 当前 EXEC 位于 Bridge 的 .state 子树，版本取该子树所属包，禁止挑选最新安装版本。
-    current=Path.cwd().resolve()
-    for path in current.parents:
-        if path.parent==cache and (path/'cross_zone/__init__.py').is_file():return path
+    entries=[Path(globals().get('__file__',sys.argv[0])),Path(sys.argv[0]),Path.cwd()]
+    for entry in entries:
+        current=entry.resolve()
+        for path in (current,*current.parents):
+            if (path/'cross_zone/__init__.py').is_file():return path
     raise RuntimeError('ACTIVE_BRIDGE_PACKAGE_ROOT_NOT_FOUND')
 
 
