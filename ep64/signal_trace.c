@@ -29,9 +29,70 @@ static char *number(char *p, long n) {
     return p;
 }
 
+static ssize_t process_file(pid_t pid, const char *leaf, char *data, size_t capacity) {
+    char path[80];
+    char *p = text(path, "/proc/"); p = number(p, pid); *p++ = '/'; p = text(p, leaf); *p = 0;
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return -1;
+    ssize_t length = read(fd, data, capacity); close(fd); return length;
+}
+
+static pid_t parent_of(pid_t pid) {
+    char status[4096];
+    ssize_t length = process_file(pid, "status", status, sizeof(status));
+    for (ssize_t i = 0; i + 5 < length; ++i) {
+        if ((i == 0 || status[i - 1] == '\n') && status[i] == 'P' && status[i + 1] == 'P' &&
+            status[i + 2] == 'i' && status[i + 3] == 'd' && status[i + 4] == ':') {
+            i += 5; while (i < length && (status[i] == ' ' || status[i] == '\t')) ++i;
+            pid_t value = 0;
+            while (i < length && status[i] >= '0' && status[i] <= '9') value = value * 10 + status[i++] - '0';
+            return value;
+        }
+    }
+    return 0;
+}
+
+static int contains(const char *data, ssize_t length, const char *needle) {
+    for (ssize_t i = 0; i < length; ++i) {
+        ssize_t j = 0;
+        while (needle[j] && i + j < length && data[i + j] == needle[j]) ++j;
+        if (!needle[j]) return 1;
+    }
+    return 0;
+}
+
+static char *metadata(char *p, pid_t pid, const char *prefix) {
+    char data[4096];
+    ssize_t length = process_file(pid, "comm", data, sizeof(data));
+    if (length > 0) {
+        p = text(p, ",\""); p = text(p, prefix); p = text(p, "_comm\":\"");
+        for (ssize_t i = 0; i < length && i < 63 && data[i] != '\n'; ++i) {
+            char c = data[i];
+            *p++ = ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '.') ? c : '_';
+        }
+        *p++ = '"';
+    }
+    length = process_file(pid, "cmdline", data, sizeof(data));
+    if (length <= 0) return p;
+    const char *needles[] = {"ython", "torch", "isheng", "runc", "codex-pr3", "recv-v5", "cleanup", "watchdog", "ab491237-747d-4c36-8dbd-ead9213f0d5d"};
+    const char *labels[] = {"python_fragment", "torch", "bisheng_fragment", "runc", "task_root_fragment", "recv_v5", "cleanup", "watchdog", "current_session"};
+    p = text(p, ",\""); p = text(p, prefix); p = text(p, "_argument_markers\":[");
+    int comma = 0;
+    for (size_t i = 0; i < sizeof(needles) / sizeof(needles[0]); ++i) {
+        if (!contains(data, length, needles[i])) continue;
+        if (comma) *p++ = ',';
+        *p++ = '"'; p = text(p, labels[i]); *p++ = '"'; comma = 1;
+    }
+    *p++ = ']';
+    p = text(p, ",\""); p = text(p, prefix); p = text(p, "_argument_scan_limited\":");
+    p = text(p, length == (ssize_t)sizeof(data) ? "true" : "false");
+    return p;
+}
+
 /* Only async-signal-safe operations are used here and in the SIGTERM handler. */
 static void record(const char *receiver, pid_t target, const siginfo_t *info) {
-    char row[512], path[64], comm[64];
+    char row[2048];
     char *p = text(row, "{\"receiver\":\"");
     p = text(p, receiver); p = text(p, "\",\"target_pid\":"); p = number(p, target);
     p = text(p, ",\"sender_pid\":"); p = number(p, info->si_pid);
@@ -39,20 +100,12 @@ static void record(const char *receiver, pid_t target, const siginfo_t *info) {
     p = text(p, ",\"signal\":"); p = number(p, info->si_signo);
     p = text(p, ",\"sender_code\":"); p = number(p, info->si_code);
     if (info->si_pid > 0) {
-        char *q = text(path, "/proc/"); q = number(q, info->si_pid); q = text(q, "/comm"); *q = 0;
-        int fd = open(path, O_RDONLY | O_CLOEXEC);
-        if (fd >= 0) {
-            ssize_t length = read(fd, comm, sizeof(comm) - 1); close(fd);
-            if (length > 0) {
-                p = text(p, ",\"sender_comm\":\"");
-                for (ssize_t i = 0; i < length && comm[i] != '\n'; ++i) {
-                    char c = comm[i];
-                    *p++ = ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
-                        (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '.') ? c : '_';
-                }
-                *p++ = '"';
-            }
-        }
+        pid_t parent = parent_of(info->si_pid), grandparent = parent > 0 ? parent_of(parent) : 0;
+        p = text(p, ",\"sender_ppid\":"); p = number(p, parent);
+        p = metadata(p, info->si_pid, "sender");
+        if (parent > 0) p = metadata(p, parent, "parent");
+        p = text(p, ",\"sender_grandparent_pid\":"); p = number(p, grandparent);
+        if (grandparent > 0) p = metadata(p, grandparent, "grandparent");
     }
     p = text(p, "}\n");
     ssize_t ignored = write(log_fd, row, (size_t)(p - row));

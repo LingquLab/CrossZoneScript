@@ -9,7 +9,7 @@ import shutil
 import subprocess
 
 
-HOST_DIRECTORY = '/tmp/pr3-recv-v5-host-signal01-20261216'
+HOST_DIRECTORY = '/tmp/pr3-recv-v5-host-signal02-20261216'
 
 
 def main():
