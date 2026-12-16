@@ -6,7 +6,8 @@ torchrun --nnodes=2 --nproc-per-node=1 --node-rank=$NODE_RANK \
   --master-addr=$MASTER_ADDR --master-port=29500 tests/mte_order.py --lanes 16 --rounds 32
 A2: MTE3->S + DSB, scalar Ready. A3: PIPE_ALL, scalar Ready.
 A4: PIPE_ALL, MTE3 Ready (128B). B2/C1: separate publisher after a local
-MTE3 store/atomic increment. Each pair has its own counter, no fan-in.
+MTE3 store/atomic increment. FAN1/FAN8/FAN16: one shared local Atomic Add counter and one publisher per
+sending rank. --rounds counts rows per lane and must divide into whole batches.
 """
 import argparse
 import ctypes as C
@@ -16,7 +17,8 @@ import subprocess
 import tempfile
 from datetime import timedelta
 
-MODES = ('A2', 'A3', 'A4', 'B2', 'C1')
+BASE = ('A2', 'A3', 'A4', 'B2', 'C1')
+MODES = BASE + ('FAN1', 'FAN8', 'FAN16')
 WORDS = 7168 // 4
 
 
@@ -100,7 +102,7 @@ def run(opts, binary):
         dist.barrier(group=host_group)
         comm = dist.group.WORLD._get_backend(torch.device('npu')).get_hccl_comm_name(rank)
         n, rounds = opts.lanes, opts.rounds
-        stride = n * (7168 + 3 * 512)
+        stride = n * (7168 * 16 + 3 * 512)
         # Disjoint workspaces avoid delayed traffic from a previous mode.
         buf = _C.SymmBuffer(rank, world, comm, len(MODES) * stride)
         buf.buffer.zero_()
@@ -114,6 +116,8 @@ def run(opts, binary):
         for mode in opts.modes:
             number = MODES.index(mode)
             blocks = 2 * n if role == 0 and mode in ('B2', 'C1') else n
+            if mode.startswith("FAN") and role == 0:
+                blocks = n + 1
             completed = torch.full((blocks, 128), -1, dtype=torch.int32, device='npu')
             if role == 1:
                 rows.zero_()
@@ -149,10 +153,12 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('--lanes', type=int, default=16)
     parser.add_argument('--rounds', type=int, default=32)
-    parser.add_argument('--modes', nargs='+', choices=MODES, default=MODES)
+    parser.add_argument('--modes', nargs='+', choices=MODES, default=BASE)
     opts = parser.parse_args()
     if not 1 <= opts.lanes <= 32 or not 1 <= opts.rounds <= 1024:
         parser.error('use 1..32 lanes and 1..1024 rounds')
+    if any(opts.rounds % int(m[3:]) for m in opts.modes if m.startswith("FAN")):
+        parser.error("rounds must be divisible by each batch size")
     if len(set(opts.modes)) != len(opts.modes):
         parser.error('choose each mode only once')
     with tempfile.TemporaryDirectory() as tmp:

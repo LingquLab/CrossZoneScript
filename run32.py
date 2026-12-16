@@ -19,10 +19,10 @@ python3 -c 'import mte_order as m; m.build(m.Path.cwd())' >compile.log 2>&1 || {
 echo compiled
 export MTE_BINARY=$PWD/probe.o HCCL_SOCKET_IFNAME==bond0.700 HCCL_HOST_SOCKET_PORT_RANGE=auto GLOO_SOCKET_IFNAME=bond0.700 ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 OMP_NUM_THREADS=1
 rc=0
-timeout -k 12 170 python3 -m torch.distributed.run --nnodes 4 --nproc-per-node 8 --node-rank "$1" --master-addr "$2" --master-port PORT mte_order.py >run.log 2>&1 || rc=$?
+timeout -k 12 170 python3 -m torch.distributed.run --nnodes 4 --nproc-per-node 8 --node-rank "$1" --master-addr "$2" --master-port PORT mte_order.py --lanes 32 --rounds 512 --modes FAN1 FAN8 FAN16 >run.log 2>&1 || rc=$?
 echo status=$rc
 grep -E 'incomplete|bad_rows=[1-9]|Error:|Exception:|failed with' run.log |head -3|cut -c1-290
-awk '/pair=.*samples=.*bad_rows=/{n[$1]++;split($3,a,"=");s[$1]+=a[2];split($4,b,"=");bad[$1]+=b[2]}END{for(m in n)print m,n[m],s[m],bad[m]}' run.log
+grep -oE 'FAN[0-9]+ pair=[0-9]+->[0-9]+ samples=[0-9]+ bad_rows=[0-9]+' run.log | awk '/pair=.*samples=.*bad_rows=/{n[$1]++;split($3,a,"=");s[$1]+=a[2];split($4,b,"=");bad[$1]+=b[2]}END{for(m in n)print m,n[m],s[m],bad[m]}'
 exit $rc
 '''
 files=''
