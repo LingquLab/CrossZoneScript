@@ -1,0 +1,94 @@
+"""Launch MPI through a task-owned SSH-to-container adapter and bound the official qualification."""
+import base64
+import json
+import os
+from pathlib import Path
+import shlex
+import subprocess
+import sys
+import time
+
+config=__CONFIG__
+action=sys.argv[1]
+hostroot=Path('/dev/shm/tilexr-qualification-master-4abdd6b8-v1')
+qroot=Path(config['root'])/'qualification'
+nodes=config['nodes']
+
+def mpi(phase,timeout):
+    env=dict(os.environ,TILEXR_TEST_RUN_ID=config['run_id'],MEGAMOE_TEST_ROOT=config['root'],
+             MPIEXEC_PORT_RANGE='52800:52831',MPICH_PORT_RANGE='52800:52831',HYDRA_LAUNCHER='ssh')
+    argv=['/usr/local/mpi/bin/mpiexec','-launcher','ssh','-launcher-exec',str(hostroot/'ssh-container.py'),
+      '-hosts',','.join(n['host']+':8' for n in nodes),'-ppn','8','-n','16',
+      nodes[0]['python'],str(qroot/'rank-launch-v1.py'),phase]
+    (hostroot/(phase+'-command.json')).write_text(json.dumps(argv))
+    with (hostroot/(phase+'-mpi.log')).open('x') as log:
+        p=subprocess.Popen(argv,env=env,stdout=log,stderr=subprocess.STDOUT,stdin=subprocess.DEVNULL,start_new_session=True)
+        try:rc=p.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            p.terminate()
+            try:p.wait(timeout=5)
+            except subprocess.TimeoutExpired:p.kill();p.wait(timeout=5)
+            rc=124
+    text=(hostroot/(phase+'-mpi.log')).read_text(errors='replace')
+    records=[]
+    for line in text.splitlines():
+        try:row=json.loads(line)
+        except ValueError:continue
+        if isinstance(row,dict) and row.get('phase')==phase and 'rank' in row:records.append(row)
+    return dict(exit=rc,ranks=records,mpi_tail=[line[:300] for line in text.splitlines() if not line.startswith('{')][-8:])
+
+if action=='prepare':
+    hostroot.mkdir(exist_ok=False)
+    launcher='''#!/usr/bin/python3
+import os,sys,shlex
+config=CONFIG
+args=sys.argv[1:]
+lookup={n['host']:n for n in config['nodes']}
+positions=[i for i,a in enumerate(args) if a in lookup]
+assert len(positions)==1,'Unexpected MPI launcher arguments'
+i=positions[0];node=lookup[args[i]]
+rest=args[i+1:]
+assert rest and rest[0].endswith('/hydra_pmi_proxy'),'Only a Hydra proxy launch is allowed'
+proxy=config['root']+'/qualification/mpi/bin/hydra_pmi_proxy'
+command='export LD_LIBRARY_PATH='+shlex.quote(config['root']+'/qualification/mpi/lib')+':${LD_LIBRARY_PATH:-}; exec '+shlex.join([proxy]+rest[1:])
+remote=shlex.join(['docker','exec','-i','-e','TILEXR_TEST_RUN_ID='+config['run_id'],'-e','MEGAMOE_TEST_ROOT='+config['root'],
+ node['container'],'bash','-c',command])
+os.execvp('ssh',['ssh','-T','-o','BatchMode=yes','-o','ConnectTimeout=5','-p',str(node['port']),'root@'+node['host'],remote])
+'''.replace('CONFIG',repr(config))
+    p=hostroot/'ssh-container.py';p.write_text(launcher);p.chmod(0o700)
+    setup='''import base64,subprocess,sys
+from pathlib import Path
+root=Path(ROOT)/'qualification'
+(root/'rank-launch-v1.py').write_bytes(base64.b64decode(RANK64))
+code=base64.b64decode('I2RlZmluZSBNUElDSF9TS0lQX01QSUNYWCAxCiNpbmNsdWRlIDxtcGkuaD4KI2luY2x1ZGUgPGNzdGRpbz4KaW50IG1haW4oaW50IGFyZ2MsY2hhcioqYXJndikgewogTVBJX0luaXQoJmFyZ2MsJmFyZ3YpO2ludCByPTAsbj0wOwogTVBJX0NvbW1fcmFuayhNUElfQ09NTV9XT1JMRCwmcik7TVBJX0NvbW1fc2l6ZShNUElfQ09NTV9XT1JMRCwmbik7CiBwcmludGYoIntcInN0YWdlXCI6XCJtcGlfaGVsbG9cIixcInJhbmtcIjolZCxcIndvcmxkXCI6JWR9XG4iLHIsbik7CiBNUElfRmluYWxpemUoKTtyZXR1cm4gMDsKfQo=').decode()
+(root/'mpi_hello.cpp').write_text(code)
+argv=['g++','-std=c++14','-I'+str(root/'mpi/include'),str(root/'mpi_hello.cpp'),'-L'+str(root/'mpi/lib'),
+ '-Wl,-rpath,'+str(root/'mpi/lib'),'-lmpi','-o',str(root/'mpi_hello')]
+p=subprocess.run(argv,capture_output=True,text=True,timeout=35)
+if p.returncode:print(p.stderr[-1000:]);raise SystemExit(1)
+print('CPU_MPI_HELPER_READY')
+'''.replace('ROOT',repr(config['root'])).replace('RANK64',repr(config['rank64']))
+    for node in nodes:
+        code='import base64;exec(base64.b64decode('+repr(base64.b64encode(setup.encode()).decode())+'))'
+        cmd=shlex.join(['docker','exec','-i',node['container'],node['python'],'-c',code])
+        p=subprocess.run(['ssh','-T','-o','BatchMode=yes','-o','ConnectTimeout=5','-p',str(node['port']),
+                          'root@'+node['host'],cmd],capture_output=True,text=True,timeout=55)
+        (hostroot/('setup-%d.log'%node['suffix'])).write_text(p.stdout+p.stderr)
+        assert p.returncode==0,'CPU MPI helper compilation failed: '+p.stdout[-500:]
+    result=mpi('smoke',80)
+    seen=[r['hello'][0] for r in result['ranks'] if len(r.get('hello',[]))==1 and r.get('exit')==0]
+    result['status']='PASS' if result['exit']==0 and len(seen)==16 and {r['rank'] for r in seen}==set(range(16)) and all(r['world']==16 for r in seen) else 'NOT_PASS'
+    (hostroot/'smoke-result.json').write_text(json.dumps(result,indent=2))
+    print(json.dumps(result))
+    if result['status']!='PASS':raise SystemExit(1)
+elif action=='run':
+    assert json.loads((hostroot/'smoke-result.json').read_text())['status']=='PASS'
+    with (hostroot/'baseline-reservation.json').open('x') as f:f.write(json.dumps(dict(run_id=config['run_id'],started=time.time())))
+    result=mpi('baseline',220)
+    ranks=result['ranks']
+    result['processes_passed']=len(ranks)==16 and {r['rank'] for r in ranks}==set(range(16)) and all(r['exit']==0 for r in ranks)
+    result['correctness_observed']=result['processes_passed'] and all(r['positive'] and not r['errors'] for r in ranks)
+    result['status']='PASS' if result['exit']==0 and result['correctness_observed'] else 'NOT_PASS'
+    (hostroot/'baseline-result.json').write_text(json.dumps(result,indent=2))
+    print(json.dumps(result))
+else:raise ValueError('Unknown qualification master action')
