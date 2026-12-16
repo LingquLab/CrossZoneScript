@@ -54,6 +54,7 @@ for line in (r/'probe.stdout').read_text(errors='replace').splitlines():
  try:imports.append(json.loads(line))
  except ValueError:pass
 result={'phase':'host-cpu-signal-observation','probe_exit':code,'timed_out':timed_out,'signals':events[:12],'cpu_import_records':imports,'npu_workload_started':False}
+result['status']='OBSERVED' if code in (0,143,-15) and not timed_out else 'PROBE_FAILED'
 if code not in (0,143,-15):result['stderr_tail']=(r/'probe.stderr').read_text(errors='replace').splitlines()[-4:]
 (r/'result.json').write_text(json.dumps(result,indent=2))
 print(json.dumps(result),flush=True)
@@ -76,6 +77,8 @@ print(json.dumps(result),flush=True)
             saved_host_directory=HOST_DIRECTORY,
             error_tail=[line[:500] for line in process.stderr.decode(errors='replace').splitlines()
                 if line.strip() and not line.startswith('Authorized users only.')][-3:])))
+    if records[-1].get('status') != 'OBSERVED':
+        raise RuntimeError(json.dumps(records[-1])[-2400:])
     print(json.dumps(records[-1]), flush=True)
 
 
