@@ -14,7 +14,7 @@ selected=json.loads((base/'selected-pair-v1.json').read_text(encoding='utf-8'))
 assert selected['phase']=='PREPARED_PAIR'
 nodes=[{k:n[k] for k in ('host','port','container','python','suffix')} for n in selected['selected']]
 assert len(nodes)==2 and all(n['suffix'] in range(53,69) for n in nodes)
-qualification=json.loads((base/'qualification-run-v1.json').read_text(encoding='utf-8'))
+qualification=json.loads((base/'qualification-passed.json').read_text(encoding='utf-8'))
 assert qualification['status']=='PASS' and qualification['mode']=='aiv_only'
 assert qualification['selected']==[n['host'] for n in nodes]
 assert qualification['containers']==[n['container'] for n in nodes]

@@ -15,10 +15,10 @@ root=Path(config['root'])/'qualification'
 fd=os.environ.get('PMI_FD')
 pass_fds=() if fd is None else (int(fd),)
 for value in pass_fds:os.fstat(value)
-if phase=='smoke':argv=[str(root/'mpi_hello')]
+if phase=='smoke':argv=[str(root/('mpi_hello-'+config['attempt']))]
 else:argv=[str(root/'hccl_test/bin/all_reduce_test'),'-b','64K','-e','64K','-f','2','-d','fp32','-o','sum',
            '-p','8','-a','aiv_only','-n','5','-w','2','-c','2']
-path=root/('%s-rank%02d.log'%(phase,rank))
+path=root/('%s-%s-rank%02d.log'%(phase,config['attempt'],rank))
 command='''set -eu
 source /usr/local/Ascend/ascend-toolkit/latest/set_env.sh
 toolchain="$ASCEND_HOME_PATH/tools/hcc/bin/$(uname -m)-target-linux-gnu"
@@ -44,6 +44,6 @@ if phase=='smoke':
         except ValueError:continue
         if isinstance(value,dict) and value.get('stage')=='mpi_hello':rows.append(value)
     record['hello']=rows
-(root/('%s-rank%02d.json'%(phase,rank))).write_text(json.dumps(record,indent=2))
+(root/('%s-%s-rank%02d.json'%(phase,config['attempt'],rank))).write_text(json.dumps(record,indent=2))
 print(json.dumps(record),flush=True)
 raise SystemExit(rc)

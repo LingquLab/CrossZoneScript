@@ -19,7 +19,9 @@ assert [r['host'] for r in prepared['nodes']]==[r['host'] for r in nodes]
 assert len({r['source_manifest_sha256'] for r in prepared['nodes']})==1
 assert len({json.dumps(r['binary_sha256'],sort_keys=True) for r in prepared['nodes']})==1
 name='tilexr-official-%dto%d-v1'%(nodes[0]['suffix'],nodes[1]['suffix'])
-config=dict(name=name,run_id='tilexr-4abdd6b8-'+name,root='/dev/shm/tilexr-independent-mem-4abdd6b8-v1',
+config=dict(name=name,run_id='tilexr-4abdd6b8-'+name,attempt='v1',
+ master_root='/dev/shm/tilexr-qualification-master-4abdd6b8-v1',
+ controller_root='/dev/shm/tilexr-qualification-controller-4abdd6b8-v1',root='/dev/shm/tilexr-independent-mem-4abdd6b8-v1',
  nodes=nodes,control_port=52690,comm_port=52700,domain=37)
 rank=(folder/'qualification_rank.py').read_text().replace('__CONFIG__',repr(config))
 compile(rank,'official-rank-wrapper','exec')
@@ -42,6 +44,7 @@ if result.get('status')!='PASS':
     print(json.dumps(result))
     if result.get('phase')!='WAITING_IDLE_WINDOW_ENDED':raise SystemExit(1)
     raise SystemExit(0)
+with (base/'qualification-passed.json').open('x',encoding='utf-8') as f:f.write(json.dumps(result,indent=2))
 # This entry checks the retained qualification identity and cleanup again before its own admission gate.
 with contextlib.redirect_stdout(io.StringIO()) as output:
     runpy.run_path(str(folder/'run_native_green.py'),run_name='__main__')

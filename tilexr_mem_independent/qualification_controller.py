@@ -7,7 +7,7 @@ import subprocess
 import time
 
 config=__CONFIG__
-root=Path('/dev/shm/tilexr-qualification-controller-4abdd6b8-v1');root.mkdir(exist_ok=False)
+root=Path(config['controller_root']);root.mkdir(exist_ok=False)
 
 def call(index,action,master=False,timeout=45):
     node=config['nodes'][index]
