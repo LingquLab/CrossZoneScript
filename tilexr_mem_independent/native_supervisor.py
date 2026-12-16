@@ -34,7 +34,7 @@ try:
     for local in range(8):
         rank=index*8+local
         argv=[str(root/'install/bin/tilexr_peer_send_host'),'16',str(rank),str(local),config['master'],
-              str(config['control_port']),str(config['domain']),'0']
+              str(config['control_port']),str(config['domain']),str(config.get('sender_rank',0))]
         command='''set -eu
 source /usr/local/Ascend/ascend-toolkit/latest/set_env.sh
 toolchain="$ASCEND_HOME_PATH/tools/hcc/bin/$(uname -m)-target-linux-gnu"

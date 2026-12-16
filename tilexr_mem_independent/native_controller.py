@@ -84,7 +84,7 @@ finally:
           and len(closed)==16 and {r['rank'] for r in closed}==set(range(16))
           and all(r.get('status')=='PASS' and r.get('rounds')==112 for r in closed)
           and len(cases)==16 and {(r['peer'],r['buffers']) for r in cases}==expected
-          and all(r.get('bytes')==61440 and r.get('samples')==5 and 0<r['min_us']<=r['p50_us']<=r['max_us'] for r in cases)
+          and all(r.get('sender')==config.get('sender_rank',0) and r.get('bytes')==61440 and r.get('samples')==5 and 0<r['min_us']<=r['p50_us']<=r['max_us'] for r in cases)
           and all(states[0].get('sample_counts',{}).get(str(peer)+':'+str(buffers))==5 for peer,buffers in expected)
           and len(result.get('cleanup',[]))==2 and all(r['owned_remaining']==0 for r in result['cleanup']))
         result['status']='PASS' if valid else 'NOT_PASS'
