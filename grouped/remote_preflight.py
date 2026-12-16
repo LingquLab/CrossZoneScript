@@ -7,6 +7,8 @@ old=root.parent/'b5357cc2-4e1c-4e39-8630-e1e1c35bc75b'
 p=old/'pktf2-templates/runs/huabei3-32p-three-bench-stage/1/execution/script.py'
 source=p.read_text(encoding='utf-8-sig').split('sources =')[0]
 assert 'def cloud(' in source and 'def legacy(' in source
+for old_value,new_value in {'31661':'30760','10.129.106.75':'10.129.106.238','30011':'30087','10.129.106.57':'10.129.109.110','30067':'30088','10.129.109.2':'10.129.105.154','30068':'30094','10.129.110.74':'10.129.107.97','30083':'30095'}.items():
+ source=source.replace(old_value,new_value)
 ns={'__file__':str(p)}
 exec(compile(source.replace('"l00929943@"+host','"root@"+host'),str(p),'exec'),ns)
 evidence=root/'preflight'; evidence.mkdir(exist_ok=True)
@@ -17,7 +19,7 @@ def run(args):
 print(json.dumps({'hostname':socket.gethostname(),'user':os.geteuid(),'volume_writable':os.access('/home/ma-user/work',os.W_OK),'volume':run(['findmnt','-T','/home/ma-user/work','-o','TARGET,SOURCE,FSTYPE']),'disk':run(['df','-h','/home/ma-user/work']),'memory':run(['free','-h']),'npu':run(['npu-smi','info']),'processes':run(['ps','-eo','pid,comm']),'tools':{k:shutil.which(k) for k in ['git','cmake','g++','mpicxx','mpirun','bisheng','python3']},'toolkits':[str(p) for p in Path('/usr/local/Ascend').glob('*')]}))
 '''
 def worker(i):
- expected='hyperinstance-pktf2-%05d'%[6,1,5,4][i]
+ expected='hyperinstance-gc5jf-%05d'%[1,5,8,6][i]
  command='test "$(hostname)" = '+shlex.quote(expected)+' || exit 47; python3 -c '+shlex.quote(remote)
  try:
   p=ns['cloud'](i,command,capture_output=True,timeout=70)
@@ -36,4 +38,4 @@ def worker(i):
 if __name__=='__main__':
  with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:rows=list(pool.map(worker,range(4)))
  print(json.dumps(rows,ensure_ascii=True))
- if any(j.get('status') in ['failed','invalid_output'] for j in rows):sys.exit(2)
+ if any(j.get('status') in ['failed','invalid_output'] or not j.get('volume_writable') or j.get('active_test_processes') or j.get('npu',{}).get('code') != 0 for j in rows):sys.exit(2)

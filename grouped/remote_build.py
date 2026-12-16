@@ -3,7 +3,7 @@
 from pathlib import Path
 import io,tarfile,hashlib,json,shlex,re,sys
 from remote_preflight import ns,root
-remote_root='/root/grouped-validation-d6ed91a6'
+remote_root='/home/ma-user/work/grouped-validation-d6ed91a6'
 logdir=root/'build-evidence';logdir.mkdir(exist_ok=True)
 def call(command,data=None,timeout=120,label='query'):
  p=ns['cloud'](0,command,input=data,capture_output=True,timeout=timeout)
@@ -13,7 +13,7 @@ def call(command,data=None,timeout=120,label='query'):
   print(json.dumps({'stage':label,'status':'failed','code':p.returncode,'details':details[-6:],'evidence':str(logdir)}),flush=True)
   raise SystemExit(2)
  return p.stdout
-guard='test "$(hostname)" = hyperinstance-pktf2-00006 || exit 47; '
+guard='set -e; test "$(hostname)" = hyperinstance-gc5jf-00001 || exit 47; '
 call(guard+'mkdir -p '+remote_root+'; df -h '+remote_root+'; findmnt -T '+remote_root+' -o TARGET,SOURCE,FSTYPE',label='storage')
 resources=io.BytesIO()
 with tarfile.open(fileobj=resources,mode='w:gz') as t:
@@ -36,9 +36,9 @@ for name,revision in versions.items():
 for name,profile in [('baseline','OFF'),('candidate','ON'),('candidate','OFF')]:
  destination=remote_root+'/'+name
  build=destination+'/'+profile.lower()
- command=guard+'bash '+remote_root+'/scripts/build.sh '+destination+'/source '+build+' '+versions[name]+' '+profile
- command+=' > '+destination+'/build-'+profile.lower()+'.log 2>&1'
- command+='; code=$?; if test "$code" != 0; then for file in '+destination+'/build-'+profile.lower()+'.log '+build+'/{configure,build,install,harness-build}.log; do if test -f "$file"; then tail -n 12 "$file"; fi; done; exit "$code"; fi'
+ command=guard+'code=0; bash '+remote_root+'/scripts/build.sh '+destination+'/source '+build+' '+versions[name]+' '+profile
+ command+=' > '+destination+'/build-'+profile.lower()+'.log 2>&1 || code=$?'
+ command+='; if test "$code" != 0; then for file in '+destination+'/build-'+profile.lower()+'.log '+build+'/{configure,build,install,harness-build}.log; do if test -f "$file"; then tail -n 12 "$file"; fi; done; exit "$code"; fi'
  call(command,timeout=900,label=name+'-'+profile.lower())
  result=call(guard+'sha256sum '+build+'/alltoall_verify '+build+'/install/lib/libtilexr-collectives.so; cat '+build+'/ldd.txt',label=name+'-'+profile.lower()+'-identity')
  print(json.dumps({'stage':'built','revision':versions[name],'profiling':profile,'directory':build,'identity':result.decode(errors='replace')[:4500]}),flush=True)
