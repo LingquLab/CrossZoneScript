@@ -1,0 +1,53 @@
+{
+  "version": 1,
+  "defaults": {
+    "user": "root",
+    "port": 22,
+    "devices": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7
+    ],
+    "connect_timeout_seconds": 5,
+    "probe_timeout_seconds": 15
+  },
+  "environments": [
+    {
+      "name": "pod-node0",
+      "host": "7.248.102.57"
+    },
+    {
+      "name": "pod-node1",
+      "host": "7.248.102.58"
+    },
+    {
+      "name": "pod-node2",
+      "host": "7.248.102.59"
+    },
+    {
+      "name": "pod-node3",
+      "host": "7.248.102.60"
+    },
+    {
+      "name": "pod-node4",
+      "host": "7.248.102.61"
+    },
+    {
+      "name": "pod-node5",
+      "host": "7.248.102.62"
+    },
+    {
+      "name": "pod-node6",
+      "host": "7.248.102.63"
+    },
+    {
+      "name": "pod-node7",
+      "host": "7.248.102.64"
+    }
+  ]
+}
