@@ -34,6 +34,10 @@ supervisor = supervisor[:start] + '''argv = ["/usr/local/python3.12.13/bin/pytho
 ''' + supervisor[end:]
 helper = adapt((templates / "host_helper.py").read_text()).replace(
     "__SUPERVISOR64__", base64.b64encode(supervisor.encode()).decode())
+helper = helper.replace('result["supervisor_alive"] = (start_tick(launch["pid"]) == launch["start_tick"])',
+    'current_tick = start_tick(launch["pid"])\n'
+    '        result["supervisor_alive"] = current_tick is not None and '
+    '(launch["start_tick"] is None or current_tick == launch["start_tick"])')
 controller = adapt((templates / "controller.py").read_text()).replace(
     "__HELPER64__", base64.b64encode(helper.encode()).decode())
 controller = controller.replace("def pair(action):", "def nodes(action):").replace('pair("', 'nodes("')
@@ -54,6 +58,12 @@ compact = {key: result[key] for key in ["run_id", "revision", "phase", "status",
 compact["nodes"] = [{key: row[key] for key in ["node", "status", "exit", "output", "errors"] if key in row}
                     for row in result.get("states", [])]
 compact["cleanup"] = result.get("cleanup", [])
+prior_path = destination / "prior-ownership.json"
+if prior_path.exists():
+    prior = json.loads(prior_path.read_text(encoding="utf-8"))
+    compact["prior_urma"] = prior["controllers"]
+    compact["prior_urma_v2_supervisor_tail"] = [
+        row["tail"][-6:] for row in prior["nodes"][0]["supervisors"] if row["version"] == 2]
 if not result.get("npu_started"):
     compact["occupancy"] = [dict(node=i, idle=row["idle"], known=row["known"],
                                 busy_devices=[d["device"] for d in row["devices"] if d["state"] == "busy"])
