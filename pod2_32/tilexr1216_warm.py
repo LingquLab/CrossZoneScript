@@ -27,6 +27,10 @@ def main():
         code, rows = suite.relay('python3 '+str(suite.REMOTE/'tilexr1216_warm_controller.py'),log,3750)
         assert code in (0,1,3),'WARM_CONTROLLER_EXECUTION_UNCERTAIN'
         if code!=3 or any(row.get('ranks')==32 and not row.get('reused',False) for row in rows):break
+    controller_errors = [row for row in rows if row.get('stage')=='TILEXR_REDUCE_CONTROLLER_ERROR']
+    if code==1 and controller_errors:
+        print('WARM_CONTROLLER_FAILED '+json.dumps(controller_errors,separators=(',',':'))[:1800],file=sys.stderr)
+        return code
     reader = 'import json,pathlib\nroot=pathlib.Path("/home/cyj/combine32-compare/tilexr1216/reports/warm-run01")\n'
     reader += 'path=root/"progress.json"\nprint(json.dumps(dict(completed=json.loads(path.read_text()) if path.exists() else [],cold=json.loads((root/"cold-validation-status.json").read_text()))))\n'
     result = sp.run([*base(),'python3 -c '+shlex.quote(reader)],capture_output=True,text=True,timeout=35)

@@ -15,7 +15,6 @@ def cold_evidence():
     failed = json.loads((suite.REPORT / (case+'-results.json')).read_text())
     assert len(failed)==4 and any(row.get('status')=='FAIL' for row in failed)
     errors = [error for row in failed for error in row.get('diagnostics',[]) if 'OUTPUT_CHECK_FAILED' in error]
-    assert errors
     controls = []
     report = suite.ROOT / 'tilexr1216/reports/packet-controls'
     for kind, pin in (('oldcontrol',CONTROLS['sentinel']),('newcontrol',PIN)):
@@ -26,12 +25,17 @@ def cold_evidence():
             assert len(rows)==1 and rows[0]['revision']==pin and rows[0]['node']==node
             row = rows[0]
             assert row['temporary_mounts']==0
-            nodes.append(dict(node=node,status=row['status'],inner_exit=row['inner_exit'],snapshots=row['snapshots']))
-        assert any(row['status']=='FAIL' and row['snapshots']>0 for row in nodes)
+            checks = [{key:sample[key] for key in ('rank','iteration','bank','mismatch','nan','tail_mismatch')}
+                      for sample in row.get('samples',[])]
+            nodes.append(dict(node=node,status=row['status'],inner_exit=row['inner_exit'],
+                              snapshots=row['snapshots'],output_checks=checks))
+        assert any(row['status']=='FAIL' and row['snapshots']>0 and
+                   any(check['mismatch'] or check['nan'] or check['tail_mismatch'] for check in row['output_checks'])
+                   for row in nodes), 'BOUND_PACKET_OUTPUT_FAILURE_REQUIRED'
         controls.append(dict(kind=kind,revision=pin,nodes=nodes,status='FAIL'))
     return dict(original_cold_status='PASS',sentinel_cold_status='FAIL',
         sentinel_revision=PIN,original_revision=CONTROLS['original'],first_failure_case=case,
-        first_output_errors=errors[:4],packet_controls=controls,
+        first_output_errors=errors[:4],output_failure_evidence='revision-bound packet diagnostic records',packet_controls=controls,
         interpretation='Cold failure also reproduced on old Sentinel; common root cause not proven; arrival predicate unchanged')
 
 
