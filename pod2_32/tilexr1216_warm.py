@@ -38,8 +38,15 @@ def main():
     saved = [json.loads(line) for line in result.stdout.splitlines() if line.startswith('{')]
     assert len(saved)==1
     saved = saved[0]
-    (suite.OUTPUT/'warm-progress.json').write_text(json.dumps(saved,indent=2),encoding='utf-8')
-    summary = suite.export(saved['completed'],cold_validation=saved['cold'])
+    progress = suite.OUTPUT/'warm-progress.json'
+    previous = json.loads(progress.read_text(encoding='utf-8')) if progress.exists() else None
+    progress.write_text(json.dumps(saved,indent=2),encoding='utf-8')
+    summary_path = suite.OUTPUT/'summary.json'
+    if previous==saved and summary_path.exists():
+        summary = json.loads(summary_path.read_text(encoding='utf-8'))
+        assert summary['revisions']==suite.PINS and summary['cold_validation']==saved['cold']
+    else:
+        summary = suite.export(saved['completed'],cold_validation=saved['cold'])
     if code==3:
         print(json.dumps(dict(stage='WARM_BENCHMARK_WAITING_OR_BATCH_LIMIT',completed_runs=len(saved['completed']),
                              root=str(suite.OUTPUT),sentinel_cold_correctness='FAIL')),flush=True)

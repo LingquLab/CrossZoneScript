@@ -47,7 +47,8 @@ def main():
         assert json.loads(path.read_text())==evidence
     else:
         path.write_text(json.dumps(evidence,indent=2))
-    print(json.dumps(dict(stage='PRESERVED_COLD_CORRECTNESS_FAILURE',evidence=evidence)),flush=True)
+    print(json.dumps(dict(stage='PRESERVED_COLD_CORRECTNESS_FAILURE',original='PASS',sentinel='FAIL',
+                          revisions=suite.PINS,evidence_file=str(path))),flush=True)
     cases = [row for row in suite.configurations() if row['phase'] in ('profile','perf')]
     assert len(cases)==8
     suite.configurations = lambda: cases
