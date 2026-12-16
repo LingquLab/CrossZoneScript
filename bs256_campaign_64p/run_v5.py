@@ -20,7 +20,7 @@ import controller
 
 BRANCH = BRANCH_VALUE
 ONCE_TAG = ONCE_TAG_VALUE
-WAIT_TIMEOUT_SECONDS = 1200
+WAIT_TIMEOUT_SECONDS = 1800
 POLL_INTERVAL_SECONDS = 10
 STABLE_IDLE_SECONDS = 15
 
@@ -148,6 +148,6 @@ if __name__ == '__main__':
 
 
 if __name__ == '__main__':
-    result = common.jump(RUN_SOURCE, 2040)
+    result = common.jump(RUN_SOURCE, 2600)
     print(json.dumps(result))
     raise SystemExit(0 if result.get('pass_') else 1)
