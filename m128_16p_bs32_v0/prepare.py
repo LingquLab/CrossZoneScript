@@ -91,7 +91,7 @@ for name, item in J_RUNTIME_FILES.items():
     (rdir / name).write_bytes(data)
 
 # Build locally on Jump-53 inside megamoe_hzy_p257 (pure CPU, zero NPU)
-cmd = f'. {J_CANN}/set_env.sh >/dev/null 2>&1 && unset CCC_OVERRIDE_OPTIONS && exec python3 -B {bdir}/build_server.py'
+cmd = '. ' + J_CANN + '/set_env.sh >/dev/null 2>&1 && unset CCC_OVERRIDE_OPTIONS && exec python3 -B ' + str(bdir / 'build_server.py')
 p_b = subprocess.run(['docker', 'exec', J_CTR, 'bash', '-c', cmd], capture_output=True, text=True, timeout=600)
 assert p_b.stdout.strip(), f'build failed rc={p_b.returncode} stderr={(p_b.stderr or "")[-1400:]}'
 build = json.loads(p_b.stdout)
