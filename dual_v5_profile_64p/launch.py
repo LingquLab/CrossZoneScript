@@ -23,7 +23,7 @@ def main():
     env.pop('CCC_OVERRIDE_OPTIONS', None)
 
     py_paths = [str(task / 'snapshot'), str(task / 'snapshot' / 'tests')]
-    if pod_kind == 'B':
+    if pod_kind == 'B_LEGACY' and os.path.isdir(PODB_DEPS):
         py_paths.append(PODB_DEPS)
 
     dev_log_dir = output / 'device-logs' / f'node{node}'

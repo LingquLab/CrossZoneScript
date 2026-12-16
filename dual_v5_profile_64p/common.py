@@ -1,4 +1,4 @@
-"""Shared config for 64P BS256 V5 vs V0 performance + Rank0-only native profiling comparison."""
+"""Shared config for 64P BS256 V5 vs V0 performance + Rank0-only native profiling across Pod-A/B/C."""
 import ast
 import base64
 import hashlib
@@ -12,9 +12,9 @@ import subprocess
 HERE = Path(__file__).resolve().parent
 ROOT = '/dev/shm/bs256-v5-vs-v0-profile64-20261216'
 REUSE_ROOT = '/dev/shm/bs256-campaign-64p-20261216'
-PODB_DEPS = '/home/hzy/test-runs/pr43-m128-podb-32p-p257-20261213/deps'
 CANN = '/usr/local/Ascend/cann-9.3.0.P257'
 BUILD_HOST = '7.248.102.61'
+UNIFIED_IMAGE = 'dsv41-ascend:1202-r207-132313aa'
 
 COMMITS = {
     'dual_v5': '7e9a9c3ddecabe36d62d71e38733820bd808ba03',
@@ -22,14 +22,17 @@ COMMITS = {
 }
 UNION_SYNC = {'dual_v5': 5, 'm128_v0': 0}
 
+A_HOSTS = ['7.248.102.' + str(n) for n in range(53, 57)]
 B_HOSTS = ['7.248.102.' + str(n) for n in range(65, 69)]
 C_HOSTS = ['7.248.102.' + str(n) for n in range(57, 65)]
-HOSTS = C_HOSTS + B_HOSTS
+HOSTS = A_HOSTS + B_HOSTS + C_HOSTS
+SSH_PORTS = {'7.248.102.53': 2222}
 
 GROUPS_32P = {
+    'A32': list(A_HOSTS),
+    'B32': list(B_HOSTS),
     'C32-57-58-59-60': ['7.248.102.57', '7.248.102.58', '7.248.102.59', '7.248.102.60'],
     'C32-61-62-63-64': ['7.248.102.61', '7.248.102.62', '7.248.102.63', '7.248.102.64'],
-    'B32': list(B_HOSTS),
     **{
         'C32-' + '-'.join(h.rsplit('.', 1)[1] for h in combo): list(combo)
         for combo in itertools.combinations(C_HOSTS, 4)
@@ -41,12 +44,14 @@ GROUPS_32P = {
 }
 
 CONTAINERS = {
+    **{h: 'megamoe_hzy_p257' for h in A_HOSTS},
+    **{h: 'megamoe_hzy_p257' for h in B_HOSTS},
     **{h: 'deepep_test' for h in C_HOSTS},
-    **{h: 'openeuler-vllm-ascend-26.3.0.B063' for h in B_HOSTS},
 }
 POD_KIND = {
-    **{h: 'C' for h in C_HOSTS},
+    **{h: 'A' for h in A_HOSTS},
     **{h: 'B' for h in B_HOSTS},
+    **{h: 'C' for h in C_HOSTS},
 }
 
 BUILD_FILES = ['cache_tools.py', 'native_key.cpp', 'build_server.py']

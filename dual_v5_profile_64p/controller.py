@@ -21,12 +21,23 @@ COMMITS = {
 WAIT_TIMEOUT_SECONDS = 1800
 POLL_INTERVAL_SECONDS = 10
 STABLE_IDLE_SECONDS = 15
+SSH_PORTS = {'7.248.102.53': '2222'}
+
+
+def ssh_prefix(host, tty_disable=True):
+    cmd = ['ssh']
+    if tty_disable:
+        cmd.append('-T')
+    cmd += ['-o', 'BatchMode=yes', '-o', 'UpdateHostKeys=no', '-o', 'ConnectTimeout=8']
+    if host in SSH_PORTS:
+        cmd += ['-p', SSH_PORTS[host]]
+    cmd.append('root@' + host)
+    return cmd
 
 
 def ssh_json(host, source, timeout=30):
     p = subprocess.run(
-        ['ssh', '-T', '-o', 'BatchMode=yes', '-o', 'UpdateHostKeys=no', '-o', 'ConnectTimeout=8',
-         'root@' + host, 'python3 -B -'],
+        ssh_prefix(host, tty_disable=True) + ['python3 -B -'],
         input=source, capture_output=True, text=True, timeout=timeout,
     )
     assert p.returncode == 0, f'ssh {host} failed: {(p.stderr or "")[-700:]}'
@@ -50,8 +61,7 @@ def poll_all_128p():
 def hosts_have_starting_jobs(hosts):
     cmd = "ps -eo comm=,args= | grep -E '^python[0-9.]*[[:space:]]' | grep -E 'torch\\.distributed\\.run|test_mega_moe\\.py|batch_launch\\.py|worker\\.py|vllm\\.entrypoints|mindie_llm' | grep -v grep | head -n 1"
     for h in hosts:
-        p = subprocess.run(['ssh', '-o', 'BatchMode=yes', '-o', 'UpdateHostKeys=no', '-o', 'ConnectTimeout=8',
-                            'root@' + h, cmd], capture_output=True, text=True, timeout=12)
+        p = subprocess.run(ssh_prefix(h, tty_disable=False) + [cmd], capture_output=True, text=True, timeout=12)
         if p.returncode == 0 and (p.stdout or '').strip():
             return True
     return False
@@ -62,10 +72,18 @@ def pick_64p_placement(prepared_groups, idle_hosts):
         c64 = prepared_groups['C32-57-58-59-60'] + prepared_groups['C32-61-62-63-64']
         if set(c64) <= idle_hosts:
             return ['C32-57-58-59-60', 'C32-61-62-63-64'], c64
+    if 'A32' in prepared_groups and 'B32' in prepared_groups:
+        ab = list(prepared_groups['A32']) + list(prepared_groups['B32'])
+        if set(ab) <= idle_hosts:
+            return ['A32', 'B32'], ab
     if 'B32' in prepared_groups and set(prepared_groups['B32']) <= idle_hosts:
         for name, chosts in prepared_groups.items():
             if name.startswith('C32-') and set(chosts) <= idle_hosts:
                 return ['B32', name], list(prepared_groups['B32']) + list(chosts)
+    if 'A32' in prepared_groups and set(prepared_groups['A32']) <= idle_hosts:
+        for name, chosts in prepared_groups.items():
+            if name.startswith('C32-') and set(chosts) <= idle_hosts:
+                return ['A32', name], list(prepared_groups['A32']) + list(chosts)
     return None, None
 
 
@@ -105,8 +123,7 @@ def acquire_64p_stable(branch, mode, prepared_groups, containers, pod_kind, run_
                         master_addr, port, containers[host], pod_kind[host],
                     ])
                     clients.append(subprocess.Popen(
-                        ['ssh', '-T', '-o', 'BatchMode=yes', '-o', 'UpdateHostKeys=no', '-o', 'ConnectTimeout=8',
-                         'root@' + host, remote],
+                        ssh_prefix(host, tty_disable=True) + [remote],
                         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
                     ))
 

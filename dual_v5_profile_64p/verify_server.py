@@ -55,8 +55,7 @@ def main():
                                   capture_output=True).returncode == 78
 
         py_paths = [str(snapshot)]
-        if pod_kind == 'B':
-            assert PODB_DEPS.is_dir()
+        if pod_kind == 'B_LEGACY' and PODB_DEPS.is_dir():
             py_paths.append(str(PODB_DEPS))
         env = dict(os.environ)
         env.pop('CCC_OVERRIDE_OPTIONS', None)

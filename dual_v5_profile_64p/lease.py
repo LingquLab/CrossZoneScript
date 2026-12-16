@@ -56,13 +56,23 @@ def main():
         if database.is_file():
             db = sqlite3.connect('file:' + str(database) + '?mode=ro', uri=True, timeout=3)
             terminal = {'released', 'cancelled', 'failed', 'expired', 'rejected', 'completed', 'succeeded'}
-            blocked = (
-                any(row[0] not in terminal for row in db.execute('SELECT state FROM tasks'))
-                or any(row[0] not in terminal for row in db.execute('SELECT state FROM holds'))
-                or db.execute('SELECT COUNT(*) FROM ports').fetchone()[0] > 0
-            )
+            active_tasks = any(row[0] not in terminal for row in db.execute('SELECT state FROM tasks'))
+            active_holds = any(row[0] not in terminal for row in db.execute('SELECT state FROM holds'))
+            now_ts = time.time()
+            active_ports = False
+            for prow in db.execute('SELECT * FROM ports').fetchall():
+                pnum = int(prow[0]) if len(prow) > 0 and str(prow[0]).isdigit() else -1
+                pts = float(prow[-1]) if len(prow) > 0 and isinstance(prow[-1], (int, float)) else now_ts
+                if pnum == int(port) or (now_ts - pts) < 86400:
+                    active_ports = True
+                    break
+                if pnum > 0:
+                    chk = subprocess.run(['ss', '-tlnH', f'sport = :{pnum}'], capture_output=True, text=True, timeout=5)
+                    if chk.returncode == 0 and (chk.stdout or '').strip():
+                        active_ports = True
+                        break
             db.close()
-            if blocked:
+            if active_tasks or active_holds or active_ports:
                 print('LEASE_COORDINATOR_RESERVED', flush=True)
                 return 75
         status = inspect_devices()
