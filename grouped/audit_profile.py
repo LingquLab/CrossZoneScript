@@ -126,4 +126,8 @@ for label in args['labels']:
   row={'label':label,'capture':capture,'ordinal':ordinal,'configuration':case_info,'tool_revision':args.get('tool_revision'),'coverage':comp,'health':health_state,'stage_latency':{k:stats(v) for k,v in stages.items()},'clock_wait_end_minus_target':stats(late),'aligned_group_isolation':isolation,'report':str(report) if not args.get('raw_only',False) else None,'group_rows':group_rows}
   (cap/('group-analysis-raw.json' if args.get('raw_only',False) else 'group-analysis.json')).write_text(json.dumps(row,indent=2));summary=dict(row);summary.pop('group_rows');summaries.append(summary)
   del files;gc.collect()
-(root/'profile-evidence'/('summary-raw.json' if args.get('raw_only',False) else 'summary.json')).write_text(json.dumps(summaries,indent=2));print(json.dumps(summaries))
+summary_path=root/'profile-evidence'/('summary-raw.json' if args.get('raw_only',False) else 'summary.json')
+previous=json.loads(summary_path.read_text()) if summary_path.exists() else []
+updated={(row['label'],row['capture']):row for row in previous}
+updated.update({(row['label'],row['capture']):row for row in summaries})
+summary_path.write_text(json.dumps(list(updated.values()),indent=2));print(json.dumps(summaries))

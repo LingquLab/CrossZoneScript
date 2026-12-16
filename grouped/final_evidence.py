@@ -12,7 +12,11 @@ life=[]
 for path in sorted((root/'lifecycle-evidence').glob('*/summary.json')):life.append(json.loads(path.read_text()))
 summary={'cases':cases,'lifecycle':life,'profile':json.loads((root/'profile-evidence/summary.json').read_text()) if (root/'profile-evidence/summary.json').exists() else None,'sdk_boundaries':json.loads((root/'sdk-boundary-evidence/summary.json').read_text())}
 (out/'summary.json').write_text(json.dumps(summary,indent=2))
-if not args.get('remote_only',False):print(json.dumps(summary),flush=True)
+if not args.get('remote_only',False):
+ exported=dict(summary)
+ if exported['profile']:
+  exported['profile']=[{k:v for k,v in row.items() if k not in ['stage_latency','clock_wait_end_minus_target']} for row in exported['profile']]
+ print(json.dumps(exported),flush=True)
 if args.get('inspect_remote',False):
  def query(i):
   code=r'''from pathlib import Path

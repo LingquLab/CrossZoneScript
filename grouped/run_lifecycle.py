@@ -20,7 +20,7 @@ outdir=base+'/results/'+label
 for i in range(4):
  p=call(i,'set -e; test ! -e '+outdir+'; mkdir -p '+outdir,stage='prepare');assert p.returncode==0
 mpi=(root/'mpi-command.txt').read_text()
-env={'HCCL_SOCKET_IFNAME':'enp39s0f4v0','HCCL_CONNECT_TIMEOUT':'120','TILEXR_COMM_ID':'10.255.4.84:29800','TILEXR_ENABLE_CREDIT_IPC':'1','TILEXR_ENABLE_SDMA':'1','TILEXR_UDMA_SHARED_QP_COUNT':'39','TILEXR_A5_NO_CREDIT':'1','TILEXR_A5_OVERLAP_COPY':str(args.get('overlap_copy',1)),'TILEXR_A5_INTERLEAVE':str(args.get('interleave',1)),'TILEXR_A5_PRIMARY_1024':str(args.get('primary_1024',768))}
+env={'HCCL_SOCKET_IFNAME':'enp39s0f4v0','HCCL_CONNECT_TIMEOUT':'120','HCCL_OP_EXPANSION_MODE':'AI_CPU','HCCL_EXEC_TIMEOUT':'120','HCCL_WHITELIST_DISABLE':'1','TILEXR_COMM_ID':'10.255.4.84:29800','TILEXR_ENABLE_CREDIT_IPC':'1','TILEXR_ENABLE_SDMA':'1','TILEXR_UDMA_SHARED_QP_COUNT':'39','TILEXR_A5_NO_CREDIT':'1','TILEXR_A5_OVERLAP_COPY':str(args.get('overlap_copy',1)),'TILEXR_A5_INTERLEAVE':str(args.get('interleave',1)),'TILEXR_A5_PRIMARY_1024':str(args.get('primary_1024',768))}
 command='timeout --signal=TERM --kill-after=15 '+str(args.get('timeout',1000))+' '+mpi+' '+' '.join('-x '+shlex.quote(k+'='+v) for k,v in env.items())+' '+base+'/rank_runner.sh '+outdir+' '+build+'/install/lib '+base+'/lifecycle '+str(cycles)+' '+str(args.get('bytes',1048576))
 (evidence/'command.txt').write_text(command);p=call(0,command,timeout=args.get('timeout',1000)+30,stage='run')
 alltext=''
