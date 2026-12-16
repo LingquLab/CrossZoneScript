@@ -103,11 +103,13 @@ with tempfile.TemporaryDirectory() as td:
         ["ssh", "-p", "8120", "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null",
          "-o", "ConnectTimeout=15", "-o", "ServerAliveInterval=15", "-o", "LogLevel=ERROR",
          "root@7.221.134.132", "bash", "-s"],
-        input=REMOTE_BASH, capture_output=True, text=True, encoding="utf-8", errors="replace", env=env, timeout=60
+        input=REMOTE_BASH.replace("\r\n", "\n").encode("utf-8"),
+        capture_output=True, env=env, timeout=60
     )
-    out = res.stdout or ""
-    if res.stderr:
-        out += "\n[SSH_STDERR]\n" + res.stderr
+    out = (res.stdout or b"").decode("utf-8", "replace")
+    err = (res.stderr or b"").decode("utf-8", "replace")
+    if err:
+        out += "\n[SSH_STDERR]\n" + err
     if res.returncode != 0:
         sys.stderr.write(out[-2500:] + "\n")
         sys.exit(res.returncode)
