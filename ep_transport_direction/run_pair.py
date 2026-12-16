@@ -16,7 +16,17 @@ assert pair in ('original','pod1')
 first,second=(57,58) if pair=='original' else (55,56)
 base_ordinal=0 if pair=='original' else 4
 destination=Path('D:/project/moegaMoePod/benchMark测试/transport-direction-20261216')
-prep=json.loads((destination/'prepare-v1.json').read_text(encoding='utf-8'))
+prepare_path=destination/'prepare-v1.json'
+if prepare_path.exists():
+    prep=json.loads(prepare_path.read_text(encoding='utf-8'))
+else:
+    # The overall CPU task exited nonzero because POD1's container was removed.
+    # Its saved, independently read receipt still proves the original pair ready.
+    diagnostic=json.loads((destination/'diagnose-prepare-v2.json').read_text(encoding='utf-8'))
+    assert diagnostic['read_only'] and not diagnostic['npu_started']
+    prep=diagnostic['receipt']
+assert prep['build']['revision']=='ca9264f1e74a9bc1042224062d81888811d81e5b'
+assert prep['build']['build_exit']==0 and not prep['npu_started']
 for suffix in (first,second):
     row=next(n for n in prep.get('nodes',[]) if n['host']=='7.248.102.'+str(suffix))
     assert row['status']=='PREPARED' and row['cpu_preflight_exit']==0
