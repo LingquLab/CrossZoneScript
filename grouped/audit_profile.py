@@ -1,0 +1,101 @@
+# Copyright (c) 2026 TileXR Project.
+# 独立收集四机采样，用统一SDK核验预期参与者并按实际组划分网络/Ready/SDMA时间。
+from pathlib import Path
+from remote_preflight import ns,root
+import argparse,json,shlex,base64,tarfile,io,re,sys,subprocess,math,statistics,gc
+a=argparse.ArgumentParser();a.add_argument('--args-file',type=Path,required=True);args=json.loads(a.parse_args().args_file.read_text())
+base='/cache/grouped-validation-d6ed91a6'
+source=root/'sources-v2/candidate-fixed';sys.path.insert(0,str(source/'tools/profiling/python'))
+from tilexr_profiling.manifest import merge_manifest_shards
+from tilexr_profiling.records import load_record_files
+mapping=source/'src/collectives/kernels/tilexr_alltoall_a5.mapping.json'
+def percentile(values,p):
+ values=sorted(values)
+ if not values:return None
+ x=(len(values)-1)*p;lo=int(x);hi=math.ceil(x)
+ return values[lo]+(values[hi]-values[lo])*(x-lo)
+def stats(v):
+ return {'n':len(v),'p50_us':percentile(v,.5),'p95_us':percentile(v,.95),'p99_us':percentile(v,.99),'max_us':max(v) if v else None}
+summaries=[]
+for label in args['labels']:
+ assert re.fullmatch('[a-zA-Z0-9_.-]+',label)
+ destination=root/'profile-evidence'/label;destination.mkdir(parents=True,exist_ok=True)
+ for i in range(4):
+  command='set -e; echo PROFBEGIN; tar czf - -C '+base+'/results/'+label+' profile | base64 -w0; echo; echo PROFEND'
+  p=ns['cloud'](i,command,capture_output=True,timeout=120)
+  (destination/('fetch-node%d.err'%i)).write_bytes(p.stderr);assert p.returncode==0
+  archive=base64.b64decode(p.stdout.split(b'PROFBEGIN')[-1].split(b'PROFEND')[0])
+  (destination/('node%d.tgz'%i)).write_bytes(archive)
+  with tarfile.open(fileobj=io.BytesIO(archive),mode='r:gz') as t:
+   for member in t:
+    if member.isdir():continue
+    assert member.isfile() and not member.name.startswith('/') and '..' not in Path(member.name).parts
+    path=destination/member.name;assert not path.exists(),'duplicate profile ownership'
+    path.parent.mkdir(parents=True,exist_ok=True);path.write_bytes(t.extractfile(member).read())
+ expected_dir=root/'case-evidence'/(label+'-expected')
+ models={};schedules={}
+ for p in (root/'case-evidence'/label).glob('rank*.log'):
+  rank=int(re.search(r'rank(\d+)',p.name).group(1));text=p.read_text(errors='replace')
+  for line in text.splitlines():
+   if line.startswith('CLOCK_MODEL '):models[rank]={k:float(v) for k,v in re.findall(r'(\w+)=([-+\d.eE]+)',line)}
+   if line.startswith('CLOCK_SCHEDULE '):schedules[rank]={k:int(v) for k,v in re.findall(r'(\w+)=(\d+)',line)}
+ def ref(rank,cycle):
+  if rank not in models:return None
+  m=models[rank];return m['anchor']+m['offset']+(cycle-m['anchor'])*(1+m['rate'])
+ for ordinal in range(4):
+  expected=json.loads((expected_dir/(str(ordinal)+'.json')).read_text());capture=expected['capture_id'];cap=destination/'profile'/capture
+  records=[cap/('rank-%d.records.bin'%rank) for rank in range(32)]
+  assert all(p.is_file() for p in records),'missing rank records'
+  shards=[]
+  for rank in range(32):
+   choices=list(cap.glob('rank-%d.records.bin.manifest-*.json'%rank));assert choices,'missing producer shard'
+   path=max(choices,key=lambda p:int(re.search(r'manifest-(\d+)\.json$',p.name).group(1)))
+   shards.append(path)
+  merged=merge_manifest_shards(expected,shards,mapping);manifest=cap/'merged-manifest.json';manifest.write_text(json.dumps(merged))
+  report=cap/'report'
+  command=[sys.executable,'-m','tilexr_profiling','--mapping',str(mapping),'--manifest',str(manifest),'--output-dir',str(report),'--artifacts','perfetto','markdown','json']
+  for p in records:command+=['--records',str(p)]
+  p=subprocess.run(command,env=dict(__import__('os').environ,PYTHONPATH=str(source/'tools/profiling/python')),capture_output=True,timeout=180)
+  (cap/'analysis-command.out').write_bytes(p.stdout);(cap/'analysis-command.err').write_bytes(p.stderr)
+  assert p.returncode==0,p.stderr.decode(errors='replace')[-1000:]
+  analysis=json.loads((report/'analysis.json').read_text());prov=analysis['provenance'];comp=prov['completeness']
+  assert prov['status']=='complete' and prov['health_status']=='complete',(prov['status'],prov['health_status'])
+  assert comp['expected_stream_count']==1536 and comp['usable_stream_count']==1536 and comp['missing_stream_count']==0 and comp['dropped_record_count']==0
+  files=load_record_files(records);stages={};group_rows=[];late=[];global_points={g:{k:[] for k in ['send_first','cq_last','ready_last','sdma_last']} for g in [0,1]}
+  perrank={r:{g:{'send':[],'cq':[],'ready':[],'sdma':[]} for g in [0,1]} for r in range(32)}
+  for f in files:
+   assert str(f.capture_id)==capture
+   for stream in f.streams:
+    rank=stream.id>>16;lane=stream.id&65535
+    values={}
+    for record in stream.records:
+     assert record.event_id not in values,'duplicate event in one fixed invocation'
+     values[record.event_id]=record.timestamp
+    for stage,base_id in [('clock_wait',1000),('send',2000),('cq',3000),('ready',4000),('copy',5000),('sdma',11000)]:
+     for peer in range(32):
+      begin=values.get(base_id+2*peer);end=values.get(base_id+2*peer+1)
+      if begin is None or end is None:continue
+      assert end>=begin
+      distance=min((peer-rank)%32,(rank-peer)%32);assert distance>0
+      group=(distance-1)//8
+      stages.setdefault(stage,[]).append((end-begin)/1000)
+      if stage=='clock_wait' and rank in schedules:
+       s=schedules[rank];target=s['base']+(ordinal+1)*s['period']+group*s['gap'];late.append((end-target)/1000)
+      if stage in ['send','cq','ready','sdma']:
+       perrank[rank][group][stage].append((begin,end))
+       if rank in models:
+        key={'send':'send_first','cq':'cq_last','ready':'ready_last','sdma':'sdma_last'}[stage]
+        global_points[group][key].append(ref(rank,begin if stage=='send' else end))
+  for rank,groups in perrank.items():
+   for g,values in groups.items():
+    first=min(b for b,e in values['send']) if values['send'] else None
+    group_rows.append({'rank':rank,'group':g,'last_cq_from_first_send_us':(max(e for b,e in values['cq'])-first)/1000 if values['cq'] and first is not None else None,'output_complete_from_first_send_us':(max(e for b,e in values['sdma'])-first)/1000 if values['sdma'] and first is not None else None})
+  aggregate={g:{key:(min(v) if key=='send_first' else max(v)) if v else None for key,v in points.items()} for g,points in global_points.items()}
+  isolation=None
+  if models:
+   boundary=aggregate[1]['send_first']
+   isolation={'cq_gap_us':(boundary-aggregate[0]['cq_last'])/1000,'output_gap_us':(boundary-aggregate[0]['sdma_last'])/1000,'group0_network_us':(aggregate[0]['cq_last']-aggregate[0]['send_first'])/1000,'group1_network_us':(aggregate[1]['cq_last']-aggregate[1]['send_first'])/1000,'models':len(models)}
+  row={'label':label,'capture':capture,'ordinal':ordinal,'coverage':comp,'health':prov['health_status'],'stage_latency':{k:stats(v) for k,v in stages.items()},'clock_wait_end_minus_target':stats(late),'aligned_group_isolation':isolation,'report':str(report),'group_rows':group_rows}
+  (cap/'group-analysis.json').write_text(json.dumps(row,indent=2));summary=dict(row);summary.pop('group_rows');summaries.append(summary)
+  del files,analysis;gc.collect()
+(root/'profile-evidence'/'summary.json').write_text(json.dumps(summaries,indent=2));print(json.dumps(summaries))
