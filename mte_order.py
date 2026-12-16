@@ -95,6 +95,9 @@ def run(opts, binary):
         check(acl.aclrtBinaryGetFunction(handle, b'mte_order_probe', C.byref(kernel)))
         error = torch.zeros(1, dtype=torch.int32, device='npu')
         dist.all_reduce(error)
+        torch.npu.synchronize()
+        host_group = dist.new_group(backend="gloo")
+        dist.barrier(group=host_group)
         comm = dist.group.WORLD._get_backend(torch.device('npu')).get_hccl_comm_name(rank)
         n, rounds = opts.lanes, opts.rounds
         stride = n * (7168 + 3 * 512)
