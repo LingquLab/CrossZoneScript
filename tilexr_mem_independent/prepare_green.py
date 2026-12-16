@@ -21,11 +21,19 @@ with contextlib.redirect_stdout(io.StringIO()) as output:
     runpy.run_path(str(folder.parent/'ep_transport_direction/observe_active_green.py'),run_name='__main__')
 prior=json.loads(output.getvalue())
 (destination/'previous-batches.json').write_text(json.dumps(prior,indent=2),encoding='utf-8')
-clone=Path(tempfile.mkdtemp(prefix='tilexr-independent-mem-'))
 git=['git','-c','core.autocrlf=false','-c','core.eol=lf']
-r=subprocess.run(git+['clone','--depth','1','--branch','feat/independent-mem-peer-probe-4abdd6b8',
-    'https://github.com/LingquLab/TileXR.git',str(clone)],capture_output=True,timeout=150)
-assert r.returncode==0,'TileXR source clone failed'
+clone=None
+for candidate in sorted(Path(tempfile.gettempdir()).glob('tilexr-independent-mem-*')):
+    if not (candidate/'.git').is_dir():continue
+    r=subprocess.run(git+['rev-parse','HEAD'],cwd=candidate,capture_output=True,text=True,timeout=15)
+    origin=subprocess.run(git+['remote','get-url','origin'],cwd=candidate,capture_output=True,text=True,timeout=15)
+    if r.returncode==0 and r.stdout.strip()==revision and origin.returncode==0 and origin.stdout.strip()=='https://github.com/LingquLab/TileXR.git':
+        clone=candidate;break
+if clone is None:
+    clone=Path(tempfile.mkdtemp(prefix='tilexr-independent-mem-'))
+    r=subprocess.run(git+['clone','--depth','1','--branch','feat/independent-mem-peer-probe-4abdd6b8',
+        'https://github.com/LingquLab/TileXR.git',str(clone)],capture_output=True,timeout=150)
+    assert r.returncode==0,'TileXR source clone failed'
 if subprocess.check_output(git+['rev-parse','HEAD'],cwd=clone,text=True).strip()!=revision:
     r=subprocess.run(git+['fetch','--depth','1','origin',revision],cwd=clone,capture_output=True,timeout=100)
     assert r.returncode==0,'Pinned TileXR fetch failed'
@@ -35,8 +43,8 @@ r=subprocess.run(git+['submodule','update','--init','--depth','1','3rdparty/spdl
 assert r.returncode==0,'Pinned spdlog fetch failed'
 packed=io.BytesIO()
 with tarfile.open(fileobj=packed,mode='w:gz',dereference=True) as archive:
-    for name in ['CMakeLists.txt','VERSION','LICENSE','src/comm','src/profiling','src/cmake','src/common',
-                 'include','tests/memory/peer_send','3rdparty/spdlog/include']:
+    for name in ['CMakeLists.txt','LICENSE','src/comm','src/profiling','src/cmake','src/common',
+                 'include','examples/profiling','tests/memory/peer_send','3rdparty/spdlog/include']:
         archive.add(clone/name,arcname=name)
 blob=packed.getvalue();assert len(blob)<8*1024*1024
 payload=json.dumps(dict(revision=revision,archive=base64.b64encode(blob).decode()))
