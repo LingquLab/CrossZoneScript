@@ -26,7 +26,7 @@ STABLE_IDLE_SECONDS = 15
 
 
 def hosts_have_starting_jobs(hosts):
-    cmd = "ps -eo args= | grep -E 'torch\\.distributed\\.run|test_mega_moe|worker\\.py|vllm|mindie_llm|megamoe' | grep -v grep | head -n 1"
+    cmd = "ps -eo comm=,args= | grep -E '^python[0-9.]*[[:space:]]' | grep -E 'torch\\.distributed\\.run|test_mega_moe\\.py|batch_launch\\.py|worker\\.py|vllm\\.entrypoints|mindie_llm' | grep -v grep | head -n 1"
     for h in hosts:
         p = subprocess.run(['ssh', '-o', 'BatchMode=yes', '-o', 'UpdateHostKeys=no', '-o', 'ConnectTimeout=8',
                             'root@' + h, cmd], capture_output=True, text=True, timeout=12)
