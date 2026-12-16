@@ -12,7 +12,7 @@ export LC_ALL=C
 
 TS=$(date +%Y%m%d_%H%M%S)
 RES_DIR="/share/mte-order-32p-crosspod/results_${TS}"
-ssh -o BatchMode=yes -o ConnectTimeout=8 -o StrictHostKeyChecking=no -p 22 root@7.248.102.68 "mkdir -p '$RES_DIR'" 2>/dev/null || true
+ssh -n -o BatchMode=yes -o ConnectTimeout=8 -o StrictHostKeyChecking=no -p 22 root@7.248.102.68 "mkdir -p '$RES_DIR'" </dev/null 2>/dev/null || true
 
 run_4node_test() {
   local name="$1"
@@ -169,6 +169,9 @@ def main():
         if res.returncode != 0:
             sys.stderr.write(out[-2500:] + "\n")
             sys.exit(res.returncode)
+        if not out.strip():
+            sys.stderr.write("EMPTY_REMOTE_STDOUT\n")
+            sys.exit(1)
         print(out.strip())
 
 
