@@ -21,8 +21,9 @@ for parent in ['/tmp','/workspace']:
   for mode in ['ep16','ep32']:
    header=root/mode/'src/deep_gemm/include/deep_gemm/ep16_send.hpp'
    if header.exists():record[mode+'_header_sha256']=hashlib.sha256(header.read_bytes()).hexdigest()
-  log=root/'ep16/logs/prepare.log'
-  if log.exists():record['build_log']=dict(bytes=log.stat().st_size,errors=[line[:300] for line in log.read_text(errors='replace').splitlines() if 'error:' in line or 'Error:' in line][-4:])
+  for name in ['prepare.log','resume-v2.log']:
+   log=root/'ep16/logs'/name
+   if log.exists():record[name]=dict(bytes=log.stat().st_size,errors=[line[:450] for line in log.read_text(errors='replace').splitlines() if any(key in line for key in ['error:','Error:','not found','No such file','GLIBCXX'])][-5:])
   result=root/'prepare.json'
   if result.exists():record['receipt']=json.loads(result.read_text())
  row['roots'].append(record)
