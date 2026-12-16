@@ -21,7 +21,11 @@ def main():
     parser=argparse.ArgumentParser();parser.add_argument('--args-file',type=Path)
     args=parser.parse_args()
     params=json.loads(args.args_file.read_text(encoding='utf-8')) if args.args_file else {}
-    assert set(params)<= {'export_id','cases','output_dir','recipe_subdir','include_routing','convert','source_variants'}
+    assert set(params)<= {'export_id','cases','output_dir','recipe_subdir','include_routing','convert','source_variants','nodes','world_size'}
+    nodes=params.get('nodes',[65,66,67,68]);world=params.get('world_size',32)
+    assert world in (16,32) and len(nodes)==world//8 and len(set(nodes))==len(nodes)
+    assert all(node in (65,66,67,68) for node in nodes)
+    assert world==32 or params.get('convert') is False, 'EP16_USES_EXPLICIT_RANK_CONVERSION'
     export_id=params.get('export_id','smoke02-export01')
     cases=params.get('cases',['sentinel-32p-bs32-smoke02-smoke-mte'])
     assert re.fullmatch('[a-z0-9.-]{1,40}',export_id)
@@ -43,11 +47,12 @@ def main():
     base=[ssh,'-i','C:/Users/c00838614/.ssh/codex_tilexr_ep_demo_ed25519','-p','8120',*opts,'root@7.221.134.132']
     exporter=Path(__file__).with_name('node_export.py').read_text(encoding='utf-8')
     remote='import concurrent.futures as cf,hashlib,json,pathlib,shlex,subprocess as sp\nopts='+repr(opts)+'\nexporter='+repr(exporter)+'\nexport_id='+repr(export_id)+'\ncases='+repr(cases)+'\n'
-    remote+='extra='+repr({key:params[key] for key in ('recipe_subdir','include_routing','source_variants') if key in params})+'\n'
+    remote+='extra='+repr({key:params[key] for key in ('recipe_subdir','include_routing','source_variants','nodes','world_size') if key in params})+'\n'
+    remote+='nodes='+repr(nodes)+'\n'
     remote+='''root=pathlib.Path('/home/cyj/combine32-compare/artifacts')
 root.mkdir(exist_ok=True)
 def one(node):
- config=dict(export_id=export_id,node=node,rank=node-65,cases=cases,**extra)
+ config=dict(export_id=export_id,node=node,rank=nodes.index(node),cases=cases,**extra)
  command='python3 -c '+shlex.quote('import sys;exec(sys.stdin.read())')+' '+shlex.quote(json.dumps(config))
  r=sp.run(['ssh',*opts,'root@7.248.102.'+str(node),command],input=exporter,capture_output=True,text=True,timeout=300)
  if r.returncode:return dict(node=node,exit_code=r.returncode,detail=r.stdout[-250:])
@@ -59,7 +64,7 @@ def one(node):
  assert transfer.returncode==0 and destination.stat().st_size==info['bytes']
  with destination.open('rb') as stream:assert hashlib.file_digest(stream,'sha256').hexdigest()==info['sha256']
  return dict(info,relay_archive=str(destination),exit_code=0)
-with cf.ThreadPoolExecutor(max_workers=4) as pool: rows=list(pool.map(one,[65,66,67,68]))
+with cf.ThreadPoolExecutor(max_workers=4) as pool: rows=list(pool.map(one,nodes))
 print(json.dumps(rows))
 raise SystemExit(0 if all(row['exit_code']==0 for row in rows) else 1)
 '''
@@ -67,7 +72,7 @@ raise SystemExit(0 if all(row['exit_code']==0 for row in rows) else 1)
     (out/'relay.log').write_text(result.stdout+'\n'+result.stderr,encoding='utf-8')
     assert result.returncode==0,'GREEN_ARCHIVE_EXPORT_FAILED'
     rows=json.JSONDecoder().raw_decode(result.stdout.lstrip())[0]
-    assert len(rows)==4 and all(r['exit_code']==0 for r in rows)
+    assert len(rows)==len(nodes) and all(r['exit_code']==0 for r in rows)
     needed=sum(r['expanded_bytes'] for r in rows)*2+512*1024**2
     assert shutil.disk_usage(out).free>needed,'WINDOWS_ARTIFACT_SPACE_INSUFFICIENT'
     archives=out/'archives';archives.mkdir()

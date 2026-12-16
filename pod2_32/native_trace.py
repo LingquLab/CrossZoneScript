@@ -65,26 +65,27 @@ def percentile(values, p):
     return values[lower]+(values[upper]-values[lower])*(location-lower)
 
 
-def case_info(directory):
+def case_info(directory, world_size=32):
+    assert world_size in (16,32)
     paths=sorted(directory.glob('node*/rank[0-9][0-9].json'))
     by_rank={}
     for path in paths:
         rows=json.loads(path.read_text(encoding='utf-8'))
         rank=rows[-1]['rank']
         assert path.name==f'rank{rank:02d}.json' and rank not in by_rank
-        assert all(row['rank']==rank and row['world_size']==32 and math.isfinite(row['duration_us']) and row['duration_us']>0 for row in rows)
+        assert all(row['rank']==rank and row['world_size']==world_size and math.isfinite(row['duration_us']) and row['duration_us']>0 for row in rows)
         assert all(not row['urma'] or row['urma_rows']==row['expected_urma_rows'] for row in rows)
         by_rank[rank]=(path,rows)
-    assert set(by_rank)==set(range(32)), 'INCOMPLETE_RANK_SET'
+    assert set(by_rank)==set(range(world_size)), 'INCOMPLETE_RANK_SET'
     settings={(rows[-1]['tokens'],rows[-1]['sentinel'],rows[-1]['urma']) for _,rows in by_rank.values()}
     assert len(settings)==1
     bs,sentinel,urma=settings.pop()
     assert bs in (32,64,128,256,512,1024)
-    return by_rank,dict(case=directory.name,bs=bs,variant='sentinel' if sentinel else 'original',backend='urma' if urma else 'mte',ranks=32)
+    return by_rank,dict(case=directory.name,bs=bs,variant='sentinel' if sentinel else 'original',backend='urma' if urma else 'mte',ranks=world_size)
 
 
-def convert_case(directory, output, names):
-    ranks,result=case_info(directory)
+def convert_case(directory, output, names, world_size=32):
+    ranks,result=case_info(directory,world_size)
     profiled=any(row['profiled'] for _,rows in ranks.values() for row in rows)
     if not profiled:
         measured={rank:[row for row in rows if row['measured']] for rank,(_,rows) in ranks.items()}
@@ -142,7 +143,7 @@ def convert_case(directory, output, names):
             semantics='Software issue and wait intervals; profiling launches are excluded from performance statistics',
             max_clock_error_bound_us=max(info['clock_alignment']['error_bound_cycles'] for _,_,info in prepared)/1000),stream)
         stream.write('}\n')
-    return dict(result,kind='profiling',binary_files=32,records=records,trace_events=events,dropped=0,
+    return dict(result,kind='profiling',binary_files=world_size,records=records,trace_events=events,dropped=0,
                 output_check='PASS',trace_json=str(trace))
 
 

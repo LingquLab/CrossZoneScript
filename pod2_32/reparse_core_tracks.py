@@ -11,7 +11,8 @@ import urllib.parse
 import rank_bins
 
 
-def check_edge(expected_cases=16,case_pattern=None):
+def check_edge(expected_cases=16,case_pattern=None,last_rank=31):
+    assert last_rank in (15,31)
     edge=next(p for p in (Path('C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe'),
         Path('C:/Program Files/Microsoft/Edge/Application/msedge.exe')) if p.is_file())
     profile=Path(tempfile.mkdtemp(prefix='edge-core-check-',dir=rank_bins.ROOT))
@@ -42,7 +43,7 @@ def check_edge(expected_cases=16,case_pattern=None):
             assert websocket.scheme=='ws' and websocket.hostname in ('127.0.0.1','localhost') and websocket.port==port
             command=['powershell.exe','-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-File',
                 str(Path(__file__).with_name('edge_core_check.ps1')),'-WebSocketUri',target['webSocketDebuggerUrl'],
-                '-TraceRoot',str(rank_bins.OUTPUT),'-ExpectedCases',str(expected_cases)]
+                '-TraceRoot',str(rank_bins.OUTPUT),'-ExpectedCases',str(expected_cases),'-LastRank',str(last_rank)]
             if case_pattern is not None:command+=['-CasePattern',case_pattern]
             result=sp.run(command,capture_output=True,text=True,timeout=360)
             (rank_bins.ROOT/'edge-core-check.log').write_text(result.stdout+'\n'+result.stderr,encoding='utf-8')

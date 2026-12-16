@@ -1,4 +1,4 @@
-param([string]$WebSocketUri, [string]$TraceRoot, [int]$ExpectedCases=16,
+param([string]$WebSocketUri, [string]$TraceRoot, [int]$ExpectedCases=16, [int]$LastRank=31,
       [string]$CasePattern='^bs(32|64|128|256|512|1024)_(mte|urma)_(org|sentinel)$')
 $ErrorActionPreference = 'Stop'
 $socket = [System.Net.WebSockets.ClientWebSocket]::new()
@@ -53,7 +53,7 @@ try {
 '@
     $verified = @()
     foreach ($folder in (Get-ChildItem -LiteralPath $TraceRoot -Directory | Where-Object {$_.Name -match $CasePattern} | Sort-Object Name)) {
-        foreach ($rank in @(0,31)) {
+        foreach ($rank in @(0,$LastRank)) {
             $path = Join-Path $folder.FullName ('rank{0:D2}.json' -f $rank)
             $text = [System.IO.File]::ReadAllText($path)
             $expression = $template.Replace('__TRACE__', $text)

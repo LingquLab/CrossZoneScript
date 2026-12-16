@@ -15,17 +15,20 @@ def main():
     export_id=config['export_id'];node=config['node'];rank=config['rank'];cases=config['cases']
     recipe=ROOT/config.get('recipe_subdir','recipe')
     assert recipe.resolve().is_relative_to(ROOT) and not recipe.is_symlink()
-    assert re.fullmatch('[a-z0-9.-]{1,40}',export_id) and node in (65,66,67,68) and rank==(node-65)
+    nodes=config.get('nodes',[65,66,67,68]);world=config.get('world_size',32)
+    assert world in (16,32) and len(nodes)==world//8 and len(set(nodes))==len(nodes)
+    assert all(value in (65,66,67,68) for value in nodes)
+    assert re.fullmatch('[a-z0-9.-]{1,40}',export_id) and node in nodes and rank==nodes.index(node)
     assert cases and len(cases)<=40 and len(cases)==len(set(cases))
     members=[]
     for case in cases:
-        assert re.fullmatch(r'(sentinel|pr3)-32p-bs(32|64|128|256|512|1024)-[a-z0-9.-]+-(mte|urma)',case)
+        assert re.fullmatch(r'(sentinel|pr3)-'+str(world)+r'p-bs(32|64|128|256|512|1024)-[a-z0-9.-]+-(mte|urma)',case)
         output=ROOT/case/('node'+str(rank))
         assert (output/'exit').read_text().strip()=='0','INNER_TEST_NOT_SUCCESSFUL'
         for global_rank in range(rank*8,rank*8+8):
             path=output/('rank%02d.json'%global_rank)
             records=json.loads(path.read_text())
-            assert records and all(row['rank']==global_rank and row['world_size']==32 for row in records)
+            assert records and all(row['rank']==global_rank and row['world_size']==world for row in records)
             members.append((path,'cases/'+case+'/'+output.name+'/'+path.name))
             if config.get('include_routing',False):
                 routing=output/('rank%02d-routing.json'%global_rank)
