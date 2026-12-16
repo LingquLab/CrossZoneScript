@@ -3,7 +3,7 @@
 from pathlib import Path
 import io,tarfile,hashlib,json,shlex,re,sys
 from remote_preflight import ns,root
-remote_root='/home/ma-user/work/grouped-validation-d6ed91a6'
+remote_root='/cache/grouped-validation-d6ed91a6'
 logdir=root/'build-evidence';logdir.mkdir(exist_ok=True)
 def call(command,data=None,timeout=120,label='query'):
  p=ns['cloud'](0,command,input=data,capture_output=True,timeout=timeout)
