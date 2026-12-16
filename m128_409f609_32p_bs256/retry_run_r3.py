@@ -1,4 +1,4 @@
-"""Fresh 20-minute wait-and-run retry for 409f609 32P BS256 (new one-shot receipt r3)."""
+"""Fresh 20-min wait-and-run for 409f609 32P BS256 with 15s consecutive-idle anti-collision guard."""
 import json
 
 import common
@@ -9,7 +9,9 @@ import fcntl
 import hashlib
 import json
 from pathlib import Path
+import subprocess
 import sys
+import time
 
 ROOT = Path(ROOT_VALUE)
 RUNTIME = ROOT / 'runtime'
@@ -18,8 +20,55 @@ import controller
 
 WAIT_TIMEOUT_SECONDS = 1200
 POLL_INTERVAL_SECONDS = 10
+STABLE_IDLE_SECONDS = 15
 controller.WAIT_TIMEOUT_SECONDS = WAIT_TIMEOUT_SECONDS
 controller.POLL_INTERVAL_SECONDS = POLL_INTERVAL_SECONDS
+
+
+def hosts_have_starting_jobs(hosts):
+    cmd = "ps -eo args= | grep -E 'torch\\.distributed\\.run|test_mega_moe|worker\\.py|vllm|mindie_llm|megamoe' | grep -v grep | head -n 1"
+    for h in hosts:
+        p = subprocess.run(['ssh', '-o', 'BatchMode=yes', '-o', 'UpdateHostKeys=no', '-o', 'ConnectTimeout=8',
+                            'root@' + h, cmd], capture_output=True, text=True, timeout=12)
+        if p.returncode == 0 and (p.stdout or '').strip():
+            return True
+    return False
+
+
+def acquire_32p_stable(prepared_groups, containers, pod_kind, run_id, state, save):
+    started = time.monotonic()
+    polls = []
+    while True:
+        snap, idle_hosts, pod_idle = controller.poll_all_128p()
+        polls.append(dict(observed_at_utc=datetime.now(timezone.utc).isoformat(), summary=snap['summary'], pod_idle=pod_idle))
+        (ROOT / 'resource-polls.json').write_text(json.dumps(polls, indent=2))
+        group_name, hosts = controller.pick_group(prepared_groups, idle_hosts)
+        if group_name is not None and not hosts_have_starting_jobs(hosts):
+            # Confirm group remains idle after STABLE_IDLE_SECONDS to avoid external inter-case gaps
+            time.sleep(STABLE_IDLE_SECONDS)
+            snap2, idle_hosts2, pod_idle2 = controller.poll_all_128p()
+            polls.append(dict(observed_at_utc=datetime.now(timezone.utc).isoformat(), summary=snap2['summary'], pod_idle=pod_idle2, stability_recheck=True))
+            (ROOT / 'resource-polls.json').write_text(json.dumps(polls, indent=2))
+            if set(hosts) <= idle_hosts2 and not hosts_have_starting_jobs(hosts):
+                # Now perform the atomic 4-host lease acquisition
+                orig_groups = {group_name: hosts}
+                orig_timeout = controller.WAIT_TIMEOUT_SECONDS
+                controller.WAIT_TIMEOUT_SECONDS = 25
+                try:
+                    return controller.acquire_32p(orig_groups, containers, pod_kind, run_id, state, save)
+                except RuntimeError:
+                    pass
+                finally:
+                    controller.WAIT_TIMEOUT_SECONDS = orig_timeout
+            pod_idle = pod_idle2
+
+        elapsed = time.monotonic() - started
+        state['resource_wait_used_seconds'] = round(elapsed, 1)
+        state['last_pod_idle'] = pod_idle
+        save()
+        if elapsed >= WAIT_TIMEOUT_SECONDS:
+            raise RuntimeError(f'No stably-idle prepared 32P group within {WAIT_TIMEOUT_SECONDS}s; last_pod_idle={pod_idle}')
+        time.sleep(min(POLL_INTERVAL_SECONDS, max(0.0, WAIT_TIMEOUT_SECONDS - elapsed)))
 
 
 def main():
@@ -56,7 +105,7 @@ def main():
 
         save()
         try:
-            group_name, hosts, clients, polls = controller.acquire_32p(
+            group_name, hosts, clients, polls = acquire_32p_stable(
                 offline['prepared_groups'], offline['containers'], offline['pod_kind'], run_id, state, save
             )
             state.update(stage='benchmark_running', test_started=True, resource_poll_count=len(polls))
@@ -100,6 +149,6 @@ if __name__ == '__main__':
 
 
 if __name__ == '__main__':
-    result = common.jump(RETRY_SOURCE, 2000)
+    result = common.jump(RETRY_SOURCE, 2040)
     print(json.dumps(result))
     raise SystemExit(0 if result.get('pass_') else 1)
