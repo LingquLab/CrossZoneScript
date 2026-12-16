@@ -16,15 +16,22 @@ assert pair in ('original','pod1')
 first,second=(57,58) if pair=='original' else (55,56)
 base_ordinal=0 if pair=='original' else 4
 destination=Path('D:/project/moegaMoePod/benchMark测试/transport-direction-20261216')
-prepare_path=destination/'prepare-v1.json'
-if prepare_path.exists():
-    prep=json.loads(prepare_path.read_text(encoding='utf-8'))
+runtime=None
+if pair=='pod1':
+    prep=json.loads((destination/'pod1-prepared-v1.json').read_text(encoding='utf-8'))
+    assert prep['all_prepared'], 'POD1 fixture compatibility check has not passed'
+    assert all(n['container']=='megamoepod-4abdd6b8-transport-v1' and
+               n['python_alias']=='/opt/megamoepod/python3' for n in prep['nodes'])
+    runtime=dict(container='megamoepod-4abdd6b8-transport-v1',python='/opt/megamoepod/python3')
 else:
-    # The overall CPU task exited nonzero because POD1's container was removed.
-    # Its saved, independently read receipt still proves the original pair ready.
-    diagnostic=json.loads((destination/'diagnose-prepare-v2.json').read_text(encoding='utf-8'))
-    assert diagnostic['read_only'] and not diagnostic['npu_started']
-    prep=diagnostic['receipt']
+    prepare_path=destination/'prepare-v1.json'
+    if prepare_path.exists():
+        prep=json.loads(prepare_path.read_text(encoding='utf-8'))
+    else:
+        # Independently read receipts prove this pair ready even if POD1 failed.
+        diagnostic=json.loads((destination/'diagnose-prepare-v2.json').read_text(encoding='utf-8'))
+        assert diagnostic['read_only'] and not diagnostic['npu_started']
+        prep=diagnostic['receipt']
 assert prep['build']['revision']=='ca9264f1e74a9bc1042224062d81888811d81e5b'
 assert prep['build']['build_exit']==0 and not prep['npu_started']
 for suffix in (first,second):
@@ -39,7 +46,7 @@ for offset,(kind,sender,receiver) in enumerate(plans):
     if remaining<900:
         results.append(dict(phase='PAIR_BUDGET_ENDED',transport=kind,sender=sender,receiver=receiver))
         break
-    case=make_case(pair,kind,sender,receiver,base_ordinal+offset)
+    case=make_case(pair,kind,sender,receiver,base_ordinal+offset,runtime=runtime)
     idle_budget=min(900,int(remaining)-900)
     source=case['controller'].replace('deadline = time.monotonic() + 900',
         'deadline = time.monotonic() + '+str(idle_budget))
@@ -67,7 +74,9 @@ for offset,(kind,sender,receiver) in enumerate(plans):
 all_pass=len(results)==4 and all(r.get('status')=='PASS' for r in results)
 waiting=any(r['phase'] in ('WAITING_IDLE_WINDOW_ENDED','PAIR_BUDGET_ENDED') for r in results)
 record=dict(pair=pair,benchmark_status='PASS' if all_pass else 'WAITING_IDLE' if waiting else 'NOT_PASS',
-            phase='FINISHED',cases=results,evidence_saved=str(state_path))
+            phase='FINISHED',cases=results,
+            runtime_environments=[{k:n[k] for k in ['host','container','sdk','python','packages'] if k in n} for n in prep['nodes'] if n['host'] in ['7.248.102.'+str(first),'7.248.102.'+str(second)]],
+            evidence_saved=str(state_path))
 state_path.write_text(json.dumps(record,indent=2),encoding='utf-8')
 print(json.dumps(record))
 if not all_pass and not waiting:raise SystemExit(1)
