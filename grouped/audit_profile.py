@@ -5,7 +5,12 @@ from remote_preflight import ns,root
 import argparse,json,shlex,base64,tarfile,io,re,sys,subprocess,math,statistics,gc
 a=argparse.ArgumentParser();a.add_argument('--args-file',type=Path,required=True);args=json.loads(a.parse_args().args_file.read_text())
 base='/cache/grouped-validation-d6ed91a6'
-source=root/'sources-v2/candidate-fixed';sys.path.insert(0,str(source/'tools/profiling/python'))
+source=root/'sources-v2/candidate-fixed'
+if args.get('tool_revision'):
+ assert re.fullmatch('[0-9a-f]{40}',args['tool_revision'])
+ source=root/'sdk-sources'/args['tool_revision']
+ assert subprocess.check_output(['git','-C',str(source),'rev-parse','HEAD'],text=True).strip()==args['tool_revision']
+sys.path.insert(0,str(source/'tools/profiling/python'))
 from tilexr_profiling.manifest import merge_manifest_shards
 from tilexr_profiling.records import load_record_files
 mapping=source/'src/collectives/kernels/tilexr_alltoall_a5.mapping.json'
