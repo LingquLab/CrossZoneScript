@@ -10,12 +10,13 @@ from auth import run_jump
 base=Path('D:/project/moegaMoePod/benchMark测试/tilexr-independent-mem-20261216')
 selected=json.loads((base/'selected-pair-v1.json').read_text(encoding='utf-8'))
 nodes=[{k:n[k] for k in ('host','port','container','python','suffix')} for n in selected['selected']]
+nodes.append(dict(host='7.248.102.57',port=22,suffix=57))
 remote='''from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import base64,json,shlex,subprocess,time
 nodes=NODES
 record=dict(read_only=True,new_benchmark_started=False,controllers=[])
-for name in ['tilexr-qualification-controller-4abdd6b8-v2','tilexr-native-controller-tilexr-independent-mem-58to59-v1']:
+for name in ['tilexr-qualification-controller-4abdd6b8-v3','tilexr-native-controller-tilexr-independent-mem-58to59-v1']:
  root=Path('/dev/shm')/name
  row=dict(name=name,exists=root.exists())
  for filename in ['status.json','result.json']:
@@ -33,7 +34,7 @@ def read_node(node):
  host_code="""import json
 from pathlib import Path
 r=dict(read_only=True)
-root=Path('/dev/shm/tilexr-qualification-master-4abdd6b8-v2')
+root=Path('/dev/shm/tilexr-qualification-master-4abdd6b8-v3')
 for filename in ['smoke-result.json','baseline-result.json']:
  p=root/filename
  if p.exists():
@@ -62,7 +63,7 @@ print(json.dumps(record))
 '''.replace('NODES',repr(nodes))
 compile(remote,'observe-current-pure-tilexr-run','exec')
 record=json.loads(run_jump('python3 -',input_data=remote.encode(),timeout=50))
-path=base/'observation-v2.json'
+path=base/'observation-v3.json'
 path.write_text(json.dumps(record,indent=2),encoding='utf-8')
 record['evidence_saved']=str(path)
 print(json.dumps(record))
