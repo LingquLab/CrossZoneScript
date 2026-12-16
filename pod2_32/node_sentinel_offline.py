@@ -9,7 +9,7 @@ import subprocess as sp
 import sys
 
 ROOT = Path('/home/cyj/combine32-compare')
-FOLDER = ROOT / 'tilexr1216/offline'
+FOLDER = ROOT / 'tilexr1216/offline-v2'
 SOURCE = ROOT / 'tilexr-reduce1216'
 PIN = 'c6b9053535e338f7173e74f3f0a4aa84900bfc06'
 
@@ -19,16 +19,19 @@ def run_inside():
     assert meta['original_revision']==PIN
     for name,digest in meta['kernel_sha256'].items():
         assert hashlib.sha256((SOURCE/name).read_bytes()).hexdigest()==digest
-    archs={json.loads(path.read_text())['compiler_options']['arch'] for path in
-        (ROOT/'tilexr-reduce1216-work/jit').rglob('meta.json')}
+    native=[json.loads(path.read_text())['compiler_options'] for path in
+        (ROOT/'tilexr-reduce1216-work/jit').rglob('meta.json') if path.parent.name.startswith('mega_moe_dispatch_urma.')]
+    assert native and all('-std=c++17' in row['extra_bisheng_flags'] for row in native)
+    archs={row['arch'] for row in native}
     assert len(archs)==1
     arch=archs.pop()
     assert isinstance(arch,int) and 0<arch<10000
     toolkit=Path(os.environ['ASCEND_HOME_PATH'])
     compile_args=[str(toolkit/'bin/bisheng'),'-O3','--npu-arch=dav-'+str(arch),'--cce-aicore-only',
         '-mllvm','-enable-hiipu-vf-loop-unroll','-mllvm','-cce-aicore-dcpreload-args=false',
-        '--cce-disable-vf-stack-reserved-ubuf','-std=c++20','-DDEEP_GEMM_DISPATCH_TIMER=0',
-        '-DDEEP_GEMM_COMBINE_SENTINEL=1','-I'+str(SOURCE/'deep_gemm/include'),
+        '--cce-disable-vf-stack-reserved-ubuf','-std=c++17','-DDEEP_GEMM_DISPATCH_TIMER=0',
+        '-DDEEP_GEMM_DISPATCH_TILEXR=1','-DDEEP_GEMM_TILEXR_OP_MODE=2','-DDEEP_GEMM_COMBINE_SENTINEL=1',
+        '-I'+str(SOURCE/'deep_gemm/include'),'-I'+str(ROOT/'tilexr-reduce1216-work/TileXR/include'),
         '-I'+str(toolkit/'aarch64-linux/asc/include/adv_api'),str(FOLDER/'sentinel_reduce_offline.asc'),
         '-o',str(FOLDER/'probe.rel.o')]
     commands=[compile_args,[str(toolkit/'bin/ld.lld'),'-m','aicorelinux','-Ttext','0','--no-mmap-output-file',
