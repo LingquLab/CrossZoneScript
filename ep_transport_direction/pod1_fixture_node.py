@@ -10,7 +10,7 @@ name='megamoepod-4abdd6b8-transport-v1'
 image='deepep_test_zzy:a-ep64-20261213'
 expected_image={55:'75647a6d2df8',56:'696f9817db28'}[suffix]
 session='4abdd6b8-28d3-419a-b8e3-f58c6e66f687'
-receipt=Path('/dev/shm/megamoepod-4abdd6b8-transport-fixture-v1.json')
+receipt=Path('/dev/shm/megamoepod-4abdd6b8-transport-fixture-v2.json')
 assert not receipt.exists(),'Read the existing fixture receipt before replay'
 record=dict(host='7.248.102.'+str(suffix),container=name,image=image,npu_started=False,phase='INSPECTING')
 
@@ -26,10 +26,12 @@ try:
     record['image_id']=image_info['Id']
     existing=subprocess.run(['docker','container','inspect',name],capture_output=True,text=True,timeout=10)
     assert existing.returncode!=0,'Named fixture already exists; inspect it before reuse'
-    required=['/dev/davinci'+str(i) for i in range(8)]+['/dev/davinci_manager','/dev/devmm_svm','/dev/hisi_hdc']
+    required=['/dev/davinci'+str(i) for i in range(8)]+['/dev/davinci_manager','/dev/hisi_hdc']
     assert all(Path(p).exists() and stat.S_ISCHR(Path(p).stat().st_mode) for p in required), 'Required NPU device nodes are missing'
+    # Atlas 950 on these hosts uses UMMU; devmm_svm is absent.
+    assert Path('/dev/ummu').exists() and Path('/dev/uburma').is_dir(), 'UMMU/UBURMA device layout changed'
     devices=set(required)
-    for base in ['/dev/uburma','/dev/urma']:
+    for base in ['/dev/ummu','/dev/uburma','/dev/urma','/dev/devmm_svm']:
         p=Path(base)
         candidates=list(p.iterdir()) if p.is_dir() else [p]
         for item in candidates:

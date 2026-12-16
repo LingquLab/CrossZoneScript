@@ -9,17 +9,19 @@ from auth import run_jump
 
 folder=Path(__file__).parent
 fixture64=base64.b64encode((folder/'pod1_fixture_node.py').read_bytes()).decode()
-deploy64=base64.b64encode((folder/'deploy_node.py').read_bytes()).decode()
+deploy_source=(folder/'deploy_node.py').read_text().replace('/ep-transport-4abdd6b8-v1','/ep-transport-4abdd6b8-v2')
+compile(deploy_source,'pod1_deploy_v2','exec')
+deploy64=base64.b64encode(deploy_source.encode()).decode()
 remote='''import concurrent.futures,json,shlex,subprocess
 from pathlib import Path
 fixture64=FIXTURE64
 deploy64=DEPLOY64
-base=Path('/dev/shm/ep-transport-prepare-4abdd6b8-v1')
+base=Path('/dev/shm/ep-transport-prepare-4abdd6b8-v2')
 prior=json.loads((base/'result.json').read_text())
 assert prior['build']['status']=='BUILT' and prior['build']['build_exit']==0
-assert prior['build']['revision']=='ca9264f1e74a9bc1042224062d81888811d81e5b'
+assert prior['build']['revision']=='8b37b233b275103144ac78492db2892a860a4d5f'
 bundle=(base/'bundle.tgz').read_bytes()
-stage=Path('/dev/shm/ep-transport-pod1-fixture-4abdd6b8-v1');stage.mkdir(exist_ok=False)
+stage=Path('/dev/shm/ep-transport-pod1-fixture-4abdd6b8-v2');stage.mkdir(exist_ok=False)
 def prepare(suffix):
  code='import base64;exec(base64.b64decode('+repr(fixture64)+'))'
  command='python3 -c '+shlex.quote(code)+' '+str(suffix)
@@ -46,7 +48,7 @@ print(json.dumps(record))
 compile(remote,'pod1_private_fixture_preparation','exec')
 record=json.loads(run_jump('python3 -',input_data=remote.encode(),timeout=270))
 destination=Path('D:/project/moegaMoePod/benchMark测试/transport-direction-20261216')
-(destination/'pod1-prepared-v1.json').write_text(json.dumps(record,indent=2),encoding='utf-8')
+(destination/'pod1-prepared-v2.json').write_text(json.dumps(record,indent=2),encoding='utf-8')
 state=destination/'original-state-v1.json'
 if state.exists():
  original=json.loads(state.read_text(encoding='utf-8'))
@@ -58,6 +60,6 @@ if state.exists():
   observe = "import json;from pathlib import Path;p=Path('/dev/shm/ep-transport-controller-4abdd6b8-"+current+"/status.json');r=json.loads(p.read_text()) if p.exists() else dict(phase='CONTROLLER_STARTING');print(json.dumps({k:r[k] for k in ['phase','npu_started','status','error'] if k in r}))"
   try:record['original_task']['controller']=json.loads(run_jump('python3 -',input_data=observe.encode(),timeout=20))
   except Exception as exc:record['original_task']['observation_error']=type(exc).__name__
-record['evidence_saved']=str(destination/'pod1-prepared-v1.json')
+record['evidence_saved']=str(destination/'pod1-prepared-v2.json')
 print(json.dumps(record))
 if not record['all_prepared']:raise SystemExit(1)
