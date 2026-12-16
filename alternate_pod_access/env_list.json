@@ -1,0 +1,57 @@
+{
+  "version": 1,
+  "defaults": {
+    "user": "root",
+    "port": 22,
+    "devices": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7
+    ],
+    "connect_timeout_seconds": 5,
+    "probe_timeout_seconds": 15
+  },
+  "environments": [
+    {
+      "name": "pod1-1",
+      "host": "7.248.102.53",
+      "port": 2222
+    },
+    {
+      "name": "pod1-2",
+      "host": "7.248.102.54",
+      "port": 2222
+    },
+    {
+      "name": "pod1-3",
+      "host": "7.248.102.55",
+      "port": 2222
+    },
+    {
+      "name": "pod1-4",
+      "host": "7.248.102.56",
+      "port": 2222
+    },
+    {
+      "name": "pod2-1",
+      "host": "7.248.102.65"
+    },
+    {
+      "name": "pod2-2",
+      "host": "7.248.102.66"
+    },
+    {
+      "name": "pod2-3",
+      "host": "7.248.102.67"
+    },
+    {
+      "name": "pod2-4",
+      "host": "7.248.102.68"
+    }
+  ]
+}
