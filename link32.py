@@ -14,5 +14,5 @@ prefix=r'''
 set -e
 base=$(ip -o -4 addr show bond0.700 | awk '{print $4}' | grep '\.53/' | head -1 | cut -d. -f1-3)
 test -n "$base" || { echo no_bond; exit 1; }
-node(){ local port=22 i=$1; shift; if [[ $i == 53 ]]; then port=2222; fi; ssh -T -o BatchMode=yes -o ConnectTimeout=7 -p "$port" root@$base.$i "$@"; }
+node(){ local port=22 i=$1; shift; if [[ $i == 53 ]]; then port=2222; fi; ssh -T -o StrictHostKeyChecking=accept-new -o BatchMode=yes -o ConnectTimeout=7 -p "$port" root@$base.$i "$@"; }
 '''
