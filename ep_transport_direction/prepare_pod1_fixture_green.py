@@ -52,6 +52,12 @@ if state.exists():
  original=json.loads(state.read_text(encoding='utf-8'))
  record['original_task']={k:original[k] for k in ['phase','current','benchmark_status'] if k in original}
  record['original_task']['completed_cases']=len(original.get('cases',[]))
+ if original.get('current'):
+  current=original['current']
+  assert current in ['original-urma-57to58-v1','original-mem-58to57-v1','original-urma-58to57-v1','original-mem-57to58-v1']
+  observe = "import json;from pathlib import Path;p=Path('/dev/shm/ep-transport-controller-4abdd6b8-"+current+"/status.json');r=json.loads(p.read_text()) if p.exists() else dict(phase='CONTROLLER_STARTING');print(json.dumps({k:r[k] for k in ['phase','npu_started','status','error'] if k in r}))"
+  try:record['original_task']['controller']=json.loads(run_jump('python3 -',input_data=observe.encode(),timeout=20))
+  except Exception as exc:record['original_task']['observation_error']=type(exc).__name__
 record['evidence_saved']=str(destination/'pod1-prepared-v1.json')
 print(json.dumps(record))
 if not record['all_prepared']:raise SystemExit(1)
