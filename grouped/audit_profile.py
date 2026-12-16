@@ -38,6 +38,10 @@ for label in args['labels']:
     path=destination/member.name;payload=t.extractfile(member).read()
     if path.exists():assert path.read_bytes()==payload,'conflicting saved profile bytes'
     else:path.parent.mkdir(parents=True,exist_ok=True);path.write_bytes(payload)
+ case_info=json.loads((root/'case-evidence'/(label+'-summary.json')).read_text())['case']
+ interleave=bool(case_info.get('interleave',False))
+ def logical(rank):
+  return (rank&3)+(rank//8)*4+(rank&4)*4 if interleave else rank
  expected_dir=root/'case-evidence'/(label+'-expected')
  models={};schedules={}
  for p in (root/'case-evidence'/label).glob('rank*.log'):
@@ -100,7 +104,7 @@ for label in args['labels']:
       begin=values.get(base_id+2*peer);end=values.get(base_id+2*peer+1)
       if begin is None or end is None:continue
       assert end>=begin
-      distance=min((peer-rank)%32,(rank-peer)%32);assert distance>0
+      distance=min((logical(peer)-logical(rank))%32,(logical(rank)-logical(peer))%32);assert distance>0
       group=(distance-1)//8
       stages.setdefault(stage,[]).append((end-begin)/1000)
       if stage=='clock_wait' and rank in schedules:
@@ -119,7 +123,7 @@ for label in args['labels']:
   if models:
    boundary=aggregate[1]['send_first']
    isolation={'cq_gap_us':(boundary-aggregate[0]['cq_last'])/1000,'output_gap_us':(boundary-aggregate[0]['sdma_last'])/1000,'group0_network_us':(aggregate[0]['cq_last']-aggregate[0]['send_first'])/1000,'group1_network_us':(aggregate[1]['cq_last']-aggregate[1]['send_first'])/1000,'models':len(models)}
-  row={'label':label,'capture':capture,'ordinal':ordinal,'coverage':comp,'health':health_state,'stage_latency':{k:stats(v) for k,v in stages.items()},'clock_wait_end_minus_target':stats(late),'aligned_group_isolation':isolation,'report':str(report) if not args.get('raw_only',False) else None,'group_rows':group_rows}
+  row={'label':label,'capture':capture,'ordinal':ordinal,'configuration':case_info,'tool_revision':args.get('tool_revision'),'coverage':comp,'health':health_state,'stage_latency':{k:stats(v) for k,v in stages.items()},'clock_wait_end_minus_target':stats(late),'aligned_group_isolation':isolation,'report':str(report) if not args.get('raw_only',False) else None,'group_rows':group_rows}
   (cap/('group-analysis-raw.json' if args.get('raw_only',False) else 'group-analysis.json')).write_text(json.dumps(row,indent=2));summary=dict(row);summary.pop('group_rows');summaries.append(summary)
   del files;gc.collect()
 (root/'profile-evidence'/('summary-raw.json' if args.get('raw_only',False) else 'summary.json')).write_text(json.dumps(summaries,indent=2));print(json.dumps(summaries))
