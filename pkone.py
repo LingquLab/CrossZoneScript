@@ -11,7 +11,7 @@ def instrument(src,path):
             char file[256];
             std::snprintf(file,sizeof(file),"TRACE/%u.csv",id);
             if (auto *f=std::fopen(file,"w")) {
-                for(unsigned j=0;j<count;++j) {
+                for(unsigned j=0;j<count && j<731;++j) {
                     for(auto v:values[j]) std::fprintf(f,"%lld ",v);
                     std::fputc(10,f);
                 }
