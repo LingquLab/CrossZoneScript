@@ -22,7 +22,11 @@ def verify(i):
  maps={}
  for line in lines[1:]:
   local,port,index=line.split();maps.setdefault(local,{})[port]=int(index)
- assert len(maps)==8 and all(m==expected for m in maps.values())
+ reference_code="import json; j=json.load(open('/etc/hccl_rootinfo.json')); result={};\nfor d in j['rank_list']:\n addresses=[a for level in d['level_list'] for a in level['rank_addr_list'] if a.get('addr_type')=='EID']; assert len(addresses)==9; result[str(d['local_id'])]={port:index for index,a in enumerate(addresses) for port in a['ports']}\nprint(json.dumps(result))"
+ reference=call(i,'python3 -c '+shlex.quote(reference_code),label='reference').decode(errors='replace')
+ expected_maps=json.loads(reference.splitlines()[-1])
+ assert len(maps)==8 and maps==expected_maps
+ assert all(sum(index==7 for index in m.values())==2 and sum(index==8 for index in m.values())==6 and 'd2h' not in m for m in maps.values())
  return {'node':i,'cards':8,'eids_per_card':9,'primary_eid_index':7,'secondary_eid_index':8,'host_ip_indexed':False,'original_file_sha256':out.split('RPEND')[-1].strip().split()[0]}
 with concurrent.futures.ThreadPoolExecutor(max_workers=4) as p:rows=list(p.map(verify,range(4)))
 (evidence/'summary.json').write_text(json.dumps(rows,indent=2));print(json.dumps(rows))
