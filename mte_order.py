@@ -29,8 +29,8 @@ class Args(C.Structure):
         (name, C.c_uint32) for name in ('rank', 'mode', 'lanes', 'rounds')]
 
 
-def build(directory):
-    src = Path(__file__).resolve().with_suffix('.asc')
+def build(directory, source=__file__):
+    src = Path(source).resolve().with_suffix('.asc')
     sdk = Path(os.environ['ASCEND_HOME_PATH'])
     obj = directory / 'kernel.o'
     binary = directory / 'probe.o'
