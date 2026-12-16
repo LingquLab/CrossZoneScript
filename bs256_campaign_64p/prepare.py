@@ -1,6 +1,7 @@
 """Offline CPU-only build (on .61/deepep_test) and 12-host deploy/verify for 64P BS256 (m128_v0 + dual_v5)."""
 import json
 from pathlib import Path
+import sys
 
 import common
 
@@ -243,15 +244,18 @@ def main():
     common.upload_to_jump(src_arc, common.ROOT + '/dual_v5-source.tar.gz', timeout=180)
     build_res = common.jump(build_stage_source(), 1900)
     if not build_res.get('pass_'):
-        print(json.dumps(build_res))
+        sys.stderr.write(json.dumps(build_res)[-2500:] + '\n')
         return 1
     deploy_res = common.jump(deploy_stage_source(build_res), 480)
     out = dict(build=dict(pass_=True, branches=[
         dict(branch=b['branch'], commit=b['commit'][:12], seconds=b['seconds'], cache_entries=b['cache_entries'])
         for b in build_res['branches']
     ]), deploy=deploy_res)
+    if not deploy_res.get('pass_'):
+        sys.stderr.write(json.dumps(out)[-2500:] + '\n')
+        return 1
     print(json.dumps(out))
-    return 0 if deploy_res.get('pass_') else 1
+    return 0
 
 
 if __name__ == '__main__':

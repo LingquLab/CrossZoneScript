@@ -75,15 +75,15 @@ def prepare_branch_cache(task, snapshot, union_sync_mode, env):
         '    w.dispatch_storage.hidden, return_batch_width(256));\n'
         '}\n'
     )
-    cxx = str(CANN / 'tools/hcc/bin/aarch64-target-linux-gnu-g++')
+    host_gxx = shutil.which('g++') or '/usr/bin/g++'
     with (task / 'workspace-build.log').open('w') as log:
         p = subprocess.run(
-            [cxx, '-std=c++20', '-I' + str(snapshot / 'deep_gemm/include'), str(cpp), '-o', str(exe)],
-            env=env, stdout=log, stderr=subprocess.STDOUT, timeout=45,
+            [host_gxx, '-std=c++20', '-I' + str(snapshot / 'deep_gemm/include'), str(cpp), '-o', str(exe)],
+            stdout=log, stderr=subprocess.STDOUT, timeout=45,
         )
     assert p.returncode == 0, f'Workspace probe build failed: {task}/workspace-build.log'
     bm, bn, bk, progress, workspace_bytes, base, capacity, experts, hidden, batch = list(
-        map(int, subprocess.check_output([str(exe)], env=env, text=True).strip().split())
+        map(int, subprocess.check_output([str(exe)], text=True).strip().split())
     )
     assert batch in (1, 4), f'Unexpected batch width: {batch}'
 
