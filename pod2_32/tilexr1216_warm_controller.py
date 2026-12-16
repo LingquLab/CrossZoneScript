@@ -40,6 +40,10 @@ def cold_evidence():
 
 
 def main():
+    marker=suite.ROOT/'tilexr1216/PERFORMANCE.PAUSED'
+    if marker.exists():
+        print(json.dumps(dict(stage='PERFORMANCE_PAUSED_BY_USER',marker=str(marker))),flush=True)
+        return 0
     evidence = cold_evidence()
     REPORT.mkdir(parents=True,exist_ok=True)
     path = REPORT / 'cold-validation-status.json'
