@@ -9,7 +9,7 @@ def jump(script,timeout=50):
         env=dict(os.environ,SSH_ASKPASS=str(ask),SSH_ASKPASS_REQUIRE='force',DISPLAY='1',EP_CRED=str(creds[0]))
         r=sp.run(['ssh','-T','-p','8120','-o','StrictHostKeyChecking=yes','-o','NumberOfPasswordPrompts=1','-o','ConnectTimeout=12','root@'+host,'bash -s'],input=script.encode(),env=env,capture_output=True,timeout=timeout)
         print(r.stderr.decode(errors="replace").splitlines()[-1][:110] if r.returncode and r.stderr else "",r.stdout.decode(errors='replace').replace('\r','')[:3600])
-        raise SystemExit(r.returncode)
+        print("jump_rc",r.returncode)
 prefix=r'''
 set -e
 base=$(ip -o -4 addr show bond0.700 | awk '{print $4}' | grep '.53/' | head -1 | cut -d. -f1-3)

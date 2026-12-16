@@ -21,8 +21,8 @@ for i in 65 66 67 68; do
 echo node$i
 node $i bash -s <<'NODE'
 npu-smi info|grep -c 'No running'
-docker ps -a --format '{{.Names}} {{.State}}'|grep -E 'deep_test_zzy|megamoe_hzy_p257'
-docker exec deep_test_zzy bash -c 'ls -d /usr/local/Ascend/cann* /usr/local/python3*; which python3; ls /share/deepep-test-r207-*/workspace/urma-packet-probe-92a5508/deep_gemm/_C*.so; find /workspace -maxdepth 4 -name "_C*.so"|grep deep_gemm|head -2; df -h /dev/shm|tail -1'
+docker ps -a --format '{{.Names}} {{.State}}'|grep -E 'zzy|deep|megamoe'
+docker exec megamoe_hzy_p257 bash -c 'ls -d /usr/local/Ascend/cann* /usr/local/python3*; which python3; ls /share/deepep-test-r207-*/workspace/urma-packet-probe-92a5508/deep_gemm/_C*.so; find /workspace -maxdepth 4 -name "_C*.so"|grep deep_gemm|head -2; df -h /dev/shm|tail -1'
 NODE
 echo rc=$?
 done
