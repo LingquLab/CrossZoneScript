@@ -21,7 +21,7 @@ def main():
     parser=argparse.ArgumentParser();parser.add_argument('--args-file',type=Path)
     args=parser.parse_args()
     params=json.loads(args.args_file.read_text(encoding='utf-8')) if args.args_file else {}
-    assert set(params)<= {'export_id','cases','output_dir','recipe_subdir','include_routing','convert'}
+    assert set(params)<= {'export_id','cases','output_dir','recipe_subdir','include_routing','convert','source_variants'}
     export_id=params.get('export_id','smoke02-export01')
     cases=params.get('cases',['sentinel-32p-bs32-smoke02-smoke-mte'])
     assert re.fullmatch('[a-z0-9.-]{1,40}',export_id)
@@ -43,7 +43,7 @@ def main():
     base=[ssh,'-i','C:/Users/c00838614/.ssh/codex_tilexr_ep_demo_ed25519','-p','8120',*opts,'root@7.221.134.132']
     exporter=Path(__file__).with_name('node_export.py').read_text(encoding='utf-8')
     remote='import concurrent.futures as cf,hashlib,json,pathlib,shlex,subprocess as sp\nopts='+repr(opts)+'\nexporter='+repr(exporter)+'\nexport_id='+repr(export_id)+'\ncases='+repr(cases)+'\n'
-    remote+='extra='+repr({key:params[key] for key in ('recipe_subdir','include_routing') if key in params})+'\n'
+    remote+='extra='+repr({key:params[key] for key in ('recipe_subdir','include_routing','source_variants') if key in params})+'\n'
     remote+='''root=pathlib.Path('/home/cyj/combine32-compare/artifacts')
 root.mkdir(exist_ok=True)
 def one(node):

@@ -51,7 +51,9 @@ def main():
         assert json.loads(capacity.read_text())['data_mib']==2432
         members.append((capacity,'meta/capacity-node'+str(node)+'.json'))
     for variant in ('sentinel','original'):
-        members.append((ROOT/variant/'ep32-build-source.json','meta/'+variant+'-build-source.json'))
+        source=config.get('source_variants',{}).get(variant,variant)
+        assert re.fullmatch('[a-z0-9-]+',source)
+        members.append((ROOT/source/'ep32-build-source.json','meta/'+variant+'-build-source.json'))
     for path,name in members:
         assert path.is_file() and not path.is_symlink() and path.resolve().is_relative_to(ROOT)
     folder=ROOT/'artifacts';folder.mkdir(exist_ok=True)
