@@ -22,9 +22,15 @@ if subprocess.check_output(['git','rev-parse','HEAD'],cwd=clone,text=True).strip
  assert r.returncode==0
  r=subprocess.run(git+['checkout','--detach',revision],cwd=clone,capture_output=True,timeout=30)
  assert r.returncode==0
-r=subprocess.run(git+['fetch','--depth','1','origin',native_revision],cwd=clone,capture_output=True,timeout=120)
-assert r.returncode==0,'Native reference fetch failed'
-assert not subprocess.check_output(git+['diff',native_revision,revision,'--','csrc','deep_gemm'],cwd=clone), 'Native sources changed; do not reuse an old extension'
+# These tree IDs were checked in blue against both the native build revision
+# and this exact public probe revision. No second network fetch is needed.
+expected_native_trees = {
+ 'csrc':'f869ca7cf7e7b4cb4e8af02032015360ddb4e48b',
+ 'deep_gemm':'a768d25da1c8b504cd71e4d005c55b39bacf12f9',
+}
+for directory, expected in expected_native_trees.items():
+ actual=subprocess.check_output(git+['rev-parse',revision+':'+directory],cwd=clone,text=True).strip()
+ assert actual==expected, 'Native source tree changed: '+directory
 files={}
 for subdir in ['tests/ep_mem_mapping_probe','tests/ep32_urma_probe']:
  for p in (clone/subdir).iterdir():
