@@ -3,7 +3,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import json,shlex,subprocess
 config=__CONFIG__
-stage=Path('/dev/shm/tilexr-mte3-pod2pair-deploy-4abdd6b8-v1');stage.mkdir(exist_ok=False)
+stage=Path('/dev/shm')/config.get('deploy_name','tilexr-mte3-pod2pair-deploy-4abdd6b8-v1');stage.mkdir(exist_ok=False)
 def ssh(node,command,**kwargs):
  return subprocess.run(['ssh','-T','-o','BatchMode=yes','-o','ConnectTimeout=5','-p',str(node['port']),'root@'+node['host'],command],**kwargs)
 p=ssh(dict(host='7.248.102.57',port=22),shlex.join(['docker','exec','deepep_test','tar','-czf','-','-C',config['root'],'install','prepare.json','source-revision.txt']),capture_output=True,timeout=60)
