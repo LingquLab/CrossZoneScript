@@ -30,8 +30,9 @@ for label in args['labels']:
    for member in t:
     if member.isdir():continue
     assert member.isfile() and not member.name.startswith('/') and '..' not in Path(member.name).parts
-    path=destination/member.name;assert not path.exists(),'duplicate profile ownership'
-    path.parent.mkdir(parents=True,exist_ok=True);path.write_bytes(t.extractfile(member).read())
+    path=destination/member.name;payload=t.extractfile(member).read()
+    if path.exists():assert path.read_bytes()==payload,'conflicting saved profile bytes'
+    else:path.parent.mkdir(parents=True,exist_ok=True);path.write_bytes(payload)
  expected_dir=root/'case-evidence'/(label+'-expected')
  models={};schedules={}
  for p in (root/'case-evidence'/label).glob('rank*.log'):
@@ -51,17 +52,28 @@ for label in args['labels']:
    choices=list(cap.glob('rank-%d.records.bin.manifest-*.json'%rank));assert choices,'missing producer shard'
    path=max(choices,key=lambda p:int(re.search(r'manifest-(\d+)\.json$',p.name).group(1)))
    shards.append(path)
-  merged=merge_manifest_shards(expected,shards,mapping);manifest=cap/'merged-manifest.json';manifest.write_text(json.dumps(merged))
   report=cap/'report'
-  command=[sys.executable,'-m','tilexr_profiling','--mapping',str(mapping),'--manifest',str(manifest),'--output-dir',str(report),'--artifacts','perfetto','markdown','json']
-  for p in records:command+=['--records',str(p)]
-  p=subprocess.run(command,env=dict(__import__('os').environ,PYTHONPATH=str(source/'tools/profiling/python')),capture_output=True,timeout=180)
-  (cap/'analysis-command.out').write_bytes(p.stdout);(cap/'analysis-command.err').write_bytes(p.stderr)
-  assert p.returncode==0,p.stderr.decode(errors='replace')[-1000:]
-  analysis=json.loads((report/'analysis.json').read_text());prov=analysis['provenance'];comp=prov['completeness']
-  assert prov['status']=='complete' and prov['health_status']=='complete',(prov['status'],prov['health_status'])
-  assert comp['expected_stream_count']==1536 and comp['usable_stream_count']==1536 and comp['missing_stream_count']==0 and comp['dropped_record_count']==0
+  if not args.get('raw_only',False):
+   merged=merge_manifest_shards(expected,shards,mapping);manifest=cap/'merged-manifest.json';manifest.write_text(json.dumps(merged))
+   report=cap/'report'
+   command=[sys.executable,'-m','tilexr_profiling','--mapping',str(mapping),'--manifest',str(manifest),'--output-dir',str(report),'--artifacts','perfetto','markdown','json']
+   for p in records:command+=['--records',str(p)]
+   p=subprocess.run(command,env=dict(__import__('os').environ,PYTHONPATH=str(source/'tools/profiling/python')),capture_output=True,timeout=180)
+   (cap/'analysis-command.out').write_bytes(p.stdout);(cap/'analysis-command.err').write_bytes(p.stderr)
+   assert p.returncode==0,p.stderr.decode(errors='replace')[-1000:]
+   analysis=json.loads((report/'analysis.json').read_text());prov=analysis['provenance'];comp=prov['completeness']
+   assert prov['status']=='complete' and prov['health_status']=='complete',(prov['status'],prov['health_status'])
+   assert comp['expected_stream_count']==1536 and comp['usable_stream_count']==1536 and comp['missing_stream_count']==0 and comp['dropped_record_count']==0
+   health_state=prov['health_status']
+  else:
+   comp={}
+   health_state='raw_complete_sdk_manifest_pending'
   files=load_record_files(records);stages={};group_rows=[];late=[];global_points={g:{k:[] for k in ['send_first','cq_last','ready_last','sdma_last']} for g in [0,1]}
+  streams=[stream for f in files for stream in f.streams]
+  assert len(streams)==1536 and {x.id for x in streams}=={x['stream_id'] for x in expected['participants']}
+  assert all(x.complete and not x.overflow and x.dropped_count==0 for x in streams)
+  if args.get('raw_only',False):
+   comp={'expected_stream_count':1536,'present_stream_count':len(streams),'usable_stream_count':len(streams),'missing_stream_count':0,'dropped_record_count':0,'overflowed_stream_count':0}
   perrank={r:{g:{'send':[],'cq':[],'ready':[],'sdma':[]} for g in [0,1]} for r in range(32)}
   for f in files:
    assert str(f.capture_id)==capture
@@ -95,7 +107,7 @@ for label in args['labels']:
   if models:
    boundary=aggregate[1]['send_first']
    isolation={'cq_gap_us':(boundary-aggregate[0]['cq_last'])/1000,'output_gap_us':(boundary-aggregate[0]['sdma_last'])/1000,'group0_network_us':(aggregate[0]['cq_last']-aggregate[0]['send_first'])/1000,'group1_network_us':(aggregate[1]['cq_last']-aggregate[1]['send_first'])/1000,'models':len(models)}
-  row={'label':label,'capture':capture,'ordinal':ordinal,'coverage':comp,'health':prov['health_status'],'stage_latency':{k:stats(v) for k,v in stages.items()},'clock_wait_end_minus_target':stats(late),'aligned_group_isolation':isolation,'report':str(report),'group_rows':group_rows}
-  (cap/'group-analysis.json').write_text(json.dumps(row,indent=2));summary=dict(row);summary.pop('group_rows');summaries.append(summary)
-  del files,analysis;gc.collect()
-(root/'profile-evidence'/'summary.json').write_text(json.dumps(summaries,indent=2));print(json.dumps(summaries))
+  row={'label':label,'capture':capture,'ordinal':ordinal,'coverage':comp,'health':health_state,'stage_latency':{k:stats(v) for k,v in stages.items()},'clock_wait_end_minus_target':stats(late),'aligned_group_isolation':isolation,'report':str(report) if not args.get('raw_only',False) else None,'group_rows':group_rows}
+  (cap/('group-analysis-raw.json' if args.get('raw_only',False) else 'group-analysis.json')).write_text(json.dumps(row,indent=2));summary=dict(row);summary.pop('group_rows');summaries.append(summary)
+  del files;gc.collect()
+(root/'profile-evidence'/('summary-raw.json' if args.get('raw_only',False) else 'summary.json')).write_text(json.dumps(summaries,indent=2));print(json.dumps(summaries))
