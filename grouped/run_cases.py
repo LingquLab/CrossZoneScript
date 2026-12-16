@@ -6,8 +6,12 @@ import argparse,json,shlex,re,statistics,concurrent.futures,sys,math
 a=argparse.ArgumentParser();a.add_argument('--args-file',type=Path,required=True);args=json.loads(a.parse_args().args_file.read_text())
 base='/cache/grouped-validation-d6ed91a6';evidence=root/'case-evidence';evidence.mkdir(exist_ok=True)
 mpi=(root/'mpi-command.txt').read_text()
+qualification=json.loads((root/'qualification-evidence/summary-fixed-timeout.json').read_text())
+assert qualification['exit_code']==0
+assert len(qualification['rows'])==32
+assert any('1073741824' in line and 'success' in line for row in qualification['rows'] if row['rank']==0 for line in row['tail'])
 def call(i,cmd,timeout=120,label='query'):
- p=ns['cloud'](i,cmd,capture_output=True,timeout=timeout)
+ p=ns['cloud'](i,'set -e; '+cmd,capture_output=True,timeout=timeout)
  (evidence/(label+'-node'+str(i)+'.out')).write_bytes(p.stdout);(evidence/(label+'-node'+str(i)+'.err')).write_bytes(p.stderr);return p
 def collect(i,outdir,label):
  code=r'''from pathlib import Path
