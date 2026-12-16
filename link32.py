@@ -8,7 +8,7 @@ def jump(script,timeout=50):
         ask.write_text("""@echo off\r\npowershell.exe -NoProfile -NonInteractive -Command "$c=Import-Clixml -LiteralPath $env:EP_CRED; [Console]::WriteLine($c.GetNetworkCredential().Password)"\r\n""",encoding='ascii')
         env=dict(os.environ,SSH_ASKPASS=str(ask),SSH_ASKPASS_REQUIRE='force',DISPLAY='1',EP_CRED=str(creds[0]))
         r=sp.run(['ssh','-T','-p','8120','-o','StrictHostKeyChecking=yes','-o','NumberOfPasswordPrompts=1','-o','ConnectTimeout=12','root@'+host,'bash -s'],input=script.encode(),env=env,capture_output=True,timeout=timeout)
-        print(r.stdout.decode(errors='replace').replace('\r','')[:3600])
+        print(r.stderr.decode(errors="replace").splitlines()[-1][:110] if r.returncode and r.stderr else "",r.stdout.decode(errors='replace').replace('\r','')[:3600])
         raise SystemExit(r.returncode)
 prefix=r'''
 set -e
