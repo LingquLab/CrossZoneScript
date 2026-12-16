@@ -36,6 +36,8 @@ for case in args['cases']:
   p=call(i,'test ! -e '+outdir+'; mkdir -p '+outdir,label=label+'-prepare')
   assert p.returncode==0,'existing case output or preparation failure'
  env={'HCCL_SOCKET_IFNAME':'enp39s0f4v0','HCCL_OP_EXPANSION_MODE':'AI_CPU','HCCL_CONNECT_TIMEOUT':'120','HCCL_EXEC_TIMEOUT':'120','HCCL_WHITELIST_DISABLE':'1','TILEXR_COMM_ID':'10.255.4.84:29600','TILEXR_ENABLE_CREDIT_IPC':'1','TILEXR_ENABLE_SDMA':'1','TILEXR_UDMA_SHARED_QP_COUNT':'39','TILEXR_A5_NO_CREDIT':str(case.get('no_credit',1 if version=='candidate' else 0))}
+ if backend=='hccl':
+  env={k:v for k,v in env.items() if not k.startswith('TILEXR_') and k!='HCCL_EXEC_TIMEOUT'}
  for key,name in [('magic_skip','VERIFY_MAGIC_SKIP'),('gap_us','VERIFY_CLOCK_GAP_US'),('period_us','VERIFY_CLOCK_PERIOD_US')]:
   if key in case:env[name]=str(case[key])
  if case.get('gap_us'):env['VERIFY_CLOCK_DIR']=outdir+'/clock'
