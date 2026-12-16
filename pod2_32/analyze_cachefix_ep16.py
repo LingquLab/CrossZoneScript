@@ -257,5 +257,12 @@ def main():
 if __name__=='__main__':
     try:raise SystemExit(main())
     except Exception as error:
-        print('CACHEFIX_PROFILE_ANALYSIS_ERROR '+type(error).__name__+': '+str(error)[:450],file=sys.stderr)
+        frames=[]
+        frame=error.__traceback__
+        while frame is not None:
+            frames.append(dict(file=Path(frame.tb_frame.f_code.co_filename).name,
+                function=frame.tb_frame.f_code.co_name,line=frame.tb_lineno))
+            frame=frame.tb_next
+        print('CACHEFIX_PROFILE_ANALYSIS_ERROR '+json.dumps(dict(error=type(error).__name__,
+            detail=str(error)[:450],frames=frames[-5:]),separators=(',',':')),file=sys.stderr)
         raise SystemExit(1)
