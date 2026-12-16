@@ -16,11 +16,11 @@ directories=[line.strip() for line in r.stderr.splitlines() if line.strip().star
 assert directories and any((Path(p)/'type_traits').is_file() for p in directories)
 contract=dict(source_host='7.248.102.57',source_compiler=subprocess.check_output(['g++','--version'],text=True).splitlines()[0],
  source_paths=directories,directories=['include'+str(i) for i in range(len(directories))])
-with tarfile.open(fileobj=sys.stdout.buffer,mode='w|gz') as archive:
+with tarfile.open(fileobj=sys.stdout.buffer,mode='w|gz',dereference=True) as archive:
  for index,path in enumerate(directories):archive.add(path,arcname='include'+str(index))
  data=json.dumps(contract).encode();entry=tarfile.TarInfo('contract.json');entry.size=len(data);archive.addfile(entry,io.BytesIO(data))
 '''
-remote = '''import base64,concurrent.futures,hashlib,json,shlex,subprocess
+remote = '''import base64,concurrent.futures,hashlib,io,json,shlex,subprocess,tarfile
 from pathlib import Path
 node64=NODE64
 export64=EXPORT64
@@ -29,13 +29,15 @@ command='docker exec -i deepep_test /usr/local/python3.12.13/bin/python3 -'
 exported=subprocess.run(['ssh','-o','BatchMode=yes','-o','ConnectTimeout=5','root@7.248.102.57',command],input=base64.b64decode(export64),capture_output=True,timeout=60)
 assert exported.returncode==0,'Proven GCC12 header export failed'
 payload=exported.stdout
-with (stage/'gcc12-device-headers.tgz').open('xb') as out:out.write(payload)
+with tarfile.open(fileobj=io.BytesIO(payload),mode='r:gz') as checked:
+ assert all(not entry.issym() and not entry.islnk() for entry in checked),'Header archive must contain actual files only'
+with (stage/'gcc12-device-headers-v4.tgz').open('xb') as out:out.write(payload)
 def prepare(i):
  code="import base64;exec(base64.b64decode("+repr(node64)+"))"
  command='docker exec -i deepep_test_zzy /usr/local/python3.12.16/bin/python3 -c '+shlex.quote(code)+' '+str(i)
  result=subprocess.run(['ssh','-o','BatchMode=yes','-o','ConnectTimeout=5','root@7.248.102.'+str(65+i),command],input=payload,capture_output=True,timeout=260)
- (stage/('compat-node'+str(i)+'.stdout.log')).write_bytes(result.stdout)
- (stage/('compat-node'+str(i)+'.stderr.log')).write_bytes(result.stderr)
+ (stage/('compat-v4-node'+str(i)+'.stdout.log')).write_bytes(result.stdout)
+ (stage/('compat-v4-node'+str(i)+'.stderr.log')).write_bytes(result.stderr)
  assert result.stdout.strip(),'No compatibility preflight receipt on host '+str(65+i)
  row=json.loads(result.stdout);row['remote_exit']=result.returncode
  return row

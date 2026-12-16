@@ -13,7 +13,7 @@ root = Path("/tmp") / ("ep-bandwidth-4abdd6b8-pod2-v1-node" + str(index))
 record = json.loads((root / "prepare.json").read_text())
 assert record["preflight_exit"] != 0 and not record["ready16"] and not record["ready32"]
 assert any("stl_pair.h" in line for line in record["errors"])
-compat = root / "gcc12-device-headers"
+compat = root / "gcc12-device-headers-v4"
 compat.mkdir(exist_ok=False)
 with tarfile.open(fileobj=io.BytesIO(sys.stdin.buffer.read()), mode="r:gz") as archive:
     archive.extractall(compat, filter="data")
@@ -45,14 +45,14 @@ for profile in false true; do
 done
 python3 -c 'import ctypes;ctypes.CDLL("../launcher.so")'
 '''
-with (root / "ep16/logs/compat-v3.log").open("x") as log:
+with (root / "ep16/logs/compat-v4.log").open("x") as log:
     result = subprocess.run(["bash", "-c", command], cwd=root / "ep16/src", env=environment,
                             stdout=log, stderr=subprocess.STDOUT, timeout=220)
 record["preflight_exit"] = result.returncode
 record["ready16"] = record["ready32"] = result.returncode == 0
 record["compiler_environment"] = dict(CPLUS_INCLUDE_PATH=":".join(paths))
 record["gcc12_header_source"] = contract
-record["errors"] = [line[:350] for line in (root / "ep16/logs/compat-v3.log").read_text(errors="replace").splitlines()
+record["errors"] = [line[:350] for line in (root / "ep16/logs/compat-v4.log").read_text(errors="replace").splitlines()
                     if any(s in line for s in ["error:", "Error:", "not found", "No such file"])][-4:]
 if result.returncode == 0:
     record["ep32_sha256"] = {name: hashlib.sha256((root / "ep32" / name).read_bytes()).hexdigest()
