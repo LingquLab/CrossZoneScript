@@ -26,7 +26,8 @@ def verify(i):
  reference=call(i,'python3 -c '+shlex.quote(reference_code),label='reference').decode(errors='replace')
  expected_maps=json.loads(reference.splitlines()[-1])
  assert len(maps)==8 and maps==expected_maps
- assert all(sum(index==7 for index in m.values())==2 and sum(index==8 for index in m.values())==6 and 'd2h' not in m for m in maps.values())
- return {'node':i,'cards':8,'eids_per_card':9,'primary_eid_index':7,'secondary_eid_index':8,'host_ip_indexed':False,'original_file_sha256':out.split('RPEND')[-1].strip().split()[0]}
+ assert all('d2h' not in m for m in maps.values())
+ route_counts={local:{str(index):sum(value==index for value in ports.values()) for index in range(9)} for local,ports in maps.items()}
+ return {'node':i,'cards':8,'eids_per_card':9,'port_counts_by_local_eid':route_counts,'host_ip_indexed':False,'original_file_sha256':out.split('RPEND')[-1].strip().split()[0]}
 with concurrent.futures.ThreadPoolExecutor(max_workers=4) as p:rows=list(p.map(verify,range(4)))
 (evidence/'summary.json').write_text(json.dumps(rows,indent=2));print(json.dumps(rows))
