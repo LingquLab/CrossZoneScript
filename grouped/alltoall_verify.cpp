@@ -41,9 +41,12 @@ int main(int argc, char** argv) {
     MPI_Comm local; MPI_Comm_split_type(MPI_COMM_WORLD,MPI_COMM_TYPE_SHARED,0,MPI_INFO_NULL,&local);
     int device,localRanks; MPI_Comm_rank(local,&device); MPI_Comm_size(local,&localRanks); if(localRanks!=8) MPI_Abort(MPI_COMM_WORLD,2);
     OK(aclInit(nullptr)); OK(aclrtSetDevice(device)); aclrtStream stream; OK(aclrtCreateStream(&stream));
+    OK(aclrtSynchronizeStream(stream)); MPI_Barrier(MPI_COMM_WORLD);
+    std::cout<<"SETUP rank="<<rankId<<" backend="<<backend<<" stage=runtime-ready"<<std::endl;
     TileXRCommPtr tc=nullptr; HcclComm hc=nullptr;
     if(backend=="tilexr") { OK(TileXRCommInitRankWithSharedQpDomain(61,ranks,rankId,&tc)); }
     else { HcclRootInfo root{}; if(!rankId) OK(HcclGetRootInfo(&root)); MPI_Bcast(&root,sizeof(root),MPI_BYTE,0,MPI_COMM_WORLD); OK(HcclCommInitRootInfo(ranks,&root,rankId,&hc)); }
+    std::cout<<"SETUP rank="<<rankId<<" backend="<<backend<<" stage=comm-ready"<<std::endl;
     const size_t count=bytes/ranks/4;
     auto launch=[&](void* send,void* recv) { if(tc && std::getenv("VERIFY_MAGIC_SKIP")) { int64_t magic=0; OK(TileXRCommNextMagic(tc,&magic)); } if(tc) OK(TileXRAllToAll(send,recv,count,TileXR::TILEXR_DATA_TYPE_INT32,tc,stream)); else OK(HcclAlltoAll(send,count,HCCL_DATA_TYPE_INT32,recv,count,HCCL_DATA_TYPE_INT32,hc,stream)); };
     const int slots=mode=="check"?window:1; std::vector<void*> send(slots),recv(slots),host(slots);

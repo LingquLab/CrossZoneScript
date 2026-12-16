@@ -52,7 +52,7 @@ for case in args['cases']:
    (planned/(str(ordinal)+'.json')).write_text(json.dumps(expected))
  exported=' '.join('-x '+shlex.quote(k+'='+v) for k,v in env.items())
  rounds=int(case.get('rounds',8));window=int(case.get('window',2))
- binary=build+'/alltoall_verify'
+ binary=build+'/alltoall_verify-v3'
  command='timeout --signal=TERM --kill-after=15 '+str(case.get('timeout',360))+' '+mpi+' '+exported+' '+base+'/rank_runner.sh '+outdir+' '+build+'/install/lib '+binary+' '+backend+' '+mode+' '+str(case.get('bytes',1073741824))+' '+str(rounds)+' '+str(window)+' '+str(case.get('delay_rank',-1))+' '+str(case.get('delay_ms',20))
  (evidence/(label+'-command.txt')).write_text(command)
  p=call(0,command,timeout=case.get('timeout',360)+30,label=label+'-run')
