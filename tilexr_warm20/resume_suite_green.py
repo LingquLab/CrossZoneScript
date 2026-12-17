@@ -62,8 +62,9 @@ guard = json.loads(run_jump('python3 -', input_data=remote.encode(), timeout=120
 guard_path = path.parent / ('resume-guard-' + uuid.uuid4().hex[:8] + '.json')
 guard_path.write_text(json.dumps(guard, indent=2), encoding='utf-8')
 if not guard['clear_to_resume']:
-    print(json.dumps(dict(phase='RESUME_BLOCKED', npu_started=False, guard=guard, evidence_saved=str(guard_path))))
-    raise SystemExit(1)
+    blocked = dict(phase='RESUME_BLOCKED', npu_started=False, guard=guard, evidence_saved=str(guard_path))
+    print(json.dumps(blocked))
+    raise SystemExit(json.dumps(blocked))
 backup = path.parent / ('state-before-resume-' + uuid.uuid4().hex[:8] + '.json')
 with backup.open('x', encoding='utf-8') as handle:
     handle.write(path.read_text(encoding='utf-8'))

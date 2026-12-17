@@ -176,4 +176,8 @@ for case in suite['cases']:
                                 performance_contended=record.get('performance_contended', False),
                                 validation_errors=record.get('validation_errors', []), evidence_saved=record.get('evidence_saved')))
 print(json.dumps(summary))
+if suite['phase'] not in ('FINISHED', 'WAITING_IDLE_WINDOW_ENDED'):
+    print(json.dumps(dict(phase=suite['phase'], active_case=suite.get('active_case'),
+                          error_type=suite.get('error_type'), error=suite.get('error'),
+                          evidence_saved=str(checkpoint))), file=sys.stderr)
 raise SystemExit(0 if suite['phase'] in ('FINISHED', 'WAITING_IDLE_WINDOW_ENDED') else 1)
