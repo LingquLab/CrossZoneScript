@@ -15,6 +15,12 @@ checkpoint=base/'prepare-state.json'
 record=dict(phase='REUSE_AND_DEPLOY',revision=REVISION,npu_started=False,device_binary_executed=False,execution_authorized=False)
 def save():checkpoint.write_text(json.dumps(record,indent=2),encoding='utf-8')
 try:
+    import shutil, uuid
+    previous=[base/name for name in ('prepare-state.json','deployment-v1.json','prepared-v1.json') if (base/name).exists()]
+    if previous:
+        history=base/'prepare-history'/uuid.uuid4().hex
+        history.mkdir(parents=True,exist_ok=False)
+        for path in previous:shutil.copyfile(path,history/path.name)
     save()
     oldbase=Path('D:/project/moegaMoePod/benchMark测试')
     prior=json.loads((oldbase/'tilexr-single16-pod3-20261217/prepared-v1.json').read_text(encoding='utf-8'))
@@ -73,7 +79,7 @@ try:
     record.update(phase='PREPARED_NOT_RUN',status='PREPARED',root=ROOT,build=deployment['build'],deployment=deployment,plans=plans,script_sha256=file_hashes(folder),binaries_reused=True)
     save();(base/'prepared-v1.json').write_text(json.dumps(record,indent=2),encoding='utf-8')
     print(json.dumps(dict(phase=record['phase'],revision=REVISION,binaries_reused=True,npu_started=False,
-                         prepared_hosts=sorted(prepared_hosts),plans=[dict(name=p['name'],world=p['world'],mode=p['mode'],candidates=len(p['candidate_node_sets']),idle_required_seconds=p['idle_required_seconds']) for p in plans],evidence_saved=str(base/'prepared-v1.json'))))
+                         prepared_hosts=sorted(prepared_hosts),selected_environments=[dict(host=node['host'],container=node['container']) for node in nodes if node['host'] in prepared_hosts],plans=[dict(name=p['name'],world=p['world'],mode=p['mode'],candidates=len(p['candidate_node_sets']),idle_required_seconds=p['idle_required_seconds']) for p in plans],evidence_saved=str(base/'prepared-v1.json'))))
 except Exception as exc:
     record.update(phase='PREPARATION_FAILED',status='NOT_PASS',error_type=type(exc).__name__);save()
     print(json.dumps(dict(phase=record['phase'],revision=REVISION,npu_started=False,error_type=type(exc).__name__,evidence_saved=str(checkpoint))))
