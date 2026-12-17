@@ -23,6 +23,7 @@ for owner in pathlib.Path('/tmp').glob('combine-slice-e5b6781b-20261217-lock-sca
   if not all(s.encode() in cmd for s in [run,root,'/tmp/megamoe-eight-npu.lock','MEGAMOE_LOCK_RUN_ID']):continue
   if (p/'stat').read_text().rsplit(')',1)[1].split()[19]==start:os.kill(pid,signal.SIGTERM)
  except (OSError,IndexError):pass
+time.sleep(1)
 owned=[]
 for owner in pathlib.Path('/tmp').glob('combine-slice-e5b6781b-20261217-lock-scan-a*-node'+str(NODE)+'-lock-owner.json'):
  meta=json.loads(owner.read_text());pid=meta['pid']
