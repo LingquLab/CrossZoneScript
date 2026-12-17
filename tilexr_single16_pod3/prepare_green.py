@@ -79,19 +79,24 @@ def main():
     original = next(p for p in candidates if p['name'] == 'warm20-same_pod3-v1')
     import copy
     plans = []
-    plan = copy.deepcopy(original)
-    name = 'single16-pod3-no-warmup-v1'
-    measurement = dict(packet_bytes=512, address_alignment_bytes=512, source_local_device=0,
-                       total_iterations_per_kernel=1, warmup_iterations_per_kernel=0,
-                       measured_iterations_per_kernel=1, group_warmups_per_target=0,
-                       measured_groups_per_target=16, cross_host_target_local_devices=[0,4])
-    plan.update(name=name, run_id='tilexr-4abdd6b8-'+name, mode='--single-packet-16',
-                expected_timing_scope='ub_to_remote_single_copy_mte3s_16samples_no_warmup',
-                control_port=58100, comm_port=58120, domain=49, idle_required_seconds=5,
-                measurement=measurement)
-    from plan import launch_preview
-    plan['launch_preview'] = launch_preview(plan)
-    plans.append(plan)
+    for index, (name, mode, copies, samples, scope) in enumerate([
+        ('single16-pod3-no-warmup-v1', '--single-packet-16', 1, 16,
+         'ub_to_remote_single_copy_mte3s_16samples_no_warmup'),
+        ('loop16-pod3-no-warmup-v1', '--single-packet-loop16', 16, 1,
+         'ub_to_remote_mte3s_16copies_one_launch_no_warmup_final_pipe_all')]):
+        plan = copy.deepcopy(original)
+        measurement = dict(packet_bytes=512, address_alignment_bytes=512, source_local_device=0,
+                           total_iterations_per_kernel=copies, warmup_iterations_per_kernel=0,
+                           measured_iterations_per_kernel=copies, group_warmups_per_target=0,
+                           measured_groups_per_target=samples, cross_host_target_local_devices=[0,4])
+        plan.update(name=name, run_id='tilexr-4abdd6b8-'+name, mode=mode,
+                    expected_timing_scope=scope, samples_per_target=samples,
+                    copies_per_kernel=copies, control_port=58100+index*100,
+                    comm_port=58120+index*100, domain=49, idle_required_seconds=5,
+                    measurement=measurement)
+        from plan import launch_preview
+        plan['launch_preview'] = launch_preview(plan)
+        plans.append(plan)
     for plan in plans:
         directory = base / 'plans' / plan['name']
         directory.mkdir(parents=True, exist_ok=True)

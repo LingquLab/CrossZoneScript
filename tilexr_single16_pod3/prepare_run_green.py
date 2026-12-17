@@ -1,4 +1,4 @@
-"""编译固定版本，随后在 pod3 同一对空闲节点串行运行无预热的 16 次单包 kernel 启动。"""
+"""编译固定版本，随后在 pod3 同一对空闲节点串行运行两种无预热的单包和 16 次循环启动。"""
 import argparse
 import contextlib
 import io
@@ -21,7 +21,7 @@ if not prepared.exists():
         runpy.run_path(str(folder / 'prepare_green.py'), run_name='__main__')
     (Path(BASE) / 'prepare-stdout.log').write_text(capture.getvalue(), encoding='utf-8')
 record = json.loads(prepared.read_text(encoding='utf-8'))
-assert record['revision'] == REVISION and len(record['plans']) == 1
+assert record['revision'] == REVISION and len(record['plans']) == 2
 assert all(p['idle_required_seconds'] == 5 and p['world'] == 16 for p in record['plans'])
 sys.argv = [str(folder / 'run_suite_green.py'), '--args-file', str(request)]
 runpy.run_path(str(folder / 'run_suite_green.py'), run_name='__main__')

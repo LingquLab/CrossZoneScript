@@ -187,11 +187,13 @@ for case in suite['cases']:
                                 selected=record.get('selected', []), phase=record.get('phase'),
                                 ranks_verified=record.get('ranks_verified', 0),
                                 address_alignment_verified=record.get('address_alignment_verified', False),
-                                cases=[{key: row[key] for key in ('peer','mean_us','p50_us','p95_us','bytes','samples','iterations','single_copy_us','mte3_wait_mean_us','pipe_all_mean_us') if key in row} for row in record.get('cases', [])],
+                                cases=[{key: row[key] for key in ('peer','mean_us','p50_us','p95_us','bytes','samples','iterations','per_launch_mean_us','kernel_total_us','marker_ticks','cycles_per_second','mte3_wait_mean_us','pipe_all_mean_us') if key in row} for row in record.get('cases', [])],
                                 cleanup=[dict(owned_remaining=row.get('owned_remaining')) for row in record.get('cleanup', [])],
                                 performance_contended=record.get('performance_contended', False),
                                 validation_errors=record.get('validation_errors', []), evidence_saved=record.get('evidence_saved')))
-print(json.dumps(summary))
+summary_text = json.dumps(summary)
+assert len(summary_text.encode('utf-8')) < 12000, 'Read saved compact evidence instead of exporting oversized output'
+print(summary_text)
 if suite['phase'] not in ('FINISHED', 'WAITING_IDLE_WINDOW_ENDED'):
     print(json.dumps(dict(phase=suite['phase'], active_case=suite.get('active_case'),
                           error_type=suite.get('error_type'), error=suite.get('error'),

@@ -4,7 +4,7 @@ import itertools
 import json
 from pathlib import Path
 
-REVISION = '4a739a2799c87885d2d8ac52d4b411db497296a8'
+REVISION = '8745aab38c0714f9abb2973d5c3f437cbb2da66a'
 BRANCH = 'feat/mem-mte3s-warmup20-measure80'
 ROOT = '/dev/shm/tilexr-warm20-measure80-4abdd6b8-single16-pod3-v1'
 BASE = 'D:/project/moegaMoePod/benchMark测试/tilexr-single16-pod3-20261217'
