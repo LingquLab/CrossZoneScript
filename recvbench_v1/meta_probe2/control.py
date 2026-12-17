@@ -31,7 +31,7 @@ def main():
    try:records.append(json.loads(line))
    except ValueError:pass
   assert records;return records[-1]
- def command(action):return shlex.join(['runc','--root','/run/pr3-portable-state','exec','deepep-tilexr-pr3','bash','-c','source "$1"; shift; exec "$@"','metadata-probe','/opt/pr3/runtime.env.sh','/opt/pr3/venv/bin/python3','-c',guest,action])
+ def command(action):return shlex.join(['runc','--root','/run/pr3-portable-state','exec','deepep-tilexr-pr3','bash','-c','source "$1"; shift; exec "$@"','metadata-probe','/opt/pr3/runtime.env.sh','/opt/pr3/venv/bin/python3','-c',guest,*(['7'] if action=='run' else []),action])
  build=call(command('build'),'build',800,archive.stdout);assert build['status']=='PASS' and not build['npu_workload_started']
  idle="""import json,re,subprocess
 p=subprocess.run(['npu-smi','info','-t','proc-mem','-i','7'],capture_output=True,text=True,timeout=12)
