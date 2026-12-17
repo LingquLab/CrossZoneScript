@@ -88,9 +88,9 @@ for pair in fd2f546:21e2ba8c07512c404440267aaa705222f0dcfe4a3998544457a89894e151
  while (( SECONDS < deadline )); do
  if fanout idle >/dev/null; then ready=$((ready+1)); else ready=0; fi
  if test "$ready" = 5; then break; fi
- if test $ready = 1; then sleep 5; else sleep 20; fi
+ if test $ready -ge 1; then sleep 5; else sleep 20; fi
  done
- if test "$ready" != 2; then echo "$tag busy_or_unknown"; break; fi
+ if test "$ready" != 5; then echo "$tag busy_or_unknown"; break; fi
  if fanout launch; then echo "$tag all_workers_ok"; else echo "$tag workers_failed"; fi
  sleep 4
  if fanout idle; then echo "$tag idle_after"; else echo "$tag not_idle_after"; fi
