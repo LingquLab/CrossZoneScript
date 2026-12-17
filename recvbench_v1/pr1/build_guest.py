@@ -2,7 +2,7 @@
 import hashlib, io, json, os, re, shutil, subprocess, sys, sysconfig, tarfile
 from pathlib import Path
 
-ROOT=Path('/tmp/pr3-recvbench-20261217-pr1-r2')
+ROOT=Path('/tmp/pr3-recvbench-20261217-pr1-r3')
 OLD=Path('/tmp/codex-pr3-fw1-d7a9c0e-ep64-bs256-t1-20261216')
 COMMIT='b9d29c2333310a83aa7e17b2dec68bfd06de2918'
 
@@ -44,7 +44,8 @@ cann=Path('/usr/local/Ascend/cann-9.2.1');torch_npu_root=Path(torch_npu.__file__
 extension=SOURCE/'deep_gemm'/('_C'+sysconfig.get_config_var('EXT_SUFFIX'))
 includes=[SOURCE/'deep_gemm/include',SOURCE/'third-party/deep-jit/include',SOURCE/'third-party/magic_enum/include',cann/'include',torch_npu_root/'include',torch_npu_root/'include/third_party/acl/inc',Path(sysconfig.get_paths()['include']),Path(pybind11.get_include()),*map(Path,include_paths())]
 libs=[cann/'lib64',torch_npu_root/'lib',*map(Path,library_paths())]
-cmd=['/usr/bin/g++','-std=c++20','-O1','-g0','-fPIC','-shared','-Wno-psabi','-Wno-deprecated-declarations','-DTORCH_EXTENSION_NAME=_C','-D_GLIBCXX_USE_CXX11_ABI='+str(int(torch.compiled_with_cxx11_abi())),*['-I'+str(p) for p in includes],str(SOURCE/'csrc/python_api.cpp'),'-o',str(extension),*['-L'+str(p) for p in libs],*['-Wl,-rpath,'+str(p) for p in libs],*['-l'+n for n in ('torch_python','torch','torch_cpu','c10','torch_npu','ascendcl','hccl_fwk','hccl','hcomm','opapi','dl')]]
+compiler=os.environ['CXX'];assert Path(compiler).is_file()
+cmd=[compiler,'-std=c++20','-O1','-g0','-fPIC','-shared','-Wno-psabi','-Wno-deprecated-declarations','-DTORCH_EXTENSION_NAME=_C','-D_GLIBCXX_USE_CXX11_ABI='+str(int(torch.compiled_with_cxx11_abi())),*['-I'+str(p) for p in includes],str(SOURCE/'csrc/python_api.cpp'),'-o',str(extension),*['-L'+str(p) for p in libs],*['-Wl,-rpath,'+str(p) for p in libs],*['-l'+n for n in ('torch_python','torch','torch_cpu','c10','torch_npu','ascendcl','hccl_fwk','hccl','hcomm','opapi','dl')]]
 (BUILD/'host-command.json').write_text(json.dumps(cmd));run('host-build',cmd,900)
 assert extension.read_bytes()[:4]==b'\x7fELF'
 # Import only checks the built bindings; no tensor/device/communicator creation.
@@ -74,5 +75,5 @@ for name,text in sources.items():
  run(name+'-compile',cmd,360)
  run(name+'-link',[str(cann/'bin/ld.lld'),'-m','aicorelinux','-Ttext','0','--no-mmap-output-file',str(out/'kernel.rel.o'),'-o',str(out/'kernel.o')])
  objects[name]=dict(bytes=(out/'kernel.o').stat().st_size,sha256=sha(out/'kernel.o'))
-result=dict(status='PASS',commit=COMMIT,headers_sha256=digest(SOURCE/'deep_gemm/include'),host_extension_sha256=sha(extension),objects=objects,whole_source_unmodified=False,host_compatibility=dict(file='csrc/apis/aclnn.hpp',sha256=sha(original),scope='Previously qualified optional unsupported-SYRK guard only'),sdk_sha256=sha(OLD/'sdk-install/lib64/libtile-comm.so'),npu_workload_started=False)
+result=dict(status='PASS',commit=COMMIT,headers_sha256=digest(SOURCE/'deep_gemm/include'),host_extension_sha256=sha(extension),host_compiler=compiler,objects=objects,whole_source_unmodified=False,host_compatibility=dict(file='csrc/apis/aclnn.hpp',sha256=sha(original),scope='Previously qualified optional unsupported-SYRK guard only'),sdk_sha256=sha(OLD/'sdk-install/lib64/libtile-comm.so'),npu_workload_started=False)
 (BUILD/'result.json').write_text(json.dumps(result,indent=2));print(json.dumps(result))

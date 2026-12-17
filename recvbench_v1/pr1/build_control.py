@@ -4,7 +4,7 @@ from pathlib import Path
 COMMIT='b9d29c2333310a83aa7e17b2dec68bfd06de2918'
 def main():
  p=argparse.ArgumentParser();p.add_argument('--args-file',type=Path,required=True);args=json.loads(p.parse_args().args_file.read_text());assert args=={'commit':COMMIT,'host':'ep64-63'}
- saved=Path.cwd()/'rbp-build-r2';saved.mkdir(exist_ok=False);repo=saved/'project';repo.mkdir();git=shutil.which('git');assert git
+ saved=Path.cwd()/'rbp-build-r3';saved.mkdir(exist_ok=False);repo=saved/'project';repo.mkdir();git=shutil.which('git');assert git
  def gitrun(argv,timeout=120):
   p=subprocess.run([git,'-c','core.longpaths=true','-C',str(repo),*argv],capture_output=True,timeout=timeout)
   assert p.returncode==0,'Git preparation failed; detailed diagnostics remain Green-local'
@@ -14,7 +14,7 @@ def main():
  payload=gitrun(['archive','--format=tar.gz',COMMIT],60);(saved/'source.tar.gz').write_bytes(payload)
  native=Path(os.environ.get('WINDIR',r'C:\Windows'))/'System32/OpenSSH/ssh.exe';ssh=str(native) if native.is_file() else shutil.which('ssh');assert ssh
  guest=(Path(__file__).parent/'build_guest.py').read_text();compile(guest,'build_guest','exec')
- cmd=shlex.join(['runc','--root','/run/pr3-portable-state','exec','deepep-tilexr-pr3','bash','-c','source "$1"; shift; exec "$@"','pr1-build','/opt/pr3/runtime.env.sh','/opt/pr3/venv/bin/python3','-c',guest])
+ cmd=shlex.join(['runc','--root','/run/pr3-portable-state','exec','deepep-tilexr-pr3','bash','-c','source "$1"; shift; exec "$@"','pr1-build','/tmp/codex-pr3-fw1-d7a9c0e-ep64-bs256-t1-20261216/env.sh','/opt/pr3/venv/bin/python3','-c',guest])
  p=subprocess.run([ssh,'-T','-o','BatchMode=yes','-o','ConnectTimeout=10','-o','ServerAliveInterval=10',args['host'],cmd],input=payload,capture_output=True,timeout=1650)
  (saved/'ssh.stdout').write_bytes(p.stdout);(saved/'ssh.stderr').write_bytes(p.stderr);(saved/'execution.json').write_text(json.dumps(dict(exit=p.returncode)))
  records=[]
