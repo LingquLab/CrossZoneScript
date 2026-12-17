@@ -28,7 +28,8 @@ def progress(phase):
     program += "s=read('controller-state.json',{});pid=s.get('pid');proc=pathlib.Path('/proc')/str(pid)/'cmdline'\n"
     program += "running=isinstance(pid,int) and proc.is_file() and any(name in proc.read_bytes() for name in (b'abba_pushonly_controller.py',b'abba_pushonly_controller_retry02.py',b'abba_pushonly_controller_parallel03.py'))\n"
     program += "idle=read('idle.json',{})\n"
-    program += "print(json.dumps(dict(completed=read('progress.json',[]),nodes=read('nodes.json',None),controller_state=s,controller_running=running,last_idle_check={k:idle[k] for k in ('checked_at','ready','candidate_nodes') if k in idle})))\n"
+    program += "counts=[dict(node=row['node'],exit_code=row['exit_code'],occupancy_counts={key:list(row.get('occupancy',{}).values()).count(key) for key in ('idle','busy','unknown')}) for row in idle.get('nodes',[])]\n"
+    program += "print(json.dumps(dict(completed=read('progress.json',[]),nodes=read('nodes.json',None),controller_state=s,controller_running=running,last_idle_check={k:idle[k] for k in ('checked_at','ready','candidate_nodes') if k in idle},saved_occupancy=counts)))\n"
     code, rows = driver.relay('python3 -c ' + shlex.quote(program),timeout=60,label=phase+'-state')
     assert code == 0 and len(rows) == 1
     (OUTPUT/(phase+'-progress.json')).write_text(json.dumps(rows[0],indent=2),encoding='utf-8')
