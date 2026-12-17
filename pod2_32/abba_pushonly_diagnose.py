@@ -8,7 +8,7 @@ import tilexr1216_ep16 as driver
 def main():
     driver.OUTPUT = abba.OUTPUT
     events = []
-    for pattern in ('setup-*.log', 'perf-run-*.log'):
+    for pattern in ('setup-*.log', 'perf-run-*.log', 'perf-retry02-run-*.log'):
         for path in sorted(abba.OUTPUT.glob(pattern)):
             selected = []
             for line in path.read_text(encoding='utf-8-sig',errors='replace').splitlines():
@@ -19,7 +19,7 @@ def main():
                 except json.JSONDecodeError:
                     continue
                 if row.get('stage') in ('EP16_FOUR_NODE_RECIPE_READY','ABBA_DEVICE_PREFLIGHT',
-                        'EP16_NODES_SELECTED','EP16_CASE_FAILED','ABBA_CONTROLLER_ERROR',
+                        'EP16_NODES_SELECTED','EP16_CASE_FAILED','ABBA_CONTROLLER_ERROR','ABBA_RETRY_CONTROLLER_ERROR',
                         'EP16_WAITING_FOR_IDLE','EP16_BATCH_LIMIT'):
                     selected.append(row)
             events.append(dict(file=path.name,events=selected[-5:]))
