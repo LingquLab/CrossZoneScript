@@ -1,7 +1,7 @@
 """固定拉取最新稀疏布局提交，在pod3新目录构建一次Host扩展并校验分发。"""
 import argparse
 import json
-from pathlib import Path
+from pathlib import Path,PurePosixPath
 import shlex
 import subprocess as sp
 import sys
@@ -12,6 +12,9 @@ sys.path[:0]=[str(HERE),str(HERE.parent/'pod2_32')]
 import tilexr1216_ep16 as driver
 from preload_build import base,OPTS,download
 from sparse_contract1217 import PIN,RECIPE,SNAPSHOT,LIBRARY,sha
+
+RECIPE=PurePosixPath(RECIPE.as_posix())
+SNAPSHOT=PurePosixPath(SNAPSHOT.as_posix())
 
 OUTPUT=Path('D:/1-code/261209_mega/profiling/1217_pod3_sparse_abba_ep16')
 
