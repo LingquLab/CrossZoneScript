@@ -181,7 +181,7 @@ def read(name,default):
 state=read('controller-state.json',{})
 pid=state.get('pid')
 process=pathlib.Path('/proc')/str(pid)/'cmdline'
-running=isinstance(pid,int) and process.is_file() and b'pushonly1217_controller.py' in process.read_bytes()
+running=isinstance(pid,int) and process.is_file() and any(name in process.read_bytes() for name in (b'pushonly1217_controller.py',b'pushonly_perf1217_controller.py'))
 completed=read('progress.json',[])
 idle=read('idle.json',{})
 print(json.dumps(dict(stage='PUSH_ONLY_RAM_LIVE_STATUS',controller_state=state,controller_process_matches=running,
