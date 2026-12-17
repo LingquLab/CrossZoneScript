@@ -190,6 +190,8 @@ print(json.dumps({'devices':devices,'all_idle':all(d['state']=='idle' for d in d
         self.prerequisites(variant)
         history = self.directory / (variant + '-occupancy.json')
         observations = json.loads(history.read_text()) if history.exists() else []
+        if observations:
+            time.sleep(min(60., max(0., observations[-1]['utc'] + 60 - time.time())))
         for index in range(checks):
             begin = time.monotonic()
             observation = self.occupancy(variant + '-occupancy-' + str(len(observations)), index == 0)
@@ -232,7 +234,7 @@ def main():
     assert set(args) <= {'action', 'checks'}
     assert args['action'] in ('deploy', 'deploy-baseline', 'baseline', 'candidate')
     checks = args.get('checks', 10)
-    assert isinstance(checks, int) and 1 <= checks <= 10
+    assert isinstance(checks, int) and 1 <= checks <= 30
     control = Control()
     if args['action'] in ('deploy', 'deploy-baseline'):
         control.deploy()
