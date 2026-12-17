@@ -22,14 +22,14 @@ report('ABBA_PREFLIGHT_OK',devices=8)
 
 
 def preflight(node, *, recipe, report):
+    destination=report/f'device-preflight-retry02-node{node}.log'
+    assert not destination.exists(), 'PREFLIGHT_ATTEMPT_NOT_REPLAYED'
     verify = "import hashlib,json,pathlib;p=pathlib.Path("+repr(str(recipe))+");plan=json.loads((p/'benchmark-plan.json').read_text());assert all(hashlib.sha256((p/name).read_bytes()).hexdigest()==digest for name,digest in plan['generated'].items())"
     program='set -eo pipefail\nsource '+shlex.quote(str(recipe/'run-env.sh'))+'\n'
     program+='python3 -u -c '+shlex.quote(CHECK)+'\n'
     command='set -e\npython3 -c '+shlex.quote(verify)+'\n'
     command+=shlex.join(['timeout','-k','20s','240s','bash',str(recipe/'run-image-pushonly1217.sh'),'/bin/bash','-c',program])
     code,out,err=transport.remote(node,command,timeout=275)
-    destination=report/f'device-preflight-retry02-node{node}.log'
-    assert not destination.exists(), 'PREFLIGHT_ATTEMPT_NOT_REPLAYED'
     destination.write_text(out+'\n'+err)
     rows=[json.loads(line) for line in out.splitlines() if line.startswith('{')]
     stages=[row for row in rows if row.get('stage','').startswith('ABBA_PREFLIGHT_')]
