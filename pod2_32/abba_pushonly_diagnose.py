@@ -17,7 +17,7 @@ def main():
     assert phase in ('perf','profile')
     driver.OUTPUT = abba.OUTPUT
     events = []
-    patterns=(('setup-*.log',) if phase=='perf' else ())+(phase+'-run-*.log',phase+'-retry02-run-*.log',phase+'-parallel03-run-*.log')
+    patterns=(('setup-*.log',) if phase=='perf' else ())+(phase+'-run-*.log',phase+'-retry02-run-*.log',phase+'-parallel03-run-*.log',phase+'-wait20m-run-*.log')
     for pattern in patterns:
         for path in sorted(abba.OUTPUT.glob(pattern)):
             selected = []
