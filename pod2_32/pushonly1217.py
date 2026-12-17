@@ -5,6 +5,7 @@ import json
 from pathlib import Path, PurePosixPath
 import statistics
 import sys
+import shlex
 
 import collect
 import native_trace
@@ -163,8 +164,29 @@ def main():
     params = json.loads(args.args_file.read_text(encoding='utf-8')) if args.args_file else {}
     assert set(params) <= {'phase'}
     phase = params.get('phase', 'prepare')
-    assert phase in ('prepare', 'run', 'export')
+    assert phase in ('prepare', 'run', 'export', 'status')
     configure()
+    if phase == 'status':
+        program = '''import json,pathlib
+root=pathlib.Path('/home/cyj/combine32-compare/pushonly1217ram/ep16/reports/run01')
+def read(name,default):
+ try:return json.loads((root/name).read_text())
+ except FileNotFoundError:return default
+ except json.JSONDecodeError:return default
+state=read('controller-state.json',{})
+pid=state.get('pid')
+process=pathlib.Path('/proc')/str(pid)/'cmdline'
+running=isinstance(pid,int) and process.is_file() and b'pushonly1217_controller.py' in process.read_bytes()
+completed=read('progress.json',[])
+idle=read('idle.json',{})
+print(json.dumps(dict(stage='PUSH_ONLY_RAM_LIVE_STATUS',controller_state=state,controller_process_matches=running,
+ nodes=read('nodes.json',None),completed_cases=len(completed),
+ completed=[{key:row[key] for key in ('variant','phase','repeat','ranks') if key in row} for row in completed],
+ last_idle_check={key:idle[key] for key in ('checked_at','candidate_nodes','ready','stable_seconds') if key in idle})),flush=True)
+'''
+        code, rows = driver.relay('python3 -c ' + shlex.quote(program), timeout=45, label='live-status')
+        assert code == 0 and len(rows) == 1, 'LIVE_STATUS_QUERY_FAILED'
+        return 0
     if phase == 'prepare':
         driver.setup()
         return 0
