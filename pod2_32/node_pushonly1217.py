@@ -38,9 +38,15 @@ def prepare():
     for variant, pin in PINS.items():
         original = ROOT / patch.SOURCES[variant]
         saved = json.loads((original / 'ep32-build-source.json').read_text())
-        assert saved['original_revision'] == pin
-        assert all(digest(original / name) == value for name, value in saved['kernel_sha256'].items())
-        assert all(digest(original / name) == value for name, value in expected[variant]['original'].items())
+        assert saved['original_revision'] == pin, 'SOURCE_REVISION_IDENTITY'
+        assert all(digest(original / name) == value for name, value in saved['kernel_sha256'].items()), 'SOURCE_MANIFEST_IDENTITY'
+        formats = {}
+        for name, value in expected[variant]['original'].items():
+            data = (original / name).read_bytes()
+            normalized = data.replace(b'\r\n', b'\n')
+            formats[name] = dict(raw_sha256=patch.sha(data), lf_normalized_sha256=patch.sha(normalized),
+                                 bytes=len(data), crlf=data.count(b'\r\n'), lf=data.count(b'\n'))
+            assert patch.sha(normalized) == value, 'SOURCE_TEXT_IDENTITY_' + variant + '_' + Path(name).name
         target = ROOT / TARGETS[variant]
         if target.exists():
             verify(variant)
@@ -73,7 +79,7 @@ def prepare():
                 assert not link.exists()
                 link.symlink_to(source.resolve(), target_is_directory=True)
         identities[variant] = dict(revision=pin, diagnostic_kernel_sha256=expected[variant]['diagnostic'],
-                                   reused_extension_sha256=manifest['reused_extension_sha256'])
+                                   reused_extension_sha256=manifest['reused_extension_sha256'], source_formats=formats)
     base = ROOT / 'tokenmajor1216/ep16/recipe'
     bench, correctness = patch.patch_benchmark((base / 'bench.py').read_text())
     launcher = (base / 'run-case.sh').read_text()
@@ -199,5 +205,7 @@ if __name__ == '__main__':
         print(json.dumps(result), flush=True)
         raise SystemExit(result.get('exit_code', 0))
     except Exception as error:
-        print(json.dumps(dict(stage='PUSH_ONLY_NODE_ERROR', error=type(error).__name__, detail=str(error)[:300])), flush=True)
+        import traceback
+        frames = [dict(function=frame.name, line=frame.lineno) for frame in traceback.extract_tb(error.__traceback__)[-4:]]
+        print(json.dumps(dict(stage='PUSH_ONLY_NODE_ERROR', error=type(error).__name__, detail=str(error)[:300], frames=frames)), flush=True)
         raise SystemExit(1)
