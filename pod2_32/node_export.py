@@ -37,7 +37,25 @@ def main():
                 assert all(row['routing']=='balanced-token-permutation' and row['permutation_sha256']==info['permutation_sha256']
                     and row['routes_sha256']==info['routes_sha256'] for row in records)
                 members.append((routing,'cases/'+case+'/'+output.name+'/'+routing.name))
-            if records[-1]['profiled']:
+            if records[-1].get('abba'):
+                sys.path.insert(0,str(recipe))
+                from abba_pushonly_common import validate_records
+                identity_path=output/('rank%02d-abba-identity.json'%global_rank)
+                identity=json.loads(identity_path.read_text())
+                phase='profile' if any(row['profiled'] for row in records) else 'perf'
+                validate_records(records,identity,phase)
+                members.append((identity_path,'cases/'+case+'/'+output.name+'/'+identity_path.name))
+                for row in records:
+                    if not row['profiled']:continue
+                    expected=f'rank{global_rank:02d}-abba{row["position"]}-{row["mode"]}-bank{row["bank"]}-phase.npy'
+                    assert row['trace_file']==expected
+                    meta=(output/expected).with_suffix('.json')
+                    info=json.loads(meta.read_text())
+                    assert info['complete'] and info['records']>0 and info['dropped']==0
+                    assert info['clock_alignment']==row['alignment']
+                    for item in (meta,meta.with_suffix('.npy')):
+                        members.append((item,'cases/'+case+'/'+output.name+'/'+item.name))
+            elif records[-1]['profiled']:
                 last=records[-1]
                 if last.get('push_only'):
                     assert last['payload_checked'] and last['mismatch']==last['nan']==0
