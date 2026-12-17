@@ -51,6 +51,10 @@ probe64 = base64.b64encode(source.encode()).decode()
 
 def select(pending):
     candidates = [{key: plan[key] for key in ('name', 'candidate_node_sets')} for plan in prepared['plans'] if plan['name'] in pending]
+    for candidate in candidates:
+        case = next(row for row in suite['cases'] if row['name'] == candidate['name'])
+        candidate['previously_contended_hosts'] = sorted({host for attempt in case['attempts']
+            if attempt.get('phase') == 'EXTERNAL_OCCUPANCY_OR_UNKNOWN' for host in attempt.get('hosts', [])})
     remote = '''import datetime,json,shlex,subprocess,time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -70,7 +74,9 @@ with ThreadPoolExecutor(max_workers=8) as pool:rows=list(pool.map(inspect,range(
 idle={row['host'] for row in rows if row['occupancy']=='idle'}
 result=dict(blocked=False,checked_at=datetime.datetime.now(datetime.timezone.utc).isoformat(),occupancy=[dict(host=row['host'],occupancy=row['occupancy']) for row in rows],selected=None)
 for plan in __CANDIDATES__:
- for choice,nodes in enumerate(plan['candidate_node_sets']):
+ avoid=set(plan.get('previously_contended_hosts',[]))
+ choices=sorted(enumerate(plan['candidate_node_sets']),key=lambda item:sum(node['host'] in avoid for node in item[1]))
+ for choice,nodes in choices:
   if all(node['host'] in idle for node in nodes):
    result['selected']=dict(name=plan['name'],choice=choice,hosts=[node['host'] for node in nodes]);break
  if result['selected'] is not None:break
@@ -165,7 +171,8 @@ for case in suite['cases']:
                                 selected=record.get('selected', []), phase=record.get('phase'),
                                 ranks_verified=record.get('ranks_verified', 0),
                                 address_alignment_verified=record.get('address_alignment_verified', False),
-                                cases=record.get('cases', []), cleanup=record.get('cleanup', []),
+                                cases=[{key: row[key] for key in ('peer','mean_us','p50_us','p95_us','bytes','samples','iterations') if key in row} for row in record.get('cases', [])],
+                                cleanup=[dict(owned_remaining=row.get('owned_remaining')) for row in record.get('cleanup', [])],
                                 performance_contended=record.get('performance_contended', False),
                                 validation_errors=record.get('validation_errors', []), evidence_saved=record.get('evidence_saved')))
 print(json.dumps(summary))
