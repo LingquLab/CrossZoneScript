@@ -34,6 +34,10 @@ config = dict(plan)
 config['nodes'] = plan['candidate_node_sets'][choice]
 config['master'] = config['nodes'][0]['host']
 config['execution_authorized'] = True
+if 'monitoring_seconds' in args:
+    seconds = int(args['monitoring_seconds'])
+    assert config['idle_required_seconds'] + 30 <= seconds <= 900
+    config['monitoring_seconds'] = seconds
 config['name'] += '-' + uuid.uuid4().hex[:8]
 config['run_id'] = 'tilexr-4abdd6b8-' + config['name']
 config['launch_preview'] = launch_preview(config)

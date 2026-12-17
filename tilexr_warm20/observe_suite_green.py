@@ -1,0 +1,41 @@
+"""读取六组测试的既有 checkpoint 与当前 controller，不启动新测试或清理进程。"""
+import json
+from pathlib import Path
+import sys
+import time
+
+folder = Path(__file__).resolve().parent
+sys.path.insert(0, str(folder))
+from plan import BASE, REVISION, ROOT
+sys.path.insert(0, str(folder.parent / 'ep16_smoke'))
+from auth import run_jump
+
+path = Path(BASE) / 'suite-six-scenarios-v1/state.json'
+assert path.is_file(), 'Suite checkpoint is not present'
+suite = json.loads(path.read_text(encoding='utf-8'))
+assert suite['revision'] == REVISION
+result = dict(read_only=True, new_benchmark_started=False, revision=REVISION,
+              suite_phase=suite['phase'], checkpoint_age_seconds=round(time.time() - path.stat().st_mtime, 1),
+              cases=[dict(name=c['name'], status=c['status'], world=c['world'],
+                          attempts=len(c['attempts']), hosts=c['attempts'][-1]['hosts'] if c['attempts'] else [],
+                          phase=c.get('result', {}).get('phase'), evidence_saved=c.get('result', {}).get('evidence_saved')) for c in suite['cases']])
+active = next((c for c in suite['cases'] if c['status'] == 'RUNNING'), None)
+if active:
+    matches = sorted(Path(BASE).glob(active['name'] + '-*/config.json'), key=lambda p: p.stat().st_mtime, reverse=True)
+    if matches and matches[0].stat().st_mtime >= active['attempts'][-1]['started'] - 2:
+        config = json.loads(matches[0].read_text(encoding='utf-8'))
+        assert config['root'] == ROOT and config['revision'] == REVISION
+        code = '''import json,time
+from pathlib import Path
+root=Path('/dev/shm')/('tilexr-native-controller-'+__NAME__)
+p=root/'status.json'
+r=json.loads(p.read_text()) if p.is_file() else dict(phase='NO_CONTROLLER_CHECKPOINT')
+keep=['phase','status','npu_started','selected','idle_required_seconds','ranks_verified','validation_errors','cleanup','performance_contended','error','cases']
+out={k:r[k] for k in keep if k in r}
+out['checkpoint_age_seconds']=round(time.time()-p.stat().st_mtime,1) if p.is_file() else None
+out['states']=[{k:s[k] for k in ['status','exit','errors','closed'] if k in s} for s in r.get('states',[])]
+print(json.dumps(out))
+'''.replace('__NAME__', repr(config['name']))
+        result['controller'] = json.loads(run_jump('python3 -', input_data=code.encode(), timeout=40))
+result['evidence_saved'] = str(path)
+print(json.dumps(result))
