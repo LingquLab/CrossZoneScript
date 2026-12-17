@@ -77,8 +77,8 @@ def profile_metrics(directory, raw, names):
         ranks_detail=ranks_detail)
 
 
-def export(saved):
-    assert len(saved['completed']) == 15 and len(saved['nodes']) == 2
+def export(saved, profiles_only=False):
+    assert len(saved['completed']) == (6 if profiles_only else 15) and len(saved['nodes']) == 2
     raw = next(OUTPUT / 'raw' / f'export{number:02d}' for number in range(1, 100)
                if not (OUTPUT / 'raw' / f'export{number:02d}').exists())
     request = OUTPUT / 'collect-args.json'
@@ -131,13 +131,16 @@ def export(saved):
     for variant, pin in PINS.items():
         selected = [row for row in runs if row['variant'] == variant]
         samples = [value for row in selected for value in row['round_max_us']]
+        if profiles_only:
+            assert not selected and not samples
+            continue
         assert len(selected) == 3 and len(samples) == 90
         aggregates.append(dict(variant=variant, revision=pin, runs=3, samples=90,
             p50_us=statistics.median(samples), p95_us=native_trace.percentile(samples, .95),
             repeat_p50_us=[row['p50_us'] for row in selected]))
     assert len(profiles) == len(correctness) == 3
     summary = dict(revisions=PINS, nodes=saved['nodes'], ep=16, bs=256, backend='mte', routing='balanced',
-        push_only=True, performance=aggregates, per_run=runs, profiling=profiles, correctness=correctness,
+        push_only=True, performance_complete=not profiles_only, performance=aggregates, per_run=runs, profiling=profiles, correctness=correctness,
         raw=str(raw), preparation=plan,
         metric='kernel latency: per-round maximum of all 16 ranks; 3 independent processes x 30 measured rounds',
         semantics='Original publication and cleanup retained; compare PushOnlyDrain separately from complete-kernel latency')
@@ -151,8 +154,9 @@ def export(saved):
     (OUTPUT / 'REPORT.md').write_text('\n'.join(report) + '\n', encoding='utf-8')
     rank_bins.ROOT = rank_bins.OUTPUT = OUTPUT
     from reparse_core_tracks import check_edge
-    check_edge(expected_cases=3, case_pattern='^bs256_mte_(org|fused|tokenmajor)$', last_rank=15)
-    print(json.dumps(dict(stage='PUSH_ONLY_EP16_COMPLETE', root=str(OUTPUT), nodes=saved['nodes'],
+    if not profiles_only:
+        check_edge(expected_cases=3, case_pattern='^bs256_mte_(org|fused|tokenmajor)$', last_rank=15)
+    print(json.dumps(dict(stage='PUSH_ONLY_PROFILES_READY' if profiles_only else 'PUSH_ONLY_EP16_COMPLETE', root=str(OUTPUT), nodes=saved['nodes'],
         revisions=PINS, performance=aggregates, profiling=[dict(variant=row['variant'], **row['metrics']) for row in profiles],
         correctness=correctness, bin_files=48, json_files=48, raw=str(raw)), separators=(',', ':')), flush=True)
 
@@ -164,7 +168,7 @@ def main():
     params = json.loads(args.args_file.read_text(encoding='utf-8')) if args.args_file else {}
     assert set(params) <= {'phase'}
     phase = params.get('phase', 'prepare')
-    assert phase in ('prepare', 'run', 'export', 'status')
+    assert phase in ('prepare', 'run', 'export', 'status', 'export_profiles')
     configure()
     if phase == 'status':
         program = '''import json,pathlib
@@ -205,7 +209,10 @@ print(json.dumps(dict(stage='PUSH_ONLY_RAM_LIVE_STATUS',controller_state=state,c
         print(json.dumps(dict(stage='PUSH_ONLY_EP16_TESTS_COMPLETE', cases=15, nodes=saved['nodes'],
                               next_phase='export')), flush=True)
         return 0
-    export(driver.progress())
+    export(driver.progress(), profiles_only=phase == 'export_profiles')
+    if phase == 'export_profiles':
+        import pushonly_device1217
+        pushonly_device1217.main()
     return 0
 
 
