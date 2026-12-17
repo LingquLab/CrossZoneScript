@@ -25,11 +25,17 @@ for name,url in [('deep-jit','https://github.com/deepseek-ai/DeepJIT.git'),('mag
     pin=git(source,'rev-parse',commit+':third-party/'+name).stdout.decode().strip()
     directory=root/('dep-'+name);checkout(directory,url,pin);deps.append((name,directory,pin))
 archive=root/'source.tar'
-with archive.open('wb') as output:
-    p=subprocess.run(['git','-C',str(source),'archive',commit],stdout=output,stderr=subprocess.PIPE,timeout=30)
-    assert p.returncode==0,'Candidate archive failed'
-with tarfile.open(archive,'a') as tar:
-    for name,directory,_ in deps:tar.add(directory/'include',arcname='third-party/'+name+'/include')
+previous=Path('dispatch-full-stage-result.json')
+reuse=False
+if archive.is_file() and previous.is_file():
+    saved=json.loads(previous.read_text())
+    reuse=saved.get('candidate')==commit and hashlib.sha256(archive.read_bytes()).hexdigest()==saved.get('source_sha256')
+if not reuse:
+    with archive.open('wb') as output:
+        p=subprocess.run(['git','-C',str(source),'archive',commit],stdout=output,stderr=subprocess.PIPE,timeout=30)
+        assert p.returncode==0,'Candidate archive failed'
+    with tarfile.open(archive,'a') as tar:
+        for name,directory,_ in deps:tar.add(directory/'include',arcname='third-party/'+name+'/include')
 digest=hashlib.sha256(archive.read_bytes()).hexdigest()
 remote_archive='/dev/shm/dispatch-full-babd8e0-9deb6eb9-source.tar'
 run_jump('cat > '+shlex.quote(remote_archive),input_data=archive.read_bytes(),timeout=90)
@@ -44,7 +50,7 @@ def prepare(suffix):
  upload=subprocess.run(['scp','-q','-o','BatchMode=yes','-o','ConnectTimeout=5',archive,'root@'+host+':'+archive],capture_output=True,text=True,timeout=60)
  assert upload.returncode==0,'Source transfer failed on '+host
  task='/dev/shm/dispatch-full-babd8e0-9deb6eb9'
- shell='set -e; docker exec megamoe_hzy_p257 mkdir -p '+task+'; docker cp '+archive+' megamoe_hzy_p257:'+task+'/source.tar; docker exec -e DISPATCH_SOURCE_SHA256='+digest+' megamoe_hzy_p257 /usr/local/python3.12.13/bin/python3 -c '+shlex.quote(node_code)
+ shell='set -e; docker exec megamoe_hzy_p257 mkdir -p '+task+'; docker exec -i megamoe_hzy_p257 sh -c '+shlex.quote('cat > '+task+'/source.tar')+' < '+shlex.quote(archive)+'; docker exec -e DISPATCH_SOURCE_SHA256='+digest+' megamoe_hzy_p257 /usr/local/python3.12.13/bin/python3 -c '+shlex.quote(node_code)
  p=subprocess.run(['ssh','-T','-o','BatchMode=yes','-o','ConnectTimeout=5','root@'+host,shell],capture_output=True,text=True,timeout=420)
  if p.returncode:return dict(host=host,status='CPU_PREPARATION_FAILED',exit=p.returncode,details=p.stdout[-2500:],error=p.stderr[-500:])
  return dict(host=host,prepared=json.loads(p.stdout.splitlines()[-1]))
@@ -55,4 +61,5 @@ compile(remote,'dispatch-full-stage','exec')
 result=json.loads(run_jump('python3 -',input_data=remote.encode(),timeout=450))
 result.update(candidate=commit,source_sha256=digest,download_tls='Command-local http.sslVerify=false for required GitHub downloads')
 Path('dispatch-full-stage-result.json').write_text(json.dumps(result,indent=2))
+assert all(row.get('prepared',{}).get('status')=='HOST_BUILD_PASS' for row in result['hosts']), 'CPU preparation failed; read dispatch-full-stage-result.json for saved per-host evidence'
 print(json.dumps(result,ensure_ascii=True))
