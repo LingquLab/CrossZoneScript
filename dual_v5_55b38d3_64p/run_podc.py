@@ -169,6 +169,7 @@ def try_acquire_all_and_launch(mode, run_id, port):
                 p.stdin.write('RUN\n')
                 p.stdin.flush()
                 p.stdin.close()
+                p.stdin = None
             except Exception:
                 pass
         return True, [p for _, p in procs], {}
@@ -371,9 +372,9 @@ def summarize(mode, rows, run_id):
     return out
 
 
-once_tag = 'r1'
+once_tag = 'r2'
 modes_plan = ['baseline', 'profile']
-with open('/tmp/dual-v5-55b38d3-64p-podc-r1.lock', 'a') as lock:
+with open('/tmp/dual-v5-55b38d3-64p-podc-r2.lock', 'a') as lock:
     fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     offline = json.loads((ROOT / 'offline-state.json').read_text())
     assert offline['pass_'] and offline['podc_ready'] and offline['commit'] == COMMIT
