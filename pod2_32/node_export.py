@@ -39,7 +39,11 @@ def main():
                 members.append((routing,'cases/'+case+'/'+output.name+'/'+routing.name))
             if records[-1]['profiled']:
                 last=records[-1]
-                assert last['mismatch']==last['nan']==last['tail_mismatch']==0
+                if last.get('push_only'):
+                    assert last['payload_checked'] and last['mismatch']==last['nan']==0
+                    assert last['reduced_output_untouched'] and not last['output_checked'] and not last['tail_restore_checked']
+                else:
+                    assert last['mismatch']==last['nan']==last['tail_mismatch']==0
                 meta=output/('rank%02d-phase.json'%global_rank)
                 info=json.loads(meta.read_text())
                 assert info['complete'] and info['records']>0 and info['dropped']==0

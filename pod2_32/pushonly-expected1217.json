@@ -1,0 +1,32 @@
+{
+  "original": {
+    "original": {
+      "deep_gemm/include/deep_gemm/ep64_dispatch/mega_moe.hpp": "1046a7aff5595247fdc2a09fa24b58e3734ea5faebfd6f93d7000e4c7728b88d",
+      "deep_gemm/include/deep_gemm/ep64_dispatch/phase_trace.hpp": "8f872c09baf1f9cf3fa46257dcede901ba810a0fa1f4157408ab127ebafa22ce"
+    },
+    "diagnostic": {
+      "deep_gemm/include/deep_gemm/ep64_dispatch/mega_moe.hpp": "8b83850e2c27fc2c4fba2aa51508cb9595425eae8cc56b90688fe46c0e84bde8",
+      "deep_gemm/include/deep_gemm/ep64_dispatch/phase_trace.hpp": "837a57fdf8e05af343668b954ed6da882a260f54d52a68d3267f16ea78e3db3a"
+    }
+  },
+  "fused": {
+    "original": {
+      "deep_gemm/include/deep_gemm/ep64_dispatch/mega_moe.hpp": "b50a5080064b1d6369faa717017aa9d2b41f1afe8438a07bbe2fe7c6033a455a",
+      "deep_gemm/include/deep_gemm/ep64_dispatch/phase_trace.hpp": "9f8ec379913516dbb3d103662b27f7d3237f766abb094fcc73b14c00f0d3fbb4"
+    },
+    "diagnostic": {
+      "deep_gemm/include/deep_gemm/ep64_dispatch/mega_moe.hpp": "9be9a4a8e016c4256f92467694d74667f7b58cf59f55c07e030689175c677886",
+      "deep_gemm/include/deep_gemm/ep64_dispatch/phase_trace.hpp": "869b2412c7c366909a4929caa6c08df2413ca1d528c18de5d25f25180fdff2a8"
+    }
+  },
+  "tokenmajor": {
+    "original": {
+      "deep_gemm/include/deep_gemm/ep64_dispatch/mega_moe.hpp": "5cd9e86eacf4c49059ba6400a64bc120d7b7e196073664d47a62b83be2283a12",
+      "deep_gemm/include/deep_gemm/ep64_dispatch/phase_trace.hpp": "9f8ec379913516dbb3d103662b27f7d3237f766abb094fcc73b14c00f0d3fbb4"
+    },
+    "diagnostic": {
+      "deep_gemm/include/deep_gemm/ep64_dispatch/mega_moe.hpp": "cdef1a7ce3bd8d6b96383eaec6e40c07e26cfbd73dab424434250bdddcae3c2c",
+      "deep_gemm/include/deep_gemm/ep64_dispatch/phase_trace.hpp": "869b2412c7c366909a4929caa6c08df2413ca1d528c18de5d25f25180fdff2a8"
+    }
+  }
+}
