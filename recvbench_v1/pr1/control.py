@@ -203,7 +203,10 @@ print(json.dumps({'devices':devices,'all_idle':all(d['state']=='idle' for d in d
                 try:
                     p.stdin.write(b'{"action":"release"}\n');p.stdin.flush()
                 except BrokenPipeError:pass
-            if p.stdin:p.stdin.close();p.stdin=None
+            if p.stdin:
+                try:p.stdin.close()
+                except BrokenPipeError:pass
+                p.stdin=None
         for item in leases:
             p = item['process']
             out,err = p.communicate(timeout=45)
