@@ -60,10 +60,12 @@ def main():
  payload=json.dumps(dict(cpp=(here/'offline_cache.cpp').read_text(),sdk_headers=json.loads((here/'offline-sdk-hashes.json').read_text()))).encode()
  trial=0;prepared=None
  while time.time()<control.goal['deadline_epoch']:
+  save(state/'status.json',dict(status='CPU_JIT_PREPARATION',phase='exit-check',trial=trial,deadline_epoch=control.goal['deadline_epoch']))
   check=control.call('ep64-63',RUNC+shlex.quote(LIVE),label=f'precache-{trial:03d}-owned',timeout=30)
   if check['ssh_exit']!=0 or not check.get('result') or check['result']['owned']:
    pause(control,'WAITING_FOR_CPU_PREPARE_EXIT',60);continue
   trial+=1
+  save(state/'status.json',dict(status='CPU_JIT_PREPARATION',phase='setup',trial=trial,deadline_epoch=control.goal['deadline_epoch']))
   setup=control.call('ep64-63',RUNC+shlex.quote(SETUP),payload=payload,label=f'precache-{trial:03d}-setup',timeout=90)
   assert setup['ssh_exit']==0 and setup.get('result') and setup['result']['status']=='PASS',dict(phase='offline-cache-setup',result=setup)
   host_binary=ROOT+f'/build/offline-jit/offline-cache-{trial:03d}'
@@ -72,6 +74,7 @@ def main():
   run_args=[host_binary,ROOT+'/candidate/deep_gemm',setup['result']['source1'],setup['result']['source0'],KEY1,setup['result']['signature'],ROOT+'/jit/candidate',LEGACY+'/TileXR/include']
   failed=None
   for phase,arguments in [('host-build',compile_args),('device-cache-build',run_args)]:
+   save(state/'status.json',dict(status='CPU_JIT_PREPARATION',phase=phase,trial=trial,deadline_epoch=control.goal['deadline_epoch']))
    remaining=control.goal['deadline_epoch']-time.time()
    if remaining<=0:break
    argv=['runc','--root','/run/pr3-portable-state','exec','deepep-tilexr-pr3','timeout','--signal=TERM','--kill-after=10',str(max(1,int(min(600,remaining)))),'bash','-c','source "$1";shift;export ASCEND_HOME_PATH=/usr/local/Ascend/cann-9.2.1;exec "$@"','offline-cache',LEGACY+'/env.sh',*arguments]
@@ -107,6 +110,7 @@ sys.stdout.buffer.write(p.read_bytes())
  packed=control.call('ep64-63',RUNC+shlex.quote(pack),label='precache-pack',timeout=90);assert packed['ssh_exit']==0
  raw=(state/'precache-pack-ep64-63.stdout').read_bytes();assert 0<len(raw)<2*1024*1024
  archive_sha=hashlib.sha256(raw).hexdigest()
+ save(state/'status.json',dict(status='CPU_JIT_PREPARATION',phase='distribute',deadline_epoch=control.goal['deadline_epoch']))
  deploy=r'''
 import hashlib,io,json,os,tarfile
 from pathlib import Path
@@ -124,6 +128,9 @@ if not target.exists():
 assert (target/'.committed').is_file() and hashlib.sha256((target/'kernel.asc').read_bytes()).hexdigest()==SOURCE0
 data=(target/'kernel.o').read_bytes();assert data.startswith(b'\x7fELF') and len(data)>1024
 identity=json.loads((r/'build/result.json').read_text());assert identity['commit']=='7e4da1ac9e94d52dea6f2a0a3b2126b8924b3ea0'
+include=r/'candidate/deep_gemm/include';h=hashlib.sha256()
+for p in sorted(include.rglob('*.hpp')):h.update(p.relative_to(include).as_posix().encode()+bytes([0]));h.update(p.read_bytes())
+assert h.hexdigest()=='9197f90fa1957cec20c19f77032394db1149c430c0a9a74d6d1816e4667964a1'
 first=r/'jit/candidate/cache/mega_moe_dispatch_urma.3e09fb1cf9012989acba0428c1b9c258'
 assert (first/'.committed').is_file() and hashlib.sha256((first/'kernel.asc').read_bytes()).hexdigest()==SOURCE1
 print(json.dumps(dict(status='PASS',prepared_key=KEY,binary_sha256=hashlib.sha256(data).hexdigest(),bytes=len(data),both_runtime_jit_entries_ready=True,npu_workload_started=False)))
