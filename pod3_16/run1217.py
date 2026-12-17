@@ -77,11 +77,23 @@ def main():
     parser=argparse.ArgumentParser();parser.add_argument('--args-file',type=Path)
     args=parser.parse_args();params=json.loads(args.args_file.read_text(encoding='utf-8')) if args.args_file else {}
     assert set(params)<={'phase','subject'}
-    phase=params.get('phase','perf');assert phase in ('prepare','perf','profile','status')
+    phase=params.get('phase','perf');assert phase in ('prepare','perf','profile','pipeline','status')
     OUTPUT.mkdir(parents=True,exist_ok=True);driver.OUTPUT=OUTPUT
     abba.OUTPUT,abba.SUBDIR,abba.REMOTE,abba.collect=OUTPUT,SUBDIR,REMOTE,collect1217
     if phase=='prepare':prepare();return 0
     if phase=='status':status(params.get('subject','perf'));return 0
+    if phase=='pipeline':
+        if not (OUTPUT/'setup-receipt.json').is_file():prepare()
+        setup=json.loads((OUTPUT/'setup-receipt.json').read_text(encoding='utf-8'))
+        assert len(setup)==1 and len(setup[0]['nodes'])==8 and all(row['exit_code']==0 for row in setup[0]['nodes'])
+        for subject in ('perf','profile'):assert not status(subject)['controller_running'],'POD3_CONTROLLER_ALREADY_RUNNING'
+        code,_=driver.relay(shlex.join(['python3',str(REMOTE/'controller1217.py'),'--phase','pipeline']),
+                            timeout=4300,label='pipeline-run')
+        saved={subject:status(subject) for subject in ('perf','profile')}
+        # Preserve/export a completed performance phase even if profiling is blocked.
+        for subject in ('perf','profile'):
+            if saved[subject]['completed']:abba.export(saved[subject],subject)
+        return code
     setup=json.loads((OUTPUT/'setup-receipt.json').read_text(encoding='utf-8'))
     assert len(setup)==1 and len(setup[0]['nodes'])==8 and all(row['exit_code']==0 for row in setup[0]['nodes'])
     saved=status(phase);assert not saved['controller_running'],'POD3_CONTROLLER_ALREADY_RUNNING'

@@ -27,13 +27,26 @@ def remote(node,arguments,timeout=100):
     return r,rows
 
 
-def idle_snapshot():
+def idle_snapshot(nodes=range(57,65)):
     def one(node):
         try:
             r,rows=remote(node,['--idle'],90)
             return dict(node=node,exit_code=r.returncode,**(rows[0] if len(rows)==1 else {})) if len(rows)!=1 else dict(rows[0],exit_code=r.returncode)
         except (OSError,sp.TimeoutExpired):return dict(node=node,exit_code=124)
-    with cf.ThreadPoolExecutor(max_workers=8) as pool:return list(pool.map(one,range(57,65)))
+    with cf.ThreadPoolExecutor(max_workers=len(nodes)) as pool:return list(pool.map(one,nodes))
+
+
+def check_pair_now(report,nodes):
+    rows=idle_snapshot(nodes)
+    ready=len(rows)==2 and all(row['exit_code']==0 and len(row.get('occupancy',{}))==8
+        and set(row['occupancy'].values())=={'idle'} for row in rows)
+    (report/'idle.json').write_text(json.dumps(dict(checked_at=stamp(),nodes=rows,candidate_nodes=nodes if ready else None,
+        ready=ready,stable_seconds=0,reason='Fresh idle check immediately before launch'),indent=2))
+    if not ready:
+        print(json.dumps(dict(stage='POD3_HANDOFF_NOT_IDLE',nodes=nodes,
+            occupancy=[dict(node=row['node'],exit_code=row['exit_code'],idle=list(row.get('occupancy',{}).values()).count('idle'))
+                       for row in rows],processes_stopped=0)),flush=True)
+    return ready
 
 
 def wait_pair(report,selected):
@@ -58,7 +71,7 @@ def wait_pair(report,selected):
         time.sleep(min(5,max(0,deadline-time.monotonic())))
 
 
-def execute(phase):
+def execute(phase,immediate=False):
     report=ROOT/'pod3abba1217/ep16/reports'/phase
     report.mkdir(parents=True,exist_ok=True)
     with (report/'controller.lock').open('a') as lock:
@@ -69,12 +82,12 @@ def execute(phase):
         state.write_text(json.dumps(dict(pid=os.getpid(),status='RUNNING',started=stamp(),phase=phase)))
         code=1
         try:
-            code=run_case(report,phase)
+            code=run_case(report,phase,immediate)
             return code
         finally:state.write_text(json.dumps(dict(pid=os.getpid(),status='EXITED',exit_code=code,finished=stamp(),phase=phase)))
 
 
-def run_case(report,phase):
+def run_case(report,phase,immediate=False):
     case='sentinel-16p-bs256-pod3abba1217-tokenmajor-'+phase+'-mte'
     configuration=dict(case=case,variant='tokenmajor',phase=phase,repeat=1,bs=256,backend='mte',
         port=63721 if phase=='perf' else 63722,domain=2721 if phase=='perf' else 2722)
@@ -94,11 +107,14 @@ def run_case(report,phase):
         perf=report.parent/'perf'
         passed=json.loads((perf/'complete.json').read_text())
         assert len(passed)==1 and passed[0]['revision']==PIN and passed[0]['ranks']==16
-        assert (perf/'performance-exported.json').is_file(),'EXPORT_PERFORMANCE_BEFORE_PROFILING'
+        if immediate:
+            measured=json.loads((perf/'performance-measured.json').read_text())
+            assert measured['native_revision']==PIN and measured['ranks']==16
+        else:assert (perf/'performance-exported.json').is_file(),'EXPORT_PERFORMANCE_BEFORE_PROFILING'
         nodes=json.loads((perf/'nodes.json').read_text())
         assert selected is None or selected==nodes
         selected=nodes
-    nodes=wait_pair(report,selected)
+    nodes=selected if immediate else wait_pair(report,selected)
     if nodes is None:return 3
     assert len(nodes)==2 and all(node in range(57,65) for node in nodes)
     selection.write_text(json.dumps(nodes))
@@ -117,7 +133,7 @@ def run_case(report,phase):
         preflight.write_text(json.dumps(saved,indent=2))
         print(json.dumps(dict(stage='POD3_EP16_PREFLIGHT',nodes=saved)),flush=True)
         assert all(row['status']=='PASS' and row['process_exit']==row['exit_code']==0 for row in saved)
-    if wait_pair(report,nodes) is None:return 3
+    if not check_pair_now(report,nodes):return 3
     def one(node):
         config=dict(configuration,nodes=nodes,rank=nodes.index(node),master='7.248.102.'+str(nodes[0]))
         r,rows=remote(node,['--config-json',json.dumps(config)],1240)
@@ -137,10 +153,23 @@ def run_case(report,phase):
     return 0
 
 
+def pipeline():
+    code=execute('perf')
+    if code:return code
+    perf=ROOT/'pod3abba1217/ep16/reports/perf'
+    complete=json.loads((perf/'complete.json').read_text())
+    assert len(complete)==1 and complete[0]['ranks']==16 and complete[0]['revision']==PIN and complete[0]['phase']=='perf'
+    (perf/'performance-measured.json').write_text(json.dumps(dict(native_revision=PIN,ranks=16,
+        nodes=complete[0]['nodes'],checked_at=stamp(),inner_cases_passed=True)))
+    print(json.dumps(dict(stage='POD3_PERFORMANCE_COMPLETE_STARTING_PROFILE',nodes=complete[0]['nodes'],
+        checked_at=stamp(),export_deferred_until_both_phases_finish=True)),flush=True)
+    return execute('profile',immediate=True)
+
+
 if __name__=='__main__':
-    parser=argparse.ArgumentParser();parser.add_argument('--phase',choices=('perf','profile'),required=True)
+    parser=argparse.ArgumentParser();parser.add_argument('--phase',choices=('perf','profile','pipeline'),required=True)
     args=parser.parse_args()
-    try:raise SystemExit(execute(args.phase))
+    try:raise SystemExit(pipeline() if args.phase=='pipeline' else execute(args.phase))
     except Exception as error:
         print(json.dumps(dict(stage='POD3_CONTROLLER_ERROR',phase=args.phase,error=type(error).__name__,detail=str(error)[:250])),flush=True)
         raise SystemExit(1)
