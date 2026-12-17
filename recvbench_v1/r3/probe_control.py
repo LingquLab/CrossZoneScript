@@ -86,12 +86,10 @@ else:
  (b/'run.stdout').write_bytes(p.stdout);(b/'run.stderr').write_bytes(p.stderr)
  (b/'run-execution.json').write_text(json.dumps({'exit':p.returncode}))
  if p.returncode:raise RuntimeError(json.dumps({'phase':'readiness-probe','exit':p.returncode,'stdout_tail':p.stdout.decode(errors='replace').splitlines()[-3:],'error_tail':p.stderr.decode(errors='replace').splitlines()[-3:]}))
- records=[]
- for line in p.stdout.decode(errors='replace').splitlines():
-  try:records.append(json.loads(line))
-  except ValueError:pass
- assert records and records[-1]['status']=='PASS'
- report=records[-1]
+ text=p.stdout.decode(errors='replace');start=text.rfind('{"status":')
+ assert start>=0,'Probe JSON missing from saved output'
+ report,end=json.JSONDecoder().raw_decode(text[start:]);assert not text[start+end:].strip()
+ assert report['status']=='PASS'
  assert report['old_epoch_rows']==[7,0x12345678decafbad] and report['fixed_epoch_rows']==[7,7]
  assert report['metadata_records']==8
  report.update(source_commit=COMMIT,kernel_sha256=hashlib.sha256((b/'kernel.o').read_bytes()).hexdigest(),harness_sha256=hashlib.sha256((b/'probe').read_bytes()).hexdigest(),scope='Focused two-source readiness correctness; not a performance measurement',npu_workload_started=True)
