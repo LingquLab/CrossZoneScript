@@ -26,7 +26,7 @@ def progress(phase):
     program = 'import json,pathlib\np=pathlib.Path(' + repr(report) + ')\n'
     program += 'def read(name,default):\n f=p/name\n return json.loads(f.read_text()) if f.is_file() else default\n'
     program += "s=read('controller-state.json',{});pid=s.get('pid');proc=pathlib.Path('/proc')/str(pid)/'cmdline'\n"
-    program += "running=isinstance(pid,int) and proc.is_file() and any(name in proc.read_bytes() for name in (b'abba_pushonly_controller.py',b'abba_pushonly_controller_retry02.py',b'abba_pushonly_controller_parallel03.py',b'abba_profile_idle_wait1217.py'))\n"
+    program += "running=isinstance(pid,int) and proc.is_file() and any(name in proc.read_bytes() for name in (b'abba_pushonly_controller.py',b'abba_pushonly_controller_retry02.py',b'abba_pushonly_controller_parallel03.py',b'abba_profile_idle_wait1217.py',b'abba_profile_recovered_controller.py'))\n"
     program += "idle=read('idle.json',{})\n"
     program += "counts=[dict(node=row['node'],exit_code=row['exit_code'],occupancy_counts={key:list(row.get('occupancy',{}).values()).count(key) for key in ('idle','busy','unknown')}) for row in idle.get('nodes',[])]\n"
     program += "print(json.dumps(dict(completed=read('progress.json',[]),nodes=read('nodes.json',None),controller_state=s,controller_running=running,last_idle_check={k:idle[k] for k in ('checked_at','ready','candidate_nodes') if k in idle},saved_occupancy=counts)))\n"
