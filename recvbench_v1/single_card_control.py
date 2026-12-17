@@ -47,11 +47,12 @@ def main():
             'source "$1"; shift; exec "$@"', 'recvbench', ENV, '/opt/pr3/venv/bin/python3', '-c', code]
         return call(shlex.join(argv), label, payload, timeout)
     resource = Path(__file__).parent
-    bundle = {name: (resource / name).read_text() for name in ('recv_bench_final.asc', 'recv_harness.cpp', 'analyze.py')}
+    bundle = {name: (resource / name).read_text(encoding='utf-8') for name in ('recv_bench_final.asc', 'recv_harness.cpp', 'analyze.py')}
     prepare = r'''
-import hashlib,json,subprocess,sys
+import hashlib,json,os,subprocess,sys
 from pathlib import Path
 r=Path(ROOT_PATH);source=Path(SOURCE_PATH);r.mkdir(exist_ok=True)
+(r/'tmp').mkdir(exist_ok=True);os.environ['TMPDIR']=str(r/'tmp')
 files=json.loads(sys.stdin.buffer.read())
 for name,text in files.items():
  p=r/name;raw=text.encode()
@@ -85,13 +86,18 @@ import json,re,subprocess
 d=DEVICE
 p=subprocess.run(['ps','-eo','pid=,comm='],capture_output=True,text=True,timeout=5)
 guards=[s.split()[0] for s in p.stdout.splitlines() if len(s.split())==2 and s.split()[1]=='guard_00870334.']
-p=subprocess.run(['npu-smi','info','-t','proc-mem','-i',str(d)],capture_output=True,text=True,timeout=12)
 state='unknown'
-if p.returncode==0:
- if re.search(r'Process id\s*:',p.stdout):state='busy'
- elif re.search(r'NPU ID\s*:\s*'+str(d)+r'(?:\s|$)',p.stdout):state='idle'
-health=subprocess.run(['npu-smi','info','-t','health','-i',str(d)],capture_output=True,text=True,timeout=10)
-print(json.dumps({'device':d,'state':state,'known_external_guard_pids':guards,'health_exit':health.returncode,'health_record_only':[s.strip() for s in health.stdout.splitlines() if any(k in s for k in ('Health Status','Error Code','Error Information'))][:3]}))
+try:
+ p=subprocess.run(['npu-smi','info','-t','proc-mem','-i',str(d)],capture_output=True,text=True,timeout=12)
+ if p.returncode==0:
+  if re.search(r'Process id\s*:',p.stdout):state='busy'
+  elif re.search(r'NPU ID\s*:\s*'+str(d)+r'(?:\s|$)',p.stdout):state='idle'
+except subprocess.TimeoutExpired:pass
+try:
+ health=subprocess.run(['npu-smi','info','-t','health','-i',str(d)],capture_output=True,text=True,timeout=10)
+ health_exit=health.returncode;lines=[s.strip() for s in health.stdout.splitlines() if any(k in s for k in ('Health Status','Error Code','Error Information'))][:3]
+except subprocess.TimeoutExpired:health_exit=124;lines=[]
+print(json.dumps({'device':d,'state':state,'known_external_guard_pids':guards,'health_exit':health_exit,'health_record_only':lines}))
 '''.replace('DEVICE', str(device))
     summaries, checks = [], []
     for mode, variant in enumerate(('baseline', 'optimized')):
