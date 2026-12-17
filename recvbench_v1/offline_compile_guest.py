@@ -11,11 +11,11 @@ import sys
 import tarfile
 import time
 
-ROOT = Path('/tmp/pr3-recvbench-20261217-ep64')
+ROOT = Path('/tmp/pr3-recvbench-20261217-ep64-r2')
 OLD = Path('/tmp/codex-pr3-fw1-d7a9c0e-ep64-bs256-t1-20261216')
-COMMIT = '67f8c9e017f54a40413c3a8628687a0ce41c5c23'
-EXPECTED = {'candidate': 'a59d895f8e51829ac43d5b0b100253c7da751e4610d0894561a69c5de3d0926c',
-            'baseline': '77a17e62c83e8024711d9c060c3fd9eb164d701511bc25d15abb3d4c96f587a0'}
+COMMIT = 'cace93c23b49dd91d9cdec49e59d297d7ab6abc2'
+EXPECTED = {'candidate': 'f5446f78075ce181d188a8a10f09d1272585219fdec34ebec6d74362c30dc460',
+            'baseline': 'f0080e2af5fab28d7611256f8d6da5c3d034247071fd87385ca0abaf8f684ea9'}
 
 
 def digest(include):

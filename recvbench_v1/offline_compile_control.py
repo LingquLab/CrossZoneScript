@@ -8,7 +8,7 @@ import shlex
 import shutil
 import subprocess
 
-COMMIT = '67f8c9e017f54a40413c3a8628687a0ce41c5c23'
+COMMIT = 'cace93c23b49dd91d9cdec49e59d297d7ab6abc2'
 BRANCH = 'codex/pr3-recv-block-vector-pipeline-20261217'
 
 
@@ -17,7 +17,7 @@ def main():
     parser.add_argument('--args-file', type=Path, required=True)
     args = json.loads(parser.parse_args().args_file.read_text(encoding='utf-8'))
     assert args == {'host': 'ep64-57', 'commit': COMMIT}
-    saved = Path.cwd() / 'recvbench-v1-offline-compile'
+    saved = Path.cwd() / 'recvbench-v1-offline-compile-r2'
     saved.mkdir(exist_ok=True)
     git = shutil.which('git')
     assert git
