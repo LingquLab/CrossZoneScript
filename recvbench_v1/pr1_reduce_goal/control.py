@@ -77,8 +77,11 @@ for pair in PORT_PAIRS:
  ports.append(available)
 print(json.dumps(dict(ports=ports)))
 '''.replace('PORT_PAIRS',repr(PORTS))
-  with ThreadPoolExecutor(max_workers=8) as pool:rows=list(pool.map(lambda host:self.call(host,RUNC+shlex.quote(code),label='ports',timeout=30),HOSTS))
-  assert all(row['ssh_exit']==0 and row.get('result') for row in rows),rows
+  label=f'ports-{time.time_ns()}'
+  with ThreadPoolExecutor(max_workers=8) as pool:rows=list(pool.map(lambda host:self.call(host,RUNC+shlex.quote(code),label=label,timeout=30),HOSTS))
+  save(self.directory/(label+'-result.json'),dict(utc=time.time(),hosts=rows))
+  if not all(row['ssh_exit']==0 and row.get('result') for row in rows):
+   return None
   return next((pair for i,pair in enumerate(PORTS) if all(row['result']['ports'][i] for row in rows)),None)
 
  def owned_processes(self,label='owned'):

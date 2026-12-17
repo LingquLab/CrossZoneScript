@@ -44,11 +44,11 @@ def main():
  for name,expected in [('kernel-per-rank.csv',128),('kernel-per-iteration.csv',50),('per-rank-comparison.csv',64)]:
   with (output/name).open(encoding='utf-8-sig',newline='') as f:assert len(list(csv.DictReader(f)))==expected
  executions={}
- for task in ('gpr-run1','gpc-run1','gpc-run2','gpc-run3','gpc-run4','gpc-run5','gpc-run6','gpc-arch1','gpd-prep1','gpd-run1','gpd-arch1'):
+ for task in ('gpr-run1','gpc-run1','gpc-run2','gpc-run3','gpc-run4','gpc-run5','gpc-run6','gpc-arch1','gpd-prep1','gpd-run1','gpd-run2','gpd-arch1'):
   value=json.loads((Path.cwd()/'runs'/task/'1/execution/execution.json').read_text())
   assert value['status'] in ('EXITED','CANCELLED') and value['exit_code'] is not None,('Controller remains active',task)
   executions[task]=value
- assert executions['gpd-run1']['exit_code']==0 and executions['gpd-arch1']['exit_code']==0
+ assert executions['gpd-run2']['exit_code']==0 and executions['gpd-arch1']['exit_code']==0
  snapshot=json.loads((Path.cwd()/'rbp-chunk-goal-control/attempt-001-failure-snapshot.json').read_text());assert len(snapshot['hosts'])==8
  verify=r'''
 import hashlib,json,sys
@@ -76,7 +76,7 @@ print(json.dumps(dict(status='PRESERVED_FAILED_RUN',files_verified=len(rows),all
   for name in ('execution.json','stdout.log','stderr.log'):
    source=task/'1/execution'/name
    if source.is_file():copy(source,Path('tasks')/task.name/name)
- for name in ('goal.json',f'attempt-{attempt:03d}-started.json',f'attempt-{attempt:03d}-result.json','cache-preparation-result.json'):
+ for name in ('goal.json',f'attempt-{attempt:03d}-started.json',f'attempt-{attempt:03d}-result.json','cache-preparation-result.json','controller-prelaunch-recovery.json'):
   copy(state/name,Path('controller')/name)
  for name in ('attempt-001-result.json','attempt-001-failure-snapshot.json','attempt-001-kill-recovery.json','attempt-002-result.json'):
   copy(Path.cwd()/'rbp-chunk-goal-control'/name,Path('chunk-controller')/name)
