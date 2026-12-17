@@ -38,17 +38,22 @@ def main():
   assert detail['accelerator_core']=='MIX_AIC'
   by_variant[variant]={'kernel':{r['rank']:r for r in detail['per_rank']},'block':{r['rank']:r for r in block['per_rank']}}
   for rank,row in sorted(by_variant[variant]['kernel'].items()):
-   kernel_rows.append(dict(variant=variant,rank=rank,**{k:row['duration_us'][k] for k in metrics},wait_mean_us=row['wait_us']['mean']))
+   kernel_rows.append(dict(variant=variant,rank=rank,count=row['duration_us']['count'],**{k:row['duration_us'][k] for k in metrics},**{'wait_'+k:row['wait_us'][k] for k in metrics}))
   for rank,row in sorted(by_variant[variant]['block'].items()):
-   block_rows.append(dict(variant=variant,rank=rank,**{k:row['duration_us'][k] for k in metrics}))
+   block_rows.append(dict(variant=variant,rank=rank,count=row['duration_us']['count'],**{k:row['duration_us'][k] for k in metrics}))
   for row in detail['per_iteration']:
    iteration_rows.append(dict(variant=variant,iteration=row['iteration'],**{k:row['duration_us'][k] for k in metrics},fastest_rank=row['fastest_rank'],slowest_rank=row['slowest_rank']))
   tiles=defaultdict(list);source_groups=defaultdict(list)
   for rank in block['per_rank']:
    for core in rank['per_core']:
     for row in core['samples']:
-     tiles[row['tile']].append(row['duration_us']);source_groups['self_source_core' if row['self_source_core'] else 'other_cores'].append(row['duration_us'])
+     tiles[row['tile']].append(row['duration_us'])
+     # Macro0 assigns strided rows to four cores per self source;
+     # contiguous receive assigns the self/adjacent pair to one core.
+     owns_self=(core['core']==rank['rank']//2) if variant=='candidate' else (core['core']//4==rank['rank']%8)
+     source_groups['cores_containing_self_rows' if owns_self else 'other_cores'].append(row['duration_us'])
   assert set(tiles)==set(range(6))
+  assert len(source_groups['cores_containing_self_rows'])==(1152 if variant=='candidate' else 4608)
   for tile,values in sorted(tiles.items()):tile_rows.append(dict(variant=variant,tile=tile,**describe(values)))
   summary[variant]=dict(kernel=detail['pooled_duration_us'],kernel_wait=detail['pooled_wait_us'],block=block['pooled_duration_us'],fastest_mean_rank=detail['fastest_mean_rank'],slowest_mean_rank=detail['slowest_mean_rank'],slowest_rank_per_iteration=detail['slowest_rank_per_iteration_us'],rank_mean_distribution=describe(row['duration_us']['mean'] for row in detail['per_rank']),block_source_groups={name:describe(values) for name,values in source_groups.items()},aiv_metadata=describe(row['duration_us'] for row in data['aiv_metadata_records']))
  gains=[]
