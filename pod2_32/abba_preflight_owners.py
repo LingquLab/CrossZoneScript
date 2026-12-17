@@ -17,19 +17,28 @@ for device in range(8):
   found=sorted({int(value) for value in re.findall(r'Process id\s*:\s*(\d+)',r.stdout)})
   devices.append(dict(device=device,pids=found,exit_code=r.returncode));pids.update(found)
  except sp.TimeoutExpired:devices.append(dict(device=device,pids=[],query_timeout=True))
-processes=[]
-for pid in sorted(pids):
+processes=[];image_processes=[]
+candidate_pids=set(pids)
+if root:
+ for folder in pathlib.Path('/proc').iterdir():
+  if not folder.name.isdigit():continue
+  try:
+   if os.readlink(folder/'root').rstrip('/')==root:candidate_pids.add(int(folder.name))
+  except (OSError,PermissionError):pass
+for pid in sorted(candidate_pids):
  p=pathlib.Path('/proc')/str(pid)
  try:
   command=(p/'cmdline').read_bytes()
   status=dict(line.split(':',1) for line in (p/'status').read_text().splitlines() if ':' in line)
   process_root=os.readlink(p/'root')
-  processes.append(dict(pid=pid,name=status['Name'].strip(),ppid=int(status['PPid']),state=status['State'].strip(),
+  row=dict(pid=pid,name=status['Name'].strip(),ppid=int(status['PPid']),state=status['State'].strip(),
    root_matches_failed_image=bool(root and process_root.rstrip('/')==root),
    preflight_command_marker=b'PUSH_ONLY_DEVICE_PREFLIGHT_OK' in command,
-   preflight_import_marker=b'import json,torch,torch_npu' in command))
+   preflight_import_marker=b'import json,torch,torch_npu' in command)
+  if pid in pids:processes.append(row)
+  if row['root_matches_failed_image']:image_processes.append(row)
  except (OSError,PermissionError):processes.append(dict(pid=pid,unavailable=True))
-print(json.dumps(dict(stage='ABBA_OCCUPANCY_OWNERS',devices=devices,processes=processes,
+print(json.dumps(dict(stage='ABBA_OCCUPANCY_OWNERS',devices=devices,processes=processes,failed_image_processes=image_processes,
  failed_image_directory_exists=bool(deferred and pathlib.Path(deferred).is_dir()))),flush=True)
 '''
 
