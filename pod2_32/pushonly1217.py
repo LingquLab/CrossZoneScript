@@ -13,8 +13,8 @@ import tilexr1216_ep16 as driver
 from analyze_cachefix_ep16 import stats
 from pushonly_patch1217 import PINS, TARGETS
 
-OUTPUT = Path('D:/1-code/261209_mega/profiling/1217_pushonly_ep16')
-REMOTE = PurePosixPath('/home/cyj/combine32-compare/pushonly1217/ep16/recipe')
+OUTPUT = Path('D:/1-code/261209_mega/profiling/1217_pushonly_ram_ep16')
+REMOTE = PurePosixPath('/home/cyj/combine32-compare/pushonly1217ram/ep16/recipe')
 
 
 def configure():
@@ -81,9 +81,9 @@ def export(saved):
     raw = next(OUTPUT / 'raw' / f'export{number:02d}' for number in range(1, 100)
                if not (OUTPUT / 'raw' / f'export{number:02d}').exists())
     request = OUTPUT / 'collect-args.json'
-    request.write_text(json.dumps(dict(export_id='pushonly1217-ep16-' + raw.name[-2:],
+    request.write_text(json.dumps(dict(export_id='pushonly1217ram-ep16-' + raw.name[-2:],
         cases=[row['case'] for row in saved['completed']], nodes=saved['nodes'], world_size=16,
-        output_dir=str(raw), recipe_subdir='pushonly1217/ep16/recipe', source_variants=TARGETS, convert=False)))
+        output_dir=str(raw), recipe_subdir='pushonly1217ram/ep16/recipe', source_variants=TARGETS, convert=False)))
     previous = sys.argv
     try:
         sys.argv = ['collect.py', '--args-file', str(request)]

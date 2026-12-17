@@ -11,15 +11,15 @@ def configurations():
                                        ('fused', 'tokenmajor', 'original'),
                                        ('tokenmajor', 'original', 'fused')), 1):
         order.extend((variant, 'perf', repeat) for variant in variants)
-    return [dict(case=f'{"pr3" if variant == "original" else "sentinel"}-16p-bs256-tilexr1216-pushonly1217-{variant}-r{repeat}-{phase}-mte',
+    return [dict(case=f'{"pr3" if variant == "original" else "sentinel"}-16p-bs256-tilexr1216-pushonly1217ram-{variant}-r{repeat}-{phase}-mte',
                  variant=variant, phase=phase, repeat=repeat, bs=256, backend='mte',
-                 port=63520 + index, domain=2520 + index)
+                 port=63560 + index, domain=2560 + index)
             for index, (variant, phase, repeat) in enumerate(order, 1)]
 
 
 if __name__ == '__main__':
     controller.PINS, controller.RECIPE = PINS, RECIPE
-    controller.REPORT = ROOT / 'pushonly1217/ep16/reports/run01'
+    controller.REPORT = ROOT / 'pushonly1217ram/ep16/reports/run01'
     controller.NODE_SCRIPT = 'node_pushonly1217.py'
     controller.configurations = configurations
     controller.REPORT.mkdir(parents=True, exist_ok=True)

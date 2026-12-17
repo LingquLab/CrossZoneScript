@@ -12,7 +12,7 @@ import node_case
 import pushonly_patch1217 as patch
 
 ROOT = node_case.ROOT
-RECIPE = ROOT / 'pushonly1217/ep16/recipe'
+RECIPE = ROOT / 'pushonly1217ram/ep16/recipe'
 PINS, TARGETS = patch.PINS, patch.TARGETS
 LIBRARY = 'deep_gemm/_C.cpython-312-aarch64-linux-gnu.so'
 
@@ -87,11 +87,18 @@ def prepare():
     for variant, target in TARGETS.items():
         prefix = 'pr3' if variant == 'original' else 'sentinel'
         options = '()' if variant == 'original' else '(--sentinel)'
-        entries += f'    {prefix}-16p-bs256-tilexr1216-pushonly1217-{variant}-*) snapshot="$result/{target}"; work="$result/{target}-ep16-work"; options={options} ;;\n'
+        entries += f'    {prefix}-16p-bs256-tilexr1216-pushonly1217ram-{variant}-*) snapshot="$result/{target}"; work="$result/{target}-ep16-work"; options={options} ;;\n'
     launcher = patch.once(launcher, 'case "$case_name" in\n', 'case "$case_name" in\n' + entries)
+    launcher = patch.once(launcher, 'export DG_JIT_CACHE_DIR="$work/jit"',
+                          'export DG_JIT_CACHE_DIR="${MEGAMOE_JIT_RAM_DIR:-$work/jit}"')
     assert sp.run(['bash', '-n'], input=launcher, text=True, capture_output=True).returncode == 0
+    original_runtime = node_case.RUNTIME.read_bytes()
+    assert patch.sha(original_runtime) == '8f319929a797e44a2dd14da1ef0bec9f1bcc756c0f5a5c73213b12ec57a06926', 'ORIGINAL_RUNTIME_IDENTITY'
+    ram_runtime = patch.once(original_runtime.decode(), 'size=512m tmpfs "$root/dev/shm"',
+                             'size=32g tmpfs "$root/dev/shm"')
+    assert sp.run(['bash', '-n'], input=ram_runtime, text=True, capture_output=True).returncode == 0
     generated = {'bench.py': bench, 'correctness_bench.py': correctness, 'run-case.sh': launcher,
-                 'run-env.sh': (base / 'run-env.sh').read_text()}
+                 'run-env.sh': (base / 'run-env.sh').read_text(), 'run-image-pushonly1217.sh': ram_runtime}
     for name, text in generated.items():
         path = RECIPE / name
         if path.exists():
@@ -108,6 +115,8 @@ def prepare():
         receive_layouts=dict(original='slot-major', fused='slot-major', tokenmajor='token-major'),
         payload_check='all routed BF16 elements; no reduced output or sentinel restore expected',
         receive_initialization='active routed bank reset before every timed launch for all variants',
+        compilation_storage='private 32GiB image /dev/shm; JIT and TMPDIR in RAM; original shared runtime unchanged',
+        original_runtime_sha256=patch.sha(original_runtime),
         performance=dict(warmups=10, rounds=30, repeats=3, phase_trace=False, output_check=False),
         profiling=dict(warmups=2, rounds=1, payload_check='last iteration'),
         correctness=dict(warmups=0, rounds=4, payload_check='every iteration'),
@@ -155,7 +164,7 @@ def run(config, existing=False):
     assert config['master'] == '7.248.102.' + str(config['nodes'][0])
     assert 63520 < config['port'] < 63600 and 2520 < config['domain'] < 2600
     prefix = 'pr3' if config['variant'] == 'original' else 'sentinel'
-    assert config['case'].startswith(f'{prefix}-16p-bs256-tilexr1216-pushonly1217-{config["variant"]}-')
+    assert config['case'].startswith(f'{prefix}-16p-bs256-tilexr1216-pushonly1217ram-{config["variant"]}-')
     assert config['case'].endswith('-mte') and '/' not in config['case']
     plan = json.loads((RECIPE / 'benchmark-plan.json').read_text())
     assert plan['revisions'] == PINS and all(digest(RECIPE / name) == value for name, value in plan['generated'].items())
@@ -167,19 +176,25 @@ def run(config, existing=False):
     occupancy = node_case.occupancy()
     if set(occupancy.values()) != {'idle'}:
         return dict(identity, status='NOT_IDLE', exit_code=3, occupancy=occupancy)
+    available_memory = next(int(line.split()[1]) * 1024 for line in Path('/proc/meminfo').read_text().splitlines()
+                            if line.startswith('MemAvailable:'))
+    assert available_memory >= 96 * 1024**3, 'INSUFFICIENT_MEMORY_FOR_PRIVATE_COMPILATION_STORAGE'
     folder = ROOT / config['case'] / ('node' + str(config['rank']))
     log = ROOT / 'logs' / (config['case'] + '-node' + str(config['rank']) + '.log')
     assert not folder.exists() and not log.exists(), 'EXISTING_CASE_NOT_REPLAYED'
     warmups, rounds, profile = (0, 4, 0) if config['phase'] == 'correctness' else (2, 1, 1) if config['phase'] == 'profile' else (10, 30, 0)
     env = dict(MEGAMOE_MASTER_ADDR=config['master'], MEGAMOE_BS=256, MEGAMOE_WARMUPS=warmups,
                MEGAMOE_ROUNDS=rounds, MEGAMOE_PROFILE=profile, MEGAMOE_CHECK_OUTPUT=int(config['phase'] != 'perf'),
-               MEGAMOE_BENCH_FILE='correctness_bench.py' if config['phase'] == 'correctness' else 'bench.py')
+               MEGAMOE_BENCH_FILE='correctness_bench.py' if config['phase'] == 'correctness' else 'bench.py',
+               MEGAMOE_JIT_RAM_DIR='/dev/shm/pushonly1217ram/jit', TMPDIR='/dev/shm/pushonly1217ram/tmp')
     program = 'set -eo pipefail\nsource ' + shlex.quote(str(RECIPE / 'run-env.sh')) + '\n'
     program += 'export ' + ' '.join(key + '=' + shlex.quote(str(value)) for key, value in env.items()) + '\n'
+    program += 'mkdir -p "$MEGAMOE_JIT_RAM_DIR" "$TMPDIR"\n'
+    program += "python3 -c 'import shutil; assert shutil.disk_usage(\"/dev/shm\").total >= 32*1024**3, \"PRIVATE_RAM_FILESYSTEM_CAPACITY\"'\n"
     program += shlex.join(['bash', str(RECIPE / 'run-case.sh'), str(ROOT), str(config['rank']),
                           config['case'], str(config['port']), str(config['domain'])]) + '\n'
     with log.open('x') as output:
-        execution = sp.run(['timeout', '-k', '20s', '620s', 'bash', str(node_case.RUNTIME), '/bin/bash', '-c', program],
+        execution = sp.run(['timeout', '-k', '20s', '620s', 'bash', str(RECIPE / 'run-image-pushonly1217.sh'), '/bin/bash', '-c', program],
                            stdout=output, stderr=sp.STDOUT, timeout=650)
     mounts = sum('/home/cyj/verified32-sentinel/.image-run.' in line for line in Path('/proc/self/mountinfo').read_text().splitlines())
     identity['temporary_mounts'] = mounts
