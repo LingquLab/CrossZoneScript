@@ -43,22 +43,31 @@ print(json.dumps(dict(stage='PUSH_ONLY_PREPARATION_STATE',variants=result,
 
 
 def main():
+    node_program = '''import json,traceback
+try:
+ exec(compile(__SOURCE__,'<pushonly-state>','exec'))
+except Exception as error:
+ print(json.dumps(dict(stage='PUSH_ONLY_PREPARATION_QUERY_ERROR',error=type(error).__name__,
+  detail=str(error)[:240],frames=[dict(function=frame.name,line=frame.lineno) for frame in traceback.extract_tb(error.__traceback__)[-4:]])),flush=True)
+'''.replace('__SOURCE__', repr(NODE))
     program = 'import concurrent.futures as cf,json,shlex,subprocess as sp\n'
-    program += 'opts=' + repr(OPTS) + '\nsource=' + repr(NODE) + '\n'
+    program += 'opts=' + repr(OPTS) + '\nsource=' + repr(node_program) + '\n'
     program += '''def one(node):
  r=sp.run(['ssh',*opts,'root@7.248.102.'+str(node),'python3 -c '+shlex.quote(source)],capture_output=True,text=True,timeout=80)
- assert r.returncode==0 and not r.stderr.strip(),'NODE_STATE_QUERY_FAILED'
  rows=[json.loads(line) for line in r.stdout.splitlines() if line.startswith('{')]
- assert len(rows)==1
- return dict(node=node,**rows[0])
+ if r.returncode==0 and len(rows)==1:return dict(node=node,stderr_bytes=len(r.stderr.encode()),**rows[0])
+ errors=[line[:240] for line in r.stderr.splitlines() if any(word in line for word in ('Error','Exception','Permission denied','Connection','No such file'))][-5:]
+ return dict(node=node,stage='PUSH_ONLY_NODE_QUERY_FAILED',exit_code=r.returncode,json_rows=len(rows),stderr_bytes=len(r.stderr.encode()),errors=errors)
 with cf.ThreadPoolExecutor(max_workers=4) as pool:rows=list(pool.map(one,(65,66,67,68)))
 print(json.dumps(dict(stage='PUSH_ONLY_READ_ONLY_STATE',new_npu_tests=0,preparation_reexecuted=False,nodes=rows)))
 '''
     result = sp.run([*base(), 'python3 -c ' + shlex.quote('import sys;exec(sys.stdin.read())')],
                     input=program, capture_output=True, text=True, timeout=105)
-    log = Path('D:/1-code/261209_mega/profiling/1217_pushonly_ep16/preparation-state1217.log')
+    root = Path('D:/1-code/261209_mega/profiling/1217_pushonly_ep16')
+    log = next(root / ('preparation-state1217-' + str(index) + '.log') for index in range(1, 100)
+               if not (root / ('preparation-state1217-' + str(index) + '.log')).exists())
     log.write_text(result.stdout + '\n' + result.stderr, encoding='utf-8')
-    assert result.returncode == 0 and not result.stderr.strip(), 'READ_ONLY_STATE_RELAY_FAILED'
+    assert result.returncode == 0, 'READ_ONLY_STATE_RELAY_FAILED'
     rows = [json.loads(line) for line in result.stdout.splitlines() if line.startswith('{')]
     assert len(rows) == 1 and len(rows[0]['nodes']) == 4
     encoded = json.dumps(rows[0], separators=(',', ':'))
@@ -70,5 +79,5 @@ if __name__ == '__main__':
     try:
         main()
     except Exception as error:
-        print('PUSH_ONLY_STATE_ERROR ' + type(error).__name__, file=__import__('sys').stderr)
+        print('PUSH_ONLY_STATE_ERROR ' + type(error).__name__ + ': ' + str(error)[:240], file=__import__('sys').stderr)
         raise SystemExit(1)
