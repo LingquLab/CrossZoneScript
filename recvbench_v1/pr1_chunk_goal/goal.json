@@ -1,0 +1,13 @@
+{
+  "goal_id": "pr1-20261217-six-hour",
+  "start_utc": "2026-12-17T13:01:49Z",
+  "deadline_utc": "2026-12-17T19:01:49Z",
+  "deadline_epoch": 1797534109.0,
+  "baseline_kernel_mean_us": 241.175394375,
+  "commit": "7e4da1ac9e94d52dea6f2a0a3b2126b8924b3ea0",
+  "headers_sha256": "9197f90fa1957cec20c19f77032394db1149c430c0a9a74d6d1816e4667964a1",
+  "extension_sha256": "64d401bc786698522df81f6ecb95d21eae98daa87c9bec6f42da906233349f73",
+  "poll_seconds": 60,
+  "kill_cooldown_seconds": 900,
+  "resource_locks_used": false
+}
