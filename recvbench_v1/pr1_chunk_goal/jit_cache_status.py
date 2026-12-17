@@ -41,6 +41,12 @@ def main():
  recovery=control.directory/'attempt-001-kill-recovery.json'
  report['kill_recovery']=json.loads(recovery.read_text()) if recovery.is_file() else None
  (control.directory/'jit-readiness-audit.json').write_text(json.dumps(report,indent=2))
+ for row in report['hosts']:
+  for obj in (row.get('result') or {}).get('objects',[]):obj.pop('files',None)
+ if report['kill_recovery']:
+  for row in report['kill_recovery']['hosts']:
+   row.pop('node_launch',None)
+   for log in row['logs'].values():log['first']=[x[:200] for x in log['first'][:1]]
  print(json.dumps(report))
 
 if __name__=='__main__':main()
