@@ -52,10 +52,10 @@ for p in sorted(run.rglob('*')):
  files.append((p,name))
 assert sum(name.endswith('_timer.json') and '/timer-trace-' in name for p,name in files)==24
 manifest=[{'path':name,'bytes':p.stat().st_size,'sha256':hashlib.sha256(p.read_bytes()).hexdigest()} for p,name in files]
-m=r/'build'/('raw-balanced-'+VARIANT+'-node'+str(node)+'-manifest.json');raw=json.dumps(manifest,indent=2).encode()
+m=r/'build'/('raw-'+RUN_NAME+'-node'+str(node)+'-manifest.json');raw=json.dumps(manifest,indent=2).encode()
 if m.exists():assert m.read_bytes()==raw
 else:m.write_bytes(raw)
-archive=r/'build'/('raw-balanced-'+VARIANT+'-node'+str(node)+'.tar.gz')
+archive=r/'build'/('raw-'+RUN_NAME+'-node'+str(node)+'.tar.gz')
 if not archive.exists():
  with tarfile.open(archive,'w:gz') as t:
   for p,name in files:t.add(p,arcname=name,recursive=False)
