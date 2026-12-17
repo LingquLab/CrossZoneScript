@@ -83,11 +83,22 @@ for plan in __CANDIDATES__:
 print(json.dumps(result))
 '''.replace('__ROOT__', repr(prepared['root'])).replace('__PROBE64__', repr(probe64)).replace('__CANDIDATES__', repr(candidates))
     compile(remote, 'suite_select_jump', 'exec')
-    return json.loads(run_jump('python3 -', input_data=remote.encode(), timeout=100))
+    for attempt in range(2):
+        try:
+            return json.loads(run_jump('python3 -', input_data=remote.encode(), timeout=100))
+        except RuntimeError:
+            # 此处只重试只读选卡；包含启动操作的 controller 调用不在这里重试。
+            if attempt:
+                raise
+            suite['selection_read_reconnections'] = suite.get('selection_read_reconnections', 0) + 1
+            save()
+            time.sleep(5)
 
 
 deadline = time.monotonic() + budget
 suite['phase'] = 'SELECTING_IDLE_NODES'
+suite.pop('active_case', None)
+suite.pop('selected_hosts', None)
 save()
 try:
     while time.monotonic() < deadline:
@@ -149,6 +160,8 @@ try:
             save()
             break
         suite['phase'] = 'SELECTING_IDLE_NODES'
+        suite.pop('active_case', None)
+        suite.pop('selected_hosts', None)
         save()
     else:
         suite['phase'] = 'WAITING_IDLE_WINDOW_ENDED'

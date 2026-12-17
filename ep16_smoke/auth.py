@@ -16,7 +16,7 @@ def run_jump(remote,input_data=None,timeout=100):
         else:
             ask=root/'ask.cmd';ask.write_text('@echo off\n"'+sys.executable+'" "'+str(helper)+'" %*\n',encoding='utf-8')
         env=dict(os.environ,SSH_ASKPASS=ask.as_posix(),SSH_ASKPASS_REQUIRE='force',DISPLAY='ep16',EP16_JUMP_AUTH=password)
-        argv=[ssh,'-T','-o','StrictHostKeyChecking=accept-new','-o','ConnectTimeout=8','-o','PreferredAuthentications=password','-o','PubkeyAuthentication=no','-o','NumberOfPasswordPrompts=1','-p','8120','root@7.221.134.132',remote]
+        argv=[ssh,'-T','-o','StrictHostKeyChecking=accept-new','-o','ConnectTimeout=8','-o','ServerAliveInterval=15','-o','ServerAliveCountMax=3','-o','PreferredAuthentications=password','-o','PubkeyAuthentication=no','-o','NumberOfPasswordPrompts=1','-p','8120','root@7.221.134.132',remote]
         r=subprocess.run(argv,env=env,input=input_data,stdin=subprocess.DEVNULL if input_data is None else None,capture_output=True,timeout=timeout)
         if r.returncode:
             error=r.stderr.decode('utf-8',errors='replace').replace(password,'[redacted]')
