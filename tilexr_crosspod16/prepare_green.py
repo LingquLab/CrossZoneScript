@@ -20,9 +20,22 @@ try:
     prior=json.loads((oldbase/'tilexr-single16-pod3-20261217/prepared-v1.json').read_text(encoding='utf-8'))
     inventory=json.loads((oldbase/'tilexr-warm20-measure80-20261217/prepared-v1.json').read_text(encoding='utf-8'))
     assert prior['revision']==REVISION and prior['root']==ROOT and prior['status']=='PREPARED'
-    nodes=[row['node'] for row in inventory['deployment']['nodes'] if row['record']['status']=='PREPARED']
-    assert all(sum(n['pod']==pod for n in nodes)>=1 for pod in ('pod1','pod2','pod3'))
-    builder=prior['builder']
+    import datetime
+    current=json.loads((base/'inventory-v1.json').read_text(encoding='utf-8'))
+    age=datetime.datetime.now(datetime.timezone.utc).timestamp()-datetime.datetime.fromisoformat(current['checked_at']).timestamp()
+    assert 0 <= age < 900, 'Refresh container inventory before deployment'
+    nodes=[]
+    for row in current['hosts']:
+        envs=[env for env in row.get('environments',[]) if env.get('sdk')==prior['build']['sdk'] and env.get('device_nodes')==list(range(8)) and env.get('image_id')]
+        if not envs:continue
+        envs.sort(key=lambda env:(env['container']!='megamoe_hzy_p257',env['container']))
+        env=envs[0]
+        nodes.append(dict(host=row['host'],suffix=row['suffix'],port=row['port'],pod=row['pod'],container=env['container'],python=env['python'],image_id=env['image_id'],sdk=env['sdk'],driver_version=row.get('driver_version',[])))
+    assert all(any(n['pod']==pod for n in nodes) for pod in ('pod1','pod2','pod3')), 'No running compatible container covers each requested pod'
+    holders={(row['node']['host'],row['node']['container']) for row in prior['deployment']['nodes'] if row['record']['status']=='PREPARED'}
+    available=[node for node in nodes if (node['host'],node['container']) in holders]
+    assert available, 'No running holder of the previously verified binaries'
+    builder=next((node for node in available if node['host']==prior['builder']['host'] and node['container']==prior['builder']['container']),available[0])
     build=(folder/'reuse_build_node.py').read_text().replace('__ROOT__',repr(ROOT)).replace('__REVISION__',repr(REVISION))
     deploy=(folder/'deploy_node.py').read_text().replace('__ROOT__',repr(ROOT)).replace('__REVISION__',repr(REVISION))
     compile(build,'reuse_build_node','exec');compile(deploy,'deploy_node','exec')
