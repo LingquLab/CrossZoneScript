@@ -27,6 +27,7 @@ def main():
     assert all(node in range(57,65) for node in nodes)
     assert world==32 or params.get('convert') is False, 'EP16_USES_EXPLICIT_RANK_CONVERSION'
     export_id=params.get('export_id','smoke02-export01')
+    export_id=globals().get('EXPORT_ID_PREFIX','')+export_id
     cases=params.get('cases',['sentinel-32p-bs32-smoke02-smoke-mte'])
     assert re.fullmatch('[a-z0-9.-]{1,40}',export_id)
     stage=Path('D:/1-code/261209_mega/sentinel32-compare')
@@ -37,7 +38,7 @@ def main():
     opts=['-o','BatchMode=yes','-o','StrictHostKeyChecking=yes','-o','UpdateHostKeys=no','-o','ForwardAgent=no','-o','ConnectTimeout=8']
     ssh=shutil.which('ssh.exe') or shutil.which('ssh')
     base=[ssh,'-i','C:/Users/c00838614/.ssh/codex_tilexr_ep_demo_ed25519','-p','8120',*opts,'root@7.221.134.132']
-    exporter=Path(__file__).with_name('rank_offset_node_export1217.py').read_text(encoding='utf-8')
+    exporter=globals().get('EXPORTER_SOURCE') or Path(__file__).with_name('rank_offset_node_export1217.py').read_text(encoding='utf-8')
     remote='import concurrent.futures as cf,hashlib,json,pathlib,shlex,subprocess as sp\nopts='+repr(opts)+'\nexporter='+repr(exporter)+'\nexport_id='+repr(export_id)+'\ncases='+repr(cases)+'\n'
     remote+='extra='+repr({key:params[key] for key in ('recipe_subdir','include_routing','source_variants','nodes','world_size') if key in params})+'\n'
     remote+='nodes='+repr(nodes)+'\n'
