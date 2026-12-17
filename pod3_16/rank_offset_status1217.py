@@ -47,7 +47,7 @@ for batch,phase in [('pod3rankoffset1217','perf'),('pod3rankprofile1217','profil
   if not proc.name.isdigit():continue
   try:arguments=(proc/'cmdline').read_bytes().split(b'\\0')
   except (FileNotFoundError,PermissionError,ProcessLookupError):continue
-  if expected.encode() in arguments:active.append(int(proc.name))
+  if any(value.encode() in arguments for value in (expected,str(root/batch/'ep16/recipe/profile_wait02_controller.py'))):active.append(int(proc.name))
  complete=read(report/'complete.json',[])
  case='sentinel-16p-bs256-'+batch+'-tokenmajor-'+phase+'-mte'
  results=read(report/(case+'-results.json'),[])

@@ -138,7 +138,9 @@ def status():
  f=p/name
  return json.loads(f.read_text()) if f.is_file() else default
 s=read('controller-state.json',{});pid=s.get('pid');proc=pathlib.Path('/proc')/str(pid)/'cmdline'
-running=isinstance(pid,int) and proc.is_file() and b'/pod3rankprofile1217/ep16/recipe/controller1217.py' in proc.read_bytes()
+running=isinstance(pid,int) and proc.is_file() and any(name in proc.read_bytes().split(b'\\0') for name in (
+ b'/home/cyj/combine32-compare/pod3rankprofile1217/ep16/recipe/controller1217.py',
+ b'/home/cyj/combine32-compare/pod3rankprofile1217/ep16/recipe/profile_wait02_controller.py'))
 print(json.dumps(dict(stage='RANK_OFFSET_PROFILE_SAVED_STATUS',controller_state=s,controller_running=running,
  completed=read('progress.json',[]),nodes=read('nodes.json',None))),flush=True)
 '''
