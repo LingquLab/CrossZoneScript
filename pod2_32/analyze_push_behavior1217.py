@@ -18,7 +18,7 @@ BATCHES = (
 )
 
 
-def analyze(root, variants):
+def analyze(root, variants, experiment):
     saved = json.loads((root / 'summary.json').read_text(encoding='utf-8-sig'))
     assert saved['nodes'] == [66, 67] and saved['ep'] == 16 and saved['bs'] == 256
     assert saved['backend'] == 'mte' and saved['routing'] == 'balanced'
@@ -27,7 +27,7 @@ def analyze(root, variants):
     for variant, pin in variants.items():
         assert saved['revisions'][variant] == pin
         folders = [path for path in (raw / 'cases').iterdir()
-                   if '-' + variant + '-' in path.name and '-profile-' in path.name]
+                   if f'-{experiment}-{variant}-' in path.name and '-profile-' in path.name]
         assert len(folders) == 1, 'PROFILE_CASE_COUNT'
         case = reader.capture(folders[0], raw, pin, 16, root.name, source_variant=variant)
         by_lane, rank_rows, ordinal = {}, [], collections.defaultdict(list)
@@ -88,7 +88,7 @@ def analyze(root, variants):
 
 def main():
     result = dict(stage='PUSH_BEHAVIOR_SAVED_TRACE_ANALYSIS', new_npu_tests=0,
-                  captures_per_variant=1, batches={name: analyze(ROOT / folder, variants)
+                  captures_per_variant=1, batches={name: analyze(ROOT / folder, variants, name)
                   for name, folder, variants in BATCHES})
     encoded = json.dumps(result, separators=(',', ':'), allow_nan=False)
     assert len(encoded.encode('utf-8')) < 55000, 'OUTPUT_SIZE_LIMIT'
