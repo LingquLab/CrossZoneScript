@@ -1,0 +1,10 @@
+{
+  "backend/ascend/backend.hpp": "d34dbd2e6bdeb8b63a5d2306178489b0bad295ef382c19522871663c0dd5da54",
+  "backend/ascend/options.hpp": "68ce2112434a6acb2bafdd1125d127ca8d60861b5524954feabb530831c3c473",
+  "backend/ascend/device.hpp": "7d0345b6ea6e631c9ae0af6e4e5e5bad4aa7bee5cd4c116f0491ea72df001145",
+  "backend/ascend/driver.hpp": "d0c707e96a78cc01e7f0376bdab9877cfc845649db2845ab2e8480d3b30e359f",
+  "utils/lazy.hpp": "030f64121fdcc9d58c12de0bcd1320dbc8810b1c9bffaccb681e4a67567b0aa5",
+  "utils/hash.hpp": "fa8f29c875ccce3c4308ffb1cc8617e17e41bf2b09d9a3d8f73a142e538caf4d",
+  "utils/parser.hpp": "a8a17886da5fb93931872e262f5ccb0c7b0ac8fd173e772067d482d1cf8947ec",
+  "cache/disk.hpp": "adea68d0977b7a46e37845b2ab8864276f08b8ceca7dea83aac88c354edbc272"
+}
