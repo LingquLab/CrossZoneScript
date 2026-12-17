@@ -24,6 +24,9 @@ def main():
     launched = json.loads((state / (variant + '-result.json')).read_text(encoding='utf-8'))
     assert launched['status'] == 'PASS' and launched['all_64_idle_at_launch']
     destination = Path.home() / 'Desktop/URMA技术报告/megamoe/recv_block_bench_20261217_5acbd76/ep64-balanced' / variant
+    display_destination = destination
+    if os.name == 'nt':
+        destination = Path('\\\\?\\' + str(destination.absolute()))
     destination.mkdir(parents=True, exist_ok=True)
     native = Path(os.environ.get('WINDIR', r'C:\Windows')) / 'System32/OpenSSH/ssh.exe'
     ssh = str(native) if native.is_file() else shutil.which('ssh')
@@ -61,6 +64,9 @@ sys.stdout.buffer.write(archive.read_bytes())
 '''.replace('ROOT_PATH', repr(ROOT)).replace('VARIANT', repr(variant))
 
     def download(node):
+        cached = destination / 'archives' / ('node' + str(node) + '.tar.gz')
+        if cached.is_file():
+            return node, cached.read_bytes()
         code = pack.replace('NODE', str(node))
         command = shlex.join(['runc', '--root', '/run/pr3-portable-state', 'exec', 'deepep-tilexr-pr3',
             '/opt/pr3/venv/bin/python3', '-c', code])
@@ -106,7 +112,7 @@ sys.stdout.buffer.write(archive.read_bytes())
         del downloads
     traces = list(destination.glob('rank*/timer-trace-*/*_timer.json'))
     assert len(traces) == 192
-    archive_result = dict(status='PASS', destination=str(destination), variant=variant, ranks=64,
+    archive_result = dict(status='PASS', destination=str(display_destination), variant=variant, ranks=64,
         trace_json_files=len(traces), trace_json_bytes=sum(p.stat().st_size for p in traces),
         all_sha256_verified=True, archives=archives, all_task_workers_exited=True, npu_workload_replayed=False)
     (destination / 'preservation.json').write_text(json.dumps(archive_result, indent=2), encoding='utf-8')
