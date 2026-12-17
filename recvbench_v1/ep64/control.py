@@ -188,12 +188,13 @@ print(json.dumps({'devices':devices,'all_idle':all(d['state']=='idle' for d in d
             prior = json.loads((self.directory / 'baseline-result.json').read_text())
             assert prior['status'] == 'PASS' and prior['worker_sha256'] == self.worker_sha
         self.prerequisites(variant)
-        observations = []
+        history = self.directory / (variant + '-occupancy.json')
+        observations = json.loads(history.read_text()) if history.exists() else []
         for index in range(checks):
             begin = time.monotonic()
-            observation = self.occupancy(variant + '-occupancy-' + str(index), index == 0)
+            observation = self.occupancy(variant + '-occupancy-' + str(len(observations)), index == 0)
             observations.append(observation)
-            (self.directory / (variant + '-occupancy.json')).write_text(json.dumps(observations, indent=2))
+            history.write_text(json.dumps(observations, indent=2))
             if observation['all_64_idle']:
                 break
             if index + 1 < checks:
