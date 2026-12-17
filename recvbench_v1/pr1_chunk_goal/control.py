@@ -10,6 +10,12 @@ def save(path,value):
  temporary.write_text(json.dumps(value,indent=2),encoding='utf-8');temporary.replace(path)
 
 
+def was_killed(row):
+ # runc/SSH can return the shell's 128+signal status after the node
+ # wrapper itself dies, leaving no node-result.json to classify it.
+ return row.get('ssh_exit') in (137,143,-9,-15) or bool((row.get('result') or {}).get('externally_killed',False))
+
+
 class Control(Common):
  def __init__(self):
   super().__init__()
@@ -75,7 +81,7 @@ print(json.dumps(dict(ports=ports)))
   assert all(row['ssh_exit']==0 and row.get('result') for row in rows),rows
   return next((pair for i,pair in enumerate(PORTS) if all(row['result']['ports'][i] for row in rows)),None)
 
- def owned_processes(self):
+ def owned_processes(self,label='owned'):
   code=r'''
 import json
 from pathlib import Path
@@ -88,8 +94,9 @@ for p in Path('/proc').iterdir():
  if any(x.decode(errors='replace') in paths for x in a):owned.append(int(p.name))
 print(json.dumps(dict(owned=owned)))
 '''.replace('ROOT_PATH',repr(ROOT))
-  with ThreadPoolExecutor(max_workers=8) as pool:rows=list(pool.map(lambda host:self.call(host,RUNC+shlex.quote(code),label='owned',timeout=30),HOSTS))
+  with ThreadPoolExecutor(max_workers=8) as pool:rows=list(pool.map(lambda host:self.call(host,RUNC+shlex.quote(code),label=label,timeout=30),HOSTS))
   assert all(row['ssh_exit']==0 and row.get('result') and not row['result']['owned'] for row in rows),('Previous task processes not proven exited',rows)
+  return time.time()
 
  def run(self):
   assert json.loads((self.directory/'prepare-result.json').read_text())['status']=='PASS'
@@ -126,14 +133,14 @@ print(json.dumps(dict(owned=owned)))
     return self.call(HOSTS[node],shlex.join(argv),label=f'attempt-{attempt:03d}-run',timeout=max(1.,min(1935.,self.goal['deadline_epoch']-time.time()+45.)))
    with ThreadPoolExecutor(max_workers=8) as pool:rows=list(pool.map(launch,range(8)))
    success=all(row['ssh_exit']==0 and row.get('result') and row['result'].get('status')=='PASS' for row in rows)
-   killed=any((row.get('result') or {}).get('externally_killed',False) for row in rows)
+   killed=any(was_killed(row) for row in rows)
    result=dict(proof,status='PASS' if success else 'FAIL',hosts=rows,finished_utc=time.time(),externally_killed=killed,
        launched=True,npu_workload_started=any((row.get('result') or {}).get('npu_workload_started',False) for row in rows),occupancy_checks=len(history))
    save(self.directory/f'attempt-{attempt:03d}-result.json',result);save(prior,result)
-   self.owned_processes()
+   confirmed_exit_utc=self.owned_processes(label=f'attempt-{attempt:03d}-owned')
    if success:
     save(self.directory/'status.json',dict(status='TEST_PASS_PENDING_ARCHIVE',attempt=attempt));print(json.dumps(result),flush=True);return
-   schedule.update(next_attempt=attempt+1,next_eligible_utc=result['finished_utc']+self.goal['kill_cooldown_seconds'] if killed else 0)
+   schedule.update(next_attempt=attempt+1,next_eligible_utc=confirmed_exit_utc+self.goal['kill_cooldown_seconds'] if killed else 0)
    save(schedule_path,schedule)
    if time.time()>=self.goal['deadline_epoch']:break
    if killed:

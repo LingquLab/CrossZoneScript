@@ -15,7 +15,7 @@ def read(path):
 
 def main():
  p=argparse.ArgumentParser();p.add_argument('--args-file',type=Path,required=True)
- args=read(p.parse_args().args_file);assert set(args)=={'task'} and args['task'] in ('gpc-prep1','gpc-run1','gpc-arch1')
+ args=read(p.parse_args().args_file);assert set(args)=={'task'} and args['task'] in ('gpc-prep1','gpc-run1','gpc-run2','gpc-arch1')
  root=Path.cwd();execution=read(root/'runs'/args['task']/'1/execution/execution.json')
  report=dict(scope='Live native Windows query for the exact goal process and saved controller receipts; no HCCL, locking or NPU calls',execution=execution)
  if execution:
