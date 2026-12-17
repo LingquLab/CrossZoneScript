@@ -11,13 +11,15 @@ audit='/dev/shm/dispatch-full-control-9deb6eb9'
 from pathlib import Path
 Path(audit).mkdir(exist_ok=True)
 record=Path(audit)/(run_id+'.json')
-assert not record.exists(),'Run evidence already exists; inspect it before replay'
+if record.exists():
+ saved=json.loads(record.read_text())
+ assert saved.get('status')=='WAITING_IDLE_WINDOW_ENDED' and saved.get('npu_started') is False,'Existing run has hardware effects; inspect evidence before any replay'
 def gate(suffix):
  script="import concurrent.futures,json,subprocess;\n"+"def p(i):\n r=subprocess.run(['/usr/local/sbin/npu-smi','info','-t','proc-mem','-i',str(i)],capture_output=True,text=True,timeout=8);return r.returncode==0 and 'No process in device.' in r.stdout and 'Process id:' not in r.stdout\n"+"with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:r=list(pool.map(p,range(8)))\nprint(json.dumps(r))"
  p=subprocess.run(['ssh','-T','-o','BatchMode=yes','-o','ConnectTimeout=5','root@7.248.102.'+str(suffix),'python3 -c '+shlex.quote(script)],capture_output=True,text=True,timeout=15)
  return p.returncode==0 and json.loads(p.stdout)==[True]*8
 start=time.monotonic();idle_since=None;stable=False
-while time.monotonic()-start<125:
+while time.monotonic()-start<900:
  with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:states=list(pool.map(gate,[61,62]))
  if all(states):
   if idle_since is None:idle_since=time.monotonic()
@@ -77,7 +79,7 @@ if all(n['status']=='PASS' and n['owned_remaining']==0 for n in nodes):
 print(json.dumps(summary))
 '''.replace('NODE_CODE',repr(node_code))
 compile(remote,'dispatch-full-controller','exec')
-result=json.loads(run_jump('python3 -',input_data=remote.encode(),timeout=735))
+result=json.loads(run_jump('python3 -',input_data=remote.encode(),timeout=1530))
 Path('dispatch-full-abba-result.json').write_text(json.dumps(result,indent=2))
 assert result['status']=='PASS',json.dumps(result,ensure_ascii=True)[:2900]
 print(json.dumps(result,ensure_ascii=True))
