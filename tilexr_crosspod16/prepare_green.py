@@ -1,0 +1,67 @@
+"""复用 pod3 已验证的 16 次测试产物，准备两类跨 pod 场景，绝不启动 NPU。"""
+import base64
+import copy
+import hashlib
+import json
+from pathlib import Path
+import sys
+folder=Path(__file__).resolve().parent
+sys.path.insert(0,str(folder))
+from plan import BASE, REVISION, ROOT, launch_preview, file_hashes, render
+sys.path.insert(0,str(folder.parent/'ep16_smoke'))
+from auth import run_jump
+base=Path(BASE);base.mkdir(parents=True,exist_ok=True)
+checkpoint=base/'prepare-state.json'
+record=dict(phase='REUSE_AND_DEPLOY',revision=REVISION,npu_started=False,device_binary_executed=False,execution_authorized=False)
+def save():checkpoint.write_text(json.dumps(record,indent=2),encoding='utf-8')
+try:
+    save()
+    oldbase=Path('D:/project/moegaMoePod/benchMark测试')
+    prior=json.loads((oldbase/'tilexr-single16-pod3-20261217/prepared-v1.json').read_text(encoding='utf-8'))
+    inventory=json.loads((oldbase/'tilexr-warm20-measure80-20261217/prepared-v1.json').read_text(encoding='utf-8'))
+    assert prior['revision']==REVISION and prior['root']==ROOT and prior['status']=='PREPARED'
+    nodes=[row['node'] for row in inventory['deployment']['nodes'] if row['record']['status']=='PREPARED']
+    assert all(sum(n['pod']==pod for n in nodes)>=1 for pod in ('pod1','pod2','pod3'))
+    builder=prior['builder']
+    build=(folder/'reuse_build_node.py').read_text().replace('__ROOT__',repr(ROOT)).replace('__REVISION__',repr(REVISION))
+    deploy=(folder/'deploy_node.py').read_text().replace('__ROOT__',repr(ROOT)).replace('__REVISION__',repr(REVISION))
+    compile(build,'reuse_build_node','exec');compile(deploy,'deploy_node','exec')
+    config=dict(revision=REVISION,root=ROOT,builder=builder,nodes=nodes,payload='{}',
+                build64=base64.b64encode(build.encode()).decode(),deploy64=base64.b64encode(deploy.encode()).decode())
+    remote=(folder/'prepare_jump.py').read_text().replace('__CONFIG__',repr(config))
+    compile(remote,'prepare_crosspod_jump','exec')
+    deployment=json.loads(run_jump('python3 -',input_data=remote.encode(),timeout=1050))
+    (base/'deployment-v1.json').write_text(json.dumps(deployment,indent=2),encoding='utf-8')
+    assert deployment['build']['status']=='PREPARED'
+    assert deployment['build']['sha256']==prior['build']['sha256'], 'Prior validated artifact identity changed'
+    prepared_hosts={row['node']['host'] for row in deployment['nodes'] if row['record']['status']=='PREPARED'}
+    hashes={name:digest for name,digest in deployment['build']['sha256'].items() if name.endswith(('.so','.o')) or name=='bin/tilexr_peer_send_host'}
+    plans=[]
+    for topology, oldname in [('pod1_to_pod2','warm20-pod1_to_pod2-v1'),('pod12_to_pod3','warm20-pod1_or_pod2_to_pod3-v1')]:
+        original=next(p for p in inventory['plans'] if p['name']==oldname)
+        choices=[nodes for nodes in original['candidate_node_sets'] if all(n['host'] in prepared_hosts for n in nodes)]
+        assert choices, 'No compatible pair for '+topology
+        for mode,copies,samples,scope,label in [
+            ('--single-packet-16',1,16,'ub_to_remote_single_copy_mte3s_16samples_no_warmup','single16'),
+            ('--single-packet-loop16',16,1,'ub_to_remote_mte3s_16copies_one_launch_no_warmup_final_pipe_all','loop16')]:
+            index=len(plans);name=label+'-'+topology+'-v1'
+            plan=copy.deepcopy(original)
+            measurement=dict(packet_bytes=512,address_alignment_bytes=512,source_local_device=0,total_iterations_per_kernel=copies,warmup_iterations_per_kernel=0,measured_iterations_per_kernel=copies,group_warmups_per_target=0,measured_groups_per_target=samples,cross_host_target_local_devices=[0,4])
+            plan.update(revision=REVISION,root=ROOT,sha256=hashes,name=name,run_id='tilexr-4abdd6b8-'+name,
+                        mode=mode,expected_timing_scope=scope,samples_per_target=samples,copies_per_kernel=copies,
+                        comparison_group=topology,candidate_node_sets=choices,nodes=choices[0],master=choices[0][0]['host'],
+                        control_port=58500+index*100,comm_port=58520+index*100,domain=51,
+                        measurement=measurement,idle_required_seconds=5,execution_authorized=False)
+            plan['launch_preview']=launch_preview(plan)
+            directory=base/'plans'/name;directory.mkdir(parents=True,exist_ok=True)
+            (directory/'config.json').write_text(json.dumps(plan,indent=2),encoding='utf-8')
+            (directory/'controller.py').write_text(render(plan,folder),encoding='utf-8')
+            plans.append(plan)
+    record.update(phase='PREPARED_NOT_RUN',status='PREPARED',root=ROOT,build=deployment['build'],deployment=deployment,plans=plans,script_sha256=file_hashes(folder),binaries_reused=True)
+    save();(base/'prepared-v1.json').write_text(json.dumps(record,indent=2),encoding='utf-8')
+    print(json.dumps(dict(phase=record['phase'],revision=REVISION,binaries_reused=True,npu_started=False,
+                         prepared_hosts=sorted(prepared_hosts),plans=[dict(name=p['name'],world=p['world'],mode=p['mode'],candidates=len(p['candidate_node_sets']),idle_required_seconds=p['idle_required_seconds']) for p in plans],evidence_saved=str(base/'prepared-v1.json'))))
+except Exception as exc:
+    record.update(phase='PREPARATION_FAILED',status='NOT_PASS',error_type=type(exc).__name__);save()
+    print(json.dumps(dict(phase=record['phase'],revision=REVISION,npu_started=False,error_type=type(exc).__name__,evidence_saved=str(checkpoint))))
+    raise SystemExit(1)
