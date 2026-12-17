@@ -1,5 +1,6 @@
 """只在新目录准备源码与CPU Host扩展；不初始化NPU，不执行性能用例。"""
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -28,19 +29,39 @@ def prepare(node):
     assert receipt['revision']==PIN and sha(RECIPE/'candidate.tar')==receipt['archive_sha256']
     if (SNAPSHOT/'ep32-build-source.json').is_file():saved=verify()
     else:
-        assert not SNAPSHOT.exists(),'EXISTING_SPARSE_SOURCE_REQUIRES_INSPECTION'
+        reused_extraction=SNAPSHOT.exists()
+        if reused_extraction:
+            assert not (RECIPE/'host-build-state.json').exists() and not (SNAPSHOT/LIBRARY).exists(),'PREVIOUS_BUILD_REQUIRES_INSPECTION'
+            assert not SNAPSHOT.is_symlink()
         assert shutil.disk_usage(ROOT).free>3*1024**3,'SPARSE_BUILD_SPACE_INSUFFICIENT'
-        SNAPSHOT.mkdir()
+        SNAPSHOT.mkdir(exist_ok=True)
         with tarfile.open(RECIPE/'candidate.tar') as archive:
+            expected_files=set()
             for member in archive:
                 assert member.isfile() or member.isdir()
                 assert not member.name.startswith('/') and '..' not in Path(member.name).parts
                 target=SNAPSHOT/member.name;assert target.resolve().is_relative_to(SNAPSHOT)
+                assert not target.is_symlink()
                 if member.isdir():target.mkdir(parents=True,exist_ok=True)
                 else:
-                    target.parent.mkdir(parents=True,exist_ok=True)
-                    with archive.extractfile(member) as source,target.open('xb') as destination:shutil.copyfileobj(source,destination)
-                    target.chmod(member.mode&0o777)
+                    expected_files.add(member.name)
+                    data=archive.extractfile(member).read()
+                    if reused_extraction:assert target.is_file() and target.read_bytes()==data,'PARTIAL_SOURCE_DIFFERS_FROM_PINNED_ARCHIVE'
+                    else:
+                        target.parent.mkdir(parents=True,exist_ok=True)
+                        with target.open('xb') as destination:destination.write(data)
+                        target.chmod(member.mode&0o777)
+            assert all(not path.is_symlink() for path in SNAPSHOT.rglob('*'))
+            assert {str(path.relative_to(SNAPSHOT)) for path in SNAPSHOT.rglob('*') if path.is_file()}==expected_files,'UNEXPECTED_PARTIAL_SOURCE_FILES'
+        formats={}
+        normalized={}
+        for name,expected in ORIGINAL.items():
+            data=(SNAPSHOT/name).read_bytes();lf=data.replace(b'\r\n',b'\n')
+            assert hashlib.sha256(lf).hexdigest()==expected,'SPARSE_CANDIDATE_SOURCE_MISMATCH'
+            formats[name]=dict(raw_sha256=hashlib.sha256(data).hexdigest(),lf_normalized_sha256=expected,
+                raw_bytes=len(data),crlf_count=data.count(b'\r\n'))
+            normalized[name]=lf
+        for name,data in normalized.items():(SNAPSHOT/name).write_bytes(data)
         assert all(sha(SNAPSHOT/name)==value for name,value in ORIGINAL.items()),'SPARSE_CANDIDATE_SOURCE_MISMATCH'
         manifest=json.loads((ROOT/'pod3-migration1217/source-manifest.json').read_text())['files']
         dependency_prefix='combine32-compare/pushonly1217-tokenmajor/third-party/'
@@ -73,10 +94,12 @@ def prepare(node):
         saved=dict(original_revision=PIN,archive_sha256=receipt['archive_sha256'],push_only_diagnostic=True,
             combine_route_stride=2,kernel_sha256=kernels,original_kernel_sha256=original,host_source_sha256=host,
             local_host_changes=['CANN9.2.1: unavailable batched_syrk Host API stub'],dependency_files_verified=dependency_files,
+            source_formats=formats,reused_archive_extraction=reused_extraction,
             host_extension_rebuilt=True,test_mode='EP16 push-only MTE; no Dispatch traffic, GMM, reduce, probe or restore')
         (SNAPSHOT/'ep32-build-source.json').write_text(json.dumps(saved,indent=2))
     return dict(stage='SPARSE_SOURCE_READY',node=node,revision=PIN,diagnostic_sha256=DIAGNOSTIC,
-        archive_sha256=saved['archive_sha256'],new_npu_tests=0)
+        archive_sha256=saved['archive_sha256'],lf_normalization_verified=True,
+        reused_archive_extraction=saved['reused_archive_extraction'],new_npu_tests=0)
 
 
 def install_extension(expected):

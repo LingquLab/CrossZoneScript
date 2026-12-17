@@ -57,7 +57,7 @@ def one(node):
  return rows[0]
 with cf.ThreadPoolExecutor(max_workers=2) as pool:nodes=list(pool.map(one,[58,59]))
 logs=[]
-for name in ('source-node58.log','source-node59.log','host-build-node58.log','host-install-node59.log'):
+for name in ('source-node58.log','source-node59.log','source-resume-eol-node58.log','source-resume-eol-node59.log','host-build-node58.log','host-install-node59.log'):
  path=recipe/name
  if not path.is_file():continue
  text=path.read_text(errors='replace');receipts=[]

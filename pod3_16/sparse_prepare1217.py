@@ -42,7 +42,7 @@ def main():
         for name in names[:2]:output.add(HERE/name,arcname=name)
         output.add(HERE.parent/'pod2_32/pushonly_patch1217.py',arcname='pushonly_patch1217.py')
         output.add(archive,arcname='candidate.tar');output.add(receipt,arcname='candidate-source.json')
-    extract='import pathlib,sys,tarfile\nrecipe=pathlib.Path('+repr(str(RECIPE))+')\nallowed='+repr(names)+'\n'
+    extract='import hashlib,pathlib,sys,tarfile\nrecipe=pathlib.Path('+repr(str(RECIPE))+')\nallowed='+repr(names)+'\n'
     extract+='''payload={}
 with tarfile.open(fileobj=sys.stdin.buffer,mode='r|') as archive:
  for member in archive:
@@ -71,14 +71,39 @@ if malformed_bundle!=recipe/'source-bundle.tar' and malformed_bundle.exists():
  malformed_bundle.rename(quarantine)
 for name,data in payload.items():
   path=recipe/name
-  assert not path.exists() or path.read_bytes()==data,'EXISTING_SPARSE_RECIPE_DIFFERS'
+  if path.exists() and path.read_bytes()!=data:
+   assert name=='sparse_node_build1217.py' and not path.is_symlink()
+   assert hashlib.sha256(path.read_bytes().replace(bytes((13,10)),bytes((10,)))).hexdigest()=='307d82456594bb04c7034fae83040a00344a46f2cbacb826c34053bd4ba09791','UNEXPECTED_PREVIOUS_BUILDER'
+   previous=recipe/'sparse_node_build1217.before-eol-normalization.py'
+   assert not previous.exists()
+   path.rename(previous)
   path.write_bytes(data)
 '''
     with bundle.open('rb') as stream:
         received=sp.run([*base(),'python3 -c '+shlex.quote(extract)],stdin=stream,capture_output=True,timeout=150)
     assert received.returncode==0,'SPARSE_BASTION_SOURCE_TRANSFER_FAILED'
-    store='import hashlib,pathlib,sys\np=pathlib.Path('+repr(str(RECIPE/'source-bundle.tar'))+')\n'
-    store+='data=sys.stdin.buffer.read()\nassert hashlib.sha256(data).hexdigest()=='+repr(sha(bundle))+'\nassert not p.exists() or p.read_bytes()==data\np.write_bytes(data)\n'
+    store='import hashlib,io,pathlib,sys,tarfile\np=pathlib.Path('+repr(str(RECIPE/'source-bundle.tar'))+')\n'
+    store+='data=sys.stdin.buffer.read()\nassert hashlib.sha256(data).hexdigest()=='+repr(sha(bundle))+'\n'
+    store+='''def members(data):
+ with tarfile.open(fileobj=io.BytesIO(data)) as archive:
+  entries=archive.getmembers()
+  assert len(entries)==5 and all(entry.isfile() for entry in entries)
+  result={entry.name:archive.extractfile(entry).read() for entry in entries}
+  assert len(result)==5
+  return result
+if p.exists() and p.read_bytes()!=data:
+ assert not p.is_symlink()
+ previous=members(p.read_bytes());current=members(data)
+ assert set(previous)==set(current)
+ changed={name for name in current if previous[name]!=current[name]}
+ if changed:
+  assert changed=={'sparse_node_build1217.py'},'UNEXPECTED_SOURCE_BUNDLE_CHANGE'
+  assert hashlib.sha256(previous['sparse_node_build1217.py'].replace(bytes((13,10)),bytes((10,)))).hexdigest()=='307d82456594bb04c7034fae83040a00344a46f2cbacb826c34053bd4ba09791'
+  backup=p.with_name('source-bundle-before-eol-normalization.tar')
+  assert not backup.exists()
+  p.rename(backup)
+p.write_bytes(data)
+'''
     with bundle.open('rb') as stream:
         received=sp.run([*base(),'python3 -c '+shlex.quote(store)],stdin=stream,capture_output=True,timeout=150)
     assert received.returncode==0,'SPARSE_RELAY_BUNDLE_TRANSFER_FAILED'
@@ -90,7 +115,7 @@ def one(node):
  command='python3 -c '+shlex.quote(extract)+' && '+shlex.join(['python3',str(recipe/'sparse_node_build1217.py'),'--node',str(node),'--prepare'])
  with (recipe/'source-bundle.tar').open('rb') as stream:
   r=sp.run(['ssh',*opts,'root@7.248.102.'+str(node),command],stdin=stream,capture_output=True,text=True,timeout=150)
- (recipe/('source-node'+str(node)+'.log')).write_text(r.stdout+'\\n'+r.stderr)
+ (recipe/('source-resume-eol-node'+str(node)+'.log')).write_text(r.stdout+'\\n'+r.stderr)
  evidence=rows(r.stdout)
  assert r.returncode==0 and len(evidence)==1,'SPARSE_NODE_PREPARATION_FAILED'
  return dict(node=node,**evidence[0]) if 'node' not in evidence[0] else evidence[0]
