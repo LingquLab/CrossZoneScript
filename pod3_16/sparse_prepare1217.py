@@ -25,10 +25,17 @@ def main():
     assert params in ({},{'phase':'build'})
     OUTPUT.mkdir(parents=True,exist_ok=True);driver.OUTPUT=OUTPUT
     assert not (OUTPUT/'build-complete.json').exists(),'SPARSE_BUILD_ALREADY_COMPLETED'
-    archive,receipt=download(pin=PIN,branch='codex/megamoe-combine-sentinel-nosync-token-major',output=OUTPUT/'prepare')
+    archive,receipt=OUTPUT/'prepare/candidate.tar',OUTPUT/'prepare/candidate-source.json'
+    reused=archive.is_file() and receipt.is_file()
+    if reused:
+        saved=json.loads(receipt.read_text(encoding='utf-8'))
+        assert saved['revision']==PIN and saved['download_zone']=='green' and sha(archive)==saved['archive_sha256'],'CACHED_SPARSE_SOURCE_MISMATCH'
+    else:
+        assert not archive.exists() and not receipt.exists(),'PARTIAL_SOURCE_DOWNLOAD_REQUIRES_INSPECTION'
+        archive,receipt=download(pin=PIN,branch='codex/megamoe-combine-sentinel-nosync-token-major',output=OUTPUT/'prepare')
     print(json.dumps(dict(stage='SPARSE_PIN_FETCHED',revision=PIN,archive_sha256=sha(archive),
         download_host='github.com',certificate_verification='download-local Git http.sslVerify=false through existing proxy',
-        new_npu_tests=0)),flush=True)
+        download_reused=reused,new_npu_tests=0)),flush=True)
     bundle=OUTPUT/'prepare/source-bundle.tar'
     names=('sparse_contract1217.py','sparse_node_build1217.py','pushonly_patch1217.py','candidate.tar','candidate-source.json')
     with tarfile.open(bundle,'w') as output:
@@ -36,11 +43,34 @@ def main():
         output.add(HERE.parent/'pod2_32/pushonly_patch1217.py',arcname='pushonly_patch1217.py')
         output.add(archive,arcname='candidate.tar');output.add(receipt,arcname='candidate-source.json')
     extract='import pathlib,sys,tarfile\nrecipe=pathlib.Path('+repr(str(RECIPE))+')\nallowed='+repr(names)+'\n'
-    extract+='''recipe.mkdir(parents=True,exist_ok=True)
+    extract+='''payload={}
 with tarfile.open(fileobj=sys.stdin.buffer,mode='r|') as archive:
  for member in archive:
-  assert member.isfile() and member.name in allowed
-  data=archive.extractfile(member).read();path=recipe/member.name
+  assert member.isfile() and member.name in allowed and member.name not in payload
+  payload[member.name]=archive.extractfile(member).read()
+assert set(payload)==set(allowed)
+recipe.mkdir(parents=True,exist_ok=True)
+# 只将内容与本批次完全一致的错误路径文件移入/home/cyj，保留作审计，不删除文件。
+malformed=pathlib.Path(str(pathlib.PureWindowsPath(str(recipe))))
+if malformed!=recipe and malformed.exists():
+ assert malformed.is_dir() and not malformed.is_symlink()
+ assert {path.name for path in malformed.iterdir()}==set(payload),'UNEXPECTED_MALFORMED_RECIPE_CONTENTS'
+ assert all((malformed/name).is_file() and not (malformed/name).is_symlink() and (malformed/name).read_bytes()==data for name,data in payload.items())
+ quarantine=recipe/'windows-path-source-files'
+ assert not quarantine.exists()
+ malformed.rename(quarantine)
+malformed_bundle=pathlib.Path(str(pathlib.PureWindowsPath(str(recipe/'source-bundle.tar'))))
+if malformed_bundle!=recipe/'source-bundle.tar' and malformed_bundle.exists():
+ assert malformed_bundle.is_file() and not malformed_bundle.is_symlink()
+ with tarfile.open(malformed_bundle) as archive:
+  members=archive.getmembers()
+  assert len(members)==len(payload) and {member.name for member in members}==set(payload)
+  assert all(member.isfile() and archive.extractfile(member).read()==payload[member.name] for member in members)
+ quarantine=recipe/'windows-path-source-bundle.tar'
+ assert not quarantine.exists()
+ malformed_bundle.rename(quarantine)
+for name,data in payload.items():
+  path=recipe/name
   assert not path.exists() or path.read_bytes()==data,'EXISTING_SPARSE_RECIPE_DIFFERS'
   path.write_bytes(data)
 '''
