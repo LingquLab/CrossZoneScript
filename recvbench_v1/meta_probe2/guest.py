@@ -37,15 +37,17 @@ if sys.argv[-1]=='build':
  (ROOT/'build-result.json').write_text(json.dumps(result));print(json.dumps(result))
 else:
  assert sys.argv[-1]=='run'
+ device=int(sys.argv[-2]);assert 0<=device<8
  assert json.loads((ROOT/'build-result.json').read_text())['commit']==COMMIT
  assert not (ROOT/'run-started.json').exists() and not (ROOT/'run-result.json').exists(),'Do not replay probe'
- (ROOT/'run-started.json').write_text(json.dumps(dict(device=7,utc=time.time())))
- p=subprocess.run([str(ROOT/'probe'),str(ROOT/'kernel.o'),'7'],cwd=ROOT,capture_output=True,timeout=180)
+ (ROOT/'run-started.json').write_text(json.dumps(dict(device=device,utc=time.time())))
+ p=subprocess.run([str(ROOT/'probe'),str(ROOT/'kernel.o'),str(device)],cwd=ROOT,capture_output=True,timeout=180)
  (ROOT/'run.stdout').write_bytes(p.stdout);(ROOT/'run.stderr').write_bytes(p.stderr)
  (ROOT/'run-execution.json').write_text(json.dumps(dict(exit=p.returncode)))
  assert p.returncode==0,dict(exit=p.returncode,stderr=p.stderr.decode(errors='replace')[-1000:])
  text=p.stdout.decode(errors='replace');start=text.rfind('{"status":');assert start>=0
  result,end=json.JSONDecoder().raw_decode(text[start:]);assert not text[start+end:].strip()
  assert result['status']=='OBSERVED' and len(result['configurations'])==12
- result.update(commit=COMMIT,scope='Concurrent same-device SIMT publication and Scalar/MTE3 clearing experiment only; not performance or full EP64 proof',npu_workload_started=True)
+ assert result['device']==device
+ result.update(harness_sha256=hashlib.sha256((ROOT/'probe').read_bytes()).hexdigest(),commit=COMMIT,scope='Concurrent same-device SIMT publication and Scalar/MTE3 clearing experiment only; not performance or full EP64 proof',npu_workload_started=True)
  (ROOT/'run-result.json').write_text(json.dumps(result,indent=2));print(json.dumps(result))
