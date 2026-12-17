@@ -18,9 +18,12 @@ checkpoint=Path(BASE)/'suite-crosspod16-v1/state.json'
 prepared=Path(BASE)/'prepared-v1.json'
 if not checkpoint.exists():
     capture=io.StringIO()
-    with contextlib.redirect_stdout(capture):
-        runpy.run_path(str(folder/'discover_prepare_green.py'),run_name='__main__')
-    (Path(BASE)/'prepare-run-stdout.log').write_text(capture.getvalue(),encoding='utf-8')
+    try:
+        with contextlib.redirect_stdout(capture):
+            runpy.run_path(str(folder/'discover_prepare_green.py'),run_name='__main__')
+    finally:
+        Path(BASE).mkdir(parents=True,exist_ok=True)
+        (Path(BASE)/'prepare-run-stdout.log').write_text(capture.getvalue(),encoding='utf-8')
 record=json.loads(prepared.read_text(encoding='utf-8'))
 assert record['revision']==REVISION and record['plans']
 assert all(p['world']==16 and p['idle_required_seconds']==5 for p in record['plans'])
