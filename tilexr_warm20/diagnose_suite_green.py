@@ -48,7 +48,7 @@ owned=[]
 for p in Path('/proc').iterdir():
  if not p.name.isdigit():continue
  try:
-  env=dict(x.split(b'=',1) for x in (p/'environ').read_bytes().split(b'\\0') if b'=' in x)
+  env=dict(x.split(b'=',1) for x in (p/'environ').read_bytes().split(bytes([0])) if b'=' in x)
   if env.get(b'TILEXR_TEST_RUN_ID')==run_id.encode() and env.get(b'MEGAMOE_TEST_ROOT')==root.encode():owned.append(int(p.name))
  except (OSError,ValueError):pass
 control=Path('/dev/shm')/('tilexr-native-control-'+name)
