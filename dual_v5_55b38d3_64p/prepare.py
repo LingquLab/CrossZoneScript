@@ -143,7 +143,9 @@ def ensure_ctr(host):
 with ThreadPoolExecutor(max_workers=16) as pool:
     ctr_map = dict(pool.map(ensure_ctr, J_HOSTS))
 
-# Step 2: Build host _C*.so + 5 offline kernels on Jump-53 inside megamoe_hzy_p257 (pure CPU, zero NPU)
+# Step 2: Ensure local Jump-53 build container is running, then build host _C*.so + 5 offline kernels (pure CPU, zero NPU)
+p_local_ctr = subprocess.run(['python3', '-B', '-'], input=J_ENSURE_CTR, capture_output=True, text=True, timeout=60)
+assert p_local_ctr.returncode == 0, 'local build ctr failed: ' + (p_local_ctr.stderr or p_local_ctr.stdout or '')[-500:]
 cmd = '. ' + J_CANN + '/set_env.sh >/dev/null 2>&1 && unset CCC_OVERRIDE_OPTIONS && exec python3 -B ' + str(bdir / 'build_server.py')
 p_b = subprocess.run(['docker', 'exec', J_CTR, 'bash', '-c', cmd], capture_output=True, text=True, timeout=1200)
 assert p_b.stdout.strip(), 'build failed rc=' + str(p_b.returncode) + ' stderr=' + (p_b.stderr or '')[-1400:]
