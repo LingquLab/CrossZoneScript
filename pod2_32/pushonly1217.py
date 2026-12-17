@@ -168,11 +168,12 @@ def main():
     params = json.loads(args.args_file.read_text(encoding='utf-8')) if args.args_file else {}
     assert set(params) <= {'phase'}
     phase = params.get('phase', 'prepare')
-    assert phase in ('prepare', 'run', 'export', 'status', 'export_profiles')
+    assert phase in ('prepare', 'run', 'run_perf', 'export', 'status', 'export_profiles')
     configure()
     if phase == 'status':
         program = '''import json,pathlib
 root=pathlib.Path('/home/cyj/combine32-compare/pushonly1217ram/ep16/reports/run01')
+if (root.parent/'perf02/controller-state.json').is_file():root=root.parent/'perf02'
 def read(name,default):
  try:return json.loads((root/name).read_text())
  except FileNotFoundError:return default
@@ -184,6 +185,7 @@ running=isinstance(pid,int) and process.is_file() and b'pushonly1217_controller.
 completed=read('progress.json',[])
 idle=read('idle.json',{})
 print(json.dumps(dict(stage='PUSH_ONLY_RAM_LIVE_STATUS',controller_state=state,controller_process_matches=running,
+ report=root.name,
  nodes=read('nodes.json',None),completed_cases=len(completed),
  completed=[{key:row[key] for key in ('variant','phase','repeat','ranks') if key in row} for row in completed],
  last_idle_check={key:idle[key] for key in ('checked_at','candidate_nodes','ready','stable_seconds') if key in idle})),flush=True)
@@ -196,6 +198,35 @@ print(json.dumps(dict(stage='PUSH_ONLY_RAM_LIVE_STATUS',controller_state=state,c
         return 0
     receipt = json.loads((OUTPUT / 'setup-receipt.json').read_text())
     assert len(receipt['nodes']) == 4 and all(row['exit_code'] == 0 for row in receipt['nodes'])
+    if phase == 'run_perf':
+        source = Path(__file__).with_name('pushonly_perf1217_controller.py').read_text()
+        deployment = 'from pathlib import Path\np=Path(' + repr(str(REMOTE / 'pushonly_perf1217_controller.py')) + ')\n'
+        deployment += 'text=' + repr(source) + '\nassert not p.exists() or p.read_text()==text\np.write_text(text)\n'
+        deployment += 'print(' + repr('{"stage":"PUSH_ONLY_PERF_CONTROLLER_READY"}') + ')\n'
+        code, rows = driver.relay('python3 -c ' + shlex.quote('import sys;exec(sys.stdin.read())'),
+                                  source=deployment, timeout=45, label='perf-deploy')
+        assert code == 0 and len(rows) == 1
+        code, rows = driver.relay('python3 ' + str(REMOTE / 'pushonly_perf1217_controller.py'),
+                                  timeout=3400, label='perf-only')
+        progress_program = 'import json,pathlib\np=pathlib.Path(' + repr(str(REMOTE.parent / 'reports/perf02')) + ')\n'
+        progress_program += 'print(json.dumps(dict(completed=json.loads((p/"progress.json").read_text()) if (p/"progress.json").exists() else [],nodes=json.loads((p/"nodes.json").read_text()) if (p/"nodes.json").exists() else None)))\n'
+        progress_code, saved_rows = driver.relay('python3 -c ' + shlex.quote(progress_program), timeout=45, label='perf-progress')
+        assert progress_code == 0 and len(saved_rows) == 1
+        saved = saved_rows[0]
+        (OUTPUT / 'performance-progress.json').write_text(json.dumps(saved, indent=2), encoding='utf-8')
+        if code:
+            print(json.dumps(dict(stage='PUSH_ONLY_PERFORMANCE_INCOMPLETE', exit_code=code,
+                                  completed_cases=len(saved['completed']), nodes=saved['nodes'])), flush=True)
+            return code
+        original = driver.progress()
+        assert len(original['completed']) == 6 and len(saved['completed']) == 9
+        assert original['nodes'] == saved['nodes'] == [65, 66]
+        combined = dict(nodes=original['nodes'], completed=original['completed'] + saved['completed'])
+        assert len({row['case'] for row in combined['completed']}) == 15
+        (OUTPUT / 'combined-progress.json').write_text(json.dumps(combined, indent=2), encoding='utf-8')
+        print(json.dumps(dict(stage='PUSH_ONLY_PERFORMANCE_TESTS_COMPLETE', nodes=saved['nodes'],
+                              performance_cases=9, preserved_correctness_and_profiles=6, next_phase='export')), flush=True)
+        return 0
     if phase == 'run':
         code, rows = driver.relay('python3 ' + str(REMOTE / 'pushonly1217_controller.py'), timeout=3400, label='push-only')
         assert code in (0, 1, 3), 'CONTROLLER_EXECUTION_UNCERTAIN'
@@ -209,7 +240,9 @@ print(json.dumps(dict(stage='PUSH_ONLY_RAM_LIVE_STATUS',controller_state=state,c
         print(json.dumps(dict(stage='PUSH_ONLY_EP16_TESTS_COMPLETE', cases=15, nodes=saved['nodes'],
                               next_phase='export')), flush=True)
         return 0
-    export(driver.progress(), profiles_only=phase == 'export_profiles')
+    combined_path = OUTPUT / 'combined-progress.json'
+    saved = json.loads(combined_path.read_text(encoding='utf-8')) if phase == 'export' and combined_path.is_file() else driver.progress()
+    export(saved, profiles_only=phase == 'export_profiles')
     if phase == 'export_profiles':
         import pushonly_device1217
         pushonly_device1217.main()
