@@ -4,7 +4,7 @@ from pathlib import Path
 COMMIT='b9d29c2333310a83aa7e17b2dec68bfd06de2918'
 def main():
  p=argparse.ArgumentParser();p.add_argument('--args-file',type=Path,required=True);args=json.loads(p.parse_args().args_file.read_text());assert args=={'commit':COMMIT,'host':'ep64-63'}
- saved=Path.cwd()/'rbp-build-r1';saved.mkdir(exist_ok=False);repo=saved/'project';repo.mkdir();git=shutil.which('git');assert git
+ saved=Path.cwd()/'rbp-build-r2';saved.mkdir(exist_ok=False);repo=saved/'project';repo.mkdir();git=shutil.which('git');assert git
  def gitrun(argv,timeout=120):
   p=subprocess.run([git,'-c','core.longpaths=true','-C',str(repo),*argv],capture_output=True,timeout=timeout)
   assert p.returncode==0,'Git preparation failed; detailed diagnostics remain Green-local'

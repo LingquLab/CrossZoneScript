@@ -2,7 +2,7 @@
 import hashlib, io, json, os, re, shutil, subprocess, sys, sysconfig, tarfile
 from pathlib import Path
 
-ROOT=Path('/tmp/pr3-recvbench-20261217-pr1-r1')
+ROOT=Path('/tmp/pr3-recvbench-20261217-pr1-r2')
 OLD=Path('/tmp/codex-pr3-fw1-d7a9c0e-ep64-bs256-t1-20261216')
 COMMIT='b9d29c2333310a83aa7e17b2dec68bfd06de2918'
 
@@ -32,7 +32,8 @@ with tarfile.open(fileobj=io.BytesIO(raw),mode='r:gz') as t:
 base=OLD/'DeepGEMM-Ascend-recv-v5-candidate'
 for name in ('deep-jit','magic_enum'):
  target=SOURCE/'third-party'/name
- assert target.is_dir() and not list(target.iterdir())
+ target.mkdir(parents=True,exist_ok=True)
+ assert not list(target.iterdir()),('Unexpected submodule contents',name)
  shutil.copytree(base/'third-party'/name,target,dirs_exist_ok=True,ignore=shutil.ignore_patterns('.git','__pycache__','build'))
 original=SOURCE/'csrc/apis/aclnn.hpp';assert sha(original)=='e5e16c1276ed0efe91292d4999d539fe6fd7d03b4b88851cbb3445fe21fe74d9'
 compat=base/'csrc/apis/aclnn.hpp';assert sha(compat)=='b1e24c2c31e67887dba4adc274bd8298ce25384c3ee35bfbb973058f8b161825'
