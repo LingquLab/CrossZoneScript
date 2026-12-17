@@ -15,3 +15,9 @@
 准备前用 inventory_green.py 更新运行中的容器清单，清单有效期为 15 分钟。
 只选择 SDK 与已验证产物一致且可见 8 张卡的运行容器；不启动旧容器。
 重新部署仍校验镜像、全部文件哈希和动态库。没有兼容环境时停止准备，不尝试 NPU。
+
+某类拓扑没有兼容运行容器时，将其保存为 unavailable_scenarios/BLOCKED_ENVIRONMENT，
+继续准备并运行另一类有覆盖的拓扑；coverage_complete=false 不表示全部场景完成。
+历史候选组合仅提供主机方向，本轮启动必须使用新预检返回的容器名、镜像和 Python。
+prepare_run_green.py 仅在 execute=true 后把准备与空闲监控串起来；每类的
+单包和 16 次循环对照仍固定同一对主机，已 PASS 的结果不会重跑。

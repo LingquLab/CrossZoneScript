@@ -177,7 +177,8 @@ finally:
     suite['pending'] = [row['name'] for row in suite['cases'] if row['status'] == 'PENDING']
     save()
 summary = dict(phase=suite['phase'], revision=REVISION, npu_started=suite['npu_started'], passed=suite['passed'],
-               pending=suite['pending'], evidence_saved=str(checkpoint), cases=[])
+               pending=suite['pending'], unavailable_scenarios=prepared.get('unavailable_scenarios',[]),
+               coverage_complete=not prepared.get('unavailable_scenarios'), evidence_saved=str(checkpoint), cases=[])
 for key in ('error_type', 'error'):
     if key in suite:
         summary[key] = suite[key]

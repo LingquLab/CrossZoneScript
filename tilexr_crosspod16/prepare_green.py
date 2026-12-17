@@ -14,6 +14,10 @@ base=Path(BASE);base.mkdir(parents=True,exist_ok=True)
 checkpoint=base/'prepare-state.json'
 record=dict(phase='REUSE_AND_DEPLOY',revision=REVISION,npu_started=False,device_binary_executed=False,execution_authorized=False)
 def save():checkpoint.write_text(json.dumps(record,indent=2),encoding='utf-8')
+def deployed_choices(candidates, prepared_nodes):
+    # 历史清单只提供拓扑；容器名、镜像和 Python 必须来自本轮通过预检的节点。
+    return [[prepared_nodes[node['host']] for node in pair] for pair in candidates
+            if all(node['host'] in prepared_nodes for node in pair)]
 try:
     import shutil, uuid
     previous=[base/name for name in ('prepare-state.json','deployment-v1.json','prepared-v1.json') if (base/name).exists()]
@@ -37,7 +41,7 @@ try:
         envs.sort(key=lambda env:(env['container']!='megamoe_hzy_p257',env['container']))
         env=envs[0]
         nodes.append(dict(host=row['host'],suffix=row['suffix'],port=row['port'],pod=row['pod'],container=env['container'],python=env['python'],image_id=env['image_id'],sdk=env['sdk'],driver_version=row.get('driver_version',[])))
-    assert all(any(n['pod']==pod for n in nodes) for pod in ('pod1','pod2','pod3')), 'No running compatible container covers each requested pod'
+    assert nodes, 'No running compatible containers found'
     holders={(row['node']['host'],row['node']['container']) for row in prior['deployment']['nodes'] if row['record']['status']=='PREPARED'}
     available=[node for node in nodes if (node['host'],node['container']) in holders]
     assert available, 'No running holder of the previously verified binaries'
@@ -53,13 +57,16 @@ try:
     (base/'deployment-v1.json').write_text(json.dumps(deployment,indent=2),encoding='utf-8')
     assert deployment['build']['status']=='PREPARED'
     assert deployment['build']['sha256']==prior['build']['sha256'], 'Prior validated artifact identity changed'
-    prepared_hosts={row['node']['host'] for row in deployment['nodes'] if row['record']['status']=='PREPARED'}
+    prepared_nodes={row['node']['host']:row['node'] for row in deployment['nodes'] if row['record']['status']=='PREPARED'}
+    prepared_hosts=set(prepared_nodes)
     hashes={name:digest for name,digest in deployment['build']['sha256'].items() if name.endswith(('.so','.o')) or name=='bin/tilexr_peer_send_host'}
-    plans=[]
+    plans=[]; unavailable=[]
     for topology, oldname in [('pod1_to_pod2','warm20-pod1_to_pod2-v1'),('pod12_to_pod3','warm20-pod1_or_pod2_to_pod3-v1')]:
         original=next(p for p in inventory['plans'] if p['name']==oldname)
-        choices=[nodes for nodes in original['candidate_node_sets'] if all(n['host'] in prepared_hosts for n in nodes)]
-        assert choices, 'No compatible pair for '+topology
+        choices=deployed_choices(original['candidate_node_sets'],prepared_nodes)
+        if not choices:
+            unavailable.append(dict(topology=topology,status='BLOCKED_ENVIRONMENT',reason='No compatible deployed pair',source_pods=original['source_pods'],target_pods=original['target_pods']))
+            continue
         for mode,copies,samples,scope,label in [
             ('--single-packet-16',1,16,'ub_to_remote_single_copy_mte3s_16samples_no_warmup','single16'),
             ('--single-packet-loop16',16,1,'ub_to_remote_mte3s_16copies_one_launch_no_warmup_final_pipe_all','loop16')]:
@@ -76,10 +83,11 @@ try:
             (directory/'config.json').write_text(json.dumps(plan,indent=2),encoding='utf-8')
             (directory/'controller.py').write_text(render(plan,folder),encoding='utf-8')
             plans.append(plan)
-    record.update(phase='PREPARED_NOT_RUN',status='PREPARED',root=ROOT,build=deployment['build'],deployment=deployment,plans=plans,script_sha256=file_hashes(folder),binaries_reused=True)
+    assert plans, 'No cross-pod scenario has a compatible deployed pair'
+    record.update(unavailable_scenarios=unavailable,phase='PREPARED_NOT_RUN',status='PREPARED',root=ROOT,build=deployment['build'],deployment=deployment,plans=plans,script_sha256=file_hashes(folder),binaries_reused=True)
     save();(base/'prepared-v1.json').write_text(json.dumps(record,indent=2),encoding='utf-8')
     print(json.dumps(dict(phase=record['phase'],revision=REVISION,binaries_reused=True,npu_started=False,
-                         prepared_hosts=sorted(prepared_hosts),selected_environments=[dict(host=node['host'],container=node['container']) for node in nodes if node['host'] in prepared_hosts],plans=[dict(name=p['name'],world=p['world'],mode=p['mode'],candidates=len(p['candidate_node_sets']),idle_required_seconds=p['idle_required_seconds']) for p in plans],evidence_saved=str(base/'prepared-v1.json'))))
+                         unavailable_scenarios=unavailable,prepared_hosts=sorted(prepared_hosts),selected_environments=[dict(host=node['host'],container=node['container']) for node in nodes if node['host'] in prepared_hosts],plans=[dict(name=p['name'],world=p['world'],mode=p['mode'],candidates=len(p['candidate_node_sets']),idle_required_seconds=p['idle_required_seconds']) for p in plans],evidence_saved=str(base/'prepared-v1.json'))))
 except Exception as exc:
     record.update(phase='PREPARATION_FAILED',status='NOT_PASS',error_type=type(exc).__name__);save()
     print(json.dumps(dict(phase=record['phase'],revision=REVISION,npu_started=False,error_type=type(exc).__name__,evidence_saved=str(checkpoint))))
