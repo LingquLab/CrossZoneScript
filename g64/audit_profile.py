@@ -40,9 +40,9 @@ for label in args['labels']:
     if path.exists():assert path.read_bytes()==payload,'conflicting saved profile bytes'
     else:path.parent.mkdir(parents=True,exist_ok=True);path.write_bytes(payload)
  case_info=json.loads((root/'g64-evidence/cases'/(label+'-summary.json')).read_text())['case']
- interleave=bool(case_info.get('interleave',False))
+ interleave=int(case_info.get('interleave',0))
  def logical(rank):
-  return (rank%8)*8+rank//8 if interleave else rank
+  return (rank%8)*8+rank//8 if interleave==1 else rank
  expected_dir=root/'g64-evidence/cases'/(label+'-expected')
  models={};schedules={}
  for p in (root/'g64-evidence/cases'/label).glob('rank*.log'):
@@ -107,6 +107,8 @@ for label in args['labels']:
       if begin is None or end is None:continue
       assert end>=begin
       distance=min((logical(peer)-logical(rank))%64,(logical(rank)-logical(peer))%64);assert distance>0
+      if interleave==2:
+       distance={2:10,10:2,6:14,14:6,3:19,19:3,5:21,21:5,4:28,28:4}.get(distance,distance)
       group=(distance-1)//8
       stages.setdefault(stage,[]).append((end-begin)/1000)
       if stage=='cq':
