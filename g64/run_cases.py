@@ -34,8 +34,13 @@ for case in args['cases']:
  backend=case.get('backend','tilexr');assert backend in ['hccl','tilexr']
  outdir=base+'/results/'+label
  for i in range(8):
-  p=call(i,'test ! -e '+outdir+'; mkdir -p '+outdir,label=label+'-prepare')
-  assert p.returncode==0,'existing case output or preparation failure'
+  prep='test ! -e '+outdir+'; mkdir -p '+outdir
+  if case.get('resume_empty',False):prep='if test -d '+outdir+' && test -z "$(ls -A '+outdir+')"; then :; else '+prep+'; fi'
+  for attempt in range(3):
+   p=call(i,prep,label=label+'-prepare-attempt'+str(attempt))
+   if p.returncode==0:break
+   if p.returncode!=255:break
+  assert p.returncode==0,'existing nonempty case output or preparation failure'
  env={'HCCL_SOCKET_IFNAME':'eth0','HCCL_OP_EXPANSION_MODE':'AI_CPU','HCCL_CONNECT_TIMEOUT':'120','HCCL_EXEC_TIMEOUT':'120','HCCL_WHITELIST_DISABLE':'1','TILEXR_COMM_ID':'12.16.6.101:29600','TILEXR_ENABLE_CREDIT_IPC':'1','TILEXR_ENABLE_SDMA':'1','TILEXR_UDMA_SHARED_QP_COUNT':'39','TILEXR_A5_NO_CREDIT':str(case.get('no_credit',1))}
  if version in ['checked64','firstgap64','permutation64']:env['VERIFY_REQUIRE_CHECK']='1'
  env['TILEXR_A5_INTERLEAVE']=str(case.get('interleave',0))
