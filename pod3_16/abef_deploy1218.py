@@ -14,11 +14,11 @@ LIBRARY_SHA = 'ce5567f8e3d117a7b443095f49a37917ebcc0450d4ceb094c0afed3b6619104b'
 
 NODE = '''import hashlib,json,pathlib,sys
 root=pathlib.Path('/home/cyj/combine32-compare')
-recipe=root/'pod3abef1218/ep16/recipe'
+recipe=pathlib.Path(recipe_path)
 report=recipe.parent/'reports'
-case=root/'sentinel-16p-bs256-pod3abef1218-tokenmajor-perf-mte'
+case=root/case_name
 assert not case.exists(),'ABEF_CASE_ALREADY_EXISTS'
-assert not list((root/'logs').glob('sentinel-16p-bs256-pod3abef1218-tokenmajor-perf-mte*')),'ABEF_TEST_LOG_ALREADY_EXISTS'
+assert not list((root/'logs').glob(case_name+'*')),'ABEF_TEST_LOG_ALREADY_EXISTS'
 assert not (report/'device-preflight.json').exists()
 assert not list(recipe.parent.glob('device-preflight-node*.log')),'ABEF_PREFLIGHT_ALREADY_STARTED'
 for process in pathlib.Path('/proc').iterdir():
@@ -60,7 +60,7 @@ print(json.dumps(dict(node=node,phase=phase,recipe=str(recipe),source_revision=p
 '''
 
 PROGRAM = '''import concurrent.futures as cf,json,pathlib,shlex,subprocess as sp
-recipe=pathlib.Path('/home/cyj/combine32-compare/pod3abef1218/ep16/recipe')
+recipe=pathlib.Path(recipe_path)
 report=recipe.parent/'reports/perf'
 for name in ('controller-state.json','start.json','complete.json','progress.json'):
  assert not (report/name).exists(),'ABEF_SCHEDULING_ALREADY_STARTED'
@@ -73,13 +73,14 @@ def one(node):
  source='node='+repr(node)+'\\nphase='+repr(phase)+'\\nexpected_files='+repr(expected_files)+'\\n'
  source+='pin='+repr(pin)+'\\nextension_sha='+repr(extension_sha)+'\\nlibrary_sha='+repr(library_sha)+'\\n'
  source+='bench_sha='+repr(bench_sha)+'\\nformulas='+repr(formulas)+'\\n'+node_source
+ source='recipe_path='+repr(recipe_path)+'\\ncase_name='+repr(case_name)+'\\n'+source
  result=sp.run(['ssh',*opts,'root@7.248.102.'+str(node),'python3 -c '+shlex.quote('import sys;exec(sys.stdin.read())')],
   input=source,capture_output=True,text=True,timeout=75)
  rows=[json.loads(line) for line in result.stdout.splitlines() if line.startswith('{')]
  assert result.returncode==0 and len(rows)==1,'ABEF_DEPLOYMENT_CHECK_FAILED'
  return rows[0]
-with cf.ThreadPoolExecutor(max_workers=2) as pool:nodes=list(pool.map(one,[58,59]))
-print(json.dumps(dict(stage='ABEF_DEPLOYMENT_CHECK',phase=phase,nodes=nodes,
+with cf.ThreadPoolExecutor(max_workers=2) as pool:rows=list(pool.map(one,selected_nodes))
+print(json.dumps(dict(stage='ABEF_DEPLOYMENT_CHECK',phase=phase,nodes=rows,
  controllers_started=0,preflights_started=0,performance_cases_started=0,new_npu_tests=0)),flush=True)
 '''
 
@@ -88,6 +89,9 @@ def inspect(phase, files, build):
     assert phase in ('before', 'after')
     program = 'opts=' + repr(experiment.OPTS) + '\nnode_source=' + repr(NODE) + '\n'
     program += 'phase=' + repr(phase) + '\nexpected_files=' + repr(files) + '\n'
+    program += 'recipe_path=' + repr(str(experiment.RECIPE)) + '\nselected_nodes=' + repr(experiment.NODES) + '\n'
+    batch = experiment.RECIPE.parent.parent.name
+    program += 'case_name=' + repr('sentinel-16p-bs256-' + batch + '-tokenmajor-perf-mte') + '\n'
     program += 'pin=' + repr(experiment.PIN) + '\nextension_sha=' + repr(build['extension_sha256']) + '\n'
     program += 'library_sha=' + repr(LIBRARY_SHA) + '\nformulas=' + repr(experiment.FORMULAS) + '\n'
     program += 'bench_sha=' + repr(hashlib.sha256(files['abba_pushonly_bench.py'].encode()).hexdigest()) + '\n' + PROGRAM
@@ -107,7 +111,7 @@ def main():
     inspect('before', files, build)
     experiment.prepare()
     after = inspect('after', files, build)
-    receipt = dict(stage='ABEF_DEPLOYMENT_ONLY_COMPLETE',nodes=[58,59],recipe=str(experiment.RECIPE),
+    receipt = dict(stage='ABEF_DEPLOYMENT_ONLY_COMPLETE',nodes=experiment.NODES,recipe=str(experiment.RECIPE),
         native_revision=experiment.PIN,benchmark_sha256=hashlib.sha256(files['abba_pushonly_bench.py'].encode()).hexdigest(),
         expected_native_kernel_sha256=experiment.KERNEL_SHA,extension_sha256=build['extension_sha256'],
         pattern=experiment.PATTERN,target_rows=experiment.FORMULAS,node_checks=after['nodes'],
