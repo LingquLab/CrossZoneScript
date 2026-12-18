@@ -52,8 +52,8 @@ int main(int argc, char** argv) {
     auto checkA5=reinterpret_cast<CheckA5>(dlsym(RTLD_DEFAULT,"TileXRCheckA5AllToAll"));
     if(tc && std::getenv("VERIFY_REQUIRE_CHECK") && !checkA5) require(1,"required A5 error readback symbol missing");
     auto verifyState=[&]() {
-        int local=tc && checkA5?checkA5(tc):0,any=0;
-        MPI_Allreduce(&local,&any,1,MPI_INT,MPI_MAX,MPI_COMM_WORLD);
+        int local=tc && checkA5?checkA5(tc):0,any=0,failed=local!=0;
+        MPI_Allreduce(&failed,&any,1,MPI_INT,MPI_MAX,MPI_COMM_WORLD);
         if(any) { std::cerr<<"FAIL rank="<<rankId<<" A5_STATE code="<<local<<std::endl; if(tc) TileXRCommDestroy(tc); MPI_Abort(MPI_COMM_WORLD,4); std::abort(); }
     };
     const size_t count=bytes/ranks/4;
