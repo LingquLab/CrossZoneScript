@@ -109,7 +109,7 @@ for label in args['labels']:
       group=(distance-1)//8
       stages.setdefault(stage,[]).append((end-begin)/1000)
       if stage=='clock_wait' and rank in schedules:
-       s=schedules[rank];target=s['base']+(ordinal+1)*s['period']+group*s['gap'];late.append((end-target)/1000)
+       s=schedules[rank];target=s['base']+(ordinal+1)*s['period']+(0 if group==0 else (s.get('first_gap',0) or s['gap'])+(group-1)*s['gap']);late.append((end-target)/1000)
       if stage in ['send','cq','ready','sdma']:
        perrank[rank][group][stage].append((begin,end))
        if rank in models:

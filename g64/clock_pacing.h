@@ -12,12 +12,13 @@ struct ClockPacing {
     TileXRClockDriftModel model{};
     aclrtStream stream=nullptr;
     bool enabled=false;
-    uint64_t gapUs=0,periodUs=0;
+    uint64_t gapUs=0,periodUs=0,firstGapUs=0;
     void initialize(TileXRCommPtr comm, aclrtStream targetStream) {
         const char* gap=std::getenv("VERIFY_CLOCK_GAP_US");
         if(!gap || std::stoull(gap)==0) return;
         if(!comm) require(1,"Clock pacing requires TileXR");
         enabled=true; stream=targetStream; gapUs=std::stoull(gap);
+        firstGapUs=std::getenv("VERIFY_CLOCK_FIRST_GAP_US")?std::stoull(std::getenv("VERIFY_CLOCK_FIRST_GAP_US")):0;
         periodUs=std::getenv("VERIFY_CLOCK_PERIOD_US")?std::stoull(std::getenv("VERIFY_CLOCK_PERIOD_US")):gapUs*4;
         setenv("TILEXR_CLOCK_DRIFT_WINDOW_US","10000000",1);
         unsetenv("TILEXR_CLOCK_DRIFT_TRACK");
@@ -57,9 +58,11 @@ struct ClockPacing {
         uint64_t base=static_cast<uint64_t>(std::ceil(localTarget));
         uint64_t gap=static_cast<uint64_t>(std::ceil(gapUs*static_cast<long double>(model.cyclesPerSecond)/1000000/factor));
         uint64_t period=static_cast<uint64_t>(std::ceil(periodUs*static_cast<long double>(model.cyclesPerSecond)/1000000/factor));
+        uint64_t firstGap=firstGapUs?static_cast<uint64_t>(std::ceil(firstGapUs*static_cast<long double>(model.cyclesPerSecond)/1000000/factor)):0;
+        setenv("TILEXR_A5_FIRST_GAP_CYCLES",std::to_string(firstGap).c_str(),1);
         setenv("TILEXR_A5_BASE_CYCLE",std::to_string(base).c_str(),1);
         setenv("TILEXR_A5_GAP_CYCLES",std::to_string(gap).c_str(),1);
         setenv("TILEXR_A5_PERIOD_CYCLES",std::to_string(period).c_str(),1);
-        std::cout<<"CLOCK_SCHEDULE rank="<<rankId<<" reference_target="<<referenceTarget<<" base="<<base<<" gap="<<gap<<" period="<<period<<std::endl;
+        std::cout<<"CLOCK_SCHEDULE rank="<<rankId<<" reference_target="<<referenceTarget<<" base="<<base<<" gap="<<gap<<" first_gap="<<firstGap<<" period="<<period<<std::endl;
     }
 };
