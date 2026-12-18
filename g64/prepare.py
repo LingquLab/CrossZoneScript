@@ -1,0 +1,69 @@
+# Copyright (c) 2026 TileXR Project.
+# 从固定SHA归档原版和候选，独立完整构建；只使用专属目录，不运行NPU算子。
+from connection import *
+import argparse,json,hashlib,tarfile,io,concurrent.futures,base64,re
+p=argparse.ArgumentParser();p.add_argument('--args-file',type=Path,required=True);args=json.loads(p.parse_args().args_file.read_text())
+def call(i,cmd,data=None,timeout=120,label='stage'):
+ p=cloud(i,cmd,data,timeout);(evidence/(label+'-'+str(i)+'.out')).write_bytes(p.stdout);(evidence/(label+'-'+str(i)+'.err')).write_bytes(p.stderr)
+ assert p.returncode==0,label+' failed node '+str(i)+' code '+str(p.returncode)
+ return p.stdout
+runner='''#!/usr/bin/env bash
+out=$1; lib=$2; shift 2
+mkdir -p "$out"
+rank=${OMPI_COMM_WORLD_RANK:?}
+exec >> "$out/rank$rank.log" 2>&1
+printf 'RUNNER rank=%s hostname=%s pid=%s\\n' "$rank" "$(hostname)" "$$"
+source /usr/local/Ascend/ascend-toolkit/set_env.sh
+export LD_LIBRARY_PATH="$lib:/usr/local/openmpi/lib:/usr/local/Ascend/cann-9.2.2/aarch64-linux/lib64:/usr/local/Ascend/driver/lib64/driver:/usr/local/Ascend/driver/lib64/common:${LD_LIBRARY_PATH:-}"
+"$@"
+code=$?
+printf 'RUNNER_EXIT rank=%s code=%s\\n' "$rank" "$code"
+exit "$code"
+'''
+for i in range(8):call(i,'mkdir -p '+base+'/scripts; cat > '+base+'/rank_runner.sh; chmod 700 '+base+'/rank_runner.sh',runner.encode(),label='runner')
+hostfile=''.join(h+' slots=8\n' for h in hosts);cfg='Host *\n  Port 2222\n  BatchMode yes\n  StrictHostKeyChecking accept-new\n'
+call(0,'cat > '+base+'/hostfile',hostfile.encode(),label='hostfile');call(0,'cat > '+base+'/ssh_config',cfg.encode(),label='sshconfig')
+mpi='mpirun --allow-run-as-root --prefix /usr/local/openmpi --mca plm_rsh_agent ssh --mca plm_rsh_args '+shlex.quote('-F '+base+'/ssh_config')+' --mca plm_rsh_no_tree_spawn 1 --mca routed direct --mca oob_tcp_if_include eth0 --mca btl_tcp_if_include eth0 --mca btl self,vader,tcp --bind-to none --map-by ppr:8:node --hostfile '+base+'/hostfile -n 64'
+out=call(0,'timeout 45 '+mpi+' hostname',timeout=65,label='mpi64').decode(errors='replace');names=re.findall(r'^ma-job-45a9b077-44f0-467c-9467-0e9bcd81c93d-worker-\d+$',out,re.M)
+assert len(names)==64 and all(names.count('ma-job-45a9b077-44f0-467c-9467-0e9bcd81c93d-worker-'+str(i))==8 for i in range(8))
+(evidence/'mpi-command.txt').write_text(mpi);print(json.dumps({'MPI64':'PASS','distribution':{n:names.count(n) for n in sorted(set(names))}}),flush=True)
+resources=io.BytesIO()
+with tarfile.open(fileobj=resources,mode='w:gz') as t:
+ for name in ['build.sh','alltoall_verify.cpp','clock_pacing.h']:t.add(Path(__file__).parent/name,arcname=name)
+call(0,'tar xzf - -C '+base+'/scripts',resources.getvalue(),label='scripts')
+deps={'3rdparty/picojson':'25fc213cca61ea22b3c2e4db8def9927562ba5f7','3rdparty/spdlog':'d5275e3343c4dca4feb9fa772199181509f2a657'}
+for name,revision in args['versions'].items():
+ assert re.fullmatch('[a-zA-Z0-9_-]+',name) and re.fullmatch('[0-9a-f]{40}',revision)
+ src=evidence/'sources'/name;src.mkdir(parents=True,exist_ok=True);log=evidence/(name+'-git.log')
+ def git(cmd):
+  with log.open('ab') as f:q=subprocess.run(cmd,cwd=src,stdout=f,stderr=f,timeout=240)
+  assert q.returncode==0,'source staging failed '+name
+ if not (src/'.git').exists():git(['git','init']);git(['git','remote','add','origin','https://github.com/LingquLab/TileXR.git'])
+ git(['git','fetch','--depth=1','origin',revision]);git(['git','checkout','--detach',revision]);git(['git','submodule','update','--init','--depth=1',*deps])
+ assert subprocess.check_output(['git','rev-parse','HEAD'],cwd=src,text=True).strip()==revision
+ package=evidence/(name+'.tgz');hashes={}
+ with tarfile.open(package,'w:gz') as target:
+  for sub,sha,prefix in [('',revision,'source/'),*[(d,s,'source/'+d+'/') for d,s in deps.items()]]:
+   if sub:assert subprocess.check_output(['git','-C',str(src/sub),'rev-parse','HEAD'],text=True).strip()==sha
+   raw=subprocess.check_output(['git','-C',str(src/sub),'archive','--format=tar','--prefix='+prefix,sha])
+   with tarfile.open(fileobj=io.BytesIO(raw)) as t:
+    for m in t:
+     data=t.extractfile(m).read() if m.isfile() else None
+     if data is not None:hashes[m.name]=hashlib.sha256(data).hexdigest()
+     target.addfile(m,io.BytesIO(data) if data is not None else None)
+  data=json.dumps({'revision':revision,'dependencies':deps,'sha256':hashes}).encode();m=tarfile.TarInfo('source-identity.json');m.size=len(data);target.addfile(m,io.BytesIO(data))
+ remote=base+'/'+name
+ call(0,'set -e; test ! -e '+remote+'; mkdir -p '+remote+'; tar xzf - -C '+remote,package.read_bytes(),timeout=180,label=name+'-source')
+ for profile in args.get('profiles',['OFF','ON']):
+  build=remote+'/'+profile.lower();cmd='bash '+base+'/scripts/build.sh '+remote+'/source '+build+' '+revision+' '+profile+' > '+remote+'/build-'+profile.lower()+'.log 2>&1'
+  q=cloud(0,cmd,timeout=1200);(evidence/(name+'-'+profile+'-build.out')).write_bytes(q.stdout);(evidence/(name+'-'+profile+'-build.err')).write_bytes(q.stderr)
+  if q.returncode:
+   tail=call(0,'tail -n 12 '+build+'/build.log '+build+'/harness-build.log',label='failure-tail');print(tail.decode(errors='replace')[-1800:]);raise RuntimeError('build failed '+name+' '+profile)
+  raw=call(0,'echo BINBEGIN; tar czf - -C '+remote+' '+profile.lower()+'/install '+profile.lower()+'/alltoall_verify '+profile.lower()+'/artifact-sha256.txt | base64 -w0; echo; echo BINEND',timeout=180,label=name+'-'+profile+'-fetch')
+  binary=base64.b64decode(raw.split(b'BINBEGIN')[-1].split(b'BINEND')[0]);sha=hashlib.sha256(binary).hexdigest()
+  def deploy(i):
+   if i:call(i,'mkdir -p '+remote+'; tar xzf - -C '+remote,binary,timeout=180,label=name+'-'+profile+'-deploy')
+   return call(i,'sha256sum '+build+'/alltoall_verify '+build+'/install/lib/libtilexr-collectives.so '+build+'/install/lib/tilexr/kernels/tilexr_alltoall_a5_kernel.o',label=name+'-'+profile+'-hash').decode(errors='replace').splitlines()[-3:]
+  with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:rows=list(pool.map(deploy,range(8)))
+  assert all(row==rows[0] for row in rows)
+  print(json.dumps({'revision':revision,'build':build,'profiling':profile,'deployed_nodes':8,'package_sha256':sha,'identities':rows[0]}),flush=True)

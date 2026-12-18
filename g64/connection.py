@@ -10,3 +10,5 @@ def cloud(i,command,data=None,timeout=120):
  assert 0<=i<8
  remote=['ssh','-o','BatchMode=yes','-o','StrictHostKeyChecking=accept-new','-o','ConnectTimeout=10','-p','2222','root@'+hosts[i],command]
  return subprocess.run(gateway+[shlex.join(remote)],input=data,capture_output=True,timeout=timeout)
+
+base='/cache/grouped64-d6ed91a6-45a9b077'
