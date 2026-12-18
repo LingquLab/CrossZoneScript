@@ -6,13 +6,13 @@ import resume as r
 prior = json.loads((r.root / "urma-reduce-24bc7df-full" / "state.json").read_text(encoding="utf-8"))
 assert prior["candidate"] == r.candidate == "24bc7df6a89daed9d7f5ac25b3092ef164d0216c"
 assert prior["stage"] == "failed:latency-urma-reduce"
-assert r.tokens == [512, 1024]
+assert r.tokens in ([512, 1024], [512])
 assert r.cfg["container"] == "deepep_test"
 
 paths = {}
 for node, saved in prior["worker_paths"].items():
     src = saved["checkouts"]["urma-reduce"]
-    result = saved["output"].rsplit("/", 1)[0] + "/retry-large"
+    result = saved["output"].rsplit("/", 1)[0] + "/" + r.cfg["run"]
     paths[node] = dict(tmpdir=saved["tmpdir"], output=result,
                        checkouts={f"urma-reduce-bs{bs}": src for bs in r.tokens},
                        caches={f"urma-reduce-bs{bs}": saved["caches"]["urma-reduce"] for bs in r.tokens})
