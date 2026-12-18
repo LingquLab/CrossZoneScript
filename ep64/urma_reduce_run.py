@@ -1,33 +1,39 @@
-import hashlib
 import json
-import re
 import shlex
 import subprocess
 import tarfile
-import time
 
 import resume as r
 
 REV = "24bc7df6a89daed9d7f5ac25b3092ef164d0216c"
-ARCHIVES = [
-    ("candidate", "https://codeload.github.com/sixer567/DeepGEMM-Ascend-public/tar.gz/" + REV,
-     "8d275cd2392cab753ae8a00ba93fe2f28c156a28b68a616a5fc99559f0c7eace"),
-    ("deep-jit", "https://codeload.github.com/deepseek-ai/DeepJIT/tar.gz/18fe520b0473fc45d32d2f0e86923da707de19ab",
-     "14de8ba4b2628b08ebd95a63f85b9d8c096d7b8745646f7d0de72d0690584804"),
-    ("magic_enum", "https://codeload.github.com/Neargye/magic_enum/tar.gz/b233b96e49d371bad00300f59b5ba581100b8745",
-     "b074fa5fb039f81d793f95cbdd564482f6c2062b88517efc578763ace2f00abb"),
+REPOSITORIES = [
+    ("candidate", "https://github.com/sixer567/DeepGEMM-Ascend-public.git", REV),
+    ("deep-jit", "https://github.com/deepseek-ai/DeepJIT.git", "18fe520b0473fc45d32d2f0e86923da707de19ab"),
+    ("magic_enum", "https://github.com/Neargye/magic_enum.git", "b233b96e49d371bad00300f59b5ba581100b8745"),
 ]
 
 
+def archive_one(spec):
+    name, url, revision = spec
+    repo = r.job / ("git-" + name)
+    repo.mkdir(exist_ok=True)
+
+    def git(*args):
+        return subprocess.run(["git", "-C", str(repo), *args], check=True,
+                              capture_output=True, timeout=180).stdout
+
+    git("init", "--quiet")
+    git("fetch", "--quiet", "--depth=1", "--no-tags", url, revision)
+    assert git("rev-parse", "FETCH_HEAD").decode().strip() == revision, name
+    path = r.job / (name + ".tar.gz")
+    path.write_bytes(git("archive", "--format=tar.gz", "--prefix=" + name + "/", revision))
+    return name, path
+
+
 def archive():
-    files = []
-    for name, url, expected in ARCHIVES:
-        path = r.job / (name + ".tar.gz")
-        subprocess.run(["curl.exe", "--fail", "--location", "--silent", "--show-error",
-                        "--connect-timeout", "15", "--max-time", "180", "--retry", "2",
-                        "-o", str(path), url], check=True, timeout=580, capture_output=True)
-        assert hashlib.sha256(path.read_bytes()).hexdigest() == expected, name
-        files.append((name, path))
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(max_workers=3) as workers:
+        files = list(workers.map(archive_one, REPOSITORIES))
     package = r.job / "source-with-deps.tar.gz"
     with tarfile.open(package, "w:gz") as out:
         with tarfile.open(files[0][1]) as main:
