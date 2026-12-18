@@ -70,6 +70,7 @@ int main(int argc, char** argv) {
         const int batches=mode=="profile"?1:7, iterations=mode=="profile"?4:100;
         aclrtEvent start,stop; OK(aclrtCreateEvent(&start)); OK(aclrtCreateEvent(&stop));
         for(int b=0;b<batches;++b) {
+            fill(0,b);
             MPI_Barrier(MPI_COMM_WORLD); pacing.schedule();
             if(pacing.enabled) { launch(send[0],recv[0]); OK(aclrtSynchronizeStream(stream)); }
             if(mode=="profile" && !profileDir.empty()) setenv("TILEXR_PROFILING_OUTPUT_DIR",profileDir.c_str(),1);
@@ -80,7 +81,9 @@ int main(int argc, char** argv) {
             double maxEvent,maxWall; MPI_Allreduce(&eventUs,&maxEvent,1,MPI_DOUBLE,MPI_MAX,MPI_COMM_WORLD); MPI_Allreduce(&wallUs,&maxWall,1,MPI_DOUBLE,MPI_MAX,MPI_COMM_WORLD);
             std::cout<<"SAMPLE rank="<<rankId<<" backend="<<backend<<" batch="<<b<<" event_us="<<eventUs<<" wall_us="<<wallUs<<std::endl;
             if(!rankId) std::cout<<"BATCH backend="<<backend<<" batch="<<b<<" bytes="<<bytes<<" iterations="<<iterations<<" max_rank_event_us="<<maxEvent<<" max_rank_wall_us="<<maxWall<<" event_GBps="<<bytes/maxEvent/1000<<" wall_GBps="<<bytes/maxWall/1000<<std::endl;
-            validate(0,0);
+            validate(0,b);
+            // 用独立变化输入和清零输出验证设备未在批内报错后静默跳过后续调用。
+            if(mode=="perf") { fill(0,b+1000); launch(send[0],recv[0]); OK(aclrtSynchronizeStream(stream)); validate(0,b+1000); }
         }
         OK(aclrtDestroyEvent(start)); OK(aclrtDestroyEvent(stop));
     }
