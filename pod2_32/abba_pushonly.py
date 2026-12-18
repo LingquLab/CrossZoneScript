@@ -102,7 +102,9 @@ def export(saved,phase):
     identities={rank:json.loads(path.with_name(f'rank{rank:02d}-abba-identity.json').read_text())
                 for rank,(path,_) in ranks.items()}
     result=summarize(records,identities,phase)
-    result.update(stage='ABBA_PERFORMANCE_COMPLETE' if phase=='perf' else 'ABBA_PROFILING_COMPLETE',
+    pattern=result['pattern']
+    baseline,candidate=pattern[0],pattern[1]
+    result.update(stage=pattern+('_PERFORMANCE_COMPLETE' if phase=='perf' else '_PROFILING_COMPLETE'),
         native_revision=PIN,product_head=PRODUCT_HEAD,nodes=saved['nodes'],raw=str(raw),
         shape=dict(ep=16,bs=256,hidden=5120,intermediate=2304,experts=384,topk=6,shared=1,dtype='BF16',backend='mte'),
         bench_sha256=plan['generated']['abba_pushonly_bench.py'],
@@ -110,8 +112,8 @@ def export(saved,phase):
         binary_hashes_by_node={str(node): sorted({identities[rank]['binary_before']['sha256']
             for rank in range(8*index,8*index+8)}) for index,node in enumerate(saved['nodes'])})
     assert all(len(hashes)==1 for hashes in result['binary_hashes_by_node'].values()), 'NODE_BINARY_MISMATCH'
-    result['per_rank']=[dict(rank=rank,A=distribution(row['duration_us'] for row in records[rank] if row['measured'] and row['mode']=='A'),
-        B=distribution(row['duration_us'] for row in records[rank] if row['measured'] and row['mode']=='B')) for rank in range(16)]
+    result['per_rank']=[dict(rank=rank,**{mode:distribution(row['duration_us'] for row in records[rank]
+        if row['measured'] and row['mode']==mode) for mode in (baseline,candidate)}) for rank in range(16)]
     if phase=='profile':
         names=json.loads((raw/'meta/phase-names-tokenmajor.json').read_text())
         result['profiling']=[profile_frame(ranks,raw,position,names) for position in range(4)]
@@ -120,14 +122,14 @@ def export(saved,phase):
     combined={name:json.loads((OUTPUT/(name+'-summary.json')).read_text(encoding='utf-8'))
               for name in ('perf','profile') if (OUTPUT/(name+'-summary.json')).is_file()}
     (OUTPUT/'summary.json').write_text(json.dumps(combined,indent=2)+'\n',encoding='utf-8')
-    lines=['Token-major push-only ABBA; same process/workspace/native binary within each phase.','',
-           'Performance: 10 warmup blocks + 30 measured blocks; 4 launches A/B/B/A and banks 0/1/0/1 per block.',
-           'A = slot-major target rows; B = token-major target rows. Payload is fixed. Every launch calibrates/aligned clocks.','']
+    lines=[f'Token-major push-only {pattern}; same process/workspace/native binary within each phase.','',
+           f'Performance: 10 warmup blocks + 30 measured blocks; 4 launches {"/".join(pattern)} and banks 0/1/0/1 per block.',
+           f'A = slot-major target rows; {candidate} = token-major target rows. Payload is fixed. Every launch calibrates/aligned clocks.','']
     if 'perf' in combined:
         for mode,row in combined['perf']['modes'].items():
             lines.append(f"{mode}: P50 {row['p50']:.3f} us; P95 {row['p95']:.3f} us; {row['n']} samples")
         delta=combined['perf']['paired_delta_us']
-        lines.append(f"Paired block B-A: P50 {delta['p50']:.3f} us; mean {delta['mean']:.3f} us")
+        lines.append(f"Paired block {candidate}-{baseline}: P50 {delta['p50']:.3f} us; mean {delta['mean']:.3f} us")
     (OUTPUT/'REPORT.md').write_text('\n'.join(lines)+'\n',encoding='utf-8')
     brief={key:value for key,value in result.items() if key not in ('round_max_us','blocks')}
     encoded=json.dumps(brief,separators=(',',':'))
