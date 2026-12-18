@@ -7,7 +7,7 @@ import resume as r
 state = json.loads((r.job / "state.json").read_text(encoding="utf-8"))
 assert state["candidate"] == r.candidate
 r.cfg["worker_paths"] = state["worker_paths"]
-PROBE = """import csv, json, sys
+PROBE = """import csv, json, sys, re
 from pathlib import Path
 folder, node, *batches = sys.argv[1:]
 folder = Path(folder)
@@ -37,7 +37,17 @@ for bs in batches:
         except (OSError, ValueError, KeyError):
             continue
     out[bs] = reports
-print(json.dumps(out))
+log=folder/'worker.log'
+notes=[]
+cases=[]
+if log.is_file():
+    for line in log.read_text(errors='replace').splitlines():
+        m=re.search(r'\\btokens=\\s*(\\d+)',line)
+        if m and m[1] not in cases:
+            cases.append(m[1])
+        if re.search(r'507015|fault kernel|errorStr|aicore execution abnormally|aicore exception|trap instruction|out of bounds|clock calibration failed|timeout',line,re.I) and not re.search(r'password|credential|secret|Authorization:|://[^ ]+@',line,re.I):
+            notes.append(line.strip()[:360])
+print(json.dumps(dict(samples=out,cases=cases,errors=list(dict.fromkeys(notes))[-8:])))
 """
 def read_node(i):
     directory = r.node_output(i) + "/latency-urma-reduce"
@@ -53,13 +63,13 @@ finally:
 counts = {}
 results = {}
 for bs in r.tokens:
-    records = [report.get(str(bs), {}) for report in reports]
+    records = [report.get("samples", {}).get(str(bs), {}) for report in reports]
     counts[bs] = sum(map(len, records))
     if counts[bs] == 64:
         try:
-            results.update(r.summarize("latency", [bs], [json.dumps(report) for report in reports]))
+            results.update(r.summarize("latency", [bs], [json.dumps(report["samples"]) for report in reports]))
         except (AssertionError, ValueError):
             pass
 now = json.loads((r.job / "state.json").read_text(encoding="utf-8"))
-print(json.dumps(dict(stage=now["stage"], complete_rank_samples=counts, latency_us=results)))
+print(json.dumps(dict(stage=now["stage"], complete_rank_samples=counts, latency_us=results, workers=[{key: report.get(key) for key in ("cases","errors")} for report in reports])))
 
