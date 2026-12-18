@@ -1,0 +1,100 @@
+{
+  "cases": 12,
+  "initializations": 4,
+  "initialize_one_root_per_batch": true,
+  "aggregate_64_ranks": true,
+  "source_sha256": {
+    "worker.py": "38a88df5b90fd16093f2c07ccdf608b2b0dc91d3367b94461ab9785f325f80de",
+    "supervisor.py": "e103209f3756ca5bd372b384b777b7e3bb2e60ac82e4b4b575264210bcc731d7",
+    "packages.json": "d7ebfae90ea40a3e3bd195a5b6622c81ad6355e4d292fe71ec3755cbf8bc3f1d",
+    "lock_holder.py": "faf589747974aba01353e87136aa97905208fdbcc2d1e1c6c1ec039e4bd2f25c",
+    "prepare_deploy.py": "eecf6d6f6a9b13ab3a604573c9ae187dc0ae9417a57402505edb0793a8f54805",
+    "runtime.py": "c63a119d5be7e1dfa657d74d45626ac12fc6c8122c3d858ee19da5248cb8e6a9",
+    "plan.py": "0533080753cc69573cf763893550b8a9c6df01281c19d3f121e9df3f3439e6cc",
+    "host.py": "4a23f499bf841a17541280cfee8cffef11c4d9189e2d94d54f7350c4278ccb8c"
+  },
+  "jobs": [
+    {
+      "id": "BASE_cap1024_scan",
+      "group": "BASE",
+      "kind": "main",
+      "revision": "d488218ad678a81497a6422849d03894a1886b1c",
+      "capacity": 1024,
+      "sizes": [
+        1024
+      ],
+      "bs": 1024,
+      "variants": [
+        {
+          "group": "BASE",
+          "env": {}
+        }
+      ],
+      "capture_timer1": false
+    },
+    {
+      "id": "OPT_cap1024_scan",
+      "group": "OPT",
+      "kind": "candidate",
+      "revision": "5e15a3838dc6a9789bc08d4b58e158a82d68ef4e",
+      "capacity": 1024,
+      "sizes": [
+        1024
+      ],
+      "bs": 1024,
+      "variants": [
+        {
+          "group": "OPT",
+          "env": {}
+        }
+      ],
+      "capture_timer1": false
+    },
+    {
+      "id": "BASE_cap512_scan",
+      "group": "BASE",
+      "kind": "main",
+      "revision": "d488218ad678a81497a6422849d03894a1886b1c",
+      "capacity": 512,
+      "sizes": [
+        32,
+        64,
+        128,
+        256,
+        512
+      ],
+      "bs": 32,
+      "variants": [
+        {
+          "group": "BASE",
+          "env": {}
+        }
+      ],
+      "capture_timer1": false
+    },
+    {
+      "id": "OPT_cap512_scan",
+      "group": "OPT",
+      "kind": "candidate",
+      "revision": "5e15a3838dc6a9789bc08d4b58e158a82d68ef4e",
+      "capacity": 512,
+      "sizes": [
+        32,
+        64,
+        128,
+        256,
+        512
+      ],
+      "bs": 32,
+      "variants": [
+        {
+          "group": "OPT",
+          "env": {}
+        }
+      ],
+      "capture_timer1": false
+    }
+  ],
+  "tests_started": false,
+  "npu_started": false
+}
