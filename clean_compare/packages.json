@@ -1,0 +1,42 @@
+[
+  {
+    "label": "main",
+    "revision": "d488218ad678a81497a6422849d03894a1886b1c",
+    "binary_sha256": "caa814a04e6beb3ae752e0ee143ba6278cf5bad46593ae96fc31ce0ef8cf8685",
+    "source_hashes": {
+      "deep_gemm/include/deep_gemm/mega_moe.hpp": "e148b89f3c97b6618d82df0a5326cd4b6509f27633c96be1ad706114e653607b",
+      "deep_gemm/include/deep_gemm/comm/mega_moe.hpp": "77a742941e9002dce51c2fa33b17a36a89225b0821691d9311e092375155f3b3",
+      "deep_gemm/include/deep_gemm/comm/urma.hpp": "c96a1e46ac6e81d3b9b7c168c31e635b1b2ac43817392e9ede0ccc313d17b2d7",
+      "deep_gemm/include/deep_gemm/comm/combine_urma.hpp": null,
+      "deep_gemm/include/deep_gemm/layout/mega_moe.hpp": "76a5ccb8bf1d54463f5a630d0b3fc73aeb0c23dbbfce68fe564773e99bcc552f",
+      "deep_gemm/include/deep_gemm/scheduler/mega_moe.hpp": "5e71477f3d1ac2c93df6dab99742e3ee946765492f1a185d558f108071fb7ba7",
+      "deep_gemm/include/deep_gemm/mega_moe_timer.hpp": "58ff7cfd33f45315f893408adafad2414970bd6ee1bdc5124fe6cf519ab60485",
+      "csrc/jit_kernels/mega_moe.hpp": "4b70f127cfcb21bb52c82c514925accb1e7f5c91b68df1c1fb4dc23a8413da2c",
+      "csrc/apis/mega_moe.hpp": "e6da5ff68cffa5f24676872bcd9cdeada7c9206fc9a75be21182ffaf6c296b15",
+      "tests/test_mega_moe.py": "1ec8e804b664d526d0a751e2fd48f439b94300782190ef08172a5d783d2cdf1d",
+      "deep_gemm/mega/timer.py": "4325940cbabb405fb40e3c05ba07ccd87957fdc2736685fef1eec0407bff4323",
+      "deep_gemm/mega/clock_align.py": "7356e9b21f6404629daef4549aed8061dc4933f118a48d268673f176907e3602",
+      "deep_gemm/mega/inference.py": "9b2694651e5e9307d8783f8616f10401aa487c52ba18ca3029c7f40794c1c0c4"
+    }
+  },
+  {
+    "label": "candidate",
+    "revision": "5e15a3838dc6a9789bc08d4b58e158a82d68ef4e",
+    "binary_sha256": null,
+    "source_hashes": {
+      "deep_gemm/include/deep_gemm/mega_moe.hpp": "6bf830295eabb62e9dd9e356b7a64fe08296e77e2736a8b10d8ccc1b43cfe0e3",
+      "deep_gemm/include/deep_gemm/comm/mega_moe.hpp": "77a742941e9002dce51c2fa33b17a36a89225b0821691d9311e092375155f3b3",
+      "deep_gemm/include/deep_gemm/comm/urma.hpp": "cf4bfe233efb8ac2955cfafce9bb46cdba08813c0d2b323c02c3bb83df7b84b5",
+      "deep_gemm/include/deep_gemm/comm/combine_urma.hpp": "a61e78831c083339dbc0bb4da7e5aae2c896a77c60e79bc1edac08adb0fa9212",
+      "deep_gemm/include/deep_gemm/layout/mega_moe.hpp": "76a5ccb8bf1d54463f5a630d0b3fc73aeb0c23dbbfce68fe564773e99bcc552f",
+      "deep_gemm/include/deep_gemm/scheduler/mega_moe.hpp": "5e71477f3d1ac2c93df6dab99742e3ee946765492f1a185d558f108071fb7ba7",
+      "deep_gemm/include/deep_gemm/mega_moe_timer.hpp": "58ff7cfd33f45315f893408adafad2414970bd6ee1bdc5124fe6cf519ab60485",
+      "csrc/jit_kernels/mega_moe.hpp": "4b70f127cfcb21bb52c82c514925accb1e7f5c91b68df1c1fb4dc23a8413da2c",
+      "csrc/apis/mega_moe.hpp": "e6da5ff68cffa5f24676872bcd9cdeada7c9206fc9a75be21182ffaf6c296b15",
+      "tests/test_mega_moe.py": "1ec8e804b664d526d0a751e2fd48f439b94300782190ef08172a5d783d2cdf1d",
+      "deep_gemm/mega/timer.py": "4325940cbabb405fb40e3c05ba07ccd87957fdc2736685fef1eec0407bff4323",
+      "deep_gemm/mega/clock_align.py": "7356e9b21f6404629daef4549aed8061dc4933f118a48d268673f176907e3602",
+      "deep_gemm/mega/inference.py": "9b2694651e5e9307d8783f8616f10401aa487c52ba18ca3029c7f40794c1c0c4"
+    }
+  }
+]
