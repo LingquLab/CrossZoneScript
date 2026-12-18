@@ -3,6 +3,7 @@
 from connection import *
 import argparse,json,hashlib,tarfile,io,concurrent.futures,base64,re
 p=argparse.ArgumentParser();p.add_argument('--args-file',type=Path,required=True);args=json.loads(p.parse_args().args_file.read_text())
+scripts=base+'/scripts-'+args.get('tag','default')
 def call(i,cmd,data=None,timeout=120,label='stage'):
  p=cloud(i,cmd,data,timeout);(evidence/(label+'-'+str(i)+'.out')).write_bytes(p.stdout);(evidence/(label+'-'+str(i)+'.err')).write_bytes(p.stderr)
  assert p.returncode==0,label+' failed node '+str(i)+' code '+str(p.returncode)
@@ -20,7 +21,7 @@ code=$?
 printf 'RUNNER_EXIT rank=%s code=%s\\n' "$rank" "$code"
 exit "$code"
 '''
-for i in range(8):call(i,'mkdir -p '+base+'/scripts; cat > '+base+'/rank_runner.sh; chmod 700 '+base+'/rank_runner.sh',runner.encode(),label='runner')
+for i in range(8):call(i,'mkdir -p '+scripts+'; cat > '+base+'/rank_runner.sh; chmod 700 '+base+'/rank_runner.sh',runner.encode(),label='runner')
 hostfile=''.join(h+' slots=8\n' for h in hosts);cfg='Host *\n  Port 2222\n  BatchMode yes\n  StrictHostKeyChecking accept-new\n'
 call(0,'cat > '+base+'/hostfile',hostfile.encode(),label='hostfile');call(0,'cat > '+base+'/ssh_config',cfg.encode(),label='sshconfig')
 mpi='mpirun --allow-run-as-root --prefix /usr/local/openmpi --mca plm_rsh_agent ssh --mca plm_rsh_args '+shlex.quote('-F '+base+'/ssh_config')+' --mca plm_rsh_no_tree_spawn 1 --mca routed direct --mca oob_tcp_if_include eth0 --mca btl_tcp_if_include eth0 --mca btl self,vader,tcp --bind-to none --map-by ppr:8:node --hostfile '+base+'/hostfile -n 64'
@@ -30,7 +31,7 @@ assert len(names)==64 and all(names.count('ma-job-45a9b077-44f0-467c-9467-0e9bcd
 resources=io.BytesIO()
 with tarfile.open(fileobj=resources,mode='w:gz') as t:
  for name in ['build.sh','alltoall_verify.cpp','clock_pacing.h']:t.add(Path(__file__).parent/name,arcname=name)
-call(0,'tar xzf - -C '+base+'/scripts',resources.getvalue(),label='scripts')
+call(0,'tar xzf - -C '+scripts+'',resources.getvalue(),label='scripts')
 deps={'3rdparty/picojson':'25fc213cca61ea22b3c2e4db8def9927562ba5f7','3rdparty/spdlog':'d5275e3343c4dca4feb9fa772199181509f2a657'}
 for name,revision in args['versions'].items():
  assert re.fullmatch('[a-zA-Z0-9_-]+',name) and re.fullmatch('[0-9a-f]{40}',revision)
@@ -55,7 +56,7 @@ for name,revision in args['versions'].items():
  remote=base+'/'+name
  call(0,'set -e; test ! -e '+remote+'; mkdir -p '+remote+'; tar xzf - -C '+remote,package.read_bytes(),timeout=180,label=name+'-source')
  for profile in args.get('profiles',['OFF','ON']):
-  build=remote+'/'+profile.lower();cmd='bash '+base+'/scripts/build.sh '+remote+'/source '+build+' '+revision+' '+profile+' > '+remote+'/build-'+profile.lower()+'.log 2>&1'
+  build=remote+'/'+profile.lower();cmd='bash '+scripts+'/build.sh '+remote+'/source '+build+' '+revision+' '+profile+' > '+remote+'/build-'+profile.lower()+'.log 2>&1'
   q=cloud(0,cmd,timeout=1200);(evidence/(name+'-'+profile+'-build.out')).write_bytes(q.stdout);(evidence/(name+'-'+profile+'-build.err')).write_bytes(q.stderr)
   if q.returncode:
    tail=call(0,'tail -n 12 '+build+'/build.log '+build+'/harness-build.log',label='failure-tail');print(tail.decode(errors='replace')[-1800:]);raise RuntimeError('build failed '+name+' '+profile)

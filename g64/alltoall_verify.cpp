@@ -5,6 +5,7 @@
  * 资源：独立分配输入输出，完成同步后逐元素校验，失败时终止本次 MPI 作业。
  */
 #include <mpi.h>
+#include <dlfcn.h>
 #include <acl/acl.h>
 #include <hccl/hccl.h>
 #include <tilexr/collectives.h>
@@ -47,6 +48,14 @@ int main(int argc, char** argv) {
     if(backend=="tilexr") { OK(TileXRCommInitRankWithSharedQpDomain(61,ranks,rankId,&tc)); }
     else { HcclRootInfo root{}; if(!rankId) OK(HcclGetRootInfo(&root)); MPI_Bcast(&root,sizeof(root),MPI_BYTE,0,MPI_COMM_WORLD); OK(HcclCommInitRootInfo(ranks,&root,rankId,&hc)); }
     std::cout<<"SETUP rank="<<rankId<<" backend="<<backend<<" stage=comm-ready"<<std::endl;
+    using CheckA5=int(*)(TileXRCommPtr);
+    auto checkA5=reinterpret_cast<CheckA5>(dlsym(RTLD_DEFAULT,"TileXRCheckA5AllToAll"));
+    if(tc && std::getenv("VERIFY_REQUIRE_CHECK") && !checkA5) require(1,"required A5 error readback symbol missing");
+    auto verifyState=[&]() {
+        int local=tc && checkA5?checkA5(tc):0,any=0;
+        MPI_Allreduce(&local,&any,1,MPI_INT,MPI_MAX,MPI_COMM_WORLD);
+        if(any) { std::cerr<<"FAIL rank="<<rankId<<" A5_STATE code="<<local<<std::endl; if(tc) TileXRCommDestroy(tc); MPI_Abort(MPI_COMM_WORLD,4); std::abort(); }
+    };
     const size_t count=bytes/ranks/4;
     auto launch=[&](void* send,void* recv) { if(tc && std::getenv("VERIFY_MAGIC_SKIP")) { int64_t magic=0; OK(TileXRCommNextMagic(tc,&magic)); } if(tc) OK(TileXRAllToAll(send,recv,count,TileXR::TILEXR_DATA_TYPE_INT32,tc,stream)); else OK(HcclAlltoAll(send,count,HCCL_DATA_TYPE_INT32,recv,count,HCCL_DATA_TYPE_INT32,hc,stream)); };
     const int slots=mode=="check"?window:1; std::vector<void*> send(slots),recv(slots),host(slots);
@@ -60,12 +69,12 @@ int main(int argc, char** argv) {
             const int n=std::min(slots,rounds-base); for(int s=0;s<n;++s) fill(s,base+s);
             MPI_Barrier(MPI_COMM_WORLD); pacing.schedule();
             for(int s=0;s<n;++s) { if(rankId==delayRank) std::this_thread::sleep_for(std::chrono::milliseconds(delayMs)); launch(send[s],recv[s]); }
-            OK(aclrtSynchronizeStream(stream)); for(int s=0;s<n;++s) validate(s,base+s);
+            OK(aclrtSynchronizeStream(stream)); verifyState(); for(int s=0;s<n;++s) validate(s,base+s);
         }
     } else {
         fill(0,0);
         std::string profileDir; if(const char* p=std::getenv("TILEXR_PROFILING_OUTPUT_DIR")) { profileDir=p; unsetenv("TILEXR_PROFILING_OUTPUT_DIR"); }
-        for(int i=0;i<30;++i) launch(send[0],recv[0]); OK(aclrtSynchronizeStream(stream));
+        for(int i=0;i<30;++i) launch(send[0],recv[0]); OK(aclrtSynchronizeStream(stream)); verifyState();
         pacing.initialize(tc,stream);
         const int batches=mode=="profile"?1:7, iterations=mode=="profile"?4:100;
         aclrtEvent start,stop; OK(aclrtCreateEvent(&start)); OK(aclrtCreateEvent(&stop));
@@ -76,14 +85,14 @@ int main(int argc, char** argv) {
             if(mode=="profile" && !profileDir.empty()) setenv("TILEXR_PROFILING_OUTPUT_DIR",profileDir.c_str(),1);
             auto t0=std::chrono::steady_clock::now(); OK(aclrtRecordEvent(start,stream));
             for(int i=0;i<iterations;++i) launch(send[0],recv[0]);
-            OK(aclrtRecordEvent(stop,stream)); OK(aclrtSynchronizeStream(stream)); auto t1=std::chrono::steady_clock::now();
+            OK(aclrtRecordEvent(stop,stream)); OK(aclrtSynchronizeStream(stream)); auto t1=std::chrono::steady_clock::now(); verifyState();
             float ms=0; OK(aclrtEventElapsedTime(&ms,start,stop)); double eventUs=double(ms)*1000/iterations,wallUs=std::chrono::duration<double,std::micro>(t1-t0).count()/iterations;
             double maxEvent,maxWall; MPI_Allreduce(&eventUs,&maxEvent,1,MPI_DOUBLE,MPI_MAX,MPI_COMM_WORLD); MPI_Allreduce(&wallUs,&maxWall,1,MPI_DOUBLE,MPI_MAX,MPI_COMM_WORLD);
             std::cout<<"SAMPLE rank="<<rankId<<" backend="<<backend<<" batch="<<b<<" event_us="<<eventUs<<" wall_us="<<wallUs<<std::endl;
             if(!rankId) std::cout<<"BATCH backend="<<backend<<" batch="<<b<<" bytes="<<bytes<<" iterations="<<iterations<<" max_rank_event_us="<<maxEvent<<" max_rank_wall_us="<<maxWall<<" event_GBps="<<bytes/maxEvent/1000<<" wall_GBps="<<bytes/maxWall/1000<<std::endl;
             validate(0,b);
             // 用独立变化输入和清零输出验证设备未在批内报错后静默跳过后续调用。
-            if(mode=="perf") { fill(0,b+1000); launch(send[0],recv[0]); OK(aclrtSynchronizeStream(stream)); validate(0,b+1000); }
+            if(mode=="perf") { fill(0,b+1000); launch(send[0],recv[0]); OK(aclrtSynchronizeStream(stream)); verifyState(); validate(0,b+1000); }
         }
         OK(aclrtDestroyEvent(start)); OK(aclrtDestroyEvent(stop));
     }
