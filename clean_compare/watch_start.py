@@ -11,7 +11,10 @@ print(json.dumps(dict(run_id=RUN,state=cp.get('state'),started_npu=cp.get('start
 def main():
  parser=argparse.ArgumentParser();parser.add_argument('--args-file',required=True);args=json.loads(Path(parser.parse_args().args_file).read_text())
  root=Path.cwd();here=Path(__file__).resolve().parent;sys.path.insert(0,str(here.parent/'mega_env'));sys.path.insert(0,str(here));import run
- execution=root/'runs/small-bs-clean-run/1/execution'
+ subject=args.get('subject_task','small-bs-clean-run');iteration=args.get('subject_iteration',1)
+ assert subject in ['small-bs-clean-run','small-bs-clean-resume1'] and iteration==1
+ expected=args.get('expected_commit','4f4c0852e3e0af8f6c3d5586d05780fa072b2f23')
+ execution=root/'runs'/subject/str(iteration)/'execution'
  source=execution/'script-source.json';prepare_deadline=time.monotonic()+120
  while not source.exists():
   driver_path=execution/'execution.json'
@@ -21,8 +24,9 @@ def main():
   if time.monotonic()>=prepare_deadline:
    print(json.dumps(dict(read_only=True,new_npu_work=False,notification='SOURCE_METADATA_NOT_READY',driver=driver),separators=(',',':')));return
   time.sleep(2)
- assert json.loads(source.read_text())['commit']=='4f4c0852e3e0af8f6c3d5586d05780fa072b2f23'
- audit=root/'small-bs-clean-20261218-audit';deadline=time.monotonic()+5400;last={};seen=set()
+ assert json.loads(source.read_text())['commit']==expected
+ audit_name='small-bs-clean-20261218-resume1-audit' if subject=='small-bs-clean-resume1' else 'small-bs-clean-20261218-audit'
+ audit=root/audit_name;deadline=time.monotonic()+5400;last={};seen=set()
  while time.monotonic()<deadline:
   driver=json.loads((execution/'execution.json').read_text())
   active=audit/'active.json'
