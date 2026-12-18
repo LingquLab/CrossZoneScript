@@ -41,7 +41,7 @@ for case in args['cases']:
  env['TILEXR_A5_INTERLEAVE']=str(case.get('interleave',0))
  if backend=='hccl':
   env={k:v for k,v in env.items() if not k.startswith('TILEXR_') and k!='HCCL_EXEC_TIMEOUT'}
- for key,name in [('overlap_copy','TILEXR_A5_OVERLAP_COPY'),('interleave','TILEXR_A5_INTERLEAVE'),('primary_1024','TILEXR_A5_PRIMARY_1024'),('magic_skip','VERIFY_MAGIC_SKIP'),('gap_us','VERIFY_CLOCK_GAP_US'),('period_us','VERIFY_CLOCK_PERIOD_US'),('first_gap_us','VERIFY_CLOCK_FIRST_GAP_US')]:
+ for key,name in [('overlap_copy','TILEXR_A5_OVERLAP_COPY'),('interleave','TILEXR_A5_INTERLEAVE'),('primary_1024','TILEXR_A5_PRIMARY_1024'),('magic_skip','VERIFY_MAGIC_SKIP'),('gap_us','VERIFY_CLOCK_GAP_US'),('period_us','VERIFY_CLOCK_PERIOD_US'),('first_gap_us','VERIFY_CLOCK_FIRST_GAP_US'),('relative','VERIFY_CLOCK_RELATIVE')]:
   if key in case:env[name]=str(case[key])
  if case.get('gap_us'):env['VERIFY_CLOCK_DIR']=outdir+'/clock'
  if profile:

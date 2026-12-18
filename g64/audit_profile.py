@@ -85,7 +85,7 @@ for label in args['labels']:
   else:
    comp={}
    health_state='raw_complete_sdk_manifest_pending'
-  files=load_record_files(records);stages={};group_rows=[];late=[];global_points={g:{k:[] for k in ['send_first','cq_last','ready_last','sdma_last']} for g in range(4)}
+  files=load_record_files(records);cq_by_group_route={};cq_identities=set();kernel_ends={r:[] for r in range(64)};stages={};group_rows=[];late=[];global_points={g:{k:[] for k in ['send_first','cq_last','ready_last','sdma_last']} for g in range(4)}
   streams=[stream for f in files for stream in f.streams]
   assert len(streams)==3072 and {x.id for x in streams}=={x['stream_id'] for x in expected['participants']}
   assert all(x.complete and not x.overflow and x.dropped_count==0 for x in streams)
@@ -100,6 +100,7 @@ for label in args['labels']:
     for record in stream.records:
      assert record.event_id not in values,'duplicate event in one fixed invocation'
      values[record.event_id]=record.timestamp
+    if 2 in values:kernel_ends[rank].append(values[2])
     for stage,base_id in [('clock_wait',1000),('send',2000),('cq',3000),('ready',4000),('copy',5000),('sdma',11000)]:
      for peer in range(64):
       begin=values.get(base_id+2*peer);end=values.get(base_id+2*peer+1)
@@ -108,6 +109,10 @@ for label in args['labels']:
       distance=min((logical(peer)-logical(rank))%64,(logical(rank)-logical(peer))%64);assert distance>0
       group=(distance-1)//8
       stages.setdefault(stage,[]).append((end-begin)/1000)
+      if stage=='cq':
+       route=lane//16;assert route in [0,1]
+       assert (rank,peer,route) not in cq_identities
+       cq_identities.add((rank,peer,route));cq_by_group_route.setdefault(str(group)+'-route'+str(route),[]).append((end-begin)/1000)
       if stage=='clock_wait' and rank in schedules:
        s=schedules[rank];target=s['base']+(ordinal+1)*s['period']+(0 if group==0 else (s.get('first_gap',0) or s['gap'])+(group-1)*s['gap']);late.append((end-target)/1000)
       if stage in ['send','cq','ready','sdma']:
@@ -119,12 +124,16 @@ for label in args['labels']:
    for g,values in groups.items():
     first=min(b for b,e in values['send']) if values['send'] else None
     group_rows.append({'rank':rank,'group':g,'last_cq_from_first_send_us':(max(e for b,e in values['cq'])-first)/1000 if values['cq'] and first is not None else None,'output_complete_from_first_send_us':(max(e for b,e in values['sdma'])-first)/1000 if values['sdma'] and first is not None else None})
+  expected_cq={(r,p,route) for r in range(64) for p in range(64) if p!=r for route in [0,1] if route==0 or r//8!=p//8}
+  assert cq_identities==expected_cq,'missing or unexpected physical peer/route CQ'
+  send_spans={str(g):stats([(max(e for b,e in groups[g]['send'])-min(b for b,e in groups[g]['send']))/1000 for groups in perrank.values() if groups[g]['send']]) for g in range(4)}
+  ready_tail=stats([(max(kernel_ends[r])-max(e for g in perrank[r].values() for b,e in g['ready']))/1000 for r in range(64)])
   aggregate={g:{key:(min(v) if key=='send_first' else max(v)) if v else None for key,v in points.items()} for g,points in global_points.items()}
   isolation=None
   if models:
    boundary=aggregate[1]['send_first']
    isolation={'groups':{g:{'network_us':(aggregate[g]['cq_last']-aggregate[g]['send_first'])/1000,'last_ready_from_first_send_us':(aggregate[g]['ready_last']-aggregate[g]['send_first'])/1000,'last_reclaim_from_first_send_us':(aggregate[g]['sdma_last']-aggregate[g]['send_first'])/1000} for g in range(4)},'cq_gaps_us':[(aggregate[g+1]['send_first']-aggregate[g]['cq_last'])/1000 for g in range(3)],'reclaim_gaps_us':[(aggregate[g+1]['send_first']-aggregate[g]['sdma_last'])/1000 for g in range(3)],'models':len(models)}
-  row={'label':label,'capture':capture,'ordinal':ordinal,'configuration':case_info,'tool_revision':args.get('tool_revision'),'coverage':comp,'health':health_state,'stage_latency':{k:stats(v) for k,v in stages.items()},'clock_wait_end_minus_target':stats(late),'aligned_group_isolation':isolation,'report':str(report) if not args.get('raw_only',False) else None,'group_rows':group_rows}
+  row={'label':label,'capture':capture,'ordinal':ordinal,'configuration':case_info,'tool_revision':args.get('tool_revision'),'coverage':comp,'health':health_state,'stage_latency':{k:stats(v) for k,v in stages.items()},'group_send_spans':send_spans,'cq_by_group_route':{k:stats(v) for k,v in cq_by_group_route.items()},'cq_physical_route_pairs':len(cq_identities),'last_ready_to_kernel_end':ready_tail,'clock_wait_end_minus_target':stats(late),'aligned_group_isolation':isolation,'report':str(report) if not args.get('raw_only',False) else None,'group_rows':group_rows}
   (cap/('group-analysis-raw.json' if args.get('raw_only',False) else 'group-analysis.json')).write_text(json.dumps(row,indent=2));summary=dict(row);summary.pop('group_rows');summaries.append(summary)
   del files;gc.collect()
 summary_path=root/'g64-evidence/profile-evidence'/('summary-raw.json' if args.get('raw_only',False) else 'summary.json')

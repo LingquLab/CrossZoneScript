@@ -11,13 +11,13 @@
 struct ClockPacing {
     TileXRClockDriftModel model{};
     aclrtStream stream=nullptr;
-    bool enabled=false;
+    bool enabled=false,relative=false;
     uint64_t gapUs=0,periodUs=0,firstGapUs=0;
     void initialize(TileXRCommPtr comm, aclrtStream targetStream) {
         const char* gap=std::getenv("VERIFY_CLOCK_GAP_US");
         if(!gap || std::stoull(gap)==0) return;
         if(!comm) require(1,"Clock pacing requires TileXR");
-        enabled=true; stream=targetStream; gapUs=std::stoull(gap);
+        enabled=true; relative=std::getenv("VERIFY_CLOCK_RELATIVE")!=nullptr; stream=targetStream; gapUs=std::stoull(gap);
         firstGapUs=std::getenv("VERIFY_CLOCK_FIRST_GAP_US")?std::stoull(std::getenv("VERIFY_CLOCK_FIRST_GAP_US")):0;
         periodUs=std::getenv("VERIFY_CLOCK_PERIOD_US")?std::stoull(std::getenv("VERIFY_CLOCK_PERIOD_US")):gapUs*4;
         setenv("TILEXR_CLOCK_DRIFT_WINDOW_US","10000000",1);
@@ -44,6 +44,12 @@ struct ClockPacing {
     }
     void schedule() {
         if(!enabled) return;
+        if(relative) {
+            uint64_t gap=static_cast<uint64_t>(std::ceil(gapUs*static_cast<long double>(model.cyclesPerSecond)/1000000/(1.0L+model.rateCorrection)));
+            setenv("TILEXR_A5_BASE_CYCLE","0",1); setenv("TILEXR_A5_PERIOD_CYCLES","0",1); setenv("TILEXR_A5_FIRST_GAP_CYCLES","0",1);
+            setenv("TILEXR_A5_GAP_CYCLES",std::to_string(gap).c_str(),1);
+            std::cout<<"CLOCK_RELATIVE rank="<<rankId<<" gap="<<gap<<std::endl;return;
+        }
         TileXRTimestampRecord* deviceRecord=nullptr; OK(aclrtMalloc(reinterpret_cast<void**>(&deviceRecord),sizeof(TileXRTimestampRecord),ACL_MEM_MALLOC_NORMAL_ONLY));
         OK(TileXRRecordTimestamp(stream,1,deviceRecord)); OK(aclrtSynchronizeStream(stream));
         TileXRTimestampRecord record{}; OK(aclrtMemcpy(&record,sizeof(record),deviceRecord,sizeof(record),ACL_MEMCPY_DEVICE_TO_HOST)); OK(aclrtFree(deviceRecord));
