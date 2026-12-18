@@ -9,8 +9,8 @@ for name in ['c192','interleave64']:
   d=base+'/'+name+'/'+profile
   cmd='export LD_LIBRARY_PATH=/usr/local/openmpi/lib:/usr/local/Ascend/cann-9.2.2/aarch64-linux/lib64:${LD_LIBRARY_PATH:-}; mpicxx -O3 -std=c++17 '+base+'/scripts/alltoall_verify.cpp -I'+d+'/install/include -I/usr/local/Ascend/cann-9.2.2/aarch64-linux/include -L'+d+'/install/lib -L/usr/local/Ascend/cann-9.2.2/aarch64-linux/lib64 -ltilexr-collectives -ltilexr-diagnostics -ltile-comm -lascendcl -lhccl -pthread -Wl,-rpath,'+d+'/install/lib -o '+d+'/alltoall_verify-v2'
   p=cloud(0,cmd,timeout=120);(evidence/(name+'-'+profile+'-driver.err')).write_bytes(p.stderr);assert p.returncode==0
-  p=cloud(0,'echo BEGIN; base64 -w0 '+d+'/alltoall_verify-v2; echo; echo END');assert p.returncode==0
-  raw=base64.b64decode(p.stdout.split(b'BEGIN')[-1].split(b'END')[0]);sha=hashlib.sha256(raw).hexdigest()
+  p=cloud(0,'echo G64_BEGIN_MARKER; base64 -w0 '+d+'/alltoall_verify-v2; echo; echo END');assert p.returncode==0
+  raw=base64.b64decode(p.stdout.split(b'G64_BEGIN_MARKER')[-1].split(b'G64_END_MARKER')[0]);sha=hashlib.sha256(raw).hexdigest()
   def deploy(i):
    if i:
     p=cloud(i,'cat > '+d+'/alltoall_verify-v2; chmod 700 '+d+'/alltoall_verify-v2',raw);assert p.returncode==0
