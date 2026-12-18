@@ -28,23 +28,27 @@ def verify_snapshot():
     assert manifest['extension_sha256'] == sha(SNAPSHOT / EXTENSION) == EXTENSION_SHA
     for key in ('kernel_sha256', 'host_source_sha256'):
         assert all(sha(SNAPSHOT / name) == digest for name, digest in manifest[key].items())
+    return manifest
 
 
 def pack():
-    verify_snapshot()
+    snapshot_manifest = verify_snapshot()
     files = {}
     for path in sorted(SNAPSHOT.rglob('*')):
         relative = path.relative_to(SNAPSHOT)
-        if any(part in ('.git', '__pycache__', '.pytest_cache', 'build', 'jit') for part in relative.parts):
+        # csrc/jit 和 deep_gemm/jit 是必需源码；只排除已知缓存和顶层构建产物。
+        if any(part in ('.git', '__pycache__', '.pytest_cache') for part in relative.parts) or relative.parts[0] == 'build':
             continue
         assert not path.is_symlink(), 'SOURCE_SNAPSHOT_SYMLINK'
         if path.is_file() and path.suffix not in ('.pyc', '.o'):
             files[str(relative)] = dict(sha256=sha(path), bytes=path.stat().st_size, mode=path.stat().st_mode & 0o777)
+    required = set(snapshot_manifest['kernel_sha256']) | set(snapshot_manifest['host_source_sha256']) | {EXTENSION, 'ep32-build-source.json'}
+    assert required <= set(files), 'SOURCE_BUNDLE_OMITS_VERIFIED_FILES'
     total = sum(row['bytes'] for row in files.values())
     assert len(files) < 20000 and total < 512 * 1024**2
     manifest = dict(native_revision=PIN, extension_sha256=EXTENSION_SHA, files=files, expanded_bytes=total)
     encoded = (json.dumps(manifest, sort_keys=True, indent=2) + '\n').encode()
-    archive, receipt = STAGE / 'sparse-source.tar.gz', STAGE / 'bundle-receipt.json'
+    archive, receipt = STAGE / 'sparse-source-v2.tar.gz', STAGE / 'bundle-receipt-v2.json'
     if archive.exists():
         saved = json.loads(receipt.read_text())
         assert sha(archive) == saved['sha256']
@@ -71,7 +75,7 @@ def install(node, expected):
     baseline = json.loads((ROOT / 'pod3-migration1217/source-manifest.json').read_text())
     image = Path(baseline['shared_image'])
     assert all(sha(image / name) == digest for name, digest in baseline['image_identity_files'].items())
-    archive = STAGE / 'received-source.tar.gz'
+    archive = STAGE / 'received-source-v2.tar.gz'
     if archive.exists():
         assert sha(archive) == expected
         digest = hashlib.sha256()
@@ -114,7 +118,7 @@ def install(node, expected):
     saved = dict(stage='ABEF_SPARSE_SNAPSHOT_INSTALLED', node=node, source_node=59,
                  native_revision=PIN, extension_sha256=EXTENSION_SHA, bundle_sha256=expected,
                  files=len(manifest['files']), new_npu_tests=0, processes_stopped=0)
-    (STAGE / 'snapshot-install-complete.json').write_text(json.dumps(saved, indent=2))
+    (STAGE / 'snapshot-install-complete-v2.json').write_text(json.dumps(saved, indent=2))
     return saved
 
 

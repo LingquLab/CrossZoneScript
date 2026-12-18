@@ -24,7 +24,7 @@ for process in pathlib.Path('/proc').iterdir():
  if not process.name.isdigit():continue
  try:args=(process/'cmdline').read_bytes().split(b'\\0')
  except (FileNotFoundError,PermissionError,ProcessLookupError):continue
- if any(str(batch/name).encode() in args for name in ('transfer/abef_copy6263_node1218.py','ep16/recipe/controller1217.py','ep16/recipe/rank_offset_host1217.py','ep16/recipe/rank_offset_entry1217.py')):active.append(int(process.name))
+ if any(str(batch/name).encode() in args for name in ('transfer/abef_copy6263_node1218.py','transfer/abef_copy6263_node1218_v2.py','ep16/recipe/controller1217.py','ep16/recipe/rank_offset_host1217.py','ep16/recipe/rank_offset_entry1217.py')):active.append(int(process.name))
 source=root/'pushonly1217-sparse433b607';manifest=read(source/'ep32-build-source.json')
 extension=source/'deep_gemm/_C.cpython-312-aarch64-linux-gnu.so'
 digest=None
@@ -32,8 +32,8 @@ if extension.is_file():
  with extension.open('rb') as stream:digest=hashlib.file_digest(stream,'sha256').hexdigest()
 print(json.dumps(dict(node=node,active_task_pids=active,source_exists=source.exists(),
  manifest={key:manifest[key] for key in ('original_revision','extension_sha256','host_extension_rebuilt') if key in manifest},
- actual_extension_sha256=digest,transfer_files=[info(stage/name) for name in ('abef_copy6263_node1218.py','sparse-source.tar.gz','sparse-source.tar.gz.part','received-source.tar.gz','received-source.tar.gz.part')],
- bundle_receipt=read(stage/'bundle-receipt.json'),install_receipt=read(stage/'snapshot-install-complete.json'),
+ actual_extension_sha256=digest,transfer_files=[info(stage/name) for name in ('abef_copy6263_node1218.py','abef_copy6263_node1218_v2.py','sparse-source.tar.gz','sparse-source-v2.tar.gz','received-source.tar.gz','received-source-v2.tar.gz')],
+ bundle_receipt=read(stage/'bundle-receipt-v2.json'),install_receipt=read(stage/'snapshot-install-complete-v2.json'),
  recipe_exists=(batch/'ep16/recipe').is_dir(),case_exists=(root/'sentinel-16p-bs256-pod3abef6263-1218-tokenmajor-perf-mte').exists(),
  preflight_logs=len(list((batch/'ep16').glob('device-preflight-node*.log'))),new_npu_tests=0)),flush=True)
 '''
@@ -48,14 +48,14 @@ def one(node):
  return rows[0]
 with cf.ThreadPoolExecutor(max_workers=3) as pool:nodes=list(pool.map(one,[59,62,63]))
 logs=[]
-for name in ('source-pack.log','install-node62.log','install-node63.log'):
+for name in ('source-pack.log','install-node62.log','install-node63.log','source-pack-v2.log','install-v2-node62.log','install-v2-node63.log'):
  path=stage/name
  if not path.is_file():continue
  errors=[line.strip()[:300] for line in path.read_text(errors='replace').splitlines() if line.strip().startswith(('AssertionError:','FileNotFoundError:','PermissionError:','RuntimeError:','SyntaxError:','OSError:'))]
  logs.append(dict(name=name,terminal_errors=errors[-4:]))
 print(json.dumps(dict(stage='ABEF_6263_SAVED_DEPLOY_STATUS',nodes=nodes,logs=logs,
  relay_archive_exists=(stage/'sparse-source.tar.gz').is_file(),relay_partial_exists=(stage/'sparse-source.tar.gz.part').exists(),
- copy_complete_exists=(stage/'copy-complete.json').is_file(),new_npu_tests=0,processes_stopped=0)),flush=True)
+ copy_complete_exists=(stage/'copy-complete-v2.json').is_file(),new_npu_tests=0,processes_stopped=0)),flush=True)
 '''
 
 

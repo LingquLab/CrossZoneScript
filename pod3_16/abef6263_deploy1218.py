@@ -17,17 +17,17 @@ def copy_snapshot():
     program = 'import concurrent.futures as cf,hashlib,json,pathlib,shlex,subprocess as sp\n'
     program += 'opts=' + repr(deploy.experiment.OPTS) + '\nhelper_source=' + repr(helper) + '\n'
     program += '''stage=pathlib.Path('/home/cyj/combine32-compare/pod3abef6263-1218/transfer');stage.mkdir(parents=True,exist_ok=True)
-helper=stage/'abef_copy6263_node1218.py'
+helper=stage/'abef_copy6263_node1218_v2.py'
 def send_helper(node):
  code='import pathlib,sys;p=pathlib.Path('+repr(str(helper))+');p.parent.mkdir(parents=True,exist_ok=True);s=sys.stdin.read();assert not p.exists() or p.read_text()==s;p.write_text(s)'
  result=sp.run(['ssh',*opts,'root@7.248.102.'+str(node),'python3 -c '+shlex.quote(code)],input=helper_source,capture_output=True,text=True,timeout=40)
  assert result.returncode==0,'SPARSE_COPY_HELPER_TRANSFER_FAILED'
 send_helper(59)
 result=sp.run(['ssh',*opts,'root@7.248.102.59',shlex.join(['python3',str(helper),'--node','59','--pack'])],stdin=sp.DEVNULL,capture_output=True,text=True,timeout=180)
-(stage/'source-pack.log').write_text(result.stdout+'\\n'+result.stderr)
+(stage/'source-pack-v2.log').write_text(result.stdout+'\\n'+result.stderr)
 rows=[json.loads(line) for line in result.stdout.splitlines() if line.startswith('{')]
 assert result.returncode==0 and len(rows)==1,'SPARSE_SOURCE_PACK_FAILED'
-bundle=rows[0];archive=stage/'sparse-source.tar.gz'
+bundle=rows[0];archive=stage/'sparse-source-v2.tar.gz'
 if archive.exists():
  with archive.open('rb') as stream:assert hashlib.file_digest(stream,'sha256').hexdigest()==bundle['sha256']
 else:
@@ -41,13 +41,13 @@ def one(node):
  send_helper(node)
  with archive.open('rb') as stream:
   result=sp.run(['ssh',*opts,'root@7.248.102.'+str(node),shlex.join(['python3',str(helper),'--node',str(node),'--install-sha',bundle['sha256']])],stdin=stream,capture_output=True,text=True,timeout=240)
- (stage/('install-node'+str(node)+'.log')).write_text(result.stdout+'\\n'+result.stderr)
+ (stage/('install-v2-node'+str(node)+'.log')).write_text(result.stdout+'\\n'+result.stderr)
  rows=[json.loads(line) for line in result.stdout.splitlines() if line.startswith('{')]
  assert result.returncode==0 and len(rows)==1,'SPARSE_SNAPSHOT_INSTALL_FAILED'
  return rows[0]
 with cf.ThreadPoolExecutor(max_workers=2) as pool:nodes=list(pool.map(one,[62,63]))
 receipt=dict(stage='ABEF_6263_SNAPSHOT_COPY_COMPLETE',nodes=nodes,bundle=bundle,new_npu_tests=0,processes_stopped=0)
-(stage/'copy-complete.json').write_text(json.dumps(receipt,indent=2))
+(stage/'copy-complete-v2.json').write_text(json.dumps(receipt,indent=2))
 print(json.dumps(receipt,separators=(',',':')),flush=True)
 '''
     code, rows = deploy.experiment.driver.relay('python3 -c ' + shlex.quote('import sys;exec(sys.stdin.read())'),
