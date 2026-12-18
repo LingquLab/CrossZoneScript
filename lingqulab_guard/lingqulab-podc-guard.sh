@@ -8,6 +8,7 @@ LINES="${2:-20}"
 DRY_RUN="${DRY_RUN:-0}"
 POLL_INTERVAL="${POLL_INTERVAL:-3}"
 GRACE_HITS="${GRACE_HITS:-2}"
+IDLE_AUTO_STOP_SECONDS="${IDLE_AUTO_STOP_SECONDS:-1800}"
 REMOTE_SCRIPT="/usr/local/sbin/lingqulab-npu-guard.sh"
 HOSTS=(7.248.102.57 7.248.102.58 7.248.102.59 7.248.102.60 7.248.102.61 7.248.102.62 7.248.102.63 7.248.102.64)
 SSH_OPTS=(-q -T -o BatchMode=yes -o UpdateHostKeys=no -o ConnectTimeout=8)
@@ -26,7 +27,7 @@ trap 'rm -rf "$tmpdir"' EXIT
 for h in "${HOSTS[@]}"; do
   (
     if [[ "$ACTION" == "start" ]]; then
-      out=$(ssh "${SSH_OPTS[@]}" "root@${h}" "DRY_RUN=${DRY_RUN} POLL_INTERVAL=${POLL_INTERVAL} GRACE_HITS=${GRACE_HITS} ${REMOTE_SCRIPT} start" 2>&1 || true)
+      out=$(ssh "${SSH_OPTS[@]}" "root@${h}" "DRY_RUN=${DRY_RUN} POLL_INTERVAL=${POLL_INTERVAL} GRACE_HITS=${GRACE_HITS} IDLE_AUTO_STOP_SECONDS=${IDLE_AUTO_STOP_SECONDS} ${REMOTE_SCRIPT} start" 2>&1 || true)
     elif [[ "$ACTION" == "logs" ]]; then
       out=$(ssh "${SSH_OPTS[@]}" "root@${h}" "${REMOTE_SCRIPT} logs ${LINES}" 2>&1 || true)
     else

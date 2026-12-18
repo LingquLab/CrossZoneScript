@@ -8,6 +8,7 @@ TAG_VAL="${LINGQULAB_TAG_VAL:-lingquLab}"
 POLL_INTERVAL="${POLL_INTERVAL:-3}"
 GRACE_HITS="${GRACE_HITS:-2}"
 SIGTERM_WAIT="${SIGTERM_WAIT:-3}"
+IDLE_AUTO_STOP_SECONDS="${IDLE_AUTO_STOP_SECONDS:-1800}"
 DRY_RUN="${DRY_RUN:-0}"
 
 LOCK_FILE="/run/lingqulab-npu-guard.lock"
@@ -16,7 +17,7 @@ LOG_FILE="/dev/shm/lingqulab-npu-guard.log"
 MAX_LOG_BYTES=$((5 * 1024 * 1024))
 
 run_guard() {
-  exec python3 -B - "$TAG_KEY" "$TAG_VAL" "$POLL_INTERVAL" "$GRACE_HITS" "$SIGTERM_WAIT" "$DRY_RUN" "$LOCK_FILE" "$PID_FILE" "$LOG_FILE" "$MAX_LOG_BYTES" <<'PY'
+  exec python3 -B - "$TAG_KEY" "$TAG_VAL" "$POLL_INTERVAL" "$GRACE_HITS" "$SIGTERM_WAIT" "$DRY_RUN" "$LOCK_FILE" "$PID_FILE" "$LOG_FILE" "$MAX_LOG_BYTES" "$IDLE_AUTO_STOP_SECONDS" <<'PY'
 import datetime
 import fcntl
 import json
@@ -34,6 +35,7 @@ SIGTERM_WAIT = max(0.5, float(sys.argv[5]))
 DRY_RUN = sys.argv[6] == "1"
 LOCK_FILE, PID_FILE, LOG_FILE = sys.argv[7], sys.argv[8], sys.argv[9]
 MAX_LOG_BYTES = int(sys.argv[10])
+IDLE_AUTO_STOP_SECONDS = max(0.0, float(sys.argv[11]))
 
 EXPECTED_ENV = (TAG_KEY + "=" + TAG_VAL).encode("utf-8")
 HOSTNAME = socket.gethostname()
@@ -116,9 +118,7 @@ def has_tag_in_environ(pid):
         return False
 
 
-def is_whitelisted(pid):
-    if is_system_exempt(pid):
-        return True
+def has_whitelisted_tag(pid):
     cur = pid
     for _ in range(6):
         if has_tag_in_environ(cur):
@@ -130,13 +130,19 @@ def is_whitelisted(pid):
     return False
 
 
+def is_whitelisted(pid):
+    if is_system_exempt(pid):
+        return True
+    return has_whitelisted_tag(pid)
+
+
 def list_npu_processes():
     try:
         p = subprocess.run(["npu-smi", "info"], capture_output=True, text=True, timeout=15)
         if p.returncode != 0:
-            return []
+            return {}
     except Exception:
-        return []
+        return {}
     found = {}
     in_proc = False
     for ln in p.stdout.splitlines():
@@ -209,19 +215,25 @@ log_event(
     tag="{}={}".format(TAG_KEY, TAG_VAL),
     poll_interval=POLL_INTERVAL,
     grace_hits=GRACE_HITS,
+    idle_auto_stop_seconds=IDLE_AUTO_STOP_SECONDS,
     dry_run=DRY_RUN,
 )
 
 strikes = {}
+last_whitelisted_seen = time.monotonic()
 try:
     while running:
         procs = list_npu_processes()
         active_keys = set()
+        seen_whitelisted_job = False
         for pid, info in procs.items():
             _, start_time = proc_stat_fields(pid)
             if not start_time:
                 continue
-            if is_whitelisted(pid):
+            if is_system_exempt(pid):
+                continue
+            if has_whitelisted_tag(pid):
+                seen_whitelisted_job = True
                 continue
             key = (pid, start_time)
             active_keys.add(key)
@@ -232,6 +244,17 @@ try:
         for k in list(strikes.keys()):
             if k not in active_keys:
                 strikes.pop(k, None)
+        now_mono = time.monotonic()
+        if seen_whitelisted_job:
+            last_whitelisted_seen = now_mono
+        elif IDLE_AUTO_STOP_SECONDS > 0 and (now_mono - last_whitelisted_seen) >= IDLE_AUTO_STOP_SECONDS:
+            log_event(
+                "guard_auto_stopped_idle",
+                pid=os.getpid(),
+                idle_seconds=round(now_mono - last_whitelisted_seen, 1),
+                limit_seconds=IDLE_AUTO_STOP_SECONDS,
+            )
+            break
         end_sleep = time.monotonic() + POLL_INTERVAL
         while running and time.monotonic() < end_sleep:
             time.sleep(min(0.5, max(0.05, end_sleep - time.monotonic())))
@@ -269,7 +292,7 @@ case "$cmd" in
     nohup "$0" run >/dev/null 2>&1 </dev/null &
     sleep 0.6
     if pid=$(is_running); then
-      echo "STARTED pid=$pid tag=${TAG_KEY}=${TAG_VAL} dry_run=${DRY_RUN} log=${LOG_FILE}"
+      echo "STARTED pid=$pid tag=${TAG_KEY}=${TAG_VAL} idle_auto_stop=${IDLE_AUTO_STOP_SECONDS}s dry_run=${DRY_RUN} log=${LOG_FILE}"
       exit 0
     fi
     echo "START_FAILED" >&2
