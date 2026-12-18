@@ -1,6 +1,6 @@
 # EP16 push-only AEEA
 
-比较 A 密集 slot-major 与 E 稀疏 token-major、按 token 轮转 slot。继续使用已经准备好的 `433b607cfbc9563b37839cf27f98e1d993003941` 稀疏 push-only 快照、Host 扩展和工作目录；不修改产品 kernel。此配方只提供性能测试，尚未运行新的 NPU 用例。
+比较 A 密集 slot-major 与 E 稀疏 token-major、按 token 轮转 slot。继续使用已经准备好的 `433b607cfbc9563b37839cf27f98e1d993003941` 稀疏 push-only 快照、Host 扩展和工作目录；不修改产品 kernel。已在 pod3 的 58/59 完成一批性能用例，A/E P50 为 56.172/55.948μs，结果及恢复范围见下文。
 
 | 模式 | metadata 低 24 位目标行 |
 | --- | --- |
@@ -50,3 +50,11 @@ python pod3_16/test_rotate_aeea1218.py -v
 ```
 
 验证轮转映射无重叠且不跨 token、Shared/空洞边界、固定发送 rank 到接收 rank 的低 16 位取值数 A=12/E=8、AEEA 调度及配对统计、错误记录拒绝、AEEA 和原 ABBA 的结果导出。CPU 验证不启动 SSH 或 NPU。
+
+## 已完成的性能与保存结果恢复
+
+实际性能来自 `pod3-rotate-aeea-perf1218` iteration 2，测量实现仍为 `8cfbf4d5`。两台测试持有主机级 8 卡锁，64 次 rank payload 与 32 次 E 空洞检查通过，16 个 rank 各保存 160 轮。A/E 的 P50 为 56.172/55.948μs，P95 为 58.430/58.202μs；30 个块中 E 有 15 个更慢，配对 E−A 中位数为 +0.003251μs、均值为 −0.077233μs。本批没有观察到 E 持续更慢；不是独立进程重复或统计等效证明。
+
+原 Bridge 任务在用户切换目标时取消，随后核对发现两个节点均已 PASS，但控制器退出 1、完成标记缺失。`rotate_aeea_status1218.py` 只读检查后，使用 `rotate_aeea_recover1218.py` 重新校验已保存的全部记录、配方、二进制和偏移证明，补写恢复标记并导出；恢复任务没有启动或重跑 NPU 用例，原控制器失败状态保留。恢复仅适用于脚本中固定并经检查的这批结果，不作为新测试入口。
+
+产品仓库报告为 [combine-pushonly-rotate-aeea-2026-12-18.md](https://github.com/LingquLab/DeepGEMM-Ascend/blob/codex/megamoe-combine-sentinel-nosync-token-major/docs/megamoe/combine-pushonly-rotate-aeea-2026-12-18.md)，版本化结果为同目录 `results/2026-12-18-pod3-pushonly-rotate-aeea.json`。完整 rank 记录仍在绿区 `raw/perf-export01`，本次未采集 profiling。
