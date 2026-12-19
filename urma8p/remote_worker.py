@@ -303,6 +303,54 @@ if args['action'] == 'inspect_rootinfo_schema':
          shape_counts=[dict(shape=json.loads(k),count=v) for k,v in shapes.items()],examples=examples)
     raise SystemExit(0)
 
+if args['action'] == 'inspect_interrupted_case':
+    peer_bytes=int(args.get('peer_bytes',134217728)); tag=args['run_tag']
+    assert 0<peer_bytes<=134217728 and len(tag)<=40 and all(c.isalnum() or c=='-' for c in tag)
+    directory=root/('smoke-'+str(peer_bytes)+'-'+tag)
+    summary=directory/'summary.json'; ledger_path=directory/'processes.json'
+    ledger=json.loads(ledger_path.read_text()) if ledger_path.is_file() else {}
+    if ledger: assert ledger['revision']==revision and str(ledger['binary']).startswith(str(root)+'/build/tests/collectives/')
+    live=[]
+    for rank,pid in enumerate(ledger.get('pids',[])):
+        proc=Path('/proc')/str(pid); exists=proc.is_dir(); owned=False; state=None
+        if exists:
+            try:
+                argv=(proc/'cmdline').read_bytes().split(b'\0')
+                state=(proc/'stat').read_text().split(') ',1)[1].split()[0]
+                owned=bool(argv) and argv[0].decode(errors='replace')==ledger['binary'] and (proc/'fd/1').resolve()==directory/('rank'+str(rank)+'.log')
+            except (OSError,ValueError): pass
+        live.append(dict(rank=rank,pid=pid,exists=exists,state=state,owned_test_process=owned))
+    controllers=[]
+    for proc in Path('/proc').iterdir():
+        if not proc.name.isdigit(): continue
+        try:
+            raw=(proc/'cmdline').read_bytes()
+            if str(root).encode() not in raw or tag.encode() not in raw: continue
+            argv=raw.split(b'\0')
+            if len(argv)<3 or argv[1]!=b'-' or 'python' not in Path(argv[0].decode()).name: continue
+            request=json.loads(argv[2])
+            if request.get('root')==str(root) and request.get('run_tag')==tag and request.get('action') in ('run_smoke','run_wire_sample'):
+                controllers.append(int(proc.name))
+        except (OSError,ValueError,UnicodeError): pass
+    records=[]
+    for rank in range(8):
+        log=directory/('rank'+str(rank)+'.log'); parsed=[]; errors=[]
+        if log.is_file():
+            for line in log.read_text(errors='replace').splitlines():
+                try: value=json.loads(line)
+                except ValueError:
+                    if any(word in line.lower() for word in ('error','fail','invalid')): errors.append(line[:400])
+                    continue
+                if isinstance(value,dict) and value.get('rank')==rank: parsed.append(value)
+        records.append(dict(rank=rank,log_exists=log.is_file(),records=parsed,error_excerpt=errors[-3:]))
+    saved=json.loads(summary.read_text()) if summary.is_file() else None
+    if saved is not None: assert saved['revision']==revision
+    device=subprocess.run(['npu-smi','info'],capture_output=True,text=True,timeout=15)
+    emit(stage='interrupted_case_state',diagnostic_completed=True,run_tag=tag,directory_exists=directory.is_dir(),
+         summary_exists=summary.is_file(),saved_summary=saved,processes=live,controller_pids=controllers,rank_logs=records,
+         device_query_exit=device.returncode,idle_device_count=device.stdout.count('No running processes found in NPU') if device.returncode==0 else None)
+    raise SystemExit(0)
+
 if args['action'] == 'inspect_smoke':
     peer_bytes=int(args.get('peer_bytes',512))
     tag=args.get('run_tag','')
