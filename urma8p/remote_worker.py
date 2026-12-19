@@ -41,6 +41,35 @@ def execute(script, label, timeout):
         raise SystemExit(1)
     emit(stage=label, status='PASS', log=str(log))
 
+if args['action'] == 'inspect_topology_limits':
+    document=json.loads(Path('/etc/hccl_rootinfo.json').read_text())
+    topology=Path(document['topo_file_path'])
+    assert topology.is_absolute() and topology.is_file() and topology.stat().st_size<1048576
+    topo=json.loads(topology.read_text())
+    edge_shapes={}; neighbors={i:set() for i in range(8)}; port_counts={}; limits=[]
+    def visit(value,path='$'):
+        if isinstance(value,dict):
+            if 'local_a' in value and 'local_b' in value:
+                a=int(value['local_a']); b=int(value['local_b'])
+                shape=json.dumps(sorted(value.keys()))
+                edge_shapes[shape]=edge_shapes.get(shape,0)+1
+                if a in neighbors and b in neighbors and a!=b:
+                    neighbors[a].add(b); neighbors[b].add(a)
+                    for key in ('local_a_ports','local_b_ports'):
+                        n=len(value.get(key,[])); port_counts[n]=port_counts.get(n,0)+1
+            for key,child in value.items():
+                if any(word in key.lower() for word in ('bandwidth','speed','rate')) and isinstance(child,(int,float)) and len(limits)<32:
+                    limits.append(dict(path=path+'.'+key,value=child))
+                visit(child,path+'.'+key)
+        elif isinstance(value,list):
+            for i,child in enumerate(value): visit(child,path+'['+str(i)+']')
+    visit(topo)
+    emit(stage='topology_limits',diagnostic_completed=True,topology_path=str(topology),
+         edge_shapes=[dict(keys=json.loads(key),count=count) for key,count in edge_shapes.items()],
+         neighbor_counts=[dict(local_id=i,neighbors=len(peers)) for i,peers in neighbors.items()],
+         endpoint_port_count_histogram=port_counts,numeric_bandwidth_fields=limits)
+    raise SystemExit(0)
+
 if args['action'] == 'inspect_rootinfo_address_types':
     import re
     path=Path(os.environ.get('TILEXR_UDMA_ROOTINFO_PATH','/etc/hccl_rootinfo.json'))
@@ -90,7 +119,9 @@ if args['action'] == 'inspect_rootinfo_schema':
 
 if args['action'] == 'inspect_smoke':
     peer_bytes=int(args.get('peer_bytes',512))
-    report=root/('smoke-'+str(peer_bytes))/'summary.json'
+    tag=args.get('run_tag','')
+    assert not tag or (len(tag)<=40 and all(c.isalnum() or c=='-' for c in tag))
+    report=root/('smoke-'+str(peer_bytes)+('-'+tag if tag else ''))/'summary.json'
     if report.exists():
         value=json.loads(report.read_text())
         emit(stage='saved_candidate_smoke',diagnostic_completed=True,report_exists=True,
@@ -128,7 +159,11 @@ if args['action'] == 'run_smoke':
     run_seconds=int(args.get('run_seconds',120))
     assert checks==8 and 0<=warmup<=10 and 1<=iterations<=30 and 1<=batches<=3
     assert 120<=run_seconds<=300
-    run_dir=root/('smoke-'+str(peer_bytes))
+    chunk_kib=int(args.get('chunk_kib',64)); payload_batch=int(args.get('payload_batch',16))
+    assert 1<=chunk_kib<=65535 and 1<=payload_batch<=128
+    tag=args.get('run_tag','')
+    assert not tag or (len(tag)<=40 and all(c.isalnum() or c=='-' for c in tag))
+    run_dir=root/('smoke-'+str(peer_bytes)+('-'+tag if tag else ''))
     run_dir.mkdir()
     (run_dir/'qualification-reuse.json').write_text(json.dumps(dict(record=str(qualification),binary_sha256=q['binary_sha256'],successful_sizes=8)))
     env=dict(os.environ)
@@ -137,8 +172,8 @@ if args['action'] == 'run_smoke':
                cann/'lib64',cann/'aarch64-linux/lib64',Path('/usr/local/Ascend/driver/lib64/driver'),
                Path('/usr/local/Ascend/driver/lib64/common')]
     env['LD_LIBRARY_PATH']=':'.join(str(p) for p in libraries)+':'+env.get('LD_LIBRARY_PATH','')
-    env.update(TILEXR_KERNEL_VARIANT='urma_fullmesh8',TILEXR_FULLMESH8_CHUNK_KIB='64',
-               TILEXR_FULLMESH8_BATCH='16',TILEXR_ENABLE_UDMA='1',TILEXR_ENABLE_CREDIT_IPC='1',
+    env.update(TILEXR_KERNEL_VARIANT='urma_fullmesh8',TILEXR_FULLMESH8_CHUNK_KIB=str(chunk_kib),
+               TILEXR_FULLMESH8_BATCH=str(payload_batch),TILEXR_ENABLE_UDMA='1',TILEXR_ENABLE_CREDIT_IPC='1',
                TILEXR_ENABLE_SDMA='1',TILEXR_UDMA_SHARED_QP_COUNT='39',TILEXR_UDMA_SHARED_QP_SIX_PORT_COUNT='16',
                ASCEND_RT_VISIBLE_DEVICES='0,1,2,3,4,5,6,7',ASCEND_GLOBAL_LOG_LEVEL='3',
                ASCEND_PROCESS_LOG_PATH=str(run_dir/'plog'))
@@ -184,7 +219,7 @@ if args['action'] == 'run_smoke':
         if not valid:
             selected=[line[:500] for line in text.splitlines() if any(t in line.lower() for t in ('error','fail','not support','invalid'))]
             errors.append(dict(rank=rank,excerpts=selected[-4:]))
-    report=dict(revision=revision,peer_bytes=peer_bytes,outcome=outcome,ranks=rows,errors=errors)
+    report=dict(revision=revision,peer_bytes=peer_bytes,chunk_kib=chunk_kib,payload_batch=payload_batch,outcome=outcome,ranks=rows,errors=errors)
     (run_dir/'summary.json').write_text(json.dumps(report,indent=2))
     emit(stage='candidate_smoke',status='PASS' if all(r['validated'] for r in rows) else 'FAIL',
          peer_bytes=peer_bytes,ranks=rows,errors=errors,report=str(run_dir/'summary.json'))
