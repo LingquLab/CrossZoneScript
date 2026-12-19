@@ -1,6 +1,7 @@
 """Build the evidence-only Host revision and reproduce one diagnostic epoch."""
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+import argparse
 import json
 import sys
 import uuid
@@ -10,14 +11,22 @@ import combine_ep16_correctness as runner
 import combine_ep16_wait as occupancy
 
 def main():
-    if prepare.main():
-        return 1
+    parser=argparse.ArgumentParser()
+    parser.add_argument('--args-file',type=Path,required=True)
+    args=json.loads(parser.parse_args().args_file.read_text(encoding='utf-8'))
+    if not args.get('prepared'):
+        if prepare.main():
+            return 1
     prepared=json.loads(Path('combine-6364-trace-prepared.json').read_text(encoding='utf-8'))
+    assert prepared['status']=='PASS' and prepared['revision']==args['revision']
     hosts=('7.248.102.63','7.248.102.64')
     with ThreadPoolExecutor(max_workers=2) as pool:
         states=list(pool.map(occupancy.wait_host,hosts))
     if not all(item.get('safe_to_use') for item in states):
-        print(json.dumps({'status':'BLOCKED','reason':'DEVICES_OCCUPIED'}),file=sys.stderr)
+        Path('combine-6364-occupied-evidence.json').write_text(json.dumps(states,indent=2),encoding='utf-8')
+        print(json.dumps({'status':'BLOCKED','reason':'DEVICES_OCCUPIED',
+                          'hosts':[{'host':item['host'],'status':item.get('status'),
+                                    'busy_processes':item.get('busy_processes',[])} for item in states]}),file=sys.stderr)
         return 1
     build=prepared['builds'][0]
     target=baseline.TARGET
