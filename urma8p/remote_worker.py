@@ -561,9 +561,29 @@ if args['action'] in ('run_smoke','run_wire_sample'):
         command=[str(binary),str(rank),str(peer_bytes),str(checks),str(warmup),str(iterations),str(batches)]
         processes.append(subprocess.Popen(command,stdout=log,stderr=subprocess.STDOUT,env=env,start_new_session=True))
         (run_dir/'processes.json').write_text(json.dumps(dict(revision=revision,binary=str(binary),pids=[p.pid for p in processes],comm_id=env['TILEXR_COMM_ID'])))
-    deadline=time.monotonic()+run_seconds
+    occupancy=[]
+    next_occupancy=0.0
+    def sample_occupancy():
+        try:
+            query=subprocess.run(['npu-smi','info'],capture_output=True,text=True,timeout=8)
+            entries=[]
+            for line in query.stdout.splitlines():
+                columns=[part.strip() for part in line.split('|')[1:-1]]
+                if len(columns)<4 or not columns[0].isdigit() or not columns[1].isdigit(): continue
+                pid=int(columns[-1]) if columns[-1].isdigit() else int(columns[1])
+                entries.append(dict(device=int(columns[0]),pid=pid,owned=pid in {p.pid for p in processes}))
+            occupancy.append(dict(seconds=round(time.monotonic()-started,3),query_exit=query.returncode,
+                idle_count=query.stdout.count('No running processes found in NPU') if query.returncode==0 else None,
+                processes=entries))
+        except subprocess.TimeoutExpired:
+            occupancy.append(dict(seconds=round(time.monotonic()-started,3),query_exit=None,indeterminate=True))
+        (run_dir/'occupancy-samples.json').write_text(json.dumps(occupancy,indent=2))
+    started=time.monotonic()
+    deadline=started+run_seconds
     outcome='EXITED'
     while any(p.poll() is None for p in processes) or any(s['process'].poll() is None for s in samplers):
+        if args.get('watch_occupancy',False) and time.monotonic()>=next_occupancy:
+            sample_occupancy(); next_occupancy=time.monotonic()+5.0
         if any(p.poll() not in (None,0) for p in processes):
             outcome='FAILED'; break
         if time.monotonic()>deadline:
@@ -630,10 +650,10 @@ if args['action'] in ('run_smoke','run_wire_sample'):
     wire_valid=not wire or (len(wire_rows)==len(sample_targets) and all(r['query_exit']==0 and r['active_window'] and
                set(r['values'])=={'TX','RX'} for r in wire_rows))
     report=dict(revision=revision,peer_bytes=peer_bytes,operator_mode=operator_mode,weights=weights,chunk_kib=chunk_kib,payload_batch=payload_batch,wait_iterations=wait_iterations,outcome=outcome,ranks=rows,errors=errors,
-                sampled=wire,wire_valid=wire_valid,wire_rows=wire_rows)
+                sampled=wire,wire_valid=wire_valid,wire_rows=wire_rows,occupancy_samples=occupancy)
     (run_dir/'summary.json').write_text(json.dumps(report,indent=2))
     emit(stage='candidate_smoke',status='PASS' if all(r['validated'] for r in rows) and wire_valid else 'FAIL',
-         peer_bytes=peer_bytes,operator_mode=operator_mode,weights=weights,ranks=rows,errors=errors,sampled=wire,wire_valid=wire_valid,wire_rows=wire_rows,report=str(run_dir/'summary.json'))
+         peer_bytes=peer_bytes,operator_mode=operator_mode,weights=weights,ranks=rows,errors=errors,sampled=wire,wire_valid=wire_valid,wire_rows=wire_rows,occupancy_samples=occupancy,report=str(run_dir/'summary.json'))
     if not all(r['validated'] for r in rows) or not wire_valid: raise SystemExit(1)
     raise SystemExit(0)
 
