@@ -303,6 +303,41 @@ if args['action'] == 'inspect_rootinfo_schema':
          shape_counts=[dict(shape=json.loads(k),count=v) for k,v in shapes.items()],examples=examples)
     raise SystemExit(0)
 
+if args['action'] == 'query_aiv_capacity':
+    code = """import ctypes,json
+from pathlib import Path
+base=Path('/usr/local/Ascend/ascend-toolkit/latest/lib64')
+library=base/'libascendcl.so'
+assert library.is_file()
+acl=ctypes.CDLL(str(library))
+acl.aclInit.argtypes=[ctypes.c_char_p]; acl.aclInit.restype=ctypes.c_int
+acl.aclrtGetDeviceInfo.argtypes=[ctypes.c_uint32,ctypes.c_int,ctypes.POINTER(ctypes.c_int64)]
+acl.aclrtGetDeviceInfo.restype=ctypes.c_int
+acl.aclFinalize.argtypes=[]; acl.aclFinalize.restype=ctypes.c_int
+init=acl.aclInit(None)
+assert init==0, 'aclInit failed: '+str(init)
+rows=[]
+for device in range(8):
+ row={'device':device}
+ for name,attr in [('vector',201),('cube',102),('aicore',101)]:
+  value=ctypes.c_int64(-1); result=acl.aclrtGetDeviceInfo(device,attr,ctypes.byref(value))
+  row[name]={'return_code':result,'count':value.value}
+ rows.append(row)
+finalize=acl.aclFinalize()
+print(json.dumps({'devices':rows,'finalize_return':finalize}))
+"""
+    env=dict(os.environ)
+    env['LD_LIBRARY_PATH']='/usr/local/Ascend/ascend-toolkit/latest/lib64:/usr/local/Ascend/driver/lib64/driver:/usr/local/Ascend/driver/lib64/common:'+env.get('LD_LIBRARY_PATH','')
+    result=subprocess.run([sys.executable,'-c',code],env=env,capture_output=True,text=True,timeout=25)
+    values=[]
+    for line in result.stdout.splitlines():
+        try: value=json.loads(line)
+        except ValueError: continue
+        if isinstance(value,dict) and 'devices' in value: values.append(value)
+    emit(stage='aiv_capacity',diagnostic_completed=result.returncode==0,exit_code=result.returncode,observations=values,error_excerpt=result.stderr[-700:] if result.returncode else '')
+    assert result.returncode==0 and len(values)==1
+    raise SystemExit(0)
+
 if args['action'] == 'inspect_aiv_capacity_api':
     base=Path('/usr/local/Ascend/ascend-toolkit/latest/include/acl')
     matches=[]
