@@ -16,7 +16,8 @@ assert root.name == 'urma8p-' + revision[:12] and root.parent.name == 'clock'
 
 approved_jobs={
     '5a55207d-e8dd-4581-b653-43a93bb43019':('hyperinstance-p68sn-00008','dac49f53-2113-4b84-ab02-406174732619'),
-    '738a007a-b3ad-4b23-99a3-18e2ae06ef1f':('hyperinstance-nt6kz-00001','e4a53840-118f-4914-9d19-7475ec500a23')}
+    '738a007a-b3ad-4b23-99a3-18e2ae06ef1f':('hyperinstance-nt6kz-00001','e4a53840-118f-4914-9d19-7475ec500a23'),
+    'b842e680-85cf-4dcd-84e1-1d6e514f605f':('hyperinstance-74whb-00003','3ebfaddc-a148-426e-8783-08d4637690de')}
 if args.get('job_id'):
     import platform
     assert args['job_id'] in approved_jobs
@@ -476,7 +477,7 @@ if args['action']=='reuse_existing_build':
 
 if args['action']=='restore_test_executable_modes':
     import stat
-    assert args.get('job_id')=='738a007a-b3ad-4b23-99a3-18e2ae06ef1f'
+    assert args.get('job_id') in approved_jobs
     manifest=json.loads((root/'build-manifest.json').read_text())
     assert manifest['revision']==revision
     paths={item['path']:item['sha256'] for item in manifest['artifacts']}

@@ -21,7 +21,7 @@ if key.is_dir():
 assert key.is_file()
 endpoint = 'root@csbjupyter.siye.cn-north-12g.console-his.huaweicloud.com'
 ssh_port=int(args.get('ssh_port',32682))
-assert ssh_port in (32682,32532,31587)
+assert ssh_port in (32682,32532,31587,30851)
 ssh = ['ssh', '-T', '-o', 'BatchMode=yes', '-o', 'IdentitiesOnly=yes', '-o', 'StrictHostKeyChecking=yes',
        '-o', 'ConnectTimeout=10', '-i', str(key), '-p', str(ssh_port), endpoint]
 remote_root = '/home/ma-user/modelarts/user-job-dir/clock/urma8p-' + revision[:12]
