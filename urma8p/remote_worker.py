@@ -105,12 +105,16 @@ if args['action'] == 'run_smoke':
     import re
     import socket
     import time
-    qualification=root/'qualification-fixed-timeout/attempt.json'
-    evidence=(root/'hccl-qualification-fixed.log').read_text(errors='replace')
+    # 同一主机、设备子集和 CANN 的资格记录跨候选提交复用，不重新运行 HCCL。
+    qualified_root=root.parent/'urma8p-270faf0ea44a'
+    qualification=qualified_root/'qualification-fixed-timeout/attempt.json'
+    evidence=(qualified_root/'hccl-qualification-fixed.log').read_text(errors='replace')
     successful=[line for line in evidence.splitlines() if re.match(r'^\s*[0-9]+\s*\|.*\|\s*success\s*$',line)]
     assert len(successful)==8 and 'HcclGetRootInfo failed' not in evidence, 'Qualification output not verified'
-    q=json.loads(qualification.read_text()); q['state']='OUTPUT_VERIFIED'; q['successful_sizes']=8
-    qualification.write_text(json.dumps(q,indent=2))
+    q=json.loads(qualification.read_text())
+    assert q['state']=='OUTPUT_VERIFIED' and q['successful_sizes']==8
+    assert hashlib.sha256(Path(q['binary']).read_bytes()).hexdigest()==q['binary_sha256']
+    assert Path('/usr/local/Ascend/ascend-toolkit/latest').resolve().name=='cann-9.2.2'
     manifest=json.loads((root/'build-manifest.json').read_text())
     assert manifest['revision']==revision
     for item in manifest['artifacts']:
@@ -121,6 +125,7 @@ if args['action'] == 'run_smoke':
     assert 0<peer_bytes<=8388608 and peer_bytes%4==0
     run_dir=root/('smoke-'+str(peer_bytes))
     run_dir.mkdir()
+    (run_dir/'qualification-reuse.json').write_text(json.dumps(dict(record=str(qualification),binary_sha256=q['binary_sha256'],successful_sizes=8)))
     env=dict(os.environ)
     cann=Path('/usr/local/Ascend/ascend-toolkit/latest').resolve()
     libraries=[root/'build/src/collectives',root/'build/src/comm',root/'build/src/diagnostics',
