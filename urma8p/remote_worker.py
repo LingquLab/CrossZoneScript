@@ -540,7 +540,7 @@ if args['action'] in ('run_smoke','run_wire_sample'):
     wait_iterations=int(args.get('wait_iterations',100000000))
     assert 1<=wait_iterations<=100000000
     env['TILEXR_HYBRID8_WAIT_ITERATIONS']=str(wait_iterations)
-    if operator_mode=='hybrid': env['TILEXR_KERNEL_VARIANT']='urma_fullmesh_clos8' 
+    if operator_mode=='hybrid': env['TILEXR_KERNEL_VARIANT']='urma_fullmesh_clos8'
     binary=root/'build/tests/collectives'/operators[operator_mode][0]
     assert binary.is_file()
     processes=[]; handles=[]; samplers=[]; sample_started=False
