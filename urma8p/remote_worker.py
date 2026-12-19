@@ -41,6 +41,22 @@ def execute(script, label, timeout):
         raise SystemExit(1)
     emit(stage=label, status='PASS', log=str(log))
 
+if args['action'] == 'inspect_hccl_failure':
+    log = root/'hccl-qualification.log'
+    text = log.read_text(errors='replace') if log.exists() else ''
+    lines = [line[:700] for line in text.splitlines() if any(t in line.lower() for t in
+             ('hcclgetrootinfo','error','failed','ret=','ret =','rank','success'))]
+    attempt = root/'qualification/attempt.json'
+    if attempt.exists() and 'HcclGetRootInfo failed' in text:
+        record = json.loads(attempt.read_text())
+        record['state']='OUTPUT_CHECK_FAILED'
+        record['reason']='HcclGetRootInfo failed despite zero process exit'
+        attempt.write_text(json.dumps(record,indent=2))
+    emit(stage='hccl_saved_failure', diagnostic_completed=True, relevant_output=lines[:16],
+         qualification_state=json.loads(attempt.read_text()).get('state') if attempt.exists() else 'missing',
+         operator_executed=False)
+    raise SystemExit(0)
+
 if args['action'] == 'qualify_hccl':
     import shutil
     qualification = root/'qualification'
