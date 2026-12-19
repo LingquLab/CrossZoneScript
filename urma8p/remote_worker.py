@@ -14,11 +14,15 @@ root = Path(args['root'])
 revision = args['revision']
 assert root.name == 'urma8p-' + revision[:12] and root.parent.name == 'clock'
 
+approved_jobs={
+    '5a55207d-e8dd-4581-b653-43a93bb43019':('hyperinstance-p68sn-00008','dac49f53-2113-4b84-ab02-406174732619'),
+    '738a007a-b3ad-4b23-99a3-18e2ae06ef1f':('hyperinstance-nt6kz-00001','e4a53840-118f-4914-9d19-7475ec500a23')}
 if args.get('job_id'):
     import platform
-    assert args['job_id']=='5a55207d-e8dd-4581-b653-43a93bb43019'
-    assert platform.node()=='hyperinstance-p68sn-00008'
-    assert Path('/proc/sys/kernel/random/boot_id').read_text().strip()=='dac49f53-2113-4b84-ab02-406174732619'
+    assert args['job_id'] in approved_jobs
+    expected_host,expected_boot=approved_jobs[args['job_id']]
+    assert platform.node()==expected_host
+    assert Path('/proc/sys/kernel/random/boot_id').read_text().strip()==expected_boot
 
 def emit(**fields):
     print(json.dumps(dict(task='urma8p', revision=revision, **fields), ensure_ascii=False), flush=True)
@@ -457,10 +461,23 @@ if args['action'] == 'inspect_smoke':
         emit(stage='saved_candidate_smoke',diagnostic_completed=True,report_exists=False)
     raise SystemExit(0)
 
+if args['action']=='reuse_existing_build':
+    assert args.get('job_id') in approved_jobs
+    import platform
+    assert platform.machine()=='aarch64' and Path('/usr/local/Ascend/ascend-toolkit/latest').resolve().name=='cann-9.2.2'
+    manifest=json.loads((root/'build-manifest.json').read_text())
+    assert manifest['revision']==revision and manifest['source_archive_sha256']==args['archive_sha256']
+    assert hashlib.sha256((root/'candidate.tar.gz').read_bytes()).hexdigest()==args['archive_sha256']
+    for item in manifest['artifacts']:
+        assert hashlib.sha256(Path(item['path']).read_bytes()).hexdigest()==item['sha256']
+    emit(stage='existing_build_reuse',status='PASS',original_build_job=manifest.get('job_id'),
+         validation_job=args['job_id'],artifact_count=len(manifest['artifacts']),manifest=str(root/'build-manifest.json'))
+    raise SystemExit(0)
+
 def verify_new_job_qualification():
     import platform
-    assert args.get('job_id')=='5a55207d-e8dd-4581-b653-43a93bb43019'
-    record=json.loads((root/'qualification-job-5a55207d/attempt.json').read_text())
+    assert args.get('job_id') in approved_jobs
+    record=json.loads((root/('qualification-job-'+args['job_id'][:8])/'attempt.json').read_text())
     assert record['state']=='OUTPUT_VERIFIED' and record['successful_sizes']==8
     identity=record['identity']
     assert identity['job_id']==args['job_id'] and identity['hostname']==platform.node()
@@ -479,7 +496,7 @@ if args['action']=='run_port_screen':
     verify_new_job_qualification()
     assert revision=='5f16f81befb34e08111852e2a9532929a0f0db4b'
     manifest=json.loads((root/'build-manifest.json').read_text())
-    assert manifest['revision']==revision and manifest['job_id']==args['job_id']
+    assert manifest['revision']==revision
     for item in manifest['artifacts']:
         assert hashlib.sha256(Path(item['path']).read_bytes()).hexdigest()==item['sha256']
     mode=args['operator_mode']; assert mode in ('fullmesh','hybrid')
@@ -536,7 +553,7 @@ if args['action'] in ('run_smoke','run_wire_sample'):
     import time
     wire=args['action']=='run_wire_sample'
     if args.get('job_id'):
-        qualification=root/'qualification-job-5a55207d/attempt.json'
+        qualification=root/('qualification-job-'+args['job_id'][:8])/'attempt.json'
         q=verify_new_job_qualification()
     else:
         # 同一主机、设备子集和 CANN 的资格记录跨候选提交复用，不重新运行 HCCL。
@@ -826,8 +843,9 @@ if args['action'] == 'qualify_new_job':
     import re
     import shlex
     import shutil
-    assert args.get('job_id')=='5a55207d-e8dd-4581-b653-43a93bb43019'
-    qualification=root/'qualification-job-5a55207d'
+    assert args.get('job_id') in approved_jobs
+    qualification_label='job-'+args['job_id'][:8]+'-hccl-qualification'
+    qualification=root/('qualification-job-'+args['job_id'][:8])
     attempt=qualification/'attempt.json'
     identity=dict(job_id=args['job_id'],hostname=platform.node(),boot_id=Path('/proc/sys/kernel/random/boot_id').read_text().strip(),
                   devices=list(range(8)),cann=str(Path('/usr/local/Ascend/ascend-toolkit/latest').resolve()),
@@ -852,7 +870,7 @@ if args['action'] == 'qualify_new_job':
     shutil.copytree(installed,qualification/'hccl_test',symlinks=True)
     setup='set -eo pipefail\nsource /usr/local/Ascend/ascend-toolkit/set_env.sh\n'
     setup+='export LD_LIBRARY_PATH=/usr/local/openmpi/lib:/usr/local/Ascend/driver/lib64/driver:/usr/local/Ascend/driver/lib64/common:${LD_LIBRARY_PATH:-}\n'
-    execute(setup+'cd '+shlex.quote(str(qualification/'hccl_test'))+'\nmake MPI_HOME=/usr/local/openmpi ASCEND_DIR=/usr/local/Ascend/ascend-toolkit/latest -j8\n','new-job-hccl-tool-build',240)
+    execute(setup+'cd '+shlex.quote(str(qualification/'hccl_test'))+'\nmake MPI_HOME=/usr/local/openmpi ASCEND_DIR=/usr/local/Ascend/ascend-toolkit/latest -j8\n','job-'+args['job_id'][:8]+'-hccl-tool-build',240)
     tools=[p for p in (qualification/'hccl_test').rglob('alltoall_test') if p.is_file() and os.access(p,os.X_OK)]
     assert len(tools)==1
     binary=tools[0]
@@ -863,10 +881,10 @@ if args['action'] == 'qualify_new_job':
     record.update(state='STARTING',binary=str(binary),binary_sha256=hashlib.sha256(binary.read_bytes()).hexdigest(),argv=command)
     attempt.write_text(json.dumps(record,indent=2))
     try:
-        execute(setup+'unset HCCL_CONNECT_TIMEOUT HCCL_EXEC_TIMEOUT\n'+shlex.join(command)+'\n','new-job-hccl-qualification',180)
+        execute(setup+'unset HCCL_CONNECT_TIMEOUT HCCL_EXEC_TIMEOUT\n'+shlex.join(command)+'\n',qualification_label,180)
     except SystemExit:
         record['state']='FAILED_OR_TIMED_OUT';attempt.write_text(json.dumps(record,indent=2));raise
-    text=(root/'new-job-hccl-qualification.log').read_text(errors='replace')
+    text=(root/(qualification_label+'.log')).read_text(errors='replace')
     rows=[line.strip() for line in text.splitlines() if re.match(r'^\s*[0-9]+\s*\|.*\|\s*success\s*$',line)]
     passed=len(rows)==8 and 'HcclGetRootInfo failed' not in text
     record.update(state='OUTPUT_VERIFIED' if passed else 'OUTPUT_CHECK_FAILED',successful_sizes=len(rows))

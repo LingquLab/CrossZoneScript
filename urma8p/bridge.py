@@ -21,7 +21,7 @@ if key.is_dir():
 assert key.is_file()
 endpoint = 'root@csbjupyter.siye.cn-north-12g.console-his.huaweicloud.com'
 ssh_port=int(args.get('ssh_port',32682))
-assert ssh_port in (32682,32532)
+assert ssh_port in (32682,32532,31587)
 ssh = ['ssh', '-T', '-o', 'BatchMode=yes', '-o', 'IdentitiesOnly=yes', '-o', 'StrictHostKeyChecking=yes',
        '-o', 'ConnectTimeout=10', '-i', str(key), '-p', str(ssh_port), endpoint]
 remote_root = '/home/ma-user/modelarts/user-job-dir/clock/urma8p-' + revision[:12]
@@ -66,7 +66,7 @@ if args['action'] == 'build':
             'source-upload-stream', timeout=180, stdin=payload)
 
 if args['action'] == 'restore_saved_archive_build':
-    assert args.get('job_id')=='5a55207d-e8dd-4581-b653-43a93bb43019' and ssh_port==32532
+    assert (args.get('job_id'),ssh_port) in (('5a55207d-e8dd-4581-b653-43a93bb43019',32532),('738a007a-b3ad-4b23-99a3-18e2ae06ef1f',31587))
     archive=Path.cwd()/('candidate-'+revision[:12]+'.tar.gz')
     assert archive.is_file() and hashlib.sha256(archive.read_bytes()).hexdigest()==args['archive_sha256']
     repo=Path.cwd()/('candidate-'+revision[:12])
