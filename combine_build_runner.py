@@ -34,7 +34,7 @@ pairs = [(library, library.parent.parent / 'include') for library in libraries
          if (library.parent.parent / 'include/tilexr/comm/api.h').is_file()]
 if not pairs:
     pairs = [(library, tilexr / 'include') for library in libraries
-             if library.is_relative_to(tilexr.resolve()) and (tilexr / 'include/tilexr/comm/api.h').is_file()]
+             if tilexr.resolve() in library.parents and (tilexr / 'include/tilexr/comm/api.h').is_file()]
 include = pairs[0][1] if pairs else next((path for path in [tilexr / 'install/include', tilexr / 'include']
                                         if (path / 'tilexr/comm/api.h').is_file()), None)
 report = {'host': host, 'commit': revision, 'source': str(root), 'npu_launched': False,
@@ -81,7 +81,7 @@ def stage(name, argv, timeout):
         item = {'stage': name, 'exit_code': 127, 'status': 'COMPILER_OR_LINKER_START_FAILED'}
     if item['exit_code'] != 0:
         text = log.read_bytes()[-65536:].decode('utf-8', errors='replace')
-        item['errors'] = [line[:220] for line in text.splitlines() if re.search(r'error:|undefined reference|cannot find|No such file|not found', line, re.I)][:6]
+        item['errors'] = [line[:220] for line in text.splitlines() if re.search(r'error:|undefined reference|cannot find|No such file|not found', line, re.I)][:2]
     stages.append(item)
     return item['exit_code'] == 0
 kernel_flags = ['-O2', '--npu-arch=dav-3510', '--cce-aicore-only', '-mllvm', '-enable-hiipu-vf-loop-unroll',
