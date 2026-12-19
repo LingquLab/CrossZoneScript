@@ -41,6 +41,34 @@ def execute(script, label, timeout):
         raise SystemExit(1)
     emit(stage=label, status='PASS', log=str(log))
 
+if args['action'] == 'inspect_rootinfo_schema':
+    import re
+    path=Path(os.environ.get('TILEXR_UDMA_ROOTINFO_PATH','/etc/hccl_rootinfo.json'))
+    document=json.loads(path.read_text())
+    shapes={}; examples=[]; devices=0
+    def walk(value,location='$'):
+        global devices
+        if isinstance(value,dict):
+            if 'device_id' in value: devices+=1
+            if 'addr' in value:
+                address=value['addr']; ports=value.get('ports')
+                shape=dict(keys=sorted(value),address_type=type(address).__name__,
+                           address_length=len(address) if isinstance(address,str) else None,
+                           address_is_32hex=isinstance(address,str) and bool(re.fullmatch('[0-9a-fA-F]{32}',address)),
+                           address_has_colon=isinstance(address,str) and ':' in address,
+                           ports_type=type(ports).__name__,
+                           port_element_types=sorted(set(type(p).__name__ for p in ports)) if isinstance(ports,list) else [])
+                signature=json.dumps(shape,sort_keys=True)
+                shapes[signature]=shapes.get(signature,0)+1
+                if len(examples)<8: examples.append(dict(location=location,shape=shape))
+            for key,child in value.items(): walk(child,location+'.'+key)
+        elif isinstance(value,list):
+            for index,child in enumerate(value): walk(child,location+'['+str(index)+']')
+    walk(document)
+    emit(stage='rootinfo_schema',diagnostic_completed=True,path=str(path),device_entries=devices,
+         shape_counts=[dict(shape=json.loads(k),count=v) for k,v in shapes.items()],examples=examples)
+    raise SystemExit(0)
+
 if args['action'] == 'inspect_smoke':
     peer_bytes=int(args.get('peer_bytes',512))
     report=root/('smoke-'+str(peer_bytes))/'summary.json'
