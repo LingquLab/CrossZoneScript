@@ -57,9 +57,23 @@ if args['action'] == 'build':
     digest = hashlib.sha256(archive.read_bytes()).hexdigest()
     args['archive_sha256'] = digest
     run(ssh + ['mkdir ' + shlex.quote(remote_root)], 'remote-directory', timeout=30)
-    scp = ['scp', '-o', 'BatchMode=yes', '-o', 'IdentitiesOnly=yes', '-o', 'StrictHostKeyChecking=yes',
-           '-o', 'ConnectTimeout=10', '-i', str(key), '-P', '32682', str(archive), endpoint + ':' + remote_root + '/candidate.tar.gz']
-    run(scp, 'source-upload', timeout=180)
+    with archive.open('rb') as payload:
+        run(ssh + ['cat > ' + shlex.quote(remote_root + '/candidate.tar.gz')],
+            'source-upload-stream', timeout=180, stdin=payload)
+
+if args['action'] == 'resume_upload_build':
+    archive = Path.cwd() / 'candidate.tar.gz'
+    assert archive.is_file()
+    digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+    assert digest == args['archive_sha256'], 'Saved source archive differs'
+    repo = Path.cwd() / 'candidate'
+    actual = subprocess.check_output(['git', '-C', str(repo), 'rev-parse', 'HEAD'], text=True).strip()
+    assert actual == revision
+    run(ssh + ['test ! -e ' + shlex.quote(remote_root + '/source')], 'verify-build-not-started', timeout=30)
+    with archive.open('rb') as payload:
+        run(ssh + ['cat > ' + shlex.quote(remote_root + '/candidate.tar.gz')],
+            'source-upload-stream', timeout=180, stdin=payload)
+    args['action'] = 'build'
 
 worker = Path(__file__).with_name('remote_worker.py').read_text(encoding='utf-8')
 command = 'python3 - ' + shlex.quote(json.dumps(args, separators=(',', ':')))
