@@ -196,10 +196,19 @@ def main():
                     'destination': DESTINATION, 'archive_sha256': archive_hash,
                     'manifest_sha256': hashlib.sha256(json.dumps(files, sort_keys=True).encode()).hexdigest()}
         program = SNAPSHOT_INSTALL.replace('SETTINGS_JSON_LITERAL', repr(json.dumps(settings)))
-        command = 'python3 -c ' + shlex.quote(program)
+        # Keep multiline Python out of the Windows/two-hop SSH command line.
+        # One framed stdin stream carries its UTF-8 bytes followed by the tar.
+        loader = 'import sys;exec(sys.stdin.buffer.read(int(sys.stdin.buffer.readline())))'
+        command = 'python3 -c ' + shlex.quote(loader)
+        packet = root / 'install.packet'
+        program_bytes = program.encode('utf-8')
+        with packet.open('wb') as output, archive.open('rb') as source:
+            output.write(str(len(program_bytes)).encode('ascii') + b'\n')
+            output.write(program_bytes)
+            shutil.copyfileobj(source, output)
         for result in results:
             try:
-                with archive.open("rb") as source:
+                with packet.open("rb") as source:
                     output = remote(ssh, result["host"], command, 100, source)
                 markers = [line for line in output.splitlines() if line.startswith("CZD_DEPLOY ")]
                 if len(markers) != 1 or markers[0] not in ("CZD_DEPLOY CREATED", "CZD_DEPLOY ALREADY_PRESENT"):
