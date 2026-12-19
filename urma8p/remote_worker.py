@@ -303,6 +303,43 @@ if args['action'] == 'inspect_rootinfo_schema':
          shape_counts=[dict(shape=json.loads(k),count=v) for k,v in shapes.items()],examples=examples)
     raise SystemExit(0)
 
+if args['action'] == 'inspect_failed_case_logs':
+    import re
+    tag=args['run_tag']
+    assert len(tag)<=40 and all(c.isalnum() or c=='-' for c in tag)
+    directory=root/('smoke-134217728-'+tag)
+    ledger=json.loads((directory/'processes.json').read_text())
+    assert ledger['revision']==revision
+    pids={str(pid) for pid in ledger['pids']}
+    roots=[directory/'plog',Path('/root/ascend/log/debug/plog'),Path('/root/ascend/log/run/plog')]
+    files=[]; visited=0
+    for base in roots:
+        if not base.is_dir(): continue
+        for folder,dirs,names in os.walk(base):
+            depth=len(Path(folder).relative_to(base).parts)
+            if depth>=3: dirs[:]=[]
+            for name in sorted(names):
+                visited+=1
+                if visited>20000: break
+                if any(re.search(r'(?<![0-9])'+pid+r'(?![0-9])',name) for pid in pids):
+                    path=Path(folder)/name
+                    if path.is_file(): files.append(path)
+            if visited>20000: break
+    records=[]; budget=32*1024*1024
+    for path in sorted(set(files),key=lambda p:(p.stat().st_mtime,str(p)))[:64]:
+        size=path.stat().st_size; limit=min(size,2*1024*1024,budget)
+        if limit<=0: break
+        with path.open('rb') as stream: raw=stream.read(limit)
+        budget-=len(raw)
+        errors=[]
+        for line in raw.decode(errors='replace').splitlines():
+            if re.search(r'\b(ERROR|FATAL)\b|timeout|timed out|exception|failed',line,re.I):
+                if any(word in line.lower() for word in ('password','secret','private key','access_key','token=')): continue
+                errors.append(line[:650])
+        records.append(dict(file=path.name,bytes=size,read_bytes=len(raw),matching_lines=len(errors),first_errors=errors[:3],last_error=errors[-1:] if len(errors)>3 else []))
+    emit(stage='failed_case_first_logs',diagnostic_completed=True,run_tag=tag,pids=sorted(pids),matching_files=len(files),logs=records[:24],read_limit_bytes=32*1024*1024)
+    raise SystemExit(0)
+
 if args['action'] == 'inspect_interrupted_case':
     peer_bytes=int(args.get('peer_bytes',134217728)); tag=args['run_tag']
     assert 0<peer_bytes<=134217728 and len(tag)<=40 and all(c.isalnum() or c=='-' for c in tag)
