@@ -20,8 +20,10 @@ if key.is_dir():
     key = key / 'public_huabei3_fp8.pem'
 assert key.is_file()
 endpoint = 'root@csbjupyter.siye.cn-north-12g.console-his.huaweicloud.com'
+ssh_port=int(args.get('ssh_port',32682))
+assert ssh_port in (32682,32532)
 ssh = ['ssh', '-T', '-o', 'BatchMode=yes', '-o', 'IdentitiesOnly=yes', '-o', 'StrictHostKeyChecking=yes',
-       '-o', 'ConnectTimeout=10', '-i', str(key), '-p', '32682', endpoint]
+       '-o', 'ConnectTimeout=10', '-i', str(key), '-p', str(ssh_port), endpoint]
 remote_root = '/home/ma-user/modelarts/user-job-dir/clock/urma8p-' + revision[:12]
 args['root'] = remote_root
 log_tag=args['action']+'-'+str(args.get('peer_bytes','meta'))+'-'+args.get('run_tag','default')
@@ -62,6 +64,18 @@ if args['action'] == 'build':
     with archive.open('rb') as payload:
         run(ssh + ['cat > ' + shlex.quote(remote_root + '/candidate.tar.gz')],
             'source-upload-stream', timeout=180, stdin=payload)
+
+if args['action'] == 'restore_saved_archive_build':
+    assert args.get('job_id')=='5a55207d-e8dd-4581-b653-43a93bb43019' and ssh_port==32532
+    archive=Path.cwd()/('candidate-'+revision[:12]+'.tar.gz')
+    assert archive.is_file() and hashlib.sha256(archive.read_bytes()).hexdigest()==args['archive_sha256']
+    repo=Path.cwd()/('candidate-'+revision[:12])
+    assert subprocess.check_output(['git','-C',str(repo),'rev-parse','HEAD'],text=True).strip()==revision
+    probe='mkdir -p '+shlex.quote(remote_root)+' && test ! -e '+shlex.quote(remote_root+'/source')+' && test ! -e '+shlex.quote(remote_root+'/build.log')+' && test ! -e '+shlex.quote(remote_root+'/build-manifest.json')
+    run(ssh+[probe],'verify-new-environment-build-not-started',timeout=30)
+    with archive.open('rb') as payload:
+        run(ssh+['cat > '+shlex.quote(remote_root+'/candidate.tar.gz')],'saved-source-upload',timeout=180,stdin=payload)
+    args['action']='build'
 
 if args['action'] == 'resume_upload_build':
     archive = Path.cwd() / ('candidate-' + revision[:12] + '.tar.gz')

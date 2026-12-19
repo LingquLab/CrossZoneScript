@@ -14,6 +14,12 @@ root = Path(args['root'])
 revision = args['revision']
 assert root.name == 'urma8p-' + revision[:12] and root.parent.name == 'clock'
 
+if args.get('job_id'):
+    import platform
+    assert args['job_id']=='5a55207d-e8dd-4581-b653-43a93bb43019'
+    assert platform.node()=='hyperinstance-p68sn-00008'
+    assert Path('/proc/sys/kernel/random/boot_id').read_text().strip()=='dac49f53-2113-4b84-ab02-406174732619'
+
 def emit(**fields):
     print(json.dumps(dict(task='urma8p', revision=revision, **fields), ensure_ascii=False), flush=True)
 
@@ -738,6 +744,62 @@ if args['action'] == 'inspect_hccl_failure':
          operator_executed=False)
     raise SystemExit(0)
 
+if args['action'] == 'qualify_new_job':
+    import platform
+    import re
+    import shlex
+    import shutil
+    assert args.get('job_id')=='5a55207d-e8dd-4581-b653-43a93bb43019'
+    qualification=root/'qualification-job-5a55207d'
+    attempt=qualification/'attempt.json'
+    identity=dict(job_id=args['job_id'],hostname=platform.node(),boot_id=Path('/proc/sys/kernel/random/boot_id').read_text().strip(),
+                  devices=list(range(8)),cann=str(Path('/usr/local/Ascend/ascend-toolkit/latest').resolve()),
+                  rootinfo_sha256=hashlib.sha256(Path('/etc/hccl_rootinfo.json').read_bytes()).hexdigest())
+    topology=json.loads(Path('/etc/hccl_rootinfo.json').read_text())['topo_file_path']
+    identity['topology_sha256']=hashlib.sha256(Path(topology).read_bytes()).hexdigest()
+    for name,path in [('driver','/usr/local/Ascend/driver/version.info'),('firmware','/usr/local/Ascend/firmware/version.info')]:
+        if Path(path).is_file(): identity[name+'_version_file_sha256']=hashlib.sha256(Path(path).read_bytes()).hexdigest()
+    if attempt.is_file():
+        record=json.loads(attempt.read_text())
+        assert record.get('identity')==identity,'Qualification environment identity changed'
+        emit(stage='new_job_qualification_record',state=record.get('state'),reused=True,attempt=str(attempt))
+        assert record.get('state')=='OUTPUT_VERIFIED','Existing attempt is not qualified; do not rerun'
+        assert hashlib.sha256(Path(record['binary']).read_bytes()).hexdigest()==record['binary_sha256']
+        raise SystemExit(0)
+    assert not qualification.exists(),'Incomplete qualification directory requires saved-state inspection'
+    qualification.mkdir()
+    record=dict(revision=revision,identity=identity,state='BUILDING_TOOL')
+    with attempt.open('x') as stream: json.dump(record,stream,indent=2)
+    installed=Path('/usr/local/Ascend/cann-9.2.2/tools/hccl_test')
+    assert installed.is_dir()
+    shutil.copytree(installed,qualification/'hccl_test',symlinks=True)
+    setup='set -eo pipefail\nsource /usr/local/Ascend/ascend-toolkit/set_env.sh\n'
+    setup+='export LD_LIBRARY_PATH=/usr/local/openmpi/lib:/usr/local/Ascend/driver/lib64/driver:/usr/local/Ascend/driver/lib64/common:${LD_LIBRARY_PATH:-}\n'
+    execute(setup+'cd '+shlex.quote(str(qualification/'hccl_test'))+'\nmake MPI_HOME=/usr/local/openmpi ASCEND_DIR=/usr/local/Ascend/ascend-toolkit/latest -j8\n','new-job-hccl-tool-build',240)
+    tools=[p for p in (qualification/'hccl_test').rglob('alltoall_test') if p.is_file() and os.access(p,os.X_OK)]
+    assert len(tools)==1
+    binary=tools[0]
+    device=subprocess.run(['npu-smi','info'],capture_output=True,text=True,timeout=15)
+    assert device.returncode==0 and device.stdout.count('No running processes found in NPU')==8,'Devices not idle'
+    command=['/usr/local/openmpi/bin/mpirun','--allow-run-as-root','--oversubscribe','--bind-to','none','-np','8',str(binary),
+             '-p','8','-b','4K','-e','64M','-f','4','-d','int32','-w','3','-n','10','-c','1']
+    record.update(state='STARTING',binary=str(binary),binary_sha256=hashlib.sha256(binary.read_bytes()).hexdigest(),argv=command)
+    attempt.write_text(json.dumps(record,indent=2))
+    try:
+        execute(setup+'unset HCCL_CONNECT_TIMEOUT HCCL_EXEC_TIMEOUT\n'+shlex.join(command)+'\n','new-job-hccl-qualification',180)
+    except SystemExit:
+        record['state']='FAILED_OR_TIMED_OUT';attempt.write_text(json.dumps(record,indent=2));raise
+    text=(root/'new-job-hccl-qualification.log').read_text(errors='replace')
+    rows=[line.strip() for line in text.splitlines() if re.match(r'^\s*[0-9]+\s*\|.*\|\s*success\s*$',line)]
+    passed=len(rows)==8 and 'HcclGetRootInfo failed' not in text
+    record.update(state='OUTPUT_VERIFIED' if passed else 'OUTPUT_CHECK_FAILED',successful_sizes=len(rows))
+    attempt.write_text(json.dumps(record,indent=2))
+    emit(stage='new_job_hccl_qualification',status='PASS' if passed else 'FAIL',identity=identity,
+         successful_sizes=len(rows),success_rows=rows,binary_sha256=record['binary_sha256'],argv=command,attempt=str(attempt),
+         errors=[line[:500] for line in text.splitlines() if any(w in line.lower() for w in ('error','failed'))][-5:])
+    assert passed,'Official HCCL output not verified; stop operator tests'
+    raise SystemExit(0)
+
 if args['action'] == 'qualify_hccl':
     import shutil
     qualification = root/'qualification'
@@ -874,6 +936,6 @@ for path in files:
 if args.get('hybrid_build',False) and revision in ('a1d60e792018f76bba6054d2f7b715a8820ef1c9', '1c431b79f55e981ad40b00cb91cfa2b31046513a'):
     pure=[item for item in artifacts if Path(item['path']).name=='tilexr_alltoall_urma_fullmesh8_kernel.o']
     assert len(pure)==1 and pure[0]['sha256']=='5ad5f3bebdb38d395dae86c4efa2716572e0263ee383be0620ab7394070f0a0c', 'Pure Fullmesh kernel binary differs from verified baseline'
-manifest = dict(revision=revision, source_archive_sha256=args['archive_sha256'], artifacts=artifacts)
+manifest = dict(revision=revision, source_archive_sha256=args['archive_sha256'], artifacts=artifacts, job_id=args.get('job_id'))
 (root/'build-manifest.json').write_text(json.dumps(manifest, indent=2))
 emit(stage='artifacts', status='PASS', root=str(root), artifacts=artifacts)
