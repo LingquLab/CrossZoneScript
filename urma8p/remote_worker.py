@@ -41,6 +41,33 @@ def execute(script, label, timeout):
         raise SystemExit(1)
     emit(stage=label, status='PASS', log=str(log))
 
+if args['action'] == 'inspect_clos_capabilities':
+    document=json.loads(Path('/etc/hccl_rootinfo.json').read_text())
+    observations=[]; groups=[]
+    for rank in document.get('rank_list',[]):
+        device=int(rank['device_id']); assert 0<=device<8
+        for level in rank.get('level_list',[]):
+            if level.get('net_layer')!=1 or level.get('net_type')!='CLOS': continue
+            for address in level.get('rank_addr_list',[]):
+                if address.get('addr_type')!='EID': continue
+                ports=address.get('ports',[]); assert len(ports) in (2,6)
+                role='clos'+str(len(ports))
+                groups.append(dict(device=device,role=role,plane_id=address.get('plane_id'),ports=ports))
+                for name in ports:
+                    pair=name.split('/'); assert len(pair)==2 and all(part.isdigit() for part in pair)
+                    udie,port=map(int,pair)
+                    command=['hccn_tool','-g','-speed','-i',str(device),'-u',str(udie),'-p',str(port)]
+                    result=subprocess.run(command,capture_output=True,text=True,timeout=8)
+                    rows=[]
+                    for line in result.stdout.splitlines():
+                        columns=[part.strip() for part in line.split('|')[1:-1]]
+                        if len(columns)==7 and all(part.isdigit() for part in columns[:3]):
+                            rows.append(dict(speed=columns[3],cap=columns[4],width=columns[5],status=columns[6]))
+                    observations.append(dict(device=device,role=role,udie=udie,port=port,query_exit=result.returncode,rows=rows))
+    assert len(groups)==16 and len(observations)==64
+    emit(stage='clos_capabilities',diagnostic_completed=True,groups=groups,observations=observations)
+    raise SystemExit(0)
+
 if args['action'] == 'inspect_port_classes':
     document=json.loads(Path('/etc/hccl_rootinfo.json').read_text())
     ranks=[]
