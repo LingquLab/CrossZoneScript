@@ -474,6 +474,27 @@ if args['action']=='reuse_existing_build':
          validation_job=args['job_id'],artifact_count=len(manifest['artifacts']),manifest=str(root/'build-manifest.json'))
     raise SystemExit(0)
 
+if args['action']=='restore_test_executable_modes':
+    import stat
+    assert args.get('job_id')=='738a007a-b3ad-4b23-99a3-18e2ae06ef1f'
+    manifest=json.loads((root/'build-manifest.json').read_text())
+    assert manifest['revision']==revision
+    paths={item['path']:item['sha256'] for item in manifest['artifacts']}
+    changed=[]
+    for name in ('test_urma_fullmesh8','test_urma_fullmesh_clos8','test_urma_alltoall8_control'):
+        path=root/'build/tests/collectives'/name
+        assert path.is_file() and not path.is_symlink() and str(path) in paths
+        assert hashlib.sha256(path.read_bytes()).hexdigest()==paths[str(path)]
+        before=stat.S_IMODE(path.stat().st_mode)
+        if before & 0o111 == 0:
+            path.chmod(before|stat.S_IXUSR)
+        after=stat.S_IMODE(path.stat().st_mode)
+        assert hashlib.sha256(path.read_bytes()).hexdigest()==paths[str(path)]
+        changed.append(dict(binary=name,mode_before=oct(before),mode_after=oct(after),executable=os.access(path,os.X_OK),sha256=paths[str(path)]))
+    emit(stage='test_executable_modes',diagnostic_completed=True,files=changed)
+    assert all(row['executable'] for row in changed),'Execution still blocked; inspect mount/ACL without rerunning tests'
+    raise SystemExit(0)
+
 def verify_new_job_qualification():
     import platform
     assert args.get('job_id') in approved_jobs

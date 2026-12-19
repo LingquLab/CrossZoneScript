@@ -10,10 +10,13 @@ parser=argparse.ArgumentParser();parser.add_argument('--args-file',required=True
 args=json.loads(Path(parser.parse_args().args_file).read_text(encoding='utf-8'))
 revision=args['revision'];job=args['job_id']
 assert revision=='5f16f81befb34e08111852e2a9532929a0f0db4b' and job=='738a007a-b3ad-4b23-99a3-18e2ae06ef1f'
-folder=Path.cwd()/('job-738a007a-validation-'+revision[:12]);folder.mkdir()
+trial=int(args.get('trial',1));assert trial in (1,2)
+folder=Path.cwd()/('job-738a007a-validation-'+revision[:12]+('-r'+str(trial) if trial>1 else ''));folder.mkdir()
 stages=[('j738-reuse-build',dict(action='reuse_existing_build',timeout=60,
          archive_sha256='a6118117a8802b54feb47d0633b079bd59bafb7300d65835d4191db61a0dc195')),
         ('j738-qualification',dict(action='qualify_new_job',timeout=510))]
+if trial==2:
+    stages=[('j738-executable-modes',dict(action='restore_test_executable_modes',timeout=60))]
 for tag,mode,size in [('j738-pure-small','fullmesh',512),('j738-hybrid-small','hybrid',65540),('j738-control-small','control',65540)]:
     stages.append((tag,dict(action='run_smoke',operator_mode=mode,peer_bytes=size,checks=8,warmup=2,
           iterations=3,batches=1,run_seconds=120,chunk_kib=2048,payload_batch=8 if mode=='fullmesh' else 4,
@@ -21,6 +24,7 @@ for tag,mode,size in [('j738-pure-small','fullmesh',512),('j738-hybrid-small','h
 for mode in ('fullmesh','hybrid'):
     stages.append(('j738-ports-'+mode,dict(action='run_port_screen',operator_mode=mode,timeout=440)))
 for tag,fields in stages:
+    if trial>1: tag+='-r'+str(trial)
     child=dict(revision=revision,job_id=job,ssh_port=31587,run_tag=tag,**fields)
     request=folder/(tag+'-request.json');request.write_text(json.dumps(child),encoding='utf-8')
     try:
