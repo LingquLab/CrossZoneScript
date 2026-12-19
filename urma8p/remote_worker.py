@@ -457,20 +457,96 @@ if args['action'] == 'inspect_smoke':
         emit(stage='saved_candidate_smoke',diagnostic_completed=True,report_exists=False)
     raise SystemExit(0)
 
+def verify_new_job_qualification():
+    import platform
+    assert args.get('job_id')=='5a55207d-e8dd-4581-b653-43a93bb43019'
+    record=json.loads((root/'qualification-job-5a55207d/attempt.json').read_text())
+    assert record['state']=='OUTPUT_VERIFIED' and record['successful_sizes']==8
+    identity=record['identity']
+    assert identity['job_id']==args['job_id'] and identity['hostname']==platform.node()
+    assert identity['boot_id']==Path('/proc/sys/kernel/random/boot_id').read_text().strip()
+    assert identity['devices']==list(range(8)) and identity['cann']==str(Path('/usr/local/Ascend/ascend-toolkit/latest').resolve())
+    assert identity['rootinfo_sha256']==hashlib.sha256(Path('/etc/hccl_rootinfo.json').read_bytes()).hexdigest()
+    topology=json.loads(Path('/etc/hccl_rootinfo.json').read_text())['topo_file_path']
+    assert identity['topology_sha256']==hashlib.sha256(Path(topology).read_bytes()).hexdigest()
+    assert hashlib.sha256(Path(record['binary']).read_bytes()).hexdigest()==record['binary_sha256']
+    if 'driver_version_file_sha256' in identity:
+        assert identity['driver_version_file_sha256']==hashlib.sha256(Path('/usr/local/Ascend/driver/version.info').read_bytes()).hexdigest()
+    return record
+
+if args['action']=='run_port_screen':
+    import statistics
+    verify_new_job_qualification()
+    assert revision=='5f16f81befb34e08111852e2a9532929a0f0db4b'
+    manifest=json.loads((root/'build-manifest.json').read_text())
+    assert manifest['revision']==revision and manifest['job_id']==args['job_id']
+    for item in manifest['artifacts']:
+        assert hashlib.sha256(Path(item['path']).read_bytes()).hexdigest()==item['sha256']
+    mode=args['operator_mode']; assert mode in ('fullmesh','hybrid')
+    tag=args['run_tag']; assert len(tag)<=40 and all(c.isalnum() or c=='-' for c in tag)
+    directory=root/('ports-'+mode+'-'+tag)
+    assert not directory.exists(),'Port collection already started; inspect saved state instead of replaying'
+    binary=root/'build/tests/collectives'/('test_urma_fullmesh8' if mode=='fullmesh' else 'test_urma_fullmesh_clos8')
+    tool=root/'source/tools/collectives/run_alltoall8_port_check.py'
+    env=dict(os.environ)
+    cann=Path('/usr/local/Ascend/ascend-toolkit/latest').resolve()
+    libraries=[root/'build/src/collectives',root/'build/src/comm',root/'build/src/diagnostics',cann/'lib64',
+               cann/'aarch64-linux/lib64',Path('/usr/local/Ascend/driver/lib64/driver'),Path('/usr/local/Ascend/driver/lib64/common')]
+    env['LD_LIBRARY_PATH']=':'.join(str(p) for p in libraries)+':'+env.get('LD_LIBRARY_PATH','')
+    env['PATH']='/usr/local/Ascend/driver/tools:'+env.get('PATH','')
+    env['ASCEND_GLOBAL_LOG_LEVEL']='3';env['ASCEND_PROCESS_LOG_PATH']=str(directory/'plog')
+    env['ASCEND_RT_VISIBLE_DEVICES']='0,1,2,3,4,5,6,7'
+    command=[sys.executable,str(tool),'--binary',str(binary),'--mode',mode,'--rootinfo','/etc/hccl_rootinfo.json',
+             '--output',str(directory),'--peer-bytes','134217728','--iterations','20000','--samples','3','--workers','32',
+             '--timeout','300','--weights','7','6','2','--chunk-kib','2048','--payload-batch','8' if mode=='fullmesh' else '4']
+    with (root/('port-screen-'+mode+'-'+tag+'.log')).open('w') as log:
+        process=subprocess.Popen(command,stdout=log,stderr=subprocess.STDOUT,env=env,start_new_session=True)
+        try: exit_code=process.wait(timeout=370)
+        except subprocess.TimeoutExpired:
+            os.killpg(process.pid,signal.SIGINT)
+            try: exit_code=process.wait(timeout=30)
+            except subprocess.TimeoutExpired:
+                os.killpg(process.pid,signal.SIGKILL);process.wait(timeout=10);exit_code=process.returncode
+    path=directory/'summary.json'
+    if not path.is_file():
+        emit(stage='port_screen',status='NO_SUMMARY',operator_mode=mode,exit_code=exit_code,report=str(path))
+        raise SystemExit(1)
+    report=json.loads(path.read_text())
+    port_results=report.get('port_results',[])
+    groups=[]
+    for role in ('fullmesh','clos6','clos2'):
+        rows=[r for r in port_results if r['role']==role]
+        if not rows: continue
+        groups.append(dict(role=role,endpoints=len(rows),
+            TX_min=min(r['TX']['min'] for r in rows),TX_mean=statistics.mean(r['TX']['mean'] for r in rows),TX_max=max(r['TX']['max'] for r in rows),
+            RX_min=min(r['RX']['min'] for r in rows),RX_mean=statistics.mean(r['RX']['mean'] for r in rows),RX_max=max(r['RX']['max'] for r in rows)))
+    expected=56 if mode=='fullmesh' else 120
+    verified=exit_code==3 and report.get('status')=='UNQUALIFIED_NO_BASELINE' and report.get('functional_check')=='PASS' and len(port_results)==expected
+    emit(stage='port_screen',status='COLLECTION_VERIFIED' if verified else 'FAIL',operator_mode=mode,exit_code=exit_code,
+         bandwidth_qualification=report.get('status'),functional_check=report.get('functional_check'),physical_endpoints=len(port_results),
+         sample_count=len(report.get('samples',[])),active_window_samples=sum(bool(r.get('active_window')) for r in report.get('samples',[])),
+         unit=report.get('unit'),groups=groups,per_port=port_results,occupancy_after=report.get('occupancy_after'),
+         error=report.get('error'),execution_error=report.get('execution_error'),report=str(path))
+    if not verified: raise SystemExit(1)
+    raise SystemExit(0)
+
 if args['action'] in ('run_smoke','run_wire_sample'):
     import re
     import socket
     import time
     wire=args['action']=='run_wire_sample'
-    # 同一主机、设备子集和 CANN 的资格记录跨候选提交复用，不重新运行 HCCL。
-    qualified_root=root.parent/'urma8p-270faf0ea44a'
-    qualification=qualified_root/'qualification-fixed-timeout/attempt.json'
-    evidence=(qualified_root/'hccl-qualification-fixed.log').read_text(errors='replace')
-    successful=[line for line in evidence.splitlines() if re.match(r'^\s*[0-9]+\s*\|.*\|\s*success\s*$',line)]
-    assert len(successful)==8 and 'HcclGetRootInfo failed' not in evidence, 'Qualification output not verified'
-    q=json.loads(qualification.read_text())
-    assert q['state']=='OUTPUT_VERIFIED' and q['successful_sizes']==8
-    assert hashlib.sha256(Path(q['binary']).read_bytes()).hexdigest()==q['binary_sha256']
+    if args.get('job_id'):
+        verify_new_job_qualification()
+    else:
+        # 同一主机、设备子集和 CANN 的资格记录跨候选提交复用，不重新运行 HCCL。
+        qualified_root=root.parent/'urma8p-270faf0ea44a'
+        qualification=qualified_root/'qualification-fixed-timeout/attempt.json'
+        evidence=(qualified_root/'hccl-qualification-fixed.log').read_text(errors='replace')
+        successful=[line for line in evidence.splitlines() if re.match(r'^\s*[0-9]+\s*\|.*\|\s*success\s*$',line)]
+        assert len(successful)==8 and 'HcclGetRootInfo failed' not in evidence, 'Qualification output not verified'
+        q=json.loads(qualification.read_text())
+        assert q['state']=='OUTPUT_VERIFIED' and q['successful_sizes']==8
+        assert hashlib.sha256(Path(q['binary']).read_bytes()).hexdigest()==q['binary_sha256']
     assert Path('/usr/local/Ascend/ascend-toolkit/latest').resolve().name=='cann-9.2.2'
     manifest=json.loads((root/'build-manifest.json').read_text())
     assert manifest['revision']==revision
