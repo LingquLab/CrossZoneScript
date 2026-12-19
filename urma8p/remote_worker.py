@@ -41,6 +41,42 @@ def execute(script, label, timeout):
         raise SystemExit(1)
     emit(stage=label, status='PASS', log=str(log))
 
+if args['action'] == 'inspect_environment':
+    roots = [Path('/home/ma-user/work'), Path('/home/ma-user/modelarts/user-job-dir/clock'),
+             Path('/root/ascend'), Path('/usr/local/Ascend'), Path('/opt')]
+    found = []
+    for directory in roots:
+        if not directory.is_dir():
+            continue
+        visited = 0
+        for base, dirs, files in os.walk(directory):
+            depth = len(Path(base).relative_to(directory).parts)
+            dirs[:] = [d for d in dirs if not d.startswith('.') and d not in
+                       ('source', 'build', 'candidate', 'site-packages', 'node_modules', 'include', '__pycache__')]
+            if depth >= 6:
+                dirs[:] = []
+            for name in files:
+                visited += 1
+                lower = name.lower()
+                binary = name in ('alltoall_test', 'all_reduce_test', 'mpirun', 'mpiexec')
+                record = ('hccl' in lower or 'qualification' in lower or 'alltoall' in lower) and Path(name).suffix.lower() in ('.log', '.json', '.md')
+                if (binary or record) and len(found) < 50:
+                    found.append(dict(path=str(Path(base)/name), kind='binary' if binary else 'possible_record'))
+            if visited >= 10000:
+                break
+    cache = root/'build/CMakeCache.txt'
+    features = []
+    if cache.exists():
+        for line in cache.read_text().splitlines():
+            if line.startswith('TILEXR_') and ('UDMA' in line or 'SDMA' in line) and line.rsplit('=',1)[-1] in ('0','1','ON','OFF','TRUE','FALSE'):
+                features.append(line)
+    result = subprocess.run(['npu-smi','info'],capture_output=True,text=True,timeout=15)
+    emit(stage='environment_discovery', diagnostic_completed=True,
+         possible_qualification_and_tools=found, build_features=features,
+         device_query_exit=result.returncode,
+         device_summary=[line for line in result.stdout.splitlines() if 'Ascend950' in line or 'No running processes' in line])
+    raise SystemExit(0)
+
 if args['action'] == 'inspect_build':
     log = root / 'build.log'
     lines = log.read_text(errors='replace').splitlines() if log.exists() else []
