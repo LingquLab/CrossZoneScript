@@ -41,6 +41,83 @@ def execute(script, label, timeout):
         raise SystemExit(1)
     emit(stage=label, status='PASS', log=str(log))
 
+if args['action'] == 'run_smoke':
+    import re
+    import socket
+    import time
+    qualification=root/'qualification-fixed-timeout/attempt.json'
+    evidence=(root/'hccl-qualification-fixed.log').read_text(errors='replace')
+    successful=[line for line in evidence.splitlines() if re.match(r'^\s*[0-9]+\s*\|.*\|\s*success\s*$',line)]
+    assert len(successful)==8 and 'HcclGetRootInfo failed' not in evidence, 'Qualification output not verified'
+    q=json.loads(qualification.read_text()); q['state']='OUTPUT_VERIFIED'; q['successful_sizes']=8
+    qualification.write_text(json.dumps(q,indent=2))
+    manifest=json.loads((root/'build-manifest.json').read_text())
+    assert manifest['revision']==revision
+    for item in manifest['artifacts']:
+        assert hashlib.sha256(Path(item['path']).read_bytes()).hexdigest()==item['sha256']
+    device=subprocess.run(['npu-smi','info'],capture_output=True,text=True,timeout=15)
+    assert device.returncode==0 and device.stdout.count('No running processes found in NPU')==8,'Devices not all idle'
+    peer_bytes=int(args.get('peer_bytes',512))
+    assert 0<peer_bytes<=8388608 and peer_bytes%4==0
+    run_dir=root/('smoke-'+str(peer_bytes))
+    run_dir.mkdir()
+    env=dict(os.environ)
+    cann=Path('/usr/local/Ascend/ascend-toolkit/latest').resolve()
+    libraries=[root/'build/src/collectives',root/'build/src/comm',root/'build/src/diagnostics',
+               cann/'lib64',cann/'aarch64-linux/lib64',Path('/usr/local/Ascend/driver/lib64/driver'),
+               Path('/usr/local/Ascend/driver/lib64/common')]
+    env['LD_LIBRARY_PATH']=':'.join(str(p) for p in libraries)+':'+env.get('LD_LIBRARY_PATH','')
+    env.update(TILEXR_KERNEL_VARIANT='urma_fullmesh8',TILEXR_FULLMESH8_CHUNK_KIB='64',
+               TILEXR_FULLMESH8_BATCH='16',TILEXR_ENABLE_UDMA='1',TILEXR_ENABLE_CREDIT_IPC='1',
+               TILEXR_ENABLE_SDMA='1',TILEXR_UDMA_SHARED_QP_COUNT='39',TILEXR_UDMA_SHARED_QP_SIX_PORT_COUNT='16',
+               ASCEND_RT_VISIBLE_DEVICES='0,1,2,3,4,5,6,7',ASCEND_GLOBAL_LOG_LEVEL='3',
+               ASCEND_PROCESS_LOG_PATH=str(run_dir/'plog'))
+    with socket.socket() as sock:
+        sock.bind(('127.0.0.1',0)); port=sock.getsockname()[1]
+    env['TILEXR_COMM_ID']='127.0.0.1:'+str(port)
+    binary=root/'build/tests/collectives/test_urma_fullmesh8'
+    processes=[]; handles=[]
+    for rank in range(8):
+        log=(run_dir/('rank'+str(rank)+'.log')).open('w'); handles.append(log)
+        command=[str(binary),str(rank),str(peer_bytes),'8','2','3','1']
+        processes.append(subprocess.Popen(command,stdout=log,stderr=subprocess.STDOUT,env=env,start_new_session=True))
+    deadline=time.monotonic()+120
+    outcome='EXITED'
+    while any(p.poll() is None for p in processes):
+        if any(p.poll() not in (None,0) for p in processes):
+            outcome='FAILED'; break
+        if time.monotonic()>deadline:
+            outcome='TIMED_OUT'; break
+        time.sleep(0.2)
+    if outcome!='EXITED':
+        for process in processes:
+            if process.poll() is None:
+                os.killpg(process.pid,signal.SIGTERM)
+        for process in processes:
+            try: process.wait(timeout=8)
+            except subprocess.TimeoutExpired:
+                os.killpg(process.pid,signal.SIGKILL); process.wait(timeout=8)
+    for log in handles: log.close()
+    rows=[]; errors=[]
+    for rank,process in enumerate(processes):
+        text=(run_dir/('rank'+str(rank)+'.log')).read_text(errors='replace')
+        parsed=[]
+        for line in text.splitlines():
+            try: value=json.loads(line)
+            except ValueError: continue
+            if isinstance(value,dict) and value.get('rank')==rank: parsed.append(value)
+        valid=process.returncode==0 and any(r.get('correctness')=='PASS' for r in parsed) and any(r.get('release')=='PASS' for r in parsed)
+        rows.append(dict(rank=rank,exit_code=process.returncode,validated=valid,records=parsed))
+        if not valid:
+            selected=[line[:500] for line in text.splitlines() if any(t in line.lower() for t in ('error','fail','not support','invalid'))]
+            errors.append(dict(rank=rank,excerpts=selected[-4:]))
+    report=dict(revision=revision,peer_bytes=peer_bytes,outcome=outcome,ranks=rows,errors=errors)
+    (run_dir/'summary.json').write_text(json.dumps(report,indent=2))
+    emit(stage='candidate_smoke',status='PASS' if all(r['validated'] for r in rows) else 'FAIL',
+         peer_bytes=peer_bytes,ranks=rows,errors=errors,report=str(run_dir/'summary.json'))
+    if not all(r['validated'] for r in rows): raise SystemExit(1)
+    raise SystemExit(0)
+
 if args['action'] == 'qualify_hccl_fixed_timeout':
     import shlex
     previous=root/'qualification/attempt.json'
