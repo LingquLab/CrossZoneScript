@@ -4,6 +4,7 @@ Run on the green Windows bridge. No NPU kernels, installs or existing-checkout
 updates are performed. Raw command output remains in the green task directory.
 """
 from pathlib import Path
+import hashlib
 import json
 import os
 import re
@@ -12,6 +13,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import tarfile
 
 REVISION = "56ba20237be196b37ce9efb059483ab1669f0c3c"
 BRANCH = "codex/megamoe-pooled-combine"
@@ -41,7 +43,9 @@ def run(label, argv, timeout, source=None, cwd=None):
         log.write(("\nSTEP " + label + "\n").encode())
         log.write(result.stdout + result.stderr)
     if result.returncode:
-        raise StepFailure(label + ":EXIT_" + str(result.returncode))
+        categories = re.findall(rb'CZD_ERROR ([A-Z_]+)', result.stderr)
+        reason = categories[-1].decode() if categories else "EXIT_" + str(result.returncode)
+        raise StepFailure(label + ":" + reason)
     return result.stdout.decode("utf-8", errors="replace")
 
 
@@ -58,14 +62,13 @@ def remote(ssh, host, script, timeout, source=None):
 PREFLIGHT = r'''set -eu
 test -d /home/cyj
 test -w /home/cyj
-command -v git >/dev/null
 command -v python3 >/dev/null
 python3 - <<'PY'
 import glob, json, os, re, shutil, subprocess
 from pathlib import Path
 devices = [p for p in glob.glob('/dev/davinci[0-9]*') if re.fullmatch(r'/dev/davinci[0-9]+', p)]
 info = {'arch': os.uname().machine, 'device_nodes': len(devices),
-        'npu_smi': bool(shutil.which('npu-smi')), 'bisheng_on_path': bool(shutil.which('bisheng'))}
+        'git_available': bool(shutil.which('git')), 'npu_smi': bool(shutil.which('npu-smi')), 'bisheng_on_path': bool(shutil.which('bisheng'))}
 if info['npu_smi']:
     try:
         result = subprocess.run(['npu-smi', 'info', '-l'], capture_output=True, text=True, timeout=12)
@@ -83,41 +86,80 @@ PY
 '''
 
 
-DEPLOY = r'''set -eu
-dest=DESTINATION_VALUE
-revision=REVISION_VALUE
-branch=BRANCH_VALUE
-origin=ORIGIN_VALUE
-check_checkout() {
-    test -d "$dest/.git"
-    test "$(git -C "$dest" rev-parse HEAD)" = "$revision"
-    test "$(git -C "$dest" symbolic-ref --short HEAD)" = "$branch"
-    test "$(git -C "$dest" remote get-url origin)" = "$origin"
-    test -z "$(git -C "$dest" status --porcelain)"
-    test -f "$dest/tests/megamoe_pooled/run_combine.sh"
-    test -f "$dest/docs/specs/megamoe-pooled/05-combine-validation.md"
-}
-if test -e "$dest" || test -L "$dest"; then
-    check_checkout
-    printf 'CZD_DEPLOY ALREADY_PRESENT\n'
-    exit 0
-fi
-stage=$(mktemp -d /home/cyj/.combine-deploy-56ba20237be1.XXXXXX)
-trap 'rm -rf -- "$stage"' EXIT
-cat > "$stage/source.bundle"
-git clone --quiet --single-branch --branch "$branch" "$stage/source.bundle" "$stage/repo"
-git -C "$stage/repo" remote set-url origin "$origin"
-test "$(git -C "$stage/repo" rev-parse HEAD)" = "$revision"
-test -z "$(git -C "$stage/repo" status --porcelain)"
-chown -R --reference=/home/cyj "$stage/repo"
-mv -T -n -- "$stage/repo" "$dest"
-test ! -e "$stage/repo"
-check_checkout
-printf 'CZD_DEPLOY CREATED\n'
+SNAPSHOT_INSTALL = r'''import hashlib, json, os, shutil, sys, tarfile, tempfile
+from pathlib import Path, PurePosixPath
+settings = json.loads(SETTINGS_JSON_LITERAL)
+destination = Path(settings['destination'])
+manifest_name = '.combine-deployment.json'
+def digest(path):
+    h = hashlib.sha256()
+    with path.open('rb') as source:
+        for chunk in iter(lambda: source.read(1048576), b''):
+            h.update(chunk)
+    return h.hexdigest()
+def verify(root, record):
+    assert record['commit'] == settings['commit'], 'COMMIT_MISMATCH'
+    assert record['archive_sha256'] == settings['archive_sha256'], 'ARCHIVE_MISMATCH'
+    files = record['files']
+    assert hashlib.sha256(json.dumps(files, sort_keys=True).encode()).hexdigest() == settings['manifest_sha256'], 'MANIFEST_MISMATCH'
+    actual = set()
+    for path in root.rglob('*'):
+        assert not path.is_symlink(), 'UNEXPECTED_SYMLINK'
+        if path.is_file() and path != root / manifest_name:
+            relative = path.relative_to(root).as_posix()
+            actual.add(relative)
+            assert relative in files and digest(path) == files[relative], 'SOURCE_MODIFIED'
+    assert actual == set(files), 'FILE_SET_MISMATCH'
+def install():
+    if os.path.lexists(destination):
+        assert destination.is_dir() and not destination.is_symlink(), 'DESTINATION_OCCUPIED'
+        record = json.loads((destination / manifest_name).read_text())
+        verify(destination, record)
+        print('CZD_DEPLOY ALREADY_PRESENT')
+        return
+    stage = Path(tempfile.mkdtemp(prefix='.combine-deploy-56ba20237be1.', dir=destination.parent))
+    try:
+        payload = stage / 'source.tar'
+        with payload.open('wb') as output:
+            shutil.copyfileobj(sys.stdin.buffer, output)
+        assert digest(payload) == settings['archive_sha256'], 'TRANSFER_HASH_MISMATCH'
+        tree = stage / 'source'
+        tree.mkdir()
+        with tarfile.open(payload, 'r:') as archive:
+            for member in archive:
+                relative = PurePosixPath(member.name)
+                assert not relative.is_absolute() and '..' not in relative.parts, 'UNSAFE_ARCHIVE_PATH'
+                assert member.isdir() or member.isfile(), 'UNSUPPORTED_ARCHIVE_ENTRY'
+                target = tree.joinpath(*relative.parts)
+                if member.isdir():
+                    target.mkdir(parents=True, exist_ok=True)
+                else:
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    with archive.extractfile(member) as source, target.open('xb') as output:
+                        shutil.copyfileobj(source, output)
+                    target.chmod(member.mode & 0o777)
+        files = {path.relative_to(tree).as_posix(): digest(path)
+                 for path in tree.rglob('*') if path.is_file()}
+        record = {**settings, 'files': files, 'deployment_kind': 'source_snapshot',
+                  'git_metadata_present': False}
+        (tree / manifest_name).write_text(json.dumps(record, sort_keys=True, indent=2))
+        verify(tree, record)
+        owner = destination.parent.stat()
+        for path in [tree, *tree.rglob('*')]:
+            os.chown(path, owner.st_uid, owner.st_gid)
+        assert not os.path.lexists(destination), 'DESTINATION_OCCUPIED'
+        os.rename(tree, destination)
+        verify(destination, record)
+        print('CZD_DEPLOY CREATED')
+    finally:
+        shutil.rmtree(stage)
+try:
+    install()
+except Exception as error:
+    category = str(error) if isinstance(error, AssertionError) else type(error).__name__.upper()
+    print('CZD_ERROR ' + category, file=sys.stderr)
+    sys.exit(1)
 '''
-for name, value in [("DESTINATION_VALUE", DESTINATION), ("REVISION_VALUE", REVISION),
-                    ("BRANCH_VALUE", BRANCH), ("ORIGIN_VALUE", ORIGIN)]:
-    DEPLOY = DEPLOY.replace(name, shlex.quote(value))
 
 
 def main():
@@ -134,27 +176,37 @@ def main():
             raise StepFailure(host + ":PREFLIGHT_RESULT_MISSING")
         results.append({"host": host, "environment": json.loads(records[0])})
 
-    # Transfer only public candidate Git objects from blue through green. Hosts
-    # need no GitHub credentials or direct outbound GitHub access.
+    # Export tracked source at the verified Git commit on green. Target hosts
+    # need neither Git nor GitHub credentials; dependencies remain separate.
     with tempfile.TemporaryDirectory(prefix="combine-deploy-", dir=Path.cwd()) as temporary:
         root = Path(temporary)
-        repository, bundle = root / "candidate.git", root / "candidate.bundle"
+        repository, archive = root / "candidate.git", root / "candidate.tar"
         run("candidate-clone", [git, "clone", "--quiet", "--bare", "--single-branch",
                                 "--branch", BRANCH, ORIGIN, str(repository)], 150)
         tip = run("candidate-tip", [git, "--git-dir", str(repository), "rev-parse", "HEAD"], 15).strip()
         if tip != REVISION:
             raise StepFailure("BRANCH_ADVANCED_REPIN_REQUIRED")
-        run("candidate-bundle", [git, "--git-dir", str(repository), "bundle", "create",
-                                 str(bundle), "refs/heads/" + BRANCH], 45)
+        run("candidate-archive", [git, "--git-dir", str(repository), "archive", "--format=tar",
+                                  "--output=" + str(archive), REVISION], 45)
+        archive_hash = hashlib.sha256(archive.read_bytes()).hexdigest()
+        with tarfile.open(archive, 'r:') as contents:
+            files = {member.name: hashlib.sha256(contents.extractfile(member).read()).hexdigest()
+                     for member in contents.getmembers() if member.isfile()}
+        settings = {'commit': REVISION, 'branch': BRANCH, 'origin': ORIGIN,
+                    'destination': DESTINATION, 'archive_sha256': archive_hash,
+                    'manifest_sha256': hashlib.sha256(json.dumps(files, sort_keys=True).encode()).hexdigest()}
+        program = SNAPSHOT_INSTALL.replace('SETTINGS_JSON_LITERAL', repr(json.dumps(settings)))
+        command = 'python3 -c ' + shlex.quote(program)
         for result in results:
             try:
-                with bundle.open("rb") as source:
-                    output = remote(ssh, result["host"], DEPLOY, 100, source)
+                with archive.open("rb") as source:
+                    output = remote(ssh, result["host"], command, 100, source)
                 markers = [line for line in output.splitlines() if line.startswith("CZD_DEPLOY ")]
                 if len(markers) != 1 or markers[0] not in ("CZD_DEPLOY CREATED", "CZD_DEPLOY ALREADY_PRESENT"):
                     raise StepFailure("DEPLOYMENT_RESULT_MISSING")
                 result.update(status=markers[0].split()[1], path=DESTINATION,
-                              commit=REVISION, branch=BRANCH, clean=True)
+                              commit=REVISION, branch=BRANCH, source_manifest_verified=True,
+                              deployment_kind="source_snapshot", files=len(files), archive_sha256=archive_hash)
             except StepFailure as error:
                 result.update(status="FAIL", reason=str(error))
 
