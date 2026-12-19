@@ -24,7 +24,7 @@ ssh = ['ssh', '-T', '-o', 'BatchMode=yes', '-o', 'IdentitiesOnly=yes', '-o', 'St
        '-o', 'ConnectTimeout=10', '-i', str(key), '-p', '32682', endpoint]
 remote_root = '/home/ma-user/modelarts/user-job-dir/clock/urma8p-' + revision[:12]
 args['root'] = remote_root
-logs = Path.cwd() / 'operations'
+logs = Path.cwd() / ('operations-' + revision[:12])
 logs.mkdir(exist_ok=True)
 
 def run(argv, label, timeout=180, **kwargs):
@@ -36,7 +36,7 @@ def run(argv, label, timeout=180, **kwargs):
         raise RuntimeError(label + ' failed')
 
 if args['action'] == 'build':
-    repo = Path.cwd() / 'candidate'
+    repo = Path.cwd() / ('candidate-' + revision[:12])
     repo.mkdir()
     env = dict(os.environ, GIT_TERMINAL_PROMPT='0')
     run(['git', 'init', '-q', str(repo)], 'git-init')
@@ -47,7 +47,7 @@ if args['action'] == 'build':
     assert actual == revision
     run(['git', '-C', str(repo), 'submodule', 'update', '--init', '--depth', '1', '--',
          '3rdparty/spdlog', '3rdparty/picojson'], 'submodules', timeout=240, env=env)
-    archive = Path.cwd() / 'candidate.tar.gz'
+    archive = Path.cwd() / ('candidate-' + revision[:12] + '.tar.gz')
     def filtered(member):
         return None if '.git' in Path(member.name).parts else member
     with tarfile.open(archive, 'w:gz') as output:
@@ -62,7 +62,7 @@ if args['action'] == 'build':
             'source-upload-stream', timeout=180, stdin=payload)
 
 if args['action'] == 'resume_upload_build':
-    archive = Path.cwd() / 'candidate.tar.gz'
+    archive = Path.cwd() / ('candidate-' + revision[:12] + '.tar.gz')
     assert archive.is_file()
     digest = hashlib.sha256(archive.read_bytes()).hexdigest()
     assert digest == args['archive_sha256'], 'Saved source archive differs'
