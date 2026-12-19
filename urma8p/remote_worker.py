@@ -41,6 +41,26 @@ def execute(script, label, timeout):
         raise SystemExit(1)
     emit(stage=label, status='PASS', log=str(log))
 
+if args['action'] == 'inspect_device_availability':
+    import re
+    result=subprocess.run(['npu-smi','info'],capture_output=True,text=True,timeout=15)
+    assert result.returncode==0,'Device availability query failed'
+    devices=[line.strip()[:300] for line in result.stdout.splitlines() if 'Ascend950' in line]
+    processes=[]
+    for line in result.stdout.splitlines():
+        columns=[part.strip() for part in line.split('|')[1:-1]]
+        if len(columns)<4 or not columns[0].isdigit() or not columns[1].isdigit(): continue
+        driver_pid=int(columns[1]); container_pid=int(columns[-1]) if columns[-1].isdigit() else driver_pid
+        owned=False
+        try:
+            output=(Path('/proc')/str(container_pid)/'fd/1').resolve()
+            owned=output.name.startswith('rank') and output.suffix=='.log' and str(output).startswith(str(root.parent)+'/urma8p-')
+        except OSError: pass
+        processes.append(dict(device=int(columns[0]),driver_pid=driver_pid,container_pid=container_pid,owned_test_log=owned))
+    emit(stage='device_availability',diagnostic_completed=True,device_rows=devices,
+         idle_device_count=result.stdout.count('No running processes found in NPU'),processes=processes)
+    raise SystemExit(0)
+
 if args['action'] == 'inspect_fullmesh_counter_format':
     observations=[]
     for query in ('port_info','bandwidth'):
