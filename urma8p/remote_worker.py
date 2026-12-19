@@ -565,12 +565,15 @@ if args['action']=='run_port_screen':
     env['PATH']='/usr/local/Ascend/driver/tools:'+env.get('PATH','')
     env['ASCEND_GLOBAL_LOG_LEVEL']='3';env['ASCEND_PROCESS_LOG_PATH']=str(directory/'plog')
     env['ASCEND_RT_VISIBLE_DEVICES']='0,1,2,3,4,5,6,7'
+    iterations=int(args.get('screen_iterations',20000));samples=int(args.get('screen_samples',3))
+    workers=int(args.get('screen_workers',32));screen_timeout=int(args.get('screen_timeout',300))
+    assert 1<=iterations<=100000 and 1<=samples<=10 and 1<=workers<=64 and 30<=screen_timeout<=900
     command=[sys.executable,str(tool),'--binary',str(binary),'--mode',mode,'--rootinfo','/etc/hccl_rootinfo.json',
-             '--output',str(directory),'--peer-bytes','134217728','--iterations','20000','--samples','3','--workers','32',
-             '--timeout','300','--weights','7','6','2','--chunk-kib','2048','--payload-batch','8' if mode=='fullmesh' else '4']
+             '--output',str(directory),'--peer-bytes','134217728','--iterations',str(iterations),'--samples',str(samples),'--workers',str(workers),
+             '--timeout',str(screen_timeout),'--weights','7','6','2','--chunk-kib','2048','--payload-batch','8' if mode=='fullmesh' else '4']
     with (root/('port-screen-'+mode+'-'+tag+'.log')).open('w') as log:
         process=subprocess.Popen(command,stdout=log,stderr=subprocess.STDOUT,env=env,start_new_session=True)
-        try: exit_code=process.wait(timeout=370)
+        try: exit_code=process.wait(timeout=screen_timeout+70)
         except subprocess.TimeoutExpired:
             os.killpg(process.pid,signal.SIGINT)
             try: exit_code=process.wait(timeout=30)
@@ -593,6 +596,7 @@ if args['action']=='run_port_screen':
     verified=exit_code==3 and report.get('status')=='UNQUALIFIED_NO_BASELINE' and report.get('functional_check')=='PASS' and len(port_results)==expected
     emit(stage='port_screen',status='COLLECTION_VERIFIED' if verified else 'FAIL',operator_mode=mode,exit_code=exit_code,
          bandwidth_qualification=report.get('status'),functional_check=report.get('functional_check'),physical_endpoints=len(port_results),
+         iterations=iterations,samples_per_port=samples,sampling_workers=workers,
          sample_count=len(report.get('samples',[])),active_window_samples=sum(bool(r.get('active_window')) for r in report.get('samples',[])),
          unit=report.get('unit'),groups=groups,per_port=port_results,occupancy_after=report.get('occupancy_after'),
          error=report.get('error'),execution_error=report.get('execution_error'),report=str(path))
