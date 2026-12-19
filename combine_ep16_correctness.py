@@ -14,6 +14,7 @@ import uuid
 import combine_build_runner as builder
 import combine_deploy_ep16 as deploy
 import combine_ep16_readiness as readiness
+import combine_ep16_wait as occupancy
 
 RUN = r'''from pathlib import Path
 import hashlib, json, os, re, shlex, signal, subprocess, sys
@@ -146,10 +147,11 @@ def main():
         result['reason'] = 'BINARY_HASHES_DIFFER'
         return emit(result)
     with ThreadPoolExecutor(max_workers=2) as pool:
-        checks = list(pool.map(readiness.probe, deploy.HOSTS))
-    result['prelaunch_idle'] = [item.get('occupancy') for item in checks]
-    if not all(item.get('ready') for item in checks):
+        checks = list(pool.map(occupancy.wait_host, deploy.HOSTS))
+    result['prelaunch_idle'] = [item.get('status') for item in checks]
+    if not all(item.get('safe_to_use') for item in checks):
         result['reason'] = 'PRELAUNCH_NOT_READY'
+        result['occupancy'] = checks
         return emit(result)
     run_name = 'combine-ep16-correctness-'+revision[:12]+'-'+uuid.uuid4().hex[:12]
     def run(item):
