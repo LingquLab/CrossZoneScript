@@ -41,6 +41,43 @@ def execute(script, label, timeout):
         raise SystemExit(1)
     emit(stage=label, status='PASS', log=str(log))
 
+if args['action'] == 'qualify_hccl_fixed_timeout':
+    import shlex
+    previous=root/'qualification/attempt.json'
+    record=json.loads(previous.read_text())
+    assert record['state']=='OUTPUT_CHECK_FAILED' and record.get('reason')=='HcclGetRootInfo failed despite zero process exit'
+    record['diagnosis']='Harness set HCCL_CONNECT_TIMEOUT=60 outside supported [120,7200]; initialization rejected before communication'
+    previous.write_text(json.dumps(record,indent=2))
+    fixed=root/'qualification-fixed-timeout'
+    fixed.mkdir()
+    binary=Path(record['binary'])
+    assert hashlib.sha256(binary.read_bytes()).hexdigest()==record['binary_sha256']
+    device=subprocess.run(['npu-smi','info'],capture_output=True,text=True,timeout=15)
+    assert device.returncode==0 and device.stdout.count('No running processes found in NPU')==8,'Devices not idle'
+    corrected=dict(record)
+    corrected.update(state='STARTING',correction='Unset invalid harness timeout overrides; use vendor defaults; outer process deadline remains 180s')
+    attempt=fixed/'attempt.json'
+    with attempt.open('x') as f:
+        json.dump(corrected,f,indent=2)
+    launch='set -eo pipefail\nsource /usr/local/Ascend/ascend-toolkit/set_env.sh\n'
+    launch+='export LD_LIBRARY_PATH=/usr/local/openmpi/lib:/usr/local/Ascend/driver/lib64/driver:/usr/local/Ascend/driver/lib64/common:${LD_LIBRARY_PATH:-}\n'
+    launch+='unset HCCL_CONNECT_TIMEOUT HCCL_EXEC_TIMEOUT\n'
+    launch+=shlex.join(record['argv'])+'\n'
+    try:
+        execute(launch,'hccl-qualification-fixed',180)
+    except SystemExit:
+        corrected['state']='FAILED_OR_TIMED_OUT'
+        attempt.write_text(json.dumps(corrected,indent=2))
+        raise
+    text=(root/'hccl-qualification-fixed.log').read_text(errors='replace')
+    lines=[line[:500] for line in text.splitlines() if any(t in line.lower() for t in ('success','error','fail','rank','check'))]
+    corrected['state']='EXITED_ZERO_REQUIRES_OUTPUT_REVIEW'
+    attempt.write_text(json.dumps(corrected,indent=2))
+    emit(stage='hccl_corrected_invocation_evidence',diagnostic_completed=True,
+         relevant_output=lines[-28:],binary_sha256=record['binary_sha256'],
+         attempt=str(attempt),output_log=str(root/'hccl-qualification-fixed.log'))
+    raise SystemExit(0)
+
 if args['action'] == 'inspect_rootinfo_logs':
     import re
     log = root/'hccl-qualification.log'
@@ -113,7 +150,7 @@ if args['action'] == 'qualify_hccl':
     import shlex
     launch = 'set -eo pipefail\nsource /usr/local/Ascend/ascend-toolkit/set_env.sh\n'
     launch += 'export LD_LIBRARY_PATH=/usr/local/openmpi/lib:/usr/local/Ascend/driver/lib64/driver:/usr/local/Ascend/driver/lib64/common:${LD_LIBRARY_PATH:-}\n'
-    launch += 'export HCCL_CONNECT_TIMEOUT=60 HCCL_EXEC_TIMEOUT=60\n'
+    launch += 'unset HCCL_CONNECT_TIMEOUT HCCL_EXEC_TIMEOUT\n'
     launch += shlex.join(command)+'\n'
     try:
         execute(launch, 'hccl-qualification', 180)
