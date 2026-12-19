@@ -8,7 +8,9 @@ import subprocess
 parser=argparse.ArgumentParser()
 parser.add_argument('--args-file',required=True)
 args=json.loads(Path(parser.parse_args().args_file).read_text(encoding='utf-8'))
-assert args['job_id']=='5a55207d-e8dd-4581-b653-43a93bb43019'
+jobs={'5a55207d-e8dd-4581-b653-43a93bb43019':32532,'738a007a-b3ad-4b23-99a3-18e2ae06ef1f':31587}
+assert args['job_id'] in jobs
+ssh_port=jobs[args['job_id']]
 key=Path('D:/work/盘古训练关键问题/pem/public_huabei3_fp8.pem')
 assert key.is_file()
 code=r'''import collections,json,platform,shutil,subprocess
@@ -33,10 +35,18 @@ if rootinfo.is_file():
  result['ranks']=ranks
 candidate=Path('/home/ma-user/modelarts/user-job-dir/clock/urma8p-5f16f81befb3')
 result['candidate_state']={name:(candidate/name).exists() for name in ('source','candidate.tar.gz','build.log','build-manifest.json','qualification-job-5a55207d/attempt.json')}
+old_report=candidate/'ports-fullmesh-all-ports-fullmesh-r2/summary.json'
+result['previous_port_report_exists']=old_report.is_file()
+if old_report.is_file():
+ previous=json.loads(old_report.read_text())
+ result['previous_port_report']={k:previous.get(k) for k in ('status','functional_check','error','execution_error')}
+ result['previous_port_samples']=len(previous.get('samples',[]))
 print(json.dumps(result))
 '''
+code=code.replace('5a55207d-e8dd-4581-b653-43a93bb43019',args['job_id'])
+code=code.replace('qualification-job-5a55207d/attempt.json','qualification-job-'+args['job_id'][:8]+'/attempt.json')
 argv=['ssh','-T','-o','BatchMode=yes','-o','IdentitiesOnly=yes','-o','StrictHostKeyChecking=accept-new',
-      '-o','ConnectTimeout=10','-o','ConnectionAttempts=1','-i',str(key),'-p','32532',
+      '-o','ConnectTimeout=10','-o','ConnectionAttempts=1','-i',str(key),'-p',str(ssh_port),
       'root@csbjupyter.siye.cn-north-12g.console-his.huaweicloud.com','python3 -']
 result=subprocess.run(argv,input=code,capture_output=True,text=True,timeout=40)
 records=[]
