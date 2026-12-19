@@ -10,28 +10,23 @@ import tempfile
 import combine_deploy_ep16 as deploy
 
 BUILD = r'''from pathlib import Path
-import hashlib, json, os, re, shutil, subprocess, sys
+import hashlib, json, os, re, shutil, signal, subprocess, sys
 root = Path(destination)
 sdk_candidates = [os.environ.get('ASCEND_HOME_PATH', ''), '/usr/local/Ascend/ascend-toolkit/latest', '/usr/local/Ascend/cann']
 sdk = next((Path(path) for path in sdk_candidates if path and (Path(path) / 'bin/bisheng').is_file()), None)
 tilexr = Path('/home/cyj/TileXR')
 libraries = sorted({path.resolve() for path in tilexr.rglob('libtile-comm.so') if path.is_file()}, key=str)
-pairs = []
-for library in libraries:
-    for include in [library.parent.parent / 'include', tilexr / 'install/include', tilexr / 'include']:
-        if (include / 'tilexr/comm/api.h').is_file():
-            pairs.append((include.resolve(), library.parent))
-            break
-report = {'host': host, 'commit': revision, 'source': str(root), 'npu_launched': False}
-if sdk is None or not pairs:
-    report.update(status='BLOCKED', reason='CANN_COMPILER_OR_TILEXR_SDK_NOT_FOUND',
-                  cann_compiler_found=sdk is not None, tilexr_library_count=len(libraries), tilexr_sdk_found=bool(pairs))
+includes = [tilexr / 'install/include', tilexr / 'include']
+includes.extend(library.parent.parent / 'include' for library in libraries)
+include = next((path for path in includes if (path / 'tilexr/comm/api.h').is_file()), None)
+report = {'host': host, 'commit': revision, 'source': str(root), 'npu_launched': False,
+          'cann_compiler_found': sdk is not None, 'tilexr_header_found': include is not None,
+          'tilexr_library_count': len(libraries)}
+if sdk is None or include is None:
+    report.update(status='BLOCKED', reason='CANN_COMPILER_OR_TILEXR_HEADERS_NOT_FOUND')
     print('CZD_BUILD ' + json.dumps(report, sort_keys=True))
     sys.exit(1)
-include, library = pairs[0]
-environment_files = [sdk / 'set_env.sh', sdk.parent / 'set_env.sh']
-environment = next((path for path in environment_files if path.is_file()), None)
-report.update(cann_root=str(sdk.resolve()), tilexr_include=str(include), tilexr_library=str(library))
+report.update(cann_root=str(sdk.resolve()), tilexr_include=str(include.resolve()))
 versions = []
 for path in [sdk / 'version.info', sdk / 'compiler/version.info', sdk / 'ascend_toolkit_install.info']:
     if path.is_file():
@@ -39,30 +34,67 @@ for path in [sdk / 'version.info', sdk / 'compiler/version.info', sdk / 'ascend_
             if re.match(r'(?i)^(?:version|package_version)\s*[:=]', line.strip()):
                 versions.append(line.strip()[:100])
 report['cann_version_metadata'] = versions
-log = root / 'build-only.log'
 build = root / '.build/pooled_combine'
-parts = ['set -e']
-if environment is not None:
-    parts.append('source ' + shlex.quote(str(environment)))
-parts.extend(['export ASCEND_HOME_PATH=' + shlex.quote(str(sdk)),
-              'export TILEXR_INCLUDE_DIR=' + shlex.quote(str(include)),
-              'export TILEXR_LIBRARY_DIR=' + shlex.quote(str(library)),
-              'bash ' + shlex.quote(str(root / 'tests/megamoe_pooled/run_combine_distributed.sh')) + ' build ' + shlex.quote(str(build))])
-try:
-    with log.open('wb') as capture:
-        result = subprocess.run(['bash', '-lc', '\n'.join(parts)], stdout=capture, stderr=subprocess.STDOUT, timeout=300)
-    ok = result.returncode == 0 and (build / 'combine.o').is_file() and (build / 'combine_distributed_host').is_file()
-    report.update(status='PASS' if ok else 'FAIL', exit_code=result.returncode)
-except subprocess.TimeoutExpired:
-    ok = False
-    report.update(status='TIMEOUT', reason='BUILD_PROCESS_TIMEOUT')
-for name in ['combine.o', 'combine_distributed_host']:
+build.mkdir(parents=True, exist_ok=True)
+environment = next((p for p in [sdk / 'set_env.sh', sdk.parent / 'set_env.sh'] if p.is_file()), None)
+stages = []
+def stage(name, argv, timeout):
+    log = build / (name + '.log')
+    lines = ['set -e']
+    if environment:
+        lines.append('source ' + shlex.quote(str(environment)))
+    lines.append(shlex.join([str(x) for x in argv]))
+    try:
+        with log.open('wb') as capture:
+            process = subprocess.Popen(['bash', '-lc', '\n'.join(lines)], stdin=subprocess.DEVNULL,
+                                       stdout=capture, stderr=subprocess.STDOUT, start_new_session=True)
+            try:
+                code = process.wait(timeout=timeout)
+                item = {'stage': name, 'exit_code': code}
+            except subprocess.TimeoutExpired:
+                os.killpg(process.pid, signal.SIGTERM)
+                try:
+                    process.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    os.killpg(process.pid, signal.SIGKILL)
+                    process.wait(timeout=5)
+                item = {'stage': name, 'exit_code': None, 'status': 'TIMEOUT'}
+    except OSError:
+        item = {'stage': name, 'exit_code': 127, 'status': 'COMPILER_OR_LINKER_START_FAILED'}
+    if item['exit_code'] != 0:
+        text = log.read_bytes()[-65536:].decode('utf-8', errors='replace')
+        item['errors'] = [line[:220] for line in text.splitlines() if re.search(r'error:|undefined reference|cannot find|No such file|not found', line, re.I)][:6]
+    stages.append(item)
+    return item['exit_code'] == 0
+kernel_flags = ['-O2', '--npu-arch=dav-3510', '--cce-aicore-only', '-mllvm', '-enable-hiipu-vf-loop-unroll',
+                '-mllvm', '-cce-aicore-dcpreload-args=false', '--cce-disable-vf-stack-reserved-ubuf',
+                '-Wno-deprecated-declarations', '-std=c++20', '-I'+str(root/'deep_gemm/include'),
+                '-I'+str(include), '-I'+str(sdk/'aarch64-linux/asc/include/adv_api')]
+# Keep the same concepts workaround used by the repository build script.
+os.environ['CCC_OVERRIDE_OPTIONS'] = '+-U__cpp_concepts'
+device_ok = stage('device-compile', [sdk/'bin/bisheng', *kernel_flags, '-c', root/'tests/megamoe_pooled/combine_snapshot.asc', '-o', build/'combine.rel.o'], 240)
+device_link_ok = device_ok and stage('device-link', [sdk/'bin/ld.lld', '-m', 'aicorelinux', '-Ttext', '0', '--no-mmap-output-file', build/'combine.rel.o', '-o', build/'combine.o'], 30)
+cxx = os.environ.get('CXX', 'g++')
+host_ok = stage('host-compile', [cxx, '-std=c++20', '-O2', '-Wall', '-Wextra', '-Werror', '-I'+str(root/'deep_gemm/include'),
+                '-I'+str(include), '-I'+str(sdk/'include'), '-c', root/'tests/megamoe_pooled/combine_distributed_host.cpp',
+                '-o', build/'combine_distributed_host.o'], 120)
+host_link_ok = False
+if libraries and host_ok:
+    library = libraries[0].parent
+    report['tilexr_library'] = str(library)
+    host_link_ok = stage('host-link', [cxx, build/'combine_distributed_host.o', '-L'+str(library), '-ltile-comm',
+                        '-L'+str(sdk/'lib64'), '-lascendcl', '-ldl', '-Wl,-rpath,'+str(library),
+                        '-Wl,-rpath,'+str(sdk/'lib64'), '-o', build/'combine_distributed_host'], 30)
+ok = device_link_ok and host_link_ok
+report.update(status='PASS' if ok else ('BLOCKED' if device_link_ok and host_ok and not libraries else 'FAIL'),
+              device_compiled=device_ok, device_linked=device_link_ok, host_compiled=host_ok, host_linked=host_link_ok,
+              stages=stages)
+if not libraries:
+    report['missing_dependency'] = 'libtile-comm.so'
+for name in ['combine.o', 'combine_distributed_host.o', 'combine_distributed_host']:
     path = build / name
     if path.is_file():
         report[name] = {'bytes': path.stat().st_size, 'sha256': hashlib.sha256(path.read_bytes()).hexdigest()}
-if not ok:
-    text = log.read_bytes()[-65536:].decode('utf-8', errors='replace')
-    report['errors'] = [line[:220] for line in text.splitlines() if re.search(r'error:|undefined reference|cannot find|No such file|not found', line, re.I)][:8]
 print('CZD_BUILD ' + json.dumps(report, sort_keys=True))
 sys.exit(0 if ok else 1)
 '''
@@ -89,7 +121,7 @@ def main():
         packet.seek(0)
         log_start = deploy.LOG.stat().st_size
         try:
-            output = deploy.remote(deploy.shutil.which('ssh'), host, 'python3 -c ' + shlex.quote(loader), 330, packet)
+            output = deploy.remote(deploy.shutil.which('ssh'), host, 'python3 -c ' + shlex.quote(loader), 510, packet)
         except deploy.StepFailure as error:
             # Return only the controlled build report from the saved command
             # capture, rather than rerunning a possibly completed build.
