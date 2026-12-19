@@ -41,6 +41,18 @@ def execute(script, label, timeout):
         raise SystemExit(1)
     emit(stage=label, status='PASS', log=str(log))
 
+if args['action'] == 'inspect_fullmesh_counter_format':
+    observations=[]
+    for query in ('port_info','bandwidth'):
+        command=['hccn_tool','-g','-'+query,'-i','0','-u','0','-p','0']
+        if query=='bandwidth': command+=['-time','100']
+        result=subprocess.run(command,capture_output=True,text=True,timeout=15)
+        lines=[line.strip()[:240] for line in (result.stdout+'\n'+result.stderr).splitlines()
+               if line.strip() and not any(word in line.lower() for word in ('addr','eid','mac','serial','guid','uuid'))]
+        observations.append(dict(query=query,device=0,udie=0,port=0,query_exit=result.returncode,output=lines[:35]))
+    emit(stage='fullmesh_counter_format',diagnostic_completed=True,observations=observations)
+    raise SystemExit(0)
+
 if args['action'] == 'inspect_fullmesh_port_speeds':
     document=json.loads(Path('/etc/hccl_rootinfo.json').read_text())
     topo=json.loads(Path(document['topo_file_path']).read_text())
