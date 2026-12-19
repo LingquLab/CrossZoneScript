@@ -41,6 +41,31 @@ def execute(script, label, timeout):
         raise SystemExit(1)
     emit(stage=label, status='PASS', log=str(log))
 
+if args['action'] == 'inspect_fullmesh_port_mapping':
+    document=json.loads(Path('/etc/hccl_rootinfo.json').read_text())
+    topo=json.loads(Path(document['topo_file_path']).read_text())
+    ports={i:set() for i in range(8)}
+    def collect(value):
+        if isinstance(value,dict):
+            if 'local_a' in value and 'local_b' in value:
+                a=int(value['local_a']); b=int(value['local_b'])
+                if a in ports and b in ports and a!=b:
+                    ports[a].update(value.get('local_a_ports',[]))
+                    ports[b].update(value.get('local_b_ports',[]))
+            for child in value.values(): collect(child)
+        elif isinstance(value,list):
+            for child in value: collect(child)
+    collect(topo)
+    emit(stage='fullmesh_port_mapping',diagnostic_completed=True,
+         devices=[dict(local_id=i,topology_ports=sorted(names)) for i,names in ports.items()])
+    result=subprocess.run(['hccn_tool','-g','-dev_info','-i','0'],capture_output=True,text=True,timeout=15)
+    lines=[line.strip()[:300] for line in (result.stdout+'\n'+result.stderr).splitlines()
+           if any(word in line.lower() for word in ('udie','port','device','name','fail','error'))
+           and not any(word in line.lower() for word in ('eid','addr','serial','mac','guid','uuid'))]
+    emit(stage='port_device_metadata',diagnostic_completed=True,query_exit=result.returncode,
+         relevant_lines=lines[:50])
+    raise SystemExit(0)
+
 if args['action'] == 'inspect_hccn_get_help':
     result=subprocess.run(['hccn_tool','-h','-g'],capture_output=True,text=True,timeout=15)
     lines=(result.stdout+'\n'+result.stderr).splitlines()
