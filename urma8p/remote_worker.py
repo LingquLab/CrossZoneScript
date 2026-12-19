@@ -536,7 +536,8 @@ if args['action'] in ('run_smoke','run_wire_sample'):
     import time
     wire=args['action']=='run_wire_sample'
     if args.get('job_id'):
-        verify_new_job_qualification()
+        qualification=root/'qualification-job-5a55207d/attempt.json'
+        q=verify_new_job_qualification()
     else:
         # 同一主机、设备子集和 CANN 的资格记录跨候选提交复用，不重新运行 HCCL。
         qualified_root=root.parent/'urma8p-270faf0ea44a'

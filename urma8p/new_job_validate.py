@@ -11,7 +11,8 @@ parser.add_argument('--args-file',required=True)
 args=json.loads(Path(parser.parse_args().args_file).read_text(encoding='utf-8'))
 revision=args['revision']
 assert revision=='5f16f81befb34e08111852e2a9532929a0f0db4b'
-folder=Path.cwd()/('new-job-5a55207d-validation-'+revision[:12]);folder.mkdir()
+trial=int(args.get('trial',1));assert trial in (1,2)
+folder=Path.cwd()/('new-job-5a55207d-validation-'+revision[:12]+('-r'+str(trial) if trial>1 else ''));folder.mkdir()
 stages=[]
 for tag,mode,size in [('pure-small','fullmesh',512),('hybrid-small','hybrid',65540),('control-small','control',65540)]:
     stages.append((tag,dict(action='run_smoke',operator_mode=mode,peer_bytes=size,checks=8,warmup=2,
@@ -20,6 +21,7 @@ for tag,mode,size in [('pure-small','fullmesh',512),('hybrid-small','hybrid',655
 for mode in ('fullmesh','hybrid'):
     stages.append(('all-ports-'+mode,dict(action='run_port_screen',operator_mode=mode,timeout=440)))
 for tag,fields in stages:
+    if trial>1: tag+='-r'+str(trial)
     child=dict(revision=revision,job_id='5a55207d-e8dd-4581-b653-43a93bb43019',ssh_port=32532,run_tag=tag,**fields)
     request=folder/(tag+'-request.json');request.write_text(json.dumps(child),encoding='utf-8')
     result=subprocess.run([sys.executable,str(Path(__file__).with_name('bridge.py')),'--args-file',str(request)],
