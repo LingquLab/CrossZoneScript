@@ -24,8 +24,10 @@ ssh = ['ssh', '-T', '-o', 'BatchMode=yes', '-o', 'IdentitiesOnly=yes', '-o', 'St
        '-o', 'ConnectTimeout=10', '-i', str(key), '-p', '32682', endpoint]
 remote_root = '/home/ma-user/modelarts/user-job-dir/clock/urma8p-' + revision[:12]
 args['root'] = remote_root
-logs = Path.cwd() / ('operations-' + revision[:12])
-logs.mkdir(exist_ok=True)
+log_tag=args['action']+'-'+str(args.get('peer_bytes','meta'))+'-'+args.get('run_tag','default')
+assert len(log_tag)<120 and all(c.isalnum() or c in '-_' for c in log_tag)
+logs = Path.cwd() / ('operations-' + revision[:12]) / log_tag
+logs.mkdir(parents=True,exist_ok=True)
 
 def run(argv, label, timeout=180, **kwargs):
     with (logs / (label + '.log')).open('wb') as log:

@@ -41,6 +41,21 @@ def execute(script, label, timeout):
         raise SystemExit(1)
     emit(stage=label, status='PASS', log=str(log))
 
+if args['action'] == 'inspect_link_query_tools':
+    import shutil
+    hints=[]
+    for name in ('npu-smi','uburma_admin'):
+        path=shutil.which(name)
+        if path is None:
+            hints.append(dict(tool=name,available=False)); continue
+        command=[path,'info','-h'] if name=='npu-smi' else [path,'-h']
+        result=subprocess.run(command,capture_output=True,text=True,timeout=15)
+        lines=[line.strip()[:300] for line in (result.stdout+'\n'+result.stderr).splitlines()
+               if any(word in line.lower() for word in ('bandwidth','network','port','link','speed','type','show','stat','ub'))]
+        hints.append(dict(tool=name,available=True,help_exit=result.returncode,query_help=lines[:30]))
+    emit(stage='link_query_tools',diagnostic_completed=True,tools=hints)
+    raise SystemExit(0)
+
 if args['action'] == 'inspect_topology_limits':
     document=json.loads(Path('/etc/hccl_rootinfo.json').read_text())
     topology=Path(document['topo_file_path'])

@@ -11,11 +11,11 @@ parser=argparse.ArgumentParser()
 parser.add_argument('--args-file',required=True)
 args=json.loads(Path(parser.parse_args().args_file).read_text(encoding='utf-8'))
 assert args['revision']=='7a2b99e588f314b83d90383c65aff19c30de2aea'
-configs=[(256,16),(1024,16),(1024,64),(4096,16)]
-folder=Path.cwd()/('tuning-'+args['revision'][:12])
+configs=[(512,16),(1024,4),(1024,8),(2048,8),(1024,16)]
+folder=Path.cwd()/('tuning2-'+args['revision'][:12])
 folder.mkdir()
 for chunk,batch in configs:
-    tag='c'+str(chunk)+'-b'+str(batch)
+    tag='r2-c'+str(chunk)+'-b'+str(batch)
     child=dict(action='run_smoke',revision=args['revision'],peer_bytes=134217728,timeout=390,
                checks=8,warmup=10,iterations=30,batches=3,run_seconds=300,require_device_status=True,
                chunk_kib=chunk,payload_batch=batch,run_tag=tag)
