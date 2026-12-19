@@ -1,5 +1,5 @@
 # Copyright (c) 2026 TileXR Project.
-# 在独立任务目录构建固定候选并返回产物身份；不运行 NPU 测试、不修改系统安装。
+# 在独立任务目录构建候选、核对环境并执行显式请求的资格测试；不修改系统安装。
 import hashlib
 import json
 import os
@@ -40,6 +40,51 @@ def execute(script, label, timeout):
         emit(stage=label, status='FAIL', exit_code=process.returncode, errors=errors[-10:], log=str(log))
         raise SystemExit(1)
     emit(stage=label, status='PASS', log=str(log))
+
+if args['action'] == 'qualify_hccl':
+    import shutil
+    qualification = root/'qualification'
+    qualification.mkdir()
+    installed = Path('/usr/local/Ascend/cann-9.2.2/tools/hccl_test')
+    assert installed.is_dir()
+    shutil.copytree(installed, qualification/'hccl_test', symlinks=True)
+    script = 'set -eo pipefail\nsource /usr/local/Ascend/ascend-toolkit/set_env.sh\n'
+    script += 'export LD_LIBRARY_PATH=/usr/local/openmpi/lib:/usr/local/Ascend/driver/lib64/driver:/usr/local/Ascend/driver/lib64/common:${LD_LIBRARY_PATH:-}\n'
+    script += 'cd '+str(qualification/'hccl_test')+'\n'
+    script += 'make MPI_HOME=/usr/local/openmpi ASCEND_DIR=/usr/local/Ascend/ascend-toolkit/latest -j8\n'
+    execute(script, 'hccl-tool-build', 240)
+    tools = list((qualification/'hccl_test').rglob('alltoall_test'))
+    tools = [p for p in tools if p.is_file() and os.access(p, os.X_OK)]
+    assert len(tools) == 1, 'Expected one compiled official alltoall_test'
+    binary = tools[0]
+    device = subprocess.run(['npu-smi','info'],capture_output=True,text=True,timeout=15)
+    assert device.returncode == 0 and device.stdout.count('No running processes found in NPU') == 8, 'Devices are not all idle'
+    command = ['/usr/local/openmpi/bin/mpirun','--allow-run-as-root','--oversubscribe','--bind-to','none','-np','8',
+               str(binary),'-p','8','-b','4K','-e','64M','-f','4','-d','int32','-w','3','-n','10','-c','1']
+    record = dict(revision=revision, binary=str(binary), binary_sha256=hashlib.sha256(binary.read_bytes()).hexdigest(),
+                  argv=command, devices=list(range(8)), cann='9.2.2', state='STARTING')
+    attempt = qualification/'attempt.json'
+    with attempt.open('x') as f:
+        json.dump(record,f,indent=2)
+    import shlex
+    launch = 'set -eo pipefail\nsource /usr/local/Ascend/ascend-toolkit/set_env.sh\n'
+    launch += 'export LD_LIBRARY_PATH=/usr/local/openmpi/lib:/usr/local/Ascend/driver/lib64/driver:/usr/local/Ascend/driver/lib64/common:${LD_LIBRARY_PATH:-}\n'
+    launch += 'export HCCL_CONNECT_TIMEOUT=60 HCCL_EXEC_TIMEOUT=60\n'
+    launch += shlex.join(command)+'\n'
+    try:
+        execute(launch, 'hccl-qualification', 180)
+    except SystemExit:
+        record['state']='FAILED_OR_TIMED_OUT'
+        attempt.write_text(json.dumps(record,indent=2))
+        raise
+    text = (root/'hccl-qualification.log').read_text(errors='replace')
+    lines = [line[:500] for line in text.splitlines() if any(t in line.lower() for t in ('success','error','fail','rank','check'))]
+    record['state']='EXITED_ZERO_REQUIRES_OUTPUT_REVIEW'
+    attempt.write_text(json.dumps(record,indent=2))
+    emit(stage='hccl_qualification_evidence', diagnostic_completed=True,
+         binary_sha256=record['binary_sha256'], argv=command,
+         relevant_output=lines[-28:], output_log=str(root/'hccl-qualification.log'), attempt=str(attempt))
+    raise SystemExit(0)
 
 if args['action'] == 'inspect_environment':
     roots = [Path('/home/ma-user/work'), Path('/home/ma-user/modelarts/user-job-dir/clock'),
