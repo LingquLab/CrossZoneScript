@@ -36,3 +36,23 @@ if binary.is_file():
     result=subprocess.run(['ldd',str(binary)],capture_output=True,text=True,timeout=10)
     print(json.dumps(dict(stage='hccl_dependencies', relevant=[line.strip() for line in result.stdout.splitlines()
           if any(t in line.lower() for t in ('mpi','hccl','ascend_hal','not found'))][:12])))
+
+# 核对既有 benchmark 中引用的配置路径，不回传源文件或地址内容。
+import re
+references=[]
+for directory in (Path('/root/ub-union-benchmark-9a110b34'),Path('/root/ubx-ep16-urma-79-topology')):
+    if not directory.is_dir():
+        continue
+    scanned=0
+    for base,dirs,files in os.walk(directory):
+        dirs[:]=[d for d in dirs if not d.startswith('.') and d not in ('build','data','logs','log','__pycache__')]
+        if len(Path(base).relative_to(directory).parts)>=4: dirs[:]=[]
+        for name in files:
+            scanned+=1
+            path=Path(base)/name
+            if path.suffix not in ('.sh','.py','.md','.json') or path.stat().st_size>262144: continue
+            text=path.read_text(errors='replace')
+            targets=sorted(set(re.findall(r'/(?:etc|root)/[A-Za-z0-9_./-]*(?:rootinfo|root_info)[A-Za-z0-9_./-]*[.]json',text,re.I)))
+            if targets and len(references)<15: references.append(dict(file=str(path),referenced_paths=targets))
+        if scanned>1000: break
+print(json.dumps(dict(stage='lab_rootinfo_references',references=references)))

@@ -41,6 +41,25 @@ def execute(script, label, timeout):
         raise SystemExit(1)
     emit(stage=label, status='PASS', log=str(log))
 
+if args['action'] == 'inspect_rootinfo_address_types':
+    import re
+    path=Path(os.environ.get('TILEXR_UDMA_ROOTINFO_PATH','/etc/hccl_rootinfo.json'))
+    document=json.loads(path.read_text()); counts={}
+    def types(value):
+        if isinstance(value,dict):
+            if 'addr' in value:
+                tag=value.get('addr_type'); address=value['addr']
+                key=json.dumps(dict(addr_type=tag,tag_type=type(tag).__name__,
+                    is_32hex=isinstance(address,str) and bool(re.fullmatch('[0-9a-fA-F]{32}',address))),sort_keys=True)
+                counts[key]=counts.get(key,0)+1
+            for child in value.values(): types(child)
+        elif isinstance(value,list):
+            for child in value: types(child)
+    types(document)
+    emit(stage='rootinfo_address_types',diagnostic_completed=True,
+         counts=[dict(shape=json.loads(key),count=count) for key,count in counts.items()])
+    raise SystemExit(0)
+
 if args['action'] == 'inspect_rootinfo_schema':
     import re
     path=Path(os.environ.get('TILEXR_UDMA_ROOTINFO_PATH','/etc/hccl_rootinfo.json'))
