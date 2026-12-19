@@ -8,7 +8,7 @@ import subprocess
 parser=argparse.ArgumentParser()
 parser.add_argument('--args-file',required=True)
 args=json.loads(Path(parser.parse_args().args_file).read_text(encoding='utf-8'))
-jobs={'5a55207d-e8dd-4581-b653-43a93bb43019':32532,'738a007a-b3ad-4b23-99a3-18e2ae06ef1f':31587}
+jobs={'5a55207d-e8dd-4581-b653-43a93bb43019':32532,'738a007a-b3ad-4b23-99a3-18e2ae06ef1f':31587,'b842e680-85cf-4dcd-84e1-1d6e514f605f':30851}
 assert args['job_id'] in jobs
 ssh_port=jobs[args['job_id']]
 key=Path('D:/work/盘古训练关键问题/pem/public_huabei3_fp8.pem')
@@ -41,6 +41,16 @@ if old_report.is_file():
  previous=json.loads(old_report.read_text())
  result['previous_port_report']={k:previous.get(k) for k in ('status','functional_check','error','execution_error')}
  result['previous_port_samples']=len(previous.get('samples',[]))
+ result['retained_port_samples']=[{k:row[k] for k in ('device','udie','port','role','frame','TX','RX','active_window','start_monotonic','end_monotonic','unit') if k in row} for row in previous.get('samples',[])[:500]]
+ result['retained_rank_results']=[]
+ for device in range(8):
+  path=old_report.parent/('rank'+str(device)+'.log');rows=[]
+  if path.is_file() and path.stat().st_size<1024*1024:
+   for line in path.read_text(errors='replace').splitlines():
+    try:value=json.loads(line)
+    except ValueError:continue
+    if isinstance(value,dict) and value.get('rank')==device:rows.append(value)
+  result['retained_rank_results'].append(dict(rank=device,records=rows))
 print(json.dumps(result))
 '''
 code=code.replace('5a55207d-e8dd-4581-b653-43a93bb43019',args['job_id'])
