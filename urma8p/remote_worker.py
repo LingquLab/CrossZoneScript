@@ -41,6 +41,34 @@ def execute(script, label, timeout):
         raise SystemExit(1)
     emit(stage=label, status='PASS', log=str(log))
 
+if args['action'] == 'inspect_rootinfo_logs':
+    import re
+    log = root/'hccl-qualification.log'
+    stamp = log.stat().st_mtime
+    candidates = []
+    for directory in (Path('/root/ascend/log/debug/plog'), Path('/root/ascend/log/run/plog')):
+        if directory.is_dir():
+            for path in directory.iterdir():
+                if path.is_file() and abs(path.stat().st_mtime-stamp) < 180:
+                    candidates.append(path)
+    candidates.sort(key=lambda p:abs(p.stat().st_mtime-stamp))
+    rows = []
+    for path in candidates[:8]:
+        with path.open('rb') as stream:
+            stream.seek(max(0,path.stat().st_size-262144))
+            text=stream.read().decode('utf-8',errors='replace')
+        lines = [line for line in text.splitlines() if any(t in line.lower() for t in
+                 ('getrootinfo','get_root_info','root info','rootinfo','[error]'))]
+        for line in lines[-4:]:
+            line = re.sub(r'(?<![0-9])(?:[0-9]{1,3}\.){3}[0-9]{1,3}(?![0-9])','<ip>',line)
+            rows.append(dict(file=path.name,excerpt=line[:900]))
+    binary=root/'qualification/hccl_test/bin/alltoall_test'
+    result=subprocess.run(['ldd',str(binary)],capture_output=True,text=True,timeout=10)
+    libraries=[line.strip() for line in result.stdout.splitlines() if any(t in line.lower() for t in ('hccl','ascend_hal','runtime','not found'))]
+    emit(stage='rootinfo_saved_logs', diagnostic_completed=True, matching_log_files=len(candidates),
+         excerpts=rows[:16], relevant_libraries=libraries[:10], operator_executed=False)
+    raise SystemExit(0)
+
 if args['action'] == 'inspect_hccl_failure':
     log = root/'hccl-qualification.log'
     text = log.read_text(errors='replace') if log.exists() else ''
