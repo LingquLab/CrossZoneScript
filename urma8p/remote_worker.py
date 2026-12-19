@@ -658,17 +658,27 @@ cmake -S . -B "$TASK_ROOT/build" -DCMAKE_BUILD_TYPE=Release \
  -DTILEXR_COLLECTIVES_ENABLE_PROFILING=OFF
 cmake --build "$TASK_ROOT/build" --target test_urma_fullmesh8 --parallel 8
 '''
+if args.get('hybrid_build',False):
+    build_script=build_script.replace('--target test_urma_fullmesh8 --parallel 8',
+        '--target test_urma_fullmesh8 test_urma_fullmesh_clos8 test_urma_alltoall8_control --parallel 8')
 execute('export TASK_ROOT=' + str(root) + '\n' + build_script, 'build', args.get('timeout', 720))
 files = [root/'build/tests/collectives/test_urma_fullmesh8',
          root/'build/src/collectives/libtilexr-collectives.so',
          root/'build/src/collectives/tilexr/kernels/tilexr_alltoall_urma_fullmesh8_kernel.o',
          root/'build/src/comm/libtile-comm.so',
          root/'build/src/diagnostics/libtilexr-diagnostics.so']
+if args.get('hybrid_build',False):
+    files += [root/'build/tests/collectives/test_urma_fullmesh_clos8',
+              root/'build/tests/collectives/test_urma_alltoall8_control',
+              root/'build/src/collectives/tilexr/kernels/tilexr_alltoall_urma_fullmesh_clos8_kernel.o']
 artifacts = []
 for path in files:
     assert path.is_file(), str(path)
     artifacts.append(dict(path=str(path), bytes=path.stat().st_size,
                           sha256=hashlib.sha256(path.read_bytes()).hexdigest()))
+if args.get('hybrid_build',False):
+    pure=[item for item in artifacts if Path(item['path']).name=='tilexr_alltoall_urma_fullmesh8_kernel.o']
+    assert len(pure)==1 and pure[0]['sha256']=='5ad5f3bebdb38d395dae86c4efa2716572e0263ee383be0620ab7394070f0a0c', 'Pure Fullmesh kernel binary differs from verified baseline'
 manifest = dict(revision=revision, source_archive_sha256=args['archive_sha256'], artifacts=artifacts)
 (root/'build-manifest.json').write_text(json.dumps(manifest, indent=2))
 emit(stage='artifacts', status='PASS', root=str(root), artifacts=artifacts)
