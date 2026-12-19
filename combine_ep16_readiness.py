@@ -88,7 +88,10 @@ def probe(host):
     with tempfile.TemporaryFile() as packet:
         packet.write(str(len(payload)).encode('ascii') + b'\n' + payload)
         packet.seek(0)
-        output = deploy.remote(shutil.which('ssh'), host, 'python3 -c ' + shlex.quote(loader), 60, packet)
+        try:
+            output = deploy.remote(shutil.which('ssh'), host, 'python3 -c ' + shlex.quote(loader), 60, packet)
+        except deploy.StepFailure as error:
+            return {'host': host, 'ready': False, 'error': str(error), 'npu_launched': False}
     records = [json.loads(line[len('CZD_EP16_READINESS '):]) for line in output.splitlines()
                if line.startswith('CZD_EP16_READINESS ')]
     if len(records) != 1:
@@ -99,14 +102,16 @@ def main():
     with ThreadPoolExecutor(max_workers=2) as pool:
         reports = list(pool.map(probe, deploy.HOSTS))
     result = {'hosts': reports, 'all_ready': all(x['ready'] for x in reports),
-              'matching_tilexr': reports[0]['sdk']['sha256'] == reports[1]['sdk']['sha256']}
+              'matching_tilexr': reports[0].get('sdk', {}).get('sha256') is not None
+                   and reports[0].get('sdk', {}).get('sha256') == reports[1].get('sdk', {}).get('sha256')}
     Path('combine-ep16-readiness.json').write_text(json.dumps(result, indent=2), encoding='utf-8')
-    print(json.dumps(result, sort_keys=True))
-    return 0 if result['all_ready'] and result['matching_tilexr'] else 1
+    ok = result['all_ready'] and result['matching_tilexr']
+    print(json.dumps(result, sort_keys=True), file=sys.stdout if ok else sys.stderr)
+    return 0 if ok else 1
 
 if __name__ == '__main__':
     try:
         sys.exit(main())
     except Exception as error:
-        print(json.dumps({'status': 'BLOCKED', 'category': type(error).__name__}))
+        print(json.dumps({'status': 'BLOCKED', 'category': type(error).__name__}), file=sys.stderr)
         sys.exit(1)
