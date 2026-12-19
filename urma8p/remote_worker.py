@@ -303,6 +303,18 @@ if args['action'] == 'inspect_rootinfo_schema':
          shape_counts=[dict(shape=json.loads(k),count=v) for k,v in shapes.items()],examples=examples)
     raise SystemExit(0)
 
+if args['action'] == 'inspect_aiv_capacity_api':
+    base=Path('/usr/local/Ascend/ascend-toolkit/latest/include/acl')
+    matches=[]
+    for path in sorted(base.glob('*.h'))[:80]:
+        if path.stat().st_size>1024*1024: continue
+        lines=path.read_text(errors='replace').splitlines()
+        for index,line in enumerate(lines):
+            if ('ACL_DEV_ATTR_' in line and any(word in line.upper() for word in ('CORE_NUM','CORE_COUNT','VECTOR','AIV'))) or 'aclrtGetDeviceInfo(' in line:
+                matches.append(dict(file=path.name,line=index+1,text=' '.join(lines[max(0,index-1):index+3])[:700]))
+    emit(stage='aiv_capacity_api',diagnostic_completed=True,matches=matches[:20])
+    raise SystemExit(0)
+
 if args['action'] == 'inspect_failed_case_logs':
     import re
     tag=args['run_tag']
