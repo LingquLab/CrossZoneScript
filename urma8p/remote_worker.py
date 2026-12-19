@@ -57,16 +57,22 @@ if args['action'] == 'inspect_port_classes':
                                eids=eids))
         ranks.append(dict(device_id=rank.get('device_id'),local_id=rank.get('local_id'),levels=levels))
     topo=json.loads(Path(document['topo_file_path']).read_text()); edges=[]
+    device_to_local={int(rank['device_id']):int(rank['local_id']) for rank in document.get('rank_list',[])}
+    local_to_device={local:device for device,local in device_to_local.items()}
+    current_local=device_to_local[0]
     def visit(value):
         if isinstance(value,dict):
-            if 'local_a' in value and 'local_b' in value and (int(value['local_a'])==0 or int(value['local_b'])==0):
-                edges.append({key:value.get(key) for key in ('local_a','local_b','local_a_ports','local_b_ports',
-                    'net_layer','topo_type','link_type','protocols')})
+            if 'local_a' in value and 'local_b' in value and (int(value['local_a'])==current_local or int(value['local_b'])==current_local):
+                edge={key:value.get(key) for key in ('local_a','local_b','local_a_ports','local_b_ports',
+                    'net_layer','topo_type','link_type','protocols')}
+                edge['device_a']=local_to_device.get(int(value['local_a']))
+                edge['device_b']=local_to_device.get(int(value['local_b']))
+                edges.append(edge)
             for child in value.values(): visit(child)
         elif isinstance(value,list):
             for child in value: visit(child)
     visit(topo)
-    emit(stage='port_classes',diagnostic_completed=True,ranks=ranks,local0_edges=edges[:32])
+    emit(stage='port_classes',diagnostic_completed=True,ranks=ranks,device0_local_id=current_local,device0_edges=edges[:32])
     raise SystemExit(0)
 
 if args['action'] == 'inspect_device_availability':
