@@ -56,3 +56,40 @@ for directory in (Path('/root/ub-union-benchmark-9a110b34'),Path('/root/ubx-ep16
             if targets and len(references)<15: references.append(dict(file=str(path),referenced_paths=targets))
         if scanned>1000: break
 print(json.dumps(dict(stage='lab_rootinfo_references',references=references)))
+
+# 仅输出配置的设备/层级元数据及留存索引结构，不输出网络地址与完整记录。
+config=Path('/root/ubx-ep16-urma-79-topology/hccl_rootinfo.json')
+if config.is_file():
+    document=json.loads(config.read_text())
+    devices=[]
+    def visit(value):
+        if isinstance(value,dict):
+            if 'device_id' in value:
+                levels=[]
+                for level in value.get('level_list',[]):
+                    if not isinstance(level,dict): continue
+                    counts={}
+                    for address in level.get('rank_addr_list',[]):
+                        tag=str(address.get('addr_type','absent'))
+                        counts[tag]=counts.get(tag,0)+1
+                    levels.append(dict(keys=sorted(level.keys()),address_types=counts))
+                devices.append(dict(device_id=value['device_id'],local_id=value.get('local_id'),levels=levels))
+            for child in value.values(): visit(child)
+        elif isinstance(value,list):
+            for child in value: visit(child)
+    visit(document)
+    print(json.dumps(dict(stage='lab_topology_shape',path=str(config),top_keys=sorted(document.keys()),devices=devices[:32])))
+index=Path('/root/ubx-ep16-urma-79-topology/retained-evidence-index.json')
+if index.is_file():
+    document=json.loads(index.read_text())
+    shapes=[]
+    def shape(value,path,depth):
+        if depth>3 or len(shapes)>=40: return
+        if isinstance(value,dict):
+            shapes.append(dict(path=path,keys=sorted(value.keys())))
+            for key,child in value.items(): shape(child,path+'.'+key,depth+1)
+        elif isinstance(value,list):
+            shapes.append(dict(path=path,length=len(value)))
+            for i,child in enumerate(value[:2]): shape(child,path+'['+str(i)+']',depth+1)
+    shape(document,'$',0)
+    print(json.dumps(dict(stage='lab_retained_index_shape',shapes=shapes)))

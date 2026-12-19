@@ -25,6 +25,6 @@ for line in result.stdout.splitlines():
         record=json.loads(line)
     except ValueError:
         continue
-    if isinstance(record,dict) and record.get('stage') in ('lab_existing_configuration','hccl_dependencies','lab_rootinfo_references'):
+    if isinstance(record,dict) and record.get('stage') in ('lab_existing_configuration','hccl_dependencies','lab_rootinfo_references','lab_topology_shape','lab_retained_index_shape'):
         print(json.dumps(record,ensure_ascii=False),flush=True)
 assert result.returncode==0,'Read-only lab configuration lookup failed'
