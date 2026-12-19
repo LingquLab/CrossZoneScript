@@ -122,7 +122,12 @@ if args['action'] == 'run_smoke':
     device=subprocess.run(['npu-smi','info'],capture_output=True,text=True,timeout=15)
     assert device.returncode==0 and device.stdout.count('No running processes found in NPU')==8,'Devices not all idle'
     peer_bytes=int(args.get('peer_bytes',512))
-    assert 0<peer_bytes<=8388608 and peer_bytes%4==0
+    assert 0<peer_bytes<=134217728 and peer_bytes%4==0
+    checks=int(args.get('checks',8)); warmup=int(args.get('warmup',2))
+    iterations=int(args.get('iterations',3)); batches=int(args.get('batches',1))
+    run_seconds=int(args.get('run_seconds',120))
+    assert checks==8 and 0<=warmup<=10 and 1<=iterations<=30 and 1<=batches<=3
+    assert 120<=run_seconds<=300
     run_dir=root/('smoke-'+str(peer_bytes))
     run_dir.mkdir()
     (run_dir/'qualification-reuse.json').write_text(json.dumps(dict(record=str(qualification),binary_sha256=q['binary_sha256'],successful_sizes=8)))
@@ -144,9 +149,9 @@ if args['action'] == 'run_smoke':
     processes=[]; handles=[]
     for rank in range(8):
         log=(run_dir/('rank'+str(rank)+'.log')).open('w'); handles.append(log)
-        command=[str(binary),str(rank),str(peer_bytes),'8','2','3','1']
+        command=[str(binary),str(rank),str(peer_bytes),str(checks),str(warmup),str(iterations),str(batches)]
         processes.append(subprocess.Popen(command,stdout=log,stderr=subprocess.STDOUT,env=env,start_new_session=True))
-    deadline=time.monotonic()+120
+    deadline=time.monotonic()+run_seconds
     outcome='EXITED'
     while any(p.poll() is None for p in processes):
         if any(p.poll() not in (None,0) for p in processes):
@@ -172,6 +177,9 @@ if args['action'] == 'run_smoke':
             except ValueError: continue
             if isinstance(value,dict) and value.get('rank')==rank: parsed.append(value)
         valid=process.returncode==0 and any(r.get('correctness')=='PASS' for r in parsed) and any(r.get('release')=='PASS' for r in parsed)
+        performance=[r for r in parsed if 'mean_us' in r]
+        if args.get('require_device_status',False):
+            valid=valid and len(performance)==batches and all(r.get('device_status')=='PASS' and r.get('check')=='PASS' for r in performance)
         rows.append(dict(rank=rank,exit_code=process.returncode,validated=valid,records=parsed))
         if not valid:
             selected=[line[:500] for line in text.splitlines() if any(t in line.lower() for t in ('error','fail','not support','invalid'))]
