@@ -537,7 +537,10 @@ if args['action'] in ('run_smoke','run_wire_sample'):
     env.update(TILEXR_HYBRID8_CHUNK_KIB=str(chunk_kib),TILEXR_HYBRID8_BATCH=str(payload_batch),
                TILEXR_HYBRID8_FULLMESH_WEIGHT=str(weights[0]),TILEXR_HYBRID8_CLOS6_WEIGHT=str(weights[1]),
                TILEXR_HYBRID8_CLOS2_WEIGHT=str(weights[2]))
-    if operator_mode=='hybrid': env['TILEXR_KERNEL_VARIANT']='urma_fullmesh_clos8'
+    wait_iterations=int(args.get('wait_iterations',100000000))
+    assert 1<=wait_iterations<=100000000
+    env['TILEXR_HYBRID8_WAIT_ITERATIONS']=str(wait_iterations)
+    if operator_mode=='hybrid': env['TILEXR_KERNEL_VARIANT']='urma_fullmesh_clos8' 
     binary=root/'build/tests/collectives'/operators[operator_mode][0]
     assert binary.is_file()
     processes=[]; handles=[]; samplers=[]; sample_started=False
@@ -626,7 +629,7 @@ if args['action'] in ('run_smoke','run_wire_sample'):
             unit='MB/sec (tool output)',values=values))
     wire_valid=not wire or (len(wire_rows)==len(sample_targets) and all(r['query_exit']==0 and r['active_window'] and
                set(r['values'])=={'TX','RX'} for r in wire_rows))
-    report=dict(revision=revision,peer_bytes=peer_bytes,operator_mode=operator_mode,weights=weights,chunk_kib=chunk_kib,payload_batch=payload_batch,outcome=outcome,ranks=rows,errors=errors,
+    report=dict(revision=revision,peer_bytes=peer_bytes,operator_mode=operator_mode,weights=weights,chunk_kib=chunk_kib,payload_batch=payload_batch,wait_iterations=wait_iterations,outcome=outcome,ranks=rows,errors=errors,
                 sampled=wire,wire_valid=wire_valid,wire_rows=wire_rows)
     (run_dir/'summary.json').write_text(json.dumps(report,indent=2))
     emit(stage='candidate_smoke',status='PASS' if all(r['validated'] for r in rows) and wire_valid else 'FAIL',
