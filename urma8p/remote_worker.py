@@ -232,15 +232,17 @@ if args['action'] == 'inspect_smoke':
         emit(stage='saved_candidate_smoke',diagnostic_completed=True,report_exists=True,
              peer_bytes=peer_bytes,outcome=value.get('outcome'),
              ranks=[dict(rank=r['rank'],exit_code=r['exit_code'],validated=r['validated']) for r in value.get('ranks',[])],
-             errors=value.get('errors',[])[:8])
+             errors=value.get('errors',[])[:8],sampled=value.get('sampled',False),
+             wire_valid=value.get('wire_valid'),wire_rows=value.get('wire_rows',[]))
     else:
         emit(stage='saved_candidate_smoke',diagnostic_completed=True,report_exists=False)
     raise SystemExit(0)
 
-if args['action'] == 'run_smoke':
+if args['action'] in ('run_smoke','run_wire_sample'):
     import re
     import socket
     import time
+    wire=args['action']=='run_wire_sample'
     # 同一主机、设备子集和 CANN 的资格记录跨候选提交复用，不重新运行 HCCL。
     qualified_root=root.parent/'urma8p-270faf0ea44a'
     qualification=qualified_root/'qualification-fixed-timeout/attempt.json'
@@ -262,12 +264,17 @@ if args['action'] == 'run_smoke':
     checks=int(args.get('checks',8)); warmup=int(args.get('warmup',2))
     iterations=int(args.get('iterations',3)); batches=int(args.get('batches',1))
     run_seconds=int(args.get('run_seconds',120))
-    assert checks==8 and 0<=warmup<=10 and 1<=iterations<=30 and 1<=batches<=3
+    assert checks==8 and 0<=warmup<=10 and 1<=iterations<=(2000 if wire else 30) and 1<=batches<=3
     assert 120<=run_seconds<=300
     chunk_kib=int(args.get('chunk_kib',64)); payload_batch=int(args.get('payload_batch',16))
     assert 1<=chunk_kib<=65535 and 1<=payload_batch<=128
     tag=args.get('run_tag','')
     assert not tag or (len(tag)<=40 and all(c.isalnum() or c=='-' for c in tag))
+    if wire:
+        import shutil
+        assert revision=='77df821ed73cc9305bc6a3e6099cad7ad6cf36b9' and shutil.which('hccn_tool')
+        assert peer_bytes==134217728 and iterations==2000 and batches==1
+        assert chunk_kib==2048 and payload_batch==8 and args.get('require_device_status') and tag
     run_dir=root/('smoke-'+str(peer_bytes)+('-'+tag if tag else ''))
     run_dir.mkdir()
     (run_dir/'qualification-reuse.json').write_text(json.dumps(dict(record=str(qualification),binary_sha256=q['binary_sha256'],successful_sizes=8)))
@@ -286,24 +293,59 @@ if args['action'] == 'run_smoke':
         sock.bind(('127.0.0.1',0)); port=sock.getsockname()[1]
     env['TILEXR_COMM_ID']='127.0.0.1:'+str(port)
     binary=root/'build/tests/collectives/test_urma_fullmesh8'
-    processes=[]; handles=[]
+    processes=[]; handles=[]; samplers=[]; sample_started=False
+    def phases():
+        begun=[]; ended=[]
+        for rank in range(8):
+            records=[]
+            for line in (run_dir/('rank'+str(rank)+'.log')).read_text(errors='replace').splitlines():
+                try: value=json.loads(line)
+                except ValueError: continue
+                if isinstance(value,dict) and value.get('rank')==rank and value.get('batch')==0:
+                    records.append(value)
+            begun.append(any(r.get('phase')=='timed_begin' for r in records))
+            ended.append(any(r.get('phase')=='timed_end' for r in records))
+        return all(begun),any(ended)
     for rank in range(8):
         log=(run_dir/('rank'+str(rank)+'.log')).open('w'); handles.append(log)
         command=[str(binary),str(rank),str(peer_bytes),str(checks),str(warmup),str(iterations),str(batches)]
         processes.append(subprocess.Popen(command,stdout=log,stderr=subprocess.STDOUT,env=env,start_new_session=True))
     deadline=time.monotonic()+run_seconds
     outcome='EXITED'
-    while any(p.poll() is None for p in processes):
+    while any(p.poll() is None for p in processes) or any(s['process'].poll() is None for s in samplers):
         if any(p.poll() not in (None,0) for p in processes):
             outcome='FAILED'; break
         if time.monotonic()>deadline:
             outcome='TIMED_OUT'; break
+        if wire:
+            begun,ended=phases()
+            if begun and not ended and not sample_started:
+                sample_started=True
+                try:
+                    # 端口映射已由当前拓扑及 hccn speed 查询确认，分别覆盖两组 UDie。
+                    for device,udie in ((0,0),(4,1)):
+                        for port in (0,3,4,5,6,7,8):
+                            path=run_dir/('wire-'+str(device)+'-'+str(port)+'.log')
+                            handle=path.open('w'); handles.append(handle)
+                            command=['hccn_tool','-g','-bandwidth','-i',str(device),'-u',str(udie),'-p',str(port),'-time','1000']
+                            process=subprocess.Popen(command,stdout=handle,stderr=subprocess.STDOUT,start_new_session=True)
+                            samplers.append(dict(process=process,path=path,device=device,udie=udie,port=port,started=time.monotonic()))
+                except OSError:
+                    outcome='SAMPLER_START_FAILED'; break
+            _,ended=phases()
+            for sample in samplers:
+                if sample['process'].poll() is not None and 'active_window' not in sample:
+                    sample['active_window']=not ended and all(p.poll() is None for p in processes)
+                if sample['process'].poll() is None and time.monotonic()-sample['started']>15:
+                    outcome='SAMPLER_TIMED_OUT'
+            if outcome!='EXITED': break
         time.sleep(0.2)
     if outcome!='EXITED':
-        for process in processes:
+        owned=processes+[s['process'] for s in samplers]
+        for process in owned:
             if process.poll() is None:
                 os.killpg(process.pid,signal.SIGTERM)
-        for process in processes:
+        for process in owned:
             try: process.wait(timeout=8)
             except subprocess.TimeoutExpired:
                 os.killpg(process.pid,signal.SIGKILL); process.wait(timeout=8)
@@ -324,11 +366,21 @@ if args['action'] == 'run_smoke':
         if not valid:
             selected=[line[:500] for line in text.splitlines() if any(t in line.lower() for t in ('error','fail','not support','invalid'))]
             errors.append(dict(rank=rank,excerpts=selected[-4:]))
-    report=dict(revision=revision,peer_bytes=peer_bytes,chunk_kib=chunk_kib,payload_batch=payload_batch,outcome=outcome,ranks=rows,errors=errors)
+    wire_rows=[]
+    for sample in samplers:
+        text=sample['path'].read_text(errors='replace')
+        values={direction:float(value) for direction,value in re.findall(r'Bandwidth\s+(TX|RX):\s*([0-9.]+)\s+MB/sec',text)}
+        wire_rows.append(dict(device=sample['device'],udie=sample['udie'],port=sample['port'],
+            query_exit=sample['process'].returncode,active_window=sample.get('active_window',False),
+            unit='MB/sec (tool output)',values=values))
+    wire_valid=not wire or (len(wire_rows)==14 and all(r['query_exit']==0 and r['active_window'] and
+               set(r['values'])=={'TX','RX'} for r in wire_rows))
+    report=dict(revision=revision,peer_bytes=peer_bytes,chunk_kib=chunk_kib,payload_batch=payload_batch,outcome=outcome,ranks=rows,errors=errors,
+                sampled=wire,wire_valid=wire_valid,wire_rows=wire_rows)
     (run_dir/'summary.json').write_text(json.dumps(report,indent=2))
-    emit(stage='candidate_smoke',status='PASS' if all(r['validated'] for r in rows) else 'FAIL',
-         peer_bytes=peer_bytes,ranks=rows,errors=errors,report=str(run_dir/'summary.json'))
-    if not all(r['validated'] for r in rows): raise SystemExit(1)
+    emit(stage='candidate_smoke',status='PASS' if all(r['validated'] for r in rows) and wire_valid else 'FAIL',
+         peer_bytes=peer_bytes,ranks=rows,errors=errors,sampled=wire,wire_valid=wire_valid,wire_rows=wire_rows,report=str(run_dir/'summary.json'))
+    if not all(r['validated'] for r in rows) or not wire_valid: raise SystemExit(1)
     raise SystemExit(0)
 
 if args['action'] == 'qualify_hccl_fixed_timeout':
