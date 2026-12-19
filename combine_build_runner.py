@@ -15,13 +15,31 @@ root = Path(destination)
 sdk_candidates = [os.environ.get('ASCEND_HOME_PATH', ''), '/usr/local/Ascend/ascend-toolkit/latest', '/usr/local/Ascend/cann']
 sdk = next((Path(path) for path in sdk_candidates if path and (Path(path) / 'bin/bisheng').is_file()), None)
 tilexr = Path('/home/cyj/TileXR')
-libraries = sorted({path.resolve() for path in tilexr.rglob('libtile-comm.so') if path.is_file()}, key=str)
-includes = [tilexr / 'install/include', tilexr / 'include']
-includes.extend(library.parent.parent / 'include' for library in libraries)
-include = next((path for path in includes if (path / 'tilexr/comm/api.h').is_file()), None)
+library_candidates = []
+for variable in ['TILEXR_PREFIX', 'TILEXR_INSTALL', 'TILEXR_INSTALL_DIR']:
+    value = os.environ.get(variable)
+    if value:
+        library_candidates.extend(Path(value) / name / 'libtile-comm.so' for name in ['lib64', 'lib'])
+for directory in [os.environ.get('TILEXR_LIBRARY_DIR', ''), *os.environ.get('LD_LIBRARY_PATH', '').split(':')]:
+    if directory:
+        library_candidates.append(Path(directory) / 'libtile-comm.so')
+library_candidates.extend(Path(directory) / 'libtile-comm.so' for directory in
+                          ['/usr/local/lib64', '/usr/local/lib', '/usr/lib/aarch64-linux-gnu', '/usr/lib64'])
+for pattern in ['*/lib64/libtile-comm.so', '*/lib/libtile-comm.so',
+                '*/install/lib64/libtile-comm.so', '*/sdk-install/lib64/libtile-comm.so']:
+    library_candidates.extend(Path('/home/cyj').glob(pattern))
+library_candidates.extend(tilexr.rglob('libtile-comm.so'))
+libraries = list(dict.fromkeys(path.resolve() for path in library_candidates if path.is_file()))
+pairs = [(library, library.parent.parent / 'include') for library in libraries
+         if (library.parent.parent / 'include/tilexr/comm/api.h').is_file()]
+if not pairs:
+    pairs = [(library, tilexr / 'include') for library in libraries
+             if library.is_relative_to(tilexr.resolve()) and (tilexr / 'include/tilexr/comm/api.h').is_file()]
+include = pairs[0][1] if pairs else next((path for path in [tilexr / 'install/include', tilexr / 'include']
+                                        if (path / 'tilexr/comm/api.h').is_file()), None)
 report = {'host': host, 'commit': revision, 'source': str(root), 'npu_launched': False,
           'cann_compiler_found': sdk is not None, 'tilexr_header_found': include is not None,
-          'tilexr_library_count': len(libraries)}
+          'tilexr_library_count': len(libraries), 'matching_sdk_found': bool(pairs)}
 if sdk is None or include is None:
     report.update(status='BLOCKED', reason='CANN_COMPILER_OR_TILEXR_HEADERS_NOT_FOUND')
     print('CZD_BUILD ' + json.dumps(report, sort_keys=True))
@@ -79,18 +97,18 @@ host_ok = stage('host-compile', [cxx, '-std=c++20', '-O2', '-Wall', '-Wextra', '
                 '-I'+str(include), '-I'+str(sdk/'include'), '-c', root/'tests/megamoe_pooled/combine_distributed_host.cpp',
                 '-o', build/'combine_distributed_host.o'], 120)
 host_link_ok = False
-if libraries and host_ok:
-    library = libraries[0].parent
+if pairs and host_ok:
+    library = pairs[0][0].parent
     report['tilexr_library'] = str(library)
     host_link_ok = stage('host-link', [cxx, build/'combine_distributed_host.o', '-L'+str(library), '-ltile-comm',
                         '-L'+str(sdk/'lib64'), '-lascendcl', '-ldl', '-Wl,-rpath,'+str(library),
                         '-Wl,-rpath,'+str(sdk/'lib64'), '-o', build/'combine_distributed_host'], 30)
 ok = device_link_ok and host_link_ok
-report.update(status='PASS' if ok else ('BLOCKED' if device_link_ok and host_ok and not libraries else 'FAIL'),
+report.update(status='PASS' if ok else ('BLOCKED' if device_link_ok and host_ok and not pairs else 'FAIL'),
               device_compiled=device_ok, device_linked=device_link_ok, host_compiled=host_ok, host_linked=host_link_ok,
               stages=stages)
-if not libraries:
-    report['missing_dependency'] = 'libtile-comm.so'
+if not pairs:
+    report['missing_dependency'] = 'matching TileXR SDK headers/libtile-comm.so'
 for name in ['combine.o', 'combine_distributed_host.o', 'combine_distributed_host']:
     path = build / name
     if path.is_file():
