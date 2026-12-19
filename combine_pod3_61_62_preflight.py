@@ -18,7 +18,11 @@ def probe(host):
     code=profiler.PROBE.replace('29823',str(PORTS[1])).replace(
         '.combine-ep16-msprof-help.txt','.combine-ep16-msprof-help-79d46ef6.txt')
     tool=runner.remote_program(host,'host='+repr(host)+'\n'+code,'CZD_EP16_PERF_PREFLIGHT ',85)
-    ready=(device.get('ready') is True and device.get('occupancy')=='idle'
+    ready=(device.get('cann',{}).get('compiler') is True
+           and device.get('rootinfo',{}).get('valid') is True
+           and device.get('bootstrap_port_free') is True
+           and device.get('sdk',{}).get('headers') is True
+           and device.get('sdk',{}).get('library') is True
            and device.get('sdk',{}).get('sha256')==SDK_SHA256
            and len(device.get('health',[]))==8
            and all(item.get('query_ok') and item.get('health')==['OK'] for item in device.get('health',[]))
@@ -44,8 +48,13 @@ def main():
             'session':SESSION,'source_commit':REVISION,'checked_at_unix':time.time(),
             'master_addr':HOSTS[0],'correctness_port':PORTS[0],'profile_port':PORTS[1],
             'npu_launched':False}
+    result['occupancy_gate_required']=True
+    result['all_idle_at_preflight']=all(item['readiness'].get('occupancy')=='idle' for item in hosts)
     Path(PREFLIGHT_FILE).write_text(json.dumps(result,indent=2),encoding='utf-8')
-    print(json.dumps(result,sort_keys=True),file=sys.stdout if ready else sys.stderr)
+    output=result if ready else {'status':'BLOCKED','phase':'environment_preflight',
+                                'hosts':[{'host':item['host'],'ready':item['ready']} for item in hosts],
+                                'evidence_file':PREFLIGHT_FILE,'npu_launched':False}
+    print(json.dumps(output,sort_keys=True),file=sys.stdout if ready else sys.stderr)
     return 0 if ready else 1
 
 if __name__=='__main__':
