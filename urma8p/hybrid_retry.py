@@ -12,7 +12,9 @@ parser.add_argument('--args-file',required=True)
 args=json.loads(Path(parser.parse_args().args_file).read_text(encoding='utf-8'))
 revision=args['revision']
 assert revision=='1c431b79f55e981ad40b00cb91cfa2b31046513a'
-folder=Path.cwd()/('hybrid-retry-'+revision[:12]+'-r1')
+trial=int(args.get('trial',1))
+assert trial in (1,2)
+folder=Path.cwd()/('hybrid-retry-'+revision[:12]+'-r'+str(trial))
 folder.mkdir()
 
 def run(label,child):
@@ -43,6 +45,7 @@ print(json.dumps(dict(task='urma8p',revision=revision,stage='retry_prior_state',
                      controller_pids=state['controller_pids'],idle_device_count=state['idle_device_count'])),flush=True)
 if leftovers or state['controller_pids']: raise SystemExit(0)
 for tag,weights in [('retry-default-7-6-2',[7,6,2]),('retry-default-100-86-30',[100,86,30])]:
+    if trial!=1: tag+='-r'+str(trial)
     available=run(tag+'-before',dict(action='inspect_device_availability',timeout=45))
     if available is None: break
     print(json.dumps(available),flush=True)
