@@ -373,7 +373,19 @@ if args['action'] in ('run_smoke','run_wire_sample'):
     with socket.socket() as sock:
         sock.bind(('127.0.0.1',0)); port=sock.getsockname()[1]
     env['TILEXR_COMM_ID']='127.0.0.1:'+str(port)
-    binary=root/'build/tests/collectives/test_urma_fullmesh8'
+    operator_mode=args.get('operator_mode','fullmesh')
+    operators={'fullmesh':('test_urma_fullmesh8','urma_fullmesh8'),
+               'hybrid':('test_urma_fullmesh_clos8','urma_fullmesh_clos8'),
+               'control':('test_urma_alltoall8_control','alternating_control')}
+    assert operator_mode in operators
+    weights=args.get('weights',[7,6,2])
+    assert isinstance(weights,list) and len(weights)==3 and all(type(w) is int and 0<=w<=127 for w in weights) and sum(weights)>0
+    env.update(TILEXR_HYBRID8_CHUNK_KIB=str(chunk_kib),TILEXR_HYBRID8_BATCH=str(payload_batch),
+               TILEXR_HYBRID8_FULLMESH_WEIGHT=str(weights[0]),TILEXR_HYBRID8_CLOS6_WEIGHT=str(weights[1]),
+               TILEXR_HYBRID8_CLOS2_WEIGHT=str(weights[2]))
+    if operator_mode=='hybrid': env['TILEXR_KERNEL_VARIANT']='urma_fullmesh_clos8'
+    binary=root/'build/tests/collectives'/operators[operator_mode][0]
+    assert binary.is_file()
     processes=[]; handles=[]; samplers=[]; sample_started=False
     def phases():
         begun=[]; ended=[]
@@ -391,6 +403,7 @@ if args['action'] in ('run_smoke','run_wire_sample'):
         log=(run_dir/('rank'+str(rank)+'.log')).open('w'); handles.append(log)
         command=[str(binary),str(rank),str(peer_bytes),str(checks),str(warmup),str(iterations),str(batches)]
         processes.append(subprocess.Popen(command,stdout=log,stderr=subprocess.STDOUT,env=env,start_new_session=True))
+        (run_dir/'processes.json').write_text(json.dumps(dict(revision=revision,binary=str(binary),pids=[p.pid for p in processes],comm_id=env['TILEXR_COMM_ID'])))
     deadline=time.monotonic()+run_seconds
     outcome='EXITED'
     while any(p.poll() is None for p in processes) or any(s['process'].poll() is None for s in samplers):
@@ -441,6 +454,9 @@ if args['action'] in ('run_smoke','run_wire_sample'):
             if isinstance(value,dict) and value.get('rank')==rank: parsed.append(value)
         valid=process.returncode==0 and any(r.get('correctness')=='PASS' for r in parsed) and any(r.get('release')=='PASS' for r in parsed)
         performance=[r for r in parsed if 'mean_us' in r]
+        if 'operator_mode' in args:
+            valid=valid and any(r.get('correctness')=='PASS' and r.get('operator')==operators[operator_mode][1] for r in parsed)
+            valid=valid and all(r.get('operator')==operators[operator_mode][1] for r in performance)
         if args.get('require_device_status',False):
             valid=valid and len(performance)==batches and all(r.get('device_status')=='PASS' and r.get('check')=='PASS' for r in performance)
         rows.append(dict(rank=rank,exit_code=process.returncode,validated=valid,records=parsed))
@@ -456,11 +472,11 @@ if args['action'] in ('run_smoke','run_wire_sample'):
             unit='MB/sec (tool output)',values=values))
     wire_valid=not wire or (len(wire_rows)==14 and all(r['query_exit']==0 and r['active_window'] and
                set(r['values'])=={'TX','RX'} for r in wire_rows))
-    report=dict(revision=revision,peer_bytes=peer_bytes,chunk_kib=chunk_kib,payload_batch=payload_batch,outcome=outcome,ranks=rows,errors=errors,
+    report=dict(revision=revision,peer_bytes=peer_bytes,operator_mode=operator_mode,weights=weights,chunk_kib=chunk_kib,payload_batch=payload_batch,outcome=outcome,ranks=rows,errors=errors,
                 sampled=wire,wire_valid=wire_valid,wire_rows=wire_rows)
     (run_dir/'summary.json').write_text(json.dumps(report,indent=2))
     emit(stage='candidate_smoke',status='PASS' if all(r['validated'] for r in rows) and wire_valid else 'FAIL',
-         peer_bytes=peer_bytes,ranks=rows,errors=errors,sampled=wire,wire_valid=wire_valid,wire_rows=wire_rows,report=str(run_dir/'summary.json'))
+         peer_bytes=peer_bytes,operator_mode=operator_mode,weights=weights,ranks=rows,errors=errors,sampled=wire,wire_valid=wire_valid,wire_rows=wire_rows,report=str(run_dir/'summary.json'))
     if not all(r['validated'] for r in rows) or not wire_valid: raise SystemExit(1)
     raise SystemExit(0)
 
