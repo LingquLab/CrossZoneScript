@@ -54,7 +54,7 @@ if args['action'] == 'inspect_port_classes':
                 eids.append(dict(eid_index=eid_index,port_count=len(ports),ports=ports,plane_id=address.get('plane_id')))
                 eid_index+=1
             levels.append(dict(net_layer=level.get('net_layer'),net_type=level.get('net_type'),
-                               net_attr=level.get('net_attr'),eids=eids))
+                               eids=eids))
         ranks.append(dict(device_id=rank.get('device_id'),local_id=rank.get('local_id'),levels=levels))
     topo=json.loads(Path(document['topo_file_path']).read_text()); edges=[]
     def visit(value):
