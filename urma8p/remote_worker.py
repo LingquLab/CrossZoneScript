@@ -41,6 +41,14 @@ def execute(script, label, timeout):
         raise SystemExit(1)
     emit(stage=label, status='PASS', log=str(log))
 
+if args['action'] == 'inspect_hccn_get_help':
+    result=subprocess.run(['hccn_tool','-h','-g'],capture_output=True,text=True,timeout=15)
+    lines=(result.stdout+'\n'+result.stderr).splitlines()
+    assert result.returncode==0 and len(lines)<=400
+    emit(stage='hccn_get_help',diagnostic_completed=True,
+         help_lines=[line[:300] for line in lines])
+    raise SystemExit(0)
+
 if args['action'] == 'inspect_link_query_help':
     import shutil
     hints=[]
