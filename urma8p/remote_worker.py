@@ -41,6 +41,21 @@ def execute(script, label, timeout):
         raise SystemExit(1)
     emit(stage=label, status='PASS', log=str(log))
 
+if args['action'] == 'inspect_link_query_help':
+    import shutil
+    hints=[]
+    for name in ('npu-smi','hccn_tool'):
+        path=shutil.which(name)
+        if path is None:
+            hints.append(dict(tool=name,available=False)); continue
+        command=[path,'info','-h'] if name=='npu-smi' else [path,'-h']
+        result=subprocess.run(command,capture_output=True,text=True,timeout=15)
+        lines=(result.stdout+'\n'+result.stderr).splitlines()
+        hints.append(dict(tool=name,available=True,help_exit=result.returncode,
+                          help_lines=[line[:300] for line in lines[:100]]))
+    emit(stage='link_query_help',diagnostic_completed=True,tools=hints)
+    raise SystemExit(0)
+
 if args['action'] == 'inspect_link_query_tools':
     import shutil
     hints=[]
