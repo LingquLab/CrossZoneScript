@@ -186,7 +186,8 @@ def main():
         tip = run("candidate-tip", [git, "--git-dir", str(repository), "rev-parse", "HEAD"], 15).strip()
         if tip != REVISION:
             raise StepFailure("BRANCH_ADVANCED_REPIN_REQUIRED")
-        run("candidate-archive", [git, "--git-dir", str(repository), "archive", "--format=tar",
+        run("candidate-archive", [git, "-c", "core.autocrlf=false", "-c", "core.eol=lf",
+                                  "--git-dir", str(repository), "archive", "--format=tar",
                                   "--output=" + str(archive), REVISION], 45)
         archive_hash = hashlib.sha256(archive.read_bytes()).hexdigest()
         with tarfile.open(archive, 'r:') as contents:

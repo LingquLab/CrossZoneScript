@@ -14,6 +14,7 @@ HOSTS=('7.248.102.63','7.248.102.64')
 BUILD=r'''from pathlib import Path
 import hashlib,json,os,re,shlex,signal,subprocess
 root=Path(destination)
+assert b'\r\n' not in (root/'tests/megamoe_pooled/run_combine_distributed.sh').read_bytes(), 'BUILD_SCRIPT_NOT_LF'
 build=root/'.build/pooled_combine_trace'
 build.mkdir(parents=True,exist_ok=True)
 cann=Path('/usr/local/Ascend/ascend-toolkit/latest')
@@ -68,7 +69,13 @@ def main():
     assert re.fullmatch('[0-9a-f]{40}',revision)
     deploy.HOSTS=HOSTS
     deploy.REVISION=revision
-    deploy.DESTINATION='/home/cyj/DeepGEMM-Ascend-combine-'+revision[:12]
+    deploy.DESTINATION='/home/cyj/DeepGEMM-Ascend-combine-'+revision[:12]+'-lf'
+    def old_eol(host):
+        code="from pathlib import Path\nimport json\np=Path('/home/cyj/DeepGEMM-Ascend-combine-79e43c38a706/tests/megamoe_pooled/run_combine_distributed.sh')\nraw=p.read_bytes()\nprint('CZD_TRACE_EOL '+json.dumps({'host':host,'crlf_lines':raw.count(bytes([13,10]))}))"
+        return runner.remote_program(host,'host='+repr(host)+'\n'+code,'CZD_TRACE_EOL ',35)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        old=list(pool.map(old_eol,HOSTS))
+    assert all(item.get('crlf_lines',0)>0 for item in old), 'PRIOR_EOL_CAUSE_NOT_CONFIRMED'
     with contextlib.redirect_stdout(io.StringIO()):
         deployed=deploy.main()
     if deployed:
@@ -81,7 +88,8 @@ def main():
     ok=all(item.get('status')=='PASS' for item in builds)
     if ok:
         ok=all(builds[0][name]['sha256']==builds[1][name]['sha256'] for name in ['combine.o','combine_distributed_host'])
-    report={'status':'PASS' if ok else 'FAIL','revision':revision,'destination':deploy.DESTINATION,'builds':builds,'npu_launched':False}
+    report={'status':'PASS' if ok else 'FAIL','revision':revision,'destination':deploy.DESTINATION,'builds':builds,
+            'prior_eol_evidence':old,'archive_eol':'LF','npu_launched':False}
     Path('combine-6364-trace-prepared.json').write_text(json.dumps(report,indent=2),encoding='utf-8')
     print(json.dumps(report,sort_keys=True),file=sys.stdout if ok else sys.stderr)
     return 0 if ok else 1
