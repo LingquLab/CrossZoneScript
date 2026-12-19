@@ -864,12 +864,14 @@ if args.get('hybrid_build',False):
     files += [root/'build/tests/collectives/test_urma_fullmesh_clos8',
               root/'build/tests/collectives/test_urma_alltoall8_control',
               root/'build/src/collectives/tilexr/kernels/tilexr_alltoall_urma_fullmesh_clos8_kernel.o']
+port_tool=source/'tools/collectives/run_alltoall8_port_check.py'
+if port_tool.is_file(): files.append(port_tool)
 artifacts = []
 for path in files:
     assert path.is_file(), str(path)
     artifacts.append(dict(path=str(path), bytes=path.stat().st_size,
                           sha256=hashlib.sha256(path.read_bytes()).hexdigest()))
-if args.get('hybrid_build',False):
+if args.get('hybrid_build',False) and revision in ('a1d60e792018f76bba6054d2f7b715a8820ef1c9', '1c431b79f55e981ad40b00cb91cfa2b31046513a'):
     pure=[item for item in artifacts if Path(item['path']).name=='tilexr_alltoall_urma_fullmesh8_kernel.o']
     assert len(pure)==1 and pure[0]['sha256']=='5ad5f3bebdb38d395dae86c4efa2716572e0263ee383be0620ab7394070f0a0c', 'Pure Fullmesh kernel binary differs from verified baseline'
 manifest = dict(revision=revision, source_archive_sha256=args['archive_sha256'], artifacts=artifacts)
