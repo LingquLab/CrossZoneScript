@@ -540,6 +540,33 @@ if args['action']=='inspect_current_validation':
          idle_device_count=device.stdout.count('No running processes found in NPU') if device.returncode==0 else None)
     raise SystemExit(0)
 
+if args['action']=='inspect_partial_port_measurements':
+    import statistics
+    directory=root/'ports-fullmesh-j738-ports-fullmesh-r2'
+    original=json.loads((directory/'summary.json').read_text())
+    valid=[row for row in original.get('samples',[]) if row.get('active_window')]
+    grouped={}
+    for row in valid: grouped.setdefault((row['device'],row['udie'],row['port']),[]).append(row)
+    ports=[dict(device=k[0],udie=k[1],port=k[2],valid_samples=len(v),TX_min=min(x['TX'] for x in v),
+          TX_mean=statistics.mean(x['TX'] for x in v),RX_min=min(x['RX'] for x in v),RX_mean=statistics.mean(x['RX'] for x in v)) for k,v in sorted(grouped.items())]
+    ranks=[]
+    for rank in range(8):
+        rows=[];path=directory/('rank'+str(rank)+'.log')
+        if path.is_file():
+            for line in path.read_text(errors='replace').splitlines():
+                try:value=json.loads(line)
+                except ValueError:continue
+                if isinstance(value,dict) and value.get('rank')==rank:rows.append(value)
+        perf=[row for row in rows if 'mean_us' in row]
+        correct=any(row.get('correctness')=='PASS' for row in rows)
+        released=any(row.get('release')=='PASS' for row in rows)
+        ranks.append(dict(rank=rank,correctness=correct,released=released,performance=perf,
+             validated=correct and released and len(perf)==1 and perf[0].get('device_status')=='PASS' and perf[0].get('check')=='PASS'))
+    emit(stage='partial_port_measurements',diagnostic_completed=True,original_status=original['status'],original_error=original.get('error'),
+         original_report_unchanged=True,requested_samples_per_port=original.get('samples_requested'),
+         valid_samples=len(valid),covered_endpoints=len(ports),validated_ranks=sum(row['validated'] for row in ranks),ranks=ranks,per_port=ports,unit=original.get('unit'))
+    raise SystemExit(0)
+
 def verify_new_job_qualification():
     import platform
     assert args.get('job_id') in approved_jobs
