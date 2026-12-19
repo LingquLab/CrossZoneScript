@@ -41,6 +41,19 @@ def execute(script, label, timeout):
         raise SystemExit(1)
     emit(stage=label, status='PASS', log=str(log))
 
+if args['action'] == 'inspect_smoke':
+    peer_bytes=int(args.get('peer_bytes',512))
+    report=root/('smoke-'+str(peer_bytes))/'summary.json'
+    if report.exists():
+        value=json.loads(report.read_text())
+        emit(stage='saved_candidate_smoke',diagnostic_completed=True,report_exists=True,
+             peer_bytes=peer_bytes,outcome=value.get('outcome'),
+             ranks=[dict(rank=r['rank'],exit_code=r['exit_code'],validated=r['validated']) for r in value.get('ranks',[])],
+             errors=value.get('errors',[])[:8])
+    else:
+        emit(stage='saved_candidate_smoke',diagnostic_completed=True,report_exists=False)
+    raise SystemExit(0)
+
 if args['action'] == 'run_smoke':
     import re
     import socket
