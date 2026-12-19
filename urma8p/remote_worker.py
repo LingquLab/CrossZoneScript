@@ -498,7 +498,8 @@ if args['action']=='restore_test_executable_modes':
 if args['action']=='inspect_current_validation':
     assert args.get('job_id')=='738a007a-b3ad-4b23-99a3-18e2ae06ef1f'
     directories=[root/'smoke-512-j738-pure-small-r2',root/'smoke-65540-j738-hybrid-small-r2',root/'smoke-65540-j738-control-small-r2',
-                 root/'ports-fullmesh-j738-ports-fullmesh-r2',root/'ports-hybrid-j738-ports-hybrid-r2']
+                 root/'ports-fullmesh-j738-ports-fullmesh-r2',root/'ports-hybrid-j738-ports-hybrid-r2',
+                 root/'ports-fullmesh-j738-extended-fullmesh',root/'ports-hybrid-j738-extended-hybrid']
     cases=[]
     for directory in directories:
         path=directory/'summary.json';saved=json.loads(path.read_text()) if path.is_file() else None
@@ -516,13 +517,26 @@ if args['action']=='inspect_current_validation':
             alive.append(dict(rank=rank,pid=pid,owned=owned))
         row=dict(case=directory.name,directory_exists=directory.is_dir(),summary_exists=path.is_file(),live_processes=alive)
         if saved is not None:
-            row['result']={k:saved.get(k) for k in ('status','outcome','error','execution_error','functional_check')}
+            row['result']={k:saved.get(k) for k in ('status','outcome','error','execution_error','functional_check','occupancy_before','occupancy_after')}
             row['validated_ranks']=sum(bool(r.get('validated')) for r in saved.get('ranks',[]))
             row['sample_count']=len(saved.get('samples',[]));row['physical_ports']=len(saved.get('port_results',[]))
             row['errors']=saved.get('errors',[])[:8]
         cases.append(row)
     device=subprocess.run(['npu-smi','info'],capture_output=True,text=True,timeout=15)
-    emit(stage='current_validation_state',diagnostic_completed=True,cases=cases,device_query_exit=device.returncode,
+    current_processes=[]
+    for line in device.stdout.splitlines():
+        columns=[value.strip() for value in line.split('|')[1:-1]]
+        if len(columns)<4 or not columns[0].isdigit() or not columns[1].isdigit():continue
+        pid=int(columns[-1]) if columns[-1].isdigit() else int(columns[1])
+        owned=False;binary=None;state=None
+        try:
+            proc=Path('/proc')/str(pid);argv=(proc/'cmdline').read_bytes().split(bytes([0]))
+            binary=Path(argv[0].decode(errors='replace')).name if argv else None
+            owned=bool(argv) and argv[0].decode(errors='replace').startswith(str(root)+'/build/tests/collectives/') and str((proc/'fd/1').resolve()).startswith(str(root)+'/')
+            state=(proc/'stat').read_text().split(') ',1)[1].split()[0]
+        except (OSError,ValueError):pass
+        current_processes.append(dict(device=int(columns[0]),driver_pid=int(columns[1]),pid=pid,binary=binary,owned_task=owned,state=state))
+    emit(stage='current_validation_state',diagnostic_completed=True,cases=cases,device_query_exit=device.returncode,current_processes=current_processes,
          idle_device_count=device.stdout.count('No running processes found in NPU') if device.returncode==0 else None)
     raise SystemExit(0)
 
