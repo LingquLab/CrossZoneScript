@@ -345,17 +345,39 @@ if args['action'] in ('run_smoke','run_wire_sample'):
     checks=int(args.get('checks',8)); warmup=int(args.get('warmup',2))
     iterations=int(args.get('iterations',3)); batches=int(args.get('batches',1))
     run_seconds=int(args.get('run_seconds',120))
-    assert checks==8 and 0<=warmup<=10 and 1<=iterations<=(2000 if wire else 30) and 1<=batches<=3
+    assert checks==8 and 0<=warmup<=10 and 1<=iterations<=(4000 if wire else 30) and 1<=batches<=3
     assert 120<=run_seconds<=300
     chunk_kib=int(args.get('chunk_kib',64)); payload_batch=int(args.get('payload_batch',16))
     assert 1<=chunk_kib<=65535 and 1<=payload_batch<=128
     tag=args.get('run_tag','')
     assert not tag or (len(tag)<=40 and all(c.isalnum() or c=='-' for c in tag))
+    sample_targets=[]
     if wire:
         import shutil
-        assert revision=='77df821ed73cc9305bc6a3e6099cad7ad6cf36b9' and shutil.which('hccn_tool')
-        assert peer_bytes==134217728 and iterations==2000 and batches==1
-        assert chunk_kib==2048 and payload_batch==8 and args.get('require_device_status') and tag
+        assert revision in ('77df821ed73cc9305bc6a3e6099cad7ad6cf36b9','a1d60e792018f76bba6054d2f7b715a8820ef1c9') and shutil.which('hccn_tool')
+        assert peer_bytes==134217728 and batches==1 and args.get('require_device_status') and tag
+        sampling_mode=args.get('operator_mode','fullmesh')
+        if sampling_mode=='fullmesh': assert iterations==2000 and chunk_kib==2048 and payload_batch==8
+        else:
+            assert sampling_mode=='hybrid' and iterations==4000 and revision.startswith('a1d60e79')
+            assert all(w>0 for w in args.get('weights',[7,6,2]))
+        rootinfo=json.loads(Path('/etc/hccl_rootinfo.json').read_text())
+        for rank in rootinfo['rank_list']:
+            device_id=int(rank['device_id'])
+            if device_id not in (0,4): continue
+            for level in rank['level_list']:
+                for address in level['rank_addr_list']:
+                    if address.get('addr_type')!='EID': continue
+                    ports=address.get('ports',[])
+                    if level.get('net_layer')==0 and len(ports)==1: role='fullmesh'
+                    elif level.get('net_type')=='CLOS' and len(ports) in (2,6): role='clos'+str(len(ports))
+                    else: continue
+                    if sampling_mode=='fullmesh' and role!='fullmesh': continue
+                    for name in ports:
+                        udie,port=map(int,name.split('/'))
+                        sample_targets.append(dict(device=device_id,udie=udie,port=port,role=role))
+        assert len(sample_targets)==(14 if sampling_mode=='fullmesh' else 30)
+        assert len({(x['device'],x['udie'],x['port']) for x in sample_targets})==len(sample_targets)
     run_dir=root/('smoke-'+str(peer_bytes)+('-'+tag if tag else ''))
     run_dir.mkdir()
     (run_dir/'qualification-reuse.json').write_text(json.dumps(dict(record=str(qualification),binary_sha256=q['binary_sha256'],successful_sizes=8)))
@@ -416,14 +438,14 @@ if args['action'] in ('run_smoke','run_wire_sample'):
             if begun and not ended and not sample_started:
                 sample_started=True
                 try:
-                    # 端口映射已由当前拓扑及 hccn speed 查询确认，分别覆盖两组 UDie。
-                    for device,udie in ((0,0),(4,1)):
-                        for port in (0,3,4,5,6,7,8):
-                            path=run_dir/('wire-'+str(device)+'-'+str(port)+'.log')
-                            handle=path.open('w'); handles.append(handle)
-                            command=['hccn_tool','-g','-bandwidth','-i',str(device),'-u',str(udie),'-p',str(port),'-time','1000']
-                            process=subprocess.Popen(command,stdout=handle,stderr=subprocess.STDOUT,start_new_session=True)
-                            samplers.append(dict(process=process,path=path,device=device,udie=udie,port=port,started=time.monotonic()))
+                    # 从当前 RootInfo 获取端口，覆盖两组 UDie 的实际网络角色。
+                    for target in sample_targets:
+                        device=target['device']; udie=target['udie']; port=target['port']
+                        path=run_dir/('wire-'+str(device)+'-'+str(udie)+'-'+str(port)+'.log')
+                        handle=path.open('w'); handles.append(handle)
+                        command=['hccn_tool','-g','-bandwidth','-i',str(device),'-u',str(udie),'-p',str(port),'-time','1000']
+                        process=subprocess.Popen(command,stdout=handle,stderr=subprocess.STDOUT,start_new_session=True)
+                        samplers.append(dict(process=process,path=path,device=device,udie=udie,port=port,role=target['role'],started=time.monotonic()))
                 except OSError:
                     outcome='SAMPLER_START_FAILED'; break
             _,ended=phases()
@@ -467,10 +489,10 @@ if args['action'] in ('run_smoke','run_wire_sample'):
     for sample in samplers:
         text=sample['path'].read_text(errors='replace')
         values={direction:float(value) for direction,value in re.findall(r'Bandwidth\s+(TX|RX):\s*([0-9.]+)\s+MB/sec',text)}
-        wire_rows.append(dict(device=sample['device'],udie=sample['udie'],port=sample['port'],
+        wire_rows.append(dict(device=sample['device'],udie=sample['udie'],port=sample['port'],role=sample['role'],
             query_exit=sample['process'].returncode,active_window=sample.get('active_window',False),
             unit='MB/sec (tool output)',values=values))
-    wire_valid=not wire or (len(wire_rows)==14 and all(r['query_exit']==0 and r['active_window'] and
+    wire_valid=not wire or (len(wire_rows)==len(sample_targets) and all(r['query_exit']==0 and r['active_window'] and
                set(r['values'])=={'TX','RX'} for r in wire_rows))
     report=dict(revision=revision,peer_bytes=peer_bytes,operator_mode=operator_mode,weights=weights,chunk_kib=chunk_kib,payload_batch=payload_batch,outcome=outcome,ranks=rows,errors=errors,
                 sampled=wire,wire_valid=wire_valid,wire_rows=wire_rows)
