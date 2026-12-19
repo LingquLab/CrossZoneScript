@@ -495,6 +495,37 @@ if args['action']=='restore_test_executable_modes':
     assert all(row['executable'] for row in changed),'Execution still blocked; inspect mount/ACL without rerunning tests'
     raise SystemExit(0)
 
+if args['action']=='inspect_current_validation':
+    assert args.get('job_id')=='738a007a-b3ad-4b23-99a3-18e2ae06ef1f'
+    directories=[root/'smoke-512-j738-pure-small-r2',root/'smoke-65540-j738-hybrid-small-r2',root/'smoke-65540-j738-control-small-r2',
+                 root/'ports-fullmesh-j738-ports-fullmesh-r2',root/'ports-hybrid-j738-ports-hybrid-r2']
+    cases=[]
+    for directory in directories:
+        path=directory/'summary.json';saved=json.loads(path.read_text()) if path.is_file() else None
+        ledger=directory/('launch.json' if directory.name.startswith('ports-') else 'processes.json')
+        launch=json.loads(ledger.read_text()) if ledger.is_file() else {}
+        alive=[]
+        for rank,pid in enumerate(launch.get('pids',[])):
+            proc=Path('/proc')/str(pid)
+            if not proc.is_dir():continue
+            owned=False
+            try:
+                argv=(proc/'cmdline').read_bytes().split(bytes([0]))
+                owned=bool(argv) and argv[0].decode(errors='replace')==launch.get('binary') and (proc/'fd/1').resolve()==directory/('rank'+str(rank)+'.log')
+            except OSError:pass
+            alive.append(dict(rank=rank,pid=pid,owned=owned))
+        row=dict(case=directory.name,directory_exists=directory.is_dir(),summary_exists=path.is_file(),live_processes=alive)
+        if saved is not None:
+            row['result']={k:saved.get(k) for k in ('status','outcome','error','execution_error','functional_check')}
+            row['validated_ranks']=sum(bool(r.get('validated')) for r in saved.get('ranks',[]))
+            row['sample_count']=len(saved.get('samples',[]));row['physical_ports']=len(saved.get('port_results',[]))
+            row['errors']=saved.get('errors',[])[:8]
+        cases.append(row)
+    device=subprocess.run(['npu-smi','info'],capture_output=True,text=True,timeout=15)
+    emit(stage='current_validation_state',diagnostic_completed=True,cases=cases,device_query_exit=device.returncode,
+         idle_device_count=device.stdout.count('No running processes found in NPU') if device.returncode==0 else None)
+    raise SystemExit(0)
+
 def verify_new_job_qualification():
     import platform
     assert args.get('job_id') in approved_jobs
