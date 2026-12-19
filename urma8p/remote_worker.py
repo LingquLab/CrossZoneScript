@@ -41,6 +41,34 @@ def execute(script, label, timeout):
         raise SystemExit(1)
     emit(stage=label, status='PASS', log=str(log))
 
+if args['action'] == 'inspect_port_classes':
+    document=json.loads(Path('/etc/hccl_rootinfo.json').read_text())
+    ranks=[]
+    for rank in document.get('rank_list',[]):
+        levels=[]; eid_index=0
+        for level in rank.get('level_list',[]):
+            eids=[]
+            for address in level.get('rank_addr_list',[]):
+                if address.get('addr_type')!='EID': continue
+                ports=address.get('ports',[])
+                eids.append(dict(eid_index=eid_index,port_count=len(ports),ports=ports,plane_id=address.get('plane_id')))
+                eid_index+=1
+            levels.append(dict(net_layer=level.get('net_layer'),net_type=level.get('net_type'),
+                               net_attr=level.get('net_attr'),eids=eids))
+        ranks.append(dict(device_id=rank.get('device_id'),local_id=rank.get('local_id'),levels=levels))
+    topo=json.loads(Path(document['topo_file_path']).read_text()); edges=[]
+    def visit(value):
+        if isinstance(value,dict):
+            if 'local_a' in value and 'local_b' in value and (int(value['local_a'])==0 or int(value['local_b'])==0):
+                edges.append({key:value.get(key) for key in ('local_a','local_b','local_a_ports','local_b_ports',
+                    'net_layer','topo_type','link_type','protocols')})
+            for child in value.values(): visit(child)
+        elif isinstance(value,list):
+            for child in value: visit(child)
+    visit(topo)
+    emit(stage='port_classes',diagnostic_completed=True,ranks=ranks,local0_edges=edges[:32])
+    raise SystemExit(0)
+
 if args['action'] == 'inspect_device_availability':
     import re
     result=subprocess.run(['npu-smi','info'],capture_output=True,text=True,timeout=15)
