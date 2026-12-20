@@ -26,6 +26,9 @@ command=['set -e','source '+shlex.quote(str(setup)),
          'export COMBINE_TRACE=1',
          shlex.join(['bash',str(root/'tests/megamoe_pooled/run_combine_distributed.sh'),'build',str(build)])]
 report={'host':host,'revision':revision,'source':str(root),'build_dir':str(build),'npu_launched':False}
+library=Path('/home/cyj/combine32-compare/install/lib64/libtile-comm.so')
+report['tilexr_library_sha256']=hashlib.sha256(library.read_bytes()).hexdigest()
+report['cann_root']=str(cann.resolve())
 with (build/'trace-build.log').open('wb') as capture:
     process=subprocess.Popen(['bash','-lc','\n'.join(command)],stdin=subprocess.DEVNULL,
                              stdout=capture,stderr=subprocess.STDOUT,start_new_session=True)
