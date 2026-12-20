@@ -155,6 +155,7 @@ def main():
                 data['detail_us'] = slow['detail_us']
                 data['detail_counts'] = slow['detail_counts']
                 data['last_ready_rank_counts'] = slow['last_ready_rank_counts']
+                data['last_ready_rank_counts_by_rank'] = {str(item['rank']):item['last_ready_rank_counts'] for item in profiles}
                 data['ready_to_first_reduce_us'] = slow['ready_to_first_reduce_us']
                 data['detail_scope'] = slow['detail_scope']
                 data['critical_rank_stage_us'] = slow['stage_us']

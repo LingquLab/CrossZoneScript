@@ -91,4 +91,4 @@ def read_rank(directory,rank):
             'detail_counts':{name:detail_statistics(values) for name,values in count_values.items()},
             'last_ready_rank_counts':dict(sorted(last_ready_counts.items())),
             'ready_to_first_reduce_us':detail_statistics(ready_lags),
-            'detail_scope':'Send details until DataDone; peer init by role; slot_scan includes nested calls. Not additive.'}
+            'detail_scope':'Send details until DataDone; peer init by role; slot_scan includes nested calls. Not additive. Last Ready is observation order, not synchronized arrival order.'}
