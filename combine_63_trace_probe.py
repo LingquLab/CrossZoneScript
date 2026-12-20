@@ -7,7 +7,7 @@ import combine_ep16_correctness as runner
 import combine_ep16_perf as baseline
 import combine_ep16_wait as occupancy
 
-def main(expected_revision='8dba15f0ce95333fdf010794e4a9a71320b18176'):
+def main(expected_revision='8dba15f0ce95333fdf010794e4a9a71320b18176',profiling=True):
     prepared=json.loads(Path('combine-6364-trace-prepared.json').read_text(encoding='utf-8'))
     assert prepared['status']=='PASS' and prepared['revision']==expected_revision
     state=occupancy.wait_host('7.248.102.63')
@@ -25,7 +25,7 @@ def main(expected_revision='8dba15f0ce95333fdf010794e4a9a71320b18176'):
         '7.248.102.61':'7.248.102.63','29823':'29836',
         "'--nnodes','2'":"'--nnodes','1'",'world=16':'world=8',
         "'--timeout','600'":"'--timeout','180'",
-        'count = 60 if profile else 2':'count = 1 if profile else 2',
+        'count = 60 if profile else 2':'count = 1',
         '"--ai-core=off"':'"--ai-core=on","--aic-metrics=PipeUtilization"',
         "line.startswith('POOLED_COMBINE_FAIL')":"line.startswith(('POOLED_COMBINE_FAIL','COMBINE_TRACE_INVALID '))",
         'errors=errors[:3]':'errors=errors[:2]',
@@ -33,11 +33,16 @@ def main(expected_revision='8dba15f0ce95333fdf010794e4a9a71320b18176'):
     for old,new in replacements.items():
         assert old in target,old
         target=target.replace(old,new)
+    if not profiling:
+        old='assert shutil.disk_usage(logs).free > 2*1024**3'
+        assert old in target
+        target=target.replace(old,'assert shutil.disk_usage(logs).free > 128*1024**2')
     analyzer=Path(__file__).with_name('combine_ep16_perf_analyze.py').read_text(encoding='utf-8')
     analyzer=analyzer.replace('def read_rank(','def official_samples(')
     analyzer+='\ndef read_rank(directory,rank):\n    return official_samples(directory,rank,warmup=0,measured=1)\n'
     name='combine-63-ep8-trace-evidence-'+uuid.uuid4().hex[:12]
-    code='host="7.248.102.63"\nnode=0\nphase="profile"\nrun_name='+repr(name)+'\n'+analyzer+'\n'+target
+    phase='profile' if profiling else 'debug'
+    code='host="7.248.102.63"\nnode=0\nphase='+repr(phase)+'\nrun_name='+repr(name)+'\n'+analyzer+'\n'+target
     result=runner.remote_program('7.248.102.63',code,'CZD_EP16_PERF_NODE ',500)
     result['purpose']='EP8_one_epoch_trace_observer_debug_only'
     Path('combine-63-ep8-trace-evidence.json').write_text(json.dumps(result,indent=2),encoding='utf-8')
