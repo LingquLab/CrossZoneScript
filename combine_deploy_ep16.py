@@ -59,6 +59,22 @@ def remote(ssh, host, script, timeout, source=None):
                       *common, "root@7.221.134.132", inner], timeout, source)
 
 
+def verify_candidate(git, repository, tip):
+    # Honor the explicitly requested immutable commit even if the branch moves.
+    # The single-branch clone must contain it in the selected branch's history.
+    if not re.fullmatch('[0-9a-f]{40}', REVISION):
+        raise StepFailure('INVALID_CANDIDATE_REVISION')
+    try:
+        resolved = run('candidate-object', [git, '--git-dir', str(repository),
+                       'rev-parse', '--verify', REVISION+'^{commit}'], 15).strip()
+        if resolved != REVISION:
+            raise StepFailure('CANDIDATE_OBJECT_MISMATCH')
+        run('candidate-ancestry', [git, '--git-dir', str(repository),
+            'merge-base', '--is-ancestor', REVISION, tip], 15)
+    except StepFailure:
+        raise StepFailure('CANDIDATE_NOT_ON_SELECTED_BRANCH') from None
+
+
 PREFLIGHT = r'''set -eu
 test -d /home/cyj
 test -w /home/cyj
@@ -184,8 +200,7 @@ def main():
         run("candidate-clone", [git, "clone", "--quiet", "--bare", "--single-branch",
                                 "--branch", BRANCH, ORIGIN, str(repository)], 150)
         tip = run("candidate-tip", [git, "--git-dir", str(repository), "rev-parse", "HEAD"], 15).strip()
-        if tip != REVISION:
-            raise StepFailure("BRANCH_ADVANCED_REPIN_REQUIRED")
+        verify_candidate(git, repository, tip)
         run("candidate-archive", [git, "-c", "core.autocrlf=false", "-c", "core.eol=lf",
                                   "--git-dir", str(repository), "archive", "--format=tar",
                                   "--output=" + str(archive), REVISION], 45)
