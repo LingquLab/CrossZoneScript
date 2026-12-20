@@ -1,6 +1,7 @@
 """Run the already-built per-AIV diagnostic once with official pipeline metrics."""
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+import argparse
 import json
 import sys
 import uuid
@@ -35,9 +36,12 @@ def emit(result):
     return 0 if output['status']=='PASS' else 1
 
 def main():
+    parser=argparse.ArgumentParser()
+    parser.add_argument('--args-file',type=Path,required=True)
+    args=json.loads(parser.parse_args().args_file.read_text(encoding='utf-8'))
     prepared=json.loads(Path('combine-6364-trace-prepared.json').read_text(encoding='utf-8'))
     assert prepared['status']=='PASS' and prepared['archive_eol']=='LF'
-    assert prepared['revision']=='79e43c38a706cd898b79549897649bd442e8a414'
+    assert prepared['revision']==args['revision']
     result={'status':'BLOCKED','revision':prepared['revision'],'world':16,'tokens_per_rank':256,
             'hidden':5120,'topk':6,'aivs':16,'warmup':3,'measured':10,'instrumented':True,
             'clock_ticks_per_us':1000,'profiler':'task-time=on ai-core=on aic-metrics=PipeUtilization aicpu=off'}

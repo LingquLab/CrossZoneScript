@@ -7,9 +7,9 @@ import combine_ep16_correctness as runner
 import combine_ep16_perf as baseline
 import combine_ep16_wait as occupancy
 
-def main():
+def main(expected_revision='8dba15f0ce95333fdf010794e4a9a71320b18176'):
     prepared=json.loads(Path('combine-6364-trace-prepared.json').read_text(encoding='utf-8'))
-    assert prepared['status']=='PASS' and prepared['revision']=='8dba15f0ce95333fdf010794e4a9a71320b18176'
+    assert prepared['status']=='PASS' and prepared['revision']==expected_revision
     state=occupancy.wait_host('7.248.102.63')
     if not state.get('safe_to_use'):
         print(json.dumps({'status':'BLOCKED','occupancy':state}),file=sys.stderr)

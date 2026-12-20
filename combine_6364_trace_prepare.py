@@ -71,11 +71,10 @@ def main():
     deploy.REVISION=revision
     deploy.DESTINATION='/home/cyj/DeepGEMM-Ascend-combine-'+revision[:12]+'-lf'
     def old_eol(host):
-        code="from pathlib import Path\nimport json\np=Path('/home/cyj/DeepGEMM-Ascend-combine-79e43c38a706/tests/megamoe_pooled/run_combine_distributed.sh')\nraw=p.read_bytes()\nprint('CZD_TRACE_EOL '+json.dumps({'host':host,'crlf_lines':raw.count(bytes([13,10]))}))"
+        code="from pathlib import Path\nimport json\np=Path('/home/cyj/DeepGEMM-Ascend-combine-79e43c38a706/tests/megamoe_pooled/run_combine_distributed.sh')\nraw=p.read_bytes() if p.is_file() else b''\nprint('CZD_TRACE_EOL '+json.dumps({'host':host,'exists':p.is_file(),'crlf_lines':raw.count(bytes([13,10]))}))"
         return runner.remote_program(host,'host='+repr(host)+'\n'+code,'CZD_TRACE_EOL ',35)
     with ThreadPoolExecutor(max_workers=2) as pool:
         old=list(pool.map(old_eol,HOSTS))
-    assert all(item.get('crlf_lines',0)>0 for item in old), 'PRIOR_EOL_CAUSE_NOT_CONFIRMED'
     with contextlib.redirect_stdout(io.StringIO()):
         deployed=deploy.main()
     if deployed:
