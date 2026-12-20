@@ -65,7 +65,7 @@ def select_pair(reports):
 
 
 def layout_checks(destination):
-    code = """from pathlib import Path
+    code = r"""from pathlib import Path
 import re
 header=Path(DEST+'/tests/megamoe_pooled/combine_trace.hpp').read_text()
 assert re.search(r'sizeof\(Record\)\s*==\s*384',header), 'TRACE_ABI_MISMATCH'
