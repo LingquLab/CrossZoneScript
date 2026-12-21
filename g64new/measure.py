@@ -79,12 +79,12 @@ def run(case):
     assert backend in ['hccl','tilexr'] and mode in ['check','perf']
     assert case.get('interleave',0)==0 and case.get('no_credit',1)==1
     driver=case.get('driver','alltoall_verify')
-    assert driver in ['alltoall_verify','alltoall_sparse-v1']
+    assert driver in ['alltoall_verify','alltoall_sparse-v1','alltoall_routes-v1']
     outdir=base+'/results/'+label
     fanout('test ! -e '+outdir+'; mkdir -p '+outdir,label=label+'-prepare')
     env={'HCCL_SOCKET_IFNAME':network['nic'],'HCCL_OP_EXPANSION_MODE':'AI_CPU','HCCL_CONNECT_TIMEOUT':'120','HCCL_WHITELIST_DISABLE':'1'}
     if backend=='tilexr':env.update(TILEXR_COMM_ID=network['rank0_ip']+':29600',TILEXR_ENABLE_CREDIT_IPC='1',TILEXR_ENABLE_SDMA='1',TILEXR_UDMA_SHARED_QP_COUNT='39',TILEXR_A5_NO_CREDIT='1',TILEXR_A5_INTERLEAVE='0',TILEXR_A5_OVERLAP_COPY='1',TILEXR_A5_PRIMARY_1024='768',VERIFY_REQUIRE_CHECK='1')
-    keys={'scan_plan':'VERIFY_SCAN_PLAN','batches':'VERIFY_BATCHES','iterations':'VERIFY_ITERS','gap_us':'VERIFY_CLOCK_GAP_US','first_gap_us':'VERIFY_CLOCK_FIRST_GAP_US','magic_skip':'VERIFY_MAGIC_SKIP','send_window':'TILEXR_A5_SEND_WINDOW'}
+    keys={'scan_plan':'VERIFY_SCAN_PLAN','batches':'VERIFY_BATCHES','iterations':'VERIFY_ITERS','gap_us':'VERIFY_CLOCK_GAP_US','first_gap_us':'VERIFY_CLOCK_FIRST_GAP_US','magic_skip':'VERIFY_MAGIC_SKIP','send_window':'TILEXR_A5_SEND_WINDOW','primary_1024':'TILEXR_A5_PRIMARY_1024'}
     for key,name in keys.items():
         if key in case:env[name]=str(case[key])
     if backend=='hccl':assert not any(k.startswith('TILEXR_') for k in env)
@@ -114,6 +114,10 @@ def run(case):
                 wall=[max(float(w) for r,b,e,w in samples if int(b)==j) for j in range(i*batches,(i+1)*batches)]
                 valid=valid and all(math.isfinite(x) and x>0 for x in event+wall)
                 groups.append(dict(plan=plan,max_rank_event_us=event,max_rank_wall_us=wall,steady_wall_us=statistics.median(wall[-min(4,batches):])))
+        if driver=='alltoall_routes-v1':
+            declared=re.findall(r'CONFIG_START rank=(\d+) index=(\d+) label=\S+ send_window=\d+ first_us=\d+ gap_us=\d+ primary_1024=(\d+)',text)
+            expected={(r,i,int(plan.split(',')[4])) for i,plan in enumerate(plans) for r in range(64)}
+            valid=valid and len(declared)==64*len(plans) and {(int(r),int(i),int(p)) for r,i,p in declared}==expected
         result['timing']=groups
         result['initial_wait_samples']=len(re.findall(r'INITIAL_PACING rank=',text))
         result['clock_model_count']=len(re.findall(r'CLOCK_MODEL rank=',text))
