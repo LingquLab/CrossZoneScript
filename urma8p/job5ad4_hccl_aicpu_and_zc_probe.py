@@ -675,7 +675,9 @@ print(json.dumps(dict(stage='zc_build_k', kernel_sha=hashlib.sha256((work/'zc_ke
 gxx = [
     'g++', '-std=c++14', '-O2', str(work/'zc_driver.cpp'),
     '-I' + str(src/'include'), '-I' + str(src/'src/comm'), '-I' + str(src/'src/collectives/kernels'),
-    '-I' + str(cann/'aarch64-linux/include'), '-I' + str(cann/'aarch64-linux/pkg_inc/runtime'),
+    '-I' + str(cann/'aarch64-linux/include'),
+    '-I' + str(cann/'aarch64-linux/pkg_inc'),
+    '-I' + str(cann/'aarch64-linux/pkg_inc/runtime'),
     '-L' + str(bld/'src/comm'), '-L' + str(cann/'lib64'), '-L' + str(cann/'aarch64-linux/lib64'),
     '-L/usr/local/Ascend/driver/lib64/driver', '-L/usr/local/Ascend/driver/lib64/common',
     '-Wl,-rpath,' + rpaths, '-Wl,-rpath-link,' + rpaths,
