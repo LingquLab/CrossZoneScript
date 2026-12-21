@@ -42,5 +42,5 @@ def main():
 if __name__=='__main__':
     try:sys.exit(main())
     except Exception as exc:
-        print(json.dumps({'status':'BLOCKED','category':type(exc).__name__,'npu_launched':False}),file=sys.stderr)
+        print(json.dumps({'status':'BLOCKED','category':type(exc).__name__,'launch_state':'INSPECT_SAVED_RECEIPTS'}),file=sys.stderr)
         sys.exit(1)
