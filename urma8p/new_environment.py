@@ -8,7 +8,7 @@ import subprocess
 parser=argparse.ArgumentParser()
 parser.add_argument('--args-file',required=True)
 args=json.loads(Path(parser.parse_args().args_file).read_text(encoding='utf-8'))
-jobs={'5a55207d-e8dd-4581-b653-43a93bb43019':32532,'738a007a-b3ad-4b23-99a3-18e2ae06ef1f':31587,'b842e680-85cf-4dcd-84e1-1d6e514f605f':30851}
+jobs={'5a55207d-e8dd-4581-b653-43a93bb43019':32532,'738a007a-b3ad-4b23-99a3-18e2ae06ef1f':31587,'b842e680-85cf-4dcd-84e1-1d6e514f605f':30851,'447a1b93-5793-4e51-9ee3-e2ed3d0a3af5':30784}
 assert args['job_id'] in jobs
 ssh_port=jobs[args['job_id']]
 key=Path('D:/work/盘古训练关键问题/pem/public_huabei3_fp8.pem')
@@ -51,6 +51,21 @@ if old_report.is_file():
     except ValueError:continue
     if isinstance(value,dict) and value.get('rank')==device:rows.append(value)
   result['retained_rank_results'].append(dict(rank=device,records=rows))
+result['retained_test_reports']=[]
+for name in ('ports-fullmesh-jb842-ports-fullmesh','ports-hybrid-jb842-ports-hybrid','ports-fullmesh-j738-ports-fullmesh-r2'):
+ path=candidate/name/'summary.json'
+ item=dict(case=name,exists=path.is_file())
+ if path.is_file() and path.stat().st_size<4*1024*1024:
+  value=json.loads(path.read_text())
+  item.update(status=value.get('status'),functional_check=value.get('functional_check'),error=value.get('error'),sample_count=len(value.get('samples',[])))
+ result['retained_test_reports'].append(item)
+processes=[]
+for line in query.stdout.splitlines():
+ columns=[value.strip() for value in line.split('|')[1:-1]]
+ if len(columns)>=4 and columns[0].isdigit() and columns[1].isdigit():
+  pid=int(columns[-1]) if columns[-1].isdigit() else int(columns[1])
+  processes.append(dict(device=int(columns[0]),driver_pid=int(columns[1]),pid=pid))
+result['device_processes']=processes
 print(json.dumps(result))
 '''
 code=code.replace('5a55207d-e8dd-4581-b653-43a93bb43019',args['job_id'])
