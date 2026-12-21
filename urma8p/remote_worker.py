@@ -623,7 +623,7 @@ if args['action']=='run_port_screen':
     assert 1<=iterations<=100000 and 1<=samples<=10 and 1<=workers<=64 and 30<=screen_timeout<=900
     command=[sys.executable,str(tool),'--binary',str(binary),'--mode',mode,'--rootinfo','/etc/hccl_rootinfo.json',
              '--output',str(directory),'--peer-bytes','134217728','--iterations',str(iterations),'--samples',str(samples),'--workers',str(workers),
-             '--timeout',str(screen_timeout),'--weights','7','6','2','--chunk-kib','2048','--payload-batch','8' if mode=='fullmesh' else '4']
+             '--timeout',str(screen_timeout),'--weights','7','6','2','--chunk-kib','2048','--payload-batch','8' if mode=='fullmesh' else ('1' if tag=='j447-hybrid-b1-20k' else '4')]
     with (root/('port-screen-'+mode+'-'+tag+'.log')).open('w') as log:
         process=subprocess.Popen(command,stdout=log,stderr=subprocess.STDOUT,env=env,start_new_session=True)
         try: exit_code=process.wait(timeout=screen_timeout+70)

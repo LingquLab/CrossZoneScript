@@ -27,7 +27,7 @@ if args['action'] in ('snapshot_old_failure','snapshot_current_ports'):
     else:
         assert args['mode'] in ('fullmesh','hybrid')
         tag=args.get('tag','j447-ports-'+args['mode'])
-        assert tag in ('j447-ports-'+args['mode'],'j447-cq-sample20k')
+        assert tag in ('j447-ports-'+args['mode'],'j447-cq-sample20k','j447-hybrid-b1-20k')
         directory=root/('ports-'+args['mode']+'-'+tag)
     contents={};truncated=[]
     if directory.is_dir():
