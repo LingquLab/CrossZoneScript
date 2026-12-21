@@ -15,6 +15,7 @@ def product_rows(label):
     rows=fanout('sha256sum '+shlex.join(paths),timeout=30,label=label)
     assert all([artifact_sha256(base64.b64decode(row['stdout']).decode(),p) for p in paths]==expected for row in rows),'clean late53 Host/kernel identity mismatch'
 product_rows('late53-driver-product-before')
+print(json.dumps(dict(library_revision=REVISION,build=build,product_sha256=expected,nodes=8,matching_completed_clean_build_receipt=True,product_rebuild=False)),flush=True)
 reused=record_path.exists()
 if reused:
     record=json.loads(record_path.read_text())
