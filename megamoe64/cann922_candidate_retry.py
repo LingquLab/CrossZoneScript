@@ -104,10 +104,6 @@ raise SystemExit(0 if report['status']=='COMPILE_PASS' else 1)
 '''
 
 def main():
-    transfer_source.REV=REV
-    transfer_source.ARCHIVE_SHA=ARCHIVE_SHA
-    transfer_source.MANIFEST_SHA=MANIFEST_SHA
-    transfer_source.EXPECTED_FILES=432
     logs=Path.cwd()/'cann922-candidate';logs.mkdir(exist_ok=True)
     ssh=Path(os.environ.get('SystemRoot','C:/Windows'))/'System32/OpenSSH/ssh.exe'
     gateway=[str(ssh),'-o','BatchMode=yes','-o','IdentitiesOnly=yes','-o','ConnectTimeout=10','-o','StrictHostKeyChecking=accept-new','-i','C:/Users/d00943142/.ssh/public_huabei3_fp8.pem','-p','31139','root@csbjupyter.siye.cn-north-12g.console-his.huaweicloud.com']
