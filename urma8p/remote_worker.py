@@ -604,7 +604,7 @@ if args['action']=='run_port_screen':
     assert manifest['revision']==revision
     for item in manifest['artifacts']:
         assert hashlib.sha256(Path(item['path']).read_bytes()).hexdigest()==item['sha256']
-    mode=args['operator_mode']; assert mode in ('fullmesh','hybrid')
+    mode=args['operator_mode']; assert mode in ('fullmesh','hybrid','clos')
     tag=args['run_tag']; assert len(tag)<=40 and all(c.isalnum() or c=='-' for c in tag)
     directory=root/('ports-'+mode+'-'+tag)
     assert not directory.exists(),'Port collection already started; inspect saved state instead of replaying'
@@ -618,12 +618,47 @@ if args['action']=='run_port_screen':
     env['PATH']='/usr/local/Ascend/driver/tools:'+env.get('PATH','')
     env['ASCEND_GLOBAL_LOG_LEVEL']='3';env['ASCEND_PROCESS_LOG_PATH']=str(directory/'plog')
     env['ASCEND_RT_VISIBLE_DEVICES']='0,1,2,3,4,5,6,7'
+    if 'variant_dir' in args:
+        vdir = str(args['variant_dir'])
+        assert tag.startswith('j447-cqx') and '/' not in vdir and '..' not in vdir and vdir.startswith('cq-exp-')
+        folder = root / vdir
+        lib = folder / 'libtilexr-collectives.so'
+        obj = folder / 'tilexr/kernels/tilexr_alltoall_urma_fullmesh_clos8_kernel.o'
+        assert hashlib.sha256(obj.read_bytes()).hexdigest() == args['linked']
+        assert lib.read_bytes() == (root/'build/src/collectives'/lib.name).read_bytes()
+        env['LD_LIBRARY_PATH'] = str(folder) + ':' + env['LD_LIBRARY_PATH']
+        def resolve_lib_ps():
+            probe = subprocess.run(['/lib/ld-linux-aarch64.so.1','--list',str(binary)],env=env,text=True,capture_output=True,timeout=15)
+            matches = [line.strip().split(' (')[0].split('=>')[-1].strip() for line in probe.stdout.splitlines() if 'libtilexr-collectives.so' in line]
+            return probe.returncode, matches
+        initial_ps = resolve_lib_ps()
+        env['LD_PRELOAD'] = str(lib)
+        loaded_ps = resolve_lib_ps()
+        emit(stage='variant_resolution',initial=initial_ps,loaded=loaded_ps,expected=str(lib))
+        assert loaded_ps == (0,[str(lib)]),'Variant library not uniquely resolved'
     iterations=int(args.get('screen_iterations',20000));samples=int(args.get('screen_samples',3))
     workers=int(args.get('screen_workers',32));screen_timeout=int(args.get('screen_timeout',300))
     assert 1<=iterations<=100000 and 1<=samples<=10 and 1<=workers<=64 and 30<=screen_timeout<=900
-    command=[sys.executable,str(tool),'--binary',str(binary),'--mode',mode,'--rootinfo','/etc/hccl_rootinfo.json',
+    screen_weights = args.get('weights', [0, 6, 2] if mode == 'clos' else [7, 6, 2])
+    assert isinstance(screen_weights, list) and len(screen_weights) == 3 and all(type(w) is int and 0 <= w <= 127 for w in screen_weights) and sum(screen_weights) > 0
+    cli_mode = mode
+    if mode == 'clos':
+        tool_src = tool.read_text(encoding='utf-8')
+        assert "selected = ('fullmesh',) if mode == 'fullmesh' else ('fullmesh', 'clos6', 'clos2')" in tool_src
+        assert "all(0 < w <= 127 for w in args.weights)" in tool_src
+        tool_src = tool_src.replace(
+            "selected = ('fullmesh',) if mode == 'fullmesh' else ('fullmesh', 'clos6', 'clos2')",
+            "selected = ('clos6', 'clos2')"
+        ).replace(
+            "all(0 < w <= 127 for w in args.weights)",
+            "all(0 <= w <= 127 for w in args.weights) and sum(args.weights) > 0"
+        )
+        tool = root / ('tool-clos-' + tag + '.py')
+        tool.write_text(tool_src, encoding='utf-8')
+        cli_mode = 'hybrid'
+    command=[sys.executable,str(tool),'--binary',str(binary),'--mode',cli_mode,'--rootinfo','/etc/hccl_rootinfo.json',
              '--output',str(directory),'--peer-bytes','134217728','--iterations',str(iterations),'--samples',str(samples),'--workers',str(workers),
-             '--timeout',str(screen_timeout),'--weights','7','6','2','--chunk-kib','2048','--payload-batch','8' if mode=='fullmesh' else ('1' if tag=='j447-hybrid-b1-20k' else '4')]
+             '--timeout',str(screen_timeout),'--weights',str(screen_weights[0]),str(screen_weights[1]),str(screen_weights[2]),'--chunk-kib','2048','--payload-batch','8' if mode=='fullmesh' else ('1' if tag=='j447-hybrid-b1-20k' else '4')]
     with (root/('port-screen-'+mode+'-'+tag+'.log')).open('w') as log:
         process=subprocess.Popen(command,stdout=log,stderr=subprocess.STDOUT,env=env,start_new_session=True)
         try: exit_code=process.wait(timeout=screen_timeout+70)
@@ -645,7 +680,7 @@ if args['action']=='run_port_screen':
         groups.append(dict(role=role,endpoints=len(rows),
             TX_min=min(r['TX']['min'] for r in rows),TX_mean=statistics.mean(r['TX']['mean'] for r in rows),TX_max=max(r['TX']['max'] for r in rows),
             RX_min=min(r['RX']['min'] for r in rows),RX_mean=statistics.mean(r['RX']['mean'] for r in rows),RX_max=max(r['RX']['max'] for r in rows)))
-    expected=56 if mode=='fullmesh' else 120
+    expected=56 if mode=='fullmesh' else (64 if mode=='clos' else 120)
     verified=exit_code==3 and report.get('status')=='UNQUALIFIED_NO_BASELINE' and report.get('functional_check')=='PASS' and len(port_results)==expected
     emit(stage='port_screen',status='COLLECTION_VERIFIED' if verified else 'FAIL',operator_mode=mode,exit_code=exit_code,
          bandwidth_qualification=report.get('status'),functional_check=report.get('functional_check'),physical_endpoints=len(port_results),
