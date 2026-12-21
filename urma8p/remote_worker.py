@@ -686,7 +686,7 @@ if args['action'] in ('run_smoke','run_wire_sample'):
     checks=int(args.get('checks',8)); warmup=int(args.get('warmup',2))
     iterations=int(args.get('iterations',3)); batches=int(args.get('batches',1))
     run_seconds=int(args.get('run_seconds',120))
-    long_control=(not wire and args.get('run_tag')=='j447-cq-control20k' and args.get('operator_mode')=='hybrid'
+    long_control=(not wire and args.get('run_tag') in ('j447-cq-control20k','j447-wrap-'+str(iterations)) and args.get('operator_mode')=='hybrid'
                   and args.get('job_id')=='447a1b93-5793-4e51-9ee3-e2ed3d0a3af5' and batches==1)
     assert checks==8 and 0<=warmup<=10 and 1<=iterations<=(4000 if wire else 20000 if long_control else 30) and 1<=batches<=3
     assert 120<=run_seconds<=300
