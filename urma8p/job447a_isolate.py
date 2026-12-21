@@ -13,19 +13,21 @@ from pathlib import Path
 assert socket.gethostname()=='hyperinstance-q5fbm-00004'
 assert Path('/proc/sys/kernel/random/boot_id').read_text().strip()=='bc07163e-8f78-4e9f-98cc-e064de5c2183'
 root=Path('/home/ma-user/modelarts/user-job-dir/clock/synthetic-training-20261221T022447Z')
+def owned_start(pid,rank):
+ p=Path('/proc')/str(pid)
+ start=(p/'stat').read_text().rsplit(')',1)[1].split()[19]
+ args=(p/'cmdline').read_bytes().decode().strip('\0').split('\0')
+ if args[1:]==['-u',str(root/'train.py'),str(rank),'3600'] and (p/'cwd').resolve()==root:
+  return start
 targets=[]
 for rank in range(8):
  pid=141071+rank
  try:
-  fd=os.pidfd_open(pid)
-  p=Path('/proc')/str(pid)
-  args=(p/'cmdline').read_bytes().decode().strip('\0').split('\0')
-  if args[1:]==['-u',str(root/'train.py'),str(rank),'3600'] and (p/'cwd').resolve()==root:
-   targets.append(fd)
+  start=owned_start(pid,rank)
+  if start and owned_start(pid,rank)==start:
+   os.kill(pid,signal.SIGTERM)
+   targets.append(pid)
  except (FileNotFoundError,ProcessLookupError):pass
-for fd in targets:
- try:signal.pidfd_send_signal(fd,signal.SIGTERM)
- except ProcessLookupError:pass
 for _ in range(10):
  q=subprocess.run(['npu-smi','info'],capture_output=True,text=True,timeout=10)
  if q.returncode==0 and q.stdout.count('No running processes found in NPU')==8:break
