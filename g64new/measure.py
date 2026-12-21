@@ -96,6 +96,15 @@ def run(case):
     keys={'scan_plan':'VERIFY_SCAN_PLAN','batches':'VERIFY_BATCHES','iterations':'VERIFY_ITERS','gap_us':'VERIFY_CLOCK_GAP_US','first_gap_us':'VERIFY_CLOCK_FIRST_GAP_US','magic_skip':'VERIFY_MAGIC_SKIP','send_window':'TILEXR_A5_SEND_WINDOW','primary_1024':'TILEXR_A5_PRIMARY_1024','segment_k':'VERIFY_SEGMENT_K','guard_us':'VERIFY_SEGMENT_GUARD_US'}
     for key,name in keys.items():
         if key in case:env[name]=str(case[key])
+    if backend=='tilexr':
+        requested=case.get('comm_base_port')
+        if requested is not None:assert isinstance(requested,int) and 0<requested<65475
+        socket_probe="import socket; s=socket.socket(); s.bind(("+repr(network['rank0_ip'])+","+str(requested+61 if requested is not None else 0)+")); p=s.getsockname()[1]; print('__COMM_SOCKET__'+str(p)); s.close()"
+        chosen=call('python3 -c '+shlex.quote(socket_probe),30,label+'-comm-socket')
+        assert chosen.returncode==0,'requested actual comm socket unavailable; no MPI launch'
+        actual=int(chosen.stdout.decode().rsplit('__COMM_SOCKET__',1)[1].strip());base_port=actual-61
+        assert 0<base_port<65475 and base_port+61==actual
+        env['TILEXR_COMM_ID']=network['rank0_ip']+':'+str(base_port)
     if backend=='hccl':assert not any(k.startswith('TILEXR_') for k in env)
     rounds=case.get('rounds',12);slots=case.get('window',4)
     command='timeout '+str(case.get('timeout',900))+' '+mpi+' '+exports(env)+' '+base+'/rank_runner.sh '+outdir+' '+build+'/install/lib '+build+'/'+driver+' '+backend+' '+mode+' 1073741824 '+str(rounds)+' '+str(slots)+' '+str(case.get('delay_rank',-1))+' '+str(case.get('delay_ms',20))
