@@ -20,14 +20,19 @@ import shutil, subprocess, sys, tarfile, tempfile
 REV="99f2e41e0439eecb7b4f7ccb4c7f0d06afbf9b8b"
 EXPECTED="d60a478d3adb8ab8fca8eab09af86849b6ea67a5946715e0d37103afa4610759"
 SESSION="a8c4635d-266c-430c-ba6a-c8f2f5c70aaa"
-JOB="ma-job-a5cdf6eb-fc9e-4a56-b80c-fdceb800e7fe"
+JOB="ma-job-4a055577-8d4d-4c2e-a34c-d063605b2f9b"
 assert os.environ.get("MA_JOB_NAME")==JOB, "Job identity mismatch"
 root=Path("/mnt/sfsturbo/tilexr/workspaces/hapi-dhp")
-audit=root/"runs"/("full5-99f2e41-"+SESSION)/"preparation"
-assert (audit/"prepare_result.json").is_file(), "Prior preparation evidence missing"
-prior=json.loads((audit/"prepare_result.json").read_text())
-assert prior.get("status")=="PREPARATION_FAILED"
-assert any(s.get("step")=="git_fetch" and s.get("exit_code")!=0 for s in prior.get("steps",[])), "Different failed phase"
+start=os.environ.get("MA_JOB_START_TIME", "")
+assert start.isdigit(), "Missing authoritative job start time"
+stamp=datetime.datetime.fromtimestamp(int(start),datetime.timezone(datetime.timedelta(hours=8))).strftime("%Y%m%d_%H%M%S")
+runroot=root/"runs"/(stamp+"_"+JOB)
+audit=runroot/"preparation"
+audit.mkdir(parents=True,exist_ok=True)
+priorfile=root/"runs"/("full5-99f2e41-"+SESSION)/"preparation/prepare_result.json"
+prior=json.loads(priorfile.read_text()) if priorfile.is_file() else {}
+jobmeta={"job_id":JOB.removeprefix("ma-job-"),"job_name":JOB,"job_start_time":int(start),"revision":REV,"operator":"hapi-dhp","session":SESSION}
+if not (runroot/"job_meta.json").exists(): (runroot/"job_meta.json").write_text(json.dumps(jobmeta,indent=2)+"\n")
 lock=(audit/"source-transfer.lock").open("a")
 fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
 local=Path("/tmp/tilexr/hapi-dhp")/JOB/"full5-99f2e41"
@@ -96,7 +101,7 @@ for profile in [0,1]:
 plan={"revision":REV,"source":str(repo),"source_manifest":str(manifest),"tilexr_prefix":str(sdk_dst),
       "operator":"hapi-dhp","session":SESSION,"nnodes":8,"local_ranks":8,"local_experts":6,
       "topk":6,"shared":1,"hidden":5120,"intermediate":2304,"warmup":5,"iterations":25,"measured":20,
-      "clock_align":1,"cold_l2":1,"timeout":300,"master_addr":"10.129.104.144","master_port":29700,
+      "clock_align":1,"cold_l2":1,"timeout":300,"master_addr":"10.129.106.45","master_port":29700,
       "idle_stability_seconds":10,"batch_cooldown_seconds":60,"cases":cases}
 (audit/"run_plan.json").write_text(json.dumps(plan,indent=2)+"\n")
 package_checks=[{"file":Path(p["path"]).name,"vendor_check_exit":p.get("vendor_check_exit")} for p in prior.get("packages",[])]
@@ -184,7 +189,7 @@ def main():
         ssh=Path(os.environ.get("SystemRoot","C:/Windows"))/"System32/OpenSSH/ssh.exe"
         argv=[str(ssh),"-o","BatchMode=yes","-o","IdentitiesOnly=yes","-o","ConnectTimeout=10",
               "-o","StrictHostKeyChecking=accept-new","-i","C:/Users/d00943142/.ssh/public_huabei3_fp8.pem",
-              "-p","31335","root@csbjupyter.siye.cn-north-12g.console-his.huaweicloud.com",
+              "-p","31139","root@csbjupyter.siye.cn-north-12g.console-his.huaweicloud.com",
               "python3 -c "+shlex.quote(REMOTE)]
         with archive.open("rb") as src:
             p=subprocess.run(argv,stdin=src,capture_output=True,text=True,timeout=150)
