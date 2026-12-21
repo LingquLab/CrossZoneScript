@@ -9,8 +9,8 @@ job=info['ma_job_name'];base='/tmp/tilexr/'+operator+'/'+job
 stamp=datetime.datetime.fromtimestamp(info['ma_job_start_time'],datetime.timezone(datetime.timedelta(hours=8))).strftime('%Y%m%d_%H%M%S')
 shared='/mnt/sfsturbo/tilexr/workspaces/'+operator+'/runs/'+stamp+'_'+job
 key=Path.home()/'Downloads/public_huabei3_fp8.pem'
-gateway=['ssh','-i',str(key),'-o','BatchMode=yes','-o','StrictHostKeyChecking=accept-new','-o','ConnectTimeout=15','-p','30234','root@csbjupyter.siye.cn-north-12g.console-his.huaweicloud.com']
+gateway=['ssh','-i',str(key),'-o','BatchMode=yes','-o','StrictHostKeyChecking=yes','-o','ConnectTimeout=15','-p','30234','root@csbjupyter.siye.cn-north-12g.console-his.huaweicloud.com']
 def cloud(i,command,data=None,timeout=120):
  assert 0<=i<8
- remote=['ssh','-o','BatchMode=yes','-o','StrictHostKeyChecking=accept-new','-o','ConnectTimeout=10','-p',str(ports[i]),'root@'+hosts[i],command]
+ remote=['ssh','-o','BatchMode=yes','-o','StrictHostKeyChecking=yes','-o','ConnectTimeout=10','-p',str(ports[i]),'root@'+hosts[i],command]
  return subprocess.run(gateway+[shlex.join(remote)],input=data,capture_output=True,timeout=timeout)

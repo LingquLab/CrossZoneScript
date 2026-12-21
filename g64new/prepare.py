@@ -1,6 +1,7 @@
 # Copyright (c) 2026 TileXR Project.
 # 从固定SHA归档原版和候选，独立完整构建；只使用专属目录，不运行NPU算子。
 from connection import *
+from control_fanout import fanout
 import argparse,json,hashlib,tarfile,io,concurrent.futures,base64,re,time
 p=argparse.ArgumentParser();p.add_argument('--args-file',type=Path,required=True);args=json.loads(p.parse_args().args_file.read_text())
 scripts=base+'/scripts-'+args.get('tag','default')
@@ -27,9 +28,9 @@ code=$?
 printf 'RUNNER_EXIT rank=%s code=%s\\n' "$rank" "$code"
 exit "$code"
 '''
-for i in range(8):call(i,'mkdir -p '+scripts+'; cat > '+base+'/rank_runner.sh; chmod 700 '+base+'/rank_runner.sh',runner.encode(),label='runner')
+fanout('mkdir -p '+scripts+'; cat > '+base+'/rank_runner.sh; chmod 700 '+base+'/rank_runner.sh', runner.encode(), label='runner')
 call(0,'mkdir -p '+shared+'/summary; printf %s '+shlex.quote(json.dumps(info))+' > '+shared+'/job_meta.json',label='shared-metadata')
-hostfile=''.join(h+' slots=8\n' for h in hosts);cfg=''.join('Host '+host+'\n  Port '+str(port)+'\n' for host,port in zip(hosts,ports))+'Host *\n  BatchMode yes\n  StrictHostKeyChecking accept-new\n'
+hostfile=''.join(h+' slots=8\n' for h in hosts);cfg=''.join('Host '+host+'\n  Port '+str(port)+'\n' for host,port in zip(hosts,ports))+'Host *\n  BatchMode yes\n  StrictHostKeyChecking yes\n'
 call(0,'cat > '+base+'/hostfile',hostfile.encode(),label='hostfile');call(0,'cat > '+base+'/ssh_config',cfg.encode(),label='sshconfig')
 nic=args['nic'];assert re.fullmatch('[A-Za-z0-9_.:-]+',nic)
 mpi='mpirun --allow-run-as-root --prefix /usr/local/openmpi --mca plm_rsh_agent ssh --mca plm_rsh_args '+shlex.quote('-F '+base+'/ssh_config')+' --mca plm_rsh_no_tree_spawn 1 --mca routed direct --mca oob_tcp_if_include '+nic+' --mca btl_tcp_if_include '+nic+' --mca btl self,vader,tcp --bind-to none --map-by ppr:8:node --hostfile '+base+'/hostfile -n 64'
@@ -70,10 +71,9 @@ for name,revision in args['versions'].items():
    tail=call(0,'tail -n 12 '+build+'/build.log '+build+'/harness-build.log',label='failure-tail');print(tail.decode(errors='replace')[-1800:]);raise RuntimeError('build failed '+name+' '+profile)
   raw=call(0,'echo BINBEGIN; tar czf - -C '+remote+' '+profile.lower()+'/install '+profile.lower()+'/alltoall_verify '+profile.lower()+'/artifact-sha256.txt | base64 -w0; echo; echo BINEND',timeout=180,label=name+'-'+profile+'-fetch')
   binary=base64.b64decode(raw.split(b'BINBEGIN')[-1].split(b'BINEND')[0]);sha=hashlib.sha256(binary).hexdigest()
-  def deploy(i):
-   if i:call(i,'mkdir -p '+remote+'; tar xzf - -C '+remote,binary,timeout=180,label=name+'-'+profile+'-deploy')
-   return call(i,'sha256sum '+build+'/alltoall_verify '+build+'/install/lib/libtilexr-collectives.so '+build+'/install/lib/tilexr/kernels/tilexr_alltoall_a5_kernel.o',label=name+'-'+profile+'-hash').decode(errors='replace').splitlines()[-3:]
-  with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:rows=list(pool.map(deploy,range(8)))
+  fanout('mkdir -p '+remote+'; tar xzf - -C '+remote, binary, timeout=180, label=name+'-'+profile+'-deploy', indices=range(1,8))
+  hash_rows=fanout('sha256sum '+build+'/alltoall_verify '+build+'/install/lib/libtilexr-collectives.so '+build+'/install/lib/tilexr/kernels/tilexr_alltoall_a5_kernel.o', label=name+'-'+profile+'-hash')
+  rows=[base64.b64decode(row['stdout']).decode(errors='replace').splitlines()[-3:] for row in hash_rows]
   assert all(row==rows[0] for row in rows)
   call(0,'mkdir -p '+shared+'/repos/'+name+'; cp '+remote+'/build-'+profile.lower()+'.log '+shared+'/summary/; cp '+build+'/artifact-sha256.txt '+shared+'/summary/'+name+'-'+profile+'-artifact-sha256.txt; cp -a '+build+'/install '+shared+'/repos/'+name+'/',label='persist-artifacts')
   print(json.dumps({'shared':shared,'revision':revision,'build':build,'profiling':profile,'deployed_nodes':8,'package_sha256':sha,'identities':rows[0]}),flush=True)
