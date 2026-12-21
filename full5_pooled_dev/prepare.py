@@ -221,6 +221,11 @@ with tarfile.open(root / 'full5-source.tar.gz') as tf:
     kwargs = {'filter': 'data'} if 'filter' in inspect.signature(tf.extractall).parameters else {}
     tf.extractall(src_dir, **kwargs)
 
+for rel in ('tests/megamoe_pooled/run_full5_distributed.sh', 'tests/megamoe_pooled/run_full5_distributed.py'):
+    fp = src_dir / rel
+    if fp.is_file():
+        fp.write_bytes(fp.read_bytes().replace(b'\r\n', b'\n'))
+
 t0 = time.monotonic()
 build_cmd = (
     'set -euo pipefail; '
