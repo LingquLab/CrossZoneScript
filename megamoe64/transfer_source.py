@@ -12,6 +12,7 @@ import tarfile
 REV = "99f2e41e0439eecb7b4f7ccb4c7f0d06afbf9b8b"
 ARCHIVE_SHA = "d60a478d3adb8ab8fca8eab09af86849b6ea67a5946715e0d37103afa4610759"
 MANIFEST_SHA = "1e786b03ffd05f4a637b534f8610391eb22c53ce1a741b08eed7f8158b3dbb21"
+EXPECTED_FILES = 425
 
 REMOTE = r'''
 import datetime, fcntl, hashlib, json, os
@@ -163,7 +164,7 @@ def canonical_archive(repo, archive, env):
         batch.stdout.close()
         batch.stderr.close()
     digest=hashlib.sha256(json.dumps(manifest,ensure_ascii=False,separators=(",",":")).encode("utf-8")).hexdigest()
-    assert len(manifest)==425 and digest==MANIFEST_SHA, "Git blob contents differ from blue baseline"
+    assert len(manifest)==EXPECTED_FILES and digest==MANIFEST_SHA, "Git blob contents differ from blue baseline"
     assert hashlib.sha256(archive.read_bytes()).hexdigest()==ARCHIVE_SHA, "Canonical archive differs"
 
 
