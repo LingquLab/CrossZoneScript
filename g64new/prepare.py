@@ -3,7 +3,6 @@
 from connection import *
 from control_fanout import fanout
 import argparse,json,hashlib,tarfile,io,concurrent.futures,base64,re,time
-p=argparse.ArgumentParser();p.add_argument('--args-file',type=Path,required=True);args=json.loads(p.parse_args().args_file.read_text())
 scripts=base+'/scripts-'+args.get('tag','default')
 def call(i,cmd,data=None,timeout=120,label='stage'):
  for attempt in range(3):
@@ -34,7 +33,7 @@ hostfile=''.join(h+' slots=8\n' for h in hosts);cfg=''.join('Host '+host+'\n  Po
 call(0,'cat > '+base+'/hostfile',hostfile.encode(),label='hostfile');call(0,'cat > '+base+'/ssh_config',cfg.encode(),label='sshconfig')
 nic=args['nic'];assert re.fullmatch('[A-Za-z0-9_.:-]+',nic)
 mpi='mpirun --allow-run-as-root --prefix /usr/local/openmpi --mca plm_rsh_agent ssh --mca plm_rsh_args '+shlex.quote('-F '+base+'/ssh_config')+' --mca plm_rsh_no_tree_spawn 1 --mca routed direct --mca oob_tcp_if_include '+nic+' --mca btl_tcp_if_include '+nic+' --mca btl self,vader,tcp --bind-to none --map-by ppr:8:node --hostfile '+base+'/hostfile -n 64'
-out=call(0,'timeout 45 '+mpi+' hostname',timeout=65,label='mpi64').decode(errors='replace');reported=re.findall(r'^hyperinstance-p68sn-\d+$',out,re.M)
+out=call(0,'timeout 45 '+mpi+' hostname',timeout=65,label='mpi64').decode(errors='replace');reported=[line.strip() for line in out.splitlines() if line.strip() in set(names)]
 assert len(reported)==64 and all(reported.count(n)==8 for n in names)
 (evidence/'mpi-command.txt').write_text(mpi);print(json.dumps({'MPI64':'PASS','distribution':{n:reported.count(n) for n in names}}),flush=True)
 resources=io.BytesIO()
