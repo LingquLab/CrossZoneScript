@@ -90,7 +90,7 @@ def run(case):
     assert backend in ['hccl','tilexr'] and mode in ['check','perf','profile']
     assert case.get('interleave',0)==0 and case.get('no_credit',1)==1
     driver=case.get('driver','alltoall_verify')
-    assert driver in ['alltoall_verify','alltoall_sparse-v1','alltoall_routes-v1','alltoall_routes-v2','alltoall_segments-v1','alltoall_w1cold-v1','alltoall_profile-v1','alltoall_mainroutes-v1','alltoall_splitroutes-v1','alltoall_entry-v1','alltoall_phase-v1']
+    assert driver in ['alltoall_verify','alltoall_sparse-v1','alltoall_routes-v1','alltoall_routes-v2','alltoall_segments-v1','alltoall_w1cold-v1','alltoall_profile-v1','alltoall_profiletight-v1','alltoall_mainroutes-v1','alltoall_splitroutes-v1','alltoall_entry-v1','alltoall_phase-v1']
     outdir=base+'/results/'+label
     fanout('test -x '+build+'/'+driver+' && test ! -e '+outdir+' && mkdir -p '+outdir,label=label+'-prepare')
     env={'HCCL_SOCKET_IFNAME':network['nic'],'HCCL_OP_EXPANSION_MODE':'AI_CPU','HCCL_CONNECT_TIMEOUT':'120','HCCL_WHITELIST_DISABLE':'1'}
@@ -138,9 +138,10 @@ def run(case):
         plans=case.get('scan_plan','single').split(';');batches=1 if mode=='profile' else case.get('batches',7);count=len(plans)*batches
         samples=re.findall(r'SAMPLE rank=(\d+) backend='+backend+r' batch=(\d+) event_us=([\d.e+\-]+) wall_us=([\d.e+\-]+)',text)
         valid=valid and len(samples)==64*count and {(int(r),int(b)) for r,b,e,w in samples}=={(r,b) for r in range(64) for b in range(count)}
-        expected_checks={(r,b) for r in range(64) for i in range(count) for b in ([i] if mode=='profile' else [i,i+1000])}
-        expected_check_count=(64 if mode=='profile' else 128)*count
-        if driver in ['alltoall_segments-v1','alltoall_w1cold-v1','alltoall_profile-v1','alltoall_mainroutes-v1','alltoall_splitroutes-v1','alltoall_entry-v1','alltoall_phase-v1']:
+        extra_profile_probe=driver=='alltoall_profiletight-v1'
+        expected_checks={(r,b) for r in range(64) for i in range(count) for b in ([i] if mode=='profile' and not extra_profile_probe else [i,i+1000])}
+        expected_check_count=(64 if mode=='profile' and not extra_profile_probe else 128)*count
+        if driver in ['alltoall_segments-v1','alltoall_w1cold-v1','alltoall_profile-v1','alltoall_profiletight-v1','alltoall_mainroutes-v1','alltoall_splitroutes-v1','alltoall_entry-v1','alltoall_phase-v1']:
             expected_checks|={(r,b) for r in range(64) for b in [0,1000000]}
             expected_check_count+=128
         valid=valid and len(checks)==expected_check_count and {(int(r),int(b)) for r,b in checks}==expected_checks
@@ -178,6 +179,12 @@ def run(case):
             shifts=[float(x) for x in re.findall(r'shift_us=([\d.e+\-]+)',text)]
             result['segments']=dict(K=case['segment_k'],boundary_count_per_batch=boundary_count,observed_boundary_records=len(shifts),shift_us_sum=sum(shifts),shift_us_max=max(shifts,default=0),note='Realign wall includes prior segment drain; total SAMPLE wall includes all boundaries and waits; no subtraction')
             valid=valid and len(shifts)==64*count*boundary_count
+        if driver=='alltoall_profiletight-v1':
+            bindings=re.findall(r'CAPTURE_BIND rank=(\d+) ordinal=(\d+) schedule_iteration=(\d+) role=(i0|formal)',text)
+            expected_bindings={(r,i,i,'i0' if i==0 else 'formal') for r in range(64) for i in range(4)}
+            valid=valid and len(bindings)==256 and {(int(r),int(i),int(n),role) for r,i,n,role in bindings}==expected_bindings
+            result['capture_schedule_iterations']=[0,1,2,3]
+            result['diagnostic_scope']='ON attribution only; i0 kernel interval includes planned wait; raw SAMPLE excludes i0 preparation as originally timed and is not an OFF performance result'
         result['timing']=groups
         result['initial_wait_samples']=len(re.findall(r'INITIAL_PACING rank=',text))
         result['clock_model_count']=len(re.findall(r'CLOCK_MODEL rank=',text))
