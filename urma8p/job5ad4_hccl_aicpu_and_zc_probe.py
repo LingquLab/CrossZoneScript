@@ -572,17 +572,26 @@ assert len(ports) == 120
 def check_health():
     def one(pt):
         d, u, p = pt['device'], pt['udie'], pt['port']
-        r = subprocess.run(['/usr/local/Ascend/driver/tools/hccn_tool', '-g', '-port_info',
-                            '-i', str(d), '-u', str(u), '-p', str(p)], capture_output=True, text=True, timeout=10)
-        v = dict(re.findall(r'^\s*(port_link|decoded_fail_block_num|retry_cnt|lstm_state):\s*(\w+)', r.stdout, re.M))
-        if r.returncode == 0 and len(v) == 4:
-            return (f'{d}/{u}/{p}', [v['port_link'], v['lstm_state'], int(v['decoded_fail_block_num'], 0), int(v['retry_cnt'], 0)])
+        try:
+            r = subprocess.run(['/usr/local/Ascend/driver/tools/hccn_tool', '-g', '-port_info',
+                                '-i', str(d), '-u', str(u), '-p', str(p)], capture_output=True, text=True, timeout=10)
+            v = dict(re.findall(r'^\s*(port_link|decoded_fail_block_num|retry_cnt|lstm_state):\s*(\w+)', r.stdout, re.M))
+            if r.returncode == 0 and len(v) == 4:
+                return (f'{d}/{u}/{p}', [v['port_link'], v['lstm_state'], int(v['decoded_fail_block_num'], 0), int(v['retry_cnt'], 0)])
+        except Exception:
+            pass
         return None
     with concurrent.futures.ThreadPoolExecutor(8) as pool:
         rows = dict(x for x in pool.map(one, ports) if x)
+    for pt in ports:
+        k = f"{pt['device']}/{pt['udie']}/{pt['port']}"
+        if k not in rows:
+            res = one(pt)
+            if res:
+                rows[res[0]] = res[1]
     inactive = [k for k, v in rows.items() if v[:2] != ['link', 'LINK_ACTIVE']]
     print(json.dumps(dict(stage='health', count=len(rows), inactive=inactive)), flush=True)
-    assert len(rows) == 120 and not inactive
+    assert len(rows) == 120 and not inactive, f'health failed: count={len(rows)} inactive={inactive[:5]}'
     return rows
 
 def sample_ports_now(active_fn):
