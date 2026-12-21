@@ -18,6 +18,7 @@
 #include <string>
 #include <thread>
 #include <vector>
+#include <sstream>
 int rankId;
 void require(int result, const char* operation) {
     if (result) { std::cerr << "FAIL rank=" << rankId << " op=" << operation << " code=" << result << std::endl; MPI_Abort(MPI_COMM_WORLD, 2); std::abort(); }
@@ -76,10 +77,41 @@ int main(int argc, char** argv) {
         std::string profileDir; if(const char* p=std::getenv("TILEXR_PROFILING_OUTPUT_DIR")) { profileDir=p; unsetenv("TILEXR_PROFILING_OUTPUT_DIR"); }
         pacing.clear();
         for(int i=0;i<30;++i) launch(send[0],recv[0]); OK(aclrtSynchronizeStream(stream)); verifyState();
+        struct ScanConfig { std::string label; int sendWindow; uint64_t firstUs,gapUs; };
+        std::vector<ScanConfig> configs;
+        if(const char*plan=std::getenv("VERIFY_SCAN_PLAN")) {
+            if(!tc || mode!="perf") require(1,"scan requires TileXR perf");
+            std::stringstream all(plan);std::string item;
+            while(std::getline(all,item,';')) {
+                std::replace(item.begin(),item.end(),',',' ');std::stringstream row(item);ScanConfig cfg{};
+                if(!(row>>cfg.label>>cfg.sendWindow>>cfg.firstUs>>cfg.gapUs) || cfg.sendWindow<1 || cfg.sendWindow>4 || !cfg.firstUs || !cfg.gapUs) require(1,"invalid scan plan");
+                configs.push_back(cfg);
+            }
+            if(configs.empty()) require(1,"empty scan plan");
+            setenv("VERIFY_CLOCK_GAP_US",std::to_string(configs[0].gapUs).c_str(),1);
+            setenv("VERIFY_CLOCK_FIRST_GAP_US",std::to_string(configs[0].firstUs).c_str(),1);
+        } else configs.push_back({"single",0,0,0});
         pacing.initialize(tc,stream);
-        const int batches=mode=="profile"?1:7, iterations=mode=="profile"?4:100;
+        int calibrationGeneration=pacing.enabled?1:0;
+        auto calibratedAt=std::chrono::steady_clock::now();
+        const int batches=mode=="profile"?1:(std::getenv("VERIFY_BATCHES")?std::stoi(std::getenv("VERIFY_BATCHES")):7);
+        const int iterations=mode=="profile"?4:(std::getenv("VERIFY_ITERS")?std::stoi(std::getenv("VERIFY_ITERS")):100);
+        if(batches<1 || iterations<1) require(1,"invalid measurement counts");
         aclrtEvent start,stop; OK(aclrtCreateEvent(&start)); OK(aclrtCreateEvent(&stop));
-        for(int b=0;b<batches;++b) {
+        for(size_t configIndex=0;configIndex<configs.size();++configIndex) {
+            const auto&cfg=configs[configIndex];
+            if(cfg.sendWindow) {
+                setenv("TILEXR_A5_SEND_WINDOW",std::to_string(cfg.sendWindow).c_str(),1);
+                setenv("VERIFY_CLOCK_GAP_US",std::to_string(cfg.gapUs).c_str(),1);
+                setenv("VERIFY_CLOCK_FIRST_GAP_US",std::to_string(cfg.firstUs).c_str(),1);
+                pacing.gapUs=cfg.gapUs;pacing.firstGapUs=cfg.firstUs;
+            }
+            double age=std::chrono::duration<double>(std::chrono::steady_clock::now()-calibratedAt).count(),oldest=0;
+            MPI_Allreduce(&age,&oldest,1,MPI_DOUBLE,MPI_MAX,MPI_COMM_WORLD);
+            if(pacing.enabled && oldest>240) { pacing.clear();pacing.initialize(tc,stream);calibratedAt=std::chrono::steady_clock::now();++calibrationGeneration;oldest=0; }
+            std::cout<<"CONFIG_START rank="<<rankId<<" index="<<configIndex<<" label="<<cfg.label<<" send_window="<<cfg.sendWindow<<" first_us="<<cfg.firstUs<<" gap_us="<<cfg.gapUs<<" calibration_generation="<<calibrationGeneration<<" oldest_model_age_s="<<oldest<<std::endl;
+        for(int localBatch=0;localBatch<batches;++localBatch) {
+            const int b=int(configIndex)*batches+localBatch;
             fill(0,b);
             MPI_Barrier(MPI_COMM_WORLD); pacing.schedule();
             if(pacing.enabled) { auto initial0=std::chrono::steady_clock::now(); launch(send[0],recv[0]); OK(aclrtSynchronizeStream(stream)); verifyState(); auto initial1=std::chrono::steady_clock::now(); std::cout<<"INITIAL_PACING rank="<<rankId<<" batch="<<b<<" wall_us="<<std::chrono::duration<double,std::micro>(initial1-initial0).count()<<std::endl; }
@@ -94,6 +126,8 @@ int main(int argc, char** argv) {
             validate(0,b);
             // 用独立变化输入和清零输出验证设备未在批内报错后静默跳过后续调用。
             if(mode=="perf") { pacing.clear(); fill(0,b+1000); launch(send[0],recv[0]); OK(aclrtSynchronizeStream(stream)); verifyState(); validate(0,b+1000); }
+        }
+            std::cout<<"CONFIG_END rank="<<rankId<<" index="<<configIndex<<" label="<<cfg.label<<std::endl;
         }
         OK(aclrtDestroyEvent(start)); OK(aclrtDestroyEvent(stop));
     }

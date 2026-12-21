@@ -72,7 +72,7 @@ struct ClockPacing {
         setenv("TILEXR_A5_FIRST_GAP_CYCLES",std::to_string(firstGap).c_str(),1);
         setenv("TILEXR_A5_BASE_CYCLE",std::to_string(base).c_str(),1);
         setenv("TILEXR_A5_GAP_CYCLES",std::to_string(gap).c_str(),1);
-        setenv("TILEXR_A5_PERIOD_CYCLES",std::to_string(period).c_str(),1);
+        unsetenv("TILEXR_A5_PERIOD_CYCLES");
         std::cout<<"CLOCK_SCHEDULE rank="<<rankId<<" reference_target="<<referenceTarget<<" base="<<base<<" gap="<<gap<<" first_gap="<<firstGap<<" period="<<period<<std::endl;
     }
 };
