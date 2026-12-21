@@ -3,9 +3,18 @@ from settings import load_request,evidence_dir
 import json,hashlib,re
 args,config=load_request();e=evidence_dir(config)
 label=args['label'];assert re.fullmatch('[A-Za-z0-9_.-]+',label)
+def lineending_evidence(raw,expected):
+    normalized=raw.replace(b'\r\n',b'\n')
+    raw_hash=hashlib.sha256(raw).hexdigest();lf_hash=hashlib.sha256(normalized).hexdigest()
+    crlf=raw.count(b'\r\n');bare_cr=raw.count(b'\r')-crlf
+    mode='raw_exact' if raw_hash==expected else 'crlf_export_equivalent' if crlf>0 and bare_cr==0 and lf_hash==expected else 'mismatch'
+    return dict(raw_sha256=raw_hash,lf_normalized_sha256=lf_hash,expected_utf8_payload_sha256=expected,
+        raw_bytes=len(raw),crlf_count=crlf,bare_cr_count=bare_cr,bare_lf_count=raw.count(b'\n')-crlf,match_mode=mode)
 source=e/(label+'-lastready-full.json');raw=source.read_bytes()
-digest=hashlib.sha256(raw).hexdigest()
-assert digest=='a5fa81547f5bb292d831a0f65ce59e41e2f9b169320d6158647e084b9c1e510d'
+hashes=lineending_evidence(raw,'a5fa81547f5bb292d831a0f65ce59e41e2f9b169320d6158647e084b9c1e510d')
+print(json.dumps(dict(label=label,byte_identity_diagnosis=hashes)),flush=True)
+assert hashes['match_mode']!='mismatch','neither raw bytes nor strict CRLF-to-LF export bytes match; stop without changing evidence'
+assert json.loads(raw)==json.loads(raw.replace(b'\r\n',b'\n'))
 data=json.loads(raw);captures={row['iteration']:row for row in data['summary']['captures']}
 pairs={row['iteration']:row for row in data['pairs']};assert set(captures)==set(pairs)==set(range(4))
 rows=[]
@@ -21,6 +30,6 @@ for i in range(4):
         last_ready_g3=dict(primary_later=g3_late,pairs=len(g3_rows))))
 assert rows[2]['all_last_ready']==dict(primary_later=64,pairs=64)
 assert rows[2]['last_ready_g3']==dict(primary_later=61,pairs=61)
-print(json.dumps(dict(label=label,original_artifact_sha256=digest,counts_recounted_from_original_pairs=rows,
+print(json.dumps(dict(label=label,byte_identity=hashes,counts_recounted_from_original_pairs=rows,
     source_fields=['summary.captures[*].last_ready_all_pairable','summary.captures[*].last_ready_g3'],
-    scope='Original full JSON hash unchanged; per-pair recount matches original summary. Offline file reads only, no SSH, NPU task or original evidence writes.')),flush=True)
+    scope='Original file left untouched. Raw file bytes and exported UTF-8 payload identities are reported separately. Only strict CRLF-to-LF equivalence may reconcile their hashes; no arbitrary canonicalization or evidence rewrite. Per-pair recount matches original summary. Offline file reads only, no SSH or NPU task.')),flush=True)
