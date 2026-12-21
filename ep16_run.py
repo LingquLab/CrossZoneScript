@@ -121,7 +121,7 @@ try:
         'export PATH='+shlex.quote(str(cann/'tools/profiler/bin'))+':"$PATH"',
         'export TILEXR_UDMA_ROOTINFO_PATH=/etc/hccl_rootinfo.json','export PYTHONDONTWRITEBYTECODE=1',
         'cd '+shlex.quote(str(root)),
-        'exec '+shlex.join([sys.executable,'tests/megamoe_pooled/run_combine_profile.py','run',str(node),'7.248.102.61','--mode',mode])]
+        'exec '+shlex.join([sys.executable,'tests/megamoe_pooled/run_combine_profile.py','run',str(node),'7.248.102.61','--mode',mode,'--port',str(base_port)])]
     with (logs/'native-cli.log').open('wb') as capture:
         process=subprocess.Popen(['bash','-lc','\n'.join(command)],stdin=subprocess.DEVNULL,stdout=capture,stderr=subprocess.STDOUT,start_new_session=True)
         report['launcher_pid']=process.pid
@@ -182,19 +182,31 @@ def compact(node):
     return {key:value for key,value in node.items() if key not in ('native_report','clock_checks')}
 
 
-def run_phase(send, mode, prepared):
+def run_phase(send, mode, prepared, base_port=29930, resume_prelaunch=False):
     index=MATRIX.index((send,mode))
     for previous_send, previous_mode in MATRIX[:index]:
         prior=json.loads(Path('ep16-e562653-s'+str(previous_send)+'-'+previous_mode+'.json').read_text(encoding='utf-8'))
         assert prior['status']=='PASS' and prior['revision']==REVISION,'PREVIOUS_PHASE_NOT_ACCEPTED'
     saved=Path('ep16-e562653-s'+str(send)+'-'+mode+'.json')
+    recovered=None
+    if resume_prelaunch:
+        assert (send,mode)==(12,'plain'),'RECOVERY_SCOPE'
+        prior=json.loads(saved.read_text(encoding='utf-8'))
+        assert prior['revision']==REVISION and prior['send']==send and prior['mode']==mode,'RECOVERY_BINDING'
+        assert prior['status']=='BLOCKED' and prior['launch_state']=='PRELAUNCH' and prior['npu_launched'] is False,'RECOVERY_EFFECTS_UNKNOWN'
+        assert prior['reason']=='JOINT_IDLE_OR_PORT_GATE_FAILED' and not prior.get('attempts') and not prior.get('nodes'),'RECOVERY_NOT_PRELAUNCH_ONLY'
+        recovered=saved.with_name(saved.stem+'-prelaunch-'+uuid.uuid4().hex[:10]+'.json')
+        assert not recovered.exists(),'RECOVERY_ARCHIVE_EXISTS'
+        saved.rename(recovered)
     assert not saved.exists(),'PHASE_ALREADY_RECORDED_INSPECT_BEFORE_RETRY'
-    port=29930+{'plain':0,'d7':3,'d7-token':4}[mode]
+    assert isinstance(base_port,int) and 1<=base_port<=65531,'BASE_PORT_RANGE'
+    port=base_port+{'plain':0,'d7':3,'d7-token':4}[mode]
     result={'status':'BLOCKED','revision':REVISION,'hosts':HOSTS,'send':send,'reduce':16-send,'mode':mode,
         'world':16,'tokens_per_rank':256,'hidden':5120,'topk':6,'dtype':'BF16','aivs':16,'wqe_batch':32,
         'clock_align_mode':'each','metric':'msprof exact named Combine Task Duration; each epoch maximum over 16 ranks',
         'run_name':'combine-e562653-e8dd1c22-s'+str(send)+'-'+mode+'-'+uuid.uuid4().hex[:10],
-        'launch_state':'PRELAUNCH','npu_launched':False,'attempts':[]}
+        'launch_state':'PRELAUNCH','npu_launched':False,'base_port':base_port,'attempts':[]}
+    if recovered is not None:result['prior_prelaunch_report']=str(recovered)
     saved.write_text(json.dumps(result,indent=2),encoding='utf-8')
     try:
         for attempt in (1,2):
@@ -211,7 +223,7 @@ def run_phase(send, mode, prepared):
                 matches=[b for b in prepared['nodes'][node]['builds'] if b['send']==send and b['mode']==mode]
                 assert len(matches)==1 and matches[0]['status']=='PASS','MISSING_PREPARED_BUILD'
                 program=prelude(host=host,node=node,revision=REVISION,sdk_hash=SDK_HASH,destination=DESTINATIONS[send],
-                    mode=mode,send=send,port=port,expected=matches[0]['manifest'],run_name=result['run_name'],attempt=attempt)+clocks+'\n'+COLLECT+'\n'+RUN
+                    mode=mode,send=send,port=port,base_port=base_port,expected=matches[0]['manifest'],run_name=result['run_name'],attempt=attempt)+clocks+'\n'+COLLECT+'\n'+RUN
                 return remote_program(host,program,'EP16_NODE ',890)
             with ThreadPoolExecutor(max_workers=2) as pool:
                 nodes=list(pool.map(run,enumerate(HOSTS)))
@@ -264,8 +276,8 @@ def main():
     indexes=[MATRIX.index(p) for p in phases]
     assert indexes==list(range(indexes[0],indexes[0]+len(indexes))),'PHASE_ORDER'
     result={'status':'PASS','revision':REVISION,'phases':[]}
-    for send,mode in phases:
-        phase=run_phase(send,mode,prepared)
+    for config,(send,mode) in zip(args['phases'],phases):
+        phase=run_phase(send,mode,prepared,base_port=config.get('base_port',29930),resume_prelaunch=config.get('resume_prelaunch',False))
         result['phases'].append(phase)
         if phase['status']!='PASS':result['status']='BLOCKED';break
     text=json.dumps(result,separators=(',',':'))
