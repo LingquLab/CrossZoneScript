@@ -9,8 +9,8 @@ import subprocess
 import sys
 
 REPO_URL = 'https://github.com/LingquLab/DeepGEMM-Ascend.git'
-COMMIT = 'f85b52e238e451401e33733abbd1ff7da86a0f5a'
-ROOT = '/dev/shm/full5-f85b52e-20261221'
+COMMIT = '99f2e41e0439eecb7b4f7ccb4c7f0d06afbf9b8b'
+ROOT = '/dev/shm/full5-99f2e41-20261221'
 BUILD_HOST = '7.248.102.57'
 CTR_NAME = 'megamoe_hzy_p257'
 UNIFIED_IMAGE = 'dsv41-ascend:1202-r207-132313aa'
@@ -190,14 +190,21 @@ with tarfile.open(arc) as tf:
     kwargs = {'filter': 'fully_trusted'} if 'filter' in inspect.signature(tf.extractall).parameters else {}
     tf.extractall(root, **kwargs)
 
+if os.path.isfile('/etc/hccl_rootinfo.json'):
+    chk_ri = subprocess.run(['docker', 'exec', ctr, 'test', '-f', '/etc/hccl_rootinfo.json'], capture_output=True, timeout=10)
+    if chk_ri.returncode != 0:
+        subprocess.run(['docker', 'cp', '/etc/hccl_rootinfo.json', ctr + ':/etc/hccl_rootinfo.json'], capture_output=True, timeout=15)
+
 verify_cmd = (
     '. ' + cann + '/set_env.sh >/dev/null 2>&1 && '
     'export LD_LIBRARY_PATH=' + str(root / 'tilexr-sdk/lib64') + ':' + cann + '/lib64:${LD_LIBRARY_PATH:-} && '
+    'test -f ' + str(root / 'build/full5_distributed.o') + ' && '
+    'test -f ' + str(root / 'build/full5_distributed_profiled.o') + ' && '
     'if ldd ' + str(root / 'build/full5_distributed_host') + ' | grep -q "not found"; then '
     'ldd ' + str(root / 'build/full5_distributed_host') + ' >&2; exit 1; fi && '
-    'python3 -B ' + str(root / 'scripts/run_full5_distributed.py') + ' --dry-run '
-    '--build-dir ' + str(root / 'build') + ' --nnodes 8 --node-rank 0 '
-    '--master-addr 7.248.102.57 --tokens 1024 --local-experts 6 >/dev/null'
+    'python3 -B ' + str(root / 'scripts/run_full5_distributed.py') + ' --dry-run --profile 1 '
+    '--build-dir ' + str(root / 'build') + ' --nnodes 4 --node-rank 0 '
+    '--master-addr 7.248.102.57 --tokens 1024 --local-experts 12 >/dev/null'
 )
 pv = subprocess.run(['docker', 'exec', ctr, 'bash', '-c', verify_cmd], capture_output=True, text=True, timeout=30)
 assert pv.returncode == 0, 'verify failed: ' + (pv.stderr or '')[-800:] + ' | ' + (pv.stdout or '')[-300:]
@@ -240,6 +247,7 @@ assert pb.returncode == 0, 'build failed rc=' + str(pb.returncode) + ' stderr=' 
 build_seconds = round(time.monotonic() - t0, 2)
 
 assert (build_dir / 'full5_distributed.o').is_file()
+assert (build_dir / 'full5_distributed_profiled.o').is_file()
 assert (build_dir / 'full5_distributed_host').is_file()
 
 scripts_dir.mkdir(parents=True, exist_ok=True)
@@ -247,6 +255,7 @@ shutil.copy2(src_dir / 'tests/megamoe_pooled/run_full5_distributed.py', scripts_
 deploy_arc = root / 'full5-deploy.tar.gz'
 with tarfile.open(deploy_arc, 'w:gz') as tf:
     tf.add(build_dir / 'full5_distributed.o', arcname='build/full5_distributed.o')
+    tf.add(build_dir / 'full5_distributed_profiled.o', arcname='build/full5_distributed_profiled.o')
     tf.add(build_dir / 'full5_distributed_host', arcname='build/full5_distributed_host')
     tf.add(sdk_dst / 'lib64', arcname='tilexr-sdk/lib64')
     tf.add(scripts_dir / 'run_full5_distributed.py', arcname='scripts/run_full5_distributed.py')
@@ -386,7 +395,7 @@ host_env = {n['host']: {'ctr': n['container'], 'cann': n['cann']} for n in nodes
 valid = sorted(host_env.keys())
 failed = [dict(host=n['host'], error=n.get('error', '')) for n in nodes if not n.get('pass_')]
 state = dict(
-    stage='full5_f85b52e_offline_ready',
+    stage='full5_99f2e41_offline_ready',
     pass_=(len(valid) >= 8),
     all_16_ready=(len(valid) == 16),
     commit=J_COMMIT,
