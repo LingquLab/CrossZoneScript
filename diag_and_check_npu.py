@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import argparse
 import base64
 import json
 from pathlib import Path
@@ -16,32 +17,8 @@ if str(SCRIPT_DIR) not in sys.path:
 
 import modelarts_workers  # noqa: E402
 
-PARSED = {
-    "job_id": "4a055577-8d4d-4c2e-a34c-d063605b2f9b",
-    "entry": {
-        "url": "ssh://root@csbjupyter.siye.cn-north-12g.console-his.huaweicloud.com:31139",
-        "user": "root",
-        "host": "csbjupyter.siye.cn-north-12g.console-his.huaweicloud.com",
-        "port": 31139,
-    },
-    "key_pair": "public_huabei3_fp8",
-    "working_dir": "/home/ma-user/modelarts/user-job-dir",
-    "declared_instance_count": 8,
-    "worker_count": 8,
-    "workers": [
-        {"name": "worker-0", "index": 0, "ip": "10.129.106.45"},
-        {"name": "worker-1", "index": 1, "ip": "10.129.107.64"},
-        {"name": "worker-2", "index": 2, "ip": "10.129.107.153"},
-        {"name": "worker-3", "index": 3, "ip": "10.129.108.218"},
-        {"name": "worker-4", "index": 4, "ip": "10.129.105.119"},
-        {"name": "worker-5", "index": 5, "ip": "10.129.105.85"},
-        {"name": "worker-6", "index": 6, "ip": "10.129.105.57"},
-        {"name": "worker-7", "index": 7, "ip": "10.129.110.246"},
-    ],
-}
 
-
-def sanitize_text(text: str | bytes | None, limit: int = 5000) -> str:
+def sanitize_text(text: str | bytes | None, limit: int = 7000) -> str:
     if text is None:
         return ""
     if isinstance(text, bytes):
@@ -100,7 +77,7 @@ def run_entry_cmd(ssh_bin: str, entry: dict, key_file: Path, remote_cmd: str, ti
             "ok": proc.returncode == 0,
             "rc": proc.returncode,
             "elapsed_s": round(time.monotonic() - t0, 2),
-            "stdout": sanitize_text(proc.stdout, 60000),
+            "stdout": sanitize_text(proc.stdout, 120000),
             "stderr": sanitize_text(proc.stderr, 1500),
             "timed_out": False,
         }
@@ -235,14 +212,14 @@ def resolve_endpoint(idx, name, page_ip):
 def check_worker(item):
     idx, (name, page_ip) = item
     wt0 = time.monotonic()
+    probe_cmd = (
+        "echo __MA_INFO__ $(hostname) "
+        "$(ip -br -4 addr | awk '/enp|eth0/{print $3; exit}') "
+        "$(ls /dev/davinci[0-9]* 2>/dev/null | wc -l); "
+        "echo __NPU_BEGIN__; timeout 15 npu-smi info 2>&1; rc=$?; echo __NPU_END__ $rc"
+    )
     if idx == 0:
         alias, target, port, method = resolve_endpoint(idx, name, page_ip)
-        probe_cmd = (
-            "echo __MA_INFO__ $(hostname) "
-            "$(ip -br -4 addr | awk '/enp|eth0/{print $3; exit}') "
-            "$(ls /dev/davinci[0-9]* 2>/dev/null | wc -l); "
-            "echo __NPU_BEGIN__; timeout 15 npu-smi info 2>&1; rc=$?; echo __NPU_END__ $rc"
-        )
         p = subprocess.run(["bash", "-c", probe_cmd], capture_output=True, text=True, timeout=20)
     else:
         alias, target, port, method = resolve_endpoint(idx, name, page_ip)
@@ -253,12 +230,6 @@ def check_worker(item):
                 "elapsed_s": round(time.monotonic() - wt0, 2),
                 "error": "sshd port not found",
             }
-        probe_cmd = (
-            "echo __MA_INFO__ $(hostname) "
-            "$(ip -br -4 addr | awk '/enp|eth0/{print $3; exit}') "
-            "$(ls /dev/davinci[0-9]* 2>/dev/null | wc -l); "
-            "echo __NPU_BEGIN__; timeout 15 npu-smi info 2>&1; rc=$?; echo __NPU_END__ $rc"
-        )
         base_ssh = [
             "ssh", "-n", "-p", str(port),
             "-o", "BatchMode=yes", "-o", "ConnectTimeout=6",
@@ -316,7 +287,7 @@ def check_worker(item):
         "mgmt_cidr": mgmt_cidr,
         "npu_count": npu_count,
         "npu_rc": npu_rc,
-        "npu_smi": "\n".join(npu_lines)[:5000],
+        "npu_smi": "\n".join(npu_lines)[:7000],
         "elapsed_s": round(time.monotonic() - wt0, 2),
         "error": err[:200],
     }
@@ -351,14 +322,22 @@ print("__MA_JSON__" + json.dumps(payload, ensure_ascii=False))
 
 
 def main() -> int:
-    key_file = locate_key(PARSED["key_pair"])
-    if key_file is None:
-        return fail_json({"stage": "locate_key", "error": "private key not found", "key_pair": PARSED["key_pair"]})
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--args-file", type=Path, required=True)
+    cli_args = parser.parse_args()
+    job_args = json.loads(cli_args.args_file.read_text(encoding="utf-8"))
 
-    entry = PARSED["entry"]
+    job_id = job_args["job_id"]
+    entry = job_args["entry"]
+    key_pair = job_args["key_pair"]
+    workers = job_args["workers"]
+
+    key_file = locate_key(key_pair)
+    if key_file is None:
+        return fail_json({"stage": "locate_key", "error": "private key not found", "key_pair": key_pair})
+
     ssh_bins = pick_ssh_bins()
 
-    # Step 1: fast entry-node connectivity check using ssh -n
     chosen_ssh = None
     probe_attempts = []
     for ssh_bin in ssh_bins:
@@ -379,24 +358,23 @@ def main() -> int:
     if chosen_ssh is None:
         return fail_json({
             "stage": "entry_alive_check",
-            "job_id": PARSED["job_id"],
+            "job_id": job_id,
             "entry_url": entry["url"],
             "key_name": key_file.name,
             "attempts": probe_attempts,
         })
 
-    # Step 2: run self-contained worker discovery + npu-smi info via base64 -c (no stdin pipe)
-    worker_pairs = [(w["name"], w["ip"]) for w in PARSED["workers"]]
+    worker_pairs = [(w["name"], w["ip"]) for w in workers]
     script = REMOTE_WORKER_SCRIPT.replace("__WORKERS__", repr(worker_pairs))
     b64 = base64.b64encode(script.encode("utf-8")).decode("ascii")
     remote_cmd = f"python3 -c \"import base64; exec(base64.b64decode('{b64}').decode('utf-8'))\""
 
-    res = run_entry_cmd(chosen_ssh, entry, key_file, remote_cmd, timeout=60)
+    res = run_entry_cmd(chosen_ssh, entry, key_file, remote_cmd, timeout=90)
     json_lines = [ln for ln in res["stdout"].splitlines() if ln.startswith("__MA_JSON__")]
     if not json_lines:
         return fail_json({
             "stage": "remote_worker_probe",
-            "job_id": PARSED["job_id"],
+            "job_id": job_id,
             "ssh_bin": Path(chosen_ssh).name,
             "rc": res["rc"],
             "timed_out": res["timed_out"],
@@ -406,7 +384,7 @@ def main() -> int:
         })
 
     data = json.loads(json_lines[-1].removeprefix("__MA_JSON__"))
-    data["job_id"] = PARSED["job_id"]
+    data["job_id"] = job_id
     data["key_name"] = key_file.name
     data["ssh_bin"] = Path(chosen_ssh).name
     data["entry_elapsed_s"] = res["elapsed_s"]
@@ -414,9 +392,12 @@ def main() -> int:
     if data.get("all_ok"):
         out = json.dumps(data, ensure_ascii=False, indent=2)
         if len(out.encode("utf-8")) > 60000:
-            for w in data["workers"]:
-                w["npu_smi"] = sanitize_text(w.get("npu_smi"), 3000)
-            out = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
+            for limit in (4500, 3000, 2000):
+                for w in data["workers"]:
+                    w["npu_smi"] = sanitize_text(w.get("npu_smi"), limit)
+                out = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
+                if len(out.encode("utf-8")) <= 60000:
+                    break
         sys.stdout.write(out + "\n")
         return 0
 
