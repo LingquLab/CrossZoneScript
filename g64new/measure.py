@@ -88,7 +88,7 @@ def run(case):
     assert backend in ['hccl','tilexr'] and mode in ['check','perf']
     assert case.get('interleave',0)==0 and case.get('no_credit',1)==1
     driver=case.get('driver','alltoall_verify')
-    assert driver in ['alltoall_verify','alltoall_sparse-v1','alltoall_routes-v1','alltoall_segments-v1']
+    assert driver in ['alltoall_verify','alltoall_sparse-v1','alltoall_routes-v1','alltoall_routes-v2','alltoall_segments-v1']
     outdir=base+'/results/'+label
     fanout('test ! -e '+outdir+'; mkdir -p '+outdir,label=label+'-prepare')
     env={'HCCL_SOCKET_IFNAME':network['nic'],'HCCL_OP_EXPANSION_MODE':'AI_CPU','HCCL_CONNECT_TIMEOUT':'120','HCCL_WHITELIST_DISABLE':'1'}
@@ -123,7 +123,7 @@ def run(case):
                 wall=[max(float(w) for r,b,e,w in samples if int(b)==j) for j in range(i*batches,(i+1)*batches)]
                 valid=valid and all(math.isfinite(x) and x>0 for x in event+wall)
                 groups.append(dict(plan=plan,max_rank_event_us=event,max_rank_wall_us=wall,steady_wall_us=statistics.median(wall[-min(4,batches):])))
-        if driver in ['alltoall_routes-v1','alltoall_segments-v1']:
+        if driver in ['alltoall_routes-v1','alltoall_routes-v2','alltoall_segments-v1']:
             declared=re.findall(r'CONFIG_START rank=(\d+) index=(\d+) label=\S+ send_window=\d+ first_us=\d+ gap_us=\d+ primary_1024=(\d+)',text)
             expected={(r,i,int(plan.split(',')[4])) for i,plan in enumerate(plans) for r in range(64)}
             valid=valid and len(declared)==64*len(plans) and {(int(r),int(i),int(p)) for r,i,p in declared}==expected
