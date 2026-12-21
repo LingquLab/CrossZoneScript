@@ -66,45 +66,10 @@ def summarize_per_device(per_port):
 from job447a_health import health
 before = health()
 
-# Step 0: Quick unsampled 400-iter pure Clos6+Clos2 (0:6:2) baseline check
-v0, rc0 = call('j447-cqx5-clos062-400', dict(
-    action='run_smoke',
-    operator_mode='hybrid',
-    weights=[0, 6, 2],
-    variant_dir=info['vdir'],
-    linked=info['linked'],
-    watch_occupancy=True,
-    peer_bytes=134217728,
-    checks=8,
-    warmup=10,
-    iterations=400,
-    batches=1,
-    run_seconds=180,
-    chunk_kib=2048,
-    payload_batch=4,
-    require_device_status=True,
-    timeout=260,
-))
-assert v0 and 'ranks' in v0, str(v0)[:500]
-rates0 = [round(y['remote_payload_GBps'], 2) for x in v0['ranks'] for y in x['records'] if 'remote_payload_GBps' in y]
-print(json.dumps(dict(
-    case='j447-cqx5-clos062-400',
-    weights=[0, 6, 2],
-    iters=400,
-    status=v0['status'],
-    validated=sum(x['validated'] for x in v0['ranks']),
-    rate_min=min(rates0) if rates0 else None,
-    rate_max=max(rates0) if rates0 else None,
-    errors=re.findall(r'rank=\d+ FAIL device status [a-z0-9= -]+', json.dumps(v0['errors']))[:2],
-)), flush=True)
-st0, rc_st0 = call('j447-cqx5-clos062-400-after', dict(action='inspect_device_availability', timeout=45))
-assert not rc_st0 and st0['idle_device_count'] == 8 and not st0['processes']
-assert v0['status'] == 'PASS' and sum(x['validated'] for x in v0['ranks']) == 8
-
 # Step 1 & Step 2: 64-endpoint Clos6+Clos2 (0:6:2) then 120-endpoint Hybrid (7:6:2)
 for tag, mode, weights, iters in [
-    ('j447-cqx5-clos062-ports', 'clos', [0, 6, 2], 12000),
-    ('j447-cqx5-hy762-ports', 'hybrid', [7, 6, 2], 20000),
+    ('j447-cqx6-clos062-ports', 'clos', [0, 6, 2], 12000),
+    ('j447-cqx6-hy762-ports', 'hybrid', [7, 6, 2], 20000),
 ]:
     v, rc = call(tag, dict(
         action='run_port_screen',

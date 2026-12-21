@@ -616,8 +616,9 @@ if args['action']=='run_port_screen':
                cann/'aarch64-linux/lib64',Path('/usr/local/Ascend/driver/lib64/driver'),Path('/usr/local/Ascend/driver/lib64/common')]
     env['LD_LIBRARY_PATH']=':'.join(str(p) for p in libraries)+':'+env.get('LD_LIBRARY_PATH','')
     env['PATH']='/usr/local/Ascend/driver/tools:'+env.get('PATH','')
-    env['ASCEND_GLOBAL_LOG_LEVEL']='3';env['ASCEND_PROCESS_LOG_PATH']=str(directory/'plog')
+    env['ASCEND_GLOBAL_LOG_LEVEL']='3'
     env['ASCEND_RT_VISIBLE_DEVICES']='0,1,2,3,4,5,6,7'
+    child_ld_preload = ''
     if 'variant_dir' in args:
         vdir = str(args['variant_dir'])
         assert tag.startswith('j447-cqx') and '/' not in vdir and '..' not in vdir and vdir.startswith('cq-exp-')
@@ -627,35 +628,47 @@ if args['action']=='run_port_screen':
         assert hashlib.sha256(obj.read_bytes()).hexdigest() == args['linked']
         assert lib.read_bytes() == (root/'build/src/collectives'/lib.name).read_bytes()
         env['LD_LIBRARY_PATH'] = str(folder) + ':' + env['LD_LIBRARY_PATH']
-        def resolve_lib_ps():
-            probe = subprocess.run(['/lib/ld-linux-aarch64.so.1','--list',str(binary)],env=env,text=True,capture_output=True,timeout=15)
+        def resolve_lib_ps(check_env):
+            probe = subprocess.run(['/lib/ld-linux-aarch64.so.1','--list',str(binary)],env=check_env,text=True,capture_output=True,timeout=15)
             matches = [line.strip().split(' (')[0].split('=>')[-1].strip() for line in probe.stdout.splitlines() if 'libtilexr-collectives.so' in line]
             return probe.returncode, matches
-        initial_ps = resolve_lib_ps()
-        env['LD_PRELOAD'] = str(lib)
-        loaded_ps = resolve_lib_ps()
+        initial_ps = resolve_lib_ps(env)
+        probe_env = dict(env, LD_PRELOAD=str(lib))
+        loaded_ps = resolve_lib_ps(probe_env)
         emit(stage='variant_resolution',initial=initial_ps,loaded=loaded_ps,expected=str(lib))
         assert loaded_ps == (0,[str(lib)]),'Variant library not uniquely resolved'
+        child_ld_preload = str(lib)
+        env['TILEXR_CHILD_LD_PRELOAD'] = child_ld_preload
+    else:
+        env['ASCEND_PROCESS_LOG_PATH']=str(directory/'plog')
     iterations=int(args.get('screen_iterations',20000));samples=int(args.get('screen_samples',3))
     workers=int(args.get('screen_workers',32));screen_timeout=int(args.get('screen_timeout',300))
     assert 1<=iterations<=100000 and 1<=samples<=10 and 1<=workers<=64 and 30<=screen_timeout<=900
     screen_weights = args.get('weights', [0, 6, 2] if mode == 'clos' else [7, 6, 2])
     assert isinstance(screen_weights, list) and len(screen_weights) == 3 and all(type(w) is int and 0 <= w <= 127 for w in screen_weights) and sum(screen_weights) > 0
     cli_mode = mode
-    if mode == 'clos':
+    if mode == 'clos' or child_ld_preload:
         tool_src = tool.read_text(encoding='utf-8')
-        assert "selected = ('fullmesh',) if mode == 'fullmesh' else ('fullmesh', 'clos6', 'clos2')" in tool_src
-        assert "all(0 < w <= 127 for w in args.weights)" in tool_src
-        tool_src = tool_src.replace(
-            "selected = ('fullmesh',) if mode == 'fullmesh' else ('fullmesh', 'clos6', 'clos2')",
-            "selected = ('clos6', 'clos2')"
-        ).replace(
-            "all(0 < w <= 127 for w in args.weights)",
-            "all(0 <= w <= 127 for w in args.weights) and sum(args.weights) > 0"
-        )
-        tool = root / ('tool-clos-' + tag + '.py')
+        if mode == 'clos':
+            assert "selected = ('fullmesh',) if mode == 'fullmesh' else ('fullmesh', 'clos6', 'clos2')" in tool_src
+            assert "all(0 < w <= 127 for w in args.weights)" in tool_src
+            tool_src = tool_src.replace(
+                "selected = ('fullmesh',) if mode == 'fullmesh' else ('fullmesh', 'clos6', 'clos2')",
+                "selected = ('clos6', 'clos2')"
+            ).replace(
+                "all(0 < w <= 127 for w in args.weights)",
+                "all(0 <= w <= 127 for w in args.weights) and sum(args.weights) > 0"
+            )
+            cli_mode = 'hybrid'
+        if child_ld_preload:
+            anchor = "env['TILEXR_KERNEL_VARIANT'] = OPERATORS[args.mode]"
+            assert anchor in tool_src
+            tool_src = tool_src.replace(
+                anchor,
+                anchor + "\n    if os.environ.get('TILEXR_CHILD_LD_PRELOAD'): env['LD_PRELOAD'] = os.environ['TILEXR_CHILD_LD_PRELOAD']\n    env['ASCEND_PROCESS_LOG_PATH'] = str(args.output / 'plog')"
+            )
+        tool = root / ('tool-screen-' + mode + '-' + tag + '.py')
         tool.write_text(tool_src, encoding='utf-8')
-        cli_mode = 'hybrid'
     command=[sys.executable,str(tool),'--binary',str(binary),'--mode',cli_mode,'--rootinfo','/etc/hccl_rootinfo.json',
              '--output',str(directory),'--peer-bytes','134217728','--iterations',str(iterations),'--samples',str(samples),'--workers',str(workers),
              '--timeout',str(screen_timeout),'--weights',str(screen_weights[0]),str(screen_weights[1]),str(screen_weights[2]),'--chunk-kib','2048','--payload-batch','8' if mode=='fullmesh' else ('1' if tag=='j447-hybrid-b1-20k' else '4')]
