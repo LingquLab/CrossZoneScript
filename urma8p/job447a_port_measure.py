@@ -81,27 +81,28 @@ def snapshot(mode):
     print(json.dumps(measured),flush=True)
     return report
 
-setup=[('j447-reuse',dict(action='reuse_existing_build',timeout=60,archive_sha256='a6118117a8802b54feb47d0633b079bd59bafb7300d65835d4191db61a0dc195')),
-       ('j447-exec',dict(action='restore_test_executable_modes',timeout=60))]
-for mode,size in [('fullmesh',512),('hybrid',65540)]:
-    setup.append(('j447-smoke-'+mode,dict(action='run_smoke',operator_mode=mode,peer_bytes=size,checks=8,warmup=2,iterations=3,batches=1,
-           run_seconds=120,chunk_kib=2048,payload_batch=8 if mode=='fullmesh' else 4,require_device_status=True,timeout=180)))
-for tag,fields in setup:
-    value,code=call(tag,fields)
-    if value is None:raise SystemExit(0)
-    print(json.dumps(dict(stage='port_measure_prerequisite',case=tag,status='PASS' if code==0 else 'FAIL',
-          errors=value.get('errors',[]),validated_ranks=sum(r['validated'] for r in value.get('ranks',[])))),flush=True)
-    if code:raise SystemExit(0)
-for mode,iterations in [('fullmesh',4000),('hybrid',20000)]:
-    state,code=call('j447-idle-'+mode,dict(action='inspect_device_availability',timeout=45))
-    if state is None or code or state.get('idle_device_count')!=8 or state.get('processes'):
-        print(json.dumps(dict(stage='port_measure_stop',case=mode,status='BUSY_OR_UNKNOWN')),flush=True);break
-    value,code=call('j447-ports-'+mode,dict(action='run_port_screen',operator_mode=mode,screen_iterations=iterations,
-                  screen_samples=1,screen_workers=16,screen_timeout=240,timeout=350))
-    if value is None:break
-    report=snapshot(mode)
-    if report is None:break
-    # 两个独立 kernel 分别保留结果；只有确认设备已空闲，才允许下一项测量。
-    state,query_code=call('j447-after-'+mode,dict(action='inspect_device_availability',timeout=45))
-    if state is None or query_code or state.get('idle_device_count')!=8 or state.get('processes'):
-        print(json.dumps(dict(stage='port_measure_stop',case=mode,status='NOT_IDLE_AFTER_TEST')),flush=True);break
+if __name__=='__main__':
+    setup=[('j447-reuse',dict(action='reuse_existing_build',timeout=60,archive_sha256='a6118117a8802b54feb47d0633b079bd59bafb7300d65835d4191db61a0dc195')),
+           ('j447-exec',dict(action='restore_test_executable_modes',timeout=60))]
+    for mode,size in [('fullmesh',512),('hybrid',65540)]:
+        setup.append(('j447-smoke-'+mode,dict(action='run_smoke',operator_mode=mode,peer_bytes=size,checks=8,warmup=2,iterations=3,batches=1,
+               run_seconds=120,chunk_kib=2048,payload_batch=8 if mode=='fullmesh' else 4,require_device_status=True,timeout=180)))
+    for tag,fields in setup:
+        value,code=call(tag,fields)
+        if value is None:raise SystemExit(0)
+        print(json.dumps(dict(stage='port_measure_prerequisite',case=tag,status='PASS' if code==0 else 'FAIL',
+              errors=value.get('errors',[]),validated_ranks=sum(r['validated'] for r in value.get('ranks',[])))),flush=True)
+        if code:raise SystemExit(0)
+    for mode,iterations in [('fullmesh',4000),('hybrid',20000)]:
+        state,code=call('j447-idle-'+mode,dict(action='inspect_device_availability',timeout=45))
+        if state is None or code or state.get('idle_device_count')!=8 or state.get('processes'):
+            print(json.dumps(dict(stage='port_measure_stop',case=mode,status='BUSY_OR_UNKNOWN')),flush=True);break
+        value,code=call('j447-ports-'+mode,dict(action='run_port_screen',operator_mode=mode,screen_iterations=iterations,
+                      screen_samples=1,screen_workers=16,screen_timeout=240,timeout=350))
+        if value is None:break
+        report=snapshot(mode)
+        if report is None:break
+        # 两个独立 kernel 分别保留结果；只有确认设备已空闲，才允许下一项测量。
+        state,query_code=call('j447-after-'+mode,dict(action='inspect_device_availability',timeout=45))
+        if state is None or query_code or state.get('idle_device_count')!=8 or state.get('processes'):
+            print(json.dumps(dict(stage='port_measure_stop',case=mode,status='NOT_IDLE_AFTER_TEST')),flush=True);break
