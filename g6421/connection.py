@@ -5,7 +5,8 @@ import subprocess,shlex
 root=Path.cwd();evidence=root/'g6421-evidence';evidence.mkdir(exist_ok=True)
 hosts=['10.129.108.69','10.129.107.123','10.129.109.128','10.129.108.110','10.129.107.235','10.129.111.157','10.129.106.159','10.129.105.195']
 key=Path.home()/'Downloads/public_huabei3_fp8.pem'
-gateway=['ssh','-i',str(key),'-o','BatchMode=yes','-o','StrictHostKeyChecking=accept-new','-o','ConnectTimeout=15','-p','32338','root@csbjupyter.siye.cn-north-12g.console-his.huaweicloud.com']
+known_hosts=evidence/'known-hosts-6f24fc4a'
+gateway=['ssh','-o','UserKnownHostsFile='+str(known_hosts),'-i',str(key),'-o','BatchMode=yes','-o','StrictHostKeyChecking=accept-new','-o','ConnectTimeout=15','-p','32338','root@csbjupyter.siye.cn-north-12g.console-his.huaweicloud.com']
 def cloud(i,command,data=None,timeout=120):
  assert 0<=i<8
  remote=['ssh','-o','BatchMode=yes','-o','StrictHostKeyChecking=accept-new','-o','ConnectTimeout=10','-p',str(ports[i]),'root@'+hosts[i],command]
