@@ -50,5 +50,7 @@ for output in outputs:
    scopes[scope]=dict(first_begin_delta_us=stats([int(r['first_begin_delta'])/1000 for r in selected]),first_end_delta_us=stats([int(r['first_end_delta'])/1000 for r in selected]),last_end_delta_us=stats([int(r['last_end_delta'])/1000 for r in selected]))
   groups[str(group)]=scopes
  summary=dict(label=item['label'],ordinal=item['ordinal'],capture=item['capture'],skew_tool_sha='683decec47eddb8f1632155e78695743b6c7fa46',library_sha='bc27e50b6f83de0835d829d90563520881e6eb6c',analyzer_sha='08a18780ee0c9453878b1f4d2a29dfaf6c3f9216',rows=768,groups=groups,shared_csv=shared_output+'/'+output['name']+'.csv',limitations='First begin/end bound the first doorbell call only; main integer Q32 correction is used, but fit/age and model quantization errors remain. Last_end is not network completion.')
- (Path(item['cap'])/'skew683-summary.json').write_text(json.dumps(summary,indent=2));summaries.append(summary);print(json.dumps(summary),flush=True)
+ (Path(item['cap'])/'skew683-summary.json').write_text(json.dumps(summary,indent=2));summaries.append(summary)
+ compact=dict(label=item['label'],ordinal=item['ordinal'],capture=item['capture'],rows=768,groups={g:{scope:dict(first_bounds_median_us=[v['first_begin_delta_us']['median'],v['first_end_delta_us']['median']],first_bounds_max_us=[v['first_begin_delta_us']['max'],v['first_end_delta_us']['max']],last_end_max_us=v['last_end_delta_us']['max']) for scope,v in scopes.items()} for g,scopes in groups.items()},shared_csv=summary['shared_csv'])
+ print(json.dumps(compact),flush=True)
 (evidence/'skew683-summary.json').write_text(json.dumps(summaries,indent=2))
