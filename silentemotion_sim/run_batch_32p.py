@@ -72,6 +72,21 @@ def build_local_archives(work):
 def upload_to_jump(local_path, remote_path, timeout=240):
     data = Path(local_path).read_bytes()
     digest = hashlib.sha256(data).hexdigest()
+    # Skip upload if remote file already matches exact sha256
+    chk_code = (
+        'import hashlib, pathlib; p = pathlib.Path(' + repr(remote_path) + '); '
+        'print("MATCH" if (p.is_file() and hashlib.sha256(p.read_bytes()).hexdigest() == ' + repr(digest) + ') else "MISS")'
+    )
+    chk = run_local(
+        [
+            ssh_exe(), '-T',
+            '-o', 'BatchMode=yes', '-o', 'UpdateHostKeys=no', '-o', 'ConnectTimeout=8',
+            '-p', '8120', 'root@7.221.134.132', 'python3 -B -c ' + shlex.quote(chk_code),
+        ],
+        timeout=30,
+    ).decode('utf-8', 'replace').strip()
+    if chk == 'MATCH':
+        return {'sha256': digest, 'bytes': len(data), 'reused': True}
     code = (
         'import hashlib, json, pathlib, sys; '
         'p = pathlib.Path(' + repr(remote_path) + '); p.parent.mkdir(parents=True, exist_ok=True); '
@@ -96,6 +111,7 @@ WORKER_SCRIPT = r'''import hashlib, inspect, json, os, pathlib, shlex, shutil, s
 root = pathlib.Path(W_ROOT)
 ctr = W_CTR
 cann = W_CANN
+dev_id = W_DEV
 src_dir = root / 'repo'
 obj_dir = root / 'objects'
 res_dir = root / 'result'
@@ -149,7 +165,7 @@ collect_cmd = (
     'export ASCEND_PROCESS_LOG_PATH=' + str(plog_dir) + '; '
     'cd ' + str(src_dir) + '; '
     'bash run-single-rank.sh collect ' + str(obj_dir) + ' ' + str(res_dir) + ' '
-    '--device 0 --loops 100 --timeout 300 --msprof ' + shlex.quote(msprof_bin)
+    '--device ' + str(dev_id) + ' --loops 100 --timeout 300 --msprof ' + shlex.quote(msprof_bin)
 )
 pc = subprocess.run(['docker', 'exec', ctr, 'bash', '-c', collect_cmd], capture_output=True, text=True, timeout=1800)
 collect_sec = round(time.monotonic() - t0, 2)
@@ -287,29 +303,65 @@ def scp_from(host, src, dst):
     subprocess.run(c, check=True, capture_output=True, text=True, timeout=240)
 
 
-# 1. Pick an idle whole host with megamoe_hzy_p257 running
-p = subprocess.run(['timeout', '45', '/home/hzy/check-npu-status.sh'], capture_output=True, text=True, timeout=50)
-assert p.returncode in (0, 1, 3), 'check-npu-status.sh failed: ' + p.stderr
-snap = json.loads(p.stdout)
-idle_hosts = set(snap.get('idle_whole_hosts', []))
-cl = subprocess.run(ssh_cmd('7.248.102.57') + ['test -f /tmp/CLAIM_00870334'], capture_output=True, timeout=10)
-allow_podc = (cl.returncode != 0)
-
-pref_order = (
-    (['7.248.102.' + str(n) for n in range(57, 65)] if allow_podc else [])
-    + ['7.248.102.' + str(n) for n in range(65, 69)]
-    + ['7.248.102.' + str(n) for n in range(54, 57)]
-)
+# 1. Poll up to 600s for an idle whole host (preferred) or any single idle NPU card with megamoe_hzy_p257 running
+deadline = time.monotonic() + 600.0
 target_host = None
-for h in pref_order:
-    if h not in idle_hosts:
-        continue
+target_dev = 0
+last_summary = {}
+
+def has_ctr(h):
     chk = subprocess.run(ssh_cmd(h) + ['docker inspect -f "{{.State.Running}}" ' + ctr + ' 2>/dev/null || true'],
                          capture_output=True, text=True, timeout=15)
-    if chk.stdout.strip() == 'true':
-        target_host = h
+    return chk.stdout.strip() == 'true'
+
+while time.monotonic() < deadline:
+    p = subprocess.run(['timeout', '45', '/home/hzy/check-npu-status.sh'], capture_output=True, text=True, timeout=50)
+    assert p.returncode in (0, 1, 3), 'check-npu-status.sh failed: ' + p.stderr
+    snap = json.loads(p.stdout)
+    last_summary = snap.get('pod_summary', {})
+    idle_hosts = set(snap.get('idle_whole_hosts', []))
+    cl = subprocess.run(ssh_cmd('7.248.102.57') + ['test -f /tmp/CLAIM_00870334'], capture_output=True, timeout=10)
+    allow_podc = (cl.returncode != 0)
+
+    pref_order = (
+        (['7.248.102.' + str(n) for n in range(57, 65)] if allow_podc else [])
+        + ['7.248.102.' + str(n) for n in range(65, 69)]
+        + ['7.248.102.' + str(n) for n in range(54, 57)]
+    )
+    # Prefer whole idle host first
+    for h in pref_order:
+        if h in idle_hosts and has_ctr(h):
+            target_host, target_dev = h, 0
+            break
+    if target_host is not None:
         break
-assert target_host is not None, 'No idle host with ' + ctr + ' found; idle_hosts=' + str(sorted(idle_hosts))
+    # Fallback: any single idle NPU device from environments
+    envs = snap.get('environments', [])
+    by_host = {}
+    for env in (envs if isinstance(envs, list) else []):
+        if not isinstance(env, dict):
+            continue
+        hip = env.get('host') or env.get('ip') or ''
+        if hip not in pref_order:
+            continue
+        devs = env.get('devices', [])
+        idle_devs = []
+        for d in (devs if isinstance(devs, list) else []):
+            if isinstance(d, dict) and (d.get('status') == 'idle' or d.get('idle') is True):
+                did = d.get('device_id', d.get('id', d.get('npu_id')))
+                if did is not None:
+                    idle_devs.append(int(did))
+        if idle_devs:
+            by_host[hip] = sorted(idle_devs)
+    for h in pref_order:
+        if h in by_host and has_ctr(h):
+            target_host, target_dev = h, by_host[h][0]
+            break
+    if target_host is not None:
+        break
+    time.sleep(3)
+
+assert target_host is not None, 'No idle NPU with ' + ctr + ' within 600s; pod_summary=' + json.dumps(last_summary)
 
 # 2. Transfer source subset & 8 .o files to target host
 subprocess.run(ssh_cmd(target_host) + ['mkdir -p ' + str(root)], check=True, capture_output=True, text=True, timeout=20)
@@ -322,6 +374,7 @@ wcode = (
     .replace('W_ROOT', repr(str(root)))
     .replace('W_CTR', repr(ctr))
     .replace('W_CANN', repr(cann))
+    .replace('W_DEV', repr(target_dev))
 )
 pw = subprocess.run(ssh_cmd(target_host, tty=True) + ['python3 -B -'], input=wcode, capture_output=True, text=True, timeout=2100)
 assert pw.returncode == 0, 'worker failed on ' + target_host + ': ' + (pw.stderr or pw.stdout)[-1500:]
@@ -333,7 +386,7 @@ scp_from(target_host, str(root / 'result-export.tar.gz'), str(jump_export))
 
 out = {
     'target_host': target_host,
-    'device': 0,
+    'device': target_dev,
     'container': ctr,
     'cann': cann,
     'jump_export_tar': str(jump_export),
