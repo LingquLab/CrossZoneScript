@@ -15,6 +15,16 @@ lib = base / 'build/src/collectives/libtilexr-collectives.so'
 assert hashlib.sha256(lib.read_bytes()).hexdigest() == '4f158a87dea05969c45d9be8a49d6c6c3b8fc7a530abdea0676696d3f80745a9'
 
 SNAPSHOT_FN = r"""
+__aicore__ inline bool ReadCqeReady(__gm__ uint32_t *cqeWords, uint32_t expectedCqOwner,
+    uint32_t &outEntry, uint32_t &outStatus)
+{
+    const uint32_t f = ld_dev(cqeWords, 0);
+    const uint32_t idx = ld_dev(cqeWords + 1, 0) & 0xffffU;
+    outEntry = idx;
+    outStatus = (f >> 16) & 0xffffU;
+    return ((f >> 2) & 1U) == expectedCqOwner;
+}
+
 __aicore__ inline uint64_t FailureSnapshot(const KernelContext &ctx, uint32_t peer, uint32_t qp,
     uint32_t frontier, uint32_t result, uint64_t pollBegin)
 {
@@ -26,15 +36,8 @@ __aicore__ inline uint64_t FailureSnapshot(const KernelContext &ctx, uint32_t pe
     const uint32_t slot = ci % TileXR::TILEXR_UDMA_CQ_DEPTH;
     auto cqeWords = reinterpret_cast<__gm__ uint32_t *>(cq->bufAddr + (uint64_t(slot) << cq->baseBkShift));
     const uint32_t expectedCqOwner = ((ci / TileXR::TILEXR_UDMA_CQ_DEPTH) & 1U) == 0U ? 1U : 0U;
-    auto isReady = [&](uint32_t &outEntry, uint32_t &outStatus) {
-        const uint32_t f = ld_dev(cqeWords, 0);
-        const uint32_t idx = ld_dev(cqeWords + 1, 0) & 0xffffU;
-        outEntry = idx;
-        outStatus = (f >> 16) & 0xffffU;
-        return ((f >> 2) & 1U) == expectedCqOwner;
-    };
     uint32_t entry0 = 0U, st0 = 0U;
-    const uint32_t r0 = isReady(entry0, st0) ? 1U : 0U;
+    const uint32_t r0 = ReadCqeReady(cqeWords, expectedCqOwner, entry0, st0) ? 1U : 0U;
     if (result != TileXR::TILEXR_UDMA_STATUS_CQ_TIMEOUT) {
         const uint32_t tag = result == TileXR::TILEXR_UDMA_STATUS_INVALID ? 0xFEU : (result & 0xFFU);
         return (1ULL << 63) | (uint64_t(r0) << 62) | (uint64_t(slot & 0x3fffU) << 48) |
@@ -53,7 +56,7 @@ __aicore__ inline uint64_t FailureSnapshot(const KernelContext &ctx, uint32_t pe
     if (!r1) {
         const uint64_t tStart = static_cast<uint64_t>(AscendC::GetSystemCycle());
         while (static_cast<uint64_t>(AscendC::GetSystemCycle()) - tStart < 10000000ULL) {
-            if (isReady(entry1, st1)) { r1 = 1U; break; }
+            if (ReadCqeReady(cqeWords, expectedCqOwner, entry1, st1)) { r1 = 1U; break; }
         }
     }
     uint32_t r2 = 0U;
@@ -64,7 +67,7 @@ __aicore__ inline uint64_t FailureSnapshot(const KernelContext &ctx, uint32_t pe
         st_dev(frontier, reinterpret_cast<__gm__ uint32_t *>(sq->dbAddr), 0);
         const uint64_t tStart = static_cast<uint64_t>(AscendC::GetSystemCycle());
         while (static_cast<uint64_t>(AscendC::GetSystemCycle()) - tStart < 10000000ULL) {
-            if (isReady(entry2, st2)) { r2 = 1U; break; }
+            if (ReadCqeReady(cqeWords, expectedCqOwner, entry2, st2)) { r2 = 1U; break; }
         }
     }
     const uint32_t pollShift = (pollCyc >> 14) > 4095ULL ? 4095U : static_cast<uint32_t>(pollCyc >> 14);
