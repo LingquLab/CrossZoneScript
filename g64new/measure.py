@@ -87,10 +87,10 @@ def run(case):
     pipeline_start=time.monotonic()
     label=case['label'];assert re.fullmatch('[a-zA-Z0-9_.-]+',label)
     backend=case.get('backend','tilexr');mode=case.get('mode','perf')
-    assert backend in ['hccl','tilexr'] and mode in ['check','perf']
+    assert backend in ['hccl','tilexr'] and mode in ['check','perf','profile']
     assert case.get('interleave',0)==0 and case.get('no_credit',1)==1
     driver=case.get('driver','alltoall_verify')
-    assert driver in ['alltoall_verify','alltoall_sparse-v1','alltoall_routes-v1','alltoall_routes-v2','alltoall_segments-v1','alltoall_w1cold-v1']
+    assert driver in ['alltoall_verify','alltoall_sparse-v1','alltoall_routes-v1','alltoall_routes-v2','alltoall_segments-v1','alltoall_w1cold-v1','alltoall_profile-v1']
     outdir=base+'/results/'+label
     fanout('test ! -e '+outdir+'; mkdir -p '+outdir,label=label+'-prepare')
     env={'HCCL_SOCKET_IFNAME':network['nic'],'HCCL_OP_EXPANSION_MODE':'AI_CPU','HCCL_CONNECT_TIMEOUT':'120','HCCL_WHITELIST_DISABLE':'1'}
@@ -108,6 +108,18 @@ def run(case):
         assert 0<base_port<65475 and base_port+61==actual
         env['TILEXR_COMM_ID']=network['rank0_ip']+':'+str(base_port)
     if backend=='hccl':assert not any(k.startswith('TILEXR_') for k in env)
+    if mode=='profile':
+        import uuid
+        sys.path.insert(0,str(evidence/'sdk/tools/profiling/python'))
+        from tilexr_profiling.manifest import mapping_fingerprint
+        from tilexr_profiling.collectives import build_collective_expected,collective_capture_id
+        mapping=evidence/'mainbc27.mapping.json'
+        seed=str(uuid.uuid4())
+        env.update(TILEXR_PROFILING_OUTPUT_DIR=outdir+'/profile',TILEXR_PROFILING_CAPTURE_ID=seed,TILEXR_PROFILING_A5_MAPPING_SHA256=mapping_fingerprint(mapping))
+        planned=case_root/(label+'-expected');planned.mkdir()
+        for ordinal in range(4):
+            expected=build_collective_expected(mapping,collective_capture_id(seed,ordinal),64,48)
+            (planned/(str(ordinal)+'.json')).write_text(json.dumps(expected,separators=(',',':')))
     rounds=case.get('rounds',12);slots=case.get('window',4)
     command='timeout '+str(case.get('timeout',900))+' '+mpi+' '+exports(env)+' '+base+'/rank_runner.sh '+outdir+' '+build+'/install/lib '+build+'/'+driver+' '+backend+' '+mode+' 1073741824 '+str(rounds)+' '+str(slots)+' '+str(case.get('delay_rank',-1))+' '+str(case.get('delay_ms',20))
     (case_root/(label+'-command.txt')).write_text(command)
@@ -123,12 +135,12 @@ def run(case):
         valid=valid and len(checks)==64*rounds and {(int(r),int(b)) for r,b in checks}=={(r,b) for r in range(64) for b in range(rounds)}
         result['validated_rounds_per_rank']=rounds if valid else 0
     else:
-        plans=case.get('scan_plan','single').split(';');batches=case.get('batches',7);count=len(plans)*batches
+        plans=case.get('scan_plan','single').split(';');batches=1 if mode=='profile' else case.get('batches',7);count=len(plans)*batches
         samples=re.findall(r'SAMPLE rank=(\d+) backend='+backend+r' batch=(\d+) event_us=([\d.e+\-]+) wall_us=([\d.e+\-]+)',text)
         valid=valid and len(samples)==64*count and {(int(r),int(b)) for r,b,e,w in samples}=={(r,b) for r in range(64) for b in range(count)}
-        expected_checks={(r,b) for r in range(64) for i in range(count) for b in [i,i+1000]}
-        expected_check_count=128*count
-        if driver in ['alltoall_segments-v1','alltoall_w1cold-v1']:
+        expected_checks={(r,b) for r in range(64) for i in range(count) for b in ([i] if mode=='profile' else [i,i+1000])}
+        expected_check_count=(64 if mode=='profile' else 128)*count
+        if driver in ['alltoall_segments-v1','alltoall_w1cold-v1','alltoall_profile-v1']:
             expected_checks|={(r,b) for r in range(64) for b in [0,1000000]}
             expected_check_count+=128
         valid=valid and len(checks)==expected_check_count and {(int(r),int(b)) for r,b in checks}==expected_checks
