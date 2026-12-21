@@ -26,7 +26,9 @@ if args['action'] in ('snapshot_old_failure','snapshot_current_ports'):
         directory=root/'ports-fullmesh-jb842-ports-fullmesh'
     else:
         assert args['mode'] in ('fullmesh','hybrid')
-        directory=root/('ports-'+args['mode']+'-j447-ports-'+args['mode'])
+        tag=args.get('tag','j447-ports-'+args['mode'])
+        assert tag in ('j447-ports-'+args['mode'],'j447-cq-sample20k')
+        directory=root/('ports-'+args['mode']+'-'+tag)
     contents={};truncated=[]
     if directory.is_dir():
         paths=[directory/name for name in ('summary.json','launch.json')]+[directory/('rank'+str(r)+'.log') for r in range(8)]

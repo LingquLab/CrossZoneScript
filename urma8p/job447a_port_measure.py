@@ -37,9 +37,10 @@ def call(tag,fields):
     return values[-1],result.returncode
 
 
-def snapshot(mode):
+def snapshot(mode,tag=None):
+    tag=tag or 'j447-ports-'+mode
     worker=Path(__file__).with_name('job447a_allgather_remote.py').read_text(encoding='utf-8')
-    payload=dict(job_id=job,action='snapshot_current_ports',mode=mode)
+    payload=dict(job_id=job,action='snapshot_current_ports',mode=mode,tag=tag)
     result=subprocess.run(ssh+['python3 - '+shlex.quote(json.dumps(payload))],input=worker,capture_output=True,text=True,timeout=60)
     (local/(mode+'-download-stdout.log')).write_text(result.stdout,encoding='utf-8')
     (local/(mode+'-download-stderr.log')).write_text(result.stderr,encoding='utf-8')
@@ -55,7 +56,7 @@ def snapshot(mode):
     for name,content in values[0]['files'].items():
         path=Path(name);assert not path.is_absolute() and '..' not in path.parts
         target=saved/path;target.parent.mkdir(parents=True,exist_ok=True);target.write_text(content,encoding='utf-8')
-    summary_path=saved/('ports-'+mode+'-j447-ports-'+mode)/'summary.json'
+    summary_path=saved/('ports-'+mode+'-'+tag)/'summary.json'
     report=json.loads(summary_path.read_text(encoding='utf-8'))
     errors=[]
     for path in summary_path.parent.glob('rank*.log'):
