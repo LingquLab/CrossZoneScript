@@ -90,7 +90,7 @@ def run(case):
     assert backend in ['hccl','tilexr'] and mode in ['check','perf','profile']
     assert case.get('interleave',0)==0 and case.get('no_credit',1)==1
     driver=case.get('driver','alltoall_verify')
-    assert driver in ['alltoall_verify','alltoall_sparse-v1','alltoall_routes-v1','alltoall_routes-v2','alltoall_segments-v1','alltoall_w1cold-v1','alltoall_profile-v1','alltoall_mainroutes-v1','alltoall_splitroutes-v1']
+    assert driver in ['alltoall_verify','alltoall_sparse-v1','alltoall_routes-v1','alltoall_routes-v2','alltoall_segments-v1','alltoall_w1cold-v1','alltoall_profile-v1','alltoall_mainroutes-v1','alltoall_splitroutes-v1','alltoall_entry-v1']
     outdir=base+'/results/'+label
     fanout('test -x '+build+'/'+driver+' && test ! -e '+outdir+' && mkdir -p '+outdir,label=label+'-prepare')
     env={'HCCL_SOCKET_IFNAME':network['nic'],'HCCL_OP_EXPANSION_MODE':'AI_CPU','HCCL_CONNECT_TIMEOUT':'120','HCCL_WHITELIST_DISABLE':'1'}
@@ -140,7 +140,7 @@ def run(case):
         valid=valid and len(samples)==64*count and {(int(r),int(b)) for r,b,e,w in samples}=={(r,b) for r in range(64) for b in range(count)}
         expected_checks={(r,b) for r in range(64) for i in range(count) for b in ([i] if mode=='profile' else [i,i+1000])}
         expected_check_count=(64 if mode=='profile' else 128)*count
-        if driver in ['alltoall_segments-v1','alltoall_w1cold-v1','alltoall_profile-v1','alltoall_mainroutes-v1','alltoall_splitroutes-v1']:
+        if driver in ['alltoall_segments-v1','alltoall_w1cold-v1','alltoall_profile-v1','alltoall_mainroutes-v1','alltoall_splitroutes-v1','alltoall_entry-v1']:
             expected_checks|={(r,b) for r in range(64) for b in [0,1000000]}
             expected_check_count+=128
         valid=valid and len(checks)==expected_check_count and {(int(r),int(b)) for r,b in checks}==expected_checks
@@ -151,14 +151,21 @@ def run(case):
                 wall=[max(float(w) for r,b,e,w in samples if int(b)==j) for j in range(i*batches,(i+1)*batches)]
                 valid=valid and all(math.isfinite(x) and x>0 for x in event+wall)
                 groups.append(dict(plan=plan,max_rank_event_us=event,max_rank_wall_us=wall,steady_wall_us=statistics.median(wall[-min(4,batches):])))
-        if driver in ['alltoall_routes-v1','alltoall_routes-v2','alltoall_segments-v1','alltoall_mainroutes-v1','alltoall_splitroutes-v1']:
+        if driver in ['alltoall_routes-v1','alltoall_routes-v2','alltoall_segments-v1','alltoall_mainroutes-v1','alltoall_splitroutes-v1','alltoall_entry-v1']:
             declared=re.findall(r'CONFIG_START rank=(\d+) index=(\d+) label=\S+ send_window=\d+ first_us=\d+ gap_us=\d+ primary_1024=(\d+)',text)
             expected={(r,i,int(plan.split(',')[4])) for i,plan in enumerate(plans) for r in range(64)}
             valid=valid and len(declared)==64*len(plans) and {(int(r),int(i),int(p)) for r,i,p in declared}==expected
-        if driver=='alltoall_splitroutes-v1':
+        if driver in ['alltoall_splitroutes-v1','alltoall_entry-v1']:
             declared_split=re.findall(r'CONFIG_START rank=(\d+) index=(\d+) label=\S+ send_window=1 first_us=\d+ gap_us=\d+ primary_1024=(\d+) split_copy=(\d+)',text)
             expected_split={(r,i,int(plan.split(',')[4]),int(plan.split(',')[5])) for i,plan in enumerate(plans) for r in range(64)}
             valid=valid and len(declared_split)==64*len(plans) and {(int(r),int(i),int(p),int(s)) for r,i,p,s in declared_split}==expected_split
+        if driver=='alltoall_entry-v1':
+            entries=re.findall(r'ENTRY rank=(\d+) batch=(\d+) device_markers=([01]) ',text)
+            expected_entries={(r,b,int(plans[b//batches].split(',')[6])) for r in range(64) for b in range(count)}
+            valid=valid and len(entries)==64*count and {(int(r),int(b),int(d)) for r,b,d in entries}==expected_entries
+            snapshots=re.findall(r'ENTRY_MODEL rank=(\d+) batch=(\d+) ',text)
+            valid=valid and len(snapshots)==64*count and {(int(r),int(b)) for r,b in snapshots}=={(r,b) for r in range(64) for b in range(count)}
+            result['entry_records']=len(entries)
         if driver=='alltoall_segments-v1':
             boundary_count=(case.get('iterations',100)-1)//case['segment_k'] if case['segment_k'] else 0
             ends=re.findall(r'SEGMENT_END rank=(\d+) batch=(\d+) K=(\d+) guard_us=\d+ boundaries=(\d+)',text)
