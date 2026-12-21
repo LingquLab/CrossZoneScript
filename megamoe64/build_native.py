@@ -9,7 +9,7 @@ REMOTE = r'''
 import datetime,hashlib,json,os,pathlib,re,shutil,signal,subprocess,time
 JOB='ma-job-4a055577-8d4d-4c2e-a34c-d063605b2f9b'
 REV='99f2e41e0439eecb7b4f7ccb4c7f0d06afbf9b8b'
-ATTEMPT=3
+ATTEMPT=4
 assert os.environ.get('MA_JOB_NAME')==JOB and os.environ.get('VC_TASK_INDEX')=='0'
 root=pathlib.Path('/tmp/tilexr/hapi-dhp')/JOB
 run=pathlib.Path('/mnt/sfsturbo/tilexr/workspaces/hapi-dhp/runs/20261221_174718_'+JOB)
@@ -45,10 +45,10 @@ def merge(src,dest):
             assert not out.is_symlink(), 'Payload file/link collision'
             if out.exists():assert not out.is_symlink() and sha(out)==sha(child), 'Different component file collision'
             else:shutil.copy2(child,out)
-def command(label,argv,env,timeout):
+def command(label,argv,env,timeout,discard_stdout=False):
     log=logdir/(label+'.log')
     with log.open('wb') as out:
-        proc=subprocess.Popen(argv,cwd=source,env=env,stdin=subprocess.DEVNULL,stdout=out,
+        proc=subprocess.Popen(argv,cwd=source,env=env,stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL if discard_stdout else out,
                               stderr=subprocess.STDOUT,start_new_session=True)
         try:code=proc.wait(timeout=timeout)
         except subprocess.TimeoutExpired:
@@ -99,7 +99,9 @@ try:
         matching=[found[0].parent.parent]
     implementation_root=matching[0].parent
     assert (implementation_root/'impl/utils/common_types.h').is_file(), '9.3 devkit implementation header is absent from the expected asc root'
-    headers=[str(matching[0]),str(implementation_root),str(sdk/'include')]
+    interface=matching[0]/'interface'
+    assert (interface/'kernel_tpipe.h').is_file(), 'Ascend public-interface kernel_tpipe header is missing'
+    headers=[str(matching[0]),str(implementation_root),str(interface),str(sdk/'include')]
     env['CPATH']=':'.join(headers+([env['CPATH']] if env.get('CPATH') else []))
     env['CPLUS_INCLUDE_PATH']=':'.join(headers+([env['CPLUS_INCLUDE_PATH']] if env.get('CPLUS_INCLUDE_PATH') else []))
     report['header_search_paths']=headers
@@ -115,6 +117,16 @@ try:
             assert not report['runtime_missing'], 'Portable runtime dependency missing'
             assert '/cann-9.2.2/' not in text, 'Old CANN runtime dependency unexpectedly resolved'
         elif label=='bisheng_version':report['compiler_version']=text.splitlines()[0][:180] if text else ''
+    preprocess_flags=[str(sdk/'bin/bisheng'),'-O2','--npu-arch=dav-3510','--cce-aicore-only',
+                      '-mllvm','-enable-hiipu-vf-loop-unroll','-mllvm','-cce-aicore-dcpreload-args=false',
+                      '-Wno-deprecated-declarations','-std=c++20','-Ideep_gemm/include',
+                      '-I'+str(tilexr/'include'),'-I'+str(sdk/'aarch64-linux/asc/include/adv_api'),
+                      '-DDEEP_GEMM_COMBINE_WQE_BATCH=32','-DDEEP_GEMM_COMBINE_R3=1','-DDEEP_GEMM_COMBINE_M2=0','-E']
+    preprocess_env=dict(env,CCC_OVERRIDE_OPTIONS='+-U__cpp_concepts')
+    for label,filename in [('preprocess_full5','full5_stage4_npu.asc'),('preprocess_profiled','full5_profiled_npu.asc'),('preprocess_clock','combine_clock.asc')]:
+        code,log=command(label,preprocess_flags+['tests/megamoe_pooled/'+filename],preprocess_env,90,discard_stdout=True)
+        assert code==0, label+' failed; full native build was not started'
+    report['all_three_preprocess_passed']=True
     code,log=command('native_build',['bash','tests/megamoe_pooled/run_full5_distributed.sh','build',str(build)],env,900)
     assert code==0, 'Baseline native build failed'
     names=['full5_distributed.o','full5_distributed_profiled.o','full5_distributed_host']
@@ -144,7 +156,7 @@ def main():
     argv=[str(ssh),'-o','BatchMode=yes','-o','IdentitiesOnly=yes','-o','ConnectTimeout=10',
           '-o','StrictHostKeyChecking=accept-new','-i','C:/Users/d00943142/.ssh/public_huabei3_fp8.pem',
           '-p','31139','root@csbjupyter.siye.cn-north-12g.console-his.huaweicloud.com','python3 -']
-    p=subprocess.run(argv,input=REMOTE,capture_output=True,text=True,timeout=1100)
+    p=subprocess.run(argv,input=REMOTE,capture_output=True,text=True,timeout=1350)
     folder=Path.cwd()/'native-build-worker0';folder.mkdir(exist_ok=True)
     (folder/'stdout.log').write_text(p.stdout,encoding='utf-8');(folder/'stderr.log').write_text(p.stderr,encoding='utf-8')
     print(json.dumps({'ssh_exit':p.returncode,'error':p.stderr[:300]}))
