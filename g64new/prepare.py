@@ -63,14 +63,33 @@ for name,revision in args['versions'].items():
  else:
   src=evidence/'sources'/name;src.mkdir(parents=True,exist_ok=True);log=evidence/(name+'-git.log')
   def git(cmd):
-   with log.open('ab') as f:q=subprocess.run(cmd,cwd=src,stdout=f,stderr=f,timeout=240)
+   with log.open('ab') as f:q=subprocess.run([cmd[0],'-c','core.longpaths=true',*cmd[1:]],cwd=src,stdout=f,stderr=f,timeout=240)
    assert q.returncode==0,'source staging failed '+name
   if not (src/'.git').exists():git(['git','init']);git(['git','remote','add','origin','https://github.com/LingquLab/TileXR.git'])
-  git(['git','fetch','--depth=1','origin',revision]);git(['git','checkout','--detach',revision]);git(['git','submodule','update','--init','--depth=1',*deps])
+  git(['git','fetch','--depth=1','origin',revision]);git(['git','checkout','--detach',revision])
+  cached_deps=None
+  if args.get('reuse_dependency_archive'):
+   dep_name=args['reuse_dependency_archive'];assert re.fullmatch('[a-zA-Z0-9_-]+',dep_name)
+   cached_deps=tarfile.open(evidence/(dep_name+'.tgz'),'r:gz')
+   dep_identity=json.load(cached_deps.extractfile('source-identity.json'));assert dep_identity['dependencies']==deps
+   for sub,sha in deps.items():
+    actual=subprocess.check_output(['git','-C',str(src),'ls-tree',revision,sub],text=True).split()
+    assert actual[:3]==['160000','commit',sha], 'candidate dependency commit changed'
+  else:git(['git','submodule','update','--init','--depth=1',*deps])
   assert subprocess.check_output(['git','rev-parse','HEAD'],cwd=src,text=True).strip()==revision
   package=evidence/(name+'.tgz');hashes={}
   with tarfile.open(package,'w:gz') as target:
    for sub,sha,prefix in [('',revision,'source/'),*[(d,s,'source/'+d+'/') for d,s in deps.items()]]:
+    if sub and cached_deps:
+     members=[m for m in cached_deps.getmembers() if m.name.startswith(prefix)]
+     assert members, 'dependency missing from verified archive'
+     for member in members:
+      data=cached_deps.extractfile(member).read() if member.isfile() else None
+      if data is not None:
+       digest=hashlib.sha256(data).hexdigest();assert dep_identity['sha256'][member.name]==digest
+       hashes[member.name]=digest
+      target.addfile(member,io.BytesIO(data) if data is not None else None)
+     continue
     if sub:assert subprocess.check_output(['git','-C',str(src/sub),'rev-parse','HEAD'],text=True).strip()==sha
     raw=subprocess.check_output(['git','-C',str(src/sub),'archive','--format=tar','--prefix='+prefix,sha])
     with tarfile.open(fileobj=io.BytesIO(raw)) as t:
@@ -96,4 +115,6 @@ for name,revision in args['versions'].items():
   print(json.dumps({'shared':shared,'revision':revision,'build':build,'profiling':profile,'deployed_nodes':8,'package_sha256':sha,'identities':rows[0]}),flush=True)
 
   if profile=='OFF' and len(args['versions'])==1:
-   (evidence/'active-build.json').write_text(json.dumps(dict(build=build,source=remote+'/source',revision=revision),indent=2))
+   record=json.dumps(dict(build=build,source=remote+'/source',revision=revision),indent=2)
+   (evidence/(name+'-build.json')).write_text(record)
+   if args.get('activate_build',True):(evidence/'active-build.json').write_text(record)

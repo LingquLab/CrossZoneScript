@@ -5,7 +5,9 @@ import base64, hashlib, math, statistics, sys, time
 network=json.loads((evidence/'runtime-network.json').read_text())
 mpi=(evidence/'mpi-command.txt').read_text()
 case_root=evidence/'cases';case_root.mkdir(exist_ok=True)
-active=json.loads((evidence/'active-build.json').read_text());assert active['revision']=='287edf058f2941e56022a435a21b49ecc74e188d'
+identity_file=args.get('build_identity','active-build.json');assert re.fullmatch('[A-Za-z0-9_.-]+',identity_file)
+expected_revision=args.get('expected_revision','287edf058f2941e56022a435a21b49ecc74e188d');assert re.fullmatch('[0-9a-f]{40}',expected_revision)
+active=json.loads((evidence/identity_file).read_text());assert active['revision']==expected_revision
 build=active['build'];assert build.startswith(base+'/')
 
 def call(command,timeout,label):
@@ -109,7 +111,7 @@ def run(case):
     rounds=case.get('rounds',12);slots=case.get('window',4)
     command='timeout '+str(case.get('timeout',900))+' '+mpi+' '+exports(env)+' '+base+'/rank_runner.sh '+outdir+' '+build+'/install/lib '+build+'/'+driver+' '+backend+' '+mode+' 1073741824 '+str(rounds)+' '+str(slots)+' '+str(case.get('delay_rank',-1))+' '+str(case.get('delay_ms',20))
     (case_root/(label+'-command.txt')).write_text(command)
-    (case_root/(label+'-config.json')).write_text(json.dumps(dict(revision='287edf058f2941e56022a435a21b49ecc74e188d',case=case,env=env,job=job),indent=2))
+    (case_root/(label+'-config.json')).write_text(json.dumps(dict(revision=active['revision'],case=case,env=env,job=job),indent=2))
     p=call(command,case.get('timeout',900)+30,label+'-run');text=collect(outdir,label)
     passes=re.findall(r'PASS rank=(\d+) backend='+backend+' mode='+mode,text)
     exits=re.findall(r'RUNNER_EXIT rank=(\d+) code=(\d+)',text)
