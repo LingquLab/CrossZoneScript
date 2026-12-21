@@ -92,7 +92,7 @@ def run(case):
     driver=case.get('driver','alltoall_verify')
     assert driver in ['alltoall_verify','alltoall_sparse-v1','alltoall_routes-v1','alltoall_routes-v2','alltoall_segments-v1','alltoall_w1cold-v1','alltoall_profile-v1','alltoall_mainroutes-v1']
     outdir=base+'/results/'+label
-    fanout('test ! -e '+outdir+'; mkdir -p '+outdir,label=label+'-prepare')
+    fanout('test -x '+build+'/'+driver+' && test ! -e '+outdir+' && mkdir -p '+outdir,label=label+'-prepare')
     env={'HCCL_SOCKET_IFNAME':network['nic'],'HCCL_OP_EXPANSION_MODE':'AI_CPU','HCCL_CONNECT_TIMEOUT':'120','HCCL_WHITELIST_DISABLE':'1'}
     if backend=='tilexr':env.update(TILEXR_COMM_ID=network['rank0_ip']+':29600',TILEXR_ENABLE_CREDIT_IPC='1',TILEXR_ENABLE_SDMA='1',TILEXR_UDMA_SHARED_QP_COUNT='39',TILEXR_A5_NO_CREDIT='1',TILEXR_A5_INTERLEAVE='0',TILEXR_A5_OVERLAP_COPY='1',TILEXR_A5_PRIMARY_1024='768',VERIFY_REQUIRE_CHECK='1')
     keys={'scan_plan':'VERIFY_SCAN_PLAN','batches':'VERIFY_BATCHES','iterations':'VERIFY_ITERS','gap_us':'VERIFY_CLOCK_GAP_US','first_gap_us':'VERIFY_CLOCK_FIRST_GAP_US','magic_skip':'VERIFY_MAGIC_SKIP','send_window':'TILEXR_A5_SEND_WINDOW','primary_1024':'TILEXR_A5_PRIMARY_1024','segment_k':'VERIFY_SEGMENT_K','guard_us':'VERIFY_SEGMENT_GUARD_US'}
