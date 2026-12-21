@@ -25,3 +25,5 @@ assert all(base64.b64decode(a['stdout'])==base64.b64decode(b['stdout']) for a,b 
 print(json.dumps(dict(segments_driver_sha256=hashlib.sha256(binary).hexdigest(),original_driver_lib_kernel_unchanged=True)),flush=True)
 subprocess.run([sys.executable,str(Path(__file__).parent/'measure.py'),*sys.argv[1:]],check=True)
 
+
+subprocess.run([sys.executable,str(Path(__file__).parent/'audit_segments.py'),*sys.argv[1:]],check=True)

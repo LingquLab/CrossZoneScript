@@ -115,7 +115,12 @@ def run(case):
         plans=case.get('scan_plan','single').split(';');batches=case.get('batches',7);count=len(plans)*batches
         samples=re.findall(r'SAMPLE rank=(\d+) backend='+backend+r' batch=(\d+) event_us=([\d.e+\-]+) wall_us=([\d.e+\-]+)',text)
         valid=valid and len(samples)==64*count and {(int(r),int(b)) for r,b,e,w in samples}=={(r,b) for r in range(64) for b in range(count)}
-        valid=valid and len(checks)==128*count and {(int(r),int(b)) for r,b in checks}=={(r,b) for r in range(64) for i in range(count) for b in [i,i+1000]}
+        expected_checks={(r,b) for r in range(64) for i in range(count) for b in [i,i+1000]}
+        expected_check_count=128*count
+        if driver=='alltoall_segments-v1':
+            expected_checks|={(r,b) for r in range(64) for b in [0,1000000]}
+            expected_check_count+=128
+        valid=valid and len(checks)==expected_check_count and {(int(r),int(b)) for r,b in checks}==expected_checks
         groups=[]
         if len(samples)==64*count:
             for i,plan in enumerate(plans):

@@ -78,6 +78,7 @@ int main(int argc, char** argv) {
         std::string profileDir; if(const char* p=std::getenv("TILEXR_PROFILING_OUTPUT_DIR")) { profileDir=p; unsetenv("TILEXR_PROFILING_OUTPUT_DIR"); }
         pacing.clear();
         for(int i=0;i<30;++i) launch(send[0],recv[0]); OK(aclrtSynchronizeStream(stream)); verifyState();
+        validate(0,0); fill(0,1000000); launch(send[0],recv[0]); OK(aclrtSynchronizeStream(stream)); verifyState(); validate(0,1000000);
         struct ScanConfig { std::string label; int sendWindow; uint64_t firstUs,gapUs; int primary=768; };
         std::vector<ScanConfig> configs;
         if(const char*plan=std::getenv("VERIFY_SCAN_PLAN")) {
