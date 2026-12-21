@@ -686,7 +686,7 @@ if args['action'] in ('run_smoke','run_wire_sample'):
     checks=int(args.get('checks',8)); warmup=int(args.get('warmup',2))
     iterations=int(args.get('iterations',3)); batches=int(args.get('batches',1))
     run_seconds=int(args.get('run_seconds',120))
-    long_control=(not wire and args.get('run_tag') in ('j447-cq-control20k','j447-wrap-'+str(iterations),'j447-path-f','j447-path-f6','j447-path-f2','j447-path-b8','j447-eq-small6','j447-eq-small2','j447-eq-only6','j447-eq-b1') and args.get('operator_mode')=='hybrid'
+    long_control=(not wire and args.get('run_tag') in ('j447-cq-control20k','j447-wrap-'+str(iterations),'j447-path-f','j447-path-f6','j447-path-f2','j447-path-b8','j447-eq-small6','j447-eq-small2','j447-eq-only6','j447-eq-b1','j447-barrier-0','j447-barrier-1','j447-barrier-2','j447-barrier-3') and args.get('operator_mode')=='hybrid'
                   and args.get('job_id')=='447a1b93-5793-4e51-9ee3-e2ed3d0a3af5' and batches==1)
     assert checks==8 and 0<=warmup<=10 and 1<=iterations<=(4000 if wire else 20000 if long_control else 30) and 1<=batches<=3
     assert 120<=run_seconds<=300
@@ -754,6 +754,17 @@ if args['action'] in ('run_smoke','run_wire_sample'):
     if operator_mode=='hybrid': env['TILEXR_KERNEL_VARIANT']='urma_fullmesh_clos8'
     binary=root/'build/tests/collectives'/operators[operator_mode][0]
     assert binary.is_file()
+    if 'barrier' in args:
+        assert long_control and tag.startswith('j447-barrier-') and args['barrier'] in (0,1) and iterations==400
+        folder=root/('cq-barrier-v1-'+str(args['barrier']))
+        lib=folder/'libtilexr-collectives.so'
+        obj=folder/'tilexr/kernels/tilexr_alltoall_urma_fullmesh_clos8_kernel.o'
+        assert hashlib.sha256(obj.read_bytes()).hexdigest()==args['linked']
+        assert lib.read_bytes()==(root/'build/src/collectives'/lib.name).read_bytes()
+        env['LD_LIBRARY_PATH']=str(folder)+':'+env['LD_LIBRARY_PATH']
+        linked=subprocess.run(['ldd',str(binary)],env=env,text=True,capture_output=True,timeout=10)
+        assert linked.returncode==0 and str(lib) in linked.stdout,'Unexpected library resolution'
+        (run_dir/'variant.json').write_text(json.dumps(dict(strict=args['barrier'],linked=args['linked'])))
     processes=[]; handles=[]; samplers=[]; sample_started=False
     def phases():
         begun=[]; ended=[]
