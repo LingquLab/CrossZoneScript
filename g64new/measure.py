@@ -90,7 +90,7 @@ def run(case):
     assert backend in ['hccl','tilexr'] and mode in ['check','perf']
     assert case.get('interleave',0)==0 and case.get('no_credit',1)==1
     driver=case.get('driver','alltoall_verify')
-    assert driver in ['alltoall_verify','alltoall_sparse-v1','alltoall_routes-v1','alltoall_routes-v2','alltoall_segments-v1']
+    assert driver in ['alltoall_verify','alltoall_sparse-v1','alltoall_routes-v1','alltoall_routes-v2','alltoall_segments-v1','alltoall_w1cold-v1']
     outdir=base+'/results/'+label
     fanout('test ! -e '+outdir+'; mkdir -p '+outdir,label=label+'-prepare')
     env={'HCCL_SOCKET_IFNAME':network['nic'],'HCCL_OP_EXPANSION_MODE':'AI_CPU','HCCL_CONNECT_TIMEOUT':'120','HCCL_WHITELIST_DISABLE':'1'}
@@ -128,7 +128,7 @@ def run(case):
         valid=valid and len(samples)==64*count and {(int(r),int(b)) for r,b,e,w in samples}=={(r,b) for r in range(64) for b in range(count)}
         expected_checks={(r,b) for r in range(64) for i in range(count) for b in [i,i+1000]}
         expected_check_count=128*count
-        if driver=='alltoall_segments-v1':
+        if driver in ['alltoall_segments-v1','alltoall_w1cold-v1']:
             expected_checks|={(r,b) for r in range(64) for b in [0,1000000]}
             expected_check_count+=128
         valid=valid and len(checks)==expected_check_count and {(int(r),int(b)) for r,b in checks}==expected_checks
