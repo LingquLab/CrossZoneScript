@@ -111,7 +111,7 @@ for name,revision in args['versions'].items():
   hash_rows=fanout('sha256sum '+build+'/alltoall_verify '+build+'/install/lib/libtilexr-collectives.so '+build+'/install/lib/tilexr/kernels/tilexr_alltoall_a5_kernel.o', label=name+'-'+profile+'-hash')
   rows=[base64.b64decode(row['stdout']).decode(errors='replace').splitlines()[-3:] for row in hash_rows]
   assert all(row==rows[0] for row in rows)
-  call(0,'mkdir -p '+shared+'/repos/'+name+'; cp '+remote+'/build-'+profile.lower()+'.log '+shared+'/summary/; cp '+build+'/artifact-sha256.txt '+shared+'/summary/'+name+'-'+profile+'-artifact-sha256.txt; cp -a '+build+'/install '+shared+'/repos/'+name+'/',label='persist-artifacts')
+  call(0,'mkdir -p '+shared+'/repos/'+name+'; cp '+remote+'/build-'+profile.lower()+'.log '+shared+'/summary/'+name+'-build-'+profile.lower()+'.log; cp '+build+'/artifact-sha256.txt '+shared+'/summary/'+name+'-'+profile+'-artifact-sha256.txt; cp -a '+build+'/install '+shared+'/repos/'+name+'/',label='persist-artifacts')
   print(json.dumps({'shared':shared,'revision':revision,'build':build,'profiling':profile,'deployed_nodes':8,'package_sha256':sha,'identities':rows[0]}),flush=True)
 
   if profile=='OFF' and len(args['versions'])==1:
