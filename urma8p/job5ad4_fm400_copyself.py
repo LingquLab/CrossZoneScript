@@ -13,10 +13,10 @@ SSH = [
     '-i', str(KEY), '-p', '30151',
     'root@csbjupyter.siye.cn-north-12g.console-his.huaweicloud.com',
 ]
-local = Path('D:/work/TileXR-results') / JOB_ID / 'fm400-copyself-1'
+local = Path('D:/work/TileXR-results') / JOB_ID / 'fm400-copyself-2'
 local.mkdir(parents=True, exist_ok=True)
 
-REMOTE = r'''import hashlib, json, os, platform, re, shutil, subprocess, tempfile
+REMOTE = r'''import hashlib, json, os, platform, re, shutil, socket, subprocess, tempfile
 from pathlib import Path
 
 assert platform.node() == 'hyperinstance-x5zzr-00003'
@@ -258,47 +258,78 @@ with tempfile.TemporaryDirectory() as d:
         cmd = ['bash', '-c', 'source /usr/local/Ascend/ascend-toolkit/set_env.sh >/dev/null && exec bisheng "$@"', 'compile'] + opts + ['-c', str(k_copy / 'tilexr_alltoall_a5_kernel.cpp'), '-o', str(raw_o)]
         r = subprocess.run(cmd, cwd=d, capture_output=True, text=True, timeout=120)
         assert r.returncode == 0, name + ': ' + r.stderr[-500:]
-        vdir = work / name
-        vdir.mkdir()
-        out_o = vdir / 'tilexr_alltoall_urma_fullmesh8_kernel.o'
-        r2 = subprocess.run([str(linker), '-r', '-o', str(out_o), str(raw_o)], capture_output=True, text=True, timeout=30)
-        assert r2.returncode == 0, r2.stderr[-300:]
-        shutil.copy2(lib_orig, vdir / 'libtilexr-collectives.so')
-        vdirs[name] = vdir
+        vd = work / name
+        (vd / 'tilexr/kernels').mkdir(parents=True)
+        shutil.copyfile(lib_orig, vd / lib_orig.name)
+        out_o = vd / 'tilexr/kernels/tilexr_alltoall_urma_fullmesh8_kernel.o'
+        subprocess.run([str(linker), '-m', 'aicorelinux', '-Ttext=0', str(raw_o), '--static', '--allow-multiple-definition', '-o', str(out_o)], cwd=d, check=True, timeout=30)
+        vdirs[name] = vd
 
 print(json.dumps({'stage': 'cs_build', 'count': len(vdirs)}), flush=True)
 
 def run_case(case_name, vname, chunk_kb, batch, iters):
-    env = os.environ.copy()
-    env['LD_LIBRARY_PATH'] = f'{vdirs[vname]}:{cann}/lib64:{cann}/aarch64-linux/lib64:/usr/local/Ascend/driver/lib64:/usr/local/Ascend/driver/lib64/driver:/usr/local/Ascend/driver/lib64/common:' + env.get('LD_LIBRARY_PATH', '')
-    env['TILEXR_8P_ZERO_COPY'] = '1'
-    env['TILEXR_FULLMESH8_CHUNK_KB'] = str(chunk_kb)
-    env['TILEXR_FULLMESH8_BATCH'] = str(batch)
-    env['TILEXR_FULLMESH8_ITERS'] = str(iters)
-    cmd = ['/usr/local/openmpi/bin/mpirun', '--allow-run-as-root', '--oversubscribe', '--bind-to', 'none', '-np', '8', str(binary)]
-    r = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=240)
-    out = r.stdout + '\n' + r.stderr
-    vals, us_l, rem_l, alg_l = [], [], [], []
-    for line in out.splitlines():
-        if 'TILEXR_FULLMESH8_RESULT' in line:
-            m = re.search(r'validated=(\w+)', line)
-            if m and m.group(1) == 'true': vals.append(1)
-            m = re.search(r'us=([0-9.]+)', line)
-            if m: us_l.append(float(m.group(1)))
-            m = re.search(r'remote_GBps=([0-9.]+)', line)
-            if m: rem_l.append(float(m.group(1)))
-            m = re.search(r'alg_GBps=([0-9.]+)', line)
-            if m: alg_l.append(float(m.group(1)))
-    errs = [ln.strip() for ln in out.splitlines() if 'FAIL' in ln or 'ERROR' in ln][:4]
+    assert_idle()
+    vd = vdirs[vname]
+    rdir = work / ('run-' + case_name)
+    rdir.mkdir()
+    env = dict(os.environ)
+    libs = [vd, bld / 'src/comm', bld / 'src/diagnostics',
+            cann / 'lib64', cann / 'aarch64-linux/lib64',
+            Path('/usr/local/Ascend/driver/lib64/driver'), Path('/usr/local/Ascend/driver/lib64/common')]
+    env['LD_LIBRARY_PATH'] = ':'.join(str(p) for p in libs) + ':' + env.get('LD_LIBRARY_PATH', '')
+    env['LD_PRELOAD'] = str(vd / lib_orig.name)
+    probe = subprocess.run(['/lib/ld-linux-aarch64.so.1', '--list', str(binary)], env=env, text=True, capture_output=True, timeout=15)
+    matches = [ln.strip().split(' (')[0].split('=>')[-1].strip() for ln in probe.stdout.splitlines() if 'libtilexr-collectives.so' in ln]
+    assert probe.returncode == 0 and matches == [str(vd / lib_orig.name)], matches
+    with socket.socket() as s: s.bind(('127.0.0.1', 0)); port = s.getsockname()[1]
+    env.update(
+        TILEXR_COMM_ID='127.0.0.1:' + str(port),
+        TILEXR_ENABLE_UDMA='1', TILEXR_ENABLE_CREDIT_IPC='1', TILEXR_ENABLE_SDMA='1',
+        TILEXR_UDMA_SHARED_QP_COUNT='39', TILEXR_UDMA_SHARED_QP_SIX_PORT_COUNT='16',
+        TILEXR_8P_ZERO_COPY='1',
+        TILEXR_FULLMESH8_CHUNK_KIB=str(chunk_kb), TILEXR_FULLMESH8_BATCH=str(batch),
+        ASCEND_RT_VISIBLE_DEVICES='0,1,2,3,4,5,6,7',
+        ASCEND_GLOBAL_LOG_LEVEL='3',
+        ASCEND_PROCESS_LOG_PATH=str(rdir / 'plog'),
+    )
+    procs, hs = [], []
+    for rk in range(8):
+        f = (rdir / f'rank{rk}.log').open('w'); hs.append(f)
+        procs.append(subprocess.Popen([str(binary), str(rk), '134217728', '8', '10', str(iters), '1'], env=env, stdout=f, stderr=subprocess.STDOUT))
+    rcs = []
+    for p in procs:
+        try: rcs.append(p.wait(timeout=180))
+        except subprocess.TimeoutExpired:
+            for q in procs:
+                if q.poll() is None: q.kill()
+            rcs.append(-9)
+    for f in hs: f.close()
+    recs, errs = [], []
+    val = 0
+    for rk in range(8):
+        hc = hp = hr = False
+        for ln in (rdir / f'rank{rk}.log').read_text(errors='replace').splitlines():
+            if 'FAIL' in ln and len(errs) < 2: errs.append(ln[:140])
+            try: o = json.loads(ln)
+            except Exception: continue
+            if not isinstance(o, dict): continue
+            if o.get('correctness') == 'PASS': hc = True
+            if o.get('check') == 'PASS' and o.get('device_status') == 'PASS': hp = True; recs.append(o)
+            if o.get('release') == 'PASS': hr = True
+        if rcs[rk] == 0 and hc and hp and hr: val += 1
+    rems = sorted(round(o['remote_payload_GBps'], 2) for o in recs)
+    algs = sorted(round(o['alg_GBps'], 2) for o in recs)
+    us_v = [o['mean_us'] for o in recs]
     rec = {
         'stage': 'cs', 'case': case_name, 'v': vname, 'ck': chunk_kb, 'bt': batch,
-        'val': len(vals),
-        'us': round(sum(us_l)/len(us_l), 1) if us_l else None,
-        'rem': round(min(rem_l), 2) if rem_l else None,
-        'alg': round(min(alg_l), 2) if alg_l else None,
+        'val': val,
+        'us': round(sum(us_v)/len(us_v), 1) if us_v else None,
+        'rem': rems[len(rems)//2] if rems else None,
+        'alg': algs[len(algs)//2] if algs else None,
         'err': errs,
     }
     print(json.dumps(rec), flush=True)
+    assert_idle()
     return rec
 
 cases = [
@@ -317,10 +348,14 @@ for args in cases:
 assert_idle()
 '''
 
-r = subprocess.run(SSH + ['python3', '-'], input=REMOTE, capture_output=True, text=True, timeout=900)
+r = subprocess.run(SSH + ['python3 -'], input=REMOTE, capture_output=True, text=True, timeout=900)
 (local / 'stdout.txt').write_text(r.stdout, encoding='utf-8')
 (local / 'stderr.txt').write_text(r.stderr, encoding='utf-8')
-assert r.returncode == 0, r.stderr[-700:]
 for ln in r.stdout.splitlines():
-    if ln.startswith('{'):
-        print(ln)
+    try:
+        o = json.loads(ln)
+        if isinstance(o, dict) and o.get('stage') in ('cs_build', 'cs'):
+            print(json.dumps(o), flush=True)
+    except Exception:
+        pass
+assert r.returncode == 0, r.stderr[-700:]
