@@ -18,7 +18,12 @@ def check(t):
   if r.returncode==0 and len(v)==4:return ('%d/%d/%d'%t,[v['port_link'],v['lstm_state'],int(v['decoded_fail_block_num'],0),int(v['retry_cnt'],0)])
  except (OSError,ValueError,subprocess.TimeoutExpired):pass
 with concurrent.futures.ThreadPoolExecutor(8) as pool:
- print(json.dumps(dict(x for x in pool.map(check,ports) if x)))
+ rows=dict(x for x in pool.map(check,ports) if x)
+for t in ports:
+ if '%d/%d/%d'%t not in rows:
+  v=check(t)
+  if v:rows[v[0]]=v[1]
+print(json.dumps(rows))
 '''
     r=subprocess.run(ssh+['python3 -'],input=code,capture_output=True,text=True,timeout=155)
     assert not r.returncode,r.stderr[-350:]
