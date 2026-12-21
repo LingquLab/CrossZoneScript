@@ -20,17 +20,27 @@ with tempfile.TemporaryDirectory() as d:
  opts+=['-I'+str(cann/p) for p in ['compiler/tikcpp','compiler/tikcpp/tikcfw','compiler/tikcpp/tikcfw/impl','compiler/tikcpp/tikcfw/interface','aarch64-linux/ascendc/include','aarch64-linux/include','aarch64-linux/pkg_inc','aarch64-linux/pkg_inc/runtime']]
  opts+=['-I'+str(p) for p in ['/usr/local/Ascend/driver/kernel/inc',src/'3rdparty',src/'include',k]]
  rows=[]
- for strict in [0,1]:
-  cmd=['bash','-c','source /usr/local/Ascend/ascend-toolkit/set_env.sh >/dev/null && exec bisheng "$@"','compile']+opts+(['-DTILEXR_UDMA_STRICT_CACHE_BARRIER=1'] if strict else [])+['-S',str(k/'tilexr_alltoall_urma_fullmesh_clos8_kernel.cpp'),'-o','hy.s']
+ for strict in [0,1,0]:
+  cmd=['bash','-c','source /usr/local/Ascend/ascend-toolkit/set_env.sh >/dev/null && exec bisheng "$@"','compile']+opts+(['-DTILEXR_UDMA_STRICT_CACHE_BARRIER=1'] if strict else [])+['-c',str(k/'tilexr_alltoall_urma_fullmesh_clos8_kernel.cpp'),'-o','hy.o']
   r=subprocess.run(cmd,cwd=d,text=True,capture_output=True,timeout=100)
   if r.returncode:raise RuntimeError([x[:180] for x in r.stderr.splitlines() if 'error:' in x][:2] or 'compiler unavailable')
-  asm=(src/'hy.s').read_text()
-  ins=[l.strip() for l in asm.splitlines() if re.match(r'^\s+[a-zA-Z]',l)]
-  assert ins
-  rows.append(dict(strict=strict,instructions=len(ins),dcci=sum('dcci' in l.lower() for l in ins),digest=hashlib.sha256('\n'.join(ins).encode()).hexdigest()))
+  import struct
+  data=(src/'hy.o').read_bytes()
+  assert data[:6]==bytes([127,69,76,70,2,1]),'Expected little-endian ELF64'
+  offset=struct.unpack_from('<Q',data,40)[0]
+  stride,count=struct.unpack_from('<HH',data,58)
+  sections=[]
+  for i in range(count):
+   _,kind,flags,_,pos,size=struct.unpack_from('<IIQQQQ',data,offset+i*stride)
+   if kind==1 and flags&4 and size:
+    assert pos+size<=len(data)
+    sections.append(data[pos:pos+size])
+  assert sections,'No executable sections'
+  rows.append(dict(strict=strict,section_bytes=list(map(len,sections))[:12],total_bytes=sum(map(len,sections)),digest=hashlib.sha256(b''.join(sections)).hexdigest()))
+ assert rows[0]==rows[2],'Control recompilation differs'
  print(json.dumps(dict(stage='hybrid_codegen',rows=rows,same=rows[0]['digest']==rows[1]['digest'])))
 '''
-r=subprocess.run(ssh+['python3 -'],input=code,capture_output=True,text=True,timeout=275)
+r=subprocess.run(ssh+['python3 -'],input=code,capture_output=True,text=True,timeout=365)
 assert r.returncode==0,r.stderr[-450:]
 row=json.loads(r.stdout.splitlines()[-1])
 assert row['stage']=='hybrid_codegen'
