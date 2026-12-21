@@ -1,7 +1,7 @@
 """Serial native HCCL and physical TileXR runs with persistent full-rank evidence."""
 from connection import *
 from control_fanout import fanout
-import base64, hashlib, math, statistics, sys
+import base64, hashlib, math, statistics, sys, time
 network=json.loads((evidence/'runtime-network.json').read_text())
 mpi=(evidence/'mpi-command.txt').read_text()
 case_root=evidence/'cases';case_root.mkdir(exist_ok=True)
@@ -73,6 +73,7 @@ def qualification():
 def exports(env):return ' '.join('-x '+shlex.quote(k+'='+str(v)) for k,v in env.items())
 
 def run(case):
+    pipeline_start=time.monotonic()
     label=case['label'];assert re.fullmatch('[a-zA-Z0-9_.-]+',label)
     backend=case.get('backend','tilexr');mode=case.get('mode','perf')
     assert backend in ['hccl','tilexr'] and mode in ['check','perf']
@@ -114,6 +115,13 @@ def run(case):
         result['timing']=groups
         result['initial_wait_samples']=len(re.findall(r'INITIAL_PACING rank=',text))
         result['clock_model_count']=len(re.findall(r'CLOCK_MODEL rank=',text))
+        if case.get('scan_plan') or case.get('gap_us'):
+            valid=valid and result['initial_wait_samples']==64*count and result['clock_model_count']>=64 and result['clock_model_count']%64==0
+            valid=valid and len(re.findall(r'CLOCK_SCHEDULE rank=',text))==64*count
+            valid=valid and len(re.findall(r'CONFIG_END rank=',text))==64*len(plans)
+        elapsed=time.monotonic()-pipeline_start
+        unique=len(set(','.join(item.split(',')[1:]) for item in plans)) if case.get('scan_plan') else 1
+        result['speed']=dict(prepare_to_collected_s=elapsed,config_trials=len(plans),unique_configs=unique,seconds_per_trial=elapsed/len(plans),seconds_per_unique_config=elapsed/unique,scope='node output preparation through MPI init/warmup/calibration/measurement/full checks and all-rank log persistence; excludes Bridge fetch and final summary copy')
     finish(label,result,valid)
 
 qualification()
