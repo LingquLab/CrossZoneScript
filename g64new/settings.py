@@ -7,7 +7,7 @@ import uuid
 from pathlib import Path
 from urllib.parse import urlsplit
 
-DEFAULT_CONFIG = Path(__file__).parent / 'jobs/4a055577/job.json'
+DEFAULT_CONFIG = Path(__file__).parent / 'jobs/a59d93d6/job.json'
 
 def load_request():
     parser = argparse.ArgumentParser()

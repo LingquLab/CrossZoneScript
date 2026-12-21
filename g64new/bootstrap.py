@@ -25,6 +25,8 @@ for i,row in enumerate(rows):
 # Select an actual shared private network distinct from management and NPU NICs.
 choices=[]
 for interface in metadata[0]['interfaces']:
+    if interface['ifname'].startswith(('gw_', 'pod-id-')): continue
+    if args.get('nic') and interface['ifname'] != args['nic']: continue
     for addr in interface.get('addr_info',[]):
         ip=ipaddress.ip_address(addr['local'])
         if not ip.is_private or ip.is_loopback or ip.is_link_local or str(ip)==hosts[0]: continue

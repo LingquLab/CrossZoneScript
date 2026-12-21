@@ -1,0 +1,56 @@
+{
+  "job_id": "a59d93d6-fe35-4ebb-8bad-39341edad710",
+  "entry": {
+    "url": "ssh://root@csbjupyter.siye.cn-north-12g.console-his.huaweicloud.com:31471",
+    "user": "root",
+    "host": "csbjupyter.siye.cn-north-12g.console-his.huaweicloud.com",
+    "port": 31471
+  },
+  "key_pair": "public_huabei3_fp8",
+  "working_dir": null,
+  "declared_instance_count": 8,
+  "worker_count": 8,
+  "workers": [
+    {
+      "name": "worker-0",
+      "index": 0,
+      "ip": "10.129.111.95"
+    },
+    {
+      "name": "worker-1",
+      "index": 1,
+      "ip": "10.129.111.151"
+    },
+    {
+      "name": "worker-2",
+      "index": 2,
+      "ip": "10.129.110.35"
+    },
+    {
+      "name": "worker-3",
+      "index": 3,
+      "ip": "10.129.108.192"
+    },
+    {
+      "name": "worker-4",
+      "index": 4,
+      "ip": "10.129.107.164"
+    },
+    {
+      "name": "worker-5",
+      "index": 5,
+      "ip": "10.129.111.111"
+    },
+    {
+      "name": "worker-6",
+      "index": 6,
+      "ip": "10.129.104.41"
+    },
+    {
+      "name": "worker-7",
+      "index": 7,
+      "ip": "10.129.107.34"
+    }
+  ],
+  "warnings": []
+}
