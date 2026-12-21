@@ -1,0 +1,120 @@
+"""Serial native HCCL and physical TileXR runs with persistent full-rank evidence."""
+from connection import *
+from control_fanout import fanout
+import base64, hashlib, math, statistics, sys
+network=json.loads((evidence/'runtime-network.json').read_text())
+mpi=(evidence/'mpi-command.txt').read_text()
+case_root=evidence/'cases';case_root.mkdir(exist_ok=True)
+build=base+'/physicalfix/off'
+
+def call(command,timeout,label):
+    p=cloud(0,command,timeout=timeout)
+    (case_root/(label+'.out')).write_bytes(p.stdout)
+    (case_root/(label+'.err')).write_bytes(p.stderr)
+    return p
+
+def collect(outdir,label):
+    code="from pathlib import Path;import json,shutil;d=Path("+repr(outdir)+");target=Path("+repr(shared+'/nodes/worker-')+")+str(INDEX)"
+    # Each worker writes only its own SFS subtree; input logs remain node-local.
+    common=r'''from pathlib import Path
+import json,os,shutil
+index=os.environ.get('MA_CURRENT_INSTANCE_NAME','').rsplit('worker-',1)[-1]
+assert index.isdigit() and int(index)<8
+out=Path(OUT);target=Path(SHARED)/'nodes'/('worker-'+index)/'logs'/LABEL
+target.mkdir(parents=True,exist_ok=True)
+rows=[]
+for p in sorted(out.glob('rank*.log')):
+ shutil.copy2(p,target/p.name);rows.append(dict(name=p.name,text=p.read_text(errors='replace')))
+print('__G64_LOGS__'+json.dumps(rows))'''.replace('OUT',repr(outdir)).replace('SHARED',repr(shared)).replace('LABEL',repr(label))
+    saved=fanout(shlex.join(['python3','-c',common]),timeout=90,label=label+'-collect')
+    rows=[];dest=case_root/label;dest.mkdir(exist_ok=True)
+    for item in saved:
+        subset=json.loads(base64.b64decode(item['stdout']).decode().rsplit('__G64_LOGS__',1)[1])
+        for row in subset:
+            assert re.fullmatch(r'rank\d+\.log',row['name'])
+            (dest/row['name']).write_text(row['text'])
+        rows+=subset
+    assert len(rows)==64 and len({r['name'] for r in rows})==64
+    return '\n'.join(r['text'] for r in rows)
+
+def finish(label,result,valid):
+    result['status']='PASS' if valid else 'FAIL'
+    payload=json.dumps(result,indent=2)
+    (case_root/(label+'-summary.json')).write_text(payload)
+    p=cloud(0,'mkdir -p '+shared+'/summary; cat > '+shared+'/summary/'+label+'.json',payload.encode())
+    assert p.returncode==0,'summary persistence failed'
+    print(json.dumps(result),flush=True)
+    if not valid:raise SystemExit(2)
+
+def qualification():
+    prior=evidence/'qualification.json'
+    if prior.exists():
+        assert json.loads(prior.read_text())['status']=='PASS';return
+    label='official-hccl-aicpu'
+    outdir=base+'/results/'+label
+    p=call('set -e; test ! -e '+outdir+'; test ! -e '+base+'/hccl-test; cp -a /usr/local/Ascend/cann-9.2.2/tools/hccl_test '+base+'/hccl-test; cd '+base+'/hccl-test; export LD_LIBRARY_PATH=/usr/local/openmpi/lib:/usr/local/Ascend/cann-9.2.2/aarch64-linux/lib64:${LD_LIBRARY_PATH:-}; make -j8 MPI_HOME=/usr/local/openmpi ASCEND_DIR=/usr/local/Ascend/cann-9.2.2/aarch64-linux alltoall_test > '+base+'/hccl-test-build.log 2>&1',300,label+'-build')
+    assert p.returncode==0,'official HCCL build/precondition failed; inspect logs'
+    p=call('python3 -c '+shlex.quote("import base64;print('__BINARY__'+base64.b64encode(open("+repr(base+'/hccl-test/bin/alltoall_test')+",'rb').read()).decode())"),60,label+'-binary')
+    assert p.returncode==0
+    binary=base64.b64decode(p.stdout.rsplit(b'__BINARY__',1)[1])
+    fanout('cat > '+base+'/hccl-alltoall; chmod 700 '+base+'/hccl-alltoall',binary,label=label+'-deploy')
+    env={'HCCL_SOCKET_IFNAME':network['nic'],'HCCL_OP_EXPANSION_MODE':'AI_CPU','HCCL_CONNECT_TIMEOUT':'120','HCCL_WHITELIST_DISABLE':'1'}
+    command='timeout 300 '+mpi+' '+exports(env)+' '+base+'/rank_runner.sh '+outdir+' '+build+'/install/lib '+base+'/hccl-alltoall -a aicpu_ts -b 1G -e 1G -n 5 -w 2 -c 2 -p 8 -d int32'
+    (case_root/(label+'-command.txt')).write_text(command)
+    p=call(command,330,label+'-run');text=collect(outdir,label)
+    exits=re.findall(r'RUNNER_EXIT rank=(\d+) code=(\d+)',text)
+    valid=p.returncode==0 and len(exits)==64 and {int(r) for r,c in exits}==set(range(64)) and all(c=='0' for r,c in exits)
+    successes=[l.strip() for l in text.splitlines() if '1073741824' in l and 'success' in l]
+    valid=valid and bool(successes)
+    result=dict(label=label,returncode=p.returncode,rank_count=len(exits),binary_sha256=hashlib.sha256(binary).hexdigest(),results=successes,output_directory=outdir)
+    finish(label,result,valid)
+    prior.write_text(json.dumps(dict(status='PASS',job=job,result=result),indent=2))
+
+def exports(env):return ' '.join('-x '+shlex.quote(k+'='+str(v)) for k,v in env.items())
+
+def run(case):
+    label=case['label'];assert re.fullmatch('[a-zA-Z0-9_.-]+',label)
+    backend=case.get('backend','tilexr');mode=case.get('mode','perf')
+    assert backend in ['hccl','tilexr'] and mode in ['check','perf']
+    assert case.get('interleave',0)==0 and case.get('no_credit',1)==1
+    outdir=base+'/results/'+label
+    fanout('test ! -e '+outdir+'; mkdir -p '+outdir,label=label+'-prepare')
+    env={'HCCL_SOCKET_IFNAME':network['nic'],'HCCL_OP_EXPANSION_MODE':'AI_CPU','HCCL_CONNECT_TIMEOUT':'120','HCCL_WHITELIST_DISABLE':'1'}
+    if backend=='tilexr':env.update(TILEXR_COMM_ID=network['rank0_ip']+':29600',TILEXR_ENABLE_CREDIT_IPC='1',TILEXR_ENABLE_SDMA='1',TILEXR_UDMA_SHARED_QP_COUNT='39',TILEXR_A5_NO_CREDIT='1',TILEXR_A5_INTERLEAVE='0',TILEXR_A5_OVERLAP_COPY='1',TILEXR_A5_PRIMARY_1024='768',VERIFY_REQUIRE_CHECK='1')
+    keys={'scan_plan':'VERIFY_SCAN_PLAN','batches':'VERIFY_BATCHES','iterations':'VERIFY_ITERS','gap_us':'VERIFY_CLOCK_GAP_US','first_gap_us':'VERIFY_CLOCK_FIRST_GAP_US','magic_skip':'VERIFY_MAGIC_SKIP','send_window':'TILEXR_A5_SEND_WINDOW'}
+    for key,name in keys.items():
+        if key in case:env[name]=str(case[key])
+    if backend=='hccl':assert not any(k.startswith('TILEXR_') for k in env)
+    rounds=case.get('rounds',12);slots=case.get('window',4)
+    command='timeout '+str(case.get('timeout',900))+' '+mpi+' '+exports(env)+' '+base+'/rank_runner.sh '+outdir+' '+build+'/install/lib '+build+'/alltoall_verify '+backend+' '+mode+' 1073741824 '+str(rounds)+' '+str(slots)+' '+str(case.get('delay_rank',-1))+' '+str(case.get('delay_ms',20))
+    (case_root/(label+'-command.txt')).write_text(command)
+    (case_root/(label+'-config.json')).write_text(json.dumps(dict(revision='287edf058f2941e56022a435a21b49ecc74e188d',case=case,env=env,job=job),indent=2))
+    p=call(command,case.get('timeout',900)+30,label+'-run');text=collect(outdir,label)
+    passes=re.findall(r'PASS rank=(\d+) backend='+backend+' mode='+mode,text)
+    exits=re.findall(r'RUNNER_EXIT rank=(\d+) code=(\d+)',text)
+    failures=[l[:400] for l in text.splitlines() if re.search(r'FAIL |MISMATCH|A5 Grouped error|cleanup incomplete|timed? ?out',l,re.I)]
+    valid=p.returncode==0 and len(passes)==64 and set(map(int,passes))==set(range(64)) and len(exits)==64 and all(c=='0' for r,c in exits) and not failures
+    checks=re.findall(r'CHECK rank=(\d+) iteration=(\d+) bytes=1073741824 errors=0',text)
+    result=dict(case=case,returncode=p.returncode,pass_rank_count=len(passes),failure_excerpt=failures[:8],output_directory=outdir,green_logs=str(case_root/label))
+    if mode=='check':
+        valid=valid and len(checks)==64*rounds and {(int(r),int(b)) for r,b in checks}=={(r,b) for r in range(64) for b in range(rounds)}
+        result['validated_rounds_per_rank']=rounds if valid else 0
+    else:
+        plans=case.get('scan_plan','single').split(';');batches=case.get('batches',7);count=len(plans)*batches
+        samples=re.findall(r'SAMPLE rank=(\d+) backend='+backend+r' batch=(\d+) event_us=([\d.e+\-]+) wall_us=([\d.e+\-]+)',text)
+        valid=valid and len(samples)==64*count and {(int(r),int(b)) for r,b,e,w in samples}=={(r,b) for r in range(64) for b in range(count)}
+        valid=valid and len(checks)==128*count and {(int(r),int(b)) for r,b in checks}=={(r,b) for r in range(64) for i in range(count) for b in [i,i+1000]}
+        groups=[]
+        if len(samples)==64*count:
+            for i,plan in enumerate(plans):
+                event=[max(float(e) for r,b,e,w in samples if int(b)==j) for j in range(i*batches,(i+1)*batches)]
+                wall=[max(float(w) for r,b,e,w in samples if int(b)==j) for j in range(i*batches,(i+1)*batches)]
+                valid=valid and all(math.isfinite(x) and x>0 for x in event+wall)
+                groups.append(dict(plan=plan,max_rank_event_us=event,max_rank_wall_us=wall,steady_wall_us=statistics.median(wall[-min(4,batches):])))
+        result['timing']=groups
+        result['initial_wait_samples']=len(re.findall(r'INITIAL_PACING rank=',text))
+        result['clock_model_count']=len(re.findall(r'CLOCK_MODEL rank=',text))
+    finish(label,result,valid)
+
+qualification()
+for case in args['cases']:run(case)
