@@ -1,11 +1,17 @@
 # Copyright (c) 2026 TileXR Project.
 # 从固定SHA归档原版和候选，独立完整构建；只使用专属目录，不运行NPU算子。
 from connection import *
-import argparse,json,hashlib,tarfile,io,concurrent.futures,base64,re
+import argparse,json,hashlib,tarfile,io,concurrent.futures,base64,re,time
 p=argparse.ArgumentParser();p.add_argument('--args-file',type=Path,required=True);args=json.loads(p.parse_args().args_file.read_text())
 scripts=base+'/scripts-'+args.get('tag','default')
 def call(i,cmd,data=None,timeout=120,label='stage'):
- p=cloud(i,cmd,data,timeout);(evidence/(label+'-'+str(i)+'.out')).write_bytes(p.stdout);(evidence/(label+'-'+str(i)+'.err')).write_bytes(p.stderr)
+ for attempt in range(3):
+  p=cloud(i,cmd,data,timeout)
+  (evidence/(label+'-'+str(i)+'-attempt'+str(attempt)+'.out')).write_bytes(p.stdout);(evidence/(label+'-'+str(i)+'-attempt'+str(attempt)+'.err')).write_bytes(p.stderr)
+  if p.returncode!=255 or label not in ['runner','hostfile','sshconfig','shared-metadata']:break
+  if any(t in p.stderr for t in [b'HOST IDENTIFICATION HAS CHANGED',b'Host key verification failed']):break
+  time.sleep(1)
+ (evidence/(label+'-'+str(i)+'.out')).write_bytes(p.stdout);(evidence/(label+'-'+str(i)+'.err')).write_bytes(p.stderr)
  assert p.returncode==0,label+' failed node '+str(i)+' code '+str(p.returncode)
  return p.stdout
 runner='''#!/usr/bin/env bash
