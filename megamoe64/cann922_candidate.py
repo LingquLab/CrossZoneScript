@@ -109,6 +109,16 @@ def main():
     transfer_source.MANIFEST_SHA=MANIFEST_SHA
     transfer_source.EXPECTED_FILES=432
     logs=Path.cwd()/'cann922-candidate';logs.mkdir(exist_ok=True)
+    ssh=Path(os.environ.get('SystemRoot','C:/Windows'))/'System32/OpenSSH/ssh.exe'
+    gateway=[str(ssh),'-o','BatchMode=yes','-o','IdentitiesOnly=yes','-o','ConnectTimeout=10','-o','StrictHostKeyChecking=accept-new','-i','C:/Users/d00943142/.ssh/public_huabei3_fp8.pem','-p','31139','root@csbjupyter.siye.cn-north-12g.console-his.huaweicloud.com']
+    try:
+        probe=subprocess.run(gateway+['hostname'],input='',capture_output=True,text=True,timeout=25)
+        if probe.returncode or 'hyperinstance-fkkcr-00008' not in probe.stdout.splitlines():
+            print(json.dumps({'status':'BLOCKED','stage':'gateway_ssh','ssh_exit':probe.returncode,'error':probe.stderr[-250:],'npu_started':False}),file=sys.stderr)
+            return 1
+    except subprocess.TimeoutExpired:
+        print(json.dumps({'status':'BLOCKED','stage':'gateway_ssh','error':'SSH hostname command timed out after 25s','npu_started':False}),file=sys.stderr)
+        return 1
     env=dict(os.environ,GIT_TERMINAL_PROMPT='0',GCM_INTERACTIVE='Never')
     with tempfile.TemporaryDirectory(prefix='cann922-merge-') as tmp:
         repo=Path(tmp)/'repo'
@@ -116,9 +126,12 @@ def main():
             with (logs/f'git-{index}.log').open('wb') as out:p=subprocess.run(cmd,env=env,stdout=out,stderr=subprocess.STDOUT,timeout=160)
             assert p.returncode==0,'Windows candidate fetch failed; see saved log'
         archive=Path(tmp)/'candidate.tar';transfer_source.canonical_archive(repo,archive,env)
-        ssh=Path(os.environ.get('SystemRoot','C:/Windows'))/'System32/OpenSSH/ssh.exe'
-        args=[str(ssh),'-o','BatchMode=yes','-o','IdentitiesOnly=yes','-o','ConnectTimeout=10','-o','StrictHostKeyChecking=accept-new','-i','C:/Users/d00943142/.ssh/public_huabei3_fp8.pem','-p','31139','root@csbjupyter.siye.cn-north-12g.console-his.huaweicloud.com','python3 -c '+shlex.quote(REMOTE)]
-        with archive.open('rb') as data:p=subprocess.run(args,stdin=data,capture_output=True,text=True,timeout=1350)
+        args=gateway+['python3 -c '+shlex.quote(REMOTE)]
+        try:
+            with archive.open('rb') as data:p=subprocess.run(args,stdin=data,capture_output=True,text=True,timeout=1350)
+        except subprocess.TimeoutExpired:
+            print(json.dumps({'status':'UNKNOWN','stage':'candidate_compile','error':'SSH remote deadline reached; inspect retained build evidence','npu_started':False}),file=sys.stderr)
+            return 1
         (logs/'stdout.log').write_text(p.stdout,encoding='utf-8');(logs/'stderr.log').write_text(p.stderr,encoding='utf-8')
         for line in p.stdout.splitlines():
             if line.startswith('{'):
