@@ -27,15 +27,18 @@ code=$?
 printf 'RUNNER_EXIT rank=%s code=%s\\n' "$rank" "$code"
 exit "$code"
 '''
-fanout('mkdir -p '+scripts+'; cat > '+base+'/rank_runner.sh; chmod 700 '+base+'/rank_runner.sh', runner.encode(), label='runner')
-call(0,'mkdir -p '+shared+'/summary; printf %s '+shlex.quote(json.dumps(info))+' > '+shared+'/job_meta.json',label='shared-metadata')
-hostfile=''.join(h+' slots=8\n' for h in hosts);cfg=''.join('Host '+host+'\n  Port '+str(port)+'\n' for host,port in zip(hosts,ports))+'Host *\n  BatchMode yes\n  StrictHostKeyChecking yes\n'
-call(0,'cat > '+base+'/hostfile',hostfile.encode(),label='hostfile');call(0,'cat > '+base+'/ssh_config',cfg.encode(),label='sshconfig')
-nic=args['nic'];assert re.fullmatch('[A-Za-z0-9_.:-]+',nic)
-mpi='mpirun --allow-run-as-root --prefix /usr/local/openmpi --mca plm_rsh_agent ssh --mca plm_rsh_args '+shlex.quote('-F '+base+'/ssh_config')+' --mca plm_rsh_no_tree_spawn 1 --mca routed direct --mca oob_tcp_if_include '+nic+' --mca btl_tcp_if_include '+nic+' --mca btl self,vader,tcp --bind-to none --map-by ppr:8:node --hostfile '+base+'/hostfile -n 64'
-out=call(0,'timeout 45 '+mpi+' hostname',timeout=65,label='mpi64').decode(errors='replace');reported=[line.strip() for line in out.splitlines() if line.strip() in set(names)]
-assert len(reported)==64 and all(reported.count(n)==8 for n in names)
-(evidence/'mpi-command.txt').write_text(mpi);print(json.dumps({'MPI64':'PASS','distribution':{n:reported.count(n) for n in names}}),flush=True)
+if not args.get('reuse_setup',False):
+ fanout('mkdir -p '+scripts+'; cat > '+base+'/rank_runner.sh; chmod 700 '+base+'/rank_runner.sh', runner.encode(), label='runner')
+ call(0,'mkdir -p '+shared+'/summary; printf %s '+shlex.quote(json.dumps(info))+' > '+shared+'/job_meta.json',label='shared-metadata')
+ hostfile=''.join(h+' slots=8\n' for h in hosts);cfg=''.join('Host '+host+'\n  Port '+str(port)+'\n' for host,port in zip(hosts,ports))+'Host *\n  BatchMode yes\n  StrictHostKeyChecking yes\n'
+ call(0,'cat > '+base+'/hostfile',hostfile.encode(),label='hostfile');call(0,'cat > '+base+'/ssh_config',cfg.encode(),label='sshconfig')
+ nic=args['nic'];assert re.fullmatch('[A-Za-z0-9_.:-]+',nic)
+ mpi='mpirun --allow-run-as-root --prefix /usr/local/openmpi --mca plm_rsh_agent ssh --mca plm_rsh_args '+shlex.quote('-F '+base+'/ssh_config')+' --mca plm_rsh_no_tree_spawn 1 --mca routed direct --mca oob_tcp_if_include '+nic+' --mca btl_tcp_if_include '+nic+' --mca btl self,vader,tcp --bind-to none --map-by ppr:8:node --hostfile '+base+'/hostfile -n 64'
+ out=call(0,'timeout 45 '+mpi+' hostname',timeout=65,label='mpi64').decode(errors='replace');reported=[line.strip() for line in out.splitlines() if line.strip() in set(names)]
+ assert len(reported)==64 and all(reported.count(n)==8 for n in names)
+ (evidence/'mpi-command.txt').write_text(mpi);print(json.dumps({'MPI64':'PASS','distribution':{n:reported.count(n) for n in names}}),flush=True)
+else:
+ assert (evidence/'mpi-command.txt').is_file() and (evidence/'health.json').is_file() and (evidence/'runtime-network.json').is_file(), 'missing verified setup evidence'
 resources=io.BytesIO()
 with tarfile.open(fileobj=resources,mode='w:gz') as t:
  for name in ['build.sh','alltoall_verify.cpp','clock_pacing.h']:t.add(Path(__file__).parent/name,arcname=name)
@@ -76,3 +79,6 @@ for name,revision in args['versions'].items():
   assert all(row==rows[0] for row in rows)
   call(0,'mkdir -p '+shared+'/repos/'+name+'; cp '+remote+'/build-'+profile.lower()+'.log '+shared+'/summary/; cp '+build+'/artifact-sha256.txt '+shared+'/summary/'+name+'-'+profile+'-artifact-sha256.txt; cp -a '+build+'/install '+shared+'/repos/'+name+'/',label='persist-artifacts')
   print(json.dumps({'shared':shared,'revision':revision,'build':build,'profiling':profile,'deployed_nodes':8,'package_sha256':sha,'identities':rows[0]}),flush=True)
+
+  if profile=='OFF' and len(args['versions'])==1:
+   (evidence/'active-build.json').write_text(json.dumps(dict(build=build,source=remote+'/source',revision=revision),indent=2))

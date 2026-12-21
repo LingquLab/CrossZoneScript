@@ -5,7 +5,8 @@ import base64, hashlib, math, statistics, sys, time
 network=json.loads((evidence/'runtime-network.json').read_text())
 mpi=(evidence/'mpi-command.txt').read_text()
 case_root=evidence/'cases';case_root.mkdir(exist_ok=True)
-build=base+'/physicalfix/off'
+active=json.loads((evidence/'active-build.json').read_text());assert active['revision']=='287edf058f2941e56022a435a21b49ecc74e188d'
+build=active['build'];assert build.startswith(base+'/')
 
 def call(command,timeout,label):
     p=cloud(0,command,timeout=timeout)
