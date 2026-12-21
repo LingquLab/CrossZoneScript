@@ -3,16 +3,18 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 
 REMOTE = r'''
-import datetime,hashlib,json,os,pathlib,shutil,signal,subprocess,time
+import datetime,hashlib,json,os,pathlib,re,shutil,signal,subprocess,time
 JOB='ma-job-4a055577-8d4d-4c2e-a34c-d063605b2f9b'
 REV='99f2e41e0439eecb7b4f7ccb4c7f0d06afbf9b8b'
+ATTEMPT=3
 assert os.environ.get('MA_JOB_NAME')==JOB and os.environ.get('VC_TASK_INDEX')=='0'
 root=pathlib.Path('/tmp/tilexr/hapi-dhp')/JOB
 run=pathlib.Path('/mnt/sfsturbo/tilexr/workspaces/hapi-dhp/runs/20261221_174718_'+JOB)
 resultdir=run/'nodes/worker-0/results';resultdir.mkdir(parents=True,exist_ok=True)
-logdir=root/'build-logs-attempt2';logdir.mkdir(parents=True,exist_ok=True)
+logdir=root/('build-logs-attempt'+str(ATTEMPT));logdir.mkdir(parents=True,exist_ok=True)
 sdk=root/'cann-9.3.0-beta.2-portable'
 components=root/'pkg_unpack/cann930-inspection/components'
 source=pathlib.Path('/mnt/sfsturbo/tilexr/workspaces/hapi-dhp/repos/DeepGEMM-Ascend-99f2e41')
@@ -20,7 +22,7 @@ tilexr=pathlib.Path('/mnt/sfsturbo/tilexr/workspaces/hapi-dhp/installs/tilexr-sd
 build=root/'build/pooled_full5'
 if (resultdir/'build_result.json').is_file() and not (resultdir/'build_result_attempt1.json').exists():
     shutil.copy2(resultdir/'build_result.json',resultdir/'build_result_attempt1.json')
-report={'job':JOB,'revision':REV,'worker':0,'attempt':2,'source':str(source),'sdk':str(sdk),'build_dir':str(build),
+report={'job':JOB,'revision':REV,'worker':0,'attempt':ATTEMPT,'source':str(source),'sdk':str(sdk),'build_dir':str(build),
         'installer_executed':False,'npu_launched':False,'steps':[]}
 def sha(path):
     h=hashlib.sha256()
@@ -95,11 +97,15 @@ try:
         found=[p for p in (sdk/'aarch64-linux').rglob('asc_simd.h') if p.parent.name=='c_api' and p.is_file()]
         assert found and len({sha(p) for p in found})==1, 'Cannot identify an unambiguous 9.3 asc_simd header'
         matching=[found[0].parent.parent]
-    headers=[str(matching[0]),str(sdk/'include')]
+    implementation_root=matching[0].parent
+    assert (implementation_root/'impl/utils/common_types.h').is_file(), '9.3 devkit implementation header is absent from the expected asc root'
+    headers=[str(matching[0]),str(implementation_root),str(sdk/'include')]
     env['CPATH']=':'.join(headers+([env['CPATH']] if env.get('CPATH') else []))
     env['CPLUS_INCLUDE_PATH']=':'.join(headers+([env['CPLUS_INCLUDE_PATH']] if env.get('CPLUS_INCLUDE_PATH') else []))
     report['header_search_paths']=headers
-    (root/'build-env.json').write_text(json.dumps({k:env[k] for k in ['ASCEND_HOME_PATH','ASCEND_OPP_PATH','TILEXR_PREFIX','CXX','LD_LIBRARY_PATH','PATH','CPATH','CPLUS_INCLUDE_PATH','PYTHONPYCACHEPREFIX','ASCEND_CACHE_PATH','COMBINE_WQE_BATCH','COMBINE_R3','COMBINE_M2']},indent=2)+'\n')
+    selected_env={k:env[k] for k in ['ASCEND_HOME_PATH','ASCEND_OPP_PATH','TILEXR_PREFIX','CXX','LD_LIBRARY_PATH','PATH','CPATH','CPLUS_INCLUDE_PATH','PYTHONPYCACHEPREFIX','ASCEND_CACHE_PATH','COMBINE_WQE_BATCH','COMBINE_R3','COMBINE_M2']}
+    (root/'build-env.json').write_text(json.dumps(selected_env,indent=2)+'\n')
+    (root/('build-env-attempt'+str(ATTEMPT)+'.json')).write_text(json.dumps(selected_env,indent=2)+'\n')
     for label,argv in [('bisheng_version',[str(sdk/'bin/bisheng'),'--version']),('linker_version',[str(sdk/'bin/ld.lld'),'--version']),('runtime_ldd',['ldd',str(sdk/'lib64/libascendcl.so')])]:
         code,log=command(label,argv,env,20)
         assert code==0, label+' failed'
@@ -118,11 +124,16 @@ try:
     report['status']='COMPILE_PASS'
 except Exception as exc:
     report.update(status='COMPILE_FAILED',error_type=type(exc).__name__,error=str(exc)[:350])
+    report['compiler_errors']=[]
+    for step in report['steps']:
+        if step.get('exit')!=0:
+            text=pathlib.Path(step['log']).read_text(errors='replace')
+            report['compiler_errors']=[s[:250] for s in text.splitlines() if re.search(r'(?i)(fatal error:|error:|undefined reference|not found|unsupported|unrecognized)',s)][:4]
 finally:
     (resultdir/'build_result.json').write_text(json.dumps(report,indent=2)+'\n')
-    (resultdir/'build_result_attempt2.json').write_text(json.dumps(report,indent=2)+'\n')
+    (resultdir/('build_result_attempt'+str(ATTEMPT)+'.json')).write_text(json.dumps(report,indent=2)+'\n')
     sharedlogs=run/'nodes/worker-0/logs';sharedlogs.mkdir(parents=True,exist_ok=True)
-    for log in logdir.glob('*.log'):shutil.copy2(log,sharedlogs/('attempt2-'+log.name))
+    for log in logdir.glob('*.log'):shutil.copy2(log,sharedlogs/('attempt'+str(ATTEMPT)+'-'+log.name))
 print(json.dumps(report,separators=(',',':')))
 raise SystemExit(0 if report.get('status')=='COMPILE_PASS' else 1)
 '''
@@ -138,7 +149,14 @@ def main():
     (folder/'stdout.log').write_text(p.stdout,encoding='utf-8');(folder/'stderr.log').write_text(p.stderr,encoding='utf-8')
     print(json.dumps({'ssh_exit':p.returncode,'error':p.stderr[:300]}))
     for line in p.stdout.splitlines():
-        if line.startswith('{'):print(line)
+        if line.startswith('{'):
+            print(line)
+            if p.returncode:
+                try:
+                    report=json.loads(line)
+                    brief={k:report[k] for k in ['status','attempt','error','compiler_errors'] if k in report}
+                    print(json.dumps(brief,separators=(',',':')),file=sys.stderr)
+                except ValueError:pass
     return p.returncode
 
 
