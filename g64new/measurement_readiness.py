@@ -12,7 +12,8 @@ result['old_listener']=[line for line in lines if ':29661 ' in line]
 p=Path('/proc/1251718/cmdline')
 if p.exists():
  fields=p.read_bytes().split(b'\0')
- result['observed_listener_process']=dict(pid=1251718,executable=fields[0].decode(errors='replace'),arguments=[f.decode(errors='replace') for f in fields[1:4]])
+ if Path(fields[0].decode(errors='replace')).name=='alltoall_verify':
+  result['observed_listener_process']=dict(pid=1251718,executable=fields[0].decode(errors='replace'),arguments=[f.decode(errors='replace') for f in fields[1:4]])
 print('__READINESS__'+json.dumps(result))
 '''
 rows=fanout(shlex.join(['python3','-c',code]),timeout=25,label='segment-resume-readiness')
