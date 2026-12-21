@@ -53,21 +53,29 @@ def qualification():
         assert json.loads(prior.read_text())['status']=='PASS';return
     label='official-hccl-aicpu'
     outdir=base+'/results/'+label
-    p=call('set -e; test ! -e '+outdir+'; test ! -e '+base+'/hccl-test; cp -a /usr/local/Ascend/cann-9.2.2/tools/hccl_test '+base+'/hccl-test; cd '+base+'/hccl-test; export LD_LIBRARY_PATH=/usr/local/openmpi/lib:/usr/local/Ascend/cann-9.2.2/aarch64-linux/lib64:${LD_LIBRARY_PATH:-}; make -j8 MPI_HOME=/usr/local/openmpi ASCEND_DIR=/usr/local/Ascend/cann-9.2.2/aarch64-linux alltoall_test > '+base+'/hccl-test-build.log 2>&1',300,label+'-build')
-    assert p.returncode==0,'official HCCL build/precondition failed; inspect logs'
-    p=call('python3 -c '+shlex.quote("import base64;print('__BINARY__'+base64.b64encode(open("+repr(base+'/hccl-test/bin/alltoall_test')+",'rb').read()).decode())"),60,label+'-binary')
-    assert p.returncode==0
-    binary=base64.b64decode(p.stdout.rsplit(b'__BINARY__',1)[1])
-    fanout('cat > '+base+'/hccl-alltoall; chmod 700 '+base+'/hccl-alltoall',binary,label=label+'-deploy')
-    env={'HCCL_SOCKET_IFNAME':network['nic'],'HCCL_OP_EXPANSION_MODE':'AI_CPU','HCCL_CONNECT_TIMEOUT':'120','HCCL_WHITELIST_DISABLE':'1'}
-    command='timeout 300 '+mpi+' '+exports(env)+' '+base+'/rank_runner.sh '+outdir+' '+build+'/install/lib '+base+'/hccl-alltoall -a aicpu_ts -b 1G -e 1G -n 5 -w 2 -c 2 -p 8 -d int32'
-    (case_root/(label+'-command.txt')).write_text(command)
-    p=call(command,330,label+'-run');text=collect(outdir,label)
+    reused=bool(args.get('reuse_existing_qualification',False))
+    if reused:
+        expected='533f2a43c1c37e5357731881effa10128d7fa331f4a443ae7228705bb515666d'
+        p=call('sha256sum '+base+'/hccl-alltoall',30,label+'-existing-binary')
+        assert p.returncode==0 and p.stdout.decode().splitlines()[-1].split()[0]==expected, 'existing official binary identity mismatch'
+        # Existing launch receipt is unavailable: prove per-rank completion from logs.
+        binary=b'';text=collect(outdir,label)
+    else:
+        p=call('set -e; test ! -e '+outdir+'; test ! -e '+base+'/hccl-test; cp -a /usr/local/Ascend/cann-9.2.2/tools/hccl_test '+base+'/hccl-test; cd '+base+'/hccl-test; export LD_LIBRARY_PATH=/usr/local/openmpi/lib:/usr/local/Ascend/cann-9.2.2/aarch64-linux/lib64:${LD_LIBRARY_PATH:-}; make -j8 MPI_HOME=/usr/local/openmpi ASCEND_DIR=/usr/local/Ascend/cann-9.2.2/aarch64-linux alltoall_test > '+base+'/hccl-test-build.log 2>&1',300,label+'-build')
+        assert p.returncode==0,'official HCCL build/precondition failed; inspect logs'
+        p=call('python3 -c '+shlex.quote("import base64;print('__BINARY__'+base64.b64encode(open("+repr(base+'/hccl-test/bin/alltoall_test')+",'rb').read()).decode())"),60,label+'-binary')
+        assert p.returncode==0
+        binary=base64.b64decode(p.stdout.rsplit(b'__BINARY__',1)[1])
+        fanout('cat > '+base+'/hccl-alltoall; chmod 700 '+base+'/hccl-alltoall',binary,label=label+'-deploy')
+        env={'HCCL_SOCKET_IFNAME':network['nic'],'HCCL_OP_EXPANSION_MODE':'AI_CPU','HCCL_CONNECT_TIMEOUT':'120','HCCL_WHITELIST_DISABLE':'1'}
+        command='timeout 300 '+mpi+' '+exports(env)+' '+base+'/rank_runner.sh '+outdir+' '+build+'/install/lib '+base+'/hccl-alltoall -a aicpu_ts -b 1G -e 1G -n 5 -w 2 -c 2 -p 8 -d int32'
+        (case_root/(label+'-command.txt')).write_text(command)
+        p=call(command,330,label+'-run');text=collect(outdir,label)
     exits=re.findall(r'RUNNER_EXIT rank=(\d+) code=(\d+)',text)
     valid=p.returncode==0 and len(exits)==64 and {int(r) for r,c in exits}==set(range(64)) and all(c=='0' for r,c in exits)
     successes=[l.strip() for l in text.splitlines() if '1073741824' in l and 'success' in l]
     valid=valid and bool(successes)
-    result=dict(label=label,returncode=p.returncode,rank_count=len(exits),binary_sha256=hashlib.sha256(binary).hexdigest(),results=successes,output_directory=outdir)
+    result=dict(label=label,returncode=None if reused else p.returncode,rank_count=len(exits),binary_sha256=expected if reused else hashlib.sha256(binary).hexdigest(),results=successes,output_directory=outdir,reused_existing_logs=reused,launch_receipt_available=not reused)
     finish(label,result,valid)
     prior.write_text(json.dumps(dict(status='PASS',job=job,result=result),indent=2))
 
