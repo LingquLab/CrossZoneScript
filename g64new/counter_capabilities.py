@@ -38,4 +38,4 @@ result=[]
 for i,row in enumerate(rows):
  d=json.loads(base64.b64decode(row['stdout']).decode().rsplit('__COUNTERS__',1)[1]);d['node']=i;result.append(d)
 (evidence/'counter-capabilities.json').write_text(json.dumps(result,indent=2))
-print(json.dumps(dict(nodes=result,scope='Read-only inventory and raw snapshots, not a backend traffic comparison; NPU-port mapping, byte units, background and protocol overhead not established.')))
+print(json.dumps(dict(node0_help=result[0]['help'],nodes=[dict(node=d['node'],tools=d['tools'],interfaces=[dict(name=n['name'],speed_Mbps_reported=n['speed_Mbps_reported']) for n in d['links']],ib_counter_count=len(d['ib_counters'])) for d in result],scope='Read-only inventory and raw snapshots, not a backend traffic comparison; NPU-port mapping, byte units, background and protocol overhead not established.')))
