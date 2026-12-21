@@ -4,16 +4,18 @@ import json
 import re
 
 
-def collect_plain_node(root, run_root, node, expected_builds):
+def collect_plain_node(root, run_root, node, expected_builds, selected=None):
     import run_combine_variants as variants
     from combine_each_clock_analyze import read_clock_rank
     assert run_root.is_dir() and run_root.is_relative_to(variants.ROOT)
     report_path=run_root/('node'+str(node)+'.json')
     report=json.loads(report_path.read_text())
     assert report['node']==node and report['master']=='7.248.102.61'
-    assert list(report['phases'])==list(variants.VARIANTS)
+    names=list(variants.VARIANTS) if selected is None else [selected]
+    assert list(report['phases'])==names
     checks={}
-    for name,flags in variants.VARIANTS.items():
+    for name in names:
+        flags=variants.VARIANTS[name]
         phase=report['phases'][name];folder=variants.directory(name,False)
         expected={'variant':name,'flags':list(flags),'light':False,'hashes':variants.hashes(folder)}
         assert json.loads((folder/'variant.json').read_text())==expected
