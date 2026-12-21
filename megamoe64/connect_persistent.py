@@ -20,13 +20,23 @@ def safe_error(value):
 
 def main():
     log=Path.cwd()/'persistent-shell-check';log.mkdir(exist_ok=True)
+    env=dict(os.environ)
     if importlib.util.find_spec('paramiko') is None:
-        print(json.dumps({'status':'BLOCKED','reason':'Paramiko not installed in Bridge Python'}));return 0
+        deps=Path.cwd()/'pshell-deps'
+        deps.mkdir(exist_ok=True)
+        env['PYTHONPATH']=str(deps.resolve())+os.pathsep+env.get('PYTHONPATH','')
+        try:
+            with (log/'pip.log').open('wb') as out:
+                installed=subprocess.run([sys.executable,'-m','pip','install','--disable-pip-version-check','--target',str(deps),'--retries','1','--timeout','15','paramiko'],stdout=out,stderr=subprocess.STDOUT,timeout=120)
+            if installed.returncode:
+                print(json.dumps({'status':'BLOCKED','stage':'dependency_install','pip_exit':installed.returncode}));return 0
+        except subprocess.TimeoutExpired:
+            print(json.dumps({'status':'BLOCKED','stage':'dependency_install','error':'pip timeout'}));return 0
     cli=[sys.executable,str(Path(__file__).with_name('pshell.py'))]
     def run(label,args,timeout):
         start=time.monotonic()
         try:
-            p=subprocess.run(cli+args,capture_output=True,text=True,timeout=timeout)
+            p=subprocess.run(cli+args,capture_output=True,text=True,timeout=timeout,env=env)
             (log/(label+'.stdout')).write_text(p.stdout,encoding='utf-8')
             (log/(label+'.stderr')).write_text(p.stderr,encoding='utf-8')
             return p.returncode,p.stdout,p.stderr,round(time.monotonic()-start,2)
