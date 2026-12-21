@@ -13,6 +13,25 @@ EXPECTED = {'kernel/mem_local.cpp': '9bbc486aef0e5587209cf2637f081416ad2bf833339
 BINARY = {'mem_remote':'16ea2a0fe18edb91802f8881fec63bbb3084d048c347ef69e7d4b238221655ba',
           'mem_plan':'8001038b19d919dcd17316a0160cfb4863653e077affcfae9a6b2412e226afde',
           'ubx_mem_local.o':'5dc99ba76918e454da141c19cedfbf09ef1ced11fcfead0f1ba4bb4efda797c7'}
+# CSV 在 Windows Git archive 中可能改变行尾。只允许 CRLF/LF 等价，其他源文件继续按原字节核验。
+NORMALIZED_CSV = {'docs/plans/ep16-mem-clos-packet-cases.csv': '805c9966ff07a6978b4a308ac9100009ac630d98543de58b72a9b3a7085367f3', 'docs/plans/ep16-mem-local-cases.csv': '3b321453cd63f3b73c1276f1760bb62f2aa5d336d63a1d471d126c00fb621c67', 'docs/plans/ep16-mem-remote-cases.csv': 'cbd5a5fbecd55b98638ed19016fab2255830f6300bf0a53084f43935502bb013', 'docs/plans/ep16-mem-e5-multicard-cases.csv': '6551274dcd51b6384c1931d955e83f648122e48a982cdeb4a6504c38ee7bbf2d'}
+
+def verify_sources():
+    raw_csv={}
+    changed=[]
+    for path,digest in EXPECTED.items():
+        data=(source/path).read_bytes()
+        raw=hashlib.sha256(data).hexdigest()
+        if path in NORMALIZED_CSV:
+            raw_csv[path]=raw
+        if raw!=digest:
+            assert path in NORMALIZED_CSV and hashlib.sha256(data.replace(bytes([13,10]),bytes([10]))).hexdigest()==NORMALIZED_CSV[path], 'source mismatch '+path
+            changed.append(path)
+    report['csv_comparison']='CRLF normalized to LF only'
+    report['csv_eol_differences']=changed
+    report['raw_csv_hashes']=raw_csv
+    return len(EXPECTED)
+
 def occupancy():
     def probe(card):
         try:
@@ -32,8 +51,7 @@ report={'passed':False,'host':'90.90.93.79','revision':REVISION,'directory':str(
         'npu_workload_launched':False,'results':{}}
 phase='hash-check'
 try:
-    for path,digest in EXPECTED.items():
-        assert hashlib.sha256((source/path).read_bytes()).hexdigest()==digest,'source mismatch '+path
+    verify_sources()
     for path,digest in BINARY.items():
         assert hashlib.sha256((build/path).read_bytes()).hexdigest()==digest,'binary mismatch '+path
     report['source_hashes_verified']=len(EXPECTED)
@@ -89,8 +107,7 @@ try:
         if p.returncode:
             report['failure_tail']=[x[:300] for x in p.stderr.decode(errors='replace').splitlines()[-6:]]
         report['occupancy_after']=occupancy()
-    for path,digest in EXPECTED.items():
-        assert hashlib.sha256((source/path).read_bytes()).hexdigest()==digest,'source changed '+path
+    verify_sources()
 except Exception as exc:
     report['passed']=False
     report['error']=type(exc).__name__+': '+str(exc)
