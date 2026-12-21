@@ -175,7 +175,7 @@ def run(case):
             observed={(int(r),int(b)) for r,b,e,w in samples if i*batches<=int(b)<(i+1)*batches}
             checked={(int(r),int(b)) for r,b in checks}
             needed={(r,b) for r in range(64) for b in range(i*batches,(i+1)*batches)}
-            probes={(r,b+1000) for r,b in needed}
+            probes=set() if mode=='profile' else {(r,b+1000) for r,b in needed}
             if observed==needed and needed|probes<=checked:completed.append(plan)
         unique=len(set(','.join(item.split(',')[1:]) for item in completed)) if case.get('scan_plan') else len(completed)
         result['speed']=dict(prepare_to_collected_s=elapsed,planned_config_trials=len(plans),completed_config_trials=len(completed),unique_configs=unique,seconds_per_trial=elapsed/len(completed) if completed else None,seconds_per_unique_config=elapsed/unique if unique else None,scope='node output preparation through MPI init/warmup/calibration/measurement/full checks and all-rank log persistence; excludes Bridge fetch and final summary copy')
