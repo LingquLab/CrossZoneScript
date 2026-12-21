@@ -5,6 +5,7 @@ import argparse
 import contextlib
 import json
 import sys
+import uuid
 import combine_deploy_ep16 as deploy
 from i5_common import REVISION,PREFERRED_HOSTS,SDK_HASH,DESTINATION,MATRIX,PREPARED,prelude,remote_program
 from i5_parameters import SOURCE_MANIFEST_SHA256
@@ -72,9 +73,19 @@ def main():
     parser=argparse.ArgumentParser();parser.add_argument('--args-file',type=Path,required=True)
     args=json.loads(parser.parse_args().args_file.read_text(encoding='utf-8'))
     assert args['revision']==REVISION
+    archived=None
+    if args.get('resume_environment'):
+        previous=json.loads(PREPARED.read_text(encoding='utf-8'))
+        assert previous['revision']==REVISION and previous['status']=='BLOCKED','RECOVERY_BINDING'
+        assert previous['stage']=='ENVIRONMENT' and previous['npu_launched'] is False,'RECOVERY_EFFECTS_UNKNOWN'
+        assert previous['reason']=='FEWER_THAN_TWO_IDLE_READY_HOSTS' and not previous['hosts'] and not previous['nodes'],'RECOVERY_NOT_ENVIRONMENT_ONLY'
+        archived=PREPARED.with_name(PREPARED.stem+'-environment-'+uuid.uuid4().hex[:10]+'.json')
+        assert not archived.exists(),'RECOVERY_ARCHIVE_EXISTS'
+        PREPARED.rename(archived)
     assert not PREPARED.exists(),'PREPARATION_ALREADY_RECORDED_INSPECT_BEFORE_RETRY'
     result={'status':'BLOCKED','revision':REVISION,'candidate_hosts':PREFERRED_HOSTS,'hosts':[],'matrix':MATRIX,
         'destination':DESTINATION,'npu_launched':False,'stage':'ENVIRONMENT','environment':[],'nodes':[]}
+    if archived is not None:result['prior_environment_report']=str(archived)
     try:
         with ThreadPoolExecutor(max_workers=4) as pool:environments=list(pool.map(probe,PREFERRED_HOSTS))
         result['environment']=environments
