@@ -211,7 +211,12 @@ def run_one_case(case, hosts, host_env, port, domain, run_tag):
             '--cold-l2 ' + str(case['cold_l2']) + ' '
             '--timeout ' + str(case['timeout'])
         )
-        remote = shlex.join(['docker', 'exec', h_ctr, 'bash', '-c', inner])
+        remote = (
+            'if [ -f /etc/hccl_rootinfo.json ] && ! docker exec ' + shlex.quote(h_ctr) +
+            ' test -f /etc/hccl_rootinfo.json; then docker cp /etc/hccl_rootinfo.json ' +
+            shlex.quote(h_ctr) + ':/etc/hccl_rootinfo.json; fi && ' +
+            shlex.join(['docker', 'exec', h_ctr, 'bash', '-c', inner])
+        )
         p = subprocess.run(
             ssh_prefix(host, tty_disable=True) + [remote],
             stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=case['timeout'] + 90,

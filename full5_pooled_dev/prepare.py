@@ -120,7 +120,7 @@ if chk.returncode == 0:
         if os.path.exists(dev):
             cmd += ['--device', dev + ':' + dev]
     for path in ['/dev/ummu', '/dev/uburma', '/etc/hixlep', '/lib/route.conf', '/etc/hccn.conf',
-                 '/etc/ascend_install.info', '/usr/local/Ascend/driver', '/usr/local/dcmi',
+                 '/etc/hccl_rootinfo.json', '/etc/ascend_install.info', '/usr/local/Ascend/driver', '/usr/local/dcmi',
                  '/usr/bin/urma_admin', '/usr/local/sbin/npu-smi', '/usr/local/bin/npu-smi', '/share']:
         if os.path.exists(path):
             cmd += ['-v', path + ':' + path]
@@ -161,7 +161,7 @@ for img in cann_imgs[:4]:
         if os.path.exists(dev):
             cmd += ['--device', dev + ':' + dev]
     for path in ['/dev/ummu', '/dev/uburma', '/etc/hixlep', '/lib/route.conf', '/etc/hccn.conf',
-                 '/etc/ascend_install.info', '/usr/local/Ascend/driver', '/usr/local/dcmi',
+                 '/etc/hccl_rootinfo.json', '/etc/ascend_install.info', '/usr/local/Ascend/driver', '/usr/local/dcmi',
                  '/usr/bin/urma_admin', '/usr/local/sbin/npu-smi', '/usr/local/bin/npu-smi', '/share']:
         if os.path.exists(path):
             cmd += ['-v', path + ':' + path]
