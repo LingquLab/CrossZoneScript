@@ -114,7 +114,8 @@ for name,revision in args['versions'].items():
   call(0,'mkdir -p '+shared+'/repos/'+name+'; cp '+remote+'/build-'+profile.lower()+'.log '+shared+'/summary/'+name+'-build-'+profile.lower()+'.log; cp '+build+'/artifact-sha256.txt '+shared+'/summary/'+name+'-'+profile+'-artifact-sha256.txt; cp -a '+build+'/install '+shared+'/repos/'+name+'/',label='persist-artifacts')
   print(json.dumps({'shared':shared,'revision':revision,'build':build,'profiling':profile,'deployed_nodes':8,'package_sha256':sha,'identities':rows[0]}),flush=True)
 
+  record=json.dumps(dict(build=build,source=remote+'/source',revision=revision),indent=2)
+  (evidence/(name+'-'+profile.lower()+'-build.json')).write_text(record)
   if profile=='OFF' and len(args['versions'])==1:
-   record=json.dumps(dict(build=build,source=remote+'/source',revision=revision),indent=2)
    (evidence/(name+'-build.json')).write_text(record)
    if args.get('activate_build',True):(evidence/'active-build.json').write_text(record)
