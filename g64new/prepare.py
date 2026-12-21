@@ -39,31 +39,46 @@ if not args.get('reuse_setup',False):
  (evidence/'mpi-command.txt').write_text(mpi);print(json.dumps({'MPI64':'PASS','distribution':{n:reported.count(n) for n in names}}),flush=True)
 else:
  assert (evidence/'mpi-command.txt').is_file() and (evidence/'health.json').is_file() and (evidence/'runtime-network.json').is_file(), 'missing verified setup evidence'
-resources=io.BytesIO()
-with tarfile.open(fileobj=resources,mode='w:gz') as t:
- for name in ['build.sh','alltoall_verify.cpp','clock_pacing.h']:t.add(Path(__file__).parent/name,arcname=name)
-call(0,'tar xzf - -C '+scripts+'',resources.getvalue(),label='scripts')
+if not args.get('reuse_scripts',False):
+ resources=io.BytesIO()
+ with tarfile.open(fileobj=resources,mode='w:gz') as t:
+  for name in ['build.sh','alltoall_verify.cpp','clock_pacing.h']:t.add(Path(__file__).parent/name,arcname=name)
+ call(0,'tar xzf - -C '+scripts+'',resources.getvalue(),label='scripts')
 deps={'3rdparty/picojson':'25fc213cca61ea22b3c2e4db8def9927562ba5f7','3rdparty/spdlog':'d5275e3343c4dca4feb9fa772199181509f2a657'}
 for name,revision in args['versions'].items():
  assert re.fullmatch('[a-zA-Z0-9_-]+',name) and re.fullmatch('[0-9a-f]{40}',revision)
- src=evidence/'sources'/name;src.mkdir(parents=True,exist_ok=True);log=evidence/(name+'-git.log')
- def git(cmd):
-  with log.open('ab') as f:q=subprocess.run(cmd,cwd=src,stdout=f,stderr=f,timeout=240)
-  assert q.returncode==0,'source staging failed '+name
- if not (src/'.git').exists():git(['git','init']);git(['git','remote','add','origin','https://github.com/LingquLab/TileXR.git'])
- git(['git','fetch','--depth=1','origin',revision]);git(['git','checkout','--detach',revision]);git(['git','submodule','update','--init','--depth=1',*deps])
- assert subprocess.check_output(['git','rev-parse','HEAD'],cwd=src,text=True).strip()==revision
- package=evidence/(name+'.tgz');hashes={}
- with tarfile.open(package,'w:gz') as target:
-  for sub,sha,prefix in [('',revision,'source/'),*[(d,s,'source/'+d+'/') for d,s in deps.items()]]:
-   if sub:assert subprocess.check_output(['git','-C',str(src/sub),'rev-parse','HEAD'],text=True).strip()==sha
-   raw=subprocess.check_output(['git','-C',str(src/sub),'archive','--format=tar','--prefix='+prefix,sha])
-   with tarfile.open(fileobj=io.BytesIO(raw)) as t:
-    for m in t:
-     data=t.extractfile(m).read() if m.isfile() else None
-     if data is not None:hashes[m.name]=hashlib.sha256(data).hexdigest()
-     target.addfile(m,io.BytesIO(data) if data is not None else None)
-  data=json.dumps({'revision':revision,'dependencies':deps,'sha256':hashes}).encode();m=tarfile.TarInfo('source-identity.json');m.size=len(data);target.addfile(m,io.BytesIO(data))
+ if args.get('reuse_source_archive'):
+  origin=args['reuse_source_archive'];assert re.fullmatch('[a-zA-Z0-9_-]+',origin)
+  package=evidence/(origin+'.tgz');assert package.is_file(), 'verified source archive unavailable'
+  with tarfile.open(package,'r:gz') as archive:
+   identity=json.load(archive.extractfile('source-identity.json'))
+   assert identity['revision']==revision and identity['dependencies']==deps
+   names_in_archive=[m.name for m in archive.getmembers() if m.isfile()]
+   assert len(names_in_archive)==len(set(names_in_archive))
+   assert set(names_in_archive)==set(identity['sha256'])|{'source-identity.json'}
+   for member,digest in identity['sha256'].items():
+    assert member.startswith('source/') and '..' not in Path(member).parts
+    assert hashlib.sha256(archive.extractfile(member).read()).hexdigest()==digest, 'cached source checksum mismatch'
+  print(json.dumps(dict(reused_source_archive=origin,revision=revision,verified_files=len(identity['sha256']),archive_sha256=hashlib.sha256(package.read_bytes()).hexdigest())),flush=True)
+ else:
+  src=evidence/'sources'/name;src.mkdir(parents=True,exist_ok=True);log=evidence/(name+'-git.log')
+  def git(cmd):
+   with log.open('ab') as f:q=subprocess.run(cmd,cwd=src,stdout=f,stderr=f,timeout=240)
+   assert q.returncode==0,'source staging failed '+name
+  if not (src/'.git').exists():git(['git','init']);git(['git','remote','add','origin','https://github.com/LingquLab/TileXR.git'])
+  git(['git','fetch','--depth=1','origin',revision]);git(['git','checkout','--detach',revision]);git(['git','submodule','update','--init','--depth=1',*deps])
+  assert subprocess.check_output(['git','rev-parse','HEAD'],cwd=src,text=True).strip()==revision
+  package=evidence/(name+'.tgz');hashes={}
+  with tarfile.open(package,'w:gz') as target:
+   for sub,sha,prefix in [('',revision,'source/'),*[(d,s,'source/'+d+'/') for d,s in deps.items()]]:
+    if sub:assert subprocess.check_output(['git','-C',str(src/sub),'rev-parse','HEAD'],text=True).strip()==sha
+    raw=subprocess.check_output(['git','-C',str(src/sub),'archive','--format=tar','--prefix='+prefix,sha])
+    with tarfile.open(fileobj=io.BytesIO(raw)) as t:
+     for m in t:
+      data=t.extractfile(m).read() if m.isfile() else None
+      if data is not None:hashes[m.name]=hashlib.sha256(data).hexdigest()
+      target.addfile(m,io.BytesIO(data) if data is not None else None)
+   data=json.dumps({'revision':revision,'dependencies':deps,'sha256':hashes}).encode();m=tarfile.TarInfo('source-identity.json');m.size=len(data);target.addfile(m,io.BytesIO(data))
  remote=base+'/'+name
  call(0,'set -e; test ! -e '+remote+'; mkdir -p '+remote+'; tar xzf - -C '+remote,package.read_bytes(),timeout=180,label=name+'-source')
  for profile in args.get('profiles',['OFF','ON']):
