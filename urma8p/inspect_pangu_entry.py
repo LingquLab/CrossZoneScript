@@ -12,15 +12,20 @@ from pathlib import Path
 assert socket.gethostname()=='hyperinstance-q5fbm-00004','Environment identity changed'
 assert Path('/proc/sys/kernel/random/boot_id').read_text().strip()=='bc07163e-8f78-4e9f-98cc-e064de5c2183'
 q=subprocess.run(['npu-smi','info'],capture_output=True,text=True,timeout=20)
-roots=['/home/ma-user/modelarts/user-job-dir','/root','/home/ma-user/work']
+roots=[str(Path('/home/ma-user/modelarts/user-job-dir/clock').resolve()),'/root/ascend','/home/ma-user/work']
 entries=[];top={};seen=0;started=time.monotonic()
+import re
+init=Path('/root/train_ln_init.sh')
+lines=init.read_text(errors='replace').splitlines() if init.is_file() else []
+selected=[dict(line=i+1,text=l[:250]) for i,l in enumerate(lines) if l.strip() and not l.lstrip().startswith('#') and not re.search(r'token|secret|password|credential|private.key|access.key',l,re.I)][:7]
+print(json.dumps(dict(stage='training_init_inspection',path=str(init),relevant_lines=selected)))
 for base in roots:
  b=Path(base)
  if not b.is_dir():continue
  top[base]=sorted(x.name for x in b.iterdir() if not x.name.startswith('.'))[:60]
  for d,dirs,files in os.walk(base):
   depth=len(Path(d).relative_to(b).parts)
-  dirs[:]=[x for x in dirs if not x.startswith('.') and x not in ('anaconda3','site-packages','node_modules','checkpoints','logs','datasets','build','reference') and not x.startswith('urma8p-') and depth<5]
+  dirs[:]=[x for x in dirs if not x.startswith('.') and x not in ('modelarts-dev','anaconda3','site-packages','node_modules','checkpoints','logs','datasets','build','reference') and not x.startswith('urma8p-') and depth<5]
   for name in files:
    seen+=1
    if seen>30000 or time.monotonic()-started>25:dirs[:]=[];break
@@ -38,7 +43,7 @@ values=[]
 for line in r.stdout.splitlines():
  try:v=json.loads(line)
  except ValueError:continue
- if isinstance(v,dict) and v.get('stage')=='pangu_entry_discovery':values.append(v)
+ if isinstance(v,dict) and v.get('stage') in ('pangu_entry_discovery','training_init_inspection'):values.append(v)
 for v in values:print(json.dumps(v),flush=True)
 print(json.dumps(dict(stage='pangu_discovery_saved',ssh_exit=r.returncode,green_directory=str(out),error_excerpt=r.stderr[-700:] if r.returncode else '')),flush=True)
-assert r.returncode==0 and len(values)==1,'Discovery failed; inspect saved green evidence'
+assert r.returncode==0 and len(values)==2,'Discovery failed; inspect saved green evidence'
