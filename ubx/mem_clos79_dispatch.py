@@ -6,7 +6,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 
-REV = 'cf7c5d5'
+REV = 'cf7c5d58c7f629a791fafe205bfca4541d7b0f4e'
 HOST = 'root@90.90.93.79'
 work = Path(tempfile.mkdtemp(prefix='mem-clos-ports79-', dir=Path.cwd()))
 opts = ['-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10', '-o', 'ServerAliveInterval=10']
@@ -99,7 +99,13 @@ try:
   m=json.loads(manifest.read_text());report['passed']=m['passed'];report['results']={}
   for k,v in m['results'].items():
    report['results'][k]={'valid':v['valid'],'warmup':v['warmup'],'rank_gbs':v['metrics']['payload_gbs']['median'],
-     'counter_delta':v['counter_delta'],'idle_delta':v['idle_delta']}
+     'sender_ports':[x for x in v['counter_delta'] if x['device']==int(k)],
+     'receiver_mem_rx':[{'device':x['device'],'port':x['port'],'packets':x['delta']['ub_mem_pkt_cnt_rx'],
+                         'port_rx_raw':x['delta']['rx_busi_flit_num'],'ambiguous':x['ambiguous_fields']}
+                        for x in v['counter_delta'] if x['device']!=int(k)],
+     'idle_mem':[{'device':x['device'],'port':x['port'],'tx':x['delta']['ub_mem_pkt_cnt_tx'],
+                  'rx':x['delta']['ub_mem_pkt_cnt_rx']} for x in v['idle_delta']
+                 if x['delta']['ub_mem_pkt_cnt_tx'] or x['delta']['ub_mem_pkt_cnt_rx']]}
  if p.returncode:
   report['failure_tail']=p.stdout.decode(errors='replace').splitlines()[-6:]
  report['phase']=phase
