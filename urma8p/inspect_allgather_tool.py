@@ -35,7 +35,7 @@ for name in ('README.md','README_en.md'):
  if not path.is_file():continue
  for line in path.read_text(errors='replace').splitlines():
   if 'all_gather_test' in line or 'allgather_test' in line:readme.append(line[:250])
-print(json.dumps(dict(stage='allgather_tool_inspection',source_root=str(base),matching_files=files[:30],formula_and_count_excerpts=selected[:7],readme_references=readme[:4],
+print(json.dumps(dict(stage='allgather_tool_inspection',source_root=str(base),matching_files=files[:30],formula_and_count_excerpts=selected[:7],readme_references=readme[:2],
  tools={name:shutil.which(name) for name in ('mpirun','mpicxx','make')})))
 '''
 argv=['ssh','-T','-o','BatchMode=yes','-o','IdentitiesOnly=yes','-o','StrictHostKeyChecking=accept-new','-o','ConnectTimeout=10',
