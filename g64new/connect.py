@@ -11,4 +11,4 @@ gateway=['ssh','-i',str(Path.home()/'Downloads/public_huabei3_fp8.pem'),'-o','Ba
 p=subprocess.run(gateway+['python3 -'],input=script.encode(),capture_output=True,timeout=200);(e/'connect.out').write_bytes(p.stdout);(e/'connect.err').write_bytes(p.stderr);assert p.returncode==0,'ModelArts connect failed'
 text=p.stdout.decode(errors='replace');pos=text.find('{"entry');
 # 技能末行输出单个完整JSON；入口banner保留在原始输出。
-lines=text.splitlines();d=json.loads(lines[-1]);(e/'workers.json').write_text(json.dumps(d,indent=2));print(json.dumps(d))
+lines=text.splitlines();d=json.loads(lines[-1].removeprefix('__MA_JSON__'));(e/'workers.json').write_text(json.dumps(d,indent=2));print(json.dumps(d))
