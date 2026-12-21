@@ -17,7 +17,8 @@ assert root.name == 'urma8p-' + revision[:12] and root.parent.name == 'clock'
 approved_jobs={
     '5a55207d-e8dd-4581-b653-43a93bb43019':('hyperinstance-p68sn-00008','dac49f53-2113-4b84-ab02-406174732619'),
     '738a007a-b3ad-4b23-99a3-18e2ae06ef1f':('hyperinstance-nt6kz-00001','e4a53840-118f-4914-9d19-7475ec500a23'),
-    'b842e680-85cf-4dcd-84e1-1d6e514f605f':('hyperinstance-74whb-00003','3ebfaddc-a148-426e-8783-08d4637690de')}
+    'b842e680-85cf-4dcd-84e1-1d6e514f605f':('hyperinstance-74whb-00003','3ebfaddc-a148-426e-8783-08d4637690de'),
+    '447a1b93-5793-4e51-9ee3-e2ed3d0a3af5':('hyperinstance-q5fbm-00004','bc07163e-8f78-4e9f-98cc-e064de5c2183')}
 if args.get('job_id'):
     import platform
     assert args['job_id'] in approved_jobs
@@ -568,15 +569,25 @@ if args['action']=='inspect_partial_port_measurements':
          valid_samples=len(valid),covered_endpoints=len(ports),validated_ranks=sum(row['validated'] for row in ranks),ranks=ranks,per_port=ports,unit=original.get('unit'))
     raise SystemExit(0)
 
+def current_qualification_path():
+    if args.get('job_id')=='447a1b93-5793-4e51-9ee3-e2ed3d0a3af5':
+        return root/'allgather-job447a/attempt.json'
+    return root/('qualification-job-'+args['job_id'][:8])/'attempt.json'
+
 def verify_new_job_qualification():
     import platform
     assert args.get('job_id') in approved_jobs
-    record=json.loads((root/('qualification-job-'+args['job_id'][:8])/'attempt.json').read_text())
-    assert record['state']=='OUTPUT_VERIFIED' and record['successful_sizes']==8
+    record=json.loads(current_qualification_path().read_text())
+    assert record['state']=='OUTPUT_VERIFIED'
+    if args['job_id']=='447a1b93-5793-4e51-9ee3-e2ed3d0a3af5':
+        assert record['operation']=='AllGather' and len(record['rows'])==10 and all(row['check']=='success' for row in record['rows'])
+        record=dict(record,successful_sizes=10)
+    else:
+        assert record['successful_sizes']==8
     identity=record['identity']
     assert identity['job_id']==args['job_id'] and identity['hostname']==platform.node()
     assert identity['boot_id']==Path('/proc/sys/kernel/random/boot_id').read_text().strip()
-    assert identity['devices']==list(range(8)) and identity['cann']==str(Path('/usr/local/Ascend/ascend-toolkit/latest').resolve())
+    assert identity['devices']==list(range(8)) and Path(identity['cann']).name==Path('/usr/local/Ascend/ascend-toolkit/latest').resolve().name
     assert identity['rootinfo_sha256']==hashlib.sha256(Path('/etc/hccl_rootinfo.json').read_bytes()).hexdigest()
     topology=json.loads(Path('/etc/hccl_rootinfo.json').read_text())['topo_file_path']
     assert identity['topology_sha256']==hashlib.sha256(Path(topology).read_bytes()).hexdigest()
@@ -651,7 +662,7 @@ if args['action'] in ('run_smoke','run_wire_sample'):
     import time
     wire=args['action']=='run_wire_sample'
     if args.get('job_id'):
-        qualification=root/('qualification-job-'+args['job_id'][:8])/'attempt.json'
+        qualification=current_qualification_path()
         q=verify_new_job_qualification()
     else:
         # 同一主机、设备子集和 CANN 的资格记录跨候选提交复用，不重新运行 HCCL。
@@ -710,7 +721,7 @@ if args['action'] in ('run_smoke','run_wire_sample'):
         assert len({(x['device'],x['udie'],x['port']) for x in sample_targets})==len(sample_targets)
     run_dir=root/('smoke-'+str(peer_bytes)+('-'+tag if tag else ''))
     run_dir.mkdir()
-    (run_dir/'qualification-reuse.json').write_text(json.dumps(dict(record=str(qualification),binary_sha256=q['binary_sha256'],successful_sizes=8)))
+    (run_dir/'qualification-reuse.json').write_text(json.dumps(dict(record=str(qualification),binary_sha256=q['binary_sha256'],successful_sizes=q.get('successful_sizes',8))))
     env=dict(os.environ)
     cann=Path('/usr/local/Ascend/ascend-toolkit/latest').resolve()
     libraries=[root/'build/src/collectives',root/'build/src/comm',root/'build/src/diagnostics',

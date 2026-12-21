@@ -21,8 +21,12 @@ root=Path('/home/ma-user/modelarts/user-job-dir/clock/urma8p-5f16f81befb3')
 def emit(**fields):
     print(json.dumps(dict(task='urma8p',**fields)),flush=True)
 
-if args['action']=='snapshot_old_failure':
-    directory=root/'ports-fullmesh-jb842-ports-fullmesh'
+if args['action'] in ('snapshot_old_failure','snapshot_current_ports'):
+    if args['action']=='snapshot_old_failure':
+        directory=root/'ports-fullmesh-jb842-ports-fullmesh'
+    else:
+        assert args['mode'] in ('fullmesh','hybrid')
+        directory=root/('ports-'+args['mode']+'-j447-ports-'+args['mode'])
     contents={};truncated=[]
     if directory.is_dir():
         paths=[directory/name for name in ('summary.json','launch.json')]+[directory/('rank'+str(r)+'.log') for r in range(8)]
@@ -44,7 +48,7 @@ if args['action']=='snapshot_old_failure':
                 if path.stat().st_size>len(raw):truncated.append(name);name+='.tail.txt'
                 contents[name]=raw.decode(errors='replace')
     # 此内容由绿区包装器保存，不直接回传到 HAPI。
-    emit(stage='old_failure_snapshot',source_environment='b842e680',files=contents,truncated_files=truncated)
+    emit(stage='old_failure_snapshot',source_environment='b842e680' if args['action']=='snapshot_old_failure' else args['job_id'],files=contents,truncated_files=truncated)
     raise SystemExit(0)
 
 if args['action']=='download_allgather':
