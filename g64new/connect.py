@@ -9,6 +9,7 @@ e.mkdir(parents=True, exist_ok=True)
 limits = args.get('discovery_port_range', [30000, 30200, 31000])
 assert len(limits) == 3 and 0 < limits[0] <= limits[1] <= limits[2] < 65536
 script = build_remote_script(config['workers'], *limits, None, None, config['job_id'])
+script = script.replace('StrictHostKeyChecking=no', 'StrictHostKeyChecking=accept-new').replace(', \"-o\", \"UserKnownHostsFile=/dev/null\"', '')
 guard = 'import os, socket\nEXPECTED = ' + repr(config) + '\n'
 guard += "assert os.environ.get('MA_JOB_NAME') == 'ma-job-' + EXPECTED['job_id'], 'gateway job mismatch'\n"
 guard += "actual = os.environ.get('VC_WORKER_HOSTS', '').split(',')\n"

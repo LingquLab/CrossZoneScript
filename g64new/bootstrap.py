@@ -2,11 +2,16 @@
 from connection import *
 from control_fanout import fanout
 import base64, ipaddress, sys
+identity_probe = "import os,socket,json; print('__G64_IDENTITY__'+json.dumps(dict(hostname=socket.gethostname(),worker_hosts=os.environ.get('VC_WORKER_HOSTS',''))))"
+identities=fanout(shlex.join(['python3','-c',identity_probe]),timeout=30,label='initial-node-identity',initialize_hosts=True)
+for i,row in enumerate(identities):
+    ident=json.loads(base64.b64decode(row['stdout']).decode().rsplit('__G64_IDENTITY__',1)[1])
+    assert ident['hostname']==names[i] and job in ident['worker_hosts'], 'node identity mismatch'
 probe = r'''
 import json, socket, subprocess
 print('__G64_HEALTH__'+json.dumps(dict(hostname=socket.gethostname(),npu=subprocess.check_output(['npu-smi','info'],text=True),interfaces=json.loads(subprocess.check_output(['ip','-j','-4','addr'],text=True)),driver=subprocess.check_output(['cat','/usr/local/Ascend/driver/version.info'],text=True))))
 '''
-rows = fanout(shlex.join(['python3','-c',probe]), timeout=60, label='health')
+rows = fanout(shlex.join(['python3','-c',probe]), timeout=60, label='health-strict-v2')
 metadata = []
 for i,row in enumerate(rows):
     text = base64.b64decode(row['stdout']).decode()
