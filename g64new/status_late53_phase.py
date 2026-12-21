@@ -90,9 +90,18 @@ for label in LABELS:
                 with path.open('rb') as stream:stream.seek(max(0,st.st_size-16384));lines=stream.read().decode('utf-8',errors='replace').splitlines()
                 rows.append(dict(rank=int(path.stem[4:]),bytes=st.st_size,mtime_utc=utc(st.st_mtime),age_s=round(time.time()-st.st_mtime,3),last_checkpoint=checkpoint(lines),tail_has_PASS=any(l.startswith('PASS rank=') for l in lines),tail_has_FAIL=any(l.startswith('FAIL rank=') or l.startswith('MISMATCH ') for l in lines)))
             except OSError as exc:rows.append(dict(rank=int(path.stem[4:]),read_error=type(exc).__name__))
-    if rows:logs.append(dict(label=label,rank_logs=rows))
+    if rows:
+        dated=[r for r in rows if 'mtime_utc' in r];counts={}
+        for r in rows:
+            kind=(r.get('last_checkpoint') or {}).get('kind','unknown');counts[kind]=counts.get(kind,0)+1
+        logs.append(dict(label=label,rank_log_count=len(rows),PASS_in_tail_count=sum(r.get('tail_has_PASS',False) for r in rows),FAIL_in_tail_count=sum(r.get('tail_has_FAIL',False) for r in rows),oldest_mtime_utc=min((r['mtime_utc'] for r in dated),default=None),newest_mtime_utc=max((r['mtime_utc'] for r in dated),default=None),oldest_age_s=max((r['age_s'] for r in dated),default=None),newest_age_s=min((r['age_s'] for r in dated),default=None),last_checkpoint_counts=counts,_details=rows))
+if logs:
+    latest=max(logs,key=lambda row:row['newest_mtime_utc'] or '')['label']
+    for row in logs:
+        details=row.pop('_details')
+        if row['label']==latest:row['latest_case_rank_details']=details
 processes=[]
-allowed={'alltoall_late53-v1','mpirun','timeout','mpicxx','g++','cc1plus','collect2','ld'}
+allowed={'alltoall_late53-v1','mpirun','timeout','mpicxx','g++','c++','aarch64-linux-gnu-g++','cc1plus','collect2','ld','ld.lld'}
 try:uptime=float(Path('/proc/uptime').read_text().split()[0]);ticks=os.sysconf('SC_CLK_TCK')
 except (OSError,ValueError):uptime=None;ticks=None
 for path in Path('/proc').iterdir():
@@ -113,7 +122,7 @@ for path in Path('/proc').iterdir():
     except (OSError,ValueError,IndexError):continue
 print('__LATE53_STATUS__'+json.dumps(dict(index=index,hostname=socket.gethostname(),snapshot_utc=utc(time.time()),matching_process_count=len(processes),processes=sorted(processes,key=lambda r:r['pid'])[:24],logs=logs),separators=(',',':')))
 '''.replace('JOB',repr(job)).replace('NAMES',repr(names)).replace('LABELS',repr(LABELS)).replace('BASE',repr(base))
-rows=fanout(shlex.join(['python3','-c',probe]),timeout=45,label='late53-phase01-readonly-status')
+rows=fanout(shlex.join(['python3','-c',probe]),timeout=45,label='late53-phase01-status-'+datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%dT%H%M%S'))
 workers=[json.loads(base64.b64decode(row['stdout']).decode().rsplit('__LATE53_STATUS__',1)[1]) for row in rows]
 assert {w['index'] for w in workers}==set(range(8))
 print(json.dumps(dict(worker_snapshots=workers,scope='One bounded read-only snapshot of only matching phase driver/MPI/compiler processes and known result logs; timestamps reflect last file write, not proof of device progress. No signals, test launches, rebuilds, replay or changes to original logs.')),flush=True)
