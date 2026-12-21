@@ -1,6 +1,7 @@
 """Build only an independent diagnostic host driver; preserve original artifacts."""
 from connection import *
 from control_fanout import fanout
+from artifact_identity import artifact_sha256
 import base64,hashlib,io,tarfile,sys
 active=json.loads((evidence/'routeb992-off-build.json').read_text());assert active['revision']=='b992bc808120cbd175594f38a5184a133be83938'
 build=active['build'];source=active['source'];assert build.startswith(base+'/') and source.startswith(base+'/')
@@ -23,7 +24,7 @@ p=cloud(0,'python3 -c '+shlex.quote("import base64;print('__MAINROUTES__'+base64
 binary=base64.b64decode(p.stdout.rsplit(b'__MAINROUTES__',1)[1])
 fanout('test ! -e '+build+'/alltoall_grouproutes-v1 && cat > '+build+'/alltoall_grouproutes-v1 && chmod 700 '+build+'/alltoall_grouproutes-v1',binary,label='grouproutes-deploy')
 hashes=fanout('sha256sum '+build+'/alltoall_grouproutes-v1',label='grouproutes-driver-hash')
-assert all(base64.b64decode(row['stdout']).decode().split()[0]==hashlib.sha256(binary).hexdigest() for row in hashes)
+assert all(artifact_sha256(base64.b64decode(row['stdout']).decode(),build+'/alltoall_grouproutes-v1')==hashlib.sha256(binary).hexdigest() for row in hashes)
 after=fanout(identity,label='grouproutes-artifact-after')
 assert all(base64.b64decode(a['stdout'])==base64.b64decode(b['stdout']) for a,b in zip(before,after)), 'original artifacts changed'
 assert (evidence/'active-build.json').read_bytes()==original_active
