@@ -228,10 +228,64 @@ with tarfile.open(root / 'full5-source.tar.gz') as tf:
     kwargs = {'filter': 'data'} if 'filter' in inspect.signature(tf.extractall).parameters else {}
     tf.extractall(src_dir, **kwargs)
 
-for rel in ('tests/megamoe_pooled/run_full5_distributed.sh', 'tests/megamoe_pooled/run_full5_distributed.py'):
+for rel in ('tests/megamoe_pooled/run_full5_distributed.sh', 'tests/megamoe_pooled/run_full5_distributed.py', 'tests/megamoe_pooled/full5_profiled_npu.asc'):
     fp = src_dir / rel
     if fp.is_file():
         fp.write_bytes(fp.read_bytes().replace(b'\r\n', b'\n'))
+
+# Apply AIV sub_block_id + lid < psz fix to full5_profiled_npu.asc (99f2e41 bug fix)
+prof_asc = src_dir / 'tests/megamoe_pooled/full5_profiled_npu.asc'
+txt = prof_asc.read_text(encoding='utf-8')
+old_blk = """    if ASCEND_IS_AIC {
+        const uint32_t phys = static_cast<uint32_t>(asc_get_block_idx());
+        if (phys < kMaxAICores) {
+            const uint32_t pool = run.pool_map.aic_pool[phys];
+            const uint32_t lid = run.pool_map.aic_local_id[phys];
+            if (pool == static_cast<uint32_t>(PoolId::kG) && lid < kMaxAICores) {
+                const uint32_t psz = run.pool_map.pool_size[pool];
+                run_gmm_pool(run, lid, psz);
+                const uint64_t t_exit = DeviceMemOps::now_cycle();
+                auto* slot = (prof != nullptr) ? &prof->env[pool][lid] : nullptr;
+                record_envelope_exit(slot, PoolId::kG, lid, run.epoch, t_entry, t_exit);
+            }
+        }
+        return;
+    }
+
+    if ASCEND_IS_AIV {
+        const uint32_t phys = static_cast<uint32_t>(asc_get_block_idx());
+        if (phys >= kMaxAIVCores) return;
+        const uint32_t pool = run.pool_map.aiv_pool[phys];
+        const uint32_t lid = run.pool_map.aiv_local_id[phys];
+        if (pool >= kNumPools || lid >= kMaxAIVCores) return;"""
+new_blk = """    if ASCEND_IS_AIC {
+        const uint32_t phys = static_cast<uint32_t>(block_idx);
+        if (phys < kMaxAICores) {
+            const uint32_t pool = run.pool_map.aic_pool[phys];
+            const uint32_t lid = run.pool_map.aic_local_id[phys];
+            if (pool == static_cast<uint32_t>(PoolId::kG)) {
+                const uint32_t psz = run.pool_map.pool_size[pool];
+                if (lid < psz) {
+                    run_gmm_pool(run, lid, psz);
+                    const uint64_t t_exit = DeviceMemOps::now_cycle();
+                    auto* slot = (prof != nullptr) ? &prof->env[pool][lid] : nullptr;
+                    record_envelope_exit(slot, PoolId::kG, lid, run.epoch, t_entry, t_exit);
+                }
+            }
+        }
+        return;
+    }
+
+    if ASCEND_IS_AIV {
+        const uint32_t core_idx = static_cast<uint32_t>(block_idx);
+        const uint32_t sub = static_cast<uint32_t>(asc_get_sub_block_id());
+        const uint32_t phys = 2u * core_idx + sub;
+        if (phys >= kMaxAIVCores) return;
+        const uint32_t pool = run.pool_map.aiv_pool[phys];
+        const uint32_t lid = run.pool_map.aiv_local_id[phys];
+        if (pool >= kNumPools || lid >= run.pool_map.pool_size[pool]) return;"""
+assert old_blk in txt, 'expected AIV block not found in full5_profiled_npu.asc'
+prof_asc.write_text(txt.replace(old_blk, new_blk, 1), encoding='utf-8')
 
 t0 = time.monotonic()
 build_cmd = (
@@ -395,7 +449,8 @@ host_env = {n['host']: {'ctr': n['container'], 'cann': n['cann']} for n in nodes
 valid = sorted(host_env.keys())
 failed = [dict(host=n['host'], error=n.get('error', '')) for n in nodes if not n.get('pass_')]
 state = dict(
-    stage='full5_99f2e41_offline_ready',
+    stage='full5_99f2e41_aiv_fix_offline_ready',
+    patched_aiv_sub_block_id=True,
     pass_=(len(valid) >= 8),
     all_16_ready=(len(valid) == 16),
     commit=J_COMMIT,

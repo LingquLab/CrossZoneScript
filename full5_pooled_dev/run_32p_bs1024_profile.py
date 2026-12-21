@@ -49,9 +49,9 @@ MAX_ATTEMPTS_PER_CASE = 2
 
 CASES = [
     dict(name='ep32_bs1024_f1_cold_prof', nnodes=4, tokens=1024, local_experts=12, topk=6, shared=1,
-         verify=0, warmup=3, iterations=13, clock_align=1, cold_l2=1, profile=1, timeout=300),
+         verify=1, warmup=3, iterations=13, clock_align=1, cold_l2=1, profile=1, timeout=300),
     dict(name='ep32_bs1024_f0_cold_prof', nnodes=4, tokens=1024, local_experts=12, topk=6, shared=0,
-         verify=0, warmup=3, iterations=13, clock_align=1, cold_l2=1, profile=1, timeout=300),
+         verify=1, warmup=3, iterations=13, clock_align=1, cold_l2=1, profile=1, timeout=300),
 ]
 
 
@@ -168,7 +168,10 @@ def wait_for_hosts(nnodes, valid_set, deadline, state, save):
         time.sleep(min(POLL_INTERVAL_SECONDS, max(0.0, rem)))
 
 
-def fetch_rank0_profile(master_host, node0_log_dir, case_name):
+def fetch_cluster_profiles(hosts, node_results, case_name):
+    master_host = hosts[0]
+    node0_res = next((nr.get('result') or {} for nr in node_results if nr['node_rank'] == 0), {})
+    node0_log_dir = node0_res.get('log_dir', '')
     probe = (
         'import json, pathlib\n'
         'ld = pathlib.Path(' + repr(node0_log_dir) + ')\n'
@@ -179,19 +182,29 @@ def fetch_rank0_profile(master_host, node0_log_dir, case_name):
         'end_idx = report.find("POOLED_FULL5_PASS")\n'
         'if end_idx >= 0:\n'
         '    report = report[:end_idx].strip()\n'
-        'pdir = ld / "profile"\n'
-        'files = sorted(p.name for p in pdir.iterdir()) if pdir.is_dir() else []\n'
-        'print(json.dumps({"report": report, "profile_dir": str(pdir), "files": files}))\n'
+        'print(json.dumps({"report": report}))\n'
     )
     info = ssh_json(master_host, probe, timeout=20)
     dst_parent = ROOT / 'profiles' / case_name
-    dst_parent.mkdir(parents=True, exist_ok=True)
+    p_dst = dst_parent / 'profile'
+    if p_dst.exists():
+        subprocess.run(['rm', '-rf', str(p_dst)], check=True, timeout=15)
+    p_dst.mkdir(parents=True, exist_ok=True)
+    # Collect profile JSON/trace files from every participating node (rank0 + slowest_rank live on their own nodes)
+    for nr in node_results:
+        ld = (nr.get('result') or {}).get('log_dir', '')
+        if not ld:
+            continue
+        pdir = ld + '/profile'
+        ls_p = subprocess.run(
+            ssh_prefix(nr['host']) + ['ls -1 ' + shlex.quote(pdir) + ' 2>/dev/null || true'],
+            capture_output=True, text=True, timeout=15,
+        )
+        for fname in [x.strip() for x in (ls_p.stdout or '').splitlines() if x.strip()]:
+            scp_from(nr['host'], pdir + '/' + fname, str(p_dst / fname))
+    collected = sorted(fp.name for fp in p_dst.iterdir() if fp.is_file())
     zip_path = ROOT / 'profiles' / (case_name + '_profile.zip')
-    if info['files']:
-        p_dst = dst_parent / 'profile'
-        if p_dst.exists():
-            subprocess.run(['rm', '-rf', str(p_dst)], check=True, timeout=15)
-        scp_from(master_host, info['profile_dir'], str(p_dst))
+    if collected:
         with zipfile.ZipFile(zip_path, 'w', compression=zipfile.ZIP_DEFLATED) as zf:
             for fp in sorted(p_dst.iterdir()):
                 if fp.is_file():
@@ -202,7 +215,7 @@ def fetch_rank0_profile(master_host, node0_log_dir, case_name):
         z_sha, z_bytes = '', 0
     return dict(
         profile_report=info['report'],
-        profile_files=info['files'],
+        profile_files=collected,
         jump_zip=str(zip_path) if z_bytes else '',
         zip_bytes=z_bytes,
         zip_sha256=z_sha,
@@ -301,7 +314,7 @@ def run_one_case(case, hosts, host_env, port, domain, run_tag):
     summary = node0_res.get('summary', {})
     profile_info = {}
     if all_pass and node0_res.get('log_dir'):
-        profile_info = fetch_rank0_profile(master_addr, node0_res['log_dir'], case['name'])
+        profile_info = fetch_cluster_profiles(hosts, node_results, case['name'])
 
     # Clean device logs on participant hosts to keep /dev/shm lean
     def cleanup_dev_logs(host):
