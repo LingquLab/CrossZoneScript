@@ -198,13 +198,23 @@ def phase_path(i5,mode):
     return Path('i5-18067c4-ep16-i5'+str(i5)+'-'+mode+'.json')
 
 
-def run_phase(i5,mode,base_port,prepared):
+def run_phase(i5,mode,base_port,prepared,resume_prelaunch=False):
     hosts=prepared['hosts'];master=hosts[0]
     index=MATRIX.index((i5,mode,base_port))
     for previous_i5,previous_mode,_ in MATRIX[:index]:
         prior=json.loads(phase_path(previous_i5,previous_mode).read_text(encoding='utf-8'))
         assert prior['status']=='PASS' and prior['revision']==REVISION and prior['hosts']==hosts,'PREVIOUS_PHASE_NOT_ACCEPTED'
     saved=phase_path(i5,mode)
+    recovered=None
+    if resume_prelaunch:
+        assert (i5,mode)==(0,'plain'),'RECOVERY_SCOPE'
+        previous=json.loads(saved.read_text(encoding='utf-8'))
+        assert previous['revision']==REVISION and previous['hosts']==hosts,'RECOVERY_BINDING'
+        assert previous['status']=='BLOCKED' and previous['launch_state']=='PRELAUNCH' and previous['npu_launched'] is False,'RECOVERY_EFFECTS_UNKNOWN'
+        assert previous['reason']=='JOINT_IDLE_OR_PORT_GATE_FAILED' and not previous.get('nodes') and not previous.get('attempts'),'RECOVERY_NOT_PRELAUNCH_ONLY'
+        recovered=saved.with_name(saved.stem+'-prelaunch-'+uuid.uuid4().hex[:10]+'.json')
+        assert not recovered.exists(),'RECOVERY_ARCHIVE_EXISTS'
+        saved.rename(recovered)
     assert not saved.exists(),'PHASE_ALREADY_RECORDED_INSPECT_BEFORE_RETRY'
     port=base_port+(3 if mode=='d7' else 0)
     result={'status':'BLOCKED','revision':REVISION,'hosts':hosts,'destination':DESTINATION,'send':8,'reduce':8,'mode':mode,'i5':i5,
@@ -212,6 +222,7 @@ def run_phase(i5,mode,base_port,prepared):
         'clock_align_mode':'each','metric':'msprof exact named Combine Task Duration; each epoch maximum over 16 ranks',
         'run_name':'i5-18067c4-e8dd1c22-'+str(i5)+'-'+mode+'-'+uuid.uuid4().hex[:10],
         'launch_state':'PRELAUNCH','npu_launched':False,'base_port':base_port,'attempts':[]}
+    if recovered is not None:result['prior_prelaunch_report']=str(recovered)
     saved.write_text(json.dumps(result,indent=2),encoding='utf-8')
     try:
         for attempt in (1,2):
@@ -284,9 +295,9 @@ def main():
         phases.append(matching[0])
     indexes=[MATRIX.index(p) for p in phases]
     assert indexes and indexes==list(range(indexes[0],indexes[0]+len(indexes))),'PHASE_ORDER'
-    result={'status':'PASS','revision':REVISION,'phases':[],'deferred':'EP32 E192 BS1024 awaits user-provided test support'}
-    for i5,mode,base_port in phases:
-        phase=run_phase(i5,mode,base_port,prepared)
+    result={'status':'PASS','revision':REVISION,'phases':[],'next':'Generalize expert count, EP and BS after EP16; then test EP32 E192 BS1024'}
+    for config,(i5,mode,base_port) in zip(args['phases'],phases):
+        phase=run_phase(i5,mode,base_port,prepared,resume_prelaunch=config.get('resume_prelaunch',False))
         result['phases'].append(phase)
         if phase['status']!='PASS':result['status']='BLOCKED';break
     text=json.dumps(result,separators=(',',':'))
