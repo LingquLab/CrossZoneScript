@@ -8,7 +8,8 @@ sys.path.insert(0,str(sdk/'tools/profiling/python'))
 from tilexr_profiling.manifest import merge_manifest_shards,mapping_fingerprint
 from tilexr_profiling.records import load_record_files
 mapping=evidence/'mainbc27.mapping.json';fingerprint=mapping_fingerprint(mapping)
-profile_root=evidence/'profile-evidence';profile_root.mkdir(exist_ok=True)
+profile_root=Path.cwd()/'gp'/config['job_id'][:8]/'bc27';profile_root.mkdir(parents=True,exist_ok=True)
+(evidence/'profile-location.json').write_text(json.dumps(dict(root=str(profile_root),reason='short path avoids Windows MAX_PATH during original sidecar extraction'),indent=2))
 all_summaries=[];inputs=[]
 def stats(v):
  s=sorted(v)
@@ -20,7 +21,7 @@ for label in args['labels']:
  assert re.fullmatch('[A-Za-z0-9_.-]+',label)
  saved=json.loads((evidence/'cases'/(label+'-summary.json')).read_text());assert saved['status']=='PASS'
  case=saved['case'];assert case['send_window']==1
- dest=profile_root/label;dest.mkdir(exist_ok=True)
+ dest=profile_root/('p'+str(case['primary_1024']));dest.mkdir(exist_ok=True)
  remote=r'''
 from pathlib import Path
 import os,json,tarfile,io,base64,shutil,hashlib
@@ -36,7 +37,11 @@ buffer=io.BytesIO()
 with tarfile.open(fileobj=buffer,mode='w:gz') as archive:archive.add(source,arcname='profile')
 print('__PROFILE_ARCHIVE__'+base64.b64encode(buffer.getvalue()).decode())
 '''.replace('SOURCE',repr(base+'/results/'+label)).replace('SHARED',repr(shared)).replace('LABEL',repr(label))
- nodes=fanout(shlex.join(['python3','-c',remote]),timeout=120,label=label+'-raw-capture')
+ retained=[evidence/(label+'-raw-capture-'+str(i)+'.out') for i in range(8)]
+ if all(path.is_file() for path in retained):
+  nodes=[dict(stdout=base64.b64encode(path.read_bytes()).decode()) for path in retained]
+  assert all(b'__PROFILE_ARCHIVE__' in path.read_bytes() for path in retained)
+ else:nodes=fanout(shlex.join(['python3','-c',remote]),timeout=120,label=label+'-raw-capture')
  for node,row in enumerate(nodes):
   raw=base64.b64decode(base64.b64decode(row['stdout']).rsplit(b'__PROFILE_ARCHIVE__',1)[1]);(dest/('node'+str(node)+'.tgz')).write_bytes(raw)
   with tarfile.open(fileobj=io.BytesIO(raw),mode='r:gz') as archive:
