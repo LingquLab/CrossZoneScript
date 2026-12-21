@@ -125,4 +125,13 @@ print('__LATE53_STATUS__'+json.dumps(dict(index=index,hostname=socket.gethostnam
 rows=fanout(shlex.join(['python3','-c',probe]),timeout=45,label='late53-phase01-status-'+datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%dT%H%M%S'))
 workers=[json.loads(base64.b64decode(row['stdout']).decode().rsplit('__LATE53_STATUS__',1)[1]) for row in rows]
 assert {w['index'] for w in workers}==set(range(8))
-print(json.dumps(dict(worker_snapshots=workers,scope='One bounded read-only snapshot of only matching phase driver/MPI/compiler processes and known result logs; timestamps reflect last file write, not proof of device progress. No signals, test launches, rebuilds, replay or changes to original logs.')),flush=True)
+result=dict(worker_snapshots=workers,scope='One bounded read-only snapshot of only matching phase driver/MPI/compiler processes and known result logs; timestamps reflect last file write, not proof of device progress. No signals, test launches, rebuilds, replay or changes to original logs.')
+payload=json.dumps(result,separators=(',',':'))
+if len(payload.encode())>50000:
+    for worker in workers:
+        worker['processes']=sorted(worker['processes'],key=lambda p:(p['name']!='alltoall_late53-v1',p['pid']))[:16]
+        for row in worker['logs']:row.pop('latest_case_rank_details',None)
+    result['detail_reduced_to_bound_output']=True
+    payload=json.dumps(result,separators=(',',':'))
+assert len(payload.encode())<=50000,'status snapshot exceeds bounded output'
+print(payload,flush=True)
