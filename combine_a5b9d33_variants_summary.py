@@ -28,4 +28,3 @@ print('CZD_VARIANTS_SUMMARY '+json.dumps({'host':host,'status':'PASS','summary':
     out=runner.remote_program(HOSTS[0],prelude+code,'CZD_VARIANTS_SUMMARY ',125)
     assert out['status']=='PASS'
     return out['summary']
-
