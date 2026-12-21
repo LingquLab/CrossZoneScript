@@ -174,19 +174,21 @@ def wait_for_hosts(nnodes, valid_set, deadline, state, save):
         time.sleep(min(POLL_INTERVAL_SECONDS, max(0.0, rem)))
 
 
-def run_one_case(case, hosts, port, domain, run_tag):
+def run_one_case(case, hosts, host_env, port, domain, run_tag):
     master_addr = hosts[0]
     log_root = ROOT / 'logs' / run_tag
     dev_log_root = ROOT / 'device-logs' / run_tag
 
     def launch_node(item):
         node_rank, host = item
+        h_ctr = host_env[host]['ctr']
+        h_cann = host_env[host]['cann']
         node_dev_log = dev_log_root / ('node' + str(node_rank))
         inner = (
             'set -euo pipefail; '
-            '. ' + CANN + '/set_env.sh >/dev/null 2>&1; '
+            '. ' + h_cann + '/set_env.sh >/dev/null 2>&1; '
             'export LINGQULAB_TAG=lingquLab; '
-            'export LD_LIBRARY_PATH=' + str(ROOT / 'tilexr-sdk/lib64') + ':' + CANN + '/lib64:${LD_LIBRARY_PATH:-}; '
+            'export LD_LIBRARY_PATH=' + str(ROOT / 'tilexr-sdk/lib64') + ':' + h_cann + '/lib64:${LD_LIBRARY_PATH:-}; '
             'export ASCEND_PROCESS_LOG_PATH=' + str(node_dev_log) + '; '
             'mkdir -p ' + shlex.quote(str(log_root)) + ' ' + shlex.quote(str(node_dev_log)) + '; '
             'exec python3 -B ' + shlex.quote(str(ROOT / 'scripts/run_full5_distributed.py')) + ' '
@@ -209,7 +211,7 @@ def run_one_case(case, hosts, port, domain, run_tag):
             '--cold-l2 ' + str(case['cold_l2']) + ' '
             '--timeout ' + str(case['timeout'])
         )
-        remote = shlex.join(['docker', 'exec', CTR_NAME, 'bash', '-c', inner])
+        remote = shlex.join(['docker', 'exec', h_ctr, 'bash', '-c', inner])
         p = subprocess.run(
             ssh_prefix(host, tty_disable=True) + [remote],
             stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=case['timeout'] + 90,
@@ -230,15 +232,15 @@ def run_one_case(case, hosts, port, domain, run_tag):
             ld = (parsed or {}).get('log_dir', '')
             if ld:
                 probe = (
-                    'import glob, pathlib; '
-                    'logs = sorted(glob.glob(' + repr(ld + '/rank_*.log') + ')); '
-                    'out = []; '
+                    'import glob, pathlib\n'
+                    'logs = sorted(glob.glob(' + repr(ld + '/rank_*.log') + '))\n'
+                    'out = []\n'
                     'for lp in logs:\n'
                     '    txt = pathlib.Path(lp).read_text(errors="replace")\n'
                     '    if "POOLED_FULL5_PASS" not in txt:\n'
                     '        out.append(pathlib.Path(lp).name + ": " + " | ".join(txt.splitlines()[-6:]))\n'
                     '        if len(out) >= 2: break\n'
-                    'print("\\n".join(out))'
+                    'print("\\n".join(out))\n'
                 )
                 r2 = subprocess.run(ssh_prefix(host, tty_disable=True) + ['python3 -B -c ' + shlex.quote(probe)],
                                     capture_output=True, text=True, timeout=15)
@@ -269,7 +271,8 @@ with open('/tmp/full5-f85b52e-run.lock', 'a') as lock:
     fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     offline = json.loads((ROOT / 'offline-state.json').read_text())
     assert offline.get('pass_'), 'offline-state not ready'
-    valid_set = set(offline['valid_hosts'])
+    host_env = offline['host_env']
+    valid_set = set(host_env.keys())
 
     state = dict(
         stage='starting',
@@ -311,7 +314,7 @@ with open('/tmp/full5-f85b52e-run.lock', 'a') as lock:
             run_tag = datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ') + '-' + cname + '-a' + str(attempt)
             state.update(stage='running_{}_a{}'.format(cname, attempt), active_placement=label, active_hosts=hosts, active_port=port, active_domain=dom)
             save()
-            ok, summary, failed_nodes = run_one_case(case, hosts, port, dom, run_tag)
+            ok, summary, failed_nodes = run_one_case(case, hosts, host_env, port, dom, run_tag)
             if ok:
                 state['cases'].append(dict(
                     name=cname, world=nnodes * 8, placement=label, hosts=hosts,
