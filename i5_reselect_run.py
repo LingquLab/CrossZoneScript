@@ -25,7 +25,7 @@ def main():
     blocked=phase_path(0,'plain');previous=json.loads(blocked.read_text(encoding='utf-8'))
     assert previous['revision']==REVISION and previous['hosts']==original['hosts'],'PHASE_BINDING'
     assert previous['status']=='BLOCKED' and previous['launch_state']=='PRELAUNCH' and previous['npu_launched'] is False,'PRIOR_EFFECTS_UNKNOWN'
-    assert previous['reason']=='JOINT_IDLE_OR_PORT_GATE_FAILED' and not previous['nodes'] and not previous['attempts'],'PRIOR_PHASE_NOT_UNLAUNCHED'
+    assert previous['reason']=='JOINT_IDLE_OR_PORT_GATE_FAILED' and not previous.get('nodes') and not previous.get('attempts'),'PRIOR_PHASE_NOT_UNLAUNCHED'
     assert all(not phase_path(i5,mode).exists() for i5,mode,_ in MATRIX[1:]),'ANOTHER_PHASE_ALREADY_RECORDED'
     result={'status':'BLOCKED','revision':REVISION,'previous_hosts':original['hosts'],'hosts':[],
         'destination':DESTINATION,'stage':'ENVIRONMENT','npu_launched':False,'phases':[]}
