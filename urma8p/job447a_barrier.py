@@ -42,7 +42,7 @@ with tempfile.TemporaryDirectory() as d:
   import shutil
   lib=base/'build/src/collectives/libtilexr-collectives.so'
   assert hashlib.sha256(lib.read_bytes()).hexdigest()=='4f158a87dea05969c45d9be8a49d6c6c3b8fc7a530abdea0676696d3f80745a9'
-  path=base/('cq-barrier-v1-'+str(strict))
+  path=base/('cq-barrier-v2-'+str(strict))
   kernels=path/'tilexr/kernels'
   kernels.mkdir(parents=True)
   shutil.copyfile(lib,path/lib.name)
@@ -63,14 +63,24 @@ for _ in range(90):
     if any(f.stat().st_size for f in local.parent.glob('ports-*/j447-cq-b1-after-stdout.log')):break
     time.sleep(5)
 else:raise RuntimeError('Pending b1 port check')
+from job447a_health import health
+before=health()
 for i,strict in enumerate([0,1,1,0]):
-    tag='j447-barrier-'+str(i)
+    tag='j447-barrier-'+str(i+4)
     v,rc=call(tag,dict(action='run_smoke',operator_mode='hybrid',weights=[7,6,2],barrier=strict,
-        linked=row['rows'][strict]['linked'],peer_bytes=134217728,checks=8,warmup=10,iterations=400,batches=1,
+        watch_occupancy=True,linked=row['rows'][strict]['linked'],peer_bytes=134217728,checks=8,warmup=10,iterations=400,batches=1,
         run_seconds=180,chunk_kib=2048,payload_batch=4,require_device_status=True,timeout=260))
-    assert v and v['revision']==revision and len(v['ranks'])==8
-    print(json.dumps(dict(case=tag,strict=strict,status=v['status'],validated=sum(x['validated'] for x in v['ranks']),
+    if not v or 'ranks' not in v:
+        raise RuntimeError(str(v)[:800] if v else 'No structured result')
+    assert v['revision']==revision and len(v['ranks'])==8
+    samples=v.get('occupancy_samples',[])
+    print(json.dumps(dict(case=tag,probes=len(samples),unknown=sum(x.get('query_exit')!=0 for x in samples),all_owned_samples=sum(len(x.get('processes',[]))==8 and all(p['owned'] for p in x['processes']) for x in samples),foreign_devices=sorted({p['device'] for x in samples for p in x.get('processes',[]) if not p['owned']}),strict=strict,status=v['status'],validated=sum(x['validated'] for x in v['ranks']),
         rates=[y['remote_payload_GBps'] for x in v['ranks'] for y in x['records'] if 'remote_payload_GBps' in y],
         errors=re.findall(r'rank=\d+ FAIL device status [a-z0-9= -]+',json.dumps(v['errors']))[:4])),flush=True)
     state,rc=call(tag+'-after',dict(action='inspect_device_availability',timeout=45))
     assert not rc and state['idle_device_count']==8 and not state['processes']
+
+after=health()
+both=before.keys() & after.keys()
+print(json.dumps(dict(stage='link_counters',matched=len(both),missing=120-len(both),
+    changed={k:[before[k],after[k]] for k in sorted(both) if before[k]!=after[k]})))
