@@ -1,21 +1,24 @@
 """Fetch the exact baseline on green Windows and stream its verified tar to worker-0."""
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
 import shlex
 import subprocess
 import tempfile
+import tarfile
 
 REV = "99f2e41e0439eecb7b4f7ccb4c7f0d06afbf9b8b"
-ARCHIVE_SHA = "ad8a47428bb7f9422c08ff8e587764fcfc9dea214c841304a2f2cf54c27d8961"
+ARCHIVE_SHA = "d60a478d3adb8ab8fca8eab09af86849b6ea67a5946715e0d37103afa4610759"
+MANIFEST_SHA = "1e786b03ffd05f4a637b534f8610391eb22c53ce1a741b08eed7f8158b3dbb21"
 
 REMOTE = r'''
 import datetime, fcntl, hashlib, json, os
 from pathlib import Path, PurePosixPath
 import shutil, subprocess, sys, tarfile, tempfile
 REV="99f2e41e0439eecb7b4f7ccb4c7f0d06afbf9b8b"
-EXPECTED="ad8a47428bb7f9422c08ff8e587764fcfc9dea214c841304a2f2cf54c27d8961"
+EXPECTED="d60a478d3adb8ab8fca8eab09af86849b6ea67a5946715e0d37103afa4610759"
 SESSION="a8c4635d-266c-430c-ba6a-c8f2f5c70aaa"
 JOB="ma-job-a5cdf6eb-fc9e-4a56-b80c-fdceb800e7fe"
 assert os.environ.get("MA_JOB_NAME")==JOB, "Job identity mismatch"
@@ -36,7 +39,7 @@ with archive.open("wb") as dst:
         total+=len(chunk)
         assert total<=32*1024**2, "Archive exceeds expected source size"
         h.update(chunk); dst.write(chunk)
-assert h.hexdigest()==EXPECTED and total==12124160, "Archive differs from blue baseline"
+assert h.hexdigest()==EXPECTED and total==12103680, "Archive differs from blue baseline"
 repo=root/"repos/DeepGEMM-Ascend-99f2e41"
 manifest=audit/"source_manifest.json"
 def sha(p):
@@ -114,6 +117,51 @@ print(json.dumps(report,separators=(",",":")))
 '''
 
 
+def canonical_archive(repo, archive, env):
+    """Read raw Git blobs, bypassing checkout conversions and Git tar preferences."""
+    rows=subprocess.check_output(["git","-C",str(repo),"ls-tree","-rz","--full-tree",REV],env=env).split(b"\0")
+    batch=subprocess.Popen(["git","-C",str(repo),"cat-file","--batch"],env=env,
+                           stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE)
+    manifest=[]
+    try:
+        with tarfile.open(archive,"w",format=tarfile.PAX_FORMAT,pax_headers={"comment":REV}) as tf:
+            for row in rows:
+                if not row:
+                    continue
+                metadata,name=row.split(b"\t",1)
+                mode,kind,oid=metadata.split()
+                if mode==b"160000":
+                    continue  # These three optional submodules are not inputs to the native full5 target.
+                assert mode in [b"100644",b"100755"] and kind==b"blob"
+                batch.stdin.write(oid+b"\n")
+                batch.stdin.flush()
+                header=batch.stdout.readline().split()
+                assert header[0]==oid and header[1]==b"blob"
+                size=int(header[2])
+                data=batch.stdout.read(size)
+                assert len(data)==size and batch.stdout.read(1)==b"\n"
+                name=name.decode("utf-8")
+                member=tarfile.TarInfo(name)
+                member.mode=int(mode,8)&0o777
+                member.size=size
+                member.mtime=0
+                member.uid=member.gid=0
+                member.uname=member.gname=""
+                tf.addfile(member,io.BytesIO(data))
+                manifest.append([name,mode.decode("ascii"),hashlib.sha256(data).hexdigest()])
+        batch.stdin.close()
+        assert batch.wait(timeout=30)==0
+    finally:
+        if batch.poll() is None:
+            batch.kill()
+            batch.wait(timeout=5)
+        batch.stdout.close()
+        batch.stderr.close()
+    digest=hashlib.sha256(json.dumps(manifest,ensure_ascii=False,separators=(",",":")).encode("utf-8")).hexdigest()
+    assert len(manifest)==425 and digest==MANIFEST_SHA, "Git blob contents differ from blue baseline"
+    assert hashlib.sha256(archive.read_bytes()).hexdigest()==ARCHIVE_SHA, "Canonical archive differs"
+
+
 def main():
     logs=Path.cwd()/"megamoe64-source-transfer"
     logs.mkdir(exist_ok=True)
@@ -132,10 +180,7 @@ def main():
                 print(json.dumps({"stage":"windows_git","step":i,"exit":p.returncode,"log":str(logs/f"git-{i}.log")}))
                 return 1
         archive=Path(tmp)/"baseline.tar"
-        p=subprocess.run(["git","-C",str(repo),"archive","--format=tar","--output",str(archive),REV],
-                         capture_output=True,env=env,timeout=30)
-        assert p.returncode==0
-        assert hashlib.sha256(archive.read_bytes()).hexdigest()==ARCHIVE_SHA, "Windows archive hash differs"
+        canonical_archive(repo,archive,env)
         ssh=Path(os.environ.get("SystemRoot","C:/Windows"))/"System32/OpenSSH/ssh.exe"
         argv=[str(ssh),"-o","BatchMode=yes","-o","IdentitiesOnly=yes","-o","ConnectTimeout=10",
               "-o","StrictHostKeyChecking=accept-new","-i","C:/Users/d00943142/.ssh/public_huabei3_fp8.pem",
