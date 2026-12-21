@@ -78,6 +78,8 @@ def run(case):
     backend=case.get('backend','tilexr');mode=case.get('mode','perf')
     assert backend in ['hccl','tilexr'] and mode in ['check','perf']
     assert case.get('interleave',0)==0 and case.get('no_credit',1)==1
+    driver=case.get('driver','alltoall_verify')
+    assert driver in ['alltoall_verify','alltoall_sparse-v1']
     outdir=base+'/results/'+label
     fanout('test ! -e '+outdir+'; mkdir -p '+outdir,label=label+'-prepare')
     env={'HCCL_SOCKET_IFNAME':network['nic'],'HCCL_OP_EXPANSION_MODE':'AI_CPU','HCCL_CONNECT_TIMEOUT':'120','HCCL_WHITELIST_DISABLE':'1'}
@@ -87,7 +89,7 @@ def run(case):
         if key in case:env[name]=str(case[key])
     if backend=='hccl':assert not any(k.startswith('TILEXR_') for k in env)
     rounds=case.get('rounds',12);slots=case.get('window',4)
-    command='timeout '+str(case.get('timeout',900))+' '+mpi+' '+exports(env)+' '+base+'/rank_runner.sh '+outdir+' '+build+'/install/lib '+build+'/alltoall_verify '+backend+' '+mode+' 1073741824 '+str(rounds)+' '+str(slots)+' '+str(case.get('delay_rank',-1))+' '+str(case.get('delay_ms',20))
+    command='timeout '+str(case.get('timeout',900))+' '+mpi+' '+exports(env)+' '+base+'/rank_runner.sh '+outdir+' '+build+'/install/lib '+build+'/'+driver+' '+backend+' '+mode+' 1073741824 '+str(rounds)+' '+str(slots)+' '+str(case.get('delay_rank',-1))+' '+str(case.get('delay_ms',20))
     (case_root/(label+'-command.txt')).write_text(command)
     (case_root/(label+'-config.json')).write_text(json.dumps(dict(revision='287edf058f2941e56022a435a21b49ecc74e188d',case=case,env=env,job=job),indent=2))
     p=call(command,case.get('timeout',900)+30,label+'-run');text=collect(outdir,label)
