@@ -12,13 +12,15 @@ assert os.environ.get('MA_JOB_NAME')==JOB and os.environ.get('VC_TASK_INDEX')=='
 root=pathlib.Path('/tmp/tilexr/hapi-dhp')/JOB
 run=pathlib.Path('/mnt/sfsturbo/tilexr/workspaces/hapi-dhp/runs/20261221_174718_'+JOB)
 resultdir=run/'nodes/worker-0/results';resultdir.mkdir(parents=True,exist_ok=True)
-logdir=root/'build-logs';logdir.mkdir(parents=True,exist_ok=True)
+logdir=root/'build-logs-attempt2';logdir.mkdir(parents=True,exist_ok=True)
 sdk=root/'cann-9.3.0-beta.2-portable'
 components=root/'pkg_unpack/cann930-inspection/components'
 source=pathlib.Path('/mnt/sfsturbo/tilexr/workspaces/hapi-dhp/repos/DeepGEMM-Ascend-99f2e41')
 tilexr=pathlib.Path('/mnt/sfsturbo/tilexr/workspaces/hapi-dhp/installs/tilexr-sdk-2018be38c187')
 build=root/'build/pooled_full5'
-report={'job':JOB,'revision':REV,'worker':0,'source':str(source),'sdk':str(sdk),'build_dir':str(build),
+if (resultdir/'build_result.json').is_file() and not (resultdir/'build_result_attempt1.json').exists():
+    shutil.copy2(resultdir/'build_result.json',resultdir/'build_result_attempt1.json')
+report={'job':JOB,'revision':REV,'worker':0,'attempt':2,'source':str(source),'sdk':str(sdk),'build_dir':str(build),
         'installer_executed':False,'npu_launched':False,'steps':[]}
 def sha(path):
     h=hashlib.sha256()
@@ -87,7 +89,17 @@ try:
                PYTHONPYCACHEPREFIX=str(root/'pycache'),ASCEND_CACHE_PATH=str(root/'jit_cache'),
                COMBINE_WQE_BATCH='32',COMBINE_R3='1',COMBINE_M2='0',TILEXR_TEST_RUN_ID='full5-build-4a055577-worker0')
     env.pop('COMBINE_SLICE_CHANNELS',None)
-    (root/'build-env.json').write_text(json.dumps({k:env[k] for k in ['ASCEND_HOME_PATH','ASCEND_OPP_PATH','TILEXR_PREFIX','CXX','LD_LIBRARY_PATH','PATH','PYTHONPYCACHEPREFIX','ASCEND_CACHE_PATH','COMBINE_WQE_BATCH','COMBINE_R3','COMBINE_M2']},indent=2)+'\n')
+    include_roots=[sdk/'aarch64-linux/asc/include',sdk/'aarch64-linux/include/ascendc',sdk/'aarch64-linux/ascendc/include']
+    matching=[p for p in include_roots if (p/'c_api/asc_simd.h').is_file()]
+    if not matching:
+        found=[p for p in (sdk/'aarch64-linux').rglob('asc_simd.h') if p.parent.name=='c_api' and p.is_file()]
+        assert found and len({sha(p) for p in found})==1, 'Cannot identify an unambiguous 9.3 asc_simd header'
+        matching=[found[0].parent.parent]
+    headers=[str(matching[0]),str(sdk/'include')]
+    env['CPATH']=':'.join(headers+([env['CPATH']] if env.get('CPATH') else []))
+    env['CPLUS_INCLUDE_PATH']=':'.join(headers+([env['CPLUS_INCLUDE_PATH']] if env.get('CPLUS_INCLUDE_PATH') else []))
+    report['header_search_paths']=headers
+    (root/'build-env.json').write_text(json.dumps({k:env[k] for k in ['ASCEND_HOME_PATH','ASCEND_OPP_PATH','TILEXR_PREFIX','CXX','LD_LIBRARY_PATH','PATH','CPATH','CPLUS_INCLUDE_PATH','PYTHONPYCACHEPREFIX','ASCEND_CACHE_PATH','COMBINE_WQE_BATCH','COMBINE_R3','COMBINE_M2']},indent=2)+'\n')
     for label,argv in [('bisheng_version',[str(sdk/'bin/bisheng'),'--version']),('linker_version',[str(sdk/'bin/ld.lld'),'--version']),('runtime_ldd',['ldd',str(sdk/'lib64/libascendcl.so')])]:
         code,log=command(label,argv,env,20)
         assert code==0, label+' failed'
@@ -108,8 +120,9 @@ except Exception as exc:
     report.update(status='COMPILE_FAILED',error_type=type(exc).__name__,error=str(exc)[:350])
 finally:
     (resultdir/'build_result.json').write_text(json.dumps(report,indent=2)+'\n')
+    (resultdir/'build_result_attempt2.json').write_text(json.dumps(report,indent=2)+'\n')
     sharedlogs=run/'nodes/worker-0/logs';sharedlogs.mkdir(parents=True,exist_ok=True)
-    for log in logdir.glob('*.log'):shutil.copy2(log,sharedlogs/log.name)
+    for log in logdir.glob('*.log'):shutil.copy2(log,sharedlogs/('attempt2-'+log.name))
 print(json.dumps(report,separators=(',',':')))
 raise SystemExit(0 if report.get('status')=='COMPILE_PASS' else 1)
 '''
