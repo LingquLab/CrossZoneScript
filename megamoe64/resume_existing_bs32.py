@@ -7,7 +7,7 @@ import concurrent.futures,hashlib,json,os,pathlib,re,shutil,signal,socket,subpro
 JOB='ma-job-4a055577-8d4d-4c2e-a34c-d063605b2f9b'
 assert os.environ.get('MA_JOB_NAME')==JOB and os.environ.get('VC_TASK_INDEX')=='0'
 REV='99f2e41e0439eecb7b4f7ccb4c7f0d06afbf9b8b'
-RUN='full5-99f2e41-cann930-bs32-i2'
+RUN='full5-99f2e41-cann930-bs32-i3'
 ROOT=pathlib.Path('/tmp/tilexr/hapi-dhp')/JOB
 BASE=pathlib.Path('/mnt/sfsturbo/tilexr/workspaces/hapi-dhp/runs/20261221_174718_'+JOB)
 CASE=BASE/RUN
@@ -29,7 +29,7 @@ assert previous.get('run_id')=='full5-99f2e41-cann930-bs32-i1' and previous.get(
 def check_connection(i):
  if i==0:return {'worker':0,'ok':True}
  ip,port=NODES[i]
- command=['ssh','-o','BatchMode=yes','-o','ConnectTimeout=15','-o','StrictHostKeyChecking=accept-new','-p',str(port),'root@'+ip,'python3 -']
+ command=['ssh','-F','/dev/null','-o','BatchMode=yes','-o','ConnectTimeout=15','-o','StrictHostKeyChecking=accept-new','-p',str(port),'root@'+ip,'python3 -']
  probe="import json,os;print(json.dumps([os.environ.get('MA_JOB_NAME'),os.environ.get('VC_TASK_INDEX')]))"
  for attempt in range(2):
   try:
@@ -128,7 +128,7 @@ raise SystemExit(0 if ok else 1)
 """
 def invoke(index,mode):
  cfg={'index':index,'mode':mode,'job':JOB,'root':str(ROOT),'case':str(CASE),'source':str(SRC),'archive':str(archive),'sdk_sha':sdk_sha,'expected':EXPECTED,'run_id':RUN,'published':str(BASE/'nodes/worker-0/results/artifacts/attempt5')}
- argv=['python3','-'] if index==0 else ['ssh','-o','BatchMode=yes','-o','ConnectTimeout=15','-o','StrictHostKeyChecking=accept-new','-p',str(NODES[index][1]),'root@'+NODES[index][0],'python3 -']
+ argv=['python3','-'] if index==0 else ['ssh','-F','/dev/null','-o','BatchMode=yes','-o','ConnectTimeout=15','-o','StrictHostKeyChecking=accept-new','-p',str(NODES[index][1]),'root@'+NODES[index][0],'python3 -']
  try:
   p=subprocess.run(argv,input='C='+repr(cfg)+'\n'+NODE,capture_output=True,text=True,timeout=370 if mode=='run' else 240)
   path=CASE/(mode+'-worker'+str(index));path.with_suffix('.stdout').write_text(p.stdout);path.with_suffix('.stderr').write_text(p.stderr)
