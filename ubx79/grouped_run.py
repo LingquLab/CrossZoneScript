@@ -1,4 +1,5 @@
 import json
+import datetime
 import pathlib
 import shlex
 import subprocess
@@ -88,6 +89,17 @@ def main():
     hccp=pathlib.Path('/root/selfgz182118911890/run_package/hcomm/x86_64-linux/lib64/libra.so')
     assert hashlib.sha256(hccp.read_bytes()).hexdigest()=='2dfe7a5d97efab98a38ce666c94bcc3f6a4f474d58cf14a4b342981523ee28e0'
     MATRIX.mkdir(exist_ok=True)
+    phase_state=MATRIX/'phase-state.json'
+    phase_state.write_text(json.dumps({'pid':os.getpid(),'state':'RUNNING','started':time.time()}))
+    # 已确认旧主控和 worker 消失时，仅终结旧 receipt 的 RUNNING 标记，保留原始失败目录。
+    current=MATRIX/'current-attempt.json'
+    if current.is_file():
+        old_attempt=pathlib.Path(json.loads(current.read_text())['attempt'])/'receipt.json'
+        if old_attempt.is_file():
+            value=json.loads(old_attempt.read_text())
+            if value['state']=='RUNNING' and not pathlib.Path('/proc',str(value.get('pid',0))).exists():
+                value.update(state='INTERRUPTED',termination_source='unknown; previous controller no longer exists')
+                old_attempt.write_text(json.dumps(value,indent=2))
     release=ROOT/'source/dispatch/dispatch-release'
     sys.path.insert(0,str(release/'tests/hardware'))
     # 校准完成后、真正启动 worker 前再检查占用，避免其他任务在校准期间抢占卡。
@@ -132,12 +144,20 @@ def main():
         with log.open('wb') as stream:
             process=subprocess.Popen(command,env=env,stdout=stream,stderr=subprocess.STDOUT,start_new_session=True)
             receipt['pid']=process.pid; receipt_path.write_text(json.dumps(receipt,indent=2))
-            try: code=process.wait(timeout=180)
-            except subprocess.TimeoutExpired:
-                os.killpg(process.pid,signal.SIGTERM)
-                try: process.wait(timeout=10)
-                except subprocess.TimeoutExpired: os.killpg(process.pid,signal.SIGKILL); process.wait()
-                code=124
+            started=time.monotonic()
+            while True:
+                try:
+                    code=process.wait(timeout=5); break
+                except subprocess.TimeoutExpired:
+                    # 持续输出保持 SSH 数据流活跃，记录当前子进程而不改变测试轮次。
+                    heartbeat={'heartbeat':True,'path':selected,'tokens_per_peer':tokens,'tokens_per_wqe':group,'controller_pid':process.pid,'phase_pid':os.getpid(),'elapsed_s':round(time.monotonic()-started,1)}
+                    phase_state.write_text(json.dumps(heartbeat|{'state':'RUNNING','time':time.time()}))
+                    print(json.dumps(heartbeat),flush=True)
+                    if time.monotonic()-started<180: continue
+                    os.killpg(process.pid,signal.SIGTERM)
+                    try: process.wait(timeout=10)
+                    except subprocess.TimeoutExpired: os.killpg(process.pid,signal.SIGKILL); process.wait()
+                    code=124; break
         receipt.update(state='EXITED',exit_code=code); receipt_path.write_text(json.dumps(receipt,indent=2))
         if code:
             print(json.dumps({'failed_case':receipt}),flush=True)
@@ -159,6 +179,7 @@ def main():
     passed=[v for v in results if v is not None]
     (MATRIX/'verified-results.json').write_text(json.dumps(passed,indent=2))
     assert len([v for v in passed if v['path']==selected])==12
+    phase_state.write_text(json.dumps({'pid':os.getpid(),'state':'EXITED','exit_code':0,'phase':selected,'time':time.time()}))
     print(json.dumps({'phase_passed':selected,'passed_cases':len(passed),'expected_total':24,'result_file':str(MATRIX/'verified-results.json')}),flush=True)
 
 if __name__=='__main__': main()
@@ -174,8 +195,11 @@ def main():
                        capture_output=True, text=True, timeout=30)
     assert p.returncode == 0, p.stderr[-1000:]
     p = subprocess.run(['ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10',
+                        '-o', 'ServerAliveInterval=5', '-o', 'ServerAliveCountMax=6',
                         'root@90.90.93.79', 'python3 -u ' + shlex.quote(remote + '/grouped_run.py')],
                        capture_output=True, text=True, timeout=920)
+    stamp = datetime.datetime.now().strftime('%Y%m%dT%H%M%S')
+    (STAGE / ('grouped-run-' + stamp + '.log')).write_text(p.stdout + p.stderr, encoding='utf-8')
     (STAGE / 'grouped-run-output.log').write_text(p.stdout + p.stderr, encoding='utf-8')
     # 完整单卡统计保留在绿区结果文件；跨区仅返回矩阵统计，限制 envelope 转义后的体积。
     lines = []
@@ -183,6 +207,8 @@ def main():
         try:
             value = json.loads(line)
         except ValueError:
+            continue
+        if isinstance(value, dict) and value.get('heartbeat'):
             continue
         if isinstance(value, dict) and 'tokens_per_wqe' in value and 'system_send_GBps' in value:
             value = {key: item for key, item in value.items() if key not in ('per_rank', 'directory')}
