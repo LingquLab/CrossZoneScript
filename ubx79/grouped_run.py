@@ -106,6 +106,9 @@ def main():
     env['LD_LIBRARY_PATH']=':'.join([str(OLD/'urma-install/lib'),str(hccp.parent),env.get('LD_LIBRARY_PATH','')])
     env['TILEXR_UDMA_ROOTINFO_PATH']=str(rootinfo)
     env['UBX_EP16_URMA_QP_ROUTE']='topology' if selected=='within_4p' else 'port_count:4'
+    # 仅为本次子进程保留 ERROR 日志；正常路径无逐轮调试输出，设备计时边界不变。
+    runtime_logs=MATRIX/'runtime-logs'; runtime_logs.mkdir(exist_ok=True)
+    env.update(ASCEND_SLOG_PRINT_TO_STDOUT='1',ASCEND_GLOBAL_LOG_LEVEL='3',ASCEND_PROCESS_LOG_PATH=str(runtime_logs))
     phase_start=time.monotonic()
     print(json.dumps({'phase':selected,'revision':REVISION,'matrix':str(MATRIX),'rootinfo':str(rootinfo)}),flush=True)
     for index,(group,tokens) in enumerate((g,t) for g in [1,4,8,16] for t in [8,16,32]):
@@ -142,6 +145,11 @@ def main():
             base=output if group==1 else output/('wqe'+str(group))
             for f in sorted((base/selected/('tokens'+str(tokens))).glob('rank*.log')):
                 sys.stderr.write('\n'+f.name+': '+'\n'.join(f.read_text(errors='replace').splitlines()[-3:])[-350:])
+            for f in sorted(attempt.rglob('local*.log')):
+                lines=f.read_text(errors='replace').splitlines()
+                if not any('[ERROR]' in v or '507033' in v for v in lines): continue
+                errors=[v for v in lines if '[ERROR]' in v or '507033' in v]
+                sys.stderr.write('\n'+f.name+': '+'\n'.join(errors[:4])[-1500:])
             raise SystemExit(code)
         base=output if group==1 else output/('wqe'+str(group))
         result=analyze(base/selected/('tokens'+str(tokens)),selected,tokens,group)
