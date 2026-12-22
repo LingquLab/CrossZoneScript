@@ -57,6 +57,14 @@ for pid in pids[:16]:
                    elapsed_seconds=max(0,int(uptime-int(stat[19])/hz)))
         parent=pathlib.Path('/proc')/stat[1]/'comm'
         if parent.is_file():row['parent_name']=parent.read_text().strip()[:64]
+        argv=[v.decode(errors='replace') for v in (path/'cmdline').read_bytes().split(bytes([0])) if v]
+        if argv:row['executable']=argv[0][:240]
+        scripts=[pathlib.Path(v).name for v in argv[1:] if v.endswith(('.py','.sh'))]
+        if scripts:row['script_names']=scripts[:2]
+        allowed={'--nnodes','--node-rank','--tokens','--local-experts','--shared','--binary','--profile','--gmm-opt','--master-port','--domain'}
+        row['test_options']={v:argv[i+1][:240] for i,v in enumerate(argv[:-1]) if v in allowed}
+        run_ids=[v.split(b'=',1)[1].decode(errors='replace')[:180] for v in (path/'environ').read_bytes().split(bytes([0])) if v.startswith(b'TILEXR_TEST_RUN_ID=')]
+        row['run_id']=run_ids[0] if run_ids else None
     except (OSError,ValueError,IndexError):row['identity']='not_visible_or_exited'
     processes.append(row)
 print(json.dumps({'worker':INDEX,'idle_devices':[d['device'] for d in devices if d['state']=='idle'],
