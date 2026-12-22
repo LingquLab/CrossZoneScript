@@ -1,4 +1,4 @@
-"""Read saved idle gate evidence and inspect one proc-mem response per worker."""
+"""Read saved idle gate evidence and identify current NPU process names without modifying workloads."""
 import json
 import os
 from pathlib import Path
@@ -11,7 +11,7 @@ import concurrent.futures,collections,json,os,pathlib,subprocess
 JOB='7fbb3c25-9e50-4d3d-bed9-3e20cdfb7923'
 assert os.environ.get('MA_JOB_NAME')=='ma-job-'+JOB
 assert os.environ.get('VC_TASK_INDEX')=='0'
-case=pathlib.Path('/mnt/sfsturbo/tilexr/workspaces/hapi-dhp/runs/clock-ep64-profile-51211142/case-bs1024-f1-opt23-profile1-i1')
+case=pathlib.Path('/mnt/sfsturbo/tilexr/workspaces/hapi-dhp/runs/clock-ep64-profile-51211142/case-bs1024-f1-opt23-profile1-i2')
 receipt=json.loads((case/'execution.json').read_text())
 assert receipt['status']=='BLOCKED' and receipt['npu_started'] is False
 polls=json.loads((case/'preflight-occupancy.json').read_text())
@@ -25,28 +25,35 @@ for idx in range(8):
     latest=records[-1] if records else {}
     historical.append({'worker':idx,'polls':len(records),'states':dict(counts),
                        'errors':sum('error' in row for row in records),
-                       'latest_devices':latest.get('devices',[])})
+                       'latest_busy_devices':[d['device'] for d in latest.get('devices',[]) if d['state']=='busy'],
+                       'latest_unknown_devices':[d['device'] for d in latest.get('devices',[]) if d['state']=='indeterminate']})
 NODE=r"""
-import json,os,re,subprocess
+import concurrent.futures,json,os,pathlib,sys
 assert os.environ.get('MA_JOB_NAME')=='ma-job-'+JOB
 assert os.environ.get('VC_TASK_INDEX')==str(INDEX)
-p=subprocess.run(['npu-smi','info','-t','proc-mem','-i','0'],capture_output=True,text=True,
-                 timeout=10,env=dict(os.environ,LC_ALL='C'))
-fields=[]
-for line in p.stdout.splitlines():
-    if ':' in line:
-        label=line.split(':',1)[0].strip()
-        if label and label not in fields:fields.append(label[:80])
-row={'worker':INDEX,'device':0,'exit_code':p.returncode,'stdout_chars':len(p.stdout),
-     'stderr_chars':len(p.stderr),'field_names':fields[:16],
-     'exact_process_fields':len(re.findall(r'Process id\s*:\s*(\d+)',p.stdout)),
-     'casefold_process_fields':len(re.findall(r'Process id\s*:\s*(\d+)',p.stdout,re.I)),
-     'exact_npu_id':bool(re.search(r'NPU ID\s*:\s*0(?:\s|$)',p.stdout)),
-     'casefold_npu_id':bool(re.search(r'NPU ID\s*:\s*0(?:\s|$)',p.stdout,re.I)),
-     'empty_process_marker':bool(re.search(r'No running processes',p.stdout,re.I)),
-     'output_excerpt':p.stdout[:320] if not fields else '',
-     'query_error_excerpt':p.stderr[:160]}
-print(json.dumps(row,separators=(',',':')))
+src=pathlib.Path('/mnt/sfsturbo/tilexr/workspaces/hapi-dhp/runs/clock-ep64-profile-51211142/source-r5/DeepGEMM-Ascend')
+sys.path.insert(0,str(src/'tests/megamoe_pooled'))
+from combine_occupancy import probe_device
+with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+    devices=list(pool.map(probe_device,range(8)))
+pids=sorted({pid for device in devices for pid in device['pids']})
+processes=[]
+uptime=float(pathlib.Path('/proc/uptime').read_text().split()[0]);hz=os.sysconf('SC_CLK_TCK')
+for pid in pids[:16]:
+    row={'pid':pid}
+    try:
+        path=pathlib.Path('/proc')/str(pid)
+        stat=(path/'stat').read_text().rsplit(')',1)[1].split()
+        row.update(name=(path/'comm').read_text().strip()[:64],state=stat[0],
+                   elapsed_seconds=max(0,int(uptime-int(stat[19])/hz)))
+        parent=pathlib.Path('/proc')/stat[1]/'comm'
+        if parent.is_file():row['parent_name']=parent.read_text().strip()[:64]
+    except (OSError,ValueError,IndexError):row['identity']='not_visible_or_exited'
+    processes.append(row)
+print(json.dumps({'worker':INDEX,'idle_devices':[d['device'] for d in devices if d['state']=='idle'],
+      'busy_devices':[d['device'] for d in devices if d['state']=='busy'],
+      'unknown_devices':[d['device'] for d in devices if d['state']=='indeterminate'],
+      'processes':processes},separators=(',',':')))
 """
 def probe(idx):
     ip,port=nodes[idx]
@@ -63,7 +70,7 @@ with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
     probes=list(pool.map(probe,range(8)))
 print(json.dumps({'job_id':JOB,'previous_status':receipt['status'],'tests_started':False,
       'polls':len(polls),'observation_span_seconds':round(polls[-1]['monotonic']-polls[0]['monotonic'],2) if polls else 0,
-      'historical':historical,'current_device0_probes':probes},separators=(',',':')))
+      'historical':historical,'current_all_device_occupancy':probes},separators=(',',':')))
 '''
 
 
