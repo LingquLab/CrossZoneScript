@@ -13,7 +13,8 @@ from decimal import localcontext
 BASE=Path(sys.argv[1])
 assert BASE.is_dir() and BASE.name.startswith('urma-rootinfo79-')
 MODE=sys.argv[2]
-assert MODE in ('within_4p','same_zone_across_4p')
+TOKENS=tuple(int(x) for x in sys.argv[3:])
+assert MODE in ('within_4p','same_zone_across_4p') and TOKENS and all(x in (8,16,32) for x in TOKENS)
 PREVIOUS=Path('/root/urma-bandwidth79-qRT7tD')
 SOURCE=PREVIOUS/'source/dispatch/dispatch-release'
 BUILD=PREVIOUS/'build'
@@ -121,7 +122,7 @@ try:
                 result['worker_logs']=short_logs(out)
                 result['controller_tail']=[x[:240] for x in log.read_text(errors='replace').splitlines()[-5:]]
                 raise RuntimeError(path+' worker/controller exit '+str(code))
-        for tokens in [8,16,32]:
+        for tokens in TOKENS:
             case=out/path/('tokens'+str(tokens));s=json.loads((case/'summary.json').read_bytes())
             assert s['passed'] and s['backend']=='urma' and s['measured']==50 and s['warmup']==10
             assert list(s['devices'])==devices and s['clock_aligned']
@@ -161,8 +162,9 @@ raise SystemExit(0 if result['passed'] else 1)
 '''
 parser=argparse.ArgumentParser()
 parser.add_argument('--args-file',type=Path,required=True)
-mode=json.loads(parser.parse_args().args_file.read_text())['path']
-assert mode in ('within_4p','same_zone_across_4p')
+args=json.loads(parser.parse_args().args_file.read_text())
+mode=args['path'];tokens=tuple(args.get('tokens',[8]))
+assert mode in ('within_4p','same_zone_across_4p') and all(x in (8,16,32) for x in tokens)
 host='root@90.90.93.79'
 opts=['-o','BatchMode=yes','-o','ConnectTimeout=10','-o','ServerAliveInterval=10']
 work=Path(tempfile.mkdtemp(prefix='urma-resume-green-'))
@@ -177,7 +179,7 @@ try:
     report['directory']=directory
     p=subprocess.run(['scp',*opts,str(script),host+':'+directory+'/remote_resume.py'],capture_output=True,text=True,timeout=60)
     assert p.returncode==0,'script upload failed: '+p.stderr[-300:]
-    command='source /usr/local/Ascend/cann-9.3.0/set_env.sh >/dev/null 2>&1; python3 '+directory+'/remote_resume.py '+directory+' '+mode
+    command='source /usr/local/Ascend/cann-9.3.0/set_env.sh >/dev/null 2>&1; python3 '+directory+'/remote_resume.py '+directory+' '+mode+' '+' '.join(map(str,tokens))
     p=subprocess.run(['ssh',*opts,host,'bash -lc '+shlex.quote(command)],capture_output=True,timeout=2300)
     (work/'ssh.stdout').write_bytes(p.stdout);(work/'ssh.stderr').write_bytes(p.stderr)
     exit_code=p.returncode
