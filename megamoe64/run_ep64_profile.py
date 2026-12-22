@@ -1,9 +1,14 @@
 """Build and run one pinned 64P FULL5 profile on the operator-provided clock job."""
 import concurrent.futures
+import hashlib
+import io
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
+import shlex
 import subprocess
+import tarfile
+import tempfile
 import time
 
 JOB = '7fbb3c25-9e50-4d3d-bed9-3e20cdfb7923'
@@ -16,8 +21,9 @@ WORKERS = [('10.129.108.192', 30062), ('10.129.107.164', 30106),
            ('10.129.104.41', 30111), ('10.129.107.34', 30112)]
 MASTER = WORKERS[0][0]
 RUN = '/mnt/sfsturbo/tilexr/workspaces/hapi-dhp/runs/clock-ep64-profile-51211142'
-SRC = RUN + '/DeepGEMM-Ascend'
+SRC = RUN + '/source-r4/DeepGEMM-Ascend'
 BUILD = SRC + '/.build/pooled_full5'
+PHASE = 'prepare'
 SDK_CANDIDATES = [
     '/mnt/sfsturbo/tilexr/workspaces/c00996840/installs/tilexr-sdk',
     '/mnt/sfsturbo/tilexr/workspaces/hapi-dhp/installs/tilexr-sdk-2018be38c187',
@@ -36,7 +42,9 @@ print('__NODE__'+json.dumps({'worker':INDEX,'hostname':socket.gethostname(),'npu
 
 def remote_python(worker, code, timeout):
     ip, port = WORKERS[worker]
-    body = 'JOB=' + repr(JOB) + '\nINDEX=' + str(worker) + '\n' + code
+    body = ('JOB=' + repr(JOB) + '\nINDEX=' + str(worker) +
+            '\nimport os\nassert os.environ.get("MA_JOB_NAME")=="ma-job-"+JOB\n'
+            'assert os.environ.get("VC_TASK_INDEX")==str(INDEX)\n' + code)
     if worker == 0:
         argv = ['python3', '-']
     else:
@@ -51,7 +59,7 @@ def main_remote():
     root.mkdir(parents=True, exist_ok=True)
     # Fetch and verify the exact candidate once on worker 0, on shared storage.
     fetch = r'''
-import os, pathlib, shutil, subprocess
+import json, os, pathlib, shutil, subprocess
 root=pathlib.Path(RUN); src=pathlib.Path(SRC)
 root.mkdir(parents=True,exist_ok=True)
 marker=src/'.candidate_revision'
@@ -96,7 +104,13 @@ print(json.dumps({'build':str(build),'tilexr_prefix':str(sdk),'build_exit':p.ret
 '''
     build_code = 'SRC='+repr(SRC)+'\nBUILD='+repr(BUILD)+'\nSDKS='+repr(SDK_CANDIDATES)+'\n' + build_code
     p = remote_python(0, build_code, 1000)
+    (root/'build.stdout').write_text(p.stdout,encoding='utf-8')
+    (root/'build.stderr').write_text(p.stderr,encoding='utf-8')
     assert p.returncode == 0, p.stderr[-1500:]
+    if PHASE == 'prepare':
+        print(json.dumps({'stage':'BUILD_PASS','job_id':JOB,'revision':REV,
+                          'source':SRC,'build':BUILD,'tests_started':False}))
+        return
     # Each worker launches its own 8 local ranks; all write to the shared run tree.
     run_code = r'''
 import json,os,pathlib,subprocess
@@ -126,6 +140,50 @@ assert p.returncode==0
     print(json.dumps(report,separators=(',',':')))
     assert report['status']=='PASS'
 
+def extract_candidate(archive, stage):
+    """Read exact Git archive bytes without checkout newline conversion."""
+    with tarfile.open(fileobj=io.BytesIO(archive), mode='r:') as tf:
+        assert tf.pax_headers.get('comment') == REV, 'Archive revision differs'
+        for member in tf:
+            name = PurePosixPath(member.name)
+            assert not name.is_absolute() and '..' not in name.parts
+            dest = stage.joinpath(*name.parts)
+            if member.isdir():
+                dest.mkdir(parents=True, exist_ok=True)
+            else:
+                assert member.isfile(), 'Unexpected Git archive member type'
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                dest.write_bytes(tf.extractfile(member).read())
+                dest.chmod(0o755 if member.mode & 0o111 else 0o644)
+    (stage/'.candidate_revision').write_text(REV+'\n', encoding='utf-8')
+
+
+STAGE_REMOTE = r'''
+import hashlib,io,json,os,pathlib,tarfile
+assert os.environ.get('MA_JOB_NAME') == 'ma-job-' + JOB, 'Wrong gateway job'
+assert os.environ.get('VC_TASK_INDEX') == '0', 'Wrong gateway worker'
+data=__import__('sys').stdin.buffer.read(32*1024*1024+1)
+assert len(data)<=32*1024*1024 and hashlib.sha256(data).hexdigest()==DIGEST, 'Transfer digest mismatch'
+dest=pathlib.Path(SRC)
+assert not dest.exists(), 'Staging destination exists: inspect before retry'
+dest.mkdir(parents=True)
+with tarfile.open(fileobj=io.BytesIO(data),mode='r:gz') as tf:
+    for member in tf:
+        name=pathlib.PurePosixPath(member.name)
+        assert not name.is_absolute() and '..' not in name.parts
+        assert name.parts and name.parts[0]=='DeepGEMM-Ascend'
+        target=dest.joinpath(*name.parts[1:])
+        if member.isdir(): target.mkdir(parents=True,exist_ok=True)
+        else:
+            assert member.isfile(), 'Nonregular source member'
+            target.parent.mkdir(parents=True,exist_ok=True)
+            target.write_bytes(tf.extractfile(member).read())
+            target.chmod(0o755 if member.mode&0o111 else 0o644)
+assert (dest/'.candidate_revision').read_text().strip()==REV
+print(json.dumps({'stage':'SOURCE_STAGED','revision':REV,'archive_sha256':DIGEST}))
+'''
+
+
 def main():
     # Git EXEC starts in the green Windows session, outside ModelArts. Re-enter
     # the operator-provided job gateway before touching any job state.
@@ -137,27 +195,32 @@ def main():
     source = Path(__file__).read_text(encoding='utf-8')
     # The job cannot reach GitHub directly. Fetch the pinned source from GitHub
     # on this green host and stream a local archive into the job gateway.
-    import tempfile, tarfile
     with tempfile.TemporaryDirectory(prefix='ep64-source-') as tmp:
         checkout = Path(tmp) / 'checkout'
-        subprocess.run(['git','clone','--quiet','https://github.com/LingquLab/DeepGEMM-Ascend.git',str(checkout)],check=True,timeout=300)
-        subprocess.run(['git','-C',str(checkout),'fetch','--quiet','origin',REV],check=True,timeout=180)
-        subprocess.run(['git','-C',str(checkout),'checkout','--quiet','--detach',REV],check=True,timeout=60)
-        assert subprocess.check_output(['git','-C',str(checkout),'rev-parse','HEAD'],text=True).strip()==REV
+        git_env = dict(os.environ,GIT_TERMINAL_PROMPT='0',GCM_INTERACTIVE='Never')
+        subprocess.run(['git','init','--quiet',str(checkout)],check=True,timeout=30,env=git_env)
+        subprocess.run(['git','-C',str(checkout),'remote','add','origin','https://github.com/LingquLab/DeepGEMM-Ascend.git'],check=True,timeout=30,env=git_env)
+        fetched=subprocess.run(['git','-C',str(checkout),'fetch','--quiet','--depth','1','origin',REV],capture_output=True,text=True,timeout=180,env=git_env)
+        Path('source-fetch.stdout').write_text(fetched.stdout,encoding='utf-8')
+        Path('source-fetch.stderr').write_text(fetched.stderr,encoding='utf-8')
+        assert fetched.returncode==0, 'Green host candidate fetch failed; saved source-fetch.stderr'
+        assert subprocess.check_output(['git','-C',str(checkout),'rev-parse','FETCH_HEAD'],text=True).strip()==REV
         stage = Path(tmp) / 'DeepGEMM-Ascend'
         stage.mkdir()
         archive = subprocess.check_output(['git','-C',str(checkout),'archive','--format=tar',REV])
-        tarfile.TarFile(fileobj=__import__('io').BytesIO(archive),mode='r:').extractall(stage)
-        (stage/'.candidate_revision').write_text(REV+'\n',encoding='utf-8')
+        extract_candidate(archive, stage)
         tarpath = Path(tmp) / 'source.tar.gz'
         with tarfile.open(tarpath,'w:gz') as tf:
             tf.add(stage,arcname='DeepGEMM-Ascend',recursive=True)
-        # Stage into the shared job path using the gateway's shell tar reader.
+        digest=hashlib.sha256(tarpath.read_bytes()).hexdigest()
+        stage_code=('JOB='+repr(JOB)+'\nREV='+repr(REV)+'\nSRC='+repr(SRC)+
+                    '\nDIGEST='+repr(digest)+'\n'+STAGE_REMOTE)
+        # Check the exact job before staging and verify the transferred archive.
         stage_argv = [str(ssh), '-T', '-o', 'BatchMode=yes', '-o', 'IdentitiesOnly=yes',
                       '-o', 'ConnectTimeout=10', '-o', 'ConnectionAttempts=1',
                       '-o', 'StrictHostKeyChecking=accept-new', '-i', str(key),
                       '-p', str(GATEWAY_PORT), 'root@' + GATEWAY,
-                      "mkdir -p /mnt/sfsturbo/tilexr/workspaces/hapi-dhp/runs/clock-ep64-profile-51211142 && tar -xzf - -C /mnt/sfsturbo/tilexr/workspaces/hapi-dhp/runs/clock-ep64-profile-51211142"]
+                      'python3 -c '+shlex.quote(stage_code)]
         with tarpath.open('rb') as src_tar:
             staged = subprocess.run(stage_argv,input=src_tar.read(),capture_output=True,timeout=180)
         assert staged.returncode==0, staged.stderr.decode(errors='replace')[-500:]
