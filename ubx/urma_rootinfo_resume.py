@@ -1,13 +1,16 @@
 """Resume the two requested exchanges using verified build and topology; bounded output."""
 import json
 import subprocess
+import tempfile
+import shlex
 from pathlib import Path
 
 REMOTE = r'''
 import hashlib,json,os,re,signal,statistics,subprocess,sys,tempfile
 from pathlib import Path
 from decimal import localcontext
-BASE=Path(tempfile.mkdtemp(prefix='urma-rootinfo79-',dir='/root'))
+BASE=Path(sys.argv[1])
+assert BASE.is_dir() and BASE.name.startswith('urma-rootinfo79-')
 PREVIOUS=Path('/root/urma-bandwidth79-qRT7tD')
 SOURCE=PREVIOUS/'source/dispatch/dispatch-release'
 BUILD=PREVIOUS/'build'
@@ -15,7 +18,13 @@ URMA=Path('/root/ubx-sixpeer-e5c3f2fc/urma-compat-install-09da782')
 CLOCK=Path('/root/ubx-replicate4-rdma-two-groups-bs32-bc995a1-ab-188-79/clock-install')
 ROUTE=Path('/root/ubx-ep16-urma-79-topology/same_zone_across_4p-rootinfo.json')
 result={'directory':str(BASE),'revision':'74a12b68dd199f8116328608b641586f61231299',
-        'phase':'preflight','passed':False,'workload_launched':False,'cases':[]}
+        'phase':'preflight','passed':False,'workload_launched':False,'cases':[],
+        'controller_pid':os.getpid()}
+def checkpoint():
+    temp=BASE/'receipt.next.json'
+    temp.write_text(json.dumps(result,indent=2))
+    temp.replace(BASE/'receipt.json')
+checkpoint()
 def digest(p):return hashlib.sha256(p.read_bytes()).hexdigest()
 def occupancy():
     busy=[]
@@ -57,6 +66,7 @@ try:
     from clock_results import correct
     for path,devices,route in [('within_4p',[0,1,2,3],'topology'),('same_zone_across_4p',[0,4,8,12],'port_count:4')]:
         result['phase']=path
+        checkpoint()
         assert not occupancy(),'occupancy changed before path launch'
         out=BASE/path
         env=os.environ.copy()
@@ -68,9 +78,12 @@ try:
              '--exchange','--forwarders','8','--urma','--clock-install',str(CLOCK),'--path',path,
              '--tokens','8','16','32','--token-bytes','4096','--warmup','10','--measured','50','--tick-hz','1000000000','--port','21000']
         result['workload_launched']=True
+        checkpoint()
         log=BASE/(path+'.log')
         with log.open('wb') as stream:
             p=subprocess.Popen(cmd,env=env,stdout=stream,stderr=subprocess.STDOUT,start_new_session=True)
+            result['active_launcher_pid']=p.pid
+            checkpoint()
             try:code=p.wait(timeout=1000)
             except subprocess.TimeoutExpired:
                 os.killpg(p.pid,signal.SIGTERM)
@@ -106,13 +119,14 @@ try:
             item['system_duration_us']=dist(window)
             item['system_payload_GBs']=dist([s['total_bytes_per_round']/t/1000 for t in window])
             result['cases'].append(item)
-        (BASE/'receipt.json').write_text(json.dumps(result,indent=2))
+        result.pop('active_launcher_pid',None)
+        checkpoint()
     result['occupancy_after']=occupancy()
     result['phase']='complete';result['passed']=True
 except Exception as exc:
     result['error']=type(exc).__name__+': '+str(exc)
 finally:
-    (BASE/'receipt.json').write_text(json.dumps(result,indent=2))
+    checkpoint()
 # Full evidence remains local. Return selected statistics, with a strict cap including escaping.
 report=json.dumps(result,ensure_ascii=True,separators=(',',':'))
 if len(report.encode())>20000:
@@ -120,15 +134,32 @@ if len(report.encode())>20000:
 print(report)
 raise SystemExit(0 if result['passed'] else 1)
 '''
-remote_cmd="source /usr/local/Ascend/cann-9.3.0/set_env.sh >/dev/null 2>&1; python3 -"
-p=subprocess.run(['ssh','-o','BatchMode=yes','-o','ConnectTimeout=10','-o','ServerAliveInterval=10',
-                  'root@90.90.93.79',remote_cmd],input=REMOTE.encode(),capture_output=True,timeout=2300)
+host='root@90.90.93.79'
+opts=['-o','BatchMode=yes','-o','ConnectTimeout=10','-o','ServerAliveInterval=10']
+work=Path(tempfile.mkdtemp(prefix='urma-resume-green-'))
+script=work/'remote_resume.py';script.write_bytes(REMOTE.encode())
+report={'passed':False,'stage':'prepare'}
+exit_code=1
 try:
-    data=json.loads(p.stdout)
-    output=json.dumps(data,ensure_ascii=True,separators=(',',':'))
-    assert len(output.encode())<=20000
-except Exception:
-    output=json.dumps({'passed':False,'stage':'ssh_or_output','exit_code':p.returncode})
+    p=subprocess.run(['ssh',*opts,host,'mktemp -d /root/urma-rootinfo79-XXXXXX'],capture_output=True,text=True,timeout=40)
+    assert p.returncode==0,'directory creation failed: '+p.stderr[-300:]
+    directory=p.stdout.strip()
+    assert directory.startswith('/root/urma-rootinfo79-') and '/' not in directory[len('/root/'):]
+    report['directory']=directory
+    p=subprocess.run(['scp',*opts,str(script),host+':'+directory+'/remote_resume.py'],capture_output=True,text=True,timeout=60)
+    assert p.returncode==0,'script upload failed: '+p.stderr[-300:]
+    command='source /usr/local/Ascend/cann-9.3.0/set_env.sh >/dev/null 2>&1; python3 '+directory+'/remote_resume.py '+directory
+    p=subprocess.run(['ssh',*opts,host,'bash -lc '+shlex.quote(command)],capture_output=True,timeout=2300)
+    (work/'ssh.stdout').write_bytes(p.stdout);(work/'ssh.stderr').write_bytes(p.stderr)
+    exit_code=p.returncode
+    try:report=json.loads(p.stdout)
+    except Exception:
+        report.update(stage='ssh_or_output',ssh_exit=p.returncode,ssh_error=p.stderr.decode(errors='replace')[-600:])
+except Exception as exc:
+    report['error']=type(exc).__name__+': '+str(exc)
+output=json.dumps(report,ensure_ascii=True,separators=(',',':'))
+if len(json.dumps({'summary':'Direct EXEC (no AI review):'+output,'envelope':'x'*1500},ensure_ascii=True).encode())>29000:
+    output=json.dumps({k:report.get(k) for k in ('directory','phase','passed','error','ssh_exit')},separators=(',',':'))
 Path('urma-rootinfo-resume-summary.json').write_text(output)
 print(output)
-raise SystemExit(p.returncode)
+raise SystemExit(exit_code)
