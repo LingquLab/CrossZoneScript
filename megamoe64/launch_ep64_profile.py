@@ -14,8 +14,8 @@ JOB = '7fbb3c25-9e50-4d3d-bed9-3e20cdfb7923'
 REV = '51211142d65f01b90167d3eb0ffc32d264b6f701'
 SRC = '/mnt/sfsturbo/tilexr/workspaces/hapi-dhp/runs/clock-ep64-profile-51211142/source-r5/DeepGEMM-Ascend'
 BUILD = SRC + '/.build/pooled_full5'
-CASE = '/mnt/sfsturbo/tilexr/workspaces/hapi-dhp/runs/clock-ep64-profile-51211142/case-bs1024-f1-opt23-profile1-i1'
-RUN_ID = 'e76b5b4c-ep64-51211142-bs1024-opt23-p1-i1'
+CASE = '/mnt/sfsturbo/tilexr/workspaces/hapi-dhp/runs/clock-ep64-profile-51211142/case-bs1024-f1-opt23-profile1-i2'
+RUN_ID = 'e76b5b4c-ep64-51211142-bs1024-opt23-p1-i2'
 NODES = [('10.129.108.192',30062),('10.129.107.164',30106),('10.129.111.95',30107),
          ('10.129.111.111',30108),('10.129.111.151',30109),('10.129.110.35',30110),
          ('10.129.104.41',30111),('10.129.107.34',30112)]
@@ -153,7 +153,7 @@ def remote_main():
     try:
         setup=all_nodes('setup');report['setup']=setup;save()
         assert all(row.get('ready') for row in setup),'Runtime or artifact checks failed'
-        stable=None;deadline=time.monotonic()+180;polls=[]
+        stable=None;deadline=time.monotonic()+120;polls=[]
         report['status']='WAIT_IDLE_10S';save()
         while True:
             sample=all_nodes('idle');now=time.monotonic()
@@ -162,7 +162,7 @@ def remote_main():
                 if stable is None:stable=now
                 if now-stable>=10:break
             else:stable=None
-            if now>=deadline:raise RuntimeError('All64 idle10s condition not reached within180s; no NPU test launched')
+            if now>=deadline:raise RuntimeError('All64 idle10s condition not reached within120s; no NPU test launched')
             time.sleep(2)
         (case/'preflight-occupancy.json').write_text(json.dumps(polls,indent=2)+'\n')
         report['idle_stable_seconds']=round(now-stable,3)
