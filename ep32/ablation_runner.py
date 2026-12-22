@@ -158,6 +158,7 @@ def run_commit(args, ma_script):
     tag = args["tag"]
     run_label = args.get("run_label") or tag
     intra_urma = args.get("intra_urma", None)
+    qp_ports = args.get("qp_ports", None)
     commit = args["commit"]
     sdk_prefix = args["sdk_prefix"]
     master_ip = args["master_ip"]
@@ -169,9 +170,25 @@ def run_commit(args, ma_script):
     train_py = args["train_py"]
     workers_str = "worker-0,worker-1,worker-2,worker-3"
 
-    # 1. Check active admin/full5 processes
-    check_cmd = "ps -eo pid,ppid,etime,args | grep -E 'full5_distributed|admin/builds|admin/runs|prof_ab|ab_base' | grep -v grep | head -n 10"
-    _, data_c = ma_exec(ma_script, job_file, workers_str, check_cmd, timeout=45)
+    # 1. Check active colleague NPU processes (anything on NPU other than train.py)
+    check_py = (
+        "import re, subprocess\n"
+        "other = []\n"
+        "for dev in range(8):\n"
+        "    out = subprocess.check_output(['npu-smi', 'info', '-t', 'proc-mem', '-i', str(dev)], text=True)\n"
+        "    for pid in re.findall('Process id:([0-9]+)', out):\n"
+        "        try:\n"
+        "            c = open(f'/proc/{pid}/cmdline', 'rb').read().replace(bytes([0]), b' ').decode('utf-8', 'replace').strip()\n"
+        "        except Exception:\n"
+        "            c = '?'\n"
+        "        if 'synthetic-training-20261221T022447Z/train.py' not in c:\n"
+        "            other.append(f'dev{dev}:{pid}:{c[:80]}')\n"
+        "            break\n"
+        "    if other: break\n"
+        "if other: print(' | '.join(other))\n"
+    )
+    cb64 = base64.b64encode(check_py.encode("utf-8")).decode("ascii")
+    _, data_c = ma_exec(ma_script, job_file, workers_str, f"echo {cb64} | base64 -d | python3 -", timeout=45)
     active_admin = [
         {"name": w.get("name"), "procs": (w.get("stdout") or "").strip()[:400]}
         for w in (data_c.get("workers") or [])
@@ -187,8 +204,14 @@ def run_commit(args, ma_script):
             stop_train(ma_script, job_file, workers_str, train_dir)
 
         cases = "\n".join(f"  {ip}) NODE_RANK={idx} ;;" for idx, ip in enumerate(worker_ips))
-        extra_env = f'export COMBINE_INTRA_URMA="{int(intra_urma)}"\n' if intra_urma is not None else ""
-        extra_arg = f' --intra-urma {int(intra_urma)}' if intra_urma is not None else ""
+        extra_env = ""
+        extra_arg = ""
+        if intra_urma is not None:
+            extra_env += f'export COMBINE_INTRA_URMA="{int(intra_urma)}"\n'
+            extra_arg += f' --intra-urma {int(intra_urma)}'
+        if qp_ports is not None:
+            extra_env += f'export COMBINE_QP_PORTS="{qp_ports}"\n'
+            extra_arg += f' --qp-ports {qp_ports}'
         helper_sh = (
             "#!/usr/bin/env bash\n"
             "set -euo pipefail\n"
@@ -225,7 +248,7 @@ def run_commit(args, ma_script):
         if rc_w != 0:
             raise RuntimeError("failed to write helper script")
 
-        results = {"tag": tag, "run_label": run_label, "intra_urma": intra_urma, "commit": commit, "blocked_by_admin": False}
+        results = {"tag": tag, "run_label": run_label, "intra_urma": intra_urma, "qp_ports": qp_ports, "commit": commit, "blocked_by_admin": False}
         for mode in ("plain", "d7"):
             rc_r, data_r = ma_exec(
                 ma_script, job_file, workers_str,
@@ -318,7 +341,7 @@ def run_commit(args, ma_script):
         print(json.dumps(results, ensure_ascii=False, indent=2))
         return 0
     except Exception as exc:
-        if relaunch_done is None:
+        if relaunch_done is None and bool(args.get("restore_on_error", pause_train_flag or restore_train_flag)):
             relaunch_done = restore_train_exact(ma_script, job_file, workers_str, train_dir, train_py)
         sys.stderr.write(json.dumps({"error": str(exc)[:2200], "train_restore": relaunch_done}, ensure_ascii=False)[:2800])
         return 1
