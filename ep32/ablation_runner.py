@@ -191,7 +191,8 @@ def run_commit(args, ma_script):
     restore_train_flag = bool(args.get("restore_train", False))
     train_dir = args["train_dir"]
     train_py = args["train_py"]
-    workers_str = "worker-0,worker-1,worker-2,worker-3"
+    workers_str = args.get("workers") or "worker-0,worker-1,worker-2,worker-3"
+    lead_worker = workers_str.split(",")[0]
 
     # 1. Check active colleague NPU processes (anything on NPU other than train.py)
     check_py = (
@@ -264,7 +265,7 @@ def run_commit(args, ma_script):
         hb64 = base64.b64encode(helper_sh.encode("utf-8")).decode("ascii")
         helper_path = f"/mnt/sfsturbo/tilexr/workspaces/{user}/scripts/run_ep32_{run_label}.sh"
         rc_w, _ = ma_exec(
-            ma_script, job_file, "worker-0",
+            ma_script, job_file, lead_worker,
             f"mkdir -p /mnt/sfsturbo/tilexr/workspaces/{user}/scripts && echo {hb64} | base64 -d > {helper_path} && chmod +x {helper_path}",
             timeout=45,
         )
@@ -290,7 +291,7 @@ def run_commit(args, ma_script):
                               "out": out[-350:], "err": err[-350:]})
             if rc_r != 0 or len(reports) != 4:
                 _, diag_d = ma_exec(
-                    ma_script, job_file, "worker-0",
+                    ma_script, job_file, lead_worker,
                     f"d=$(ls -td /mnt/sfsturbo/tilexr/workspaces/{user}/repos/DeepGEMM-Ascend-{tag}/.build/pooled_combine_profile/node0-* 2>/dev/null | head -n1); "
                     f"echo DIR=$d; tail -n 30 $d/{mode}/*/rank_0.log $d/{mode}/occupancy.json 2>/dev/null | head -c 1400",
                     timeout=60,
@@ -305,7 +306,7 @@ def run_commit(args, ma_script):
                 f"mkdir -p /mnt/sfsturbo/tilexr/workspaces/{user}/runs && "
                 f"python3 tests/megamoe_pooled/run_combine_profile.py summary {' '.join(reports)} | tee {save_sum}"
             )
-            rc_s, data_s = ma_exec(ma_script, job_file, "worker-0", sum_cmd, timeout=90)
+            rc_s, data_s = ma_exec(ma_script, job_file, lead_worker, sum_cmd, timeout=90)
             sw0 = data_s["workers"][0] if isinstance(data_s, dict) and data_s.get("workers") else data_s
             if rc_s != 0 or not (isinstance(sw0, dict) and sw0.get("ok")):
                 raise RuntimeError(f"summary {mode} failed: {sw0}")
@@ -351,7 +352,7 @@ def run_commit(args, ma_script):
                     "print(json.dumps({'rank0': agg(r0), 'node0_all8': agg(all8)}))\n"
                 )
                 pb64 = base64.b64encode(pipe_code.encode("utf-8")).decode("ascii")
-                _, pd = ma_exec(ma_script, job_file, "worker-0", f"echo {pb64} | base64 -d | python3 -", timeout=60)
+                _, pd = ma_exec(ma_script, job_file, lead_worker, f"echo {pb64} | base64 -d | python3 -", timeout=60)
                 try:
                     results[f"pipe_utilization_{mode}"] = json.loads(pd["workers"][0]["stdout"].strip())
                 except Exception as exc:
@@ -412,7 +413,7 @@ def run_commit(args, ma_script):
                         "print(json.dumps({'formal_records': nrecs, 'saved': " + repr(full_save) + ", 'send_p50': {k: res['send_p50'][k] for k in compact_keys if k in res['send_p50']}, 'reduce_p50': {k: res['reduce_p50'][k] for k in compact_keys if k in res['reduce_p50']}}))\n"
                     )
                     fb64 = base64.b64encode(f52_code.encode("utf-8")).decode("ascii")
-                    _, fd = ma_exec(ma_script, job_file, "worker-0", f"echo {fb64} | base64 -d | python3 -", timeout=60)
+                    _, fd = ma_exec(ma_script, job_file, lead_worker, f"echo {fb64} | base64 -d | python3 -", timeout=60)
                     try:
                         results["full_52metrics"] = json.loads(fd["workers"][0]["stdout"].strip())
                     except Exception as exc:
@@ -445,7 +446,7 @@ def main():
         return run_commit(args, ma_script)
     if action == "restore_train":
         res = restore_train_exact(
-            ma_script, Path(args["job_file"]), "worker-0,worker-1,worker-2,worker-3",
+            ma_script, Path(args["job_file"]), args.get("workers") or "worker-0,worker-1,worker-2,worker-3",
             args["train_dir"], args["train_py"],
         )
         print(json.dumps({"train_restore": res}, ensure_ascii=False, indent=2))
