@@ -1,0 +1,180 @@
+import json
+import pathlib
+import shlex
+import subprocess
+import sys
+
+STAGE = pathlib.Path(r'C:\Users\c00987234\AppData\Local\Temp\ubx79-74a12b6-nco1vi48')
+SCRIPT = r'''
+import collections,decimal,hashlib,json,os,pathlib,re,signal,socket,statistics,subprocess,sys,time
+ROOT=pathlib.Path(__file__).resolve().parent
+OLD=pathlib.Path('/root/ubx79-74a12b6-KT2oHFa3')
+REVISION='ecdad99f4fffca5a5f9768292295b9337a10af3f'
+MATRIX=ROOT/'wqe-grouping-matrix'
+PATHS={'within_4p':[0,1,2,3],'same_zone_across_4p':[0,4,8,12]}
+EXPECTED={8:{1:24,4:8,8:8,16:8},16:{1:48,4:16,8:8,16:8},32:{1:96,4:26,8:16,16:8}}
+
+def ensure_idle(devices):
+    found={}
+    for device in devices:
+        p=subprocess.run(['npu-smi','info','-t','proc-mem','-i',str(device)],capture_output=True,text=True,timeout=12)
+        assert p.returncode==0,'NPU query failed: '+str(device)
+        pids=[int(v) for v in re.findall(r'Process id\s*:\s*(\d+)',p.stdout)]
+        assert pids or 'No process in device' in p.stdout,'Unrecognized NPU occupancy'
+        for pid in pids:
+            try: found[pid]=(os.readlink('/proc/'+str(pid)+'/exe'),pathlib.Path('/proc/'+str(pid)+'/stat').read_text().split()[21])
+            except FileNotFoundError: pass
+    for sig in (signal.SIGTERM,signal.SIGKILL):
+        for pid,(_,start) in found.items():
+            try:
+                if pathlib.Path('/proc/'+str(pid)+'/stat').read_text().split()[21]==start: os.kill(pid,sig)
+            except (FileNotFoundError,ProcessLookupError): pass
+        if found: time.sleep(3 if sig==signal.SIGTERM else 2)
+    for device in devices:
+        p=subprocess.run(['npu-smi','info','-t','proc-mem','-i',str(device)],capture_output=True,text=True,timeout=12)
+        assert p.returncode==0 and 'No process in device' in p.stdout,'NPU still occupied: '+str(device)
+    print(json.dumps({'occupancy_checked':devices,'terminated':{pid:v[0] for pid,v in found.items()}}),flush=True)
+
+def stats(values):
+    return {'min':min(values),'mean':statistics.mean(values),'median':statistics.median(values),'max':max(values)}
+
+def analyze(directory,path,tokens,group):
+    from clock_results import correct
+    devices=PATHS[path]
+    summary=json.loads((directory/'summary.json').read_text())
+    assert summary['passed'] and summary['warmup']==10 and summary['measured']==50
+    assert summary['tokens_per_wqe']==group and summary['token_bytes']==4096
+    assert summary['forwarders_per_rank']==8 and summary['wqes_per_rank']==EXPECTED[tokens][group]
+    assert sum(map(sum,summary['wqe_bytes_per_core']))==tokens*4096*3
+    assert all(0 < size <= group*4096 and size%4096==0 for sizes in summary['wqe_bytes_per_core'] for size in sizes)
+    rows=[]; models=[]; rank_results=[]
+    for rank,device in enumerate(devices):
+        samples=[json.loads(v) for v in (directory/('rank'+str(rank)+'.timings.jsonl')).read_text().splitlines()]
+        assert len(samples)==60 and [v['round'] for v in samples]==list(range(60))
+        assert all(v['tokens_per_wqe']==group and v['token_bytes']==4096 for v in samples)
+        model=json.loads((directory/('rank'+str(rank)+'.timings.jsonl.clock.json')).read_text())
+        assert model['state']==2 and model['rank']==rank and model['frequency']==1000000000
+        rows.append(samples); models.append(model)
+        durations=[(v['drain_end']-v['issue_begin'])/1000 for v in samples[10:]]
+        rank_results.append({'device':device,'mean_us':statistics.mean(durations),'send_GBps':statistics.mean(tokens*4096*3/(v*1000) for v in durations),'wqe_to_doorbell_mean_us':summary['per_rank'][str(device)]['wqe_to_doorbell']['mean_us'],'doorbell_to_cqe_mean_us':summary['per_rank'][str(device)]['doorbell_to_cqe']['mean_us']})
+    windows=[]; skews=[]
+    with decimal.localcontext() as context:
+        context.prec=40
+        for round_id in range(10,60):
+            assert len({v[round_id]['clock_target'] for v in rows})==1
+            starts=[correct(model,decimal.Decimal(v[round_id]['issue_begin'])) for model,v in zip(models,rows)]
+            ends=[correct(model,decimal.Decimal(v[round_id]['drain_end'])) for model,v in zip(models,rows)]
+            windows.append(float(max(ends)-min(starts))/1000)
+            skews.append(float(max(starts)-min(starts))/1000)
+    histogram=collections.Counter(count for counts in summary['wqe_token_counts_per_core'] for count in counts)
+    result={'revision':REVISION,'path':path,'tokens_per_peer':tokens,'tokens_per_wqe':group,'token_bytes':4096,'warmup':10,'measured':50,'total_send_bytes':tokens*4096*12,'system_send_GBps':stats([tokens*4096*12/(v*1000) for v in windows]),'system_duration_us':stats(windows),'start_skew_us':stats(skews),'per_rank':rank_results,'wqes_per_rank':summary['wqes_per_rank'],'wqe_token_histogram_per_rank':dict(histogram),'full_wqes_per_rank':histogram[group],'tail_wqes_per_rank':sum(count for size,count in histogram.items() if size<group),'payload_verified':True,'worker_exit_checked':True,'directory':str(directory)}
+    (directory/'common-window-summary.json').write_text(json.dumps(result,indent=2))
+    return result
+
+def load_result(case):
+    path=case/'result.json'
+    if not path.is_file(): return None
+    value=json.loads(path.read_text())
+    assert value['revision']==REVISION and value['payload_verified'] and value['worker_exit_checked']
+    return value
+
+def main():
+    assert json.loads((ROOT/'deployment.json').read_text())['revision']==REVISION
+    for name,digest in json.loads((ROOT/'build-artifacts.json').read_text()).items():
+        assert hashlib.sha256((ROOT/'build'/name).read_bytes()).hexdigest()==digest
+    fresh=json.loads((OLD/'fresh-rootinfo-latest.json').read_text()); assert fresh['hardware_verified']
+    rootinfo=pathlib.Path(fresh['rootinfo'])
+    assert hashlib.sha256(rootinfo.read_bytes()).hexdigest()=='3bc281512f4742dd4b20e8e8d1214650058e180251bcf65de1552f6268f2e5b5'
+    hccp=pathlib.Path('/root/selfgz182118911890/run_package/hcomm/x86_64-linux/lib64/libra.so')
+    assert hashlib.sha256(hccp.read_bytes()).hexdigest()=='2dfe7a5d97efab98a38ce666c94bcc3f6a4f474d58cf14a4b342981523ee28e0'
+    MATRIX.mkdir(exist_ok=True)
+    release=ROOT/'source/dispatch/dispatch-release'
+    sys.path.insert(0,str(release/'tests/hardware'))
+    # 校准完成后、真正启动 worker 前再检查占用，避免其他任务在校准期间抢占卡。
+    launcher=ROOT/'launch_grouped_case.py'
+    launcher.write_text("import sys\nfrom grouped_run import ensure_idle\nsys.path.insert(0,"+repr(str(release/'tests/hardware'))+")\nimport run_ep16_first_hop as m\noriginal=m.run_case\ndef guarded(args,output,path,devices,tokens,port,clock_models):\n ensure_idle(devices)\n return original(args,output,path,devices,tokens,port,clock_models)\nm.run_case=guarded\nm.main()\n")
+    selected=None
+    for path in PATHS:
+        if any(load_result(MATRIX/path/('wqe'+str(group))/('tokens'+str(tokens))) is None for group in [1,4,8,16] for tokens in [8,16,32]):
+            selected=path; break
+    if selected is None:
+        print(json.dumps({'all_24_cases_already_passed':True,'matrix':str(MATRIX)})); return
+    env_output=subprocess.run(['bash','-c','source /usr/local/Ascend/ascend-toolkit/set_env.sh >/dev/null && env -0'],capture_output=True,timeout=20)
+    assert env_output.returncode==0
+    env=dict(v.split('=',1) for v in env_output.stdout.decode().split(chr(0)) if '=' in v)
+    env={k:v for k,v in env.items() if not k.startswith('TILEXR_') and k not in ['ASCEND_VISIBLE_DEVICES','ASCEND_RT_VISIBLE_DEVICES']}
+    env['LD_LIBRARY_PATH']=':'.join([str(OLD/'urma-install/lib'),str(hccp.parent),env.get('LD_LIBRARY_PATH','')])
+    env['TILEXR_UDMA_ROOTINFO_PATH']=str(rootinfo)
+    env['UBX_EP16_URMA_QP_ROUTE']='topology' if selected=='within_4p' else 'port_count:4'
+    phase_start=time.monotonic()
+    print(json.dumps({'phase':selected,'revision':REVISION,'matrix':str(MATRIX),'rootinfo':str(rootinfo)}),flush=True)
+    for index,(group,tokens) in enumerate((g,t) for g in [1,4,8,16] for t in [8,16,32]):
+        case=MATRIX/selected/('wqe'+str(group))/('tokens'+str(tokens))
+        if load_result(case) is not None: continue
+        assert time.monotonic()-phase_start<780,'Phase budget exhausted; resume only unfinished cases'
+        ensure_idle(PATHS[selected])
+        case.mkdir(parents=True,exist_ok=True)
+        attempt=case/('attempt-'+time.strftime('%Y%m%dT%H%M%S'))
+        attempt.mkdir()
+        output=attempt/'output'; port=(16000 if selected=='within_4p' else 22000)+index*400
+        for candidate in range(port,port+120):
+            with socket.socket() as probe:
+                try: probe.bind(('127.0.0.1',candidate))
+                except OSError: raise RuntimeError('Test port occupied: '+str(candidate))
+        command=[sys.executable,str(launcher),'--build',str(ROOT/'build'),'--output',str(output),'--exchange','--forwarders','8','--urma','--clock-install',str(OLD/'clock-install'),'--path',selected,'--tokens',str(tokens),'--tokens-per-wqe',str(group),'--token-bytes','4096','--warmup','10','--measured','50','--port',str(port)]
+        receipt={'revision':REVISION,'path':selected,'tokens_per_peer':tokens,'tokens_per_wqe':group,'state':'RUNNING','attempt':str(attempt)}
+        receipt_path=attempt/'receipt.json'; receipt_path.write_text(json.dumps(receipt,indent=2))
+        (MATRIX/'current-attempt.json').write_text(json.dumps(receipt))
+        log=attempt/'controller.log'
+        with log.open('wb') as stream:
+            process=subprocess.Popen(command,env=env,stdout=stream,stderr=subprocess.STDOUT,start_new_session=True)
+            receipt['pid']=process.pid; receipt_path.write_text(json.dumps(receipt,indent=2))
+            try: code=process.wait(timeout=180)
+            except subprocess.TimeoutExpired:
+                os.killpg(process.pid,signal.SIGTERM)
+                try: process.wait(timeout=10)
+                except subprocess.TimeoutExpired: os.killpg(process.pid,signal.SIGKILL); process.wait()
+                code=124
+        receipt.update(state='EXITED',exit_code=code); receipt_path.write_text(json.dumps(receipt,indent=2))
+        if code:
+            print(json.dumps({'failed_case':receipt}),flush=True)
+            sys.stderr.write('Controller failure: '+'\n'.join(log.read_text(errors='replace').splitlines()[-5:])[-800:])
+            base=output if group==1 else output/('wqe'+str(group))
+            for f in sorted((base/selected/('tokens'+str(tokens))).glob('rank*.log')):
+                sys.stderr.write('\n'+f.name+': '+'\n'.join(f.read_text(errors='replace').splitlines()[-3:])[-350:])
+            raise SystemExit(code)
+        base=output if group==1 else output/('wqe'+str(group))
+        result=analyze(base/selected/('tokens'+str(tokens)),selected,tokens,group)
+        (case/'result.json').write_text(json.dumps(result,indent=2))
+        print(json.dumps(result),flush=True)
+    results=[load_result(MATRIX/path/('wqe'+str(group))/('tokens'+str(tokens))) for path in PATHS for group in [1,4,8,16] for tokens in [8,16,32]]
+    passed=[v for v in results if v is not None]
+    (MATRIX/'verified-results.json').write_text(json.dumps(passed,indent=2))
+    assert len([v for v in passed if v['path']==selected])==12
+    print(json.dumps({'phase_passed':selected,'passed_cases':len(passed),'expected_total':24,'result_file':str(MATRIX/'verified-results.json')}),flush=True)
+
+if __name__=='__main__': main()
+'''
+
+
+def main():
+    state = json.loads((STAGE / 'grouped-deploy-state.json').read_text())
+    remote = state['remote']
+    (STAGE / 'grouped_run.py').write_bytes(SCRIPT.encode())
+    p = subprocess.run(['scp', '-q', '-o', 'BatchMode=yes', 'grouped_run.py',
+                        'root@90.90.93.79:' + remote + '/'], cwd=STAGE,
+                       capture_output=True, text=True, timeout=30)
+    assert p.returncode == 0, p.stderr[-1000:]
+    p = subprocess.run(['ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10',
+                        'root@90.90.93.79', 'python3 -u ' + shlex.quote(remote + '/grouped_run.py')],
+                       capture_output=True, text=True, timeout=920)
+    (STAGE / 'grouped-run-output.log').write_text(p.stdout + p.stderr, encoding='utf-8')
+    assert len(p.stdout.encode()) < 24500, 'Use saved-evidence summary; output exceeds return budget'
+    print(p.stdout)
+    if p.returncode:
+        sys.stderr.write(p.stderr[-2400:])
+    raise SystemExit(p.returncode)
+
+
+if __name__ == '__main__':
+    main()
