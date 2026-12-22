@@ -35,7 +35,29 @@ assert linkage.returncode==0 and 'not found' not in linkage.stdout,'HCCP depende
 runtime={'hccp_runtime':str(hccp/'libra.so'),'sha256':hashlib.sha256((hccp/'libra.so').read_bytes()).hexdigest(),'symbols_checked':['RaCtxQpBind','RaCtxQpUnbind'],'selection':'process-local LD_LIBRARY_PATH'}
 (output/'runtime-selection.json').write_text(json.dumps(runtime,indent=2))
 print(json.dumps(runtime),flush=True)
-configurations=[('within_4p',[0,1,2,3],'topology','/root/ubx-ep16-urma-79-topology/hccl_rootinfo.json',23800),('same_zone_across_4p',[0,4,8,12],'port_count:4','/root/ubx-ep16-urma-79-topology/same_zone_across_4p-rootinfo.json',24800)]
+# 复用已去重的权威 EID 清单；只复制配置，不改变 EID、端口及其索引。
+rootinfo_source=pathlib.Path('/root/ubx-ep16-urma-79-topology/same_zone_across_4p-rootinfo.json')
+rootinfo_document=json.loads(rootinfo_source.read_text())
+eid_counts=[]
+for rank in rootinfo_document['rank_list']:
+ entries=[]
+ def addresses(value):
+  if isinstance(value,dict):
+   if 'addr' in value: entries.append(value)
+   for child in value.values(): addresses(child)
+  elif isinstance(value,list):
+   for child in value: addresses(child)
+ addresses(rank)
+ ports=[port for entry in entries for port in entry['ports']]
+ assert all(ports) and len(ports)==len(set(ports)),'RootInfo duplicate or empty port'
+ assert any(len(entry['ports'])==4 for entry in entries),'Four-port EID missing'
+ assert all(len(entry['addr'])==32 for entry in entries),'Invalid EID'
+ eid_counts.append(len(entries))
+assert len(set(eid_counts))==1 and len(eid_counts)==16,'Inconsistent RootInfo devices or EIDs'
+rootinfo_checked=output/'rootinfo.json'
+rootinfo_checked.write_bytes(rootinfo_source.read_bytes())
+print(json.dumps({'validated_rootinfo':str(rootinfo_checked),'source':str(rootinfo_source),'devices':len(eid_counts),'eids_per_device':eid_counts[0],'sha256':hashlib.sha256(rootinfo_checked.read_bytes()).hexdigest()}),flush=True)
+configurations=[('within_4p',[0,1,2,3],'topology',str(rootinfo_checked),23800),('same_zone_across_4p',[0,4,8,12],'port_count:4',str(rootinfo_checked),24800)]
 def stats(values):
  return {'min':min(values),'mean':statistics.mean(values),'median':statistics.median(values),'max':max(values)}
 def analyze(base,path,devices,tokens):
