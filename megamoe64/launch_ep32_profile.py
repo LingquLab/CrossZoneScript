@@ -14,8 +14,8 @@ JOB = '7fbb3c25-9e50-4d3d-bed9-3e20cdfb7923'
 REV = '51211142d65f01b90167d3eb0ffc32d264b6f701'
 SRC = '/mnt/sfsturbo/tilexr/workspaces/hapi-dhp/runs/clock-ep64-profile-51211142/source-r5/DeepGEMM-Ascend'
 BUILD = SRC + '/.build/pooled_full5'
-CASE = '/mnt/sfsturbo/tilexr/workspaces/hapi-dhp/runs/clock-ep64-profile-51211142/case-ep32-bs1024-l6-f1-opt23-profile1-i1'
-RUN_ID = 'e76b5b4c-ep32-51211142-bs1024-l6-opt23-p1-i1'
+CASE = '/mnt/sfsturbo/tilexr/workspaces/hapi-dhp/runs/clock-ep64-profile-51211142/case-ep32-bs1024-l6-f1-opt23-profile1-i2'
+RUN_ID = 'e76b5b4c-ep32-51211142-bs1024-l6-opt23-p1-i2'
 NODES = [('10.129.108.192',30062),('10.129.107.164',30106),
          ('10.129.111.95',30107),('10.129.111.111',30108)]
 SDKS = ['/mnt/sfsturbo/tilexr/workspaces/c00996840/installs/tilexr-sdk',
@@ -117,6 +117,9 @@ def remote_main():
     assert os.environ.get('MA_JOB_NAME')=='ma-job-'+JOB
     assert os.environ.get('VC_TASK_INDEX')=='0'
     case=Path(CASE)
+    prior=case.parent/'case-ep32-bs1024-l6-f1-opt23-profile1-i1'/'execution.json'
+    old=json.loads(prior.read_text())
+    assert old['status']=='BLOCKED' and old['npu_started'] is False, 'Previous run requires inspection'
     case.mkdir(parents=True,exist_ok=False)
     receipt=case/'execution.json'
     report={'job_id':JOB,'revision':REV,'run_id':RUN_ID,'case':CASE,'world':32,
