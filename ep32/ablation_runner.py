@@ -91,7 +91,7 @@ def build_all(args, ma_script):
         tag = item["tag"]
         commit = item["commit"]
         for gcmd in (
-            ["git", "-C", str(green_repo), "checkout", "--detach", commit],
+            ["git", "-C", str(green_repo), "checkout", "--force", "--detach", commit],
             ["git", "-C", str(green_repo), "reset", "--hard", commit],
             ["git", "-C", str(green_repo), "clean", "-fd"],
         ):
