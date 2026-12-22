@@ -4,6 +4,7 @@ import argparse
 import base64
 import json
 from pathlib import Path
+import posixpath
 import re
 import subprocess
 import sys
@@ -111,35 +112,34 @@ def build_all(args, ma_script):
         up_json = json.loads(p_up.stdout) if p_up.stdout.strip().startswith("{") else p_up.stdout[-400:]
         out["uploaded"][tag] = {"commit": commit, "dest": dest, "elapsed_s": up_json.get("elapsed_s") if isinstance(up_json, dict) else None}
 
-    tags_str = " ".join(item["tag"] for item in commits)
-    build_sh = (
-        "set -euo pipefail\n"
-        f"export TILEXR_PREFIX={sdk_prefix}\n"
-        "source /usr/local/Ascend/cann-9.2.2/set_env.sh\n"
-        "export COMBINE_SEND_WORKERS=0\n"
-        "export COMBINE_SLICE_CHANNELS=0\n"
-        f"export PYTHONPYCACHEPREFIX=/tmp/tilexr/{user}/pycache\n"
-        'mkdir -p "$PYTHONPYCACHEPREFIX"\n'
-        f"for TAG in {tags_str}; do\n"
-        f'  REPO="/mnt/sfsturbo/tilexr/workspaces/{user}/repos/DeepGEMM-Ascend-$TAG"\n'
-        '  cd "$REPO"\n'
-        '  python3 -c "from pathlib import Path; [p.write_bytes(p.read_bytes().replace(b\'\\r\\n\', b\'\\n\')) for p in Path(\'.\').rglob(\'*\') if p.is_file() and p.suffix in {\'.sh\',\'.py\',\'.hpp\',\'.cpp\',\'.asc\',\'.h\'} and \'.build\' not in p.parts and b\'\\r\\n\' in p.read_bytes()]"\n'
-        '  for m in plain d7; do\n'
-        '    python3 tests/megamoe_pooled/run_combine_profile.py build --mode "$m" >/dev/null\n'
-        '    echo "BUILD_JSON $TAG $m $(tr -d \'\\n \' < .build/pooled_combine_profile/$m/build.json)"\n'
-        '  done\n'
-        'done\n'
-    )
-    b64 = base64.b64encode(build_sh.encode("utf-8")).decode("ascii")
-    rc_b, data_b = ma_exec(ma_script, job_file, "worker-0", f"echo {b64} | base64 -d | bash -s", timeout=420)
-    w0 = data_b["workers"][0] if isinstance(data_b, dict) and data_b.get("workers") else data_b
-    if rc_b != 0 or not (isinstance(w0, dict) and w0.get("ok")):
-        sys.stderr.write(json.dumps({"build_err": w0}, ensure_ascii=False)[-2600:])
-        return 1
-    for line in (w0.get("stdout") or "").splitlines():
-        if line.startswith("BUILD_JSON "):
-            _, tag, mode, js = line.split(" ", 3)
-            out["built"].setdefault(tag, {})[mode] = json.loads(js)["hashes"]
+    for item in commits:
+        tag = item["tag"]
+        build_sh = (
+            "set -euo pipefail\n"
+            f"export TILEXR_PREFIX={sdk_prefix}\n"
+            "source /usr/local/Ascend/cann-9.2.2/set_env.sh\n"
+            "export COMBINE_SEND_WORKERS=0\n"
+            "export COMBINE_SLICE_CHANNELS=0\n"
+            f"export PYTHONPYCACHEPREFIX=/tmp/tilexr/{user}/pycache\n"
+            'mkdir -p "$PYTHONPYCACHEPREFIX"\n'
+            f'REPO="/mnt/sfsturbo/tilexr/workspaces/{user}/repos/DeepGEMM-Ascend-{tag}"\n'
+            'cd "$REPO"\n'
+            'python3 -c "from pathlib import Path; [p.write_bytes(p.read_bytes().replace(b\'\\r\\n\', b\'\\n\')) for p in Path(\'.\').rglob(\'*\') if p.is_file() and p.suffix in {\'.sh\',\'.py\',\'.hpp\',\'.cpp\',\'.asc\',\'.h\'} and \'.build\' not in p.parts and b\'\\r\\n\' in p.read_bytes()]"\n'
+            'for m in plain d7; do\n'
+            '  python3 tests/megamoe_pooled/run_combine_profile.py build --mode "$m" >/dev/null\n'
+            f'  echo "BUILD_JSON {tag} $m $(tr -d \'\\n \' < .build/pooled_combine_profile/$m/build.json)"\n'
+            'done\n'
+        )
+        b64 = base64.b64encode(build_sh.encode("utf-8")).decode("ascii")
+        rc_b, data_b = ma_exec(ma_script, job_file, "worker-0", f"echo {b64} | base64 -d | bash -s", timeout=110)
+        w0 = data_b["workers"][0] if isinstance(data_b, dict) and data_b.get("workers") else data_b
+        if rc_b != 0 or not (isinstance(w0, dict) and w0.get("ok")):
+            sys.stderr.write(json.dumps({"build_err": {tag: w0}}, ensure_ascii=False)[-2600:])
+            return 1
+        for line in (w0.get("stdout") or "").splitlines():
+            if line.startswith("BUILD_JSON "):
+                _, rtag, mode, js = line.split(" ", 3)
+                out["built"].setdefault(rtag, {})[mode] = json.loads(js)["hashes"]
 
     # Refresh NFS metadata cache on worker-1..3
     ref_paths = " ".join(
@@ -270,21 +270,39 @@ def run_commit(args, ma_script):
                 summary_obj["intervals_us"] = {k: full_intervals[k] for k in keep_keys}
                 summary_obj["total_interval_keys"] = len(full_intervals)
 
-                node0_dir = str(Path(reports[0]).parent)
+                node0_dir = posixpath.dirname(reports[0])
                 pipe_code = (
-                    "import csv, json, statistics, pathlib; "
-                    f"root=pathlib.Path({node0_dir!r}) / 'd7' / 'prof_0'; "
-                    "rows=[r for f in sorted(root.rglob('op_summary*.csv')) for r in csv.DictReader(f.open(encoding='utf-8-sig',newline='')) if r.get('Op Name','').strip()=='pooled_combine_snapshot_d7'][3:]; "
-                    "cols=[k for k in (rows[0].keys() if rows else []) if any(x in k.lower() for x in ('ratio','vec','mte','scalar','aiv_time','aiv_total','duration'))]; "
-                    "out={c: round(statistics.median([float(r[c]) for r in rows if r.get(c,'').strip() not in ('','N/A')]), 4) for c in cols if any(r.get(c,'').strip() not in ('','N/A') for r in rows)}; "
-                    "print(json.dumps({'rows': len(rows), 'pipe_median': out}))"
+                    "import csv, json, statistics, pathlib\n"
+                    f"d7_dir = pathlib.Path({node0_dir!r}) / 'd7'\n"
+                    "keep = ('task duration(us)','aiv_time(us)','aiv_total_cycles','aiv_vec_time(us)','aiv_vec_ratio',"
+                    "'aiv_scalar_time(us)','aiv_scalar_ratio','aiv_mte2_time(us)','aiv_mte2_ratio',"
+                    "'aiv_mte3_time(us)','aiv_mte3_ratio','aiv_icache_miss_rate')\n"
+                    "def read_rank(p):\n"
+                    "  rs = []\n"
+                    "  for f in sorted(p.rglob('op_summary*.csv')):\n"
+                    "    for raw in csv.DictReader(f.open(encoding='utf-8-sig', newline='')):\n"
+                    "      row = {k.strip().lower(): (v or '').strip() for k, v in raw.items() if k}\n"
+                    "      if any(row.get(c) == 'pooled_combine_snapshot_d7' for c in ('op name','name','kernel name','op type')):\n"
+                    "        rs.append((float(row.get('task start time(us)', '0') or 0), row))\n"
+                    "  rs.sort(key=lambda x: x[0])\n"
+                    "  return [r for _, r in rs[3:]]\n"
+                    "def agg(rows):\n"
+                    "  out = {}\n"
+                    "  for c in keep:\n"
+                    "    vals = [float(r[c]) for r in rows if r.get(c, '') not in ('', 'N/A')]\n"
+                    "    if vals:\n"
+                    "      out[c] = round(statistics.median(vals), 4)\n"
+                    "  return {'rows': len(rows), 'pipe_median': out}\n"
+                    "r0 = read_rank(d7_dir / 'prof_0')\n"
+                    "all8 = [r for i in range(8) for r in read_rank(d7_dir / f'prof_{i}')]\n"
+                    "print(json.dumps({'rank0': agg(r0), 'node0_all8': agg(all8)}))\n"
                 )
                 pb64 = base64.b64encode(pipe_code.encode("utf-8")).decode("ascii")
                 _, pd = ma_exec(ma_script, job_file, "worker-0", f"echo {pb64} | base64 -d | python3 -", timeout=60)
                 try:
-                    results["rank0_pipe_utilization"] = json.loads(pd["workers"][0]["stdout"].strip())
-                except Exception:
-                    results["rank0_pipe_utilization"] = None
+                    results["pipe_utilization"] = json.loads(pd["workers"][0]["stdout"].strip())
+                except Exception as exc:
+                    results["pipe_utilization"] = {"parse_error": str(exc), "raw": str(pd)[:400]}
 
             results[mode] = {"reports": reports, "summary_path": save_sum, "summary": summary_obj}
 
