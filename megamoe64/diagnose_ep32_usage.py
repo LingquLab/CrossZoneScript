@@ -27,7 +27,11 @@ def info(pid):
 rows=[]
 for d in range(8):
  pr,pids,pe=proc_mem(d);ur,vals,lines,ue=usage(d);rows.append({'device':d,'proc_query_exit':pr,'pids':pids,'usage_query_exit':ur,'usage_percent_values':vals,'usage_lines':lines,'errors':(pe+' '+ue).strip()[:160]})
-pids=sorted({x for r in rows for x in r['pids']});print(json.dumps({'worker':INDEX,'devices':rows,'processes':[info(x) for x in pids],'busy_device_count':sum(bool(r['pids']) for r in rows),'devices_with_nonzero_usage':sum(any(v>0 for v in r['usage_percent_values']) for r in rows)},separators=(',',':'))
+pids=sorted({x for r in rows for x in r['pids']})
+result={'worker':INDEX,'devices':rows,'processes':[info(x) for x in pids],
+        'busy_device_count':sum(bool(r['pids']) for r in rows),
+        'devices_with_nonzero_usage':sum(any(v>0 for v in r['usage_percent_values']) for r in rows)}
+print(json.dumps(result,separators=(',',':')))
 """
 def query(item):
  idx,(ip,port)=item;body='JOB='+repr(JOB)+'\nINDEX='+str(idx)+'\n'+NODE;argv=['python3','-'] if idx==0 else ['ssh','-T','-F','/dev/null','-o','BatchMode=yes','-o','ConnectTimeout=10','-o','ConnectionAttempts=1','-o','StrictHostKeyChecking=accept-new','-p',str(port),'root@'+ip,'python3 -']
