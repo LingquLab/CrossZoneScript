@@ -58,9 +58,30 @@ def analyze(base,path,devices,tokens):
  return result
 results=[]
 for path,devices,route,rootinfo,port in configurations:
+ occupants={}
  for device in devices:
   p=subprocess.run(['npu-smi','info','-t','proc-mem','-i',str(device)],capture_output=True,text=True,timeout=15)
-  assert p.returncode==0 and 'No process in device' in p.stdout,'Device occupied or unrecognized: '+str(device)
+  assert p.returncode==0,'NPU query failed: '+str(device)+' '+p.stdout[-300:]+p.stderr[-300:]
+  pids=[int(v) for v in re.findall(r'Process id\s*:\s*(\d+)',p.stdout)]
+  assert pids or 'No process in device' in p.stdout,'Unrecognized NPU response: '+p.stdout[-400:]
+  for pid in pids:
+   try: occupants[pid]={'exe':os.readlink('/proc/'+str(pid)+'/exe'),'start':pathlib.Path('/proc/'+str(pid)+'/stat').read_text().split()[21]}
+   except FileNotFoundError: pass
+ for pid,identity in occupants.items():
+  try:
+   assert pathlib.Path('/proc/'+str(pid)+'/stat').read_text().split()[21]==identity['start'],'PID reused'
+   os.kill(pid,signal.SIGTERM)
+  except FileNotFoundError: pass
+ if occupants: time.sleep(3)
+ for pid,identity in occupants.items():
+  try:
+   if pathlib.Path('/proc/'+str(pid)+'/stat').read_text().split()[21]==identity['start']: os.kill(pid,signal.SIGKILL)
+  except FileNotFoundError: pass
+ if occupants: time.sleep(2)
+ print(json.dumps({'path':path,'terminated_occupants':{pid:v['exe'] for pid,v in occupants.items()}}),flush=True)
+ for device in devices:
+  p=subprocess.run(['npu-smi','info','-t','proc-mem','-i',str(device)],capture_output=True,text=True,timeout=15)
+  assert p.returncode==0 and 'No process in device' in p.stdout,'Device still occupied or unrecognized: '+str(device)+' '+p.stdout[-400:]
  obj=json.loads(pathlib.Path(rootinfo).read_text())
  assert pathlib.Path(obj['topo_file_path']).is_file(),'RootInfo topology missing'
  assert {int(v['device_id']) for v in obj['rank_list']}>=set(devices),'RootInfo missing device'
