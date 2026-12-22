@@ -57,8 +57,11 @@ env_result=subprocess.run(['bash','-c','source /usr/local/Ascend/ascend-toolkit/
 assert env_result.returncode==0,'CANN environment failed'
 env=dict(item.split('=',1) for item in env_result.stdout.decode().split('\0') if '=' in item)
 print(json.dumps({'cann_home':env.get('ASCEND_HOME_PATH'),'arch':os.uname().machine}),flush=True)
-status={}
+status=json.loads((root/'build-status.json').read_text()) if (root/'build-status.json').is_file() else {}
 def run(stage,command,timeout=360,cwd=None):
+ if status.get(stage)==0:
+  print(json.dumps({'stage':stage,'previously_completed':True}),flush=True)
+  return
  log=root/(stage+'.log')
  status[stage]='RUNNING'; (root/'build-status.json').write_text(json.dumps(status))
  with log.open('wb') as output:
@@ -76,6 +79,13 @@ def run(stage,command,timeout=360,cwd=None):
   raise SystemExit(code)
 common=['-DCMAKE_BUILD_TYPE=Release','-DBUILD_TESTING=OFF','-DTILEXR_BUILD_TESTS=OFF','-DTILEXR_BUILD_UNITEST=OFF','-DTILEXR_BUILD_EP=OFF','-DTILEXR_BUILD_RDMA=ON']
 patch=root/'UBX/dispatch/dispatch-release/tests/hardware/urma-local-switched.patch'
+transport=root/'TileXR-urma/src/comm/udma/tilexr_udma_transport.cpp'
+# Git for Windows archive 使用了工作树换行转换；还原 LF 后验证固定提交正文再应用补丁。
+import hashlib
+if status.get('urma-patch')!=0:
+ for path in (patch,transport): path.write_bytes(path.read_bytes().replace(b'\r\n',b'\n'))
+ expected='89403e7d94d692204e99ee2ccda5606b0ff0455caadf8cd02a61e8507201e8e5'
+ assert hashlib.sha256(transport.read_bytes()).hexdigest()==expected,'Unexpected URMA source before patch'
 run('urma-patch',['patch','-p1','--forward','-i',str(patch)],30,root/'TileXR-urma')
 for name in ('urma','clock'):
  install=root/(name+'-install')
