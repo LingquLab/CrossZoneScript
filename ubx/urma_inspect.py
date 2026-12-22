@@ -23,7 +23,8 @@ for root in roots[:8]:
     if logs:
         item['logs']={str(p.relative_to(root)):p.read_text(errors='replace').splitlines()[-8:] for p in logs[:12]}
     out.append(item)
-print(json.dumps(out,separators=(',',':')))
+candidates=['/root/ubx-ep16-urma-d595cca85ba8/source/third_party/TileXR','/root/ubx-ep16-urma-d595cca85ba8/source/dispatch/dispatch-release/third_party/TileXR','/root/ubx-replicate4-rdma-two-groups-bs32-bc995a1-ab-188-79/clock-source']
+print(json.dumps({'candidates':[{"path":p,"exists":Path(p).exists(),"git":Path(p,'\.git').exists(),"marker":(Path(p)/".ubx-clock-revision").read_text().strip() if (Path(p)/".ubx-clock-revision").exists() else None} for p in candidates], 'roots':out},separators=(',',':')))
 PY2'''
 p=subprocess.run(['ssh','-o','BatchMode=yes','-o','ConnectTimeout=10','root@90.90.93.79',remote],capture_output=True,text=True,timeout=120)
 print(p.stdout.strip() or json.dumps({'ssh_exit':p.returncode,'stderr':p.stderr[-1000:]}))
