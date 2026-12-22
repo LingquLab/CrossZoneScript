@@ -1,0 +1,402 @@
+diff --git a/deep_gemm/include/deep_gemm/megamoe_pooled/gmm/gmm_scheduler.hpp b/deep_gemm/include/deep_gemm/megamoe_pooled/gmm/gmm_scheduler.hpp
+index 5b278ee..254814d 100644
+--- a/deep_gemm/include/deep_gemm/megamoe_pooled/gmm/gmm_scheduler.hpp
++++ b/deep_gemm/include/deep_gemm/megamoe_pooled/gmm/gmm_scheduler.hpp
+@@ -289,6 +289,8 @@ public:
+     uint32_t A_routed;
+     uint32_t A_shared;
+     uint32_t O;
++    uint32_t next_b_slot = 0u;
++    uint32_t next_b_gen = 1u;
+     uint32_t plan_scan_cursor = 0u;
+     uint32_t abort_scan_cursor = 0u;
+ 
+@@ -413,11 +415,11 @@ public:
+             for (uint32_t seq = head; seq < tail; ++seq) {
+                 const uint32_t idx = seq & kGmmJobRingMask;
+                 auto& sh = hdr->job_shadow[q][idx];
+-                if (sh.retired != 0u) continue;
++                if ((sh.retired & 1u) != 0u) continue;
+                 const uint32_t done = MemOps::load32(&hdr->jobs[q][idx].done_tiles.value);
+                 if (done < sh.num_tiles) continue;
+ 
+-                sh.retired = 1u;
++                sh.retired |= 1u;
+                 if (hdr->active_jobs > 0u) --hdr->active_jobs;
+                 progressed = true;
+ 
+@@ -446,7 +448,7 @@ public:
+                 }
+             }
+             uint32_t new_head = head;
+-            while (new_head < tail && hdr->job_shadow[q][new_head & kGmmJobRingMask].retired != 0u) {
++            while (new_head < tail && (hdr->job_shadow[q][new_head & kGmmJobRingMask].retired & 1u) != 0u) {
+                 ++new_head;
+             }
+             if (new_head != head) {
+@@ -484,84 +486,127 @@ public:
+         }
+ 
+         const bool need_plan_poll = !(hdr->d_end_seen != 0u && hdr->discovered_blocks == hdr->nblocks);
+-        // 1. Bounded O(1) sliding window over kFree slots (at most 8 PlanReady uncached DDR loads/step)
+-        //    so B=76 on 64P never costs ~15 us per AIC 0 iteration probing empty future slots.
+-        if (need_plan_poll && B > 0u) {
+-            uint32_t free_probed = 0u;
+-            uint32_t cur = plan_scan_cursor;
+-            for (uint32_t checked = 0u; checked < B && free_probed < 8u; ++checked) {
+-                const uint32_t s = cur;
+-                cur = (cur + 1u < B) ? (cur + 1u) : 0u;
+-                auto& bt = blocks[s];
+-                if (bt.phase != static_cast<uint32_t>(BlockTrackPhase::kFree)) continue;
+-                ++free_probed;
+-                const uint32_t exp_g = bt.expected_gen;
+-                const uint32_t pr = MemOps::load32(signal_ptr(cfg.workspace_base, cfg.regions.plan_ready, s));
+-                if (pr == 0u || pr + 1u == exp_g) continue;
+-                if (pr != exp_g) {
+-                    trigger_abort(ErrorCode::kGenerationError, ObjectKind::kLogicalBlock, s, exp_g, pr);
+-                    return progressed;
+-                }
+-                MemOps::barrier_ddr();
+-                auto* bslot = block_slot_ptr(cfg.workspace_base, cfg.regions, s);
+-                const uint32_t d_epoch = MemOps::load32(&bslot->desc.epoch);
+-                const uint32_t d_b = MemOps::load32(&bslot->desc.b);
+-                const uint32_t d_kind = MemOps::load32(&bslot->desc.kind);
+-                const uint32_t d_expert = MemOps::load32(&bslot->desc.expert);
+-                const uint32_t d_first = MemOps::load32(&bslot->desc.first);
+-                const uint32_t d_valid = MemOps::load32(&bslot->desc.valid);
+-
+-                const uint32_t expected_b = (exp_g - 1u) * B + s;
+-                if (d_epoch != cfg.epoch) {
+-                    trigger_abort(ErrorCode::kGenerationError, ObjectKind::kLogicalBlock, expected_b, cfg.epoch, d_epoch);
+-                    return progressed;
++        // 1. Frontier-tracked O(1) PlanReady polling: Pool D allocates logical blocks b=0,1,2,...
++        //    in monotonic order (up to N_D=16 out-of-order across D-cores). Probing the active
++        //    frontier [next_b .. next_b + 15] discovers newly arrived blocks on the VERY FIRST step
++        //    (<1.5 us) instead of wrapping across 50+ empty future slots (65-90 us stall on 64P).
++        auto probe_plan_slot = [&](uint32_t s) __aicore__ -> bool {
++            auto& bt = blocks[s];
++            const uint32_t exp_g = bt.expected_gen;
++            const uint32_t pr = MemOps::load32(signal_ptr(cfg.workspace_base, cfg.regions.plan_ready, s));
++            if (pr == 0u || pr + 1u == exp_g) return true;
++            if (pr != exp_g) {
++                trigger_abort(ErrorCode::kGenerationError, ObjectKind::kLogicalBlock, s, exp_g, pr);
++                return false;
++            }
++            MemOps::barrier_ddr();
++            auto* bslot = block_slot_ptr(cfg.workspace_base, cfg.regions, s);
++            const uint32_t d_epoch = MemOps::load32(&bslot->desc.epoch);
++            const uint32_t d_b = MemOps::load32(&bslot->desc.b);
++            const uint32_t d_kind = MemOps::load32(&bslot->desc.kind);
++            const uint32_t d_expert = MemOps::load32(&bslot->desc.expert);
++            const uint32_t d_first = MemOps::load32(&bslot->desc.first);
++            const uint32_t d_valid = MemOps::load32(&bslot->desc.valid);
++
++            const uint32_t expected_b = (exp_g - 1u) * B + s;
++            if (d_epoch != cfg.epoch) {
++                trigger_abort(ErrorCode::kGenerationError, ObjectKind::kLogicalBlock, expected_b, cfg.epoch, d_epoch);
++                return false;
++            }
++            if (d_b != expected_b) {
++                trigger_abort(ErrorCode::kInvalidParamOrRoute, ObjectKind::kLogicalBlock, s, expected_b, d_b);
++                return false;
++            }
++            if (d_valid == 0u || d_valid > kBlockM || d_kind > 1u) {
++                trigger_abort(ErrorCode::kInvalidParamOrRoute, ObjectKind::kLogicalBlock, d_b, kBlockM, d_valid);
++                return false;
++            }
++            if (d_kind == static_cast<uint32_t>(BlockKind::kShared)) {
++                if (cfg.shape.num_shared_experts == 0u || d_expert != kNone ||
++                    d_first > cfg.shape.num_tokens || d_valid > cfg.shape.num_tokens - d_first) {
++                    trigger_abort(ErrorCode::kInvalidParamOrRoute, ObjectKind::kLogicalBlock, d_b,
++                                  cfg.shape.num_tokens, d_first + d_valid);
++                    return false;
+                 }
+-                if (d_b != expected_b) {
+-                    trigger_abort(ErrorCode::kInvalidParamOrRoute, ObjectKind::kLogicalBlock, s, expected_b, d_b);
+-                    return progressed;
++            } else {
++                if (d_expert >= L) {
++                    trigger_abort(ErrorCode::kInvalidParamOrRoute, ObjectKind::kLogicalBlock, d_b, L, d_expert);
++                    return false;
+                 }
+-                if (d_valid == 0u || d_valid > kBlockM || d_kind > 1u) {
+-                    trigger_abort(ErrorCode::kInvalidParamOrRoute, ObjectKind::kLogicalBlock, d_b, kBlockM, d_valid);
+-                    return progressed;
++                ++experts[d_expert].discovered_blocks;
++                if (experts[d_expert].count_known != 0u &&
++                    experts[d_expert].discovered_blocks > experts[d_expert].total_blocks) {
++                    trigger_abort(ErrorCode::kInvalidParamOrRoute, ObjectKind::kLogicalBlock, d_b,
++                                  experts[d_expert].total_blocks, experts[d_expert].discovered_blocks);
++                    return false;
+                 }
+-                if (d_kind == static_cast<uint32_t>(BlockKind::kShared)) {
+-                    if (cfg.shape.num_shared_experts == 0u || d_expert != kNone ||
+-                        d_first > cfg.shape.num_tokens || d_valid > cfg.shape.num_tokens - d_first) {
+-                        trigger_abort(ErrorCode::kInvalidParamOrRoute, ObjectKind::kLogicalBlock, d_b,
+-                                      cfg.shape.num_tokens, d_first + d_valid);
+-                        return progressed;
+-                    }
+-                } else {
+-                    if (d_expert >= L) {
+-                        trigger_abort(ErrorCode::kInvalidParamOrRoute, ObjectKind::kLogicalBlock, d_b, L, d_expert);
+-                        return progressed;
+-                    }
+-                    ++experts[d_expert].discovered_blocks;
+-                    if (experts[d_expert].count_known != 0u &&
+-                        experts[d_expert].discovered_blocks > experts[d_expert].total_blocks) {
+-                        trigger_abort(ErrorCode::kInvalidParamOrRoute, ObjectKind::kLogicalBlock, d_b,
+-                                      experts[d_expert].total_blocks, experts[d_expert].discovered_blocks);
+-                        return progressed;
++            }
++            bt.b = d_b;
++            bt.kind = d_kind;
++            bt.expert = d_expert;
++            bt.first = d_first;
++            bt.valid = d_valid;
++            bt.gu_done = 0u;
++            bt.z_done = 0u;
++            bt.phase = static_cast<uint32_t>(BlockTrackPhase::kWaitX);
++            ++hdr->wait_x_count;
++            ++hdr->discovered_blocks;
++            progressed = true;
++            if (hdr->d_end_seen != 0u && hdr->discovered_blocks > hdr->nblocks) {
++                trigger_abort(ErrorCode::kInvalidParamOrRoute, ObjectKind::kLogicalBlock, d_b,
++                              hdr->nblocks, hdr->discovered_blocks);
++                return false;
++            }
++            return true;
++        };
++
++        if (need_plan_poll && B > 0u) {
++            // Advance frontier past already-discovered logical blocks (zero div/mod).
++            uint32_t adv = 0u;
++            while (adv < B) {
++                const auto& bt = blocks[next_b_slot];
++                if (bt.expected_gen > next_b_gen ||
++                    (bt.expected_gen == next_b_gen && bt.phase != static_cast<uint32_t>(BlockTrackPhase::kFree))) {
++                    if (++next_b_slot == B) {
++                        next_b_slot = 0u;
++                        ++next_b_gen;
+                     }
++                    ++adv;
++                    continue;
+                 }
+-                bt.b = d_b;
+-                bt.kind = d_kind;
+-                bt.expert = d_expert;
+-                bt.first = d_first;
+-                bt.valid = d_valid;
+-                bt.gu_done = 0u;
+-                bt.z_done = 0u;
+-                bt.phase = static_cast<uint32_t>(BlockTrackPhase::kWaitX);
+-                ++hdr->wait_x_count;
+-                ++hdr->discovered_blocks;
+-                progressed = true;
+-                if (hdr->d_end_seen != 0u && hdr->discovered_blocks > hdr->nblocks) {
+-                    trigger_abort(ErrorCode::kInvalidParamOrRoute, ObjectKind::kLogicalBlock, d_b,
+-                                  hdr->nblocks, hdr->discovered_blocks);
+-                    return progressed;
++                break;
++            }
++
++            // Probe up to 12 kFree slots within the active frontier [next_b .. next_b + 15].
++            const uint32_t max_win = (B < 16u) ? B : 16u;
++            uint32_t cur_s = next_b_slot;
++            uint32_t cur_g = next_b_gen;
++            uint32_t free_probed = 0u;
++            for (uint32_t checked = 0u; checked < max_win && free_probed < 12u; ++checked) {
++                const auto& bt = blocks[cur_s];
++                if (bt.phase == static_cast<uint32_t>(BlockTrackPhase::kFree) && bt.expected_gen == cur_g) {
++                    ++free_probed;
++                    if (!probe_plan_slot(cur_s)) return progressed;
++                }
++                if (++cur_s == B) {
++                    cur_s = 0u;
++                    ++cur_g;
+                 }
+             }
+-            plan_scan_cursor = cur;
++
++            // Fallback sweep every 16 steps for any synthetic out-of-order block beyond +15.
++            if (B > 16u && ((hdr->step_iter & 15u) == 15u)) {
++                uint32_t fb_probed = 0u;
++                uint32_t cur = plan_scan_cursor;
++                for (uint32_t checked = 0u; checked < B && fb_probed < 4u; ++checked) {
++                    const uint32_t s = cur;
++                    cur = (cur + 1u < B) ? (cur + 1u) : 0u;
++                    if (blocks[s].phase != static_cast<uint32_t>(BlockTrackPhase::kFree)) continue;
++                    ++fb_probed;
++                    if (!probe_plan_slot(s)) return progressed;
++                }
++                plan_scan_cursor = cur;
++            }
+         }
+ 
+         // 2. Check XReady only for slots currently in kWaitX (zero DDR loads for all other slots).
+@@ -679,15 +724,17 @@ public:
+     }
+ 
+     // Count published jobs in queue `q` (both total and routed-only) in a single pass.
+-    __aicore__ void count_unclaimed_pair(uint32_t q, uint32_t& out_all, uint32_t& out_routed) const {
++    // Cache bit 1 (0x2u) in job_shadow[q][idx].retired once both domains are fully claimed so
++    // already-claimed inflight jobs spend ZERO uncached DDR loads on subsequent AIC 0 steps!
++    __aicore__ void count_unclaimed_pair(uint32_t q, uint32_t& out_all, uint32_t& out_routed) {
+         uint32_t all_cnt = 0u;
+         uint32_t routed_cnt = 0u;
+         const uint32_t head = hdr->job_head_shadow[q];
+         const uint32_t tail = hdr->job_tail_shadow[q];
+         for (uint32_t seq = head; seq < tail; ++seq) {
+             const uint32_t idx = seq & kGmmJobRingMask;
+-            const auto& sh = hdr->job_shadow[q][idx];
+-            if (sh.retired != 0u) continue;
++            auto& sh = hdr->job_shadow[q][idx];
++            if ((sh.retired & 3u) != 0u) continue;
+             const auto* job = &hdr->jobs[q][idx];
+             if (MemOps::load32(&job->claim_dom0.value) < kGmmClaimDoneSentinel ||
+                 MemOps::load32(&job->claim_dom1.value) < kGmmClaimDoneSentinel) {
+@@ -695,13 +742,15 @@ public:
+                 if (sh.kind == static_cast<uint32_t>(BlockKind::kRouted)) {
+                     ++routed_cnt;
+                 }
++            } else {
++                sh.retired |= 2u;  // permanently claimed; skip on future steps
+             }
+         }
+         out_all = all_cnt;
+         out_routed = routed_cnt;
+     }
+ 
+-    __aicore__ uint32_t count_unclaimed_jobs(uint32_t q, bool routed_only) const {
++    __aicore__ uint32_t count_unclaimed_jobs(uint32_t q, bool routed_only) {
+         uint32_t all_cnt = 0u;
+         uint32_t routed_cnt = 0u;
+         count_unclaimed_pair(q, all_cnt, routed_cnt);
+@@ -709,17 +758,63 @@ public:
+     }
+ 
+     // Update hysteresis watermark flag (prefer_gmm2):
+-    //   0 -> 1 when unclaimed Routed GMM2 >= kGmm2WatermarkHi (default 3)
+-    //   1 -> 0 when unclaimed Routed GMM2 <= kGmm2WatermarkLo (default 0)
+-    __aicore__ bool update_watermark_mode() {
+-        const uint32_t unclaimed_routed_gmm2 = count_unclaimed_jobs(kGmmQueueGmm2, true);
++    //   - Single-worker or Wave-1 (no next W1 wave): default HI/LO (3 / 0) for fast Combine streaming.
++    //   - Multi-worker Wave-0 bridge cushion (before DEnd, when a W1 slot still blocks a next-wave
++    //     expert e + 3 < L and block slots are not tight): raise HI/LO to (9 / 7) so Wave-0 GMM1
++    //     finishes ~30-40 us BEFORE DEnd (allowing W1Free(0..2) to fire immediately at DEnd) while
++    //     retaining 7-9 ready Wave-0 GMM2 blocks (~30-40 us on 31 AICs) in reserve to keep all AICs
++    //     saturated across Pool W's ~20 us W1_Expand(3) window (eliminating Wave-switch WaitW1).
++    //   - Multi-worker post-DEnd unblock:
++    //     1. While a W1 slot still blocks a next-wave expert and unclaimed Routed GMM1 exists,
++    //        force prefer_gmm2 = 0 so W1Free fires immediately.
++    //     2. In the final tail (<= 8 remaining GMM1 blocks across ready + unclaimed), force
++    //        prefer_gmm2 = 0 so final GMM1 + SwiGLU finishes completely behind the remaining ~10-12
++    //        GMM2 blocks (eliminating tail WaitW2 dead valleys).
++    __aicore__ bool update_watermark_mode_with(uint32_t unclaimed_routed_gmm2, uint32_t unclaimed_routed_gmm1) {
++        uint32_t wm_hi = kGmm2WatermarkHi;
++        uint32_t wm_lo = kGmm2WatermarkLo;
++        bool force_gmm1 = false;
++
++        if (hdr->num_workers > 1u) {
++            bool w1_has_next_wave = false;
++            for (uint32_t slot = 0u; slot < kWeightPoolSlots; ++slot) {
++                const uint32_t e = hdr->cur_expert[0][slot];
++                if (e < L && e + kWeightPoolSlots < L) {
++                    w1_has_next_wave = true;
++                    break;
++                }
++            }
++
++            if (w1_has_next_wave) {
++                if (hdr->d_end_seen != 0u) {
++                    if (unclaimed_routed_gmm1 > 0u) {
++                        force_gmm1 = true;
++                    }
++                } else if (B >= 24u) {
++                    const uint32_t occupied_slots =
++                        hdr->wait_x_count + hdr->ready_gmm1_count + hdr->ready_gmm2_count + hdr->active_jobs;
++                    if (B > occupied_slots + 4u) {
++                        wm_lo = (kGmm2WatermarkLo > 7u) ? kGmm2WatermarkLo : 7u;
++                        wm_hi = (kGmm2WatermarkHi > 9u) ? kGmm2WatermarkHi : 9u;
++                    }
++                }
++            } else if (hdr->d_end_seen != 0u && unclaimed_routed_gmm1 > 0u) {
++                const uint32_t rem_gmm1 = hdr->ready_gmm1_count + unclaimed_routed_gmm1;
++                if (rem_gmm1 <= 8u) {
++                    force_gmm1 = true;
++                }
++            }
++        }
++
+         uint32_t next_pref = hdr->prefer_gmm2_shadow;
+-        if (next_pref == 0u) {
+-            if (unclaimed_routed_gmm2 >= kGmm2WatermarkHi) {
++        if (force_gmm1) {
++            next_pref = 0u;
++        } else if (next_pref == 0u) {
++            if (unclaimed_routed_gmm2 >= wm_hi) {
+                 next_pref = 1u;
+             }
+         } else {
+-            if (unclaimed_routed_gmm2 <= kGmm2WatermarkLo) {
++            if (unclaimed_routed_gmm2 <= wm_lo) {
+                 next_pref = 0u;
+             }
+         }
+@@ -731,6 +826,13 @@ public:
+         return false;
+     }
+ 
++    __aicore__ bool update_watermark_mode() {
++        const uint32_t unclaimed_routed_gmm2 = count_unclaimed_jobs(kGmmQueueGmm2, true);
++        const uint32_t unclaimed_routed_gmm1 =
++            (hdr->num_workers > 1u && hdr->d_end_seen != 0u) ? count_unclaimed_jobs(kGmmQueueGmm1, true) : 0u;
++        return update_watermark_mode_with(unclaimed_routed_gmm2, unclaimed_routed_gmm1);
++    }
++
+     // Publish ready block-layer jobs into the dual rings (GMM1 ring & GMM2 ring) with
+     // ascending-expert locality, bounded GMM1 backlog, and Routed-first Shared overlap.
+     __aicore__ bool publish_ready_jobs() {
+@@ -926,9 +1028,14 @@ public:
+                         }
+                     }
+                 }
+-                // During mid-epoch routed micro-gaps, publish at most 1 Shared GMM2 block so
+-                // gmm2_jobs is never clogged ahead of Routed GMM2; at tail (or tight B), release all.
+-                const uint32_t shared_gmm2_cap = (slots_tight || all_routed_gmm2_dispatched) ? B : 1u;
++                // When no routed work is active (e.g. Dispatch startup Shared window), publish 1 full
++                // AIC wave of Shared GMM2 (ceil(num_workers/O) ~= 3-4 blocks = 30-40 tiles) instead
++                // of throttling to 1 block (10 tiles leaving 21 AICs idle for ~70 us on 64P!).
++                // For num_workers == 1, shared_gmm2_wave == 1 (preserves single-worker test contract).
++                const uint32_t shared_gmm2_wave =
++                    (O != 0u) ? ((hdr->num_workers + O - 1u) / O) : 1u;
++                const uint32_t shared_gmm2_cap =
++                    (slots_tight || all_routed_gmm2_dispatched) ? B : shared_gmm2_wave;
+                 for (uint32_t s = 0u; s < B && hdr->ready_gmm2_count != 0u &&
+                                       unclaimed_gmm2 < shared_gmm2_cap; ++s) {
+                     auto& bt = blocks[s];
+@@ -961,9 +1068,9 @@ public:
+             if (pushed_q1) {
+                 MemOps::store32(&hdr->job_tail[kGmmQueueGmm2].value, hdr->job_tail_shadow[kGmmQueueGmm2]);
+             }
+-            return true;
+         }
+-        return false;
++        const bool wm_changed = update_watermark_mode_with(unclaimed_routed_gmm2, unclaimed_routed_gmm1);
++        return pushed_q0 || pushed_q1 || wm_changed;
+     }
+ 
+     __aicore__ bool all_experts_released() const {
+@@ -994,8 +1101,11 @@ public:
+             out_progressed = true;
+             return MemOps::load32(&hdr->aborted_workers.value) + 1u >= hdr->num_workers;
+         }
+-        if (publish_ready_jobs()) progressed = true;
+-        if (update_watermark_mode()) progressed = true;
++        if (hdr->ready_gmm1_count != 0u || hdr->ready_gmm2_count != 0u) {
++            if (publish_ready_jobs()) progressed = true;
++        } else {
++            if (update_watermark_mode()) progressed = true;
++        }
+         out_progressed = progressed;
+ 
+         if (hdr->d_end_seen != 0u &&
