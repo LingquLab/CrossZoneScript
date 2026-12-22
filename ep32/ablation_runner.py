@@ -88,63 +88,84 @@ def build_all(args, ma_script):
         return 1
 
     out = {"uploaded": {}, "built": {}}
+    uploaded_by_commit = {}
     for item in commits:
         tag = item["tag"]
         commit = item["commit"]
-        for gcmd in (
-            ["git", "-C", str(green_repo), "checkout", "--force", "--detach", commit],
-            ["git", "-C", str(green_repo), "reset", "--hard", commit],
-            ["git", "-C", str(green_repo), "clean", "-fd"],
-        ):
-            r = run_cmd(gcmd, timeout=60)
-            if r.returncode != 0:
-                sys.stderr.write(f"git reset {tag} failed: " + r.stderr[-800:])
-                return 1
         dest = f"/mnt/sfsturbo/tilexr/workspaces/{user}/repos/DeepGEMM-Ascend-{tag}"
-        p_up = run_cmd(
-            [sys.executable, str(ma_script), "upload", "--input", str(job_file),
-             "--src", str(green_repo), "--dest", dest, "--kind", "repo", "--user", user, "--json", "--timeout", "300"],
-            timeout=330,
-        )
-        if p_up.returncode != 0:
-            sys.stderr.write(f"upload {tag} failed: " + (p_up.stdout + p_up.stderr)[-1200:])
-            return 1
-        up_json = json.loads(p_up.stdout) if p_up.stdout.strip().startswith("{") else p_up.stdout[-400:]
-        out["uploaded"][tag] = {"commit": commit, "dest": dest, "elapsed_s": up_json.get("elapsed_s") if isinstance(up_json, dict) else None}
+        if commit in uploaded_by_commit:
+            src_dest = uploaded_by_commit[commit]
+            rc_cp, data_cp = ma_exec(
+                ma_script, job_file, "worker-0",
+                f"rm -rf {dest} && cp -a {src_dest} {dest} && rm -rf {dest}/.build && echo CP_OK",
+                timeout=90,
+            )
+            if rc_cp != 0:
+                sys.stderr.write(f"cp {tag} failed: " + str(data_cp)[-1000:])
+                return 1
+            out["uploaded"][tag] = {"commit": commit, "dest": dest, "copied_from": src_dest}
+        else:
+            for gcmd in (
+                ["git", "-C", str(green_repo), "checkout", "--force", "--detach", commit],
+                ["git", "-C", str(green_repo), "reset", "--hard", commit],
+                ["git", "-C", str(green_repo), "clean", "-fd"],
+            ):
+                r = run_cmd(gcmd, timeout=60)
+                if r.returncode != 0:
+                    sys.stderr.write(f"git reset {tag} failed: " + r.stderr[-800:])
+                    return 1
+            p_up = run_cmd(
+                [sys.executable, str(ma_script), "upload", "--input", str(job_file),
+                 "--src", str(green_repo), "--dest", dest, "--kind", "repo", "--user", user, "--json", "--timeout", "300"],
+                timeout=330,
+            )
+            if p_up.returncode != 0:
+                sys.stderr.write(f"upload {tag} failed: " + (p_up.stdout + p_up.stderr)[-1200:])
+                return 1
+            up_json = json.loads(p_up.stdout) if p_up.stdout.strip().startswith("{") else p_up.stdout[-400:]
+            out["uploaded"][tag] = {"commit": commit, "dest": dest, "elapsed_s": up_json.get("elapsed_s") if isinstance(up_json, dict) else None}
+            uploaded_by_commit[commit] = dest
 
     for item in commits:
         tag = item["tag"]
-        build_sh = (
+        sw = int(item.get("send_workers", 0))
+        modes = item.get("modes") or ["plain", "d7"]
+        norm_sh = (
             "set -euo pipefail\n"
-            f"export TILEXR_PREFIX={sdk_prefix}\n"
-            "source /usr/local/Ascend/cann-9.2.2/set_env.sh\n"
-            "export COMBINE_SEND_WORKERS=0\n"
-            "export COMBINE_SLICE_CHANNELS=0\n"
-            f"export PYTHONPYCACHEPREFIX=/tmp/tilexr/{user}/pycache\n"
-            'mkdir -p "$PYTHONPYCACHEPREFIX"\n'
-            f'REPO="/mnt/sfsturbo/tilexr/workspaces/{user}/repos/DeepGEMM-Ascend-{tag}"\n'
-            'cd "$REPO"\n'
+            f'cd "/mnt/sfsturbo/tilexr/workspaces/{user}/repos/DeepGEMM-Ascend-{tag}"\n'
             'python3 -c "from pathlib import Path; [p.write_bytes(p.read_bytes().replace(b\'\\r\\n\', b\'\\n\')) for p in Path(\'.\').rglob(\'*\') if p.is_file() and p.suffix in {\'.sh\',\'.py\',\'.hpp\',\'.cpp\',\'.asc\',\'.h\'} and \'.build\' not in p.parts and b\'\\r\\n\' in p.read_bytes()]"\n'
-            'for m in plain d7; do\n'
-            '  python3 tests/megamoe_pooled/run_combine_profile.py build --mode "$m" >/dev/null\n'
-            f'  echo "BUILD_JSON {tag} $m $(tr -d \'\\n \' < .build/pooled_combine_profile/$m/build.json)"\n'
-            'done\n'
         )
-        b64 = base64.b64encode(build_sh.encode("utf-8")).decode("ascii")
-        rc_b, data_b = ma_exec(ma_script, job_file, "worker-0", f"echo {b64} | base64 -d | bash -s", timeout=110)
-        w0 = data_b["workers"][0] if isinstance(data_b, dict) and data_b.get("workers") else data_b
-        if rc_b != 0 or not (isinstance(w0, dict) and w0.get("ok")):
-            sys.stderr.write(json.dumps({"build_err": {tag: w0}}, ensure_ascii=False)[-2600:])
-            return 1
-        for line in (w0.get("stdout") or "").splitlines():
-            if line.startswith("BUILD_JSON "):
-                _, rtag, mode, js = line.split(" ", 3)
-                out["built"].setdefault(rtag, {})[mode] = json.loads(js)["hashes"]
+        nb64 = base64.b64encode(norm_sh.encode("utf-8")).decode("ascii")
+        ma_exec(ma_script, job_file, "worker-0", f"echo {nb64} | base64 -d | bash -s", timeout=60)
+        for m in modes:
+            build_sh = (
+                "set -euo pipefail\n"
+                f"export TILEXR_PREFIX={sdk_prefix}\n"
+                "source /usr/local/Ascend/cann-9.2.2/set_env.sh\n"
+                f"export COMBINE_SEND_WORKERS={sw}\n"
+                "export COMBINE_SLICE_CHANNELS=0\n"
+                f"export PYTHONPYCACHEPREFIX=/tmp/tilexr/{user}/pycache\n"
+                'mkdir -p "$PYTHONPYCACHEPREFIX"\n'
+                f'cd "/mnt/sfsturbo/tilexr/workspaces/{user}/repos/DeepGEMM-Ascend-{tag}"\n'
+                f'python3 tests/megamoe_pooled/run_combine_profile.py build --mode "{m}" >/dev/null\n'
+                f'echo "BUILD_JSON {tag} {m} $(tr -d \'\\n \' < .build/pooled_combine_profile/{m}/build.json)"\n'
+            )
+            b64 = base64.b64encode(build_sh.encode("utf-8")).decode("ascii")
+            rc_b, data_b = ma_exec(ma_script, job_file, "worker-0", f"echo {b64} | base64 -d | bash -s", timeout=110)
+            w0 = data_b["workers"][0] if isinstance(data_b, dict) and data_b.get("workers") else data_b
+            if rc_b != 0 or not (isinstance(w0, dict) and w0.get("ok")):
+                sys.stderr.write(json.dumps({"build_err": {f"{tag}:{m}": w0}}, ensure_ascii=False)[-2600:])
+                return 1
+            for line in (w0.get("stdout") or "").splitlines():
+                if line.startswith("BUILD_JSON "):
+                    _, rtag, rmode, js = line.split(" ", 3)
+                    out["built"].setdefault(rtag, {})[rmode] = json.loads(js)["hashes"]
 
     # Refresh NFS metadata cache on worker-1..3
     ref_paths = " ".join(
-        f"/mnt/sfsturbo/tilexr/workspaces/{user}/repos/DeepGEMM-Ascend-{item['tag']}/.build/pooled_combine_profile/{{plain,d7}}"
+        f"/mnt/sfsturbo/tilexr/workspaces/{user}/repos/DeepGEMM-Ascend-{item['tag']}/.build/pooled_combine_profile/{m}"
         for item in commits
+        for m in (item.get("modes") or ["plain", "d7"])
     )
     rc_ref, _ = ma_exec(ma_script, job_file, "worker-1,worker-2,worker-3", f"ls {ref_paths} >/dev/null && echo CACHE_OK", timeout=60)
     out["cache_refresh_rc"] = rc_ref
@@ -159,6 +180,8 @@ def run_commit(args, ma_script):
     run_label = args.get("run_label") or tag
     intra_urma = args.get("intra_urma", None)
     qp_ports = args.get("qp_ports", None)
+    send_workers = int(args.get("send_workers", 0))
+    modes = args.get("modes") or ["plain", "d7"]
     commit = args["commit"]
     sdk_prefix = args["sdk_prefix"]
     master_ip = args["master_ip"]
@@ -227,7 +250,7 @@ def run_commit(args, ma_script):
             "esac\n"
             f'export TILEXR_PREFIX="{sdk_prefix}"\n'
             "source /usr/local/Ascend/cann-9.2.2/set_env.sh\n"
-            "export COMBINE_SEND_WORKERS=0\n"
+            f'export COMBINE_SEND_WORKERS={send_workers}\n'
             "export COMBINE_SLICE_CHANNELS=0\n"
             f"{extra_env}"
             f'export PYTHONPYCACHEPREFIX="/tmp/tilexr/{user}/pycache_{run_label}"\n'
@@ -248,8 +271,8 @@ def run_commit(args, ma_script):
         if rc_w != 0:
             raise RuntimeError("failed to write helper script")
 
-        results = {"tag": tag, "run_label": run_label, "intra_urma": intra_urma, "qp_ports": qp_ports, "commit": commit, "blocked_by_admin": False}
-        for mode in ("plain", "d7"):
+        results = {"tag": tag, "run_label": run_label, "send_workers": send_workers, "intra_urma": intra_urma, "qp_ports": qp_ports, "commit": commit, "blocked_by_admin": False}
+        for mode in modes:
             rc_r, data_r = ma_exec(
                 ma_script, job_file, workers_str,
                 f"bash {helper_path} {mode} {base_port}",
@@ -288,20 +311,22 @@ def run_commit(args, ma_script):
                 raise RuntimeError(f"summary {mode} failed: {sw0}")
             summary_obj = json.loads(sw0["stdout"])
 
-            if mode == "d7":
-                # Keep full summary on NFS, return compact key intervals over HAPI
-                full_intervals = summary_obj.get("intervals_us", {})
-                keep_keys = [
-                    k for k in full_intervals
-                    if not k.startswith("data") or k.startswith(("data0.", "data1.", "data17."))
-                ]
-                summary_obj["intervals_us"] = {k: full_intervals[k] for k in keep_keys}
-                summary_obj["total_interval_keys"] = len(full_intervals)
+            if mode in ("d7", "full"):
+                if mode == "d7":
+                    full_intervals = summary_obj.get("intervals_us", {})
+                    keep_keys = [
+                        k for k in full_intervals
+                        if not k.startswith("data") or k.startswith(("data0.", "data1.", "data17."))
+                    ]
+                    summary_obj["intervals_us"] = {k: full_intervals[k] for k in keep_keys}
+                    summary_obj["total_interval_keys"] = len(full_intervals)
 
+                kname = "pooled_combine_snapshot_d7" if mode == "d7" else "pooled_combine_snapshot_trace"
                 node0_dir = posixpath.dirname(reports[0])
                 pipe_code = (
                     "import csv, json, statistics, pathlib\n"
-                    f"d7_dir = pathlib.Path({node0_dir!r}) / 'd7'\n"
+                    f"m_dir = pathlib.Path({node0_dir!r}) / {mode!r}\n"
+                    f"kname = {kname!r}\n"
                     "keep = ('task duration(us)','aiv_time(us)','aiv_total_cycles','aiv_vec_time(us)','aiv_vec_ratio',"
                     "'aiv_scalar_time(us)','aiv_scalar_ratio','aiv_mte2_time(us)','aiv_mte2_ratio',"
                     "'aiv_mte3_time(us)','aiv_mte3_ratio','aiv_icache_miss_rate')\n"
@@ -310,7 +335,7 @@ def run_commit(args, ma_script):
                     "  for f in sorted(p.rglob('op_summary*.csv')):\n"
                     "    for raw in csv.DictReader(f.open(encoding='utf-8-sig', newline='')):\n"
                     "      row = {k.strip().lower(): (v or '').strip() for k, v in raw.items() if k}\n"
-                    "      if any(row.get(c) == 'pooled_combine_snapshot_d7' for c in ('op name','name','kernel name','op type')):\n"
+                    "      if any(row.get(c) == kname for c in ('op name','name','kernel name','op type')):\n"
                     "        rs.append((float(row.get('task start time(us)', '0') or 0), row))\n"
                     "  rs.sort(key=lambda x: x[0])\n"
                     "  return [r for _, r in rs[3:]]\n"
@@ -321,16 +346,77 @@ def run_commit(args, ma_script):
                     "    if vals:\n"
                     "      out[c] = round(statistics.median(vals), 4)\n"
                     "  return {'rows': len(rows), 'pipe_median': out}\n"
-                    "r0 = read_rank(d7_dir / 'prof_0')\n"
-                    "all8 = [r for i in range(8) for r in read_rank(d7_dir / f'prof_{i}')]\n"
+                    "r0 = read_rank(m_dir / 'prof_0')\n"
+                    "all8 = [r for i in range(8) for r in read_rank(m_dir / f'prof_{i}')]\n"
                     "print(json.dumps({'rank0': agg(r0), 'node0_all8': agg(all8)}))\n"
                 )
                 pb64 = base64.b64encode(pipe_code.encode("utf-8")).decode("ascii")
                 _, pd = ma_exec(ma_script, job_file, "worker-0", f"echo {pb64} | base64 -d | python3 -", timeout=60)
                 try:
-                    results["pipe_utilization"] = json.loads(pd["workers"][0]["stdout"].strip())
+                    results[f"pipe_utilization_{mode}"] = json.loads(pd["workers"][0]["stdout"].strip())
                 except Exception as exc:
-                    results["pipe_utilization"] = {"parse_error": str(exc), "raw": str(pd)[:400]}
+                    results[f"pipe_utilization_{mode}"] = {"parse_error": str(exc), "raw": str(pd)[:400]}
+
+                if mode == "full":
+                    ndirs = [posixpath.dirname(r) for r in reports]
+                    eff_sw = send_workers if send_workers > 0 else 8
+                    full_save = f"/mnt/sfsturbo/tilexr/workspaces/{user}/runs/ep32_{run_label}_full_52metrics.json"
+                    f52_code = (
+                        "import collections, json, pathlib, statistics\n"
+                        f"ndirs = {ndirs!r}\n"
+                        f"sw = {eff_sw}\n"
+                        "work_names = ('send_submit', 'queue_service', 'mte_drain', 'reduce_call')\n"
+                        "send_vals = collections.defaultdict(list)\n"
+                        "red_vals = collections.defaultdict(list)\n"
+                        "nrecs = 0\n"
+                        "for nd in ndirs:\n"
+                        "  for lf in sorted((pathlib.Path(nd) / 'full').glob('*/rank_*.log')):\n"
+                        "    for line in lf.read_text(errors='replace').splitlines():\n"
+                        "      if not line.startswith('COMBINE_TRACE '):\n"
+                        "        continue\n"
+                        "      rec = json.loads(line.split(' ', 1)[1])\n"
+                        "      if rec.get('epoch', 0) <= 3:\n"
+                        "        continue\n"
+                        "      nrecs += 1\n"
+                        "      tgt = send_vals if rec['worker'] < sw else red_vals\n"
+                        "      t = rec['ticks']\n"
+                        "      tgt['stage.total_us'].append((t[8] - t[0]) / 1000.0)\n"
+                        "      tgt['stage.init_us'].append((t[1] - t[0]) / 1000.0)\n"
+                        "      if rec['worker'] < sw:\n"
+                        "        tgt['stage.send_data_us'].append((t[3] - t[1]) / 1000.0)\n"
+                        "        tgt['stage.notify_us'].append((t[4] - t[3]) / 1000.0)\n"
+                        "      if rec.get('reduce_tokens', 0) > 0 and t[5] and t[6]:\n"
+                        "        tgt['stage.reduce_active_us'].append((t[6] - t[5]) / 1000.0)\n"
+                        "      for nm, v in zip(work_names, rec.get('work', [])):\n"
+                        "        tgt['work.' + nm + '_us'].append(v / 1000.0)\n"
+                        "      for grp in ('detail', 'progress', 'diagnostics'):\n"
+                        "        for k, v in rec.get(grp, {}).items():\n"
+                        "          if k.endswith('_tick'):\n"
+                        "            continue\n"
+                        "          if k.endswith('_ticks'):\n"
+                        "            tgt[grp + '.' + k[:-6] + '_us'].append(v / 1000.0)\n"
+                        "          else:\n"
+                        "            tgt[grp + '.' + k].append(float(v))\n"
+                        "def summ(d):\n"
+                        "  return {k: round(statistics.median(v), 3) for k, v in sorted(d.items()) if v}\n"
+                        "res = {'formal_records': nrecs, 'send_workers': sw, 'send_p50': summ(send_vals), 'reduce_p50': summ(red_vals)}\n"
+                        f"pathlib.Path({full_save!r}).write_text(json.dumps(res, indent=2) + '\\n')\n"
+                        "compact_keys = (\n"
+                        "  'stage.total_us','stage.init_us','stage.send_data_us','stage.notify_us','stage.reduce_active_us',\n"
+                        "  'work.send_submit_us','work.queue_service_us','work.mte_drain_us','work.reduce_call_us',\n"
+                        "  'diagnostics.mte_send_us','diagnostics.urma_send_us','diagnostics.data_doorbells','diagnostics.data_wqes',\n"
+                        "  'diagnostics.inner_polls','diagnostics.inner_cqes','diagnostics.window_drains','diagnostics.wait_drains','diagnostics.pressure_drains',\n"
+                        "  'detail.row_metadata_us','detail.slot_scan_us','detail.stop_poll_us','detail.local_stop_us','detail.cq_poll_count','detail.cq_retired_count','detail.row_batches','detail.slot_scan_count',\n"
+                        "  'progress.stop_step','progress.stop_segment','progress.stop_ack','progress.stop_free','progress.stop_notify','progress.stop_reduce','progress.stop_finish','progress.reduce_stop_us','progress.peak_pending','progress.nonempty_drains'\n"
+                        ")\n"
+                        "print(json.dumps({'formal_records': nrecs, 'saved': " + repr(full_save) + ", 'send_p50': {k: res['send_p50'][k] for k in compact_keys if k in res['send_p50']}, 'reduce_p50': {k: res['reduce_p50'][k] for k in compact_keys if k in res['reduce_p50']}}))\n"
+                    )
+                    fb64 = base64.b64encode(f52_code.encode("utf-8")).decode("ascii")
+                    _, fd = ma_exec(ma_script, job_file, "worker-0", f"echo {fb64} | base64 -d | python3 -", timeout=60)
+                    try:
+                        results["full_52metrics"] = json.loads(fd["workers"][0]["stdout"].strip())
+                    except Exception as exc:
+                        results["full_52metrics"] = {"parse_error": str(exc), "raw": str(fd)[:400]}
 
             results[mode] = {"reports": reports, "summary_path": save_sum, "summary": summary_obj}
 
