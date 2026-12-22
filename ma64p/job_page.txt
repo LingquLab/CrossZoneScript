@@ -1,0 +1,21 @@
+作业ID
+7fbb3c25-9e50-4d3d-bed9-3e20cdfb7923
+作业状态
+运行中
+密钥对public_huabei3_fp8
+ssh://root@csbjupyter.siye.cn-north-12g.console-his.huaweicloud.com:31811
+本地代码目录
+/home/ma-user/modelarts/user-job-dir
+工作目录
+/home/ma-user/modelarts/user-job-dir
+实例数
+8
+计算节点信息
+worker-0: 10.129.108.192
+worker-1: 10.129.107.164
+worker-2: 10.129.111.95
+worker-3: 10.129.111.111
+worker-4: 10.129.111.151
+worker-5: 10.129.110.35
+worker-6: 10.129.104.41
+worker-7: 10.129.107.34
