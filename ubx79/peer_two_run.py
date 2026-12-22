@@ -15,10 +15,19 @@ MATRIX=ROOT/'two-jetty-matrix'
 PATHS={'within_4p':[0,1,2,3],'same_zone_across_4p':[0,4,8,12]}
 EXPECTED={8:{8:6,16:6},16:{8:6,16:6},32:{8:12,16:6}}
 
-def process_start(pid):
-    return pathlib.Path('/proc',str(pid),'stat').read_text().rsplit(')',1)[1].split()[19]
+def process_info(pid):
+    proc=pathlib.Path('/proc',str(pid))
+    fields=proc.joinpath('stat').read_text().rsplit(')',1)[1].split()
+    return {'pid':pid,'parent':int(fields[1]),'start':fields[19],
+            'exe':os.readlink(proc/'exe'),'cwd':os.readlink(proc/'cwd'),
+            'args':proc.joinpath('cmdline').read_bytes().decode(errors='replace').split(chr(0))}
 
-def ensure_idle(devices):
+def matching_signal(info,sig):
+    try:
+        if process_info(info['pid'])['start']==info['start']: os.kill(info['pid'],sig)
+    except (FileNotFoundError,ProcessLookupError): pass
+
+def occupying_processes(devices):
     found={}
     for device in devices:
         p=subprocess.run(['npu-smi','info','-t','proc-mem','-i',str(device)],capture_output=True,text=True,timeout=12)
@@ -27,18 +36,61 @@ def ensure_idle(devices):
         assert pids or 'No process in device' in p.stdout,'Unrecognized NPU occupancy'
         for pid in pids:
             assert pid>1 and pid!=os.getpid()
-            try: found[pid]=(os.readlink('/proc/'+str(pid)+'/exe'),process_start(pid))
-            except FileNotFoundError: pass
-    for sig in (signal.SIGTERM,signal.SIGKILL):
-        for pid,(_,start) in found.items():
-            try:
-                if process_start(pid)==start: os.kill(pid,sig)
+            try: found[pid]=process_info(pid)
             except (FileNotFoundError,ProcessLookupError): pass
-        if found: time.sleep(3 if sig==signal.SIGTERM else 2)
-    for device in devices:
-        p=subprocess.run(['npu-smi','info','-t','proc-mem','-i',str(device)],capture_output=True,text=True,timeout=12)
-        assert p.returncode==0 and 'No process in device' in p.stdout,'NPU still occupied: '+str(device)
-    print(json.dumps({'occupancy_checked':devices,'terminated':{pid:v[0] for pid,v in found.items()}}),flush=True)
+    return found
+
+def hccl_job_root(info):
+    root=info
+    if '/hccl_test/bin/' not in info['exe'] or not info['exe'].endswith('_test'): return root
+    cursor=info
+    for depth in range(6):
+        if cursor['parent']<=1: break
+        try: parent=process_info(cursor['parent'])
+        except (FileNotFoundError,ProcessLookupError): break
+        name=pathlib.Path(parent['exe']).name
+        if name in ('hydra_pmi_proxy','mpiexec.hydra','timeout'):
+            root=parent
+        elif name in ('bash','sh'):
+            # 仅终结明确运行 HCCL 的非交互命令；不触及交互 shell、SSH 或服务进程。
+            inline=any(flag in parent['args'] for flag in ('-c','-lc','-ec','-lec'))
+            command=' '.join(parent['args'][1:])
+            if not (inline and parent['cwd']==info['cwd'] and 'hccl_test' in command and '_test' in command): break
+            root=parent
+        else: break
+        cursor=parent
+    return root
+
+def ensure_idle(devices):
+    terminated={}; roots_seen={}
+    for attempt in range(3):
+        found=occupying_processes(devices)
+        if not found:
+            print(json.dumps({'occupancy_checked':devices,'terminated':terminated,'terminated_hccl_job_roots':roots_seen}),flush=True)
+            return
+        roots={root['pid']:root for root in (hccl_job_root(info) for info in found.values())}
+        tree=dict(found); tree.update(roots)
+        snapshot={}
+        for proc in pathlib.Path('/proc').iterdir():
+            if not proc.name.isdigit(): continue
+            try: snapshot[int(proc.name)]=process_info(int(proc.name))
+            except (FileNotFoundError,ProcessLookupError,PermissionError): pass
+        while True:
+            children={pid:info for pid,info in snapshot.items() if info['parent'] in tree and pid not in tree}
+            if not children: break
+            tree.update(children)
+        for pid,info in roots.items():
+            roots_seen[pid]=info['exe']
+            matching_signal(info,signal.SIGTERM)
+        for pid,info in tree.items():
+            assert pid>1 and pid!=os.getpid()
+            matching_signal(info,signal.SIGTERM); terminated[pid]=info['exe']
+        time.sleep(3)
+        for info in tree.values(): matching_signal(info,signal.SIGKILL)
+        time.sleep(2)
+    remaining=occupying_processes(devices)
+    assert not remaining,'NPU still occupied after bounded job cleanup: '+json.dumps({pid:info['exe'] for pid,info in remaining.items()})
+    print(json.dumps({'occupancy_checked':devices,'terminated':terminated,'terminated_hccl_job_roots':roots_seen}),flush=True)
 
 def choose_port(preferred):
     for base in [preferred]+list(range(30000,62000,160)):
