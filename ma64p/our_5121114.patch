@@ -1,0 +1,1390 @@
+diff --git a/deep_gemm/include/deep_gemm/megamoe_pooled/gmm/gmm_kernel.hpp b/deep_gemm/include/deep_gemm/megamoe_pooled/gmm/gmm_kernel.hpp
+index 427418c..f4c4eff 100644
+--- a/deep_gemm/include/deep_gemm/megamoe_pooled/gmm/gmm_kernel.hpp
++++ b/deep_gemm/include/deep_gemm/megamoe_pooled/gmm/gmm_kernel.hpp
+@@ -46,6 +46,19 @@ enum class GmmTraceKind : uint32_t {
+     kActReadyWait = 5u,
+     kFixSync = 6u,
+     kMte2Retire = 7u,
++    kW1ReadySeen = 8u,
++    kW2ReadySeen = 9u,
++    kW1FreePub = 10u,
++    kW2FreePub = 11u,
++    kIdleWait = 12u,
++};
++
++enum class GmmIdleCause : uint32_t {
++    kWaitW1Ready = 1u,
++    kWaitW2Ready = 2u,
++    kWaitW1AndW2 = 3u,
++    kWaitXReady = 4u,
++    kWaitTailDrain = 5u,
+ };
+ 
+ struct alignas(32) GmmTraceEvent {
+@@ -222,6 +235,14 @@ public:
+         return true;
+     }
+ 
++    __aicore__ inline uint64_t trace_now() const { return trace_.now(); }
++
++    __aicore__ inline void trace_record_raw(
++        uint64_t t0, uint64_t t1, uint32_t kind, uint32_t slot, uint32_t n_tile, uint32_t expert
++    ) {
++        trace_.record(t0, t1, static_cast<GmmTraceKind>(kind), slot, n_tile, expert);
++    }
++
+     __aicore__ inline void finish() {
+         flush_pending();
+         trace_.flush_count();
+@@ -579,6 +600,22 @@ struct GmmExecutorDeferredDone<AicTileExecutor<kEnableTrace>, void> {
+     }
+ };
+ 
++template <bool kEnableTrace>
++struct GmmExecutorTraceHook<AicTileExecutor<kEnableTrace>, void> {
++    static constexpr bool kEnabled = kEnableTrace;
++    __aicore__ static inline uint64_t now(const AicTileExecutor<kEnableTrace>& exec) {
++        return exec.trace_now();
++    }
++    __aicore__ static inline void record(
++        AicTileExecutor<kEnableTrace>& exec, uint64_t t0, uint64_t t1,
++        uint32_t kind, uint32_t slot, uint32_t n_tile, uint32_t expert
++    ) {
++        if constexpr (kEnableTrace) {
++            exec.trace_record_raw(t0, t1, kind, slot, n_tile, expert);
++        }
++    }
++};
++
+ // -----------------------------------------------------------------------------
+ // Pool entry point (called from integrated 5-module mega-kernel or standalone)
+ // -----------------------------------------------------------------------------
+diff --git a/deep_gemm/include/deep_gemm/megamoe_pooled/gmm/gmm_scheduler.hpp b/deep_gemm/include/deep_gemm/megamoe_pooled/gmm/gmm_scheduler.hpp
+index afbdf42..5670be2 100644
+--- a/deep_gemm/include/deep_gemm/megamoe_pooled/gmm/gmm_scheduler.hpp
++++ b/deep_gemm/include/deep_gemm/megamoe_pooled/gmm/gmm_scheduler.hpp
+@@ -542,7 +542,8 @@ public:
+         return progressed;
+     }
+ 
+-    __aicore__ bool advance_weight_pools() {
++    template <typename OnWeightEvt>
++    __aicore__ bool advance_weight_pools_traced(OnWeightEvt&& on_evt) {
+         bool progressed = false;
+         for (uint32_t layer = 0u; layer < 2u; ++layer) {
+             const auto& ready_reg = (layer == 0u) ? cfg.regions.w1_ready : cfg.regions.w2_ready;
+@@ -562,6 +563,7 @@ public:
+                         }
+                         MemOps::barrier_ddr();
+                         hdr->slot_ready_seen[layer][slot] = 1u;
++                        on_evt(layer == 0u ? 8u : 9u, slot, round, e);
+                         progressed = true;
+                     }
+ 
+@@ -572,6 +574,7 @@ public:
+ 
+                     MemOps::barrier_ddr();
+                     MemOps::store32(signal_ptr(cfg.workspace_base, free_reg, slot), round);
++                    on_evt(layer == 0u ? 10u : 11u, slot, round, e);
+                     hdr->cur_expert[layer][slot] = e + kWeightPoolSlots;
+                     hdr->slot_ready_seen[layer][slot] = 0u;
+                     progressed = true;
+@@ -581,6 +584,10 @@ public:
+         return progressed;
+     }
+ 
++    __aicore__ bool advance_weight_pools() {
++        return advance_weight_pools_traced([](uint32_t, uint32_t, uint32_t, uint32_t) __aicore__ {});
++    }
++
+     __aicore__ bool is_weight_ready_for_block(uint32_t layer_idx, uint32_t expert) const {
+         const uint32_t slot = weight_slot_for_expert(expert);
+         return hdr->cur_expert[layer_idx][slot] == expert && hdr->slot_ready_seen[layer_idx][slot] != 0u;
+@@ -700,8 +707,11 @@ public:
+             }
+         }
+ 
+-        // Priority 2: Routed GMM2
+-        if (hdr->ready_gmm2_count != 0u) {
++        const bool gmm1_first = (cfg.reserved & 32u) != 0u;
++        const bool w0_gmm2_only = (cfg.reserved & 8u) != 0u;
++
++        auto stage_routed_gmm2 = [&]() __aicore__ {
++            if (hdr->ready_gmm2_count == 0u) return;
+             for (uint32_t s = 0u; s < B; ++s) {
+                 auto& bt = blocks[s];
+                 if (bt.kind != static_cast<uint32_t>(BlockKind::kRouted)) continue;
+@@ -719,17 +729,25 @@ public:
+                     }
+                 }
+             }
+-        }
++        };
+ 
+-        // Priority 3: Routed GMM1
+-        if (hdr->ready_gmm1_count != 0u) {
++        auto stage_routed_gmm1 = [&]() __aicore__ {
++            if (hdr->ready_gmm1_count == 0u) return;
+             for (uint32_t s = 0u; s < B; ++s) {
+                 auto& bt = blocks[s];
+                 if (bt.kind != static_cast<uint32_t>(BlockKind::kRouted)) continue;
+                 if (bt.phase != static_cast<uint32_t>(BlockTrackPhase::kReadyGmm1)) continue;
+                 if (!is_weight_ready_for_block(0u, bt.expert)) continue;
+-                if (!stage_block_job(s, 1u, A_routed, true)) break;
++                if (!stage_block_job(s, 1u, A_routed, !w0_gmm2_only)) break;
+             }
++        };
++
++        if (gmm1_first) {
++            stage_routed_gmm1();
++            stage_routed_gmm2();
++        } else {
++            stage_routed_gmm2();
++            stage_routed_gmm1();
+         }
+ 
+         if (hdr->job_tail_shadow != start_tail) {
+@@ -749,7 +767,8 @@ public:
+         return true;
+     }
+ 
+-    __aicore__ bool step(bool& out_progressed, bool force_full_abort_scan = false) {
++    template <typename OnWeightEvt>
++    __aicore__ bool step_traced(bool& out_progressed, bool force_full_abort_scan, OnWeightEvt&& on_evt) {
+         if (hdr->initialized == 0u) init();
+         ++hdr->step_iter;
+         bool progressed = retire_completed_jobs();
+@@ -762,7 +781,7 @@ public:
+             out_progressed = true;
+             return MemOps::load32(&hdr->aborted_workers.value) + 1u >= hdr->num_workers;
+         }
+-        if (advance_weight_pools()) progressed = true;
++        if (advance_weight_pools_traced(on_evt)) progressed = true;
+         if (hdr->aborted != 0u) {
+             out_progressed = true;
+             return MemOps::load32(&hdr->aborted_workers.value) + 1u >= hdr->num_workers;
+@@ -782,6 +801,11 @@ public:
+         return false;
+     }
+ 
++    __aicore__ bool step(bool& out_progressed, bool force_full_abort_scan = false) {
++        return step_traced(out_progressed, force_full_abort_scan,
++                           [](uint32_t, uint32_t, uint32_t, uint32_t) __aicore__ {});
++    }
++
+     __aicore__ bool step() {
+         bool ignored = false;
+         return step(ignored, true);
+@@ -797,6 +821,14 @@ struct GmmExecutorDeferredDone {
+     }
+ };
+ 
++// Trait hook for optional compile-time scheduler & idle-cause tracing (zero cost when disabled).
++template <typename TileExecutor, typename = void>
++struct GmmExecutorTraceHook {
++    static constexpr bool kEnabled = false;
++    __aicore__ static inline uint64_t now(const TileExecutor&) { return 0ull; }
++    __aicore__ static inline void record(TileExecutor&, uint64_t, uint64_t, uint32_t, uint32_t, uint32_t, uint32_t) {}
++};
++
+ // -----------------------------------------------------------------------------
+ // Generic decentralized G-pool worker loop (shared by Ascend A5 AIC & Host CPU)
+ // -----------------------------------------------------------------------------
+@@ -895,26 +927,44 @@ __aicore__ inline void run_gmm_worker(
+         };
+ 
+         // Pass 0: Home Locality Domain — eagerly advance dom_scan_head past exhausted jobs (O(1) amortized,
+-        // zero integer modulo), then probe from a 4-way staggered cursor to prevent atomic stampede.
+-        if (!is_w0_multi) {
+-            while (dom_scan_head < known_tail) {
+-                auto* job = &hdr->jobs[dom_scan_head & kGmmJobRingMask];
+-                __gm__ uint32_t* cp = (my_dom == 0u) ? &job->claim_dom0.value : &job->claim_dom1.value;
+-                if (MemOps::load32(cp) < kGmmClaimDoneSentinel) break;
+-                ++dom_scan_head;
++        // zero integer modulo), refresh job_tail if caught up so prefetch never false-misses on stale tail,
++        // then probe from a 4-way staggered cursor to prevent atomic stampede.
++        auto advance_and_refresh_home = [&]() __aicore__ {
++            if (!is_w0_multi) {
++                while (dom_scan_head < known_tail) {
++                    auto* job = &hdr->jobs[dom_scan_head & kGmmJobRingMask];
++                    __gm__ uint32_t* cp = (my_dom == 0u) ? &job->claim_dom0.value : &job->claim_dom1.value;
++                    if (MemOps::load32(cp) < kGmmClaimDoneSentinel) break;
++                    ++dom_scan_head;
++                }
+             }
+-        }
+-        const uint32_t avail_home = known_tail - dom_scan_head;
+-        if (avail_home > 0u) {
+-            const uint32_t stagger = (avail_home >= 4u) ? (worker_id & 3u) : 0u;
+-            uint32_t seq = dom_scan_head + stagger;
+-            for (uint32_t off = 0u; off < avail_home; ++off) {
+-                if (try_job_dom(seq, my_dom)) return true;
+-                if (++seq == known_tail) seq = dom_scan_head;
++            if (dom_scan_head >= known_tail) {
++                const uint32_t t_now = MemOps::load32(&hdr->job_tail.value);
++                if (t_now != known_tail) {
++                    MemOps::barrier_ddr();
++                    known_tail = t_now;
++                }
+             }
+-            if (!is_w0_multi) {
+-                dom_scan_head = known_tail;
++        };
++
++        advance_and_refresh_home();
++        for (uint32_t attempt = 0u; attempt < 2u; ++attempt) {
++            const uint32_t avail_home = known_tail - dom_scan_head;
++            if (avail_home > 0u) {
++                const uint32_t stagger = (avail_home >= 4u) ? (worker_id & 3u) : 0u;
++                uint32_t seq = dom_scan_head + stagger;
++                for (uint32_t off = 0u; off < avail_home; ++off) {
++                    if (try_job_dom(seq, my_dom)) return true;
++                    if (++seq == known_tail) seq = dom_scan_head;
++                }
++                if (!is_w0_multi) {
++                    dom_scan_head = known_tail;
++                }
+             }
++            const uint32_t t_now = MemOps::load32(&hdr->job_tail.value);
++            if (t_now == known_tail) break;
++            MemOps::barrier_ddr();
++            known_tail = t_now;
+         }
+ 
+         // Pass 1: Cross-domain work stealing when home domain has no remaining tiles
+@@ -961,7 +1011,14 @@ __aicore__ inline void run_gmm_worker(
+         while (true) {
+             bool progressed = false;
+             const bool force_abort = (idle_spins != 0u && ((idle_spins & 7u) == 1u));
+-            const bool done = dispatcher.step(progressed, force_abort);
++            const bool done = dispatcher.step_traced(
++                progressed, force_abort,
++                [&](uint32_t kind, uint32_t slot, uint32_t round, uint32_t expert) __aicore__ {
++                    if constexpr (GmmExecutorTraceHook<TileExecutor>::kEnabled) {
++                        const uint64_t t = GmmExecutorTraceHook<TileExecutor>::now(executor);
++                        GmmExecutorTraceHook<TileExecutor>::record(executor, t, t + 150u, kind, slot, round, expert);
++                    }
++                });
+             if (done) break;
+             if (hdr->aborted != 0u) {
+                 executor.flush_pending();
+@@ -971,8 +1028,9 @@ __aicore__ inline void run_gmm_worker(
+             }
+ 
+             // Worker 0 executes tiles alongside peers whenever >= 2 jobs are active (or ng == 1),
+-            // stepping back during single-job tail so WFree/GDone/GEnd publish with zero delay.
+-            const bool can_work = (ng == 1u) || (hdr->active_jobs >= 2u);
++            // unless cfg.reserved bit 2 (4) dedicates worker 0 purely to scheduling.
++            const bool w0_dedicated = (cfg.reserved & 4u) != 0u;
++            const bool can_work = (ng == 1u) || (!w0_dedicated && hdr->active_jobs >= 2u);
+             GmmTask task{};
+             uint32_t job_idx = 0u;
+             if (can_work && try_claim_tile(task, job_idx, ng > 1u)) {
+@@ -1013,6 +1071,23 @@ __aicore__ inline void run_gmm_worker(
+     bool have_prefetched = false;
+     GmmTask cur_task{};
+     uint32_t cur_job_idx = 0u;
++    uint64_t idle_t0 = 0u;
++    uint32_t idle_cause = 0u;
++    uint32_t idle_backlog = 0u;
++    bool seen_first_tile = false;
++
++    auto classify_idle_cause = [&](uint32_t& out_backlog) __aicore__ -> uint32_t {
++        const uint32_t rg1 = MemOps::load32(&hdr->ready_gmm1_count);
++        const uint32_t rg2 = MemOps::load32(&hdr->ready_gmm2_count);
++        const uint32_t wx = MemOps::load32(&hdr->wait_x_count);
++        const uint32_t de = MemOps::load32(&hdr->d_end_seen);
++        out_backlog = (rg1 & 0xffu) | ((rg2 & 0xffu) << 8u);
++        if (rg1 > 0u && rg2 > 0u) return 3u;  // kWaitW1AndW2
++        if (rg1 > 0u) return 1u;              // kWaitW1Ready
++        if (rg2 > 0u) return 2u;              // kWaitW2Ready
++        if (wx > 0u || de == 0u) return 4u;   // kWaitXReady
++        return 5u;                            // kWaitTailDrain
++    };
+ 
+     while (true) {
+         if (MemOps::load32(&hdr->pool_shutdown.value) == 2u) break;
+@@ -1020,6 +1095,12 @@ __aicore__ inline void run_gmm_worker(
+             if (!try_claim_tile(cur_task, cur_job_idx, false)) {
+                 executor.flush_pending();
+                 sync_cursor(true);
++                if constexpr (GmmExecutorTraceHook<TileExecutor>::kEnabled) {
++                    if (seen_first_tile && idle_t0 == 0u) {
++                        idle_t0 = GmmExecutorTraceHook<TileExecutor>::now(executor);
++                        idle_cause = classify_idle_cause(idle_backlog);
++                    }
++                }
+                 const uint32_t shut = MemOps::load32(&hdr->pool_shutdown.value);
+                 if (shut != 0u) {
+                     // Drain any last-published job before exiting
+@@ -1033,6 +1114,17 @@ __aicore__ inline void run_gmm_worker(
+                 have_prefetched = true;
+             }
+         }
++        if constexpr (GmmExecutorTraceHook<TileExecutor>::kEnabled) {
++            if (idle_t0 != 0u) {
++                const uint64_t idle_t1 = GmmExecutorTraceHook<TileExecutor>::now(executor);
++                if (idle_t1 >= idle_t0 + 500u) {
++                    GmmExecutorTraceHook<TileExecutor>::record(
++                        executor, idle_t0, idle_t1, 12u, idle_cause, idle_backlog, cur_task.expert);
++                }
++                idle_t0 = 0u;
++            }
++            seen_first_tile = true;
++        }
+ 
+         const GmmTask task = cur_task;
+         const uint32_t job_idx = cur_job_idx;
+diff --git a/deep_gemm/include/deep_gemm/megamoe_pooled/swiglu/swiglu_kernel.hpp b/deep_gemm/include/deep_gemm/megamoe_pooled/swiglu/swiglu_kernel.hpp
+index 97db938..ece1cec 100644
+--- a/deep_gemm/include/deep_gemm/megamoe_pooled/swiglu/swiglu_kernel.hpp
++++ b/deep_gemm/include/deep_gemm/megamoe_pooled/swiglu/swiglu_kernel.hpp
+@@ -9,6 +9,7 @@
+ #include <cstdint>
+ 
+ #include <deep_gemm/megamoe_pooled/common.hpp>
++#include <deep_gemm/megamoe_pooled/swiglu/swiglu_scheduler.hpp>
+ 
+ #ifdef __CCE__
+ #include <deep_gemm/ascend.hpp>
+@@ -360,11 +361,17 @@ struct SwigluTileEngine {
+     uint32_t cached_alpha_b = 0u;
+     uint32_t cached_alpha_g = 0u;
+ 
+-    __aicore__ inline void operator()(
++    template <bool kEnableTrace = false, typename Recorder = void>
++    __aicore__ inline void run_slice(
+         const RunConfig& run,
+         uint32_t b, uint32_t s, uint32_t g,
+-        uint32_t kind, uint32_t valid, uint32_t a
++        uint32_t kind, uint32_t valid, uint32_t a,
++        Recorder* trace = nullptr
+     ) {
++        uint64_t t_slice0 = 0ull;
++        if constexpr (kEnableTrace) {
++            if (trace != nullptr) t_slice0 = trace->now();
++        }
+         const bool is_shared = (kind == static_cast<uint32_t>(BlockKind::kShared));
+         const bool need_alpha_load =
+             (!is_shared) && !(cached_alpha_valid && cached_alpha_b == b && cached_alpha_g == g);
+@@ -390,6 +397,10 @@ struct SwigluTileEngine {
+ 
+         // Issue Row MTE2 load (if needed) immediately followed by GU Tile 0 MTE2 load so Row
+         // vector extraction on PIPE_V overlaps with GU Tile 0 transfer on PIPE_MTE2.
++        uint64_t t_ra0 = 0ull;
++        if constexpr (kEnableTrace) {
++            if (need_alpha_load && trace != nullptr) t_ra0 = trace->now();
++        }
+         if (need_alpha_load) {
+             const uint32_t raw_bytes = static_cast<uint32_t>(
+                 aligned(static_cast<uint64_t>(valid) * kRowDescBytes, static_cast<uint64_t>(kDataBlockBytes)));
+@@ -413,6 +424,9 @@ struct SwigluTileEngine {
+             cached_alpha_valid = true;
+             cached_alpha_b = b;
+             cached_alpha_g = g;
++            if constexpr (kEnableTrace) {
++                if (trace != nullptr) trace->record(t_ra0, trace->now(), SwigluTraceKind::kRowAlpha, b, a, valid);
++            }
+         }
+ 
+         const uint32_t clamp_bits = float_to_u32_bits(clamp_val);
+@@ -421,6 +435,10 @@ struct SwigluTileEngine {
+         const bfloat16_t clamp_pos_bf16 = u16_bits_to_bf16(clamp_pos_raw);
+         const bfloat16_t clamp_neg_bf16 = u16_bits_to_bf16(static_cast<uint16_t>(clamp_pos_raw ^ 0x8000u));
+ 
++        uint64_t t_tp0 = 0ull;
++        if constexpr (kEnableTrace) {
++            if (trace != nullptr) t_tp0 = trace->now();
++        }
+         for (uint32_t tile = 0u; tile < num_tiles; ++tile) {
+             const uint32_t st = tile & 1u;
+             const uint32_t m0 = tile * kTileM;
+@@ -481,6 +499,13 @@ struct SwigluTileEngine {
+                 notify<PIPE_MTE3, PIPE_V>(kOutEmpty, st);
+             }
+         }
++        uint64_t t_rp0 = 0ull;
++        if constexpr (kEnableTrace) {
++            if (trace != nullptr) {
++                t_rp0 = trace->now();
++                trace->record(t_tp0, t_rp0, SwigluTraceKind::kTilePipe, b, a, valid);
++            }
++        }
+ 
+         // MM-002 dual retirement before publishing ActReady[s, a] = g:
+         //   1) PIPE_MTE3 -> PIPE_S ensures X2 and all 4 SF2 pairs are written;
+@@ -492,6 +517,21 @@ struct SwigluTileEngine {
+ 
+         const uint64_t act_idx = act_ready_flat_idx(s, a, a_max);
+         release_signal_after_pipe_s(signal_ptr(run.workspace_base, run.regions.act_ready, act_idx), g);
++        if constexpr (kEnableTrace) {
++            if (trace != nullptr) {
++                const uint64_t t_end = trace->now();
++                trace->record(t_rp0, t_end, SwigluTraceKind::kRetirePub, b, a, valid);
++                trace->record(t_slice0, t_end, SwigluTraceKind::kSlice, b, a, valid);
++            }
++        }
++    }
++
++    __aicore__ inline void operator()(
++        const RunConfig& run,
++        uint32_t b, uint32_t s, uint32_t g,
++        uint32_t kind, uint32_t valid, uint32_t a
++    ) {
++        run_slice<false>(run, b, s, g, kind, valid, a);
+     }
+ };
+ 
+diff --git a/deep_gemm/include/deep_gemm/megamoe_pooled/swiglu/swiglu_scheduler.hpp b/deep_gemm/include/deep_gemm/megamoe_pooled/swiglu/swiglu_scheduler.hpp
+index ce5ea3c..16e7ab9 100644
+--- a/deep_gemm/include/deep_gemm/megamoe_pooled/swiglu/swiglu_scheduler.hpp
++++ b/deep_gemm/include/deep_gemm/megamoe_pooled/swiglu/swiglu_scheduler.hpp
+@@ -20,6 +20,91 @@ inline constexpr uint32_t kMaxWindowSlots = 32u;
+ // Maximum slices A = J / 256 supported by the 64-bit per-block slice bitmask (J <= 16384).
+ inline constexpr uint32_t kMaxSlicesPerBlock = 64u;
+ 
++// Optional zero-overhead per-worker timeline trace buffer (allocated externally only when --profile 1).
++inline constexpr uint32_t kSwigluTraceCapPerWorker = 512u;
++
++enum class SwigluTraceKind : uint32_t {
++    kNone = 0u,
++    kWaitPlan = 1u,
++    kWaitGU = 2u,
++    kSlice = 3u,
++    kRowAlpha = 4u,
++    kTilePipe = 5u,
++    kRetirePub = 6u,
++    kCheckoutEnd = 7u,
++};
++
++struct alignas(32) SwigluTraceEvent {
++    uint64_t begin_cycle;
++    uint64_t end_cycle;
++    uint32_t kind;
++    uint32_t block_b;
++    uint32_t slice_a;
++    uint32_t valid_m;
++};
++static_assert(sizeof(SwigluTraceEvent) == 32u);
++
++struct alignas(128) SwigluWorkerTrace {
++    uint32_t count;
++    uint32_t overflow;
++    uint32_t reserved[30];
++    SwigluTraceEvent events[kSwigluTraceCapPerWorker];
++};
++static_assert(sizeof(SwigluWorkerTrace) % 128u == 0u);
++
++struct alignas(128) SwigluTraceBuffer {
++    SwigluWorkerTrace workers[kMaxAIVCores];
++};
++
++template <typename MemOps, bool kEnableTrace>
++struct SwigluTraceRecorder {
++    __aicore__ SwigluTraceRecorder(__gm__ SwigluTraceBuffer*, uint32_t) {}
++    __aicore__ inline uint64_t now() const { return 0ull; }
++    __aicore__ inline void record(uint64_t, uint64_t, SwigluTraceKind, uint32_t = 0u, uint32_t = 0u, uint32_t = 0u) {}
++    __aicore__ inline void flush() {}
++};
++
++template <typename MemOps>
++struct SwigluTraceRecorder<MemOps, true> {
++    __gm__ SwigluWorkerTrace* wt = nullptr;
++    uint32_t count = 0u;
++    uint32_t overflow = 0u;
++
++    __aicore__ SwigluTraceRecorder(__gm__ SwigluTraceBuffer* buf, uint32_t local_id)
++        : wt((buf != nullptr && local_id < kMaxAIVCores) ? &buf->workers[local_id] : nullptr) {}
++
++    __aicore__ inline uint64_t now() const {
++        return (wt != nullptr) ? MemOps::now_cycle() : 0ull;
++    }
++
++    __aicore__ inline void record(
++        uint64_t t0, uint64_t t1, SwigluTraceKind kind,
++        uint32_t block_b = 0u, uint32_t slice_a = 0u, uint32_t valid_m = 0u
++    ) {
++        if (wt == nullptr || t1 < t0) return;
++        if (count < kSwigluTraceCapPerWorker) {
++            auto& ev = wt->events[count];
++            MemOps::store64(&ev.begin_cycle, t0);
++            MemOps::store64(&ev.end_cycle, t1);
++            MemOps::store32(&ev.kind, static_cast<uint32_t>(kind));
++            MemOps::store32(&ev.block_b, block_b);
++            MemOps::store32(&ev.slice_a, slice_a);
++            MemOps::store32(&ev.valid_m, valid_m);
++            ++count;
++        } else {
++            ++overflow;
++        }
++    }
++
++    __aicore__ inline void flush() {
++        if (wt == nullptr) return;
++        MemOps::barrier_ddr();
++        MemOps::store32(&wt->count, count);
++        MemOps::store32(&wt->overflow, overflow);
++        MemOps::barrier_ddr();
++    }
++};
++
+ struct WindowEntry {
+     bool discovered = false;
+     uint32_t b = 0u;
+@@ -96,13 +181,14 @@ __aicore__ constexpr uint64_t build_worker_slice_mask(
+ //   - static uint32_t fetch_add32(__gm__ uint32_t* ptr, uint32_t delta)  (used iff done_counter != nullptr)
+ //   - static void     barrier_ddr()
+ //   - static void     backoff(uint64_t cycles)
+-template <typename MemOps, typename TileComputeFn>
++template <typename MemOps, typename TileComputeFn, bool kEnableTrace = false>
+ __aicore__ inline bool run_swiglu_pool_impl(
+     const RunConfig& run,
+     uint32_t local_id,
+     uint32_t pool_size,
+     TileComputeFn&& compute_slice,
+-    __gm__ uint32_t* done_counter = nullptr
++    __gm__ uint32_t* done_counter = nullptr,
++    SwigluTraceRecorder<MemOps, kEnableTrace>* trace = nullptr
+ ) {
+     if (pool_size == 0u || local_id >= pool_size) return true;
+ 
+@@ -149,6 +235,22 @@ __aicore__ inline bool run_swiglu_pool_impl(
+     uint32_t group_nblocks = 0u;
+     uint32_t idle_spins = 0u;
+     uint32_t outer_iters = 0u;
++    uint64_t wait_t0 = 0u;
++    SwigluTraceKind wait_kind = SwigluTraceKind::kNone;
++    uint32_t wait_b = 0u;
++
++    auto flush_wait = [&]() __aicore__ {
++        if constexpr (kEnableTrace) {
++            if (trace != nullptr && wait_t0 != 0u) {
++                const uint64_t wt1 = trace->now();
++                if (wt1 >= wait_t0 + 500u) {
++                    trace->record(wait_t0, wt1, wait_kind, wait_b, 0u, 0u);
++                }
++                wait_t0 = 0u;
++                wait_kind = SwigluTraceKind::kNone;
++            }
++        }
++    };
+ 
+     auto* const d_end_sig = signal_ptr(run.workspace_base, run.regions.d_end, 0u);
+     auto* const nblocks_sig = signal_ptr(run.workspace_base, run.regions.nblocks, 0u);
+@@ -177,6 +279,7 @@ __aicore__ inline bool run_swiglu_pool_impl(
+         }
+ 
+         if (dend_seen && k_head >= group_nblocks) {
++            flush_wait();
+             break;
+         }
+ 
+@@ -299,6 +402,7 @@ __aicore__ inline bool run_swiglu_pool_impl(
+         }
+ 
+         if (any_gu_block_mask != 0u) {
++            flush_wait();
+             MemOps::barrier_ddr();
+             uint32_t bm = any_gu_block_mask;
+             while (bm != 0u) {
+@@ -334,8 +438,28 @@ __aicore__ inline bool run_swiglu_pool_impl(
+         }
+ 
+         if (made_progress) {
++            flush_wait();
+             idle_spins = 0u;
+         } else {
++            if constexpr (kEnableTrace) {
++                if (trace != nullptr && wait_t0 == 0u) {
++                    bool any_disc_rem = false;
++                    uint32_t first_b = wa.group_id + k_head * wa.num_groups;
++                    for (uint32_t offset = 0u; offset < win_cap; ++offset) {
++                        const uint32_t k = k_head + offset;
++                        if (dend_seen && k >= group_nblocks) break;
++                        const WindowEntry& we = win[k % win_cap];
++                        if (we.discovered && we.remaining_mask != 0ull) {
++                            any_disc_rem = true;
++                            first_b = we.b;
++                            break;
++                        }
++                    }
++                    wait_t0 = trace->now();
++                    wait_kind = any_disc_rem ? SwigluTraceKind::kWaitGU : SwigluTraceKind::kWaitPlan;
++                    wait_b = first_b;
++                }
++            }
+             ++idle_spins;
+             MemOps::backoff(idle_spins < 16u ? 16u : 64u);
+         }
+@@ -344,18 +468,26 @@ __aicore__ inline bool run_swiglu_pool_impl(
+     // 4. Single-publisher SEnd fan-in.
+     // Fast path (done_counter != nullptr, e.g. 128 B s_private slot): each active worker checks out
+     // once with atomic fetch_add(1); the last worker to reach active_total publishes SEnd = epoch.
++    const uint64_t checkout_t0 = (kEnableTrace && trace != nullptr) ? trace->now() : 0ull;
+     if (done_counter != nullptr) {
+         if (wa.active_total == 1u) {
+             MemOps::barrier_ddr();
+             MemOps::store32(signal_ptr(run.workspace_base, run.regions.s_end, 0u), ep);
++            if constexpr (kEnableTrace) {
++                if (trace != nullptr) trace->record(checkout_t0, trace->now(), SwigluTraceKind::kCheckoutEnd, 1u, 1u, 0u);
++            }
+             return true;
+         }
+         MemOps::barrier_ddr();
+         const uint32_t prev = MemOps::fetch_add32(done_counter, 1u);
+-        if (prev + 1u == wa.active_total) {
++        const uint32_t is_last = (prev + 1u == wa.active_total) ? 1u : 0u;
++        if (is_last != 0u) {
+             MemOps::barrier_ddr();
+             MemOps::store32(signal_ptr(run.workspace_base, run.regions.s_end, 0u), ep);
+         }
++        if constexpr (kEnableTrace) {
++            if (trace != nullptr) trace->record(checkout_t0, trace->now(), SwigluTraceKind::kCheckoutEnd, prev + 1u, is_last, 0u);
++        }
+         return true;
+     }
+ 
+diff --git a/deep_gemm/include/deep_gemm/megamoe_pooled/weights/config.hpp b/deep_gemm/include/deep_gemm/megamoe_pooled/weights/config.hpp
+index 809b199..c1e9999 100644
+--- a/deep_gemm/include/deep_gemm/megamoe_pooled/weights/config.hpp
++++ b/deep_gemm/include/deep_gemm/megamoe_pooled/weights/config.hpp
+@@ -68,6 +68,42 @@ struct alignas(128) WorkerTimingSlot {
+ };
+ static_assert(sizeof(WorkerTimingSlot) == 128u);
+ 
++// Optional zero-overhead per-worker timeline trace buffer (allocated externally only when --profile 1).
++inline constexpr uint32_t kWeightsTraceCapPerWorker = 256u;
++
++enum class WeightsTraceKind : uint32_t {
++    kNone = 0u,
++    kW1Expand = 1u,
++    kW2Expand = 2u,
++    kWaitWFree = 3u,
++    kBarrierWait = 4u,
++    kW1ReadyPub = 5u,
++    kW2ReadyPub = 6u,
++    kWaitCmd = 7u,
++};
++
++struct alignas(32) WeightsTraceEvent {
++    uint64_t begin_cycle;
++    uint64_t end_cycle;
++    uint32_t kind;
++    uint32_t expert;
++    uint32_t slot;
++    uint32_t layer;
++};
++static_assert(sizeof(WeightsTraceEvent) == 32u);
++
++struct alignas(128) WeightsWorkerTrace {
++    uint32_t count;
++    uint32_t overflow;
++    uint32_t reserved[30];
++    WeightsTraceEvent events[kWeightsTraceCapPerWorker];
++};
++static_assert(sizeof(WeightsWorkerTrace) % 128u == 0u);
++
++struct alignas(128) WeightsTraceBuffer {
++    WeightsWorkerTrace workers[kMaxAIVCores];
++};
++
+ __aicore__ constexpr uint64_t required_w_private_bytes(uint32_t pool_size, bool with_timing = false) {
+     const uint64_t slots_per_worker = with_timing ? 3ull : 2ull;
+     return (1ull + slots_per_worker * static_cast<uint64_t>(pool_size)) * kSignalStrideBytes;
+@@ -211,7 +247,7 @@ __aicore__ inline void load_weights_plan(const RunConfig& run, WeightsPlan& plan
+     plan.local_experts = run.shape.num_ranks != 0u ? (run.shape.num_experts / run.shape.num_ranks) : 0u;
+     plan.hidden = run.shape.hidden;
+     plan.intermediate_hidden = run.shape.intermediate_hidden;
+-    plan.reserved = 0u;
++    plan.reserved = run.reserved;
+ 
+     plan.workspace_base = run.workspace_base;
+     plan.w4_l1 = run.w4_l1;
+@@ -242,7 +278,7 @@ __aicore__ inline void load_weights_plan_gm(__gm__ const RunConfig* run, Weights
+     plan.local_experts = plan.num_ranks != 0u ? (num_experts / plan.num_ranks) : 0u;
+     plan.hidden = run->shape.hidden;
+     plan.intermediate_hidden = run->shape.intermediate_hidden;
+-    plan.reserved = 0u;
++    plan.reserved = run->reserved;
+ 
+     plan.workspace_base = run->workspace_base;
+     plan.w4_l1 = run->w4_l1;
+diff --git a/deep_gemm/include/deep_gemm/megamoe_pooled/weights/engine.hpp b/deep_gemm/include/deep_gemm/megamoe_pooled/weights/engine.hpp
+index bcb6390..f42f9d9 100644
+--- a/deep_gemm/include/deep_gemm/megamoe_pooled/weights/engine.hpp
++++ b/deep_gemm/include/deep_gemm/megamoe_pooled/weights/engine.hpp
+@@ -184,10 +184,39 @@ __aicore__ inline bool validate_plan_on_device(
+ 
+ template <typename MemOps, typename Expander>
+ __aicore__ inline void run_weights_worker(
+-    const WeightsPlan& plan, uint32_t local_id, uint32_t pool_size, Expander& expander
++    const WeightsPlan& plan, uint32_t local_id, uint32_t pool_size, Expander& expander,
++    __gm__ WeightsTraceBuffer* trace_buf = nullptr
+ ) {
+     const uint64_t t_begin = MemOps::now_cycle();
+ 
++    __gm__ WeightsWorkerTrace* my_wt =
++        (trace_buf != nullptr && local_id < kMaxAIVCores) ? &trace_buf->workers[local_id] : nullptr;
++    uint32_t wt_count = 0u;
++    uint32_t wt_overflow = 0u;
++    auto record_w_trace = [&](uint64_t ts0, uint64_t ts1, WeightsTraceKind kind,
++                              uint32_t expert, uint32_t slot, uint32_t layer) __aicore__ {
++        if (my_wt == nullptr || ts1 < ts0) return;
++        if (wt_count < kWeightsTraceCapPerWorker) {
++            auto& ev = my_wt->events[wt_count];
++            MemOps::store64(&ev.begin_cycle, ts0);
++            MemOps::store64(&ev.end_cycle, ts1);
++            MemOps::store32(&ev.kind, static_cast<uint32_t>(kind));
++            MemOps::store32(&ev.expert, expert);
++            MemOps::store32(&ev.slot, slot);
++            MemOps::store32(&ev.layer, layer);
++            ++wt_count;
++        } else {
++            ++wt_overflow;
++        }
++    };
++    auto flush_w_trace = [&]() __aicore__ {
++        if (my_wt == nullptr) return;
++        MemOps::barrier_ddr();
++        MemOps::store32(&my_wt->count, wt_count);
++        MemOps::store32(&my_wt->overflow, wt_overflow);
++        MemOps::barrier_ddr();
++    };
++
+     ErrorCode init_err = ErrorCode::kOk;
+     uint32_t init_exp = 0u, init_obs = 0u;
+     if (!validate_plan_on_device<MemOps>(plan, local_id, pool_size, init_err, init_exp, init_obs)) {
+@@ -238,6 +267,7 @@ __aicore__ inline void run_weights_worker(
+         uint32_t expand_seq = 0u;
+         bool sent_finish = false;
+         const uint32_t L = plan.local_experts;
++        uint64_t wait_free_t0 = 0u;
+ 
+         while (!failed) {
+             if (forward_worker_errors<MemOps>(plan, pool_size)) {
+@@ -284,8 +314,13 @@ __aicore__ inline void run_weights_worker(
+                         MemOps::barrier_ddr();
+                     }
+ 
+-                    // Priority: smallest expert_id first; tie-break W1 (0) before W2 (1).
+-                    if (!found_runnable || e < best_expert || (e == best_expert && l < best_layer)) {
++                    // Priority: default (expert_id ASC, layer ASC); when plan.reserved bit 4 (16) is set,
++                    // prioritize W1 (layer 0) ahead of W2 (layer 1) so W2 never starves next GMM1 wave.
++                    const bool w1_first = (plan.reserved & 16u) != 0u;
++                    const bool better = !found_runnable ||
++                                        (w1_first ? (l < best_layer || (l == best_layer && e < best_expert))
++                                                  : (e < best_expert || (e == best_expert && l < best_layer)));
++                    if (better) {
+                         found_runnable = true;
+                         best_layer = l;
+                         best_slot = s;
+@@ -297,6 +332,9 @@ __aicore__ inline void run_weights_worker(
+             if (failed || remaining_slots == 0u) break;
+ 
+             if (!found_runnable) {
++                if (my_wt != nullptr && wait_free_t0 == 0u) {
++                    wait_free_t0 = MemOps::now_cycle();
++                }
+                 if (timed_out()) {
+                     publish_weights_error<MemOps>(
+                         plan, ErrorCode::kWaitTimeout, ObjectKind::kWeightSlot,
+@@ -308,6 +346,14 @@ __aicore__ inline void run_weights_worker(
+                 MemOps::backoff(32u);
+                 continue;
+             }
++            if (my_wt != nullptr && wait_free_t0 != 0u) {
++                const uint64_t wf_t1 = MemOps::now_cycle();
++                if (wf_t1 >= wait_free_t0 + 200u) {
++                    record_w_trace(wait_free_t0, wf_t1, WeightsTraceKind::kWaitWFree,
++                                   best_expert, best_slot, best_layer);
++                }
++                wait_free_t0 = 0u;
++            }
+ 
+             const uint32_t round = weight_round(best_expert);
+             const bool is_last_slot = (remaining_slots == 1u);
+@@ -340,14 +386,17 @@ __aicore__ inline void run_weights_worker(
+ 
+                 const uint32_t K = plan.layer_k(best_layer);
+                 const K32Range range = compute_k32_range(K, 0u, pool_size);
+-                const uint64_t t_exp0 = (my_timing != nullptr) ? MemOps::now_cycle() : 0u;
++                const uint64_t t_exp0 = (my_timing != nullptr || my_wt != nullptr) ? MemOps::now_cycle() : 0u;
+                 const bool ok = expander.expand_worker_slice(
+                     plan, best_layer, best_expert, best_slot, range, worker_should_stop
+                 );
+                 expander.drain_writes();
+-                if (my_timing != nullptr) {
++                if (my_timing != nullptr || my_wt != nullptr) {
+                     const uint64_t t_exp1 = MemOps::now_cycle();
+                     total_expand_cycles += (t_exp1 >= t_exp0) ? (t_exp1 - t_exp0) : 0u;
++                    record_w_trace(t_exp0, t_exp1,
++                                   best_layer == 0u ? WeightsTraceKind::kW1Expand : WeightsTraceKind::kW2Expand,
++                                   best_expert, best_slot, best_layer);
+                 }
+                 if (!ok) {
+                     failed = true;
+@@ -359,6 +408,7 @@ __aicore__ inline void run_weights_worker(
+ 
+                 // Single-word atomic arrival barrier across all pool_size - 1 peer workers.
+                 if (pool_size > 1u) {
++                    const uint64_t t_bar0 = (my_wt != nullptr) ? MemOps::now_cycle() : 0u;
+                     const uint32_t target = expand_seq * (pool_size - 1u);
+                     uint32_t spin = 0u;
+                     while (MemOps::load32(barrier_count) != target) {
+@@ -383,6 +433,13 @@ __aicore__ inline void run_weights_worker(
+                         }
+                         ++spin;
+                     }
++                    if (my_wt != nullptr) {
++                        const uint64_t t_bar1 = MemOps::now_cycle();
++                        if (t_bar1 >= t_bar0 + 200u) {
++                            record_w_trace(t_bar0, t_bar1, WeightsTraceKind::kBarrierWait,
++                                           best_expert, best_slot, best_layer);
++                        }
++                    }
+                     if (failed) break;
+                     MemOps::barrier_ddr();
+                 }
+@@ -396,12 +453,16 @@ __aicore__ inline void run_weights_worker(
+             }
+ 
+             auto* ready_sig = signal_ptr(plan.workspace_base, plan.layer_ready_region(best_layer), best_slot);
++            const uint64_t t_pub0 = (my_wt != nullptr) ? MemOps::now_cycle() : 0u;
+             MemOps::barrier_ddr();
+             MemOps::store32(ready_sig, round);
+-            if (my_timing != nullptr) {
++            if (my_timing != nullptr || my_wt != nullptr) {
+                 const uint64_t t_rdy = MemOps::now_cycle();
+                 if (first_ready_cycle == 0u) first_ready_cycle = t_rdy;
+                 last_ready_cycle = t_rdy;
++                record_w_trace(t_pub0, t_rdy > t_pub0 ? t_rdy : (t_pub0 + 100u),
++                               best_layer == 0u ? WeightsTraceKind::kW1ReadyPub : WeightsTraceKind::kW2ReadyPub,
++                               best_expert, best_slot, best_layer);
+             }
+             if (is_last_slot && sent_finish) {
+                 // Final slot barrier, MTE3 drain, and error check just succeeded;
+@@ -419,6 +480,7 @@ __aicore__ inline void run_weights_worker(
+                 broadcast_coordinator_cmd<MemOps>(coord, step_seq, kCmdAbort, 0u, 0u, 0u, 0u, plan.epoch);
+             }
+             expander.finish();
++            flush_w_trace();
+             if (my_timing != nullptr) {
+                 MemOps::store64(&my_timing->end_cycle, MemOps::now_cycle());
+                 MemOps::store64(&my_timing->expanded_bytes, total_expanded_bytes);
+@@ -450,10 +512,14 @@ __aicore__ inline void run_weights_worker(
+         }
+ 
+         expander.finish();
++        flush_w_trace();
+         if (my_timing != nullptr) {
+             MemOps::store64(&my_timing->end_cycle, MemOps::now_cycle());
+             MemOps::store64(&my_timing->expanded_bytes, total_expanded_bytes);
+             MemOps::store64(&my_timing->k32_strips, total_k32_strips);
++            MemOps::store64(&my_timing->reserved[0], total_expand_cycles);
++            MemOps::store64(&my_timing->reserved[1], first_ready_cycle);
++            MemOps::store64(&my_timing->reserved[2], last_ready_cycle);
+         }
+         return;
+     }
+@@ -461,9 +527,13 @@ __aicore__ inline void run_weights_worker(
+     // Non-coordinator worker (local_id in [1, pool_size))
+     uint32_t last_step = 0u;
+     uint32_t idle_spin = 0u;
++    uint64_t wait_cmd_t0 = 0u;
+     while (!failed) {
+         const uint32_t cur_step = MemOps::load32(&coord->step_seq);
+         if (cur_step == last_step) {
++            if (my_wt != nullptr && wait_cmd_t0 == 0u) {
++                wait_cmd_t0 = MemOps::now_cycle();
++            }
+             if (worker_should_stop()) {
+                 failed = true;
+                 break;
+@@ -480,6 +550,13 @@ __aicore__ inline void run_weights_worker(
+             if (idle_spin > 32u) MemOps::backoff(16u);
+             continue;
+         }
++        if (my_wt != nullptr && wait_cmd_t0 != 0u) {
++            const uint64_t wc_t1 = MemOps::now_cycle();
++            if (wc_t1 >= wait_cmd_t0 + 200u) {
++                record_w_trace(wait_cmd_t0, wc_t1, WeightsTraceKind::kWaitCmd, 0u, 0u, 0u);
++            }
++            wait_cmd_t0 = 0u;
++        }
+         idle_spin = 0u;
+         MemOps::barrier_ddr();
+         const uint32_t cmd = MemOps::load32(&coord->cmd_kind);
+@@ -495,14 +572,17 @@ __aicore__ inline void run_weights_worker(
+         const uint32_t slot = MemOps::load32(&coord->slot);
+         const uint32_t K = plan.layer_k(layer_idx);
+         const K32Range range = compute_k32_range(K, local_id, pool_size);
+-        const uint64_t t_exp0 = (my_timing != nullptr) ? MemOps::now_cycle() : 0u;
++        const uint64_t t_exp0 = (my_timing != nullptr || my_wt != nullptr) ? MemOps::now_cycle() : 0u;
+         const bool ok = expander.expand_worker_slice(
+             plan, layer_idx, expert, slot, range, worker_should_stop
+         );
+         expander.drain_writes();
+-        if (my_timing != nullptr) {
++        if (my_timing != nullptr || my_wt != nullptr) {
+             const uint64_t t_exp1 = MemOps::now_cycle();
+             total_expand_cycles += (t_exp1 >= t_exp0) ? (t_exp1 - t_exp0) : 0u;
++            record_w_trace(t_exp0, t_exp1,
++                           layer_idx == 0u ? WeightsTraceKind::kW1Expand : WeightsTraceKind::kW2Expand,
++                           expert, slot, layer_idx);
+         }
+         if (!ok) {
+             failed = true;
+@@ -518,10 +598,12 @@ __aicore__ inline void run_weights_worker(
+     }
+ 
+     expander.finish();
++    flush_w_trace();
+     if (my_timing != nullptr) {
+         MemOps::store64(&my_timing->end_cycle, MemOps::now_cycle());
+         MemOps::store64(&my_timing->expanded_bytes, total_expanded_bytes);
+         MemOps::store64(&my_timing->k32_strips, total_k32_strips);
++        MemOps::store64(&my_timing->reserved[0], total_expand_cycles);
+     }
+     if (!failed) {
+         MemOps::barrier_ddr();
+diff --git a/deep_gemm/include/deep_gemm/megamoe_pooled/weights/kernel.hpp b/deep_gemm/include/deep_gemm/megamoe_pooled/weights/kernel.hpp
+index 0fe9ff3..db8564c 100644
+--- a/deep_gemm/include/deep_gemm/megamoe_pooled/weights/kernel.hpp
++++ b/deep_gemm/include/deep_gemm/megamoe_pooled/weights/kernel.hpp
+@@ -135,10 +135,11 @@ struct AivK32DoubleBufferExpander {
+ 
+ template <uint32_t kMaxChunkK32 = kDefaultMaxChunkK32>
+ __aicore__ inline void run_weights_pool_with_plan(
+-    const WeightsPlan& plan, uint32_t local_id, uint32_t pool_size
++    const WeightsPlan& plan, uint32_t local_id, uint32_t pool_size,
++    __gm__ WeightsTraceBuffer* trace_buf = nullptr
+ ) {
+     AivK32DoubleBufferExpander<kMaxChunkK32> expander{};
+-    run_weights_worker<DeviceMemOps>(plan, local_id, pool_size, expander);
++    run_weights_worker<DeviceMemOps>(plan, local_id, pool_size, expander, trace_buf);
+ }
+ 
+ }  // namespace deep_gemm::megamoe_pooled::weights
+@@ -154,6 +155,16 @@ __aicore__ inline void run_weights_pool(
+     weights::run_weights_pool_with_plan<weights::kDefaultMaxChunkK32>(plan, local_id, pool_size);
+ }
+ 
++// Traced entry used only by --profile 1 kernel (zero overhead when omitted).
++__aicore__ inline void run_weights_pool_traced(
++    const RunConfig& run, uint32_t local_id, uint32_t pool_size,
++    __gm__ weights::WeightsTraceBuffer* trace_buf
++) {
++    weights::WeightsPlan plan{};
++    weights::load_weights_plan(run, plan);
++    weights::run_weights_pool_with_plan<weights::kDefaultMaxChunkK32>(plan, local_id, pool_size, trace_buf);
++}
++
+ // Low-overhead GM pointer overload (W-V2-C7): avoids 2 KiB stack copy & CCE GM aggregate copy.
+ template <uint32_t kMaxChunkK32 = weights::kDefaultMaxChunkK32>
+ __aicore__ inline void run_weights_pool(
+diff --git a/tests/megamoe_pooled/full5_distributed_host.cpp b/tests/megamoe_pooled/full5_distributed_host.cpp
+index d3cef14..d2c5629 100644
+--- a/tests/megamoe_pooled/full5_distributed_host.cpp
++++ b/tests/megamoe_pooled/full5_distributed_host.cpp
+@@ -189,6 +189,7 @@ struct Full5Options {
+     uint32_t clock_align_lead_us = 200000u;
+     uint32_t cold_l2 = 0u;
+     uint32_t profile = 0u;
++    uint32_t gmm_opt = 0u;
+     uint32_t timeout = 300u;
+     bool fp32 = false;
+     bool rms = false;
+@@ -301,6 +302,7 @@ Full5Options parse_args(int argc, char** argv) {
+         else if (k == "--clock-align-lead-us") o.clock_align_lead_us = parse_u32(v);
+         else if (k == "--cold-l2") o.cold_l2 = parse_u32(v);
+         else if (k == "--profile") o.profile = parse_u32(v);
++        else if (k == "--gmm-opt") o.gmm_opt = parse_u32(v);
+         else if (k == "--timeout") o.timeout = parse_u32(v);
+         else throw std::runtime_error("unknown option: " + k);
+     }
+@@ -1468,6 +1470,9 @@ void execute(Runtime& rt, const Full5Options& o) {
+     run.enable_rms_norm = o.rms ? 1u : 0u;
+     run.rms_eps = 1e-5f;
+     run.activation_clamp = 7.0f;
++    run.gmm_deferred_fix_publish = (o.gmm_opt & 1u) ? 1u : 0u;
++    run.gmm_dynamic_l2_evict = (o.gmm_opt & 2u) ? 1u : 0u;
++    run.reserved = o.gmm_opt & ~3u;
+ 
+     const auto d_priv = d::recommended_dispatch_private_sizes(run.shape, false);
+     const auto c_priv = c::private_sizes(run.shape, o.nc);
+diff --git a/tests/megamoe_pooled/full5_profile.hpp b/tests/megamoe_pooled/full5_profile.hpp
+index 6cf2db1..92d21ed 100644
+--- a/tests/megamoe_pooled/full5_profile.hpp
++++ b/tests/megamoe_pooled/full5_profile.hpp
+@@ -17,7 +17,9 @@
+ 
+ #include <deep_gemm/megamoe_pooled/common.hpp>
+ #include <deep_gemm/megamoe_pooled/dispatch/trace.hpp>
++#include <deep_gemm/megamoe_pooled/weights/config.hpp>
+ #include <deep_gemm/megamoe_pooled/gmm/gmm_kernel.hpp>
++#include <deep_gemm/megamoe_pooled/swiglu/swiglu_scheduler.hpp>
+ 
+ #ifndef DEEP_GEMM_COMBINE_TRACE_LIGHT
+ #define DEEP_GEMM_COMBINE_TRACE_LIGHT 1
+@@ -53,6 +55,8 @@ static_assert(sizeof(WorkerEnvelope) == 128u);
+ struct alignas(128) Full5ProfileBuffer {
+     WorkerEnvelope env[p::kNumPools][kMaxProfileWorkersPerPool];
+     pooled_combine_trace::LightRecord combine_light[kMaxProfileWorkersPerPool];
++    p::weights::WeightsTraceBuffer weights_trace;
++    p::swiglu::SwigluTraceBuffer swiglu_trace;
+     p::GmmTraceBuffer gmm_trace;
+     alignas(128) uint64_t dispatch_trace[kDispatchTraceWords];
+ };
+@@ -95,6 +99,10 @@ struct RankProfileSummary {
+     double w_expand_max_us;
+     double w_wait_wfree_mean_us;
+     double w_util_pct;
++    double w_w1_expand_sum_us;
++    double w_w2_expand_sum_us;
++    double w_barrier_sum_us;
++    double w_wait_free_trace_us;
+     uint64_t w_expanded_bytes;
+ 
+     // Pool G (GMM, 32 AIC)
+@@ -110,6 +118,11 @@ struct RankProfileSummary {
+     double g_mte2_retire_mean_us;
+     double g_fix_sync_mean_us;
+     double g_aic_util_pct;
++    double g_idle_wait_w1_us;
++    double g_idle_wait_w2_us;
++    double g_idle_wait_w1w2_us;
++    double g_idle_wait_x_us;
++    double g_idle_wait_tail_us;
+     uint32_t g_gmm1_tiles;
+     uint32_t g_gmm2_tiles;
+     uint32_t g_shared_tiles;
+@@ -121,6 +134,11 @@ struct RankProfileSummary {
+     double s_active_mean_us;
+     double s_active_max_us;
+     double s_util_pct;
++    double s_wait_plan_mean_us;
++    double s_wait_gu_mean_us;
++    double s_row_alpha_mean_us;
++    double s_tile_pipe_mean_us;
++    double s_retire_pub_mean_us;
+     uint64_t s_total_slices;
+ 
+     // Pool C (Combine)
+diff --git a/tests/megamoe_pooled/full5_profile_report.hpp b/tests/megamoe_pooled/full5_profile_report.hpp
+index ec81178..af5abd1 100644
+--- a/tests/megamoe_pooled/full5_profile_report.hpp
++++ b/tests/megamoe_pooled/full5_profile_report.hpp
+@@ -146,6 +146,26 @@ inline RankProfileSummary summarize_rank_profile(
+             s.w_util_pct = (w_wall > 0.0) ? std::min(100.0, 100.0 * s.w_expand_mean_us / w_wall) : 0.0;
+         }
+     }
++    // Pool W fine-grained trace summary (coordinator worker 0)
++    if (s.num_w > 0u) {
++        const auto& wt0 = prof.weights_trace.workers[0];
++        const uint32_t cnt = std::min<uint32_t>(wt0.count, w::kWeightsTraceCapPerWorker);
++        uint64_t w1_cyc = 0u, w2_cyc = 0u, bar_cyc = 0u, wf_cyc = 0u;
++        for (uint32_t i = 0u; i < cnt; ++i) {
++            const auto& ev = wt0.events[i];
++            if (ev.end_cycle < ev.begin_cycle) continue;
++            const uint64_t dur = ev.end_cycle - ev.begin_cycle;
++            const auto kind = static_cast<w::WeightsTraceKind>(ev.kind);
++            if (kind == w::WeightsTraceKind::kW1Expand) w1_cyc += dur;
++            else if (kind == w::WeightsTraceKind::kW2Expand) w2_cyc += dur;
++            else if (kind == w::WeightsTraceKind::kBarrierWait) bar_cyc += dur;
++            else if (kind == w::WeightsTraceKind::kWaitWFree) wf_cyc += dur;
++        }
++        s.w_w1_expand_sum_us = cyc_to_us(w1_cyc, cycles_per_us);
++        s.w_w2_expand_sum_us = cyc_to_us(w2_cyc, cycles_per_us);
++        s.w_barrier_sum_us = cyc_to_us(bar_cyc, cycles_per_us);
++        s.w_wait_free_trace_us = cyc_to_us(wf_cyc, cycles_per_us);
++    }
+ 
+     // 4. Pool G (GMM 32 AIC) tile-level utilization & stall summary.
+     {
+@@ -155,6 +175,7 @@ inline RankProfileSummary summarize_rank_profile(
+         uint64_t gmm1_cyc = 0u, gmm2_cyc = 0u, shared_cyc = 0u;
+         uint64_t act_wait_cyc = 0u, act_wait_max = 0u;
+         uint64_t mte2_cyc = 0u, fix_cyc = 0u;
++        uint64_t idle_w1_cyc = 0u, idle_w2_cyc = 0u, idle_w1w2_cyc = 0u, idle_x_cyc = 0u, idle_tail_cyc = 0u;
+         for (uint32_t aic = 0u; aic < s.num_g && aic < p::kMaxAICores; ++aic) {
+             const auto& wt = prof.gmm_trace.workers[aic];
+             if (wt.overflow != 0u) ++s.g_overflow_workers;
+@@ -189,6 +210,15 @@ inline RankProfileSummary summarize_rank_profile(
+                     mte2_cyc += dur;
+                 } else if (kind == p::GmmTraceKind::kFixSync) {
+                     fix_cyc += dur;
++                } else if (kind == p::GmmTraceKind::kIdleWait) {
++                    switch (static_cast<p::GmmIdleCause>(ev.slot)) {
++                        case p::GmmIdleCause::kWaitW1Ready: idle_w1_cyc += dur; break;
++                        case p::GmmIdleCause::kWaitW2Ready: idle_w2_cyc += dur; break;
++                        case p::GmmIdleCause::kWaitW1AndW2: idle_w1w2_cyc += dur; break;
++                        case p::GmmIdleCause::kWaitXReady: idle_x_cyc += dur; break;
++                        case p::GmmIdleCause::kWaitTailDrain: idle_tail_cyc += dur; break;
++                        default: break;
++                    }
+                 }
+             }
+             act_wait_max = std::max(act_wait_max, aic_act_wait);
+@@ -202,6 +232,7 @@ inline RankProfileSummary summarize_rank_profile(
+         }
+         if (s.num_g > 0u) {
+             const double ng = static_cast<double>(s.num_g);
++            const double ng_peers = (s.num_g > 1u) ? static_cast<double>(s.num_g - 1u) : 1.0;
+             s.g_gmm1_mean_us = cyc_to_us(gmm1_cyc, cycles_per_us) / ng;
+             s.g_gmm2_mean_us = cyc_to_us(gmm2_cyc, cycles_per_us) / ng;
+             s.g_shared_mean_us = cyc_to_us(shared_cyc, cycles_per_us) / ng;
+@@ -210,6 +241,11 @@ inline RankProfileSummary summarize_rank_profile(
+             s.g_act_wait_max_us = cyc_to_us(act_wait_max, cycles_per_us);
+             s.g_mte2_retire_mean_us = cyc_to_us(mte2_cyc, cycles_per_us) / ng;
+             s.g_fix_sync_mean_us = cyc_to_us(fix_cyc, cycles_per_us) / ng;
++            s.g_idle_wait_w1_us = cyc_to_us(idle_w1_cyc, cycles_per_us) / ng_peers;
++            s.g_idle_wait_w2_us = cyc_to_us(idle_w2_cyc, cycles_per_us) / ng_peers;
++            s.g_idle_wait_w1w2_us = cyc_to_us(idle_w1w2_cyc, cycles_per_us) / ng_peers;
++            s.g_idle_wait_x_us = cyc_to_us(idle_x_cyc, cycles_per_us) / ng_peers;
++            s.g_idle_wait_tail_us = cyc_to_us(idle_tail_cyc, cycles_per_us) / ng_peers;
+             const double g_wall = s.pool_wall_us[static_cast<uint32_t>(p::PoolId::kG)];
+             s.g_aic_util_pct = (g_wall > 0.0) ? std::min(100.0, 100.0 * s.g_busy_mean_us / g_wall) : 0.0;
+         }
+@@ -242,6 +278,31 @@ inline RankProfileSummary summarize_rank_profile(
+             s.s_total_slices = slices_sum;
+             const double s_wall = s.pool_wall_us[sid];
+             s.s_util_pct = (s_wall > 0.0) ? std::min(100.0, 100.0 * s.s_active_mean_us / s_wall) : 0.0;
++
++            uint64_t wp_cyc = 0u, wg_cyc = 0u, ra_cyc = 0u, tp_cyc = 0u, rp_cyc = 0u;
++            for (uint32_t i = 0u; i < s.num_s && i < p::kMaxAIVCores; ++i) {
++                const auto& st = prof.swiglu_trace.workers[i];
++                const uint32_t cnt = std::min<uint32_t>(st.count, p::swiglu::kSwigluTraceCapPerWorker);
++                for (uint32_t j = 0u; j < cnt; ++j) {
++                    const auto& ev = st.events[j];
++                    if (ev.end_cycle < ev.begin_cycle) continue;
++                    const uint64_t dur = ev.end_cycle - ev.begin_cycle;
++                    switch (static_cast<p::swiglu::SwigluTraceKind>(ev.kind)) {
++                        case p::swiglu::SwigluTraceKind::kWaitPlan: wp_cyc += dur; break;
++                        case p::swiglu::SwigluTraceKind::kWaitGU: wg_cyc += dur; break;
++                        case p::swiglu::SwigluTraceKind::kRowAlpha: ra_cyc += dur; break;
++                        case p::swiglu::SwigluTraceKind::kTilePipe: tp_cyc += dur; break;
++                        case p::swiglu::SwigluTraceKind::kRetirePub: rp_cyc += dur; break;
++                        default: break;
++                    }
++                }
++            }
++            const double ns = static_cast<double>(s.num_s);
++            s.s_wait_plan_mean_us = cyc_to_us(wp_cyc, cycles_per_us) / ns;
++            s.s_wait_gu_mean_us = cyc_to_us(wg_cyc, cycles_per_us) / ns;
++            s.s_row_alpha_mean_us = cyc_to_us(ra_cyc, cycles_per_us) / ns;
++            s.s_tile_pipe_mean_us = cyc_to_us(tp_cyc, cycles_per_us) / ns;
++            s.s_retire_pub_mean_us = cyc_to_us(rp_cyc, cycles_per_us) / ns;
+         }
+     }
+ 
+@@ -311,29 +372,37 @@ inline void print_single_rank_profile(const RankProfileSummary& s, const char* l
+                  static_cast<unsigned long long>(s.d_trace_dropped));
+     std::fprintf(out,
+                  "  Pool W (%2u AIV): %6.1f -> %7.1f us (wall=%6.1f, w=[%5.1f..%5.1f]) | "
+-                 "first_rdy=%5.1f last_rdy=%6.1f | expand_mean=%5.1f max=%5.1f wait_wfree=%5.1f util=%4.1f%% (%.1f MiB)\n",
++                 "first_rdy=%5.1f last_rdy=%6.1f | expand_mean=%5.1f max=%5.1f wait_wfree=%5.1f util=%4.1f%% (%.1f MiB) "
++                 "[w1_exp=%5.1f w2_exp=%5.1f bar=%4.1f wf_tr=%5.1f]\n",
+                  s.num_w, s.pool_start_us[kW], s.pool_end_us[kW], s.pool_wall_us[kW],
+                  s.pool_worker_min_us[kW], s.pool_worker_max_us[kW],
+                  s.w_first_ready_us, s.w_last_ready_us, s.w_expand_mean_us, s.w_expand_max_us,
+                  s.w_wait_wfree_mean_us, s.w_util_pct,
+-                 static_cast<double>(s.w_expanded_bytes) / (1024.0 * 1024.0));
++                 static_cast<double>(s.w_expanded_bytes) / (1024.0 * 1024.0),
++                 s.w_w1_expand_sum_us, s.w_w2_expand_sum_us, s.w_barrier_sum_us, s.w_wait_free_trace_us);
+     std::fprintf(out,
+                  "  Pool G (%2u AIC): %6.1f -> %7.1f us (wall=%6.1f, w=[%5.1f..%5.1f]) | "
+                  "first_tile=%5.1f first_g2=%5.1f last_tile=%6.1f | busy=%5.1f (%4.1f%%) [g1=%5.1f g2=%5.1f sh=%5.1f] "
+-                 "act_wait=%5.1f(max %5.1f) fix=%4.1f tiles=(%u/%u/%u ovf=%u)\n",
++                 "act_wait=%5.1f(max %5.1f) fix=%4.1f tiles=(%u/%u/%u ovf=%u)\n"
++                 "    G Bubble Causes (peer AIC mean): wait_W1=%5.1f us | wait_W2=%5.1f us | wait_W1+W2=%5.1f us | wait_X=%5.1f us | tail=%5.1f us\n",
+                  s.num_g, s.pool_start_us[kG], s.pool_end_us[kG], s.pool_wall_us[kG],
+                  s.pool_worker_min_us[kG], s.pool_worker_max_us[kG],
+                  s.g_first_tile_us, s.g_first_gmm2_us, s.g_last_tile_us, s.g_busy_mean_us, s.g_aic_util_pct,
+                  s.g_gmm1_mean_us, s.g_gmm2_mean_us, s.g_shared_mean_us,
+                  s.g_act_wait_mean_us, s.g_act_wait_max_us, s.g_fix_sync_mean_us,
+-                 s.g_gmm1_tiles, s.g_gmm2_tiles, s.g_shared_tiles, s.g_overflow_workers);
++                 s.g_gmm1_tiles, s.g_gmm2_tiles, s.g_shared_tiles, s.g_overflow_workers,
++                 s.g_idle_wait_w1_us, s.g_idle_wait_w2_us, s.g_idle_wait_w1w2_us,
++                 s.g_idle_wait_x_us, s.g_idle_wait_tail_us);
+     std::fprintf(out,
+                  "  Pool S (%2u AIV): %6.1f -> %7.1f us (wall=%6.1f, w=[%5.1f..%5.1f]) | "
+-                 "first_gu=%5.1f last_act=%6.1f | active_mean=%5.1f max=%5.1f util=%4.1f%% slices=%llu\n",
++                 "first_gu=%5.1f last_act=%6.1f | active_mean=%5.1f max=%5.1f util=%4.1f%% slices=%llu "
++                 "[wait_plan=%5.1f wait_gu=%5.1f | alpha=%4.1f pipe=%5.1f retire=%4.1f]\n",
+                  s.num_s, s.pool_start_us[kS], s.pool_end_us[kS], s.pool_wall_us[kS],
+                  s.pool_worker_min_us[kS], s.pool_worker_max_us[kS],
+                  s.s_first_slice_us, s.s_last_slice_us, s.s_active_mean_us, s.s_active_max_us,
+-                 s.s_util_pct, static_cast<unsigned long long>(s.s_total_slices));
++                 s.s_util_pct, static_cast<unsigned long long>(s.s_total_slices),
++                 s.s_wait_plan_mean_us, s.s_wait_gu_mean_us,
++                 s.s_row_alpha_mean_us, s.s_tile_pipe_mean_us, s.s_retire_pub_mean_us);
+     std::fprintf(out,
+                  "  Pool C (%2u AIV): %6.1f -> %7.1f us (wall=%6.1f, w=[%5.1f..%5.1f]) | "
+                  "first_send=%5.1f data_done=%6.1f notify=%6.1f first_red=%6.1f red_done=%6.1f c_end=%6.1f "
+@@ -523,7 +592,30 @@ inline void write_chrome_trace_json(
+         }
+     }
+ 
+-    // Pool G 32-AIC tile events
++    // Pool W fine-grained expand / wait_wfree / ready_pub events
++    const uint32_t nw = run.pool_map.pool_size[static_cast<uint32_t>(p::PoolId::kW)];
++    for (uint32_t wid = 0u; wid < nw && wid < p::kMaxAIVCores; ++wid) {
++        const auto& wt = prof.weights_trace.workers[wid];
++        const uint32_t cnt = std::min<uint32_t>(wt.count, w::kWeightsTraceCapPerWorker);
++        for (uint32_t i = 0u; i < cnt; ++i) {
++            const auto& ev = wt.events[i];
++            const char* nm = "W_Other";
++            switch (static_cast<w::WeightsTraceKind>(ev.kind)) {
++                case w::WeightsTraceKind::kW1Expand: nm = "W1_Expand"; break;
++                case w::WeightsTraceKind::kW2Expand: nm = "W2_Expand"; break;
++                case w::WeightsTraceKind::kWaitWFree: nm = "W_WaitWFree"; break;
++                case w::WeightsTraceKind::kBarrierWait: nm = "W_BarrierWait"; break;
++                case w::WeightsTraceKind::kW1ReadyPub: nm = "W1_ReadyPub"; break;
++                case w::WeightsTraceKind::kW2ReadyPub: nm = "W2_ReadyPub"; break;
++                case w::WeightsTraceKind::kWaitCmd: nm = "W_WaitCmd"; break;
++                default: break;
++            }
++            emit_x(nm, "W", static_cast<uint32_t>(p::PoolId::kW), wid, ev.begin_cycle, ev.end_cycle,
++                   ev.expert, ev.slot);
++        }
++    }
++
++    // Pool G 32-AIC tile, weight-sync, and idle-cause events
+     const uint32_t ng = run.pool_map.pool_size[static_cast<uint32_t>(p::PoolId::kG)];
+     for (uint32_t aic = 0u; aic < ng && aic < p::kMaxAICores; ++aic) {
+         const auto& wt = prof.gmm_trace.workers[aic];
+@@ -531,6 +623,8 @@ inline void write_chrome_trace_json(
+         for (uint32_t i = 0u; i < cnt; ++i) {
+             const auto& ev = wt.events[i];
+             const char* nm = "GmmOther";
++            uint32_t a0 = ev.slot;
++            uint32_t a1 = ev.n_tile;
+             switch (static_cast<p::GmmTraceKind>(ev.kind)) {
+                 case p::GmmTraceKind::kGmm1Tile: nm = "GMM1"; break;
+                 case p::GmmTraceKind::kGmm2Tile: nm = "GMM2"; break;
+@@ -539,10 +633,46 @@ inline void write_chrome_trace_json(
+                 case p::GmmTraceKind::kActReadyWait: nm = "ActWait"; break;
+                 case p::GmmTraceKind::kMte2Retire: nm = "Mte2Retire"; break;
+                 case p::GmmTraceKind::kFixSync: nm = "FixSync"; break;
++                case p::GmmTraceKind::kW1ReadySeen: nm = "G_W1ReadySeen"; a0 = ev.expert; a1 = ev.slot; break;
++                case p::GmmTraceKind::kW2ReadySeen: nm = "G_W2ReadySeen"; a0 = ev.expert; a1 = ev.slot; break;
++                case p::GmmTraceKind::kW1FreePub: nm = "G_W1FreePub"; a0 = ev.expert; a1 = ev.slot; break;
++                case p::GmmTraceKind::kW2FreePub: nm = "G_W2FreePub"; a0 = ev.expert; a1 = ev.slot; break;
++                case p::GmmTraceKind::kIdleWait:
++                    switch (static_cast<p::GmmIdleCause>(ev.slot)) {
++                        case p::GmmIdleCause::kWaitW1Ready: nm = "G_Idle_WaitW1"; break;
++                        case p::GmmIdleCause::kWaitW2Ready: nm = "G_Idle_WaitW2"; break;
++                        case p::GmmIdleCause::kWaitW1AndW2: nm = "G_Idle_WaitW1W2"; break;
++                        case p::GmmIdleCause::kWaitXReady: nm = "G_Idle_WaitX"; break;
++                        case p::GmmIdleCause::kWaitTailDrain: nm = "G_Idle_Tail"; break;
++                        default: nm = "G_Idle_Other"; break;
++                    }
++                    break;
++                default: break;
++            }
++            emit_x(nm, "G", static_cast<uint32_t>(p::PoolId::kG), aic, ev.begin_cycle, ev.end_cycle, a0, a1);
++        }
++    }
++
++    // Pool S SwiGLU fine-grained schedule + slice pipeline events
++    const uint32_t ns = run.pool_map.pool_size[static_cast<uint32_t>(p::PoolId::kS)];
++    for (uint32_t wid = 0u; wid < ns && wid < p::kMaxAIVCores; ++wid) {
++        const auto& st = prof.swiglu_trace.workers[wid];
++        const uint32_t cnt = std::min<uint32_t>(st.count, p::swiglu::kSwigluTraceCapPerWorker);
++        for (uint32_t i = 0u; i < cnt; ++i) {
++            const auto& ev = st.events[i];
++            const char* nm = "S_Other";
++            switch (static_cast<p::swiglu::SwigluTraceKind>(ev.kind)) {
++                case p::swiglu::SwigluTraceKind::kWaitPlan: nm = "S_WaitPlan"; break;
++                case p::swiglu::SwigluTraceKind::kWaitGU: nm = "S_WaitGU"; break;
++                case p::swiglu::SwigluTraceKind::kSlice: nm = "S_Slice"; break;
++                case p::swiglu::SwigluTraceKind::kRowAlpha: nm = "S_RowAlpha"; break;
++                case p::swiglu::SwigluTraceKind::kTilePipe: nm = "S_TilePipe"; break;
++                case p::swiglu::SwigluTraceKind::kRetirePub: nm = "S_RetirePub"; break;
++                case p::swiglu::SwigluTraceKind::kCheckoutEnd: nm = "S_CheckoutEnd"; break;
+                 default: break;
+             }
+-            emit_x(nm, "G", static_cast<uint32_t>(p::PoolId::kG), aic, ev.begin_cycle, ev.end_cycle,
+-                   ev.slot, ev.n_tile);
++            emit_x(nm, "S", static_cast<uint32_t>(p::PoolId::kS), wid, ev.begin_cycle, ev.end_cycle,
++                   ev.block_b, ev.slice_a);
+         }
+     }
+ 
+diff --git a/tests/megamoe_pooled/full5_profiled_npu.asc b/tests/megamoe_pooled/full5_profiled_npu.asc
+index d774304..2ad7c7c 100644
+--- a/tests/megamoe_pooled/full5_profiled_npu.asc
++++ b/tests/megamoe_pooled/full5_profiled_npu.asc
+@@ -47,7 +47,8 @@ __aicore__ inline void record_envelope_exit(
+ 
+ __aicore__ inline void run_swiglu_profiled(
+     const RunConfig& run, uint32_t local_id, uint32_t pool_size,
+-    __gm__ full5_profile::WorkerEnvelope* slot
++    __gm__ full5_profile::WorkerEnvelope* slot,
++    __gm__ swiglu::SwigluTraceBuffer* swiglu_trace
+ ) {
+     const uint64_t t_entry = DeviceMemOps::now_cycle();
+     uint64_t first_act = 0u;
+@@ -55,11 +56,12 @@ __aicore__ inline void run_swiglu_profiled(
+     uint64_t act_cycles = 0u;
+     uint64_t slices = 0u;
+ 
++    swiglu::SwigluTraceRecorder<swiglu::SwigluDeviceMemOps, true> recorder(swiglu_trace, local_id);
+     swiglu::SwigluTileEngine<32u> engine{};
+     auto timed_compute = [&](const RunConfig& r, uint32_t b, uint32_t s, uint32_t g,
+                              uint32_t kind, uint32_t valid, uint32_t a) __aicore__ {
+         const uint64_t ts = DeviceMemOps::now_cycle();
+-        engine(r, b, s, g, kind, valid, a);
++        engine.template run_slice<true>(r, b, s, g, kind, valid, a, &recorder);
+         const uint64_t te = DeviceMemOps::now_cycle();
+         if (first_act == 0u) first_act = ts;
+         last_act = te;
+@@ -71,8 +73,9 @@ __aicore__ inline void run_swiglu_profiled(
+         (run.regions.s_private.bytes >= sizeof(uint32_t))
+             ? signal_ptr(run.workspace_base, run.regions.s_private, 0u)
+             : nullptr;
+-    (void)swiglu::run_swiglu_pool_impl<swiglu::SwigluDeviceMemOps>(
+-        run, local_id, pool_size, timed_compute, done_counter);
++    (void)swiglu::run_swiglu_pool_impl<swiglu::SwigluDeviceMemOps, decltype(timed_compute)&, true>(
++        run, local_id, pool_size, timed_compute, done_counter, &recorder);
++    recorder.flush();
+     asc_sync_pipe(PIPE_ALL);
+ 
+     const uint64_t t_exit = DeviceMemOps::now_cycle();
+@@ -127,11 +130,11 @@ extern "C" __global__ __mix__(1, 2) void megamoe_pooled_full5_stage4_profiled(
+             const uint64_t t_exit = DeviceMemOps::now_cycle();
+             record_envelope_exit(slot, PoolId::kD, lid, run.epoch, t_entry, t_exit);
+         } else if (pool == static_cast<uint32_t>(PoolId::kW)) {
+-            run_weights_pool(run, lid, psz);
++            run_weights_pool_traced(run, lid, psz, prof != nullptr ? &prof->weights_trace : nullptr);
+             const uint64_t t_exit = DeviceMemOps::now_cycle();
+             record_envelope_exit(slot, PoolId::kW, lid, run.epoch, t_entry, t_exit);
+         } else if (pool == static_cast<uint32_t>(PoolId::kS)) {
+-            run_swiglu_profiled(run, lid, psz, slot);
++            run_swiglu_profiled(run, lid, psz, slot, prof != nullptr ? &prof->swiglu_trace : nullptr);
+         } else if (pool == static_cast<uint32_t>(PoolId::kC)) {
+             if (prof != nullptr) {
+                 pooled_combine_trace::launch(run, lid, psz, prof->combine_light, t_entry);
+diff --git a/tests/megamoe_pooled/run_full5_distributed.py b/tests/megamoe_pooled/run_full5_distributed.py
+index 2962b1e..14ba373 100755
+--- a/tests/megamoe_pooled/run_full5_distributed.py
++++ b/tests/megamoe_pooled/run_full5_distributed.py
+@@ -78,6 +78,8 @@ def parse_args(argv=None):
+                         help="1 = flush 256 MiB HBM buffer before each benchmark launch")
+     parser.add_argument("--profile", type=int, choices=(0, 1), default=0,
+                         help="1 = run unified 5-pool (D+W+G+S+C) hardware cycle profiler on final iteration")
++    parser.add_argument("--gmm-opt", type=int, default=0,
++                        help="bitmask: 1=deferred_fix, 2=l2_evict, 4=w0_dedicated, 8=w0_gmm2_only, 16=w1_first, 32=gmm1_first")
+     parser.add_argument("--profile-dir", type=Path,
+                         help="directory for cluster summary & Perfetto Chrome Trace JSONs (default: <run_log_dir>/profile)")
+     parser.add_argument("--timeout", type=int, default=300, help="per-node timeout in seconds")
+@@ -177,7 +179,7 @@ def launch_plan(args, resolved_profile_dir=None):
+             ("iterations", args.iterations), ("clock-align", args.clock_align),
+             ("clock-align-mode", args.clock_align_mode),
+             ("clock-align-lead-us", args.clock_align_lead_us),
+-            ("cold-l2", args.cold_l2), ("profile", args.profile), ("timeout", args.timeout),
++            ("cold-l2", args.cold_l2), ("profile", args.profile), ("gmm-opt", args.gmm_opt), ("timeout", args.timeout),
+         ):
+             cmd.extend((f"--{opt}", str(val)))
+         pdir = resolved_profile_dir if resolved_profile_dir is not None else args.profile_dir
