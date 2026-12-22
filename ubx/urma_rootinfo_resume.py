@@ -1,4 +1,5 @@
-"""Resume the two requested exchanges using verified build and topology; bounded output."""
+"""Resume the two requested exchanges using verified build and topology; bounded output.
+"""
 import json
 import subprocess
 import tempfile
