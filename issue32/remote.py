@@ -126,16 +126,27 @@ def main(config,assets):
     phase=config['phase']
     if phase=='inspect':
         logs={}
+        cases=[]
         if p.is_dir():
             for f in sorted(p.glob('*-build.log'))+sorted(p.glob('*-link.log')):
                 lines=f.read_text(errors='replace').splitlines()
                 errors=[x for x in lines if any(s in x.lower() for s in
                     ('error:','fatal','undefined reference','cannot find','unknown argument'))]
                 logs[f.name]=dict(bytes=f.stat().st_size,sha256=sha(f),bounded_errors=(errors or lines[-5:])[:6])
+            for f in sorted(p.glob('*.exit.json')):
+                receipt=json.loads(f.read_text())
+                tag=f.name[:-len('.exit.json')]
+                if receipt['exit_code'] or not (p/(tag+'.validated.json')).exists():
+                    log=p/(tag+'.log')
+                    cases.append(dict(case=tag,receipt=receipt,
+                        bounded_log_tail=log.read_text(errors='replace').splitlines()[-8:] if log.exists() else [],
+                        retained_files=[x.name for x in sorted(p.glob(tag+'.*'))]))
         print(json.dumps(dict(read_only=True,directory_exists=p.is_dir(),own_live_work=live(p),
             files=[dict(name=f.name,bytes=f.stat().st_size) for f in sorted(p.iterdir()) if f.is_file()] if p.is_dir() else [],
             logs=logs,rr_final_exists=(RR/'FINAL_RR32_RESULTS.json').is_file(),
-            rr_verified_records=len(list(RR.glob('*.validated.json')))),ensure_ascii=True),flush=True)
+            rr_verified_records=len(list(RR.glob('*.validated.json'))),
+            validated_cases=len(list(p.glob('*.validated.json'))),unvalidated_cases=cases[:8],
+            failure=json.loads((p/'STOP_FAILURE.json').read_text()) if (p/'STOP_FAILURE.json').exists() else None),ensure_ascii=True),flush=True)
         return
     if phase=='prepare':
         assert not p.exists(),'Existing directory: do not replay prepare'
