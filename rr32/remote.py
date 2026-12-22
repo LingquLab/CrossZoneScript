@@ -5,6 +5,8 @@ import hashlib
 import json
 import os
 import pathlib
+import re
+import shutil
 import socket
 import subprocess
 import sys
@@ -50,6 +52,23 @@ def build(p, root):
     source = pathlib.Path('/home/ma-user/work/h30059441/code/a5-sdma-3e5db351')
     commands = [(label, [arg.replace(str(old), str(p)) for arg in args])
                 for label, args in json.loads((old / 'BUILD_COMMANDS.json').read_text())]
+    # 新源码不改写任务类型；按已验证的纯 Vec 编译路径显式选择目标。
+    for i, (label, cmd) in enumerate(commands):
+        if label == 'kernel-build':
+            includes = [x for x in cmd if x.startswith('-I')]
+            commands[i] = (label, [cmd[0], '-xcce', '--cce-aicore-only',
+                '--cce-aicore-arch=dav-c310-vec', '-DCATLASS_ARCH=3510', '-O2', '-std=gnu++17',
+                '-mllvm', '-cce-aicore-stack-size=0x8000',
+                '-mllvm', '-cce-aicore-function-stack-size=0x8000',
+                '-mllvm', '-cce-aicore-dcci-insert-for-scalar=false',
+                '-DTILEXR_HAVE_PTO_SDMA=1', *includes,
+                '-MMD', '-MF', str(p / 'kernel.d'), '-c', str(p / 'kernel.cpp'),
+                '-o', str(p / 'kernel.o')])
+    for name in ('BUILD_COMMANDS.json', 'kernel-build.log', 'kernel-link.log', 'host-build.log'):
+        original = p / name
+        retained = p / (name + '.first-attempt')
+        if original.is_file() and not retained.exists():
+            shutil.copy2(original, retained)
     save(p / 'BUILD_COMMANDS.json', commands)
     for label, cmd in commands:
         with (p / (label + '.log')).open('w') as out:
@@ -65,6 +84,10 @@ def build(p, root):
     for name in EXPECTED:
         if name != 'validate.h':
             assert str(p / name) in deps, 'Missing compiler dependency: ' + name
+    syms = subprocess.run(['readelf', '-Ws', str(p / 'kernel.bin')],
+                          capture_output=True, text=True, check=True)
+    (p / 'kernel-symbols.log').write_text(syms.stdout + syms.stderr)
+    assert all(re.search(r'\b' + name + r'\b', syms.stdout) for name in ('rr32_warm', 'rr32_main'))
     r = subprocess.run(['ldd', str(p / 'host')], capture_output=True, text=True, check=True)
     assert 'not found' not in r.stdout and '/devlib/' not in r.stdout
     assert '/usr/local/Ascend/driver/lib64/driver/libascend_hal.so' in r.stdout
@@ -85,6 +108,8 @@ def build(p, root):
     print(json.dumps({'build_verified': True, 'source_sha256': {n: sha(p / n) for n in EXPECTED},
                       'artifact_sha256': {n: sha(p / n) for n in ('host', 'kernel.bin')},
                       'provenance_sha256': sha(p / 'execution-provenance.json'),
+                      'kernel_entry_symbols': [s.strip() for s in syms.stdout.splitlines()
+                                               if re.search(r'\brr32_(warm|main)\b', s)],
                       'no_device_task_launched': True}), flush=True)
 
 
