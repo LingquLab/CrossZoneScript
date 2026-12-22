@@ -14,12 +14,15 @@ import time
 
 ROOT = pathlib.Path('/home/ma-user/work/h30059441/runs/a5-sdma-smallpacket-20261221')
 RR = ROOT / 'rr32-51200-5c5de1f2'
+FAILED = ROOT / 'issue32-31537-9f1ec8f9'
 EXPECTED = {
     'issue32/contract.h':'9f1ec8f9a857d23b772a754e10316c760b1846d19e6ddd5d69003ffb4c958116',
-    'issue32/kernel.cpp':'f8da2f6fef76895455cd111d203d84aa2f94d6b68b8a4c5e3bd55a37df1b0e79',
+    'issue32/kernel.cpp':'13407b461069a4c1ebca929de60482d9befe7c9dafc5fc47d55360aae1a13796',
     'issue32/validate.h':'4cd2686c3b94539d5453b76588d8941a785478cfe74258b525cec57e2cadc30d',
     'issue32/report.py':'a8ab7577c5854ecd0efc185649b8886b5f2703f6ff20358e77f64a0cfbc42d71',
-    'issue32/README.md':'52bbc3d7d927f3c24dab843864cf118aeee07a25c981c3fa46748be0e5dc3df0',
+    'issue32/README.md':'420e5bde2fc52381078d4da4eb25ae77eb5b1f6b3970428d23059f056bdf9b42',
+    'issue32/test.cpp':'07c20b291905d5db5581a278d165e013992c1babbb560dc668f0ba4c2a3e6605',
+    'issue32/test_report.py':'96ba135f9d768c65cb28a0dce96bc982eced94f7fe528287475667f323a1aa18',
     'rr32/contract.h':'5c5de1f26698a0303174e63a5d6a64b64544feb21a99b5721c48a4b3194079fe',
     'rr32/kernel.cpp':'2c4b21fc508bfd6065fc9456961e3a0a6c047080be717976ed7128dbe453b19a',
     'rr32/round_robin.h':'f2bd0bd37de622db062f2569576decc447f74298faadb83d6e742b28a24313da',
@@ -67,10 +70,11 @@ def build(p):
     index=link.index(str(p/'kernel.o'))
     link.insert(index+1,str(p/'clock.o'))
     commands.append(('kernel-link',link))
-    host=[('-std=c++14' if x.startswith('-std=') else x) for x in original['host-build']]
-    if not any(x.startswith('-std=') for x in host):
-        host.insert(1,'-std=c++14')
-    commands.append(('host-build',host))
+    assert sha(FAILED/'host')=='8aba60d575bff03f2ce0303de2e0e2daf1c150368391acb641c897f1c10ac338'
+    assert sha(FAILED/'host.cpp')==sha(p/'host.cpp'), 'Reuse exact original Host source and binary'
+    shutil.copy2(FAILED/'host',p/'host')
+    save(p/'HOST_PROVENANCE.json',dict(source=str(FAILED/'host'),sha256=sha(p/'host'),
+        source_cpp_sha256=sha(p/'host.cpp'),no_recompile=True,abi_bytes=56))
     save(p/'BUILD_COMMANDS.json',commands)
     for label,cmd in commands:
         log=p/(label+'.log')
@@ -107,8 +111,9 @@ def verify_build(p):
         if any(line.strip().startswith(x+' ') for x in ('libascendcl.so','libruntime.so','libascend_hal.so')):
             external.append(pathlib.Path(line.split('=>',1)[1].split()[0]).resolve())
     external += [RR/n for n in ('kernel.bin','FINAL_RR32_RESULTS.json','FINAL_RR32_PROVENANCE.json')]
+    external += [FAILED/n for n in ('host','host.cpp','STOP_FAILURE.json','execution-provenance.json')]
     files=set(json.loads((p/'input-manifest.json').read_text()))|{'warm.bin','kernel.bin','host',
-        'BUILD_COMMANDS.json','PLAN.json','input-manifest.json','WARM_PROVENANCE.json'}
+        'BUILD_COMMANDS.json','PLAN.json','input-manifest.json','WARM_PROVENANCE.json','HOST_PROVENANCE.json'}
     files.update(n for n in ('PREPARE_RECOVERY.json','remote.before-finalize.py') if (p/n).is_file())
     save(p/'execution-provenance.json',dict(files={n:sha(p/n) for n in sorted(files)},
         external_inputs={str(f):sha(f) for f in external},hostname=socket.gethostname(),port=31537,device=1))
@@ -158,6 +163,8 @@ def main(config,assets):
     if phase=='prepare':
         assert not p.exists(),'Existing directory: do not replay prepare'
         assert not live(RR)
+        assert not live(FAILED) and (FAILED/'STOP_FAILURE.json').is_file()
+        assert p.name=='issue32-31537-13407b46', 'Revised source requires independent directory'
         assert sha(RR/'FINAL_RR32_RESULTS.json')=='5206b73e1718c7f67cf9a415c5404da67487e49331b4e0da39113357c55a5536'
         assert len(list(RR.glob('*.validated.json')))==16
         assert sha(RR/'kernel.bin')=='3b7bd0e079a1b6f410e1a8bb2dd3f3964da0a25332094019c066255082b15bb7'
@@ -214,7 +221,7 @@ def main(config,assets):
             wait_state=json.loads((p/'wait-state.json').read_text()) if (p/'wait-state.json').exists() else None,
             failure=json.loads((p/'STOP_FAILURE.json').read_text()) if (p/'STOP_FAILURE.json').exists() else None)),flush=True)
         return
-    assert phase in ('CAL','S1','S2','S3')
+    assert phase in ('CAL','FIRST','S1','S2','S3')
     if config.get('wait') and (p/'wait-state.json').exists():
         a=json.loads((p/'wait-state.json').read_text()); assert a['stage']==phase
         deadline=a['next_check_epoch']; assert deadline-time.time()<=305

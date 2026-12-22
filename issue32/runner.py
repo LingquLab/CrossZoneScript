@@ -8,6 +8,8 @@ import json
 import math
 import os
 import pathlib
+import re
+import shutil
 import socket
 import statistics
 import struct
@@ -98,6 +100,26 @@ def launch(tag, stage, argv, env=None):
     if rc:
         failure = dict(stage=stage, case=tag, exit_code=rc, later_cases_stopped=True,
                        bounded_tail=(P / (tag + '.log')).read_text(errors='replace').splitlines()[-6:])
+        raw=P/(tag+'.all-results.raw')
+        if raw.is_file() and raw.stat().st_size==8192:
+            words=struct.unpack('<32Q',raw.read_bytes()[:256])
+            failure['first_timing_fields']=dict(zip('start firstEnd lastIssue end issueSpans wait markerSpans fullSpans'.split(),words[:8]))
+            failure['kernel_status']=words[17]
+        for tool in ('llvm-objdump','cce-objdump','objdump'):
+            executable=shutil.which(tool)
+            if not executable: continue
+            try:
+                d=subprocess.run([executable,'-d',str(P/'kernel.bin')],capture_output=True,text=True,timeout=45)
+                (P/(tag+'.'+tool+'.disassembly.log')).write_text(d.stdout+d.stderr)
+                if d.returncode==0:
+                    lines=d.stdout.splitlines()
+                    counters=[i for i,s in enumerate(lines) if re.search(r'sys.?cnt',s,re.I)]
+                    failure['disassembly']=dict(tool=tool,sys_cnt_matches=len(counters),
+                        file=tag+'.'+tool+'.disassembly.log',sha256=sha(P/(tag+'.'+tool+'.disassembly.log')),
+                        bounded_counter_and_store_context=lines[max(0,counters[0]-1):counters[0]+7] if counters else [])
+                    break
+            except (OSError,subprocess.TimeoutExpired):
+                continue
         save(P / 'STOP_FAILURE.json', failure)
         print(json.dumps(failure), flush=True)
         raise RuntimeError('Failed case: ' + tag)
@@ -199,6 +221,19 @@ def execute(stage):
     cal=json.loads((P/'CLOCK_CALIBRATION.json').read_text())
     assert cal['complete'] and cal['hostname']==socket.gethostname() and cal['device']==1
     ns=cal['empirical_ns_per_tick']; report=module()
+    if stage=='FIRST':
+        cfg=(1,512,1,1); tag='w1-b512-s1-n1-d0-r1'
+        env=dict(os.environ,ISSUE32_NS_PER_TICK=str(ns))
+        argv=[str(P/'host'),str(P/'warm.bin'),str(P/'kernel.bin'),'1','512','1','1','0',str(P/tag)]
+        if not launch(tag,stage,argv,env): return
+        a=validate(tag,cfg,0,1,ns,report)
+        save(P/'FIRST_RESULTS.json',dict(complete=True,case=a,first_case_counted_once=True))
+        print(json.dumps(dict(first_case_complete=True,case=tag,correct=True,
+            first_wave_us=a['first_wave_us'],e2e_us=a['e2e_us'],
+            first_timing_fields={k:a['raw_rows'][0][k] for k in report.FIELDS[:8]},
+            status=a['raw_rows'][0]['status'],evidence_sha256=a['evidence_sha256'])),flush=True)
+        return
+    assert json.loads((P/'FIRST_RESULTS.json').read_text())['complete'], 'First case must pass full validation before matrix'
     if stage in ('S2','S3'):
         prior='S1' if stage=='S2' else 'S2'
         assert json.loads((P/(prior+'_RESULTS.json')).read_text())['complete']
@@ -239,6 +274,7 @@ if __name__=='__main__':
     try:
         execute(sys.argv[1])
     except Exception as e:
-        save(P/'STOP_FAILURE.json',dict(error=type(e).__name__+': '+str(e),stage=sys.argv[1],later_cases_stopped=True))
+        if not (P/'STOP_FAILURE.json').exists():
+            save(P/'STOP_FAILURE.json',dict(error=type(e).__name__+': '+str(e),stage=sys.argv[1],later_cases_stopped=True))
         print(json.dumps(dict(state='STOP_FAILURE',error=type(e).__name__+': '+str(e))),flush=True)
         sys.exit(1)

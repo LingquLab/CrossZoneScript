@@ -192,6 +192,91 @@ __aicore__ inline uint32_t Run(__gm__ A5SdmaWorkspace* ws, __gm__ uint8_t* scrat
     }
     return 0;
 }
+// Keep diagnostics outside all measured intervals. A nonzero transport
+// failure always takes precedence over an incomplete timing record.
+__aicore__ inline uint32_t TimingStatus(const Result& r)
+{
+    if (r.status) return static_cast<uint32_t>(r.status);
+    if (!r.start || r.firstEnd <= r.start || r.lastIssue < r.firstEnd || r.end <= r.lastIssue)
+        return 6;
+    if (!r.issueSpans || !r.fullSpans || !r.wait || r.fullSpans > r.issueSpans ||
+        (r.sqes == 1) != (r.markerSpans != 0) ||
+        r.issueSpans + r.wait + r.markerSpans > r.end - r.start) return 7;
+    return 0;
+}
+
+// Only after the GM line has been cleaned. Read it via MTE2 rather than
+// reloading the same scalar cache. Compare each 64-bit field by value.
+__aicore__ inline bool TimingLineMatches(GM_ADDR line, const Result& r)
+{
+    __ubuf__ uint32_t words[16];
+    copy_gm_to_ubuf_align_v2(words, reinterpret_cast<__gm__ uint32_t*>(line),
+                             0, 1, 64U, 0, 0, false, 0, 0, 0);
+    set_flag(PIPE_MTE2, PIPE_S, static_cast<event_t>(0));
+    wait_flag(PIPE_MTE2, PIPE_S, static_cast<event_t>(0));
+    const uint64_t expected[8] = {r.start, r.firstEnd, r.lastIssue, r.end,
+                                  r.issueSpans, r.wait, r.markerSpans, r.fullSpans};
+    for (uint32_t i = 0; i < 8; ++i) {
+        const uint64_t observed = static_cast<uint64_t>(words[2 * i]) |
+            (static_cast<uint64_t>(words[2 * i + 1]) << 32U);
+        if (observed != expected[i]) return false;
+    }
+    return true;
+}
+
+__aicore__ inline void Save(GM_ADDR output, uint32_t id, const Result& r)
+{
+    static_assert(offsetof(Result, build) == 64 && offsetof(Result, status) == 136,
+                  "issue32 cache line layout");
+    GM_ADDR line = output + id * sizeof(Result);
+    __gm__ volatile Result* out = reinterpret_cast<__gm__ volatile Result*>(line);
+    uint32_t status = TimingStatus(r);
+    // A Result is not a uint64_t array. Publish named members as in rr32.
+    out->start = r.start;
+    out->firstEnd = r.firstEnd;
+    out->lastIssue = r.lastIssue;
+    out->end = r.end;
+    out->issueSpans = r.issueSpans;
+    out->wait = r.wait;
+    out->markerSpans = r.markerSpans;
+    out->fullSpans = r.fullSpans;
+    pipe_barrier(PIPE_ALL);
+    A5SdmaCleanCacheLine(line);
+    pipe_barrier(PIPE_ALL);
+    dsb(DSB_DDR);
+    if (!status && !TimingLineMatches(line, r)) status = 8;
+
+    out->build = r.build;
+    out->sqWrite = r.sqWrite;
+    out->barriers = r.barriers;
+    out->doorbell = r.doorbell;
+    out->firstBell = r.firstBell;
+    out->minBell = r.minBell;
+    out->maxBell = r.maxBell;
+    out->fullSubmit = r.fullSubmit;
+    out->worker = r.worker;
+    out->posted = r.posted;
+    out->retired = r.retired;
+    out->payloads = r.payloads;
+    out->measuredSqes = r.measuredSqes;
+    out->fullPosts = r.fullPosts;
+    out->peak = r.peak;
+    out->mainWorkers = r.mainWorkers;
+    out->size = r.size;
+    out->sqes = r.sqes;
+    out->count = r.count;
+    out->diag = r.diag;
+    out->fullMeasured = r.fullMeasured;
+    out->firstBuildStart = r.firstBuildStart;
+    out->lastBellEnd = r.lastBellEnd;
+    out->status = status;
+    pipe_barrier(PIPE_ALL);
+    A5SdmaCleanCacheLine(line + 64U);
+    A5SdmaCleanCacheLine(line + 128U);
+    A5SdmaCleanCacheLine(line + 192U);
+    pipe_barrier(PIPE_ALL);
+    dsb(DSB_DDR);
+}
 } // namespace issue32
 
 extern "C" __global__ __aicore__ void issue32_main(GM_ADDR workspace, GM_ADDR scratch,
@@ -215,12 +300,5 @@ extern "C" __global__ __aicore__ void issue32_main(GM_ADDR workspace, GM_ADDR sc
         r.status = diag ? issue32::Run<true>(ws, scratch, list, c, r)
                         : issue32::Run<false>(ws, scratch, list, c, r);
     }
-    __gm__ uint64_t* out = reinterpret_cast<__gm__ uint64_t*>(output) + id * 32U;
-    const uint64_t* words = reinterpret_cast<const uint64_t*>(&r);
-    for (uint32_t i = 0; i < 32U; ++i) out[i] = words[i];
-    pipe_barrier(PIPE_ALL);
-    for (uint32_t k = 0; k < 4; ++k)
-        TileXR::detail::A5SdmaCleanCacheLine(output + id * 256U + k * 64U);
-    pipe_barrier(PIPE_ALL);
-    dsb(DSB_DDR);
+    issue32::Save(output, id, r);
 }

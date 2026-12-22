@@ -5,7 +5,9 @@ The delivered five probe files stay byte-identical and in their own namespace.
 Reuse the verified rr32 ELF only for `rr32_warm`; build the issue32 and clock
 entries in a separate pure AIV ELF, with a C++14 registered-launch Host.
 
-Run CAL, S1, S2 and S3 sequentially. Only card 1 on port 31537 is eligible.
+Run CAL, FIRST, S1, S2 and S3 sequentially. FIRST must pass the original checker
+and full Host validation before S1; S1 reuses this exact case rather than rerunning.
+Only card 1 on port 31537 is eligible.
 Each launch retains one all-eight-card inventory with processes, HBM, timestamps,
 probe return code and raw-output digests. Busy or indeterminate card 1 defers the
 case by 300 seconds. A command receipt without an exit receipt blocks replay;
@@ -31,3 +33,10 @@ requiring api.h in its dependency file falsely rejects a successful build.
 Keep its original-byte digest in provenance, and require only actual includes
 in compiler dependency checks. Recovery after this check must preserve the
 successful binaries and logs; finish verification without recompiling.
+
+The revised probe uses a new directory and preserves the failed revision's STOP
+and raw evidence. Reuse the exact original Host and warm binaries, then rebuild
+and verify the new linked main/clock ELF and recalibrate it. Device-event time
+includes the revised probe's post-measurement publication readback. On failure,
+retain all first-line timing words, status and available disassembly with SYS_CNT
+and store context; never substitute zeros or weaken timing validation.
