@@ -1,6 +1,7 @@
 import pathlib
 import shlex
 import subprocess
+import sys
 
 REMOTE = '/root/ubx79-74a12b6-KT2oHFa3'
 SCRIPT = r'''
@@ -20,7 +21,20 @@ env_result=subprocess.run(['bash','-c','source /usr/local/Ascend/ascend-toolkit/
 assert env_result.returncode==0
 env=dict(item.split('=',1) for item in env_result.stdout.decode().split('\0') if '=' in item)
 env={k:v for k,v in env.items() if not k.startswith('TILEXR_') and k not in ('ASCEND_VISIBLE_DEVICES','ASCEND_RT_VISIBLE_DEVICES')}
-env['LD_LIBRARY_PATH']=':'.join([str(root/'urma-install/lib'),str(root/'urma-install/lib64'),env.get('LD_LIBRARY_PATH','')])
+hccp=pathlib.Path('/root/selfgz182118911890/run_package/hcomm/x86_64-linux/lib64')
+assert (hccp/'libra.so').is_file(),'Selected HCCP library missing'
+env['LD_LIBRARY_PATH']=':'.join([str(root/'urma-install/lib'),str(root/'urma-install/lib64'),str(hccp),env.get('LD_LIBRARY_PATH','')])
+# 只在测试子进程选择兼容的 HCCP；加载符号预检不执行任何 NPU 通信调用。
+probe="import ctypes,json,pathlib; lib=ctypes.CDLL('libra.so'); assert hasattr(lib,'RaCtxQpUnbind') or hasattr(lib,'ra_ctx_qp_unbind'); assert hasattr(lib,'RaCtxQpBind') or hasattr(lib,'ra_ctx_qp_bind'); print(json.dumps(sorted({s.split()[-1] for s in pathlib.Path('/proc/self/maps').read_text().splitlines() if 'libra.so' in s})))"
+p=subprocess.run([sys.executable,'-c',probe],env=env,capture_output=True,text=True,timeout=20)
+assert p.returncode==0,'HCCP symbol preflight failed: '+p.stderr[-800:]
+loaded=json.loads(p.stdout)
+assert len(loaded)==1 and pathlib.Path(loaded[0]).resolve()==(hccp/'libra.so').resolve(),'Unexpected active HCCP library'
+linkage=subprocess.run(['ldd',str(hccp/'libra.so')],env=env,capture_output=True,text=True,timeout=20)
+assert linkage.returncode==0 and 'not found' not in linkage.stdout,'HCCP dependency unresolved: '+linkage.stdout[-900:]
+runtime={'hccp_runtime':str(hccp/'libra.so'),'sha256':hashlib.sha256((hccp/'libra.so').read_bytes()).hexdigest(),'symbols_checked':['RaCtxQpBind','RaCtxQpUnbind'],'selection':'process-local LD_LIBRARY_PATH'}
+(output/'runtime-selection.json').write_text(json.dumps(runtime,indent=2))
+print(json.dumps(runtime),flush=True)
 configurations=[('within_4p',[0,1,2,3],'topology','/root/ubx-ep16-urma-79-topology/hccl_rootinfo.json',23800),('same_zone_across_4p',[0,4,8,12],'port_count:4','/root/ubx-ep16-urma-79-topology/same_zone_across_4p-rootinfo.json',24800)]
 def stats(values):
  return {'min':min(values),'mean':statistics.mean(values),'median':statistics.median(values),'max':max(values)}
@@ -134,6 +148,8 @@ def main():
     text = (stage / 'test-output.log').read_text(encoding='utf-8', errors='replace')
     assert len(text.encode('utf-8')) < 24000, 'Return bounded recovery summary from saved test output'
     print(text)
+    if process.returncode:
+        sys.stderr.write('Saved test failure excerpt: ' + text[-2500:])
     raise SystemExit(process.returncode)
 
 
