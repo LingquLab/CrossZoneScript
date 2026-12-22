@@ -124,6 +124,13 @@ def main(config,assets):
     os.environ['LD_LIBRARY_PATH']='/usr/local/Ascend/cann-9.2.T550/aarch64-linux/lib64:/usr/local/Ascend/driver/lib64/driver:'+os.environ.get('LD_LIBRARY_PATH','')
     os.environ['PATH']='/usr/local/Ascend/cann-9.2.T550/bin:/usr/local/Ascend/cann-9.2.T550/tools/bisheng_compiler/bin:'+os.environ.get('PATH','')
     phase=config['phase']
+    if phase=='analyze_failure':
+        data=base64.b64decode(assets['analyze_failure.py']['data'])
+        assert hashlib.sha256(data).hexdigest()==assets['analyze_failure.py']['sha256']
+        ns={'__name__':'offline_failure_analysis'}
+        exec(compile(data,'analyze_failure.py','exec'),ns)
+        ns['analyze'](p)
+        return
     if phase=='inspect':
         logs={}
         cases=[]
