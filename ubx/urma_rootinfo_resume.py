@@ -75,7 +75,7 @@ try:
     sys.path.insert(0,str(SOURCE/'tests/hardware'))
     import run_ep16_first_hop as runner
     from clock_results import correct
-    for path,devices,route in [('within_4p',[0,1,2,3],'topology'),('same_zone_across_4p',[0,4,8,12],'port_count:4')]:
+    for path,devices,route in [('within_4p',[0,1,2,3],'topology'),('same_zone_across_4p',[0,4,8,12],'port_count_exact:4')]:
         if path!=MODE:continue
         result['phase']=path
         checkpoint()
