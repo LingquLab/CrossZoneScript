@@ -33,13 +33,20 @@ def short_logs(out):
     return rows
 def dist(v):return {'min':min(v),'mean':statistics.mean(v),'median':statistics.median(v),'max':max(v)}
 try:
-    assert digest(SOURCE/'tests/hardware/run_ep16_first_hop.py')=='243a1f9cc38055ff244a1d1f58bd80572eaf35ec3a4707b4782fbf707444328f'
-    assert digest(SOURCE/'tests/hardware/ep16_first_hop.cpp')=='97fd012f21334671724a274029db41ebfbcf85bf3bc3311f9002d6690bf5bdf3'
+    bindings={
+        'tests/hardware/run_ep16_first_hop.py':('4098a4abaa858c32b9a906e9d382019cb5cd29953fbe661142be71d83cd1289f','243a1f9cc38055ff244a1d1f58bd80572eaf35ec3a4707b4782fbf707444328f'),
+        'tests/hardware/ep16_first_hop.cpp':('68223e1b72f9bdcabee70e12b6fbfb82303d87944b644a01fb4c00884f9235b8','97fd012f21334671724a274029db41ebfbcf85bf3bc3311f9002d6690bf5bdf3')}
+    result['source_bindings']=[]
+    for name,(expected_raw,expected_lf) in bindings.items():
+        raw=(SOURCE/name).read_bytes();actual=hashlib.sha256(raw).hexdigest()
+        assert actual==expected_raw,'source raw hash mismatch: '+name
+        assert hashlib.sha256(raw.replace(bytes([13,10]),bytes([10]))).hexdigest()==expected_lf,'source LF hash mismatch: '+name
+        result['source_bindings'].append({'file':name,'raw_sha256':actual,'lf_sha256':expected_lf,'crlf_count':raw.count(bytes([13,10]))})
     prior=json.loads((PREVIOUS/'receipt.json').read_bytes())
     for name,sha in prior['binaries'].items():assert digest(BUILD/name)==sha,'binary changed: '+name
-    assert prior['dependencies']['urma_install']==str(URMA)
+    assert prior['dependencies']['urma_install']==str(URMA),'URMA install mismatch'
     raw=ROUTE.read_bytes()
-    assert hashlib.sha256(raw).hexdigest()=='07013a0da7c743dce5110e62a0e96ec4a6c386d89a90901289e17ea39bcd3068'
+    assert hashlib.sha256(raw).hexdigest()=='07013a0da7c743dce5110e62a0e96ec4a6c386d89a90901289e17ea39bcd3068','RootInfo hash mismatch'
     copy=BASE/'rootinfo.json';copy.write_bytes(raw)
     result['rootinfo_sha256']=digest(copy)
     result['binaries']=prior['binaries']
