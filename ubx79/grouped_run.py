@@ -122,6 +122,7 @@ def main():
     runtime_logs=MATRIX/'runtime-logs'; runtime_logs.mkdir(exist_ok=True)
     env.update(ASCEND_SLOG_PRINT_TO_STDOUT='1',ASCEND_GLOBAL_LOG_LEVEL='3',ASCEND_PROCESS_LOG_PATH=str(runtime_logs))
     phase_start=time.monotonic()
+    new_cases=0
     print(json.dumps({'phase':selected,'revision':REVISION,'matrix':str(MATRIX),'rootinfo':str(rootinfo)}),flush=True)
     for index,(group,tokens) in enumerate((g,t) for g in [1,4,8,16] for t in [8,16,32]):
         case=MATRIX/selected/('wqe'+str(group))/('tokens'+str(tokens))
@@ -175,12 +176,16 @@ def main():
         result=analyze(base/selected/('tokens'+str(tokens)),selected,tokens,group)
         (case/'result.json').write_text(json.dumps(result,indent=2))
         print(json.dumps(result),flush=True)
+        # 共享服务器曾中断长 SSH 批次；每次只完成一个新档位，下一请求从断点继续。
+        new_cases+=1
+        break
     results=[load_result(MATRIX/path/('wqe'+str(group))/('tokens'+str(tokens))) for path in PATHS for group in [1,4,8,16] for tokens in [8,16,32]]
     passed=[v for v in results if v is not None]
     (MATRIX/'verified-results.json').write_text(json.dumps(passed,indent=2))
-    assert len([v for v in passed if v['path']==selected])==12
+    assert new_cases==1,'This execution must complete exactly one pending case'
+    phase_count=len([v for v in passed if v['path']==selected])
     phase_state.write_text(json.dumps({'pid':os.getpid(),'state':'EXITED','exit_code':0,'phase':selected,'time':time.time()}))
-    print(json.dumps({'phase_passed':selected,'passed_cases':len(passed),'expected_total':24,'result_file':str(MATRIX/'verified-results.json')}),flush=True)
+    print(json.dumps({'phase':selected,'phase_passed':phase_count==12,'phase_completed_cases':phase_count,'cases_completed_this_execution':new_cases,'passed_cases':len(passed),'expected_total':24,'result_file':str(MATRIX/'verified-results.json')}),flush=True)
 
 if __name__=='__main__': main()
 '''
