@@ -7,6 +7,8 @@ import subprocess
 import time
 
 JOB = '7fbb3c25-9e50-4d3d-bed9-3e20cdfb7923'
+GATEWAY = 'csbjupyter.siye.cn-north-12g.console-his.huaweicloud.com'
+GATEWAY_PORT = 31811
 REV = '51211142d65f01b90167d3eb0ffc32d264b6f701'
 WORKERS = [('10.129.108.192', 30062), ('10.129.107.164', 30106),
            ('10.129.111.95', 30107), ('10.129.111.111', 30108),
@@ -43,7 +45,7 @@ def remote_python(worker, code, timeout):
                 'root@'+ip,'python3 -']
     return subprocess.run(argv,input=body,capture_output=True,text=True,timeout=timeout)
 
-def main():
+def main_remote():
     assert os.environ.get('MA_JOB_NAME') == 'ma-job-' + JOB
     root = Path(RUN)
     root.mkdir(parents=True, exist_ok=True)
@@ -120,6 +122,29 @@ assert p.returncode==0
     print(json.dumps(report,separators=(',',':')))
     assert report['status']=='PASS'
 
+def main():
+    # Git EXEC starts in the green Windows session, outside ModelArts. Re-enter
+    # the operator-provided job gateway before touching any job state.
+    ssh = Path(os.environ.get('SystemRoot', 'C:/Windows')) / 'System32/OpenSSH/ssh.exe'
+    profile = Path(os.environ.get('USERPROFILE', 'C:/Users/d00943142'))
+    key = next((p for p in (profile / '.ssh/public_huabei3_fp8.pem',
+                            profile / '.ssh/public_huabei3_fp8') if p.is_file()), None)
+    assert ssh.is_file() and key is not None, 'OpenSSH or operator key unavailable'
+    source = Path(__file__).read_text(encoding='utf-8')
+    argv = [str(ssh), '-T', '-o', 'BatchMode=yes', '-o', 'IdentitiesOnly=yes',
+            '-o', 'ConnectTimeout=10', '-o', 'ConnectionAttempts=1',
+            '-o', 'ServerAliveInterval=10', '-o', 'ServerAliveCountMax=3',
+            '-o', 'StrictHostKeyChecking=accept-new', '-i', str(key),
+            '-p', str(GATEWAY_PORT), 'root@' + GATEWAY, 'env',
+            'EP64_REMOTE=1', 'python3', '-']
+    p = subprocess.run(argv, input=source, capture_output=True, text=True, timeout=1900)
+    print(p.stdout, end='')
+    if p.returncode != 0 and p.stderr:
+        print(p.stderr[-2000:], file=__import__('sys').stderr)
+    raise SystemExit(p.returncode)
+
 if __name__=='__main__':
-    # Constants used by the injected snippets.
-    main()
+    if os.environ.get('EP64_REMOTE') == '1':
+        main_remote()
+    else:
+        main()
