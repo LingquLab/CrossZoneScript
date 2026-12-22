@@ -36,7 +36,9 @@ runtime={'hccp_runtime':str(hccp/'libra.so'),'sha256':hashlib.sha256((hccp/'libr
 (output/'runtime-selection.json').write_text(json.dumps(runtime,indent=2))
 print(json.dumps(runtime),flush=True)
 # 复用已去重的权威 EID 清单；只复制配置，不改变 EID、端口及其索引。
-rootinfo_source=pathlib.Path('/root/ubx-ep16-urma-79-topology/same_zone_across_4p-rootinfo.json')
+fresh_manifest=json.loads((root/'fresh-rootinfo-latest.json').read_text())
+assert fresh_manifest['hardware_verified'],'Fresh RootInfo has not been hardware-verified'
+rootinfo_source=pathlib.Path(fresh_manifest['rootinfo'])
 rootinfo_document=json.loads(rootinfo_source.read_text())
 eid_counts=[]
 for rank in rootinfo_document['rank_list']:
@@ -57,7 +59,7 @@ assert len(set(eid_counts))==1 and len(eid_counts)==16,'Inconsistent RootInfo de
 rootinfo_checked=output/'rootinfo.json'
 rootinfo_checked.write_bytes(rootinfo_source.read_bytes())
 print(json.dumps({'validated_rootinfo':str(rootinfo_checked),'source':str(rootinfo_source),'devices':len(eid_counts),'eids_per_device':eid_counts[0],'sha256':hashlib.sha256(rootinfo_checked.read_bytes()).hexdigest()}),flush=True)
-configurations=[('within_4p',[0,1,2,3],'topology',str(rootinfo_checked),23800),('same_zone_across_4p',[0,4,8,12],'port_count:4',str(rootinfo_checked),24800)]
+configurations=[('same_zone_across_4p',[0,4,8,12],'port_count:4',str(rootinfo_checked),24800)]
 def stats(values):
  return {'min':min(values),'mean':statistics.mean(values),'median':statistics.median(values),'max':max(values)}
 def analyze(base,path,devices,tokens):
@@ -92,7 +94,15 @@ def analyze(base,path,devices,tokens):
  result={'path':path,'tokens_per_peer':tokens,'token_bytes':4096,'warmup':10,'measured':50,'devices':devices,'bytes_per_rank':bytes_per_rank,'total_send_bytes':total_bytes,'system_duration_us':stats(windows),'system_send_GBps':stats(system_bandwidth),'start_skew_us':stats(skews),'per_rank':rank_results,'payload_verified':True,'worker_exit_checked':True,'directory':str(directory),'timing_window':'calibrated earliest issue_begin through latest drain_end; payload TX counted once','revision':revision}
  (directory/'common-window-summary.json').write_text(json.dumps(result,indent=2))
  return result
-results=[]
+# 仅补测未通过的跨 4P；此前组内三档的完整校验结果按原样保留。
+previous=root/'test-20261222T153559/verified-results.json'
+results=json.loads(previous.read_text())
+assert len(results)==3 and {v['tokens_per_peer'] for v in results}=={8,16,32}
+assert all(v['path']=='within_4p' and v['revision']==revision and v['payload_verified'] and v['worker_exit_checked'] and v['warmup']==10 and v['measured']==50 for v in results)
+for result in results:
+ result['retained_from_previous_verified_run']=True
+ result['rootinfo_backup']=str(pathlib.Path(fresh_manifest['backup'])/'previous-test-rootinfo.json')
+print(json.dumps({'retained_verified_cases':[{'path':v['path'],'tokens':v['tokens_per_peer'],'directory':v['directory']} for v in results]}),flush=True)
 for path,devices,route,rootinfo,port in configurations:
  occupants={}
  for device in devices:
