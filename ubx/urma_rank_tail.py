@@ -11,7 +11,7 @@ for root in roots:
  except:continue
  if d.get('revision')!='74a12b68dd199f8116328608b641586f61231299':continue
  out={'root':str(root),'phase':d.get('phase'),'occupancy_after':d.get('occupancy_after'),'logs':{}}
- for p in sorted(root.glob('results/*-run/*/rank*.log')):
+ for p in sorted(root.glob('results/**/*/rank*.log')):
   out['logs'][str(p.relative_to(root))]=p.read_text(errors='replace').splitlines()[-12:]
  print(json.dumps(out,separators=(',',':')));break
 PY2'''
