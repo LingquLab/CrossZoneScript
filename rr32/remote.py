@@ -6,6 +6,7 @@ import json
 import os
 import pathlib
 import re
+import runpy
 import shutil
 import socket
 import subprocess
@@ -153,6 +154,38 @@ def main(config, assets):
         return
     assert p.is_dir()
     assert all(sha(p / n) == h for n, h in EXPECTED.items())
+    if phase == 'update_runner':
+        assert not list(p.glob('*.exit.json')), 'Do not update runner after device work'
+        proof = json.loads((p / 'execution-provenance.json').read_text())
+        assert all(sha(p / n) == h for n, h in proof['files'].items())
+        old_gate = p / 'warm1-main4-rep1.before-npu.log'
+        retained_gate = p / 'gate110-original.before-npu.log'
+        assert sha(old_gate) == '40a9807956b0ef46d2a641398898f6e9fe90927945908dc47237ff49383be0f4'
+        if not retained_gate.exists():
+            shutil.copy2(old_gate, retained_gate)
+        for n in ('runner.py', 'remote.py', 'README.md'):
+            backup = p / (n + '.before-inventory-update')
+            if not backup.exists():
+                shutil.copy2(p / n, backup)
+            data = base64.b64decode(assets[n]['data'])
+            assert hashlib.sha256(data).hexdigest() == assets[n]['sha256']
+            (p / n).write_bytes(data)
+        manifest = json.loads((p / 'input-manifest.json').read_text())
+        manifest.update({n: assets[n]['sha256'] for n in ('runner.py', 'remote.py', 'README.md')})
+        save(p / 'input-manifest.json', manifest)
+        for n in ('runner.py', 'remote.py', 'README.md', 'input-manifest.json'):
+            proof['files'][n] = sha(p / n)
+        save(p / 'execution-provenance.json', proof)
+        (p / 'provenance.sha256').write_text(''.join(h + '  ' + str(p / n) + '\n'
+                                                  for n, h in proof['files'].items()))
+        parsed = runpy.run_path(str(p / 'runner.py'))['inventory'](retained_gate.read_text(), 0)
+        assert parsed['idle_devices'] == [] and all(x['state'] == 'busy' for x in parsed['cards'])
+        assert parsed['cards'][1]['processes'][0]['pid'] == 2783591
+        print(json.dumps({'runner_inventory_updated': True, 'retained_gate110_sha256': sha(retained_gate),
+            'saved_gate110_recheck': parsed, 'artifact_sha256_unchanged':
+            {n: sha(p / n) for n in ('host', 'kernel.bin')}, 'no_recompile': True,
+            'no_device_work_launched': True, 'provenance_sha256': sha(p / 'execution-provenance.json')}), flush=True)
+        return
     if phase == 'build':
         assert not list(p.glob('*.exit.json')), 'Do not rebuild after device work'
         for n in ('host.cpp', 'runner.py', 'remote.py'):
