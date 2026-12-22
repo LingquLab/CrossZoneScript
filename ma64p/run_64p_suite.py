@@ -36,7 +36,7 @@ def exec_w0(cmd, timeout=60):
         return rc, out[-2000:], err[-1000:]
 
 NODE_RANK_SNIPPET = """
-IPS=$(ip -4 -o addr show | awk '{print $4}' | cut -d/ -f1)
+IPS=$(ip -4 -o addr show | awk '{print $4}' | cut -d/ -f1 | tr '\n' ' ')
 NODE_RANK=-1
 case " $IPS " in
   *" 10.129.108.192 "*) NODE_RANK=0 ;;
