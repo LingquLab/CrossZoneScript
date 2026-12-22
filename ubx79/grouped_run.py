@@ -169,8 +169,19 @@ def main():
                         'root@90.90.93.79', 'python3 -u ' + shlex.quote(remote + '/grouped_run.py')],
                        capture_output=True, text=True, timeout=920)
     (STAGE / 'grouped-run-output.log').write_text(p.stdout + p.stderr, encoding='utf-8')
-    assert len(p.stdout.encode()) < 24500, 'Use saved-evidence summary; output exceeds return budget'
-    print(p.stdout)
+    # 完整单卡统计保留在绿区结果文件；跨区仅返回矩阵统计，限制 envelope 转义后的体积。
+    lines = []
+    for line in p.stdout.splitlines():
+        try:
+            value = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(value, dict) and 'tokens_per_wqe' in value and 'system_send_GBps' in value:
+            value = {key: item for key, item in value.items() if key not in ('per_rank', 'directory')}
+        lines.append(json.dumps(value))
+    compact = '\n'.join(lines)
+    assert len(compact.encode()) < 24000, 'Use saved-evidence summary; output exceeds return budget'
+    print(compact)
     if p.returncode:
         sys.stderr.write(p.stderr[-2400:])
     raise SystemExit(p.returncode)
