@@ -3,14 +3,17 @@ import json
 import subprocess
 import tempfile
 import shlex
+import argparse
 from pathlib import Path
 
 REMOTE = r'''
-import hashlib,json,os,re,signal,statistics,subprocess,sys,tempfile
+import hashlib,json,os,re,signal,statistics,subprocess,sys,tempfile,time
 from pathlib import Path
 from decimal import localcontext
 BASE=Path(sys.argv[1])
 assert BASE.is_dir() and BASE.name.startswith('urma-rootinfo79-')
+MODE=sys.argv[2]
+assert MODE in ('within_4p','same_zone_across_4p')
 PREVIOUS=Path('/root/urma-bandwidth79-qRT7tD')
 SOURCE=PREVIOUS/'source/dispatch/dispatch-release'
 BUILD=PREVIOUS/'build'
@@ -19,12 +22,19 @@ CLOCK=Path('/root/ubx-replicate4-rdma-two-groups-bs32-bc995a1-ab-188-79/clock-in
 ROUTE=Path('/root/ubx-ep16-urma-79-topology/same_zone_across_4p-rootinfo.json')
 result={'directory':str(BASE),'revision':'74a12b68dd199f8116328608b641586f61231299',
         'phase':'preflight','passed':False,'workload_launched':False,'cases':[],
-        'controller_pid':os.getpid()}
+        'controller_pid':os.getpid(),'selected_path':MODE}
 def checkpoint():
     temp=BASE/'receipt.next.json'
     temp.write_text(json.dumps(result,indent=2))
     temp.replace(BASE/'receipt.json')
 checkpoint()
+def stopped(signum,frame):
+    result['termination_signal']=signum
+    result['termination_unix']=time.time()
+    checkpoint()
+    raise RuntimeError('controller received signal '+str(signum))
+signal.signal(signal.SIGTERM,stopped)
+signal.signal(signal.SIGHUP,stopped)
 def digest(p):return hashlib.sha256(p.read_bytes()).hexdigest()
 def occupancy():
     busy=[]
@@ -65,6 +75,7 @@ try:
     import run_ep16_first_hop as runner
     from clock_results import correct
     for path,devices,route in [('within_4p',[0,1,2,3],'topology'),('same_zone_across_4p',[0,4,8,12],'port_count:4')]:
+        if path!=MODE:continue
         result['phase']=path
         checkpoint()
         assert not occupancy(),'occupancy changed before path launch'
@@ -84,12 +95,26 @@ try:
             p=subprocess.Popen(cmd,env=env,stdout=stream,stderr=subprocess.STDOUT,start_new_session=True)
             result['active_launcher_pid']=p.pid
             checkpoint()
-            try:code=p.wait(timeout=1000)
-            except subprocess.TimeoutExpired:
-                os.killpg(p.pid,signal.SIGTERM)
+            deadline=time.monotonic()+1000
+            try:
+                while True:
+                    try:
+                        code=p.wait(timeout=10)
+                        break
+                    except subprocess.TimeoutExpired:
+                        result['last_heartbeat_unix']=time.time()
+                        checkpoint()
+                        print(json.dumps({'heartbeat':True,'path':path,'directory':str(BASE)}),flush=True)
+                        if time.monotonic()>=deadline:raise RuntimeError('path execution timed out')
+            except BaseException:
+                try:os.killpg(p.pid,signal.SIGTERM)
+                except ProcessLookupError:pass
                 try:p.wait(timeout=5)
-                except subprocess.TimeoutExpired:os.killpg(p.pid,signal.SIGKILL);p.wait(timeout=5)
-                raise RuntimeError('path execution timed out')
+                except subprocess.TimeoutExpired:
+                    try:os.killpg(p.pid,signal.SIGKILL)
+                    except ProcessLookupError:pass
+                    p.wait(timeout=5)
+                raise
             if code:
                 try:os.killpg(p.pid,signal.SIGTERM)
                 except ProcessLookupError:pass
@@ -134,6 +159,10 @@ if len(report.encode())>20000:
 print(report)
 raise SystemExit(0 if result['passed'] else 1)
 '''
+parser=argparse.ArgumentParser()
+parser.add_argument('--args-file',type=Path,required=True)
+mode=json.loads(parser.parse_args().args_file.read_text())['path']
+assert mode in ('within_4p','same_zone_across_4p')
 host='root@90.90.93.79'
 opts=['-o','BatchMode=yes','-o','ConnectTimeout=10','-o','ServerAliveInterval=10']
 work=Path(tempfile.mkdtemp(prefix='urma-resume-green-'))
@@ -148,11 +177,11 @@ try:
     report['directory']=directory
     p=subprocess.run(['scp',*opts,str(script),host+':'+directory+'/remote_resume.py'],capture_output=True,text=True,timeout=60)
     assert p.returncode==0,'script upload failed: '+p.stderr[-300:]
-    command='source /usr/local/Ascend/cann-9.3.0/set_env.sh >/dev/null 2>&1; python3 '+directory+'/remote_resume.py '+directory
+    command='source /usr/local/Ascend/cann-9.3.0/set_env.sh >/dev/null 2>&1; python3 '+directory+'/remote_resume.py '+directory+' '+mode
     p=subprocess.run(['ssh',*opts,host,'bash -lc '+shlex.quote(command)],capture_output=True,timeout=2300)
     (work/'ssh.stdout').write_bytes(p.stdout);(work/'ssh.stderr').write_bytes(p.stderr)
     exit_code=p.returncode
-    try:report=json.loads(p.stdout)
+    try:report=json.loads(p.stdout.decode().splitlines()[-1])
     except Exception:
         report.update(stage='ssh_or_output',ssh_exit=p.returncode,ssh_error=p.stderr.decode(errors='replace')[-600:])
 except Exception as exc:
