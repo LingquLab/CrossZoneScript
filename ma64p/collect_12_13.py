@@ -141,7 +141,8 @@ with tarfile.open(tar_path, "w:xz") as tf:
             if os.path.isfile(fp): tf.add(fp, arcname=f"{{c}}/{{fn}}")
 out["tar_bytes"] = os.path.getsize(tar_path)
 print("OUT_JSON=" + json.dumps(out))
-RPY"""
+RPY
+true"""
 
 rc, so, se = exec_w0(remote_py, timeout=90)
 res = {"rc": rc, "se_tail": se[-400:] if rc != 0 else ""}
