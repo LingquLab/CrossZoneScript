@@ -61,23 +61,27 @@ report = {
     "archived": None,
 }
 
-# 1. Upload patch
-parent_td = tempfile.mkdtemp(prefix="ma_up_")
-try:
-    patch_dir = os.path.join(parent_td, "patch-opt4b")
-    os.makedirs(patch_dir, exist_ok=True)
-    shutil.copy2(PATCH, os.path.join(patch_dir, "our_opt4b.patch"))
-    urc, uout, uerr = run_ma(["upload", "--input", JOB, "--src", patch_dir, "--kind", "repo", "--user", USER, "--json"], timeout=90)
-    report["patch_upload"] = {"rc": urc, "ok": (urc == 0), "tail": uout[-300:], "err": uerr[-300:] if urc != 0 else ""}
-finally:
-    shutil.rmtree(parent_td, ignore_errors=True)
+# 1. Skip patch/build if DeepGEMM-Ascend-opt4b/.build/pooled_full5 is already built
+chk_rc, chk_out, _ = exec_w0(f"test -x {DST_REPO}/.build/pooled_full5/full5_distributed_host && echo READY || echo NEED_BUILD", timeout=30)
+if "READY" in chk_out:
+    report["patch_upload"] = {"rc": 0, "ok": True, "reused": True}
+    report["build"] = {"rc": 0, "ok": True, "reused": True}
+else:
+    parent_td = tempfile.mkdtemp(prefix="ma_up_")
+    try:
+        patch_dir = os.path.join(parent_td, "patch-opt4b")
+        os.makedirs(patch_dir, exist_ok=True)
+        shutil.copy2(PATCH, os.path.join(patch_dir, "our_opt4b.patch"))
+        urc, uout, uerr = run_ma(["upload", "--input", JOB, "--src", patch_dir, "--kind", "repo", "--user", USER, "--json"], timeout=90)
+        report["patch_upload"] = {"rc": urc, "ok": (urc == 0), "tail": uout[-300:], "err": uerr[-300:] if urc != 0 else ""}
+    finally:
+        shutil.rmtree(parent_td, ignore_errors=True)
 
-if not report["patch_upload"]["ok"]:
-    print(json.dumps(report, ensure_ascii=False))
-    sys.exit(0)
+    if not report["patch_upload"]["ok"]:
+        print(json.dumps(report, ensure_ascii=False))
+        sys.exit(0)
 
-# 2. Build on worker-0
-build_cmd = f"""set -eo pipefail
+    build_cmd = f"""set -eo pipefail
 TMP_REPO="{DST_REPO}.staging.$$"
 LOCAL_BUILD="{LOCAL_TMP}/build/pooled_full5_opt4b"
 PATCH_FILE="/mnt/sfsturbo/tilexr/workspaces/{USER}/repos/patch-opt4b/our_opt4b.patch"
@@ -104,16 +108,16 @@ for f in full5_distributed.o full5_distributed_profiled.o full5_distributed_host
 done
 echo "BUILD_OPT4B_OK"
 """
-b_rc, b_out, b_err = exec_w0(build_cmd, timeout=300)
-report["build"] = {
-    "rc": b_rc,
-    "ok": ("BUILD_OPT4B_OK" in b_out),
-    "tail": b_out[-1000:],
-    "err": b_err[-600:] if "BUILD_OPT4B_OK" not in b_out else "",
-}
-if not report["build"]["ok"]:
-    print(json.dumps(report, ensure_ascii=False))
-    sys.exit(0)
+    b_rc, b_out, b_err = exec_w0(build_cmd, timeout=300)
+    report["build"] = {
+        "rc": b_rc,
+        "ok": ("BUILD_OPT4B_OK" in b_out),
+        "tail": b_out[-1000:],
+        "err": b_err[-600:] if "BUILD_OPT4B_OK" not in b_out else "",
+    }
+    if not report["build"]["ok"]:
+        print(json.dumps(report, ensure_ascii=False))
+        sys.exit(0)
 
 NODE_RANK_SNIPPET = """IPS=$(ip -4 -o addr show | awk '{print $4}' | cut -d/ -f1 | tr '\\n' ' ')
 NODE_RANK=-1
@@ -132,9 +136,10 @@ if [ "$NODE_RANK" -lt 0 ]; then echo "UNKNOWN_NODE_IP"; exit 2; fi"""
 try:
     stop_cmd = (
         f"set +e; ls -la {DST_REPO}/.build/pooled_full5 >/dev/null 2>&1; "
-        "pkill -f 'synthetic-training-20261221T022447Z/train.py' 2>/dev/null || true; "
+        "pkill -f '[s]ynthetic-training-20261221T022447Z/train.py' 2>/dev/null || true; "
         "sleep 2; "
-        "pkill -9 -f 'synthetic-training-20261221T022447Z/train.py' 2>/dev/null || true; "
+        "pkill -9 -f '[s]ynthetic-training-20261221T022447Z/train.py' 2>/dev/null || true; "
+        "sleep 2; "
         "echo STOPPED"
     )
     exec_all(stop_cmd, timeout=45)
@@ -177,12 +182,14 @@ finally:
     restart_cmd = (
         "set +e; "
         "cd /home/ma-user/modelarts/user-job-dir/clock/synthetic-training-20261221T022447Z 2>/dev/null || exit 0; "
-        "for d in 0 1 2 3 4 5 6 7; do "
-        "  nohup /home/ma-user/anaconda3/envs/PyTorch-2.10.0/bin/python3 "
-        "  /home/ma-user/modelarts/user-job-dir/clock/synthetic-training-20261221T022447Z/train.py $d 43200 "
-        "  >> /home/ma-user/modelarts/user-job-dir/clock/synthetic-training-20261221T022447Z/rank${d}.log 2>&1 < /dev/null & "
-        "done; "
-        "sleep 1; pgrep -fc 'synthetic-training-20261221T022447Z/train.py'"
+        "if [ \"$(pgrep -fc '[s]ynthetic-training-20261221T022447Z/train.py')\" -lt 8 ]; then "
+        "  for d in 0 1 2 3 4 5 6 7; do "
+        "    nohup /home/ma-user/anaconda3/envs/PyTorch-2.10.0/bin/python3 "
+        "    /home/ma-user/modelarts/user-job-dir/clock/synthetic-training-20261221T022447Z/train.py $d 43200 "
+        "    >> /home/ma-user/modelarts/user-job-dir/clock/synthetic-training-20261221T022447Z/rank${d}.log 2>&1 < /dev/null & "
+        "  done; "
+        "fi; "
+        "sleep 1; pgrep -fc '[s]ynthetic-training-20261221T022447Z/train.py'"
     )
     _, j, _ = exec_all(restart_cmd, timeout=45)
     report["restarted_keepalive"] = {w["name"]: w.get("stdout", "").strip() for w in j.get("workers", [])}
