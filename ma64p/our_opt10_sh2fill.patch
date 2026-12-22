@@ -1,0 +1,29 @@
+diff --git a/deep_gemm/include/deep_gemm/megamoe_pooled/gmm/gmm_scheduler.hpp b/deep_gemm/include/deep_gemm/megamoe_pooled/gmm/gmm_scheduler.hpp
+index d39448f..d33688d 100644
+--- a/deep_gemm/include/deep_gemm/megamoe_pooled/gmm/gmm_scheduler.hpp
++++ b/deep_gemm/include/deep_gemm/megamoe_pooled/gmm/gmm_scheduler.hpp
+@@ -1049,10 +1049,11 @@ public:
+         }
+ 
+         // Priority 4 (multi-worker): Routed-first Shared GMM2 full-wave fill-in.
+-        // Whenever no Routed work is queued (startup 90..120 us, Dispatch gaps, or wave switches),
+-        // launch up to 1 full AIC wave (ceil(num_workers/O) = 4 blocks = 40 tiles) of Shared GMM2;
+-        // once all Routed GMM2 blocks have been dispatched, drain all remaining Shared GMM2 at tail
+-        // to overlap Combine's final network transfer + Reduce.
++        // Priority 2/3 always stages ready Routed blocks FIRST; whenever the ring still has
++        // fewer than 1 full AIC wave (shared_cap = ceil(num_workers/O) = 4 blocks) unclaimed
++        // (e.g. startup 90..200 us when Pool D delivers only 1-2 Routed blocks at a time),
++        // immediately fill the remaining idle AICs with ready Shared GMM2 instead of stalling
++        // in WaitW2 or exiling the last Shared block to the end of the epoch.
+         if (cfg.shape.num_shared_experts != 0u && !shared_gmm2_p1 && hdr->ready_gmm2_count != 0u) {
+             bool all_routed_gmm2_dispatched = (hdr->unknown_experts == 0u);
+             if (all_routed_gmm2_dispatched) {
+@@ -1065,7 +1066,7 @@ public:
+             }
+             const uint32_t shared_gmm2_wave = (O != 0u) ? ((hdr->num_workers + O - 1u) / O) : 1u;
+             const uint32_t shared_cap = all_routed_gmm2_dispatched ? B : shared_gmm2_wave;
+-            if (all_routed_gmm2_dispatched || (routed_queued == 0u && unclaimed_all < shared_cap)) {
++            if (all_routed_gmm2_dispatched || unclaimed_all < shared_cap) {
+                 for (uint32_t s = 0u; s < B && hdr->ready_gmm2_count != 0u &&
+                                       (all_routed_gmm2_dispatched || unclaimed_all < shared_cap); ++s) {
+                     auto& bt = blocks[s];
