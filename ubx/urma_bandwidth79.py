@@ -10,6 +10,6 @@ try:
  opts=['-o','BatchMode=yes','-o','ConnectTimeout=10','-o','ServerAliveInterval=10'];host='root@90.90.93.79'
  directory=subprocess.check_output(['ssh',*opts,host,'mktemp -d /root/urma-bandwidth79-XXXXXX'],text=True).strip();assert directory.startswith('/root/urma-bandwidth79-')
  for path in [archive,script]:subprocess.run(['scp',*opts,str(path),host+':'+directory+'/'+path.name],check=True,capture_output=True)
- cmd=['ssh',*opts,host,"bash -lc 'source /usr/local/Ascend/cann-9.3.0/set_env.sh >/dev/null 2>&1; python3 "+directory+"/remote.py'" ]
+ cmd=['ssh',*opts,host,"bash -lc 'source /usr/local/Ascend/cann-9.3.0/set_env.sh >/dev/null 2>&1; python3 "+directory+"/remote.py "+directory+"'"]
  p=subprocess.run(cmd,capture_output=True,timeout=3300);out=p.stdout.decode(errors='replace').splitlines();print(out[-1] if out else json.dumps({'passed':False,'ssh_exit':p.returncode}));raise SystemExit(0 if p.returncode==0 else 1)
 except Exception as exc:print(json.dumps({'passed':False,'phase':'green-prepare','error':type(exc).__name__+':'+str(exc)}));raise SystemExit(1)
