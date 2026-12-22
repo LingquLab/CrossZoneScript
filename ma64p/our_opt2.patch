@@ -1,0 +1,203 @@
+diff --git a/deep_gemm/include/deep_gemm/megamoe_pooled/gmm/gmm_kernel.hpp b/deep_gemm/include/deep_gemm/megamoe_pooled/gmm/gmm_kernel.hpp
+index f4c4eff..9bc10c8 100644
+--- a/deep_gemm/include/deep_gemm/megamoe_pooled/gmm/gmm_kernel.hpp
++++ b/deep_gemm/include/deep_gemm/megamoe_pooled/gmm/gmm_kernel.hpp
+@@ -189,6 +189,19 @@ private:
+         event_t evt = static_cast<event_t>(0);
+     };
+ 
++    struct ShapeCache {
++        bool valid = false;
++        uint32_t H = 0u;
++        uint32_t H_sf = 0u;
++        uint32_t I = 0u;
++        uint32_t F = 0u;
++        uint32_t Jmax = 0u;
++        uint32_t Amax = 0u;
++        uint32_t A_routed = 0u;
++        uint32_t A_shared = 0u;
++        uint32_t O = 0u;
++    };
++
+     GmmTrace<kEnableTrace> trace_;
+     uint32_t l1_stage_idx_ = 0u;
+     uint32_t sf_stage_idx_ = 0u;
+@@ -197,6 +210,7 @@ private:
+     bool wait_before_l0a_load_ = true;
+     uint32_t fix_evt_toggle_ = 0u;
+     PendingFix pending_fix_{};
++    ShapeCache shape_cache_{};
+ 
+     __aicore__ inline event_t next_fix_event() {
+         const event_t ev = static_cast<event_t>(fix_evt_toggle_);
+@@ -262,14 +276,27 @@ public:
+             flush_pending();
+         }
+ 
+-        const uint32_t H = cfg.shape.hidden;
+-        const uint32_t I = cfg.shape.intermediate_hidden;
+-        const uint32_t F = cfg.shape.num_shared_experts;
+-        const uint32_t Jmax = cfg.shape.j_max();
+-        const uint32_t Amax = cfg.shape.a_max();
+-        const uint32_t A_routed = cfg.shape.a_routed();
+-        const uint32_t A_shared = cfg.shape.a_shared();
+-        const uint32_t O = cfg.shape.num_z_slices();
++        if (!shape_cache_.valid) {
++            shape_cache_.H = cfg.shape.hidden;
++            shape_cache_.H_sf = cfg.shape.hidden / MX_SF_DIVISOR;
++            shape_cache_.I = cfg.shape.intermediate_hidden;
++            shape_cache_.F = cfg.shape.num_shared_experts;
++            shape_cache_.Jmax = cfg.shape.j_max();
++            shape_cache_.Amax = cfg.shape.a_max();
++            shape_cache_.A_routed = cfg.shape.a_routed();
++            shape_cache_.A_shared = cfg.shape.a_shared();
++            shape_cache_.O = cfg.shape.num_z_slices();
++            shape_cache_.valid = true;
++        }
++        const uint32_t H = shape_cache_.H;
++        const uint32_t H_sf = shape_cache_.H_sf;
++        const uint32_t I = shape_cache_.I;
++        const uint32_t F = shape_cache_.F;
++        const uint32_t Jmax = shape_cache_.Jmax;
++        const uint32_t Amax = shape_cache_.Amax;
++        const uint32_t A_routed = shape_cache_.A_routed;
++        const uint32_t A_shared = shape_cache_.A_shared;
++        const uint32_t O = shape_cache_.O;
+ 
+         const uint32_t num_k = is_linear1 ? H : (is_shared ? (F * I) : I);
+         const uint32_t num_sf_pairs = num_k / MX_SF_DIVISOR;
+@@ -287,7 +314,7 @@ public:
+                 x_base = reinterpret_cast<const __gm__ uint8_t*>(static_cast<uintptr_t>(cfg.input_x)) +
+                          static_cast<uint64_t>(task.first) * H;
+                 x_sf_base = reinterpret_cast<const __gm__ int16_t*>(static_cast<uintptr_t>(cfg.input_x_sf)) +
+-                            static_cast<uint64_t>(task.first) * (H / MX_SF_DIVISOR);
++                            static_cast<uint64_t>(task.first) * H_sf;
+             } else {
+                 x_base = region_ptr<const uint8_t>(cfg.workspace_base, cfg.regions.x1,
+                                                    x1_byte_offset(task.slot, 0u, 0u, H));
+@@ -295,7 +322,7 @@ public:
+                                                       sf1_elem_offset(task.slot, 0u, 0u, H) * sizeof(int16_t));
+             }
+             x_row_stride = H;
+-            x_sf_stride = H / MX_SF_DIVISOR;
++            x_sf_stride = H_sf;
+         } else {
+             // MM-003: X2 & SF2 always use physical stride Jmax even for routed blocks
+             x_base = region_ptr<const uint8_t>(cfg.workspace_base, cfg.regions.x2,
+@@ -381,6 +408,11 @@ public:
+ 
+         const uint64_t tile_t0 = trace_.now();
+         bool aborted_mid_tile = false;
++        // Early mid-tile Opt-4 flush: after issuing 3 K-blocks for GMM1 (~7.5 us MMA queued)
++        // or 2 K-blocks for GMM2 (~4.2 us MMA queued), the previous tile's ~3 us PIPE_FIX has
++        // already drained. Publishing GUReady/ZReady + done_tiles here preserves 100% FixSync
++        // overlap while waking SwiGLU and WFree ~15-25 us earlier than waiting until is_last_k.
++        const uint32_t early_flush_k = is_linear1 ? (2u * kBlockK) : kBlockK;
+ 
+         // Deterministic ascending K-block loop
+         for (uint32_t k_idx = 0u; k_idx < num_k; k_idx += kBlockK) {
+@@ -546,6 +578,9 @@ public:
+                 notify<PIPE_MTE1, PIPE_MTE2>(kSFEmpty, sf_stage_idx_);
+                 sf_stage_idx_ = (sf_stage_idx_ + 1u) % kNumSFStages;
+             }
++            if (pending_fix_.active && k_idx == early_flush_k) {
++                flush_pending();
++            }
+         }
+ 
+         // MM-002: Explicitly retire all PIPE_MTE2 GM reads before reporting completion
+diff --git a/deep_gemm/include/deep_gemm/megamoe_pooled/gmm/gmm_scheduler.hpp b/deep_gemm/include/deep_gemm/megamoe_pooled/gmm/gmm_scheduler.hpp
+index 5670be2..f456d1e 100644
+--- a/deep_gemm/include/deep_gemm/megamoe_pooled/gmm/gmm_scheduler.hpp
++++ b/deep_gemm/include/deep_gemm/megamoe_pooled/gmm/gmm_scheduler.hpp
+@@ -877,12 +877,24 @@ __aicore__ inline void run_gmm_worker(
+         }
+     };
+ 
++    bool has_cached_task = false;
++    GmmTask cached_task{};
++    uint32_t cached_job_idx = 0u;
++
+     // Claim one tile with two-pass Locality Domain affinity:
+     //   Pass 0: scan ONLY home domain across [dom_scan_head .. known_tail) with 4-way stagger
+     //           (avoids 32-way atomic stampede and keeps each domain on its own N512 weight half).
++    //           When >= 4 home jobs are queued, batch-claim 2 consecutive tiles per atomic to halve
++    //           global atomic contention while falling back to 1-tile claims at wave tails.
+     //   Pass 1: only if home domain has zero unclaimed tiles, steal from peer domain [scan_head .. known_tail).
+     // Fast-skip exhausted jobs with a SINGLE load32 >= kGmmClaimDoneSentinel (zero metadata loads).
+     auto try_claim_tile = [&](GmmTask& out_task, uint32_t& out_job_idx, bool is_w0_multi) __aicore__ -> bool {
++        if (has_cached_task) {
++            out_task = cached_task;
++            out_job_idx = cached_job_idx;
++            has_cached_task = false;
++            return true;
++        }
+         const uint32_t h_now = MemOps::load32(&hdr->job_head.value);
+         if (h_now > scan_head) {
+             scan_head = h_now;
+@@ -898,14 +910,16 @@ __aicore__ inline void run_gmm_worker(
+         }
+         if (scan_head >= known_tail) return false;
+ 
+-        auto try_job_dom = [&](uint32_t seq, uint32_t d) __aicore__ -> bool {
++        auto try_job_dom = [&](uint32_t seq, uint32_t d, bool allow_batch) __aicore__ -> bool {
+             const uint32_t idx = seq & kGmmJobRingMask;
+             auto* job = &hdr->jobs[idx];
+             __gm__ uint32_t* claim_ptr = (d == 0u) ? &job->claim_dom0.value : &job->claim_dom1.value;
+-            if (MemOps::load32(claim_ptr) >= kGmmClaimDoneSentinel) return false;
++            const uint32_t cur_claim = MemOps::load32(claim_ptr);
++            if (cur_claim >= kGmmClaimDoneSentinel) return false;
+             const GmmBlockJobMeta m = load_block_job_meta<MemOps>(job);
+             if (is_w0_multi && m.allow_w0 == 0u) return false;
+-            const uint32_t raw = MemOps::fetch_add32(claim_ptr, 1u);
++            const uint32_t batch_n = (allow_batch && (kGmmClaimDoneSentinel - cur_claim) >= 2u) ? 2u : 1u;
++            const uint32_t raw = MemOps::fetch_add32(claim_ptr, batch_n);
+             if (raw < kGmmClaimDoneSentinel) {
+                 const uint32_t dom_cnt = (d == 0u) ? m.split_n : (m.num_tiles - m.split_n);
+                 const uint32_t dom_base = (d == 0u) ? 0u : m.split_n;
+@@ -921,6 +935,12 @@ __aicore__ inline void run_gmm_worker(
+                 out_task.n_tile = tile_n;
+                 out_task.flags = m.flags;
+                 out_job_idx = idx;
++                if (batch_n == 2u && raw + 1u < kGmmClaimDoneSentinel) {
++                    cached_task = out_task;
++                    cached_task.n_tile = tile_n + 1u;
++                    cached_job_idx = idx;
++                    has_cached_task = true;
++                }
+                 return true;
+             }
+             return false;
+@@ -951,10 +971,11 @@ __aicore__ inline void run_gmm_worker(
+         for (uint32_t attempt = 0u; attempt < 2u; ++attempt) {
+             const uint32_t avail_home = known_tail - dom_scan_head;
+             if (avail_home > 0u) {
++                const bool allow_batch = (worker_id != 0u && !is_w0_multi && avail_home >= 4u);
+                 const uint32_t stagger = (avail_home >= 4u) ? (worker_id & 3u) : 0u;
+                 uint32_t seq = dom_scan_head + stagger;
+                 for (uint32_t off = 0u; off < avail_home; ++off) {
+-                    if (try_job_dom(seq, my_dom)) return true;
++                    if (try_job_dom(seq, my_dom, allow_batch)) return true;
+                     if (++seq == known_tail) seq = dom_scan_head;
+                 }
+                 if (!is_w0_multi) {
+@@ -979,7 +1000,7 @@ __aicore__ inline void run_gmm_worker(
+             }
+         }
+         for (uint32_t seq = scan_head; seq < known_tail; ++seq) {
+-            if (try_job_dom(seq, other_dom)) return true;
++            if (try_job_dom(seq, other_dom, false)) return true;
+             if (!is_w0_multi && seq == scan_head && seq < dom_scan_head) {
+                 ++scan_head;
+                 sync_cursor(false);
+@@ -1137,8 +1158,8 @@ __aicore__ inline void run_gmm_worker(
+         rec.n_tile = task.n_tile;
+         rec.err_code = static_cast<uint32_t>(ErrorCode::kOk);
+ 
+-        const bool stopped = (MemOps::load32(&hdr->pool_shutdown.value) == 2u) ||
+-                             (MemOps::load32(local_stop_sig) == cfg.epoch);
++        // Top of loop already verified pool_shutdown != 2u; avoid duplicate uncached GM load here.
++        const bool stopped = (MemOps::load32(local_stop_sig) == cfg.epoch);
+         if (!stopped) {
+             executor.execute(cfg, task, rec, [&]() __aicore__ -> bool {
+                 return MemOps::load32(&hdr->pool_shutdown.value) == 2u ||
