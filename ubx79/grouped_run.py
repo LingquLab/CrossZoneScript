@@ -40,6 +40,22 @@ def ensure_idle(devices):
         assert p.returncode==0 and 'No process in device' in p.stdout,'NPU still occupied: '+str(device)
     print(json.dumps({'occupancy_checked':devices,'terminated':{pid:v[0] for pid,v in found.items()}}),flush=True)
 
+def choose_port(preferred):
+    for base in [preferred]+list(range(30000,62000,160)):
+        probes=[]
+        try:
+            for candidate in range(base,base+120):
+                probe=socket.socket()
+                probes.append(probe)
+                probe.bind(('127.0.0.1',candidate))
+        except OSError:
+            continue
+        else:
+            return base
+        finally:
+            for probe in probes: probe.close()
+    raise RuntimeError('No free test port block found')
+
 def stats(values):
     return {'min':min(values),'mean':statistics.mean(values),'median':statistics.median(values),'max':max(values)}
 
@@ -109,6 +125,9 @@ def main():
     # 校准完成后、真正启动 worker 前再检查占用，避免其他任务在校准期间抢占卡。
     launcher=ROOT/'launch_grouped_case.py'
     launcher.write_text("import sys\nfrom grouped_run import ensure_idle\nsys.path.insert(0,"+repr(str(release/'tests/hardware'))+")\nimport run_ep16_first_hop as m\noriginal=m.run_case\ndef guarded(args,output,path,devices,tokens,port,clock_models):\n ensure_idle(devices)\n return original(args,output,path,devices,tokens,port,clock_models)\nm.run_case=guarded\nm.main()\n")
+    retained=[load_result(MATRIX/path/('wqe'+str(group))/('tokens'+str(tokens))) for path in PATHS for group in [1,4,8,16] for tokens in [8,16,32]]
+    compact=[{'path':v['path'],'tokens_per_peer':v['tokens_per_peer'],'tokens_per_wqe':v['tokens_per_wqe'],'mean_GBps':v['system_send_GBps']['mean']} for v in retained if v is not None]
+    print(json.dumps({'retained_verified_cases':compact}),flush=True)
     selected=None
     for path in PATHS:
         if any(load_result(MATRIX/path/('wqe'+str(group))/('tokens'+str(tokens))) is None for group in [1,4,8,16] for tokens in [8,16,32]):
@@ -136,11 +155,10 @@ def main():
         case.mkdir(parents=True,exist_ok=True)
         attempt=case/('attempt-'+time.strftime('%Y%m%dT%H%M%S'))
         attempt.mkdir()
-        output=attempt/'output'; port=(16000 if selected=='within_4p' else 22000)+index*400
-        for candidate in range(port,port+120):
-            with socket.socket() as probe:
-                try: probe.bind(('127.0.0.1',candidate))
-                except OSError: raise RuntimeError('Test port occupied: '+str(candidate))
+        output=attempt/'output'
+        preferred=(16000 if selected=='within_4p' else 22000)+index*400
+        port=choose_port(preferred)
+        print(json.dumps({'test_port':port,'preferred_port':preferred,'port_block_size':120}),flush=True)
         command=[sys.executable,str(launcher),'--build',str(ROOT/'build'),'--output',str(output),'--exchange','--forwarders','8','--urma','--clock-install',str(OLD/'clock-install'),'--path',selected,'--tokens',str(tokens),'--tokens-per-wqe',str(group),'--token-bytes','4096','--warmup','10','--measured','50','--port',str(port)]
         receipt={'revision':REVISION,'path':selected,'tokens_per_peer':tokens,'tokens_per_wqe':group,'state':'RUNNING','attempt':str(attempt)}
         receipt_path=attempt/'receipt.json'; receipt_path.write_text(json.dumps(receipt,indent=2))
