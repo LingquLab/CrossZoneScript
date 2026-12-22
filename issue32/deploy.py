@@ -15,7 +15,7 @@ def main():
     args = json.loads(pathlib.Path(parser.parse_args().args_file).read_text(encoding='utf-8'))
     assert args['port'] == 31537
     p = pathlib.Path(__file__).resolve().parent
-    files = {n: p / n for n in ('host.cpp','clock.cpp','runner.py','remote.py','gate.py','README.md','analyze_failure.py')}
+    files = {n: p / n for n in ('host.cpp','clock.cpp','runner.py','remote.py','gate.py','README.md','analyze_failure.py','finalize.py')}
     for f in (p / 'probe').iterdir():
         if f.is_file():
             files['issue32/' + f.name] = f
