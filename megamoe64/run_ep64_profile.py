@@ -54,7 +54,11 @@ def main_remote():
 import os, pathlib, shutil, subprocess
 root=pathlib.Path(RUN); src=pathlib.Path(SRC)
 root.mkdir(parents=True,exist_ok=True)
-if src.exists():
+marker=src/'.candidate_revision'
+if marker.is_file():
+    got=marker.read_text().strip()
+    assert got==REV, 'Existing staged source is a different revision: '+got
+elif src.exists() and (src/'.git').exists():
     got=subprocess.check_output(['git','-C',str(src),'rev-parse','HEAD'],text=True).strip()
     assert got==REV, 'Existing source is a different revision: '+got
 else:
@@ -62,7 +66,7 @@ else:
     subprocess.run(['git','clone','--quiet','https://github.com/LingquLab/DeepGEMM-Ascend.git',str(src)],check=True,timeout=300)
     subprocess.run(['git','-C',str(src),'fetch','--quiet','origin',REV],check=True,timeout=180)
     subprocess.run(['git','-C',str(src),'checkout','--quiet','--detach',REV],check=True,timeout=60)
-got=subprocess.check_output(['git','-C',str(src),'rev-parse','HEAD'],text=True).strip()
+    got=marker.read_text().strip() if marker.is_file() else subprocess.check_output(['git','-C',str(src),'rev-parse','HEAD'],text=True).strip()
 assert got==REV
 print(json.dumps({'source':str(src),'revision':got}))
 '''
@@ -131,6 +135,32 @@ def main():
                             profile / '.ssh/public_huabei3_fp8') if p.is_file()), None)
     assert ssh.is_file() and key is not None, 'OpenSSH or operator key unavailable'
     source = Path(__file__).read_text(encoding='utf-8')
+    # The job cannot reach GitHub directly. Fetch the pinned source from GitHub
+    # on this green host and stream a local archive into the job gateway.
+    import tempfile, tarfile
+    with tempfile.TemporaryDirectory(prefix='ep64-source-') as tmp:
+        checkout = Path(tmp) / 'checkout'
+        subprocess.run(['git','clone','--quiet','https://github.com/LingquLab/DeepGEMM-Ascend.git',str(checkout)],check=True,timeout=300)
+        subprocess.run(['git','-C',str(checkout),'fetch','--quiet','origin',REV],check=True,timeout=180)
+        subprocess.run(['git','-C',str(checkout),'checkout','--quiet','--detach',REV],check=True,timeout=60)
+        assert subprocess.check_output(['git','-C',str(checkout),'rev-parse','HEAD'],text=True).strip()==REV
+        stage = Path(tmp) / 'DeepGEMM-Ascend'
+        stage.mkdir()
+        archive = subprocess.check_output(['git','-C',str(checkout),'archive','--format=tar',REV])
+        tarfile.TarFile(fileobj=__import__('io').BytesIO(archive),mode='r:').extractall(stage)
+        (stage/'.candidate_revision').write_text(REV+'\n',encoding='utf-8')
+        tarpath = Path(tmp) / 'source.tar.gz'
+        with tarfile.open(tarpath,'w:gz') as tf:
+            tf.add(stage,arcname='DeepGEMM-Ascend',recursive=True)
+        # Stage into the shared job path using the gateway's shell tar reader.
+        stage_argv = [str(ssh), '-T', '-o', 'BatchMode=yes', '-o', 'IdentitiesOnly=yes',
+                      '-o', 'ConnectTimeout=10', '-o', 'ConnectionAttempts=1',
+                      '-o', 'StrictHostKeyChecking=accept-new', '-i', str(key),
+                      '-p', str(GATEWAY_PORT), 'root@' + GATEWAY,
+                      "mkdir -p /mnt/sfsturbo/tilexr/workspaces/hapi-dhp/runs/clock-ep64-profile-51211142 && tar -xzf - -C /mnt/sfsturbo/tilexr/workspaces/hapi-dhp/runs/clock-ep64-profile-51211142"]
+        with tarpath.open('rb') as src_tar:
+            staged = subprocess.run(stage_argv,input=src_tar.read(),capture_output=True,timeout=180)
+        assert staged.returncode==0, staged.stderr.decode(errors='replace')[-500:]
     argv = [str(ssh), '-T', '-o', 'BatchMode=yes', '-o', 'IdentitiesOnly=yes',
             '-o', 'ConnectTimeout=10', '-o', 'ConnectionAttempts=1',
             '-o', 'ServerAliveInterval=10', '-o', 'ServerAliveCountMax=3',
