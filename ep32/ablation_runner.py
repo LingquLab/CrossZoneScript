@@ -156,6 +156,8 @@ def run_commit(args, ma_script):
     job_file = Path(args["job_file"])
     user = args["user"]
     tag = args["tag"]
+    run_label = args.get("run_label") or tag
+    intra_urma = args.get("intra_urma", None)
     commit = args["commit"]
     sdk_prefix = args["sdk_prefix"]
     master_ip = args["master_ip"]
@@ -185,6 +187,8 @@ def run_commit(args, ma_script):
             stop_train(ma_script, job_file, workers_str, train_dir)
 
         cases = "\n".join(f"  {ip}) NODE_RANK={idx} ;;" for idx, ip in enumerate(worker_ips))
+        extra_env = f'export COMBINE_INTRA_URMA="{int(intra_urma)}"\n' if intra_urma is not None else ""
+        extra_arg = f' --intra-urma {int(intra_urma)}' if intra_urma is not None else ""
         helper_sh = (
             "#!/usr/bin/env bash\n"
             "set -euo pipefail\n"
@@ -202,16 +206,17 @@ def run_commit(args, ma_script):
             "source /usr/local/Ascend/cann-9.2.2/set_env.sh\n"
             "export COMBINE_SEND_WORKERS=0\n"
             "export COMBINE_SLICE_CHANNELS=0\n"
-            f'export PYTHONPYCACHEPREFIX="/tmp/tilexr/{user}/pycache_{tag}"\n'
-            f'export ASCEND_PROCESS_LOG_PATH="/tmp/tilexr/{user}/plog_{tag}_${{MODE}}_n${{NODE_RANK}}"\n'
+            f"{extra_env}"
+            f'export PYTHONPYCACHEPREFIX="/tmp/tilexr/{user}/pycache_{run_label}"\n'
+            f'export ASCEND_PROCESS_LOG_PATH="/tmp/tilexr/{user}/plog_{run_label}_${{MODE}}_n${{NODE_RANK}}"\n'
             "export ASCEND_SLOG_PRINT_TO_STDOUT=0\n"
             'mkdir -p "$PYTHONPYCACHEPREFIX" "$ASCEND_PROCESS_LOG_PATH"\n'
             f'python3 tests/megamoe_pooled/run_combine_profile.py run "$NODE_RANK" {master_ip} \\\n'
-            '  --nnodes 4 --tokens 1024 --topk 6 --hidden 5120 --local-experts 6 --aivs 16 \\\n'
+            f'  --nnodes 4 --tokens 1024 --topk 6 --hidden 5120 --local-experts 6 --aivs 16{extra_arg} \\\n'
             '  --mode "$MODE" --port "$PORT" --timeout 420\n'
         )
         hb64 = base64.b64encode(helper_sh.encode("utf-8")).decode("ascii")
-        helper_path = f"/mnt/sfsturbo/tilexr/workspaces/{user}/scripts/run_ep32_{tag}.sh"
+        helper_path = f"/mnt/sfsturbo/tilexr/workspaces/{user}/scripts/run_ep32_{run_label}.sh"
         rc_w, _ = ma_exec(
             ma_script, job_file, "worker-0",
             f"mkdir -p /mnt/sfsturbo/tilexr/workspaces/{user}/scripts && echo {hb64} | base64 -d > {helper_path} && chmod +x {helper_path}",
@@ -220,7 +225,7 @@ def run_commit(args, ma_script):
         if rc_w != 0:
             raise RuntimeError("failed to write helper script")
 
-        results = {"tag": tag, "commit": commit, "blocked_by_admin": False}
+        results = {"tag": tag, "run_label": run_label, "intra_urma": intra_urma, "commit": commit, "blocked_by_admin": False}
         for mode in ("plain", "d7"):
             rc_r, data_r = ma_exec(
                 ma_script, job_file, workers_str,
@@ -248,7 +253,7 @@ def run_commit(args, ma_script):
                 raise RuntimeError(json.dumps({"failed_mode": mode, "workers": wstat, "diag": diag_out}, ensure_ascii=False))
 
             reports.sort()
-            save_sum = f"/mnt/sfsturbo/tilexr/workspaces/{user}/runs/ep32_{tag}_{mode}_summary.json"
+            save_sum = f"/mnt/sfsturbo/tilexr/workspaces/{user}/runs/ep32_{run_label}_{mode}_summary.json"
             sum_cmd = (
                 f"cd /mnt/sfsturbo/tilexr/workspaces/{user}/repos/DeepGEMM-Ascend-{tag} && "
                 f"mkdir -p /mnt/sfsturbo/tilexr/workspaces/{user}/runs && "
