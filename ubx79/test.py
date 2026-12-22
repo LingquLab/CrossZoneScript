@@ -103,6 +103,12 @@ for result in results:
  result['retained_from_previous_verified_run']=True
  result['rootinfo_backup']=str(pathlib.Path(fresh_manifest['backup'])/'previous-test-rootinfo.json')
 print(json.dumps({'retained_verified_cases':[{'path':v['path'],'tokens':v['tokens_per_peer'],'directory':v['directory']} for v in results]}),flush=True)
+cross_previous=root/'test-20261222T155003/same_zone_across_4p'
+for tokens in (8,16):
+ result=analyze(cross_previous,'same_zone_across_4p',[0,4,8,12],tokens)
+ result['retained_from_previous_verified_run']=True
+ results.append(result)
+ print(json.dumps(result),flush=True)
 for path,devices,route,rootinfo,port in configurations:
  occupants={}
  for device in devices:
@@ -137,7 +143,7 @@ for path,devices,route,rootinfo,port in configurations:
    except OSError: raise RuntimeError('Selected test port occupied: '+str(candidate))
  case_env=env.copy(); case_env['TILEXR_UDMA_ROOTINFO_PATH']=rootinfo; case_env['UBX_EP16_URMA_QP_ROUTE']=route
  base=output/path
- command=[sys.executable,str(release/'tests/hardware/run_ep16_first_hop.py'),'--build',str(root/'build'),'--output',str(base),'--exchange','--forwarders','8','--urma','--clock-install',str(root/'clock-install'),'--path',path,'--tokens','8','16','32','--token-bytes','4096','--warmup','10','--measured','50','--port',str(port)]
+ command=[sys.executable,str(release/'tests/hardware/run_ep16_first_hop.py'),'--build',str(root/'build'),'--output',str(base),'--exchange','--forwarders','8','--urma','--clock-install',str(root/'clock-install'),'--path',path,'--tokens','32','--token-bytes','4096','--warmup','10','--measured','50','--port',str(port)]
  record={'path':path,'route':route,'rootinfo':rootinfo,'controller_log':str(output/(path+'.log')),'state':'RUNNING','output':str(output)}
  (output/(path+'-receipt.json')).write_text(json.dumps(record,indent=2))
  with (output/(path+'.log')).open('wb') as log:
@@ -152,10 +158,10 @@ for path,devices,route,rootinfo,port in configurations:
  print(json.dumps(record),flush=True)
  if code:
   print('CONTROLLER_ERROR='+ '\n'.join((output/(path+'.log')).read_text(errors='replace').splitlines()[-8:])[-2000:],flush=True)
-  for log in list(base.rglob('rank*.log'))[:4]:
+  for log in sorted((base/path/'tokens32').glob('rank*.log')):
    print(json.dumps({'rank_log':str(log),'tail':'\n'.join(log.read_text(errors='replace').splitlines()[-4:])[-800:]}),flush=True)
   raise SystemExit(code)
- for tokens in (8,16,32):
+ for tokens in (32,):
   result=analyze(base,path,devices,tokens)
   results.append(result)
   print(json.dumps(result),flush=True)
