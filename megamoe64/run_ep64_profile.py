@@ -15,13 +15,15 @@ JOB = '7fbb3c25-9e50-4d3d-bed9-3e20cdfb7923'
 GATEWAY = 'csbjupyter.siye.cn-north-12g.console-his.huaweicloud.com'
 GATEWAY_PORT = 31811
 REV = '51211142d65f01b90167d3eb0ffc32d264b6f701'
+EXPECTED_FILES = 442
+MANIFEST_SHA256 = '0806f24aecc8a190ce611d5728661c3fe6f90212e55217381b61f23e9871c93a'
 WORKERS = [('10.129.108.192', 30062), ('10.129.107.164', 30106),
            ('10.129.111.95', 30107), ('10.129.111.111', 30108),
            ('10.129.111.151', 30109), ('10.129.110.35', 30110),
            ('10.129.104.41', 30111), ('10.129.107.34', 30112)]
 MASTER = WORKERS[0][0]
 RUN = '/mnt/sfsturbo/tilexr/workspaces/hapi-dhp/runs/clock-ep64-profile-51211142'
-SRC = RUN + '/source-r4/DeepGEMM-Ascend'
+SRC = RUN + '/source-r5/DeepGEMM-Ascend'
 BUILD = SRC + '/.build/pooled_full5'
 PHASE = 'prepare'
 SDK_CANDIDATES = [
@@ -84,8 +86,12 @@ print(json.dumps({'source':str(src),'revision':got}))
     assert p.returncode == 0, p.stderr[-800:]
     # Locate the already installed TileXR SDK and build the profiled objects.
     build_code = r'''
-import json,os,pathlib,subprocess
+import hashlib,json,os,pathlib,subprocess
 src=pathlib.Path(SRC); build=pathlib.Path(BUILD)
+manifest=json.loads((src/'.candidate_manifest.json').read_text())
+assert hashlib.sha256(json.dumps(manifest,ensure_ascii=False,separators=(',',':')).encode()).hexdigest()==MANIFEST_SHA256
+assert all(hashlib.sha256((src/name).read_bytes()).hexdigest()==digest for name,mode,digest in manifest), 'Source changed before build'
+assert b'\r\n' not in (src/'tests/megamoe_pooled/run_full5_distributed.sh').read_bytes(), 'Build script has CRLF'
 sdk=next((pathlib.Path(x) for x in SDKS if (pathlib.Path(x)/'lib64/libtile-comm.so').is_file()),None)
 assert sdk is not None, 'TileXR SDK not found'
 env=dict(os.environ)
@@ -102,7 +108,8 @@ assert p.returncode==0
 assert (build/'full5_distributed_profiled.o').is_file() and (build/'full5_distributed_host').is_file()
 print(json.dumps({'build':str(build),'tilexr_prefix':str(sdk),'build_exit':p.returncode}))
 '''
-    build_code = 'SRC='+repr(SRC)+'\nBUILD='+repr(BUILD)+'\nSDKS='+repr(SDK_CANDIDATES)+'\n' + build_code
+    build_code = ('SRC='+repr(SRC)+'\nBUILD='+repr(BUILD)+'\nSDKS='+repr(SDK_CANDIDATES)+
+                  '\nMANIFEST_SHA256='+repr(MANIFEST_SHA256)+'\n'+build_code)
     p = remote_python(0, build_code, 1000)
     (root/'build.stdout').write_text(p.stdout,encoding='utf-8')
     (root/'build.stderr').write_text(p.stderr,encoding='utf-8')
@@ -140,7 +147,52 @@ assert p.returncode==0
     print(json.dumps(report,separators=(',',':')))
     assert report['status']=='PASS'
 
-def extract_candidate(archive, stage):
+def canonical_archive(repo):
+    """Build an archive from raw blob bytes, bypassing Windows Git EOL filters."""
+    rows=subprocess.check_output(['git','-C',str(repo),'ls-tree','-rz','--full-tree',REV]).split(b'\0')
+    batch=subprocess.Popen(['git','-C',str(repo),'cat-file','--batch'],
+                           stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE)
+    output=io.BytesIO()
+    manifest=[]
+    try:
+        with tarfile.open(fileobj=output,mode='w',format=tarfile.PAX_FORMAT,pax_headers={'comment':REV}) as tf:
+            for row in rows:
+                if not row:
+                    continue
+                meta,name=row.split(b'\t',1)
+                mode,kind,oid=meta.split()
+                if mode==b'160000':
+                    continue  # Optional submodules are not used by the native full5 target.
+                assert mode in (b'100644',b'100755') and kind==b'blob'
+                batch.stdin.write(oid+b'\n')
+                batch.stdin.flush()
+                header=batch.stdout.readline().split()
+                assert len(header)==3 and header[0]==oid and header[1]==b'blob'
+                size=int(header[2])
+                data=batch.stdout.read(size)
+                assert len(data)==size and batch.stdout.read(1)==b'\n'
+                path=name.decode('utf-8')
+                member=tarfile.TarInfo(path)
+                member.mode=int(mode,8)&0o777
+                member.size=size
+                member.mtime=0
+                tf.addfile(member,io.BytesIO(data))
+                manifest.append([path,mode.decode(),hashlib.sha256(data).hexdigest()])
+        batch.stdin.close()
+        assert batch.wait(timeout=30)==0
+    finally:
+        if batch.poll() is None:
+            batch.kill()
+            batch.wait(timeout=5)
+        batch.stdout.close()
+        batch.stderr.close()
+    assert len(manifest)==EXPECTED_FILES
+    digest=hashlib.sha256(json.dumps(manifest,ensure_ascii=False,separators=(',',':')).encode()).hexdigest()
+    assert digest==MANIFEST_SHA256, 'Raw Git contents differ from blue pinned revision'
+    return output.getvalue(),manifest
+
+
+def extract_candidate(archive, stage, manifest):
     """Read exact Git archive bytes without checkout newline conversion."""
     with tarfile.open(fileobj=io.BytesIO(archive), mode='r:') as tf:
         assert tf.pax_headers.get('comment') == REV, 'Archive revision differs'
@@ -156,6 +208,8 @@ def extract_candidate(archive, stage):
                 dest.write_bytes(tf.extractfile(member).read())
                 dest.chmod(0o755 if member.mode & 0o111 else 0o644)
     (stage/'.candidate_revision').write_text(REV+'\n', encoding='utf-8')
+    (stage/'.candidate_manifest.json').write_text(json.dumps(manifest,ensure_ascii=False,separators=(',',':')),encoding='utf-8')
+    assert all(hashlib.sha256((stage/name).read_bytes()).hexdigest()==digest for name,mode,digest in manifest)
 
 
 STAGE_REMOTE = r'''
@@ -180,7 +234,12 @@ with tarfile.open(fileobj=io.BytesIO(data),mode='r:gz') as tf:
             target.write_bytes(tf.extractfile(member).read())
             target.chmod(0o755 if member.mode&0o111 else 0o644)
 assert (dest/'.candidate_revision').read_text().strip()==REV
-print(json.dumps({'stage':'SOURCE_STAGED','revision':REV,'archive_sha256':DIGEST}))
+manifest=json.loads((dest/'.candidate_manifest.json').read_text())
+assert len(manifest)==EXPECTED_FILES
+assert hashlib.sha256(json.dumps(manifest,ensure_ascii=False,separators=(',',':')).encode()).hexdigest()==MANIFEST_SHA256
+assert all(hashlib.sha256((dest/name).read_bytes()).hexdigest()==digest for name,mode,digest in manifest), 'Transferred file differs from Git blob'
+assert b'\r\n' not in (dest/'tests/megamoe_pooled/run_full5_distributed.sh').read_bytes()
+print(json.dumps({'stage':'SOURCE_STAGED','revision':REV,'archive_sha256':DIGEST,'files_verified':len(manifest)}))
 '''
 
 
@@ -207,14 +266,15 @@ def main():
         assert subprocess.check_output(['git','-C',str(checkout),'rev-parse','FETCH_HEAD'],text=True).strip()==REV
         stage = Path(tmp) / 'DeepGEMM-Ascend'
         stage.mkdir()
-        archive = subprocess.check_output(['git','-C',str(checkout),'archive','--format=tar',REV])
-        extract_candidate(archive, stage)
+        archive,manifest = canonical_archive(checkout)
+        extract_candidate(archive, stage, manifest)
         tarpath = Path(tmp) / 'source.tar.gz'
         with tarfile.open(tarpath,'w:gz') as tf:
             tf.add(stage,arcname='DeepGEMM-Ascend',recursive=True)
         digest=hashlib.sha256(tarpath.read_bytes()).hexdigest()
         stage_code=('JOB='+repr(JOB)+'\nREV='+repr(REV)+'\nSRC='+repr(SRC)+
-                    '\nDIGEST='+repr(digest)+'\n'+STAGE_REMOTE)
+                    '\nDIGEST='+repr(digest)+'\nEXPECTED_FILES='+repr(EXPECTED_FILES)+
+                    '\nMANIFEST_SHA256='+repr(MANIFEST_SHA256)+'\n'+STAGE_REMOTE)
         # Check the exact job before staging and verify the transferred archive.
         stage_argv = [str(ssh), '-T', '-o', 'BatchMode=yes', '-o', 'IdentitiesOnly=yes',
                       '-o', 'ConnectTimeout=10', '-o', 'ConnectionAttempts=1',
