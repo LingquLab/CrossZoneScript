@@ -18,9 +18,20 @@ def main():
                              'root@90.90.93.79:' + remote + '/'], cwd=STAGE,
                             capture_output=True, text=True, timeout=30)
     assert upload.returncode == 0, upload.stderr[-1000:]
-    completed = 18
+    # 从逐档落盘记录恢复，连接中断后不会重复已经通过的配置。
+    query = ("import pathlib,json; root=pathlib.Path(" + repr(remote + '/wqe-grouping-matrix') +
+             "); values=[json.loads(p.read_text()) for p in root.rglob('result.json')]; "
+             "assert all(v['revision']=='ecdad99f4fffca5a5f9768292295b9337a10af3f' and v['payload_verified'] and v['worker_exit_checked'] for v in values); "
+             "assert len(values)==len({(v['path'],v['tokens_per_wqe'],v['tokens_per_peer']) for v in values}); print(len(values))")
+    initial = subprocess.run(['ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10',
+                              'root@90.90.93.79', 'python3 -c ' + shlex.quote(query)],
+                             capture_output=True, text=True, timeout=30)
+    assert initial.returncode == 0, initial.stderr[-1000:]
+    completed = int(initial.stdout.strip())
+    assert 18 <= completed <= 24
+    print(json.dumps({'starting_verified_cases': completed}), flush=True)
     # 每个 SSH 会话只运行一档，前台 shell 保留 Python 主控的真实退出状态。
-    for step in range(6):
+    for step in range(24 - completed):
         stamp = datetime.datetime.now().strftime('%Y%m%dT%H%M%S')
         debug = STAGE / ('ssh-remaining-' + stamp + '-' + str(step) + '.log')
         supervisor = ('python3 -u ' + shlex.quote(remote + '/grouped_run.py') +
