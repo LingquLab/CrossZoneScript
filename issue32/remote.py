@@ -117,6 +117,19 @@ def main(config,assets):
     os.environ['LD_LIBRARY_PATH']='/usr/local/Ascend/cann-9.2.T550/aarch64-linux/lib64:/usr/local/Ascend/driver/lib64/driver:'+os.environ.get('LD_LIBRARY_PATH','')
     os.environ['PATH']='/usr/local/Ascend/cann-9.2.T550/bin:/usr/local/Ascend/cann-9.2.T550/tools/bisheng_compiler/bin:'+os.environ.get('PATH','')
     phase=config['phase']
+    if phase=='inspect':
+        logs={}
+        if p.is_dir():
+            for f in sorted(p.glob('*-build.log'))+sorted(p.glob('*-link.log')):
+                lines=f.read_text(errors='replace').splitlines()
+                errors=[x for x in lines if any(s in x.lower() for s in
+                    ('error:','fatal','undefined reference','cannot find','unknown argument'))]
+                logs[f.name]=dict(bytes=f.stat().st_size,sha256=sha(f),bounded_errors=(errors or lines[-5:])[:6])
+        print(json.dumps(dict(read_only=True,directory_exists=p.is_dir(),own_live_work=live(p),
+            files=[dict(name=f.name,bytes=f.stat().st_size) for f in sorted(p.iterdir()) if f.is_file()] if p.is_dir() else [],
+            logs=logs,rr_final_exists=(RR/'FINAL_RR32_RESULTS.json').is_file(),
+            rr_verified_records=len(list(RR.glob('*.validated.json')))),ensure_ascii=True),flush=True)
+        return
     if phase=='prepare':
         assert not p.exists(),'Existing directory: do not replay prepare'
         assert not live(RR)
