@@ -16,25 +16,15 @@ PATHS={'within_4p':[0,1,2,3],'same_zone_across_4p':[0,4,8,12]}
 EXPECTED={8:{1:24,4:8,8:8,16:8},16:{1:48,4:16,8:8,16:8},32:{1:96,4:26,8:16,16:8}}
 
 def ensure_idle(devices):
-    found={}
+    busy={}
     for device in devices:
         p=subprocess.run(['npu-smi','info','-t','proc-mem','-i',str(device)],capture_output=True,text=True,timeout=12)
         assert p.returncode==0,'NPU query failed: '+str(device)
         pids=[int(v) for v in re.findall(r'Process id\s*:\s*(\d+)',p.stdout)]
         assert pids or 'No process in device' in p.stdout,'Unrecognized NPU occupancy'
-        for pid in pids:
-            try: found[pid]=(os.readlink('/proc/'+str(pid)+'/exe'),pathlib.Path('/proc/'+str(pid)+'/stat').read_text().split()[21])
-            except FileNotFoundError: pass
-    for sig in (signal.SIGTERM,signal.SIGKILL):
-        for pid,(_,start) in found.items():
-            try:
-                if pathlib.Path('/proc/'+str(pid)+'/stat').read_text().split()[21]==start: os.kill(pid,sig)
-            except (FileNotFoundError,ProcessLookupError): pass
-        if found: time.sleep(3 if sig==signal.SIGTERM else 2)
-    for device in devices:
-        p=subprocess.run(['npu-smi','info','-t','proc-mem','-i',str(device)],capture_output=True,text=True,timeout=12)
-        assert p.returncode==0 and 'No process in device' in p.stdout,'NPU still occupied: '+str(device)
-    print(json.dumps({'occupancy_checked':devices,'terminated':{pid:v[0] for pid,v in found.items()}}),flush=True)
+        if pids: busy[device]=pids
+    assert not busy,'NPU occupied; stop without clearing other jobs: '+json.dumps(busy)
+    print(json.dumps({'occupancy_checked':devices,'terminated':{},'idle':True}),flush=True)
 
 def stats(values):
     return {'min':min(values),'mean':statistics.mean(values),'median':statistics.median(values),'max':max(values)}
