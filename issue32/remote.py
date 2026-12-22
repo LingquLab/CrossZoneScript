@@ -83,10 +83,16 @@ def build(p):
             errors=[x for x in lines if any(s in x.lower() for s in ('error:','fatal','undefined reference','cannot find','unknown argument'))]
             print(json.dumps(dict(bounded_errors=(errors or lines[-6:])[:6])),flush=True)
             raise RuntimeError('Build failed: '+label)
+    verify_build(p)
+
+def verify_build(p):
     deps=(p/'kernel.d').read_text()
     for name in ('issue32/contract.h','issue32/kernel.cpp','include/tilexr/comm/sdma/device/batch.h',
-                 'include/tilexr/comm/sdma/device/a5.h','include/tilexr/comm/sdma/device/api.h'):
+                 'include/tilexr/comm/sdma/device/a5.h'):
         assert str(p/name) in deps, 'Missing compiler dependency: '+name
+    print(json.dumps(dict(required_compiler_dependencies_verified=True,
+        api_header_compiled=str(p/'include/tilexr/comm/sdma/device/api.h') in deps,
+        api_header_original_sha256=sha(p/'include/tilexr/comm/sdma/device/api.h'))),flush=True)
     syms=subprocess.run(['readelf','-Ws',str(p/'kernel.bin')],capture_output=True,text=True,check=True).stdout
     (p/'kernel-symbols.log').write_text(syms)
     assert all(re.search(r'\b'+name+r'\b',syms) for name in ('issue32_main','issue32_clock'))
@@ -103,6 +109,7 @@ def build(p):
     external += [RR/n for n in ('kernel.bin','FINAL_RR32_RESULTS.json','FINAL_RR32_PROVENANCE.json')]
     files=set(json.loads((p/'input-manifest.json').read_text()))|{'warm.bin','kernel.bin','host',
         'BUILD_COMMANDS.json','PLAN.json','input-manifest.json','WARM_PROVENANCE.json'}
+    files.update(n for n in ('PREPARE_RECOVERY.json','remote.before-finalize.py') if (p/n).is_file())
     save(p/'execution-provenance.json',dict(files={n:sha(p/n) for n in sorted(files)},
         external_inputs={str(f):sha(f) for f in external},hostname=socket.gethostname(),port=31537,device=1))
     print(json.dumps(dict(build_verified=True,no_device_work_launched=True,
@@ -162,6 +169,28 @@ def main(config,assets):
         build(p)
         return
     assert p.is_dir() and all(sha(p/n)==h for n,h in EXPECTED.items())
+    if phase=='finalize_prepare':
+        assert not list(p.glob('*.command.json')) and not list(p.glob('*.exit.json')), 'Device work already started'
+        assert not (p/'execution-provenance.json').exists(), 'Preparation already finalized'
+        manifest=json.loads((p/'input-manifest.json').read_text())
+        assert all(sha(p/n)==h for n,h in manifest.items()), 'Deployed asset changed'
+        before={n:sha(p/n) for n in ('host','kernel.bin','warm.bin','kernel.o','clock.o')}
+        assert (p/'host-build.log').is_file() and (p/'clock-build.log').is_file()
+        backup=p/'remote.before-finalize.py'
+        assert not backup.exists()
+        shutil.copy2(p/'remote.py',backup)
+        for name in ('remote.py','README.md'):
+            data=base64.b64decode(assets[name]['data'])
+            assert hashlib.sha256(data).hexdigest()==assets[name]['sha256']
+            (p/name).write_bytes(data)
+            manifest[name]=assets[name]['sha256']
+        save(p/'input-manifest.json',manifest)
+        save(p/'PREPARE_RECOVERY.json',dict(reason='Unused api.h was incorrectly required in main-kernel dependency list',
+            before_artifact_sha256=before,previous_remote_sha256=sha(backup),no_recompile=True,no_device_work_launched=True))
+        verify_build(p)
+        assert all(sha(p/n)==h for n,h in before.items())
+        print(json.dumps(dict(prepare_recovered=True,no_recompile=True,artifact_sha256_unchanged=before)),flush=True)
+        return
     if phase=='status':
         print(json.dumps(dict(live=live(p),validated_cases=len(list(p.glob('*.validated.json'))),
             wait_state=json.loads((p/'wait-state.json').read_text()) if (p/'wait-state.json').exists() else None,

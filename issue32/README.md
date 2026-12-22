@@ -24,3 +24,10 @@ validated workload's sources when adding a new probe. Export only active result
 records to the original parser after full payload, guards, source, request,
 workspace, queues, inactive slots, cleanup and exit checks pass. Preserve full
 32-slot raw data independently, including failures. No production files change.
+
+Build validation must distinguish retained inputs from compiler dependencies.
+issue32 directly uses batch.h/a5.h and does not include the public api.h wrapper;
+requiring api.h in its dependency file falsely rejects a successful build.
+Keep its original-byte digest in provenance, and require only actual includes
+in compiler dependency checks. Recovery after this check must preserve the
+successful binaries and logs; finish verification without recompiling.
