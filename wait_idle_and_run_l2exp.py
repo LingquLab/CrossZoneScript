@@ -260,12 +260,12 @@ if os.path.isfile(sum_path):
         keys = [
             "total_wall_us", "acl_event_us", "d_end_us", "d_first_routed_x_us",
             "d_send_env_us", "d_recv_copy_us", "d_wait_free_us",
-            "w_end_us", "w_expand_mean_us", "w_wait_wfree_us", "w_util_pct",
+            "w_end_us", "w_first_ready_us", "w_last_ready_us", "w_expand_mean_us", "w_wait_wfree_us", "w_util_pct",
             "g_end_us", "g_first_tile_us", "g_first_gmm2_us", "g_busy_mean_us",
             "g_gmm1_mean_us", "g_gmm2_mean_us", "g_shared_mean_us",
             "g_act_wait_mean_us", "g_aic_util_pct",
             "s_end_us", "s_active_mean_us", "s_util_pct",
-            "c_end_us", "c_data_done_us", "c_notify_done_us",
+            "c_end_us", "c_first_send_us", "c_data_done_us", "c_notify_done_us",
             "c_first_reduce_us", "c_reduce_done_us",
             "gap_g_to_c_data_us", "gap_c_net_wait_us", "gap_c_reduce_us", "gap_c_tail_us",
         ]
