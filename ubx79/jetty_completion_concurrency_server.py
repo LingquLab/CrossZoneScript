@@ -123,6 +123,13 @@ def main():
                 grid_definition='each round normalized from earliest doorbell to latest tail CQE; sample at 0..100% in 5% steps',
                 caveat='This counts outstanding Jettys, not hardware instantaneous traffic; each shared Jetty covers 3 peers.',
                 cases=[compact(analyze(s)) for s in SPECS])
+    # 仅压缩导出小数精度；所有极值、积分和统计在此前按完整精度完成。
+    def rounded(value):
+        if isinstance(value,float): return round(value,6)
+        if isinstance(value,list): return [rounded(x) for x in value]
+        if isinstance(value,dict): return {k:rounded(x) for k,x in value.items()}
+        return value
+    result=rounded(result)
     encoded=json.dumps(result)
     assert len(encoded.encode())<27000
     print(encoded)
