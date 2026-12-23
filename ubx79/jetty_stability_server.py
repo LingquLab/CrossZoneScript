@@ -123,7 +123,13 @@ def main_stability():
         if isinstance(v,list):return [rounded(x) for x in v]
         if isinstance(v,dict):return {k:rounded(x) for k,x in v.items()}
         return v
-    txt=json.dumps(rounded(result))
+    # 所有样本仍在计算前后逐文件核验；导出时仅合并来源校验和并去掉非必要数组。
+    for case in data:
+        case['source_manifest_sha256']=hashlib.sha256(json.dumps(case.pop('source_sha256'),sort_keys=True).encode()).hexdigest()
+        for rank in case['per_rank']:
+            rank.pop('mean_local_end_us')
+    result['export_omissions']=['mean_local_end_us','individual file hashes (combined manifest hash retained)']
+    txt=json.dumps(rounded(result),separators=(',',':'))
     assert len(txt.encode())<27000
     print(txt)
 
