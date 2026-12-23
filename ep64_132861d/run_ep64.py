@@ -4,7 +4,7 @@ import ast,concurrent.futures,hashlib,io,json,os,shlex,subprocess,tarfile,time
 HERE=Path(__file__).resolve().parent
 operator=os.environ.get('USERNAME') or os.environ.get('USER')
 assert operator and all(c.isalnum() or c in '-_' for c in operator)
-receipt=json.loads(Path('ep64-132861d-build-recovery1/result.json').read_text(encoding='utf-8'))
+receipt=json.loads(Path('ep64-132861d-adapter-rebuild1/result.json').read_text(encoding='utf-8'))
 assert receipt['ssh_exit']==0 and len(receipt['records'])==1
 build=receipt['records'][0];assert build['status']=='PASS'
 ssh=Path('C:/Windows/System32/OpenSSH/ssh.exe');key=Path.home()/'.ssh/public_huabei3_fp8.pem'

@@ -11,6 +11,12 @@ text=text.replace('constexpr uint64_t kPayloadOffset = TileXR::TILEXR_FLAG_BUFF_
 text=text.replace('acl_check(aclInit(nullptr), "aclInit");','/* ACL context already owned by torch_npu. */')
 text=text.replace('acl_check(aclrtResetDevice(static_cast<int>(opt.effective_device_id())), "aclrtResetDevice");','/* No aclrtResetDevice in this test adapter. */')
 text=text.replace('acl_check(aclFinalize(), "aclFinalize");','/* No aclFinalize: torch owns process ACL lifetime. */')
+# External registration is supported only when communicator-owned peer-memory
+# registration is disabled. This is a private host-test binding, not a SDK patch.
+assert text.count('{"TILEXR_UDMA_USE_PEER_MEM", "1"}')==1
+text=text.replace('{"TILEXR_UDMA_USE_PEER_MEM", "1"}', '{"TILEXR_UDMA_USE_PEER_MEM", "0"}')
+assert text.count(' && args->udmaRegistryPtr != nullptr')==1
+text=text.replace(' && args->udmaRegistryPtr != nullptr', '')
 (out/'upstream_host_adapter.cpp').write_text(text)
 body=text.split('void execute(Runtime& rt, const Full5Options& o) {',1)[1]
 body=body.split('    uint32_t next_epoch = 1u;',1)[0]
@@ -106,6 +112,7 @@ extern "C" void* full5_prepare(int argc,char** argv,void* stream) {
                                        &c->registration),"register cohort memory");
         TileXR::CommArgs* network=nullptr;
         tilexr_check(TileXRGetCommArgsHost(c->owner.comm,network),"refresh network args");
+        require(network && network->udmaInfoPtr && network->udmaRegistryPtr,"explicit memory registration was not published");
         c->mapped_args=*network;
         c->mapped_args.peerMemBytes=mem->peerMemBytes;
         std::copy(std::begin(mem->peerMems),std::end(mem->peerMems),std::begin(c->mapped_args.peerMems));
@@ -167,5 +174,5 @@ extern "C" int full5_close(void* ptr) {
 bridge=bridge.replace('__LAYOUT_HEAD__',head).replace('__LAYOUT_BODY__',layout).replace('__PREPARE_BODY__',body)
 assert not any(x in bridge for x in ['__LAYOUT','__PREPARE'])
 (out/'continuous_bridge.cpp').write_text(bridge)
-(out/'host-adapter-identity.json').write_text(json.dumps({'upstream_host_sha256':hashlib.sha256(source.read_bytes()).hexdigest(),'adapter_sha256':hashlib.sha256((out/'upstream_host_adapter.cpp').read_bytes()).hexdigest(),'bridge_sha256':hashlib.sha256(bridge.encode()).hexdigest(),'device_modules_modified':False,'workspace_mode':'32 preinitialized isolated inbox/signal workspaces; 2 functional + 30 continuous; shared read-only input/weights and shared output in continuous window','module_version':'repository default v2 3+3 K160, unchanged'},indent=2))
+(out/'host-adapter-identity.json').write_text(json.dumps({'upstream_host_sha256':hashlib.sha256(source.read_bytes()).hexdigest(),'adapter_sha256':hashlib.sha256((out/'upstream_host_adapter.cpp').read_bytes()).hexdigest(),'bridge_sha256':hashlib.sha256(bridge.encode()).hexdigest(),'device_modules_modified':False,'udma_registration_mode':'external; TILEXR_UDMA_USE_PEER_MEM=0 before communicator initialization','workspace_mode':'32 preinitialized isolated inbox/signal workspaces; 2 functional + 30 continuous; shared read-only input/weights and shared output in continuous window','module_version':'repository default v2 3+3 K160, unchanged'},indent=2))
 print(json.dumps({'status':'GENERATED','out':str(out)}))
