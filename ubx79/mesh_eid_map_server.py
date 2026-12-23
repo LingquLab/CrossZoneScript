@@ -19,7 +19,7 @@ devices=[dict(device_id=r['device_id'],local_id=r['local_id']) for r in ranks]
 out=dict(read_only=True,rootinfo=str(rootfile),rootinfo_sha256=hashlib.sha256(rootfile.read_bytes()).hexdigest(),
  topology=str(topofile),topology_sha256=hashlib.sha256(topofile.read_bytes()).hexdigest(),
  rank0=ranks[0],device_local_map=devices,parser_fields=pick[:70],
- edges_from_first_local=[e for e in topo['edge_list'] if ranks[0]['local_id'] in (e['local_a'],e['local_b'])])
+ edges_from_first_local=[e for e in topo['edge_list'] if ranks[0]['local_id'] in (e.get('local_a'),e.get('local_b'))])
 txt=json.dumps(out)
 assert len(txt.encode())<12500
 print(txt)
