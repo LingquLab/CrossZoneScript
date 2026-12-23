@@ -1,0 +1,485 @@
+#!/usr/bin/env python3
+"""Build and run incremental EP32 BS1024 E6 Combine-only (plain + d7) ablations."""
+import argparse
+import base64
+import io
+import json
+import shutil
+import tarfile
+import tempfile
+import warnings
+from pathlib import Path
+import posixpath
+import re
+import subprocess
+import sys
+
+
+def find_ma_script():
+    home = Path.home()
+    for base in (
+        home / ".codex/plugins/cache/lingqulab/modelarts-worker-ssh",
+        home / ".codex/.tmp/marketplaces/lingqulab/plugins/modelarts-worker-ssh",
+    ):
+        if base.exists():
+            hits = sorted(base.rglob("modelarts_workers.py"), reverse=True)
+            if hits:
+                return hits[0]
+    raise RuntimeError("modelarts_workers.py not found")
+
+
+def run_cmd(argv, cwd=None, timeout=300):
+    return subprocess.run(
+        argv, cwd=cwd, capture_output=True, text=True,
+        encoding="utf-8", errors="replace", timeout=timeout,
+    )
+
+
+def ma_exec(ma_script, job_file, workers, cmd, timeout=120):
+    p = run_cmd(
+        [sys.executable, str(ma_script), "exec", "--input", str(job_file),
+         "--workers", workers, "--cmd", cmd, "--json", "--timeout", str(timeout)],
+        timeout=timeout + 30,
+    )
+    raw = p.stdout.strip()
+    data = json.loads(raw) if raw.startswith("{") else {"raw": raw[-1200:], "err": p.stderr[-600:]}
+    return p.returncode, data
+
+
+def stop_train(ma_script, job_file, workers, train_dir):
+    cmd = (
+        f"pkill -TERM -f '{train_dir}/train.py' 2>/dev/null || true; "
+        "for i in $(seq 1 20); do "
+        f"  pgrep -f '{train_dir}/train.py' >/dev/null || break; "
+        "  sleep 1; "
+        "done; "
+        f"pkill -KILL -f '{train_dir}/train.py' 2>/dev/null || true; "
+        "sleep 1; "
+        f"python3 -c \"import subprocess; ls=[l for l in subprocess.check_output(['ps','-eo','pid,args'],text=True).splitlines() if '{train_dir}/train.py' in l and 'python3 -c' not in l]; print('REMAINING='+str(len(ls)))\""
+    )
+    return ma_exec(ma_script, job_file, workers, cmd, timeout=60)
+
+
+def restore_train_exact(ma_script, job_file, workers, train_dir, train_py):
+    py_code = (
+        "import os, signal, subprocess, time; "
+        f"d={train_dir!r}; py={train_py!r}; "
+        "get=lambda: [l for l in subprocess.check_output(['ps','-eo','pid,args'],text=True).splitlines() if f'{d}/train.py' in l and 'python3 -c' not in l]; "
+        "by_r={}; "
+        "[by_r.setdefault(l.split()[-2], []).append(int(l.split()[0])) for l in get()]; "
+        "[os.kill(pid, signal.SIGTERM) for pids in by_r.values() for pid in sorted(pids)[1:]]; "
+        "[subprocess.Popen([py,f'{d}/train.py',str(r),'43200'], cwd=d, stdin=subprocess.DEVNULL, stdout=open(f'{d}/rank{r}.log','ab'), stderr=subprocess.STDOUT, start_new_session=True, close_fds=True) for r in range(8) if str(r) not in by_r]; "
+        "time.sleep(2); "
+        "print('TRAIN_EXACT='+str(len(get())))"
+    )
+    b64 = base64.b64encode(py_code.encode("utf-8")).decode("ascii")
+    cmd = f"echo {b64} | base64 -d | python3 -"
+    rc, data = ma_exec(ma_script, job_file, workers, cmd, timeout=60)
+    if isinstance(data, dict) and data.get("workers"):
+        return {w["name"]: (w.get("stdout") or "").strip() for w in data["workers"]}
+    return {"rc": rc, "raw": str(data)[:400]}
+
+
+def export_commit_to_dir(green_repo: Path, commit: str, out_dir: Path):
+    p = subprocess.run(
+        ["git", "-C", str(green_repo), "archive", "--format=tar", commit],
+        capture_output=True, timeout=120,
+    )
+    if p.returncode != 0:
+        raise RuntimeError(f"git archive {commit} failed: {p.stderr.decode('utf-8', 'replace')[-800:]}")
+    out_dir.mkdir(parents=True, exist_ok=True)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        with tarfile.open(fileobj=io.BytesIO(p.stdout), mode="r:") as tf:
+            if hasattr(tarfile, "data_filter"):
+                tf.extractall(path=out_dir, filter="data")
+            else:
+                tf.extractall(path=out_dir)
+
+
+def build_all(args, ma_script):
+    job_file = Path(args["job_file"])
+    user = args["user"]
+    green_repo = Path(args["green_repo"])
+    sdk_prefix = args["sdk_prefix"]
+    commits = args["commits"]
+    build_worker = args.get("build_worker") or "worker-0"
+    cache_workers = args.get("cache_workers") or "worker-1,worker-2,worker-3"
+
+    r_fetch = run_cmd(["git", "-C", str(green_repo), "fetch", "origin", "codex/megamoe-pooled-combine"], timeout=120)
+    if r_fetch.returncode != 0:
+        sys.stderr.write("git fetch failed: " + (r_fetch.stdout + r_fetch.stderr)[-1000:])
+        return 1
+
+    out = {"uploaded": {}, "built": {}}
+    uploaded_by_commit = {}
+    for item in commits:
+        tag = item["tag"]
+        commit = item["commit"]
+        dest = f"/mnt/sfsturbo/tilexr/workspaces/{user}/repos/DeepGEMM-Ascend-{tag}"
+        if commit in uploaded_by_commit:
+            src_dest = uploaded_by_commit[commit]
+            rc_cp, data_cp = ma_exec(
+                ma_script, job_file, build_worker,
+                f"rm -rf {dest} && cp -a {src_dest} {dest} && rm -rf {dest}/.build && echo CP_OK",
+                timeout=90,
+            )
+            if rc_cp != 0:
+                sys.stderr.write(f"cp {tag} failed: " + str(data_cp)[-1000:])
+                return 1
+            out["uploaded"][tag] = {"commit": commit, "dest": dest, "copied_from": src_dest}
+        else:
+            tmp_export = Path(tempfile.mkdtemp(prefix=f"comb_export_{tag}_"))
+            try:
+                export_commit_to_dir(green_repo, commit, tmp_export)
+                p_up = run_cmd(
+                    [sys.executable, str(ma_script), "upload", "--input", str(job_file),
+                     "--src", str(tmp_export), "--dest", dest, "--kind", "repo", "--user", user, "--json", "--timeout", "300"],
+                    timeout=330,
+                )
+                if p_up.returncode != 0:
+                    sys.stderr.write(f"upload {tag} failed: " + (p_up.stdout + p_up.stderr)[-1200:])
+                    return 1
+                up_json = json.loads(p_up.stdout) if p_up.stdout.strip().startswith("{") else p_up.stdout[-400:]
+                out["uploaded"][tag] = {"commit": commit, "dest": dest, "elapsed_s": up_json.get("elapsed_s") if isinstance(up_json, dict) else None}
+                uploaded_by_commit[commit] = dest
+            finally:
+                shutil.rmtree(tmp_export, ignore_errors=True)
+
+    for item in commits:
+        tag = item["tag"]
+        sw = int(item.get("send_workers", 0))
+        modes = item.get("modes") or ["plain", "d7"]
+        norm_sh = (
+            "set -euo pipefail\n"
+            f'cd "/mnt/sfsturbo/tilexr/workspaces/{user}/repos/DeepGEMM-Ascend-{tag}"\n'
+            'python3 -c "from pathlib import Path; [p.write_bytes(p.read_bytes().replace(b\'\\r\\n\', b\'\\n\')) for p in Path(\'.\').rglob(\'*\') if p.is_file() and p.suffix in {\'.sh\',\'.py\',\'.hpp\',\'.cpp\',\'.asc\',\'.h\'} and \'.build\' not in p.parts and b\'\\r\\n\' in p.read_bytes()]"\n'
+        )
+        nb64 = base64.b64encode(norm_sh.encode("utf-8")).decode("ascii")
+        ma_exec(ma_script, job_file, build_worker, f"echo {nb64} | base64 -d | bash -s", timeout=60)
+        for m in modes:
+            build_sh = (
+                "set -euo pipefail\n"
+                f"export TILEXR_PREFIX={sdk_prefix}\n"
+                "source /usr/local/Ascend/cann-9.2.2/set_env.sh\n"
+                f"export COMBINE_SEND_WORKERS={sw}\n"
+                "export COMBINE_SLICE_CHANNELS=0\n"
+                f"export PYTHONPYCACHEPREFIX=/tmp/tilexr/{user}/pycache\n"
+                'mkdir -p "$PYTHONPYCACHEPREFIX"\n'
+                f'cd "/mnt/sfsturbo/tilexr/workspaces/{user}/repos/DeepGEMM-Ascend-{tag}"\n'
+                f'python3 tests/megamoe_pooled/run_combine_profile.py build --mode "{m}" >/dev/null\n'
+                f'echo "BUILD_JSON {tag} {m} $(tr -d \'\\n \' < .build/pooled_combine_profile/{m}/build.json)"\n'
+            )
+            b64 = base64.b64encode(build_sh.encode("utf-8")).decode("ascii")
+            rc_b, data_b = ma_exec(ma_script, job_file, build_worker, f"echo {b64} | base64 -d | bash -s", timeout=110)
+            w0 = data_b["workers"][0] if isinstance(data_b, dict) and data_b.get("workers") else data_b
+            if rc_b != 0 or not (isinstance(w0, dict) and w0.get("ok")):
+                sys.stderr.write(json.dumps({"build_err": {f"{tag}:{m}": w0}}, ensure_ascii=False)[-2600:])
+                return 1
+            for line in (w0.get("stdout") or "").splitlines():
+                if line.startswith("BUILD_JSON "):
+                    _, rtag, rmode, js = line.split(" ", 3)
+                    out["built"].setdefault(rtag, {})[rmode] = json.loads(js)["hashes"]
+
+    # Refresh NFS metadata cache on worker-1..3
+    ref_paths = " ".join(
+        f"/mnt/sfsturbo/tilexr/workspaces/{user}/repos/DeepGEMM-Ascend-{item['tag']}/.build/pooled_combine_profile/{m}"
+        for item in commits
+        for m in (item.get("modes") or ["plain", "d7"])
+    )
+    rc_ref, _ = ma_exec(ma_script, job_file, cache_workers, f"ls {ref_paths} >/dev/null && echo CACHE_OK", timeout=60)
+    out["cache_refresh_rc"] = rc_ref
+    print(json.dumps(out, ensure_ascii=False, indent=2))
+    return 0
+
+
+def run_commit(args, ma_script):
+    job_file = Path(args["job_file"])
+    user = args["user"]
+    tag = args["tag"]
+    run_label = args.get("run_label") or tag
+    intra_urma = args.get("intra_urma", None)
+    qp_ports = args.get("qp_ports", None)
+    send_workers = int(args.get("send_workers", 0))
+    modes = args.get("modes") or ["plain", "d7"]
+    commit = args["commit"]
+    sdk_prefix = args["sdk_prefix"]
+    master_ip = args["master_ip"]
+    worker_ips = args["worker_ips"]
+    base_port = int(args.get("base_port", 29930))
+    pause_train_flag = bool(args.get("pause_train", False))
+    restore_train_flag = bool(args.get("restore_train", False))
+    train_dir = args["train_dir"]
+    train_py = args["train_py"]
+    workers_str = args.get("workers") or "worker-0,worker-1,worker-2,worker-3"
+    lead_worker = workers_str.split(",")[0]
+
+    # 1. Check active colleague NPU processes (anything on NPU other than train.py)
+    check_py = (
+        "import re, subprocess\n"
+        "other = []\n"
+        "for dev in range(8):\n"
+        "    out = subprocess.check_output(['npu-smi', 'info', '-t', 'proc-mem', '-i', str(dev)], text=True)\n"
+        "    for pid in re.findall('Process id:([0-9]+)', out):\n"
+        "        try:\n"
+        "            c = open(f'/proc/{pid}/cmdline', 'rb').read().replace(bytes([0]), b' ').decode('utf-8', 'replace').strip()\n"
+        "        except Exception:\n"
+        "            c = '?'\n"
+        "        if 'synthetic-training-20261221T022447Z/train.py' not in c:\n"
+        "            other.append(f'dev{dev}:{pid}:{c[:80]}')\n"
+        "            break\n"
+        "    if other: break\n"
+        "if other: print(' | '.join(other))\n"
+    )
+    cb64 = base64.b64encode(check_py.encode("utf-8")).decode("ascii")
+    _, data_c = ma_exec(ma_script, job_file, workers_str, f"echo {cb64} | base64 -d | python3 -", timeout=45)
+    active_admin = [
+        {"name": w.get("name"), "procs": (w.get("stdout") or "").strip()[:400]}
+        for w in (data_c.get("workers") or [])
+        if isinstance(data_c, dict) and (w.get("stdout") or "").strip()
+    ]
+    if active_admin:
+        print(json.dumps({"blocked_by_admin": True, "active_admin": active_admin}, ensure_ascii=False, indent=2))
+        return 0
+
+    relaunch_done = None
+    try:
+        if pause_train_flag:
+            stop_train(ma_script, job_file, workers_str, train_dir)
+
+        cases = "\n".join(f"  {ip}) NODE_RANK={idx} ;;" for idx, ip in enumerate(worker_ips))
+        extra_env = ""
+        extra_arg = ""
+        if intra_urma is not None:
+            extra_env += f'export COMBINE_INTRA_URMA="{int(intra_urma)}"\n'
+            extra_arg += f' --intra-urma {int(intra_urma)}'
+        if qp_ports is not None:
+            extra_env += f'export COMBINE_QP_PORTS="{qp_ports}"\n'
+            extra_arg += f' --qp-ports {qp_ports}'
+        helper_sh = (
+            "#!/usr/bin/env bash\n"
+            "set -euo pipefail\n"
+            'MODE="${1:?mode}"\n'
+            f'PORT="${{2:-{base_port}}}"\n'
+            f'REPO="/mnt/sfsturbo/tilexr/workspaces/{user}/repos/DeepGEMM-Ascend-{tag}"\n'
+            'cd "$REPO"\n'
+            'ls "$REPO/.build/pooled_combine_profile/$MODE" >/dev/null\n'
+            'IP="$(hostname -I | awk \'{print $1}\')"\n'
+            'case "$IP" in\n'
+            f"{cases}\n"
+            '  *) echo "Unknown IP: $IP" >&2; exit 2 ;;\n'
+            "esac\n"
+            f'export TILEXR_PREFIX="{sdk_prefix}"\n'
+            "source /usr/local/Ascend/cann-9.2.2/set_env.sh\n"
+            f'export COMBINE_SEND_WORKERS={send_workers}\n'
+            "export COMBINE_SLICE_CHANNELS=0\n"
+            f"{extra_env}"
+            f'export PYTHONPYCACHEPREFIX="/tmp/tilexr/{user}/pycache_{run_label}"\n'
+            f'export ASCEND_PROCESS_LOG_PATH="/tmp/tilexr/{user}/plog_{run_label}_${{MODE}}_n${{NODE_RANK}}"\n'
+            "export ASCEND_SLOG_PRINT_TO_STDOUT=0\n"
+            'mkdir -p "$PYTHONPYCACHEPREFIX" "$ASCEND_PROCESS_LOG_PATH"\n'
+            f'python3 tests/megamoe_pooled/run_combine_profile.py run "$NODE_RANK" {master_ip} \\\n'
+            f'  --nnodes 4 --tokens 1024 --topk 6 --hidden 5120 --local-experts 6 --aivs 16{extra_arg} \\\n'
+            '  --mode "$MODE" --port "$PORT" --timeout 420\n'
+        )
+        hb64 = base64.b64encode(helper_sh.encode("utf-8")).decode("ascii")
+        helper_path = f"/mnt/sfsturbo/tilexr/workspaces/{user}/scripts/run_ep32_{run_label}.sh"
+        rc_w, _ = ma_exec(
+            ma_script, job_file, lead_worker,
+            f"mkdir -p /mnt/sfsturbo/tilexr/workspaces/{user}/scripts && echo {hb64} | base64 -d > {helper_path} && chmod +x {helper_path}",
+            timeout=45,
+        )
+        if rc_w != 0:
+            raise RuntimeError("failed to write helper script")
+
+        results = {"tag": tag, "run_label": run_label, "send_workers": send_workers, "intra_urma": intra_urma, "qp_ports": qp_ports, "commit": commit, "blocked_by_admin": False}
+        for mode in modes:
+            rc_r, data_r = ma_exec(
+                ma_script, job_file, workers_str,
+                f"bash {helper_path} {mode} {base_port}",
+                timeout=480,
+            )
+            reports = []
+            wstat = []
+            for w in (data_r.get("workers") or []) if isinstance(data_r, dict) else []:
+                out = w.get("stdout") or ""
+                err = w.get("stderr") or ""
+                m = re.search(r"Report\s+(\S+\.json)", out)
+                if m:
+                    reports.append(m.group(1))
+                wstat.append({"name": w.get("name"), "ok": w.get("ok"), "rc": w.get("exit_code"),
+                              "out": out[-350:], "err": err[-350:]})
+            if rc_r != 0 or len(reports) != 4:
+                _, diag_d = ma_exec(
+                    ma_script, job_file, lead_worker,
+                    f"d=$(ls -td /mnt/sfsturbo/tilexr/workspaces/{user}/repos/DeepGEMM-Ascend-{tag}/.build/pooled_combine_profile/node0-* 2>/dev/null | head -n1); "
+                    f"echo DIR=$d; tail -n 30 $d/{mode}/*/rank_0.log $d/{mode}/occupancy.json 2>/dev/null | head -c 1400",
+                    timeout=60,
+                )
+                diag_out = diag_d["workers"][0].get("stdout", "")[-1200:] if isinstance(diag_d, dict) and diag_d.get("workers") else str(diag_d)[-600:]
+                raise RuntimeError(json.dumps({"failed_mode": mode, "workers": wstat, "diag": diag_out}, ensure_ascii=False))
+
+            reports.sort()
+            save_sum = f"/mnt/sfsturbo/tilexr/workspaces/{user}/runs/ep32_{run_label}_{mode}_summary.json"
+            sum_cmd = (
+                f"cd /mnt/sfsturbo/tilexr/workspaces/{user}/repos/DeepGEMM-Ascend-{tag} && "
+                f"mkdir -p /mnt/sfsturbo/tilexr/workspaces/{user}/runs && "
+                f"python3 tests/megamoe_pooled/run_combine_profile.py summary {' '.join(reports)} | tee {save_sum}"
+            )
+            rc_s, data_s = ma_exec(ma_script, job_file, lead_worker, sum_cmd, timeout=90)
+            sw0 = data_s["workers"][0] if isinstance(data_s, dict) and data_s.get("workers") else data_s
+            if rc_s != 0 or not (isinstance(sw0, dict) and sw0.get("ok")):
+                raise RuntimeError(f"summary {mode} failed: {sw0}")
+            summary_obj = json.loads(sw0["stdout"])
+
+            if mode in ("d7", "full"):
+                if mode == "d7":
+                    full_intervals = summary_obj.get("intervals_us", {})
+                    keep_keys = [
+                        k for k in full_intervals
+                        if not k.startswith("data") or k.startswith(("data0.", "data1.", "data17."))
+                    ]
+                    summary_obj["intervals_us"] = {k: full_intervals[k] for k in keep_keys}
+                    summary_obj["total_interval_keys"] = len(full_intervals)
+
+                kname = "pooled_combine_snapshot_d7" if mode == "d7" else "pooled_combine_snapshot_trace"
+                node0_dir = posixpath.dirname(reports[0])
+                pipe_code = (
+                    "import csv, json, statistics, pathlib\n"
+                    f"m_dir = pathlib.Path({node0_dir!r}) / {mode!r}\n"
+                    f"kname = {kname!r}\n"
+                    "keep = ('task duration(us)','aiv_time(us)','aiv_total_cycles','aiv_vec_time(us)','aiv_vec_ratio',"
+                    "'aiv_scalar_time(us)','aiv_scalar_ratio','aiv_mte2_time(us)','aiv_mte2_ratio',"
+                    "'aiv_mte3_time(us)','aiv_mte3_ratio','aiv_icache_miss_rate')\n"
+                    "def read_rank(p):\n"
+                    "  rs = []\n"
+                    "  for f in sorted(p.rglob('op_summary*.csv')):\n"
+                    "    for raw in csv.DictReader(f.open(encoding='utf-8-sig', newline='')):\n"
+                    "      row = {k.strip().lower(): (v or '').strip() for k, v in raw.items() if k}\n"
+                    "      if any(row.get(c) == kname for c in ('op name','name','kernel name','op type')):\n"
+                    "        rs.append((float(row.get('task start time(us)', '0') or 0), row))\n"
+                    "  rs.sort(key=lambda x: x[0])\n"
+                    "  return [r for _, r in rs[3:]]\n"
+                    "def agg(rows):\n"
+                    "  out = {}\n"
+                    "  for c in keep:\n"
+                    "    vals = [float(r[c]) for r in rows if r.get(c, '') not in ('', 'N/A')]\n"
+                    "    if vals:\n"
+                    "      out[c] = round(statistics.median(vals), 4)\n"
+                    "  return {'rows': len(rows), 'pipe_median': out}\n"
+                    "r0 = read_rank(m_dir / 'prof_0')\n"
+                    "all8 = [r for i in range(8) for r in read_rank(m_dir / f'prof_{i}')]\n"
+                    "print(json.dumps({'rank0': agg(r0), 'node0_all8': agg(all8)}))\n"
+                )
+                pb64 = base64.b64encode(pipe_code.encode("utf-8")).decode("ascii")
+                _, pd = ma_exec(ma_script, job_file, lead_worker, f"echo {pb64} | base64 -d | python3 -", timeout=60)
+                try:
+                    results[f"pipe_utilization_{mode}"] = json.loads(pd["workers"][0]["stdout"].strip())
+                except Exception as exc:
+                    results[f"pipe_utilization_{mode}"] = {"parse_error": str(exc), "raw": str(pd)[:400]}
+
+                if mode == "full":
+                    ndirs = [posixpath.dirname(r) for r in reports]
+                    eff_sw = send_workers if send_workers > 0 else 8
+                    full_save = f"/mnt/sfsturbo/tilexr/workspaces/{user}/runs/ep32_{run_label}_full_52metrics.json"
+                    f52_code = (
+                        "import collections, json, pathlib, statistics\n"
+                        f"ndirs = {ndirs!r}\n"
+                        f"sw = {eff_sw}\n"
+                        "work_names = ('send_submit', 'queue_service', 'mte_drain', 'reduce_call')\n"
+                        "send_vals = collections.defaultdict(list)\n"
+                        "red_vals = collections.defaultdict(list)\n"
+                        "nrecs = 0\n"
+                        "for nd in ndirs:\n"
+                        "  for lf in sorted((pathlib.Path(nd) / 'full').glob('*/rank_*.log')):\n"
+                        "    for line in lf.read_text(errors='replace').splitlines():\n"
+                        "      if not line.startswith('COMBINE_TRACE '):\n"
+                        "        continue\n"
+                        "      rec = json.loads(line.split(' ', 1)[1])\n"
+                        "      if rec.get('epoch', 0) <= 3:\n"
+                        "        continue\n"
+                        "      nrecs += 1\n"
+                        "      tgt = send_vals if rec['worker'] < sw else red_vals\n"
+                        "      t = rec['ticks']\n"
+                        "      tgt['stage.total_us'].append((t[8] - t[0]) / 1000.0)\n"
+                        "      tgt['stage.init_us'].append((t[1] - t[0]) / 1000.0)\n"
+                        "      if rec['worker'] < sw:\n"
+                        "        tgt['stage.send_data_us'].append((t[3] - t[1]) / 1000.0)\n"
+                        "        tgt['stage.notify_us'].append((t[4] - t[3]) / 1000.0)\n"
+                        "      if rec.get('reduce_tokens', 0) > 0 and t[5] and t[6]:\n"
+                        "        tgt['stage.reduce_active_us'].append((t[6] - t[5]) / 1000.0)\n"
+                        "      for nm, v in zip(work_names, rec.get('work', [])):\n"
+                        "        tgt['work.' + nm + '_us'].append(v / 1000.0)\n"
+                        "      for grp in ('detail', 'progress', 'diagnostics'):\n"
+                        "        for k, v in rec.get(grp, {}).items():\n"
+                        "          if k.endswith('_tick'):\n"
+                        "            continue\n"
+                        "          if k.endswith('_ticks'):\n"
+                        "            tgt[grp + '.' + k[:-6] + '_us'].append(v / 1000.0)\n"
+                        "          else:\n"
+                        "            tgt[grp + '.' + k].append(float(v))\n"
+                        "def summ(d):\n"
+                        "  return {k: round(statistics.median(v), 3) for k, v in sorted(d.items()) if v}\n"
+                        "res = {'formal_records': nrecs, 'send_workers': sw, 'send_p50': summ(send_vals), 'reduce_p50': summ(red_vals)}\n"
+                        f"pathlib.Path({full_save!r}).write_text(json.dumps(res, indent=2) + '\\n')\n"
+                        "compact_keys = (\n"
+                        "  'stage.total_us','stage.init_us','stage.send_data_us','stage.notify_us','stage.reduce_active_us',\n"
+                        "  'work.send_submit_us','work.queue_service_us','work.mte_drain_us','work.reduce_call_us',\n"
+                        "  'diagnostics.mte_send_us','diagnostics.urma_send_us','diagnostics.data_doorbells','diagnostics.data_wqes',\n"
+                        "  'diagnostics.inner_polls','diagnostics.inner_cqes','diagnostics.window_drains','diagnostics.wait_drains','diagnostics.pressure_drains',\n"
+                        "  'detail.row_metadata_us','detail.slot_scan_us','detail.stop_poll_us','detail.local_stop_us','detail.cq_poll_count','detail.cq_retired_count','detail.row_batches','detail.slot_scan_count',\n"
+                        "  'progress.stop_step','progress.stop_segment','progress.stop_ack','progress.stop_free','progress.stop_notify','progress.stop_reduce','progress.stop_finish','progress.reduce_stop_us','progress.peak_pending','progress.nonempty_drains'\n"
+                        ")\n"
+                        "print(json.dumps({'formal_records': nrecs, 'saved': " + repr(full_save) + ", 'send_p50': {k: res['send_p50'][k] for k in compact_keys if k in res['send_p50']}, 'reduce_p50': {k: res['reduce_p50'][k] for k in compact_keys if k in res['reduce_p50']}}))\n"
+                    )
+                    fb64 = base64.b64encode(f52_code.encode("utf-8")).decode("ascii")
+                    _, fd = ma_exec(ma_script, job_file, lead_worker, f"echo {fb64} | base64 -d | python3 -", timeout=60)
+                    try:
+                        results["full_52metrics"] = json.loads(fd["workers"][0]["stdout"].strip())
+                    except Exception as exc:
+                        results["full_52metrics"] = {"parse_error": str(exc), "raw": str(fd)[:400]}
+
+            results[mode] = {"reports": reports, "summary_path": save_sum, "summary": summary_obj}
+            _, post_dc = ma_exec(ma_script, job_file, workers_str, f"echo {cb64} | base64 -d | python3 -", timeout=45)
+            post_other = [{"name": w.get("name"), "procs": (w.get("stdout") or "").strip()[:300]} for w in (post_dc.get("workers") or []) if isinstance(post_dc, dict) and (w.get("stdout") or "").strip()]
+            if post_other:
+                results[mode]["contaminated"] = True
+                results[mode]["post_other_npu"] = post_other
+                results["contaminated"] = True
+                break
+
+        if restore_train_flag and not results.get("contaminated"):
+            relaunch_done = restore_train_exact(ma_script, job_file, workers_str, train_dir, train_py)
+            results["train_restore"] = relaunch_done
+
+        print(json.dumps(results, ensure_ascii=False, indent=2))
+        return 0
+    except Exception as exc:
+        if relaunch_done is None and bool(args.get("restore_on_error", pause_train_flag or restore_train_flag)):
+            relaunch_done = restore_train_exact(ma_script, job_file, workers_str, train_dir, train_py)
+        sys.stderr.write(json.dumps({"error": str(exc)[:2200], "train_restore": relaunch_done}, ensure_ascii=False)[:2800])
+        return 1
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--args-file", type=Path, required=True)
+    args = json.loads(parser.parse_args().args_file.read_text(encoding="utf-8"))
+    ma_script = find_ma_script()
+    action = args["action"]
+    if action == "build_all":
+        return build_all(args, ma_script)
+    if action == "run_commit":
+        return run_commit(args, ma_script)
+    if action == "restore_train":
+        res = restore_train_exact(
+            ma_script, Path(args["job_file"]), args.get("workers") or "worker-0,worker-1,worker-2,worker-3",
+            args["train_dir"], args["train_py"],
+        )
+        print(json.dumps({"train_restore": res}, ensure_ascii=False, indent=2))
+        return 0
+    raise ValueError(f"unknown action: {action}")
+
+
+if __name__ == "__main__":
+    sys.exit(main())
