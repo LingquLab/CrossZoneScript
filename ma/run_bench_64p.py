@@ -313,11 +313,48 @@ else:
     return {"exists": False, "rc": rc, "err": err[-300:]}
 
 
+def rebuild_host_binary(key_file: Path, ssh_bin: str) -> dict:
+    sh = f"""set -euo pipefail
+source /usr/local/Ascend/ascend-toolkit/set_env.sh
+cd /mnt/sfsturbo/tilexr/workspaces/admin/repos/DeepGEMM-Ascend-split32
+python3 - <<'PY'
+p = "tests/megamoe_pooled/dispatch_multirank_host.cpp"
+s = open(p, "r", encoding="utf-8").read()
+if "run.w4_l1 = 0x800ull;" not in s:
+    s = s.replace("    run.wsf_l1 = 0x1000ull;", "    run.w4_l1 = 0x800ull;\\n    run.w4_l2 = 0x900ull;\\n    run.wsf_l1 = 0x1000ull;", 1)
+    open(p, "w", encoding="utf-8").write(s)
+PY
+mkdir -p /tmp/tilexr/admin/build-split32
+/usr/bin/g++ -O2 -std=c++20 -pthread \
+  -Ideep_gemm/include -I"$ASCEND_HOME_PATH/include" \
+  -L"$ASCEND_HOME_PATH/lib64" -Wl,-rpath,"$ASCEND_HOME_PATH/lib64" \
+  -Wl,-rpath-link,"$ASCEND_HOME_PATH/lib64" -Wl,--allow-shlib-undefined \
+  tests/megamoe_pooled/dispatch_multirank_host.cpp \
+  -lascendcl -lhccl -lhcomm -lc_sec -ldl -o /tmp/tilexr/admin/build-split32/dispatch_multirank_host
+cp /tmp/tilexr/admin/build-split32/dispatch_multirank_host "{BUILD_DIR}/dispatch_multirank_host.tmp.$$"
+mv -f "{BUILD_DIR}/dispatch_multirank_host.tmp.$$" "{BUILD_DIR}/dispatch_multirank_host"
+chmod +x "{BUILD_DIR}/dispatch_multirank_host"
+echo REBUILD_HOST_OK
+"""
+    b = base64.b64encode(sh.encode("utf-8")).decode("ascii")
+    cmd = f"python3 -c 'import base64,subprocess,sys; s=base64.b64decode(\"{b}\").decode(); r=subprocess.run([\"bash\",\"-c\",s]); sys.exit(r.returncode)'"
+    rc, out, err = ssh_run_node(NODES[0], key_file, ssh_bin, cmd, 90)
+    if rc == 0:
+        with ThreadPoolExecutor(max_workers=len(NODES)) as ex:
+            list(ex.map(lambda n: ssh_run_node(n, key_file, ssh_bin, f"ls -la {BUILD_DIR}/dispatch_multirank_host >/dev/null", 20), NODES))
+    return {"ok": rc == 0, "rc": rc, "tail": (out + "\n" + err)[-400:]}
+
+
 def main() -> int:
     ssh_bin = ma.find_openssh_tool("ssh") or "ssh"
     key_file = ma.find_private_key(KEY_PAIR, [Path.home() / ".ssh", Path.home(), Path.cwd()])
     if key_file is None:
         print(json.dumps({"error": "key not found"}))
+        return 0
+
+    rebuild_info = rebuild_host_binary(key_file, ssh_bin)
+    if not rebuild_info["ok"]:
+        print(clean_text(json.dumps({"status": "REBUILD_FAILED", "rebuild": rebuild_info}, ensure_ascii=False, indent=2)))
         return 0
 
     poll_info = poll_until_idle(key_file, ssh_bin, max_wait_s=600)
