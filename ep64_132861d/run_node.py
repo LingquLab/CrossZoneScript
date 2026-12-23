@@ -28,8 +28,9 @@ def stop_own():
         deadline=time.monotonic()+12
         while group_pids() and time.monotonic()<deadline:time.sleep(.2)
         for p in procs:
-            try:os.killpg(p.pid,signal.SIGKILL)
-            except ProcessLookupError:pass
+            if p.poll() is None:
+                try:os.killpg(p.pid,signal.SIGKILL)
+                except ProcessLookupError:pass
         for p in procs:
             try:p.wait(timeout=10)
             except subprocess.TimeoutExpired:pass
