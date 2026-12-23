@@ -40,11 +40,83 @@ def fail(payload: dict) -> int:
     return 1
 
 
+FLEX_WORKERS_RUNNER = r'''
+import base64, concurrent.futures, json, os, subprocess, time
+
+workers = __WORKERS__
+bash_b64 = __BASH_B64__
+worker_timeout = __WORKER_TIMEOUT__
+per_worker_out_limit = __OUT_LIMIT__
+t0 = time.monotonic()
+
+def run_one(item):
+    rank, w = item
+    name = w["name"]
+    host = w.get("ssh_target") or w["ip"]
+    port = int(w["port"])
+    wt0 = time.monotonic()
+    remote_bash = (
+        f"export MA_NODE_RANK={rank} MA_WORKER_NAME={name} MA_WORKER_IP={host}; "
+        f"bash -lc \"$(echo {bash_b64} | base64 -d)\""
+    )
+    if name == "worker-0":
+        cmd = ["bash", "-lc", remote_bash]
+    else:
+        cmd = [
+            "ssh", "-n", "-p", str(port),
+            "-o", "BatchMode=yes", "-o", "ConnectTimeout=10",
+            "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null",
+            f"root@{host}", remote_bash,
+        ]
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=worker_timeout)
+        out = proc.stdout.replace("\r\n", "\n")
+        err = proc.stderr.replace("\r\n", "\n")
+        return {
+            "name": name,
+            "node_rank": rank,
+            "ip": host,
+            "port": port,
+            "ok": proc.returncode == 0,
+            "rc": proc.returncode,
+            "elapsed_s": round(time.monotonic() - wt0, 2),
+            "stdout": out[-per_worker_out_limit:] if len(out) > per_worker_out_limit else out,
+            "stderr": err[-2000:] if len(err) > 2000 else err,
+            "timed_out": False,
+        }
+    except subprocess.TimeoutExpired as exc:
+        out = (exc.stdout.decode("utf-8", errors="replace") if isinstance(exc.stdout, bytes) else (exc.stdout or ""))
+        err = (exc.stderr.decode("utf-8", errors="replace") if isinstance(exc.stderr, bytes) else (exc.stderr or ""))
+        return {
+            "name": name,
+            "node_rank": rank,
+            "ip": host,
+            "port": port,
+            "ok": False,
+            "rc": None,
+            "elapsed_s": round(time.monotonic() - wt0, 2),
+            "stdout": out[-1500:],
+            "stderr": err[-1500:],
+            "timed_out": True,
+        }
+
+with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, len(workers))) as ex:
+    results = list(ex.map(run_one, enumerate(workers)))
+
+payload = {
+    "all_ok": all(r["ok"] for r in results),
+    "remote_elapsed_s": round(time.monotonic() - t0, 2),
+    "workers": results,
+}
+print("__MA_EXEC_JSON__" + json.dumps(payload, ensure_ascii=False))
+'''
+
+
 def run_all_workers(ssh_bin: str, entry: dict, key_file: Path, workers: list[dict], script: str,
                     timeout: int, worker_timeout: int, out_limit: int = 12000) -> dict:
     bash_b64 = base64.b64encode(script.encode("utf-8")).decode("ascii")
     py_src = (
-        ma_cluster_exec.ALL_WORKERS_RUNNER
+        FLEX_WORKERS_RUNNER
         .replace("__WORKERS__", repr(workers))
         .replace("__BASH_B64__", repr(bash_b64))
         .replace("__WORKER_TIMEOUT__", repr(worker_timeout))
@@ -68,16 +140,48 @@ def run_all_workers(ssh_bin: str, entry: dict, key_file: Path, workers: list[dic
     return data
 
 
-def poll_once(cfg_path: Path, timeout: int = 45) -> dict:
-    p = subprocess.run(
-        [sys.executable, str(CHECKER_PATH), "--config", str(cfg_path), "--json"],
-        capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout,
-    )
-    if p.returncode != 0:
-        return {"ok": False, "error": p.stderr.strip()[-400:] or f"rc={p.returncode}"}
-    data = json.loads(p.stdout)
-    data["ok"] = True
-    return data
+POLL_NPU_SCRIPT = r'''python3 - <<'PY'
+import json, os, re, subprocess
+out = subprocess.check_output(['npu-smi', 'info'], text=True, errors='replace')
+idle = out.count('No running processes found in NPU')
+procs = {}
+busy_npus = set()
+for ln in out.splitlines():
+    m = re.match(r'^\|\s*(\d+)\s+\|\s*(\d+)\s+\|\s*(\S+)\s+\|', ln)
+    if m:
+        npu_id, pid, name = int(m.group(1)), m.group(2), m.group(3)
+        busy_npus.add(npu_id)
+        try:
+            cmd = open(f'/proc/{pid}/cmdline', 'rb').read().decode('utf-8', 'ignore').replace('\x00', ' ')
+            if 'synthetic-training' in cmd and 'train.py' in cmd:
+                name = 'train.py(placeholder)'
+        except Exception:
+            pass
+        procs[name] = procs.get(name, 0) + 1
+total = idle + len(busy_npus)
+if total == 0:
+    total = 8
+print("__POLL_W__" + json.dumps({"name": os.environ.get("MA_WORKER_NAME"), "idle": idle, "total": total, "busy_procs": procs}))
+PY
+'''
+
+
+def poll_workers_via_ssh(ssh_bin: str, entry: dict, key_file: Path, workers: list[dict], timeout: int = 45) -> dict:
+    res = run_all_workers(ssh_bin, entry, key_file, workers, POLL_NPU_SCRIPT, timeout=timeout, worker_timeout=25, out_limit=1000)
+    if not res.get("workers"):
+        return {"ok": False, "error": res.get("stderr") or "poll ssh failed"}
+    wlist = []
+    strict_idle = 0
+    for w in res["workers"]:
+        lines = [ln for ln in (w.get("stdout") or "").splitlines() if ln.startswith("__POLL_W__")]
+        if w.get("ok") and lines:
+            info = json.loads(lines[-1].removeprefix("__POLL_W__"))
+            info["ok"] = True
+            strict_idle += int(info.get("idle", 0))
+            wlist.append(info)
+        else:
+            wlist.append({"name": w["name"], "ok": False, "error": (w.get("stderr") or f"rc={w.get('rc')}")[-160:]})
+    return {"ok": True, "idle_npus": strict_idle, "workers": wlist}
 
 
 def analyze_poll(data: dict) -> tuple[bool, int, int, dict]:
@@ -408,11 +512,6 @@ def main() -> int:
     restart_train_script = make_restart_train_script(train_dir, train_duration)
     entry = cfg["entry"]
     workers = args.get("workers") or cfg["workers"]
-    poll_cfg_path = WORKER_INFO_PATH
-    if args.get("workers"):
-        override_cfg = dict(cfg, workers=workers)
-        poll_cfg_path = Path(args.get("override_cfg_path", "D:/4_脚本工具/_tmp_crosspod_worker_info.json"))
-        poll_cfg_path.write_text(json.dumps(override_cfg, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     master_addr = workers[0]["ip"]
     key_file = ma_cluster_exec.locate_key(cfg["key_pair"])
     ssh_bin = ma_cluster_exec.pick_ssh_bin()
@@ -428,7 +527,7 @@ def main() -> int:
 
     while True:
         polls += 1
-        snap = poll_once(poll_cfg_path, timeout=45)
+        snap = poll_workers_via_ssh(ssh_bin, entry, key_file, workers, timeout=45)
         all_ready, ready_npus, total_npus, ext_busy = analyze_poll(snap)
         last_ext_busy = ext_busy
         last_strict_idle = int(snap.get("idle_npus", 0)) if snap.get("ok") else 0
