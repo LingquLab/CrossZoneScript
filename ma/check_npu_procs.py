@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Read-only check of NPU processes and train.py status on DUAL_POD (worker-0..3, 8..11)."""
+"""Read-only check of NPU processes, ppids, and parent commands on DUAL_POD."""
 import base64, json, sys
 from pathlib import Path
 
@@ -8,26 +8,21 @@ sys.path.insert(0, str(HERE))
 import modelarts_workers as mw
 
 DUAL_8 = ["worker-0", "worker-1", "worker-2", "worker-3", "worker-8", "worker-9", "worker-10", "worker-11"]
-TRAIN_PY = "/home/ma-user/modelarts/user-job-dir/clock/synthetic-training-20261221T022447Z/train.py"
 
-NODE_PY = f"""
+NODE_PY = """
 import json, os, subprocess
-TRAIN_PY = {TRAIN_PY!r}
-p = subprocess.run("npu-smi info 2>/dev/null | awk '/Process id/{{f=1;next}} f && /^\\| [0-9]/{{print $4}}'", shell=True, capture_output=True, text=True)
+p = subprocess.run("npu-smi info 2>/dev/null | awk '/Process id/{f=1;next} f && /^\\| [0-9]/{print $4}'", shell=True, capture_output=True, text=True)
 npu_pids = sorted(set(int(x) for x in p.stdout.split() if x.isdigit()))
-train_cnt = 0
-others = []
+items = []
 for pid in npu_pids:
     try:
-        raw = open(f"/proc/{{pid}}/cmdline", "rb").read()
-        cmd = " ".join(a.decode("utf-8", "replace") for a in raw.split(b"\\x00") if a)
-    except Exception:
-        cmd = "<unreadable>"
-    if TRAIN_PY in cmd:
-        train_cnt += 1
-    else:
-        others.append({{"pid": pid, "cmd": cmd[:120]}})
-print("__NPU__" + json.dumps({{"train_cnt": train_cnt, "npu_cnt": len(npu_pids), "others": others}}, ensure_ascii=False))
+        cmd = " ".join(a.decode("utf-8", "replace") for a in open(f"/proc/{pid}/cmdline", "rb").read().split(b"\\x00") if a)
+        ppid = int(open(f"/proc/{pid}/stat").read().split(")")[1].split()[1])
+        pcmd = " ".join(a.decode("utf-8", "replace") for a in open(f"/proc/{ppid}/cmdline", "rb").read().split(b"\\x00") if a)
+    except Exception as e:
+        cmd, ppid, pcmd = f"<err:{e}>", -1, ""
+    items.append({"pid": pid, "ppid": ppid, "cmd": cmd[:80], "pcmd": pcmd[:80]})
+print("__NPU__" + json.dumps({"cnt": len(items), "sample": items[:3], "non_train": [x for x in items if "train.py" not in x["cmd"]][:4]}, ensure_ascii=False))
 """
 
 
