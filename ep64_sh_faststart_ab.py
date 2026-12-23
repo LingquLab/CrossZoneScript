@@ -47,8 +47,6 @@ def probe_node_procs(i):
         "        other.append(f'{pid}:{cmd[:60]}')\n"
         "print('PROBE_JSON=' + json.dumps({'ka': ka, 'other': other}))\n"
     )
-    r = ssh_run(f"ma4-w{i}", "python3 -", timeout=25)
-    # pass py_code via subprocess input instead of quoting
     r = subprocess.run(
         [SSH, "-F", CFG, "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", f"ma4-w{i}", "python3 -"],
         input=py_code.encode("utf-8"),
