@@ -1,5 +1,7 @@
 """固定源码构建上的首次 EP16 预填矩阵测试，运行状态与性能结果分开保存。"""
 import datetime
+import ctypes
+import platform
 import hashlib
 import json
 import os
@@ -13,6 +15,47 @@ import time
 ROOT=Path(__file__).resolve().parent
 REVISION='eca4346426b952fbdb55d674864ee7162b1d56d2'
 OLD=Path('/root/ubx79-74a12b6-KT2oHFa3')
+
+# 旧 Python 可能未编译 pidfd 封装；仍通过 Linux pidfd 发信号，避免退回可重用 PID。
+def pidfd_open(pid):
+    if hasattr(os,'pidfd_open'):return os.pidfd_open(pid)
+    assert platform.machine() in ('x86_64','aarch64'),'Unsupported pidfd syscall architecture'
+    libc=ctypes.CDLL(None,use_errno=True);libc.syscall.restype=ctypes.c_long
+    fd=libc.syscall(ctypes.c_long(434),ctypes.c_int(pid),ctypes.c_uint(0))
+    if fd<0:
+        error=ctypes.get_errno();raise OSError(error,os.strerror(error))
+    return int(fd)
+
+def pidfd_signal(fd,sig):
+    if hasattr(signal,'pidfd_send_signal'):return signal.pidfd_send_signal(fd,sig)
+    assert platform.machine() in ('x86_64','aarch64'),'Unsupported pidfd syscall architecture'
+    libc=ctypes.CDLL(None,use_errno=True);libc.syscall.restype=ctypes.c_long
+    rc=libc.syscall(ctypes.c_long(424),ctypes.c_int(fd),ctypes.c_int(sig),ctypes.c_void_p(),ctypes.c_uint(0))
+    if rc<0:
+        error=ctypes.get_errno();raise OSError(error,os.strerror(error))
+
+# 已知失败在首次清理时且还未创建 attempt；复用构建前核对这些状态，不盲重放。
+def check_resume_state():
+    status=json.loads((ROOT/'build-status.json').read_text())
+    assert status=={'configure':0,'compile':0},'Existing build did not finish successfully'
+    assert not list(ROOT.glob('clos-only32-attempt-*')),'Prior attempt exists; inspect its receipt before resuming'
+    assert not (ROOT/'verified-result.json').exists(),'Verified result already exists; do not repeat'
+    programs={str(ROOT/'build/ubx_ep16_mixed'),str(ROOT/'source/dispatch/stage1/tests/hardware/run_mixed.py'),str(ROOT/'mixed_closonly32_server.py')}
+    active=[]
+    for proc in Path('/proc').iterdir():
+        if not proc.name.isdigit() or int(proc.name)==os.getpid():continue
+        try:argv=proc.joinpath('cmdline').read_bytes().decode(errors='replace').split(chr(0))
+        except (FileNotFoundError,PermissionError,ProcessLookupError):continue
+        if programs.intersection(argv):active.append(int(proc.name))
+    assert not active,'Previous task process still active: '+str(active)
+    # 两种 pidfd 路径只对自身使用信号 0，先确认可用再进入占用清理。
+    fd=pidfd_open(os.getpid())
+    try:pidfd_signal(fd,0)
+    finally:os.close(fd)
+    print(json.dumps({'resume_preflight_passed':True,'reused_verified_build':True,
+        'prior_attempt_count':0,'task_processes':[],
+        'pidfd_open_backend':'python' if hasattr(os,'pidfd_open') else 'linux_syscall',
+        'pidfd_signal_backend':'python' if hasattr(signal,'pidfd_send_signal') else 'linux_syscall'}),flush=True)
 
 def free_port():
     for base in range(36000,60000,320):
@@ -61,7 +104,7 @@ def cleanup_occupiers():
                 Path(exe).name.startswith('python') and cwd.endswith('/testscript') and
                 any(x.endswith('.py') for x in argv[1:]) and '-c' not in argv)
             assert known and pid not in protected and '/system.slice/' not in cgroup and str(ROOT) not in ' '.join(argv), 'Occupied by unclassified or current task process: '+str(pid)
-            try:fd=os.pidfd_open(pid)
+            try:fd=pidfd_open(pid)
             except ProcessLookupError:continue
             now=proc.joinpath('stat').read_text().rsplit(')',1)[1].split()[19]
             if now!=start:os.close(fd);continue
@@ -70,7 +113,7 @@ def cleanup_occupiers():
             for pid,fd,exe,start in handles:
                 record=dict(pid=pid,exe=exe,start=start,signal=sig.name)
                 with audit.open('a') as h:h.write(json.dumps(record)+'\n');h.flush();os.fsync(h.fileno())
-                try:signal.pidfd_send_signal(fd,sig)
+                try:pidfd_signal(fd,sig)
                 except ProcessLookupError:pass
             if handles:time.sleep(3)
         for _,fd,_,_ in handles:os.close(fd)
@@ -82,6 +125,7 @@ def main():
     for name,h in artifacts.items():assert hashlib.sha256((ROOT/'build'/name).read_bytes()).hexdigest()==h
     for name,h in deployment['files'].items():assert hashlib.sha256((ROOT/'source'/name).read_bytes()).hexdigest()==h
     routes=json.loads((ROOT/'verified-route-map.json').read_text());assert len(routes)==16
+    check_resume_state()
     # 实机对照前核对 WQE 多重集合；只改变队列归属，不重新组包或改变地址。
     from collections import Counter
     sys.path.insert(0,str(ROOT/'source/dispatch/stage1/tests/hardware'))
@@ -155,7 +199,7 @@ def main():
     for rank in range(16):
         log=(output/f'rank{rank}.log').read_text(errors='replace')
         assert f'MIXED_VERIFIED rank={rank} queues=96 active_queues=32 clos_jettys=32 mesh_quiet_verified=1 rounds=60' in log
-    compact=dict(revision=REVISION,experiment=summary['experiment'],requested_case_passed=True,
+    compact=dict(revision=REVISION,experiment=summary['experiment'],requested_case_passed=True,reused_verified_build=True,
         rootinfo=str(rootinfo),workspace=str(ROOT),attempt=str(attempt),artifact_sha256=artifacts,
         tokens_per_wqe=8,warmup=10,measured=50,cores_per_rank=48,traffic_mode=summary['traffic_mode'],
         mesh_quiet_verified=True,active_jettys_per_rank=32,mesh_data_enabled=False,
