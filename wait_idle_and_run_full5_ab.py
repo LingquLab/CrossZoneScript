@@ -68,9 +68,9 @@ def run_all_workers(ssh_bin: str, entry: dict, key_file: Path, workers: list[dic
     return data
 
 
-def poll_once(timeout: int = 45) -> dict:
+def poll_once(cfg_path: Path, timeout: int = 45) -> dict:
     p = subprocess.run(
-        [sys.executable, str(CHECKER_PATH), "--config", str(WORKER_INFO_PATH), "--json"],
+        [sys.executable, str(CHECKER_PATH), "--config", str(cfg_path), "--json"],
         capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout,
     )
     if p.returncode != 0:
@@ -104,7 +104,7 @@ def analyze_poll(data: dict) -> tuple[bool, int, int, dict]:
 
 
 STOP_TRAIN_SCRIPT = r'''set -euo pipefail
-pkill -TERM -f '[s]ynthetic-training-.*/train\.py' || true
+pkill -TERM -f '[s]ynthetic-training-20261221T022447Z/train.py' || true
 for i in $(seq 1 25); do
   IDLE=$(npu-smi info | grep -c 'No running processes found in NPU' || true)
   if [ "$IDLE" -eq 8 ]; then
@@ -112,7 +112,7 @@ for i in $(seq 1 25); do
     exit 0
   fi
   if [ "$i" -eq 15 ]; then
-    pkill -KILL -f '[s]ynthetic-training-.*/train\.py' || true
+    pkill -KILL -f '[s]ynthetic-training-20261221T022447Z/train.py' || true
   fi
   sleep 1
 done
@@ -195,28 +195,26 @@ fi
 
 
 def make_restart_train_script(train_dir: str = "", train_duration: str = "43200") -> str:
+    tdir = train_dir or "/home/ma-user/modelarts/user-job-dir/clock/synthetic-training-20261221T022447Z"
     return f'''set -euo pipefail
-DIR={train_dir!r}
-if [ -z "$DIR" ] || [ ! -f "$DIR/train.py" ]; then
-  DIR=$(ls -1dt /home/ma-user/modelarts/user-job-dir/clock/synthetic-training-* 2>/dev/null | head -n 1 || true)
-fi
+DIR={tdir}
 PY=/home/ma-user/anaconda3/envs/PyTorch-2.10.0/bin/python3
 set +u
 source /usr/local/Ascend/cann-9.2.2/set_env.sh
 set -u
 cd "$DIR"
-EXISTING=$(pgrep -fc '[s]ynthetic-training-.*/train\\.py' || true)
+EXISTING=$(pgrep -fc '[s]ynthetic-training-20261221T022447Z/train.py' || true)
 if [ "$EXISTING" -lt 8 ]; then
-  pkill -TERM -f '[s]ynthetic-training-.*/train\\.py' || true
+  pkill -TERM -f '[s]ynthetic-training-20261221T022447Z/train.py' || true
   sleep 2
   for d in 0 1 2 3 4 5 6 7; do
     nohup "$PY" "$DIR/train.py" "$d" {train_duration} </dev/null >>"$DIR/rank${{d}}.log" 2>&1 &
   done
   sleep 8
 fi
-PROC_CNT=$(pgrep -fc '[s]ynthetic-training-.*/train\\.py' || true)
+PROC_CNT=$(pgrep -fc '[s]ynthetic-training-20261221T022447Z/train.py' || true)
 NPU_CNT=$(npu-smi info | grep -c 'python3' || true)
-echo "WORKER=$MA_WORKER_NAME TRAIN_DIR=$DIR TRAIN_PROCS=$PROC_CNT NPU_ACTIVE=$NPU_CNT"
+echo "WORKER=$MA_WORKER_NAME TRAIN_PROCS=$PROC_CNT NPU_ACTIVE=$NPU_CNT"
 test "$PROC_CNT" -eq 8
 test "$NPU_CNT" -ge 8
 '''
@@ -296,7 +294,12 @@ def main() -> int:
     train_duration = str(args.get("train_duration", "43200"))
     restart_train_script = make_restart_train_script(train_dir, train_duration)
     entry = cfg["entry"]
-    workers = cfg["workers"]
+    workers = args.get("workers") or cfg["workers"]
+    poll_cfg_path = WORKER_INFO_PATH
+    if args.get("workers"):
+        override_cfg = dict(cfg, workers=workers)
+        poll_cfg_path = Path(args.get("override_cfg_path", "D:/4_脚本工具/_tmp_crosspod_worker_info.json"))
+        poll_cfg_path.write_text(json.dumps(override_cfg, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     master_addr = workers[0]["ip"]
     key_file = ma_cluster_exec.locate_key(cfg["key_pair"])
     ssh_bin = ma_cluster_exec.pick_ssh_bin()
@@ -312,7 +315,7 @@ def main() -> int:
 
     while True:
         polls += 1
-        snap = poll_once(timeout=45)
+        snap = poll_once(poll_cfg_path, timeout=45)
         all_ready, ready_npus, total_npus, ext_busy = analyze_poll(snap)
         last_ext_busy = ext_busy
         last_strict_idle = int(snap.get("idle_npus", 0)) if snap.get("ok") else 0
