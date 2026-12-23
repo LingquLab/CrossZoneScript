@@ -1,0 +1,80 @@
+from pathlib import Path
+import hashlib,sys
+src=Path(sys.argv[1])
+base=src/'tests/megamoe_pooled'
+def checked(name,sha):
+    b=(base/name).read_bytes()
+    assert hashlib.sha256(b).hexdigest()==sha,name
+    return b.decode()
+checked('swiglu_ref.hpp','83c56e8b1b7ffb1bcbdea6196d574890f9a483631fc20442377e1bcc5c80c86e')
+checked('wgs_stage2_npu.asc','98487fe41277cdace9c5d07554f648e5a9917ca814119a9cab437ad380d7bd25')
+w=checked('wgs_stage2_npu_host.cpp','27c2c4aee82e850eb6a4c624dffba86960cbb13d258cdbb9a671265854e2284f')
+f=checked('full5_distributed_host.cpp','697bddd58e8f497f1075c60a939c807357f06dadf7cd969bbcc4dc1f82a350a3')
+w=w[:w.index('static void run_functional_tests')]
+for a,b in [('sh.num_ranks = 1u;', 'sh.num_ranks = 64u;'),('sh.num_topk = 1u;', 'sh.num_topk = 6u;'),('sh.num_experts = L;', 'sh.num_experts = 64u*L;'),('aclrtMalloc(&d_ws, static_cast<size_t>(rt.total_bytes)','aclrtMalloc(&d_ws, 30ull*static_cast<size_t>(rt.total_bytes)'),('gmm_dynamic_l2_evict = 1u;', 'gmm_dynamic_l2_evict = 0u;'),('gmm_deferred_fix_publish = 1u;', 'gmm_deferred_fix_publish = 0u;')]:
+    assert w.count(a)==1,a
+    w=w.replace(a,b)
+w+='\nnamespace p = deep_gemm::megamoe_pooled;\n'+f[f.index('inline uint32_t mix_hash'):f.index('struct VerifyMetrics')]
+
+# Private 2-pass test. The layout has 12 visit records but only six real
+# experts, and three rotating FP8 slots per layer. No changes to the repository.
+def visits(text,shape):
+    for before,after in [
+        ('gmm_private_bytes(B, L)','gmm_private_bytes(B, 2u*L)'),
+        ('CHECK(build_region_table('+shape+',','auto visit_shape='+shape+'; visit_shape.num_experts*=2; CHECK(build_region_table(visit_shape,'),
+        ('const uint32_t L = '+('host_cfg.shape' if shape=='sh' else shape)+'.local_experts();',
+         'const uint32_t L = 2u*'+('host_cfg.shape' if shape=='sh' else shape)+'.local_experts();')]:
+        assert text.count(before)==1,before
+        text=text.replace(before,after)
+    return text
+w=visits(w,'sh')
+Path('fixture.hpp').write_text(w+'\n}\n')
+mod=Path('deep_gemm/megamoe_pooled')
+def patch(name,subs):
+    rel=mod/name
+    text=(src/'deep_gemm/include'/rel).read_text()
+    for a,b,count in subs:
+        assert text.count(a)==count,(name,a)
+        text=text.replace(a,b)
+    dst=Path('overlay')/rel
+    dst.parent.mkdir(parents=True,exist_ok=True)
+    dst.write_text(text)
+check='__aicore__ bool is_weight_ready_for_block(uint32_t layer_idx, uint32_t expert) const {'
+patch('gmm/gmm_scheduler.hpp',[
+    ('L(run_cfg.shape.local_experts()),','L(2u * run_cfg.shape.local_experts()),',1),
+    (check,check+'''
+        // Ordered visits per layer. Both halves are exactly four full M blocks.
+        if (expert >= L) return false;
+        if (expert != 0u) {
+            const auto& prev = experts[expert - 1u];
+            if ((layer_idx == 0u ? prev.w1_retired_blocks : prev.w2_retired_blocks) < 4u)
+                return false;
+            if (expert == 6u && layer_idx == 0u && prev.w2_retired_blocks < 4u)
+                return false;
+        }''',1)])
+patch('gmm/gmm_kernel.hpp',[
+    ('wsf_slice_elem_offset(task.expert,','wsf_slice_elem_offset(task.expert % 6u,',2),
+    ('(cfg.gmm_dynamic_l2_evict != 0u && is_last_reader)',
+     '((WGS_LOOKAHEAD || cfg.gmm_dynamic_l2_evict != 0u) && is_last_reader)',1)])
+patch('weights/config.hpp',[
+    ('    plan.local_experts = ', '    plan.local_experts = 2u * (',2),
+    (' / run.shape.num_ranks) : 0u;', ' / run.shape.num_ranks) : 0u);',1),
+    (' / plan.num_ranks) : 0u;', ' / plan.num_ranks) : 0u);',1),
+    ('_expert_byte_offset(expert, hidden,','_expert_byte_offset(expert % 6u, hidden,',2)])
+keep='asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM'
+patch('weights/kernel.hpp',[(keep,'(WGS_LOOKAHEAD ? asc_store_l2_cache_mode::NORMAL_LAST_VICTIM : '+keep+')',1)])
+count='remaining_slots += 1u + (L - 1u - e) / kWeightPoolSlots;'
+patch('weights/engine.hpp',[(count,count+'''
+#if WGS_LOOKAHEAD
+                    // Only current + next visit per layer. Also keep the original
+                    // same-slot generation check below for overwrite protection.
+                    if (e >= 2u) {
+                        const uint32_t prior = e - 2u;
+                        if (MemOps::load32(signal_ptr(plan.workspace_base, free_reg, prior % kWeightPoolSlots))
+                            < weight_round(prior)) continue;
+                    }
+#endif''',1)])
+if '--cpu' in sys.argv:
+    cpu=(base/'test_wgs_cpu.cpp').read_text().split('void test_readme_examples()')[0]
+    cpu=visits(cpu,'cfg.shape').replace('_k32_slice_byte_offset(expert,','_k32_slice_byte_offset(expert % 6u,').replace('wsf_expert = task.expert;', 'wsf_expert = task.expert % 6u;')
+    Path('cpu/env.hpp').write_text(cpu+'\n}\n')
