@@ -64,9 +64,9 @@ def run_all_workers(ssh_bin: str, entry: dict, key_file: Path, workers: list[dic
     return data
 
 
-def poll_once(timeout: int = 45) -> dict:
+def poll_once(cfg_path: Path, timeout: int = 45) -> dict:
     p = subprocess.run(
-        [sys.executable, str(CHECKER_PATH), "--config", str(WORKER_INFO_PATH), "--json"],
+        [sys.executable, str(CHECKER_PATH), "--config", str(cfg_path), "--json"],
         capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout,
     )
     if p.returncode != 0:
@@ -143,7 +143,7 @@ test "$NPU_CNT" -ge 8
 
 def make_pr43_script(mode: str, repo_dir: str, out_root: str, master_addr: str,
                      master_port: int, job_id: str, warmups: int, iters: int) -> str:
-    union_sync = "v5" if mode == "v5" else ""
+    union_sync = "v5" if mode.startswith("v5") else ""
     return f'''set -euo pipefail
 IDLE_LINES=$(npu-smi info | grep -c 'No running processes found in NPU' || true)
 if [ "$IDLE_LINES" -ne 8 ]; then
@@ -394,7 +394,12 @@ def main() -> int:
     cfg = json.loads(WORKER_INFO_PATH.read_text(encoding="utf-8-sig"))
     job_id = cfg["job_id"]
     entry = cfg["entry"]
-    workers = cfg["workers"]
+    workers = args.get("workers") or cfg["workers"]
+    poll_cfg_path = WORKER_INFO_PATH
+    if args.get("workers"):
+        override_cfg = dict(cfg, workers=workers)
+        poll_cfg_path = Path(args.get("override_cfg_path", "D:/4_脚本工具/_tmp_crosspod_worker_info.json"))
+        poll_cfg_path.write_text(json.dumps(override_cfg, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     master_addr = workers[0]["ip"]
     key_file = ma_cluster_exec.locate_key(cfg["key_pair"])
     ssh_bin = ma_cluster_exec.pick_ssh_bin()
@@ -407,7 +412,7 @@ def main() -> int:
     last_ext = {}
     while True:
         polls += 1
-        snap = poll_once(timeout=45)
+        snap = poll_once(poll_cfg_path, timeout=45)
         ok, ready_npus, total_npus, ext = analyze_poll(snap)
         last_ext = ext
         last_strict_idle = int(snap.get("idle_npus", 0)) if snap.get("ok") else 0
@@ -432,10 +437,10 @@ def main() -> int:
 
     mode_results = {}
     restart_res = None
-    port_map = {"v0": 29910, "v5": 29920}
+    port_map = {"v0": 29910, "v5": 29920, "v0_crosspod": 29930, "v5_crosspod": 29940}
     try:
-        for mode in run_modes:
-            port = port_map[mode]
+        for idx, mode in enumerate(run_modes):
+            port = port_map.get(mode, 29950 + idx * 10)
             script = make_pr43_script(mode, repo_dir, out_root, master_addr, port, job_id, warmups, iters)
             bres = run_all_workers(ssh_bin, entry, key_file, workers, script, timeout=540, worker_timeout=510, out_limit=10000)
             rec = {
