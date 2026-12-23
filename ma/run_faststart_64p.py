@@ -26,12 +26,18 @@ import capture_best_trace_1024 as ct  # noqa: E402
 REPO_URL = "https://github.com/LingquLab/DeepGEMM-Ascend.git"
 BRANCH = "codex/megamoe-pooled-dispatch-32core"
 REMOTE_REPO = "/mnt/sfsturbo/tilexr/workspaces/admin/repos/DeepGEMM-Ascend-split32"
-REMOTE_DISP_HPP = f"{REMOTE_REPO}/deep_gemm/include/deep_gemm/megamoe_pooled/dispatch/dispatch.hpp"
-OUT_SUBDIR = "out_fm_first_rcq0_faststart"
+REMOTE_FILES = [
+    "deep_gemm/include/deep_gemm/megamoe_pooled/dispatch/config.hpp",
+    "deep_gemm/include/deep_gemm/megamoe_pooled/dispatch/transport.hpp",
+    "deep_gemm/include/deep_gemm/megamoe_pooled/dispatch/dispatch.hpp",
+    "tests/megamoe_pooled/dispatch_multirank_host.cpp",
+]
+OUT_SUBDIR = "out_fm_first_rcq0_static_compact"
 
 
 def update_dispatch_hpp_and_rebuild(key_file: Path, ssh_bin: str) -> dict:
     tmp_dir = Path(tempfile.mkdtemp(prefix="dg_faststart_"))
+    file_blobs = {}
     try:
         repo_dir = tmp_dir / "repo"
         subprocess.run(
@@ -39,11 +45,11 @@ def update_dispatch_hpp_and_rebuild(key_file: Path, ssh_bin: str) -> dict:
             check=True, capture_output=True, text=True, timeout=90,
         )
         head = subprocess.check_output(["git", "-C", str(repo_dir), "rev-parse", "HEAD"], text=True).strip()
-        src_bytes = (repo_dir / "deep_gemm/include/deep_gemm/megamoe_pooled/dispatch/dispatch.hpp").read_bytes()
+        for rel in REMOTE_FILES:
+            file_blobs[rel] = (repo_dir / rel).read_bytes()
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
 
-    # Stream dispatch.hpp directly to worker-0 SFS Turbo over SSH stdin (banner-immune)
     proxy_cmd = (
         f'"{ssh_bin}" -i "{key_file}" -p {rb.ENTRY["port"]} '
         f'-o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null '
@@ -57,10 +63,12 @@ def update_dispatch_hpp_and_rebuild(key_file: Path, ssh_bin: str) -> dict:
         "-o", f"ProxyCommand={proxy_cmd}",
         f"root@{node0['ip']}",
     ]
-    put_cmd = f"cat > '{REMOTE_DISP_HPP}.tmp' && mv -f '{REMOTE_DISP_HPP}.tmp' '{REMOTE_DISP_HPP}'"
-    p = subprocess.run([*ssh_base, put_cmd], input=src_bytes, capture_output=True, timeout=60)
-    if p.returncode != 0:
-        return {"ok": False, "stage": "upload_hpp", "rc": p.returncode, "err": p.stderr.decode("utf-8", "replace")[-400:]}
+    for rel, blob in file_blobs.items():
+        dst = f"{REMOTE_REPO}/{rel}"
+        put_cmd = f"cat > '{dst}.tmp' && mv -f '{dst}.tmp' '{dst}'"
+        p = subprocess.run([*ssh_base, put_cmd], input=blob, capture_output=True, timeout=60)
+        if p.returncode != 0:
+            return {"ok": False, "stage": f"upload:{rel}", "rc": p.returncode, "err": p.stderr.decode("utf-8", "replace")[-400:]}
 
     build_sh = f"""set -euo pipefail
 source /usr/local/Ascend/ascend-toolkit/set_env.sh
@@ -78,20 +86,29 @@ bisheng -O2 --npu-arch=dav-3510 --cce-aicore-only \
   -c tests/megamoe_pooled/dispatch_snapshot.asc -o "$LOCAL_BUILD/dispatch_snapshot.rel.o"
 ld.lld -m aicorelinux -Ttext 0 --no-mmap-output-file \
   "$LOCAL_BUILD/dispatch_snapshot.rel.o" -o "$LOCAL_BUILD/dispatch_snapshot.o"
+/usr/bin/g++ -O2 -std=c++20 -pthread \
+  -Ideep_gemm/include -I"$ASCEND_HOME_PATH/include" \
+  -L"$ASCEND_HOME_PATH/lib64" -Wl,-rpath,"$ASCEND_HOME_PATH/lib64" \
+  -Wl,-rpath-link,"$ASCEND_HOME_PATH/lib64" -Wl,--allow-shlib-undefined \
+  tests/megamoe_pooled/dispatch_multirank_host.cpp \
+  -lascendcl -lhccl -lhcomm -lc_sec -ldl -o "$LOCAL_BUILD/dispatch_multirank_host"
 cp "$LOCAL_BUILD/dispatch_snapshot.o" "{rb.BUILD_DIR}/dispatch_snapshot.o.tmp.$$"
 mv -f "{rb.BUILD_DIR}/dispatch_snapshot.o.tmp.$$" "{rb.BUILD_DIR}/dispatch_snapshot.o"
-ls -la "{rb.BUILD_DIR}/dispatch_snapshot.o"
-echo KERNEL_REBUILD_OK
+cp "$LOCAL_BUILD/dispatch_multirank_host" "{rb.BUILD_DIR}/dispatch_multirank_host.tmp.$$"
+mv -f "{rb.BUILD_DIR}/dispatch_multirank_host.tmp.$$" "{rb.BUILD_DIR}/dispatch_multirank_host"
+chmod +x "{rb.BUILD_DIR}/dispatch_multirank_host"
+ls -la "{rb.BUILD_DIR}/dispatch_snapshot.o" "{rb.BUILD_DIR}/dispatch_multirank_host"
+echo BOTH_REBUILD_OK
 """
     b = base64.b64encode(build_sh.encode("utf-8")).decode("ascii")
     rc, out, err = rb.ssh_run_node(
         node0, key_file, ssh_bin,
         f"python3 -c 'import base64,subprocess,sys; s=base64.b64decode(\"{b}\").decode(); r=subprocess.run([\"bash\",\"-c\",s]); sys.exit(r.returncode)'",
-        180,
+        240,
     )
     if rc == 0:
         with ThreadPoolExecutor(max_workers=len(rb.NODES)) as ex:
-            list(ex.map(lambda n: rb.ssh_run_node(n, key_file, ssh_bin, f"ls -la {rb.BUILD_DIR}/dispatch_snapshot.o >/dev/null", 20), rb.NODES))
+            list(ex.map(lambda n: rb.ssh_run_node(n, key_file, ssh_bin, f"ls -la {rb.BUILD_DIR}/dispatch_snapshot.o {rb.BUILD_DIR}/dispatch_multirank_host >/dev/null", 20), rb.NODES))
     return {"ok": rc == 0, "commit": head, "rc": rc, "tail": (out + "\n" + err)[-500:]}
 
 
