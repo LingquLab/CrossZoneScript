@@ -78,6 +78,93 @@ def occupiers():
         if ids:result[dev]=ids
     return result
 
+# 只沿当前占卡 HCCL worker 的父链查找已确认的测试启动器；不触及上层 shell/SSH。
+def stop_restarting_test_launchers():
+    expected=Path('/home/w30083532/AAA-TEST-KIT')
+    def identity(pid):
+        proc=Path('/proc',str(pid))
+        parts=proc.joinpath('stat').read_text().rsplit(')',1)[1].split()
+        return dict(pid=pid,parent=int(parts[1]),start=parts[19],
+            exe=str(proc.joinpath('exe').readlink()),cwd=str(proc.joinpath('cwd').readlink()),
+            args=proc.joinpath('cmdline').read_bytes().decode(errors='replace').split(chr(0)),
+            cgroup=proc.joinpath('cgroup').read_text())
+    protected={os.getpid()};parent=os.getppid()
+    while parent>1 and parent not in protected:
+        protected.add(parent)
+        parent=int(Path('/proc',str(parent),'stat').read_text().rsplit(')',1)[1].split()[1])
+    roots={}
+    for pid in {p for ids in occupiers().values() for p in ids}:
+        try:worker=identity(pid)
+        except OSError:continue
+        if '/hccl_test/bin/' not in worker['exe'] or not worker['exe'].endswith('_test'):continue
+        parent=worker['parent'];seen=set()
+        for _ in range(10):
+            if parent<=1 or parent in seen:break
+            seen.add(parent)
+            try:v=identity(parent)
+            except OSError:break
+            if Path(v['exe']).name in ('sshd','systemd','init'):break
+            scripts=[str((Path(v['cwd'])/a).resolve()) for a in v['args'][1:] if a.endswith('.py') and not any(c.isspace() for c in a)]
+            if Path(v['exe']).name.startswith('python') and v['cwd']==str(expected) and str(expected/'runner.py') in scripts:
+                roots[parent]=v;break
+            parent=v['parent']
+    for root_pid,root_id in roots.items():
+        handles={};stopped=set();finished=False
+        def audit(v,sig):
+            with (ROOT/'launcher-cleanup.jsonl').open('a') as f:
+                f.write(json.dumps(dict(pid=v['pid'],parent=v['parent'],exe=v['exe'],cwd=v['cwd'],start=v['start'],signal=sig.name))+'\n')
+                f.flush();os.fsync(f.fileno())
+        def acquire(v):
+            assert v['pid'] not in protected and '/system.slice/' not in v['cgroup']
+            assert Path(v['exe']).name not in ('sshd','systemd','init','sudo','su')
+            fd=pidfd_open(v['pid'])
+            try:
+                now=identity(v['pid'])
+                assert (now['start'],now['exe'])==(v['start'],v['exe']),'Process identity changed'
+            except BaseException:os.close(fd);raise
+            handles[v['pid']]=(fd,v)
+        try:
+            acquire(root_id)
+            # 先暂停会重启测试的父启动器，再冻结其现存子树，避免清理时继续派生新 worker。
+            audit(root_id,signal.SIGSTOP);pidfd_signal(handles[root_pid][0],signal.SIGSTOP);stopped.add(root_pid)
+            for _ in range(3):
+                children={}
+                for proc in Path('/proc').iterdir():
+                    if not proc.name.isdigit():continue
+                    try:
+                        words=proc.joinpath('stat').read_text().rsplit(')',1)[1].split()
+                        children.setdefault(int(words[1]),[]).append(int(proc.name))
+                    except (OSError,ValueError):continue
+                pending=[root_pid];descendants=[]
+                while pending:
+                    current=pending.pop(0)
+                    for pid in children.get(current,[]):
+                        descendants.append(pid);pending.append(pid)
+                new=[pid for pid in descendants if pid not in handles]
+                if not new:break
+                for pid in new:
+                    try:
+                        v=identity(pid);acquire(v)
+                        audit(v,signal.SIGSTOP);pidfd_signal(handles[pid][0],signal.SIGSTOP);stopped.add(pid)
+                    except (FileNotFoundError,ProcessLookupError):continue
+            # SIGTERM 后恢复执行让进程正常退出；最多三秒后仅向同一 pidfd 补发 SIGKILL。
+            for pid,(fd,v) in handles.items():
+                try:audit(v,signal.SIGTERM);pidfd_signal(fd,signal.SIGTERM);pidfd_signal(fd,signal.SIGCONT)
+                except ProcessLookupError:pass
+            time.sleep(3)
+            for pid,(fd,v) in handles.items():
+                try:
+                    pidfd_signal(fd,0);audit(v,signal.SIGKILL);pidfd_signal(fd,signal.SIGKILL)
+                except ProcessLookupError:pass
+            finished=True
+            print(json.dumps({'stopped_restarting_test_launcher':root_pid,'test_tree_processes':len(handles)}),flush=True)
+        finally:
+            for pid,(fd,v) in handles.items():
+                if not finished and pid in stopped:
+                    try:pidfd_signal(fd,signal.SIGCONT)
+                    except ProcessLookupError:pass
+                os.close(fd)
+
 def cleanup_occupiers():
     # 用户已授权清理占用。只处理实时 NPU 占用且能确认身份的测试 worker，使用 pidfd 避免 PID 重用。
     protected={os.getpid()}
@@ -140,6 +227,7 @@ def main():
         assert before['send']==after['send'] and before['receive']==after['receive']
     histogram=Counter(op['bytes']//4096 for plan in b for q in plan['queues'] if q['kind']==0 for op in q['ops'])
     assert sum(histogram.values())==4371 and sum(k*v*4096 for k,v in histogram.items())==142389248
+    stop_restarting_test_launchers()
     cleanup_occupiers()
     p=subprocess.run(['bash','-c','source /usr/local/Ascend/ascend-toolkit/set_env.sh >/dev/null && env -0'],capture_output=True,timeout=20)
     assert p.returncode==0
