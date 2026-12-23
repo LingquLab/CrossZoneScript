@@ -95,6 +95,6 @@ def ensure_idle(devices):
  assert not remaining,'Occupants restarted after bounded cleanup; stop'
  record(dict(stage='idle_confirmed',devices=devices,attempt=3,audit=str(audit)))
 
-# 校准前和正式 worker 前都使用同一套带审计的清理；其余测试代码和统计逻辑保持原样。
+# 本进程校准前使用带审计的清理；子控制器在启动 worker 前仍执行原有占用检查。
 m.ensure_idle=ensure_idle
 m.main()
