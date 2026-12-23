@@ -14,5 +14,19 @@ if p.returncode:
     sys.stderr.write(p.stderr[-2000:].decode(errors='replace'))
     raise SystemExit(p.returncode)
 result=json.loads(p.stdout)
-assert result['read_only'] and len(result['cases'])==4 and len(p.stdout)<27000
-print(p.stdout.decode(),end='')
+assert result['read_only'] and len(result['cases'])==4 and len(p.stdout)<180000
+# 完整结果留在绿区日志，消息只导出每卡摘要和最常拖尾的五条 lane。
+for case in result['cases']:
+    for rank in case['per_rank']:
+        st=rank['completion_order']
+        last=st.pop('last_counts')
+        means=st.pop('mean_completion_rank')
+        counts=st.pop('slowest_quarter_counts')
+        by_last=sorted(range(48),key=lambda i:last[i],reverse=True)[:5]
+        st['most_frequent_last']=[dict(jetty=i,count=last[i],mean_rank=means[i],slow_quarter_count=counts[i]) for i in by_last if last[i]>0]
+        st['slowest_mean_details']=[dict(jetty=i,mean_rank=means[i],last_count=last[i],slow_quarter_count=counts[i]) for i in st['slowest_by_mean_rank']]
+result['full_green_log']=str(log)
+result['export_omissions']+=['full per-lane arrays are saved in full_green_log']
+text=json.dumps(result,separators=(',',':'))
+assert len(text.encode())<22000, 'Compact result too large'
+print(text)

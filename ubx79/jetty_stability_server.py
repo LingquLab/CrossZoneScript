@@ -130,7 +130,7 @@ def main_stability():
             rank.pop('mean_local_end_us')
     result['export_omissions']=['mean_local_end_us','individual file hashes (combined manifest hash retained)']
     txt=json.dumps(rounded(result),separators=(',',':'))
-    assert len(txt.encode())<27000
+    assert len(txt.encode())<180000
     print(txt)
 
 if __name__=='__main__':main_stability()
