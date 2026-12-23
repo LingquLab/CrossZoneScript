@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 import subprocess
 import sys
+import time
 
 
 def find_ma_script():
@@ -66,100 +67,7 @@ def restore_train_exact(ma_script, job_file, workers, train_dir, train_py):
     return {"rc": rc, "raw": str(data)[:400]}
 
 
-def build_6_2(args, ma_script):
-    job_file = Path(args["job_file"])
-    user = args["user"]
-    repo_dir = args["repo_dir"]
-    sdk_dir = args["sdk_dir"]
-    orig_bin_dir = args["orig_bin_dir"]
-    out_dir = f"/mnt/sfsturbo/tilexr/workspaces/{user}/builds/urma_bench_6_2"
-
-    build_sh = (
-        "set -euo pipefail\n"
-        "source /usr/local/Ascend/cann-9.2.2/set_env.sh\n"
-        f"OUT={out_dir!r}\n"
-        f"REPO={repo_dir!r}\n"
-        f"SDK={sdk_dir!r}\n"
-        f"ORIG={orig_bin_dir!r}\n"
-        'rm -rf "$OUT" && mkdir -p "$OUT/src" "$OUT/build"\n'
-        'cp -a "$REPO/tools/urma_coalesce_bench/." "$OUT/src/"\n'
-        'python3 - "$OUT/src/host/main.cpp" <<\'PY\'\n'
-        'import pathlib, sys\n'
-        'p = pathlib.Path(sys.argv[1])\n'
-        's = p.read_text(encoding="utf-8")\n'
-        'old = "((cfg.six == 8 || cfg.six == 16) && (cfg.two == 4 || cfg.two == 8 || cfg.two == 16));"\n'
-        'new = "((cfg.six == 6 && cfg.two == 2) || ((cfg.six == 8 || cfg.six == 16) && (cfg.two == 4 || cfg.two == 8 || cfg.two == 16)));"\n'
-        'assert old in s, "target line not found"\n'
-        'p.write_text(s.replace(old, new, 1), encoding="utf-8")\n'
-        'PY\n'
-        'ARCH=$(uname -m)\n'
-        'PLAT="$ASCEND_HOME_PATH/${ARCH}-linux"\n'
-        'g++ -std=c++17 -O2 -Wno-deprecated-declarations \\\n'
-        '  -I"$OUT/src" -I"$REPO/include" -I"$REPO/src/comm" -I"$REPO/3rdparty" \\\n'
-        '  -I"$PLAT/include" -I"$PLAT/pkg_inc" -I"$PLAT/pkg_inc/runtime" \\\n'
-        '  "$OUT/src/host/main.cpp" "$OUT/src/host/runtime.cpp" "$OUT/src/host/round.cpp" "$OUT/src/host/plan.cpp" \\\n'
-        '  "$REPO/src/comm/tools/socket/tilexr_sock_exchange.cpp" \\\n'
-        '  -L"$SDK/lib64" -L"$SDK/lib" -L"$ASCEND_HOME_PATH/lib64" -L"$PLAT/lib64" \\\n'
-        '  -Wl,-rpath,"$SDK/lib64:$SDK/lib" \\\n'
-        '  -ltile-comm -ltilexr-diagnostics -lascendcl -lruntime -lpthread \\\n'
-        '  -o "$OUT/build/urma_bench"\n'
-        'cp -a "$ORIG/urma_coalesce_kernel.o" "$OUT/build/urma_coalesce_kernel.o"\n'
-        'ls -la "$OUT/build"\n'
-        'sha256sum "$OUT/build/urma_bench" "$OUT/build/urma_coalesce_kernel.o"\n'
-    )
-    b64 = base64.b64encode(build_sh.encode("utf-8")).decode("ascii")
-    rc, data = ma_exec(ma_script, job_file, "worker-0", f"echo {b64} | base64 -d | bash -s", timeout=120)
-    w0 = data["workers"][0] if isinstance(data, dict) and data.get("workers") else data
-    if rc != 0 or not (isinstance(w0, dict) and w0.get("ok")):
-        sys.stderr.write(json.dumps({"build_err": w0}, ensure_ascii=False)[-2600:])
-        return 1
-    ref_workers = args.get("refresh_workers") or "worker-8,worker-9,worker-10,worker-11,worker-12,worker-13,worker-14,worker-15"
-    rc_ref, _ = ma_exec(ma_script, job_file, ref_workers, f"ls -la {out_dir}/build >/dev/null && echo OK", timeout=45)
-    print(json.dumps({"bin_dir": f"{out_dir}/build", "stdout": w0.get("stdout", ""), "cache_refresh_rc": rc_ref}, ensure_ascii=False, indent=2))
-    return 0
-
-
-def run_matrix(args, ma_script):
-    job_file = Path(args["job_file"])
-    user = args["user"]
-    run_id = args["run_id"]
-    workers_str = args["workers"]
-    worker_list = workers_str.split(",")
-    lead_worker = worker_list[0]
-    worker_ips = args["worker_ips"]
-    nnodes = len(worker_ips)
-    master_ip = args["master_ip"]
-    base_port = int(args.get("base_port", 28850))
-    bin_dir = args["bin_dir"]
-    sdk_dir = args["sdk_dir"]
-    repo_dir = args["repo_dir"]
-    cases_spec = args["cases"]
-    pause_train_flag = bool(args.get("pause_train", True))
-    restore_train_flag = bool(args.get("restore_train", True))
-    train_dir = args["train_dir"]
-    train_py = args["train_py"]
-
-    # 1. Verify binary & ldd on lead_worker
-    check_bin = (
-        "set -euo pipefail\n"
-        "source /usr/local/Ascend/cann-9.2.2/set_env.sh\n"
-        f'export LD_LIBRARY_PATH="{sdk_dir}/lib64:{sdk_dir}/lib:${{LD_LIBRARY_PATH:-}}"\n'
-        f'test -x "{bin_dir}/urma_bench"\n'
-        f'test -f "{bin_dir}/urma_coalesce_kernel.o"\n'
-        f'if ldd "{bin_dir}/urma_bench" | grep -q "not found"; then\n'
-        f'  ldd "{bin_dir}/urma_bench" | grep "not found" >&2\n'
-        '  exit 2\n'
-        'fi\n'
-        'echo BIN_OK\n'
-    )
-    cb64 = base64.b64encode(check_bin.encode("utf-8")).decode("ascii")
-    rc_b, data_b = ma_exec(ma_script, job_file, lead_worker, f"echo {cb64} | base64 -d | bash -s", timeout=45)
-    wb0 = data_b["workers"][0] if isinstance(data_b, dict) and data_b.get("workers") else data_b
-    if rc_b != 0 or not (isinstance(wb0, dict) and wb0.get("ok")):
-        sys.stderr.write(json.dumps({"bin_check_err": wb0}, ensure_ascii=False)[:2400])
-        return 1
-
-    # 2. Check active colleague NPU processes on all participating workers
+def check_busy_workers(ma_script, job_file, workers_str):
     check_py = (
         "import re, subprocess\n"
         "other = []\n"
@@ -178,14 +86,98 @@ def run_matrix(args, ma_script):
     )
     cpb64 = base64.b64encode(check_py.encode("utf-8")).decode("ascii")
     _, data_c = ma_exec(ma_script, job_file, workers_str, f"echo {cpb64} | base64 -d | python3 -", timeout=45)
-    active_admin = [
-        {"name": w.get("name"), "procs": (w.get("stdout") or "").strip()[:400]}
-        for w in (data_c.get("workers") or [])
-        if isinstance(data_c, dict) and (w.get("stdout") or "").strip()
-    ]
-    if active_admin:
-        print(json.dumps({"blocked_by_admin": True, "active_admin": active_admin}, ensure_ascii=False, indent=2))
-        return 0
+    busy = {}
+    if isinstance(data_c, dict) and data_c.get("workers"):
+        for w in data_c["workers"]:
+            s = (w.get("stdout") or "").strip()[:400]
+            if s:
+                busy[w["name"]] = s
+    else:
+        busy["_error"] = str(data_c)[:300]
+    return busy
+
+
+def run_matrix(args, ma_script):
+    job_file = Path(args["job_file"])
+    user = args["user"]
+    run_id = args["run_id"]
+    candidates = args.get("candidate_groups")
+    if candidates:
+        wait_sec = int(args.get("wait_idle_seconds", 240))
+        consec_needed = int(args.get("consecutive_idle", 2))
+        all_workers = ",".join(sorted({w for g in candidates for w in g["workers"].split(",")},
+                                      key=lambda s: int(s.split("-")[1])))
+        streaks = {g["label"]: 0 for g in candidates}
+        deadline = time.monotonic() + wait_sec
+        chosen = None
+        last_busy = {}
+        while True:
+            busy = check_busy_workers(ma_script, job_file, all_workers)
+            last_busy = busy
+            for g in candidates:
+                wset = set(g["workers"].split(","))
+                if "_error" not in busy and not (wset & set(busy.keys())):
+                    streaks[g["label"]] += 1
+                    if streaks[g["label"]] >= consec_needed:
+                        chosen = g
+                        break
+                else:
+                    streaks[g["label"]] = 0
+            if chosen is not None or time.monotonic() >= deadline:
+                break
+            time.sleep(5)
+        if chosen is None:
+            print(json.dumps({"blocked_by_admin": True, "waited_s": wait_sec, "last_busy": last_busy},
+                             ensure_ascii=False, indent=2))
+            return 0
+        workers_str = chosen["workers"]
+        worker_ips = chosen["worker_ips"]
+        master_ip = chosen["master_ip"]
+        chosen_label = chosen["label"]
+    else:
+        workers_str = args["workers"]
+        worker_ips = args["worker_ips"]
+        master_ip = args["master_ip"]
+        chosen_label = args.get("label", "direct")
+        busy = check_busy_workers(ma_script, job_file, workers_str)
+        if busy:
+            print(json.dumps({"blocked_by_admin": True,
+                              "active_admin": [{"name": k, "procs": v} for k, v in busy.items()]},
+                             ensure_ascii=False, indent=2))
+            return 0
+
+    worker_list = workers_str.split(",")
+    lead_worker = worker_list[0]
+    nnodes = len(worker_ips)
+    base_port = int(args.get("base_port", 28850))
+    bin_dir = args["bin_dir"]
+    sdk_dir = args["sdk_dir"]
+    repo_dir = args["repo_dir"]
+    cases_spec = args["cases"]
+    pause_train_flag = bool(args.get("pause_train", True))
+    restore_train_flag = bool(args.get("restore_train", True))
+    train_dir = args["train_dir"]
+    train_py = args["train_py"]
+
+    # Verify binary & ldd on lead_worker
+    check_bin = (
+        "set -euo pipefail\n"
+        "source /usr/local/Ascend/cann-9.2.2/set_env.sh\n"
+        f'export LD_LIBRARY_PATH="{sdk_dir}/lib64:{sdk_dir}/lib:${{LD_LIBRARY_PATH:-}}"\n'
+        f'test -x "{bin_dir}/urma_bench"\n'
+        f'test -f "{bin_dir}/urma_coalesce_kernel.o"\n'
+        f'if ldd "{bin_dir}/urma_bench" | grep -q "not found"; then\n'
+        f'  ldd "{bin_dir}/urma_bench" | grep "not found" >&2\n'
+        '  exit 2\n'
+        'fi\n'
+        'echo BIN_OK\n'
+    )
+    cb64 = base64.b64encode(check_bin.encode("utf-8")).decode("ascii")
+    rc_b, data_b = ma_exec(ma_script, job_file, lead_worker, f"echo {cb64} | base64 -d | bash -s", timeout=45)
+    wb0 = data_b["workers"][0] if isinstance(data_b, dict) and data_b.get("workers") else data_b
+    if rc_b != 0 or not (isinstance(wb0, dict) and wb0.get("ok")):
+        sys.stderr.write(json.dumps({"bin_check_err": wb0}, ensure_ascii=False)[:2400])
+        return 1
 
     relaunch_done = None
     try:
@@ -294,7 +286,6 @@ def run_matrix(args, ma_script):
                 "err_tail": (w.get("stderr") or "")[-300:],
             })
 
-        # Collect node_0 results even if some cases failed
         collect_py = (
             "import json, pathlib\n"
             f"root = pathlib.Path({out_root + '/node_0'!r})\n"
@@ -350,6 +341,8 @@ def run_matrix(args, ma_script):
 
         out = {
             "run_id": run_id,
+            "chosen_group": chosen_label,
+            "workers": workers_str,
             "nnodes": nnodes,
             "bin_dir": bin_dir,
             "run_rc": rc_r,
@@ -376,8 +369,6 @@ def main():
     action = args["action"]
     if action == "run_matrix":
         return run_matrix(args, ma_script)
-    if action == "build_6_2":
-        return build_6_2(args, ma_script)
     if action == "restore_train":
         res = restore_train_exact(
             ma_script, Path(args["job_file"]), args["workers"],
