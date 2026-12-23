@@ -524,6 +524,11 @@ def main():
         return build_all(args, ma_script)
     if action == "check_build":
         return check_build(args, ma_script)
+    if action == "cat_remote":
+        rc, d = ma_exec(ma_script, Path(args["job_file"]), args.get("worker") or "worker-8", f"cat {args['path']}", timeout=30)
+        w0 = d["workers"][0] if isinstance(d, dict) and d.get("workers") else d
+        print((w0.get("stdout") or "").strip() if isinstance(w0, dict) else str(w0))
+        return 0 if rc == 0 else 1
     if action == "run_commit":
         return run_commit(args, ma_script)
     if action == "restore_train":
