@@ -7,9 +7,9 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import modelarts_workers as mw
 
-COMMIT = "46c27eec2ccf831cfc8ca81d96faf40f46e16676"
+COMMIT = "a7c0b689e810c81f0cb6540f964fff9ea596897e"
 USER = "d00943142"
-REMOTE_REPO = f"/mnt/sfsturbo/tilexr/workspaces/{USER}/repos/TileXR-dispatch-46c27eec"
+REMOTE_REPO = f"/mnt/sfsturbo/tilexr/workspaces/{USER}/repos/TileXR-dispatch-a7c0b689"
 ALL_12 = [f"worker-{i}" for i in range(12)]
 
 
