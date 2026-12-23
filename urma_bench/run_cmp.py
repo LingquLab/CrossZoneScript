@@ -159,7 +159,6 @@ def run_matrix(args, ma_script):
     train_dir = args["train_dir"]
     train_py = args["train_py"]
 
-    # Verify binary & ldd on lead_worker
     check_bin = (
         "set -euo pipefail\n"
         "source /usr/local/Ascend/cann-9.2.2/set_env.sh\n"
@@ -190,7 +189,7 @@ def run_matrix(args, ma_script):
             "from pathlib import Path\n"
             f"sys.path.insert(0, {repo_dir + '/tools/urma_coalesce_bench'!r})\n"
             "import run as bench\n"
-            f"SPECS = {json.dumps(cases_spec)}\n"
+            f"SPECS = {cases_spec!r}\n"
             "def main():\n"
             "    ap = argparse.ArgumentParser()\n"
             "    ap.add_argument('--node-index', type=int, required=True)\n"
