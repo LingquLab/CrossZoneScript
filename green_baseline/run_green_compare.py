@@ -40,6 +40,7 @@ def get_idle_npus(key, ip):
 
 def setup_and_build_variant(key, ips, variant, bin_name, first_init=False):
     bundle_bytes = BUNDLE_PATH.read_bytes() if first_init else None
+    t0 = time.time()
 
     def make_build_sh():
         init_part = ""
@@ -129,9 +130,9 @@ echo "BUILT {variant} -> {bin_name}"
     for ip, p in procs:
         out, err = p.communicate(input=bundle_bytes, timeout=240)
         if p.returncode != 0:
-            print(f"BUILD_FAIL {variant} on {ip}: {out.decode('utf-8','replace')[-600:]} | {err.decode('utf-8','replace')[-600:]}", file=sys.stderr)
+            print(f"BUILD_FAIL {variant} on {ip}: {out.decode('utf-8','replace')[-700:]} | {err.decode('utf-8','replace')[-700:]}", file=sys.stderr)
             sys.exit(1)
-        print(f"[BUILD OK] {variant} on {ip}", flush=True)
+        print(f"[BUILD OK] {variant} on {ip} ({time.time()-t0:.1f}s)", flush=True)
 
 
 def run_2p(key, h0, d0, h1, d1, variant, bin_name, extra_args, port, tag):
@@ -165,33 +166,35 @@ def run_2p(key, h0, d0, h1, d1, variant, bin_name, extra_args, port, tag):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--phase", choices=["1", "2", "cleanup"], default="1")
-    args = ap.parse_args()
+    ap.add_argument("--args-file", default=None)
+    ap.add_argument("--phase", default=None)
+    args, _ = ap.parse_known_args()
+    cfg = {}
+    if args.args_file and os.path.isfile(args.args_file):
+        cfg = json.loads(pathlib.Path(args.args_file).read_text(encoding="utf-8"))
+    phase = str(args.phase or cfg.get("phase", "1"))
     key = find_key()
 
-    if args.phase == "cleanup":
+    if phase == "cleanup":
         for ip in HOSTS:
             r = ssh_cmd(key, ip, f"du -sh {EXP} 2>&1 || true; rm -rf {EXP}; ls -ld {EXP} 2>&1 || true; df -h /home | tail -n 1")
             print(f"=== CLEANUP {ip} ===\n{r.stdout.decode('utf-8','replace').strip()}")
         return
 
-    # Pre-check idle NPUs
     idle18 = get_idle_npus(key, HOSTS[0])
     idle63 = get_idle_npus(key, HOSTS[1])
-    print(f"[IDLE-PRE] 18={idle18} 63={idle63}", flush=True)
+    print(f"[IDLE-PRE] phase={phase} 18={idle18} 63={idle63}", flush=True)
 
-    if args.phase == "1":
+    if phase == "1":
         if not ({0, 1, 4}.issubset(set(idle18)) and {0, 4}.issubset(set(idle63))):
             print(f"ERROR: required NPUs busy (18={idle18}, 63={idle63})", file=sys.stderr)
             sys.exit(1)
 
-        # Build RTT, fiveports, dualdie in parallel on both hosts
         setup_and_build_variant(key, HOSTS, "rtt",       "moonep_rtt_matrix", first_init=True)
         setup_and_build_variant(key, HOSTS, "fiveports", "moonep_5p_mpps",    first_init=False)
         setup_and_build_variant(key, [HOSTS[0]], "dualdie", "moonep_dualdie", first_init=False)
 
-        port = 47200
-        # --- Suite A: Dual-Die 2x2 RTT (10,000 rounds/pt) ---
+        port = 47210
         print("\n=== SUITE_A_RTT_10K ===", flush=True)
         rtt_pairs = [
             ("intra_0_1", HOSTS[0], 0, HOSTS[0], 1, "--suite full_rtt_matrix --rounds 1000 --batches 10 --samecard"),
@@ -209,7 +212,6 @@ def main():
                     if r["primitive"] in ("SyncCke", "SyncXn", "MS_to_MS", "HBM_to_HBM", "HBM_to_MS_to_HBM"):
                         print(f"RTT {tag} {r['channel']} {r['primitive']} D{r['r0_die']}D{r['r1_die']}: mean={r['mean_us']:.3f}us 1way={r['one_way_mean_us']:.3f}us jit={r.get('jitter_us',0):.3f}")
 
-        # --- Suite B: 5-Ports 256B~64K (1J vs 4J/2J last-pkt-CKE, Intra + Inter) ---
         print("\n=== SUITE_B_5PORTS_BW_MPPS ===", flush=True)
         b_runs = [
             ("intra_1j", HOSTS[0], 0, HOSTS[0], 1, "--suite p10_c6_35buf_probe --c6-jettys 1 --c6-sq-depth 64 --last-pkt-cke 1"),
@@ -226,7 +228,6 @@ def main():
                 mpps = bw * 1e9 / blk / 1e6
                 print(f"FP {tag} {r['channel']} B={blk} J={r.get('c6_jettys')} sqD={r.get('c6_sq_depth')} L={r.get('hw_loops')} Bufs={r.get('num_banks')} BW={bw:.2f}G Mpps={mpps:.2f} v={r.get('verified')}")
 
-        # --- Suite C: Dual-Die (D0+D1) Concurrent Mpps Ceiling ---
         print("\n=== SUITE_C_DUALDIE_MPPS ===", flush=True)
         port += 1
         rows = run_2p(key, HOSTS[0], 0, HOSTS[0], 1, "dualdie", "moonep_dualdie", "--suite dual_die_mpps", port, "dd_0_1")
@@ -236,7 +237,7 @@ def main():
             mpps = bw * 1e9 / blk / 1e6
             print(f"DD {r.get('case')} B={blk} BW={bw:.2f}G Mpps={mpps:.2f} v={r.get('verified')}")
 
-    elif args.phase == "2":
+    elif phase == "2":
         if len(idle18) < 8:
             print(f"ERROR: 18 needs 8 idle NPUs, got {idle18}", file=sys.stderr)
             sys.exit(1)
