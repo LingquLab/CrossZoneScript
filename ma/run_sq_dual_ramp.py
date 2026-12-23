@@ -23,20 +23,11 @@ def prepare_repo():
 
 
 def main():
-    repo_dir = prepare_repo()
     job_text = (HERE / "job_page.txt").read_text(encoding="utf-8")
     parsed = mw.parse_job_text(job_text)
     key_file = mw.resolve_key_file(parsed, None, None)
     port_range = mw.parse_port_range("30000:30200")
     ssh_bin = mw.find_openssh_tool("ssh") or "ssh"
-
-    up = mw.upload_to_cluster(
-        parsed=parsed, key_file=key_file, port_range=port_range, fallback_end=31000,
-        src_path=repo_dir, dest_path=REMOTE_REPO, kind="repo",
-        workspace_user=USER, namespace="tilexr", explicit_nfs_mount="/mnt/sfsturbo", timeout=240,
-    )
-    if not up.get("ok"):
-        raise RuntimeError(f"upload failed: {up}")
 
     conn = mw.run_remote(
         parsed=parsed, key_file=key_file, port_range=port_range, fallback_end=31000,

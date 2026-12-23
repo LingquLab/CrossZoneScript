@@ -50,6 +50,11 @@ def run_group(wnames, cmd_fn, timeout=360):
 
 
 def build_all():
+    if os.access(f"{BIN_DIR}/urma_bench", os.X_OK) and os.path.isfile(f"{BIN_DIR}/urma_coalesce_kernel.o") and (
+        os.path.isfile(f"{INSTALL_DIR}/lib64/libtile-comm.so") or os.path.isfile(f"{INSTALL_DIR}/lib/libtile-comm.so")
+    ):
+        hb("build_cached")
+        return
     local_sdk = f"/tmp/tilexr/{USER}/{JOB_NAME}/build-sdk-5c71c0b5"
     local_bench = f"/tmp/tilexr/{USER}/{JOB_NAME}/build-bench-5c71c0b5"
     sh = (
@@ -124,7 +129,7 @@ for s in os.listdir("/proc"):
     try:
         raw = open(f"/proc/{{pid}}/cmdline", "rb").read()
         argv = [a.decode("utf-8", "replace") for a in raw.split(b"\\x00") if a]
-        if any(TRAIN_PY in a for a in argv):
+        if any(os.path.basename(a) == "train.py" for a in argv):
             pids.append(pid)
     except Exception:
         pass
