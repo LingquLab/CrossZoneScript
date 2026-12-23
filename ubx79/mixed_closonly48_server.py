@@ -1,0 +1,154 @@
+"""固定源码构建上的首次 EP16 预填矩阵测试，运行状态与性能结果分开保存。"""
+import datetime
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import signal
+import socket
+import subprocess
+import sys
+import time
+ROOT=Path(__file__).resolve().parent
+REVISION='21f9798e5d3a4ce0fa4dda00153514b721ee11b9'
+OLD=Path('/root/ubx79-74a12b6-KT2oHFa3')
+
+def free_port():
+    for base in range(36000,60000,320):
+        probes=[]
+        try:
+            for p in [base,base+4,base+8,base+9,base+10,base+11,base+208]:
+                s=socket.socket();probes.append(s);s.bind(('127.0.0.1',p))
+        except OSError:continue
+        else:return base
+        finally:
+            for s in probes:s.close()
+    raise RuntimeError('No free bootstrap block')
+
+def occupiers():
+    result={}
+    for dev in range(16):
+        p=subprocess.run(['npu-smi','info','-t','proc-mem','-i',str(dev)],capture_output=True,text=True,timeout=8)
+        ids=[int(x) for x in re.findall(r'Process id\s*:\s*(\d+)',p.stdout)]
+        assert p.returncode==0 and (ids or 'No process in device' in p.stdout)
+        if ids:result[dev]=ids
+    return result
+
+def cleanup_occupiers():
+    # 用户已授权清理占用。只处理实时 NPU 占用且能确认身份的测试 worker，使用 pidfd 避免 PID 重用。
+    protected={os.getpid()}
+    parent=os.getppid()
+    while parent>1 and parent not in protected:
+        protected.add(parent)
+        parent=int(Path('/proc',str(parent),'stat').read_text().rsplit(')',1)[1].split()[1])
+    audit=ROOT/'occupant-cleanup.jsonl'
+    for attempt in range(3):
+        busy=occupiers()
+        if not busy:
+            print(json.dumps({'idle_devices':list(range(16))}),flush=True);return
+        handles=[]
+        for pid in sorted({pid for ids in busy.values() for pid in ids}):
+            try:
+                proc=Path('/proc',str(pid))
+                exe=str(proc.joinpath('exe').readlink())
+                cwd=str(proc.joinpath('cwd').readlink())
+                argv=proc.joinpath('cmdline').read_bytes().decode(errors='replace').split(chr(0))
+                cgroup=proc.joinpath('cgroup').read_text()
+                start=proc.joinpath('stat').read_text().rsplit(')',1)[1].split()[19]
+            except OSError:continue
+            known=('/hccl_test/bin/' in exe and exe.endswith('_test')) or (
+                Path(exe).name.startswith('python') and cwd.endswith('/testscript') and
+                any(x.endswith('.py') for x in argv[1:]) and '-c' not in argv)
+            assert known and pid not in protected and '/system.slice/' not in cgroup and str(ROOT) not in ' '.join(argv), 'Occupied by unclassified or current task process: '+str(pid)
+            try:fd=os.pidfd_open(pid)
+            except ProcessLookupError:continue
+            now=proc.joinpath('stat').read_text().rsplit(')',1)[1].split()[19]
+            if now!=start:os.close(fd);continue
+            handles.append((pid,fd,exe,start))
+        for sig in (signal.SIGTERM,signal.SIGKILL):
+            for pid,fd,exe,start in handles:
+                record=dict(pid=pid,exe=exe,start=start,signal=sig.name)
+                with audit.open('a') as h:h.write(json.dumps(record)+'\n');h.flush();os.fsync(h.fileno())
+                try:signal.pidfd_send_signal(fd,sig)
+                except ProcessLookupError:pass
+            if handles:time.sleep(3)
+        for _,fd,_,_ in handles:os.close(fd)
+    assert not occupiers(),'Target devices still occupied after bounded cleanup'
+
+def main():
+    deployment=json.loads((ROOT/'deployment.json').read_text());assert deployment['revision']==REVISION
+    artifacts=json.loads((ROOT/'build-artifacts.json').read_text())
+    for name,h in artifacts.items():assert hashlib.sha256((ROOT/'build'/name).read_bytes()).hexdigest()==h
+    for name,h in deployment['files'].items():assert hashlib.sha256((ROOT/'source'/name).read_bytes()).hexdigest()==h
+    routes=json.loads((ROOT/'verified-route-map.json').read_text());assert len(routes)==16
+    cleanup_occupiers()
+    p=subprocess.run(['bash','-c','source /usr/local/Ascend/ascend-toolkit/set_env.sh >/dev/null && env -0'],capture_output=True,timeout=20)
+    assert p.returncode==0
+    env=dict(x.split('=',1) for x in p.stdout.decode().split(chr(0)) if '=' in x)
+    env={k:v for k,v in env.items() if not k.startswith('TILEXR_') and k not in ('ASCEND_VISIBLE_DEVICES','ASCEND_RT_VISIBLE_DEVICES')}
+    runtime=json.loads((ROOT/'private-runtime.json').read_text())
+    assert hashlib.sha256(Path(runtime['library']).read_bytes()).hexdigest()==runtime['sha256']=='b4cbfd2d1566d57c510f9c9ce1f5f511cb51490ed54bf15480e58c3fbbd8cb41'
+    hccp=Path('/root/selfgz182118911890/run_package/hcomm/x86_64-linux/lib64/libra.so')
+    assert hashlib.sha256(hccp.read_bytes()).hexdigest()=='2dfe7a5d97efab98a38ce666c94bcc3f6a4f474d58cf14a4b342981523ee28e0'
+    rootinfo=Path(json.loads((OLD/'fresh-rootinfo-latest.json').read_text())['rootinfo'])
+    assert hashlib.sha256(rootinfo.read_bytes()).hexdigest()=='3bc281512f4742dd4b20e8e8d1214650058e180251bcf65de1552f6268f2e5b5'
+    env['TILEXR_UDMA_ROOTINFO_PATH']=str(rootinfo)
+    env['LD_LIBRARY_PATH']=':'.join([str(Path(runtime['library']).parent),str(hccp.parent),env.get('LD_LIBRARY_PATH','')])
+    env.update(ASCEND_GLOBAL_LOG_LEVEL='3',ASCEND_SLOG_PRINT_TO_STDOUT='1')
+    attempt=ROOT/('clos-only-attempt-'+datetime.datetime.now().strftime('%Y%m%dT%H%M%S'))
+    attempt.mkdir()
+    output=attempt/'output'
+    env['ASCEND_PROCESS_LOG_PATH']=str(attempt/'runtime-logs')
+    release=ROOT/'source/dispatch/stage1'
+    cmd=[sys.executable,str(release/'tests/hardware/run_mixed.py'),'--build',str(ROOT/'build'),
+         '--output',str(output),'--case',str(release/'fixtures/ep16-bs512-seed20261109.json'),
+         '--clock-install',str(OLD/'clock-install'),'--port',str(free_port()),'--tokens-per-wqe','8','--warmup','10','--measured','50','--clos-only']
+    receipt=dict(revision=REVISION,attempt=str(attempt),state='RUNNING',kind='prefilled_matrix_no_relay_dependency')
+    receipt_file=attempt/'receipt.json'
+    receipt_file.write_text(json.dumps(receipt,indent=2));(ROOT/'current-attempt.json').write_text(json.dumps(receipt))
+    with (attempt/'controller.log').open('wb') as stream:
+        proc=subprocess.Popen(cmd,env=env,stdout=stream,stderr=subprocess.STDOUT,start_new_session=True)
+        receipt['pid']=proc.pid;receipt_file.write_text(json.dumps(receipt,indent=2))
+        start=time.monotonic()
+        while True:
+            try:code=proc.wait(timeout=10);break
+            except subprocess.TimeoutExpired:
+                print(json.dumps({'heartbeat':True,'attempt':str(attempt),'elapsed_s':round(time.monotonic()-start,1)}),flush=True)
+                if time.monotonic()-start<570:continue
+                os.killpg(proc.pid,signal.SIGTERM)
+                try:proc.wait(timeout=8)
+                except subprocess.TimeoutExpired:os.killpg(proc.pid,signal.SIGKILL);proc.wait()
+                code=124;break
+    receipt.update(state='EXITED',exit_code=code);receipt_file.write_text(json.dumps(receipt,indent=2))
+    if code:
+        lines=(attempt/'controller.log').read_text(errors='replace').splitlines()
+        evidence={'failed':receipt,'controller_tail':lines[-8:],'logs':[]}
+        for f in sorted(output.glob('rank*.log')):
+            v=f.read_text(errors='replace').splitlines()
+            markers=[x for x in v if 'MIXED_DOMAIN_' in x]
+            errors=[x for x in v if '[ERROR]' in x or (not x.startswith('[') and any(z in x.lower() for z in ['failed', 'mismatch', 'invalid', 'timed out', 'create traffic domain']))]
+            evidence['logs'].append(dict(name=f.name,domains=markers[-4:],errors=errors[-3:]))
+        print(json.dumps(evidence)[:14000],flush=True);raise SystemExit(code)
+    summary=json.loads((output/'summary.json').read_text())
+    assert summary['payload_verified'] and summary['worker_exit_checked'] and summary['system']['total']['bytes']==142389248
+    assert summary['cores_per_rank']==48 and summary['total_jettys_per_rank']==96
+    assert len(summary['per_jetty'])==768 and summary['active_jettys_per_rank']==48
+    assert summary['traffic_mode']=='clos_only' and summary['mesh_quiet_verified']
+    assert summary['system']['Mesh']['bytes']==0 and all(x['kind']==0 for x in summary['per_jetty'])
+    assert summary['system']['total']==summary['system']['CLOS']
+    # 汇总独立 worker 的验证标记，防止只用计时元数据推断 Mesh 静默。
+    for rank in range(16):
+        log=(output/f'rank{rank}.log').read_text(errors='replace')
+        assert f'MIXED_VERIFIED rank={rank} queues=96 active_queues=48 mesh_quiet_verified=1 rounds=60' in log
+    compact=dict(revision=REVISION,experiment=summary['experiment'],requested_case_passed=True,
+        rootinfo=str(rootinfo),workspace=str(ROOT),attempt=str(attempt),artifact_sha256=artifacts,
+        tokens_per_wqe=8,warmup=10,measured=50,cores_per_rank=48,traffic_mode=summary['traffic_mode'],
+        mesh_quiet_verified=True,active_jettys_per_rank=48,mesh_data_enabled=False,
+        clos_shared_jettys_per_rank=48,mesh_jettys_per_peer=16,
+        system=summary['system'],per_rank=summary['per_rank'],payload_verified=True,worker_exit_checked=True,
+        rank_mean_average_GBps=sum(r['CLOS']['send_GBps']['mean'] for r in summary['per_rank'])/16,
+        summary=str(output/'summary.json'),max_poll_gap_us=max(x['max_poll_gap_us']['max'] for x in summary['per_jetty']))
+    (ROOT/'verified-result.json').write_text(json.dumps(compact,indent=2))
+    print(json.dumps(compact),flush=True)
+if __name__=='__main__':main()
