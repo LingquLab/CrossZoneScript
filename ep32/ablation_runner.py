@@ -49,13 +49,15 @@ def ma_exec(ma_script, job_file, workers, cmd, timeout=120):
 def stop_train(ma_script, job_file, workers, train_dir):
     cmd = (
         f"pkill -TERM -f '{train_dir}/train.py' 2>/dev/null || true; "
+        "pkill -TERM -f 'python.*train\\.py' 2>/dev/null || true; "
         "for i in $(seq 1 20); do "
-        f"  pgrep -f '{train_dir}/train.py' >/dev/null || break; "
+        "  pgrep -f 'train\\.py' >/dev/null || break; "
         "  sleep 1; "
         "done; "
         f"pkill -KILL -f '{train_dir}/train.py' 2>/dev/null || true; "
+        "pkill -KILL -f 'python.*train\\.py' 2>/dev/null || true; "
         "sleep 1; "
-        f"python3 -c \"import subprocess; ls=[l for l in subprocess.check_output(['ps','-eo','pid,args'],text=True).splitlines() if '{train_dir}/train.py' in l and 'python3 -c' not in l]; print('REMAINING='+str(len(ls)))\""
+        "python3 -c \"import subprocess; ls=[l for l in subprocess.check_output(['ps','-eo','pid,args'],text=True).splitlines() if 'train.py' in l and 'python3 -c' not in l]; print('REMAINING='+str(len(ls)))\""
     )
     return ma_exec(ma_script, job_file, workers, cmd, timeout=60)
 
@@ -225,7 +227,7 @@ def run_commit(args, ma_script):
         "            c = open(f'/proc/{pid}/cmdline', 'rb').read().replace(bytes([0]), b' ').decode('utf-8', 'replace').strip()\n"
         "        except Exception:\n"
         "            c = '?'\n"
-        "        if 'synthetic-training-20261221T022447Z/train.py' not in c:\n"
+        "        if 'synthetic-training-20261221T022447Z/train.py' not in c and 'train.py' not in c:\n"
         "            other.append(f'dev{dev}:{pid}:{c[:80]}')\n"
         "            break\n"
         "    if other: break\n"
