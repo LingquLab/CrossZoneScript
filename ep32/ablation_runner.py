@@ -252,6 +252,7 @@ def run_commit(args, ma_script):
         if pause_train_flag:
             stop_train(ma_script, job_file, workers_str, train_dir)
 
+        nnodes = len(worker_ips)
         cases = "\n".join(f"  {ip}) NODE_RANK={idx} ;;" for idx, ip in enumerate(worker_ips))
         extra_env = ""
         extra_arg = ""
@@ -285,7 +286,7 @@ def run_commit(args, ma_script):
             "export ASCEND_SLOG_PRINT_TO_STDOUT=0\n"
             'mkdir -p "$PYTHONPYCACHEPREFIX" "$ASCEND_PROCESS_LOG_PATH"\n'
             f'python3 tests/megamoe_pooled/run_combine_profile.py run "$NODE_RANK" {master_ip} \\\n'
-            f'  --nnodes 4 --tokens 1024 --topk 6 --hidden 5120 --local-experts 6 --aivs "$AIVS"{extra_arg} \\\n'
+            f'  --nnodes {nnodes} --tokens 1024 --topk 6 --hidden 5120 --local-experts 6 --aivs "$AIVS"{extra_arg} \\\n'
             '  --mode "$MODE" --port "$PORT" --timeout 420\n'
         )
         hb64 = base64.b64encode(helper_sh.encode("utf-8")).decode("ascii")
@@ -320,7 +321,7 @@ def run_commit(args, ma_script):
                     reports.append(m.group(1))
                 wstat.append({"name": w.get("name"), "ok": w.get("ok"), "rc": w.get("exit_code"),
                               "out": out[-350:], "err": err[-350:]})
-            if rc_r != 0 or len(reports) != 4:
+            if rc_r != 0 or len(reports) != nnodes:
                 _, diag_d = ma_exec(
                     ma_script, job_file, lead_worker,
                     f"d=$(ls -td /mnt/sfsturbo/tilexr/workspaces/{user}/repos/DeepGEMM-Ascend-{tag}/.build/pooled_combine_profile/node0-* 2>/dev/null | head -n1); "
@@ -331,7 +332,7 @@ def run_commit(args, ma_script):
                 raise RuntimeError(json.dumps({"failed_mode": r_key, "workers": wstat, "diag": diag_out}, ensure_ascii=False))
 
             reports.sort()
-            save_sum = f"/mnt/sfsturbo/tilexr/workspaces/{user}/runs/ep32_{run_label}_{r_key}_summary.json"
+            save_sum = f"/mnt/sfsturbo/tilexr/workspaces/{user}/runs/ep{nnodes*8}_{run_label}_{r_key}_summary.json"
             sum_cmd = (
                 f"cd /mnt/sfsturbo/tilexr/workspaces/{user}/repos/DeepGEMM-Ascend-{tag} && "
                 f"mkdir -p /mnt/sfsturbo/tilexr/workspaces/{user}/runs && "
@@ -392,7 +393,7 @@ def run_commit(args, ma_script):
                 if mode == "full":
                     ndirs = [posixpath.dirname(r) for r in reports]
                     eff_sw = send_workers if send_workers > 0 else 8
-                    full_save = f"/mnt/sfsturbo/tilexr/workspaces/{user}/runs/ep32_{run_label}_{r_key}_52metrics.json"
+                    full_save = f"/mnt/sfsturbo/tilexr/workspaces/{user}/runs/ep{nnodes*8}_{run_label}_{r_key}_52metrics.json"
                     f52_code = (
                         "import collections, json, pathlib, statistics\n"
                         f"ndirs = {ndirs!r}\n"
@@ -472,6 +473,47 @@ def run_commit(args, ma_script):
         return 1
 
 
+def check_build(args, ma_script):
+    job_file = Path(args["job_file"])
+    user = args["user"]
+    tag = args["tag"]
+    build_worker = args.get("build_worker") or "worker-8"
+    workers_str = args.get("workers") or "worker-4,worker-5,worker-6,worker-7,worker-12,worker-13,worker-14,worker-15"
+    cmd = (
+        f"REPO=/mnt/sfsturbo/tilexr/workspaces/{user}/repos/DeepGEMM-Ascend-{tag}; "
+        "echo EXISTS=$(test -d \"$REPO\" && echo 1 || echo 0); "
+        "for m in plain full; do "
+        "  f=\"$REPO/.build/pooled_combine_profile/$m/build.json\"; "
+        "  if [ -f \"$f\" ]; then echo BUILD_$m=$(tr -d '\\n ' < \"$f\"); else echo BUILD_$m=MISSING; fi; "
+        "done; "
+        "echo PROCS=$(ps -eo pid,args | grep -E 'bisheng|run_combine_profile|combine_distributed' | grep -v grep | head -c 400)"
+    )
+    rc, d = ma_exec(ma_script, job_file, build_worker, cmd, timeout=45)
+    check_py = (
+        "import re, subprocess\n"
+        "other = []\n"
+        "train = 0\n"
+        "for dev in range(8):\n"
+        "    out = subprocess.check_output(['npu-smi', 'info', '-t', 'proc-mem', '-i', str(dev)], text=True)\n"
+        "    for pid in re.findall('Process id:([0-9]+)', out):\n"
+        "        try:\n"
+        "            c = open(f'/proc/{pid}/cmdline', 'rb').read().replace(bytes([0]), b' ').decode('utf-8', 'replace').strip()\n"
+        "        except Exception:\n"
+        "            c = '?'\n"
+        "        if 'train.py' in c:\n"
+        "            train += 1\n"
+        "        else:\n"
+        "            other.append(f'dev{dev}:{pid}:{c[:70]}')\n"
+        "print(f'train={train} other={len(other)} ' + ' | '.join(other[:3]))\n"
+    )
+    cb64 = base64.b64encode(check_py.encode("utf-8")).decode("ascii")
+    _, dp = ma_exec(ma_script, job_file, workers_str, f"echo {cb64} | base64 -d | python3 -", timeout=45)
+    occ = {w.get("name"): (w.get("stdout") or "").strip() for w in (dp.get("workers") or []) if isinstance(dp, dict)}
+    w0 = d["workers"][0] if isinstance(d, dict) and d.get("workers") else d
+    print(json.dumps({"rc": rc, "build_check": (w0.get("stdout") or "").strip() if isinstance(w0, dict) else str(w0), "occupancy": occ}, ensure_ascii=False, indent=2))
+    return 0
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--args-file", type=Path, required=True)
@@ -480,6 +522,8 @@ def main():
     action = args["action"]
     if action == "build_all":
         return build_all(args, ma_script)
+    if action == "check_build":
+        return check_build(args, ma_script)
     if action == "run_commit":
         return run_commit(args, ma_script)
     if action == "restore_train":
