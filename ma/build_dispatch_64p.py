@@ -79,23 +79,25 @@ fi
 
 cd "{REMOTE_REPO}"
 export CCC_OVERRIDE_OPTIONS=+-U__cpp_concepts
-bisheng -O2 --npu-arch=dav-3510 --cce-aicore-only \
-  -mllvm -enable-hiipu-vf-loop-unroll \
-  -mllvm -cce-aicore-dcpreload-args=false \
-  -Wno-deprecated-declarations -std=c++20 \
-  -Ideep_gemm/include -I"$ASCEND_HOME_PATH/include" \
-  -I"$ASCEND_HOME_PATH/aarch64-linux/asc/include/adv_api" \
-  -I"$TXR_INC" \
-  -c tests/megamoe_pooled/dispatch_snapshot.asc -o "$LOCAL_BUILD/dispatch_snapshot.rel.o"
-ld.lld -m aicorelinux -Ttext 0 --no-mmap-output-file \
-  "$LOCAL_BUILD/dispatch_snapshot.rel.o" -o "$LOCAL_BUILD/dispatch_snapshot.o"
+if [ ! -f "$LOCAL_BUILD/dispatch_snapshot.o" ]; then
+  bisheng -O2 --npu-arch=dav-3510 --cce-aicore-only \
+    -mllvm -enable-hiipu-vf-loop-unroll \
+    -mllvm -cce-aicore-dcpreload-args=false \
+    -Wno-deprecated-declarations -std=c++20 \
+    -Ideep_gemm/include -I"$ASCEND_HOME_PATH/include" \
+    -I"$ASCEND_HOME_PATH/aarch64-linux/asc/include/adv_api" \
+    -I"$TXR_INC" \
+    -c tests/megamoe_pooled/dispatch_snapshot.asc -o "$LOCAL_BUILD/dispatch_snapshot.rel.o"
+  ld.lld -m aicorelinux -Ttext 0 --no-mmap-output-file \
+    "$LOCAL_BUILD/dispatch_snapshot.rel.o" -o "$LOCAL_BUILD/dispatch_snapshot.o"
+fi
 
 /usr/bin/g++ -O2 -std=c++20 -pthread \
   -Ideep_gemm/include -I"$ASCEND_HOME_PATH/include" \
   -L"$ASCEND_HOME_PATH/lib64" -Wl,-rpath,"$ASCEND_HOME_PATH/lib64" \
   -Wl,-rpath-link,"$ASCEND_HOME_PATH/lib64" -Wl,--allow-shlib-undefined \
   tests/megamoe_pooled/dispatch_multirank_host.cpp \
-  -lascendcl -lhccl -ldl -o "$LOCAL_BUILD/dispatch_multirank_host"
+  -lascendcl -lhccl -lhcomm -lc_sec -ldl -o "$LOCAL_BUILD/dispatch_multirank_host"
 
 cp "$LOCAL_BUILD/dispatch_snapshot.o" "{REMOTE_BUILD}/dispatch_snapshot.o.tmp.$$"
 mv -f "{REMOTE_BUILD}/dispatch_snapshot.o.tmp.$$" "{REMOTE_BUILD}/dispatch_snapshot.o"
