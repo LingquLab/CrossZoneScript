@@ -74,6 +74,7 @@ def main():
         fallback_end=31000,
         workspace_user=USER,
         namespace="tilexr",
+        explicit_nfs_mount="/mnt/sfsturbo",
         timeout=90,
     )
     if not ws.get("all_ok"):
@@ -90,6 +91,7 @@ def main():
         kind="repo",
         workspace_user=USER,
         namespace="tilexr",
+        explicit_nfs_mount="/mnt/sfsturbo",
         timeout=300,
     )
     if not up.get("ok"):
