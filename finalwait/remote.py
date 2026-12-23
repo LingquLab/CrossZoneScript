@@ -114,7 +114,8 @@ def main(config,assets):
                 lines=f.read_text(errors='replace').splitlines()
                 errors=[x for x in lines if any(s in x.lower() for s in ('error:','fatal','assertion','failed','runtime error','addresssanitizer'))]
                 if errors or f.name.startswith('model-'):
-                    logs[f.name]=dict(bytes=f.stat().st_size,sha256=sha(f),bounded_tail=(errors or lines[-3:])[:6])
+                    logs[f.name]=dict(bytes=f.stat().st_size,sha256=sha(f),
+                        bounded_tail=lines[-6:] if f.name.startswith('model-') else (errors or lines[-3:])[:6])
         print(json.dumps(dict(read_only=True,exists=p.is_dir(),own_live_work=live(p),logs=logs,
             completed_cases=len(list(p.glob('*.validated.json'))),
             failure=json.loads((p/'STOP_FAILURE.json').read_text()) if (p/'STOP_FAILURE.json').exists() else None)),flush=True)
