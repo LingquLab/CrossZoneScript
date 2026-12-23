@@ -150,9 +150,13 @@ while time.monotonic() < deadline:
 for pid in [pid for pid in pids if os.path.exists(f"/proc/{{pid}}")]:
     try: os.kill(pid, signal.SIGKILL)
     except ProcessLookupError: pass
-time.sleep(1.5)
-p2 = subprocess.run("npu-smi info 2>/dev/null | awk '/Process id/{{f=1;next}} f && /^\\| [0-9]/{{print $4}}'", shell=True, capture_output=True, text=True)
-rem = [int(x) for x in p2.stdout.split() if x.isdigit()]
+rem = []
+for _ in range(12):
+    p2 = subprocess.run("npu-smi info 2>/dev/null | awk '/Process id/{{f=1;next}} f && /^\\| [0-9]/{{print $4}}'", shell=True, capture_output=True, text=True)
+    rem = [int(x) for x in p2.stdout.split() if x.isdigit()]
+    if not rem:
+        break
+    time.sleep(1.0)
 print("__STOP__" + json.dumps({{"ok": len(rem) == 0, "stopped": len(pids), "remaining": rem}}))
 if rem:
     raise SystemExit(1)
@@ -307,9 +311,9 @@ try:
     prepare_nodes(DUAL_POD)
 
     hb("stop_train")
+    touched = True
     if not stop_train_only(DUAL_POD):
         raise RuntimeError("stop_train_only failed on DUAL_POD")
-    touched = True
 
     best_tag, best_qps, best_env, best_bw = SCREEN_CFGS[0][0], SCREEN_CFGS[0][1], SCREEN_CFGS[0][2], -1.0
     port = 29300
