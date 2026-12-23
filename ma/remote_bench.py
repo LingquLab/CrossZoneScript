@@ -10,6 +10,7 @@ INSTALL_DIR = f"{REPO}/install"
 TRAIN_PY = "/home/ma-user/modelarts/user-job-dir/clock/synthetic-training-20261221T022447Z/train.py"
 TRAIN_DIR = "/home/ma-user/modelarts/user-job-dir/clock/synthetic-training-20261221T022447Z"
 TRAIN_BIN = "/home/ma-user/anaconda3/envs/PyTorch-2.10.0/bin/python3"
+EID_ROOTINFO = f"/tmp/tilexr/{USER}/{JOB_NAME}/hccl_rootinfo_eid.json"
 WORKERS = json.loads("__WORKERS_JSON_B64__")
 COMM_IP = WORKERS[0]["ip"]
 
@@ -39,6 +40,33 @@ def run_all(cmd_fn, timeout=300):
             except Exception as exc:
                 out[wname] = {"rc": -1, "stdout": "", "stderr": str(exc)}
     return out
+
+
+def prepare_eid_rootinfo():
+    py = f"""
+import json, os
+dst = {EID_ROOTINFO!r}
+os.makedirs(os.path.dirname(dst), exist_ok=True)
+ri = json.load(open("/etc/hccl_rootinfo.json"))
+for item in (ri.get("rank_list") or []):
+    new_levels = []
+    for lv in (item.get("level_list") or []):
+        addrs = [a for a in (lv.get("rank_addr_list") or []) if a.get("addr_type") == "EID"]
+        if addrs:
+            lv2 = dict(lv)
+            lv2["rank_addr_list"] = addrs
+            new_levels.append(lv2)
+    item["level_list"] = new_levels
+tmp = dst + ".tmp"
+with open(tmp, "w", encoding="utf-8") as f:
+    json.dump(ri, f)
+os.replace(tmp, dst)
+print("__RI_OK__")
+"""
+    b64 = base64.b64encode(py.encode()).decode("ascii")
+    res = run_all(lambda w: f"python3 -c 'import base64; exec(base64.b64decode(\"{b64}\").decode())'", timeout=30)
+    ok = all(r["rc"] == 0 and "__RI_OK__" in r["stdout"] for r in res.values())
+    return ok, {w: r["rc"] for w, r in res.items()}
 
 
 def stop_train_only():
@@ -171,7 +199,8 @@ def run_phase(run_root, phase_name, port, env_extra, bench_args, timeout):
         node_idx = w["node_index"]
         out_dir = f"{run_root}/nodes/{wname}/results/{phase_name}"
         local_tmp = f"/tmp/tilexr/{USER}/{JOB_NAME}/{phase_name}"
-        env_lines = "\n".join(f"export {k}={shlex.quote(str(v))}" for k, v in env_extra.items())
+        env_all = {"TILEXR_UDMA_ROOTINFO_PATH": EID_ROOTINFO, **env_extra}
+        env_lines = "\n".join(f"export {k}={shlex.quote(str(v))}" for k, v in env_all.items())
         sh = (
             "set -euo pipefail\n"
             "source /usr/local/Ascend/cann-9.2.2/set_env.sh\n"
@@ -207,15 +236,34 @@ def get_diag(run_root, phase_name):
     return d
 
 
-t0 = time.monotonic()
-rt = json.load(open("/user/config/jobstart_hccl.json"))
-rl = rt.get("rank_list") or []
-sp_info = []
-for i in range(0, len(rl), 8):
-    item = rl[i]
-    lmap = {lv.get("net_layer"): lv.get("net_instance_id") for lv in (item.get("level_list") or [])}
-    sp_info.append({"rank0": item.get("rank_id"), "local_id": item.get("local_id"), "layer1": lmap.get(1)})
+def collect_results(run_root, phase_name):
+    root = f"{run_root}/nodes/worker-0/results/{phase_name}"
+    rows = []
+    for p in sorted(glob.glob(root + "/*/result.json")):
+        d = json.load(open(p))
+        c = d["case"]
+        bw = d["bandwidth_gb_s_per_rank"]
+        us = d["slowest_rank_us"]
+        rows.append({
+            "gm": c["group_mode"],
+            "bs": c["bs"],
+            "rb": c["row_bytes"],
+            "mt": c["mesh_transport"],
+            "p50_us": round(us["p50"], 2),
+            "min_us": round(us["min"], 2),
+            "max_us": round(us["max"], 2),
+            "tot_p50": round(bw["total"]["p50"], 3),
+            "tot_mean": round(bw["total"]["mean"], 3),
+            "clos_p50": round(bw.get("clos", {}).get("p50", 0.0), 3),
+            "mesh_p50": round(bw.get("fullmesh", {}).get("p50", 0.0), 3),
+            "sq_bb": d["max_sq_bb_per_qp"],
+            "cqes": d["max_cqes_per_qp"],
+            "slots": d["source_slots_min_rank"],
+        })
+    return rows
 
+
+t0 = time.monotonic()
 ts = dt.datetime.now(dt.timezone(dt.timedelta(hours=8))).strftime("%Y%m%d_%H%M%S")
 run_root = f"/mnt/sfsturbo/tilexr/workspaces/{USER}/runs/{ts}_cross_supernode_bw"
 
@@ -223,14 +271,18 @@ report = {
     "ok": False,
     "run_root": run_root,
     "selected_workers": [{"node_index": w["node_index"], "worker": w["name"], "host": w["host"], "ip": w["ip"]} for w in WORKERS],
-    "superpod_layer1_unique": sorted({s["layer1"] for s in sp_info if s.get("layer1")}),
-    "superpod_map": sp_info,
     "smoke_attempts": [],
-    "results": [],
+    "results_urma": [],
+    "results_mem": [],
 }
 
 stopped = False
 try:
+    ri_ok, ri_rcs = prepare_eid_rootinfo()
+    report["eid_rootinfo"] = {"ok": ri_ok, "rcs": ri_rcs}
+    if not ri_ok:
+        raise RuntimeError("Failed to prepare EID-filtered rootinfo")
+
     stop_ok, stop_detail = stop_train_only()
     report["stop_train"] = {"ok": stop_ok, "detail": stop_detail}
     if not stop_ok:
@@ -263,6 +315,7 @@ try:
     mode_name, env_extra = working_env
     report["working_mode"] = mode_name
 
+    # Phase 1: Full URMA matrix (72 cases: 8 BS x 3 row_bytes x 3 group_modes)
     full_args = [
         "--timeout", "120",
         "--bs", "512", "1024", "1536", "2048", "2560", "3072", "3584", "4096",
@@ -276,32 +329,26 @@ try:
     report["full_urma_rcs"] = {w: r["rc"] for w, r in fres.items()}
     if not full_ok:
         report["full_urma_diag"] = get_diag(run_root, "full_urma")
+    report["results_urma"] = collect_results(run_root, "full_urma")
 
-    root = f"{run_root}/nodes/worker-0/results/full_urma"
-    rows = []
-    for p in sorted(glob.glob(root + "/*/result.json")):
-        d = json.load(open(p))
-        c = d["case"]
-        bw = d["bandwidth_gb_s_per_rank"]
-        us = d["slowest_rank_us"]
-        rows.append({
-            "gm": c["group_mode"],
-            "bs": c["bs"],
-            "rb": c["row_bytes"],
-            "mt": c["mesh_transport"],
-            "p50_us": round(us["p50"], 2),
-            "min_us": round(us["min"], 2),
-            "max_us": round(us["max"], 2),
-            "tot_p50": round(bw["total"]["p50"], 3),
-            "tot_mean": round(bw["total"]["mean"], 3),
-            "clos_p50": round(bw.get("clos", {}).get("p50", 0.0), 3),
-            "mesh_p50": round(bw.get("fullmesh", {}).get("p50", 0.0), 3),
-            "sq_bb": d["max_sq_bb_per_qp"],
-            "cqes": d["max_cqes_per_qp"],
-            "slots": d["source_slots_min_rank"],
-        })
-    report["results"] = rows
-    report["ok"] = bool(full_ok and len(rows) == 72)
+    # Phase 2: If IPC worked, also measure intra-node FullMesh MTE (mem) for group32_interleaved (24 cases)
+    if full_ok and mode_name == "ipc1_memclock":
+        mem_args = [
+            "--timeout", "120",
+            "--bs", "512", "1024", "1536", "2048", "2560", "3072", "3584", "4096",
+            "--row-bytes", "5120", "5280", "10240",
+            "--qps", "16:8",
+            "--mesh-transports", "mem",
+            "--group-modes", "group32_interleaved",
+        ]
+        mres = run_phase(run_root, "full_mem", 28760, env_extra, mem_args, timeout=300)
+        mem_ok = all(r["rc"] == 0 and "__BENCH_DONE__" in r["stdout"] for r in mres.values())
+        report["full_mem_rcs"] = {w: r["rc"] for w, r in mres.items()}
+        if not mem_ok:
+            report["full_mem_diag"] = get_diag(run_root, "full_mem")
+        report["results_mem"] = collect_results(run_root, "full_mem")
+
+    report["ok"] = bool(full_ok and len(report["results_urma"]) == 72)
 except Exception as exc:
     report["error"] = str(exc)
 finally:
