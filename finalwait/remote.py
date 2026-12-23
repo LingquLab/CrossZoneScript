@@ -51,17 +51,23 @@ def build(p):
     original=dict((label,[x.replace(str(old),str(p)) for x in argv])
         for label,argv in json.loads((old/'BUILD_COMMANDS.json').read_text()))
     cxx=original['host-build'][0]
-    model=[cxx,'-std=c++14','-O1','-g','-fsanitize=address,undefined','-fno-omit-frame-pointer',
+    model=[cxx,'-std=c++14','-O0','-g','-D_GLIBCXX_ASSERTIONS',
         '-I'+str(p/'model_stubs'),'-I'+str(p/'include'),'-I'+str(SOURCE/'include'),
         '-I'+str(p/'issue32'),str(p/'issue32/test.cpp'),'-o',str(p/'finalwait-model')]
-    command(p,'model-build',model)
-    command(p,'model-test',[str(p/'finalwait-model')],timeout=60,
-        env=dict(os.environ,ASAN_OPTIONS='detect_leaks=0'))
+    command(p,'model-build-plain',model)
+    command(p,'model-test-plain',[str(p/'finalwait-model')],timeout=60)
+    optimized=[('-O2' if x=='-O0' else (str(p/'finalwait-model-o2') if x==str(p/'finalwait-model') else x)) for x in model]
+    command(p,'model-build-o2',optimized)
+    command(p,'model-test-o2',[str(p/'finalwait-model-o2')],timeout=60)
+    save(p/'MODEL_VALIDATION.json',dict(cxx_standard=14,debug_assertion_model=True,
+        optimized_assertion_model=True,asan_covered=False,
+        asan_unavailable_log_sha256=sha(p/'model-build.log') if (p/'model-build.log').exists() else None))
     flags=[original['kernel-build'][0],'-xcce','--cce-aicore-only','--cce-aicore-arch=dav-c310-vec',
         '-DCATLASS_ARCH=3510','-O2','-std=gnu++17','-mllvm','-cce-aicore-stack-size=0x8000',
         '-mllvm','-cce-aicore-function-stack-size=0x8000','-mllvm','-cce-aicore-dcci-insert-for-scalar=false',
         '-DTILEXR_HAVE_PTO_SDMA=1',*[x for x in original['kernel-build'] if x.startswith('-I')]]
-    commands=[('model-build',model),('model-test',[str(p/'finalwait-model')])]
+    commands=[('model-build-plain',model),('model-test-plain',[str(p/'finalwait-model')]),
+        ('model-build-o2',optimized),('model-test-o2',[str(p/'finalwait-model-o2')])]
     for stem,src in (('kernel','issue32/kernel.cpp'),('clock','clock.cpp')):
         cmd=flags+['-MMD','-MF',str(p/(stem+'.d')),'-c',str(p/src),'-o',str(p/(stem+'.o'))]
         commands.append((stem+'-build',cmd));command(p,stem+'-build',cmd)
@@ -91,7 +97,9 @@ def build(p):
     external += [BASE/n for n in ('host','kernel.bin','warm.bin','FINAL_ISSUE32_RESULTS.json','execution-provenance.json')]
     files=set(json.loads((p/'input-manifest.json').read_text()))|{'host','final-host','baseline.bin','kernel.bin',
         'warm.bin','BUILD_COMMANDS.json','PLAN.json','input-manifest.json','BASELINE_PROVENANCE.json',
-        'model-test.log','model-test.exit.json','model-build.exit.json'}
+        'model-test-plain.log','model-test-plain.exit.json','model-test-o2.log','model-test-o2.exit.json','MODEL_VALIDATION.json'}
+    files.update(n for n in ('model-build.log','model-build.exit.json','PREPARE_RECOVERY.json',
+        'remote.before-model-recovery.py') if (p/n).is_file())
     save(p/'execution-provenance.json',dict(files={n:sha(p/n) for n in sorted(files)},
         external_inputs={str(f):sha(f) for f in sorted(set(external))},hostname=socket.gethostname(),port=31537,device=1))
     print(json.dumps(dict(build_verified=True,model_test_passed=True,no_device_work_launched=True,
@@ -143,6 +151,23 @@ def main(config,assets):
             pair_orders=[['w2','final'],['final','w2'],['w2','final']],
             final_wait_calls_per_channel=1,final_marker_slots_per_channel=13,
             final_scratch_bytes=53248,original_archives_immutable=True,no_production_source_changes=True))
+        build(p);return
+    if phase=='resume_prepare':
+        assert p.is_dir() and not (p/'execution-provenance.json').exists()
+        assert not list(p.glob('*.command.json')) and not (p/'kernel-build.log').exists()
+        assert json.loads((p/'model-build.exit.json').read_text())['exit_code']==1
+        assert 'cannot find -lasan' in (p/'model-build.log').read_text()
+        manifest=json.loads((p/'input-manifest.json').read_text())
+        assert all(sha(p/n)==h for n,h in manifest.items()), 'Deployed input changed'
+        backup=p/'remote.before-model-recovery.py';assert not backup.exists()
+        shutil.copy2(p/'remote.py',backup)
+        for n in ('remote.py','README.md'):
+            data=base64.b64decode(assets[n]['data']);assert hashlib.sha256(data).hexdigest()==assets[n]['sha256']
+            (p/n).write_bytes(data);manifest[n]=assets[n]['sha256']
+        save(p/'input-manifest.json',manifest)
+        save(p/'PREPARE_RECOVERY.json',dict(reason='CPU model linker cannot find libasan',
+            retained_log_sha256=sha(p/'model-build.log'),kernel_source_unchanged=True,
+            replacement='C++14 O0 and O2 assertion models; no ASan coverage claimed',no_device_work_launched=True))
         build(p);return
     assert p.is_dir() and phase in ('CAL','RUN','status')
     if phase=='status':

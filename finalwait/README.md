@@ -28,3 +28,7 @@ card 1 defers about 300 seconds; unknown effects or any failure stop later cases
 Report paired ratios and median/min/max for end-to-end, all-submitted, final wait,
 payload GB/s and Mpps. Summed worker wait intervals are not elapsed wall time.
 Historical archives remain immutable; no production source changes.
+
+When the CPU-model linker lacks libasan, retain the linker log and qualify
+coverage explicitly. Run both C++14 O0 and O2 assertion models instead; do not
+claim sanitizer coverage or install system libraries as part of this experiment.
