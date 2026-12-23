@@ -481,10 +481,16 @@ def run_full5(args, ma_script):
                 run_entry["diag"] = dd["workers"][0].get("stdout", "")[-1400:] if isinstance(dd, dict) and dd.get("workers") else str(dd)[:600]
 
             out["runs"].append(run_entry)
+            post_other = check_other_npu_procs(ma_script, job_file, workers_str, train_marker)
+            if post_other:
+                run_entry["contaminated"] = True
+                run_entry["post_other_npu"] = post_other
+                out["contaminated"] = True
+                break
             if not all_pass and bool(rspec.get("stop_on_fail", False)):
                 break
 
-        if restore_train_flag:
+        if restore_train_flag and not out.get("contaminated"):
             relaunch_done = restore_train_exact(ma_script, job_file, workers_str, train_dir, train_py)
             out["train_restore"] = relaunch_done
 
@@ -495,6 +501,34 @@ def run_full5(args, ma_script):
             relaunch_done = restore_train_exact(ma_script, job_file, workers_str, train_dir, train_py)
         sys.stderr.write(json.dumps({"error": str(exc)[:2200], "train_restore": relaunch_done}, ensure_ascii=False)[:2800])
         return 1
+
+
+def cleanup_own_full5(args, ma_script):
+    job_file = Path(args["job_file"])
+    user = args["user"]
+    workers_str = args["workers"]
+    sh = (
+        f"pkill -TERM -f '/workspaces/{user}/repos/DeepGEMM-Ascend-full5-' 2>/dev/null || true\n"
+        f"pkill -TERM -f '/workspaces/{user}/scripts/run_full5_' 2>/dev/null || true\n"
+        "sleep 2\n"
+        f"pkill -KILL -f '/workspaces/{user}/repos/DeepGEMM-Ascend-full5-' 2>/dev/null || true\n"
+        f"pkill -KILL -f '/workspaces/{user}/scripts/run_full5_' 2>/dev/null || true\n"
+        "python3 - <<'PY'\n"
+        "import subprocess\n"
+        f"needle = '/workspaces/{user}/repos/DeepGEMM-Ascend-full5-'\n"
+        "ls = [l for l in subprocess.check_output(['ps', '-eo', 'pid,args'], text=True).splitlines() if needle in l and 'python3 -' not in l]\n"
+        "print('OWN_FULL5_REMAINING=' + str(len(ls)))\n"
+        "PY\n"
+    )
+    b64 = base64.b64encode(sh.encode("utf-8")).decode("ascii")
+    rc, data = ma_exec(ma_script, job_file, workers_str, f"echo {b64} | base64 -d | bash -s", timeout=60)
+    res = {}
+    if isinstance(data, dict) and data.get("workers"):
+        res = {w["name"]: (w.get("stdout") or "").strip() for w in data["workers"]}
+    else:
+        res = {"rc": rc, "raw": str(data)[:400]}
+    print(json.dumps({"cleanup_own_full5": res}, ensure_ascii=False, indent=2))
+    return 0
 
 
 def main():
@@ -509,6 +543,8 @@ def main():
         return build_full5(args, ma_script)
     if action == "run_full5":
         return run_full5(args, ma_script)
+    if action == "cleanup_own_full5":
+        return cleanup_own_full5(args, ma_script)
     if action == "restore_train":
         res = restore_train_exact(
             ma_script, Path(args["job_file"]), args["workers"],
