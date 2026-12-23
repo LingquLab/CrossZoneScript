@@ -163,6 +163,8 @@ def main() -> int:
             dest_path=REMOTE_REPO,
             kind="repo",
             workspace_user="admin",
+            namespace="tilexr",
+            explicit_nfs_mount="/mnt/sfsturbo",
             timeout=180,
         )
     finally:
