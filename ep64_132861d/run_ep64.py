@@ -135,5 +135,18 @@ raise SystemExit(p.returncode)
 except Exception as exc:
     final={'status':'FAIL','scope':'EP64 staged deployment and performance test','run_id':run_id,'error_type':type(exc).__name__,'detail':str(exc)[:650],'completed_cases':len(results),'saved_completed_cases':results,'evidence_directory':str(LOCAL),'no_additional_workload_dispatched':True}
 (LOCAL/'result.json').write_text(json.dumps(final,indent=2),encoding='utf-8')
-print(json.dumps(final),flush=True)
+# Full per-rank metrics stay in saved evidence; export compact parallel arrays.
+export=dict(final)
+for key in ['cases','saved_completed_cases']:
+    if key not in export:continue
+    export[key]=[]
+    for case in final[key]:
+        compact={k:v for k,v in case.items() if k not in ['per_rank','hardware']}
+        compact['per_rank_metric_columns']=['rank','physical_worker','local_device','mean','median','min','max','p95','standard_deviation','coefficient_of_variation']
+        compact['per_rank_duration_us']={task:[[r['rank'],r['physical_worker'],r['local_device']]+[r['task_types'][task]['duration_us'][k] for k in ['mean','median','min','max','p95','standard_deviation','coefficient_of_variation']] for r in case['per_rank']] for task in case['per_rank'][0]['task_types']}
+        compact['hardware']=[{'worker':h['worker'],'hostname':h['hostname'],'selected_lines':h['selected_lines']} for h in case['hardware']]
+        export[key].append(compact)
+body=json.dumps(export)
+assert len(body.encode('utf-8'))<=60000,'bounded result exceeded safe export limit; full result saved'
+print(body,flush=True)
 raise SystemExit(0 if final['status']=='PASS' else 1)

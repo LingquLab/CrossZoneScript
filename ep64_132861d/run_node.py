@@ -42,6 +42,12 @@ try:
     board=subprocess.run(['npu-smi','info','-t','board','-i','0'],capture_output=True,text=True,timeout=15)
     hardware=[line.strip() for line in board.stdout.splitlines() if any(k in line for k in ['Product Name','NPU Name','Chip Name','Board ID'])]
     (local/'hardware.json').write_text(json.dumps({'hostname':socket.gethostname(),'worker':worker,'query_exit':board.returncode,'selected_lines':hardware},indent=2))
+    health=[]
+    for device in range(8):
+        h=subprocess.run(['npu-smi','info','-t','health','-i',str(device)],capture_output=True,text=True,timeout=15)
+        (local/('health-device'+str(device)+'.log')).write_text(h.stdout+h.stderr)
+        health.append({'device':device,'query_exit':h.returncode,'lines':[line.strip() for line in h.stdout.splitlines() if any(k in line for k in ['Health','Warning','Alarm','Fault'])][:8]})
+    (local/'health.json').write_text(json.dumps({'health_is_not_launch_gate':True,'devices':health},indent=2))
     for local_rank in range(8):
         env=os.environ.copy();runtime=local/('runtime-rank'+str(node*8+local_rank));runtime.mkdir()
         env['FULL5_LOCAL_RUNTIME']=str(runtime);env['PYTHONPYCACHEPREFIX']=str(runtime/'pycache')
@@ -70,7 +76,7 @@ except Exception as exc:
 finally:
     for f in logs:f.close()
     # Runtime/plog stays local; archive the selected reproducibility evidence once.
-    for name in ['hardware.json','ranks']:
+    for name in ['hardware.json','health.json','ranks']:
         source=local/name
         if source.is_dir():shutil.copytree(source,final/name,dirs_exist_ok=True)
         elif source.is_file():shutil.copy2(source,final/name)
