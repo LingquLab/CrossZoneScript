@@ -203,7 +203,10 @@ def run_commit(args, ma_script):
     intra_urma = args.get("intra_urma", None)
     qp_ports = args.get("qp_ports", None)
     send_workers = int(args.get("send_workers", 0))
-    modes = args.get("modes") or ["plain", "d7"]
+    default_aivs = int(args.get("aivs", 16))
+    run_matrix = args.get("run_matrix")
+    if not run_matrix:
+        run_matrix = [{"mode": m, "aivs": default_aivs} for m in (args.get("modes") or ["plain", "d7"])]
     commit = args["commit"]
     sdk_prefix = args["sdk_prefix"]
     master_ip = args["master_ip"]
@@ -263,6 +266,7 @@ def run_commit(args, ma_script):
             "set -euo pipefail\n"
             'MODE="${1:?mode}"\n'
             f'PORT="${{2:-{base_port}}}"\n'
+            f'AIVS="${{3:-{default_aivs}}}"\n'
             f'REPO="/mnt/sfsturbo/tilexr/workspaces/{user}/repos/DeepGEMM-Ascend-{tag}"\n'
             'cd "$REPO"\n'
             'ls "$REPO/.build/pooled_combine_profile/$MODE" >/dev/null\n'
@@ -277,11 +281,11 @@ def run_commit(args, ma_script):
             "export COMBINE_SLICE_CHANNELS=0\n"
             f"{extra_env}"
             f'export PYTHONPYCACHEPREFIX="/tmp/tilexr/{user}/pycache_{run_label}"\n'
-            f'export ASCEND_PROCESS_LOG_PATH="/tmp/tilexr/{user}/plog_{run_label}_${{MODE}}_n${{NODE_RANK}}"\n'
+            f'export ASCEND_PROCESS_LOG_PATH="/tmp/tilexr/{user}/plog_{run_label}_${{MODE}}_a${{AIVS}}_n${{NODE_RANK}}"\n'
             "export ASCEND_SLOG_PRINT_TO_STDOUT=0\n"
             'mkdir -p "$PYTHONPYCACHEPREFIX" "$ASCEND_PROCESS_LOG_PATH"\n'
             f'python3 tests/megamoe_pooled/run_combine_profile.py run "$NODE_RANK" {master_ip} \\\n'
-            f'  --nnodes 4 --tokens 1024 --topk 6 --hidden 5120 --local-experts 6 --aivs 16{extra_arg} \\\n'
+            f'  --nnodes 4 --tokens 1024 --topk 6 --hidden 5120 --local-experts 6 --aivs "$AIVS"{extra_arg} \\\n'
             '  --mode "$MODE" --port "$PORT" --timeout 420\n'
         )
         hb64 = base64.b64encode(helper_sh.encode("utf-8")).decode("ascii")
@@ -295,10 +299,15 @@ def run_commit(args, ma_script):
             raise RuntimeError("failed to write helper script")
 
         results = {"tag": tag, "run_label": run_label, "send_workers": send_workers, "intra_urma": intra_urma, "qp_ports": qp_ports, "commit": commit, "blocked_by_admin": False}
-        for mode in modes:
+        multi_aiv = len(set(int(x.get("aivs", default_aivs)) for x in run_matrix)) > 1
+        for r_idx, r_item in enumerate(run_matrix):
+            mode = r_item["mode"]
+            aivs = int(r_item.get("aivs", default_aivs))
+            r_port = int(r_item.get("port", base_port + r_idx * 4))
+            r_key = f"{mode}_aiv{aivs}" if multi_aiv else mode
             rc_r, data_r = ma_exec(
                 ma_script, job_file, workers_str,
-                f"bash {helper_path} {mode} {base_port}",
+                f"bash {helper_path} {mode} {r_port} {aivs}",
                 timeout=480,
             )
             reports = []
@@ -319,10 +328,10 @@ def run_commit(args, ma_script):
                     timeout=60,
                 )
                 diag_out = diag_d["workers"][0].get("stdout", "")[-1200:] if isinstance(diag_d, dict) and diag_d.get("workers") else str(diag_d)[-600:]
-                raise RuntimeError(json.dumps({"failed_mode": mode, "workers": wstat, "diag": diag_out}, ensure_ascii=False))
+                raise RuntimeError(json.dumps({"failed_mode": r_key, "workers": wstat, "diag": diag_out}, ensure_ascii=False))
 
             reports.sort()
-            save_sum = f"/mnt/sfsturbo/tilexr/workspaces/{user}/runs/ep32_{run_label}_{mode}_summary.json"
+            save_sum = f"/mnt/sfsturbo/tilexr/workspaces/{user}/runs/ep32_{run_label}_{r_key}_summary.json"
             sum_cmd = (
                 f"cd /mnt/sfsturbo/tilexr/workspaces/{user}/repos/DeepGEMM-Ascend-{tag} && "
                 f"mkdir -p /mnt/sfsturbo/tilexr/workspaces/{user}/runs && "
@@ -331,7 +340,7 @@ def run_commit(args, ma_script):
             rc_s, data_s = ma_exec(ma_script, job_file, lead_worker, sum_cmd, timeout=90)
             sw0 = data_s["workers"][0] if isinstance(data_s, dict) and data_s.get("workers") else data_s
             if rc_s != 0 or not (isinstance(sw0, dict) and sw0.get("ok")):
-                raise RuntimeError(f"summary {mode} failed: {sw0}")
+                raise RuntimeError(f"summary {r_key} failed: {sw0}")
             summary_obj = json.loads(sw0["stdout"])
 
             if mode in ("d7", "full"):
@@ -376,14 +385,14 @@ def run_commit(args, ma_script):
                 pb64 = base64.b64encode(pipe_code.encode("utf-8")).decode("ascii")
                 _, pd = ma_exec(ma_script, job_file, lead_worker, f"echo {pb64} | base64 -d | python3 -", timeout=60)
                 try:
-                    results[f"pipe_utilization_{mode}"] = json.loads(pd["workers"][0]["stdout"].strip())
+                    results[f"pipe_utilization_{r_key}"] = json.loads(pd["workers"][0]["stdout"].strip())
                 except Exception as exc:
-                    results[f"pipe_utilization_{mode}"] = {"parse_error": str(exc), "raw": str(pd)[:400]}
+                    results[f"pipe_utilization_{r_key}"] = {"parse_error": str(exc), "raw": str(pd)[:400]}
 
                 if mode == "full":
                     ndirs = [posixpath.dirname(r) for r in reports]
                     eff_sw = send_workers if send_workers > 0 else 8
-                    full_save = f"/mnt/sfsturbo/tilexr/workspaces/{user}/runs/ep32_{run_label}_full_52metrics.json"
+                    full_save = f"/mnt/sfsturbo/tilexr/workspaces/{user}/runs/ep32_{run_label}_{r_key}_52metrics.json"
                     f52_code = (
                         "import collections, json, pathlib, statistics\n"
                         f"ndirs = {ndirs!r}\n"
@@ -437,16 +446,16 @@ def run_commit(args, ma_script):
                     fb64 = base64.b64encode(f52_code.encode("utf-8")).decode("ascii")
                     _, fd = ma_exec(ma_script, job_file, lead_worker, f"echo {fb64} | base64 -d | python3 -", timeout=60)
                     try:
-                        results["full_52metrics"] = json.loads(fd["workers"][0]["stdout"].strip())
+                        results[f"full_52metrics_{r_key}"] = json.loads(fd["workers"][0]["stdout"].strip())
                     except Exception as exc:
-                        results["full_52metrics"] = {"parse_error": str(exc), "raw": str(fd)[:400]}
+                        results[f"full_52metrics_{r_key}"] = {"parse_error": str(exc), "raw": str(fd)[:400]}
 
-            results[mode] = {"reports": reports, "summary_path": save_sum, "summary": summary_obj}
+            results[r_key] = {"aivs": aivs, "mode": mode, "reports": reports, "summary_path": save_sum, "summary": summary_obj}
             _, post_dc = ma_exec(ma_script, job_file, workers_str, f"echo {cb64} | base64 -d | python3 -", timeout=45)
             post_other = [{"name": w.get("name"), "procs": (w.get("stdout") or "").strip()[:300]} for w in (post_dc.get("workers") or []) if isinstance(post_dc, dict) and (w.get("stdout") or "").strip()]
             if post_other:
-                results[mode]["contaminated"] = True
-                results[mode]["post_other_npu"] = post_other
+                results[r_key]["contaminated"] = True
+                results[r_key]["post_other_npu"] = post_other
                 results["contaminated"] = True
                 break
 

@@ -342,6 +342,11 @@ def run_full5(args, ma_script):
             iterations = int(rspec.get("iterations", 25))
             cold_l2 = int(rspec.get("cold_l2", 0))
             profile = int(rspec.get("profile", 0))
+            ng = int(rspec.get("ng", 32))
+            nw = int(rspec.get("nw", 16))
+            nd = int(rspec.get("nd", 16))
+            ns = int(rspec.get("ns", 16))
+            nc = int(rspec.get("nc", 16))
             intra_node = rspec.get("intra_node", "auto")
             qp_ports = rspec.get("qp_ports", "auto")
             clock_align = int(rspec.get("clock_align", 1))
@@ -374,6 +379,7 @@ def run_full5(args, ma_script):
                 f"  --master-addr {master_ip} --master-port {base_port} --domain {domain} \\\n"
                 f'  --log-dir "{log_parent}" \\\n'
                 f"  --tokens {tokens} --local-experts {local_experts} --topk {topk} --shared {shared} --hidden {hidden} \\\n"
+                f"  --ng {ng} --nw {nw} --nd {nd} --ns {ns} --nc {nc} \\\n"
                 f"  --intra-node {intra_node} --qp-ports {qp_ports} \\\n"
                 f"  --verify {verify} --warmup {warmup} --iterations {iterations} \\\n"
                 f"  --clock-align {clock_align} --clock-align-mode {clock_align_mode} \\\n"
@@ -422,7 +428,9 @@ def run_full5(args, ma_script):
                 "commit": rspec.get("commit"),
                 "params": {
                     "tokens": tokens, "local_experts": local_experts, "topk": topk,
-                    "shared": shared, "hidden": hidden, "intra_node": intra_node,
+                    "shared": shared, "hidden": hidden,
+                    "cores": f"{ng}G+{nw}W+{nd}D+{ns}S+{nc}C",
+                    "intra_node": intra_node,
                     "qp_ports": qp_ports, "cold_l2": cold_l2, "profile": profile,
                     "verify": verify, "warmup": warmup, "iterations": iterations,
                 },
