@@ -59,8 +59,19 @@ file=paths[0]
 with file.open(encoding='utf-8-sig') as f:rows=list(csv.DictReader(f))
 name='megamoe_pooled_full5_stage4'
 groups={}
+def normalize(row):
+    def field(*keys):
+        return next((row[k].strip() for k in keys if (row.get(k) or '').strip()),'')
+    names=[field(k) for k in ['Name','Kernel Name','Op Name','Task Name']]
+    row['Name']=name if name in names else next((v for v in names if v),'')
+    kind=field('Task Type','Type')
+    if kind==row['Name']:kind=''
+    row['Type']='AIV_METADATA' if 'AIV_METADATA' in (kind,field('Accelerator Core')) else kind or 'UNSPECIFIED'
+    for col in ('Start Time(us)','Duration(us)','Wait Time(us)'):
+        row[col]=field('Task '+col,col)
 for row in rows:
-    if row.get('Name')==name:groups.setdefault(row.get('Type','UNKNOWN'),[]).append(row)
+    normalize(row)
+    if row['Name']==name:groups.setdefault(row['Type'],[]).append(row)
 assert groups,'target kernel missing from raw profiler'
 exps=[r for r in rows if 'exp' in r.get('Name','').lower() and r.get('Type')!='AIV_METADATA']
 assert len(exps)==20,('exp kernel count',len(exps))
@@ -72,13 +83,17 @@ analyses=[];samples=[]
 for kind,target in groups.items():
     if kind=='AIV_METADATA':continue
     assert len(target)==30,(kind,len(target))
+    for r in target:
+        assert all(math.isfinite(float(r[k])) and float(r[k])>=0 for k in ['Start Time(us)','Duration(us)'])
+        if r['Wait Time(us)'] in ('N/A','NA','-'):r['Wait Time(us)']=''
+        if r['Wait Time(us)']:assert math.isfinite(float(r['Wait Time(us)'])) and float(r['Wait Time(us)'])>=0
     target.sort(key=lambda r:float(r['Start Time(us)']))
     padding_end=max(float(r['Start Time(us)'])+float(r['Duration(us)']) for r in exps)
     assert float(target[0]['Start Time(us)'])>=padding_end-1,('padding order violation',padding_end,target[0])
     keep=target[5:]
-    entry={'kernel_name':name,'task_type':kind,'accelerator_core':target[0].get('Accelerator Core'),'raw_target_calls':30,'retained':25,'duration_us':desc([float(r['Duration(us)']) for r in keep]),'wait_us':desc([float(r['Wait Time(us)']) for r in keep]),'inter_kernel_gap_us':desc([float(target[i]['Start Time(us)'])-float(target[i-1]['Start Time(us)'])-float(target[i-1]['Duration(us)']) for i in range(1,30)]),'first_target_after_all_padding':True}
+    entry={'kernel_name':name,'task_type':kind,'accelerator_core':target[0].get('Accelerator Core'),'raw_target_calls':30,'retained':25,'duration_us':desc([float(r['Duration(us)']) for r in keep]),'wait_us':desc([float(r['Wait Time(us)']) for r in keep]) if all(r['Wait Time(us)'] for r in keep) else None,'inter_kernel_gap_us':desc([float(target[i]['Start Time(us)'])-float(target[i-1]['Start Time(us)'])-float(target[i-1]['Duration(us)']) for i in range(1,30)]),'first_target_after_all_padding':True}
     analyses.append(entry)
-    for i,r in enumerate(target):samples.append({'rank':rank,'call_index':i,'retained':i>=5,'kernel_name':name,'task_type':kind,'start_us':float(r['Start Time(us)']),'duration_us':float(r['Duration(us)']),'wait_us':float(r['Wait Time(us)'])})
+    for i,r in enumerate(target):samples.append({'rank':rank,'call_index':i,'retained':i>=5,'kernel_name':name,'task_type':kind,'start_us':float(r['Start Time(us)']),'duration_us':float(r['Duration(us)']),'wait_us':float(r['Wait Time(us)']) if r['Wait Time(us)'] else None})
 assert analyses
 with (out/'kernel-samples.csv').open('w') as f:
     writer=csv.DictWriter(f,fieldnames=list(samples[0]));writer.writeheader();writer.writerows(samples)

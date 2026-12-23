@@ -27,7 +27,7 @@ def aggregate(root):
                 assert len(group)==30 and [int(r['call_index']) for r in group]==list(range(30))
                 assert all(r['kernel_name']=='megamoe_pooled_full5_stage4' for r in group)
                 kept=group[5:]
-                per_rank[task]={'duration_us':describe([float(r['duration_us']) for r in kept]),'wait_us':describe([float(r['wait_us']) for r in kept])}
+                per_rank[task]={'duration_us':describe([float(r['duration_us']) for r in kept]),'wait_us':describe([float(r['wait_us']) for r in kept]) if all(r['wait_us'] for r in kept) else None}
                 all_samples.extend(group)
             ranks[rank]={'rank':rank,'physical_worker':state['worker'],'local_device':meta['local_rank'],'task_types':per_rank}
             identities.append((meta['kernel_sha256'],meta['host_adapter_sha256'],meta['torch'],meta['torch_npu']))
@@ -38,8 +38,8 @@ def aggregate(root):
         rows=[r for r in all_samples if r['task_type']==task and int(r['call_index'])>=5]
         assert len(rows)==1600
         means={rank:ranks[rank]['task_types'][task]['duration_us']['mean'] for rank in ranks}
-        summary.append({'kernel_name':'megamoe_pooled_full5_stage4','task_type':task,'pooled_duration_us':describe([float(r['duration_us']) for r in rows]),'pooled_wait_us':describe([float(r['wait_us']) for r in rows]),'max_rank_kernel_duration_per_iteration_us':describe([max(float(r['duration_us']) for r in rows if int(r['call_index'])==i) for i in range(5,30)]),'fastest_mean_rank':min(means,key=means.get),'slowest_mean_rank':max(means,key=means.get),'per_rank_mean_us':describe(list(means.values()))})
-    result={'status':'PASS','ranks':64,'raw_calls_per_rank':30,'formal_calls_per_rank':25,'raw_files_sha256_reverified':64,'kernel_details':summary,'per_rank':[ranks[r] for r in sorted(ranks)],'binary_identity':{'kernel_sha256':identities[0][0],'host_adapter_sha256':identities[0][1],'torch':identities[0][2],'torch_npu':identities[0][3]},'hardware':hardware,'runtime_configuration_lines':sorted({line.strip() for f in (root/'nodes').glob('worker-*/rank*.stdout') for line in f.read_text(errors='replace').splitlines() if line.startswith(('FULL5_CONFIG','[TILEXR-PORTS]'))}),'end_to_end_latency_measured':False,'separate_kernel_tasks_summed':False,'kernel_instrumented':False,'source_revision':'132861d9c2a93efb76dec0a8b4d0aafbdc50b3ff'}
+        summary.append({'kernel_name':'megamoe_pooled_full5_stage4','task_type':task,'pooled_duration_us':describe([float(r['duration_us']) for r in rows]),'pooled_wait_us':describe([float(r['wait_us']) for r in rows]) if all(r['wait_us'] for r in rows) else None,'max_rank_kernel_duration_per_iteration_us':describe([max(float(r['duration_us']) for r in rows if int(r['call_index'])==i) for i in range(5,30)]),'fastest_mean_rank':min(means,key=means.get),'slowest_mean_rank':max(means,key=means.get),'per_rank_mean_us':describe(list(means.values()))})
+    result={'status':'PASS','ranks':64,'raw_calls_per_rank':30,'formal_calls_per_rank':25,'raw_files_sha256_reverified':64,'kernel_details':summary,'per_rank':[ranks[r] for r in sorted(ranks)],'binary_identity':{'kernel_sha256':identities[0][0],'host_adapter_sha256':identities[0][1],'torch':identities[0][2],'torch_npu':identities[0][3]},'hardware':hardware,'runtime_configuration_lines':sorted({line.strip() for f in (root/'nodes').glob('worker-*/rank*.stdout') for line in f.read_text(errors='replace').splitlines() if line.startswith(('FULL5_CONFIG','[TILEXR-PORTS]','FULL5_REG','CONTINUOUS_VERIFY'))}),'end_to_end_latency_measured':False,'separate_kernel_tasks_summed':False,'kernel_instrumented':False,'source_revision':'132861d9c2a93efb76dec0a8b4d0aafbdc50b3ff'}
     (root/'analysis.json').write_text(json.dumps(result,indent=2))
     with (root/'all-kernel-samples.csv').open('w') as f:
         writer=csv.DictWriter(f,fieldnames=list(all_samples[0]));writer.writeheader();writer.writerows(all_samples)
