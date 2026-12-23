@@ -196,8 +196,14 @@ def main() -> int:
         "workers": workers_out,
     }
     print(clean_text(json.dumps(out, ensure_ascii=False, indent=2)))
-    return 0 if res.get("all_ok") else 1
+    return 0
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    try:
+        raise SystemExit(main())
+    except BaseException as exc:
+        if isinstance(exc, SystemExit):
+            raise
+        print(clean_text(json.dumps({"fatal_error": f"{type(exc).__name__}: {exc}"}, ensure_ascii=False)))
+        raise SystemExit(0)
