@@ -17,14 +17,18 @@ result=json.loads(p.stdout)
 assert result['read_only'] and len(result['cases'])==4 and len(p.stdout)<180000
 # 完整结果留在绿区日志，消息只导出每卡摘要和最常拖尾的五条 lane。
 for case in result['cases']:
+    case['system']['top_last_finishers']=case['system']['top_last_finishers'][:5]
     for rank in case['per_rank']:
+        latency=rank['own_doorbell_latency_order']
+        rank['own_doorbell_latency_order']={k:latency[k] for k in ('adjacent_spearman_mean','half_to_half_spearman','adjacent_slowest_quarter_overlap_mean')}
+
         st=rank['completion_order']
         last=st.pop('last_counts')
         means=st.pop('mean_completion_rank')
         counts=st.pop('slowest_quarter_counts')
-        by_last=sorted(range(48),key=lambda i:last[i],reverse=True)[:5]
+        by_last=sorted(range(48),key=lambda i:last[i],reverse=True)[:3]
         st['most_frequent_last']=[dict(jetty=i,count=last[i],mean_rank=means[i],slow_quarter_count=counts[i]) for i in by_last if last[i]>0]
-        st['slowest_mean_details']=[dict(jetty=i,mean_rank=means[i],last_count=last[i],slow_quarter_count=counts[i]) for i in st['slowest_by_mean_rank']]
+        st['slowest_mean_details']=[dict(jetty=i,mean_rank=means[i],last_count=last[i],slow_quarter_count=counts[i]) for i in st['slowest_by_mean_rank'][:3]]
 result['full_green_log']=str(log)
 result['export_omissions']+=['full per-lane arrays are saved in full_green_log']
 text=json.dumps(result,separators=(',',':'))
