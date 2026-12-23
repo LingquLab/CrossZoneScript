@@ -254,22 +254,24 @@ else:
         tfp = tdir / f"rank{{rk:04d}}_timer.csv"
         if tfp.is_file():
             by_evt = {{}}
+            min_c = None
+            max_c = None
             with tfp.open() as f:
                 rd = csv.DictReader(f)
-                cols = rd.fieldnames or []
                 for row in rd:
-                    name = row.get("event") or row.get("name") or row.get("tag") or "unknown"
-                    dur = None
-                    for dk in ("duration_us", "dur_us", "duration"):
-                        if dk in row and row[dk]:
-                            dur = float(row[dk])
-                            break
-                    if dur is not None:
-                        by_evt.setdefault(name, []).append(dur)
+                    fam = row.get("family") or row.get("event") or "unknown"
+                    sc = int(row["start_cycle"])
+                    ec = int(row["end_cycle"])
+                    if min_c is None or sc < min_c:
+                        min_c = sc
+                    if max_c is None or ec > max_c:
+                        max_c = ec
+                    dur_us = (ec - sc) / 1000.0
+                    by_evt.setdefault(fam, []).append(dur_us)
             timer_summary[label] = {{
                 "rank": rk,
-                "cols": cols[:8],
-                "events": {{k: {{"cnt": len(v), "sum_us": round(sum(v), 2), "mean_us": round(statistics.fmean(v), 2), "max_us": round(max(v), 2)}} for k, v in sorted(by_evt.items())[:25]}}
+                "span_us": round((max_c - min_c) / 1000.0, 2) if min_c is not None else 0.0,
+                "families": {{k: {{"cnt": len(v), "sum_us": round(sum(v), 1), "mean_us": round(statistics.fmean(v), 2), "max_us": round(max(v), 2)}} for k, v in sorted(by_evt.items())}}
             }}
 
     out = {{
@@ -381,6 +383,8 @@ def main() -> int:
     repo_dir = args["repo_dir"]
     out_root = args["out_root"]
     local_folder = args.get("local_folder", "megamoe_ep64_bs1024_pr43_409f609")
+    run_modes = list(args.get("modes", ["v0", "v5"]))
+    analyze_modes = list(args.get("analyze_modes", run_modes))
     warmups = int(args.get("warmups", 50))
     iters = int(args.get("iterations", 100))
     max_wait_s = int(args.get("max_wait_seconds", 900))
@@ -428,8 +432,10 @@ def main() -> int:
 
     mode_results = {}
     restart_res = None
+    port_map = {"v0": 29910, "v5": 29920}
     try:
-        for mode, port in (("v0", 29910), ("v5", 29920)):
+        for mode in run_modes:
+            port = port_map[mode]
             script = make_pr43_script(mode, repo_dir, out_root, master_addr, port, job_id, warmups, iters)
             bres = run_all_workers(ssh_bin, entry, key_file, workers, script, timeout=540, worker_timeout=510, out_limit=10000)
             rec = {
@@ -449,18 +455,20 @@ def main() -> int:
     finally:
         restart_res = run_all_workers(ssh_bin, entry, key_file, workers, RESTART_TRAIN_SCRIPT, timeout=90, worker_timeout=60, out_limit=800)
 
-    # Analyze & pull traces for each passing mode
-    for mode in ("v0", "v5"):
+    # Analyze & pull traces for each passing mode (and re-analyze any prior mode in analyze_modes)
+    for mode in analyze_modes:
+        if mode not in mode_results:
+            mode_results[mode] = {"ok": True, "reused_prior_run": True}
         if mode_results[mode]["ok"]:
             analysis = analyze_pr43_on_worker0(ssh_bin, entry, key_file, out_root, mode)
             mode_results[mode]["analysis"] = analysis
-            if analysis.get("ok"):
+            if analysis.get("ok") and mode in run_modes:
                 mode_results[mode]["profile_pull"] = pull_selected_traces(
                     ssh_bin, entry, key_file, out_root, mode, int(analysis["slowest_rank"]), local_folder
                 )
 
     out = {
-        "ok": all(mode_results[m]["ok"] for m in ("v0", "v5")),
+        "ok": all(mode_results[m]["ok"] for m in run_modes),
         "commit": "409f609c672d16b368ea97001daa91b7e8c94012",
         "wait": {"polls": polls, "wait_elapsed_s": wait_elapsed},
         "stop_train": stop_info,
