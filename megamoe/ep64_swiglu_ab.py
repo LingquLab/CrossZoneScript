@@ -170,8 +170,14 @@ def do_run(cases):
         print("  " + (pjson[0] if pjson else "NO_PROF"))
 
 def main():
-    raw = os.environ.get("CROSS_ZONE_ARGS") or (sys.argv[1] if len(sys.argv) > 1 else "{}")
-    args = json.loads(raw)
+    args = {}
+    if "--args-file" in sys.argv:
+        p = sys.argv[sys.argv.index("--args-file") + 1]
+        args = json.loads(open(p, encoding="utf-8").read())
+    elif os.environ.get("CROSS_ZONE_ARGS"):
+        args = json.loads(os.environ["CROSS_ZONE_ARGS"])
+    elif len(sys.argv) > 1:
+        args = json.loads(sys.argv[1])
     mode = args.get("mode", "build")
     if mode == "build":
         do_build()
