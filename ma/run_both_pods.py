@@ -1,0 +1,53 @@
+#!/usr/bin/env python3
+"""Green driver: run identical pack=1 Dispatch 16:8 URMA BS=512..4096 matrix on single-pod 64P and dual-pod 32P+32P."""
+import base64, json, sys
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+import modelarts_workers as mw
+
+ALL_12 = [f"worker-{i}" for i in range(12)]
+
+
+def main():
+    job_text = (HERE / "job_page.txt").read_text(encoding="utf-8")
+    parsed = mw.parse_job_text(job_text)
+    key_file = mw.resolve_key_file(parsed, None, None)
+    port_range = mw.parse_port_range("30000:30200")
+    ssh_bin = mw.find_openssh_tool("ssh") or "ssh"
+
+    conn = mw.run_remote(
+        parsed=parsed, key_file=key_file, port_range=port_range, fallback_end=31000,
+        exec_cmd="hostname", selected_workers=ALL_12, timeout=60,
+    )
+    if not conn.get("all_ok"):
+        raise RuntimeError(f"connect failed: {conn}")
+    workers_payload = [
+        {"name": w["name"], "ip": w["ip"],
+         "ssh_target": w.get("ssh_target") or w["ip"],
+         "ssh_port": w["ssh_port"], "host": (w.get("stdout") or "").strip()}
+        for w in conn["workers"]
+    ]
+
+    template = (HERE / "remote_both_pods.py").read_text(encoding="utf-8")
+    b64_workers = base64.b64encode(json.dumps(workers_payload).encode()).decode("ascii")
+    script = template.replace(
+        'ALL_WORKERS = json.loads("__WORKERS_JSON_B64__")',
+        f'ALL_WORKERS = json.loads(base64.b64decode("{b64_workers}").decode())',
+    )
+    report = mw.run_entry_python(parsed["entry"], key_file, script, timeout=840, ssh_bin=ssh_bin)
+    print(f"OK={report.get('ok')} ELAPSED={report.get('elapsed_s')} SP={report.get('sp_ok')} DP={report.get('dp_ok')} RESTORE_4_7={report.get('restore_4_7')} RESTORE={report.get('restore_ok')}")
+    print("RUN_ROOT=" + str(report.get("run_root")))
+    if report.get("error"):
+        print("ERROR=" + str(report.get("error")))
+    print("HEADER=topo,mode,bs,rb,p50_us,tot_bw,clos_bw,mesh_bw")
+    for row in (report.get("csv") or []):
+        print(row)
+    if not report.get("ok"):
+        sys.stderr.write(f"FAILED: {report.get('error')} sp={report.get('sp_ok')} dp={report.get('dp_ok')} restore={report.get('restore_ok')}\n")
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()
