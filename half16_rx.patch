@@ -1,0 +1,2719 @@
+diff --git a/tools/urma_coalesce_bench/abi.h b/tools/urma_coalesce_bench/abi.h
+index 6b696ed..0538e38 100644
+--- a/tools/urma_coalesce_bench/abi.h
++++ b/tools/urma_coalesce_bench/abi.h
+@@ -18,12 +18,35 @@ constexpr uint32_t kWaveMaxTasks = kQueuesPerCore * kTokensPerDoorbell;
+ constexpr uint32_t kFanoutStages = 2;
+ constexpr uint32_t kFanoutThreads = 128;
+ 
+-// 参照 TileXR combine-ht-multi-jetty 与 exp/urma.hpp：
+-// 普通 WQE flag=0；中间批尾置 COMPLETION(0x20)；阶段最后一条置 RO|COMP_ORDER|FENCE|COMPLETION(0x2D)。
++// 参照 TileXR combine-ht-multi-jetty、DeepGEMM-Ascend combine_tilexr.hpp 与 exp/urma.hpp：
++// 普通数据 WQE flag=0；中间批尾置 COMPLETION(0x20)；纯 CQ 尾包置 RO|COMP_ORDER|FENCE|COMPLETION(0x2D)；
++// Ready-Tail 通知首包置 SO|COMP_ORDER|FENCE(0x0E)，末包置 SO|COMP_ORDER|FENCE|COMPLETION(0x2E)。
++constexpr uint32_t kSqeFlagStrongOrder = 0x02U;
++constexpr uint32_t kSqeFlagOrderedFence = 0x0EU;
+ constexpr uint32_t kSqeFlagCompletion = 0x20U;
+ constexpr uint32_t kSqeFlagFencedCompletion = 0x2DU;
++constexpr uint32_t kSqeFlagOrderedFenceCompletion = 0x2EU;
+ constexpr uint32_t kWaveFlagRingDoorbell = 1U << 0;
+ 
++enum RxChannel : uint32_t {
++    kRxChanFullmesh = 0,
++    kRxChanIntraClosSix = 1,
++    kRxChanIntraClosTwo = 2,
++    kRxChanInterClosSix = 3,
++    kRxChanInterClosTwo = 4,
++    kRxChannelCount = 5,
++};
++
++constexpr uint32_t kMaxRxSenderBlocks = 64;
++constexpr uint32_t kFlagSlotBytes = 64;
++constexpr uint32_t kFlagSrcTagOffset = 0;       // [0, 4096): 每轮 64B 源 Ready Tag 槽
++constexpr uint32_t kFlagBarrierOffset = 4096;   // [4096, 8192): 卡内 Phase 0 栅栏（64 × 64B）
++constexpr uint32_t kFlagRxMatrixOffset = 16384; // [16384, 57344): [2 phase][5 channel][64 src_rank] × 64B
++
++constexpr uint32_t kPhaseSyncPerQp = 0;
++constexpr uint32_t kPhaseSyncRankCq = 1;
++constexpr uint32_t kPhaseSyncGroupRx = 2;
++
+ enum Column : uint32_t {
+     OutWord, Head, Control, TargetHint, Tp, Segment, Eid0, Eid1, Eid2, Eid3,
+     RemoteToken, RemoteLo, RemoteHi, LocalToken, LocalLo, LocalHi, SgeCount, Length, ColumnCount
+@@ -56,7 +79,7 @@ struct Queue {
+     uint32_t firstBatch;
+     uint32_t batches;
+     uint32_t finalHead;
+-    uint32_t reserved;
++    uint32_t channel;
+     uint32_t memOffset;
+     uint32_t memCount;
+ };
+@@ -158,4 +181,43 @@ struct CoreTrace {
+     uint64_t drainDoneCycle;
+ };
+ static_assert(sizeof(CoreTrace) == 32);
++
++struct RxKernelControl {
++    uint32_t senderBlocks;
++    uint32_t monitorCount;
++    uint32_t roundTag;
++    uint32_t phaseSyncMode;
++    uint64_t barrierBase;
++    uint64_t rxFlagBase;
++    uint64_t expectedMasks[2][kRxChannelCount];
++};
++static_assert(sizeof(RxKernelControl) == 112);
++
++struct TxCoreTrace {
++    uint64_t tStart;
++    uint64_t tP0FirstDb;
++    uint64_t tP0LastDb;
++    uint64_t tP0CqDone;
++    uint64_t tP0BarrierDone;
++    uint64_t tP1FirstDb;
++    uint64_t tP1LastDb;
++    uint64_t tP1CqDone;
++    uint32_t channel;
++    uint32_t qp;
++};
++static_assert(sizeof(TxCoreTrace) == 72);
++
++struct RxChannelTrace {
++    uint64_t tStart[2];
++    uint64_t tFirst[2];
++    uint64_t tHalf[2];
++    uint64_t tAll[2];
++    uint32_t expectedCount[2];
++};
++static_assert(sizeof(RxChannelTrace) == 72);
++
++struct RxTimingOutput {
++    TxCoreTrace tx[kMaxRxSenderBlocks];
++    RxChannelTrace rx[kRxChannelCount];
++};
+ } // namespace UrmaBench
+diff --git a/tools/urma_coalesce_bench/device/bench.cpp b/tools/urma_coalesce_bench/device/bench.cpp
+index bf0e9d6..1896eda 100644
+--- a/tools/urma_coalesce_bench/device/bench.cpp
++++ b/tools/urma_coalesce_bench/device/bench.cpp
+@@ -4,6 +4,7 @@
+  */
+ #include "abi.h"
+ #include "kernel_operator.h"
++#include "simt_api/common_functions.h"
+ #include "simt_api/device_functions.h"
+ #include <tilexr/comm/udma/device/api.h>
+ #include <tilexr/profiling/device/recorder.h>
+@@ -1011,6 +1012,537 @@ __aicore__ inline void RunPacedCore(GM_ADDR phasesAddr, GM_ADDR wavesAddr, GM_AD
+         WriteU64Dev(drainDoneCycle, traceWords + 6);
+     }
+ }
++
++__aicore__ inline void SignalLocalBarrier(uint64_t barrierBase, uint32_t slot, uint32_t roundTag)
++{
++    auto *words = reinterpret_cast<__gm__ uint32_t *>(barrierBase);
++    st_dev(roundTag, words + uint64_t(slot) * (kFlagSlotBytes / sizeof(uint32_t)), 0);
++}
++
++// 1-warp (32-lane) SIMT 并行栅栏等待：一次覆盖最多 64 个槽位，替代 31~44 次串行标量 DCCI+ld_dev（~6us -> ~0.4us）。
++__simt_vf__ __aicore__ LAUNCH_BOUND(32) inline void VfWaitLocalBarrier(
++    __gm__ uint32_t *barrierWords, uint32_t slotCount, uint32_t roundTag)
++{
++    constexpr uint32_t kStride = kFlagSlotBytes / sizeof(uint32_t);
++    const uint32_t lane = threadIdx.x;
++    bool pending0 = lane < slotCount;
++    bool pending1 = (lane + 32U) < slotCount;
++    while ((asc_ballot(pending0) | asc_ballot(pending1)) != 0U) {
++        if (pending0 && asc_ldcg(barrierWords + lane * kStride) == roundTag) {
++            pending0 = false;
++        }
++        if (pending1 && asc_ldcg(barrierWords + (lane + 32U) * kStride) == roundTag) {
++            pending1 = false;
++        }
++    }
++}
++
++__aicore__ inline void WaitLocalBarrier(uint64_t barrierBase, uint32_t slotCount, uint32_t roundTag)
++{
++    auto *words = reinterpret_cast<__gm__ uint32_t *>(barrierBase);
++    AscendC::Simt::VF_CALL<VfWaitLocalBarrier>(AscendC::Simt::Dim3{32, 1, 1}, words, slotCount, roundTag);
++}
++
++// 1-warp (32-lane) SIMT 并行接收打点轮询：每 lane 负责 r 和 r+32 两个源卡，
++// 用 asc_ldcg + asc_ballot + __popc 在 warp 内持续等待直到达到目标里程碑，每阶段至多返回 3 次读时钟。
++__simt_vf__ __aicore__ LAUNCH_BOUND(32) inline void VfWaitRxMilestone(
++    __gm__ uint32_t *baseWords, uint32_t maskLo, uint32_t maskHi,
++    uint32_t tag, uint32_t expectedCount, uint32_t targetReceived,
++    __ubuf__ uint32_t *outState)
++{
++    constexpr uint32_t kStride = kFlagSlotBytes / sizeof(uint32_t);
++    const uint32_t lane = threadIdx.x;
++    bool pending0 = ((maskLo >> lane) & 1U) != 0U;
++    bool pending1 = ((maskHi >> lane) & 1U) != 0U;
++    uint32_t p0 = asc_ballot(pending0);
++    uint32_t p1 = asc_ballot(pending1);
++    while (expectedCount - (__popc(p0) + __popc(p1)) < targetReceived) {
++        if (pending0 && asc_ldcg(baseWords + lane * kStride) == tag) {
++            pending0 = false;
++        }
++        if (pending1 && asc_ldcg(baseWords + (lane + 32U) * kStride) == tag) {
++            pending1 = false;
++        }
++        p0 = asc_ballot(pending0);
++        p1 = asc_ballot(pending1);
++    }
++    if (lane == 0U) {
++        outState[0] = p0;
++        outState[1] = p1;
++        outState[2] = expectedCount - (__popc(p0) + __popc(p1));
++    }
++}
++
++template <uint32_t Phases>
++__aicore__ inline void RunRxMonitorChannel(const __gm__ RxKernelControl &ctrl, uint32_t ch,
++    __gm__ RxChannelTrace *outTrace)
++{
++    TPipe pipe;
++    TBuf<TPosition::VECCALC> stateBuf;
++    pipe.InitBuffer(stateBuf, 64);
++    auto stateTensor = stateBuf.Get<uint32_t>();
++    auto *stateUb = reinterpret_cast<__ubuf__ uint32_t *>(stateTensor.GetPhyAddr());
++
++    const uint32_t tag = ctrl.roundTag;
++    auto *traceWords = reinterpret_cast<__gm__ uint32_t *>(outTrace);
++
++    for (uint32_t phase = 0; phase < Phases; ++phase) {
++        const uint64_t mask = ctrl.expectedMasks[phase][ch];
++        uint32_t maskLo = uint32_t(mask);
++        uint32_t maskHi = uint32_t(mask >> 32);
++        uint32_t expectedCount = 0;
++        for (uint32_t s = 0; s < 64U; ++s) {
++            expectedCount += uint32_t((mask >> s) & 1ULL);
++        }
++        const uint64_t tStart = static_cast<uint64_t>(AscendC::GetSystemCycle());
++        uint64_t tFirst = tStart;
++        uint64_t tHalf = tStart;
++        uint64_t tAll = tStart;
++        if (expectedCount != 0U) {
++            const uint32_t halfTarget = (expectedCount + 1U) / 2U;
++            const uint64_t chanBase = ctrl.rxFlagBase +
++                uint64_t(phase * kRxChannelCount + ch) * 64ULL * kFlagSlotBytes;
++            auto *baseWords = reinterpret_cast<__gm__ uint32_t *>(chanBase);
++
++            // 里程碑 1：首个源到达（tFirst）
++            AscendC::Simt::VF_CALL<VfWaitRxMilestone>(AscendC::Simt::Dim3{32, 1, 1},
++                baseWords, maskLo, maskHi, tag, expectedCount, 1U, stateUb);
++            Sync<HardEvent::V_S>();
++            uint64_t now = static_cast<uint64_t>(AscendC::GetSystemCycle());
++            maskLo = stateUb[0];
++            maskHi = stateUb[1];
++            uint32_t recvd = stateUb[2];
++            tFirst = now;
++            if (recvd >= halfTarget) {
++                tHalf = now;
++            }
++            if (recvd >= expectedCount) {
++                tAll = now;
++            }
++
++            // 里程碑 2：半数源到达（tHalf）
++            if (recvd < halfTarget) {
++                Sync<HardEvent::S_V>();
++                AscendC::Simt::VF_CALL<VfWaitRxMilestone>(AscendC::Simt::Dim3{32, 1, 1},
++                    baseWords, maskLo, maskHi, tag, expectedCount, halfTarget, stateUb);
++                Sync<HardEvent::V_S>();
++                now = static_cast<uint64_t>(AscendC::GetSystemCycle());
++                maskLo = stateUb[0];
++                maskHi = stateUb[1];
++                recvd = stateUb[2];
++                tHalf = now;
++                if (recvd >= expectedCount) {
++                    tAll = now;
++                }
++            }
++
++            // 里程碑 3：全部源到齐（tAll）
++            if (recvd < expectedCount) {
++                Sync<HardEvent::S_V>();
++                AscendC::Simt::VF_CALL<VfWaitRxMilestone>(AscendC::Simt::Dim3{32, 1, 1},
++                    baseWords, maskLo, maskHi, tag, expectedCount, expectedCount, stateUb);
++                Sync<HardEvent::V_S>();
++                tAll = static_cast<uint64_t>(AscendC::GetSystemCycle());
++            }
++        }
++        if constexpr (Phases == 2) {
++            if (phase == 0U && ctrl.phaseSyncMode == kPhaseSyncGroupRx) {
++                SignalLocalBarrier(ctrl.barrierBase, ctrl.senderBlocks + ch, tag);
++            }
++        }
++        // RxChannelTrace 布局: tStart[2], tFirst[2], tHalf[2], tAll[2], expectedCount[2]
++        WriteU64Dev(tStart, traceWords + (0U + phase) * 2U);
++        WriteU64Dev(tFirst, traceWords + (2U + phase) * 2U);
++        WriteU64Dev(tHalf, traceWords + (4U + phase) * 2U);
++        WriteU64Dev(tAll, traceWords + (6U + phase) * 2U);
++        st_dev(expectedCount, traceWords + 16U + phase, 0);
++    }
++}
++
++template <uint32_t Opcode>
++__aicore__ inline void RunRxPipelinedRange(const __gm__ Queue &q, const __gm__ Batch *bt, GM_ADDR columns,
++    uint32_t rowBytes, LocalTensor<uint32_t> &data, LocalTensor<uint8_t> &output,
++    uint32_t stageMetaWords, uint32_t stageWqeBytes, uint64_t &firstDbCycle, uint64_t &lastDbCycle)
++{
++    const uint32_t totalBatches = q.batches;
++    if (totalBatches == 0U) {
++        return;
++    }
++    const uint64_t sqBase = q.sqBase;
++    auto *doorbell = reinterpret_cast<__gm__ uint32_t *>(q.sqDoorbell);
++    auto *metaBase = reinterpret_cast<__ubuf__ uint32_t *>(data.GetPhyAddr());
++    auto *wqeBase = reinterpret_cast<__ubuf__ uint8_t *>(output.GetPhyAddr());
++
++    {
++        const auto &b0 = bt[0];
++        GlobalTensor<uint32_t> source;
++        source.SetGlobalBuffer(reinterpret_cast<__gm__ uint32_t *>(columns + b0.columnsOffset));
++        DataCopy(data[0], source, b0.pitch * ColumnCount);
++        SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
++        WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
++        BuildBatchWqe<Opcode, false, true, 1>(wqeBase, metaBase, b0.count, b0.pitch, rowBytes);
++        SetFlag<HardEvent::V_MTE3>(EVENT_ID0);
++        WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
++        IssueBatchMte3<false, false>(output, nullptr, sqBase, b0, 0U, stageWqeBytes);
++        SetFlag<HardEvent::MTE3_S>(EVENT_ID0);
++    }
++
++    for (uint32_t batch = 1; batch < totalBatches; ++batch) {
++        const uint32_t cur = batch & 1U;
++        const uint32_t prev = cur ^ 1U;
++        const event_t curEvt = cur ? EVENT_ID1 : EVENT_ID0;
++        const event_t prevEvt = prev ? EVENT_ID1 : EVENT_ID0;
++        const auto &b = bt[batch];
++
++        GlobalTensor<uint32_t> source;
++        source.SetGlobalBuffer(reinterpret_cast<__gm__ uint32_t *>(columns + b.columnsOffset));
++        DataCopy(data[cur * stageMetaWords], source, b.pitch * ColumnCount);
++        SetFlag<HardEvent::MTE2_V>(curEvt);
++        WaitFlag<HardEvent::MTE2_V>(curEvt);
++        BuildBatchWqe<Opcode, false, true, 1>(
++            wqeBase + cur * stageWqeBytes, metaBase + cur * stageMetaWords, b.count, b.pitch, rowBytes);
++        SetFlag<HardEvent::V_MTE3>(curEvt);
++
++        WaitFlag<HardEvent::MTE3_S>(prevEvt);
++        st_dev(bt[batch - 1].finalHead, doorbell, 0);
++        const uint64_t dbNow = static_cast<uint64_t>(AscendC::GetSystemCycle());
++        if (batch == 1U) {
++            firstDbCycle = dbNow;
++        }
++        lastDbCycle = dbNow;
++
++        WaitFlag<HardEvent::V_MTE3>(curEvt);
++        IssueBatchMte3<false, false>(output, nullptr, sqBase, b, cur, stageWqeBytes);
++        SetFlag<HardEvent::MTE3_S>(curEvt);
++    }
++
++    const event_t lastEvt = ((totalBatches - 1U) & 1U) ? EVENT_ID1 : EVENT_ID0;
++    WaitFlag<HardEvent::MTE3_S>(lastEvt);
++    st_dev(bt[totalBatches - 1U].finalHead, doorbell, 0);
++    const uint64_t dbNow = static_cast<uint64_t>(AscendC::GetSystemCycle());
++    if (totalBatches == 1U) {
++        firstDbCycle = dbNow;
++    }
++    lastDbCycle = dbNow;
++}
++
++template <uint32_t Opcode>
++__aicore__ inline void PrebuildPhase1WithP0Poll(const __gm__ Queue &q0, const __gm__ Queue &q1,
++    const __gm__ Batch *bt1, GM_ADDR columns, uint32_t rowBytes, LocalTensor<uint32_t> &data,
++    LocalTensor<uint8_t> &output, uint32_t stageMetaWords, uint32_t stageWqeBytes,
++    DrainState &p0Drain, bool &p0Signaled, uint64_t &tP0CqDone,
++    const __gm__ RxKernelControl &ctrl, uint32_t bid)
++{
++    const uint32_t totalBatches = q1.batches;
++    if (totalBatches == 0U) {
++        return;
++    }
++    const uint64_t sqBase1 = q1.sqBase;
++    auto *metaBase = reinterpret_cast<__ubuf__ uint32_t *>(data.GetPhyAddr());
++    auto *wqeBase = reinterpret_cast<__ubuf__ uint8_t *>(output.GetPhyAddr());
++    bool stageBusyMte3V[2] = {false, false};
++
++    for (uint32_t batch = 0; batch < totalBatches; ++batch) {
++        if (!p0Drain.done && PollDrainOnce<false>(q0, p0Drain, nullptr)) {
++            tP0CqDone = static_cast<uint64_t>(AscendC::GetSystemCycle());
++            if (!p0Signaled && ctrl.phaseSyncMode != kPhaseSyncPerQp) {
++                SignalLocalBarrier(ctrl.barrierBase, bid, ctrl.roundTag);
++                p0Signaled = true;
++            }
++        }
++        const uint32_t cur = batch & 1U;
++        const event_t curEvt = cur ? EVENT_ID1 : EVENT_ID0;
++        const auto &b = bt1[batch];
++
++        if (stageBusyMte3V[cur]) {
++            WaitFlag<HardEvent::MTE3_V>(curEvt);
++            stageBusyMte3V[cur] = false;
++        }
++        GlobalTensor<uint32_t> source;
++        source.SetGlobalBuffer(reinterpret_cast<__gm__ uint32_t *>(columns + b.columnsOffset));
++        DataCopy(data[cur * stageMetaWords], source, b.pitch * ColumnCount);
++        SetFlag<HardEvent::MTE2_V>(curEvt);
++        WaitFlag<HardEvent::MTE2_V>(curEvt);
++        BuildBatchWqe<Opcode, false, true, 1>(
++            wqeBase + cur * stageWqeBytes, metaBase + cur * stageMetaWords, b.count, b.pitch, rowBytes);
++        SetFlag<HardEvent::V_MTE3>(curEvt);
++        WaitFlag<HardEvent::V_MTE3>(curEvt);
++        IssueBatchMte3<false, false>(output, nullptr, sqBase1, b, cur, stageWqeBytes);
++        SetFlag<HardEvent::MTE3_V>(curEvt);
++        stageBusyMte3V[cur] = true;
++    }
++    for (uint32_t s = 0; s < 2U; ++s) {
++        if (stageBusyMte3V[s]) {
++            WaitFlag<HardEvent::MTE3_V>(s ? EVENT_ID1 : EVENT_ID0);
++            stageBusyMte3V[s] = false;
++        }
++    }
++    Sync<HardEvent::MTE3_S>();
++}
++
++template <uint32_t Opcode, uint32_t Phases>
++__aicore__ inline void RunRx(GM_ADDR queues, GM_ADDR batches, GM_ADDR columns,
++    GM_ADDR controlAddr, GM_ADDR outputAddr, uint32_t rowBytes)
++{
++    GlobalTensor<uint32_t> ctrlTensor;
++    ctrlTensor.SetGlobalBuffer(reinterpret_cast<__gm__ uint32_t *>(controlAddr));
++    DataCacheCleanAndInvalid<uint32_t, CacheLine::SINGLE_CACHE_LINE, DcciDst::CACHELINE_OUT>(ctrlTensor[0]);
++    DataCacheCleanAndInvalid<uint32_t, CacheLine::SINGLE_CACHE_LINE, DcciDst::CACHELINE_OUT>(ctrlTensor[16]);
++    const auto &ctrl = *reinterpret_cast<const __gm__ RxKernelControl *>(controlAddr);
++    auto *out = reinterpret_cast<__gm__ RxTimingOutput *>(outputAddr);
++    const uint32_t bid = GetBlockIdx();
++
++    if (bid >= ctrl.senderBlocks) {
++        const uint32_t ch = bid - ctrl.senderBlocks;
++        if (ch < ctrl.monitorCount) {
++            RunRxMonitorChannel<Phases>(ctrl, ch, &out->rx[ch]);
++        }
++        return;
++    }
++
++    TPipe pipe;
++    TBuf<TPosition::VECCALC> metadata, descriptors;
++    constexpr uint32_t kStageMetaWords = ColumnCount * kMaxBatch + 64;
++    constexpr uint32_t kStageWqeBytes = 2 * kMaxBatch * kBbBytes;
++    pipe.InitBuffer(metadata, 2 * kStageMetaWords * sizeof(uint32_t));
++    pipe.InitBuffer(descriptors, 2 * kStageWqeBytes);
++    auto data = metadata.Get<uint32_t>();
++    auto output = descriptors.Get<uint8_t>();
++
++    const auto *table = reinterpret_cast<const __gm__ Queue *>(queues) + uint64_t(bid) * Phases;
++    const uint64_t tStart = static_cast<uint64_t>(AscendC::GetSystemCycle());
++    uint64_t tP0FirstDb = 0, tP0LastDb = 0, tP0CqDone = 0, tP0BarrierDone = 0;
++    uint64_t tP1FirstDb = 0, tP1LastDb = 0, tP1CqDone = 0;
++
++    if constexpr (Phases == 1) {
++        const auto &q = table[0];
++        if (q.batches != 0U) {
++            const auto *bt = reinterpret_cast<const __gm__ Batch *>(batches) + q.firstBatch;
++            RunRxPipelinedRange<Opcode>(q, bt, columns, rowBytes, data, output,
++                kStageMetaWords, kStageWqeBytes, tP0FirstDb, tP0LastDb);
++            if (q.cqeCount != 0U) {
++                Drain<false>(q, nullptr);
++                tP0CqDone = static_cast<uint64_t>(AscendC::GetSystemCycle());
++            }
++        }
++    } else {
++        const auto &q0 = table[0];
++        const auto &q1 = table[1];
++        if (q0.batches != 0U) {
++            const auto *bt0 = reinterpret_cast<const __gm__ Batch *>(batches) + q0.firstBatch;
++            RunRxPipelinedRange<Opcode>(q0, bt0, columns, rowBytes, data, output,
++                kStageMetaWords, kStageWqeBytes, tP0FirstDb, tP0LastDb);
++        }
++        DrainState p0Drain;
++        InitDrainState(q0, p0Drain);
++        bool p0Signaled = false;
++        if (p0Drain.done) {
++            tP0CqDone = static_cast<uint64_t>(AscendC::GetSystemCycle());
++            if (ctrl.phaseSyncMode != kPhaseSyncPerQp) {
++                SignalLocalBarrier(ctrl.barrierBase, bid, ctrl.roundTag);
++                p0Signaled = true;
++            }
++        }
++        if (q1.batches != 0U) {
++            const auto *bt1 = reinterpret_cast<const __gm__ Batch *>(batches) + q1.firstBatch;
++            PrebuildPhase1WithP0Poll<Opcode>(q0, q1, bt1, columns, rowBytes, data, output,
++                kStageMetaWords, kStageWqeBytes, p0Drain, p0Signaled, tP0CqDone, ctrl, bid);
++        }
++        if (!p0Drain.done) {
++            FinishDrain<false>(q0, p0Drain, nullptr);
++            tP0CqDone = static_cast<uint64_t>(AscendC::GetSystemCycle());
++        }
++        if (!p0Signaled && ctrl.phaseSyncMode != kPhaseSyncPerQp) {
++            SignalLocalBarrier(ctrl.barrierBase, bid, ctrl.roundTag);
++            p0Signaled = true;
++        }
++        if (q1.batches != 0U) {
++            if (ctrl.phaseSyncMode != kPhaseSyncPerQp) {
++                const uint32_t waitCount = ctrl.phaseSyncMode == kPhaseSyncGroupRx
++                    ? (ctrl.senderBlocks + ctrl.monitorCount)
++                    : ctrl.senderBlocks;
++                WaitLocalBarrier(ctrl.barrierBase, waitCount, ctrl.roundTag);
++                tP0BarrierDone = static_cast<uint64_t>(AscendC::GetSystemCycle());
++            } else {
++                tP0BarrierDone = tP0CqDone;
++            }
++            auto *doorbell1 = reinterpret_cast<__gm__ uint32_t *>(q1.sqDoorbell);
++            st_dev(q1.finalHead, doorbell1, 0);
++            tP1FirstDb = static_cast<uint64_t>(AscendC::GetSystemCycle());
++            tP1LastDb = tP1FirstDb;
++            if (q1.cqeCount != 0U) {
++                Drain<false>(q1, nullptr);
++                tP1CqDone = static_cast<uint64_t>(AscendC::GetSystemCycle());
++            }
++        }
++    }
++
++    if (out != nullptr && bid < kMaxRxSenderBlocks) {
++        auto *txWords = reinterpret_cast<__gm__ uint32_t *>(&out->tx[bid]);
++        WriteU64Dev(tStart, txWords + 0);
++        WriteU64Dev(tP0FirstDb, txWords + 2);
++        WriteU64Dev(tP0LastDb, txWords + 4);
++        WriteU64Dev(tP0CqDone, txWords + 6);
++        WriteU64Dev(tP0BarrierDone, txWords + 8);
++        WriteU64Dev(tP1FirstDb, txWords + 10);
++        WriteU64Dev(tP1LastDb, txWords + 12);
++        WriteU64Dev(tP1CqDone, txWords + 14);
++        st_dev(table[0].channel, txWords + 16, 0);
++        st_dev(bid, txWords + 17, 0);
++    }
++}
++
++template <uint32_t Opcode>
++__aicore__ inline void PrebuildQueueRangeToSq(const __gm__ Queue &q, const __gm__ Batch *bt, GM_ADDR columns,
++    uint32_t rowBytes, LocalTensor<uint32_t> &data, LocalTensor<uint8_t> &output,
++    uint32_t stageMetaWords, uint32_t stageWqeBytes)
++{
++    const uint32_t totalBatches = q.batches;
++    if (totalBatches == 0U) {
++        return;
++    }
++    const uint64_t sqBase = q.sqBase;
++    auto *metaBase = reinterpret_cast<__ubuf__ uint32_t *>(data.GetPhyAddr());
++    auto *wqeBase = reinterpret_cast<__ubuf__ uint8_t *>(output.GetPhyAddr());
++    bool stageBusyMte3V[2] = {false, false};
++    for (uint32_t batch = 0; batch < totalBatches; ++batch) {
++        const uint32_t cur = batch & 1U;
++        const event_t curEvt = cur ? EVENT_ID1 : EVENT_ID0;
++        const auto &b = bt[batch];
++        if (stageBusyMte3V[cur]) {
++            WaitFlag<HardEvent::MTE3_V>(curEvt);
++            stageBusyMte3V[cur] = false;
++        }
++        GlobalTensor<uint32_t> source;
++        source.SetGlobalBuffer(reinterpret_cast<__gm__ uint32_t *>(columns + b.columnsOffset));
++        DataCopy(data[cur * stageMetaWords], source, b.pitch * ColumnCount);
++        SetFlag<HardEvent::MTE2_V>(curEvt);
++        WaitFlag<HardEvent::MTE2_V>(curEvt);
++        BuildBatchWqe<Opcode, false, true, 1>(
++            wqeBase + cur * stageWqeBytes, metaBase + cur * stageMetaWords, b.count, b.pitch, rowBytes);
++        SetFlag<HardEvent::V_MTE3>(curEvt);
++        WaitFlag<HardEvent::V_MTE3>(curEvt);
++        IssueBatchMte3<false, false>(output, nullptr, sqBase, b, cur, stageWqeBytes);
++        SetFlag<HardEvent::MTE3_V>(curEvt);
++        stageBusyMte3V[cur] = true;
++    }
++    for (uint32_t s = 0; s < 2U; ++s) {
++        if (stageBusyMte3V[s]) {
++            WaitFlag<HardEvent::MTE3_V>(s ? EVENT_ID1 : EVENT_ID0);
++            stageBusyMte3V[s] = false;
++        }
++    }
++    Sync<HardEvent::MTE3_S>();
++}
++
++template <uint32_t Opcode, uint32_t Phases>
++__aicore__ inline void RunRxPrebuild(GM_ADDR queues, GM_ADDR batches, GM_ADDR columns, uint32_t rowBytes)
++{
++    TPipe pipe;
++    TBuf<TPosition::VECCALC> metadata, descriptors;
++    constexpr uint32_t kStageMetaWords = ColumnCount * kMaxBatch + 64;
++    constexpr uint32_t kStageWqeBytes = 2 * kMaxBatch * kBbBytes;
++    pipe.InitBuffer(metadata, 2 * kStageMetaWords * sizeof(uint32_t));
++    pipe.InitBuffer(descriptors, 2 * kStageWqeBytes);
++    auto data = metadata.Get<uint32_t>();
++    auto output = descriptors.Get<uint8_t>();
++
++    const auto *table = reinterpret_cast<const __gm__ Queue *>(queues) + uint64_t(GetBlockIdx()) * Phases;
++    for (uint32_t ph = 0; ph < Phases; ++ph) {
++        const auto &q = table[ph];
++        if (q.batches != 0U) {
++            const auto *bt = reinterpret_cast<const __gm__ Batch *>(batches) + q.firstBatch;
++            PrebuildQueueRangeToSq<Opcode>(q, bt, columns, rowBytes, data, output, kStageMetaWords, kStageWqeBytes);
++        }
++    }
++}
++
++template <uint32_t Phases>
++__aicore__ inline void RunRxFire(GM_ADDR queues, GM_ADDR controlAddr, GM_ADDR outputAddr)
++{
++    GlobalTensor<uint32_t> ctrlTensor;
++    ctrlTensor.SetGlobalBuffer(reinterpret_cast<__gm__ uint32_t *>(controlAddr));
++    DataCacheCleanAndInvalid<uint32_t, CacheLine::SINGLE_CACHE_LINE, DcciDst::CACHELINE_OUT>(ctrlTensor[0]);
++    DataCacheCleanAndInvalid<uint32_t, CacheLine::SINGLE_CACHE_LINE, DcciDst::CACHELINE_OUT>(ctrlTensor[16]);
++    const auto &ctrl = *reinterpret_cast<const __gm__ RxKernelControl *>(controlAddr);
++    auto *out = reinterpret_cast<__gm__ RxTimingOutput *>(outputAddr);
++    const uint32_t bid = GetBlockIdx();
++
++    if (bid >= ctrl.senderBlocks) {
++        const uint32_t ch = bid - ctrl.senderBlocks;
++        if (ch < ctrl.monitorCount) {
++            RunRxMonitorChannel<Phases>(ctrl, ch, &out->rx[ch]);
++        }
++        return;
++    }
++
++    const auto *table = reinterpret_cast<const __gm__ Queue *>(queues) + uint64_t(bid) * Phases;
++    const uint64_t tStart = static_cast<uint64_t>(AscendC::GetSystemCycle());
++    uint64_t tP0FirstDb = 0, tP0LastDb = 0, tP0CqDone = 0, tP0BarrierDone = 0;
++    uint64_t tP1FirstDb = 0, tP1LastDb = 0, tP1CqDone = 0;
++
++    if constexpr (Phases == 1) {
++        const auto &q = table[0];
++        if (q.batches != 0U) {
++            st_dev(q.finalHead, reinterpret_cast<__gm__ uint32_t *>(q.sqDoorbell), 0);
++            tP0FirstDb = static_cast<uint64_t>(AscendC::GetSystemCycle());
++            tP0LastDb = tP0FirstDb;
++            if (q.cqeCount != 0U) {
++                Drain<false>(q, nullptr);
++                tP0CqDone = static_cast<uint64_t>(AscendC::GetSystemCycle());
++            }
++        }
++    } else {
++        const auto &q0 = table[0];
++        const auto &q1 = table[1];
++        if (q0.batches != 0U) {
++            st_dev(q0.finalHead, reinterpret_cast<__gm__ uint32_t *>(q0.sqDoorbell), 0);
++            tP0FirstDb = static_cast<uint64_t>(AscendC::GetSystemCycle());
++            tP0LastDb = tP0FirstDb;
++            if (q0.cqeCount != 0U) {
++                Drain<false>(q0, nullptr);
++            }
++            tP0CqDone = static_cast<uint64_t>(AscendC::GetSystemCycle());
++        } else {
++            tP0CqDone = tStart;
++        }
++        if (ctrl.phaseSyncMode != kPhaseSyncPerQp) {
++            SignalLocalBarrier(ctrl.barrierBase, bid, ctrl.roundTag);
++        }
++        if (q1.batches != 0U) {
++            if (ctrl.phaseSyncMode != kPhaseSyncPerQp) {
++                const uint32_t waitCount = ctrl.phaseSyncMode == kPhaseSyncGroupRx
++                    ? (ctrl.senderBlocks + ctrl.monitorCount)
++                    : ctrl.senderBlocks;
++                WaitLocalBarrier(ctrl.barrierBase, waitCount, ctrl.roundTag);
++                tP0BarrierDone = static_cast<uint64_t>(AscendC::GetSystemCycle());
++            } else {
++                tP0BarrierDone = tP0CqDone;
++            }
++            st_dev(q1.finalHead, reinterpret_cast<__gm__ uint32_t *>(q1.sqDoorbell), 0);
++            tP1FirstDb = static_cast<uint64_t>(AscendC::GetSystemCycle());
++            tP1LastDb = tP1FirstDb;
++            if (q1.cqeCount != 0U) {
++                Drain<false>(q1, nullptr);
++                tP1CqDone = static_cast<uint64_t>(AscendC::GetSystemCycle());
++            }
++        }
++    }
++
++    if (out != nullptr && bid < kMaxRxSenderBlocks) {
++        auto *txWords = reinterpret_cast<__gm__ uint32_t *>(&out->tx[bid]);
++        WriteU64Dev(tStart, txWords + 0);
++        WriteU64Dev(tP0FirstDb, txWords + 2);
++        WriteU64Dev(tP0LastDb, txWords + 4);
++        WriteU64Dev(tP0CqDone, txWords + 6);
++        WriteU64Dev(tP0BarrierDone, txWords + 8);
++        WriteU64Dev(tP1FirstDb, txWords + 10);
++        WriteU64Dev(tP1LastDb, txWords + 12);
++        WriteU64Dev(tP1CqDone, txWords + 14);
++        st_dev(table[0].channel, txWords + 16, 0);
++        st_dev(bid, txWords + 17, 0);
++    }
++}
+ } // namespace UrmaBench
+ 
+ #define ENTRY(name, op, simt, single, capture, stride, buildOnly) \
+@@ -1040,6 +1572,54 @@ extern "C" __global__ __aicore__ void urma_write_single_dispatch_group32(GM_ADDR
+         queues, batches, columns, snapshot, diagnostics, rowBytes);
+ }
+ 
++extern "C" __global__ __aicore__ void urma_write_single_rx_flat(GM_ADDR queues, GM_ADDR batches,
++    GM_ADDR columns, GM_ADDR snapshot, GM_ADDR diagnostics, uint32_t rowBytes)
++{
++    UrmaBench::RunRx<uint32_t(TileXR::UDMAOpcode::WRITE), 1>(
++        queues, batches, columns, snapshot, diagnostics, rowBytes);
++}
++
++extern "C" __global__ __aicore__ void urma_write_single_rx_group2(GM_ADDR queues, GM_ADDR batches,
++    GM_ADDR columns, GM_ADDR snapshot, GM_ADDR diagnostics, uint32_t rowBytes)
++{
++    UrmaBench::RunRx<uint32_t(TileXR::UDMAOpcode::WRITE), 2>(
++        queues, batches, columns, snapshot, diagnostics, rowBytes);
++}
++
++extern "C" __global__ __aicore__ void urma_write_single_rx_prebuild_flat(GM_ADDR queues, GM_ADDR batches,
++    GM_ADDR columns, GM_ADDR snapshot, GM_ADDR diagnostics, uint32_t rowBytes)
++{
++    (void)snapshot;
++    (void)diagnostics;
++    UrmaBench::RunRxPrebuild<uint32_t(TileXR::UDMAOpcode::WRITE), 1>(queues, batches, columns, rowBytes);
++}
++
++extern "C" __global__ __aicore__ void urma_write_single_rx_prebuild_group2(GM_ADDR queues, GM_ADDR batches,
++    GM_ADDR columns, GM_ADDR snapshot, GM_ADDR diagnostics, uint32_t rowBytes)
++{
++    (void)snapshot;
++    (void)diagnostics;
++    UrmaBench::RunRxPrebuild<uint32_t(TileXR::UDMAOpcode::WRITE), 2>(queues, batches, columns, rowBytes);
++}
++
++extern "C" __global__ __aicore__ void urma_write_single_rx_fire_flat(GM_ADDR queues, GM_ADDR batches,
++    GM_ADDR columns, GM_ADDR snapshot, GM_ADDR diagnostics, uint32_t rowBytes)
++{
++    (void)batches;
++    (void)columns;
++    (void)rowBytes;
++    UrmaBench::RunRxFire<1>(queues, snapshot, diagnostics);
++}
++
++extern "C" __global__ __aicore__ void urma_write_single_rx_fire_group2(GM_ADDR queues, GM_ADDR batches,
++    GM_ADDR columns, GM_ADDR snapshot, GM_ADDR diagnostics, uint32_t rowBytes)
++{
++    (void)batches;
++    (void)columns;
++    (void)rowBytes;
++    UrmaBench::RunRxFire<2>(queues, snapshot, diagnostics);
++}
++
+ #define MULTI_JETTY_ENTRY(name, op, phases) \
+     extern "C" __global__ __aicore__ void name(GM_ADDR queues, GM_ADDR batches, GM_ADDR columns, \
+         GM_ADDR snapshot, GM_ADDR diagnostics, uint32_t rowBytes) \
+diff --git a/tools/urma_coalesce_bench/host/main.cpp b/tools/urma_coalesce_bench/host/main.cpp
+index 89b2b2d..5246003 100644
+--- a/tools/urma_coalesce_bench/host/main.cpp
++++ b/tools/urma_coalesce_bench/host/main.cpp
+@@ -79,7 +79,14 @@ uint32_t SourceSlots(const Config &cfg, const Plan &plan, bool read, uint32_t ro
+     }
+     const uint64_t sourceBytes = uint64_t(read ? plan.minRemoteRows : plan.minLocalRows) * rowBytes;
+     Require(sourceBytes != 0, "轮换源工作集不能为空");
+-    return uint32_t(kL2Bytes / sourceBytes + 1);
++    uint32_t slots = uint32_t(kL2Bytes / sourceBytes + 1);
++    if (cfg.IsDispatch() && slots < 2U) {
++        const uint64_t oneSlotBytes = uint64_t(plan.maxLocalRows + plan.maxRemoteRows) * rowBytes;
++        if (oneSlotBytes * 2ULL <= uint64_t(TileXR::TILEXR_COMM_BUFFER_SIZE) * 1024ULL * 1024ULL) {
++            slots = 2U;
++        }
++    }
++    return slots;
+ }
+ 
+ template <class T>
+@@ -119,7 +126,7 @@ public:
+         Train();
+     }
+ 
+-    void Enqueue(uint64_t marker)
++    int64_t Enqueue(uint64_t marker)
+     {
+         int64_t target = 0;
+         if (rank_ == 0) {
+@@ -134,6 +141,14 @@ public:
+         }
+         Check(exchange_.AllGather(&target, 1, targets_.data(), kTimeoutMs), "分发公共开跑时刻");
+         Check(TileXRClockSleepAt(detector_, targets_.front(), stream_), "排入 TileXRClockSleepAt");
++        return targets_.front();
++    }
++
++    int64_t ToReferenceCycle(uint64_t localCycle) const
++    {
++        int64_t ref = 0;
++        Check(TileXRClockCorrectCycle(&model_, localCycle, &ref), "换算打点公共时钟");
++        return ref;
+     }
+ 
+     uint64_t CyclesPerSecond() const { return model_.cyclesPerSecond; }
+@@ -270,6 +285,216 @@ struct RankLedger {
+     std::array<uint64_t, Count> values{};
+ };
+ 
++void PrintChannelLedger(TileXR::TileXRSockExchange &exchange, uint32_t rank, uint32_t world,
++    const Config &cfg, const Plan &plan, uint32_t rowBytes)
++{
++    std::array<uint64_t, 2 * kRxChannelCount * 2> mine{};
++    for (uint32_t ph = 0; ph < 2; ++ph) {
++        for (uint32_t ch = 0; ch < kRxChannelCount; ++ch) {
++            mine[ph * kRxChannelCount + ch] = plan.txChannelRows[ph][ch] * uint64_t(rowBytes);
++            mine[(2 + ph) * kRxChannelCount + ch] = plan.rxChannelRows[ph][ch] * uint64_t(rowBytes);
++        }
++    }
++    std::vector<uint64_t> all(world * mine.size());
++    Check(exchange.AllGather(mine.data(), mine.size(), all.data(), kTimeoutMs), "交换分通道账本");
++    if (rank != 0) {
++        return;
++    }
++    std::array<uint64_t, 2 * kRxChannelCount> txSum{}, rxSum{};
++    for (uint32_t r = 0; r < world; ++r) {
++        const uint64_t *p = all.data() + r * mine.size();
++        for (size_t i = 0; i < 2 * kRxChannelCount; ++i) {
++            txSum[i] += p[i];
++            rxSum[i] += p[2 * kRxChannelCount + i];
++        }
++    }
++    static constexpr const char *kChanNames[kRxChannelCount] = {
++        "fullmesh", "intra_clos_six", "intra_clos_two", "inter_clos_six", "inter_clos_two"
++    };
++    const uint32_t phases = cfg.IsTwoPhase() ? 2U : 1U;
++    std::cout << "URMA_CHANNEL_LEDGER {\"phases\":" << phases << ",\"tx_bytes\":{";
++    for (uint32_t ph = 0; ph < phases; ++ph) {
++        if (ph != 0) { std::cout << ','; }
++        std::cout << "\"p" << ph << "\":{";
++        for (uint32_t ch = 0; ch < kRxChannelCount; ++ch) {
++            if (ch != 0) { std::cout << ','; }
++            std::cout << '"' << kChanNames[ch] << "\":" << txSum[ph * kRxChannelCount + ch];
++        }
++        std::cout << '}';
++    }
++    std::cout << "},\"rx_bytes\":{";
++    for (uint32_t ph = 0; ph < phases; ++ph) {
++        if (ph != 0) { std::cout << ','; }
++        std::cout << "\"p" << ph << "\":{";
++        for (uint32_t ch = 0; ch < kRxChannelCount; ++ch) {
++            if (ch != 0) { std::cout << ','; }
++            std::cout << '"' << kChanNames[ch] << "\":" << rxSum[ph * kRxChannelCount + ch];
++        }
++        std::cout << '}';
++    }
++    std::cout << "}}" << std::endl;
++}
++
++void PrintRxTimelineSample(TileXR::TileXRSockExchange &exchange, uint32_t rank, uint32_t world,
++    const Config &cfg, uint32_t senderBlocks, bool hasMonitors, const Buffer &rxOutBuf,
++    const StartClock &clock, int64_t t0RefCycle)
++{
++    RxTimingOutput raw{};
++    Download(&raw, sizeof(raw), reinterpret_cast<uint64_t>(rxOutBuf.ptr));
++    const double usPerCycle = clock.CyclesPerSecond() ? (1e6 / double(clock.CyclesPerSecond())) : 0.0;
++    auto toUs = [&](uint64_t localCycle) -> double {
++        if (localCycle == 0) {
++            return -1.0;
++        }
++        return double(clock.ToReferenceCycle(localCycle) - t0RefCycle) * usPerCycle;
++    };
++
++    // 每 rank 打包指标：
++    //   [0..9]:   rx_all_us[ph][ch] (2x5)
++    //   [10..19]: rx_first_us[ph][ch] (2x5)
++    //   [20..29]: rx_half_us[ph][ch] (2x5)
++    //   [30..39]: tx_cq_done_us[ph][ch] (2x5)
++    //   [40..49]: tx_first_db_us[ph][ch] (2x5)
++    //   [50..59]: tx_last_db_us[ph][ch] (2x5)
++    //   [60]:     tx_p0_barrier_done_us
++    //   [61]:     tx_p1_start_us
++    constexpr size_t kPackLen = 62;
++    std::array<double, kPackLen> mine;
++    mine.fill(-1.0);
++    if (hasMonitors) {
++        for (uint32_t ph = 0; ph < 2; ++ph) {
++            for (uint32_t ch = 0; ch < kRxChannelCount; ++ch) {
++                if (raw.rx[ch].expectedCount[ph] > 0U) {
++                    mine[0 + ph * kRxChannelCount + ch] = toUs(raw.rx[ch].tAll[ph]);
++                    mine[10 + ph * kRxChannelCount + ch] = toUs(raw.rx[ch].tFirst[ph]);
++                    mine[20 + ph * kRxChannelCount + ch] = toUs(raw.rx[ch].tHalf[ph]);
++                }
++            }
++        }
++    }
++    for (uint32_t b = 0; b < senderBlocks && b < kMaxRxSenderBlocks; ++b) {
++        const auto &t = raw.tx[b];
++        if (t.channel >= kRxChannelCount) {
++            continue;
++        }
++        auto updMax = [](double &dst, double v) { if (v >= 0.0 && (dst < 0.0 || v > dst)) dst = v; };
++        auto updMin = [](double &dst, double v) { if (v >= 0.0 && (dst < 0.0 || v < dst)) dst = v; };
++        updMax(mine[30 + t.channel], toUs(t.tP0CqDone));
++        updMin(mine[40 + t.channel], toUs(t.tP0FirstDb));
++        updMax(mine[50 + t.channel], toUs(t.tP0LastDb));
++        updMax(mine[30 + kRxChannelCount + t.channel], toUs(t.tP1CqDone));
++        updMin(mine[40 + kRxChannelCount + t.channel], toUs(t.tP1FirstDb));
++        updMax(mine[50 + kRxChannelCount + t.channel], toUs(t.tP1LastDb));
++        updMax(mine[60], toUs(t.tP0BarrierDone));
++        updMin(mine[61], toUs(t.tP1FirstDb));
++    }
++
++    std::vector<double> all(world * kPackLen);
++    Check(exchange.AllGather(mine.data(), kPackLen, all.data(), kTimeoutMs), "交换接收端分口打点");
++    if (rank != 0) {
++        return;
++    }
++
++    auto summarize = [&](auto getter) -> std::array<double, 3> {
++        std::vector<double> vals;
++        vals.reserve(world);
++        for (uint32_t r = 0; r < world; ++r) {
++            const double v = getter(all.data() + r * kPackLen);
++            if (v >= 0.0) {
++                vals.push_back(v);
++            }
++        }
++        if (vals.empty()) {
++            return {-1.0, -1.0, -1.0};
++        }
++        std::sort(vals.begin(), vals.end());
++        const double p50 = (vals.size() & 1U) ? vals[vals.size() / 2]
++            : 0.5 * (vals[vals.size() / 2 - 1] + vals[vals.size() / 2]);
++        return {vals.front(), p50, vals.back()};
++    };
++    auto printStat = [](const std::array<double, 3> &st) {
++        if (st[2] < 0.0) {
++            std::cout << "null";
++            return;
++        }
++        std::cout << "{\"min\":" << std::setprecision(10) << st[0]
++                  << ",\"p50\":" << st[1] << ",\"max\":" << st[2] << '}';
++    };
++    auto maxOf = [](double a, double b) { return (a < 0.0) ? b : ((b < 0.0) ? a : std::max(a, b)); };
++
++    static constexpr const char *kChanNames[kRxChannelCount] = {
++        "fullmesh", "intra_clos_six", "intra_clos_two", "inter_clos_six", "inter_clos_two"
++    };
++    const uint32_t phases = cfg.IsTwoPhase() ? 2U : 1U;
++    std::cout << "URMA_RX_SAMPLE {\"phases\":" << phases << ",\"has_monitors\":" << (hasMonitors ? "true" : "false");
++    for (uint32_t ph = 0; ph < phases; ++ph) {
++        std::cout << ",\"p" << ph << "\":{\"rx_all_us\":{";
++        for (uint32_t ch = 0; ch < kRxChannelCount; ++ch) {
++            if (ch != 0) std::cout << ',';
++            std::cout << '"' << kChanNames[ch] << "\":";
++            printStat(summarize([&](const double *p) { return p[0 + ph * kRxChannelCount + ch]; }));
++        }
++        std::cout << "},\"rx_first_us\":{";
++        for (uint32_t ch = 0; ch < kRxChannelCount; ++ch) {
++            if (ch != 0) std::cout << ',';
++            std::cout << '"' << kChanNames[ch] << "\":";
++            printStat(summarize([&](const double *p) { return p[10 + ph * kRxChannelCount + ch]; }));
++        }
++        std::cout << "},\"rx_half_us\":{";
++        for (uint32_t ch = 0; ch < kRxChannelCount; ++ch) {
++            if (ch != 0) std::cout << ',';
++            std::cout << '"' << kChanNames[ch] << "\":";
++            printStat(summarize([&](const double *p) { return p[20 + ph * kRxChannelCount + ch]; }));
++        }
++        std::cout << "},\"rx_domain_us\":{";
++        const size_t base = ph * kRxChannelCount;
++        std::cout << "\"fullmesh\":";
++        printStat(summarize([&](const double *p) { return p[base + 0]; }));
++        std::cout << ",\"intra_clos\":";
++        printStat(summarize([&](const double *p) { return maxOf(p[base + 1], p[base + 2]); }));
++        std::cout << ",\"inter_clos\":";
++        printStat(summarize([&](const double *p) { return maxOf(p[base + 3], p[base + 4]); }));
++        std::cout << ",\"clos_six\":";
++        printStat(summarize([&](const double *p) { return maxOf(p[base + 1], p[base + 3]); }));
++        std::cout << ",\"clos_two\":";
++        printStat(summarize([&](const double *p) { return maxOf(p[base + 2], p[base + 4]); }));
++        std::cout << ",\"clos_all\":";
++        printStat(summarize([&](const double *p) {
++            return maxOf(maxOf(p[base + 1], p[base + 2]), maxOf(p[base + 3], p[base + 4]));
++        }));
++        std::cout << ",\"all_rx\":";
++        printStat(summarize([&](const double *p) {
++            return maxOf(p[base + 0], maxOf(maxOf(p[base + 1], p[base + 2]), maxOf(p[base + 3], p[base + 4])));
++        }));
++        std::cout << "},\"tx_cq_done_us\":{";
++        for (uint32_t ch = 0; ch < kRxChannelCount; ++ch) {
++            if (ch != 0) std::cout << ',';
++            std::cout << '"' << kChanNames[ch] << "\":";
++            printStat(summarize([&](const double *p) { return p[30 + ph * kRxChannelCount + ch]; }));
++        }
++        std::cout << "},\"tx_first_db_us\":{";
++        for (uint32_t ch = 0; ch < kRxChannelCount; ++ch) {
++            if (ch != 0) std::cout << ',';
++            std::cout << '"' << kChanNames[ch] << "\":";
++            printStat(summarize([&](const double *p) { return p[40 + ph * kRxChannelCount + ch]; }));
++        }
++        std::cout << "},\"tx_last_db_us\":{";
++        for (uint32_t ch = 0; ch < kRxChannelCount; ++ch) {
++            if (ch != 0) std::cout << ',';
++            std::cout << '"' << kChanNames[ch] << "\":";
++            printStat(summarize([&](const double *p) { return p[50 + ph * kRxChannelCount + ch]; }));
++        }
++        std::cout << "}}";
++    }
++    if (phases == 2U) {
++        std::cout << ",\"p0_barrier_done_us\":";
++        printStat(summarize([](const double *p) { return p[60]; }));
++        std::cout << ",\"p1_start_us\":";
++        printStat(summarize([](const double *p) { return p[61]; }));
++    }
++    std::cout << '}' << std::endl;
++}
++
+ void PrintLedger(TileXR::TileXRSockExchange &exchange, uint32_t rank, uint32_t world,
+     const Config &cfg, bool read, bool single, const Plan &plan,
+     uint32_t rowBytes, uint32_t slots, const std::vector<HardwareQueue> &hardware)
+@@ -299,7 +524,7 @@ void PrintLedger(TileXR::TileXRSockExchange &exchange, uint32_t rank, uint32_t w
+             continue;
+         }
+         const auto plane = q.fullmesh ? RankLedger::MeshBytes : (q.qp < cfg.six ? RankLedger::SixBytes : RankLedger::TwoBytes);
+-        const size_t split = cfg.grouped32p ? q.sameGroupPackets : q.packets.size();
++        const size_t split = cfg.IsTwoPhase() ? q.sameGroupPackets : q.packets.size();
+         uint32_t bb[2]{};
+         for (size_t j = 0; j < q.packets.size(); ++j) {
+             const auto &pkt = q.packets[j];
+@@ -615,6 +840,10 @@ void RunBatch(const Options &o)
+         item.bytes = (item.localStride + item.remoteStride) * item.slots;
+         maxArenaBytes = std::max(maxArenaBytes, item.bytes);
+         entries.push_back(spec.entry);
++        if (spec.config.prebuildSq) {
++            entries.push_back(spec.config.IsTwoPhase() ? "urma_write_single_rx_prebuild_group2"
++                                                       : "urma_write_single_rx_prebuild_flat");
++        }
+         for (const auto &q : item.plan.queues) {
+             const uint32_t key = QpKey(q);
+             auto [it, inserted] = unionIndex.emplace(key, unionQueues.size());
+@@ -637,6 +866,7 @@ void RunBatch(const Options &o)
+     std::unique_ptr<Buffer> ownedArena;
+     std::array<uint64_t, kRanks> peerBases{};
+     uint64_t arenaBase = 0;
++    uint64_t localFlagBase = 0;
+     TileXRUDMAMemHandle mr{};
+     if (peerArena) {
+         TileXR::CommArgs *args = nullptr;
+@@ -650,6 +880,9 @@ void RunBatch(const Options &o)
+         }
+         Require(peerBases[o.rank] != 0, "属主 peer memory 未就绪");
+         arenaBase = peerBases[o.rank];
++        localFlagBase = reinterpret_cast<uint64_t>(args->peerMems[o.rank]);
++        // 清零 64 KiB 本地 Flag / 栅栏区，防止历史运行残留值。
++        Check(aclrtMemset(reinterpret_cast<void *>(localFlagBase), 65536, 0, 65536), "清零本地 Flag 区");
+     } else {
+         ownedArena = std::make_unique<Buffer>(maxArenaBytes, nullptr, ACL_MEM_MALLOC_HUGE_FIRST);
+         arenaBase = reinterpret_cast<uint64_t>(ownedArena->ptr);
+@@ -677,8 +910,11 @@ void RunBatch(const Options &o)
+     StartClock clock(o.rank, o.world, stream, exchange, ResolveClockLeadMs(kBatchClockLeadMs));
+     Buffer queuesBuf, batchesBuf, columnsBuf;
+     Buffer traceBuf(kCores * sizeof(CoreTrace));
++    Buffer rxCtrlBuf(sizeof(RxKernelControl));
++    Buffer rxOutBuf(sizeof(RxTimingOutput));
+     std::vector<double> durations(o.world);
+     uint64_t clockMarker = 1;
++    uint32_t nextRoundTag = 1;
+ 
+     uint32_t failedCases = 0;
+     const PreparedCase *previous = nullptr;
+@@ -690,12 +926,13 @@ void RunBatch(const Options &o)
+             hardware.push_back(qpPool.at(QpKey(q)));
+             if (peerArena) {
+                 for (const auto &p : q.packets) {
+-                    auto &base = hardware.back().peers[p.peer].base;
++                    auto &ep = hardware.back().peers[p.peer];
+                     // URMA 使用对端注册的原始 MR；MTE 使用本进程打开的 IPC 映射。
+                     const bool memory = (c.spec.config.meshMem && q.fullmesh) || q.memory;
+                     Require(!memory || peerBases[p.peer] != 0, "MTE 对端 peer memory 映射未就绪");
+-                    base = memory ? peerBases[p.peer] :
+-                        qpPool.at(QpKey(q)).peers[p.peer].base + TileXR::TILEXR_FLAG_BUFF_BYTES;
++                    const uint64_t rawMrBase = qpPool.at(QpKey(q)).peers[p.peer].base;
++                    ep.base = memory ? peerBases[p.peer] : rawMrBase + TileXR::TILEXR_FLAG_BUFF_BYTES;
++                    ep.flagBase = rawMrBase;
+                 }
+             }
+         }
+@@ -729,31 +966,72 @@ void RunBatch(const Options &o)
+             }
+         }
+         PrintLedger(exchange, o.rank, o.world, c.spec.config, c.spec.read, c.spec.single, c.plan, c.rowBytes, c.slots, hardware);
++        const bool useRxKernel = c.spec.config.UseRxKernel();
++        if (useRxKernel) {
++            PrintChannelLedger(exchange, o.rank, o.world, c.spec.config, c.plan, c.rowBytes);
++        }
+         if (o.rank == 0) {
+             std::cout << "URMA_ALIGNMENT sleep_at_same_stream" << std::endl;
+             std::cout << "URMA_COMPLETION "
+-                      << (c.spec.config.stagePaced ? "final_wqe_fenced"
+-                                                   : (c.spec.config.multiJetty ? "batch_tail_fenced" : "final_wqe_fenced"))
++                      << (c.spec.config.notifyMode == NotifyMode::SoTail ? "so_tail_fenced"
++                          : (c.spec.config.stagePaced ? "final_wqe_fenced"
++                                                      : (c.spec.config.multiJetty ? "batch_tail_fenced" : "final_wqe_fenced")))
+                       << std::endl;
+         }
+ 
+         const uint64_t pauseCycles = c.spec.config.stagePaced ? clock.PauseCycles(c.spec.config.stagePauseUs) : 0ULL;
+-        const uint32_t launchBlocks = c.spec.config.multiJetty ? kCores : uint32_t(c.plan.queues.size());
++        const uint32_t senderBlocks = c.spec.config.multiJetty ? kCores : uint32_t(c.plan.queues.size());
++        const uint32_t monitorCount = (useRxKernel && c.spec.config.notifyMode == NotifyMode::SoTail)
++            ? kRxChannelCount : 0U;
++        const uint32_t launchBlocks = senderBlocks + monitorCount;
+         const bool allMem = c.spec.config.meshMem &&
+             (c.spec.config.allTraffic || c.spec.config.plane == Plane::Fullmesh);
+-        const bool enableProf = !c.spec.config.multiJetty && !c.spec.config.stagePaced && !allMem;
++        const bool enableProf = !useRxKernel && !c.spec.config.multiJetty && !c.spec.config.stagePaced && !allMem;
+         const char *profExportDir = std::getenv("TILEXR_PROFILE_EXPORT_DIR");
+         bool caseFailed = false;
+         for (uint32_t i = 0; i < rounds; ++i) {
+             const uint32_t slot = (firstSlot + i) % c.slots;
+             const uint64_t localBase = arenaBase + slot * c.localStride;
+             const uint64_t remoteOffset = c.slots * c.localStride + slot * c.remoteStride;
++            const uint32_t roundTag = nextRoundTag++;
++            const uint64_t localTagAddr = localFlagBase + kFlagSrcTagOffset;
++            if (useRxKernel) {
++                Require(localFlagBase != 0, "Rx 打点模式需要 communicator peer memory");
++                std::array<uint32_t, kFlagSlotBytes / sizeof(uint32_t)> tagSlot{};
++                tagSlot[0] = roundTag;
++                Check(aclrtMemcpy(reinterpret_cast<void *>(localTagAddr), kFlagSlotBytes,
++                    tagSlot.data(), kFlagSlotBytes, ACL_MEMCPY_HOST_TO_DEVICE), "写入本轮 Ready Tag");
++                RxKernelControl ctrl{};
++                ctrl.senderBlocks = senderBlocks;
++                ctrl.monitorCount = monitorCount;
++                ctrl.roundTag = roundTag;
++                ctrl.phaseSyncMode = c.spec.config.phaseSyncMode;
++                ctrl.barrierBase = localFlagBase + kFlagBarrierOffset;
++                ctrl.rxFlagBase = localFlagBase + kFlagRxMatrixOffset;
++                for (uint32_t ph = 0; ph < 2; ++ph) {
++                    for (uint32_t ch = 0; ch < kRxChannelCount; ++ch) {
++                        ctrl.expectedMasks[ph][ch] = c.plan.rxExpectedMasks[ph][ch];
++                    }
++                }
++                rxCtrlBuf.Upload(&ctrl, sizeof(ctrl));
++                Check(aclrtMemset(rxOutBuf.ptr, sizeof(RxTimingOutput), 0, sizeof(RxTimingOutput)),
++                    "清零 RxTimingOutput");
++            }
+             const auto round = PrepareRound(c.spec.config, c.plan, hardware, localBase, remoteOffset,
+-                c.spec.read, c.spec.single, false, 1, pauseCycles);
++                c.spec.read, c.spec.single, false, 1, pauseCycles, o.rank, localTagAddr);
+             UploadRound(c.spec.config, round, queuesBuf, batchesBuf, columnsBuf);
++            if (c.spec.config.prebuildSq) {
++                const std::string prebuildEntry = c.spec.config.IsTwoPhase()
++                    ? "urma_write_single_rx_prebuild_group2"
++                    : "urma_write_single_rx_prebuild_flat";
++                kernel.LaunchEntry(prebuildEntry, stream, senderBlocks,
++                    queuesBuf, batchesBuf, columnsBuf, nullptr, nullptr, c.rowBytes);
++                Check(aclrtSynchronizeStreamWithTimeout(stream, kTimeoutMs), "等待计时外 WQE 预构落入 SQ");
++            }
+             const bool measured = i >= warmup;
+             TileXR::Profiling::AclCapture profCapture;
+-            void *diagPtr = c.spec.config.stagePaced ? traceBuf.ptr : nullptr;
++            void *snapPtr = useRxKernel ? rxCtrlBuf.ptr : nullptr;
++            void *diagPtr = useRxKernel ? rxOutBuf.ptr : (c.spec.config.stagePaced ? traceBuf.ptr : nullptr);
+             if (measured && enableProf) {
+                 TileXR::Profiling::CaptureConfig pc{};
+                 pc.enabled = true;
+@@ -764,12 +1042,13 @@ void RunBatch(const Options &o)
+                 diagPtr = profCapture.DeviceArgs();
+             }
+             Barrier(exchange, o.world);
++            int64_t t0RefCycle = 0;
+             if (measured) {
+-                clock.Enqueue(clockMarker++);
++                t0RefCycle = clock.Enqueue(clockMarker++);
+                 Check(aclrtRecordEvent(start, stream), "起始事件");
+             }
+             kernel.LaunchEntry(c.spec.entry, stream, launchBlocks,
+-                queuesBuf, batchesBuf, columnsBuf, nullptr, diagPtr,
++                queuesBuf, batchesBuf, columnsBuf, snapPtr, diagPtr,
+                 c.rowBytes);
+             if (measured) {
+                 Check(aclrtRecordEvent(stop, stream), "结束事件");
+@@ -826,6 +1105,10 @@ void RunBatch(const Options &o)
+                             std::to_string(o.rank) + ".txrprf");
+                     }
+                 }
++                if (useRxKernel) {
++                    PrintRxTimelineSample(exchange, o.rank, o.world, c.spec.config, senderBlocks,
++                        monitorCount != 0U, rxOutBuf, clock, t0RefCycle);
++                }
+                 if (c.spec.config.stagePaced) {
+                     PrintTraceSample(exchange, o.rank, o.world, traceBuf, clock.CyclesPerSecond());
+                 }
+@@ -908,19 +1191,28 @@ void ValidateConfig(uint32_t rank, uint32_t world, uint32_t depth, const Config
+     const std::string &scope, const std::string &layout, bool fullmesh, bool comparison)
+ {
+     const bool supportedBs = cfg.bs == 256 || cfg.bs == 512 || cfg.bs == 1024 ||
+-        ((comparison || cfg.IsDispatch()) && (cfg.bs == 32 || cfg.bs == 64 || cfg.bs == 128));
++        ((comparison || cfg.IsDispatch()) && (cfg.bs == 32 || cfg.bs == 64 || cfg.bs == 128)) ||
++        (cfg.IsDispatch() && (cfg.bs == 2048 || cfg.bs == 4096));
+     const bool validMultiJetty = (cfg.six + cfg.two) > 0 &&
+         cfg.six % kCores == 0 && cfg.two % kCores == 0 &&
+         (cfg.six + cfg.two) / kCores <= kClosPerCore &&
+         cfg.batch == kTokensPerDoorbell;
+-    const bool validDispatchQps = fullmesh || ((cfg.six == 8 || cfg.six == 16) && cfg.two == 4);
++    const bool validDispatchQps = fullmesh ||
++        ((cfg.six == 8 || cfg.six == 16) && (cfg.two == 4 || cfg.two == 8 || cfg.two == 16));
++    const bool validSplitClos = !cfg.splitClosDomain ||
++        (cfg.IsDispatch() && world == kRanks && cfg.plane == Plane::Mixed && direction == "write" &&
++         builder == "single" && cfg.pack == 1 && !cfg.multiJetty && !cfg.meshMem && !cfg.IsMeshMixed() &&
++         cfg.six >= 2 && cfg.six % 2 == 0 && cfg.two % 2 == 0);
++    const bool validNotify = cfg.notifyMode == NotifyMode::None || cfg.splitClosDomain;
++    const bool validPhaseSync = cfg.phaseSyncMode <= kPhaseSyncGroupRx &&
++        (cfg.phaseSyncMode != kPhaseSyncGroupRx || cfg.notifyMode == NotifyMode::SoTail);
+     const bool validMemChunk = cfg.memChunkBytes == 0 ||
+         (cfg.IsDispatch() && cfg.meshMem && cfg.allTraffic && (cfg.bs == 32 || cfg.bs == 64) &&
+          cfg.memChunkBytes >= 3072 && cfg.memChunkBytes <= cfg.RowBytes(false) && cfg.memChunkBytes % 32 == 0);
+     Require(rank < world && (world == kRanks || (cfg.IsDispatch() && (world == 2 * kNode || world == kRankGroupSize)) ||
+         (fullmesh && world == kNode)) &&
+         cfg.rankCount == (cfg.IsDispatch() && (world == 2 * kNode || world == kRankGroupSize) ? world : kRanks) &&
+-        validMemChunk &&
++        validMemChunk && validSplitClos && validNotify && validPhaseSync &&
+         (!cfg.IsMeshMixed() || (cfg.IsDispatch() && ((world == kNode && fullmesh) || cfg.allTraffic) && direction == "write" &&
+             builder == "single" && cfg.pack == 1 && !cfg.multiJetty)) &&
+         (!cfg.allTraffic || (cfg.IsDispatch() && direction == "write" && builder == "single" && cfg.pack == 1 && !cfg.multiJetty)) &&
+@@ -1024,11 +1316,71 @@ Options Parse(int argc, char **argv)
+             Require(!itemCfg.meshMem || itemScenario != "clos_only", "CLOS-only 不包含 FullMesh mem");
+             std::string groupMode = "flat64";
+             if (!(row >> groupMode)) { groupMode = "flat64"; row.clear(); }
+-            Require(groupMode == "flat64" || groupMode == "group32" || groupMode == "standalone32", "Dispatch 分组模式无效");
+-            Require(groupMode != "group32" || (world == kRanks && itemDirection == "write" &&
+-                itemBuilder == "single" && itemCfg.pack == 1), "双 group 仅适用于 64 卡 single WRITE");
++            if (groupMode == "flat64" || groupMode == "standalone32") {
++                itemCfg.groupMode = GroupMode::Flat64;
++            } else if (groupMode == "group32") {
++                itemCfg.groupMode = GroupMode::Group32Cabinet;
++            } else if (groupMode == "half16_in_first") {
++                itemCfg.groupMode = GroupMode::Group32Half16InFirst;
++            } else if (groupMode == "half16_out_fm_first") {
++                itemCfg.groupMode = GroupMode::Group32Half16OutFmFirst;
++            } else if (groupMode == "node_half4") {
++                itemCfg.groupMode = GroupMode::Group32NodeHalf4;
++            } else {
++                Require(false, "Dispatch 分组模式无效: " + groupMode);
++            }
++            const bool isTwoPhaseMode = itemCfg.groupMode != GroupMode::Flat64;
++            Require(!isTwoPhaseMode || (world == kRanks && itemDirection == "write" &&
++                itemBuilder == "single" && itemCfg.pack == 1), "两阶段 32P 分组仅适用于 64 卡 single WRITE");
+             Require((groupMode == "standalone32") == (world == kRankGroupSize), "独立 32P 与 world 不匹配");
+-            itemCfg.grouped32p = groupMode == "group32";
++            itemCfg.grouped32p = isTwoPhaseMode;
++
++            // 可选扩展列：[splitClos(0|1) [notifyMode(none|so_tail) [phaseSync(per_qp|rank_cq|group_rx)]]]
++            uint32_t splitClos = 0U;
++            if (row >> splitClos) {
++                Require(splitClos == 0U || splitClos == 1U, "splitClos 仅支持 0/1");
++                itemCfg.splitClosDomain = splitClos == 1U;
++                std::string notifyStr;
++                if (row >> notifyStr) {
++                    if (notifyStr == "none") {
++                        itemCfg.notifyMode = NotifyMode::None;
++                    } else if (notifyStr == "so_tail") {
++                        itemCfg.notifyMode = NotifyMode::SoTail;
++                    } else {
++                        Require(false, "notifyMode 仅支持 none/so_tail");
++                    }
++                    std::string syncStr;
++                    if (row >> syncStr) {
++                        if (syncStr == "per_qp") {
++                            itemCfg.phaseSyncMode = kPhaseSyncPerQp;
++                        } else if (syncStr == "rank_cq") {
++                            itemCfg.phaseSyncMode = kPhaseSyncRankCq;
++                        } else if (syncStr == "group_rx") {
++                            itemCfg.phaseSyncMode = kPhaseSyncGroupRx;
++                        } else {
++                            Require(false, "phaseSync 仅支持 per_qp/rank_cq/group_rx");
++                        }
++                        std::string wqeModeStr;
++                        if (row >> wqeModeStr) {
++                            if (wqeModeStr == "prebuild") {
++                                itemCfg.prebuildSq = true;
++                            } else if (wqeModeStr == "online") {
++                                itemCfg.prebuildSq = false;
++                            } else {
++                                Require(false, "wqeMode 仅支持 prebuild/online");
++                            }
++                        } else {
++                            row.clear();
++                        }
++                    } else {
++                        row.clear();
++                    }
++                } else {
++                    row.clear();
++                }
++            } else {
++                row.clear();
++            }
+             Require(!(row >> extra) && keys.insert(key).second, "Dispatch 清单列数或用例名称重复");
+             const bool itemFullmesh = itemScenario == "fullmesh_only";
+             itemCfg.plane = itemFullmesh ? Plane::Fullmesh :
+@@ -1038,8 +1390,18 @@ Options Parse(int argc, char **argv)
+             itemCfg.traffic = itemDirection == "read" ? Traffic::DispatchRead : Traffic::DispatchWrite;
+             ValidateConfig(rank, world, depth, itemCfg, itemDirection, itemBuilder, itemScenario,
+                 scope, layout, itemFullmesh, false);
+-            opts.batchCases.push_back({key, itemCfg, "urma_" + itemDirection + "_" + itemBuilder +
+-                (itemCfg.grouped32p ? "_dispatch_group32" : ""),
++            std::string entryName = "urma_" + itemDirection + "_" + itemBuilder +
++                (itemCfg.grouped32p ? "_dispatch_group32" : "");
++            if (itemCfg.UseRxKernel()) {
++                if (itemCfg.prebuildSq) {
++                    entryName = itemCfg.IsTwoPhase() ? "urma_write_single_rx_fire_group2"
++                                                     : "urma_write_single_rx_fire_flat";
++                } else {
++                    entryName = itemCfg.IsTwoPhase() ? "urma_write_single_rx_group2"
++                                                     : "urma_write_single_rx_flat";
++                }
++            }
++            opts.batchCases.push_back({key, itemCfg, entryName,
+                 itemDirection == "read", itemBuilder == "single"});
+         }
+         Require(!opts.batchCases.empty(), "Dispatch 用例清单为空");
+diff --git a/tools/urma_coalesce_bench/host/plan.cpp b/tools/urma_coalesce_bench/host/plan.cpp
+index c022bf1..fc874f9 100644
+--- a/tools/urma_coalesce_bench/host/plan.cpp
++++ b/tools/urma_coalesce_bench/host/plan.cpp
+@@ -20,6 +20,112 @@ bool UsePeer(Plane plane, uint32_t rank, uint32_t peer)
+     return rank != peer && (plane == Plane::Mixed || (plane == Plane::Fullmesh) == sameNode);
+ }
+ 
++uint32_t PeerBucketIndex(GroupMode mode, uint32_t peer, uint32_t rankCount)
++{
++    switch (mode) {
++        case GroupMode::Group32Cabinet:
++            return peer % kRankGroupSize;
++        case GroupMode::Group32Half16InFirst:
++        case GroupMode::Group32Half16OutFmFirst:
++            // 将两柜的同半区 16p 交错映射到 [0, 31]，避免 peer % 32 撞桶并让同柜/跨柜交替发出。
++            return (peer % 16U) * 2U + (peer / kRankGroupSize);
++        case GroupMode::Group32NodeHalf4:
++            return (peer / kNode) * 4U + (peer % 4U);
++        default:
++            return peer % rankCount;
++    }
++}
++
++uint32_t PeerBucketModulo(GroupMode mode, uint32_t rankCount)
++{
++    return mode == GroupMode::Flat64 ? rankCount : kRankGroupSize;
++}
++
++uint32_t IntraCabinetPeerIndex(GroupMode mode, uint32_t rank, uint32_t peer)
++{
++    const uint32_t myNode = rank / kNode;
++    const uint32_t peerNode = peer / kNode;
++    const uint32_t cabBaseNode = (rank / kRankGroupSize) * 4U;
++    if (mode == GroupMode::Group32NodeHalf4) {
++        uint32_t nodeSlot = 0;
++        for (uint32_t n = cabBaseNode; n < cabBaseNode + 4U; ++n) {
++            if (n == myNode) {
++                continue;
++            }
++            if (n == peerNode) {
++                break;
++            }
++            ++nodeSlot;
++        }
++        const bool sameHalf4 = ((peer % kNode) / 4U) == ((rank % kNode) / 4U);
++        return (sameHalf4 ? 0U : 12U) + nodeSlot * 4U + (peer % 4U);
++    }
++    const uint32_t sameHalfOtherNode = myNode ^ 1U;
++    if (peerNode == sameHalfOtherNode) {
++        return peer % kNode; // [0, 7]
++    }
++    const uint32_t otherHalfBaseNode = cabBaseNode + (((rank % kRankGroupSize) < 16U) ? 2U : 0U);
++    return 8U + (peerNode - otherHalfBaseNode) * kNode + (peer % kNode); // [8, 23]
++}
++
++uint32_t InterCabinetPeerIndex(GroupMode mode, uint32_t rank, uint32_t peer)
++{
++    const uint32_t remoteCabBaseNode = ((rank / kRankGroupSize) ^ 1U) * 4U;
++    const uint32_t peerNode = peer / kNode;
++    if (mode == GroupMode::Group32NodeHalf4) {
++        const uint32_t nodeSlot = peerNode - remoteCabBaseNode;
++        const bool sameHalf4 = ((peer % kNode) / 4U) == ((rank % kNode) / 4U);
++        return (sameHalf4 ? 0U : 16U) + nodeSlot * 4U + (peer % 4U);
++    }
++    const bool sameHalf16 = ((peer % kRankGroupSize) / 16U) == ((rank % kRankGroupSize) / 16U);
++    const uint32_t halfBaseNode = remoteCabBaseNode + (sameHalf16 ? (((rank % kRankGroupSize) < 16U) ? 0U : 2U)
++                                                                  : (((rank % kRankGroupSize) < 16U) ? 2U : 0U));
++    return (sameHalf16 ? 0U : 16U) + (peerNode - halfBaseNode) * kNode + (peer % kNode); // [0, 15] or [16, 31]
++}
++
++uint32_t ChannelForQueue(const Config &c, const QpPlan &q, uint32_t rank, uint32_t peer)
++{
++    if (q.fullmesh || peer / kNode == rank / kNode) {
++        return kRxChanFullmesh;
++    }
++    const bool intraCab = peer / kRankGroupSize == rank / kRankGroupSize;
++    const bool isSix = q.qp < c.six;
++    if (intraCab) {
++        return isSix ? kRxChanIntraClosSix : kRxChanIntraClosTwo;
++    }
++    return isSix ? kRxChanInterClosSix : kRxChanInterClosTwo;
++}
++
++void OrderRangeWithMode(std::vector<Packet>::iterator firstPacket, std::vector<Packet>::iterator endPacket,
++    uint32_t start, uint32_t modulo, GroupMode mode, uint32_t rankCount)
++{
++    std::stable_sort(firstPacket, endPacket, [](const Packet &a, const Packet &b) {
++        return a.stage < b.stage;
++    });
++    std::vector<Packet> ordered;
++    ordered.reserve(endPacket - firstPacket);
++    for (auto first = firstPacket; first != endPacket;) {
++        auto end = std::find_if(first, endPacket, [first](const Packet &p) { return p.stage != first->stage; });
++        std::array<std::vector<Packet>, kRanks> peers;
++        size_t longest = 0;
++        for (auto it = first; it != end; ++it) {
++            const uint32_t localPeer = PeerBucketIndex(mode, it->peer, rankCount);
++            auto &bucket = peers[(localPeer + modulo - start) % modulo];
++            bucket.push_back(*it);
++            longest = std::max(longest, bucket.size());
++        }
++        for (size_t i = 0; i < longest; ++i) {
++            for (const auto &bucket : peers) {
++                if (i < bucket.size()) {
++                    ordered.push_back(bucket[i]);
++                }
++            }
++        }
++        first = end;
++    }
++    std::copy(ordered.begin(), ordered.end(), firstPacket);
++}
++
+ std::array<Peers, kRanks> PlaceRows(const Config &c)
+ {
+     const uint32_t expertCount = c.rankCount * kExperts;
+@@ -196,6 +302,23 @@ void AssignCoreQueues(const Config &c, uint32_t rank, const std::vector<Packet>
+ }
+ } // namespace
+ 
++bool IsPhase0Peer(GroupMode mode, uint32_t rank, uint32_t peer)
++{
++    switch (mode) {
++        case GroupMode::Group32Cabinet:
++            return peer / kRankGroupSize == rank / kRankGroupSize;
++        case GroupMode::Group32Half16InFirst:
++            return ((peer % kRankGroupSize) / 16U) == ((rank % kRankGroupSize) / 16U);
++        case GroupMode::Group32Half16OutFmFirst:
++            return (peer / kNode == rank / kNode) ||
++                (((peer % kRankGroupSize) / 16U) != ((rank % kRankGroupSize) / 16U));
++        case GroupMode::Group32NodeHalf4:
++            return ((peer % kNode) / 4U) == ((rank % kNode) / 4U);
++        default:
++            return true;
++    }
++}
++
+ size_t BatchEnd(const Config &c, const std::vector<Packet> &packets, size_t first, size_t end)
+ {
+     if (!c.multiJetty) {
+@@ -256,36 +379,80 @@ Plan MakePlan(const Config &c, uint32_t rank)
+     result.minRemoteRows = *std::min_element(incoming.begin(), incoming.begin() + c.rankCount);
+ 
+     const uint32_t network = c.plane == Plane::Fullmesh ? 0 : c.six + c.two;
++    const GroupMode effMode = c.EffectiveGroupMode();
++    const bool twoPhase = effMode != GroupMode::Flat64;
+     for (uint32_t qp = 0; qp < network; ++qp) {
+-        result.queues.push_back({qp, false, {}});
++        QpPlan q{qp, false, {}};
++        if (c.splitClosDomain) {
++            const uint32_t halfSix = c.six / 2U;
++            const uint32_t halfTwo = c.two / 2U;
++            if (qp < c.six) {
++                q.channel = qp < halfSix ? kRxChanIntraClosSix : kRxChanInterClosSix;
++            } else {
++                q.channel = (qp - c.six) < halfTwo ? kRxChanIntraClosTwo : kRxChanInterClosTwo;
++            }
++        } else {
++            q.channel = qp < c.six ? kRxChanIntraClosSix : kRxChanIntraClosTwo;
++        }
++        result.queues.push_back(std::move(q));
+     }
+     if (c.plane != Plane::Clos) {
+         for (uint32_t i = 1; i < kNode; ++i) {
+-            result.queues.push_back({(rank + i) % kNode, true, {}});
++            QpPlan q{(rank + i) % kNode, true, {}};
++            q.channel = kRxChanFullmesh;
++            result.queues.push_back(std::move(q));
+         }
+     }
+     if (c.multiJetty) {
+         AssignCoreQueues(c, rank, packets, result);
+         return result;
+     }
+-    std::vector<uint32_t> load(network, 0);
+-    uint32_t sixRows = 0, twoRows = 0;
+-    std::stable_sort(packets.begin(), packets.end(), [](const Packet &a, const Packet &b) {
+-        return a.stage < b.stage;
+-    });
+-    for (auto &p : packets) {
+-        if (p.peer / kNode == rank / kNode) {
+-            const uint32_t lane = (p.peer + kNode - rank % kNode) % kNode - 1;
+-            result.queues[network + lane].packets.push_back(p);
+-            continue;
++    if (c.splitClosDomain) {
++        const uint32_t halfSix = c.six / 2U;
++        const uint32_t halfTwo = c.two / 2U;
++        std::array<uint32_t, kRanks> peerRowIdx{};
++        std::stable_sort(packets.begin(), packets.end(), [](const Packet &a, const Packet &b) {
++            return a.stage < b.stage;
++        });
++        for (const auto &p : packets) {
++            if (p.peer / kNode == rank / kNode) {
++                const uint32_t lane = (p.peer + kNode - rank % kNode) % kNode - 1;
++                result.queues[network + lane].packets.push_back(p);
++                continue;
++            }
++            const bool intraCab = p.peer / kRankGroupSize == rank / kRankGroupSize;
++            const uint32_t slot = intraCab ? IntraCabinetPeerIndex(effMode, rank, p.peer)
++                                           : InterCabinetPeerIndex(effMode, rank, p.peer);
++            const uint32_t seq = peerRowIdx[p.peer]++;
++            const bool useSix = (halfTwo == 0U) || (halfSix != 0U && ((seq & 3U) != 0U));
++            uint32_t qp = 0U;
++            if (useSix) {
++                qp = (intraCab ? 0U : halfSix) + ((slot + rank) % halfSix);
++            } else {
++                qp = c.six + (intraCab ? 0U : halfTwo) + ((slot + rank) % halfTwo);
++            }
++            result.queues[qp].packets.push_back(p);
++        }
++    } else {
++        std::vector<uint32_t> load(network, 0);
++        uint32_t sixRows = 0, twoRows = 0;
++        std::stable_sort(packets.begin(), packets.end(), [](const Packet &a, const Packet &b) {
++            return a.stage < b.stage;
++        });
++        for (auto &p : packets) {
++            if (p.peer / kNode == rank / kNode) {
++                const uint32_t lane = (p.peer + kNode - rank % kNode) % kNode - 1;
++                result.queues[network + lane].packets.push_back(p);
++                continue;
++            }
++            const bool six = c.two == 0 || sixRows <= 3 * twoRows;
++            const uint32_t lo = six ? 0 : c.six;
++            const uint32_t hi = six ? c.six : network;
++            const uint32_t qp = std::min_element(load.begin() + lo, load.begin() + hi) - load.begin();
++            (six ? sixRows : twoRows) += p.count;
++            load[qp] += p.count;
++            result.queues[qp].packets.push_back(p);
+         }
+-        const bool six = c.two == 0 || sixRows <= 3 * twoRows;
+-        const uint32_t lo = six ? 0 : c.six;
+-        const uint32_t hi = six ? c.six : network;
+-        const uint32_t qp = std::min_element(load.begin() + lo, load.begin() + hi) - load.begin();
+-        (six ? sixRows : twoRows) += p.count;
+-        load[qp] += p.count;
+-        result.queues[qp].packets.push_back(p);
+     }
+     if (c.IsMeshMixed() || c.meshMem) {
+         constexpr uint32_t workers = 32;
+@@ -357,18 +524,68 @@ Plan MakePlan(const Config &c, uint32_t rank)
+         }
+         result.queues.insert(result.queues.end(), memoryQueues.begin(), memoryQueues.end());
+     }
+-    // 分流后重新统计分组的阶段边界，MEM 任务在阶段内按 peer 轮转。
++    // 分流后重新统计分组的阶段边界，并按分组模式做无撞桶错峰轮转。
++    const uint32_t modulo = PeerBucketModulo(effMode, c.rankCount);
++    const uint32_t rankBucket = PeerBucketIndex(effMode, rank, c.rankCount);
+     for (size_t core = 0; core < result.queues.size(); ++core) {
+         auto &q = result.queues[core];
+-        if (c.grouped32p) {
++        if (twoPhase) {
+             const auto split = std::stable_partition(q.packets.begin(), q.packets.end(),
+-                [rank](const Packet &p) { return p.peer / kRankGroupSize == rank / kRankGroupSize; });
++                [effMode, rank](const Packet &p) { return IsPhase0Peer(effMode, rank, p.peer); });
+             q.sameGroupPackets = split - q.packets.begin();
+-            const uint32_t start = (rank % kRankGroupSize + core + 1) % kRankGroupSize;
+-            OrderRange(q.packets.begin(), split, start, kRankGroupSize);
+-            OrderRange(split, q.packets.end(), start, kRankGroupSize);
++            const uint32_t start = (rankBucket + uint32_t(core) + 1U) % modulo;
++            OrderRangeWithMode(q.packets.begin(), split, start, modulo, effMode, c.rankCount);
++            OrderRangeWithMode(split, q.packets.end(), start, modulo, effMode, c.rankCount);
+         } else {
+-            OrderRange(q.packets.begin(), q.packets.end(), (rank + core + 1) % c.rankCount, c.rankCount);
++            OrderRange(q.packets.begin(), q.packets.end(), (rank + uint32_t(core) + 1U) % c.rankCount, c.rankCount);
++        }
++        // 记录本 QP 每个阶段需要发 Ready-Tail 的去重 peer 列表（按错峰顺序）与通道行数账本。
++        if (!q.memory) {
++            const size_t phases = twoPhase ? 2U : 1U;
++            for (size_t ph = 0; ph < phases; ++ph) {
++                const size_t first = ph == 0 ? 0 : q.sameGroupPackets;
++                const size_t end = (twoPhase && ph == 0) ? q.sameGroupPackets : q.packets.size();
++                uint64_t seenMask = 0ULL;
++                for (size_t idx = first; idx < end; ++idx) {
++                    const auto &p = q.packets[idx];
++                    const uint32_t ch = ChannelForQueue(c, q, rank, p.peer);
++                    result.txChannelRows[ph][ch] += p.count;
++                    const uint64_t bit = 1ULL << p.peer;
++                    if ((seenMask & bit) == 0ULL) {
++                        seenMask |= bit;
++                        q.notifyPeers[ph].push_back(p.peer);
++                    }
++                }
++            }
++        }
++    }
++
++    // 计算接收端各 (phase, channel) 的预期 sender 掩码与接收行数（与 splitClosDomain 发送侧完全对称）。
++    for (uint32_t sender = 0; sender < c.rankCount; ++sender) {
++        const auto &rows = placement[sender][rank];
++        if (rows.empty()) {
++            continue;
++        }
++        const uint32_t ph = (twoPhase && !IsPhase0Peer(effMode, sender, rank)) ? 1U : 0U;
++        const uint64_t bit = 1ULL << sender;
++        if (sender / kNode == rank / kNode) {
++            result.rxExpectedMasks[ph][kRxChanFullmesh] |= bit;
++            result.rxChannelRows[ph][kRxChanFullmesh] += rows.size();
++            continue;
++        }
++        const bool intraCab = sender / kRankGroupSize == rank / kRankGroupSize;
++        const uint32_t sixCh = intraCab ? kRxChanIntraClosSix : kRxChanInterClosSix;
++        const uint32_t twoCh = intraCab ? kRxChanIntraClosTwo : kRxChanInterClosTwo;
++        const uint32_t totalRows = uint32_t(rows.size());
++        const uint32_t twoRows = (c.two == 0U) ? 0U : ((totalRows + 3U) / 4U);
++        const uint32_t sixRows = (c.six == 0U) ? 0U : (totalRows - twoRows);
++        if (sixRows > 0U) {
++            result.rxExpectedMasks[ph][sixCh] |= bit;
++            result.rxChannelRows[ph][sixCh] += sixRows;
++        }
++        if (twoRows > 0U) {
++            result.rxExpectedMasks[ph][twoCh] |= bit;
++            result.rxChannelRows[ph][twoCh] += twoRows;
+         }
+     }
+     return result;
+diff --git a/tools/urma_coalesce_bench/host/plan.h b/tools/urma_coalesce_bench/host/plan.h
+index 4f18406..5dcabd3 100644
+--- a/tools/urma_coalesce_bench/host/plan.h
++++ b/tools/urma_coalesce_bench/host/plan.h
+@@ -22,6 +22,17 @@ constexpr uint32_t kWriteBytes = kHiddenSize * 2;
+ 
+ enum class Plane { Clos, Fullmesh, Mixed };
+ enum class Traffic { Original, DispatchRead, DispatchWrite };
++enum class GroupMode : uint32_t {
++    Flat64 = 0,
++    Group32Cabinet = 1,
++    Group32Half16InFirst = 2,
++    Group32Half16OutFmFirst = 3,
++    Group32NodeHalf4 = 4,
++};
++enum class NotifyMode : uint32_t {
++    None = 0,
++    SoTail = 1,
++};
+ struct Config {
+     uint32_t bs = 256;
+     uint32_t pack = 1;
+@@ -47,6 +58,35 @@ struct Config {
+     uint32_t meshPacketBytes = 0;
+     bool allTraffic = false;
+     uint32_t memChunkBytes = 0;
++    GroupMode groupMode = GroupMode::Flat64;
++    bool splitClosDomain = false;
++    NotifyMode notifyMode = NotifyMode::None;
++    uint32_t phaseSyncMode = kPhaseSyncPerQp;
++    bool prebuildSq = false;
++
++    GroupMode EffectiveGroupMode() const
++    {
++        if (groupMode != GroupMode::Flat64) {
++            return groupMode;
++        }
++        return grouped32p ? GroupMode::Group32Cabinet : GroupMode::Flat64;
++    }
++    bool IsTwoPhase() const { return EffectiveGroupMode() != GroupMode::Flat64; }
++    bool UseRxKernel() const
++    {
++        return splitClosDomain || notifyMode == NotifyMode::SoTail ||
++            phaseSyncMode != kPhaseSyncPerQp || prebuildSq;
++    }
++    std::string GroupModeName() const
++    {
++        switch (EffectiveGroupMode()) {
++            case GroupMode::Group32Cabinet: return "group32";
++            case GroupMode::Group32Half16InFirst: return "half16_in_first";
++            case GroupMode::Group32Half16OutFmFirst: return "half16_out_fm_first";
++            case GroupMode::Group32NodeHalf4: return "node_half4";
++            default: return rankCount == kRankGroupSize ? "standalone32" : "flat64";
++        }
++    }
+ 
+     bool IsMeshMixed() const { return meshMemPct != 0 || meshPacketBytes != 0; }
+     std::string MeshTransport() const
+@@ -83,6 +123,8 @@ struct QpPlan {
+     std::size_t sameGroupPackets = 0;
+     uint32_t core = 0;
+     bool memory = false;
++    uint32_t channel = kRxChanFullmesh;
++    std::array<std::vector<uint32_t>, 2> notifyPeers{};
+ };
+ struct Plan {
+     std::vector<QpPlan> queues;
+@@ -91,7 +133,11 @@ struct Plan {
+     uint32_t maxLocalRows = 0, maxRemoteRows = 0;
+     uint32_t minRemoteRows = 0;
+     uint32_t minLocalRows = 0;
++    std::array<std::array<uint64_t, kRxChannelCount>, 2> rxExpectedMasks{};
++    std::array<std::array<uint64_t, kRxChannelCount>, 2> txChannelRows{};
++    std::array<std::array<uint64_t, kRxChannelCount>, 2> rxChannelRows{};
+ };
+ Plan MakePlan(const Config &config, uint32_t rank);
++bool IsPhase0Peer(GroupMode mode, uint32_t rank, uint32_t peer);
+ size_t BatchEnd(const Config &config, const std::vector<Packet> &packets, size_t first, size_t end);
+ } // namespace UrmaBench
+diff --git a/tools/urma_coalesce_bench/host/round.cpp b/tools/urma_coalesce_bench/host/round.cpp
+index 4e7395f..8051454 100644
+--- a/tools/urma_coalesce_bench/host/round.cpp
++++ b/tools/urma_coalesce_bench/host/round.cpp
+@@ -355,7 +355,7 @@ Round PrepareMultiJettyRound(const Config &cfg, const Plan &plan, std::vector<Ha
+ 
+ Round PrepareRound(const Config &cfg, const Plan &plan, std::vector<HardwareQueue> &hardware,
+     uint64_t localBase, uint64_t remoteOffset, bool read, bool single, bool inspect, uint32_t stride,
+-    uint64_t pauseCycles)
++    uint64_t pauseCycles, uint32_t senderRank, uint64_t localFlagTagAddr)
+ {
+     if (cfg.multiJetty) {
+         return PrepareMultiJettyRound(cfg, plan, hardware, localBase, remoteOffset, read, single, inspect, stride,
+@@ -363,7 +363,9 @@ Round PrepareRound(const Config &cfg, const Plan &plan, std::vector<HardwareQueu
+     }
+     Round result;
+     const uint32_t rowBytes = cfg.RowBytes(read);
+-    const size_t phases = (cfg.grouped32p && !cfg.groupNoDrain) ? 2 : 1;
++    const bool twoPhase = cfg.IsTwoPhase();
++    const size_t phases = (twoPhase && !cfg.groupNoDrain) ? 2 : 1;
++    const bool useSoTail = cfg.notifyMode == NotifyMode::SoTail;
+     if (cfg.multiJetty) {
+         result.queues.resize(kCores * phases * kQueuesPerCore);
+     }
+@@ -372,16 +374,23 @@ Round PrepareRound(const Config &cfg, const Plan &plan, std::vector<HardwareQueu
+         auto &hw = hardware[i / phases];
+         const auto &queue = plan.queues[i / phases];
+         const auto &packets = queue.packets;
+-        const bool sameGroup = i % phases == 0;
++        const size_t phaseIdx = i % phases;
++        const bool sameGroup = phaseIdx == 0;
+         if (sameGroup) {
+             queueHeadStart = hw.head;
+         }
+         const size_t firstPacket = sameGroup ? 0 : queue.sameGroupPackets;
+-        const size_t endPacket = cfg.grouped32p && sameGroup ? queue.sameGroupPackets : packets.size();
++        const size_t endPacket = twoPhase && sameGroup ? queue.sameGroupPackets : packets.size();
+         const uint32_t packetCount = endPacket - firstPacket;
+-        if (packetCount == 0) { result.queues.push_back(Queue{}); continue; }
++        if (packetCount == 0) {
++            Queue emptyTask{};
++            emptyTask.channel = queue.channel;
++            result.queues.push_back(emptyTask);
++            continue;
++        }
+         if ((cfg.meshMem && queue.fullmesh) || queue.memory) {
+             Queue task{};
++            task.channel = queue.channel;
+             task.memOffset = uint32_t(result.columns.size() * sizeof(uint32_t));
+             for (size_t j = firstPacket; j < endPacket; ++j) {
+                 const auto &p = packets[j];
+@@ -416,7 +425,7 @@ Round PrepareRound(const Config &cfg, const Plan &plan, std::vector<HardwareQueu
+                 const uint32_t sges = single ? 1 : p.count;
+                 const uint32_t length = p.bytes ? p.bytes : (single ? p.count * rowBytes : rowBytes);
+                 const uint32_t bb = sges == 1 ? 1 : 2;
+-                const uint32_t flag = (pos + j + 1 == endPacket) ? kSqeFlagFencedCompletion : 0U;
++                const uint32_t flag = (!useSoTail && pos + j + 1 == endPacket) ? kSqeFlagFencedCompletion : 0U;
+                 const std::array<uint32_t, ColumnCount> values{
+                     (hw.head - batchHead) * (kBbBytes / uint32_t(sizeof(uint32_t))),
+                     (hw.head & (hw.sqDepth - 1)) | (flag << 16) | ((hw.head & hw.sqDepth) ? 0U : (1U << 31)),
+@@ -442,8 +451,60 @@ Round PrepareRound(const Config &cfg, const Plan &plan, std::vector<HardwareQueu
+             result.snapshotBytes += bbCount * kBbBytes;
+             pos += count;
+         }
++        if (useSoTail) {
++            const auto &peers = queue.notifyPeers[phaseIdx];
++            if (peers.empty() || localFlagTagAddr == 0) {
++                throw std::runtime_error("Ready-Tail 缺少通知 peer 或本地 Flag 源地址");
++            }
++            for (size_t pos = 0; pos < peers.size();) {
++                const uint32_t batchHead = hw.head;
++                const uint32_t count = uint32_t(std::min<size_t>(kMaxBatch, peers.size() - pos));
++                const uint32_t pitch = (count + 7U) & ~7U;
++                const uint32_t begin = result.columns.size();
++                result.columns.resize(begin + pitch * ColumnCount);
++                for (uint32_t j = 0; j < count; ++j) {
++                    const size_t globalIdx = pos + j;
++                    const uint32_t peer = peers[globalIdx];
++                    const auto &endpt = hw.peers[peer];
++                    const auto &mem = endpt.memory;
++                    if (endpt.flagBase == 0) {
++                        throw std::runtime_error("Ready-Tail 对端 Flag MR 基址未就绪");
++                    }
++                    const uint64_t slotIndex = (uint64_t(phaseIdx) * kRxChannelCount + queue.channel) * kRanks + senderRank;
++                    const uint64_t remote = endpt.flagBase + kFlagRxMatrixOffset + slotIndex * kFlagSlotBytes;
++                    const bool isFirst = (globalIdx == 0);
++                    const bool isLast = (globalIdx + 1 == peers.size());
++                    const uint32_t flag = isLast ? kSqeFlagOrderedFenceCompletion
++                        : (isFirst ? kSqeFlagOrderedFence : 0U);
++                    const std::array<uint32_t, ColumnCount> values{
++                        (hw.head - batchHead) * (kBbBytes / uint32_t(sizeof(uint32_t))),
++                        (hw.head & (hw.sqDepth - 1)) | (flag << 16) | ((hw.head & hw.sqDepth) ? 0U : (1U << 31)),
++                        (uint32_t(mem.tokenValueValid) << 28) | (mem.rmtJettyType << 29),
++                        mem.targetHint, mem.tpn & 0xFFFFFF, mem.tid & 0xFFFFF,
++                        endpt.eid[0], endpt.eid[1], endpt.eid[2], endpt.eid[3], mem.rmtTokenValue,
++                        uint32_t(remote), uint32_t(remote >> 32), hw.sq.localTokenId,
++                        uint32_t(localFlagTagAddr), uint32_t(localFlagTagAddr >> 32), 1U, kFlagSlotBytes,
++                    };
++                    for (uint32_t field = 0; field < ColumnCount; ++field) {
++                        result.columns[begin + field * pitch + j] = values[field];
++                    }
++                    if (inspect) {
++                        AppendReference(result, hw, endpt, 1U, 1U, localFlagTagAddr, remote, kFlagSlotBytes,
++                            kFlagSlotBytes, false, flag);
++                    }
++                    hw.head += 1U;
++                }
++                const uint32_t index = batchHead & (hw.sqDepth - 1);
++                const uint32_t bbCount = hw.head - batchHead;
++                const uint32_t first = std::min(bbCount, hw.sqDepth - index);
++                result.batches.push_back({begin * uint32_t(sizeof(uint32_t)), count, pitch, first * kBbBytes,
++                    (bbCount - first) * kBbBytes, hw.head, index * kBbBytes, result.snapshotBytes});
++                result.snapshotBytes += bbCount * kBbBytes;
++                pos += count;
++            }
++        }
+         // 双 group 下 Phase 1 在 Phase 0 Drain 前预填到 SQ 环，需保证两阶段总 WQE 不超过 sqDepth。
+-        // 仅在每个 phase 的最后一条 WQE 置 kSqeFlagFencedCompletion，每 phase 仅产生 1 个 CQE。
++        // 仅在每个 phase 的最后一条 WQE 置 CQE 标志（纯 CQ 用 0x2D，Ready-Tail 用 0x2E），每 phase 仅产生 1 个 CQE。
+         const uint32_t cqeCount = 1U;
+         const uint32_t sqSpan = phases == 2 ? (hw.head - queueHeadStart) : (hw.head - headStart);
+         if (sqSpan >= hw.sqDepth || cqeCount >= hw.cq.depth) {
+@@ -451,10 +512,10 @@ Round PrepareRound(const Config &cfg, const Plan &plan, std::vector<HardwareQueu
+         }
+         const Queue task{hw.sq.bufAddr, hw.sq.dbAddr, hw.sq.headAddr, hw.sq.tailAddr, hw.cq.bufAddr,
+             hw.cq.dbAddr, hw.cq.tailAddr, hw.cq.depth - 1, hw.cq.baseBkShift, hw.tail, cqeCount,
+-            batchStart, uint32_t(result.batches.size()) - batchStart, hw.head, 0, 0, 0};
++            batchStart, uint32_t(result.batches.size()) - batchStart, hw.head, queue.channel, 0, 0};
+         if (cfg.multiJetty) {
+             const uint32_t lane = queue.fullmesh ? kClosPerCore : queue.qp / kCores;
+-            result.queues[(queue.core * phases + i % phases) * kQueuesPerCore + lane] = task;
++            result.queues[(queue.core * phases + phaseIdx) * kQueuesPerCore + lane] = task;
+         } else {
+             result.queues.push_back(task);
+         }
+diff --git a/tools/urma_coalesce_bench/host/round.h b/tools/urma_coalesce_bench/host/round.h
+index d2239dc..799f28e 100644
+--- a/tools/urma_coalesce_bench/host/round.h
++++ b/tools/urma_coalesce_bench/host/round.h
+@@ -10,6 +10,7 @@ struct Endpoint {
+     TileXR::UDMAMemInfo memory{};
+     std::array<uint32_t, 4> eid{};
+     uint64_t base = 0;
++    uint64_t flagBase = 0;
+ };
+ struct HardwareQueue {
+     TileXR::UDMAWQCtx sq{};
+@@ -31,5 +32,5 @@ struct Round {
+ };
+ Round PrepareRound(const Config &cfg, const Plan &plan, std::vector<HardwareQueue> &hardware,
+     uint64_t localBase, uint64_t remoteOffset, bool read, bool single, bool inspect, uint32_t stride,
+-    uint64_t pauseCycles = 0);
++    uint64_t pauseCycles = 0, uint32_t senderRank = 0, uint64_t localFlagTagAddr = 0);
+ } // namespace UrmaBench
+diff --git a/tools/urma_coalesce_bench/host/runtime.cpp b/tools/urma_coalesce_bench/host/runtime.cpp
+index b962734..ab8fb16 100644
+--- a/tools/urma_coalesce_bench/host/runtime.cpp
++++ b/tools/urma_coalesce_bench/host/runtime.cpp
+@@ -119,6 +119,7 @@ std::vector<HardwareQueue> LoadQueues(TileXRCommPtr comm, uint32_t rank, uint32_
+             ep.memory = ReadDevice<TileXR::UDMAMemInfo>(info.memPtr + entry * sizeof(ep.memory));
+             ep.eid = ReadDevice<decltype(ep.eid)>(ep.memory.eidAddr);
+             ep.base = reinterpret_cast<uint64_t>(registry->regions[packet.peer].base);
++            ep.flagBase = ep.base;
+             Require(ep.base != 0, "远端 MR 未就绪");
+         }
+     }
+diff --git a/tools/urma_coalesce_bench/run.py b/tools/urma_coalesce_bench/run.py
+index d283be6..32c578f 100644
+--- a/tools/urma_coalesce_bench/run.py
++++ b/tools/urma_coalesce_bench/run.py
+@@ -23,6 +23,9 @@ RANKS_PER_NODE = 8
+ SCENARIOS = ("clos_only", "fullmesh_only", "clos_fullmesh")
+ CLOS_PRE_AGGREGATED = "clos_pre_aggregated"
+ DISPATCH_QPS = ((8, 4), (16, 4))
++DISPATCH_ALLOWED_QPS = ((8, 4), (16, 4), (16, 8), (16, 16))
++RX_CHANNELS = ("fullmesh", "intra_clos_six", "intra_clos_two", "inter_clos_six", "inter_clos_two")
++RX_DOMAINS = ("fullmesh", "intra_clos", "inter_clos", "clos_six", "clos_two", "clos_all", "all_rx")
+ ALL_TRANSPORTS = (
+     "all_urma", "all_mem",
+     *(f"all_mixed{pct}" for pct in range(10, 100, 10)),
+@@ -56,6 +59,10 @@ class Case:
+     row_bytes: int = 0
+     group_mode: str = "flat64"
+     suite: str = ""
++    split_clos: bool = False
++    notify_mode: str = "none"
++    phase_sync: str = "per_qp"
++    wqe_mode: str = "online"
+ 
+     @property
+     def name(self):
+@@ -63,8 +70,17 @@ class Case:
+         prefix = f"dispatch-{payload}-mesh_{self.mesh_transport}-" if self.traffic == "dispatch" else ""
+         prefix = (self.suite + "-" if self.suite else "") + prefix
+         prefix += self.group_mode + "-" if self.group_mode != "flat64" else ""
++        suffix = ""
++        if self.split_clos:
++            suffix += "-split_clos"
++        if self.notify_mode != "none":
++            suffix += f"-notify_{self.notify_mode}"
++        if self.phase_sync != "per_qp":
++            suffix += f"-sync_{self.phase_sync}"
++        if self.wqe_mode != "online":
++            suffix += f"-wqe_{self.wqe_mode}"
+         return (f"{prefix}{self.scenario}-bs{self.bs}-{self.direction}-{self.builder}-k{self.pack}"
+-                f"-db{self.batch}-qp{self.six}_{self.two}-{self.scope}-{self.layout}-sq{self.sq_depth}")
++                f"-db{self.batch}-qp{self.six}_{self.two}-{self.scope}-{self.layout}-sq{self.sq_depth}{suffix}")
+ 
+ 
+ def cases(args):
+@@ -107,12 +123,105 @@ def stats(values):
+     }
+ 
+ 
++def _domain_bytes(phase_bytes, domain):
++    if domain == "fullmesh":
++        return phase_bytes["fullmesh"]
++    if domain == "intra_clos":
++        return phase_bytes["intra_clos_six"] + phase_bytes["intra_clos_two"]
++    if domain == "inter_clos":
++        return phase_bytes["inter_clos_six"] + phase_bytes["inter_clos_two"]
++    if domain == "clos_six":
++        return phase_bytes["intra_clos_six"] + phase_bytes["inter_clos_six"]
++    if domain == "clos_two":
++        return phase_bytes["intra_clos_two"] + phase_bytes["inter_clos_two"]
++    if domain == "clos_all":
++        return (phase_bytes["intra_clos_six"] + phase_bytes["intra_clos_two"]
++                + phase_bytes["inter_clos_six"] + phase_bytes["inter_clos_two"])
++    return sum(phase_bytes.values())
++
++
++def summarize_rx_samples(channel_ledger, rx_samples, world):
++    phases = channel_ledger["phases"]
++    summary = {"phases": phases, "has_monitors": bool(rx_samples and rx_samples[0].get("has_monitors"))}
++    for ph in range(phases):
++        pkey = f"p{ph}"
++        rx_bytes_map = channel_ledger["rx_bytes"][pkey]
++        tx_bytes_map = channel_ledger["tx_bytes"][pkey]
++        phase_out = {"channels": {}, "domains": {}}
++        for ch in RX_CHANNELS:
++            ch_entry = {"rx_bytes": rx_bytes_map[ch], "tx_bytes": tx_bytes_map[ch]}
++            rx_max_list, rx_p50_list, rx_dur_list, rx_bw_list = [], [], [], []
++            tx_cq_list = []
++            for sample in rx_samples:
++                p_sample = sample[pkey]
++                rx_st = p_sample["rx_all_us"].get(ch)
++                tx_st = p_sample["tx_cq_done_us"].get(ch)
++                p1_start = sample.get("p1_start_us") if ph == 1 else None
++                t_start = p1_start["min"] if (ph == 1 and p1_start is not None) else 0.0
++                if rx_st is not None:
++                    rx_max_list.append(rx_st["max"])
++                    rx_p50_list.append(rx_st["p50"])
++                    dur = rx_st["max"] - t_start
++                    if dur > 0 and rx_bytes_map[ch] > 0:
++                        rx_dur_list.append(dur)
++                        rx_bw_list.append(rx_bytes_map[ch] / (1000.0 * dur * world))
++                if tx_st is not None:
++                    tx_cq_list.append(tx_st["max"] - t_start)
++            if rx_max_list:
++                ch_entry["rx_done_from_t0_us"] = stats(rx_max_list)
++                ch_entry["rx_done_rank_p50_us"] = stats(rx_p50_list)
++            if rx_dur_list:
++                ch_entry["rx_phase_dur_us"] = stats(rx_dur_list)
++                ch_entry["rx_bw_gb_s_per_rank"] = stats(rx_bw_list)
++            if tx_cq_list:
++                ch_entry["tx_cq_phase_dur_us"] = stats(tx_cq_list)
++            phase_out["channels"][ch] = ch_entry
++        for dom in RX_DOMAINS:
++            dom_bytes = _domain_bytes(rx_bytes_map, dom)
++            dom_entry = {"rx_bytes": dom_bytes}
++            rx_max_list, rx_p50_list, rx_dur_list, rx_bw_list = [], [], [], []
++            for sample in rx_samples:
++                p_sample = sample[pkey]
++                dom_st = p_sample["rx_domain_us"].get(dom)
++                p1_start = sample.get("p1_start_us") if ph == 1 else None
++                t_start = p1_start["min"] if (ph == 1 and p1_start is not None) else 0.0
++                if dom_st is not None:
++                    rx_max_list.append(dom_st["max"])
++                    rx_p50_list.append(dom_st["p50"])
++                    dur = dom_st["max"] - t_start
++                    if dur > 0 and dom_bytes > 0:
++                        rx_dur_list.append(dur)
++                        rx_bw_list.append(dom_bytes / (1000.0 * dur * world))
++            if rx_max_list:
++                dom_entry["rx_done_from_t0_us"] = stats(rx_max_list)
++                dom_entry["rx_done_rank_p50_us"] = stats(rx_p50_list)
++            if rx_dur_list:
++                dom_entry["rx_phase_dur_us"] = stats(rx_dur_list)
++                dom_entry["rx_bw_gb_s_per_rank"] = stats(rx_bw_list)
++            phase_out["domains"][dom] = dom_entry
++        summary[pkey] = phase_out
++    if phases == 2:
++        barriers = [s["p0_barrier_done_us"]["max"] for s in rx_samples if s.get("p0_barrier_done_us")]
++        p1_starts = [s["p1_start_us"]["min"] for s in rx_samples if s.get("p1_start_us")]
++        gaps = [s["p1_start_us"]["min"] - s["p0_barrier_done_us"]["max"]
++                for s in rx_samples if s.get("p0_barrier_done_us") and s.get("p1_start_us")]
++        if barriers:
++            summary["p0_barrier_done_us"] = stats(barriers)
++        if p1_starts:
++            summary["p1_start_us"] = stats(p1_starts)
++        if gaps:
++            summary["p0_to_p1_gap_us"] = stats(gaps)
++    return summary
++
++
+ def read_result(rank0_log, world, case, *, lines=None):
+     warmup = DISPATCH_WARMUP if case.traffic == "dispatch" else WARMUP
+     sample_count = DISPATCH_SAMPLES if case.traffic == "dispatch" else SAMPLES
+     ledger = []
+     samples = []
+     prof_samples = []
++    rx_samples = []
++    channel_ledger = None
+     alignment = "host_barrier"
+     completion = "every_wqe"
+     traffic = None
+@@ -125,6 +234,8 @@ def read_result(rank0_log, world, case, *, lines=None):
+             alignment = line.removeprefix("URMA_ALIGNMENT ")
+         elif line.startswith("URMA_COMPLETION "):
+             completion = line.removeprefix("URMA_COMPLETION ")
++        elif line.startswith("URMA_CHANNEL_LEDGER "):
++            channel_ledger = json.loads(line.removeprefix("URMA_CHANNEL_LEDGER "))
+         elif line.startswith("URMA_LEDGER "):
+             records = json.loads(line.removeprefix("URMA_LEDGER "))
+             if ledger or len(records) != world or any(len(record) not in (len(LEDGER_FIELDS), len(LEDGER_FIELDS)-1) for record in records):
+@@ -137,6 +248,8 @@ def read_result(rank0_log, world, case, *, lines=None):
+             samples.append(durations)
+         elif line.startswith("URMA_PROF_SAMPLE "):
+             prof_samples.append(json.loads(line.removeprefix("URMA_PROF_SAMPLE ")))
++        elif line.startswith("URMA_RX_SAMPLE "):
++            rx_samples.append(json.loads(line.removeprefix("URMA_RX_SAMPLE ")))
+     if not ledger or len(samples) != sample_count:
+         raise ValueError(f"期望 {sample_count} 轮，收到 {len(samples)} 轮")
+ 
+@@ -200,6 +313,11 @@ def read_result(rank0_log, world, case, *, lines=None):
+     if has_prof:
+         result["avg_wqe_build_ns"] = stats([sample["avg_wqe_build_ns"] for sample in rounds])
+         result["avg_wqe_sq_copy_ns"] = stats([sample["avg_wqe_sq_copy_ns"] for sample in rounds])
++    if channel_ledger is not None:
++        result["channel_ledger"] = channel_ledger
++    if channel_ledger is not None and len(rx_samples) == len(samples):
++        result["rx_timeline_rounds"] = rx_samples
++        result["rx_port_summary"] = summarize_rx_samples(channel_ledger, rx_samples, world)
+     return result
+ 
+ 
+@@ -223,6 +341,54 @@ def pair_dispatch_results(records):
+     return comparisons
+ 
+ 
++def pair_so_impact_results(records):
++    pairs = {}
++    for record in records:
++        key = tuple((k, v) for k, v in record["case"].items() if k != "notify_mode")
++        pairs.setdefault(key, {})[record["case"].get("notify_mode", "none")] = record
++    comparisons = []
++    for key, pair in pairs.items():
++        base, so = pair.get("none"), pair.get("so_tail")
++        if not (base and so):
++            continue
++        comparable = bool(base["passed"] and so["passed"] and base["payload_bytes"] == so["payload_bytes"])
++        item = {"case": dict(key), "comparable": comparable, "modes": pair}
++        if comparable:
++            item["so_tail_over_none_bw_p50"] = {
++                plane: so["bandwidth_gb_s_per_rank"][plane]["p50"] / values["p50"]
++                for plane, values in base["bandwidth_gb_s_per_rank"].items()}
++        comparisons.append(item)
++    return comparisons
++
++
++def pair_group_results(records):
++    groups = {}
++    for record in records:
++        key = tuple((k, v) for k, v in record["case"].items() if k not in ("group_mode", "phase_sync"))
++        mode_tag = record["case"]["group_mode"]
++        if mode_tag != "flat64" and record["case"].get("phase_sync", "per_qp") != "per_qp":
++            mode_tag += "_" + record["case"]["phase_sync"]
++        groups.setdefault(key, {})[mode_tag] = record
++    comparisons = []
++    for key, bucket in groups.items():
++        flat = bucket.get("flat64")
++        if not flat or len(bucket) < 2:
++            continue
++        entry = {"case": dict(key), "flat64_passed": flat["passed"], "modes": {}}
++        for mode_tag, rec in bucket.items():
++            if mode_tag == "flat64":
++                continue
++            ok = bool(flat["passed"] and rec["passed"] and flat["payload_bytes"] == rec["payload_bytes"])
++            m = {"comparable": ok, "record": rec}
++            if ok:
++                m["over_flat64_bw_p50"] = {
++                    plane: rec["bandwidth_gb_s_per_rank"][plane]["p50"] / values["p50"]
++                    for plane, values in flat["bandwidth_gb_s_per_rank"].items()}
++            entry["modes"][mode_tag] = m
++        comparisons.append(entry)
++    return comparisons
++
++
+ def pair_mesh_results(records):
+     pairs = {}
+     for record in records:
+@@ -363,8 +529,13 @@ def run_dispatch_batches(args, matrix, binary, elf, ranks):
+         batch_name = f"qp{six}_{two}_part{part_num:03d}" if part_num else f"qp{six}_{two}"
+         directory = args.output / "batches" / batch_name
+         manifest = (directory / "cases.tsv").resolve()
+-        contents = "".join(f"{c.name}\t{c.bs}\t{c.pack}\t{c.batch}\t{c.hidden}\t{c.direction}\t{c.builder}\t{c.scenario}\t{c.mesh_transport}\t{c.row_bytes}\t{c.group_mode}\n"
+-                           for c in batch)
++        def format_row(c):
++            base = (f"{c.name}\t{c.bs}\t{c.pack}\t{c.batch}\t{c.hidden}\t{c.direction}\t{c.builder}\t"
++                    f"{c.scenario}\t{c.mesh_transport}\t{c.row_bytes}\t{c.group_mode}")
++            if c.split_clos or c.notify_mode != "none" or c.phase_sync != "per_qp" or c.wqe_mode != "online":
++                return f"{base}\t{int(c.split_clos)}\t{c.notify_mode}\t{c.phase_sync}\t{c.wqe_mode}\n"
++            return base + "\n"
++        contents = "".join(format_row(c) for c in batch)
+         endpoint = f"{args.comm_ip}:{args.port + 4 * index}"
+         scenario = "fullmesh_only" if all(c.scenario == "fullmesh_only" for c in batch) else "clos_fullmesh"
+         first = batch[0]
+@@ -424,15 +595,19 @@ def run_dispatch_batches(args, matrix, binary, elf, ranks):
+                 if args.node_index == 0:
+                     result = read_result(None, args.nodes * RANKS_PER_NODE, case, lines=blocks.get(case.name, []))
+                     write_json(args.output / case.name / "result.json", result)
+-                    records.append({"case": asdict(case), "passed": True,
+-                                    "payload_bytes": result["payload_bytes"],
+-                                    "source_slots_min_rank": result["source_slots_min_rank"],
+-                                    "source_window_bytes_min_rank": result["source_window_bytes_min_rank"],
+-                                    "bandwidth_gb_s_per_rank": result["bandwidth_gb_s_per_rank"]})
++                    rec = {"case": asdict(case), "passed": True,
++                           "payload_bytes": result["payload_bytes"],
++                           "source_slots_min_rank": result["source_slots_min_rank"],
++                           "source_window_bytes_min_rank": result["source_window_bytes_min_rank"],
++                           "bandwidth_gb_s_per_rank": result["bandwidth_gb_s_per_rank"]}
++                    if "rx_port_summary" in result:
++                        rec["rx_port_summary"] = result["rx_port_summary"]
++                    records.append(rec)
+                     p50 = result["bandwidth_gb_s_per_rank"]["total"]["p50"]
+                     summary["p50_total_gb_s_per_rank"] = p50
+                     group = (case.scenario, case.bs, case.direction, case.builder, case.scope, case.layout,
+-                             case.pack, case.hidden, case.row_bytes, case.mesh_transport, case.group_mode, case.suite)
++                             case.pack, case.hidden, case.row_bytes, case.mesh_transport, case.group_mode,
++                             case.suite, case.split_clos, case.notify_mode, case.phase_sync, case.wqe_mode)
+                     if group not in peaks or p50 > peaks[group]["p50_total_gb_s_per_rank"]:
+                         peaks[group] = {"case": asdict(case), "p50_total_gb_s_per_rank": p50, "directory": case.name}
+                 summary["passed"] = True
+@@ -466,6 +641,12 @@ def run_dispatch_batches(args, matrix, binary, elf, ranks):
+         else:
+             (args.output / "dispatch_comparison.json").unlink(missing_ok=True)
+         write_json(args.output / "mesh_comparison.json", pair_mesh_results(records))
++        so_cmp = pair_so_impact_results(records)
++        if so_cmp:
++            write_json(args.output / "so_impact_comparison.json", so_cmp)
++        grp_cmp = pair_group_results(records)
++        if grp_cmp:
++            write_json(args.output / "group_comparison.json", grp_cmp)
+     return int(failed)
+ 
+ 
+@@ -485,7 +666,7 @@ def parse_args(argv=None, dispatch=False):
+     parser.add_argument("--timeout", type=int, default=300, help="每个用例的主机超时秒数；Dispatch 批次总预算按用例数相乘")
+     parser.add_argument("--scenarios", choices=(*SCENARIOS, CLOS_PRE_AGGREGATED), nargs="+",
+                         help="clos_pre_aggregated 单独运行按专家 M-block 与 peer 合包的 CLOS 预聚合")
+-    parser.add_argument("--bs", type=int, choices=(32, 64, 128, 256, 512, 1024), nargs="+",
++    parser.add_argument("--bs", type=int, choices=(32, 64, 128, 256, 512, 1024, 2048, 4096), nargs="+",
+                         default=[32, 64, 128, 256, 512, 1024] if dispatch else [256, 512, 1024])
+     parser.add_argument("--hidden", type=int, choices=(2048, 2560, 3584, 4096, 5120, 7168, 8192, 10240),
+                         nargs="+", default=[5120], help="Dispatch hidden 扫描，1K=1024，默认 5K")
+@@ -498,12 +679,14 @@ def parse_args(argv=None, dispatch=False):
+     parser.add_argument("--packs", type=int, choices=range(1, 5), nargs="+", default=[1] if dispatch else [1, 2, 3, 4])
+     parser.add_argument("--batches", type=int, choices=(4, 8, 16, 32), nargs="+", default=[8] if dispatch else [4, 8, 16, 32])
+     parser.add_argument("--qps", type=qp_pair, nargs="+",
+-                        help="Dispatch 仅扫描 8:4、16:4；默认两档均运行")
++                        help="Dispatch 支持 8:4、16:4、16:8、16:16；默认扫描 8:4、16:4")
+     parser.add_argument("--mesh-transports", nargs="+",
+                         default=["all_urma", "all_mem"] if dispatch else ["urma"],
+                         help="all_urma/all_mem/all_mixed10..90/all_mem_chunk<N> 作用于所有CLOS与FullMesh路由")
+-    parser.add_argument("--group-modes", choices=("flat64", "group32", "standalone32"), nargs="+",
+-                        default=None, help="独立32P、64P双group或64P不分组")
++    parser.add_argument("--group-modes",
++                        choices=("flat64", "group32", "standalone32",
++                                 "half16_in_first", "half16_out_fm_first", "node_half4"), nargs="+",
++                        default=None, help="64P不分组、整柜32P、前后16p跨柜32P(先组内/先组外+FM)或每机前4后4")
+     parser.add_argument("--clos-controls", action="store_true", help="加入 CLOS peer 合包和预聚合对照")
+     parser.add_argument("--sq-depth", type=int, choices=(0, 4096, 16384), default=0, help="0 使用 TileXR 设备视图")
+     parser.add_argument("--resume", action="store_true", help="跳过输出目录中已通过校验的用例，不重跑已完成结果")
+@@ -516,8 +699,8 @@ def parse_args(argv=None, dispatch=False):
+     args.qps = args.qps or (list(DISPATCH_QPS) if args.traffic == "dispatch" else [(8, 4)])
+     args.row_bytes = args.row_bytes or [0]
+     args.group_modes = args.group_modes or (["standalone32"] if args.nodes == 4 else ["flat64"])
+-    if args.traffic == "dispatch" and any(pair not in DISPATCH_QPS for pair in args.qps):
+-        parser.error("Dispatch jetty 仅支持 8:4、16:4")
++    if args.traffic == "dispatch" and any(pair not in DISPATCH_ALLOWED_QPS for pair in args.qps):
++        parser.error("Dispatch jetty 仅支持 8:4、16:4、16:8、16:16")
+     if args.traffic == "original" and any(two == 0 for _, two in args.qps):
+         parser.error("纯六口配置请使用 run_dispatch.py 或 --traffic dispatch")
+     args.scenarios = args.scenarios or (["fullmesh_only"] if args.nodes == 1 else
+@@ -532,11 +715,12 @@ def parse_args(argv=None, dispatch=False):
+                 or args.directions != ["write"] or args.builders != ["single"] or args.packs != [1]
+                 or args.row_bytes == [0]):
+             parser.error("全路由混合仅支持32/64P Dispatch WRITE、clos_fullmesh、single、pack=1和显式行宽")
++    two_phase_modes = ("group32", "half16_in_first", "half16_out_fm_first", "node_half4")
+     if ((args.nodes == 4 and args.group_modes != ["standalone32"])
+             or (args.nodes != 4 and "standalone32" in args.group_modes)
+-            or ("group32" in args.group_modes and args.nodes != 8)
++            or (any(m in two_phase_modes for m in args.group_modes) and args.nodes != 8)
+             or (args.traffic != "dispatch" and args.group_modes != ["flat64"])):
+-        parser.error("standalone32只用于4机；group32只用于8机Dispatch")
++        parser.error("standalone32只用于4机；两阶段32P分组只用于8机Dispatch")
+     if (not 0 <= args.node_index < args.nodes or len(set(args.devices)) != RANKS_PER_NODE
+             or min(args.devices) < 0 or args.timeout <= 0
+             or (args.nodes == 1 and args.scenarios != ["fullmesh_only"])
+diff --git a/tools/urma_coalesce_bench/run_64p_half16_rx.py b/tools/urma_coalesce_bench/run_64p_half16_rx.py
+new file mode 100644
+index 0000000..10f8a2c
+--- /dev/null
++++ b/tools/urma_coalesce_bench/run_64p_half16_rx.py
+@@ -0,0 +1,141 @@
++#!/usr/bin/env python3
++# Copyright (c) 2026 TileXR Project.
++# 64P 跨柜 32+32p 纯 URMA 分组通信（前后 16p / 每机前4后4 vs 64P 直发）与接收端分口打点测试入口。
++# 支持 16+8+7 与 16+16+7、BS=1024/2048/4096、行宽 5120/5280/10240，并自动做 SO Ready-Tail 带宽影响对照。
++import argparse
++import contextlib
++from dataclasses import asdict
++import io
++import ipaddress
++import itertools
++import json
++from pathlib import Path
++
++import run as bench
++
++DEFAULT_BS = (1024, 2048, 4096)
++DEFAULT_ROWS = (5120, 5280, 10240)
++DEFAULT_QPS = ((16, 8), (16, 16))
++DEFAULT_MODES = ("flat64", "half16_in_first", "half16_out_fm_first")
++ALL_MODES = ("flat64", "half16_in_first", "half16_out_fm_first", "node_half4", "group32")
++DEFAULT_NOTIFY_MODES = ("none", "so_tail")
++
++
++def build_matrix(args):
++    matrix = []
++    modes = list(args.modes)
++    if args.include_node_half4 and "node_half4" not in modes:
++        modes.append("node_half4")
++
++    for qp in args.qps:
++        six, two = qp
++        for bs, row in itertools.product(args.bs, args.row_bytes):
++            hidden = 5120 if row == 5280 else row
++            if args.include_unsplit_baseline:
++                matrix.append(bench.Case(
++                    "clos_fullmesh", bs, "write", "single", 1, 8, six, two,
++                    "expert_peer", "direct", args.sq_depth, "dispatch", hidden,
++                    "all_urma", row, "flat64", "rx64p_unsplit",
++                    split_clos=False, notify_mode="none", phase_sync="per_qp"))
++            for mode in modes:
++                for notify in args.notify_modes:
++                    sync = "per_qp" if mode == "flat64" else args.phase_sync
++                    if sync == "group_rx" and notify != "so_tail":
++                        sync = "rank_cq"
++                    matrix.append(bench.Case(
++                        "clos_fullmesh", bs, "write", "single", 1, args.batch, six, two,
++                        "expert_peer", "direct", args.sq_depth, "dispatch", hidden,
++                        "all_urma", row, mode, "rx64p",
++                        split_clos=True, notify_mode=notify, phase_sync=sync,
++                        wqe_mode=args.wqe_mode))
++
++    assert len({c.name for c in matrix}) == len(matrix), "存在重复用例名称"
++    return matrix
++
++
++def main(argv=None):
++    parser = argparse.ArgumentParser(
++        description="64P 跨柜 32+32p 纯 URMA 分组对比与接收端分口打点（16+8+7 / 16+16+7, BS 1024~4096）")
++    parser.add_argument("--build", type=Path, required=True)
++    parser.add_argument("--output", type=Path, required=True)
++    parser.add_argument("--devices", type=int, nargs=bench.RANKS_PER_NODE,
++                        default=list(range(bench.RANKS_PER_NODE)))
++    parser.add_argument("--node-index", type=int, default=0)
++    parser.add_argument("--comm-ip", type=ipaddress.IPv4Address, default="127.0.0.1")
++    parser.add_argument("--port", type=int, default=28700)
++    parser.add_argument("--timeout", type=int, default=300)
++    parser.add_argument("--bs", type=int, choices=DEFAULT_BS, nargs="+", default=list(DEFAULT_BS))
++    parser.add_argument("--row-bytes", type=int, choices=DEFAULT_ROWS, nargs="+", default=list(DEFAULT_ROWS))
++    parser.add_argument("--qps", type=bench.qp_pair, nargs="+", default=list(DEFAULT_QPS),
++                        help="默认扫描 16:8 (16+8+7) 与 16:16 (16+16+7)")
++    parser.add_argument("--modes", choices=ALL_MODES, nargs="+", default=list(DEFAULT_MODES),
++                        help="默认扫描 flat64 / half16_in_first / half16_out_fm_first")
++    parser.add_argument("--include-node-half4", action="store_true",
++                        help="追加每机前4/后4对称 3:4 CLOS 比例对照 (node_half4)")
++    parser.add_argument("--include-unsplit-baseline", action="store_true",
++                        help="追加不拆域的原生 flat64 基线，验证拆域 QP 零损耗")
++    parser.add_argument("--notify-modes", choices=("none", "so_tail"), nargs="+",
++                        default=list(DEFAULT_NOTIFY_MODES),
++                        help="none=纯 CQ 无 SO 基线；so_tail=尾部 SO|FENCE Ready-Tail + 5 通道接收打点")
++    parser.add_argument("--phase-sync", choices=("per_qp", "rank_cq", "group_rx"), default="per_qp",
++                        help="两阶段 Phase 0->1 切换同步：per_qp（默认，零跨核同步，每条 QP 排空自身 P0 CQE 后立即发 P1）；"
++                             "rank_cq（1-warp SIMT 汇合本卡全部 P0 CQE）；group_rx（等本卡 P0 全部接收 Ready 到齐）")
++    parser.add_argument("--wqe-mode", choices=("prebuild", "online"), default="prebuild",
++                        help="prebuild（默认，计时前将两阶段 WQE 预构落入 SQ，计时内仅单条门铃 0 构包开销）；"
++                             "online（计时内双缓冲在线构包，建议配合 --batch 32）")
++    parser.add_argument("--batch", type=int, choices=(8, 16, 32), default=32,
++                        help="每批次 SIMT 构造 WQE 数，默认 32（比 8 减少 4 倍 VF_CALL 与门铃次数）")
++    parser.add_argument("--sq-depth", type=int, choices=(0, 4096, 16384), default=0)
++    parser.add_argument("--resume", action="store_true")
++    parser.add_argument("--max-cases-per-batch", type=int, default=0)
++    parser.add_argument("--npu-proc-name", default="python3")
++    parser.add_argument("--dry-run", action="store_true")
++    args = parser.parse_args(argv)
++
++    if any(qp not in ((16, 8), (16, 16)) for qp in args.qps):
++        parser.error("仅支持 16:8 (16+8+7) 与 16:16 (16+16+7)")
++    if not 0 <= args.node_index < 8:
++        parser.error("node-index 必须在 0..7")
++
++    matrix = build_matrix(args)
++    settings = argparse.Namespace(
++        build=args.build, output=args.output, nodes=8, node_index=args.node_index,
++        comm_ip=args.comm_ip, port=args.port, timeout=args.timeout, devices=args.devices,
++        sq_depth=args.sq_depth, resume=args.resume, max_cases_per_batch=args.max_cases_per_batch,
++        npu_proc_name=args.npu_proc_name, dry_run=args.dry_run,
++    )
++    binary = (args.build / "urma_bench").resolve()
++    elf = (args.build / "urma_coalesce_kernel.o").resolve()
++    ranks = list(range(args.node_index * bench.RANKS_PER_NODE, (args.node_index + 1) * bench.RANKS_PER_NODE))
++
++    if args.dry_run:
++        stream = io.StringIO()
++        with contextlib.redirect_stdout(stream):
++            bench.run_dispatch_batches(settings, matrix, binary, elf, ranks)
++        batches = [json.loads(line) for line in stream.getvalue().splitlines()]
++        print(json.dumps({
++            "total_cases": len(matrix),
++            "batch_count": len(batches),
++            "warmup": bench.DISPATCH_WARMUP,
++            "samples": bench.DISPATCH_SAMPLES,
++            "bs": args.bs,
++            "row_bytes": args.row_bytes,
++            "qps": [f"{s}:{t}" for s, t in args.qps],
++            "modes": args.modes + (["node_half4"] if args.include_node_half4 and "node_half4" not in args.modes else []),
++            "notify_modes": args.notify_modes,
++            "phase_sync": args.phase_sync,
++            "wqe_mode": args.wqe_mode,
++            "batch": args.batch,
++            "batches": [{"batch": b["batch"], "case_count": len(b["cases"]), "bootstrap": b["bootstrap"]}
++                        for b in batches],
++            "sample_manifest_head": batches[0]["manifest_contents"].splitlines()[:6] if batches else [],
++        }, ensure_ascii=False, indent=2))
++        return 0
++
++    if not binary.is_file() or not elf.is_file():
++        parser.error("构建目录缺少 urma_bench 或 urma_coalesce_kernel.o")
++    return bench.run_dispatch_batches(settings, matrix, binary, elf, ranks)
++
++
++if __name__ == "__main__":
++    raise SystemExit(main())
+diff --git a/tools/urma_coalesce_bench/tests/test_dispatch_plan_round_prof.cpp b/tools/urma_coalesce_bench/tests/test_dispatch_plan_round_prof.cpp
+index 0c38153..a984551 100644
+--- a/tools/urma_coalesce_bench/tests/test_dispatch_plan_round_prof.cpp
++++ b/tools/urma_coalesce_bench/tests/test_dispatch_plan_round_prof.cpp
+@@ -234,10 +234,205 @@ static void TestDualGroupSqPrebuildAndProfilingMetrics()
+               << ", avgSqCopyNs=" << avgSqCopyNs << ")\n";
+ }
+ 
++static void TestHalf16SplitDomainAndSoTail()
++{
++    const std::vector<GroupMode> modes = {
++        GroupMode::Flat64,
++        GroupMode::Group32Half16InFirst,
++        GroupMode::Group32Half16OutFmFirst,
++        GroupMode::Group32NodeHalf4,
++    };
++    const std::vector<std::pair<uint32_t, uint32_t>> qps = {{16, 8}, {16, 16}};
++    const std::vector<uint32_t> bsList = {1024, 2048, 4096};
++    const std::vector<uint32_t> rows = {5120, 5280, 10240};
++
++    // 1. 全 64 rank 全局对称性校验（BS=1024 足以验证全部 64x64 拓扑、Ready-Tail 目标地址与 rxExpectedMasks 一一对应）
++    for (auto [six, two] : qps) {
++        for (GroupMode mode : modes) {
++            Config c;
++            c.rankCount = 64; c.bs = 1024; c.payloadRowBytes = 5120;
++            c.traffic = Traffic::DispatchWrite; c.plane = Plane::Mixed;
++            c.pack = 1; c.batch = 8; c.six = six; c.two = two;
++            c.peerScope = true; c.allTraffic = true;
++            c.groupMode = mode; c.grouped32p = (mode != GroupMode::Flat64);
++            c.splitClosDomain = true; c.notifyMode = NotifyMode::SoTail;
++            c.phaseSyncMode = (mode == GroupMode::Flat64) ? kPhaseSyncPerQp : kPhaseSyncRankCq;
++
++            std::vector<Plan> plans(64);
++            // sentMask[dst][phase][ch] 记录实际发给 dst 的 sender 位图，必须与 dst 的 rxExpectedMasks 完全相等
++            std::vector<std::array<std::array<uint64_t, kRxChannelCount>, 2>> sentMask(64);
++            const uint32_t phases = (mode == GroupMode::Flat64) ? 1U : 2U;
++
++            for (uint32_t r = 0; r < 64; ++r) {
++                plans[r] = MakePlan(c, r);
++                const auto &plan = plans[r];
++                Check(plan.queues.size() == six + two + 7, "拆域后总 QP 数应为 six+two+7");
++
++                std::set<std::pair<bool, uint32_t>> seenQp;
++                for (const auto &q : plan.queues) {
++                    Check(seenQp.insert({q.fullmesh, q.qp}).second, "QP 编号重复");
++                    for (size_t idx = 0; idx < q.packets.size(); ++idx) {
++                        const auto &p = q.packets[idx];
++                        const bool p0 = IsPhase0Peer(mode, r, p.peer);
++                        if (phases == 2U) {
++                            Check(p0 == (idx < q.sameGroupPackets), "Phase 0/1 边界划分错误");
++                        }
++                        if (q.fullmesh) {
++                            Check(q.channel == kRxChanFullmesh && p.peer / kNode == r / kNode, "FullMesh 域越界");
++                        } else {
++                            const bool intra = (p.peer / kRankGroupSize == r / kRankGroupSize);
++                            const bool isSix = (q.qp < six);
++                            const uint32_t expectCh = intra
++                                ? (isSix ? kRxChanIntraClosSix : kRxChanIntraClosTwo)
++                                : (isSix ? kRxChanInterClosSix : kRxChanInterClosTwo);
++                            Check(q.channel == expectCh, "CLOS QP 发生同柜/跨柜或 6口/2口 混发");
++                        }
++                    }
++                    for (uint32_t ph = 0; ph < phases; ++ph) {
++                        for (uint32_t peer : q.notifyPeers[ph]) {
++                            const uint64_t bit = 1ULL << r;
++                            Check((sentMask[peer][ph][q.channel] & bit) == 0ULL,
++                                "同一 sender 向同一 (peer, phase, channel) 重复发了多条 Ready");
++                            sentMask[peer][ph][q.channel] |= bit;
++                        }
++                    }
++                }
++            }
++            for (uint32_t dst = 0; dst < 64; ++dst) {
++                for (uint32_t ph = 0; ph < phases; ++ph) {
++                    for (uint32_t ch = 0; ch < kRxChannelCount; ++ch) {
++                        Check(sentMask[dst][ph][ch] == plans[dst].rxExpectedMasks[ph][ch],
++                            "发送侧 Ready-Tail 集合与接收侧 rxExpectedMasks 不一致");
++                    }
++                }
++                auto popcnt = [](uint64_t m) {
++                    uint32_t n = 0;
++                    for (uint32_t b = 0; b < 64; ++b) n += uint32_t((m >> b) & 1ULL);
++                    return n;
++                };
++                const auto &em = plans[dst].rxExpectedMasks;
++                if (mode == GroupMode::Flat64) {
++                    Check(popcnt(em[0][kRxChanFullmesh]) == 7, "flat64 FullMesh 应为 7");
++                    Check(popcnt(em[0][kRxChanIntraClosSix]) == 24 && popcnt(em[0][kRxChanIntraClosTwo]) == 24,
++                        "flat64 同柜 CLOS 应为 24");
++                    Check(popcnt(em[0][kRxChanInterClosSix]) == 32 && popcnt(em[0][kRxChanInterClosTwo]) == 32,
++                        "flat64 跨柜 CLOS 应为 32");
++                } else if (mode == GroupMode::Group32Half16InFirst) {
++                    Check(popcnt(em[0][kRxChanFullmesh]) == 7 && popcnt(em[1][kRxChanFullmesh]) == 0,
++                        "half16_in_first FM 应全在 P0");
++                    Check(popcnt(em[0][kRxChanIntraClosSix]) == 8 && popcnt(em[1][kRxChanIntraClosSix]) == 16,
++                        "half16_in_first 同柜 CLOS 应为 P0:8 / P1:16");
++                    Check(popcnt(em[0][kRxChanInterClosSix]) == 16 && popcnt(em[1][kRxChanInterClosSix]) == 16,
++                        "half16_in_first 跨柜 CLOS 应为 P0:16 / P1:16");
++                } else if (mode == GroupMode::Group32Half16OutFmFirst) {
++                    Check(popcnt(em[0][kRxChanFullmesh]) == 7 && popcnt(em[1][kRxChanFullmesh]) == 0,
++                        "half16_out_fm_first FM 应全在 P0");
++                    Check(popcnt(em[0][kRxChanIntraClosSix]) == 16 && popcnt(em[1][kRxChanIntraClosSix]) == 8,
++                        "half16_out_fm_first 同柜 CLOS 应为 P0:16 / P1:8");
++                    Check(popcnt(em[0][kRxChanInterClosSix]) == 16 && popcnt(em[1][kRxChanInterClosSix]) == 16,
++                        "half16_out_fm_first 跨柜 CLOS 应为 P0:16 / P1:16");
++                } else if (mode == GroupMode::Group32NodeHalf4) {
++                    Check(popcnt(em[0][kRxChanFullmesh]) == 3 && popcnt(em[1][kRxChanFullmesh]) == 4,
++                        "node_half4 FM 应为 P0:3 / P1:4");
++                    Check(popcnt(em[0][kRxChanIntraClosSix]) == 12 && popcnt(em[1][kRxChanIntraClosSix]) == 12,
++                        "node_half4 同柜 CLOS 应为 P0:12 / P1:12");
++                    Check(popcnt(em[0][kRxChanInterClosSix]) == 16 && popcnt(em[1][kRxChanInterClosSix]) == 16,
++                        "node_half4 跨柜 CLOS 应为 P0:16 / P1:16");
++                }
++            }
++        }
++    }
++
++    // 2. 校验 BS=1024/2048/4096 × 5120/5280/10240 × 16:8/16:16 × none/so_tail 的 SQ 容量、3:1 精度及 WQE flag
++    for (auto [six, two] : qps) {
++        for (uint32_t bs : bsList) {
++            for (uint32_t width : rows) {
++                for (GroupMode mode : {GroupMode::Flat64, GroupMode::Group32Half16InFirst, GroupMode::Group32Half16OutFmFirst}) {
++                    for (NotifyMode nm : {NotifyMode::None, NotifyMode::SoTail}) {
++                        Config c;
++                        c.rankCount = 64; c.bs = bs; c.payloadRowBytes = width;
++                        c.traffic = Traffic::DispatchWrite; c.plane = Plane::Mixed;
++                        c.pack = 1; c.batch = 8; c.six = six; c.two = two;
++                        c.peerScope = true; c.allTraffic = true;
++                        c.groupMode = mode; c.grouped32p = (mode != GroupMode::Flat64);
++                        c.splitClosDomain = true; c.notifyMode = nm;
++                        c.phaseSyncMode = (mode == GroupMode::Flat64) ? kPhaseSyncPerQp : kPhaseSyncRankCq;
++
++                        auto plan = MakePlan(c, 5);
++                        // 校验精确 3:1 比例
++                        const uint64_t intraSix = plan.txChannelRows[0][kRxChanIntraClosSix] + plan.txChannelRows[1][kRxChanIntraClosSix];
++                        const uint64_t intraTwo = plan.txChannelRows[0][kRxChanIntraClosTwo] + plan.txChannelRows[1][kRxChanIntraClosTwo];
++                        const uint64_t interSix = plan.txChannelRows[0][kRxChanInterClosSix] + plan.txChannelRows[1][kRxChanInterClosSix];
++                        const uint64_t interTwo = plan.txChannelRows[0][kRxChanInterClosTwo] + plan.txChannelRows[1][kRxChanInterClosTwo];
++                        Check(intraSix == 3ULL * intraTwo && interSix == 3ULL * interTwo, "同柜与跨柜 6口:2口 必须严格 3:1");
++
++                        std::vector<HardwareQueue> hw(plan.queues.size());
++                        for (size_t i = 0; i < hw.size(); ++i) {
++                            hw[i].sqDepth = 4096; hw[i].sq.bufAddr = 0x100000 + i * 0x100000;
++                            hw[i].cq.depth = 4096; hw[i].cq.baseBkShift = 6;
++                            for (uint32_t p = 0; p < 64; ++p) {
++                                hw[i].peers[p].flagBase = 0x800000000ULL + p * 0x10000000ULL;
++                                hw[i].peers[p].base = hw[i].peers[p].flagBase + 4 * 1024 * 1024;
++                            }
++                        }
++                        auto round = PrepareRound(c, plan, hw, 0x1000000000ULL, 0x100000ULL, false, true, false, 1,
++                            0, 5, 0x700000000ULL);
++                        const uint32_t phases = (mode == GroupMode::Flat64) ? 1U : 2U;
++                        Check(round.queues.size() == plan.queues.size() * phases, "Round Queue 数量不匹配");
++
++                        for (size_t qi = 0; qi < round.queues.size(); ++qi) {
++                            const auto &q = round.queues[qi];
++                            if (q.batches == 0) {
++                                continue;
++                            }
++                            Check(q.cqeCount == 1U, "每 phase 应仅产生 1 个 CQE");
++                            const size_t planIdx = qi / phases;
++                            const size_t ph = qi % phases;
++                            const uint32_t notifyCount = (nm == NotifyMode::SoTail)
++                                ? uint32_t(plan.queues[planIdx].notifyPeers[ph].size()) : 0U;
++                            uint32_t totalWqes = 0;
++                            for (uint32_t b = 0; b < q.batches; ++b) {
++                                totalWqes += round.batches[q.firstBatch + b].count;
++                            }
++                            const uint32_t dataWqes = totalWqes - notifyCount;
++                            uint32_t idx = 0;
++                            for (uint32_t b = 0; b < q.batches; ++b) {
++                                const auto &bt = round.batches[q.firstBatch + b];
++                                const uint32_t colBase = bt.columnsOffset / uint32_t(sizeof(uint32_t));
++                                for (uint32_t j = 0; j < bt.count; ++j, ++idx) {
++                                    const uint32_t headWord = round.columns[colBase + Head * bt.pitch + j];
++                                    const uint32_t flag = (headWord >> 16) & 0xFFU;
++                                    const uint32_t len = round.columns[colBase + Length * bt.pitch + j];
++                                    if (nm == NotifyMode::None) {
++                                        Check(len == width, "纯数据模式 WQE 长度不等于行宽");
++                                        Check(flag == (idx + 1 == totalWqes ? kSqeFlagFencedCompletion : 0U),
++                                            "纯 CQ 模式尾包应为 0x2D");
++                                    } else if (idx < dataWqes) {
++                                        Check(len == width && flag == 0U, "SO Ready-Tail 模式下数据 WQE 不应带 SO/CQE");
++                                    } else {
++                                        const uint32_t rIdx = idx - dataWqes;
++                                        const uint32_t expectFlag = (rIdx + 1 == notifyCount)
++                                            ? kSqeFlagOrderedFenceCompletion
++                                            : (rIdx == 0 ? kSqeFlagOrderedFence : 0U);
++                                        Check(len == kFlagSlotBytes && flag == expectFlag,
++                                            "Ready-Tail WQE 长度或 SO|FENCE 标志位错误");
++                                    }
++                                }
++                            }
++                        }
++                    }
++                }
++            }
++        }
++    }
++    std::cout << "TestHalf16SplitDomainAndSoTail PASS\n";
++}
++
+ int main()
+ {
+     TestSplitCoreAndRatios();
+     TestMemChunkSplit();
+     TestDualGroupSqPrebuildAndProfilingMetrics();
++    TestHalf16SplitDomainAndSoTail();
+     return 0;
+ }
+diff --git a/tools/urma_coalesce_bench/tests/test_rx64p_runner.py b/tools/urma_coalesce_bench/tests/test_rx64p_runner.py
+new file mode 100644
+index 0000000..7cb4d82
+--- /dev/null
++++ b/tools/urma_coalesce_bench/tests/test_rx64p_runner.py
+@@ -0,0 +1,188 @@
++#!/usr/bin/env python3
++# Copyright (c) 2026 TileXR Project.
++# Python 单元测试：验证 64P 跨柜分组矩阵构造、接收端分口打点解析、SO 影响对照与分组对照输出。
++import json
++from pathlib import Path
++import sys
++
++BENCH_DIR = Path(__file__).resolve().parent.parent
++sys.path.insert(0, str(BENCH_DIR))
++
++import run as bench
++import run_64p_half16_rx as rx64p
++
++
++def make_synthetic_log(case, world=64):
++    row = case.row_bytes
++    fm_b = 7 * 96 * row
++    intra_b = 24 * 96 * row
++    inter_b = 32 * 96 * row
++    six_b = (intra_b + inter_b) * 3 // 4
++    two_b = (intra_b + inter_b) // 4
++    ledger = [[six_b, two_b, fm_b, 100, 1152, 1, 6048, 0, 0, 0, 4096, 4096, 31, 6048 * row, 3, fm_b, 0, 0]
++              for _ in range(world)]
++    traffic = {
++        "traffic": "dispatch", "direction": "write", "row_bytes": row,
++        "source_slots": 3, "mesh_transport": "all_urma", "source_start_slot": 0,
++    }
++    lines = [
++        "URMA_TRAFFIC " + json.dumps(traffic),
++        "URMA_LEDGER " + json.dumps(ledger),
++    ]
++    phases = 1 if case.group_mode == "flat64" else 2
++    if phases == 1:
++        ch_ledger = {
++            "phases": 1,
++            "tx_bytes": {"p0": {
++                "fullmesh": fm_b * world,
++                "intra_clos_six": intra_b * 3 // 4 * world,
++                "intra_clos_two": intra_b // 4 * world,
++                "inter_clos_six": inter_b * 3 // 4 * world,
++                "inter_clos_two": inter_b // 4 * world,
++            }},
++            "rx_bytes": {"p0": {
++                "fullmesh": fm_b * world,
++                "intra_clos_six": intra_b * 3 // 4 * world,
++                "intra_clos_two": intra_b // 4 * world,
++                "inter_clos_six": inter_b * 3 // 4 * world,
++                "inter_clos_two": inter_b // 4 * world,
++            }},
++        }
++    else:
++        p0_intra = 8 * 96 * row * world
++        p1_intra = 16 * 96 * row * world
++        half_inter = 16 * 96 * row * world
++        per_phase = {
++            "p0": {
++                "fullmesh": fm_b * world,
++                "intra_clos_six": p0_intra * 3 // 4,
++                "intra_clos_two": p0_intra // 4,
++                "inter_clos_six": half_inter * 3 // 4,
++                "inter_clos_two": half_inter // 4,
++            },
++            "p1": {
++                "fullmesh": 0,
++                "intra_clos_six": p1_intra * 3 // 4,
++                "intra_clos_two": p1_intra // 4,
++                "inter_clos_six": half_inter * 3 // 4,
++                "inter_clos_two": half_inter // 4,
++            },
++        }
++        ch_ledger = {"phases": 2, "tx_bytes": per_phase, "rx_bytes": per_phase}
++    lines.append("URMA_CHANNEL_LEDGER " + json.dumps(ch_ledger))
++    lines.append("URMA_ALIGNMENT sleep_at_same_stream")
++    lines.append("URMA_COMPLETION " + ("so_tail_fenced" if case.notify_mode == "so_tail" else "final_wqe_fenced"))
++    has_mon = case.notify_mode == "so_tail"
++    st = lambda v: {"min": v - 2.0, "p50": v - 1.0, "max": v}
++    for _ in range(bench.DISPATCH_SAMPLES):
++        tot = (200.0 if case.group_mode == "flat64" else 185.0) + (1.0 if has_mon else 0.0)
++        lines.append("URMA_SAMPLE " + json.dumps([tot] * world))
++        rx_s = {"phases": phases, "has_monitors": has_mon}
++        if phases == 1:
++            rx_s["p0"] = {
++                "rx_all_us": {c: (st(v) if has_mon else None) for c, v in [
++                    ("fullmesh", 25.0), ("intra_clos_six", 120.0), ("intra_clos_two", 130.0),
++                    ("inter_clos_six", 190.0), ("inter_clos_two", 198.0),
++                ]},
++                "rx_first_us": {c: None for c in bench.RX_CHANNELS},
++                "rx_half_us": {c: None for c in bench.RX_CHANNELS},
++                "rx_domain_us": {d: (st(v) if has_mon else None) for d, v in [
++                    ("fullmesh", 25.0), ("intra_clos", 130.0), ("inter_clos", 198.0),
++                    ("clos_six", 190.0), ("clos_two", 198.0), ("clos_all", 198.0), ("all_rx", 198.0),
++                ]},
++                "tx_cq_done_us": {c: st(v) for c, v in [
++                    ("fullmesh", 26.0), ("intra_clos_six", 122.0), ("intra_clos_two", 132.0),
++                    ("inter_clos_six", 192.0), ("inter_clos_two", 200.0),
++                ]},
++                "tx_first_db_us": {c: st(1.0) for c in bench.RX_CHANNELS},
++                "tx_last_db_us": {c: st(15.0) for c in bench.RX_CHANNELS},
++            }
++        else:
++            rx_s["p0"] = {
++                "rx_all_us": {c: (st(v) if has_mon else None) for c, v in [
++                    ("fullmesh", 24.0), ("intra_clos_six", 55.0), ("intra_clos_two", 60.0),
++                    ("inter_clos_six", 85.0), ("inter_clos_two", 88.0),
++                ]},
++                "rx_first_us": {c: None for c in bench.RX_CHANNELS},
++                "rx_half_us": {c: None for c in bench.RX_CHANNELS},
++                "rx_domain_us": {d: (st(v) if has_mon else None) for d, v in [
++                    ("fullmesh", 24.0), ("intra_clos", 60.0), ("inter_clos", 88.0),
++                    ("clos_six", 85.0), ("clos_two", 88.0), ("clos_all", 88.0), ("all_rx", 88.0),
++                ]},
++                "tx_cq_done_us": {c: st(v) for c, v in [
++                    ("fullmesh", 25.0), ("intra_clos_six", 57.0), ("intra_clos_two", 62.0),
++                    ("inter_clos_six", 87.0), ("inter_clos_two", 90.0),
++                ]},
++                "tx_first_db_us": {c: st(1.0) for c in bench.RX_CHANNELS},
++                "tx_last_db_us": {c: st(10.0) for c in bench.RX_CHANNELS},
++            }
++            rx_s["p1"] = {
++                "rx_all_us": {c: (st(v) if (has_mon and v is not None) else None) for c, v in [
++                    ("fullmesh", None), ("intra_clos_six", 155.0), ("intra_clos_two", 162.0),
++                    ("inter_clos_six", 180.0), ("inter_clos_two", 184.0),
++                ]},
++                "rx_first_us": {c: None for c in bench.RX_CHANNELS},
++                "rx_half_us": {c: None for c in bench.RX_CHANNELS},
++                "rx_domain_us": {d: (st(v) if (has_mon and v is not None) else None) for d, v in [
++                    ("fullmesh", None), ("intra_clos", 162.0), ("inter_clos", 184.0),
++                    ("clos_six", 180.0), ("clos_two", 184.0), ("clos_all", 184.0), ("all_rx", 184.0),
++                ]},
++                "tx_cq_done_us": {c: (st(v) if v is not None else None) for c, v in [
++                    ("fullmesh", None), ("intra_clos_six", 157.0), ("intra_clos_two", 164.0),
++                    ("inter_clos_six", 182.0), ("inter_clos_two", 186.0),
++                ]},
++                "tx_first_db_us": {c: (st(91.0) if c != "fullmesh" else None) for c in bench.RX_CHANNELS},
++                "tx_last_db_us": {c: (st(91.0) if c != "fullmesh" else None) for c in bench.RX_CHANNELS},
++            }
++            rx_s["p0_barrier_done_us"] = st(90.5)
++            rx_s["p1_start_us"] = st(91.0)
++        lines.append("URMA_RX_SAMPLE " + json.dumps(rx_s))
++    return lines
++
++
++def main():
++    cases = [
++        bench.Case("clos_fullmesh", 1024, "write", "single", 1, 8, 16, 8, "expert_peer", "direct", 0,
++                   "dispatch", 5120, "all_urma", 5120, "flat64", "rx64p", True, "none", "per_qp"),
++        bench.Case("clos_fullmesh", 1024, "write", "single", 1, 8, 16, 8, "expert_peer", "direct", 0,
++                   "dispatch", 5120, "all_urma", 5120, "flat64", "rx64p", True, "so_tail", "per_qp"),
++        bench.Case("clos_fullmesh", 1024, "write", "single", 1, 8, 16, 8, "expert_peer", "direct", 0,
++                   "dispatch", 5120, "all_urma", 5120, "half16_in_first", "rx64p", True, "none", "rank_cq"),
++        bench.Case("clos_fullmesh", 1024, "write", "single", 1, 8, 16, 8, "expert_peer", "direct", 0,
++                   "dispatch", 5120, "all_urma", 5120, "half16_in_first", "rx64p", True, "so_tail", "rank_cq"),
++    ]
++    records = []
++    for c in cases:
++        res = bench.read_result(None, 64, c, lines=make_synthetic_log(c))
++        assert "rx_port_summary" in res, "missing rx_port_summary"
++        if c.notify_mode == "so_tail":
++            p0 = res["rx_port_summary"]["p0"]["domains"]
++            assert p0["fullmesh"]["rx_bw_gb_s_per_rank"]["p50"] > 0
++            assert p0["intra_clos"]["rx_bw_gb_s_per_rank"]["p50"] > 0
++            assert p0["inter_clos"]["rx_bw_gb_s_per_rank"]["p50"] > 0
++            if c.group_mode != "flat64":
++                p1 = res["rx_port_summary"]["p1"]["domains"]
++                assert p1["intra_clos"]["rx_bw_gb_s_per_rank"]["p50"] > 0
++                assert p1["inter_clos"]["rx_bw_gb_s_per_rank"]["p50"] > 0
++                # p1_start_us min is 89.0, p0_barrier_done_us max is 90.5 -> check key presence
++                assert "p0_to_p1_gap_us" in res["rx_port_summary"]
++        records.append({
++            "case": bench.asdict(c), "passed": True,
++            "payload_bytes": res["payload_bytes"],
++            "bandwidth_gb_s_per_rank": res["bandwidth_gb_s_per_rank"],
++            "rx_port_summary": res["rx_port_summary"],
++        })
++
++    so_cmp = bench.pair_so_impact_results(records)
++    grp_cmp = bench.pair_group_results(records)
++    assert len(so_cmp) == 2 and all(x["comparable"] for x in so_cmp)
++    assert len(grp_cmp) == 2 and all(x["modes"]["half16_in_first_rank_cq"]["comparable"] for x in grp_cmp)
++
++    # 验证入口干跑返回 0
++    assert rx64p.main(["--build", "build/urma_sgl", "--output", "results/rx64p",
++                       "--comm-ip", "10.0.0.1", "--dry-run"]) == 0
++    print("test_rx64p_runner PASS")
++
++
++if __name__ == "__main__":
++    main()
