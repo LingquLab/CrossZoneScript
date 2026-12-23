@@ -83,6 +83,19 @@ with tarfile.open(fileobj=sys.stdin.buffer,mode='r|') as tar:
 print('__STAGED__'+json.dumps({'status':'PASS'}),flush=True)
 '''.replace('ROOT',repr(root))
 r=query(0,stage_script,'harness-stage',30,input_bytes=buf.getvalue());assert r['ok'] and '__STAGED__' in r['stdout'],'harness staging failed'
+# Never restart a killed cohort before all own rank groups exited and 100 s passed.
+retry_not_before=0.0
+for prior in Path('.').glob('full5-132861d-20*/nodes-bs*.json'):
+    for node in json.loads(prior.read_text(encoding='utf-8')):
+        state=node.get('result')
+        assert state and state.get('all_own_rank_processes_exited') is True, 'previous own rank exit state unresolved; new NPU launch forbidden'
+        if state.get('own_processes_killed'):
+            assert state.get('confirmed_exit_utc') is not None
+            retry_not_before=max(retry_not_before,float(state['confirmed_exit_utc'])+100.0,float(state.get('retry_not_before_epoch') or 0))
+(LOCAL/'retry-policy.json').write_text(json.dumps({'minimum_seconds_after_confirmed_own_process_exit':100,'retry_not_before_epoch':retry_not_before,'all_prior_own_rank_processes_exited':True},indent=2))
+while time.time()<retry_not_before:
+    (LOCAL/'status.json').write_text(json.dumps({'status':'WAITING_FOR_OWN_KILL_COOLDOWN','retry_not_before_epoch':retry_not_before,'utc':time.time()}))
+    time.sleep(min(60,retry_not_before-time.time()))
 selected=None;results=[];killed_any=False
 try:
     for case,tokens in enumerate([256,1024]):
@@ -94,10 +107,13 @@ try:
         port_base=45000+(int(time.time())%4000)//4*4
         configs=[];processes=[];files=[]
         for node_rank,worker in enumerate(selected):
-            cfg={'root':root,'output':output,'operator':operator,'run_id':run_id,'tokens':tokens,'physical_worker':worker,'node_rank':node_rank,'master':master,'torch_port':port_base,'tilexr_port':port_base+1,'domain':230000+int(time.time())%100000+case*20,'binaries':{k:v['sha256'] for k,v in build['binaries'].items() if k in ['full5_distributed.o','continuous_bridge.so']}}
+            cfg={'root':root,'output':output,'operator':operator,'run_id':run_id,'tokens':tokens,'physical_worker':worker,'node_rank':node_rank,'master':master,'torch_port':port_base,'tilexr_port':port_base+1,'domain':100+case*20,'binaries':{k:v['sha256'] for k,v in build['binaries'].items() if k in ['full5_distributed.o','continuous_bridge.so']}}
             configs.append(cfg)
         # Domain/ports are identical across all ranks and fixed before launch.
-        for cfg in configs:cfg['domain']=configs[0]['domain']
+        for cfg in configs:
+            cfg['domain']=configs[0]['domain']
+            assert 1 <= cfg['tilexr_port']+cfg['domain'] <= 65535
+            assert cfg['tilexr_port']+cfg['domain']+1010 <= 65535
         plan={'run_id':run_id,'tokens':tokens,'selected_workers':selected,'gate':gate,'configs':configs,'build':build,'resource_locks_used':False}
         (LOCAL/('plan-bs'+str(tokens)+'.json')).write_text(json.dumps(plan,indent=2))
         (LOCAL/'status.json').write_text(json.dumps({'status':'RUNNING','tokens':tokens,'selected_workers':selected,'utc':time.time()},indent=2))

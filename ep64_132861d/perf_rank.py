@@ -11,7 +11,9 @@ p.add_argument('--node-rank',type=int,required=True);p.add_argument('--local-ran
 p.add_argument('--master',required=True);p.add_argument('--torch-port',type=int,required=True)
 p.add_argument('--tilexr-port',type=int,required=True);p.add_argument('--domain',type=int,required=True)
 p.add_argument('--tokens',type=int,required=True)
-a=p.parse_args();root=Path(a.root);out=Path(a.output)/f'rank{a.node_rank*8+a.local_rank:04d}'
+a=p.parse_args()
+assert 1<=a.tilexr_port+a.domain<=65535 and a.tilexr_port+a.domain+1010<=65535,'communication domain/port exceeds native Full5Options contract'
+root=Path(a.root);out=Path(a.output)/f'rank{a.node_rank*8+a.local_rank:04d}'
 out.mkdir(parents=True,exist_ok=False)
 rank=a.node_rank*8+a.local_rank;world=64
 os.environ['MASTER_ADDR']=a.master;os.environ['MASTER_PORT']=str(a.torch_port)
