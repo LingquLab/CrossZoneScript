@@ -529,6 +529,18 @@ def main():
         w0 = d["workers"][0] if isinstance(d, dict) and d.get("workers") else d
         print((w0.get("stdout") or "").strip() if isinstance(w0, dict) else str(w0))
         return 0 if rc == 0 else 1
+    if action == "inspect_occ":
+        occ_py = (
+            "import json, pathlib\n"
+            f"d = json.loads(pathlib.Path({args['path']!r}).read_text())\n"
+            "inv = [s for s in d.get('samples', []) if not s.get('valid', True) or s.get('unexpected') or s.get('errors')]\n"
+            "print(json.dumps({'keys': list(d.keys()), 'valid': d.get('valid'), 'reason': d.get('reason'), 'summary': d.get('summary'), 'n_samples': len(d.get('samples', [])), 'n_inv': len(inv), 'inv_head': inv[:3]}, indent=2))\n"
+        )
+        b64 = base64.b64encode(occ_py.encode()).decode()
+        rc, d = ma_exec(ma_script, Path(args["job_file"]), args.get("worker") or "worker-8", f"echo {b64} | base64 -d | python3 -", timeout=30)
+        w0 = d["workers"][0] if isinstance(d, dict) and d.get("workers") else d
+        print((w0.get("stdout") or "").strip() if isinstance(w0, dict) else str(w0))
+        return 0 if rc == 0 else 1
     if action == "run_commit":
         return run_commit(args, ma_script)
     if action == "restore_train":
