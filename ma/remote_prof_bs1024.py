@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""Executed on worker-0: rebuild urma_bench with TileXR Profiling (7bf2924f) and run BS=1024 (24:8 & 16:8) on single-pod and dual-pod."""
+"""Executed on worker-0: rebuild urma_bench with TileXR Profiling (52f15e14) and run BS=1024 (24:8 & 16:8) on single-pod and dual-pod."""
 import base64, concurrent.futures, datetime as dt, glob, json, os, subprocess, sys, time
 
 USER = "d00943142"
 JOB_NAME = "ma-job-4f641ec7-305a-4eee-9f78-2b663351d044"
 OLD_REPO = "/mnt/sfsturbo/tilexr/workspaces/d00943142/repos/TileXR-dispatch-47073edb"
-REPO = "/mnt/sfsturbo/tilexr/workspaces/d00943142/repos/TileXR-dispatch-7bf2924f"
+REPO = "/mnt/sfsturbo/tilexr/workspaces/d00943142/repos/TileXR-dispatch-52f15e14"
 INSTALL_DIR = f"{OLD_REPO}/install"
 BIN_DIR = f"{REPO}/bin"
 TRAIN_PY = "/home/ma-user/modelarts/user-job-dir/clock/synthetic-training-20261221T022447Z/train.py"
@@ -48,7 +48,7 @@ def run_group(wnames, cmd_fn, timeout=300):
 
 
 def rebuild_bench():
-    local_build = f"/tmp/tilexr/{USER}/{JOB_NAME}/build-7bf2924f"
+    local_build = f"/tmp/tilexr/{USER}/{JOB_NAME}/build-52f15e14"
     sh = (
         "set -euo pipefail\n"
         "source /usr/local/Ascend/cann-9.2.2/set_env.sh\n"

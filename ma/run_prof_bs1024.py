@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Green driver: fetch 7bf2924f, upload repo, run TileXR Profiling BS=1024 benchmark."""
+"""Green driver: fetch 52f15e14, upload repo, run TileXR Profiling BS=1024 benchmark."""
 import base64, json, subprocess, sys
 from pathlib import Path
 
@@ -7,9 +7,9 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import modelarts_workers as mw
 
-COMMIT = "7bf2924f04fd8843e766f2c5d4e28378cb785d78"
+COMMIT = "52f15e14f190bbc08618f7e4b65728cdcf0e5d09"
 USER = "d00943142"
-REMOTE_REPO = f"/mnt/sfsturbo/tilexr/workspaces/{USER}/repos/TileXR-dispatch-7bf2924f"
+REMOTE_REPO = f"/mnt/sfsturbo/tilexr/workspaces/{USER}/repos/TileXR-dispatch-52f15e14"
 ALL_12 = [f"worker-{i}" for i in range(12)]
 
 
