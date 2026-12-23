@@ -528,6 +528,8 @@ def entry_ssh_base_opts(key_file: Path, port: int) -> list[str]:
     return [
         "-o", "BatchMode=yes",
         "-o", "ConnectTimeout=10",
+        "-o", "ServerAliveInterval=30",
+        "-o", "ServerAliveCountMax=30",
         "-o", "StrictHostKeyChecking=no",
         "-o", "UserKnownHostsFile=/dev/null",
         "-i", str(key_file),
