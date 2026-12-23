@@ -1,9 +1,9 @@
 import datetime,json,pathlib,shlex,subprocess,sys
 from shared_jetty48_abcabc_wqe16_run import SSH,STAGE
-REVISION='166fd616568c3fc09163361dbcb458596c04a014'
+REVISION='95d6f0222b19abd875c726f7b03e24aafae28e27'
 def main():
-    state=json.loads((STAGE/'mixed-prefill48-deploy-state.json').read_text())
-    assert state['revision']==REVISION and state['remote'].startswith('/root/ubx79-mixed-prefill48-166fd61-')
+    state=json.loads((STAGE/'mixed-prefill48-raattach-deploy-state.json').read_text())
+    assert state['revision']==REVISION and state['remote'].startswith('/root/ubx79-mixed-prefill48-95d6f02-')
     remote=state['remote']
     script=pathlib.Path(__file__).with_name('mixed_prefill48_server.py')
     p=subprocess.run(['scp','-q','-o','BatchMode=yes','-o','ConnectTimeout=10',str(script),'root@90.90.93.79:'+remote+'/'],capture_output=True,text=True,timeout=35)

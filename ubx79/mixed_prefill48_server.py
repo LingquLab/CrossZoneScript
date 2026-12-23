@@ -11,7 +11,7 @@ import subprocess
 import sys
 import time
 ROOT=Path(__file__).resolve().parent
-REVISION='166fd616568c3fc09163361dbcb458596c04a014'
+REVISION='95d6f0222b19abd875c726f7b03e24aafae28e27'
 OLD=Path('/root/ubx79-74a12b6-KT2oHFa3')
 
 def free_port():
@@ -126,8 +126,10 @@ def main():
         evidence={'failed':receipt,'controller_tail':lines[-8:],'logs':[]}
         for f in sorted(output.glob('rank*.log')):
             v=f.read_text(errors='replace').splitlines()
-            evidence['logs'].append(dict(name=f.name,tail=v[-3:]))
-        print(json.dumps(evidence)[:10000],flush=True);raise SystemExit(code)
+            markers=[x for x in v if 'MIXED_DOMAIN_' in x]
+            errors=[x for x in v if '[ERROR]' in x or (not x.startswith('[') and any(z in x.lower() for z in ['failed', 'mismatch', 'invalid', 'timed out', 'create traffic domain']))]
+            evidence['logs'].append(dict(name=f.name,domains=markers[-4:],errors=errors[-3:]))
+        print(json.dumps(evidence)[:14000],flush=True);raise SystemExit(code)
     summary=json.loads((output/'summary.json').read_text())
     assert summary['payload_verified'] and summary['worker_exit_checked'] and summary['system']['total']['bytes']==224055296
     assert summary['cores_per_rank']==48 and summary['total_jettys_per_rank']==96
