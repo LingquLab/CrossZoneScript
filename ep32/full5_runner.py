@@ -212,8 +212,28 @@ def build_full5(args, ma_script):
             f'export TILEXR_PREFIX="{sdk_prefix}"\n'
             "source /usr/local/Ascend/cann-9.2.2/set_env.sh\n"
             f'export PYTHONPYCACHEPREFIX="/tmp/tilexr/{user}/pycache_full5_{tag}"\n'
-            'mkdir -p "$PYTHONPYCACHEPREFIX"\n'
-            "bash tests/megamoe_pooled/run_full5_distributed.sh build > /tmp/full5_build_${USER:-root}.log 2>&1 || { tail -n 80 /tmp/full5_build_${USER:-root}.log >&2; exit 1; }\n"
+            'mkdir -p "$PYTHONPYCACHEPREFIX" .build/pooled_full5\n'
+            'sdk="$ASCEND_HOME_PATH"\n'
+            'tilexr_include="$TILEXR_PREFIX/include"\n'
+            'tilexr_library="$TILEXR_PREFIX/lib64"\n'
+            'build_dir="$REPO/.build/pooled_full5"\n'
+            'kernel_flags=(-O2 --npu-arch=dav-3510 --cce-aicore-only -mllvm -enable-hiipu-vf-loop-unroll -mllvm -cce-aicore-dcpreload-args=false -Wno-deprecated-declarations -std=c++20 -Ideep_gemm/include -I"$tilexr_include" -I"$sdk/aarch64-linux/asc/include/adv_api")\n'
+            'host_flags=(-std=c++20 -O2 -Wall -Wextra -Werror -Ideep_gemm/include -I"$tilexr_include" -I"$sdk/include")\n'
+            'rm -f /tmp/f5_b_*.log\n'
+            'CCC_OVERRIDE_OPTIONS=+-U__cpp_concepts "$sdk/bin/bisheng" "${kernel_flags[@]}" -c tests/megamoe_pooled/full5_stage4_npu.asc -o "$build_dir/full5.rel.o" > /tmp/f5_b_stage4.log 2>&1 & p1=$!\n'
+            'CCC_OVERRIDE_OPTIONS=+-U__cpp_concepts "$sdk/bin/bisheng" "${kernel_flags[@]}" -c tests/megamoe_pooled/full5_profiled_npu.asc -o "$build_dir/full5_profiled.rel.o" > /tmp/f5_b_prof.log 2>&1 & p2=$!\n'
+            'CCC_OVERRIDE_OPTIONS=+-U__cpp_concepts "$sdk/bin/bisheng" "${kernel_flags[@]}" -c tests/megamoe_pooled/combine_clock.asc -o "$build_dir/clock.rel.o" > /tmp/f5_b_clock.log 2>&1 & p3=$!\n'
+            '"${CXX:-g++}" "${host_flags[@]}" tests/megamoe_pooled/full5_distributed_host.cpp -L"$tilexr_library" -ltile-comm -L"$sdk/lib64" -lascendcl -ldl -Wl,-rpath,"$tilexr_library" -Wl,-rpath,"$sdk/lib64" -o "$build_dir/full5_distributed_host" > /tmp/f5_b_host.log 2>&1 & p4=$!\n'
+            'fail=0\n'
+            'for p in $p1 $p2 $p3 $p4; do wait "$p" || fail=1; done\n'
+            'if [ "$fail" -ne 0 ]; then\n'
+            '  for lf in /tmp/f5_b_stage4.log /tmp/f5_b_prof.log /tmp/f5_b_clock.log /tmp/f5_b_host.log; do\n'
+            '    echo "=== $lf ===" >&2; tail -n 30 "$lf" >&2\n'
+            '  done\n'
+            '  exit 1\n'
+            'fi\n'
+            '"$sdk/bin/ld.lld" -m aicorelinux -Ttext 0 --no-mmap-output-file "$build_dir/full5.rel.o" "$build_dir/clock.rel.o" -o "$build_dir/full5_distributed.o"\n'
+            '"$sdk/bin/ld.lld" -m aicorelinux -Ttext 0 --no-mmap-output-file "$build_dir/full5_profiled.rel.o" "$build_dir/clock.rel.o" -o "$build_dir/full5_distributed_profiled.o"\n'
             "python3 - <<'PY'\n"
             "import hashlib, json\n"
             "from pathlib import Path\n"
