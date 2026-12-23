@@ -104,7 +104,7 @@ def analyze_poll(data: dict) -> tuple[bool, int, int, dict]:
 
 
 STOP_TRAIN_SCRIPT = r'''set -euo pipefail
-pkill -TERM -f '[s]ynthetic-training-20261221T022447Z/train.py' || true
+pkill -TERM -f '[s]ynthetic-training-.*/train\.py' || true
 for i in $(seq 1 25); do
   IDLE=$(npu-smi info | grep -c 'No running processes found in NPU' || true)
   if [ "$IDLE" -eq 8 ]; then
@@ -112,7 +112,7 @@ for i in $(seq 1 25); do
     exit 0
   fi
   if [ "$i" -eq 15 ]; then
-    pkill -KILL -f '[s]ynthetic-training-20261221T022447Z/train.py' || true
+    pkill -KILL -f '[s]ynthetic-training-.*/train\.py' || true
   fi
   sleep 1
 done
@@ -124,7 +124,7 @@ test "$IDLE" -eq 8
 
 
 def make_bench_script(tag: str, repo_dir: str, build_subdir: str, prof_remote_dir: str,
-                      master_addr: str, domain_base: int) -> str:
+                      master_addr: str, domain_base: int, job_id: str, run_root: str) -> str:
     d1, d2, d3 = domain_base, domain_base + 1, domain_base + 2
     return f'''set -euo pipefail
 IDLE_LINES=$(npu-smi info | grep -c 'No running processes found in NPU' || true)
@@ -135,8 +135,8 @@ if [ "$IDLE_LINES" -ne 8 ]; then
 fi
 REPO={repo_dir}
 BUILD_DIR="$REPO/{build_subdir}"
-LOCAL_ROOT=/tmp/tilexr/hapi-hzy/ma-job-7fbb3c25-9e50-4d3d-bed9-3e20cdfb7923
-RUN_ROOT=/mnt/sfsturbo/tilexr/workspaces/hapi-hzy/runs/20261222_091748_ma-job-7fbb3c25-9e50-4d3d-bed9-3e20cdfb7923
+LOCAL_ROOT=/tmp/tilexr/hapi-hzy/ma-job-{job_id}
+RUN_ROOT={run_root}
 ARCHIVE_DIR="$RUN_ROOT/nodes/worker-${{MA_NODE_RANK}}/logs_{tag}"
 PROF_DIR={prof_remote_dir}
 mkdir -p "$LOCAL_ROOT/pycache" "$LOCAL_ROOT/jit_cache" "$LOCAL_ROOT/plog_{tag}" \\
@@ -194,25 +194,29 @@ fi
 '''
 
 
-RESTART_TRAIN_SCRIPT = r'''set -euo pipefail
-DIR=/home/ma-user/modelarts/user-job-dir/clock/synthetic-training-20261221T022447Z
+def make_restart_train_script(train_dir: str = "", train_duration: str = "43200") -> str:
+    return f'''set -euo pipefail
+DIR={train_dir!r}
+if [ -z "$DIR" ] || [ ! -f "$DIR/train.py" ]; then
+  DIR=$(ls -1dt /home/ma-user/modelarts/user-job-dir/clock/synthetic-training-* 2>/dev/null | head -n 1 || true)
+fi
 PY=/home/ma-user/anaconda3/envs/PyTorch-2.10.0/bin/python3
 set +u
 source /usr/local/Ascend/cann-9.2.2/set_env.sh
 set -u
 cd "$DIR"
-EXISTING=$(pgrep -fc '[s]ynthetic-training-20261221T022447Z/train.py' || true)
+EXISTING=$(pgrep -fc '[s]ynthetic-training-.*/train\\.py' || true)
 if [ "$EXISTING" -lt 8 ]; then
-  pkill -TERM -f '[s]ynthetic-training-20261221T022447Z/train.py' || true
+  pkill -TERM -f '[s]ynthetic-training-.*/train\\.py' || true
   sleep 2
   for d in 0 1 2 3 4 5 6 7; do
-    nohup "$PY" "$DIR/train.py" "$d" 43200 </dev/null >>"$DIR/rank${d}.log" 2>&1 &
+    nohup "$PY" "$DIR/train.py" "$d" {train_duration} </dev/null >>"$DIR/rank${{d}}.log" 2>&1 &
   done
   sleep 8
 fi
-PROC_CNT=$(pgrep -fc '[s]ynthetic-training-20261221T022447Z/train.py' || true)
+PROC_CNT=$(pgrep -fc '[s]ynthetic-training-.*/train\\.py' || true)
 NPU_CNT=$(npu-smi info | grep -c 'python3' || true)
-echo "WORKER=$MA_WORKER_NAME TRAIN_PROCS=$PROC_CNT NPU_ACTIVE=$NPU_CNT"
+echo "WORKER=$MA_WORKER_NAME TRAIN_DIR=$DIR TRAIN_PROCS=$PROC_CNT NPU_ACTIVE=$NPU_CNT"
 test "$PROC_CNT" -eq 8
 test "$NPU_CNT" -ge 8
 '''
@@ -286,6 +290,11 @@ def main() -> int:
     stable_required = int(args.get("stable_polls", 2))
 
     cfg = json.loads(WORKER_INFO_PATH.read_text(encoding="utf-8-sig"))
+    job_id = args.get("job_id") or cfg["job_id"]
+    run_root = args.get("run_root") or f"/mnt/sfsturbo/tilexr/workspaces/hapi-hzy/runs/ma-job-{job_id}"
+    train_dir = args.get("train_dir", "")
+    train_duration = str(args.get("train_duration", "43200"))
+    restart_train_script = make_restart_train_script(train_dir, train_duration)
     entry = cfg["entry"]
     workers = cfg["workers"]
     master_addr = workers[0]["ip"]
@@ -341,7 +350,7 @@ def main() -> int:
         stop_info = {"all_ok": stop_res.get("all_ok"), "elapsed_s": stop_res.get("entry_elapsed_s")}
         if not stop_res.get("all_ok"):
             run_all_workers(
-                ssh_bin, entry, key_file, workers, RESTART_TRAIN_SCRIPT,
+                ssh_bin, entry, key_file, workers, restart_train_script,
                 timeout=90, worker_timeout=60, out_limit=800,
             )
             return fail({
@@ -368,6 +377,8 @@ def main() -> int:
                 prof_remote_dir=v["prof_remote_dir"],
                 master_addr=master_addr,
                 domain_base=domain_base,
+                job_id=job_id,
+                run_root=run_root,
             )
             bres = run_all_workers(
                 ssh_bin, entry, key_file, workers, script,
@@ -401,7 +412,7 @@ def main() -> int:
             variant_results.append(item)
     finally:
         restart_res = run_all_workers(
-            ssh_bin, entry, key_file, workers, RESTART_TRAIN_SCRIPT,
+            ssh_bin, entry, key_file, workers, restart_train_script,
             timeout=90, worker_timeout=60, out_limit=800,
         )
 
