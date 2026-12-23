@@ -293,6 +293,8 @@ def main() -> int:
 
     repo_dir = args["repo_dir"]
     samples_dir = args["samples_dir"]
+    run_calib = bool(args.get("run_calib", False))
+    domain_id = int(args.get("domain_id", 40))
     max_wait_s = int(args.get("max_wait_seconds", 600))
     poll_interval_s = int(args.get("poll_interval_seconds", 5))
     stable_required = int(args.get("stable_polls", 2))
@@ -340,11 +342,12 @@ def main() -> int:
     calib_res = None
     restart_res = None
     try:
-        np_script = make_nonpooled_script(repo_dir, samples_dir, master_addr, job_id)
+        np_script = make_nonpooled_script(repo_dir, samples_dir, master_addr, job_id).replace("--tilexr-domain 40", f"--tilexr-domain {domain_id}")
         nonpooled_res = run_all_workers(ssh_bin, entry, key_file, workers, np_script, timeout=480, worker_timeout=450, out_limit=8000)
 
-        cal_script = make_ee0fb6c_calib_script(repo_dir, master_addr, job_id)
-        calib_res = run_all_workers(ssh_bin, entry, key_file, workers, cal_script, timeout=240, worker_timeout=210, out_limit=8000)
+        if run_calib:
+            cal_script = make_ee0fb6c_calib_script(repo_dir, master_addr, job_id)
+            calib_res = run_all_workers(ssh_bin, entry, key_file, workers, cal_script, timeout=240, worker_timeout=210, out_limit=8000)
     finally:
         restart_res = run_all_workers(ssh_bin, entry, key_file, workers, RESTART_TRAIN_SCRIPT, timeout=90, worker_timeout=60, out_limit=800)
 
