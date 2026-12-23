@@ -17,7 +17,10 @@ rank=a.node_rank*8+a.local_rank;world=64
 os.environ['MASTER_ADDR']=a.master;os.environ['MASTER_PORT']=str(a.torch_port)
 os.environ['HCCL_CONNECT_TIMEOUT']='180';os.environ['HCCL_EXEC_TIMEOUT']='180'
 os.environ['HCCL_WHITELIST_DISABLE']='1';os.environ['HCCL_NPU_SOCKET_PORT_RANGE']='auto'
-os.environ['ASCEND_WORK_PATH']=str(out/'runtime')
+local_runtime=Path(os.environ['FULL5_LOCAL_RUNTIME'])
+local_runtime.mkdir(parents=True,exist_ok=True)
+os.environ['ASCEND_WORK_PATH']=str(local_runtime/'runtime')
+os.environ['ASCEND_CACHE_PATH']=str(local_runtime/'cache')
 import torch,torch_npu
 import torch.distributed as dist
 torch.npu.set_device(a.local_rank)
@@ -77,7 +80,7 @@ for kind,target in groups.items():
 assert analyses
 with (out/'kernel-samples.csv').open('w') as f:
     writer=csv.DictWriter(f,fieldnames=list(samples[0]));writer.writeheader();writer.writerows(samples)
-result={'status':'PASS','rank':rank,'tokens_per_rank':a.tokens,'raw_profiler_file':str(file),'raw_profiler_sha256':hashlib.sha256(file.read_bytes()).hexdigest(),'exp_kernel_records':20,'kernel_details':analyses,'five_pool_completion_calls_checked':30,'functional_epochs_checked':[1,2],'final_output_mathematically_verified':True,'metadata_task_counts':{k:len(v) for k,v in groups.items() if k=='AIV_METADATA'},'utc':time.time()}
+result={'status':'PASS','rank':rank,'tokens_per_rank':a.tokens,'raw_profiler_file':str(file.relative_to(out)),'raw_profiler_sha256':hashlib.sha256(file.read_bytes()).hexdigest(),'exp_kernel_records':20,'kernel_details':analyses,'five_pool_completion_calls_checked':30,'functional_epochs_checked':[1,2],'final_output_mathematically_verified':True,'metadata_task_counts':{k:len(v) for k,v in groups.items() if k=='AIV_METADATA'},'utc':time.time()}
 (out/'result.json').write_text(json.dumps(result,indent=2))
 assert lib.full5_close(ctx)==0
 dist.destroy_process_group()
