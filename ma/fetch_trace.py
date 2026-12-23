@@ -49,7 +49,7 @@ def main() -> int:
         return 1
     raw = res.stdout
     out_dir = Path.home() / "Desktop" if (Path.home() / "Desktop").exists() else Path.home()
-    dst = out_dir / "T1024_rank0000_trace_8472a86.json"
+    dst = out_dir / "T1024_rank0000_trace_caaed66.json"
     dst.write_bytes(raw)
     gz = gzip.compress(raw, compresslevel=9)
     b64 = base64.b64encode(gz).decode("ascii")
