@@ -23,10 +23,22 @@ local_runtime=Path(os.environ['FULL5_LOCAL_RUNTIME'])
 local_runtime.mkdir(parents=True,exist_ok=True)
 os.environ['ASCEND_WORK_PATH']=str(local_runtime/'runtime')
 os.environ['ASCEND_CACHE_PATH']=str(local_runtime/'cache')
+import importlib.metadata
 import torch,torch_npu
 import torch.distributed as dist
 torch.npu.set_device(a.local_rank)
 dist.init_process_group('hccl',rank=rank,world_size=world,timeout=timedelta(seconds=240))
+# Process-group creation is lazy. Let HCCL initialize communication first.
+# The collective and the synchronization below are outside profiler capture.
+def stage(name):
+    print(json.dumps(dict(phase=name,rank=rank,utc=time.time())),flush=True)
+stage('HCCL_WARMUP')
+reduction=torch.ones(128,device='npu',dtype=torch.float32)
+dist.all_reduce(reduction)
+torch.npu.synchronize()
+assert reduction[0].item()==world,'setup collective failed'
+os.environ['TILEXR_UDMA_ATTACH_EXISTING_RA']='1'
+stage('HCCL_READY')
 stream=torch.npu.current_stream()
 lib=ctypes.CDLL(str(root/'build/continuous_bridge.so'))
 lib.full5_prepare.argtypes=[ctypes.c_int,ctypes.POINTER(ctypes.c_char_p),ctypes.c_void_p];lib.full5_prepare.restype=ctypes.c_void_p
@@ -39,20 +51,30 @@ argv=(ctypes.c_char_p*len(args))(*(v.encode() for v in args))
 print(json.dumps({'phase':'PREPARING','rank':rank,'tokens':a.tokens,'utc':time.time()}),flush=True)
 ctx=lib.full5_prepare(len(args),argv,ctypes.c_void_p(stream.npu_stream));assert ctx,'native preparation/functional verification failed'
 padding=torch.ones((20000,30000),device='npu',dtype=torch.bfloat16)
-padding_out=torch.empty_like(padding);reduction=torch.ones(128,device='npu',dtype=torch.float32)
-# Resolve lazy operator/collective initialization before measured capture.
-torch.exp(padding,out=padding_out);dist.all_reduce(reduction);torch.npu.synchronize()
-meta={'rank':rank,'world':world,'local_rank':a.local_rank,'node_rank':a.node_rank,'tokens_per_rank':a.tokens,'H':5120,'I':2304,'routed_experts':384,'local_experts':6,'topk':6,'shared_experts':1,'routing':'balanced','output_dtype':'bfloat16','rms_enabled':False,'activation_clamp':7.0,'input_encoding':'FP8 E4M3; packed UE8M0 scale pairs','expanded_weight_encoding':'FP8 E4M3','resources':{'G_AIC':32,'W_AIV':16,'D_AIV':16,'S_AIV':16,'C_AIV':16},'source_revision':'132861d9c2a93efb76dec0a8b4d0aafbdc50b3ff','torch':torch.__version__,'torch_npu':torch_npu.__version__,'kernel_sha256':hashlib.sha256(binary.read_bytes()).hexdigest(),'host_adapter_sha256':hashlib.sha256((root/'build/continuous_bridge.so').read_bytes()).hexdigest(),'submitted_calls':30,'discarded_calls':5,'retained_calls':25,'functional_warmup_calls':2,'padding_shape':[20000,30000],'padding_dtype':'bfloat16','exp_calls':20,'TASK_QUEUE_ENABLE':'0','pre_window':'AllReduce then exactly one torch.npu.synchronize','interior_host_device_synchronization':False,'per_call_event_timing':False,'interior_helper_operators':False,'workspace_mode':'32 preinitialized isolated signal/inbox workspaces; 30 calls reuse input, weights and output; 2 independent functional epochs outside capture','end_to_end_latency_measured':False,'kernel_instrumented':False}
+padding_out=torch.empty_like(padding)
+stage('FUNCTIONAL_VERIFIED')
+# Resolve the exact exp path before capture, restoring the reduction input.
+reduction.fill_(1)
+torch.exp(padding,out=padding_out)
+torch.npu.synchronize()
+meta={'rank':rank,'world':world,'local_rank':a.local_rank,'node_rank':a.node_rank,'tokens_per_rank':a.tokens,'H':5120,'I':2304,'routed_experts':384,'local_experts':6,'topk':6,'shared_experts':1,'routing':'balanced','output_dtype':'bfloat16','rms_enabled':False,'activation_clamp':7.0,'input_encoding':'FP8 E4M3; packed UE8M0 scale pairs','expanded_weight_encoding':'FP8 E4M3','resources':{'G_AIC':32,'W_AIV':16,'D_AIV':16,'S_AIV':16,'C_AIV':16},'source_revision':'132861d9c2a93efb76dec0a8b4d0aafbdc50b3ff','torch':torch.__version__,'torch_npu':importlib.metadata.version('torch_npu'),'hccl_collective_before_tilexr':True,'tilexr_attach_existing_ra_requested':True,'profiler_level':'Level1','header_source_revision':'132861d9c2a93efb76dec0a8b4d0aafbdc50b3ff','kernel_sha256':hashlib.sha256(binary.read_bytes()).hexdigest(),'host_adapter_sha256':hashlib.sha256((root/'build/continuous_bridge.so').read_bytes()).hexdigest(),'submitted_calls':30,'discarded_calls':5,'retained_calls':25,'functional_warmup_calls':2,'padding_shape':[20000,30000],'padding_dtype':'bfloat16','exp_calls':20,'TASK_QUEUE_ENABLE':'0','pre_window':'AllReduce then exactly one torch.npu.synchronize','interior_host_device_synchronization':False,'per_call_event_timing':False,'interior_helper_operators':False,'workspace_mode':'32 preinitialized isolated signal/inbox workspaces; 30 calls reuse input, weights and output; 2 independent functional epochs outside capture','end_to_end_latency_measured':False,'kernel_instrumented':False}
 (out/'metadata.json').write_text(json.dumps(meta,indent=2))
-experimental=torch_npu.profiler._ExperimentalConfig(profiler_level=torch_npu.profiler.ProfilerLevel.Level0,export_type=[torch_npu.profiler.ExportType.Text])
+experimental=torch_npu.profiler._ExperimentalConfig(profiler_level=torch_npu.profiler.ProfilerLevel.Level1,l2_cache=False,data_simplification=False)
 print(json.dumps({'phase':'CAPTURE','rank':rank,'utc':time.time()}),flush=True)
-with torch_npu.profiler.profile(activities=[torch_npu.profiler.ProfilerActivity.CPU,torch_npu.profiler.ProfilerActivity.NPU],record_shapes=False,profile_memory=False,with_stack=False,on_trace_ready=torch_npu.profiler.tensorboard_trace_handler(str(out/'profiler')),experimental_config=experimental):
+with torch_npu.profiler.profile(schedule=torch_npu.profiler.schedule(wait=0,warmup=0,active=1,repeat=1,skip_first=0),activities=[torch_npu.profiler.ProfilerActivity.CPU,torch_npu.profiler.ProfilerActivity.NPU],record_shapes=False,profile_memory=False,with_stack=False,on_trace_ready=torch_npu.profiler.tensorboard_trace_handler(str(out/'profiler')),experimental_config=experimental):
     dist.all_reduce(reduction)
     torch.npu.synchronize()
     for _ in range(20):torch.exp(padding,out=padding_out)
     rc=lib.full5_submit30(ctx)
 assert rc==0
+stage('PROFILER_STOPPED')
 assert lib.full5_validate(ctx)==0
+stage('CAPTURE_VERIFIED')
+(out/'validation.json').write_text(json.dumps(dict(rank=rank,functional_epochs=[1,2],end_signals_checked=30,final_output_verified=True)))
+# Collective shutdown before local parsing: a missing CSV must not strand peers.
+assert lib.full5_close(ctx)==0
+dist.destroy_process_group()
+stage('COMM_CLOSED')
 paths=list((out/'profiler').glob('*/ASCEND_PROFILER_OUTPUT/kernel_details.csv'))
 assert len(paths)==1,('raw kernel_details.csv count',len(paths))
 file=paths[0]
@@ -99,7 +121,5 @@ with (out/'kernel-samples.csv').open('w') as f:
     writer=csv.DictWriter(f,fieldnames=list(samples[0]));writer.writeheader();writer.writerows(samples)
 result={'status':'PASS','rank':rank,'tokens_per_rank':a.tokens,'raw_profiler_file':str(file.relative_to(out)),'raw_profiler_sha256':hashlib.sha256(file.read_bytes()).hexdigest(),'exp_kernel_records':20,'kernel_details':analyses,'five_pool_completion_calls_checked':30,'functional_epochs_checked':[1,2],'final_output_mathematically_verified':True,'metadata_task_counts':{k:len(v) for k,v in groups.items() if k=='AIV_METADATA'},'utc':time.time()}
 (out/'result.json').write_text(json.dumps(result,indent=2))
-assert lib.full5_close(ctx)==0
-dist.destroy_process_group()
 (out/'process-complete.json').write_text(json.dumps({'status':'PASS','rank':rank,'utc':time.time()}))
 print(json.dumps({'phase':'COMPLETE','rank':rank,'tokens':a.tokens,'kernel_details':analyses,'status':'PASS'}),flush=True)

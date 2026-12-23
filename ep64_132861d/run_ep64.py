@@ -7,6 +7,8 @@ assert operator and all(c.isalnum() or c in '-_' for c in operator)
 receipt=json.loads(Path('ep64-132861d-adapter-rebuild2/result.json').read_text(encoding='utf-8'))
 assert receipt['ssh_exit']==0 and len(receipt['records'])==1
 build=receipt['records'][0];assert build['status']=='PASS'
+assert build['binaries']['continuous_bridge.so']['sha256']=='7905470fc15e988a5055537737b9cf7cc61d9b828d14ceafcf7a1568829f96d8'
+assert build['binaries']['full5_distributed.o']['sha256']=='bdfa68c7a1127d90dde7678de4fa3a6706b60a0a4f43d14773b178f902c22438'
 ssh=Path('C:/Windows/System32/OpenSSH/ssh.exe');key=Path.home()/'.ssh/public_huabei3_fp8.pem'
 assert ssh.is_file() and key.is_file()
 run_id='full5-132861d-'+time.strftime('%Y%m%d-%H%M%S',time.gmtime())
@@ -165,4 +167,7 @@ for key in ['cases','saved_completed_cases']:
 body=json.dumps(export)
 assert len(body.encode('utf-8'))<=60000,'bounded result exceeded safe export limit; full result saved'
 print(body,flush=True)
-raise SystemExit(0 if final['status']=='PASS' else 1)
+if final['status']!='PASS':
+    import sys
+    print(json.dumps(dict(run_id=run_id,detail=final['detail'],completed_cases=len(results),node_files=[p.name for p in LOCAL.glob('nodes-bs*.json')])),file=sys.stderr)
+    raise SystemExit(1)
