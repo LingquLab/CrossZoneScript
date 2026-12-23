@@ -29,19 +29,21 @@ first=snapshot()
 audit=root/'occupant-cleanup.jsonl'
 records=[json.loads(v) for v in audit.read_text().splitlines()] if audit.exists() else []
 last=records[-48:]
-chains=[]
-for pid in sorted({p for row in first.values() for p in row}):
+chains=[];details={}
+all_pids=sorted({p for row in first.values() for p in row})
+for pid in all_pids[:16]:
  chain=[];visited=set();cur=pid
  for _ in range(8):
   if cur<=1 or cur in visited:break
-  visited.add(cur);v=info(cur);chain.append(v)
+  visited.add(cur);v=info(cur);details[cur]=v;chain.append(cur)
   if v.get('unavailable'):break
   if pathlib.Path(v['exe']).name in ('sshd','systemd','init'):break
   cur=v['parent']
  chains.append(chain)
 second=snapshot()
 result=dict(read_only=True,workspace=str(root),revision='eca4346426b952fbdb55d674864ee7162b1d56d2',
- occupancy_before=first,occupancy_after=second,occupant_ancestry=chains,
+ occupancy_before=first,occupancy_after=second,occupant_ancestry=chains,process_details=list(details.values()),
+ occupant_detail_limit=16,occupant_details_omitted=max(0,len(all_pids)-16),
  cleanup_signal_record_count=len(records),cleanup_recent=last,
  killed_processes_still_present=[info(pid) for pid in sorted({v['pid'] for v in last}) if pathlib.Path('/proc',str(pid)).exists()],
  attempts=[dict(attempt=p.name,receipt=json.loads((p/'receipt.json').read_text()) if (p/'receipt.json').exists() else None)
