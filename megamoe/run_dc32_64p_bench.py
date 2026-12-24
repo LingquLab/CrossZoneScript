@@ -19,7 +19,7 @@ GATEWAY_PORT = "31586"
 GATEWAY_USER = "root"
 KEY_NAME = "public_huabei3_fp8"
 REPO_URL = "https://github.com/LingquLab/DeepGEMM-Ascend.git"
-TARGET_COMMIT = "5b4c4a44a0dc257075c88248a9f4ab48e2b9c639"
+TARGET_COMMIT = "6f4114f7bf34fd18dfa928d715e1be979b090c6c"
 TARGET_BRANCH = "codex/megamoe-pooled-dc32-fused"
 REMOTE_REPO = "/mnt/sfsturbo/tilexr/workspaces/admin/repos/DeepGEMM-Ascend-dc32-fused"
 REMOTE_TMP_BUILD = "/tmp/tilexr/admin/b9db057a-c06e-4853-860e-08173a9db68c/build_dc32"
@@ -242,7 +242,7 @@ echo "===KA===LAUNCHED py=$PYBIN alive=$ALIVE pids=$PIDS===END==="
 def main():
     t0 = time.time()
     key_path = find_ssh_key()
-    rebuild_info = {"skipped": True, "commit": TARGET_COMMIT}
+    rebuild_info = sync_and_rebuild_all(key_path)
 
     remote_py = Path(__file__).with_name("remote_run_dc32_64p.py").read_bytes()
     data = None
@@ -258,7 +258,7 @@ def main():
         data = json.loads(extract_marker(out, "===BEGIN_RUN_RES===", "===END_RUN_RES==="))
         data["rebuild"] = rebuild_info
         if data.get("status") == "PASS" and data.get("trace_files"):
-            run_name = os.path.basename(data["run_dir"].rstrip("/")) + "_b5poll_5b4c4a4"
+            run_name = os.path.basename(data["run_dir"].rstrip("/")) + "_t0dma_6f4114f"
             data["downloaded_traces"] = download_trace_files(key_path, data["trace_files"], run_name)
     finally:
         ka = ensure_keepalive_on_w0(key_path)
