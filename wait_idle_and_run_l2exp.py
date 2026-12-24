@@ -347,10 +347,11 @@ print("__CASE_METRICS__" + json.dumps(out, ensure_ascii=False, separators=(",", 
 def make_case_script(case_id: str, subdir: str, gmm_opt: int | None, domain: int,
                      repo_dir: str, build_subdir: str, out_base: str,
                      master_addr: str, master_port: int, job_id: str, run_root: str,
-                     verify: int = 1) -> str:
+                     verify: int = 1, extra_args: list[str] | None = None) -> str:
     parse_b64 = base64.b64encode(PARSE_CASE_PY.encode("utf-8")).decode("ascii")
     prof_dir = f"{out_base}/{subdir}"
     gmm_opt_arg = f"  --gmm-opt {gmm_opt} \\\n" if gmm_opt is not None else ""
+    extra_str = ("  " + " ".join(extra_args) + " \\\n") if extra_args else ""
     return f'''set -euo pipefail
 IDLE_LINES=$(npu-smi info | grep -c 'No running processes found in NPU' || true)
 if [ "$IDLE_LINES" -ne 8 ]; then
@@ -383,7 +384,7 @@ python3 tests/megamoe_pooled/run_full5_distributed.py \\
   --tokens 1024 --local-experts 6 --topk 6 --shared 1 \\
   --verify {verify} --warmup 5 --iterations 25 \\
   --clock-align 1 --cold-l2 1 --profile 1 \\
-{gmm_opt_arg}  --profile-dir "$PROF_DIR" \\
+{extra_str}{gmm_opt_arg}  --profile-dir "$PROF_DIR" \\
   --timeout 300 >/tmp/l2exp_{case_id}_n${{MA_NODE_RANK}}.out
 
 if [ "$MA_NODE_RANK" -eq 0 ]; then
@@ -587,6 +588,7 @@ def main() -> int:
     aborted_busy = False
     should_restore = (restore_mode == "always") or (restore_mode == "auto" and had_train_before)
     default_verify = int(args.get("verify", 1))
+    default_extra = list(args.get("extra_args") or [])
     try:
         for c in cases:
             cid = c["id"]
@@ -594,6 +596,7 @@ def main() -> int:
             gmm_opt = int(c["gmm_opt"]) if c.get("gmm_opt") is not None else None
             domain = int(c["domain"])
             c_verify = int(c.get("verify", default_verify))
+            c_extra = list(c.get("extra_args")) if c.get("extra_args") is not None else default_extra
             c_repo_dir = c.get("repo_dir") or repo_dir
             c_build_subdir = c.get("build_subdir") or build_subdir
             script = make_case_script(
@@ -609,6 +612,7 @@ def main() -> int:
                 job_id=job_id,
                 run_root=run_root,
                 verify=c_verify,
+                extra_args=c_extra,
             )
             bres = run_all_workers(
                 ssh_bin, entry, key_file, workers, script,
