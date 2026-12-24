@@ -44,7 +44,8 @@ if [ -z "$PYBIN" ]; then
 fi
 source /usr/local/Ascend/cann/set_env.sh 2>/dev/null || true
 cd "$TRAIN_DIR"
-EXISTING=$(pgrep -fc "synthetic-training-20261221T022447Z/[t]rain.py" || echo 0)
+EXISTING=$(pgrep -fc "synthetic-training-20261221T022447Z/[t]rain.py" 2>/dev/null || true)
+EXISTING="${{EXISTING:-0}}"
 if [ "$EXISTING" -eq 0 ]; then
     PIDS=""
     for r in 0 1 2 3 4 5 6 7; do
@@ -52,8 +53,8 @@ if [ "$EXISTING" -eq 0 ]; then
         PIDS="$PIDS $!"
     done
     sleep 4
-    ALIVE=$(pgrep -fc "synthetic-training-20261221T022447Z/[t]rain.py" || echo 0)
-    echo "===KA===LAUNCHED py=$PYBIN alive=$ALIVE pids=$PIDS===END==="
+    ALIVE=$(pgrep -fc "synthetic-training-20261221T022447Z/[t]rain.py" 2>/dev/null || true)
+    echo "===KA===LAUNCHED py=$PYBIN alive=${{ALIVE:-0}} pids=$PIDS===END==="
 else
     echo "===KA===ALREADY_RUNNING alive=$EXISTING===END==="
 fi
