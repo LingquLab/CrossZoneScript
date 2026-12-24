@@ -50,11 +50,10 @@ tests = [
 ]
 results = {}
 runner_snip = (
-    "import os, sys, types, unittest\\n"
+    "import importlib, os, sys, traceback, types, unittest\\n"
     "src, mod = sys.argv[1], sys.argv[2]\\n"
-    "sys.path.insert(0, src)\\n"
-    "sys.path.insert(0, src + '/integrations/straggler_torch')\\n"
-    "sys.path.insert(0, src + '/tools/straggler')\\n"
+    "for p in (src + '/tests/diagnostics/integration', src + '/tests/diagnostics', src + '/tools/straggler', src + '/integrations/straggler_torch', src):\\n"
+    "    sys.path.insert(0, p)\\n"
     "for k in list(sys.modules):\\n"
     "    if k == 'tests' or k.startswith('tests.'):\\n"
     "        del sys.modules[k]\\n"
@@ -62,15 +61,26 @@ runner_snip = (
     "    _t = types.ModuleType('tests')\\n"
     "    _t.__path__ = [src + '/tests']\\n"
     "    sys.modules['tests'] = _t\\n"
+    "else:\\n"
+    "    _t = importlib.import_module('tests')\\n"
     "if not os.path.isfile(src + '/tests/diagnostics/__init__.py'):\\n"
     "    _d = types.ModuleType('tests.diagnostics')\\n"
     "    _d.__path__ = [src + '/tests/diagnostics']\\n"
     "    sys.modules['tests.diagnostics'] = _d\\n"
+    "    setattr(_t, 'diagnostics', _d)\\n"
+    "else:\\n"
+    "    _d = importlib.import_module('tests.diagnostics')\\n"
     "if not os.path.isfile(src + '/tests/diagnostics/integration/__init__.py'):\\n"
     "    _i = types.ModuleType('tests.diagnostics.integration')\\n"
     "    _i.__path__ = [src + '/tests/diagnostics/integration']\\n"
     "    sys.modules['tests.diagnostics.integration'] = _i\\n"
-    "suite = unittest.defaultTestLoader.loadTestsFromName(mod)\\n"
+    "    setattr(_d, 'integration', _i)\\n"
+    "try:\\n"
+    "    m = importlib.import_module(mod)\\n"
+    "except Exception:\\n"
+    "    traceback.print_exc()\\n"
+    "    raise SystemExit(2)\\n"
+    "suite = unittest.defaultTestLoader.loadTestsFromModule(m)\\n"
     "res = unittest.TextTestRunner(verbosity=2).run(suite)\\n"
     "raise SystemExit(0 if res.wasSuccessful() else 1)\\n"
 )
@@ -89,30 +99,19 @@ for mod in tests:
 
 dc_txt = (src / "integrations/straggler_torch/tilexr_straggler/dynamic_control.py").read_text(encoding="utf-8", errors="replace")
 hpc_lines = (src / "tools/straggler/hccl_probe_compact.py").read_text(encoding="utf-8", errors="replace").splitlines()
-hpc_snip = "\\n".join(f"{i+1}: {hpc_lines[i]}" for i in range(175, min(len(hpc_lines), 270)))
-# Grab probe_step / training_session dynamic_control wiring hints
-ps_path = src / "integrations/straggler_torch/tilexr_straggler/pangu_probe_step.py"
-ps_hits = []
-if ps_path.is_file():
-    for i, ln in enumerate(ps_path.read_text(encoding="utf-8", errors="replace").splitlines()):
-        if any(k in ln for k in ("DynamicControlPlane", "dynamic", "recalibrate", "sync_interval", "reanchor", "broadcast")):
-            ps_hits.append(f"{i+1}: {ln}")
-
-# Grab test_phase2a_dynamic.py lines mentioning calibrations / dynamic_events / age_sync
+hpc_v3 = "\\n".join(f"{i+1}: {hpc_lines[i]}" for i in range(95, min(len(hpc_lines), 178)))
+# Also check exact CMake / unittest docs or how tilexr invokes tests
+# Grab test_phase2a_dynamic.py lines 390-455 (how DynamicControlPlane & Gloo are invoked)
 p2_lines = (src / "tests/diagnostics/integration/test_phase2a_dynamic.py").read_text(encoding="utf-8", errors="replace").splitlines()
-p2_hits = [f"{i+1}: {ln}" for i, ln in enumerate(p2_lines) if any(k in ln for k in ("calibrations", "dynamic_events", "pause_ms", "0x85", "0x86", "age_ns", "reanchor", "next_sync_interval"))]
+p2_gloo = "\\n".join(f"{i+1}: {p2_lines[i]}" for i in range(385, min(len(p2_lines), 460)))
 
 print("BT2")
 print(json.dumps({
     "installed_ver": ver,
-    "tests_mod": probe_tests_mod[:220],
-    "diag_has_init": "__init__.py" in diag_tests,
-    "int_has_init": "__init__.py" in int_tests,
     "tests": results,
-    "dc_tail": dc_txt[4100:10500],
-    "hpc_176_270": hpc_snip[:3200],
-    "ps_hits": ps_hits[:25],
-    "p2_hits": p2_hits[:25],
+    "dc_end": dc_txt[10200:],
+    "hpc_96_178": hpc_v3[:2800],
+    "p2_gloo": p2_gloo[:2800],
 }))
 print("ET2")
 """
