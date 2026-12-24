@@ -1,27 +1,27 @@
 作业ID
-4f641ec7-305a-4eee-9f78-2b663351d044
+5acee339-e84d-4c74-a5dc-baad80abed7e
 作业状态
 运行中
 密钥对public_huabei3_fp8
-ssh://root@csbjupyter.siye.cn-north-12g.console-his.huaweicloud.com:32557
+ssh://root@csbjupyter.siye.cn-north-12g.console-his.huaweicloud.com:30360
 工作目录
 /home/ma-user/modelarts/user-job-dir
 实例数
 16
 计算节点信息
-worker-0: 10.129.108.50
-worker-1: 10.129.105.223
-worker-2: 10.129.111.243
-worker-3: 10.129.104.160
-worker-4: 10.129.107.70
-worker-5: 10.129.106.187
-worker-6: 10.129.111.251
-worker-7: 10.129.104.188
-worker-8: 10.129.110.103
+worker-0: 10.129.109.130
+worker-1: 10.129.108.166
+worker-2: 10.129.106.122
+worker-3: 10.129.109.41
+worker-4: 10.129.111.240
+worker-5: 10.129.107.4
+worker-6: 10.129.104.99
+worker-7: 10.129.111.97
+worker-8: 10.129.105.49
 worker-9: 10.129.104.218
-worker-10: 10.129.105.49
+worker-10: 10.129.110.103
 worker-11: 10.129.108.117
 worker-12: 10.129.104.52
-worker-13: 10.129.107.191
-worker-14: 10.129.110.113
+worker-13: 10.129.110.113
+worker-14: 10.129.107.191
 worker-15: 10.129.110.244
