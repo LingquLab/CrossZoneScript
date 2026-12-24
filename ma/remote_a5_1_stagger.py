@@ -72,9 +72,15 @@ def inspect_superpods():
 
 def resolve_comm_ip(wname):
     w = W_BY_NAME[wname]
-    rc, so, _ = run_on_node(w, "ip -4 -o addr show dev eth0 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | head -n 1", timeout=15)
-    ip = (so or "").strip()
-    return ip if ip else w["ip"]
+    rc, so, _ = run_on_node(
+        w,
+        "python3 -c \"import subprocess; out=subprocess.check_output(['ip','-4','-o','addr','show','dev','eth0'],text=True); print('__IP__' + out.split()[3].split('/')[0])\"",
+        timeout=15,
+    )
+    for ln in (so or "").splitlines():
+        if "__IP__" in ln:
+            return ln.split("__IP__", 1)[1].strip()
+    return w["ip"]
 
 
 def prepare_nodes(wnames):
@@ -216,7 +222,7 @@ def run_batch(wnames, run_root, tag, port, scenario, modes, rbs):
             f'export PYTHONPYCACHEPREFIX="{local_tmp}/pycache"\n'
             f'export ASCEND_PROCESS_LOG_PATH="{local_tmp}/plog"\n'
             f'export ASCEND_CACHE_PATH="{local_tmp}/jit_cache"\n'
-            f'mkdir -p "{out_dir}" "{local_tmp}/pycache" "{local_tmp}/plog" "{local_tmp}/jit_cache"\n'
+            f'rm -rf "{local_tmp}" && mkdir -p "{out_dir}" "{local_tmp}/pycache" "{local_tmp}/plog" "{local_tmp}/jit_cache"\n'
             f'python3 "{REPO}/tools/urma_coalesce_bench/run_dispatch.py" '
             f'--build "{BIN_DIR}" --output "{out_dir}" '
             f'--nodes {len(wnames)} --node-index {node_idx} --comm-ip {comm_ip} --port {port} '
