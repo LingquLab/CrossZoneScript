@@ -73,7 +73,7 @@ def artifacts():
 def main(config,gate_source):
     port=int(config['port']);assert port in (31537,30162)
     if port==31537:assert socket.gethostname()=='notebook-33892208-cbd5-4420-bc87-7701f7e87bdb'
-    p=ROOT/'msprof-512b-20261224';p.mkdir(parents=True,exist_ok=True)
+    p=ROOT/'msprof-512b-20261224'/('P0-port%d'%port);p.mkdir(parents=True,exist_ok=True)
     record=p/('P0-port%d.json'%port)
     if record.exists():
         a=json.loads(record.read_text())

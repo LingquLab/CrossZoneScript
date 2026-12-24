@@ -212,7 +212,16 @@ def hardware_inspect(q):
         all_csv_schema_index=[dict(path=x['path'],columns=x['columns']) for x in schemas['csv_tables']
             if re.search(r'op_summary|op_statistic|sdma|stars|aiv',x['path'],re.I)])
     save(q/'HARDWARE_DEEP_INSPECTION.json',a)
-    print(json.dumps(a,ensure_ascii=True),flush=True)
+    exported=dict(a)
+    for item in exported['csv_summaries']:item['non_sdma_rows']=item['non_sdma_rows'][:3]
+    for database in exported['hardware_databases']:
+        for table in database['tables']:table['first_rows']=table['first_rows'][:2]
+    if exported['timeline_summary']:
+        exported['timeline_summary']['metadata']=exported['timeline_summary']['metadata'][:30]
+        exported['timeline_summary']['first_duration_event_per_name']=exported['timeline_summary']['first_duration_event_per_name'][:8]
+    encoded=json.dumps(exported,ensure_ascii=True)
+    assert len(encoded.encode())<48000,'Select a smaller offline inspection export; full analysis is retained'
+    print(encoded,flush=True)
 
 def run_case(tag,c,inventory):
     d=ROOT/c['directory'];assert sha(d/'host')==c['host_sha'] and sha(d/'kernel.bin')==c['kernel_sha']

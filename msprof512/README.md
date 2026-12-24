@@ -27,3 +27,8 @@ switch: the tool can reject a nonexistent output directory without launching
 the app. Preserve that receipt, prove no app artifacts exist, collect into a new
 case directory without export, then export the resulting PROF directory offline.
 An export failure after a successful app must not trigger an application replay.
+
+Authorized SSH ports may expose the same retained workspace. Namespace P0 raw
+logs and receipts by port as well as archive name, so parallel read-only probes
+cannot overwrite one another's device snapshots. P1 runs only on port 31537
+and has independent case directories and per-launch gates.
