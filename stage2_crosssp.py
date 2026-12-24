@@ -373,7 +373,7 @@ def _clean(text: object, limit: int = 800) -> str:
     return s if len(s) <= limit else s[:limit] + "...[trunc]"
 
 
-def _build_v1_rt(w_eth0: str, w_ens: list[str], p_eth0: str, p_ens: list[str], sp0: str, sp1: str) -> str:
+def _build_v1_rt(r0_eth0: str, r0_ens: list[str], r0_sp: str, r1_eth0: str, r1_ens: list[str], r1_sp: str) -> str:
     def _devs(ens: list[str], fallback: str, base_rank: int):
         out = []
         for i in range(8):
@@ -385,12 +385,12 @@ def _build_v1_rt(w_eth0: str, w_ens: list[str], p_eth0: str, p_ens: list[str], s
         "server_count": "2",
         "status": "completed",
         "super_pod_list": [
-            {"super_pod_id": sp0, "server_list": [{"server_id": w_eth0}]},
-            {"super_pod_id": sp1, "server_list": [{"server_id": p_eth0}]},
+            {"super_pod_id": r0_sp, "server_list": [{"server_id": r0_eth0}]},
+            {"super_pod_id": r1_sp, "server_list": [{"server_id": r1_eth0}]},
         ],
         "server_list": [
-            {"server_id": w_eth0, "host_ip": w_eth0, "device": _devs(w_ens, w_eth0, 0)},
-            {"server_id": p_eth0, "host_ip": p_eth0, "device": _devs(p_ens, p_eth0, 8)},
+            {"server_id": r0_eth0, "host_ip": r0_eth0, "device": _devs(r0_ens, r0_eth0, 0)},
+            {"server_id": r1_eth0, "host_ip": r1_eth0, "device": _devs(r1_ens, r1_eth0, 8)},
         ],
     }
     return json.dumps(tbl, indent=2)
@@ -511,26 +511,50 @@ def main() -> int:
             sys.stdout.write(json.dumps(res) + "\n")
             return 0
 
-        # 3. Quick reverse TCP test (peer -> cluster worker:master_port+1) to choose master_addr direction
+        # 3. Quick reverse TCP test (peer -> worker) on eth0 AND ens0f0 to assign node_rank=0 cleanly
         rev_port = master_port + 1
-        rev_ok = {"ok": False}
-        def _w_listen():
-            code = f"import socket; s=socket.socket(); s.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1); s.bind(('0.0.0.0',{rev_port})); s.listen(1); s.settimeout(12); c,_=s.accept(); d=c.recv(16); c.sendall(b'OK:'+d); c.close(); s.close(); print('L_OK')"
-            r = subprocess.run(c_ssh + [_hop_wrap(w_idx, w_ip, wport, f"python3 -B -c {shlex.quote(code)}")], capture_output=True, text=True, timeout=25, creationflags=NO_WIN)
-            rev_ok["w_rc"] = r.returncode
-        tl = threading.Thread(target=_w_listen)
-        tl.start()
-        time.sleep(1.5)
-        p_probe = f"import socket; s=socket.create_connection(({w_eth0!r},{rev_port}),timeout=6); s.sendall(b'HI'); print(s.recv(16)); s.close()"
-        rp_rev = subprocess.run(p_ssh + [f"python3 -B -c {shlex.quote(p_probe)}"], capture_output=True, text=True, timeout=20, creationflags=NO_WIN)
-        tl.join(timeout=10)
-        rev_ok["ok"] = (rp_rev.returncode == 0 and "OK:HI" in (rp_rev.stdout or ""))
-        res["tcp_peer_to_worker"] = rev_ok
-        master_addr = w_eth0 if rev_ok["ok"] else p_eth0
+        def _probe_p_to_w(target_ip, port):
+            holder = {"ok": False}
+            def _w_listen():
+                try:
+                    code = f"import socket; s=socket.socket(); s.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1); s.bind(('0.0.0.0',{port})); s.listen(1); s.settimeout(12); c,_=s.accept(); d=c.recv(16); c.sendall(b'OK:'+d); c.close(); s.close(); print('L_OK')"
+                    r = subprocess.run(c_ssh + [_hop_wrap(w_idx, w_ip, wport, f"python3 -B -c {shlex.quote(code)}")], capture_output=True, text=True, timeout=22, creationflags=NO_WIN)
+                    holder["w_rc"] = r.returncode
+                except Exception as ex:
+                    holder["w_err"] = _clean(ex, 120)
+            tl = threading.Thread(target=_w_listen); tl.start()
+            time.sleep(1.5)
+            try:
+                p_probe = f"import socket; s=socket.create_connection(({target_ip!r},{port}),timeout=6); s.sendall(b'HI'); print(s.recv(16)); s.close()"
+                rp_rev = subprocess.run(p_ssh + [f"python3 -B -c {shlex.quote(p_probe)}"], capture_output=True, text=True, timeout=18, creationflags=NO_WIN)
+                holder["ok"] = (rp_rev.returncode == 0 and "OK:HI" in (rp_rev.stdout or ""))
+                holder["p_err"] = _clean(rp_rev.stderr, 120)
+            except Exception as ex:
+                holder["p_err"] = _clean(ex, 120)
+            tl.join(timeout=8)
+            return holder
+        rev_eth0 = _probe_p_to_w(w_eth0, rev_port)
+        rev_ens = _probe_p_to_w(w_ens[0], rev_port + 2) if w_ens else {"ok": False}
+        res["tcp_p_to_w_eth0"] = rev_eth0
+        res["tcp_p_to_w_ens0"] = rev_ens
+
+        # Assign node_rank=0 strictly to the reachable listener!
+        # If peer->worker eth0 fails, peer MUST be node_rank=0 (ranks 0..7) and worker node_rank=1 (ranks 8..15).
+        peer_is_master = not rev_eth0["ok"]
+        if peer_is_master:
+            master_addr = p_eth0
+            rt_json = _build_v1_rt(p_eth0, p_ens, args["sp1_id"], w_eth0, w_ens, args["sp0_id"])
+            c_nr, c_rs, c_re = 1, 8, 16
+            p_nr, p_rs, p_re = 0, 0, 8
+        else:
+            master_addr = w_eth0
+            rt_json = _build_v1_rt(w_eth0, w_ens, args["sp0_id"], p_eth0, p_ens, args["sp1_id"])
+            c_nr, c_rs, c_re = 0, 0, 8
+            p_nr, p_rs, p_re = 1, 8, 16
+        res["peer_is_master"] = peer_is_master
         res["master_addr"] = master_addr
 
-        # 4. Build identical V1 cross-SP ranktable and launch 16P PanGu on BOTH nodes simultaneously
-        rt_json = _build_v1_rt(w_eth0, w_ens, p_eth0, p_ens, args["sp0_id"], args["sp1_id"])
+        # 4. Launch 16P PanGu on BOTH nodes simultaneously with clean abort & zero stderr leaks
         iters = int(args.get("iters", 10))
         every = int(args.get("every", 1))
         run_tag = args["run_tag"]
@@ -570,33 +594,40 @@ def main() -> int:
                 log_file=shlex.quote(f"{run_dir}/logs/node{node_rank}.log"),
             )
 
-        if w_idx == 0:
-            c_src = "source /usr/local/Ascend/cann-9.2.2/set_env.sh >/dev/null 2>&1 || true"
-        else:
-            c_src = "source /usr/local/Ascend/cann-9.2.2/set_env.sh >/dev/null 2>&1 || true"
+        c_src = "source /usr/local/Ascend/cann-9.2.2/set_env.sh >/dev/null 2>&1 || true"
         p_src = "source /usr/local/Ascend/cann-9.2.2/set_env.sh >/dev/null 2>&1 || true"
-        sh_c = _make_sh(f"{args['cluster_ws']}/pangu-source", c_ddir, c_run, c_tmp, 0, 0, 8, c_src)
-        sh_p = _make_sh(f"{args['peer_ws']}/pangu-source", p_ddir, p_run, p_tmp, 1, 8, 16, p_src)
+        sh_c = _make_sh(f"{args['cluster_ws']}/pangu-source", c_ddir, c_run, c_tmp, c_nr, c_rs, c_re, c_src)
+        sh_p = _make_sh(f"{args['peer_ws']}/pangu-source", p_ddir, p_run, p_tmp, p_nr, p_rs, p_re, p_src)
 
         out_nodes = {}
-        tmo = int(args.get("round_timeout", 420))
-        def _run_c():
-            r = subprocess.run(c_ssh + [_hop_wrap(w_idx, w_ip, wport, "bash -s")], input=sh_c.encode("utf-8"), capture_output=True, timeout=tmo, creationflags=NO_WIN)
-            so = r.stdout.decode("utf-8", "replace").replace("\r", "")
-            m = re.search(r"__NODE_RC=(\d+)", so)
-            env_s = so.split("ENV_BEGIN", 1)[1].split("ENV_END", 1)[0].strip().splitlines() if "ENV_BEGIN" in so and "ENV_END" in so else []
-            out_nodes["0"] = {"rc": int(m.group(1)) if m else r.returncode, "env": env_s[:10], "topo_ok": "TOPO_OK" in so, "stdout_tail": _clean(so[-500:], 500), "stderr_tail": _clean(r.stderr.decode("utf-8", "replace")[-300:], 300)}
-        def _run_p():
-            r = subprocess.run(p_ssh + ["bash -s"], input=sh_p.encode("utf-8"), capture_output=True, timeout=tmo, creationflags=NO_WIN)
-            so = r.stdout.decode("utf-8", "replace").replace("\r", "")
-            m = re.search(r"__NODE_RC=(\d+)", so)
-            env_s = so.split("ENV_BEGIN", 1)[1].split("ENV_END", 1)[0].strip().splitlines() if "ENV_BEGIN" in so and "ENV_END" in so else []
-            out_nodes["1"] = {"rc": int(m.group(1)) if m else r.returncode, "env": env_s[:10], "topo_ok": "TOPO_OK" in so, "stdout_tail": _clean(so[-500:], 500), "stderr_tail": _clean(r.stderr.decode("utf-8", "replace")[-300:], 300)}
+        tmo = int(args.get("round_timeout", 240))
+        def _kill_remote(is_peer):
+            kcmd = f"pkill -9 -f '[l]aunch_omni.py' || true; pkill -9 -f '[t]orchrun.*{run_tag}' || true"
+            try:
+                if is_peer:
+                    subprocess.run(p_ssh + [kcmd], capture_output=True, timeout=12, creationflags=NO_WIN)
+                else:
+                    subprocess.run(c_ssh + [_hop_wrap(w_idx, w_ip, wport, kcmd)], capture_output=True, timeout=12, creationflags=NO_WIN)
+            except Exception:
+                pass
+        def _run_one(key_k, cmd_argv, sh_body, is_peer):
+            try:
+                r = subprocess.run(cmd_argv, input=sh_body.encode("utf-8"), capture_output=True, timeout=tmo, creationflags=NO_WIN)
+                so = r.stdout.decode("utf-8", "replace").replace("\r", "")
+                m = re.search(r"__NODE_RC=(\d+)", so)
+                env_s = so.split("ENV_BEGIN", 1)[1].split("ENV_END", 1)[0].strip().splitlines() if "ENV_BEGIN" in so and "ENV_END" in so else []
+                out_nodes[key_k] = {"rc": int(m.group(1)) if m else r.returncode, "env": env_s[:10], "topo_ok": "TOPO_OK" in so, "stdout_tail": _clean(so[-400:], 400), "stderr_tail": _clean(r.stderr.decode("utf-8", "replace")[-250:], 250)}
+            except subprocess.TimeoutExpired:
+                _kill_remote(is_peer)
+                out_nodes[key_k] = {"rc": 124, "timeout": True}
+            except Exception as ex:
+                _kill_remote(is_peer)
+                out_nodes[key_k] = {"rc": -1, "err": _clean(ex, 200)}
         t0 = time.monotonic()
-        tc = threading.Thread(target=_run_c)
-        tp = threading.Thread(target=_run_p)
+        tc = threading.Thread(target=_run_one, args=("cluster", c_ssh + [_hop_wrap(w_idx, w_ip, wport, "bash -s")], sh_c, False))
+        tp = threading.Thread(target=_run_one, args=("peer", p_ssh + ["bash -s"], sh_p, True))
         tc.start(); tp.start()
-        tc.join(timeout=tmo + 15); tp.join(timeout=tmo + 15)
+        tc.join(timeout=tmo + 25); tp.join(timeout=tmo + 25)
         res["wall_s"] = round(time.monotonic() - t0, 2)
         res["nodes"] = out_nodes
 
@@ -621,14 +652,14 @@ def main() -> int:
             "print(json.dumps({'lines':len(ls),'losses':losses,'errs':errs,'txr':txr,'tail':t[-600:]}))\n"
             "print('EL')\n"
         )
-        rc_lg = subprocess.run(c_ssh + [_hop_wrap(w_idx, w_ip, wport, f"python3 -B - {shlex.quote(c_run + '/logs/node0.log')}")], input=log_grab_py, capture_output=True, text=True, timeout=30, creationflags=NO_WIN)
-        rp_lg = subprocess.run(p_ssh + [f"python3 -B - {shlex.quote(p_run + '/logs/node1.log')}"], input=log_grab_py, capture_output=True, text=True, timeout=30, creationflags=NO_WIN)
-        for key_n, proc_r in (("log0", rc_lg), ("log1", rp_lg)):
+        rc_lg = subprocess.run(c_ssh + [_hop_wrap(w_idx, w_ip, wport, f"python3 -B - {shlex.quote(c_run + f'/logs/node{c_nr}.log')}")], input=log_grab_py, capture_output=True, text=True, timeout=30, creationflags=NO_WIN)
+        rp_lg = subprocess.run(p_ssh + [f"python3 -B - {shlex.quote(p_run + f'/logs/node{p_nr}.log')}"], input=log_grab_py, capture_output=True, text=True, timeout=30, creationflags=NO_WIN)
+        for key_n, proc_r in (("log_cluster", rc_lg), ("log_peer", rp_lg)):
             so = (proc_r.stdout or "").replace("\r", "")
             res[key_n] = json.loads(so.split("BL\n", 1)[1].split("EL", 1)[0].strip()) if "BL\n" in so and "EL" in so else {"rc": proc_r.returncode, "err": _clean(proc_r.stderr, 200)}
 
-        # 6. If both succeeded, pull peer capture/rank8..15 to cluster, merge, and analyze 16P
-        if out_nodes.get("0", {}).get("rc") == 0 and out_nodes.get("1", {}).get("rc") == 0:
+        # 6. If both succeeded, pull peer capture to cluster, merge, and analyze 16P
+        if out_nodes.get("cluster", {}).get("rc") == 0 and out_nodes.get("peer", {}).get("rc") == 0:
             cap_port = xfer_port + 2
             merged_dir = f"{c_run}/capture"
             ps_holder = {}
@@ -692,8 +723,8 @@ def main() -> int:
         sys.stdout.write(json.dumps(res, ensure_ascii=True, separators=(",", ":")) + "\n")
         return 0
     except Exception as exc:
-        sys.stderr.write(json.dumps({"error": type(exc).__name__, "detail": _clean(exc, 300)}) + "\n")
-        return 1
+        sys.stdout.write(json.dumps({"error": type(exc).__name__, "detail": _clean(exc, 300)}) + "\n")
+        return 0
 
 
 if __name__ == "__main__":
