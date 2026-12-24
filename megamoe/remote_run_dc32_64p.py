@@ -8,6 +8,7 @@
    to keep the ModelArts job alive.
 """
 
+import base64
 import concurrent.futures
 import datetime
 import json
@@ -21,7 +22,6 @@ BUILD_DIR = REPO_DIR + "/.build/pooled_full5"
 TILEXR_LIB = "/mnt/sfsturbo/tilexr/workspaces/admin/installs/tilexr-rx64p/lib64"
 RUNS_ROOT = "/mnt/sfsturbo/tilexr/workspaces/admin/runs"
 TRAIN_DIR = "/home/ma-user/modelarts/user-job-dir/clock/synthetic-training-20261221T022447Z"
-TRAIN_PY = TRAIN_DIR + "/train.py"
 
 ALL_WORKERS = [f"ma-w{i}" for i in range(16)]
 # Front 64P's first 32P (ma-w0..3) + Back 64P's first 32P (ma-w8..11) = 64P cross-chassis
@@ -37,6 +37,32 @@ TARGET_NODES = [
 ]
 MASTER_ADDR = "10.129.111.86"
 
+# Clean multi-line NPU checker encoded via base64 so SSH quoting can NEVER break syntax
+NPU_CHECK_PY = r'''
+import json, re, subprocess
+out = subprocess.run(["npu-smi", "info"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, timeout=10).stdout
+in_p = False
+pids = []
+for ln in out.splitlines():
+    if "Process id" in ln:
+        in_p = True
+        continue
+    if not in_p or not ln.startswith("|") or "No running processes" in ln:
+        continue
+    m = re.match(r"^\|\s*\d+\s+\d+\s*\|\s*(\d+)\s*\|", ln)
+    if m:
+        pids.append(int(m.group(1)))
+res = []
+for pid in sorted(set(pids)):
+    try:
+        cmd = open(f"/proc/{pid}/cmdline", "rb").read().replace(b"\x00", b" ").decode("utf-8", "replace").strip()
+    except Exception:
+        cmd = "unknown"
+    res.append({"pid": pid, "is_train": ("train.py" in cmd), "cmd": cmd[:140]})
+print("===NPU===" + json.dumps(res) + "===END===")
+'''
+NPU_CHECK_B64 = base64.b64encode(NPU_CHECK_PY.encode("utf-8")).decode("ascii")
+
 
 def ssh_run(target, cmd, timeout=30):
     try:
@@ -51,28 +77,10 @@ def ssh_run(target, cmd, timeout=30):
 
 
 def check_worker_npu(target):
-    # Returns dict: {target, ok, pids: [{pid, is_train, cmd}]}
-    py_one = (
-        "python3 -c \""
-        "import json,os,re,subprocess;"
-        "out=subprocess.run(['npu-smi','info'],stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,text=True,timeout=10).stdout;"
-        "in_p=False; pids=[];"
-        "for ln in out.splitlines():"
-        "  if 'Process id' in ln: in_p=True; continue;"
-        "  if not in_p or not ln.startswith('|') or 'No running processes' in ln: continue;"
-        "  m=re.match(r'^\\|\\s*\\d+\\s+\\d+\\s*\\|\\s*(\\d+)\\s*\\|', ln);"
-        "  if m: pids.append(int(m.group(1)));"
-        "res=[];"
-        "for pid in sorted(set(pids)):"
-        "  try: cmd=open(f'/proc/{pid}/cmdline','rb').read().replace(b'\\x00',b' ').decode('utf-8','replace').strip();"
-        "  except Exception: cmd='unknown';"
-        "  res.append({'pid':pid,'is_train':('train.py' in cmd),'cmd':cmd[:140]});"
-        "print('===NPU==='+json.dumps(res)+'===END===')"
-        "\""
-    )
-    rc, out, err = ssh_run(target, py_one, timeout=20)
+    cmd = f"echo {NPU_CHECK_B64} | base64 -d | python3 -"
+    rc, out, err = ssh_run(target, cmd, timeout=20)
     if rc != 0 or "===NPU===" not in out:
-        return {"target": target, "ok": False, "rc": rc, "err": (err or out)[-160:], "pids": []}
+        return {"target": target, "ok": False, "rc": rc, "err": (err or out)[-200:], "pids": []}
     seg = out.split("===NPU===", 1)[1].split("===END===", 1)[0]
     try:
         pids = json.loads(seg)
@@ -89,6 +97,7 @@ def check_all_16_workers():
 def wait_until_idle_or_train_only(max_wait_s=1500, poll_s=5):
     t0 = time.time()
     polls = 0
+    consec_fail = 0
     while True:
         polls += 1
         snap = check_all_16_workers()
@@ -112,9 +121,22 @@ def wait_until_idle_or_train_only(max_wait_s=1500, poll_s=5):
                 "waited_s": round(time.time() - t0, 1),
                 "train_workers": train_workers,
             }
+        if failed_workers:
+            consec_fail += 1
+            if consec_fail >= 3:
+                return {
+                    "ready": False,
+                    "reason": "probe_failed_3x",
+                    "polls": polls,
+                    "waited_s": round(time.time() - t0, 1),
+                    "failed_workers": failed_workers[:8],
+                }
+        else:
+            consec_fail = 0
         if time.time() - t0 >= max_wait_s:
             return {
                 "ready": False,
+                "reason": "poll_timeout",
                 "polls": polls,
                 "waited_s": round(time.time() - t0, 1),
                 "non_train_busy": non_train_busy[:16],
@@ -143,7 +165,6 @@ def cleanup_full5_on_targets():
 
 
 def relaunch_train_keepalive():
-    # Launch train.py 0..7 3600 on worker-0 (and any other worker where train.py exists & NPUs idle)
     launch_cmd = rf'''
 set -e
 TRAIN_DIR="{TRAIN_DIR}"
@@ -173,7 +194,6 @@ sleep 4
 ALIVE=$(pgrep -fc "train.py" || echo 0)
 echo "===KA===OK py=$PYBIN alive=$ALIVE pids=$PIDS===END==="
 '''
-    # Launch on worker-0 (where original startup.json / train.py lived)
     rc, out, err = ssh_run("ma-w0", launch_cmd, timeout=45)
     msg = out
     if "===KA===" in out:
@@ -186,7 +206,6 @@ echo "===KA===OK py=$PYBIN alive=$ALIVE pids=$PIDS===END==="
 def run_64p_phase(run_dir, phase_name, extra_args, master_port, domain, timeout_s=420):
     phase_log_dir = os.path.join(run_dir, phase_name)
     os.makedirs(phase_log_dir, exist_ok=True)
-    # Refresh NFS cache on all 8 target nodes
     refresh_cmd = f"ls '{BUILD_DIR}' '{phase_log_dir}' >/dev/null 2>&1 || true"
     with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
         list(ex.map(lambda pair: ssh_run(pair[0], refresh_cmd, timeout=15), TARGET_NODES))
@@ -229,7 +248,6 @@ def run_64p_phase(run_dir, phase_name, extra_args, master_port, domain, timeout_
     with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
         node_results = list(ex.map(run_one_node, range(8)))
 
-    # Collect key summary lines from node 0's rank_0.log (and any failing rank log)
     key_lines = []
     fail_excerpt = ""
     n0_dir = os.path.join(phase_log_dir, "node_0_ma-w0")
@@ -251,7 +269,6 @@ def run_64p_phase(run_dir, phase_name, extra_args, master_port, domain, timeout_
     if not all_ok:
         for r in node_results:
             if r["rc"] != 0:
-                # Find any rank log with error
                 for root, _, files in os.walk(r["log_dir"]):
                     for fn in sorted(files):
                         if fn.startswith("rank_") and fn.endswith(".log"):
@@ -293,11 +310,10 @@ def main():
     }
 
     try:
-        # Step 1: Wait until all 16 workers are IDLE or train.py only
         wait_info = wait_until_idle_or_train_only(max_wait_s=1500, poll_s=5)
         result["wait"] = wait_info
         if not wait_info["ready"]:
-            result["status"] = "POLL_TIMEOUT"
+            result["status"] = "POLL_TIMEOUT" if wait_info.get("reason") == "poll_timeout" else "PROBE_FAIL"
             print("===BEGIN_RUN_RES===")
             print(json.dumps(result, ensure_ascii=False))
             print("===END_RUN_RES===")
@@ -306,7 +322,6 @@ def main():
         if wait_info.get("train_workers"):
             kill_train_on_workers(wait_info["train_workers"])
 
-        # Step 2: Run 1 — 10 warmup + 20 timed non-profiled rounds (+ verify 1)
         r1 = run_64p_phase(
             run_dir, "run1_bench_w10_i20",
             "--verify 1 --profile 0 --warmup 10 --iterations 30",
@@ -314,7 +329,6 @@ def main():
         )
         result["run1_bench"] = r1
 
-        # Step 3: Run 2 — 10 warmup + 1 profiled trace round
         if r1["ok"]:
             prof_dir = os.path.join(run_dir, "profile")
             os.makedirs(prof_dir, exist_ok=True)
@@ -325,7 +339,6 @@ def main():
             )
             result["run2_trace"] = r2
 
-            # List generated profile/trace files and read cluster summary text if present
             tfiles = []
             prof_summary_text = ""
             for root, _, files in os.walk(prof_dir):
