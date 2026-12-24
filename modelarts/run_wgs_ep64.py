@@ -23,7 +23,7 @@ if str(SCRIPT_DIR) not in sys.path:
 import modelarts_workers as mw
 
 MAX_STDOUT_BYTES = 55 * 1024
-HARNESS_FILES = ("wgs_ep64_bench.asc", "wgs_ep64_profiled.asc", "wgs_ep64_host.cpp")
+HARNESS_FILES = ("wgs_paced_expander.hpp", "wgs_ep64_bench.asc", "wgs_ep64_profiled.asc", "wgs_ep64_host.cpp")
 EXCLUDE_DIRS = {".git", "build", "dist", "__pycache__", ".pytest_cache", ".mypy_cache"}
 CN_TZ = dt.timezone(dt.timedelta(hours=8))
 
@@ -180,13 +180,20 @@ def main() -> int:
                 ns = int(rc.get("ns", 16))
                 opt = int(rc.get("gmm_opt", 737))
                 pmod = str(rc.get("profile_modes", "both"))
+                w_slot_gap_us = int(rc.get("w_slot_gap_us", 0))
+                w_nblock_gap_us = int(rc.get("w_nblock_gap_us", 0))
                 if pm not in valid_pms:
                     return _fail(f"Invalid pool_map in case: {pm!r}")
                 if pmod not in valid_prof_modes:
                     return _fail(f"Invalid profile_modes in case: {pmod!r}")
                 if not (0 <= ng <= 32 and 0 <= nw <= 16 and 0 <= ns <= 16 and (ng + nw + ns) > 0):
                     return _fail(f"Invalid pool sizes in case: ng={ng}, nw={nw}, ns={ns}")
-                cases.append({"pool_map": pm, "ng": ng, "nw": nw, "ns": ns, "gmm_opt": opt, "profile_modes": pmod})
+                if not (0 <= w_slot_gap_us <= 255 and 0 <= w_nblock_gap_us <= 255 and 0 <= opt < 65536):
+                    return _fail(f"Invalid gap/opt in case: opt={opt}, sg={w_slot_gap_us}, ng={w_nblock_gap_us}")
+                cases.append({
+                    "pool_map": pm, "ng": ng, "nw": nw, "ns": ns, "gmm_opt": opt,
+                    "profile_modes": pmod, "w_slot_gap_us": w_slot_gap_us, "w_nblock_gap_us": w_nblock_gap_us,
+                })
             if not cases:
                 return _fail("Empty cases list")
         else:
@@ -208,7 +215,10 @@ def main() -> int:
                 return _fail(f"Invalid pool sizes: ng={ng}, nw={nw}, ns={ns}")
             for pm in pool_maps:
                 for opt in gmm_opts:
-                    cases.append({"pool_map": pm, "ng": ng, "nw": nw, "ns": ns, "gmm_opt": opt, "profile_modes": pmod})
+                    cases.append({
+                        "pool_map": pm, "ng": ng, "nw": nw, "ns": ns, "gmm_opt": opt,
+                        "profile_modes": pmod, "w_slot_gap_us": 0, "w_nblock_gap_us": 0,
+                    })
         report_tag = mw.validate_safe_token(str(params.get("report_tag", "wgs_ep64")), "report tag")
         skip_repo_upload = bool(params.get("skip_repo_upload", False))
         rebuild_kernels = bool(params.get("rebuild_kernels", False))
@@ -281,7 +291,10 @@ print("__MA_JSON__" + json.dumps({{
         # Step C: compile, verify, benchmark (Hot/Cold L2), and run fine-grained profiling on idle NPU
         case_cmds = []
         for idx, c in enumerate(cases):
-            tag = f"{c['pool_map']}_g{c['ng']}w{c['nw']}s{c['ns']}_opt{c['gmm_opt']}"
+            tag = (
+                f"{c['pool_map']}_g{c['ng']}w{c['nw']}s{c['ns']}"
+                f"_opt{c['gmm_opt']}_sg{c['w_slot_gap_us']}_ng{c['w_nblock_gap_us']}"
+            )
             case_cmds.append(
                 f'echo "STAGE=run_{idx}_{tag}" >&2\n'
                 f'"$BUILD/wgs_ep64_host" \\\n'
@@ -292,6 +305,7 @@ print("__MA_JSON__" + json.dumps({{
                 f'  --hidden 5120 --intermediate 2304 --block-slots 76 \\\n'
                 f'  --ng {c["ng"]} --nw {c["nw"]} --ns {c["ns"]} \\\n'
                 f'  --pool-map {shlex.quote(c["pool_map"])} --gmm-opt {c["gmm_opt"]} \\\n'
+                f'  --w-slot-gap-us {c["w_slot_gap_us"]} --w-nblock-gap-us {c["w_nblock_gap_us"]} \\\n'
                 f'  --profile-modes {shlex.quote(c["profile_modes"])} \\\n'
                 f'  --warmup 10 --iters 30 --verify 1 \\\n'
                 f'  --profile-dir "$RESULTS" >> "$REPORT"'
@@ -337,7 +351,7 @@ if [ "{1 if rebuild_kernels else 0}" = "1" ] || [ ! -f "$BUILD/wgs_ep64_bench.o"
     -mllvm -enable-hiipu-vf-loop-unroll \
     -mllvm -cce-aicore-dcpreload-args=false \
     -Wno-deprecated-declarations -std=c++20 \
-    -I"$REPO/deep_gemm/include" -I"$REPO/tests/megamoe_pooled" \
+    -I"$BUILD" -I"$REPO/deep_gemm/include" -I"$REPO/tests/megamoe_pooled" \
     -I"$ASCEND_HOME_PATH/aarch64-linux/asc/include/adv_api" \
     -c "$BUILD/wgs_ep64_bench.asc" -o "$BUILD/wgs_ep64_bench.rel.o"
   "$ASCEND_HOME_PATH/bin/ld.lld" -m aicorelinux -Ttext 0 --no-mmap-output-file \
@@ -353,7 +367,7 @@ if [ "{1 if rebuild_kernels else 0}" = "1" ] || [ ! -f "$BUILD/wgs_ep64_profiled
     -mllvm -enable-hiipu-vf-loop-unroll \
     -mllvm -cce-aicore-dcpreload-args=false \
     -Wno-deprecated-declarations -std=c++20 \
-    -I"$REPO/deep_gemm/include" -I"$REPO/tests/megamoe_pooled" \
+    -I"$BUILD" -I"$REPO/deep_gemm/include" -I"$REPO/tests/megamoe_pooled" \
     -I"$ASCEND_HOME_PATH/aarch64-linux/asc/include/adv_api" \
     -c "$BUILD/wgs_ep64_profiled.asc" -o "$BUILD/wgs_ep64_profiled.rel.o"
   "$ASCEND_HOME_PATH/bin/ld.lld" -m aicorelinux -Ttext 0 --no-mmap-output-file \

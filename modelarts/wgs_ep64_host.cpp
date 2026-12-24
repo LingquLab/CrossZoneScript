@@ -81,6 +81,8 @@ struct Options {
     uint32_t nw = 16u;
     uint32_t ns = 16u;
     uint32_t gmm_opt = 737u;
+    uint32_t w_slot_gap_us = 0u;
+    uint32_t w_nblock_gap_us = 0u;
     std::string pool_map = "paired";
     std::string profile_modes = "both";
     int warmup = 10;
@@ -150,6 +152,8 @@ Options parse_args(int argc, char** argv) {
         else if (k == "--nw") o.nw = parse_u32(need());
         else if (k == "--ns") o.ns = parse_u32(need());
         else if (k == "--gmm-opt") o.gmm_opt = parse_u32(need());
+        else if (k == "--w-slot-gap-us") o.w_slot_gap_us = parse_u32(need());
+        else if (k == "--w-nblock-gap-us") o.w_nblock_gap_us = parse_u32(need());
         else if (k == "--pool-map") o.pool_map = need();
         else if (k == "--profile-modes") o.profile_modes = need();
         else if (k == "--warmup") o.warmup = std::atoi(need());
@@ -177,6 +181,9 @@ Options parse_args(int argc, char** argv) {
     if ((o.ng == 0u && o.nw == 0u && o.ns == 0u) ||
         o.ng > kMaxAICores || o.nw > 16u || o.ns > 16u) {
         throw std::invalid_argument("invalid pool sizes (ng<=32, nw<=16, ns<=16, sum>0)");
+    }
+    if (o.gmm_opt >= 65536u || o.w_slot_gap_us > 255u || o.w_nblock_gap_us > 255u) {
+        throw std::invalid_argument("invalid pacing/opt range (gmm_opt<65536, w_gap<=255)");
     }
     if (o.warmup < 0 || o.iters <= 0) {
         throw std::invalid_argument("invalid warmup/iters");
@@ -746,7 +753,9 @@ struct DeviceContext {
         host_cfg.output_is_fp32 = 0u;
         host_cfg.gmm_deferred_fix_publish = (o.gmm_opt & 1u) ? 1u : 0u;
         host_cfg.gmm_dynamic_l2_evict = (o.gmm_opt & 2u) ? 1u : 0u;
-        host_cfg.reserved = o.gmm_opt & ~3u;
+        host_cfg.reserved = (o.gmm_opt & ~3u) |
+                            ((o.w_slot_gap_us & 0xffu) << 16u) |
+                            ((o.w_nblock_gap_us & 0xffu) << 24u);
 
         dev_cfg = host_cfg;
         dev_cfg.workspace_base = reinterpret_cast<uint64_t>(d_ws);
@@ -1528,9 +1537,10 @@ int main(int argc, char** argv) {
 
     const std::string mod_tag = active_module_tag(o);
     const uint32_t sw_n = sw_worker_count(o);
-    std::printf("=== WGS EP64 TEST mod=%s pool_map=%s opt=%u tokens=%u E=%u R=%u (L=%u) P=%u F=%u H=%u I=%u B=%u "
+    std::printf("=== WGS EP64 TEST mod=%s pool_map=%s opt=%u w_slot_gap=%u w_nblock_gap=%u tokens=%u E=%u R=%u (L=%u) P=%u F=%u H=%u I=%u B=%u "
                 "cores=(%uG+%uW+%uS) ext_disp=%u sw=%u warmup=%d iters=%d device=%d ===\n",
-                mod_tag.c_str(), o.pool_map.c_str(), o.gmm_opt, o.tokens, o.experts, o.ranks,
+                mod_tag.c_str(), o.pool_map.c_str(), o.gmm_opt, o.w_slot_gap_us, o.w_nblock_gap_us,
+                o.tokens, o.experts, o.ranks,
                 o.experts / o.ranks, o.topk, o.shared, o.hidden, o.intermediate, o.block_slots,
                 o.ng, o.nw, o.ns, static_cast<unsigned>(has_ext_disp(o)), sw_n,
                 o.warmup, o.iters, o.device);
@@ -1609,8 +1619,9 @@ int main(int argc, char** argv) {
             ctx.verify_completion(7u, o);
             const double mean = std::accumulate(samples.begin(), samples.end(), 0.0) /
                                 static_cast<double>(samples.size());
-            std::printf("WGS_BENCH mod=%s pool_map=%s opt=%u mode=%s mean_us=%.2f p50_us=%.2f p95_us=%.2f min_us=%.2f max_us=%.2f\n",
-                        mod_tag.c_str(), o.pool_map.c_str(), o.gmm_opt, cold_l2 ? "ColdL2" : "HotL2",
+            std::printf("WGS_BENCH mod=%s pool_map=%s opt=%u w_slot_gap=%u w_nblock_gap=%u mode=%s mean_us=%.2f p50_us=%.2f p95_us=%.2f min_us=%.2f max_us=%.2f\n",
+                        mod_tag.c_str(), o.pool_map.c_str(), o.gmm_opt, o.w_slot_gap_us, o.w_nblock_gap_us,
+                        cold_l2 ? "ColdL2" : "HotL2",
                         mean, percentile(samples, 0.5), percentile(samples, 0.95),
                         percentile(samples, 0.0), percentile(samples, 1.0));
             ACL_CHECK(aclrtDestroyEvent(ev0));
@@ -1696,20 +1707,30 @@ int main(int argc, char** argv) {
             for (char& ch : mod_upper) {
                 if (ch >= 'a' && ch <= 'z') ch = static_cast<char>(ch - 'a' + 'A');
             }
-            std::snprintf(label, sizeof(label), "%s(%s) opt=%u %s",
-                          mod_upper.c_str(), o.pool_map.c_str(), o.gmm_opt, mode);
+            std::string gap_lbl;
+            std::string gap_tag;
+            if (o.w_slot_gap_us > 0u) {
+                gap_lbl += ",sg=" + std::to_string(o.w_slot_gap_us) + "us";
+                gap_tag += "_sg" + std::to_string(o.w_slot_gap_us);
+            }
+            if (o.w_nblock_gap_us > 0u) {
+                gap_lbl += ",ng=" + std::to_string(o.w_nblock_gap_us) + "us";
+                gap_tag += "_ng" + std::to_string(o.w_nblock_gap_us);
+            }
+            std::snprintf(label, sizeof(label), "%s(%s%s) opt=%u %s",
+                          mod_upper.c_str(), o.pool_map.c_str(), gap_lbl.c_str(), o.gmm_opt, mode);
             full5_profile::print_single_rank_profile(summary, label, stdout);
             print_fine_grained_breakdown(o, ctx.host_cfg, *h_prof, mode);
 
             if (!o.profile_dir.empty()) {
                 std::string pfx;
                 std::string tpfx;
-                if (o.pool_map == "paired" && mod_tag == "wgs") {
+                if (o.pool_map == "paired" && mod_tag == "wgs" && gap_tag.empty()) {
                     pfx = "_opt";
                     tpfx = "_wgs_opt";
                 } else {
                     const std::string tag = sanitize_tag(o.pool_map);
-                    const std::string base = "_" + mod_tag + "_" + tag + "_opt";
+                    const std::string base = "_" + mod_tag + "_" + tag + gap_tag + "_opt";
                     pfx = base;
                     tpfx = base;
                 }
@@ -1728,7 +1749,7 @@ int main(int argc, char** argv) {
     ACL_CHECK(aclrtDestroyStream(stream));
     ACL_CHECK(aclrtResetDevice(o.device));
     ACL_CHECK(aclFinalize());
-    std::printf("WGS_DONE mod=%s pool_map=%s opt=%u status=PASS\n",
-                mod_tag.c_str(), o.pool_map.c_str(), o.gmm_opt);
+    std::printf("WGS_DONE mod=%s pool_map=%s opt=%u w_slot_gap=%u w_nblock_gap=%u status=PASS\n",
+                mod_tag.c_str(), o.pool_map.c_str(), o.gmm_opt, o.w_slot_gap_us, o.w_nblock_gap_us);
     return 0;
 }
