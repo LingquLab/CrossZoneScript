@@ -443,9 +443,27 @@ def main(config,gate_source):
         cases=[]
         for q in sorted(P.iterdir()):
             if not q.is_dir():continue
-            cases.append(dict(case=q.name,capture=load(q/'capture.receipt.json') if (q/'capture.receipt.json').exists() else None,
+            item=dict(case=q.name,capture=load(q/'capture.receipt.json') if (q/'capture.receipt.json').exists() else None,
                 validated=(q/'PROFILED_APPLICATION_VALIDATED.json').exists(),
-                attribution=(q/'HARDWARE_ATTRIBUTION_AUDIT.json').exists()))
+                attribution=(q/'HARDWARE_ATTRIBUTION_AUDIT.json').exists())
+            if item['capture'] and item['capture']['exit_code']==0:
+                try:
+                    c=load(q/'capture.command.json')['configuration'];validate_app(q,c)
+                    item['app_validation']='PASS'
+                    if not item['attribution']:
+                        analyze(q);attribution(q,emit=False);item['attribution_audit']='PASS'
+                except Exception:item['validation_or_attribution_error']=traceback.format_exc(limit=3)
+                if not item['validated'] or not item['attribution']:
+                    item['export_receipts']=[load(f) for f in sorted(q.glob('export-*.receipt.json'))]
+                    item['bounded_capture_tail']=(q/'capture.stdout.log').read_text(errors='replace').splitlines()[-5:]
+                    schema=q/'EXPORT_SCHEMA_AND_CANDIDATES.json'
+                    if schema.exists():
+                        for d in load(schema)['sqlite_tables']:
+                            if d['path'].endswith('ai_core_op_summary.db'):
+                                db=sqlite3.connect('file:'+str(q/d['path'])+'?mode=ro',uri=True);db.row_factory=sqlite3.Row
+                                item['kernel_metadata']=[dict(r) for r in db.execute('SELECT * FROM ge_summary')]
+                                db.close()
+            cases.append(item)
         print(json.dumps(dict(read_only=True,no_device_work_launched=True,live=live(),generic_validation=rows,cases=cases,
             wait_state=load(P/'wait-state.json') if (P/'wait-state.json').exists() else None)),flush=True)
         return
