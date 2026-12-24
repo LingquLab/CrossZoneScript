@@ -101,12 +101,54 @@ def validate_rr(q,c):
     a['raw_samples_revalidated']=True
     return a
 
-def validate_app(q,c):
+def validate_app(q,c,prefix='app',logname='capture.stdout.log',persist=True):
     if c['kind']=='rr32':return validate_rr(q,c)
-    # The retained generic Host's schema is inspected before non-pilot cases.
-    a=load(q/'app.result.json')
-    assert a.get('correct') is True,'Generic Host correctness not confirmed'
-    assert a.get('mismatches',0)==0
+    records=[]
+    for line in (q/logname).read_text(errors='replace').splitlines():
+        try:r=json.loads(line)
+        except ValueError:continue
+        if isinstance(r,dict):records.append(r)
+    results=[r for r in records if r.get('direction')=='HBM_TO_HBM']
+    assert len(results)==1,'Ambiguous generic Host summary'
+    a=results[0];n=c['channels'];count=c['count'];batches=(count+126)//127;sqes=count+batches
+    expected=dict(device=1,cores_and_channels=n,actual_AIV=c['workers'],initialized_channels=48,
+        requests_per_channel=count,total_requests=n*count,bytes=c['bytes'],
+        stride=32768 if c['bytes']==4096 else 4096,mode=1,batch_total_sqes=128,
+        batch_data_capacity=127,window=2,warm_workers=1,warm_use_range=0,
+        expected_total_sqes=n*sqes,expected_doorbells=n*batches,mismatched_payload_or_guard_bytes=0)
+    assert all(a[k]==v for k,v in expected.items()),'Generic workload mismatch'
+    for k in ('warm_full_coverage_no_overlap','prewarm_queue_workspace_unchanged',
+        'unique_destination_per_request','scratch_zero_initialized','reserved_all_zero',
+        'request_array_unchanged','correct'):assert a[k] is True,k
+    resources=[r for r in records if r.get('resource_query') is True]
+    assert len(resources)==1
+    resource=resources[0]
+    assert resource['vector_core_query_rc']==resource['vector_limit_query_rc']==0
+    assert resource['requested_AIV']==n<=min(resource['vector_cores'],resource['vector_core_limit'])
+    queues=[r for r in records if 'queue_channel' in r]
+    assert len(queues)==n
+    raw=(q/(prefix+'.raw')).read_bytes();assert len(raw)==n*128
+    samples=list(struct.iter_unpack('<16Q',raw));starts=[];ends=[]
+    for i,(r,z) in enumerate(zip(samples,queues)):
+        assert r[0]==i and r[1]==r[4]==r[9]==0 and r[2]<r[3] and r[2]>0
+        assert r[10]==count and not any(r[11:])
+        assert z['queue_channel']==i and z['tail_contract_correct'] is True
+        assert z['depth']==r[5]==2049 and z['sq_base_mod4096']==0
+        assert z['initial_tail']==r[6] and z['expected_sqes']==sqes
+        tail=(r[6]+sqes)%r[5]
+        assert z['final_tail']==z['final_head']==r[7]==r[8]==tail
+        assert z['final_outstanding']==0
+        starts.append(r[2]);ends.append(r[3])
+    assert a['global_ticks']==max(ends)-min(starts)
+    warm_raw=(q/(prefix+'.warm.raw')).read_bytes();assert len(warm_raw)==128
+    w=struct.unpack('<16Q',warm_raw)
+    assert w[0]==0 and 0<w[1]<w[2] and w[3]==w[6]==n and w[4]==w[5]==0 and not any(w[7:])
+    assert a['prewarm_global_ticks']==w[2]-w[1]
+    for k in ('warm_event_ms','bench_event_ms','inclusive_event_ms'):assert math.isfinite(a[k]) and a[k]>0
+    a.update(resource=resource,queues=queues,raw_samples_revalidated=True,
+        summary_origin='Single Host JSON stdout record; independently checked against raw and queue records',
+        stdout_sha256=sha(q/logname))
+    if persist:save(q/'app.result.json',a)
     return a
 
 def analyze(q):
@@ -229,8 +271,11 @@ def attribution(q,emit=True):
     dbfile=next(q/x['path'] for x in schema['sqlite_tables'] if x['path'].endswith('ai_core_op_summary.db'))
     db=sqlite3.connect('file:'+str(dbfile)+'?mode=ro',uri=True);db.row_factory=sqlite3.Row
     metadata=[dict(r) for r in db.execute('SELECT * FROM ge_summary')]
-    main=next(x for x in metadata if x['op_name']=='rr32_main')
-    warm=next(x for x in metadata if x['op_name']=='rr32_warm')
+    kernels=[x for x in metadata if x['task_type']=='AI_VECTOR_CORE']
+    mains=[x for x in kernels if 'warm' not in x['op_name'].lower()]
+    warms=[x for x in kernels if 'warm' in x['op_name'].lower()]
+    assert len(mains)==len(warms)==1,'Ambiguous kernel metadata'
+    main=mains[0];warm=warms[0]
     def metric(task):
         rows=[dict(r) for r in db.execute('SELECT * FROM ai_core_metrics WHERE task_id=? AND stream_id=?',
             (task['task_id'],task['stream_id']))]
@@ -241,7 +286,7 @@ def attribution(q,emit=True):
         (main['task_id'],main['stream_id']))];db.close()
     tracefile=next(q/x['path'] for x in schema['timelines'] if '/msprof_' in x['path'])
     data=load(tracefile);events=data.get('traceEvents',[]) if isinstance(data,dict) else data
-    warm_event=next(x for x in events if x.get('name')=='rr32_warm' and x.get('ph')=='X')
+    warm_event=next(x for x in events if x.get('name')==warm['op_name'] and x.get('ph')=='X')
     assert math.isclose((warm_pmu['end_time']-warm_pmu['start_time'])/1000,warm_pmu['aiv_total_time'],rel_tol=1e-5)
     offset=float(warm_event['ts'])-warm_pmu['start_time']/1000
     start=offset+pmu['start_time']/1000;end=offset+pmu['end_time']/1000
@@ -255,6 +300,7 @@ def attribution(q,emit=True):
         else:merged[-1][1]=max(merged[-1][1],b)
     coverage=sum(b-a for a,b in merged)
     args=sorted({k for event in selected for k in event.get('args',{})})
+    expected_sqes=load(q/'app.result.json')['expected_total_sqes']
     a=dict(read_only=True,no_device_work_launched=True,metadata_main=main,main_pmu=pmu,
         main_hardware_task_time=main_task,
         aiv_hardware_activity_percent={k:100*pmu[k] for k in ('aiv_scalar_ratio','aiv_mte2_ratio','aiv_mte3_ratio','aiv_vec_ratio')},
@@ -264,7 +310,7 @@ def attribution(q,emit=True):
             mapping='Device PMU ns shifted by matching warm-task timeline; main HWTS event is missing',
             exact_main_hwts_boundary_observed=False),
         sdma=dict(total_visible_events=len(sdma),visible_events_in_estimated_main=len(selected),
-            expected_sqe_count=51616,visible_to_expected_count_ratio=len(selected)/51616,
+            expected_sqe_count=expected_sqes,visible_to_expected_count_ratio=len(selected)/expected_sqes,
             min_duration_us=min(durations) if durations else None,
             median_duration_us=statistics.median(durations) if durations else None,
             p95_duration_us=durations[int(.95*(len(durations)-1))] if durations else None,
@@ -382,6 +428,13 @@ def main(config,gate_source):
     if config['phase']=='P1_attribution':
         attribution(P/'a32-r1-collect-v2');return
     if config.get('generic_schema'):generic_schema()
+    if config.get('legacy_preflight'):
+        for name,pattern in (('c8ch','c8-n2540-m1-w2-b512*.command.json'),
+            ('d4k','c32-n6250-m1-w2-b4096*.command.json')):
+            c=CASES[name];d=ROOT/c['directory'];receipt=next(iter(sorted(d.glob(pattern))))
+            prefix=receipt.name[:-len('.command.json')]
+            validate_app(d,c,prefix,prefix+'.log',persist=False)
+        print(json.dumps(dict(generic_validator_legacy_preflight='PASS',read_only=True)),flush=True)
     if config['phase']=='P1_hardware_inspect':
         hardware_inspect(P/'a32-r1-collect-v2');return
     if config['phase']=='P1_inspect':
@@ -453,7 +506,7 @@ def main(config,gate_source):
         app,data=run_case(tag,c,ns['inventory'])
         if app is None:return
         if config.get('compact'):
-            audit=attribution(P/tag,emit=False) if c['kind']=='rr32' else None
+            audit=attribution(P/tag,emit=False)
             print(json.dumps(dict(case_complete=tag,profiled_application_correct=True,
                 hardware_activity=audit['aiv_hardware_activity_percent'] if audit else None,
                 sdma=audit['sdma'] if audit else None,main_pmu_us=audit['main_pmu']['aiv_total_time'] if audit else None,
