@@ -390,6 +390,52 @@ def run_commit(args, ma_script):
                 except Exception as exc:
                     results[f"pipe_utilization_{r_key}"] = {"parse_error": str(exc), "raw": str(pd)[:400]}
 
+                if mode == "d7":
+                    ndirs = [posixpath.dirname(r) for r in reports]
+                    eff_sw = send_workers if send_workers > 0 else 8
+                    d7_code = (
+                        "import collections, json, pathlib, statistics\n"
+                        f"ndirs = {ndirs!r}\n"
+                        f"sw = {eff_sw}\n"
+                        "grps = {'s0': collections.defaultdict(list), 's1_7': collections.defaultdict(list), 'r_ded': collections.defaultdict(list)}\n"
+                        "nrecs = 0\n"
+                        "for nd in ndirs:\n"
+                        "  for lf in sorted((pathlib.Path(nd) / 'd7').glob('*/rank_*.log')):\n"
+                        "    for line in lf.read_text(errors='replace').splitlines():\n"
+                        "      if not line.startswith('COMBINE_TRACE '):\n"
+                        "        continue\n"
+                        "      rec = json.loads(line.split(' ', 1)[1])\n"
+                        "      if rec.get('epoch', 0) <= 3:\n"
+                        "        continue\n"
+                        "      nrecs += 1\n"
+                        "      w = rec['worker']\n"
+                        "      g = grps['s0'] if w == 0 else (grps['s1_7'] if w < sw else grps['r_ded'])\n"
+                        "      t = rec['ticks']\n"
+                        "      t0 = t[0]\n"
+                        "      for nm, idx in (('init',1),('first_send',2),('data_done',3),('notify_done',4),('first_reduce',5),('reduce_done',6),('c_end',7),('exit',8)):\n"
+                        "        if t[idx]:\n"
+                        "          g[nm + '_us'].append((t[idx] - t0) / 1000.0)\n"
+                        "      if t[3] and t[1]: g['send_data_us'].append((t[3] - t[1]) / 1000.0)\n"
+                        "      if t[4] and t[3]: g['notify_us'].append((t[4] - t[3]) / 1000.0)\n"
+                        "      if t[6] and t[5]: g['reduce_active_us'].append((t[6] - t[5]) / 1000.0)\n"
+                        "      g['reduce_tokens'].append(float(rec.get('reduce_tokens', 0)))\n"
+                        "def summ(d):\n"
+                        "  out = {}\n"
+                        "  for k, v in sorted(d.items()):\n"
+                        "    if not v: continue\n"
+                        "    vs = sorted(v)\n"
+                        "    p95 = vs[min(len(vs)-1, int(0.95 * (len(vs)-1)))]\n"
+                        "    out[k] = {'p50': round(statistics.median(vs), 3), 'p95': round(p95, 3), 'max': round(vs[-1], 3)}\n"
+                        "  return out\n"
+                        "print(json.dumps({'formal_records': nrecs, 's0': summ(grps['s0']), 's1_7': summ(grps['s1_7']), 'r_ded': summ(grps['r_ded'])}))\n"
+                    )
+                    d7b64 = base64.b64encode(d7_code.encode("utf-8")).decode("ascii")
+                    _, d7d = ma_exec(ma_script, job_file, lead_worker, f"echo {d7b64} | base64 -d | python3 -", timeout=60)
+                    try:
+                        results[f"d7_stages_{r_key}"] = json.loads(d7d["workers"][0]["stdout"].strip())
+                    except Exception as exc:
+                        results[f"d7_stages_{r_key}"] = {"parse_error": str(exc), "raw": str(d7d)[:400]}
+
                 if mode == "full":
                     ndirs = [posixpath.dirname(r) for r in reports]
                     eff_sw = send_workers if send_workers > 0 else 8
