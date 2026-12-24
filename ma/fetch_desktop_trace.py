@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
-"""Read cleaned T1024_rank0000_trace_c1_best_wqe1_f5e6365.json from green Desktop,
-return gzip+base64 plus exact per-expert block timeline summary."""
+"""Read a cleaned trace JSON from green Desktop and return gzip+base64."""
 
 from __future__ import annotations
 
@@ -8,10 +7,14 @@ import base64
 import gzip
 import json
 from pathlib import Path
+import sys
 
 
 def main() -> int:
-    p = Path.home() / "Desktop" / "T1024_rank0000_trace_c1_best_wqe1_f5e6365.json"
+    name = "T1024_rank0000_trace_rx2_decoup_c32_r4_05bbb25.json"
+    if len(sys.argv) > 1 and sys.argv[1]:
+        name = sys.argv[1]
+    p = Path.home() / "Desktop" / name
     if not p.is_file():
         print(json.dumps({"ok": False, "err": f"not found: {p}"}))
         return 0
