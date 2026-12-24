@@ -357,7 +357,7 @@ def main() -> int:
 
     poll_count = 1
     t_poll0 = time.monotonic()
-    while (len(sel_g0) < 4 or len(sel_g1) < 4) and (time.monotonic() - t_poll0) < 120.0:
+    while (len(sel_g0) < 4 or len(sel_g1) < 4) and (time.monotonic() - t_poll0) < 480.0:
         time.sleep(10.0)
         poll_count += 1
         with ThreadPoolExecutor(max_workers=4) as ex:
@@ -446,6 +446,8 @@ def main() -> int:
             list(ex.map(lambda n: ssh_run(n, key_file, ssh_bin, "pkill -9 -f dispatch_multirank_host >/dev/null 2>&1 || true", 20), nodes))
 
     def relaunch_train_all_idle() -> dict:
+        if not killed_train_nodes:
+            return {"ok": True, "skipped": "no_train_killed"}
         if not train_cfg["script"]:
             return {"ok": True, "skipped": "no_train_script_found"}
         b_rel = base64.b64encode(RELAUNCH_TRAIN_PY.encode("utf-8")).decode("ascii")
