@@ -409,7 +409,7 @@ def run_commit(args, ma_script):
                         "for nd in ndirs:\n"
                         "  for lf in sorted((pathlib.Path(nd) / mode).glob('*/rank_*.log')):\n"
                         "    for line in lf.read_text(errors='replace').splitlines():\n"
-                        "      if not line.startswith('COMBINE_TRACE '):\n"
+                        "      if not line.startswith(('COMBINE_TRACE_LIGHT ', 'COMBINE_D7 ', 'COMBINE_TRACE ')):\n"
                         "        continue\n"
                         "      rec = json.loads(line.split(' ', 1)[1])\n"
                         "      if rec.get('epoch', 0) <= 3:\n"
@@ -425,6 +425,9 @@ def run_commit(args, ma_script):
                         "      if t[3] and t[1]: g['send_data_us'].append((t[3] - t[1]) / 1000.0)\n"
                         "      if t[4] and t[3]: g['notify_us'].append((t[4] - t[3]) / 1000.0)\n"
                         "      if t[6] and t[5]: g['reduce_active_us'].append((t[6] - t[5]) / 1000.0)\n"
+                        "      if t[7] and t[6]: g['reduce_done_to_c_end_us'].append((t[7] - t[6]) / 1000.0)\n"
+                        "      if t[8] and t[7]: g['c_end_to_exit_us'].append((t[8] - t[7]) / 1000.0)\n"
+                        "      if t[8] and t[6]: g['reduce_done_to_exit_us'].append((t[8] - t[6]) / 1000.0)\n"
                         "      g['reduce_tokens'].append(float(rec.get('reduce_tokens', 0)))\n"
                         "def summ(d):\n"
                         "  out = {}\n"
@@ -761,6 +764,71 @@ def main():
         )
         b64 = base64.b64encode(occ_py.encode()).decode()
         rc, d = ma_exec(ma_script, Path(args["job_file"]), args.get("worker") or "worker-8", f"echo {b64} | base64 -d | python3 -", timeout=30)
+        w0 = d["workers"][0] if isinstance(d, dict) and d.get("workers") else d
+        print((w0.get("stdout") or "").strip() if isinstance(w0, dict) else str(w0))
+        return 0 if rc == 0 else 1
+    if action == "parse_light_reports":
+        ndirs = [posixpath.dirname(r) for r in args["reports"]]
+        mode = args.get("mode", "light")
+        eff_sw = int(args.get("send_workers", 8)) or 8
+        parse_code = (
+            "import collections, json, pathlib, statistics\n"
+            f"ndirs = {ndirs!r}\n"
+            f"mode = {mode!r}\n"
+            f"sw = {eff_sw}\n"
+            "grps = {'s0': collections.defaultdict(list), 's1_7': collections.defaultdict(list), 'r_ded': collections.defaultdict(list)}\n"
+            "by_re = collections.defaultdict(lambda: {'s0': [], 's1_7': [], 'r_ded': []})\n"
+            "nrecs = 0\n"
+            "for nd in ndirs:\n"
+            "  for lf in sorted((pathlib.Path(nd) / mode).glob('*/rank_*.log')):\n"
+            "    for line in lf.read_text(errors='replace').splitlines():\n"
+            "      if not line.startswith(('COMBINE_TRACE_LIGHT ', 'COMBINE_D7 ', 'COMBINE_TRACE ')):\n"
+            "        continue\n"
+            "      rec = json.loads(line.split(' ', 1)[1])\n"
+            "      if rec.get('epoch', 0) <= 3:\n"
+            "        continue\n"
+            "      nrecs += 1\n"
+            "      w = rec['worker']\n"
+            "      role = 's0' if w == 0 else ('s1_7' if w < sw else 'r_ded')\n"
+            "      g = grps[role]\n"
+            "      t = rec['ticks']\n"
+            "      t0 = t[0]\n"
+            "      for nm, idx in (('init',1),('first_send',2),('data_done',3),('notify_done',4),('first_reduce',5),('reduce_done',6),('c_end',7),('exit',8)):\n"
+            "        if t[idx]:\n"
+            "          g[nm + '_us'].append((t[idx] - t0) / 1000.0)\n"
+            "      if t[3] and t[1]: g['send_data_us'].append((t[3] - t[1]) / 1000.0)\n"
+            "      if t[4] and t[3]: g['notify_us'].append((t[4] - t[3]) / 1000.0)\n"
+            "      if t[6] and t[5]: g['reduce_active_us'].append((t[6] - t[5]) / 1000.0)\n"
+            "      if t[7] and t[6]: g['reduce_done_to_c_end_us'].append((t[7] - t[6]) / 1000.0)\n"
+            "      if t[8] and t[7]: g['c_end_to_exit_us'].append((t[8] - t[7]) / 1000.0)\n"
+            "      if t[6] and t[3]: g['data_done_to_reduce_done_us'].append((t[6] - t[3]) / 1000.0)\n"
+            "      g['reduce_tokens'].append(float(rec.get('reduce_tokens', 0)))\n"
+            "      by_re[(rec['rank'], rec['epoch'])][role].append(t)\n"
+            "per_rank_epoch = collections.defaultdict(list)\n"
+            "for (rk, ep), roles in by_re.items():\n"
+            "  if not roles['s0'] or not roles['s1_7'] or not roles['r_ded']:\n"
+            "    continue\n"
+            "  t0 = min(t[0] for r in roles.values() for t in r)\n"
+            "  per_rank_epoch['s0_data_done_us'].append((roles['s0'][0][3] - t0) / 1000.0)\n"
+            "  per_rank_epoch['send_max_data_done_us'].append((max(t[3] for t in roles['s0'] + roles['s1_7']) - t0) / 1000.0)\n"
+            "  per_rank_epoch['s1_7_max_reduce_done_us'].append((max(t[6] for t in roles['s1_7'] if t[6]) - t0) / 1000.0)\n"
+            "  per_rank_epoch['r_ded_min_first_reduce_us'].append((min(t[5] for t in roles['r_ded'] if t[5]) - t0) / 1000.0)\n"
+            "  per_rank_epoch['r_ded_max_reduce_done_us'].append((max(t[6] for t in roles['r_ded'] if t[6]) - t0) / 1000.0)\n"
+            "  per_rank_epoch['s0_c_end_us'].append((roles['s0'][0][7] - t0) / 1000.0)\n"
+            "  per_rank_epoch['max_exit_us'].append((max(t[8] for r in roles.values() for t in r) - t0) / 1000.0)\n"
+            "  per_rank_epoch['r_ded_minus_s1_7_done_us'].append((max(t[6] for t in roles['r_ded'] if t[6]) - max(t[6] for t in roles['s1_7'] if t[6])) / 1000.0)\n"
+            "def summ(d):\n"
+            "  out = {}\n"
+            "  for k, v in sorted(d.items()):\n"
+            "    if not v: continue\n"
+            "    vs = sorted(v)\n"
+            "    p95 = vs[min(len(vs)-1, int(0.95 * (len(vs)-1)))]\n"
+            "    out[k] = {'p50': round(statistics.median(vs), 3), 'p95': round(p95, 3), 'max': round(vs[-1], 3)}\n"
+            "  return out\n"
+            "print(json.dumps({'formal_records': nrecs, 'rank_epochs': len(by_re), 's0': summ(grps['s0']), 's1_7': summ(grps['s1_7']), 'r_ded': summ(grps['r_ded']), 'per_rank_epoch': summ(per_rank_epoch)}, indent=2))\n"
+        )
+        pb64 = base64.b64encode(parse_code.encode("utf-8")).decode("ascii")
+        rc, d = ma_exec(ma_script, Path(args["job_file"]), args.get("worker") or "worker-4", f"echo {pb64} | base64 -d | python3 -", timeout=60)
         w0 = d["workers"][0] if isinstance(d, dict) and d.get("workers") else d
         print((w0.get("stdout") or "").strip() if isinstance(w0, dict) else str(w0))
         return 0 if rc == 0 else 1
