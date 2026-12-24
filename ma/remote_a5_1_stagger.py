@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Executed on worker-0 (job 08e534e0 / a5-1): check superpod map, 2-node 1/4/8-card L1 check, and 64P stagger4_drain clos_fullmesh."""
-import base64, concurrent.futures, datetime as dt, glob, json, os, subprocess, sys, time
+import base64, concurrent.futures, datetime as dt, glob, json, os, socket, subprocess, sys, time
 
 USER = "d00943142"
+LOCAL_HOST = socket.gethostname()
 JOB_NAME = "ma-job-08e534e0-0b5b-4112-a70a-ceed43014e2c"
 REPO = "/mnt/sfsturbo/tilexr/workspaces/d00943142/repos/TileXR-dispatch-e3629554"
 INSTALL_DIR = f"{REPO}/install"
@@ -16,7 +17,7 @@ W_BY_NAME = {w["name"]: w for w in ALL_WORKERS}
 
 
 def run_on_node(w, cmd, timeout=420):
-    if w["name"] == "worker-0":
+    if w.get("host") and w["host"] == LOCAL_HOST:
         p = subprocess.run(["bash", "-c", cmd], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout)
     else:
         ssh_cmd = [
@@ -50,19 +51,30 @@ def inspect_superpods():
             continue
         try:
             d = json.load(open(path))
+            for item in (d.get("rank_list") or []):
+                sp = item.get("super_pod_id")
+                if sp is None:
+                    continue
+                for k in ("container_ip", "server_id", "host_ip", "server_ip"):
+                    val = str(item.get(k) or "")
+                    if val in ip_to_w:
+                        sp_map[ip_to_w[val]] = str(sp)
             for sp in (d.get("super_pod_list") or []):
                 sp_id = str(sp.get("super_pod_id"))
                 for s in (sp.get("server_list") or []):
                     sid = str(s.get("server_id") or "")
                     if sid in ip_to_w:
                         sp_map[ip_to_w[sid]] = sp_id
-            for s in (d.get("server_list") or []):
-                sid = str(s.get("server_id") or "")
-                if sid in ip_to_w and "super_pod_id" in s:
-                    sp_map[ip_to_w[sid]] = str(s["super_pod_id"])
         except Exception:
             pass
     return sp_map
+
+
+def resolve_comm_ip(wname):
+    w = W_BY_NAME[wname]
+    rc, so, _ = run_on_node(w, "ip -4 -o addr show dev eth0 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | head -n 1", timeout=15)
+    ip = (so or "").strip()
+    return ip if ip else w["ip"]
 
 
 def prepare_nodes(wnames):
@@ -177,7 +189,7 @@ print("__RESTORE_OK__")
 
 
 def run_batch(wnames, run_root, tag, port, scenario, modes, rbs):
-    comm_ip = W_BY_NAME[wnames[0]]["ip"]
+    comm_ip = resolve_comm_ip(wnames[0])
     bench_args = [
         "--timeout", "240",
         "--scenarios", scenario,
