@@ -213,6 +213,7 @@ source /usr/local/Ascend/ascend-toolkit/set_env.sh
 rm -rf "{OPT_REPO}_stage"
 cp -a "{BASE_REPO}" "{OPT_REPO}_stage"
 cd "{OPT_REPO}_stage"
+python3 -c "import pathlib, re; txt=pathlib.Path('{PATCH_FILE}').read_text(encoding='utf-8'); files=re.findall(r'^\\+\\+\\+ b/(.+)$', txt, re.M); [pathlib.Path(f).write_bytes(pathlib.Path(f).read_bytes().replace(b'\\r\\n', b'\\n')) for f in files if pathlib.Path(f).is_file()]"
 patch -p1 --batch --forward < "{PATCH_FILE}"
 rm -rf "{OPT_REPO}_old"
 [ ! -d "{OPT_REPO}" ] || mv "{OPT_REPO}" "{OPT_REPO}_old"
