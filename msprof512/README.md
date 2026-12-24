@@ -20,3 +20,10 @@ No production code edits, profiler installation, device reset, global tracing
 on busy devices, or changes to other workloads are authorized. Queue the later
 ablation delivery after this collection; report once when the joint archive is
 complete or a source/contract/privilege blocker cannot be resolved locally.
+
+On this installed msprof, `--export=on` selects offline analysis rather than
+application collection. Never combine it with `--application` as a collection
+switch: the tool can reject a nonexistent output directory without launching
+the app. Preserve that receipt, prove no app artifacts exist, collect into a new
+case directory without export, then export the resulting PROF directory offline.
+An export failure after a successful app must not trigger an application replay.

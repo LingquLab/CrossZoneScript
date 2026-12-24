@@ -169,10 +169,11 @@ def run_case(tag,c,inventory):
     if c['kind']=='rr32':argv=[str(d/'host'),str(d/'kernel.bin'),'1',str(c['workers']),prefix]
     else:argv=[str(d/'host'),str(d/'kernel.bin'),str(c['channels']),str(c['count']),'1','2',str(c['bytes']),'128','1','0',prefix]
     helptext=(P/'msprof-help.stdout.log').read_text(errors='replace')
+    (q/'profile').mkdir()
     options=['--application='+shlex.join(argv),'--output='+str(q/'profile'),'--task-time=on','--ai-core=on',
         '--aic-mode=task-based','--aic-metrics=PipeUtilization','--runtime-api=on',
         '--sys-hardware-mem=on','--sys-hardware-mem-freq=100','--sys-devices=1',
-        '--export=on','--summary-format=csv','--type=text']
+        '--type=text']
     assert all(x.split('=',1)[0] in helptext for x in options),'Unsupported profiler option requested'
     command=[str(MSPROF),*options]
     save(q/'capture.command.json',dict(argv=command,application_argv=argv,gate=snapshot,
@@ -193,7 +194,17 @@ def run_case(tag,c,inventory):
     if code:
         save(P/'STOP_CAPTURE.json',dict(case=tag,exit_code=code,app_result_exists=(q/'app.result.json').exists(),later_cases_stopped=True))
         raise RuntimeError('Profiler command failed; inspect retained capture '+tag)
-    app=validate_app(q,c);data=analyze(q)
+    app=validate_app(q,c)
+    profiles=sorted(x for x in (q/'profile').iterdir() if x.is_dir() and x.name.startswith('PROF'))
+    assert profiles,'Application completed but profiler did not create a PROF directory'
+    for index,directory in enumerate(profiles):
+        export=[str(MSPROF),'--export=on','--output='+str(directory),'--summary-format=csv','--type=text']
+        with (q/('export-%d.stdout.log'%index)).open('w') as out,(q/('export-%d.stderr.log'%index)).open('w') as err:
+            result=subprocess.run(export,cwd=q,stdout=out,stderr=err,timeout=240)
+        save(q/('export-%d.receipt.json'%index),dict(argv=export,exit_code=result.returncode,
+            stdout_sha256=sha(q/('export-%d.stdout.log'%index)),stderr_sha256=sha(q/('export-%d.stderr.log'%index))))
+        assert result.returncode==0,'Offline export failed: retain raw capture, do not replay application'
+    data=analyze(q)
     save(q/'PROFILED_APPLICATION_VALIDATED.json',dict(profiled_only=True,application=app,
         configuration=c,app_result_sha256=sha(q/'app.result.json'),capture_receipt_sha256=sha(q/'capture.receipt.json')))
     return app,data
@@ -221,7 +232,21 @@ def main(config,gate_source):
         deadline=load(P/'wait-state.json')['next_check_epoch'];assert deadline-time.time()<=305
         print(json.dumps(dict(waiting_until=deadline)),flush=True)
         while time.time()<deadline:time.sleep(min(30,max(0,deadline-time.time())))
-    assert not (P/'STOP_CAPTURE.json').exists(),'Previous capture failed; do not launch later cases'
+    if (P/'STOP_CAPTURE.json').exists():
+        resolution=P/'PRELAUNCH_EXPORT_MODE_RECOVERY.json'
+        if config.get('recover_prelaunch') and not resolution.exists():
+            stop=load(P/'STOP_CAPTURE.json');old=P/'a32-r1'
+            receipt=load(old/'capture.receipt.json')
+            assert stop['case']=='a32-r1' and receipt['exit_code']==255
+            assert receipt['finished_epoch']-receipt['started_epoch']<1
+            assert 'Analysis output path' in (old/'capture.stdout.log').read_text()
+            assert 'does not exist' in (old/'capture.stdout.log').read_text()
+            assert not list(old.glob('app.*')) and not (old/'profile').exists(), 'Unknown application effects'
+            save(resolution,dict(previous_stop_sha256=sha(P/'STOP_CAPTURE.json'),previous_stop=stop,
+                previous_receipt_sha256=sha(old/'capture.receipt.json'),no_application_launched=True,
+                correction='Collect application without --export; then export retained PROF data offline',
+                new_case='a32-r1-collect-v2'))
+        assert resolution.exists() and load(resolution)['previous_stop_sha256']==sha(P/'STOP_CAPTURE.json'), 'Unresolved capture failure: stop later cases'
     if not (P/'msprof-help.stdout.log').exists():
         r=subprocess.run([str(MSPROF),'--help'],capture_output=True,timeout=30)
         (P/'msprof-help.stdout.log').write_bytes(r.stdout);(P/'msprof-help.stderr.log').write_bytes(r.stderr)
@@ -250,8 +275,9 @@ def main(config,gate_source):
     if config['phase']=='P1_pilot':
         print(json.dumps(dict(retained_generic_output_schemas=load(P/'RETAINED_GENERIC_OUTPUT_SCHEMAS.json'))),flush=True)
     ns={};exec(compile(gate_source,'retained_gate.py','exec'),ns)
-    plans=[('a32-r1',CASES['a32'])] if config['phase']=='P1_pilot' else [
-        (name+'-r'+str(rep),CASES[name]) for rep in (1,2) for name in ('a32','b8','c8ch','d4k')]
+    plans=[('a32-r1-collect-v2',CASES['a32'])] if config['phase']=='P1_pilot' else [
+        (('a32-r1-collect-v2' if name=='a32' and rep==1 else name+'-r'+str(rep)),CASES[name])
+            for rep in (1,2) for name in ('a32','b8','c8ch','d4k')]
     for tag,c in plans:
         app,data=run_case(tag,c,ns['inventory'])
         if app is None:return
