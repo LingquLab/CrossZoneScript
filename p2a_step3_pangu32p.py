@@ -268,8 +268,12 @@ def _inspect_capture(capture_dir: Path, world_size: int, step_every: int, train_
                 f86_sample_ages = ages[:12]
 
         cj = rdir / "clock.json"
-        b0 = rdir / f"batch0-rank{r}.json"
-        b0_obj = json.loads(b0.read_text(encoding="utf-8")) if b0.is_file() else None
+        b0 = None
+        for cand in (rdir / f"batch0-rank{r}.json", capture_dir / f"batch0-rank{r}.json", rdir / "batch0.json"):
+            if cand.is_file():
+                b0 = cand
+                break
+        b0_obj = json.loads(b0.read_text(encoding="utf-8")) if b0 is not None else None
         if r == 0 and isinstance(b0_obj, dict):
             clk_batch0_keys = sorted(b0_obj.keys())[:12]
         if cj.is_file():
@@ -832,6 +836,90 @@ def main():
         ov["C_sync20_vs_A2A3_nonpoll20"] = _sym("C_sync20", "A2", "A3", "times_nonpoll20_gt5")
         ov["C_sync20_vs_A2A3_all"] = _sym("C_sync20", "A2", "A3", "times_all")
     result["overheads"] = ov
+
+    # Optional read-only audit of previous run root (batch0 paths, D2 trigger warnings, D2 vs A40 loss check)
+    if cfg.get("inspect_prev_root"):
+        prev = Path(cfg["inspect_prev_root"])
+        prev_info = {}
+        try:
+            for sub in ("D1", "D2"):
+                cdir = prev / sub / "capture"
+                if cdir.is_dir():
+                    top_names = sorted(p.name for p in cdir.iterdir())
+                    b0_files = [p for p in top_names if "batch0" in p]
+                    r0_names = sorted(p.name for p in (cdir / "rank0").iterdir()) if (cdir / "rank0").is_dir() else []
+                    # Verify batch0-rank<R>.json generation across all 32 ranks
+                    b0_match = 0
+                    b0_found = 0
+                    b0_sample = None
+                    for r in range(32):
+                        cj = cdir / f"rank{r}" / "clock.json"
+                        bp = None
+                        for cand in (cdir / f"rank{r}" / f"batch0-rank{r}.json", cdir / f"batch0-rank{r}.json"):
+                            if cand.is_file():
+                                bp = cand
+                                break
+                        if cj.is_file() and bp is not None:
+                            b0_found += 1
+                            cd = json.loads(cj.read_text(encoding="utf-8"))
+                            bd = json.loads(bp.read_text(encoding="utf-8"))
+                            bg = bd.get("generation") if isinstance(bd, dict) else None
+                            if bg is None and isinstance(bd, dict) and isinstance(bd.get("clock"), dict):
+                                bg = bd["clock"].get("generation")
+                            if bg is None and isinstance(bd, dict) and isinstance(bd.get("records"), list) and bd["records"]:
+                                bg = bd["records"][0].get("generation")
+                            if bg == cd.get("generation"):
+                                b0_match += 1
+                            if r == 0:
+                                b0_sample = {"path": str(bp.relative_to(cdir)), "keys": sorted(bd.keys())[:16] if isinstance(bd, dict) else [], "gen": bg, "clk_gen": cd.get("generation")}
+                    prev_info[f"{sub}_files"] = {
+                        "top_batch0_count": len(b0_files),
+                        "top_nonrank": [x for x in top_names if not x.startswith("rank")][:12],
+                        "rank0_names": r0_names[:16],
+                        "b0_found": b0_found,
+                        "b0_match_clk_top": b0_match,
+                        "b0_sample": b0_sample,
+                    }
+            # D2 corrupt trigger warnings in logs
+            d2_log = prev / "D2" / "logs" / "node0.log"
+            if d2_log.is_file():
+                warns = [ln.strip()[:200] for ln in d2_log.read_text(encoding="utf-8", errors="replace").splitlines() if any(k in ln for k in ("触发文件", "dynamic", "no-op", "DynamicControl", "recalibrate", ".trigger"))]
+                prev_info["D2_log_hits"] = warns[:16]
+            # Compare D2 losses from prev summary against A40 in current run + check A_base vs D2 first 5 steps
+            psum = prev / "summary.json"
+            if psum.is_file():
+                pd = json.loads(psum.read_text(encoding="utf-8"))
+                p_by = {r["tag"]: r.get("_losses", {}) for r in pd.get("rounds", [])}
+                ab_l = p_by.get("A_base", {})
+                d2_l = p_by.get("D2", {})
+                first5 = {str(k): {"A_base60": ab_l.get(str(k)) or ab_l.get(k), "D2_40": d2_l.get(str(k)) or d2_l.get(k)} for k in (1, 2, 3, 4, 5)}
+                prev_info["Abase60_vs_D2_40_first5"] = first5
+                if "A40" in by_tag:
+                    a40 = by_tag["A40"]["_losses"]
+                    d2_int = {int(k): v for k, v in d2_l.items()}
+                    ks = sorted(set(a40) & set(d2_int))
+                    mm = sum(1 for k in ks if a40[k] != d2_int[k])
+                    prev_info["D2_vs_A40"] = {"compared": len(ks), "mismatch": mm, "a40_len": len(a40), "d2_len": len(d2_int)}
+                # Also grab LR of step 1..3 from A_base vs D2 logs
+                for tg in ("A_base", "D2"):
+                    lrs = []
+                    for lp in sorted((prev / tg / "logs").glob("node*.log")):
+                        txt = lp.read_text(encoding="utf-8", errors="replace")
+                        for ln in txt.splitlines():
+                            if "learning rate" in ln and ("iteration" in ln):
+                                lrs.append(ln.strip()[:180])
+                                if len(lrs) >= 3:
+                                    break
+                        if lrs:
+                            break
+                    prev_info[f"{tg}_lr_sample"] = lrs
+            # Also check D1 clock generation vs batch0 matching inside D1
+            # Already checked above! Also check if D1 has any files matching *batch0* anywhere under D1/capture
+            b0_glob = sorted(str(p.relative_to(prev / "D1" / "capture")) for p in (prev / "D1" / "capture").rglob("*batch0*"))[:6]
+            prev_info["D1_batch0_glob"] = b0_glob
+        except Exception as exc:
+            prev_info["err"] = f"{type(exc).__name__}:{exc}"
+        result["prev_audit"] = prev_info
 
     # Save full summary (with losses) on SFS Turbo, strip _losses for compact Bridge return
     (base_dir / "summary.json").write_text(json.dumps({"result": result, "rounds": rounds}, indent=2), encoding="utf-8")
