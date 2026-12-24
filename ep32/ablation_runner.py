@@ -347,7 +347,7 @@ def run_commit(args, ma_script):
                 raise RuntimeError(f"summary {r_key} failed: {sw0}")
             summary_obj = json.loads(sw0["stdout"])
 
-            if mode in ("d7", "full"):
+            if mode in ("d7", "light", "full"):
                 if mode == "d7":
                     full_intervals = summary_obj.get("intervals_us", {})
                     keep_keys = [
@@ -357,7 +357,10 @@ def run_commit(args, ma_script):
                     summary_obj["intervals_us"] = {k: full_intervals[k] for k in keep_keys}
                     summary_obj["total_interval_keys"] = len(full_intervals)
 
-                kname = "pooled_combine_snapshot_d7" if mode == "d7" else "pooled_combine_snapshot_trace"
+                kname = (
+                    "pooled_combine_snapshot_d7" if mode == "d7"
+                    else ("pooled_combine_snapshot_light" if mode == "light" else "pooled_combine_snapshot_trace")
+                )
                 node0_dir = posixpath.dirname(reports[0])
                 pipe_code = (
                     "import csv, json, statistics, pathlib\n"
@@ -393,17 +396,18 @@ def run_commit(args, ma_script):
                 except Exception as exc:
                     results[f"pipe_utilization_{r_key}"] = {"parse_error": str(exc), "raw": str(pd)[:400]}
 
-                if mode == "d7":
+                if mode in ("d7", "light"):
                     ndirs = [posixpath.dirname(r) for r in reports]
                     eff_sw = send_workers if send_workers > 0 else 8
                     d7_code = (
                         "import collections, json, pathlib, statistics\n"
                         f"ndirs = {ndirs!r}\n"
+                        f"mode = {mode!r}\n"
                         f"sw = {eff_sw}\n"
                         "grps = {'s0': collections.defaultdict(list), 's1_7': collections.defaultdict(list), 'r_ded': collections.defaultdict(list)}\n"
                         "nrecs = 0\n"
                         "for nd in ndirs:\n"
-                        "  for lf in sorted((pathlib.Path(nd) / 'd7').glob('*/rank_*.log')):\n"
+                        "  for lf in sorted((pathlib.Path(nd) / mode).glob('*/rank_*.log')):\n"
                         "    for line in lf.read_text(errors='replace').splitlines():\n"
                         "      if not line.startswith('COMBINE_TRACE '):\n"
                         "        continue\n"
