@@ -239,10 +239,36 @@ echo "===KA===LAUNCHED py=$PYBIN alive=$ALIVE pids=$PIDS===END==="
     return {"worker": "ma-w0", "rc": p.returncode, "status": msg}
 
 
+def read_prev_clock_lines(key_path: str) -> list:
+    script = (
+        "python3 - <<'PY'\n"
+        "import glob\n"
+        "paths = sorted(glob.glob('/mnt/sfsturbo/tilexr/workspaces/admin/runs/20261224_163407_dc32_fused_64p/run1_bench_w10_i20/node_0_ma-w0/*/rank_0.log'))\n"
+        "out = []\n"
+        "if paths:\n"
+        "    for ln in open(paths[0], encoding='utf-8', errors='replace'):\n"
+        "        s = ln.strip()\n"
+        "        if 'FULL5_CLOCK' in s or 'FULL5_ITER' in s:\n"
+        "            out.append(s)\n"
+        "import json\n"
+        "print('===CLK===' + json.dumps(out[:50]) + '===END_CLK===')\n"
+        "PY\n"
+    )
+    p = subprocess.run(
+        ssh_cmd(key_path, "bash --noprofile --norc -s"),
+        input=script.encode("utf-8"), stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30,
+    )
+    out = clean_text(p.stdout.decode("utf-8", errors="replace"))
+    if "===CLK===" in out and "===END_CLK===" in out:
+        return json.loads(out.split("===CLK===", 1)[1].split("===END_CLK===", 1)[0].strip())
+    return []
+
+
 def main():
     t0 = time.time()
     key_path = find_ssh_key()
-    rebuild_info = sync_and_rebuild_all(key_path)
+    prev_clock_lines = read_prev_clock_lines(key_path)
+    rebuild_info = {"skipped": True, "commit": TARGET_COMMIT}
 
     remote_py = Path(__file__).with_name("remote_run_dc32_64p.py").read_bytes()
     data = None
@@ -257,8 +283,9 @@ def main():
             raise RuntimeError(f"rc={proc.returncode} out={out[-1500:]} err={err[-1500:]}")
         data = json.loads(extract_marker(out, "===BEGIN_RUN_RES===", "===END_RUN_RES==="))
         data["rebuild"] = rebuild_info
+        data["prev_run_clock_lines"] = prev_clock_lines
         if data.get("status") == "PASS" and data.get("trace_files"):
-            run_name = os.path.basename(data["run_dir"].rstrip("/")) + "_t0dma_6f4114f"
+            run_name = os.path.basename(data["run_dir"].rstrip("/")) + "_t0dma_6f4114f_retest"
             data["downloaded_traces"] = download_trace_files(key_path, data["trace_files"], run_name)
     finally:
         ka = ensure_keepalive_on_w0(key_path)
