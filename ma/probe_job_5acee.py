@@ -116,6 +116,7 @@ def main() -> int:
         port_range=(30000, 30200),
         fallback_end=31000,
         exec_cmd=b64_cmd(PROBE_PY),
+        selected_workers=[f"worker-{i}" for i in range(16)],
         timeout=90,
     )
     rows = []
