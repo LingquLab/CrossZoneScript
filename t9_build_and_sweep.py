@@ -258,16 +258,10 @@ cmake -S "{REPO}" -B "{build_dir}" \
   -DTILEXR_PROFILING_BUILD_TESTS=OFF
 cmake --build "{build_dir}" --target tilexr_combine_ht_test -j 64
 rm -rf "{stage_install}"
-cmake --install "{build_dir}" --prefix "{stage_install}"
 mkdir -p "{stage_install}/bin" "{stage_install}/lib64"
 cp -f "{build_dir}/src/moonep/combine_ht/tilexr_combine_ht_test" "{stage_install}/bin/tilexr_combine_ht_test"
 cp -f "{build_dir}/src/moonep/combine_ht/tilexr_combine_ht_acl.json" "{stage_install}/bin/tilexr_combine_ht_acl.json"
-for lib in "{build_dir}/src/ep/combine_ht/libtilexr-ep-combine-ht.so" \
-           "{build_dir}/src/diagnostics/libtilexr-clock.so" \
-           "{build_dir}/src/diagnostics/libtilexr-diagnostics.so" \
-           "{build_dir}/src/comm/libtile-comm.so"; do
-  [ -f "$lib" ] && cp -f "$lib" "{stage_install}/lib64/"
-done
+find "{build_dir}/src" -maxdepth 4 -name "libtile*.so*" -exec cp -af -t "{stage_install}/lib64/" {{}} +
 echo "{COMMIT}" > "{stage_install}/.built_commit"
 rm -rf "{INSTALL_SHARED}_old"
 [ ! -d "{INSTALL_SHARED}" ] || mv "{INSTALL_SHARED}" "{INSTALL_SHARED}_old"
