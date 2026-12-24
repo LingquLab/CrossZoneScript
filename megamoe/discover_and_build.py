@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""Phase 1 (fast): Connect to ModelArts 16-worker job, quickly discover topology/CANN/TileXR/NPU/train.py,
-sync DeepGEMM-Ascend commit d7e01b9 to shared NFS, and build full5_distributed binaries on worker-0."""
+"""Phase 1 (v3): Use non-login bash (--noprofile --norc) to avoid ModelArts login-shell hangs;
+discover topology/CANN/TileXR/NPU/train.py, sync DeepGEMM-Ascend commit d7e01b9 to shared NFS,
+and build full5_distributed binaries on worker-0."""
 
 import json
 import os
 import re
 import subprocess
-import sys
 import tempfile
 import time
 from pathlib import Path
@@ -60,7 +60,7 @@ def ssh_base_args(key_path: str) -> list:
 
 
 def run_remote_script(key_path: str, script: str, timeout: int = 180) -> str:
-    cmd = ssh_base_args(key_path) + ["bash -s"]
+    cmd = ssh_base_args(key_path) + ["bash --noprofile --norc -s"]
     proc = subprocess.run(
         cmd,
         input=script.encode("utf-8"),
@@ -86,11 +86,12 @@ def extract_marker(text: str, begin: str, end: str) -> str:
 PROBE_SCRIPT = r'''
 set -euo pipefail
 python3 - <<'PY'
-import concurrent.futures, glob, json, os, re, subprocess
+import concurrent.futures, json, os, re, subprocess
 
-def sh(cmd, timeout=10):
+def sh(cmd, timeout=12):
     try:
-        p = subprocess.run(["bash", "-lc", cmd], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=timeout)
+        p = subprocess.run(["bash", "--noprofile", "--norc", "-c", cmd],
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=timeout)
         return p.returncode, p.stdout, p.stderr
     except subprocess.TimeoutExpired:
         return 124, "", "TIMEOUT"
@@ -99,56 +100,49 @@ res = {}
 res["hostname"] = os.uname().nodename
 res["ma_job_name"] = os.environ.get("MA_JOB_NAME", "")
 res["ma_job_start_time"] = os.environ.get("MA_JOB_START_TIME", "")
-res["vc_worker_num"] = os.environ.get("VC_WORKER_NUM", os.environ.get("MA_NUM_HOSTS", ""))
-res["vc_worker_hosts"] = os.environ.get("VC_WORKER_HOSTS", "")
 
-# Writable NFS / shared mounts
-_, df_out, _ = sh("df -Th", timeout=8)
+# Parse /proc/mounts directly for writable NFS / shared mounts
 nfs_mounts = []
-for line in df_out.splitlines()[1:]:
+for line in open("/proc/mounts", errors="replace"):
     parts = line.split()
-    if len(parts) >= 7 and parts[1] in ("nfs", "nfs4", "lustre", "gpfs", "fuse.sfs", "sfs"):
-        mp = parts[6]
+    if len(parts) >= 3 and parts[2] in ("nfs", "nfs4", "lustre", "gpfs", "fuse.sfs", "sfs"):
+        mp = parts[1]
         if os.access(mp, os.W_OK):
-            nfs_mounts.append({"fs": parts[1], "mount": mp, "avail": parts[4]})
+            nfs_mounts.append({"fs": parts[2], "mount": mp})
 res["nfs_mounts"] = nfs_mounts
-res["df_head"] = df_out[:1200]
 
-# Inspect /root/.ssh/config and /etc/hosts
-ssh_cfg = open("/root/.ssh/config", errors="replace").read() if os.path.exists("/root/.ssh/config") else ""
-hosts_in_cfg = re.findall(r"(?m)^\s*Host\s+(\S+)", ssh_cfg)
-res["ssh_config_hosts"] = hosts_in_cfg[:32]
-res["ssh_config_head"] = ssh_cfg[:1000]
+# Inspect top-level directories
+_, dirs_out, _ = sh("ls -d /usr/local/Ascend/* /mnt/* /mnt/*/tilexr /mnt/*/tilexr/shared/* /mnt/*/tilexr/workspaces/* /mnt/*/tilexr/workspaces/*/installs/* 2>/dev/null || true", timeout=8)
+res["dirs_overview"] = [x for x in dirs_out.splitlines() if x.strip()][:80]
 
 # Check CANN & toolchain
-_, asc_ls, _ = sh("ls -d /usr/local/Ascend/* /mnt/* /mnt/*/tilexr /mnt/*/tilexr/shared/* /mnt/*/tilexr/workspaces/* 2>/dev/null || true", timeout=8)
-res["dirs_overview"] = [x for x in asc_ls.splitlines() if x.strip()][:60]
-res["ascend_home_env"] = os.environ.get("ASCEND_HOME_PATH", "")
-_, tc, _ = sh("source /usr/local/Ascend/cann/set_env.sh 2>/dev/null || source /usr/local/Ascend/ascend-toolkit/set_env.sh 2>/dev/null || true; echo ASCEND=$ASCEND_HOME_PATH; which bisheng g++ 2>/dev/null || true; g++ --version 2>/dev/null | head -n 1", timeout=8)
+_, tc, _ = sh("for f in /usr/local/Ascend/cann/set_env.sh /usr/local/Ascend/ascend-toolkit/set_env.sh; do [ -f \"$f\" ] && source \"$f\" && break; done; echo ASCEND=${ASCEND_HOME_PATH:-}; which bisheng g++ 2>/dev/null || true; g++ --version 2>/dev/null | head -n 1; ls -ld /usr/local/Ascend/cann* /usr/local/Ascend/ascend-toolkit* 2>/dev/null || true", timeout=10)
 res["toolchain"] = tc.strip()
 
-# Targeted fast search for libtile-comm.so (no deep find on huge NFS roots!)
+# Targeted fast search for libtile-comm.so
 cand_libs = set()
-glob_pats = [
-    "/usr/local/**/libtile-comm.so",
-    "/opt/**/libtile-comm.so",
-    "/home/ma-user/modelarts/user-job-dir/**/libtile-comm.so",
-]
+search_dirs = ["/usr/local", "/opt", "/home/ma-user/modelarts/user-job-dir"]
 for m in nfs_mounts:
     mp = m["mount"]
     for sub in ["tilexr", "TileXR", "installs", "shared", "libs", "c00996840", "clock"]:
-        base = os.path.join(mp, sub)
-        if os.path.isdir(base):
-            _, fout, _ = sh(f"timeout 6s find '{base}' -maxdepth 5 -name 'libtile-comm.so' 2>/dev/null | head -n 20", timeout=8)
-            for ln in fout.splitlines():
-                if ln.strip():
-                    cand_libs.add(ln.strip())
-for root in ["/usr/local", "/opt", "/home/ma-user/modelarts/user-job-dir"]:
-    if os.path.isdir(root):
-        _, fout, _ = sh(f"timeout 5s find '{root}' -maxdepth 5 -name 'libtile-comm.so' 2>/dev/null | head -n 20", timeout=7)
-        for ln in fout.splitlines():
-            if ln.strip():
-                cand_libs.add(ln.strip())
+        p = os.path.join(mp, sub)
+        if os.path.isdir(p):
+            search_dirs.append(p)
+    # Also check immediate children of nfs mount
+    try:
+        for name in os.listdir(mp)[:30]:
+            if any(k in name.lower() for k in ("tile", "comm", "cann", "moe", "gemm", "shared")):
+                p = os.path.join(mp, name)
+                if os.path.isdir(p):
+                    search_dirs.append(p)
+    except OSError:
+        pass
+
+for d in dict.fromkeys(search_dirs):
+    _, fout, _ = sh(f"timeout 5s find '{d}' -maxdepth 5 -name 'libtile-comm.so' 2>/dev/null | head -n 20", timeout=7)
+    for ln in fout.splitlines():
+        if ln.strip():
+            cand_libs.add(ln.strip())
 
 tilexr_libs = []
 for lib in sorted(cand_libs):
@@ -160,37 +154,25 @@ res["tilexr_libs"] = tilexr_libs
 # Inspect train.py dir and running processes
 train_dir = "/home/ma-user/modelarts/user-job-dir/clock/synthetic-training-20261221T022447Z"
 _, t_ls, _ = sh(f"ls -la '{train_dir}' 2>/dev/null || true", timeout=5)
-res["train_dir_ls"] = t_ls[:1200]
+res["train_dir_ls"] = t_ls[:1500]
 _, t_ps, _ = sh("ps -ef | grep -E 'train\\.py|full5|dispatch|combine|torchrun|msrun' | grep -v grep | head -n 20 || true", timeout=5)
 res["worker0_ps"] = t_ps[:1500]
-_, w0_npu, _ = sh("npu-smi info 2>/dev/null | tail -n 25 || true", timeout=8)
-res["worker0_npu_tail"] = w0_npu[:1200]
 
-# Probe all 16 workers concurrently with strict 10s timeout per worker
-worker_targets = []
-if any(h.startswith("ma-w") for h in hosts_in_cfg):
-    worker_targets = [f"ma-w{i}" for i in range(16)]
-elif res["vc_worker_hosts"]:
-    worker_targets = [h.strip() for h in res["vc_worker_hosts"].split(",") if h.strip()]
-
-def probe_one(idx, target):
-    port_opt = "" if target.startswith("ma-w") else "-p 2222"
+# Probe all 16 workers concurrently via ma-w0..ma-w15
+def probe_one(idx):
+    target = f"ma-w{idx}"
     cmd = (
-        f"ssh -n -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null "
-        f"-o LogLevel=ERROR -o ConnectTimeout=5 {port_opt} {target} "
-        f"\"hostname; hostname -I | awk '{{print \\$1}}'; ls /dev/davinci[0-9]* 2>/dev/null | wc -l; "
-        f"npu-smi info 2>/dev/null | awk '/No running processes/{{print \\\"IDLE\\\"}} /\\| *[0-9]+ *[0-9]+ *\\|/{{print}}' | head -n 10; "
-        f"ps -eo pid,cmd | grep -E 'train\\.py|full5_distributed' | grep -v grep | head -n 4\""
+        f"ssh -n -o BatchMode=yes -o ConnectTimeout=5 {target} "
+        f"\"bash --noprofile --norc -c 'hostname; hostname -I | awk {{\\\"print \\$1\\\"}}; ls /dev/davinci[0-9]* 2>/dev/null | wc -l; "
+        f"npu-smi info 2>/dev/null | grep -E \\\"No running processes|\\| *[0-9]+ *[0-9]+ *\\|\\\" | head -n 10; "
+        f"ps -eo pid,cmd | grep -E \\\"train\\\\.py|full5_distributed\\\" | grep -v grep | head -n 4'\""
     )
     rc, out, err = sh(cmd, timeout=12)
     return {"idx": idx, "target": target, "rc": rc, "out": out.strip()[:400], "err": err.strip()[:150]}
 
-workers_status = []
-if worker_targets:
-    with concurrent.futures.ThreadPoolExecutor(max_workers=16) as ex:
-        futs = [ex.submit(probe_one, i, t) for i, t in enumerate(worker_targets)]
-        workers_status = [f.result() for f in futs]
-res["workers_status"] = workers_status
+with concurrent.futures.ThreadPoolExecutor(max_workers=16) as ex:
+    futs = [ex.submit(probe_one, i) for i in range(16)]
+    res["workers_status"] = [f.result() for f in futs]
 
 print("===BEGIN_PROBE_JSON===")
 print(json.dumps(res, ensure_ascii=False))
@@ -270,13 +252,14 @@ def main():
             tar_bytes = tar_path.read_bytes()
 
         unpack_cmd = (
+            f"bash --noprofile --norc -c \""
             f"mkdir -p '{remote_staging}' '{remote_ws}/runs' && "
             f"tar -xzf - -C '{remote_staging}' && "
             f"rm -rf '{remote_repo}.old' && "
             f"(test -d '{remote_repo}' && mv '{remote_repo}' '{remote_repo}.old' || true) && "
             f"mv '{remote_staging}' '{remote_repo}' && "
             f"rm -rf '{remote_repo}.old' && "
-            f"echo '===UPLOAD_OK==='"
+            f"echo '===UPLOAD_OK==='\""
         )
         up_proc = subprocess.run(
             ssh_base_args(key_path) + [unpack_cmd],
@@ -296,11 +279,9 @@ def main():
             tilexr_prefix = os.path.dirname(tilexr_lib_dir)
             build_script = rf'''
 set -euo pipefail
-if [ -f /usr/local/Ascend/cann/set_env.sh ]; then
-    source /usr/local/Ascend/cann/set_env.sh
-elif [ -f /usr/local/Ascend/ascend-toolkit/set_env.sh ]; then
-    source /usr/local/Ascend/ascend-toolkit/set_env.sh
-fi
+for f in /usr/local/Ascend/cann/set_env.sh /usr/local/Ascend/ascend-toolkit/set_env.sh; do
+    if [ -f "$f" ]; then source "$f"; break; fi
+done
 export TILEXR_PREFIX="{tilexr_prefix}"
 export TILEXR_LIBRARY_DIR="{tilexr_lib_dir}"
 if [ -f "{tilexr_prefix}/include/tilexr/comm/udma/device/api.h" ]; then
@@ -312,7 +293,7 @@ fi
 rm -rf "{remote_tmp_build}"
 mkdir -p "{remote_tmp_build}" "{remote_final_build}"
 cd "{remote_repo}"
-bash tests/megamoe_pooled/run_full5_distributed.sh build "{remote_tmp_build}"
+bash --noprofile --norc tests/megamoe_pooled/run_full5_distributed.sh build "{remote_tmp_build}"
 for f in full5_distributed.o full5_distributed_profiled.o full5_distributed_host; do
     cp -f "{remote_tmp_build}/$f" "{remote_final_build}/$f.tmp.$$"
     mv -f "{remote_final_build}/$f.tmp.$$" "{remote_final_build}/$f"
@@ -325,15 +306,23 @@ echo "TILEXR_INCLUDE_DIR=$TILEXR_INCLUDE_DIR"
 echo "TILEXR_LIBRARY_DIR=$TILEXR_LIBRARY_DIR"
 echo "===END_BUILD_INFO==="
 '''
-            b_raw = run_remote_script(key_path, build_script, timeout=360)
-            b_txt = extract_marker(b_raw, "===BEGIN_BUILD_INFO===", "===END_BUILD_INFO===")
-            build_info = {
-                "attempted": True,
-                "ok": True,
-                "tilexr_prefix": tilexr_prefix,
-                "final_build_dir": remote_final_build,
-                "details": b_txt,
-            }
+            try:
+                b_raw = run_remote_script(key_path, build_script, timeout=360)
+                b_txt = extract_marker(b_raw, "===BEGIN_BUILD_INFO===", "===END_BUILD_INFO===")
+                build_info = {
+                    "attempted": True,
+                    "ok": True,
+                    "tilexr_prefix": tilexr_prefix,
+                    "final_build_dir": remote_final_build,
+                    "details": b_txt,
+                }
+            except Exception as exc:
+                build_info = {
+                    "attempted": True,
+                    "ok": False,
+                    "tilexr_prefix": tilexr_prefix,
+                    "error": clean_text(str(exc))[-1800:],
+                }
 
     out_summary = {
         "status": "OK",
@@ -341,25 +330,19 @@ echo "===END_BUILD_INFO==="
         "commit": head_sha,
         "nfs_root": nfs_root,
         "nfs_mounts": nfs_mounts,
-        "df_head": probe.get("df_head", ""),
         "dirs_overview": probe.get("dirs_overview", []),
         "chosen_tilexr": chosen_tilexr,
         "tilexr_libs": tilexr_libs,
         "toolchain": probe.get("toolchain", ""),
-        "ssh_config_hosts": probe.get("ssh_config_hosts", []),
-        "ssh_config_head": probe.get("ssh_config_head", ""),
-        "vc_worker_hosts": probe.get("vc_worker_hosts", ""),
         "train_dir_ls": probe.get("train_dir_ls", ""),
         "worker0_ps": probe.get("worker0_ps", ""),
-        "worker0_npu_tail": probe.get("worker0_npu_tail", ""),
         "workers_status": probe.get("workers_status", []),
         "upload": upload_info,
         "build": build_info,
     }
     txt = clean_text(json.dumps(out_summary, ensure_ascii=False))
     if len(txt.encode("utf-8")) > 60000:
-        out_summary["workers_status"] = out_summary["workers_status"][:16]
-        txt = clean_text(json.dumps(out_summary, ensure_ascii=False))[:60000]
+        txt = txt[:60000]
     print(txt)
 
 
