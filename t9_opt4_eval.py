@@ -376,7 +376,7 @@ def wait_for_runnable_superpod():
 
 
 def build_cases():
-    def c(cid, intra, inter, reducers, ps, p0, p1, ded, final, chunk=1024, splits=1, visit=4, ri=0, vr=0, ovlp=0, ep=0):
+    def c(cid, intra, inter, reducers, ps, p0, p1, ded, final, chunk=512, splits=1, visit=4, ri=0, vr=0, ovlp=0):
         producers = intra + inter + reducers
         launch = producers + ded * final
         assert producers <= 64 and launch <= 64 and reducers <= 48, cid
@@ -384,30 +384,28 @@ def build_cases():
         return {
             "id": cid, "intra": intra, "inter": inter, "reducers": reducers,
             "ps": ps, "p0": p0, "p1": p1, "ded": ded, "final": final,
-            "chunk": chunk, "splits": splits, "visit": visit, "ri": ri, "vr": vr, "ovlp": ovlp, "ep": ep,
+            "chunk": chunk, "splits": splits, "visit": visit, "ri": ri, "vr": vr, "ovlp": ovlp,
             "launch_blocks": launch, "qp_six": units * p0, "qp_two": units * p1,
         }
 
     return [
-        # 1. A/B: on-demand Probe (ep=0) vs Opt3 eager Probe (ep=1) on same cluster & binary
-        c("R64-ovlp-g4-s16-r44-c1024-vr8-ep0", 4, 16, 44, 1, 3, 1, 0, 0, chunk=1024, splits=1, visit=4, ri=1, vr=8, ovlp=1, ep=0),
-        c("R64-ovlp-g4-s16-r44-c1024-vr8-ep1", 4, 16, 44, 1, 3, 1, 0, 0, chunk=1024, splits=1, visit=4, ri=1, vr=8, ovlp=1, ep=1),
-        c("D64-g8-s16-r16-ded24-c1024-vr8-ep0", 8, 16, 16, 1, 3, 1, 1, 24, chunk=1024, splits=1, visit=4, ri=0, vr=8, ovlp=0, ep=0),
-        c("D64-g8-s16-r16-ded24-c1024-vr8-ep1", 8, 16, 16, 1, 3, 1, 1, 24, chunk=1024, splits=1, visit=4, ri=0, vr=8, ovlp=0, ep=1),
-        # 2. Reuse ovlp=1 fine-grained vr sweep (5/6/7/10) + c512 + g8
-        c("R64-ovlp-g4-s16-r44-c1024-vr5",     4, 16, 44, 1, 3, 1, 0, 0, chunk=1024, splits=1, visit=4, ri=1, vr=5,  ovlp=1, ep=0),
-        c("R64-ovlp-g4-s16-r44-c1024-vr6",     4, 16, 44, 1, 3, 1, 0, 0, chunk=1024, splits=1, visit=4, ri=1, vr=6,  ovlp=1, ep=0),
-        c("R64-ovlp-g4-s16-r44-c1024-vr7",     4, 16, 44, 1, 3, 1, 0, 0, chunk=1024, splits=1, visit=4, ri=1, vr=7,  ovlp=1, ep=0),
-        c("R64-ovlp-g4-s16-r44-c1024-vr10",    4, 16, 44, 1, 3, 1, 0, 0, chunk=1024, splits=1, visit=4, ri=1, vr=10, ovlp=1, ep=0),
-        c("R64-ovlp-g8-s16-r40-c1024-vr6",     8, 16, 40, 1, 3, 1, 0, 0, chunk=1024, splits=1, visit=4, ri=1, vr=6,  ovlp=1, ep=0),
-        c("R64-ovlp-g8-s16-r40-c1024-vr7",     8, 16, 40, 1, 3, 1, 0, 0, chunk=1024, splits=1, visit=4, ri=1, vr=7,  ovlp=1, ep=0),
-        c("R64-ovlp-g4-s16-r44-c512-vr6",      4, 16, 44, 1, 3, 1, 0, 0, chunk=512,  splits=1, visit=4, ri=1, vr=6,  ovlp=1, ep=0),
-        # 3. Dedicated 64-core vr sweep (5/6/7) + c512 + s14
-        c("D64-g8-s16-r16-ded24-c1024-vr5",    8, 16, 16, 1, 3, 1, 1, 24, chunk=1024, splits=1, visit=4, ri=0, vr=5, ovlp=0, ep=0),
-        c("D64-g8-s16-r16-ded24-c1024-vr6",    8, 16, 16, 1, 3, 1, 1, 24, chunk=1024, splits=1, visit=4, ri=0, vr=6, ovlp=0, ep=0),
-        c("D64-g8-s16-r16-ded24-c1024-vr7",    8, 16, 16, 1, 3, 1, 1, 24, chunk=1024, splits=1, visit=4, ri=0, vr=7, ovlp=0, ep=0),
-        c("D64-g8-s16-r16-ded24-c512-vr6",     8, 16, 16, 1, 3, 1, 1, 24, chunk=512,  splits=1, visit=4, ri=0, vr=6, ovlp=0, ep=0),
-        c("D64-g4-s14-r24-ded22-c1024-vr6",    4, 14, 24, 1, 3, 1, 1, 22, chunk=1024, splits=1, visit=4, ri=0, vr=6, ovlp=0, ep=0),
+        # 1. Reuse 64-core Scheme B (ovlp=1, 0 dedicated FinalReduce cores): c=512 & c=256 peak sweep
+        c("R64-ovlp-g4-s16-r44-c512-vr6",     4, 16, 44, 1, 3, 1, 0, 0, chunk=512, splits=1, visit=4, ri=1, vr=6, ovlp=1),
+        c("R64-ovlp-g4-s16-r44-c512-vr5",     4, 16, 44, 1, 3, 1, 0, 0, chunk=512, splits=1, visit=4, ri=1, vr=5, ovlp=1),
+        c("R64-ovlp-g4-s16-r44-c512-vr8",     4, 16, 44, 1, 3, 1, 0, 0, chunk=512, splits=1, visit=4, ri=1, vr=8, ovlp=1),
+        c("R64-ovlp-g8-s16-r40-c512-vr6",     8, 16, 40, 1, 3, 1, 0, 0, chunk=512, splits=1, visit=4, ri=1, vr=6, ovlp=1),
+        c("R64-ovlp-g4-s14-r46-c512-vr6",     4, 14, 46, 1, 3, 1, 0, 0, chunk=512, splits=1, visit=4, ri=1, vr=6, ovlp=1),
+        c("R64-ovlp-g4-s16-r44-c256-vr6",     4, 16, 44, 1, 3, 1, 0, 0, chunk=256, splits=1, visit=4, ri=1, vr=6, ovlp=1),
+        c("R64-ovlp-g4-s16-r44-c512-ri0-vr0", 4, 16, 44, 1, 3, 1, 0, 0, chunk=512, splits=1, visit=4, ri=0, vr=0, ovlp=1),
+        # 2. Dedicated 64-core (ded=1): c=512 & c=256 peak sweep
+        c("D64-g8-s16-r16-ded24-c512-vr6",    8, 16, 16, 1, 3, 1, 1, 24, chunk=512, splits=1, visit=4, ri=0, vr=6, ovlp=0),
+        c("D64-g8-s16-r16-ded24-c512-vr8",    8, 16, 16, 1, 3, 1, 1, 24, chunk=512, splits=1, visit=4, ri=0, vr=8, ovlp=0),
+        c("D64-g4-s16-r16-ded28-c512-vr6",    4, 16, 16, 1, 3, 1, 1, 28, chunk=512, splits=1, visit=4, ri=0, vr=6, ovlp=0),
+        c("D64-g4-s14-r24-ded22-c512-vr6",    4, 14, 24, 1, 3, 1, 1, 22, chunk=512, splits=1, visit=4, ri=0, vr=6, ovlp=0),
+        c("D64-g8-s16-r16-ded24-c256-vr6",    8, 16, 16, 1, 3, 1, 1, 24, chunk=256, splits=1, visit=4, ri=0, vr=6, ovlp=0),
+        # 3. Reuse 64-core Scheme A (Strict SyncAll, ovlp=0) at c=512
+        c("R64-sync-g4-s16-r44-c512-ri1-vr6", 4, 16, 44, 1, 3, 1, 0, 0, chunk=512, splits=1, visit=4, ri=1, vr=6, ovlp=0),
+        c("R64-sync-g4-s16-r44-c512-ri0-vr0", 4, 16, 44, 1, 3, 1, 0, 0, chunk=512, splits=1, visit=4, ri=0, vr=0, ovlp=0),
     ]
 
 
@@ -454,7 +452,6 @@ for cs in cfg["cases"]:
         "--reuse-interleave", str(cs["ri"]),
         "--inter-visit-rows", str(cs["vr"]),
         "--reuse-reducer-overlap", str(cs["ovlp"]),
-        "--inter-eager-probe", str(cs["ep"]),
         "--chunk", str(cs["chunk"]),
         "--splits", str(cs["splits"]),
         "--final-reduce-pipeline", str(cs["ded"]),
@@ -563,15 +560,21 @@ sys.exit(rc)
         ratio = med_cyc / med_acl if med_acl > 0 else 0.0
         cpu_mhz = 1000.0 if 500.0 <= ratio <= 1500.0 else 50.0
         med_op_us = med_cyc / cpu_mhz
+        s_ops = sorted(x / cpu_mhz for x in cyc_slowest)
+        p90_op_us = s_ops[min(len(s_ops) - 1, int(0.9 * (len(s_ops) - 1)))]
+        max_op_us = s_ops[-1]
         results.append({
-            "id": cid, "ded": cs["ded"], "ovlp": cs["ovlp"], "ep": cs["ep"], "intra": cs["intra"], "inter": cs["inter"],
+            "id": cid, "ded": cs["ded"], "ovlp": cs["ovlp"], "intra": cs["intra"], "inter": cs["inter"],
             "reducers": cs["reducers"], "final": cs["final"], "chunk": cs["chunk"],
             "splits": cs["splits"], "visit": cs["visit"], "ri": cs["ri"], "vr": cs["vr"],
             "valid_rounds": len(acl_slowest),
             "med_op_us": round(med_op_us, 2),
-            "min_op_us": round(min(cyc_slowest) / cpu_mhz, 2),
+            "min_op_us": round(s_ops[0], 2),
+            "p90_op_us": round(p90_op_us, 2),
+            "max_op_us": round(max_op_us, 2),
             "med_acl_us": round(med_acl, 2),
             "bw_op_GBs": round(DATA_BYTES / (med_op_us * 1000.0), 2),
+            "bw_max_GBs": round(DATA_BYTES / (max_op_us * 1000.0), 2),
             "bw_acl_GBs": round(DATA_BYTES / (med_acl * 1000.0), 2),
         })
     return results
@@ -617,7 +620,7 @@ cmd = [
     "--batch-rounds", "1", "--wait", "0",
     "--visit-policy", str(cs["visit"]), "--rotate-start-by-chunk", "0",
     "--reuse-interleave", str(cs["ri"]), "--inter-visit-rows", str(cs["vr"]),
-    "--reuse-reducer-overlap", str(cs["ovlp"]), "--inter-eager-probe", str(cs["ep"]),
+    "--reuse-reducer-overlap", str(cs["ovlp"]),
     "--chunk", str(cs["chunk"]), "--splits", str(cs["splits"]),
     "--final-reduce-pipeline", str(cs["ded"]), "--final-blocks", str(cs["final"]),
     "--profile", str(rdir / "capture"),
