@@ -5,6 +5,7 @@ import json
 import os
 import re
 import subprocess
+import sys
 import time
 from pathlib import Path
 
@@ -69,6 +70,7 @@ def main():
         txt = clean_text(json.dumps(data, ensure_ascii=False))[:60000]
     print(txt)
     if data.get("status") not in ("PASS", "POLL_TIMEOUT"):
+        sys.stderr.write(txt[:2800] + "\n")
         raise SystemExit(1)
 
 

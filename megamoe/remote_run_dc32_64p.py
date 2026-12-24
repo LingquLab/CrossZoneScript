@@ -14,6 +14,7 @@ import datetime
 import json
 import os
 import re
+import shlex
 import subprocess
 import time
 
@@ -66,9 +67,9 @@ NPU_CHECK_B64 = base64.b64encode(NPU_CHECK_PY.encode("utf-8")).decode("ascii")
 
 def ssh_run(target, cmd, timeout=30):
     try:
+        remote_line = "bash --noprofile --norc -c " + shlex.quote(cmd)
         p = subprocess.run(
-            ["ssh", "-n", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", target,
-             "bash", "--noprofile", "--norc", "-c", cmd],
+            ["ssh", "-n", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", target, remote_line],
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=timeout,
         )
         return p.returncode, p.stdout, p.stderr
