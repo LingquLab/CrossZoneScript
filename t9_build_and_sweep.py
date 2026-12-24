@@ -137,16 +137,21 @@ TRAIN_PY = f"{TRAIN_DIR}/train.py"
 TRAIN_PYTHON = "/home/ma-user/anaconda3/envs/PyTorch-2.10.0/bin/python3"
 REF_ROUTES = Path("/mnt/sfsturbo/tilexr/workspaces/c00996840/runs/ep32_64_eval/routes/routes_ep64.u8")
 
-SUPERPODS = [
-    ("cross_sp_4_7_12_15", [f"ma-w{i}" for i in (4, 5, 6, 7, 12, 13, 14, 15)], "10.129.104.48"),
-]
+WORKER_IPS = {
+    "ma-w0": "10.129.111.86", "ma-w1": "10.129.111.26", "ma-w2": "10.129.109.119", "ma-w3": "10.129.111.34",
+    "ma-w4": "10.129.104.48", "ma-w5": "10.129.107.113", "ma-w6": "10.129.107.81", "ma-w7": "10.129.110.216",
+    "ma-w8": "10.129.110.35", "ma-w9": "10.129.111.111", "ma-w10": "10.129.108.192", "ma-w11": "10.129.111.151",
+    "ma-w12": "10.129.111.95", "ma-w13": "10.129.107.164", "ma-w14": "10.129.107.34", "ma-w15": "10.129.104.41",
+}
+SP_A_PREF = ["ma-w4", "ma-w5", "ma-w6", "ma-w7", "ma-w3", "ma-w1", "ma-w0", "ma-w2"]
+SP_B_PREF = ["ma-w12", "ma-w13", "ma-w14", "ma-w15", "ma-w11", "ma-w10", "ma-w9", "ma-w8"]
 
 DATA_BYTES = 8192 * 6 * 7168 * 2  # bs * k * H * sizeof(bf16) = 704,643,072
 
 
 def check_worker_status(w):
     script = r"""
-busy_lines=$(npu-smi info 2>/dev/null | awk -F"|" '/Process id/{f=1;next} f && NF>=6 && $2 ~ /[0-9]/ {gsub(/ /,"",$6); print $6}')
+busy_lines=$(npu-smi info 2>/dev/null | awk -F"|" '/Process id/{f=1;next} f && NF>=6 && $2 ~ /[0-9]/ {gsub(/ /,"",$3); gsub(/ /,"",$6); if ($3 ~ /^[0-9]+$/) print $3; else if ($6 ~ /^[0-9]+$/) print $6}')
 if [ -z "$busy_lines" ]; then
   echo "IDLE"
   exit 0
@@ -168,8 +173,9 @@ fi
 """
     try:
         p = subprocess.run(
-            ["ssh", "-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", w, "bash -s"],
-            input=script, capture_output=True, text=True, timeout=25,
+            ["ssh", "-T", "-o", "ControlMaster=no", "-o", "ControlPath=none",
+             "-o", "BatchMode=yes", "-o", "ConnectTimeout=6", w, "bash -s"],
+            input=script, capture_output=True, text=True, timeout=20,
         )
         lines = [ln.strip() for ln in p.stdout.splitlines() if ln.strip()]
         return lines[-1] if lines else f"SSH_ERR_{p.returncode}"
@@ -179,7 +185,7 @@ fi
 
 def check_superpod(workers):
     from concurrent.futures import ThreadPoolExecutor
-    with ThreadPoolExecutor(max_workers=8) as ex:
+    with ThreadPoolExecutor(max_workers=len(workers)) as ex:
         res = list(ex.map(check_worker_status, workers))
     return dict(zip(workers, res))
 
@@ -188,7 +194,8 @@ def kill_train_on_workers(workers):
     from concurrent.futures import ThreadPoolExecutor
     def _kill(w):
         subprocess.run(
-            ["ssh", "-n", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", w,
+            ["ssh", "-n", "-o", "ControlMaster=no", "-o", "ControlPath=none",
+             "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", w,
              "pkill -TERM -f 'synthetic-training-20261221T022447Z/train.py' 2>/dev/null || pkill -TERM -f 'train.py' 2>/dev/null || true; sleep 2; pkill -KILL -f 'train.py' 2>/dev/null || true"],
             capture_output=True, text=True, timeout=25,
         )
@@ -206,7 +213,8 @@ def restore_train_on_workers(workers):
             f"done; sleep 2; ps -ef | grep '[t]rain.py' | wc -l"
         )
         p = subprocess.run(
-            ["ssh", "-n", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", w, cmd],
+            ["ssh", "-n", "-o", "ControlMaster=no", "-o", "ControlPath=none",
+             "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", w, cmd],
             capture_output=True, text=True, timeout=30,
         )
         lines = [ln.strip() for ln in p.stdout.splitlines() if ln.strip()]
@@ -286,11 +294,15 @@ LD_LIBRARY_PATH="{INSTALL_SHARED}/lib64:${{LD_LIBRARY_PATH:-}}" "{INSTALL_SHARED
             f"( [ ! -d {LOCAL_DIST} ] || mv {LOCAL_DIST} {LOCAL_DIST}_old ) && "
             f"mv {LOCAL_DIST}_stage {LOCAL_DIST} && rm -rf {LOCAL_DIST}_old && echo DIST_OK"
         )
-        p = subprocess.run(
-            ["ssh", "-n", "-o", "BatchMode=yes", "-o", "ConnectTimeout=15", w, dcmd],
-            capture_output=True, text=True, timeout=90,
-        )
-        return p.returncode == 0 and "DIST_OK" in p.stdout
+        try:
+            p = subprocess.run(
+                ["ssh", "-n", "-o", "ControlMaster=no", "-o", "ControlPath=none",
+                 "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", w, dcmd],
+                capture_output=True, text=True, timeout=60,
+            )
+            return p.returncode == 0 and "DIST_OK" in p.stdout
+        except subprocess.TimeoutExpired:
+            return False
     with ThreadPoolExecutor(max_workers=16) as ex:
         ok = dict(zip([f"ma-w{i}" for i in range(16)], ex.map(_dist, [f"ma-w{i}" for i in range(16)])))
     return ok
@@ -299,14 +311,19 @@ LD_LIBRARY_PATH="{INSTALL_SHARED}/lib64:${{LD_LIBRARY_PATH:-}}" "{INSTALL_SHARED
 def wait_for_runnable_superpod():
     t0 = time.monotonic()
     last_states = {}
+    all_workers = [f"ma-w{i}" for i in range(16)]
     while time.monotonic() - t0 < MAX_WAIT:
-        for sp_name, workers, rank0_ip in SUPERPODS:
-            st = check_superpod(workers)
-            last_states[sp_name] = st
-            if all(v == "IDLE" or v.startswith("ONLY_TRAIN") for v in st.values()):
-                return sp_name, workers, rank0_ip, st
+        st = check_superpod(all_workers)
+        last_states = st
+        a_ok = [w for w in SP_A_PREF if st.get(w) == "IDLE" or str(st.get(w, "")).startswith("ONLY_TRAIN")]
+        b_ok = [w for w in SP_B_PREF if st.get(w) == "IDLE" or str(st.get(w, "")).startswith("ONLY_TRAIN")]
+        if len(a_ok) >= 4 and len(b_ok) >= 4:
+            chosen_a = sorted(a_ok[:4], key=lambda x: int(x.split("w")[1]))
+            chosen_b = sorted(b_ok[:4], key=lambda x: int(x.split("w")[1]))
+            chosen = chosen_a + chosen_b
+            return "cross_sp_32_32", chosen, WORKER_IPS[chosen[0]], {w: st[w] for w in chosen}
         time.sleep(5)
-    raise TimeoutError(f"No runnable 8-node superpod within {MAX_WAIT}s: {last_states}")
+    raise TimeoutError(f"Need 4 runnable in spA + 4 in spB within {MAX_WAIT}s: {last_states}")
 
 
 def build_case_batches():
@@ -657,11 +674,6 @@ def main():
         for bname, qs, qt, cases in batches:
             res = run_batch(bname, qs, qt, cases, hostfile, rank0_ip, routes_path, custom_order_path,
                             warmup=5, rounds=15, clock_align=clock_align)
-            if isinstance(res, dict) and "error" in res and clock_align == 1:
-                report[f"{bname}_clock_align_fallback"] = res.get("r0_tail", "")[-400:]
-                clock_align = 0
-                res = run_batch(bname + "_noclk", qs, qt, cases, hostfile, rank0_ip, routes_path, custom_order_path,
-                                warmup=5, rounds=15, clock_align=0)
             if isinstance(res, dict) and "error" in res:
                 report[f"{bname}_error"] = res
             else:
@@ -704,8 +716,10 @@ def main():
     compact = {
         "tag": report["tag"],
         "selected_superpod": report.get("selected_superpod"),
+        "workers": report.get("workers"),
         "clock_align_used": report.get("clock_align_used"),
         "train_restored": report.get("train_restored"),
+        "batch_errors": {k: v for k, v in report.items() if k.endswith("_error")},
         "errors": report.get("errors"),
         "results": report.get("results"),
         "profiles": {},
