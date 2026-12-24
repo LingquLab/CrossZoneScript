@@ -631,6 +631,19 @@ def main():
     action = args["action"]
     if action == "setup_job":
         return setup_job(args, ma_script)
+    if action == "diag_ssh":
+        ssh_dir = Path.home() / ".ssh"
+        key_names = sorted(p.name for p in ssh_dir.iterdir() if p.is_file() and not p.name.endswith(".pub") and p.name not in ("known_hosts", "known_hosts.old", "config")) if ssh_dir.exists() else []
+        prev_key = None
+        prev_job = args.get("prev_job")
+        if prev_job and Path(prev_job).exists():
+            lines = Path(prev_job).read_text(encoding="utf-8", errors="replace").splitlines()
+            for i, ln in enumerate(lines):
+                if "密钥" in ln or "Key Pair" in ln:
+                    prev_key = (ln + " / " + (lines[i + 1] if i + 1 < len(lines) else "")).strip()
+                    break
+        print(json.dumps({"ssh_key_files": key_names, "prev_job_key_line": prev_key}, ensure_ascii=False, indent=2))
+        return 0
     if action == "build_all":
         return build_all(args, ma_script)
     if action == "check_build":
