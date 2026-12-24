@@ -63,6 +63,7 @@ KEY_PAIR = "public_huabei3_fp8"
 REPO_URL = "https://github.com/LingquLab/DeepGEMM-Ascend.git"
 BRANCH = "codex/megamoe-pooled-dispatch-32core"
 REMOTE_FILES = [
+    "deep_gemm/include/deep_gemm/megamoe_pooled/dispatch/trace.hpp",
     "deep_gemm/include/deep_gemm/megamoe_pooled/dispatch/config.hpp",
     "deep_gemm/include/deep_gemm/megamoe_pooled/dispatch/transport.hpp",
     "deep_gemm/include/deep_gemm/megamoe_pooled/dispatch/dispatch.hpp",
@@ -477,10 +478,7 @@ def main() -> int:
         }
 
     variants = [
-        ("a_base_91cbc07",      "-DDG_SPLIT32_FAST_PREISSUE=0 -DDG_SPLIT32_RX_HELPER_BACKOFF=0 -DDG_SPLIT32_RX_HELPER_BAR5_MASK=0"),
-        ("b_plus_5b4c4a4",      "-DDG_SPLIT32_FAST_PREISSUE=0"),
-        ("c_plus_6f4114f",      ""),
-        ("d_6f4114f_nobackoff", "-DDG_SPLIT32_RX_HELPER_BACKOFF=0"),
+        ("final_clean", ""),
     ]
 
     results = []
@@ -567,7 +565,7 @@ def main() -> int:
                 build_err = (out_b + "\n" + err_b)[-600:]
             else:
                 with ThreadPoolExecutor(max_workers=8) as ex:
-                    list(ex.map(lambda n: ssh_run(n, key_file, ssh_bin, f"ls -la {build_dir}/a_base_91cbc07.o {build_dir}/c_plus_6f4114f.o {build_dir}/dispatch_multirank_host >/dev/null", 20), nodes))
+                    list(ex.map(lambda n: ssh_run(n, key_file, ssh_bin, f"ls -la {build_dir}/final_clean.o {build_dir}/dispatch_multirank_host >/dev/null", 20), nodes))
 
         def launch(cname: str, obj_name: str, dist_args: str, phase: str, iters: int, port: int, dom: int) -> tuple[bool, list[str], list[str]]:
             trace_dir = f"{run_root}/{cname}"
@@ -704,12 +702,8 @@ else:
 
         if not build_err:
             cases = [
-                ("A_base_bal",      "a_base_91cbc07",      "--route-dist balanced",   30, 29910, 120),
-                ("B_bar5_bal",      "b_plus_5b4c4a4",      "--route-dist balanced",   30, 29920, 121),
-                ("C_preissue_bal",  "c_plus_6f4114f",      "--route-dist balanced",   30, 29930, 122),
-                ("D_pre_nobk_bal",  "d_6f4114f_nobackoff", "--route-dist balanced",   30, 29940, 123),
-                ("A_base_hotexp",   "a_base_91cbc07",      "--route-dist hot_expert", 20, 29950, 124),
-                ("C_preissue_hot",  "c_plus_6f4114f",      "--route-dist hot_expert", 20, 29960, 125),
+                ("final_bal_30i",  "final_clean", "--route-dist balanced",   30, 29910, 120),
+                ("final_hot_20i",  "final_clean", "--route-dist hot_expert", 20, 29920, 121),
             ]
             for cname, obj_name, dargs, iters, port, dom in cases:
                 rec = {"name": cname, "obj": obj_name, "args": dargs, "iters": iters}
@@ -726,7 +720,7 @@ else:
                     rec["ttfb"] = [ln for ln in tlines if "TTFB(us):" in ln or "[DISPATCH-TRACE]" in ln][:2]
                     if ok_t:
                         rec["deep"] = trace_stats(cname)
-                        if cname in ("A_base_bal", "C_preissue_bal"):
+                        if cname in ("final_bal_30i", "final_hot_20i"):
                             tp = f"{run_root}/{cname}/T1024_rank0000_trace.json"
                             rc_c, out_c, _ = ssh_run(nodes[0], key_file, ssh_bin, f"cat '{tp}'", 30)
                             if rc_c == 0 and '{"' in out_c:
