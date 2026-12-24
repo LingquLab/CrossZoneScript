@@ -236,8 +236,9 @@ def make_custom_order_local_first(world=64):
 
 def build_and_distribute():
     bin_shared = INSTALL_SHARED / "bin" / "tilexr_combine_ht_test"
+    diag_kernel = INSTALL_SHARED / "lib64" / "tilexr" / "kernels" / "tilexr_diagnostics_op.o"
     stamp = INSTALL_SHARED / ".built_commit"
-    if not (bin_shared.is_file() and stamp.is_file() and stamp.read_text().strip() == COMMIT):
+    if not (bin_shared.is_file() and diag_kernel.is_file() and stamp.is_file() and stamp.read_text().strip() == COMMIT):
         build_dir = Path(f"/tmp/tilexr/admin/build_{TAG}")
         stage_install = Path(f"{INSTALL_SHARED}_stage")
         cmd = f"""
@@ -269,10 +270,12 @@ cmake -S "{REPO}" -B "{build_dir}" \
   -DTILEXR_PROFILING_BUILD_TESTS=OFF
 cmake --build "{build_dir}" --target tilexr_combine_ht_test -j 64
 rm -rf "{stage_install}"
-mkdir -p "{stage_install}/bin" "{stage_install}/lib64"
+mkdir -p "{stage_install}/bin" "{stage_install}/lib64/tilexr/kernels"
 cp -f "{build_dir}/src/moonep/combine_ht/tilexr_combine_ht_test" "{stage_install}/bin/tilexr_combine_ht_test"
 cp -f "{build_dir}/src/moonep/combine_ht/tilexr_combine_ht_acl.json" "{stage_install}/bin/tilexr_combine_ht_acl.json"
 find "{build_dir}/src" -maxdepth 4 -name "libtile*.so*" -exec cp -af -t "{stage_install}/lib64/" {{}} +
+find "{build_dir}/src" -name "tilexr_*.o" -exec cp -af -t "{stage_install}/lib64/tilexr/kernels/" {{}} +
+ls -la "{stage_install}/lib64/tilexr/kernels/"
 echo "{COMMIT}" > "{stage_install}/.built_commit"
 rm -rf "{INSTALL_SHARED}_old"
 [ ! -d "{INSTALL_SHARED}" ] || mv "{INSTALL_SHARED}" "{INSTALL_SHARED}_old"
