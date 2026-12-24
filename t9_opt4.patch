@@ -15,14 +15,14 @@ index f167d85..ec6905e 100644
              const JsonValue* portsValue = FindMember(*addressObject, "ports");
              std::vector<std::string> ports;
 diff --git a/src/ep/combine_ht/common/combine_ht.h b/src/ep/combine_ht/common/combine_ht.h
-index 8956e2a..4a2fb9b 100644
+index 8956e2a..dccff1f 100644
 --- a/src/ep/combine_ht/common/combine_ht.h
 +++ b/src/ep/combine_ht/common/combine_ht.h
 @@ -82,6 +82,7 @@ struct PipelineArgs {
      uint32_t localQpBase, localQpStride, finalBlocks, finalPipeline;
      uint64_t fmReturnRanges;
      uint64_t interGatherRows, interGatherTasks, interGatherRanges;
-+    uint32_t reuseInterleave, interVisitRows, reuseReducerOverlap;
++    uint32_t reuseInterleave, interVisitRows, reuseReducerOverlap, interEagerProbe;
  };
  static_assert(offsetof(PipelineArgs, send) == sizeof(KernelArgs), "HT pipeline ABI");
  struct PipelineFenceArgs {
@@ -273,7 +273,7 @@ index aa7dfe3..c66e1bb 100644
                  return status;
              }
 diff --git a/src/ep/combine_ht/host/combine_ht_pipeline.cpp b/src/ep/combine_ht/host/combine_ht_pipeline.cpp
-index c305ef4..902e22f 100644
+index c305ef4..fec5b0d 100644
 --- a/src/ep/combine_ht/host/combine_ht_pipeline.cpp
 +++ b/src/ep/combine_ht/host/combine_ht_pipeline.cpp
 @@ -6,6 +6,7 @@
@@ -284,7 +284,7 @@ index c305ef4..902e22f 100644
  #include <tuple>
  #include <acl/acl_rt.h>
  #include "final_reduce_types.h"
-@@ -235,6 +236,13 @@ static int RunPipelineWithOptions(const TileXRCombineHTConfig *config,
+@@ -235,6 +236,14 @@ static int RunPipelineWithOptions(const TileXRCombineHTConfig *config,
      args.localQpStride = 1;
      args.finalBlocks = blocks;
      args.finalPipeline = options->final_reduce_pipeline;
@@ -295,6 +295,7 @@ index c305ef4..902e22f 100644
 +    args.reuseInterleave = readEnvU32("TILEXR_COMBINE_HT_REUSE_INTERLEAVE") ? 1U : 0U;
 +    args.interVisitRows = readEnvU32("TILEXR_COMBINE_HT_INTER_VISIT_ROWS");
 +    args.reuseReducerOverlap = readEnvU32("TILEXR_COMBINE_HT_REUSE_REDUCER_OVERLAP") ? 1U : 0U;
++    args.interEagerProbe = readEnvU32("TILEXR_COMBINE_HT_INTER_EAGER_PROBE") ? 1U : 0U;
      if (b->expert_input && b->expert_input != local.input) {
          const uint32_t rows = b->actual_input_rows ? b->actual_input_rows : config->input_rows;
          const uint64_t bytes = uint64_t(rows) * config->hidden * layout->element_bytes;
@@ -1313,7 +1314,7 @@ index 851d872..6836214 100644
      }
  };
 diff --git a/src/ep/combine_ht/kernels/inter_server_send_worker.h b/src/ep/combine_ht/kernels/inter_server_send_worker.h
-index fcfbd52..a6de4c2 100644
+index fcfbd52..6dab7a9 100644
 --- a/src/ep/combine_ht/kernels/inter_server_send_worker.h
 +++ b/src/ep/combine_ht/kernels/inter_server_send_worker.h
 @@ -30,14 +30,18 @@ constexpr uint32_t kWqeWords = kWqeBytes / sizeof(uint64_t);
@@ -1496,15 +1497,16 @@ index fcfbd52..a6de4c2 100644
  
  namespace Profile = TileXREpHt;
  
-@@ -134,6 +203,7 @@ struct InterGatherView {
+@@ -134,6 +203,8 @@ struct InterGatherView {
      uint32_t epGroups;
      bool groupFirst;
      bool interleave;
 +    uint32_t visitRows = 0;
++    bool eagerProbe = false;
  };
  
  class SharedQpTransport {
-@@ -142,8 +212,10 @@ public:
+@@ -142,8 +213,10 @@ public:
          const SendConfig &config, uint32_t owner, TPipe &pipe, TileXR::Profiling::DirectWriter &writer, bool detailed,
          bool grouped, uint32_t qpOwner, const InterGatherView &gather)
          : args_(reinterpret_cast<__gm__ TileXR::CommArgs *>(comm)), workspace_(workspace), forward_(forward),
@@ -1517,7 +1519,7 @@ index fcfbd52..a6de4c2 100644
            shared_((args_->extraFlag & TileXR::ExtraFlag::UDMA_SHARED_QP) != 0), queue_(pipe), writer_(writer),
            detailed_(detailed)
      {
-@@ -154,19 +226,53 @@ public:
+@@ -154,19 +227,53 @@ public:
          pipe.InitBuffer(rangesCache_, kSlotBytes);
          pipe.InitBuffer(order_, Align512(uint64_t(ScheduleWords(c_.world)) * sizeof(uint32_t)));
          pipe.InitBuffer(ready_, kReadyScratchBytes);
@@ -1573,7 +1575,7 @@ index fcfbd52..a6de4c2 100644
          SetFlag<HardEvent::V_S>(EVENT_ID0);
          WaitFlag<HardEvent::V_S>(EVENT_ID0);
  #endif
-@@ -244,33 +350,77 @@ public:
+@@ -244,33 +351,77 @@ public:
          activeSlot_ = slot;
          if (cachePeer_[slot] != peer) {
              cachePeer_[slot] = peer;
@@ -1674,7 +1676,7 @@ index fcfbd52..a6de4c2 100644
              auto *info = TileXR::GetUDMAInfo(args_);
              for (uint32_t jetty = 0; jetty < jetties_; ++jetty) {
                  const uint32_t ch = slot * jetties_ + jetty;
-@@ -278,6 +428,7 @@ public:
+@@ -278,6 +429,7 @@ public:
                  if (!shared_ || !channelInit_[ch]) {
                      head_[ch] = queue_.Load(sq->headAddr);
                      wqeCnt_[ch] = queue_.Load(sq->wqeCntAddr);
@@ -1682,7 +1684,7 @@ index fcfbd52..a6de4c2 100644
                      channelInit_[ch] = true;
                  }
              }
-@@ -303,14 +454,30 @@ public:
+@@ -303,14 +455,30 @@ public:
          validRows_[activeSlot_] = count;
          return count;
      }
@@ -1719,7 +1721,7 @@ index fcfbd52..a6de4c2 100644
              GlobalTensor<int32_t> gm;
              gm.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(
                  forward_ + (uint64_t(peer) * c_.forwardCapacity + first) * kForwardRecordWords * sizeof(int32_t)));
-@@ -321,14 +488,56 @@ public:
+@@ -321,14 +489,56 @@ public:
                  DataCopyPadExtParams<int32_t> {false, 0, 0, 0});
              SetFlag<HardEvent::MTE2_S>(EVENT_ID0);
              WaitFlag<HardEvent::MTE2_S>(EVENT_ID0);
@@ -1778,7 +1780,7 @@ index fcfbd52..a6de4c2 100644
      __aicore__ bool ProbeReady(uint32_t stage, bool firstProbe)
      {
  #if defined(TILEXR_ENABLE_PROFILING) && TILEXR_ENABLE_PROFILING == 1
-@@ -357,6 +566,7 @@ public:
+@@ -357,6 +567,7 @@ public:
      __aicore__ uint32_t BindPeer(uint32_t slot, uint32_t peer, int32_t count, bool &ready, bool &advanced)
      {
          ready = true;
@@ -1786,7 +1788,7 @@ index fcfbd52..a6de4c2 100644
          if (shared_ && cachePeer_[slot] != peer) {
              auto *info = TileXR::GetUDMAInfo(args_);
              for (uint32_t jetty = 0; jetty < jetties_; ++jetty) {
-@@ -376,12 +586,12 @@ public:
+@@ -376,12 +587,12 @@ public:
                  ready &= drained;
                  if (drained) {
                      sharedLastPeer_[ch] = kMaxWorld;
@@ -1802,7 +1804,7 @@ index fcfbd52..a6de4c2 100644
          if (ready) {
              SelectPeer(slot, peer, count);
          }
-@@ -506,7 +716,8 @@ public:
+@@ -506,7 +717,8 @@ public:
          chunk_ = cursor.chunk;
          uint64_t channel = uint64_t(1) << cursor.jetty;
          if (pendingMask_ & channel) {
@@ -1812,7 +1814,7 @@ index fcfbd52..a6de4c2 100644
          }
          if (cursor.row < cursor.rowEnd) {
              const uint32_t end = cursor.rowEnd - cursor.row < capacity_ ? cursor.rowEnd : cursor.row + capacity_;
-@@ -522,7 +733,23 @@ public:
+@@ -522,7 +734,23 @@ public:
                      gather_.gatherOffset + (packed >> 32) * RowBytes());
              }
              Mark(true);
@@ -1837,7 +1839,7 @@ index fcfbd52..a6de4c2 100644
          }
  
          const uint32_t status = NotifyPass<true, Nonblocking>(channel, cursor.chunk, cursor.done, advanced);
-@@ -591,35 +818,77 @@ public:
+@@ -591,35 +819,77 @@ public:
          }
  
          if (pendingMask_ & channels) {
@@ -1928,7 +1930,7 @@ index fcfbd52..a6de4c2 100644
      }
  
      __aicore__ uint32_t Interleave(TPipe &pipe)
-@@ -636,7 +905,7 @@ public:
+@@ -636,7 +906,7 @@ public:
              }
              return Success;
          }
@@ -1937,7 +1939,7 @@ index fcfbd52..a6de4c2 100644
          uint32_t ids[kMaxPeersPerOwner], order[kMaxPeersPerOwner];
          uint32_t groupIds[kMaxPeersPerOwner], groupForVisit[kMaxPeersPerOwner];
          uint32_t groupIndex[kMaxWorld];
-@@ -647,7 +916,7 @@ public:
+@@ -647,7 +917,7 @@ public:
          for (uint32_t visit = 0; visit < count; ++visit) {
              const uint32_t peer = PeerAt(PeerOrdinal(c_, owner_, visit));
              ids[visit] = peer;
@@ -1946,33 +1948,40 @@ index fcfbd52..a6de4c2 100644
              const uint32_t group = GroupForPeer(peer);
              if (groupIndex[group] == kMaxWorld) {
                  groupIds[groups] = group;
-@@ -701,8 +970,23 @@ public:
+@@ -701,8 +971,30 @@ public:
              uint32_t pending = count;
              while (pending) {
                  bool advanced = false, waitingSq = gather.chunk < c_.chunks;
 -                for (uint32_t group = 0; group < groups; ++group) {
 -                    advanced |= pages[group].Probe(groupIds[group] * c_.chunks, ready[group * pageWords], *this);
-+                // 仅当存在空闲且当前无可用 ready chunk 的活跃 peer 时才探测其 group 的 ready 标志，
-+                // 避免在所有 peer 都忙于发送（尤其是细粒度 vr=4/8）时每轮做无缓存 GM 轮询。
-+                for (uint32_t word = 0; word < words; ++word) {
-+                    for (uint64_t bits = active[word]; bits; bits &= bits - 1U) {
-+                        const uint32_t visit = word * kRankMaskBits + __builtin_ctzll(bits);
-+                        const uint32_t index =
-+                            ChunkVisitIndex(order, count, visit, first, c_.rotateStartByChunk != 0);
-+                        if (returns[index].chunk == UINT32_MAX) {
-+                            const uint32_t group = groupForVisit[index];
-+                            if (pages[group].HasPendingProbes() &&
-+                                pages[group].Next(ready[group * pageWords], done[index * pageWords],
-+                                    completedWords[index]) == UINT32_MAX) {
-+                                advanced |= pages[group].Probe(
-+                                    groupIds[group] * c_.chunks, ready[group * pageWords], *this);
++                if (gather_.eagerProbe) {
++                    for (uint32_t group = 0; group < groups; ++group) {
++                        advanced |= pages[group].Probe(
++                            groupIds[group] * c_.chunks, ready[group * pageWords], *this);
++                    }
++                } else {
++                    // 仅当存在空闲且当前无可用 ready chunk 的活跃 peer 时才探测其 group 的 ready 标志，
++                    // 避免在所有 peer 都忙于发送（尤其是细粒度 vr=4/8）时每轮做无缓存 GM 轮询。
++                    for (uint32_t word = 0; word < words; ++word) {
++                        for (uint64_t bits = active[word]; bits; bits &= bits - 1U) {
++                            const uint32_t visit = word * kRankMaskBits + __builtin_ctzll(bits);
++                            const uint32_t index =
++                                ChunkVisitIndex(order, count, visit, first, c_.rotateStartByChunk != 0);
++                            if (returns[index].chunk == UINT32_MAX) {
++                                const uint32_t group = groupForVisit[index];
++                                if (pages[group].HasPendingProbes() &&
++                                    pages[group].Next(ready[group * pageWords], done[index * pageWords],
++                                        completedWords[index]) == UINT32_MAX) {
++                                    advanced |= pages[group].Probe(
++                                        groupIds[group] * c_.chunks, ready[group * pageWords], *this);
++                                }
 +                            }
 +                        }
 +                    }
                  }
                  const bool gatherBuffered = (pendingMask_ & gatherChannels) && held[0] == UINT32_MAX;
                  const bool gatherFirst = gatherTurn || gatherBuffered;
-@@ -781,9 +1065,10 @@ public:
+@@ -781,9 +1073,10 @@ public:
      {
          Mark(true);
          uint64_t idle = 0;
@@ -1984,7 +1993,7 @@ index fcfbd52..a6de4c2 100644
              if (status != Success) {
                  return status;
              }
-@@ -795,20 +1080,55 @@ public:
+@@ -795,20 +1088,55 @@ public:
          return Success;
      }
  
@@ -2045,7 +2054,7 @@ index fcfbd52..a6de4c2 100644
              bool ready = true;
              if (ReserveChannel<Nonblocking>(info, channel, peer, count + 1U, ready, advanced) != Success) {
                  return TransportError;
-@@ -819,10 +1139,17 @@ public:
+@@ -819,10 +1147,17 @@ public:
              if (!activeChannels) {
                  MarkInter(Profile::InterFlushBegin, chunk_);
              }
@@ -2064,7 +2073,7 @@ index fcfbd52..a6de4c2 100644
              queues.SetValue(base + 3U, totalPending);
              totalPending += count;
              ++activeChannels;
-@@ -830,27 +1157,31 @@ public:
+@@ -830,27 +1165,31 @@ public:
          if (!totalPending) {
              return Success;
          }
@@ -2101,7 +2110,7 @@ index fcfbd52..a6de4c2 100644
              TileXR::UDMAMte3CopyToSq(
                  source, 0, reinterpret_cast<__gm__ uint8_t *>(sq->bufAddr) + index * kWqeBytes, first * kWqeBytes);
              if (first != count) {
-@@ -866,15 +1197,22 @@ public:
+@@ -866,15 +1205,22 @@ public:
          uint64_t bellCycles[kMaxChannels];
  #endif
          for (uint32_t k = 0; k < activeChannels; ++k) {
@@ -2128,7 +2137,7 @@ index fcfbd52..a6de4c2 100644
  #if defined(TILEXR_ENABLE_PROFILING) && TILEXR_ENABLE_PROFILING == 1
              if (detailed_) {
                  bellCycles[k] = GetSystemCycle();
-@@ -884,6 +1222,9 @@ public:
+@@ -884,6 +1230,9 @@ public:
              RecordTouched(channel, jetty, peer);
              pending_[channel] = 0;
              pendingMask_ &= ~(uint64_t(1) << channel);
@@ -2138,7 +2147,7 @@ index fcfbd52..a6de4c2 100644
          }
          advanced = true;
          MarkInter(Profile::InterDoorbellsEnd, activeChannels);
-@@ -891,8 +1232,9 @@ public:
+@@ -891,8 +1240,9 @@ public:
          if (detailed_) {
              for (uint32_t k = 0; k < activeChannels; ++k) {
                  const uint32_t base = k * kQueueWords;
@@ -2150,7 +2159,7 @@ index fcfbd52..a6de4c2 100644
              }
          }
  #endif
-@@ -956,86 +1298,7 @@ public:
+@@ -956,86 +1306,7 @@ public:
          }
          return Success;
  #else
@@ -2238,7 +2247,7 @@ index fcfbd52..a6de4c2 100644
  #endif
      }
      __aicore__ uint32_t Drain()
-@@ -1257,29 +1520,33 @@ private:
+@@ -1257,29 +1528,33 @@ private:
      uint32_t owner_, qpOwner_;
      InterGatherView gather_;
      uint32_t gatherPage_ = UINT32_MAX;
@@ -2768,7 +2777,7 @@ index 9f8b551..d083af1 100644
  #endif
      uint32_t bank_ = 0;
 diff --git a/src/ep/combine_ht/kernels/pipeline_kernel.h b/src/ep/combine_ht/kernels/pipeline_kernel.h
-index ed1b1f7..5dfab17 100644
+index ed1b1f7..0ec77f5 100644
 --- a/src/ep/combine_ht/kernels/pipeline_kernel.h
 +++ b/src/ep/combine_ht/kernels/pipeline_kernel.h
 @@ -141,7 +141,7 @@ __aicore__ inline uint32_t InterleaveLocalPeers(const LocalSendView &view, uint3
@@ -2811,7 +2820,7 @@ index ed1b1f7..5dfab17 100644
 -                EpGroups(local.config), args.finalPipeline == 0, args.finalPipeline && !local.config.ep_group_size});
 +                EpGroups(local.config), args.finalPipeline == 0 && local.config.ep_group_size != 0,
 +                !localReplay && !local.config.ep_group_size && (args.finalPipeline || args.reuseInterleave),
-+                args.interVisitRows});
++                args.interVisitRows, args.interEagerProbe != 0U});
      } else {
          ReduceView view {local.workspace, local.input, local.forward, local.ranges, local.stage_done_desc, local.config,
              local.layout, local.layout.groups * local.layout.chunks, core - local.config.reduce_core_begin,
@@ -2877,41 +2886,44 @@ index ed1b1f7..5dfab17 100644
      if (timingOnly) {
          Mark(timing, End);
 diff --git a/tests/moonep_combine_ht/integration.cpp b/tests/moonep_combine_ht/integration.cpp
-index b9ac6a7..e23e05e 100644
+index b9ac6a7..85e98f6 100644
 --- a/tests/moonep_combine_ht/integration.cpp
 +++ b/tests/moonep_combine_ht/integration.cpp
 @@ -130,6 +130,7 @@ struct RunSpec {
      bool splitsSpecified = false;
      uint32_t clockAlign = 0;
      uint32_t visitPolicy = 0, rotateByChunk = 0, timingOnly = 0, actualInputRows = 0, gatherVisitPolicy = 0;
-+    uint32_t reuseInterleave = 0, interVisitRows = 0, reuseReducerOverlap = 0;
++    uint32_t reuseInterleave = 0, interVisitRows = 0, reuseReducerOverlap = 0, interEagerProbe = 0;
      uint32_t iterations = 2, device = 0, finalBlocks = 0, finalPipeline = 0, experts = 0;
      uint32_t detailedRound = UINT32_MAX;
      int domain = 209;
-@@ -522,6 +523,9 @@ void ApplyOption(RunSpec &spec, const std::string &option, const std::string &va
+@@ -522,6 +523,10 @@ void ApplyOption(RunSpec &spec, const std::string &option, const std::string &va
      else if (option == "--clock-align") spec.clockAlign = n;
      else if (option == "--visit-policy") spec.visitPolicy = n;
      else if (option == "--rotate-start-by-chunk") spec.rotateByChunk = n;
 +    else if (option == "--reuse-interleave") spec.reuseInterleave = n;
 +    else if (option == "--inter-visit-rows") spec.interVisitRows = n;
 +    else if (option == "--reuse-reducer-overlap") spec.reuseReducerOverlap = n;
++    else if (option == "--inter-eager-probe") spec.interEagerProbe = n;
      else if (option == "--intra-cores") c.intra_send_cores = n;
      else if (option == "--inter-cores") c.inter_send_cores = n;
      else if (option == "--peer-slots") c.inter_peer_slots = n;
 diff --git a/tests/moonep_combine_ht/pipeline_integration.h b/tests/moonep_combine_ht/pipeline_integration.h
-index 97da641..c871cbc 100644
+index 97da641..28db0aa 100644
 --- a/tests/moonep_combine_ht/pipeline_integration.h
 +++ b/tests/moonep_combine_ht/pipeline_integration.h
-@@ -70,6 +70,12 @@ void RunPipelineDeviceBatch(const std::vector<RunSpec> &specs, const std::vector
+@@ -70,6 +70,14 @@ void RunPipelineDeviceBatch(const std::vector<RunSpec> &specs, const std::vector
  
          for (size_t caseIdx = 0; caseIdx < specs.size(); ++caseIdx) {
              const auto &spec = specs[caseIdx];
 +            const std::string reuseInterleaveStr = std::to_string(spec.reuseInterleave ? 1U : 0U);
 +            const std::string interVisitRowsStr = std::to_string(spec.interVisitRows);
 +            const std::string reuseOverlapStr = std::to_string(spec.reuseReducerOverlap ? 1U : 0U);
++            const std::string eagerProbeStr = std::to_string(spec.interEagerProbe ? 1U : 0U);
 +            setenv("TILEXR_COMBINE_HT_REUSE_INTERLEAVE", reuseInterleaveStr.c_str(), 1);
 +            setenv("TILEXR_COMBINE_HT_INTER_VISIT_ROWS", interVisitRowsStr.c_str(), 1);
 +            setenv("TILEXR_COMBINE_HT_REUSE_REDUCER_OVERLAP", reuseOverlapStr.c_str(), 1);
++            setenv("TILEXR_COMBINE_HT_INTER_EAGER_PROBE", eagerProbeStr.c_str(), 1);
              const bool crossServer = mode == "pipeline" || mode == "inter-send";
              Fixture f(spec.c, spec.experts, spec.routeFile, (crossServer || finalOnly) && spec.experts,
                  spec.options.visit_policy, spec.customPeerOrders.empty() ? nullptr : spec.customPeerOrders.data(),
