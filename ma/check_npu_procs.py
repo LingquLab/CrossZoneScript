@@ -35,7 +35,7 @@ def main():
     cmd = f"python3 -c 'import base64; exec(base64.b64decode(\"{b64}\").decode())'"
     res = mw.run_remote(
         parsed=parsed, key_file=key_file, port_range=port_range, fallback_end=31000,
-        exec_cmd=cmd, selected_workers=DUAL_8, timeout=60,
+        exec_cmd=cmd, selected_workers=None, timeout=60,
     )
     for w in res.get("workers", []):
         info = None
