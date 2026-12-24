@@ -61,7 +61,7 @@ def main() -> int:
             "w0_env = {k: v[:180] for k, v in os.environ.items() if any(t in k for t in ('ASCEND','ATB','CANN','OP_','OMNI','HCCL','PYTHON','CUSTOM'))}\n"
             # Check and cleanly terminate only our own hung run matching clean_tag or pretrain_omni on w0..w3
             "cleaned = {}\n"
-            f"tag = {clean_tag!r}\n"
+            f"clean_tag = {clean_tag!r}\n"
             "for idx, ip in enumerate(" + repr(ips) + "):\n"
             "    clean_script = (\n"
             "        'import json, os, signal, time\\n'\n"
