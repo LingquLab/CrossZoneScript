@@ -2,12 +2,14 @@
 #include <acl/acl.h>
 #include <acl/acl_rt.h>
 
+#include <algorithm>
 #include <csignal>
 #include <csetjmp>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <dlfcn.h>
 #include <numa.h>
 #include <numaif.h>
@@ -16,8 +18,6 @@
 #include <sys/mman.h>
 #include <unistd.h>
 #include <vector>
-#include <string>
-#include <algorithm>
 
 static sigjmp_buf g_segv_env;
 static volatile sig_atomic_t g_in_probe = 0;
@@ -29,6 +29,13 @@ static void SegvHandler(int sig)
     }
     signal(sig, SIG_DFL);
     raise(sig);
+}
+
+static double NowMs()
+{
+    struct timespec ts{};
+    clock_gettime(CLOCK_MONOTONIC_RAW, &ts);
+    return ts.tv_sec * 1000.0 + ts.tv_nsec * 1e-6;
 }
 
 static uint64_t ExpectedWord(uint64_t roundId, uint64_t devId, uint64_t wordIdx)
@@ -84,20 +91,20 @@ static bool VerifyHbmFromNpu(aclrtStream stream, void* buf, void* outDev, uint64
         std::printf("  [VERIFY %s] sync failed ret=%d\n", label, (int)r);
         return false;
     }
-    uint64_t hostOut[kBlks * 4]{};
+    uint64_t hostOut[kBlks * 16]{};
     aclrtMemcpy(hostOut, sizeof(hostOut), outDev, sizeof(hostOut), ACL_MEMCPY_DEVICE_TO_HOST);
     uint64_t totalBad = 0;
     for (uint32_t b = 0; b < kBlks; ++b) {
-        totalBad += hostOut[b * 4 + 0];
+        totalBad += hostOut[b * 16 + 0];
     }
     if (totalBad != 0) {
         for (uint32_t b = 0; b < kBlks; ++b) {
-            if (hostOut[b * 4 + 0] != 0) {
-                std::printf("  [VERIFY %s] FAIL mismatches=%llu firstIdx=%llu got=0x%llx exp=0x%llx\n",
-                            label, (unsigned long long)totalBad,
-                            (unsigned long long)hostOut[b * 4 + 1],
-                            (unsigned long long)hostOut[b * 4 + 2],
-                            (unsigned long long)hostOut[b * 4 + 3]);
+            if (hostOut[b * 16 + 0] != 0) {
+                std::printf("  [VERIFY %s] FAIL blk=%u mismatches=%llu firstIdx=%llu got=0x%llx exp=0x%llx\n",
+                            label, b, (unsigned long long)totalBad,
+                            (unsigned long long)hostOut[b * 16 + 1],
+                            (unsigned long long)hostOut[b * 16 + 2],
+                            (unsigned long long)hostOut[b * 16 + 3]);
                 break;
             }
         }
@@ -147,43 +154,66 @@ static void* AllocNumaHost(size_t bytes, int numaId, bool useThp)
     return p;
 }
 
+static void RunCpuHbmFullVerify(aclrtStream stream, void* ptr, void* outDev, int devId, const char* name)
+{
+    const uint64_t sizes[] = {64ULL, 4096ULL, 1ULL << 20, 64ULL << 20};
+    for (int si = 0; si < 4; ++si) {
+        uint64_t b = sizes[si];
+        CpuFillPattern(ptr, b, 100 + si, devId);
+        bool v1 = VerifyHbmFromNpu(stream, ptr, outDev, b, 100 + si, devId, "CPU->HBM");
+        launch_a5_verify_fill(16, stream, ptr, outDev, b, 200 + si, devId, 0U);
+        aclrtSynchronizeStream(stream);
+        bool v2 = VerifyCpuRead(ptr, b, 200 + si, devId, "HBM->CPU");
+        std::printf("  [%s] size=%llu B: CPU->NPU=%s NPU->CPU=%s\n",
+                    name, (unsigned long long)b, v1 ? "PASS" : "FAIL", v2 ? "PASS" : "FAIL");
+    }
+}
+
 int main(int argc, char** argv)
 {
     int devId = (argc > 1) ? std::atoi(argv[1]) : 0;
     int localNuma = (devId == 0 || devId == 1 || devId == 6 || devId == 7) ? 3 : 1;
-    std::printf("=== P0 Capability Probe & 100%% Bit Verification (devId=%d, localNuma=%d) ===\n", devId, localNuma);
+    std::printf("=== P0-v2 Capability Probe & 100%% Bit Verification (devId=%d, localNuma=%d) ===\n", devId, localNuma);
 
-    // Pin probe thread to local NUMA
     numa_run_on_node(localNuma);
-
-    aclError ret = aclInit(nullptr);
-    if (ret != ACL_SUCCESS) {
-        std::printf("aclInit failed: %d\n", (int)ret);
-        return 1;
-    }
-    ret = aclrtSetDevice(devId);
-    if (ret != ACL_SUCCESS) {
-        std::printf("aclrtSetDevice(%d) failed: %d\n", devId, (int)ret);
-        aclFinalize();
-        return 1;
-    }
+    aclInit(nullptr);
+    aclrtSetDevice(devId);
     aclrtStream stream = nullptr;
     aclrtCreateStream(&stream);
 
-    // 1. Capabilities & DeviceInfo
     aclrtHostMemMapCapability capAiv = ACL_RT_HOST_MEM_MAP_NOT_SUPPORTED;
-    ret = aclrtHostMemMapCapabilities(devId, ACL_RT_HAC_TYPE_AIV, &capAiv);
+    aclError ret = aclrtHostMemMapCapabilities(devId, ACL_RT_HAC_TYPE_AIV, &capAiv);
     std::printf("[CAP] aclrtHostMemMapCapabilities(AIV): ret=%d cap=%d\n", (int)ret, (int)capAiv);
 
+    // 16 blocks * 128 bytes = 2048 bytes (alloc 16 KiB)
     void* outDev = nullptr;
-    aclrtMalloc(&outDev, 4096, ACL_MEM_MALLOC_HUGE_FIRST);
+    aclrtMalloc(&outDev, 16384, ACL_MEM_MALLOC_HUGE_FIRST);
+    const size_t probeSz = 64ULL << 20;
 
-    // 2. Probe CPU direct access to Device HBM
     std::printf("\n--- [SECTION A] CPU Direct MEM to Device HBM Probes ---\n");
-    const size_t probeSz = 64ULL << 20; // 64 MiB
 
-    // A1: VMM aclrtMemMapNoAccess + aclrtMemSetAccess (Device RW + Host_NUMA RW)
-    auto testVmmCpuHbm = [&](bool useNoAccess, aclrtMemLocationType hostLocType, uint32_t hostLocId, const char* name) {
+    // A0: Test aclrtReserveMemAddress alignment & flags matrix
+    for (size_t align : {(size_t)0, (size_t)(2ULL << 20)}) {
+        for (uint64_t fl : {0ULL, 1ULL, 2ULL}) {
+            void* vp = nullptr;
+            aclError r = aclrtReserveMemAddress(&vp, probeSz, align, nullptr, fl);
+            std::printf("  [ReserveProbe] align=%zu flags=%llu -> ret=%d vp=%p\n",
+                        align, (unsigned long long)fl, (int)r, vp);
+            if (r == ACL_SUCCESS && vp) {
+                aclrtReleaseMemAddress(vp);
+            }
+        }
+    }
+    // Also test aclrtReserveMemAddressNoUCMemory
+    {
+        void* vp = nullptr;
+        aclError r = aclrtReserveMemAddressNoUCMemory(&vp, probeSz, 0, nullptr, 0);
+        std::printf("  [ReserveNoUCProbe] align=0 flags=0 -> ret=%d vp=%p\n", (int)r, vp);
+        if (r == ACL_SUCCESS && vp) aclrtReleaseMemAddress(vp);
+    }
+
+    // A1: VMM Device HBM with alignment=0 and flags=0 (plus test NoAccess & MapMem & SetAccess)
+    auto testVmmDevice = [&](bool useNoAccess, uint64_t resFlags, const char* name) {
         aclrtPhysicalMemProp prop{};
         prop.handleType = ACL_MEM_HANDLE_TYPE_NONE;
         prop.allocationType = ACL_MEM_ALLOCATION_TYPE_PINNED;
@@ -192,249 +222,117 @@ int main(int argc, char** argv)
         prop.location.id = static_cast<uint32_t>(devId);
 
         size_t gran = 0;
-        aclError r = aclrtMemGetAllocationGranularity(&prop, ACL_RT_MEM_ALLOC_GRANULARITY_RECOMMENDED, &gran);
+        aclrtMemGetAllocationGranularity(&prop, ACL_RT_MEM_ALLOC_GRANULARITY_RECOMMENDED, &gran);
         size_t sz = (gran > 0) ? ((probeSz + gran - 1) / gran) * gran : probeSz;
-        void* virPtr = nullptr;
-        aclrtDrvMemHandle handle = nullptr;
-        r = aclrtReserveMemAddress(&virPtr, sz, gran, nullptr, 0);
-        if (r != ACL_SUCCESS) {
-            std::printf("[%s] ReserveMemAddress failed ret=%d\n", name, (int)r);
-            return false;
-        }
-        r = aclrtMallocPhysical(&handle, sz, &prop, 0);
-        if (r != ACL_SUCCESS) {
-            std::printf("[%s] MallocPhysical failed ret=%d\n", name, (int)r);
-            aclrtReleaseMemAddress(virPtr);
-            return false;
-        }
-        r = useNoAccess ? aclrtMemMapNoAccess(virPtr, sz, 0, handle, 0)
-                        : aclrtMapMem(virPtr, sz, 0, handle, 0);
-        if (r != ACL_SUCCESS) {
-            std::printf("[%s] Map failed ret=%d\n", name, (int)r);
-            aclrtFreePhysical(handle);
-            aclrtReleaseMemAddress(virPtr);
-            return false;
-        }
-        aclrtMemAccessDesc descs[2]{};
-        descs[0].location.type = ACL_MEM_LOCATION_TYPE_DEVICE;
-        descs[0].location.id = static_cast<uint32_t>(devId);
-        descs[0].flags = ACL_RT_MEM_ACCESS_FLAGS_READWRITE;
-        descs[1].location.type = hostLocType;
-        descs[1].location.id = hostLocId;
-        descs[1].flags = ACL_RT_MEM_ACCESS_FLAGS_READWRITE;
-        aclError rSet = aclrtMemSetAccess(virPtr, sz, descs, 2);
-        std::printf("[%s] gran=%zu Map=%d SetAccess(dev+hostType%d/id%u)=%d\n",
-                    name, gran, (int)r, (int)hostLocType, hostLocId, (int)rSet);
-        PrintPtrAttr(name, virPtr);
+        void* vp = nullptr;
+        aclrtDrvMemHandle h = nullptr;
+        aclError r1 = aclrtReserveMemAddress(&vp, sz, 0, nullptr, resFlags);
+        aclError r2 = (r1 == ACL_SUCCESS) ? aclrtMallocPhysical(&h, sz, &prop, 0) : r1;
+        aclError r3 = (r2 == ACL_SUCCESS) ? (useNoAccess ? aclrtMemMapNoAccess(vp, sz, 0, h, 0) : aclrtMapMem(vp, sz, 0, h, 0)) : r2;
+        std::printf("[%s] gran=%zu res=%d phy=%d map=%d vp=%p\n", name, gran, (int)r1, (int)r2, (int)r3, vp);
+        if (r3 == ACL_SUCCESS) {
+            PrintPtrAttr(name, vp);
+            // Try CPU access before SetAccess
+            uint64_t rb = 0; int sig = 0;
+            bool ok0 = SafeCpuProbeRW(vp, rb, sig);
+            std::printf("  [%s] CPU RW before SetAccess: ok=%d sig=%d\n", name, (int)ok0, sig);
 
-        bool ok = false;
-        if (rSet == ACL_SUCCESS || !useNoAccess) {
-            uint64_t rb = 0;
-            int sig = 0;
-            bool cpuOk = SafeCpuProbeRW(virPtr, rb, sig);
-            std::printf("  [%s] CPU direct 8B RW: ok=%d sig=%d rb=0x%llx\n", name, (int)cpuOk, sig, (unsigned long long)rb);
-            if (cpuOk) {
-                // Full 64B / 4KiB / 1MiB / 64MiB bidirectional bit verification
-                const uint64_t sizes[] = {64ULL, 4096ULL, 1ULL << 20, 64ULL << 20};
-                ok = true;
-                for (int si = 0; si < 4; ++si) {
-                    uint64_t b = sizes[si];
-                    // CPU write -> dsb sy -> NPU verify
-                    CpuFillPattern(virPtr, b, 100 + si, devId);
-                    bool v1 = VerifyHbmFromNpu(stream, virPtr, outDev, b, 100 + si, devId, "CPU->HBM");
-                    // NPU write -> sync -> CPU verify
-                    launch_a5_verify_fill(16, stream, virPtr, outDev, b, 200 + si, devId, 0U);
-                    aclrtSynchronizeStream(stream);
-                    bool v2 = VerifyCpuRead(virPtr, b, 200 + si, devId, "HBM->CPU");
-                    std::printf("  [%s] size=%llu B: CPU->NPU=%s NPU->CPU=%s\n",
-                                name, (unsigned long long)b, v1 ? "PASS" : "FAIL", v2 ? "PASS" : "FAIL");
-                    if (!v1 || !v2) ok = false;
+            // Try SetAccess with various combinations
+            struct AccessTry { const char* desc; aclrtMemLocationType lt; uint32_t id; };
+            AccessTry tries[] = {
+                {"DEV+HOST_NUMA(local)", ACL_MEM_LOCATION_TYPE_HOST_NUMA, (uint32_t)localNuma},
+                {"DEV+HOST(0)",          ACL_MEM_LOCATION_TYPE_HOST, 0},
+                {"DEV+HOST_NUMA(0)",     ACL_MEM_LOCATION_TYPE_HOST_NUMA, 0},
+            };
+            bool passed = ok0;
+            for (auto& t : tries) {
+                aclrtMemAccessDesc descs[2]{};
+                descs[0].location = {(uint32_t)devId, ACL_MEM_LOCATION_TYPE_DEVICE};
+                descs[0].flags = ACL_RT_MEM_ACCESS_FLAGS_READWRITE;
+                descs[1].location = {t.id, t.lt};
+                descs[1].flags = ACL_RT_MEM_ACCESS_FLAGS_READWRITE;
+                aclError rs = aclrtMemSetAccess(vp, sz, descs, 2);
+                aclError rs1 = ACL_SUCCESS;
+                if (rs != ACL_SUCCESS) {
+                    // Also try single host descriptor (in case dev already has access)
+                    rs1 = aclrtMemSetAccess(vp, sz, &descs[1], 1);
                 }
+                bool ok1 = SafeCpuProbeRW(vp, rb, sig);
+                std::printf("  [%s] SetAccess(%s) ret2=%d ret1=%d -> CPU RW ok=%d sig=%d\n",
+                            name, t.desc, (int)rs, (int)rs1, (int)ok1, sig);
+                if (ok1 && !passed) {
+                    passed = true;
+                }
+            }
+            if (passed) {
+                RunCpuHbmFullVerify(stream, vp, outDev, devId, name);
             }
         }
         aclrtSynchronizeStream(stream);
-        aclrtUnmapMem(virPtr);
-        aclrtFreePhysical(handle);
-        aclrtReleaseMemAddress(virPtr);
-        return ok;
+        if (r3 == ACL_SUCCESS) aclrtUnmapMem(vp);
+        if (r2 == ACL_SUCCESS) aclrtFreePhysical(h);
+        if (r1 == ACL_SUCCESS) aclrtReleaseMemAddress(vp);
     };
 
-    bool vmmNoAccHostNuma = testVmmCpuHbm(true, ACL_MEM_LOCATION_TYPE_HOST_NUMA, localNuma, "VMM_NoAcc_HostNuma");
-    bool vmmNoAccHost0    = testVmmCpuHbm(true, ACL_MEM_LOCATION_TYPE_HOST, 0, "VMM_NoAcc_Host0");
-    bool vmmMapHostNuma   = testVmmCpuHbm(false, ACL_MEM_LOCATION_TYPE_HOST_NUMA, localNuma, "VMM_Map_HostNuma");
-    bool vmmMapHost0      = testVmmCpuHbm(false, ACL_MEM_LOCATION_TYPE_HOST, 0, "VMM_Map_Host0");
+    testVmmDevice(true, 0, "VMM_NoAcc_f0");
+    testVmmDevice(false, 0, "VMM_Map_f0");
+    testVmmDevice(true, 1, "VMM_NoAcc_f1");
+    testVmmDevice(false, 1, "VMM_Map_f1");
 
-    // A2: Plain aclrtMalloc direct CPU probe
-    {
-        void* p = nullptr;
-        aclError r = aclrtMalloc(&p, 4ULL << 20, ACL_MEM_MALLOC_HUGE_FIRST);
-        if (r == ACL_SUCCESS && p) {
-            PrintPtrAttr("aclrtMalloc_HUGE_FIRST", p);
-            uint64_t rb = 0; int sig = 0;
-            bool cpuOk = SafeCpuProbeRW(p, rb, sig);
-            std::printf("[aclrtMalloc_HUGE_FIRST] CPU direct 8B RW: ok=%d sig=%d rb=0x%llx\n", (int)cpuOk, sig, (unsigned long long)rb);
-            if (cpuOk) {
-                CpuFillPattern(p, 4ULL << 20, 301, devId);
-                bool v1 = VerifyHbmFromNpu(stream, p, outDev, 4ULL << 20, 301, devId, "aclrtMalloc CPU->HBM");
-                launch_a5_verify_fill(16, stream, p, outDev, 4ULL << 20, 302, devId, 0U);
-                aclrtSynchronizeStream(stream);
-                bool v2 = VerifyCpuRead(p, 4ULL << 20, 302, devId, "aclrtMalloc HBM->CPU");
-                std::printf("  [aclrtMalloc_HUGE_FIRST] 4MiB CPU->NPU=%s NPU->CPU=%s\n", v1 ? "PASS" : "FAIL", v2 ? "PASS" : "FAIL");
-            }
-            aclrtFree(p);
-        }
-    }
-
-    // A3: aclrtMallocWithCfg with VA_FLAG probe
-    for (uint32_t vf : {1U, 2U, 3U, 4U, 8U}) {
-        aclrtMallocAttribute attr{};
-        attr.attr = ACL_RT_MEM_ATTR_VA_FLAG;
-        attr.value.vaFlag = vf;
-        aclrtMallocConfig cfg{&attr, 1};
-        void* p = nullptr;
-        aclError r = aclrtMallocWithCfg(&p, 4ULL << 20, ACL_MEM_MALLOC_HUGE_FIRST, &cfg);
-        std::printf("[aclrtMallocWithCfg vaFlag=%u] ret=%d ptr=%p\n", vf, (int)r, p);
-        if (r == ACL_SUCCESS && p) {
-            PrintPtrAttr("MallocWithCfg", p);
-            uint64_t rb = 0; int sig = 0;
-            bool cpuOk = SafeCpuProbeRW(p, rb, sig);
-            std::printf("  [MallocWithCfg vaFlag=%u] CPU direct 8B RW: ok=%d sig=%d\n", vf, (int)cpuOk, sig);
-            aclrtFree(p);
-        }
-    }
-
-    // A4: Dynamic check for UVM aclrtMallocManaged
-    using MallocManagedFn = aclError (*)(void**, size_t, uint32_t);
-    auto fnManaged = reinterpret_cast<MallocManagedFn>(dlsym(RTLD_DEFAULT, "aclrtMallocManaged"));
-    std::printf("[UVM] dlsym(aclrtMallocManaged)=%p\n", (void*)fnManaged);
+    // A2: UVM aclrtMemAllocManaged (confirmed exported in libascendcl.so!)
+    using MemAllocManagedFn = aclError (*)(void**, size_t, uint32_t);
+    auto fnManaged = reinterpret_cast<MemAllocManagedFn>(dlsym(RTLD_DEFAULT, "aclrtMemAllocManaged"));
+    std::printf("[UVM] dlsym(aclrtMemAllocManaged)=%p\n", (void*)fnManaged);
     if (fnManaged) {
         void* mp = nullptr;
-        aclError r = fnManaged(&mp, 4ULL << 20, ACL_RT_MEM_ATTACH_GLOBAL);
-        std::printf("  [UVM] aclrtMallocManaged ret=%d ptr=%p\n", (int)r, mp);
+        aclError r = fnManaged(&mp, probeSz, ACL_RT_MEM_ATTACH_GLOBAL);
+        std::printf("  [UVM] aclrtMemAllocManaged(64MiB, ATTACH_GLOBAL) ret=%d ptr=%p\n", (int)r, mp);
         if (r == ACL_SUCCESS && mp) {
-            aclrtMemManagedLocation loc{ACL_MEM_LOCATIONTYPE_DEVICE, devId};
-            aclError rAdv = aclrtMemManagedAdvise(mp, 4ULL << 20, ACL_MEM_ADVISE_SET_PREFERRED_LOCATION, loc);
-            aclError rPre = aclrtMemManagedPrefetchAsync(mp, 4ULL << 20, loc, 0, stream);
+            PrintPtrAttr("UVM_initial", mp);
+            aclrtMemManagedLocation devLoc{ACL_MEM_LOCATIONTYPE_DEVICE, devId};
+            aclrtMemManagedLocation hostLoc{ACL_MEM_LOCATIONTYPE_HOST_NUMA, localNuma};
+            aclError rAdv1 = aclrtMemManagedAdvise(mp, probeSz, ACL_MEM_ADVISE_SET_PREFERRED_LOCATION, devLoc);
+            aclError rAdv2 = aclrtMemManagedAdvise(mp, probeSz, ACL_MEM_ADVISE_SET_ACCESSED_BY, hostLoc);
+            aclError rPre  = aclrtMemManagedPrefetchAsync(mp, probeSz, devLoc, 0, stream);
             aclrtSynchronizeStream(stream);
-            int32_t prefType = -1, prefId = -1, lastType = -1, lastId = -1;
-            aclrtMemManagedGetAttr(ACL_MEM_RANGE_ATTRIBUTE_PREFERRED_LOCATION_TYPE, mp, 4ULL << 20, &prefType, sizeof(prefType));
-            aclrtMemManagedGetAttr(ACL_MEM_RANGE_ATTRIBUTE_PREFERRED_LOCATION_ID, mp, 4ULL << 20, &prefId, sizeof(prefId));
-            aclrtMemManagedGetAttr(ACL_MEM_RANGE_ATTRIBUTE_LAST_PREFETCH_LOCATION_TYPE, mp, 4ULL << 20, &lastType, sizeof(lastType));
-            aclrtMemManagedGetAttr(ACL_MEM_RANGE_ATTRIBUTE_LAST_PREFETCH_LOCATION_ID, mp, 4ULL << 20, &lastId, sizeof(lastId));
+
+            auto checkManagedAttrs = [&](const char* stage) {
+                int32_t prefT = -1, prefId = -1, lastT = -1, lastId = -1;
+                aclError g1 = aclrtMemManagedGetAttr(ACL_MEM_RANGE_ATTRIBUTE_PREFERRED_LOCATION_TYPE, mp, probeSz, &prefT, sizeof(prefT));
+                aclError g2 = aclrtMemManagedGetAttr(ACL_MEM_RANGE_ATTRIBUTE_PREFERRED_LOCATION_ID, mp, probeSz, &prefId, sizeof(prefId));
+                aclError g3 = aclrtMemManagedGetAttr(ACL_MEM_RANGE_ATTRIBUTE_LAST_PREFETCH_LOCATION_TYPE, mp, probeSz, &lastT, sizeof(lastT));
+                aclError g4 = aclrtMemManagedGetAttr(ACL_MEM_RANGE_ATTRIBUTE_LAST_PREFETCH_LOCATION_ID, mp, probeSz, &lastId, sizeof(lastId));
+                std::printf("  [UVM %s] getAttr=(%d,%d,%d,%d) pref=(type=%d,id=%d) lastPrefetch=(type=%d,id=%d)\n",
+                            stage, (int)g1, (int)g2, (int)g3, (int)g4, prefT, prefId, lastT, lastId);
+            };
+            std::printf("  [UVM] advisePrefDev=%d adviseAccHostNuma=%d prefetchDev=%d\n",
+                        (int)rAdv1, (int)rAdv2, (int)rPre);
+            checkManagedAttrs("before_CPU_RW");
+
             uint64_t rb = 0; int sig = 0;
             bool cpuOk = SafeCpuProbeRW(mp, rb, sig);
-            // Re-check location after CPU access to see if page migrated!
-            int32_t afterType = -1, afterId = -1;
-            aclrtMemManagedGetAttr(ACL_MEM_RANGE_ATTRIBUTE_LAST_PREFETCH_LOCATION_TYPE, mp, 4ULL << 20, &afterType, sizeof(afterType));
-            aclrtMemManagedGetAttr(ACL_MEM_RANGE_ATTRIBUTE_LAST_PREFETCH_LOCATION_ID, mp, 4ULL << 20, &afterId, sizeof(afterId));
-            std::printf("  [UVM] advise=%d prefetch=%d pref=(%d,%d) lastBefore=(%d,%d) cpuOk=%d sig=%d lastAfter=(%d,%d)\n",
-                        (int)rAdv, (int)rPre, prefType, prefId, lastType, lastId, (int)cpuOk, sig, afterType, afterId);
-            PrintPtrAttr("UVM", mp);
+            std::printf("  [UVM] CPU direct 8B RW: ok=%d sig=%d\n", (int)cpuOk, sig);
+            if (cpuOk) {
+                RunCpuHbmFullVerify(stream, mp, outDev, devId, "UVM_PrefDev");
+                checkManagedAttrs("after_CPU_RW");
+                PrintPtrAttr("UVM_after", mp);
+            }
+            aclrtSynchronizeStream(stream);
             aclrtFree(mp);
         }
     }
 
-    // 3. Probe NPU MTE direct access to Host DDR
-    std::printf("\n--- [SECTION B] NPU MTE Direct MEM to Host DDR Probes ---\n");
-    void* hbmA = nullptr;
-    void* hbmB = nullptr;
-    void* timingDev = nullptr;
-    void* sinkDev = nullptr;
+    // A3: VMM HOST_NUMA with alignment=0
+    std::printf("\n--- [SECTION B] VMM Host-NUMA & HostRegister Verification ---\n");
+    void* hbmA = nullptr; void* hbmB = nullptr; void* timingDev = nullptr; void* sinkDev = nullptr;
     aclrtMalloc(&hbmA, probeSz, ACL_MEM_MALLOC_HUGE_FIRST);
     aclrtMalloc(&hbmB, probeSz, ACL_MEM_MALLOC_HUGE_FIRST);
-    aclrtMalloc(&timingDev, 4096, ACL_MEM_MALLOC_HUGE_FIRST);
-    aclrtMalloc(&sinkDev, 4096, ACL_MEM_MALLOC_HUGE_FIRST);
+    aclrtMalloc(&timingDev, 16384, ACL_MEM_MALLOC_HUGE_FIRST);
+    aclrtMalloc(&sinkDev, 16384, ACL_MEM_MALLOC_HUGE_FIRST);
 
-    auto runMteVerifySuite = [&](void* hostA, void* devHostA, void* hostB, void* devHostB, const char* label) {
-        const uint64_t sizes[] = {64ULL, 4096ULL, 1ULL << 20, 64ULL << 20};
-        bool allPass = true;
-        for (int si = 0; si < 4; ++si) {
-            uint64_t b = sizes[si];
-            uint32_t tile = (b < 65536ULL) ? static_cast<uint32_t>(b) : 65536U;
-            uint32_t blks = (b / tile >= 16ULL) ? 16U : static_cast<uint32_t>(b / tile);
-            if (blks == 0) blks = 1;
-
-            // H2D_E2E: CPU fill hostA -> MTE copy to hbmA -> NPU verify hbmA
-            CpuFillPattern(hostA, b, 400 + si, devId);
-            __atomic_thread_fence(__ATOMIC_RELEASE);
-            launch_a5_mte_bw(blks, stream, devHostA, hbmA, devHostB, hbmB, timingDev, sinkDev, b, b, tile, 1, 2U, 0U);
-            aclrtSynchronizeStream(stream);
-            bool vH2D = VerifyHbmFromNpu(stream, hbmA, outDev, b, 400 + si, devId, "MTE_H2D_E2E");
-
-            // D2H_E2E: NPU fill hbmA -> MTE copy to hostA -> CPU verify hostA directly (no aclrtMemcpy!)
-            std::memset(hostA, 0xCC, b);
-            launch_a5_verify_fill(16, stream, hbmA, outDev, b, 500 + si, devId, 0U);
-            launch_a5_mte_bw(blks, stream, devHostA, hbmA, devHostB, hbmB, timingDev, sinkDev, b, b, tile, 1, 4U, 0U);
-            aclrtSynchronizeStream(stream);
-            bool vD2H = VerifyCpuRead(hostA, b, 500 + si, devId, "MTE_D2H_E2E");
-
-            // BIDIR_SPLIT (when blks >= 2 or tile <= b)
-            bool vBidir = true;
-            if (b >= 64ULL) {
-                uint32_t bTile = (b < 65536ULL) ? static_cast<uint32_t>(b) : 65536U;
-                uint32_t bBlks = (b / bTile >= 16ULL) ? 16U : static_cast<uint32_t>((b / bTile) * 2ULL);
-                if (bBlks < 2) bBlks = 2;
-                CpuFillPattern(hostA, b, 600 + si, devId);
-                std::memset(hostB, 0xDD, b);
-                launch_a5_verify_fill(16, stream, hbmB, outDev, b, 700 + si, devId, 0U);
-                __atomic_thread_fence(__ATOMIC_RELEASE);
-                launch_a5_mte_bw(bBlks, stream, devHostA, hbmA, devHostB, hbmB, timingDev, sinkDev, b, b, bTile, 1, 5U, 0U);
-                aclrtSynchronizeStream(stream);
-                bool bh = VerifyHbmFromNpu(stream, hbmA, outDev, b, 600 + si, devId, "BIDIR_H2D");
-                bool bd = VerifyCpuRead(hostB, b, 700 + si, devId, "BIDIR_D2H");
-                vBidir = (bh && bd);
-            }
-            std::printf("  [%s] size=%llu B: H2D=%s D2H=%s BIDIR=%s\n",
-                        label, (unsigned long long)b, vH2D ? "PASS" : "FAIL", vD2H ? "PASS" : "FAIL", vBidir ? "PASS" : "FAIL");
-            if (!vH2D || !vD2H || !vBidir) allPass = false;
-        }
-        return allPass;
-    };
-
-    // B1: aclrtHostRegister(..., ACL_HOST_REGISTER_MAPPED, &devPtr) with THP (2MiB) and 4KiB
-    for (bool useThp : {true, false}) {
-        const char* tag = useThp ? "HostReg_MAPPED_THP" : "HostReg_MAPPED_4K";
-        void* hA = AllocNumaHost(probeSz, localNuma, useThp);
-        void* hB = AllocNumaHost(probeSz, localNuma, useThp);
-        void* dA = nullptr; void* dB = nullptr;
-        aclError rA = aclrtHostRegister(hA, probeSz, ACL_HOST_REGISTER_MAPPED, &dA);
-        aclError rB = aclrtHostRegister(hB, probeSz, ACL_HOST_REGISTER_MAPPED, &dB);
-        std::printf("[%s] retA=%d dA=%p retB=%d dB=%p\n", tag, (int)rA, dA, (int)rB, dB);
-        if (rA == ACL_SUCCESS && rB == ACL_SUCCESS) {
-            PrintPtrAttr(tag, dA);
-            runMteVerifySuite(hA, dA, hB, dB, tag);
-            aclrtSynchronizeStream(stream);
-        }
-        if (rA == ACL_SUCCESS) aclrtHostUnregister(hA);
-        if (rB == ACL_SUCCESS) aclrtHostUnregister(hB);
-        free(hA); free(hB);
-    }
-
-    // B2: aclrtHostRegisterV2(..., ACL_HOST_REG_MAPPED) + aclrtHostGetDevicePointer
-    {
-        void* hA = AllocNumaHost(probeSz, localNuma, true);
-        void* hB = AllocNumaHost(probeSz, localNuma, true);
-        void* dA = nullptr; void* dB = nullptr;
-        aclError r1 = aclrtHostRegisterV2(hA, probeSz, ACL_HOST_REG_MAPPED);
-        aclError r2 = aclrtHostRegisterV2(hB, probeSz, ACL_HOST_REG_MAPPED);
-        aclError g1 = (r1 == ACL_SUCCESS) ? aclrtHostGetDevicePointer(hA, &dA, 0) : r1;
-        aclError g2 = (r2 == ACL_SUCCESS) ? aclrtHostGetDevicePointer(hB, &dB, 0) : r2;
-        std::printf("[HostRegV2_MAPPED] reg=(%d,%d) getDev=(%d,%d) dA=%p\n", (int)r1, (int)r2, (int)g1, (int)g2, dA);
-        if (g1 == ACL_SUCCESS && g2 == ACL_SUCCESS) {
-            PrintPtrAttr("HostRegV2_MAPPED", dA);
-            runMteVerifySuite(hA, dA, hB, dB, "HostRegV2_MAPPED");
-            aclrtSynchronizeStream(stream);
-        }
-        if (r1 == ACL_SUCCESS) aclrtHostUnregister(hA);
-        if (r2 == ACL_SUCCESS) aclrtHostUnregister(hB);
-        free(hA); free(hB);
-    }
-
-    // B3: VMM HOST_NUMA (ACL_MEM_HUGE and ACL_MEM_NORMAL)
     for (auto memAttr : {ACL_MEM_HUGE, ACL_MEM_NORMAL, ACL_DDR_MEM_HUGE}) {
         const char* tag = (memAttr == ACL_MEM_HUGE) ? "VMM_HostNuma_HUGE"
-                        : (memAttr == ACL_MEM_NORMAL) ? "VMM_HostNuma_NORMAL"
-                        : "VMM_HostNuma_DDR_HUGE";
+                        : (memAttr == ACL_MEM_NORMAL) ? "VMM_HostNuma_NORMAL" : "VMM_HostNuma_DDR_HUGE";
         aclrtPhysicalMemProp prop{};
         prop.handleType = ACL_MEM_HANDLE_TYPE_NONE;
         prop.allocationType = ACL_MEM_ALLOCATION_TYPE_PINNED;
@@ -442,119 +340,144 @@ int main(int argc, char** argv)
         prop.location.type = ACL_MEM_LOCATION_TYPE_HOST_NUMA;
         prop.location.id = static_cast<uint32_t>(localNuma);
         size_t gran = 0;
-        aclError rg = aclrtMemGetAllocationGranularity(&prop, ACL_RT_MEM_ALLOC_GRANULARITY_RECOMMENDED, &gran);
+        aclrtMemGetAllocationGranularity(&prop, ACL_RT_MEM_ALLOC_GRANULARITY_RECOMMENDED, &gran);
         size_t sz = (gran > 0) ? ((probeSz + gran - 1) / gran) * gran : probeSz;
-        void* vA = nullptr; void* vB = nullptr;
-        aclrtDrvMemHandle pA = nullptr, pB = nullptr;
-        aclError r1 = aclrtReserveMemAddress(&vA, sz, gran, nullptr, 0);
-        aclError r2 = (r1 == ACL_SUCCESS) ? aclrtMallocPhysical(&pA, sz, &prop, 0) : r1;
-        aclError r3 = (r2 == ACL_SUCCESS) ? aclrtMapMem(vA, sz, 0, pA, 0) : r2;
-        aclError r4 = (r3 == ACL_SUCCESS) ? aclrtReserveMemAddress(&vB, sz, gran, nullptr, 0) : r3;
-        aclError r5 = (r4 == ACL_SUCCESS) ? aclrtMallocPhysical(&pB, sz, &prop, 0) : r4;
-        aclError r6 = (r5 == ACL_SUCCESS) ? aclrtMapMem(vB, sz, 0, pB, 0) : r5;
-        std::printf("[%s] gran=%zu rg=%d steps=(%d,%d,%d) vA=%p\n", tag, gran, (int)rg, (int)r1, (int)r2, (int)r3, vA);
-        if (r6 == ACL_SUCCESS) {
-            // Try SetAccess for both Host & Device just in case, or probe CPU access directly
-            PrintPtrAttr(tag, vA);
+        void* vp = nullptr; aclrtDrvMemHandle ph = nullptr;
+        aclError r1 = aclrtReserveMemAddress(&vp, sz, 0, nullptr, 0);
+        aclError r2 = (r1 == ACL_SUCCESS) ? aclrtMallocPhysical(&ph, sz, &prop, 0) : r1;
+        aclError r3 = (r2 == ACL_SUCCESS) ? aclrtMapMem(vp, sz, 0, ph, 0) : r2;
+        std::printf("[%s] gran=%zu steps=(%d,%d,%d) vp=%p\n", tag, gran, (int)r1, (int)r2, (int)r3, vp);
+        if (r3 == ACL_SUCCESS) {
+            PrintPtrAttr(tag, vp);
             uint64_t rb = 0; int sig = 0;
-            bool cpuOk = SafeCpuProbeRW(vA, rb, sig);
-            std::printf("  [%s] CPU direct RW before SetAccess: ok=%d sig=%d\n", tag, (int)cpuOk, sig);
-            if (!cpuOk) {
-                aclrtMemAccessDesc descs[2]{};
-                descs[0].location = {static_cast<uint32_t>(devId), ACL_MEM_LOCATION_TYPE_DEVICE};
-                descs[0].flags = ACL_RT_MEM_ACCESS_FLAGS_READWRITE;
-                descs[1].location = {static_cast<uint32_t>(localNuma), ACL_MEM_LOCATION_TYPE_HOST_NUMA};
-                descs[1].flags = ACL_RT_MEM_ACCESS_FLAGS_READWRITE;
-                aclError rsA = aclrtMemSetAccess(vA, sz, descs, 2);
-                aclError rsB = aclrtMemSetAccess(vB, sz, descs, 2);
-                cpuOk = SafeCpuProbeRW(vA, rb, sig);
-                std::printf("  [%s] SetAccess=(%d,%d) CPU direct RW after: ok=%d sig=%d\n", tag, (int)rsA, (int)rsB, (int)cpuOk, sig);
-            }
+            bool cpuOk = SafeCpuProbeRW(vp, rb, sig);
+            std::printf("  [%s] CPU direct RW: ok=%d sig=%d\n", tag, (int)cpuOk, sig);
             if (cpuOk) {
-                runMteVerifySuite(vA, vA, vB, vB, tag);
+                CpuFillPattern(vp, 4096, 801, devId);
+                __atomic_thread_fence(__ATOMIC_RELEASE);
+                launch_a5_mte_bw(1, stream, vp, hbmA, vp, hbmB, timingDev, sinkDev, 4096, 4096, 4096, 1, 2U, 0U);
                 aclrtSynchronizeStream(stream);
+                bool vh = VerifyHbmFromNpu(stream, hbmA, outDev, 4096, 801, devId, "VMM_HN_H2D");
+                launch_a5_verify_fill(16, stream, hbmA, outDev, 4096, 802, devId, 0U);
+                launch_a5_mte_bw(1, stream, vp, hbmA, vp, hbmB, timingDev, sinkDev, 4096, 4096, 4096, 1, 4U, 0U);
+                aclrtSynchronizeStream(stream);
+                bool vd = VerifyCpuRead(vp, 4096, 802, devId, "VMM_HN_D2H");
+                std::printf("  [%s] 4KiB MTE H2D=%s D2H=%s\n", tag, vh ? "PASS" : "FAIL", vd ? "PASS" : "FAIL");
             }
         }
-        if (r6 == ACL_SUCCESS) aclrtUnmapMem(vB);
-        if (r5 == ACL_SUCCESS) aclrtFreePhysical(pB);
-        if (r4 == ACL_SUCCESS) aclrtReleaseMemAddress(vB);
-        if (r3 == ACL_SUCCESS) aclrtUnmapMem(vA);
-        if (r2 == ACL_SUCCESS) aclrtFreePhysical(pA);
-        if (r1 == ACL_SUCCESS) aclrtReleaseMemAddress(vA);
-    }
-
-    // B4: aclrtMallocHost + aclrtHostGetDevicePointer
-    {
-        void* hA = nullptr; void* dA = nullptr;
-        aclError r1 = aclrtMallocHost(&hA, 4ULL << 20);
-        aclError r2 = (r1 == ACL_SUCCESS) ? aclrtHostGetDevicePointer(hA, &dA, 0) : r1;
-        std::printf("[aclrtMallocHost+GetDevPtr] malloc=%d getDev=%d hA=%p dA=%p\n", (int)r1, (int)r2, hA, dA);
-        if (r1 == ACL_SUCCESS) aclrtFreeHost(hA);
-    }
-
-    // 4. Calibrate GetSystemCycle() cycles_per_us against aclrtEventElapsedTime (>= 15 ms workload)
-    std::printf("\n--- [SECTION C] GetSystemCycle() Calibration (>= 15 ms) ---\n");
-    {
-        void* hCal = AllocNumaHost(probeSz, localNuma, true);
-        void* dCal = nullptr;
-        aclrtHostRegister(hCal, probeSz, ACL_HOST_REGISTER_MAPPED, &dCal);
-        aclrtEvent evStart = nullptr, evStop = nullptr;
-        aclrtCreateEvent(&evStart);
-        aclrtCreateEvent(&evStop);
-
-        // Warmup
-        launch_a5_mte_bw(16, stream, dCal, hbmA, dCal, hbmB, timingDev, sinkDev, probeSz, probeSz, 65536U, 2, 4U, 0U);
         aclrtSynchronizeStream(stream);
+        if (r3 == ACL_SUCCESS) aclrtUnmapMem(vp);
+        if (r2 == ACL_SUCCESS) aclrtFreePhysical(ph);
+        if (r1 == ACL_SUCCESS) aclrtReleaseMemAddress(vp);
+    }
 
-        // Calibrate over 5 trials with loops chosen to exceed 15 ms
-        std::vector<double> ratios;
-        uint32_t calLoops = 16;
-        for (int tr = 0; tr < 5; ++tr) {
-            aclrtRecordEvent(evStart, stream);
-            launch_a5_mte_bw(16, stream, dCal, hbmA, dCal, hbmB, timingDev, sinkDev, probeSz, probeSz, 65536U, calLoops, 4U, 0U);
-            aclrtRecordEvent(evStop, stream);
+    // Re-verify HostReg_MAPPED_THP 64B..64MiB with false-sharing fixed!
+    {
+        void* hA = AllocNumaHost(probeSz, localNuma, true);
+        void* hB = AllocNumaHost(probeSz, localNuma, true);
+        void* dA = nullptr; void* dB = nullptr;
+        aclrtHostRegister(hA, probeSz, ACL_HOST_REGISTER_MAPPED, &dA);
+        aclrtHostRegister(hB, probeSz, ACL_HOST_REGISTER_MAPPED, &dB);
+        const uint64_t sizes[] = {64ULL, 4096ULL, 1ULL << 20, 64ULL << 20};
+        for (int si = 0; si < 4; ++si) {
+            uint64_t b = sizes[si];
+            uint32_t tile = (b < 65536ULL) ? (uint32_t)b : 65536U;
+            uint32_t blks = (b / tile >= 16ULL) ? 16U : std::max(1U, (uint32_t)(b / tile));
+            CpuFillPattern(hA, b, 400 + si, devId);
+            __atomic_thread_fence(__ATOMIC_RELEASE);
+            launch_a5_mte_bw(blks, stream, dA, hbmA, dB, hbmB, timingDev, sinkDev, b, b, tile, 1, 2U, 0U);
             aclrtSynchronizeStream(stream);
-            float ms = 0.0f;
-            aclrtEventElapsedTime(&ms, evStart, evStop);
-            if (tr == 0 && ms < 15.0f && ms > 0.1f) {
-                calLoops = static_cast<uint32_t>(calLoops * (25.0f / ms)) + 1U;
-                --tr;
-                continue;
-            }
-            uint64_t tHost[32]{};
-            aclrtMemcpy(tHost, sizeof(tHost), timingDev, sizeof(tHost), ACL_MEMCPY_DEVICE_TO_HOST);
-            uint64_t minS = tHost[0], maxE = tHost[1];
-            for (int b = 1; b < 16; ++b) {
-                if (tHost[b * 2] < minS) minS = tHost[b * 2];
-                if (tHost[b * 2 + 1] > maxE) maxE = tHost[b * 2 + 1];
-            }
-            double cyc = static_cast<double>(maxE - minS);
-            double cpu_ratio = cyc / (static_cast<double>(ms) * 1000.0);
-            ratios.push_back(cpu_ratio);
-            std::printf("  [CAL trial %d] loops=%u event_ms=%.3f delta_cycles=%.0f cycles_per_us=%.4f\n",
-                        tr, calLoops, ms, cyc, cpu_ratio);
+            bool vh = VerifyHbmFromNpu(stream, hbmA, outDev, b, 400 + si, devId, "HR_H2D");
+            std::memset(hA, 0xCC, b);
+            launch_a5_verify_fill(16, stream, hbmA, outDev, b, 500 + si, devId, 0U);
+            launch_a5_mte_bw(blks, stream, dA, hbmA, dB, hbmB, timingDev, sinkDev, b, b, tile, 1, 4U, 0U);
+            aclrtSynchronizeStream(stream);
+            bool vd = VerifyCpuRead(hA, b, 500 + si, devId, "HR_D2H");
+            uint32_t bBlks = std::max(2U, std::min(16U, (uint32_t)((b / tile) * 2ULL)));
+            CpuFillPattern(hA, b, 600 + si, devId);
+            std::memset(hB, 0xDD, b);
+            launch_a5_verify_fill(16, stream, hbmB, outDev, b, 700 + si, devId, 0U);
+            __atomic_thread_fence(__ATOMIC_RELEASE);
+            launch_a5_mte_bw(bBlks, stream, dA, hbmA, dB, hbmB, timingDev, sinkDev, b, b, tile, 1, 5U, 0U);
+            aclrtSynchronizeStream(stream);
+            bool bh = VerifyHbmFromNpu(stream, hbmA, outDev, b, 600 + si, devId, "HR_BI_H");
+            bool bd = VerifyCpuRead(hB, b, 700 + si, devId, "HR_BI_D");
+            std::printf("[HostReg_THP_Fixed] size=%llu B: H2D=%s D2H=%s BIDIR=%s\n",
+                        (unsigned long long)b, vh ? "PASS" : "FAIL", vd ? "PASS" : "FAIL", (bh && bd) ? "PASS" : "FAIL");
         }
-        std::sort(ratios.begin(), ratios.end());
-        double med = ratios[ratios.size() / 2];
-        std::printf("[CAL_RESULT] median_cycles_per_us=%.4f (approx %.2f MHz)\n", med, med);
 
-        aclrtDestroyEvent(evStart);
-        aclrtDestroyEvent(evStop);
+        // Section C: Calibration & sanity bandwidth check (MTE D2H vs MTE H2D vs HBM-HBM vs aclrtMemcpyAsync)
+        std::printf("\n--- [SECTION C] GetSystemCycle() Calibration & Sanity Check ---\n");
+        aclrtEvent evS = nullptr, evE = nullptr;
+        aclrtCreateEvent(&evS); aclrtCreateEvent(&evE);
+
+        auto benchCal = [&](const char* label, void* srcHost, void* dstHbm, uint32_t mode, uint32_t blks, uint32_t loops) {
+            // warmup
+            launch_a5_mte_bw(blks, stream, srcHost, dstHbm, srcHost, dstHbm, timingDev, sinkDev, probeSz, probeSz, 65536U, 1, mode, 0U);
+            aclrtSynchronizeStream(stream);
+
+            std::vector<double> ratios;
+            for (int tr = 0; tr < 3; ++tr) {
+                double w0 = NowMs();
+                aclrtRecordEvent(evS, stream);
+                launch_a5_mte_bw(blks, stream, srcHost, dstHbm, srcHost, dstHbm, timingDev, sinkDev, probeSz, probeSz, 65536U, loops, mode, 0U);
+                aclrtRecordEvent(evE, stream);
+                aclrtSynchronizeStream(stream);
+                double wallMs = NowMs() - w0;
+                float evMs = 0.0f;
+                aclrtEventElapsedTime(&evMs, evS, evE);
+
+                uint64_t tHost[64 * 16]{};
+                aclrtMemcpy(tHost, blks * 16 * sizeof(uint64_t), timingDev, blks * 16 * sizeof(uint64_t), ACL_MEMCPY_DEVICE_TO_HOST);
+                uint64_t minS = tHost[0], maxE = tHost[1];
+                for (uint32_t b = 1; b < blks; ++b) {
+                    if (tHost[b * 16] < minS) minS = tHost[b * 16];
+                    if (tHost[b * 16 + 1] > maxE) maxE = tHost[b * 16 + 1];
+                }
+                double cyc = (double)(maxE - minS);
+                double cpu_us_ev = cyc / ((double)evMs * 1000.0);
+                double bw_gbps = ((double)probeSz * loops) / (wallMs * 1e6);
+                ratios.push_back(cpu_us_ev);
+                std::printf("  [%s tr%d] blks=%u loops=%u wall_ms=%.3f ev_ms=%.3f cyc=%.0f cyc/us=%.4f bw=%.2f GB/s\n",
+                            label, tr, blks, loops, wallMs, evMs, cyc, cpu_us_ev, bw_gbps);
+            }
+        };
+
+        benchCal("MTE_HBM_TO_HBM", hbmB, hbmA, 4U, 32, 8);
+        benchCal("MTE_D2H_E2E_16b", dA, hbmA, 4U, 16, 4);
+        benchCal("MTE_D2H_E2E_32b", dA, hbmA, 4U, 32, 4);
+        benchCal("MTE_H2D_E2E_32b", dA, hbmA, 2U, 32, 4);
+        benchCal("MTE_D2H_ONLY_32b", dA, hbmA, 3U, 32, 4);
+        benchCal("MTE_H2D_ONLY_32b", dA, hbmA, 1U, 32, 4);
+
+        // aclrtMemcpyAsync sanity check
+        for (int kind = 0; kind < 2; ++kind) {
+            auto mk = (kind == 0) ? ACL_MEMCPY_HOST_TO_DEVICE : ACL_MEMCPY_DEVICE_TO_HOST;
+            void* dst = (kind == 0) ? hbmA : hA;
+            void* src = (kind == 0) ? hA : hbmA;
+            aclrtMemcpyAsync(dst, probeSz, src, probeSz, mk, stream);
+            aclrtSynchronizeStream(stream);
+            double w0 = NowMs();
+            aclrtRecordEvent(evS, stream);
+            for (int l = 0; l < 4; ++l) aclrtMemcpyAsync(dst, probeSz, src, probeSz, mk, stream);
+            aclrtRecordEvent(evE, stream);
+            aclrtSynchronizeStream(stream);
+            double wallMs = NowMs() - w0;
+            float evMs = 0.0f;
+            aclrtEventElapsedTime(&evMs, evS, evE);
+            std::printf("  [DMA_%s] 4x64MiB wall_ms=%.3f ev_ms=%.3f bw=%.2f GB/s\n",
+                        kind == 0 ? "H2D" : "D2H", wallMs, evMs, (4.0 * probeSz) / (evMs * 1e6));
+        }
+
+        aclrtDestroyEvent(evS); aclrtDestroyEvent(evE);
         aclrtSynchronizeStream(stream);
-        aclrtHostUnregister(hCal);
-        free(hCal);
+        aclrtHostUnregister(hA); aclrtHostUnregister(hB);
+        free(hA); free(hB);
     }
 
-    aclrtFree(sinkDev);
-    aclrtFree(timingDev);
-    aclrtFree(hbmB);
-    aclrtFree(hbmA);
-    aclrtFree(outDev);
+    aclrtFree(sinkDev); aclrtFree(timingDev); aclrtFree(hbmB); aclrtFree(hbmA); aclrtFree(outDev);
     aclrtDestroyStream(stream);
     aclrtResetDevice(devId);
     aclFinalize();
-
-    std::printf("\n[P0_SUMMARY] vmmNoAccHostNuma=%d vmmNoAccHost0=%d vmmMapHostNuma=%d vmmMapHost0=%d\n",
-                (int)vmmNoAccHostNuma, (int)vmmNoAccHost0, (int)vmmMapHostNuma, (int)vmmMapHost0);
     return 0;
 }

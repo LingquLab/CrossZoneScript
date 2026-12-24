@@ -153,6 +153,8 @@ extern "C" __global__ __aicore__ void a5_verify_fill_kernel(
     auto* out64 = reinterpret_cast<__gm__ uint64_t*>(outBuf);
 
     constexpr uint64_t kMaxWordsPerTile = kVerifyUbBytes / 8ULL; // 4096
+    // Per-block output stride is 16 uint64_t (128 bytes) to avoid any cacheline false sharing
+    const uint64_t outOff = static_cast<uint64_t>(blkId) * 16ULL;
 
     if (op == 0U) {
         AscendC::GlobalTensor<uint64_t> dstGm;
@@ -171,11 +173,16 @@ extern "C" __global__ __aicore__ void a5_verify_fill_kernel(
         }
         AscendC::PipeBarrier<PIPE_ALL>();
         if (out64 != nullptr) {
-            out64[blkId * 4U + 0U] = 0ULL;
-            out64[blkId * 4U + 1U] = myWords;
-            out64[blkId * 4U + 2U] = 0ULL;
-            out64[blkId * 4U + 3U] = 0ULL;
-            DcciFlushLine(out64 + blkId * 4U);
+            ub64.SetValue(0, 0ULL);
+            ub64.SetValue(1, myWords);
+            ub64.SetValue(2, 0ULL);
+            ub64.SetValue(3, 0ULL);
+            AscendC::SetFlag<AscendC::HardEvent::S_MTE3>(EVENT_ID0);
+            AscendC::WaitFlag<AscendC::HardEvent::S_MTE3>(EVENT_ID0);
+            AscendC::GlobalTensor<uint64_t> outGm;
+            outGm.SetGlobalBuffer(out64 + outOff, 4);
+            AscendC::DataCopy(outGm, ub64, 4U);
+            AscendC::PipeBarrier<PIPE_ALL>();
         }
     } else {
         AscendC::GlobalTensor<uint64_t> srcGm;
@@ -204,11 +211,16 @@ extern "C" __global__ __aicore__ void a5_verify_fill_kernel(
             }
         }
         AscendC::PipeBarrier<PIPE_ALL>();
-        out64[blkId * 4U + 0U] = mismatches;
-        out64[blkId * 4U + 1U] = firstIdx;
-        out64[blkId * 4U + 2U] = firstGot;
-        out64[blkId * 4U + 3U] = firstExp;
-        DcciFlushLine(out64 + blkId * 4U);
+        ub64.SetValue(0, mismatches);
+        ub64.SetValue(1, firstIdx);
+        ub64.SetValue(2, firstGot);
+        ub64.SetValue(3, firstExp);
+        AscendC::SetFlag<AscendC::HardEvent::S_MTE3>(EVENT_ID0);
+        AscendC::WaitFlag<AscendC::HardEvent::S_MTE3>(EVENT_ID0);
+        AscendC::GlobalTensor<uint64_t> outGm;
+        outGm.SetGlobalBuffer(out64 + outOff, 4);
+        AscendC::DataCopy(outGm, ub64, 4U);
+        AscendC::PipeBarrier<PIPE_ALL>();
     }
 }
 
@@ -373,20 +385,20 @@ extern "C" __global__ __aicore__ void a5_mte_bw_kernel(
     AscendC::PipeBarrier<PIPE_ALL>();
     const uint64_t tEnd = AscendC::GetSystemCycle();
 
-    // Anti-DCE sink for read-only modes
-    if ((mode == 1U || mode == 7U) && sinkAddr != 0ULL) {
-        auto ub0_64 = ub0.ReinterpretCast<uint64_t>();
-        auto ub1_64 = ub1.ReinterpretCast<uint64_t>();
-        uint64_t v = ub0_64.GetValue(0) ^ ub1_64.GetValue(0);
-        auto* sGm = reinterpret_cast<__gm__ uint64_t*>(sinkAddr);
-        sGm[blkId] = v;
-        DcciFlushLine(sGm + blkId);
-    }
-
-    auto* tGm = reinterpret_cast<__gm__ uint64_t*>(timingAddr);
-    tGm[blkId * 2U + 0U] = tStart;
-    tGm[blkId * 2U + 1U] = tEnd;
-    DcciFlushLine(tGm + blkId * 2U);
+    // Write back timing & anti-DCE via MTE3 with 128-byte (16 uint64_t) per-block stride (zero false sharing!)
+    auto ub0_64 = ub0.ReinterpretCast<uint64_t>();
+    auto ub1_64 = ub1.ReinterpretCast<uint64_t>();
+    uint64_t sinkVal = ((mode == 1U || mode == 7U) ? (ub0_64.GetValue(0) ^ ub1_64.GetValue(0)) : 0ULL);
+    ub0_64.SetValue(0, tStart);
+    ub0_64.SetValue(1, tEnd);
+    ub0_64.SetValue(2, sinkVal);
+    ub0_64.SetValue(3, myBytes);
+    AscendC::SetFlag<AscendC::HardEvent::S_MTE3>(EVENT_ID0);
+    AscendC::WaitFlag<AscendC::HardEvent::S_MTE3>(EVENT_ID0);
+    AscendC::GlobalTensor<uint64_t> tGm;
+    tGm.SetGlobalBuffer(reinterpret_cast<__gm__ uint64_t*>(timingAddr) + static_cast<uint64_t>(blkId) * 16ULL, 4);
+    AscendC::DataCopy(tGm, ub0_64, 4U);
+    AscendC::PipeBarrier<PIPE_ALL>();
 }
 
 extern "C" __global__ __aicore__ void a5_mte_lat_kernel(
@@ -459,12 +471,16 @@ extern "C" __global__ __aicore__ void a5_mte_lat_kernel(
     AscendC::PipeBarrier<PIPE_ALL>();
     const uint64_t tEnd = AscendC::GetSystemCycle();
 
-    auto* tGm = reinterpret_cast<__gm__ uint64_t*>(timingAddr);
-    tGm[0] = tStart;
-    tGm[1] = tEnd;
-    tGm[2] = acc;
-    tGm[3] = iters;
-    DcciFlushLine(tGm);
+    ub64.SetValue(0, tStart);
+    ub64.SetValue(1, tEnd);
+    ub64.SetValue(2, acc);
+    ub64.SetValue(3, iters);
+    AscendC::SetFlag<AscendC::HardEvent::S_MTE3>(EVENT_ID0);
+    AscendC::WaitFlag<AscendC::HardEvent::S_MTE3>(EVENT_ID0);
+    AscendC::GlobalTensor<uint64_t> tGm;
+    tGm.SetGlobalBuffer(reinterpret_cast<__gm__ uint64_t*>(timingAddr), 4);
+    AscendC::DataCopy(tGm, ub64, 4U);
+    AscendC::PipeBarrier<PIPE_ALL>();
 }
 
 extern "C" __global__ __aicore__ void a5_mte_gather_scatter_kernel(
@@ -557,10 +573,17 @@ extern "C" __global__ __aicore__ void a5_mte_gather_scatter_kernel(
     AscendC::PipeBarrier<PIPE_ALL>();
     const uint64_t tEnd = AscendC::GetSystemCycle();
 
-    auto* tGm = reinterpret_cast<__gm__ uint64_t*>(timingAddr);
-    tGm[blkId * 2U + 0U] = tStart;
-    tGm[blkId * 2U + 1U] = tEnd;
-    DcciFlushLine(tGm + blkId * 2U);
+    auto ub0_64 = ub0.ReinterpretCast<uint64_t>();
+    ub0_64.SetValue(0, tStart);
+    ub0_64.SetValue(1, tEnd);
+    ub0_64.SetValue(2, myR);
+    ub0_64.SetValue(3, static_cast<uint64_t>(rowBytes));
+    AscendC::SetFlag<AscendC::HardEvent::S_MTE3>(EVENT_ID0);
+    AscendC::WaitFlag<AscendC::HardEvent::S_MTE3>(EVENT_ID0);
+    AscendC::GlobalTensor<uint64_t> tGm;
+    tGm.SetGlobalBuffer(reinterpret_cast<__gm__ uint64_t*>(timingAddr) + static_cast<uint64_t>(blkId) * 16ULL, 4);
+    AscendC::DataCopy(tGm, ub0_64, 4U);
+    AscendC::PipeBarrier<PIPE_ALL>();
 }
 
 extern "C" {
