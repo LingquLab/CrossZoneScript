@@ -1,13 +1,11 @@
 #!/usr/bin/env python3
-"""Green driver: build 9a3fa1d0 and run 64P clos_fullmesh optimal ratio + stagger + 4same/4cross matrix."""
+"""Green driver: probe all 16 workers, pass reachable ones to worker-0 which auto-picks 4 idle Pod-A + 4 idle Pod-B."""
 import base64, json, sys
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import modelarts_workers as mw
-
-TOUCH_8 = ["worker-0", "worker-1", "worker-2", "worker-3", "worker-8", "worker-9", "worker-10", "worker-11"]
 
 
 def main():
@@ -19,16 +17,17 @@ def main():
 
     conn = mw.run_remote(
         parsed=parsed, key_file=key_file, port_range=port_range, fallback_end=31000,
-        exec_cmd="hostname", selected_workers=TOUCH_8, timeout=60,
+        exec_cmd="hostname", selected_workers=None, timeout=60,
     )
-    if not conn.get("all_ok"):
-        raise RuntimeError(f"connect failed: {conn}")
     workers_payload = [
         {"name": w["name"], "ip": w["ip"],
          "ssh_target": w.get("ssh_target") or w["ip"],
          "ssh_port": w["ssh_port"], "host": (w.get("stdout") or "").strip()}
-        for w in conn["workers"]
+        for w in (conn.get("workers") or [])
+        if w.get("ok") and w.get("ssh_port")
     ]
+    if len(workers_payload) < 8:
+        raise RuntimeError(f"fewer than 8 reachable workers: {len(workers_payload)} {conn}")
 
     template = (HERE / "remote_opt_fullmesh.py").read_text(encoding="utf-8")
     overlay_b64 = (HERE / "opt_fullmesh_overlay.tar.gz.b64").read_text(encoding="ascii").strip()
@@ -41,7 +40,8 @@ def main():
         f'OVERLAY_B64 = "{overlay_b64}"',
     )
     report = mw.run_entry_python(parsed["entry"], key_file, script, timeout=600, ssh_bin=ssh_bin)
-    print("HOSTS=" + ",".join(f"{w['name']}:{w['host']}" for w in workers_payload))
+    print("REACHABLE=" + str(len(workers_payload)))
+    print("SELECTED=" + ",".join(report.get("selected") or []))
     print(f"OK={report.get('ok')} ELAPSED={report.get('elapsed_s')} RESTORE={report.get('restore_ok')} CNT={len(report.get('csv') or [])}")
     print("RUN_ROOT=" + str(report.get("run_root")))
     if report.get("errs"):

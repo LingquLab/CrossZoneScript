@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Executed on worker-0 (job b9db057a): build 9a3fa1d0 and run 64P clos_fullmesh optimal ratio + stagger + 4same/4cross matrix."""
+"""Executed on worker-0 (job b9db057a): build 9a3fa1d0, auto-pick 4 idle Pod-A + 4 idle Pod-B nodes, run 64P clos_fullmesh matrix."""
 import base64, concurrent.futures, datetime as dt, glob, json, os, subprocess, sys, time
 
 USER = "d00943142"
@@ -16,9 +16,6 @@ EID_ROOTINFO = f"/tmp/tilexr/{USER}/{JOB_NAME}/hccl_rootinfo_eid.json"
 ALL_WORKERS = json.loads("__WORKERS_JSON_B64__")
 OVERLAY_B64 = "__OVERLAY_TAR_GZ_B64__"
 W_BY_NAME = {w["name"]: w for w in ALL_WORKERS}
-COMM_IP = W_BY_NAME["worker-0"]["ip"]
-
-TOUCH_8 = ["worker-0", "worker-1", "worker-2", "worker-3", "worker-8", "worker-9", "worker-10", "worker-11"]
 
 
 def hb(msg):
@@ -41,7 +38,7 @@ def run_on_node(w, cmd, timeout=420):
 
 def run_group(wnames, cmd_fn, timeout=420):
     out = {}
-    with concurrent.futures.ThreadPoolExecutor(max_workers=len(wnames)) as ex:
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, len(wnames))) as ex:
         futs = {ex.submit(run_on_node, W_BY_NAME[wn], cmd_fn(wn, idx), timeout): wn for idx, wn in enumerate(wnames)}
         for fut, wn in futs.items():
             try:
@@ -90,6 +87,49 @@ def rebuild_bench():
     if rc != 0 or "__REBUILD_OK__" not in so:
         _, tail, _ = run_on_node(W_BY_NAME["worker-0"], f"tail -n 30 '{local_build}/build.log' 2>/dev/null || true", timeout=20)
         raise RuntimeError(f"rebuild failed rc={rc}: {se[-300:]} {tail[-600:]}")
+
+
+def pick_idle_dual_pod():
+    py = """
+import json, os, subprocess
+train_pids = set()
+for s in os.listdir("/proc"):
+    if not s.isdigit(): continue
+    pid = int(s)
+    try:
+        raw = open(f"/proc/{pid}/cmdline", "rb").read()
+        argv = [a.decode("utf-8", "replace") for a in raw.split(b"\\x00") if a]
+        if any(os.path.basename(a) == "train.py" for a in argv):
+            train_pids.add(pid)
+    except Exception:
+        pass
+p = subprocess.run("npu-smi info 2>/dev/null | awk '/Process id/{f=1;next} f && /^\\| [0-9]/{print $4}'", shell=True, capture_output=True, text=True)
+npu_pids = sorted(set(int(x) for x in p.stdout.split() if x.isdigit()))
+foreign = [pid for pid in npu_pids if pid not in train_pids]
+print("__CHK__" + json.dumps({"foreign": len(foreign), "train": len(train_pids)}))
+"""
+    b64 = base64.b64encode(py.encode()).decode("ascii")
+    all_names = [w["name"] for w in ALL_WORKERS]
+    res = run_group(all_names, lambda w, i: f"python3 -c 'import base64; exec(base64.b64decode(\"{b64}\").decode())'", timeout=30)
+    pod_a, pod_b, busy = [], [], {}
+    for w in ALL_WORKERS:
+        wn = w["name"]
+        r = res.get(wn) or {}
+        info = None
+        for ln in (r.get("stdout") or "").splitlines():
+            if "__CHK__" in ln:
+                info = json.loads(ln.split("__CHK__", 1)[1])
+        if not info or info["foreign"] > 0:
+            busy[wn] = info or {"rc": r.get("rc")}
+            continue
+        host = w.get("host") or ""
+        if "ktx68" in host:
+            pod_a.append(wn)
+        elif "896fk" in host:
+            pod_b.append(wn)
+    if len(pod_a) < 4 or len(pod_b) < 4:
+        raise RuntimeError(f"not enough idle dual-pod nodes: pod_a={pod_a} pod_b={pod_b} busy={busy}")
+    return pod_a[:4] + pod_b[:4]
 
 
 def prepare_nodes(wnames):
@@ -215,6 +255,7 @@ print("__RESTORE_OK__")
 
 
 def run_batch(wnames, run_root, tag, port, modes, rbs):
+    comm_ip = W_BY_NAME[wnames[0]]["ip"]
     bench_args = [
         "--timeout", "240",
         "--scenarios", "clos_fullmesh",
@@ -244,7 +285,7 @@ def run_batch(wnames, run_root, tag, port, modes, rbs):
             f'mkdir -p "{out_dir}" "{local_tmp}/pycache" "{local_tmp}/plog" "{local_tmp}/jit_cache"\n'
             f'python3 "{REPO}/tools/urma_coalesce_bench/run_dispatch.py" '
             f'--build "{BIN_DIR}" --output "{out_dir}" '
-            f'--nodes 8 --node-index {node_idx} --comm-ip {COMM_IP} --port {port} '
+            f'--nodes 8 --node-index {node_idx} --comm-ip {comm_ip} --port {port} '
             + " ".join(bench_args)
             + f' > "{local_tmp}/runner.log" 2>&1\n'
             + 'echo "__DONE__"\n'
@@ -255,14 +296,15 @@ def run_batch(wnames, run_root, tag, port, modes, rbs):
     ok = all(r["rc"] == 0 and "__DONE__" in r["stdout"] for r in res.values())
     diag = None
     if not ok:
-        _, log_tail, _ = run_on_node(W_BY_NAME["worker-0"], f"tail -n 25 '/tmp/tilexr/{USER}/{JOB_NAME}/{tag}/runner.log' 2>/dev/null || true", timeout=20)
-        _, r0_tail, _ = run_on_node(W_BY_NAME["worker-0"], f"tail -n 15 '{run_root}/nodes/worker-0/results/{tag}/batches/qp16_8/rank0.log' 2>/dev/null || true", timeout=20)
+        lead = W_BY_NAME[wnames[0]]
+        _, log_tail, _ = run_on_node(lead, f"tail -n 25 '/tmp/tilexr/{USER}/{JOB_NAME}/{tag}/runner.log' 2>/dev/null || true", timeout=20)
+        _, r0_tail, _ = run_on_node(lead, f"tail -n 15 '{run_root}/nodes/{wnames[0]}/results/{tag}/batches/qp16_8/rank0.log' 2>/dev/null || true", timeout=20)
         diag = (log_tail[-300:] + " || R0: " + r0_tail[-300:])
     return ok, diag
 
 
-def collect_csv(run_root, tag):
-    out_dir = f"{run_root}/nodes/worker-0/results/{tag}"
+def collect_csv(run_root, lead_worker, tag):
+    out_dir = f"{run_root}/nodes/{lead_worker}/results/{tag}"
     rows = []
     for p in sorted(glob.glob(f"{out_dir}/*/result.json")):
         d = json.load(open(p))
@@ -301,6 +343,7 @@ def main():
     run_root = f"/mnt/sfsturbo/tilexr/workspaces/{USER}/runs/{ts}_opt_fullmesh_64p"
     os.makedirs(run_root, exist_ok=True)
     stopped_nodes = []
+    selected = []
     csv_rows = []
     errs = {}
     ok = False
@@ -308,9 +351,11 @@ def main():
     try:
         hb("rebuild")
         rebuild_bench()
+        hb("pick_idle")
+        selected = pick_idle_dual_pod()
         hb("prepare")
-        prepare_nodes(TOUCH_8)
-        stop_ok, stopped_nodes, stop_det = stop_train_if_running(TOUCH_8)
+        prepare_nodes(selected)
+        stop_ok, stopped_nodes, stop_det = stop_train_if_running(selected)
         if not stop_ok:
             raise RuntimeError(f"stop_train_if_running failed: {json.dumps(stop_det)[:400]}")
 
@@ -326,10 +371,10 @@ def main():
         rbs = [10240, 20480, 40960, 131072]
 
         hb("run_64p_fullmesh")
-        rok, rdiag = run_batch(TOUCH_8, run_root, "qp16_8", 29800, modes, rbs)
+        rok, rdiag = run_batch(selected, run_root, "qp16_8", 29800, modes, rbs)
         if not rok:
             errs["qp16_8"] = rdiag
-        csv_rows.extend(collect_csv(run_root, "qp16_8"))
+        csv_rows.extend(collect_csv(run_root, selected[0], "qp16_8"))
 
         ok = len(csv_rows) > 0 and len(errs) == 0
     except Exception as exc:
@@ -340,6 +385,7 @@ def main():
         "ok": ok,
         "error": err_msg,
         "errs": errs,
+        "selected": [f"{wn}:{W_BY_NAME[wn]['host']}" for wn in selected],
         "run_root": run_root,
         "restore_ok": restore_ok,
         "elapsed_s": round(time.monotonic() - t0, 2),
