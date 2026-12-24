@@ -622,7 +622,7 @@ struct DeviceContext {
                     uint8_t* xr = region_ptr<uint8_t>(host_cfg.workspace_base, host_cfg.regions.x1,
                                                       x1_byte_offset(s, m, 0u, H));
                     uint16_t* xsr = region_ptr<uint16_t>(host_cfg.workspace_base, host_cfg.regions.sf1,
-                                                         sf1_elem_offset(s, m, 0u, H));
+                                                         sf1_elem_offset(s, m, 0u, H) * sizeof(uint16_t));
                     for (uint32_t kb = 0u; kb < num_kb; ++kb) {
                         const uint8_t xc = x_code_for(0u, row_tok, kb, epoch);
                         const uint8_t xs = x_sf_for(0u, row_tok, kb, epoch);
