@@ -88,17 +88,21 @@ def prepare_repo_bare(repo_url: str, repo_branch: str, repo_commit: str) -> Path
 
 
 def _upload_tarball_to_worker0(ssh_bin: str, entry: dict, key_file: Path, archive: Path,
-                               remote_dir: str, user: str, timeout: int = 240) -> None:
+                               remote_dir: str, user: str, timeout: int = 240,
+                               replace_dir: bool = True) -> None:
     parent_q = shlex.quote(str(Path(remote_dir).parent.as_posix()))
     dest_q = shlex.quote(remote_dir)
-    stage_q = shlex.quote(f"{remote_dir}.stage.{user}.{os.getpid()}")
-    old_q = shlex.quote(f"{remote_dir}.old.{user}.{os.getpid()}")
-    cmd = (
-        f"set -e; mkdir -p {parent_q}; rm -rf {stage_q}; mkdir -p {stage_q}; "
-        f"tar -xzf - -C {stage_q}; "
-        f"if [ -e {dest_q} ]; then mv {dest_q} {old_q}; fi; "
-        f"mv {stage_q} {dest_q}; rm -rf {old_q}; echo __UPLOAD_OK__"
-    )
+    if replace_dir:
+        stage_q = shlex.quote(f"{remote_dir}.stage.{user}.{os.getpid()}")
+        old_q = shlex.quote(f"{remote_dir}.old.{user}.{os.getpid()}")
+        cmd = (
+            f"set -e; mkdir -p {parent_q}; rm -rf {stage_q}; mkdir -p {stage_q}; "
+            f"tar -xzf - -C {stage_q}; "
+            f"if [ -e {dest_q} ]; then mv {dest_q} {old_q}; fi; "
+            f"mv {stage_q} {dest_q}; rm -rf {old_q}; echo __UPLOAD_OK__"
+        )
+    else:
+        cmd = f"set -e; mkdir -p {dest_q}; tar -xzf - -C {dest_q}; echo __UPLOAD_OK__"
     with open(archive, "rb") as f_in:
         proc = subprocess.run(
             [ssh_bin, *mw.entry_ssh_base_opts(key_file, entry["port"]), f"{entry['user']}@{entry['host']}", cmd],
@@ -116,7 +120,10 @@ def stream_git_archive_to_worker0(ssh_bin: str, entry: dict, key_file: Path, bar
     with tempfile.TemporaryDirectory(prefix="wgs-arc-") as tmp:
         archive = Path(tmp) / "repo.tar.gz"
         _run_git(["archive", "--format=tar.gz", "-o", str(archive), repo_commit], bare_dir, timeout=180)
-        _upload_tarball_to_worker0(ssh_bin, entry, key_file, archive, remote_dir, user, timeout=timeout)
+        _upload_tarball_to_worker0(
+            ssh_bin, entry, key_file, archive, remote_dir, user,
+            timeout=timeout, replace_dir=(files_only is None),
+        )
 
 
 def stream_dir_to_worker0(ssh_bin: str, entry: dict, key_file: Path, local_dir: Path, remote_dir: str,
@@ -140,7 +147,10 @@ def stream_dir_to_worker0(ssh_bin: str, entry: dict, key_file: Path, local_dir: 
                     if child.name in EXCLUDE_DIRS:
                         continue
                     tf.add(str(child), arcname=child.name, filter=tar_filter)
-        _upload_tarball_to_worker0(ssh_bin, entry, key_file, archive, remote_dir, user, timeout=timeout)
+        _upload_tarball_to_worker0(
+            ssh_bin, entry, key_file, archive, remote_dir, user,
+            timeout=timeout, replace_dir=(files_only is None),
+        )
 
 
 def main() -> int:
@@ -159,6 +169,14 @@ def main() -> int:
         ws_user = mw.validate_safe_token(str(params.get("workspace_user", "linzhen")), "workspace user")
         namespace = mw.validate_safe_token(str(params.get("namespace", "tilexr")), "namespace")
         gmm_opts = [int(x) for x in params.get("gmm_opts", [737, 513])]
+        raw_pms = params.get("pool_maps")
+        if raw_pms is not None:
+            pool_maps = [str(x) for x in raw_pms]
+        else:
+            pool_maps = [str(params.get("pool_map", "paired"))]
+        valid_pms = {"paired", "1to1-split", "1to1-interleave"}
+        if not pool_maps or any(pm not in valid_pms for pm in pool_maps):
+            return _fail(f"Invalid pool_maps: {pool_maps!r} (expected subset of {sorted(valid_pms)})")
         nw = int(params.get("nw", 16))
         report_tag = mw.validate_safe_token(str(params.get("report_tag", "wgs_ep64")), "report tag")
         skip_repo_upload = bool(params.get("skip_repo_upload", False))
@@ -231,6 +249,7 @@ print("__MA_JSON__" + json.dumps({{
 
         # Step C: compile, verify, benchmark (Hot/Cold L2), and run fine-grained profiling on idle NPU
         opts_str = " ".join(str(x) for x in gmm_opts)
+        pms_str = " ".join(shlex.quote(pm) for pm in pool_maps)
         repo_q = shlex.quote(paths["repo_dest"])
         build_q = shlex.quote(paths["build_dir"])
         res_q = shlex.quote(paths["results_dir"])
@@ -261,7 +280,7 @@ fi
 REPORT="$RESULTS/{report_tag}_{short_sha}_report.txt"
 : > "$REPORT"
 test -f "$REPO/deep_gemm/include/deep_gemm/megamoe_pooled/common.hpp"
-echo "HOST=$(hostname) DEVICE=$IDLE_DEV CANN=$ASCEND_HOME_PATH COMMIT={repo_commit} NW={nw}" >> "$REPORT"
+echo "HOST=$(hostname) DEVICE=$IDLE_DEV CANN=$ASCEND_HOME_PATH COMMIT={repo_commit} NW={nw} POOL_MAPS={pms_str}" >> "$REPORT"
 echo "REPO=$REPO BUILD=$BUILD RESULTS=$RESULTS" >> "$REPORT"
 
 if [ "{1 if rebuild_kernels else 0}" = "1" ] || [ ! -f "$BUILD/wgs_ep64_bench.o" ]; then
@@ -304,17 +323,19 @@ g++ -std=c++20 -O2 -Wall -Wextra -Werror \
   -o "$BUILD/wgs_ep64_host"
 
 echo "STAGE=run_tests" >&2
-for opt in {opts_str}; do
-  echo "STAGE=run_opt_$opt" >&2
-  "$BUILD/wgs_ep64_host" \
-    --bench-bin "$BUILD/wgs_ep64_bench.o" \
-    --prof-bin "$BUILD/wgs_ep64_profiled.o" \
-    --device "$IDLE_DEV" \
-    --tokens 1024 --experts 384 --ranks 64 --topk 6 --shared 1 \
-    --hidden 5120 --intermediate 2304 --block-slots 76 \
-    --ng 32 --nw {nw} --ns 16 --gmm-opt "$opt" \
-    --warmup 10 --iters 30 --verify 1 \
-    --profile-dir "$RESULTS" >> "$REPORT"
+for pm in {pms_str}; do
+  for opt in {opts_str}; do
+    echo "STAGE=run_${{pm}}_opt_${{opt}}" >&2
+    "$BUILD/wgs_ep64_host" \
+      --bench-bin "$BUILD/wgs_ep64_bench.o" \
+      --prof-bin "$BUILD/wgs_ep64_profiled.o" \
+      --device "$IDLE_DEV" \
+      --tokens 1024 --experts 384 --ranks 64 --topk 6 --shared 1 \
+      --hidden 5120 --intermediate 2304 --block-slots 76 \
+      --ng 32 --nw {nw} --ns 16 --pool-map "$pm" --gmm-opt "$opt" \
+      --warmup 10 --iters 30 --verify 1 \
+      --profile-dir "$RESULTS" >> "$REPORT"
+  done
 done
 
 echo "=== SAVED ARTIFACTS ===" >> "$REPORT"
