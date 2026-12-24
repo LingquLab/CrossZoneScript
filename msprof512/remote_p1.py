@@ -10,6 +10,7 @@ import shlex
 import signal
 import socket
 import sqlite3
+import statistics
 import struct
 import subprocess
 import time
@@ -223,6 +224,80 @@ def hardware_inspect(q):
     assert len(encoded.encode())<48000,'Select a smaller offline inspection export; full analysis is retained'
     print(encoded,flush=True)
 
+def attribution(q):
+    schema=load(q/'EXPORT_SCHEMA_AND_CANDIDATES.json')
+    dbfile=next(q/x['path'] for x in schema['sqlite_tables'] if x['path'].endswith('ai_core_op_summary.db'))
+    db=sqlite3.connect('file:'+str(dbfile)+'?mode=ro',uri=True);db.row_factory=sqlite3.Row
+    metadata=[dict(r) for r in db.execute('SELECT * FROM ge_summary')]
+    main=next(x for x in metadata if x['op_name']=='rr32_main')
+    warm=next(x for x in metadata if x['op_name']=='rr32_warm')
+    def metric(task):
+        rows=[dict(r) for r in db.execute('SELECT * FROM ai_core_metrics WHERE task_id=? AND stream_id=?',
+            (task['task_id'],task['stream_id']))]
+        assert len(rows)==1,'Ambiguous hardware PMU association'
+        return rows[0]
+    pmu=metric(main);warm_pmu=metric(warm)
+    main_task=[dict(r) for r in db.execute('SELECT * FROM task_time WHERE task_id=? AND stream_id=?',
+        (main['task_id'],main['stream_id']))];db.close()
+    tracefile=next(q/x['path'] for x in schema['timelines'] if '/msprof_' in x['path'])
+    data=load(tracefile);events=data.get('traceEvents',[]) if isinstance(data,dict) else data
+    warm_event=next(x for x in events if x.get('name')=='rr32_warm' and x.get('ph')=='X')
+    assert math.isclose((warm_pmu['end_time']-warm_pmu['start_time'])/1000,warm_pmu['aiv_total_time'],rel_tol=1e-5)
+    offset=float(warm_event['ts'])-warm_pmu['start_time']/1000
+    start=offset+pmu['start_time']/1000;end=offset+pmu['end_time']/1000
+    sdma=[x for x in events if x.get('name')=='SDMA_SQE' and x.get('ph')=='X']
+    selected=[x for x in sdma if float(x['ts'])<end and float(x['ts'])+float(x.get('dur',0))>start]
+    durations=sorted(float(x.get('dur',0)) for x in selected)
+    spans=sorted((max(start,float(x['ts'])),min(end,float(x['ts'])+float(x.get('dur',0)))) for x in selected)
+    merged=[]
+    for a,b in spans:
+        if not merged or a>merged[-1][1]:merged.append([a,b])
+        else:merged[-1][1]=max(merged[-1][1],b)
+    coverage=sum(b-a for a,b in merged)
+    args=sorted({k for event in selected for k in event.get('args',{})})
+    a=dict(read_only=True,no_device_work_launched=True,metadata_main=main,main_pmu=pmu,
+        main_hardware_task_time=main_task,
+        aiv_hardware_activity_percent={k:100*pmu[k] for k in ('aiv_scalar_ratio','aiv_mte2_ratio','aiv_mte3_ratio','aiv_vec_ratio')},
+        pipe_wait_hardware_counter_present=any('wait' in k.lower() for k in pmu),
+        pipe_activities_are_not_assumed_mutually_exclusive=True,
+        main_window=dict(start_us=start,end_us=end,duration_us=(pmu['end_time']-pmu['start_time'])/1000,
+            mapping='Device PMU ns shifted by matching warm-task timeline; main HWTS event is missing',
+            exact_main_hwts_boundary_observed=False),
+        sdma=dict(total_visible_events=len(sdma),visible_events_in_estimated_main=len(selected),
+            expected_sqe_count=51616,visible_to_expected_count_ratio=len(selected)/51616,
+            min_duration_us=min(durations) if durations else None,
+            median_duration_us=statistics.median(durations) if durations else None,
+            p95_duration_us=durations[int(.95*(len(durations)-1))] if durations else None,
+            max_duration_us=max(durations) if durations else None,
+            first_visible_start_us=min((float(x['ts']) for x in selected),default=None),
+            last_visible_end_us=max((float(x['ts'])+float(x.get('dur',0)) for x in selected),default=None),
+            visible_event_union_us=coverage,visible_event_union_fraction_of_estimated_window=coverage/(end-start),
+            union_fraction_is_not_engine_busy=True,exported_argument_fields=args,
+            physical_stream_ids=sorted({str(x.get('args',{}).get('Physic Stream Id')) for x in selected}),
+            engine_identity_observed=False,sq_occupancy_observed=False,
+            packet_bytes_observed=False,complete_trace_proven=False))
+    originals=[]
+    for directory,pattern in (('fourstage-20261222','c8-n2540-m1-w2-b512*.command.json'),
+        ('payload-sweep-200k-31537','c32-n6250-m1-w2-b4096*.command.json')):
+        d=ROOT/directory;receipt=next(iter(sorted(d.glob(pattern))),None)
+        if receipt is None:continue
+        prefix=receipt.name[:-len('.command.json')];files=[];records=[]
+        for f in sorted(d.glob(prefix+'*')):
+            if not f.is_file():continue
+            files.append(dict(name=f.name,bytes=f.stat().st_size))
+            if f.suffix=='.log' and f.stat().st_size<4*1024*1024:
+                for line in f.read_text(errors='replace').splitlines():
+                    if not line.lstrip().startswith('{'):continue
+                    try:r=json.loads(line)
+                    except ValueError:continue
+                    if isinstance(r,dict):records.append(dict(keys=list(r),scalar_fields={k:v for k,v in r.items()
+                        if isinstance(v,(bool,int,float,str)) and len(str(v))<120},
+                        collection_sizes={k:len(v) for k,v in r.items() if isinstance(v,(list,dict))}))
+        originals.append(dict(directory=directory,prefix=prefix,files=files,stdout_json_records=records[:4]))
+    a['retained_generic_artifact_details']=originals
+    save(q/'HARDWARE_ATTRIBUTION_AUDIT.json',a)
+    print(json.dumps(a,ensure_ascii=True),flush=True)
+
 def run_case(tag,c,inventory):
     d=ROOT/c['directory'];assert sha(d/'host')==c['host_sha'] and sha(d/'kernel.bin')==c['kernel_sha']
     q=P/tag
@@ -283,6 +358,8 @@ def main(config,gate_source):
     P.mkdir(parents=True,exist_ok=True)
     os.environ['PATH']=str(CANN/'tools/profiler/bin')+':'+str(CANN/'bin')+':'+os.environ.get('PATH','')
     os.environ['LD_LIBRARY_PATH']=str(CANN/'aarch64-linux/lib64')+':/usr/local/Ascend/driver/lib64/driver:'+os.environ.get('LD_LIBRARY_PATH','')
+    if config['phase']=='P1_attribution':
+        attribution(P/'a32-r1-collect-v2');return
     if config['phase']=='P1_hardware_inspect':
         hardware_inspect(P/'a32-r1-collect-v2');return
     if config['phase']=='P1_inspect':
