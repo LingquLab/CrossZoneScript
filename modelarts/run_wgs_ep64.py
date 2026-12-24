@@ -159,12 +159,16 @@ def main() -> int:
         ws_user = mw.validate_safe_token(str(params.get("workspace_user", "linzhen")), "workspace user")
         namespace = mw.validate_safe_token(str(params.get("namespace", "tilexr")), "namespace")
         gmm_opts = [int(x) for x in params.get("gmm_opts", [737, 513])]
+        nw = int(params.get("nw", 16))
+        report_tag = mw.validate_safe_token(str(params.get("report_tag", "wgs_ep64")), "report tag")
+        skip_repo_upload = bool(params.get("skip_repo_upload", False))
+        rebuild_kernels = bool(params.get("rebuild_kernels", False))
         entry = parsed["entry"]
         key_file = mw.resolve_key_file(parsed, None, None)
         ssh_bin = mw.find_openssh_tool("ssh") or "ssh"
 
         # Step A: green-local bare clone (avoids Windows MAX_PATH on long doc filenames)
-        bare_dir = prepare_repo_bare(repo_url, repo_branch, repo_commit)
+        bare_dir = None if skip_repo_upload else prepare_repo_bare(repo_url, repo_branch, repo_commit)
 
         # Step B1: probe worker-0 NFS mount & job metadata and create single-worker hybrid workspace
         init_py = f"""import datetime as dt, json, os, subprocess, time
@@ -219,8 +223,9 @@ print("__MA_JSON__" + json.dumps({{
 """
         paths = mw.run_entry_python(entry, key_file, init_py, timeout=60, ssh_bin=ssh_bin)
 
-        # Step B2: upload DeepGEMM-Ascend (exact a19867b via git archive) & standalone WGS harness
-        stream_git_archive_to_worker0(ssh_bin, entry, key_file, bare_dir, repo_commit, paths["repo_dest"], ws_user, timeout=240)
+        # Step B2: upload DeepGEMM-Ascend (unless already deployed) & standalone WGS harness
+        if bare_dir is not None:
+            stream_git_archive_to_worker0(ssh_bin, entry, key_file, bare_dir, repo_commit, paths["repo_dest"], ws_user, timeout=240)
         stream_dir_to_worker0(ssh_bin, entry, key_file, SCRIPT_DIR, paths["build_dir"], ws_user,
                               files_only=HARNESS_FILES, timeout=60)
 
@@ -253,34 +258,43 @@ if [ -z "$IDLE_DEV" ]; then
   exit 1
 fi
 
-REPORT="$RESULTS/wgs_ep64_{short_sha}_report.txt"
+REPORT="$RESULTS/{report_tag}_{short_sha}_report.txt"
 : > "$REPORT"
-echo "HOST=$(hostname) DEVICE=$IDLE_DEV CANN=$ASCEND_HOME_PATH COMMIT={repo_commit}" >> "$REPORT"
+test -f "$REPO/deep_gemm/include/deep_gemm/megamoe_pooled/common.hpp"
+echo "HOST=$(hostname) DEVICE=$IDLE_DEV CANN=$ASCEND_HOME_PATH COMMIT={repo_commit} NW={nw}" >> "$REPORT"
 echo "REPO=$REPO BUILD=$BUILD RESULTS=$RESULTS" >> "$REPORT"
 
-echo "STAGE=compile_bench" >&2
-CCC_OVERRIDE_OPTIONS=+-U__cpp_concepts "$ASCEND_HOME_PATH/bin/bisheng" \
-  -O2 --npu-arch=dav-3510 --cce-aicore-only \
-  -mllvm -enable-hiipu-vf-loop-unroll \
-  -mllvm -cce-aicore-dcpreload-args=false \
-  -Wno-deprecated-declarations -std=c++20 \
-  -I"$REPO/deep_gemm/include" -I"$REPO/tests/megamoe_pooled" \
-  -I"$ASCEND_HOME_PATH/aarch64-linux/asc/include/adv_api" \
-  -c "$BUILD/wgs_ep64_bench.asc" -o "$BUILD/wgs_ep64_bench.rel.o"
-"$ASCEND_HOME_PATH/bin/ld.lld" -m aicorelinux -Ttext 0 --no-mmap-output-file \
-  "$BUILD/wgs_ep64_bench.rel.o" -o "$BUILD/wgs_ep64_bench.o"
+if [ "{1 if rebuild_kernels else 0}" = "1" ] || [ ! -f "$BUILD/wgs_ep64_bench.o" ]; then
+  echo "STAGE=compile_bench" >&2
+  CCC_OVERRIDE_OPTIONS=+-U__cpp_concepts "$ASCEND_HOME_PATH/bin/bisheng" \
+    -O2 --npu-arch=dav-3510 --cce-aicore-only \
+    -mllvm -enable-hiipu-vf-loop-unroll \
+    -mllvm -cce-aicore-dcpreload-args=false \
+    -Wno-deprecated-declarations -std=c++20 \
+    -I"$REPO/deep_gemm/include" -I"$REPO/tests/megamoe_pooled" \
+    -I"$ASCEND_HOME_PATH/aarch64-linux/asc/include/adv_api" \
+    -c "$BUILD/wgs_ep64_bench.asc" -o "$BUILD/wgs_ep64_bench.rel.o"
+  "$ASCEND_HOME_PATH/bin/ld.lld" -m aicorelinux -Ttext 0 --no-mmap-output-file \
+    "$BUILD/wgs_ep64_bench.rel.o" -o "$BUILD/wgs_ep64_bench.o"
+else
+  echo "STAGE=reuse_bench_o" >&2
+fi
 
-echo "STAGE=compile_profiled" >&2
-CCC_OVERRIDE_OPTIONS=+-U__cpp_concepts "$ASCEND_HOME_PATH/bin/bisheng" \
-  -O2 --npu-arch=dav-3510 --cce-aicore-only \
-  -mllvm -enable-hiipu-vf-loop-unroll \
-  -mllvm -cce-aicore-dcpreload-args=false \
-  -Wno-deprecated-declarations -std=c++20 \
-  -I"$REPO/deep_gemm/include" -I"$REPO/tests/megamoe_pooled" \
-  -I"$ASCEND_HOME_PATH/aarch64-linux/asc/include/adv_api" \
-  -c "$BUILD/wgs_ep64_profiled.asc" -o "$BUILD/wgs_ep64_profiled.rel.o"
-"$ASCEND_HOME_PATH/bin/ld.lld" -m aicorelinux -Ttext 0 --no-mmap-output-file \
-  "$BUILD/wgs_ep64_profiled.rel.o" -o "$BUILD/wgs_ep64_profiled.o"
+if [ "{1 if rebuild_kernels else 0}" = "1" ] || [ ! -f "$BUILD/wgs_ep64_profiled.o" ]; then
+  echo "STAGE=compile_profiled" >&2
+  CCC_OVERRIDE_OPTIONS=+-U__cpp_concepts "$ASCEND_HOME_PATH/bin/bisheng" \
+    -O2 --npu-arch=dav-3510 --cce-aicore-only \
+    -mllvm -enable-hiipu-vf-loop-unroll \
+    -mllvm -cce-aicore-dcpreload-args=false \
+    -Wno-deprecated-declarations -std=c++20 \
+    -I"$REPO/deep_gemm/include" -I"$REPO/tests/megamoe_pooled" \
+    -I"$ASCEND_HOME_PATH/aarch64-linux/asc/include/adv_api" \
+    -c "$BUILD/wgs_ep64_profiled.asc" -o "$BUILD/wgs_ep64_profiled.rel.o"
+  "$ASCEND_HOME_PATH/bin/ld.lld" -m aicorelinux -Ttext 0 --no-mmap-output-file \
+    "$BUILD/wgs_ep64_profiled.rel.o" -o "$BUILD/wgs_ep64_profiled.o"
+else
+  echo "STAGE=reuse_profiled_o" >&2
+fi
 
 echo "STAGE=compile_host" >&2
 g++ -std=c++20 -O2 -Wall -Wextra -Werror \
@@ -298,7 +312,7 @@ for opt in {opts_str}; do
     --device "$IDLE_DEV" \
     --tokens 1024 --experts 384 --ranks 64 --topk 6 --shared 1 \
     --hidden 5120 --intermediate 2304 --block-slots 76 \
-    --ng 32 --nw 16 --ns 16 --gmm-opt "$opt" \
+    --ng 32 --nw {nw} --ns 16 --gmm-opt "$opt" \
     --warmup 10 --iters 30 --verify 1 \
     --profile-dir "$RESULTS" >> "$REPORT"
 done

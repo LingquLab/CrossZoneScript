@@ -130,7 +130,7 @@ Options parse_args(int argc, char** argv) {
     if (o.ranks == 0u || o.experts % o.ranks != 0u) {
         throw std::invalid_argument("--experts must be divisible by --ranks");
     }
-    if (o.ng == 0u || o.ng > kMaxAICores || o.nw == 0u || o.nw > 16u || o.ns == 0u || o.ns > 16u) {
+    if (o.ng == 0u || o.ng > kMaxAICores || o.nw > 16u || o.ns == 0u || o.ns > 16u) {
         throw std::invalid_argument("invalid pool sizes (ng<=32, nw<=16, ns<=16)");
     }
     if (o.warmup < 0 || o.iters <= 0) {
@@ -466,7 +466,7 @@ struct DeviceContext {
 
         PoolPrivateSizes priv{};
         priv.g_private_bytes = gmm_private_bytes(o.block_slots, L);
-        priv.w_private_bytes = w::required_w_private_bytes(o.nw, with_timing);
+        priv.w_private_bytes = w::required_w_private_bytes(o.nw > 0u ? o.nw : 16u, with_timing);
         priv.s_private_bytes = kSwigluPrivateSyncBytes;
 
         RegionTable rt{};
@@ -484,6 +484,20 @@ struct DeviceContext {
 
         fill_local_weights(sh, h_w4_l1, h_wsf_l1, h_w4_l2, h_wsf_l2,
                            h_shared_w1, h_shared_wsf1, h_shared_w2, h_shared_wsf2);
+        if (o.nw == 0u) {
+            CHECK(h_w4_l1.size() * 2u == rt.w1_pool.bytes);
+            CHECK(h_w4_l2.size() * 2u == rt.w2_pool.bytes);
+            uint8_t* w1_dst = h_ws.data() + rt.w1_pool.offset;
+            for (size_t i = 0u; i < h_w4_l1.size(); ++i) {
+                w1_dst[2u * i] = unpack_fp4_to_fp8(h_w4_l1[i] & 0x0fu);
+                w1_dst[2u * i + 1u] = unpack_fp4_to_fp8((h_w4_l1[i] >> 4) & 0x0fu);
+            }
+            uint8_t* w2_dst = h_ws.data() + rt.w2_pool.offset;
+            for (size_t i = 0u; i < h_w4_l2.size(); ++i) {
+                w2_dst[2u * i] = unpack_fp4_to_fp8(h_w4_l2[i] & 0x0fu);
+                w2_dst[2u * i + 1u] = unpack_fp4_to_fp8((h_w4_l2[i] >> 4) & 0x0fu);
+            }
+        }
         ACL_CHECK(aclrtMalloc(&d_w4_l1, h_w4_l1.size(), ACL_MEM_MALLOC_HUGE_FIRST));
         ACL_CHECK(aclrtMalloc(&d_wsf_l1, h_wsf_l1.size() * 2u, ACL_MEM_MALLOC_HUGE_FIRST));
         ACL_CHECK(aclrtMalloc(&d_w4_l2, h_w4_l2.size(), ACL_MEM_MALLOC_HUGE_FIRST));
@@ -555,7 +569,8 @@ struct DeviceContext {
                                     offsetof(full5_profile::Full5ProfileBuffer, gmm_trace);
         }
 
-        const uint32_t req_mask = pool_mask(PoolId::kW) | pool_mask(PoolId::kG) | pool_mask(PoolId::kS);
+        const uint32_t req_mask = (o.nw > 0u ? pool_mask(PoolId::kW) : 0u) |
+                                  pool_mask(PoolId::kG) | pool_mask(PoolId::kS);
         validate_run_config(dev_cfg, false, req_mask);
     }
 
@@ -639,6 +654,13 @@ struct DeviceContext {
             auto* ec = expert_count_slot_ptr(host_cfg.workspace_base, host_cfg.regions, e);
             ec->count = ecnt[e];
             ec->ready_epoch = epoch;
+        }
+        if (host_cfg.pool_map.pool_size[static_cast<uint32_t>(PoolId::kW)] == 0u) {
+            for (uint32_t e = 0u; e < L; ++e) {
+                *signal_ptr(host_cfg.workspace_base, host_cfg.regions.w1_ready, e) = 1u;
+                *signal_ptr(host_cfg.workspace_base, host_cfg.regions.w2_ready, e) = 1u;
+            }
+            *signal_ptr(host_cfg.workspace_base, host_cfg.regions.w_end, 0u) = epoch;
         }
         *signal_ptr(host_cfg.workspace_base, host_cfg.regions.nblocks, 0u) = static_cast<uint32_t>(blocks.size());
         *signal_ptr(host_cfg.workspace_base, host_cfg.regions.d_end, 0u) = epoch;
@@ -840,53 +862,58 @@ void print_fine_grained_breakdown(
     const uint32_t sw_workers = ext_disp ? (o.ns - 1u) : o.ns;
 
     // 1. Pool W per-expert W1/W2 breakdown across all nw workers
-    std::printf("\n--- [FINE W] opt=%u %s per-expert W1/W2 timeline (rel to t0=0.0 us) ---\n",
-                o.gmm_opt, mode_label);
-    uint32_t w_ovf_workers = 0u;
-    for (uint32_t wid = 0u; wid < o.nw; ++wid) {
-        if (prof.weights_trace.workers[wid].overflow != 0u) ++w_ovf_workers;
-    }
-    for (uint32_t e = 0u; e < L; ++e) {
-        for (uint32_t layer = 0u; layer < 2u; ++layer) {
-            uint32_t aiv_cnt = 0u;
-            uint64_t exp_min = std::numeric_limits<uint64_t>::max(), exp_max = 0u;
-            uint64_t bar_sum = 0u, bar_max = 0u, wf_sum = 0u, rdy_pub = 0u;
-            const auto target_kind = (layer == 0u) ? w::WeightsTraceKind::kW1Expand : w::WeightsTraceKind::kW2Expand;
-            const auto rdy_kind = (layer == 0u) ? w::WeightsTraceKind::kW1ReadyPub : w::WeightsTraceKind::kW2ReadyPub;
-            for (uint32_t wid = 0u; wid < o.nw; ++wid) {
-                const auto& wt = prof.weights_trace.workers[wid];
-                const uint32_t cnt = std::min<uint32_t>(wt.count, w::kWeightsTraceCapPerWorker);
-                bool seen_exp = false;
-                for (uint32_t i = 0u; i < cnt; ++i) {
-                    const auto& ev = wt.events[i];
-                    if (ev.expert != e || ev.layer != layer || ev.end_cycle < ev.begin_cycle) continue;
-                    const auto k = static_cast<w::WeightsTraceKind>(ev.kind);
-                    const uint64_t d = ev.end_cycle - ev.begin_cycle;
-                    if (k == target_kind) {
-                        exp_min = std::min(exp_min, ev.begin_cycle);
-                        exp_max = std::max(exp_max, ev.end_cycle);
-                        seen_exp = true;
-                    } else if (k == w::WeightsTraceKind::kBarrierWait) {
-                        bar_sum += d;
-                        bar_max = std::max(bar_max, d);
-                    } else if (k == w::WeightsTraceKind::kWaitWFree) {
-                        wf_sum += d;
-                    } else if (k == rdy_kind) {
-                        rdy_pub = std::max(rdy_pub, ev.end_cycle);
+    if (o.nw == 0u) {
+        std::printf("\n--- [FINE W] opt=%u %s Pool W disabled (nw=0, pre-expanded FP8 W1/W2 ready at t=0) ---\n",
+                    o.gmm_opt, mode_label);
+    } else {
+        std::printf("\n--- [FINE W] opt=%u %s per-expert W1/W2 timeline (rel to t0=0.0 us) ---\n",
+                    o.gmm_opt, mode_label);
+        uint32_t w_ovf_workers = 0u;
+        for (uint32_t wid = 0u; wid < o.nw; ++wid) {
+            if (prof.weights_trace.workers[wid].overflow != 0u) ++w_ovf_workers;
+        }
+        for (uint32_t e = 0u; e < L; ++e) {
+            for (uint32_t layer = 0u; layer < 2u; ++layer) {
+                uint32_t aiv_cnt = 0u;
+                uint64_t exp_min = std::numeric_limits<uint64_t>::max(), exp_max = 0u;
+                uint64_t bar_sum = 0u, bar_max = 0u, wf_sum = 0u, rdy_pub = 0u;
+                const auto target_kind = (layer == 0u) ? w::WeightsTraceKind::kW1Expand : w::WeightsTraceKind::kW2Expand;
+                const auto rdy_kind = (layer == 0u) ? w::WeightsTraceKind::kW1ReadyPub : w::WeightsTraceKind::kW2ReadyPub;
+                for (uint32_t wid = 0u; wid < o.nw; ++wid) {
+                    const auto& wt = prof.weights_trace.workers[wid];
+                    const uint32_t cnt = std::min<uint32_t>(wt.count, w::kWeightsTraceCapPerWorker);
+                    bool seen_exp = false;
+                    for (uint32_t i = 0u; i < cnt; ++i) {
+                        const auto& ev = wt.events[i];
+                        if (ev.expert != e || ev.layer != layer || ev.end_cycle < ev.begin_cycle) continue;
+                        const auto k = static_cast<w::WeightsTraceKind>(ev.kind);
+                        const uint64_t d = ev.end_cycle - ev.begin_cycle;
+                        if (k == target_kind) {
+                            exp_min = std::min(exp_min, ev.begin_cycle);
+                            exp_max = std::max(exp_max, ev.end_cycle);
+                            seen_exp = true;
+                        } else if (k == w::WeightsTraceKind::kBarrierWait) {
+                            bar_sum += d;
+                            bar_max = std::max(bar_max, d);
+                        } else if (k == w::WeightsTraceKind::kWaitWFree) {
+                            wf_sum += d;
+                        } else if (k == rdy_kind) {
+                            rdy_pub = std::max(rdy_pub, ev.end_cycle);
+                        }
                     }
+                    if (seen_exp) ++aiv_cnt;
                 }
-                if (seen_exp) ++aiv_cnt;
-            }
-            if (exp_min != std::numeric_limits<uint64_t>::max()) {
-                std::printf("  e=%u W%u: aivs=%2u expand=%6.1f -> %6.1f us (span=%5.1f) | "
-                            "bar_max=%4.1f bar_sum=%5.1f wait_free_sum=%4.1f | ready_pub=%6.1f us\n",
-                            e, layer + 1u, aiv_cnt, ru(exp_min), ru(exp_max), du(exp_min, exp_max),
-                            static_cast<double>(bar_max) / kCpu, static_cast<double>(bar_sum) / kCpu,
-                            static_cast<double>(wf_sum) / kCpu, rdy_pub ? ru(rdy_pub) : 0.0);
+                if (exp_min != std::numeric_limits<uint64_t>::max()) {
+                    std::printf("  e=%u W%u: aivs=%2u expand=%6.1f -> %6.1f us (span=%5.1f) | "
+                                "bar_max=%4.1f bar_sum=%5.1f wait_free_sum=%4.1f | ready_pub=%6.1f us\n",
+                                e, layer + 1u, aiv_cnt, ru(exp_min), ru(exp_max), du(exp_min, exp_max),
+                                static_cast<double>(bar_max) / kCpu, static_cast<double>(bar_sum) / kCpu,
+                                static_cast<double>(wf_sum) / kCpu, rdy_pub ? ru(rdy_pub) : 0.0);
+                }
             }
         }
+        std::printf("  w_overflow_workers=%u\n", w_ovf_workers);
     }
-    std::printf("  w_overflow_workers=%u\n", w_ovf_workers);
 
     // 2. Pool G detailed tile & stall distribution across ng AICs + GmmDispatcher AIV
     std::printf("\n--- [FINE G] opt=%u %s 32-AIC tile & stall breakdown ---\n", o.gmm_opt, mode_label);
@@ -1165,23 +1192,31 @@ int main(int argc, char** argv) {
             ACL_CHECK(aclrtMemcpyAsync(h_prof.get(), sizeof(full5_profile::Full5ProfileBuffer),
                                        ctx.d_prof, sizeof(full5_profile::Full5ProfileBuffer),
                                        ACL_MEMCPY_DEVICE_TO_HOST, stream));
-            ACL_CHECK(aclrtMemcpyAsync(w_timings.data(), w_timings.size() * sizeof(w::WorkerTimingSlot),
-                                       static_cast<uint8_t*>(ctx.d_ws) + ctx.host_cfg.regions.w_private.offset + w_timing_off,
-                                       w_timings.size() * sizeof(w::WorkerTimingSlot),
-                                       ACL_MEMCPY_DEVICE_TO_HOST, stream));
+            if (o.nw > 0u) {
+                ACL_CHECK(aclrtMemcpyAsync(w_timings.data(), w_timings.size() * sizeof(w::WorkerTimingSlot),
+                                           static_cast<uint8_t*>(ctx.d_ws) + ctx.host_cfg.regions.w_private.offset + w_timing_off,
+                                           w_timings.size() * sizeof(w::WorkerTimingSlot),
+                                           ACL_MEMCPY_DEVICE_TO_HOST, stream));
+            }
             ACL_CHECK(aclrtSynchronizeStream(stream));
 
             const auto summary = full5_profile::summarize_rank_profile(
                 ctx.host_cfg, *h_prof, w_timings, 9u, acl_us);
             char label[64];
-            std::snprintf(label, sizeof(label), "WGS opt=%u %s", o.gmm_opt, mode);
+            if (o.nw == 0u) {
+                std::snprintf(label, sizeof(label), "GS(nw=0) opt=%u %s", o.gmm_opt, mode);
+            } else {
+                std::snprintf(label, sizeof(label), "WGS opt=%u %s", o.gmm_opt, mode);
+            }
             full5_profile::print_single_rank_profile(summary, label, stdout);
             print_fine_grained_breakdown(o, ctx.host_cfg, *h_prof, mode);
 
             if (!o.profile_dir.empty()) {
-                const std::string sp = o.profile_dir + "/profile_summary_opt" +
+                const std::string pfx = (o.nw == 0u) ? "_gs_nw0_opt" : "_opt";
+                const std::string tpfx = (o.nw == 0u) ? "_gs_nw0_opt" : "_wgs_opt";
+                const std::string sp = o.profile_dir + "/profile_summary" + pfx +
                                        std::to_string(o.gmm_opt) + "_" + mode + ".json";
-                const std::string tp = o.profile_dir + "/chrome_trace_wgs_opt" +
+                const std::string tp = o.profile_dir + "/chrome_trace" + tpfx +
                                        std::to_string(o.gmm_opt) + "_" + mode + ".json";
                 full5_profile::write_cluster_summary_json(sp, {summary});
                 full5_profile::write_chrome_trace_json(tp, ctx.host_cfg, *h_prof, 9u);
