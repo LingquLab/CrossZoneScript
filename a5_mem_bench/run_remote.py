@@ -108,8 +108,6 @@ def ssh_w(ip, pt, cmd, t=120):
 
 def is_idle(w):
     nm, ip, pt = w
-    if nm == "worker-6":
-        return (False, w, [], 0)
     try:
         p = ssh_w(ip, pt, 'env -u BASH_ENV npu-smi info', 15)
     except subprocess.TimeoutExpired:

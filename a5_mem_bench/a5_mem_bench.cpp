@@ -891,37 +891,10 @@ static void RunP1Lat(int devId, const std::string& outCsv)
 
     std::vector<uint8_t> localScratch(65536, 0x5A);
 
-    // Safely probe whether EL0 `dc civac` is allowed on VMM HBM address
-    static sigjmp_buf latJmp;
-    static volatile sig_atomic_t inDcProbe = 0;
-    auto dcHandler = [](int sig) {
-        if (inDcProbe) siglongjmp(latJmp, sig);
-        signal(sig, SIG_DFL);
-        raise(sig);
-    };
-    bool canDcCivac = false;
-    {
-        struct sigaction sa{}, oldIll{}, oldSegv{}, oldBus{};
-        sa.sa_handler = dcHandler;
-        sigemptyset(&sa.sa_mask);
-        sigaction(SIGILL, &sa, &oldIll);
-        sigaction(SIGSEGV, &sa, &oldSegv);
-        sigaction(SIGBUS, &sa, &oldBus);
-        if (sigsetjmp(latJmp, 1) == 0) {
-            inDcProbe = 1;
-            asm volatile("dc civac, %0\n\tdsb sy" :: "r"(vmmHbm.ptr) : "memory");
-            inDcProbe = 0;
-            canDcCivac = true;
-        } else {
-            inDcProbe = 0;
-            canDcCivac = false;
-        }
-        sigaction(SIGILL, &oldIll, nullptr);
-        sigaction(SIGSEGV, &oldSegv, nullptr);
-        sigaction(SIGBUS, &oldBus, nullptr);
-    }
-    std::printf("[P1_LAT] dev=%d localNuma=%d can_dc_civac=%d (cold stride=%u over %zu MiB)\n",
-                devId, localNuma, (int)canDcCivac, kStride, kPool >> 20);
+    // Note: Do NOT issue ARM64 `dc civac` on UB-mapped VMM Device HBM (causes bus stall on A5 POD).
+    // Cold latency is enforced by traversing 64 KiB stride across 256 MiB (> LLC) with non-temporal stnp/ldnp.
+    std::printf("[P1_LAT] dev=%d localNuma=%d (cold stride=%u over %zu MiB, non-temporal stnp/ldnp)\n",
+                devId, localNuma, kStride, kPool >> 20);
     std::fflush(stdout);
     csv.Flush();
 
@@ -931,19 +904,11 @@ static void RunP1Lat(int devId, const std::string& outCsv)
         std::printf("\n--- P1_LAT size=%u B (iters=%u) ---\n", sz, iters);
         std::fflush(stdout);
 
-        // 1. CPU 1-thread serial latency on VMM HBM (Cold with stride + dc civac on leading line vs Warm)
+        // 1. CPU 1-thread serial latency on VMM HBM (Cold across 256 MiB stride vs Warm offset=0)
         auto runCpuLat = [&](const char* name, bool isH2D, bool isCold) {
             std::vector<double> latUs;
             volatile uint64_t sink = 0;
             for (int r = 0; r < kWarmup + kMeasured; ++r) {
-                if (isCold && canDcCivac) {
-                    for (uint32_t i = 0; i < iters; ++i) {
-                        uint64_t off = ((uint64_t)(r * iters + i) % maxSlots) * kStride;
-                        uint8_t* p = static_cast<uint8_t*>(vmmHbm.ptr) + off;
-                        asm volatile("dc civac, %0" :: "r"(p) : "memory");
-                    }
-                    asm volatile("dsb sy" ::: "memory");
-                }
                 uint64_t dep = 0;
                 double t0 = NowUs();
                 for (uint32_t i = 0; i < iters; ++i) {
