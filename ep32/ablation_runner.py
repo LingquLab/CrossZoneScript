@@ -517,7 +517,21 @@ def check_build(args, ma_script):
 def setup_job(args, ma_script):
     job_file = Path(args["job_file"])
     job_file.parent.mkdir(parents=True, exist_ok=True)
-    job_file.write_text(args["job_text"], encoding="utf-8")
+    job_text = args["job_text"]
+    # Inherit key-pair line from previous job_file if present and missing in new job_text
+    prev_job = args.get("inherit_key_from")
+    inherited_key_line = None
+    if prev_job and Path(prev_job).exists() and "密钥" not in job_text and "Key Pair" not in job_text:
+        prev_lines = Path(prev_job).read_text(encoding="utf-8", errors="replace").splitlines()
+        for idx, ln in enumerate(prev_lines):
+            if "密钥" in ln or "Key Pair" in ln or "key_pair" in ln.lower():
+                block = [ln]
+                if idx + 1 < len(prev_lines) and prev_lines[idx + 1].strip():
+                    block.append(prev_lines[idx + 1])
+                inherited_key_line = "\n".join(block)
+                job_text = job_text.rstrip() + "\n" + inherited_key_line + "\n"
+                break
+    job_file.write_text(job_text, encoding="utf-8")
 
     # 1. Run connect to discover SSH endpoints, NPU counts, and shared NFS mounts
     p_conn = run_cmd(
@@ -526,9 +540,9 @@ def setup_job(args, ma_script):
     )
     raw_conn = p_conn.stdout.strip()
     try:
-        conn_obj = json.loads(raw_conn) if raw_conn.startswith("{") else {"raw": raw_conn[-1200:]}
+        conn_obj = json.loads(raw_conn) if raw_conn.startswith("{") else {"raw": raw_conn[-1200:], "err": p_conn.stderr[-800:]}
     except Exception:
-        conn_obj = {"raw": raw_conn[-1200:], "err": p_conn.stderr[-600:]}
+        conn_obj = {"raw": raw_conn[-1200:], "err": p_conn.stderr[-800:]}
 
     workers_list = []
     if isinstance(conn_obj, dict) and isinstance(conn_obj.get("workers"), list):
@@ -594,14 +608,19 @@ def setup_job(args, ma_script):
                 "nfs": w.get("shared_nfs_mounts"),
                 "err": (w.get("error") or w.get("stderr") or "")[:160] if not w.get("ok") else None,
             })
-    print(json.dumps({
+    res_payload = json.dumps({
         "job_file": str(job_file),
+        "inherited_key": bool(inherited_key_line),
         "connect_rc": p_conn.returncode,
         "connected_ok": len(workers_list),
         "connect_workers": compact_conn if compact_conn else conn_obj,
         "probe": probe_summary,
-    }, ensure_ascii=False, indent=2))
-    return 0 if p_conn.returncode == 0 else 1
+    }, ensure_ascii=False, indent=2)
+    if p_conn.returncode != 0:
+        sys.stderr.write(res_payload[:2800])
+        return 1
+    print(res_payload)
+    return 0
 
 
 def main():
