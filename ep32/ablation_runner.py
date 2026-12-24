@@ -176,7 +176,10 @@ def build_all(args, ma_script):
             rc_b, data_b = ma_exec(ma_script, job_file, build_worker, f"echo {b64} | base64 -d | bash -s", timeout=110)
             w0 = data_b["workers"][0] if isinstance(data_b, dict) and data_b.get("workers") else data_b
             if rc_b != 0 or not (isinstance(w0, dict) and w0.get("ok")):
-                sys.stderr.write(json.dumps({"build_err": {f"{tag}:{m}": w0}}, ensure_ascii=False)[-2600:])
+                err_txt = (w0.get("stderr") or "") if isinstance(w0, dict) else str(w0)
+                err_lines = [ln for ln in err_txt.splitlines() if re.search(r"error:|undefined symbol|ld\.lld|fatal", ln, re.I)]
+                summary_err = "\n".join(err_lines[:30]) if err_lines else err_txt[-2000:]
+                sys.stderr.write(json.dumps({"build_err": {f"{tag}:{m}": summary_err}}, ensure_ascii=False)[:2600])
                 return 1
             for line in (w0.get("stdout") or "").splitlines():
                 if line.startswith("BUILD_JSON "):
@@ -692,6 +695,18 @@ def main():
         return 0
     if action == "build_all":
         return build_all(args, ma_script)
+    if action == "diag_build":
+        repo = f"/mnt/sfsturbo/tilexr/workspaces/{args['user']}/repos/DeepGEMM-Ascend-{args['tag']}"
+        mode = args.get("mode", "plain")
+        cmd = (
+            f"source /usr/local/Ascend/cann-9.2.2/set_env.sh && export TILEXR_PREFIX={args['sdk_prefix']} && "
+            f"cd {repo} && python3 tests/megamoe_pooled/run_combine_profile.py build --mode {mode} 2>&1 | "
+            "grep -E -C 1 'error:|undefined symbol|ld\\.lld|fatal' | head -n 45 || true"
+        )
+        rc, d = ma_exec(ma_script, Path(args["job_file"]), args.get("build_worker", "worker-0"), cmd, timeout=110)
+        w0 = d["workers"][0] if isinstance(d, dict) and d.get("workers") else d
+        print((w0.get("stdout") or "").strip()[:4000] if isinstance(w0, dict) else str(w0)[:2000])
+        return 0
     if action == "check_build":
         return check_build(args, ma_script)
     if action == "cat_remote":
