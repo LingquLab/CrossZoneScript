@@ -389,23 +389,23 @@ def build_cases():
         }
 
     return [
-        # 1. Reuse 64-core Scheme B (ovlp=1, 0 dedicated FinalReduce cores): c=512 & c=256 peak sweep
-        c("R64-ovlp-g4-s16-r44-c512-vr6",     4, 16, 44, 1, 3, 1, 0, 0, chunk=512, splits=1, visit=4, ri=1, vr=6, ovlp=1),
-        c("R64-ovlp-g4-s16-r44-c512-vr5",     4, 16, 44, 1, 3, 1, 0, 0, chunk=512, splits=1, visit=4, ri=1, vr=5, ovlp=1),
-        c("R64-ovlp-g4-s16-r44-c512-vr8",     4, 16, 44, 1, 3, 1, 0, 0, chunk=512, splits=1, visit=4, ri=1, vr=8, ovlp=1),
-        c("R64-ovlp-g8-s16-r40-c512-vr6",     8, 16, 40, 1, 3, 1, 0, 0, chunk=512, splits=1, visit=4, ri=1, vr=6, ovlp=1),
-        c("R64-ovlp-g4-s14-r46-c512-vr6",     4, 14, 46, 1, 3, 1, 0, 0, chunk=512, splits=1, visit=4, ri=1, vr=6, ovlp=1),
-        c("R64-ovlp-g4-s16-r44-c256-vr6",     4, 16, 44, 1, 3, 1, 0, 0, chunk=256, splits=1, visit=4, ri=1, vr=6, ovlp=1),
-        c("R64-ovlp-g4-s16-r44-c512-ri0-vr0", 4, 16, 44, 1, 3, 1, 0, 0, chunk=512, splits=1, visit=4, ri=0, vr=0, ovlp=1),
-        # 2. Dedicated 64-core (ded=1): c=512 & c=256 peak sweep
-        c("D64-g8-s16-r16-ded24-c512-vr6",    8, 16, 16, 1, 3, 1, 1, 24, chunk=512, splits=1, visit=4, ri=0, vr=6, ovlp=0),
-        c("D64-g8-s16-r16-ded24-c512-vr8",    8, 16, 16, 1, 3, 1, 1, 24, chunk=512, splits=1, visit=4, ri=0, vr=8, ovlp=0),
-        c("D64-g4-s16-r16-ded28-c512-vr6",    4, 16, 16, 1, 3, 1, 1, 28, chunk=512, splits=1, visit=4, ri=0, vr=6, ovlp=0),
-        c("D64-g4-s14-r24-ded22-c512-vr6",    4, 14, 24, 1, 3, 1, 1, 22, chunk=512, splits=1, visit=4, ri=0, vr=6, ovlp=0),
-        c("D64-g8-s16-r16-ded24-c256-vr6",    8, 16, 16, 1, 3, 1, 1, 24, chunk=256, splits=1, visit=4, ri=0, vr=6, ovlp=0),
-        # 3. Reuse 64-core Scheme A (Strict SyncAll, ovlp=0) at c=512
-        c("R64-sync-g4-s16-r44-c512-ri1-vr6", 4, 16, 44, 1, 3, 1, 0, 0, chunk=512, splits=1, visit=4, ri=1, vr=6, ovlp=0),
-        c("R64-sync-g4-s16-r44-c512-ri0-vr0", 4, 16, 44, 1, 3, 1, 0, 0, chunk=512, splits=1, visit=4, ri=0, vr=0, ovlp=0),
+        # Anchor: Reuse ovlp=1 champion in the exact same batch
+        c("R64-ovlp-g4-s16-r44-c512-vr6",  4, 16, 44, 1, 3, 1, 0, 0,  chunk=512, splits=1, visit=4, ri=1, vr=6, ovlp=1),
+        # Dedicated 64-core (g=4, s=16): sweep ded = 4, 6, 8, 10, 12, 16 (freeing cores to GatewayReduce r=28..40)
+        c("D64-g4-s16-r40-ded4-c512-vr6",  4, 16, 40, 1, 3, 1, 1, 4,  chunk=512, splits=1, visit=4, ri=0, vr=6, ovlp=0),
+        c("D64-g4-s16-r38-ded6-c512-vr6",  4, 16, 38, 1, 3, 1, 1, 6,  chunk=512, splits=1, visit=4, ri=0, vr=6, ovlp=0),
+        c("D64-g4-s16-r36-ded8-c512-vr6",  4, 16, 36, 1, 3, 1, 1, 8,  chunk=512, splits=1, visit=4, ri=0, vr=6, ovlp=0),
+        c("D64-g4-s16-r34-ded10-c512-vr6", 4, 16, 34, 1, 3, 1, 1, 10, chunk=512, splits=1, visit=4, ri=0, vr=6, ovlp=0),
+        c("D64-g4-s16-r32-ded12-c512-vr6", 4, 16, 32, 1, 3, 1, 1, 12, chunk=512, splits=1, visit=4, ri=0, vr=6, ovlp=0),
+        c("D64-g4-s16-r28-ded16-c512-vr6", 4, 16, 28, 1, 3, 1, 1, 16, chunk=512, splits=1, visit=4, ri=0, vr=6, ovlp=0),
+        c("D64-g4-s16-r36-ded8-c512-vr8",  4, 16, 36, 1, 3, 1, 1, 8,  chunk=512, splits=1, visit=4, ri=0, vr=8, ovlp=0),
+        # Dedicated 64-core (g=8, s=16): sweep ded = 8, 12, 16
+        c("D64-g8-s16-r32-ded8-c512-vr6",  8, 16, 32, 1, 3, 1, 1, 8,  chunk=512, splits=1, visit=4, ri=0, vr=6, ovlp=0),
+        c("D64-g8-s16-r28-ded12-c512-vr6", 8, 16, 28, 1, 3, 1, 1, 12, chunk=512, splits=1, visit=4, ri=0, vr=6, ovlp=0),
+        c("D64-g8-s16-r24-ded16-c512-vr6", 8, 16, 24, 1, 3, 1, 1, 16, chunk=512, splits=1, visit=4, ri=0, vr=6, ovlp=0),
+        # Dedicated 64-core (g=4, s=14): sweep ded = 8, 12
+        c("D64-g4-s14-r38-ded8-c512-vr6",  4, 14, 38, 1, 3, 1, 1, 8,  chunk=512, splits=1, visit=4, ri=0, vr=6, ovlp=0),
+        c("D64-g4-s14-r34-ded12-c512-vr6", 4, 14, 34, 1, 3, 1, 1, 12, chunk=512, splits=1, visit=4, ri=0, vr=6, ovlp=0),
     ]
 
 
