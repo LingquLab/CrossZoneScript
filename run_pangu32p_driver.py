@@ -319,6 +319,8 @@ def _run_round(cfg, tag, enable_tilexr, train_iters, step_every, master_port, ba
     plib = plib.strip()
 
     extra_args = list(cfg["pangu_args"])
+    for d in cfg.get("mkdir_dirs", []):
+        Path(d).mkdir(parents=True, exist_ok=True)
     extra_args += ["--train-iters", str(train_iters), "--seed", "42", "--log-interval", "1"]
     if enable_tilexr:
         extra_args += ["--enable-tilexr", "--tilexr-capture-dir", str(cap_dir), "--tilexr-probe-step-every", str(step_every)]
@@ -406,7 +408,9 @@ def _run_round(cfg, tag, enable_tilexr, train_iters, step_every, master_port, ba
         if not sample_txr and parsed["txr_lines_sample"]:
             sample_txr = parsed["txr_lines_sample"]
         if info["rc"] != 0:
-            tails[k] = parsed["tail"][-600:]
+            lines = Path(info["log"]).read_text(encoding="utf-8", errors="replace").splitlines() if Path(info["log"]).is_file() else []
+            errs = [ln.strip()[:220] for ln in lines if any(x in ln for x in ("AssertionError", "ValueError", "RuntimeError", "KeyError", "TypeError", "FileNotFoundError", "AttributeError", "NotImplementedError", "ModuleNotFoundError"))]
+            tails[k] = (" | ".join(errs[:6]) + " || " + parsed["tail"][-400:]) if errs else parsed["tail"][-600:]
 
     all_ok = all(v["rc"] == 0 for v in nodes.values())
     res = {
