@@ -230,7 +230,7 @@ def run_64p_phase(run_dir, phase_name, extra_args, master_port, domain, timeout_
             f"--tokens 1024 --local-experts 6 --topk 6 --shared 1 --hidden 5120 --intermediate 2304 "
             f"--split32 1 --nd 32 --nc 0 --nw 16 --ns 16 --ng 32 "
             f"--send-order out_fm_first --rank-cq 0 --shared-emit swiglu --intra-node urma "
-            f"--clock-align 1 --clock-align-mode each --timeout 300 "
+            f"--clock-align 1 --clock-align-mode each --timeout 120 "
             f"{extra_args}"
         )
         t0 = time.time()
