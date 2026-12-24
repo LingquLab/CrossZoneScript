@@ -108,8 +108,10 @@ def ssh_w(ip, pt, cmd, t=120):
 
 def is_idle(w):
     nm, ip, pt = w
+    if nm == "worker-6":
+        return (False, w, [], 0)
     try:
-        p = ssh_w(ip, pt, 'env -u BASH_ENV npu-smi info', 12)
+        p = ssh_w(ip, pt, 'env -u BASH_ENV npu-smi info', 15)
     except subprocess.TimeoutExpired:
         return (False, w, [], 0)
     txt = p.stdout
@@ -119,12 +121,19 @@ def is_idle(w):
 
 chosen = None
 checked = []
-with concurrent.futures.ThreadPoolExecutor(max_workers=16) as _ex:
-    _results = list(_ex.map(is_idle, cands))
-for ok, w, utils, nc in _results:
-    checked.append({{'name': w[0], 'ok': ok, 'max_u': max(utils) if utils else -1, 'none_cnt': nc}})
-    if ok and chosen is None:
-        chosen = w
+import time as _sel_time
+for _attempt in range(12):
+    checked = []
+    with concurrent.futures.ThreadPoolExecutor(max_workers=16) as _ex:
+        _results = list(_ex.map(is_idle, cands))
+    for ok, w, utils, nc in _results:
+        checked.append({{'name': w[0], 'ok': ok, 'max_u': max(utils) if utils else -1, 'none_cnt': nc}})
+        if ok and chosen is None:
+            chosen = w
+    if chosen is not None:
+        break
+    print('__WAIT_IDLE__', flush=True)
+    _sel_time.sleep(15)
 
 if not chosen:
     print('__ERR__' + json.dumps({{'error': 'No 8-card idle worker available', 'checked': checked}}))
