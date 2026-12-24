@@ -154,11 +154,58 @@ def verify_build():
         artifact_sha256={n:sha(P/n) for n in ('host','kernel.bin','warm.bin')},archive_directory=str(P))),flush=True)
 
 
+def offline_audit():
+    proof=load(P/'execution-provenance.json')
+    assert all(sha(P/n)==h for n,h in proof['files'].items())
+    text=(P/'kernel-disassembly.log').read_text(errors='replace')
+    functions=[];current=None
+    for line in text.splitlines():
+        m=re.match(r'^([0-9a-fA-F]+) <(.+)>:$',line)
+        if m:
+            current=dict(symbol=m.group(2),address=m.group(1),instructions=0,mnemonics={})
+            functions.append(current)
+        elif current:
+            m=re.match(r'^\s*[0-9a-fA-F]+:\s+(?:(?:[0-9a-fA-F]{8}|[0-9a-fA-F]{2})\s+)+([A-Za-z_][\w.]*)',line)
+            if m:
+                current['instructions']+=1;k=m.group(1).lower()
+                current['mnemonics'][k]=current['mnemonics'].get(k,0)+1
+    # Report static paths only when the compiler preserved separately named bodies.
+    selected=[f for f in functions if 'issue32::Run<' in f['symbol'] or 'issue32::Post<' in f['symbol']]
+    sides={}
+    for mode in (0,2):
+        matched=[f for f in selected if re.search(r'<false,\s*\(issue32::Mode\)'+str(mode)+r'>',f['symbol'])]
+        sides[str(mode)]=matched
+    sections=subprocess.run(['readelf','-SW',str(P/'kernel.bin')],capture_output=True,text=True,check=True).stdout
+    (P/'kernel-sections.log').write_text(sections)
+    metadata_sections=[]
+    for line in sections.splitlines():
+        m=re.search(r'\]\s+(\S+)',line)
+        if m and re.search(r'meta|resource|stack|kernel',m.group(1),re.I):
+            name=m.group(1);metadata_sections.append(name)
+            r=subprocess.run(['readelf','-x',name,str(P/'kernel.bin')],capture_output=True,text=True,timeout=30)
+            (P/('metadata-'+re.sub(r'[^\w.-]','_',name)+'.log')).write_text(r.stdout+r.stderr)
+    build_logs={}
+    for f in sorted(P.glob('*-build.log')):
+        lines=f.read_text(errors='replace').splitlines()
+        build_logs[f.name]=[s[:400] for s in lines if re.search(r'warn|stack|ub |buffer|resource',s,re.I)][:6]
+    a=dict(read_only=True,no_device_work_launched=True,disassembly_sha256=sha(P/'kernel-disassembly.log'),
+        retained_function_count=len(functions),separate_B0_A2_bodies=sides,
+        function_names=[f['symbol'][:200] for f in functions[:20]],
+        static_counts_do_not_prove_barrier_minimality=True,
+        compiler_equivalence_not_claimed_from_static_counts=True,
+        metadata_sections=metadata_sections,build_warnings=build_logs,
+        stack_flags=[v for label,argv in load(P/'BUILD_COMMANDS.json') if label=='kernel-build' for v in argv if 'stack-size' in v],
+        M1_primary_UB_bytes_at_8_workers=65536,UB_value_origin='Delivered source allocation formula; metadata dumps retained separately')
+    save(P/'OFFLINE_BINARY_AUDIT.json',a)
+    print(json.dumps(a,ensure_ascii=True),flush=True)
+
+
 def main(config,assets):
     assert config['port']==31537 and socket.gethostname()=='notebook-33892208-cbd5-4420-bc87-7701f7e87bdb'
     os.environ['LD_LIBRARY_PATH']=str(CANN/'aarch64-linux/lib64')+':/usr/local/Ascend/driver/lib64/driver:'+os.environ.get('LD_LIBRARY_PATH','')
     os.environ['PATH']=str(CANN/'bin')+':'+str(CANN/'tools/bisheng_compiler/bin')+':'+os.environ.get('PATH','')
     phase=config['phase']
+    if config.get('offline_audit'):offline_audit()
     if phase=='inspect':
         logs=[]
         if P.exists():
