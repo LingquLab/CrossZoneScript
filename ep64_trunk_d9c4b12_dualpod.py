@@ -2287,7 +2287,7 @@ ADZVMmV9TJXI37B6jLdPibjfz9rnYWAOlt+9ffs6KD1f/3n9+/X364fl4PDdTzhmCc+nYlhFe1GAWTl6
 
 def ssh_run(host, cmd, input_bytes=None, timeout=180):
     return subprocess.run(
-        [SSH, "-F", CFG, "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", host, cmd],
+        [SSH, "-F", CFG, "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=6", host, cmd],
         input=input_bytes,
         capture_output=True,
         timeout=timeout,
@@ -2492,10 +2492,12 @@ def main():
     # 1. Sync & build d9c4b12
     tar_bytes = base64.b64decode(OVERLAY_B64)
     build_cmd = f"""set -euo pipefail
+cat > /tmp/d9c4b12_overlay.tar.gz
 test -d "{SRC_REPO}"
 rm -rf "{DST_REPO}"
 cp -a "{SRC_REPO}" "{DST_REPO}"
-tar xzf - -C "{DST_REPO}"
+tar xzf /tmp/d9c4b12_overlay.tar.gz -C "{DST_REPO}"
+rm -f /tmp/d9c4b12_overlay.tar.gz
 cd "{DST_REPO}"
 export ASCEND_HOME_PATH=/usr/local/Ascend/cann-9.2.2
 export TILEXR_INCLUDE_DIR=/mnt/sfsturbo/tilexr/workspaces/c00996840/installs/tilexr-sdk/include
