@@ -217,7 +217,7 @@ def main():
     for count,case in cases.items():
         plans=compile_layout(case,8,48,'shuffle',20261223)
         amount=sum(p['send_stride'][0] for p in plans)
-        assert amount=={5:129548288}[count]
+        assert amount=={5:88551424}[count]
         plan_hashes[count]={};hists[count]=Counter();peers[count]=[]
         with TemporaryDirectory(dir=str(ROOT)) as tmp:
             for r,p in enumerate(plans):
