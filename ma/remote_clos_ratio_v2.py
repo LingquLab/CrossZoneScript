@@ -58,7 +58,11 @@ def rebuild_bench():
     local_build = f"/tmp/tilexr/{USER}/{JOB_NAME}/build-0f255cb9"
     sh = (
         "set -euo pipefail\n"
-        f'if [ ! -d "{REPO}" ]; then cp -a "{BASE_REPO}" "{REPO}.staging" && mv "{REPO}.staging" "{REPO}"; fi\n'
+        f'rm -rf "{REPO}.staging"\n'
+        f'if [ ! -f "{REPO}/tools/urma_coalesce_bench/CMakeLists.txt" ]; then '
+        f'rm -rf "{REPO}" && mkdir -p "{REPO}.staging/tools" && '
+        f'cp -a "{BASE_REPO}/tools/urma_coalesce_bench" "{REPO}.staging/tools/urma_coalesce_bench" && '
+        f'mv "{REPO}.staging" "{REPO}"; fi\n'
         f'python3 -c \'p="{REPO}/tools/urma_coalesce_bench/host/plan.cpp"; s=open(p).read(); '
         'old="constexpr uint32_t kStages = 24U;"; '
         'new="const uint32_t kStages = (c.closRatioMode == 3U) ? 10U : ((c.closRatioMode == 2U) ? 4U : 14U);"; '
@@ -301,7 +305,6 @@ def main():
             "clos_r100_0_tailcqe",
             "clos_r63_37_tailcqe",
             "clos_r53_47_tailcqe",
-            "clos_r53_47_splitqp_tailcqe",
             "flat64_tailcqe",
             "clos_r0_100_tailcqe",
         ]
