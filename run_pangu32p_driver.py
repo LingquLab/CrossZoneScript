@@ -145,12 +145,12 @@ def _inspect_compact_v3(capture_dir: Path, world_size: int, step_every: int, tra
         sz = len(raw)
         total_bytes += sz
         magic = raw[:8].decode("ascii", "replace") if sz >= 8 else ""
-        hdr_len = struct.unpack_from("<I", raw, 8)[0] if sz >= 12 else -1
+        hdr_ver, hdr_len = struct.unpack_from("<HH", raw, 8) if sz >= 12 else (-1, -1)
         shift = None
         if sz >= 16:
             # Parse via official tilexr_straggler.hccl_probe_compact if available
             pass
-        bin_stats.append({"rank": r, "file": bp.name, "size": sz, "magic": magic, "hdr_len": hdr_len})
+        bin_stats.append({"rank": r, "file": bp.name, "size": sz, "magic": magic, "hdr_ver": hdr_ver, "hdr_len": hdr_len})
         cj = rdir / "clock.json"
         if cj.is_file():
             data = json.loads(cj.read_text(encoding="utf-8"))
@@ -248,6 +248,7 @@ def _inspect_compact_v3(capture_dir: Path, world_size: int, step_every: int, tra
         "compact_sampled_out_total": sampled_out_total,
         "compact_errs": compact_errs,
         "magics": sorted({b["magic"] for b in bin_stats}),
+        "hdr_vers": sorted({b["hdr_ver"] for b in bin_stats}),
         "hdr_lens": sorted({b["hdr_len"] for b in bin_stats}),
         "bin_size_min": min((b["size"] for b in bin_stats), default=0),
         "bin_size_max": max((b["size"] for b in bin_stats), default=0),
