@@ -128,6 +128,7 @@ if rem:
     res = run_group(wnames, lambda w, i: f"python3 -c 'import base64; exec(base64.b64decode(\"{b64}\").decode())'", timeout=60)
     ok = True
     stopped_nodes = []
+    details = {}
     for w, r in res.items():
         info = None
         for ln in r["stdout"].splitlines():
@@ -135,9 +136,10 @@ if rem:
                 info = json.loads(ln.split("__STOP__", 1)[1])
         if not (info and info.get("ok")):
             ok = False
+            details[w] = {"rc": r["rc"], "info": info, "err": (r["stderr"] or "")[-120:]}
         elif info.get("stopped", 0) > 0:
             stopped_nodes.append(w)
-    return ok, stopped_nodes
+    return ok, stopped_nodes, details
 
 
 def restore_train(wnames):
@@ -264,10 +266,10 @@ try:
     hb("prepare")
     prepare_nodes(DUAL_POD)
     hb("check_stop")
-    stop_ok, stopped_nodes = stop_train_if_running(DUAL_POD)
+    stop_ok, stopped_nodes, stop_details = stop_train_if_running(DUAL_POD)
     out["stopped_train_nodes"] = len(stopped_nodes)
     if not stop_ok:
-        raise RuntimeError("stop_train_if_running failed (foreign NPU proc or did not clear)")
+        raise RuntimeError(f"stop_train_if_running failed: {json.dumps(stop_details, ensure_ascii=False)[:400]}")
 
     batches = [
         ("sharetp0", 29400, {"TILEXR_UDMA_JFS_FLAG": "2", "TILEXR_UDMA_TP_TYPE": "1", "TILEXR_UDMA_SHARE_TP": "0"}),
