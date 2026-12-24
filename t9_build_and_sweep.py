@@ -450,6 +450,25 @@ cases_file = rdir / "cases.txt"
 cases_file.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 env = dict(os.environ)
+ri_out = Path("/tmp/tilexr/admin/hccl_rootinfo_eid.json")
+if not ri_out.is_file():
+    if local_rank == 0:
+        ri_out.parent.mkdir(parents=True, exist_ok=True)
+        ri = json.loads(Path("/etc/hccl_rootinfo.json").read_text(encoding="utf-8"))
+        for rk in ri.get("rank_list", []):
+            for lv in rk.get("level_list", []):
+                if "rank_addr_list" in lv:
+                    lv["rank_addr_list"] = [a for a in lv["rank_addr_list"] if a.get("addr_type") == "EID"]
+        tmp_ri = Path(f"/tmp/tilexr/admin/hccl_rootinfo_eid.{os.getpid()}.tmp")
+        tmp_ri.write_text(json.dumps(ri), encoding="utf-8")
+        tmp_ri.replace(ri_out)
+    else:
+        import time as _t
+        for _ in range(100):
+            if ri_out.is_file() and ri_out.stat().st_size > 100:
+                break
+            _t.sleep(0.05)
+env["TILEXR_UDMA_ROOTINFO_PATH"] = str(ri_out)
 env["LD_LIBRARY_PATH"] = cfg["lib64"] + ":" + env.get("LD_LIBRARY_PATH", "")
 env["TILEXR_COMM_ID"] = cfg["comm_id"]
 env["TILEXR_ENABLE_UDMA"] = "1"
@@ -583,6 +602,25 @@ local_rank = int(os.environ["OMPI_COMM_WORLD_LOCAL_RANK"])
 rdir = Path(cfg["pdir"]) / f"rank-{rank}"
 rdir.mkdir(parents=True, exist_ok=True)
 env = dict(os.environ)
+ri_out = Path("/tmp/tilexr/admin/hccl_rootinfo_eid.json")
+if not ri_out.is_file():
+    if local_rank == 0:
+        ri_out.parent.mkdir(parents=True, exist_ok=True)
+        ri = json.loads(Path("/etc/hccl_rootinfo.json").read_text(encoding="utf-8"))
+        for rk in ri.get("rank_list", []):
+            for lv in rk.get("level_list", []):
+                if "rank_addr_list" in lv:
+                    lv["rank_addr_list"] = [a for a in lv["rank_addr_list"] if a.get("addr_type") == "EID"]
+        tmp_ri = Path(f"/tmp/tilexr/admin/hccl_rootinfo_eid.{os.getpid()}.tmp")
+        tmp_ri.write_text(json.dumps(ri), encoding="utf-8")
+        tmp_ri.replace(ri_out)
+    else:
+        import time as _t
+        for _ in range(100):
+            if ri_out.is_file() and ri_out.stat().st_size > 100:
+                break
+            _t.sleep(0.05)
+env["TILEXR_UDMA_ROOTINFO_PATH"] = str(ri_out)
 env["LD_LIBRARY_PATH"] = cfg["lib64"] + ":" + env.get("LD_LIBRARY_PATH", "")
 env["TILEXR_COMM_ID"] = cfg["comm_id"]
 env["TILEXR_ENABLE_UDMA"] = "1"
