@@ -348,22 +348,14 @@ def _run_round(cfg, tag, enable_tilexr, train_iters, step_every, master_port, ba
     import shlex
     ascend_exports = [f"export {k}={shlex.quote(os.environ[k])}" for k in ascend_keys if os.environ.get(k)]
 
-    # Ensure run_site/sitecustomize.py registers cann_ops_nn before PanGu imports fused_swiglu
-    # (zero edits to PanGu or TileXR source, symmetric across A1/C/A2).
-    site_dir = base_dir / "run_site"
-    site_dir.mkdir(parents=True, exist_ok=True)
-    (site_dir / "sitecustomize.py").write_text(
-        "try:\n    import cann_ops_nn  # noqa: F401\nexcept Exception:\n    pass\n",
-        encoding="utf-8",
-    )
-    py_path = f"{site_dir}:{psrc}"
-
+    # Ensure explicit launch_omni.py (written locally per worker) imports cann_ops_nn before PanGu.
     def launch_one(item):
         node_rank, ip = item
         log_file = log_dir / f"node{node_rank}.log"
         local_tmp = cfg["local_tmp_root"]
         plog_dir = f"{local_tmp}/plog/{base_dir.name}_{tag}/n{node_rank}"
         pycache_dir = f"{local_tmp}/pycache/{base_dir.name}_{tag}/n{node_rank}"
+        launch_py = f"{local_tmp}/launch_omni_{base_dir.name}_{tag}_n{node_rank}.py"
         shell_lines = [
             "set -uo pipefail",
             f"mkdir -p {plog_dir!r} {pycache_dir!r} {str(log_dir)!r}",
@@ -371,7 +363,7 @@ def _run_round(cfg, tag, enable_tilexr, train_iters, step_every, master_port, ba
             *ascend_exports,
             f"cd {psrc!r}",
             *[f"unset {k} || true" for k in env_unset],
-            f"export PYTHONPATH={py_path!r}",
+            f"export PYTHONPATH={psrc!r}",
             f"export PYTHONPYCACHEPREFIX={pycache_dir!r}",
             f"export ASCEND_PROCESS_LOG_PATH={plog_dir!r}",
             f"export RANK_TABLE_FILE={rt_path!r}",
@@ -381,6 +373,14 @@ def _run_round(cfg, tag, enable_tilexr, train_iters, step_every, master_port, ba
             "export GLOO_SOCKET_IFNAME=eth0",
             "export HCCL_SOCKET_IFNAME=eth0",
             "export CUDA_DEVICE_MAX_CONNECTIONS=1",
+            f"cat <<'EOF_TXR_L' > {launch_py!r}",
+            "import runpy, sys",
+            "import cann_ops_nn  # noqa: F401 - register torch.ops.cann_ops_nn.swiglu_group",
+            "import torch, torch_npu  # noqa: F401",
+            "assert hasattr(torch.ops.cann_ops_nn, 'swiglu_group'), 'cann_ops_nn.swiglu_group missing'",
+            "sys.argv = ['PanGu.entrypoints.pretrain_omni'] + sys.argv[1:]",
+            "runpy.run_module('PanGu.entrypoints.pretrain_omni', run_name='__main__')",
+            "EOF_TXR_L",
         ]
         if enable_tilexr:
             shell_lines.append(f"export LD_PRELOAD={plib!r}")
@@ -389,7 +389,7 @@ def _run_round(cfg, tag, enable_tilexr, train_iters, step_every, master_port, ba
         cmd = (
             f"torchrun --nnodes={len(worker_ips)} --nproc_per_node=8 "
             f"--node_rank={node_rank} --master_addr={master_addr} --master_port={master_port} "
-            f"--module {cfg['module']} {arg_str} >{shlex.quote(str(log_file))} 2>&1"
+            f"{shlex.quote(launch_py)} {arg_str} >{shlex.quote(str(log_file))} 2>&1"
         )
         shell_lines.append(cmd)
         shell_lines.append("RC=$?")
@@ -404,7 +404,7 @@ def _run_round(cfg, tag, enable_tilexr, train_iters, step_every, master_port, ba
         except subprocess.TimeoutExpired:
             try:
                 os.killpg(proc.pid, signal.SIGTERM)
-                so, se = proc.communicate(timeout=8)
+                so, se = proc.communicate(timeout=5)
             except Exception:
                 try:
                     os.killpg(proc.pid, signal.SIGKILL)
@@ -474,6 +474,32 @@ def main():
     base_dir = Path(cfg["run_root"])
     base_dir.mkdir(parents=True, exist_ok=True)
     result = {"mode": cfg["mode"], "run_root": str(base_dir)}
+
+    # 0. Clean only our own lingering pretrain_omni/launch_omni PIDs (never touch others' jobs!)
+    if cfg.get("clean_self_first", False):
+        kill_code = (
+            "import os, signal, time\n"
+            "me = os.getpid()\n"
+            "pids = []\n"
+            "for pid in os.listdir('/proc'):\n"
+            "    if not pid.isdigit() or int(pid) == me:\n"
+            "        continue\n"
+            "    try:\n"
+            "        c = open(f'/proc/{pid}/cmdline','rb').read().replace(b'\\x00', b' ').decode('utf-8','replace')\n"
+            "    except OSError:\n"
+            "        continue\n"
+            f"    if 'PanGu.entrypoints.pretrain_omni' in c or 'launch_omni_' in c or ('torchrun' in c and {cfg['local_tmp_root']!r} in c):\n"
+            "        try:\n"
+            "            os.kill(int(pid), signal.SIGKILL); pids.append(int(pid))\n"
+            "        except OSError:\n"
+            "            pass\n"
+            "if pids:\n"
+            "    time.sleep(2.0)\n"
+            "print(pids)\n"
+        )
+        for idx, ip in enumerate(cfg["worker_ips"]):
+            av = ["python3", "-B", "-"] if idx == 0 else _ssh_argv(ip, cfg["worker_ssh_port"], "python3 -B -")
+            subprocess.run(av, input=kill_code, capture_output=True, text=True, timeout=15)
 
     # 1. Pre-flight idle check across all workers FIRST (never touch pip on busy nodes)
     pre = _worker_idle_and_procs(cfg["worker_ips"], cfg["worker_ssh_port"])
