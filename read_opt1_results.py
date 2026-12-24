@@ -29,9 +29,7 @@ for spath in (
     if spath not in sys.path:
         sys.path.insert(0, spath)
 
-from profile_trace import timing_cycles, INTER, INTER_SHIFT, PAYLOAD_BITS, INTER_EVENT_NAMES
-from tilexr_profiling.budgets import InputBudget, InputLimits
-from tilexr_profiling.records import load_record_files
+from profile_trace import timing_cycles, read_capture, INTER, INTER_SHIFT, PAYLOAD_BITS, INTER_EVENT_NAMES
 
 results = []
 batch_errors = {}
@@ -116,12 +114,9 @@ def parse_profile(pdir):
     rec = pdir / "rank-0" / "capture.rank0.round3.records"
     if not rec.is_file():
         return {"case": cs["id"], "verify_all": verify_all, "error": "records_missing"}
-    limits = InputLimits(max_bytes_per_file=256 * 1024 * 1024, max_total_bytes=512 * 1024 * 1024, max_records=50_000_000)
-    rec_files = load_record_files([rec], InputBudget(limits))
-    rf = rec_files[0]
     streams = {}
-    for st in rf.streams:
-        streams[st.stream_id] = [(int(r.event_id), int(r.timestamp)) for r in st.records]
+    for st in read_capture(rec):
+        streams[int(st.id) & 0xFFFF] = [(int(r.event_id), int(r.timestamp)) for r in st.records]
     all_ts = [t for recs in streams.values() for _, t in recs]
     if not all_ts:
         return {"case": cs["id"], "verify_all": verify_all, "error": "empty"}
