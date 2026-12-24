@@ -18,12 +18,20 @@ REMOTE_RUN = "/mnt/sfsturbo/tilexr/workspaces/c00996840/runs/20261224_a5_h2d_d2h
 LOCAL_BUILD = "/tmp/tilexr/c00996840/a5_mem_bench/build"
 
 CAND_WORKERS = [
+    ("worker-4", "10.129.104.48", 30010),
+    ("worker-5", "10.129.107.113", 30011),
+    ("worker-6", "10.129.107.81", 30013),
+    ("worker-7", "10.129.110.216", 30014),
+    ("worker-12", "10.129.111.95", 30004),
+    ("worker-13", "10.129.107.164", 30005),
+    ("worker-14", "10.129.107.34", 30006),
+    ("worker-15", "10.129.104.41", 30007),
     ("worker-2", "10.129.109.119", 30008),
     ("worker-3", "10.129.111.34", 30009),
     ("worker-8", "10.129.110.35", 30015),
-    ("worker-11", "10.129.111.151", 30003),
     ("worker-9", "10.129.111.111", 30017),
     ("worker-10", "10.129.108.192", 30002),
+    ("worker-11", "10.129.111.151", 30003),
     ("worker-0", "10.129.111.86", 30000),
     ("worker-1", "10.129.111.26", 30001),
 ]
@@ -100,7 +108,10 @@ def ssh_w(ip, pt, cmd, t=120):
 
 def is_idle(w):
     nm, ip, pt = w
-    p = ssh_w(ip, pt, 'env -u BASH_ENV npu-smi info', 12)
+    try:
+        p = ssh_w(ip, pt, 'env -u BASH_ENV npu-smi info', 12)
+    except subprocess.TimeoutExpired:
+        return (False, w, [], 0)
     txt = p.stdout
     utils = [int(m.group(1)) for m in re.finditer(r'\\|\\s*NA\\s*\\|\\s*(\\d+)\\s+\\d+\\s*/\\s*\\d+\\s+(\\d+)\\s*/\\s*(\\d+)', txt)]
     none_cnt = txt.count('No running processes')
@@ -108,12 +119,12 @@ def is_idle(w):
 
 chosen = None
 checked = []
-for w in cands:
-    ok, _, utils, nc = is_idle(w)
+with concurrent.futures.ThreadPoolExecutor(max_workers=16) as _ex:
+    _results = list(_ex.map(is_idle, cands))
+for ok, w, utils, nc in _results:
     checked.append({{'name': w[0], 'ok': ok, 'max_u': max(utils) if utils else -1, 'none_cnt': nc}})
-    if ok:
+    if ok and chosen is None:
         chosen = w
-        break
 
 if not chosen:
     print('__ERR__' + json.dumps({{'error': 'No 8-card idle worker available', 'checked': checked}}))
@@ -155,8 +166,6 @@ if [ ! -f "$BLD/liba5_mte_kernel.so" ] || [ "$SRC/a5_mte_kernel.cpp" -nt "$BLD/l
     -lruntime -lascendcl -lstdc++ -lm -ltiling_api -lplatform -lc_sec -ldl -lpthread \
     -o "$BLD/liba5_mte_kernel.so.tmp"
   mv -f "$BLD/liba5_mte_kernel.so.tmp" "$BLD/liba5_mte_kernel.so"
-  cp -f "$BLD/liba5_mte_kernel.so" "$BIN/liba5_mte_kernel.so.tmp.$$"
-  mv -f "$BIN/liba5_mte_kernel.so.tmp.$$" "$BIN/liba5_mte_kernel.so"
 fi
 
 # Clean LD_LIBRARY_PATH: NEVER include devlib at runtime!
@@ -178,8 +187,6 @@ elif [ "$TARGET_ACTION" = "bench" ] || [ "$TARGET_ACTION" = "p3" ] || [ "$TARGET
       -Wl,-rpath,"$BLD:$DRIVER_LIB:$ASCEND_HOME/${{ARCH}}-linux/lib64" \
       -lascendcl -lruntime -lnuma -ldl -lpthread -o "$BLD/a5_mem_bench.tmp"
     mv -f "$BLD/a5_mem_bench.tmp" "$BLD/a5_mem_bench"
-    cp -f "$BLD/a5_mem_bench" "$BIN/a5_mem_bench.tmp.$$"
-    mv -f "$BIN/a5_mem_bench.tmp.$$" "$BIN/a5_mem_bench"
   fi
   if [ "$TARGET_ACTION" = "bench" ]; then
     "$BLD/a5_mem_bench" $EXTRA_ARGS
@@ -201,8 +208,8 @@ elif [ "$TARGET_ACTION" = "cleanup" ]; then
 fi
 '''
 
-# Write build_sh to shared repo and execute on chosen idle worker
-sh_path = '{REMOTE_REPO}/src/_run_action.sh'
+# Write build_sh to per-worker path on shared repo to avoid any parallel write conflict
+sh_path = f'{REMOTE_REPO}/src/_run_action_{{nm}}.sh'
 with open(sh_path, 'w', encoding='utf-8') as f:
     f.write(build_sh)
 os.chmod(sh_path, 0o755)
@@ -316,6 +323,9 @@ def main():
         return
     if not skip_upload:
         upload_sources(ssh_bin, kf, src_dir)
+    if action == "upload_only":
+        print("UPLOAD_ONLY_OK")
+        return
     run_remote_action(ssh_bin, kf, action, extra_args, preferred_worker, timeout)
 
 

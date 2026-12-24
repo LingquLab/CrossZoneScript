@@ -1098,8 +1098,8 @@ static void RunP2Ablation(int devId, const std::string& outCsv)
         csv.Flush();
     }
 
-    // 2.5 Page Size Ablation (4 KiB MADV_NOHUGEPAGE vs 2 MiB THP vs VMM_HostNuma)
-    std::printf("\n=== [P2.5] Page Size Ablation (4KiB vs 2MiB THP, 256 MiB) ===\n");
+    // 2.5 Page Size & Mapping Path Ablation (4 KiB vs 2 MiB THP vs VMM_HostNuma)
+    std::printf("\n=== [P2.5] Page Size & Mapping Path Ablation (4KiB vs 2MiB THP, 256 MiB) ===\n");
     for (bool useThp : {false, true}) {
         void* hP = AllocNumaHost(kSz, localNuma, useThp);
         size_t hugeKB = CheckSmapsAnonHugeKB(hP);
@@ -1115,6 +1115,33 @@ static void RunP2Ablation(int devId, const std::string& outCsv)
         aclrtSynchronizeStream(s1);
         aclrtHostUnregister(hP);
         free(hP);
+        csv.Flush();
+    }
+    // VMM_HostNuma mapping contrast at 16 MiB (20 samples)
+    {
+        const size_t kVmmSz = 16ULL << 20;
+        aclrtPhysicalMemProp prop{};
+        prop.handleType = ACL_MEM_HANDLE_TYPE_NONE;
+        prop.allocationType = ACL_MEM_ALLOCATION_TYPE_PINNED;
+        prop.memAttr = ACL_MEM_HUGE;
+        prop.location = {static_cast<uint32_t>(localNuma), ACL_MEM_LOCATION_TYPE_HOST_NUMA};
+        void* vp = nullptr; aclrtDrvMemHandle ph = nullptr;
+        void* plainHbm = nullptr;
+        aclrtMalloc(&plainHbm, kVmmSz, ACL_MEM_MALLOC_HUGE_FIRST);
+        if (aclrtReserveMemAddress(&vp, kVmmSz, 0, nullptr, 0) == ACL_SUCCESS &&
+            aclrtMallocPhysical(&ph, kVmmSz, &prop, 0) == ACL_SUCCESS &&
+            aclrtMapMem(vp, kVmmSz, 0, ph, 0) == ACL_SUCCESS) {
+            aclrtMemAccessDesc devDesc{};
+            devDesc.location = {static_cast<uint32_t>(devId), ACL_MEM_LOCATION_TYPE_DEVICE};
+            devDesc.flags = ACL_RT_MEM_ACCESS_FLAGS_READWRITE;
+            if (aclrtMemSetAccess(vp, kVmmSz, &devDesc, 1) == ACL_SUCCESS) {
+                RunMteBwCase(csv, "P2_MAP_PATH", "VMM_HN_MTE_D2H_E2E", 4U, s1, evS, evE, vp, plainHbm, vp, plainHbm, timingDev, sinkDev, kVmmSz, kVmmSz, 65536U, 16U, 1, 0U, devId, localNuma, "VMM_HUGE_2M", "vmm_host_numa");
+                RunMteBwCase(csv, "P2_MAP_PATH", "VMM_HN_MTE_H2D_E2E", 2U, s1, evS, evE, vp, plainHbm, vp, plainHbm, timingDev, sinkDev, kVmmSz, kVmmSz, 65536U, 16U, 1, 0U, devId, localNuma, "VMM_HUGE_2M", "vmm_host_numa");
+            }
+            aclrtSynchronizeStream(s1);
+            aclrtUnmapMem(vp); aclrtFreePhysical(ph); aclrtReleaseMemAddress(vp);
+        }
+        aclrtFree(plainHbm);
         csv.Flush();
     }
 
@@ -1441,9 +1468,10 @@ static void RunP3Worker(int devId, int cpuOffset, int cpuCount, const std::strin
     aclrtHostRegister(hostA, kSz, ACL_HOST_REGISTER_MAPPED, &devHostA);
     aclrtHostRegister(hostB, kSz, ACL_HOST_REGISTER_MAPPED, &devHostB);
 
-    VmmHbmBuf hbmA, hbmB;
+    VmmHbmBuf hbmA;
     hbmA.Alloc(devId, kSz);
-    hbmB.Alloc(devId, kSz);
+    void* plainHbmB = nullptr;
+    aclrtMalloc(&plainHbmB, kSz, ACL_MEM_MALLOC_HUGE_FIRST);
     void* timingDev = nullptr; void* sinkDev = nullptr;
     aclrtMalloc(&timingDev, 65536, ACL_MEM_MALLOC_HUGE_FIRST);
     aclrtMalloc(&sinkDev, 65536, ACL_MEM_MALLOC_HUGE_FIRST);
@@ -1484,7 +1512,7 @@ static void RunP3Worker(int devId, int cpuOffset, int cpuCount, const std::strin
         } else if (mode == "MTE_D2H_E2E" || mode == "MTE_H2D_E2E") {
             uint32_t km = (mode == "MTE_D2H_E2E") ? 4U : 2U;
             aclrtRecordEvent(evS, s);
-            launch_a5_mte_bw(16U, s, devHostA, hbmA.ptr, devHostB, hbmB.ptr, timingDev, sinkDev, kSz, kSz, 65536U, 1, km, 0U);
+            launch_a5_mte_bw(16U, s, devHostA, plainHbmB, devHostB, plainHbmB, timingDev, sinkDev, kSz, kSz, 65536U, 1, km, 0U);
             aclrtRecordEvent(evE, s);
             aclrtSynchronizeStream(s);
             aclrtMemcpy(tHost, sizeof(tHost), timingDev, sizeof(tHost), ACL_MEMCPY_DEVICE_TO_HOST);
@@ -1517,7 +1545,7 @@ static void RunP3Worker(int devId, int cpuOffset, int cpuCount, const std::strin
             }
             pthread_barrier_wait(&b1);
             aclrtRecordEvent(evS, s);
-            launch_a5_mte_bw(16U, s, devHostB, hbmB.ptr, devHostB, hbmB.ptr, timingDev, sinkDev, kSz, kSz, 65536U, 2, 4U, 0U);
+            launch_a5_mte_bw(16U, s, devHostB, plainHbmB, devHostB, plainHbmB, timingDev, sinkDev, kSz, kSz, 65536U, 2, 4U, 0U);
             aclrtRecordEvent(evE, s);
             aclrtSynchronizeStream(s);
             pthread_barrier_wait(&b2);
@@ -1535,8 +1563,8 @@ static void RunP3Worker(int devId, int cpuOffset, int cpuCount, const std::strin
             dG = (2.0 * kSz) / (devUs * 1e3);
         } else if (mode == "DMA_H2D" || mode == "DMA_D2H") {
             auto mk = (mode == "DMA_H2D") ? ACL_MEMCPY_HOST_TO_DEVICE : ACL_MEMCPY_DEVICE_TO_HOST;
-            void* dst = (mode == "DMA_H2D") ? hbmA.ptr : hostA;
-            void* src = (mode == "DMA_H2D") ? hostA : hbmA.ptr;
+            void* dst = (mode == "DMA_H2D") ? plainHbmB : hostA;
+            void* src = (mode == "DMA_H2D") ? hostA : plainHbmB;
             aclrtRecordEvent(evS, s);
             aclrtMemcpyAsync(dst, kSz, src, kSz, mk, s);
             aclrtRecordEvent(evE, s);
@@ -1576,7 +1604,53 @@ static void RunP3Worker(int devId, int cpuOffset, int cpuCount, const std::strin
     aclrtDestroyEvent(evS); aclrtDestroyEvent(evE);
     aclrtFree(sinkDev); aclrtFree(timingDev);
     aclrtHostUnregister(hostA); aclrtHostUnregister(hostB);
-    hbmB.Free(); hbmA.Free();
+    aclrtFree(plainHbmB); hbmA.Free();
+    free(hostB); free(hostA);
+    aclrtDestroyStream(s);
+}
+
+// Re-check 256/512 MiB MTE BIDIR & HETERO_BIDIR using plain aclrtMalloc HBM for MTE (no dual VMM SetAccess overhead)
+static void RunP1BidirFix(int devId, const std::string& outCsv)
+{
+    int localNuma = AffinityNumaForNpu(devId);
+    auto cpus = BuildCpuList(localNuma, 32);
+    PinThreadToCpu(cpus[0]);
+    numa_run_on_node(localNuma);
+    aclrtSetDevice(devId);
+    aclrtStream s = nullptr; aclrtCreateStream(&s);
+    aclrtEvent evS = nullptr, evE = nullptr;
+    aclrtCreateEvent(&evS); aclrtCreateEvent(&evE);
+
+    const size_t kMax = 512ULL << 20;
+    void* hostA = AllocNumaHost(kMax, localNuma, true);
+    void* hostB = AllocNumaHost(kMax, localNuma, true);
+    void* devHostA = nullptr; void* devHostB = nullptr;
+    aclrtHostRegister(hostA, kMax, ACL_HOST_REGISTER_MAPPED, &devHostA);
+    aclrtHostRegister(hostB, kMax, ACL_HOST_REGISTER_MAPPED, &devHostB);
+
+    VmmHbmBuf vmmHbmA; vmmHbmA.Alloc(devId, kMax);
+    void* plainHbmA = nullptr; void* plainHbmB = nullptr;
+    aclrtMalloc(&plainHbmA, kMax, ACL_MEM_MALLOC_HUGE_FIRST);
+    aclrtMalloc(&plainHbmB, kMax, ACL_MEM_MALLOC_HUGE_FIRST);
+    void* timingDev = nullptr; void* sinkDev = nullptr;
+    aclrtMalloc(&timingDev, 65536, ACL_MEM_MALLOC_HUGE_FIRST);
+    aclrtMalloc(&sinkDev, 65536, ACL_MEM_MALLOC_HUGE_FIRST);
+
+    CsvWriter csv(outCsv);
+    for (size_t sz : {256ULL << 20, 512ULL << 20}) {
+        std::printf("\n--- P1_BIDIR_PLAIN_HBM sz=%zu ---\n", sz);
+        RunMteBwCase(csv, "P1_PLAIN", "MTE_D2H_E2E_PLAIN", 4U, s, evS, evE, devHostB, plainHbmB, devHostB, plainHbmB, timingDev, sinkDev, sz, sz, 65536U, 16U, 1, 0U, devId, localNuma, "THP_2M", "plain_hbm");
+        RunMteBwCase(csv, "P1_PLAIN", "MTE_H2D_E2E_PLAIN", 2U, s, evS, evE, devHostA, plainHbmA, devHostA, plainHbmA, timingDev, sinkDev, sz, sz, 65536U, 16U, 1, 0U, devId, localNuma, "THP_2M", "plain_hbm");
+        RunMteBwCase(csv, "P1_PLAIN", "MTE_BIDIR_SPLIT_PLAIN", 5U, s, evS, evE, devHostA, plainHbmA, devHostB, plainHbmB, timingDev, sinkDev, sz, sz, 65536U, 32U, 1, 0U, devId, localNuma, "THP_2M", "plain_hbm");
+        RunMteBwCase(csv, "P1_PLAIN", "MTE_BIDIR_SAME_E2E_PLAIN", 6U, s, evS, evE, devHostA, plainHbmA, devHostB, plainHbmB, timingDev, sinkDev, sz, sz, 32768U, 16U, 1, 0U, devId, localNuma, "THP_2M", "plain_hbm");
+        RunHeteroBidirCase(csv, "P1_PLAIN", "HETERO_BIDIR_E2E_PLAIN", 4U, s, evS, evE, hostA, vmmHbmA.ptr, devHostB, plainHbmB, timingDev, sinkDev, sz, sz, 65536U, 16U, 32, cpus, 1, 2, devId, localNuma, "THP_2M", "plain_hbm_d2h");
+        csv.Flush();
+    }
+    aclrtSynchronizeStream(s);
+    aclrtDestroyEvent(evS); aclrtDestroyEvent(evE);
+    aclrtFree(sinkDev); aclrtFree(timingDev);
+    aclrtFree(plainHbmB); aclrtFree(plainHbmA); vmmHbmA.Free();
+    aclrtHostUnregister(hostB); aclrtHostUnregister(hostA);
     free(hostB); free(hostA);
     aclrtDestroyStream(s);
 }
@@ -1608,6 +1682,9 @@ int main(int argc, char** argv)
 
     if (suite == "p1_bw") {
         RunP1Bw(devId, outPath);
+        aclrtResetDevice(devId);
+    } else if (suite == "p1_bidir_fix") {
+        RunP1BidirFix(devId, outPath);
         aclrtResetDevice(devId);
     } else if (suite == "p1_lat") {
         RunP1Lat(devId, outPath);
