@@ -347,8 +347,15 @@ def _run_round(cfg, tag, enable_tilexr, train_iters, step_every, master_port, ba
     )
     import shlex
     ascend_exports = [f"export {k}={shlex.quote(os.environ[k])}" for k in ascend_keys if os.environ.get(k)]
+    # Preserve container PYTHONPATH (e.g., /usr/local/Ascend/cann-*/python/site-packages for cann_ops_nn!)
+    base_pypath = os.environ.get("PYTHONPATH", "")
+    full_pypath = f"{psrc}:{base_pypath}" if base_pypath else f"{psrc}"
 
-    # Ensure explicit launch_omni.py (written locally per worker) imports cann_ops_nn before PanGu.
+    import threading
+    abort_evt = threading.Event()
+    active_procs = {}
+    procs_lock = threading.Lock()
+
     def launch_one(item):
         node_rank, ip = item
         log_file = log_dir / f"node{node_rank}.log"
@@ -363,7 +370,7 @@ def _run_round(cfg, tag, enable_tilexr, train_iters, step_every, master_port, ba
             *ascend_exports,
             f"cd {psrc!r}",
             *[f"unset {k} || true" for k in env_unset],
-            f"export PYTHONPATH={psrc!r}",
+            f"export PYTHONPATH={full_pypath!r}:\"${{PYTHONPATH:-}}\"",
             f"export PYTHONPYCACHEPREFIX={pycache_dir!r}",
             f"export ASCEND_PROCESS_LOG_PATH={plog_dir!r}",
             f"export RANK_TABLE_FILE={rt_path!r}",
@@ -397,24 +404,41 @@ def _run_round(cfg, tag, enable_tilexr, train_iters, step_every, master_port, ba
         script = "\n".join(shell_lines) + "\n"
         t0 = time.monotonic()
         argv = ["bash", "-s"] if node_rank == 0 else _ssh_argv(ip, ssh_port, "bash -s")
-        try:
-            proc = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True)
-            so, se = proc.communicate(input=script, timeout=cfg.get("round_timeout", 900))
-            rc_raw = proc.returncode
-        except subprocess.TimeoutExpired:
-            try:
-                os.killpg(proc.pid, signal.SIGTERM)
-                so, se = proc.communicate(timeout=5)
-            except Exception:
+        proc = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True)
+        with procs_lock:
+            active_procs[node_rank] = proc
+        proc.stdin.write(script)
+        proc.stdin.close()
+        deadline = t0 + cfg.get("round_timeout", 900)
+        rc_raw = 0
+        while proc.poll() is None:
+            if abort_evt.is_set() or time.monotonic() > deadline:
+                rc_raw = 124 if time.monotonic() > deadline else 125
                 try:
-                    os.killpg(proc.pid, signal.SIGKILL)
+                    os.killpg(proc.pid, signal.SIGTERM)
                 except OSError:
                     pass
-                so, se = "", ""
-            rc_raw = 124
+                time.sleep(1.5)
+                if proc.poll() is None:
+                    try:
+                        os.killpg(proc.pid, signal.SIGKILL)
+                    except OSError:
+                        pass
+                break
+            time.sleep(0.5)
+        try:
+            so, se = proc.communicate(timeout=5)
+        except Exception:
+            so, se = "", ""
+        with procs_lock:
+            active_procs.pop(node_rank, None)
+        if rc_raw == 0:
+            rc_raw = proc.returncode if proc.returncode is not None else -1
         dt = time.monotonic() - t0
         m = re.search(r"__NODE_RC=(\d+)", so or "")
         rc = int(m.group(1)) if m else rc_raw
+        if rc != 0:
+            abort_evt.set()
         return str(node_rank), {"ip": ip, "rc": rc, "wall_s": round(dt, 2), "log": str(log_file)}
 
     t_start = time.monotonic()
