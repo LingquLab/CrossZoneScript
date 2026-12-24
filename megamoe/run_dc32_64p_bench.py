@@ -19,7 +19,7 @@ GATEWAY_PORT = "31586"
 GATEWAY_USER = "root"
 KEY_NAME = "public_huabei3_fp8"
 REPO_URL = "https://github.com/LingquLab/DeepGEMM-Ascend.git"
-TARGET_COMMIT = "c8db1549f3a666b2841724efce698a0466a801d1"
+TARGET_COMMIT = "7e80032774543ef6a8ad649d1850c09175b1bf96"
 TARGET_BRANCH = "codex/megamoe-pooled-dc32-fused"
 REMOTE_REPO = "/mnt/sfsturbo/tilexr/workspaces/admin/repos/DeepGEMM-Ascend-dc32-fused"
 REMOTE_TMP_BUILD = "/tmp/tilexr/admin/b9db057a-c06e-4853-860e-08173a9db68c/build_dc32"
@@ -163,25 +163,78 @@ def download_trace_files(key_path: str, trace_files: list, run_name: str) -> dic
     return {"dest_dir": str(dest_dir), "files": saved}
 
 
+def ensure_keepalive_on_w0(key_path: str) -> dict:
+    script = r"""set -e
+TRAIN_DIR="/home/ma-user/modelarts/user-job-dir/clock/synthetic-training-20261221T022447Z"
+if [ ! -f "$TRAIN_DIR/train.py" ]; then
+    echo "===KA===NO_TRAIN_PY===END==="
+    exit 0
+fi
+PYBIN=""
+for cand in /home/ma-user/anaconda3/envs/*/bin/python3 /home/ma-user/anaconda3/bin/python3 /usr/local/python*/bin/python3 "$(which python3 2>/dev/null || true)"; do
+    if [ -x "$cand" ] && "$cand" -c "import torch, torch_npu" >/dev/null 2>&1; then
+        PYBIN="$cand"
+        break
+    fi
+done
+if [ -z "$PYBIN" ]; then
+    echo "===KA===NO_TORCH_NPU_PYTHON===END==="
+    exit 1
+fi
+source /usr/local/Ascend/cann/set_env.sh 2>/dev/null || true
+pkill -TERM -f "[t]rain.py" 2>/dev/null || true
+sleep 2
+pkill -KILL -f "[t]rain.py" 2>/dev/null || true
+sleep 1
+cd "$TRAIN_DIR"
+PIDS=""
+for r in 0 1 2 3 4 5 6 7; do
+    nohup "$PYBIN" "$TRAIN_DIR/train.py" "$r" 3600 </dev/null >"$TRAIN_DIR/rank${r}.log" 2>&1 &
+    PIDS="$PIDS $!"
+done
+sleep 4
+ALIVE=$(pgrep -fc "[t]rain.py" 2>/dev/null || true)
+ALIVE=${ALIVE:-0}
+echo "===KA===LAUNCHED py=$PYBIN alive=$ALIVE pids=$PIDS===END==="
+"""
+    p = subprocess.run(
+        ssh_cmd(key_path, "bash --noprofile --norc -s"),
+        input=script.encode("utf-8"), stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60,
+    )
+    out = clean_text(p.stdout.decode("utf-8", errors="replace"))
+    err = clean_text(p.stderr.decode("utf-8", errors="replace"))
+    if "===KA===" in out and "===END===" in out:
+        msg = out.split("===KA===", 1)[1].split("===END===", 1)[0].strip()
+    else:
+        msg = (out + " " + err)[-300:].strip()
+    return {"worker": "ma-w0", "rc": p.returncode, "status": msg}
+
+
 def main():
     t0 = time.time()
     key_path = find_ssh_key()
     rebuild_info = sync_and_rebuild_all(key_path)
 
     remote_py = Path(__file__).with_name("remote_run_dc32_64p.py").read_bytes()
-    proc = subprocess.run(
-        ssh_cmd(key_path, "python3 -"),
-        input=remote_py, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=2400,
-    )
-    out = clean_text(proc.stdout.decode("utf-8", errors="replace"))
-    err = clean_text(proc.stderr.decode("utf-8", errors="replace"))
-    if proc.returncode != 0:
-        raise RuntimeError(f"rc={proc.returncode} out={out[-1500:]} err={err[-1500:]}")
-    data = json.loads(extract_marker(out, "===BEGIN_RUN_RES===", "===END_RUN_RES==="))
-    data["rebuild"] = rebuild_info
-    if data.get("status") == "PASS" and data.get("trace_files"):
-        run_name = os.path.basename(data["run_dir"].rstrip("/")) + "_rebased_c8db154"
-        data["downloaded_traces"] = download_trace_files(key_path, data["trace_files"], run_name)
+    data = None
+    try:
+        proc = subprocess.run(
+            ssh_cmd(key_path, "python3 -"),
+            input=remote_py, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=2400,
+        )
+        out = clean_text(proc.stdout.decode("utf-8", errors="replace"))
+        err = clean_text(proc.stderr.decode("utf-8", errors="replace"))
+        if proc.returncode != 0:
+            raise RuntimeError(f"rc={proc.returncode} out={out[-1500:]} err={err[-1500:]}")
+        data = json.loads(extract_marker(out, "===BEGIN_RUN_RES===", "===END_RUN_RES==="))
+        data["rebuild"] = rebuild_info
+        if data.get("status") == "PASS" and data.get("trace_files"):
+            run_name = os.path.basename(data["run_dir"].rstrip("/")) + "_faststart_7e80032"
+            data["downloaded_traces"] = download_trace_files(key_path, data["trace_files"], run_name)
+    finally:
+        ka = ensure_keepalive_on_w0(key_path)
+        if data is not None:
+            data["keepalive"] = ka
     data["driver_elapsed_s"] = round(time.time() - t0, 1)
     txt = clean_text(json.dumps(data, ensure_ascii=False))
     if len(txt.encode("utf-8")) > 60000:

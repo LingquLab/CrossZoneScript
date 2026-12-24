@@ -389,7 +389,6 @@ def main():
         result["status"] = "PASS" if (r1["ok"] and result["run2_trace"] and result["run2_trace"]["ok"]) else "FAIL"
     finally:
         cleanup_full5_on_targets()
-        result["keepalive"] = relaunch_train_keepalive()
         result["total_elapsed_s"] = round(time.time() - t_start, 1)
 
     print("===BEGIN_RUN_RES===")
