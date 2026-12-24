@@ -297,61 +297,23 @@ print("__MA_JSON__" + json.dumps({{
         stream_dir_to_worker0(ssh_bin, entry, key_file, SCRIPT_DIR, paths["build_dir"], ws_user,
                               files_only=HARNESS_FILES, timeout=60)
 
-        # Step C: compile, verify, benchmark (Hot/Cold L2), and run fine-grained profiling on idle NPU
-        case_cmds = []
-        for idx, c in enumerate(cases):
-            tag = (
-                f"{c['pool_map']}_{c['w_mode']}_g{c['ng']}w{c['nw']}s{c['ns']}"
-                f"_opt{c['gmm_opt']}_sg{c['w_slot_gap_us']}_ng{c['w_nblock_gap_us']}"
-            )
-            case_cmds.append(
-                f'echo "STAGE=run_{idx}_{tag}" >&2\n'
-                f'"$BUILD/wgs_ep64_host" \\\n'
-                f'  --bench-bin "$BUILD/wgs_ep64_bench.o" \\\n'
-                f'  --prof-bin "$BUILD/wgs_ep64_profiled.o" \\\n'
-                f'  --device "$IDLE_DEV" \\\n'
-                f'  --tokens 1024 --experts 384 --ranks 64 --topk 6 --shared 1 \\\n'
-                f'  --hidden 5120 --intermediate 2304 --block-slots 76 \\\n'
-                f'  --ng {c["ng"]} --nw {c["nw"]} --ns {c["ns"]} \\\n'
-                f'  --pool-map {shlex.quote(c["pool_map"])} --w-mode {shlex.quote(c["w_mode"])} --gmm-opt {c["gmm_opt"]} \\\n'
-                f'  --w-slot-gap-us {c["w_slot_gap_us"]} --w-nblock-gap-us {c["w_nblock_gap_us"]} \\\n'
-                f'  --profile-modes {shlex.quote(c["profile_modes"])} \\\n'
-                f'  --warmup 10 --iters 30 --verify 1 \\\n'
-                f'  --profile-dir "$RESULTS" >> "$REPORT"'
-            )
-        cases_bash = "\n".join(case_cmds)
+        # Step C1: CPU-only build on worker-0 + atomic stage to shared SFS Turbo + local idle check
         repo_q = shlex.quote(paths["repo_dest"])
         build_q = shlex.quote(paths["build_dir"])
-        res_q = shlex.quote(paths["results_dir"])
+        run_dir_q = shlex.quote(paths["run_dir"])
+        bin_dir = f"{paths['run_dir']}/bin"
+        bin_q = shlex.quote(bin_dir)
         local_q = shlex.quote(paths["local_root"])
-        short_sha = repo_commit[:7]
-        remote_bash = f"""set -euo pipefail
+        build_bash = f"""set -euo pipefail
 REPO={repo_q}
 BUILD={build_q}
-RESULTS={res_q}
+BIN={bin_q}
 LOCAL={local_q}
 export ASCEND_CACHE_PATH="$LOCAL/jit_cache"
 export PYTHONPYCACHEPREFIX="$LOCAL/pycache"
 source /usr/local/Ascend/cann/set_env.sh >/dev/null 2>&1
 
-IDLE_DEV=""
-NPU_OUT="$(npu-smi info 2>&1 | tr -d '\\r')"
-for d in 0 1 2 3 4 5 6 7; do
-  if grep -Fq "No running processes found in NPU $d" <<< "$NPU_OUT"; then
-    IDLE_DEV="$d"
-    break
-  fi
-done
-if [ -z "$IDLE_DEV" ]; then
-  echo "ERROR: No idle NPU found on worker-0" >&2
-  exit 1
-fi
-
-REPORT="$RESULTS/{report_tag}_{short_sha}_report.txt"
-: > "$REPORT"
 test -f "$REPO/deep_gemm/include/deep_gemm/megamoe_pooled/common.hpp"
-echo "HOST=$(hostname) DEVICE=$IDLE_DEV CANN=$ASCEND_HOME_PATH COMMIT={repo_commit} CASES={len(cases)}" >> "$REPORT"
-echo "REPO=$REPO BUILD=$BUILD RESULTS=$RESULTS" >> "$REPORT"
 
 if [ "{1 if rebuild_kernels else 0}" = "1" ] || [ ! -f "$BUILD/wgs_ep64_bench.o" ]; then
   echo "STAGE=compile_bench" >&2
@@ -392,6 +354,128 @@ g++ -std=c++20 -O2 -Wall -Wextra -Werror \
   -L"$ASCEND_HOME_PATH/lib64" -lascendcl -Wl,-rpath,"$ASCEND_HOME_PATH/lib64" \
   -o "$BUILD/wgs_ep64_host"
 
+mkdir -p "$BIN"
+for f in wgs_ep64_bench.o wgs_ep64_profiled.o wgs_ep64_host; do
+  cp -f "$BUILD/$f" "$BIN/$f.tmp.$$"
+  mv -f "$BIN/$f.tmp.$$" "$BIN/$f"
+done
+
+IDLE_DEV="NONE"
+NPU_OUT="$(npu-smi info 2>&1 | tr -d '\\r')"
+for d in 0 1 2 3 4 5 6 7; do
+  if grep -Fq "No running processes found in NPU $d" <<< "$NPU_OUT"; then
+    IDLE_DEV="$d"
+    break
+  fi
+done
+echo "__WGS_BUILD_OK__ $IDLE_DEV"
+"""
+        bproc = subprocess.run(
+            [ssh_bin, *mw.entry_ssh_base_opts(key_file, entry["port"]), f"{entry['user']}@{entry['host']}", "bash -s"],
+            input=build_bash.encode("utf-8"),
+            capture_output=True,
+            timeout=240,
+        )
+        b_out = bproc.stdout.decode("utf-8", errors="replace")
+        b_err = bproc.stderr.decode("utf-8", errors="replace")
+        build_markers = [ln for ln in b_out.splitlines() if ln.startswith("__WGS_BUILD_OK__ ")]
+        if bproc.returncode != 0 or not build_markers:
+            return _fail(f"Remote build failed (rc={bproc.returncode}).\nSTDERR:\n{b_err}\nSTDOUT:\n{b_out[-1200:]}")
+        w0_dev = build_markers[-1].split(None, 1)[1].strip()
+
+        # Step C2: target worker & idle NPU selection (failover across all discovered workers)
+        target_worker = None
+        target_dev = None
+        target_ssh = None
+        if w0_dev != "NONE" and w0_dev.isdigit():
+            target_worker = "worker-0"
+            target_dev = w0_dev
+            target_ssh = None
+        else:
+            scan_parsed = dict(parsed)
+            scan_parsed.setdefault("workers", [])
+            idle_probe_cmd = (
+                'NPU_OUT="$(npu-smi info 2>&1 | tr -d "\\r")"; '
+                'DEVS=""; '
+                'for d in 0 1 2 3 4 5 6 7; do '
+                'if printf "%s\\n" "$NPU_OUT" | grep -Fq "No running processes found in NPU $d"; then DEVS="$DEVS $d"; fi; '
+                'done; '
+                'echo "__IDLE_DEVS__$DEVS"'
+            )
+            scan_res = mw.run_remote(
+                scan_parsed, key_file, (30000, 30250), 31000,
+                exec_cmd=idle_probe_cmd, selected_workers=None, timeout=60,
+            )
+            worker_summaries = []
+            for winfo in scan_res.get("workers", []):
+                wname = str(winfo.get("name", "?"))
+                wok = bool(winfo.get("ok"))
+                wrc = winfo.get("exit_code")
+                idle_devs: list[str] = []
+                for ln in str(winfo.get("stdout", "")).splitlines():
+                    if ln.startswith("__IDLE_DEVS__"):
+                        idle_devs = [tok for tok in ln.removeprefix("__IDLE_DEVS__").split() if tok.isdigit()]
+                worker_summaries.append(f"{wname}: ok={wok} rc={wrc} idle={idle_devs}")
+                if target_worker is None and wok and idle_devs and winfo.get("ssh_target") and winfo.get("ssh_port"):
+                    target_worker = wname
+                    target_dev = idle_devs[0]
+                    if wname != "worker-0":
+                        target_ssh = (str(winfo["ssh_target"]), int(winfo["ssh_port"]))
+            if target_worker is None or target_dev is None:
+                return _fail("ERROR: No idle NPU found across workers:\n" + "\n".join(worker_summaries))
+
+        # Step C3: execute all cases on target_worker and collect report
+        case_cmds = []
+        for idx, c in enumerate(cases):
+            tag = (
+                f"{c['pool_map']}_{c['w_mode']}_g{c['ng']}w{c['nw']}s{c['ns']}"
+                f"_opt{c['gmm_opt']}_sg{c['w_slot_gap_us']}_ng{c['w_nblock_gap_us']}"
+            )
+            case_cmds.append(
+                f'echo "STAGE=run_{idx}_{tag}" >&2\n'
+                f'"$BIN/wgs_ep64_host" \\\n'
+                f'  --bench-bin "$BIN/wgs_ep64_bench.o" \\\n'
+                f'  --prof-bin "$BIN/wgs_ep64_profiled.o" \\\n'
+                f'  --device "$TARGET_DEV" \\\n'
+                f'  --tokens 1024 --experts 384 --ranks 64 --topk 6 --shared 1 \\\n'
+                f'  --hidden 5120 --intermediate 2304 --block-slots 76 \\\n'
+                f'  --ng {c["ng"]} --nw {c["nw"]} --ns {c["ns"]} \\\n'
+                f'  --pool-map {shlex.quote(c["pool_map"])} --w-mode {shlex.quote(c["w_mode"])} --gmm-opt {c["gmm_opt"]} \\\n'
+                f'  --w-slot-gap-us {c["w_slot_gap_us"]} --w-nblock-gap-us {c["w_nblock_gap_us"]} \\\n'
+                f'  --profile-modes {shlex.quote(c["profile_modes"])} \\\n'
+                f'  --warmup 10 --iters 30 --verify 1 \\\n'
+                f'  --profile-dir "$RESULTS" >> "$REPORT"'
+            )
+        cases_bash = "\n".join(case_cmds)
+        res_dir = f"{paths['run_dir']}/nodes/{target_worker}/results"
+        res_q = shlex.quote(res_dir)
+        target_worker_q = shlex.quote(target_worker)
+        target_dev_q = shlex.quote(target_dev)
+        short_sha = repo_commit[:7]
+        run_bash = f"""set -euo pipefail
+BIN={bin_q}
+RUN_DIR={run_dir_q}
+RESULTS={res_q}
+LOCAL={local_q}
+TARGET_WORKER={target_worker_q}
+TARGET_DEV={target_dev_q}
+mkdir -p "$RESULTS" "$LOCAL/jit_cache" "$LOCAL/pycache"
+ls "$BIN" >/dev/null
+export ASCEND_CACHE_PATH="$LOCAL/jit_cache"
+export PYTHONPYCACHEPREFIX="$LOCAL/pycache"
+source /usr/local/Ascend/cann/set_env.sh >/dev/null 2>&1
+
+NPU_OUT="$(npu-smi info 2>&1 | tr -d '\\r')"
+if ! grep -Fq "No running processes found in NPU $TARGET_DEV" <<< "$NPU_OUT"; then
+  echo "ERROR: Selected NPU $TARGET_DEV on $TARGET_WORKER is no longer idle" >&2
+  exit 1
+fi
+
+REPORT="$RESULTS/{report_tag}_{short_sha}_report.txt"
+: > "$REPORT"
+echo "WORKER=$TARGET_WORKER HOST=$(hostname) DEVICE=$TARGET_DEV CANN=$ASCEND_HOME_PATH COMMIT={repo_commit} CASES={len(cases)}" >> "$REPORT"
+echo "BIN=$BIN RESULTS=$RESULTS" >> "$REPORT"
+
 echo "STAGE=run_tests" >&2
 {cases_bash}
 
@@ -401,16 +485,28 @@ echo "__WGS_BEGIN__"
 cat "$REPORT"
 echo "__WGS_END__"
 """
+        if target_ssh is None:
+            remote_cmd = "bash -s"
+        else:
+            t_host, t_port = target_ssh
+            remote_cmd = (
+                f"ssh -p {t_port} -o BatchMode=yes -o ConnectTimeout=10 "
+                f"-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null "
+                f"root@{shlex.quote(t_host)} bash -s"
+            )
         proc = subprocess.run(
-            [ssh_bin, *mw.entry_ssh_base_opts(key_file, entry["port"]), f"{entry['user']}@{entry['host']}", "bash -s"],
-            input=remote_bash.encode("utf-8"),
+            [ssh_bin, *mw.entry_ssh_base_opts(key_file, entry["port"]), f"{entry['user']}@{entry['host']}", remote_cmd],
+            input=run_bash.encode("utf-8"),
             capture_output=True,
             timeout=500,
         )
         stdout_txt = proc.stdout.decode("utf-8", errors="replace")
         stderr_txt = proc.stderr.decode("utf-8", errors="replace")
         if proc.returncode != 0 or "__WGS_BEGIN__" not in stdout_txt:
-            return _fail(f"Remote build/run failed (rc={proc.returncode}).\nSTDERR:\n{stderr_txt}\nSTDOUT:\n{stdout_txt[-1200:]}")
+            return _fail(
+                f"Remote run on {target_worker} (dev={target_dev}) failed (rc={proc.returncode}).\n"
+                f"STDERR:\n{stderr_txt}\nSTDOUT:\n{stdout_txt[-1200:]}"
+            )
         body = stdout_txt.split("__WGS_BEGIN__", 1)[1].split("__WGS_END__", 1)[0].strip()
         body = _sanitize_text(body)
         data = body.encode("utf-8")
