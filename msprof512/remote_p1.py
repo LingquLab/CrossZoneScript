@@ -272,28 +272,35 @@ def attribution(q,emit=True):
     dbfile=next(q/x['path'] for x in schema['sqlite_tables'] if x['path'].endswith('ai_core_op_summary.db'))
     db=sqlite3.connect('file:'+str(dbfile)+'?mode=ro',uri=True);db.row_factory=sqlite3.Row
     metadata=[dict(r) for r in db.execute('SELECT * FROM ge_summary')]
-    kernels=[x for x in metadata if x['task_type']=='AI_VECTOR_CORE']
+    kernels=[x for x in metadata if x['task_type'] in ('AI_VECTOR_CORE','MIX_AIC','MIX_AIV')]
     workers=load(q/'capture.command.json')['configuration']['workers']
     mains=[x for x in kernels if 'warm' not in x['op_name'].lower() and x['block_num']==workers]
     warms=[x for x in kernels if 'warm' in x['op_name'].lower()]
     assert len(mains)==len(warms)==1,'Ambiguous kernel metadata'
     main=mains[0];warm=warms[0]
     def metric(task):
-        rows=[dict(r) for r in db.execute('SELECT * FROM ai_core_metrics WHERE task_id=? AND stream_id=?',
+        rows=[dict(r) for r in db.execute('SELECT * FROM ai_core_metrics WHERE task_id=? AND stream_id=? AND core_type=1',
             (task['task_id'],task['stream_id']))]
-        assert len(rows)==1,'Ambiguous hardware PMU association'
-        return rows[0]
+        return rows[0] if len(rows)==1 else None
     pmu=metric(main);warm_pmu=metric(warm)
     main_task=[dict(r) for r in db.execute('SELECT * FROM task_time WHERE task_id=? AND stream_id=?',
         (main['task_id'],main['stream_id']))];db.close()
     tracefile=next(q/x['path'] for x in schema['timelines'] if '/msprof_' in x['path'])
     data=load(tracefile);events=data.get('traceEvents',[]) if isinstance(data,dict) else data
-    warm_event=next(x for x in events if x.get('name')==warm['op_name'] and x.get('ph')=='X')
-    assert math.isclose((warm_pmu['end_time']-warm_pmu['start_time'])/1000,warm_pmu['aiv_total_time'],rel_tol=1e-5)
-    offset=float(warm_event['ts'])-warm_pmu['start_time']/1000
-    start=offset+pmu['start_time']/1000;end=offset+pmu['end_time']/1000
+    main_events=[x for x in events if x.get('name')==main['op_name'] and x.get('ph')=='X']
+    warm_events=[x for x in events if x.get('name')==warm['op_name'] and x.get('ph')=='X']
+    exact=len(main_events)==1;start=end=None
+    mapping='No uniquely associated main HWTS boundary or warm PMU alignment observed'
+    if exact:
+        start=float(main_events[0]['ts']);end=start+float(main_events[0]['dur'])
+        mapping='Exact named main kernel timeline interval'
+    elif pmu and warm_pmu and len(warm_events)==1 and math.isclose(
+        (warm_pmu['end_time']-warm_pmu['start_time'])/1000,warm_pmu['aiv_total_time'],rel_tol=1e-5):
+        offset=float(warm_events[0]['ts'])-warm_pmu['start_time']/1000
+        start=offset+pmu['start_time']/1000;end=offset+pmu['end_time']/1000
+        mapping='Device PMU ns shifted by matching warm-task timeline; main HWTS event is missing'
     sdma=[x for x in events if x.get('name')=='SDMA_SQE' and x.get('ph')=='X']
-    selected=[x for x in sdma if float(x['ts'])<end and float(x['ts'])+float(x.get('dur',0))>start]
+    selected=[x for x in sdma if float(x['ts'])<end and float(x['ts'])+float(x.get('dur',0))>start] if start is not None else []
     durations=sorted(float(x.get('dur',0)) for x in selected)
     spans=sorted((max(start,float(x['ts'])),min(end,float(x['ts'])+float(x.get('dur',0)))) for x in selected)
     merged=[]
@@ -303,23 +310,24 @@ def attribution(q,emit=True):
     coverage=sum(b-a for a,b in merged)
     args=sorted({k for event in selected for k in event.get('args',{})})
     expected_sqes=load(q/'app.result.json')['expected_total_sqes']
-    a=dict(read_only=True,no_device_work_launched=True,metadata_main=main,main_pmu=pmu,
+    a=dict(read_only=True,no_device_work_launched=True,metadata_main=main,main_pmu=pmu or dict(aiv_total_time=None),
+        unique_vector_pmu_observed=pmu is not None,
         main_hardware_task_time=main_task,
-        aiv_hardware_activity_percent={k:100*pmu[k] for k in ('aiv_scalar_ratio','aiv_mte2_ratio','aiv_mte3_ratio','aiv_vec_ratio')},
-        pipe_wait_hardware_counter_present=any('wait' in k.lower() for k in pmu),
+        aiv_hardware_activity_percent={k:100*pmu[k] for k in ('aiv_scalar_ratio','aiv_mte2_ratio','aiv_mte3_ratio','aiv_vec_ratio')} if pmu else None,
+        pipe_wait_hardware_counter_present=any('wait' in k.lower() for k in (pmu or {})),
         pipe_activities_are_not_assumed_mutually_exclusive=True,
-        main_window=dict(start_us=start,end_us=end,duration_us=(pmu['end_time']-pmu['start_time'])/1000,
-            mapping='Device PMU ns shifted by matching warm-task timeline; main HWTS event is missing',
-            exact_main_hwts_boundary_observed=False),
-        sdma=dict(total_visible_events=len(sdma),visible_events_in_estimated_main=len(selected),
-            expected_sqe_count=expected_sqes,visible_to_expected_count_ratio=len(selected)/expected_sqes,
+        main_window=dict(start_us=start,end_us=end,duration_us=end-start if start is not None else None,
+            mapping=mapping,exact_main_hwts_boundary_observed=exact),
+        sdma=dict(total_visible_events=len(sdma),visible_events_in_estimated_main=len(selected) if start is not None else None,
+            expected_sqe_count=expected_sqes,visible_to_expected_count_ratio=len(selected)/expected_sqes if start is not None else None,
             min_duration_us=min(durations) if durations else None,
             median_duration_us=statistics.median(durations) if durations else None,
             p95_duration_us=durations[int(.95*(len(durations)-1))] if durations else None,
             max_duration_us=max(durations) if durations else None,
             first_visible_start_us=min((float(x['ts']) for x in selected),default=None),
             last_visible_end_us=max((float(x['ts'])+float(x.get('dur',0)) for x in selected),default=None),
-            visible_event_union_us=coverage,visible_event_union_fraction_of_estimated_window=coverage/(end-start),
+            visible_event_union_us=coverage if start is not None else None,
+            visible_event_union_fraction_of_estimated_window=coverage/(end-start) if start is not None and end>start else None,
             union_fraction_is_not_engine_busy=True,exported_argument_fields=args,
             physical_stream_ids=sorted({str(x.get('args',{}).get('Physic Stream Id')) for x in selected}),
             engine_identity_observed=False,sq_occupancy_observed=False,
@@ -568,4 +576,24 @@ def main(config,gate_source):
             application_result_keys=list(app)[:35],profile_file_count=len(data['file_inventory']),
             csv_tables=schemas,sqlite_tables=tables,timelines=timelines,
             archive_directory=str(P/tag),schema_sha256=sha(P/tag/'EXPORT_SCHEMA_AND_CANDIDATES.json'))),flush=True)
+    if len(plans)==8:
+        assert not live(),'Own device collection still running'
+        results=[]
+        for tag,c in plans:
+            q=P/tag;app=validate_app(q,c);audit=load(q/'HARDWARE_ATTRIBUTION_AUDIT.json')
+            assert load(q/'capture.receipt.json')['exit_code']==0
+            results.append(dict(case=tag,configuration=c,metadata=audit['metadata_main'],
+                hardware_activity_percent=audit['aiv_hardware_activity_percent'],
+                vector_pmu_us=audit['main_pmu']['aiv_total_time'],main_window=audit['main_window'],sdma=audit['sdma'],
+                application=app,archive=str(q)))
+        save(P/'FINAL_PROFILING_RESULTS.json',dict(complete=True,unique_cases=8,results=results,
+            profiled_timings_are_not_baseline=True,pipe_wait_counter_observed=False,
+            sq_occupancy_observed=False,sdma_engine_busy_observed=False,
+            attribution_limit='Partial SDMA trace and absent SQ/engine counters prevent unique STARS-versus-SDMA bottleneck attribution'))
+        inventory_rows={str(f.relative_to(P)):sha(f) for f in sorted(P.rglob('*')) if f.is_file() and
+            f.name!='FINAL_PROFILING_PROVENANCE.json'}
+        save(P/'FINAL_PROFILING_PROVENANCE.json',dict(artifacts=inventory_rows,hostname=socket.gethostname(),device=1,
+            source_sha256=sha(pathlib.Path(__file__)) if '__file__' in globals() and pathlib.Path(__file__).is_file() else None))
+        print(json.dumps(dict(profiling_complete=True,unique_cases=8,archive_directory=str(P),
+            sha256={n:sha(P/n) for n in ('FINAL_PROFILING_RESULTS.json','FINAL_PROFILING_PROVENANCE.json')})),flush=True)
     print(json.dumps(dict(phase_complete=config['phase'],live=live(),no_profiled_bandwidth_used_as_baseline=True)),flush=True)
