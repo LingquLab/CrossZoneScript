@@ -177,6 +177,10 @@ def build_full5(args, ma_script):
     for item in commits:
         tag = item["tag"]
         commit = item["commit"]
+        k_extra = list(item.get("kernel_extra_flags") or [])
+        h_extra = list(item.get("host_extra_flags") or [])
+        k_extra_str = " ".join(k_extra)
+        h_extra_str = " ".join(h_extra)
         dest = f"/mnt/sfsturbo/tilexr/workspaces/{user}/repos/DeepGEMM-Ascend-full5-{tag}"
         tmp_export = Path(tempfile.mkdtemp(prefix=f"full5_export_{tag}_"))
         try:
@@ -193,6 +197,8 @@ def build_full5(args, ma_script):
             out["uploaded"][tag] = {
                 "commit": commit,
                 "dest": dest,
+                "kernel_extra_flags": k_extra,
+                "host_extra_flags": h_extra,
                 "elapsed_s": up_json.get("elapsed_s") if isinstance(up_json, dict) else None,
             }
         finally:
@@ -218,8 +224,8 @@ def build_full5(args, ma_script):
             'tilexr_include="$TILEXR_PREFIX/include"\n'
             'tilexr_library="$TILEXR_PREFIX/lib64"\n'
             'build_dir="$REPO/.build/pooled_full5"\n'
-            'kernel_flags=(-O2 --npu-arch=dav-3510 --cce-aicore-only -mllvm -enable-hiipu-vf-loop-unroll -mllvm -cce-aicore-dcpreload-args=false -Wno-deprecated-declarations -std=c++20 -Ideep_gemm/include -I"$tilexr_include" -I"$sdk/aarch64-linux/asc/include/adv_api")\n'
-            'host_flags=(-std=c++20 -O2 -Wall -Wextra -Werror -Ideep_gemm/include -I"$tilexr_include" -I"$sdk/include")\n'
+            f'kernel_flags=(-O2 --npu-arch=dav-3510 --cce-aicore-only -mllvm -enable-hiipu-vf-loop-unroll -mllvm -cce-aicore-dcpreload-args=false -Wno-deprecated-declarations -std=c++20 -Ideep_gemm/include -I"$tilexr_include" -I"$sdk/aarch64-linux/asc/include/adv_api" {k_extra_str})\n'
+            f'host_flags=(-std=c++20 -O2 -Wall -Wextra -Werror -Ideep_gemm/include -I"$tilexr_include" -I"$sdk/include" {h_extra_str})\n'
             'rm -f /tmp/f5_b_*.log\n'
             'CCC_OVERRIDE_OPTIONS=+-U__cpp_concepts "$sdk/bin/bisheng" "${kernel_flags[@]}" -c tests/megamoe_pooled/full5_stage4_npu.asc -o "$build_dir/full5.rel.o" > /tmp/f5_b_stage4.log 2>&1 & p1=$!\n'
             'CCC_OVERRIDE_OPTIONS=+-U__cpp_concepts "$sdk/bin/bisheng" "${kernel_flags[@]}" -c tests/megamoe_pooled/full5_profiled_npu.asc -o "$build_dir/full5_profiled.rel.o" > /tmp/f5_b_prof.log 2>&1 & p2=$!\n'
@@ -309,8 +315,8 @@ def run_full5(args, ma_script):
     pause_train_flag = bool(args.get("pause_train", True))
     restore_train_flag = bool(args.get("restore_train", True))
     restore_on_error = bool(args.get("restore_on_error", True))
-    train_dir = args["train_dir"]
-    train_py = args["train_py"]
+    train_dir = args.get("train_dir", "/unused")
+    train_py = args.get("train_py", "/unused")
     train_marker = f"{train_dir}/train.py"
     runs = args["runs"]
 
@@ -342,11 +348,14 @@ def run_full5(args, ma_script):
             iterations = int(rspec.get("iterations", 25))
             cold_l2 = int(rspec.get("cold_l2", 0))
             profile = int(rspec.get("profile", 0))
+            split32 = int(rspec.get("split32", 0))
+            gmm_opt = rspec.get("gmm_opt")
             ng = int(rspec.get("ng", 32))
             nw = int(rspec.get("nw", 16))
-            nd = int(rspec.get("nd", 16))
+            nd = int(rspec.get("nd", 32 if split32 else 16))
             ns = int(rspec.get("ns", 16))
-            nc = int(rspec.get("nc", 16))
+            nc = int(rspec.get("nc", 0 if split32 else 16))
+            port = int(rspec.get("port", base_port))
             intra_node = rspec.get("intra_node", "auto")
             qp_ports = rspec.get("qp_ports", "auto")
             clock_align = int(rspec.get("clock_align", 1))
@@ -356,6 +365,9 @@ def run_full5(args, ma_script):
             repo_dir = f"/mnt/sfsturbo/tilexr/workspaces/{user}/repos/DeepGEMM-Ascend-full5-{tag}"
             log_parent = f"/mnt/sfsturbo/tilexr/workspaces/{user}/runs/full5_{run_label}"
             helper_path = f"/mnt/sfsturbo/tilexr/workspaces/{user}/scripts/run_full5_{run_label}.sh"
+            extra_cli = f" --split32 {split32}"
+            if gmm_opt is not None:
+                extra_cli += f" --gmm-opt {int(gmm_opt)}"
 
             helper_sh = (
                 "#!/usr/bin/env bash\n"
@@ -376,14 +388,14 @@ def run_full5(args, ma_script):
                 f'mkdir -p "$PYTHONPYCACHEPREFIX" "$ASCEND_PROCESS_LOG_PATH" "{log_parent}"\n'
                 "python3 tests/megamoe_pooled/run_full5_distributed.py \\\n"
                 f"  --nnodes {nnodes} --node-rank \"$NODE_RANK\" --local-ranks 8 \\\n"
-                f"  --master-addr {master_ip} --master-port {base_port} --domain {domain} \\\n"
+                f"  --master-addr {master_ip} --master-port {port} --domain {domain} \\\n"
                 f'  --log-dir "{log_parent}" \\\n'
                 f"  --tokens {tokens} --local-experts {local_experts} --topk {topk} --shared {shared} --hidden {hidden} \\\n"
                 f"  --ng {ng} --nw {nw} --nd {nd} --ns {ns} --nc {nc} \\\n"
                 f"  --intra-node {intra_node} --qp-ports {qp_ports} \\\n"
                 f"  --verify {verify} --warmup {warmup} --iterations {iterations} \\\n"
                 f"  --clock-align {clock_align} --clock-align-mode {clock_align_mode} \\\n"
-                f"  --cold-l2 {cold_l2} --profile {profile} --timeout {timeout_s}\n"
+                f"  --cold-l2 {cold_l2} --profile {profile} --timeout {timeout_s}{extra_cli}\n"
             )
             hb64 = base64.b64encode(helper_sh.encode("utf-8")).decode("ascii")
             rc_w, _ = ma_exec(
@@ -429,6 +441,7 @@ def run_full5(args, ma_script):
                 "params": {
                     "tokens": tokens, "local_experts": local_experts, "topk": topk,
                     "shared": shared, "hidden": hidden,
+                    "split32": split32, "gmm_opt": gmm_opt,
                     "cores": f"{ng}G+{nw}W+{nd}D+{ns}S+{nc}C",
                     "intra_node": intra_node,
                     "qp_ports": qp_ports, "cold_l2": cold_l2, "profile": profile,

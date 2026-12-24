@@ -107,6 +107,8 @@ for label, pdir in dirs.items():
             pre_csend = [e["dur"] for e in ke if c_send and (e["ts"] + e["dur"]) <= cs_s]
             pre_wend = [e["dur"] for e in ke if e["ts"] < w_end]
             post_wend = [e["dur"] for e in ke if e["ts"] >= w_end]
+            wend_win50 = [e["dur"] for e in ke if e["ts"] < (w_end + 50.0) and (e["ts"] + e["dur"]) > w_end]
+            after_wend50 = [e["dur"] for e in ke if e["ts"] >= (w_end + 50.0)]
             last100 = [e["dur"] for e in ke if (e["ts"] + e["dur"]) >= (g_end - 100.0)]
             bstats = {}
             for lo, hi in buckets:
@@ -120,6 +122,8 @@ for label, pdir in dirs.items():
                 "overlap_c_send": stats(ov_csend),
                 "pre_w_end": stats(pre_wend),
                 "post_w_end": stats(post_wend),
+                "w_end_to_plus50us": stats(wend_win50),
+                "after_w_end_plus50us": stats(after_wend50),
                 "last_100us_before_gend": stats(last100),
                 "by_ts_bucket": bstats,
             }
