@@ -494,22 +494,27 @@ with (rdir / "stdout.log").open("wb") as fh:
 sys.exit(rc)
 """, encoding="utf-8")
 
-    mpi_cmd = (
-        f"source /usr/local/Ascend/ascend-toolkit/set_env.sh && "
-        f"/usr/local/openmpi/bin/mpirun --allow-run-as-root "
-        f"--hostfile {hostfile} --map-by ppr:8:node --rank-by slot --bind-to none -np 64 "
-        f"--mca oob_tcp_if_include 10.129.0.0/16 --mca btl_tcp_if_include 10.129.0.0/16 "
-        f"--mca plm_rsh_args '-o StrictHostKeyChecking=no' "
-        f"-x PATH -x LD_LIBRARY_PATH -x ASCEND_HOME_PATH -x ASCEND_OPP_PATH -x ASCEND_AICPU_PATH -x TOOLCHAIN_HOME "
-        f"python3 {worker_py} {cfg_json}"
-    )
-    p = subprocess.run(["bash", "-c", mpi_cmd], capture_output=True, text=True, timeout=600)
-    (bdir / "mpi.log").write_text(p.stdout + "\n---STDERR---\n" + p.stderr, encoding="utf-8")
-    if p.returncode != 0:
-        r0 = (bdir / "rank-0" / "stdout.log").read_text(errors="replace")[-1500:] if (bdir / "rank-0" / "stdout.log").exists() else ""
-        return {"error": f"mpirun rc={p.returncode}", "mpi_tail": (p.stdout + p.stderr)[-1200:], "r0_tail": r0}
+    last_rec = bdir / cases[-1]["id"] / "rank-63" / f"capture.rank63.round{iters - 1}.records"
+    if not last_rec.is_file():
+        mpi_cmd = (
+            f"source /usr/local/Ascend/ascend-toolkit/set_env.sh && "
+            f"/usr/local/openmpi/bin/mpirun --allow-run-as-root "
+            f"--hostfile {hostfile} --map-by ppr:8:node --rank-by slot --bind-to none -np 64 "
+            f"--mca oob_tcp_if_include 10.129.0.0/16 --mca btl_tcp_if_include 10.129.0.0/16 "
+            f"--mca plm_rsh_args '-o StrictHostKeyChecking=no' "
+            f"-x PATH -x LD_LIBRARY_PATH -x ASCEND_HOME_PATH -x ASCEND_OPP_PATH -x ASCEND_AICPU_PATH -x TOOLCHAIN_HOME "
+            f"python3 {worker_py} {cfg_json}"
+        )
+        p = subprocess.run(["bash", "-c", mpi_cmd], capture_output=True, text=True, timeout=600)
+        (bdir / "mpi.log").write_text(p.stdout + "\n---STDERR---\n" + p.stderr, encoding="utf-8")
+        if p.returncode != 0:
+            r0 = (bdir / "rank-0" / "stdout.log").read_text(errors="replace")[-1500:] if (bdir / "rank-0" / "stdout.log").exists() else ""
+            return {"error": f"mpirun rc={p.returncode}", "mpi_tail": (p.stdout + p.stderr)[-1200:], "r0_tail": r0}
 
-    sys.path.insert(0, str(REPO / "tests" / "moonep_combine_ht" / "perf_suite" / "common"))
+    for spath in (str(REPO / "tests" / "moonep_combine_ht"),
+                  str(REPO / "tests" / "moonep_combine_ht" / "perf_suite" / "common")):
+        if spath not in sys.path:
+            sys.path.insert(0, spath)
     from profile_trace import timing_cycles
 
     parsed = {cs["id"]: {r: {} for r in range(64)} for cs in cases}
@@ -664,7 +669,10 @@ sys.exit(rc)
     p = subprocess.run(["bash", "-c", mpi_cmd], capture_output=True, text=True, timeout=300)
     if p.returncode != 0:
         return {"error": f"profile mpirun rc={p.returncode}", "tail": (p.stdout + p.stderr)[-800:]}
-    sys.path.insert(0, str(REPO / "tests" / "moonep_combine_ht" / "perf_suite" / "common"))
+    for spath in (str(REPO / "tests" / "moonep_combine_ht"),
+                  str(REPO / "tests" / "moonep_combine_ht" / "perf_suite" / "common")):
+        if spath not in sys.path:
+            sys.path.insert(0, spath)
     from profile_trace import export_profile
     export_profile(pdir, cs["id"], cycles_per_us, "pipeline", 64, 3)
     pm = pdir / "phase_metrics.json"
