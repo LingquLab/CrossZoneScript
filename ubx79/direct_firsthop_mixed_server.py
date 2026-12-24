@@ -276,7 +276,7 @@ def main():
             log=(output/f'rank{ri}.log').read_text(errors='replace')
             assert f'MIXED_VERIFIED rank={ri} queues=96 active_queues=96 clos_jettys=48 mesh_quiet_verified=0 rounds=60' in log
             ranks.append(dict(rank=ri,bytes=v['bytes'],duration_us_mean=v['duration_us']['mean'],send_GBps_mean=v['send_GBps']['mean']))
-        rounds,st=round_windows(output,48)
+        rounds,st=round_windows(output,96)
         for k in ('min','mean','median','max'):assert abs(st[k]-summary['system']['total']['duration_us'][k])<1e-6
         item=dict(clos_peers=count,case_sha256=hashlib.sha256(case.read_bytes()).hexdigest(),summary=str(output/'summary.json'),
             system=summary['system']['total'],per_rank=ranks,rank_mean_average_GBps=sum(r['send_GBps_mean'] for r in ranks)/16,
