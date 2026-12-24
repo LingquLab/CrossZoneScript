@@ -3,7 +3,7 @@
 import base64, concurrent.futures, datetime as dt, glob, json, os, subprocess, sys, time
 
 USER = "d00943142"
-JOB_NAME = "ma-job-5acee339-e84d-4c74-a5dc-baad80abed7e"
+JOB_NAME = "ma-job-b9db057a-c06e-4853-860e-08173a9db68c"
 REPO = "/mnt/sfsturbo/tilexr/workspaces/d00943142/repos/TileXR-dispatch-5c71c0b5"
 INSTALL_DIR = f"{REPO}/install"
 BIN_DIR = f"{REPO}/bin"
@@ -60,6 +60,7 @@ assert os.path.isfile({INSTALL_DIR + '/lib64/libtile-comm.so'!r}) or os.path.isf
 dst = {EID_ROOTINFO!r}
 os.makedirs(os.path.dirname(dst), exist_ok=True)
 ri = json.load(open("/etc/hccl_rootinfo.json"))
+l1 = sorted(set(lv.get("net_instance_id", "") for item in (ri.get("rank_list") or []) for lv in (item.get("level_list") or []) if lv.get("net_layer") == 1))
 for item in (ri.get("rank_list") or []):
     new_levels = []
     for lv in (item.get("level_list") or []):
@@ -73,12 +74,21 @@ tmp = dst + ".tmp"
 with open(tmp, "w", encoding="utf-8") as f:
     json.dump(ri, f)
 os.replace(tmp, dst)
-print("__PREP_OK__")
+print("__PREP_OK__" + json.dumps({{"l1": l1}}))
 """
     b64 = base64.b64encode(py.encode()).decode("ascii")
     res = run_group(wnames, lambda w, i: f"python3 -c 'import base64; exec(base64.b64decode(\"{b64}\").decode())'", timeout=45)
-    if not all(r["rc"] == 0 and "__PREP_OK__" in r["stdout"] for r in res.values()):
-        raise RuntimeError(f"prepare_nodes failed: {res}")
+    l1_by_w = {}
+    for w, r in res.items():
+        if r["rc"] != 0 or "__PREP_OK__" not in r["stdout"]:
+            raise RuntimeError(f"prepare_nodes failed on {w}: rc={r['rc']} err={r['stderr'][-200:]}")
+        for ln in r["stdout"].splitlines():
+            if "__PREP_OK__" in ln:
+                l1_by_w[w] = json.loads(ln.split("__PREP_OK__", 1)[1]).get("l1")
+    uniq_l1 = sorted(set(tuple(v or []) for v in l1_by_w.values()))
+    if len(uniq_l1) != 1:
+        raise RuntimeError(f"net_layer=1 mismatch across DUAL_POD: {l1_by_w}")
+    return l1_by_w
 
 
 def stop_train_if_running(wnames):
@@ -251,9 +261,13 @@ def run_batch(wnames, run_root, tag, port, extra_env):
     err = ""
     if not ok:
         run_group(wnames, lambda w, i: "pkill -9 -f urma_bench 2>/dev/null || true", timeout=20)
-        _, tail, _ = run_on_node(W_BY_NAME["worker-0"],
-                                 f"grep -E 'ERROR|FAIL' {root}/batches/qp*/rank0.log /tmp/tilexr/{USER}/{JOB_NAME}/{tag}/runner.log 2>/dev/null | tail -n 6 || true", 20)
-        err = " | ".join(l.strip() for l in tail.splitlines() if l.strip())[:300]
+        lines = []
+        for lp in [f"{root}/batches/qp16_8/rank0.log", f"{run_root}/nodes/worker-8/results/{tag}/batches/qp16_8/rank32.log"]:
+            if os.path.isfile(lp):
+                for ln in open(lp, encoding="utf-8", errors="replace"):
+                    if "ERROR" in ln or "FAIL" in ln:
+                        lines.append(ln.strip())
+        err = " | ".join(lines[-6:])[:300]
     return ok, rows, err
 
 

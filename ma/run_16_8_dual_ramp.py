@@ -37,6 +37,7 @@ def main():
         f'ALL_WORKERS = json.loads(base64.b64decode("{b64_workers}").decode())',
     )
     report = mw.run_entry_python(parsed["entry"], key_file, script, timeout=780, ssh_bin=ssh_bin)
+    print("HOSTS=" + ",".join(f"{w['name']}:{w['host']}" for w in workers_payload))
     print(f"OK={report.get('ok')} ELAPSED={report.get('elapsed_s')} STOPPED_TRAIN={report.get('stopped_train_nodes')} RESTORE={report.get('restore_ok')} CNT={len(report.get('csv') or [])}")
     print("RUN_ROOT=" + str(report.get("run_root")))
     if report.get("errs"):
