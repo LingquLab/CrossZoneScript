@@ -19,7 +19,7 @@ GATEWAY_PORT = "31586"
 GATEWAY_USER = "root"
 KEY_NAME = "public_huabei3_fp8"
 REPO_URL = "https://github.com/LingquLab/DeepGEMM-Ascend.git"
-TARGET_COMMIT = "450e6e88b25dd71c7509b6964c913253eb7bc4a8"
+TARGET_COMMIT = "c8db1549f3a666b2841724efce698a0466a801d1"
 TARGET_BRANCH = "codex/megamoe-pooled-dc32-fused"
 REMOTE_REPO = "/mnt/sfsturbo/tilexr/workspaces/admin/repos/DeepGEMM-Ascend-dc32-fused"
 REMOTE_TMP_BUILD = "/tmp/tilexr/admin/b9db057a-c06e-4853-860e-08173a9db68c/build_dc32"
@@ -68,29 +68,36 @@ def extract_marker(text: str, begin: str, end: str) -> str:
 
 def sync_and_rebuild_all(key_path: str) -> dict:
     t0 = time.time()
-    with tempfile.TemporaryDirectory(prefix="dg_wrap_") as tmpdir:
+    with tempfile.TemporaryDirectory(prefix="dg_sync_") as tmpdir:
         repo = Path(tmpdir) / "repo"
         subprocess.run(
-            ["git", "clone", "--quiet", "--depth", "1", "--branch", TARGET_BRANCH, REPO_URL, str(repo)],
-            check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=120,
+            ["git", "clone", "--quiet", "-c", "core.autocrlf=false", "--depth", "1",
+             "--branch", TARGET_BRANCH, REPO_URL, str(repo)],
+            check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=180,
         )
         sha = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
-        if not sha.startswith(TARGET_COMMIT[:7]):
+        if not sha.startswith(TARGET_COMMIT[:12]):
             subprocess.run(["git", "-C", str(repo), "fetch", "--quiet", "origin", TARGET_COMMIT],
-                           check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=90)
+                           check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=120)
             subprocess.run(["git", "-C", str(repo), "checkout", "--quiet", TARGET_COMMIT],
                            check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60)
             sha = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
-        hdr_bytes = (repo / "deep_gemm/include/deep_gemm/megamoe_pooled/dispatch/transport.hpp").read_bytes()
-        hdr_bytes = hdr_bytes.replace(b"\r\n", b"\n")
+        if not sha.startswith(TARGET_COMMIT[:12]):
+            raise RuntimeError(f"commit mismatch: got {sha}, expected {TARGET_COMMIT}")
+        tar_bytes = subprocess.check_output(
+            ["git", "-C", str(repo), "archive", "--format=tar.gz", "HEAD", "deep_gemm", "tests/megamoe_pooled"],
+            timeout=120,
+        )
 
-    dst_hdr = f"{REMOTE_REPO}/deep_gemm/include/deep_gemm/megamoe_pooled/dispatch/transport.hpp"
     p_up = subprocess.run(
-        ssh_cmd(key_path, f"bash --noprofile --norc -c \"cat > '{dst_hdr}.tmp' && mv -f '{dst_hdr}.tmp' '{dst_hdr}' && echo ===HDR_OK===\""),
-        input=hdr_bytes, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60,
+        ssh_cmd(
+            key_path,
+            f"bash --noprofile --norc -c \"mkdir -p '{REMOTE_REPO}' && tar -xzf - -C '{REMOTE_REPO}' && echo ===TAR_OK===\"",
+        ),
+        input=tar_bytes, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=180,
     )
-    if p_up.returncode != 0 or b"===HDR_OK===" not in p_up.stdout:
-        raise RuntimeError(f"hdr upload failed rc={p_up.returncode} err={clean_text(p_up.stderr.decode('utf-8','replace'))}")
+    if p_up.returncode != 0 or b"===TAR_OK===" not in p_up.stdout:
+        raise RuntimeError(f"tar upload failed rc={p_up.returncode} err={clean_text(p_up.stderr.decode('utf-8','replace'))[-800:]}")
 
     build_sh = f"""set -euo pipefail
 source /usr/local/Ascend/cann/set_env.sh
@@ -109,14 +116,14 @@ echo "===BUILD_ALL_OK==="
 """
     p_b = subprocess.run(
         ssh_cmd(key_path, "bash --noprofile --norc -s"),
-        input=build_sh.encode("utf-8"), stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=360,
+        input=build_sh.encode("utf-8"), stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=420,
     )
     if p_b.returncode != 0 or b"===BUILD_ALL_OK===" not in p_b.stdout:
         raise RuntimeError(
-            f"rebuild failed rc={p_b.returncode} out={clean_text(p_b.stdout.decode('utf-8','replace'))[-800:]} "
-            f"err={clean_text(p_b.stderr.decode('utf-8','replace'))[-800:]}"
+            f"rebuild failed rc={p_b.returncode} out={clean_text(p_b.stdout.decode('utf-8','replace'))[-1000:]} "
+            f"err={clean_text(p_b.stderr.decode('utf-8','replace'))[-1000:]}"
         )
-    return {"commit": sha, "rebuild_elapsed_s": round(time.time() - t0, 1)}
+    return {"commit": sha, "tar_bytes": len(tar_bytes), "rebuild_elapsed_s": round(time.time() - t0, 1)}
 
 
 def download_trace_files(key_path: str, trace_files: list, run_name: str) -> dict:
@@ -159,7 +166,7 @@ def download_trace_files(key_path: str, trace_files: list, run_name: str) -> dic
 def main():
     t0 = time.time()
     key_path = find_ssh_key()
-    rebuild_info = {"skipped": True, "commit": TARGET_COMMIT}
+    rebuild_info = sync_and_rebuild_all(key_path)
 
     remote_py = Path(__file__).with_name("remote_run_dc32_64p.py").read_bytes()
     proc = subprocess.run(
@@ -173,7 +180,7 @@ def main():
     data = json.loads(extract_marker(out, "===BEGIN_RUN_RES===", "===END_RUN_RES==="))
     data["rebuild"] = rebuild_info
     if data.get("status") == "PASS" and data.get("trace_files"):
-        run_name = os.path.basename(data["run_dir"].rstrip("/")) + "_clean"
+        run_name = os.path.basename(data["run_dir"].rstrip("/")) + "_rebased_c8db154"
         data["downloaded_traces"] = download_trace_files(key_path, data["trace_files"], run_name)
     data["driver_elapsed_s"] = round(time.time() - t0, 1)
     txt = clean_text(json.dumps(data, ensure_ascii=False))

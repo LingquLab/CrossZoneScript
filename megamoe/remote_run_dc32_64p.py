@@ -149,18 +149,18 @@ def wait_until_idle_or_train_only(max_wait_s=1500, poll_s=5):
 def kill_train_on_workers(targets):
     if not targets:
         return
-    cmd = "pkill -TERM -f 'train.py' 2>/dev/null || true"
+    cmd = "pkill -TERM -f '[t]rain.py' 2>/dev/null || true"
     with concurrent.futures.ThreadPoolExecutor(max_workers=16) as ex:
         list(ex.map(lambda t: ssh_run(t, cmd, timeout=15), targets))
     time.sleep(3)
-    cmd_kill = "pkill -KILL -f 'train.py' 2>/dev/null || true"
+    cmd_kill = "pkill -KILL -f '[t]rain.py' 2>/dev/null || true"
     with concurrent.futures.ThreadPoolExecutor(max_workers=16) as ex:
         list(ex.map(lambda t: ssh_run(t, cmd_kill, timeout=15), targets))
     time.sleep(4)
 
 
 def cleanup_full5_on_targets():
-    cmd = "pkill -KILL -f 'full5_distributed_host' 2>/dev/null || true"
+    cmd = "pkill -KILL -f '[f]ull5_distributed_host' 2>/dev/null || true"
     with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
         list(ex.map(lambda pair: ssh_run(pair[0], cmd, timeout=15), TARGET_NODES))
 
@@ -185,9 +185,11 @@ if [ -z "$PYBIN" ]; then
     exit 1
 fi
 source /usr/local/Ascend/cann/set_env.sh 2>/dev/null || true
-pkill -TERM -f "synthetic-training-20261221T022447Z/train.py" 2>/dev/null || pkill -TERM -f "train.py" 2>/dev/null || true
+pkill -TERM -f "[s]ynthetic-training-20261221T022447Z/train.py" 2>/dev/null || true
+pkill -TERM -f "[t]rain.py" 2>/dev/null || true
 sleep 2
-pkill -KILL -f "synthetic-training-20261221T022447Z/train.py" 2>/dev/null || pkill -KILL -f "train.py" 2>/dev/null || true
+pkill -KILL -f "[s]ynthetic-training-20261221T022447Z/train.py" 2>/dev/null || true
+pkill -KILL -f "[t]rain.py" 2>/dev/null || true
 sleep 1
 cd "$TRAIN_DIR"
 PIDS=""
@@ -196,7 +198,8 @@ for r in 0 1 2 3 4 5 6 7; do
     PIDS="$PIDS $!"
 done
 sleep 4
-ALIVE=$(pgrep -fc "train.py" || echo 0)
+ALIVE=$(pgrep -fc "[t]rain.py" 2>/dev/null || true)
+ALIVE=${{ALIVE:-0}}
 echo "===KA===OK py=$PYBIN alive=$ALIVE pids=$PIDS===END==="
 '''
     rc, out, err = ssh_run("ma-w0", launch_cmd, timeout=45)
