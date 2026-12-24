@@ -1,0 +1,312 @@
+#!/usr/bin/env python3
+"""Cross-zone orchestrator: deploy DeepGEMM-Ascend commit, build and run single-card W+G+S test + profiling."""
+
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import io
+import json
+import os
+from pathlib import Path
+import re
+import shlex
+import subprocess
+import sys
+import tarfile
+import tempfile
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+import modelarts_workers as mw
+
+MAX_STDOUT_BYTES = 55 * 1024
+HARNESS_FILES = ("wgs_ep64_bench.asc", "wgs_ep64_profiled.asc", "wgs_ep64_host.cpp")
+EXCLUDE_DIRS = {".git", "build", "dist", "__pycache__", ".pytest_cache", ".mypy_cache"}
+CN_TZ = dt.timezone(dt.timedelta(hours=8))
+
+
+def _sanitize_text(text: str) -> str:
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
+    return "".join(ch for ch in text if ch in ("\n", "\t") or ord(ch) >= 0x20)
+
+
+def _fail(msg: str) -> int:
+    clean = _sanitize_text(msg)
+    data = clean.encode("utf-8", errors="replace")
+    if len(data) > 2500:
+        clean = data[-2400:].decode("utf-8", errors="ignore")
+        clean = "...(tail)\n" + clean
+    sys.stderr.write(clean + "\n")
+    return 1
+
+
+def _run_git(argv: list[str], cwd: Path, timeout: int = 180) -> str:
+    env = os.environ.copy()
+    env.update(GIT_TERMINAL_PROMPT="0", GCM_INTERACTIVE="Never")
+    proc = subprocess.run(
+        ["git", *argv],
+        cwd=str(cwd),
+        env=env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=timeout,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(f"git {' '.join(argv[:3])} failed (rc={proc.returncode}): {proc.stderr.strip()[-400:]}")
+    return proc.stdout.strip()
+
+
+def prepare_repo_checkout(repo_url: str, repo_branch: str, repo_commit: str) -> Path:
+    cache_root = Path.cwd() / "repo_cache"
+    cache_root.mkdir(parents=True, exist_ok=True)
+    repo_dir = cache_root / "DeepGEMM-Ascend"
+    if not (repo_dir / ".git").exists():
+        _run_git(["clone", "--no-tags", "--branch", repo_branch, repo_url, str(repo_dir)], cache_root, timeout=180)
+    else:
+        _run_git(["fetch", "--no-tags", "origin", f"refs/heads/{repo_branch}"], repo_dir, timeout=180)
+    _run_git(["checkout", "--force", "--detach", repo_commit], repo_dir, timeout=60)
+    actual = _run_git(["rev-parse", "HEAD"], repo_dir, timeout=30)
+    if actual != repo_commit:
+        raise RuntimeError(f"repo HEAD mismatch: expected {repo_commit}, got {actual}")
+    return repo_dir
+
+
+def stream_dir_to_worker0(ssh_bin: str, entry: dict, key_file: Path, local_dir: Path, remote_dir: str,
+                          user: str, files_only: tuple[str, ...] | None = None, timeout: int = 240) -> None:
+    def tar_filter(ti: tarfile.TarInfo) -> tarfile.TarInfo | None:
+        if any(part in EXCLUDE_DIRS for part in Path(ti.name).parts):
+            return None
+        return ti
+
+    with tempfile.TemporaryDirectory(prefix="wgs-tar-") as tmp:
+        archive = Path(tmp) / "bundle.tar.gz"
+        with tarfile.open(archive, "w:gz") as tf:
+            if files_only is not None:
+                for name in files_only:
+                    fp = local_dir / name
+                    if not fp.is_file():
+                        raise FileNotFoundError(f"Missing harness file: {fp}")
+                    tf.add(str(fp), arcname=name)
+            else:
+                for child in sorted(local_dir.iterdir()):
+                    if child.name in EXCLUDE_DIRS:
+                        continue
+                    tf.add(str(child), arcname=child.name, filter=tar_filter)
+        parent_q = shlex.quote(str(Path(remote_dir).parent.as_posix()))
+        dest_q = shlex.quote(remote_dir)
+        stage_q = shlex.quote(f"{remote_dir}.stage.{user}.{os.getpid()}")
+        old_q = shlex.quote(f"{remote_dir}.old.{user}.{os.getpid()}")
+        cmd = (
+            f"set -e; mkdir -p {parent_q}; rm -rf {stage_q}; mkdir -p {stage_q}; "
+            f"tar -xzf - -C {stage_q}; "
+            f"if [ -e {dest_q} ]; then mv {dest_q} {old_q}; fi; "
+            f"mv {stage_q} {dest_q}; rm -rf {old_q}; echo __UPLOAD_OK__"
+        )
+        with open(archive, "rb") as f_in:
+            proc = subprocess.run(
+                [ssh_bin, *mw.entry_ssh_base_opts(key_file, entry["port"]), f"{entry['user']}@{entry['host']}", cmd],
+                stdin=f_in,
+                capture_output=True,
+                timeout=timeout,
+            )
+        if proc.returncode != 0 or b"__UPLOAD_OK__" not in proc.stdout:
+            err = proc.stderr.decode("utf-8", errors="replace").strip()[-400:]
+            raise RuntimeError(f"tar|ssh upload to {remote_dir} failed (rc={proc.returncode}): {err}")
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--args-file", required=True)
+    cli = parser.parse_args()
+
+    try:
+        params = json.loads(Path(cli.args_file).read_text(encoding="utf-8"))
+        parsed = params["parsed"]
+        repo_url = str(params["repo_url"])
+        repo_branch = str(params.get("repo_branch", "codex/megamoe-pooled-dev"))
+        repo_commit = str(params["repo_commit"])
+        if not re.fullmatch(r"[0-9a-f]{40}", repo_commit):
+            return _fail(f"Invalid repo_commit: {repo_commit}")
+        ws_user = mw.validate_safe_token(str(params.get("workspace_user", "linzhen")), "workspace user")
+        namespace = mw.validate_safe_token(str(params.get("namespace", "tilexr")), "namespace")
+        gmm_opts = [int(x) for x in params.get("gmm_opts", [737, 513])]
+        entry = parsed["entry"]
+        key_file = mw.resolve_key_file(parsed, None, None)
+        ssh_bin = mw.find_openssh_tool("ssh") or "ssh"
+
+        # Step A: green-local exact commit checkout
+        repo_dir = prepare_repo_checkout(repo_url, repo_branch, repo_commit)
+
+        # Step B1: probe worker-0 NFS mount & job metadata and create single-worker hybrid workspace
+        init_py = f"""import datetime as dt, json, os, subprocess, time
+cn = dt.timezone(dt.timedelta(hours=8))
+job_id = {parsed.get("job_id")!r}
+job_name = os.environ.get("MA_JOB_NAME", "") or f"ma-job-{{job_id}}"
+raw_st = os.environ.get("MA_JOB_START_TIME", "")
+st_epoch = int(raw_st) if raw_st.isdigit() else None
+nfs = None
+df_p = subprocess.run(["df", "-Th"], capture_output=True, text=True)
+for ln in df_p.stdout.splitlines()[1:]:
+    pts = ln.split()
+    if len(pts) >= 7 and pts[1] in ("nfs", "nfs4") and os.access(pts[6], os.W_OK):
+        nfs = pts[6].rstrip("/")
+        break
+if not nfs:
+    raise RuntimeError("No writable NFS mount detected")
+ns = {namespace!r}
+user = {ws_user!r}
+user_root = f"{{nfs}}/{{ns}}/workspaces/{{user}}"
+repos_dir = f"{{user_root}}/repos"
+installs_dir = f"{{user_root}}/installs"
+runs_root = f"{{user_root}}/runs"
+os.makedirs(repos_dir, exist_ok=True)
+os.makedirs(installs_dir, exist_ok=True)
+os.makedirs(runs_root, exist_ok=True)
+ts_str = dt.datetime.fromtimestamp(st_epoch if st_epoch is not None else int(time.time()), tz=cn).strftime("%Y%m%d_%H%M%S")
+run_dir_name = f"{{ts_str}}_{{job_name}}"
+if st_epoch is None:
+    existing = sorted(d for d in os.listdir(runs_root) if d.endswith("_" + job_name) and os.path.isdir(os.path.join(runs_root, d)))
+    if existing:
+        run_dir_name = existing[-1]
+run_dir = f"{{runs_root}}/{{run_dir_name}}"
+results_dir = f"{{run_dir}}/nodes/worker-0/results"
+logs_dir = f"{{run_dir}}/nodes/worker-0/logs"
+os.makedirs(f"{{run_dir}}/summary", exist_ok=True)
+os.makedirs(results_dir, exist_ok=True)
+os.makedirs(logs_dir, exist_ok=True)
+tmp_link = f"{{runs_root}}/latest.tmp.{{os.getpid()}}"
+if os.path.lexists(tmp_link):
+    os.unlink(tmp_link)
+os.symlink(run_dir_name, tmp_link)
+os.replace(tmp_link, f"{{runs_root}}/latest")
+local_root = f"/tmp/{{ns}}/{{user}}/{{job_name}}"
+for sub in ("build/wgs_prof", "pycache", "jit_cache", "runtime_logs", "pkg_unpack"):
+    os.makedirs(f"{{local_root}}/{{sub}}", exist_ok=True)
+print("__MA_JSON__" + json.dumps({{
+    "nfs": nfs, "job_name": job_name, "repo_dest": f"{{repos_dir}}/DeepGEMM-Ascend",
+    "run_dir": run_dir, "results_dir": results_dir, "logs_dir": logs_dir,
+    "local_root": local_root, "build_dir": f"{{local_root}}/build/wgs_prof",
+}}))
+"""
+        paths = mw.run_entry_python(entry, key_file, init_py, timeout=60, ssh_bin=ssh_bin)
+
+        # Step B2: upload DeepGEMM-Ascend (exact a19867b) & standalone WGS harness
+        stream_dir_to_worker0(ssh_bin, entry, key_file, repo_dir, paths["repo_dest"], ws_user, timeout=240)
+        stream_dir_to_worker0(ssh_bin, entry, key_file, SCRIPT_DIR, paths["build_dir"], ws_user,
+                              files_only=HARNESS_FILES, timeout=60)
+
+        # Step C: compile, verify, benchmark (Hot/Cold L2), and run fine-grained profiling on idle NPU
+        opts_str = " ".join(str(x) for x in gmm_opts)
+        repo_q = shlex.quote(paths["repo_dest"])
+        build_q = shlex.quote(paths["build_dir"])
+        res_q = shlex.quote(paths["results_dir"])
+        local_q = shlex.quote(paths["local_root"])
+        short_sha = repo_commit[:7]
+        remote_bash = f"""set -euo pipefail
+REPO={repo_q}
+BUILD={build_q}
+RESULTS={res_q}
+LOCAL={local_q}
+export ASCEND_CACHE_PATH="$LOCAL/jit_cache"
+export PYTHONPYCACHEPREFIX="$LOCAL/pycache"
+source /usr/local/Ascend/cann/set_env.sh >/dev/null 2>&1
+
+IDLE_DEV=""
+NPU_OUT="$(npu-smi info 2>&1 | tr -d '\\r')"
+for d in 0 1 2 3 4 5 6 7; do
+  if echo "$NPU_OUT" | grep -q "No running processes found in NPU $d"; then
+    IDLE_DEV="$d"
+    break
+  fi
+done
+if [ -z "$IDLE_DEV" ]; then
+  echo "ERROR: No idle NPU found on worker-0" >&2
+  exit 1
+fi
+
+REPORT="$RESULTS/wgs_ep64_{short_sha}_report.txt"
+: > "$REPORT"
+echo "HOST=$(hostname) DEVICE=$IDLE_DEV CANN=$ASCEND_HOME_PATH COMMIT={repo_commit}" >> "$REPORT"
+echo "REPO=$REPO BUILD=$BUILD RESULTS=$RESULTS" >> "$REPORT"
+
+echo "STAGE=compile_bench" >&2
+CCC_OVERRIDE_OPTIONS=+-U__cpp_concepts "$ASCEND_HOME_PATH/bin/bisheng" \
+  -O2 --npu-arch=dav-3510 --cce-aicore-only \
+  -mllvm -enable-hiipu-vf-loop-unroll \
+  -mllvm -cce-aicore-dcpreload-args=false \
+  -Wno-deprecated-declarations -std=c++20 \
+  -I"$REPO/deep_gemm/include" -I"$REPO/tests/megamoe_pooled" \
+  -I"$ASCEND_HOME_PATH/aarch64-linux/asc/include/adv_api" \
+  -c "$BUILD/wgs_ep64_bench.asc" -o "$BUILD/wgs_ep64_bench.rel.o"
+"$ASCEND_HOME_PATH/bin/ld.lld" -m aicorelinux -Ttext 0 --no-mmap-output-file \
+  "$BUILD/wgs_ep64_bench.rel.o" -o "$BUILD/wgs_ep64_bench.o"
+
+echo "STAGE=compile_profiled" >&2
+CCC_OVERRIDE_OPTIONS=+-U__cpp_concepts "$ASCEND_HOME_PATH/bin/bisheng" \
+  -O2 --npu-arch=dav-3510 --cce-aicore-only \
+  -mllvm -enable-hiipu-vf-loop-unroll \
+  -mllvm -cce-aicore-dcpreload-args=false \
+  -Wno-deprecated-declarations -std=c++20 \
+  -I"$REPO/deep_gemm/include" -I"$REPO/tests/megamoe_pooled" \
+  -I"$ASCEND_HOME_PATH/aarch64-linux/asc/include/adv_api" \
+  -c "$BUILD/wgs_ep64_profiled.asc" -o "$BUILD/wgs_ep64_profiled.rel.o"
+"$ASCEND_HOME_PATH/bin/ld.lld" -m aicorelinux -Ttext 0 --no-mmap-output-file \
+  "$BUILD/wgs_ep64_profiled.rel.o" -o "$BUILD/wgs_ep64_profiled.o"
+
+echo "STAGE=compile_host" >&2
+g++ -std=c++20 -O2 -Wall -Wextra -Werror \
+  -I"$REPO/deep_gemm/include" -I"$REPO/tests/megamoe_pooled" -I"$ASCEND_HOME_PATH/include" \
+  "$BUILD/wgs_ep64_host.cpp" \
+  -L"$ASCEND_HOME_PATH/lib64" -lascendcl -Wl,-rpath,"$ASCEND_HOME_PATH/lib64" \
+  -o "$BUILD/wgs_ep64_host"
+
+echo "STAGE=run_tests" >&2
+for opt in {opts_str}; do
+  echo "STAGE=run_opt_$opt" >&2
+  "$BUILD/wgs_ep64_host" \
+    --bench-bin "$BUILD/wgs_ep64_bench.o" \
+    --prof-bin "$BUILD/wgs_ep64_profiled.o" \
+    --device "$IDLE_DEV" \
+    --tokens 1024 --experts 384 --ranks 64 --topk 6 --shared 1 \
+    --hidden 5120 --intermediate 2304 --block-slots 76 \
+    --ng 32 --nw 16 --ns 16 --gmm-opt "$opt" \
+    --warmup 10 --iters 30 --verify 1 \
+    --profile-dir "$RESULTS" >> "$REPORT"
+done
+
+echo "=== SAVED ARTIFACTS ===" >> "$REPORT"
+ls -lh "$RESULTS" >> "$REPORT"
+echo "__WGS_BEGIN__"
+cat "$REPORT"
+echo "__WGS_END__"
+"""
+        proc = subprocess.run(
+            [ssh_bin, *mw.entry_ssh_base_opts(key_file, entry["port"]), f"{entry['user']}@{entry['host']}", "bash -s"],
+            input=remote_bash.encode("utf-8"),
+            capture_output=True,
+            timeout=500,
+        )
+        stdout_txt = proc.stdout.decode("utf-8", errors="replace")
+        stderr_txt = proc.stderr.decode("utf-8", errors="replace")
+        if proc.returncode != 0 or "__WGS_BEGIN__" not in stdout_txt:
+            return _fail(f"Remote build/run failed (rc={proc.returncode}).\nSTDERR:\n{stderr_txt}\nSTDOUT:\n{stdout_txt[-1200:]}")
+        body = stdout_txt.split("__WGS_BEGIN__", 1)[1].split("__WGS_END__", 1)[0].strip()
+        body = _sanitize_text(body)
+        data = body.encode("utf-8")
+        if len(data) > MAX_STDOUT_BYTES:
+            body = data[:MAX_STDOUT_BYTES].decode("utf-8", errors="ignore") + "\n...(truncated)"
+        sys.stdout.write(body + "\n")
+        return 0
+    except SystemExit as exc:
+        return _fail(str(exc))
+    except Exception as exc:
+        return _fail(f"{type(exc).__name__}: {exc}")
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
