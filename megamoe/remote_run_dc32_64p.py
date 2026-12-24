@@ -50,7 +50,7 @@ for ln in out.splitlines():
         continue
     if not in_p or not ln.startswith("|") or "No running processes" in ln:
         continue
-    m = re.match(r"^\|\s*\d+\s+\d+\s*\|\s*(\d+)\s*\|", ln)
+    m = re.match(r"^\|\s*\d+(?:\s+\d+)?\s*\|\s*(\d+)\s*\|", ln)
     if m:
         pids.append(int(m.group(1)))
 res = []
@@ -149,14 +149,14 @@ def wait_until_idle_or_train_only(max_wait_s=1500, poll_s=5):
 def kill_train_on_workers(targets):
     if not targets:
         return
-    cmd = "pkill -TERM -f 'synthetic-training-20261221T022447Z/train.py' 2>/dev/null || pkill -TERM -f 'train.py' 2>/dev/null || true"
+    cmd = "pkill -TERM -f 'train.py' 2>/dev/null || true"
     with concurrent.futures.ThreadPoolExecutor(max_workers=16) as ex:
         list(ex.map(lambda t: ssh_run(t, cmd, timeout=15), targets))
     time.sleep(3)
-    cmd_kill = "pkill -KILL -f 'synthetic-training-20261221T022447Z/train.py' 2>/dev/null || true"
+    cmd_kill = "pkill -KILL -f 'train.py' 2>/dev/null || true"
     with concurrent.futures.ThreadPoolExecutor(max_workers=16) as ex:
         list(ex.map(lambda t: ssh_run(t, cmd_kill, timeout=15), targets))
-    time.sleep(2)
+    time.sleep(4)
 
 
 def cleanup_full5_on_targets():
@@ -185,6 +185,10 @@ if [ -z "$PYBIN" ]; then
     exit 1
 fi
 source /usr/local/Ascend/cann/set_env.sh 2>/dev/null || true
+pkill -TERM -f "synthetic-training-20261221T022447Z/train.py" 2>/dev/null || pkill -TERM -f "train.py" 2>/dev/null || true
+sleep 2
+pkill -KILL -f "synthetic-training-20261221T022447Z/train.py" 2>/dev/null || pkill -KILL -f "train.py" 2>/dev/null || true
+sleep 1
 cd "$TRAIN_DIR"
 PIDS=""
 for r in 0 1 2 3 4 5 6 7; do
@@ -336,6 +340,18 @@ def main():
 
         if wait_info.get("train_workers"):
             kill_train_on_workers(wait_info["train_workers"])
+            post_snap = check_all_16_workers()
+            still_busy = [
+                {"target": s["target"], "pids": s["pids"]}
+                for s in post_snap if (not s["ok"]) or s["pids"]
+            ]
+            result["post_kill_busy"] = still_busy
+            if still_busy:
+                result["status"] = "POST_KILL_BUSY"
+                print("===BEGIN_RUN_RES===")
+                print(json.dumps(result, ensure_ascii=False))
+                print("===END_RUN_RES===")
+                return
 
         r1 = run_64p_phase(
             run_dir, "run1_bench_w10_i20",

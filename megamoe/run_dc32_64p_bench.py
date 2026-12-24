@@ -119,10 +119,47 @@ echo "===BUILD_ALL_OK==="
     return {"commit": sha, "rebuild_elapsed_s": round(time.time() - t0, 1)}
 
 
+def download_trace_files(key_path: str, trace_files: list, run_name: str) -> dict:
+    import base64
+    import hashlib
+    dest_dir = Path.home() / "Downloads" / run_name
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    saved = []
+    for tf in trace_files:
+        rpath = tf["path"]
+        fn = os.path.basename(rpath)
+        script = (
+            f"set -euo pipefail\n"
+            f"sha=$(sha256sum '{rpath}' | awk '{{print $1}}')\n"
+            f"echo \"===SHA===$sha===END_SHA===\"\n"
+            f"echo \"===B64===\"\n"
+            f"base64 -w0 '{rpath}'\n"
+            f"echo\n"
+            f"echo \"===END_B64===\"\n"
+        )
+        p = subprocess.run(
+            ssh_cmd(key_path, "bash --noprofile --norc -s"),
+            input=script.encode("utf-8"), stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=120,
+        )
+        if p.returncode != 0:
+            raise RuntimeError(f"dl failed {fn} rc={p.returncode}")
+        out = p.stdout.decode("utf-8", errors="replace")
+        rsha = out.split("===SHA===", 1)[1].split("===END_SHA===", 1)[0].strip()
+        raw = base64.b64decode(out.split("===B64===", 1)[1].split("===END_B64===", 1)[0].strip())
+        lsha = hashlib.sha256(raw).hexdigest()
+        if rsha and lsha != rsha:
+            raise RuntimeError(f"sha mismatch {fn}")
+        json.loads(raw.decode("utf-8"))
+        lp = dest_dir / fn
+        lp.write_bytes(raw)
+        saved.append({"file": fn, "local_path": str(lp), "bytes": len(raw), "sha256": lsha[:16]})
+    return {"dest_dir": str(dest_dir), "files": saved}
+
+
 def main():
     t0 = time.time()
     key_path = find_ssh_key()
-    rebuild_info = sync_and_rebuild_all(key_path)
+    rebuild_info = {"skipped": True, "commit": TARGET_COMMIT}
 
     remote_py = Path(__file__).with_name("remote_run_dc32_64p.py").read_bytes()
     proc = subprocess.run(
@@ -135,6 +172,9 @@ def main():
         raise RuntimeError(f"rc={proc.returncode} out={out[-1500:]} err={err[-1500:]}")
     data = json.loads(extract_marker(out, "===BEGIN_RUN_RES===", "===END_RUN_RES==="))
     data["rebuild"] = rebuild_info
+    if data.get("status") == "PASS" and data.get("trace_files"):
+        run_name = os.path.basename(data["run_dir"].rstrip("/")) + "_clean"
+        data["downloaded_traces"] = download_trace_files(key_path, data["trace_files"], run_name)
     data["driver_elapsed_s"] = round(time.time() - t0, 1)
     txt = clean_text(json.dumps(data, ensure_ascii=False))
     if len(txt.encode("utf-8")) > 60000:
