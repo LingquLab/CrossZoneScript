@@ -1,6 +1,11 @@
 #!/usr/bin/env python3
-"""Run 64P ordering diagnostic + full ablation sweep on isolated worker-4..7 (ktx68) + worker-12..15 (896fk)
-of ModelArts job b9db057a (entry port 31586)."""
+"""Controlled 4-way single-operator 64P Dispatch ablation on b9db057a (commit 03a26b1):
+  A (a_base_91cbc07):      PREISSUE=0, BACKOFF=0,  BAR5_MASK=0   (91cbc07 baseline)
+  B (b_plus_5b4c4a4):      PREISSUE=0, BACKOFF=64, BAR5_MASK=15  (+5b4c4a4 barrier_5 throttle)
+  C (c_plus_6f4114f):      PREISSUE=1, BACKOFF=64, BAR5_MASK=15  (+5b4c4a4 + 6f4114f default)
+  D (d_6f4114f_nobackoff): PREISSUE=1, BACKOFF=0,  BAR5_MASK=15  (+6f4114f, 0-backoff + 16-iter bar5)
+Also runs hot_expert (20i) on A and C. Enforces all-16-node idle/train.py gate, kills train.py before
+running, and relaunches 1 train.py per idle card across all 16 nodes afterwards."""
 
 from __future__ import annotations
 
@@ -13,6 +18,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
@@ -47,6 +53,7 @@ worker-14: 10.129.107.34
 worker-15: 10.129.104.41
 """
 
+ALL_WORKERS = [f"worker-{i}" for i in range(16)]
 TARGET_WORKERS = [
     "worker-4", "worker-5", "worker-6", "worker-7",
     "worker-12", "worker-13", "worker-14", "worker-15",
@@ -64,13 +71,16 @@ REMOTE_FILES = [
     "deep_gemm/include/deep_gemm/megamoe_pooled/dispatch/config.hpp",
     "deep_gemm/include/deep_gemm/megamoe_pooled/dispatch/transport.hpp",
     "deep_gemm/include/deep_gemm/megamoe_pooled/dispatch/dispatch.hpp",
+    "deep_gemm/include/deep_gemm/megamoe_pooled/dispatch/engine.hpp",
     "tests/megamoe_pooled/dispatch_multirank_host.cpp",
 ]
 
 PROBE_PY = r"""
 import glob, json, os, subprocess
 p = subprocess.run("npu-smi info", shell=True, capture_output=True, text=True, timeout=15)
-busy = []
+all_procs = []
+blocking = []
+train_cmds = []
 in_p = False
 for ln in p.stdout.splitlines():
     if "Process id" in ln:
@@ -80,8 +90,95 @@ for ln in p.stdout.splitlines():
         s = ln.strip()
         if not s or s.startswith("+") or s.startswith("=") or "No running processes" in s:
             continue
-        busy.append(s[:80])
-print("__P__" + json.dumps({"host": os.uname().nodename, "npus": len(glob.glob("/dev/davinci[0-9]*")), "idle": len(busy) == 0, "busy": busy[:3]}))
+        cols = [c.strip() for c in s.strip("|").split("|")]
+        pid = cols[1] if len(cols) >= 3 and cols[1].isdigit() else ""
+        argv = []
+        cwd = ""
+        if pid:
+            try:
+                raw = open(f"/proc/{pid}/cmdline", "rb").read()
+                argv = [a.decode("utf-8", "replace") for a in raw.split(b"\x00") if a]
+            except Exception:
+                argv = []
+            try:
+                cwd = os.readlink(f"/proc/{pid}/cwd")
+            except Exception:
+                cwd = ""
+        cmd = " ".join(argv)
+        desc = f"pid={pid} {cmd[:100]}" if cmd else s[:100]
+        all_procs.append(desc)
+        if ("train.py" in s) or ("train.py" in cmd):
+            if argv and not train_cmds:
+                train_cmds.append({"argv": argv, "cwd": cwd})
+        else:
+            blocking.append(desc)
+disk_trains = sorted(glob.glob("/home/ma-user/modelarts/user-job-dir/**/train.py", recursive=True))
+print("__P__" + json.dumps({
+    "host": os.uname().nodename,
+    "npus": len(glob.glob("/dev/davinci[0-9]*")),
+    "idle_ok": len(blocking) == 0,
+    "has_train": len(train_cmds) > 0,
+    "train_sample": train_cmds[0] if train_cmds else None,
+    "disk_train": disk_trains[-1] if disk_trains else "",
+    "proc_cnt": len(all_procs),
+    "blocking": blocking[:4],
+}))
+"""
+
+RELAUNCH_TRAIN_PY = r"""
+import glob, json, os, subprocess, sys, time
+cfg = json.loads(sys.argv[1])
+py_bin = cfg["py_bin"]
+script = cfg["script"]
+extra_args = cfg.get("extra_args", [])
+cwd = cfg.get("cwd") or os.path.dirname(script) or "/home/ma-user/modelarts/user-job-dir"
+
+def get_busy_npus():
+    p = subprocess.run("npu-smi info", shell=True, capture_output=True, text=True, timeout=15)
+    busy = set()
+    in_p = False
+    for ln in p.stdout.splitlines():
+        if "Process id" in ln:
+            in_p = True
+            continue
+        if in_p:
+            s = ln.strip()
+            if not s or s.startswith("+") or s.startswith("=") or "No running processes" in s:
+                continue
+            cols = [c.strip() for c in s.strip("|").split("|")]
+            if cols and cols[0].split()[0].isdigit():
+                busy.add(int(cols[0].split()[0]))
+    return busy
+
+if not os.path.isfile(script):
+    disk_trains = sorted(glob.glob("/home/ma-user/modelarts/user-job-dir/**/train.py", recursive=True))
+    if disk_trains:
+        script = disk_trains[-1]
+        cwd = os.path.dirname(script)
+
+num_npus = len(glob.glob("/dev/davinci[0-9]*"))
+busy_before = get_busy_npus()
+launched = []
+if os.path.isfile(script) and os.path.isfile(py_bin):
+    for d in range(num_npus):
+        if d in busy_before:
+            continue
+        env = dict(os.environ)
+        env["ASCEND_RT_VISIBLE_DEVICES"] = str(d)
+        cmd = [py_bin, script, *extra_args]
+        with open("/dev/null", "wb") as dn:
+            subprocess.Popen(cmd, cwd=cwd, env=env, stdin=dn, stdout=dn, stderr=dn, start_new_session=True)
+        launched.append(d)
+time.sleep(5.0)
+busy_after = sorted(get_busy_npus())
+print("__R__" + json.dumps({
+    "num_npus": num_npus,
+    "script_ok": os.path.isfile(script),
+    "py_ok": os.path.isfile(py_bin),
+    "busy_before": sorted(busy_before),
+    "launched": launched,
+    "busy_after": busy_after,
+}))
 """
 
 
@@ -123,18 +220,10 @@ def ssh_run(node: dict, key_file: Path, ssh_bin: str, cmd: str, timeout: int = 1
         return 124, out, err + "\nTIMEOUT"
 
 
-def run_bash(node: dict, key_file: Path, ssh_bin: str, sh: str, timeout: int = 180) -> tuple[int, str, str]:
+def run_bash(node: dict, key_file: Path, ssh_bin: str, sh: str, timeout: int = 240) -> tuple[int, str, str]:
     b = base64.b64encode(sh.encode("utf-8")).decode("ascii")
     cmd = f"python3 -c 'import base64,subprocess,sys; s=base64.b64decode(\"{b}\").decode(); r=subprocess.run([\"bash\",\"-c\",s]); sys.exit(r.returncode)'"
     return ssh_run(node, key_file, ssh_bin, cmd, timeout)
-
-
-def parse_p50(bench_lines: list[str]) -> float:
-    for ln in bench_lines:
-        m = re.search(r"p50=([0-9.]+)", ln)
-        if m:
-            return float(m.group(1))
-    return 1e9
 
 
 def main() -> int:
@@ -143,100 +232,220 @@ def main() -> int:
     key_file = ma.find_private_key(KEY_PAIR, [Path.home() / ".ssh", Path.home(), Path.cwd()])
 
     b_probe = base64.b64encode(PROBE_PY.encode("utf-8")).decode("ascii")
+    probe_cmd = f"python3 -c 'import base64; exec(base64.b64decode(\"{b_probe}\").decode())'"
     pres = ma.run_remote(
         parsed=parsed, key_file=key_file,
         port_range=(30000, 30200), fallback_end=31000,
-        exec_cmd=f"python3 -c 'import base64; exec(base64.b64decode(\"{b_probe}\").decode())'",
-        selected_workers=TARGET_WORKERS, timeout=90,
+        exec_cmd=probe_cmd,
+        selected_workers=ALL_WORKERS, timeout=90,
     )
-    nodes = []
-    blockers = []
-    for idx, w in enumerate(pres.get("workers", [])):
-        info = {"name": w["name"], "ip": w.get("ssh_target") or w.get("ip"), "port": w.get("ssh_port"), "node_rank": idx, "ok": w.get("ok")}
+    all_nodes = []
+    for w in pres.get("workers", []):
+        info = {"name": w["name"], "ip": w.get("ssh_target") or w.get("ip"), "port": w.get("ssh_port"), "ok": w.get("ok")}
         out = w.get("stdout") or ""
         p_idx = out.find("__P__")
         if p_idx >= 0:
             info.update(json.loads(out[p_idx + 5:].splitlines()[0]))
-        if not info.get("ok") or not info.get("idle"):
-            blockers.append(info)
-        nodes.append(info)
+        all_nodes.append(info)
 
-    if blockers or len(nodes) != 8:
-        print(clean_text(json.dumps({"ok": False, "stage": "probe", "nodes": nodes, "blockers": blockers}, ensure_ascii=False, indent=2)))
+    def reprobe_one(n):
+        for attempt in range(2):
+            rc, out, _ = ssh_run(n, key_file, ssh_bin, probe_cmd, 25)
+            p_idx = out.find("__P__")
+            if rc == 0 and p_idx >= 0:
+                d = dict(n)
+                d["ok"] = True
+                d.update(json.loads(out[p_idx + 5:].splitlines()[0]))
+                return d
+            if attempt == 0:
+                time.sleep(1.0)
+        d = dict(n)
+        d["ok"] = False
+        d["idle_ok"] = False
+        return d
+
+    with ThreadPoolExecutor(max_workers=4) as ex:
+        all_nodes = list(ex.map(lambda n: n if n.get("ok") else reprobe_one(n), all_nodes))
+    blockers = [n for n in all_nodes if not n.get("ok") or not n.get("idle_ok")]
+
+    poll_count = 1
+    t_poll0 = time.monotonic()
+    while blockers and len(all_nodes) == 16 and (time.monotonic() - t_poll0) < 360.0:
+        time.sleep(10.0)
+        poll_count += 1
+        with ThreadPoolExecutor(max_workers=4) as ex:
+            all_nodes = list(ex.map(reprobe_one, all_nodes))
+        blockers = [n for n in all_nodes if not n.get("ok") or not n.get("idle_ok")]
+
+    if blockers or len(all_nodes) != 16:
+        print(clean_text(json.dumps({
+            "ok": False, "stage": "probe_all16_timeout",
+            "polls": poll_count, "waited_s": round(time.monotonic() - t_poll0, 1),
+            "blockers": [{"name": b["name"], "ok": b.get("ok"), "blocking": b.get("blocking", [])} for b in blockers],
+        }, ensure_ascii=False, indent=2)))
         return 0
 
+    train_cfg = {
+        "py_bin": "/home/ma-user/anaconda3/envs/PyTorch-2.10.0/bin/python3",
+        "script": "",
+        "extra_args": [],
+        "cwd": "",
+    }
+    for n in all_nodes:
+        ts = n.get("train_sample")
+        if ts and ts.get("argv") and len(ts["argv"]) >= 2:
+            train_cfg["py_bin"] = ts["argv"][0]
+            train_cfg["script"] = ts["argv"][1]
+            train_cfg["extra_args"] = ts["argv"][2:]
+            train_cfg["cwd"] = ts.get("cwd") or ""
+            break
+    if not train_cfg["script"]:
+        for n in all_nodes:
+            if n.get("disk_train"):
+                train_cfg["script"] = n["disk_train"]
+                break
+
+    killed_train_nodes = [n["name"] for n in all_nodes if n.get("has_train")]
+    if killed_train_nodes:
+        def kill_train(n):
+            if not n.get("has_train"):
+                return
+            ssh_run(n, key_file, ssh_bin, "pkill -9 -f 'train\\.py' >/dev/null 2>&1 || true", 20)
+        with ThreadPoolExecutor(max_workers=4) as ex:
+            list(ex.map(kill_train, all_nodes))
+        time.sleep(2.0)
+
+    by_name = {n["name"]: n for n in all_nodes}
+    nodes = []
+    for idx, wn in enumerate(TARGET_WORKERS):
+        nd = dict(by_name[wn])
+        nd["node_rank"] = idx
+        nodes.append(nd)
     master_ip = nodes[0]["ip"]
 
     def cleanup():
         with ThreadPoolExecutor(max_workers=8) as ex:
             list(ex.map(lambda n: ssh_run(n, key_file, ssh_bin, "pkill -9 -f dispatch_multirank_host >/dev/null 2>&1 || true", 20), nodes))
 
-    # Clone HEAD once on green and upload 4 files to SFS Turbo via nodes[0]
-    tmp_dir = Path(tempfile.mkdtemp(prefix="dg_b9db_abl_"))
-    head_sha = ""
-    try:
-        repo_dir = tmp_dir / "repo"
-        subprocess.run(
-            ["git", "clone", "--quiet", "--depth", "5", "--branch", BRANCH, REPO_URL, str(repo_dir)],
-            check=True, capture_output=True, text=True, timeout=90,
+    def relaunch_train_all_idle() -> dict:
+        if not train_cfg["script"]:
+            return {"ok": False, "reason": "no_train_script_found"}
+        b_rel = base64.b64encode(RELAUNCH_TRAIN_PY.encode("utf-8")).decode("ascii")
+        cfg_b64 = base64.b64encode(json.dumps(train_cfg).encode("utf-8")).decode("ascii")
+        cmd = (
+            f"python3 -c 'import base64,sys; "
+            f"code=base64.b64decode(\"{b_rel}\").decode(); "
+            f"cfg=base64.b64decode(\"{cfg_b64}\").decode(); "
+            f"sys.argv=[\"relaunch\",cfg]; exec(code)'"
         )
-        head_sha = subprocess.check_output(["git", "-C", str(repo_dir), "rev-parse", "HEAD"], text=True).strip()
-        base = ssh_base_args(nodes[0], key_file, ssh_bin)
-        for rel in REMOTE_FILES:
-            blob = (repo_dir / rel).read_bytes()
-            dst = f"{REMOTE_REPO}/{rel}"
-            p = subprocess.run([*base, f"cat > '{dst}.tmp' && mv -f '{dst}.tmp' '{dst}'"],
-                               input=blob, capture_output=True, timeout=60)
-            if p.returncode != 0:
-                print(json.dumps({"ok": False, "stage": f"upload:{rel}", "rc": p.returncode}))
-                return 0
-    finally:
-        shutil.rmtree(tmp_dir, ignore_errors=True)
+        def one_rel(n):
+            for attempt in range(2):
+                rc, out, _ = ssh_run(n, key_file, ssh_bin, cmd, 45)
+                idx = out.find("__R__")
+                if rc == 0 and idx >= 0:
+                    return n["name"], json.loads(out[idx + 5:].splitlines()[0])
+                if attempt == 0:
+                    time.sleep(1.5)
+            return n["name"], {"ok": False}
+        with ThreadPoolExecutor(max_workers=4) as ex:
+            res_map = dict(ex.map(one_rel, all_nodes))
+        total_active = sum(len(v.get("busy_after", [])) for v in res_map.values() if isinstance(v, dict))
+        total_launched = sum(len(v.get("launched", [])) for v in res_map.values() if isinstance(v, dict))
+        return {
+            "ok": True,
+            "script": train_cfg["script"],
+            "total_launched": total_launched,
+            "total_active_cards_after": total_active,
+            "nodes_summary": {k: len(v.get("busy_after", [])) for k, v in res_map.items()},
+            "zero_detail": {
+                k: {"script_ok": v.get("script_ok"), "py_ok": v.get("py_ok"), "launched": len(v.get("launched", []))}
+                for k, v in res_map.items() if isinstance(v, dict) and len(v.get("busy_after", [])) == 0
+            },
+        }
 
-    def build(defs: str) -> tuple[bool, str]:
-        sh = f"""set -euo pipefail
-source /usr/local/Ascend/ascend-toolkit/set_env.sh
-LOCAL_BUILD=/tmp/tilexr/admin/build-b9db
-mkdir -p "$LOCAL_BUILD" "{BUILD_DIR}"
-cd "{REMOTE_REPO}"
-export CCC_OVERRIDE_OPTIONS=+-U__cpp_concepts
-bisheng -O2 --npu-arch=dav-3510 --cce-aicore-only \
-  -mllvm -enable-hiipu-vf-loop-unroll \
-  -mllvm -cce-aicore-dcpreload-args=false \
-  -Wno-deprecated-declarations -std=c++20 {defs} \
-  -Ideep_gemm/include -I"$ASCEND_HOME_PATH/include" \
-  -I"$ASCEND_HOME_PATH/aarch64-linux/asc/include/adv_api" \
-  -I"{TXR_PREFIX}/include" \
-  -c tests/megamoe_pooled/dispatch_snapshot.asc -o "$LOCAL_BUILD/dispatch_snapshot.rel.o"
-ld.lld -m aicorelinux -Ttext 0 --no-mmap-output-file \
-  "$LOCAL_BUILD/dispatch_snapshot.rel.o" -o "$LOCAL_BUILD/dispatch_snapshot.o"
-/usr/bin/g++ -O2 -std=c++20 -pthread {defs} \
-  -Ideep_gemm/include -I"$ASCEND_HOME_PATH/include" \
-  -L"$ASCEND_HOME_PATH/lib64" -Wl,-rpath,"$ASCEND_HOME_PATH/lib64" \
-  -Wl,-rpath-link,"$ASCEND_HOME_PATH/lib64" -Wl,--allow-shlib-undefined \
-  tests/megamoe_pooled/dispatch_multirank_host.cpp \
-  -lascendcl -lhccl -lhcomm -lc_sec -ldl -o "$LOCAL_BUILD/dispatch_multirank_host"
-cp "$LOCAL_BUILD/dispatch_snapshot.o" "{BUILD_DIR}/dispatch_snapshot.o.tmp.$$"
-mv -f "{BUILD_DIR}/dispatch_snapshot.o.tmp.$$" "{BUILD_DIR}/dispatch_snapshot.o"
-cp "$LOCAL_BUILD/dispatch_multirank_host" "{BUILD_DIR}/dispatch_multirank_host.tmp.$$"
-mv -f "{BUILD_DIR}/dispatch_multirank_host.tmp.$$" "{BUILD_DIR}/dispatch_multirank_host"
-chmod +x "{BUILD_DIR}/dispatch_multirank_host"
-"""
-        rc, out, err = run_bash(nodes[0], key_file, ssh_bin, sh, 200)
-        if rc == 0:
-            with ThreadPoolExecutor(max_workers=8) as ex:
-                list(ex.map(lambda n: ssh_run(n, key_file, ssh_bin, f"ls -la {BUILD_DIR}/dispatch_snapshot.o {BUILD_DIR}/dispatch_multirank_host >/dev/null", 20), nodes))
-            return True, "ok"
-        return False, (out + "\n" + err)[-400:]
+    variants = [
+        ("a_base_91cbc07",      "-DDG_SPLIT32_FAST_PREISSUE=0 -DDG_SPLIT32_RX_HELPER_BACKOFF=0 -DDG_SPLIT32_RX_HELPER_BAR5_MASK=0"),
+        ("b_plus_5b4c4a4",      "-DDG_SPLIT32_FAST_PREISSUE=0"),
+        ("c_plus_6f4114f",      ""),
+        ("d_6f4114f_nobackoff", "-DDG_SPLIT32_RX_HELPER_BACKOFF=0"),
+    ]
 
-    def launch(vname: str, phase: str, port: int, dom: int) -> tuple[bool, list[str], list[str]]:
-        trace_dir = f"{RUN_ROOT}/{vname}"
-        log_dir = f"/tmp/tilexr/admin/logs/{vname}_{phase}"
-        extra = "--warmup 10 --iters 20" if phase == "all" else f'--trace-dir "{trace_dir}"'
+    results = []
+    saved_traces = []
+    head_sha = ""
+    build_err = ""
+    try:
+        tmp_dir = Path(tempfile.mkdtemp(prefix="dg_b9db_abl_"))
+        try:
+            repo_dir = tmp_dir / "repo"
+            subprocess.run(
+                ["git", "clone", "--quiet", "--depth", "5", "--branch", BRANCH, REPO_URL, str(repo_dir)],
+                check=True, capture_output=True, text=True, timeout=90,
+            )
+            head_sha = subprocess.check_output(["git", "-C", str(repo_dir), "rev-parse", "HEAD"], text=True).strip()
+            base = ssh_base_args(nodes[0], key_file, ssh_bin)
+            for rel in REMOTE_FILES:
+                blob = (repo_dir / rel).read_bytes()
+                dst = f"{REMOTE_REPO}/{rel}"
+                p = subprocess.run([*base, f"cat > '{dst}.tmp' && mv -f '{dst}.tmp' '{dst}'"],
+                                   input=blob, capture_output=True, timeout=60)
+                if p.returncode != 0:
+                    build_err = f"upload:{rel} rc={p.returncode}"
+                    break
+        finally:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
 
-        def one(n):
-            nr = n["node_rank"]
-            sh = f"""set -euo pipefail
+        if not build_err:
+            build_lines = [
+                "set -euo pipefail",
+                "source /usr/local/Ascend/ascend-toolkit/set_env.sh",
+                "LOCAL_BUILD=/tmp/tilexr/admin/build-abl",
+                f'mkdir -p "$LOCAL_BUILD" "{BUILD_DIR}"',
+                f'cd "{REMOTE_REPO}"',
+                "export CCC_OVERRIDE_OPTIONS=+-U__cpp_concepts",
+                'pids=()',
+            ]
+            for vname, vdefs in variants:
+                build_lines.append(
+                    f'( bisheng -O2 --npu-arch=dav-3510 --cce-aicore-only '
+                    f'-mllvm -enable-hiipu-vf-loop-unroll -mllvm -cce-aicore-dcpreload-args=false '
+                    f'-Wno-deprecated-declarations -std=c++20 {vdefs} '
+                    f'-Ideep_gemm/include -I"$ASCEND_HOME_PATH/include" '
+                    f'-I"$ASCEND_HOME_PATH/aarch64-linux/asc/include/adv_api" -I"{TXR_PREFIX}/include" '
+                    f'-c tests/megamoe_pooled/dispatch_snapshot.asc -o "$LOCAL_BUILD/{vname}.rel.o" && '
+                    f'ld.lld -m aicorelinux -Ttext 0 --no-mmap-output-file '
+                    f'"$LOCAL_BUILD/{vname}.rel.o" -o "$LOCAL_BUILD/{vname}.o" && '
+                    f'cp "$LOCAL_BUILD/{vname}.o" "{BUILD_DIR}/{vname}.o.tmp.$$" && '
+                    f'mv -f "{BUILD_DIR}/{vname}.o.tmp.$$" "{BUILD_DIR}/{vname}.o" ) & pids+=($!)'
+                )
+            build_lines.append(
+                f'( /usr/bin/g++ -O2 -std=c++20 -pthread '
+                f'-Ideep_gemm/include -I"$ASCEND_HOME_PATH/include" '
+                f'-L"$ASCEND_HOME_PATH/lib64" -Wl,-rpath,"$ASCEND_HOME_PATH/lib64" '
+                f'-Wl,-rpath-link,"$ASCEND_HOME_PATH/lib64" -Wl,--allow-shlib-undefined '
+                f'tests/megamoe_pooled/dispatch_multirank_host.cpp '
+                f'-lascendcl -lhccl -lhcomm -lc_sec -ldl -o "$LOCAL_BUILD/dispatch_multirank_host" && '
+                f'cp "$LOCAL_BUILD/dispatch_multirank_host" "{BUILD_DIR}/dispatch_multirank_host.tmp.$$" && '
+                f'mv -f "{BUILD_DIR}/dispatch_multirank_host.tmp.$$" "{BUILD_DIR}/dispatch_multirank_host" && '
+                f'chmod +x "{BUILD_DIR}/dispatch_multirank_host" ) & pids+=($!)'
+            )
+            build_lines.append('for pid in "${pids[@]}"; do wait "$pid"; done')
+            build_lines.append(f'ls -lh "{BUILD_DIR}"/*.o "{BUILD_DIR}/dispatch_multirank_host"')
+            rc_b, out_b, err_b = run_bash(nodes[0], key_file, ssh_bin, "\n".join(build_lines), 300)
+            if rc_b != 0:
+                build_err = (out_b + "\n" + err_b)[-600:]
+            else:
+                with ThreadPoolExecutor(max_workers=8) as ex:
+                    list(ex.map(lambda n: ssh_run(n, key_file, ssh_bin, f"ls -la {BUILD_DIR}/a_base_91cbc07.o {BUILD_DIR}/c_plus_6f4114f.o {BUILD_DIR}/dispatch_multirank_host >/dev/null", 20), nodes))
+
+        def launch(cname: str, obj_name: str, dist_args: str, phase: str, iters: int, port: int, dom: int) -> tuple[bool, list[str], list[str]]:
+            trace_dir = f"{RUN_ROOT}/{cname}"
+            log_dir = f"/tmp/tilexr/admin/logs/abl_{cname}_{phase}"
+            extra = f"--warmup 10 --iters {iters}" if phase == "all" else f'--trace-dir "{trace_dir}"'
+
+            def one(n):
+                nr = n["node_rank"]
+                sh = f"""set -euo pipefail
 source /usr/local/Ascend/ascend-toolkit/set_env.sh
 export TILEXR_COMM_ID={master_ip}:29600
 export TILEXR_ENABLE_IPC=1
@@ -251,14 +460,14 @@ pids=()
 for d in 0 1 2 3 4 5 6 7; do
   r=$(( {nr} * 8 + d ))
   "{BUILD_DIR}/dispatch_multirank_host" \
-    "{BUILD_DIR}/dispatch_snapshot.o" \
+    "{BUILD_DIR}/{obj_name}.o" \
     {master_ip} {port} 64 "$r" "$d" 32 1024 \
     --backend urma --intra-node urma \
     --tilexr-prefix "{TXR_PREFIX}" \
     --tilexr-domain {dom} \
     --split32 1 --send-order out_fm_first --rank-cq 0 \
     --clock-align 1 --clock-align-lead-us 50000 \
-    --phase {phase} --t-list 1024 {extra} \
+    {dist_args} --phase {phase} --t-list 1024 {extra} \
     > "{log_dir}/rank_${{r}}.out" 2> "{log_dir}/rank_${{r}}.err" &
   pids+=($!)
 done
@@ -270,7 +479,7 @@ if [ "{nr}" -eq 0 ]; then
   cat "{log_dir}/rank_0.out" || true
 fi
 if [ "$fail" -ne 0 ]; then
-  d=$(grep -h "\\[DIAG " "{log_dir}"/rank_*.err 2>/dev/null | head -n 4 || true)
+  d=$(grep -h "\\[DIAG" "{log_dir}"/rank_*.err 2>/dev/null | head -n 4 || true)
   if [ -n "$d" ]; then
     echo "$d"
   else
@@ -279,111 +488,136 @@ if [ "$fail" -ne 0 ]; then
 fi
 exit $fail
 """
-            return n["name"], run_bash(n, key_file, ssh_bin, sh, 120)
+                return n["name"], run_bash(n, key_file, ssh_bin, sh, 150)
 
-        with ThreadPoolExecutor(max_workers=8) as ex:
-            lres = list(ex.map(one, nodes))
-        ok = all(rc == 0 for _, (rc, _, _) in lres)
-        r0 = strip_banner(next((out for name, (_, out, _) in lres if name == nodes[0]["name"]), ""))
-        keys = ("[MULTIRANK-", "[DISPATCH-TRACE]", "TTFB(us):", "[DIAG ", "FAIL", "ERROR")
-        lines = [ln.strip() for ln in r0.splitlines() if any(k in ln for k in keys)]
-        diags = []
-        if not ok:
-            for name, (rc, out, _) in lres:
-                for ln in strip_banner(out).splitlines():
-                    if ("[DIAG " in ln and "err(code=0 " not in ln) or "ACL error" in ln or "Execution_Error" in ln:
-                        diags.append(f"{name}: {ln.strip()[:160]}")
-        return ok, lines[:12], diags[:6]
+            with ThreadPoolExecutor(max_workers=8) as ex:
+                lres = list(ex.map(one, nodes))
+            ok = all(rc == 0 for _, (rc, _, _) in lres)
+            r0 = strip_banner(next((out for name, (_, out, _) in lres if name == nodes[0]["name"]), ""))
+            keys = ("[MULTIRANK-", "[DISPATCH-TRACE]", "TTFB(us):", "[DIAG", "FAIL", "ERROR")
+            lines = [ln.strip() for ln in r0.splitlines() if any(k in ln for k in keys)]
+            diags = []
+            if not ok:
+                for name, (rc, out, _) in lres:
+                    for ln in strip_banner(out).splitlines():
+                        if ("[DIAG" in ln and "err(code=0 " not in ln) or "ACL error" in ln or "Execution_Error" in ln or "FAIL" in ln:
+                            diags.append(f"{name}: {ln.strip()[:160]}")
+            return ok, lines[:14], diags[:6]
 
-    def trace_stats(vname: str) -> dict:
-        tp = f"{RUN_ROOT}/{vname}/T1024_rank0000_trace.json"
-        py = f"""
+        def trace_stats(cname: str) -> dict:
+            tp = f"{RUN_ROOT}/{cname}/T1024_rank0000_trace.json"
+            py = f"""
 import json, pathlib
 p = pathlib.Path({tp!r})
 if not p.is_file():
     print("__T__" + json.dumps({{"ok": False}}))
 else:
     evs = [e for e in json.loads(p.read_text()).get("traceEvents", []) if e.get("ph") in ("X", "i", "I")]
-    st, xr, db_w = {{}}, [], {{}}
+    scans = [e for e in evs if e.get("name") == "FusedRouteMetaCount"]
+    dbs_by_w = {{}}
     for e in evs:
-        nm, ts, dur = e.get("name", ""), float(e.get("ts", 0.0)), float(e.get("dur", 0.0))
-        d = st.setdefault(nm, [0, 1e18, 0.0, 0.0])
-        d[0] += 1; d[1] = min(d[1], ts); d[2] = max(d[2], ts + dur); d[3] += dur
-        if nm == "RecvXReadyPub": xr.append(ts)
-        elif nm == "SendDoorbell": db_w[e.get("tid", -1)] = max(db_w.get(e.get("tid", -1), 0.0), ts + dur)
-    xr.sort()
-    s = {{k: {{"cnt": v[0], "first": round(v[1], 2), "end": round(v[2], 2), "mean": round(v[3]/v[0], 2)}} for k, v in st.items() if k in ("FusedRouteMetaCount", "SendDoorbell", "RecvPlanEmit", "RecvHelpCopy", "RecvXReadyPub", "RecvExpertPlanPub", "DEndPublish")}}
-    print("__T__" + json.dumps({{"ok": True, "b0_xr": round(xr[0], 2) if xr else 0, "b1_xr": round(xr[1], 2) if len(xr)>1 else 0, "last_xr": round(xr[-1], 2) if xr else 0, "tx_min_end": round(min(db_w.values()), 2) if db_w else 0, "tx_max_end": round(max(db_w.values()), 2) if db_w else 0, "stats": s}}))
+        if e.get("name") == "SendDoorbell":
+            dbs_by_w.setdefault(e["tid"], []).append(e)
+    gaps = []
+    db0_starts = []
+    db0_ends = []
+    for e in scans:
+        w = e["tid"]
+        se = e["ts"] + e.get("dur", 0.0)
+        if w in dbs_by_w:
+            d0 = min(dbs_by_w[w], key=lambda x: x["ts"])
+            gaps.append(d0["ts"] - se)
+            db0_starts.append(d0["ts"])
+            db0_ends.append(d0["ts"] + d0.get("dur", 0.0))
+    plans = sorted([e for e in evs if e.get("name") == "RecvPlanEmit"], key=lambda e: e["ts"])
+    xrs = {{e["args"]["task"]: e["ts"] for e in evs if e.get("name") == "RecvXReadyPub"}}
+    copies = [e for e in evs if e.get("name") == "RecvHelpCopy"]
+    dends = [e for e in evs if e.get("name") == "DEndPublish"]
+    p2x = [xrs[e["args"]["task"]] - e["ts"] for e in plans if e["args"]["task"] in xrs]
+    xr_s = sorted(xrs.values())
+    b0_info = {{}}
+    if plans:
+        b0 = plans[0]["args"]["task"]
+        pe = plans[0]["ts"] + plans[0].get("dur", 0.0)
+        b0_cps = [c for c in copies if c["args"]["task"] == b0]
+        b0_info = {{
+            "b0_plan_s": round(plans[0]["ts"], 2),
+            "b0_plan_e": round(pe, 2),
+            "b0_helpers": len(b0_cps),
+            "b0_wake_max": round(max((c["ts"] - pe for c in b0_cps), default=0.0), 2),
+            "b0_copy_max": round(max((c["dur"] for c in b0_cps), default=0.0), 2),
+        }}
+    last_xr = round(xr_s[-1], 2) if xr_s else 0.0
+    dend_ts = round(dends[0]["ts"] + dends[0].get("dur", 0.0), 2) if dends else 0.0
+    print("__T__" + json.dumps({{
+        "ok": True,
+        "scan_s_min": round(min((e["ts"] for e in scans), default=0.0), 2),
+        "scan_e_max": round(max((e["ts"] + e.get("dur", 0.0) for e in scans), default=0.0), 2),
+        "gap_mean": round(sum(gaps) / len(gaps), 2) if gaps else 0.0,
+        "db0_s_min": round(min(db0_starts), 2) if db0_starts else 0.0,
+        "db0_e_min": round(min(db0_ends), 2) if db0_ends else 0.0,
+        "b0_5_xr": [round(v, 2) for v in xr_s[:6]],
+        "b0_info": b0_info,
+        "last_xr": last_xr,
+        "dend_end": dend_ts,
+        "dend_gap": round(dend_ts - last_xr, 2) if dends and xr_s else 0.0,
+        "p2x_mean": round(sum(p2x) / len(p2x), 2) if p2x else 0.0,
+        "copy_cnt": len(copies),
+        "copy_mean": round(sum(c["dur"] for c in copies) / len(copies), 2) if copies else 0.0,
+    }}))
 """
-        b = base64.b64encode(py.encode("utf-8")).decode("ascii")
-        rc, out, _ = ssh_run(nodes[0], key_file, ssh_bin, f"python3 -c 'import base64; exec(base64.b64decode(\"{b}\").decode())'", 30)
-        idx = out.find("__T__")
-        return json.loads(out[idx + 5:].splitlines()[0]) if (rc == 0 and idx >= 0) else {"ok": False}
+            b = base64.b64encode(py.encode("utf-8")).decode("ascii")
+            rc, out, _ = ssh_run(nodes[0], key_file, ssh_bin, f"python3 -c 'import base64; exec(base64.b64decode(\"{b}\").decode())'", 30)
+            idx = out.find("__T__")
+            return json.loads(out[idx + 5:].splitlines()[0]) if (rc == 0 and idx >= 0) else {"ok": False}
 
-    def run_one(vname: str, defs: str, port: int, dom: int, do_trace: bool = True) -> dict:
-        rec = {"name": vname, "defs": defs}
-        ok_b, msg_b = build(defs)
-        rec["build_ok"] = ok_b
-        if not ok_b:
-            rec["build_err"] = msg_b
-            return rec
-        cleanup()
-        ok_r, lines, diags = launch(vname, "all", port, dom)
-        rec["bench_ok"] = ok_r
-        rec["bench"] = [ln for ln in lines if "[MULTIRANK-" in ln or "[DIAG " in ln][:4]
-        if diags:
-            rec["diags"] = diags
-        if ok_r and do_trace:
-            cleanup()
-            ok_t, tlines, _ = launch(vname, "trace", port + 5, dom)
-            rec["trace_ok"] = ok_t
-            rec["ttfb"] = [ln for ln in tlines if "TTFB(us):" in ln or "[DISPATCH-TRACE]" in ln][:2]
-            if ok_t:
-                rec["deep"] = trace_stats(vname)
-        return rec
-
-    order_results = []
-    ablation_results = []
-    best_om = 2  # safe fallback (e3b3d85)
-    best_p50 = 1e9
-    try:
-        # Phase A: Ordering mode diagnostic & selection
-        for om, nm, port, dom in (
-            (1, "ord1_so02_diag", 29900, 41),
-            (0, "ord0_ro_0x0E",   29910, 42),
-            (3, "ord3_00_0x0E",   29920, 43),
-            (2, "ord2_e3b3_ref",  29930, 40),
-        ):
-            r = run_one(nm, f"-DDG_SPLIT32_ORDER_MODE={om}", port, dom, do_trace=(om != 1))
-            order_results.append(r)
-            if r.get("bench_ok"):
-                p50 = parse_p50(r.get("bench", []))
-                if p50 < best_p50:
-                    best_p50 = p50
-                    best_om = om
-
-        # Phase B: Full ablation sweep using best passing ordering mode
-        base_def = f"-DDG_SPLIT32_ORDER_MODE={best_om}"
-        variants = [
-            ("v1_pair_rx2",    f"{base_def} -DDG_SPLIT32_RX_ONLY_MULT=2",  29940, 44),
-            ("v2_defer_e0",    f"{base_def} -DDG_SPLIT32_DEFER_E0_READY=1", 29950, 45),
-            ("v3_wqe1_inter",  f"{base_def} -DDG_SPLIT32_WQE_MODE=1",       29960, 46),
-            ("v4_wqe2_mtesfm", f"{base_def} -DDG_SPLIT32_WQE_MODE=2",       29970, 47),
-            ("v5_wqe3_1sge",   f"{base_def} -DDG_SPLIT32_WQE_MODE=3",       29980, 48),
-            ("v6_defer_e0_m2", f"{base_def} -DDG_SPLIT32_DEFER_E0_READY=2", 29990, 49),
-        ]
-        for nm, defs, port, dom in variants:
-            ablation_results.append(run_one(nm, defs, port, dom, do_trace=True))
+        if not build_err:
+            cases = [
+                ("A_base_bal",      "a_base_91cbc07",      "--route-dist balanced",   30, 29910, 120),
+                ("B_bar5_bal",      "b_plus_5b4c4a4",      "--route-dist balanced",   30, 29920, 121),
+                ("C_preissue_bal",  "c_plus_6f4114f",      "--route-dist balanced",   30, 29930, 122),
+                ("D_pre_nobk_bal",  "d_6f4114f_nobackoff", "--route-dist balanced",   30, 29940, 123),
+                ("A_base_hotexp",   "a_base_91cbc07",      "--route-dist hot_expert", 20, 29950, 124),
+                ("C_preissue_hot",  "c_plus_6f4114f",      "--route-dist hot_expert", 20, 29960, 125),
+            ]
+            for cname, obj_name, dargs, iters, port, dom in cases:
+                rec = {"name": cname, "obj": obj_name, "args": dargs, "iters": iters}
+                cleanup()
+                ok_r, lines, diags = launch(cname, obj_name, dargs, "all", iters, port, dom)
+                rec["bench_ok"] = ok_r
+                rec["bench"] = [ln for ln in lines if "[MULTIRANK-" in ln or "[DIAG" in ln][:8]
+                if diags:
+                    rec["diags"] = diags
+                if ok_r:
+                    cleanup()
+                    ok_t, tlines, _ = launch(cname, obj_name, dargs, "trace", iters, port + 5, dom)
+                    rec["trace_ok"] = ok_t
+                    rec["ttfb"] = [ln for ln in tlines if "TTFB(us):" in ln or "[DISPATCH-TRACE]" in ln][:2]
+                    if ok_t:
+                        rec["deep"] = trace_stats(cname)
+                        if cname in ("A_base_bal", "C_preissue_bal"):
+                            tp = f"{RUN_ROOT}/{cname}/T1024_rank0000_trace.json"
+                            rc_c, out_c, _ = ssh_run(nodes[0], key_file, ssh_bin, f"cat '{tp}'", 30)
+                            if rc_c == 0 and '{"' in out_c:
+                                raw = out_c[out_c.find('{"'):]
+                                dst = Path.home() / "Desktop" / f"T1024_rank0000_trace_{cname}_{head_sha[:7]}.json"
+                                dst.write_text(raw, encoding="utf-8")
+                                saved_traces.append({"name": cname, "green_path": str(dst), "bytes": len(raw.encode("utf-8"))})
+                results.append(rec)
     finally:
         cleanup()
+        train_restore = relaunch_train_all_idle()
 
     print(clean_text(json.dumps({
-        "ok": True,
+        "ok": not bool(build_err),
         "head": head_sha,
-        "nodes": [{"name": n["name"], "ip": n["ip"], "port": n["port"], "host": n.get("host")} for n in nodes],
-        "selected_order_mode": best_om,
-        "order_results": order_results,
-        "ablation_results": ablation_results,
+        "build_err": build_err,
+        "all16_polls": poll_count,
+        "all16_waited_s": round(time.monotonic() - t_poll0, 1),
+        "killed_train_nodes": killed_train_nodes,
+        "train_restore": train_restore,
+        "saved_traces": saved_traces,
+        "results": results,
     }, ensure_ascii=False, indent=2)))
     return 0
 
