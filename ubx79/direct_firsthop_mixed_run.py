@@ -2,7 +2,7 @@ import datetime,json,pathlib,shlex,subprocess,sys
 from shared_jetty48_abcabc_wqe16_run import SSH,STAGE
 REVISION='7dd29904341387f8c7843930e70ad662de212dda'
 def main():
-    state=json.loads((STAGE/'direct-firsthop-mixed48-raattach-deploy-state.json').read_text())
+    state=json.loads((STAGE/'direct-firsthop48-raattach-deploy-state.json').read_text())
     assert state['revision']==REVISION and state['remote'].startswith('/root/ubx79-direct-firsthop-mixed48-7dd2990-')
     remote=state['remote']
     script=pathlib.Path(__file__).with_name('direct_firsthop_mixed_server.py')
