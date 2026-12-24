@@ -707,6 +707,34 @@ def main():
         w0 = d["workers"][0] if isinstance(d, dict) and d.get("workers") else d
         print((w0.get("stdout") or "").strip()[:4000] if isinstance(w0, dict) else str(w0)[:2000])
         return 0
+    if action == "diag_run":
+        repo = f"/mnt/sfsturbo/tilexr/workspaces/{args['user']}/repos/DeepGEMM-Ascend-{args['tag']}"
+        mode = args.get("mode", "plain")
+        diag_py = (
+            "import json, pathlib\n"
+            f"root = pathlib.Path({repo!r}) / '.build/pooled_combine_profile'\n"
+            f"mode = {mode!r}\n"
+            "dirs = sorted([d for d in root.glob('node*-*') if (d / mode).is_dir()], key=lambda x: x.stat().st_mtime, reverse=True)[:8]\n"
+            "fails, occs, tails = [], {}, {}\n"
+            "for d in sorted(dirs, key=lambda x: x.name):\n"
+            "  of = d / mode / 'occupancy.json'\n"
+            "  if of.exists():\n"
+            "    try: occs[d.name] = json.loads(of.read_text()).get('summary')\n"
+            "    except Exception as e: occs[d.name] = str(e)\n"
+            "  for lf in sorted((d / mode).glob('*/rank_*.log')):\n"
+            "    txt = lf.read_text(errors='replace')\n"
+            "    for ln in txt.splitlines():\n"
+            "      if any(k in ln for k in ('POOLED_COMBINE_FAIL', 'incorrect', 'mismatch', 'ERROR')):\n"
+            "        fails.append(f'{d.name}/{lf.name}: {ln[:220]}')\n"
+            "    if lf.name == 'rank_0.log':\n"
+            "      tails[d.name] = [l for l in txt.splitlines() if 'ROUND_PASS' in l or 'PASS' in l or 'FAIL' in l or 'COMBINE_HOST' in l][-8:]\n"
+            "print(json.dumps({'dirs': [d.name for d in dirs], 'fails': fails[:25], 'rank0_tail': tails, 'occ': occs}, indent=2))\n"
+        )
+        b64 = base64.b64encode(diag_py.encode()).decode()
+        rc, d = ma_exec(ma_script, Path(args["job_file"]), args.get("worker", "worker-4"), f"echo {b64} | base64 -d | python3 -", timeout=60)
+        w0 = d["workers"][0] if isinstance(d, dict) and d.get("workers") else d
+        print((w0.get("stdout") or "").strip()[:12000] if isinstance(w0, dict) else str(w0)[:2000])
+        return 0
     if action == "check_build":
         return check_build(args, ma_script)
     if action == "cat_remote":
