@@ -6,9 +6,9 @@ import json
 from pathlib import Path
 
 RUNS = [
-    ("450e6e8_pre_host_layout", "20261224_141315_dc32_fused_64p_clean"),
     ("c8db154_host_layout", "20261224_151824_dc32_fused_64p_rebased_c8db154"),
     ("7e80032_faststart", "20261224_154439_dc32_fused_64p_faststart_7e80032"),
+    ("5b4c4a4_b5poll64", "20261224_160642_dc32_fused_64p_b5poll_5b4c4a4"),
 ]
 
 
