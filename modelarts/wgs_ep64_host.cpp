@@ -82,10 +82,32 @@ struct Options {
     uint32_t ns = 16u;
     uint32_t gmm_opt = 737u;
     std::string pool_map = "paired";
+    std::string profile_modes = "both";
     int warmup = 10;
     int iters = 30;
     int verify = 1;
 };
+
+bool has_ext_disp(const Options& o) {
+    return ((o.gmm_opt & 8u) == 0u) && (o.ng > 0u) && (o.ns >= 1u);
+}
+
+uint32_t sw_worker_count(const Options& o) {
+    return has_ext_disp(o) ? (o.ns - 1u) : o.ns;
+}
+
+std::string active_module_tag(const Options& o) {
+    const bool hw = (o.nw > 0u);
+    const bool hg = (o.ng > 0u);
+    const bool hs = (sw_worker_count(o) > 0u);
+    if (hw && hg && hs) return "wgs";
+    if (!hw && hg && hs) return "gs";
+    if (hw && hg && !hs) return "wg";
+    if (!hw && hg && !hs) return "g_only";
+    if (hw && !hg && !hs) return "w_only";
+    if (!hw && !hg && hs) return "s_only";
+    return "custom";
+}
 
 std::string sanitize_tag(const std::string& s) {
     std::string out = s;
@@ -129,14 +151,22 @@ Options parse_args(int argc, char** argv) {
         else if (k == "--ns") o.ns = parse_u32(need());
         else if (k == "--gmm-opt") o.gmm_opt = parse_u32(need());
         else if (k == "--pool-map") o.pool_map = need();
+        else if (k == "--profile-modes") o.profile_modes = need();
         else if (k == "--warmup") o.warmup = std::atoi(need());
         else if (k == "--iters") o.iters = std::atoi(need());
         else if (k == "--verify") o.verify = std::atoi(need());
         else throw std::invalid_argument("unknown argument: " + k);
     }
-    if (o.pool_map != "paired" && o.pool_map != "1to1-split" && o.pool_map != "1to1-interleave") {
-        throw std::invalid_argument("invalid --pool-map: " + o.pool_map +
-                                    " (expected paired|1to1-split|1to1-interleave)");
+    if (o.pool_map != "paired" && o.pool_map != "1to1-split" &&
+        o.pool_map != "1to1-8w8s-dombal" && o.pool_map != "1to1-8w8s-sub01" &&
+        o.pool_map != "1to1-interleave") {
+        throw std::invalid_argument(
+            "invalid --pool-map: " + o.pool_map +
+            " (expected paired|1to1-split|1to1-8w8s-dombal|1to1-8w8s-sub01|1to1-interleave)");
+    }
+    if (o.profile_modes != "both" && o.profile_modes != "cold" && o.profile_modes != "hot") {
+        throw std::invalid_argument("invalid --profile-modes: " + o.profile_modes +
+                                    " (expected both|cold|hot)");
     }
     if (o.bench_bin.empty() || o.prof_bin.empty()) {
         throw std::invalid_argument("--bench-bin and --prof-bin are required");
@@ -144,8 +174,9 @@ Options parse_args(int argc, char** argv) {
     if (o.ranks == 0u || o.experts % o.ranks != 0u) {
         throw std::invalid_argument("--experts must be divisible by --ranks");
     }
-    if (o.ng == 0u || o.ng > kMaxAICores || o.nw > 16u || o.ns == 0u || o.ns > 16u) {
-        throw std::invalid_argument("invalid pool sizes (ng<=32, nw<=16, ns<=16)");
+    if ((o.ng == 0u && o.nw == 0u && o.ns == 0u) ||
+        o.ng > kMaxAICores || o.nw > 16u || o.ns > 16u) {
+        throw std::invalid_argument("invalid pool sizes (ng<=32, nw<=16, ns<=16, sum>0)");
     }
     if (o.warmup < 0 || o.iters <= 0) {
         throw std::invalid_argument("invalid warmup/iters");
@@ -156,8 +187,16 @@ Options parse_args(int argc, char** argv) {
 // PoolMap builder supporting:
 //   - "paired": legacy full5_distributed_host.cpp layout (W on AIC 0..7,16..23 sub=0; S on same AICs sub=1).
 //   - "1to1-split": dual-domain 1-to-1 (W on AIC 0..7,16..23 sub=0; S on AIC 8..15,24..31 sub=0).
+//   - "1to1-8w8s-dombal": 8W+8S per domain (sub=0), cross-domain lid balance.
+//   - "1to1-8w8s-sub01": identical AIC/lid to 1to1-8w8s-dombal, W on sub=0 and S on sub=1.
 //   - "1to1-interleave": even/odd AIC 1-to-1 with cross-domain lid balance (W on even, S on odd, sub=0).
-PoolMap make_wgs_pool_map(uint32_t ng, uint32_t nw, uint32_t ns, const std::string& mode) {
+PoolMap make_wgs_pool_map(const Options& o) {
+    const uint32_t ng = o.ng;
+    const uint32_t nw = o.nw;
+    const uint32_t ns = o.ns;
+    const std::string& mode = o.pool_map;
+    const bool disp_only = has_ext_disp(o) && (ns == 1u);
+
     PoolMap pm{};
     for (uint32_t i = 0u; i < kMaxAICores; ++i) {
         pm.aic_pool[i] = kNone;
@@ -185,12 +224,42 @@ PoolMap make_wgs_pool_map(uint32_t ng, uint32_t nw, uint32_t ns, const std::stri
         }
         pm.pool_size[static_cast<uint32_t>(pid)] = lid;
     };
+    auto place_disp_aic31 = [&](uint32_t sub) {
+        const uint32_t aiv = 2u * 31u + sub;
+        pm.aiv_pool[aiv] = static_cast<uint32_t>(PoolId::kS);
+        pm.aiv_local_id[aiv] = 0u;
+        pm.pool_size[static_cast<uint32_t>(PoolId::kS)] = 1u;
+    };
     if (mode == "paired") {
         place_aiv(PoolId::kW, nw, 0u, 16u, 0u);
-        place_aiv(PoolId::kS, ns, 0u, 16u, 1u);
+        if (disp_only) place_disp_aic31(1u);
+        else place_aiv(PoolId::kS, ns, 0u, 16u, 1u);
     } else if (mode == "1to1-split") {
         place_aiv(PoolId::kW, nw, 0u, 16u, 0u);
-        place_aiv(PoolId::kS, ns, 8u, 24u, 0u);
+        if (disp_only) place_disp_aic31(0u);
+        else place_aiv(PoolId::kS, ns, 8u, 24u, 0u);
+    } else if (mode == "1to1-8w8s-dombal" || mode == "1to1-8w8s-sub01") {
+        const uint32_t s_sub = (mode == "1to1-8w8s-sub01") ? 1u : 0u;
+        pm.pool_size[static_cast<uint32_t>(PoolId::kW)] = nw;
+        for (uint32_t lid = 0u; lid < nw; ++lid) {
+            const uint32_t dom = lid & 1u;
+            const uint32_t k = lid >> 1u;
+            const uint32_t aic = dom * 16u + k;
+            pm.aiv_pool[2u * aic] = static_cast<uint32_t>(PoolId::kW);
+            pm.aiv_local_id[2u * aic] = lid;
+        }
+        if (disp_only) {
+            place_disp_aic31(s_sub);
+        } else {
+            pm.pool_size[static_cast<uint32_t>(PoolId::kS)] = ns;
+            for (uint32_t lid = 0u; lid < ns; ++lid) {
+                const uint32_t dom = lid & 1u;
+                const uint32_t k = lid >> 1u;
+                const uint32_t aic = dom * 16u + 8u + k;
+                pm.aiv_pool[2u * aic + s_sub] = static_cast<uint32_t>(PoolId::kS);
+                pm.aiv_local_id[2u * aic + s_sub] = lid;
+            }
+        }
     } else if (mode == "1to1-interleave") {
         pm.pool_size[static_cast<uint32_t>(PoolId::kW)] = nw;
         for (uint32_t lid = 0u; lid < nw; ++lid) {
@@ -200,13 +269,17 @@ PoolMap make_wgs_pool_map(uint32_t ng, uint32_t nw, uint32_t ns, const std::stri
             pm.aiv_pool[2u * aic] = static_cast<uint32_t>(PoolId::kW);
             pm.aiv_local_id[2u * aic] = lid;
         }
-        pm.pool_size[static_cast<uint32_t>(PoolId::kS)] = ns;
-        for (uint32_t lid = 0u; lid < ns; ++lid) {
-            const uint32_t dom = lid & 1u;
-            const uint32_t k = lid >> 1u;
-            const uint32_t aic = dom * 16u + 2u * k + 1u;
-            pm.aiv_pool[2u * aic] = static_cast<uint32_t>(PoolId::kS);
-            pm.aiv_local_id[2u * aic] = lid;
+        if (disp_only) {
+            place_disp_aic31(0u);
+        } else {
+            pm.pool_size[static_cast<uint32_t>(PoolId::kS)] = ns;
+            for (uint32_t lid = 0u; lid < ns; ++lid) {
+                const uint32_t dom = lid & 1u;
+                const uint32_t k = lid >> 1u;
+                const uint32_t aic = dom * 16u + 2u * k + 1u;
+                pm.aiv_pool[2u * aic] = static_cast<uint32_t>(PoolId::kS);
+                pm.aiv_local_id[2u * aic] = lid;
+            }
         }
     } else {
         throw std::invalid_argument("unknown pool_map mode: " + mode);
@@ -221,6 +294,7 @@ void audit_and_print_pool_map(const PoolMap& pm, const Options& o) {
     uint32_t aic_0aiv = 0u;
     uint32_t dom0_w = 0u, dom0_s = 0u, dom1_w = 0u, dom1_s = 0u;
     uint32_t disp_aic = kNone;
+    const bool ext_disp = has_ext_disp(o);
     constexpr uint32_t kPW = static_cast<uint32_t>(PoolId::kW);
     constexpr uint32_t kPS = static_cast<uint32_t>(PoolId::kS);
     for (uint32_t aic = 0u; aic < kMaxAICores; ++aic) {
@@ -248,21 +322,31 @@ void audit_and_print_pool_map(const PoolMap& pm, const Options& o) {
             } else if (p == kPS) {
                 if (dom == 0u) ++dom0_s;
                 else ++dom1_s;
-                if (o.ns > 0u && lid == o.ns - 1u) disp_aic = aic;
+                if (ext_disp && lid == o.ns - 1u) disp_aic = aic;
             }
         }
     }
     CHECK(dom0_w + dom1_w == o.nw && dom0_s + dom1_s == o.ns);
     if (o.pool_map != "paired") {
-        CHECK(aic_2aiv == 0u);
+        CHECK(aic_2aiv == 0u && aic_1aiv_w == o.nw && aic_1aiv_s == o.ns);
         if (o.nw + o.ns == kMaxAICores) {
-            CHECK(aic_0aiv == 0u && aic_1aiv_w == o.nw && aic_1aiv_s == o.ns);
+            CHECK(aic_0aiv == 0u);
         }
     }
-    std::printf("WGS_POOLMAP mode=%s aic_2aiv=%u aic_1aiv_w=%u aic_1aiv_s=%u aic_0aiv=%u "
-                "dom0=(%uW,%uS) dom1=(%uW,%uS) disp_aic=%u\n",
-                o.pool_map.c_str(), aic_2aiv, aic_1aiv_w, aic_1aiv_s, aic_0aiv,
-                dom0_w, dom0_s, dom1_w, dom1_s, disp_aic);
+    if (ext_disp) {
+        CHECK(disp_aic != kNone);
+        std::printf("WGS_POOLMAP mode=%s mod=%s aic_2aiv=%u aic_1aiv_w=%u aic_1aiv_s=%u aic_0aiv=%u "
+                    "dom0=(%uW,%uS) dom1=(%uW,%uS) disp_aic=%u\n",
+                    o.pool_map.c_str(), active_module_tag(o).c_str(),
+                    aic_2aiv, aic_1aiv_w, aic_1aiv_s, aic_0aiv,
+                    dom0_w, dom0_s, dom1_w, dom1_s, disp_aic);
+    } else {
+        std::printf("WGS_POOLMAP mode=%s mod=%s aic_2aiv=%u aic_1aiv_w=%u aic_1aiv_s=%u aic_0aiv=%u "
+                    "dom0=(%uW,%uS) dom1=(%uW,%uS) disp_aic=none\n",
+                    o.pool_map.c_str(), active_module_tag(o).c_str(),
+                    aic_2aiv, aic_1aiv_w, aic_1aiv_s, aic_0aiv,
+                    dom0_w, dom0_s, dom1_w, dom1_s);
+    }
 }
 
 inline float ue8m0_to_f32(uint8_t eb) {
@@ -442,14 +526,15 @@ void fill_local_weights(
     }
 }
 
-void eval_expert_slices(
+void eval_row_gu_and_x2(
     const ShapeConfig& sh, float clamp_val, uint32_t epoch, uint32_t tok,
-    bool is_shared, uint32_t global_e, float alpha, std::vector<float>& out_slices
+    bool is_shared, uint32_t global_e, float alpha,
+    std::vector<uint16_t>& gate_bf16, std::vector<uint16_t>& up_bf16,
+    std::vector<uint8_t>& x2_code, std::vector<uint8_t>& sf2_byte
 ) {
     const uint32_t H = sh.hidden;
     const uint32_t num_kb = H / kBlockK;
     const uint32_t num_a = is_shared ? sh.a_shared() : sh.a_routed();
-    const uint32_t O = sh.num_z_slices();
 
     std::vector<float> x_kb(num_kb);
     for (uint32_t kb = 0u; kb < num_kb; ++kb) {
@@ -457,7 +542,10 @@ void eval_expert_slices(
                    ue8m0_to_f32(x_sf_for(0u, tok, kb, epoch));
     }
 
-    std::vector<float> x2_a(num_a, 0.0f);
+    gate_bf16.assign(num_a, 0u);
+    up_bf16.assign(num_a, 0u);
+    x2_code.assign(num_a, 0u);
+    sf2_byte.assign(num_a, 0u);
     for (uint32_t a = 0u; a < num_a; ++a) {
         float acc_g = 0.0f, acc_u = 0.0f;
         for (uint32_t kb = 0u; kb < num_kb; ++kb) {
@@ -474,17 +562,35 @@ void eval_expert_slices(
             acc_g += 256.0f * x_kb[kb] * wg;
             acc_u += 256.0f * x_kb[kb] * wu;
         }
-        float gate = bf16_to_f32(f32_to_bf16_rne(acc_g));
-        float up = bf16_to_f32(f32_to_bf16_rne(acc_u));
+        gate_bf16[a] = f32_to_bf16_rne(acc_g);
+        up_bf16[a] = f32_to_bf16_rne(acc_u);
+        float gate = bf16_to_f32(gate_bf16[a]);
+        float up = bf16_to_f32(up_bf16[a]);
         if (gate > clamp_val) gate = clamp_val;
         if (up > clamp_val) up = clamp_val;
         if (up < -clamp_val) up = -clamp_val;
         const float sw_val = (gate / (1.0f + std::exp(-gate))) * up;
         const float zval = is_shared ? sw_val : (sw_val * alpha);
         float inv_s = 1.0f;
-        const uint8_t sb = compute_ue8m0_scale(std::fabs(zval), inv_s);
-        const uint8_t q = f32_to_e4m3fn_rn_sat(zval * inv_s);
-        x2_a[a] = e4m3fn_to_f32(q) * ue8m0_to_f32(sb);
+        sf2_byte[a] = compute_ue8m0_scale(std::fabs(zval), inv_s);
+        x2_code[a] = f32_to_e4m3fn_rn_sat(zval * inv_s);
+    }
+}
+
+void eval_expert_slices(
+    const ShapeConfig& sh, float clamp_val, uint32_t epoch, uint32_t tok,
+    bool is_shared, uint32_t global_e, float alpha, std::vector<float>& out_slices
+) {
+    const uint32_t num_a = is_shared ? sh.a_shared() : sh.a_routed();
+    const uint32_t O = sh.num_z_slices();
+    std::vector<uint16_t> gate_bf16, up_bf16;
+    std::vector<uint8_t> x2_code, sf2_byte;
+    eval_row_gu_and_x2(sh, clamp_val, epoch, tok, is_shared, global_e, alpha,
+                       gate_bf16, up_bf16, x2_code, sf2_byte);
+
+    std::vector<float> x2_a(num_a, 0.0f);
+    for (uint32_t a = 0u; a < num_a; ++a) {
+        x2_a[a] = e4m3fn_to_f32(x2_code[a]) * ue8m0_to_f32(sf2_byte[a]);
     }
 
     out_slices.assign(O, 0.0f);
@@ -576,7 +682,7 @@ struct DeviceContext {
 
         fill_local_weights(sh, h_w4_l1, h_wsf_l1, h_w4_l2, h_wsf_l2,
                            h_shared_w1, h_shared_wsf1, h_shared_w2, h_shared_wsf2);
-        if (o.nw == 0u) {
+        if (o.nw == 0u && o.ng > 0u) {
             CHECK(h_w4_l1.size() * 2u == rt.w1_pool.bytes);
             CHECK(h_w4_l2.size() * 2u == rt.w2_pool.bytes);
             uint8_t* w1_dst = h_ws.data() + rt.w1_pool.offset;
@@ -632,7 +738,7 @@ struct DeviceContext {
         host_cfg.epoch = 1u;
         host_cfg.flags = 0u;
         host_cfg.shape = sh;
-        host_cfg.pool_map = make_wgs_pool_map(o.ng, o.nw, o.ns, o.pool_map);
+        host_cfg.pool_map = make_wgs_pool_map(o);
         host_cfg.regions = rt;
         host_cfg.workspace_base = reinterpret_cast<uint64_t>(h_ws.data());
         host_cfg.workspace_bytes = rt.total_bytes;
@@ -662,11 +768,12 @@ struct DeviceContext {
         }
 
         const uint32_t req_mask = (o.nw > 0u ? pool_mask(PoolId::kW) : 0u) |
-                                  pool_mask(PoolId::kG) | pool_mask(PoolId::kS);
+                                  (o.ng > 0u ? pool_mask(PoolId::kG) : 0u) |
+                                  (o.ns > 0u ? pool_mask(PoolId::kS) : 0u);
         validate_run_config(dev_cfg, false, req_mask);
     }
 
-    void prepare_epoch(uint32_t epoch) {
+    void prepare_epoch(uint32_t epoch, const Options& o) {
         host_cfg.epoch = epoch;
         dev_cfg.epoch = epoch;
         const auto& sh = host_cfg.shape;
@@ -675,6 +782,11 @@ struct DeviceContext {
         const uint32_t L = sh.local_experts();
         const uint32_t B = sh.num_block_slots;
         const uint32_t P = sh.num_topk;
+        const uint32_t Amax = sh.a_max();
+        const uint32_t Jmax = sh.j_max();
+        const uint32_t sw_n = sw_worker_count(o);
+        const bool prefill_x2 = (o.ng > 0u && sw_n == 0u);
+        const bool prefill_gu = (o.ng == 0u && sw_n > 0u);
 
         // Fill external input_x / input_x_sf deterministically for shared zero-copy.
         for (uint32_t tok = 0u; tok < sh.num_tokens; ++tok) {
@@ -690,11 +802,18 @@ struct DeviceContext {
         }
 
         zero_local_signals_host(h_ws.data(), host_cfg.regions);
+        uint16_t* gu_ws = region_ptr<uint16_t>(host_cfg.workspace_base, host_cfg.regions.gu, 0u);
+        uint8_t* x2_ws = region_ptr<uint8_t>(host_cfg.workspace_base, host_cfg.regions.x2, 0u);
+        uint8_t* sf2_ws = region_ptr<uint8_t>(host_cfg.workspace_base, host_cfg.regions.sf2, 0u);
+        std::vector<uint16_t> gate_bf16, up_bf16;
+        std::vector<uint8_t> x2_code, sf2_byte;
         std::vector<uint32_t> ecnt(L, 0u);
         for (uint32_t b = 0u; b < blocks.size(); ++b) {
             const auto& sp = blocks[b];
             const uint32_t s = block_slot(b, B);
             const uint32_t g = block_gen(b, B);
+            const bool is_shared = (sp.kind == static_cast<uint32_t>(BlockKind::kShared));
+            const uint32_t num_a = is_shared ? sh.a_shared() : sh.a_routed();
             auto* blk = block_desc_ptr(host_cfg.workspace_base + host_cfg.regions.block_desc.offset, s);
             blk->epoch = epoch;
             blk->b = b;
@@ -704,7 +823,7 @@ struct DeviceContext {
             blk->valid = sp.valid;
 
             auto* rows = row_desc_ptr(host_cfg.workspace_base, host_cfg.regions, s, 0u);
-            if (sp.kind == static_cast<uint32_t>(BlockKind::kShared)) {
+            if (is_shared) {
                 // Poison X1[s] to prove shared blocks read input_x zero-copy.
                 std::memset(region_ptr<uint8_t>(host_cfg.workspace_base, host_cfg.regions.x1,
                                                 static_cast<uint64_t>(s) * kBlockM * H),
@@ -739,6 +858,43 @@ struct DeviceContext {
                     }
                 }
             }
+            if (prefill_x2 || prefill_gu) {
+                for (uint32_t m = 0u; m < sp.valid; ++m) {
+                    const uint32_t tok = is_shared ? (sp.first + m) : ((sp.first + m) % sh.num_tokens);
+                    const float alpha = is_shared ? 1.0f : topk_weight_for(0u, tok, sp.expert % P, P);
+                    eval_row_gu_and_x2(sh, host_cfg.activation_clamp, epoch, tok, is_shared, sp.expert, alpha,
+                                       gate_bf16, up_bf16, x2_code, sf2_byte);
+                    if (prefill_x2) {
+                        for (uint32_t a = 0u; a < num_a; ++a) {
+                            std::memset(x2_ws + x2_byte_offset(s, m, a, 0u, Jmax), x2_code[a], kBlockN / 2u);
+                            const uint16_t packed = static_cast<uint16_t>(sf2_byte[a]) |
+                                                    (static_cast<uint16_t>(sf2_byte[a]) << 8);
+                            for (uint32_t p = 0u; p < (kBlockN / 2u) / kMxSfDivisor; ++p) {
+                                std::memcpy(sf2_ws + sf2_byte_offset(s, a, p, m, Jmax), &packed, sizeof(packed));
+                            }
+                        }
+                    }
+                    if (prefill_gu) {
+                        for (uint32_t a = 0u; a < num_a; ++a) {
+                            uint16_t* row = gu_ws + gu_elem_offset(s, a, m, 0u, Amax);
+                            std::fill(row, row + (kBlockN / 2u), gate_bf16[a]);
+                            std::fill(row + (kBlockN / 2u), row + kBlockN, up_bf16[a]);
+                        }
+                    }
+                }
+                if (prefill_x2) {
+                    for (uint32_t a = 0u; a < num_a; ++a) {
+                        *signal_ptr(host_cfg.workspace_base, host_cfg.regions.act_ready,
+                                    act_ready_flat_idx(s, a, Amax)) = g;
+                    }
+                }
+                if (prefill_gu) {
+                    for (uint32_t a = 0u; a < num_a; ++a) {
+                        *signal_ptr(host_cfg.workspace_base, host_cfg.regions.gu_ready,
+                                    gu_ready_flat_idx(s, a, Amax)) = g;
+                    }
+                }
+            }
             *signal_ptr(host_cfg.workspace_base, host_cfg.regions.plan_ready, s) = g;
             *signal_ptr(host_cfg.workspace_base, host_cfg.regions.x_ready, s) = g;
         }
@@ -747,12 +903,15 @@ struct DeviceContext {
             ec->count = ecnt[e];
             ec->ready_epoch = epoch;
         }
-        if (host_cfg.pool_map.pool_size[static_cast<uint32_t>(PoolId::kW)] == 0u) {
+        if (o.nw == 0u && o.ng > 0u) {
             for (uint32_t e = 0u; e < L; ++e) {
                 *signal_ptr(host_cfg.workspace_base, host_cfg.regions.w1_ready, e) = 1u;
                 *signal_ptr(host_cfg.workspace_base, host_cfg.regions.w2_ready, e) = 1u;
             }
             *signal_ptr(host_cfg.workspace_base, host_cfg.regions.w_end, 0u) = epoch;
+        }
+        if (prefill_x2) {
+            *signal_ptr(host_cfg.workspace_base, host_cfg.regions.s_end, 0u) = epoch;
         }
         *signal_ptr(host_cfg.workspace_base, host_cfg.regions.nblocks, 0u) = static_cast<uint32_t>(blocks.size());
         *signal_ptr(host_cfg.workspace_base, host_cfg.regions.d_end, 0u) = epoch;
@@ -817,21 +976,66 @@ struct DeviceContext {
         download_signals(stream);
     }
 
-    void verify_completion(uint32_t epoch) {
+    void download_weights_and_signals(aclrtStream stream) {
+        const auto& w1r = host_cfg.regions.w1_pool;
+        const auto& w2r = host_cfg.regions.w2_pool;
+        ACL_CHECK(aclrtMemcpyAsync(h_ws.data() + w1r.offset, w1r.bytes,
+                                   static_cast<uint8_t*>(d_ws) + w1r.offset, w1r.bytes,
+                                   ACL_MEMCPY_DEVICE_TO_HOST, stream));
+        ACL_CHECK(aclrtMemcpyAsync(h_ws.data() + w2r.offset, w2r.bytes,
+                                   static_cast<uint8_t*>(d_ws) + w2r.offset, w2r.bytes,
+                                   ACL_MEMCPY_DEVICE_TO_HOST, stream));
+        download_signals(stream);
+    }
+
+    void download_x2_sf2_and_signals(aclrtStream stream) {
+        const auto& x2r = host_cfg.regions.x2;
+        const auto& sf2r = host_cfg.regions.sf2;
+        ACL_CHECK(aclrtMemcpyAsync(h_ws.data() + x2r.offset, x2r.bytes,
+                                   static_cast<uint8_t*>(d_ws) + x2r.offset, x2r.bytes,
+                                   ACL_MEMCPY_DEVICE_TO_HOST, stream));
+        ACL_CHECK(aclrtMemcpyAsync(h_ws.data() + sf2r.offset, sf2r.bytes,
+                                   static_cast<uint8_t*>(d_ws) + sf2r.offset, sf2r.bytes,
+                                   ACL_MEMCPY_DEVICE_TO_HOST, stream));
+        download_signals(stream);
+    }
+
+    void verify_completion(uint32_t epoch, const Options& o) {
         const auto& r = host_cfg.regions;
+        const auto& sh = host_cfg.shape;
         const uint64_t base = host_cfg.workspace_base;
-        CHECK(*signal_ptr(base, r.w_end, 0u) == epoch);
-        CHECK(*signal_ptr(base, r.s_end, 0u) == epoch);
-        CHECK(*signal_ptr(base, r.g_end, 0u) == epoch);
-        for (uint32_t b = 0u; b < blocks.size(); ++b) {
-            const uint32_t s = block_slot(b, host_cfg.shape.num_block_slots);
-            const uint32_t g = block_gen(b, host_cfg.shape.num_block_slots);
-            CHECK(*signal_ptr(base, r.g_done, s) == g);
+        const uint32_t sw_n = sw_worker_count(o);
+        if (o.nw > 0u || o.ng > 0u) {
+            CHECK(*signal_ptr(base, r.w_end, 0u) == epoch);
+            const uint32_t L = sh.local_experts();
+            for (uint32_t e = 0u; e < L; ++e) {
+                CHECK(*signal_ptr(base, r.w1_ready, e) == 1u);
+                CHECK(*signal_ptr(base, r.w2_ready, e) == 1u);
+            }
         }
-        const uint32_t L = host_cfg.shape.local_experts();
-        for (uint32_t e = 0u; e < L; ++e) {
-            CHECK(*signal_ptr(base, r.w1_ready, e) == 1u);
-            CHECK(*signal_ptr(base, r.w2_ready, e) == 1u);
+        if (o.ng > 0u) {
+            CHECK(*signal_ptr(base, r.g_end, 0u) == epoch);
+            for (uint32_t b = 0u; b < blocks.size(); ++b) {
+                const uint32_t s = block_slot(b, sh.num_block_slots);
+                const uint32_t g = block_gen(b, sh.num_block_slots);
+                CHECK(*signal_ptr(base, r.g_done, s) == g);
+            }
+        }
+        if (sw_n > 0u || o.ng > 0u) {
+            CHECK(*signal_ptr(base, r.s_end, 0u) == epoch);
+        }
+        if (o.ng == 0u && sw_n > 0u) {
+            const uint32_t Amax = sh.a_max();
+            for (uint32_t b = 0u; b < blocks.size(); ++b) {
+                const auto& sp = blocks[b];
+                const uint32_t s = block_slot(b, sh.num_block_slots);
+                const uint32_t g = block_gen(b, sh.num_block_slots);
+                const uint32_t num_a = (sp.kind == static_cast<uint32_t>(BlockKind::kShared))
+                                           ? sh.a_shared() : sh.a_routed();
+                for (uint32_t a = 0u; a < num_a; ++a) {
+                    CHECK(*signal_ptr(base, r.act_ready, act_ready_flat_idx(s, a, Amax)) == g);
+                }
+            }
         }
         for (uint32_t p = 0u; p < kNumPools; ++p) {
             CHECK(*signal_ptr(base, r.abort_slots, p) == 0u);
@@ -930,6 +1134,105 @@ void verify_all_z(const DeviceContext& ctx, uint32_t epoch) {
                 epoch, static_cast<unsigned long long>(checked), max_abs, max_rel);
 }
 
+void verify_all_weights(const DeviceContext& ctx, uint32_t epoch) {
+    const auto& rt = ctx.host_cfg.regions;
+    CHECK(ctx.h_w4_l1.size() * 2u == rt.w1_pool.bytes);
+    CHECK(ctx.h_w4_l2.size() * 2u == rt.w2_pool.bytes);
+    const uint8_t* w1_got = ctx.h_ws.data() + rt.w1_pool.offset;
+    uint64_t mismatches = 0u;
+    for (size_t i = 0u; i < ctx.h_w4_l1.size(); ++i) {
+        const uint8_t lo = unpack_fp4_to_fp8(ctx.h_w4_l1[i] & 0x0fu);
+        const uint8_t hi = unpack_fp4_to_fp8((ctx.h_w4_l1[i] >> 4) & 0x0fu);
+        if (w1_got[2u * i] != lo || w1_got[2u * i + 1u] != hi) {
+            if (mismatches == 0u) {
+                std::fprintf(stderr, "W1 MISMATCH epoch=%u i=%zu got=(0x%02x,0x%02x) exp=(0x%02x,0x%02x)\n",
+                             epoch, i, w1_got[2u * i], w1_got[2u * i + 1u], lo, hi);
+            }
+            ++mismatches;
+        }
+    }
+    const uint8_t* w2_got = ctx.h_ws.data() + rt.w2_pool.offset;
+    for (size_t i = 0u; i < ctx.h_w4_l2.size(); ++i) {
+        const uint8_t lo = unpack_fp4_to_fp8(ctx.h_w4_l2[i] & 0x0fu);
+        const uint8_t hi = unpack_fp4_to_fp8((ctx.h_w4_l2[i] >> 4) & 0x0fu);
+        if (w2_got[2u * i] != lo || w2_got[2u * i + 1u] != hi) {
+            if (mismatches == 0u) {
+                std::fprintf(stderr, "W2 MISMATCH epoch=%u i=%zu got=(0x%02x,0x%02x) exp=(0x%02x,0x%02x)\n",
+                             epoch, i, w2_got[2u * i], w2_got[2u * i + 1u], lo, hi);
+            }
+            ++mismatches;
+        }
+    }
+    CHECK(mismatches == 0u);
+    const uint64_t checked = static_cast<uint64_t>(rt.w1_pool.bytes) + static_cast<uint64_t>(rt.w2_pool.bytes);
+    std::printf("WGS_VERIFY_W epoch=%u status=PASS checked_bytes=%llu mismatches=%llu\n",
+                epoch, static_cast<unsigned long long>(checked), static_cast<unsigned long long>(mismatches));
+}
+
+void verify_all_x2_sf2(const DeviceContext& ctx, uint32_t epoch) {
+    const auto& sh = ctx.host_cfg.shape;
+    const uint32_t P = sh.num_topk;
+    const uint32_t B = sh.num_block_slots;
+    const uint32_t Jmax = sh.j_max();
+    const uint8_t* x2_ws = region_ptr<const uint8_t>(ctx.host_cfg.workspace_base, ctx.host_cfg.regions.x2, 0u);
+    const uint8_t* sf2_ws = region_ptr<const uint8_t>(ctx.host_cfg.workspace_base, ctx.host_cfg.regions.sf2, 0u);
+
+    std::vector<uint16_t> gate_bf16, up_bf16;
+    std::vector<uint8_t> x2_code, sf2_byte;
+    double max_abs = 0.0;
+    double max_rel = 0.0;
+    uint64_t checked_x2 = 0u;
+    uint64_t checked_sf2 = 0u;
+    uint64_t byte_mismatches = 0u;
+
+    for (uint32_t b = 0u; b < ctx.blocks.size(); ++b) {
+        const auto& sp = ctx.blocks[b];
+        const uint32_t s = block_slot(b, B);
+        const bool is_shared = (sp.kind == static_cast<uint32_t>(BlockKind::kShared));
+        const uint32_t num_a = is_shared ? sh.a_shared() : sh.a_routed();
+        for (uint32_t m = 0u; m < sp.valid; ++m) {
+            const uint32_t tok = is_shared ? (sp.first + m) : ((sp.first + m) % sh.num_tokens);
+            const float alpha = is_shared ? 1.0f : topk_weight_for(0u, tok, sp.expert % P, P);
+            eval_row_gu_and_x2(sh, ctx.host_cfg.activation_clamp, epoch, tok, is_shared, sp.expert, alpha,
+                               gate_bf16, up_bf16, x2_code, sf2_byte);
+            for (uint32_t a = 0u; a < num_a; ++a) {
+                const float ref_val = e4m3fn_to_f32(x2_code[a]) * ue8m0_to_f32(sf2_byte[a]);
+                for (uint32_t p = 0u; p < (kBlockN / 2u) / kMxSfDivisor; ++p) {
+                    uint16_t packed_sf = 0u;
+                    std::memcpy(&packed_sf, sf2_ws + sf2_byte_offset(s, a, p, m, Jmax), sizeof(packed_sf));
+                    const uint8_t sfb[2] = {static_cast<uint8_t>(packed_sf & 0xffu),
+                                            static_cast<uint8_t>(packed_sf >> 8)};
+                    for (uint32_t h = 0u; h < 2u; ++h) {
+                        if (sfb[h] != sf2_byte[a]) ++byte_mismatches;
+                        ++checked_sf2;
+                        for (uint32_t i = 0u; i < kMxGroupSize; ++i) {
+                            const uint32_t c = p * kMxSfDivisor + h * kMxGroupSize + i;
+                            const uint8_t got_q = x2_ws[x2_byte_offset(s, m, a, c, Jmax)];
+                            if (got_q != x2_code[a]) ++byte_mismatches;
+                            const float got_val = e4m3fn_to_f32(got_q) * ue8m0_to_f32(sfb[h]);
+                            const double diff = std::fabs(static_cast<double>(got_val) - static_cast<double>(ref_val));
+                            const double rel = diff / std::max(std::fabs(static_cast<double>(ref_val)), 1e-3);
+                            if (diff > max_abs) max_abs = diff;
+                            if (rel > max_rel) max_rel = rel;
+                            if (!(rel < 0.02 || diff < 0.05)) {
+                                std::fprintf(stderr,
+                                             "X2 MISMATCH epoch=%u b=%u s=%u m=%u a=%u c=%u got=%.6f (0x%02x,sf=%u) ref=%.6f (0x%02x,sf=%u) diff=%.6f rel=%.6f\n",
+                                             epoch, b, s, m, a, c, got_val, got_q, sfb[h], ref_val, x2_code[a], sf2_byte[a], diff, rel);
+                                std::exit(1);
+                            }
+                            ++checked_x2;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    std::printf("WGS_VERIFY_S epoch=%u status=PASS checked_x2=%llu checked_sf2=%llu max_abs=%.6f max_rel=%.6f byte_mismatches=%llu\n",
+                epoch, static_cast<unsigned long long>(checked_x2),
+                static_cast<unsigned long long>(checked_sf2),
+                max_abs, max_rel, static_cast<unsigned long long>(byte_mismatches));
+}
+
 void print_fine_grained_breakdown(
     const Options& o, const RunConfig& run, const full5_profile::Full5ProfileBuffer& prof,
     const char* mode_label
@@ -950,8 +1253,8 @@ void print_fine_grained_breakdown(
     auto du = [&](uint64_t b, uint64_t e) { return (e > b) ? static_cast<double>(e - b) / kCpu : 0.0; };
 
     const uint32_t L = run.shape.local_experts();
-    const bool ext_disp = ((run.reserved & 8u) == 0u) && (o.ns >= 2u);
-    const uint32_t sw_workers = ext_disp ? (o.ns - 1u) : o.ns;
+    const bool ext_disp = has_ext_disp(o);
+    const uint32_t sw_workers = sw_worker_count(o);
 
     // 1. Pool W per-expert W1/W2 breakdown across all nw workers
     if (o.nw == 0u) {
@@ -1008,204 +1311,212 @@ void print_fine_grained_breakdown(
     }
 
     // 2. Pool G detailed tile & stall distribution across ng AICs + GmmDispatcher AIV
-    std::printf("\n--- [FINE G] opt=%u %s 32-AIC tile & stall breakdown ---\n", o.gmm_opt, mode_label);
-    static constexpr GmmTraceKind kGKinds[] = {
-        GmmTraceKind::kSharedGmm1Tile, GmmTraceKind::kSharedGmm2Tile,
-        GmmTraceKind::kGmm1Tile, GmmTraceKind::kGmm2Tile,
-        GmmTraceKind::kActReadyWait, GmmTraceKind::kMte2Retire, GmmTraceKind::kFixSync,
-    };
-    static constexpr const char* kGNames[] = {
-        "SharedGMM1", "SharedGMM2", "GMM1", "GMM2", "ActWait", "Mte2Retire", "FixSync",
-    };
-    for (size_t ki = 0u; ki < sizeof(kGKinds) / sizeof(kGKinds[0]); ++ki) {
-        std::vector<double> durs;
-        double sum = 0.0;
-        for (uint32_t aic = 0u; aic < o.ng; ++aic) {
-            const auto& wt = prof.gmm_trace.workers[aic];
-            const uint32_t cnt = std::min<uint32_t>(wt.count, kGmmTraceCapPerWorker);
-            for (uint32_t i = 0u; i < cnt; ++i) {
-                const auto& ev = wt.events[i];
-                if (static_cast<GmmTraceKind>(ev.kind) == kGKinds[ki] && ev.end_cycle >= ev.begin_cycle) {
-                    const double d = du(ev.begin_cycle, ev.end_cycle);
-                    durs.push_back(d);
-                    sum += d;
+    if (o.ng == 0u) {
+        std::printf("\n--- [FINE G] opt=%u %s Pool G disabled (ng=0) ---\n", o.gmm_opt, mode_label);
+    } else {
+        std::printf("\n--- [FINE G] opt=%u %s %u-AIC tile & stall breakdown ---\n", o.gmm_opt, mode_label, o.ng);
+        static constexpr GmmTraceKind kGKinds[] = {
+            GmmTraceKind::kSharedGmm1Tile, GmmTraceKind::kSharedGmm2Tile,
+            GmmTraceKind::kGmm1Tile, GmmTraceKind::kGmm2Tile,
+            GmmTraceKind::kActReadyWait, GmmTraceKind::kMte2Retire, GmmTraceKind::kFixSync,
+        };
+        static constexpr const char* kGNames[] = {
+            "SharedGMM1", "SharedGMM2", "GMM1", "GMM2", "ActWait", "Mte2Retire", "FixSync",
+        };
+        for (size_t ki = 0u; ki < sizeof(kGKinds) / sizeof(kGKinds[0]); ++ki) {
+            std::vector<double> durs;
+            double sum = 0.0;
+            for (uint32_t aic = 0u; aic < o.ng; ++aic) {
+                const auto& wt = prof.gmm_trace.workers[aic];
+                const uint32_t cnt = std::min<uint32_t>(wt.count, kGmmTraceCapPerWorker);
+                for (uint32_t i = 0u; i < cnt; ++i) {
+                    const auto& ev = wt.events[i];
+                    if (static_cast<GmmTraceKind>(ev.kind) == kGKinds[ki] && ev.end_cycle >= ev.begin_cycle) {
+                        const double d = du(ev.begin_cycle, ev.end_cycle);
+                        durs.push_back(d);
+                        sum += d;
+                    }
                 }
             }
+            const double mean = durs.empty() ? 0.0 : (sum / static_cast<double>(durs.size()));
+            std::printf("  %-10s: cnt=%4zu sum/aic=%6.2f us | mean=%5.2f p50=%5.2f max=%5.2f us\n",
+                        kGNames[ki], durs.size(), sum / static_cast<double>(o.ng),
+                        mean, percentile(durs, 0.5), percentile(durs, 1.0));
         }
-        const double mean = durs.empty() ? 0.0 : (sum / static_cast<double>(durs.size()));
-        std::printf("  %-10s: cnt=%4zu sum/aic=%6.2f us | mean=%5.2f p50=%5.2f max=%5.2f us\n",
-                    kGNames[ki], durs.size(), sum / static_cast<double>(o.ng),
-                    mean, percentile(durs, 0.5), percentile(durs, 1.0));
+        double aic_busy_min = 1e30, aic_busy_max = 0.0, aic_busy_sum = 0.0;
+        uint32_t g_ovf = 0u;
+        uint64_t iw1 = 0u, iw2 = 0u, iw12 = 0u, ix = 0u, itail = 0u;
+        for (uint32_t aic = 0u; aic < o.ng; ++aic) {
+            const auto& wt = prof.gmm_trace.workers[aic];
+            if (wt.overflow != 0u) ++g_ovf;
+            const uint32_t cnt = std::min<uint32_t>(wt.count, kGmmTraceCapPerWorker);
+            double busy = 0.0;
+            for (uint32_t i = 0u; i < cnt; ++i) {
+                const auto& ev = wt.events[i];
+                if (ev.end_cycle < ev.begin_cycle) continue;
+                const auto k = static_cast<GmmTraceKind>(ev.kind);
+                if (k == GmmTraceKind::kGmm1Tile || k == GmmTraceKind::kGmm2Tile ||
+                    k == GmmTraceKind::kSharedGmm1Tile || k == GmmTraceKind::kSharedGmm2Tile) {
+                    busy += du(ev.begin_cycle, ev.end_cycle);
+                } else if (k == GmmTraceKind::kIdleWait) {
+                    const uint64_t d = ev.end_cycle - ev.begin_cycle;
+                    switch (static_cast<GmmIdleCause>(ev.slot)) {
+                        case GmmIdleCause::kWaitW1Ready: iw1 += d; break;
+                        case GmmIdleCause::kWaitW2Ready: iw2 += d; break;
+                        case GmmIdleCause::kWaitW1AndW2: iw12 += d; break;
+                        case GmmIdleCause::kWaitXReady: ix += d; break;
+                        case GmmIdleCause::kWaitTailDrain: itail += d; break;
+                        default: break;
+                    }
+                }
+            }
+            aic_busy_min = std::min(aic_busy_min, busy);
+            aic_busy_max = std::max(aic_busy_max, busy);
+            aic_busy_sum += busy;
+        }
+        const double g_peers = (o.ng > 1u) ? static_cast<double>(o.ng - 1u) : 1.0;
+        std::printf("  AIC busy: min=%6.2f mean=%6.2f max=%6.2f us | g_overflow_workers=%u\n",
+                    aic_busy_min, aic_busy_sum / static_cast<double>(o.ng), aic_busy_max, g_ovf);
+        std::printf("  Idle causes (peer AIC mean): wait_W1=%5.2f wait_W2=%5.2f wait_W1+W2=%5.2f wait_X=%5.2f tail=%5.2f us\n",
+                    (iw1 / kCpu) / g_peers, (iw2 / kCpu) / g_peers, (iw12 / kCpu) / g_peers,
+                    (ix / kCpu) / g_peers, (itail / kCpu) / g_peers);
+        struct ColocBucket {
+            uint32_t n = 0u;
+            double busy_sum = 0.0;
+            double busy_min = 1e30;
+            double busy_max = 0.0;
+            double sh1_sum = 0.0;
+            uint32_t sh1_cnt = 0u;
+            double g1_sum = 0.0;
+            uint32_t g1_cnt = 0u;
+            double g2_sum = 0.0;
+            uint32_t g2_cnt = 0u;
+        };
+        ColocBucket coloc[4]{};
+        static constexpr const char* kColocNames[4] = {"2AIV(W+S)", "1AIV(W)", "1AIV(S)", "0AIV"};
+        constexpr uint32_t kPW = static_cast<uint32_t>(PoolId::kW);
+        constexpr uint32_t kPS = static_cast<uint32_t>(PoolId::kS);
+        for (uint32_t aic = 0u; aic < o.ng; ++aic) {
+            CHECK(run.pool_map.aic_pool[aic] == static_cast<uint32_t>(PoolId::kG) &&
+                  run.pool_map.aic_local_id[aic] == aic);
+            const uint32_t p0 = run.pool_map.aiv_pool[2u * aic];
+            const uint32_t p1 = run.pool_map.aiv_pool[2u * aic + 1u];
+            const bool a0 = (p0 != kNone);
+            const bool a1 = (p1 != kNone);
+            uint32_t bkt = 3u;
+            if (a0 && a1) bkt = 0u;
+            else if (a0 || a1) bkt = ((a0 ? p0 : p1) == kPW) ? 1u : (((a0 ? p0 : p1) == kPS) ? 2u : 3u);
+            auto& cb = coloc[bkt];
+            const auto& wt = prof.gmm_trace.workers[aic];
+            const uint32_t cnt = std::min<uint32_t>(wt.count, kGmmTraceCapPerWorker);
+            double busy = 0.0;
+            for (uint32_t i = 0u; i < cnt; ++i) {
+                const auto& ev = wt.events[i];
+                if (ev.end_cycle < ev.begin_cycle) continue;
+                const auto k = static_cast<GmmTraceKind>(ev.kind);
+                const double d = du(ev.begin_cycle, ev.end_cycle);
+                if (k == GmmTraceKind::kSharedGmm1Tile) {
+                    busy += d;
+                    cb.sh1_sum += d;
+                    ++cb.sh1_cnt;
+                } else if (k == GmmTraceKind::kSharedGmm2Tile) {
+                    busy += d;
+                } else if (k == GmmTraceKind::kGmm1Tile) {
+                    busy += d;
+                    cb.g1_sum += d;
+                    ++cb.g1_cnt;
+                } else if (k == GmmTraceKind::kGmm2Tile) {
+                    busy += d;
+                    cb.g2_sum += d;
+                    ++cb.g2_cnt;
+                }
+            }
+            ++cb.n;
+            cb.busy_sum += busy;
+            cb.busy_min = std::min(cb.busy_min, busy);
+            cb.busy_max = std::max(cb.busy_max, busy);
+        }
+        for (int bi = 0; bi < 4; ++bi) {
+            const auto& cb = coloc[bi];
+            if (cb.n == 0u) continue;
+            std::printf("  AIC-coloc %-9s: n=%2u busy=%6.2f (%6.2f..%6.2f) | ShGMM1=%5.2f GMM1=%5.2f GMM2=%5.2f us\n",
+                        kColocNames[bi], cb.n, cb.busy_sum / static_cast<double>(cb.n), cb.busy_min, cb.busy_max,
+                        cb.sh1_cnt ? (cb.sh1_sum / static_cast<double>(cb.sh1_cnt)) : 0.0,
+                        cb.g1_cnt ? (cb.g1_sum / static_cast<double>(cb.g1_cnt)) : 0.0,
+                        cb.g2_cnt ? (cb.g2_sum / static_cast<double>(cb.g2_cnt)) : 0.0);
+        }
+        if (ext_disp) {
+            const auto& de = prof.env[static_cast<uint32_t>(PoolId::kS)][o.ns - 1u];
+            std::printf("  GmmDispatcher AIV (S lid=%u): %.1f -> %.1f us (wall=%.1f us)\n",
+                        o.ns - 1u, ru(de.entry_cycle), ru(de.exit_cycle), du(de.entry_cycle, de.exit_cycle));
+        }
     }
-    double aic_busy_min = 1e30, aic_busy_max = 0.0, aic_busy_sum = 0.0;
-    uint32_t g_ovf = 0u;
-    uint64_t iw1 = 0u, iw2 = 0u, iw12 = 0u, ix = 0u, itail = 0u;
-    for (uint32_t aic = 0u; aic < o.ng; ++aic) {
-        const auto& wt = prof.gmm_trace.workers[aic];
-        if (wt.overflow != 0u) ++g_ovf;
-        const uint32_t cnt = std::min<uint32_t>(wt.count, kGmmTraceCapPerWorker);
-        double busy = 0.0;
-        for (uint32_t i = 0u; i < cnt; ++i) {
-            const auto& ev = wt.events[i];
-            if (ev.end_cycle < ev.begin_cycle) continue;
-            const auto k = static_cast<GmmTraceKind>(ev.kind);
-            if (k == GmmTraceKind::kGmm1Tile || k == GmmTraceKind::kGmm2Tile ||
-                k == GmmTraceKind::kSharedGmm1Tile || k == GmmTraceKind::kSharedGmm2Tile) {
-                busy += du(ev.begin_cycle, ev.end_cycle);
-            } else if (k == GmmTraceKind::kIdleWait) {
-                const uint64_t d = ev.end_cycle - ev.begin_cycle;
-                switch (static_cast<GmmIdleCause>(ev.slot)) {
-                    case GmmIdleCause::kWaitW1Ready: iw1 += d; break;
-                    case GmmIdleCause::kWaitW2Ready: iw2 += d; break;
-                    case GmmIdleCause::kWaitW1AndW2: iw12 += d; break;
-                    case GmmIdleCause::kWaitXReady: ix += d; break;
-                    case GmmIdleCause::kWaitTailDrain: itail += d; break;
+
+    // 3. Pool S true SwiGLU worker stats (strictly lid = 0..sw_workers-1, excluding GmmDispatcher)
+    if (sw_workers == 0u) {
+        std::printf("\n--- [FINE S] opt=%u %s Pool S SwiGLU disabled (sw_workers=0) ---\n", o.gmm_opt, mode_label);
+    } else {
+        std::printf("\n--- [FINE S] opt=%u %s true %u SwiGLU workers (excl. GmmDispatcher) ---\n",
+                    o.gmm_opt, mode_label, sw_workers);
+        uint64_t s_min_en = std::numeric_limits<uint64_t>::max(), s_max_ex = 0u;
+        uint64_t s_first = std::numeric_limits<uint64_t>::max(), s_last = 0u;
+        double s_act_min = 1e30, s_act_max = 0.0, s_act_sum = 0.0;
+        uint64_t sl_min = std::numeric_limits<uint64_t>::max(), sl_max = 0u, sl_sum = 0u;
+        uint32_t s_ovf = 0u;
+        double st_wp = 0.0, st_wg = 0.0, st_ra = 0.0, st_tp = 0.0, st_rp = 0.0, st_ce = 0.0, st_sl = 0.0;
+        for (uint32_t wid = 0u; wid < sw_workers; ++wid) {
+            const auto& e = prof.env[static_cast<uint32_t>(PoolId::kS)][wid];
+            if (e.valid != 0u) {
+                s_min_en = std::min(s_min_en, e.entry_cycle);
+                s_max_ex = std::max(s_max_ex, e.exit_cycle);
+                if (e.first_active_cycle > 0u) s_first = std::min(s_first, e.first_active_cycle);
+                if (e.last_active_cycle > 0u) s_last = std::max(s_last, e.last_active_cycle);
+                const double act = static_cast<double>(e.active_cycles) / kCpu;
+                s_act_min = std::min(s_act_min, act);
+                s_act_max = std::max(s_act_max, act);
+                s_act_sum += act;
+                sl_min = std::min(sl_min, e.work_units);
+                sl_max = std::max(sl_max, e.work_units);
+                sl_sum += e.work_units;
+            }
+            const auto& st = prof.swiglu_trace.workers[wid];
+            if (st.overflow != 0u) ++s_ovf;
+            const uint32_t cnt = std::min<uint32_t>(st.count, sw::kSwigluTraceCapPerWorker);
+            for (uint32_t i = 0u; i < cnt; ++i) {
+                const auto& ev = st.events[i];
+                if (ev.end_cycle < ev.begin_cycle) continue;
+                const double d = du(ev.begin_cycle, ev.end_cycle);
+                switch (static_cast<sw::SwigluTraceKind>(ev.kind)) {
+                    case sw::SwigluTraceKind::kWaitPlan: st_wp += d; break;
+                    case sw::SwigluTraceKind::kWaitGU: st_wg += d; break;
+                    case sw::SwigluTraceKind::kRowAlpha: st_ra += d; break;
+                    case sw::SwigluTraceKind::kTilePipe: st_tp += d; break;
+                    case sw::SwigluTraceKind::kRetirePub: st_rp += d; break;
+                    case sw::SwigluTraceKind::kCheckoutEnd: st_ce += d; break;
+                    case sw::SwigluTraceKind::kSlice: st_sl += d; break;
                     default: break;
                 }
             }
         }
-        aic_busy_min = std::min(aic_busy_min, busy);
-        aic_busy_max = std::max(aic_busy_max, busy);
-        aic_busy_sum += busy;
+        const double s_wall = (s_min_en != std::numeric_limits<uint64_t>::max()) ? du(s_min_en, s_max_ex) : 0.0;
+        const double s_mean = s_act_sum / static_cast<double>(sw_workers);
+        const double s_util = (s_wall > 0.0) ? std::min(100.0, 100.0 * s_mean / s_wall) : 0.0;
+        std::printf("  span: %.1f -> %.1f us (wall=%.1f) | slices_span=%.1f -> %.1f us | "
+                    "active: min=%.1f mean=%.1f max=%.1f us (util=%.1f%%)\n",
+                    s_min_en != std::numeric_limits<uint64_t>::max() ? ru(s_min_en) : 0.0,
+                    s_max_ex ? ru(s_max_ex) : 0.0, s_wall,
+                    s_first != std::numeric_limits<uint64_t>::max() ? ru(s_first) : 0.0,
+                    s_last ? ru(s_last) : 0.0,
+                    s_act_min, s_mean, s_act_max, s_util);
+        std::printf("  slices: total=%llu (per worker [%llu..%llu]) | s_overflow_workers=%u\n",
+                    static_cast<unsigned long long>(sl_sum),
+                    static_cast<unsigned long long>(sl_min == std::numeric_limits<uint64_t>::max() ? 0u : sl_min),
+                    static_cast<unsigned long long>(sl_max), s_ovf);
+        const double dsw = static_cast<double>(sw_workers);
+        std::printf("  stage mean/worker: wait_plan=%.2f wait_gu=%.2f row_alpha=%.2f tile_pipe=%.2f "
+                    "retire_pub=%.2f checkout=%.2f slice_total=%.2f us\n",
+                    st_wp / dsw, st_wg / dsw, st_ra / dsw, st_tp / dsw, st_rp / dsw, st_ce / dsw, st_sl / dsw);
     }
-    const double g_peers = (o.ng > 1u) ? static_cast<double>(o.ng - 1u) : 1.0;
-    std::printf("  AIC busy: min=%6.2f mean=%6.2f max=%6.2f us | g_overflow_workers=%u\n",
-                aic_busy_min, aic_busy_sum / static_cast<double>(o.ng), aic_busy_max, g_ovf);
-    std::printf("  Idle causes (peer AIC mean): wait_W1=%5.2f wait_W2=%5.2f wait_W1+W2=%5.2f wait_X=%5.2f tail=%5.2f us\n",
-                (iw1 / kCpu) / g_peers, (iw2 / kCpu) / g_peers, (iw12 / kCpu) / g_peers,
-                (ix / kCpu) / g_peers, (itail / kCpu) / g_peers);
-    struct ColocBucket {
-        uint32_t n = 0u;
-        double busy_sum = 0.0;
-        double busy_min = 1e30;
-        double busy_max = 0.0;
-        double sh1_sum = 0.0;
-        uint32_t sh1_cnt = 0u;
-        double g1_sum = 0.0;
-        uint32_t g1_cnt = 0u;
-        double g2_sum = 0.0;
-        uint32_t g2_cnt = 0u;
-    };
-    ColocBucket coloc[4]{};
-    static constexpr const char* kColocNames[4] = {"2AIV(W+S)", "1AIV(W)", "1AIV(S)", "0AIV"};
-    constexpr uint32_t kPW = static_cast<uint32_t>(PoolId::kW);
-    constexpr uint32_t kPS = static_cast<uint32_t>(PoolId::kS);
-    for (uint32_t aic = 0u; aic < o.ng; ++aic) {
-        CHECK(run.pool_map.aic_pool[aic] == static_cast<uint32_t>(PoolId::kG) &&
-              run.pool_map.aic_local_id[aic] == aic);
-        const uint32_t p0 = run.pool_map.aiv_pool[2u * aic];
-        const uint32_t p1 = run.pool_map.aiv_pool[2u * aic + 1u];
-        const bool a0 = (p0 != kNone);
-        const bool a1 = (p1 != kNone);
-        uint32_t bkt = 3u;
-        if (a0 && a1) bkt = 0u;
-        else if (a0 || a1) bkt = ((a0 ? p0 : p1) == kPW) ? 1u : (((a0 ? p0 : p1) == kPS) ? 2u : 3u);
-        auto& cb = coloc[bkt];
-        const auto& wt = prof.gmm_trace.workers[aic];
-        const uint32_t cnt = std::min<uint32_t>(wt.count, kGmmTraceCapPerWorker);
-        double busy = 0.0;
-        for (uint32_t i = 0u; i < cnt; ++i) {
-            const auto& ev = wt.events[i];
-            if (ev.end_cycle < ev.begin_cycle) continue;
-            const auto k = static_cast<GmmTraceKind>(ev.kind);
-            const double d = du(ev.begin_cycle, ev.end_cycle);
-            if (k == GmmTraceKind::kSharedGmm1Tile) {
-                busy += d;
-                cb.sh1_sum += d;
-                ++cb.sh1_cnt;
-            } else if (k == GmmTraceKind::kSharedGmm2Tile) {
-                busy += d;
-            } else if (k == GmmTraceKind::kGmm1Tile) {
-                busy += d;
-                cb.g1_sum += d;
-                ++cb.g1_cnt;
-            } else if (k == GmmTraceKind::kGmm2Tile) {
-                busy += d;
-                cb.g2_sum += d;
-                ++cb.g2_cnt;
-            }
-        }
-        ++cb.n;
-        cb.busy_sum += busy;
-        cb.busy_min = std::min(cb.busy_min, busy);
-        cb.busy_max = std::max(cb.busy_max, busy);
-    }
-    for (int bi = 0; bi < 4; ++bi) {
-        const auto& cb = coloc[bi];
-        if (cb.n == 0u) continue;
-        std::printf("  AIC-coloc %-9s: n=%2u busy=%6.2f (%6.2f..%6.2f) | ShGMM1=%5.2f GMM1=%5.2f GMM2=%5.2f us\n",
-                    kColocNames[bi], cb.n, cb.busy_sum / static_cast<double>(cb.n), cb.busy_min, cb.busy_max,
-                    cb.sh1_cnt ? (cb.sh1_sum / static_cast<double>(cb.sh1_cnt)) : 0.0,
-                    cb.g1_cnt ? (cb.g1_sum / static_cast<double>(cb.g1_cnt)) : 0.0,
-                    cb.g2_cnt ? (cb.g2_sum / static_cast<double>(cb.g2_cnt)) : 0.0);
-    }
-    if (ext_disp) {
-        const auto& de = prof.env[static_cast<uint32_t>(PoolId::kS)][o.ns - 1u];
-        std::printf("  GmmDispatcher AIV (S lid=%u): %.1f -> %.1f us (wall=%.1f us)\n",
-                    o.ns - 1u, ru(de.entry_cycle), ru(de.exit_cycle), du(de.entry_cycle, de.exit_cycle));
-    }
-
-    // 3. Pool S true SwiGLU worker stats (strictly lid = 0..sw_workers-1, excluding GmmDispatcher)
-    std::printf("\n--- [FINE S] opt=%u %s true %u SwiGLU workers (excl. GmmDispatcher) ---\n",
-                o.gmm_opt, mode_label, sw_workers);
-    uint64_t s_min_en = std::numeric_limits<uint64_t>::max(), s_max_ex = 0u;
-    uint64_t s_first = std::numeric_limits<uint64_t>::max(), s_last = 0u;
-    double s_act_min = 1e30, s_act_max = 0.0, s_act_sum = 0.0;
-    uint64_t sl_min = std::numeric_limits<uint64_t>::max(), sl_max = 0u, sl_sum = 0u;
-    uint32_t s_ovf = 0u;
-    double st_wp = 0.0, st_wg = 0.0, st_ra = 0.0, st_tp = 0.0, st_rp = 0.0, st_ce = 0.0, st_sl = 0.0;
-    for (uint32_t wid = 0u; wid < sw_workers; ++wid) {
-        const auto& e = prof.env[static_cast<uint32_t>(PoolId::kS)][wid];
-        if (e.valid != 0u) {
-            s_min_en = std::min(s_min_en, e.entry_cycle);
-            s_max_ex = std::max(s_max_ex, e.exit_cycle);
-            if (e.first_active_cycle > 0u) s_first = std::min(s_first, e.first_active_cycle);
-            if (e.last_active_cycle > 0u) s_last = std::max(s_last, e.last_active_cycle);
-            const double act = static_cast<double>(e.active_cycles) / kCpu;
-            s_act_min = std::min(s_act_min, act);
-            s_act_max = std::max(s_act_max, act);
-            s_act_sum += act;
-            sl_min = std::min(sl_min, e.work_units);
-            sl_max = std::max(sl_max, e.work_units);
-            sl_sum += e.work_units;
-        }
-        const auto& st = prof.swiglu_trace.workers[wid];
-        if (st.overflow != 0u) ++s_ovf;
-        const uint32_t cnt = std::min<uint32_t>(st.count, sw::kSwigluTraceCapPerWorker);
-        for (uint32_t i = 0u; i < cnt; ++i) {
-            const auto& ev = st.events[i];
-            if (ev.end_cycle < ev.begin_cycle) continue;
-            const double d = du(ev.begin_cycle, ev.end_cycle);
-            switch (static_cast<sw::SwigluTraceKind>(ev.kind)) {
-                case sw::SwigluTraceKind::kWaitPlan: st_wp += d; break;
-                case sw::SwigluTraceKind::kWaitGU: st_wg += d; break;
-                case sw::SwigluTraceKind::kRowAlpha: st_ra += d; break;
-                case sw::SwigluTraceKind::kTilePipe: st_tp += d; break;
-                case sw::SwigluTraceKind::kRetirePub: st_rp += d; break;
-                case sw::SwigluTraceKind::kCheckoutEnd: st_ce += d; break;
-                case sw::SwigluTraceKind::kSlice: st_sl += d; break;
-                default: break;
-            }
-        }
-    }
-    const double s_wall = (s_min_en != std::numeric_limits<uint64_t>::max()) ? du(s_min_en, s_max_ex) : 0.0;
-    const double s_mean = s_act_sum / static_cast<double>(sw_workers);
-    const double s_util = (s_wall > 0.0) ? std::min(100.0, 100.0 * s_mean / s_wall) : 0.0;
-    std::printf("  span: %.1f -> %.1f us (wall=%.1f) | slices_span=%.1f -> %.1f us | "
-                "active: min=%.1f mean=%.1f max=%.1f us (util=%.1f%%)\n",
-                s_min_en != std::numeric_limits<uint64_t>::max() ? ru(s_min_en) : 0.0,
-                s_max_ex ? ru(s_max_ex) : 0.0, s_wall,
-                s_first != std::numeric_limits<uint64_t>::max() ? ru(s_first) : 0.0,
-                s_last ? ru(s_last) : 0.0,
-                s_act_min, s_mean, s_act_max, s_util);
-    std::printf("  slices: total=%llu (per worker [%llu..%llu]) | s_overflow_workers=%u\n",
-                static_cast<unsigned long long>(sl_sum),
-                static_cast<unsigned long long>(sl_min == std::numeric_limits<uint64_t>::max() ? 0u : sl_min),
-                static_cast<unsigned long long>(sl_max), s_ovf);
-    const double dsw = static_cast<double>(sw_workers);
-    std::printf("  stage mean/worker: wait_plan=%.2f wait_gu=%.2f row_alpha=%.2f tile_pipe=%.2f "
-                "retire_pub=%.2f checkout=%.2f slice_total=%.2f us\n",
-                st_wp / dsw, st_wg / dsw, st_ra / dsw, st_tp / dsw, st_rp / dsw, st_ce / dsw, st_sl / dsw);
     std::fflush(stdout);
 }
 
@@ -1215,11 +1526,13 @@ int main(int argc, char** argv) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     const Options o = parse_args(argc, argv);
 
-    std::printf("=== WGS EP64 TEST pool_map=%s opt=%u tokens=%u E=%u R=%u (L=%u) P=%u F=%u H=%u I=%u B=%u "
-                "cores=(%uG+%uW+%uS) ext_disp=%u warmup=%d iters=%d device=%d ===\n",
-                o.pool_map.c_str(), o.gmm_opt, o.tokens, o.experts, o.ranks, o.experts / o.ranks, o.topk, o.shared,
-                o.hidden, o.intermediate, o.block_slots, o.ng, o.nw, o.ns,
-                static_cast<unsigned>(((o.gmm_opt & 8u) == 0u) && (o.ns >= 2u)),
+    const std::string mod_tag = active_module_tag(o);
+    const uint32_t sw_n = sw_worker_count(o);
+    std::printf("=== WGS EP64 TEST mod=%s pool_map=%s opt=%u tokens=%u E=%u R=%u (L=%u) P=%u F=%u H=%u I=%u B=%u "
+                "cores=(%uG+%uW+%uS) ext_disp=%u sw=%u warmup=%d iters=%d device=%d ===\n",
+                mod_tag.c_str(), o.pool_map.c_str(), o.gmm_opt, o.tokens, o.experts, o.ranks,
+                o.experts / o.ranks, o.topk, o.shared, o.hidden, o.intermediate, o.block_slots,
+                o.ng, o.nw, o.ns, static_cast<unsigned>(has_ext_disp(o)), sw_n,
                 o.warmup, o.iters, o.device);
 
     ACL_CHECK(aclInit(nullptr));
@@ -1247,17 +1560,30 @@ int main(int argc, char** argv) {
 
         if (o.verify != 0) {
             for (uint32_t ep : {1u, 2u}) {
-                ctx.prepare_epoch(ep);
+                ctx.prepare_epoch(ep, o);
                 ctx.upload_epoch(stream);
                 launch_bench(fn_bench, ctx.dev_cfg, stream);
                 ACL_CHECK(aclrtSynchronizeStream(stream));
-                ctx.download_z_and_signals(stream);
-                ctx.verify_completion(ep);
-                verify_all_z(ctx, ep);
+                if (o.ng > 0u) {
+                    ctx.download_z_and_signals(stream);
+                    ctx.verify_completion(ep, o);
+                    verify_all_z(ctx, ep);
+                } else if (o.nw > 0u && sw_n == 0u) {
+                    ctx.download_weights_and_signals(stream);
+                    ctx.verify_completion(ep, o);
+                    verify_all_weights(ctx, ep);
+                } else if (sw_n > 0u) {
+                    ctx.download_x2_sf2_and_signals(stream);
+                    ctx.verify_completion(ep, o);
+                    verify_all_x2_sf2(ctx, ep);
+                } else {
+                    ctx.download_signals(stream);
+                    ctx.verify_completion(ep, o);
+                }
             }
         }
 
-        ctx.prepare_epoch(7u);
+        ctx.prepare_epoch(7u, o);
         ctx.upload_epoch(stream);
         for (bool cold_l2 : {false, true}) {
             std::vector<double> samples;
@@ -1280,11 +1606,11 @@ int main(int argc, char** argv) {
                 if (it >= 0) samples.push_back(static_cast<double>(ms) * 1000.0);
             }
             ctx.download_signals(stream);
-            ctx.verify_completion(7u);
+            ctx.verify_completion(7u, o);
             const double mean = std::accumulate(samples.begin(), samples.end(), 0.0) /
                                 static_cast<double>(samples.size());
-            std::printf("WGS_BENCH pool_map=%s opt=%u mode=%s mean_us=%.2f p50_us=%.2f p95_us=%.2f min_us=%.2f max_us=%.2f\n",
-                        o.pool_map.c_str(), o.gmm_opt, cold_l2 ? "ColdL2" : "HotL2",
+            std::printf("WGS_BENCH mod=%s pool_map=%s opt=%u mode=%s mean_us=%.2f p50_us=%.2f p95_us=%.2f min_us=%.2f max_us=%.2f\n",
+                        mod_tag.c_str(), o.pool_map.c_str(), o.gmm_opt, cold_l2 ? "ColdL2" : "HotL2",
                         mean, percentile(samples, 0.5), percentile(samples, 0.95),
                         percentile(samples, 0.0), percentile(samples, 1.0));
             ACL_CHECK(aclrtDestroyEvent(ev0));
@@ -1294,7 +1620,7 @@ int main(int argc, char** argv) {
     }
     ACL_CHECK(aclrtBinaryUnLoad(bin_bench));
 
-    // Phase 2: Fine-grained hardware-cycle profiling (Cold L2 & Hot L2)
+    // Phase 2: Fine-grained hardware-cycle profiling
     aclrtBinHandle bin_prof = nullptr;
     aclrtFuncHandle fn_prof = nullptr;
     ACL_CHECK(aclrtBinaryLoadFromFile(o.prof_bin.c_str(), nullptr, &bin_prof));
@@ -1303,7 +1629,7 @@ int main(int argc, char** argv) {
         DeviceContext ctx;
         ctx.allocate(o, /*with_timing=*/true);
         ctx.upload_static(stream);
-        ctx.prepare_epoch(9u);
+        ctx.prepare_epoch(9u, o);
         ctx.upload_epoch(stream);
 
         auto h_prof = std::make_unique<full5_profile::Full5ProfileBuffer>();
@@ -1311,7 +1637,12 @@ int main(int argc, char** argv) {
         const uint64_t w_timing_off =
             (1ull + 2ull * static_cast<uint64_t>(o.nw)) * kSignalStrideBytes;
 
-        for (bool cold_l2 : {true, false}) {
+        std::vector<bool> prof_modes;
+        if (o.profile_modes == "cold") prof_modes = {true};
+        else if (o.profile_modes == "hot") prof_modes = {false};
+        else prof_modes = {true, false};
+
+        for (bool cold_l2 : prof_modes) {
             const char* mode = cold_l2 ? "ColdL2" : "HotL2";
             for (int it = 0; it < 5; ++it) {
                 ctx.reset_signals_device(stream);
@@ -1333,7 +1664,7 @@ int main(int argc, char** argv) {
             ACL_CHECK(aclrtCreateEvent(&ev0));
             ACL_CHECK(aclrtCreateEvent(&ev1));
             RunConfig pcfg = ctx.dev_cfg;
-            pcfg.gmm_trace_enabled = 1u;
+            pcfg.gmm_trace_enabled = (o.ng > 0u) ? 1u : 0u;
             ACL_CHECK(aclrtRecordEvent(ev0, stream));
             launch_prof(fn_prof, pcfg, ctx.d_prof, stream);
             ACL_CHECK(aclrtRecordEvent(ev1, stream));
@@ -1345,7 +1676,7 @@ int main(int argc, char** argv) {
             ACL_CHECK(aclrtDestroyEvent(ev1));
 
             ctx.download_signals(stream);
-            ctx.verify_completion(9u);
+            ctx.verify_completion(9u, o);
 
             ACL_CHECK(aclrtMemcpyAsync(h_prof.get(), sizeof(full5_profile::Full5ProfileBuffer),
                                        ctx.d_prof, sizeof(full5_profile::Full5ProfileBuffer),
@@ -1360,26 +1691,25 @@ int main(int argc, char** argv) {
 
             const auto summary = full5_profile::summarize_rank_profile(
                 ctx.host_cfg, *h_prof, w_timings, 9u, acl_us);
-            char label[96];
-            if (o.nw == 0u) {
-                std::snprintf(label, sizeof(label), "GS(nw=0,%s) opt=%u %s",
-                              o.pool_map.c_str(), o.gmm_opt, mode);
-            } else {
-                std::snprintf(label, sizeof(label), "WGS(%s) opt=%u %s",
-                              o.pool_map.c_str(), o.gmm_opt, mode);
+            char label[128];
+            std::string mod_upper = mod_tag;
+            for (char& ch : mod_upper) {
+                if (ch >= 'a' && ch <= 'z') ch = static_cast<char>(ch - 'a' + 'A');
             }
+            std::snprintf(label, sizeof(label), "%s(%s) opt=%u %s",
+                          mod_upper.c_str(), o.pool_map.c_str(), o.gmm_opt, mode);
             full5_profile::print_single_rank_profile(summary, label, stdout);
             print_fine_grained_breakdown(o, ctx.host_cfg, *h_prof, mode);
 
             if (!o.profile_dir.empty()) {
                 std::string pfx;
                 std::string tpfx;
-                if (o.pool_map == "paired") {
-                    pfx = (o.nw == 0u) ? "_gs_nw0_opt" : "_opt";
-                    tpfx = (o.nw == 0u) ? "_gs_nw0_opt" : "_wgs_opt";
+                if (o.pool_map == "paired" && mod_tag == "wgs") {
+                    pfx = "_opt";
+                    tpfx = "_wgs_opt";
                 } else {
                     const std::string tag = sanitize_tag(o.pool_map);
-                    const std::string base = (o.nw == 0u) ? ("_gs_nw0_" + tag + "_opt") : ("_wgs_" + tag + "_opt");
+                    const std::string base = "_" + mod_tag + "_" + tag + "_opt";
                     pfx = base;
                     tpfx = base;
                 }
@@ -1398,6 +1728,7 @@ int main(int argc, char** argv) {
     ACL_CHECK(aclrtDestroyStream(stream));
     ACL_CHECK(aclrtResetDevice(o.device));
     ACL_CHECK(aclFinalize());
-    std::printf("WGS_DONE pool_map=%s opt=%u status=PASS\n", o.pool_map.c_str(), o.gmm_opt);
+    std::printf("WGS_DONE mod=%s pool_map=%s opt=%u status=PASS\n",
+                mod_tag.c_str(), o.pool_map.c_str(), o.gmm_opt);
     return 0;
 }

@@ -168,16 +168,47 @@ def main() -> int:
             return _fail(f"Invalid repo_commit: {repo_commit}")
         ws_user = mw.validate_safe_token(str(params.get("workspace_user", "linzhen")), "workspace user")
         namespace = mw.validate_safe_token(str(params.get("namespace", "tilexr")), "namespace")
-        gmm_opts = [int(x) for x in params.get("gmm_opts", [737, 513])]
-        raw_pms = params.get("pool_maps")
-        if raw_pms is not None:
-            pool_maps = [str(x) for x in raw_pms]
+        valid_pms = {"paired", "1to1-split", "1to1-8w8s-dombal", "1to1-8w8s-sub01", "1to1-interleave"}
+        valid_prof_modes = {"both", "cold", "hot"}
+        raw_cases = params.get("cases")
+        cases: list[dict] = []
+        if raw_cases is not None:
+            for rc in raw_cases:
+                pm = str(rc["pool_map"])
+                ng = int(rc.get("ng", 32))
+                nw = int(rc.get("nw", 16))
+                ns = int(rc.get("ns", 16))
+                opt = int(rc.get("gmm_opt", 737))
+                pmod = str(rc.get("profile_modes", "both"))
+                if pm not in valid_pms:
+                    return _fail(f"Invalid pool_map in case: {pm!r}")
+                if pmod not in valid_prof_modes:
+                    return _fail(f"Invalid profile_modes in case: {pmod!r}")
+                if not (0 <= ng <= 32 and 0 <= nw <= 16 and 0 <= ns <= 16 and (ng + nw + ns) > 0):
+                    return _fail(f"Invalid pool sizes in case: ng={ng}, nw={nw}, ns={ns}")
+                cases.append({"pool_map": pm, "ng": ng, "nw": nw, "ns": ns, "gmm_opt": opt, "profile_modes": pmod})
+            if not cases:
+                return _fail("Empty cases list")
         else:
-            pool_maps = [str(params.get("pool_map", "paired"))]
-        valid_pms = {"paired", "1to1-split", "1to1-interleave"}
-        if not pool_maps or any(pm not in valid_pms for pm in pool_maps):
-            return _fail(f"Invalid pool_maps: {pool_maps!r} (expected subset of {sorted(valid_pms)})")
-        nw = int(params.get("nw", 16))
+            gmm_opts = [int(x) for x in params.get("gmm_opts", [737, 513])]
+            raw_pms = params.get("pool_maps")
+            if raw_pms is not None:
+                pool_maps = [str(x) for x in raw_pms]
+            else:
+                pool_maps = [str(params.get("pool_map", "paired"))]
+            if not pool_maps or any(pm not in valid_pms for pm in pool_maps):
+                return _fail(f"Invalid pool_maps: {pool_maps!r} (expected subset of {sorted(valid_pms)})")
+            nw = int(params.get("nw", 16))
+            ng = int(params.get("ng", 32))
+            ns = int(params.get("ns", 16))
+            pmod = str(params.get("profile_modes", "both"))
+            if pmod not in valid_prof_modes:
+                return _fail(f"Invalid profile_modes: {pmod!r}")
+            if not (0 <= ng <= 32 and 0 <= nw <= 16 and 0 <= ns <= 16 and (ng + nw + ns) > 0):
+                return _fail(f"Invalid pool sizes: ng={ng}, nw={nw}, ns={ns}")
+            for pm in pool_maps:
+                for opt in gmm_opts:
+                    cases.append({"pool_map": pm, "ng": ng, "nw": nw, "ns": ns, "gmm_opt": opt, "profile_modes": pmod})
         report_tag = mw.validate_safe_token(str(params.get("report_tag", "wgs_ep64")), "report tag")
         skip_repo_upload = bool(params.get("skip_repo_upload", False))
         rebuild_kernels = bool(params.get("rebuild_kernels", False))
@@ -248,8 +279,24 @@ print("__MA_JSON__" + json.dumps({{
                               files_only=HARNESS_FILES, timeout=60)
 
         # Step C: compile, verify, benchmark (Hot/Cold L2), and run fine-grained profiling on idle NPU
-        opts_str = " ".join(str(x) for x in gmm_opts)
-        pms_str = " ".join(shlex.quote(pm) for pm in pool_maps)
+        case_cmds = []
+        for idx, c in enumerate(cases):
+            tag = f"{c['pool_map']}_g{c['ng']}w{c['nw']}s{c['ns']}_opt{c['gmm_opt']}"
+            case_cmds.append(
+                f'echo "STAGE=run_{idx}_{tag}" >&2\n'
+                f'"$BUILD/wgs_ep64_host" \\\n'
+                f'  --bench-bin "$BUILD/wgs_ep64_bench.o" \\\n'
+                f'  --prof-bin "$BUILD/wgs_ep64_profiled.o" \\\n'
+                f'  --device "$IDLE_DEV" \\\n'
+                f'  --tokens 1024 --experts 384 --ranks 64 --topk 6 --shared 1 \\\n'
+                f'  --hidden 5120 --intermediate 2304 --block-slots 76 \\\n'
+                f'  --ng {c["ng"]} --nw {c["nw"]} --ns {c["ns"]} \\\n'
+                f'  --pool-map {shlex.quote(c["pool_map"])} --gmm-opt {c["gmm_opt"]} \\\n'
+                f'  --profile-modes {shlex.quote(c["profile_modes"])} \\\n'
+                f'  --warmup 10 --iters 30 --verify 1 \\\n'
+                f'  --profile-dir "$RESULTS" >> "$REPORT"'
+            )
+        cases_bash = "\n".join(case_cmds)
         repo_q = shlex.quote(paths["repo_dest"])
         build_q = shlex.quote(paths["build_dir"])
         res_q = shlex.quote(paths["results_dir"])
@@ -280,7 +327,7 @@ fi
 REPORT="$RESULTS/{report_tag}_{short_sha}_report.txt"
 : > "$REPORT"
 test -f "$REPO/deep_gemm/include/deep_gemm/megamoe_pooled/common.hpp"
-echo "HOST=$(hostname) DEVICE=$IDLE_DEV CANN=$ASCEND_HOME_PATH COMMIT={repo_commit} NW={nw} POOL_MAPS={pms_str}" >> "$REPORT"
+echo "HOST=$(hostname) DEVICE=$IDLE_DEV CANN=$ASCEND_HOME_PATH COMMIT={repo_commit} CASES={len(cases)}" >> "$REPORT"
 echo "REPO=$REPO BUILD=$BUILD RESULTS=$RESULTS" >> "$REPORT"
 
 if [ "{1 if rebuild_kernels else 0}" = "1" ] || [ ! -f "$BUILD/wgs_ep64_bench.o" ]; then
@@ -323,20 +370,7 @@ g++ -std=c++20 -O2 -Wall -Wextra -Werror \
   -o "$BUILD/wgs_ep64_host"
 
 echo "STAGE=run_tests" >&2
-for pm in {pms_str}; do
-  for opt in {opts_str}; do
-    echo "STAGE=run_${{pm}}_opt_${{opt}}" >&2
-    "$BUILD/wgs_ep64_host" \
-      --bench-bin "$BUILD/wgs_ep64_bench.o" \
-      --prof-bin "$BUILD/wgs_ep64_profiled.o" \
-      --device "$IDLE_DEV" \
-      --tokens 1024 --experts 384 --ranks 64 --topk 6 --shared 1 \
-      --hidden 5120 --intermediate 2304 --block-slots 76 \
-      --ng 32 --nw {nw} --ns 16 --pool-map "$pm" --gmm-opt "$opt" \
-      --warmup 10 --iters 30 --verify 1 \
-      --profile-dir "$RESULTS" >> "$REPORT"
-  done
-done
+{cases_bash}
 
 echo "=== SAVED ARTIFACTS ===" >> "$REPORT"
 ls -lh "$RESULTS" >> "$REPORT"
