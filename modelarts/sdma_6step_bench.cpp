@@ -156,7 +156,20 @@ __aicore__ inline uint64_t RunSinglePacket(
                 return 4ULL;
             }
             if (trPtr != nullptr) {
-                traceBase[baseIdx + p] = localTr;
+                __gm__ TileXR::SDMASubmitTrace* dstTr = traceBase + baseIdx + p;
+                dstTr->prepareBegin = localTr.prepareBegin;
+                dstTr->prepareEnd = localTr.prepareEnd;
+                dstTr->cacheCleanBegin = localTr.cacheCleanBegin;
+                dstTr->cacheCleanEnd = localTr.cacheCleanEnd;
+                dstTr->dsbBegin = localTr.dsbBegin;
+                dstTr->dsbEnd = localTr.dsbEnd;
+                dstTr->doorbellBegin = localTr.doorbellBegin;
+                dstTr->doorbellEnd = localTr.doorbellEnd;
+                dstTr->head = localTr.head;
+                dstTr->tail = localTr.tail;
+                dstTr->newTail = localTr.newTail;
+                dstTr->depth = localTr.depth;
+                dstTr->generation = localTr.generation;
             }
             if (!TileXR::detail::A5SdmaWaitEvent(workspaceGM, ev, ch)) {
                 return 5ULL;
