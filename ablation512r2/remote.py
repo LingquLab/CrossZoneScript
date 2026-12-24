@@ -298,10 +298,18 @@ def main(config,assets):
                 lines=f.read_text(errors='replace').splitlines()
                 errors=[s for s in lines if re.search('error:|fatal|undefined reference|cannot find|FAILED|STOP',s,re.I)]
                 if errors:logs.append(dict(name=f.name,errors=errors[:6]))
+        stop=load(P/'STOP_FAILURE.json') if (P/'STOP_FAILURE.json').exists() else None
+        receipts=sorted(P.glob('m*.exit.json'),key=lambda f:f.stat().st_mtime)
+        last=receipts[-1].name[:-len('.exit.json')] if receipts else ''
+        wanted=stop.get('case',last) if stop else last
+        chosen=[f for f in sorted(P.iterdir()) if f.is_file() and
+            (f.name.startswith(wanted+'.') if wanted else not f.name.startswith('m'))] if P.exists() else []
         print(json.dumps(dict(read_only=True,live=live(),directory_exists=P.exists(),logs=logs,
             failures=[load(f) for f in sorted(P.glob('FAILURE-*.json'))][-2:],
-            stop=load(P/'STOP_FAILURE.json') if (P/'STOP_FAILURE.json').exists() else None,
-            files=[dict(name=f.name,bytes=f.stat().st_size) for f in sorted(P.iterdir()) if f.is_file()] if P.exists() else [])),flush=True)
+            stop=stop,benchmark_commands=len(list(P.glob('m*.command.json'))),validated_cases=len(list(P.glob('m*.validated.json'))),
+            latest_case=wanted,latest_receipt=load(receipts[-1]) if receipts else None,
+            latest_result=load(P/(wanted+'.result.json')) if (P/(wanted+'.result.json')).exists() else None,
+            files=[dict(name=f.name,bytes=f.stat().st_size) for f in chosen])),flush=True)
         return
     assert load(PROFILE/'FINAL_PROFILING_RESULTS.json')['complete']
     assert sha(PROFILE/'FINAL_PROFILING_RESULTS.json')=='959b91156c0dc8f10faae2509b702bab18778c5ccd8e0dcb35a5179ed5a6286b'
