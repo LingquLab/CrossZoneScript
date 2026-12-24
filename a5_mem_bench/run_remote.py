@@ -54,6 +54,8 @@ def ssh_base(ssh_bin, kf):
         ssh_bin,
         "-o", "BatchMode=yes",
         "-o", "ConnectTimeout=10",
+        "-o", "ServerAliveInterval=15",
+        "-o", "ServerAliveCountMax=30",
         "-o", "StrictHostKeyChecking=no",
         "-o", "UserKnownHostsFile=/dev/null",
         "-i", str(kf),
@@ -90,6 +92,7 @@ if pref:
 def ssh_w(ip, pt, cmd, t=120):
     return subprocess.run(
         ['ssh', '-n', '-p', str(pt), '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=6',
+         '-o', 'ServerAliveInterval=15', '-o', 'ServerAliveCountMax=30',
          '-o', 'StrictHostKeyChecking=no', '-o', 'UserKnownHostsFile=/dev/null',
          f'root@{{ip}}', cmd],
         capture_output=True, text=True, timeout=t, env=env
@@ -205,14 +208,41 @@ with open(sh_path, 'w', encoding='utf-8') as f:
 os.chmod(sh_path, 0o755)
 
 run_cmd = f"env -u BASH_ENV TARGET_ACTION={{shlex.quote(action)}} EXTRA_ARGS={{shlex.quote(extra)}} bash {{shlex.quote(sh_path)}}"
-res = ssh_w(ip, pt, run_cmd, {max(60, timeout - 30)})
+# Run with periodic keepalive heartbeat to prevent ModelArts gateway idle reset
+p_run = subprocess.Popen(
+    ['ssh', '-n', '-p', str(pt), '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=6',
+     '-o', 'ServerAliveInterval=15', '-o', 'ServerAliveCountMax=30',
+     '-o', 'StrictHostKeyChecking=no', '-o', 'UserKnownHostsFile=/dev/null',
+     f'root@{{ip}}', run_cmd],
+    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env
+)
+import time as _time
+_deadline = _time.monotonic() + {max(60, timeout - 30)}
+_out_chunks = []
+_err_chunks = []
+while True:
+    try:
+        so, se = p_run.communicate(timeout=15)
+        _out_chunks.append(so)
+        _err_chunks.append(se)
+        break
+    except subprocess.TimeoutExpired:
+        print('__HB__', flush=True)
+        if _time.monotonic() >= _deadline:
+            p_run.kill()
+            so, se = p_run.communicate()
+            _out_chunks.append(so)
+            _err_chunks.append(se + '\\nTIMED_OUT')
+            break
+_stdout_all = ''.join(_out_chunks)
+_stderr_all = ''.join(_err_chunks)
 post_ok, _, post_utils, post_nc = is_idle(chosen)
 print('__DONE__' + json.dumps({{
     'worker': nm, 'ip': ip, 'port': pt,
-    'rc': res.returncode,
+    'rc': p_run.returncode,
     'post_idle_ok': post_ok, 'post_none_cnt': post_nc,
-    'stdout': res.stdout[-50000:],
-    'stderr': res.stderr[-4000:],
+    'stdout': _stdout_all[-50000:],
+    'stderr': _stderr_all[-4000:],
 }}, ensure_ascii=False))
 """
     p = subprocess.run(
