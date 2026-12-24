@@ -346,6 +346,12 @@ def wait_finalize():
         calibration={k:final['calibration'][k] for k in ('empirical_ns_per_tick','event_intercept_ns','r_squared','fit_residual_ns')},
         old_failed_directory_untouched=True,old_main_elf_sha256=sha(OLD/'kernel.bin'),live=[],
         A3_scope=final['A3_scope'],M2_build_scope=final['M2_build_scope'])
+    binary_audit=P/'OFFLINE_BINARY_AUDIT.json'
+    if binary_audit.exists():
+        b=load(binary_audit)
+        audit['binary_review']=dict(sha256=sha(binary_audit),disassembly_sha256=b['disassembly_sha256'],
+            retained_function_count=b['retained_function_count'],separate_B0_A2_bodies=b['separate_B0_A2_bodies'],
+            compiler_equivalence_not_claimed=True,stack_flags=b['stack_flags'])
     save(P/'FINAL_ABLATION_AUDIT.json',audit)
     files={str(f.relative_to(P)):sha(f) for f in sorted(P.rglob('*')) if f.is_file() and f.name!='FINAL_ABLATION_SEALED_PROVENANCE.json'}
     save(P/'FINAL_ABLATION_SEALED_PROVENANCE.json',dict(artifacts=files,
@@ -368,6 +374,9 @@ def main(config,assets):
     os.environ['LD_LIBRARY_PATH']=str(CANN/'aarch64-linux/lib64')+':/usr/local/Ascend/driver/lib64/driver:'+os.environ.get('LD_LIBRARY_PATH','')
     os.environ['PATH']=str(CANN/'bin')+':'+str(CANN/'tools/bisheng_compiler/bin')+':'+os.environ.get('PATH','')
     phase=config['phase']
+    if phase=='review_finalize':
+        assert not live()
+        offline_audit(detail=True);wait_finalize();return
     if phase=='wait_finalize':wait_finalize();return
     if phase=='analyze_failure':analyze_failure();return
     if config.get('offline_audit'):offline_audit(config.get('disassembly_detail',False))
