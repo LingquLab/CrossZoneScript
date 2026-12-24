@@ -216,7 +216,11 @@ def validate(tag, cfg, diag, rep, ns, report, mode):
 def execute(stage):
     assert socket.gethostname()=='notebook-33892208-cbd5-4420-bc87-7701f7e87bdb'
     lock=(P/'run.lock').open('a+');fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
-    assert not (P/'STOP_FAILURE.json').exists(),'Failure latched; inspect before continuing'
+    if (P/'STOP_FAILURE.json').exists():
+        stop=json.loads((P/'STOP_FAILURE.json').read_text())
+        recovery=json.loads((P/'TRANSPORT_RECOVERY.json').read_text()) if (P/'TRANSPORT_RECOVERY.json').exists() else {}
+        assert stop.get('error')=='BrokenPipeError: [Errno 32] Broken pipe' and recovery.get('stop_sha256')==sha(P/'STOP_FAILURE.json'), 'Failure latched; inspect before continuing'
+        assert recovery.get('all_existing_launches_revalidated') is True
     proof()
     if stage=='CAL':calibrate();return
     assert stage=='MATRIX'

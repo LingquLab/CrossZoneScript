@@ -9,6 +9,7 @@ import shlex
 import shutil
 import socket
 import subprocess
+import struct
 import sys
 import time
 import traceback
@@ -225,6 +226,40 @@ def main(config,assets):
     assert load(PROFILE/'FINAL_PROFILING_RESULTS.json')['complete']
     assert sha(PROFILE/'FINAL_PROFILING_RESULTS.json')=='959b91156c0dc8f10faae2509b702bab18778c5ccd8e0dcb35a5179ed5a6286b'
     assert not live(),'Profiling/application still running; no overlap allowed'
+    if phase=='recover_transport':
+        stop=load(P/'STOP_FAILURE.json');assert stop==dict(error='BrokenPipeError: [Errno 32] Broken pipe',stage='CAL',later_cases_stopped=True)
+        assert not (P/'TRANSPORT_RECOVERY.json').exists()
+        provenance=load(P/'execution-provenance.json')
+        assert all(sha(P/n)==h for n,h in provenance['files'].items())
+        assert not list(P.glob('m*.command.json'))
+        launches=[]
+        for f in sorted(P.glob('clock-t*.command.json')):
+            tag=f.name[:-len('.command.json')];receipt=P/(tag+'.exit.json')
+            assert receipt.exists() and load(receipt)['exit_code']==0
+            a=load(P/(tag+'.result.json'));raw=(P/(tag+'.clock.raw')).read_bytes()
+            assert len(raw)==64 and raw[32:]==b'\xff'*32
+            start,end,target,status=struct.unpack('<4Q',raw[:32])
+            assert 0<start<end and status==0 and target==a['target_ticks'] and end-start==a['raw_ticks']>=target
+            assert a['correct'] is True and a['event_ms']>0
+            launches.append(dict(case=tag,receipt_sha256=sha(receipt),raw_sha256=sha(P/(tag+'.clock.raw'))))
+        assert len(launches)==5 and not (P/'clock-t64000000-r2.command.json').exists()
+        binaries={n:sha(P/n) for n in ('host','kernel.bin','warm.bin')}
+        shutil.copy2(P/'runner.py',P/'runner.before-transport-recovery.py')
+        shutil.copy2(P/'STOP_FAILURE.json',P/'STOP_FAILURE.transport.json')
+        shutil.copy2(P/'execution-provenance.json',P/'execution-provenance.before-transport-recovery.json')
+        (P/'runner.py').write_bytes(base64.b64decode(assets['runner.py']['data']))
+        recovery=dict(stop_sha256=sha(P/'STOP_FAILURE.json'),all_existing_launches_revalidated=True,
+            completed_calibration_launches=launches,binaries_unchanged=binaries,
+            correction='Capture runner stdout/stderr to retained files; only resume unlaunched calibration target')
+        save(P/'TRANSPORT_RECOVERY.json',recovery)
+        manifest=load(P/'input-manifest.json');manifest['runner.py']=sha(P/'runner.py');save(P/'input-manifest.json',manifest)
+        for n in ('runner.py','runner.before-transport-recovery.py','STOP_FAILURE.transport.json','TRANSPORT_RECOVERY.json','execution-provenance.before-transport-recovery.json'):
+            provenance['files'][n]=sha(P/n)
+        save(P/'execution-provenance.json',provenance)
+        assert all(sha(P/n)==h for n,h in binaries.items())
+        print(json.dumps(dict(transport_recovered=True,existing_successful_calibrations=len(launches),
+            no_device_work_launched=True,binaries_unchanged=binaries)),flush=True)
+        return
     if phase=='finalize_prepare':
         assert P.exists() and not (P/'execution-provenance.json').exists()
         assert not list(P.glob('clock-t*.command.json')) and not list(P.glob('m*.command.json'))
@@ -268,7 +303,13 @@ def main(config,assets):
         if config.get('wait') and (P/'wait-state.json').exists():
             deadline=load(P/'wait-state.json')['next_check_epoch'];assert deadline-time.time()<=305
             while time.time()<deadline:time.sleep(min(30,max(0,deadline-time.time())))
-        r=subprocess.run([sys.executable,'-B',str(P/'runner.py'),phase],cwd=P,timeout=900)
+        log=P/('runner-'+phase+'-'+str(time.time_ns())+'.log')
+        with log.open('w') as output:
+            r=subprocess.run([sys.executable,'-B',str(P/'runner.py'),phase],cwd=P,stdout=output,stderr=subprocess.STDOUT,timeout=900)
+        save(pathlib.Path(str(log)+'.receipt.json'),dict(exit_code=r.returncode,log_sha256=sha(log)))
+        lines=log.read_text(errors='replace').splitlines()
+        selected=[s for s in lines if any(k in s for k in ('calibration_complete','case_complete','ablation_complete','WAITING_','STOP_FAILURE'))]
+        print(json.dumps(dict(runner_log=log.name,exit_code=r.returncode,results=selected[-45:])),flush=True)
         assert r.returncode==0,'Runner failed; later steps stopped'
         completed=P/('CLOCK_CALIBRATION.json' if phase=='CAL' else 'FINAL_ABLATION_RESULTS.json')
         if completed.exists():return

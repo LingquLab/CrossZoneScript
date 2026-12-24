@@ -31,3 +31,8 @@ Compiler dependency files retain `../` for sibling benchmark includes. Resolve
 dependency paths before comparing them with frozen inputs. A post-build audit
 failure must reuse successful build receipts and unchanged binaries; it does
 not authorize recompilation or a device launch.
+
+Capture long-lived runner stdout/stderr into retained remote files. If a pipe
+breaks between gated launches, preserve its stop record and prove every prior
+launch has a successful receipt and valid raw output before authorizing only
+the missing launch; never infer device failure or replay completed samples.
