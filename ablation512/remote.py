@@ -1,0 +1,195 @@
+"""Independent ablation build, provenance, serialized device execution and recovery."""
+import base64
+import hashlib
+import json
+import os
+import pathlib
+import re
+import shutil
+import socket
+import subprocess
+import sys
+import time
+import traceback
+
+ROOT=pathlib.Path('/home/ma-user/work/h30059441/runs/a5-sdma-smallpacket-20261221')
+P=ROOT/'ablation-512b-31537-6f215dc4'
+PROFILE=ROOT/'msprof-512b-20261224/P1-31537'
+CANN=pathlib.Path('/usr/local/Ascend/cann-9.2.T550')
+MANIFEST='tests/sdma/benchmark/issue32_ablation/SHA256SUMS'
+MANIFEST_SHA='6e11e484fdc873be3bccf17172d5e7cc6843a757be6686bcc81de5c2ae172e1d'
+
+
+def sha(p):return hashlib.sha256(p.read_bytes()).hexdigest()
+def load(p):return json.loads(p.read_text())
+def save(p,a):p.write_text(json.dumps(a,indent=2,ensure_ascii=True)+'\n')
+
+
+def live():
+    rows=[]
+    for proc in pathlib.Path('/proc').iterdir():
+        if not proc.name.isdigit():continue
+        try:
+            cmd=(proc/'cmdline').read_bytes().decode(errors='replace').replace('\0',' ')
+            cwd=(proc/'cwd').resolve()
+            owned=any(cwd==d or d in cwd.parents for d in (P,PROFILE))
+            if owned and ('msprof' in cmd or '/host ' in cmd or 'runner.py' in cmd):rows.append(dict(pid=int(proc.name),command=cmd[:200]))
+        except OSError:pass
+    return rows
+
+
+def failure(config):
+    a=dict(phase=config['phase'],error=traceback.format_exc(limit=4),later_steps_stopped=True)
+    if P.exists():save(P/('FAILURE-'+str(time.time_ns())+'.json'),a)
+    print(json.dumps(a,ensure_ascii=True),flush=True)
+
+
+def gate(assets):
+    ns={};exec(compile(base64.b64decode(assets['gate.py']['data']),'gate.py','exec'),ns)
+    r=subprocess.run(['npu-smi','info'],capture_output=True,timeout=25)
+    g=ns['inventory'](r.stdout.decode(errors='replace'),r.returncode)
+    # Keep pre-build evidence in a separate sibling file so the build directory
+    # is created only after the idle gate succeeds.
+    name=ROOT/('ablation-512b-build-gate-%d'%time.time_ns())
+    pathlib.Path(str(name)+'.stdout.log').write_bytes(r.stdout)
+    pathlib.Path(str(name)+'.stderr.log').write_bytes(r.stderr)
+    g.update(stdout_sha256=hashlib.sha256(r.stdout).hexdigest(),stderr_sha256=hashlib.sha256(r.stderr).hexdigest(),
+        queried_epoch=time.time(),port=31537,device=1)
+    save(pathlib.Path(str(name)+'.json'),g)
+    print(json.dumps(dict(gate_snapshot=str(name)+'.json',selected_state=g['selected_state'],
+        idle_devices=g['idle_devices'],process_counts=[len(x['processes']) for x in g['cards']])),flush=True)
+    if g['selected_state']!='idle':
+        wait=ROOT/'ablation-512b-build-wait.json'
+        save(wait,dict(next_check_epoch=time.time()+300,no_compile_or_device_work_launched=True))
+        return None
+    return str(name)+'.json'
+
+
+def command(label,argv,timeout=180):
+    path=P/(label+'.log');assert not path.exists(),'Preserve prior build outputs before recovery'
+    with path.open('w') as f:r=subprocess.run(argv,cwd=P,stdout=f,stderr=subprocess.STDOUT,timeout=timeout)
+    save(P/(label+'.receipt.json'),dict(argv=argv,exit_code=r.returncode,log_sha256=sha(path)))
+    print(json.dumps(dict(build_step=label,exit_code=r.returncode)),flush=True)
+    if r.returncode:
+        lines=path.read_text(errors='replace').splitlines()
+        selected=[s for s in lines if re.search('error:|fatal|undefined reference|cannot find|unknown argument',s,re.I)]
+        print(json.dumps(dict(bounded_errors=(selected or lines[-6:])[:6])),flush=True)
+        raise RuntimeError('Build step failed: '+label)
+
+
+def build():
+    old=ROOT/'batch-sweep-200k'
+    original=dict((label,[v.replace(str(old),str(P)) for v in argv]) for label,argv in load(old/'BUILD_COMMANDS.json'))
+    includes=[v for v in original['kernel-build'] if v.startswith('-I')]
+    flags=[original['kernel-build'][0],'-xcce','--cce-aicore-only','--cce-aicore-arch=dav-c310-vec',
+        '-DCATLASS_ARCH=3510','-O2','-std=gnu++17','-mllvm','-cce-aicore-stack-size=0x8000',
+        '-mllvm','-cce-aicore-function-stack-size=0x8000','-mllvm','-cce-aicore-dcci-insert-for-scalar=false',
+        '-DTILEXR_HAVE_PTO_SDMA=1','-I'+str(P/'include'),*includes]
+    commands=[]
+    for stem,source in (('kernel','tests/sdma/benchmark/issue32_ablation/kernel.cpp'),
+        ('warm','tests/sdma/benchmark/issue32_ablation/warm.cpp'),('clock','clock.cpp')):
+        commands.append((stem+'-build',flags+['-MMD','-MF',str(P/(stem+'.d')),'-c',str(P/source),'-o',str(P/(stem+'.o'))]))
+    for stem in ('kernel','warm'):
+        argv=[v.replace(str(P/'kernel.o'),str(P/(stem+'.o'))).replace(str(P/'kernel.bin'),str(P/(stem+'.bin')))
+              for v in original['kernel-link']]
+        if stem=='kernel':argv.insert(argv.index(str(P/'kernel.o'))+1,str(P/'clock.o'))
+        commands.append((stem+'-link',argv))
+    host=original['host-build']
+    host[1:1]=['-I'+str(P/'include'),'-I'+str(P/'tests/sdma/benchmark')]
+    # Keep the supported original Host link/backend flags, explicitly use C++14.
+    host=[v for v in host if not v.startswith('-std=')];host.insert(1,'-std=c++14')
+    commands.append(('host-build',host))
+    save(P/'BUILD_COMMANDS.json',commands)
+    for label,argv in commands:command(label,argv)
+    for stem,names in (('kernel',('ablation_main','ablation_prepare','issue32_clock')),('warm',('ablation_warm',))):
+        r=subprocess.run(['readelf','-Ws',str(P/(stem+'.bin'))],capture_output=True,text=True,check=True)
+        (P/(stem+'-symbols.log')).write_text(r.stdout)
+        assert all(re.search(r'\b'+name+r'\b',r.stdout) for name in names)
+    deps=(P/'kernel.d').read_text();warmdeps=(P/'warm.d').read_text()
+    for name in ('tests/sdma/benchmark/issue32_ablation/ablation.h','tests/sdma/benchmark/issue32/contract.h',
+        'include/tilexr/comm/sdma/device/batch.h','include/tilexr/comm/sdma/device/a5.h'):
+        assert str(P/name) in deps,name
+    assert str(P/'include/tilexr/comm/sdma/device/api.h') in warmdeps
+    r=subprocess.run(['ldd',str(P/'host')],capture_output=True,text=True,check=True)
+    lddtext=r.stdout
+    (P/'build-ldd.log').write_text(r.stdout+r.stderr)
+    assert 'not found' not in r.stdout and '/devlib/' not in r.stdout
+    assert '/usr/local/Ascend/driver/lib64/driver/libascend_hal.so' in r.stdout
+    # Preserve complete tool disassembly for comparison of instantiated B0/A2 paths.
+    disassembly=None
+    for tool in (CANN/'tools/bisheng_compiler/bin/llvm-objdump',CANN/'compiler/ccec_compiler/bin/llvm-objdump'):
+        if tool.is_file():
+            r=subprocess.run([str(tool),'-d','--demangle',str(P/'kernel.bin')],capture_output=True,text=True,timeout=60)
+            (P/'kernel-disassembly.log').write_text(r.stdout+r.stderr)
+            if r.returncode==0:disassembly=str(tool);break
+    if not disassembly:
+        tool=shutil.which('llvm-objdump')
+        assert tool,'Required A2/B0 disassembler is unavailable'
+        command('kernel-disassembly',[tool,'-d','--demangle',str(P/'kernel.bin')],60);disassembly=tool
+    external={str(old/'BUILD_COMMANDS.json'):sha(old/'BUILD_COMMANDS.json')}
+    for arg in host:
+        candidate=pathlib.Path(arg)
+        if candidate.is_absolute() and candidate.is_file() and P not in candidate.parents:external[str(candidate)]=sha(candidate)
+    source=pathlib.Path('/home/ma-user/work/h30059441/code/a5-sdma-3e5db351')
+    for name in ('src/comm/sdma/tilexr_sdma_a5_backend.h','src/comm/sdma/tilexr_sdma_a5_cleanup.h'):
+        external[str(source/name)]=sha(source/name)
+    for line in lddtext.splitlines():
+        if '=>' in line:
+            candidate=pathlib.Path(line.split('=>',1)[1].split()[0])
+            if candidate.is_file():external[str(candidate.resolve())]=sha(candidate.resolve())
+    files=set(load(P/'input-manifest.json'))|{'host','kernel.bin','warm.bin','BUILD_COMMANDS.json','PLAN.json'}
+    save(P/'execution-provenance.json',dict(files={n:sha(P/n) for n in sorted(files)},external_inputs=external,
+        port=31537,device=1,hostname=socket.gethostname(),main_abi_bytes=56,mode_offset=52,prepare_abi_bytes=32,
+        disassembler=disassembly,profiling_completed_sha256=sha(PROFILE/'FINAL_PROFILING_RESULTS.json')))
+    print(json.dumps(dict(build_complete=True,no_device_work_launched=True,
+        artifact_sha256={n:sha(P/n) for n in ('host','kernel.bin','warm.bin')},archive_directory=str(P))),flush=True)
+
+
+def main(config,assets):
+    assert config['port']==31537 and socket.gethostname()=='notebook-33892208-cbd5-4420-bc87-7701f7e87bdb'
+    os.environ['LD_LIBRARY_PATH']=str(CANN/'aarch64-linux/lib64')+':/usr/local/Ascend/driver/lib64/driver:'+os.environ.get('LD_LIBRARY_PATH','')
+    os.environ['PATH']=str(CANN/'bin')+':'+str(CANN/'tools/bisheng_compiler/bin')+':'+os.environ.get('PATH','')
+    phase=config['phase']
+    if phase=='inspect':
+        logs=[]
+        if P.exists():
+            for f in sorted(P.glob('*.log')):
+                lines=f.read_text(errors='replace').splitlines()
+                errors=[s for s in lines if re.search('error:|fatal|undefined reference|cannot find|FAILED|STOP',s,re.I)]
+                if errors:logs.append(dict(name=f.name,errors=errors[:6]))
+        print(json.dumps(dict(read_only=True,live=live(),directory_exists=P.exists(),logs=logs,
+            failures=[load(f) for f in sorted(P.glob('FAILURE-*.json'))][-2:],
+            stop=load(P/'STOP_FAILURE.json') if (P/'STOP_FAILURE.json').exists() else None,
+            files=[dict(name=f.name,bytes=f.stat().st_size) for f in sorted(P.iterdir()) if f.is_file()] if P.exists() else [])),flush=True)
+        return
+    assert load(PROFILE/'FINAL_PROFILING_RESULTS.json')['complete']
+    assert sha(PROFILE/'FINAL_PROFILING_RESULTS.json')=='959b91156c0dc8f10faae2509b702bab18778c5ccd8e0dcb35a5179ed5a6286b'
+    assert not live(),'Profiling/application still running; no overlap allowed'
+    if phase=='prepare':
+        assert not P.exists(),'Existing directory: inspect build effects before recovery'
+        wait=ROOT/'ablation-512b-build-wait.json'
+        if config.get('wait') and wait.exists():
+            deadline=load(wait)['next_check_epoch'];assert deadline-time.time()<=305
+            while time.time()<deadline:time.sleep(min(30,max(0,deadline-time.time())))
+        snapshot=gate(assets)
+        if snapshot is None:return
+        P.mkdir()
+        for name,item in assets.items():
+            rel=pathlib.PurePosixPath(name);assert not rel.is_absolute() and '..' not in rel.parts
+            data=base64.b64decode(item['data']);assert hashlib.sha256(data).hexdigest()==item['sha256']
+            f=P/name;f.parent.mkdir(parents=True,exist_ok=True);f.write_bytes(data)
+        assert sha(P/MANIFEST)==MANIFEST_SHA
+        command('frozen-manifest-check',['sha256sum','-c',MANIFEST])
+        save(P/'input-manifest.json',{n:item['sha256'] for n,item in assets.items()})
+        save(P/'PLAN.json',dict(configurations=10,unique_cases=40,diag_pair_order=[[0,1],[1,0]],
+            repetition2_reverses_configuration_order=True,device=1,port=31537,bytes=512,channels=32,
+            warm_workers=1,warm_pages=True,prepare_workers=32,arena_bytes=3313664,main_abi_bytes=56,
+            same_binary_B0_remeasured=True,no_production_edits=True,sro_dro_unchanged=True,
+            no_ablation_device_launch_before_msprof_complete=True,prebuild_gate=snapshot))
+        build();return
+    assert phase in ('CAL','MATRIX') and P.exists()
+    if config.get('wait') and (P/'wait-state.json').exists():
+        deadline=load(P/'wait-state.json')['next_check_epoch'];assert deadline-time.time()<=305
+        while time.time()<deadline:time.sleep(min(30,max(0,deadline-time.time())))
+    r=subprocess.run([sys.executable,'-B',str(P/'runner.py'),phase],cwd=P,timeout=900)
+    assert r.returncode==0,'Runner failed; later steps stopped'

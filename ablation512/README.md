@@ -1,0 +1,28 @@
+# Independent 512 B SQE ablation runner
+
+The delivered 19-file SHA256 manifest is immutable. Preserve the original
+benchmark sibling directories; adapt only the separate Host and orchestration.
+Compile warm.cpp as its own AIV ELF and kernel.cpp plus the unchanged clock
+calibrator as a second ELF. The main ABI is 56 bytes with mode at offset 52.
+
+Require sealed completion of the profiling phase and a fresh card-1 idle gate
+before compiling. Each calibration and benchmark launch has its own gate,
+process, queues and receipts. Never replay an unknown or failed launch. Busy
+cards wait at least 300 seconds; no external job is stopped or reset.
+
+Warm all 32 channels with Pages, synchronize and validate. A3/M2 require a
+32-block prepare launch, immediate synchronization, unchanged workspace and
+requests, and CheckPrep over the whole arena before launching the main kernel.
+All modes zero the full 3313664-byte arena. Preserve tickets and images after
+the main kernel, validate all payload/guard/source bytes, requests, CommArgs,
+queue state, inactive samples and successful cleanup before exporting samples.
+
+Run 10 configurations twice in reversed group order, off/on then on/off, for
+40 independent processes. Use same-ELF B0 baselines and the delivered paired
+summary. Record raw ticks, calibration fit, events and wall time including
+allocation, validation and cleanup. A3 is only a software doorbell interval;
+M2 build includes GM-image load and synchronization, plus separate preparation.
+
+Inspect A2 and B0 disassembly before interpreting a latency difference. Preserve
+compiler commands, dependencies, symbols, stack flags and UB resource evidence;
+M1 at 8 workers requires a 64 KiB primary UB buffer per worker.
