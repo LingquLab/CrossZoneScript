@@ -24,7 +24,11 @@ def run(argv, timeout=120, cwd=None):
 def main():
     repo = STAGE / 'UBX-direct-firsthop48-7dd2990'
     run(['git', 'init', str(repo)], 20)
-    run(['git', '-C', str(repo), 'remote', 'add', 'origin', 'https://github.com/Choasp/UBX.git'], 20)
+    remote_url=subprocess.run(['git','-C',str(repo),'remote','get-url','origin'],capture_output=True,text=True)
+    if remote_url.returncode==0:
+        run(['git','-C',str(repo),'remote','set-url','origin','https://github.com/Choasp/UBX.git'],20)
+    else:
+        run(['git','-C',str(repo),'remote','add','origin','https://github.com/Choasp/UBX.git'],20)
     run(['git', '-C', str(repo), 'fetch', '--depth=1', 'origin', REVISION], 150)
     run(['git', '-C', str(repo), 'checkout', '--detach', 'FETCH_HEAD'], 30)
     assert run(['git', '-C', str(repo), 'rev-parse', 'HEAD']).strip() == REVISION
