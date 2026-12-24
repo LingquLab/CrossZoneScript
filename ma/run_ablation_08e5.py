@@ -137,24 +137,22 @@ if os.path.isdir("/mnt/sfsturbo") and os.access("/mnt/sfsturbo", os.W_OK) and "/
 nfs_root = "/mnt/sfsturbo" if "/mnt/sfsturbo" in nfs_mounts else (nfs_mounts[0] if nfs_mounts else "")
 txr_candidates = []
 if nfs_root:
-    pref = f"{nfs_root}/tilexr/workspaces/admin/installs/tilexr-rx64p"
-    if os.path.isfile(f"{pref}/include/tilexr/comm/udma/device/api.h") or os.path.isdir(f"{pref}/include"):
-        txr_candidates.append(pref)
-    for pat in (
-        f"{nfs_root}/tilexr/**/installs/*/include/tilexr",
-        f"{nfs_root}/**/tilexr-rx64p/include",
-        f"{nfs_root}/**/tilexr/include/tilexr",
+    for cand in (
+        f"{nfs_root}/tilexr/workspaces/admin/installs/tilexr-rx64p",
+        *sorted(glob.glob(f"{nfs_root}/tilexr/workspaces/*/installs/*")),
+        *sorted(glob.glob(f"{nfs_root}/tilexr/installs/*")),
+        *sorted(glob.glob(f"{nfs_root}/tilexr/shared/*")),
     ):
-        for hit in sorted(glob.glob(pat, recursive=True))[:6]:
-            cand = hit.split("/include")[0]
-            if cand not in txr_candidates:
-                txr_candidates.append(cand)
+        if (os.path.isdir(f"{cand}/include/tilexr") or os.path.isdir(f"{cand}/lib64")) and cand not in txr_candidates:
+            txr_candidates.append(cand)
 repo_dir = f"{nfs_root}/tilexr/workspaces/admin/repos/DeepGEMM-Ascend-split32" if nfs_root else ""
 repo_exists = bool(repo_dir and os.path.isfile(f"{repo_dir}/tests/megamoe_pooled/dispatch_snapshot.asc"))
+top_entries = sorted(os.listdir(nfs_root))[:25] if nfs_root and os.path.isdir(nfs_root) else []
 print("__E__" + json.dumps({
     "nfs_mounts": nfs_mounts,
     "nfs_root": nfs_root,
-    "txr_candidates": txr_candidates[:6],
+    "top_entries": top_entries,
+    "txr_candidates": txr_candidates[:8],
     "repo_dir": repo_dir,
     "repo_exists": repo_exists,
     "cann_env": os.path.isfile("/usr/local/Ascend/ascend-toolkit/set_env.sh"),
@@ -234,17 +232,26 @@ def strip_banner(s: str) -> str:
 
 
 def ssh_base_args(node: dict, key_file: Path, ssh_bin: str) -> list[str]:
+    if node.get("name") == "worker-0":
+        return [
+            ssh_bin, "-i", str(key_file), "-p", str(ENTRY_PORT),
+            "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=no",
+            "-o", "UserKnownHostsFile=/dev/null", "-o", "ConnectTimeout=12",
+            "-o", "LogLevel=ERROR",
+            f"root@{ENTRY_HOST}",
+        ]
     proxy_cmd = (
         f'"{ssh_bin}" -i "{key_file}" -p {ENTRY_PORT} '
         f'-o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null '
         f'-o ConnectTimeout=12 -W %h:%p root@{ENTRY_HOST}'
     )
+    target = node.get("ip") or node.get("host_ip")
     return [
         ssh_bin, "-i", str(key_file), "-p", str(node["port"]),
         "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=no",
         "-o", "UserKnownHostsFile=/dev/null", "-o", "ConnectTimeout=12",
         "-o", "LogLevel=ERROR", "-o", f"ProxyCommand={proxy_cmd}",
-        f"root@{node['ip']}",
+        f"root@{target}",
     ]
 
 
@@ -489,7 +496,9 @@ def main() -> int:
                 check=True, capture_output=True, text=True, timeout=90,
             )
             head_sha = subprocess.check_output(["git", "-C", str(repo_dir), "rev-parse", "HEAD"], text=True).strip()
-            base = ssh_base_args(nodes[0], key_file, ssh_bin)
+            # Use nodes[1] (ProxyCommand, banner-free) for binary stdin uploads to shared NFS
+            upload_node = nodes[1] if len(nodes) > 1 else nodes[0]
+            base = ssh_base_args(upload_node, key_file, ssh_bin)
             if not env_info.get("repo_exists"):
                 # Upload full repo tarball via stdin streaming (banner-safe)
                 buf = io.BytesIO()
