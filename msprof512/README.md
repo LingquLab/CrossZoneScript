@@ -1,0 +1,22 @@
+# 512-byte SDMA hardware profiling
+
+P0 is read-only capability and artifact discovery on the two authorized SSH
+ports. Save raw help/version/permission/device evidence in an independent run
+directory. An advertised option is not evidence that Ascend950DT supports it
+or that a hardware table was collected. Report actual columns only after P1.
+
+P1 must reuse hash-verified historical binaries and fully validate their data
+and queue outcomes. Gate each device launch with same-snapshot all-card process
+and HBM evidence; use only the selected idle card. Keep profiler-on timings
+separate from uninstrumented throughput. Attribute the main steady kernel using
+its hardware task/stream/name window, excluding prewarm and setup/readback.
+
+Separate AIV PMU pipe activity, STARS scheduling/SQ occupancy and SDMA execution
+or engine-busy counters. Missing instrumentation is an observation boundary,
+not a zero utilization value. AIV software waits cannot prove SDMA saturation,
+and an option or table name alone cannot establish a hardware bottleneck.
+
+No production code edits, profiler installation, device reset, global tracing
+on busy devices, or changes to other workloads are authorized. Queue the later
+ablation delivery after this collection; report once when the joint archive is
+complete or a source/contract/privilege blocker cannot be resolved locally.
