@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Read-only inspection of rank0.log and hccl_rootinfo.json on 08e534e0."""
+"""Read latest a5_1_stagger_l1 rank0.log directly from SFS Turbo (no MOTD)."""
 import base64, json, sys
 from pathlib import Path
 
@@ -9,17 +9,13 @@ import modelarts_workers as mw
 
 PY = """
 import glob, json, os
-run = "/mnt/sfsturbo/tilexr/workspaces/d00943142/runs/20261224_213148_a5_1_stagger_l1"
-out = {}
-for tag in ("p2p_same", "p2p_cross", "m64_fullmesh"):
-    for r in ("rank0.log", "rank8.log"):
-        p = f"{run}/nodes/worker-0/results/{tag}/batches/qp16_8/{r}"
-        if os.path.isfile(p):
-            out[f"{tag}/{r}"] = " | ".join(open(p, errors="replace").read().splitlines()[-12:])[-450:]
-ri = json.load(open("/etc/hccl_rootinfo.json"))
-lvs = (ri.get("rank_list") or [{}])[0].get("level_list") or []
-out["lvs"] = [{"nl": l.get("net_layer"), "id": str(l.get("net_instance_id"))[:12], "type": l.get("net_type"), "addrs": [a.get("addr_type") for a in (l.get("rank_addr_list") or [])]} for l in lvs]
-print("__DIAG__" + json.dumps(out, ensure_ascii=False))
+runs = sorted(glob.glob("/mnt/sfsturbo/tilexr/workspaces/d00943142/runs/*_a5_1_stagger_l1"))
+latest = runs[-1]
+out = {"latest": latest}
+for p in sorted(glob.glob(f"{latest}/nodes/*/results/*/batches/qp16_8/rank*.log"))[:6]:
+    rel = p.split(latest + "/nodes/", 1)[1]
+    out[rel] = " | ".join(open(p, errors="replace").read().splitlines()[-12:])[-450:]
+print("__R0__" + json.dumps(out, ensure_ascii=False))
 """
 
 
@@ -32,12 +28,11 @@ def main():
     res = mw.run_remote(
         parsed=parsed, key_file=key_file, port_range=port_range, fallback_end=31000,
         exec_cmd=f"python3 -c 'import base64; exec(base64.b64decode(\"{b64}\").decode())'",
-        selected_workers=["worker-0"], timeout=45,
+        selected_workers=["worker-0"], timeout=30,
     )
-    out = (res.get("workers") or [{}])[0].get("stdout") or ""
-    for ln in out.splitlines():
-        if "__DIAG__" in ln:
-            print(ln.split("__DIAG__", 1)[1])
+    for ln in ((res.get("workers") or [{}])[0].get("stdout") or "").splitlines():
+        if "__R0__" in ln:
+            print(ln.split("__R0__", 1)[1])
 
 
 if __name__ == "__main__":
