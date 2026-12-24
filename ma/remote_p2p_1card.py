@@ -65,6 +65,9 @@ def rebuild_bench():
         "set -euo pipefail\n"
         f'rm -rf "{REPO}.staging" "{REPO}"\n'
         f'mkdir -p "{REPO}.staging/tools"\n'
+        f'ln -s "{SDK_REPO}/src" "{REPO}.staging/src"\n'
+        f'ln -s "{SDK_REPO}/include" "{REPO}.staging/include"\n'
+        f'ln -s "{SDK_REPO}/3rdparty" "{REPO}.staging/3rdparty"\n'
         f'cp -a "{BASE_REPO}/tools/urma_coalesce_bench" "{REPO}.staging/tools/urma_coalesce_bench"\n'
         f'tar xzf "{overlay_path}" -C "{REPO}.staging"\n'
         f'mv "{REPO}.staging" "{REPO}"\n'
