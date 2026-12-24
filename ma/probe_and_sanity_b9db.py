@@ -50,10 +50,7 @@ worker-14: 10.129.107.34
 worker-15: 10.129.104.41
 """
 
-TARGET_WORKERS = [
-    "worker-0", "worker-1", "worker-2", "worker-3",
-    "worker-8", "worker-9", "worker-10", "worker-11",
-]
+TARGET_WORKERS = [f"worker-{i}" for i in range(16)]
 ENTRY_HOST = "csbjupyter.siye.cn-north-12g.console-his.huaweicloud.com"
 ENTRY_PORT = 31586
 KEY_PAIR = "public_huabei3_fp8"
@@ -160,21 +157,35 @@ def main() -> int:
         port_range=(30000, 30200), fallback_end=31000,
         exec_cmd=probe_cmd, selected_workers=TARGET_WORKERS, timeout=90,
     )
-    nodes = []
-    blockers = []
-    for idx, w in enumerate(pres.get("workers", [])):
-        info = {"name": w["name"], "ip": w.get("ssh_target") or w.get("ip"), "port": w.get("ssh_port"), "node_rank": idx, "ok": w.get("ok")}
+    all_nodes = []
+    by_pod: dict[str, list[dict]] = {}
+    for w in pres.get("workers", []):
+        info = {"name": w["name"], "ip": w.get("ssh_target") or w.get("ip"), "port": w.get("ssh_port"), "ok": w.get("ok")}
         out = w.get("stdout") or ""
         p_idx = out.find("__P__")
         if p_idx >= 0:
             info.update(json.loads(out[p_idx + 5:].splitlines()[0]))
-        if not info.get("ok") or not info.get("idle") or not info.get("sfs_ok"):
-            blockers.append(info)
-        nodes.append(info)
+        all_nodes.append(info)
+        if info.get("ok") and info.get("idle") and info.get("sfs_ok"):
+            host = info.get("host", "")
+            pod = host.rsplit("-", 1)[0] if "-" in host else "unknown"
+            by_pod.setdefault(pod, []).append(info)
 
-    if blockers or len(nodes) != 8:
-        print(clean_text(json.dumps({"ok": False, "stage": "probe", "nodes": nodes, "blockers": blockers}, ensure_ascii=False, indent=2)))
+    pods_with_4 = [p for p, lst in sorted(by_pod.items()) if len(lst) >= 4]
+    if len(pods_with_4) < 2:
+        print(clean_text(json.dumps({
+            "ok": False, "stage": "probe",
+            "idle_per_pod": {k: [x["name"] for x in v] for k, v in by_pod.items()},
+            "all_nodes": [{"name": n["name"], "ip": n["ip"], "port": n["port"], "host": n.get("host"), "idle": n.get("idle"), "busy": n.get("busy", [])[:2]} for n in all_nodes],
+        }, ensure_ascii=False, indent=2)))
         return 0
+
+    nodes = []
+    for pod in pods_with_4[:2]:
+        for item in by_pod[pod][:4]:
+            item = dict(item)
+            item["node_rank"] = len(nodes)
+            nodes.append(item)
 
     master_ip = nodes[0]["ip"]
 
@@ -298,7 +309,7 @@ exit $fail
                 lres = list(ex.map(launch_one, nodes))
             ok_r = all(rc == 0 for _, (rc, _, _) in lres)
             rec["bench_ok"] = ok_r
-            r0_out = strip_banner(next((out for name, (_, out, _) in lres if name == "worker-0"), ""))
+            r0_out = strip_banner(next((out for name, (_, out, _) in lres if name == nodes[0]["name"]), ""))
             rec["bench"] = [ln.strip() for ln in r0_out.splitlines() if any(k in ln for k in ("[MULTIRANK-", "[DIAG ", "ERROR", "FAIL"))][:6]
             if not ok_r:
                 _, eh, _ = ssh_run(
