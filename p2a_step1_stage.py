@@ -142,13 +142,10 @@ def main() -> int:
         tgz_sha = _sha256(tgz_path)
         res["archive"] = {"path": str(tgz_path), "size": tgz_path.stat().st_size, "sha256": tgz_sha}
 
-        # 3. Direct scp.EXE to remote isolated workspace
+        # 3. Direct ssh.EXE binary stdin stream to remote isolated workspace (immune to MOTD banner on stdout)
         ssh_bin = args.get("ssh_bin") or shutil.which("ssh") or "ssh"
-        scp_bin = args.get("scp_bin") or shutil.which("scp") or "scp"
         if not Path(ssh_bin).is_file():
             ssh_bin = shutil.which("ssh") or ssh_bin
-        if not Path(scp_bin).is_file():
-            scp_bin = shutil.which("scp") or scp_bin
         opts = [
             "-F", "none", "-i", args["key_path"],
             "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null",
@@ -167,14 +164,16 @@ def main() -> int:
             sys.stdout.write(json.dumps(res, ensure_ascii=True, separators=(",", ":")) + "\n")
             return 0
         remote_tgz = f"{ws}/tilexr-src.tar.gz"
-        sc = subprocess.run(
-            [scp_bin, "-q"] + opts + ["-P", str(int(args["entry_port"])), str(tgz_path), f"root@{args['entry_host']}:{remote_tgz}"],
-            capture_output=True, timeout=180, creationflags=NO_WIN,
-        )
-        if sc.returncode != 0:
-            res["aborted"] = "scp_failed"
-            res["scp_rc"] = sc.returncode
-            res["scp_err"] = _clean(sc.stderr.decode("utf-8", "replace"), 300)
+        recv_cmd = f"cat > {shlex.quote(remote_tgz)}"
+        with tgz_path.open("rb") as f_in:
+            up = subprocess.run(
+                [ssh_bin, "-T"] + opts + ["-p", str(int(args["entry_port"])), f"root@{args['entry_host']}", recv_cmd],
+                stdin=f_in, capture_output=True, timeout=180, creationflags=NO_WIN,
+            )
+        if up.returncode != 0:
+            res["aborted"] = "upload_failed"
+            res["up_rc"] = up.returncode
+            res["up_err"] = _clean(up.stderr.decode("utf-8", "replace"), 300)
             sys.stdout.write(json.dumps(res, ensure_ascii=True, separators=(",", ":")) + "\n")
             return 0
 
