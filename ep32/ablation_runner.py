@@ -735,6 +735,12 @@ def main():
         w0 = d["workers"][0] if isinstance(d, dict) and d.get("workers") else d
         print((w0.get("stdout") or "").strip()[:12000] if isinstance(w0, dict) else str(w0)[:2000])
         return 0
+    if action == "diag_ps":
+        cmd = "ps -eo pid,ppid,etime,args | grep -E 'python|capture|train|deepep|combine|loop|watch|cron|sh ' | grep -v grep | head -n 40"
+        rc, d = ma_exec(ma_script, Path(args["job_file"]), args.get("workers", "worker-0,worker-4,worker-8,worker-12"), cmd, timeout=45)
+        out = {w.get("name"): (w.get("stdout") or "").strip()[:1500] for w in (d.get("workers") or []) if isinstance(d, dict)}
+        print(json.dumps(out, ensure_ascii=False, indent=2))
+        return 0
     if action == "check_build":
         return check_build(args, ma_script)
     if action == "cat_remote":
