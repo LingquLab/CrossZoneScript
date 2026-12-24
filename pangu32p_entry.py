@@ -72,6 +72,8 @@ def main() -> int:
             "local_tmp_root": raw["tmp"],
             "pangu_source": f"{ws}/pangu-source",
             "rank_table_32p": f"{ws}/jobstart_hccl_32p.json",
+            "worker_indices": raw.get("widx"),
+            "wheel_path": f"{ws}/pkgs/tilexr_straggler-0.2.6-py3-none-linux_aarch64.whl",
             "mkdir_dirs": [data_dir],
             "worker_ips": raw["ips"],
             "worker_ssh_port": int(raw.get("wport", 2222)),

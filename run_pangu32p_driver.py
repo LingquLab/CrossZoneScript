@@ -475,7 +475,7 @@ def main():
     base_dir.mkdir(parents=True, exist_ok=True)
     result = {"mode": cfg["mode"], "run_root": str(base_dir)}
 
-    # 1. Pre-flight idle check across all workers
+    # 1. Pre-flight idle check across all workers FIRST (never touch pip on busy nodes)
     pre = _worker_idle_and_procs(cfg["worker_ips"], cfg["worker_ssh_port"])
     result["pre_check"] = pre
     if not all(v.get("ok") and v.get("idle") == 8 and not v.get("leftover") for v in pre.values()):
@@ -484,6 +484,54 @@ def main():
         print(json.dumps(result, ensure_ascii=True, separators=(",", ":")))
         print("END_DRV_JSON")
         return 1
+
+    # 1b. Dynamic ranktable slice & wheel check on confirmed-idle workers
+    if cfg.get("worker_indices"):
+        w_idxs = [int(i) for i in cfg["worker_indices"]]
+        rt_src = Path("/user/config/jobstart_hccl.json")
+        tbl = json.loads(rt_src.read_bytes())
+        by_rank = {int(str(d["rank_id"])): d for d in tbl.get("rank_list", [])}
+        rl_sub = []
+        new_rid = 0
+        for wi in w_idxs:
+            for dev_i in range(8):
+                orig = dict(by_rank[wi * 8 + dev_i])
+                orig["rank_id"] = str(new_rid)
+                rl_sub.append(orig)
+                new_rid += 1
+        rt_sub = dict(tbl)
+        rt_sub["rank_count"] = str(len(rl_sub))
+        rt_sub["rank_list"] = rl_sub
+        rt_dst = base_dir / "jobstart_hccl_sub.json"
+        rt_dst.write_text(json.dumps(rt_sub), encoding="utf-8")
+        cfg["rank_table_32p"] = str(rt_dst)
+        result["sliced_rt"] = {"path": str(rt_dst), "worker_indices": w_idxs, "rank_count": len(rl_sub)}
+
+    if cfg.get("wheel_path"):
+        whl_p = cfg["wheel_path"]
+        inst_code = (
+            "import importlib.metadata as md, subprocess, sys\n"
+            "try:\n"
+            "  v = md.version('tilexr-straggler')\n"
+            "except Exception:\n"
+            "  v = ''\n"
+            "if v != '0.2.6':\n"
+            f"  subprocess.run([sys.executable, '-m', 'pip', 'install', '--no-deps', '--force-reinstall', {whl_p!r}], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
+            "  v = md.version('tilexr-straggler')\n"
+            "print('BEGIN_V'); print(v); print('END_V')\n"
+        )
+        def ensure_whl(item):
+            idx, ip = item
+            av = ["python3", "-B", "-"] if idx == 0 else _ssh_argv(ip, cfg["worker_ssh_port"], "python3 -B -")
+            p = subprocess.run(av, input=inst_code, capture_output=True, text=True, timeout=60)
+            so = (p.stdout or "").replace("\r", "")
+            v = so.split("BEGIN_V", 1)[1].split("END_V", 1)[0].strip() if "BEGIN_V" in so and "END_V" in so else f"rc={p.returncode}"
+            return str(idx), v
+        whl_chk = {}
+        with concurrent.futures.ThreadPoolExecutor(max_workers=len(cfg["worker_ips"])) as ex:
+            for k, v in ex.map(ensure_whl, list(enumerate(cfg["worker_ips"]))):
+                whl_chk[k] = v
+        result["wheel_check"] = whl_chk
 
     # 2. Optional dry-run arg parse test on worker-0 when smoke mode
     if cfg.get("check_args_first", False):
