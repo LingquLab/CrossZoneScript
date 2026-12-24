@@ -212,7 +212,7 @@ def _inspect_compact_v3(capture_dir: Path, world_size: int, step_every: int, tra
     )
     pf_path = capture_dir.parent / f"{capture_dir.name}.perfetto.json"
     rc_pf, out_pf, err_pf = _run(
-        ["tilexr-straggler", "export-perfetto", str(capture_dir), "-o", str(pf_path)],
+        ["tilexr-straggler", "export-perfetto", str(capture_dir), "--output", str(pf_path)],
         timeout=180,
     )
     pf_valid = False
@@ -401,6 +401,7 @@ def _run_round(cfg, tag, enable_tilexr, train_iters, step_every, master_port, ba
         shell_lines.append(cmd)
         shell_lines.append("RC=$?")
         shell_lines.append("echo \"__NODE_RC=$RC\"")
+        shell_lines.append("exit $RC")
         script = "\n".join(shell_lines) + "\n"
         t0 = time.monotonic()
         argv = ["bash", "-s"] if node_rank == 0 else _ssh_argv(ip, ssh_port, "bash -s")
@@ -454,8 +455,12 @@ def _run_round(cfg, tag, enable_tilexr, train_iters, step_every, master_port, ba
     all_txr_count = 0
     sample_txr = []
     tails = {}
+    has_child_err = False
     for k, info in sorted(nodes.items()):
         parsed = _parse_pangu_losses(Path(info["log"]))
+        log_txt = Path(info["log"]).read_text(encoding="utf-8", errors="replace") if Path(info["log"]).is_file() else ""
+        if "ChildFailedError" in log_txt or "ERR99999" in log_txt:
+            has_child_err = True
         if parsed["losses"] and not merged_losses:
             merged_losses = parsed["losses"]
         if parsed["times_ms"] and not merged_times:
@@ -463,12 +468,12 @@ def _run_round(cfg, tag, enable_tilexr, train_iters, step_every, master_port, ba
         all_txr_count += parsed["txr_lines_count"]
         if not sample_txr and parsed["txr_lines_sample"]:
             sample_txr = parsed["txr_lines_sample"]
-        if info["rc"] != 0:
-            lines = Path(info["log"]).read_text(encoding="utf-8", errors="replace").splitlines() if Path(info["log"]).is_file() else []
+        if info["rc"] != 0 or "ChildFailedError" in log_txt:
+            lines = log_txt.splitlines()
             errs = [ln.strip()[:220] for ln in lines if any(x in ln for x in ("AssertionError", "ValueError", "RuntimeError", "KeyError", "TypeError", "FileNotFoundError", "AttributeError", "NotImplementedError", "ModuleNotFoundError"))]
             tails[k] = (" | ".join(errs[:6]) + " || " + parsed["tail"][-400:]) if errs else parsed["tail"][-600:]
 
-    all_ok = all(v["rc"] == 0 for v in nodes.values())
+    all_ok = all(v["rc"] == 0 for v in nodes.values()) and not has_child_err
     env0_p = log_dir / "env0.txt"
     env0_txt = env0_p.read_text(encoding="utf-8", errors="replace").strip() if env0_p.is_file() else ""
     res = {
@@ -587,7 +592,7 @@ def main():
     if cfg.get("check_args_first", False):
         psrc = cfg["pangu_source"]
         test_code = (
-            "import sys\n"
+            "import cann_ops_nn, sys\n"
             f"sys.path.insert(0, {psrc!r})\n"
             "import PanGu.entrypoints.pretrain_omni as m\n"
             "from PanGu.utils.arguments.arguments import parse_args\n"
