@@ -190,7 +190,7 @@ def main() -> int:
                     return _fail(f"Invalid profile_modes in case: {pmod!r}")
                 if w_mode not in valid_w_modes:
                     return _fail(f"Invalid w_mode in case: {w_mode!r}")
-                if not (0 <= ng <= 32 and 0 <= nw <= 16 and 0 <= ns <= 16 and (ng + nw + ns) > 0):
+                if not (0 <= ng <= 32 and 0 <= nw <= 32 and 0 <= ns <= 16 and (ng + nw + ns) > 0):
                     return _fail(f"Invalid pool sizes in case: ng={ng}, nw={nw}, ns={ns}")
                 if not (0 <= w_slot_gap_us <= 255 and 0 <= w_nblock_gap_us <= 255 and 0 <= opt < 65536):
                     return _fail(f"Invalid gap/opt in case: opt={opt}, sg={w_slot_gap_us}, ng={w_nblock_gap_us}")
@@ -219,7 +219,7 @@ def main() -> int:
                 return _fail(f"Invalid profile_modes: {pmod!r}")
             if w_mode not in valid_w_modes:
                 return _fail(f"Invalid w_mode: {w_mode!r}")
-            if not (0 <= ng <= 32 and 0 <= nw <= 16 and 0 <= ns <= 16 and (ng + nw + ns) > 0):
+            if not (0 <= ng <= 32 and 0 <= nw <= 32 and 0 <= ns <= 16 and (ng + nw + ns) > 0):
                 return _fail(f"Invalid pool sizes: ng={ng}, nw={nw}, ns={ns}")
             for pm in pool_maps:
                 for opt in gmm_opts:

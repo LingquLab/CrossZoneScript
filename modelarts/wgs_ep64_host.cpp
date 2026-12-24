@@ -191,8 +191,16 @@ Options parse_args(int argc, char** argv) {
         throw std::invalid_argument("--experts must be divisible by --ranks");
     }
     if ((o.ng == 0u && o.nw == 0u && o.ns == 0u) ||
-        o.ng > kMaxAICores || o.nw > 16u || o.ns > 16u) {
-        throw std::invalid_argument("invalid pool sizes (ng<=32, nw<=16, ns<=16, sum>0)");
+        o.ng > kMaxAICores || o.nw > kMaxAICores || o.ns > 16u) {
+        throw std::invalid_argument("invalid pool sizes (ng<=32, nw<=32, ns<=16, sum>0)");
+    }
+    if (o.pool_map != "paired" && o.nw + o.ns > kMaxAICores &&
+        !(o.nw == kMaxAICores && has_ext_disp(o) && o.ns == 1u)) {
+        throw std::invalid_argument(
+            "invalid pool sizes for non-paired pool_map: nw+ns<=32 (or nw=32 with ext_disp ns=1)");
+    }
+    if (o.pool_map == "1to1-interleave" && o.nw > 16u) {
+        throw std::invalid_argument("invalid pool size for 1to1-interleave: nw<=16");
     }
     if (o.w_mode != "legacy" && o.w_mode != "resident6") {
         throw std::invalid_argument("invalid --w-mode: " + o.w_mode + " (expected legacy|resident6)");
@@ -248,7 +256,11 @@ PoolMap make_wgs_pool_map(const Options& o) {
         pm.pool_size[static_cast<uint32_t>(pid)] = lid;
     };
     auto place_disp_aic31 = [&](uint32_t sub) {
+        if (pm.aiv_pool[2u * 31u + sub] != kNone) {
+            sub = 1u - sub;
+        }
         const uint32_t aiv = 2u * 31u + sub;
+        CHECK(pm.aiv_pool[aiv] == kNone);
         pm.aiv_pool[aiv] = static_cast<uint32_t>(PoolId::kS);
         pm.aiv_local_id[aiv] = 0u;
         pm.pool_size[static_cast<uint32_t>(PoolId::kS)] = 1u;
@@ -318,6 +330,7 @@ void audit_and_print_pool_map(const PoolMap& pm, const Options& o) {
     uint32_t dom0_w = 0u, dom0_s = 0u, dom1_w = 0u, dom1_s = 0u;
     uint32_t disp_aic = kNone;
     const bool ext_disp = has_ext_disp(o);
+    const bool disp_only = ext_disp && (o.ns == 1u);
     constexpr uint32_t kPW = static_cast<uint32_t>(PoolId::kW);
     constexpr uint32_t kPS = static_cast<uint32_t>(PoolId::kS);
     for (uint32_t aic = 0u; aic < kMaxAICores; ++aic) {
@@ -351,9 +364,14 @@ void audit_and_print_pool_map(const PoolMap& pm, const Options& o) {
     }
     CHECK(dom0_w + dom1_w == o.nw && dom0_s + dom1_s == o.ns);
     if (o.pool_map != "paired") {
-        CHECK(aic_2aiv == 0u && aic_1aiv_w == o.nw && aic_1aiv_s == o.ns);
-        if (o.nw + o.ns == kMaxAICores) {
-            CHECK(aic_0aiv == 0u);
+        if (o.nw == kMaxAICores && disp_only) {
+            CHECK(aic_2aiv == 1u && aic_1aiv_w == (kMaxAICores - 1u) &&
+                  aic_1aiv_s == 0u && aic_0aiv == 0u);
+        } else {
+            CHECK(aic_2aiv == 0u && aic_1aiv_w == o.nw && aic_1aiv_s == o.ns);
+            if (o.nw + o.ns == kMaxAICores) {
+                CHECK(aic_0aiv == 0u);
+            }
         }
     }
     if (ext_disp) {
@@ -1746,6 +1764,10 @@ int main(int argc, char** argv) {
             if (o.w_nblock_gap_us > 0u) {
                 gap_lbl += ",ng=" + std::to_string(o.w_nblock_gap_us) + "us";
                 gap_tag += "_ng" + std::to_string(o.w_nblock_gap_us);
+            }
+            if (!has_ext_disp(o) && o.ng > 0u) {
+                gap_lbl += ",intdisp";
+                gap_tag += "_intdisp";
             }
             std::snprintf(label, sizeof(label), "%s(%s%s) opt=%u %s",
                           mod_upper.c_str(), o.pool_map.c_str(), gap_lbl.c_str(), o.gmm_opt, mode);
