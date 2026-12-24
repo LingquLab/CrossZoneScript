@@ -19,7 +19,7 @@ GATEWAY_PORT = "31586"
 GATEWAY_USER = "root"
 KEY_NAME = "public_huabei3_fp8"
 REPO_URL = "https://github.com/LingquLab/DeepGEMM-Ascend.git"
-TARGET_COMMIT = "7e80032774543ef6a8ad649d1850c09175b1bf96"
+TARGET_COMMIT = "5b4c4a44a0dc257075c88248a9f4ab48e2b9c639"
 TARGET_BRANCH = "codex/megamoe-pooled-dc32-fused"
 REMOTE_REPO = "/mnt/sfsturbo/tilexr/workspaces/admin/repos/DeepGEMM-Ascend-dc32-fused"
 REMOTE_TMP_BUILD = "/tmp/tilexr/admin/b9db057a-c06e-4853-860e-08173a9db68c/build_dc32"
@@ -229,7 +229,7 @@ def main():
         data = json.loads(extract_marker(out, "===BEGIN_RUN_RES===", "===END_RUN_RES==="))
         data["rebuild"] = rebuild_info
         if data.get("status") == "PASS" and data.get("trace_files"):
-            run_name = os.path.basename(data["run_dir"].rstrip("/")) + "_faststart_7e80032"
+            run_name = os.path.basename(data["run_dir"].rstrip("/")) + "_b5poll_5b4c4a4"
             data["downloaded_traces"] = download_trace_files(key_path, data["trace_files"], run_name)
     finally:
         ka = ensure_keepalive_on_w0(key_path)
