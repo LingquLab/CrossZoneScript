@@ -224,7 +224,7 @@ def hardware_inspect(q):
     assert len(encoded.encode())<48000,'Select a smaller offline inspection export; full analysis is retained'
     print(encoded,flush=True)
 
-def attribution(q):
+def attribution(q,emit=True):
     schema=load(q/'EXPORT_SCHEMA_AND_CANDIDATES.json')
     dbfile=next(q/x['path'] for x in schema['sqlite_tables'] if x['path'].endswith('ai_core_op_summary.db'))
     db=sqlite3.connect('file:'+str(dbfile)+'?mode=ro',uri=True);db.row_factory=sqlite3.Row
@@ -296,7 +296,28 @@ def attribution(q):
         originals.append(dict(directory=directory,prefix=prefix,files=files,stdout_json_records=records[:4]))
     a['retained_generic_artifact_details']=originals
     save(q/'HARDWARE_ATTRIBUTION_AUDIT.json',a)
-    print(json.dumps(a,ensure_ascii=True),flush=True)
+    if emit:print(json.dumps(a,ensure_ascii=True),flush=True)
+    return a
+
+
+def generic_schema():
+    rows=[]
+    for directory,pattern in (('fourstage-20261222','c8-n2540-m1-w2-b512*.command.json'),
+        ('payload-sweep-200k-31537','c32-n6250-m1-w2-b4096*.command.json')):
+        d=ROOT/directory;f=next(iter(sorted(d.glob(pattern))))
+        prefix=f.name[:-len('.command.json')];records=[]
+        for line in (d/(prefix+'.log')).read_text(errors='replace').splitlines():
+            try:r=json.loads(line)
+            except ValueError:continue
+            if isinstance(r,dict) and 'queue_channel' not in r:records.append(r)
+        raw=(d/(prefix+'.raw')).read_bytes()
+        warm=(d/(prefix+'.warm.raw')).read_bytes()
+        rows.append(dict(directory=directory,prefix=prefix,stdout_nonqueue_records=records,
+            retained_validation=load(d/(prefix+'.validated.json')),
+            raw_bytes=len(raw),first_raw_16Q=struct.unpack('<16Q',raw[:128]),
+            warm_bytes=len(warm),first_warm_16Q=struct.unpack('<16Q',warm[:128])))
+    save(P/'GENERIC_VALIDATION_SCHEMA.json',rows)
+    print(json.dumps(dict(read_only=True,no_device_work_launched=True,generic_schema=rows)),flush=True)
 
 def run_case(tag,c,inventory):
     d=ROOT/c['directory'];assert sha(d/'host')==c['host_sha'] and sha(d/'kernel.bin')==c['kernel_sha']
@@ -360,6 +381,7 @@ def main(config,gate_source):
     os.environ['LD_LIBRARY_PATH']=str(CANN/'aarch64-linux/lib64')+':/usr/local/Ascend/driver/lib64/driver:'+os.environ.get('LD_LIBRARY_PATH','')
     if config['phase']=='P1_attribution':
         attribution(P/'a32-r1-collect-v2');return
+    if config.get('generic_schema'):generic_schema()
     if config['phase']=='P1_hardware_inspect':
         hardware_inspect(P/'a32-r1-collect-v2');return
     if config['phase']=='P1_inspect':
@@ -425,10 +447,18 @@ def main(config,gate_source):
     ns={};exec(compile(gate_source,'retained_gate.py','exec'),ns)
     plans=[('a32-r1-collect-v2',CASES['a32'])] if config['phase']=='P1_pilot' else [
         (('a32-r1-collect-v2' if name=='a32' and rep==1 else name+'-r'+str(rep)),CASES[name])
-            for rep in (1,2) for name in ('a32','b8','c8ch','d4k')]
+            for rep in (1,2) for name in config.get('cases',('a32','b8','c8ch','d4k'))]
     for tag,c in plans:
+        assert c in CASES.values()
         app,data=run_case(tag,c,ns['inventory'])
         if app is None:return
+        if config.get('compact'):
+            audit=attribution(P/tag,emit=False) if c['kind']=='rr32' else None
+            print(json.dumps(dict(case_complete=tag,profiled_application_correct=True,
+                hardware_activity=audit['aiv_hardware_activity_percent'] if audit else None,
+                sdma=audit['sdma'] if audit else None,main_pmu_us=audit['main_pmu']['aiv_total_time'] if audit else None,
+                archive_directory=str(P/tag),schema_sha256=sha(P/tag/'EXPORT_SCHEMA_AND_CANDIDATES.json'))),flush=True)
+            continue
         schemas=[dict(path=x['path'],columns=x['columns'][:100],rows=x['rows'],labels=x['labels'],
             selected_rows=[dict(list(row.items())[:40]) for row in x['selected_rows'][:2]])
             for x in data['csv_tables'][:8]]

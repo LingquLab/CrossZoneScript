@@ -32,3 +32,13 @@ Authorized SSH ports may expose the same retained workspace. Namespace P0 raw
 logs and receipts by port as well as archive name, so parallel read-only probes
 cannot overwrite one another's device snapshots. P1 runs only on port 31537
 and has independent case directories and per-launch gates.
+
+Exported op summaries can omit a main kernel whose PMU row is retained. Join
+the exact kernel metadata to PMU by task and stream, and preserve missing HWTS
+boundaries explicitly. A partial SDMA trace, unidentified engines and absent
+packet sizes cannot establish engine busy time or SQ occupancy. Do not label
+the complement of overlapping pipe activity counters as pipeline wait.
+
+Historical Host programs have different evidence formats. Inspect retained
+stdout and raw layouts before launching a different binary family; a result
+JSON expected by the rr32 validator is not a generic Host interface.
