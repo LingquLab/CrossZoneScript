@@ -43,6 +43,16 @@ static_assert(offsetof(full5_profile::Full5ProfileBuffer, gmm_trace) ==
 namespace {
 
 constexpr uint64_t kColdL2FlushBytes = 256ull * 1024ull * 1024ull;
+constexpr uint32_t kOptWResident6Bit = 2048u;
+
+constexpr uint64_t resident6_w_private_bytes(
+    uint32_t pool_size, uint32_t local_experts, bool with_timing = false
+) {
+    const uint64_t total_tasks = 2ull * static_cast<uint64_t>(local_experts);
+    const uint64_t slots = 1ull + static_cast<uint64_t>(pool_size) + total_tasks +
+                           (with_timing ? static_cast<uint64_t>(pool_size) : 0ull);
+    return slots * kSignalStrideBytes;
+}
 
 #define ACL_CHECK(call)                                                                      \
     do {                                                                                     \
@@ -83,6 +93,7 @@ struct Options {
     uint32_t gmm_opt = 737u;
     uint32_t w_slot_gap_us = 0u;
     uint32_t w_nblock_gap_us = 0u;
+    std::string w_mode = "legacy";
     std::string pool_map = "paired";
     std::string profile_modes = "both";
     int warmup = 10;
@@ -154,6 +165,7 @@ Options parse_args(int argc, char** argv) {
         else if (k == "--gmm-opt") o.gmm_opt = parse_u32(need());
         else if (k == "--w-slot-gap-us") o.w_slot_gap_us = parse_u32(need());
         else if (k == "--w-nblock-gap-us") o.w_nblock_gap_us = parse_u32(need());
+        else if (k == "--w-mode") o.w_mode = need();
         else if (k == "--pool-map") o.pool_map = need();
         else if (k == "--profile-modes") o.profile_modes = need();
         else if (k == "--warmup") o.warmup = std::atoi(need());
@@ -182,8 +194,12 @@ Options parse_args(int argc, char** argv) {
         o.ng > kMaxAICores || o.nw > 16u || o.ns > 16u) {
         throw std::invalid_argument("invalid pool sizes (ng<=32, nw<=16, ns<=16, sum>0)");
     }
-    if (o.gmm_opt >= 65536u || o.w_slot_gap_us > 255u || o.w_nblock_gap_us > 255u) {
-        throw std::invalid_argument("invalid pacing/opt range (gmm_opt<65536, w_gap<=255)");
+    if (o.w_mode != "legacy" && o.w_mode != "resident6") {
+        throw std::invalid_argument("invalid --w-mode: " + o.w_mode + " (expected legacy|resident6)");
+    }
+    if (o.gmm_opt >= 65536u || (o.gmm_opt & kOptWResident6Bit) != 0u ||
+        o.w_slot_gap_us > 255u || o.w_nblock_gap_us > 255u) {
+        throw std::invalid_argument("invalid pacing/opt range (gmm_opt<65536, bit11 reserved, w_gap<=255)");
     }
     if (o.warmup < 0 || o.iters <= 0) {
         throw std::invalid_argument("invalid warmup/iters");
@@ -671,7 +687,10 @@ struct DeviceContext {
 
         PoolPrivateSizes priv{};
         priv.g_private_bytes = gmm_private_bytes(o.block_slots, L);
-        priv.w_private_bytes = w::required_w_private_bytes(o.nw > 0u ? o.nw : 16u, with_timing);
+        const uint32_t nw_eff = (o.nw > 0u) ? o.nw : 16u;
+        priv.w_private_bytes = (o.w_mode == "resident6")
+                                   ? resident6_w_private_bytes(nw_eff, L, with_timing)
+                                   : w::required_w_private_bytes(nw_eff, with_timing);
         priv.s_private_bytes = kSwigluPrivateSyncBytes;
 
         RegionTable rt{};
@@ -754,6 +773,7 @@ struct DeviceContext {
         host_cfg.gmm_deferred_fix_publish = (o.gmm_opt & 1u) ? 1u : 0u;
         host_cfg.gmm_dynamic_l2_evict = (o.gmm_opt & 2u) ? 1u : 0u;
         host_cfg.reserved = (o.gmm_opt & ~3u) |
+                            ((o.w_mode == "resident6") ? kOptWResident6Bit : 0u) |
                             ((o.w_slot_gap_us & 0xffu) << 16u) |
                             ((o.w_nblock_gap_us & 0xffu) << 24u);
 
@@ -1537,9 +1557,9 @@ int main(int argc, char** argv) {
 
     const std::string mod_tag = active_module_tag(o);
     const uint32_t sw_n = sw_worker_count(o);
-    std::printf("=== WGS EP64 TEST mod=%s pool_map=%s opt=%u w_slot_gap=%u w_nblock_gap=%u tokens=%u E=%u R=%u (L=%u) P=%u F=%u H=%u I=%u B=%u "
+    std::printf("=== WGS EP64 TEST mod=%s w_mode=%s nw=%u pool_map=%s opt=%u w_slot_gap=%u w_nblock_gap=%u tokens=%u E=%u R=%u (L=%u) P=%u F=%u H=%u I=%u B=%u "
                 "cores=(%uG+%uW+%uS) ext_disp=%u sw=%u warmup=%d iters=%d device=%d ===\n",
-                mod_tag.c_str(), o.pool_map.c_str(), o.gmm_opt, o.w_slot_gap_us, o.w_nblock_gap_us,
+                mod_tag.c_str(), o.w_mode.c_str(), o.nw, o.pool_map.c_str(), o.gmm_opt, o.w_slot_gap_us, o.w_nblock_gap_us,
                 o.tokens, o.experts, o.ranks,
                 o.experts / o.ranks, o.topk, o.shared, o.hidden, o.intermediate, o.block_slots,
                 o.ng, o.nw, o.ns, static_cast<unsigned>(has_ext_disp(o)), sw_n,
@@ -1619,8 +1639,8 @@ int main(int argc, char** argv) {
             ctx.verify_completion(7u, o);
             const double mean = std::accumulate(samples.begin(), samples.end(), 0.0) /
                                 static_cast<double>(samples.size());
-            std::printf("WGS_BENCH mod=%s pool_map=%s opt=%u w_slot_gap=%u w_nblock_gap=%u mode=%s mean_us=%.2f p50_us=%.2f p95_us=%.2f min_us=%.2f max_us=%.2f\n",
-                        mod_tag.c_str(), o.pool_map.c_str(), o.gmm_opt, o.w_slot_gap_us, o.w_nblock_gap_us,
+            std::printf("WGS_BENCH mod=%s w_mode=%s nw=%u pool_map=%s opt=%u w_slot_gap=%u w_nblock_gap=%u mode=%s mean_us=%.2f p50_us=%.2f p95_us=%.2f min_us=%.2f max_us=%.2f\n",
+                        mod_tag.c_str(), o.w_mode.c_str(), o.nw, o.pool_map.c_str(), o.gmm_opt, o.w_slot_gap_us, o.w_nblock_gap_us,
                         cold_l2 ? "ColdL2" : "HotL2",
                         mean, percentile(samples, 0.5), percentile(samples, 0.95),
                         percentile(samples, 0.0), percentile(samples, 1.0));
@@ -1645,8 +1665,11 @@ int main(int argc, char** argv) {
 
         auto h_prof = std::make_unique<full5_profile::Full5ProfileBuffer>();
         std::vector<w::WorkerTimingSlot> w_timings(o.nw);
+        const uint32_t L = o.experts / o.ranks;
         const uint64_t w_timing_off =
-            (1ull + 2ull * static_cast<uint64_t>(o.nw)) * kSignalStrideBytes;
+            (o.w_mode == "resident6")
+                ? ((1ull + static_cast<uint64_t>(o.nw) + 2ull * static_cast<uint64_t>(L)) * kSignalStrideBytes)
+                : ((1ull + 2ull * static_cast<uint64_t>(o.nw)) * kSignalStrideBytes);
 
         std::vector<bool> prof_modes;
         if (o.profile_modes == "cold") prof_modes = {true};
@@ -1709,6 +1732,13 @@ int main(int argc, char** argv) {
             }
             std::string gap_lbl;
             std::string gap_tag;
+            if (o.w_mode == "resident6") {
+                gap_lbl += ",r6,nw=" + std::to_string(o.nw);
+                gap_tag += "_r6_nw" + std::to_string(o.nw);
+            } else if (o.nw != 16u) {
+                gap_lbl += ",nw=" + std::to_string(o.nw);
+                gap_tag += "_nw" + std::to_string(o.nw);
+            }
             if (o.w_slot_gap_us > 0u) {
                 gap_lbl += ",sg=" + std::to_string(o.w_slot_gap_us) + "us";
                 gap_tag += "_sg" + std::to_string(o.w_slot_gap_us);
@@ -1749,7 +1779,7 @@ int main(int argc, char** argv) {
     ACL_CHECK(aclrtDestroyStream(stream));
     ACL_CHECK(aclrtResetDevice(o.device));
     ACL_CHECK(aclFinalize());
-    std::printf("WGS_DONE mod=%s pool_map=%s opt=%u w_slot_gap=%u w_nblock_gap=%u status=PASS\n",
-                mod_tag.c_str(), o.pool_map.c_str(), o.gmm_opt, o.w_slot_gap_us, o.w_nblock_gap_us);
+    std::printf("WGS_DONE mod=%s w_mode=%s nw=%u pool_map=%s opt=%u w_slot_gap=%u w_nblock_gap=%u status=PASS\n",
+                mod_tag.c_str(), o.w_mode.c_str(), o.nw, o.pool_map.c_str(), o.gmm_opt, o.w_slot_gap_us, o.w_nblock_gap_us);
     return 0;
 }
