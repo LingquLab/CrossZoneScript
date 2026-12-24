@@ -290,6 +290,168 @@ print('__DONE__' + json.dumps({{
         sys.exit(res["rc"])
 
 
+def run_parallel_suites(ssh_bin, kf, suites: list, timeout: int):
+    remote_py = f"""import concurrent.futures, json, os, re, shlex, subprocess, sys, time
+env = dict(os.environ); env.pop('BASH_ENV', None); env.pop('ENV', None)
+cands = {CAND_WORKERS!r}
+suites = {suites!r}
+
+def ssh_w(ip, pt, cmd, t=120):
+    return subprocess.run(
+        ['ssh', '-n', '-p', str(pt), '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=6',
+         '-o', 'ServerAliveInterval=15', '-o', 'ServerAliveCountMax=30',
+         '-o', 'StrictHostKeyChecking=no', '-o', 'UserKnownHostsFile=/dev/null',
+         f'root@{{ip}}', cmd],
+        capture_output=True, text=True, timeout=t, env=env
+    )
+
+def is_idle(w):
+    nm, ip, pt = w
+    try:
+        p = ssh_w(ip, pt, 'env -u BASH_ENV npu-smi info', 15)
+    except Exception:
+        return (False, w, [], 0)
+    txt = p.stdout
+    utils = [int(m.group(1)) for m in re.finditer(r'\\|\\s*NA\\s*\\|\\s*(\\d+)\\s+\\d+\\s*/\\s*\\d+\\s+(\\d+)\\s*/\\s*(\\d+)', txt)]
+    none_cnt = txt.count('No running processes')
+    return (p.returncode == 0 and len(utils) == 8 and max(utils) == 0 and none_cnt == 8, w, utils, none_cnt)
+
+with concurrent.futures.ThreadPoolExecutor(max_workers=16) as ex:
+    res_idle = list(ex.map(is_idle, cands))
+idle_ws = [w for ok, w, _, _ in res_idle if ok]
+if len(idle_ws) < len(suites):
+    print('__ERR__' + json.dumps({{'error': f'Need {{len(suites)}} idle workers, found {{len(idle_ws)}}', 'idle': [w[0] for w in idle_ws]}}))
+    sys.exit(2)
+
+assign = list(zip(suites, idle_ws[:len(suites)]))
+print('__ASSIGN__' + json.dumps({{s: w[0] for s, w in assign}}), flush=True)
+
+build_sh = r'''set -e
+export BASH_ENV=
+source /usr/local/Ascend/ascend-toolkit/set_env.sh
+ARCH=$(uname -m)
+ASCEND_HOME="${{ASCEND_HOME_PATH:-/usr/local/Ascend/cann-9.2.2}}"
+DRIVER_LIB="/usr/local/Ascend/driver/lib64/driver"
+SRC="{REMOTE_REPO}/src"
+BLD="{LOCAL_BUILD}"
+mkdir -p "$BLD" "{REMOTE_RUN}"
+
+if [ ! -f "$BLD/liba5_mte_kernel.so" ] || [ "$SRC/a5_mte_kernel.cpp" -nt "$BLD/liba5_mte_kernel.so" ]; then
+  bisheng -xasc -Xhost-start -ftrapv -Xhost-end \
+    --npu-arch=dav-3510 --cce-auto-infer-kernel-type=false \
+    -std=gnu++17 -O2 -fPIC -shared --cce-fatobj-link \
+    -I"$ASCEND_HOME/compiler/tikcpp" \
+    -I"$ASCEND_HOME/compiler/tikcpp/tikcfw" \
+    -I"$ASCEND_HOME/compiler/tikcpp/tikcfw/impl" \
+    -I"$ASCEND_HOME/compiler/tikcpp/tikcfw/interface" \
+    -I"$ASCEND_HOME/${{ARCH}}-linux/tikcpp" \
+    -I"$ASCEND_HOME/${{ARCH}}-linux/tikcpp/tikcfw" \
+    -I"$ASCEND_HOME/${{ARCH}}-linux/tikcpp/tikcfw/impl" \
+    -I"$ASCEND_HOME/${{ARCH}}-linux/tikcpp/tikcfw/interface" \
+    -I"$ASCEND_HOME/${{ARCH}}-linux/pkg_inc" \
+    -I"$ASCEND_HOME/${{ARCH}}-linux/pkg_inc/runtime" \
+    -I"$ASCEND_HOME/${{ARCH}}-linux/include" \
+    "$SRC/a5_mte_kernel.cpp" \
+    -L"$DRIVER_LIB" -L"$ASCEND_HOME/${{ARCH}}-linux/lib64" -L"$ASCEND_HOME/${{ARCH}}-linux/devlib" \
+    -lruntime -lascendcl -lstdc++ -lm -ltiling_api -lplatform -lc_sec -ldl -lpthread \
+    -o "$BLD/liba5_mte_kernel.so.tmp"
+  mv -f "$BLD/liba5_mte_kernel.so.tmp" "$BLD/liba5_mte_kernel.so"
+fi
+
+CLEAN_LD=$(echo ":$LD_LIBRARY_PATH:" | tr ':' '\\n' | grep -v '/devlib' | grep -v '^$' | paste -sd ':' -)
+export LD_LIBRARY_PATH="$DRIVER_LIB:$ASCEND_HOME/${{ARCH}}-linux/lib64:$BLD:$CLEAN_LD"
+
+if [ ! -f "$BLD/a5_mem_bench" ] || [ "$SRC/a5_mem_bench.cpp" -nt "$BLD/a5_mem_bench" ] || [ "$BLD/liba5_mte_kernel.so" -nt "$BLD/a5_mem_bench" ]; then
+  g++ -std=gnu++17 -O3 -march=armv8.2-a -I"$SRC" -I"$ASCEND_HOME/include" -I"$ASCEND_HOME/${{ARCH}}-linux/include" \
+    "$SRC/a5_mem_bench.cpp" "$BLD/liba5_mte_kernel.so" \
+    -L"$DRIVER_LIB" -L"$ASCEND_HOME/${{ARCH}}-linux/lib64" \
+    -Wl,-rpath,"$BLD:$DRIVER_LIB:$ASCEND_HOME/${{ARCH}}-linux/lib64" \
+    -lascendcl -lruntime -lnuma -ldl -lpthread -o "$BLD/a5_mem_bench.tmp"
+  mv -f "$BLD/a5_mem_bench.tmp" "$BLD/a5_mem_bench"
+fi
+
+"$BLD/a5_mem_bench" --suite "$TARGET_SUITE" --dev 0 --out "{REMOTE_RUN}/${{TARGET_SUITE}}.csv"
+'''
+
+procs = []
+for s, w in assign:
+    nm, ip, pt = w
+    sh_path = f'{REMOTE_REPO}/src/_run_par_{{nm}}.sh'
+    with open(sh_path, 'w', encoding='utf-8') as f:
+        f.write(build_sh)
+    os.chmod(sh_path, 0o755)
+    cmd = f"env -u BASH_ENV TARGET_SUITE={{shlex.quote(s)}} bash {{shlex.quote(sh_path)}}"
+    p = subprocess.Popen(
+        ['ssh', '-n', '-p', str(pt), '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=6',
+         '-o', 'ServerAliveInterval=15', '-o', 'ServerAliveCountMax=30',
+         '-o', 'StrictHostKeyChecking=no', '-o', 'UserKnownHostsFile=/dev/null',
+         f'root@{{ip}}', cmd],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env
+    )
+    procs.append((s, w, p))
+
+deadline = time.monotonic() + {max(60, timeout - 35)}
+results = {{}}
+while len(results) < len(procs):
+    all_done = True
+    for s, w, p in procs:
+        if s in results:
+            continue
+        rc = p.poll()
+        if rc is not None:
+            so, se = p.communicate()
+            ok_post, _, _, nc_post = is_idle(w)
+            results[s] = {{
+                'worker': w[0], 'rc': rc, 'post_idle_ok': ok_post, 'post_none_cnt': nc_post,
+                'stdout_tail': so[-1500:], 'stderr_tail': se[-800:]
+            }}
+        else:
+            all_done = False
+    if all_done:
+        break
+    if time.monotonic() >= deadline:
+        for s, w, p in procs:
+            if s not in results:
+                p.kill()
+                so, se = p.communicate()
+                results[s] = {{'worker': w[0], 'rc': -9, 'timeout': True, 'stdout_tail': so[-800:], 'stderr_tail': se[-400:]}}
+        break
+    print('__HB__', flush=True)
+    time.sleep(15)
+
+print('__DONE__' + json.dumps(results, ensure_ascii=False))
+"""
+    p = subprocess.run(
+        [*ssh_base(ssh_bin, kf), "python3 -"],
+        input=remote_py,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=timeout,
+    )
+    lines = [l for l in p.stdout.splitlines() if l.startswith(("__DONE__", "__ERR__"))]
+    if not lines:
+        sys.stderr.write(f"Parallel exec failed rc={p.returncode}: stdout={p.stdout[-800:]} stderr={p.stderr[-800:]}\n")
+        sys.exit(1)
+    tag = lines[-1]
+    if tag.startswith("__ERR__"):
+        sys.stderr.write(tag[7:] + "\n")
+        sys.exit(2)
+    res = json.loads(tag[8:])
+    bad = []
+    for s, info in res.items():
+        print(f"=== {s} ({info['worker']}) rc={info['rc']} post_idle={info.get('post_idle_ok')} ===")
+        if info.get("stdout_tail"):
+            print(info["stdout_tail"])
+        if info["rc"] != 0:
+            bad.append(s)
+            if info.get("stderr_tail"):
+                sys.stderr.write(f"[{s} stderr] " + info["stderr_tail"] + "\n")
+    if bad:
+        sys.exit(1)
+
+
 def main():
     import argparse
     parser = argparse.ArgumentParser()
@@ -332,6 +494,10 @@ def main():
         upload_sources(ssh_bin, kf, src_dir)
     if action == "upload_only":
         print("UPLOAD_ONLY_OK")
+        return
+    if action == "parallel_suites":
+        suites = cfg.get("suites", [])
+        run_parallel_suites(ssh_bin, kf, suites, timeout)
         return
     run_remote_action(ssh_bin, kf, action, extra_args, preferred_worker, timeout)
 
