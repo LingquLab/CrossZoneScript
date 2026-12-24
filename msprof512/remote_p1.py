@@ -14,6 +14,7 @@ import statistics
 import struct
 import subprocess
 import time
+import traceback
 
 ROOT=pathlib.Path('/home/ma-user/work/h30059441/runs/a5-sdma-smallpacket-20261221')
 P=ROOT/'msprof-512b-20261224'/'P1-31537'
@@ -425,6 +426,28 @@ def main(config,gate_source):
     P.mkdir(parents=True,exist_ok=True)
     os.environ['PATH']=str(CANN/'tools/profiler/bin')+':'+str(CANN/'bin')+':'+os.environ.get('PATH','')
     os.environ['LD_LIBRARY_PATH']=str(CANN/'aarch64-linux/lib64')+':/usr/local/Ascend/driver/lib64/driver:'+os.environ.get('LD_LIBRARY_PATH','')
+    if config['phase']=='P1_recovery':
+        rows=[]
+        for name,pattern in (('c8ch','c8-n2540-m1-w2-b512*.command.json'),
+            ('d4k','c32-n6250-m1-w2-b4096*.command.json')):
+            c=CASES[name];d=ROOT/c['directory'];receipt=next(iter(sorted(d.glob(pattern))))
+            prefix=receipt.name[:-len('.command.json')]
+            try:
+                validate_app(d,c,prefix,prefix+'.log',persist=False);error=None
+            except Exception:error=traceback.format_exc(limit=2)
+            raw=(d/(prefix+'.raw')).read_bytes();samples=list(struct.iter_unpack('<16Q',raw))
+            rows.append(dict(case=name,validation_error=error,first_three_samples=samples[:3],
+                field_unique_values={str(i):sorted({r[i] for r in samples})[:40] for i in (0,1,4,5,6,7,8,9,10,11,12,13,14,15)},
+                warm_sample=struct.unpack('<16Q',(d/(prefix+'.warm.raw')).read_bytes())))
+        cases=[]
+        for q in sorted(P.iterdir()):
+            if not q.is_dir():continue
+            cases.append(dict(case=q.name,capture=load(q/'capture.receipt.json') if (q/'capture.receipt.json').exists() else None,
+                validated=(q/'PROFILED_APPLICATION_VALIDATED.json').exists(),
+                attribution=(q/'HARDWARE_ATTRIBUTION_AUDIT.json').exists()))
+        print(json.dumps(dict(read_only=True,no_device_work_launched=True,live=live(),generic_validation=rows,cases=cases,
+            wait_state=load(P/'wait-state.json') if (P/'wait-state.json').exists() else None)),flush=True)
+        return
     if config['phase']=='P1_attribution':
         attribution(P/'a32-r1-collect-v2');return
     if config.get('generic_schema'):generic_schema()

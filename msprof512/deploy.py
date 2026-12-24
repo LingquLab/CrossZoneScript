@@ -11,7 +11,7 @@ import sys
 def main():
     parser=argparse.ArgumentParser();parser.add_argument('--args-file',required=True)
     config=json.loads(pathlib.Path(parser.parse_args().args_file).read_text(encoding='utf-8'))
-    phase=config['phase'];assert phase in ('P0','P1_pilot','P1','P1_inspect','P1_hardware_inspect','P1_attribution')
+    phase=config['phase'];assert phase in ('P0','P1_pilot','P1','P1_inspect','P1_hardware_inspect','P1_attribution','P1_recovery')
     ports=config.get('ports',[31537,30162]) if phase=='P0' else [31537]
     if phase=='P0':assert sorted(ports)==[30162,31537]
     else:assert config.get('port',31537)==31537
