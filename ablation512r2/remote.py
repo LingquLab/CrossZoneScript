@@ -13,6 +13,8 @@ import struct
 import sys
 import time
 import traceback
+import importlib.util
+import statistics
 
 ROOT=pathlib.Path('/home/ma-user/work/h30059441/runs/a5-sdma-smallpacket-20261221')
 P=ROOT/'ablation-512b-31537-29efe5e8'
@@ -284,11 +286,89 @@ def analyze_failure():
     print(json.dumps(a,ensure_ascii=True),flush=True)
 
 
+def wait_finalize():
+    deadline=time.time()+240
+    while live() and time.time()<deadline:time.sleep(10)
+    if live():
+        print(json.dumps(dict(state='EXISTING_RUNNER_STILL_ACTIVE',live=live(),no_replay=True)),flush=True)
+        return
+    assert not (P/'STOP_FAILURE.json').exists(),'Matrix failure latched; inspect without replay'
+    final=load(P/'FINAL_ABLATION_RESULTS.json');assert final['complete'] and final['unique_cases']==40
+    sys.path.insert(0,str(P))
+    spec=importlib.util.spec_from_file_location('ablation_seal_runner',P/'runner.py')
+    runner=importlib.util.module_from_spec(spec);spec.loader.exec_module(runner)
+    runner.proof();report=runner.module();ns=final['calibration']['empirical_ns_per_tick']
+    recomputed=report.summarize(P/'validated',ns,2)
+    assert all(recomputed[k]==final[k] for k in ('runs','ratio8to32','ns_per_tick','repeats'))
+    commands=list(P.glob('m*.command.json'));validated=list(P.glob('m*.validated.json'))
+    assert len(commands)==len(validated)==40 and len(list((P/'validated').glob('*.bin')))==40
+    results=[]
+    for f in sorted(validated):
+        a=load(f);tag=a['case'];c=load(P/(tag+'.command.json'))
+        assert load(P/(tag+'.exit.json'))['exit_code']==0
+        assert c['execution_files']==load(P/'execution-provenance.json')['files']
+        assert load(P/c['gate'])['selected_state']=='idle'
+        assert a['gate_sha256']==sha(P/c['gate'])
+        for suffix,h in a['evidence_sha256'].items():assert sha(P/(tag+'.'+suffix))==h,tag+'.'+suffix
+        assert all(a[k] is True for k in ('correct','all_checks_passed','cleanup_passed','frozen_suffix_unchanged','prepare_gate_passed_before_main'))
+        raw=(P/(tag+'.all-results.raw')).read_bytes();active=(P/(tag+'.bin')).read_bytes();w=a['workers']
+        assert len(raw)==8192 and active==raw[:w*256] and raw[w*256:]==b'\xff'*(8192-w*256)
+        assert (P/'validated'/(tag+'.bin')).read_bytes()==active
+        frozen=(P/(tag+'.frozen-arena.raw')).read_bytes();end=(P/(tag+'.final-arena.raw')).read_bytes()
+        assert len(frozen)==len(end)==3313664 and frozen[8192:]==end[8192:]
+        assert (P/(tag+'.before.workspace.raw')).read_bytes()==(P/(tag+'.afterwarm.workspace.raw')).read_bytes()
+        if a['mode'] in (3,6):
+            assert a['prepared'] and a['prepare_event_ms']>0
+            assert (P/(tag+'.before.workspace.raw')).read_bytes()==(P/(tag+'.afterprep.workspace.raw')).read_bytes()
+        else:assert not a['prepared'] and a['prepare_event_ms']==0 and not any(frozen)
+        results.append(a)
+    first=load(P/'FIRST_RESULTS.json')
+    assert first['case']=='m0-w32-b512-s1-n1-d0-r1' and first['first_case_counted_once']
+    assert sum(f.name==first['case']+'.command.json' for f in commands)==1
+    for line in (P/MANIFEST).read_text().splitlines():
+        h,name=line.split(maxsplit=1);assert sha(P/name)==h
+    elf=load(P/'FINAL_ELF_CHECK.json');assert elf['sha256']==sha(P/'kernel.bin')
+    assert sha(OLD/'BLOCKED_ABLATION_PROVENANCE.json')=='0a1dc1a7250d8e29ca51f4ef168ac4ebc379c02f64d6b5d9657290008cfa5ba7'
+    for name,h in load(OLD/'BLOCKED_ABLATION_PROVENANCE.json')['artifacts'].items():assert sha(OLD/name)==h,name
+    summary={}
+    for key,group in final['runs'].items():
+        mode=report.names.index(key.split('/')[0]);workers=int(key.split('/')[1]);events={}
+        for diag in (0,1):
+            rows=[a for a in results if a['mode']==mode and a['workers']==workers and a['diag']==diag]
+            assert len(rows)==2
+            events['off' if diag==0 else 'on']={}
+            for k in ('warm_event_ms','prepare_event_ms','main_event_ms','inclusive_event_ms','first_use_wall_ms_including_validation_cleanup'):
+                values=[a[k] for a in rows];events['off' if diag==0 else 'on'][k]=[statistics.median(values),min(values),max(values)]
+        summary[key]=dict(off=group['off'],on=group['on'],perturb_pct=group['perturb_pct'],
+            vs_baseline_pct=group['vs_baseline_pct'],events=events)
+    audit=dict(complete=True,unique_cases=40,first_B0_counted_once=True,all_evidence_hashes_revalidated=True,
+        final_loaded_elf_check=elf,summary=summary,ratio8to32=final['ratio8to32'],
+        calibration={k:final['calibration'][k] for k in ('empirical_ns_per_tick','event_intercept_ns','r_squared','fit_residual_ns')},
+        old_failed_directory_untouched=True,old_main_elf_sha256=sha(OLD/'kernel.bin'),live=[],
+        A3_scope=final['A3_scope'],M2_build_scope=final['M2_build_scope'])
+    save(P/'FINAL_ABLATION_AUDIT.json',audit)
+    files={str(f.relative_to(P)):sha(f) for f in sorted(P.rglob('*')) if f.is_file() and f.name!='FINAL_ABLATION_SEALED_PROVENANCE.json'}
+    save(P/'FINAL_ABLATION_SEALED_PROVENANCE.json',dict(artifacts=files,
+        sealed_after_runner_exit=True,reason='Include the closed runner log after its final output; preserve the original in-run provenance'))
+    audit.update(archive_directory=str(P),archive_sha256={n:sha(P/n) for n in
+        ('FINAL_ABLATION_RESULTS.json','FINAL_ABLATION_AUDIT.json','FINAL_ABLATION_SEALED_PROVENANCE.json','CLOCK_CALIBRATION.json','FINAL_ELF_CHECK.json')})
+    exported=dict(audit)
+    exported['summary']={}
+    for key,group in summary.items():
+        item=dict(group)
+        item['off']={k:group['off'][k] for k in ('wave','core_first_us','core_issue_us','core_e2e_us','e2e','per_data','per_sqe','mpps','issueSpans','wait','markerSpans','full')}
+        item['on']={k:group['on'][k] for k in ('wave','e2e','issueSpans','build','sqWrite','barriers','doorbell','total_data','per_data','mpps','first_db','min_db','max_db')}
+        exported['summary'][key]=item
+    encoded=json.dumps(exported,ensure_ascii=True);assert len(encoded.encode())<58000
+    print(encoded,flush=True)
+
+
 def main(config,assets):
     assert config['port']==31537 and socket.gethostname()=='notebook-33892208-cbd5-4420-bc87-7701f7e87bdb'
     os.environ['LD_LIBRARY_PATH']=str(CANN/'aarch64-linux/lib64')+':/usr/local/Ascend/driver/lib64/driver:'+os.environ.get('LD_LIBRARY_PATH','')
     os.environ['PATH']=str(CANN/'bin')+':'+str(CANN/'tools/bisheng_compiler/bin')+':'+os.environ.get('PATH','')
     phase=config['phase']
+    if phase=='wait_finalize':wait_finalize();return
     if phase=='analyze_failure':analyze_failure();return
     if config.get('offline_audit'):offline_audit(config.get('disassembly_detail',False))
     if phase=='inspect':

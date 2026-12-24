@@ -24,6 +24,12 @@ all data, queue, timing and cleanup checks. MATRIX requires its validated marker
 reuses its successful receipt without launching it again, then completes the
 remaining 39 independent cases. The final sample count is exactly 40.
 
+An SSH or bridge failure does not prove its child runner stopped. Inspect live
+processes and receipts before resuming; let an existing runner finish without
+replaying its matrix. Seal artifact hashes after that process exits and closes
+its log. Preserve its original in-run provenance and add a final sealed index
+so the final stdout line cannot invalidate a hash of a still-open log.
+
 Warm all 32 channels with Pages, synchronize and validate. A3/M2 require a
 32-block prepare launch, immediate synchronization, unchanged workspace and
 requests, and CheckPrep over the whole arena before launching the main kernel.
