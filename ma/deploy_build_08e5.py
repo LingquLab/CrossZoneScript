@@ -66,47 +66,41 @@ def prepare_local_repo(cache_dir: Path) -> Path:
 
 def main():
     t0 = time.monotonic()
-    cache_dir = Path.cwd() / "tilexr_cache"
-    repo_dir = prepare_local_repo(cache_dir)
-    t_clone = round(time.monotonic() - t0, 2)
-
     job_text = (HERE / "job_page.txt").read_text(encoding="utf-8")
     parsed = mw.parse_job_text(job_text)
     key_file = mw.resolve_key_file(parsed, None, None)
     port_range = mw.parse_port_range("30000:30200")
-
-    ws = mw.init_hybrid_workspace(
-        parsed=parsed,
-        key_file=key_file,
-        port_range=port_range,
-        fallback_end=31000,
-        workspace_user=USER,
-        namespace="tilexr",
-        explicit_nfs_mount="/mnt/sfsturbo",
-        timeout=90,
-    )
-    if not ws.get("all_ok"):
-        raise RuntimeError(f"init_hybrid_workspace failed: {ws}")
-
     remote_repo = f"/mnt/sfsturbo/tilexr/workspaces/{USER}/repos/{REPO_NAME}"
-    up = mw.upload_to_cluster(
-        parsed=parsed,
-        key_file=key_file,
-        port_range=port_range,
-        fallback_end=31000,
-        src_path=repo_dir,
-        dest_path=remote_repo,
-        kind="repo",
-        workspace_user=USER,
-        namespace="tilexr",
-        explicit_nfs_mount="/mnt/sfsturbo",
-        timeout=300,
-    )
-    if not up.get("ok"):
-        raise RuntimeError(f"upload failed: {up}")
-    t_up = round(time.monotonic() - t0, 2)
+    job_name = "ma-job-08e534e0-0b5b-4112-a70a-ceed43014e2c"
 
-    job_name = ws["job_name"]
+    chk = mw.run_remote(
+        parsed=parsed, key_file=key_file, port_range=port_range, fallback_end=31000,
+        exec_cmd=f'test -f "{remote_repo}/tools/urma_coalesce_bench/host/plan.cpp" && echo PRESENT || echo MISSING',
+        selected_workers=["worker-0"], timeout=30,
+    )
+    present = "PRESENT" in ((chk.get("workers") or [{}])[0].get("stdout") or "")
+    t_clone, t_up = 0.0, 0.0
+    if not present:
+        cache_dir = Path.cwd() / "tilexr_cache"
+        repo_dir = prepare_local_repo(cache_dir)
+        t_clone = round(time.monotonic() - t0, 2)
+        up = mw.upload_to_cluster(
+            parsed=parsed,
+            key_file=key_file,
+            port_range=port_range,
+            fallback_end=31000,
+            src_path=repo_dir,
+            dest_path=remote_repo,
+            kind="repo",
+            workspace_user=USER,
+            namespace="tilexr",
+            explicit_nfs_mount="/mnt/sfsturbo",
+            timeout=300,
+        )
+        if not up.get("ok"):
+            raise RuntimeError(f"upload failed: {up}")
+        t_up = round(time.monotonic() - t0, 2)
+
     local_build = f"/tmp/tilexr/{USER}/{job_name}/build-{SHORT}"
     install_dir = f"{remote_repo}/install"
     bin_dir = f"{remote_repo}/bin"
