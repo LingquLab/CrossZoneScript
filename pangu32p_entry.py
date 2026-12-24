@@ -1,0 +1,100 @@
+#!/usr/bin/env python3
+"""Compact generic entry wrapper invoking run_pangu32p_driver with standard model hyperparameters."""
+
+from __future__ import annotations
+
+import argparse
+import json
+from pathlib import Path
+import sys
+import tempfile
+import warnings
+
+warnings.simplefilter("ignore")
+
+import run_pangu32p_driver as drv
+
+DEFAULT_PANGU_ARGS = [
+    "--num-layers", "6",
+    "--hidden-size", "1024",
+    "--num-attention-heads", "8",
+    "--group-query-attention",
+    "--num-query-groups", "4",
+    "--ffn-hidden-size", "2816",
+    "--seq-length", "1024",
+    "--max-position-embeddings", "1024",
+    "--micro-batch-size", "1",
+    "--global-batch-size", "32",
+    "--tensor-model-parallel-size", "2",
+    "--pipeline-model-parallel-size", "2",
+    "--sequence-parallel",
+    "--use-distributed-optimizer",
+    "--normalization", "RMSNorm",
+    "--swiglu",
+    "--position-embedding-type", "rope",
+    "--tokenizer-type", "NullTokenizer",
+    "--vocab-size", "32000",
+    "--mock-data",
+    "--lr", "1e-4",
+    "--min-lr", "1e-5",
+    "--lr-decay-style", "cosine",
+    "--weight-decay", "0.1",
+    "--clip-grad", "1.0",
+    "--eval-iters", "0",
+    "--eval-interval", "1000",
+    "--transformer-impl", "local",
+    "--use-deter-comp",
+]
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--args-file", required=True)
+    ns = parser.parse_args()
+    raw = json.loads(Path(ns.args_file).read_text(encoding="utf-8"))
+    ws = raw["ws"]
+    data_dir = f"{ws}/mock_data_dir"
+    pangu_args = list(DEFAULT_PANGU_ARGS) + ["--data-path", data_dir]
+    if raw.get("extra_args"):
+        pangu_args += list(raw["extra_args"])
+    mode = raw.get("mode", "smoke")
+    run_tag = raw["run_tag"]
+    expanded = {
+        "ssh_bin": raw["ssh_bin"],
+        "key_path": raw["key_path"],
+        "entry_host": raw["host"],
+        "entry_port": int(raw["port"]),
+        "entry_user": "root",
+        "exec_timeout": int(raw.get("timeout", 1500 if mode == "full" else 540)),
+        "remote_cfg": {
+            "mode": mode,
+            "run_root": f"{ws}/runs/{run_tag}",
+            "local_tmp_root": raw["tmp"],
+            "pangu_source": f"{ws}/pangu-source",
+            "rank_table_32p": f"{ws}/jobstart_hccl_32p.json",
+            "mkdir_dirs": [data_dir],
+            "worker_ips": raw["ips"],
+            "worker_ssh_port": int(raw.get("wport", 2222)),
+            "module": "PanGu.entrypoints.pretrain_omni",
+            "check_args_first": False,
+            "base_master_port": int(raw.get("mport", 29631)),
+            "smoke_iters": int(raw.get("iters", 10)),
+            "smoke_step_every": int(raw.get("every", 1)),
+            "full_iters": int(raw.get("iters", 100)),
+            "full_step_every": int(raw.get("every", 10)),
+            "round_timeout": int(raw.get("rtimeout", 900 if mode == "full" else 420)),
+            "pangu_args": pangu_args,
+        },
+    }
+    with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False, encoding="utf-8") as tf:
+        json.dump(expanded, tf)
+        tmp_path = tf.name
+    try:
+        sys.argv = [sys.argv[0], "--args-file", tmp_path]
+        return drv.main()
+    finally:
+        Path(tmp_path).unlink(missing_ok=True)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
