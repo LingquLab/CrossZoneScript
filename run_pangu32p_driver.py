@@ -348,6 +348,16 @@ def _run_round(cfg, tag, enable_tilexr, train_iters, step_every, master_port, ba
     import shlex
     ascend_exports = [f"export {k}={shlex.quote(os.environ[k])}" for k in ascend_keys if os.environ.get(k)]
 
+    # Ensure run_site/sitecustomize.py registers cann_ops_nn before PanGu imports fused_swiglu
+    # (zero edits to PanGu or TileXR source, symmetric across A1/C/A2).
+    site_dir = base_dir / "run_site"
+    site_dir.mkdir(parents=True, exist_ok=True)
+    (site_dir / "sitecustomize.py").write_text(
+        "try:\n    import cann_ops_nn  # noqa: F401\nexcept Exception:\n    pass\n",
+        encoding="utf-8",
+    )
+    py_path = f"{site_dir}:{psrc}"
+
     def launch_one(item):
         node_rank, ip = item
         log_file = log_dir / f"node{node_rank}.log"
@@ -361,7 +371,7 @@ def _run_round(cfg, tag, enable_tilexr, train_iters, step_every, master_port, ba
             *ascend_exports,
             f"cd {psrc!r}",
             *[f"unset {k} || true" for k in env_unset],
-            f"export PYTHONPATH={psrc!r}",
+            f"export PYTHONPATH={py_path!r}",
             f"export PYTHONPYCACHEPREFIX={pycache_dir!r}",
             f"export ASCEND_PROCESS_LOG_PATH={plog_dir!r}",
             f"export RANK_TABLE_FILE={rt_path!r}",
@@ -374,7 +384,7 @@ def _run_round(cfg, tag, enable_tilexr, train_iters, step_every, master_port, ba
         ]
         if enable_tilexr:
             shell_lines.append(f"export LD_PRELOAD={plib!r}")
-        import shlex
+        shell_lines.append("env | grep -E '^(LD_PRELOAD|TILEXR_|IBV_|RDMAV_|PANGU_TILEXR_)' | sort > " + shlex.quote(str(log_dir / f"env{node_rank}.txt")) + " || true")
         arg_str = " ".join(shlex.quote(str(x)) for x in extra_args)
         cmd = (
             f"torchrun --nnodes={len(worker_ips)} --nproc_per_node=8 "
@@ -386,13 +396,25 @@ def _run_round(cfg, tag, enable_tilexr, train_iters, step_every, master_port, ba
         shell_lines.append("echo \"__NODE_RC=$RC\"")
         script = "\n".join(shell_lines) + "\n"
         t0 = time.monotonic()
-        if node_rank == 0:
-            p = subprocess.run(["bash", "-s"], input=script, capture_output=True, text=True, timeout=cfg.get("round_timeout", 900))
-        else:
-            p = subprocess.run(_ssh_argv(ip, ssh_port, "bash -s"), input=script, capture_output=True, text=True, timeout=cfg.get("round_timeout", 900))
+        argv = ["bash", "-s"] if node_rank == 0 else _ssh_argv(ip, ssh_port, "bash -s")
+        try:
+            proc = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True)
+            so, se = proc.communicate(input=script, timeout=cfg.get("round_timeout", 900))
+            rc_raw = proc.returncode
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(proc.pid, signal.SIGTERM)
+                so, se = proc.communicate(timeout=8)
+            except Exception:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except OSError:
+                    pass
+                so, se = "", ""
+            rc_raw = 124
         dt = time.monotonic() - t0
-        m = re.search(r"__NODE_RC=(\d+)", p.stdout or "")
-        rc = int(m.group(1)) if m else p.returncode
+        m = re.search(r"__NODE_RC=(\d+)", so or "")
+        rc = int(m.group(1)) if m else rc_raw
         return str(node_rank), {"ip": ip, "rc": rc, "wall_s": round(dt, 2), "log": str(log_file)}
 
     t_start = time.monotonic()
@@ -423,11 +445,14 @@ def _run_round(cfg, tag, enable_tilexr, train_iters, step_every, master_port, ba
             tails[k] = (" | ".join(errs[:6]) + " || " + parsed["tail"][-400:]) if errs else parsed["tail"][-600:]
 
     all_ok = all(v["rc"] == 0 for v in nodes.values())
+    env0_p = log_dir / "env0.txt"
+    env0_txt = env0_p.read_text(encoding="utf-8", errors="replace").strip() if env0_p.is_file() else ""
     res = {
         "tag": tag,
         "enable_tilexr": enable_tilexr,
         "master_port": master_port,
         "all_ok": all_ok,
+        "env_audit_node0": env0_txt.splitlines()[:20],
         "wall_s": total_wall,
         "nodes": nodes,
         "loss_count": len(merged_losses),
