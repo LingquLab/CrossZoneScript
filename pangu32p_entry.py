@@ -72,7 +72,7 @@ def main() -> int:
             "clean_self_first": bool(raw.get("clean_self", False)),
             "wheel_path": f"{ws}/pkgs/tilexr_straggler-0.2.6-py3-none-linux_aarch64.whl",
             "mkdir_dirs": [data_dir],
-            "worker_ips": raw["ips"],
+            "worker_ips": raw.get("ips", []),
             "worker_ssh_port": int(raw.get("wport", 2222)),
             "module": "PanGu.entrypoints.pretrain_omni",
             "check_args_first": bool(raw.get("chk_args", False)),
@@ -84,6 +84,9 @@ def main() -> int:
             "round_timeout": int(raw.get("rtimeout", 900 if mode == "full" else 420)),
             "pangu_args": pangu_args,
     }
+    if raw.get("pool"):
+        remote_cfg["auto_pick_pool"] = raw["pool"]
+        remote_cfg["auto_pick_count"] = int(raw.get("pick_n", 4))
     if raw.get("build_mr", False):
         remote_cfg["build_mr_data"] = {
             "data_dir": data_dir,

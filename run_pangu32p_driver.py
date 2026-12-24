@@ -353,9 +353,14 @@ def _run_round(cfg, tag, enable_tilexr, train_iters, step_every, master_port, ba
         "ASCEND_AICPU_PATH", "TOOLCHAIN_HOME", "PATH",
     )
     import shlex
-    ascend_exports = [f"export {k}={shlex.quote(os.environ[k])}" for k in ascend_keys if os.environ.get(k)]
+    inh = cfg.get("inherited_env") or {}
+    ascend_exports = [
+        f"export {k}={shlex.quote(inh.get(k) or os.environ[k])}"
+        for k in ascend_keys
+        if (inh.get(k) or os.environ.get(k))
+    ]
     # Preserve container PYTHONPATH (e.g., /usr/local/Ascend/cann-*/python/site-packages for cann_ops_nn!)
-    base_pypath = os.environ.get("PYTHONPATH", "")
+    base_pypath = inh.get("PYTHONPATH") or os.environ.get("PYTHONPATH", "")
     full_pypath = f"{psrc}:{base_pypath}" if base_pypath else f"{psrc}"
 
     import threading
@@ -530,6 +535,10 @@ def _run_round(cfg, tag, enable_tilexr, train_iters, step_every, master_port, ba
 
 def main():
     cfg = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+    for _k in ("PATH", "LD_LIBRARY_PATH", "PYTHONPATH"):
+        _v = (cfg.get("inherited_env") or {}).get(_k)
+        if _v:
+            os.environ[_k] = _v
     base_dir = Path(cfg["run_root"])
     base_dir.mkdir(parents=True, exist_ok=True)
     result = {"mode": cfg["mode"], "run_root": str(base_dir)}
@@ -763,16 +772,56 @@ def main() -> int:
         cfg_b64 = base64.b64encode(cfg_json.encode("utf-8")).decode("ascii")
         run_root = args["remote_cfg"]["run_root"]
         wrapper = (
-            "import base64, subprocess, sys\n"
+            "import base64, concurrent.futures, json, os, subprocess, sys\n"
             "from pathlib import Path\n"
             f"d = Path({run_root!r})\n"
             "d.mkdir(parents=True, exist_ok=True)\n"
             "drv = d / 'driver.py'\n"
-            "cfg = d / 'cfg.json'\n"
+            "cfg_p = d / 'cfg.json'\n"
             f"drv.write_bytes(base64.b64decode({drv_b64!r}))\n"
-            f"cfg.write_bytes(base64.b64decode({cfg_b64!r}))\n"
-            "p = subprocess.run([sys.executable, '-B', str(drv), str(cfg)], capture_output=False)\n"
-            "sys.exit(p.returncode)\n"
+            f"cfg = json.loads(base64.b64decode({cfg_b64!r}).decode('utf-8'))\n"
+            "pool = cfg.pop('auto_pick_pool', None)\n"
+            "if pool:\n"
+            "    wport = int(cfg.get('worker_ssh_port', 2222))\n"
+            "    need = int(cfg.pop('auto_pick_count', 4))\n"
+            "    probe = 'import json,os,subprocess; s=subprocess.run([\"npu-smi\",\"info\"],capture_output=True,text=True,timeout=10).stdout; idle=sum(1 for l in s.splitlines() if \"No running processes found in NPU\" in l); hk=os.path.isfile(\"/root/.ssh/id_rsa\"); print(\"BP\"); print(json.dumps({\"i\":idle,\"k\":hk})); print(\"EP\")'\n"
+            "    def _chk(item):\n"
+            "        wi, ip = int(item[0]), item[1]\n"
+            "        av = ['python3','-B','-'] if wi == 0 else ['ssh','-F','none','-T','-i','/root/.ssh/id_rsa','-p',str(wport),'-o','StrictHostKeyChecking=no','-o','UserKnownHostsFile=/dev/null','-o','BatchMode=yes','-o','ConnectTimeout=8','-o','LogLevel=ERROR',f'root@{ip}','python3 -B -']\n"
+            "        try:\n"
+            "            r = subprocess.run(av, input=probe, capture_output=True, text=True, timeout=18)\n"
+            "            so = (r.stdout or '').replace('\\r','')\n"
+            "            if 'BP\\n' in so and 'EP' in so:\n"
+            "                return wi, ip, json.loads(so.split('BP\\n',1)[1].split('EP',1)[0].strip())\n"
+            "        except Exception:\n"
+            "            pass\n"
+            "        return wi, ip, {'i': -1, 'k': False}\n"
+            "    with concurrent.futures.ThreadPoolExecutor(max_workers=len(pool)) as ex:\n"
+            "        rows = list(ex.map(_chk, pool))\n"
+            "    free = [(wi, ip, st) for wi, ip, st in rows if st.get('i') == 8]\n"
+            "    free.sort(key=lambda t: (0 if t[2].get('k') else 1))\n"
+            "    if len(free) < need:\n"
+            "        print('BEGIN_DRV_JSON'); print(json.dumps({'aborted':'insufficient_idle_workers','need':need,'seen':{str(wi):{'ip':ip,'i':st.get('i')} for wi,ip,st in rows}})); print('END_DRV_JSON'); sys.exit(0)\n"
+            "    chosen = free[:need]\n"
+            "    if not chosen[0][2].get('k'):\n"
+            "        print('BEGIN_DRV_JSON'); print(json.dumps({'aborted':'master_missing_ssh_key','chosen':[c[0] for c in chosen]})); print('END_DRV_JSON'); sys.exit(0)\n"
+            "    cfg['worker_indices'] = [c[0] for c in chosen]\n"
+            "    cfg['worker_ips'] = [c[1] for c in chosen]\n"
+            "    inh_keys = ('LD_LIBRARY_PATH','PYTHONPATH','ASCEND_HOME_PATH','ASCEND_TOOLKIT_HOME','ASCEND_OPP_PATH','ASCEND_CUSTOM_OPP_PATH','ATB_HOME_PATH','ASCEND_AICPU_PATH','TOOLCHAIN_HOME','PATH')\n"
+            "    cfg['inherited_env'] = {k: os.environ[k] for k in inh_keys if os.environ.get(k)}\n"
+            "    cfg_p.write_text(json.dumps(cfg), encoding='utf-8')\n"
+            "    if chosen[0][0] == 0:\n"
+            "        p = subprocess.run([sys.executable, '-B', str(drv), str(cfg_p)], capture_output=False)\n"
+            "    else:\n"
+            "        m_ip = chosen[0][1]\n"
+            "        py_bin = os.environ.get('CONDA_PYTHON_EXE') or sys.executable\n"
+            "        av = ['ssh','-F','none','-T','-i','/root/.ssh/id_rsa','-p',str(wport),'-o','StrictHostKeyChecking=no','-o','UserKnownHostsFile=/dev/null','-o','BatchMode=yes','-o','ConnectTimeout=15','-o','ServerAliveInterval=30','-o','ServerAliveCountMax=20','-o','LogLevel=ERROR',f'root@{m_ip}',f'{py_bin} -B {str(drv)!r} {str(cfg_p)!r}']\n"
+            "        p = subprocess.run(av, capture_output=False)\n"
+            "    sys.exit(p.returncode)\n"
+            "else:\n"
+            "    cfg_p.write_text(json.dumps(cfg), encoding='utf-8')\n"
+            "    p = subprocess.run([sys.executable, '-B', str(drv), str(cfg_p)], capture_output=False)\n"
+            "    sys.exit(p.returncode)\n"
         )
         p = subprocess.run(
             base + ["python3 -B -"],
