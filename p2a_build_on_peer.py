@@ -39,6 +39,7 @@ with tarfile.open(tgz, "r:gz") as tf:
 # Read reference CMakeCache for exact verbs-sdk path and prior TILEXR_/CMAKE_ settings
 ref_cache = Path(cfg["ref_cache"])
 verbs_inc = ""
+ibv_ext = ""
 ref_flags = []
 if ref_cache.is_file():
     for ln in ref_cache.read_text(encoding="utf-8", errors="replace").splitlines():
@@ -46,7 +47,9 @@ if ref_cache.is_file():
             m = re.search(r"-I([^\\s]+verbs-sdk[^\\s]*)", ln)
             if m:
                 verbs_inc = m.group(1)
-        if any(ln.startswith(k) for k in ("TILEXR_", "CMAKE_BUILD_TYPE:", "CMAKE_CXX_STANDARD:", "CMAKE_CXX_FLAGS:STRING=", "TILEXR_IBV_EXTEND_INCLUDE")):
+        if ln.startswith("TILEXR_IBV_EXTEND_INCLUDE:PATH="):
+            ibv_ext = ln.split("=", 1)[1].strip()
+        if any(ln.startswith(k) for k in ("TILEXR_", "CMAKE_BUILD_TYPE:", "CMAKE_CXX_STANDARD:", "CMAKE_CXX_FLAGS:STRING=", "TILEXR_IBV_EXTEND_INCLUDE", "ASCEND_DRIVER")):
             ref_flags.append(ln[:160])
 
 verbs_ok = bool(verbs_inc) and (Path(verbs_inc) / "infiniband/verbs.h").is_file()
@@ -59,15 +62,29 @@ if not verbs_ok:
 def run_sh(cmd, t=300):
     return subprocess.run(["bash", "-lc", cmd], capture_output=True, text=True, timeout=t)
 
-env_prefix = "source /usr/local/Ascend/cann-9.2.2/set_env.sh >/dev/null 2>&1 || true; "
+# Create user-writable ASCEND_DRIVER_PATH shim if /usr/local/Ascend/driver/kernel/inc is unreadable
+shim = base / "driver_shim"
+drv_export = ""
+if not os.access("/usr/local/Ascend/driver/kernel/inc", os.R_OK):
+    if shim.exists(): shutil.rmtree(shim)
+    (shim / "kernel").mkdir(parents=True, exist_ok=True)
+    os.symlink("/usr/local/Ascend/driver/lib64", shim / "lib64")
+    cann_drv_inc = "/usr/local/Ascend/cann-9.2.2/aarch64-linux/include/driver"
+    if Path(cann_drv_inc).is_dir():
+        os.symlink(cann_drv_inc, shim / "kernel/inc")
+        drv_export = f"export ASCEND_DRIVER_PATH={str(shim)!r}; "
+
+env_prefix = "source /usr/local/Ascend/cann-9.2.2/set_env.sh >/dev/null 2>&1 || true; " + drv_export
 gen_args = ["-G", "Ninja"] if shutil.which("ninja") else []
+extra_ibv = [f"-DTILEXR_IBV_EXTEND_INCLUDE={ibv_ext!r}"] if (ibv_ext and Path(ibv_ext).is_dir()) else []
 cfg_cmd = env_prefix + " ".join([
-    "cmake", "-S", shlex_quote(str(src)) if False else repr(str(src)), "-B", repr(str(bld)),
+    "cmake", "-S", repr(str(src)), "-B", repr(str(bld)),
     *gen_args,
     "-DCMAKE_BUILD_TYPE=Release",
     "-DCMAKE_CXX_STANDARD=14",
     f"-DCMAKE_CXX_FLAGS={('-I' + verbs_inc)!r}",
     f"-DCMAKE_REQUIRED_INCLUDES={verbs_inc!r}",
+    *extra_ibv,
     "-DTILEXR_BUILD_DIAGNOSTICS=ON",
     "-DTILEXR_BUILD_RDMA=ON",
     "-DTILEXR_DIAGNOSTICS_SOC_TYPE=Ascend950DT",
