@@ -30,7 +30,7 @@ DEFAULT_PANGU_ARGS = [
     "--sequence-parallel",
     "--use-distributed-optimizer",
     "--normalization", "RMSNorm",
-    "--swiglu",
+    "--untie-embeddings-and-output-weights",
     "--position-embedding-type", "rope",
     "--tokenizer-type", "NullTokenizer",
     "--vocab-size", "32000",

@@ -339,6 +339,15 @@ def _run_round(cfg, tag, enable_tilexr, train_iters, step_every, master_port, ba
     if not enable_tilexr:
         env_unset.append("LD_PRELOAD")
 
+    # Capture worker-0 container Ascend runtime env (sshd strips container LD_LIBRARY_PATH on peers!)
+    ascend_keys = (
+        "LD_LIBRARY_PATH", "ASCEND_HOME_PATH", "ASCEND_TOOLKIT_HOME",
+        "ASCEND_OPP_PATH", "ASCEND_CUSTOM_OPP_PATH", "ATB_HOME_PATH",
+        "ASCEND_AICPU_PATH", "TOOLCHAIN_HOME", "PATH",
+    )
+    import shlex
+    ascend_exports = [f"export {k}={shlex.quote(os.environ[k])}" for k in ascend_keys if os.environ.get(k)]
+
     def launch_one(item):
         node_rank, ip = item
         log_file = log_dir / f"node{node_rank}.log"
@@ -349,6 +358,7 @@ def _run_round(cfg, tag, enable_tilexr, train_iters, step_every, master_port, ba
             "set -uo pipefail",
             f"mkdir -p {plog_dir!r} {pycache_dir!r} {str(log_dir)!r}",
             "source /usr/local/Ascend/ascend-toolkit/set_env.sh >/dev/null 2>&1 || true",
+            *ascend_exports,
             f"cd {psrc!r}",
             *[f"unset {k} || true" for k in env_unset],
             f"export PYTHONPATH={psrc!r}",
