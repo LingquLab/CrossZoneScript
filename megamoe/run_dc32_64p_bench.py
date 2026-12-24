@@ -19,7 +19,7 @@ GATEWAY_PORT = "31586"
 GATEWAY_USER = "root"
 KEY_NAME = "public_huabei3_fp8"
 REPO_URL = "https://github.com/LingquLab/DeepGEMM-Ascend.git"
-TARGET_COMMIT = "aaade455c3ddbcf07369df19b8a2dcca7ef9682e"
+TARGET_COMMIT = "450e6e88b25dd71c7509b6964c913253eb7bc4a8"
 TARGET_BRANCH = "codex/megamoe-pooled-dc32-fused"
 REMOTE_REPO = "/mnt/sfsturbo/tilexr/workspaces/admin/repos/DeepGEMM-Ascend-dc32-fused"
 REMOTE_TMP_BUILD = "/tmp/tilexr/admin/b9db057a-c06e-4853-860e-08173a9db68c/build_dc32"
@@ -66,9 +66,9 @@ def extract_marker(text: str, begin: str, end: str) -> str:
     return text[i + len(begin):j].strip()
 
 
-def sync_and_rebuild_host(key_path: str) -> dict:
+def sync_and_rebuild_all(key_path: str) -> dict:
     t0 = time.time()
-    with tempfile.TemporaryDirectory(prefix="dg_diag_") as tmpdir:
+    with tempfile.TemporaryDirectory(prefix="dg_wrap_") as tmpdir:
         repo = Path(tmpdir) / "repo"
         subprocess.run(
             ["git", "clone", "--quiet", "--depth", "1", "--branch", TARGET_BRANCH, REPO_URL, str(repo)],
@@ -81,40 +81,39 @@ def sync_and_rebuild_host(key_path: str) -> dict:
             subprocess.run(["git", "-C", str(repo), "checkout", "--quiet", TARGET_COMMIT],
                            check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60)
             sha = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
-        host_bytes = (repo / "tests/megamoe_pooled/full5_distributed_host.cpp").read_bytes()
-        host_bytes = host_bytes.replace(b"\r\n", b"\n")
+        hdr_bytes = (repo / "deep_gemm/include/deep_gemm/megamoe_pooled/dispatch/transport.hpp").read_bytes()
+        hdr_bytes = hdr_bytes.replace(b"\r\n", b"\n")
 
-    dst_host = f"{REMOTE_REPO}/tests/megamoe_pooled/full5_distributed_host.cpp"
+    dst_hdr = f"{REMOTE_REPO}/deep_gemm/include/deep_gemm/megamoe_pooled/dispatch/transport.hpp"
     p_up = subprocess.run(
-        ssh_cmd(key_path, f"bash --noprofile --norc -c \"cat > '{dst_host}.tmp' && mv -f '{dst_host}.tmp' '{dst_host}' && echo ===HOST_OK===\""),
-        input=host_bytes, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60,
+        ssh_cmd(key_path, f"bash --noprofile --norc -c \"cat > '{dst_hdr}.tmp' && mv -f '{dst_hdr}.tmp' '{dst_hdr}' && echo ===HDR_OK===\""),
+        input=hdr_bytes, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60,
     )
-    if p_up.returncode != 0 or b"===HOST_OK===" not in p_up.stdout:
-        raise RuntimeError(f"host upload failed rc={p_up.returncode} err={clean_text(p_up.stderr.decode('utf-8','replace'))}")
+    if p_up.returncode != 0 or b"===HDR_OK===" not in p_up.stdout:
+        raise RuntimeError(f"hdr upload failed rc={p_up.returncode} err={clean_text(p_up.stderr.decode('utf-8','replace'))}")
 
     build_sh = f"""set -euo pipefail
 source /usr/local/Ascend/cann/set_env.sh
 cd '{REMOTE_REPO}'
+export TILEXR_PREFIX='{TILEXR_PREFIX}'
+export TILEXR_INCLUDE_DIR='{TILEXR_PREFIX}/include'
+export TILEXR_LIBRARY_DIR='{TILEXR_PREFIX}/lib64'
+rm -rf '{REMOTE_TMP_BUILD}'
 mkdir -p '{REMOTE_TMP_BUILD}' '{REMOTE_FINAL_BUILD}'
-g++ -std=c++20 -O2 -Wall -Wextra -Werror \
-    -Ideep_gemm/include \
-    -I'{TILEXR_PREFIX}/include' \
-    -I"$ASCEND_HOME_PATH/include" \
-    tests/megamoe_pooled/full5_distributed_host.cpp \
-    -L'{TILEXR_PREFIX}/lib64' -ltile-comm -L"$ASCEND_HOME_PATH/lib64" -lascendcl -ldl \
-    -Wl,-rpath,'{TILEXR_PREFIX}/lib64' -Wl,-rpath,"$ASCEND_HOME_PATH/lib64" \
-    -o '{REMOTE_TMP_BUILD}/full5_distributed_host'
-cp -f '{REMOTE_TMP_BUILD}/full5_distributed_host' '{REMOTE_FINAL_BUILD}/full5_distributed_host.tmp.$$'
-mv -f '{REMOTE_FINAL_BUILD}/full5_distributed_host.tmp.$$' '{REMOTE_FINAL_BUILD}/full5_distributed_host'
-echo "===BUILD_HOST_OK==="
+bash --noprofile --norc tests/megamoe_pooled/run_full5_distributed.sh build '{REMOTE_TMP_BUILD}'
+for f in full5_distributed.o full5_distributed_profiled.o full5_distributed_host; do
+    cp -f "{REMOTE_TMP_BUILD}/$f" "{REMOTE_FINAL_BUILD}/$f.tmp.$$"
+    mv -f "{REMOTE_FINAL_BUILD}/$f.tmp.$$" "{REMOTE_FINAL_BUILD}/$f"
+done
+echo "===BUILD_ALL_OK==="
 """
     p_b = subprocess.run(
         ssh_cmd(key_path, "bash --noprofile --norc -s"),
-        input=build_sh.encode("utf-8"), stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=180,
+        input=build_sh.encode("utf-8"), stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=360,
     )
-    if p_b.returncode != 0 or b"===BUILD_HOST_OK===" not in p_b.stdout:
+    if p_b.returncode != 0 or b"===BUILD_ALL_OK===" not in p_b.stdout:
         raise RuntimeError(
-            f"host rebuild failed rc={p_b.returncode} out={clean_text(p_b.stdout.decode('utf-8','replace'))[-800:]} "
+            f"rebuild failed rc={p_b.returncode} out={clean_text(p_b.stdout.decode('utf-8','replace'))[-800:]} "
             f"err={clean_text(p_b.stderr.decode('utf-8','replace'))[-800:]}"
         )
     return {"commit": sha, "rebuild_elapsed_s": round(time.time() - t0, 1)}
@@ -123,7 +122,7 @@ echo "===BUILD_HOST_OK==="
 def main():
     t0 = time.time()
     key_path = find_ssh_key()
-    rebuild_info = sync_and_rebuild_host(key_path)
+    rebuild_info = sync_and_rebuild_all(key_path)
 
     remote_py = Path(__file__).with_name("remote_run_dc32_64p.py").read_bytes()
     proc = subprocess.run(
