@@ -344,11 +344,12 @@ print("__CASE_METRICS__" + json.dumps(out, ensure_ascii=False, separators=(",", 
 '''
 
 
-def make_case_script(case_id: str, subdir: str, gmm_opt: int, domain: int,
+def make_case_script(case_id: str, subdir: str, gmm_opt: int | None, domain: int,
                      repo_dir: str, build_subdir: str, out_base: str,
                      master_addr: str, master_port: int, job_id: str, run_root: str) -> str:
     parse_b64 = base64.b64encode(PARSE_CASE_PY.encode("utf-8")).decode("ascii")
     prof_dir = f"{out_base}/{subdir}"
+    gmm_opt_arg = f"  --gmm-opt {gmm_opt} \\\n" if gmm_opt is not None else ""
     return f'''set -euo pipefail
 IDLE_LINES=$(npu-smi info | grep -c 'No running processes found in NPU' || true)
 if [ "$IDLE_LINES" -ne 8 ]; then
@@ -381,8 +382,7 @@ python3 tests/megamoe_pooled/run_full5_distributed.py \\
   --tokens 1024 --local-experts 6 --topk 6 --shared 1 \\
   --verify 1 --warmup 5 --iterations 25 \\
   --clock-align 1 --cold-l2 1 --profile 1 \\
-  --gmm-opt {gmm_opt} \\
-  --profile-dir "$PROF_DIR" \\
+{gmm_opt_arg}  --profile-dir "$PROF_DIR" \\
   --timeout 300 >/tmp/l2exp_{case_id}_n${{MA_NODE_RANK}}.out
 
 if [ "$MA_NODE_RANK" -eq 0 ]; then
@@ -589,15 +589,17 @@ def main() -> int:
         for c in cases:
             cid = c["id"]
             subdir = c["subdir"]
-            gmm_opt = int(c["gmm_opt"])
+            gmm_opt = int(c["gmm_opt"]) if c.get("gmm_opt") is not None else None
             domain = int(c["domain"])
+            c_repo_dir = c.get("repo_dir") or repo_dir
+            c_build_subdir = c.get("build_subdir") or build_subdir
             script = make_case_script(
                 case_id=cid,
                 subdir=subdir,
                 gmm_opt=gmm_opt,
                 domain=domain,
-                repo_dir=repo_dir,
-                build_subdir=build_subdir,
+                repo_dir=c_repo_dir,
+                build_subdir=c_build_subdir,
                 out_base=out_base,
                 master_addr=master_addr,
                 master_port=master_port,
