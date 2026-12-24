@@ -815,7 +815,7 @@ def main():
     args, _ = parser.parse_known_args()
 
     patch_path = Path(__file__).resolve().parent / "t9_opt1.patch"
-    patch_bytes = patch_path.read_bytes()
+    patch_bytes = patch_path.read_bytes().replace(b"\r\n", b"\n")
     build_id = f"{args.tag}_{hashlib.sha256(patch_bytes).hexdigest()[:12]}"
 
     opt_repo = f"/mnt/sfsturbo/tilexr/workspaces/admin/repos/tilexr_{args.tag}"
