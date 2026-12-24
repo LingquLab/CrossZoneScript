@@ -814,7 +814,7 @@ def main() -> int:
             "        p = subprocess.run([sys.executable, '-B', str(drv), str(cfg_p)], capture_output=False)\n"
             "    else:\n"
             "        m_ip = chosen[0][1]\n"
-            "        py_bin = os.environ.get('CONDA_PYTHON_EXE') or sys.executable\n"
+            "        py_bin = sys.executable\n"
             "        av = ['ssh','-F','none','-T','-i','/root/.ssh/id_rsa','-p',str(wport),'-o','StrictHostKeyChecking=no','-o','UserKnownHostsFile=/dev/null','-o','BatchMode=yes','-o','ConnectTimeout=15','-o','ServerAliveInterval=30','-o','ServerAliveCountMax=20','-o','LogLevel=ERROR',f'root@{m_ip}',f'{py_bin} -B {str(drv)!r} {str(cfg_p)!r}']\n"
             "        p = subprocess.run(av, capture_output=False)\n"
             "    sys.exit(p.returncode)\n"
