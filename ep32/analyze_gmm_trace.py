@@ -1,3 +1,5 @@
+import argparse
+import base64
 import json
 import sys
 from pathlib import Path
@@ -130,13 +132,13 @@ print(json.dumps(out, indent=2))
 
 
 def main():
-    args = json.loads(sys.argv[1]) if len(sys.argv) > 1 else {}
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--args-file", type=Path, required=True)
+    args = json.loads(parser.parse_args().args_file.read_text(encoding="utf-8"))
     ma_script = ar.find_ma_script()
-    job_file = args["job_file"]
+    job_file = Path(args["job_file"])
     worker = args.get("worker", "worker-2")
     dirs_json = json.dumps(args["dirs"])
-    # Encode script in base64 to avoid shell quoting issues
-    import base64
     b64_py = base64.b64encode(REMOTE_PY.encode("utf-8")).decode("ascii")
     b64_arg = base64.b64encode(dirs_json.encode("utf-8")).decode("ascii")
     cmd = (
@@ -146,13 +148,12 @@ def main():
         f"r=subprocess.run([sys.executable, '-c', code, arg], text=True, capture_output=True); "
         f"sys.stdout.write(r.stdout); sys.stderr.write(r.stderr); sys.exit(r.returncode)\""
     )
-    res = ar.ma_exec(ma_script, job_file, worker, cmd, timeout=120)
-    if res["rc"] != 0:
-        sys.stderr.write(json.dumps(res, ensure_ascii=False))
+    rc, d = ar.ma_exec(ma_script, job_file, worker, cmd, timeout=120)
+    if rc != 0:
+        sys.stderr.write(json.dumps({"rc": rc, "detail": d}, ensure_ascii=False))
         sys.exit(1)
-    # ma_exec returns stdout wrapped per worker or raw
-    w_out = res.get("stdout", "")
-    # Find JSON start
+    w0 = d["workers"][0] if isinstance(d, dict) and d.get("workers") else d
+    w_out = (w0.get("stdout") or "") if isinstance(w0, dict) else str(w0)
     idx = w_out.find("{")
     if idx >= 0:
         print(w_out[idx:])
