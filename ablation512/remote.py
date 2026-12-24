@@ -205,11 +205,68 @@ def offline_audit(detail=False):
     print(json.dumps(a,ensure_ascii=True),flush=True)
 
 
+def analyze_failure():
+    assert not live()
+    stop=load(P/'STOP_FAILURE.json');tag=stop['case']
+    assert tag=='m0-w32-b512-s1-n1-d0-r1' and stop['exit_code']==20
+    receipt=load(P/(tag+'.exit.json'));command_data=load(P/(tag+'.command.json'))
+    gate_data=load(P/command_data['gate']);end=receipt['finished_epoch'];begin=gate_data['query_started_epoch']
+    warm=(P/(tag+'.warm.raw')).read_bytes();assert len(warm)==2048
+    warm_row=dict(zip('start end filled drain status begin count worker posted retired peak reserved'.split(),struct.unpack('<4Q8I',warm[:64])))
+    assert warm_row['status']==0 and warm_row['count']==32 and warm_row['start']<warm_row['end']
+    assert warm[64:]==b'\xff'*1984
+    before=(P/(tag+'.before.workspace.raw')).read_bytes()
+    assert before==(P/(tag+'.afterwarm.workspace.raw')).read_bytes()
+    arena=(P/(tag+'.frozen-arena.raw')).read_bytes();assert len(arena)==3313664 and not any(arena)
+    commands=list(P.glob('m*.command.json'));assert len(commands)==1
+    assert not list(P.glob('m*.validated.json')) and not (P/(tag+'.all-results.raw')).exists()
+    assert sha(P/MANIFEST)==MANIFEST_SHA
+    for line in (P/MANIFEST).read_text().splitlines():
+        h,name=line.split(maxsplit=1);assert sha(P/name)==h
+    runtime=[];candidates=[]
+    for root in (pathlib.Path.home()/'ascend/log',pathlib.Path.home()/'.ascend/log'):
+        if not root.exists():continue
+        for here,dirs,names in os.walk(root):
+            if len(pathlib.Path(here).relative_to(root).parts)>=5:dirs[:]=[]
+            for name in names:
+                f=pathlib.Path(here)/name
+                try:
+                    stat=f.stat()
+                    if stat.st_uid!=os.getuid() or not begin-10<=stat.st_mtime<=end+30 or stat.st_size>8*1024*1024:continue
+                    if not re.search(r'plog|runtime|device',name,re.I):continue
+                    candidates.append(str(f))
+                    for line in f.read_text(errors='replace').splitlines():
+                        if re.search(r'ablation|107000|ub.*size|stack.*size|kernel.*size|rtKernelLaunch|exceed|invalid',line,re.I):
+                            if len(runtime)<16:runtime.append(dict(file=str(f),line=line[:700]))
+                except OSError:pass
+    save(P/'TASK_RUNTIME_ERROR_EXCERPTS.json',dict(window_epoch=[begin,end],candidate_logs=candidates[:20],excerpts=runtime))
+    metadata={f.name:f.read_text(errors='replace').splitlines()[:8] for f in P.glob('metadata-*.log')}
+    a=dict(status='HARD_BLOCKED',complete=False,validated_cases=0,attempted_cases=1,unlaunched_cases=39,
+        failed_case=tag,first_failed_boundary='rtKernelLaunchWithFlagV2(main) returned 107000; warm completed and validated',
+        device_main_execution_not_confirmed=True,warm_sample=warm_row,warm_workspace_unchanged=True,
+        full_arena_zero_before_main=True,full_delivery_manifest_unchanged=True,
+        host_main_abi_bytes=56,mode_offset=52,prepare_abi_bytes=32,
+        launch_argv=command_data['argv'],gate_selected_state=gate_data['selected_state'],
+        calibration=load(P/'CLOCK_CALIBRATION.json'),
+        metadata_dumps=metadata,kernel_build_log=(P/'kernel-build.log').read_text(errors='replace').splitlines()[:8],
+        runtime_excerpts=runtime,root_cause_not_inferred_from_numeric_code_alone=True,
+        binaries={n:sha(P/n) for n in ('host','kernel.bin','warm.bin')},live=[],stop_sha256=sha(P/'STOP_FAILURE.json'),
+        profiling_results_sha256=sha(PROFILE/'FINAL_PROFILING_RESULTS.json'))
+    save(P/'BLOCKED_ABLATION_RESULTS.json',a)
+    files={str(f.relative_to(P)):sha(f) for f in sorted(P.rglob('*')) if f.is_file() and f.name!='BLOCKED_ABLATION_PROVENANCE.json'}
+    save(P/'BLOCKED_ABLATION_PROVENANCE.json',dict(artifacts=files))
+    a['calibration']={k:a['calibration'][k] for k in ('empirical_ns_per_tick','event_intercept_ns','r_squared')}
+    a['archive_directory']=str(P)
+    a['archive_sha256']={n:sha(P/n) for n in ('BLOCKED_ABLATION_RESULTS.json','BLOCKED_ABLATION_PROVENANCE.json','CLOCK_CALIBRATION.json','TASK_RUNTIME_ERROR_EXCERPTS.json')}
+    print(json.dumps(a,ensure_ascii=True),flush=True)
+
+
 def main(config,assets):
     assert config['port']==31537 and socket.gethostname()=='notebook-33892208-cbd5-4420-bc87-7701f7e87bdb'
     os.environ['LD_LIBRARY_PATH']=str(CANN/'aarch64-linux/lib64')+':/usr/local/Ascend/driver/lib64/driver:'+os.environ.get('LD_LIBRARY_PATH','')
     os.environ['PATH']=str(CANN/'bin')+':'+str(CANN/'tools/bisheng_compiler/bin')+':'+os.environ.get('PATH','')
     phase=config['phase']
+    if phase=='analyze_failure':analyze_failure();return
     if config.get('offline_audit'):offline_audit(config.get('disassembly_detail',False))
     if phase=='inspect':
         logs=[]
