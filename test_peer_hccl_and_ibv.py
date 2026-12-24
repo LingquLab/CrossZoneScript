@@ -111,43 +111,69 @@ def main() -> int:
         tp_b64 = base64.b64encode(TWO_P_PY.encode("utf-8")).decode("ascii")
         m_ip = args["peer_eth0"]
         m_port = str(args.get("test_port", 29977))
-        def run_2p(rank, ssh_base, is_hop, tag):
+        def run_2p(rank, ssh_base, is_hop, tag, ibv_drv="", port_s=""):
             plog = f"/tmp/tilexr/txr_2p_{tag}"
+            ibv_line = f"export IBV_DRIVERS={ibv_drv}\nexport RDMAV_DRIVERS={ibv_drv}\n" if ibv_drv else "unset IBV_DRIVERS RDMAV_DRIVERS || true\n"
             sh = (
                 f"rm -rf {plog}; mkdir -p {plog}\n"
                 "source /usr/local/Ascend/cann-9.2.2/set_env.sh >/dev/null 2>&1 || true\n"
-                "unset LD_PRELOAD RANK_TABLE_FILE HCCL_LOGIC_SUPERPOD_ID IBV_DRIVERS RDMAV_DRIVERS || true\n"
+                "unset LD_PRELOAD RANK_TABLE_FILE HCCL_LOGIC_SUPERPOD_ID || true\n"
+                f"{ibv_line}"
                 f"export ASCEND_PROCESS_LOG_PATH={plog}\n"
-                "export HCCL_CONNECT_TIMEOUT=30\n"
-                f"python3 -B -c \"import base64; exec(base64.b64decode({tp_b64!r}).decode())\" {rank} {m_ip} {m_port}\n"
+                "export HCCL_CONNECT_TIMEOUT=120\n"
+                f"python3 -B -c \"import base64; exec(base64.b64decode({tp_b64!r}).decode())\" {rank} {m_ip} {port_s}\n"
             )
             cmd = ssh_base + ([f"{w_hop} 'bash -s'"] if is_hop else ["bash -s"])
             try:
                 r = subprocess.run(cmd, input=sh.encode("utf-8"), capture_output=True, timeout=65, creationflags=NO_WIN)
-                so = _clean(r.stdout.decode("utf-8", "replace"), 400)
-                se = _clean(r.stderr.decode("utf-8", "replace"), 400)
-                # Also pull any plog ERROR lines if failed
+                so = _clean(r.stdout.decode("utf-8", "replace"), 300)
+                se = _clean(r.stderr.decode("utf-8", "replace"), 300)
                 pe = ""
                 if r.returncode != 0:
-                    pr2 = subprocess.run(ssh_base + ([f"{w_hop} {shlex.quote(f'grep -h ERROR {plog}/*.log 2>/dev/null | head -n 10')}"] if is_hop else [f"grep -h -r ERROR {plog}/ 2>/dev/null | head -n 10"]), capture_output=True, text=True, timeout=15, creationflags=NO_WIN)
+                    pr2 = subprocess.run(ssh_base + ([f"{w_hop} {shlex.quote(f'grep -h ERROR {plog}/*.log {plog}/*/*.log 2>/dev/null | head -n 10')}"] if is_hop else [f"grep -h -r ERROR {plog}/ 2>/dev/null | head -n 10"]), capture_output=True, text=True, timeout=15, creationflags=NO_WIN)
                     pe = _clean(pr2.stdout, 700)
                 return {"rc": r.returncode, "out": so, "err": se, "plog_err": pe}
             except subprocess.TimeoutExpired:
                 return {"rc": 124, "timeout": True}
-        out2p = {}
-        def _t0(): out2p["peer_r0"] = run_2p(0, p_ssh, False, "p")
-        def _t1(): out2p["worker_r1"] = run_2p(1, c_ssh, True, "w")
+        def do_pair(label, p_ibv, w_ibv, port_val):
+            holder = {}
+            def _t0(): holder["peer_r0"] = run_2p(0, p_ssh, False, f"{label}_p", p_ibv, str(port_val))
+            def _t1(): holder["worker_r1"] = run_2p(1, c_ssh, True, f"{label}_w", w_ibv, str(port_val))
+            t0 = threading.Thread(target=_t0); t1 = threading.Thread(target=_t1)
+            t0.start(); t1.start(); t0.join(timeout=80); t1.join(timeout=80)
+            return holder
         # Quick idle check first
         idle_py = "import subprocess; s=subprocess.run(['npu-smi','info'],capture_output=True,text=True,timeout=10).stdout; print('I='+str(sum(1 for l in s.splitlines() if 'No running processes found in NPU' in l)))"
         ip_p = subprocess.run(p_ssh + [f"python3 -B -c {shlex.quote(idle_py)}"], capture_output=True, text=True, timeout=15, creationflags=NO_WIN)
         ip_w = subprocess.run(c_ssh + [f"{w_hop} {shlex.quote('python3 -B -c ' + shlex.quote(idle_py))}"], capture_output=True, text=True, timeout=15, creationflags=NO_WIN)
         res["pre_idle"] = {"peer": (ip_p.stdout or "").strip()[-10:], "worker": (ip_w.stdout or "").strip()[-10:]}
         if "I=8" in (ip_p.stdout or "") and "I=8" in (ip_w.stdout or ""):
-            t0 = threading.Thread(target=_t0); t1 = threading.Thread(target=_t1)
-            t0.start(); t1.start(); t0.join(timeout=80); t1.join(timeout=80)
-            res["hccl_2p_no_preload"] = out2p
+            res["case_a_plain"] = do_pair("a", "", "", int(m_port))
+            if res["case_a_plain"].get("peer_r0", {}).get("rc") != 0:
+                res["case_b_ibv"] = do_pair("b", "/host-lib64/libhrn5-rdmav34.so", "/usr/host-lib64/libhrn5-rdmav34.so", int(m_port) + 2)
         else:
-            res["hccl_2p_no_preload"] = {"skipped": "not_idle"}
+            res["hccl_2p"] = {"skipped": "not_idle"}
+        # Test C: check peer local cann-9.2.2 2P hccl sanity? Only if A & B both failed
+        if res.get("case_a_plain", {}).get("peer_r0", {}).get("rc") not in (0, None) and res.get("case_b_ibv", {}).get("peer_r0", {}).get("rc") != 0:
+            loc_sh = (
+                "source /usr/local/Ascend/cann-9.2.2/set_env.sh >/dev/null 2>&1 || true\n"
+                "unset LD_PRELOAD RANK_TABLE_FILE HCCL_LOGIC_SUPERPOD_ID || true\n"
+                "mkdir -p /tmp/tilexr\n"
+                "cat <<'EOF_L2' > /tmp/tilexr/loc2p.py\n"
+                "import os, torch, torch.distributed as d, torch_npu\n"
+                "lr = int(os.environ['LOCAL_RANK'])\n"
+                "torch_npu.npu.set_device(lr)\n"
+                "d.init_process_group('hccl')\n"
+                "t = torch.ones(2, device=f'npu:{lr}')\n"
+                "d.all_reduce(t)\n"
+                "torch_npu.npu.synchronize()\n"
+                "print('LOC_OK', lr, t.cpu().tolist())\n"
+                "d.destroy_process_group()\n"
+                "EOF_L2\n"
+                "torchrun --standalone --nproc_per_node=2 /tmp/tilexr/loc2p.py 2>&1 | tail -n 10\n"
+            )
+            rl = subprocess.run(p_ssh + ["bash -s"], input=loc_sh.encode("utf-8"), capture_output=True, timeout=45, creationflags=NO_WIN)
+            res["case_c_peer_local"] = {"rc": rl.returncode, "out": _clean(rl.stdout.decode("utf-8", "replace"), 400)}
         sys.stdout.write(json.dumps(res, ensure_ascii=True, separators=(",", ":")) + "\n")
         return 0
     except Exception as exc:
