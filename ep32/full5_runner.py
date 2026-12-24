@@ -387,8 +387,11 @@ def run_full5(args, ma_script):
 
         cases = "\n".join(f"  {ip}) NODE_RANK={idx} ;;" for idx, ip in enumerate(worker_ips))
         nnodes = len(worker_ips)
+        fast_b2b = bool(args.get("fast_back_to_back", False))
         out = {"workers": workers_str, "blocked_by_other": False, "runs": []}
 
+        # Prepare all helper scripts upfront (single SSH call in fast_b2b mode to cut inter-run gap)
+        prepared = []
         for run_idx, rspec in enumerate(runs):
             tag = rspec["tag"]
             run_label = rspec.get("run_label") or f"{tag}_r{run_idx}"
@@ -452,14 +455,45 @@ def run_full5(args, ma_script):
                 f"  --clock-align {clock_align} --clock-align-mode {clock_align_mode} \\\n"
                 f"  --cold-l2 {cold_l2} --profile {profile} --timeout {timeout_s}{extra_cli}\n"
             )
-            hb64 = base64.b64encode(helper_sh.encode("utf-8")).decode("ascii")
-            rc_w, _ = ma_exec(
-                ma_script, job_file, lead_worker,
-                f"mkdir -p /mnt/sfsturbo/tilexr/workspaces/{user}/scripts && echo {hb64} | base64 -d > {helper_path} && chmod +x {helper_path}",
-                timeout=45,
-            )
+            prepared.append({
+                "rspec": rspec, "tag": tag, "run_label": run_label, "log_parent": log_parent,
+                "helper_path": helper_path, "helper_sh": helper_sh, "timeout_s": timeout_s,
+                "params": {
+                    "tokens": tokens, "local_experts": local_experts, "topk": topk,
+                    "shared": shared, "hidden": hidden, "split32": split32, "gmm_opt": gmm_opt,
+                    "cores": f"{ng}G+{nw}W+{nd}D+{ns}S+{nc}C", "intra_node": intra_node,
+                    "qp_ports": qp_ports, "cold_l2": cold_l2, "profile": profile,
+                    "verify": verify, "warmup": warmup, "iterations": iterations,
+                },
+            })
+
+        if fast_b2b and prepared:
+            bundle = f"mkdir -p /mnt/sfsturbo/tilexr/workspaces/{user}/scripts\n"
+            for pr in prepared:
+                hb64 = base64.b64encode(pr["helper_sh"].encode("utf-8")).decode("ascii")
+                bundle += f"echo {hb64} | base64 -d > {pr['helper_path']} && chmod +x {pr['helper_path']}\n"
+            bb64 = base64.b64encode(bundle.encode("utf-8")).decode("ascii")
+            rc_w, _ = ma_exec(ma_script, job_file, lead_worker, f"echo {bb64} | base64 -d | bash -s", timeout=45)
             if rc_w != 0:
-                raise RuntimeError(f"failed to write helper script for {run_label}")
+                raise RuntimeError("failed to pre-write helper scripts")
+
+        deferred_parses = []
+        for pr in prepared:
+            rspec = pr["rspec"]
+            tag = pr["tag"]
+            run_label = pr["run_label"]
+            log_parent = pr["log_parent"]
+            helper_path = pr["helper_path"]
+            timeout_s = pr["timeout_s"]
+            if not fast_b2b:
+                hb64 = base64.b64encode(pr["helper_sh"].encode("utf-8")).decode("ascii")
+                rc_w, _ = ma_exec(
+                    ma_script, job_file, lead_worker,
+                    f"mkdir -p /mnt/sfsturbo/tilexr/workspaces/{user}/scripts && echo {hb64} | base64 -d > {helper_path} && chmod +x {helper_path}",
+                    timeout=45,
+                )
+                if rc_w != 0:
+                    raise RuntimeError(f"failed to write helper script for {run_label}")
 
             rc_r, data_r = ma_exec(ma_script, job_file, workers_str, f"bash {helper_path}", timeout=timeout_s + 90)
             node_results = []
@@ -493,61 +527,14 @@ def run_full5(args, ma_script):
                 "tag": tag,
                 "run_label": run_label,
                 "commit": rspec.get("commit"),
-                "params": {
-                    "tokens": tokens, "local_experts": local_experts, "topk": topk,
-                    "shared": shared, "hidden": hidden,
-                    "split32": split32, "gmm_opt": gmm_opt,
-                    "cores": f"{ng}G+{nw}W+{nd}D+{ns}S+{nc}C",
-                    "intra_node": intra_node,
-                    "qp_ports": qp_ports, "cold_l2": cold_l2, "profile": profile,
-                    "verify": verify, "warmup": warmup, "iterations": iterations,
-                },
+                "params": pr["params"],
                 "all_pass": all_pass,
                 "nodes": node_results,
             }
-
+            out["runs"].append(run_entry)
             if node0_log_dir:
-                parse_py = (
-                    "import json, re, statistics\n"
-                    "from pathlib import Path\n"
-                    f"ld = Path({node0_log_dir!r})\n"
-                    "txt = (ld / 'rank_0.log').read_text(errors='replace')\n"
-                    "lines = txt.splitlines()\n"
-                    "res = {'tilexr_ports': [], 'config': [], 'verify': [], 'bench_summary': [], 'iters_max_us': [], 'profile_lines': [], 'fail_lines': []}\n"
-                    "in_prof = False\n"
-                    "for line in lines:\n"
-                    "    if line.startswith('[TILEXR-PORTS]'): res['tilexr_ports'].append(line)\n"
-                    "    elif line.startswith('FULL5_CONFIG '): res['config'].append(line)\n"
-                    "    elif line.startswith('FULL5_VERIFY '): res['verify'].append(line)\n"
-                    "    elif line.startswith('FULL5_BENCH_SUMMARY '): res['bench_summary'].append(line)\n"
-                    "    elif line.startswith('FULL5_ITER '):\n"
-                    "        m = re.search(r'max_us=([0-9.]+)', line)\n"
-                    "        if m: res['iters_max_us'].append(float(m.group(1)))\n"
-                    "    elif 'FAIL' in line or 'ERROR' in line or 'Exception' in line:\n"
-                    "        if len(res['fail_lines']) < 10: res['fail_lines'].append(line[:240])\n"
-                    "    if 'FULL5 CLUSTER PROFILE' in line:\n"
-                    "        in_prof = True\n"
-                    "    if in_prof:\n"
-                    "        if len(res['profile_lines']) < 80:\n"
-                    "            res['profile_lines'].append(line)\n"
-                    "        if line.startswith('====') and 'FULL5 CLUSTER PROFILE' not in line:\n"
-                    "            in_prof = False\n"
-                    "vals = sorted(res['iters_max_us'])\n"
-                    "if vals:\n"
-                    "    res['iters_stats'] = {'n': len(vals), 'min': vals[0], 'p50': round(statistics.median(vals), 2), 'p95': vals[min(len(vals)-1, (len(vals)*95)//100)], 'max': vals[-1], 'mean': round(statistics.mean(vals), 2)}\n"
-                    "del res['iters_max_us']\n"
-                    "pjson = ld / 'profile' / 'profile_cluster_summary.json'\n"
-                    "if pjson.is_file(): res['profile_cluster_summary_path'] = str(pjson)\n"
-                    "print(json.dumps(res, ensure_ascii=False))\n"
-                )
-                pb64 = base64.b64encode(parse_py.encode("utf-8")).decode("ascii")
-                _, pd = ma_exec(ma_script, job_file, lead_worker, f"echo {pb64} | base64 -d | python3 -", timeout=60)
-                try:
-                    run_entry["rank0"] = json.loads(pd["workers"][0]["stdout"].strip())
-                except Exception as exc:
-                    run_entry["rank0_parse_error"] = str(exc)
+                deferred_parses.append((run_entry, node0_log_dir))
             elif not all_pass:
-                # Grab tail of latest rank logs for failure diagnostics
                 diag_sh = (
                     f'd=$(ls -td "{log_parent}"/full5-node* 2>/dev/null | head -n1); '
                     'echo "DIR=$d"; '
@@ -557,15 +544,62 @@ def run_full5(args, ma_script):
                 _, dd = ma_exec(ma_script, job_file, lead_worker, f"echo {db64} | base64 -d | bash -s", timeout=45)
                 run_entry["diag"] = dd["workers"][0].get("stdout", "")[-1400:] if isinstance(dd, dict) and dd.get("workers") else str(dd)[:600]
 
-            out["runs"].append(run_entry)
-            post_other = check_other_npu_procs(ma_script, job_file, workers_str, train_marker)
-            if post_other:
-                run_entry["contaminated"] = True
-                run_entry["post_other_npu"] = post_other
-                out["contaminated"] = True
-                break
+            if not fast_b2b:
+                post_other = check_other_npu_procs(ma_script, job_file, workers_str, train_marker)
+                if post_other:
+                    run_entry["contaminated"] = True
+                    run_entry["post_other_npu"] = post_other
+                    out["contaminated"] = True
+                    break
             if not all_pass and bool(rspec.get("stop_on_fail", False)):
                 break
+
+        if fast_b2b:
+            post_other = check_other_npu_procs(ma_script, job_file, workers_str, train_marker)
+            if post_other:
+                out["contaminated"] = True
+                out["post_other_npu"] = post_other
+
+        for run_entry, node0_log_dir in deferred_parses:
+            parse_py = (
+                "import json, re, statistics\n"
+                "from pathlib import Path\n"
+                f"ld = Path({node0_log_dir!r})\n"
+                "txt = (ld / 'rank_0.log').read_text(errors='replace')\n"
+                "lines = txt.splitlines()\n"
+                "res = {'tilexr_ports': [], 'config': [], 'verify': [], 'bench_summary': [], 'iters_max_us': [], 'profile_lines': [], 'fail_lines': []}\n"
+                "in_prof = False\n"
+                "for line in lines:\n"
+                "    if line.startswith('[TILEXR-PORTS]'): res['tilexr_ports'].append(line)\n"
+                "    elif line.startswith('FULL5_CONFIG '): res['config'].append(line)\n"
+                "    elif line.startswith('FULL5_VERIFY '): res['verify'].append(line)\n"
+                "    elif line.startswith('FULL5_BENCH_SUMMARY '): res['bench_summary'].append(line)\n"
+                "    elif line.startswith('FULL5_ITER '):\n"
+                "        m = re.search(r'max_us=([0-9.]+)', line)\n"
+                "        if m: res['iters_max_us'].append(float(m.group(1)))\n"
+                "    elif 'FAIL' in line or 'ERROR' in line or 'Exception' in line:\n"
+                "        if len(res['fail_lines']) < 10: res['fail_lines'].append(line[:240])\n"
+                "    if 'FULL5 CLUSTER PROFILE' in line:\n"
+                "        in_prof = True\n"
+                "    if in_prof:\n"
+                "        if len(res['profile_lines']) < 80:\n"
+                "            res['profile_lines'].append(line)\n"
+                "        if line.startswith('====') and 'FULL5 CLUSTER PROFILE' not in line:\n"
+                "            in_prof = False\n"
+                "vals = sorted(res['iters_max_us'])\n"
+                "if vals:\n"
+                "    res['iters_stats'] = {'n': len(vals), 'min': vals[0], 'p50': round(statistics.median(vals), 2), 'p95': vals[min(len(vals)-1, (len(vals)*95)//100)], 'max': vals[-1], 'mean': round(statistics.mean(vals), 2)}\n"
+                "del res['iters_max_us']\n"
+                "pjson = ld / 'profile' / 'profile_cluster_summary.json'\n"
+                "if pjson.is_file(): res['profile_cluster_summary_path'] = str(pjson)\n"
+                "print(json.dumps(res, ensure_ascii=False))\n"
+            )
+            pb64 = base64.b64encode(parse_py.encode("utf-8")).decode("ascii")
+            _, pd = ma_exec(ma_script, job_file, lead_worker, f"echo {pb64} | base64 -d | python3 -", timeout=60)
+            try:
+                run_entry["rank0"] = json.loads(pd["workers"][0]["stdout"].strip())
+            except Exception as exc:
+                run_entry["rank0_parse_error"] = str(exc)
 
         if restore_train_flag and not out.get("contaminated"):
             relaunch_done = restore_train_exact(ma_script, job_file, workers_str, train_dir, train_py)
