@@ -9,20 +9,20 @@ import tarfile
 import time
 
 SSH = r"C:\Windows\System32\OpenSSH\ssh.exe"
-CFG = r"C:\Users\d00943142\.ssh\config_ma_5acee339"
+CFG = r"C:\Users\d00943142\.ssh\config_ma_b9db057a"
 SRC_REPO = "/mnt/sfsturbo/tilexr/workspaces/hapi-dhp/repos/DeepGEMM-Ascend-trunk-132861d"
 DST_REPO = "/mnt/sfsturbo/tilexr/workspaces/hapi-dhp/repos/DeepGEMM-Ascend-trunk-d9c4b12"
 BUILD = "/mnt/sfsturbo/tilexr/workspaces/hapi-dhp/builds/trunk_d9c4b12"
 RUN_ROOT = "/mnt/sfsturbo/tilexr/workspaces/hapi-dhp/runs/20261224_trunk_d9c4b12_dualpod"
 KA_CTL = "/mnt/sfsturbo/tilexr/workspaces/admin/runs/dht-ep64-server-93594e5/keepalive_ctl.py"
-KA_STATE = "/tmp/dhp_ka_state_5acee339.json"
+KA_STATE = "/tmp/dhp_ka_state_b9db057a.json"
 ARCHIVE_ROOT = pathlib.Path(r"D:\project\moegaMoePod\测试结果\优化记录")
 
 # Dual-pod 32P + 32P = EP64:
-#   node_rank 0..3 -> ma5-w0..ma5-w3 (Superpod A: hyperinstance-hcccm)
-#   node_rank 4..7 -> ma5-w8..ma5-w11 (Superpod B: hyperinstance-cc2cn)
-WORKER_IDS = [0, 1, 2, 3, 8, 9, 10, 11]
-MASTER_ADDR = "10.129.109.130"
+#   node_rank 0..3 -> mab-w0..mab-w3 (Superpod A: hyperinstance-hcccm)
+#   node_rank 4..7 -> mab-w8..mab-w11 (Superpod B: hyperinstance-cc2cn)
+WORKER_IDS = [4, 5, 6, 7, 12, 13, 14, 15]
+MASTER_ADDR = "10.129.104.48"
 
 OVERLAY_B64 = """H4sIAAAAAAAAA+y9a3PbRrIwvJ/9K0abipe0KOpq2ZEluWxZyfrZOHYsJ3nquPyiQBKSsCIJGiAlK149v/3ty9xnAJKynLN7TlC7
 sQjM9Nx6erp7+jJJPyVnw6KXDpPzLB1k5V/u/tmAZ3d3l/6Fx/8XPu78ZfPh9ubWo4cPdx9uwfvNnYdbD/9y9hX6EjyzapqW0GRZ
@@ -2319,7 +2319,7 @@ def probe_node_procs(wid):
         "        other.append(f'{pid}:{cmd[:60]}')\n"
         "print('PROBE_JSON=' + json.dumps({'ka': ka, 'other': other}))\n"
     )
-    r = ssh_run(f"ma5-w{wid}", "python3 -", input_bytes=py_code.encode("utf-8"), timeout=25)
+    r = ssh_run(f"mab-w{wid}", "python3 -", input_bytes=py_code.encode("utf-8"), timeout=25)
     for ln in r.stdout.decode("utf-8", "replace").splitlines():
         if ln.startswith("PROBE_JSON="):
             d = json.loads(ln[len("PROBE_JSON="):])
@@ -2328,18 +2328,18 @@ def probe_node_procs(wid):
 
 
 def check_idle(wid):
-    r = ssh_run(f"ma5-w{wid}", "npu-smi info | grep -c 'No running processes found' || true", timeout=25)
+    r = ssh_run(f"mab-w{wid}", "npu-smi info | grep -c 'No running processes found' || true", timeout=25)
     lines = [ln.strip() for ln in r.stdout.decode("utf-8", "replace").splitlines() if ln.strip().isdigit()]
     return int(lines[-1]) if lines else -1
 
 
 def stop_ka_node(wid):
-    r = ssh_run(f"ma5-w{wid}", f"python3 {KA_CTL} stop_train {KA_STATE}", timeout=30)
+    r = ssh_run(f"mab-w{wid}", f"python3 {KA_CTL} stop_train {KA_STATE}", timeout=30)
     return (wid, r.returncode)
 
 
 def restart_ka_node(wid):
-    r = ssh_run(f"ma5-w{wid}", f"python3 {KA_CTL} restart_train {KA_STATE}", timeout=30)
+    r = ssh_run(f"mab-w{wid}", f"python3 {KA_CTL} restart_train {KA_STATE}", timeout=30)
     return (wid, r.returncode)
 
 
@@ -2380,7 +2380,7 @@ def run_case(name, gmm_opt, profile, iterations, port):
     cdir = f"{RUN_ROOT}/{name}"
     pdir = f"{cdir}/profile"
     ldir = f"{cdir}/logs"
-    ssh_run("ma5-w1", f"rm -rf {cdir} && mkdir -p {pdir} {ldir}", timeout=20)
+    ssh_run("mab-w4", f"rm -rf {cdir} && mkdir -p {pdir} {ldir}", timeout=20)
 
     def launch_node(item):
         node_rank, wid = item
@@ -2400,7 +2400,7 @@ def run_case(name, gmm_opt, profile, iterations, port):
             f"--gmm-opt {gmm_opt} --verify 1 --warmup 2 --iterations {iterations} "
             f"{prof_arg} --timeout 150"
         )
-        r = ssh_run(f"ma5-w{wid}", cmd, timeout=180)
+        r = ssh_run(f"mab-w{wid}", cmd, timeout=180)
         return (node_rank, wid, r.returncode, r.stdout.decode("utf-8", "replace")[-400:], r.stderr.decode("utf-8", "replace")[-400:])
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
@@ -2412,12 +2412,12 @@ def run_case(name, gmm_opt, profile, iterations, port):
         for nr, wid, rc, so, se in bad[:3]:
             print(f"  node_rank={nr} (w{wid}) rc={rc} err={se.strip()} out={so.strip()}")
         # Also pull tail of rank_0.log if present
-        r0 = ssh_run("ma5-w1", f"tail -n 25 {ldir}/full5-node0-*/rank_0.log 2>/dev/null || true", timeout=15)
+        r0 = ssh_run("mab-w4", f"tail -n 25 {ldir}/full5-node0-*/rank_0.log 2>/dev/null || true", timeout=15)
         if r0.stdout:
             print("  RANK0_TAIL:", r0.stdout.decode("utf-8", "replace")[-600:])
         return None
 
-    r_log = ssh_run("ma5-w1", f"grep -E '^FULL5_(CONFIG|VERIFY|BENCH_SUMMARY) ' {ldir}/full5-node0-*/rank_0.log", timeout=20)
+    r_log = ssh_run("mab-w4", f"grep -E '^FULL5_(CONFIG|VERIFY|BENCH_SUMMARY) ' {ldir}/full5-node0-*/rank_0.log", timeout=20)
     log_lines = [ln.strip() for ln in r_log.stdout.decode("utf-8", "replace").splitlines() if ln.strip()]
     print(f"=== {name} (dual-pod 32P+32P 16W16D16S16C gmm_opt={gmm_opt} prof={profile}) ===")
     for ln in log_lines:
@@ -2425,7 +2425,7 @@ def run_case(name, gmm_opt, profile, iterations, port):
 
     tar_bytes = None
     if profile:
-        r_tar = ssh_run("ma5-w1", f"cd {pdir} && tar czf - profile_cluster_summary.json chrome_trace_*.json", timeout=60)
+        r_tar = ssh_run("mab-w4", f"cd {pdir} && tar czf - profile_cluster_summary.json chrome_trace_*.json", timeout=60)
         if r_tar.returncode != 0:
             print(f"  TAR_PULL_FAIL {name}")
             return None
@@ -2509,7 +2509,7 @@ if ! bash tests/megamoe_pooled/run_full5_distributed.sh build "{BUILD}" >"{BUILD
 fi
 echo "BUILD_D9C4B12_OK"
 """
-    rb = ssh_run("ma5-w1", build_cmd, input_bytes=tar_bytes, timeout=240)
+    rb = ssh_run("mab-w4", build_cmd, input_bytes=tar_bytes, timeout=240)
     print(rb.stdout.decode("utf-8", "replace").strip())
     if rb.returncode != 0:
         if rb.stderr:
@@ -2517,7 +2517,7 @@ echo "BUILD_D9C4B12_OK"
         sys.exit(1)
 
     def refresh_node(wid):
-        rr = ssh_run(f"ma5-w{wid}", f"ls -la {BUILD}/full5_distributed_host {BUILD}/full5_distributed.o {BUILD}/full5_distributed_profiled.o >/dev/null && echo OK", timeout=25)
+        rr = ssh_run(f"mab-w{wid}", f"ls -la {BUILD}/full5_distributed_host {BUILD}/full5_distributed.o {BUILD}/full5_distributed_profiled.o >/dev/null && echo OK", timeout=25)
         return rr.returncode == 0
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
@@ -2550,16 +2550,16 @@ echo "BUILD_D9C4B12_OK"
             sys.exit(1)
 
         # 3. Run pure default (gmm_opt=0) noprof + prof, and standard opt23 noprof + prof
-        r_opt0_np = run_case("d9c4b12_dualpod_opt0_noprof", 0, 0, 5, 29740)
+        r_opt0_np = run_case("d9c4b12_dualpod_opt0_noprof", 0, 0, 5, 29750)
         if r_opt0_np is None:
             sys.exit(1)
-        r_opt0_p = run_case("d9c4b12_dualpod_opt0_prof", 0, 1, 3, 29741)
+        r_opt0_p = run_case("d9c4b12_dualpod_opt0_prof", 0, 1, 3, 29751)
         if r_opt0_p is None:
             sys.exit(1)
-        r_opt23_np = run_case("d9c4b12_dualpod_opt23_noprof", 23, 0, 5, 29742)
+        r_opt23_np = run_case("d9c4b12_dualpod_opt23_noprof", 23, 0, 5, 29752)
         if r_opt23_np is None:
             sys.exit(1)
-        r_opt23_p = run_case("d9c4b12_dualpod_opt23_prof", 23, 1, 3, 29743)
+        r_opt23_p = run_case("d9c4b12_dualpod_opt23_prof", 23, 1, 3, 29753)
         if r_opt23_p is None:
             sys.exit(1)
 
