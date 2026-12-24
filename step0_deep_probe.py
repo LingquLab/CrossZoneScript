@@ -91,6 +91,7 @@ def _compare_sos(w25: str, w26: str) -> dict:
             b = _elf_syms_and_meta(z26.read(so))
             only25 = sorted(a["defined"] - b["defined"])
             only26 = sorted(b["defined"] - a["defined"])
+            non_log_25 = [s[:90] for s in only25 if ("spdlog" not in s and "fmt" not in s)]
             out[so] = {
                 "size25": a["size"],
                 "size26": b["size"],
@@ -100,7 +101,8 @@ def _compare_sos(w25: str, w26: str) -> dict:
                 "def26": b["defined_count"],
                 "only_in_25_count": len(only25),
                 "only_in_26_count": len(only26),
-                "only_in_25_sample": [s[:90] for s in only25[:15]],
+                "non_spdlog_fmt_only_25_count": len(non_log_25),
+                "non_spdlog_fmt_only_25": non_log_25[:20],
                 "only_in_26_sample": [s[:90] for s in only26[:15]],
                 "markers_diff": {
                     k: [a["markers"][k], b["markers"][k]]
@@ -178,8 +180,16 @@ if "hrn5_0" in devs:
     for i in range(4):
         tp = ib_dir / f"hrn5_0/ports/1/gid_attrs/types/{{i}}"
         gp = ib_dir / f"hrn5_0/ports/1/gids/{{i}}"
-        if tp.is_file() and gp.is_file():
-            gids[str(i)] = f"{{tp.read_text().strip()}}|{{gp.read_text().strip()}}"
+        try:
+            tval = tp.read_text().strip() if tp.is_file() else ""
+        except OSError as e:
+            tval = f"ERR:{{e.errno}}"
+        try:
+            gval = gp.read_text().strip() if gp.is_file() else ""
+        except OSError as e:
+            gval = f"ERR:{{e.errno}}"
+        if tval or gval:
+            gids[str(i)] = f"{{tval}}|{{gval}}"
 out["hrn5_0_gids"] = gids
 out["etc_libibverbs_d"] = Path("/etc/libibverbs.d").exists()
 hrn_libs = []
@@ -292,14 +302,23 @@ for line in smi.splitlines():
             busy_lines.append(line.strip())
 out["npu_idle_ids"] = idle_ids
 out["npu_busy_lines"] = busy_lines[:10]
+out["npu_raw_procs"] = "\\n".join([ln for ln in smi.splitlines() if "No running" in ln or "python" in ln.lower() or "PID" in ln])[:1200]
 
 ib_dir = Path("/sys/class/infiniband")
 gids = {{}}
 for i in range(4):
     tp = ib_dir / f"hrn5_0/ports/1/gid_attrs/types/{{i}}"
     gp = ib_dir / f"hrn5_0/ports/1/gids/{{i}}"
-    if tp.is_file() and gp.is_file():
-        gids[str(i)] = f"{{tp.read_text().strip()}}|{{gp.read_text().strip()}}"
+    try:
+        tval = tp.read_text().strip() if tp.is_file() else ""
+    except OSError as e:
+        tval = f"ERR:{{e.errno}}"
+    try:
+        gval = gp.read_text().strip() if gp.is_file() else ""
+    except OSError as e:
+        gval = f"ERR:{{e.errno}}"
+    if tval or gval:
+        gids[str(i)] = f"{{tval}}|{{gval}}"
 out["hrn5_0_gids"] = gids
 _, hccn_h, _ = run(["hccn_tool", "-i", "0", "-g", "-super_pod_info"], timeout=6)
 out["hccn_super_pod"] = hccn_h[:250]
