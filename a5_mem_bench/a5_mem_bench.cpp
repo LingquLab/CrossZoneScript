@@ -206,6 +206,15 @@ static inline void CpuWriteStnp(void* dst, const void* src, size_t bytes)
             : "r"(s + off), "r"(d + off)
             : "memory");
     }
+    for (; off + 16 <= bytes; off += 16) {
+        uint64_t r0, r1;
+        asm volatile(
+            "ldp %0, %1, [%2, #0]\n\t"
+            "stnp %0, %1, [%3, #0]\n\t"
+            : "=&r"(r0), "=&r"(r1)
+            : "r"(s + off), "r"(d + off)
+            : "memory");
+    }
     if (off < bytes) std::memcpy(d + off, s + off, bytes - off);
     asm volatile("dsb sy" ::: "memory");
 }
@@ -247,6 +256,15 @@ static inline void CpuReadLdnp(void* dst, const void* src, size_t bytes)
             "stp %6, %7, [%9, #48]\n\t"
             : "=&r"(r0), "=&r"(r1), "=&r"(r2), "=&r"(r3),
               "=&r"(r4), "=&r"(r5), "=&r"(r6), "=&r"(r7)
+            : "r"(s + off), "r"(d + off)
+            : "memory");
+    }
+    for (; off + 16 <= bytes; off += 16) {
+        uint64_t r0, r1;
+        asm volatile(
+            "ldnp %0, %1, [%2, #0]\n\t"
+            "stp %0, %1, [%3, #0]\n\t"
+            : "=&r"(r0), "=&r"(r1)
             : "r"(s + off), "r"(d + off)
             : "memory");
     }
@@ -884,25 +902,25 @@ static void RunP1Lat(int devId, const std::string& outCsv)
     }
     std::printf("[P1_LAT] dev=%d localNuma=%d can_dc_civac=%d (cold stride=%u over %zu MiB)\n",
                 devId, localNuma, (int)canDcCivac, kStride, kPool >> 20);
+    std::fflush(stdout);
+    csv.Flush();
 
     for (uint32_t sz : sizes) {
-        uint32_t iters = (sz <= 1024) ? 2000 : ((sz <= 16384) ? 1000 : 400);
+        uint32_t iters = (sz <= 1024) ? 200 : ((sz <= 16384) ? 100 : 50);
         uint64_t maxSlots = kPool / kStride;
         std::printf("\n--- P1_LAT size=%u B (iters=%u) ---\n", sz, iters);
+        std::fflush(stdout);
 
-        // 1. CPU 1-thread serial latency on VMM HBM (Cold with dc civac + stride vs Warm)
+        // 1. CPU 1-thread serial latency on VMM HBM (Cold with stride + dc civac on leading line vs Warm)
         auto runCpuLat = [&](const char* name, bool isH2D, bool isCold) {
             std::vector<double> latUs;
             volatile uint64_t sink = 0;
             for (int r = 0; r < kWarmup + kMeasured; ++r) {
-                // Flush caches for cold if supported
                 if (isCold && canDcCivac) {
                     for (uint32_t i = 0; i < iters; ++i) {
                         uint64_t off = ((uint64_t)(r * iters + i) % maxSlots) * kStride;
                         uint8_t* p = static_cast<uint8_t*>(vmmHbm.ptr) + off;
-                        for (uint32_t c = 0; c < sz; c += 64) {
-                            asm volatile("dc civac, %0" :: "r"(p + c) : "memory");
-                        }
+                        asm volatile("dc civac, %0" :: "r"(p) : "memory");
                     }
                     asm volatile("dsb sy" ::: "memory");
                 }
@@ -932,6 +950,8 @@ static void RunP1Lat(int devId, const std::string& outCsv)
             (void)sink;
             Stats st = ComputeStats(latUs);
             std::printf("[%-20s] sz=%5u B | med=%.3f [%.3f,%.3f] P95=%.3f us\n", name, sz, st.med, st.mn, st.mx, st.p95);
+            std::fflush(stdout);
+            csv.Flush();
         };
 
         runCpuLat("CPU_LAT_H2D_COLD", true, true);
@@ -967,7 +987,8 @@ static void RunP1Lat(int devId, const std::string& outCsv)
                         name, sz, sd.med, sd.mn, sd.mx, sd.p95, se.med);
         };
 
-        runMteLat("MTE_LAT_H2D_COLD", 0U, 1U);
+        runMteLat("MTE_LAT_H2D_COLD", 0U, 0U);
+        runMteLat("MTE_LAT_H2D_COLD_DCCI", 0U, 1U);
         runMteLat("MTE_LAT_H2D_WARM", 1U, 0U);
         runMteLat("MTE_LAT_D2H_COLD", 2U, 0U);
         runMteLat("MTE_LAT_D2H_WARM", 3U, 0U);
@@ -1194,7 +1215,7 @@ static void RunP2Ablation(int devId, const std::string& outCsv)
 // =========================================================================
 // SUITE 4: P4 Discrete Random Gather H2D / Scatter D2H (1 GiB Pool)
 // =========================================================================
-static void RunP4Discrete(int devId, const std::string& outCsv)
+static void RunP4Discrete(int devId, const std::string& outCsv, bool part2Only = false)
 {
     int localNuma = AffinityNumaForNpu(devId);
     auto cpus = BuildCpuList(localNuma, 32);
@@ -1215,11 +1236,11 @@ static void RunP4Discrete(int devId, const std::string& outCsv)
     aclrtMalloc(&timingDev, 65536, ACL_MEM_MALLOC_HUGE_FIRST);
 
     CsvWriter csv(outCsv);
-    const std::vector<uint32_t> rowSizes = {1024, 4096, 14336, 16384, 65536, 131072};
+    const std::vector<uint32_t> rowSizes = part2Only ? std::vector<uint32_t>{4096, 14336, 131072}
+                                                     : std::vector<uint32_t>{1024, 4096, 14336, 16384, 65536, 131072};
 
     for (bool useThp : {true, false}) {
         std::string ptype = useThp ? "THP_2M" : "PAGE_4K";
-        // For 4K page ablation in P4, test 4 KiB and 14 KiB rows; for THP test all 6 row sizes
         void* hostPool = AllocNumaHost(kPool, localNuma, useThp);
         void* hostStage = AllocNumaHost(kTransfer + (2ULL << 20), localNuma, useThp);
         size_t hugeKB = CheckSmapsAnonHugeKB(hostPool);
@@ -1229,6 +1250,7 @@ static void RunP4Discrete(int devId, const std::string& outCsv)
 
         for (uint32_t rowB : rowSizes) {
             if (!useThp && rowB != 4096 && rowB != 14336) continue;
+            if (part2Only && useThp && rowB != 131072) continue;
             uint64_t poolRows = kPool / rowB;
             uint64_t numRows = kTransfer / rowB;
             size_t actualBytes = numRows * rowB;
@@ -1692,7 +1714,10 @@ int main(int argc, char** argv)
     } else if (suite == "p2_ablation") {
         RunP2Ablation(devId, outPath);
     } else if (suite == "p4_discrete") {
-        RunP4Discrete(devId, outPath);
+        RunP4Discrete(devId, outPath, false);
+        aclrtResetDevice(devId);
+    } else if (suite == "p4_part2") {
+        RunP4Discrete(devId, outPath, true);
         aclrtResetDevice(devId);
     } else if (suite == "p3_worker") {
         RunP3Worker(devId, cpuOffset, cpuCount, p3Mode, shmPath, outPath);
