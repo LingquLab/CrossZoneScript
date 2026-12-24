@@ -255,6 +255,48 @@ def collect_csv(run_root, lead_worker, tag):
     return rows
 
 
+def pick_idle_dual_pod(by_sp):
+    py = """
+import json, os, subprocess
+train_pids = set()
+for s in os.listdir("/proc"):
+    if not s.isdigit(): continue
+    pid = int(s)
+    try:
+        raw = open(f"/proc/{pid}/cmdline", "rb").read()
+        argv = [a.decode("utf-8", "replace") for a in raw.split(b"\\x00") if a]
+        if any(os.path.basename(a) == "train.py" for a in argv):
+            train_pids.add(pid)
+    except Exception:
+        pass
+p = subprocess.run("npu-smi info 2>/dev/null | awk '/Process id/{f=1;next} f && /^\\| [0-9]/{print $4}'", shell=True, capture_output=True, text=True)
+npu_pids = sorted(set(int(x) for x in p.stdout.split() if x.isdigit()))
+foreign = [pid for pid in npu_pids if pid not in train_pids]
+print("__CHK__" + json.dumps({"foreign": len(foreign), "train": len(train_pids)}))
+"""
+    b64 = base64.b64encode(py.encode()).decode("ascii")
+    all_names = [w["name"] for w in ALL_WORKERS]
+    res = run_group(all_names, lambda w, i: f"python3 -c 'import base64; exec(base64.b64decode(\"{b64}\").decode())'", timeout=30)
+    idle_by_sp = {}
+    busy = {}
+    for sp, wlist in sorted(by_sp.items()):
+        idle_by_sp[sp] = []
+        for wn in wlist:
+            r = res.get(wn) or {}
+            info = None
+            for ln in (r.get("stdout") or "").splitlines():
+                if "__CHK__" in ln:
+                    info = json.loads(ln.split("__CHK__", 1)[1])
+            if not info or info["foreign"] > 0:
+                busy[wn] = info or {"rc": r.get("rc")}
+            else:
+                idle_by_sp[sp].append(wn)
+    sps = sorted(idle_by_sp.keys())
+    if len(sps) < 2 or len(idle_by_sp[sps[0]]) < 4 or len(idle_by_sp[sps[1]]) < 4:
+        raise RuntimeError(f"not enough idle dual-pod nodes: idle={idle_by_sp} busy={busy}")
+    return idle_by_sp[sps[0]][:4], idle_by_sp[sps[1]][:4]
+
+
 def main():
     t0 = time.monotonic()
     ts = (dt.datetime.utcnow() + dt.timedelta(hours=8)).strftime("%Y%m%d_%H%M%S")
@@ -265,19 +307,15 @@ def main():
     for w in ALL_WORKERS:
         sp = sp_map.get(w["name"], "A" if int(w["name"].split("-")[1]) < 8 else "B")
         by_sp.setdefault(sp, []).append(w["name"])
-    sps = sorted(by_sp.keys())
-    if len(sps) >= 2 and len(by_sp[sps[0]]) >= 4 and len(by_sp[sps[1]]) >= 4:
-        pod_a, pod_b = by_sp[sps[0]][:4], by_sp[sps[1]][:4]
-    else:
-        pod_a = ["worker-0", "worker-1", "worker-2", "worker-3"]
-        pod_b = ["worker-8", "worker-9", "worker-10", "worker-11"]
-    selected = pod_a + pod_b
+    selected = []
     stopped_nodes = []
     csv_rows = []
     errs = {}
     ok = False
     err_msg = None
     try:
+        pod_a, pod_b = pick_idle_dual_pod(by_sp)
+        selected = pod_a + pod_b
         prepare_nodes(selected)
         stop_ok, stopped_nodes, stop_det = stop_train_if_running(selected)
         if not stop_ok:
