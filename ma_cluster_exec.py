@@ -293,6 +293,16 @@ def main() -> int:
                     "expected": expected_sha,
                     "actual": actual_sha,
                 })
+            submodules = args.get("submodules") or []
+            if submodules:
+                sm_cmd = ["git", "-C", str(clone_dir), "submodule", "update", "--init", "--depth", "1", *submodules]
+                smp = subprocess.run(sm_cmd, capture_output=True, text=True, timeout=180)
+                if smp.returncode != 0:
+                    return emit_and_exit(False, {
+                        "stage": "green_git_submodules",
+                        "rc": smp.returncode,
+                        "stderr": sanitize(smp.stderr, 1200),
+                    })
             # Pack without .git using python tarfile (portable on Windows)
             import tarfile
             archive = Path(tmp) / "repo.tar.gz"
