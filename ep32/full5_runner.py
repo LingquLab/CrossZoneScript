@@ -182,40 +182,73 @@ def build_full5(args, ma_script):
         k_extra_str = " ".join(k_extra)
         h_extra_str = " ".join(h_extra)
         dest = f"/mnt/sfsturbo/tilexr/workspaces/{user}/repos/DeepGEMM-Ascend-full5-{tag}"
-        tmp_export = Path(tempfile.mkdtemp(prefix=f"full5_export_{tag}_"))
-        try:
-            export_commit_to_dir(green_repo, commit, tmp_export)
-            p_up = run_cmd(
-                [sys.executable, str(ma_script), "upload", "--input", str(job_file),
-                 "--src", str(tmp_export), "--dest", dest, "--kind", "repo", "--user", user, "--json", "--timeout", "300"],
-                timeout=330,
+        if item.get("skip_if_built"):
+            chk_sh = (
+                f'cd "{dest}" && python3 - <<\'PY\'\n'
+                "import hashlib, json\nfrom pathlib import Path\n"
+                "b = Path('.build/pooled_full5')\ninfo = {}\n"
+                "for name in ('full5_distributed.o', 'full5_distributed_profiled.o', 'full5_distributed_host'):\n"
+                "    p = b / name\n    data = p.read_bytes()\n"
+                "    info[name] = {'bytes': len(data), 'sha256': hashlib.sha256(data).hexdigest()}\n"
+                "print('FULL5_BUILD_JSON ' + json.dumps(info))\nPY\n"
             )
-            if p_up.returncode != 0:
-                sys.stderr.write(f"upload {tag} failed: " + (p_up.stdout + p_up.stderr)[-1200:])
+            cb64 = base64.b64encode(chk_sh.encode("utf-8")).decode("ascii")
+            rc_c, data_c = ma_exec(ma_script, job_file, build_worker, f"echo {cb64} | base64 -d | bash -s", timeout=60)
+            wc = data_c["workers"][0] if isinstance(data_c, dict) and data_c.get("workers") else data_c
+            if rc_c == 0 and isinstance(wc, dict) and wc.get("ok"):
+                for line in (wc.get("stdout") or "").splitlines():
+                    if line.startswith("FULL5_BUILD_JSON "):
+                        out["built"][tag] = json.loads(line.split(" ", 1)[1])
+                if tag in out["built"]:
+                    out["uploaded"][tag] = {"commit": commit, "dest": dest, "reused": True}
+                    continue
+
+        if item.get("copy_from_tag"):
+            src_dest = f"/mnt/sfsturbo/tilexr/workspaces/{user}/repos/DeepGEMM-Ascend-full5-{item['copy_from_tag']}"
+            cp_sh = f'rm -rf "{dest}" && cp -a "{src_dest}" "{dest}" && rm -rf "{dest}/.build/pooled_full5"'
+            rc_cp, data_cp = ma_exec(ma_script, job_file, build_worker, cp_sh, timeout=90)
+            if rc_cp != 0:
+                sys.stderr.write(f"copy_from_tag {tag} failed: " + json.dumps(data_cp)[:1000])
                 return 1
-            up_json = json.loads(p_up.stdout) if p_up.stdout.strip().startswith("{") else p_up.stdout[-400:]
             out["uploaded"][tag] = {
                 "commit": commit,
                 "dest": dest,
+                "copied_from": item["copy_from_tag"],
                 "kernel_extra_flags": k_extra,
                 "host_extra_flags": h_extra,
-                "elapsed_s": up_json.get("elapsed_s") if isinstance(up_json, dict) else None,
             }
-        finally:
-            shutil.rmtree(tmp_export, ignore_errors=True)
+        elif not item.get("skip_upload"):
+            tmp_export = Path(tempfile.mkdtemp(prefix=f"full5_export_{tag}_"))
+            try:
+                export_commit_to_dir(green_repo, commit, tmp_export)
+                p_up = run_cmd(
+                    [sys.executable, str(ma_script), "upload", "--input", str(job_file),
+                     "--src", str(tmp_export), "--dest", dest, "--kind", "repo", "--user", user, "--json", "--timeout", "300"],
+                    timeout=330,
+                )
+                if p_up.returncode != 0:
+                    sys.stderr.write(f"upload {tag} failed: " + (p_up.stdout + p_up.stderr)[-1200:])
+                    return 1
+                up_json = json.loads(p_up.stdout) if p_up.stdout.strip().startswith("{") else p_up.stdout[-400:]
+                out["uploaded"][tag] = {
+                    "commit": commit,
+                    "dest": dest,
+                    "kernel_extra_flags": k_extra,
+                    "host_extra_flags": h_extra,
+                    "elapsed_s": up_json.get("elapsed_s") if isinstance(up_json, dict) else None,
+                }
+            finally:
+                shutil.rmtree(tmp_export, ignore_errors=True)
+        else:
+            out["uploaded"][tag] = {
+                "commit": commit, "dest": dest, "skip_upload": True,
+                "kernel_extra_flags": k_extra, "host_extra_flags": h_extra,
+            }
 
-        build_sh = (
+        common_hdr = (
             "set -euo pipefail\n"
             f'REPO="{dest}"\n'
             'cd "$REPO"\n'
-            "python3 - <<'PY'\n"
-            "from pathlib import Path\n"
-            "for p in Path('.').rglob('*'):\n"
-            "    if p.is_file() and p.suffix in {'.sh','.py','.hpp','.cpp','.asc','.h'} and '.build' not in p.parts:\n"
-            "        raw = p.read_bytes()\n"
-            "        if b'\\r\\n' in raw:\n"
-            "            p.write_bytes(raw.replace(b'\\r\\n', b'\\n'))\n"
-            "PY\n"
             f'export TILEXR_PREFIX="{sdk_prefix}"\n'
             "source /usr/local/Ascend/cann-9.2.2/set_env.sh\n"
             f'export PYTHONPYCACHEPREFIX="/tmp/tilexr/{user}/pycache_full5_{tag}"\n'
@@ -226,20 +259,42 @@ def build_full5(args, ma_script):
             'build_dir="$REPO/.build/pooled_full5"\n'
             f'kernel_flags=(-O2 --npu-arch=dav-3510 --cce-aicore-only -mllvm -enable-hiipu-vf-loop-unroll -mllvm -cce-aicore-dcpreload-args=false -Wno-deprecated-declarations -std=c++20 -Ideep_gemm/include -I"$tilexr_include" -I"$sdk/aarch64-linux/asc/include/adv_api" {k_extra_str})\n'
             f'host_flags=(-std=c++20 -O2 -Wall -Wextra -Werror -Ideep_gemm/include -I"$tilexr_include" -I"$sdk/include" {h_extra_str})\n'
+        )
+        build_sh1 = (
+            common_hdr +
+            "python3 - <<'PY'\n"
+            "from pathlib import Path\n"
+            "for p in Path('.').rglob('*'):\n"
+            "    if p.is_file() and p.suffix in {'.sh','.py','.hpp','.cpp','.asc','.h'} and '.build' not in p.parts:\n"
+            "        raw = p.read_bytes()\n"
+            "        if b'\\r\\n' in raw:\n"
+            "            p.write_bytes(raw.replace(b'\\r\\n', b'\\n'))\n"
+            "PY\n"
             'rm -f /tmp/f5_b_*.log\n'
             'CCC_OVERRIDE_OPTIONS=+-U__cpp_concepts "$sdk/bin/bisheng" "${kernel_flags[@]}" -c tests/megamoe_pooled/full5_stage4_npu.asc -o "$build_dir/full5.rel.o" > /tmp/f5_b_stage4.log 2>&1 & p1=$!\n'
-            'CCC_OVERRIDE_OPTIONS=+-U__cpp_concepts "$sdk/bin/bisheng" "${kernel_flags[@]}" -c tests/megamoe_pooled/full5_profiled_npu.asc -o "$build_dir/full5_profiled.rel.o" > /tmp/f5_b_prof.log 2>&1 & p2=$!\n'
             'CCC_OVERRIDE_OPTIONS=+-U__cpp_concepts "$sdk/bin/bisheng" "${kernel_flags[@]}" -c tests/megamoe_pooled/combine_clock.asc -o "$build_dir/clock.rel.o" > /tmp/f5_b_clock.log 2>&1 & p3=$!\n'
             '"${CXX:-g++}" "${host_flags[@]}" tests/megamoe_pooled/full5_distributed_host.cpp -L"$tilexr_library" -ltile-comm -L"$sdk/lib64" -lascendcl -ldl -Wl,-rpath,"$tilexr_library" -Wl,-rpath,"$sdk/lib64" -o "$build_dir/full5_distributed_host" > /tmp/f5_b_host.log 2>&1 & p4=$!\n'
             'fail=0\n'
-            'for p in $p1 $p2 $p3 $p4; do wait "$p" || fail=1; done\n'
+            'for p in $p1 $p3 $p4; do wait "$p" || fail=1; done\n'
             'if [ "$fail" -ne 0 ]; then\n'
-            '  for lf in /tmp/f5_b_stage4.log /tmp/f5_b_prof.log /tmp/f5_b_clock.log /tmp/f5_b_host.log; do\n'
+            '  for lf in /tmp/f5_b_stage4.log /tmp/f5_b_clock.log /tmp/f5_b_host.log; do\n'
             '    echo "=== $lf ===" >&2; tail -n 30 "$lf" >&2\n'
             '  done\n'
             '  exit 1\n'
             'fi\n'
             '"$sdk/bin/ld.lld" -m aicorelinux -Ttext 0 --no-mmap-output-file "$build_dir/full5.rel.o" "$build_dir/clock.rel.o" -o "$build_dir/full5_distributed.o"\n'
+            'echo STEP1_OK\n'
+        )
+        b64_1 = base64.b64encode(build_sh1.encode("utf-8")).decode("ascii")
+        rc_b1, data_b1 = ma_exec(ma_script, job_file, build_worker, f"echo {b64_1} | base64 -d | bash -s", timeout=240)
+        w1 = data_b1["workers"][0] if isinstance(data_b1, dict) and data_b1.get("workers") else data_b1
+        if rc_b1 != 0 or not (isinstance(w1, dict) and w1.get("ok")):
+            sys.stderr.write(json.dumps({"build_err_step1": {tag: w1}}, ensure_ascii=False)[-2600:])
+            return 1
+
+        build_sh2 = (
+            common_hdr +
+            'CCC_OVERRIDE_OPTIONS=+-U__cpp_concepts "$sdk/bin/bisheng" "${kernel_flags[@]}" -c tests/megamoe_pooled/full5_profiled_npu.asc -o "$build_dir/full5_profiled.rel.o" > /tmp/f5_b_prof.log 2>&1 || { tail -n 40 /tmp/f5_b_prof.log >&2; exit 1; }\n'
             '"$sdk/bin/ld.lld" -m aicorelinux -Ttext 0 --no-mmap-output-file "$build_dir/full5_profiled.rel.o" "$build_dir/clock.rel.o" -o "$build_dir/full5_distributed_profiled.o"\n'
             "python3 - <<'PY'\n"
             "import hashlib, json\n"
@@ -253,11 +308,11 @@ def build_full5(args, ma_script):
             "print('FULL5_BUILD_JSON ' + json.dumps(info))\n"
             "PY\n"
         )
-        b64 = base64.b64encode(build_sh.encode("utf-8")).decode("ascii")
+        b64 = base64.b64encode(build_sh2.encode("utf-8")).decode("ascii")
         rc_b, data_b = ma_exec(ma_script, job_file, build_worker, f"echo {b64} | base64 -d | bash -s", timeout=240)
         w0 = data_b["workers"][0] if isinstance(data_b, dict) and data_b.get("workers") else data_b
         if rc_b != 0 or not (isinstance(w0, dict) and w0.get("ok")):
-            sys.stderr.write(json.dumps({"build_err": {tag: w0}}, ensure_ascii=False)[-2600:])
+            sys.stderr.write(json.dumps({"build_err_step2": {tag: w0}}, ensure_ascii=False)[-2600:])
             return 1
         for line in (w0.get("stdout") or "").splitlines():
             if line.startswith("FULL5_BUILD_JSON "):
