@@ -201,7 +201,7 @@ def round_windows(output,jettys=32):
 
 def main():
     deployment=json.loads((ROOT/'deployment.json').read_text());assert deployment['revision']==REVISION
-    assert not list(ROOT.glob('six-peer-*-attempt-*')),'Attempt exists. Inspect receipts before replay'
+    assert not list(ROOT.glob('mixed-direct-firsthop-*-attempt-*')),'Attempt exists. Inspect receipts before replay'
     artifacts=json.loads((ROOT/'build-artifacts.json').read_text())
     for n,h in artifacts.items():assert hashlib.sha256((ROOT/'build'/n).read_bytes()).hexdigest()==h
     for n,h in deployment['files'].items():assert hashlib.sha256((ROOT/'source'/n).read_bytes()).hexdigest()==h
@@ -243,7 +243,7 @@ def main():
     cases_out=[]
     for count,case in cases.items():
         assert not occupiers(),'NPU occupied before next case'
-        attempt=ROOT/('six-peer-'+str(count)+'-attempt-'+datetime.datetime.now().strftime('%Y%m%dT%H%M%S'));attempt.mkdir()
+        attempt=ROOT/('mixed-direct-firsthop-'+str(count)+'-attempt-'+datetime.datetime.now().strftime('%Y%m%dT%H%M%S'));attempt.mkdir()
         output=attempt/'output';env['ASCEND_PROCESS_LOG_PATH']=str(attempt/'runtime-logs')
         cmd=[sys.executable,str(release/'tests/hardware/run_mixed.py'),'--build',str(ROOT/'build'),
              '--output',str(output),'--case',str(case),'--clock-install',str(OLD/'clock-install'),
