@@ -86,6 +86,8 @@ __aicore__ inline void r6_record_worker_error(
 template <typename MemOps>
 __aicore__ inline bool r6_forward_worker_errors(const w::WeightsPlan& plan, uint32_t pool_size) {
     if (w::plan_any_stop<MemOps>(plan)) return true;
+    auto* coord = w::coordinator_slot_ptr(plan.workspace_base, plan.w_private);
+    if (MemOps::load32(&coord->reserved[0]) != plan.epoch) return false;
     for (uint32_t i = 0u; i < pool_size; ++i) {
         auto* slot = r6_error_slot_ptr(plan.workspace_base, plan.w_private, i);
         if (MemOps::load32(&slot->err_epoch) != plan.epoch) continue;
@@ -106,9 +108,9 @@ __aicore__ inline bool r6_forward_worker_errors(const w::WeightsPlan& plan, uint
 template <typename MemOps>
 __aicore__ inline bool r6_forward_worker_errors_fast(
     const w::WeightsPlan& plan, uint32_t pool_size,
-    __gm__ w::CoordinatorSlot* coord, uint32_t& abort_scan
+    __gm__ w::CoordinatorSlot* coord, uint32_t& abort_scan, uint32_t stride = 2u
 ) {
-    if (w::plan_any_stop_incremental<MemOps>(plan, abort_scan, 2u)) return true;
+    if (w::plan_any_stop_incremental<MemOps>(plan, abort_scan, stride)) return true;
     if (MemOps::load32(&coord->reserved[0]) != plan.epoch) return false;
     return r6_forward_worker_errors<MemOps>(plan, pool_size);
 }
@@ -393,14 +395,14 @@ __aicore__ inline void run_weights_worker_resident6(
         return (local_id < eff_workers) ? w::compute_k32_range(K, local_id, eff_workers) : w::K32Range{0u, 0u};
     };
 
-    auto pump_ready = [&]() __aicore__ {
-        if (local_id != 0u || failed) return;
+    auto pump_ready = [&](uint32_t limit) __aicore__ {
+        if (local_id != 0u || failed || next_ready >= limit) return;
         bool published_any = false;
-        while (next_ready < total_tasks) {
+        while (next_ready < limit) {
             auto* comp_sig = r6_complete_slot_ptr(plan.workspace_base, plan.w_private, pool_size, next_ready);
             if (MemOps::load32(comp_sig) != pool_size) break;
             if (MemOps::load32(local_stop_sig) == plan.epoch ||
-                r6_forward_worker_errors_fast<MemOps>(plan, pool_size, coord, abort_scan)) {
+                r6_forward_worker_errors_fast<MemOps>(plan, pool_size, coord, abort_scan, 1u)) {
                 failed = true;
                 return;
             }
@@ -427,8 +429,7 @@ __aicore__ inline void run_weights_worker_resident6(
     };
 
     for (uint32_t task = 0u; task < total_tasks && !failed; ++task) {
-        if (worker_should_stop() ||
-            (local_id == 0u && r6_forward_worker_errors_fast<MemOps>(plan, pool_size, coord, abort_scan))) {
+        if (worker_should_stop()) {
             failed = true;
             break;
         }
@@ -447,7 +448,7 @@ __aicore__ inline void run_weights_worker_resident6(
                     break;
                 }
                 if (local_id == 0u) {
-                    pump_ready();
+                    pump_ready(task);
                     if (failed) break;
                 }
                 if ((spin & 15u) == 15u) {
@@ -512,9 +513,12 @@ __aicore__ inline void run_weights_worker_resident6(
             if (range.count() > 0u) {
                 const uint64_t t_exp0 = (my_timing != nullptr || my_wt != nullptr) ? MemOps::now_cycle() : 0u;
                 bool ok = false;
-                if (local_id == 0u) {
+                if (local_id == 0u && next_ready < task) {
+                    auto pump_pending = [&]() __aicore__ {
+                        if (next_ready < task) pump_ready(task);
+                    };
                     ok = expander.template expand_worker_slice<true>(
-                        plan, layer_idx, expert, slot, range, worker_should_stop, pump_ready
+                        plan, layer_idx, expert, slot, range, worker_should_stop, pump_pending
                     );
                 } else {
                     ok = expander.template expand_worker_slice<false>(
@@ -543,7 +547,7 @@ __aicore__ inline void run_weights_worker_resident6(
         auto* comp_sig = r6_complete_slot_ptr(plan.workspace_base, plan.w_private, pool_size, task);
         MemOps::atomic_add32(comp_sig, 1u);
         if (local_id == 0u) {
-            pump_ready();
+            pump_ready(task + 1u);
         }
     }
 
@@ -551,12 +555,12 @@ __aicore__ inline void run_weights_worker_resident6(
 
     if (local_id == 0u) {
         if (!failed) {
-            pump_ready();
+            pump_ready(total_tasks);
             if (next_ready < total_tasks && !failed) {
                 const uint64_t t_bar0 = (my_wt != nullptr) ? MemOps::now_cycle() : 0u;
                 uint32_t spin = 0u;
                 while (next_ready < total_tasks && !failed) {
-                    pump_ready();
+                    pump_ready(total_tasks);
                     if (failed || next_ready >= total_tasks) break;
                     if (MemOps::load32(local_stop_sig) == plan.epoch) {
                         failed = true;
