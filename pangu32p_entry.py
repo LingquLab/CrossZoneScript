@@ -35,7 +35,6 @@ DEFAULT_PANGU_ARGS = [
     "--rotary-base", "500000",
     "--tokenizer-type", "NullTokenizer",
     "--vocab-size", "32000",
-    "--mock-data",
     "--lr", "1e-4",
     "--min-lr", "1e-5",
     "--lr-decay-style", "cosine",
@@ -56,6 +55,8 @@ def main() -> int:
     ws = raw["ws"]
     data_dir = f"{ws}/{raw.get('data_subdir', 'mock_data_dir')}"
     pangu_args = list(DEFAULT_PANGU_ARGS) + ["--data-path", data_dir]
+    if raw.get("mock_data", False):
+        pangu_args += ["--mock-data"]
     if raw.get("mr_mode", False):
         pangu_args += ["--is-dataset-from-mr", "--simple-blend", "intra", "--skip-data-check"]
     if raw.get("extra_args"):
