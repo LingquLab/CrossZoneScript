@@ -16,6 +16,7 @@ import warnings
 warnings.simplefilter("ignore")
 
 CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]")
+NO_WIN = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
 
 def _clean(text: object, limit: int = 800) -> str:
@@ -43,7 +44,13 @@ def _ssh_base(ssh_bin: str, key_path: str, host: str, port: int, user: str) -> l
 
 def _ssh_py(base: list[str], code: str, marker: str, timeout: int = 90) -> dict:
     try:
-        p = subprocess.run(base + ["python3 -B -"], input=code.encode("utf-8"), capture_output=True, timeout=timeout)
+        p = subprocess.run(
+            base + ["python3 -B -"],
+            input=code.encode("utf-8"),
+            capture_output=True,
+            timeout=timeout,
+            creationflags=NO_WIN,
+        )
     except Exception as exc:
         return {"rc": -1, "err": _clean(exc, 300)}
     so = p.stdout.decode("utf-8", "replace").replace("\r", "")
@@ -109,12 +116,6 @@ def _upload_one(
 
     # Primary: ProxyCommand -W via entry gateway to worker-1 (bypasses worker-0 MOTD)
     if proxy_worker_ip and Path(scp_bin).is_file():
-        proxy_cmd = (
-            f"{ssh_bin} -F none -i {key_path} -p {entry_port} "
-            f"-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null "
-            f"-o BatchMode=yes -o IdentitiesOnly=yes -o LogLevel=ERROR "
-            f"-W %h:%p {entry_user}@{entry_host}"
-        )
         # Ensure posix quotes for Git-for-Windows OpenSSH ProxyCommand if paths have spaces
         proxy_cmd_q = (
             f'"{ssh_bin}" -F none -i "{key_path}" -p {entry_port} '
@@ -130,21 +131,23 @@ def _upload_one(
             str(local_path), f"root@{proxy_worker_ip}:{remote_tmp}",
         ]
         try:
-            p = subprocess.run(scp_argv, capture_output=True, timeout=120)
+            p = subprocess.run(scp_argv, capture_output=True, timeout=120, creationflags=NO_WIN)
             if p.returncode == 0:
                 method = "scp_proxy_w1"
             else:
                 err_notes.append(f"scp_rc={p.returncode}:{_clean(p.stderr.decode('utf-8','replace'), 180)}")
         except Exception as exc:
             err_notes.append(f"scp_exc:{_clean(exc, 180)}")
-        _ = proxy_cmd
 
     # Fallback: python stdin pipe over ssh (explicit stdin.close(), bounded timeout)
     if method == "none":
         try:
             p = subprocess.Popen(
                 base + [f"cat > {remote_tmp!r}"],
-                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                creationflags=NO_WIN,
             )
             data = local_path.read_bytes()
             so, se = p.communicate(input=data, timeout=120)
