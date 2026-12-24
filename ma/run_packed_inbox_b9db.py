@@ -390,9 +390,10 @@ else:
     best_overall = {"name": "", "p50": 1e9}
     try:
         variants = [
-            ("p0_base_fixed",   "",                                                                   29840, 85),
-            ("p1_packed_c1024", "-DDG_SPLIT32_PACKED_INBOX=1 -DDG_SPLIT32_PACKED_CAP_PER_SRC=1024",   29850, 86),
-            ("p2_packed_c512",  "-DDG_SPLIT32_PACKED_INBOX=1 -DDG_SPLIT32_PACKED_CAP_PER_SRC=512",    29860, 87),
+            ("p0_base_fixed",          "",                                                                                               29870, 88),
+            ("p1_routeB_hist_c1024",   "-DDG_SPLIT32_PACKED_INBOX=1 -DDG_SPLIT32_PACKED_CAP_PER_SRC=1024",                               29880, 89),
+            ("p2_routeA_fixsq_c1024",  "-DDG_SPLIT32_PACKED_INBOX=1 -DDG_SPLIT32_PEER_FIXED_SQ=1 -DDG_SPLIT32_PACKED_CAP_PER_SRC=1024",  29890, 90),
+            ("p3_routeB_hist_c512",    "-DDG_SPLIT32_PACKED_INBOX=1 -DDG_SPLIT32_PACKED_CAP_PER_SRC=512",                                29900, 91),
         ]
         for nm, defs, port, dom in variants:
             r = run_one(nm, defs, port, dom)
