@@ -154,7 +154,7 @@ def verify_build():
         artifact_sha256={n:sha(P/n) for n in ('host','kernel.bin','warm.bin')},archive_directory=str(P))),flush=True)
 
 
-def offline_audit():
+def offline_audit(detail=False):
     proof=load(P/'execution-provenance.json')
     assert all(sha(P/n)==h for n,h in proof['files'].items())
     text=(P/'kernel-disassembly.log').read_text(errors='replace')
@@ -196,6 +196,10 @@ def offline_audit():
         metadata_sections=metadata_sections,build_warnings=build_logs,
         stack_flags=[v for label,argv in load(P/'BUILD_COMMANDS.json') if label=='kernel-build' for v in argv if 'stack-size' in v],
         M1_primary_UB_bytes_at_8_workers=65536,UB_value_origin='Delivered source allocation formula; metadata dumps retained separately')
+    if detail:
+        lines=text.splitlines();index=next(i for i,s in enumerate(lines) if '<ablation_main$local>:' in s)
+        a['main_entry_excerpt']=lines[index+1:index+9]
+        a['counter_instruction_count']=sum(bool(re.search(r'sys.?cnt',s,re.I)) for s in lines)
     save(P/'OFFLINE_BINARY_AUDIT.json',a)
     print(json.dumps(a,ensure_ascii=True),flush=True)
 
@@ -205,7 +209,7 @@ def main(config,assets):
     os.environ['LD_LIBRARY_PATH']=str(CANN/'aarch64-linux/lib64')+':/usr/local/Ascend/driver/lib64/driver:'+os.environ.get('LD_LIBRARY_PATH','')
     os.environ['PATH']=str(CANN/'bin')+':'+str(CANN/'tools/bisheng_compiler/bin')+':'+os.environ.get('PATH','')
     phase=config['phase']
-    if config.get('offline_audit'):offline_audit()
+    if config.get('offline_audit'):offline_audit(config.get('disassembly_detail',False))
     if phase=='inspect':
         logs=[]
         if P.exists():
@@ -259,8 +263,14 @@ def main(config,assets):
             no_ablation_device_launch_before_msprof_complete=True,prebuild_gate=snapshot))
         build();return
     assert phase in ('CAL','MATRIX') and P.exists()
-    if config.get('wait') and (P/'wait-state.json').exists():
-        deadline=load(P/'wait-state.json')['next_check_epoch'];assert deadline-time.time()<=305
-        while time.time()<deadline:time.sleep(min(30,max(0,deadline-time.time())))
-    r=subprocess.run([sys.executable,'-B',str(P/'runner.py'),phase],cwd=P,timeout=900)
-    assert r.returncode==0,'Runner failed; later steps stopped'
+    attempts=config.get('idle_attempts',1);assert 1<=attempts<=3
+    for attempt in range(attempts):
+        if config.get('wait') and (P/'wait-state.json').exists():
+            deadline=load(P/'wait-state.json')['next_check_epoch'];assert deadline-time.time()<=305
+            while time.time()<deadline:time.sleep(min(30,max(0,deadline-time.time())))
+        r=subprocess.run([sys.executable,'-B',str(P/'runner.py'),phase],cwd=P,timeout=900)
+        assert r.returncode==0,'Runner failed; later steps stopped'
+        completed=P/('CLOCK_CALIBRATION.json' if phase=='CAL' else 'FINAL_ABLATION_RESULTS.json')
+        if completed.exists():return
+        assert (P/'wait-state.json').exists() and load(P/'wait-state.json')['stage']==phase
+        if not config.get('wait'):return
