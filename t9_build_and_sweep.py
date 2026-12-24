@@ -166,12 +166,15 @@ else
   echo "BUSY_OTHER:$non_train:TRAIN:$train_cnt"
 fi
 """
-    p = subprocess.run(
-        ["ssh", "-n", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", w, "bash -s"],
-        input=script, capture_output=True, text=True, timeout=20,
-    )
-    lines = [ln.strip() for ln in p.stdout.splitlines() if ln.strip()]
-    return lines[-1] if lines else f"SSH_ERR_{p.returncode}"
+    try:
+        p = subprocess.run(
+            ["ssh", "-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", w, "bash -s"],
+            input=script, capture_output=True, text=True, timeout=25,
+        )
+        lines = [ln.strip() for ln in p.stdout.splitlines() if ln.strip()]
+        return lines[-1] if lines else f"SSH_ERR_{p.returncode}"
+    except subprocess.TimeoutExpired:
+        return "SSH_TIMEOUT"
 
 
 def check_superpod(workers):
