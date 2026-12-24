@@ -296,7 +296,14 @@ def _parse_pangu_losses(log_path: Path):
         if any(k in ln for k in ("TileXR", "tilexr", "RDMA", "hrn5", "IBV_DRIVERS", "clock"))
         and "FutureWarning" not in ln
     ]
-    return {"losses": losses, "times_ms": times_ms, "txr_lines_count": len(txr_lines), "txr_lines_sample": txr_lines[:15], "tail": text[-800:]}
+    txr_native_lines = [
+        ln.strip()[:220]
+        for ln in text.splitlines()
+        if any(k in ln for k in ("[TileXR", "hccl_probe", "rdma_ndr", "rdma_nda", "clock_session", "IBV_DRIVERS", "Host NDR", "libhrn5", "MTE", "straggler"))
+        and "environ:" not in ln
+        and "LD_PRELOAD" not in ln
+    ]
+    return {"losses": losses, "times_ms": times_ms, "txr_lines_count": len(txr_lines), "txr_lines_sample": txr_lines[:15], "txr_native_count": len(txr_native_lines), "txr_native_sample": txr_native_lines[:15], "tail": text[-800:]}
 
 
 def _run_round(cfg, tag, enable_tilexr, train_iters, step_every, master_port, base_dir: Path):
@@ -436,6 +443,11 @@ def _run_round(cfg, tag, enable_tilexr, train_iters, step_every, master_port, ba
                         os.killpg(proc.pid, signal.SIGKILL)
                     except OSError:
                         pass
+                if node_rank != 0:
+                    subprocess.run(
+                        _ssh_argv(ip, ssh_port, f"pkill -9 -f '[l]aunch_omni_{base_dir.name}_{tag}_n{node_rank}' || true"),
+                        capture_output=True, text=True, timeout=10,
+                    )
                 break
             time.sleep(0.5)
         try:
@@ -465,6 +477,8 @@ def _run_round(cfg, tag, enable_tilexr, train_iters, step_every, master_port, ba
     merged_times = []
     all_txr_count = 0
     sample_txr = []
+    all_native_count = 0
+    sample_native = []
     tails = {}
     has_child_err = False
     for k, info in sorted(nodes.items()):
@@ -479,6 +493,9 @@ def _run_round(cfg, tag, enable_tilexr, train_iters, step_every, master_port, ba
         all_txr_count += parsed["txr_lines_count"]
         if not sample_txr and parsed["txr_lines_sample"]:
             sample_txr = parsed["txr_lines_sample"]
+        all_native_count += parsed["txr_native_count"]
+        if not sample_native and parsed["txr_native_sample"]:
+            sample_native = parsed["txr_native_sample"]
         if info["rc"] != 0 or "ChildFailedError" in log_txt:
             lines = log_txt.splitlines()
             errs = [ln.strip()[:220] for ln in lines if any(x in ln for x in ("AssertionError", "ValueError", "RuntimeError", "KeyError", "TypeError", "FileNotFoundError", "AttributeError", "NotImplementedError", "ModuleNotFoundError"))]
@@ -502,6 +519,8 @@ def _run_round(cfg, tag, enable_tilexr, train_iters, step_every, master_port, ba
         "times_steady_ms_mean": round(sum(t for it, t in merged_times if it > 5) / len([1 for it, _ in merged_times if it > 5]), 3) if any(it > 5 for it, _ in merged_times) else None,
         "txr_log_lines_total": all_txr_count,
         "txr_log_sample": sample_txr[:12],
+        "txr_native_count": all_native_count,
+        "txr_native_sample": sample_native[:12],
         "fail_tails": tails,
     }
     if enable_tilexr and all_ok:
@@ -599,6 +618,43 @@ def main():
                 whl_chk[k] = v
         result["wheel_check"] = whl_chk
 
+    # 1c. Optional deterministic synthetic MR dataset build (1D int32 length seq_len+1)
+    if cfg.get("build_mr_data"):
+        md = cfg["build_mr_data"]
+        mdir = Path(md["data_dir"])
+        mdir.mkdir(parents=True, exist_ok=True)
+        prefix = mdir / "data_rank_0_step_0"
+        if not (Path(str(prefix) + ".bin").is_file() and Path(str(prefix) + ".idx").is_file()) or md.get("force", False):
+            sys.path.insert(0, cfg["pangu_source"])
+            import numpy as np
+            import torch
+            try:
+                from PanGu.data_pipeline.core.pangu_indexed_dataset import IndexedDataset, IndexedDatasetBuilder, get_bin_path, get_idx_path
+            except Exception:
+                from PanGu.data_pipeline.core.indexed_dataset import IndexedDataset, IndexedDatasetBuilder, get_bin_path, get_idx_path
+            for old in list(mdir.iterdir()):
+                if old.is_file() and old.name.startswith("data_rank_0_step_0"):
+                    old.unlink()
+            rng = np.random.default_rng(20261224)
+            n_docs = int(md.get("n_docs", 4096))
+            doc_len = int(md.get("doc_len", 1025))
+            vocab = int(md.get("vocab", 32000))
+            b = IndexedDatasetBuilder(get_bin_path(str(prefix)), dtype=np.int32, multimodal=False)
+            for _ in range(n_docs):
+                ids = rng.integers(1, vocab, size=(doc_len,), dtype=np.int32)
+                b.add_item(torch.from_numpy(ids))
+                b.end_document()
+            b.finalize(get_idx_path(str(prefix)))
+            ds_chk = IndexedDataset(path_prefix=str(prefix), mmap=True)
+            result["mr_data_built"] = {
+                "prefix": str(prefix),
+                "ds_len": len(ds_chk),
+                "item0_len": int(len(ds_chk[0])),
+                "bin_size": Path(get_bin_path(str(prefix))).stat().st_size,
+            }
+        else:
+            result["mr_data_built"] = {"prefix": str(prefix), "reused": True}
+
     # 2. Optional dry-run arg parse test on worker-0 when smoke mode
     if cfg.get("check_args_first", False):
         psrc = cfg["pangu_source"]
@@ -668,6 +724,8 @@ def main():
         }
 
     # 4. Post-run cleanup verification (/proc leftover check)
+    if any(not r["all_ok"] for r in rounds):
+        time.sleep(5.0)
     post = _worker_idle_and_procs(cfg["worker_ips"], cfg["worker_ssh_port"])
     result["post_check"] = post
     (base_dir / "summary.json").write_text(json.dumps(result, indent=2), encoding="utf-8")

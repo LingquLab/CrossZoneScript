@@ -54,20 +54,15 @@ def main() -> int:
     ns = parser.parse_args()
     raw = json.loads(Path(ns.args_file).read_text(encoding="utf-8"))
     ws = raw["ws"]
-    data_dir = f"{ws}/mock_data_dir"
+    data_dir = f"{ws}/{raw.get('data_subdir', 'mock_data_dir')}"
     pangu_args = list(DEFAULT_PANGU_ARGS) + ["--data-path", data_dir]
+    if raw.get("mr_mode", False):
+        pangu_args += ["--is-dataset-from-mr", "--simple-blend", "intra", "--skip-data-check"]
     if raw.get("extra_args"):
         pangu_args += list(raw["extra_args"])
     mode = raw.get("mode", "smoke")
     run_tag = raw["run_tag"]
-    expanded = {
-        "ssh_bin": raw["ssh_bin"],
-        "key_path": raw["key_path"],
-        "entry_host": raw["host"],
-        "entry_port": int(raw["port"]),
-        "entry_user": "root",
-        "exec_timeout": int(raw.get("timeout", 1500 if mode == "full" else 540)),
-        "remote_cfg": {
+    remote_cfg = {
             "mode": mode,
             "run_root": f"{ws}/runs/{run_tag}",
             "local_tmp_root": raw["tmp"],
@@ -88,7 +83,23 @@ def main() -> int:
             "full_step_every": int(raw.get("every", 10)),
             "round_timeout": int(raw.get("rtimeout", 900 if mode == "full" else 420)),
             "pangu_args": pangu_args,
-        },
+    }
+    if raw.get("build_mr", False):
+        remote_cfg["build_mr_data"] = {
+            "data_dir": data_dir,
+            "n_docs": int(raw.get("n_docs", 4096)),
+            "doc_len": int(raw.get("doc_len", 1025)),
+            "vocab": 32000,
+            "force": bool(raw.get("force_mr", False)),
+        }
+    expanded = {
+        "ssh_bin": raw["ssh_bin"],
+        "key_path": raw["key_path"],
+        "entry_host": raw["host"],
+        "entry_port": int(raw["port"]),
+        "entry_user": "root",
+        "exec_timeout": int(raw.get("timeout", 1500 if mode == "full" else 540)),
+        "remote_cfg": remote_cfg,
     }
     with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False, encoding="utf-8") as tf:
         json.dump(expanded, tf)
