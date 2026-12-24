@@ -200,8 +200,9 @@ def make_custom_order_spread(world=64):
         peers = []
         for j in range(8):
             for d in range(7):
-                ds = remote_servers[(d + j) % 7]
-                loc = (l + j + d) % 8
+                idx = (d + j) % 7
+                ds = remote_servers[idx]
+                loc = (l + j + idx) % 8
                 peers.append(ds * 8 + loc)
         assert len(peers) == 56 and len(set(peers)) == 56
         out.extend(peers)
