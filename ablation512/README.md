@@ -36,3 +36,10 @@ Capture long-lived runner stdout/stderr into retained remote files. If a pipe
 breaks between gated launches, preserve its stop record and prove every prior
 launch has a successful receipt and valid raw output before authorizing only
 the missing launch; never infer device failure or replay completed samples.
+
+The frozen first build was rejected before main execution: runtime reported
+static shared memory 328256 bytes against a 262144-byte limit (EE1017, outer
+107000). Check final ELF resource declarations across all inlined mode/diag
+paths; a single M1 buffer estimate of 64 KiB and passing Host models do not
+qualify the combined kernel. Keep this failure sealed and require a revised
+frozen delivery before further device launches.
