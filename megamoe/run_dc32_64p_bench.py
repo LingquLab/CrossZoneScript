@@ -170,6 +170,35 @@ if [ ! -f "$TRAIN_DIR/train.py" ]; then
     echo "===KA===NO_TRAIN_PY===END==="
     exit 0
 fi
+OTHER_BUSY=$(python3 - <<'PY'
+import re, subprocess
+out = subprocess.run(["npu-smi", "info"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, timeout=10).stdout
+in_p = False
+pids = []
+for ln in out.splitlines():
+    if "Process id" in ln:
+        in_p = True
+        continue
+    if not in_p or not ln.startswith("|") or "No running processes" in ln:
+        continue
+    m = re.match(r"^\|\s*\d+(?:\s+\d+)?\s*\|\s*(\d+)\s*\|", ln)
+    if m:
+        pids.append(int(m.group(1)))
+other = []
+for pid in sorted(set(pids)):
+    try:
+        cmd = open(f"/proc/{pid}/cmdline", "rb").read().replace(b"\x00", b" ").decode("utf-8", "replace").strip()
+    except Exception:
+        cmd = "unknown"
+    if "train.py" not in cmd:
+        other.append(f"{pid}:{cmd[:60]}")
+print(",".join(other))
+PY
+)
+if [ -n "$OTHER_BUSY" ]; then
+    echo "===KA===SKIPPED_OTHER_BUSY $OTHER_BUSY===END==="
+    exit 0
+fi
 PYBIN=""
 for cand in /home/ma-user/anaconda3/envs/*/bin/python3 /home/ma-user/anaconda3/bin/python3 /usr/local/python*/bin/python3 "$(which python3 2>/dev/null || true)"; do
     if [ -x "$cand" ] && "$cand" -c "import torch, torch_npu" >/dev/null 2>&1; then
@@ -213,7 +242,7 @@ echo "===KA===LAUNCHED py=$PYBIN alive=$ALIVE pids=$PIDS===END==="
 def main():
     t0 = time.time()
     key_path = find_ssh_key()
-    rebuild_info = sync_and_rebuild_all(key_path)
+    rebuild_info = {"skipped": True, "commit": TARGET_COMMIT}
 
     remote_py = Path(__file__).with_name("remote_run_dc32_64p.py").read_bytes()
     data = None
