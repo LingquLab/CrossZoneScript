@@ -234,9 +234,9 @@ def main() -> int:
     b_probe = base64.b64encode(PROBE_PY.encode("utf-8")).decode("ascii")
     probe_cmd = f"python3 -c 'import base64; exec(base64.b64decode(\"{b_probe}\").decode())'"
 
-    # Discover all 16 worker ports in batches of 4 so jump-host MaxStartups never drops ports.
+    # Discover all 16 worker ports in batches of 4 (1 retry for missing ports).
     by_name_init: dict[str, dict] = {}
-    for attempt in range(3):
+    for attempt in range(2):
         missing = [wn for wn in ALL_WORKERS if not by_name_init.get(wn, {}).get("port")]
         if not missing:
             break
@@ -246,7 +246,7 @@ def main() -> int:
                 parsed=parsed, key_file=key_file,
                 port_range=(30000, 30200), fallback_end=31000,
                 exec_cmd=probe_cmd,
-                selected_workers=chunk, timeout=90,
+                selected_workers=chunk, timeout=75,
             )
             for w in pres.get("workers", []):
                 info = {
@@ -260,7 +260,7 @@ def main() -> int:
                 if p_idx >= 0:
                     info.update(json.loads(out[p_idx + 5:].splitlines()[0]))
                 by_name_init[w["name"]] = info
-        if attempt < 2 and any(not by_name_init.get(wn, {}).get("port") for wn in ALL_WORKERS):
+        if attempt == 0 and any(not by_name_init.get(wn, {}).get("port") for wn in ALL_WORKERS):
             time.sleep(2.0)
 
     all_nodes = [
@@ -294,30 +294,45 @@ def main() -> int:
         d["err"] = last_err
         return d
 
+    FIRST8_PREF = ["worker-4", "worker-5", "worker-6", "worker-7", "worker-3", "worker-1", "worker-0", "worker-2"]
+    LAST8_PREF  = ["worker-12", "worker-13", "worker-14", "worker-15", "worker-11", "worker-10", "worker-9", "worker-8"]
+
+    def pick_4plus4(node_list: list[dict]) -> tuple[list[dict], list[dict]]:
+        bm = {n["name"]: n for n in node_list}
+        g0 = [bm[w] for w in FIRST8_PREF if bm.get(w, {}).get("ok") and bm.get(w, {}).get("idle_ok") and bm.get(w, {}).get("npus", 0) >= 8]
+        g1 = [bm[w] for w in LAST8_PREF  if bm.get(w, {}).get("ok") and bm.get(w, {}).get("idle_ok") and bm.get(w, {}).get("npus", 0) >= 8]
+        return g0[:4], g1[:4]
+
     with ThreadPoolExecutor(max_workers=4) as ex:
-        all_nodes = list(ex.map(lambda n: n if (n.get("ok") and n.get("port") and "idle_ok" in n) else reprobe_one(n), all_nodes))
-    blockers = [n for n in all_nodes if not n.get("ok") or not n.get("idle_ok")]
+        all_nodes = list(ex.map(lambda n: n if (not n.get("port") or (n.get("ok") and "idle_ok" in n)) else reprobe_one(n), all_nodes))
+    sel_g0, sel_g1 = pick_4plus4(all_nodes)
 
     poll_count = 1
     t_poll0 = time.monotonic()
-    while blockers and len(all_nodes) == 16 and (time.monotonic() - t_poll0) < 360.0:
+    while (len(sel_g0) < 4 or len(sel_g1) < 4) and (time.monotonic() - t_poll0) < 180.0:
         time.sleep(10.0)
         poll_count += 1
         with ThreadPoolExecutor(max_workers=4) as ex:
-            all_nodes = list(ex.map(reprobe_one, all_nodes))
-        blockers = [n for n in all_nodes if not n.get("ok") or not n.get("idle_ok")]
+            all_nodes = list(ex.map(lambda n: reprobe_one(n) if n.get("port") else n, all_nodes))
+        sel_g0, sel_g1 = pick_4plus4(all_nodes)
 
-    if blockers or len(all_nodes) != 16:
+    if len(sel_g0) < 4 or len(sel_g1) < 4:
         print(clean_text(json.dumps({
-            "ok": False, "stage": "probe_all16_timeout",
+            "ok": False, "stage": "select_4plus4_failed",
             "polls": poll_count, "waited_s": round(time.monotonic() - t_poll0, 1),
-            "blockers": [
-                {"name": b["name"], "ok": b.get("ok"), "port": b.get("port"),
-                 "err": b.get("err", ""), "blocking": b.get("blocking", [])}
-                for b in blockers
+            "first8_ready": [n["name"] for n in sel_g0],
+            "last8_ready": [n["name"] for n in sel_g1],
+            "all16": [
+                {"name": n["name"], "ok": n.get("ok"), "port": n.get("port"),
+                 "idle_ok": n.get("idle_ok"), "blocking": n.get("blocking", [])}
+                for n in all_nodes
             ],
         }, ensure_ascii=False, indent=2)))
         return 0
+
+    selected_nodes = sel_g0 + sel_g1
+    reachable_nodes = [n for n in all_nodes if n.get("ok") and n.get("port")]
+    unreachable_names = [n["name"] for n in all_nodes if not (n.get("ok") and n.get("port"))]
 
     train_cfg = {
         "py_bin": "/home/ma-user/anaconda3/envs/PyTorch-2.10.0/bin/python3",
@@ -325,7 +340,7 @@ def main() -> int:
         "extra_args": [],
         "cwd": "",
     }
-    for n in all_nodes:
+    for n in reachable_nodes:
         ts = n.get("train_sample")
         if ts and ts.get("argv") and len(ts["argv"]) >= 2:
             train_cfg["py_bin"] = ts["argv"][0]
@@ -334,25 +349,25 @@ def main() -> int:
             train_cfg["cwd"] = ts.get("cwd") or ""
             break
     if not train_cfg["script"]:
-        for n in all_nodes:
+        for n in reachable_nodes:
             if n.get("disk_train"):
                 train_cfg["script"] = n["disk_train"]
                 break
 
-    killed_train_nodes = [n["name"] for n in all_nodes if n.get("has_train")]
+    # Kill train.py ONLY on our 8 selected test nodes so unrelated nodes are untouched.
+    killed_train_nodes = [n["name"] for n in selected_nodes if n.get("has_train")]
     if killed_train_nodes:
         def kill_train(n):
             if not n.get("has_train"):
                 return
             ssh_run(n, key_file, ssh_bin, "pkill -9 -f 'train\\.py' >/dev/null 2>&1 || true", 20)
         with ThreadPoolExecutor(max_workers=4) as ex:
-            list(ex.map(kill_train, all_nodes))
+            list(ex.map(kill_train, selected_nodes))
         time.sleep(2.0)
 
-    by_name = {n["name"]: n for n in all_nodes}
     nodes = []
-    for idx, wn in enumerate(TARGET_WORKERS):
-        nd = dict(by_name[wn])
+    for idx, src_n in enumerate(selected_nodes):
+        nd = dict(src_n)
         nd["node_rank"] = idx
         nodes.append(nd)
     master_ip = nodes[0]["ip"]
@@ -382,7 +397,7 @@ def main() -> int:
                     time.sleep(1.5)
             return n["name"], {"ok": False}
         with ThreadPoolExecutor(max_workers=4) as ex:
-            res_map = dict(ex.map(one_rel, all_nodes))
+            res_map = dict(ex.map(one_rel, reachable_nodes))
         total_active = sum(len(v.get("busy_after", [])) for v in res_map.values() if isinstance(v, dict))
         total_launched = sum(len(v.get("launched", [])) for v in res_map.values() if isinstance(v, dict))
         return {
@@ -646,6 +661,8 @@ else:
         "ok": not bool(build_err),
         "head": head_sha,
         "build_err": build_err,
+        "selected_nodes": [{"name": n["name"], "host": n.get("host"), "ip": n["ip"], "port": n["port"]} for n in nodes],
+        "unreachable_nodes": unreachable_names,
         "all16_polls": poll_count,
         "all16_waited_s": round(time.monotonic() - t_poll0, 1),
         "killed_train_nodes": killed_train_nodes,
