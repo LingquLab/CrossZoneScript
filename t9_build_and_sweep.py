@@ -274,7 +274,7 @@ mkdir -p "{stage_install}/bin" "{stage_install}/lib64/tilexr/kernels"
 cp -f "{build_dir}/src/moonep/combine_ht/tilexr_combine_ht_test" "{stage_install}/bin/tilexr_combine_ht_test"
 cp -f "{build_dir}/src/moonep/combine_ht/tilexr_combine_ht_acl.json" "{stage_install}/bin/tilexr_combine_ht_acl.json"
 find "{build_dir}/src" -maxdepth 4 -name "libtile*.so*" -exec cp -af -t "{stage_install}/lib64/" {{}} +
-find "{build_dir}/src" -name "tilexr_*.o" -exec cp -af -t "{stage_install}/lib64/tilexr/kernels/" {{}} +
+find "{build_dir}/src" -path "*/tilexr/kernels/*.o" -exec cp -af -t "{stage_install}/lib64/tilexr/kernels/" {{}} +
 ls -la "{stage_install}/lib64/tilexr/kernels/"
 echo "{COMMIT}" > "{stage_install}/.built_commit"
 rm -rf "{INSTALL_SHARED}_old"
