@@ -14,6 +14,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
@@ -144,10 +145,11 @@ def main() -> int:
     key_file = ma.find_private_key(KEY_PAIR, [Path.home() / ".ssh", Path.home(), Path.cwd()])
 
     b_probe = base64.b64encode(PROBE_PY.encode("utf-8")).decode("ascii")
+    probe_cmd = f"python3 -c 'import base64; exec(base64.b64decode(\"{b_probe}\").decode())'"
     pres = ma.run_remote(
         parsed=parsed, key_file=key_file,
         port_range=(30000, 30200), fallback_end=31000,
-        exec_cmd=f"python3 -c 'import base64; exec(base64.b64decode(\"{b_probe}\").decode())'",
+        exec_cmd=probe_cmd,
         selected_workers=TARGET_WORKERS, timeout=90,
     )
     nodes = []
@@ -162,8 +164,31 @@ def main() -> int:
             blockers.append(info)
         nodes.append(info)
 
+    poll_count = 1
+    t_poll0 = time.monotonic()
+    while blockers and len(nodes) == 8 and (time.monotonic() - t_poll0) < 360.0:
+        time.sleep(10.0)
+        poll_count += 1
+        def reprobe(n):
+            rc, out, _ = ssh_run(n, key_file, ssh_bin, probe_cmd, 25)
+            d = dict(n)
+            d["ok"] = (rc == 0)
+            p_idx = out.find("__P__")
+            if rc == 0 and p_idx >= 0:
+                d.update(json.loads(out[p_idx + 5:].splitlines()[0]))
+            else:
+                d["idle"] = False
+            return d
+        with ThreadPoolExecutor(max_workers=8) as ex:
+            nodes = list(ex.map(reprobe, nodes))
+        blockers = [n for n in nodes if not n.get("ok") or not n.get("idle")]
+
     if blockers or len(nodes) != 8:
-        print(clean_text(json.dumps({"ok": False, "stage": "probe", "nodes": nodes, "blockers": blockers}, ensure_ascii=False, indent=2)))
+        print(clean_text(json.dumps({
+            "ok": False, "stage": "probe_timeout",
+            "polls": poll_count, "waited_s": round(time.monotonic() - t_poll0, 1),
+            "nodes": nodes, "blockers": blockers,
+        }, ensure_ascii=False, indent=2)))
         return 0
 
     master_ip = nodes[0]["ip"]
@@ -390,6 +415,8 @@ else:
     print(clean_text(json.dumps({
         "ok": True,
         "head": head_sha,
+        "polls": poll_count,
+        "waited_s": round(time.monotonic() - t_poll0, 1),
         "best_overall": best_overall,
         "saved_trace": saved_trace,
         "results": results,
