@@ -167,17 +167,31 @@ if [ "$TARGET_ACTION" = "p0" ]; then
     -Wl,-rpath,"$BLD:$DRIVER_LIB:$ASCEND_HOME/${{ARCH}}-linux/lib64" \
     -lascendcl -lruntime -lnuma -ldl -lpthread -o "$BLD/p0_probe"
   "$BLD/p0_probe" $EXTRA_ARGS
-elif [ "$TARGET_ACTION" = "bench" ]; then
-  g++ -std=gnu++17 -O3 -march=armv8.2-a -I"$SRC" -I"$ASCEND_HOME/include" -I"$ASCEND_HOME/${{ARCH}}-linux/include" \
-    "$SRC/a5_mem_bench.cpp" "$BLD/liba5_mte_kernel.so" \
-    -L"$DRIVER_LIB" -L"$ASCEND_HOME/${{ARCH}}-linux/lib64" \
-    -Wl,-rpath,"$BLD:$DRIVER_LIB:$ASCEND_HOME/${{ARCH}}-linux/lib64" \
-    -lascendcl -lruntime -lnuma -ldl -lpthread -o "$BLD/a5_mem_bench"
-  cp -f "$BLD/a5_mem_bench" "$BIN/a5_mem_bench.tmp.$$"
-  mv -f "$BIN/a5_mem_bench.tmp.$$" "$BIN/a5_mem_bench"
-  "$BLD/a5_mem_bench" $EXTRA_ARGS
-elif [ "$TARGET_ACTION" = "p3" ]; then
-  python3 "$SRC/run_p3_multi.py" "$BLD/a5_mem_bench" $EXTRA_ARGS
+elif [ "$TARGET_ACTION" = "bench" ] || [ "$TARGET_ACTION" = "p3" ] || [ "$TARGET_ACTION" = "suites" ]; then
+  if [ ! -f "$BLD/a5_mem_bench" ] || [ "$SRC/a5_mem_bench.cpp" -nt "$BLD/a5_mem_bench" ] || [ "$BLD/liba5_mte_kernel.so" -nt "$BLD/a5_mem_bench" ]; then
+    g++ -std=gnu++17 -O3 -march=armv8.2-a -I"$SRC" -I"$ASCEND_HOME/include" -I"$ASCEND_HOME/${{ARCH}}-linux/include" \
+      "$SRC/a5_mem_bench.cpp" "$BLD/liba5_mte_kernel.so" \
+      -L"$DRIVER_LIB" -L"$ASCEND_HOME/${{ARCH}}-linux/lib64" \
+      -Wl,-rpath,"$BLD:$DRIVER_LIB:$ASCEND_HOME/${{ARCH}}-linux/lib64" \
+      -lascendcl -lruntime -lnuma -ldl -lpthread -o "$BLD/a5_mem_bench.tmp"
+    mv -f "$BLD/a5_mem_bench.tmp" "$BLD/a5_mem_bench"
+    cp -f "$BLD/a5_mem_bench" "$BIN/a5_mem_bench.tmp.$$"
+    mv -f "$BIN/a5_mem_bench.tmp.$$" "$BIN/a5_mem_bench"
+  fi
+  if [ "$TARGET_ACTION" = "bench" ]; then
+    "$BLD/a5_mem_bench" $EXTRA_ARGS
+  elif [ "$TARGET_ACTION" = "p3" ]; then
+    python3 "$SRC/run_p3_multi.py" "$BLD/a5_mem_bench" $EXTRA_ARGS
+  else
+    for S in $EXTRA_ARGS; do
+      echo "===== RUNNING SUITE: $S ====="
+      if [ "$S" = "p3" ]; then
+        python3 "$SRC/run_p3_multi.py" "$BLD/a5_mem_bench" "{REMOTE_RUN}/p3_multicard.csv"
+      else
+        "$BLD/a5_mem_bench" --suite "$S" --dev 0 --out "{REMOTE_RUN}/${{S}}.csv"
+      fi
+    done
+  fi
 elif [ "$TARGET_ACTION" = "cleanup" ]; then
   rm -rf /tmp/tilexr/c00996840/a5_mem_bench
   echo "CLEANUP_OK"
