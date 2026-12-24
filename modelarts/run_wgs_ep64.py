@@ -23,7 +23,10 @@ if str(SCRIPT_DIR) not in sys.path:
 import modelarts_workers as mw
 
 MAX_STDOUT_BYTES = 55 * 1024
-HARNESS_FILES = ("wgs_paced_expander.hpp", "wgs_ep64_bench.asc", "wgs_ep64_profiled.asc", "wgs_ep64_host.cpp")
+HARNESS_FILES = (
+    "wgs_paced_expander.hpp", "wgs_gmm_m256n256.hpp",
+    "wgs_ep64_bench.asc", "wgs_ep64_profiled.asc", "wgs_ep64_host.cpp",
+)
 EXCLUDE_DIRS = {".git", "build", "dist", "__pycache__", ".pytest_cache", ".mypy_cache"}
 CN_TZ = dt.timezone(dt.timedelta(hours=8))
 
@@ -122,7 +125,7 @@ def stream_git_archive_to_worker0(ssh_bin: str, entry: dict, key_file: Path, bar
         _run_git(["archive", "--format=tar.gz", "-o", str(archive), repo_commit], bare_dir, timeout=180)
         _upload_tarball_to_worker0(
             ssh_bin, entry, key_file, archive, remote_dir, user,
-            timeout=timeout, replace_dir=True,
+            timeout=timeout, replace_dir=(files_only is None),
         )
 
 
@@ -149,7 +152,7 @@ def stream_dir_to_worker0(ssh_bin: str, entry: dict, key_file: Path, local_dir: 
                     tf.add(str(child), arcname=child.name, filter=tar_filter)
         _upload_tarball_to_worker0(
             ssh_bin, entry, key_file, archive, remote_dir, user,
-            timeout=timeout, replace_dir=True,
+            timeout=timeout, replace_dir=(files_only is None),
         )
 
 
@@ -171,6 +174,7 @@ def main() -> int:
         valid_pms = {"paired", "1to1-split", "1to1-8w8s-dombal", "1to1-8w8s-sub01", "1to1-interleave"}
         valid_prof_modes = {"both", "cold", "hot"}
         valid_w_modes = {"legacy", "resident6"}
+        valid_gmm_tiles = {"m128n512", "m256n256"}
         raw_cases = params.get("cases")
         cases: list[dict] = []
         if raw_cases is not None:
@@ -182,6 +186,7 @@ def main() -> int:
                 opt = int(rc.get("gmm_opt", 737))
                 pmod = str(rc.get("profile_modes", "both"))
                 w_mode = str(rc.get("w_mode", "legacy"))
+                gmm_tile = str(rc.get("gmm_tile", "m128n512"))
                 w_slot_gap_us = int(rc.get("w_slot_gap_us", 0))
                 w_nblock_gap_us = int(rc.get("w_nblock_gap_us", 0))
                 if pm not in valid_pms:
@@ -190,13 +195,15 @@ def main() -> int:
                     return _fail(f"Invalid profile_modes in case: {pmod!r}")
                 if w_mode not in valid_w_modes:
                     return _fail(f"Invalid w_mode in case: {w_mode!r}")
+                if gmm_tile not in valid_gmm_tiles:
+                    return _fail(f"Invalid gmm_tile in case: {gmm_tile!r}")
                 if not (0 <= ng <= 32 and 0 <= nw <= 32 and 0 <= ns <= 16 and (ng + nw + ns) > 0):
                     return _fail(f"Invalid pool sizes in case: ng={ng}, nw={nw}, ns={ns}")
                 if not (0 <= w_slot_gap_us <= 255 and 0 <= w_nblock_gap_us <= 255 and 0 <= opt < 65536):
                     return _fail(f"Invalid gap/opt in case: opt={opt}, sg={w_slot_gap_us}, ng={w_nblock_gap_us}")
                 cases.append({
                     "pool_map": pm, "ng": ng, "nw": nw, "ns": ns, "gmm_opt": opt,
-                    "profile_modes": pmod, "w_mode": w_mode,
+                    "profile_modes": pmod, "w_mode": w_mode, "gmm_tile": gmm_tile,
                     "w_slot_gap_us": w_slot_gap_us, "w_nblock_gap_us": w_nblock_gap_us,
                 })
             if not cases:
@@ -215,17 +222,20 @@ def main() -> int:
             ns = int(params.get("ns", 16))
             pmod = str(params.get("profile_modes", "both"))
             w_mode = str(params.get("w_mode", "legacy"))
+            gmm_tile = str(params.get("gmm_tile", "m128n512"))
             if pmod not in valid_prof_modes:
                 return _fail(f"Invalid profile_modes: {pmod!r}")
             if w_mode not in valid_w_modes:
                 return _fail(f"Invalid w_mode: {w_mode!r}")
+            if gmm_tile not in valid_gmm_tiles:
+                return _fail(f"Invalid gmm_tile: {gmm_tile!r}")
             if not (0 <= ng <= 32 and 0 <= nw <= 32 and 0 <= ns <= 16 and (ng + nw + ns) > 0):
                 return _fail(f"Invalid pool sizes: ng={ng}, nw={nw}, ns={ns}")
             for pm in pool_maps:
                 for opt in gmm_opts:
                     cases.append({
                         "pool_map": pm, "ng": ng, "nw": nw, "ns": ns, "gmm_opt": opt,
-                        "profile_modes": pmod, "w_mode": w_mode,
+                        "profile_modes": pmod, "w_mode": w_mode, "gmm_tile": gmm_tile,
                         "w_slot_gap_us": 0, "w_nblock_gap_us": 0,
                     })
         report_tag = mw.validate_safe_token(str(params.get("report_tag", "wgs_ep64")), "report tag")
@@ -349,7 +359,7 @@ fi
 
 echo "STAGE=compile_host" >&2
 g++ -std=c++20 -O2 -Wall -Wextra -Werror \
-  -I"$REPO/deep_gemm/include" -I"$REPO/tests/megamoe_pooled" -I"$ASCEND_HOME_PATH/include" \
+  -I"$BUILD" -I"$REPO/deep_gemm/include" -I"$REPO/tests/megamoe_pooled" -I"$ASCEND_HOME_PATH/include" \
   "$BUILD/wgs_ep64_host.cpp" \
   -L"$ASCEND_HOME_PATH/lib64" -lascendcl -Wl,-rpath,"$ASCEND_HOME_PATH/lib64" \
   -o "$BUILD/wgs_ep64_host"
@@ -428,7 +438,7 @@ echo "__WGS_BUILD_OK__ $IDLE_DEV"
         case_cmds = []
         for idx, c in enumerate(cases):
             tag = (
-                f"{c['pool_map']}_{c['w_mode']}_g{c['ng']}w{c['nw']}s{c['ns']}"
+                f"{c['pool_map']}_{c['w_mode']}_{c['gmm_tile']}_g{c['ng']}w{c['nw']}s{c['ns']}"
                 f"_opt{c['gmm_opt']}_sg{c['w_slot_gap_us']}_ng{c['w_nblock_gap_us']}"
             )
             case_cmds.append(
@@ -440,7 +450,7 @@ echo "__WGS_BUILD_OK__ $IDLE_DEV"
                 f'  --tokens 1024 --experts 384 --ranks 64 --topk 6 --shared 1 \\\n'
                 f'  --hidden 5120 --intermediate 2304 --block-slots 76 \\\n'
                 f'  --ng {c["ng"]} --nw {c["nw"]} --ns {c["ns"]} \\\n'
-                f'  --pool-map {shlex.quote(c["pool_map"])} --w-mode {shlex.quote(c["w_mode"])} --gmm-opt {c["gmm_opt"]} \\\n'
+                f'  --pool-map {shlex.quote(c["pool_map"])} --w-mode {shlex.quote(c["w_mode"])} --gmm-tile {shlex.quote(c["gmm_tile"])} --gmm-opt {c["gmm_opt"]} \\\n'
                 f'  --w-slot-gap-us {c["w_slot_gap_us"]} --w-nblock-gap-us {c["w_nblock_gap_us"]} \\\n'
                 f'  --profile-modes {shlex.quote(c["profile_modes"])} \\\n'
                 f'  --warmup 10 --iters 30 --verify 1 \\\n'
