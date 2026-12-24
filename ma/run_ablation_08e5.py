@@ -144,7 +144,7 @@ if nfs_root:
         *sorted(glob.glob(f"{nfs_root}/tilexr/installs/*")),
         *sorted(glob.glob(f"{nfs_root}/tilexr/shared/*")),
     ):
-        if (os.path.isdir(f"{cand}/include/tilexr") or os.path.isdir(f"{cand}/lib64")) and cand not in txr_candidates:
+        if (os.path.isfile(f"{cand}/include/tilexr/comm/udma/device/api.h") and os.path.isdir(f"{cand}/lib64")) and cand not in txr_candidates:
             txr_candidates.append(cand)
 repo_dir = f"{nfs_root}/tilexr/workspaces/admin/repos/DeepGEMM-Ascend-split32" if nfs_root else ""
 repo_exists = bool(repo_dir and os.path.isfile(f"{repo_dir}/tests/megamoe_pooled/dispatch_snapshot.asc"))
