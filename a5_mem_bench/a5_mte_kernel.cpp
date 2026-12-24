@@ -126,7 +126,7 @@ __aicore__ inline void ComputeBlockSlice(
 } // namespace
 
 extern "C" __global__ __aicore__ void a5_verify_fill_kernel(
-    GM_ADDR bufAddr, GM_ADDR outBuf,
+    uint64_t bufAddr, uint64_t outBuf,
     uint64_t numBytes, uint64_t roundId, uint64_t devId, uint32_t op)
 {
     if constexpr (g_coreType != AscendC::AIV) {
@@ -213,9 +213,9 @@ extern "C" __global__ __aicore__ void a5_verify_fill_kernel(
 }
 
 extern "C" __global__ __aicore__ void a5_mte_bw_kernel(
-    GM_ADDR hostA, GM_ADDR hbmA,
-    GM_ADDR hostB, GM_ADDR hbmB,
-    GM_ADDR timingAddr, GM_ADDR sinkAddr,
+    uint64_t hostA, uint64_t hbmA,
+    uint64_t hostB, uint64_t hbmB,
+    uint64_t timingAddr, uint64_t sinkAddr,
     uint64_t totalBytes, uint64_t poolBytes,
     uint32_t tileBytes, uint32_t loops,
     uint32_t mode, uint32_t flags)
@@ -374,7 +374,7 @@ extern "C" __global__ __aicore__ void a5_mte_bw_kernel(
     const uint64_t tEnd = AscendC::GetSystemCycle();
 
     // Anti-DCE sink for read-only modes
-    if ((mode == 1U || mode == 7U) && sinkAddr != nullptr) {
+    if ((mode == 1U || mode == 7U) && sinkAddr != 0ULL) {
         auto ub0_64 = ub0.ReinterpretCast<uint64_t>();
         auto ub1_64 = ub1.ReinterpretCast<uint64_t>();
         uint64_t v = ub0_64.GetValue(0) ^ ub1_64.GetValue(0);
@@ -390,7 +390,7 @@ extern "C" __global__ __aicore__ void a5_mte_bw_kernel(
 }
 
 extern "C" __global__ __aicore__ void a5_mte_lat_kernel(
-    GM_ADDR hostPool, GM_ADDR timingAddr,
+    uint64_t hostPool, uint64_t timingAddr,
     uint64_t poolBytes, uint32_t sizeBytes,
     uint32_t strideBytes, uint32_t iters,
     uint32_t mode, uint32_t doDcci)
@@ -468,8 +468,8 @@ extern "C" __global__ __aicore__ void a5_mte_lat_kernel(
 }
 
 extern "C" __global__ __aicore__ void a5_mte_gather_scatter_kernel(
-    GM_ADDR hostPool, GM_ADDR hbmContig, GM_ADDR indicesAddr,
-    GM_ADDR timingAddr,
+    uint64_t hostPool, uint64_t hbmContig, uint64_t indicesAddr,
+    uint64_t timingAddr,
     uint64_t numRows, uint32_t rowBytes, uint32_t loops, uint32_t dir)
 {
     if constexpr (g_coreType != AscendC::AIV) {
@@ -565,54 +565,48 @@ extern "C" __global__ __aicore__ void a5_mte_gather_scatter_kernel(
 
 extern "C" {
 
-void launch_a5_verify_fill(
+void launch_a5_verify_fill_u64(
     uint32_t blockDim, void* stream,
-    void* bufAddr, void* outBuf,
+    uint64_t bufAddr, uint64_t outBuf,
     uint64_t numBytes, uint64_t roundId, uint64_t devId, uint32_t op)
 {
     a5_verify_fill_kernel<<<blockDim, nullptr, stream>>>(
-        reinterpret_cast<GM_ADDR>(bufAddr), reinterpret_cast<GM_ADDR>(outBuf),
-        numBytes, roundId, devId, op);
+        bufAddr, outBuf, numBytes, roundId, devId, op);
 }
 
-void launch_a5_mte_bw(
+void launch_a5_mte_bw_u64(
     uint32_t blockDim, void* stream,
-    void* hostA, void* hbmA,
-    void* hostB, void* hbmB,
-    void* timingAddr, void* sinkAddr,
+    uint64_t hostA, uint64_t hbmA,
+    uint64_t hostB, uint64_t hbmB,
+    uint64_t timingAddr, uint64_t sinkAddr,
     uint64_t totalBytes, uint64_t poolBytes,
     uint32_t tileBytes, uint32_t loops,
     uint32_t mode, uint32_t flags)
 {
     a5_mte_bw_kernel<<<blockDim, nullptr, stream>>>(
-        reinterpret_cast<GM_ADDR>(hostA), reinterpret_cast<GM_ADDR>(hbmA),
-        reinterpret_cast<GM_ADDR>(hostB), reinterpret_cast<GM_ADDR>(hbmB),
-        reinterpret_cast<GM_ADDR>(timingAddr), reinterpret_cast<GM_ADDR>(sinkAddr),
+        hostA, hbmA, hostB, hbmB, timingAddr, sinkAddr,
         totalBytes, poolBytes, tileBytes, loops, mode, flags);
 }
 
-void launch_a5_mte_lat(
+void launch_a5_mte_lat_u64(
     void* stream,
-    void* hostPool, void* timingAddr,
+    uint64_t hostPool, uint64_t timingAddr,
     uint64_t poolBytes, uint32_t sizeBytes,
     uint32_t strideBytes, uint32_t iters,
     uint32_t mode, uint32_t doDcci)
 {
     a5_mte_lat_kernel<<<1, nullptr, stream>>>(
-        reinterpret_cast<GM_ADDR>(hostPool), reinterpret_cast<GM_ADDR>(timingAddr),
-        poolBytes, sizeBytes, strideBytes, iters, mode, doDcci);
+        hostPool, timingAddr, poolBytes, sizeBytes, strideBytes, iters, mode, doDcci);
 }
 
-void launch_a5_mte_gather_scatter(
+void launch_a5_mte_gather_scatter_u64(
     uint32_t blockDim, void* stream,
-    void* hostPool, void* hbmContig, void* indicesAddr,
-    void* timingAddr,
+    uint64_t hostPool, uint64_t hbmContig, uint64_t indicesAddr,
+    uint64_t timingAddr,
     uint64_t numRows, uint32_t rowBytes, uint32_t loops, uint32_t dir)
 {
     a5_mte_gather_scatter_kernel<<<blockDim, nullptr, stream>>>(
-        reinterpret_cast<GM_ADDR>(hostPool), reinterpret_cast<GM_ADDR>(hbmContig),
-        reinterpret_cast<GM_ADDR>(indicesAddr), reinterpret_cast<GM_ADDR>(timingAddr),
-        numRows, rowBytes, loops, dir);
+        hostPool, hbmContig, indicesAddr, timingAddr, numRows, rowBytes, loops, dir);
 }
 
 } // extern "C"
