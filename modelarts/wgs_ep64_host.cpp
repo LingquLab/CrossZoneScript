@@ -28,6 +28,18 @@ using namespace deep_gemm::megamoe_pooled::test_ref;
 namespace w = deep_gemm::megamoe_pooled::weights;
 namespace sw = deep_gemm::megamoe_pooled::swiglu;
 
+static_assert(sizeof(full5_profile::WorkerEnvelope) == 128u);
+static_assert(sizeof(pooled_combine_trace::LightRecord) == 128u);
+static_assert(offsetof(full5_profile::Full5ProfileBuffer, env) == 0u);
+static_assert(offsetof(full5_profile::Full5ProfileBuffer, combine_light) ==
+              128u * kNumPools * kMaxAIVCores);
+static_assert(offsetof(full5_profile::Full5ProfileBuffer, weights_trace) ==
+              offsetof(full5_profile::Full5ProfileBuffer, combine_light) + 128u * kMaxAIVCores);
+static_assert(offsetof(full5_profile::Full5ProfileBuffer, swiglu_trace) ==
+              offsetof(full5_profile::Full5ProfileBuffer, weights_trace) + sizeof(w::WeightsTraceBuffer));
+static_assert(offsetof(full5_profile::Full5ProfileBuffer, gmm_trace) ==
+              offsetof(full5_profile::Full5ProfileBuffer, swiglu_trace) + sizeof(sw::SwigluTraceBuffer));
+
 namespace {
 
 constexpr uint64_t kColdL2FlushBytes = 256ull * 1024ull * 1024ull;
