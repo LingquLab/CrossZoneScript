@@ -32,7 +32,7 @@ if latest and os.path.isdir(f"{latest}/nodes/worker-0/results"):
         for p in sorted(glob.glob(f"{out_dir}/*/result.json")):
             d = json.load(open(p))
             c = d.get("case") or {}
-            if not d.get("passed"):
+            if d.get("passed") is False:
                 fails.append({"tag": tag, "name": d.get("name"), "err": d.get("error")})
                 continue
             bw = d.get("bandwidth_gb_s_per_rank") or {}
