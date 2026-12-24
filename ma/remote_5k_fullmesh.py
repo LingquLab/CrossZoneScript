@@ -318,12 +318,12 @@ def main():
             "opt_moe30_tailcqe",
             "opt_3tier_tailcqe",
         ]
-        rok1, rdiag1 = run_batch(selected, run_root, "bs1024_5k", 29840, [1024], modes_bs1024, [5120, 5280])
+        rok1, rdiag1 = run_batch(selected, run_root, "bs1024_5k", 29840, [1024], modes_bs1024, [5120])
         if not rok1:
             errs["bs1024_5k"] = rdiag1
         csv_rows.extend(collect_csv(run_root, selected[0], "bs1024_5k"))
 
-        rok2, rdiag2 = run_batch(selected, run_root, "flat_bs_ramp", 29860, [1024, 2048, 4096], ["flat64_tailcqe"], [5120, 5280])
+        rok2, rdiag2 = run_batch(selected, run_root, "flat_bs_ramp", 29860, [1024, 2048, 4096], ["flat64_tailcqe"], [5120, 10240])
         if not rok2:
             errs["flat_bs_ramp"] = rdiag2
         csv_rows.extend(collect_csv(run_root, selected[0], "flat_bs_ramp"))
