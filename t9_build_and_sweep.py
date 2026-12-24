@@ -734,11 +734,18 @@ if __name__ == "__main__":
 
 def main():
     parser = argparse.ArgumentParser()
+    parser.add_argument("--args-file", default=None)
     parser.add_argument("--branch", default=DEFAULT_BRANCH)
     parser.add_argument("--commit", default=DEFAULT_COMMIT)
     parser.add_argument("--tag", default="t9_base")
     parser.add_argument("--max-wait", type=int, default=1800)
-    args = parser.parse_args()
+    args, _ = parser.parse_known_args()
+    if args.args_file and Path(args.args_file).is_file():
+        cfg = json.loads(Path(args.args_file).read_text(encoding="utf-8"))
+        if isinstance(cfg, dict):
+            for k in ("branch", "commit", "tag", "max_wait"):
+                if k in cfg and cfg[k] is not None:
+                    setattr(args, k, cfg[k])
 
     remote_repo = f"/mnt/sfsturbo/tilexr/workspaces/admin/repos/tilexr_{args.tag}"
     install_shared = f"/mnt/sfsturbo/tilexr/workspaces/admin/installs/{args.tag}"
