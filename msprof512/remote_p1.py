@@ -154,6 +154,66 @@ def analyze(q):
     save(q/'EXPORT_SCHEMA_AND_CANDIDATES.json',a)
     return a
 
+def hardware_inspect(q):
+    schemas=load(q/'EXPORT_SCHEMA_AND_CANDIDATES.json')
+    relevant=[]
+    for item in schemas['csv_tables']:
+        if not re.search(r'op_summary|op_statistic|ai.?core|aiv|stars|sdma|task_time',item['path'],re.I):continue
+        f=q/item['path']
+        with f.open(encoding='utf-8-sig',errors='replace',newline='') as stream:
+            reader=csv.DictReader(stream);rows=[];names={}
+            for row in reader:
+                label=' '.join(str(v) for k,v in row.items() if k and re.search('name|type',k,re.I))
+                names[label]=names.get(label,0)+1
+                if len(rows)<8 and not re.search(r'^SDMA_SQE$|SDMA_SQE ',label):rows.append(row)
+        relevant.append(dict(path=item['path'],columns=item['columns'],labels=names,non_sdma_rows=rows))
+        if len(relevant)>=4:break
+    dbs=[]
+    for item in schemas['sqlite_tables']:
+        if not re.search(r'ai_core|aiv|stars|hwts|task|runtime|step_trace',item['path'],re.I):continue
+        f=q/item['path'];db=sqlite3.connect('file:'+str(f)+'?mode=ro',uri=True);db.row_factory=sqlite3.Row
+        tables=[]
+        for table in item.get('tables',[]):
+            name=table['name'];safe='"'+name.replace('"','""')+'"'
+            count=db.execute('SELECT count(*) FROM '+safe).fetchone()[0]
+            rows=[]
+            if re.search(r'ge_summary|ai_core_metrics|task_time|AscendTask|aiv',name,re.I):
+                for row in db.execute('SELECT * FROM '+safe+' LIMIT 5'):
+                    rows.append({k:(dict(blob_bytes=len(v)) if isinstance(v,bytes) else v) for k,v in dict(row).items()})
+            tables.append(dict(name=name,columns=table['columns'],rows=count,first_rows=rows))
+        db.close();dbs.append(dict(path=item['path'],tables=tables))
+        if len(dbs)>=6:break
+    chosen=next((x for x in schemas['timelines'] if '/msprof_' in x['path']),None)
+    summary=None
+    if chosen:
+        data=load(q/chosen['path']);events=data.get('traceEvents',[]) if isinstance(data,dict) else data
+        meta=[];counts={};samples={};sdma=[]
+        for event in events:
+            if not isinstance(event,dict):continue
+            name=str(event.get('name',''));phase=event.get('ph')
+            if phase=='M' and name in ('process_name','thread_name'):
+                args=event.get('args',{})
+                if len(meta)<100:meta.append(dict(pid=event.get('pid'),tid=event.get('tid'),kind=name,args=args))
+            if phase=='X':
+                counts[name]=counts.get(name,0)+1
+                if name not in samples and len(samples)<25:samples[name]=event
+            if name=='SDMA_SQE':sdma.append(event)
+        selected=sdma[:2]+sdma[-2:]
+        summary=dict(path=chosen['path'],metadata=meta[:65],duration_event_name_counts=dict(sorted(counts.items(),key=lambda x:-x[1])[:30]),
+            first_duration_event_per_name=list(samples.values())[:12],sdma_event_count=len(sdma),sdma_first_last=selected)
+    warnings=[]
+    for f in [q/'capture.stdout.log',q/'capture.stderr.log',*sorted((q/'profile').rglob('*.log'))]:
+        if not f.is_file() or f.stat().st_size>4*1024*1024:continue
+        for s in f.read_text(errors='replace').splitlines():
+            if re.search(r'lost|drop|unsupported|permission|warn|error',s,re.I) and len(warnings)<12:
+                warnings.append(dict(file=str(f.relative_to(q)),line=s[:350]))
+    a=dict(read_only=True,no_device_work_launched=True,csv_summaries=relevant,hardware_databases=dbs,
+        timeline_summary=summary,bounded_warnings=warnings,
+        all_csv_schema_index=[dict(path=x['path'],columns=x['columns']) for x in schemas['csv_tables']
+            if re.search(r'op_summary|op_statistic|sdma|stars|aiv',x['path'],re.I)])
+    save(q/'HARDWARE_DEEP_INSPECTION.json',a)
+    print(json.dumps(a,ensure_ascii=True),flush=True)
+
 def run_case(tag,c,inventory):
     d=ROOT/c['directory'];assert sha(d/'host')==c['host_sha'] and sha(d/'kernel.bin')==c['kernel_sha']
     q=P/tag
@@ -214,6 +274,8 @@ def main(config,gate_source):
     P.mkdir(parents=True,exist_ok=True)
     os.environ['PATH']=str(CANN/'tools/profiler/bin')+':'+str(CANN/'bin')+':'+os.environ.get('PATH','')
     os.environ['LD_LIBRARY_PATH']=str(CANN/'aarch64-linux/lib64')+':/usr/local/Ascend/driver/lib64/driver:'+os.environ.get('LD_LIBRARY_PATH','')
+    if config['phase']=='P1_hardware_inspect':
+        hardware_inspect(P/'a32-r1-collect-v2');return
     if config['phase']=='P1_inspect':
         rows=[]
         for q in sorted(P.iterdir()):
