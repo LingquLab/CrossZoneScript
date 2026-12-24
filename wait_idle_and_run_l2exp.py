@@ -556,13 +556,15 @@ def main() -> int:
     wait_elapsed = round(time.monotonic() - t_wait_start, 2)
 
     # Phase 2: stop train.py placeholders once
-    stop_info = {"skipped": True}
-    if last_strict_idle < 64:
+    restore_mode = str(args.get("restore_train_mode", "auto"))
+    had_train_before = last_strict_idle < 64
+    stop_info = {"skipped": True, "had_train_before": had_train_before}
+    if had_train_before:
         stop_res = run_all_workers(
             ssh_bin, entry, key_file, workers, STOP_TRAIN_SCRIPT,
             timeout=90, worker_timeout=60, out_limit=1200,
         )
-        stop_info = {"all_ok": stop_res.get("all_ok"), "elapsed_s": stop_res.get("entry_elapsed_s")}
+        stop_info = {"all_ok": stop_res.get("all_ok"), "elapsed_s": stop_res.get("entry_elapsed_s"), "had_train_before": True}
         if not stop_res.get("all_ok"):
             run_all_workers(
                 ssh_bin, entry, key_file, workers, restart_train_script,
@@ -578,10 +580,11 @@ def main() -> int:
                 ],
             })
 
-    # Phase 3: run cases back-to-back, ALWAYS restoring train.py in finally
+    # Phase 3: run cases back-to-back, restoring train.py in finally per restore_train_mode
     case_results = []
     restart_res = None
     aborted_busy = False
+    should_restore = (restore_mode == "always") or (restore_mode == "auto" and had_train_before)
     try:
         for c in cases:
             cid = c["id"]
@@ -639,10 +642,11 @@ def main() -> int:
             if aborted_busy:
                 break
     finally:
-        restart_res = run_all_workers(
-            ssh_bin, entry, key_file, workers, restart_train_script,
-            timeout=90, worker_timeout=60, out_limit=800,
-        )
+        if should_restore:
+            restart_res = run_all_workers(
+                ssh_bin, entry, key_file, workers, restart_train_script,
+                timeout=90, worker_timeout=60, out_limit=800,
+            )
 
     # Phase 4: pull profiling for all passing cases in a single tar-over-SSH transfer
     passed_subdirs = [x["subdir"] for x in case_results if x["ok"]]
