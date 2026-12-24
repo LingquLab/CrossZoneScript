@@ -334,8 +334,8 @@ def main() -> int:
         d["err"] = last_err
         return d
 
-    FIRST8_PREF = ["worker-4", "worker-5", "worker-6", "worker-7", "worker-0", "worker-1", "worker-2", "worker-3"]
-    LAST8_PREF  = ["worker-12", "worker-13", "worker-14", "worker-15", "worker-8", "worker-9", "worker-10", "worker-11"]
+    FIRST8_PREF = ["worker-0", "worker-1", "worker-2", "worker-3", "worker-4", "worker-5", "worker-6", "worker-7"]
+    LAST8_PREF  = ["worker-8", "worker-9", "worker-10", "worker-11", "worker-12", "worker-13", "worker-14", "worker-15"]
 
     def pick_4plus4(node_list: list[dict]) -> tuple[list[dict], list[dict]]:
         bm = {n["name"]: n for n in node_list}
