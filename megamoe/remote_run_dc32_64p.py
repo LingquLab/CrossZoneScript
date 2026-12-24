@@ -268,20 +268,32 @@ def run_64p_phase(run_dir, phase_name, extra_args, master_port, domain, timeout_
             break
 
     all_ok = all(r["rc"] == 0 for r in node_results)
+    fail_samples = []
     if not all_ok:
+        d0_seen = 0
+        dn_seen = 0
         for r in node_results:
-            if r["rc"] != 0:
-                for root, _, files in os.walk(r["log_dir"]):
-                    for fn in sorted(files):
-                        if fn.startswith("rank_") and fn.endswith(".log"):
-                            t = open(os.path.join(root, fn), errors="replace").read()
-                            if "POOLED_FULL5_PASS" not in t:
-                                fail_excerpt = f"{r['target']}/{fn}: " + t[-1000:]
-                                break
-                    if fail_excerpt:
-                        break
-                if fail_excerpt:
-                    break
+            if r["rc"] == 0:
+                continue
+            for root, _, files in os.walk(r["log_dir"]):
+                for fn in sorted(files):
+                    if not (fn.startswith("rank_") and fn.endswith(".log")):
+                        continue
+                    t = open(os.path.join(root, fn), errors="replace").read()
+                    if "POOLED_FULL5_PASS" in t:
+                        continue
+                    flines = [ln for ln in t.splitlines() if "POOLED_FULL5_FAIL" in ln]
+                    if flines:
+                        fl = flines[-1]
+                        is_d0 = ("D=0 " in fl)
+                        if is_d0 and d0_seen < 4:
+                            fail_samples.append(f"{r['target']}/{fn}: {fl}")
+                            d0_seen += 1
+                        elif (not is_d0) and dn_seen < 3:
+                            fail_samples.append(f"{r['target']}/{fn}: {fl}")
+                            dn_seen += 1
+                    elif not fail_excerpt:
+                        fail_excerpt = f"{r['target']}/{fn}: " + t[-1000:]
 
     return {
         "ok": all_ok,
@@ -289,6 +301,7 @@ def run_64p_phase(run_dir, phase_name, extra_args, master_port, domain, timeout_
         "node_rcs": {r["target"]: r["rc"] for r in node_results},
         "elapsed_s": max(r["elapsed_s"] for r in node_results),
         "rank0_key_lines": key_lines[:140],
+        "fail_samples": fail_samples,
         "fail_excerpt": fail_excerpt,
         "node0_err": node_results[0]["err_tail"][-400:] if not all_ok else "",
     }
