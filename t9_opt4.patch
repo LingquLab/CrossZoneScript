@@ -1313,7 +1313,7 @@ index 851d872..6836214 100644
      }
  };
 diff --git a/src/ep/combine_ht/kernels/inter_server_send_worker.h b/src/ep/combine_ht/kernels/inter_server_send_worker.h
-index fcfbd52..7cdbff8 100644
+index fcfbd52..a6de4c2 100644
 --- a/src/ep/combine_ht/kernels/inter_server_send_worker.h
 +++ b/src/ep/combine_ht/kernels/inter_server_send_worker.h
 @@ -30,14 +30,18 @@ constexpr uint32_t kWqeWords = kWqeBytes / sizeof(uint64_t);
@@ -1329,16 +1329,17 @@ index fcfbd52..7cdbff8 100644
 +// 仅为 [0, totalPending) 的活动任务构造 WQE，支持将 chunk 末尾 SO WQE 合并到最后一批数据尾部，
 +// 仅在 SO 或达到未回收阈值时请求 CQE。
  __simt_vf__ __aicore__ LAUNCH_BOUND(kBuildThreads) inline void BuildFanoutWqesVf(__ubuf__ uint64_t *output,
-     __ubuf__ const uint64_t *headers, __ubuf__ const uint64_t *records, __ubuf__ const uint32_t *queues,
+-    __ubuf__ const uint64_t *headers, __ubuf__ const uint64_t *records, __ubuf__ const uint32_t *queues,
 -    uint32_t activeChannels, uint32_t totalPending, uint32_t capacity, uint64_t base, uint32_t bytes)
-+    __ubuf__ const uint64_t *soDestinations, uint32_t activeChannels, uint32_t totalPending, uint32_t capacity,
-+    uint64_t base, uint32_t bytes, uint64_t signalAddress)
++    __ubuf__ const uint64_t *headers, __ubuf__ const uint64_t *peerHeaders, __ubuf__ const uint64_t *records,
++    __ubuf__ const uint32_t *queues, __ubuf__ const uint64_t *soDestinations, uint32_t activeChannels,
++    uint32_t totalPending, uint32_t capacity, uint32_t jetties, uint64_t base, uint32_t bytes, uint64_t signalAddress)
  {
 +    const uint32_t wqeStride = capacity + 1U;
      for (uint32_t task = threadIdx.x; task < totalPending; task += kBuildThreads) {
          uint32_t lo = 0, hi = activeChannels - 1U;
          while (lo < hi) {
-@@ -50,10 +54,15 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(kBuildThreads) inline void BuildFanoutWqesVf
+@@ -50,11 +54,20 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(kBuildThreads) inline void BuildFanoutWqesVf
          }
          const __ubuf__ uint32_t *q = queues + lo * kQueueWords;
          const uint32_t prefixEnd = q[0];
@@ -1347,17 +1348,23 @@ index fcfbd52..7cdbff8 100644
 +        const uint32_t channel = meta & 0xFFFFU;
 +        const bool dataCqe = (meta & (1U << 16U)) != 0U;
 +        const bool hasSo = (meta & (1U << 17U)) != 0U;
++        const uint32_t hdrIdx = (meta >> 18U) & 0x3FU;
++        const uint32_t jetty = (meta >> 24U) & 0xFFU;
          const uint32_t row = task - q[3];
 -        const uint64_t slotIndex = uint64_t(channel) * capacity + row;
 -        auto *wqe = output + slotIndex * kWqeWords;
+-        const auto *hdr = headers + uint64_t(channel) * kWqeWords;
 +        const bool isLast = (task + 1U == prefixEnd);
 +        const bool isSo = hasSo && isLast;
 +        const uint64_t wqeSlot = uint64_t(channel) * wqeStride + row;
 +        auto *wqe = output + wqeSlot * kWqeWords;
-         const auto *hdr = headers + uint64_t(channel) * kWqeWords;
++        const auto *hdr = (hdrIdx != 0x3FU)
++            ? (peerHeaders + (uint64_t(hdrIdx) * jetties + jetty) * kWqeWords)
++            : (headers + uint64_t(channel) * kWqeWords);
  #pragma unroll
          for (uint32_t word = 0; word < kWqeWords; ++word) {
-@@ -63,45 +72,101 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(kBuildThreads) inline void BuildFanoutWqesVf
+             wqe[word] = hdr[word];
+@@ -63,45 +76,101 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(kBuildThreads) inline void BuildFanoutWqesVf
          const uint32_t head = q[1] + row;
          sqe->sqeBbIdx = head % TileXR::TILEXR_UDMA_SQ_BB_COUNT;
          sqe->owner = (head & TileXR::TILEXR_UDMA_SQ_BB_COUNT) == 0;
@@ -1489,7 +1496,7 @@ index fcfbd52..7cdbff8 100644
  
  namespace Profile = TileXREpHt;
  
-@@ -134,6 +199,7 @@ struct InterGatherView {
+@@ -134,6 +203,7 @@ struct InterGatherView {
      uint32_t epGroups;
      bool groupFirst;
      bool interleave;
@@ -1497,7 +1504,7 @@ index fcfbd52..7cdbff8 100644
  };
  
  class SharedQpTransport {
-@@ -142,8 +208,10 @@ public:
+@@ -142,8 +212,10 @@ public:
          const SendConfig &config, uint32_t owner, TPipe &pipe, TileXR::Profiling::DirectWriter &writer, bool detailed,
          bool grouped, uint32_t qpOwner, const InterGatherView &gather)
          : args_(reinterpret_cast<__gm__ TileXR::CommArgs *>(comm)), workspace_(workspace), forward_(forward),
@@ -1510,7 +1517,7 @@ index fcfbd52..7cdbff8 100644
            shared_((args_->extraFlag & TileXR::ExtraFlag::UDMA_SHARED_QP) != 0), queue_(pipe), writer_(writer),
            detailed_(detailed)
      {
-@@ -154,19 +222,54 @@ public:
+@@ -154,19 +226,53 @@ public:
          pipe.InitBuffer(rangesCache_, kSlotBytes);
          pipe.InitBuffer(order_, Align512(uint64_t(ScheduleWords(c_.world)) * sizeof(uint32_t)));
          pipe.InitBuffer(ready_, kReadyScratchBytes);
@@ -1528,7 +1535,6 @@ index fcfbd52..7cdbff8 100644
 +            remoteBase_[slot] = 0;
 +#ifndef TILEXR_EP_HT_USE_SST_SEND
 +            slotHeaderCacheIdx_[slot] = UINT32_MAX;
-+            slotHeaderSynced_[slot] = true;
 +#endif
 +        }
 +        for (uint32_t fslot = 0; fslot < forwardCacheSlots_; ++fslot) {
@@ -1567,7 +1573,7 @@ index fcfbd52..7cdbff8 100644
          SetFlag<HardEvent::V_S>(EVENT_ID0);
          WaitFlag<HardEvent::V_S>(EVENT_ID0);
  #endif
-@@ -244,33 +347,79 @@ public:
+@@ -244,33 +350,77 @@ public:
          activeSlot_ = slot;
          if (cachePeer_[slot] != peer) {
              cachePeer_[slot] = peer;
@@ -1607,7 +1613,6 @@ index fcfbd52..7cdbff8 100644
 +            if (hit != UINT32_MAX) {
 +                remoteBase_[slot] = peerHeaderRemoteBase_[hit];
 +                slotHeaderCacheIdx_[slot] = hit;
-+                slotHeaderSynced_[slot] = false;
 +                if (!shared_) {
 +                    auto *info = TileXR::GetUDMAInfo(args_);
 +                    for (uint32_t jetty = 0; jetty < jetties_; ++jetty) {
@@ -1626,7 +1631,6 @@ index fcfbd52..7cdbff8 100644
 +                remoteBase_[slot] = reinterpret_cast<uint64_t>(
 +                    TileXR::UDMARegisteredRemoteAddr(TileXR::GetUDMARegistry(args_), peer, 0));
 +                slotHeaderCacheIdx_[slot] = UINT32_MAX;
-+                slotHeaderSynced_[slot] = true;
 +                auto *info = TileXR::GetUDMAInfo(args_);
 +                auto *hdrBytes = reinterpret_cast<__ubuf__ uint8_t *>(hdrBase);
 +                for (uint32_t jetty = 0; jetty < jetties_; ++jetty) {
@@ -1670,7 +1674,7 @@ index fcfbd52..7cdbff8 100644
              auto *info = TileXR::GetUDMAInfo(args_);
              for (uint32_t jetty = 0; jetty < jetties_; ++jetty) {
                  const uint32_t ch = slot * jetties_ + jetty;
-@@ -278,6 +427,7 @@ public:
+@@ -278,6 +428,7 @@ public:
                  if (!shared_ || !channelInit_[ch]) {
                      head_[ch] = queue_.Load(sq->headAddr);
                      wqeCnt_[ch] = queue_.Load(sq->wqeCntAddr);
@@ -1678,7 +1682,7 @@ index fcfbd52..7cdbff8 100644
                      channelInit_[ch] = true;
                  }
              }
-@@ -303,14 +453,30 @@ public:
+@@ -303,14 +454,30 @@ public:
          validRows_[activeSlot_] = count;
          return count;
      }
@@ -1715,7 +1719,7 @@ index fcfbd52..7cdbff8 100644
              GlobalTensor<int32_t> gm;
              gm.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(
                  forward_ + (uint64_t(peer) * c_.forwardCapacity + first) * kForwardRecordWords * sizeof(int32_t)));
-@@ -321,14 +487,56 @@ public:
+@@ -321,14 +488,56 @@ public:
                  DataCopyPadExtParams<int32_t> {false, 0, 0, 0});
              SetFlag<HardEvent::MTE2_S>(EVENT_ID0);
              WaitFlag<HardEvent::MTE2_S>(EVENT_ID0);
@@ -1774,7 +1778,7 @@ index fcfbd52..7cdbff8 100644
      __aicore__ bool ProbeReady(uint32_t stage, bool firstProbe)
      {
  #if defined(TILEXR_ENABLE_PROFILING) && TILEXR_ENABLE_PROFILING == 1
-@@ -357,6 +565,7 @@ public:
+@@ -357,6 +566,7 @@ public:
      __aicore__ uint32_t BindPeer(uint32_t slot, uint32_t peer, int32_t count, bool &ready, bool &advanced)
      {
          ready = true;
@@ -1782,7 +1786,7 @@ index fcfbd52..7cdbff8 100644
          if (shared_ && cachePeer_[slot] != peer) {
              auto *info = TileXR::GetUDMAInfo(args_);
              for (uint32_t jetty = 0; jetty < jetties_; ++jetty) {
-@@ -376,12 +585,12 @@ public:
+@@ -376,12 +586,12 @@ public:
                  ready &= drained;
                  if (drained) {
                      sharedLastPeer_[ch] = kMaxWorld;
@@ -1798,7 +1802,7 @@ index fcfbd52..7cdbff8 100644
          if (ready) {
              SelectPeer(slot, peer, count);
          }
-@@ -506,7 +715,8 @@ public:
+@@ -506,7 +716,8 @@ public:
          chunk_ = cursor.chunk;
          uint64_t channel = uint64_t(1) << cursor.jetty;
          if (pendingMask_ & channel) {
@@ -1808,7 +1812,7 @@ index fcfbd52..7cdbff8 100644
          }
          if (cursor.row < cursor.rowEnd) {
              const uint32_t end = cursor.rowEnd - cursor.row < capacity_ ? cursor.rowEnd : cursor.row + capacity_;
-@@ -522,7 +732,23 @@ public:
+@@ -522,7 +733,23 @@ public:
                      gather_.gatherOffset + (packed >> 32) * RowBytes());
              }
              Mark(true);
@@ -1833,7 +1837,7 @@ index fcfbd52..7cdbff8 100644
          }
  
          const uint32_t status = NotifyPass<true, Nonblocking>(channel, cursor.chunk, cursor.done, advanced);
-@@ -591,35 +817,77 @@ public:
+@@ -591,35 +818,77 @@ public:
          }
  
          if (pendingMask_ & channels) {
@@ -1924,7 +1928,7 @@ index fcfbd52..7cdbff8 100644
      }
  
      __aicore__ uint32_t Interleave(TPipe &pipe)
-@@ -636,7 +904,7 @@ public:
+@@ -636,7 +905,7 @@ public:
              }
              return Success;
          }
@@ -1933,7 +1937,7 @@ index fcfbd52..7cdbff8 100644
          uint32_t ids[kMaxPeersPerOwner], order[kMaxPeersPerOwner];
          uint32_t groupIds[kMaxPeersPerOwner], groupForVisit[kMaxPeersPerOwner];
          uint32_t groupIndex[kMaxWorld];
-@@ -647,7 +915,7 @@ public:
+@@ -647,7 +916,7 @@ public:
          for (uint32_t visit = 0; visit < count; ++visit) {
              const uint32_t peer = PeerAt(PeerOrdinal(c_, owner_, visit));
              ids[visit] = peer;
@@ -1942,7 +1946,7 @@ index fcfbd52..7cdbff8 100644
              const uint32_t group = GroupForPeer(peer);
              if (groupIndex[group] == kMaxWorld) {
                  groupIds[groups] = group;
-@@ -701,8 +969,23 @@ public:
+@@ -701,8 +970,23 @@ public:
              uint32_t pending = count;
              while (pending) {
                  bool advanced = false, waitingSq = gather.chunk < c_.chunks;
@@ -1968,7 +1972,7 @@ index fcfbd52..7cdbff8 100644
                  }
                  const bool gatherBuffered = (pendingMask_ & gatherChannels) && held[0] == UINT32_MAX;
                  const bool gatherFirst = gatherTurn || gatherBuffered;
-@@ -781,9 +1064,10 @@ public:
+@@ -781,9 +1065,10 @@ public:
      {
          Mark(true);
          uint64_t idle = 0;
@@ -1980,7 +1984,7 @@ index fcfbd52..7cdbff8 100644
              if (status != Success) {
                  return status;
              }
-@@ -795,20 +1079,55 @@ public:
+@@ -795,20 +1080,55 @@ public:
          return Success;
      }
  
@@ -2041,7 +2045,7 @@ index fcfbd52..7cdbff8 100644
              bool ready = true;
              if (ReserveChannel<Nonblocking>(info, channel, peer, count + 1U, ready, advanced) != Success) {
                  return TransportError;
-@@ -819,10 +1138,15 @@ public:
+@@ -819,10 +1139,17 @@ public:
              if (!activeChannels) {
                  MarkInter(Profile::InterFlushBegin, chunk_);
              }
@@ -2050,119 +2054,36 @@ index fcfbd52..7cdbff8 100644
 +                    remoteBase_[slot] + (Gather ? gatherDone : CompletionOffset(c_, c_.rank, chunk, jetty)));
 +            }
 +            const bool dataCqe = !hasSo && (head_[channel] + count - lastCqeHead_[channel] >= kUnsignaledWqeLimit);
++            const uint32_t hdrIdx = slotHeaderCacheIdx_[slot] < kPeerHeaderCacheLimit ? slotHeaderCacheIdx_[slot] : 0x3FU;
              const uint32_t base = activeChannels * kQueueWords;
              queues.SetValue(base, totalPending + count);
              queues.SetValue(base + 1U, head_[channel]);
 -            queues.SetValue(base + 2U, channel);
-+            queues.SetValue(base + 2U, channel | (uint32_t(dataCqe) << 16U) | (uint32_t(hasSo) << 17U));
++            queues.SetValue(base + 2U,
++                channel | (uint32_t(dataCqe) << 16U) | (uint32_t(hasSo) << 17U) | (hdrIdx << 18U) | (jetty << 24U));
              queues.SetValue(base + 3U, totalPending);
              totalPending += count;
              ++activeChannels;
-@@ -830,27 +1154,108 @@ public:
+@@ -830,27 +1157,31 @@ public:
          if (!totalPending) {
              return Success;
          }
--        SetFlag<HardEvent::S_V>(EVENT_ID0);
--        WaitFlag<HardEvent::S_V>(EVENT_ID0);
 +        const uint32_t wqeStride = capacity_ + 1U;
+         SetFlag<HardEvent::S_V>(EVENT_ID0);
+         WaitFlag<HardEvent::S_V>(EVENT_ID0);
          MarkInter(Profile::InterWqeBuildBegin, totalPending);
--        Simt::VF_CALL<BuildFanoutWqesVf>(Simt::Dim3 {kBuildThreads, 1, 1},
--            reinterpret_cast<__ubuf__ uint64_t *>(wqe_.Get<uint8_t>().GetPhyAddr()),
--            reinterpret_cast<__ubuf__ const uint64_t *>(headers_.Get<uint64_t>().GetPhyAddr()),
--            reinterpret_cast<__ubuf__ const uint64_t *>(records_.Get<uint64_t>().GetPhyAddr()),
+         Simt::VF_CALL<BuildFanoutWqesVf>(Simt::Dim3 {kBuildThreads, 1, 1},
+             reinterpret_cast<__ubuf__ uint64_t *>(wqe_.Get<uint8_t>().GetPhyAddr()),
+             reinterpret_cast<__ubuf__ const uint64_t *>(headers_.Get<uint64_t>().GetPhyAddr()),
++            reinterpret_cast<__ubuf__ const uint64_t *>(peerHeaders_.Get<uint64_t>().GetPhyAddr()),
+             reinterpret_cast<__ubuf__ const uint64_t *>(records_.Get<uint64_t>().GetPhyAddr()),
 -            reinterpret_cast<__ubuf__ const uint32_t *>(queues.GetPhyAddr()), activeChannels, totalPending, capacity_,
 -            reinterpret_cast<uint64_t>(workspace_), RowBytes());
--        SetFlag<HardEvent::V_MTE3>(EVENT_ID0);
--        WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
-+        if (totalPending <= 20U) {
-+            // 小批量（细粒度 vr=4/8/16 等）直接标量构包并直读 peerHeaders_，省去 S_V / SIMT VF 启动 / V_MTE3 与 256B 头拷贝。
-+            auto *wqeOut = reinterpret_cast<__ubuf__ uint64_t *>(wqe_.Get<uint8_t>().GetPhyAddr());
-+            const auto *hdrBase = reinterpret_cast<__ubuf__ const uint64_t *>(headers_.Get<uint64_t>().GetPhyAddr());
-+            const auto *cacheBase =
-+                reinterpret_cast<__ubuf__ const uint64_t *>(peerHeaders_.Get<uint64_t>().GetPhyAddr());
-+            const auto *recIn = reinterpret_cast<__ubuf__ const uint64_t *>(records_.Get<uint64_t>().GetPhyAddr());
-+            const uint64_t wsBase = reinterpret_cast<uint64_t>(workspace_);
-+            const uint32_t rowBytes = RowBytes();
-+            const uint64_t sigAddr = SignalAddress();
-+            for (uint32_t k = 0; k < activeChannels; ++k) {
-+                const uint32_t base = k * kQueueWords;
-+                const uint32_t prefixEnd = queues.GetValue(base);
-+                const uint32_t startHead = queues.GetValue(base + 1U);
-+                const uint32_t meta = queues.GetValue(base + 2U);
-+                const uint32_t prefixBegin = queues.GetValue(base + 3U);
-+                const uint32_t channel = meta & 0xFFFFU;
-+                const bool dataCqe = (meta & (1U << 16U)) != 0U;
-+                const bool hasSo = (meta & (1U << 17U)) != 0U;
-+                const uint32_t count = prefixEnd - prefixBegin;
-+                const uint32_t slot = channel / jetties_, jetty = channel % jetties_;
-+                const uint32_t cacheIdx = slotHeaderCacheIdx_[slot];
-+                const auto *hdr = (cacheIdx != UINT32_MAX
-+                                          ? (cacheBase + uint64_t(cacheIdx) * jetties_ * kWqeWords)
-+                                          : (hdrBase + uint64_t(slot) * jetties_ * kWqeWords)) +
-+                    uint64_t(jetty) * kWqeWords;
-+                const uint64_t soDest = hasSo ? soDestinations.GetValue(channel) : 0ULL;
-+                for (uint32_t row = 0; row < count; ++row) {
-+                    const bool isLast = (row + 1U == count);
-+                    const bool isSo = hasSo && isLast;
-+                    auto *wqe = wqeOut + (uint64_t(channel) * wqeStride + row) * kWqeWords;
-+#pragma unroll
-+                    for (uint32_t word = 0; word < kWqeWords; ++word) {
-+                        wqe[word] = hdr[word];
-+                    }
-+                    auto *sqe = reinterpret_cast<__ubuf__ TileXR::UDMASqeCtx *>(wqe);
-+                    const uint32_t head = startHead + row;
-+                    sqe->sqeBbIdx = head % TileXR::TILEXR_UDMA_SQ_BB_COUNT;
-+                    sqe->owner = (head & TileXR::TILEXR_UDMA_SQ_BB_COUNT) == 0;
-+                    auto *sge = reinterpret_cast<__ubuf__ TileXR::UDMASgeCtx *>(
-+                        reinterpret_cast<__ubuf__ uint8_t *>(wqe) + sizeof(TileXR::UDMASqeCtx));
-+                    if (isSo) {
-+                        sqe->flag = TileXR::TILEXR_UDMA_SQE_FLAG_ORDERED_COMPLETION;
-+                        sqe->rmtAddrLOrTokenId = uint32_t(soDest);
-+                        sqe->rmtAddrHOrTokenValue = soDest >> kMagicWordBits;
-+                        sge->va = sigAddr;
-+                        sge->len = sizeof(int64_t);
-+                    } else {
-+                        sqe->flag = (dataCqe && isLast) ? TileXR::TILEXR_UDMA_SQE_FLAG_COMPLETION : 0U;
-+                        const uint64_t slotIndex = uint64_t(channel) * capacity_ + row;
-+                        const uint64_t destination = recIn[slotIndex * kDescriptorWords + 1U];
-+                        sqe->rmtAddrLOrTokenId = uint32_t(destination);
-+                        sqe->rmtAddrHOrTokenValue = destination >> kMagicWordBits;
-+                        sge->va = wsBase + recIn[slotIndex * kDescriptorWords];
-+                        sge->len = rowBytes;
-+                    }
-+                }
-+            }
-+            SetFlag<HardEvent::S_MTE3>(EVENT_ID0);
-+            WaitFlag<HardEvent::S_MTE3>(EVENT_ID0);
-+        } else {
-+            auto *hdrBase = reinterpret_cast<__ubuf__ uint64_t *>(headers_.Get<uint64_t>().GetPhyAddr());
-+            const auto *cacheBase =
-+                reinterpret_cast<__ubuf__ const uint64_t *>(peerHeaders_.Get<uint64_t>().GetPhyAddr());
-+            for (uint32_t k = 0; k < activeChannels; ++k) {
-+                const uint32_t slot = (queues.GetValue(k * kQueueWords + 2U) & 0xFFFFU) / jetties_;
-+                if (!slotHeaderSynced_[slot]) {
-+                    const uint32_t idx = slotHeaderCacheIdx_[slot];
-+                    const auto *src = cacheBase + uint64_t(idx) * jetties_ * kWqeWords;
-+                    auto *dst = hdrBase + uint64_t(slot) * jetties_ * kWqeWords;
-+                    const uint32_t totalWords = jetties_ * kWqeWords;
-+                    for (uint32_t w = 0; w < totalWords; ++w) {
-+                        dst[w] = src[w];
-+                    }
-+                    slotHeaderSynced_[slot] = true;
-+                }
-+            }
-+            SetFlag<HardEvent::S_V>(EVENT_ID0);
-+            WaitFlag<HardEvent::S_V>(EVENT_ID0);
-+            Simt::VF_CALL<BuildFanoutWqesVf>(Simt::Dim3 {kBuildThreads, 1, 1},
-+                reinterpret_cast<__ubuf__ uint64_t *>(wqe_.Get<uint8_t>().GetPhyAddr()),
-+                reinterpret_cast<__ubuf__ const uint64_t *>(headers_.Get<uint64_t>().GetPhyAddr()),
-+                reinterpret_cast<__ubuf__ const uint64_t *>(records_.Get<uint64_t>().GetPhyAddr()),
-+                reinterpret_cast<__ubuf__ const uint32_t *>(queues.GetPhyAddr()),
-+                reinterpret_cast<__ubuf__ const uint64_t *>(soDestinations.GetPhyAddr()), activeChannels, totalPending,
-+                capacity_, reinterpret_cast<uint64_t>(workspace_), RowBytes(), SignalAddress());
-+            SetFlag<HardEvent::V_MTE3>(EVENT_ID0);
-+            WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
-+        }
++            reinterpret_cast<__ubuf__ const uint32_t *>(queues.GetPhyAddr()),
++            reinterpret_cast<__ubuf__ const uint64_t *>(soDestinations.GetPhyAddr()), activeChannels, totalPending,
++            capacity_, jetties_, reinterpret_cast<uint64_t>(workspace_), RowBytes(), SignalAddress());
+         SetFlag<HardEvent::V_MTE3>(EVENT_ID0);
+         WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
          MarkInter(Profile::InterWqeBuildEnd, totalPending);
          // 提交所有 SQ 搬运，等待一次 MTE3 完成后再敲各队列门铃。
          MarkInter(Profile::InterSqCopyBegin, activeChannels);
@@ -2180,7 +2101,7 @@ index fcfbd52..7cdbff8 100644
              TileXR::UDMAMte3CopyToSq(
                  source, 0, reinterpret_cast<__gm__ uint8_t *>(sq->bufAddr) + index * kWqeBytes, first * kWqeBytes);
              if (first != count) {
-@@ -866,15 +1271,22 @@ public:
+@@ -866,15 +1197,22 @@ public:
          uint64_t bellCycles[kMaxChannels];
  #endif
          for (uint32_t k = 0; k < activeChannels; ++k) {
@@ -2207,7 +2128,7 @@ index fcfbd52..7cdbff8 100644
  #if defined(TILEXR_ENABLE_PROFILING) && TILEXR_ENABLE_PROFILING == 1
              if (detailed_) {
                  bellCycles[k] = GetSystemCycle();
-@@ -884,6 +1296,9 @@ public:
+@@ -884,6 +1222,9 @@ public:
              RecordTouched(channel, jetty, peer);
              pending_[channel] = 0;
              pendingMask_ &= ~(uint64_t(1) << channel);
@@ -2217,7 +2138,7 @@ index fcfbd52..7cdbff8 100644
          }
          advanced = true;
          MarkInter(Profile::InterDoorbellsEnd, activeChannels);
-@@ -891,8 +1306,9 @@ public:
+@@ -891,8 +1232,9 @@ public:
          if (detailed_) {
              for (uint32_t k = 0; k < activeChannels; ++k) {
                  const uint32_t base = k * kQueueWords;
@@ -2229,7 +2150,7 @@ index fcfbd52..7cdbff8 100644
              }
          }
  #endif
-@@ -956,86 +1372,7 @@ public:
+@@ -956,86 +1298,7 @@ public:
          }
          return Success;
  #else
@@ -2317,7 +2238,7 @@ index fcfbd52..7cdbff8 100644
  #endif
      }
      __aicore__ uint32_t Drain()
-@@ -1257,29 +1594,34 @@ private:
+@@ -1257,29 +1520,33 @@ private:
      uint32_t owner_, qpOwner_;
      InterGatherView gather_;
      uint32_t gatherPage_ = UINT32_MAX;
@@ -2355,7 +2276,6 @@ index fcfbd52..7cdbff8 100644
 +    __gm__ TileXR::UDMAWQCtx *sq_[kMaxChannels];
 +    uint32_t qp_[kMaxChannels], tailCached_[kMaxChannels];
 +    uint32_t slotHeaderCacheIdx_[kMaxChannels];
-+    bool slotHeaderSynced_[kMaxChannels];
  #else
 -    uint32_t sstRow_[kMaxChannels] {}, sstByte_[kMaxChannels] {};
 +    uint32_t sstRow_[kMaxChannels], sstByte_[kMaxChannels];

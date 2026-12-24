@@ -389,27 +389,23 @@ def build_cases():
         }
 
     return [
-        # 1. Dedicated 64-core (Opt4 engine + vr=4/8/16 peak push)
+        # 1. Dedicated 64-core (zero-copy SIMT BuildFanoutWqesVf + vr=4/6/8/12/16)
         c("D64-g8-s16-r16-ded24-v4spr-sp1-vr4",  8, 16, 16, 1, 3, 1, 1, 24, chunk=1024, splits=1, visit=4, ri=0, vr=4,  ovlp=0),
+        c("D64-g8-s16-r16-ded24-v4spr-sp1-vr6",  8, 16, 16, 1, 3, 1, 1, 24, chunk=1024, splits=1, visit=4, ri=0, vr=6,  ovlp=0),
         c("D64-g8-s16-r16-ded24-v4spr-sp1-vr8",  8, 16, 16, 1, 3, 1, 1, 24, chunk=1024, splits=1, visit=4, ri=0, vr=8,  ovlp=0),
         c("D64-g8-s16-r16-ded24-v4spr-sp1-vr16", 8, 16, 16, 1, 3, 1, 1, 24, chunk=1024, splits=1, visit=4, ri=0, vr=16, ovlp=0),
-        c("D64-g4-s14-r24-ded22-v4spr-sp1-vr4",  4, 14, 24, 1, 3, 1, 1, 22, chunk=1024, splits=1, visit=4, ri=0, vr=4,  ovlp=0),
-        c("D64-g4-s14-r24-ded22-v4spr-sp1-vr8",  4, 14, 24, 1, 3, 1, 1, 22, chunk=1024, splits=1, visit=4, ri=0, vr=8,  ovlp=0),
         c("D64-g8-s14-r18-ded24-v4spr-sp1-vr8",  8, 14, 18, 1, 3, 1, 1, 24, chunk=1024, splits=1, visit=4, ri=0, vr=8,  ovlp=0),
-        # 2. Reuse 64-core Scheme A: Strict SyncAll (ovlp=0) + Opt4 3/4-row FinalReduce & InterSend
-        c("R64-sync-g4-s16-r44-c1024-sp1-ri0-vr0", 4, 16, 44, 1, 3, 1, 0, 0, chunk=1024, splits=1, visit=4, ri=0, vr=0, ovlp=0),
-        c("R64-sync-g4-s16-r44-c1024-sp1-ri1-vr8", 4, 16, 44, 1, 3, 1, 0, 0, chunk=1024, splits=1, visit=4, ri=1, vr=8, ovlp=0),
-        c("R64-sync-g4-s16-r44-c1024-sp1-ri1-vr4", 4, 16, 44, 1, 3, 1, 0, 0, chunk=1024, splits=1, visit=4, ri=1, vr=4, ovlp=0),
-        c("R64-sync-g4-s16-r44-c1024-sp4-ri1-vr8", 4, 16, 44, 1, 3, 1, 0, 0, chunk=1024, splits=4, visit=4, ri=1, vr=8, ovlp=0),
-        c("R64-sync-g8-s16-r40-c1024-sp1-ri1-vr8", 8, 16, 40, 1, 3, 1, 0, 0, chunk=1024, splits=1, visit=4, ri=1, vr=8, ovlp=0),
-        c("R64-sync-g4-s14-r46-c1024-sp1-ri1-vr8", 4, 14, 46, 1, 3, 1, 0, 0, chunk=1024, splits=1, visit=4, ri=1, vr=8, ovlp=0),
-        # 3. Reuse 64-core Scheme B: Dynamic Reducer-Overlap (ovlp=1, NO SyncAll, 0 dedicated FinalReduce cores)
-        c("R64-ovlp-g8-s16-r40-c1024-sp1-ri1-vr8", 8, 16, 40, 1, 3, 1, 0, 0, chunk=1024, splits=1, visit=4, ri=1, vr=8, ovlp=1),
-        c("R64-ovlp-g8-s16-r40-c1024-sp1-ri1-vr4", 8, 16, 40, 1, 3, 1, 0, 0, chunk=1024, splits=1, visit=4, ri=1, vr=4, ovlp=1),
-        c("R64-ovlp-g4-s16-r44-c1024-sp1-ri1-vr8", 4, 16, 44, 1, 3, 1, 0, 0, chunk=1024, splits=1, visit=4, ri=1, vr=8, ovlp=1),
+        c("D64-g4-s14-r24-ded22-v4spr-sp1-vr8",  4, 14, 24, 1, 3, 1, 1, 22, chunk=1024, splits=1, visit=4, ri=0, vr=8,  ovlp=0),
+        # 2. Reuse 64-core Scheme B: Dynamic Reducer-Overlap (ovlp=1, NO SyncAll, 0 dedicated FinalReduce cores)
         c("R64-ovlp-g4-s16-r44-c1024-sp1-ri1-vr4", 4, 16, 44, 1, 3, 1, 0, 0, chunk=1024, splits=1, visit=4, ri=1, vr=4, ovlp=1),
+        c("R64-ovlp-g4-s16-r44-c1024-sp1-ri1-vr8", 4, 16, 44, 1, 3, 1, 0, 0, chunk=1024, splits=1, visit=4, ri=1, vr=8, ovlp=1),
+        c("R64-ovlp-g8-s16-r40-c1024-sp1-ri1-vr4", 8, 16, 40, 1, 3, 1, 0, 0, chunk=1024, splits=1, visit=4, ri=1, vr=4, ovlp=1),
+        c("R64-ovlp-g8-s16-r40-c1024-sp1-ri1-vr8", 8, 16, 40, 1, 3, 1, 0, 0, chunk=1024, splits=1, visit=4, ri=1, vr=8, ovlp=1),
         c("R64-ovlp-g4-s14-r46-c1024-sp1-ri1-vr8", 4, 14, 46, 1, 3, 1, 0, 0, chunk=1024, splits=1, visit=4, ri=1, vr=8, ovlp=1),
-        c("R64-ovlp-g4-s16-r44-c1024-sp1-ri0-vr0", 4, 16, 44, 1, 3, 1, 0, 0, chunk=1024, splits=1, visit=4, ri=0, vr=0, ovlp=1),
+        # 3. Reuse 64-core Scheme A: Strict SyncAll (ovlp=0)
+        c("R64-sync-g4-s14-r46-c1024-sp1-ri1-vr8", 4, 14, 46, 1, 3, 1, 0, 0, chunk=1024, splits=1, visit=4, ri=1, vr=8, ovlp=0),
+        c("R64-sync-g4-s16-r44-c1024-sp1-ri1-vr8", 4, 16, 44, 1, 3, 1, 0, 0, chunk=1024, splits=1, visit=4, ri=1, vr=8, ovlp=0),
+        c("R64-sync-g4-s16-r44-c1024-sp1-ri0-vr0", 4, 16, 44, 1, 3, 1, 0, 0, chunk=1024, splits=1, visit=4, ri=0, vr=0, ovlp=0),
     ]
 
 
