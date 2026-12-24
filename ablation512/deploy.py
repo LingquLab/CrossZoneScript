@@ -26,7 +26,7 @@ def main():
         if 'public_huabei3_fp8.pem' in names:key=str(pathlib.Path(here)/'public_huabei3_fp8.pem');break
     assert key,'Authorized SSH key not found'
     remote=(p/'remote.py').read_text(encoding='utf-8')
-    body="set -euo pipefail\npython3 -B - <<'ABLATION_TASK'\n"+remote+'\ntry:\n    main('+repr(config)+','+repr(assets)+')\nexcept Exception:\n    failure(config)\n    sys.exit(1)\nABLATION_TASK\n'
+    body="set -euo pipefail\npython3 -B - <<'ABLATION_TASK'\n"+remote+'\ntask_config='+repr(config)+'\ntry:\n    main(task_config,'+repr(assets)+')\nexcept Exception:\n    failure(task_config)\n    sys.exit(1)\nABLATION_TASK\n'
     argv=['ssh','-o','BatchMode=yes','-o','ConnectTimeout=10','-i',key,'-p','31537',
         'ma-user@csbjupyter.siye.cn-north-12g.console-his.huaweicloud.com','bash -s']
     r=subprocess.run(argv,input=body.encode(),capture_output=True,timeout=1100)

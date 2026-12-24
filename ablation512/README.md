@@ -26,3 +26,8 @@ M2 build includes GM-image load and synchronization, plus separate preparation.
 Inspect A2 and B0 disassembly before interpreting a latency difference. Preserve
 compiler commands, dependencies, symbols, stack flags and UB resource evidence;
 M1 at 8 workers requires a 64 KiB primary UB buffer per worker.
+
+Compiler dependency files retain `../` for sibling benchmark includes. Resolve
+dependency paths before comparing them with frozen inputs. A post-build audit
+failure must reuse successful build receipts and unchanged binaries; it does
+not authorize recompilation or a device launch.

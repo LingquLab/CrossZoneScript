@@ -5,6 +5,7 @@ import json
 import os
 import pathlib
 import re
+import shlex
 import shutil
 import socket
 import subprocess
@@ -101,11 +102,19 @@ def build():
     commands.append(('host-build',host))
     save(P/'BUILD_COMMANDS.json',commands)
     for label,argv in commands:command(label,argv)
+    verify_build()
+
+
+def verify_build():
+    old=ROOT/'batch-sweep-200k';host=dict(load(P/'BUILD_COMMANDS.json'))['host-build']
     for stem,names in (('kernel',('ablation_main','ablation_prepare','issue32_clock')),('warm',('ablation_warm',))):
         r=subprocess.run(['readelf','-Ws',str(P/(stem+'.bin'))],capture_output=True,text=True,check=True)
         (P/(stem+'-symbols.log')).write_text(r.stdout)
         assert all(re.search(r'\b'+name+r'\b',r.stdout) for name in names)
-    deps=(P/'kernel.d').read_text();warmdeps=(P/'warm.d').read_text()
+    def dependencies(stem):
+        text=(P/(stem+'.d')).read_text().replace('\\\n',' ')
+        return {str(pathlib.Path(x).resolve()) for x in shlex.split(text)[1:]}
+    deps=dependencies('kernel');warmdeps=dependencies('warm')
     for name in ('tests/sdma/benchmark/issue32_ablation/ablation.h','tests/sdma/benchmark/issue32/contract.h',
         'include/tilexr/comm/sdma/device/batch.h','include/tilexr/comm/sdma/device/a5.h'):
         assert str(P/name) in deps,name
@@ -165,6 +174,21 @@ def main(config,assets):
     assert load(PROFILE/'FINAL_PROFILING_RESULTS.json')['complete']
     assert sha(PROFILE/'FINAL_PROFILING_RESULTS.json')=='959b91156c0dc8f10faae2509b702bab18778c5ccd8e0dcb35a5179ed5a6286b'
     assert not live(),'Profiling/application still running; no overlap allowed'
+    if phase=='finalize_prepare':
+        assert P.exists() and not (P/'execution-provenance.json').exists()
+        assert not list(P.glob('clock-t*.command.json')) and not list(P.glob('m*.command.json'))
+        manifest=load(P/'input-manifest.json');assert all(sha(P/n)==h for n,h in manifest.items())
+        for step in ('frozen-manifest-check','kernel-build','warm-build','clock-build','kernel-link','warm-link','host-build'):
+            assert load(P/(step+'.receipt.json'))['exit_code']==0,step
+        before={n:sha(P/n) for n in ('host','kernel.bin','warm.bin')}
+        backup=P/'prepare-recovery-remote.py';assert not backup.exists()
+        backup.write_bytes(base64.b64decode(assets['remote.py']['data']))
+        manifest[backup.name]=sha(backup);save(P/'input-manifest.json',manifest)
+        save(P/'PREPARE_RECOVERY.json',dict(reason='Normalize compiler dependency paths containing sibling-directory references',
+            no_recompile=True,no_device_work_launched=True,binaries_before=before,executed_recovery_source_sha256=sha(backup)))
+        verify_build()
+        assert all(sha(P/n)==h for n,h in before.items())
+        return
     if phase=='prepare':
         assert not P.exists(),'Existing directory: inspect build effects before recovery'
         wait=ROOT/'ablation-512b-build-wait.json'
