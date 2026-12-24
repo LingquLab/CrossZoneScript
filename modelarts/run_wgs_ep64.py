@@ -61,19 +61,62 @@ def _run_git(argv: list[str], cwd: Path, timeout: int = 180) -> str:
     return proc.stdout.strip()
 
 
-def prepare_repo_checkout(repo_url: str, repo_branch: str, repo_commit: str) -> Path:
+def prepare_repo_bare(repo_url: str, repo_branch: str, repo_commit: str) -> Path:
     cache_root = Path.cwd() / "repo_cache"
     cache_root.mkdir(parents=True, exist_ok=True)
-    repo_dir = cache_root / "DeepGEMM-Ascend"
-    if not (repo_dir / ".git").exists():
-        _run_git(["clone", "--no-tags", "--branch", repo_branch, repo_url, str(repo_dir)], cache_root, timeout=180)
+    bare_dir = cache_root / "DeepGEMM-Ascend.git"
+    if not (bare_dir / "HEAD").is_file():
+        _run_git(
+            ["clone", "--bare", "--no-tags", "--single-branch", "--branch", repo_branch, repo_url, str(bare_dir)],
+            cache_root,
+            timeout=180,
+        )
     else:
-        _run_git(["fetch", "--no-tags", "origin", f"refs/heads/{repo_branch}"], repo_dir, timeout=180)
-    _run_git(["checkout", "--force", "--detach", repo_commit], repo_dir, timeout=60)
-    actual = _run_git(["rev-parse", "HEAD"], repo_dir, timeout=30)
-    if actual != repo_commit:
-        raise RuntimeError(f"repo HEAD mismatch: expected {repo_commit}, got {actual}")
-    return repo_dir
+        _run_git(
+            ["fetch", "--no-tags", "origin", f"+refs/heads/{repo_branch}:refs/heads/{repo_branch}"],
+            bare_dir,
+            timeout=180,
+        )
+    try:
+        obj_type = _run_git(["cat-file", "-t", repo_commit], bare_dir, timeout=30)
+    except RuntimeError:
+        _run_git(["fetch", "--no-tags", "origin", repo_commit], bare_dir, timeout=180)
+        obj_type = _run_git(["cat-file", "-t", repo_commit], bare_dir, timeout=30)
+    if obj_type != "commit":
+        raise RuntimeError(f"Expected commit object for {repo_commit}, got {obj_type!r}")
+    return bare_dir
+
+
+def _upload_tarball_to_worker0(ssh_bin: str, entry: dict, key_file: Path, archive: Path,
+                               remote_dir: str, user: str, timeout: int = 240) -> None:
+    parent_q = shlex.quote(str(Path(remote_dir).parent.as_posix()))
+    dest_q = shlex.quote(remote_dir)
+    stage_q = shlex.quote(f"{remote_dir}.stage.{user}.{os.getpid()}")
+    old_q = shlex.quote(f"{remote_dir}.old.{user}.{os.getpid()}")
+    cmd = (
+        f"set -e; mkdir -p {parent_q}; rm -rf {stage_q}; mkdir -p {stage_q}; "
+        f"tar -xzf - -C {stage_q}; "
+        f"if [ -e {dest_q} ]; then mv {dest_q} {old_q}; fi; "
+        f"mv {stage_q} {dest_q}; rm -rf {old_q}; echo __UPLOAD_OK__"
+    )
+    with open(archive, "rb") as f_in:
+        proc = subprocess.run(
+            [ssh_bin, *mw.entry_ssh_base_opts(key_file, entry["port"]), f"{entry['user']}@{entry['host']}", cmd],
+            stdin=f_in,
+            capture_output=True,
+            timeout=timeout,
+        )
+    if proc.returncode != 0 or b"__UPLOAD_OK__" not in proc.stdout:
+        err = proc.stderr.decode("utf-8", errors="replace").strip()[-400:]
+        raise RuntimeError(f"tar|ssh upload to {remote_dir} failed (rc={proc.returncode}): {err}")
+
+
+def stream_git_archive_to_worker0(ssh_bin: str, entry: dict, key_file: Path, bare_dir: Path,
+                                  repo_commit: str, remote_dir: str, user: str, timeout: int = 240) -> None:
+    with tempfile.TemporaryDirectory(prefix="wgs-arc-") as tmp:
+        archive = Path(tmp) / "repo.tar.gz"
+        _run_git(["archive", "--format=tar.gz", "-o", str(archive), repo_commit], bare_dir, timeout=180)
+        _upload_tarball_to_worker0(ssh_bin, entry, key_file, archive, remote_dir, user, timeout=timeout)
 
 
 def stream_dir_to_worker0(ssh_bin: str, entry: dict, key_file: Path, local_dir: Path, remote_dir: str,
@@ -97,26 +140,7 @@ def stream_dir_to_worker0(ssh_bin: str, entry: dict, key_file: Path, local_dir: 
                     if child.name in EXCLUDE_DIRS:
                         continue
                     tf.add(str(child), arcname=child.name, filter=tar_filter)
-        parent_q = shlex.quote(str(Path(remote_dir).parent.as_posix()))
-        dest_q = shlex.quote(remote_dir)
-        stage_q = shlex.quote(f"{remote_dir}.stage.{user}.{os.getpid()}")
-        old_q = shlex.quote(f"{remote_dir}.old.{user}.{os.getpid()}")
-        cmd = (
-            f"set -e; mkdir -p {parent_q}; rm -rf {stage_q}; mkdir -p {stage_q}; "
-            f"tar -xzf - -C {stage_q}; "
-            f"if [ -e {dest_q} ]; then mv {dest_q} {old_q}; fi; "
-            f"mv {stage_q} {dest_q}; rm -rf {old_q}; echo __UPLOAD_OK__"
-        )
-        with open(archive, "rb") as f_in:
-            proc = subprocess.run(
-                [ssh_bin, *mw.entry_ssh_base_opts(key_file, entry["port"]), f"{entry['user']}@{entry['host']}", cmd],
-                stdin=f_in,
-                capture_output=True,
-                timeout=timeout,
-            )
-        if proc.returncode != 0 or b"__UPLOAD_OK__" not in proc.stdout:
-            err = proc.stderr.decode("utf-8", errors="replace").strip()[-400:]
-            raise RuntimeError(f"tar|ssh upload to {remote_dir} failed (rc={proc.returncode}): {err}")
+        _upload_tarball_to_worker0(ssh_bin, entry, key_file, archive, remote_dir, user, timeout=timeout)
 
 
 def main() -> int:
@@ -139,8 +163,8 @@ def main() -> int:
         key_file = mw.resolve_key_file(parsed, None, None)
         ssh_bin = mw.find_openssh_tool("ssh") or "ssh"
 
-        # Step A: green-local exact commit checkout
-        repo_dir = prepare_repo_checkout(repo_url, repo_branch, repo_commit)
+        # Step A: green-local bare clone (avoids Windows MAX_PATH on long doc filenames)
+        bare_dir = prepare_repo_bare(repo_url, repo_branch, repo_commit)
 
         # Step B1: probe worker-0 NFS mount & job metadata and create single-worker hybrid workspace
         init_py = f"""import datetime as dt, json, os, subprocess, time
@@ -195,8 +219,8 @@ print("__MA_JSON__" + json.dumps({{
 """
         paths = mw.run_entry_python(entry, key_file, init_py, timeout=60, ssh_bin=ssh_bin)
 
-        # Step B2: upload DeepGEMM-Ascend (exact a19867b) & standalone WGS harness
-        stream_dir_to_worker0(ssh_bin, entry, key_file, repo_dir, paths["repo_dest"], ws_user, timeout=240)
+        # Step B2: upload DeepGEMM-Ascend (exact a19867b via git archive) & standalone WGS harness
+        stream_git_archive_to_worker0(ssh_bin, entry, key_file, bare_dir, repo_commit, paths["repo_dest"], ws_user, timeout=240)
         stream_dir_to_worker0(ssh_bin, entry, key_file, SCRIPT_DIR, paths["build_dir"], ws_user,
                               files_only=HARNESS_FILES, timeout=60)
 

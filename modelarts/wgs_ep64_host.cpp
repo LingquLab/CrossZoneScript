@@ -441,9 +441,9 @@ struct DeviceContext {
     void allocate(const Options& o, bool with_timing) {
         const uint32_t L = o.experts / o.ranks;
         ShapeConfig sh{};
-        sh.num_ranks = 1u;
+        sh.num_ranks = o.ranks;
         sh.rank = 0u;
-        sh.num_experts = L;
+        sh.num_experts = o.experts;
         sh.num_shared_experts = o.shared;
         sh.num_tokens = o.tokens;
         sh.num_max_tokens_per_rank = o.tokens;
