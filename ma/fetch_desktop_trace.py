@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Read cleaned T1024_rank0000_trace_rx2_decoup_c32_r4_05bbb25.json from green Desktop."""
+"""Read cleaned T1024_rank0000_trace_p2_packed_defer_c512_6fce051.json from green Desktop."""
 
 from __future__ import annotations
 
@@ -10,7 +10,7 @@ from pathlib import Path
 
 
 def main() -> int:
-    p = Path.home() / "Desktop" / "T1024_rank0000_trace_rx2_decoup_c32_r4_05bbb25.json"
+    p = Path.home() / "Desktop" / "T1024_rank0000_trace_p2_packed_defer_c512_6fce051.json"
     if not p.is_file():
         print(json.dumps({"ok": False, "err": f"not found: {p}"}))
         return 0
