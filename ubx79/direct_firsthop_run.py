@@ -3,7 +3,7 @@ from shared_jetty48_abcabc_wqe16_run import SSH,STAGE
 REVISION='7dd29904341387f8c7843930e70ad662de212dda'
 def main():
     state=json.loads((STAGE/'direct-firsthop48-raattach-deploy-state.json').read_text())
-    assert state['revision']==REVISION and state['remote'].startswith('/root/ubx79-direct-firsthop48-7f3c565-')
+    assert state['revision']==REVISION and state['remote'].startswith('/root/ubx79-direct-firsthop48-7dd2990-')
     remote=state['remote']
     script=pathlib.Path(__file__).with_name('direct_firsthop_server.py')
     p=subprocess.run(['scp','-q','-o','BatchMode=yes','-o','ConnectTimeout=10',str(script),'root@90.90.93.79:'+remote+'/'],capture_output=True,text=True,timeout=35)
