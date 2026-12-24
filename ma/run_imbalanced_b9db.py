@@ -70,9 +70,10 @@ REMOTE_FILES = [
     "tests/megamoe_pooled/dispatch_multirank_host.cpp",
 ]
 
-# Idle predicate: node is OK if npu-smi shows NO running processes OR every running process is train.py.
+# Idle predicate: node is OK if npu-smi shows NO running processes OR every running process's
+# /proc/<pid>/cmdline (or npu-smi line) contains train.py.
 PROBE_PY = r"""
-import glob, json, os, subprocess
+import glob, json, os, re, subprocess
 p = subprocess.run("npu-smi info", shell=True, capture_output=True, text=True, timeout=15)
 all_procs = []
 blocking = []
@@ -85,15 +86,24 @@ for ln in p.stdout.splitlines():
         s = ln.strip()
         if not s or s.startswith("+") or s.startswith("=") or "No running processes" in s:
             continue
-        all_procs.append(s[:80])
-        if "train.py" not in s:
-            blocking.append(s[:80])
+        cols = [c.strip() for c in s.strip("|").split("|")]
+        pid = cols[1] if len(cols) >= 3 and cols[1].isdigit() else ""
+        cmd = ""
+        if pid:
+            try:
+                cmd = open(f"/proc/{pid}/cmdline", "rb").read().replace(b"\x00", b" ").decode("utf-8", "replace").strip()
+            except Exception:
+                cmd = ""
+        desc = f"pid={pid} {cmd[:80]}" if cmd else s[:80]
+        all_procs.append(desc)
+        if ("train.py" not in s) and ("train.py" not in cmd):
+            blocking.append(desc)
 print("__P__" + json.dumps({
     "host": os.uname().nodename,
     "npus": len(glob.glob("/dev/davinci[0-9]*")),
     "idle_ok": len(blocking) == 0,
-    "all_procs": all_procs[:3],
-    "blocking": blocking[:3],
+    "all_procs": all_procs[:4],
+    "blocking": blocking[:4],
 }))
 """
 
@@ -167,23 +177,34 @@ def main() -> int:
             blockers.append(info)
         all_nodes.append(info)
 
+    def reprobe_one(n):
+        for attempt in range(2):
+            rc, out, _ = ssh_run(n, key_file, ssh_bin, probe_cmd, 25)
+            p_idx = out.find("__P__")
+            if rc == 0 and p_idx >= 0:
+                d = dict(n)
+                d["ok"] = True
+                d.update(json.loads(out[p_idx + 5:].splitlines()[0]))
+                return d
+            if attempt == 0:
+                time.sleep(1.0)
+        d = dict(n)
+        d["ok"] = False
+        d["idle_ok"] = False
+        return d
+
+    # Initial probe retry for any SSH MaxStartups transient drops
+    with ThreadPoolExecutor(max_workers=4) as ex:
+        all_nodes = list(ex.map(lambda n: n if n.get("ok") else reprobe_one(n), all_nodes))
+    blockers = [n for n in all_nodes if not n.get("ok") or not n.get("idle_ok")]
+
     poll_count = 1
     t_poll0 = time.monotonic()
     while blockers and len(all_nodes) == 16 and (time.monotonic() - t_poll0) < 360.0:
         time.sleep(10.0)
         poll_count += 1
-        def reprobe(n):
-            rc, out, _ = ssh_run(n, key_file, ssh_bin, probe_cmd, 25)
-            d = dict(n)
-            d["ok"] = (rc == 0)
-            p_idx = out.find("__P__")
-            if rc == 0 and p_idx >= 0:
-                d.update(json.loads(out[p_idx + 5:].splitlines()[0]))
-            else:
-                d["idle_ok"] = False
-            return d
-        with ThreadPoolExecutor(max_workers=16) as ex:
-            all_nodes = list(ex.map(reprobe, all_nodes))
+        with ThreadPoolExecutor(max_workers=4) as ex:
+            all_nodes = list(ex.map(reprobe_one, all_nodes))
         blockers = [n for n in all_nodes if not n.get("ok") or not n.get("idle_ok")]
 
     if blockers or len(all_nodes) != 16:
