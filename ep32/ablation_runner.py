@@ -514,12 +514,104 @@ def check_build(args, ma_script):
     return 0
 
 
+def setup_job(args, ma_script):
+    job_file = Path(args["job_file"])
+    job_file.parent.mkdir(parents=True, exist_ok=True)
+    job_file.write_text(args["job_text"], encoding="utf-8")
+
+    # 1. Run connect to discover SSH endpoints, NPU counts, and shared NFS mounts
+    p_conn = run_cmd(
+        [sys.executable, str(ma_script), "connect", "--input", str(job_file), "--json"],
+        timeout=180,
+    )
+    raw_conn = p_conn.stdout.strip()
+    try:
+        conn_obj = json.loads(raw_conn) if raw_conn.startswith("{") else {"raw": raw_conn[-1200:]}
+    except Exception:
+        conn_obj = {"raw": raw_conn[-1200:], "err": p_conn.stderr[-600:]}
+
+    workers_list = []
+    if isinstance(conn_obj, dict) and isinstance(conn_obj.get("workers"), list):
+        workers_list = [w.get("name") for w in conn_obj["workers"] if w.get("ok") and w.get("name")]
+
+    probe_summary = {}
+    if workers_list:
+        sdk_prefix = args.get("sdk_prefix") or ""
+        probe_py = (
+            "import json, os, re, socket, subprocess, glob\n"
+            "ip = subprocess.check_output(['bash', '-lc', \"hostname -I | awk '{print $1}'\"], text=True).strip()\n"
+            "load1 = open('/proc/loadavg').read().split()[0]\n"
+            "dav = len(glob.glob('/dev/davinci[0-9]*'))\n"
+            "cann = os.path.exists('/usr/local/Ascend/cann-9.2.2/set_env.sh')\n"
+            "sfs = os.path.isdir('/mnt/sfsturbo/tilexr')\n"
+            f"sdk = os.path.isdir({sdk_prefix!r}) if {sdk_prefix!r} else False\n"
+            "sp = ''\n"
+            "try:\n"
+            "  bo = subprocess.check_output(['npu-smi', 'info', '-t', 'board', '-i', '0'], text=True, timeout=6)\n"
+            "  hits = [l.strip() for l in bo.splitlines() if re.search('Super|Pod|Server|Chassis|Board|Slot', l, re.I)]\n"
+            "  sp = ' ; '.join(hits[:4])\n"
+            "except Exception as e:\n"
+            "  sp = f'err:{e}'\n"
+            "train_n = 0\n"
+            "other = []\n"
+            "for dev in range(8):\n"
+            "  try:\n"
+            "    out = subprocess.check_output(['npu-smi', 'info', '-t', 'proc-mem', '-i', str(dev)], text=True, timeout=6)\n"
+            "    for pid in re.findall('Process id:([0-9]+)', out):\n"
+            "      try:\n"
+            "        c = open(f'/proc/{pid}/cmdline', 'rb').read().replace(bytes([0]), b' ').decode('utf-8', 'replace').strip()\n"
+            "      except Exception:\n"
+            "        c = '?'\n"
+            "      if 'train.py' in c:\n"
+            "        train_n += 1\n"
+            "      else:\n"
+            "        other.append(f'dev{dev}:{pid}:{c[:70]}')\n"
+            "  except Exception:\n"
+            "    pass\n"
+            "print(json.dumps({'host': socket.gethostname(), 'ip': ip, 'load1': load1, 'dav': dav, 'cann': cann, 'sfs': sfs, 'sdk': sdk, 'board': sp, 'train_n': train_n, 'other_npu': other[:3]}))\n"
+        )
+        pb64 = base64.b64encode(probe_py.encode("utf-8")).decode("ascii")
+        rc_p, data_p = ma_exec(ma_script, job_file, ",".join(workers_list), f"echo {pb64} | base64 -d | python3 -", timeout=60)
+        for w in (data_p.get("workers") or []) if isinstance(data_p, dict) else []:
+            name = w.get("name")
+            out = (w.get("stdout") or "").strip()
+            try:
+                probe_summary[name] = json.loads(out.splitlines()[-1]) if out else {"ok": False, "err": (w.get("stderr") or "")[-200:]}
+            except Exception:
+                probe_summary[name] = {"raw": out[-200:], "err": (w.get("stderr") or "")[-200:]}
+
+    compact_conn = []
+    if isinstance(conn_obj, dict) and isinstance(conn_obj.get("workers"), list):
+        for w in conn_obj["workers"]:
+            compact_conn.append({
+                "name": w.get("name"),
+                "ok": w.get("ok"),
+                "ip": w.get("ip"),
+                "ssh_target": w.get("ssh_target"),
+                "ssh_port": w.get("ssh_port"),
+                "discovery": w.get("discovery"),
+                "npu_count": w.get("npu_count"),
+                "nfs": w.get("shared_nfs_mounts"),
+                "err": (w.get("error") or w.get("stderr") or "")[:160] if not w.get("ok") else None,
+            })
+    print(json.dumps({
+        "job_file": str(job_file),
+        "connect_rc": p_conn.returncode,
+        "connected_ok": len(workers_list),
+        "connect_workers": compact_conn if compact_conn else conn_obj,
+        "probe": probe_summary,
+    }, ensure_ascii=False, indent=2))
+    return 0 if p_conn.returncode == 0 else 1
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--args-file", type=Path, required=True)
     args = json.loads(parser.parse_args().args_file.read_text(encoding="utf-8"))
     ma_script = find_ma_script()
     action = args["action"]
+    if action == "setup_job":
+        return setup_job(args, ma_script)
     if action == "build_all":
         return build_all(args, ma_script)
     if action == "check_build":
