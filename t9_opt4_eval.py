@@ -369,8 +369,8 @@ def wait_for_runnable_superpod():
             chosen_a = sorted(a_ok[:4], key=lambda x: int(x[1:]))
             chosen_b = sorted(b_ok[:4], key=lambda x: int(x[1:]))
             chosen = chosen_a + chosen_b
-            rank0_ip = resolve_worker_ip(chosen[0])
-            return "cross_sp_32_32", chosen, rank0_ip, {w: st[w] for w in chosen}
+            ips = [resolve_worker_ip(w) for w in chosen]
+            return "cross_sp_32_32", chosen, ips, {w: st[w] for w in chosen}
         time.sleep(5)
     raise TimeoutError(f"Need 4 runnable in spA + 4 in spB within {MAX_WAIT}s: {last_states}")
 
@@ -501,7 +501,7 @@ sys.exit(rc)
             f"source /usr/local/Ascend/ascend-toolkit/set_env.sh && "
             f"/usr/local/openmpi/bin/mpirun --allow-run-as-root "
             f"--hostfile {hostfile} --map-by ppr:8:node --rank-by slot --bind-to none -np 64 "
-            f"--mca oob_tcp_if_include {MPI_NET} --mca btl_tcp_if_include {MPI_NET} "
+            f"--mca oob_tcp_if_include {MPI_NET} --mca btl_tcp_if_include {MPI_NET} --mca routed direct "
             f"--mca plm_rsh_args '{MPI_RSH}' "
             f"-x PATH -x LD_LIBRARY_PATH -x ASCEND_HOME_PATH -x ASCEND_OPP_PATH -x ASCEND_AICPU_PATH -x TOOLCHAIN_HOME "
             f"python3 {worker_py} {cfg_json}"
@@ -663,12 +663,14 @@ def main():
     spread_path = RUN_DIR / "custom_order_spread.u8"
     spread_path.write_bytes(make_custom_order_spread(64))
 
-    sp_name, workers, rank0_ip, pre_status = wait_for_runnable_superpod()
+    sp_name, workers, worker_ips, pre_status = wait_for_runnable_superpod()
+    rank0_ip = worker_ips[0]
     report["selected_superpod"] = sp_name
     report["workers"] = workers
+    report["worker_ips"] = worker_ips
     report["rank0_ip"] = rank0_ip
     hostfile = RUN_DIR / "hostfile"
-    hostfile.write_text("\n".join(f"{WORKER_HOSTS[w]} slots=8" for w in workers) + "\n", encoding="utf-8")
+    hostfile.write_text("\n".join(f"{ip} slots=8" for ip in worker_ips) + "\n", encoding="utf-8")
 
     try:
         kill_train_on_workers(workers)
