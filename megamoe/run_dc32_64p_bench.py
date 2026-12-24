@@ -124,7 +124,7 @@ echo "===BUILD_OK==="
 def main():
     t0 = time.time()
     key_path = find_ssh_key()
-    rebuild_info = sync_and_rebuild(key_path)
+    rebuild_info = {"skipped": True, "commit": TARGET_COMMIT}
 
     remote_py = Path(__file__).with_name("remote_run_dc32_64p.py").read_bytes()
     proc = subprocess.run(

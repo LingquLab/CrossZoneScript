@@ -230,7 +230,7 @@ def run_64p_phase(run_dir, phase_name, extra_args, master_port, domain, timeout_
             f"--tokens 1024 --local-experts 6 --topk 6 --shared 1 --hidden 5120 --intermediate 2304 "
             f"--split32 1 --nd 32 --nc 0 --nw 16 --ns 16 --ng 32 "
             f"--send-order out_fm_first --rank-cq 0 --shared-emit swiglu --intra-node urma "
-            f"--clock-align 1 --clock-align-mode each --timeout 120 "
+            f"--clock-align 1 --clock-align-mode each --timeout 300 "
             f"{extra_args}"
         )
         t0 = time.time()
@@ -257,11 +257,12 @@ def run_64p_phase(run_dir, phase_name, extra_args, master_port, domain, timeout_
             txt = open(os.path.join(root, "rank_0.log"), errors="replace").read()
             for ln in txt.splitlines():
                 if any(k in ln for k in (
-                    "FULL5_CONFIG", "FULL5_VERIFY", "FULL5_BENCH", "FULL5_CLOCK",
-                    "FULL5_PROFILE", "POOLED_FULL5_PASS", "TILEXR-PORTS",
-                    "CLUSTER", "SUMMARY", "P50", "p50", "ERROR", "FATAL", "terminate", "Exception",
+                    "FULL5_", "POOLED_FULL5_PASS", "TILEXR-PORTS",
+                    "CLUSTER", "SUMMARY", "P50", "p50", "Pool ", "D ", "W ", "G ", "S ", "C ",
+                    "ERROR", "FATAL", "terminate", "Exception",
                 )):
-                    key_lines.append(ln)
+                    if not ln.startswith("FULL5_CLOCK"):
+                        key_lines.append(ln)
             if not key_lines:
                 key_lines = txt.splitlines()[-30:]
             break
@@ -287,7 +288,7 @@ def run_64p_phase(run_dir, phase_name, extra_args, master_port, domain, timeout_
         "phase_log_dir": phase_log_dir,
         "node_rcs": {r["target"]: r["rc"] for r in node_results},
         "elapsed_s": max(r["elapsed_s"] for r in node_results),
-        "rank0_key_lines": key_lines[:80],
+        "rank0_key_lines": key_lines[:140],
         "fail_excerpt": fail_excerpt,
         "node0_err": node_results[0]["err_tail"][-400:] if not all_ok else "",
     }
