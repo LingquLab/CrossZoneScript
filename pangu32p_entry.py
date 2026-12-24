@@ -54,7 +54,8 @@ def main() -> int:
     raw = json.loads(Path(ns.args_file).read_text(encoding="utf-8"))
     ws = raw["ws"]
     data_dir = f"{ws}/{raw.get('data_subdir', 'mock_data_dir')}"
-    pangu_args = list(DEFAULT_PANGU_ARGS) + ["--data-path", data_dir]
+    pangu_args = list(raw["pangu_override"]) if raw.get("pangu_override") else list(DEFAULT_PANGU_ARGS)
+    pangu_args += ["--data-path", data_dir]
     if raw.get("mock_data", False):
         pangu_args += ["--mock-data"]
     if raw.get("mr_mode", False):

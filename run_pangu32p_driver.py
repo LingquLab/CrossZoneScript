@@ -344,7 +344,7 @@ def _run_round(cfg, tag, enable_tilexr, train_iters, step_every, master_port, ba
         "TILEXR_HCCL_PROBE_TIME_SHIFT", "TILEXR_HCCL_PROBE_FORMAT",
         "TILEXR_HCCL_PROBE_STEP_EVERY", "PANGU_TILEXR_CAPTURE_DIR",
     ]
-    if not enable_tilexr:
+    if not enable_tilexr and not cfg.get("_force_preload"):
         env_unset.append("LD_PRELOAD")
 
     # Capture worker-0 container Ascend runtime env (sshd strips container LD_LIBRARY_PATH on peers!)
@@ -428,7 +428,7 @@ def _run_round(cfg, tag, enable_tilexr, train_iters, step_every, master_port, ba
             "runpy.run_module('PanGu.entrypoints.pretrain_omni', run_name='__main__')",
             "EOF_TXR_L",
         ]
-        if enable_tilexr:
+        if enable_tilexr or cfg.get("_force_preload"):
             shell_lines.append(f"export LD_PRELOAD={plib!r}")
         shell_lines.append("env | grep -E '^(LD_PRELOAD|TILEXR_|IBV_|RDMAV_|PANGU_TILEXR_)' | sort > " + shlex.quote(str(log_dir / f"env{node_rank}.txt")) + " || true")
         arg_str = " ".join(shlex.quote(str(x)) for x in extra_args)
@@ -536,6 +536,7 @@ def _run_round(cfg, tag, enable_tilexr, train_iters, step_every, master_port, ba
         "loss_count": len(merged_losses),
         "losses": merged_losses,
         "times_count": len(merged_times),
+        "_raw_times": merged_times if cfg["mode"] == "ablation" else [],
         "times_all_ms_mean": round(sum(t for _, t in merged_times) / len(merged_times), 3) if merged_times else None,
         "times_steady_ms_mean": round(sum(t for it, t in merged_times if it > 5) / len([1 for it, _ in merged_times if it > 5]), 3) if any(it > 5 for it, _ in merged_times) else None,
         "txr_log_lines_total": all_txr_count,
@@ -721,6 +722,32 @@ def main():
             if not rres["all_ok"]:
                 result["aborted"] = f"round_{tag}_failed"
                 break
+    elif cfg["mode"] == "ablation":
+        seq = cfg.get("ablation_seq") or [
+            ("A1", False, False),
+            ("C1", True, True),
+            ("P_off", False, True),
+            ("A2", False, False),
+            ("C2", True, True),
+        ]
+        # Allow independent preload toggle via cfg override
+        for tag, en_txr, use_preload in seq:
+            p = _pick_free_port(port_cursor)
+            port_cursor = p + 7
+            # _run_round sets LD_PRELOAD iff enable_tilexr; support preload-only via env patch
+            if en_txr or not use_preload:
+                rres = _run_round(cfg, tag, en_txr, cfg["full_iters"], cfg["full_step_every"], p, base_dir)
+            else:
+                # Temporarily run disabled PanGu with LD_PRELOAD set by using custom wrapper flag
+                cfg["_force_preload"] = True
+                try:
+                    rres = _run_round(cfg, tag, False, cfg["full_iters"], cfg["full_step_every"], p, base_dir)
+                finally:
+                    cfg.pop("_force_preload", None)
+            rounds.append(rres)
+            if not rres["all_ok"]:
+                result["aborted"] = f"round_{tag}_failed"
+                break
     result["rounds"] = rounds
 
     # Compute A1 vs C vs A2 loss diff and symmetric overhead when full mode completed
@@ -746,6 +773,59 @@ def main():
             "loss_mismatches_sample": mismatches[:10],
             "overhead_all_pct": sym_all,
             "overhead_steady_pct": sym_steady,
+        }
+
+    # Compute ablation summary when mode == "ablation"
+    if cfg["mode"] == "ablation" and rounds:
+        import statistics as _st
+        def _ms_info(r, pred):
+            vals = [t for it, t in r.get("_raw_times", []) if pred(it)]
+            if not vals:
+                return None
+            return {"n": len(vals), "mean": round(_st.mean(vals), 3), "median": round(_st.median(vals), 3), "stdev": round(_st.stdev(vals), 3) if len(vals) > 1 else 0.0}
+        ab = {}
+        ev = int(cfg["full_step_every"])
+        for r in rounds:
+            ab[r["tag"]] = {
+                "all_ok": r["all_ok"],
+                "wall_s": r["wall_s"],
+                "env0": r["env_audit_node0"],
+                "all": _ms_info(r, lambda k: True),
+                "steady_gt5": _ms_info(r, lambda k: k > 5),
+                "sampled": _ms_info(r, lambda k: k > 5 and k % ev == 0),
+                "nonsampled": _ms_info(r, lambda k: k > 5 and k % ev != 0),
+                "loss_count": r["loss_count"],
+                "losses_match_A1": (r["losses"] == rounds[0]["losses"]),
+                "loss_mismatches_vs_A1": sum(1 for k in set(r["losses"]) | set(rounds[0]["losses"]) if r["losses"].get(k) != rounds[0]["losses"].get(k)),
+            }
+        # Strip huge raw losses dicts from rounds in ablation mode to keep JSON < 12KB
+        for r in rounds:
+            r.pop("losses", None)
+            r.pop("_raw_times", None)
+            r.pop("txr_log_sample", None)
+            if "capture" in r:
+                ah = r["capture"].pop("analyze_head", "")
+                r["capture"]["analyze_status"] = "complete" if '"status": "complete"' in ah else "other"
+                r["capture"].pop("analyze_tail", None)
+        # Paired symmetric overheads
+        def _pct(num, den_list):
+            if not (num and all(den_list)):
+                return None
+            b = sum(den_list) / len(den_list)
+            return round((num - b) / b * 100.0, 4)
+        a_means = [ab[t]["steady_gt5"]["mean"] for t in ("A1", "A2") if t in ab and ab[t]["steady_gt5"]]
+        c_means = [ab[t]["steady_gt5"]["mean"] for t in ("C1", "C2") if t in ab and ab[t]["steady_gt5"]]
+        p_means = [ab[t]["steady_gt5"]["mean"] for t in ("P_off",) if t in ab and ab[t]["steady_gt5"]]
+        a_meds = [ab[t]["steady_gt5"]["median"] for t in ("A1", "A2") if t in ab and ab[t]["steady_gt5"]]
+        c_meds = [ab[t]["steady_gt5"]["median"] for t in ("C1", "C2") if t in ab and ab[t]["steady_gt5"]]
+        p_meds = [ab[t]["steady_gt5"]["median"] for t in ("P_off",) if t in ab and ab[t]["steady_gt5"]]
+        result["ablation"] = {
+            "per_round": ab,
+            "C_vs_A_mean_pct": _pct(sum(c_means)/len(c_means) if c_means else None, a_means),
+            "C_vs_A_median_pct": _pct(sum(c_meds)/len(c_meds) if c_meds else None, a_meds),
+            "Poff_vs_A_mean_pct": _pct(p_means[0] if p_means else None, a_means),
+            "Poff_vs_A_median_pct": _pct(p_meds[0] if p_meds else None, a_meds),
+            "C1_vs_A1A2_mean_pct": _pct(ab.get("C1", {}).get("steady_gt5", {}).get("mean") if ab.get("C1", {}).get("steady_gt5") else None, a_means),
         }
 
     # 4. Post-run cleanup verification (/proc leftover check)
