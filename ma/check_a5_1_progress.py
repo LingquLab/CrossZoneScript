@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""Read-only status check of ma-a5-1-stagger progress on 08e534e0."""
-import base64, glob, json, sys
+"""Read-only inspection of rank0.log and hccl_rootinfo.json on 08e534e0."""
+import base64, json, sys
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -8,20 +8,18 @@ sys.path.insert(0, str(HERE))
 import modelarts_workers as mw
 
 PY = """
-import glob, json, os, subprocess
-runs = sorted(glob.glob("/mnt/sfsturbo/tilexr/workspaces/d00943142/runs/*_a5_1_stagger_l1"))
-latest = runs[-1] if runs else None
-cnts = {}
-if latest:
-    for d in sorted(glob.glob(f"{latest}/nodes/*/results/*")):
-        parts = d.split("/")
-        key = parts[-3] + "/" + parts[-1]
-        cnts[key] = len(glob.glob(f"{d}/*/result.json"))
-p = subprocess.run("ps -ef | grep -E 'urma_bench|run_dispatch|remote_a5_1' | grep -v grep | head -n 10", shell=True, capture_output=True, text=True)
-rlog = ""
-for lf in sorted(glob.glob("/tmp/tilexr/d00943142/ma-job-08e534e0-0b5b-4112-a70a-ceed43014e2c/*/runner.log")):
-    rlog += f"[{os.path.basename(os.path.dirname(lf))}] " + " | ".join(open(lf, errors="replace").read().splitlines()[-3:]) + " || "
-print("__ST__" + json.dumps({"latest": latest, "cnts": cnts, "active": len([x for x in p.stdout.splitlines() if x.strip()]), "rlog": rlog[-500:]}, ensure_ascii=False))
+import glob, json, os
+run = "/mnt/sfsturbo/tilexr/workspaces/d00943142/runs/20261224_213148_a5_1_stagger_l1"
+out = {}
+for tag in ("p2p_same", "p2p_cross", "m64_fullmesh"):
+    for r in ("rank0.log", "rank8.log"):
+        p = f"{run}/nodes/worker-0/results/{tag}/batches/qp16_8/{r}"
+        if os.path.isfile(p):
+            out[f"{tag}/{r}"] = " | ".join(open(p, errors="replace").read().splitlines()[-12:])[-450:]
+ri = json.load(open("/etc/hccl_rootinfo.json"))
+lvs = (ri.get("rank_list") or [{}])[0].get("level_list") or []
+out["lvs"] = [{"nl": l.get("net_layer"), "id": str(l.get("net_instance_id"))[:12], "type": l.get("net_type"), "addrs": [a.get("addr_type") for a in (l.get("rank_addr_list") or [])]} for l in lvs]
+print("__DIAG__" + json.dumps(out, ensure_ascii=False))
 """
 
 
@@ -38,8 +36,8 @@ def main():
     )
     out = (res.get("workers") or [{}])[0].get("stdout") or ""
     for ln in out.splitlines():
-        if "__ST__" in ln:
-            print(ln.split("__ST__", 1)[1])
+        if "__DIAG__" in ln:
+            print(ln.split("__DIAG__", 1)[1])
 
 
 if __name__ == "__main__":
