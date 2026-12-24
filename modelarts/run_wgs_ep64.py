@@ -243,7 +243,7 @@ source /usr/local/Ascend/cann/set_env.sh >/dev/null 2>&1
 IDLE_DEV=""
 NPU_OUT="$(npu-smi info 2>&1 | tr -d '\\r')"
 for d in 0 1 2 3 4 5 6 7; do
-  if echo "$NPU_OUT" | grep -q "No running processes found in NPU $d"; then
+  if grep -Fq "No running processes found in NPU $d" <<< "$NPU_OUT"; then
     IDLE_DEV="$d"
     break
   fi
