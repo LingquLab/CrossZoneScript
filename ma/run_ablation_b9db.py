@@ -233,39 +233,69 @@ def main() -> int:
 
     b_probe = base64.b64encode(PROBE_PY.encode("utf-8")).decode("ascii")
     probe_cmd = f"python3 -c 'import base64; exec(base64.b64decode(\"{b_probe}\").decode())'"
-    pres = ma.run_remote(
-        parsed=parsed, key_file=key_file,
-        port_range=(30000, 30200), fallback_end=31000,
-        exec_cmd=probe_cmd,
-        selected_workers=ALL_WORKERS, timeout=90,
-    )
-    all_nodes = []
-    for w in pres.get("workers", []):
-        info = {"name": w["name"], "ip": w.get("ssh_target") or w.get("ip"), "port": w.get("ssh_port"), "ok": w.get("ok")}
-        out = w.get("stdout") or ""
-        p_idx = out.find("__P__")
-        if p_idx >= 0:
-            info.update(json.loads(out[p_idx + 5:].splitlines()[0]))
-        all_nodes.append(info)
+
+    # Discover all 16 worker ports in batches of 4 so jump-host MaxStartups never drops ports.
+    by_name_init: dict[str, dict] = {}
+    for attempt in range(3):
+        missing = [wn for wn in ALL_WORKERS if not by_name_init.get(wn, {}).get("port")]
+        if not missing:
+            break
+        for i in range(0, len(missing), 4):
+            chunk = missing[i:i + 4]
+            pres = ma.run_remote(
+                parsed=parsed, key_file=key_file,
+                port_range=(30000, 30200), fallback_end=31000,
+                exec_cmd=probe_cmd,
+                selected_workers=chunk, timeout=90,
+            )
+            for w in pres.get("workers", []):
+                info = {
+                    "name": w["name"],
+                    "ip": w.get("ssh_target") or w.get("ip"),
+                    "port": w.get("ssh_port"),
+                    "ok": bool(w.get("ok") and w.get("ssh_port")),
+                }
+                out = w.get("stdout") or ""
+                p_idx = out.find("__P__")
+                if p_idx >= 0:
+                    info.update(json.loads(out[p_idx + 5:].splitlines()[0]))
+                by_name_init[w["name"]] = info
+        if attempt < 2 and any(not by_name_init.get(wn, {}).get("port") for wn in ALL_WORKERS):
+            time.sleep(2.0)
+
+    all_nodes = [
+        by_name_init.get(wn, {"name": wn, "ip": None, "port": None, "ok": False, "idle_ok": False})
+        for wn in ALL_WORKERS
+    ]
 
     def reprobe_one(n):
+        if not n.get("port") or not n.get("ip"):
+            d = dict(n)
+            d["ok"] = False
+            d["idle_ok"] = False
+            d["err"] = "missing_ssh_port"
+            return d
+        last_err = ""
         for attempt in range(2):
-            rc, out, _ = ssh_run(n, key_file, ssh_bin, probe_cmd, 25)
+            rc, out, err = ssh_run(n, key_file, ssh_bin, probe_cmd, 25)
             p_idx = out.find("__P__")
             if rc == 0 and p_idx >= 0:
                 d = dict(n)
                 d["ok"] = True
+                d.pop("err", None)
                 d.update(json.loads(out[p_idx + 5:].splitlines()[0]))
                 return d
+            last_err = f"rc={rc} {err.strip()[:120]}"
             if attempt == 0:
                 time.sleep(1.0)
         d = dict(n)
         d["ok"] = False
         d["idle_ok"] = False
+        d["err"] = last_err
         return d
 
     with ThreadPoolExecutor(max_workers=4) as ex:
-        all_nodes = list(ex.map(lambda n: n if n.get("ok") else reprobe_one(n), all_nodes))
+        all_nodes = list(ex.map(lambda n: n if (n.get("ok") and n.get("port") and "idle_ok" in n) else reprobe_one(n), all_nodes))
     blockers = [n for n in all_nodes if not n.get("ok") or not n.get("idle_ok")]
 
     poll_count = 1
@@ -281,7 +311,11 @@ def main() -> int:
         print(clean_text(json.dumps({
             "ok": False, "stage": "probe_all16_timeout",
             "polls": poll_count, "waited_s": round(time.monotonic() - t_poll0, 1),
-            "blockers": [{"name": b["name"], "ok": b.get("ok"), "blocking": b.get("blocking", [])} for b in blockers],
+            "blockers": [
+                {"name": b["name"], "ok": b.get("ok"), "port": b.get("port"),
+                 "err": b.get("err", ""), "blocking": b.get("blocking", [])}
+                for b in blockers
+            ],
         }, ensure_ascii=False, indent=2)))
         return 0
 
