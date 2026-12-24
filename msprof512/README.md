@@ -42,3 +42,6 @@ the complement of overlapping pipe activity counters as pipeline wait.
 Historical Host programs have different evidence formats. Inspect retained
 stdout and raw layouts before launching a different binary family; a result
 JSON expected by the rr32 validator is not a generic Host interface.
+The generic 128-byte raw row begins with status then worker ID; rr32 uses a
+different layout. Check every row against retained multiworker evidence before
+using a new parser to qualify a device capture.

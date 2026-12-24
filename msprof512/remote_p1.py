@@ -131,7 +131,7 @@ def validate_app(q,c,prefix='app',logname='capture.stdout.log',persist=True):
     raw=(q/(prefix+'.raw')).read_bytes();assert len(raw)==n*128
     samples=list(struct.iter_unpack('<16Q',raw));starts=[];ends=[]
     for i,(r,z) in enumerate(zip(samples,queues)):
-        assert r[0]==i and r[1]==r[4]==r[9]==0 and r[2]<r[3] and r[2]>0
+        assert r[1]==i and r[0]==r[4]==r[9]==0 and r[2]<r[3] and r[2]>0
         assert r[10]==count and not any(r[11:])
         assert z['queue_channel']==i and z['tail_contract_correct'] is True
         assert z['depth']==r[5]==2049 and z['sq_base_mod4096']==0
@@ -273,7 +273,8 @@ def attribution(q,emit=True):
     db=sqlite3.connect('file:'+str(dbfile)+'?mode=ro',uri=True);db.row_factory=sqlite3.Row
     metadata=[dict(r) for r in db.execute('SELECT * FROM ge_summary')]
     kernels=[x for x in metadata if x['task_type']=='AI_VECTOR_CORE']
-    mains=[x for x in kernels if 'warm' not in x['op_name'].lower()]
+    workers=load(q/'capture.command.json')['configuration']['workers']
+    mains=[x for x in kernels if 'warm' not in x['op_name'].lower() and x['block_num']==workers]
     warms=[x for x in kernels if 'warm' in x['op_name'].lower()]
     assert len(mains)==len(warms)==1,'Ambiguous kernel metadata'
     main=mains[0];warm=warms[0]
