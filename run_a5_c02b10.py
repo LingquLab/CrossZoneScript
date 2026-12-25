@@ -72,7 +72,21 @@ def main() -> int:
         return r.returncode or 1
 
     remote_script = f"""set -euo pipefail
-source /usr/local/Ascend/cann-9.2.2/set_env.sh
+SET_ENV=""
+for cand in /usr/local/Ascend/cann-9.2.2/set_env.sh /usr/local/Ascend/cann/set_env.sh /usr/local/Ascend/ascend-toolkit/set_env.sh /usr/local/Ascend/cann-*/set_env.sh; do
+    if [ -f "$cand" ]; then
+        SET_ENV="$cand"
+        break
+    fi
+done
+if [ -z "$SET_ENV" ]; then
+    echo "ERROR: set_env.sh not found under /usr/local/Ascend" >&2
+    ls -la /usr/local/Ascend /usr/local/Ascend/cann* /usr/local/Ascend/ascend-toolkit* 2>&1 >&2 || true
+    docker ps --format '{{{{.Names}}}} {{{{.Image}}}} {{{{.Status}}}}' 2>&1 >&2 || true
+    exit 2
+fi
+echo "Using SET_ENV=$SET_ENV"
+source "$SET_ENV"
 cd '{remote_dir}/ascend_a5_mem_microbench'
 chmod +x build.sh run_suite.py run_full_all.sh
 ./run_full_all.sh --tag '{args.tag}' --device {args.device} --trials {args.trials} --dg-inc '{remote_dir}/deep_gemm_inc'
