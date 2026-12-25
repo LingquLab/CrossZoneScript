@@ -248,9 +248,16 @@ def ssh_run(node: dict, key_file: Path, ssh_bin: str, cmd: str, timeout: int = 1
 
 
 def run_bash(node: dict, key_file: Path, ssh_bin: str, sh: str, timeout: int = 360) -> tuple[int, str, str]:
-    b = base64.b64encode(sh.encode("utf-8")).decode("ascii")
-    cmd = f"python3 -c 'import base64,subprocess,sys; s=base64.b64decode(\"{b}\").decode(); r=subprocess.run([\"bash\",\"-c\",s]); sys.exit(r.returncode)'"
-    return ssh_run(node, key_file, ssh_bin, cmd, timeout)
+    try:
+        p = subprocess.run(
+            [*ssh_base_args(node, key_file, ssh_bin), "bash -s"],
+            input=sh, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout,
+        )
+        return p.returncode, p.stdout, p.stderr
+    except subprocess.TimeoutExpired as exc:
+        out = exc.stdout.decode("utf-8", "replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")
+        err = exc.stderr.decode("utf-8", "replace") if isinstance(exc.stderr, bytes) else (exc.stderr or "")
+        return 124, out, err + "\nTIMEOUT"
 
 
 def main() -> int:
