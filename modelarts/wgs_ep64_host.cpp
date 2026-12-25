@@ -45,6 +45,19 @@ namespace {
 
 constexpr uint64_t kColdL2FlushBytes = 256ull * 1024ull * 1024ull;
 constexpr uint32_t kOptWResident6Bit = 2048u;
+constexpr uint32_t kOptWL2ModeShift = 13u;
+constexpr uint32_t kOptWL2ModeMask = 7u;
+
+uint32_t encode_w_l2_mode(const std::string& m) {
+    if (m == "default") return 0u;
+    if (m == "both_bypass") return 1u;
+    if (m == "no_bypass_fv") return 2u;
+    if (m == "no_bypass_lv") return 3u;
+    if (m == "r_bypass_w_lv") return 4u;
+    throw std::invalid_argument(
+        "invalid --w-l2-mode: " + m +
+        " (expected default|both_bypass|no_bypass_fv|no_bypass_lv|r_bypass_w_lv)");
+}
 
 constexpr uint64_t resident6_w_private_bytes(
     uint32_t pool_size, uint32_t local_experts, bool with_timing = false
@@ -95,6 +108,7 @@ struct Options {
     uint32_t w_slot_gap_us = 0u;
     uint32_t w_nblock_gap_us = 0u;
     std::string w_mode = "legacy";
+    std::string w_l2_mode = "default";
     std::string gmm_tile = "m128n512";
     std::string pool_map = "paired";
     std::string profile_modes = "both";
@@ -168,6 +182,7 @@ Options parse_args(int argc, char** argv) {
         else if (k == "--w-slot-gap-us") o.w_slot_gap_us = parse_u32(need());
         else if (k == "--w-nblock-gap-us") o.w_nblock_gap_us = parse_u32(need());
         else if (k == "--w-mode") o.w_mode = need();
+        else if (k == "--w-l2-mode") o.w_l2_mode = need();
         else if (k == "--gmm-tile") o.gmm_tile = need();
         else if (k == "--pool-map") o.pool_map = need();
         else if (k == "--profile-modes") o.profile_modes = need();
@@ -208,13 +223,15 @@ Options parse_args(int argc, char** argv) {
     if (o.w_mode != "legacy" && o.w_mode != "resident6") {
         throw std::invalid_argument("invalid --w-mode: " + o.w_mode + " (expected legacy|resident6)");
     }
+    (void)encode_w_l2_mode(o.w_l2_mode);
     if (o.gmm_tile != "m128n512" && o.gmm_tile != "m256n256") {
         throw std::invalid_argument("invalid --gmm-tile: " + o.gmm_tile + " (expected m128n512|m256n256)");
     }
     if (o.gmm_opt >= 65536u || (o.gmm_opt & kOptWResident6Bit) != 0u ||
         (o.gmm_opt & wgs_harness::kOptGmmM256N256Bit) != 0u ||
+        (o.gmm_opt & (kOptWL2ModeMask << kOptWL2ModeShift)) != 0u ||
         o.w_slot_gap_us > 255u || o.w_nblock_gap_us > 255u) {
-        throw std::invalid_argument("invalid pacing/opt range (gmm_opt<65536, bit11/12 reserved, w_gap<=255)");
+        throw std::invalid_argument("invalid pacing/opt range (gmm_opt<65536, bit11..15 reserved, w_gap<=255)");
     }
     if (o.warmup < 0 || o.iters <= 0) {
         throw std::invalid_argument("invalid warmup/iters");
@@ -803,6 +820,7 @@ struct DeviceContext {
         host_cfg.reserved = (o.gmm_opt & ~3u) |
                             ((o.w_mode == "resident6") ? kOptWResident6Bit : 0u) |
                             ((o.gmm_tile == "m256n256") ? wgs_harness::kOptGmmM256N256Bit : 0u) |
+                            ((encode_w_l2_mode(o.w_l2_mode) & kOptWL2ModeMask) << kOptWL2ModeShift) |
                             ((o.w_slot_gap_us & 0xffu) << 16u) |
                             ((o.w_nblock_gap_us & 0xffu) << 24u);
 
@@ -1586,9 +1604,9 @@ int main(int argc, char** argv) {
 
     const std::string mod_tag = active_module_tag(o);
     const uint32_t sw_n = sw_worker_count(o);
-    std::printf("=== WGS EP64 TEST mod=%s w_mode=%s gmm_tile=%s nw=%u pool_map=%s opt=%u w_slot_gap=%u w_nblock_gap=%u tokens=%u E=%u R=%u (L=%u) P=%u F=%u H=%u I=%u B=%u "
+    std::printf("=== WGS EP64 TEST mod=%s w_mode=%s w_l2=%s gmm_tile=%s nw=%u pool_map=%s opt=%u w_slot_gap=%u w_nblock_gap=%u tokens=%u E=%u R=%u (L=%u) P=%u F=%u H=%u I=%u B=%u "
                 "cores=(%uG+%uW+%uS) ext_disp=%u sw=%u warmup=%d iters=%d device=%d ===\n",
-                mod_tag.c_str(), o.w_mode.c_str(), o.gmm_tile.c_str(), o.nw, o.pool_map.c_str(), o.gmm_opt, o.w_slot_gap_us, o.w_nblock_gap_us,
+                mod_tag.c_str(), o.w_mode.c_str(), o.w_l2_mode.c_str(), o.gmm_tile.c_str(), o.nw, o.pool_map.c_str(), o.gmm_opt, o.w_slot_gap_us, o.w_nblock_gap_us,
                 o.tokens, o.experts, o.ranks,
                 o.experts / o.ranks, o.topk, o.shared, o.hidden, o.intermediate, o.block_slots,
                 o.ng, o.nw, o.ns, static_cast<unsigned>(has_ext_disp(o)), sw_n,
@@ -1668,8 +1686,8 @@ int main(int argc, char** argv) {
             ctx.verify_completion(7u, o);
             const double mean = std::accumulate(samples.begin(), samples.end(), 0.0) /
                                 static_cast<double>(samples.size());
-            std::printf("WGS_BENCH mod=%s w_mode=%s gmm_tile=%s nw=%u pool_map=%s opt=%u w_slot_gap=%u w_nblock_gap=%u mode=%s mean_us=%.2f p50_us=%.2f p95_us=%.2f min_us=%.2f max_us=%.2f\n",
-                        mod_tag.c_str(), o.w_mode.c_str(), o.gmm_tile.c_str(), o.nw, o.pool_map.c_str(), o.gmm_opt, o.w_slot_gap_us, o.w_nblock_gap_us,
+            std::printf("WGS_BENCH mod=%s w_mode=%s w_l2=%s gmm_tile=%s nw=%u pool_map=%s opt=%u w_slot_gap=%u w_nblock_gap=%u mode=%s mean_us=%.2f p50_us=%.2f p95_us=%.2f min_us=%.2f max_us=%.2f\n",
+                        mod_tag.c_str(), o.w_mode.c_str(), o.w_l2_mode.c_str(), o.gmm_tile.c_str(), o.nw, o.pool_map.c_str(), o.gmm_opt, o.w_slot_gap_us, o.w_nblock_gap_us,
                         cold_l2 ? "ColdL2" : "HotL2",
                         mean, percentile(samples, 0.5), percentile(samples, 0.95),
                         percentile(samples, 0.0), percentile(samples, 1.0));
@@ -1776,6 +1794,10 @@ int main(int argc, char** argv) {
                 gap_lbl += ",ng=" + std::to_string(o.w_nblock_gap_us) + "us";
                 gap_tag += "_ng" + std::to_string(o.w_nblock_gap_us);
             }
+            if (o.w_l2_mode != "default") {
+                gap_lbl += ",wl2=" + o.w_l2_mode;
+                gap_tag += "_wl2_" + sanitize_tag(o.w_l2_mode);
+            }
             if (o.gmm_tile == "m256n256") {
                 gap_lbl += ",m256n256";
                 gap_tag += "_m256n256";
@@ -1816,7 +1838,7 @@ int main(int argc, char** argv) {
     ACL_CHECK(aclrtDestroyStream(stream));
     ACL_CHECK(aclrtResetDevice(o.device));
     ACL_CHECK(aclFinalize());
-    std::printf("WGS_DONE mod=%s w_mode=%s gmm_tile=%s nw=%u pool_map=%s opt=%u w_slot_gap=%u w_nblock_gap=%u status=PASS\n",
-                mod_tag.c_str(), o.w_mode.c_str(), o.gmm_tile.c_str(), o.nw, o.pool_map.c_str(), o.gmm_opt, o.w_slot_gap_us, o.w_nblock_gap_us);
+    std::printf("WGS_DONE mod=%s w_mode=%s w_l2=%s gmm_tile=%s nw=%u pool_map=%s opt=%u w_slot_gap=%u w_nblock_gap=%u status=PASS\n",
+                mod_tag.c_str(), o.w_mode.c_str(), o.w_l2_mode.c_str(), o.gmm_tile.c_str(), o.nw, o.pool_map.c_str(), o.gmm_opt, o.w_slot_gap_us, o.w_nblock_gap_us);
     return 0;
 }

@@ -20,6 +20,13 @@ namespace w = deep_gemm::megamoe_pooled::weights;
 
 constexpr uint64_t kCyclesPerUs = 1000ull;
 inline constexpr uint32_t kOptWResident6Bit = 2048u;
+inline constexpr uint32_t kOptWL2ModeShift = 13u;
+inline constexpr uint32_t kOptWL2ModeMask = 7u;
+inline constexpr uint32_t kWL2Default = 0u;     // Load NOTALLOC_KEEP, Store NORMAL_FIRST_VICTIM
+inline constexpr uint32_t kWL2BothBypass = 1u;  // Load NOTALLOC_KEEP, Store NOTALLOC_CLEAN
+inline constexpr uint32_t kWL2NoBypassFV = 2u;  // Load NORMAL_FIRST_VICTIM, Store NORMAL_FIRST_VICTIM
+inline constexpr uint32_t kWL2NoBypassLV = 3u;  // Load NORMAL_LAST_VICTIM, Store NORMAL_LAST_VICTIM
+inline constexpr uint32_t kWL2RBypassWLV = 4u;  // Load NOTALLOC_KEEP, Store NORMAL_LAST_VICTIM
 
 // Non-overlapping 128 B-aligned slot layout inside plan.w_private for resident6 mode:
 //   slot 0                                      : CoordinatorSlot (coord->reserved[0], stop_epoch)
@@ -125,27 +132,15 @@ struct PacedAivK32DoubleBufferExpander {
 
     uint64_t slot_gap_cycles = 0u;
     uint64_t nblock_gap_cycles = 0u;
+    uint32_t l2_mode = kWL2Default;
     uint32_t slots_started = 0u;
 
-    template <bool HasHook = false, typename StopFn, typename HookFn = NoopHook>
-    __aicore__ inline bool expand_worker_slice(
+    template <bool HasHook, asc_load_l2_cache_mode kLoadL2, asc_store_l2_cache_mode kStoreL2,
+              typename StopFn, typename HookFn>
+    __aicore__ inline bool expand_worker_slice_impl(
         const w::WeightsPlan& plan, uint32_t layer_idx, uint32_t expert, uint32_t slot,
-        w::K32Range range, StopFn&& should_stop, HookFn&& hook = NoopHook{}
+        w::K32Range range, StopFn&& should_stop, HookFn&& hook
     ) {
-        if (range.count() == 0u) return true;
-
-        if (slot_gap_cycles > 0u && slots_started > 0u) {
-            DeviceMemOps::backoff(slot_gap_cycles);
-        }
-        ++slots_started;
-
-        if constexpr (!HasHook) {
-            if (nblock_gap_cycles == 0u) {
-                Base base{};
-                return base.expand_worker_slice(plan, layer_idx, expert, slot, range, should_stop);
-            }
-        }
-
         constexpr ub_ptr<uint8_t> packed(1u, Base::kMaxInBytes, 0u);
         constexpr ub_ptr<uint8_t> expanded(1u, Base::kMaxOutBytes, 2u * Base::kMaxInBytes);
 
@@ -191,7 +186,7 @@ struct PacedAivK32DoubleBufferExpander {
                 );
 
                 wait<PIPE_V, PIPE_MTE2>(ev_in_empty, buf);
-                copy_gm_to_ub(packed[buf], src, in_bytes, asc_load_l2_cache_mode::NOTALLOC_KEEP);
+                copy_gm_to_ub(packed[buf], src, in_bytes, kLoadL2);
                 notify<PIPE_MTE2, PIPE_V>(ev_in_full, buf);
 
                 wait<PIPE_MTE2, PIPE_V>(ev_in_full, buf);
@@ -201,8 +196,7 @@ struct PacedAivK32DoubleBufferExpander {
                 notify<PIPE_V, PIPE_MTE3>(ev_out_full, buf);
 
                 wait<PIPE_V, PIPE_MTE3>(ev_out_full, buf);
-                copy_ub_to_gm(dst, expanded[buf], 1u, out_bytes, out_bytes,
-                              asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM);
+                copy_ub_to_gm(dst, expanded[buf], 1u, out_bytes, out_bytes, kStoreL2);
                 notify<PIPE_MTE3, PIPE_V>(ev_out_empty, buf);
 
                 k32 += chunk;
@@ -224,6 +218,54 @@ struct PacedAivK32DoubleBufferExpander {
         wait<PIPE_MTE3, PIPE_V>(ev_out_empty, 0u);
         wait<PIPE_MTE3, PIPE_V>(ev_out_empty, 1u);
         return !stopped;
+    }
+
+    template <bool HasHook = false, typename StopFn, typename HookFn = NoopHook>
+    __aicore__ inline bool expand_worker_slice(
+        const w::WeightsPlan& plan, uint32_t layer_idx, uint32_t expert, uint32_t slot,
+        w::K32Range range, StopFn&& should_stop, HookFn&& hook = NoopHook{}
+    ) {
+        if (range.count() == 0u) return true;
+
+        if (slot_gap_cycles > 0u && slots_started > 0u) {
+            DeviceMemOps::backoff(slot_gap_cycles);
+        }
+        ++slots_started;
+
+        if constexpr (!HasHook) {
+            if (nblock_gap_cycles == 0u && l2_mode == kWL2Default) {
+                Base base{};
+                return base.expand_worker_slice(plan, layer_idx, expert, slot, range, should_stop);
+            }
+        }
+
+        switch (l2_mode) {
+            case kWL2BothBypass:
+                return expand_worker_slice_impl<
+                    HasHook, asc_load_l2_cache_mode::NOTALLOC_KEEP,
+                    asc_store_l2_cache_mode::NOTALLOC_CLEAN>(
+                    plan, layer_idx, expert, slot, range, should_stop, hook);
+            case kWL2NoBypassFV:
+                return expand_worker_slice_impl<
+                    HasHook, asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM,
+                    asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM>(
+                    plan, layer_idx, expert, slot, range, should_stop, hook);
+            case kWL2NoBypassLV:
+                return expand_worker_slice_impl<
+                    HasHook, asc_load_l2_cache_mode::NORMAL_LAST_VICTIM,
+                    asc_store_l2_cache_mode::NORMAL_LAST_VICTIM>(
+                    plan, layer_idx, expert, slot, range, should_stop, hook);
+            case kWL2RBypassWLV:
+                return expand_worker_slice_impl<
+                    HasHook, asc_load_l2_cache_mode::NOTALLOC_KEEP,
+                    asc_store_l2_cache_mode::NORMAL_LAST_VICTIM>(
+                    plan, layer_idx, expert, slot, range, should_stop, hook);
+            default:
+                return expand_worker_slice_impl<
+                    HasHook, asc_load_l2_cache_mode::NOTALLOC_KEEP,
+                    asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM>(
+                    plan, layer_idx, expert, slot, range, should_stop, hook);
+        }
     }
 
     __aicore__ inline void drain_writes() {
@@ -631,22 +673,25 @@ __aicore__ inline void run_weights_pool_paced(
 ) {
     w::WeightsPlan plan{};
     w::load_weights_plan(run, plan);
+    const uint32_t w_l2_mode = (run.reserved >> kOptWL2ModeShift) & kOptWL2ModeMask;
     const uint32_t slot_gap_us = (run.reserved >> 16u) & 0xffu;
     const uint32_t nblock_gap_us = (run.reserved >> 24u) & 0xffu;
     if ((run.reserved & kOptWResident6Bit) != 0u) {
         PacedAivK32DoubleBufferExpander<w::kDefaultMaxChunkK32> expander{};
         expander.slot_gap_cycles = static_cast<uint64_t>(slot_gap_us) * kCyclesPerUs;
         expander.nblock_gap_cycles = static_cast<uint64_t>(nblock_gap_us) * kCyclesPerUs;
+        expander.l2_mode = w_l2_mode;
         run_weights_worker_resident6<DeviceMemOps>(plan, local_id, pool_size, expander, trace_buf);
         return;
     }
-    if (slot_gap_us == 0u && nblock_gap_us == 0u) {
+    if (slot_gap_us == 0u && nblock_gap_us == 0u && w_l2_mode == kWL2Default) {
         w::run_weights_pool_with_plan<w::kDefaultMaxChunkK32>(plan, local_id, pool_size, trace_buf);
         return;
     }
     PacedAivK32DoubleBufferExpander<w::kDefaultMaxChunkK32> expander{};
     expander.slot_gap_cycles = static_cast<uint64_t>(slot_gap_us) * kCyclesPerUs;
     expander.nblock_gap_cycles = static_cast<uint64_t>(nblock_gap_us) * kCyclesPerUs;
+    expander.l2_mode = w_l2_mode;
     w::run_weights_worker<DeviceMemOps>(plan, local_id, pool_size, expander, trace_buf);
 }
 

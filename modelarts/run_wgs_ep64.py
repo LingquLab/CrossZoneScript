@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import base64
 import datetime as dt
 import io
 import json
@@ -29,6 +30,25 @@ HARNESS_FILES = (
 )
 EXCLUDE_DIRS = {".git", "build", "dist", "__pycache__", ".pytest_cache", ".mypy_cache"}
 CN_TZ = dt.timezone(dt.timedelta(hours=8))
+
+IDLE_PROBE_SRC = """import json, re, subprocess
+o = subprocess.run(["npu-smi", "info"], capture_output=True, text=True, errors="replace").stdout
+ol = subprocess.run(["npu-smi", "info", "-l"], capture_output=True, text=True, errors="replace").stdout
+ids = [int(m.group(1)) for ln in ol.splitlines() for m in [re.search(r"NPU ID\\s*:\\s*(\\d+)", ln)] if m]
+busy = set()
+inp = False
+for ln in o.splitlines():
+    if "Process id" in ln and "Process name" in ln:
+        inp = True
+        continue
+    if inp and ln.strip().startswith("|") and "No running processes" not in ln:
+        pts = [p.strip() for p in ln.strip().strip("|").split("|")]
+        m = re.match(r"(\\d+)", pts[0]) if pts else None
+        if m:
+            busy.add(int(m.group(1)))
+idle = [i for i in ids if i not in busy]
+print("__IDLE_JSON__" + json.dumps({"ids": ids, "busy": sorted(busy), "idle": idle}))
+"""
 
 
 def _sanitize_text(text: str) -> str:
@@ -125,7 +145,7 @@ def stream_git_archive_to_worker0(ssh_bin: str, entry: dict, key_file: Path, bar
         _run_git(["archive", "--format=tar.gz", "-o", str(archive), repo_commit], bare_dir, timeout=180)
         _upload_tarball_to_worker0(
             ssh_bin, entry, key_file, archive, remote_dir, user,
-            timeout=timeout, replace_dir=(files_only is None),
+            timeout=timeout, replace_dir=True,
         )
 
 
@@ -174,6 +194,7 @@ def main() -> int:
         valid_pms = {"paired", "1to1-split", "1to1-8w8s-dombal", "1to1-8w8s-sub01", "1to1-interleave"}
         valid_prof_modes = {"both", "cold", "hot"}
         valid_w_modes = {"legacy", "resident6"}
+        valid_w_l2_modes = {"default", "both_bypass", "no_bypass_fv", "no_bypass_lv", "r_bypass_w_lv"}
         valid_gmm_tiles = {"m128n512", "m256n256"}
         raw_cases = params.get("cases")
         cases: list[dict] = []
@@ -186,6 +207,7 @@ def main() -> int:
                 opt = int(rc.get("gmm_opt", 737))
                 pmod = str(rc.get("profile_modes", "both"))
                 w_mode = str(rc.get("w_mode", "legacy"))
+                w_l2_mode = str(rc.get("w_l2_mode", "default"))
                 gmm_tile = str(rc.get("gmm_tile", "m128n512"))
                 w_slot_gap_us = int(rc.get("w_slot_gap_us", 0))
                 w_nblock_gap_us = int(rc.get("w_nblock_gap_us", 0))
@@ -195,6 +217,8 @@ def main() -> int:
                     return _fail(f"Invalid profile_modes in case: {pmod!r}")
                 if w_mode not in valid_w_modes:
                     return _fail(f"Invalid w_mode in case: {w_mode!r}")
+                if w_l2_mode not in valid_w_l2_modes:
+                    return _fail(f"Invalid w_l2_mode in case: {w_l2_mode!r}")
                 if gmm_tile not in valid_gmm_tiles:
                     return _fail(f"Invalid gmm_tile in case: {gmm_tile!r}")
                 if not (0 <= ng <= 32 and 0 <= nw <= 32 and 0 <= ns <= 16 and (ng + nw + ns) > 0):
@@ -203,7 +227,7 @@ def main() -> int:
                     return _fail(f"Invalid gap/opt in case: opt={opt}, sg={w_slot_gap_us}, ng={w_nblock_gap_us}")
                 cases.append({
                     "pool_map": pm, "ng": ng, "nw": nw, "ns": ns, "gmm_opt": opt,
-                    "profile_modes": pmod, "w_mode": w_mode, "gmm_tile": gmm_tile,
+                    "profile_modes": pmod, "w_mode": w_mode, "w_l2_mode": w_l2_mode, "gmm_tile": gmm_tile,
                     "w_slot_gap_us": w_slot_gap_us, "w_nblock_gap_us": w_nblock_gap_us,
                 })
             if not cases:
@@ -222,11 +246,14 @@ def main() -> int:
             ns = int(params.get("ns", 16))
             pmod = str(params.get("profile_modes", "both"))
             w_mode = str(params.get("w_mode", "legacy"))
+            w_l2_mode = str(params.get("w_l2_mode", "default"))
             gmm_tile = str(params.get("gmm_tile", "m128n512"))
             if pmod not in valid_prof_modes:
                 return _fail(f"Invalid profile_modes: {pmod!r}")
             if w_mode not in valid_w_modes:
                 return _fail(f"Invalid w_mode: {w_mode!r}")
+            if w_l2_mode not in valid_w_l2_modes:
+                return _fail(f"Invalid w_l2_mode: {w_l2_mode!r}")
             if gmm_tile not in valid_gmm_tiles:
                 return _fail(f"Invalid gmm_tile: {gmm_tile!r}")
             if not (0 <= ng <= 32 and 0 <= nw <= 32 and 0 <= ns <= 16 and (ng + nw + ns) > 0):
@@ -235,7 +262,7 @@ def main() -> int:
                 for opt in gmm_opts:
                     cases.append({
                         "pool_map": pm, "ng": ng, "nw": nw, "ns": ns, "gmm_opt": opt,
-                        "profile_modes": pmod, "w_mode": w_mode, "gmm_tile": gmm_tile,
+                        "profile_modes": pmod, "w_mode": w_mode, "w_l2_mode": w_l2_mode, "gmm_tile": gmm_tile,
                         "w_slot_gap_us": 0, "w_nblock_gap_us": 0,
                     })
         report_tag = mw.validate_safe_token(str(params.get("report_tag", "wgs_ep64")), "report tag")
@@ -370,15 +397,7 @@ for f in wgs_ep64_bench.o wgs_ep64_profiled.o wgs_ep64_host; do
   mv -f "$BIN/$f.tmp.$$" "$BIN/$f"
 done
 
-IDLE_DEV="NONE"
-NPU_OUT="$(npu-smi info 2>&1 | tr -d '\\r')"
-for d in 0 1 2 3 4 5 6 7; do
-  if grep -Fq "No running processes found in NPU $d" <<< "$NPU_OUT"; then
-    IDLE_DEV="$d"
-    break
-  fi
-done
-echo "__WGS_BUILD_OK__ $IDLE_DEV"
+echo "__WGS_BUILD_OK__"
 """
         bproc = subprocess.run(
             [ssh_bin, *mw.entry_ssh_base_opts(key_file, entry["port"]), f"{entry['user']}@{entry['host']}", "bash -s"],
@@ -388,57 +407,46 @@ echo "__WGS_BUILD_OK__ $IDLE_DEV"
         )
         b_out = bproc.stdout.decode("utf-8", errors="replace")
         b_err = bproc.stderr.decode("utf-8", errors="replace")
-        build_markers = [ln for ln in b_out.splitlines() if ln.startswith("__WGS_BUILD_OK__ ")]
-        if bproc.returncode != 0 or not build_markers:
+        if bproc.returncode != 0 or "__WGS_BUILD_OK__" not in b_out:
             return _fail(f"Remote build failed (rc={bproc.returncode}).\nSTDERR:\n{b_err}\nSTDOUT:\n{b_out[-1200:]}")
-        w0_dev = build_markers[-1].split(None, 1)[1].strip()
 
-        # Step C2: target worker & idle NPU selection (failover across all discovered workers)
-        target_worker = None
-        target_dev = None
-        target_ssh = None
-        if w0_dev != "NONE" and w0_dev.isdigit():
-            target_worker = "worker-0"
-            target_dev = w0_dev
-            target_ssh = None
-        else:
-            scan_parsed = dict(parsed)
-            scan_parsed.setdefault("workers", [])
-            idle_probe_cmd = (
-                'NPU_OUT="$(npu-smi info 2>&1 | tr -d "\\r")"; '
-                'DEVS=""; '
-                'for d in 0 1 2 3 4 5 6 7; do '
-                'if printf "%s\\n" "$NPU_OUT" | grep -Fq "No running processes found in NPU $d"; then DEVS="$DEVS $d"; fi; '
-                'done; '
-                'echo "__IDLE_DEVS__$DEVS"'
-            )
-            scan_res = mw.run_remote(
-                scan_parsed, key_file, (30000, 30250), 31000,
-                exec_cmd=idle_probe_cmd, selected_workers=None, timeout=60,
-            )
-            worker_summaries = []
-            for winfo in scan_res.get("workers", []):
-                wname = str(winfo.get("name", "?"))
-                wok = bool(winfo.get("ok"))
-                wrc = winfo.get("exit_code")
-                idle_devs: list[str] = []
-                for ln in str(winfo.get("stdout", "")).splitlines():
-                    if ln.startswith("__IDLE_DEVS__"):
-                        idle_devs = [tok for tok in ln.removeprefix("__IDLE_DEVS__").split() if tok.isdigit()]
-                worker_summaries.append(f"{wname}: ok={wok} rc={wrc} idle={idle_devs}")
-                if target_worker is None and wok and idle_devs and winfo.get("ssh_target") and winfo.get("ssh_port"):
-                    target_worker = wname
-                    target_dev = idle_devs[0]
-                    if wname != "worker-0":
-                        target_ssh = (str(winfo["ssh_target"]), int(winfo["ssh_port"]))
-            if target_worker is None or target_dev is None:
-                return _fail("ERROR: No idle NPU found across workers:\n" + "\n".join(worker_summaries))
+        # Step C2: target worker & idle NPU selection (prefer 8/8 idle worker, lowest index)
+        scan_parsed = dict(parsed)
+        scan_parsed.setdefault("workers", [])
+        idle_b64 = base64.b64encode(IDLE_PROBE_SRC.encode("utf-8")).decode("ascii")
+        idle_cmd = f"python3 -c \"import base64; exec(base64.b64decode('{idle_b64}').decode())\""
+        scan_res = mw.run_remote(
+            scan_parsed, key_file, (30000, 30250), 31000,
+            exec_cmd=idle_cmd, selected_workers=None, timeout=90,
+        )
+        candidates = []
+        worker_summaries = []
+        for winfo in scan_res.get("workers", []):
+            wname = str(winfo.get("name", "?"))
+            wok = bool(winfo.get("ok"))
+            wrc = winfo.get("exit_code")
+            idle_devs: list[int] = []
+            busy_devs: list[int] = []
+            for ln in str(winfo.get("stdout", "")).splitlines():
+                if ln.startswith("__IDLE_JSON__"):
+                    d = json.loads(ln.removeprefix("__IDLE_JSON__"))
+                    busy_devs = [int(x) for x in d.get("busy", [])]
+                    idle_devs = [int(x) for x in d.get("idle", [])]
+            worker_summaries.append(f"{wname}: ok={wok} rc={wrc} idle={idle_devs} busy={busy_devs}")
+            if wok and idle_devs and winfo.get("ssh_target") and winfo.get("ssh_port"):
+                idx_num = int(wname.split("-")[1]) if "-" in wname and wname.split("-")[1].isdigit() else 999
+                candidates.append((-len(idle_devs), idx_num, wname, str(idle_devs[0]), str(winfo["ssh_target"]), int(winfo["ssh_port"])))
+        if not candidates:
+            return _fail("ERROR: No idle NPU found across workers:\n" + "\n".join(worker_summaries))
+        candidates.sort()
+        _, _, target_worker, target_dev, t_host, t_port = candidates[0]
+        target_ssh = None if target_worker == "worker-0" else (t_host, t_port)
 
         # Step C3: execute all cases on target_worker and collect report
         case_cmds = []
         for idx, c in enumerate(cases):
             tag = (
-                f"{c['pool_map']}_{c['w_mode']}_{c['gmm_tile']}_g{c['ng']}w{c['nw']}s{c['ns']}"
+                f"{c['pool_map']}_{c['w_mode']}_{c['w_l2_mode']}_{c['gmm_tile']}_g{c['ng']}w{c['nw']}s{c['ns']}"
                 f"_opt{c['gmm_opt']}_sg{c['w_slot_gap_us']}_ng{c['w_nblock_gap_us']}"
             )
             case_cmds.append(
@@ -450,7 +458,7 @@ echo "__WGS_BUILD_OK__ $IDLE_DEV"
                 f'  --tokens 1024 --experts 384 --ranks 64 --topk 6 --shared 1 \\\n'
                 f'  --hidden 5120 --intermediate 2304 --block-slots 76 \\\n'
                 f'  --ng {c["ng"]} --nw {c["nw"]} --ns {c["ns"]} \\\n'
-                f'  --pool-map {shlex.quote(c["pool_map"])} --w-mode {shlex.quote(c["w_mode"])} --gmm-tile {shlex.quote(c["gmm_tile"])} --gmm-opt {c["gmm_opt"]} \\\n'
+                f'  --pool-map {shlex.quote(c["pool_map"])} --w-mode {shlex.quote(c["w_mode"])} --w-l2-mode {shlex.quote(c["w_l2_mode"])} --gmm-tile {shlex.quote(c["gmm_tile"])} --gmm-opt {c["gmm_opt"]} \\\n'
                 f'  --w-slot-gap-us {c["w_slot_gap_us"]} --w-nblock-gap-us {c["w_nblock_gap_us"]} \\\n'
                 f'  --profile-modes {shlex.quote(c["profile_modes"])} \\\n'
                 f'  --warmup 10 --iters 30 --verify 1 \\\n'
@@ -475,11 +483,7 @@ export ASCEND_CACHE_PATH="$LOCAL/jit_cache"
 export PYTHONPYCACHEPREFIX="$LOCAL/pycache"
 source /usr/local/Ascend/cann/set_env.sh >/dev/null 2>&1
 
-NPU_OUT="$(npu-smi info 2>&1 | tr -d '\\r')"
-if ! grep -Fq "No running processes found in NPU $TARGET_DEV" <<< "$NPU_OUT"; then
-  echo "ERROR: Selected NPU $TARGET_DEV on $TARGET_WORKER is no longer idle" >&2
-  exit 1
-fi
+python3 -c "import base64, json, sys; exec(base64.b64decode('{idle_b64}').decode())" | python3 -c "import json, sys; dev=int(sys.argv[1]); lines=[ln for ln in sys.stdin if ln.startswith('__IDLE_JSON__')]; d=json.loads(lines[-1].removeprefix('__IDLE_JSON__')) if lines else {{}}; ids=d.get('ids', []); busy=d.get('busy', []); sys.exit(0 if (dev in ids and dev not in busy) else f'ERROR: Selected NPU {{dev}} is no longer idle: {{d}}')" "$TARGET_DEV"
 
 REPORT="$RESULTS/{report_tag}_{short_sha}_report.txt"
 : > "$REPORT"
@@ -508,7 +512,7 @@ echo "__WGS_END__"
             [ssh_bin, *mw.entry_ssh_base_opts(key_file, entry["port"]), f"{entry['user']}@{entry['host']}", remote_cmd],
             input=run_bash.encode("utf-8"),
             capture_output=True,
-            timeout=500,
+            timeout=700,
         )
         stdout_txt = proc.stdout.decode("utf-8", errors="replace")
         stderr_txt = proc.stderr.decode("utf-8", errors="replace")
