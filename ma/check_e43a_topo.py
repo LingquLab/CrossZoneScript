@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Read-only inspection of exact super_pod_id / L0 / L1 / physical host mapping for all 16 workers of e43a18c5."""
+"""Compact (<2KB) read-only inspection of superpod/L0/L1 topology for all 16 workers of e43a18c5."""
 import base64, json, sys
 from pathlib import Path
 
@@ -8,26 +8,25 @@ sys.path.insert(0, str(HERE))
 import modelarts_workers as mw
 
 PY = """
-import json, os, subprocess
-out = {}
-if os.path.isfile("/user/config/jobstart_hccl.json"):
-    d = json.load(open("/user/config/jobstart_hccl.json"))
-    rl = d.get("rank_list") or []
-    seen = {}
-    for item in rl:
-        key = item.get("server_id") or item.get("host_ip") or item.get("container_ip") or str(item.get("rank_id"))
-        if key not in seen:
-            seen[key] = {k: item.get(k) for k in sorted(item.keys()) if k not in ("device_id", "device_ip", "rank_id", "super_device_id")}
-    out["hccl_rank_keys"] = sorted(rl[0].keys()) if rl else []
-    out["hccl_servers_cnt"] = len(seen)
-    out["hccl_servers"] = list(seen.values())[:16]
-for p in ("/etc/hccl_rootinfo.json",):
-    ri = json.load(open(p))
-    out["ri_keys"] = sorted(ri.keys())
-    out["ri_r0_keys"] = sorted((ri.get("rank_list") or [{}])[0].keys())
-env_sub = {k: v for k, v in sorted(os.environ.items()) if any(t in k.upper() for t in ("POD", "NODE", "SUPER", "TOPO", "HOST", "RANK", "MA_"))}
-out["env"] = env_sub
-print("__TOPO__" + json.dumps(out, ensure_ascii=False))
+import json, os
+d = json.load(open("/user/config/jobstart_hccl.json"))
+rl = d.get("rank_list") or []
+print("HCCL_KEYS=" + json.dumps(sorted(rl[0].keys()) if rl else []))
+seen = []
+got = set()
+for item in rl:
+    k = item.get("server_id") or item.get("host_ip") or item.get("container_ip")
+    if k in got:
+        continue
+    got.add(k)
+    row = {f: item.get(f) for f in ("server_id", "host_ip", "container_ip", "super_pod_id", "pod_id", "chassis_id", "rack_id", "node_name", "host_name") if f in item}
+    lvs = {}
+    for lv in (item.get("level_list") or []):
+        lvs[str(lv.get("net_layer"))] = str(lv.get("net_instance_id", ""))[:12]
+    row["lvs"] = lvs
+    seen.append(row)
+for i, r in enumerate(seen):
+    print(f"S{i}=" + json.dumps(r, ensure_ascii=False))
 """
 
 
@@ -40,13 +39,12 @@ def main():
     res = mw.run_remote(
         parsed=parsed, key_file=key_file, port_range=port_range, fallback_end=31000,
         exec_cmd=f"python3 -c 'import base64; exec(base64.b64decode(\"{b64}\").decode())'",
-        selected_workers=["worker-0", "worker-4", "worker-8", "worker-12"], timeout=45,
+        selected_workers=["worker-0"], timeout=30,
     )
-    for w in (res.get("workers") or []):
-        for ln in (w.get("stdout") or "").splitlines():
-            if "__TOPO__" in ln:
-                print(f"=== {w['name']} ===")
-                print(ln.split("__TOPO__", 1)[1])
+    out = (res.get("workers") or [{}])[0].get("stdout") or ""
+    for ln in out.splitlines():
+        if ln.startswith("HCCL_KEYS=") or ln.startswith("S"):
+            print(ln)
 
 
 if __name__ == "__main__":
