@@ -356,12 +356,12 @@ def _probe_job(ssh_base, py_bin, l1_prefix, exp_ver, want_rank_entries, want_env
 def _run_remote_node(ssh_base, is_local_w0, host, script, timeout):
     hop = f"ssh -F none -T -i /root/.ssh/id_rsa -p 2222 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o BatchMode=yes -o ConnectTimeout=10 -o LogLevel=ERROR root@{host} 'bash -s'"
     cmd = ssh_base + (["bash -s"] if is_local_w0 else [hop])
-    proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, creationflags=NO_WIN)
-    proc.stdin.write(script)
+    proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=NO_WIN)
+    proc.stdin.write(script.replace("\r\n", "\n").encode("utf-8"))
     proc.stdin.close()
     t0 = time.monotonic()
     try:
-        so, se = proc.communicate(timeout=timeout)
+        so_b, se_b = proc.communicate(timeout=timeout)
     except subprocess.TimeoutExpired:
         proc.kill()
         try:
@@ -369,14 +369,16 @@ def _run_remote_node(ssh_base, is_local_w0, host, script, timeout):
         except Exception:
             pass
         return 124, round(time.monotonic() - t0, 2), "timeout"
-    m = re.search(r"__NODE_RC=(\d+)", so or "")
+    so = (so_b or b"").decode("utf-8", "replace").replace("\r", "")
+    se = (se_b or b"").decode("utf-8", "replace").replace("\r", "")
+    m = re.search(r"__NODE_RC=(\d+)", so)
     rc = int(m.group(1)) if m else (proc.returncode if proc.returncode is not None else -1)
     tail = ""
     if rc != 0:
-        if "__TAIL_B\n" in (so or "") and "__TAIL_E" in (so or ""):
-            tail = (so or "").split("__TAIL_B\n", 1)[1].split("__TAIL_E", 1)[0].strip()[-400:]
+        if "__TAIL_B\n" in so and "__TAIL_E" in so:
+            tail = so.split("__TAIL_B\n", 1)[1].split("__TAIL_E", 1)[0].strip()[-400:]
         else:
-            tail = (se or "")[-250:]
+            tail = se[-250:]
     return rc, round(time.monotonic() - t0, 2), tail
 
 
@@ -527,8 +529,8 @@ def main() -> int:
                     f"Path({trig_out_file!r}).write_text(json.dumps(evs), encoding='utf-8')\n"
                 )
                 tp_cmd = ssh_a + [f"{py_bin} -B -"]
-                trig_proc = subprocess.Popen(tp_cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, creationflags=NO_WIN)
-                trig_proc.stdin.write(watch_py)
+                trig_proc = subprocess.Popen(tp_cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=NO_WIN)
+                trig_proc.stdin.write(watch_py.replace("\r\n", "\n").encode("utf-8"))
                 trig_proc.stdin.close()
 
             def build_script(nr):
