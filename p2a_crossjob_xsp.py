@@ -371,7 +371,13 @@ def _run_remote_node(ssh_base, is_local_w0, host, script, timeout):
         return 124, round(time.monotonic() - t0, 2), "timeout"
     m = re.search(r"__NODE_RC=(\d+)", so or "")
     rc = int(m.group(1)) if m else (proc.returncode if proc.returncode is not None else -1)
-    return rc, round(time.monotonic() - t0, 2), (se or "")[-250:] if rc != 0 else ""
+    tail = ""
+    if rc != 0:
+        if "__TAIL_B\n" in (so or "") and "__TAIL_E" in (so or ""):
+            tail = (so or "").split("__TAIL_B\n", 1)[1].split("__TAIL_E", 1)[0].strip()[-400:]
+        else:
+            tail = (se or "")[-250:]
+    return rc, round(time.monotonic() - t0, 2), tail
 
 
 def main() -> int:
@@ -527,6 +533,7 @@ def main() -> int:
 
             def build_script(nr):
                 lf = f"{ldir}/node{nr}.log"
+                lf_loc = f"{cfg['local_tmp_root']}/run_{tag}_n{nr}.log"
                 plog = f"{cfg['local_tmp_root']}/plog/{tag}_n{nr}"
                 pc = f"{cfg['local_tmp_root']}/pycache/{tag}_n{nr}"
                 unset_ks = list(ENV_UNSET) + ([] if en else ["LD_PRELOAD"])
@@ -551,7 +558,8 @@ def main() -> int:
                 if mode == "gloo":
                     lp = f"{cfg['local_tmp_root']}/run_gloo_xsp_{tag}_n{nr}.py"
                     lines.append(f"{py_bin} -B -c \"import base64; open({lp!r},'wb').write(base64.b64decode({gloo_b64!r}))\"")
-                    lines.append(f"{py_dir}/torchrun --nnodes={len(all_nodes)} --nproc_per_node=8 --node_rank={nr} --master_addr={master_addr} --master_port={mport} {shlex.quote(lp)} {shlex.quote(cdir)} >{shlex.quote(lf)} 2>&1")
+                    lines.append(f"rm -f {shlex.quote(lf_loc)}")
+                    lines.append(f"timeout -k 5 150 {py_dir}/torchrun --nnodes={len(all_nodes)} --nproc_per_node=8 --node_rank={nr} --master_addr={master_addr} --master_port={mport} {shlex.quote(lp)} {shlex.quote(cdir)} >{shlex.quote(lf_loc)} 2>&1")
                 else:
                     lp = f"{cfg['local_tmp_root']}/launch_omni_xsp_{tag}_n{nr}.py"
                     eargs = list(pargs) + ["--train-iters", str(iters), "--seed", "42", "--log-interval", "1"]
@@ -587,9 +595,16 @@ def main() -> int:
                         "sys.argv = ['PanGu.entrypoints.pretrain_omni'] + sys.argv[1:]",
                         "runpy.run_module('PanGu.entrypoints.pretrain_omni', run_name='__main__')",
                         "EOF_TXR_L",
+                        f"rm -f {shlex.quote(lf_loc)}",
                         f"{py_dir}/torchrun --nnodes={len(all_nodes)} --nproc_per_node=8 --node_rank={nr} --master_addr={master_addr} --master_port={mport} {shlex.quote(lp)} {' '.join(shlex.quote(str(x)) for x in eargs)} >{shlex.quote(lf)} 2>&1",
                     ]
-                lines += ["RC=$?", 'echo "__NODE_RC=$RC"', "exit $RC"]
+                lines += [
+                    "RC=$?",
+                    f"if [ -f {shlex.quote(lf_loc)} ]; then cp -f {shlex.quote(lf_loc)} {shlex.quote(lf)} 2>/dev/null || true; fi",
+                    f"if [ \"$RC\" -ne 0 ]; then echo '__TAIL_B'; tail -c 800 {shlex.quote(lf)} 2>/dev/null || true; echo ''; echo '__TAIL_E'; fi",
+                    'echo "__NODE_RC=$RC"',
+                    "exit $RC",
+                ]
                 return "\n".join(lines) + "\n"
 
             t0 = time.monotonic()
@@ -650,6 +665,7 @@ def main() -> int:
                 "tag": tag, "enable_tilexr": en, "iters": iters, "step_every": ev,
                 "master_port": mport, "all_ok": all_ok, "wall_s": wall_s,
                 "node_rcs": {k: v["rc"] for k, v in sorted(node_res.items(), key=lambda kv: int(kv[0]))},
+                "node_errs": {k: v["err"] for k, v in sorted(node_res.items(), key=lambda kv: int(kv[0])) if v.get("err")},
                 "env0": lp_info.get("env0", []),
                 "loss_count": lp_info.get("loss_count", 0),
                 "times_all": lp_info.get("all"),
