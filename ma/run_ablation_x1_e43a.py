@@ -340,8 +340,11 @@ def main() -> int:
         d["err"] = last_err
         return d
 
-    FIRST8_PREF = [f"worker-{i}" for i in range(0, 8)]
-    LAST8_PREF  = [f"worker-{i}" for i in range(8, 16)]
+    # Verified 2-supernode split on e43a18c5 (matches 08e534e0 physical supernodes):
+    #   Supernode A (32P): worker-8..11  (12.16.37.33, 12.16.61.118, 12.16.52.184, 12.16.6.188)
+    #   Supernode B (32P): worker-12..15 (12.16.53.112, 12.16.41.205, 12.16.38.48, 12.16.57.183)
+    FIRST8_PREF = ["worker-8", "worker-9", "worker-10", "worker-11"]
+    LAST8_PREF  = ["worker-12", "worker-13", "worker-14", "worker-15"]
 
     def pick_4plus4(node_list: list[dict]) -> tuple[list[dict], list[dict]]:
         bm = {n["name"]: n for n in node_list}
