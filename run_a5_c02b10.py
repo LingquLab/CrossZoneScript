@@ -41,6 +41,7 @@ def main() -> int:
     parser.add_argument("--tag", default="env2_950dt")
     parser.add_argument("--device", type=int, default=1)
     parser.add_argument("--trials", type=int, default=7)
+    parser.add_argument("--steps", default="0,1,2,3,4,5")
     parser.add_argument("--args-file", default=None)
     args, _ = parser.parse_known_args()
     if args.args_file and pathlib.Path(args.args_file).is_file():
@@ -77,7 +78,7 @@ source /usr/local/Ascend/ascend-toolkit/set_env.sh
 export ASCEND_HOME_PATH="${{ASCEND_HOME_PATH:-/usr/local/Ascend/ascend-toolkit/latest}}"
 cd '{remote_dir}/ascend_a5_mem_microbench'
 chmod +x build.sh run_suite.py run_full_all.sh
-./run_full_all.sh --tag '{args.tag}' --device {args.device} --trials {args.trials} --dg-inc '{remote_dir}/deep_gemm_inc'
+./run_full_all.sh --tag '{args.tag}' --device {args.device} --trials {args.trials} --steps '{args.steps}' --dg-inc '{remote_dir}/deep_gemm_inc'
 OUT_DIR=$(ls -dt results/{args.tag}_* | head -n 1)
 echo "=== OUT_DIR=$OUT_DIR ==="
 echo "=== FAILED_LOGS ==="
@@ -87,9 +88,6 @@ for f in "$OUT_DIR"/step_*/stderr.log; do
         tail -n 15 "$f"
     fi
 done
-echo "=== FULL_ALL_MD_BEGIN ==="
-cat "$OUT_DIR/full_all.md"
-echo "=== FULL_ALL_MD_END ==="
 """
 
     remote_script = f"""set -euo pipefail
@@ -128,16 +126,14 @@ docker cp '{args.container}:{remote_dir}/ascend_a5_mem_microbench/results' '{rem
         print(msg, file=sys.stderr)
         return r.returncode
 
-    # Return summary + full_all.md (bounded to <= 58 KB for direct mode)
-    md_path = out_dir / "full_all.md"
-    md_text = clean(md_path.read_text(encoding="utf-8", errors="ignore")) if md_path.is_file() else ""
+    # Return summary + full_all.csv (keep <= 24 KB to stay well below Hub HTTP 403 limit)
+    csv_path = out_dir / "full_all.csv"
+    csv_text = clean(csv_path.read_text(encoding="utf-8", errors="ignore")) if csv_path.is_file() else ""
     summary_lines = [ln for ln in so.splitlines() if any(k in ln for k in ("DONE!", "Env Meta", "Full CSV", "Full MD", "Passed", "Failed", "[OK]", "[WARN]", "=== OUT_DIR="))]
     header = "\n".join(summary_lines)
-    combined = header + "\n\n" + md_text
-    enc = combined.encode("utf-8")
-    if len(enc) > 58000:
-        # Print header + size info + first 55KB of full_all.md; rest can be fetched via read-only EXEC
-        combined = header + f"\n[FULL_MD_BYTES={len(md_text.encode('utf-8'))} SAVED_AT={md_path}]\n\n" + enc[:55000].decode("utf-8", "ignore") + "\n...[TRUNCATED]..."
+    combined = header + f"\n[CSV_BYTES={len(csv_text.encode('utf-8'))} LINES={len(csv_text.splitlines())}]\n=== CSV_BEGIN ===\n" + csv_text + "\n=== CSV_END ==="
+    if len(combined.encode("utf-8")) > 24000:
+        combined = header + f"\n[CSV_BYTES={len(csv_text.encode('utf-8'))} LINES={len(csv_text.splitlines())} SAVED_AT={csv_path}]"
     print(combined)
     return 0
 
