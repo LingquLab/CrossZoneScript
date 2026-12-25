@@ -37,6 +37,7 @@ def make_tar_bytes(repo_root: pathlib.Path) -> bytes:
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--host", default="141.61.55.78")
+    parser.add_argument("--container", default="a5_mm_26.3.0.B030")
     parser.add_argument("--tag", default="env2_950dt")
     parser.add_argument("--device", type=int, default=1)
     parser.add_argument("--trials", type=int, default=7)
@@ -71,22 +72,9 @@ def main() -> int:
         print(f"UPLOAD_FAILED rc={r.returncode}\nSTDERR:\n{se[-1500:]}\nSTDOUT:\n{so[-1000:]}", file=sys.stderr)
         return r.returncode or 1
 
-    remote_script = f"""set -euo pipefail
-SET_ENV=""
-for cand in /usr/local/Ascend/cann-9.2.2/set_env.sh /usr/local/Ascend/cann/set_env.sh /usr/local/Ascend/ascend-toolkit/set_env.sh /usr/local/Ascend/cann-*/set_env.sh; do
-    if [ -f "$cand" ]; then
-        SET_ENV="$cand"
-        break
-    fi
-done
-if [ -z "$SET_ENV" ]; then
-    echo "ERROR: set_env.sh not found under /usr/local/Ascend" >&2
-    ls -la /usr/local/Ascend /usr/local/Ascend/cann* /usr/local/Ascend/ascend-toolkit* 2>&1 >&2 || true
-    docker ps --format '{{{{.Names}}}} {{{{.Image}}}} {{{{.Status}}}}' 2>&1 >&2 || true
-    exit 2
-fi
-echo "Using SET_ENV=$SET_ENV"
-source "$SET_ENV"
+    inner_script = f"""set -euo pipefail
+source /usr/local/Ascend/ascend-toolkit/set_env.sh
+export ASCEND_HOME_PATH="${{ASCEND_HOME_PATH:-/usr/local/Ascend/ascend-toolkit/latest}}"
 cd '{remote_dir}/ascend_a5_mem_microbench'
 chmod +x build.sh run_suite.py run_full_all.sh
 ./run_full_all.sh --tag '{args.tag}' --device {args.device} --trials {args.trials} --dg-inc '{remote_dir}/deep_gemm_inc'
@@ -102,6 +90,17 @@ done
 echo "=== FULL_ALL_MD_BEGIN ==="
 cat "$OUT_DIR/full_all.md"
 echo "=== FULL_ALL_MD_END ==="
+"""
+
+    remote_script = f"""set -euo pipefail
+docker exec '{args.container}' rm -rf '{remote_dir}'
+docker cp '{remote_dir}' '{args.container}:{remote_dir}'
+cat <<'INNER_EOF' > '{remote_dir}/_run_inner.sh'
+{inner_script}
+INNER_EOF
+docker cp '{remote_dir}/_run_inner.sh' '{args.container}:{remote_dir}/_run_inner.sh'
+docker exec '{args.container}' bash '{remote_dir}/_run_inner.sh'
+docker cp '{args.container}:{remote_dir}/ascend_a5_mem_microbench/results' '{remote_dir}/ascend_a5_mem_microbench/' || true
 """
 
     r = subprocess.run(ssh_base + ["bash -s"], input=remote_script.encode("utf-8"), capture_output=True, timeout=600)
