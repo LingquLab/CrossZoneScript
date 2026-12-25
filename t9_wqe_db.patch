@@ -1,0 +1,3213 @@
+diff --git a/src/comm/udma/tilexr_udma_root_info.cpp b/src/comm/udma/tilexr_udma_root_info.cpp
+index f167d85..ec6905e 100644
+--- a/src/comm/udma/tilexr_udma_root_info.cpp
++++ b/src/comm/udma/tilexr_udma_root_info.cpp
+@@ -522,6 +522,11 @@ bool ParseUDMARootInfoJson(const std::string& json, UDMARootInfo& rootInfo, std:
+         CollectObjectsWithMember(*rankObject, "addr", addressObjects);
+         uint32_t eidIndex = 0;
+         for (const JsonValue* addressObject : addressObjects) {
++            const JsonValue* addrType = FindMember(*addressObject, "addr_type");
++            if (addrType != nullptr && addrType->type == JsonType::STRING &&
++                addrType->stringValue != "EID") {
++                continue;
++            }
+             const JsonValue* address = FindMember(*addressObject, "addr");
+             const JsonValue* portsValue = FindMember(*addressObject, "ports");
+             std::vector<std::string> ports;
+diff --git a/src/ep/combine_ht/common/combine_ht.h b/src/ep/combine_ht/common/combine_ht.h
+index 8956e2a..d430995 100644
+--- a/src/ep/combine_ht/common/combine_ht.h
++++ b/src/ep/combine_ht/common/combine_ht.h
+@@ -82,6 +82,7 @@ struct PipelineArgs {
+     uint32_t localQpBase, localQpStride, finalBlocks, finalPipeline;
+     uint64_t fmReturnRanges;
+     uint64_t interGatherRows, interGatherTasks, interGatherRanges;
++    uint32_t reuseInterleave, interVisitRows, reuseReducerOverlap, interWqeDoubleBuf;
+ };
+ static_assert(offsetof(PipelineArgs, send) == sizeof(KernelArgs), "HT pipeline ABI");
+ struct PipelineFenceArgs {
+diff --git a/src/ep/combine_ht/common/final_reduce_schedule.h b/src/ep/combine_ht/common/final_reduce_schedule.h
+index 84bfd8c..f5d452c 100644
+--- a/src/ep/combine_ht/common/final_reduce_schedule.h
++++ b/src/ep/combine_ht/common/final_reduce_schedule.h
+@@ -19,6 +19,7 @@ HT_REDUCE_INLINE uint32_t ReduceChunks(const SendConfig &c, uint32_t block, uint
+     uint64_t idle = 0;
+     while (remaining) {
+         bool advanced = false;
++        uint32_t unreadyPolls = 0;
+         for (uint32_t chunk = 0; chunk < c.chunks; ++chunk) {
+             if (worker.Completed(chunk)) {
+                 continue;
+@@ -29,6 +30,9 @@ HT_REDUCE_INLINE uint32_t ReduceChunks(const SendConfig &c, uint32_t block, uint
+             const uint32_t end = first + uint64_t(tokens) * (block + 1) / blocks;
+             if (begin < end) {
+                 if (!worker.PollChunk(chunk)) {
++                    if (++unreadyPolls == 2U) {
++                        break;
++                    }
+                     continue;
+                 }
+                 const uint32_t result = worker.ReduceTokens(begin, end);
+diff --git a/src/ep/combine_ht/common/inter_server_send_types.h b/src/ep/combine_ht/common/inter_server_send_types.h
+index ed076b5..b48600e 100644
+--- a/src/ep/combine_ht/common/inter_server_send_types.h
++++ b/src/ep/combine_ht/common/inter_server_send_types.h
+@@ -52,8 +52,9 @@ constexpr uint32_t kMaxFirstSplits = 4;
+ constexpr uint32_t kServerCount = kWorld / kRanksPerServer;
+ 
+ constexpr uint32_t kInterSendUbBytes = 192 * 1024;
+-constexpr uint32_t kInterSendBatchRows = 32;
++constexpr uint32_t kInterSendBatchRows = 64;
+ constexpr uint32_t kInterSendForwardPageRows = 16;
++constexpr uint32_t kInterSendPeerHeaderCacheLimit = 16;
+ constexpr uint32_t kInterSendUbBlockBytes = 32;
+ constexpr uint32_t kInterSendWqeBytes = 64;
+ constexpr uint32_t kInterSendDescriptorWords = 2;
+@@ -129,17 +130,26 @@ HT_ABI_INLINE uint32_t InterSendChannels(const SendConfig &c)
+ {
+     return c.peerSlots * TotalJetties(c);
+ }
++HT_ABI_INLINE uint32_t InterSendForwardCacheSlots(const SendConfig &c)
++{
++    return c.peerSlots <= 4U ? 8U : c.peerSlots;
++}
++HT_ABI_INLINE uint32_t InterSendForwardPageRows(const SendConfig &c)
++{
++    return c.peerSlots <= 4U ? 64U : (c.peerSlots <= 16U ? 32U : kInterSendForwardPageRows);
++}
+ HT_ABI_INLINE uint64_t InterSendFixedUbBytes(const SendConfig &c)
+ {
+     return kInterSendReadyScratchBytes + 3 * uint64_t(kSlotBytes) +
+         (c.hasInterGather ? kInterGatherControlBytes : 0U) +
+         Align512(ScheduleWords(c.world) * sizeof(uint32_t)) +
+-        uint64_t(c.peerSlots) * kInterSendForwardPageRows * kInterSendUbBlockBytes +
+-        uint64_t(InterSendChannels(c)) * kInterSendWqeBytes +
++        uint64_t(InterSendForwardCacheSlots(c)) * InterSendForwardPageRows(c) * kInterSendUbBlockBytes +
++        uint64_t(InterSendChannels(c)) * 3U * kInterSendWqeBytes +
++        uint64_t(kInterSendPeerHeaderCacheLimit) * TotalJetties(c) * kInterSendWqeBytes +
+         Align512(uint64_t(InterSendChannels(c)) * kInterSendQueueWords * sizeof(uint32_t));
+ }
+ constexpr uint64_t kInterSendBatchRowBytes =
+-    kInterSendWqeBytes + kInterSendDescriptorWords * sizeof(uint64_t);
++    2U * kInterSendWqeBytes + kInterSendDescriptorWords * sizeof(uint64_t);
+ HT_ABI_INLINE uint32_t InterSendBatchCapacity(const SendConfig &c)
+ {
+     const uint32_t channels = InterSendChannels(c);
+diff --git a/src/ep/combine_ht/common/queue_state.h b/src/ep/combine_ht/common/queue_state.h
+index 54ab29d..1f1b4c3 100644
+--- a/src/ep/combine_ht/common/queue_state.h
++++ b/src/ep/combine_ht/common/queue_state.h
+@@ -193,20 +193,28 @@ private:
+             const bool available = TryReadCompletion(cqe, previousOwner, completion);
+ #endif
+             if (!available) {
++                if (progressed) {
++                    Update(cqTail, tail, cq, sq);
++                }
+                 ready = false;
+                 return Success;
+             }
+             const uint32_t completedBb =
+                 (completion.entryIdx % sq->depth + sq->depth - tail % sq->depth) % sq->depth + 1U;
+             if (completion.error || completedBb > head - tail) {
++                if (progressed) {
++                    Update(cqTail, tail, cq, sq);
++                }
+                 return TransportError;
+             }
+             tail += completedBb;
+             observer.Completed(peer, qp, tail);
+             ++cqTail;
+-            Update(cqTail, tail, cq, sq);
+             progressed = true;
+         } while (head - tail > outstandingLimit);
++        if (progressed) {
++            Update(cqTail, tail, cq, sq);
++        }
+         ready = true;
+         return Success;
+     }
+diff --git a/src/ep/combine_ht/common/send_schedule.h b/src/ep/combine_ht/common/send_schedule.h
+index aa7dfe3..c66e1bb 100644
+--- a/src/ep/combine_ht/common/send_schedule.h
++++ b/src/ep/combine_ht/common/send_schedule.h
+@@ -152,7 +152,17 @@ HT_INLINE uint32_t SstWriteBytes(uint64_t source, uint64_t target, uint32_t rema
+ 
+ HT_INLINE uint32_t PeerOrdinal(const SendConfig &c, uint32_t owner, uint32_t visit)
+ {
+-    return visit / c.peerSlots * c.ownerCount * c.peerSlots + owner * c.peerSlots + visit % c.peerSlots;
++    const uint32_t remote = ReturnPeers(c);
++    const uint32_t width = c.ownerCount * c.peerSlots;
++    const uint32_t full = remote / width * c.peerSlots;
++    if (visit < full) {
++        return visit / c.peerSlots * width + owner * c.peerSlots + visit % c.peerSlots;
++    }
++    const uint32_t tail = remote % width;
++    const uint32_t tailBase = tail / c.ownerCount;
++    const uint32_t tailRem = tail % c.ownerCount;
++    const uint32_t tailStart = owner * tailBase + (owner < tailRem ? owner : tailRem);
++    return (remote - tail) + tailStart + (visit - full);
+ }
+ HT_INLINE uint32_t PeerCount(const SendConfig &c, uint32_t owner)
+ {
+@@ -160,8 +170,9 @@ HT_INLINE uint32_t PeerCount(const SendConfig &c, uint32_t owner)
+     const uint32_t width = c.ownerCount * c.peerSlots;
+     const uint32_t full = remote / width * c.peerSlots;
+     const uint32_t tail = remote % width;
+-    const uint32_t start = owner * c.peerSlots;
+-    return full + (tail > start ? (tail - start < c.peerSlots ? tail - start : c.peerSlots) : 0);
++    const uint32_t tailBase = tail / c.ownerCount;
++    const uint32_t tailRem = tail % c.ownerCount;
++    return full + tailBase + uint32_t(owner < tailRem);
+ }
+ HT_INLINE uint32_t NaturalPeer(const SendConfig &c, uint32_t ordinal)
+ {
+@@ -187,11 +198,16 @@ HT_INLINE uint32_t SelectJetty(const SendConfig &c, uint32_t ordinal)
+ {
+     const uint32_t p0 = c.portJetties[0], p1 = c.portJetties[1];
+     if (p0 && p1) {
+-        const uint32_t isPort1 = uint32_t(ordinal % kLanePeriod == kLanePeriod - 1U);
+-        const uint32_t portOrdinal = isPort1 ? ordinal / kLanePeriod : ordinal - ordinal / kLanePeriod;
+-        return (isPort1 ? p0 : 0U) + portOrdinal % c.portJetties[isPort1];
++        const uint32_t isPort1 = uint32_t((ordinal & (kLanePeriod - 1U)) == (kLanePeriod - 1U));
++        const uint32_t q = ordinal >> 2U;
++        if (isPort1) {
++            return p0 + (p1 == 1U ? 0U : q % p1);
++        }
++        const uint32_t portOrdinal = ordinal - q;
++        return p0 == 1U ? 0U : portOrdinal % p0;
+     }
+-    return ordinal % TotalJetties(c);
++    const uint32_t total = p0 + p1;
++    return total == 1U ? 0U : ordinal % total;
+ }
+ 
+ HT_INLINE bool ValidReturnRecord(const SendConfig &c, const Range &range, const Record &r,
+@@ -248,6 +264,38 @@ HT_INLINE uint32_t NotifyActive(const SendConfig &c, const PeerSchedule *peers,
+     return Success;
+ }
+ 
++template <class Transport>
++HT_INLINE auto SubmitPeerRowsDispatch(const SendConfig &c, PeerSchedule &peer, uint32_t tokenBegin, uint32_t tokenEnd,
++    Transport &transport, int) -> decltype(transport.SubmitPeerBatch(peer, tokenBegin, tokenEnd))
++{
++    return transport.SubmitPeerBatch(peer, tokenBegin, tokenEnd);
++}
++
++template <class Transport>
++HT_INLINE uint32_t SubmitPeerRowsDispatch(const SendConfig &c, PeerSchedule &peer, uint32_t tokenBegin,
++    uint32_t tokenEnd, Transport &transport, long)
++{
++    return SubmitPeerRows(c, peer, tokenBegin, tokenEnd, transport);
++}
++
++template <class Transport>
++HT_INLINE auto FlushAndNotifyActive(const SendConfig &, const PeerSchedule *, uint32_t active, uint32_t chunk,
++    Transport &transport, int) -> decltype(transport.FlushAndNotifyActivePeers(active, chunk))
++{
++    return transport.FlushAndNotifyActivePeers(active, chunk);
++}
++
++template <class Transport>
++HT_INLINE uint32_t FlushAndNotifyActive(const SendConfig &c, const PeerSchedule *peers, uint32_t active, uint32_t chunk,
++    Transport &transport, long)
++{
++    const uint32_t status = transport.Flush();
++    if (status != Success) {
++        return status;
++    }
++    return NotifyActive(c, peers, active, chunk, transport, 0);
++}
++
+ template <class Transport>
+ HT_INLINE uint32_t StepInterGatherChunk(Transport &, uint32_t, uint32_t, std::false_type)
+ {
+@@ -265,14 +313,12 @@ HT_INLINE uint32_t Submit(const SendConfig &c, uint32_t owner, Transport &transp
+ {
+     const uint32_t count = PeerCount(c, owner);
+     const uint32_t groupOffset = RemoteGroupOffset(c);
+-    PeerSchedule peers[kMaxPeersPerOwner] {};
++    PeerSchedule peers[kMaxPeersPerOwner];
++    uint32_t peerIds[kMaxPeersPerOwner], order[kMaxPeersPerOwner];
+     for (uint32_t visit = 0; visit < count; ++visit) {
+-        peers[visit].peer = transport.PeerAt(PeerOrdinal(c, owner, visit));
+-        peers[visit].validRows = -1;
+-    }
+-    uint32_t peerIds[kMaxPeersPerOwner]{}, order[kMaxPeersPerOwner]{};
+-    for (uint32_t i = 0; i < count; ++i) {
+-        peerIds[i] = peers[i].peer;
++        const uint32_t peer = transport.PeerAt(PeerOrdinal(c, owner, visit));
++        peers[visit] = {peer, 0, {0, 0}, -1};
++        peerIds[visit] = peer;
+     }
+     if (c.rotateStartByChunk > 1 ||
+         !BuildSendVisitOrder(static_cast<SendVisitPolicy>(c.visitPolicy), c.rank, c.world, peerIds, count,
+@@ -287,7 +333,7 @@ HT_INLINE uint32_t Submit(const SendConfig &c, uint32_t owner, Transport &transp
+         for (uint32_t first = 0; first < count; first += c.peerSlots) {
+             const uint32_t active = count - first < c.peerSlots ? count - first : c.peerSlots;
+             uint32_t status = Success;
+-            PeerSchedule selected[kMaxPeersPerOwner]{};
++            PeerSchedule selected[kMaxChannels];
+             for (uint32_t slot = 0; slot < active; ++slot) {
+                 const uint32_t index =
+                     ChunkVisitIndex(order, count, first + slot, chunk, c.rotateStartByChunk != 0);
+@@ -314,8 +360,11 @@ HT_INLINE uint32_t Submit(const SendConfig &c, uint32_t owner, Transport &transp
+                 pending = false;
+                 for (uint32_t slot = 0; slot < active; ++slot) {
+                     auto &peer = selected[slot];
++                    if (peer.range.begin >= peer.range.end) {
++                        continue;
++                    }
+                     transport.SelectPeer(slot, peer.peer, peer.validRows);
+-                    status = SubmitPeerRows(c, peer, tokenBegin, tokenEnd, transport);
++                    status = SubmitPeerRowsDispatch(c, peer, tokenBegin, tokenEnd, transport, 0);
+                     if (status != Success) {
+                         return status;
+                     }
+@@ -327,11 +376,7 @@ HT_INLINE uint32_t Submit(const SendConfig &c, uint32_t owner, Transport &transp
+                     ChunkVisitIndex(order, count, first + slot, chunk, c.rotateStartByChunk != 0);
+                 peers[index] = selected[slot];
+             }
+-            status = transport.Flush();
+-            if (status != Success) {
+-                return status;
+-            }
+-            status = NotifyActive(c, selected, active, chunk, transport, 0);
++            status = FlushAndNotifyActive(c, selected, active, chunk, transport, 0);
+             if (status != Success) {
+                 return status;
+             }
+diff --git a/src/ep/combine_ht/host/combine_ht_pipeline.cpp b/src/ep/combine_ht/host/combine_ht_pipeline.cpp
+index c305ef4..2f79015 100644
+--- a/src/ep/combine_ht/host/combine_ht_pipeline.cpp
++++ b/src/ep/combine_ht/host/combine_ht_pipeline.cpp
+@@ -6,6 +6,7 @@
+ #include "combine_ht.h"
+ #include "ep_combine_ht_launch.h"
+ #include <algorithm>
++#include <cstdlib>
+ #include <tuple>
+ #include <acl/acl_rt.h>
+ #include "final_reduce_types.h"
+@@ -235,6 +236,14 @@ static int RunPipelineWithOptions(const TileXRCombineHTConfig *config,
+     args.localQpStride = 1;
+     args.finalBlocks = blocks;
+     args.finalPipeline = options->final_reduce_pipeline;
++    const auto readEnvU32 = [](const char *name) -> uint32_t {
++        const char *val = std::getenv(name);
++        return (val && *val) ? static_cast<uint32_t>(std::strtoul(val, nullptr, 10)) : 0U;
++    };
++    args.reuseInterleave = readEnvU32("TILEXR_COMBINE_HT_REUSE_INTERLEAVE") ? 1U : 0U;
++    args.interVisitRows = readEnvU32("TILEXR_COMBINE_HT_INTER_VISIT_ROWS");
++    args.reuseReducerOverlap = readEnvU32("TILEXR_COMBINE_HT_REUSE_REDUCER_OVERLAP") ? 1U : 0U;
++    args.interWqeDoubleBuf = readEnvU32("TILEXR_COMBINE_HT_INTER_WQE_DOUBLE_BUF") ? 1U : 0U;
+     if (b->expert_input && b->expert_input != local.input) {
+         const uint32_t rows = b->actual_input_rows ? b->actual_input_rows : config->input_rows;
+         const uint64_t bytes = uint64_t(rows) * config->hidden * layout->element_bytes;
+diff --git a/src/ep/combine_ht/host/inter_server_send_host.cpp b/src/ep/combine_ht/host/inter_server_send_host.cpp
+index 1a1682b..0a3b2cb 100644
+--- a/src/ep/combine_ht/host/inter_server_send_host.cpp
++++ b/src/ep/combine_ht/host/inter_server_send_host.cpp
+@@ -4,6 +4,7 @@
+  * 调用方取得本轮 magic，准备并持有 ready 与 payload，直至 stream 完成。
+  */
+ #include "ep_combine_ht_launch.h"
++#include <cstdlib>
+ #include <tilexr/comm/api.h>
+ #include "inter_server_send_types.h"
+ #include <acl/acl_rt.h>
+@@ -82,10 +83,18 @@ static int LaunchInterServerSend(TileXRCommPtr comm, void *workspace, const int3
+     if (ret) {
+         return ret;
+     }
++    const auto readEnvU32 = [](const char *name) -> uint32_t {
++        const char *val = std::getenv(name);
++        return (val && *val) ? static_cast<uint32_t>(std::strtoul(val, nullptr, 10)) : 0U;
++    };
++    const uint64_t interleaveBit = readEnvU32("TILEXR_COMBINE_HT_REUSE_INTERLEAVE") ? 2ULL : 0ULL;
++    const uint64_t doubleBufBit = readEnvU32("TILEXR_COMBINE_HT_INTER_WQE_DOUBLE_BUF") ? 4ULL : 0ULL;
++    const uint64_t visitRowsField = static_cast<uint64_t>(readEnvU32("TILEXR_COMBINE_HT_INTER_VISIT_ROWS") & 0xFFFFU) << 16U;
++    const uint64_t packedFlags = (detailed ? 1ULL : 0ULL) | interleaveBit | doubleBufBit | visitRowsField;
+     TileXREpHt::ProfiledSendKernelArgs args {{
+         reinterpret_cast<uint64_t>(deviceArgs), reinterpret_cast<uint64_t>(workspace),
+         reinterpret_cast<uint64_t>(forward), reinterpret_cast<uint64_t>(counts), reinterpret_cast<uint64_t>(ranges),
+-        reinterpret_cast<uint64_t>(status), launchConfig}, reinterpret_cast<uint64_t>(profiling), detailed};
++        reinterpret_cast<uint64_t>(status), launchConfig}, reinterpret_cast<uint64_t>(profiling), packedFlags};
+     using TileXREpHt::KernelEntry;
+     return TileXREpHt::LaunchKernel(profiling ? KernelEntry::InterSendProfiled : KernelEntry::InterSend, c.ownerCount, &args,
+         profiling ? sizeof(args) : sizeof(args.send), stream);
+diff --git a/src/ep/combine_ht/kernels/final_reduce_worker.h b/src/ep/combine_ht/kernels/final_reduce_worker.h
+index 2d4d6b7..39b0570 100644
+--- a/src/ep/combine_ht/kernels/final_reduce_worker.h
++++ b/src/ep/combine_ht/kernels/final_reduce_worker.h
+@@ -13,9 +13,12 @@ using namespace AscendC;
+ 
+ namespace TileXREpHt::FinalReduceDevice {
+ constexpr uint32_t kWordsPerBlock = 32 / sizeof(uint64_t);
+-constexpr uint32_t kMaskBatch = 32;
++constexpr uint32_t kMaskBatch = 64;
+ constexpr uint32_t kBankAlignment = 256;
+ constexpr uint32_t kBankMask = 1;
++constexpr uint32_t kInputBanks = 6;
++constexpr uint32_t kPollCacheChunks = 64;
++constexpr event_t kOutputEventBase = EVENT_ID6;
+ 
+ #if !defined(ASCENDC_CPU_DEBUG) && !defined(TILEXR_EP_HT_FINAL_REDUCE_SST_FP32)
+ namespace Reg = AscendC::MicroAPI;
+@@ -48,6 +51,103 @@ __simd_vf__ void AccumulateRow(
+         }
+     }
+ }
++
++template <bool First, bool Last>
++__simd_vf__ void AccumulatePairRows(__ubuf__ bfloat16_t *in0, __ubuf__ bfloat16_t *in1,
++    __ubuf__ float *sum, __ubuf__ bfloat16_t *output, uint32_t hidden)
++{
++    uint32_t remaining = hidden;
++    for (uint32_t offset = 0; offset < hidden; offset += 64) {
++        auto mask = Reg::UpdateMask<float>(remaining);
++        Reg::RegTensor<bfloat16_t> p0, p1;
++        Reg::RegTensor<float> v0, v1, acc;
++        Reg::LoadAlign<bfloat16_t, Reg::LoadDist::DIST_UNPACK_B16>(p0, in0 + offset);
++        Reg::LoadAlign<bfloat16_t, Reg::LoadDist::DIST_UNPACK_B16>(p1, in1 + offset);
++        Reg::Cast<float, bfloat16_t, kToFloat>(v0, p0, mask);
++        Reg::Cast<float, bfloat16_t, kToFloat>(v1, p1, mask);
++        if (First) {
++            Reg::Add(acc, v0, v1, mask);
++        } else {
++            Reg::LoadAlign(acc, sum + offset);
++            Reg::Add(acc, acc, v0, mask);
++            Reg::Add(acc, acc, v1, mask);
++        }
++        if (Last) {
++            Reg::Cast<bfloat16_t, float, kToBf16>(p0, acc, mask);
++            Reg::StoreAlign<bfloat16_t, Reg::StoreDist::DIST_PACK_B32>(output + offset, p0, mask);
++        } else {
++            Reg::StoreAlign(sum + offset, acc, mask);
++        }
++    }
++}
++
++template <bool First, bool Last>
++__simd_vf__ void AccumulateTripleRows(__ubuf__ bfloat16_t *in0, __ubuf__ bfloat16_t *in1,
++    __ubuf__ bfloat16_t *in2, __ubuf__ float *sum, __ubuf__ bfloat16_t *output, uint32_t hidden)
++{
++    uint32_t remaining = hidden;
++    for (uint32_t offset = 0; offset < hidden; offset += 64) {
++        auto mask = Reg::UpdateMask<float>(remaining);
++        Reg::RegTensor<bfloat16_t> p0, p1;
++        Reg::RegTensor<float> v0, v1, acc;
++        Reg::LoadAlign<bfloat16_t, Reg::LoadDist::DIST_UNPACK_B16>(p0, in0 + offset);
++        Reg::LoadAlign<bfloat16_t, Reg::LoadDist::DIST_UNPACK_B16>(p1, in1 + offset);
++        Reg::Cast<float, bfloat16_t, kToFloat>(v0, p0, mask);
++        Reg::Cast<float, bfloat16_t, kToFloat>(v1, p1, mask);
++        if (First) {
++            Reg::Add(acc, v0, v1, mask);
++        } else {
++            Reg::LoadAlign(acc, sum + offset);
++            Reg::Add(acc, acc, v0, mask);
++            Reg::Add(acc, acc, v1, mask);
++        }
++        Reg::LoadAlign<bfloat16_t, Reg::LoadDist::DIST_UNPACK_B16>(p0, in2 + offset);
++        Reg::Cast<float, bfloat16_t, kToFloat>(v0, p0, mask);
++        Reg::Add(acc, acc, v0, mask);
++        if (Last) {
++            Reg::Cast<bfloat16_t, float, kToBf16>(p0, acc, mask);
++            Reg::StoreAlign<bfloat16_t, Reg::StoreDist::DIST_PACK_B32>(output + offset, p0, mask);
++        } else {
++            Reg::StoreAlign(sum + offset, acc, mask);
++        }
++    }
++}
++
++template <bool First, bool Last>
++__simd_vf__ void AccumulateQuadRows(__ubuf__ bfloat16_t *in0, __ubuf__ bfloat16_t *in1,
++    __ubuf__ bfloat16_t *in2, __ubuf__ bfloat16_t *in3, __ubuf__ float *sum, __ubuf__ bfloat16_t *output,
++    uint32_t hidden)
++{
++    uint32_t remaining = hidden;
++    for (uint32_t offset = 0; offset < hidden; offset += 64) {
++        auto mask = Reg::UpdateMask<float>(remaining);
++        Reg::RegTensor<bfloat16_t> p0, p1;
++        Reg::RegTensor<float> v0, v1, acc;
++        Reg::LoadAlign<bfloat16_t, Reg::LoadDist::DIST_UNPACK_B16>(p0, in0 + offset);
++        Reg::LoadAlign<bfloat16_t, Reg::LoadDist::DIST_UNPACK_B16>(p1, in1 + offset);
++        Reg::Cast<float, bfloat16_t, kToFloat>(v0, p0, mask);
++        Reg::Cast<float, bfloat16_t, kToFloat>(v1, p1, mask);
++        if (First) {
++            Reg::Add(acc, v0, v1, mask);
++        } else {
++            Reg::LoadAlign(acc, sum + offset);
++            Reg::Add(acc, acc, v0, mask);
++            Reg::Add(acc, acc, v1, mask);
++        }
++        Reg::LoadAlign<bfloat16_t, Reg::LoadDist::DIST_UNPACK_B16>(p0, in2 + offset);
++        Reg::LoadAlign<bfloat16_t, Reg::LoadDist::DIST_UNPACK_B16>(p1, in3 + offset);
++        Reg::Cast<float, bfloat16_t, kToFloat>(v0, p0, mask);
++        Reg::Cast<float, bfloat16_t, kToFloat>(v1, p1, mask);
++        Reg::Add(acc, acc, v0, mask);
++        Reg::Add(acc, acc, v1, mask);
++        if (Last) {
++            Reg::Cast<bfloat16_t, float, kToBf16>(p0, acc, mask);
++            Reg::StoreAlign<bfloat16_t, Reg::StoreDist::DIST_PACK_B32>(output + offset, p0, mask);
++        } else {
++            Reg::StoreAlign(sum + offset, acc, mask);
++        }
++    }
++}
+ #endif
+ 
+ #ifdef TILEXR_EP_HT_FINAL_REDUCE_SST_FP32
+@@ -78,6 +178,7 @@ public:
+         returnedGm_.SetGlobalBuffer(returned);
+         returnedGm_.SetL2CacheHint(CacheMode::CACHE_MODE_DISABLE);
+         outputGm_.SetGlobalBuffer(reinterpret_cast<__gm__ RowElement *>(output_));
++        outputGm_.SetL2CacheHint(CacheMode::CACHE_MODE_DISABLE);
+         pipe.InitBuffer(metadata_, kMaskBatch * sizeof(uint64_t));
+         pipe.InitBuffer(notifications_, kReadyScratchBytes);
+         completionWords_ = (config.chunks + kMagicWordBits - 1) / kMagicWordBits;
+@@ -93,7 +194,7 @@ public:
+         pipe.InitBuffer(row_, bankElements_ * sizeof(RowElement));
+         pipe.InitBuffer(outRow_, bankElements_ * sizeof(RowElement));
+ #else
+-        pipe.InitBuffer(row_, 2 * bankElements_ * sizeof(RowElement));
++        pipe.InitBuffer(row_, kInputBanks * bankElements_ * sizeof(RowElement));
+         pipe.InitBuffer(outRow_, 2 * bankElements_ * sizeof(RowElement));
+ #endif
+ #if defined(ASCENDC_CPU_DEBUG) && !defined(TILEXR_EP_HT_FINAL_REDUCE_SST_FP32)
+@@ -102,6 +203,9 @@ public:
+ #ifndef TILEXR_EP_HT_FINAL_REDUCE_SST_FP32
+         pipe.InitBuffer(sum_, config.hidden * sizeof(float));
+ #endif
++        for (uint32_t i = 0; i < kPollCacheChunks; ++i) {
++            pollJettyMask_[i] = 0;
++        }
+     }
+ 
+     __aicore__ bool Completed(uint32_t chunk)
+@@ -129,10 +233,17 @@ public:
+         const uint64_t localRanks = RankMask(kRanksPerServer);
+         const uint64_t localMask = config_.intraClosPercent == 100 ?
+             (uint64_t(1) << (config_.rank % kRanksPerServer)) : localRanks;
+-        if ((ReadMagicMask(localReady_ + LocalReturnReadyOffset(0, chunk, LocalReadyStride(config_)), kRanksPerServer,
+-                 LocalReadyStride(config_), config_.magic, scratch) &
+-                localMask) != localMask) {
+-            return false;
++        const bool canCache = chunk < kPollCacheChunks;
++        const uint64_t chunkBit = canCache ? (uint64_t(1) << chunk) : 0ULL;
++        if (!canCache || !(pollLocalDone_ & chunkBit)) {
++            if ((ReadMagicMask(localReady_ + LocalReturnReadyOffset(0, chunk, LocalReadyStride(config_)),
++                     kRanksPerServer, LocalReadyStride(config_), config_.magic, scratch) &
++                    localMask) != localMask) {
++                return false;
++            }
++            if (canCache) {
++                pollLocalDone_ |= chunkBit;
++            }
+         }
+ #if defined(TILEXR_ENABLE_PROFILING) && TILEXR_ENABLE_PROFILING == 1
+         auto localReady = completed_.Get<uint32_t>()[2 * completionWords_];
+@@ -144,6 +255,7 @@ public:
+         const uint32_t localBegin = config_.rank / kRanksPerServer * kRanksPerServer;
+         const uint32_t jetties = TotalJetties(config_);
+         const uint64_t stride = CompletionStride(config_);
++        const bool singleWordWorld = canCache && config_.world <= kRankMaskBits;
+         for (uint32_t first = 0; first < config_.world; first += kRankMaskBits) {
+             const uint32_t count = RankMaskCount(config_.world, first);
+             uint64_t remote = RankMask(count);
+@@ -153,11 +265,17 @@ public:
+                 remote &= ~(localRanks << (localBegin % kRankMaskBits));
+             }
+             for (uint32_t jetty = 0; jetty < jetties; ++jetty) {
++                if (singleWordWorld && (pollJettyMask_[chunk] & (1U << jetty))) {
++                    continue;
++                }
+                 const uint64_t ready = ReadMagicMask(workspace_ + CompletionOffset(config_, first, chunk, jetty),
+                     count, stride, config_.magic, scratch);
+                 if ((ready & remote) != remote) {
+                     return false;
+                 }
++                if (singleWordWorld) {
++                    pollJettyMask_[chunk] |= uint16_t(1U << jetty);
++                }
+             }
+         }
+         Mark(FinalWindowReady);
+@@ -186,22 +304,17 @@ public:
+                 ReduceFp32Token(token, mask);
+             }
+ #else
+-            uint64_t mask = masks.GetValue(0);
+-            if (mask & ~validSlots) {
+-                return FinalReduceInvalidMask;
+-            }
+-            if (mask) {
+-                Prefetch(rowOffset, mask, inputBank_);
+-            }
+-            for (uint32_t index = 0; index < count; ++index, ++token) {
+-                const uint64_t nextMask = index + 1 < count ? masks.GetValue(index + 1) : 0;
+-                ReduceToken(token, rowOffset, mask, nextMask & ~validSlots ? 0 : nextMask);
+-                if (nextMask & ~validSlots) {
++            uint64_t batchMasks[kMaskBatch];
++            for (uint32_t index = 0; index < count; ++index) {
++                const uint64_t m = masks.GetValue(index);
++                if (m & ~validSlots) {
+                     return FinalReduceInvalidMask;
+                 }
+-                mask = nextMask;
+-                rowOffset += tokenStride_;
++                batchMasks[index] = m;
+             }
++            ReduceBatch(token, count, rowOffset, batchMasks);
++            token += count;
++            rowOffset += uint64_t(count) * tokenStride_;
+ #endif
+         }
+         Mark(FinalComputeSubmitted);
+@@ -227,8 +340,11 @@ public:
+ #ifndef TILEXR_EP_HT_FINAL_REDUCE_SST_FP32
+         for (uint32_t bank = 0; bank < 2; ++bank) {
+             WaitOutput(bank);
++        }
++        for (uint32_t bank = 0; bank < kInputBanks; ++bank) {
+             if (inputPending_[bank]) {
+                 WaitFlag<HardEvent::V_MTE2>(EVENT_ID0 + bank);
++                inputPending_[bank] = false;
+             }
+         }
+ #endif
+@@ -289,7 +405,7 @@ private:
+     __aicore__ void WaitOutput(uint32_t bank)
+     {
+         if (outputPending_[bank]) {
+-            WaitFlag<HardEvent::MTE3_V>(EVENT_ID2 + bank);
++            WaitFlag<HardEvent::MTE3_V>(kOutputEventBase + bank);
+             outputPending_[bank] = false;
+ #if defined(TILEXR_ENABLE_PROFILING) && TILEXR_ENABLE_PROFILING == 1
+             const uint32_t chunk = outputChunk_[bank];
+@@ -303,10 +419,10 @@ private:
+ 
+     __aicore__ void WriteOutput(uint32_t token, uint32_t bank, LocalTensor<RowElement> output)
+     {
+-        SetFlag<HardEvent::V_MTE3>(EVENT_ID2 + bank);
+-        WaitFlag<HardEvent::V_MTE3>(EVENT_ID2 + bank);
++        SetFlag<HardEvent::V_MTE3>(kOutputEventBase + bank);
++        WaitFlag<HardEvent::V_MTE3>(kOutputEventBase + bank);
+         DataCopy(outputGm_[uint64_t(token) * hidden_], output, hidden_);
+-        SetFlag<HardEvent::MTE3_V>(EVENT_ID2 + bank);
++        SetFlag<HardEvent::MTE3_V>(kOutputEventBase + bank);
+         outputPending_[bank] = true;
+ #if defined(TILEXR_ENABLE_PROFILING) && TILEXR_ENABLE_PROFILING == 1
+         if (profile_) {
+@@ -349,15 +465,13 @@ private:
+         Sync<HardEvent::MTE3_V>();
+     }
+ #else
+-    __aicore__ void Prefetch(uint64_t rowOffset, uint64_t mask, uint32_t bank)
++    __aicore__ void PrefetchSlot(uint64_t elemOffset, uint32_t bank)
+     {
+         if (inputPending_[bank]) {
+             WaitFlag<HardEvent::V_MTE2>(EVENT_ID0 + bank);
+             inputPending_[bank] = false;
+         }
+-        const uint32_t slot = __builtin_ctzll(mask);
+-        DataCopy(row_.Get<RowElement>()[bank * bankElements_],
+-            returnedGm_[rowOffset + uint64_t(slot) * config_.hidden], config_.hidden);
++        DataCopy(row_.Get<RowElement>()[bank * bankElements_], returnedGm_[elemOffset], hidden_);
+         SetFlag<HardEvent::MTE2_V>(EVENT_ID0 + bank);
+     }
+ 
+@@ -368,68 +482,296 @@ private:
+ #if defined(ASCENDC_CPU_DEBUG)
+         auto converted = converted_.Get<float>();
+         if (First) {
+-            Cast(sum, input, RoundMode::CAST_NONE, config_.hidden);
++            Cast(sum, input, RoundMode::CAST_NONE, hidden_);
+         } else {
+-            Cast(converted, input, RoundMode::CAST_NONE, config_.hidden);
++            Cast(converted, input, RoundMode::CAST_NONE, hidden_);
+             PipeBarrier<PIPE_V>();
+-            Add(sum, sum, converted, config_.hidden);
++            Add(sum, sum, converted, hidden_);
+         }
+         if (Last) {
+             PipeBarrier<PIPE_V>();
+-            Cast(output, sum, RoundMode::CAST_RINT, config_.hidden);
++            Cast(output, sum, RoundMode::CAST_RINT, hidden_);
+         }
+ #else
+         asc_vf_call<AccumulateRow<First, Last>>(reinterpret_cast<__ubuf__ bfloat16_t *>(input.GetPhyAddr()),
+             reinterpret_cast<__ubuf__ float *>(sum.GetPhyAddr()),
+-            reinterpret_cast<__ubuf__ bfloat16_t *>(output.GetPhyAddr()), config_.hidden);
++            reinterpret_cast<__ubuf__ bfloat16_t *>(output.GetPhyAddr()), hidden_);
+ #endif
+     }
+ 
+-    __aicore__ void ReduceToken(uint32_t token, uint64_t rowOffset, uint64_t mask, uint64_t nextMask)
++    template <bool First, bool Last>
++    __aicore__ void ComputePair(
++        LocalTensor<RowElement> in0, LocalTensor<RowElement> in1, LocalTensor<RowElement> output)
+     {
+-        const uint32_t outBank = token & kBankMask;
+-        auto output = outRow_.Get<RowElement>()[outBank * bankElements_];
+-        if (mask == 0) {
+-            if (nextMask) {
+-                Prefetch(rowOffset + tokenStride_, nextMask, inputBank_);
++        auto sum = sum_.Get<float>();
++#if defined(ASCENDC_CPU_DEBUG)
++        auto converted = converted_.Get<float>();
++        if (First) {
++            Cast(sum, in0, RoundMode::CAST_NONE, hidden_);
++            Cast(converted, in1, RoundMode::CAST_NONE, hidden_);
++            PipeBarrier<PIPE_V>();
++            Add(sum, sum, converted, hidden_);
++        } else {
++            Cast(converted, in0, RoundMode::CAST_NONE, hidden_);
++            PipeBarrier<PIPE_V>();
++            Add(sum, sum, converted, hidden_);
++            PipeBarrier<PIPE_V>();
++            Cast(converted, in1, RoundMode::CAST_NONE, hidden_);
++            PipeBarrier<PIPE_V>();
++            Add(sum, sum, converted, hidden_);
++        }
++        if (Last) {
++            PipeBarrier<PIPE_V>();
++            Cast(output, sum, RoundMode::CAST_RINT, hidden_);
++        }
++#else
++        asc_vf_call<AccumulatePairRows<First, Last>>(reinterpret_cast<__ubuf__ bfloat16_t *>(in0.GetPhyAddr()),
++            reinterpret_cast<__ubuf__ bfloat16_t *>(in1.GetPhyAddr()),
++            reinterpret_cast<__ubuf__ float *>(sum.GetPhyAddr()),
++            reinterpret_cast<__ubuf__ bfloat16_t *>(output.GetPhyAddr()), hidden_);
++#endif
++    }
++
++    template <bool First, bool Last>
++    __aicore__ void ComputeTriple(LocalTensor<RowElement> in0, LocalTensor<RowElement> in1,
++        LocalTensor<RowElement> in2, LocalTensor<RowElement> output)
++    {
++        auto sum = sum_.Get<float>();
++#if defined(ASCENDC_CPU_DEBUG)
++        ComputePair<First, false>(in0, in1, output);
++        PipeBarrier<PIPE_V>();
++        Compute<false, Last>(in2, output);
++#else
++        asc_vf_call<AccumulateTripleRows<First, Last>>(reinterpret_cast<__ubuf__ bfloat16_t *>(in0.GetPhyAddr()),
++            reinterpret_cast<__ubuf__ bfloat16_t *>(in1.GetPhyAddr()),
++            reinterpret_cast<__ubuf__ bfloat16_t *>(in2.GetPhyAddr()),
++            reinterpret_cast<__ubuf__ float *>(sum.GetPhyAddr()),
++            reinterpret_cast<__ubuf__ bfloat16_t *>(output.GetPhyAddr()), hidden_);
++#endif
++    }
++
++    template <bool First, bool Last>
++    __aicore__ void ComputeQuad(LocalTensor<RowElement> in0, LocalTensor<RowElement> in1,
++        LocalTensor<RowElement> in2, LocalTensor<RowElement> in3, LocalTensor<RowElement> output)
++    {
++        auto sum = sum_.Get<float>();
++#if defined(ASCENDC_CPU_DEBUG)
++        ComputePair<First, false>(in0, in1, output);
++        PipeBarrier<PIPE_V>();
++        ComputePair<false, Last>(in2, in3, output);
++#else
++        asc_vf_call<AccumulateQuadRows<First, Last>>(reinterpret_cast<__ubuf__ bfloat16_t *>(in0.GetPhyAddr()),
++            reinterpret_cast<__ubuf__ bfloat16_t *>(in1.GetPhyAddr()),
++            reinterpret_cast<__ubuf__ bfloat16_t *>(in2.GetPhyAddr()),
++            reinterpret_cast<__ubuf__ bfloat16_t *>(in3.GetPhyAddr()),
++            reinterpret_cast<__ubuf__ float *>(sum.GetPhyAddr()),
++            reinterpret_cast<__ubuf__ bfloat16_t *>(output.GetPhyAddr()), hidden_);
++#endif
++    }
++
++    __aicore__ inline void FillBatchPrefetch(uint32_t count, const uint64_t (&batchMasks)[kMaskBatch],
++        uint32_t &pIdx, uint64_t &pMask, uint64_t &pRowOffset, uint32_t &pBank, uint32_t &inFlight)
++    {
++        while (inFlight < kInputBanks) {
++            while (!pMask) {
++                if (++pIdx >= count) {
++                    return;
++                }
++                pRowOffset += tokenStride_;
++                pMask = batchMasks[pIdx];
++            }
++            const uint32_t slot = __builtin_ctzll(pMask);
++            pMask &= pMask - 1ULL;
++            PrefetchSlot(pRowOffset + uint64_t(slot) * hidden_, pBank);
++            if (++pBank == kInputBanks) {
++                pBank = 0U;
++            }
++            ++inFlight;
++        }
++    }
++
++    __aicore__ static inline uint32_t TakeBank(uint32_t &cBank, uint32_t &inFlight)
++    {
++        const uint32_t b = cBank;
++        if (++cBank == kInputBanks) {
++            cBank = 0U;
++        }
++        --inFlight;
++        return b;
++    }
++
++    __aicore__ void ReduceBatch(uint32_t tokenBegin, uint32_t count, uint64_t batchRowOffset,
++        const uint64_t (&batchMasks)[kMaskBatch])
++    {
++        uint32_t pIdx = 0;
++        uint64_t pMask = batchMasks[0];
++        uint64_t pRowOffset = batchRowOffset;
++        uint32_t pBank = inputBank_;
++        uint32_t cBank = inputBank_;
++        uint32_t inFlight = 0;
++
++        auto rowBuf = row_.Get<RowElement>();
++        auto outBuf = outRow_.Get<RowElement>();
++        for (uint32_t index = 0; index < count; ++index) {
++            const uint32_t token = tokenBegin + index;
++            const uint32_t outBank = token & kBankMask;
++            auto output = outBuf[outBank * bankElements_];
++            uint32_t rem = __builtin_popcountll(batchMasks[index]);
++            FillBatchPrefetch(count, batchMasks, pIdx, pMask, pRowOffset, pBank, inFlight);
++            if (rem == 0U) {
++                WaitOutput(outBank);
++                Duplicate(output, static_cast<RowElement>(0.0F), hidden_);
++                WriteOutput(token, outBank, output);
++                continue;
++            }
++            if (rem == 1U) {
++                const uint32_t b0 = TakeBank(cBank, inFlight);
++                WaitFlag<HardEvent::MTE2_V>(EVENT_ID0 + b0);
++                WaitOutput(outBank);
++                Compute<true, true>(rowBuf[b0 * bankElements_], output);
++                SetFlag<HardEvent::V_MTE2>(EVENT_ID0 + b0);
++                inputPending_[b0] = true;
++                WriteOutput(token, outBank, output);
++                continue;
++            }
++            if (rem == 2U) {
++                const uint32_t b0 = TakeBank(cBank, inFlight);
++                const uint32_t b1 = TakeBank(cBank, inFlight);
++                WaitFlag<HardEvent::MTE2_V>(EVENT_ID0 + b0);
++                WaitFlag<HardEvent::MTE2_V>(EVENT_ID0 + b1);
++                WaitOutput(outBank);
++                ComputePair<true, true>(rowBuf[b0 * bankElements_], rowBuf[b1 * bankElements_], output);
++                SetFlag<HardEvent::V_MTE2>(EVENT_ID0 + b0);
++                SetFlag<HardEvent::V_MTE2>(EVENT_ID0 + b1);
++                inputPending_[b0] = true;
++                inputPending_[b1] = true;
++                WriteOutput(token, outBank, output);
++                continue;
+             }
+-            WaitOutput(outBank);
+-            Duplicate(output, static_cast<RowElement>(0.0F), config_.hidden);
+-        }
+-        bool first = true;
+-        while (mask) {
+-            const uint32_t bank = inputBank_;
+-            inputBank_ ^= kBankMask;
+-            mask &= mask - 1;
+-            if (mask) {
+-                Prefetch(rowOffset, mask, inputBank_);
+-            } else if (nextMask) {
+-                Prefetch(rowOffset + tokenStride_, nextMask, inputBank_);
++            if (rem == 3U) {
++                const uint32_t b0 = TakeBank(cBank, inFlight);
++                const uint32_t b1 = TakeBank(cBank, inFlight);
++                const uint32_t b2 = TakeBank(cBank, inFlight);
++                WaitFlag<HardEvent::MTE2_V>(EVENT_ID0 + b0);
++                WaitFlag<HardEvent::MTE2_V>(EVENT_ID0 + b1);
++                WaitFlag<HardEvent::MTE2_V>(EVENT_ID0 + b2);
++                WaitOutput(outBank);
++                ComputeTriple<true, true>(rowBuf[b0 * bankElements_], rowBuf[b1 * bankElements_],
++                    rowBuf[b2 * bankElements_], output);
++                SetFlag<HardEvent::V_MTE2>(EVENT_ID0 + b0);
++                SetFlag<HardEvent::V_MTE2>(EVENT_ID0 + b1);
++                SetFlag<HardEvent::V_MTE2>(EVENT_ID0 + b2);
++                inputPending_[b0] = true;
++                inputPending_[b1] = true;
++                inputPending_[b2] = true;
++                WriteOutput(token, outBank, output);
++                continue;
+             }
+-            WaitFlag<HardEvent::MTE2_V>(EVENT_ID0 + bank);
+-            if (mask == 0) {
++            if (rem == 4U) {
++                const uint32_t b0 = TakeBank(cBank, inFlight);
++                const uint32_t b1 = TakeBank(cBank, inFlight);
++                const uint32_t b2 = TakeBank(cBank, inFlight);
++                const uint32_t b3 = TakeBank(cBank, inFlight);
++                WaitFlag<HardEvent::MTE2_V>(EVENT_ID0 + b0);
++                WaitFlag<HardEvent::MTE2_V>(EVENT_ID0 + b1);
++                WaitFlag<HardEvent::MTE2_V>(EVENT_ID0 + b2);
++                WaitFlag<HardEvent::MTE2_V>(EVENT_ID0 + b3);
+                 WaitOutput(outBank);
++                ComputeQuad<true, true>(rowBuf[b0 * bankElements_], rowBuf[b1 * bankElements_],
++                    rowBuf[b2 * bankElements_], rowBuf[b3 * bankElements_], output);
++                SetFlag<HardEvent::V_MTE2>(EVENT_ID0 + b0);
++                SetFlag<HardEvent::V_MTE2>(EVENT_ID0 + b1);
++                SetFlag<HardEvent::V_MTE2>(EVENT_ID0 + b2);
++                SetFlag<HardEvent::V_MTE2>(EVENT_ID0 + b3);
++                inputPending_[b0] = true;
++                inputPending_[b1] = true;
++                inputPending_[b2] = true;
++                inputPending_[b3] = true;
++                WriteOutput(token, outBank, output);
++                continue;
+             }
+-            auto input = row_.Get<RowElement>()[bank * bankElements_];
+-            if (first) {
+-                if (mask) {
+-                    Compute<true, false>(input, output);
++            // rem >= 5: 四行寄存器融合主循环，保持严格左结合 FP32 累加顺序并将 UB sum 读写减至最低。
++            bool first = true;
++            while (rem >= 4U) {
++                FillBatchPrefetch(count, batchMasks, pIdx, pMask, pRowOffset, pBank, inFlight);
++                const uint32_t b0 = TakeBank(cBank, inFlight);
++                const uint32_t b1 = TakeBank(cBank, inFlight);
++                const uint32_t b2 = TakeBank(cBank, inFlight);
++                const uint32_t b3 = TakeBank(cBank, inFlight);
++                rem -= 4U;
++                const bool last = (rem == 0U);
++                WaitFlag<HardEvent::MTE2_V>(EVENT_ID0 + b0);
++                WaitFlag<HardEvent::MTE2_V>(EVENT_ID0 + b1);
++                WaitFlag<HardEvent::MTE2_V>(EVENT_ID0 + b2);
++                WaitFlag<HardEvent::MTE2_V>(EVENT_ID0 + b3);
++                if (last) {
++                    WaitOutput(outBank);
++                }
++                if (first) {
++                    ComputeQuad<true, false>(rowBuf[b0 * bankElements_], rowBuf[b1 * bankElements_],
++                        rowBuf[b2 * bankElements_], rowBuf[b3 * bankElements_], output);
++                    first = false;
++                } else if (last) {
++                    ComputeQuad<false, true>(rowBuf[b0 * bankElements_], rowBuf[b1 * bankElements_],
++                        rowBuf[b2 * bankElements_], rowBuf[b3 * bankElements_], output);
+                 } else {
+-                    Compute<true, true>(input, output);
++                    ComputeQuad<false, false>(rowBuf[b0 * bankElements_], rowBuf[b1 * bankElements_],
++                        rowBuf[b2 * bankElements_], rowBuf[b3 * bankElements_], output);
+                 }
+-                first = false;
+-            } else if (mask) {
+-                Compute<false, false>(input, output);
+-            } else {
+-                Compute<false, true>(input, output);
++                if (!last) {
++                    PipeBarrier<PIPE_V>();
++                }
++                SetFlag<HardEvent::V_MTE2>(EVENT_ID0 + b0);
++                SetFlag<HardEvent::V_MTE2>(EVENT_ID0 + b1);
++                SetFlag<HardEvent::V_MTE2>(EVENT_ID0 + b2);
++                SetFlag<HardEvent::V_MTE2>(EVENT_ID0 + b3);
++                inputPending_[b0] = true;
++                inputPending_[b1] = true;
++                inputPending_[b2] = true;
++                inputPending_[b3] = true;
++                FillBatchPrefetch(count, batchMasks, pIdx, pMask, pRowOffset, pBank, inFlight);
+             }
+-            if (mask) {
+-                PipeBarrier<PIPE_V>();
++            if (rem == 3U) {
++                const uint32_t b0 = TakeBank(cBank, inFlight);
++                const uint32_t b1 = TakeBank(cBank, inFlight);
++                const uint32_t b2 = TakeBank(cBank, inFlight);
++                WaitFlag<HardEvent::MTE2_V>(EVENT_ID0 + b0);
++                WaitFlag<HardEvent::MTE2_V>(EVENT_ID0 + b1);
++                WaitFlag<HardEvent::MTE2_V>(EVENT_ID0 + b2);
++                WaitOutput(outBank);
++                ComputeTriple<false, true>(rowBuf[b0 * bankElements_], rowBuf[b1 * bankElements_],
++                    rowBuf[b2 * bankElements_], output);
++                SetFlag<HardEvent::V_MTE2>(EVENT_ID0 + b0);
++                SetFlag<HardEvent::V_MTE2>(EVENT_ID0 + b1);
++                SetFlag<HardEvent::V_MTE2>(EVENT_ID0 + b2);
++                inputPending_[b0] = true;
++                inputPending_[b1] = true;
++                inputPending_[b2] = true;
++                FillBatchPrefetch(count, batchMasks, pIdx, pMask, pRowOffset, pBank, inFlight);
++            } else if (rem == 2U) {
++                const uint32_t b0 = TakeBank(cBank, inFlight);
++                const uint32_t b1 = TakeBank(cBank, inFlight);
++                WaitFlag<HardEvent::MTE2_V>(EVENT_ID0 + b0);
++                WaitFlag<HardEvent::MTE2_V>(EVENT_ID0 + b1);
++                WaitOutput(outBank);
++                ComputePair<false, true>(rowBuf[b0 * bankElements_], rowBuf[b1 * bankElements_], output);
++                SetFlag<HardEvent::V_MTE2>(EVENT_ID0 + b0);
++                SetFlag<HardEvent::V_MTE2>(EVENT_ID0 + b1);
++                inputPending_[b0] = true;
++                inputPending_[b1] = true;
++                FillBatchPrefetch(count, batchMasks, pIdx, pMask, pRowOffset, pBank, inFlight);
++            } else if (rem == 1U) {
++                const uint32_t bf = TakeBank(cBank, inFlight);
++                WaitFlag<HardEvent::MTE2_V>(EVENT_ID0 + bf);
++                WaitOutput(outBank);
++                Compute<false, true>(rowBuf[bf * bankElements_], output);
++                SetFlag<HardEvent::V_MTE2>(EVENT_ID0 + bf);
++                inputPending_[bf] = true;
++                FillBatchPrefetch(count, batchMasks, pIdx, pMask, pRowOffset, pBank, inFlight);
+             }
+-            SetFlag<HardEvent::V_MTE2>(EVENT_ID0 + bank);
+-            inputPending_[bank] = true;
++            WriteOutput(token, outBank, output);
+         }
+-        WriteOutput(token, outBank, output);
++        inputBank_ = cBank;
+     }
+ #endif
+ 
+@@ -440,6 +782,8 @@ private:
+     const SendConfig &config_;
+     GlobalTensor<RowElement> returnedGm_, outputGm_;
+     uint32_t bankElements_, tokenStride_, hidden_, completionWords_;
++    uint64_t pollLocalDone_ = 0;
++    uint16_t pollJettyMask_[kPollCacheChunks];
+     bool outputPending_[2] = {};
+ #if defined(TILEXR_ENABLE_PROFILING) && TILEXR_ENABLE_PROFILING == 1
+     bool profile_ = false;
+@@ -449,7 +793,7 @@ private:
+     TBuf<TPosition::VECCALC> metadata_, completed_, notifications_, row_, outRow_;
+ #ifndef TILEXR_EP_HT_FINAL_REDUCE_SST_FP32
+     uint32_t inputBank_ = 0;
+-    bool inputPending_[2] = {};
++    bool inputPending_[kInputBanks] = {};
+     TBuf<TPosition::VECCALC> sum_;
+ #endif
+ #if defined(ASCENDC_CPU_DEBUG) && !defined(TILEXR_EP_HT_FINAL_REDUCE_SST_FP32)
+diff --git a/src/ep/combine_ht/kernels/gateway_reduce_worker.h b/src/ep/combine_ht/kernels/gateway_reduce_worker.h
+index 851d872..6836214 100644
+--- a/src/ep/combine_ht/kernels/gateway_reduce_worker.h
++++ b/src/ep/combine_ht/kernels/gateway_reduce_worker.h
+@@ -68,7 +68,7 @@ struct ReduceView {
+ };
+ 
+ #if !TILEXR_EP_COMBINE_HT_SST_FP32
+-constexpr uint32_t kReduceInputSlots = 2;
++constexpr uint32_t kReduceInputSlots = 3;
+ constexpr uint32_t kReduceBatchTokens = 32;
+ constexpr uint32_t kReduceBatchMaxRows = 256;
+ #if defined(ASCENDC_CPU_DEBUG)
+@@ -132,7 +132,7 @@ __attribute__((noinline)) __aicore__ uint32_t ScanForwardPage(LocalTensor<int32_
+ 
+ __aicore__ inline event_t GatewayInputEvent(uint32_t bank)
+ {
+-    return bank == 0U ? EVENT_ID0 : EVENT_ID3;
++    return bank == 0U ? EVENT_ID0 : (bank == 1U ? EVENT_ID3 : EVENT_ID5);
+ }
+ 
+ __aicore__ inline uint32_t GatewayTileElements(uint32_t hidden, uint32_t hidden_offset)
+@@ -183,8 +183,102 @@ __aicore__ inline void GatewayComputeRow(LocalTensor<bfloat16_t> input_ub, Local
+ #endif
+ }
+ 
++template <bool First, bool Last>
++__aicore__ inline void GatewayComputePair(LocalTensor<bfloat16_t> in0_ub, LocalTensor<bfloat16_t> in1_ub,
++    LocalTensor<float> sum_ub, LocalTensor<bfloat16_t> output_ub,
++#if defined(ASCENDC_CPU_DEBUG)
++    LocalTensor<float> cast_ub,
++#endif
++    uint32_t element_num)
++{
++#if defined(ASCENDC_CPU_DEBUG)
++    if (First) {
++        Cast(sum_ub, in0_ub, RoundMode::CAST_NONE, element_num);
++        Cast(cast_ub, in1_ub, RoundMode::CAST_NONE, element_num);
++        PipeBarrier<PIPE_V>();
++        Add(sum_ub, sum_ub, cast_ub, element_num);
++    } else {
++        Cast(cast_ub, in0_ub, RoundMode::CAST_NONE, element_num);
++        PipeBarrier<PIPE_V>();
++        Add(sum_ub, sum_ub, cast_ub, element_num);
++        PipeBarrier<PIPE_V>();
++        Cast(cast_ub, in1_ub, RoundMode::CAST_NONE, element_num);
++        PipeBarrier<PIPE_V>();
++        Add(sum_ub, sum_ub, cast_ub, element_num);
++    }
++    if (Last) {
++        PipeBarrier<PIPE_V>();
++        Cast(output_ub, sum_ub, RoundMode::CAST_RINT, element_num);
++    }
++#else
++    asc_vf_call<TileXREpHt::FinalReduceDevice::AccumulatePairRows<First, Last>>(
++        reinterpret_cast<__ubuf__ bfloat16_t *>(in0_ub.GetPhyAddr()),
++        reinterpret_cast<__ubuf__ bfloat16_t *>(in1_ub.GetPhyAddr()),
++        reinterpret_cast<__ubuf__ float *>(sum_ub.GetPhyAddr()),
++        reinterpret_cast<__ubuf__ bfloat16_t *>(output_ub.GetPhyAddr()), element_num);
++#endif
++}
++
++template <bool First, bool Last>
++__aicore__ inline void GatewayComputeTriple(LocalTensor<bfloat16_t> in0_ub, LocalTensor<bfloat16_t> in1_ub,
++    LocalTensor<bfloat16_t> in2_ub, LocalTensor<float> sum_ub, LocalTensor<bfloat16_t> output_ub,
++#if defined(ASCENDC_CPU_DEBUG)
++    LocalTensor<float> cast_ub,
++#endif
++    uint32_t element_num)
++{
++#if defined(ASCENDC_CPU_DEBUG)
++    GatewayComputePair<First, false>(in0_ub, in1_ub, sum_ub, output_ub, cast_ub, element_num);
++    PipeBarrier<PIPE_V>();
++    GatewayComputeRow<false, Last>(in2_ub, sum_ub, output_ub, cast_ub, element_num);
++#else
++    asc_vf_call<TileXREpHt::FinalReduceDevice::AccumulateTripleRows<First, Last>>(
++        reinterpret_cast<__ubuf__ bfloat16_t *>(in0_ub.GetPhyAddr()),
++        reinterpret_cast<__ubuf__ bfloat16_t *>(in1_ub.GetPhyAddr()),
++        reinterpret_cast<__ubuf__ bfloat16_t *>(in2_ub.GetPhyAddr()),
++        reinterpret_cast<__ubuf__ float *>(sum_ub.GetPhyAddr()),
++        reinterpret_cast<__ubuf__ bfloat16_t *>(output_ub.GetPhyAddr()), element_num);
++#endif
++}
++
++__aicore__ inline void FillGatewayPrefetch(const GatewayRowBatch &batch, uint32_t hidden,
++    LocalTensor<bfloat16_t> row_input_ub, bool (&input_pending)[kReduceInputSlots],
++    uint32_t &pTok, uint32_t &pOff, uint32_t &pRow, uint32_t &pBank, uint32_t &inFlight)
++{
++    while (inFlight < kReduceInputSlots && pTok < batch.token_count) {
++        const uint32_t elem_num = GatewayTileElements(hidden, pOff);
++        PrefetchGatewayRowAddr(batch.row_addrs[pRow], pOff, elem_num, pBank, row_input_ub, input_pending);
++        if (++pBank == kReduceInputSlots) {
++            pBank = 0U;
++        }
++        ++inFlight;
++        if (++pRow == batch.row_offsets[pTok + 1U]) {
++            pOff += kReduceTileElements;
++            if (pOff < hidden) {
++                pRow = batch.row_offsets[pTok];
++            } else {
++                ++pTok;
++                pOff = 0U;
++                if (pTok < batch.token_count) {
++                    pRow = batch.row_offsets[pTok];
++                }
++            }
++        }
++    }
++}
++
++__aicore__ inline uint32_t TakeGatewayBank(uint32_t &cBank, uint32_t &inFlight)
++{
++    const uint32_t b = cBank;
++    if (++cBank == kReduceInputSlots) {
++        cBank = 0U;
++    }
++    --inFlight;
++    return b;
++}
++
+ // 独立的纯 MTE2/V/MTE3 批次执行体：循环内不读取任何 metadata UB，避免 --cce-auto-sync
+-// 插入 MTE2->S #7 隐式同步从而破坏输入双缓冲预取重叠。
++// 插入 MTE2->S #7 隐式同步从而破坏输入三缓冲预取重叠，并对两行 token 执行寄存器融合规约。
+ __attribute__((noinline)) __aicore__ void ExecuteGatewayBatch(const GatewayRowBatch &batch, GM_ADDR partial_out_base,
+     uint32_t hidden, LocalTensor<bfloat16_t> row_input_ub,
+ #if defined(ASCENDC_CPU_DEBUG)
+@@ -197,82 +291,144 @@ __attribute__((noinline)) __aicore__ void ExecuteGatewayBatch(const GatewayRowBa
+     }
+     uint32_t output_slot = 0;
+     bool output_store_pending[kReduceOutputSlots] {};
+-    uint32_t input_bank = 0;
++    uint32_t pBank = 0, cBank = 0, inFlight = 0;
+     bool input_pending[kReduceInputSlots] {};
+-    const uint32_t first_tile_elems = GatewayTileElements(hidden, 0U);
+-    PrefetchGatewayRowAddr(batch.row_addrs[0], 0U, first_tile_elems, input_bank, row_input_ub, input_pending);
++    uint32_t pTok = 0, pOff = 0, pRow = batch.row_offsets[0];
++
++    FillGatewayPrefetch(batch, hidden, row_input_ub, input_pending, pTok, pOff, pRow, pBank, inFlight);
+     for (uint32_t t = 0; t < batch.token_count; ++t) {
+         const uint32_t r_begin = batch.row_offsets[t];
+         const uint32_t r_end = batch.row_offsets[t + 1U];
+         const uint32_t primary_row = batch.primary_rows[t];
++        const uint32_t row_cnt = r_end - r_begin;
+         for (uint32_t hidden_offset = 0; hidden_offset < hidden; hidden_offset += kReduceTileElements) {
+             const uint32_t element_num = GatewayTileElements(hidden, hidden_offset);
+-            const bool last_tile = hidden_offset + kReduceTileElements >= hidden;
+-            for (uint32_t r = r_begin; r < r_end; ++r) {
+-                const uint32_t bank = input_bank;
+-                input_bank ^= 1U;
+-                const bool is_first = (r == r_begin);
+-                const bool is_last = (r + 1U == r_end);
+-                if (!is_last) {
+-                    PrefetchGatewayRowAddr(
+-                        batch.row_addrs[r + 1U], hidden_offset, element_num, input_bank, row_input_ub, input_pending);
+-                } else if (!last_tile) {
+-                    const uint32_t next_offset = hidden_offset + kReduceTileElements;
+-                    PrefetchGatewayRowAddr(batch.row_addrs[r_begin], next_offset,
+-                        GatewayTileElements(hidden, next_offset), input_bank, row_input_ub, input_pending);
+-                } else if (t + 1U < batch.token_count) {
+-                    PrefetchGatewayRowAddr(
+-                        batch.row_addrs[r_end], 0U, first_tile_elems, input_bank, row_input_ub, input_pending);
++            const auto output_event_id = output_slot == 0U ? EVENT_ID1 : EVENT_ID2;
++            auto bf16_output_slot_ub = row_output_ub[output_slot * kReduceTileElements];
++            if (row_cnt == 2U) {
++                FillGatewayPrefetch(batch, hidden, row_input_ub, input_pending, pTok, pOff, pRow, pBank, inFlight);
++                const uint32_t b0 = TakeGatewayBank(cBank, inFlight);
++                const uint32_t b1 = TakeGatewayBank(cBank, inFlight);
++                WaitFlag<HardEvent::MTE2_V>(GatewayInputEvent(b0));
++                WaitFlag<HardEvent::MTE2_V>(GatewayInputEvent(b1));
++                if (output_store_pending[output_slot]) {
++                    WaitFlag<HardEvent::MTE3_V>(output_event_id);
++                    output_store_pending[output_slot] = false;
+                 }
+-                WaitFlag<HardEvent::MTE2_V>(GatewayInputEvent(bank));
+-                if (is_first) {
+-                    GatewayComputeRow<true, false>(row_input_ub[bank * kReduceTileElements], fp32_accumulator_ub,
+-                        row_output_ub,
++                GatewayComputePair<true, true>(row_input_ub[b0 * kReduceTileElements],
++                    row_input_ub[b1 * kReduceTileElements], fp32_accumulator_ub, bf16_output_slot_ub,
+ #if defined(ASCENDC_CPU_DEBUG)
+-                        fp32_input_ub,
++                    fp32_input_ub,
+ #endif
+-                        element_num);
+-                    PipeBarrier<PIPE_V>();
+-                    SetFlag<HardEvent::V_MTE2>(GatewayInputEvent(bank));
+-                    input_pending[bank] = true;
+-                } else if (is_last) {
+-                    const auto output_event_id = output_slot == 0U ? EVENT_ID1 : EVENT_ID2;
+-                    auto bf16_output_slot_ub = row_output_ub[output_slot * kReduceTileElements];
+-                    if (output_store_pending[output_slot]) {
++                    element_num);
++                SetFlag<HardEvent::V_MTE2>(GatewayInputEvent(b0));
++                SetFlag<HardEvent::V_MTE2>(GatewayInputEvent(b1));
++                input_pending[b0] = true;
++                input_pending[b1] = true;
++                FillGatewayPrefetch(batch, hidden, row_input_ub, input_pending, pTok, pOff, pRow, pBank, inFlight);
++            } else if (row_cnt == 3U) {
++                FillGatewayPrefetch(batch, hidden, row_input_ub, input_pending, pTok, pOff, pRow, pBank, inFlight);
++                const uint32_t b0 = TakeGatewayBank(cBank, inFlight);
++                const uint32_t b1 = TakeGatewayBank(cBank, inFlight);
++                const uint32_t b2 = TakeGatewayBank(cBank, inFlight);
++                WaitFlag<HardEvent::MTE2_V>(GatewayInputEvent(b0));
++                WaitFlag<HardEvent::MTE2_V>(GatewayInputEvent(b1));
++                WaitFlag<HardEvent::MTE2_V>(GatewayInputEvent(b2));
++                if (output_store_pending[output_slot]) {
++                    WaitFlag<HardEvent::MTE3_V>(output_event_id);
++                    output_store_pending[output_slot] = false;
++                }
++                GatewayComputeTriple<true, true>(row_input_ub[b0 * kReduceTileElements],
++                    row_input_ub[b1 * kReduceTileElements], row_input_ub[b2 * kReduceTileElements],
++                    fp32_accumulator_ub, bf16_output_slot_ub,
++#if defined(ASCENDC_CPU_DEBUG)
++                    fp32_input_ub,
++#endif
++                    element_num);
++                SetFlag<HardEvent::V_MTE2>(GatewayInputEvent(b0));
++                SetFlag<HardEvent::V_MTE2>(GatewayInputEvent(b1));
++                SetFlag<HardEvent::V_MTE2>(GatewayInputEvent(b2));
++                input_pending[b0] = true;
++                input_pending[b1] = true;
++                input_pending[b2] = true;
++                FillGatewayPrefetch(batch, hidden, row_input_ub, input_pending, pTok, pOff, pRow, pBank, inFlight);
++            } else {
++                uint32_t rem = row_cnt;
++                bool is_first = true;
++                while (rem >= 2U) {
++                    FillGatewayPrefetch(batch, hidden, row_input_ub, input_pending, pTok, pOff, pRow, pBank, inFlight);
++                    const uint32_t b0 = TakeGatewayBank(cBank, inFlight);
++                    const uint32_t b1 = TakeGatewayBank(cBank, inFlight);
++                    rem -= 2U;
++                    const bool is_last = (rem == 0U);
++                    WaitFlag<HardEvent::MTE2_V>(GatewayInputEvent(b0));
++                    WaitFlag<HardEvent::MTE2_V>(GatewayInputEvent(b1));
++                    if (is_last && output_store_pending[output_slot]) {
+                         WaitFlag<HardEvent::MTE3_V>(output_event_id);
+                         output_store_pending[output_slot] = false;
+                     }
+-                    GatewayComputeRow<false, true>(row_input_ub[bank * kReduceTileElements], fp32_accumulator_ub,
+-                        bf16_output_slot_ub,
++                    if (is_first) {
++                        GatewayComputePair<true, false>(row_input_ub[b0 * kReduceTileElements],
++                            row_input_ub[b1 * kReduceTileElements], fp32_accumulator_ub, bf16_output_slot_ub,
+ #if defined(ASCENDC_CPU_DEBUG)
+-                        fp32_input_ub,
++                            fp32_input_ub,
+ #endif
+-                        element_num);
+-                    SetFlag<HardEvent::V_MTE2>(GatewayInputEvent(bank));
+-                    input_pending[bank] = true;
+-                    GlobalTensor<bfloat16_t> partial_output_gm;
+-                    partial_output_gm.SetGlobalBuffer(
+-                        reinterpret_cast<__gm__ bfloat16_t *>(partial_out_base) +
+-                        uint64_t(primary_row) * hidden + hidden_offset);
+-                    partial_output_gm.SetL2CacheHint(CacheMode::CACHE_MODE_DISABLE);
+-                    SetFlag<HardEvent::V_MTE3>(output_event_id);
+-                    WaitFlag<HardEvent::V_MTE3>(output_event_id);
+-                    DataCopy(partial_output_gm, bf16_output_slot_ub, element_num);
+-                    SetFlag<HardEvent::MTE3_V>(output_event_id);
+-                    output_store_pending[output_slot] = true;
+-                    output_slot ^= 1U;
+-                } else {
+-                    GatewayComputeRow<false, false>(row_input_ub[bank * kReduceTileElements], fp32_accumulator_ub,
+-                        row_output_ub,
++                            element_num);
++                        is_first = false;
++                    } else if (is_last) {
++                        GatewayComputePair<false, true>(row_input_ub[b0 * kReduceTileElements],
++                            row_input_ub[b1 * kReduceTileElements], fp32_accumulator_ub, bf16_output_slot_ub,
++#if defined(ASCENDC_CPU_DEBUG)
++                            fp32_input_ub,
++#endif
++                            element_num);
++                    } else {
++                        GatewayComputePair<false, false>(row_input_ub[b0 * kReduceTileElements],
++                            row_input_ub[b1 * kReduceTileElements], fp32_accumulator_ub, bf16_output_slot_ub,
++#if defined(ASCENDC_CPU_DEBUG)
++                            fp32_input_ub,
++#endif
++                            element_num);
++                    }
++                    if (!is_last) {
++                        PipeBarrier<PIPE_V>();
++                    }
++                    SetFlag<HardEvent::V_MTE2>(GatewayInputEvent(b0));
++                    SetFlag<HardEvent::V_MTE2>(GatewayInputEvent(b1));
++                    input_pending[b0] = true;
++                    input_pending[b1] = true;
++                    FillGatewayPrefetch(batch, hidden, row_input_ub, input_pending, pTok, pOff, pRow, pBank, inFlight);
++                }
++                if (rem == 1U) {
++                    FillGatewayPrefetch(batch, hidden, row_input_ub, input_pending, pTok, pOff, pRow, pBank, inFlight);
++                    const uint32_t bf = TakeGatewayBank(cBank, inFlight);
++                    WaitFlag<HardEvent::MTE2_V>(GatewayInputEvent(bf));
++                    if (output_store_pending[output_slot]) {
++                        WaitFlag<HardEvent::MTE3_V>(output_event_id);
++                        output_store_pending[output_slot] = false;
++                    }
++                    GatewayComputeRow<false, true>(row_input_ub[bf * kReduceTileElements], fp32_accumulator_ub,
++                        bf16_output_slot_ub,
+ #if defined(ASCENDC_CPU_DEBUG)
+                         fp32_input_ub,
+ #endif
+                         element_num);
+-                    PipeBarrier<PIPE_V>();
+-                    SetFlag<HardEvent::V_MTE2>(GatewayInputEvent(bank));
+-                    input_pending[bank] = true;
++                    SetFlag<HardEvent::V_MTE2>(GatewayInputEvent(bf));
++                    input_pending[bf] = true;
++                    FillGatewayPrefetch(batch, hidden, row_input_ub, input_pending, pTok, pOff, pRow, pBank, inFlight);
+                 }
+             }
++            GlobalTensor<bfloat16_t> partial_output_gm;
++            partial_output_gm.SetGlobalBuffer(
++                reinterpret_cast<__gm__ bfloat16_t *>(partial_out_base) +
++                uint64_t(primary_row) * hidden + hidden_offset);
++            partial_output_gm.SetL2CacheHint(CacheMode::CACHE_MODE_DISABLE);
++            SetFlag<HardEvent::V_MTE3>(output_event_id);
++            WaitFlag<HardEvent::V_MTE3>(output_event_id);
++            DataCopy(partial_output_gm, bf16_output_slot_ub, element_num);
++            SetFlag<HardEvent::MTE3_V>(output_event_id);
++            output_store_pending[output_slot] = true;
++            output_slot ^= 1U;
+         }
+     }
+     for (uint32_t bank = 0; bank < kReduceInputSlots; ++bank) {
+@@ -853,7 +1009,10 @@ struct GatewayReduce {
+         uint64_t idle = 0;
+         while (remaining) {
+             bool advanced = false;
++            uint32_t unreadyChunks = 0;
+             for (uint32_t chunk = 0; chunk < view.layout.chunks; ++chunk) {
++                bool chunkHasPending = false;
++                bool chunkProgressed = false;
+                 for (uint32_t group = 0; group < view.layout.groups; ++group) {
+                     const uint32_t stage = group * view.layout.chunks + chunk;
+                     const uint32_t word = stage / TileXREpHt::kMagicWordBits;
+@@ -861,6 +1020,7 @@ struct GatewayReduce {
+                     if (done.GetValue(word) & bit) {
+                         continue;
+                     }
++                    chunkHasPending = true;
+                     const uint32_t nextPage = chunk / page * page;
+                     if (cachedPage != nextPage) {
+                         LoadGatewayControls(resident, view.ranges, view.gatherDone, view, nextPage);
+@@ -916,10 +1076,6 @@ struct GatewayReduce {
+                         Mark(writer, GatewayReduceEnd | location);
+                     }
+ #endif
+-                    // 已完成 stage 计数用于诊断。回传阶段查询下方单独发布的 magic 槽。
+-                    auto value = signal.Get<int32_t>();
+-                    value.SetValue(0, view.totalStages - remaining + 1);
+-                    NativeStore(progress, value, 1);
+                     if (view.sharedReady) {
+                         auto ready = signal.Get<int64_t>();
+                         const uint64_t stride = TileXREpHt::Align512(uint64_t(view.totalStages) * sizeof(int64_t));
+@@ -937,6 +1093,10 @@ struct GatewayReduce {
+                     done.SetValue(word, done.GetValue(word) | bit);
+                     --remaining;
+                     advanced = true;
++                    chunkProgressed = true;
++                }
++                if (chunkHasPending && !chunkProgressed && ++unreadyChunks == 2U) {
++                    break;
+                 }
+             }
+ #if defined(TILEXR_ENABLE_PROFILING) && TILEXR_ENABLE_PROFILING == 1 && \
+@@ -948,6 +1108,10 @@ struct GatewayReduce {
+                 return TileXREpHt::ReadyTimeout;
+             }
+         }
++        // 已完成 stage 计数用于诊断，仅在全部 stage 结束后写入一次，避免热路径阻塞。
++        auto value = signal.Get<int32_t>();
++        value.SetValue(0, int32_t(view.totalStages));
++        NativeStore(progress, value, 1);
+         return TileXREpHt::Success;
+     }
+ };
+diff --git a/src/ep/combine_ht/kernels/inter_server_send_kernel.cpp b/src/ep/combine_ht/kernels/inter_server_send_kernel.cpp
+index 1c24a52..369db4f 100644
+--- a/src/ep/combine_ht/kernels/inter_server_send_kernel.cpp
++++ b/src/ep/combine_ht/kernels/inter_server_send_kernel.cpp
+@@ -25,8 +25,14 @@ extern "C" __global__ __aicore__ void tilexr_ep_combine_ht_inter_send_profiled_k
+ #if defined(TILEXR_ENABLE_PROFILING) && TILEXR_ENABLE_PROFILING == 1
+     timing.RecordAt(TileXREpHt::Begin, AscendC::GetSystemCycle());
+ #endif
++    const bool detailedTrace = (detailed & 1ULL) != 0ULL;
++    TileXREpHt::InterServerSendDevice::InterGatherView gather {};
++    gather.interleave = (detailed & 2ULL) != 0ULL;
++    gather.wqeDoubleBuf = (detailed & 4ULL) != 0ULL;
++    gather.visitRows = static_cast<uint32_t>((detailed >> 16U) & 0xFFFFU);
+     TileXREpHt::InterServerSendDevice::Run(
+-        commArgs, workspace, forward, counts, ranges, status, config, core, pipe, detailed ? timing : writer, detailed != 0);
++        commArgs, workspace, forward, counts, ranges, status, config, core, pipe,
++        detailedTrace ? timing : writer, detailedTrace, 0, 0, gather);
+ #if defined(TILEXR_ENABLE_PROFILING) && TILEXR_ENABLE_PROFILING == 1
+     timing.RecordAt(TileXREpHt::End, AscendC::GetSystemCycle());
+ #endif
+diff --git a/src/ep/combine_ht/kernels/inter_server_send_worker.h b/src/ep/combine_ht/kernels/inter_server_send_worker.h
+index fcfbd52..1436c21 100644
+--- a/src/ep/combine_ht/kernels/inter_server_send_worker.h
++++ b/src/ep/combine_ht/kernels/inter_server_send_worker.h
+@@ -30,14 +30,18 @@ constexpr uint32_t kWqeWords = kWqeBytes / sizeof(uint64_t);
+ constexpr uint32_t kDescriptorWords = kInterSendDescriptorWords;
+ constexpr uint32_t kQueueWords = kInterSendQueueWords;
+ constexpr uint32_t kBuildThreads = 128;
++constexpr uint32_t kUnsignaledWqeLimit = 512;
++constexpr uint32_t kPeerHeaderCacheLimit = kInterSendPeerHeaderCacheLimit;
+ 
+ #ifndef TILEXR_EP_HT_USE_SST_SEND
+-// 仅为 [0, totalPending) 的活动任务构造 WQE，在 prefixEnd 中二分查找通道，
+-// 每批只有末尾 WQE 请求 CQE。
++// 仅为 [0, totalPending) 的活动任务构造 WQE，支持将 chunk 末尾 SO WQE 合并到最后一批数据尾部，
++// 仅在 SO 或达到未回收阈值时请求 CQE。
+ __simt_vf__ __aicore__ LAUNCH_BOUND(kBuildThreads) inline void BuildFanoutWqesVf(__ubuf__ uint64_t *output,
+-    __ubuf__ const uint64_t *headers, __ubuf__ const uint64_t *records, __ubuf__ const uint32_t *queues,
+-    uint32_t activeChannels, uint32_t totalPending, uint32_t capacity, uint64_t base, uint32_t bytes)
++    __ubuf__ const uint64_t *headers, __ubuf__ const uint64_t *peerHeaders, __ubuf__ const uint64_t *records,
++    __ubuf__ const uint32_t *queues, __ubuf__ const uint64_t *soDestinations, uint32_t activeChannels,
++    uint32_t totalPending, uint32_t capacity, uint32_t jetties, uint64_t base, uint32_t bytes, uint64_t signalAddress)
+ {
++    const uint32_t wqeStride = capacity + 1U;
+     for (uint32_t task = threadIdx.x; task < totalPending; task += kBuildThreads) {
+         uint32_t lo = 0, hi = activeChannels - 1U;
+         while (lo < hi) {
+@@ -50,11 +54,20 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(kBuildThreads) inline void BuildFanoutWqesVf
+         }
+         const __ubuf__ uint32_t *q = queues + lo * kQueueWords;
+         const uint32_t prefixEnd = q[0];
+-        const uint32_t channel = q[2];
++        const uint32_t meta = q[2];
++        const uint32_t channel = meta & 0xFFFFU;
++        const bool dataCqe = (meta & (1U << 16U)) != 0U;
++        const bool hasSo = (meta & (1U << 17U)) != 0U;
++        const uint32_t hdrIdx = (meta >> 18U) & 0x3FU;
++        const uint32_t jetty = (meta >> 24U) & 0xFFU;
+         const uint32_t row = task - q[3];
+-        const uint64_t slotIndex = uint64_t(channel) * capacity + row;
+-        auto *wqe = output + slotIndex * kWqeWords;
+-        const auto *hdr = headers + uint64_t(channel) * kWqeWords;
++        const bool isLast = (task + 1U == prefixEnd);
++        const bool isSo = hasSo && isLast;
++        const uint64_t wqeSlot = uint64_t(channel) * wqeStride + row;
++        auto *wqe = output + wqeSlot * kWqeWords;
++        const auto *hdr = (hdrIdx != 0x3FU)
++            ? (peerHeaders + (uint64_t(hdrIdx) * jetties + jetty) * kWqeWords)
++            : (headers + uint64_t(channel) * kWqeWords);
+ #pragma unroll
+         for (uint32_t word = 0; word < kWqeWords; ++word) {
+             wqe[word] = hdr[word];
+@@ -63,45 +76,101 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(kBuildThreads) inline void BuildFanoutWqesVf
+         const uint32_t head = q[1] + row;
+         sqe->sqeBbIdx = head % TileXR::TILEXR_UDMA_SQ_BB_COUNT;
+         sqe->owner = (head & TileXR::TILEXR_UDMA_SQ_BB_COUNT) == 0;
+-        sqe->flag = (task + 1U == prefixEnd) ? TileXR::TILEXR_UDMA_SQE_FLAG_COMPLETION : 0U;
+-        const uint64_t destination = records[slotIndex * kDescriptorWords + 1];
+-        sqe->rmtAddrLOrTokenId = uint32_t(destination);
+-        sqe->rmtAddrHOrTokenValue = destination >> kMagicWordBits;
+         auto *sge = reinterpret_cast<__ubuf__ TileXR::UDMASgeCtx *>(
+             reinterpret_cast<__ubuf__ uint8_t *>(wqe) + sizeof(TileXR::UDMASqeCtx));
+-        sge->va = base + records[slotIndex * kDescriptorWords];
+-        sge->len = bytes;
++        if (isSo) {
++            sqe->flag = TileXR::TILEXR_UDMA_SQE_FLAG_ORDERED_COMPLETION;
++            const uint64_t destination = soDestinations[channel];
++            sqe->rmtAddrLOrTokenId = uint32_t(destination);
++            sqe->rmtAddrHOrTokenValue = destination >> kMagicWordBits;
++            sge->va = signalAddress;
++            sge->len = sizeof(int64_t);
++        } else {
++            sqe->flag = (dataCqe && isLast) ? TileXR::TILEXR_UDMA_SQE_FLAG_COMPLETION : 0U;
++            const uint64_t slotIndex = uint64_t(channel) * capacity + row;
++            const uint64_t destination = records[slotIndex * kDescriptorWords + 1U];
++            sqe->rmtAddrLOrTokenId = uint32_t(destination);
++            sqe->rmtAddrHOrTokenValue = destination >> kMagicWordBits;
++            sge->va = base + records[slotIndex * kDescriptorWords];
++            sge->len = bytes;
++        }
+     }
+ }
++#endif
+ 
+-__simt_vf__ __aicore__ LAUNCH_BOUND(kBuildThreads) inline void BuildFanoutSoWqesVf(__ubuf__ uint64_t *output,
+-    __ubuf__ const uint64_t *headers, __ubuf__ const uint64_t *destinations, __ubuf__ const uint32_t *heads,
+-    uint64_t active, uint64_t signalAddress)
++// 独立纯标量页扫描器（无 MTE2 指令，避免 --cce-auto-sync 插入隐式同步），
++// 直接读取 UB 转发页并展开为发送描述符，消除运行期取模与冗余字段读取。
++__attribute__((noinline)) __aicore__ inline uint32_t ScanInterSendPage(__ubuf__ const int32_t *page,
++    __ubuf__ uint64_t *records, uint32_t *pending, uint64_t &pendingMask, uint32_t pageBegin, uint32_t pageEnd,
++    Range &range, uint32_t &ordinal, uint32_t tokenBegin, uint32_t tokenEnd, uint32_t inputRows, uint32_t partialRows,
++    uint64_t inputOffset, uint64_t partialOffset, uint64_t remoteReturnBase, uint64_t rowBytes,
++    uint64_t tokenStrideBytes, uint32_t slotChannelBase, uint32_t p0, uint32_t p1, uint32_t totalJetties,
++    uint32_t capacity, uint32_t visitBudget, bool &hitCapacity)
+ {
+-    const uint32_t channel = threadIdx.x;
+-    if (channel >= kMaxChannels || !(active & (uint64_t(1) << channel))) {
+-        return;
++    hitCapacity = false;
++    uint32_t p0Idx = 0, p1Idx = 0, phase = 0;
++    if (p0 && p1) {
++        phase = ordinal & (kLanePeriod - 1U);
++        const uint32_t q = ordinal >> 2U;
++        p1Idx = p1 == 1U ? 0U : q % p1;
++        p0Idx = p0 == 1U ? 0U : (ordinal - q) % p0;
++    } else {
++        p0Idx = totalJetties == 1U ? 0U : ordinal % totalJetties;
+     }
+-    auto *wqe = output + uint64_t(channel) * kWqeWords;
+-    const auto *hdr = headers + uint64_t(channel) * kWqeWords;
+-#pragma unroll
+-    for (uint32_t word = 0; word < kWqeWords; ++word) {
+-        wqe[word] = hdr[word];
++    for (uint32_t visited = 0; visited < visitBudget && range.begin < range.end; ++visited) {
++        const uint32_t cur = uint32_t(range.begin);
++        if (cur >= pageEnd) {
++            break;
++        }
++        const __ubuf__ int32_t *r = page + uint64_t(cur - pageBegin) * kForwardRecordWords;
++        const int32_t end = r[kTokenEnd];
++        const int32_t token = r[kTokenId];
++        const int32_t primary = r[kPrimaryRow];
++        const int32_t contributor = r[kContributor];
++        const int32_t returnSlot = r[kReturnSlot];
++        if (end <= range.begin || end > range.end || token < 0 || uint32_t(token) < tokenBegin ||
++            uint32_t(token) >= tokenEnd || primary < 0 ||
++            uint32_t(primary) >= (contributor < 0 ? inputRows : partialRows)) {
++            return InvalidRoute;
++        }
++        uint32_t jetty;
++        if (p0 && p1) {
++            if (phase == kLanePeriod - 1U) {
++                jetty = p0 + p1Idx;
++                if (++p1Idx == p1) {
++                    p1Idx = 0U;
++                }
++                phase = 0U;
++            } else {
++                jetty = p0Idx;
++                if (++p0Idx == p0) {
++                    p0Idx = 0U;
++                }
++                ++phase;
++            }
++        } else {
++            jetty = p0Idx;
++            if (++p0Idx == totalJetties) {
++                p0Idx = 0U;
++            }
++        }
++        const uint32_t ch = slotChannelBase + jetty;
++        const uint32_t cnt = pending[ch];
++        const uint64_t idx = (uint64_t(ch) * capacity + cnt) * kDescriptorWords;
++        records[idx] = (contributor < 0 ? inputOffset : partialOffset) + uint64_t(uint32_t(primary)) * rowBytes;
++        records[idx + 1U] = remoteReturnBase + uint64_t(uint32_t(token)) * tokenStrideBytes +
++            uint64_t(uint32_t(returnSlot)) * rowBytes;
++        pending[ch] = cnt + 1U;
++        pendingMask |= uint64_t(1) << ch;
++        range.begin = end;
++        ++ordinal;
++        if (cnt + 1U == capacity) {
++            hitCapacity = true;
++            break;
++        }
+     }
+-    auto *sqe = reinterpret_cast<__ubuf__ TileXR::UDMASqeCtx *>(wqe);
+-    const uint32_t head = heads[channel];
+-    sqe->sqeBbIdx = head % TileXR::TILEXR_UDMA_SQ_BB_COUNT;
+-    sqe->owner = (head & TileXR::TILEXR_UDMA_SQ_BB_COUNT) == 0;
+-    sqe->flag = TileXR::TILEXR_UDMA_SQE_FLAG_ORDERED_COMPLETION;
+-    const uint64_t destination = destinations[channel];
+-    sqe->rmtAddrLOrTokenId = uint32_t(destination);
+-    sqe->rmtAddrHOrTokenValue = destination >> kMagicWordBits;
+-    auto *sge = reinterpret_cast<__ubuf__ TileXR::UDMASgeCtx *>(
+-        reinterpret_cast<__ubuf__ uint8_t *>(wqe) + sizeof(TileXR::UDMASqeCtx));
+-    sge->va = signalAddress;
+-    sge->len = sizeof(int64_t);
++    return Success;
+ }
+-#endif
+ 
+ namespace Profile = TileXREpHt;
+ 
+@@ -134,6 +203,8 @@ struct InterGatherView {
+     uint32_t epGroups;
+     bool groupFirst;
+     bool interleave;
++    uint32_t visitRows = 0;
++    bool wqeDoubleBuf = false;
+ };
+ 
+ class SharedQpTransport {
+@@ -142,8 +213,10 @@ public:
+         const SendConfig &config, uint32_t owner, TPipe &pipe, TileXR::Profiling::DirectWriter &writer, bool detailed,
+         bool grouped, uint32_t qpOwner, const InterGatherView &gather)
+         : args_(reinterpret_cast<__gm__ TileXR::CommArgs *>(comm)), workspace_(workspace), forward_(forward),
+-          counts_(counts), ranges_(ranges), c_(config), owner_(owner), qpOwner_(qpOwner), gather_(gather), jetties_(TotalJetties(config)),
+-          channels_(InterSendChannels(config)), capacity_(InterSendBatchCapacity(config)),
++          counts_(counts), ranges_(ranges), c_(config), owner_(owner), qpOwner_(qpOwner), gather_(gather),
++          jetties_(TotalJetties(config)), channels_(InterSendChannels(config)),
++          capacity_(InterSendBatchCapacity(config)), forwardPageRows_(InterSendForwardPageRows(config)),
++          forwardCacheSlots_(InterSendForwardCacheSlots(config)),
+           shared_((args_->extraFlag & TileXR::ExtraFlag::UDMA_SHARED_QP) != 0), queue_(pipe), writer_(writer),
+           detailed_(detailed)
+     {
+@@ -154,19 +227,57 @@ public:
+         pipe.InitBuffer(rangesCache_, kSlotBytes);
+         pipe.InitBuffer(order_, Align512(uint64_t(ScheduleWords(c_.world)) * sizeof(uint32_t)));
+         pipe.InitBuffer(ready_, kReadyScratchBytes);
+-        pipe.InitBuffer(forwardCache_, c_.peerSlots * kForwardPageRows * kUbBlockBytes);
+-        pipe.InitBuffer(wqe_, channels_ * capacity_ * kWqeBytes);
++        pipe.InitBuffer(forwardCache_, forwardCacheSlots_ * forwardPageRows_ * kUbBlockBytes);
++#ifndef TILEXR_EP_HT_USE_SST_SEND
++        pipe.InitBuffer(wqe_, 2U * channels_ * (capacity_ + 1U) * kWqeBytes);
++#else
++        pipe.InitBuffer(wqe_, channels_ * (capacity_ + 1U) * kWqeBytes);
++#endif
+         pipe.InitBuffer(records_, channels_ * capacity_ * kDescriptorWords * sizeof(uint64_t));
+         pipe.InitBuffer(headers_, channels_ * kWqeBytes);
++        pipe.InitBuffer(peerHeaders_, kPeerHeaderCacheLimit * jetties_ * kWqeBytes);
+         pipe.InitBuffer(queues_, Align512(uint64_t(channels_) * kQueueWords * sizeof(uint32_t)));
+         for (uint32_t slot = 0; slot < c_.peerSlots; ++slot) {
+             cachePeer_[slot] = kMaxWorld;
++            validRows_[slot] = 0;
++            remoteBase_[slot] = 0;
++#ifndef TILEXR_EP_HT_USE_SST_SEND
++            slotHeaderCacheIdx_[slot] = UINT32_MAX;
++#endif
++        }
++        for (uint32_t fslot = 0; fslot < forwardCacheSlots_; ++fslot) {
++            pagePeer_[fslot] = kMaxWorld;
++            pageBegin_[fslot] = 0;
++            pageEnd_[fslot] = 0;
+         }
+         for (uint32_t ch = 0; ch < channels_; ++ch) {
++            pending_[ch] = 0;
+             sharedLastPeer_[ch] = kMaxWorld;
++            head_[ch] = 0;
++            wqeCnt_[ch] = 0;
++            lastCqeHead_[ch] = 0;
++            channelInit_[ch] = false;
++#ifndef TILEXR_EP_HT_USE_SST_SEND
++            sq_[ch] = nullptr;
++            qp_[ch] = 0;
++            tailCached_[ch] = 0;
++#else
++            sstRow_[ch] = 0;
++            sstByte_[ch] = 0;
++#endif
++        }
++        if (!shared_) {
++            const uint32_t words = (c_.world + kRankMaskBits - 1U) / kRankMaskBits;
++            for (uint32_t j = 0; j < jetties_; ++j) {
++                for (uint32_t w = 0; w < words; ++w) {
++                    touched_[j][w] = 0;
++                }
++            }
+         }
+ #ifndef TILEXR_EP_HT_USE_SST_SEND
+         Duplicate(headers_.Get<uint32_t>(), uint32_t(0), channels_ * kWqeBytes / sizeof(uint32_t));
++        Duplicate(peerHeaders_.Get<uint32_t>(), uint32_t(0),
++            kPeerHeaderCacheLimit * jetties_ * kWqeBytes / sizeof(uint32_t));
+         SetFlag<HardEvent::V_S>(EVENT_ID0);
+         WaitFlag<HardEvent::V_S>(EVENT_ID0);
+ #endif
+@@ -244,33 +355,81 @@ public:
+         activeSlot_ = slot;
+         if (cachePeer_[slot] != peer) {
+             cachePeer_[slot] = peer;
+-            pageLoaded_[slot] = false;
+-            remoteBase_[slot] = reinterpret_cast<uint64_t>(
+-                TileXR::UDMARegisteredRemoteAddr(TileXR::GetUDMARegistry(args_), peer, 0));
+ #ifndef TILEXR_EP_HT_USE_SST_SEND
+-            auto *info = TileXR::GetUDMAInfo(args_);
+-            auto *hdrBase = reinterpret_cast<__ubuf__ uint8_t *>(headers_.Get<uint8_t>().GetPhyAddr());
+-            for (uint32_t jetty = 0; jetty < jetties_; ++jetty) {
+-                const uint32_t ch = slot * jetties_ + jetty;
+-                const uint32_t qp = Qp(slot, jetty);
+-                auto *sq = TileXR::UDMAGetWQCtx(info, peer, qp);
+-                sq_[ch] = sq;
+-                qp_[ch] = qp;
+-                auto *wqe = hdrBase + ch * kWqeBytes;
+-                TileXR::UDMAFillSqeCtx<TileXR::UDMAOpcode::WRITE>(
+-                    reinterpret_cast<__ubuf__ TileXR::UDMASqeCtx *>(wqe), nullptr,
+-                    TileXR::UDMAGetRemoteMemInfo(info, peer, qp), 0, 0);
+-                TileXR::UDMAFillSgeCtx(
+-                    reinterpret_cast<__ubuf__ TileXR::UDMASgeCtx *>(wqe + sizeof(TileXR::UDMASqeCtx)), RowBytes(),
+-                    nullptr, sq->localTokenId);
+-                if (!shared_ || !channelInit_[ch]) {
+-                    head_[ch] = queue_.Load(sq->headAddr);
+-                    tailCached_[ch] = queue_.Load(sq->tailAddr);
+-                    wqeCnt_[ch] = queue_.Load(sq->wqeCntAddr);
+-                    channelInit_[ch] = true;
++            auto *hdrBase = reinterpret_cast<__ubuf__ uint64_t *>(headers_.Get<uint64_t>().GetPhyAddr());
++            auto *cacheBase = reinterpret_cast<__ubuf__ uint64_t *>(peerHeaders_.Get<uint64_t>().GetPhyAddr());
++            uint32_t hit = UINT32_MAX;
++            for (uint32_t i = 0; i < peerHeaderCount_; ++i) {
++                if (peerHeaderPeer_[i] == peer && peerHeaderSlot_[i] == slot) {
++                    hit = i;
++                    break;
++                }
++            }
++            if (hit != UINT32_MAX) {
++                remoteBase_[slot] = peerHeaderRemoteBase_[hit];
++                slotHeaderCacheIdx_[slot] = hit;
++                if (!shared_) {
++                    CommitInFlight();
++                    auto *info = TileXR::GetUDMAInfo(args_);
++                    for (uint32_t jetty = 0; jetty < jetties_; ++jetty) {
++                        const uint32_t ch = slot * jetties_ + jetty;
++                        const uint32_t qp = Qp(slot, jetty);
++                        auto *sq = TileXR::UDMAGetWQCtx(info, peer, qp);
++                        sq_[ch] = sq;
++                        qp_[ch] = qp;
++                        head_[ch] = queue_.Load(sq->headAddr);
++                        tailCached_[ch] = queue_.Load(sq->tailAddr);
++                        wqeCnt_[ch] = queue_.Load(sq->wqeCntAddr);
++                        lastCqeHead_[ch] = head_[ch];
++                    }
++                }
++            } else {
++                if (!shared_) {
++                    CommitInFlight();
++                }
++                remoteBase_[slot] = reinterpret_cast<uint64_t>(
++                    TileXR::UDMARegisteredRemoteAddr(TileXR::GetUDMARegistry(args_), peer, 0));
++                slotHeaderCacheIdx_[slot] = UINT32_MAX;
++                auto *info = TileXR::GetUDMAInfo(args_);
++                auto *hdrBytes = reinterpret_cast<__ubuf__ uint8_t *>(hdrBase);
++                for (uint32_t jetty = 0; jetty < jetties_; ++jetty) {
++                    const uint32_t ch = slot * jetties_ + jetty;
++                    const uint32_t qp = Qp(slot, jetty);
++                    auto *sq = TileXR::UDMAGetWQCtx(info, peer, qp);
++                    sq_[ch] = sq;
++                    qp_[ch] = qp;
++                    auto *wqe = hdrBytes + ch * kWqeBytes;
++                    TileXR::UDMAFillSqeCtx<TileXR::UDMAOpcode::WRITE>(
++                        reinterpret_cast<__ubuf__ TileXR::UDMASqeCtx *>(wqe), nullptr,
++                        TileXR::UDMAGetRemoteMemInfo(info, peer, qp), 0, 0);
++                    TileXR::UDMAFillSgeCtx(
++                        reinterpret_cast<__ubuf__ TileXR::UDMASgeCtx *>(wqe + sizeof(TileXR::UDMASqeCtx)), RowBytes(),
++                        nullptr, sq->localTokenId);
++                    if (!shared_ || !channelInit_[ch]) {
++                        head_[ch] = queue_.Load(sq->headAddr);
++                        tailCached_[ch] = queue_.Load(sq->tailAddr);
++                        wqeCnt_[ch] = queue_.Load(sq->wqeCntAddr);
++                        lastCqeHead_[ch] = head_[ch];
++                        channelInit_[ch] = true;
++                    }
++                }
++                if (peerHeaderCount_ < kPeerHeaderCacheLimit) {
++                    const uint32_t idx = peerHeaderCount_++;
++                    peerHeaderPeer_[idx] = peer;
++                    peerHeaderSlot_[idx] = slot;
++                    peerHeaderRemoteBase_[idx] = remoteBase_[slot];
++                    slotHeaderCacheIdx_[slot] = idx;
++                    auto *dst = cacheBase + uint64_t(idx) * jetties_ * kWqeWords;
++                    const auto *src = hdrBase + uint64_t(slot) * jetties_ * kWqeWords;
++                    const uint32_t totalWords = jetties_ * kWqeWords;
++                    for (uint32_t w = 0; w < totalWords; ++w) {
++                        dst[w] = src[w];
++                    }
+                 }
+             }
+ #else
++            remoteBase_[slot] = reinterpret_cast<uint64_t>(
++                TileXR::UDMARegisteredRemoteAddr(TileXR::GetUDMARegistry(args_), peer, 0));
+             auto *info = TileXR::GetUDMAInfo(args_);
+             for (uint32_t jetty = 0; jetty < jetties_; ++jetty) {
+                 const uint32_t ch = slot * jetties_ + jetty;
+@@ -278,6 +437,7 @@ public:
+                 if (!shared_ || !channelInit_[ch]) {
+                     head_[ch] = queue_.Load(sq->headAddr);
+                     wqeCnt_[ch] = queue_.Load(sq->wqeCntAddr);
++                    lastCqeHead_[ch] = head_[ch];
+                     channelInit_[ch] = true;
+                 }
+             }
+@@ -303,14 +463,30 @@ public:
+         validRows_[activeSlot_] = count;
+         return count;
+     }
+-    __aicore__ Record LoadRecord(uint32_t peer, uint32_t row)
++    __aicore__ uint32_t ForwardCacheSlot(uint32_t peer, uint32_t slot)
+     {
+-        const uint32_t slot = activeSlot_;
+-        const uint32_t first = row / kForwardPageRows * kForwardPageRows;
+-        auto page = forwardCache_.Get<int32_t>()[slot * kForwardPageRows * kUbBlockBytes / sizeof(int32_t)];
+-        if (!pageLoaded_[slot] || pageBegin_[slot] != first) {
++        if (forwardCacheSlots_ <= c_.peerSlots) {
++            return slot;
++        }
++        for (uint32_t i = 0; i < forwardCacheSlots_; ++i) {
++            if (pagePeer_[i] == peer) {
++                return i;
++            }
++        }
++        const uint32_t chosen = nextForwardSlot_++;
++        if (nextForwardSlot_ == forwardCacheSlots_) {
++            nextForwardSlot_ = 0U;
++        }
++        return chosen;
++    }
++    __aicore__ uint32_t EnsureForwardPage(uint32_t peer, uint32_t slot, uint32_t row, uint32_t &fslot)
++    {
++        const uint32_t first = row / forwardPageRows_ * forwardPageRows_;
++        fslot = ForwardCacheSlot(peer, slot);
++        auto page = forwardCache_.Get<int32_t>()[fslot * forwardPageRows_ * kUbBlockBytes / sizeof(int32_t)];
++        if (pagePeer_[fslot] != peer || pageBegin_[fslot] != first) {
+             const uint32_t remaining = uint32_t(validRows_[slot]) - first;
+-            const uint32_t rows = remaining < kForwardPageRows ? remaining : kForwardPageRows;
++            const uint32_t rows = remaining < forwardPageRows_ ? remaining : forwardPageRows_;
+             GlobalTensor<int32_t> gm;
+             gm.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(
+                 forward_ + (uint64_t(peer) * c_.forwardCapacity + first) * kForwardRecordWords * sizeof(int32_t)));
+@@ -321,14 +497,56 @@ public:
+                 DataCopyPadExtParams<int32_t> {false, 0, 0, 0});
+             SetFlag<HardEvent::MTE2_S>(EVENT_ID0);
+             WaitFlag<HardEvent::MTE2_S>(EVENT_ID0);
+-            pageBegin_[slot] = first;
+-            pageLoaded_[slot] = true;
++            pagePeer_[fslot] = peer;
++            pageBegin_[fslot] = first;
++            pageEnd_[fslot] = first + rows;
+         }
++        return first;
++    }
++    __aicore__ Record LoadRecord(uint32_t peer, uint32_t row)
++    {
++        const uint32_t slot = activeSlot_;
++        uint32_t fslot = 0;
++        const uint32_t first = EnsureForwardPage(peer, slot, row, fslot);
++        auto page = forwardCache_.Get<int32_t>()[fslot * forwardPageRows_ * kUbBlockBytes / sizeof(int32_t)];
+         const uint32_t at = (row - first) * kUbBlockBytes / sizeof(int32_t);
+         return {page.GetValue(at + kTokenEnd), page.GetValue(at + kTokenId), page.GetValue(at + kPrimaryRow),
+             page.GetValue(at + kContributor), page.GetValue(at + kInputRow), page.GetValue(at + kGatherRow),
+             page.GetValue(at + kReturnSlot), 0};
+     }
++    __aicore__ uint32_t SubmitPeerBatch(PeerSchedule &peer, uint32_t tokenBegin, uint32_t tokenEnd)
++    {
++        const uint32_t slot = activeSlot_;
++        const uint64_t rowBytes = RowBytes();
++        const uint64_t tokenStrideBytes = uint64_t(c_.return_slots) * rowBytes;
++        const uint64_t remoteReturnBase = remoteBase_[slot] + c_.returnOffset;
++        auto *recBase = reinterpret_cast<__ubuf__ uint64_t *>(records_.Get<uint64_t>().GetPhyAddr());
++        uint32_t budget = gather_.visitRows ? gather_.visitRows : (kRowsPerPeerVisit * jetties_);
++        while (budget && peer.range.begin < peer.range.end) {
++            uint32_t fslot = 0;
++            EnsureForwardPage(peer.peer, slot, uint32_t(peer.range.begin), fslot);
++            auto *pageBase = reinterpret_cast<__ubuf__ const int32_t *>(
++                forwardCache_.Get<int32_t>()[fslot * forwardPageRows_ * kUbBlockBytes / sizeof(int32_t)].GetPhyAddr());
++            const uint32_t beforeOrdinal = peer.ordinal;
++            bool hitCapacity = false;
++            const uint32_t status = ScanInterSendPage(pageBase, recBase, pending_, pendingMask_, pageBegin_[fslot],
++                pageEnd_[fslot], peer.range, peer.ordinal, tokenBegin, tokenEnd, c_.inputRows, c_.partialRows,
++                c_.inputOffset, c_.partialOffset, remoteReturnBase, rowBytes, tokenStrideBytes, slot * jetties_,
++                c_.portJetties[0], c_.portJetties[1], jetties_, capacity_, budget, hitCapacity);
++            if (status != Success) {
++                return status;
++            }
++            const uint32_t consumed = peer.ordinal - beforeOrdinal;
++            budget -= consumed;
++            if (hitCapacity) {
++                const uint32_t flushed = Flush();
++                if (flushed != Success) {
++                    return flushed;
++                }
++            }
++        }
++        return Success;
++    }
+     __aicore__ bool ProbeReady(uint32_t stage, bool firstProbe)
+     {
+ #if defined(TILEXR_ENABLE_PROFILING) && TILEXR_ENABLE_PROFILING == 1
+@@ -357,6 +575,7 @@ public:
+     __aicore__ uint32_t BindPeer(uint32_t slot, uint32_t peer, int32_t count, bool &ready, bool &advanced)
+     {
+         ready = true;
++#ifdef TILEXR_EP_HT_USE_SST_SEND
+         if (shared_ && cachePeer_[slot] != peer) {
+             auto *info = TileXR::GetUDMAInfo(args_);
+             for (uint32_t jetty = 0; jetty < jetties_; ++jetty) {
+@@ -376,12 +595,12 @@ public:
+                 ready &= drained;
+                 if (drained) {
+                     sharedLastPeer_[ch] = kMaxWorld;
+-#ifndef TILEXR_EP_HT_USE_SST_SEND
+-                    tailCached_[ch] = head_[ch];
+-#endif
+                 }
+             }
+         }
++#else
++        (void)advanced;
++#endif
+         if (ready) {
+             SelectPeer(slot, peer, count);
+         }
+@@ -390,6 +609,9 @@ public:
+ 
+     __aicore__ uint32_t WaitReady(uint32_t stage)
+     {
++        if (readyThrough_ != int64_t(stage)) {
++            CommitInFlight();
++        }
+         chunk_ = stage % c_.chunks;
+         const uint32_t group = stage / c_.chunks;
+         const uint32_t key = (uint32_t(readyThrough_ == int64_t(stage)) << 21) | (group << 15) | chunk_;
+@@ -506,7 +728,8 @@ public:
+         chunk_ = cursor.chunk;
+         uint64_t channel = uint64_t(1) << cursor.jetty;
+         if (pendingMask_ & channel) {
+-            return FlushPass<Nonblocking>(channel, advanced);
++            uint64_t noSo = 0;
++            return FlushPass<Nonblocking, true>(channel, noSo, cursor.chunk, cursor.done, advanced);
+         }
+         if (cursor.row < cursor.rowEnd) {
+             const uint32_t end = cursor.rowEnd - cursor.row < capacity_ ? cursor.rowEnd : cursor.row + capacity_;
+@@ -522,7 +745,23 @@ public:
+                     gather_.gatherOffset + (packed >> 32) * RowBytes());
+             }
+             Mark(true);
+-            return FlushPass<Nonblocking>(channel, advanced);
++#ifndef TILEXR_EP_HT_USE_SST_SEND
++            if (cursor.row == cursor.rowEnd) {
++                uint64_t soMask = channel;
++                const uint32_t status = FlushPass<Nonblocking, true>(channel, soMask, cursor.chunk, cursor.done, advanced);
++                if (!soMask) {
++                    cursor.peer = kMaxWorld;
++                    if (++cursor.task == cursor.end) {
++                        MarkInter(Profile::InterGatherEnd, cursor.chunk);
++                        ++cursor.chunk;
++                        cursor.loaded = false;
++                    }
++                }
++                return status;
++            }
++#endif
++            uint64_t noSo = 0;
++            return FlushPass<Nonblocking, true>(channel, noSo, cursor.chunk, cursor.done, advanced);
+         }
+ 
+         const uint32_t status = NotifyPass<true, Nonblocking>(channel, cursor.chunk, cursor.done, advanced);
+@@ -548,6 +787,9 @@ public:
+             if (status != Success) {
+                 return status;
+             }
++            if (!advanced) {
++                CommitInFlight();
++            }
+             idle = advanced ? 0 : idle + 1U;
+             if (idle == c_.waitIterations) {
+                 return TransportError;
+@@ -591,35 +833,77 @@ public:
+         }
+ 
+         if (pendingMask_ & channels) {
+-            return FlushPass<true>(channels, advanced);
++#ifndef TILEXR_EP_HT_USE_SST_SEND
++            if (peer.range.begin == peer.range.end) {
++                const uint32_t status = FlushPass<true, false>(channels, cursor.signals, chunk, 0, advanced);
++                if (status == Success && !cursor.signals && !(pendingMask_ & channels)) {
++                    cursor.chunk = UINT32_MAX;
++                    cursor.loaded = false;
++                }
++                return status;
++            }
++#endif
++            uint64_t noSo = 0;
++            return FlushPass<true, false>(channels, noSo, chunk, 0, advanced);
+         }
+         if (peer.range.begin < peer.range.end) {
+             const uint32_t tokenBegin = chunk ? ChunkEnd(c_, chunk - 1) : 0;
+             const uint32_t tokenEnd = ChunkEnd(c_, chunk);
+-            do {
+-                const Record record = LoadRecord(peer.peer, peer.range.begin);
+-                if (!ValidReturnRecord(c_, peer.range, record, tokenBegin, tokenEnd)) {
+-                    return InvalidRoute;
++            const uint64_t rowBytes = RowBytes();
++            const uint64_t tokenStrideBytes = uint64_t(c_.return_slots) * rowBytes;
++            const uint64_t remoteReturnBase = remoteBase_[slot] + c_.returnOffset;
++            auto *recBase = reinterpret_cast<__ubuf__ uint64_t *>(records_.Get<uint64_t>().GetPhyAddr());
++            // 轮转粒度开关：interVisitRows==0 时保持满批，显式指定 >0 时按小片切分轮转以防 incast。
++            uint32_t budget = gather_.visitRows ? gather_.visitRows : (capacity_ * jetties_);
++            while (budget && peer.range.begin < peer.range.end) {
++                uint32_t fslot = 0;
++                EnsureForwardPage(peer.peer, slot, uint32_t(peer.range.begin), fslot);
++                auto *pageBase = reinterpret_cast<__ubuf__ const int32_t *>(
++                    forwardCache_.Get<int32_t>()[fslot * forwardPageRows_ * kUbBlockBytes / sizeof(int32_t)].GetPhyAddr());
++                const uint32_t beforeOrdinal = peer.ordinal;
++                bool hitCapacity = false;
++                const uint32_t status = ScanInterSendPage(pageBase, recBase, pending_, pendingMask_, pageBegin_[fslot],
++                    pageEnd_[fslot], peer.range, peer.ordinal, tokenBegin, tokenEnd, c_.inputRows, c_.partialRows,
++                    c_.inputOffset, c_.partialOffset, remoteReturnBase, rowBytes, tokenStrideBytes, slot * jetties_,
++                    c_.portJetties[0], c_.portJetties[1], jetties_, capacity_, budget, hitCapacity);
++                if (status != Success) {
++                    return status;
+                 }
+-                const uint32_t jetty = SelectJetty(c_, peer.ordinal++);
+-                const uint64_t base = record.contributor < 0 ? c_.inputOffset : c_.partialOffset;
+-                const uint32_t channel = AppendAddress(jetty, base + uint64_t(record.primary) * RowBytes(),
+-                    ReturnOffset(c_, record.token, record.returnSlot));
+-                peer.range.begin = record.end;
+-                if (pending_[channel] == capacity_) {
++                budget -= (peer.ordinal - beforeOrdinal);
++                if (hitCapacity) {
+                     break;
+                 }
+-            } while (peer.range.begin < peer.range.end);
++            }
+             Mark(true);
+-            return FlushPass<true>(channels, advanced);
++#ifndef TILEXR_EP_HT_USE_SST_SEND
++            if (peer.range.begin == peer.range.end) {
++                const uint32_t status = FlushPass<true, false>(channels, cursor.signals, chunk, 0, advanced);
++                if (status == Success && !cursor.signals && !(pendingMask_ & channels)) {
++                    cursor.chunk = UINT32_MAX;
++                    cursor.loaded = false;
++                }
++                return status;
++            }
++#endif
++            uint64_t noSo = 0;
++            return FlushPass<true, false>(channels, noSo, chunk, 0, advanced);
+         }
+ 
++#ifndef TILEXR_EP_HT_USE_SST_SEND
++        const uint32_t status = FlushPass<true, false>(channels, cursor.signals, chunk, 0, advanced);
++        if (status == Success && !cursor.signals) {
++            cursor.chunk = UINT32_MAX;
++            cursor.loaded = false;
++        }
++        return status;
++#else
+         const uint32_t status = NotifyPass<false, true>(cursor.signals, chunk, 0, advanced);
+         if (!cursor.signals) {
+             cursor.chunk = UINT32_MAX;
+             cursor.loaded = false;
+         }
+         return status;
++#endif
+     }
+ 
+     __aicore__ uint32_t Interleave(TPipe &pipe)
+@@ -636,7 +920,7 @@ public:
+             }
+             return Success;
+         }
+-        ReturnCursor returns[kMaxPeersPerOwner] {};
++        ReturnCursor returns[kMaxPeersPerOwner];
+         uint32_t ids[kMaxPeersPerOwner], order[kMaxPeersPerOwner];
+         uint32_t groupIds[kMaxPeersPerOwner], groupForVisit[kMaxPeersPerOwner];
+         uint32_t groupIndex[kMaxWorld];
+@@ -647,7 +931,7 @@ public:
+         for (uint32_t visit = 0; visit < count; ++visit) {
+             const uint32_t peer = PeerAt(PeerOrdinal(c_, owner_, visit));
+             ids[visit] = peer;
+-            returns[visit].route = {peer, 0, {}, -1};
++            returns[visit] = {{peer, 0, {0, 0}, -1}, UINT32_MAX, 0, false};
+             const uint32_t group = GroupForPeer(peer);
+             if (groupIndex[group] == kMaxWorld) {
+                 groupIds[groups] = group;
+@@ -702,7 +986,8 @@ public:
+             while (pending) {
+                 bool advanced = false, waitingSq = gather.chunk < c_.chunks;
+                 for (uint32_t group = 0; group < groups; ++group) {
+-                    advanced |= pages[group].Probe(groupIds[group] * c_.chunks, ready[group * pageWords], *this);
++                    advanced |= pages[group].Probe(
++                        groupIds[group] * c_.chunks, ready[group * pageWords], *this);
+                 }
+                 const bool gatherBuffered = (pendingMask_ & gatherChannels) && held[0] == UINT32_MAX;
+                 const bool gatherFirst = gatherTurn || gatherBuffered;
+@@ -756,6 +1041,9 @@ public:
+                         gatherTurn = false;
+                     }
+                 }
++                if (!advanced) {
++                    CommitInFlight();
++                }
+                 idle = advanced ? 0 : idle + 1U;
+                 if ((pending || gather.chunk < c_.chunks) && idle == c_.waitIterations) {
+                     return waitingSq ? TransportError : ReadyTimeout;
+@@ -769,6 +1057,9 @@ public:
+             if (status != Success) {
+                 return status;
+             }
++            if (!advanced) {
++                CommitInFlight();
++            }
+             idle = advanced ? 0 : idle + 1U;
+             if (idle == c_.waitIterations) {
+                 return TransportError;
+@@ -781,9 +1072,10 @@ public:
+     {
+         Mark(true);
+         uint64_t idle = 0;
++        uint64_t noSo = 0;
+         while (pendingMask_) {
+             bool advanced = false;
+-            const uint32_t status = FlushPass<false>(pendingMask_, advanced);
++            const uint32_t status = FlushPass<false, false>(pendingMask_, noSo, chunk_, 0, advanced);
+             if (status != Success) {
+                 return status;
+             }
+@@ -795,20 +1087,55 @@ public:
+         return Success;
+     }
+ 
+-    template <bool Nonblocking>
+-    __aicore__ uint32_t FlushPass(uint64_t mask, bool &advanced)
++    __aicore__ uint32_t FlushAndNotifyActivePeers(uint32_t active, uint32_t chunk)
++    {
++#ifdef TILEXR_EP_HT_USE_SST_SEND
++        const uint32_t status = Flush();
++        return status == Success ? NotifyActivePeers(active, chunk) : status;
++#else
++        Mark(true);
++        uint64_t soMask = RankMask(active * jetties_);
++        uint64_t idle = 0;
++        while (pendingMask_ || soMask) {
++            bool advanced = false;
++            const uint32_t status = FlushPass<false, false>(pendingMask_ | soMask, soMask, chunk, 0, advanced);
++            if (status != Success) {
++                return status;
++            }
++            idle = advanced ? 0 : idle + 1U;
++            if (idle == c_.waitIterations) {
++                return TransportError;
++            }
++        }
++        return Success;
++#endif
++    }
++
++    template <bool Nonblocking, bool Gather = false>
++    __aicore__ uint32_t FlushPass(uint64_t mask, uint64_t &soMask, uint32_t chunk, uint64_t gatherDone, bool &advanced)
+     {
+ #ifdef TILEXR_EP_HT_USE_SST_SEND
++        (void)soMask;
++        (void)chunk;
++        (void)gatherDone;
+         return FlushSst(mask, advanced);
+ #else
+         auto *info = TileXR::GetUDMAInfo(args_);
+         auto queues = queues_.Get<uint32_t>();
++        auto soDestinations = metadata_.Get<uint64_t>();
+         uint32_t activeChannels = 0;
+         uint32_t totalPending = 0;
+-        for (uint64_t bits = pendingMask_ & mask; bits; bits &= bits - 1U) {
++        const uint64_t workMask = (pendingMask_ & mask) | (soMask & mask);
++        for (uint64_t bits = workMask; bits; bits &= bits - 1U) {
+             const uint32_t channel = __builtin_ctzll(bits);
+-            const uint32_t count = pending_[channel];
+-            const uint32_t peer = cachePeer_[channel / jetties_];
++            const uint32_t dataCount = pending_[channel];
++            const bool hasSo = (soMask & (uint64_t(1) << channel)) != 0U;
++            const uint32_t count = dataCount + uint32_t(hasSo);
++            if (!count) {
++                continue;
++            }
++            const uint32_t slot = channel / jetties_, jetty = channel % jetties_;
++            const uint32_t peer = cachePeer_[slot];
+             bool ready = true;
+             if (ReserveChannel<Nonblocking>(info, channel, peer, count + 1U, ready, advanced) != Success) {
+                 return TransportError;
+@@ -819,10 +1146,17 @@ public:
+             if (!activeChannels) {
+                 MarkInter(Profile::InterFlushBegin, chunk_);
+             }
++            if (hasSo) {
++                soDestinations.SetValue(channel,
++                    remoteBase_[slot] + (Gather ? gatherDone : CompletionOffset(c_, c_.rank, chunk, jetty)));
++            }
++            const bool dataCqe = !hasSo && (head_[channel] + count - lastCqeHead_[channel] >= kUnsignaledWqeLimit);
++            const uint32_t hdrIdx = slotHeaderCacheIdx_[slot] < kPeerHeaderCacheLimit ? slotHeaderCacheIdx_[slot] : 0x3FU;
+             const uint32_t base = activeChannels * kQueueWords;
+             queues.SetValue(base, totalPending + count);
+             queues.SetValue(base + 1U, head_[channel]);
+-            queues.SetValue(base + 2U, channel);
++            queues.SetValue(base + 2U,
++                channel | (uint32_t(dataCqe) << 16U) | (uint32_t(hasSo) << 17U) | (hdrIdx << 18U) | (jetty << 24U));
+             queues.SetValue(base + 3U, totalPending);
+             totalPending += count;
+             ++activeChannels;
+@@ -830,27 +1164,96 @@ public:
+         if (!totalPending) {
+             return Success;
+         }
++        const uint32_t wqeStride = capacity_ + 1U;
++        const bool useDoubleBuf = gather_.wqeDoubleBuf && !detailed_;
++        if (useDoubleBuf) {
++            const uint32_t bank = curWqeBank_;
++            const auto ev = bank ? EVENT_ID1 : EVENT_ID0;
++            const uint64_t bankOffsetBytes = uint64_t(bank) * channels_ * wqeStride * kWqeBytes;
++            SetFlag<HardEvent::S_V>(ev);
++            WaitFlag<HardEvent::S_V>(ev);
++            Simt::VF_CALL<BuildFanoutWqesVf>(Simt::Dim3 {kBuildThreads, 1, 1},
++                reinterpret_cast<__ubuf__ uint64_t *>(wqe_.Get<uint8_t>().GetPhyAddr() + bankOffsetBytes),
++                reinterpret_cast<__ubuf__ const uint64_t *>(headers_.Get<uint64_t>().GetPhyAddr()),
++                reinterpret_cast<__ubuf__ const uint64_t *>(peerHeaders_.Get<uint64_t>().GetPhyAddr()),
++                reinterpret_cast<__ubuf__ const uint64_t *>(records_.Get<uint64_t>().GetPhyAddr()),
++                reinterpret_cast<__ubuf__ const uint32_t *>(queues.GetPhyAddr()),
++                reinterpret_cast<__ubuf__ const uint64_t *>(soDestinations.GetPhyAddr()), activeChannels, totalPending,
++                capacity_, jetties_, reinterpret_cast<uint64_t>(workspace_), RowBytes(), SignalAddress());
++            SetFlag<HardEvent::V_MTE3>(ev);
++            SetFlag<HardEvent::V_S>(ev);
++            // 先提交上一批在途 MTE3 并按严格顺序敲门铃，再启动本批 MTE3；随后不等待本批 MTE3，
++            // 立即返回让标量/MTE2 扫描与下一批 WQE 构造和本批 MTE3 并行。
++            CommitInFlight();
++            WaitFlag<HardEvent::V_MTE3>(ev);
++            for (uint32_t k = 0; k < activeChannels; ++k) {
++                const uint32_t base = k * kQueueWords;
++                const uint32_t meta = queues.GetValue(base + 2U);
++                const uint32_t channel = meta & 0xFFFFU;
++                const uint32_t count = queues.GetValue(base) - queues.GetValue(base + 3U);
++                auto *sq = sq_[channel];
++                const uint32_t index = head_[channel] % sq->depth;
++                const uint32_t first = count < sq->depth - index ? count : sq->depth - index;
++                auto source = wqe_.Get<uint8_t>()[bankOffsetBytes + uint64_t(channel) * wqeStride * kWqeBytes];
++                TileXR::UDMAMte3CopyToSq(
++                    source, 0, reinterpret_cast<__gm__ uint8_t *>(sq->bufAddr) + index * kWqeBytes, first * kWqeBytes);
++                if (first != count) {
++                    TileXR::UDMAMte3CopyToSq(source, first * kWqeBytes, reinterpret_cast<__gm__ uint8_t *>(sq->bufAddr),
++                        (count - first) * kWqeBytes);
++                }
++                const bool requestedCqe = (meta & ((1U << 16U) | (1U << 17U))) != 0U;
++                const bool hasSo = (meta & (1U << 17U)) != 0U;
++                const uint32_t slot = channel / jetties_, jetty = channel % jetties_;
++                const uint32_t peer = cachePeer_[slot];
++                head_[channel] += count;
++                if (requestedCqe) {
++                    lastCqeHead_[channel] = head_[channel];
++                    ++wqeCnt_[channel];
++                }
++                inFlightSq_[k] = sq;
++                inFlightHead_[k] = head_[channel];
++                inFlightReqCqe_[k] = requestedCqe;
++                inFlightWqeCnt_[k] = wqeCnt_[channel];
++                RecordTouched(channel, jetty, peer);
++                pending_[channel] = 0;
++                pendingMask_ &= ~(uint64_t(1) << channel);
++                if (hasSo) {
++                    soMask &= ~(uint64_t(1) << channel);
++                }
++            }
++            SetFlag<HardEvent::MTE3_S>(ev);
++            inFlight_ = true;
++            inFlightBank_ = bank;
++            inFlightCount_ = activeChannels;
++            curWqeBank_ = bank ^ 1U;
++            WaitFlag<HardEvent::V_S>(ev);
++            advanced = true;
++            return Success;
++        }
+         SetFlag<HardEvent::S_V>(EVENT_ID0);
+         WaitFlag<HardEvent::S_V>(EVENT_ID0);
+         MarkInter(Profile::InterWqeBuildBegin, totalPending);
+         Simt::VF_CALL<BuildFanoutWqesVf>(Simt::Dim3 {kBuildThreads, 1, 1},
+             reinterpret_cast<__ubuf__ uint64_t *>(wqe_.Get<uint8_t>().GetPhyAddr()),
+             reinterpret_cast<__ubuf__ const uint64_t *>(headers_.Get<uint64_t>().GetPhyAddr()),
++            reinterpret_cast<__ubuf__ const uint64_t *>(peerHeaders_.Get<uint64_t>().GetPhyAddr()),
+             reinterpret_cast<__ubuf__ const uint64_t *>(records_.Get<uint64_t>().GetPhyAddr()),
+-            reinterpret_cast<__ubuf__ const uint32_t *>(queues.GetPhyAddr()), activeChannels, totalPending, capacity_,
+-            reinterpret_cast<uint64_t>(workspace_), RowBytes());
++            reinterpret_cast<__ubuf__ const uint32_t *>(queues.GetPhyAddr()),
++            reinterpret_cast<__ubuf__ const uint64_t *>(soDestinations.GetPhyAddr()), activeChannels, totalPending,
++            capacity_, jetties_, reinterpret_cast<uint64_t>(workspace_), RowBytes(), SignalAddress());
+         SetFlag<HardEvent::V_MTE3>(EVENT_ID0);
+         WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
+         MarkInter(Profile::InterWqeBuildEnd, totalPending);
+         // 提交所有 SQ 搬运，等待一次 MTE3 完成后再敲各队列门铃。
+         MarkInter(Profile::InterSqCopyBegin, activeChannels);
+         for (uint32_t k = 0; k < activeChannels; ++k) {
+-            const uint32_t channel = queues.GetValue(k * kQueueWords + 2U);
+-            const uint32_t count = pending_[channel];
++            const uint32_t base = k * kQueueWords;
++            const uint32_t channel = queues.GetValue(base + 2U) & 0xFFFFU;
++            const uint32_t count = queues.GetValue(base) - queues.GetValue(base + 3U);
+             auto *sq = sq_[channel];
+             const uint32_t index = head_[channel] % sq->depth;
+             const uint32_t first = count < sq->depth - index ? count : sq->depth - index;
+-            auto source = wqe_.Get<uint8_t>()[channel * capacity_ * kWqeBytes];
++            auto source = wqe_.Get<uint8_t>()[channel * wqeStride * kWqeBytes];
+             TileXR::UDMAMte3CopyToSq(
+                 source, 0, reinterpret_cast<__gm__ uint8_t *>(sq->bufAddr) + index * kWqeBytes, first * kWqeBytes);
+             if (first != count) {
+@@ -866,15 +1269,22 @@ public:
+         uint64_t bellCycles[kMaxChannels];
+ #endif
+         for (uint32_t k = 0; k < activeChannels; ++k) {
+-            const uint32_t channel = queues.GetValue(k * kQueueWords + 2U);
+-            const uint32_t count = pending_[channel];
++            const uint32_t base = k * kQueueWords;
++            const uint32_t meta = queues.GetValue(base + 2U);
++            const uint32_t channel = meta & 0xFFFFU;
++            const bool requestedCqe = (meta & ((1U << 16U) | (1U << 17U))) != 0U;
++            const bool hasSo = (meta & (1U << 17U)) != 0U;
++            const uint32_t count = queues.GetValue(base) - queues.GetValue(base + 3U);
+             const uint32_t slot = channel / jetties_, jetty = channel % jetties_;
+             const uint32_t peer = cachePeer_[slot];
+             auto *sq = sq_[channel];
+             head_[channel] += count;
+-            ++wqeCnt_[channel];
+             queue_.Store(sq->headAddr, head_[channel]);
+-            queue_.Store(sq->wqeCntAddr, wqeCnt_[channel]);
++            if (requestedCqe) {
++                lastCqeHead_[channel] = head_[channel];
++                ++wqeCnt_[channel];
++                queue_.Store(sq->wqeCntAddr, wqeCnt_[channel]);
++            }
+ #if defined(TILEXR_ENABLE_PROFILING) && TILEXR_ENABLE_PROFILING == 1
+             if (detailed_) {
+                 bellCycles[k] = GetSystemCycle();
+@@ -884,6 +1294,9 @@ public:
+             RecordTouched(channel, jetty, peer);
+             pending_[channel] = 0;
+             pendingMask_ &= ~(uint64_t(1) << channel);
++            if (hasSo) {
++                soMask &= ~(uint64_t(1) << channel);
++            }
+         }
+         advanced = true;
+         MarkInter(Profile::InterDoorbellsEnd, activeChannels);
+@@ -891,8 +1304,9 @@ public:
+         if (detailed_) {
+             for (uint32_t k = 0; k < activeChannels; ++k) {
+                 const uint32_t base = k * kQueueWords;
+-                RecordSubmission(queues.GetValue(base + 2U), queues.GetValue(base) - queues.GetValue(base + 3U),
+-                    false, bellCycles[k]);
++                const uint32_t meta = queues.GetValue(base + 2U);
++                RecordSubmission(meta & 0xFFFFU, queues.GetValue(base) - queues.GetValue(base + 3U),
++                    (meta & (1U << 17U)) != 0U, bellCycles[k]);
+             }
+         }
+ #endif
+@@ -956,90 +1370,12 @@ public:
+         }
+         return Success;
+ #else
+-        auto *info = TileXR::GetUDMAInfo(args_);
+-        auto heads = queues_.Get<uint32_t>();
+-        auto destinations = metadata_.Get<uint64_t>();
+-        MarkInter(Profile::InterSoBegin, chunk);
+-        uint64_t active = 0;
+-        for (uint64_t bits = pendingMask; bits; bits &= bits - 1U) {
+-            const uint32_t channel = __builtin_ctzll(bits);
+-            const uint32_t slot = channel / jetties_, jetty = channel % jetties_;
+-            const uint32_t peer = cachePeer_[slot];
+-            bool ready = true;
+-            if (ReserveChannel<Nonblocking>(info, channel, peer, 1U, ready, advanced) != Success) {
+-                return TransportError;
+-            }
+-            if (!ready) {
+-                continue;
+-            }
+-            active |= uint64_t(1) << channel;
+-            heads.SetValue(channel, head_[channel]);
+-            destinations.SetValue(channel, remoteBase_[slot] + (Gather ? gatherDone : CompletionOffset(c_, c_.rank, chunk, jetty)));
+-        }
+-        if (!active) {
+-            return Success;
+-        }
+-        const uint32_t count = __builtin_popcountll(active);
+-        SetFlag<HardEvent::S_V>(EVENT_ID0);
+-        WaitFlag<HardEvent::S_V>(EVENT_ID0);
+-        MarkInter(Profile::InterWqeBuildBegin, count);
+-        Simt::VF_CALL<BuildFanoutSoWqesVf>(Simt::Dim3 {kBuildThreads, 1, 1},
+-            reinterpret_cast<__ubuf__ uint64_t *>(wqe_.Get<uint8_t>().GetPhyAddr()),
+-            reinterpret_cast<__ubuf__ const uint64_t *>(headers_.Get<uint64_t>().GetPhyAddr()),
+-            reinterpret_cast<__ubuf__ const uint64_t *>(destinations.GetPhyAddr()),
+-            reinterpret_cast<__ubuf__ const uint32_t *>(heads.GetPhyAddr()), active, SignalAddress());
+-        SetFlag<HardEvent::V_MTE3>(EVENT_ID0);
+-        WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
+-        MarkInter(Profile::InterWqeBuildEnd, count);
+-        MarkInter(Profile::InterSqCopyBegin, count);
+-        for (uint64_t bits = active; bits; bits &= bits - 1U) {
+-            const uint32_t channel = __builtin_ctzll(bits);
+-            auto *sq = sq_[channel];
+-            const uint32_t index = head_[channel] % sq->depth;
+-            TileXR::UDMAMte3CopyToSq(wqe_.Get<uint8_t>()[channel * kWqeBytes], 0,
+-                reinterpret_cast<__gm__ uint8_t *>(sq->bufAddr) + index * kWqeBytes, kWqeBytes);
+-        }
+-        SetFlag<HardEvent::MTE3_S>(EVENT_ID0);
+-        WaitFlag<HardEvent::MTE3_S>(EVENT_ID0);
+-        MarkInter(Profile::InterSqCopyEnd, count);
+-        MarkInter(Profile::InterDoorbellsBegin, count);
+-#if defined(TILEXR_ENABLE_PROFILING) && TILEXR_ENABLE_PROFILING == 1
+-        uint64_t bellCycles[kMaxChannels];
+-#endif
+-        for (uint64_t bits = active; bits; bits &= bits - 1U) {
+-            const uint32_t channel = __builtin_ctzll(bits);
+-            const uint32_t slot = channel / jetties_, jetty = channel % jetties_;
+-            const uint32_t peer = cachePeer_[slot];
+-            auto *sq = sq_[channel];
+-            ++head_[channel];
+-            ++wqeCnt_[channel];
+-            queue_.Store(sq->headAddr, head_[channel]);
+-            queue_.Store(sq->wqeCntAddr, wqeCnt_[channel]);
+-#if defined(TILEXR_ENABLE_PROFILING) && TILEXR_ENABLE_PROFILING == 1
+-            if (detailed_) {
+-                bellCycles[channel] = GetSystemCycle();
+-            }
+-#endif
+-            TileXR::UDMARingDoorbell(head_[channel], sq);
+-            RecordTouched(channel, jetty, peer);
+-        }
+-        MarkInter(Profile::InterDoorbellsEnd, count);
+-#if defined(TILEXR_ENABLE_PROFILING) && TILEXR_ENABLE_PROFILING == 1
+-        if (detailed_) {
+-            for (uint64_t bits = active; bits; bits &= bits - 1U) {
+-                const uint32_t channel = __builtin_ctzll(bits);
+-                RecordSubmission(channel, 1, true, bellCycles[channel]);
+-            }
+-        }
+-#endif
+-        pendingMask &= ~active;
+-        advanced = true;
+-        MarkInter(Profile::InterSoEnd, chunk);
+-        return Success;
++        return FlushPass<Nonblocking, Gather>(pendingMask, pendingMask, chunk, gatherDone, advanced);
+ #endif
+     }
+     __aicore__ uint32_t Drain()
+     {
++        CommitInFlight();
+         MarkInter(Profile::InterDrainBegin);
+         InterCompletionTrace trace {detailed_ ? &writer_ : nullptr};
+         auto *info = TileXR::GetUDMAInfo(args_);
+@@ -1129,11 +1465,34 @@ private:
+             touched_[jetty][peer / kRankMaskBits] |= uint64_t(1) << (peer % kRankMaskBits);
+         }
+     }
++    __aicore__ void CommitInFlight()
++    {
++#ifndef TILEXR_EP_HT_USE_SST_SEND
++        if (!inFlight_) {
++            return;
++        }
++        const auto ev = inFlightBank_ ? EVENT_ID1 : EVENT_ID0;
++        WaitFlag<HardEvent::MTE3_S>(ev);
++        for (uint32_t k = 0; k < inFlightCount_; ++k) {
++            auto *sq = inFlightSq_[k];
++            queue_.Store(sq->headAddr, inFlightHead_[k]);
++            if (inFlightReqCqe_[k]) {
++                queue_.Store(sq->wqeCntAddr, inFlightWqeCnt_[k]);
++            }
++            TileXR::UDMARingDoorbell(inFlightHead_[k], sq);
++        }
++        inFlight_ = false;
++        inFlightCount_ = 0;
++#endif
++    }
+ #ifndef TILEXR_EP_HT_USE_SST_SEND
+     template <bool Nonblocking>
+     __aicore__ uint32_t ReserveChannel(__gm__ TileXR::UDMAInfo *info, uint32_t ch, uint32_t peer,
+         uint32_t needed, bool &ready, bool &advanced)
+     {
++        if (head_[ch] - tailCached_[ch] + needed > sq_[ch]->depth && inFlight_) {
++            CommitInFlight();
++        }
+         if constexpr (!Nonblocking) {
+             return EnsureSqSpace(info, ch, peer, needed);
+         }
+@@ -1257,29 +1616,38 @@ private:
+     uint32_t owner_, qpOwner_;
+     InterGatherView gather_;
+     uint32_t gatherPage_ = UINT32_MAX;
+-    uint32_t jetties_, channels_, capacity_, activeSlot_ = 0, chunk_ = 0;
++    uint32_t jetties_, channels_, capacity_, forwardPageRows_, forwardCacheSlots_, activeSlot_ = 0, chunk_ = 0;
++    uint32_t nextForwardSlot_ = 0;
+     bool shared_;
+     QueueState queue_;
+     TileXR::Profiling::DirectWriter &writer_;
+     uint32_t remoteBegin_ = 0;
+     bool detailed_;
+     int64_t readyThrough_ = -1;
+-    uint32_t cachePeer_[kMaxPeersPerOwner] {}, pageBegin_[kMaxPeersPerOwner] {};
+-    uint64_t remoteBase_[kMaxPeersPerOwner] {};
+-    int32_t validRows_[kMaxPeersPerOwner] {};
+-    bool pageLoaded_[kMaxPeersPerOwner] {};
++    uint32_t cachePeer_[kMaxChannels], pagePeer_[kMaxChannels], pageBegin_[kMaxChannels], pageEnd_[kMaxChannels];
++    uint64_t remoteBase_[kMaxChannels];
++    int32_t validRows_[kMaxChannels];
++    uint32_t peerHeaderCount_ = 0;
++    uint32_t peerHeaderPeer_[kPeerHeaderCacheLimit], peerHeaderSlot_[kPeerHeaderCacheLimit];
++    uint64_t peerHeaderRemoteBase_[kPeerHeaderCacheLimit];
+     uint64_t pendingMask_ = 0;
+-    uint32_t pending_[kMaxChannels] {}, sharedLastPeer_[kMaxChannels] {};
+-    uint64_t touched_[kMaxJettiesPerPeer][kRankMaskWords] {};
+-    uint32_t head_[kMaxChannels] {}, wqeCnt_[kMaxChannels] {};
+-    bool channelInit_[kMaxChannels] {};
++    uint32_t pending_[kMaxChannels], sharedLastPeer_[kMaxChannels];
++    uint64_t touched_[kMaxJettiesPerPeer][kRankMaskWords];
++    uint32_t head_[kMaxChannels], wqeCnt_[kMaxChannels], lastCqeHead_[kMaxChannels];
++    bool channelInit_[kMaxChannels];
+ #ifndef TILEXR_EP_HT_USE_SST_SEND
+-    __gm__ TileXR::UDMAWQCtx *sq_[kMaxChannels] {};
+-    uint32_t qp_[kMaxChannels] {}, tailCached_[kMaxChannels] {};
++    __gm__ TileXR::UDMAWQCtx *sq_[kMaxChannels];
++    uint32_t qp_[kMaxChannels], tailCached_[kMaxChannels];
++    uint32_t slotHeaderCacheIdx_[kMaxChannels];
++    bool inFlight_ = false;
++    uint32_t curWqeBank_ = 0, inFlightBank_ = 0, inFlightCount_ = 0;
++    __gm__ TileXR::UDMAWQCtx *inFlightSq_[kMaxChannels];
++    uint32_t inFlightHead_[kMaxChannels], inFlightWqeCnt_[kMaxChannels];
++    bool inFlightReqCqe_[kMaxChannels];
+ #else
+-    uint32_t sstRow_[kMaxChannels] {}, sstByte_[kMaxChannels] {};
++    uint32_t sstRow_[kMaxChannels], sstByte_[kMaxChannels];
+ #endif
+-    TBuf<QuePosition::VECCALC> metadata_, rangesCache_, order_, ready_, gatherControl_, forwardCache_, records_, headers_, queues_;
++    TBuf<QuePosition::VECCALC> metadata_, rangesCache_, order_, ready_, gatherControl_, forwardCache_, records_, headers_, peerHeaders_, queues_;
+     TBuf<TPosition::VECOUT> wqe_;
+ };
+ } // namespace TileXREpHt::InterServerSendDevice
+diff --git a/src/ep/combine_ht/kernels/local_gather_worker.h b/src/ep/combine_ht/kernels/local_gather_worker.h
+index 1f94ea9..e771e1b 100644
+--- a/src/ep/combine_ht/kernels/local_gather_worker.h
++++ b/src/ep/combine_ht/kernels/local_gather_worker.h
+@@ -96,12 +96,12 @@ __aicore__ inline SqCopyTiming PublishIntraWqes(LocalTensor<uint8_t> wqes,
+ constexpr uint32_t kWqeWords = kWqeBytes / sizeof(uint64_t);
+ 
+ // 按 128 行分批并缓存固定 peer 头。SIMT 从 UB 中的 backward 页批量构造 WQE，
+-// 再交给 MTE3 发布到 SQ。
++// 再交给 MTE3 发布到 SQ。中间数据批默认无 CQE，仅在 SO 或达到阈值时请求 CQE。
+ template <bool Signal>
+ __simt_vf__ __aicore__ LAUNCH_BOUND(kBuilderThreads) inline void BuildPutWqesVf(
+     __ubuf__ uint64_t *output, __ubuf__ const uint64_t *header,
+     __ubuf__ const int64_t *records, uint32_t count, uint32_t head,
+-    uint64_t input, uint64_t remote, uint32_t bytes)
++    uint64_t input, uint64_t remote, uint32_t bytes, uint32_t requestCqe)
+ {
+     const uint32_t row = threadIdx.x;
+     if (row >= count) return;
+@@ -112,7 +112,7 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(kBuilderThreads) inline void BuildPutWqesVf(
+     const uint32_t absolute = head + row;
+     sqe->sqeBbIdx = absolute % TileXR::TILEXR_UDMA_SQ_BB_COUNT;
+     sqe->owner = (absolute & TileXR::TILEXR_UDMA_SQ_BB_COUNT) == 0;
+-    sqe->flag = row + 1 == count ? TileXR::TILEXR_UDMA_SQE_FLAG_COMPLETION : 0;
++    sqe->flag = (row + 1 == count && requestCqe) ? TileXR::TILEXR_UDMA_SQE_FLAG_COMPLETION : 0;
+     uint64_t src = input, dst = remote;
+     if (Signal) {
+         sqe->flag = TileXR::TILEXR_UDMA_SQE_FLAG_ORDERED_COMPLETION;
+@@ -131,14 +131,14 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(kBuilderThreads) inline void BuildPutWqesVf(
+ template <bool Signal>
+ __aicore__ inline void BuildPutWqes(LocalTensor<uint8_t> wqes, LocalTensor<uint8_t> header,
+     LocalTensor<int64_t> records, uint32_t count, uint32_t head,
+-    uint64_t input, uint64_t remote, uint32_t bytes)
++    uint64_t input, uint64_t remote, uint32_t bytes, uint32_t requestCqe)
+ {
+     Simt::VF_CALL<BuildPutWqesVf<Signal>>(
+         Simt::Dim3{kBuilderThreads, 1, 1},
+         reinterpret_cast<__ubuf__ uint64_t *>(wqes.GetPhyAddr()),
+         reinterpret_cast<__ubuf__ uint64_t *>(header.GetPhyAddr()),
+         reinterpret_cast<__ubuf__ int64_t *>(records.GetPhyAddr()),
+-        count, head, input, remote, bytes);
++        count, head, input, remote, bytes, requestCqe);
+ }
+ 
+ struct LocalPutBatch {
+@@ -146,7 +146,7 @@ struct LocalPutBatch {
+     LocalTensor<uint8_t> wqes, header;
+     GM_ADDR snapshot;
+     uint32_t qp;
+-    uint32_t &head, &completions;
++    uint32_t &head, &completions, &lastCqeHead;
+     uint32_t chunk;
+     TileXR::Profiling::DirectWriter &writer;
+     bool detailed;
+@@ -156,12 +156,14 @@ struct LocalPutBatch {
+         LocalTensor<int64_t> records, uint32_t count, uint64_t input, uint64_t remote, uint32_t bytes,
+         uint64_t snapshotRow, uint32_t group)
+     {
++        constexpr uint32_t kGatherUnsignaledLimit = 512U;
++        const bool requestCqe = Signal || (head + count - lastCqeHead >= kGatherUnsignaledLimit);
+         SetFlag<HardEvent::S_V>(EVENT_ID0);
+         WaitFlag<HardEvent::S_V>(EVENT_ID0);
+ #if defined(TILEXR_ENABLE_PROFILING) && TILEXR_ENABLE_PROFILING == 1
+         const uint64_t buildBegin = detailed ? GetSystemCycle() : 0;
+ #endif
+-        BuildPutWqes<Signal>(wqes, header, records, count, head, input, remote, bytes);
++        BuildPutWqes<Signal>(wqes, header, records, count, head, input, remote, bytes, uint32_t(requestCqe));
+         SetFlag<HardEvent::V_MTE3>(EVENT_ID0);
+         WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
+ #if defined(TILEXR_ENABLE_PROFILING) && TILEXR_ENABLE_PROFILING == 1
+@@ -177,9 +179,12 @@ struct LocalPutBatch {
+         const auto timing = PublishIntraWqes(wqes, sq, head, count,
+             snapshot ? snapshot + snapshotRow * kWqeBytes : nullptr, detailed);
+         head += count;
+-        ++completions;
+         state.Store(sq->headAddr, head);
+-        state.Store(sq->wqeCntAddr, completions);
++        if (requestCqe) {
++            lastCqeHead = head;
++            ++completions;
++            state.Store(sq->wqeCntAddr, completions);
++        }
+         RingIntraDoorbell(sq, qp, chunk, group, head, count, Signal, false, timing, writer, detailed);
+     }
+ };
+@@ -194,11 +199,11 @@ struct LocalSendCursor {
+     uint64_t offset, payload, count, signal;
+     bool needSo;
+ #else
+-    uint32_t offset, end, doneSlot;
++    uint32_t offset, end, doneSlot, lastCqeHead;
+ #endif
+ };
+ 
+-constexpr uint32_t kGatherControlPage = 16;
++constexpr uint32_t kGatherControlPage = 64;
+ 
+ template <typename T, uint32_t Words>
+ __aicore__ inline LocalTensor<T> GatherStageControls(LocalTensor<T> storage, __gm__ T *source,
+@@ -270,9 +275,18 @@ struct LocalUrmaSend {
+         NativeStore(signal, value, 1U);
+     }
+ 
+-    template <bool AllGather>
+-    __aicore__ static void AdvanceStage(uint32_t &group, uint32_t &chunk, uint32_t chunks)
++    template <bool AllGather, bool ChunkFirst = false>
++    __aicore__ static void AdvanceStage(uint32_t &group, uint32_t &chunk, uint32_t chunks, uint32_t stop)
+     {
++        if constexpr (ChunkFirst) {
++            if (++group != stop) {
++                return;
++            }
++            if (++chunk != chunks) {
++                group = 0;
++            }
++            return;
++        }
+         if constexpr (AllGather) {
+             if (++chunk != chunks) {
+                 return;
+@@ -282,6 +296,16 @@ struct LocalUrmaSend {
+         ++group;
+     }
+ 
++    __aicore__ static uint32_t PhysicalGatherGroup(const LocalSendView &view, uint32_t logicalGroup, bool chunkFirst)
++    {
++        if (!chunkFirst || !view.layout.reserved || view.layout.groups <= 1U) {
++            return logicalGroup;
++        }
++        // local_source_first 下优先推进远端 group(1..groups-1)，再推进本机 group 0，
++        // 避免跨机发送被本机回传 group 延迟。
++        return logicalGroup + 1U < view.layout.groups ? logicalGroup + 1U : 0U;
++    }
++
+ #if TILEXR_EP_COMBINE_HT_SIM_SEND
+     __aicore__ void PublishPrefillPiece(const LocalSendView &baseView, uint32_t gateway, uint32_t count, uint32_t flag,
+         SqPosition &position, GM_ADDR templates, uint64_t snapshotStride, uint64_t snapshotRow, uint32_t chunk, uint32_t group,
+@@ -349,18 +373,22 @@ struct LocalUrmaSend {
+ #endif
+         }
+         current.sq = queue.LoadPosition(sq_[g]);
++#if !TILEXR_EP_COMBINE_HT_SIM_SEND
++        current.lastCqeHead = current.sq.head;
++#endif
+     }
+ 
+-    template <bool AllGather>
++    template <bool AllGather, bool ChunkFirst = false>
+     __aicore__ uint32_t StepPeer(const LocalSendView &view, uint32_t commPeerBegin, uint32_t g,
+         uint32_t stop, LocalSendCursor &current, TileXR::Profiling::DirectWriter &writer, bool detailed, bool &advanced)
+     {
+         const uint32_t stages = view.layout.groups * view.layout.chunks;
++        const uint32_t physGroup = PhysicalGatherGroup(view, current.group, ChunkFirst);
+         TileXREpHt::SqCompletionTrace observer {detailed ? &writer : nullptr, IntraCq};
+ #if TILEXR_EP_COMBINE_HT_SIM_SEND
+         const uint64_t snapshotStride = PrefillSnapshotRowsPerGateway(view.config, view.layout);
+         if (!current.loaded && current.group < stop) {
+-            const uint32_t stage = current.group * view.layout.chunks + current.chunk;
++            const uint32_t stage = physGroup * view.layout.chunks + current.chunk;
+             constexpr uint32_t stageWords = sizeof(PrefillStage) / sizeof(uint64_t);
+             auto *stageDirectory = reinterpret_cast<__gm__ uint64_t *>(view.prefill + kPrefillAlign);
+             auto fields = directory.Get<uint64_t>();
+@@ -376,7 +404,7 @@ struct LocalUrmaSend {
+             current.needSo = fields.GetValue(3) != 0;
+             current.offset = 0;
+             if (!current.count && !current.needSo) {
+-                AdvanceStage<AllGather>(current.group, current.chunk, view.layout.chunks);
++                AdvanceStage<AllGather, ChunkFirst>(current.group, current.chunk, view.layout.chunks, stop);
+                 advanced = true;
+                 return Success;
+             }
+@@ -408,7 +436,7 @@ struct LocalUrmaSend {
+             const uint32_t piece = remaining < room ? uint32_t(remaining) : room;
+             PublishPrefillPiece(view, g, piece, TileXR::TILEXR_UDMA_SQE_FLAG_COMPLETION,
+                 current.sq, view.prefill + current.payload + current.offset * kWqeBytes, snapshotStride,
+-                payloadRows_[g] + current.offset, current.chunk, current.group, writer, detailed);
++                payloadRows_[g] + current.offset, current.chunk, physGroup, writer, detailed);
+             const uint64_t prevBatch = current.offset / kBatchRows;
+             current.offset += piece;
+             if (current.offset == current.count || current.offset / kBatchRows != prevBatch) {
+@@ -419,19 +447,19 @@ struct LocalUrmaSend {
+                 Mark(writer, WorkEnd);
+                 if (!current.needSo) {
+                     current.loaded = false;
+-                    AdvanceStage<AllGather>(current.group, current.chunk, view.layout.chunks);
++                    AdvanceStage<AllGather, ChunkFirst>(current.group, current.chunk, view.layout.chunks, stop);
+                 }
+             }
+         } else {
+             const uint32_t activeChunk = current.chunk;
+-            const uint32_t stage = current.group * view.layout.chunks + activeChunk;
++            const uint32_t stage = physGroup * view.layout.chunks + activeChunk;
+             PublishPrefillPiece(view, g, 1U, TileXR::TILEXR_UDMA_SQE_FLAG_ORDERED_COMPLETION,
+                 current.sq, view.prefill + current.signal, snapshotStride, snapshotStride - stages + stage,
+-                activeChunk, current.group, writer, detailed);
++                activeChunk, physGroup, writer, detailed);
+             Mark(writer, SoSubmit);
+             current.needSo = false;
+             current.loaded = false;
+-            AdvanceStage<AllGather>(current.group, current.chunk, view.layout.chunks);
++            AdvanceStage<AllGather, ChunkFirst>(current.group, current.chunk, view.layout.chunks, stop);
+         }
+         advanced = true;
+ #else
+@@ -442,7 +470,7 @@ struct LocalUrmaSend {
+         auto *records = reinterpret_cast<__gm__ int64_t *>(view.backward);
+         auto *stageRanges = reinterpret_cast<__gm__ int32_t *>(view.ranges);
+         if (!current.loaded && current.group < stop) {
+-            const uint32_t stage = current.group * view.layout.chunks + current.chunk;
++            const uint32_t stage = physGroup * view.layout.chunks + current.chunk;
+             auto bounds = ranges.Get<int32_t>();
+             if constexpr (AllGather) {
+                 bounds = GatherStageControls<int32_t, kBackwardRangeFields>(bounds, stageRanges, g, stage, stages,
+@@ -455,7 +483,7 @@ struct LocalUrmaSend {
+             current.end = bounds.GetValue(1);
+             current.doneSlot = bounds.GetValue(kBackwardDoneSlot);
+             if (current.offset == current.end && view.config.wait_policy != TILEXR_COMBINE_HT_ALL_LOCAL) {
+-                AdvanceStage<AllGather>(current.group, current.chunk, view.layout.chunks);
++                AdvanceStage<AllGather, ChunkFirst>(current.group, current.chunk, view.layout.chunks, stop);
+                 advanced = true;
+                 return Success;
+             }
+@@ -485,33 +513,33 @@ struct LocalUrmaSend {
+         GM_ADDR snapshot = view.snapshot ?
+             view.snapshot + uint64_t(g) * SnapshotRowsPerGateway(view.layout) * kWqeBytes : nullptr;
+         LocalPutBatch batch {sq, wqes.Get<uint8_t>(), header.Get<uint8_t>()[g * kWqeBytes], snapshot,
+-            g, current.sq.head, current.sq.completions, current.chunk, writer, detailed, queue};
++            g, current.sq.head, current.sq.completions, current.lastCqeHead, current.chunk, writer, detailed, queue};
+         auto rows = metadata.Get<int64_t>();
+         if (remaining) {
+             const uint64_t record = (uint64_t(g) * view.layout.backward_capacity + current.offset) * kBackwardFields;
+             NativeLoad(rows, records + record, count * kBackwardFields);
+             batch.Flush<false>(rows, count, input, remoteBase_[g] + view.layout.gather_offset,
+-                rowBytes, current.offset, current.group);
++                rowBytes, current.offset, physGroup);
+             current.offset += count;
+             Mark(writer, Batches);
+             if (current.offset == current.end) {
+                 Mark(writer, WorkEnd);
+             }
+         } else {
+-            const uint32_t stage = current.group * view.layout.chunks + current.chunk;
++            const uint32_t stage = physGroup * view.layout.chunks + current.chunk;
+             const uint64_t destination = remoteBase_[g] + uint64_t(current.doneSlot) * kSlotBytes;
+             batch.Flush<true>(rows, 1U, signalBase + uint64_t(g) * kSlotBytes, destination, sizeof(uint64_t),
+-                uint64_t(view.layout.backward_capacity) + stage, current.group);
++                uint64_t(view.layout.backward_capacity) + stage, physGroup);
+             Mark(writer, SoSubmit);
+             current.loaded = false;
+-            AdvanceStage<AllGather>(current.group, current.chunk, view.layout.chunks);
++            AdvanceStage<AllGather, ChunkFirst>(current.group, current.chunk, view.layout.chunks, stop);
+         }
+         advanced = true;
+ #endif
+         return Success;
+     }
+ 
+-    template <bool AllGather = false>
++    template <bool AllGather = false, bool ChunkFirst = false>
+     __aicore__ uint32_t StepPeers(const LocalSendView &view, uint32_t commPeerBegin, uint32_t begin, uint32_t end,
+         uint32_t chunk, uint64_t waitIterations, TileXR::Profiling::DirectWriter &writer, bool detailed,
+         const GroupSpan *spans = nullptr)
+@@ -535,7 +563,7 @@ struct LocalUrmaSend {
+             for (uint32_t bits = pending; bits; bits &= bits - 1U) {
+                 const uint32_t g = __builtin_ctz(bits);
+                 const uint32_t stop = AllGather ? spans[g].end : groupEnd;
+-                const uint32_t status = StepPeer<AllGather>(view, commPeerBegin, g, stop, cursors[g], writer,
++                const uint32_t status = StepPeer<AllGather, ChunkFirst>(view, commPeerBegin, g, stop, cursors[g], writer,
+                     detailed, advanced);
+                 if (status != Success) {
+                     return status;
+diff --git a/src/ep/combine_ht/kernels/local_return_worker.h b/src/ep/combine_ht/kernels/local_return_worker.h
+index 9f8b551..d083af1 100644
+--- a/src/ep/combine_ht/kernels/local_return_worker.h
++++ b/src/ep/combine_ht/kernels/local_return_worker.h
+@@ -35,36 +35,39 @@ constexpr uint32_t kReturnDescriptorWords = 2;
+ template <bool Signal>
+ __simt_vf__ __aicore__ LAUNCH_BOUND(kReturnBatchRows) inline void BuildLocalReturnWqesVf(__ubuf__ uint64_t *output,
+     __ubuf__ const uint64_t *header, __ubuf__ const uint64_t *records, uint32_t count, uint32_t head,
+-    uint64_t localBase, uint64_t remoteBase, uint32_t bytes)
++    uint64_t localBase, uint64_t remoteBase, uint32_t bytes, uint32_t requestCqe, uint32_t fuseSo = 0U,
++    uint64_t soSignalAddr = 0ULL, uint64_t soDestAddr = 0ULL)
+ {
+-    const uint32_t row = threadIdx.x;
+-    if (row >= count) {
+-        return;
+-    }
+-    __ubuf__ uint64_t *wqe = output + uint64_t(row) * kReturnWqeWords;
++    const uint32_t total = count + uint32_t(!Signal && fuseSo != 0U);
++    for (uint32_t row = threadIdx.x; row < total; row += kReturnBatchRows) {
++        __ubuf__ uint64_t *wqe = output + uint64_t(row) * kReturnWqeWords;
+ #pragma unroll
+-    for (uint32_t word = 0; word < kReturnWqeWords; ++word) {
+-        wqe[word] = header[word];
+-    }
+-    auto *sqe = reinterpret_cast<__ubuf__ TileXR::UDMASqeCtx *>(wqe);
+-    const uint32_t absolute = head + row;
+-    sqe->sqeBbIdx = absolute % TileXR::TILEXR_UDMA_SQ_BB_COUNT;
+-    sqe->owner = (absolute & TileXR::TILEXR_UDMA_SQ_BB_COUNT) == 0;
+-    uint64_t source = localBase;
+-    uint64_t destination = remoteBase;
+-    if (Signal) {
+-        sqe->flag = TileXR::TILEXR_UDMA_SQE_FLAG_ORDERED_COMPLETION;
+-    } else {
+-        sqe->flag = row + 1 == count ? TileXR::TILEXR_UDMA_SQE_FLAG_COMPLETION : 0;
+-        source += records[row * kReturnDescriptorWords];
+-        destination += records[row * kReturnDescriptorWords + 1];
++        for (uint32_t word = 0; word < kReturnWqeWords; ++word) {
++            wqe[word] = header[word];
++        }
++        auto *sqe = reinterpret_cast<__ubuf__ TileXR::UDMASqeCtx *>(wqe);
++        const uint32_t absolute = head + row;
++        sqe->sqeBbIdx = absolute % TileXR::TILEXR_UDMA_SQ_BB_COUNT;
++        sqe->owner = (absolute & TileXR::TILEXR_UDMA_SQ_BB_COUNT) == 0;
++        const bool isSo = Signal || (fuseSo != 0U && row == count);
++        uint64_t source = isSo ? (Signal ? localBase : soSignalAddr) : localBase;
++        uint64_t destination = isSo ? (Signal ? remoteBase : soDestAddr) : remoteBase;
++        uint32_t len = bytes;
++        if (isSo) {
++            sqe->flag = TileXR::TILEXR_UDMA_SQE_FLAG_ORDERED_COMPLETION;
++            len = sizeof(int64_t);
++        } else {
++            sqe->flag = (row + 1U == count && requestCqe) ? TileXR::TILEXR_UDMA_SQE_FLAG_COMPLETION : 0U;
++            source += records[row * kReturnDescriptorWords];
++            destination += records[row * kReturnDescriptorWords + 1U];
++        }
++        sqe->rmtAddrLOrTokenId = uint32_t(destination);
++        sqe->rmtAddrHOrTokenValue = destination >> kMagicWordBits;
++        auto *sge = reinterpret_cast<__ubuf__ TileXR::UDMASgeCtx *>(
++            reinterpret_cast<__ubuf__ uint8_t *>(wqe) + sizeof(TileXR::UDMASqeCtx));
++        sge->va = source;
++        sge->len = len;
+     }
+-    sqe->rmtAddrLOrTokenId = uint32_t(destination);
+-    sqe->rmtAddrHOrTokenValue = destination >> kMagicWordBits;
+-    auto *sge = reinterpret_cast<__ubuf__ TileXR::UDMASgeCtx *>(
+-        reinterpret_cast<__ubuf__ uint8_t *>(wqe) + sizeof(TileXR::UDMASqeCtx));
+-    sge->va = source;
+-    sge->len = bytes;
+ }
+ #endif
+ 
+@@ -77,9 +80,9 @@ __aicore__ inline void Sync()
+ 
+ class LocalTransport {
+ public:
+-    static constexpr uint32_t kForwardPageRows = 16;
++    static constexpr uint32_t kForwardPageRows = 64;
+     static constexpr uint32_t kUbBlockBytes = 32;
+-    static constexpr uint32_t kCopyTileBytes = 8192;
++    static constexpr uint32_t kCopyTileBytes = 16384;
+     static constexpr uint32_t kCopyBanks = 2;
+     static constexpr uint32_t kCopyBankMask = kCopyBanks - 1;
+     static_assert(sizeof(Record) == kUbBlockBytes, "HT UB forward record stride");
+@@ -106,7 +109,7 @@ public:
+         pipe.InitBuffer(forwardCache_, kRanksPerServer * kForwardPageRows * kUbBlockBytes);
+         pipe.InitBuffer(row_, kCopyBanks * kCopyTileBytes);
+         if (args.config.intraClosPercent != 100) {
+-            pipe.InitBuffer(wqe_, kReturnBatchRows * kReturnWqeBytes);
++            pipe.InitBuffer(wqe_, (kReturnBatchRows + 1U) * kReturnWqeBytes);
+             pipe.InitBuffer(headers_, kRanksPerServer * kReturnWqeBytes);
+ #ifndef TILEXR_EP_HT_USE_SST_SEND
+             pipe.InitBuffer(records_, kReturnBatchRows * kReturnDescriptorWords * sizeof(uint64_t));
+@@ -357,7 +360,8 @@ public:
+             status = queue_.ProgressSq(udmaInfo_, commPeer_, qp_, position.head, ready, progressed, completionTrace_);
+         }
+ #else
+-        const uint32_t needed = limit ? limit + 1U : 1U;
++        const bool fuseSo = remaining > 0U && remaining <= kReturnBatchRows;
++        const uint32_t needed = limit ? (limit + uint32_t(fuseSo) + 1U) : 1U;
+         const uint32_t status = queue_.TryReserveSq(udmaInfo_, commPeer_, qp_, sq_[g], position.head, needed,
+             position.tail, ready, progressed, completionTrace_);
+ #endif
+@@ -418,12 +422,16 @@ public:
+         wqeCnt_[g] = position.completions;
+ #else
+         if (remaining) {
+-            const uint32_t sent = SubmitPayload(current.range, limit, tokenBegin, tokenEnd, rowBytes, position);
++            const uint32_t sent =
++                SubmitPayload(current.range, limit, tokenBegin, tokenEnd, rowBytes, position, fuseSo, readyOffset);
+             if (sent != Success) {
+                 return sent;
+             }
+             if (current.range.begin == current.range.end) {
+                 Mark(Profile::ReturnPayloadSubmitted, g);
++                if (fuseSo) {
++                    current.chunk = UINT32_MAX;
++                }
+             }
+         } else {
+             PostBatch<true>(1U, a.workspace + signalOffset_, remoteBase_[g] + readyOffset, sizeof(int64_t), position);
+@@ -714,8 +722,8 @@ private:
+             {buildBegin, buildEnd, buildEnd, copyEnd});
+     }
+ #else
+-    __aicore__ uint32_t SubmitPayload(
+-        Range &range, uint32_t limit, uint32_t tokenBegin, uint32_t tokenEnd, uint32_t rowBytes, SqPosition &position)
++    __aicore__ uint32_t SubmitPayload(Range &range, uint32_t limit, uint32_t tokenBegin, uint32_t tokenEnd,
++        uint32_t rowBytes, SqPosition &position, bool fuseSo = false, uint64_t readyOffset = 0ULL)
+     {
+         const auto &c = a.config;
+         auto records = records_.Get<uint64_t>();
+@@ -739,16 +747,28 @@ private:
+             ++count;
+         } while (count < limit && range.begin < range.end);
+         if (!peerIsSelf_) {
+-            PostBatch<false>(count, a.workspace, remoteBase_[localPeer_], rowBytes, position);
++            const bool attachSo = fuseSo && (range.begin == range.end);
++            PostBatch<false>(count, a.workspace, remoteBase_[localPeer_], rowBytes, position, attachSo,
++                a.workspace + signalOffset_, remoteBase_[localPeer_] + readyOffset);
+         }
+         return Success;
+     }
+ 
+     template <bool Signal>
+-    __aicore__ void PostBatch(uint32_t rows, uint64_t localBase, uint64_t remoteBase, uint32_t bytes, SqPosition &position)
++    __aicore__ void PostBatch(uint32_t rows, uint64_t localBase, uint64_t remoteBase, uint32_t bytes,
++        SqPosition &position, bool fuseSo = false, uint64_t soSignalAddr = 0ULL, uint64_t soDestAddr = 0ULL)
+     {
++        constexpr uint32_t kReturnUnsignaledLimit = 512U;
+         auto *sq = sq_[localPeer_];
+         auto &head = position.head;
++        if (!cqeHeadInit_[localPeer_]) {
++            lastCqeHead_[localPeer_] = head;
++            cqeHeadInit_[localPeer_] = true;
++        }
++        const bool hasSo = Signal || fuseSo;
++        const uint32_t totalWqes = rows + uint32_t(!Signal && fuseSo);
++        const bool dataCqe = !hasSo && (head + totalWqes - lastCqeHead_[localPeer_] >= kReturnUnsignaledLimit);
++        const bool requestCqe = hasSo || dataCqe;
+         auto scratch = wqe_.Get<uint8_t>();
+         auto header = headers_.Get<uint64_t>()[localPeer_ * kReturnWqeWords];
+         Sync<HardEvent::S_V>();
+@@ -757,7 +777,7 @@ private:
+             reinterpret_cast<__ubuf__ uint64_t *>(scratch.GetPhyAddr()),
+             reinterpret_cast<__ubuf__ const uint64_t *>(header.GetPhyAddr()),
+             reinterpret_cast<__ubuf__ const uint64_t *>(records_.Get<uint64_t>().GetPhyAddr()), rows, head,
+-            localBase, remoteBase, bytes);
++            localBase, remoteBase, bytes, uint32_t(dataCqe), uint32_t(fuseSo), soSignalAddr, soDestAddr);
+         Sync<HardEvent::V_MTE3>();
+ #if defined(TILEXR_ENABLE_PROFILING) && TILEXR_ENABLE_PROFILING == 1
+         if (completionTrace_.writer) {
+@@ -767,21 +787,24 @@ private:
+         const uint64_t buildEnd = ProfileTime();
+         constexpr uint32_t depth = TileXR::TILEXR_UDMA_SQ_BB_COUNT;
+         const uint32_t headIndex = head % depth;
+-        const uint32_t firstBb = rows < depth - headIndex ? rows : depth - headIndex;
++        const uint32_t firstBb = totalWqes < depth - headIndex ? totalWqes : depth - headIndex;
+         const uint32_t firstBytes = firstBb * kReturnWqeBytes;
+         const uint64_t copyBegin = ProfileTime();
+         TileXR::UDMAMte3CopyToSq(scratch, 0U,
+             reinterpret_cast<__gm__ uint8_t *>(sq->bufAddr + uint64_t(headIndex) * kReturnWqeBytes), firstBytes);
+-        if (firstBb != rows) {
++        if (firstBb != totalWqes) {
+             TileXR::UDMAMte3CopyToSq(scratch, firstBytes, reinterpret_cast<__gm__ uint8_t *>(sq->bufAddr),
+-                (rows - firstBb) * kReturnWqeBytes);
++                (totalWqes - firstBb) * kReturnWqeBytes);
+         }
+         Sync<HardEvent::MTE3_S>();
+         const uint64_t copyEnd = ProfileTime();
+-        head += rows;
++        head += totalWqes;
+         queue_.Store(sq->headAddr, head);
+-        queue_.Store(sq->wqeCntAddr, ++position.completions);
+-        Ring(sq, localPeer_, head, rows, Signal, false, Signal ? 0U : rows * bytes,
++        if (requestCqe) {
++            lastCqeHead_[localPeer_] = head;
++            queue_.Store(sq->wqeCntAddr, ++position.completions);
++        }
++        Ring(sq, localPeer_, head, totalWqes, hasSo, false, Signal ? 0U : rows * bytes,
+             {buildBegin, buildEnd, copyBegin, copyEnd});
+     }
+ #endif
+@@ -818,6 +841,8 @@ private:
+ #ifdef TILEXR_EP_HT_USE_SST_SEND
+     bool sqStateLoaded_[kRanksPerServer] {};
+ #else
++    uint32_t lastCqeHead_[kRanksPerServer] {};
++    bool cqeHeadInit_[kRanksPerServer] {};
+     TBuf<QuePosition::VECCALC> records_;
+ #endif
+     uint32_t bank_ = 0;
+diff --git a/src/ep/combine_ht/kernels/pipeline_kernel.h b/src/ep/combine_ht/kernels/pipeline_kernel.h
+index ed1b1f7..b14965b 100644
+--- a/src/ep/combine_ht/kernels/pipeline_kernel.h
++++ b/src/ep/combine_ht/kernels/pipeline_kernel.h
+@@ -141,7 +141,7 @@ __aicore__ inline uint32_t InterleaveLocalPeers(const LocalSendView &view, uint3
+ #if TILEXR_EP_COMBINE_HT_SIM_SEND
+                 const uint32_t previousHead = gathers[g].sq.head;
+ #endif
+-                const uint32_t status = gather->StepPeer<true>(view, commPeerBegin, g, view.layout.groups,
++                const uint32_t status = gather->StepPeer<true, true>(view, commPeerBegin, g, view.layout.groups,
+                     gathers[g], writer, detailed, advanced);
+                 if (status != Success) {
+                     return status;
+@@ -174,7 +174,8 @@ __aicore__ __attribute__((noinline)) inline void RunPipelineProducer(const TileX
+     const auto &local = args.local;
+     const auto &send = args.send;
+     if (core < intraCores) {
+-        const bool interleave = !localReplay && args.finalPipeline && !local.config.ep_group_size;
++        const bool interleave = !localReplay && !local.config.ep_group_size &&
++            (args.finalPipeline || args.reuseInterleave);
+         const bool groupFirst = !localReplay && (args.finalPipeline == 0 || send.config.gatherCores);
+ #if TILEXR_EP_COMBINE_HT_SIM_SEND
+         // 非 local-source-first 的 SST 模式下，先排空所有 Gather chunk 再进入 LocalReturn。
+@@ -240,8 +241,11 @@ __aicore__ __attribute__((noinline)) inline void RunPipelineProducer(const TileX
+                             spans[g] = {values.GetValue(word), values.GetValue(word + 1)};
+                         }
+                     }
+-                    result = gather.StepPeers<true>(view, local.comm_peer_begin, begin, end, 0, send.config.waitIterations,
+-                        writer, detailed && local.profiling != nullptr, spans);
++                    result = epGroups == 1 ?
++                        gather.StepPeers<true, true>(view, local.comm_peer_begin, begin, end, 0,
++                            send.config.waitIterations, writer, detailed && local.profiling != nullptr, spans) :
++                        gather.StepPeers<true, false>(view, local.comm_peer_begin, begin, end, 0,
++                            send.config.waitIterations, writer, detailed && local.profiling != nullptr, spans);
+                 }
+                 if (drainGatherFirst) {
+                     const uint32_t drained = gather.DrainPeers(view, local.comm_peer_begin, begin, end,
+@@ -297,7 +301,9 @@ __aicore__ __attribute__((noinline)) inline void RunPipelineProducer(const TileX
+             detailed && local.profiling != nullptr, local.config.ep_group_size, args.interGroupSyncOffset,
+             {reinterpret_cast<GM_ADDR>(args.interGatherRows), reinterpret_cast<GM_ADDR>(args.interGatherTasks),
+                 reinterpret_cast<GM_ADDR>(args.interGatherRanges), local.local_offset + local.layout.gather_offset,
+-                EpGroups(local.config), args.finalPipeline == 0, args.finalPipeline && !local.config.ep_group_size});
++                EpGroups(local.config), args.finalPipeline == 0 && local.config.ep_group_size != 0,
++                !localReplay && !local.config.ep_group_size && (args.finalPipeline || args.reuseInterleave),
++                args.interVisitRows, args.interWqeDoubleBuf != 0U});
+     } else {
+         ReduceView view {local.workspace, local.input, local.forward, local.ranges, local.stage_done_desc, local.config,
+             local.layout, local.layout.groups * local.layout.chunks, core - local.config.reduce_core_begin,
+@@ -374,24 +380,53 @@ __aicore__ __attribute__((noinline)) inline void RunPipeline(const TileXREpHt::P
+         RunPipelineProducer(args, core, intraCores, reduceBegin, pipe, writer, !timingOnly);
+     }
+     bool runFinal = core >= producerCount;
++    uint32_t finalBlock = args.finalPipeline ? core - producerCount : core;
++    uint32_t activeFinalBlocks = finalBlocks;
+     if (!args.finalPipeline) {
++        if (args.reuseReducerOverlap && send.config.reducerCount > 0U) {
++            if (core >= reduceBegin && core < producerCount) {
++                pipe.Reset();
++                runFinal = true;
++                finalBlock = core - reduceBegin;
++                activeFinalBlocks = send.config.reducerCount;
++            } else {
++                const uint32_t statusSlot = core < reduceBegin ? (send.config.reducerCount + core) : core;
++                if (statusSlot < finalBlocks) {
++                    pipe.Reset();
++                    TBuf<QuePosition::VECCALC> statusBuf;
++                    pipe.InitBuffer(statusBuf, TileXREpHt::kUbAlign);
++                    auto localStatus = statusBuf.Get<uint32_t>();
++                    localStatus.SetValue(0, TileXREpHt::FinalReduceSuccess);
++                    GlobalTensor<uint32_t> statusGm;
++                    statusGm.SetGlobalBuffer(
++                        reinterpret_cast<__gm__ uint32_t *>(args.finalStatus) +
++                        statusSlot * TileXREpHt::kFinalReduceStatusStride);
++                    SetFlag<HardEvent::S_MTE3>(EVENT_ID0);
++                    WaitFlag<HardEvent::S_MTE3>(EVENT_ID0);
++                    DataCopyPad(statusGm, localStatus, DataCopyExtParams(1, sizeof(uint32_t), 0, 0, 0));
++                    SetFlag<HardEvent::MTE3_S>(EVENT_ID0);
++                    WaitFlag<HardEvent::MTE3_S>(EVENT_ID0);
++                }
++                runFinal = false;
++            }
++        } else {
+ #if TILEXR_EP_COMBINE_HT_SIM_SEND
+-        runFinal = SyncPipelineProducers(args, pipe, core, producerCount, finalBlocks) && core < finalBlocks;
++            runFinal = SyncPipelineProducers(args, pipe, core, producerCount, finalBlocks) && core < finalBlocks;
+ #else
+-        AscendC::SyncAll<true>();
+-        runFinal = core < finalBlocks;
++            AscendC::SyncAll<true>();
++            runFinal = core < finalBlocks;
+ #endif
+-        if (runFinal) {
+-            pipe.Reset();
++            if (runFinal) {
++                pipe.Reset();
++            }
+         }
+     }
+ 
+     if (runFinal) {
+-        const uint32_t finalBlock = args.finalPipeline ? core - producerCount : core;
+         TileXREpHt::FinalReduceDevice::Run(reinterpret_cast<GM_ADDR>(send.workspace),
+             reinterpret_cast<GM_ADDR>(args.returnMask), reinterpret_cast<GM_ADDR>(send.workspace + args.localReadyOffset),
+             reinterpret_cast<GM_ADDR>(args.output), reinterpret_cast<GM_ADDR>(args.finalStatus), send.config, finalBlock,
+-            finalBlocks, pipe, writer, !timingOnly && local.profiling != nullptr);
++            activeFinalBlocks, pipe, writer, !timingOnly && local.profiling != nullptr);
+     }
+     if (timingOnly) {
+         Mark(timing, End);
+diff --git a/tests/moonep_combine_ht/integration.cpp b/tests/moonep_combine_ht/integration.cpp
+index b9ac6a7..337b472 100644
+--- a/tests/moonep_combine_ht/integration.cpp
++++ b/tests/moonep_combine_ht/integration.cpp
+@@ -130,6 +130,7 @@ struct RunSpec {
+     bool splitsSpecified = false;
+     uint32_t clockAlign = 0;
+     uint32_t visitPolicy = 0, rotateByChunk = 0, timingOnly = 0, actualInputRows = 0, gatherVisitPolicy = 0;
++    uint32_t reuseInterleave = 0, interVisitRows = 0, reuseReducerOverlap = 0, interWqeDoubleBuf = 0;
+     uint32_t iterations = 2, device = 0, finalBlocks = 0, finalPipeline = 0, experts = 0;
+     uint32_t detailedRound = UINT32_MAX;
+     int domain = 209;
+@@ -522,6 +523,10 @@ void ApplyOption(RunSpec &spec, const std::string &option, const std::string &va
+     else if (option == "--clock-align") spec.clockAlign = n;
+     else if (option == "--visit-policy") spec.visitPolicy = n;
+     else if (option == "--rotate-start-by-chunk") spec.rotateByChunk = n;
++    else if (option == "--reuse-interleave") spec.reuseInterleave = n;
++    else if (option == "--inter-visit-rows") spec.interVisitRows = n;
++    else if (option == "--reuse-reducer-overlap") spec.reuseReducerOverlap = n;
++    else if (option == "--inter-wqe-double-buf") spec.interWqeDoubleBuf = n;
+     else if (option == "--intra-cores") c.intra_send_cores = n;
+     else if (option == "--inter-cores") c.inter_send_cores = n;
+     else if (option == "--peer-slots") c.inter_peer_slots = n;
+diff --git a/tests/moonep_combine_ht/perf_suite/common/cluster_bench.py b/tests/moonep_combine_ht/perf_suite/common/cluster_bench.py
+index 05ae030..441dfd7 100644
+--- a/tests/moonep_combine_ht/perf_suite/common/cluster_bench.py
++++ b/tests/moonep_combine_ht/perf_suite/common/cluster_bench.py
+@@ -27,7 +27,7 @@ from perf_suite.common.benchmark import (
+ TOKENS, HIDDEN, TOPK, EXPERTS = 8192, 7168, 6, 256
+ EP16_CHUNKS = (512, 2048, 4096)
+ POLICIES = {"Natural": 0, "ServerStaggered": 2, "AlltoallV2": 3, "CustomOrder": 4}
+-CUSTOM_ORDER_PRESETS = ("local_first", "clockwise", "left8_right8")
++CUSTOM_ORDER_PRESETS = ("local_first", "clockwise", "left8_right8", "spread")
+ KERNELS = {
+     "pipeline": "tilexr_ep_combine_ht_pipeline_timing_kernel",
+     "inter-send": "tilexr_ep_combine_ht_inter_send_profiled_kernel",
+@@ -50,6 +50,10 @@ def make_cases(args):
+         "intra_clos_percent": args.intra_clos_percent or 0,
+         "inter_gather_cores": args.inter_gather_cores,
+         "gather_visit_policy": POLICIES[args.gather_visit_policy],
++        "reuse_interleave": args.reuse_interleave,
++        "inter_visit_rows": args.inter_visit_rows,
++        "reuse_reducer_overlap": args.reuse_reducer_overlap,
++        "inter_wqe_double_buf": args.inter_wqe_double_buf,
+     }
+     point = args.point
+ 
+@@ -218,6 +222,34 @@ def make_custom_order(world, preset="local_first"):
+             for distance in distances
+             for local_offset in range(LOCAL_RANKS)
+         )
++    if preset == "spread":
++        # 跨超节点/跨机与机内槽位双维度错开，抗全网多对一 incast（支持 EP16..256）。
++        out = bytearray()
++        sp_servers = 4 if servers >= 8 and servers % 4 == 0 else servers
++        for source in range(world):
++            s, l = source // LOCAL_RANKS, source % LOCAL_RANKS
++            if sp_servers < servers:
++                sp = s // sp_servers
++                same = [((s % sp_servers) + d) % sp_servers + sp * sp_servers for d in range(1, sp_servers)]
++                cross = [
++                    ((s % sp_servers) + k) % sp_servers + ((sp + 1 + g) % (servers // sp_servers)) * sp_servers
++                    for g in range(servers // sp_servers - 1)
++                    for k in range(sp_servers)
++                ]
++                remote_servers = []
++                for i in range(max(len(cross), len(same))):
++                    if i < len(cross):
++                        remote_servers.append(cross[i])
++                    if i < len(same):
++                        remote_servers.append(same[i])
++            else:
++                remote_servers = [(s + d) % servers for d in range(1, servers)]
++            n_rem = len(remote_servers)
++            for j in range(LOCAL_RANKS):
++                for d in range(n_rem):
++                    idx = (d + j) % n_rem
++                    out.append(remote_servers[idx] * LOCAL_RANKS + (l + j + idx) % LOCAL_RANKS)
++        return bytes(out)
+     raise ValueError(f"unknown custom order preset: {preset}")
+ 
+ 
+@@ -239,7 +271,9 @@ def case_cli_args(case, mode, custom_order_file):
+     for key, value in config.items():
+         if mode == "inter-send" and (key.startswith("final_") or key in (
+                 "input_staging", "actual_input_rows", "dedup", "ep_group_size", "intra_clos_percent",
+-                "inter_gather_cores", "gather_visit_policy")):
++                "inter_gather_cores", "gather_visit_policy", "reuse_reducer_overlap")):
++            continue
++        if key in ("reuse_interleave", "inter_visit_rows", "reuse_reducer_overlap", "inter_wqe_double_buf") and not value:
+             continue
+         args_list.extend(("--" + key.replace("_", "-"), str(value)))
+     if config["visit_policy"] == POLICIES["CustomOrder"]:
+@@ -627,8 +661,8 @@ def main(point):
+     parser.add_argument("--rounds", type=int, default=20)
+     if not ep16:
+         parser.add_argument("--intra-cores", type=int, choices=range(1, 9), default=8)
+-        parser.add_argument("--inter-cores", type=int, choices=(1, 2, 4, 8, 16, 24), default=8)
+-        parser.add_argument("--reducers", type=int, choices=range(1, 41), default=32)
++        parser.add_argument("--inter-cores", type=int, choices=(1, 2, 4, 8, 14, 16, 24), default=8)
++        parser.add_argument("--reducers", type=int, choices=range(1, 49), default=32)
+         parser.add_argument("--peer-slots", type=int, choices=range(1, 49), default=2)
+         parser.add_argument("--port0-jetties", type=int, choices=range(17), default=1)
+         parser.add_argument("--port1-jetties", type=int, choices=range(17), default=1)
+@@ -640,6 +674,10 @@ def main(point):
+     parser.add_argument("--wait", type=int, choices=(0, 1), default=0)
+     parser.add_argument("--visit-policy", choices=POLICIES, default="Natural")
+     parser.add_argument("--rotate-start-by-chunk", type=int, choices=(0, 1), default=0)
++    parser.add_argument("--reuse-interleave", type=int, choices=(0, 1), default=0)
++    parser.add_argument("--inter-visit-rows", type=int, default=0)
++    parser.add_argument("--reuse-reducer-overlap", type=int, choices=(0, 1), default=0)
++    parser.add_argument("--inter-wqe-double-buf", type=int, choices=(0, 1), default=0)
+     parser.add_argument("--custom-order", type=Path, help="optional raw world*(world-8) byte rank permutation")
+     parser.add_argument("--custom-order-preset", choices=CUSTOM_ORDER_PRESETS,
+                         help="single built-in CustomOrder preset (T6 sweeps all three presets by default)")
+diff --git a/tests/moonep_combine_ht/pipeline_integration.h b/tests/moonep_combine_ht/pipeline_integration.h
+index 97da641..fcc57d9 100644
+--- a/tests/moonep_combine_ht/pipeline_integration.h
++++ b/tests/moonep_combine_ht/pipeline_integration.h
+@@ -70,6 +70,14 @@ void RunPipelineDeviceBatch(const std::vector<RunSpec> &specs, const std::vector
+ 
+         for (size_t caseIdx = 0; caseIdx < specs.size(); ++caseIdx) {
+             const auto &spec = specs[caseIdx];
++            const std::string reuseInterleaveStr = std::to_string(spec.reuseInterleave ? 1U : 0U);
++            const std::string interVisitRowsStr = std::to_string(spec.interVisitRows);
++            const std::string reuseOverlapStr = std::to_string(spec.reuseReducerOverlap ? 1U : 0U);
++            const std::string wqeDbStr = std::to_string(spec.interWqeDoubleBuf ? 1U : 0U);
++            setenv("TILEXR_COMBINE_HT_REUSE_INTERLEAVE", reuseInterleaveStr.c_str(), 1);
++            setenv("TILEXR_COMBINE_HT_INTER_VISIT_ROWS", interVisitRowsStr.c_str(), 1);
++            setenv("TILEXR_COMBINE_HT_REUSE_REDUCER_OVERLAP", reuseOverlapStr.c_str(), 1);
++            setenv("TILEXR_COMBINE_HT_INTER_WQE_DOUBLE_BUF", wqeDbStr.c_str(), 1);
+             const bool crossServer = mode == "pipeline" || mode == "inter-send";
+             Fixture f(spec.c, spec.experts, spec.routeFile, (crossServer || finalOnly) && spec.experts,
+                 spec.options.visit_policy, spec.customPeerOrders.empty() ? nullptr : spec.customPeerOrders.data(),
