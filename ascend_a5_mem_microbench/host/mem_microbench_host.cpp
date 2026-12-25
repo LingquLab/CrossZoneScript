@@ -378,19 +378,22 @@ void run_step0c(BenchContext& ctx, int trials) {
                       ProbeKind::kNone, 0u, ts, 0.0);
     }
 
-    const uint32_t mibs[] = {8u, 16u, 24u, 32u, 48u, 64u, 80u, 96u, 112u, 128u};
-    for (uint32_t mib : mibs) {
-        BenchArgs a = ctx.make_base_args(BenchCaseId::kStep0c_L2CapReadback);
-        a.dut_cores = 32u;
-        a.dut_aux_cores = 16u;
-        a.placement_mode = static_cast<uint32_t>(PlacementMode::kSpreadSub0);
-        a.store_mode = static_cast<uint32_t>(StoreMode::kNormalLastVictim);
-        a.l2_read_mode = 0u;  // NORMAL_LAST_VICTIM (hits L2 if still resident, else HBM)
-        a.sweep_bytes = static_cast<uint64_t>(mib) * 1024ull * 1024ull;
-        a.cold_l2 = 1u;
-        const auto ts = ctx.run_trials(a, 1, trials, true);
-        print_csv_row("Step0c", "l2_readback_" + std::to_string(mib) + "MiB", 32u,
-                      "16AIV_Sub0->32AIC_R", 1u, ProbeKind::kNone, 0u, ts, 0.0);
+    const uint32_t mibs[] = {8u, 16u, 24u, 32u, 48u, 64u, 72u, 80u, 96u, 112u, 128u};
+    for (uint32_t n_prod : {16u, 32u}) {
+        const std::string mode_lbl = std::to_string(n_prod) + "AIV_Sub0->32AIC_R";
+        for (uint32_t mib : mibs) {
+            BenchArgs a = ctx.make_base_args(BenchCaseId::kStep0c_L2CapReadback);
+            a.dut_cores = 32u;
+            a.dut_aux_cores = n_prod;
+            a.placement_mode = static_cast<uint32_t>(PlacementMode::kSpreadSub0);
+            a.store_mode = static_cast<uint32_t>(StoreMode::kNormalLastVictim);
+            a.l2_read_mode = 0u;  // NORMAL_LAST_VICTIM (hits L2 if still resident, else HBM)
+            a.sweep_bytes = static_cast<uint64_t>(mib) * 1024ull * 1024ull;
+            a.cold_l2 = 1u;
+            const auto ts = ctx.run_trials(a, 1, trials, true);
+            print_csv_row("Step0c", "l2_readback_" + std::to_string(mib) + "MiB", 32u,
+                          mode_lbl, 1u, ProbeKind::kNone, 0u, ts, 0.0);
+        }
     }
 }
 
