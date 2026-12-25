@@ -361,17 +361,17 @@ def _run_remote_node(ssh_base, is_local_w0, host, script, timeout):
     proc.stdin.close()
     t0 = time.monotonic()
     try:
-        so, _se = proc.communicate(timeout=timeout)
+        so, se = proc.communicate(timeout=timeout)
     except subprocess.TimeoutExpired:
         proc.kill()
         try:
             proc.communicate(timeout=5)
         except Exception:
             pass
-        return 124, round(time.monotonic() - t0, 2)
+        return 124, round(time.monotonic() - t0, 2), "timeout"
     m = re.search(r"__NODE_RC=(\d+)", so or "")
     rc = int(m.group(1)) if m else (proc.returncode if proc.returncode is not None else -1)
-    return rc, round(time.monotonic() - t0, 2)
+    return rc, round(time.monotonic() - t0, 2), (se or "")[-250:] if rc != 0 else ""
 
 
 def main() -> int:
@@ -532,7 +532,7 @@ def main() -> int:
                 unset_ks = list(ENV_UNSET) + ([] if en else ["LD_PRELOAD"])
                 lines = [
                     "set -uo pipefail",
-                    f"mkdir -p {plog!r} {pc!r} {ldir!r}",
+                    f"mkdir -p {cfg['local_tmp_root']!r} {plog!r} {pc!r} {ldir!r}",
                     f"ls {shlex.quote(run_root)} >/dev/null 2>&1 || true",
                     "source /usr/local/Ascend/ascend-toolkit/set_env.sh >/dev/null 2>&1 || true",
                     *asc_exports,
@@ -598,8 +598,8 @@ def main() -> int:
                 futs = {ex.submit(_run_remote_node, sb, is_w0, h, build_script(nr), int(cfg.get("round_timeout", 360))): nr for nr, sb, is_w0, h in all_nodes}
                 for fut in concurrent.futures.as_completed(futs):
                     nr = futs[fut]
-                    rc, dt = fut.result()
-                    node_res[str(nr)] = {"rc": rc, "wall_s": dt}
+                    rc, dt, serr = fut.result()
+                    node_res[str(nr)] = {"rc": rc, "wall_s": dt, **({"err": _clean(serr, 200)} if serr else {})}
             if trig_proc is not None:
                 try:
                     trig_proc.wait(timeout=5)
