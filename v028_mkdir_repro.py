@@ -124,13 +124,17 @@ def main():
     # Check wall clock skew across hosts briefly
     def get_t(it):
         hi, ip = it
-        cmd = "python3 -c 'import time; print(f\"{time.time():.6f}\")'"
-        av = ["bash", "-c", cmd] if hi == 0 else _ssh(ip, cmd)
+        code_t = "import time; print(time.time())"
+        av = ["python3", "-B", "-c", code_t] if hi == 0 else _ssh(ip, "python3 -B -c \"import time; print(time.time())\"")
         p = subprocess.run(av, capture_output=True, text=True, timeout=10)
-        return str(hi), float(p.stdout.strip())
+        lines = [ln.strip() for ln in (p.stdout or "").splitlines() if ln.strip()]
+        try:
+            return str(hi), float(lines[-1])
+        except Exception:
+            return str(hi), None
     with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
-        clks = dict(ex.map(get_t, list(enumerate(worker_ips))))
-    skew_ms = round((max(clks.values()) - min(clks.values())) * 1000.0, 2)
+        clks = {k: v for k, v in ex.map(get_t, list(enumerate(worker_ips))) if v is not None}
+    skew_ms = round((max(clks.values()) - min(clks.values())) * 1000.0, 2) if len(clks) >= 2 else None
 
     results = {}
     for mode in ("m1_race_parents", "m2_precreate_target", "m3_precreate_all"):
@@ -180,7 +184,7 @@ def main() -> int:
         if "BMR\n" in so and "EMR" in so:
             sys.stdout.write(so.split("BMR\n", 1)[1].split("EMR", 1)[0].strip() + "\n")
         else:
-            sys.stdout.write(json.dumps({"rc": r.returncode, "err": CTRL_RE.sub("?", r.stderr.decode("utf-8", "replace")[:240])}) + "\n")
+            sys.stdout.write(json.dumps({"rc": r.returncode, "err": CTRL_RE.sub("?", r.stderr.decode("utf-8", "replace")[-400:])}) + "\n")
         return 0
     except Exception as exc:
         sys.stdout.write(json.dumps({"err": str(exc)[:200]}) + "\n")
