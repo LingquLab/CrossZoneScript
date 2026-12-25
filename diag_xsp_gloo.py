@@ -55,6 +55,28 @@ plog_root = tmp_root / "plog"
 if plog_root.is_dir():
     plogs = sorted(str(p) for p in plog_root.rglob("*.log"))[-6:]
     out["plogs"] = plogs
+
+# Single-rank direct repro on worker-0 (with exact LD_PRELOAD & env from env0.txt)
+plib = subprocess.run([f"{py_dir}/tilexr-straggler", "probe-lib"], capture_output=True, text=True, timeout=15).stdout.strip()
+env0 = (ldir / "env0.txt").read_text(errors="replace") if (ldir / "env0.txt").is_file() else ""
+out["env0_txt"] = env0
+out["plib"] = plib
+repro_sh = (
+    "source /usr/local/Ascend/ascend-toolkit/set_env.sh >/dev/null 2>&1 || true\n"
+    f"export PATH={py_dir}:$PATH\n"
+    "export GLOO_SOCKET_IFNAME=eth0\n"
+    "export PYTHONUNBUFFERED=1\n"
+    f"export LD_PRELOAD={plib!r}\n"
+    "export TILEXR_DYNAMIC_RECALIBRATE_EVERY_STEPS=2\n"
+    "export RANK_TABLE_FILE=/user/config/jobstart_hccl.json\n"
+    f"rm -rf {tmp_root}/repro_cap\n"
+    f"{py_dir}/torchrun --standalone --nproc_per_node=1 {lp} {tmp_root}/repro_cap\n"
+    "echo REPRO_RC=$?\n"
+)
+rr = subprocess.run(["bash", "-c", repro_sh], capture_output=True, text=True, timeout=30)
+out["repro_rc"] = rr.returncode
+out["repro_out"] = (rr.stdout or "")[-600:]
+out["repro_err"] = (rr.stderr or "")[-600:]
 print("BDG")
 print(json.dumps(out))
 print("EDG")
