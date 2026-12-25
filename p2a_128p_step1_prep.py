@@ -76,7 +76,7 @@ for d in rt.get("rank_list", []):
     ni = rid // 8
     if ni not in node_map:
         l1 = next((str(lv.get("net_instance_id")) for lv in d.get("level_list", []) if int(lv.get("net_layer")) == 1), "")
-        node_map[ni] = {"idx": ni, "host": str(d.get("server_id") or ""), "l1": l1}
+        node_map[ni] = {"idx": ni, "host": str(d.get("server_id") or d.get("host_ip") or ""), "l1": l1}
 workers = [node_map[i] for i in sorted(node_map)]
 
 # 4. Pre-check all 16 workers idle FIRST (never touch pip on busy nodes)
