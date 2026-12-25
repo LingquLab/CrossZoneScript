@@ -3,6 +3,7 @@
 
 import argparse
 import io
+import json
 import os
 import pathlib
 import re
@@ -55,7 +56,13 @@ def main() -> int:
     parser.add_argument("--step", default="all")
     parser.add_argument("--trials", type=int, default=15)
     parser.add_argument("--mode", default="build_and_run", choices=("build", "run", "build_and_run"))
-    args = parser.parse_args()
+    parser.add_argument("--args-file", default=None)
+    args, _ = parser.parse_known_args()
+    if args.args_file and pathlib.Path(args.args_file).is_file():
+        overrides = json.loads(pathlib.Path(args.args_file).read_text(encoding="utf-8"))
+        for k, v in overrides.items():
+            if hasattr(args, k):
+                setattr(args, k, v)
 
     repo_root = pathlib.Path(__file__).resolve().parent
     key_path = find_key()
