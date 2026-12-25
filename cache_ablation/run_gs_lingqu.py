@@ -81,11 +81,17 @@ def fail(msg: str, rc: int = 1) -> None:
 
 def parse_args() -> tuple[str, str, str]:
     p = argparse.ArgumentParser()
+    p.add_argument("--args-file", default="")
     p.add_argument("--host", default="")
     p.add_argument("--dev", default="0")
     p.add_argument("--pw", default="")
     ns, _ = p.parse_known_args()
     host, dev, pw = ns.host, ns.dev, ns.pw
+    if ns.args_file and Path(ns.args_file).is_file():
+        obj = json.loads(Path(ns.args_file).read_text(encoding="utf-8"))
+        host = host or str(obj.get("host", ""))
+        dev = str(obj.get("dev", dev))
+        pw = pw or str(obj.get("pw", ""))
     for k in ("CROSS_ZONE_ARGS_JSON", "CZ_ARGS_JSON", "EXEC_ARGS_JSON"):
         raw = os.environ.get(k, "").strip()
         if raw:
