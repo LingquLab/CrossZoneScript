@@ -56,12 +56,14 @@ if plog_root.is_dir():
     plogs = sorted(str(p) for p in plog_root.rglob("*.log"))[-6:]
     out["plogs"] = plogs
 
-# Single-rank direct repro on worker-0 (with exact LD_PRELOAD & env from env0.txt)
+# Two-rank direct repro on worker-0 (with file output so TimeoutExpired still reveals partial stdout/stderr)
 plib = subprocess.run([f"{py_dir}/tilexr-straggler", "probe-lib"], capture_output=True, text=True, timeout=15).stdout.strip()
 env0 = (ldir / "env0.txt").read_text(errors="replace") if (ldir / "env0.txt").is_file() else ""
 out["env0_txt"] = env0
 out["plib"] = plib
+repro_log = tmp_root / "repro2.log"
 repro_sh = (
+    "set -u\n"
     "source /usr/local/Ascend/ascend-toolkit/set_env.sh >/dev/null 2>&1 || true\n"
     f"export PATH={py_dir}:$PATH\n"
     "export GLOO_SOCKET_IFNAME=eth0\n"
@@ -69,14 +71,20 @@ repro_sh = (
     f"export LD_PRELOAD={plib!r}\n"
     "export TILEXR_DYNAMIC_RECALIBRATE_EVERY_STEPS=2\n"
     "export RANK_TABLE_FILE=/user/config/jobstart_hccl.json\n"
-    f"rm -rf {tmp_root}/repro_cap\n"
-    f"{py_dir}/torchrun --standalone --nproc_per_node=1 {lp} {tmp_root}/repro_cap\n"
+    f"rm -rf {tmp_root}/repro_cap {repro_log}\n"
+    f"timeout -k 3 25 {py_dir}/torchrun --standalone --nproc_per_node=2 {lp} {tmp_root}/repro_cap >{repro_log} 2>&1\n"
     "echo REPRO_RC=$?\n"
 )
-rr = subprocess.run(["bash", "-c", repro_sh], capture_output=True, text=True, timeout=30)
-out["repro_rc"] = rr.returncode
-out["repro_out"] = (rr.stdout or "")[-600:]
-out["repro_err"] = (rr.stderr or "")[-600:]
+try:
+    rr = subprocess.run(["bash", "-c", repro_sh], capture_output=True, text=True, timeout=30)
+    out["repro_rc"] = rr.returncode
+    out["repro_out"] = (rr.stdout or "")[-400:]
+    out["repro_err"] = (rr.stderr or "")[-400:]
+except subprocess.TimeoutExpired:
+    out["repro_rc"] = "TIMEOUT"
+out["repro_log"] = repro_log.read_text(encoding="utf-8", errors="replace")[-2400:] if repro_log.is_file() else "MISSING"
+# Also check exact line that failed in p2a-027-xsp32p-gloo-r3 using direct python -B -c check for training_session error
+out["cap_ls_repro"] = sorted(p.name for p in (tmp_root / "repro_cap").iterdir())[:8] if (tmp_root / "repro_cap").is_dir() else []
 print("BDG")
 print(json.dumps(out))
 print("EDG")
