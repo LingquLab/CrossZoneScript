@@ -13,6 +13,7 @@
 #include <deep_gemm/megamoe_pooled/common.hpp>
 #include <deep_gemm/megamoe_pooled/gmm/gmm_kernel.hpp>
 #include <deep_gemm/megamoe_pooled/gmm/gmm_scheduler.hpp>
+#include "wgs_gmm_ablation.hpp"
 
 #ifdef __CCE__
 #include <c_api/asc_simd.h>
@@ -1814,7 +1815,7 @@ __aicore__ inline void run_gmm_worker_2b(
 
 #ifdef __CCE__
 
-template <bool kEnableTrace = false>
+template <bool kEnableTrace = false, uint32_t kGmmL2 = kGmmL2Normal, uint32_t kWReuse = kGmmWReuseNone>
 class AicTileExecutor2B {
 public:
     static constexpr uint32_t kNumL1Stages = 3u;
@@ -2035,7 +2036,34 @@ private:
 
         const __gm__ uint8_t* w_slice_base = nullptr;
         const __gm__ int16_t* wsf_slice_base = nullptr;
-        if (is_linear1) {
+        if constexpr (kWReuse != kGmmWReuseNone) {
+            const uint32_t eff_n = (kWReuse == kGmmWReuseTile0) ? 0u : task.n_slice;
+            if (!is_shared || F == 1u) {
+                if (is_linear1) {
+                    w_slice_base = region_ptr<const uint8_t>(
+                        cfg.workspace_base, cfg.regions.w1_pool,
+                        w1_pool_slice_byte_offset(0u, eff_n, 0u, H, I));
+                    wsf_slice_base = reinterpret_cast<const __gm__ int16_t*>(static_cast<uintptr_t>(cfg.wsf_l1)) +
+                                     wsf_slice_elem_offset(0u, A_routed, H, eff_n, 0u);
+                } else {
+                    w_slice_base = region_ptr<const uint8_t>(
+                        cfg.workspace_base, cfg.regions.w2_pool,
+                        w2_pool_slice_byte_offset(0u, eff_n, 0u, H, I));
+                    wsf_slice_base = reinterpret_cast<const __gm__ int16_t*>(static_cast<uintptr_t>(cfg.wsf_l2)) +
+                                     wsf_slice_elem_offset(0u, O, I, eff_n, 0u);
+                }
+            } else if (is_linear1) {
+                w_slice_base = reinterpret_cast<const __gm__ uint8_t*>(static_cast<uintptr_t>(cfg.shared_w1)) +
+                               static_cast<uint64_t>(task.n_slice) * kBlockN * H;
+                wsf_slice_base = reinterpret_cast<const __gm__ int16_t*>(static_cast<uintptr_t>(cfg.shared_wsf1)) +
+                                 wsf_slice_elem_offset(0u, A_shared, H, task.n_slice, 0u);
+            } else {
+                w_slice_base = reinterpret_cast<const __gm__ uint8_t*>(static_cast<uintptr_t>(cfg.shared_w2)) +
+                               static_cast<uint64_t>(task.n_slice) * kBlockN * (F * I);
+                wsf_slice_base = reinterpret_cast<const __gm__ int16_t*>(static_cast<uintptr_t>(cfg.shared_wsf2)) +
+                                 wsf_slice_elem_offset(0u, O, F * I, task.n_slice, 0u);
+            }
+        } else if (is_linear1) {
             if (is_shared) {
                 w_slice_base = reinterpret_cast<const __gm__ uint8_t*>(static_cast<uintptr_t>(cfg.shared_w1)) +
                                static_cast<uint64_t>(task.n_slice) * kBlockN * H;
@@ -2099,15 +2127,30 @@ private:
         const bool is_last_reader =
             (!is_shared) &&
             ((task.flags & static_cast<uint32_t>(GmmTaskFlags::kIsLastWeightReader)) != 0u);
-        const asc_load_l2_cache_mode w_l2_hint =
-            (cfg.gmm_dynamic_l2_evict != 0u && is_last_reader)
-                ? asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM
-                : asc_load_l2_cache_mode::NORMAL_LAST_VICTIM;
-        const asc_load_l2_cache_mode x_l2_hint = asc_load_l2_cache_mode::NORMAL_LAST_VICTIM;
-        const asc_store_l2_cache_mode out_l2_hint =
-            (cfg.gmm_dynamic_l2_evict != 0u && is_linear1)
-                ? asc_store_l2_cache_mode::NORMAL_LAST_VICTIM
-                : asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM;
+        asc_load_l2_cache_mode w_l2_hint = asc_load_l2_cache_mode::NORMAL_LAST_VICTIM;
+        asc_load_l2_cache_mode x_l2_hint = asc_load_l2_cache_mode::NORMAL_LAST_VICTIM;
+        asc_store_l2_cache_mode out_l2_hint = asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM;
+        if constexpr (kGmmL2 == kGmmL2AllBypass) {
+            w_l2_hint = asc_load_l2_cache_mode::NOTALLOC_KEEP;
+            x_l2_hint = asc_load_l2_cache_mode::NOTALLOC_KEEP;
+            out_l2_hint = asc_store_l2_cache_mode::NOTALLOC_CLEAN;
+        } else if constexpr (kGmmL2 == kGmmL2WBypass) {
+            w_l2_hint = asc_load_l2_cache_mode::NOTALLOC_KEEP;
+            x_l2_hint = asc_load_l2_cache_mode::NORMAL_LAST_VICTIM;
+            out_l2_hint = asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM;
+        } else if constexpr (kGmmL2 == kGmmL2NormalLV) {
+            w_l2_hint = asc_load_l2_cache_mode::NORMAL_LAST_VICTIM;
+            x_l2_hint = asc_load_l2_cache_mode::NORMAL_LAST_VICTIM;
+            out_l2_hint = asc_store_l2_cache_mode::NORMAL_LAST_VICTIM;
+        } else {
+            w_l2_hint = (cfg.gmm_dynamic_l2_evict != 0u && is_last_reader)
+                            ? asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM
+                            : asc_load_l2_cache_mode::NORMAL_LAST_VICTIM;
+            x_l2_hint = asc_load_l2_cache_mode::NORMAL_LAST_VICTIM;
+            out_l2_hint = (cfg.gmm_dynamic_l2_evict != 0u && is_linear1)
+                              ? asc_store_l2_cache_mode::NORMAL_LAST_VICTIM
+                              : asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM;
+        }
 
         constexpr l0a_ptr<float8_e4m3_t> l0a_0_base(kMadM, kMadK, 0u);
         constexpr l0a_ptr<float8_e4m3_t> l0a_1_base(kMadM, kMadK, L0ASizeBytes / 2u);
@@ -2409,7 +2452,34 @@ private:
 
         const __gm__ uint8_t* w_slice_base = nullptr;
         const __gm__ int16_t* wsf_slice_base = nullptr;
-        if (is_linear1) {
+        if constexpr (kWReuse != kGmmWReuseNone) {
+            const uint32_t eff_n = (kWReuse == kGmmWReuseTile0) ? 0u : task.n_slice;
+            if (!is_shared || F == 1u) {
+                if (is_linear1) {
+                    w_slice_base = region_ptr<const uint8_t>(
+                        cfg.workspace_base, cfg.regions.w1_pool,
+                        w1_pool_slice_byte_offset(0u, eff_n, 0u, H, I));
+                    wsf_slice_base = reinterpret_cast<const __gm__ int16_t*>(static_cast<uintptr_t>(cfg.wsf_l1)) +
+                                     wsf_slice_elem_offset(0u, A_routed, H, eff_n, 0u);
+                } else {
+                    w_slice_base = region_ptr<const uint8_t>(
+                        cfg.workspace_base, cfg.regions.w2_pool,
+                        w2_pool_slice_byte_offset(0u, eff_n, 0u, H, I));
+                    wsf_slice_base = reinterpret_cast<const __gm__ int16_t*>(static_cast<uintptr_t>(cfg.wsf_l2)) +
+                                     wsf_slice_elem_offset(0u, O, I, eff_n, 0u);
+                }
+            } else if (is_linear1) {
+                w_slice_base = reinterpret_cast<const __gm__ uint8_t*>(static_cast<uintptr_t>(cfg.shared_w1)) +
+                               static_cast<uint64_t>(task.n_slice) * kBlockN * H;
+                wsf_slice_base = reinterpret_cast<const __gm__ int16_t*>(static_cast<uintptr_t>(cfg.shared_wsf1)) +
+                                 wsf_slice_elem_offset(0u, A_shared, H, task.n_slice, 0u);
+            } else {
+                w_slice_base = reinterpret_cast<const __gm__ uint8_t*>(static_cast<uintptr_t>(cfg.shared_w2)) +
+                               static_cast<uint64_t>(task.n_slice) * kBlockN * (F * I);
+                wsf_slice_base = reinterpret_cast<const __gm__ int16_t*>(static_cast<uintptr_t>(cfg.shared_wsf2)) +
+                                 wsf_slice_elem_offset(0u, O, F * I, task.n_slice, 0u);
+            }
+        } else if (is_linear1) {
             if (is_shared) {
                 w_slice_base = reinterpret_cast<const __gm__ uint8_t*>(static_cast<uintptr_t>(cfg.shared_w1)) +
                                static_cast<uint64_t>(task.n_slice) * kBlockN * H;
@@ -2459,15 +2529,30 @@ private:
         const bool is_last_reader =
             (!is_shared) &&
             ((task.flags & static_cast<uint32_t>(GmmTaskFlags::kIsLastWeightReader)) != 0u);
-        const asc_load_l2_cache_mode w_l2_hint =
-            (cfg.gmm_dynamic_l2_evict != 0u && is_last_reader)
-                ? asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM
-                : asc_load_l2_cache_mode::NORMAL_LAST_VICTIM;
-        const asc_load_l2_cache_mode x_l2_hint = asc_load_l2_cache_mode::NORMAL_LAST_VICTIM;
-        const asc_store_l2_cache_mode out_l2_hint =
-            (cfg.gmm_dynamic_l2_evict != 0u && is_linear1)
-                ? asc_store_l2_cache_mode::NORMAL_LAST_VICTIM
-                : asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM;
+        asc_load_l2_cache_mode w_l2_hint = asc_load_l2_cache_mode::NORMAL_LAST_VICTIM;
+        asc_load_l2_cache_mode x_l2_hint = asc_load_l2_cache_mode::NORMAL_LAST_VICTIM;
+        asc_store_l2_cache_mode out_l2_hint = asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM;
+        if constexpr (kGmmL2 == kGmmL2AllBypass) {
+            w_l2_hint = asc_load_l2_cache_mode::NOTALLOC_KEEP;
+            x_l2_hint = asc_load_l2_cache_mode::NOTALLOC_KEEP;
+            out_l2_hint = asc_store_l2_cache_mode::NOTALLOC_CLEAN;
+        } else if constexpr (kGmmL2 == kGmmL2WBypass) {
+            w_l2_hint = asc_load_l2_cache_mode::NOTALLOC_KEEP;
+            x_l2_hint = asc_load_l2_cache_mode::NORMAL_LAST_VICTIM;
+            out_l2_hint = asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM;
+        } else if constexpr (kGmmL2 == kGmmL2NormalLV) {
+            w_l2_hint = asc_load_l2_cache_mode::NORMAL_LAST_VICTIM;
+            x_l2_hint = asc_load_l2_cache_mode::NORMAL_LAST_VICTIM;
+            out_l2_hint = asc_store_l2_cache_mode::NORMAL_LAST_VICTIM;
+        } else {
+            w_l2_hint = (cfg.gmm_dynamic_l2_evict != 0u && is_last_reader)
+                            ? asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM
+                            : asc_load_l2_cache_mode::NORMAL_LAST_VICTIM;
+            x_l2_hint = asc_load_l2_cache_mode::NORMAL_LAST_VICTIM;
+            out_l2_hint = (cfg.gmm_dynamic_l2_evict != 0u && is_linear1)
+                              ? asc_store_l2_cache_mode::NORMAL_LAST_VICTIM
+                              : asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM;
+        }
 
         constexpr l0a_ptr<float8_e4m3_t> l0a_0_base(kMadM, kMadK, 0u);
         constexpr l0b_ptr<float8_e4m3_t> l0b_0_base(kMadN, kMadK, 0u);
@@ -2706,14 +2791,14 @@ public:
     }
 };
 
-template <bool kEnableTrace>
+template <bool kEnableTrace, uint32_t kGmmL2, uint32_t kWReuse>
 struct GmmExecutorTraceHook2B {
     static constexpr bool kEnabled = kEnableTrace;
-    __aicore__ static inline uint64_t now(const AicTileExecutor2B<kEnableTrace>& exec) {
+    __aicore__ static inline uint64_t now(const AicTileExecutor2B<kEnableTrace, kGmmL2, kWReuse>& exec) {
         return exec.trace_now();
     }
     __aicore__ static inline void record(
-        AicTileExecutor2B<kEnableTrace>& exec, uint64_t t0, uint64_t t1,
+        AicTileExecutor2B<kEnableTrace, kGmmL2, kWReuse>& exec, uint64_t t0, uint64_t t1,
         uint32_t kind, uint32_t slot, uint32_t n_tile, uint32_t expert
     ) {
         if constexpr (kEnableTrace) {
@@ -2725,14 +2810,14 @@ struct GmmExecutorTraceHook2B {
 }  // namespace wgs_harness
 
 namespace deep_gemm::megamoe_pooled {
-template <bool kEnableTrace>
-struct GmmExecutorTraceHook<wgs_harness::AicTileExecutor2B<kEnableTrace>, void> {
+template <bool kEnableTrace, uint32_t kGmmL2, uint32_t kWReuse>
+struct GmmExecutorTraceHook<wgs_harness::AicTileExecutor2B<kEnableTrace, kGmmL2, kWReuse>, void> {
     static constexpr bool kEnabled = kEnableTrace;
-    __aicore__ static inline uint64_t now(const wgs_harness::AicTileExecutor2B<kEnableTrace>& exec) {
+    __aicore__ static inline uint64_t now(const wgs_harness::AicTileExecutor2B<kEnableTrace, kGmmL2, kWReuse>& exec) {
         return exec.trace_now();
     }
     __aicore__ static inline void record(
-        wgs_harness::AicTileExecutor2B<kEnableTrace>& exec, uint64_t t0, uint64_t t1,
+        wgs_harness::AicTileExecutor2B<kEnableTrace, kGmmL2, kWReuse>& exec, uint64_t t0, uint64_t t1,
         uint32_t kind, uint32_t slot, uint32_t n_tile, uint32_t expert
     ) {
         if constexpr (kEnableTrace) {
@@ -2744,19 +2829,59 @@ struct GmmExecutorTraceHook<wgs_harness::AicTileExecutor2B<kEnableTrace>, void> 
 
 namespace wgs_harness {
 
+template <bool kEnableTrace, uint32_t kGmmL2, uint32_t kWReuse>
+__aicore__ inline void run_gmm_m256n256_exec(
+    const RunConfig& run, uint32_t local_id, bool external_dispatcher
+) {
+    auto* tbuf = kEnableTrace
+                     ? reinterpret_cast<__gm__ GmmTraceBuffer*>(static_cast<uintptr_t>(run.gmm_trace_buf))
+                     : nullptr;
+    AicTileExecutor2B<kEnableTrace, kGmmL2, kWReuse> executor(tbuf, local_id);
+    run_gmm_worker_2b<DeviceMemOps>(run, local_id, executor, external_dispatcher);
+    executor.finish();
+}
+
+template <bool kEnableTrace>
+__aicore__ inline void dispatch_gmm_m256n256(
+    const RunConfig& run, uint32_t local_id, bool external_dispatcher
+) {
+    switch (run.gmm_trace_capacity) {
+        case pack_gmm_ablation(kGmmL2AllBypass, kGmmWReuseNone):
+            run_gmm_m256n256_exec<kEnableTrace, kGmmL2AllBypass, kGmmWReuseNone>(
+                run, local_id, external_dispatcher);
+            break;
+        case pack_gmm_ablation(kGmmL2WBypass, kGmmWReuseNone):
+            run_gmm_m256n256_exec<kEnableTrace, kGmmL2WBypass, kGmmWReuseNone>(
+                run, local_id, external_dispatcher);
+            break;
+        case pack_gmm_ablation(kGmmL2Normal, kGmmWReuseExpert0):
+            run_gmm_m256n256_exec<kEnableTrace, kGmmL2Normal, kGmmWReuseExpert0>(
+                run, local_id, external_dispatcher);
+            break;
+        case pack_gmm_ablation(kGmmL2Normal, kGmmWReuseTile0):
+            run_gmm_m256n256_exec<kEnableTrace, kGmmL2Normal, kGmmWReuseTile0>(
+                run, local_id, external_dispatcher);
+            break;
+        default:
+            run_gmm_m256n256_exec<kEnableTrace, kGmmL2Normal, kGmmWReuseNone>(
+                run, local_id, external_dispatcher);
+            break;
+    }
+}
+
+template <bool kSupportTrace = true>
 __aicore__ inline void run_gmm_pool_m256n256(
     const RunConfig& run, uint32_t local_id, uint32_t pool_size, bool external_dispatcher
 ) {
     if (local_id >= pool_size || pool_size == 0u || pool_size > kMaxAICores) return;
-    if (run.gmm_trace_enabled != 0u && run.gmm_trace_buf != 0u) {
-        auto* tbuf = reinterpret_cast<__gm__ GmmTraceBuffer*>(static_cast<uintptr_t>(run.gmm_trace_buf));
-        AicTileExecutor2B<true> executor(tbuf, local_id);
-        run_gmm_worker_2b<DeviceMemOps>(run, local_id, executor, external_dispatcher);
-        executor.finish();
+    if constexpr (kSupportTrace) {
+        if (run.gmm_trace_enabled != 0u && run.gmm_trace_buf != 0u) {
+            dispatch_gmm_m256n256<true>(run, local_id, external_dispatcher);
+        } else {
+            dispatch_gmm_m256n256<false>(run, local_id, external_dispatcher);
+        }
     } else {
-        AicTileExecutor2B<false> executor(nullptr, local_id);
-        run_gmm_worker_2b<DeviceMemOps>(run, local_id, executor, external_dispatcher);
-        executor.finish();
+        dispatch_gmm_m256n256<false>(run, local_id, external_dispatcher);
     }
 }
 

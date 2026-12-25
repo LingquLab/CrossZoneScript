@@ -22,6 +22,7 @@
 #include <deep_gemm/megamoe_pooled/weights/config.hpp>
 #include "full5_profile_report.hpp"
 #include "swiglu_ref.hpp"
+#include "wgs_gmm_ablation.hpp"
 #include "wgs_gmm_m256n256.hpp"
 
 using namespace deep_gemm::megamoe_pooled;
@@ -57,6 +58,25 @@ uint32_t encode_w_l2_mode(const std::string& m) {
     throw std::invalid_argument(
         "invalid --w-l2-mode: " + m +
         " (expected default|both_bypass|no_bypass_fv|no_bypass_lv|r_bypass_w_lv)");
+}
+
+uint32_t encode_gmm_l2_mode(const std::string& m) {
+    if (m == "normal") return wgs_harness::kGmmL2Normal;
+    if (m == "all_bypass") return wgs_harness::kGmmL2AllBypass;
+    if (m == "w_bypass") return wgs_harness::kGmmL2WBypass;
+    if (m == "normal_lv") return wgs_harness::kGmmL2NormalLV;
+    throw std::invalid_argument(
+        "invalid --gmm-l2-mode: " + m +
+        " (expected normal|all_bypass|w_bypass|normal_lv)");
+}
+
+uint32_t encode_gmm_w_reuse(const std::string& m) {
+    if (m == "none") return wgs_harness::kGmmWReuseNone;
+    if (m == "same_expert") return wgs_harness::kGmmWReuseExpert0;
+    if (m == "same_tile0") return wgs_harness::kGmmWReuseTile0;
+    throw std::invalid_argument(
+        "invalid --gmm-w-reuse: " + m +
+        " (expected none|same_expert|same_tile0)");
 }
 
 constexpr uint64_t resident6_w_private_bytes(
@@ -109,6 +129,8 @@ struct Options {
     uint32_t w_nblock_gap_us = 0u;
     std::string w_mode = "legacy";
     std::string w_l2_mode = "default";
+    std::string gmm_l2_mode = "normal";
+    std::string gmm_w_reuse = "none";
     std::string gmm_tile = "m128n512";
     std::string pool_map = "paired";
     std::string profile_modes = "both";
@@ -183,6 +205,8 @@ Options parse_args(int argc, char** argv) {
         else if (k == "--w-nblock-gap-us") o.w_nblock_gap_us = parse_u32(need());
         else if (k == "--w-mode") o.w_mode = need();
         else if (k == "--w-l2-mode") o.w_l2_mode = need();
+        else if (k == "--gmm-l2-mode") o.gmm_l2_mode = need();
+        else if (k == "--gmm-w-reuse") o.gmm_w_reuse = need();
         else if (k == "--gmm-tile") o.gmm_tile = need();
         else if (k == "--pool-map") o.pool_map = need();
         else if (k == "--profile-modes") o.profile_modes = need();
@@ -224,6 +248,8 @@ Options parse_args(int argc, char** argv) {
         throw std::invalid_argument("invalid --w-mode: " + o.w_mode + " (expected legacy|resident6)");
     }
     (void)encode_w_l2_mode(o.w_l2_mode);
+    (void)encode_gmm_l2_mode(o.gmm_l2_mode);
+    (void)encode_gmm_w_reuse(o.gmm_w_reuse);
     if (o.gmm_tile != "m128n512" && o.gmm_tile != "m256n256") {
         throw std::invalid_argument("invalid --gmm-tile: " + o.gmm_tile + " (expected m128n512|m256n256)");
     }
@@ -595,11 +621,15 @@ void eval_row_gu_and_x2(
     const ShapeConfig& sh, float clamp_val, uint32_t epoch, uint32_t tok,
     bool is_shared, uint32_t global_e, float alpha,
     std::vector<uint16_t>& gate_bf16, std::vector<uint16_t>& up_bf16,
-    std::vector<uint8_t>& x2_code, std::vector<uint8_t>& sf2_byte
+    std::vector<uint8_t>& x2_code, std::vector<uint8_t>& sf2_byte,
+    uint32_t gmm_w_reuse = 0u
 ) {
     const uint32_t H = sh.hidden;
     const uint32_t num_kb = H / kBlockK;
     const uint32_t num_a = is_shared ? sh.a_shared() : sh.a_routed();
+    const bool reuse_routed0 = (gmm_w_reuse != wgs_harness::kGmmWReuseNone) &&
+                               (!is_shared || sh.num_shared_experts == 1u);
+    const uint32_t w_global_e = reuse_routed0 ? (sh.rank * sh.local_experts()) : global_e;
 
     std::vector<float> x_kb(num_kb);
     for (uint32_t kb = 0u; kb < num_kb; ++kb) {
@@ -612,17 +642,18 @@ void eval_row_gu_and_x2(
     x2_code.assign(num_a, 0u);
     sf2_byte.assign(num_a, 0u);
     for (uint32_t a = 0u; a < num_a; ++a) {
+        const uint32_t w_a = (reuse_routed0 && gmm_w_reuse == wgs_harness::kGmmWReuseTile0) ? 0u : a;
         float acc_g = 0.0f, acc_u = 0.0f;
         for (uint32_t kb = 0u; kb < num_kb; ++kb) {
             float wg = 0.0f, wu = 0.0f;
-            if (is_shared) {
+            if (is_shared && !reuse_routed0) {
                 wg = e4m3fn_to_f32(sw1_fp8_for(a, 0u, kb)) * ue8m0_to_f32(sw1_sf_for(a, 0u, kb));
                 wu = e4m3fn_to_f32(sw1_fp8_for(a, 1u, kb)) * ue8m0_to_f32(sw1_sf_for(a, 1u, kb));
             } else {
-                wg = e4m3fn_to_f32(unpack_fp4_to_fp8(w1_nibble_for(global_e, a, 0u, kb))) *
-                     ue8m0_to_f32(w1_sf_for(global_e, a, 0u, kb));
-                wu = e4m3fn_to_f32(unpack_fp4_to_fp8(w1_nibble_for(global_e, a, 1u, kb))) *
-                     ue8m0_to_f32(w1_sf_for(global_e, a, 1u, kb));
+                wg = e4m3fn_to_f32(unpack_fp4_to_fp8(w1_nibble_for(w_global_e, w_a, 0u, kb))) *
+                     ue8m0_to_f32(w1_sf_for(w_global_e, w_a, 0u, kb));
+                wu = e4m3fn_to_f32(unpack_fp4_to_fp8(w1_nibble_for(w_global_e, w_a, 1u, kb))) *
+                     ue8m0_to_f32(w1_sf_for(w_global_e, w_a, 1u, kb));
             }
             acc_g += 256.0f * x_kb[kb] * wg;
             acc_u += 256.0f * x_kb[kb] * wu;
@@ -644,14 +675,18 @@ void eval_row_gu_and_x2(
 
 void eval_expert_slices(
     const ShapeConfig& sh, float clamp_val, uint32_t epoch, uint32_t tok,
-    bool is_shared, uint32_t global_e, float alpha, std::vector<float>& out_slices
+    bool is_shared, uint32_t global_e, float alpha, std::vector<float>& out_slices,
+    uint32_t gmm_w_reuse = 0u
 ) {
     const uint32_t num_a = is_shared ? sh.a_shared() : sh.a_routed();
     const uint32_t O = sh.num_z_slices();
+    const bool reuse_routed0 = (gmm_w_reuse != wgs_harness::kGmmWReuseNone) &&
+                               (!is_shared || sh.num_shared_experts == 1u);
+    const uint32_t w_global_e = reuse_routed0 ? (sh.rank * sh.local_experts()) : global_e;
     std::vector<uint16_t> gate_bf16, up_bf16;
     std::vector<uint8_t> x2_code, sf2_byte;
     eval_row_gu_and_x2(sh, clamp_val, epoch, tok, is_shared, global_e, alpha,
-                       gate_bf16, up_bf16, x2_code, sf2_byte);
+                       gate_bf16, up_bf16, x2_code, sf2_byte, gmm_w_reuse);
 
     std::vector<float> x2_a(num_a, 0.0f);
     for (uint32_t a = 0u; a < num_a; ++a) {
@@ -660,14 +695,15 @@ void eval_expert_slices(
 
     out_slices.assign(O, 0.0f);
     for (uint32_t j = 0u; j < O; ++j) {
+        const uint32_t w_j = (reuse_routed0 && gmm_w_reuse == wgs_harness::kGmmWReuseTile0) ? 0u : j;
         float acc = 0.0f;
         for (uint32_t a = 0u; a < num_a; ++a) {
             float w2 = 0.0f;
-            if (is_shared) {
+            if (is_shared && !reuse_routed0) {
                 w2 = e4m3fn_to_f32(sw2_fp8_for(j, a)) * ue8m0_to_f32(sw2_sf_for(j, a));
             } else {
-                w2 = e4m3fn_to_f32(unpack_fp4_to_fp8(w2_nibble_for(global_e, j, a))) *
-                     ue8m0_to_f32(w2_sf_for(global_e, j, a));
+                w2 = e4m3fn_to_f32(unpack_fp4_to_fp8(w2_nibble_for(w_global_e, w_j, a))) *
+                     ue8m0_to_f32(w2_sf_for(w_global_e, w_j, a));
             }
             acc += 256.0f * x2_a[a] * w2;
         }
@@ -817,6 +853,8 @@ struct DeviceContext {
         host_cfg.output_is_fp32 = 0u;
         host_cfg.gmm_deferred_fix_publish = (o.gmm_opt & 1u) ? 1u : 0u;
         host_cfg.gmm_dynamic_l2_evict = (o.gmm_opt & 2u) ? 1u : 0u;
+        host_cfg.gmm_trace_capacity = wgs_harness::pack_gmm_ablation(
+            encode_gmm_l2_mode(o.gmm_l2_mode), encode_gmm_w_reuse(o.gmm_w_reuse));
         host_cfg.reserved = (o.gmm_opt & ~3u) |
                             ((o.w_mode == "resident6") ? kOptWResident6Bit : 0u) |
                             ((o.gmm_tile == "m256n256") ? wgs_harness::kOptGmmM256N256Bit : 0u) |
@@ -935,11 +973,12 @@ struct DeviceContext {
                 }
             }
             if (prefill_x2 || prefill_gu) {
+                const uint32_t gmm_w_reuse = encode_gmm_w_reuse(o.gmm_w_reuse);
                 for (uint32_t m = 0u; m < sp.valid; ++m) {
                     const uint32_t tok = is_shared ? (sp.first + m) : ((sp.first + m) % sh.num_tokens);
                     const float alpha = is_shared ? 1.0f : topk_weight_for(0u, tok, sp.expert % P, P);
                     eval_row_gu_and_x2(sh, host_cfg.activation_clamp, epoch, tok, is_shared, sp.expert, alpha,
-                                       gate_bf16, up_bf16, x2_code, sf2_byte);
+                                       gate_bf16, up_bf16, x2_code, sf2_byte, gmm_w_reuse);
                     if (prefill_x2) {
                         for (uint32_t a = 0u; a < num_a; ++a) {
                             std::memset(x2_ws + x2_byte_offset(s, m, a, 0u, Jmax), x2_code[a], kBlockN / 2u);
@@ -1186,7 +1225,8 @@ void verify_all_z(const DeviceContext& ctx, uint32_t epoch) {
         for (uint32_t m = 0u; m < sp.valid; ++m) {
             const uint32_t tok = is_shared ? (sp.first + m) : ((sp.first + m) % sh.num_tokens);
             const float alpha = is_shared ? 1.0f : topk_weight_for(0u, tok, sp.expert % P, P);
-            eval_expert_slices(sh, ctx.host_cfg.activation_clamp, epoch, tok, is_shared, sp.expert, alpha, ref_slices);
+            eval_expert_slices(sh, ctx.host_cfg.activation_clamp, epoch, tok, is_shared, sp.expert, alpha,
+                               ref_slices, wgs_harness::gmm_ablation_w_reuse(ctx.host_cfg.gmm_trace_capacity));
             for (uint32_t j = 0u; j < O; ++j) {
                 const float ref = ref_slices[j];
                 for (uint32_t c = 0u; c < kBlockN; ++c) {
@@ -1604,9 +1644,9 @@ int main(int argc, char** argv) {
 
     const std::string mod_tag = active_module_tag(o);
     const uint32_t sw_n = sw_worker_count(o);
-    std::printf("=== WGS EP64 TEST mod=%s w_mode=%s w_l2=%s gmm_tile=%s nw=%u pool_map=%s opt=%u w_slot_gap=%u w_nblock_gap=%u tokens=%u E=%u R=%u (L=%u) P=%u F=%u H=%u I=%u B=%u "
+    std::printf("=== WGS EP64 TEST mod=%s w_mode=%s w_l2=%s gmm_l2=%s gmm_w_reuse=%s gmm_tile=%s nw=%u pool_map=%s opt=%u w_slot_gap=%u w_nblock_gap=%u tokens=%u E=%u R=%u (L=%u) P=%u F=%u H=%u I=%u B=%u "
                 "cores=(%uG+%uW+%uS) ext_disp=%u sw=%u warmup=%d iters=%d device=%d ===\n",
-                mod_tag.c_str(), o.w_mode.c_str(), o.w_l2_mode.c_str(), o.gmm_tile.c_str(), o.nw, o.pool_map.c_str(), o.gmm_opt, o.w_slot_gap_us, o.w_nblock_gap_us,
+                mod_tag.c_str(), o.w_mode.c_str(), o.w_l2_mode.c_str(), o.gmm_l2_mode.c_str(), o.gmm_w_reuse.c_str(), o.gmm_tile.c_str(), o.nw, o.pool_map.c_str(), o.gmm_opt, o.w_slot_gap_us, o.w_nblock_gap_us,
                 o.tokens, o.experts, o.ranks,
                 o.experts / o.ranks, o.topk, o.shared, o.hidden, o.intermediate, o.block_slots,
                 o.ng, o.nw, o.ns, static_cast<unsigned>(has_ext_disp(o)), sw_n,
@@ -1686,8 +1726,8 @@ int main(int argc, char** argv) {
             ctx.verify_completion(7u, o);
             const double mean = std::accumulate(samples.begin(), samples.end(), 0.0) /
                                 static_cast<double>(samples.size());
-            std::printf("WGS_BENCH mod=%s w_mode=%s w_l2=%s gmm_tile=%s nw=%u pool_map=%s opt=%u w_slot_gap=%u w_nblock_gap=%u mode=%s mean_us=%.2f p50_us=%.2f p95_us=%.2f min_us=%.2f max_us=%.2f\n",
-                        mod_tag.c_str(), o.w_mode.c_str(), o.w_l2_mode.c_str(), o.gmm_tile.c_str(), o.nw, o.pool_map.c_str(), o.gmm_opt, o.w_slot_gap_us, o.w_nblock_gap_us,
+            std::printf("WGS_BENCH mod=%s w_mode=%s w_l2=%s gmm_l2=%s gmm_w_reuse=%s gmm_tile=%s nw=%u pool_map=%s opt=%u w_slot_gap=%u w_nblock_gap=%u mode=%s mean_us=%.2f p50_us=%.2f p95_us=%.2f min_us=%.2f max_us=%.2f\n",
+                        mod_tag.c_str(), o.w_mode.c_str(), o.w_l2_mode.c_str(), o.gmm_l2_mode.c_str(), o.gmm_w_reuse.c_str(), o.gmm_tile.c_str(), o.nw, o.pool_map.c_str(), o.gmm_opt, o.w_slot_gap_us, o.w_nblock_gap_us,
                         cold_l2 ? "ColdL2" : "HotL2",
                         mean, percentile(samples, 0.5), percentile(samples, 0.95),
                         percentile(samples, 0.0), percentile(samples, 1.0));
@@ -1772,7 +1812,7 @@ int main(int argc, char** argv) {
 
             const auto summary = full5_profile::summarize_rank_profile(
                 ctx.host_cfg, *h_prof, w_timings, 9u, acl_us);
-            char label[128];
+            char label[256];
             std::string mod_upper = mod_tag;
             for (char& ch : mod_upper) {
                 if (ch >= 'a' && ch <= 'z') ch = static_cast<char>(ch - 'a' + 'A');
@@ -1797,6 +1837,14 @@ int main(int argc, char** argv) {
             if (o.w_l2_mode != "default") {
                 gap_lbl += ",wl2=" + o.w_l2_mode;
                 gap_tag += "_wl2_" + sanitize_tag(o.w_l2_mode);
+            }
+            if (o.gmm_l2_mode != "normal") {
+                gap_lbl += ",gl2=" + o.gmm_l2_mode;
+                gap_tag += "_gl2_" + sanitize_tag(o.gmm_l2_mode);
+            }
+            if (o.gmm_w_reuse != "none") {
+                gap_lbl += ",wre=" + o.gmm_w_reuse;
+                gap_tag += "_wre_" + sanitize_tag(o.gmm_w_reuse);
             }
             if (o.gmm_tile == "m256n256") {
                 gap_lbl += ",m256n256";
@@ -1838,7 +1886,7 @@ int main(int argc, char** argv) {
     ACL_CHECK(aclrtDestroyStream(stream));
     ACL_CHECK(aclrtResetDevice(o.device));
     ACL_CHECK(aclFinalize());
-    std::printf("WGS_DONE mod=%s w_mode=%s w_l2=%s gmm_tile=%s nw=%u pool_map=%s opt=%u w_slot_gap=%u w_nblock_gap=%u status=PASS\n",
-                mod_tag.c_str(), o.w_mode.c_str(), o.w_l2_mode.c_str(), o.gmm_tile.c_str(), o.nw, o.pool_map.c_str(), o.gmm_opt, o.w_slot_gap_us, o.w_nblock_gap_us);
+    std::printf("WGS_DONE mod=%s w_mode=%s w_l2=%s gmm_l2=%s gmm_w_reuse=%s gmm_tile=%s nw=%u pool_map=%s opt=%u w_slot_gap=%u w_nblock_gap=%u status=PASS\n",
+                mod_tag.c_str(), o.w_mode.c_str(), o.w_l2_mode.c_str(), o.gmm_l2_mode.c_str(), o.gmm_w_reuse.c_str(), o.gmm_tile.c_str(), o.nw, o.pool_map.c_str(), o.gmm_opt, o.w_slot_gap_us, o.w_nblock_gap_us);
     return 0;
 }
