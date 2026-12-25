@@ -41,7 +41,7 @@ INST=/mnt/sfsturbo/tilexr/workspaces/admin/installs/clock_34ce94e_noprof_fix
 
 rm -rf "$SRC" "$BLD"
 cp -a "$SRC_BASE" "$SRC"
-cat <<'PATCH_EOF' | patch -d "$SRC" -p1
+cat <<'PATCH_EOF' | (cd "$SRC" && git apply --ignore-whitespace -)
 {patch_text}
 PATCH_EOF
 
