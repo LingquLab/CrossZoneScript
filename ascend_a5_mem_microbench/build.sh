@@ -9,8 +9,11 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 BUILD_DIR="${1:-$SCRIPT_DIR/.build}"
-DEFAULT_DG_INC="$SCRIPT_DIR/../DeepGEMM-Ascend-dispatch-32core/deep_gemm/include"
-if [[ ! -d "$DEFAULT_DG_INC" ]]; then
+DEFAULT_DG_INC="$SCRIPT_DIR/../../../deep_gemm/include"
+if [[ ! -f "$DEFAULT_DG_INC/deep_gemm/ascend.hpp" ]]; then
+    DEFAULT_DG_INC="$SCRIPT_DIR/../DeepGEMM-Ascend-dispatch-32core/deep_gemm/include"
+fi
+if [[ ! -f "$DEFAULT_DG_INC/deep_gemm/ascend.hpp" ]]; then
     DEFAULT_DG_INC="$SCRIPT_DIR/../DeepGEMM-Ascend-dc32-fused/deep_gemm/include"
 fi
 DG_INC="${2:-${DEEPGEMM_INCLUDE_DIR:-$DEFAULT_DG_INC}}"

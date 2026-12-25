@@ -114,7 +114,9 @@ __aicore__ inline uint64_t run_bind_dev_6(__gm__ const uint32_t* q_scalars) {
     return acc;
 }
 
-__aicore__ inline void run_step2_bind_overlap(const BenchArgs& args, uint32_t aiv_idx) {
+__aicore__ inline void run_step2_bind_overlap(
+    const BenchArgs& args, uint32_t aiv_idx, __ubuf__ uint8_t* ub_window
+) {
     const uint32_t n_dut = args.dut_cores;
     const uint32_t n_int = args.int_cores;
 
@@ -132,11 +134,11 @@ __aicore__ inline void run_step2_bind_overlap(const BenchArgs& args, uint32_t ai
     auto* ctrl = reinterpret_cast<__gm__ BenchSyncCtrl*>(static_cast<uintptr_t>(args.sync_ctrl_gm));
     auto* out = reinterpret_cast<__gm__ WorkerOutSlot*>(static_cast<uintptr_t>(args.aiv_out_gm)) + aiv_idx;
 
-    auto* ub_topk = reinterpret_cast<__ubuf__ uint8_t*>(kS2UbTopkOff);
-    auto* ub_own = reinterpret_cast<__ubuf__ uint8_t*>(kS2UbOwnMapOff);
-    auto* ub_cnt = reinterpret_cast<__ubuf__ uint32_t*>(kS2UbBucketCntOff);
-    auto* ub_routes = reinterpret_cast<__ubuf__ Step2UbRouteEntry*>(kS2UbRoutesOff);
-    auto* ub_ldcg = reinterpret_cast<__ubuf__ uint32_t*>(kS2UbLdcgOutOff);
+    auto* ub_topk = ub_window + kS2UbTopkOff;
+    auto* ub_own = ub_window + kS2UbOwnMapOff;
+    auto* ub_cnt = reinterpret_cast<__ubuf__ uint32_t*>(ub_window + kS2UbBucketCntOff);
+    auto* ub_routes = reinterpret_cast<__ubuf__ Step2UbRouteEntry*>(ub_window + kS2UbRoutesOff);
+    auto* ub_ldcg = reinterpret_cast<__ubuf__ uint32_t*>(ub_window + kS2UbLdcgOutOff);
 
     // Initialize own_map in UB: each of the 16 TX cores owns 24 of 384 experts (64 buckets max)
     for (uint32_t e = 0u; e < 384u; ++e) {

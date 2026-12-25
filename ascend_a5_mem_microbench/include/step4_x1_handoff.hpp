@@ -283,6 +283,309 @@ __aicore__ inline void run_step4c_handoff_aic(const BenchArgs& args, uint32_t ai
     write_out_slot(out, t_start, t_end, kBlockPayloadBytes, aux_a, aux_b, aic_idx, 3u);
 }
 
+// Fragmented 1-row-at-a-time MTE2 read (run_len=1 worst case for 64P multi-src inbox)
+// with 3-stage COPY_ROWS=4 UB ring and identical strided X1/SF1 MTE3 writes.
+__aicore__ inline void copy_routed_slice_3stage_frag1(
+    uint64_t inbox_blk_base,
+    uint64_t x1_blk_base,
+    uint64_t sf1_blk_base,
+    uint32_t row_begin,
+    uint32_t num_rows,
+    asc_store_l2_cache_mode st_mode
+) {
+    if (num_rows == 0u) return;
+
+    constexpr PipeEvent<PIPE_MTE2, PIPE_MTE3> ev_full{0u};
+    constexpr PipeEvent<PIPE_MTE3, PIPE_MTE2> ev_empty{3u};
+    for (uint32_t s = 0u; s < kCopyStages; ++s) {
+        notify<PIPE_MTE3, PIPE_MTE2>(ev_empty, s);
+    }
+
+    uint32_t st = 0u;
+    uint32_t m = 0u;
+    while (m < num_rows) {
+        const uint32_t pack = (num_rows - m < kCopyRowsPerStage) ? (num_rows - m) : kCopyRowsPerStage;
+        const uint32_t r0 = row_begin + m;
+        auto* ub_st = reinterpret_cast<__ubuf__ uint8_t*>(static_cast<uintptr_t>(st * kS4StageBytes));
+
+        wait<PIPE_MTE3, PIPE_MTE2>(ev_empty, st);
+        // Issue 1 row (5280 B) per MTE2 with non-contiguous src jump to model fragmented 64P inbox
+        for (uint32_t j = 0u; j < pack; ++j) {
+            const uint64_t src_row = static_cast<uint64_t>(r0 + j) * 5u;  // 5-row stride breaks contiguity
+            deep_gemm::copy_gm_to_ub(
+                ub_st + static_cast<uint64_t>(j) * kRowStrideBytes,
+                reinterpret_cast<__gm__ uint8_t*>(
+                    static_cast<uintptr_t>(inbox_blk_base + (src_row & 1023ull) * kRowStrideBytes)),
+                1u, kRowStrideBytes, kRowStrideBytes, asc_load_l2_cache_mode::NOTALLOC_DROP);
+        }
+        notify<PIPE_MTE2, PIPE_MTE3>(ev_full, st);
+
+        wait<PIPE_MTE2, PIPE_MTE3>(ev_full, st);
+        asc_copy_ub2gm_align(
+            reinterpret_cast<__gm__ uint8_t*>(
+                static_cast<uintptr_t>(x1_blk_base + static_cast<uint64_t>(r0) * kHidden)),
+            ub_st, pack, kHidden, st_mode, kHidden, kRowStrideBytes);
+        asc_copy_ub2gm_align(
+            reinterpret_cast<__gm__ uint8_t*>(
+                static_cast<uintptr_t>(sf1_blk_base + static_cast<uint64_t>(r0) * kSfBytes)),
+            ub_st + kHidden, pack, kSfBytes, st_mode, kSfBytes, kRowStrideBytes);
+        notify<PIPE_MTE3, PIPE_MTE2>(ev_empty, st);
+
+        st = (st + 1u == kCopyStages) ? 0u : (st + 1u);
+        m += pack;
+    }
+
+    for (uint32_t s = 0u; s < kCopyStages; ++s) {
+        wait<PIPE_MTE3, PIPE_MTE2>(ev_empty, s);
+    }
+    pipe_fence<PIPE_MTE3, PIPE_S>(6u);
+    dsb_ddr();
+}
+
+// Realistic Pool W W1[1] interferer on 16 AIVs (aiv 32..47):
+// Matches weights/kernel.hpp:96-107 1:1 -> 1:2 ratio of NOTALLOC_KEEP HBM read (32 KiB)
+// + NORMAL_FIRST_VICTIM L2 write-allocate (64 KiB) in 2-stage ping-pong!
+__aicore__ inline void run_pool_w_sim_aiv(
+    const BenchArgs& args, uint32_t w_rank, uint32_t dut_stop_target, __gm__ WorkerOutSlot* out_slot
+) {
+    auto* ctrl = reinterpret_cast<__gm__ BenchSyncCtrl*>(static_cast<uintptr_t>(args.sync_ctrl_gm));
+    constexpr uint32_t kInBytes = 32768u;   // 32 KiB FP4 packed read (HBM)
+    constexpr uint32_t kOutBytes = 65536u;  // 64 KiB FP8 expanded write (L2->HBM)
+    // UB layout: in0[32K], in1[32K], out0[64K] -> total 128 KiB <= 160 KiB safe UB
+    auto* ub_in0 = reinterpret_cast<__ubuf__ uint8_t*>(0u);
+    auto* ub_in1 = reinterpret_cast<__ubuf__ uint8_t*>(kInBytes);
+    auto* ub_out = reinterpret_cast<__ubuf__ uint8_t*>(2u * kInBytes);
+
+    // Seed ub_out once
+    deep_gemm::copy_gm_to_ub(ub_out, reinterpret_cast<__gm__ uint8_t*>(static_cast<uintptr_t>(args.int_hot_l2_gm)),
+                             1u, kOutBytes, kOutBytes, asc_load_l2_cache_mode::NOTALLOC_DROP);
+    pipe_fence<PIPE_MTE2, PIPE_MTE3>(5u);
+
+    constexpr uint64_t kInRing = 64ull * 1024ull * 1024ull;   // 64 MiB packed source
+    constexpr uint64_t kOutRing = 64ull * 1024ull * 1024ull;  // 64 MiB write-evict ring
+    const uint64_t in_chunks = kInRing / kInBytes;
+    const uint64_t out_chunks = kOutRing / kOutBytes;
+    const uint64_t in_slice = in_chunks / 16ull;
+    const uint64_t out_slice = out_chunks / 16ull;
+    const uint64_t my_in_base = static_cast<uint64_t>(w_rank) * in_slice;
+    const uint64_t my_out_base = static_cast<uint64_t>(w_rank) * out_slice;
+
+    constexpr PipeEvent<PIPE_MTE2, PIPE_S> ev_r_done{0u};
+    constexpr PipeEvent<PIPE_S, PIPE_MTE2> ev_r_free{2u};
+    constexpr PipeEvent<PIPE_MTE3, PIPE_S> ev_w_done{4u};
+    constexpr PipeEvent<PIPE_S, PIPE_MTE3> ev_w_free{5u};
+    notify<PIPE_S, PIPE_MTE2>(ev_r_free, 0u);
+    notify<PIPE_S, PIPE_MTE2>(ev_r_free, 1u);
+    notify<PIPE_S, PIPE_MTE3>(ev_w_free, 0u);
+
+    auto issue_pair = [&](uint64_t step) __aicore__ {
+        const uint32_t st = static_cast<uint32_t>(step & 1u);
+        auto* src = reinterpret_cast<__gm__ uint8_t*>(
+            static_cast<uintptr_t>(args.int_buf_a_gm + (my_in_base + (step % in_slice)) * kInBytes));
+        auto* dst = reinterpret_cast<__gm__ uint8_t*>(
+            static_cast<uintptr_t>(args.int_buf_b_gm + (my_out_base + (step % out_slice)) * kOutBytes));
+        wait<PIPE_S, PIPE_MTE2>(ev_r_free, st);
+        deep_gemm::copy_gm_to_ub((st == 0u) ? ub_in0 : ub_in1, src, 1u, kInBytes, kInBytes,
+                                 asc_load_l2_cache_mode::NOTALLOC_KEEP);
+        notify<PIPE_MTE2, PIPE_S>(ev_r_done, st);
+
+        wait<PIPE_S, PIPE_MTE3>(ev_w_free, 0u);
+        deep_gemm::copy_ub_to_gm(dst, ub_out, 1u, kOutBytes, kOutBytes,
+                                 asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM);
+        notify<PIPE_MTE3, PIPE_S>(ev_w_done, 0u);
+    };
+
+    // Prewarm 24 steps (~2.25 MiB/core = 36 MiB total across 16 cores) so L2 is already under dirty-evict load!
+    uint64_t step = 0ull;
+    issue_pair(step++);
+    for (uint64_t w = 1ull; w < 24ull; ++w) {
+        const uint32_t prev_st = static_cast<uint32_t>((w - 1ull) & 1u);
+        wait<PIPE_MTE2, PIPE_S>(ev_r_done, prev_st);
+        notify<PIPE_S, PIPE_MTE2>(ev_r_free, prev_st);
+        wait<PIPE_MTE3, PIPE_S>(ev_w_done, 0u);
+        notify<PIPE_S, PIPE_MTE3>(ev_w_free, 0u);
+        issue_pair(step++);
+    }
+
+    atomic_add32(&ctrl->int_ready_cnt, 1u);
+    dsb_ddr();
+    const uint64_t t_start = now_cycle();
+    uint64_t meas_steps = 0ull;
+    for (;;) {
+        const uint32_t prev_st = static_cast<uint32_t>((step - 1ull) & 1u);
+        wait<PIPE_MTE2, PIPE_S>(ev_r_done, prev_st);
+        notify<PIPE_S, PIPE_MTE2>(ev_r_free, prev_st);
+        wait<PIPE_MTE3, PIPE_S>(ev_w_done, 0u);
+        notify<PIPE_S, PIPE_MTE3>(ev_w_free, 0u);
+        ++meas_steps;
+        if ((meas_steps & 7ull) == 0ull) {
+            if (load32(&ctrl->dut_done_cnt) >= dut_stop_target) break;
+        }
+        issue_pair(step++);
+    }
+    wait<PIPE_S, PIPE_MTE2>(ev_r_free, 0u);
+    wait<PIPE_S, PIPE_MTE2>(ev_r_free, 1u);
+    wait<PIPE_S, PIPE_MTE3>(ev_w_free, 0u);
+    asc_sync_pipe(PIPE_ALL);
+    const uint64_t t_end = now_cycle();
+    write_out_slot(out_slot, t_start, t_end, meas_steps * (kInBytes + kOutBytes), 0ull, 0ull, step, 2u);
+}
+
+// Step 4d (AIC side): 32 AICs simulate SharedGMM1 (~4 TB/s L2 read) on 24 MiB hot weight working set!
+__aicore__ inline void run_step4d_composite_aic(const BenchArgs& args, uint32_t aic_idx) {
+    using namespace deep_gemm;
+    const uint32_t cmask = args.sub_mode;
+    if ((cmask & kCompBitPoolG) == 0u || aic_idx >= kMaxAICores) return;
+
+    auto* ctrl = reinterpret_cast<__gm__ BenchSyncCtrl*>(static_cast<uintptr_t>(args.sync_ctrl_gm));
+    auto* out = reinterpret_cast<__gm__ WorkerOutSlot*>(static_cast<uintptr_t>(args.aic_out_gm)) + aic_idx;
+
+    constexpr uint32_t kTileBytes = kBlockM * kGmmBlockK;  // 32 KiB
+    constexpr uint64_t kHotBytes = 24ull * 1024ull * 1024ull;  // 24 MiB SharedGMM1 W_sh1 working set
+    constexpr uint64_t kTotalTiles = kHotBytes / kTileBytes;   // 768 tiles
+    constexpr uint64_t kPerAic = kTotalTiles / kMaxAICores;    // 24 tiles / AIC (768 KiB/AIC)
+    const uint64_t my_base = static_cast<uint64_t>(aic_idx) * kPerAic;
+
+    constexpr l1_ptr<float8_e4m3_t, Major::K> kL1{kBlockM, kGmmBlockK, 0u};
+    constexpr PipeEvent<PIPE_MTE2, PIPE_S> ev_done{0u};
+    constexpr PipeEvent<PIPE_S, PIPE_MTE2> ev_free{2u};
+    notify<PIPE_S, PIPE_MTE2>(ev_free, 0u);
+    notify<PIPE_S, PIPE_MTE2>(ev_free, 1u);
+
+    auto issue_t = [&](uint64_t step, uint32_t st) __aicore__ {
+        const uint64_t tile_idx = my_base + (step % kPerAic);
+        wait<PIPE_S, PIPE_MTE2>(ev_free, st);
+        copy_gm_to_l1(
+            kL1[st],
+            gm_ptr<float8_e4m3_t, Major::K>(kGmmBlockK,
+                static_cast<uintptr_t>(args.int_hot_l2_gm + tile_idx * kTileBytes)),
+            kBlockM, kGmmBlockK, asc_load_l2_cache_mode::NORMAL_LAST_VICTIM);
+        notify<PIPE_MTE2, PIPE_S>(ev_done, st);
+    };
+
+    // Warm up 2 full passes over the 24 MiB working set so it is resident in L2 before DUT runs
+    uint64_t step = 0ull;
+    issue_t(step++, 0u);
+    issue_t(step++, 1u);
+    for (uint64_t w = 2ull; w < kPerAic * 2ull + 4ull; ++w) {
+        const uint32_t st = static_cast<uint32_t>(w & 1u);
+        wait<PIPE_MTE2, PIPE_S>(ev_done, st);
+        notify<PIPE_S, PIPE_MTE2>(ev_free, st);
+        issue_t(step++, st);
+    }
+
+    atomic_add32(&ctrl->int_ready_cnt, 1u);
+    dsb_ddr();
+    const uint64_t t_start = now_cycle();
+    uint64_t meas_tiles = 0ull;
+    for (;;) {
+        const uint32_t st = static_cast<uint32_t>(step & 1u);
+        wait<PIPE_MTE2, PIPE_S>(ev_done, st);
+        notify<PIPE_S, PIPE_MTE2>(ev_free, st);
+        ++meas_tiles;
+        if ((meas_tiles & 15ull) == 0ull) {
+            if (load32(&ctrl->dut_done_cnt) >= 4u) {
+                wait<PIPE_MTE2, PIPE_S>(ev_done, st ^ 1u);
+                notify<PIPE_S, PIPE_MTE2>(ev_free, st ^ 1u);
+                ++meas_tiles;
+                break;
+            }
+        }
+        issue_t(step++, st);
+    }
+    wait<PIPE_S, PIPE_MTE2>(ev_free, 0u);
+    wait<PIPE_S, PIPE_MTE2>(ev_free, 1u);
+    asc_sync_pipe(PIPE_ALL);
+    const uint64_t t_end = now_cycle();
+    write_out_slot(out, t_start, t_end, meas_tiles * kTileBytes, 0ull, 0ull, step, 5u);
+}
+
+// Step 4d (AIV side): Composite Full5 stress ladder (W + G + C/NIC + 10-core Poll + Frag1)
+//   aiv [0..3]  : 4 DUT AIVs copying 1 block (128 x 5280 B)
+//   aiv [4..13] : 10 zero-backoff shared asc_load_dev pollers (when kCompBitPoll10)
+//   aiv [32..47]: 16 Pool W W1[1] AIVs (when kCompBitPoolW)
+//   aiv [48..63]: 16 Combine/NIC HBM R+W AIVs (when kCompBitCombine)
+__aicore__ inline void run_step4d_composite_aiv(const BenchArgs& args, uint32_t aiv_idx) {
+    auto* ctrl = reinterpret_cast<__gm__ BenchSyncCtrl*>(static_cast<uintptr_t>(args.sync_ctrl_gm));
+    const uint32_t cmask = args.sub_mode;
+    const uint32_t has_w = (cmask & kCompBitPoolW) ? 16u : 0u;
+    const uint32_t has_g = (cmask & kCompBitPoolG) ? 32u : 0u;
+    const uint32_t has_c = (cmask & kCompBitCombine) ? 16u : 0u;
+    const uint32_t has_p = (cmask & kCompBitPoll10) ? 10u : 0u;
+    const uint32_t total_int_ready = has_w + has_g + has_c + has_p;
+
+    if (aiv_idx >= 32u && aiv_idx < 48u) {
+        if (has_w > 0u) {
+            auto* out = reinterpret_cast<__gm__ WorkerOutSlot*>(static_cast<uintptr_t>(args.aiv_out_gm)) + aiv_idx;
+            run_pool_w_sim_aiv(args, aiv_idx - 32u, 4u, out);
+        }
+        return;
+    }
+
+    if (aiv_idx >= 48u && aiv_idx < 64u) {
+        if (has_c > 0u) {
+            auto* out = reinterpret_cast<__gm__ WorkerOutSlot*>(static_cast<uintptr_t>(args.aiv_out_gm)) + aiv_idx;
+            // Override probe to ProbeN_NicSim (8 HBM read + 8 HBM write = Combine/NIC bidirectional HBM)
+            BenchArgs c_args = args;
+            c_args.int_probe = static_cast<uint32_t>(ProbeKind::kProbeN_NicSim);
+            c_args.int_cores = 16u;
+            // Use upper half of int_buf_a / int_buf_b to stay disjoint from Pool W
+            c_args.int_buf_a_gm = args.int_buf_a_gm + 64ull * 1024ull * 1024ull;
+            c_args.int_buf_b_gm = args.int_buf_b_gm + 64ull * 1024ull * 1024ull;
+            c_args.int_buf_bytes = 64ull * 1024ull * 1024ull;
+            run_interferer_aiv(c_args, aiv_idx - 48u, 16u, 4u, 0u, out);
+        }
+        return;
+    }
+
+    if (aiv_idx >= 4u && aiv_idx < 14u) {
+        if (has_p > 0u) {
+            const uint32_t pid = aiv_idx - 4u;
+            auto* out = reinterpret_cast<__gm__ WorkerOutSlot*>(static_cast<uintptr_t>(args.aiv_out_gm)) + aiv_idx;
+            auto* priv_ptr = reinterpret_cast<__gm__ const uint64_t*>(
+                static_cast<uintptr_t>(args.dut_aux_gm + 2097152ull + static_cast<uint64_t>(pid) * 64ull));
+            auto* shared_ptr = &ctrl->shared_poll_target;
+            uint64_t sink = 0ull;
+            for (uint32_t w = 0u; w < 8u; ++w) sink ^= load64(priv_ptr);
+            atomic_add32(&ctrl->int_ready_cnt, 1u);
+            dsb_ddr();
+            const uint64_t t_s = now_cycle();
+            uint64_t loads = 0ull;
+            uint32_t it = 0u;
+            for (;;) {
+                sink ^= load64(priv_ptr);
+                sink ^= static_cast<uint64_t>(load32(shared_ptr));
+                loads += 2ull;
+                ++it;
+                if ((it & 31u) == 0u && load32(&ctrl->dut_done_cnt) >= 4u) break;
+            }
+            write_out_slot(out, t_s, now_cycle(), loads * 8ull, loads, 0ull, sink, 4u);
+        }
+        return;
+    }
+
+    if (aiv_idx >= 4u) return;
+
+    auto* out = reinterpret_cast<__gm__ WorkerOutSlot*>(static_cast<uintptr_t>(args.aiv_out_gm)) + aiv_idx;
+    const uint32_t rows_per_core = kBlockM / 4u;  // 32 rows
+    const uint32_t row_begin = aiv_idx * rows_per_core;
+    const asc_store_l2_cache_mode st_mode = decode_store_mode(args.store_mode);
+
+    const uint64_t t_start = dut_sync_start(ctrl, 4u, total_int_ready, 15000ull);
+    if ((cmask & kCompBitFrag1) != 0u) {
+        copy_routed_slice_3stage_frag1(args.dut_src_gm, args.dut_dst_gm, args.dut_aux_gm,
+                                       row_begin, rows_per_core, st_mode);
+    } else {
+        copy_routed_slice_3stage(args.dut_src_gm, args.dut_dst_gm, args.dut_aux_gm,
+                                 row_begin, rows_per_core, st_mode);
+    }
+    const uint64_t t_end = now_cycle();
+    dut_signal_done(ctrl);
+
+    const uint64_t bidir_bytes = static_cast<uint64_t>(rows_per_core) * kRowStrideBytes * 2ull;
+    write_out_slot(out, t_start, t_end, bidir_bytes, 0ull, 0ull, cmask, 1u);
+}
+
 }  // namespace a5_mem_bench::dev
 
 #endif  // __CCE__
