@@ -68,15 +68,19 @@ p_stk = subprocess.run(
 so_stk = (p_stk.stdout or "").replace("\r", "")
 stack = json.loads(so_stk.split("BST\n", 1)[1].split("EST", 1)[0].strip()) if "BST\n" in so_stk and "EST" in so_stk else {"rc": p_stk.returncode, "err": (p_stk.stderr or "")[-250:]}
 
-# 3. Discover all 16 worker IPs from ranktable (fallback to eth0 via hostname/SSH)
+# 3. Discover all 16 worker hosts from VC_WORKER_HOSTS (fallback to ranktable server_id/host_ip)
 rt = json.loads(Path("/user/config/jobstart_hccl.json").read_bytes())
+vc_hosts = [h.strip() for h in os.environ.get("VC_WORKER_HOSTS", "").split(",") if h.strip()]
 node_map = {}
 for d in rt.get("rank_list", []):
     rid = int(d["rank_id"])
     ni = rid // 8
     if ni not in node_map:
         l1 = next((str(lv.get("net_instance_id")) for lv in d.get("level_list", []) if int(lv.get("net_layer")) == 1), "")
-        node_map[ni] = {"idx": ni, "host": str(d.get("server_id") or d.get("host_ip") or ""), "l1": l1}
+        h = str(d.get("server_id") or d.get("host_ip") or "")
+        if not h and ni < len(vc_hosts):
+            h = vc_hosts[ni]
+        node_map[ni] = {"idx": ni, "host": h, "l1": l1}
 workers = [node_map[i] for i in sorted(node_map)]
 
 # 4. Pre-check all 16 workers idle FIRST (never touch pip on busy nodes)
@@ -88,7 +92,7 @@ idle_code = (
     "for ln in subprocess.run(['ip','-4','-o','addr','show','eth0'], capture_output=True, text=True, timeout=5).stdout.splitlines():\n"
     "  ps = ln.split()\n"
     "  if len(ps) >= 4: eth0 = ps[3].split('/')[0]\n"
-    "print('BI'); print(json.dumps({'idle': idle, 'eth0': eth0, 'host': os.uname().nodename})); print('EI')\n"
+    "print('BI'); print(json.dumps({'idle': idle, 'eth0': eth0, 'host': os.uname().nodename, 'busy': [l.strip()[:90] for l in smi.splitlines() if 'python' in l.lower() or 'clock' in l.lower()][:4] if idle != 8 else []})); print('EI')\n"
 )
 
 def _ssh(host, cmd):
@@ -161,10 +165,12 @@ print(json.dumps({
     "ref_args": ref_args,
     "all_16_idle": all_idle,
     "idle_count": sum(1 for v in idle_res.values() if v.get("idle") == 8),
+    "idle_bad": {str(k): {kk: vv for kk, vv in v.items() if kk in ("ok", "idle", "rc", "err", "busy")} for k, v in idle_res.items() if not (v.get("ok") and v.get("idle") == 8)},
     "wheel_versions_ok": sum(1 for v in whl_res.values() if v == exp_ver),
     "wheel_bad": {k: v for k, v in whl_res.items() if v != exp_ver},
     "topo_sample": topo_res,
     "workers": w_list,
+    "rt_item0_keys": sorted(rt["rank_list"][0].keys()) if rt.get("rank_list") else [],
     "inherited_path_head": os.environ.get("PATH", "")[:240],
 }))
 print("EP128")
