@@ -29,7 +29,7 @@ def run_w12(key_path, script_text, timeout=300):
 
 def main():
     key_path = mw.find_private_key(KEY_PAIR)
-    patch_text = (SCRIPT_DIR / "fix_t3_and_gather_fuse_so.patch").read_text(encoding="utf-8")
+    patch_text = (SCRIPT_DIR / "fix_t3_and_gather_fuse_so.patch").read_text(encoding="utf-8").replace("\r\n", "\n")
 
     # Apply patch to a clean /tmp source copy? Even faster: apply to /mnt/sfsturbo/.../repos/tilexr_clock_34ce94e_fix, build in /tmp/tilexr/admin/build_34ce94e_fix
     sh = f"""
@@ -58,9 +58,9 @@ cmake -S "$SRC" -B "$BLD" -G Ninja \
   -DTILEXR_EP_COMBINE_HT_SIM_SEND=OFF \
   -DTILEXR_ENABLE_PROFILING=OFF \
   -DBUILD_TESTING=ON \
-  -DCMAKE_INSTALL_PREFIX="${{INST}}.tmp" >/dev/null
+  -DCMAKE_INSTALL_PREFIX="${{INST}}.tmp" > /tmp/tilexr/admin/cmake_fix.log 2>&1 || {{ tail -n 40 /tmp/tilexr/admin/cmake_fix.log; exit 1; }}
 
-ninja -C "$BLD" -j 64 >/dev/null
+ninja -C "$BLD" -j 64 > /tmp/tilexr/admin/ninja_fix.log 2>&1 || {{ tail -n 50 /tmp/tilexr/admin/ninja_fix.log; exit 1; }}
 rm -rf "${{INST}}.tmp"
 cmake --install "$BLD" --prefix "${{INST}}.tmp" >/dev/null
 cp -f "$SRC/tests/moonep_combine_ht/tilexr_combine_ht_acl.json" "${{INST}}.tmp/bin/" 2>/dev/null || true
