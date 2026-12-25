@@ -248,12 +248,13 @@ def ssh_run(node: dict, key_file: Path, ssh_bin: str, cmd: str, timeout: int = 1
 
 
 def run_bash(node: dict, key_file: Path, ssh_bin: str, sh: str, timeout: int = 360) -> tuple[int, str, str]:
+    payload = sh.replace("\r\n", "\n").replace("\r", "\n").encode("utf-8")
     try:
         p = subprocess.run(
             [*ssh_base_args(node, key_file, ssh_bin), "bash -s"],
-            input=sh, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout,
+            input=payload, capture_output=True, timeout=timeout,
         )
-        return p.returncode, p.stdout, p.stderr
+        return p.returncode, p.stdout.decode("utf-8", "replace"), p.stderr.decode("utf-8", "replace")
     except subprocess.TimeoutExpired as exc:
         out = exc.stdout.decode("utf-8", "replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")
         err = exc.stderr.decode("utf-8", "replace") if isinstance(exc.stderr, bytes) else (exc.stderr or "")
