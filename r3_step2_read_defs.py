@@ -71,18 +71,20 @@ def main() -> int:
             if any(k in ln for k in ("--minimum-ns", "--marker-noise-ns", "--minimum-rounds", "--persistent-fraction", "minimum_ns", "marker_noise_ns", "1.4826", "mad")):
                 cli_lines.append(f"{i}:{ln.strip()}")
 
+        r0_clk_full = (data / "rank0/clock.json").read_text(encoding="utf-8", errors="replace") if (data / "rank0/clock.json").is_file() else ""
+        sum_txt = (data / "meta/summary.json").read_text(encoding="utf-8", errors="replace") if (data / "meta/summary.json").is_file() else ""
+        # Check rank counts & worker dir structure
+        ranks = sorted(p.name for p in data.glob("rank*") if p.is_dir())
+        workers = sorted(p.name for p in data.glob("worker*") if p.is_dir())
         out = {
-            "cw_len": len(cw),
-            "cw": cw,
-            "cm_snip": cm_snip[:2400],
-            "cli_lines": cli_lines[:45],
-            "v2_py_len": len(v2_py),
-            "v2_py_tail": v2_py[max(0, len(v2_py) - 2400):],
-            "man_txt": man_txt[:1500],
-            "r0_clk": r0_clk[:900],
-            "status_txt": status_txt[:400],
-            "r0_hdr_hex": r0_hdr,
-            "r0_size": r0_bin.stat().st_size,
+            "v2_py_mid": v2_py[1800:5400],
+            "r0_clk_tail": r0_clk_full[max(0, len(r0_clk_full) - 1800):],
+            "r0_clk_len": len(r0_clk_full),
+            "sum_txt": sum_txt[:2000],
+            "ranks_n": len(ranks),
+            "workers_n": len(workers),
+            "w0_files": sorted(p.name for p in (data / "worker0").iterdir()) if (data / "worker0").is_dir() else [],
+            "r0_files": sorted(p.name for p in (data / "rank0").iterdir()) if (data / "rank0").is_dir() else [],
         }
         payload = json.dumps(out, ensure_ascii=True)
         sys.stdout.write(payload + "\n")
