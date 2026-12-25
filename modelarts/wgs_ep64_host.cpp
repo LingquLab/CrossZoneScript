@@ -74,9 +74,11 @@ uint32_t encode_gmm_w_reuse(const std::string& m) {
     if (m == "none") return wgs_harness::kGmmWReuseNone;
     if (m == "same_expert") return wgs_harness::kGmmWReuseExpert0;
     if (m == "same_tile0") return wgs_harness::kGmmWReuseTile0;
+    if (m == "same_shared") return wgs_harness::kGmmWReuseShared;
+    if (m == "same_routed0") return wgs_harness::kGmmWReuseRouted0;
     throw std::invalid_argument(
         "invalid --gmm-w-reuse: " + m +
-        " (expected none|same_expert|same_tile0)");
+        " (expected none|same_expert|same_tile0|same_shared|same_routed0)");
 }
 
 constexpr uint64_t resident6_w_private_bytes(
@@ -627,9 +629,15 @@ void eval_row_gu_and_x2(
     const uint32_t H = sh.hidden;
     const uint32_t num_kb = H / kBlockK;
     const uint32_t num_a = is_shared ? sh.a_shared() : sh.a_routed();
-    const bool reuse_routed0 = (gmm_w_reuse != wgs_harness::kGmmWReuseNone) &&
-                               (!is_shared || sh.num_shared_experts == 1u);
-    const uint32_t w_global_e = reuse_routed0 ? (sh.rank * sh.local_experts()) : global_e;
+    const bool use_shared_weights =
+        (gmm_w_reuse == wgs_harness::kGmmWReuseShared && (sh.num_shared_experts == 1u || is_shared)) ||
+        (is_shared && (gmm_w_reuse == wgs_harness::kGmmWReuseNone ||
+                       gmm_w_reuse == wgs_harness::kGmmWReuseRouted0 ||
+                       sh.num_shared_experts != 1u));
+    const bool reuse_e0 = (gmm_w_reuse == wgs_harness::kGmmWReuseExpert0 ||
+                           gmm_w_reuse == wgs_harness::kGmmWReuseTile0 ||
+                           gmm_w_reuse == wgs_harness::kGmmWReuseRouted0);
+    const uint32_t w_global_e = reuse_e0 ? (sh.rank * sh.local_experts()) : global_e;
 
     std::vector<float> x_kb(num_kb);
     for (uint32_t kb = 0u; kb < num_kb; ++kb) {
@@ -642,11 +650,11 @@ void eval_row_gu_and_x2(
     x2_code.assign(num_a, 0u);
     sf2_byte.assign(num_a, 0u);
     for (uint32_t a = 0u; a < num_a; ++a) {
-        const uint32_t w_a = (reuse_routed0 && gmm_w_reuse == wgs_harness::kGmmWReuseTile0) ? 0u : a;
+        const uint32_t w_a = (!use_shared_weights && gmm_w_reuse == wgs_harness::kGmmWReuseTile0) ? 0u : a;
         float acc_g = 0.0f, acc_u = 0.0f;
         for (uint32_t kb = 0u; kb < num_kb; ++kb) {
             float wg = 0.0f, wu = 0.0f;
-            if (is_shared && !reuse_routed0) {
+            if (use_shared_weights) {
                 wg = e4m3fn_to_f32(sw1_fp8_for(a, 0u, kb)) * ue8m0_to_f32(sw1_sf_for(a, 0u, kb));
                 wu = e4m3fn_to_f32(sw1_fp8_for(a, 1u, kb)) * ue8m0_to_f32(sw1_sf_for(a, 1u, kb));
             } else {
@@ -680,9 +688,15 @@ void eval_expert_slices(
 ) {
     const uint32_t num_a = is_shared ? sh.a_shared() : sh.a_routed();
     const uint32_t O = sh.num_z_slices();
-    const bool reuse_routed0 = (gmm_w_reuse != wgs_harness::kGmmWReuseNone) &&
-                               (!is_shared || sh.num_shared_experts == 1u);
-    const uint32_t w_global_e = reuse_routed0 ? (sh.rank * sh.local_experts()) : global_e;
+    const bool use_shared_weights =
+        (gmm_w_reuse == wgs_harness::kGmmWReuseShared && (sh.num_shared_experts == 1u || is_shared)) ||
+        (is_shared && (gmm_w_reuse == wgs_harness::kGmmWReuseNone ||
+                       gmm_w_reuse == wgs_harness::kGmmWReuseRouted0 ||
+                       sh.num_shared_experts != 1u));
+    const bool reuse_e0 = (gmm_w_reuse == wgs_harness::kGmmWReuseExpert0 ||
+                           gmm_w_reuse == wgs_harness::kGmmWReuseTile0 ||
+                           gmm_w_reuse == wgs_harness::kGmmWReuseRouted0);
+    const uint32_t w_global_e = reuse_e0 ? (sh.rank * sh.local_experts()) : global_e;
     std::vector<uint16_t> gate_bf16, up_bf16;
     std::vector<uint8_t> x2_code, sf2_byte;
     eval_row_gu_and_x2(sh, clamp_val, epoch, tok, is_shared, global_e, alpha,
@@ -695,11 +709,11 @@ void eval_expert_slices(
 
     out_slices.assign(O, 0.0f);
     for (uint32_t j = 0u; j < O; ++j) {
-        const uint32_t w_j = (reuse_routed0 && gmm_w_reuse == wgs_harness::kGmmWReuseTile0) ? 0u : j;
+        const uint32_t w_j = (!use_shared_weights && gmm_w_reuse == wgs_harness::kGmmWReuseTile0) ? 0u : j;
         float acc = 0.0f;
         for (uint32_t a = 0u; a < num_a; ++a) {
             float w2 = 0.0f;
-            if (is_shared && !reuse_routed0) {
+            if (use_shared_weights) {
                 w2 = e4m3fn_to_f32(sw2_fp8_for(j, a)) * ue8m0_to_f32(sw2_sf_for(j, a));
             } else {
                 w2 = e4m3fn_to_f32(unpack_fp4_to_fp8(w2_nibble_for(w_global_e, w_j, a))) *

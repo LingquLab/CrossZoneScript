@@ -196,7 +196,7 @@ def main() -> int:
         valid_w_modes = {"legacy", "resident6"}
         valid_w_l2_modes = {"default", "both_bypass", "no_bypass_fv", "no_bypass_lv", "r_bypass_w_lv"}
         valid_gmm_l2_modes = {"normal", "all_bypass", "w_bypass", "normal_lv"}
-        valid_gmm_w_reuses = {"none", "same_expert", "same_tile0"}
+        valid_gmm_w_reuses = {"none", "same_expert", "same_tile0", "same_shared", "same_routed0"}
         valid_gmm_tiles = {"m128n512", "m256n256"}
         raw_cases = params.get("cases")
         cases: list[dict] = []

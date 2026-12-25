@@ -32,6 +32,8 @@ inline constexpr uint32_t kGmmWReuseMask = 7u;
 inline constexpr uint32_t kGmmWReuseNone = 0u;
 inline constexpr uint32_t kGmmWReuseExpert0 = 1u;
 inline constexpr uint32_t kGmmWReuseTile0 = 2u;
+inline constexpr uint32_t kGmmWReuseShared = 3u;
+inline constexpr uint32_t kGmmWReuseRouted0 = 4u;
 
 __aicore__ constexpr uint32_t pack_gmm_ablation(uint32_t l2_mode, uint32_t w_reuse) {
     return (l2_mode & kGmmL2ModeMask) | ((w_reuse & kGmmWReuseMask) << kGmmWReuseShift);
@@ -251,7 +253,59 @@ public:
 
         const __gm__ uint8_t* w_slice_base = nullptr;
         const __gm__ int16_t* wsf_slice_base = nullptr;
-        if constexpr (kWReuse != kGmmWReuseNone) {
+        if constexpr (kWReuse == kGmmWReuseShared) {
+            if (F == 1u || is_shared) {
+                if (is_linear1) {
+                    w_slice_base = reinterpret_cast<const __gm__ uint8_t*>(static_cast<uintptr_t>(cfg.shared_w1)) +
+                                   static_cast<uint64_t>(task.n_tile) * kBlockN * H;
+                    wsf_slice_base = reinterpret_cast<const __gm__ int16_t*>(static_cast<uintptr_t>(cfg.shared_wsf1)) +
+                                     wsf_slice_elem_offset(0u, A_shared, H, task.n_tile, 0u);
+                } else {
+                    w_slice_base = reinterpret_cast<const __gm__ uint8_t*>(static_cast<uintptr_t>(cfg.shared_w2)) +
+                                   static_cast<uint64_t>(task.n_tile) * kBlockN * (F * I);
+                    wsf_slice_base = reinterpret_cast<const __gm__ int16_t*>(static_cast<uintptr_t>(cfg.shared_wsf2)) +
+                                     wsf_slice_elem_offset(0u, O, F * I, task.n_tile, 0u);
+                }
+            } else if (is_linear1) {
+                w_slice_base = region_ptr<const uint8_t>(
+                    cfg.workspace_base, cfg.regions.w1_pool,
+                    w1_pool_slice_byte_offset(task.expert, task.n_tile, 0u, H, I));
+                wsf_slice_base = reinterpret_cast<const __gm__ int16_t*>(static_cast<uintptr_t>(cfg.wsf_l1)) +
+                                 wsf_slice_elem_offset(task.expert, A_routed, H, task.n_tile, 0u);
+            } else {
+                w_slice_base = region_ptr<const uint8_t>(
+                    cfg.workspace_base, cfg.regions.w2_pool,
+                    w2_pool_slice_byte_offset(task.expert, task.n_tile, 0u, H, I));
+                wsf_slice_base = reinterpret_cast<const __gm__ int16_t*>(static_cast<uintptr_t>(cfg.wsf_l2)) +
+                                 wsf_slice_elem_offset(task.expert, O, I, task.n_tile, 0u);
+            }
+        } else if constexpr (kWReuse == kGmmWReuseRouted0) {
+            if (is_shared) {
+                if (is_linear1) {
+                    w_slice_base = reinterpret_cast<const __gm__ uint8_t*>(static_cast<uintptr_t>(cfg.shared_w1)) +
+                                   static_cast<uint64_t>(task.n_tile) * kBlockN * H;
+                    wsf_slice_base = reinterpret_cast<const __gm__ int16_t*>(static_cast<uintptr_t>(cfg.shared_wsf1)) +
+                                     wsf_slice_elem_offset(0u, A_shared, H, task.n_tile, 0u);
+                } else {
+                    w_slice_base = reinterpret_cast<const __gm__ uint8_t*>(static_cast<uintptr_t>(cfg.shared_w2)) +
+                                   static_cast<uint64_t>(task.n_tile) * kBlockN * (F * I);
+                    wsf_slice_base = reinterpret_cast<const __gm__ int16_t*>(static_cast<uintptr_t>(cfg.shared_wsf2)) +
+                                     wsf_slice_elem_offset(0u, O, F * I, task.n_tile, 0u);
+                }
+            } else if (is_linear1) {
+                w_slice_base = region_ptr<const uint8_t>(
+                    cfg.workspace_base, cfg.regions.w1_pool,
+                    w1_pool_slice_byte_offset(0u, task.n_tile, 0u, H, I));
+                wsf_slice_base = reinterpret_cast<const __gm__ int16_t*>(static_cast<uintptr_t>(cfg.wsf_l1)) +
+                                 wsf_slice_elem_offset(0u, A_routed, H, task.n_tile, 0u);
+            } else {
+                w_slice_base = region_ptr<const uint8_t>(
+                    cfg.workspace_base, cfg.regions.w2_pool,
+                    w2_pool_slice_byte_offset(0u, task.n_tile, 0u, H, I));
+                wsf_slice_base = reinterpret_cast<const __gm__ int16_t*>(static_cast<uintptr_t>(cfg.wsf_l2)) +
+                                 wsf_slice_elem_offset(0u, O, I, task.n_tile, 0u);
+            }
+        } else if constexpr (kWReuse != kGmmWReuseNone) {
             const uint32_t eff_n = (kWReuse == kGmmWReuseTile0) ? 0u : task.n_tile;
             if (!is_shared || F == 1u) {
                 if (is_linear1) {
@@ -654,6 +708,14 @@ __aicore__ inline void dispatch_gmm_ablation(
             break;
         case pack_gmm_ablation(kGmmL2Normal, kGmmWReuseTile0):
             run_gmm_ablation_exec<kEnableTrace, kGmmL2Normal, kGmmWReuseTile0>(
+                run, local_id, external_dispatcher);
+            break;
+        case pack_gmm_ablation(kGmmL2Normal, kGmmWReuseShared):
+            run_gmm_ablation_exec<kEnableTrace, kGmmL2Normal, kGmmWReuseShared>(
+                run, local_id, external_dispatcher);
+            break;
+        case pack_gmm_ablation(kGmmL2Normal, kGmmWReuseRouted0):
+            run_gmm_ablation_exec<kEnableTrace, kGmmL2Normal, kGmmWReuseRouted0>(
                 run, local_id, external_dispatcher);
             break;
         default:
