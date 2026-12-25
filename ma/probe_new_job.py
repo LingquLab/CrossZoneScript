@@ -36,7 +36,7 @@ except Exception:
     pass
 sfs_root = "/mnt/sfsturbo"
 sfs_ls = sorted(os.listdir(sfs_root))[:15] if os.path.isdir(sfs_root) else []
-sfs_sdk = os.path.isdir("/mnt/sfsturbo/tilexr/workspaces/d00943142/repos/TileXR-dispatch-5c71c0b5/install")
+sfs_sdk = os.path.isfile("/mnt/sfsturbo/tilexr/workspaces/d00943142/repos/TileXR-dispatch-e3629554/bin/urma_bench")
 print("__P__" + json.dumps({"host": host, "npu_cnt": len(npu_pids), "train": train_cnt, "other": len(others), "oth_cmd": others[:1], "l0": l0_id, "l1": l1_id, "l1p": l1_ports, "sfs_sdk": sfs_sdk, "sfs_ls": sfs_ls}, ensure_ascii=False))
 """
 
@@ -62,7 +62,7 @@ def main():
         if not sfs_ls_printed and info.get("sfs_ls"):
             print("SFS_LS=" + json.dumps(info["sfs_ls"], ensure_ascii=False))
             sfs_ls_printed = True
-        print(f"{w['name']},{w['ip']}:{w.get('ssh_port')},{info.get('host')},l0={info.get('l0')},l1={info.get('l1')}{info.get('l1p')},npu={info.get('npu_cnt')}(tr={info.get('train')},oth={info.get('other')}),cmd={info.get('oth_cmd')}")
+        print(f"{w['name']},{w['ip']}:{w.get('ssh_port')},{info.get('host')},l0={info.get('l0')},l1={info.get('l1')}{info.get('l1p')},npu={info.get('npu_cnt')}(tr={info.get('train')},oth={info.get('other')}),bin={info.get('sfs_sdk')},cmd={info.get('oth_cmd')}")
     if not res.get("all_ok"):
         sys.exit(1)
 
