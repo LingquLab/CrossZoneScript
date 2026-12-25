@@ -1815,7 +1815,8 @@ __aicore__ inline void run_gmm_worker_2b(
 
 #ifdef __CCE__
 
-template <bool kEnableTrace = false, uint32_t kGmmL2 = kGmmL2Normal, uint32_t kWReuse = kGmmWReuseNone>
+template <bool kEnableTrace = false, uint32_t kGmmL2 = kGmmL2Normal,
+          uint32_t kWReuse = kGmmWReuseNone, bool kXReuse0 = false, bool kOutReuse0 = false>
 class AicTileExecutor2B {
 public:
     static constexpr uint32_t kNumL1Stages = 3u;
@@ -1999,7 +2000,25 @@ private:
         const __gm__ int16_t* x_sf_base1 = nullptr;
         uint32_t x_row_stride = 0u;
         uint32_t x_sf_stride = 0u;
-        if (is_linear1) {
+        if constexpr (kXReuse0) {
+            if (is_linear1) {
+                x_base0 = reinterpret_cast<const __gm__ uint8_t*>(static_cast<uintptr_t>(cfg.input_x));
+                x_base1 = x_base0;
+                x_sf_base0 = reinterpret_cast<const __gm__ int16_t*>(static_cast<uintptr_t>(cfg.input_x_sf));
+                x_sf_base1 = x_sf_base0;
+                x_row_stride = H;
+                x_sf_stride = H_sf;
+            } else {
+                x_base0 = region_ptr<const uint8_t>(cfg.workspace_base, cfg.regions.x2,
+                                                    x2_byte_offset(0u, 0u, 0u, 0u, Jmax));
+                x_base1 = x_base0;
+                x_sf_base0 = region_ptr<const int16_t>(cfg.workspace_base, cfg.regions.sf2,
+                                                       sf2_byte_offset(0u, 0u, 0u, 0u, Jmax));
+                x_sf_base1 = x_sf_base0;
+                x_row_stride = Jmax;
+                x_sf_stride = kBlockM;
+            }
+        } else if (is_linear1) {
             if (is_shared) {
                 x_base0 = reinterpret_cast<const __gm__ uint8_t*>(static_cast<uintptr_t>(cfg.input_x)) +
                           static_cast<uint64_t>(task.first) * H;
@@ -2036,7 +2055,59 @@ private:
 
         const __gm__ uint8_t* w_slice_base = nullptr;
         const __gm__ int16_t* wsf_slice_base = nullptr;
-        if constexpr (kWReuse != kGmmWReuseNone) {
+        if constexpr (kWReuse == kGmmWReuseShared) {
+            if (F == 1u || is_shared) {
+                if (is_linear1) {
+                    w_slice_base = reinterpret_cast<const __gm__ uint8_t*>(static_cast<uintptr_t>(cfg.shared_w1)) +
+                                   static_cast<uint64_t>(task.n_slice) * kBlockN * H;
+                    wsf_slice_base = reinterpret_cast<const __gm__ int16_t*>(static_cast<uintptr_t>(cfg.shared_wsf1)) +
+                                     wsf_slice_elem_offset(0u, A_shared, H, task.n_slice, 0u);
+                } else {
+                    w_slice_base = reinterpret_cast<const __gm__ uint8_t*>(static_cast<uintptr_t>(cfg.shared_w2)) +
+                                   static_cast<uint64_t>(task.n_slice) * kBlockN * (F * I);
+                    wsf_slice_base = reinterpret_cast<const __gm__ int16_t*>(static_cast<uintptr_t>(cfg.shared_wsf2)) +
+                                     wsf_slice_elem_offset(0u, O, F * I, task.n_slice, 0u);
+                }
+            } else if (is_linear1) {
+                w_slice_base = region_ptr<const uint8_t>(
+                    cfg.workspace_base, cfg.regions.w1_pool,
+                    w1_pool_slice_byte_offset(task.expert, task.n_slice, 0u, H, I));
+                wsf_slice_base = reinterpret_cast<const __gm__ int16_t*>(static_cast<uintptr_t>(cfg.wsf_l1)) +
+                                 wsf_slice_elem_offset(task.expert, A_routed, H, task.n_slice, 0u);
+            } else {
+                w_slice_base = region_ptr<const uint8_t>(
+                    cfg.workspace_base, cfg.regions.w2_pool,
+                    w2_pool_slice_byte_offset(task.expert, task.n_slice, 0u, H, I));
+                wsf_slice_base = reinterpret_cast<const __gm__ int16_t*>(static_cast<uintptr_t>(cfg.wsf_l2)) +
+                                 wsf_slice_elem_offset(task.expert, O, I, task.n_slice, 0u);
+            }
+        } else if constexpr (kWReuse == kGmmWReuseRouted0) {
+            if (is_shared) {
+                if (is_linear1) {
+                    w_slice_base = reinterpret_cast<const __gm__ uint8_t*>(static_cast<uintptr_t>(cfg.shared_w1)) +
+                                   static_cast<uint64_t>(task.n_slice) * kBlockN * H;
+                    wsf_slice_base = reinterpret_cast<const __gm__ int16_t*>(static_cast<uintptr_t>(cfg.shared_wsf1)) +
+                                     wsf_slice_elem_offset(0u, A_shared, H, task.n_slice, 0u);
+                } else {
+                    w_slice_base = reinterpret_cast<const __gm__ uint8_t*>(static_cast<uintptr_t>(cfg.shared_w2)) +
+                                   static_cast<uint64_t>(task.n_slice) * kBlockN * (F * I);
+                    wsf_slice_base = reinterpret_cast<const __gm__ int16_t*>(static_cast<uintptr_t>(cfg.shared_wsf2)) +
+                                     wsf_slice_elem_offset(0u, O, F * I, task.n_slice, 0u);
+                }
+            } else if (is_linear1) {
+                w_slice_base = region_ptr<const uint8_t>(
+                    cfg.workspace_base, cfg.regions.w1_pool,
+                    w1_pool_slice_byte_offset(0u, task.n_slice, 0u, H, I));
+                wsf_slice_base = reinterpret_cast<const __gm__ int16_t*>(static_cast<uintptr_t>(cfg.wsf_l1)) +
+                                 wsf_slice_elem_offset(0u, A_routed, H, task.n_slice, 0u);
+            } else {
+                w_slice_base = region_ptr<const uint8_t>(
+                    cfg.workspace_base, cfg.regions.w2_pool,
+                    w2_pool_slice_byte_offset(0u, task.n_slice, 0u, H, I));
+                wsf_slice_base = reinterpret_cast<const __gm__ int16_t*>(static_cast<uintptr_t>(cfg.wsf_l2)) +
+                                 wsf_slice_elem_offset(0u, O, I, task.n_slice, 0u);
+            }
+        } else if constexpr (kWReuse != kGmmWReuseNone) {
             const uint32_t eff_n = (kWReuse == kGmmWReuseTile0) ? 0u : task.n_slice;
             if (!is_shared || F == 1u) {
                 if (is_linear1) {
@@ -2097,13 +2168,15 @@ private:
         __gm__ uint32_t* sig_ptr0 = nullptr;
         __gm__ uint32_t* sig_ptr1 = nullptr;
         const uint64_t col_off = static_cast<uint64_t>(task.half) * kHalfN;
+        const uint32_t out_slot0 = kOutReuse0 ? 0u : task.slot;
+        const uint32_t out_slot1 = kOutReuse0 ? 0u : task.slot1;
         if (is_linear1) {
             out_dst0 = region_ptr<bfloat16_t>(
                 cfg.workspace_base, cfg.regions.gu,
-                gu_elem_offset(task.slot, task.n_slice, 0u, 0u, Amax) * sizeof(bfloat16_t)) + col_off;
+                gu_elem_offset(out_slot0, task.n_slice, 0u, 0u, Amax) * sizeof(bfloat16_t)) + col_off;
             out_dst1 = region_ptr<bfloat16_t>(
                 cfg.workspace_base, cfg.regions.gu,
-                gu_elem_offset(task.slot1, task.n_slice, 0u, 0u, Amax) * sizeof(bfloat16_t)) + col_off;
+                gu_elem_offset(out_slot1, task.n_slice, 0u, 0u, Amax) * sizeof(bfloat16_t)) + col_off;
             out_stride_elems = kBlockN;
             sig_ptr0 = signal_ptr(cfg.workspace_base, cfg.regions.gu_ready,
                                   gu_ready_flat_idx(task.slot, task.n_slice, Amax));
@@ -2112,10 +2185,10 @@ private:
         } else {
             out_dst0 = region_ptr<bfloat16_t>(
                 cfg.workspace_base, cfg.regions.z,
-                z_elem_offset(task.slot, 0u, task.n_slice, 0u, H) * sizeof(bfloat16_t)) + col_off;
+                z_elem_offset(out_slot0, 0u, task.n_slice, 0u, H) * sizeof(bfloat16_t)) + col_off;
             out_dst1 = region_ptr<bfloat16_t>(
                 cfg.workspace_base, cfg.regions.z,
-                z_elem_offset(task.slot1, 0u, task.n_slice, 0u, H) * sizeof(bfloat16_t)) + col_off;
+                z_elem_offset(out_slot1, 0u, task.n_slice, 0u, H) * sizeof(bfloat16_t)) + col_off;
             out_stride_elems = H;
             sig_ptr0 = signal_ptr(cfg.workspace_base, cfg.regions.z_ready,
                                   z_ready_flat_idx(task.slot, task.n_slice, O));
@@ -2427,7 +2500,21 @@ private:
         const __gm__ int16_t* x_sf_base = nullptr;
         uint32_t x_row_stride = 0u;
         uint32_t x_sf_stride = 0u;
-        if (is_linear1) {
+        if constexpr (kXReuse0) {
+            if (is_linear1) {
+                x_base = reinterpret_cast<const __gm__ uint8_t*>(static_cast<uintptr_t>(cfg.input_x));
+                x_sf_base = reinterpret_cast<const __gm__ int16_t*>(static_cast<uintptr_t>(cfg.input_x_sf));
+                x_row_stride = H;
+                x_sf_stride = H_sf;
+            } else {
+                x_base = region_ptr<const uint8_t>(cfg.workspace_base, cfg.regions.x2,
+                                                   x2_byte_offset(0u, 0u, 0u, 0u, Jmax));
+                x_sf_base = region_ptr<const int16_t>(cfg.workspace_base, cfg.regions.sf2,
+                                                      sf2_byte_offset(0u, 0u, 0u, 0u, Jmax));
+                x_row_stride = Jmax;
+                x_sf_stride = kBlockM;
+            }
+        } else if (is_linear1) {
             if (is_shared) {
                 x_base = reinterpret_cast<const __gm__ uint8_t*>(static_cast<uintptr_t>(cfg.input_x)) +
                          static_cast<uint64_t>(task.first) * H;
@@ -2452,7 +2539,59 @@ private:
 
         const __gm__ uint8_t* w_slice_base = nullptr;
         const __gm__ int16_t* wsf_slice_base = nullptr;
-        if constexpr (kWReuse != kGmmWReuseNone) {
+        if constexpr (kWReuse == kGmmWReuseShared) {
+            if (F == 1u || is_shared) {
+                if (is_linear1) {
+                    w_slice_base = reinterpret_cast<const __gm__ uint8_t*>(static_cast<uintptr_t>(cfg.shared_w1)) +
+                                   static_cast<uint64_t>(task.n_slice) * kBlockN * H;
+                    wsf_slice_base = reinterpret_cast<const __gm__ int16_t*>(static_cast<uintptr_t>(cfg.shared_wsf1)) +
+                                     wsf_slice_elem_offset(0u, A_shared, H, task.n_slice, 0u);
+                } else {
+                    w_slice_base = reinterpret_cast<const __gm__ uint8_t*>(static_cast<uintptr_t>(cfg.shared_w2)) +
+                                   static_cast<uint64_t>(task.n_slice) * kBlockN * (F * I);
+                    wsf_slice_base = reinterpret_cast<const __gm__ int16_t*>(static_cast<uintptr_t>(cfg.shared_wsf2)) +
+                                     wsf_slice_elem_offset(0u, O, F * I, task.n_slice, 0u);
+                }
+            } else if (is_linear1) {
+                w_slice_base = region_ptr<const uint8_t>(
+                    cfg.workspace_base, cfg.regions.w1_pool,
+                    w1_pool_slice_byte_offset(task.expert, task.n_slice, 0u, H, I));
+                wsf_slice_base = reinterpret_cast<const __gm__ int16_t*>(static_cast<uintptr_t>(cfg.wsf_l1)) +
+                                 wsf_slice_elem_offset(task.expert, A_routed, H, task.n_slice, 0u);
+            } else {
+                w_slice_base = region_ptr<const uint8_t>(
+                    cfg.workspace_base, cfg.regions.w2_pool,
+                    w2_pool_slice_byte_offset(task.expert, task.n_slice, 0u, H, I));
+                wsf_slice_base = reinterpret_cast<const __gm__ int16_t*>(static_cast<uintptr_t>(cfg.wsf_l2)) +
+                                 wsf_slice_elem_offset(task.expert, O, I, task.n_slice, 0u);
+            }
+        } else if constexpr (kWReuse == kGmmWReuseRouted0) {
+            if (is_shared) {
+                if (is_linear1) {
+                    w_slice_base = reinterpret_cast<const __gm__ uint8_t*>(static_cast<uintptr_t>(cfg.shared_w1)) +
+                                   static_cast<uint64_t>(task.n_slice) * kBlockN * H;
+                    wsf_slice_base = reinterpret_cast<const __gm__ int16_t*>(static_cast<uintptr_t>(cfg.shared_wsf1)) +
+                                     wsf_slice_elem_offset(0u, A_shared, H, task.n_slice, 0u);
+                } else {
+                    w_slice_base = reinterpret_cast<const __gm__ uint8_t*>(static_cast<uintptr_t>(cfg.shared_w2)) +
+                                   static_cast<uint64_t>(task.n_slice) * kBlockN * (F * I);
+                    wsf_slice_base = reinterpret_cast<const __gm__ int16_t*>(static_cast<uintptr_t>(cfg.shared_wsf2)) +
+                                     wsf_slice_elem_offset(0u, O, F * I, task.n_slice, 0u);
+                }
+            } else if (is_linear1) {
+                w_slice_base = region_ptr<const uint8_t>(
+                    cfg.workspace_base, cfg.regions.w1_pool,
+                    w1_pool_slice_byte_offset(0u, task.n_slice, 0u, H, I));
+                wsf_slice_base = reinterpret_cast<const __gm__ int16_t*>(static_cast<uintptr_t>(cfg.wsf_l1)) +
+                                 wsf_slice_elem_offset(0u, A_routed, H, task.n_slice, 0u);
+            } else {
+                w_slice_base = region_ptr<const uint8_t>(
+                    cfg.workspace_base, cfg.regions.w2_pool,
+                    w2_pool_slice_byte_offset(0u, task.n_slice, 0u, H, I));
+                wsf_slice_base = reinterpret_cast<const __gm__ int16_t*>(static_cast<uintptr_t>(cfg.wsf_l2)) +
+                                 wsf_slice_elem_offset(0u, O, I, task.n_slice, 0u);
+            }
+        } else if constexpr (kWReuse != kGmmWReuseNone) {
             const uint32_t eff_n = (kWReuse == kGmmWReuseTile0) ? 0u : task.n_slice;
             if (!is_shared || F == 1u) {
                 if (is_linear1) {
@@ -2510,17 +2649,18 @@ private:
         __gm__ bfloat16_t* out_dst = nullptr;
         uint64_t out_stride_elems = 0ull;
         __gm__ uint32_t* ready_sig = nullptr;
+        const uint32_t out_slot = kOutReuse0 ? 0u : task.slot;
         if (is_linear1) {
             out_dst = region_ptr<bfloat16_t>(
                 cfg.workspace_base, cfg.regions.gu,
-                gu_elem_offset(task.slot, task.n_slice, 0u, 0u, Amax) * sizeof(bfloat16_t));
+                gu_elem_offset(out_slot, task.n_slice, 0u, 0u, Amax) * sizeof(bfloat16_t));
             out_stride_elems = kBlockN;
             ready_sig = signal_ptr(cfg.workspace_base, cfg.regions.gu_ready,
                                    gu_ready_flat_idx(task.slot, task.n_slice, Amax));
         } else {
             out_dst = region_ptr<bfloat16_t>(
                 cfg.workspace_base, cfg.regions.z,
-                z_elem_offset(task.slot, 0u, task.n_slice, 0u, H) * sizeof(bfloat16_t));
+                z_elem_offset(out_slot, 0u, task.n_slice, 0u, H) * sizeof(bfloat16_t));
             out_stride_elems = H;
             ready_sig = signal_ptr(cfg.workspace_base, cfg.regions.z_ready,
                                    z_ready_flat_idx(task.slot, task.n_slice, O));
@@ -2791,14 +2931,16 @@ public:
     }
 };
 
-template <bool kEnableTrace, uint32_t kGmmL2, uint32_t kWReuse>
+template <bool kEnableTrace, uint32_t kGmmL2, uint32_t kWReuse, bool kXReuse0, bool kOutReuse0>
 struct GmmExecutorTraceHook2B {
     static constexpr bool kEnabled = kEnableTrace;
-    __aicore__ static inline uint64_t now(const AicTileExecutor2B<kEnableTrace, kGmmL2, kWReuse>& exec) {
+    __aicore__ static inline uint64_t now(
+        const AicTileExecutor2B<kEnableTrace, kGmmL2, kWReuse, kXReuse0, kOutReuse0>& exec
+    ) {
         return exec.trace_now();
     }
     __aicore__ static inline void record(
-        AicTileExecutor2B<kEnableTrace, kGmmL2, kWReuse>& exec, uint64_t t0, uint64_t t1,
+        AicTileExecutor2B<kEnableTrace, kGmmL2, kWReuse, kXReuse0, kOutReuse0>& exec, uint64_t t0, uint64_t t1,
         uint32_t kind, uint32_t slot, uint32_t n_tile, uint32_t expert
     ) {
         if constexpr (kEnableTrace) {
@@ -2810,14 +2952,16 @@ struct GmmExecutorTraceHook2B {
 }  // namespace wgs_harness
 
 namespace deep_gemm::megamoe_pooled {
-template <bool kEnableTrace, uint32_t kGmmL2, uint32_t kWReuse>
-struct GmmExecutorTraceHook<wgs_harness::AicTileExecutor2B<kEnableTrace, kGmmL2, kWReuse>, void> {
+template <bool kEnableTrace, uint32_t kGmmL2, uint32_t kWReuse, bool kXReuse0, bool kOutReuse0>
+struct GmmExecutorTraceHook<wgs_harness::AicTileExecutor2B<kEnableTrace, kGmmL2, kWReuse, kXReuse0, kOutReuse0>, void> {
     static constexpr bool kEnabled = kEnableTrace;
-    __aicore__ static inline uint64_t now(const wgs_harness::AicTileExecutor2B<kEnableTrace, kGmmL2, kWReuse>& exec) {
+    __aicore__ static inline uint64_t now(
+        const wgs_harness::AicTileExecutor2B<kEnableTrace, kGmmL2, kWReuse, kXReuse0, kOutReuse0>& exec
+    ) {
         return exec.trace_now();
     }
     __aicore__ static inline void record(
-        wgs_harness::AicTileExecutor2B<kEnableTrace, kGmmL2, kWReuse>& exec, uint64_t t0, uint64_t t1,
+        wgs_harness::AicTileExecutor2B<kEnableTrace, kGmmL2, kWReuse, kXReuse0, kOutReuse0>& exec, uint64_t t0, uint64_t t1,
         uint32_t kind, uint32_t slot, uint32_t n_tile, uint32_t expert
     ) {
         if constexpr (kEnableTrace) {
@@ -2829,14 +2973,14 @@ struct GmmExecutorTraceHook<wgs_harness::AicTileExecutor2B<kEnableTrace, kGmmL2,
 
 namespace wgs_harness {
 
-template <bool kEnableTrace, uint32_t kGmmL2, uint32_t kWReuse>
+template <bool kEnableTrace, uint32_t kGmmL2, uint32_t kWReuse, bool kXReuse0 = false, bool kOutReuse0 = false>
 __aicore__ inline void run_gmm_m256n256_exec(
     const RunConfig& run, uint32_t local_id, bool external_dispatcher
 ) {
     auto* tbuf = kEnableTrace
                      ? reinterpret_cast<__gm__ GmmTraceBuffer*>(static_cast<uintptr_t>(run.gmm_trace_buf))
                      : nullptr;
-    AicTileExecutor2B<kEnableTrace, kGmmL2, kWReuse> executor(tbuf, local_id);
+    AicTileExecutor2B<kEnableTrace, kGmmL2, kWReuse, kXReuse0, kOutReuse0> executor(tbuf, local_id);
     run_gmm_worker_2b<DeviceMemOps>(run, local_id, executor, external_dispatcher);
     executor.finish();
 }
@@ -2860,6 +3004,18 @@ __aicore__ inline void dispatch_gmm_m256n256(
             break;
         case pack_gmm_ablation(kGmmL2Normal, kGmmWReuseTile0):
             run_gmm_m256n256_exec<kEnableTrace, kGmmL2Normal, kGmmWReuseTile0>(
+                run, local_id, external_dispatcher);
+            break;
+        case pack_gmm_ablation(kGmmL2Normal, kGmmWReuseShared):
+            run_gmm_m256n256_exec<kEnableTrace, kGmmL2Normal, kGmmWReuseShared>(
+                run, local_id, external_dispatcher);
+            break;
+        case pack_gmm_ablation(kGmmL2Normal, kGmmWReuseShared, true, false):
+            run_gmm_m256n256_exec<kEnableTrace, kGmmL2Normal, kGmmWReuseShared, true, false>(
+                run, local_id, external_dispatcher);
+            break;
+        case pack_gmm_ablation(kGmmL2Normal, kGmmWReuseShared, true, true):
+            run_gmm_m256n256_exec<kEnableTrace, kGmmL2Normal, kGmmWReuseShared, true, true>(
                 run, local_id, external_dispatcher);
             break;
         default:
