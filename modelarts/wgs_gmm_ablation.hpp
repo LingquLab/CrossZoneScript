@@ -35,8 +35,16 @@ inline constexpr uint32_t kGmmWReuseTile0 = 2u;
 inline constexpr uint32_t kGmmWReuseShared = 3u;
 inline constexpr uint32_t kGmmWReuseRouted0 = 4u;
 
-__aicore__ constexpr uint32_t pack_gmm_ablation(uint32_t l2_mode, uint32_t w_reuse) {
-    return (l2_mode & kGmmL2ModeMask) | ((w_reuse & kGmmWReuseMask) << kGmmWReuseShift);
+inline constexpr uint32_t kGmmXReuseBit = 1u << 8u;
+inline constexpr uint32_t kGmmOutReuseBit = 1u << 9u;
+
+__aicore__ constexpr uint32_t pack_gmm_ablation(
+    uint32_t l2_mode, uint32_t w_reuse, bool x_reuse0 = false, bool out_reuse0 = false
+) {
+    return (l2_mode & kGmmL2ModeMask) |
+           ((w_reuse & kGmmWReuseMask) << kGmmWReuseShift) |
+           (x_reuse0 ? kGmmXReuseBit : 0u) |
+           (out_reuse0 ? kGmmOutReuseBit : 0u);
 }
 
 __aicore__ constexpr uint32_t gmm_ablation_l2_mode(uint32_t packed) {
@@ -45,6 +53,14 @@ __aicore__ constexpr uint32_t gmm_ablation_l2_mode(uint32_t packed) {
 
 __aicore__ constexpr uint32_t gmm_ablation_w_reuse(uint32_t packed) {
     return (packed >> kGmmWReuseShift) & kGmmWReuseMask;
+}
+
+__aicore__ constexpr bool gmm_ablation_x_reuse0(uint32_t packed) {
+    return (packed & kGmmXReuseBit) != 0u;
+}
+
+__aicore__ constexpr bool gmm_ablation_out_reuse0(uint32_t packed) {
+    return (packed & kGmmOutReuseBit) != 0u;
 }
 
 }  // namespace wgs_harness
@@ -61,7 +77,8 @@ namespace wgs_harness {
 using namespace deep_gemm;
 using namespace deep_gemm::megamoe_pooled;
 
-template <bool kEnableTrace = false, uint32_t kGmmL2 = kGmmL2Normal, uint32_t kWReuse = kGmmWReuseNone>
+template <bool kEnableTrace = false, uint32_t kGmmL2 = kGmmL2Normal,
+          uint32_t kWReuse = kGmmWReuseNone, bool kXReuse0 = false, bool kOutReuse0 = false>
 class AblationAicTileExecutor {
 public:
     static constexpr uint32_t kNumL0Stages = 2u;
@@ -228,7 +245,21 @@ public:
         const __gm__ int16_t* x_sf_base = nullptr;
         uint32_t x_row_stride = 0u;
         uint32_t x_sf_stride = 0u;
-        if (is_linear1) {
+        if constexpr (kXReuse0) {
+            if (is_linear1) {
+                x_base = reinterpret_cast<const __gm__ uint8_t*>(static_cast<uintptr_t>(cfg.input_x));
+                x_sf_base = reinterpret_cast<const __gm__ int16_t*>(static_cast<uintptr_t>(cfg.input_x_sf));
+                x_row_stride = H;
+                x_sf_stride = H_sf;
+            } else {
+                x_base = region_ptr<const uint8_t>(cfg.workspace_base, cfg.regions.x2,
+                                                   x2_byte_offset(0u, 0u, 0u, 0u, Jmax));
+                x_sf_base = region_ptr<const int16_t>(cfg.workspace_base, cfg.regions.sf2,
+                                                      sf2_byte_offset(0u, 0u, 0u, 0u, Jmax));
+                x_row_stride = Jmax;
+                x_sf_stride = kBlockM;
+            }
+        } else if (is_linear1) {
             if (is_shared) {
                 x_base = reinterpret_cast<const __gm__ uint8_t*>(static_cast<uintptr_t>(cfg.input_x)) +
                          static_cast<uint64_t>(task.first) * H;
@@ -367,17 +398,18 @@ public:
         __gm__ bfloat16_t* out_dst = nullptr;
         uint64_t out_stride_elems = 0ull;
         __gm__ uint32_t* ready_sig = nullptr;
+        const uint32_t out_slot = kOutReuse0 ? 0u : task.slot;
         if (is_linear1) {
             out_dst = region_ptr<bfloat16_t>(
                 cfg.workspace_base, cfg.regions.gu,
-                gu_elem_offset(task.slot, task.n_tile, 0u, 0u, Amax) * sizeof(bfloat16_t));
+                gu_elem_offset(out_slot, task.n_tile, 0u, 0u, Amax) * sizeof(bfloat16_t));
             out_stride_elems = kBlockN;
             ready_sig = signal_ptr(cfg.workspace_base, cfg.regions.gu_ready,
                                    gu_ready_flat_idx(task.slot, task.n_tile, Amax));
         } else {
             out_dst = region_ptr<bfloat16_t>(
                 cfg.workspace_base, cfg.regions.z,
-                z_elem_offset(task.slot, 0u, task.n_tile, 0u, H) * sizeof(bfloat16_t));
+                z_elem_offset(out_slot, 0u, task.n_tile, 0u, H) * sizeof(bfloat16_t));
             out_stride_elems = H;
             ready_sig = signal_ptr(cfg.workspace_base, cfg.regions.z_ready,
                                    z_ready_flat_idx(task.slot, task.n_tile, O));
@@ -629,11 +661,11 @@ public:
 
 namespace deep_gemm::megamoe_pooled {
 
-template <bool kEnableTrace, uint32_t kGmmL2, uint32_t kWReuse>
-struct GmmExecutorPrefetch<wgs_harness::AblationAicTileExecutor<kEnableTrace, kGmmL2, kWReuse>, void> {
+template <bool kEnableTrace, uint32_t kGmmL2, uint32_t kWReuse, bool kXReuse0, bool kOutReuse0>
+struct GmmExecutorPrefetch<wgs_harness::AblationAicTileExecutor<kEnableTrace, kGmmL2, kWReuse, kXReuse0, kOutReuse0>, void> {
     template <typename AbortFn, typename PrefetchFn>
     __aicore__ static inline void execute(
-        wgs_harness::AblationAicTileExecutor<kEnableTrace, kGmmL2, kWReuse>& exec,
+        wgs_harness::AblationAicTileExecutor<kEnableTrace, kGmmL2, kWReuse, kXReuse0, kOutReuse0>& exec,
         const RunConfig& cfg, const GmmTask& task,
         GmmDoneRecord& rec, AbortFn&& should_abort, PrefetchFn&& prefetch_next
     ) {
@@ -641,26 +673,26 @@ struct GmmExecutorPrefetch<wgs_harness::AblationAicTileExecutor<kEnableTrace, kG
     }
 };
 
-template <bool kEnableTrace, uint32_t kGmmL2, uint32_t kWReuse>
-struct GmmExecutorDeferredDone<wgs_harness::AblationAicTileExecutor<kEnableTrace, kGmmL2, kWReuse>, void> {
+template <bool kEnableTrace, uint32_t kGmmL2, uint32_t kWReuse, bool kXReuse0, bool kOutReuse0>
+struct GmmExecutorDeferredDone<wgs_harness::AblationAicTileExecutor<kEnableTrace, kGmmL2, kWReuse, kXReuse0, kOutReuse0>, void> {
     __aicore__ static inline bool try_attach_atomic(
-        wgs_harness::AblationAicTileExecutor<kEnableTrace, kGmmL2, kWReuse>& exec,
+        wgs_harness::AblationAicTileExecutor<kEnableTrace, kGmmL2, kWReuse, kXReuse0, kOutReuse0>& exec,
         __gm__ uint32_t* done_tiles_ptr
     ) {
         return exec.try_attach_deferred_done_atomic(done_tiles_ptr);
     }
 };
 
-template <bool kEnableTrace, uint32_t kGmmL2, uint32_t kWReuse>
-struct GmmExecutorTraceHook<wgs_harness::AblationAicTileExecutor<kEnableTrace, kGmmL2, kWReuse>, void> {
+template <bool kEnableTrace, uint32_t kGmmL2, uint32_t kWReuse, bool kXReuse0, bool kOutReuse0>
+struct GmmExecutorTraceHook<wgs_harness::AblationAicTileExecutor<kEnableTrace, kGmmL2, kWReuse, kXReuse0, kOutReuse0>, void> {
     static constexpr bool kEnabled = kEnableTrace;
     __aicore__ static inline uint64_t now(
-        const wgs_harness::AblationAicTileExecutor<kEnableTrace, kGmmL2, kWReuse>& exec
+        const wgs_harness::AblationAicTileExecutor<kEnableTrace, kGmmL2, kWReuse, kXReuse0, kOutReuse0>& exec
     ) {
         return exec.trace_now();
     }
     __aicore__ static inline void record(
-        wgs_harness::AblationAicTileExecutor<kEnableTrace, kGmmL2, kWReuse>& exec,
+        wgs_harness::AblationAicTileExecutor<kEnableTrace, kGmmL2, kWReuse, kXReuse0, kOutReuse0>& exec,
         uint64_t t0, uint64_t t1, uint32_t kind, uint32_t slot, uint32_t n_tile, uint32_t expert
     ) {
         if constexpr (kEnableTrace) {
@@ -673,14 +705,14 @@ struct GmmExecutorTraceHook<wgs_harness::AblationAicTileExecutor<kEnableTrace, k
 
 namespace wgs_harness {
 
-template <bool kEnableTrace, uint32_t kGmmL2, uint32_t kWReuse>
+template <bool kEnableTrace, uint32_t kGmmL2, uint32_t kWReuse, bool kXReuse0 = false, bool kOutReuse0 = false>
 __aicore__ inline void run_gmm_ablation_exec(
     const RunConfig& run, uint32_t local_id, bool external_dispatcher
 ) {
     auto* tbuf = kEnableTrace
                      ? reinterpret_cast<__gm__ GmmTraceBuffer*>(static_cast<uintptr_t>(run.gmm_trace_buf))
                      : nullptr;
-    AblationAicTileExecutor<kEnableTrace, kGmmL2, kWReuse> executor(tbuf, local_id);
+    AblationAicTileExecutor<kEnableTrace, kGmmL2, kWReuse, kXReuse0, kOutReuse0> executor(tbuf, local_id);
     run_gmm_worker<DeviceMemOps>(run, local_id, executor, external_dispatcher);
     executor.finish();
 }
@@ -716,6 +748,14 @@ __aicore__ inline void dispatch_gmm_ablation(
             break;
         case pack_gmm_ablation(kGmmL2Normal, kGmmWReuseRouted0):
             run_gmm_ablation_exec<kEnableTrace, kGmmL2Normal, kGmmWReuseRouted0>(
+                run, local_id, external_dispatcher);
+            break;
+        case pack_gmm_ablation(kGmmL2Normal, kGmmWReuseShared, true, false):
+            run_gmm_ablation_exec<kEnableTrace, kGmmL2Normal, kGmmWReuseShared, true, false>(
+                run, local_id, external_dispatcher);
+            break;
+        case pack_gmm_ablation(kGmmL2Normal, kGmmWReuseShared, true, true):
+            run_gmm_ablation_exec<kEnableTrace, kGmmL2Normal, kGmmWReuseShared, true, true>(
                 run, local_id, external_dispatcher);
             break;
         default:
