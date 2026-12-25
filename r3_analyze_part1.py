@@ -66,9 +66,15 @@ def _rss_mb() -> tuple[float, float]:
     try:
         pmc = _PMC()
         pmc.cb = ctypes.sizeof(pmc)
-        proc = ctypes.windll.kernel32.GetCurrentProcess()
-        ctypes.windll.psapi.GetProcessMemoryInfo(proc, ctypes.byref(pmc), pmc.cb)
-        return pmc.WorkingSetSize / (1024 * 1024), pmc.PeakWorkingSetSize / (1024 * 1024)
+        k32 = ctypes.windll.kernel32
+        k32.GetCurrentProcess.restype = wintypes.HANDLE
+        proc = k32.GetCurrentProcess()
+        fn = getattr(k32, "K32GetProcessMemoryInfo", None) or ctypes.windll.psapi.GetProcessMemoryInfo
+        fn.argtypes = [wintypes.HANDLE, ctypes.POINTER(_PMC), wintypes.DWORD]
+        fn.restype = wintypes.BOOL
+        if fn(proc, ctypes.byref(pmc), pmc.cb):
+            return pmc.WorkingSetSize / (1024 * 1024), pmc.PeakWorkingSetSize / (1024 * 1024)
+        return 0.0, 0.0
     except Exception:
         return 0.0, 0.0
 
@@ -1060,6 +1066,12 @@ def main() -> int:
                         t4_rank_seg_bytes[(k_name, S)].append(tb)
 
             del p
+            if (r + 1) % 16 == 0 or r == 0 or r == 255:
+                rc_mb, rp_mb = _rss_mb()
+                (work_dir / "progress.txt").write_text(
+                    f"rank={r+1}/256 elapsed_s={time.perf_counter()-t0:.1f} rss_mb={rc_mb:.1f} peak_rss_mb={rp_mb:.1f}\n",
+                    encoding="utf-8",
+                )
 
         for fh in shard_fhs:
             fh.close()

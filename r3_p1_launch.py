@@ -31,6 +31,9 @@ def main() -> int:
 
         data_dir = Path(args["green_data_dir"])
         txr_root = Path(args["green_tilexr_root"])
+        if mode == "full":
+            sys.argv = [str(Path(p1.__file__)), "--args-file", ns.args_file]
+            return p1.main()
         if mode == "probe":
             # Verify rank0 0B self-check and time 1 rank parse + encode
             r0_path = sorted((data_dir / "rank0").glob("hccl_probe.*.bin"))[0]
