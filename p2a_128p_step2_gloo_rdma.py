@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generic silent-SSH 128P (16-node, 2-SP) zero-env Gloo + rdma_ndr hierarchical clock & recalibration smoke."""
+"""Generic balanced 2-superpod zero-env Gloo + rdma_ndr hierarchical clock & recalibration smoke."""
 
 from __future__ import annotations
 
@@ -18,13 +18,12 @@ warnings.simplefilter("ignore")
 CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]")
 NO_WIN = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
-CHILD_PY = r"""import json, os, sys, time
+CHILD_PY = r"""import os, sys, time
 import torch, torch.distributed as dist, torch_npu
 from tilexr_straggler import training_session
 
 cap_dir = sys.argv[1]
 lr = int(os.environ["LOCAL_RANK"])
-rk = int(os.environ["RANK"])
 torch_npu.npu.set_device(lr)
 dist.init_process_group(backend="gloo")
 with training_session(capture_dir=cap_dir, step_every=1) as gate:
@@ -34,14 +33,13 @@ with training_session(capture_dir=cap_dir, step_every=1) as gate:
 dist.destroy_process_group()
 """
 
-REMOTE_ORCH = r'''import concurrent.futures, json, os, re, shlex, signal, socket, statistics, subprocess, sys, threading, time
+REMOTE_ORCH = r'''import concurrent.futures, json, os, re, shlex, shutil, signal, socket, statistics, subprocess, sys, threading, time
 from pathlib import Path
 
 cfg = json.loads(sys.argv[1])
 child_code = cfg["child_code"]
 run_root = Path(cfg["run_root"])
 if run_root.exists():
-    import shutil
     shutil.rmtree(run_root)
 log_dir = run_root / "logs"
 cap_dir = run_root / "capture"
@@ -50,14 +48,13 @@ py_bin = cfg["python_bin"]
 py_dir = os.path.dirname(py_bin)
 os.environ["PATH"] = f"{py_dir}:" + os.environ.get("PATH", "")
 
-# Discover 16 workers from VC_WORKER_HOSTS
 vc_hosts = [h.strip() for h in os.environ.get("VC_WORKER_HOSTS", "").split(",") if h.strip()]
-assert len(vc_hosts) == 16, f"expected 16 workers, got {len(vc_hosts)}"
-w_ips = cfg["worker_ips"]
-master_addr = w_ips[0]
-with socket.socket() as s:
-    s.bind(("0.0.0.0", 0))
-    master_port = int(cfg.get("master_port", 29911))
+rt = json.loads(Path("/user/config/jobstart_hccl.json").read_bytes())
+by_rank = {int(str(d["rank_id"])): d for d in rt.get("rank_list", [])}
+node_l1 = {}
+for ni in range(len(vc_hosts)):
+    d = by_rank[ni * 8]
+    node_l1[ni] = next((str(lv.get("net_instance_id")) for lv in d.get("level_list", []) if int(lv.get("net_layer")) == 1), "")
 
 def _ssh(host, cmd):
     return [
@@ -67,23 +64,81 @@ def _ssh(host, cmd):
         f"root@{host}", cmd,
     ]
 
-# Pre-check 16 workers idle
-chk_code = "import subprocess; s=subprocess.run(['npu-smi','info'],capture_output=True,text=True,timeout=10).stdout; print('I='+str(sum(1 for l in s.splitlines() if 'No running processes found in NPU' in l)))"
+chk_code = (
+    "import json, os, re, subprocess\n"
+    "s = subprocess.run(['npu-smi','info'], capture_output=True, text=True, timeout=10).stdout\n"
+    "idle = sum(1 for l in s.splitlines() if 'No running processes found in NPU' in l)\n"
+    "busy = []\n"
+    "for l in s.splitlines():\n"
+    "  t = l.strip()\n"
+    "  if t.startswith('|') and re.search(r'\\|\\s*\\d+\\s+\\|\\s*\\d+\\s+\\|', t) and 'No running' not in t:\n"
+    "    busy.append(t[:80])\n"
+    "eth0 = ''\n"
+    "for l in subprocess.run(['ip','-4','-o','addr','show','eth0'], capture_output=True, text=True, timeout=5).stdout.splitlines():\n"
+    "  ps = l.split()\n"
+    "  if len(ps) >= 4: eth0 = ps[3].split('/')[0]\n"
+    "hk = os.path.isfile('/root/.ssh/id_rsa')\n"
+    "print('BC'); print(json.dumps({'idle': idle, 'eth0': eth0, 'hk': hk, 'busy0': busy[0] if busy else ''})); print('EC')\n"
+)
+
 def chk(item):
     i, h = item
     av = [py_bin, "-B", "-"] if i == 0 else _ssh(h, f"{py_bin} -B -")
-    r = subprocess.run(av, input=chk_code, capture_output=True, text=True, timeout=20)
-    return i, "I=8" in (r.stdout or "")
+    try:
+        r = subprocess.run(av, input=chk_code, capture_output=True, text=True, timeout=20)
+        so = (r.stdout or "").replace("\r", "")
+        if "BC\n" in so and "EC" in so:
+            return i, {"ok": True, "host": h, "l1": node_l1[i], **json.loads(so.split("BC\n", 1)[1].split("EC", 1)[0].strip())}
+    except Exception as exc:
+        return i, {"ok": False, "err": str(exc)[:100]}
+    return i, {"ok": False, "rc": r.returncode}
+
 with concurrent.futures.ThreadPoolExecutor(max_workers=16) as ex:
     chk_res = dict(ex.map(chk, enumerate(vc_hosts)))
-if not all(chk_res.values()):
-    print("B128G"); print(json.dumps({"aborted": "not_idle", "bad": [i for i, ok in chk_res.items() if not ok]})); print("E128G"); sys.exit(0)
+
+busy_info = {str(i): {"idle": v.get("idle"), "l1": node_l1[i][:8], "busy0": v.get("busy0", "")} for i, v in sorted(chk_res.items()) if not (v.get("ok") and v.get("idle") == 8)}
+l1_groups = {}
+for i, v in sorted(chk_res.items()):
+    if v.get("ok") and v.get("idle") == 8 and v.get("eth0"):
+        l1_groups.setdefault(v["l1"], []).append(i)
+
+if len(l1_groups) < 2:
+    print("B128G"); print(json.dumps({"aborted": "need_2_idle_superpods", "busy_info": busy_info, "l1_idle_counts": {k[:8]: len(vs) for k, vs in l1_groups.items()}})); print("E128G"); sys.exit(0)
+
+# Pick largest balanced power-of-2 pair across the 2 superpods (prefer 8+8=128P, 4+4=64P, 2+2=32P, 1+1=16P)
+sp_keys = sorted(l1_groups.keys())
+min_per_sp = min(len(l1_groups[sp_keys[0]]), len(l1_groups[sp_keys[1]]))
+max_k = int(cfg.get("max_per_sp", 8))
+per_sp = next(k for k in (8, 4, 2, 1) if k <= min_per_sp and k <= max_k)
+# Prefer worker-0 as master if idle in sp0
+sp0_idle = sorted(l1_groups[sp_keys[0]])
+sp1_idle = sorted(l1_groups[sp_keys[1]])
+chosen_idxs = sp0_idle[:per_sp] + sp1_idle[:per_sp]
+world_size = len(chosen_idxs) * 8
+
+# Slice ranktable preserving exact L0/L1/L3 IDs
+rl_sub = []
+rid = 0
+for wi in chosen_idxs:
+    for dev_i in range(8):
+        orig = dict(by_rank[wi * 8 + dev_i])
+        orig["rank_id"] = str(rid)
+        rl_sub.append(orig)
+        rid += 1
+rt_sub = dict(rt)
+rt_sub["rank_count"] = str(len(rl_sub))
+rt_sub["rank_list"] = rl_sub
+rt_path = run_root / "jobstart_hccl_sub.json"
+rt_path.write_text(json.dumps(rt_sub), encoding="utf-8")
+
+master_idx = chosen_idxs[0]
+master_addr = chk_res[master_idx]["eth0"]
+master_port = int(cfg.get("master_port", 29921))
 
 plib = subprocess.run(["tilexr-straggler", "probe-lib"], capture_output=True, text=True, timeout=15).stdout.strip()
-child_path = run_root / "run_128g.py"
+child_path = run_root / "run_xsp_g.py"
 child_path.write_text(child_code, encoding="utf-8")
 
-# Inherit Ascend env cleanly from worker-0
 ascend_keys = ("LD_LIBRARY_PATH", "ASCEND_HOME_PATH", "ASCEND_TOOLKIT_HOME", "ASCEND_OPP_PATH", "ASCEND_CUSTOM_OPP_PATH", "ATB_HOME_PATH", "ASCEND_AICPU_PATH", "TOOLCHAIN_HOME", "PATH")
 ascend_exports = [f"export {k}={shlex.quote(os.environ[k])}" for k in ascend_keys if os.environ.get(k)]
 unsets = [
@@ -95,9 +150,10 @@ unsets = [
 
 abort_evt = threading.Event()
 def run_one(item):
-    nr, h = item
+    nr, wi = item
+    h = vc_hosts[wi]
     lf = log_dir / f"node{nr}.log"
-    plog = f"/tmp/tilexr/g128_plog_n{nr}"
+    plog = f"/tmp/tilexr/gxsp_plog_n{nr}"
     lines = [
         "set -uo pipefail",
         f"mkdir -p {plog!r} {str(log_dir)!r}",
@@ -105,18 +161,19 @@ def run_one(item):
         *ascend_exports,
         *[f"unset {k} || true" for k in unsets],
         f"export ASCEND_PROCESS_LOG_PATH={plog!r}",
-        "export RANK_TABLE_FILE=/user/config/jobstart_hccl.json",
+        f"export RANK_TABLE_FILE={str(rt_path)!r}",
         "export GLOO_SOCKET_IFNAME=eth0",
         "export PYTHONUNBUFFERED=1",
         f"export LD_PRELOAD={plib!r}",
         "export TILEXR_DYNAMIC_RECALIBRATE_EVERY_STEPS=2",
-        f"{py_dir}/torchrun --nnodes=16 --nproc_per_node=8 --node_rank={nr} --master_addr={master_addr} --master_port={master_port} {shlex.quote(str(child_path))} {shlex.quote(str(cap_dir))} >{shlex.quote(str(lf))} 2>&1",
+        f"env | grep -E '^(LD_PRELOAD|TILEXR_|IBV_|RDMAV_)' | sort > {shlex.quote(str(log_dir / f'env{nr}.txt'))} || true",
+        f"{py_dir}/torchrun --nnodes={len(chosen_idxs)} --nproc_per_node=8 --node_rank={nr} --master_addr={master_addr} --master_port={master_port} {shlex.quote(str(child_path))} {shlex.quote(str(cap_dir))} >{shlex.quote(str(lf))} 2>&1",
         "RC=$?",
         'echo "__RC=$RC"',
         "exit $RC",
     ]
     script = "\n".join(lines) + "\n"
-    av = ["bash", "-s"] if nr == 0 else _ssh(h, "bash -s")
+    av = ["bash", "-s"] if wi == 0 else _ssh(h, "bash -s")
     t0 = time.monotonic()
     p = subprocess.Popen(av, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True)
     p.stdin.write(script)
@@ -140,30 +197,24 @@ def run_one(item):
     rc = int(m.group(1)) if m else (rc_raw or p.returncode)
     if rc != 0:
         abort_evt.set()
-    return str(nr), {"rc": rc, "wall_s": round(time.monotonic() - t0, 2)}
+    return str(nr), {"wi": wi, "rc": rc, "wall_s": round(time.monotonic() - t0, 2)}
 
 t0_all = time.monotonic()
-with concurrent.futures.ThreadPoolExecutor(max_workers=16) as ex:
-    nodes = dict(ex.map(run_one, enumerate(vc_hosts)))
+with concurrent.futures.ThreadPoolExecutor(max_workers=len(chosen_idxs)) as ex:
+    nodes = dict(ex.map(run_one, enumerate(chosen_idxs)))
 wall_s = round(time.monotonic() - t0_all, 2)
 all_ok = all(v["rc"] == 0 for v in nodes.values())
 
-# Aggregate 128-rank clock.json
 clk_summary = {}
 fail_tails = {}
+env0 = (log_dir / "env0.txt").read_text(errors="replace").splitlines() if (log_dir / "env0.txt").is_file() else []
 if all_ok:
-    err_l0 = []
-    err_all = []
-    err_spb = []
-    l1_backends = set()
-    l1_transports = set()
-    cal_lens = set()
-    gens_all = set()
-    idents = set()
-    pause_all = []
-    repub_ms = []
+    half = world_size // 2
+    err_spa, err_spb, err_all = [], [], []
+    l1_backends, l1_transports, cal_lens, gens_all, idents = set(), set(), set(), set(), set()
+    pause_all, repub_ms = [], []
     samples = {}
-    for r in range(128):
+    for r in range(world_size):
         cj = cap_dir / f"rank{r}" / "clock.json"
         if not cj.is_file():
             continue
@@ -171,8 +222,7 @@ if all_ok:
         en = d.get("error_ns")
         if isinstance(en, (int, float)):
             err_all.append(en)
-            if r < 64: err_l0.append(en)
-            else: err_spb.append(en)
+            (err_spa if r < half else err_spb).append(en)
         for dm in d.get("domains", []):
             if dm.get("level") == 1:
                 l1_backends.add(dm.get("backend"))
@@ -187,7 +237,7 @@ if all_ok:
             rc_ev = (ev.get("results") or {}).get("recalibrate") or {}
             if isinstance(rc_ev.get("republish_ns"), (int, float)):
                 repub_ms.append(rc_ev["republish_ns"] / 1e6)
-        if r in (0, 1, 63, 64, 65, 127):
+        if r in (0, 1, half - 1, half, half + 1, world_size - 1):
             samples[str(r)] = {
                 "error_ns": en,
                 "timings_ns": d.get("timings_ns", {}),
@@ -204,7 +254,7 @@ if all_ok:
         "cal_lens": sorted(cal_lens),
         "gens_uniform": len(gens_all) == 1,
         "identity_uniform": len(idents) == 1,
-        "error_ns_spa": _mm(err_l0),
+        "error_ns_spa": _mm(err_spa),
         "error_ns_spb": _mm(err_spb),
         "error_ns_all": _mm(err_all),
         "pause_ms": _mm(pause_all),
@@ -216,22 +266,25 @@ else:
         if info["rc"] != 0:
             lp = log_dir / f"node{nr}.log"
             if lp.is_file():
-                txt = lp.read_text(encoding="utf-8", errors="replace")
-                fail_tails[nr] = txt[-600:]
+                fail_tails[nr] = lp.read_text(encoding="utf-8", errors="replace")[-600:]
             if len(fail_tails) >= 2:
                 break
 
-# Post-check 16 workers idle
-with concurrent.futures.ThreadPoolExecutor(max_workers=16) as ex:
-    post_res = dict(ex.map(chk, enumerate(vc_hosts)))
+with concurrent.futures.ThreadPoolExecutor(max_workers=len(chosen_idxs)) as ex:
+    post_res = dict(ex.map(chk, [(i, vc_hosts[i]) for i in chosen_idxs]))
 
 print("B128G")
 print(json.dumps({
+    "world_size": world_size,
+    "per_sp": per_sp,
+    "chosen_indices": chosen_idxs,
+    "busy_info": busy_info,
+    "env0": env0,
     "all_ok": all_ok,
     "wall_s": wall_s,
     "port": master_port,
     "node_rcs": {k: v["rc"] for k, v in sorted(nodes.items(), key=lambda kv: int(kv[0]))},
-    "post_idle_ok": sum(1 for ok in post_res.values() if ok),
+    "post_idle_ok": sum(1 for v in post_res.values() if v.get("ok") and v.get("idle") == 8),
     "clk_summary": clk_summary,
     "fail_tails": fail_tails,
 }))
@@ -258,15 +311,6 @@ def main() -> int:
         cfg["child_code"] = CHILD_PY
         cfg_json = json.dumps(cfg, ensure_ascii=True)
         py_bin = cfg["python_bin"]
-        cmd = [
-            ssh_bin, "-F", "none", "-T", "-i", args["key_path"], "-p", str(int(args["entry_port"])),
-            "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null",
-            "-o", "BatchMode=yes", "-o", "IdentitiesOnly=yes", "-o", "ConnectTimeout=15",
-            "-o", "ServerAliveInterval=30", "-o", "ServerAliveCountMax=10",
-            "-o", "LogLevel=ERROR", f"{args.get('entry_user', 'root')}@{args['entry_host']}",
-            f"{py_bin} -B - '{cfg_json}'",
-        ]
-        # Pass JSON via stdin wrapper so long args never hit shell quoting issues
         b64_cfg = base64.b64encode(cfg_json.encode("utf-8")).decode("ascii")
         b64_orch = base64.b64encode(REMOTE_ORCH.encode("utf-8")).decode("ascii")
         wrap = (
@@ -276,7 +320,14 @@ def main() -> int:
             f"r = subprocess.run([sys.executable, '-B', '-c', code, cfg], capture_output=False)\n"
             f"sys.exit(r.returncode)\n"
         )
-        cmd[-1] = f"{py_bin} -B -"
+        cmd = [
+            ssh_bin, "-F", "none", "-T", "-i", args["key_path"], "-p", str(int(args["entry_port"])),
+            "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null",
+            "-o", "BatchMode=yes", "-o", "IdentitiesOnly=yes", "-o", "ConnectTimeout=15",
+            "-o", "ServerAliveInterval=30", "-o", "ServerAliveCountMax=10",
+            "-o", "LogLevel=ERROR", f"{args.get('entry_user', 'root')}@{args['entry_host']}",
+            f"{py_bin} -B -",
+        ]
         r = subprocess.run(cmd, input=wrap.encode("utf-8"), capture_output=True, timeout=300, creationflags=NO_WIN)
         so = r.stdout.decode("utf-8", "replace").replace("\r", "")
         if "B128G\n" in so and "E128G" in so:
