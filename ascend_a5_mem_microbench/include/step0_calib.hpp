@@ -94,10 +94,15 @@ __aicore__ inline void run_step0b_l2_cap_sweep(const BenchArgs& args, uint32_t a
     wait<PIPE_S, PIPE_MTE3>(ev_free, 1u);
 
     asc_sync_pipe(PIPE_ALL);
+    const uint64_t t_pipe = now_cycle();
     dsb_ddr();
-    const uint64_t t_end = now_cycle();
+    const uint64_t t_ddr = now_cycle();
 
-    write_out_slot(out, t_start, t_end, my_chunks * kChunk, 0ull, 0ull, my_chunks, 1u);
+    if (args.sub_mode == 1u) {
+        write_out_slot(out, t_start, t_pipe, my_chunks * kChunk, t_ddr - t_start, t_ddr - t_pipe, my_chunks, 1u);
+    } else {
+        write_out_slot(out, t_start, t_ddr, my_chunks * kChunk, 0ull, 0ull, my_chunks, 1u);
+    }
 }
 
 // Step 0c (AIV phase): 16 or 32 AIVs write args.sweep_bytes into int_buf_b_gm via NORMAL_LAST_VICTIM,
