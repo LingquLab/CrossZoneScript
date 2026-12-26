@@ -101,24 +101,30 @@ if rt_path.is_file():
         ll = d.get("level_list") or []
         l1 = None
         for lv in ll:
-            layers_set.add(lv.get("layer"))
-            if lv.get("layer") == 1:
-                l1 = lv.get("super_pod_id") or lv.get("id") or lv.get("group_id") or lv.get("value")
-                if not l1 and isinstance(lv.get("net_addr_list"), list):
-                    l1 = str(lv)
+            layer = lv.get("net_layer") if lv.get("net_layer") is not None else lv.get("layer")
+            layers_set.add(layer)
+            if layer == 1:
+                l1 = lv.get("net_instance_id") or lv.get("super_pod_id") or lv.get("id") or lv.get("group_id") or lv.get("value")
         l1_key = str(l1) if l1 is not None else "unknown"
         l1_groups.setdefault(l1_key, set()).add(rid // 8)
     topo.update({
         "rank_count": len(rl),
         "node_count": len({int(str(d.get("rank_id", -1))) // 8 for d in rl}),
         "layers": sorted(x for x in layers_set if x is not None),
-        "l1_groups": {k[:24]: sorted(v) for k, v in sorted(l1_groups.items())},
-        "sample_ll0": rl[0].get("level_list") if rl else [],
+        "l1_groups": {k: sorted(v) for k, v in sorted(l1_groups.items())},
+        "l0_count": len({lv.get("net_instance_id") for d in rl for lv in (d.get("level_list") or []) if (lv.get("net_layer") if lv.get("net_layer") is not None else lv.get("layer")) == 0}),
     })
-    # Redact any IPv4 inside sample_ll0
-    s_txt = json.dumps(topo["sample_ll0"])
-    s_txt = re.sub(r"\b(?:\d{1,3}\.){3}\d{1,3}\b", "<IP>", s_txt)
-    topo["sample_ll0"] = json.loads(s_txt)
+# Check hrn5 port states/rates on worker-0
+ib_states = {}
+ib_root = Path("/sys/class/infiniband")
+if ib_root.is_dir():
+    for dev in sorted(ib_root.iterdir()):
+        sp = dev / "ports/1/state"
+        rp = dev / "ports/1/rate"
+        st = sp.read_text().strip() if sp.is_file() else ""
+        rt = rp.read_text().strip() if rp.is_file() else ""
+        ib_states[dev.name] = f"{st} | {rt}"
+w0["ib_states"] = ib_states
 w0["topo"] = topo
 
 # Probe ALL workers in VC_WORKER_HOSTS for idle / busy summary / eth0 presence / tilexr_ver
