@@ -25,19 +25,12 @@ def run_sh(cmd, t=20):
     except Exception:
         return ""
 
-verbs_hits = sorted(set(
-    glob.glob("/usr/include/infiniband/verbs.h")
-    + glob.glob("/tmp/**/infiniband/verbs.h", recursive=True)
-    + glob.glob("/home/ma-user/work/**/infiniband/verbs.h", recursive=True)
-    + glob.glob("/home/ma-user/**/verbs-sdk/**/verbs.h", recursive=True)
-))[:12]
-drv_hits = sorted(set(
-    glob.glob("/tmp/*/driver-sdk/include")
-    + glob.glob("/home/ma-user/work/**/driver-sdk/include", recursive=True)
-))[:8]
+verbs_hits = run_sh("find /usr/include /tmp /opt -maxdepth 5 -name 'verbs.h' 2>/dev/null | head -n 12", 10).splitlines()
+drv_hits = run_sh("find /tmp -maxdepth 4 -name 'driver-sdk' -type d 2>/dev/null | head -n 8", 10).splitlines()
+work_hints = run_sh("ls -la /home/ma-user/work 2>/dev/null | head -n 20", 5).splitlines()
 tmp_dirs = sorted(p.name for p in Path("/tmp").iterdir() if p.is_dir() and any(k in p.name for k in ("tilexr", "verbs", "driver", "h30")))[:20] if Path("/tmp").is_dir() else []
-work_dirs = sorted(p.name for p in Path("/home/ma-user/work").iterdir() if p.is_dir())[:20] if Path("/home/ma-user/work").is_dir() else []
-rpm_or_deb = run_sh("ls /home/ma-user/work /tmp 2>/dev/null | grep -iE 'verbs|rdma|ofed|driver|deb|rpm|tar' | head -n 15")
+work_dirs = []
+rpm_or_deb = run_sh("ls /home/ma-user/work /tmp 2>/dev/null | grep -iE 'verbs|rdma|ofed|driver|deb|rpm|tar' | head -n 15", 5)
 py_c = "/home/ma-user/anaconda3/envs/PyTorch-2.10.0/bin/python3.11"
 torch_s = run_sh(f"{py_c} -B -c 'import torch, torch.distributed as d; print(torch.__version__, d.is_gloo_available())' 2>&1") if Path(py_c).is_file() else ""
 smi = run_sh("npu-smi info", 10)
@@ -52,7 +45,8 @@ print(json.dumps({
     "verbs_hits": verbs_hits,
     "drv_hits": drv_hits,
     "tmp_dirs": tmp_dirs,
-    "work_dirs": work_dirs,
+    "work_dirs": work_hints,
+    "ibverbs_libs": run_sh("ls /usr/lib64/*ibverbs* /usr/lib/aarch64-linux-gnu/*ibverbs* 2>/dev/null | head -n 8", 5).splitlines(),
     "pkg_hints": rpm_or_deb.splitlines()[:12],
     "torch": torch_s.splitlines()[-1] if torch_s else "",
     "sfsturbo": Path("/mnt/sfsturbo/tilexr").is_dir(),
