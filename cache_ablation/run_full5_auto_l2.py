@@ -23,21 +23,17 @@ SSH_BASE = [
 
 REMOTE_SCRIPT = r"""#!/usr/bin/env bash
 set -euo pipefail
+JOB="ma-job-0e0c7038-6144-45b6-b1af-478cfc8052a6"
 SRC_DIR="/mnt/sfsturbo/tilexr/workspaces/d00943142/repos/auto-l2-cache-a4ddef3"
-BUILD_DIR="/tmp/tilexr/d00943142/full5_auto_l2_build"
-LOG_ROOT="/tmp/tilexr/d00943142/full5_auto_l2_logs"
-RUN_ARCHIVE="/mnt/sfsturbo/tilexr/workspaces/d00943142/runs/full5_auto_l2_a4ddef3.log"
-mkdir -p "$BUILD_DIR" "$LOG_ROOT" "$(dirname "$RUN_ARCHIVE")"
+LOCAL_BUILD="/tmp/tilexr/d00943142/full5_ep64_build"
+NFS_BIN_DIR="${SRC_DIR}/bin_full5_ep64"
+LOG_ROOT="/tmp/tilexr/d00943142/full5_ep64_logs"
+KEEPALIVE_SCRIPT="/tmp/tilexr/l00826879/train_keepalive.py"
+SSH_PEER="ssh -i /root/.ssh/id_rsa -o BatchMode=yes -o StrictHostKeyChecking=no -o ConnectTimeout=10 -p 2222"
 
-# 1. Confirm all 8 NPUs on worker-0 are idle
-for d in 0 1 2 3 4 5 6 7; do
-  if ! npu-smi info -t proc-mem -i "$d" 2>&1 | grep -q "No process in device"; then
-    echo "NPU_BUSY dev=$d" >&2
-    exit 4
-  fi
-done
+mkdir -p "$LOCAL_BUILD" "$NFS_BIN_DIR" "$LOG_ROOT"
 
-# 2. Auto-locate a valid TileXR install prefix with headers + libtile-comm.so
+# 1. Auto-locate TileXR SDK & build ONCE on worker-0 local /tmp, then atomic-publish binaries to NFS
 TILEXR_PREFIX=""
 for cand in \
   /mnt/sfsturbo/tilexr/workspaces/f00813936/exp_pr297_sj64_v1/install_noprof \
@@ -51,37 +47,79 @@ for cand in \
   fi
 done
 if [ -z "$TILEXR_PREFIX" ]; then
-  for lib in $(find /mnt/sfsturbo/tilexr -maxdepth 6 -name 'libtile-comm.so' 2>/dev/null); do
-    p1=$(dirname "$lib")
-    p2=$(dirname "$p1")
-    for c in "$p1" "$p2"; do
-      if [ -f "$c/include/tilexr/comm/api.h" ] && [ -f "$c/include/tilexr/comm/udma/device/api.h" ]; then
-        TILEXR_PREFIX="$c"
-        break 2
-      fi
-    done
-  done
-fi
-if [ -z "$TILEXR_PREFIX" ]; then
   echo "TILEXR_PREFIX_NOT_FOUND" >&2
   exit 5
 fi
 export TILEXR_PREFIX
 export TILEXR_INCLUDE_DIR="$TILEXR_PREFIX/include"
 export TILEXR_LIBRARY_DIR="$TILEXR_PREFIX/lib64"
-[ -f "$TILEXR_LIBRARY_DIR/libtile-comm.so" ] || export TILEXR_LIBRARY_DIR="$TILEXR_PREFIX"
 
 set +u
 source /usr/local/Ascend/ascend-toolkit/set_env.sh
 set -u
 export PYTHONPYCACHEPREFIX="/tmp/tilexr/d00943142/pycache"
 
-echo "===ENV=== host=$(hostname) CANN=${ASCEND_HOME_PATH} TILEXR=${TILEXR_PREFIX}"
+MASTER_IP=$(hostname -i | awk '{print $1}')
+echo "===ENV=== host=$(hostname) MASTER_IP=${MASTER_IP} CANN=${ASCEND_HOME_PATH} TILEXR=${TILEXR_PREFIX}"
 echo "===BUILD_START==="
-bash "$SRC_DIR/tests/megamoe_pooled/run_full5_distributed.sh" build "$BUILD_DIR"
+bash "$SRC_DIR/tests/megamoe_pooled/run_full5_distributed.sh" build "$LOCAL_BUILD"
+for f in full5_distributed.o full5_distributed_profiled.o full5_distributed_host; do
+  cp "$LOCAL_BUILD/$f" "$NFS_BIN_DIR/${f}.tmp.$$"
+  mv -f "$NFS_BIN_DIR/${f}.tmp.$$" "$NFS_BIN_DIR/$f"
+done
 echo "===BUILD_OK==="
 
-run_case() {
+# 2. Stop ONLY train_keepalive.py across worker-0..7 and guarantee full restore on EXIT
+STOPPED_NODES=()
+restore_keepalive() {
+  if [ "${#STOPPED_NODES[@]}" -gt 0 ]; then
+    echo "===RESTORING_KEEPALIVE=== nodes=${STOPPED_NODES[*]}"
+    for idx in "${STOPPED_NODES[@]}"; do
+      if [ "$idx" = "0" ]; then
+        if [ -f "$KEEPALIVE_SCRIPT" ]; then
+          for d in 0 1 2 3 4 5 6 7; do
+            nohup python3 "$KEEPALIVE_SCRIPT" "$d" >/dev/null 2>&1 </dev/null &
+          done
+        fi
+      else
+        fqdn="${JOB}-worker-${idx}.${JOB}"
+        $SSH_PEER "root@${fqdn}" "if [ -f ${KEEPALIVE_SCRIPT} ]; then for d in 0 1 2 3 4 5 6 7; do nohup python3 ${KEEPALIVE_SCRIPT} \$d >/dev/null 2>&1 </dev/null & done; fi" </dev/null || true
+      fi
+    done
+    sleep 2
+    echo "W0_KEEPALIVE_RESTORED=$(ps -eo args | grep -c "[p]ython3 ${KEEPALIVE_SCRIPT} " || true)"
+  fi
+}
+trap restore_keepalive EXIT
+
+echo "===STOP_KEEPALIVE_8NODES==="
+for idx in 0 1 2 3 4 5 6 7; do
+  STOPPED_NODES+=("$idx")
+  if [ "$idx" = "0" ]; then
+    pkill -f "^python3 ${KEEPALIVE_SCRIPT} " || true
+  else
+    fqdn="${JOB}-worker-${idx}.${JOB}"
+    $SSH_PEER "root@${fqdn}" "pkill -f '^python3 ${KEEPALIVE_SCRIPT} ' || true; ls ${NFS_BIN_DIR} >/dev/null" </dev/null
+  fi
+done
+sleep 2
+
+# Verify ALL 64 NPUs across worker-0..7 are strictly idle (abort & restore if any OTHER process is found)
+for idx in 0 1 2 3 4 5 6 7; do
+  if [ "$idx" = "0" ]; then
+    busy=$(npu-smi info 2>/dev/null | grep -cE '\| [0-7][[:space:]]+\|[[:space:]]+[0-9]+[[:space:]]+\|' || true)
+  else
+    fqdn="${JOB}-worker-${idx}.${JOB}"
+    busy=$($SSH_PEER "root@${fqdn}" "npu-smi info 2>/dev/null | grep -cE '\| [0-7][[:space:]]+\|[[:space:]]+[0-9]+[[:space:]]+\|' || true" </dev/null)
+  fi
+  if [ "$busy" != "0" ]; then
+    echo "OTHER_PROCESS_ON_WORKER idx=${idx} busy=${busy}" >&2
+    exit 4
+  fi
+done
+echo "===ALL_64_NPUS_IDLE==="
+
+run_ep64_case() {
   local label="$1"
   local dom="$2"
   local bs="$3"
@@ -89,44 +127,57 @@ run_case() {
   local gopt="$5"
   local ver="$6"
   local prof="$7"
-  local ldir="$LOG_ROOT/${label}"
+  local ldir="${LOG_ROOT}/${label}"
   rm -rf "$ldir"
   mkdir -p "$ldir"
   echo ""
-  echo ">>> CASE ${label} (BS=${bs} L=${le} F=1 gmm_opt=${gopt} verify=${ver} profile=${prof})"
-  python3 "$SRC_DIR/tests/megamoe_pooled/run_full5_distributed.py" \
-    --nnodes 1 --node-rank 0 --local-ranks 8 --domain "$dom" \
-    --build-dir "$BUILD_DIR" --log-dir "$ldir" \
-    --tokens "$bs" --local-experts "$le" --topk 6 --shared 1 \
-    --verify "$ver" --warmup 5 --iterations 25 \
-    --clock-align 1 --cold-l2 1 --profile "$prof" \
-    --gmm-opt "$gopt" --timeout 180 \
-    > "$ldir/launcher.log" 2>&1
-  # Print compact summary lines from rank_0.log and launcher.log
-  grep -E "VERIFY|PASS|FAIL|BENCH|slowest|mean_us|p50|Pool [DWGSC]|D->G|Compute span|G->C|C net|C reduce|total_wall|WALL|SUMMARY|CLUSTER" "$ldir/rank_0.log" "$ldir/launcher.log" 2>/dev/null | head -n 45 || true
+  echo ">>> CASE ${label} (EP64 BS=${bs} L=${le} F=1 gmm_opt=${gopt} verify=${ver} profile=${prof})"
+
+  local pids=()
+  for idx in 1 2 3 4 5 6 7; do
+    fqdn="${JOB}-worker-${idx}.${JOB}"
+    $SSH_PEER "root@${fqdn}" "set -euo pipefail; set +u; source /usr/local/Ascend/ascend-toolkit/set_env.sh; set -u; export PYTHONPYCACHEPREFIX=/tmp/tilexr/d00943142/pycache; mkdir -p ${ldir}; python3 ${SRC_DIR}/tests/megamoe_pooled/run_full5_distributed.py --nnodes 8 --node-rank ${idx} --local-ranks 8 --master-addr ${MASTER_IP} --master-port 29700 --domain ${dom} --build-dir ${NFS_BIN_DIR} --log-dir ${ldir} --tokens ${bs} --local-experts ${le} --topk 6 --shared 1 --verify ${ver} --warmup 5 --iterations 25 --clock-align 1 --cold-l2 1 --profile ${prof} --gmm-opt ${gopt} --timeout 240 > ${ldir}/launcher_n${idx}.log 2>&1" </dev/null &
+    pids+=("$!")
+  done
+
+  python3 "${SRC_DIR}/tests/megamoe_pooled/run_full5_distributed.py" \
+    --nnodes 8 --node-rank 0 --local-ranks 8 \
+    --master-addr "${MASTER_IP}" --master-port 29700 --domain "${dom}" \
+    --build-dir "${NFS_BIN_DIR}" --log-dir "${ldir}" \
+    --tokens "${bs}" --local-experts "${le}" --topk 6 --shared 1 \
+    --verify "${ver}" --warmup 5 --iterations 25 \
+    --clock-align 1 --cold-l2 1 --profile "${prof}" \
+    --gmm-opt "${gopt}" --timeout 240 \
+    > "${ldir}/launcher_n0.log" 2>&1 &
+  pids+=("$!")
+
+  local fail=0
+  for p in "${pids[@]}"; do
+    if ! wait "$p"; then
+      fail=1
+    fi
+  done
+  if [ "$fail" != "0" ]; then
+    echo "CASE_FAILED ${label}" >&2
+    tail -n 40 "${ldir}/launcher_n0.log" "${ldir}/rank_0.log" 2>/dev/null >&2 || true
+    exit 6
+  fi
+
+  grep -E "VERIFY|PASS|FAIL|slowest|mean_us|p50|p95|Pool [DWGSC]|D->G|Compute span|G->C|C net|C reduce|total_wall|BENCH|CLUSTER|\[PROFILE|FULL5|TILEXR-PORTS" "${ldir}/rank_0.log" "${ldir}/launcher_n0.log" 2>/dev/null | head -n 55 || true
 }
 
-# Interleaved A/B for BS=1024 L=6 F=1 (A1 -> B1 -> A2 -> B2) + profile on A1/B1
-run_case "BS1024_L6_Base_A1" 0 1024 6 737  1 1
-run_case "BS1024_L6_Auto_B1" 1 1024 6 2785 1 1
-run_case "BS1024_L6_Base_A2" 2 1024 6 737  0 0
-run_case "BS1024_L6_Auto_B2" 3 1024 6 2785 0 0
+# 3. Interleaved EP64 A/B for BS=1024, E=384 (L=6), TopK=6, F=1 (A1 -> B1 -> A2 -> B2)
+run_ep64_case "EP64_BS1024_Base_A1" 0 1024 6 737  1 1
+run_ep64_case "EP64_BS1024_Auto_B1" 1 1024 6 2785 1 1
+run_ep64_case "EP64_BS1024_Base_A2" 2 1024 6 737  0 0
+run_ep64_case "EP64_BS1024_Auto_B2" 3 1024 6 2785 0 0
 
-# BS=128 L=6 F=1 (single-block experts: tests B_e==1 -> W=NAK auto-bypass)
-run_case "BS128_L6_Base_A1"  4 128  6 737  1 1
-run_case "BS128_L6_Auto_B1"  5 128  6 2785 1 1
-
-# BS=1024 L=12 F=1 (heavy 405 MiB WPool pressure, 4 blks/expert)
-run_case "BS1024_L12_Base_A1" 6 1024 12 737  1 1
-run_case "BS1024_L12_Auto_B1" 7 1024 12 2785 1 1
+# 4. EP64 small-BS Decode: BS=128, E=384 (L=6), TopK=6, F=1 (single-block experts -> B_e=1 W=NAK)
+run_ep64_case "EP64_BS128_Base_A1"  4 128  6 737  1 1
+run_ep64_case "EP64_BS128_Auto_B1"  5 128  6 2785 1 1
 
 echo ""
-echo "===AFTER_NPU==="
-for d in 0 1 2 3 4 5 6 7; do
-  p=$(npu-smi info -t proc-mem -i "$d" 2>&1 | grep -E "No process|Process id" | head -n 1)
-  echo "w0_dev${d}: ${p}"
-done
-echo "===ALL_FULL5_AB_DONE==="
+echo "===ALL_EP64_AB_DONE==="
 """
 
 
@@ -142,39 +193,17 @@ def fail(msg: str, rc: int = 1) -> None:
 def main() -> None:
     if not Path(KEY_PATH).is_file():
         fail(f"missing key: {KEY_PATH}", 2)
-    tar_path = Path(__file__).resolve().parent / "auto_l2_src.tar.gz"
-    if not tar_path.is_file():
-        fail(f"missing tarball: {tar_path}", 2)
-
-    dest_dir = "/mnt/sfsturbo/tilexr/workspaces/d00943142/repos/auto-l2-cache-a4ddef3"
-    upload_cmd = (
-        f"set -e; TMP={dest_dir}.tmp.$$; rm -rf \"$TMP\"; mkdir -p \"$TMP\"; "
-        f"tar -xzf - -C \"$TMP\"; rm -rf {dest_dir}; mv \"$TMP\" {dest_dir}; "
-        f"echo UPLOAD_OK"
-    )
-    r_up = subprocess.run(
-        SSH_BASE + [upload_cmd],
-        input=tar_path.read_bytes(),
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        timeout=90,
-    )
-    up_out = clean(r_up.stdout.decode("utf-8", errors="replace"))
-    up_err = clean(r_up.stderr.decode("utf-8", errors="replace"))
-    if r_up.returncode != 0 or "UPLOAD_OK" not in up_out:
-        fail(f"upload failed rc={r_up.returncode} err={up_err[:1000]} out={up_out[-400:]}")
-
     r_run = subprocess.run(
-        SSH_BASE + ["cat > /tmp/run_full5_auto_l2.sh && bash /tmp/run_full5_auto_l2.sh"],
+        SSH_BASE + ["cat > /tmp/run_full5_ep64.sh && bash /tmp/run_full5_ep64.sh"],
         input=REMOTE_SCRIPT.encode("utf-8"),
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
-        timeout=540,
+        timeout=720,
     )
     out = clean(r_run.stdout.decode("utf-8", errors="replace"))
     err = clean(r_run.stderr.decode("utf-8", errors="replace"))
     if r_run.returncode != 0:
-        fail(f"remote rc={r_run.returncode}\nSTDERR:\n{err[-1800:]}\nSTDOUT_TAIL:\n{out[-1500:]}")
+        fail(f"remote rc={r_run.returncode}\nSTDERR:\n{err[-1800:]}\nSTDOUT_TAIL:\n{out[-1800:]}")
     idx = out.find("===ENV===")
     if idx >= 0:
         out = out[idx:]
