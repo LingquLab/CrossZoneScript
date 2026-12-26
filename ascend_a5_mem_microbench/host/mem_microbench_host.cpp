@@ -717,6 +717,84 @@ void run_step0p(BenchContext& ctx, int trials) {
     }
 }
 
+void run_step0s(BenchContext& ctx, int trials) {
+    // Part 1: Stride-Associativity Probe (< 2 KiB total data!)
+    // Ring of W nodes separated by exact stride P MiB (all nodes collide in the same L2 set if P is a multiple of set-index period).
+    auto run_stride_way = [&](uint32_t p_mib, uint32_t w_nodes) {
+        const uint64_t p_bytes = static_cast<uint64_t>(p_mib) * 1024ull * 1024ull;
+        const uint32_t p_lines = static_cast<uint32_t>(p_bytes / 64ull);
+        for (uint32_t k = 0u; k < w_nodes; ++k) {
+            const uint32_t nxt_line = ((k + 1u == w_nodes) ? 0u : (k + 1u)) * p_lines;
+            auto* dst = static_cast<uint8_t*>(ctx.d_int_b) + static_cast<uint64_t>(k) * p_bytes;
+            CHECK_ACL(aclrtMemcpy(dst, sizeof(uint32_t), &nxt_line, sizeof(uint32_t), ACL_MEMCPY_HOST_TO_DEVICE));
+        }
+        BenchArgs a = ctx.make_base_args(BenchCaseId::kStep0c_L2CapReadback);
+        a.dut_cores = 32u;
+        a.dut_aux_cores = 1u;  // enable 64-hop ring warmup inside kernel
+        a.sub_mode = 3u;       // asc_load_dev pointer-chasing
+        a.l2_read_mode = 2u;   // skip 32-AIC Pass 1
+        a.iters = 4096u;
+        a.sweep_bytes = 64ull * 1024ull;
+        a.cold_l2 = 1u;
+        const auto ts = ctx.run_trials(a, 1, 5, false);
+        TrialStats out_ts = ts;
+        out_ts.dut_bw_gbps = (ts.dut_p50_us * 1000.0) / 4096.0;  // exact ns/hop
+        out_ts.aux_a_p50 = static_cast<double>(p_mib);
+        out_ts.aux_b_p50 = static_cast<double>(w_nodes);
+        print_csv_row("Step0s_Stride",
+                      "P" + std::to_string(p_mib) + "M_W" + std::to_string(w_nodes),
+                      1u, "Stride_ns_per_hop", 1u, ProbeKind::kNone, 0u, out_ts, 0.0);
+    };
+
+    for (uint32_t w : {16u, 24u, 32u}) run_stride_way(1u, w);
+    for (uint32_t w : {16u, 24u, 32u}) run_stride_way(2u, w);
+    for (uint32_t w : {8u, 12u, 16u, 24u, 32u}) run_stride_way(4u, w);
+    for (uint32_t w : {6u, 8u, 10u, 12u, 14u, 15u, 16u, 17u, 18u, 20u, 24u, 32u}) run_stride_way(8u, w);
+    for (uint32_t w : {4u, 5u, 6u, 7u, 8u, 9u, 10u, 12u, 14u, 16u}) run_stride_way(16u, w);
+    for (uint32_t w : {4u, 6u, 7u, 8u}) run_stride_way(32u, w);
+
+    // Part 2: Fine 2-MiB boundary sweep (92..104 MiB)
+    for (uint32_t mib : {92u, 94u, 96u, 98u, 100u, 102u, 104u}) {
+        BenchArgs a = ctx.make_base_args(BenchCaseId::kStep0c_L2CapReadback);
+        a.dut_cores = 32u;
+        a.sub_mode = 1u;
+        a.l2_read_mode = 0u;
+        a.sweep_bytes = static_cast<uint64_t>(mib) * 1024ull * 1024ull;
+        a.cold_l2 = 1u;
+        const auto ts = ctx.run_trials(a, 1, trials, true);
+        print_csv_row("Step0s_Fine", "clean_read_" + std::to_string(mib) + "MiB",
+                      32u, "Contig_32AIC", 1u, ProbeKind::kNone, 0u, ts, 0.0);
+    }
+
+    // Part 3: Base-Address +8 MiB Shift on contig_104MiB (verify slow cores follow physical address mod 16 MiB)
+    for (uint32_t off_mib : {0u, 8u}) {
+        BenchArgs a = ctx.make_base_args(BenchCaseId::kStep0c_L2CapReadback);
+        a.dut_cores = 32u;
+        a.sub_mode = 1u;
+        a.l2_read_mode = 0u;
+        a.sweep_bytes = 104ull * 1024ull * 1024ull;
+        a.int_buf_b_gm = reinterpret_cast<uintptr_t>(ctx.d_int_b) + static_cast<uint64_t>(off_mib) * 1024ull * 1024ull;
+        a.cold_l2 = 1u;
+        const auto ts = ctx.run_trials(a, 1, trials, true);
+        print_csv_row("Step0s_Offset", "contig_104MiB_off" + std::to_string(off_mib) + "M",
+                      32u, "Contig_32AIC", 1u, ProbeKind::kNone, 0u, ts, 0.0);
+        if (off_mib == 8u) {
+            for (uint32_t c = 0u; c < 32u; ++c) {
+                TrialStats cs{};
+                cs.dut_bytes_total = ctx.last_aic[c].bytes_moved;
+                cs.dut_p50_us = static_cast<double>(ctx.last_aic[c].dur_cycles) / kCyclesPerUs;
+                cs.dut_p95_us = cs.dut_p50_us;
+                cs.dut_max_us = cs.dut_p50_us;
+                cs.dut_bw_gbps = (cs.dut_p50_us > 0.0)
+                    ? (static_cast<double>(cs.dut_bytes_total) / 1e9) / (cs.dut_p50_us / 1e6) : 0.0;
+                cs.aux_b_p50 = static_cast<double>(c);
+                print_csv_row("Step0s_Off8Core", "c" + std::to_string(c) + "_off8M_104MiB",
+                              1u, "AIC_PerCore", 1u, ProbeKind::kNone, 0u, cs, 0.0);
+            }
+        }
+    }
+}
+
 void run_step1(BenchContext& ctx, int trials) {
     const uint32_t n_list[] = {1u, 2u, 4u, 8u, 12u, 16u, 22u, 32u};
     const uint32_t same_list[] = {1u, 0u};
@@ -1400,6 +1478,7 @@ int main(int argc, char** argv) {
     if (step == "0w")                  run_step0w(ctx, trials);
     if (step == "0x")                  run_step0x(ctx, trials);
     if (step == "0p")                  run_step0p(ctx, trials);
+    if (step == "0s")                  run_step0s(ctx, trials);
     if (step == "all" || step == "1")  run_step1(ctx, trials);
     if (step == "all" || step == "2")  run_step2(ctx, trials);
     if (step == "all" || step == "3")  run_step3(ctx, trials);

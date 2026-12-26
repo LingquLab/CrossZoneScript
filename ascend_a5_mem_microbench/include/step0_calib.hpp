@@ -127,6 +127,12 @@ __aicore__ inline void run_step0c_l2_readback_aiv(const BenchArgs& args, uint32_
 
         const uint32_t steps = (args.iters >= 64u) ? args.iters : 4096u;
         uint32_t idx = 0u;
+        if (args.dut_aux_cores == 1u) {
+            // Warm up tiny stride ring before timed pointer-chasing
+            for (uint32_t w = 0u; w < 64u; ++w) {
+                idx = load32(base + static_cast<uint64_t>(idx) * 16ull);
+            }
+        }
         const uint64_t t_start = now_cycle();
         if (args.sub_mode == 3u) {
             for (uint32_t i = 0u; i < steps; ++i) {
