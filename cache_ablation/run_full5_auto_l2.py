@@ -25,18 +25,13 @@ REMOTE_SCRIPT = r"""#!/usr/bin/env bash
 set -euo pipefail
 JOB="ma-job-0e0c7038-6144-45b6-b1af-478cfc8052a6"
 SRC_DIR="/mnt/sfsturbo/tilexr/workspaces/d00943142/repos/auto-l2-cache-a4ddef3"
-LOCAL_BUILD="/tmp/tilexr/d00943142/full5_ep64_build_v2"
 NFS_BIN_DIR="${SRC_DIR}/bin_full5_ep64_v2"
 LOG_ROOT="/tmp/tilexr/d00943142/full5_ep64_logs_v2"
 KEEPALIVE_SCRIPT="/tmp/tilexr/l00826879/train_keepalive.py"
 SSH_PEER="ssh -i /root/.ssh/id_rsa -o BatchMode=yes -o StrictHostKeyChecking=no -o ConnectTimeout=10 -p 2222"
 
-mkdir -p "$LOCAL_BUILD" "$NFS_BIN_DIR" "$LOG_ROOT"
-
-TILEXR_PREFIX="/mnt/sfsturbo/tilexr/workspaces/f00813936/exp_pr297_sj64_v1/install_noprof"
-export TILEXR_PREFIX
-export TILEXR_INCLUDE_DIR="$TILEXR_PREFIX/include"
-export TILEXR_LIBRARY_DIR="$TILEXR_PREFIX/lib64"
+test -x "${NFS_BIN_DIR}/full5_distributed_host"
+mkdir -p "$LOG_ROOT"
 
 set +u
 source /usr/local/Ascend/ascend-toolkit/set_env.sh
@@ -44,14 +39,35 @@ set -u
 export PYTHONPYCACHEPREFIX="/tmp/tilexr/d00943142/pycache"
 
 MASTER_IP=$(hostname -i | awk '{print $1}')
-echo "===ENV=== host=$(hostname) MASTER_IP=${MASTER_IP} CANN=${ASCEND_HOME_PATH}"
-echo "===BUILD_START==="
-bash "$SRC_DIR/tests/megamoe_pooled/run_full5_distributed.sh" build "$LOCAL_BUILD"
-for f in full5_distributed.o full5_distributed_profiled.o full5_distributed_host; do
-  cp "$LOCAL_BUILD/$f" "$NFS_BIN_DIR/${f}.tmp.$$"
-  mv -f "$NFS_BIN_DIR/${f}.tmp.$$" "$NFS_BIN_DIR/$f"
+echo "===ENV=== host=$(hostname) MASTER_IP=${MASTER_IP} BIN=${NFS_BIN_DIR}"
+
+# 1. Wait politely (up to 240s) for any non-keepalive NPU process on worker-0..7 to finish
+waited=0
+while true; do
+  other=0
+  for idx in 0 1 2 3 4 5 6 7; do
+    if [ "$idx" = "0" ]; then
+      cnt=$(npu-smi info 2>/dev/null | grep -E '\| [0-7][[:space:]]+\|[[:space:]]+[0-9]+[[:space:]]+\|' | grep -cvE '\| python3[[:space:]]+\| 352' || true)
+    else
+      fqdn="${JOB}-worker-${idx}.${JOB}"
+      cnt=$($SSH_PEER "root@${fqdn}" "npu-smi info 2>/dev/null | grep -E '\| [0-7][[:space:]]+\|[[:space:]]+[0-9]+[[:space:]]+\|' | grep -cvE '\| python3[[:space:]]+\| 352' || true" </dev/null)
+    fi
+    if [ "$cnt" != "0" ]; then
+      other=$((other + cnt))
+      break
+    fi
+  done
+  if [ "$other" = "0" ]; then
+    echo "===NO_OTHER_WORKLOAD=== waited=${waited}s"
+    break
+  fi
+  if [ "$waited" -ge 240 ]; then
+    echo "TIMED_OUT_WAITING_FOR_OTHER_WORKLOAD other=${other}" >&2
+    exit 4
+  fi
+  sleep 15
+  waited=$((waited + 15))
 done
-echo "===BUILD_OK==="
 
 STOPPED_NODES=()
 restore_keepalive() {
@@ -75,6 +91,7 @@ restore_keepalive() {
 }
 trap restore_keepalive EXIT
 
+# 2. Stop ONLY train_keepalive.py across worker-0..7
 for idx in 0 1 2 3 4 5 6 7; do
   STOPPED_NODES+=("$idx")
   if [ "$idx" = "0" ]; then
@@ -84,8 +101,9 @@ for idx in 0 1 2 3 4 5 6 7; do
     $SSH_PEER "root@${fqdn}" "pkill -f '^python3 ${KEEPALIVE_SCRIPT} ' || true; ls ${NFS_BIN_DIR} >/dev/null" </dev/null
   fi
 done
-sleep 2
+sleep 3
 
+# Strictly verify 0 processes across all 64 NPUs before launch
 for idx in 0 1 2 3 4 5 6 7; do
   if [ "$idx" = "0" ]; then
     busy=$(npu-smi info 2>/dev/null | grep -cE '\| [0-7][[:space:]]+\|[[:space:]]+[0-9]+[[:space:]]+\|' || true)
@@ -149,10 +167,6 @@ run_ep64_case() {
   fi
 }
 
-# Interleaved EP64 BS=1024 L=6 F=1 balanced:
-#   737  = Baseline (WP=FV, Z=FV, dyn=0)
-#   2785 = Auto_v2  (WP=FV paced-aware, Z=NAC, dyn=1)
-#   6881 = Auto_v3  (WP=FV paced-aware, Z=FV,  dyn=1)
 run_ep64_case "R1_Base_737"     0 737  1 1
 run_ep64_case "R1_AutoV2_2785"  1 2785 1 1
 run_ep64_case "R1_AutoV3_6881"  2 6881 1 1
@@ -177,23 +191,8 @@ def fail(msg: str, rc: int = 1) -> None:
 def main() -> None:
     if not Path(KEY_PATH).is_file():
         fail(f"missing key: {KEY_PATH}", 2)
-    ov_path = Path(__file__).resolve().parent / "auto_l2_v2_ov.tar.gz"
-    if not ov_path.is_file():
-        fail(f"missing overlay: {ov_path}", 2)
-
-    dest_dir = "/mnt/sfsturbo/tilexr/workspaces/d00943142/repos/auto-l2-cache-a4ddef3"
-    r_up = subprocess.run(
-        SSH_BASE + [f"set -e; test -d {dest_dir}; tar -xzf - -C {dest_dir}; echo OV_OK"],
-        input=ov_path.read_bytes(),
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        timeout=60,
-    )
-    if r_up.returncode != 0 or b"OV_OK" not in r_up.stdout:
-        fail(f"overlay upload failed rc={r_up.returncode} err={r_up.stderr.decode('utf-8','replace')[:600]}")
-
     r_run = subprocess.run(
-        SSH_BASE + ["cat > /tmp/run_full5_ep64_v2.sh && bash /tmp/run_full5_ep64_v2.sh"],
+        SSH_BASE + ["cat > /tmp/run_full5_ep64_v2_wait.sh && bash /tmp/run_full5_ep64_v2_wait.sh"],
         input=REMOTE_SCRIPT.encode("utf-8"),
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
