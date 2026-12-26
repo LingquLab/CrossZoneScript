@@ -109,7 +109,68 @@ __aicore__ inline void run_step0b_l2_cap_sweep(const BenchArgs& args, uint32_t a
 // then release all 32 AICs to read back the ENTIRE written region at ~4+ TB/s L2 vs ~2.5 TB/s HBM.
 // When args.sub_mode == 1u (pure clean-read L2 total capacity test, ZERO dirty lines), AIVs exit immediately.
 __aicore__ inline void run_step0c_l2_readback_aiv(const BenchArgs& args, uint32_t aiv_idx) {
-    if (args.sub_mode == 1u) return;
+    if (args.sub_mode == 1u || args.sub_mode == 2u) return;
+
+    // sub_mode == 3u (asc_load_dev) or 4u (cached scalar load):
+    // Single-core dependent pointer-chasing after 32-AIC Pass 1 L2 warming.
+    if (args.sub_mode == 3u || args.sub_mode == 4u) {
+        if (aiv_idx != 0u) return;
+        auto* ctrl = reinterpret_cast<__gm__ BenchSyncCtrl*>(static_cast<uintptr_t>(args.sync_ctrl_gm));
+        auto* out_base = reinterpret_cast<__gm__ WorkerOutSlot*>(static_cast<uintptr_t>(args.aiv_out_gm));
+        auto* base = reinterpret_cast<__gm__ const uint32_t*>(static_cast<uintptr_t>(args.int_buf_b_gm));
+
+        uint64_t t_go = 0ull;
+        while ((t_go = load64(&ctrl->t_consumer_go_cycle)) == 0ull) {
+            spin_cycles(32u);
+        }
+        while (now_cycle() < t_go) {}
+
+        const uint32_t steps = (args.iters >= 64u) ? args.iters : 4096u;
+        uint32_t idx = 0u;
+        const uint64_t t_start = now_cycle();
+        if (args.sub_mode == 3u) {
+            for (uint32_t i = 0u; i < steps; ++i) {
+                idx = load32(base + static_cast<uint64_t>(idx) * 16ull);
+            }
+        } else {
+            for (uint32_t i = 0u; i < steps; ++i) {
+                idx = base[static_cast<uint64_t>(idx) * 16ull];
+            }
+        }
+        const uint64_t t_end = now_cycle();
+
+        // Per-hop latency histogram (1024 hops -> 8 buckets)
+        uint64_t hist[8] = {0ull, 0ull, 0ull, 0ull, 0ull, 0ull, 0ull, 0ull};
+        uint64_t min_dt = ~0ull;
+        uint64_t max_dt = 0ull;
+        for (uint32_t i = 0u; i < 1024u; ++i) {
+            const uint64_t h0 = now_cycle();
+            if (args.sub_mode == 3u) {
+                idx = load32(base + static_cast<uint64_t>(idx) * 16ull);
+            } else {
+                idx = base[static_cast<uint64_t>(idx) * 16ull];
+            }
+            const uint64_t dt = now_cycle() - h0;
+            if (dt < min_dt) min_dt = dt;
+            if (dt > max_dt) max_dt = dt;
+            uint32_t b = 7u;
+            if (dt < 100ull) b = 0u;
+            else if (dt < 150ull) b = 1u;
+            else if (dt < 200ull) b = 2u;
+            else if (dt < 250ull) b = 3u;
+            else if (dt < 300ull) b = 4u;
+            else if (dt < 400ull) b = 5u;
+            else if (dt < 600ull) b = 6u;
+            hist[b] += 1ull;
+        }
+        for (uint32_t b = 0u; b < 8u; ++b) {
+            write_out_slot(out_base + 1u + b, 0ull, 0ull, hist[b], 0ull, 0ull, 0ull, 9u);
+        }
+        write_out_slot(out_base + 0u, t_start, t_end, static_cast<uint64_t>(steps) * 64ull,
+                       min_dt, max_dt, static_cast<uint64_t>(idx), 1u);
+        return;
+    }
+
     const uint32_t n_prod = (args.dut_aux_cores >= 1u) ? args.dut_aux_cores : 16u;
     if (aiv_idx >= n_prod) return;
 
@@ -202,7 +263,7 @@ __aicore__ inline void run_step0c_l2_readback_aic(const BenchArgs& args, uint32_
     const uint64_t my_tiles = (total_tiles + n_aic - 1ull - aic_idx) / n_aic;
     const asc_load_l2_cache_mode ld_mode = decode_load_mode(args.l2_read_mode);
     const uint64_t base_src = args.int_buf_b_gm;
-    const bool contig_slice = (args.sub_mode == 1u);
+    const bool contig_slice = (args.sub_mode == 1u || args.sub_mode >= 3u);
     const uint64_t slice_base = static_cast<uint64_t>(aic_idx) * (total_tiles / n_aic);
 
     auto run_read_pass = [&](asc_load_l2_cache_mode mode) __aicore__ -> uint64_t {
@@ -236,7 +297,7 @@ __aicore__ inline void run_step0c_l2_readback_aic(const BenchArgs& args, uint32_
     };
 
     uint64_t pass1_dur = 0ull;
-    if (args.sub_mode == 1u) {
+    if (args.sub_mode >= 1u) {
         // Pure clean-read mode: Pass 1 warms 0..sweep_bytes into L2 with ZERO dirty lines
         (void)dut_sync_start(ctrl, n_aic, 0u, 15000ull);
         if (args.l2_read_mode != 2u) {
@@ -247,6 +308,7 @@ __aicore__ inline void run_step0c_l2_readback_aic(const BenchArgs& args, uint32_
             store64(&ctrl->t_consumer_go_cycle, now_cycle() + 4000ull);
             dsb_ddr();
         }
+        if (args.sub_mode >= 3u) return;
     }
 
     uint64_t t_go = 0ull;

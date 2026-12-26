@@ -91,6 +91,8 @@ struct BenchContext {
     void* d_int_a = nullptr;     // 256 MiB (Probe A & L2 flush)
     void* d_int_b = nullptr;     // 128 MiB (Probe B / Probe D / Step 0b / Step 0c)
     void* d_int_hot = nullptr;   // 32 MiB  (Probe C hot L2 & 32-AIC Pool G 24 MiB W_sh1)
+    std::vector<WorkerOutSlot> last_aiv;
+    std::vector<WorkerOutSlot> last_aic;
 
     static constexpr uint64_t kIntBufBytes = 256ull * 1024ull * 1024ull;
     static constexpr uint64_t kFlushBytes = 256ull * 1024ull * 1024ull;
@@ -226,6 +228,8 @@ struct BenchContext {
                                   kMaxAIVCores * sizeof(WorkerOutSlot), ACL_MEMCPY_DEVICE_TO_HOST));
             CHECK_ACL(aclrtMemcpy(h_aic.data(), kMaxAICores * sizeof(WorkerOutSlot), d_aic_out,
                                   kMaxAICores * sizeof(WorkerOutSlot), ACL_MEMCPY_DEVICE_TO_HOST));
+            last_aiv = h_aiv;
+            last_aic = h_aic;
 
             uint64_t min_start = ~0ull, max_end = 0ull;
             uint64_t min_dur = ~0ull, max_dur = 0ull;
@@ -601,6 +605,115 @@ void run_step0x(BenchContext& ctx, int trials) {
         const auto ts = ctx.run_trials(a, 1, trials, false);
         print_csv_row("Step0x", "pure_w32_hbm_" + std::to_string(mib) + "MiB", 32u,
                       "32AIV_Sub0_NotAlloc", 1u, ProbeKind::kNone, 0u, ts, 0.0);
+    }
+}
+
+void run_step0p(BenchContext& ctx, int trials) {
+    // Part 1: Per-Core 32-AIC profile (Contiguous vs Interleaved) at 96 / 104 / 128 / 136 MiB
+    const uint32_t prof_mibs[] = {96u, 104u, 128u, 136u};
+    for (uint32_t sm : {1u, 2u}) {
+        const std::string tag = (sm == 1u) ? "Contig_32AIC" : "Interleave_32AIC";
+        for (uint32_t mib : prof_mibs) {
+            BenchArgs a = ctx.make_base_args(BenchCaseId::kStep0c_L2CapReadback);
+            a.dut_cores = 32u;
+            a.sub_mode = sm;
+            a.l2_read_mode = 0u;
+            a.sweep_bytes = static_cast<uint64_t>(mib) * 1024ull * 1024ull;
+            a.cold_l2 = 1u;
+            const auto ts = ctx.run_trials(a, 1, trials, true);
+
+            double h0_sum = 0.0, h1_sum = 0.0;
+            for (uint32_t c = 0u; c < 16u; ++c) h0_sum += static_cast<double>(ctx.last_aic[c].dur_cycles) / kCyclesPerUs;
+            for (uint32_t c = 16u; c < 32u; ++c) h1_sum += static_cast<double>(ctx.last_aic[c].dur_cycles) / kCyclesPerUs;
+            TrialStats ts_out = ts;
+            ts_out.aux_a_p50 = h0_sum / 16.0;
+            ts_out.aux_b_p50 = h1_sum / 16.0;
+            print_csv_row("Step0p_Slice",
+                          std::string(sm == 1u ? "contig_" : "interl_") + std::to_string(mib) + "MiB",
+                          32u, tag, 1u, ProbeKind::kNone, 0u, ts_out, 0.0);
+
+            if (sm == 1u && (mib == 104u || mib == 136u)) {
+                for (uint32_t c = 0u; c < 32u; ++c) {
+                    TrialStats cs{};
+                    cs.dut_bytes_total = ctx.last_aic[c].bytes_moved;
+                    cs.dut_p50_us = static_cast<double>(ctx.last_aic[c].dur_cycles) / kCyclesPerUs;
+                    cs.dut_p95_us = cs.dut_p50_us;
+                    cs.dut_max_us = cs.dut_p50_us;
+                    cs.dut_bw_gbps = (cs.dut_p50_us > 0.0)
+                        ? (static_cast<double>(cs.dut_bytes_total) / 1e9) / (cs.dut_p50_us / 1e6) : 0.0;
+                    cs.aux_a_p50 = static_cast<double>(ctx.last_aic[c].aux_cycles_a) / kCyclesPerUs;
+                    cs.aux_b_p50 = static_cast<double>(c);
+                    print_csv_row("Step0p_Core",
+                                  "c" + std::to_string(c) + "_contig_" + std::to_string(mib) + "MiB",
+                                  1u, "AIC_PerCore", 1u, ProbeKind::kNone, 0u, cs, 0.0);
+                }
+            }
+        }
+    }
+
+    // Part 2: Single-core dependent pointer-chasing (64 B random Sattolo cycle)
+    constexpr uint64_t kMaxBytes = 256ull * 1024ull * 1024ull;
+    std::vector<uint32_t> h_buf(kMaxBytes / sizeof(uint32_t), 0u);
+    std::vector<uint32_t> perm;
+
+    auto seed_chase = [&](uint32_t mib) {
+        const uint32_t n_lines = static_cast<uint32_t>((static_cast<uint64_t>(mib) * 1024ull * 1024ull) / 64ull);
+        perm.resize(n_lines);
+        for (uint32_t i = 0u; i < n_lines; ++i) perm[i] = i;
+        uint64_t rng = 0x9e3779b97f4a7c15ull ^ static_cast<uint64_t>(mib);
+        for (uint32_t i = n_lines - 1u; i > 0u; --i) {
+            rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17;
+            const uint32_t j = static_cast<uint32_t>(rng % i);
+            std::swap(perm[i], perm[j]);
+        }
+        for (uint32_t k = 0u; k < n_lines; ++k) {
+            const uint32_t cur = perm[k];
+            const uint32_t nxt = perm[(k + 1u == n_lines) ? 0u : (k + 1u)];
+            h_buf[static_cast<uint64_t>(cur) * 16ull] = nxt;
+        }
+        const uint64_t bytes = static_cast<uint64_t>(mib) * 1024ull * 1024ull;
+        CHECK_ACL(aclrtMemcpy(ctx.d_int_b, bytes, h_buf.data(), bytes, ACL_MEMCPY_HOST_TO_DEVICE));
+    };
+
+    auto run_chase_case = [&](const std::string& name, uint32_t mib, uint32_t sm, uint32_t ld_mode) {
+        BenchArgs a = ctx.make_base_args(BenchCaseId::kStep0c_L2CapReadback);
+        a.dut_cores = 32u;
+        a.sub_mode = sm;
+        a.l2_read_mode = ld_mode;
+        a.iters = 4096u;
+        a.sweep_bytes = static_cast<uint64_t>(mib) * 1024ull * 1024ull;
+        a.cold_l2 = 1u;
+        const auto ts = ctx.run_trials(a, 1, 5, false);
+
+        char hstr[128];
+        std::snprintf(hstr, sizeof(hstr), "%s_H:%llu/%llu/%llu/%llu/%llu/%llu/%llu/%llu",
+                      (sm == 3u) ? "dev" : "cad",
+                      static_cast<unsigned long long>(ctx.last_aiv[1].bytes_moved),
+                      static_cast<unsigned long long>(ctx.last_aiv[2].bytes_moved),
+                      static_cast<unsigned long long>(ctx.last_aiv[3].bytes_moved),
+                      static_cast<unsigned long long>(ctx.last_aiv[4].bytes_moved),
+                      static_cast<unsigned long long>(ctx.last_aiv[5].bytes_moved),
+                      static_cast<unsigned long long>(ctx.last_aiv[6].bytes_moved),
+                      static_cast<unsigned long long>(ctx.last_aiv[7].bytes_moved),
+                      static_cast<unsigned long long>(ctx.last_aiv[8].bytes_moved));
+        TrialStats out_ts = ts;
+        out_ts.dut_bw_gbps = (ts.dut_p50_us * 1000.0) / 4096.0;
+        out_ts.aux_a_p50 = static_cast<double>(ctx.last_aiv[0].aux_cycles_a);
+        out_ts.aux_b_p50 = static_cast<double>(ctx.last_aiv[0].aux_cycles_b);
+        print_csv_row("Step0p_PChase", name, 1u, hstr, 1u, ProbeKind::kNone, 0u, out_ts, 0.0);
+    };
+
+    const uint32_t chase_mibs[] = {4u, 16u, 64u, 80u, 96u, 104u, 112u, 128u, 136u, 160u, 256u};
+    for (uint32_t mib : chase_mibs) {
+        seed_chase(mib);
+        if (mib == 4u) {
+            run_chase_case("pchase_dev_4MiB_COLD_HBM", 4u, 3u, 2u);
+            run_chase_case("pchase_cad_4MiB_COLD_HBM", 4u, 4u, 2u);
+        }
+        run_chase_case("pchase_dev_" + std::to_string(mib) + "MiB", mib, 3u, 0u);
+        if (mib == 4u || mib == 64u || mib == 96u || mib == 104u || mib == 128u || mib == 136u || mib == 256u) {
+            run_chase_case("pchase_cad_" + std::to_string(mib) + "MiB", mib, 4u, 0u);
+        }
     }
 }
 
@@ -1286,6 +1399,7 @@ int main(int argc, char** argv) {
     if (step == "0c")                  run_step0c(ctx, trials);
     if (step == "0w")                  run_step0w(ctx, trials);
     if (step == "0x")                  run_step0x(ctx, trials);
+    if (step == "0p")                  run_step0p(ctx, trials);
     if (step == "all" || step == "1")  run_step1(ctx, trials);
     if (step == "all" || step == "2")  run_step2(ctx, trials);
     if (step == "all" || step == "3")  run_step3(ctx, trials);
