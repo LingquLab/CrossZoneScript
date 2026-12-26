@@ -795,6 +795,53 @@ void run_step0s(BenchContext& ctx, int trials) {
     }
 }
 
+void run_step0u(BenchContext& ctx, int trials) {
+    // Test A: Decouple Total Volume vs 16 MiB Boundary!
+    // Pack G x 8 MiB strictly onto [0, 8 MiB) of consecutive 16 MiB boundaries (G = 6..16 -> 48..128 MiB total)
+    // vs contiguous same total volume!
+    const uint32_t g_list[] = {6u, 7u, 8u, 9u, 10u, 12u, 14u, 16u};
+    for (uint32_t g : g_list) {
+        const uint32_t mib = g * 8u;
+        for (uint32_t sm : {1u, 5u}) {
+            BenchArgs a = ctx.make_base_args(BenchCaseId::kStep0c_L2CapReadback);
+            a.dut_cores = 32u;
+            a.sub_mode = sm;
+            a.l2_read_mode = 0u;
+            a.sweep_bytes = static_cast<uint64_t>(mib) * 1024ull * 1024ull;
+            a.cold_l2 = 1u;
+            const auto ts = ctx.run_trials(a, 1, trials, true);
+            print_csv_row("Step0u_VolVs16M",
+                          std::string(sm == 1u ? "contig_" : "pack16M_") + std::to_string(mib) + "MiB_G" + std::to_string(g),
+                          32u, (sm == 1u) ? "Contig_Full" : "Pack_8M_per_16M",
+                          1u, ProbeKind::kNone, 0u, ts, 0.0);
+        }
+    }
+
+    // Test B: Unequal per-core load (3:1 split: c0..15 read 1.5x avg, c16..31 read 0.5x avg)
+    // AuxA = heavy-half (c0..15) avg us, AuxB = light-half (c16..31) avg us
+    for (uint32_t mib : {64u, 96u, 104u, 144u}) {
+        for (uint32_t sm : {1u, 6u}) {
+            BenchArgs a = ctx.make_base_args(BenchCaseId::kStep0c_L2CapReadback);
+            a.dut_cores = 32u;
+            a.sub_mode = sm;
+            a.l2_read_mode = 0u;
+            a.sweep_bytes = static_cast<uint64_t>(mib) * 1024ull * 1024ull;
+            a.cold_l2 = 1u;
+            const auto ts = ctx.run_trials(a, 1, trials, true);
+            double h0 = 0.0, h1 = 0.0;
+            for (uint32_t c = 0u; c < 16u; ++c) h0 += static_cast<double>(ctx.last_aic[c].dur_cycles) / kCyclesPerUs;
+            for (uint32_t c = 16u; c < 32u; ++c) h1 += static_cast<double>(ctx.last_aic[c].dur_cycles) / kCyclesPerUs;
+            TrialStats out_ts = ts;
+            out_ts.aux_a_p50 = h0 / 16.0;
+            out_ts.aux_b_p50 = h1 / 16.0;
+            print_csv_row("Step0u_Unequal",
+                          std::string(sm == 1u ? "eq_" : "uneq3to1_") + std::to_string(mib) + "MiB",
+                          32u, (sm == 1u) ? "Equal_1to1" : "Unequal_3to1",
+                          1u, ProbeKind::kNone, 0u, out_ts, 0.0);
+        }
+    }
+}
+
 void run_step1(BenchContext& ctx, int trials) {
     const uint32_t n_list[] = {1u, 2u, 4u, 8u, 12u, 16u, 22u, 32u};
     const uint32_t same_list[] = {1u, 0u};
@@ -1479,6 +1526,7 @@ int main(int argc, char** argv) {
     if (step == "0x")                  run_step0x(ctx, trials);
     if (step == "0p")                  run_step0p(ctx, trials);
     if (step == "0s")                  run_step0s(ctx, trials);
+    if (step == "0u")                  run_step0u(ctx, trials);
     if (step == "all" || step == "1")  run_step1(ctx, trials);
     if (step == "all" || step == "2")  run_step2(ctx, trials);
     if (step == "all" || step == "3")  run_step3(ctx, trials);
