@@ -890,6 +890,28 @@ void run_step0g(BenchContext& ctx, int trials) {
     }
 }
 
+void run_step0h(BenchContext& ctx, int trials) {
+    // Single-core c0 half-chip period probe: pack G x 4 MiB at stride 8 MiB vs 16 MiB
+    // Distinguishes (8 MiB x 8-way = 64 MiB, 6-way=48M) vs (16 MiB x 4-way = 64 MiB, 3-way=48M)
+    for (uint32_t stride_m : {8u, 16u}) {
+        const uint32_t g_list[] = {3u, 4u, 5u, 6u, 7u, 8u, 9u};
+        for (uint32_t g : g_list) {
+            BenchArgs a = ctx.make_base_args(BenchCaseId::kStep0c_L2CapReadback);
+            a.dut_cores = 1u;
+            a.sub_mode = 9u;
+            a.delay_us = stride_m;
+            a.l2_read_mode = 0u;
+            a.sweep_bytes = static_cast<uint64_t>(g * 4u) * 1024ull * 1024ull;
+            a.cold_l2 = 1u;
+            const auto ts = ctx.run_trials(a, 1, trials, true);
+            print_csv_row("Step0h_1AIC_Stride",
+                          "c0_S" + std::to_string(stride_m) + "M_G" + std::to_string(g) + "_" + std::to_string(g * 4u) + "MiB",
+                          1u, "1AIC_Pack4M_per_" + std::to_string(stride_m) + "M",
+                          1u, ProbeKind::kNone, 0u, ts, 0.0);
+        }
+    }
+}
+
 void run_step1(BenchContext& ctx, int trials) {
     const uint32_t n_list[] = {1u, 2u, 4u, 8u, 12u, 16u, 22u, 32u};
     const uint32_t same_list[] = {1u, 0u};
@@ -1576,6 +1598,7 @@ int main(int argc, char** argv) {
     if (step == "0s")                  run_step0s(ctx, trials);
     if (step == "0u")                  run_step0u(ctx, trials);
     if (step == "0g")                  run_step0g(ctx, trials);
+    if (step == "0h")                  run_step0h(ctx, trials);
     if (step == "all" || step == "1")  run_step1(ctx, trials);
     if (step == "all" || step == "2")  run_step2(ctx, trials);
     if (step == "all" || step == "3")  run_step3(ctx, trials);

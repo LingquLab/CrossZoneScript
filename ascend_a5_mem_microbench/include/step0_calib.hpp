@@ -307,6 +307,12 @@ __aicore__ inline void run_step0c_l2_readback_aic(const BenchArgs& args, uint32_
                 const uint64_t grp = g_tile >> 8u;
                 const uint64_t in_grp = g_tile & 255ull;
                 byte_off = grp * (16ull * 1024ull * 1024ull) + in_grp * kTileBytes;
+            } else if (args.sub_mode == 9u) {
+                // Pack every 4 MiB (128 tiles) at stride = args.delay_us MiB (8 or 16 MiB)
+                const uint64_t grp = g_tile >> 7u;
+                const uint64_t in_grp = g_tile & 127ull;
+                const uint64_t stride_b = static_cast<uint64_t>(args.delay_us) * 1024ull * 1024ull;
+                byte_off = grp * stride_b + in_grp * kTileBytes;
             }
             wait<PIPE_S, PIPE_MTE2>(ev_free, st);
             copy_gm_to_l1(
