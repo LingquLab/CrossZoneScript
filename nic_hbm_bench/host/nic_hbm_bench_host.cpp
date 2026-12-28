@@ -564,6 +564,19 @@ void verify_data_integrity(Runtime& rt, uint64_t& trial_seq) {
     const auto all_bad = rt.gather(bad);
     uint64_t total_bad = 0ull;
     for (auto b : all_bad) total_bad += b;
+    if (total_bad != 0ull && rt.opt.rank() == 0u) {
+        std::fprintf(stderr,
+                     "[VERIFY-DIAG rank=0 partner=%u] tx_pat=0x%02x exp_pat=0x%02x "
+                     "h_rx[0]=0x%02x h_rx[64K]=0x%02x h_rx[256K]=0x%02x h_rx[512K]=0x%02x h_rx[end]=0x%02x "
+                     "local_bad=%llu total_bad=%llu nic_us=%.2f bw=%.2f\n",
+                     rt.partner_rank, static_cast<unsigned>(tx_pat), static_cast<unsigned>(exp_pat),
+                     static_cast<unsigned>(h_rx[0]), static_cast<unsigned>(h_rx[65536]),
+                     static_cast<unsigned>(h_rx[262144]), static_cast<unsigned>(h_rx[524288]),
+                     static_cast<unsigned>(h_rx[kVerifyBytes - 1]),
+                     static_cast<unsigned long long>(bad), static_cast<unsigned long long>(total_bad),
+                     m.nic_us, m.nic_bw_gbps);
+        std::fflush(stderr);
+    }
     require(total_bad == 0ull, "URMA data verification FAILED: bad bytes=" + std::to_string(total_bad));
     if (rt.opt.rank() == 0u) {
         std::printf("[VERIFY] 1 MiB Bidir URMA payload byte-for-byte PASS across %u ranks (nic_us=%.2f us, bw=%.2f GB/s)\n",
