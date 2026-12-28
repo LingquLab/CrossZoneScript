@@ -35,6 +35,10 @@ VALID_GMM_W_REUSES = {"none", "same_expert", "same_tile0", "same_shared", "same_
 VALID_GMM_X_REUSES = {"none", "same_x0"}
 VALID_GMM_OUT_REUSES = {"none", "same_out0"}
 VALID_GMM_TILES = {"m128n512", "m256n256"}
+VALID_PMU_METRICS = {
+    "L2Cache", "Memory", "MemoryUB", "PipeUtilization",
+    "ArithmeticUtilization", "MemoryL0", "ResourceConflictRatio",
+}
 
 IDLE_HBM_PROBE_SRC = r"""import json, re, subprocess
 o = subprocess.run(["npu-smi", "info"], capture_output=True, text=True, errors="replace").stdout
@@ -42,6 +46,7 @@ ol = subprocess.run(["npu-smi", "info", "-l"], capture_output=True, text=True, e
 ids = [int(m.group(1)) for ln in ol.splitlines() for m in [re.search(r"NPU ID\s*:\s*(\d+)", ln)] if m]
 busy = set()
 hbm_mb = {}
+health = {}
 inp = False
 cur_id = None
 for ln in o.splitlines():
@@ -65,13 +70,15 @@ for ln in o.splitlines():
         m_id = re.match(r"^(\d+)$", pts[0])
         if m_id:
             cur_id = int(m_id.group(1))
+            if len(pts) >= 3 and pts[2]:
+                health[str(cur_id)] = pts[2]
         elif cur_id is not None and pts[0] == "" and len(pts) >= 4:
             pairs = re.findall(r"(\d+)\s*/\s*(\d+)", pts[-1])
             if pairs:
                 hbm_mb[str(cur_id)] = int(pairs[-1][1])
             cur_id = None
 idle = [i for i in ids if i not in busy]
-print("__IDLE_JSON__" + json.dumps({"ids": ids, "busy": sorted(busy), "idle": idle, "hbm_mb": hbm_mb}))
+print("__IDLE_JSON__" + json.dumps({"ids": ids, "busy": sorted(busy), "idle": idle, "hbm_mb": hbm_mb, "health": health}))
 """
 
 SELECT_DEV_SRC = r"""import json, sys
@@ -85,17 +92,211 @@ ids = [int(x) for x in d.get("ids", [])]
 busy = {int(x) for x in d.get("busy", [])}
 idle = [int(x) for x in d.get("idle", [])]
 hbm_mb = {int(k): int(v) for k, v in d.get("hbm_mb", {}).items()}
+health = {int(k): str(v) for k, v in d.get("health", {}).items()}
 if forced_raw != "":
     dev = int(forced_raw)
     if dev not in ids or dev in busy:
         sys.exit(f"ERROR: Requested NPU {dev} is not idle: {d}")
-    print(f"{dev} {hbm_mb.get(dev, 0)}")
+    print(f"{dev} {hbm_mb.get(dev, 0)} {health.get(dev, 'UNK')}")
     raise SystemExit(0)
 if not idle:
     sys.exit(f"ERROR: No idle NPU found: {d}")
-preferred = [i for i in idle if prefer_hbm > 0 and hbm_mb.get(i, 0) >= prefer_hbm]
-dev = sorted(preferred)[0] if preferred else sorted(idle)[0]
-print(f"{dev} {hbm_mb.get(dev, 0)}")
+ok_idle = [i for i in idle if health.get(i, "OK").upper() == "OK"]
+ok_pref = [i for i in ok_idle if prefer_hbm > 0 and hbm_mb.get(i, 0) >= prefer_hbm]
+any_pref = [i for i in idle if prefer_hbm > 0 and hbm_mb.get(i, 0) >= prefer_hbm]
+if ok_pref:
+    dev = sorted(ok_pref)[0]
+elif ok_idle:
+    dev = sorted(ok_idle)[0]
+elif any_pref:
+    dev = sorted(any_pref)[0]
+else:
+    dev = sorted(idle)[0]
+print(f"{dev} {hbm_mb.get(dev, 0)} {health.get(dev, 'UNK')}")
+"""
+
+PMU_COLLECT_SRC = r"""import base64, csv, json, os, shlex, shutil, subprocess, sys
+from pathlib import Path
+
+cfg = json.loads(base64.b64decode(sys.argv[1]).decode("utf-8"))
+tag = cfg["tag"]
+build = cfg["build_dir"]
+out_root = Path(cfg["out_root"])
+out_root.mkdir(parents=True, exist_ok=True)
+dev = str(cfg["dev"])
+c = cfg["case"]
+metrics = cfg["pmu_metrics"]
+probe_op = bool(cfg.get("probe_msopprof", False))
+
+SKIP_COLS = {
+    "Model Name", "Model ID", "Stream ID", "Task ID", "Infer ID", "Context ID",
+    "OP State", "Task Start Time(us)", "Task Wait Time(us)", "Block Num",
+    "Mix Block Num", "Block Dim", "Mix Block Dim", "Input Shapes",
+    "Input Data Types", "Input Formats", "Output Shapes", "Output Data Types",
+    "Output Formats", "HF32 Eligible", "OP Type", "Device_id", "Iteration ID",
+    "Op Name", "Task Type",
+}
+
+def make_host_cmd(bench_modes, warmup, iters):
+    return [
+        f"{build}/wgs_ep64_host",
+        "--bench-bin", f"{build}/wgs_ep64_bench.o",
+        "--prof-bin", f"{build}/wgs_ep64_profiled.o",
+        "--device", dev,
+        "--tokens", "1024", "--experts", "384", "--ranks", "64", "--topk", "6", "--shared", "1",
+        "--hidden", "5120", "--intermediate", "2304", "--block-slots", "76",
+        "--ng", str(c["ng"]), "--nw", str(c["nw"]), "--ns", str(c["ns"]),
+        "--pool-map", c["pool_map"], "--w-mode", c["w_mode"],
+        "--w-l2-mode", c["w_l2_mode"], "--gmm-l2-mode", c["gmm_l2_mode"],
+        "--gmm-w-reuse", c["gmm_w_reuse"], "--gmm-x-reuse", c["gmm_x_reuse"],
+        "--gmm-out-reuse", c["gmm_out_reuse"], "--gmm-tile", c["gmm_tile"],
+        "--gmm-opt", str(c["gmm_opt"]),
+        "--w-slot-gap-us", str(c["w_slot_gap_us"]), "--w-nblock-gap-us", str(c["w_nblock_gap_us"]),
+        "--profile-modes", "hot", "--bench-modes", bench_modes,
+        "--warmup", str(warmup), "--iters", str(iters), "--verify", "0", "--run-prof", "0",
+    ]
+
+def fmt_val(v):
+    if abs(v) >= 1000:
+        return f"{v:.1f}"
+    if abs(v - round(v)) < 1e-6:
+        return str(int(round(v)))
+    return f"{v:.2f}"
+
+def parse_csv_rows(csv_path):
+    with open(csv_path, "r", encoding="utf-8", errors="replace", newline="") as f:
+        reader = csv.DictReader(f)
+        rows = list(reader)
+    matched = [r for r in rows if "megamoe_pooled_wgs_bench" in (r.get("Op Name") or "")]
+    if not matched:
+        matched = [
+            r for r in rows
+            if (r.get("Task Type") or "") in ("MIX_AIC", "MIX_AIV", "AI_CORE", "AI_VECTOR_CORE")
+            and "memset" not in (r.get("Op Name") or "").lower()
+            and "memcpy" not in (r.get("Op Name") or "").lower()
+        ]
+    return matched
+
+def summarize_rows(label_mode, rows, group):
+    if not rows:
+        return
+    cols = []
+    for k in rows[0].keys():
+        if not k or k in SKIP_COLS:
+            continue
+        vals = []
+        for r in rows:
+            raw = (r.get(k) or "").strip()
+            if not raw or raw.upper() in ("N/A", "NA", "NONE", "-"):
+                continue
+            try:
+                vals.append(float(raw))
+            except ValueError:
+                vals = []
+                break
+        if vals:
+            cols.append(f"{k}={fmt_val(sum(vals) / len(vals))}")
+    tt = (rows[0].get("Task Type") or "?").strip()
+    print(f"PMU_METRIC case={tag} group={group} mode={label_mode} task={tt} n={len(rows)} " + " ".join(cols))
+
+def run_msprof_group(group):
+    mdir = out_root / f"{tag}_{group}"
+    if mdir.exists():
+        shutil.rmtree(mdir, ignore_errors=True)
+    mdir.mkdir(parents=True, exist_ok=True)
+    log_path = out_root / f"{tag}_{group}.log"
+    host_cmd = make_host_cmd("both", 1, 2)
+    cmd = [
+        "msprof",
+        f"--output={mdir}",
+        "--task-time=on", "--ai-core=on", "--aic-mode=task-based",
+        f"--aic-metrics={group}", "--ascendcl=on",
+        f"--application={shlex.join(host_cmd)}",
+    ]
+    try:
+        with open(log_path, "wb") as lf:
+            p = subprocess.run(cmd, stdout=lf, stderr=subprocess.STDOUT, timeout=60)
+        rc = p.returncode
+    except subprocess.TimeoutExpired:
+        print(f"PMU_WARN case={tag} group={group} rc=TIMEOUT")
+        return
+    csvs = sorted(mdir.rglob("op_summary_*.csv"))
+    if not csvs:
+        exp_targets = [mdir] + sorted(d for d in mdir.iterdir() if d.is_dir() and d.name.startswith("PROF_"))
+        for et in exp_targets:
+            try:
+                with open(log_path, "ab") as lf:
+                    subprocess.run(["msprof", "--export=on", f"--output={et}"], stdout=lf, stderr=subprocess.STDOUT, timeout=45)
+            except subprocess.TimeoutExpired:
+                pass
+            csvs = sorted(mdir.rglob("op_summary_*.csv"))
+            if csvs:
+                break
+    if not csvs:
+        tail = log_path.read_text(encoding="utf-8", errors="replace").strip().replace("\n", " | ")[-240:]
+        print(f"PMU_WARN case={tag} group={group} rc={rc} no_csv tail={tail}")
+        return
+    rows = parse_csv_rows(csvs[-1])
+    if not rows:
+        tail = log_path.read_text(encoding="utf-8", errors="replace").strip().replace("\n", " | ")[-240:]
+        print(f"PMU_WARN case={tag} group={group} rc={rc} no_rows csv={csvs[-1].name} tail={tail}")
+        return
+    if len(rows) == 6:
+        summarize_rows("HotL2", rows[1:3], group)
+        summarize_rows("ColdL2", rows[4:6], group)
+    else:
+        summarize_rows("ALL", rows, group)
+
+for m in metrics:
+    run_msprof_group(m)
+
+if probe_op:
+    opdir = out_root / f"{tag}_msopprof"
+    if opdir.exists():
+        shutil.rmtree(opdir, ignore_errors=True)
+    opdir.mkdir(parents=True, exist_ok=True)
+    oplog = out_root / f"{tag}_msopprof.log"
+    op_cmd = [
+        "msprof", "op", "--replay-mode=application",
+        "--aic-metrics=L2Cache,Memory,MemoryUB,PipeUtilization",
+        "--warm-up=0", "--launch-skip-before-match=0", "--launch-count=1",
+        f"--output={opdir}",
+        *make_host_cmd("hot", 0, 1),
+    ]
+    try:
+        with open(oplog, "wb") as lf:
+            p = subprocess.run(op_cmd, stdout=lf, stderr=subprocess.STDOUT, timeout=120)
+        rc = p.returncode
+    except subprocess.TimeoutExpired:
+        print(f"MSOPPROF_WARN case={tag} rc=TIMEOUT")
+        raise SystemExit(0)
+    csvs = sorted(opdir.rglob("*.csv"))
+    if not csvs:
+        tail = oplog.read_text(encoding="utf-8", errors="replace").strip().replace("\n", " | ")[-240:]
+        print(f"MSOPPROF_WARN case={tag} rc={rc} no_csv tail={tail}")
+    else:
+        print(f"MSOPPROF_INFO case={tag} rc={rc} csvs=" + ",".join(p.name for p in csvs[:12]))
+        budget = 2200
+        for cp in csvs:
+            if budget <= 0:
+                break
+            try:
+                with open(cp, "r", encoding="utf-8", errors="replace", newline="") as f:
+                    rdr = csv.DictReader(f)
+                    rlist = list(rdr)
+            except Exception:
+                continue
+            if not rlist:
+                continue
+            if len(rlist) <= 2:
+                items = [f"{k}={v.strip()}" for k, v in rlist[0].items() if k and v and v.strip() not in ("N/A", "NA") and k not in SKIP_COLS]
+                line = f"MSOPPROF_CSV file={cp.name} rows={len(rlist)} " + " ".join(items)
+            else:
+                line = f"MSOPPROF_CSV file={cp.name} rows={len(rlist)} cols=" + ",".join(k for k in rlist[0].keys() if k)[:180]
+            if len(line) > budget:
+                line = line[:budget]
+            print(line)
+            budget -= len(line)
 """
 
 
@@ -308,6 +509,13 @@ def main() -> int:
         skip_repo_upload = bool(params.get("skip_repo_upload", False))
         rebuild_kernels = bool(params.get("rebuild_kernels", True))
         report_tag = _validate_safe_token(str(params.get("report_tag", "wgs_ssh")), "report tag")
+        raw_pmu = params.get("pmu_metrics", [])
+        if not isinstance(raw_pmu, list):
+            return _fail("pmu_metrics must be a list")
+        pmu_metrics = [str(m) for m in raw_pmu]
+        if any(m not in VALID_PMU_METRICS for m in pmu_metrics):
+            return _fail(f"Invalid pmu_metrics: {pmu_metrics!r} (allowed: {sorted(VALID_PMU_METRICS)})")
+        probe_msopprof = bool(params.get("probe_msopprof", False))
         cases = _validate_cases(params.get("cases", []))
 
         ssh_bin = _find_ssh_bin()
@@ -343,6 +551,7 @@ def main() -> int:
         # Step 3: compile & run all cases on remote host
         idle_b64 = base64.b64encode(IDLE_HBM_PROBE_SRC.encode("utf-8")).decode("ascii")
         select_b64 = base64.b64encode(SELECT_DEV_SRC.encode("utf-8")).decode("ascii")
+        pmu_b64 = base64.b64encode(PMU_COLLECT_SRC.encode("utf-8")).decode("ascii")
         case_cmds = []
         for idx, c in enumerate(cases):
             tag = (
@@ -350,7 +559,7 @@ def main() -> int:
                 f"{c['gmm_w_reuse']}_{c['gmm_x_reuse']}_{c['gmm_out_reuse']}_{c['gmm_tile']}_"
                 f"g{c['ng']}w{c['nw']}s{c['ns']}_opt{c['gmm_opt']}_sg{c['w_slot_gap_us']}_ng{c['w_nblock_gap_us']}"
             )
-            case_cmds.append(
+            cmd_block = (
                 f'echo "STAGE=run_{idx}_{tag}" >&2\n'
                 f'"$BUILD/wgs_ep64_host" \\\n'
                 f'  --bench-bin "$BUILD/wgs_ep64_bench.o" \\\n'
@@ -369,6 +578,23 @@ def main() -> int:
                 f'  --warmup 10 --iters 30 --verify {c["verify"]} \\\n'
                 f'  --profile-dir "$RESULTS" >> "$REPORT"'
             )
+            if pmu_metrics or (probe_msopprof and idx == 0):
+                pmu_cfg_json = json.dumps({
+                    "tag": f"c{idx}_{tag}",
+                    "build_dir": remote_build,
+                    "out_root": f"{remote_results}/pmu",
+                    "dev": "__DEV_PLACEHOLDER__",
+                    "case": c,
+                    "pmu_metrics": pmu_metrics,
+                    "probe_msopprof": (probe_msopprof and idx == 0),
+                })
+                pmu_cfg_b64 = base64.b64encode(pmu_cfg_json.encode("utf-8")).decode("ascii")
+                cmd_block += (
+                    f'\necho "STAGE=pmu_{idx}_{tag}" >&2\n'
+                    f'PMU_CFG=$(python3 -c "import base64,json,sys; d=json.loads(base64.b64decode(\'{pmu_cfg_b64}\').decode()); d[\'dev\']=int(sys.argv[1]); print(base64.b64encode(json.dumps(d).encode()).decode())" "$TARGET_DEV")\n'
+                    f'python3 -c "import base64; exec(base64.b64decode(\'{pmu_b64}\').decode())" "$PMU_CFG" >> "$REPORT"'
+                )
+            case_cmds.append(cmd_block)
         cases_bash = "\n".join(case_cmds)
         short_sha = repo_commit[:7]
         remote_bash = f"""set -euo pipefail
@@ -433,12 +659,12 @@ g++ -std=c++20 -O2 -Wall -Wextra -Werror \
 
 echo "STAGE=select_npu" >&2
 DEV_LINE=$(python3 -c "import base64; exec(base64.b64decode('{idle_b64}').decode())" | python3 -c "import base64; exec(base64.b64decode('{select_b64}').decode())" {prefer_hbm_mb} {shlex.quote(forced_dev_str)})
-read -r TARGET_DEV TARGET_HBM <<< "$DEV_LINE"
+read -r TARGET_DEV TARGET_HBM TARGET_HEALTH <<< "$DEV_LINE"
 BOARD_STR=$( (npu-smi info -t board -i "$TARGET_DEV" 2>&1 || true) | grep -E "NPU Name|Chip Version|Firmware Version" | sed 's/^[[:space:]]*//; s/[[:space:]]*:[[:space:]]*/=/' | tr '\\n' ' ' | sed 's/ $//' || true )
 
 REPORT="$RESULTS/{report_tag}_{short_sha}_report.txt"
 : > "$REPORT"
-echo "HOST=$(hostname) DEVICE=$TARGET_DEV HBM_MB=$TARGET_HBM BOARD=[$BOARD_STR] CANN=$ASCEND_HOME_PATH COMMIT={repo_commit} CASES={len(cases)}" >> "$REPORT"
+echo "HOST=$(hostname) DEVICE=$TARGET_DEV HBM_MB=$TARGET_HBM HEALTH=$TARGET_HEALTH BOARD=[$BOARD_STR] CANN=$ASCEND_HOME_PATH COMMIT={repo_commit} CASES={len(cases)}" >> "$REPORT"
 echo "REPO=$REPO BUILD=$BUILD RESULTS=$RESULTS" >> "$REPORT"
 
 echo "STAGE=run_tests" >&2
@@ -454,7 +680,7 @@ echo "__WGS_END__"
             [*ssh_base, "bash -s"],
             input=remote_bash.encode("utf-8"),
             capture_output=True,
-            timeout=780,
+            timeout=840 if (pmu_metrics or probe_msopprof) else 780,
         )
         stdout_txt = proc.stdout.decode("utf-8", errors="replace")
         stderr_txt = proc.stderr.decode("utf-8", errors="replace")

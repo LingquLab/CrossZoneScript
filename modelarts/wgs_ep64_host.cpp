@@ -138,6 +138,8 @@ struct Options {
     std::string gmm_tile = "m128n512";
     std::string pool_map = "paired";
     std::string profile_modes = "both";
+    std::string bench_modes = "both";
+    int run_prof = 1;
     int warmup = 10;
     int iters = 30;
     int verify = 1;
@@ -216,6 +218,8 @@ Options parse_args(int argc, char** argv) {
         else if (k == "--gmm-tile") o.gmm_tile = need();
         else if (k == "--pool-map") o.pool_map = need();
         else if (k == "--profile-modes") o.profile_modes = need();
+        else if (k == "--bench-modes") o.bench_modes = need();
+        else if (k == "--run-prof") o.run_prof = std::atoi(need());
         else if (k == "--warmup") o.warmup = std::atoi(need());
         else if (k == "--iters") o.iters = std::atoi(need());
         else if (k == "--verify") o.verify = std::atoi(need());
@@ -231,6 +235,13 @@ Options parse_args(int argc, char** argv) {
     if (o.profile_modes != "both" && o.profile_modes != "cold" && o.profile_modes != "hot") {
         throw std::invalid_argument("invalid --profile-modes: " + o.profile_modes +
                                     " (expected both|cold|hot)");
+    }
+    if (o.bench_modes != "both" && o.bench_modes != "cold" && o.bench_modes != "hot") {
+        throw std::invalid_argument("invalid --bench-modes: " + o.bench_modes +
+                                    " (expected both|cold|hot)");
+    }
+    if (o.run_prof != 0 && o.run_prof != 1) {
+        throw std::invalid_argument("invalid --run-prof (expected 0|1)");
     }
     if (o.bench_bin.empty() || o.prof_bin.empty()) {
         throw std::invalid_argument("--bench-bin and --prof-bin are required");
@@ -1741,7 +1752,11 @@ int main(int argc, char** argv) {
 
         ctx.prepare_epoch(7u, o);
         ctx.upload_epoch(stream);
-        for (bool cold_l2 : {false, true}) {
+        std::vector<bool> bmodes;
+        if (o.bench_modes == "cold") bmodes = {true};
+        else if (o.bench_modes == "hot") bmodes = {false};
+        else bmodes = {false, true};
+        for (bool cold_l2 : bmodes) {
             std::vector<double> samples;
             samples.reserve(static_cast<size_t>(o.iters));
             aclrtEvent ev0 = nullptr, ev1 = nullptr;
@@ -1778,6 +1793,7 @@ int main(int argc, char** argv) {
     ACL_CHECK(aclrtBinaryUnLoad(bin_bench));
 
     // Phase 2: Fine-grained hardware-cycle profiling
+    if (o.run_prof != 0) {
     aclrtBinHandle bin_prof = nullptr;
     aclrtFuncHandle fn_prof = nullptr;
     ACL_CHECK(aclrtBinaryLoadFromFile(o.prof_bin.c_str(), nullptr, &bin_prof));
@@ -1929,6 +1945,7 @@ int main(int argc, char** argv) {
         ctx.free_all();
     }
     ACL_CHECK(aclrtBinaryUnLoad(bin_prof));
+    }
 
     ACL_CHECK(aclrtDestroyStream(stream));
     ACL_CHECK(aclrtResetDevice(o.device));
