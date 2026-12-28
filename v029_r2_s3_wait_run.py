@@ -358,8 +358,10 @@ def main() -> int:
                 pass
         # Copy the sibling runner scripts into persistent green-local work_dir so they survive EXEC checkout cleanup.
         here = Path(__file__).resolve().parent
-        shutil.copy2(here / "v029_r2_s3_n1n2.py", work_dir / "run_n12.py")
-        shutil.copy2(here / "v029_r2_s3_n3.py", work_dir / "run_n3.py")
+        n12_entry = args.get("n12_entry", "v029_r2_s3_n1n2.py")
+        n3_entry = args.get("n3_entry", "v029_r2_s3_n3.py")
+        shutil.copy2(here / n12_entry, work_dir / "run_n12.py")
+        shutil.copy2(here / n3_entry, work_dir / "run_n3.py")
         (work_dir / "worker.py").write_text(WORKER_SRC, encoding="utf-8")
         common_args = {
             "entry_host": args["entry_host"],
