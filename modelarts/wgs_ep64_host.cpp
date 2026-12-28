@@ -65,9 +65,10 @@ uint32_t encode_gmm_l2_mode(const std::string& m) {
     if (m == "all_bypass") return wgs_harness::kGmmL2AllBypass;
     if (m == "w_bypass") return wgs_harness::kGmmL2WBypass;
     if (m == "normal_lv") return wgs_harness::kGmmL2NormalLV;
+    if (m == "normal_fv") return wgs_harness::kGmmL2NormalFV;
     throw std::invalid_argument(
         "invalid --gmm-l2-mode: " + m +
-        " (expected normal|all_bypass|w_bypass|normal_lv)");
+        " (expected normal|all_bypass|w_bypass|normal_lv|normal_fv)");
 }
 
 uint32_t encode_gmm_w_reuse(const std::string& m) {

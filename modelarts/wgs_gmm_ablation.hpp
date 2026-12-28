@@ -26,6 +26,7 @@ inline constexpr uint32_t kGmmL2Normal = 0u;
 inline constexpr uint32_t kGmmL2AllBypass = 1u;
 inline constexpr uint32_t kGmmL2WBypass = 2u;
 inline constexpr uint32_t kGmmL2NormalLV = 3u;
+inline constexpr uint32_t kGmmL2NormalFV = 4u;
 
 inline constexpr uint32_t kGmmWReuseShift = 4u;
 inline constexpr uint32_t kGmmWReuseMask = 7u;
@@ -433,6 +434,10 @@ public:
             w_l2_hint = asc_load_l2_cache_mode::NORMAL_LAST_VICTIM;
             x_l2_hint = asc_load_l2_cache_mode::NORMAL_LAST_VICTIM;
             out_l2_hint = asc_store_l2_cache_mode::NORMAL_LAST_VICTIM;
+        } else if constexpr (kGmmL2 == kGmmL2NormalFV) {
+            w_l2_hint = asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM;
+            x_l2_hint = asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM;
+            out_l2_hint = asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM;
         } else {
             w_l2_hint = (cfg.gmm_dynamic_l2_evict != 0u && is_last_reader)
                             ? asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM
@@ -732,6 +737,10 @@ __aicore__ inline void dispatch_gmm_ablation(
             break;
         case pack_gmm_ablation(kGmmL2NormalLV, kGmmWReuseNone):
             run_gmm_ablation_exec<kEnableTrace, kGmmL2NormalLV, kGmmWReuseNone>(
+                run, local_id, external_dispatcher);
+            break;
+        case pack_gmm_ablation(kGmmL2NormalFV, kGmmWReuseNone):
+            run_gmm_ablation_exec<kEnableTrace, kGmmL2NormalFV, kGmmWReuseNone>(
                 run, local_id, external_dispatcher);
             break;
         case pack_gmm_ablation(kGmmL2Normal, kGmmWReuseExpert0):
