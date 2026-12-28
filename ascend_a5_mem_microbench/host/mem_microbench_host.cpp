@@ -1023,6 +1023,49 @@ void run_step0q(BenchContext& ctx, int trials) {
     }
 }
 
+void run_step0t(BenchContext& ctx, int trials) {
+    // 32-AIC copy_gm_to_l1 tile-size & pipeline-depth sweep (32K/2st, 64K/2st, 128K/2st, 32K/4st)
+    struct TCfg { uint32_t cfg; const char* tag; };
+    const TCfg tcfgs[] = {
+        {0u, "32K_2st_128x256"},
+        {1u, "64K_2st_128x512"},
+        {2u, "128K_2st_256x512"},
+        {3u, "32K_4st_128x256"},
+    };
+    // 1) Pure HBM read (NOTALLOC_DROP) on 128 MiB & 256 MiB
+    for (uint32_t mib : {128u, 256u}) {
+        for (const auto& tc : tcfgs) {
+            BenchArgs a = ctx.make_base_args(BenchCaseId::kStep0c_L2CapReadback);
+            a.dut_cores = 32u;
+            a.sub_mode = 15u;
+            a.delay_us = tc.cfg;
+            a.l2_read_mode = 2u;  // NOTALLOC_DROP (pure HBM)
+            a.sweep_bytes = static_cast<uint64_t>(mib) * 1024ull * 1024ull;
+            a.cold_l2 = 1u;
+            const auto ts = ctx.run_trials(a, 1, trials, true);
+            print_csv_row("Step0t_AIC_HBM",
+                          std::string("hbm_") + std::to_string(mib) + "MiB_" + tc.tag,
+                          32u, tc.tag, 1u, ProbeKind::kNone, 0u, ts, 0.0);
+        }
+    }
+    // 2) Clean L2 hit (64 MiB) vs L2 overflow (160 MiB)
+    for (uint32_t mib : {64u, 160u}) {
+        for (const auto& tc : tcfgs) {
+            BenchArgs a = ctx.make_base_args(BenchCaseId::kStep0c_L2CapReadback);
+            a.dut_cores = 32u;
+            a.sub_mode = 15u;
+            a.delay_us = tc.cfg;
+            a.l2_read_mode = 0u;  // NORMAL_LAST_VICTIM
+            a.sweep_bytes = static_cast<uint64_t>(mib) * 1024ull * 1024ull;
+            a.cold_l2 = 1u;
+            const auto ts = ctx.run_trials(a, 1, trials, true);
+            print_csv_row("Step0t_AIC_L2",
+                          std::string("l2_") + std::to_string(mib) + "MiB_" + tc.tag,
+                          32u, tc.tag, 1u, ProbeKind::kNone, 0u, ts, 0.0);
+        }
+    }
+}
+
 void run_step1(BenchContext& ctx, int trials) {
     const uint32_t n_list[] = {1u, 2u, 4u, 8u, 12u, 16u, 22u, 32u};
     const uint32_t same_list[] = {1u, 0u};
@@ -1712,6 +1755,7 @@ int main(int argc, char** argv) {
     if (step == "0h")                  run_step0h(ctx, trials);
     if (step == "0d")                  run_step0d(ctx, trials);
     if (step == "0q")                  run_step0q(ctx, trials);
+    if (step == "0t")                  run_step0t(ctx, trials);
     if (step == "all" || step == "1")  run_step1(ctx, trials);
     if (step == "all" || step == "2")  run_step2(ctx, trials);
     if (step == "all" || step == "3")  run_step3(ctx, trials);

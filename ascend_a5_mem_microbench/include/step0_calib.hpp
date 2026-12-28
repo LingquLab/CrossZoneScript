@@ -109,7 +109,7 @@ __aicore__ inline void run_step0b_l2_cap_sweep(const BenchArgs& args, uint32_t a
 // then release all 32 AICs to read back the ENTIRE written region at ~4+ TB/s L2 vs ~2.5 TB/s HBM.
 // When args.sub_mode == 1u (pure clean-read L2 total capacity test, ZERO dirty lines), AIVs exit immediately.
 __aicore__ inline void run_step0c_l2_readback_aiv(const BenchArgs& args, uint32_t aiv_idx) {
-    if (args.sub_mode == 1u || args.sub_mode == 2u ||
+    if (args.sub_mode == 1u || args.sub_mode == 2u || args.sub_mode == 15u ||
         (args.sub_mode >= 5u && args.sub_mode != 10u && args.sub_mode != 12u &&
          args.sub_mode != 13u && args.sub_mode != 14u)) return;
 
@@ -276,6 +276,64 @@ __aicore__ inline void run_step0c_l2_readback_aic(const BenchArgs& args, uint32_
     constexpr PipeEvent<PIPE_S, PIPE_MTE2> ev_free{2u};
 
     const uint64_t total_tiles = args.sweep_bytes / kTileBytes;
+    if (args.sub_mode == 15u) {
+        // AIC tile-size / pipeline-depth sweep (delay_us: 0=32K/2st, 1=64K/2st, 2=128K/2st, 3=32K/4st)
+        const uint32_t cfg = args.delay_us;
+        const uint32_t tm = (cfg == 2u) ? 256u : 128u;
+        const uint32_t tk = (cfg == 1u || cfg == 2u) ? 512u : 256u;
+        const uint32_t n_st = (cfg == 3u) ? 4u : 2u;
+        const uint64_t t_bytes = static_cast<uint64_t>(tm) * static_cast<uint64_t>(tk);
+        const uint64_t n_tot = args.sweep_bytes / t_bytes;
+        const uint64_t n_my = n_tot / n_aic;
+        const uint64_t s_base = static_cast<uint64_t>(aic_idx) * n_my;
+        const asc_load_l2_cache_mode lm = decode_load_mode(args.l2_read_mode);
+        const uint64_t b_src = args.int_buf_b_gm;
+
+        auto run_big_pass = [&](asc_load_l2_cache_mode mode) __aicore__ -> uint64_t {
+            for (uint32_t s = 0u; s < n_st; ++s) notify<PIPE_S, PIPE_MTE2>(ev_free, s);
+            const uint64_t ts = now_cycle();
+            for (uint64_t k = 0ull; k < n_my; ++k) {
+                const uint32_t st = static_cast<uint32_t>(k % n_st);
+                if (k >= n_st) {
+                    wait<PIPE_MTE2, PIPE_S>(ev_done, st);
+                    notify<PIPE_S, PIPE_MTE2>(ev_free, st);
+                }
+                wait<PIPE_S, PIPE_MTE2>(ev_free, st);
+                l1_ptr<float8_e4m3_t, Major::K> l1_dst(tm, tk, static_cast<uintptr_t>(st * t_bytes));
+                copy_gm_to_l1(l1_dst,
+                              gm_ptr<float8_e4m3_t, Major::K>(tk, static_cast<uintptr_t>(b_src + (s_base + k) * t_bytes)),
+                              tm, tk, mode);
+                notify<PIPE_MTE2, PIPE_S>(ev_done, st);
+            }
+            const uint64_t tail = (n_my < n_st) ? n_my : static_cast<uint64_t>(n_st);
+            for (uint64_t d = 0ull; d < tail; ++d) {
+                const uint32_t st = static_cast<uint32_t>((n_my - tail + d) % n_st);
+                wait<PIPE_MTE2, PIPE_S>(ev_done, st);
+                notify<PIPE_S, PIPE_MTE2>(ev_free, st);
+            }
+            for (uint32_t s = 0u; s < n_st; ++s) wait<PIPE_S, PIPE_MTE2>(ev_free, s);
+            asc_sync_pipe(PIPE_ALL);
+            return now_cycle() - ts;
+        };
+
+        (void)dut_sync_start(ctrl, n_aic, 0u, 15000ull);
+        uint64_t p1 = 0ull;
+        if (args.l2_read_mode != 2u) {
+            p1 = run_big_pass(asc_load_l2_cache_mode::NORMAL_LAST_VICTIM);
+        }
+        const uint32_t prev = atomic_add32(&ctrl->producer_done_cnt, 1u);
+        if (prev + 1u == n_aic) {
+            store64(&ctrl->t_consumer_go_cycle, now_cycle() + 4000ull);
+            dsb_ddr();
+        }
+        uint64_t t_go = 0ull;
+        while ((t_go = load64(&ctrl->t_consumer_go_cycle)) == 0ull) spin_cycles(32u);
+        while (now_cycle() < t_go) {}
+        const uint64_t t_s = now_cycle();
+        const uint64_t p2 = run_big_pass(lm);
+        write_out_slot(out, t_s, t_s + p2, n_my * t_bytes, p1, p2, n_my, 3u);
+        return;
+    }
     uint64_t my_tiles = (args.sub_mode == 14u) ? total_tiles : ((total_tiles + n_aic - 1ull - aic_idx) / n_aic);
     uint64_t slice_base = (args.sub_mode == 14u) ? 0ull : (static_cast<uint64_t>(aic_idx) * (total_tiles / n_aic));
     if (args.sub_mode == 6u) {
