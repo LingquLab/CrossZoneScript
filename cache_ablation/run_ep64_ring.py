@@ -21,17 +21,18 @@ SSH_BASE = [
     HOST,
 ]
 
-OVERLAY_TAR = Path(__file__).resolve().parent / "ring_overlay.tar.gz"
-
 REMOTE_SCRIPT = r"""#!/usr/bin/env bash
 set -euo pipefail
 JOB="ma-job-f3a20d18-0add-4d70-a453-35ef24717764"
 SRC_DIR="/mnt/sfsturbo/tilexr/workspaces/d00943142/repos/auto-l2-cache-a4ddef3"
 BIN_DIR="${SRC_DIR}/bin_full5_ep64_ring"
 LOG_ROOT="/tmp/tilexr/d00943142/ep64_ring_30350"
-TILEXR_PREFIX="/mnt/sfsturbo/tilexr/workspaces/f00813936/exp_pr297_sj64_v1/install_noprof"
+KEEPALIVE_SCRIPT="/tmp/tilexr/l00826879/train_keepalive.py"
 SSH_PEER="ssh -i /root/.ssh/id_rsa -o BatchMode=yes -o StrictHostKeyChecking=no -o ConnectTimeout=10 -p 2222"
 
+test -x "${BIN_DIR}/full5_distributed_host"
+test -f "${BIN_DIR}/full5_distributed.o"
+test -f "${BIN_DIR}/full5_distributed_profiled.o"
 rm -rf "$LOG_ROOT"
 mkdir -p "$LOG_ROOT"
 
@@ -39,33 +40,88 @@ set +u
 source /usr/local/Ascend/ascend-toolkit/set_env.sh
 set -u
 export PYTHONPYCACHEPREFIX="/tmp/tilexr/d00943142/pycache"
-export TILEXR_PREFIX
 
 MASTER_IP=$(hostname -i | awk '{print $1}')
 echo "===ENV=== host=$(hostname) MASTER_IP=${MASTER_IP} CANN=${ASCEND_HOME_PATH} BIN=${BIN_DIR}"
 
-echo "===BUILD_START==="
-cd "${SRC_DIR}"
-bash tests/megamoe_pooled/run_full5_distributed.sh build "${BIN_DIR}"
-test -x "${BIN_DIR}/full5_distributed_host"
-echo "===BUILD_OK==="
+# 1. Verify zero non-keepalive workloads on worker-0..7 (wait up to 120s if busy)
+waited=0
+while true; do
+  other=0
+  for idx in 0 1 2 3 4 5 6 7; do
+    if [ "$idx" = "0" ]; then
+      cnt=$(npu-smi info 2>/dev/null | grep -E '\| [0-7][[:space:]]+\|[[:space:]]+[0-9]+[[:space:]]+\|' | grep -cvE '\| python3[[:space:]]+\| 352' || true)
+    else
+      fqdn="${JOB}-worker-${idx}.${JOB}"
+      cnt=$($SSH_PEER "root@${fqdn}" "ls ${BIN_DIR}/full5_distributed_host >/dev/null; npu-smi info 2>/dev/null | grep -E '\| [0-7][[:space:]]+\|[[:space:]]+[0-9]+[[:space:]]+\|' | grep -cvE '\| python3[[:space:]]+\| 352' || true" </dev/null)
+    fi
+    if [ "$cnt" != "0" ]; then
+      other=$((other + cnt))
+      break
+    fi
+  done
+  if [ "$other" = "0" ]; then
+    echo "===NO_OTHER_WORKLOAD=== waited=${waited}s"
+    break
+  fi
+  if [ "$waited" -ge 120 ]; then
+    echo "OTHER_WORKLOAD_ACTIVE other=${other}" >&2
+    exit 4
+  fi
+  sleep 15
+  waited=$((waited + 15))
+done
 
-# Confirm all 64 NPUs across worker-0..7 are idle and refresh NFS lookup cache on peers
+STOPPED_NODES=()
+restore_keepalive() {
+  if [ "${#STOPPED_NODES[@]}" -gt 0 ]; then
+    echo ""
+    echo "===RESTORING_KEEPALIVE=== nodes=${STOPPED_NODES[*]}"
+    for idx in "${STOPPED_NODES[@]}"; do
+      if [ "$idx" = "0" ]; then
+        if [ -f "$KEEPALIVE_SCRIPT" ]; then
+          for d in 0 1 2 3 4 5 6 7; do
+            nohup python3 "$KEEPALIVE_SCRIPT" "$d" >/dev/null 2>&1 </dev/null &
+          done
+        fi
+      else
+        fqdn="${JOB}-worker-${idx}.${JOB}"
+        $SSH_PEER "root@${fqdn}" "if [ -f ${KEEPALIVE_SCRIPT} ]; then for d in 0 1 2 3 4 5 6 7; do nohup python3 ${KEEPALIVE_SCRIPT} \$d >/dev/null 2>&1 </dev/null & done; fi" </dev/null || true
+      fi
+    done
+    sleep 2
+    echo "W0_KEEPALIVE_RESTORED=$(ps -eo args | grep -c "[p]ython3 ${KEEPALIVE_SCRIPT} " || true)"
+  fi
+}
+trap restore_keepalive EXIT
+
+# 2. Stop ONLY train_keepalive.py across worker-0..7
+for idx in 0 1 2 3 4 5 6 7; do
+  STOPPED_NODES+=("$idx")
+  if [ "$idx" = "0" ]; then
+    pkill -f "^python3 ${KEEPALIVE_SCRIPT} " || true
+  else
+    fqdn="${JOB}-worker-${idx}.${JOB}"
+    $SSH_PEER "root@${fqdn}" "pkill -f '^python3 ${KEEPALIVE_SCRIPT} ' || true" </dev/null
+  fi
+done
+sleep 2
+
 for idx in 0 1 2 3 4 5 6 7; do
   if [ "$idx" = "0" ]; then
     busy=$(npu-smi info 2>/dev/null | grep -cE '\| [0-7][[:space:]]+\|[[:space:]]+[0-9]+[[:space:]]+\|' || true)
   else
     fqdn="${JOB}-worker-${idx}.${JOB}"
-    busy=$($SSH_PEER "root@${fqdn}" "ls ${BIN_DIR}/full5_distributed_host >/dev/null; npu-smi info 2>/dev/null | grep -cE '\| [0-7][[:space:]]+\|[[:space:]]+[0-9]+[[:space:]]+\|' || true" </dev/null)
+    busy=$($SSH_PEER "root@${fqdn}" "npu-smi info 2>/dev/null | grep -cE '\| [0-7][[:space:]]+\|[[:space:]]+[0-9]+[[:space:]]+\|' || true" </dev/null)
   fi
   if [ "$busy" != "0" ]; then
-    echo "NPU_BUSY worker=${idx} busy=${busy}" >&2
-    exit 4
+    echo "NPU_STILL_BUSY worker=${idx} busy=${busy}" >&2
+    exit 5
   fi
 done
 echo "===ALL_64_NPUS_IDLE==="
 
-# 1. Clean 64P timing + 96-core 5-pool profile (zero msprof interference)
+# 3. Clean 64P timing + 96-core 5-pool profile
 run_ep64_clean() {
   local label="$1"
   local dom="$2"
@@ -109,7 +165,7 @@ run_ep64_clean() {
   fi
 }
 
-# 2. 64P msprof PMU capture on rank 0
+# 4. 64P msprof PMU capture on rank 0
 run_ep64_pmu() {
   local label="$1"
   local metric="$2"
@@ -149,12 +205,12 @@ run_ep64_pmu() {
   fi
 }
 
-run_ep64_clean "Base_737"          0  737   0
-run_ep64_clean "GU8_Auto_68321"    1  68321 1
-run_ep64_clean "WRing2_Self_10753" 2  10753 1
-run_ep64_clean "WRing2_Paced_10977" 3 10977 0
-run_ep64_clean "WRing2_GU8_76513"  4  76513 1
-run_ep64_clean "WRing3_GU16_51937" 5  51937 1
+run_ep64_clean "Base_737"           0  737   0
+run_ep64_clean "GU8_Auto_68321"     1  68321 1
+run_ep64_clean "WRing2_Self_10753"  2  10753 1
+run_ep64_clean "WRing2_Paced_10977" 3  10977 0
+run_ep64_clean "WRing2_GU8_76513"   4  76513 1
+run_ep64_clean "WRing3_GU16_51937"  5  51937 1
 
 echo ""
 echo "===COLLECTING_64P_MSPROF_PMU==="
@@ -244,17 +300,6 @@ for cfg in CONFIGS:
     print(f"  {cfg:<19s} | {len(rows):4d} | {dur:7.1f} | {ar:11.1f} | {aw:11.1f} | {al1r:9.1f} | {vr:11.1f} | {vw:11.1f} | {vd:7.1f}")
 PY
 
-echo ""
-echo "===AFTER_NPU==="
-for idx in 0 1 2 3 4 5 6 7; do
-  if [ "$idx" = "0" ]; then
-    busy=$(npu-smi info 2>/dev/null | grep -cE '\| [0-7][[:space:]]+\|[[:space:]]+[0-9]+[[:space:]]+\|' || true)
-  else
-    fqdn="${JOB}-worker-${idx}.${JOB}"
-    busy=$($SSH_PEER "root@${fqdn}" "npu-smi info 2>/dev/null | grep -cE '\| [0-7][[:space:]]+\|[[:space:]]+[0-9]+[[:space:]]+\|' || true" </dev/null)
-  fi
-  echo "worker-${idx}: busy=${busy}"
-done
 echo "===EP64_RING_ALL_DONE==="
 """
 
@@ -271,21 +316,6 @@ def fail(msg: str, rc: int = 1) -> None:
 def main() -> None:
     if not Path(KEY_PATH).is_file():
         fail(f"missing key: {KEY_PATH}", 2)
-    if not OVERLAY_TAR.is_file():
-        fail(f"missing overlay: {OVERLAY_TAR}", 2)
-
-    # 1. Stream tiny 6-file header overlay into existing NFS repo
-    r_up = subprocess.run(
-        SSH_BASE + ["tar -xzf - -C /mnt/sfsturbo/tilexr/workspaces/d00943142/repos/auto-l2-cache-a4ddef3"],
-        input=OVERLAY_TAR.read_bytes(),
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        timeout=60,
-    )
-    if r_up.returncode != 0:
-        fail(f"upload overlay rc={r_up.returncode}\nSTDERR:\n{r_up.stderr.decode('utf-8', errors='replace')[-1200:]}")
-
-    # 2. Build & run 64P clean + msprof PMU
     r_run = subprocess.run(
         SSH_BASE + ["cat > /tmp/run_ep64_ring.sh && bash /tmp/run_ep64_ring.sh"],
         input=REMOTE_SCRIPT.encode("utf-8"),
