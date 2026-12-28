@@ -19,7 +19,7 @@ warnings.simplefilter("ignore")
 CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]")
 NO_WIN = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
-REMOTE_PY = r"""import base64, hashlib, json, os, re, shutil, subprocess, sys, tarfile, zipfile
+REMOTE_PY = r"""import base64, hashlib, json, os, re, shlex, shutil, subprocess, sys, tarfile, zipfile
 from pathlib import Path
 
 cfg = json.loads(base64.b64decode(sys.argv[1]).decode("utf-8"))
