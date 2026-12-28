@@ -947,6 +947,82 @@ void run_step0d(BenchContext& ctx, int trials) {
     }
 }
 
+void run_step0q(BenchContext& ctx, int trials) {
+    // Q3-A: 16 AIC (Half0 c0..15) pure clean read 32..80 MiB (compare vs 16-core dirty readback 64M=2586 GB/s)
+    for (uint32_t mib : {32u, 48u, 52u, 56u, 60u, 64u, 72u, 80u}) {
+        BenchArgs a = ctx.make_base_args(BenchCaseId::kStep0c_L2CapReadback);
+        a.dut_cores = 16u;
+        a.sub_mode = 1u;
+        a.l2_read_mode = 0u;
+        a.sweep_bytes = static_cast<uint64_t>(mib) * 1024ull * 1024ull;
+        a.cold_l2 = 1u;
+        const auto ts = ctx.run_trials(a, 1, trials, true);
+        print_csv_row("Step0q_Q3_16AIC", "half0_16aic_clean_" + std::to_string(mib) + "MiB",
+                      16u, "Half0_16AIC_CleanR", 1u, ProbeKind::kNone, 0u, ts, 0.0);
+    }
+
+    // Q3-B: 1 AIC (c0) Forward vs Reverse Pass 2 on 48 / 56 / 64 / 72 MiB (LRU sequential thrashing test)
+    for (uint32_t mib : {48u, 56u, 64u, 72u}) {
+        for (uint32_t sm : {1u, 11u}) {
+            BenchArgs a = ctx.make_base_args(BenchCaseId::kStep0c_L2CapReadback);
+            a.dut_cores = 1u;
+            a.sub_mode = sm;
+            a.l2_read_mode = 0u;
+            a.sweep_bytes = static_cast<uint64_t>(mib) * 1024ull * 1024ull;
+            a.cold_l2 = 1u;
+            const auto ts = ctx.run_trials(a, 1, trials, true);
+            print_csv_row("Step0q_Q3_FwdRev",
+                          std::string(sm == 1u ? "c0_fwd_" : "c0_rev_") + std::to_string(mib) + "MiB",
+                          1u, (sm == 1u) ? "1AIC_Pass2_Fwd" : "1AIC_Pass2_Rev",
+                          1u, ProbeKind::kNone, 0u, ts, 0.0);
+        }
+    }
+
+    // Q4-a: Exact single-hop latency (ns) of 5 discrete Cache States on 4 MiB Sattolo random cycle
+    {
+        constexpr uint32_t kMib = 4u;
+        constexpr uint64_t kBytes = static_cast<uint64_t>(kMib) * 1024ull * 1024ull;
+        constexpr uint32_t kLines = static_cast<uint32_t>(kBytes / 64ull);
+        std::vector<uint32_t> h_buf(kBytes / sizeof(uint32_t), 0u);
+        std::vector<uint32_t> perm(kLines);
+        for (uint32_t i = 0u; i < kLines; ++i) perm[i] = i;
+        uint64_t rng = 0x9e3779b97f4a7c15ull ^ 4ull;
+        for (uint32_t i = kLines - 1u; i > 0u; --i) {
+            rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17;
+            const uint32_t j = static_cast<uint32_t>(rng % i);
+            std::swap(perm[i], perm[j]);
+        }
+        for (uint32_t k = 0u; k < kLines; ++k) {
+            h_buf[static_cast<uint64_t>(perm[k]) * 16ull] = perm[(k + 1u == kLines) ? 0u : (k + 1u)];
+        }
+        CHECK_ACL(aclrtMemcpy(ctx.d_int_b, kBytes, h_buf.data(), kBytes, ACL_MEMCPY_HOST_TO_DEVICE));
+
+        struct StateCfg { const char* name; uint32_t sm; uint32_t dut_c; uint32_t ld_mode; };
+        const StateCfg scfgs[] = {
+            {"state1_local_clean_L2",  3u,  1u, 0u},  // c0 (Half0) warms clean -> aiv0 (Half0) chases
+            {"state2_local_dirty_L2",  12u, 1u, 0u},  // aiv0 (Half0) writes dirty -> aiv0 (Half0) chases
+            {"state3_cross_clean_L2",  14u, 1u, 0u},  // c16 (Half1) warms clean -> aiv0 (Half0) chases
+            {"state4_cross_dirty_L2",  13u, 1u, 0u},  // aiv16 (Half1) writes dirty -> aiv0 (Half0) chases
+            {"state5_cold_HBM_miss",   3u,  1u, 2u},  // no warm -> aiv0 (Half0) chases
+        };
+        for (const auto& sc : scfgs) {
+            BenchArgs a = ctx.make_base_args(BenchCaseId::kStep0c_L2CapReadback);
+            a.placement_mode = static_cast<uint32_t>(PlacementMode::kSpreadSub0);
+            a.dut_cores = sc.dut_c;
+            a.sub_mode = sc.sm;
+            a.l2_read_mode = sc.ld_mode;
+            a.iters = 4096u;
+            a.sweep_bytes = kBytes;
+            a.cold_l2 = 1u;
+            const auto ts = ctx.run_trials(a, 1, 5, false);
+            TrialStats out_ts = ts;
+            out_ts.dut_bw_gbps = (ts.dut_p50_us * 1000.0) / 4096.0;  // exact ns/hop
+            print_csv_row("Step0q_Q4_State", sc.name, 1u, "ns_per_hop_4MiB",
+                          1u, ProbeKind::kNone, 0u, out_ts, 0.0);
+        }
+    }
+}
+
 void run_step1(BenchContext& ctx, int trials) {
     const uint32_t n_list[] = {1u, 2u, 4u, 8u, 12u, 16u, 22u, 32u};
     const uint32_t same_list[] = {1u, 0u};
@@ -1635,6 +1711,7 @@ int main(int argc, char** argv) {
     if (step == "0g")                  run_step0g(ctx, trials);
     if (step == "0h")                  run_step0h(ctx, trials);
     if (step == "0d")                  run_step0d(ctx, trials);
+    if (step == "0q")                  run_step0q(ctx, trials);
     if (step == "all" || step == "1")  run_step1(ctx, trials);
     if (step == "all" || step == "2")  run_step2(ctx, trials);
     if (step == "all" || step == "3")  run_step3(ctx, trials);

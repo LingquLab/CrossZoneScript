@@ -109,11 +109,40 @@ __aicore__ inline void run_step0b_l2_cap_sweep(const BenchArgs& args, uint32_t a
 // then release all 32 AICs to read back the ENTIRE written region at ~4+ TB/s L2 vs ~2.5 TB/s HBM.
 // When args.sub_mode == 1u (pure clean-read L2 total capacity test, ZERO dirty lines), AIVs exit immediately.
 __aicore__ inline void run_step0c_l2_readback_aiv(const BenchArgs& args, uint32_t aiv_idx) {
-    if (args.sub_mode == 1u || args.sub_mode == 2u || (args.sub_mode >= 5u && args.sub_mode != 10u)) return;
+    if (args.sub_mode == 1u || args.sub_mode == 2u ||
+        (args.sub_mode >= 5u && args.sub_mode != 10u && args.sub_mode != 12u &&
+         args.sub_mode != 13u && args.sub_mode != 14u)) return;
 
-    // sub_mode == 3u (asc_load_dev) or 4u (cached scalar load):
-    // Single-core dependent pointer-chasing after 32-AIC Pass 1 L2 warming.
-    if (args.sub_mode == 3u || args.sub_mode == 4u) {
+    // sub_mode == 12u (Local Dirty L2 in Half0) / 13u (Cross-Half Dirty L2 in Half1):
+    // Writer AIV (0 for Half0, 16 for Half1 under SpreadSub0) rewrites 0..sweep_bytes in-place (GM->UB->GM)
+    // via NORMAL_LAST_VICTIM so the Sattolo pointer ring stays 100% intact while becoming 100% DIRTY in target L2!
+    if (args.sub_mode == 12u || args.sub_mode == 13u) {
+        const uint32_t writer_id = (args.sub_mode == 12u) ? 0u : 16u;
+        auto* ctrl = reinterpret_cast<__gm__ BenchSyncCtrl*>(static_cast<uintptr_t>(args.sync_ctrl_gm));
+        if (aiv_idx == writer_id) {
+            constexpr uint32_t kChunk = kProbeChunkBytes;  // 64 KiB
+            auto* ub0 = reinterpret_cast<__ubuf__ uint8_t*>(0u);
+            const uint64_t total_chunks = args.sweep_bytes / kChunk;
+            for (uint64_t c = 0ull; c < total_chunks; ++c) {
+                auto* ptr = reinterpret_cast<__gm__ uint8_t*>(static_cast<uintptr_t>(args.int_buf_b_gm + c * kChunk));
+                deep_gemm::copy_gm_to_ub(ub0, ptr, 1u, kChunk, kChunk, asc_load_l2_cache_mode::NOTALLOC_DROP);
+                pipe_fence<PIPE_MTE2, PIPE_MTE3>(5u);
+                deep_gemm::copy_ub_to_gm(ptr, ub0, 1u, kChunk, kChunk, asc_store_l2_cache_mode::NORMAL_LAST_VICTIM);
+                pipe_fence<PIPE_MTE3, PIPE_MTE2>(6u);
+            }
+            asc_sync_pipe(PIPE_ALL);
+            dsb_ddr();
+            store64(&ctrl->t_consumer_go_cycle, now_cycle() + 4000ull);
+            dsb_ddr();
+            if (writer_id != 0u) return;
+        }
+        if (aiv_idx != 0u) return;
+    }
+
+    // sub_mode == 3u (asc_load_dev) / 4u (cached scalar) / 12u / 13u / 14u:
+    // Single-core dependent pointer-chasing on aiv_idx == 0 (Half0).
+    if (args.sub_mode == 3u || args.sub_mode == 4u ||
+        args.sub_mode == 12u || args.sub_mode == 13u || args.sub_mode == 14u) {
         if (aiv_idx != 0u) return;
         auto* ctrl = reinterpret_cast<__gm__ BenchSyncCtrl*>(static_cast<uintptr_t>(args.sync_ctrl_gm));
         auto* out_base = reinterpret_cast<__gm__ WorkerOutSlot*>(static_cast<uintptr_t>(args.aiv_out_gm));
@@ -128,52 +157,24 @@ __aicore__ inline void run_step0c_l2_readback_aiv(const BenchArgs& args, uint32_
         const uint32_t steps = (args.iters >= 64u) ? args.iters : 4096u;
         uint32_t idx = 0u;
         if (args.dut_aux_cores == 1u) {
-            // Warm up tiny stride ring before timed pointer-chasing
             for (uint32_t w = 0u; w < 64u; ++w) {
                 idx = load32(base + static_cast<uint64_t>(idx) * 16ull);
             }
         }
         const uint64_t t_start = now_cycle();
-        if (args.sub_mode == 3u) {
+        if (args.sub_mode == 4u) {
             for (uint32_t i = 0u; i < steps; ++i) {
-                idx = load32(base + static_cast<uint64_t>(idx) * 16ull);
+                idx = base[static_cast<uint64_t>(idx) * 16ull];
             }
         } else {
             for (uint32_t i = 0u; i < steps; ++i) {
-                idx = base[static_cast<uint64_t>(idx) * 16ull];
+                idx = load32(base + static_cast<uint64_t>(idx) * 16ull);
             }
         }
         const uint64_t t_end = now_cycle();
 
-        // Per-hop latency histogram (1024 hops -> 8 buckets)
-        uint64_t hist[8] = {0ull, 0ull, 0ull, 0ull, 0ull, 0ull, 0ull, 0ull};
-        uint64_t min_dt = ~0ull;
-        uint64_t max_dt = 0ull;
-        for (uint32_t i = 0u; i < 1024u; ++i) {
-            const uint64_t h0 = now_cycle();
-            if (args.sub_mode == 3u) {
-                idx = load32(base + static_cast<uint64_t>(idx) * 16ull);
-            } else {
-                idx = base[static_cast<uint64_t>(idx) * 16ull];
-            }
-            const uint64_t dt = now_cycle() - h0;
-            if (dt < min_dt) min_dt = dt;
-            if (dt > max_dt) max_dt = dt;
-            uint32_t b = 7u;
-            if (dt < 100ull) b = 0u;
-            else if (dt < 150ull) b = 1u;
-            else if (dt < 200ull) b = 2u;
-            else if (dt < 250ull) b = 3u;
-            else if (dt < 300ull) b = 4u;
-            else if (dt < 400ull) b = 5u;
-            else if (dt < 600ull) b = 6u;
-            hist[b] += 1ull;
-        }
-        for (uint32_t b = 0u; b < 8u; ++b) {
-            write_out_slot(out_base + 1u + b, 0ull, 0ull, hist[b], 0ull, 0ull, 0ull, 9u);
-        }
         write_out_slot(out_base + 0u, t_start, t_end, static_cast<uint64_t>(steps) * 64ull,
-                       min_dt, max_dt, static_cast<uint64_t>(idx), 1u);
+                       0ull, 0ull, static_cast<uint64_t>(idx), 1u);
         return;
     }
 
@@ -257,8 +258,14 @@ __aicore__ inline void run_step0c_l2_readback_aiv(const BenchArgs& args, uint32_
 //                     with ZERO dirty lines -> barrier -> Pass 2: 32 AIC timed readback of 0..sweep_bytes!)
 __aicore__ inline void run_step0c_l2_readback_aic(const BenchArgs& args, uint32_t aic_idx) {
     using namespace deep_gemm;
+    if (args.sub_mode == 12u || args.sub_mode == 13u) return;  // AIV writer handles warming + signal
     const uint32_t n_aic = (args.dut_cores >= 1u) ? args.dut_cores : kMaxAICores;
-    if (aic_idx >= n_aic) return;
+    if (args.sub_mode == 14u) {
+        // Cross-Half Clean Snoop: ONLY aic_idx == 16 (Half1) warms 0..sweep_bytes clean into L2_1!
+        if (aic_idx != 16u) return;
+    } else if (aic_idx >= n_aic) {
+        return;
+    }
 
     auto* ctrl = reinterpret_cast<__gm__ BenchSyncCtrl*>(static_cast<uintptr_t>(args.sync_ctrl_gm));
     auto* out = reinterpret_cast<__gm__ WorkerOutSlot*>(static_cast<uintptr_t>(args.aic_out_gm)) + aic_idx;
@@ -269,8 +276,8 @@ __aicore__ inline void run_step0c_l2_readback_aic(const BenchArgs& args, uint32_
     constexpr PipeEvent<PIPE_S, PIPE_MTE2> ev_free{2u};
 
     const uint64_t total_tiles = args.sweep_bytes / kTileBytes;
-    uint64_t my_tiles = (total_tiles + n_aic - 1ull - aic_idx) / n_aic;
-    uint64_t slice_base = static_cast<uint64_t>(aic_idx) * (total_tiles / n_aic);
+    uint64_t my_tiles = (args.sub_mode == 14u) ? total_tiles : ((total_tiles + n_aic - 1ull - aic_idx) / n_aic);
+    uint64_t slice_base = (args.sub_mode == 14u) ? 0ull : (static_cast<uint64_t>(aic_idx) * (total_tiles / n_aic));
     if (args.sub_mode == 6u) {
         // Unequal 3:1 load: c0..15 read 3 units (1.5x avg), c16..31 read 1 unit (0.5x avg)
         const uint64_t unit = total_tiles / 64ull;
@@ -298,13 +305,14 @@ __aicore__ inline void run_step0c_l2_readback_aic(const BenchArgs& args, uint32_
     const bool contig_slice = (args.sub_mode == 1u || args.sub_mode >= 3u);
     const bool pack_16m_8m = (args.sub_mode == 5u);
 
-    auto run_read_pass = [&](asc_load_l2_cache_mode mode, uint64_t p_base, uint64_t p_tiles) __aicore__ -> uint64_t {
+    auto run_read_pass = [&](asc_load_l2_cache_mode mode, uint64_t p_base, uint64_t p_tiles, bool reverse_ord) __aicore__ -> uint64_t {
         notify<PIPE_S, PIPE_MTE2>(ev_free, 0u);
         notify<PIPE_S, PIPE_MTE2>(ev_free, 1u);
         const uint64_t ts = now_cycle();
         for (uint64_t k = 0ull; k < p_tiles; ++k) {
             const uint32_t st = static_cast<uint32_t>(k & 1u);
-            const uint64_t g_tile = contig_slice ? (p_base + k) : (k * n_aic + aic_idx);
+            const uint64_t eff_k = reverse_ord ? (p_tiles - 1ull - k) : k;
+            const uint64_t g_tile = contig_slice ? (p_base + eff_k) : (eff_k * n_aic + aic_idx);
             uint64_t byte_off = g_tile * kTileBytes;
             if (pack_16m_8m) {
                 const uint64_t grp = g_tile >> 8u;
@@ -342,16 +350,17 @@ __aicore__ inline void run_step0c_l2_readback_aic(const BenchArgs& args, uint32_
 
     uint64_t pass1_dur = 0ull;
     if (args.sub_mode >= 1u && args.sub_mode != 10u) {
-        (void)dut_sync_start(ctrl, n_aic, 0u, 15000ull);
+        const uint32_t sync_n = (args.sub_mode == 14u) ? 1u : n_aic;
+        (void)dut_sync_start(ctrl, sync_n, 0u, 15000ull);
         if (args.l2_read_mode != 2u) {
-            pass1_dur = run_read_pass(asc_load_l2_cache_mode::NORMAL_LAST_VICTIM, slice_base, my_tiles);
+            pass1_dur = run_read_pass(asc_load_l2_cache_mode::NORMAL_LAST_VICTIM, slice_base, my_tiles, false);
         }
         const uint32_t prev = atomic_add32(&ctrl->producer_done_cnt, 1u);
-        if (prev + 1u == n_aic) {
+        if (prev + 1u == sync_n) {
             store64(&ctrl->t_consumer_go_cycle, now_cycle() + 4000ull);
             dsb_ddr();
         }
-        if (args.sub_mode == 3u || args.sub_mode == 4u) return;
+        if (args.sub_mode == 3u || args.sub_mode == 4u || args.sub_mode == 14u) return;
     }
 
     // sub_mode == 8u: Equal Pass 1 warm -> 3:1 unequal (c0..15 72M, c16..31 24M) Pass 2 readback!
@@ -373,7 +382,7 @@ __aicore__ inline void run_step0c_l2_readback_aic(const BenchArgs& args, uint32_
     while (now_cycle() < t_go) {}
 
     const uint64_t t_start = now_cycle();
-    const uint64_t pass2_dur = run_read_pass(ld_mode, slice_base, my_tiles);
+    const uint64_t pass2_dur = run_read_pass(ld_mode, slice_base, my_tiles, args.sub_mode == 11u);
     const uint64_t t_end = t_start + pass2_dur;
 
     write_out_slot(out, t_start, t_end, my_tiles * kTileBytes, pass1_dur, pass2_dur, my_tiles, 3u);
