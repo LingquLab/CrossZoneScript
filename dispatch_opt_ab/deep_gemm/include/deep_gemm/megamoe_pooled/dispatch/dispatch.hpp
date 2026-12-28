@@ -6278,7 +6278,7 @@ struct DeviceIO {
         bool tx_scan_preissued = false,
         uint64_t preissued_t_scan = 0ull
     ) {
-        if (pool_size != kSplit32PoolSize || run.shape.num_ranks != kSplit32Ranks ||
+        if (pool_size != kSplit32PoolSize || (run.shape.num_ranks != 32u && run.shape.num_ranks != kSplit32Ranks) ||
             run.shape.local_experts() == 0u || run.shape.local_experts() > kFastWqeMaxLocalExperts) {
             err_code = ErrorCode::kInvalidParamOrRoute;
             err_kind = ObjectKind::kNone;
@@ -6375,7 +6375,7 @@ __attribute__((noinline)) __aicore__ void run_dispatch_split32_fast(
             // Hide Stage-A scalar (Layout copy + trace.open + clear_worker_error + ctrl_scalars reset)
             // completely behind PIPE_V by launching vf_split32_tx_route_ub IMMEDIATELY!
             if (tx_dma_preissued && pool_size == dispatch::kSplit32PoolSize &&
-                run.shape.num_ranks == dispatch::kSplit32Ranks) {
+                (run.shape.num_ranks == 32u || run.shape.num_ranks == dispatch::kSplit32Ranks)) {
                 const uint32_t R = run.shape.num_ranks;
                 const uint32_t L = run.shape.local_experts();
                 const uint32_t P = run.shape.num_topk;

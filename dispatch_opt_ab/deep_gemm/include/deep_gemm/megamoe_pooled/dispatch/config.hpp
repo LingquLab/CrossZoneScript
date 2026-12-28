@@ -1705,7 +1705,7 @@ inline void validate_dispatch_config(
     }
 
     if (split32) {
-        if (d_workers != kSplit32PoolSize || s.num_ranks != kSplit32Ranks ||
+        if (d_workers != kSplit32PoolSize || (s.num_ranks != 32u && s.num_ranks != kSplit32Ranks) ||
             s.local_experts() == 0u || s.local_experts() > kFastWqeMaxLocalExperts ||
             is_compact_return_id(run) || !is_tilexr_fast_wqe_enabled(run)) {
             throw std::invalid_argument("Split32 16TX+16RX mode requires N_D=32, R=64, L<=16, non-compact Fast-WQE");

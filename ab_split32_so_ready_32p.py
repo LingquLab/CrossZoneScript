@@ -158,7 +158,7 @@ for LR in 0 1 2 3 4 5 6 7; do
   fi
   timeout 180 "${REPO}/build/dispatch_multirank_host" "${OBJ}" \
     "${MASTER_IP}" "${PORT}" 32 "\$RANK" "\$LR" \
-    32 1024 --clock-align 1 --clock-align-lead-us 50000 \
+    32 1024 --split32 1 --clock-align 1 --clock-align-lead-us 50000 \
     --phase "${PHASE}" --warmup 10 --iters 20 \
     --t-list 1024 \
     --backend urma --intra-node urma \

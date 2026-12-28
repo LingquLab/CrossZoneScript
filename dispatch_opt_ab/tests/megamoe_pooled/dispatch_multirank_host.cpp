@@ -586,8 +586,8 @@ struct TileXRDomainState {
             //   w=8..11 : s=0 intra-cab 2-port (world+24..27), s=1 FullMesh 0..3
             //   w=12..14: s=0 inter-cab 2-port (world+28..30), s=1 FullMesh 4..6
             //   w=15    : s=0 inter-cab 2-port (world+31)
-            if (world != kSplit32Ranks || N_D != kSplit32PoolSize || !intra_node_urma) {
-                std::fprintf(stderr, "[rank %u] Split32 requires world=64, N_D=32, --intra-node urma\n", rank);
+            if ((world != 32u && world != kSplit32Ranks) || N_D != kSplit32PoolSize || !intra_node_urma) {
+                std::fprintf(stderr, "[rank %u] Split32 requires world=32/64, N_D=32, --intra-node urma\n", rank);
                 return false;
             }
             std::vector<DispatchTileXRPeerCacheEntry> h_sq_cache(
@@ -956,9 +956,9 @@ int main(int argc, char** argv) {
     const bool intra_node_urma = policy.fullmesh(Tmax);
     const bool use_split32 = (split32_arg >= 0)
                                  ? (split32_arg != 0)
-                                 : (use_urma_backend && intra_node_urma && world == kSplit32Ranks &&
+                                 : (use_urma_backend && intra_node_urma && (world == 32u || world == kSplit32Ranks) &&
                                     N_D == kSplit32PoolSize);
-    if (use_split32 && (!use_urma_backend || !intra_node_urma || world != kSplit32Ranks || N_D != kSplit32PoolSize)) {
+    if (use_split32 && (!use_urma_backend || !intra_node_urma || (world != 32u && world != kSplit32Ranks) || N_D != kSplit32PoolSize)) {
         std::fprintf(stderr, "--split32 1 requires world=64, N_D=32, --backend urma --intra-node urma\n");
         return 1;
     }
