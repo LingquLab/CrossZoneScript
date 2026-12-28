@@ -1,0 +1,471 @@
+#!/usr/bin/env python3
+"""Stop old v0.2.9 poller, fetch/archive v0.2.10 (2203d6a4), clean IBVERBS=1 build on notebook, audit, archive, and run 10/10 Step 2 tests."""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import warnings
+
+warnings.simplefilter("ignore")
+CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]")
+NO_WIN = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+REMOTE_PY = r"""import base64, hashlib, json, os, re, shutil, subprocess, sys, tarfile, time, zipfile
+from pathlib import Path
+
+cfg = json.loads(base64.b64decode(sys.argv[1]).decode("utf-8"))
+base = Path(cfg["tmp_base"])
+tgz = Path(cfg["tmp_tgz"])
+expected_src_sha = cfg["expected_src_sha"]
+sfs_verbs = Path(cfg["sfs_verbs"])
+sfs_drv = Path(cfg["sfs_drv"])
+sfs_dists = Path(cfg["sfs_dists"])
+sfs_bld_arch = Path(cfg["sfs_bld_arch"])
+py_exe = cfg["python_bin"]
+ver = cfg["version"]
+
+got_src_sha = hashlib.sha256(tgz.read_bytes()).hexdigest()
+assert got_src_sha == expected_src_sha, (got_src_sha, expected_src_sha)
+
+verbs_inc = sfs_verbs / "usr/include"
+ibv_ext_dir = sfs_drv / "include"
+if not (verbs_inc / "infiniband/verbs.h").is_file():
+    print("B0210"); print(json.dumps({"aborted": "verbs_h_missing", "verbs_inc": str(verbs_inc)})); print("E0210"); sys.exit(0)
+if not (ibv_ext_dir / "ibv_extend.h").is_file():
+    print("B0210"); print(json.dumps({"aborted": "ibv_extend_h_missing", "ibv_ext_dir": str(ibv_ext_dir)})); print("E0210"); sys.exit(0)
+
+src = base / "src"
+bld = base / "bld"
+inst = base / "inst"
+dist = base / "dist"
+ov = base / "py_overlay"
+unp = base / "unp"
+for d in (src, bld, inst, dist, ov, unp):
+    if d.exists():
+        shutil.rmtree(d)
+    d.mkdir(parents=True, exist_ok=True)
+with tarfile.open(tgz, "r:gz") as tf:
+    tf.extractall(src)
+
+# Check TILEXR_GLOBAL_CLOCK_MAX_RANKS definition in source tree
+max_ranks_hits = []
+for p in sorted(src.rglob("*")):
+    if not p.is_file() or p.suffix not in (".h", ".hpp", ".cpp", ".c", ".cmake", ".txt"):
+        continue
+    try:
+        t = p.read_text(encoding="utf-8", errors="ignore")
+    except Exception:
+        continue
+    if "TILEXR_GLOBAL_CLOCK_MAX_RANKS" in t:
+        for ln in t.splitlines():
+            if "TILEXR_GLOBAL_CLOCK_MAX_RANKS" in ln and ("define" in ln or "32768" in ln or "set(" in ln or "=" in ln):
+                max_ranks_hits.append(f"{p.relative_to(src)}:{ln.strip()[:100]}")
+max_ranks_hits = max_ranks_hits[:8]
+
+def run_sh(cmd, t=420):
+    return subprocess.run(["bash", "-c", cmd], capture_output=True, text=True, timeout=t)
+
+env_prefix = (
+    "source /usr/local/Ascend/cann-9.2.2/set_env.sh >/dev/null 2>&1 || "
+    "source /usr/local/Ascend/ascend-toolkit/set_env.sh >/dev/null 2>&1 || true; "
+    f"export ASCEND_DRIVER_PATH={str(sfs_drv)!r}; "
+)
+gen_args = ["-G", "Ninja"] if shutil.which("ninja") else []
+cfg_cmd = env_prefix + " ".join([
+    "cmake", "-S", repr(str(src)), "-B", repr(str(bld)),
+    *gen_args,
+    "-DCMAKE_BUILD_TYPE=Release",
+    "-DCMAKE_CXX_STANDARD=14",
+    f"-DCMAKE_CXX_FLAGS={('-I' + str(verbs_inc))!r}",
+    f"-DCMAKE_REQUIRED_INCLUDES={str(verbs_inc)!r}",
+    f"-DTILEXR_IBV_EXTEND_INCLUDE={str(ibv_ext_dir)!r}",
+    "-DTILEXR_BUILD_DIAGNOSTICS=ON",
+    "-DTILEXR_BUILD_RDMA=ON",
+    "-DTILEXR_DIAGNOSTICS_SOC_TYPE=Ascend950DT",
+    "-DTILEXR_BUILD_UNITEST=OFF",
+    "-DTILEXR_BUILD_EP=OFF",
+    "-DTILEXR_BUILD_COLLECTIVES=OFF",
+    "-DTILEXR_BUILD_RELAY=OFF",
+    "-DTILEXR_BUILD_ELASTIC_MEMORY=OFF",
+    "-DTILEXR_BUILD_MOONEP=OFF",
+    "-DTILEXR_BUILD_MOONEP_PLANNER=OFF",
+    "-DTILEXR_BUILD_TESTS=OFF",
+    f"-DCMAKE_INSTALL_PREFIX={str(inst)!r}",
+])
+rc_cfg = run_sh(cfg_cmd, t=180)
+out = {
+    "uid": os.getuid(),
+    "host": os.uname().nodename,
+    "max_ranks_hits": max_ranks_hits,
+    "cfg_rc": rc_cfg.returncode,
+    "cfg_lines": [l.strip()[:140] for l in ((rc_cfg.stdout or "") + "\n" + (rc_cfg.stderr or "")).splitlines() if any(k in l.lower() for k in ("verbs", "ibv", "rdma", "dav-", "soc ", "error"))][:14],
+}
+if rc_cfg.returncode != 0:
+    out["cfg_tail"] = ((rc_cfg.stdout or "") + "\n" + (rc_cfg.stderr or ""))[-1000:]
+    print("B0210"); print(json.dumps(out)); print("E0210"); sys.exit(0)
+
+cache_txt = (bld / "CMakeCache.txt").read_text(encoding="utf-8", errors="replace")
+out["cache_ibv_lines"] = [l.strip() for l in cache_txt.splitlines() if "TILEXR_HAVE_IBV" in l or "TILEXR_BUILD_RDMA:" in l or "TILEXR_IBV_EXTEND_INCLUDE:" in l]
+out["have_ibverbs_header"] = ("TILEXR_HAVE_IBVERBS_HEADER:INTERNAL=1" in cache_txt)
+out["have_ibv_extend_header"] = ("TILEXR_HAVE_IBV_EXTEND_HEADER:INTERNAL=1" in cache_txt)
+if not out["have_ibverbs_header"]:
+    out["aborted"] = "ibverbs_header_not_1"
+    print("B0210"); print(json.dumps(out)); print("E0210"); sys.exit(0)
+
+ncpu = max(8, min(32, os.cpu_count() or 16))
+rc_bld = run_sh(env_prefix + f"cmake --build {str(bld)!r} --parallel {ncpu}", t=420)
+out["bld_rc"] = rc_bld.returncode
+if rc_bld.returncode != 0:
+    out["bld_tail"] = ((rc_bld.stdout or "") + "\n" + (rc_bld.stderr or ""))[-1200:]
+    print("B0210"); print(json.dumps(out)); print("E0210"); sys.exit(0)
+
+flags_p = bld / "src/comm/CMakeFiles/tile-comm.dir/flags.make"
+if flags_p.is_file():
+    ft = flags_p.read_text(encoding="utf-8", errors="replace")
+    out["tile_comm_have_ibverbs_def"] = ("-DTILEXR_HAVE_IBVERBS=1" in ft)
+    out["tile_comm_have_ibv_extend_def"] = ("-DTILEXR_HAVE_IBV_EXTEND=1" in ft)
+
+rc_ins = run_sh(env_prefix + f"cmake --install {str(bld)!r}", t=120)
+out["ins_rc"] = rc_ins.returncode
+if rc_ins.returncode != 0:
+    out["ins_tail"] = ((rc_ins.stdout or "") + "\n" + (rc_ins.stderr or ""))[-600:]
+    print("B0210"); print(json.dumps(out)); print("E0210"); sys.exit(0)
+
+rc_whl = run_sh(env_prefix + f"{py_exe!r} {str(src / 'scripts/build_straggler_wheel.py')!r} --install-prefix {str(inst)!r} --output-dir {str(dist)!r} --version {ver}", t=120)
+out["whl_rc"] = rc_whl.returncode
+whls = sorted(dist.glob("*.whl"))
+if rc_whl.returncode != 0 or not whls:
+    out["whl_tail"] = ((rc_whl.stdout or "") + "\n" + (rc_whl.stderr or ""))[-500:]
+    print("B0210"); print(json.dumps(out)); print("E0210"); sys.exit(0)
+
+whl = whls[0]
+raw = whl.read_bytes()
+wsha = hashlib.sha256(raw).hexdigest()
+with zipfile.ZipFile(whl, "r") as zf:
+    names = sorted(zf.namelist())
+    zf.extractall(unp)
+    meta_name = next(n for n in names if n.endswith(".dist-info/METADATA"))
+    meta_txt = zf.read(meta_name).decode("utf-8", "replace")
+
+req_syms = (
+    "TileXRProbePublishGlobal",
+    "TileXRProbeSetEnabled",
+    "TileXRProbeIsEnabled",
+    "TileXRProbeVisitGroups",
+    "TileXRProbeRetire",
+    "TileXRProbeStartStep",
+    "TileXRProbeRotate",
+)
+lib_dir = unp / "tilexr_straggler" / "lib"
+so_audit = {}
+ld_env = env_prefix + f"export LD_LIBRARY_PATH={str(lib_dir)!r}:$LD_LIBRARY_PATH; "
+for so_p in sorted(lib_dir.glob("*.so")):
+    re_d = run_sh(f"readelf -d {str(so_p)!r}", t=20).stdout
+    rpaths = [l.strip() for l in re_d.splitlines() if "RPATH" in l or "RUNPATH" in l]
+    ldd_r = run_sh(ld_env + f"ldd {str(so_p)!r}", t=20).stdout
+    missing = [l.strip() for l in ldd_r.splitlines() if "not found" in l]
+    nm_r = run_sh(f"nm -D --defined-only {str(so_p)!r}", t=20).stdout
+    hdr_lines = [l.strip() for l in run_sh(f"readelf -h {str(so_p)!r}", t=10).stdout.splitlines() if "Machine:" in l]
+    probes = [s for s in req_syms if s in nm_r]
+    info = {
+        "size": so_p.stat().st_size,
+        "machine": hdr_lines[0] if hdr_lines else "",
+        "rpaths": rpaths,
+        "has_origin": any("$ORIGIN" in x for x in rpaths),
+        "has_devlib": any("devlib" in x for x in rpaths),
+        "missing": missing,
+        "nm_TileXRModelUpdateGlobal": ("TileXRModelUpdateGlobal" in nm_r),
+        "probe_symbols_n": len(probes),
+        "probe_symbols_all7": (len(probes) == 7),
+        "has_legacy_TileXRProbePublish": bool(re.search(r"\bTileXRProbePublish\b", nm_r)),
+    }
+    if so_p.name == "libtile-comm.so":
+        st_tc = run_sh(f"strings {str(so_p)!r}", t=20).stdout
+        info["has_str_RDMA_selected"] = ("RDMA selected" in st_tc)
+        info["has_str_Auto_discovered_RDMA"] = ("Auto-discovered RDMA NIC" in st_tc)
+    if so_p.name == "libtilexr_hccl_probe.so":
+        st_pr = run_sh(f"strings {str(so_p)!r}", t=20).stdout
+        info["has_str_EVERY"] = ("TILEXR_HCCL_PROBE_EVERY" in st_pr)
+        info["has_str_FORMAT"] = ("TILEXR_HCCL_PROBE_FORMAT" in st_pr)
+    so_audit[so_p.name] = info
+
+dl_py = (
+    "import ctypes; from pathlib import Path; "
+    f"ld = Path({str(lib_dir)!r}); "
+    "res = {n: ('OK' if ctypes.CDLL(str(ld/n), mode=ctypes.RTLD_GLOBAL) else 'NONE') for n in ('libtile-comm.so','libtilexr-diagnostics.so','libtilexr-clock.so','libtilexr_hccl_probe.so')}; "
+    "print('DL=' + str(res))"
+)
+dl_r = run_sh(ld_env + f"{py_exe!r} -B -c {dl_py!r}", t=30)
+
+out["wheel"] = {
+    "name": whl.name,
+    "path": str(whl),
+    "size": len(raw),
+    "sha256": wsha,
+    "entry_count": len(names),
+    "has_host_tcp": any("_host_tcp.py" in n for n in names),
+    "metadata_version": next((ln.split(":", 1)[1].strip() for ln in meta_txt.splitlines() if ln.startswith("Version:")), ""),
+    "so_audit": so_audit,
+    "dlopen_rc": dl_r.returncode,
+    "dlopen_out": next((l for l in (dl_r.stdout or "").splitlines() if l.startswith("DL=")), ""),
+}
+out["cache_path"] = str(bld / "CMakeCache.txt")
+
+# Persist to SFS (naturally ma-user owned)
+sfs_dists.mkdir(parents=True, exist_ok=True)
+sfs_bld_arch.mkdir(parents=True, exist_ok=True)
+tmp_whl = sfs_dists / (whl.name + ".tmp")
+shutil.copy2(whl, tmp_whl)
+os.replace(tmp_whl, sfs_dists / whl.name)
+(sfs_dists / (whl.name + ".sha256")).write_text(f"{wsha}  {whl.name}\n", encoding="utf-8")
+tmp_cc = sfs_bld_arch / "CMakeCache.txt.tmp"
+shutil.copy2(bld / "CMakeCache.txt", tmp_cc)
+os.replace(tmp_cc, sfs_bld_arch / "CMakeCache.txt")
+(sfs_bld_arch / "audit.json").write_text(json.dumps(out, indent=2), encoding="utf-8")
+out["sfs_wheel"] = str(sfs_dists / whl.name)
+
+# Step 2: isolated --target install + all 10 Linux/Gloo suites (0 skip)
+pip_r = run_sh(f"{py_exe!r} -m pip install --no-deps --upgrade --target {str(ov)!r} {str(whl)!r}", t=90)
+out["pip_rc"] = pip_r.returncode
+bin_dir = ov / "bin"
+bin_dir.mkdir(exist_ok=True)
+cli_exe = bin_dir / "tilexr-straggler"
+cli_exe.write_text(f"#!{py_exe}\nimport sys\nfrom tilexr_straggler.cli import main\nraise SystemExit(main())\n", encoding="utf-8")
+cli_exe.chmod(0o755)
+
+env_p = dict(os.environ)
+env_p["PATH"] = f"{bin_dir}:{os.path.dirname(py_exe)}:" + env_p.get("PATH", "")
+env_p["PYTHONPATH"] = f"{ov}:{src}:{src/'tools/straggler'}:" + env_p.get("PYTHONPATH", "")
+env_p["LD_LIBRARY_PATH"] = f"{ov/'tilexr_straggler/lib'}:" + env_p.get("LD_LIBRARY_PATH", "")
+env_p["PYTHONUNBUFFERED"] = "1"
+
+runner_snip = (
+    "import importlib, sys, traceback, types, unittest\n"
+    "src, mod, sub, ov = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]\n"
+    "for p in (src + '/tests/diagnostics/' + sub, src + '/tests/diagnostics', src + '/tools/straggler', src, ov):\n"
+    "    if p not in sys.path: sys.path.insert(0, p)\n"
+    "for k in list(sys.modules):\n"
+    "    if k == 'tests' or k.startswith('tests.'): del sys.modules[k]\n"
+    "_t = types.ModuleType('tests'); _t.__path__ = [src + '/tests']; sys.modules['tests'] = _t\n"
+    "_d = types.ModuleType('tests.diagnostics'); _d.__path__ = [src + '/tests/diagnostics']; sys.modules['tests.diagnostics'] = _d; _t.diagnostics = _d\n"
+    "_s = types.ModuleType('tests.diagnostics.' + sub); _s.__path__ = [src + '/tests/diagnostics/' + sub]; sys.modules['tests.diagnostics.' + sub] = _s; setattr(_d, sub, _s)\n"
+    "try: m = importlib.import_module(mod)\n"
+    "except Exception: traceback.print_exc(); raise SystemExit(2)\n"
+    "res = unittest.TextTestRunner(verbosity=2).run(unittest.defaultTestLoader.loadTestsFromModule(m))\n"
+    "raise SystemExit(0 if res.wasSuccessful() else 1)\n"
+)
+
+ut_mods = [
+    ("tests.diagnostics.integration.test_compact_v3", "integration"),
+    ("tests.diagnostics.integration.test_training_session", "integration"),
+    ("tests.diagnostics.integration.test_phase2a_dynamic", "integration"),
+    ("tests.diagnostics.integration.test_hierarchical_clock", "integration"),
+    ("tests.diagnostics.integration.test_pangu_probe_step", "integration"),
+    ("tests.diagnostics.unit.test_clock_residual", "unit"),
+]
+step2 = {}
+for mod, sub in ut_mods:
+    tn = mod.split(".")[-1]
+    ts = time.monotonic()
+    r = subprocess.run([py_exe, "-B", "-c", runner_snip, str(src), mod, sub, str(ov)], cwd=str(src), env=env_p, capture_output=True, text=True, timeout=240)
+    dt = round(time.monotonic() - ts, 3)
+    comb = ((r.stdout or "") + "\n" + (r.stderr or "")).replace("\r", "")
+    ran = " | ".join(l.strip() for l in comb.splitlines() if l.startswith("Ran ") or l.strip() in ("OK", "FAILED") or l.startswith("FAILED ("))
+    skips = [l.strip()[:120] for l in comb.splitlines() if " ... skipped " in l]
+    step2[tn] = {"rc": r.returncode, "wall_s": dt, "summary": ran[:180], "skips": skips[:4], "tail": [l.strip()[:140] for l in comb.splitlines() if l.strip()][-6:] if r.returncode != 0 else []}
+
+ts = time.monotonic()
+rp = subprocess.run([py_exe, "-B", "tests/diagnostics/integration/test_probe_segments.py", "-v"], cwd=str(src), env=env_p, capture_output=True, text=True, timeout=180)
+dt = round(time.monotonic() - ts, 3)
+pcomb = ((rp.stdout or "") + "\n" + (rp.stderr or "")).replace("\r", "")
+step2["test_probe_segments"] = {
+    "rc": rp.returncode, "wall_s": dt,
+    "lines": [l.strip() for l in pcomb.splitlines() if " ... " in l or l.startswith("Ran ") or l.strip() in ("OK", "FAILED") or l.startswith("FAILED (")],
+    "tail": [l.strip()[:140] for l in pcomb.splitlines() if l.strip()][-6:] if rp.returncode != 0 else [],
+}
+
+for script_name in ("test_hccl_probe_analysis.py", "test_perfetto_export.py", "test_timestamp_analysis.py"):
+    sp = src / "tests/diagnostics/integration" / script_name
+    ts = time.monotonic()
+    rs = subprocess.run([py_exe, "-B", str(sp), str(cli_exe)], cwd=str(src), env=env_p, capture_output=True, text=True, timeout=180)
+    dt = round(time.monotonic() - ts, 3)
+    scomb = ((rs.stdout or "") + "\n" + (rs.stderr or "")).replace("\r", "")
+    step2[script_name.replace(".py", "")] = {
+        "rc": rs.returncode, "wall_s": dt,
+        "summary": " | ".join(l.strip()[:80] for l in scomb.splitlines() if l.startswith("Ran ") or l.strip() in ("OK", "PASS") or "passed" in l.lower())[:140],
+        "tail": [l.strip()[:140] for l in scomb.splitlines() if l.strip()][-6:] if rs.returncode != 0 else [],
+    }
+out["step2"] = step2
+
+# Update persisted audit.json with step2 results
+(sfs_bld_arch / "audit.json").write_text(json.dumps(out, indent=2), encoding="utf-8")
+
+# Capture key v0.2.10 API hints for Step 3 wrapper
+sg_txt = (unp / "tilexr_straggler/segments.py").read_text(encoding="utf-8", errors="replace")
+tr_txt = (unp / "tilexr_straggler/training.py").read_text(encoding="utf-8", errors="replace")
+dc_txt = (unp / "tilexr_straggler/dynamic_control.py").read_text(encoding="utf-8", errors="replace")
+out["v0210_api"] = {
+    "tr_has_export_root": "export_root" in tr_txt,
+    "sg_has_export_root": "export_root" in sg_txt,
+    "sg_has_auto_recal": "auto_recalibrate_interval_s" in sg_txt,
+    "sg_has_allow_control": "allow_control" in sg_txt,
+    "dc_params_only": ('params.get("set_sampling")' in dc_txt or "params.get('set_sampling')" in dc_txt),
+    "dc_has_for_sampled_steps": "for_sampled_steps" in dc_txt,
+}
+
+print("B0210")
+print(json.dumps(out))
+print("E0210")
+"""
+
+PULL_FILE_PY = """import base64, sys
+from pathlib import Path
+print("BF_B64")
+print(base64.b64encode(Path(sys.argv[1]).read_bytes()).decode("ascii"))
+print("EF_B64")
+"""
+
+
+def _clean(t: object, lim: int = 300) -> str:
+    s = CTRL_RE.sub("?", str(t).replace("\r\n", "\n").replace("\r", "\n"))
+    return s if len(s) <= lim else s[:lim] + "...[trunc]"
+
+
+def _stop_old_poller(work_dir_str: str) -> dict:
+    wd = Path(work_dir_str)
+    pid_p = wd / "pid.txt"
+    if not pid_p.is_file():
+        return {"found": False}
+    try:
+        pid = int(pid_p.read_text(encoding="utf-8").strip())
+    except Exception:
+        return {"found": True, "bad_pid": True}
+    chk = subprocess.run(["tasklist", "/FI", f"PID eq {pid}", "/FO", "CSV", "/NH"], capture_output=True, text=True, timeout=10, creationflags=NO_WIN)
+    alive = f'"{pid}"' in (chk.stdout or "")
+    killed = False
+    if alive:
+        subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"], capture_output=True, timeout=15, creationflags=NO_WIN)
+        killed = True
+    return {"found": True, "pid": pid, "was_alive": alive, "killed": killed}
+
+
+def _pull_file(c_ssh, py_bin, remote_path: str, local_dst: Path) -> tuple[bool, int, str]:
+    rp = subprocess.run(c_ssh + [f"{py_bin} -B - {shlex.quote(remote_path)}"], input=PULL_FILE_PY.encode("utf-8"), capture_output=True, timeout=120, creationflags=NO_WIN)
+    pso = rp.stdout.decode("utf-8", "replace").replace("\r", "")
+    if "BF_B64\n" not in pso or "EF_B64" not in pso:
+        return False, 0, ""
+    raw = base64.b64decode(pso.split("BF_B64\n", 1)[1].split("EF_B64", 1)[0].strip().replace("\n", ""))
+    local_dst.write_bytes(raw)
+    return True, len(raw), hashlib.sha256(raw).hexdigest()
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--args-file", required=True)
+    ns = parser.parse_args()
+    args = json.loads(Path(ns.args_file).read_text(encoding="utf-8"))
+
+    # Step 0: stop old v0.2.9 poller so the target job cannot accidentally launch 0.2.9
+    stop_res = _stop_old_poller(args["old_poller_dir"])
+
+    # Step 1a: green git fetch + exact 40-char SHA check + git archive
+    repo_dir = args["green_repo_dir"]
+    branch = args["branch"]
+    exp_sha = args["expected_commit"]
+    out_dir = Path(args["green_out_dir"])
+    out_dir.mkdir(parents=True, exist_ok=True)
+    fr = subprocess.run(["git", "-C", repo_dir, "fetch", "origin", branch], capture_output=True, text=True, timeout=120, creationflags=NO_WIN)
+    if fr.returncode != 0:
+        sys.stdout.write(json.dumps({"stop_old": stop_res, "aborted": "git_fetch_failed", "rc": fr.returncode, "err": _clean(fr.stderr, 260)}) + "\n")
+        return 0
+    fhead = subprocess.run(["git", "-C", repo_dir, "rev-parse", "FETCH_HEAD"], capture_output=True, text=True, timeout=20, creationflags=NO_WIN).stdout.strip()
+    if fhead != exp_sha:
+        # Also verify exact commit object exists locally in case branch moved
+        cat_rc = subprocess.run(["git", "-C", repo_dir, "cat-file", "-e", f"{exp_sha}^{{commit}}"], capture_output=True, timeout=15, creationflags=NO_WIN).returncode
+        if cat_rc != 0:
+            sys.stdout.write(json.dumps({"stop_old": stop_res, "aborted": "sha_mismatch", "fetch_head": fhead, "expected": exp_sha}) + "\n")
+            return 0
+    tgz_local = out_dir / "tilexr-src.tar.gz"
+    ar = subprocess.run(["git", "-C", repo_dir, "archive", "--format=tar.gz", exp_sha, "-o", str(tgz_local)], capture_output=True, text=True, timeout=120, creationflags=NO_WIN)
+    if ar.returncode != 0 or not tgz_local.is_file():
+        sys.stdout.write(json.dumps({"stop_old": stop_res, "aborted": "git_archive_failed", "rc": ar.returncode, "err": _clean(ar.stderr, 240)}) + "\n")
+        return 0
+    src_raw = tgz_local.read_bytes()
+    src_sha = hashlib.sha256(src_raw).hexdigest()
+
+    # Step 1b: stream archive to build notebook (ma-user) and run clean IBVERBS=1 build + audit + Step 2
+    ssh_bin = args.get("ssh_bin") or shutil.which("ssh") or "ssh"
+    opts = [
+        "-F", "none", "-T", "-i", args["key_path"], "-p", str(int(args["peer_port"])),
+        "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null",
+        "-o", "BatchMode=yes", "-o", "IdentitiesOnly=yes", "-o", "ConnectTimeout=15",
+        "-o", "ServerAliveInterval=30", "-o", "ServerAliveCountMax=30",
+        "-o", "LogLevel=ERROR",
+    ]
+    c_ssh = [ssh_bin, *opts, f"{args['peer_user']}@{args['entry_host']}"]
+    tmp_base = args["tmp_base"]
+    tmp_tgz = f"{tmp_base}/tilexr-src.tar.gz"
+    subprocess.run(c_ssh + [f"mkdir -p {shlex.quote(tmp_base)}"], capture_output=True, timeout=25, creationflags=NO_WIN)
+    with tgz_local.open("rb") as ft:
+        up = subprocess.run(c_ssh + [f"cat > {shlex.quote(tmp_tgz)}"], stdin=ft, capture_output=True, timeout=180, creationflags=NO_WIN)
+        if up.returncode != 0:
+            sys.stdout.write(json.dumps({"stop_old": stop_res, "aborted": "src_upload_failed", "rc": up.returncode}) + "\n")
+            return 0
+
+    cfg_b64 = base64.b64encode(json.dumps({
+        "tmp_base": tmp_base,
+        "tmp_tgz": tmp_tgz,
+        "expected_src_sha": src_sha,
+        "sfs_verbs": args["sfs_verbs"],
+        "sfs_drv": args["sfs_drv"],
+        "sfs_dists": args["sfs_dists"],
+        "sfs_bld_arch": args["sfs_bld_arch"],
+        "python_bin": args["python_bin"],
+        "version": args["version"],
+    }).encode("utf-8")).decode("ascii")
+    rb = subprocess.run(c_ssh + [f"{args['python_bin']} -B - {cfg_b64}"], input=REMOTE_PY.encode("utf-8"), capture_output=True, timeout=840, creationflags=NO_WIN)
+    so = rb.stdout.decode("utf-8", "replace").replace("\r", "")
+    if "B0210\n" not in so or "E0210" not in so:
+        sys.stdout.write(json.dumps({"stop_old": stop_res, "aborted": "parse_fail", "rc": rb.returncode, "err": _clean(rb.stderr.decode("utf-8", "replace"), 300), "tail": _clean(so[-300:], 300)}) + "\n")
+        return 0
+    res = json.loads(so.split("B0210\n", 1)[1].split("E0210", 1)[0].strip())
+    res["stop_old"] = stop_res
+    res["fetch_head"] = fhead
+    res["src_archive"] = {"path": str(tgz_local), "size": len(src_raw), "sha256": src_sha}
+
+    if "wheel" in res and res.get("have_ibverbs_header"):
+        whl_dst = out_dir / res["wheel"]["name"]
+        ok_w, w_sz, w_sha = _pull_file(c_ssh, args["python_bin"], res["wheel"]["path"], whl_dst)
+        assert ok_w and w_sha == res["wheel"]["sha256"], (ok_w, w_sha, res["wheel"]["sha256"])
+        cc_dst = out_dir / "CMakeCache.txt"
+        ok_c, c_sz, c_sha = _pull_file(c_ssh, args["python_bin"], res["cache_path"], cc_dst)
+        res["green_archive"] = {"path": str(whl_dst), "size": w_sz, "sha256": w_sha, "sha_match": True, "cache_ok": ok_c}
+        aud_dst = out_dir / "audit.json"
+        aud_txt = json.dumps(res, indent=2)
+        aud_dst.write_text(aud_txt, encoding="utf-8")
+        a_sha = hashlib.sha256(aud_dst.read_bytes()).hexdigest()
+        sums_lines = [
+            f"{src_sha}  {tgz_local.name}",
+            f"{w_sha}  {whl_dst.name}",
+            f"{a_sha}  {aud_dst.name}",
+        ]
+        if ok_c:
+            sums_lines.append(f"{c_sha}  {cc_dst.name}")
+        (out_dir / "SHA256SUMS.txt").write_text("\n".join(sums_lines) + "\n", encoding="utf-8")
+
+    sys.stdout.write(json.dumps(res, ensure_ascii=True) + "\n")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
