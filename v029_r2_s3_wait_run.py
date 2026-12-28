@@ -122,12 +122,17 @@ def _probe_idle(cfg):
     so = r.stdout.decode("utf-8", "replace").replace("\r", "")
     if "BWP\n" in so and "EWP" in so:
         w = json.loads(so.split("BWP\n", 1)[1].split("EWP", 1)[0].strip())
-        all_idle = (
-            len(w) == len(idxs)
-            and all(v.get("ok") and v.get("idle") == 8 and v.get("busy_n") == 0 and v.get("leftover_n") == 0 for v in w.values())
-        )
-        return {"reachable": True, "all_idle": all_idle, "workers": w}
-    return {"reachable": False, "all_idle": False, "rc": r.returncode, "err": _clean(r.stderr.decode("utf-8", "replace"), 160), "workers": {}}
+        need_n = int(cfg.get("min_idle_workers", len(idxs)))
+        idle_idxs = sorted(int(k) for k, v in w.items() if v.get("ok") and v.get("idle") == 8 and v.get("busy_n") == 0 and v.get("leftover_n") == 0)
+        return {"reachable": True, "all_idle": len(idle_idxs) >= need_n, "idle_idxs": idle_idxs, "need_n": need_n, "workers": w}
+    return {"reachable": False, "all_idle": False, "idle_idxs": [], "rc": r.returncode, "err": _clean(r.stderr.decode("utf-8", "replace"), 160), "workers": {}}
+
+
+def _pin_worker_subset(work_dir: Path, args_name: str, selected_idxs):
+    ap = work_dir / args_name
+    obj = json.loads(ap.read_text(encoding="utf-8"))
+    obj["remote_cfg"]["worker_indices"] = list(selected_idxs)
+    _save_json(ap, obj)
 
 
 def _run_stage(work_dir: Path, entry_name: str, args_name: str, out_path: Path, timeout_s: int):
@@ -218,7 +223,9 @@ def main():
                 continue
             st["unreachable_streak"] = 0
             if pr.get("all_idle"):
-                _log(log_path, f"poll#{st['polls']} all 4 workers idle (1/2), confirming in {confirm_s}s")
+                cand = set(pr.get("idle_idxs") or [])
+                need_n = int(pr.get("need_n") or 4)
+                _log(log_path, f"poll#{st['polls']} idle>={need_n} {sorted(cand)} (1/2), confirming in {confirm_s}s")
                 _save_json(status_path, st)
                 time.sleep(confirm_s)
                 pr2 = _probe_idle(cfg)
@@ -226,10 +233,13 @@ def main():
                 st["last_probe"] = pr2
                 st["updated_at"] = _now()
                 st["elapsed_s"] = round(time.monotonic() - t0, 1)
-                if pr2.get("reachable") and pr2.get("all_idle"):
-                    _log(log_path, f"poll#{st['polls']} confirmed idle (2/2) for {phase}")
+                both = sorted(cand & set(pr2.get("idle_idxs") or []))
+                if pr2.get("reachable") and len(both) >= need_n:
+                    chosen = both[:need_n]
+                    st["selected_workers"] = chosen
+                    _log(log_path, f"poll#{st['polls']} confirmed idle (2/2) for {phase}: {chosen}")
                     _save_json(status_path, st)
-                    return True
+                    return chosen
                 _log(log_path, f"poll#{st['polls']} confirm failed, resuming poll")
             else:
                 ws = {k: (v.get("idle"), v.get("busy_n")) for k, v in (pr.get("workers") or {}).items()}
@@ -241,12 +251,14 @@ def main():
         while not st["n12_done"]:
             st["state"] = "polling_n12"
             _save_json(status_path, st)
-            if not wait_until_idle("n12"):
+            chosen = wait_until_idle("n12")
+            if not chosen:
                 return 0
+            _pin_worker_subset(work_dir, "n12_args.json", chosen)
             st["state"] = "running_n12"
             st["updated_at"] = _now()
             _save_json(status_path, st)
-            _log(log_path, "launching v029_r2_s3_n1n2.py")
+            _log(log_path, f"launching n12 on workers={chosen}")
             rc, data = _run_stage(work_dir, "run_n12.py", "n12_args.json", n12_out, 960)
             st["updated_at"] = _now()
             st["elapsed_s"] = round(time.monotonic() - t0, 1)
@@ -272,12 +284,14 @@ def main():
         while not st["n3_done"]:
             st["state"] = "polling_n3"
             _save_json(status_path, st)
-            if not wait_until_idle("n3"):
+            chosen = wait_until_idle("n3")
+            if not chosen:
                 return 0
+            _pin_worker_subset(work_dir, "n3_args.json", chosen)
             st["state"] = "running_n3"
             st["updated_at"] = _now()
             _save_json(status_path, st)
-            _log(log_path, "launching v029_r2_s3_n3.py")
+            _log(log_path, f"launching n3 on workers={chosen}")
             rc, data = _run_stage(work_dir, "run_n3.py", "n3_args.json", n3_out, 960)
             st["updated_at"] = _now()
             st["elapsed_s"] = round(time.monotonic() - t0, 1)
@@ -371,6 +385,17 @@ def main() -> int:
             "ssh_bin": args["ssh_bin"],
             "remote_cfg": args["remote_cfg"],
         }
+        old_stop = None
+        for od in args.get("stop_old_dirs") or []:
+            op = Path(od) / "pid.txt"
+            if op.is_file():
+                try:
+                    opid = int(op.read_text(encoding="utf-8").strip())
+                    if _pid_alive(opid) and os.name == "nt":
+                        subprocess.run(["taskkill", "/PID", str(opid), "/T", "/F"], capture_output=True, timeout=15, creationflags=NO_WIN)
+                        old_stop = {"dir": od, "pid": opid, "killed": True}
+                except Exception:
+                    pass
         (work_dir / "cfg.json").write_text(json.dumps({
             **common_args,
             "poll_interval_s": int(args.get("poll_interval_s", 60)),
@@ -378,6 +403,7 @@ def main() -> int:
             "max_wait_s": int(args.get("max_wait_s", 21600)),
             "max_unreachable_streak": int(args.get("max_unreachable_streak", 10)),
             "max_race_retries": int(args.get("max_race_retries", 5)),
+            "min_idle_workers": int(args.get("min_idle_workers", 4)),
         }, ensure_ascii=True, indent=1), encoding="utf-8")
         (work_dir / "n12_args.json").write_text(json.dumps(common_args, ensure_ascii=True), encoding="utf-8")
         (work_dir / "n3_args.json").write_text(json.dumps(common_args, ensure_ascii=True), encoding="utf-8")
@@ -400,7 +426,7 @@ def main() -> int:
         alive = _pid_alive(proc.pid)
         st = json.loads(status_path.read_text(encoding="utf-8")) if status_path.is_file() else {}
         tail = log_path.read_text(encoding="utf-8", errors="replace").splitlines()[-6:] if log_path.is_file() else []
-        sys.stdout.write(json.dumps({"started": True, "pid": proc.pid, "alive_after_3s": alive, "work_dir": str(work_dir), "status": st, "log_tail": tail}, ensure_ascii=True) + "\n")
+        sys.stdout.write(json.dumps({"started": True, "old_stop": old_stop, "pid": proc.pid, "alive_after_3s": alive, "work_dir": str(work_dir), "status": st, "log_tail": tail}, ensure_ascii=True) + "\n")
         return 0
 
     if mode == "status":

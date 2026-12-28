@@ -138,7 +138,12 @@ def _ssh_argv(ip, cmd):
     ]
 
 
+def _local_eth0_ip():
+    return subprocess.run(["ip", "-4", "-o", "addr", "show", "eth0"], capture_output=True, text=True).stdout.split()[3].split("/")[0]
+
+
 def _worker_idle(worker_ips):
+    my_ip = _local_eth0_ip()
     code = (
         "import json, os, subprocess\n"
         "smi=subprocess.run(['npu-smi','info'],capture_output=True,text=True,timeout=10).stdout\n"
@@ -153,7 +158,7 @@ def _worker_idle(worker_ips):
     )
     def one(it):
         idx, ip = it
-        av = ["python3", "-B", "-"] if idx == 0 else _ssh_argv(ip, "python3 -B -")
+        av = ["python3", "-B", "-"] if ip == my_ip else _ssh_argv(ip, "python3 -B -")
         r = subprocess.run(av, input=code, capture_output=True, text=True, timeout=25)
         so = (r.stdout or "").replace("\r", "")
         if "BC\n" in so and "EC" in so:
@@ -164,6 +169,7 @@ def _worker_idle(worker_ips):
 
 
 def _install_verify(worker_ips, py_bin, whl_path: str):
+    my_ip = _local_eth0_ip()
     code = (
         "import json, subprocess, sys\n"
         f"r=subprocess.run([{py_bin!r},'-m','pip','install','--no-deps','--force-reinstall',{whl_path!r}],capture_output=True,text=True,timeout=120)\n"
@@ -174,7 +180,7 @@ def _install_verify(worker_ips, py_bin, whl_path: str):
     )
     def one(it):
         idx, ip = it
-        av = [py_bin, "-B", "-"] if idx == 0 else _ssh_argv(ip, f"{py_bin} -B -")
+        av = [py_bin, "-B", "-"] if ip == my_ip else _ssh_argv(ip, f"{py_bin} -B -")
         r = subprocess.run(av, input=code, capture_output=True, text=True, timeout=150)
         so = (r.stdout or "").replace("\r", "")
         if "BI\n" in so and "EI" in so:
@@ -367,6 +373,8 @@ def _run_pangu(cfg, tag, iters, extra_env, wrapper_src, trig_fn, port, base_dir:
         "runpy.run_module('PanGu.entrypoints.pretrain_omni',run_name='__main__')",
     ])
 
+    my_ip = _local_eth0_ip()
+
     def launch(it):
         nr, ip = it
         lf = log_dir / f"node{nr}.log"
@@ -396,7 +404,7 @@ def _run_pangu(cfg, tag, iters, extra_env, wrapper_src, trig_fn, port, base_dir:
             f"torchrun --nnodes={len(worker_ips)} --nproc_per_node=8 --node_rank={nr} --master_addr={worker_ips[0]} --master_port={port} {shlex.quote(lpy)} " + " ".join(shlex.quote(str(x)) for x in extra_args) + f" >{shlex.quote(str(lf))} 2>&1",
             "exit $?",
         ]
-        av = ["bash", "-s"] if nr == 0 else _ssh_argv(ip, "bash -s")
+        av = ["bash", "-s"] if ip == my_ip else _ssh_argv(ip, "bash -s")
         p = subprocess.Popen(av, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True)
         p.stdin.write("\n".join(lines) + "\n")
         p.stdin.close()
