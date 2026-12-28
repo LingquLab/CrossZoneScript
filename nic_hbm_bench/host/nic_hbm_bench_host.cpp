@@ -353,7 +353,9 @@ struct Runtime {
     void flush_cold_l2() {
         if (opt.cold_l2 == 0u) return;
         struct { void* buf; uint64_t bytes; } ka{d_flush, kColdFlushBytes};
-        acl_check(aclrtLaunchKernel(k_flush, 32u, &ka, sizeof(ka), stream), "launch nic_flush_l2_kernel");
+        acl_check(aclrtLaunchKernelWithHostArgs(k_flush, 32u, stream, nullptr,
+                                                &ka, sizeof(ka), nullptr, 0),
+                  "launch nic_flush_l2_kernel");
         acl_check(aclrtSynchronizeStream(stream), "sync flush_cold_l2");
     }
 
@@ -456,7 +458,9 @@ RankTrialMetric run_one_trial(Runtime& rt, const BenchCase& bc, uint64_t trial_s
     rt.barrier(0x50000000ull + trial_seq);
 
     struct { void* args_ptr; } lp{rt.d_args};
-    acl_check(aclrtLaunchKernel(rt.k_bench, 32u, &lp, sizeof(lp), rt.stream), "launch nic_hbm_bench_kernel");
+    acl_check(aclrtLaunchKernelWithHostArgs(rt.k_bench, 32u, rt.stream, nullptr,
+                                            &lp, sizeof(lp), nullptr, 0),
+              "launch nic_hbm_bench_kernel");
     acl_check(aclrtSynchronizeStream(rt.stream), "sync nic_hbm_bench_kernel");
 
     std::vector<NicWorkerOut> h_out(kOutSlotCount);
