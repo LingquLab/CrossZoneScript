@@ -842,6 +842,54 @@ void run_step0u(BenchContext& ctx, int trials) {
     }
 }
 
+void run_step0g(BenchContext& ctx, int trials) {
+    // Part 1: 96 MiB 3:1 unequal granularity check:
+    //   sm=1: Equal baseline
+    //   sm=6: Heavy c0..15 (72M), Light c16..31 (24M)
+    //   sm=7: Even/Odd alternating (each half-chip = 48M, heavy core still 4.5M)
+    //   sm=8: Equal Pass 1 warm -> Heavy c0..15 (72M), Light c16..31 (24M) Pass 2
+    struct Cfg { uint32_t sm; const char* name; const char* mode; };
+    const Cfg cfgs[] = {
+        {1u, "96M_equal_1to1",       "Equal_1to1"},
+        {6u, "96M_half_c0_15_heavy", "Half_3to1"},
+        {7u, "96M_evenodd_heavy",    "EvenOdd_3to1"},
+        {8u, "96M_eqP1_halfP2",      "EqP1_HalfP2"},
+    };
+    for (const auto& c : cfgs) {
+        BenchArgs a = ctx.make_base_args(BenchCaseId::kStep0c_L2CapReadback);
+        a.dut_cores = 32u;
+        a.sub_mode = c.sm;
+        a.l2_read_mode = 0u;
+        a.sweep_bytes = 96ull * 1024ull * 1024ull;
+        a.cold_l2 = 1u;
+        const auto ts = ctx.run_trials(a, 1, trials, true);
+        double heavy_sum = 0.0, light_sum = 0.0;
+        for (uint32_t i = 0u; i < 32u; ++i) {
+            const double d = static_cast<double>(ctx.last_aic[i].dur_cycles) / kCyclesPerUs;
+            const bool is_heavy = (c.sm == 7u) ? ((i & 1u) == 0u) : (i < 16u);
+            if (is_heavy) heavy_sum += d; else light_sum += d;
+        }
+        TrialStats out_ts = ts;
+        out_ts.aux_a_p50 = heavy_sum / 16.0;
+        out_ts.aux_b_p50 = light_sum / 16.0;
+        print_csv_row("Step0g_Gran", c.name, 32u, c.mode, 1u, ProbeKind::kNone, 0u, out_ts, 0.0);
+    }
+
+    // Part 2: Single-AIC (c0 alone, 31 cores idle) capacity sweep 2..128 MiB
+    const uint32_t sc_mibs[] = {2u, 3u, 4u, 6u, 8u, 16u, 32u, 48u, 64u, 72u, 96u, 104u, 128u};
+    for (uint32_t mib : sc_mibs) {
+        BenchArgs a = ctx.make_base_args(BenchCaseId::kStep0c_L2CapReadback);
+        a.dut_cores = 1u;
+        a.sub_mode = 1u;
+        a.l2_read_mode = 0u;
+        a.sweep_bytes = static_cast<uint64_t>(mib) * 1024ull * 1024ull;
+        a.cold_l2 = 1u;
+        const auto ts = ctx.run_trials(a, 1, trials, true);
+        print_csv_row("Step0g_1AIC", "single_aic_" + std::to_string(mib) + "MiB",
+                      1u, "1AIC_CleanR->1AIC_R", 1u, ProbeKind::kNone, 0u, ts, 0.0);
+    }
+}
+
 void run_step1(BenchContext& ctx, int trials) {
     const uint32_t n_list[] = {1u, 2u, 4u, 8u, 12u, 16u, 22u, 32u};
     const uint32_t same_list[] = {1u, 0u};
@@ -1527,6 +1575,7 @@ int main(int argc, char** argv) {
     if (step == "0p")                  run_step0p(ctx, trials);
     if (step == "0s")                  run_step0s(ctx, trials);
     if (step == "0u")                  run_step0u(ctx, trials);
+    if (step == "0g")                  run_step0g(ctx, trials);
     if (step == "all" || step == "1")  run_step1(ctx, trials);
     if (step == "all" || step == "2")  run_step2(ctx, trials);
     if (step == "all" || step == "3")  run_step3(ctx, trials);
