@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
-"""Run 18-case Main-Trunk Scheduler Pure-Compute Ablation + msprof (L2Cache & Memory)
-on the target ModelArts a5-e job (non-destructive: only uses a completely idle NPU)."""
+"""Retest on ModelArts a5-e (non-destructive, idle NPU only):
+  Part A: Original standalone cache_ablation_npu (W1..W4) with and without --cce-disable-vf-stack-reserved-ubuf
+  Part B: Updated 21-case trunk_pure_ablation (zero-overhead S_pure, real W_wall, disp_aiv=30, + W+G & WGS-zn) + msprof
+"""
 
 from __future__ import annotations
 
@@ -64,7 +66,6 @@ for d in devs:
         lines = [ln.strip() for ln in txt.splitlines() if ln.strip() and not ln.strip().startswith("+") and not ln.strip().startswith("=")]
         busy[str(d)] = lines[:6]
 
-_, smi_out, _ = run("npu-smi info", timeout=15)
 _, ps_out, _ = run("ps -eo pid,ppid,etime,cmd | grep -E 'python|train|clock|bench' | grep -v grep | head -n 12", timeout=10)
 print("__IDLE_PROBE__" + json.dumps({
     "hostname": os.uname().nodename,
@@ -85,10 +86,8 @@ BUILD_DIR="$WORK_DIR/build"
 PROF_DIR="$WORK_DIR/msprof_out"
 mkdir -p "$BUILD_DIR" "$PROF_DIR"
 
-# Re-verify target NPU is completely idle (never kill or touch running workloads)
 if ! npu-smi info -t proc-mem -i "$DEV" 2>&1 | grep -Eq "No process in device|No running processes"; then
   echo "TARGET_NPU_BECAME_BUSY dev=$DEV" >&2
-  npu-smi info -t proc-mem -i "$DEV" >&2 || true
   exit 4
 fi
 
@@ -122,18 +121,60 @@ for cand in "$AH/lib64" "$AH/aarch64-linux/lib64"; do
   if [ -f "$cand/libascendcl.so" ]; then ACL_LIB="$cand"; break; fi
 done
 
-echo "===ENV=== host=$(hostname) dev=$DEV AH=$AH ADV_INC=$ADV_INC"
-echo "===HW_INFO==="
-npu-smi info -t board -i "$DEV" 2>&1 | grep -E "NPU Name|Chip Name|Chip Version|Software Version|Firmware Version|Product Name" || true
-npu-smi info -t memory -i "$DEV" 2>&1 | grep -E "HBM Capacity|HBM Usage|DDR Capacity" || true
-npu-smi info -t common -i "$DEV" 2>&1 | grep -E "Aicore Freq|Aicore Count|Temperature|Power" || true
-bisheng --version 2>&1 | head -n 2 || true
+echo "===ENV=== host=$(hostname) dev=$DEV AH=$AH"
 
-echo "===COMPILE_START==="
+# ---------------- Part A: Standalone W1..W4 verification ----------------
+echo "===PART_A_COMPILE==="
+g++ -std=c++20 -O2 -DMEGAMOE_CACHE_ABLATION \
+  -I"$SRC_DIR/deep_gemm/include" \
+  -I"$ACL_INC" \
+  "$SRC_DIR/tests/megamoe_pooled/cache_ablation_npu_host.cpp" \
+  -L"$ACL_LIB" -lascendcl -Wl,-rpath,"$ACL_LIB" \
+  -o "$BUILD_DIR/cache_ablation_npu_host"
+
+# A1: exact d659138 flags (WITH --cce-disable-vf-stack-reserved-ubuf)
 bisheng -O2 --npu-arch=dav-3510 --cce-aicore-only \
   -DMEGAMOE_CACHE_ABLATION \
   -mllvm -enable-hiipu-vf-loop-unroll \
   -mllvm -cce-aicore-dcpreload-args=false \
+  --cce-disable-vf-stack-reserved-ubuf \
+  -Wno-deprecated-declarations -std=c++20 \
+  -I"$SRC_DIR/deep_gemm/include" \
+  -I"$ADV_INC" \
+  -c "$SRC_DIR/tests/megamoe_pooled/cache_ablation_npu.asc" \
+  -o "$BUILD_DIR/cache_ablation_withflag.rel.o"
+ld.lld -m aicorelinux -Ttext 0 --no-mmap-output-file \
+  "$BUILD_DIR/cache_ablation_withflag.rel.o" \
+  -o "$BUILD_DIR/cache_ablation_withflag.o"
+
+# A2: WITHOUT --cce-disable-vf-stack-reserved-ubuf
+bisheng -O2 --npu-arch=dav-3510 --cce-aicore-only \
+  -DMEGAMOE_CACHE_ABLATION \
+  -mllvm -enable-hiipu-vf-loop-unroll \
+  -mllvm -cce-aicore-dcpreload-args=false \
+  -Wno-deprecated-declarations -std=c++20 \
+  -I"$SRC_DIR/deep_gemm/include" \
+  -I"$ADV_INC" \
+  -c "$SRC_DIR/tests/megamoe_pooled/cache_ablation_npu.asc" \
+  -o "$BUILD_DIR/cache_ablation_noflag.rel.o"
+ld.lld -m aicorelinux -Ttext 0 --no-mmap-output-file \
+  "$BUILD_DIR/cache_ablation_noflag.rel.o" \
+  -o "$BUILD_DIR/cache_ablation_noflag.o"
+
+echo "===PART_A1_W1_W4_WITH_UBUF_FLAG==="
+CASE_FILTER="W1,W2,W3,W4" "$BUILD_DIR/cache_ablation_npu_host" "$BUILD_DIR/cache_ablation_withflag.o" "$DEV" 10 30
+
+echo "===PART_A2_W1_W4_WITHOUT_UBUF_FLAG==="
+CASE_FILTER="W1,W2,W3,W4" "$BUILD_DIR/cache_ablation_npu_host" "$BUILD_DIR/cache_ablation_noflag.o" "$DEV" 10 30
+
+# ---------------- Part B: Fixed 21-case trunk_pure_ablation ----------------
+echo ""
+echo "===PART_B_COMPILE==="
+bisheng -O2 --npu-arch=dav-3510 --cce-aicore-only \
+  -DMEGAMOE_CACHE_ABLATION \
+  -mllvm -enable-hiipu-vf-loop-unroll \
+  -mllvm -cce-aicore-dcpreload-args=false \
+  --cce-disable-vf-stack-reserved-ubuf \
   -Wno-deprecated-declarations -std=c++20 \
   -I"$SRC_DIR/deep_gemm/include" \
   -I"$ADV_INC" \
@@ -175,7 +216,8 @@ CASE_IDS = [
     "S-orig","S-scat","S-nak",
     "G-def","G-zn","G-wnak",
     "GS-orig","GS-scat","GS-zn","GS-gnzn",
-    "WGS-orig","WGS-scat","WGS-nac","WGS-p737","WGS-p737n",
+    "WG-scat","WG-nac",
+    "WGS-orig","WGS-scat","WGS-zn","WGS-nac","WGS-p737","WGS-p737n",
 ]
 
 def find_csvs(sub, pat):
@@ -194,20 +236,16 @@ def pf(v):
 
 def load_rows(sub):
     rows = []
-    headers = []
     for f in find_csvs(sub, "op_summary_*.csv"):
         with open(f, newline="", encoding="utf-8", errors="replace") as fp:
-            rdr = csv.DictReader(fp)
-            if not headers and rdr.fieldnames:
-                headers = list(rdr.fieldnames)
-            for r in rdr:
+            for r in csv.DictReader(fp):
                 op = (r.get("OP Type") or r.get("Op Name") or "").strip()
                 if "ablation_trunk_unified" in op:
                     rows.append(r)
-    return rows, headers
+    return rows
 
-l2_rows, l2_hdr = load_rows("l2")
-mem_rows, mem_hdr = load_rows("mem")
+l2_rows = load_rows("l2")
+mem_rows = load_rows("mem")
 print(f"PMU rows: l2={len(l2_rows)} mem={len(mem_rows)} expected={len(CASE_IDS)*5}")
 
 def avg_col(chunk, col):
@@ -238,14 +276,12 @@ if len(l2_rows) == len(CASE_IDS) * 5 and len(mem_rows) == len(CASE_IDS) * 5:
         print(f"  {cid:<9s} | {dur:6.1f} | {hit_pct:7.2f}% | {rh/1e6:7.2f}M | {rv/1e6:7.2f}M | {wv/1e3:7.1f}K | {vh/1e3:7.1f}K | {vwh/1e3:7.1f}K | {vwv/1e3:7.1f}K | {ar:7.1f} | {aw:7.1f} | {vr:7.1f} | {vw:7.1f}")
 else:
     print("PMU row count mismatch")
-    print("L2 headers:", [h for h in l2_hdr if "l2" in h.lower() or "dur" in h.lower()][:25])
-    print("MEM headers:", [h for h in mem_hdr if "bw" in h.lower() or "mem" in h.lower()][:25])
 PY
 
 sleep 1
 echo "===AFTER_NPU==="
 npu-smi info -t proc-mem -i "$DEV" 2>&1 | grep -E "No process|No running|Process id" | head -n 3 || true
-echo "===TRUNK_PURE_DONE==="
+echo "===RETEST_DONE==="
 """
 
 
@@ -260,12 +296,9 @@ def fail(msg: str, rc: int = 1) -> None:
 
 
 def strip_banner(out: str) -> str:
-    idx = out.find("__IDLE_PROBE__")
+    idx = out.find("===ENV===")
     if idx >= 0:
         return out[idx:]
-    idx2 = out.find("===ENV===")
-    if idx2 >= 0:
-        return out[idx2:]
     return out
 
 
@@ -277,7 +310,7 @@ def ssh_exec(
     target_port: int | None,
     cmd: str,
     stdin_bytes: bytes | None = None,
-    timeout: int = 480,
+    timeout: int = 540,
 ) -> subprocess.CompletedProcess:
     null_dev = "NUL" if os.name == "nt" else "/dev/null"
     base_opts = [
@@ -289,27 +322,14 @@ def ssh_exec(
         "-o", "LogLevel=ERROR",
     ]
     if target_host is None:
-        argv = [
-            ssh_bin,
-            *base_opts,
-            "-p", str(entry["port"]),
-            f"{entry['user']}@{entry['host']}",
-            cmd,
-        ]
+        argv = [ssh_bin, *base_opts, "-p", str(entry["port"]), f"{entry['user']}@{entry['host']}", cmd]
     else:
         proxy_cmd = (
             f'"{ssh_bin}" -i "{key_file}" -p {entry["port"]} '
             f'-o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile={null_dev} '
             f'-o ConnectTimeout=15 -W %h:%p {entry["user"]}@{entry["host"]}'
         )
-        argv = [
-            ssh_bin,
-            *base_opts,
-            "-p", str(target_port),
-            "-o", f"ProxyCommand={proxy_cmd}",
-            f"root@{target_host}",
-            cmd,
-        ]
+        argv = [ssh_bin, *base_opts, "-p", str(target_port), "-o", f"ProxyCommand={proxy_cmd}", f"root@{target_host}", cmd]
     return subprocess.run(
         argv,
         input=stdin_bytes if stdin_bytes is not None else b"",
@@ -325,7 +345,7 @@ def main() -> int:
     extra_dirs = [Path.home() / ".ssh", Path.home(), Path.cwd()]
     key_file = ma.find_private_key(parsed["key_pair"], extra_dirs)
     if key_file is None:
-        fail(f"Private key matching {parsed['key_pair']!r} not found in {[str(d) for d in extra_dirs]}", 2)
+        fail(f"Private key matching {parsed['key_pair']!r} not found", 2)
 
     ssh_bin = ma.find_openssh_tool("ssh")
     if not ssh_bin:
@@ -335,7 +355,6 @@ def main() -> int:
     if not src_tar.is_file():
         fail(f"Missing source tarball {src_tar}", 2)
 
-    # 1. Fast read-only idle NPU check on worker-0 first
     selected_worker = None
     selected_dev = None
     target_host = None
@@ -345,9 +364,8 @@ def main() -> int:
     out0 = clean_text(p0.stdout.decode("utf-8", errors="replace"))
     w0_info = None
     if "__IDLE_PROBE__" in out0:
-        line = out0.split("__IDLE_PROBE__", 1)[1].splitlines()[0]
         try:
-            w0_info = json.loads(line)
+            w0_info = json.loads(out0.split("__IDLE_PROBE__", 1)[1].splitlines()[0])
         except Exception:
             w0_info = None
 
@@ -355,7 +373,6 @@ def main() -> int:
         selected_worker = "worker-0"
         selected_dev = int(w0_info["idle"][0])
     else:
-        # Probe all 8 workers (read-only) to see if any worker has a completely idle NPU
         res = ma.run_remote(
             parsed=parsed,
             key_file=key_file,
@@ -365,7 +382,6 @@ def main() -> int:
             selected_workers=None,
             timeout=90,
         )
-        summary = []
         for w in res.get("workers", []):
             stdout = clean_text(w.get("stdout") or "")
             info = None
@@ -374,34 +390,17 @@ def main() -> int:
                     info = json.loads(stdout.split("__IDLE_PROBE__", 1)[1].splitlines()[0])
                 except Exception:
                     info = None
-            summary.append({
-                "name": w.get("name"),
-                "ssh_target": w.get("ssh_target"),
-                "ssh_port": w.get("ssh_port"),
-                "ok": w.get("ok"),
-                "idle": info.get("idle") if info else [],
-                "busy_count": len(info.get("busy", {})) if info else -1,
-                "ps_sample": info.get("ps_sample", [])[:4] if info else [],
-            })
             if selected_worker is None and w.get("ok") and info and info.get("idle"):
                 selected_worker = w.get("name")
                 selected_dev = int(info["idle"][0])
                 if selected_worker != "worker-0":
                     target_host = w.get("ssh_target")
                     target_port = int(w.get("ssh_port"))
-
         if selected_worker is None:
             print("===NO_IDLE_NPU_ON_ANY_WORKER===")
-            print(clean_text(json.dumps({
-                "job_id": parsed.get("job_id"),
-                "w0_probe": w0_info,
-                "workers": summary,
-            }, ensure_ascii=False, indent=2)))
             return 0
 
-    work_dir = "/tmp/tilexr/hapi-dhp/44c9ad1a_trunk_pure"
-
-    # 2. Stream source tarball via SSH stdin (immune to ModelArts stdout banner)
+    work_dir = "/tmp/tilexr/hapi-dhp/44c9ad1a_trunk_pure_v2"
     up = ssh_exec(
         ssh_bin, key_file, entry, target_host, target_port,
         f"set -e; rm -rf {work_dir}/src; mkdir -p {work_dir}/src; tar -xzf - -C {work_dir}/src; echo UPLOAD_OK",
@@ -411,23 +410,21 @@ def main() -> int:
     up_out = clean_text(up.stdout.decode("utf-8", errors="replace"))
     up_err = clean_text(up.stderr.decode("utf-8", errors="replace"))
     if up.returncode != 0 or "UPLOAD_OK" not in up_out:
-        fail(f"upload failed worker={selected_worker} rc={up.returncode} err={up_err[-800:]} out={up_out[-400:]}")
+        fail(f"upload failed worker={selected_worker} rc={up.returncode} err={up_err[-800:]}")
 
-    # 3. Upload and execute remote benchmark + msprof script
     run = ssh_exec(
         ssh_bin, key_file, entry, target_host, target_port,
-        f"cat > {work_dir}/run_trunk_pure.sh && bash {work_dir}/run_trunk_pure.sh {work_dir} {selected_dev}",
+        f"cat > {work_dir}/run_retest.sh && bash {work_dir}/run_retest.sh {work_dir} {selected_dev}",
         stdin_bytes=REMOTE_BENCH_SCRIPT.encode("utf-8"),
         timeout=540,
     )
     run_out = clean_text(run.stdout.decode("utf-8", errors="replace"))
     run_err = clean_text(run.stderr.decode("utf-8", errors="replace"))
     if run.returncode != 0:
-        fail(f"bench failed worker={selected_worker} dev={selected_dev} rc={run.returncode}\nERR:\n{run_err[-1800:]}\nOUT:\n{run_out[-1200:]}")
+        fail(f"retest failed worker={selected_worker} dev={selected_dev} rc={run.returncode}\nERR:\n{run_err[-1800:]}\nOUT:\n{run_out[-1200:]}")
 
-    body = strip_banner(run_out)
     print(f"===TARGET=== worker={selected_worker} dev={selected_dev} job_id={parsed.get('job_id')}")
-    print(body[:55000])
+    print(strip_banner(run_out)[:58000])
     return 0
 
 
