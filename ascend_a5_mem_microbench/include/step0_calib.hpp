@@ -109,7 +109,7 @@ __aicore__ inline void run_step0b_l2_cap_sweep(const BenchArgs& args, uint32_t a
 // then release all 32 AICs to read back the ENTIRE written region at ~4+ TB/s L2 vs ~2.5 TB/s HBM.
 // When args.sub_mode == 1u (pure clean-read L2 total capacity test, ZERO dirty lines), AIVs exit immediately.
 __aicore__ inline void run_step0c_l2_readback_aiv(const BenchArgs& args, uint32_t aiv_idx) {
-    if (args.sub_mode == 1u || args.sub_mode == 2u || args.sub_mode >= 5u) return;
+    if (args.sub_mode == 1u || args.sub_mode == 2u || (args.sub_mode >= 5u && args.sub_mode != 10u)) return;
 
     // sub_mode == 3u (asc_load_dev) or 4u (cached scalar load):
     // Single-core dependent pointer-chasing after 32-AIC Pass 1 L2 warming.
@@ -205,8 +205,11 @@ __aicore__ inline void run_step0c_l2_readback_aiv(const BenchArgs& args, uint32_
 
     const uint64_t t_start = dut_sync_start(ctrl, n_prod, 0u, 15000ull);
 
+    const bool contig_write = (args.sub_mode == 10u);
+    const uint64_t w_slice_base = static_cast<uint64_t>(aiv_idx) * (total_chunks / n_prod);
+
     auto issue_w = [&](uint64_t k, uint32_t st) __aicore__ {
-        const uint64_t g_chunk = k * n_prod + aiv_idx;
+        const uint64_t g_chunk = contig_write ? (w_slice_base + k) : (k * n_prod + aiv_idx);
         auto* dst = reinterpret_cast<__gm__ uint8_t*>(static_cast<uintptr_t>(base_dst + g_chunk * kChunk));
         auto* src = (st == 0u) ? ub0 : ub1;
         wait<PIPE_S, PIPE_MTE3>(ev_free, st);
@@ -338,7 +341,7 @@ __aicore__ inline void run_step0c_l2_readback_aic(const BenchArgs& args, uint32_
     };
 
     uint64_t pass1_dur = 0ull;
-    if (args.sub_mode >= 1u) {
+    if (args.sub_mode >= 1u && args.sub_mode != 10u) {
         (void)dut_sync_start(ctrl, n_aic, 0u, 15000ull);
         if (args.l2_read_mode != 2u) {
             pass1_dur = run_read_pass(asc_load_l2_cache_mode::NORMAL_LAST_VICTIM, slice_base, my_tiles);

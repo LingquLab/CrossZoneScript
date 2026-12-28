@@ -912,6 +912,41 @@ void run_step0h(BenchContext& ctx, int trials) {
     }
 }
 
+void run_step0d(BenchContext& ctx, int trials) {
+    // Dirty-line half-chip isolation test (sub_mode=10: BOTH AIV write and AIC read use contiguous local slices!)
+    // 1) Single half-chip only: c0..15 AIV0 write [0, S) -> c0..15 AIC read [0, S)
+    for (uint32_t mib : {16u, 24u, 32u, 48u, 56u, 64u, 72u, 80u}) {
+        BenchArgs a = ctx.make_base_args(BenchCaseId::kStep0c_L2CapReadback);
+        a.dut_cores = 16u;
+        a.dut_aux_cores = 16u;
+        a.sub_mode = 10u;
+        a.placement_mode = static_cast<uint32_t>(PlacementMode::kSpreadSub0);
+        a.store_mode = static_cast<uint32_t>(StoreMode::kNormalLastVictim);
+        a.l2_read_mode = 0u;
+        a.sweep_bytes = static_cast<uint64_t>(mib) * 1024ull * 1024ull;
+        a.cold_l2 = 1u;
+        const auto ts = ctx.run_trials(a, 1, trials, true);
+        print_csv_row("Step0d_DirtyHalf", "half0_16w_16r_" + std::to_string(mib) + "MiB",
+                      16u, "Half0_Contig_W->R", 1u, ProbeKind::kNone, 0u, ts, 0.0);
+    }
+
+    // 2) Both half-chips disjoint local: c0..15 W/R [0, S/2) AND c16..31 W/R [S/2, S)
+    for (uint32_t mib : {32u, 48u, 64u, 72u, 80u, 96u, 112u, 128u}) {
+        BenchArgs a = ctx.make_base_args(BenchCaseId::kStep0c_L2CapReadback);
+        a.dut_cores = 32u;
+        a.dut_aux_cores = 32u;
+        a.sub_mode = 10u;
+        a.placement_mode = static_cast<uint32_t>(PlacementMode::kSpreadSub0);
+        a.store_mode = static_cast<uint32_t>(StoreMode::kNormalLastVictim);
+        a.l2_read_mode = 0u;
+        a.sweep_bytes = static_cast<uint64_t>(mib) * 1024ull * 1024ull;
+        a.cold_l2 = 1u;
+        const auto ts = ctx.run_trials(a, 1, trials, true);
+        print_csv_row("Step0d_DirtyHalf", "both_32w_32r_" + std::to_string(mib) + "MiB",
+                      32u, "Disjoint2Half_W->R", 1u, ProbeKind::kNone, 0u, ts, 0.0);
+    }
+}
+
 void run_step1(BenchContext& ctx, int trials) {
     const uint32_t n_list[] = {1u, 2u, 4u, 8u, 12u, 16u, 22u, 32u};
     const uint32_t same_list[] = {1u, 0u};
@@ -1599,6 +1634,7 @@ int main(int argc, char** argv) {
     if (step == "0u")                  run_step0u(ctx, trials);
     if (step == "0g")                  run_step0g(ctx, trials);
     if (step == "0h")                  run_step0h(ctx, trials);
+    if (step == "0d")                  run_step0d(ctx, trials);
     if (step == "all" || step == "1")  run_step1(ctx, trials);
     if (step == "all" || step == "2")  run_step2(ctx, trials);
     if (step == "all" || step == "3")  run_step3(ctx, trials);
