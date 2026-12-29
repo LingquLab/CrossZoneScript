@@ -88,9 +88,10 @@ idle = [i for i in ids if i not in busy]
 print("__IDLE_JSON__" + json.dumps({"ids": ids, "busy": sorted(busy), "idle": idle, "hbm_mb": hbm_mb, "health": health}))
 """
 
-SELECT_DEV_SRC = r"""import json, sys
+SELECT_DEV_SRC = r"""import json, subprocess, sys
 prefer_hbm = int(sys.argv[1])
 forced_raw = sys.argv[2]
+allow_non_ok = bool(int(sys.argv[3])) if len(sys.argv) > 3 else False
 lines = [ln for ln in sys.stdin if ln.startswith("__IDLE_JSON__")]
 if not lines:
     sys.exit("ERROR: Failed to parse npu-smi output")
@@ -100,22 +101,51 @@ busy = {int(x) for x in d.get("busy", [])}
 idle = [int(x) for x in d.get("idle", [])]
 hbm_mb = {int(k): int(v) for k, v in d.get("hbm_mb", {}).items()}
 health = {int(k): str(v) for k, v in d.get("health", {}).items()}
+
+def probe_acl(dev):
+    code = (
+        "import ctypes, sys; a = ctypes.CDLL('libascendcl.so'); "
+        "rc0 = a.aclInit(None); "
+        "rc1 = a.aclrtSetDevice(int(sys.argv[1])) if rc0 == 0 else rc0; "
+        "rc2 = a.aclrtResetDevice(int(sys.argv[1])) if rc1 == 0 else 0; "
+        "a.aclFinalize(); sys.exit(0 if (rc0 == 0 and rc1 == 0) else 1)"
+    )
+    proc = subprocess.run(["python3", "-c", code, str(dev)], capture_output=True, timeout=15)
+    return (proc.returncode == 0, proc.returncode)
+
 if forced_raw != "":
     dev = int(forced_raw)
     if dev not in ids or dev in busy:
         sys.exit(f"ERROR: Requested NPU {dev} is not idle: {d}")
-    if health.get(dev, "OK").upper() != "OK":
+    if (not allow_non_ok) and health.get(dev, "OK").upper() != "OK":
         sys.exit(f"ERROR: Requested NPU {dev} is not healthy (OK): {d}")
+    ok, rc = probe_acl(dev)
+    if not ok:
+        sys.exit(f"ERROR: Requested NPU {dev} failed aclrtSetDevice probe (rc={rc}): {d}")
     print(f"{dev} {hbm_mb.get(dev, 0)} {health.get(dev, 'UNK')}")
     raise SystemExit(0)
 if not idle:
     sys.exit(f"ERROR: No idle NPU found: {d}")
-ok_idle = [i for i in idle if health.get(i, "OK").upper() == "OK"]
-if not ok_idle:
+candidates = idle if allow_non_ok else [i for i in idle if health.get(i, "OK").upper() == "OK"]
+if not candidates:
     sys.exit(f"ERROR: No healthy (OK) idle NPU found: {d}")
-ok_pref = [i for i in ok_idle if prefer_hbm > 0 and hbm_mb.get(i, 0) >= prefer_hbm]
-dev = sorted(ok_pref)[0] if ok_pref else sorted(ok_idle)[0]
-print(f"{dev} {hbm_mb.get(dev, 0)} {health.get(dev, 'UNK')}")
+candidates = sorted(
+    candidates,
+    key=lambda i: (
+        0 if health.get(i, "OK").upper() == "OK" else (1 if health.get(i, "OK").upper() == "WARNING" else 2),
+        0 if (prefer_hbm > 0 and hbm_mb.get(i, 0) >= prefer_hbm) else 1,
+        0 if i in (5, 7) else 1,
+        i,
+    ),
+)
+tried = []
+for dev in candidates:
+    ok, rc = probe_acl(dev)
+    tried.append((dev, rc))
+    if ok:
+        print(f"{dev} {hbm_mb.get(dev, 0)} {health.get(dev, 'UNK')}")
+        raise SystemExit(0)
+sys.exit(f"ERROR: No usable idle NPU passed aclrtSetDevice: {d} tried={tried}")
 """
 
 PMU_COLLECT_SRC = r"""import base64, csv, json, os, shlex, shutil, subprocess, sys
@@ -593,6 +623,7 @@ def main() -> int:
         prefer_hbm_mb = int(params.get("prefer_hbm_mb", 0))
         if prefer_hbm_mb < 0:
             return _fail(f"Invalid prefer_hbm_mb: {prefer_hbm_mb}")
+        allow_non_ok_health = bool(params.get("allow_non_ok_health", False))
         forced_device = params.get("device")
         forced_dev_str = ""
         if forced_device is not None:
@@ -758,7 +789,7 @@ g++ -std=c++20 -O2 -Wall -Wextra -Werror \
   -o "$BUILD/wgs_ep64_host"
 
 echo "STAGE=select_npu" >&2
-DEV_LINE=$(python3 -c "import base64; exec(base64.b64decode('{idle_b64}').decode())" | python3 -c "import base64; exec(base64.b64decode('{select_b64}').decode())" {prefer_hbm_mb} {shlex.quote(forced_dev_str)})
+DEV_LINE=$(python3 -c "import base64; exec(base64.b64decode('{idle_b64}').decode())" | python3 -c "import base64; exec(base64.b64decode('{select_b64}').decode())" {prefer_hbm_mb} {shlex.quote(forced_dev_str)} {1 if allow_non_ok_health else 0})
 read -r TARGET_DEV TARGET_HBM TARGET_HEALTH <<< "$DEV_LINE"
 BOARD_STR=$( (npu-smi info -t board -i "$TARGET_DEV" 2>&1 || true) | grep -E "NPU Name|Chip Version|Firmware Version" | sed 's/^[[:space:]]*//; s/[[:space:]]*:[[:space:]]*/=/' | tr '\\n' ' ' | sed 's/ $//' || true )
 
