@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Fast 64P step-by-step ablation isolating Opt-1 (DynRing2), Opt-2 (GU=DROP/Z=NAC), BalancedPoolMap, and Opt-3 (HalfDom)."""
+"""11-case apples-to-apples 64P ablation: Base vs TailOnlyShared vs Opt1 vs Opt2 vs BalMap vs Opt3-HalfDom."""
 from __future__ import annotations
 
 import argparse
@@ -41,8 +41,8 @@ set -euo pipefail
 JOB="__JOB_NAME__"
 WIN_USER="__WIN_USER__"
 SRC_DIR="/mnt/sfsturbo/tilexr/workspaces/${WIN_USER}/repos/deepgemm-opt123-8235b7f"
-BIN_DIR="${SRC_DIR}/bin_full5_ep64_opt123"
-LOG_ROOT="/tmp/tilexr/${WIN_USER}/${JOB}/ep64_ablate_hd"
+BIN_DIR="${SRC_DIR}/bin_full5_ep64_opt123_v3"
+LOG_ROOT="/tmp/tilexr/${WIN_USER}/${JOB}/ep64_ablate_all"
 SSH_PEER="ssh -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -o ConnectTimeout=10 -o ServerAliveInterval=20 -o ServerAliveCountMax=15 -p 2222"
 
 rm -rf "$LOG_ROOT"
@@ -62,9 +62,13 @@ export PYTHONPYCACHEPREFIX="/tmp/tilexr/${WIN_USER}/${JOB}/pycache"
 export ASCEND_CACHE_PATH="/tmp/tilexr/${WIN_USER}/${JOB}/jit_cache"
 mkdir -p "$PYTHONPYCACHEPREFIX" "$ASCEND_CACHE_PATH"
 
-test -x "${BIN_DIR}/full5_distributed_host"
-test -f "${BIN_DIR}/full5_distributed.o"
-test -f "${BIN_DIR}/full5_distributed_profiled.o"
+TILEXR_PREFIX="/mnt/sfsturbo/tilexr/workspaces/f00813936/exp_pr297_sj64_v1/install_noprof"
+export TILEXR_PREFIX
+
+echo "===BUILD_START==="
+cd "${SRC_DIR}"
+bash tests/megamoe_pooled/run_full5_distributed.sh build "${BIN_DIR}"
+echo "===BUILD_OK==="
 
 check_group_busy() {
   local base="$1"
@@ -90,7 +94,7 @@ while true; do
   b0=$(check_group_busy 0)
   if [ "$b0" = "0" ]; then GROUP_BASE=0; break; fi
   echo "WAIT_IDLE waited=${waited}s grp0=${b0} grp8=${b8}"
-  if [ "$waited" -ge 180 ]; then echo "NPU_BUSY_TIMEOUT" >&2; exit 4; fi
+  if [ "$waited" -ge 360 ]; then echo "NPU_BUSY_TIMEOUT grp0=${b0} grp8=${b8}" >&2; exit 4; fi
   sleep 15
   waited=$((waited + 15))
 done
@@ -100,6 +104,12 @@ if [ "$GROUP_BASE" = "0" ]; then
 else
   MASTER_IP=$($SSH_PEER "root@${JOB}-worker-8.${JOB}" "hostname -I | awk '{print \$1}'" </dev/null)
 fi
+for off in 0 1 2 3 4 5 6 7; do
+  idx=$((GROUP_BASE + off))
+  if [ "$idx" != "0" ]; then
+    $SSH_PEER "root@${JOB}-worker-${idx}.${JOB}" "ls -la ${BIN_DIR}/full5_distributed_host ${BIN_DIR}/full5_distributed.o ${BIN_DIR}/full5_distributed_profiled.o >/dev/null" </dev/null
+  fi
+done
 echo "===ENV=== group_base=${GROUP_BASE} MASTER_IP=${MASTER_IP} waited=${waited}s"
 
 run_case() {
@@ -112,7 +122,7 @@ run_case() {
   local pids=()
   for off in 0 1 2 3 4 5 6 7; do
     local idx=$((GROUP_BASE + off))
-    local cmd="set -euo pipefail; set +u; source ${ENV_SH}; set -u; export PYTHONPYCACHEPREFIX=${PYTHONPYCACHEPREFIX}; export ASCEND_CACHE_PATH=${ASCEND_CACHE_PATH}; mkdir -p ${ldir}; python3 ${SRC_DIR}/tests/megamoe_pooled/run_full5_distributed.py --nnodes 8 --node-rank ${off} --local-ranks 8 --master-addr ${MASTER_IP} --master-port 29700 --domain ${dom} --build-dir ${BIN_DIR} --log-dir ${ldir} --tokens 1024 --local-experts 6 --topk 6 --shared 1 --verify 0 --warmup 5 --iterations 25 --clock-align 1 --cold-l2 1 --profile 1 --gmm-opt ${gopt} ${extra_py} --timeout 240 > ${ldir}/launcher_n${off}.log 2>&1"
+    local cmd="set -euo pipefail; set +u; source ${ENV_SH}; set -u; export PYTHONPYCACHEPREFIX=${PYTHONPYCACHEPREFIX}; export ASCEND_CACHE_PATH=${ASCEND_CACHE_PATH}; mkdir -p ${ldir}; python3 ${SRC_DIR}/tests/megamoe_pooled/run_full5_distributed.py --nnodes 8 --node-rank ${off} --local-ranks 8 --master-addr ${MASTER_IP} --master-port 29700 --domain ${dom} --build-dir ${BIN_DIR} --log-dir ${ldir} --tokens 1024 --local-experts 6 --topk 6 --shared 1 --verify 0 --warmup 5 --iterations 20 --clock-align 1 --cold-l2 1 --profile 1 --gmm-opt ${gopt} ${extra_py} --timeout 240 > ${ldir}/launcher_n${off}.log 2>&1"
     if [ "$idx" = "0" ]; then
       bash -c "$cmd" &
     else
@@ -132,15 +142,18 @@ run_case() {
 S32="--split32 1 --combine-intra mesh"
 F5="--split32 0"
 
-run_case "S32_Base_737"     30 737     "$S32"
-run_case "S32_Opt1_DR2"     31 8705    "$S32"
-run_case "S32_Opt12_Drop"   32 41473   "$S32"
-run_case "S32_Opt12_DropZ"  33 43521   "$S32"
-run_case "S32_Opt12_BalMap" 34 109057  "$S32"
-run_case "S32_Opt123_Full"  35 2075137 "$S32"
-run_case "F5_Opt12_DropZ"   36 43521   "$F5"
-run_case "F5_Opt123_NoBal"  37 2009601 "$F5"
-run_case "F5_Opt123_Full"   38 2075137 "$F5"
+run_case "S32_Base_737"     40 737     "$S32"
+run_case "S32_Base_TailSh"  41 2097889 "$S32"
+run_case "S32_Opt1_DR2"     42 8705    "$S32"
+run_case "S32_Opt12_Drop"   43 41473   "$S32"
+run_case "S32_Opt12_DropZ"  44 43521   "$S32"
+run_case "S32_Opt12_BalMap" 45 109057  "$S32"
+run_case "S32_Opt123_Full"  46 2075137 "$S32"
+
+run_case "F5_Base_737"      47 737     "$F5"
+run_case "F5_Base_TailSh"   48 2097889 "$F5"
+run_case "F5_Opt12_DropZ"   49 43521   "$F5"
+run_case "F5_Opt123_NoBal"  50 2009601 "$F5"
 
 echo "AFTER_BUSY_NPUS=$(check_group_busy "$GROUP_BASE")"
 echo "===DONE==="
@@ -173,20 +186,35 @@ def main() -> int:
         f"{entry['user']}@{entry['host']}",
     ]
 
+    tar_path = SCRIPT_DIR / "src_opt123.tar.gz"
+    src_dir = f"/mnt/sfsturbo/tilexr/workspaces/{win_user}/repos/deepgemm-opt123-8235b7f"
+    upload_cmd = (
+        f"set -euo pipefail; mkdir -p /mnt/sfsturbo/tilexr/workspaces/{win_user}/repos; "
+        f"stg={src_dir}.stage.$$; rm -rf \"$stg\"; mkdir -p \"$stg\"; "
+        f"tar -xzf - -C \"$stg\"; "
+        f"if [ -d {src_dir} ]; then mv {src_dir} {src_dir}.old.$$; fi; "
+        f"mv \"$stg\" {src_dir}; rm -rf {src_dir}.old.$$ || true; echo __UPLOAD_OK__"
+    )
+    with open(tar_path, "rb") as f_in:
+        up = subprocess.run([*base_ssh, upload_cmd], stdin=f_in, capture_output=True, timeout=180)
+    if up.returncode != 0 or b"__UPLOAD_OK__" not in up.stdout:
+        sys.stderr.write(clean_text(f"Upload failed rc={up.returncode}: {up.stderr.decode(errors='replace')[-1000:]}\n"))
+        return 1
+
     script = (
         REMOTE_SCRIPT_TMPL
         .replace("__JOB_NAME__", job_name)
         .replace("__WIN_USER__", win_user)
         .replace("\r\n", "\n")
     )
-    run_proc = subprocess.run([*base_ssh, "bash -s"], input=script.encode("utf-8"), capture_output=True, timeout=600)
+    run_proc = subprocess.run([*base_ssh, "bash -s"], input=script.encode("utf-8"), capture_output=True, timeout=900)
     out = clean_text(run_proc.stdout.decode("utf-8", errors="replace"))
     err = clean_text(run_proc.stderr.decode("utf-8", errors="replace"))
-    idx = out.find("===ENV===")
+    idx = out.find("===BUILD_START===")
     if idx >= 0:
         out = out[idx:]
     if run_proc.returncode != 0:
-        sys.stderr.write(clean_text(f"Remote failed rc={run_proc.returncode}\n{err[-1500:]}\n{out[-1000:]}")[:2800] + "\n")
+        sys.stderr.write(clean_text(f"Remote failed rc={run_proc.returncode}\n{err[-1500:]}\n{out[-1200:]}")[:2800] + "\n")
         return run_proc.returncode
     sys.stdout.write(out[:60000])
     if not out.endswith("\n"):
