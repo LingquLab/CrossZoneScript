@@ -432,6 +432,80 @@ __aicore__ inline void step0r_role(
 // then release all 32 AICs to read back the ENTIRE written region at ~4+ TB/s L2 vs ~2.5 TB/s HBM.
 // When args.sub_mode == 1u (pure clean-read L2 total capacity test, ZERO dirty lines), AIVs exit immediately.
 __aicore__ inline void run_step0c_l2_readback_aiv(const BenchArgs& args, uint32_t aiv_idx) {
+    if (args.sub_mode == 18u) {
+        // Step 0m: Arbitrary 32-bit physical-core mask in args.delay_us (kSpreadSub0, aiv_idx 0..31)
+        if (aiv_idx >= 32u) return;
+        const uint32_t mask = args.delay_us;
+        if (((mask >> aiv_idx) & 1u) == 0u) return;
+        uint32_t n_act = 0u, rank = 0u;
+        for (uint32_t b = 0u; b < 32u; ++b) {
+            if ((mask >> b) & 1u) {
+                if (b == aiv_idx) rank = n_act;
+                ++n_act;
+            }
+        }
+        if (n_act == 0u) return;
+
+        auto* ctrl = reinterpret_cast<__gm__ BenchSyncCtrl*>(static_cast<uintptr_t>(args.sync_ctrl_gm));
+        auto* out  = reinterpret_cast<__gm__ WorkerOutSlot*>(static_cast<uintptr_t>(args.aiv_out_gm)) + aiv_idx;
+        constexpr uint32_t kChunk = kProbeChunkBytes;  // 64 KiB
+        constexpr uint64_t kSliceChunks = 8ull;        // 512 KiB per active core (disjoint)
+        auto* ub0 = reinterpret_cast<__ubuf__ uint8_t*>(0u);
+        auto* ub1 = reinterpret_cast<__ubuf__ uint8_t*>(kChunk);
+        deep_gemm::copy_gm_to_ub(ub0, reinterpret_cast<__gm__ uint8_t*>(static_cast<uintptr_t>(args.int_hot_l2_gm)),
+                                 1u, kChunk, kChunk, asc_load_l2_cache_mode::NOTALLOC_DROP);
+        deep_gemm::copy_gm_to_ub(ub1, reinterpret_cast<__gm__ uint8_t*>(static_cast<uintptr_t>(args.int_hot_l2_gm)),
+                                 1u, kChunk, kChunk, asc_load_l2_cache_mode::NOTALLOC_DROP);
+        pipe_fence<PIPE_MTE2, PIPE_MTE3>(5u);
+
+        const uint64_t my_base_chunk = static_cast<uint64_t>(rank) * kSliceChunks;
+        const uint64_t timed_iters = 64ull;  // 4 MiB per core timed
+        const asc_store_l2_cache_mode st_mode = asc_store_l2_cache_mode::NORMAL_LAST_VICTIM;
+        const uint64_t base_gm = args.int_buf_b_gm;
+
+        for (uint32_t pass = 0u; pass < 2u; ++pass) {
+            for (uint64_t c = 0ull; c < kSliceChunks; ++c) {
+                auto* ptr = reinterpret_cast<__gm__ uint8_t*>(
+                    static_cast<uintptr_t>(base_gm + (my_base_chunk + c) * kChunk));
+                deep_gemm::copy_ub_to_gm(ptr, ub0, 1u, kChunk, kChunk, st_mode);
+                pipe_fence<PIPE_MTE3, PIPE_MTE3>(5u);
+            }
+        }
+        asc_sync_pipe(PIPE_ALL);
+
+        const uint64_t t_start = dut_sync_start(ctrl, n_act, 0u, 15000ull);
+        constexpr PipeEvent<PIPE_MTE3, PIPE_S> ev_done{0u};
+        constexpr PipeEvent<PIPE_S, PIPE_MTE3> ev_free{2u};
+        notify<PIPE_S, PIPE_MTE3>(ev_free, 0u);
+        notify<PIPE_S, PIPE_MTE3>(ev_free, 1u);
+        auto issue_w = [&](uint64_t k, uint32_t st) __aicore__ {
+            const uint64_t c = k & 7ull;
+            auto* dst = reinterpret_cast<__gm__ uint8_t*>(
+                static_cast<uintptr_t>(base_gm + (my_base_chunk + c) * kChunk));
+            wait<PIPE_S, PIPE_MTE3>(ev_free, st);
+            deep_gemm::copy_ub_to_gm(dst, (st == 0u) ? ub0 : ub1, 1u, kChunk, kChunk, st_mode);
+            notify<PIPE_MTE3, PIPE_S>(ev_done, st);
+        };
+        issue_w(0ull, 0u);
+        issue_w(1ull, 1u);
+        for (uint64_t k = 2ull; k < timed_iters; ++k) {
+            const uint32_t st = static_cast<uint32_t>(k & 1u);
+            wait<PIPE_MTE3, PIPE_S>(ev_done, st);
+            notify<PIPE_S, PIPE_MTE3>(ev_free, st);
+            issue_w(k, st);
+        }
+        wait<PIPE_MTE3, PIPE_S>(ev_done, 0u);
+        notify<PIPE_S, PIPE_MTE3>(ev_free, 0u);
+        wait<PIPE_MTE3, PIPE_S>(ev_done, 1u);
+        notify<PIPE_S, PIPE_MTE3>(ev_free, 1u);
+        wait<PIPE_S, PIPE_MTE3>(ev_free, 0u);
+        wait<PIPE_S, PIPE_MTE3>(ev_free, 1u);
+        asc_sync_pipe(PIPE_ALL);
+        const uint64_t t_end = now_cycle();
+        write_out_slot(out, t_start, t_end, timed_iters * kChunk, 0ull, rank, timed_iters, 1u);
+        return;
+    }
+
     if (args.sub_mode == 17u) {
         // Step 0k: Per-core write/read skew & launch-order attribution (kSpreadSub0, aiv_idx 0..31 = blk 0..31 sub0)
         //   delay_us (core_sel): 0 = blk 0..n-1, 1 = blk 8..15 (n=8), 2 = split 4+4 (blk 0..3 + 16..19, n=8)
@@ -797,7 +871,7 @@ __aicore__ inline void run_step0c_l2_readback_aiv(const BenchArgs& args, uint32_
 //                     with ZERO dirty lines -> barrier -> Pass 2: 32 AIC timed readback of 0..sweep_bytes!)
 __aicore__ inline void run_step0c_l2_readback_aic(const BenchArgs& args, uint32_t aic_idx) {
     using namespace deep_gemm;
-    if (args.sub_mode == 17u) return;  // Step 0k is AIV-only
+    if (args.sub_mode == 17u || args.sub_mode == 18u) return;  // Step 0k/0m AIV-only
     if (args.sub_mode == 16u) {
         bool is_active = false, is_writer = false;
         uint32_t slice_id = 0u, total_active = 0u;

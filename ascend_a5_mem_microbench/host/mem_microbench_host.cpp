@@ -1373,6 +1373,46 @@ void run_step0k(BenchContext& ctx, int trials) {
     }
 }
 
+void run_step0m(BenchContext& ctx, int trials) {
+    // Step 0m: Intra-DDie0 ring topology probe via arbitrary 32-bit physical-core masks
+    struct MaskCfg { const char* name; uint32_t mask; const char* desc; };
+    const MaskCfg mcfgs[] = {
+        {"m_c0_3",          0x000Fu, "c0..3(4c)"},
+        {"m_c0_4",          0x001Fu, "c0..4(5c)"},
+        {"m_c0_5",          0x003Fu, "c0..5(6c)"},
+        {"m_c0_6",          0x007Fu, "c0..6(7c)"},
+        {"m_c0_7",          0x00FFu, "c0..7(8c)"},
+        {"m_0_3_and_8_11",  0x0F0Fu, "c0..3+c8..11(8c)"},
+        {"m_0_3_and_12_15", 0xF00Fu, "c0..3+c12..15(8c)"},
+        {"m_4_7_and_8_11",  0x0FF0u, "c4..7+c8..11(8c)"},
+        {"m_4_7_and_12_15", 0xF0F0u, "c4..7+c12..15(8c)"},
+        {"m_even8",         0x5555u, "even_c0,2..14(8c)"},
+        {"m_odd8",          0xAAAAu, "odd_c1,3..15(8c)"},
+        {"m_8fast_only",    0x718Eu, "8fast_c1,2,3,7,8,12,13,14"},
+        {"m_8slow_only",    0x8E71u, "8slow_c0,4,5,6,9,10,11,15"},
+    };
+    for (const auto& mc : mcfgs) {
+        uint32_t nc = 0u;
+        for (uint32_t b = 0u; b < 32u; ++b) if ((mc.mask >> b) & 1u) ++nc;
+        BenchArgs a = ctx.make_base_args(BenchCaseId::kStep0c_L2CapReadback);
+        a.placement_mode = static_cast<uint32_t>(PlacementMode::kSpreadSub0);
+        a.sub_mode = 18u;
+        a.dut_cores = nc;
+        a.delay_us = mc.mask;
+        a.cold_l2 = 1u;
+        const auto ts = ctx.run_trials(a, 1, trials, false);
+        print_csv_row("Step0m_Ring", mc.name, nc, mc.desc, 1u, ProbeKind::kNone, 0u, ts, 0.0);
+        std::printf("#PERCORE,%s", mc.name);
+        for (uint32_t i = 0u; i < 32u; ++i) {
+            const auto& s = ctx.last_aiv[i];
+            if (s.role != 1u) continue;
+            std::printf(",c%u=%.2f", i, static_cast<double>(s.dur_cycles) / kCyclesPerUs);
+        }
+        std::printf("\n");
+        std::fflush(stdout);
+    }
+}
+
 void run_step1(BenchContext& ctx, int trials) {
     const uint32_t n_list[] = {1u, 2u, 4u, 8u, 12u, 16u, 22u, 32u};
     const uint32_t same_list[] = {1u, 0u};
@@ -2067,6 +2107,7 @@ int main(int argc, char** argv) {
     if (step == "0z")                  run_step0z(ctx, trials);
     if (step == "0r")                  run_step0r(ctx, trials);
     if (step == "0k")                  run_step0k(ctx, trials);
+    if (step == "0m")                  run_step0m(ctx, trials);
     if (step == "all" || step == "1")  run_step1(ctx, trials);
     if (step == "all" || step == "2")  run_step2(ctx, trials);
     if (step == "all" || step == "3")  run_step3(ctx, trials);
