@@ -640,6 +640,14 @@ def main():
         "wrapper_r0": rm, "segs": segs, "cap_dir": str(cap_dir), "post_idle": post,
     }
     (base_dir / "exp1_summary.json").write_text(json.dumps(out, indent=1), encoding="utf-8")
+    # Compact analyze_hccl for stdout < 28 KB
+    for s in out.get("segs", []):
+        hc = s.get("analyze_hccl") or {}
+        if isinstance(hc.get("summary"), dict):
+            hc["summary"] = {k: (f"list[{len(v)}]" if isinstance(v, list) else f"dict[{len(v)}]" if isinstance(v, dict) else v) for k, v in list(hc["summary"].items())[:8]}
+        if isinstance(hc.get("top_family"), dict):
+            tf = hc["top_family"]
+            hc["top_family"] = {k: tf[k] for k in ("family", "count", "max_gap_ns", "median_gap_ns", "rank", "op", "p95_ns", "max_ns", "median_ns", "step") if k in tf}
     print("BE1"); print(json.dumps(out)); print("EE1")
 
 
