@@ -232,9 +232,8 @@ def build_sheet1() -> Sheet:
         (6,  "单 AIC 满载读需求 R_AIC_peak (GB/s)",    145.3,  6, "865 TFLOPS 喂数读带宽"),
         (7,  "单轮总计算量 Total_FLOPs (GFLOPs)",      507.34, 20, "56 blocks=1064 tiles"),
         (8,  "单轮总 Tile 数",                         1064,   7, "用于估算每核领片数"),
-        (9,  "AIC 自身 L2 读未命中率 L2_miss_rate",    0.0,    8, "Hot-L2 填 0%，5池填 5~15%"),
-        (10, "AIV 写背压系数 write_penalty",           0.0,    8, "无大流量写 0%，满速写 3~5%"),
-        (11, "调度/等待空泡 T_bubble (us)",            0.0,    6, "微基准 0，真实 5 池约 50"),
+        (9,  "AIC 自身 L2 读未命中率 L2_miss_rate",    0.0,    8, "Hot-L2=0%；msprof: 2专家6%/3专家15%/7专家21%"),
+        (11, "调度/等待空泡 T_bubble (us)",            15.0,   6, "零原子SPSC最优下界默认15；5池冷启动可填40~50"),
         (12, "Pool G 后通信/Reduce 尾巴 T_tail (us)",  0.0,    6, "纯 G 填 0，EP32≈70 / 跨Pod EP64≈36"),
     ]
     for r, lbl, val, st, note in params_a:
@@ -243,6 +242,12 @@ def build_sheet1() -> Sheet:
         sh.set_num(r, 3, val, st)
         sh.set_str(r, 4, note, 16)
         sh.merge(f"D{r}:E{r}")
+    # Row 10: Auto-calculated write_penalty based on total HBM write bandwidth I6 / D18
+    sh.set_str(10, 1, "AIV 写背压系数 write_penalty (自动)", 16)
+    sh.merge("A10:B10")
+    sh.set_formula(10, 3, "=ROUND(0.07*I6/D18,4)", 12, 0.0)
+    sh.set_str(10, 4, "自动按全片HBM写占比估算(7%×I6/D18)，0写=0%，1.3T写≈2.5%", 16)
+    sh.merge("D10:E10")
     sh.set_str(13, 1, "调度模式选择（动态抢片 / 静态均分）", 16)
     sh.merge("A13:B13")
     sh.set_str(13, 3, "动态抢片", 5)
@@ -270,11 +275,11 @@ def build_sheet1() -> Sheet:
         sh.set_num(r, 4, w_lim, 6)
         sh.set_str(r, 5, note, 16)
 
-    # Default scenario: 16xAIV0 HBM read = 80 GB/s on Mix Cores 0..7 and 16..23
+    # Default scenario: 16xAIV0 HBM read = 80 GB/s on Mix Cores 0..7 and 16..23 (Tb = 15 us, Wp = 0%)
     n_eff_c = 16.0 + 16.0 * (84.8 / 145.3)
     min_s_c = 84.8 / 145.3
-    tg_dyn_c = 590.0 * (32.0 / n_eff_c)
-    tg_stat_c = 590.0 / min_s_c
+    tg_dyn_c = 590.0 * (32.0 / n_eff_c) + 15.0
+    tg_stat_c = 590.0 / min_s_c + 15.0
     tflops_c = 507.34 / tg_dyn_c * 1000.0
 
     # Right top: Result Dashboard (G4:L19)
@@ -313,7 +318,7 @@ def build_sheet1() -> Sheet:
     sh.set_str(21, 1, "导出配置串\n(点右侧格 Ctrl+C)", 22)
     sh.merge("A21:B21")
     default_aiv_str = ";".join(f"{c}.0:80,0,0,0" for c in list(range(8)) + list(range(16, 24)))
-    default_cfg_str = f"CFGv1|Ti=590|Rp=145.3|Lm=0|Wp=0|Tb=0|Tt=0|M=D|AIV={default_aiv_str}"
+    default_cfg_str = f"CFGv1|Ti=590|Rp=145.3|Lm=0|Wp=0|Tb=15|Tt=0|M=D|AIV={default_aiv_str}"
     f_export = (
         '="CFGv1|Ti="&ROUND(C5,1)&"|Rp="&ROUND(C6,1)&"|Lm="&ROUND(C9*100,1)'
         '&"|Wp="&ROUND(C10*100,1)&"|Tb="&ROUND(C11,1)&"|Tt="&ROUND(C12,1)'
@@ -540,8 +545,8 @@ def build_sheet2() -> Sheet:
         (14, "整轮理想总工作量 (核·us)",           "=32*'性能估算器'!$C$5", 9, round(tot_work, 1)),
         (15, "全流程时间加权平均等效核数 N_eff_avg", "=C14/C16", 19, round(avg_neff, 2)),
         (16, "多阶段纯计算耗时 T_G_busy (us)",      "=SUM(B6:B10)", 18, round(tot_busy, 1)),
-        (17, "计入写背压与空泡 Pool G 耗时 (us)",   "=C16*(1+'性能估算器'!$C$10)+'性能估算器'!$C$11", 18, round(tot_busy, 1)),
-        (18, "★★ 多阶段系统端到端耗时 T_system (us)", "=C17+'性能估算器'!$C$12", 13, round(tot_busy, 1)),
+        (17, "计入写背压与空泡 Pool G 耗时 (us)",   "=C16*(1+'性能估算器'!$C$10)+'性能估算器'!$C$11", 18, round(tot_busy + 15.0, 1)),
+        (18, "★★ 多阶段系统端到端耗时 T_system (us)", "=C17+'性能估算器'!$C$12", 13, round(tot_busy + 15.0, 1)),
     ]
     for rr, lbl, fml, st, cv in summary_rows:
         sh.set_str(rr, 1, lbl, 14 if rr == 18 else 15)
@@ -588,10 +593,12 @@ def build_sheet3() -> Sheet:
         sh.set_str(16, c, h, 4)
 
     val_rows = [
-        ("4.3a 16×AIV0 读 HBM（铺开 16 核）",  25.44, 742.1, 755.6, "16 干净核各抢 40.9 片，16 慢核各算 25.6 片"),
-        ("4.3b 8×(AIV0+1) 读 HBM（打包 8 核）",26.16, 721.7, 723.8, "打包比铺开快 -31.8 us（24 干净核各抢 40 片）"),
-        ("4.4a 16×AIV0 读 L2（铺开 16 核）",   22.40, 842.9, 833.4, "AIV 读 L2 抢口更狠，仅剩 22.4 等效核"),
-        ("4.4b 8×(AIV0+1) 读 L2（打包 8 核）", 25.68, 735.2, 754.4, "打包比铺开快 -79.0 us"),
+        ("4.3a 16×AIV0 读 HBM（铺开 16 核）",          25.44, 745.1, 755.6, "16 干净核各抢 40.9 片，16 慢核各算 25.6 片"),
+        ("4.3b 8×(AIV0+1) 读 HBM（打包 8 核）",        26.16, 721.6, 723.8, "打包比铺开快 -31.8 us（24 干净核各抢 40 片）"),
+        ("4.4a 16×AIV0 读 L2（铺开 16 核）",           22.40, 842.1, 833.4, "AIV 读 L2 抢口更狠，仅剩 22.4 等效核"),
+        ("4.4b 8×(AIV0+1) 读 L2（打包 8 核）",         25.68, 736.0, 754.4, "打包比铺开快 -79.0 us"),
+        ("CFGv1 17-AIV 混合纯读 (416 GB/s, Tb=15)",    30.35, 637.2, 638.3, "23 干净核各抢 34.8 片，误差 -1.1 us (-0.2%)"),
+        ("CFGv1 51-AIV 零原子 SPSC (HBM_W=1.28T, 自动Wp=2.5%)", 29.87, 662.9, 662.4, "去原子加降 -31 us；100GB/s 写对本核零拖慢，误差 +0.5 us"),
     ]
     for idx, (name, neff, pred, real, note) in enumerate(val_rows, start=17):
         sh.set_str(idx, 1, name, 16)
@@ -661,6 +668,12 @@ def write_xlsx(path: str, sheets: list[Sheet]):
 
 
 if __name__ == "__main__":
-    out_path = r"D:\ChenBohao\10-MegaMoe\01-Result\Ascend950DT_MegaMoE_BIU_Perf_Model.xlsx"
+    import sys
+    if len(sys.argv) > 1 and sys.argv[1]:
+        out_path = sys.argv[1]
+    elif os.name == "nt":
+        out_path = r"D:\ChenBohao\10-MegaMoe\01-Result\Ascend950DT_MegaMoE_BIU_Perf_Model_v4_AutoParams.xlsx"
+    else:
+        out_path = "/users/cbh/.gemini/antigravity-cli/brain/6283d8d8-7e72-4a90-a590-0251f6d134de/scratch/Ascend950DT_MegaMoE_BIU_Perf_Model_v4_AutoParams.xlsx"
     write_xlsx(out_path, [build_sheet1(), build_sheet2(), build_sheet3()])
     print("GENERATED:", out_path, os.path.getsize(out_path), "bytes")
