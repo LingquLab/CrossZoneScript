@@ -225,7 +225,7 @@ def _run_pair(py_bin, ips, buf_mb, sleep_ms, dur_s, tmp_root: str):
             *procs_sh,
             "rc=0",
             "for p in $(jobs -p); do wait $p || rc=$?; done",
-            f"cat {shlex.quote(tmp_root + '/hog_r0_d0.log')} 2>/dev/null | grep HOGSTAT || true" if role == 0 else "true",
+            f"cat {shlex.quote(tmp_root + '/hog_r0_d0.log')} 2>/dev/null | grep -E 'HOGSTAT|Error|Traceback' | tail -n 5 || true" if role == 0 else "true",
             "exit $rc",
         ]
         av = ["bash", "-s"] if ip == my_ip else _ssh(ip, "bash -s")
@@ -233,10 +233,13 @@ def _run_pair(py_bin, ips, buf_mb, sleep_ms, dur_s, tmp_root: str):
         p.stdin.write("\n".join(lines) + "\n")
         p.stdin.close()
         try:
-            so, se = p.communicate(timeout=max(40, int(dur_s) + 35))
+            so, se = p.communicate(timeout=max(75, int(dur_s) + 60))
             return role, p.returncode, (so or ""), (se or "")[-220:]
         except subprocess.TimeoutExpired:
-            os.killpg(p.pid, signal.SIGTERM)
+            try:
+                os.killpg(p.pid, signal.SIGTERM)
+            except OSError:
+                pass
             time.sleep(1.5)
             try:
                 os.killpg(p.pid, signal.SIGKILL)
@@ -252,7 +255,7 @@ def _run_pair(py_bin, ips, buf_mb, sleep_ms, dur_s, tmp_root: str):
             for ln in so.splitlines():
                 if "HOGSTAT=" in ln:
                     stat = json.loads(ln.split("HOGSTAT=", 1)[1].strip())
-    return {"buf_mb": buf_mb, "sleep_ms": sleep_ms, "rcs": {str(r): rc for r, rc, _, _ in res}, "stat": stat, "errs": {str(r): se for r, rc, _, se in res if rc != 0}}
+    return {"buf_mb": buf_mb, "sleep_ms": sleep_ms, "rcs": {str(r): rc for r, rc, _, _ in res}, "stat": stat, "errs": {str(r): (so[-180:] + " | " + se[-120:]) for r, rc, so, se in res if rc != 0 or (r == 0 and stat is None)}}
 
 
 def main():
@@ -278,7 +281,7 @@ def main():
     py_bin = rcfg["python_bin"]
     runs = []
     for buf_mb, sleep_ms in [(128, 0.0), (128, 6.0), (128, 12.0), (128, 20.0)]:
-        runs.append(_run_pair(py_bin, ips, buf_mb, sleep_ms, 5.0, tmp_root))
+        runs.append(_run_pair(py_bin, ips, buf_mb, sleep_ms, 4.0, tmp_root))
 
     # Compute fraction vs peak
     peak = max(((x.get("stat") or {}).get("per_card_gbps_bidir_oneway") or 0.0) for x in runs)
@@ -321,7 +324,7 @@ def main() -> int:
     if "BCAL\n" in so and "\nECAL" in so:
         sys.stdout.write(so.split("BCAL\n", 1)[1].split("\nECAL", 1)[0].strip() + "\n")
     else:
-        sys.stdout.write(json.dumps({"aborted": "parse_fail", "rc": r.returncode, "err": _clean(r.stderr.decode("utf-8", "replace"), 300), "tail": _clean(so[-300:], 300)}) + "\n")
+        sys.stdout.write(json.dumps({"aborted": "parse_fail", "rc": r.returncode, "err": _clean(r.stderr.decode("utf-8", "replace")[-480:], 480), "tail": _clean(so[-300:], 300)}) + "\n")
     return 0
 
 
