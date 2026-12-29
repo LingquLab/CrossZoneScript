@@ -681,9 +681,10 @@ def main() -> int:
     ]
     py_bin = args["python_bin"]
     py_dir = str(Path(py_bin).parent).replace("\\", "/")
+    remote_src = f"WORKER_A_PY = {WORKER_A_PY!r}\nWORKER_B_PY = {WORKER_B_PY!r}\n" + REMOTE
     r = subprocess.run(
         [ssh_bin, *opts, f"root@{args['entry_host']}", f"export PATH={py_dir}:$PATH; {py_bin} -B - {shlex.quote(json.dumps(args['remote_cfg']))}"],
-        input=REMOTE.encode("utf-8"), capture_output=True, timeout=960, creationflags=NO_WIN,
+        input=remote_src.encode("utf-8"), capture_output=True, timeout=960, creationflags=NO_WIN,
     )
     so = r.stdout.decode("utf-8", "replace").replace("\r", "")
     if "BGA\n" in so and "\nEGA" in so:
