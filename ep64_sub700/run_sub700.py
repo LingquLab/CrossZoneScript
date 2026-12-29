@@ -167,25 +167,43 @@ restore_keepalive() {
 }
 trap restore_keepalive EXIT
 
-KILL_KA_CMD='
-for pid in $(npu-smi info 2>/dev/null | awk "/\| [0-7][[:space:]]+\|[[:space:]]+[0-9]+[[:space:]]+\|/{print \$4}" | sort -u); do
-  cmd=$(tr "\0" " " </proc/$pid/cmdline 2>/dev/null || true)
-  case "$cmd" in *train_keepalive.py*) kill -TERM "$pid" 2>/dev/null || true ;; esac
-done
-'
+KILL_KA_CMD='python3 -c "
+import os, signal, subprocess
+out = subprocess.check_output([\"npu-smi\", \"info\"], text=True, stderr=subprocess.DEVNULL)
+pids = set()
+for line in out.splitlines():
+    parts = [p.strip() for p in line.split(\"|\")]
+    if len(parts) >= 4 and parts[1].isdigit() and parts[2].isdigit():
+        pids.add(int(parts[2]))
+for pid in pids:
+    try:
+        cmd = open(f\"/proc/{pid}/cmdline\", \"rb\").read().decode(\"utf-8\", \"ignore\")
+        if \"train_keepalive.py\" in cmd:
+            os.kill(pid, signal.SIGTERM)
+    except Exception:
+        pass
+"'
 KEEPALIVE_PAUSED=1
 for idx in 0 1 2 3 4 5 6 7; do
-  run_on_worker "$idx" "$KILL_KA_CMD" >/dev/null 2>&1
+  run_on_worker "$idx" "$KILL_KA_CMD" >/dev/null 2>&1 &
 done
-sleep 3
+wait
 
-total_busy=0
-for idx in 0 1 2 3 4 5 6 7; do
-  b=$(run_on_worker "$idx" "npu-smi info 2>/dev/null | grep -cE '\| [0-7][[:space:]]+\|[[:space:]]+[0-9]+[[:space:]]+\|' || true" 2>/dev/null | tail -n 1)
-  total_busy=$((total_busy + b))
+total_busy=64
+for attempt in 1 2 3 4 5; do
+  sleep 2
+  total_busy=0
+  busy_detail=""
+  for idx in 0 1 2 3 4 5 6 7; do
+    b=$(run_on_worker "$idx" "npu-smi info 2>/dev/null | grep -cE '\| [0-7][[:space:]]+\|[[:space:]]+[0-9]+[[:space:]]+\|' || true" 2>/dev/null | tail -n 1)
+    b=${b:-0}
+    total_busy=$((total_busy + b))
+    if [ "$b" != "0" ]; then busy_detail="${busy_detail} w${idx}=${b}"; fi
+  done
+  if [ "$total_busy" = "0" ]; then break; fi
 done
 if [ "$total_busy" != "0" ]; then
-  echo "NPUS_STILL_BUSY_AFTER_PAUSE total_busy=${total_busy}" >&2
+  echo "NPUS_STILL_BUSY_AFTER_PAUSE total_busy=${total_busy}${busy_detail}" >&2
   exit 5
 fi
 for idx in 1 2 3 4 5 6 7; do
