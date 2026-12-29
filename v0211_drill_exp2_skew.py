@@ -81,7 +81,8 @@ _txr_pkg.training_session = _wrap_ts
 _orig_osb = _txr_pg.ProbeStepGate.on_step_begin
 def _wrap_osb(self, step):
     rv = _orig_osb(self, step)
-    w = getattr(self, "window", None) or getattr(self, "_window", None)
+    seg = getattr(self, "_segments", None)
+    w = getattr(seg, "window", None) if seg is not None else None
     if getattr(w, "rank", None) == 0 and 6 <= int(step) <= 10:
         _txr_time.sleep(0.020)
         _TXR_INJ.append({"kind": "2a_train_step", "step": int(step), "sleep_ms": 20.0})
