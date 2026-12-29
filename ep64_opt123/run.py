@@ -167,6 +167,10 @@ run_ep64_clean() {
     grep -m 1 "G Bubble Causes" "$r0" 2>/dev/null || true
     grep -m 1 "Pool W (16 AIV):" "$r0" 2>/dev/null || true
   fi
+  local tr0=$(ls "${ldir}"/full5-node0-*/profile/chrome_trace_rank0_rank0.json 2>/dev/null | head -n 1 || true)
+  if [ -n "$tr0" ]; then
+    python3 -c "import json; d=json.load(open('${tr0}')); evs=d.get('traceEvents',d); by={}\nfor e in evs:\n if e.get('ph')!='X': continue\n nm=e.get('name',''); ts=e.get('ts',0.0); te=ts+e.get('dur',0.0)\n if nm in ('SharedGMM1','SharedGMM2','W1_ReadyPub','W2_ReadyPub','C_SendData','C_Reduce'): mn,mx=by.get(nm,(1e9,0.0)); by[nm]=(min(mn,ts),max(mx,te))\nprint('  Trace(r0): ' + ' | '.join(f'{k}={by[k][0]:.1f}->{by[k][1]:.1f}' for k in ('SharedGMM2','W1_ReadyPub','W2_ReadyPub','C_SendData','C_Reduce') if k in by))" || true
+  fi
 }
 
 # 4. 64P Rank 0 msprof PMU capture
@@ -218,28 +222,25 @@ F5_HOST="--nd 16 --nc 16"
 
 # Mode A: Latest trunk fastest 64P mode (--split32 1 --combine-intra mesh)
 run_ep64_clean "S32_Base_737"     0  737     0 "$S32_PY"
-run_ep64_clean "S32_Opt1_Ring2"   1  8705    1 "$S32_PY"
-run_ep64_clean "S32_Opt12_GuDrop" 2  41473   1 "$S32_PY"
-run_ep64_clean "S32_Opt123_KeepZ" 3  2007553 1 "$S32_PY"
-run_ep64_clean "S32_Opt123_AutoZ" 4  2009601 1 "$S32_PY"
+run_ep64_clean "S32_Opt23_Full6"  1  2067169 1 "$S32_PY"
+run_ep64_clean "S32_Opt123_DR2_KZ" 2 2073089 1 "$S32_PY"
+run_ep64_clean "S32_Opt123_DR2_AZ" 3 2075137 1 "$S32_PY"
+run_ep64_clean "S32_Opt123_DR3_AZ" 4 2083329 1 "$S32_PY"
 
 # Mode B: Classic 5-pool (16W+16D+16S+16C, --split32 0)
 run_ep64_clean "F5_Base_737"      5  737     0 "$F5_PY"
-run_ep64_clean "F5_Opt123_KeepZ"  6  2007553 1 "$F5_PY"
-run_ep64_clean "F5_Opt123_AutoZ"  7  2009601 0 "$F5_PY"
+run_ep64_clean "F5_Opt123_DR2_AZ" 6  2075137 1 "$F5_PY"
 
 echo ""
 echo "===COLLECTING_64P_MSPROF_PMU==="
-run_ep64_pmu "S32_Base_737"     L2Cache 10 737     "$S32_PY" "$S32_HOST"
-run_ep64_pmu "S32_Base_737"     Memory  11 737     "$S32_PY" "$S32_HOST"
-run_ep64_pmu "S32_Opt123_KeepZ" L2Cache 12 2007553 "$S32_PY" "$S32_HOST"
-run_ep64_pmu "S32_Opt123_KeepZ" Memory  13 2007553 "$S32_PY" "$S32_HOST"
-run_ep64_pmu "S32_Opt123_AutoZ" L2Cache 14 2009601 "$S32_PY" "$S32_HOST"
-run_ep64_pmu "S32_Opt123_AutoZ" Memory  15 2009601 "$S32_PY" "$S32_HOST"
-run_ep64_pmu "F5_Base_737"      L2Cache 16 737     "$F5_PY"  "$F5_HOST"
-run_ep64_pmu "F5_Base_737"      Memory  17 737     "$F5_PY"  "$F5_HOST"
-run_ep64_pmu "F5_Opt123_AutoZ"  L2Cache 18 2009601 "$F5_PY"  "$F5_HOST"
-run_ep64_pmu "F5_Opt123_AutoZ"  Memory  19 2009601 "$F5_PY"  "$F5_HOST"
+run_ep64_pmu "S32_Base_737"      L2Cache 10 737     "$S32_PY" "$S32_HOST"
+run_ep64_pmu "S32_Base_737"      Memory  11 737     "$S32_PY" "$S32_HOST"
+run_ep64_pmu "S32_Opt23_Full6"   L2Cache 12 2067169 "$S32_PY" "$S32_HOST"
+run_ep64_pmu "S32_Opt23_Full6"   Memory  13 2067169 "$S32_PY" "$S32_HOST"
+run_ep64_pmu "S32_Opt123_DR2_AZ" L2Cache 14 2075137 "$S32_PY" "$S32_HOST"
+run_ep64_pmu "S32_Opt123_DR2_AZ" Memory  15 2075137 "$S32_PY" "$S32_HOST"
+run_ep64_pmu "S32_Opt123_DR3_AZ" L2Cache 16 2083329 "$S32_PY" "$S32_HOST"
+run_ep64_pmu "S32_Opt123_DR3_AZ" Memory  17 2083329 "$S32_PY" "$S32_HOST"
 
 echo ""
 echo "===PARSE_64P_PMU==="
@@ -249,10 +250,9 @@ import csv, glob, os, sys
 root = sys.argv[1]
 CONFIGS = [
     "S32_Base_737",
-    "S32_Opt123_KeepZ",
-    "S32_Opt123_AutoZ",
-    "F5_Base_737",
-    "F5_Opt123_AutoZ",
+    "S32_Opt23_Full6",
+    "S32_Opt123_DR2_AZ",
+    "S32_Opt123_DR3_AZ",
 ]
 
 def pf(v):
