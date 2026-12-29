@@ -65,7 +65,7 @@ source /usr/local/Ascend/ascend-toolkit/set_env.sh
 export ASCEND_HOME_PATH="${ASCEND_HOME_PATH:-/usr/local/Ascend/ascend-toolkit/latest}"
 cd /tmp/a5_mem_bench_step0v/ascend_a5_mem_microbench
 chmod +x build.sh
-./build.sh --dg-inc /tmp/a5_mem_bench_step0v/deep_gemm_inc >&2
+./build.sh ./build /tmp/a5_mem_bench_step0v/deep_gemm_inc >&2
 
 IDLE_DEV=$(python3 - <<'PY'
 import re, subprocess, sys
