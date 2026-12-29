@@ -1,0 +1,1897 @@
+// Copyright (c) 2026, MegaMoE Single-NPU Memory Contention Microbenchmark Suite.
+// Single-card Ascend A5 ACL host runner for Step 0 (a/b/c), 1, 2, 3, 4 (a/b/c/d), 5.
+// Outputs clean machine-readable CSV rows so run_suite.py can format Markdown summary tables.
+
+#include <acl/acl.h>
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <numeric>
+#include <string>
+#include <vector>
+
+#include "bench_common.hpp"
+
+using namespace a5_mem_bench;
+
+#define CHECK_ACL(call)                                                                           \
+    do {                                                                                          \
+        const auto code__ = (call);                                                               \
+        if (code__ != ACL_SUCCESS) {                                                              \
+            std::fprintf(stderr, "ACL ERROR %s failed: %d\n", #call, static_cast<int>(code__));   \
+            const char* recent__ = aclGetRecentErrMsg();                                          \
+            if (recent__) std::fprintf(stderr, "%.2000s\n", recent__);                            \
+            std::exit(1);                                                                         \
+        }                                                                                         \
+    } while (0)
+
+namespace {
+
+const char* probe_name(ProbeKind p) {
+    switch (p) {
+        case ProbeKind::kNone:               return "None";
+        case ProbeKind::kProbeA_HbmRead:     return "ProbeA_HBM_R";
+        case ProbeKind::kProbeB_HbmWrite:    return "ProbeB_HBM_W";
+        case ProbeKind::kProbeC_L2HotRead:   return "ProbeC_L2_R";
+        case ProbeKind::kProbeD_L2WriteEvict:return "ProbeD_L2_WEvict";
+        case ProbeKind::kProbeN_NicSim:      return "ProbeN_NIC_Sim";
+        case ProbeKind::kProbeW_WeightSim:   return "ProbeW_W1Sim";
+        default:                             return "Unknown";
+    }
+}
+
+const char* store_name(StoreMode m) {
+    switch (m) {
+        case StoreMode::kWriteThroughShare: return "M0_WTShare";
+        case StoreMode::kNormalLastVictim:  return "M1_WB_L2Last";
+        case StoreMode::kNotAllocClean:     return "M2_DirectHBM";
+        case StoreMode::kNormalFirstVictim: return "M3_WB_L2First";
+        default:                            return "Unknown";
+    }
+}
+
+double percentile(std::vector<double> v, double p) {
+    if (v.empty()) return 0.0;
+    std::sort(v.begin(), v.end());
+    const double idx = p * static_cast<double>(v.size() - 1);
+    const size_t lo = static_cast<size_t>(idx);
+    const size_t hi = (lo + 1 < v.size()) ? (lo + 1) : lo;
+    const double frac = idx - static_cast<double>(lo);
+    return v[lo] * (1.0 - frac) + v[hi] * frac;
+}
+
+struct TrialStats {
+    double dut_p50_us = 0.0;
+    double dut_p95_us = 0.0;
+    double dut_max_us = 0.0;
+    double core_skew_us = 0.0;
+    double dut_bw_gbps = 0.0;
+    double int_bw_gbps = 0.0;
+    double aux_a_p50 = 0.0;
+    double aux_b_p50 = 0.0;
+    uint64_t dut_bytes_total = 0ull;
+};
+
+struct BenchContext {
+    aclrtStream stream = nullptr;
+    aclrtBinHandle binary = nullptr;
+    aclrtFuncHandle fn_bench = nullptr;
+    aclrtFuncHandle fn_flush = nullptr;
+
+    void* d_args = nullptr;
+    void* d_ctrl = nullptr;
+    void* d_aiv_out = nullptr;
+    void* d_aic_out = nullptr;
+    void* d_dut_src = nullptr;   // 16 MiB (topk_idx / inbox blocks / topk_weights)
+    void* d_dut_dst = nullptr;   // 16 MiB (x1_pool / CompactChannelSim)
+    void* d_dut_aux = nullptr;   // 4 MiB  (sf1_pool / queue scalars / private poll slots)
+    void* d_int_a = nullptr;     // 256 MiB (Probe A & L2 flush)
+    void* d_int_b = nullptr;     // 128 MiB (Probe B / Probe D / Step 0b / Step 0c)
+    void* d_int_hot = nullptr;   // 32 MiB  (Probe C hot L2 & 32-AIC Pool G 24 MiB W_sh1)
+    std::vector<WorkerOutSlot> last_aiv;
+    std::vector<WorkerOutSlot> last_aic;
+
+    static constexpr uint64_t kIntBufBytes = 256ull * 1024ull * 1024ull;
+    static constexpr uint64_t kFlushBytes = 256ull * 1024ull * 1024ull;
+    static constexpr uint64_t kHotL2Bytes = 32ull * 1024ull * 1024ull;
+
+    void init(const char* bin_path, int device_id) {
+        CHECK_ACL(aclInit(nullptr));
+        CHECK_ACL(aclrtSetDevice(device_id));
+        CHECK_ACL(aclrtCreateStream(&stream));
+        CHECK_ACL(aclrtBinaryLoadFromFile(bin_path, nullptr, &binary));
+        CHECK_ACL(aclrtBinaryGetFunction(binary, "mem_microbench_kernel", &fn_bench));
+        CHECK_ACL(aclrtBinaryGetFunction(binary, "l2_flush_kernel", &fn_flush));
+
+        CHECK_ACL(aclrtMalloc(&d_args, sizeof(BenchArgs), ACL_MEM_MALLOC_HUGE_FIRST));
+        CHECK_ACL(aclrtMalloc(&d_ctrl, sizeof(BenchSyncCtrl), ACL_MEM_MALLOC_HUGE_FIRST));
+        CHECK_ACL(aclrtMalloc(&d_aiv_out, kMaxAIVCores * sizeof(WorkerOutSlot), ACL_MEM_MALLOC_HUGE_FIRST));
+        CHECK_ACL(aclrtMalloc(&d_aic_out, kMaxAICores * sizeof(WorkerOutSlot), ACL_MEM_MALLOC_HUGE_FIRST));
+        CHECK_ACL(aclrtMalloc(&d_dut_src, 16ull * 1024ull * 1024ull, ACL_MEM_MALLOC_HUGE_FIRST));
+        CHECK_ACL(aclrtMalloc(&d_dut_dst, 16ull * 1024ull * 1024ull, ACL_MEM_MALLOC_HUGE_FIRST));
+        CHECK_ACL(aclrtMalloc(&d_dut_aux, 4ull * 1024ull * 1024ull, ACL_MEM_MALLOC_HUGE_FIRST));
+        CHECK_ACL(aclrtMalloc(&d_int_a, kFlushBytes, ACL_MEM_MALLOC_HUGE_FIRST));
+        CHECK_ACL(aclrtMalloc(&d_int_b, kIntBufBytes, ACL_MEM_MALLOC_HUGE_FIRST));
+        CHECK_ACL(aclrtMalloc(&d_int_hot, kHotL2Bytes, ACL_MEM_MALLOC_HUGE_FIRST));
+
+        // Seed topk_idx (valid expert ids 0..383) into d_dut_src
+        {
+            std::vector<uint64_t> h_topk(4ull * 1024ull * 1024ull / sizeof(uint64_t));
+            for (size_t i = 0; i < h_topk.size(); ++i) {
+                h_topk[i] = static_cast<uint64_t>((i * 73u + 19u) % 384u);
+            }
+            CHECK_ACL(aclrtMemcpy(d_dut_src, h_topk.size() * sizeof(uint64_t),
+                                  h_topk.data(), h_topk.size() * sizeof(uint64_t),
+                                  ACL_MEMCPY_HOST_TO_DEVICE));
+        }
+
+        seed_step2_channels();
+
+        // Seed non-zero pattern into d_int_hot (32 MiB)
+        {
+            std::vector<uint8_t> h_hot(kHotL2Bytes, 0x3cu);
+            CHECK_ACL(aclrtMemcpy(d_int_hot, h_hot.size(), h_hot.data(), h_hot.size(),
+                                  ACL_MEMCPY_HOST_TO_DEVICE));
+        }
+    }
+
+    void seed_step2_channels() {
+        std::vector<CompactChannelSim> h_ch(32);
+        for (uint32_t i = 0; i < 32u; ++i) {
+            std::memset(&h_ch[i], 0, sizeof(CompactChannelSim));
+            h_ch[i].magic = 0x545843484e4c3031ull;
+            h_ch[i].info = 0x100000ull + i * 64ull;
+            h_ch[i].qp = i;
+            h_ch[i].sq_depth = 512u;
+            h_ch[i].cq_depth = 512u;
+            h_ch[i].peer_cache = reinterpret_cast<uintptr_t>(d_int_hot) + i * 4096ull;
+            h_ch[i].sq_ctx = 0x200000ull + i * 64ull;
+            h_ch[i].cq_ctx = 0x300000ull + i * 64ull;
+            h_ch[i].sq_buf_addr = 0x400000ull + i * 65536ull;
+            h_ch[i].sq_head_addr = reinterpret_cast<uintptr_t>(d_dut_aux) + (i * 3u + 0u) * 64ull;
+            h_ch[i].sq_tail_addr = reinterpret_cast<uintptr_t>(d_dut_aux) + (i * 3u + 1u) * 64ull;
+            h_ch[i].cq_tail_addr = reinterpret_cast<uintptr_t>(d_dut_aux) + (i * 3u + 2u) * 64ull;
+            h_ch[i].local_token_hi = static_cast<uint64_t>(i + 1u) << 32u;
+        }
+        CHECK_ACL(aclrtMemcpy(d_dut_dst, h_ch.size() * sizeof(CompactChannelSim),
+                              h_ch.data(), h_ch.size() * sizeof(CompactChannelSim),
+                              ACL_MEMCPY_HOST_TO_DEVICE));
+
+        std::vector<uint32_t> h_q(16u * 6u * 16u, 0u);
+        for (uint32_t i = 0; i < 16u * 6u; ++i) h_q[i * 16u] = 42u + i;
+        CHECK_ACL(aclrtMemcpy(d_dut_aux, h_q.size() * sizeof(uint32_t),
+                              h_q.data(), h_q.size() * sizeof(uint32_t),
+                              ACL_MEMCPY_HOST_TO_DEVICE));
+    }
+
+    void flush_l2() {
+        struct { void* buf; uint64_t bytes; } fargs{d_int_a, kFlushBytes};
+        CHECK_ACL(aclrtLaunchKernelWithHostArgs(fn_flush, kMaxAICores, stream, nullptr,
+                                                &fargs, sizeof(fargs), nullptr, 0));
+        CHECK_ACL(aclrtSynchronizeStream(stream));
+    }
+
+    BenchArgs make_base_args(BenchCaseId cid) const {
+        BenchArgs a{};
+        a.case_id = static_cast<uint32_t>(cid);
+        a.sync_ctrl_gm = reinterpret_cast<uintptr_t>(d_ctrl);
+        a.aiv_out_gm = reinterpret_cast<uintptr_t>(d_aiv_out);
+        a.aic_out_gm = reinterpret_cast<uintptr_t>(d_aic_out);
+        a.dut_src_gm = reinterpret_cast<uintptr_t>(d_dut_src);
+        a.dut_dst_gm = reinterpret_cast<uintptr_t>(d_dut_dst);
+        a.dut_aux_gm = reinterpret_cast<uintptr_t>(d_dut_aux);
+        a.int_buf_a_gm = reinterpret_cast<uintptr_t>(d_int_a);
+        a.int_buf_b_gm = reinterpret_cast<uintptr_t>(d_int_b);
+        a.int_hot_l2_gm = reinterpret_cast<uintptr_t>(d_int_hot);
+        a.int_buf_bytes = kIntBufBytes;
+        return a;
+    }
+
+    TrialStats run_trials(const BenchArgs& base_args, int warmup, int trials, bool dut_is_aic = false) {
+        std::vector<WorkerOutSlot> h_aiv(kMaxAIVCores);
+        std::vector<WorkerOutSlot> h_aic(kMaxAICores);
+        BenchSyncCtrl zero_ctrl{};
+
+        std::vector<double> wall_us;
+        std::vector<double> skew_us;
+        std::vector<double> int_gbps;
+        std::vector<double> aux_a_vec;
+        std::vector<double> aux_b_vec;
+        uint64_t total_dut_bytes = 0ull;
+
+        const auto cid = static_cast<BenchCaseId>(base_args.case_id);
+        const int total_runs = warmup + trials;
+        for (int r = 0; r < total_runs; ++r) {
+            if (base_args.cold_l2 != 0u) {
+                flush_l2();
+            }
+            CHECK_ACL(aclrtMemcpy(d_ctrl, sizeof(BenchSyncCtrl), &zero_ctrl, sizeof(BenchSyncCtrl),
+                                  ACL_MEMCPY_HOST_TO_DEVICE));
+            CHECK_ACL(aclrtMemset(d_aiv_out, kMaxAIVCores * sizeof(WorkerOutSlot), 0,
+                                  kMaxAIVCores * sizeof(WorkerOutSlot)));
+            CHECK_ACL(aclrtMemset(d_aic_out, kMaxAICores * sizeof(WorkerOutSlot), 0,
+                                  kMaxAICores * sizeof(WorkerOutSlot)));
+            CHECK_ACL(aclrtMemcpy(d_args, sizeof(BenchArgs), &base_args, sizeof(BenchArgs),
+                                  ACL_MEMCPY_HOST_TO_DEVICE));
+
+            struct { void* p; } kargs{d_args};
+            CHECK_ACL(aclrtLaunchKernelWithHostArgs(fn_bench, kMaxAICores, stream, nullptr,
+                                                    &kargs, sizeof(kargs), nullptr, 0));
+            CHECK_ACL(aclrtSynchronizeStream(stream));
+
+            if (r < warmup) continue;
+
+            CHECK_ACL(aclrtMemcpy(h_aiv.data(), kMaxAIVCores * sizeof(WorkerOutSlot), d_aiv_out,
+                                  kMaxAIVCores * sizeof(WorkerOutSlot), ACL_MEMCPY_DEVICE_TO_HOST));
+            CHECK_ACL(aclrtMemcpy(h_aic.data(), kMaxAICores * sizeof(WorkerOutSlot), d_aic_out,
+                                  kMaxAICores * sizeof(WorkerOutSlot), ACL_MEMCPY_DEVICE_TO_HOST));
+            last_aiv = h_aiv;
+            last_aic = h_aic;
+
+            uint64_t min_start = ~0ull, max_end = 0ull;
+            uint64_t min_dur = ~0ull, max_dur = 0ull;
+            uint64_t sum_dur = 0ull, dut_cnt = 0ull;
+            uint64_t sum_bytes = 0ull;
+            uint64_t max_aux_a = 0ull, max_aux_b = 0ull;
+            uint64_t sum_aux_b = 0ull;
+            uint64_t r_bytes = 0ull, w_bytes = 0ull;
+
+            const auto& dut_vec = dut_is_aic ? h_aic : h_aiv;
+            const uint32_t want_role =
+                (cid == BenchCaseId::kStep0a_ProbeCalib) ? 2u : (dut_is_aic ? 3u : 1u);
+
+            for (const auto& s : dut_vec) {
+                if (s.role != want_role) continue;
+                if (s.t_start > 0ull && s.t_start < min_start) min_start = s.t_start;
+                if (s.t_end > max_end) max_end = s.t_end;
+                if (s.dur_cycles < min_dur) min_dur = s.dur_cycles;
+                if (s.dur_cycles > max_dur) max_dur = s.dur_cycles;
+                sum_dur += s.dur_cycles;
+                ++dut_cnt;
+                sum_bytes += s.bytes_moved;
+                if (s.aux_cycles_a == 0ull) r_bytes += s.bytes_moved;
+                else w_bytes += s.bytes_moved;
+                if (s.aux_cycles_a > max_aux_a) max_aux_a = s.aux_cycles_a;
+                if (s.aux_cycles_b > max_aux_b) max_aux_b = s.aux_cycles_b;
+                sum_aux_b += s.aux_cycles_b;
+            }
+
+            if (cid == BenchCaseId::kStep4c_X1HandoffGmm || cid == BenchCaseId::kStep0c_L2CapReadback) {
+                uint64_t prod_max = 0ull;
+                for (const auto& s : h_aiv) {
+                    if (s.role == 1u && s.dur_cycles > prod_max) prod_max = s.dur_cycles;
+                }
+                if (max_aux_a == 0ull) max_aux_a = prod_max;
+            }
+
+            const double w_us = (max_end > min_start)
+                ? static_cast<double>(max_end - min_start) / kCyclesPerUs
+                : static_cast<double>(max_dur) / kCyclesPerUs;
+            wall_us.push_back(w_us);
+            skew_us.push_back((max_dur >= min_dur && min_dur != ~0ull)
+                                  ? static_cast<double>(max_dur - min_dur) / kCyclesPerUs
+                                  : 0.0);
+            total_dut_bytes = sum_bytes;
+
+            // Aggregate interferer BW (both AIV role=2 and AIC role=5) + Poller QPS (role=4)
+            double aiv_int_gbps = 0.0;
+            double aic_int_gbps = 0.0;
+            double poller_mqps = 0.0;
+            if (cid != BenchCaseId::kStep0a_ProbeCalib) {
+                for (const auto& s : h_aiv) {
+                    if (s.role == 2u && s.dur_cycles > 0ull) {
+                        const double dur_s = static_cast<double>(s.dur_cycles) / 1e9;
+                        aiv_int_gbps += (static_cast<double>(s.bytes_moved) / 1e9) / dur_s;
+                    } else if (s.role == 4u && s.dur_cycles > 0ull) {
+                        const double dur_us = static_cast<double>(s.dur_cycles) / kCyclesPerUs;
+                        poller_mqps += static_cast<double>(s.aux_cycles_a) / dur_us;  // loads / us = M req/s
+                    }
+                }
+                for (const auto& s : h_aic) {
+                    if (s.role == 5u && s.dur_cycles > 0ull) {
+                        const double dur_s = static_cast<double>(s.dur_cycles) / 1e9;
+                        aic_int_gbps += (static_cast<double>(s.bytes_moved) / 1e9) / dur_s;
+                    }
+                }
+            }
+            int_gbps.push_back(aiv_int_gbps + aic_int_gbps);
+
+            // Populate AuxA / AuxB per step semantics
+            if (cid == BenchCaseId::kStep3a_HelperPoll || cid == BenchCaseId::kStep3b_OwnerProbe) {
+                aux_a_vec.push_back(poller_mqps);  // Aggregate Poller M req/s (or M probes/s for 3b)
+                aux_b_vec.push_back(w_us / static_cast<double>((base_args.iters >= 1u) ? base_args.iters : 4u));
+            } else if (cid == BenchCaseId::kStep4d_X1Composite) {
+                aux_a_vec.push_back(aic_int_gbps);  // Live 32-AIC Pool G L2 read GB/s
+                aux_b_vec.push_back(poller_mqps);   // Live 10-core Poller M req/s
+            } else if (cid == BenchCaseId::kStep5b_AtomicScale) {
+                const double total_ops = static_cast<double>(base_args.dut_cores) *
+                                         static_cast<double>((base_args.iters >= 1u) ? base_args.iters : 64u);
+                aux_a_vec.push_back((total_ops > 0.0) ? (w_us * 1000.0 / total_ops) : 0.0);  // ns / global atomic op
+                aux_b_vec.push_back(static_cast<double>(sum_aux_b) / std::max(1.0, total_ops));  // avg CAS retries/op
+            } else if (cid == BenchCaseId::kStep0b_L2CapSweep && base_args.sub_mode == 2u) {
+                const double avg_us = (dut_cnt > 0ull) ? (static_cast<double>(sum_dur) / static_cast<double>(dut_cnt) / kCyclesPerUs) : 0.0;
+                const double avg_bw = (avg_us > 0.0) ? (static_cast<double>(sum_bytes) / 1e9) / (avg_us / 1e6) : 0.0;
+                aux_a_vec.push_back(avg_us);   // Per-core average duration (us)
+                aux_b_vec.push_back(avg_bw);   // Aggregate BW using average core duration (GB/s)
+            } else if (cid == BenchCaseId::kStep0b_L2CapSweep && base_args.sub_mode == 3u) {
+                const double r_bw = (w_us > 0.0) ? (static_cast<double>(r_bytes) / 1e9) / (w_us / 1e6) : 0.0;
+                const double w_bw = (w_us > 0.0) ? (static_cast<double>(w_bytes) / 1e9) / (w_us / 1e6) : 0.0;
+                aux_a_vec.push_back(r_bw);     // Read-side wall-clock BW (GB/s)
+                aux_b_vec.push_back(w_bw);     // Write-side wall-clock BW (GB/s)
+            } else if (cid == BenchCaseId::kStep0b_L2CapSweep && base_args.sub_mode == 4u) {
+                uint64_t p2_max = max_aux_a;
+                for (const auto& s : h_aiv) {
+                    if (s.role == 6u && s.aux_cycles_a > p2_max) p2_max = s.aux_cycles_a;
+                }
+                const double p2_us = static_cast<double>(p2_max) / kCyclesPerUs;
+                const double p2_bw = (p2_us > 0.0) ? (static_cast<double>(base_args.sweep_bytes) / 1e9) / (p2_us / 1e6) : 0.0;
+                aux_a_vec.push_back(p2_bw);    // Phase 2 cross-die read B BW (GB/s)
+                aux_b_vec.push_back(p2_us);    // Phase 2 cross-die read B p50 (us)
+            } else {
+                aux_a_vec.push_back(static_cast<double>(max_aux_a) / kCyclesPerUs);
+                aux_b_vec.push_back(static_cast<double>(max_aux_b) / kCyclesPerUs);
+            }
+        }
+
+        TrialStats ts{};
+        ts.dut_p50_us = percentile(wall_us, 0.50);
+        ts.dut_p95_us = percentile(wall_us, 0.95);
+        ts.dut_max_us = percentile(wall_us, 1.00);
+        ts.core_skew_us = percentile(skew_us, 0.50);
+        ts.int_bw_gbps = percentile(int_gbps, 0.50);
+        ts.aux_a_p50 = percentile(aux_a_vec, 0.50);
+        ts.aux_b_p50 = percentile(aux_b_vec, 0.50);
+        ts.dut_bytes_total = total_dut_bytes;
+        if (ts.dut_p50_us > 0.0) {
+            ts.dut_bw_gbps = (static_cast<double>(total_dut_bytes) / 1e9) / (ts.dut_p50_us / 1e6);
+        }
+        return ts;
+    }
+
+    void destroy() {
+        aclrtFree(d_args);
+        aclrtFree(d_ctrl);
+        aclrtFree(d_aiv_out);
+        aclrtFree(d_aic_out);
+        aclrtFree(d_dut_src);
+        aclrtFree(d_dut_dst);
+        aclrtFree(d_dut_aux);
+        aclrtFree(d_int_a);
+        aclrtFree(d_int_b);
+        aclrtFree(d_int_hot);
+        aclrtBinaryUnLoad(binary);
+        aclrtDestroyStream(stream);
+        aclFinalize();
+    }
+};
+
+void print_csv_header() {
+    std::printf(
+        "step,case_name,dut_cores,dut_mode,cold_l2,int_probe,int_cores,int_bw_gbps,"
+        "dut_bytes_total,dut_p50_us,dut_p95_us,dut_max_us,core_skew_us,dut_bw_gbps,"
+        "aux_a_us,aux_b_us,delta_vs_base_us,slowdown_pct\n");
+}
+
+void print_csv_row(
+    const char* step, const std::string& case_name, uint32_t dut_cores, const std::string& dut_mode,
+    uint32_t cold_l2, ProbeKind int_probe, uint32_t int_cores, const TrialStats& ts, double base_p50_us
+) {
+    const double delta = (base_p50_us > 0.0) ? (ts.dut_p50_us - base_p50_us) : 0.0;
+    const double slow_pct = (base_p50_us > 0.0) ? (delta / base_p50_us * 100.0) : 0.0;
+    std::printf(
+        "%s,%s,%u,%s,%u,%s,%u,%.1f,%llu,%.2f,%.2f,%.2f,%.2f,%.1f,%.2f,%.2f,%+.2f,%+.1f\n",
+        step, case_name.c_str(), dut_cores, dut_mode.c_str(), cold_l2,
+        probe_name(int_probe), int_cores, ts.int_bw_gbps,
+        static_cast<unsigned long long>(ts.dut_bytes_total),
+        ts.dut_p50_us, ts.dut_p95_us, ts.dut_max_us, ts.core_skew_us, ts.dut_bw_gbps,
+        ts.aux_a_p50, ts.aux_b_p50, delta, slow_pct);
+    std::fflush(stdout);
+}
+
+void run_step0c(BenchContext& ctx, int trials) {
+    // 1) Pure HBM floor (contiguous 32-AIC NOTALLOC_DROP read)
+    for (uint32_t mib : {16u, 64u}) {
+        BenchArgs a = ctx.make_base_args(BenchCaseId::kStep0c_L2CapReadback);
+        a.dut_cores = 32u;
+        a.sub_mode = 1u;
+        a.l2_read_mode = 2u;  // NOTALLOC_DROP (pure HBM read floor)
+        a.sweep_bytes = static_cast<uint64_t>(mib) * 1024ull * 1024ull;
+        a.cold_l2 = 1u;
+        const auto ts = ctx.run_trials(a, 1, trials, true);
+        print_csv_row("Step0c", "hbm_clean_floor_" + std::to_string(mib) + "MiB", 32u,
+                      "32AIC_DirectHBM", 1u, ProbeKind::kNone, 0u, ts, 0.0);
+    }
+
+    // 2) Clean-Read-Only Total L2 Capacity (ZERO dirty lines!):
+    //    Pass 1: 32 AIC cold-read S MiB into L2 (NORMAL_LAST_VICTIM) -> Pass 2: 32 AIC timed readback!
+    //    Distinguishes "total physical L2 == 64 MiB" vs "total L2 == 128 MiB with 64 MiB dirty watermark"!
+    const uint32_t clean_mibs[] = {16u, 32u, 48u, 64u, 72u, 80u, 88u, 96u, 104u, 112u, 120u, 128u};
+    for (uint32_t mib : clean_mibs) {
+        BenchArgs a = ctx.make_base_args(BenchCaseId::kStep0c_L2CapReadback);
+        a.dut_cores = 32u;
+        a.sub_mode = 1u;  // clean-read Pass 1 -> Pass 2 (ZERO dirty lines)
+        a.l2_read_mode = 0u;  // NORMAL_LAST_VICTIM
+        a.sweep_bytes = static_cast<uint64_t>(mib) * 1024ull * 1024ull;
+        a.cold_l2 = 1u;
+        const auto ts = ctx.run_trials(a, 1, trials, true);
+        print_csv_row("Step0c", "clean_read_" + std::to_string(mib) + "MiB", 32u,
+                      "32AIC_CleanR->32AIC_R", 1u, ProbeKind::kNone, 0u, ts, 0.0);
+    }
+
+    // 3) Dirty-Write Readback reference (16 AIV0 & 32 AIV0 write -> 32 AIC readback)
+    const uint32_t dirty_mibs[] = {32u, 64u, 72u, 80u, 96u, 128u};
+    for (uint32_t nw : {16u, 32u}) {
+        const std::string tag = std::to_string(nw) + "AIV_Sub0->32AIC_R";
+        for (uint32_t mib : dirty_mibs) {
+            BenchArgs a = ctx.make_base_args(BenchCaseId::kStep0c_L2CapReadback);
+            a.dut_cores = 32u;
+            a.dut_aux_cores = nw;
+            a.sub_mode = 0u;
+            a.placement_mode = static_cast<uint32_t>(PlacementMode::kSpreadSub0);
+            a.store_mode = static_cast<uint32_t>(StoreMode::kNormalLastVictim);
+            a.l2_read_mode = 0u;
+            a.sweep_bytes = static_cast<uint64_t>(mib) * 1024ull * 1024ull;
+            a.cold_l2 = 1u;
+            const auto ts = ctx.run_trials(a, 1, trials, true);
+            print_csv_row("Step0c", "dirty_w" + std::to_string(nw) + "_" + std::to_string(mib) + "MiB",
+                          32u, tag, 1u, ProbeKind::kNone, 0u, ts, 0.0);
+        }
+    }
+}
+
+void run_step0(BenchContext& ctx, int trials) {
+    const ProbeKind probes[] = {
+        ProbeKind::kProbeA_HbmRead, ProbeKind::kProbeB_HbmWrite,
+        ProbeKind::kProbeC_L2HotRead, ProbeKind::kProbeD_L2WriteEvict,
+        ProbeKind::kProbeN_NicSim
+    };
+    const uint32_t core_counts[] = {2u, 4u, 8u, 16u, 24u, 32u};
+    for (uint32_t pm : {static_cast<uint32_t>(PlacementMode::kPacked),
+                        static_cast<uint32_t>(PlacementMode::kSpreadSub0)}) {
+        const std::string mode_tag = (pm == 0u) ? "64K_2stage" : "64K_SpreadSub0";
+        for (auto p : probes) {
+            for (uint32_t nc : core_counts) {
+                BenchArgs a = ctx.make_base_args(BenchCaseId::kStep0a_ProbeCalib);
+                a.placement_mode = pm;
+                a.int_probe = static_cast<uint32_t>(p);
+                a.int_cores = nc;
+                a.iters = 64u;
+                a.cold_l2 = (p == ProbeKind::kProbeD_L2WriteEvict) ? 1u : 0u;
+                const auto ts = ctx.run_trials(a, 2, trials, false);
+                print_csv_row("Step0a", std::string("calib_") + probe_name(p), nc, mode_tag,
+                              a.cold_l2, p, nc, ts, 0.0);
+            }
+        }
+    }
+
+    const uint32_t mibs[] = {16u, 24u, 32u, 40u, 48u, 56u, 64u, 80u};
+    for (uint32_t pm : {static_cast<uint32_t>(PlacementMode::kPacked),
+                        static_cast<uint32_t>(PlacementMode::kSpreadSub0)}) {
+        const std::string mode_tag = (pm == 0u) ? "M3_WB_L2First" : "M3_WB_Sub0_16Blk";
+        for (uint32_t mib : mibs) {
+            BenchArgs a = ctx.make_base_args(BenchCaseId::kStep0b_L2CapSweep);
+            a.placement_mode = pm;
+            a.dut_cores = 16u;
+            a.store_mode = static_cast<uint32_t>(StoreMode::kNormalFirstVictim);
+            a.sweep_bytes = static_cast<uint64_t>(mib) * 1024ull * 1024ull;
+            a.cold_l2 = 1u;
+            const auto ts = ctx.run_trials(a, 1, trials, false);
+            print_csv_row("Step0b", "l2_cap_" + std::to_string(mib) + "MiB", 16u, mode_tag,
+                          1u, ProbeKind::kNone, 0u, ts, 0.0);
+        }
+    }
+
+    run_step0c(ctx, trials);
+}
+
+void run_step0w(BenchContext& ctx, int trials) {
+    // Pure write capacity sweep (32 AIV0 & 16 AIV0, SpreadSub0, cold_l2=1):
+    // sub_mode=1 -> p50 / dut_bw_gbps = MTE3->L2/GM without dsb_ddr();
+    //               AuxA = total time WITH dsb_ddr(); AuxB = dsb_ddr() drain delta!
+    const uint32_t fine_mibs[] = {16u, 32u, 48u, 64u, 72u, 80u, 88u, 96u, 104u, 112u, 120u, 128u};
+    const uint32_t hbm_mibs[] = {16u, 32u, 64u, 96u, 128u};
+    const uint32_t w16_mibs[] = {32u, 64u, 72u, 80u, 96u, 128u};
+
+    for (uint32_t mib : fine_mibs) {
+        BenchArgs a = ctx.make_base_args(BenchCaseId::kStep0b_L2CapSweep);
+        a.placement_mode = static_cast<uint32_t>(PlacementMode::kSpreadSub0);
+        a.dut_cores = 32u;
+        a.sub_mode = 1u;
+        a.store_mode = static_cast<uint32_t>(StoreMode::kNormalLastVictim);
+        a.sweep_bytes = static_cast<uint64_t>(mib) * 1024ull * 1024ull;
+        a.cold_l2 = 1u;
+        const auto ts = ctx.run_trials(a, 1, trials, false);
+        print_csv_row("Step0w", "pure_w32_l2last_" + std::to_string(mib) + "MiB", 32u,
+                      "32AIV_Sub0_L2Last_NoDSB", 1u, ProbeKind::kNone, 0u, ts, 0.0);
+    }
+
+    for (uint32_t mib : fine_mibs) {
+        BenchArgs a = ctx.make_base_args(BenchCaseId::kStep0b_L2CapSweep);
+        a.placement_mode = static_cast<uint32_t>(PlacementMode::kSpreadSub0);
+        a.dut_cores = 32u;
+        a.sub_mode = 1u;
+        a.store_mode = static_cast<uint32_t>(StoreMode::kNormalFirstVictim);
+        a.sweep_bytes = static_cast<uint64_t>(mib) * 1024ull * 1024ull;
+        a.cold_l2 = 1u;
+        const auto ts = ctx.run_trials(a, 1, trials, false);
+        print_csv_row("Step0w", "pure_w32_l2first_" + std::to_string(mib) + "MiB", 32u,
+                      "32AIV_Sub0_L2First_NoDSB", 1u, ProbeKind::kNone, 0u, ts, 0.0);
+    }
+
+    for (uint32_t mib : hbm_mibs) {
+        BenchArgs a = ctx.make_base_args(BenchCaseId::kStep0b_L2CapSweep);
+        a.placement_mode = static_cast<uint32_t>(PlacementMode::kSpreadSub0);
+        a.dut_cores = 32u;
+        a.sub_mode = 1u;
+        a.store_mode = static_cast<uint32_t>(StoreMode::kNotAllocClean);
+        a.sweep_bytes = static_cast<uint64_t>(mib) * 1024ull * 1024ull;
+        a.cold_l2 = 1u;
+        const auto ts = ctx.run_trials(a, 1, trials, false);
+        print_csv_row("Step0w", "pure_w32_hbm_" + std::to_string(mib) + "MiB", 32u,
+                      "32AIV_Sub0_NotAlloc_NoDSB", 1u, ProbeKind::kNone, 0u, ts, 0.0);
+    }
+
+    for (uint32_t mib : w16_mibs) {
+        BenchArgs a = ctx.make_base_args(BenchCaseId::kStep0b_L2CapSweep);
+        a.placement_mode = static_cast<uint32_t>(PlacementMode::kSpreadSub0);
+        a.dut_cores = 16u;
+        a.sub_mode = 1u;
+        a.store_mode = static_cast<uint32_t>(StoreMode::kNormalLastVictim);
+        a.sweep_bytes = static_cast<uint64_t>(mib) * 1024ull * 1024ull;
+        a.cold_l2 = 1u;
+        const auto ts = ctx.run_trials(a, 1, trials, false);
+        print_csv_row("Step0w", "pure_w16_l2last_" + std::to_string(mib) + "MiB", 16u,
+                      "16AIV_Sub0_L2Last_NoDSB", 1u, ProbeKind::kNone, 0u, ts, 0.0);
+    }
+}
+
+void run_step0x(BenchContext& ctx, int trials) {
+    // Extended 96..256 MiB sweep: verify whether 128 MiB is a second cliff or smooth decay to HBM floor.
+    {
+        BenchArgs a = ctx.make_base_args(BenchCaseId::kStep0c_L2CapReadback);
+        a.dut_cores = 32u;
+        a.sub_mode = 1u;
+        a.l2_read_mode = 2u;  // NOTALLOC_DROP (pure HBM read floor)
+        a.sweep_bytes = 256ull * 1024ull * 1024ull;
+        a.cold_l2 = 1u;
+        const auto ts = ctx.run_trials(a, 1, trials, true);
+        print_csv_row("Step0x", "hbm_clean_floor_256MiB", 32u,
+                      "32AIC_DirectHBM", 1u, ProbeKind::kNone, 0u, ts, 0.0);
+    }
+
+    const uint32_t clean_mibs[] = {96u, 104u, 112u, 120u, 128u, 136u, 144u, 160u, 192u, 224u, 256u};
+    for (uint32_t mib : clean_mibs) {
+        BenchArgs a = ctx.make_base_args(BenchCaseId::kStep0c_L2CapReadback);
+        a.dut_cores = 32u;
+        a.sub_mode = 1u;
+        a.l2_read_mode = 0u;
+        a.sweep_bytes = static_cast<uint64_t>(mib) * 1024ull * 1024ull;
+        a.cold_l2 = 1u;
+        const auto ts = ctx.run_trials(a, 1, trials, true);
+        print_csv_row("Step0x", "clean_read_" + std::to_string(mib) + "MiB", 32u,
+                      "32AIC_CleanR->32AIC_R", 1u, ProbeKind::kNone, 0u, ts, 0.0);
+    }
+
+    const uint32_t dirty_mibs[] = {96u, 128u, 160u, 192u, 256u};
+    for (uint32_t mib : dirty_mibs) {
+        BenchArgs a = ctx.make_base_args(BenchCaseId::kStep0c_L2CapReadback);
+        a.dut_cores = 32u;
+        a.dut_aux_cores = 32u;
+        a.sub_mode = 0u;
+        a.placement_mode = static_cast<uint32_t>(PlacementMode::kSpreadSub0);
+        a.store_mode = static_cast<uint32_t>(StoreMode::kNormalLastVictim);
+        a.l2_read_mode = 0u;
+        a.sweep_bytes = static_cast<uint64_t>(mib) * 1024ull * 1024ull;
+        a.cold_l2 = 1u;
+        const auto ts = ctx.run_trials(a, 1, trials, true);
+        print_csv_row("Step0x", "dirty_w32_" + std::to_string(mib) + "MiB", 32u,
+                      "32AIV_Sub0->32AIC_R", 1u, ProbeKind::kNone, 0u, ts, 0.0);
+    }
+
+    const uint32_t wlast_mibs[] = {96u, 128u, 136u, 144u, 160u, 192u, 224u, 256u};
+    for (uint32_t mib : wlast_mibs) {
+        BenchArgs a = ctx.make_base_args(BenchCaseId::kStep0b_L2CapSweep);
+        a.placement_mode = static_cast<uint32_t>(PlacementMode::kSpreadSub0);
+        a.dut_cores = 32u;
+        a.sub_mode = 1u;
+        a.store_mode = static_cast<uint32_t>(StoreMode::kNormalLastVictim);
+        a.sweep_bytes = static_cast<uint64_t>(mib) * 1024ull * 1024ull;
+        a.cold_l2 = 1u;
+        const auto ts = ctx.run_trials(a, 1, trials, false);
+        print_csv_row("Step0x", "pure_w32_l2last_" + std::to_string(mib) + "MiB", 32u,
+                      "32AIV_Sub0_L2Last", 1u, ProbeKind::kNone, 0u, ts, 0.0);
+    }
+
+    const uint32_t wfirst_mibs[] = {96u, 128u, 160u, 192u, 256u};
+    for (uint32_t mib : wfirst_mibs) {
+        BenchArgs a = ctx.make_base_args(BenchCaseId::kStep0b_L2CapSweep);
+        a.placement_mode = static_cast<uint32_t>(PlacementMode::kSpreadSub0);
+        a.dut_cores = 32u;
+        a.sub_mode = 1u;
+        a.store_mode = static_cast<uint32_t>(StoreMode::kNormalFirstVictim);
+        a.sweep_bytes = static_cast<uint64_t>(mib) * 1024ull * 1024ull;
+        a.cold_l2 = 1u;
+        const auto ts = ctx.run_trials(a, 1, trials, false);
+        print_csv_row("Step0x", "pure_w32_l2first_" + std::to_string(mib) + "MiB", 32u,
+                      "32AIV_Sub0_L2First", 1u, ProbeKind::kNone, 0u, ts, 0.0);
+    }
+
+    for (uint32_t mib : {128u, 256u}) {
+        BenchArgs a = ctx.make_base_args(BenchCaseId::kStep0b_L2CapSweep);
+        a.placement_mode = static_cast<uint32_t>(PlacementMode::kSpreadSub0);
+        a.dut_cores = 32u;
+        a.sub_mode = 1u;
+        a.store_mode = static_cast<uint32_t>(StoreMode::kNotAllocClean);
+        a.sweep_bytes = static_cast<uint64_t>(mib) * 1024ull * 1024ull;
+        a.cold_l2 = 1u;
+        const auto ts = ctx.run_trials(a, 1, trials, false);
+        print_csv_row("Step0x", "pure_w32_hbm_" + std::to_string(mib) + "MiB", 32u,
+                      "32AIV_Sub0_NotAlloc", 1u, ProbeKind::kNone, 0u, ts, 0.0);
+    }
+}
+
+void run_step0p(BenchContext& ctx, int trials) {
+    // Part 1: Per-Core 32-AIC profile (Contiguous vs Interleaved) at 96 / 104 / 128 / 136 MiB
+    const uint32_t prof_mibs[] = {96u, 104u, 128u, 136u};
+    for (uint32_t sm : {1u, 2u}) {
+        const std::string tag = (sm == 1u) ? "Contig_32AIC" : "Interleave_32AIC";
+        for (uint32_t mib : prof_mibs) {
+            BenchArgs a = ctx.make_base_args(BenchCaseId::kStep0c_L2CapReadback);
+            a.dut_cores = 32u;
+            a.sub_mode = sm;
+            a.l2_read_mode = 0u;
+            a.sweep_bytes = static_cast<uint64_t>(mib) * 1024ull * 1024ull;
+            a.cold_l2 = 1u;
+            const auto ts = ctx.run_trials(a, 1, trials, true);
+
+            double h0_sum = 0.0, h1_sum = 0.0;
+            for (uint32_t c = 0u; c < 16u; ++c) h0_sum += static_cast<double>(ctx.last_aic[c].dur_cycles) / kCyclesPerUs;
+            for (uint32_t c = 16u; c < 32u; ++c) h1_sum += static_cast<double>(ctx.last_aic[c].dur_cycles) / kCyclesPerUs;
+            TrialStats ts_out = ts;
+            ts_out.aux_a_p50 = h0_sum / 16.0;
+            ts_out.aux_b_p50 = h1_sum / 16.0;
+            print_csv_row("Step0p_Slice",
+                          std::string(sm == 1u ? "contig_" : "interl_") + std::to_string(mib) + "MiB",
+                          32u, tag, 1u, ProbeKind::kNone, 0u, ts_out, 0.0);
+
+            if (sm == 1u && (mib == 104u || mib == 136u)) {
+                for (uint32_t c = 0u; c < 32u; ++c) {
+                    TrialStats cs{};
+                    cs.dut_bytes_total = ctx.last_aic[c].bytes_moved;
+                    cs.dut_p50_us = static_cast<double>(ctx.last_aic[c].dur_cycles) / kCyclesPerUs;
+                    cs.dut_p95_us = cs.dut_p50_us;
+                    cs.dut_max_us = cs.dut_p50_us;
+                    cs.dut_bw_gbps = (cs.dut_p50_us > 0.0)
+                        ? (static_cast<double>(cs.dut_bytes_total) / 1e9) / (cs.dut_p50_us / 1e6) : 0.0;
+                    cs.aux_a_p50 = static_cast<double>(ctx.last_aic[c].aux_cycles_a) / kCyclesPerUs;
+                    cs.aux_b_p50 = static_cast<double>(c);
+                    print_csv_row("Step0p_Core",
+                                  "c" + std::to_string(c) + "_contig_" + std::to_string(mib) + "MiB",
+                                  1u, "AIC_PerCore", 1u, ProbeKind::kNone, 0u, cs, 0.0);
+                }
+            }
+        }
+    }
+
+    // Part 2: Single-core dependent pointer-chasing (64 B random Sattolo cycle)
+    constexpr uint64_t kMaxBytes = 256ull * 1024ull * 1024ull;
+    std::vector<uint32_t> h_buf(kMaxBytes / sizeof(uint32_t), 0u);
+    std::vector<uint32_t> perm;
+
+    auto seed_chase = [&](uint32_t mib) {
+        const uint32_t n_lines = static_cast<uint32_t>((static_cast<uint64_t>(mib) * 1024ull * 1024ull) / 64ull);
+        perm.resize(n_lines);
+        for (uint32_t i = 0u; i < n_lines; ++i) perm[i] = i;
+        uint64_t rng = 0x9e3779b97f4a7c15ull ^ static_cast<uint64_t>(mib);
+        for (uint32_t i = n_lines - 1u; i > 0u; --i) {
+            rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17;
+            const uint32_t j = static_cast<uint32_t>(rng % i);
+            std::swap(perm[i], perm[j]);
+        }
+        for (uint32_t k = 0u; k < n_lines; ++k) {
+            const uint32_t cur = perm[k];
+            const uint32_t nxt = perm[(k + 1u == n_lines) ? 0u : (k + 1u)];
+            h_buf[static_cast<uint64_t>(cur) * 16ull] = nxt;
+        }
+        const uint64_t bytes = static_cast<uint64_t>(mib) * 1024ull * 1024ull;
+        CHECK_ACL(aclrtMemcpy(ctx.d_int_b, bytes, h_buf.data(), bytes, ACL_MEMCPY_HOST_TO_DEVICE));
+    };
+
+    auto run_chase_case = [&](const std::string& name, uint32_t mib, uint32_t sm, uint32_t ld_mode) {
+        BenchArgs a = ctx.make_base_args(BenchCaseId::kStep0c_L2CapReadback);
+        a.dut_cores = 32u;
+        a.sub_mode = sm;
+        a.l2_read_mode = ld_mode;
+        a.iters = 4096u;
+        a.sweep_bytes = static_cast<uint64_t>(mib) * 1024ull * 1024ull;
+        a.cold_l2 = 1u;
+        const auto ts = ctx.run_trials(a, 1, 5, false);
+
+        char hstr[128];
+        std::snprintf(hstr, sizeof(hstr), "%s_H:%llu/%llu/%llu/%llu/%llu/%llu/%llu/%llu",
+                      (sm == 3u) ? "dev" : "cad",
+                      static_cast<unsigned long long>(ctx.last_aiv[1].bytes_moved),
+                      static_cast<unsigned long long>(ctx.last_aiv[2].bytes_moved),
+                      static_cast<unsigned long long>(ctx.last_aiv[3].bytes_moved),
+                      static_cast<unsigned long long>(ctx.last_aiv[4].bytes_moved),
+                      static_cast<unsigned long long>(ctx.last_aiv[5].bytes_moved),
+                      static_cast<unsigned long long>(ctx.last_aiv[6].bytes_moved),
+                      static_cast<unsigned long long>(ctx.last_aiv[7].bytes_moved),
+                      static_cast<unsigned long long>(ctx.last_aiv[8].bytes_moved));
+        TrialStats out_ts = ts;
+        out_ts.dut_bw_gbps = (ts.dut_p50_us * 1000.0) / 4096.0;
+        out_ts.aux_a_p50 = static_cast<double>(ctx.last_aiv[0].aux_cycles_a);
+        out_ts.aux_b_p50 = static_cast<double>(ctx.last_aiv[0].aux_cycles_b);
+        print_csv_row("Step0p_PChase", name, 1u, hstr, 1u, ProbeKind::kNone, 0u, out_ts, 0.0);
+    };
+
+    const uint32_t chase_mibs[] = {4u, 16u, 64u, 80u, 96u, 104u, 112u, 128u, 136u, 160u, 256u};
+    for (uint32_t mib : chase_mibs) {
+        seed_chase(mib);
+        if (mib == 4u) {
+            run_chase_case("pchase_dev_4MiB_COLD_HBM", 4u, 3u, 2u);
+            run_chase_case("pchase_cad_4MiB_COLD_HBM", 4u, 4u, 2u);
+        }
+        run_chase_case("pchase_dev_" + std::to_string(mib) + "MiB", mib, 3u, 0u);
+        if (mib == 4u || mib == 64u || mib == 96u || mib == 104u || mib == 128u || mib == 136u || mib == 256u) {
+            run_chase_case("pchase_cad_" + std::to_string(mib) + "MiB", mib, 4u, 0u);
+        }
+    }
+}
+
+void run_step0s(BenchContext& ctx, int trials) {
+    // Part 1: Stride-Associativity Probe (< 2 KiB total data!)
+    // Ring of W nodes separated by exact stride P MiB (all nodes collide in the same L2 set if P is a multiple of set-index period).
+    auto run_stride_way = [&](uint32_t p_mib, uint32_t w_nodes) {
+        const uint64_t p_bytes = static_cast<uint64_t>(p_mib) * 1024ull * 1024ull;
+        const uint32_t p_lines = static_cast<uint32_t>(p_bytes / 64ull);
+        for (uint32_t k = 0u; k < w_nodes; ++k) {
+            const uint32_t nxt_line = ((k + 1u == w_nodes) ? 0u : (k + 1u)) * p_lines;
+            auto* dst = static_cast<uint8_t*>(ctx.d_int_b) + static_cast<uint64_t>(k) * p_bytes;
+            CHECK_ACL(aclrtMemcpy(dst, sizeof(uint32_t), &nxt_line, sizeof(uint32_t), ACL_MEMCPY_HOST_TO_DEVICE));
+        }
+        BenchArgs a = ctx.make_base_args(BenchCaseId::kStep0c_L2CapReadback);
+        a.dut_cores = 32u;
+        a.dut_aux_cores = 1u;  // enable 64-hop ring warmup inside kernel
+        a.sub_mode = 3u;       // asc_load_dev pointer-chasing
+        a.l2_read_mode = 2u;   // skip 32-AIC Pass 1
+        a.iters = 4096u;
+        a.sweep_bytes = 64ull * 1024ull;
+        a.cold_l2 = 1u;
+        const auto ts = ctx.run_trials(a, 1, 5, false);
+        TrialStats out_ts = ts;
+        out_ts.dut_bw_gbps = (ts.dut_p50_us * 1000.0) / 4096.0;  // exact ns/hop
+        out_ts.aux_a_p50 = static_cast<double>(p_mib);
+        out_ts.aux_b_p50 = static_cast<double>(w_nodes);
+        print_csv_row("Step0s_Stride",
+                      "P" + std::to_string(p_mib) + "M_W" + std::to_string(w_nodes),
+                      1u, "Stride_ns_per_hop", 1u, ProbeKind::kNone, 0u, out_ts, 0.0);
+    };
+
+    for (uint32_t w : {16u, 24u, 32u}) run_stride_way(1u, w);
+    for (uint32_t w : {16u, 24u, 32u}) run_stride_way(2u, w);
+    for (uint32_t w : {8u, 12u, 16u, 24u, 32u}) run_stride_way(4u, w);
+    for (uint32_t w : {6u, 8u, 10u, 12u, 14u, 15u, 16u, 17u, 18u, 20u, 24u, 32u}) run_stride_way(8u, w);
+    for (uint32_t w : {4u, 5u, 6u, 7u, 8u, 9u, 10u, 12u, 14u, 16u}) run_stride_way(16u, w);
+    for (uint32_t w : {4u, 6u, 7u, 8u}) run_stride_way(32u, w);
+
+    // Part 2: Fine 2-MiB boundary sweep (92..104 MiB)
+    for (uint32_t mib : {92u, 94u, 96u, 98u, 100u, 102u, 104u}) {
+        BenchArgs a = ctx.make_base_args(BenchCaseId::kStep0c_L2CapReadback);
+        a.dut_cores = 32u;
+        a.sub_mode = 1u;
+        a.l2_read_mode = 0u;
+        a.sweep_bytes = static_cast<uint64_t>(mib) * 1024ull * 1024ull;
+        a.cold_l2 = 1u;
+        const auto ts = ctx.run_trials(a, 1, trials, true);
+        print_csv_row("Step0s_Fine", "clean_read_" + std::to_string(mib) + "MiB",
+                      32u, "Contig_32AIC", 1u, ProbeKind::kNone, 0u, ts, 0.0);
+    }
+
+    // Part 3: Base-Address +8 MiB Shift on contig_104MiB (verify slow cores follow physical address mod 16 MiB)
+    for (uint32_t off_mib : {0u, 8u}) {
+        BenchArgs a = ctx.make_base_args(BenchCaseId::kStep0c_L2CapReadback);
+        a.dut_cores = 32u;
+        a.sub_mode = 1u;
+        a.l2_read_mode = 0u;
+        a.sweep_bytes = 104ull * 1024ull * 1024ull;
+        a.int_buf_b_gm = reinterpret_cast<uintptr_t>(ctx.d_int_b) + static_cast<uint64_t>(off_mib) * 1024ull * 1024ull;
+        a.cold_l2 = 1u;
+        const auto ts = ctx.run_trials(a, 1, trials, true);
+        print_csv_row("Step0s_Offset", "contig_104MiB_off" + std::to_string(off_mib) + "M",
+                      32u, "Contig_32AIC", 1u, ProbeKind::kNone, 0u, ts, 0.0);
+        if (off_mib == 8u) {
+            for (uint32_t c = 0u; c < 32u; ++c) {
+                TrialStats cs{};
+                cs.dut_bytes_total = ctx.last_aic[c].bytes_moved;
+                cs.dut_p50_us = static_cast<double>(ctx.last_aic[c].dur_cycles) / kCyclesPerUs;
+                cs.dut_p95_us = cs.dut_p50_us;
+                cs.dut_max_us = cs.dut_p50_us;
+                cs.dut_bw_gbps = (cs.dut_p50_us > 0.0)
+                    ? (static_cast<double>(cs.dut_bytes_total) / 1e9) / (cs.dut_p50_us / 1e6) : 0.0;
+                cs.aux_b_p50 = static_cast<double>(c);
+                print_csv_row("Step0s_Off8Core", "c" + std::to_string(c) + "_off8M_104MiB",
+                              1u, "AIC_PerCore", 1u, ProbeKind::kNone, 0u, cs, 0.0);
+            }
+        }
+    }
+}
+
+void run_step0u(BenchContext& ctx, int trials) {
+    // Test A: Decouple Total Volume vs 16 MiB Boundary!
+    // Pack G x 8 MiB strictly onto [0, 8 MiB) of consecutive 16 MiB boundaries (G = 6..16 -> 48..128 MiB total)
+    // vs contiguous same total volume!
+    const uint32_t g_list[] = {6u, 7u, 8u, 9u, 10u, 12u, 14u, 16u};
+    for (uint32_t g : g_list) {
+        const uint32_t mib = g * 8u;
+        for (uint32_t sm : {1u, 5u}) {
+            BenchArgs a = ctx.make_base_args(BenchCaseId::kStep0c_L2CapReadback);
+            a.dut_cores = 32u;
+            a.sub_mode = sm;
+            a.l2_read_mode = 0u;
+            a.sweep_bytes = static_cast<uint64_t>(mib) * 1024ull * 1024ull;
+            a.cold_l2 = 1u;
+            const auto ts = ctx.run_trials(a, 1, trials, true);
+            print_csv_row("Step0u_VolVs16M",
+                          std::string(sm == 1u ? "contig_" : "pack16M_") + std::to_string(mib) + "MiB_G" + std::to_string(g),
+                          32u, (sm == 1u) ? "Contig_Full" : "Pack_8M_per_16M",
+                          1u, ProbeKind::kNone, 0u, ts, 0.0);
+        }
+    }
+
+    // Test B: Unequal per-core load (3:1 split: c0..15 read 1.5x avg, c16..31 read 0.5x avg)
+    // AuxA = heavy-half (c0..15) avg us, AuxB = light-half (c16..31) avg us
+    for (uint32_t mib : {64u, 96u, 104u, 144u}) {
+        for (uint32_t sm : {1u, 6u}) {
+            BenchArgs a = ctx.make_base_args(BenchCaseId::kStep0c_L2CapReadback);
+            a.dut_cores = 32u;
+            a.sub_mode = sm;
+            a.l2_read_mode = 0u;
+            a.sweep_bytes = static_cast<uint64_t>(mib) * 1024ull * 1024ull;
+            a.cold_l2 = 1u;
+            const auto ts = ctx.run_trials(a, 1, trials, true);
+            double h0 = 0.0, h1 = 0.0;
+            for (uint32_t c = 0u; c < 16u; ++c) h0 += static_cast<double>(ctx.last_aic[c].dur_cycles) / kCyclesPerUs;
+            for (uint32_t c = 16u; c < 32u; ++c) h1 += static_cast<double>(ctx.last_aic[c].dur_cycles) / kCyclesPerUs;
+            TrialStats out_ts = ts;
+            out_ts.aux_a_p50 = h0 / 16.0;
+            out_ts.aux_b_p50 = h1 / 16.0;
+            print_csv_row("Step0u_Unequal",
+                          std::string(sm == 1u ? "eq_" : "uneq3to1_") + std::to_string(mib) + "MiB",
+                          32u, (sm == 1u) ? "Equal_1to1" : "Unequal_3to1",
+                          1u, ProbeKind::kNone, 0u, out_ts, 0.0);
+        }
+    }
+}
+
+void run_step0g(BenchContext& ctx, int trials) {
+    // Part 1: 96 MiB 3:1 unequal granularity check:
+    //   sm=1: Equal baseline
+    //   sm=6: Heavy c0..15 (72M), Light c16..31 (24M)
+    //   sm=7: Even/Odd alternating (each half-chip = 48M, heavy core still 4.5M)
+    //   sm=8: Equal Pass 1 warm -> Heavy c0..15 (72M), Light c16..31 (24M) Pass 2
+    struct Cfg { uint32_t sm; const char* name; const char* mode; };
+    const Cfg cfgs[] = {
+        {1u, "96M_equal_1to1",       "Equal_1to1"},
+        {6u, "96M_half_c0_15_heavy", "Half_3to1"},
+        {7u, "96M_evenodd_heavy",    "EvenOdd_3to1"},
+        {8u, "96M_eqP1_halfP2",      "EqP1_HalfP2"},
+    };
+    for (const auto& c : cfgs) {
+        BenchArgs a = ctx.make_base_args(BenchCaseId::kStep0c_L2CapReadback);
+        a.dut_cores = 32u;
+        a.sub_mode = c.sm;
+        a.l2_read_mode = 0u;
+        a.sweep_bytes = 96ull * 1024ull * 1024ull;
+        a.cold_l2 = 1u;
+        const auto ts = ctx.run_trials(a, 1, trials, true);
+        double heavy_sum = 0.0, light_sum = 0.0;
+        for (uint32_t i = 0u; i < 32u; ++i) {
+            const double d = static_cast<double>(ctx.last_aic[i].dur_cycles) / kCyclesPerUs;
+            const bool is_heavy = (c.sm == 7u) ? ((i & 1u) == 0u) : (i < 16u);
+            if (is_heavy) heavy_sum += d; else light_sum += d;
+        }
+        TrialStats out_ts = ts;
+        out_ts.aux_a_p50 = heavy_sum / 16.0;
+        out_ts.aux_b_p50 = light_sum / 16.0;
+        print_csv_row("Step0g_Gran", c.name, 32u, c.mode, 1u, ProbeKind::kNone, 0u, out_ts, 0.0);
+    }
+
+    // Part 2: Single-AIC (c0 alone, 31 cores idle) capacity sweep 2..128 MiB
+    const uint32_t sc_mibs[] = {2u, 3u, 4u, 6u, 8u, 16u, 32u, 48u, 64u, 72u, 96u, 104u, 128u};
+    for (uint32_t mib : sc_mibs) {
+        BenchArgs a = ctx.make_base_args(BenchCaseId::kStep0c_L2CapReadback);
+        a.dut_cores = 1u;
+        a.sub_mode = 1u;
+        a.l2_read_mode = 0u;
+        a.sweep_bytes = static_cast<uint64_t>(mib) * 1024ull * 1024ull;
+        a.cold_l2 = 1u;
+        const auto ts = ctx.run_trials(a, 1, trials, true);
+        print_csv_row("Step0g_1AIC", "single_aic_" + std::to_string(mib) + "MiB",
+                      1u, "1AIC_CleanR->1AIC_R", 1u, ProbeKind::kNone, 0u, ts, 0.0);
+    }
+}
+
+void run_step0h(BenchContext& ctx, int trials) {
+    // Single-core c0 half-chip period probe: pack G x 4 MiB at stride 8 MiB vs 16 MiB
+    // Distinguishes (8 MiB x 8-way = 64 MiB, 6-way=48M) vs (16 MiB x 4-way = 64 MiB, 3-way=48M)
+    for (uint32_t stride_m : {8u, 16u}) {
+        const uint32_t g_list[] = {3u, 4u, 5u, 6u, 7u, 8u, 9u};
+        for (uint32_t g : g_list) {
+            BenchArgs a = ctx.make_base_args(BenchCaseId::kStep0c_L2CapReadback);
+            a.dut_cores = 1u;
+            a.sub_mode = 9u;
+            a.delay_us = stride_m;
+            a.l2_read_mode = 0u;
+            a.sweep_bytes = static_cast<uint64_t>(g * 4u) * 1024ull * 1024ull;
+            a.cold_l2 = 1u;
+            const auto ts = ctx.run_trials(a, 1, trials, true);
+            print_csv_row("Step0h_1AIC_Stride",
+                          "c0_S" + std::to_string(stride_m) + "M_G" + std::to_string(g) + "_" + std::to_string(g * 4u) + "MiB",
+                          1u, "1AIC_Pack4M_per_" + std::to_string(stride_m) + "M",
+                          1u, ProbeKind::kNone, 0u, ts, 0.0);
+        }
+    }
+}
+
+void run_step0d(BenchContext& ctx, int trials) {
+    // Dirty-line half-chip isolation test (sub_mode=10: BOTH AIV write and AIC read use contiguous local slices!)
+    // 1) Single half-chip only: c0..15 AIV0 write [0, S) -> c0..15 AIC read [0, S)
+    for (uint32_t mib : {16u, 24u, 32u, 48u, 56u, 64u, 72u, 80u}) {
+        BenchArgs a = ctx.make_base_args(BenchCaseId::kStep0c_L2CapReadback);
+        a.dut_cores = 16u;
+        a.dut_aux_cores = 16u;
+        a.sub_mode = 10u;
+        a.placement_mode = static_cast<uint32_t>(PlacementMode::kSpreadSub0);
+        a.store_mode = static_cast<uint32_t>(StoreMode::kNormalLastVictim);
+        a.l2_read_mode = 0u;
+        a.sweep_bytes = static_cast<uint64_t>(mib) * 1024ull * 1024ull;
+        a.cold_l2 = 1u;
+        const auto ts = ctx.run_trials(a, 1, trials, true);
+        print_csv_row("Step0d_DirtyHalf", "half0_16w_16r_" + std::to_string(mib) + "MiB",
+                      16u, "Half0_Contig_W->R", 1u, ProbeKind::kNone, 0u, ts, 0.0);
+    }
+
+    // 2) Both half-chips disjoint local: c0..15 W/R [0, S/2) AND c16..31 W/R [S/2, S)
+    for (uint32_t mib : {32u, 48u, 64u, 72u, 80u, 96u, 112u, 128u}) {
+        BenchArgs a = ctx.make_base_args(BenchCaseId::kStep0c_L2CapReadback);
+        a.dut_cores = 32u;
+        a.dut_aux_cores = 32u;
+        a.sub_mode = 10u;
+        a.placement_mode = static_cast<uint32_t>(PlacementMode::kSpreadSub0);
+        a.store_mode = static_cast<uint32_t>(StoreMode::kNormalLastVictim);
+        a.l2_read_mode = 0u;
+        a.sweep_bytes = static_cast<uint64_t>(mib) * 1024ull * 1024ull;
+        a.cold_l2 = 1u;
+        const auto ts = ctx.run_trials(a, 1, trials, true);
+        print_csv_row("Step0d_DirtyHalf", "both_32w_32r_" + std::to_string(mib) + "MiB",
+                      32u, "Disjoint2Half_W->R", 1u, ProbeKind::kNone, 0u, ts, 0.0);
+    }
+}
+
+void run_step0q(BenchContext& ctx, int trials) {
+    // Q3-A: 16 AIC (Half0 c0..15) pure clean read 32..80 MiB (compare vs 16-core dirty readback 64M=2586 GB/s)
+    for (uint32_t mib : {32u, 48u, 52u, 56u, 60u, 64u, 72u, 80u}) {
+        BenchArgs a = ctx.make_base_args(BenchCaseId::kStep0c_L2CapReadback);
+        a.dut_cores = 16u;
+        a.sub_mode = 1u;
+        a.l2_read_mode = 0u;
+        a.sweep_bytes = static_cast<uint64_t>(mib) * 1024ull * 1024ull;
+        a.cold_l2 = 1u;
+        const auto ts = ctx.run_trials(a, 1, trials, true);
+        print_csv_row("Step0q_Q3_16AIC", "half0_16aic_clean_" + std::to_string(mib) + "MiB",
+                      16u, "Half0_16AIC_CleanR", 1u, ProbeKind::kNone, 0u, ts, 0.0);
+    }
+
+    // Q3-B: 1 AIC (c0) Forward vs Reverse Pass 2 on 48 / 56 / 64 / 72 MiB (LRU sequential thrashing test)
+    for (uint32_t mib : {48u, 56u, 64u, 72u}) {
+        for (uint32_t sm : {1u, 11u}) {
+            BenchArgs a = ctx.make_base_args(BenchCaseId::kStep0c_L2CapReadback);
+            a.dut_cores = 1u;
+            a.sub_mode = sm;
+            a.l2_read_mode = 0u;
+            a.sweep_bytes = static_cast<uint64_t>(mib) * 1024ull * 1024ull;
+            a.cold_l2 = 1u;
+            const auto ts = ctx.run_trials(a, 1, trials, true);
+            print_csv_row("Step0q_Q3_FwdRev",
+                          std::string(sm == 1u ? "c0_fwd_" : "c0_rev_") + std::to_string(mib) + "MiB",
+                          1u, (sm == 1u) ? "1AIC_Pass2_Fwd" : "1AIC_Pass2_Rev",
+                          1u, ProbeKind::kNone, 0u, ts, 0.0);
+        }
+    }
+
+    // Q4-a: Exact single-hop latency (ns) of 5 discrete Cache States on 4 MiB Sattolo random cycle
+    {
+        constexpr uint32_t kMib = 4u;
+        constexpr uint64_t kBytes = static_cast<uint64_t>(kMib) * 1024ull * 1024ull;
+        constexpr uint32_t kLines = static_cast<uint32_t>(kBytes / 64ull);
+        std::vector<uint32_t> h_buf(kBytes / sizeof(uint32_t), 0u);
+        std::vector<uint32_t> perm(kLines);
+        for (uint32_t i = 0u; i < kLines; ++i) perm[i] = i;
+        uint64_t rng = 0x9e3779b97f4a7c15ull ^ 4ull;
+        for (uint32_t i = kLines - 1u; i > 0u; --i) {
+            rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17;
+            const uint32_t j = static_cast<uint32_t>(rng % i);
+            std::swap(perm[i], perm[j]);
+        }
+        for (uint32_t k = 0u; k < kLines; ++k) {
+            h_buf[static_cast<uint64_t>(perm[k]) * 16ull] = perm[(k + 1u == kLines) ? 0u : (k + 1u)];
+        }
+        CHECK_ACL(aclrtMemcpy(ctx.d_int_b, kBytes, h_buf.data(), kBytes, ACL_MEMCPY_HOST_TO_DEVICE));
+
+        struct StateCfg { const char* name; uint32_t sm; uint32_t dut_c; uint32_t ld_mode; };
+        const StateCfg scfgs[] = {
+            {"state1_local_clean_L2",  3u,  1u, 0u},  // c0 (Half0) warms clean -> aiv0 (Half0) chases
+            {"state2_local_dirty_L2",  12u, 1u, 0u},  // aiv0 (Half0) writes dirty -> aiv0 (Half0) chases
+            {"state3_cross_clean_L2",  14u, 1u, 0u},  // c16 (Half1) warms clean -> aiv0 (Half0) chases
+            {"state4_cross_dirty_L2",  13u, 1u, 0u},  // aiv16 (Half1) writes dirty -> aiv0 (Half0) chases
+            {"state5_cold_HBM_miss",   3u,  1u, 2u},  // no warm -> aiv0 (Half0) chases
+        };
+        for (const auto& sc : scfgs) {
+            BenchArgs a = ctx.make_base_args(BenchCaseId::kStep0c_L2CapReadback);
+            a.placement_mode = static_cast<uint32_t>(PlacementMode::kSpreadSub0);
+            a.dut_cores = sc.dut_c;
+            a.sub_mode = sc.sm;
+            a.l2_read_mode = sc.ld_mode;
+            a.iters = 4096u;
+            a.sweep_bytes = kBytes;
+            a.cold_l2 = 1u;
+            const auto ts = ctx.run_trials(a, 1, 5, false);
+            TrialStats out_ts = ts;
+            out_ts.dut_bw_gbps = (ts.dut_p50_us * 1000.0) / 4096.0;  // exact ns/hop
+            print_csv_row("Step0q_Q4_State", sc.name, 1u, "ns_per_hop_4MiB",
+                          1u, ProbeKind::kNone, 0u, out_ts, 0.0);
+        }
+    }
+}
+
+void run_step0t(BenchContext& ctx, int trials) {
+    // 32-AIC copy_gm_to_l1 tile-size & pipeline-depth sweep (32K/2st, 64K/2st, 128K/2st, 32K/4st)
+    struct TCfg { uint32_t cfg; const char* tag; };
+    const TCfg tcfgs[] = {
+        {0u, "32K_2st_128x256"},
+        {1u, "64K_2st_128x512"},
+        {2u, "128K_2st_256x512"},
+        {3u, "32K_4st_128x256"},
+    };
+    // 1) Pure HBM read (NOTALLOC_DROP) on 128 MiB & 256 MiB
+    for (uint32_t mib : {128u, 256u}) {
+        for (const auto& tc : tcfgs) {
+            BenchArgs a = ctx.make_base_args(BenchCaseId::kStep0c_L2CapReadback);
+            a.dut_cores = 32u;
+            a.sub_mode = 15u;
+            a.delay_us = tc.cfg;
+            a.l2_read_mode = 2u;  // NOTALLOC_DROP (pure HBM)
+            a.sweep_bytes = static_cast<uint64_t>(mib) * 1024ull * 1024ull;
+            a.cold_l2 = 1u;
+            const auto ts = ctx.run_trials(a, 1, trials, true);
+            print_csv_row("Step0t_AIC_HBM",
+                          std::string("hbm_") + std::to_string(mib) + "MiB_" + tc.tag,
+                          32u, tc.tag, 1u, ProbeKind::kNone, 0u, ts, 0.0);
+        }
+    }
+    // 2) Clean L2 hit (64 MiB) vs L2 overflow (160 MiB)
+    for (uint32_t mib : {64u, 160u}) {
+        for (const auto& tc : tcfgs) {
+            BenchArgs a = ctx.make_base_args(BenchCaseId::kStep0c_L2CapReadback);
+            a.dut_cores = 32u;
+            a.sub_mode = 15u;
+            a.delay_us = tc.cfg;
+            a.l2_read_mode = 0u;  // NORMAL_LAST_VICTIM
+            a.sweep_bytes = static_cast<uint64_t>(mib) * 1024ull * 1024ull;
+            a.cold_l2 = 1u;
+            const auto ts = ctx.run_trials(a, 1, trials, true);
+            print_csv_row("Step0t_AIC_L2",
+                          std::string("l2_") + std::to_string(mib) + "MiB_" + tc.tag,
+                          32u, tc.tag, 1u, ProbeKind::kNone, 0u, ts, 0.0);
+        }
+    }
+}
+
+void run_step0y(BenchContext& ctx, int trials) {
+    // Group A: 100% prewarmed steady-state L2 hot-write (AuxA = avg core us, AuxB = avg-core aggregate GB/s)
+    const uint32_t c_list[] = {2u, 4u, 8u, 16u, 32u};
+    for (uint32_t nc : c_list) {
+        BenchArgs a = ctx.make_base_args(BenchCaseId::kStep0b_L2CapSweep);
+        a.placement_mode = static_cast<uint32_t>(PlacementMode::kSpreadSub0);
+        a.dut_cores = nc;
+        a.sub_mode = 2u;
+        a.store_mode = 0u;  // NORMAL_LAST_VICTIM
+        a.sweep_bytes = 4ull * 1024ull * 1024ull;  // 4 MiB total hot region
+        a.iters = 64u;  // 4 MiB per core timed
+        a.cold_l2 = 1u;
+        const auto ts = ctx.run_trials(a, 1, trials, false);
+        print_csv_row("Step0y_HotW", "hotw_4MiB_L2Last_c" + std::to_string(nc),
+                      nc, "Spread_L2Last_4M", 1u, ProbeKind::kNone, 0u, ts, 0.0);
+    }
+    struct HotWCfg { const char* name; uint32_t pmode; uint32_t nc; uint32_t smode; uint32_t mib; const char* tag; };
+    const HotWCfg hcfgs[] = {
+        {"hotw_4MiB_L2First_c32",       static_cast<uint32_t>(PlacementMode::kSpreadSub0), 32u, 1u,  4u, "Spread_L2First_4M"},
+        {"hotw_32MiB_L2Last_c32",       static_cast<uint32_t>(PlacementMode::kSpreadSub0), 32u, 0u, 32u, "Spread_L2Last_32M"},
+        {"hotw_32MiB_L2First_c32",      static_cast<uint32_t>(PlacementMode::kSpreadSub0), 32u, 1u, 32u, "Spread_L2First_32M"},
+        {"hotw_32MiB_L2Last_c64_pack",  static_cast<uint32_t>(PlacementMode::kPacked),     64u, 0u, 32u, "Packed64_L2Last_32M"},
+    };
+    for (const auto& hc : hcfgs) {
+        BenchArgs a = ctx.make_base_args(BenchCaseId::kStep0b_L2CapSweep);
+        a.placement_mode = hc.pmode;
+        a.dut_cores = hc.nc;
+        a.sub_mode = 2u;
+        a.store_mode = hc.smode;
+        a.sweep_bytes = static_cast<uint64_t>(hc.mib) * 1024ull * 1024ull;
+        a.iters = (hc.nc == 64u) ? 32u : 64u;  // Keep total 128 MiB timed
+        a.cold_l2 = 1u;
+        const auto ts = ctx.run_trials(a, 1, trials, false);
+        print_csv_row("Step0y_HotW", hc.name, hc.nc, hc.tag, 1u, ProbeKind::kNone, 0u, ts, 0.0);
+    }
+
+    // Group B: 100% prewarmed on-chip L2 concurrent R+W duplex (AuxA = Read GB/s, AuxB = Write GB/s)
+    struct RWCfg { const char* name; uint32_t pmode; uint32_t nc; uint32_t smode; uint32_t mib; uint32_t iters; const char* tag; };
+    const RWCfg rwcfgs[] = {
+        {"rw_32blk_16R16W_L2Last",      static_cast<uint32_t>(PlacementMode::kSpreadSub0), 32u, 0u, 32u, 64u, "Spread32_16R16W_Last"},
+        {"rw_32blk_16R16W_L2First",     static_cast<uint32_t>(PlacementMode::kSpreadSub0), 32u, 1u, 32u, 64u, "Spread32_16R16W_First"},
+        {"rw_32blk_32R32W_L2Last",      static_cast<uint32_t>(PlacementMode::kPacked),     64u, 0u, 32u, 64u, "Packed64_32R32W_Last"},
+        {"rw_32blk_32R32W_L2First",     static_cast<uint32_t>(PlacementMode::kPacked),     64u, 1u, 32u, 64u, "Packed64_32R32W_First"},
+        {"rw_16blk_16R16W_half0_Last",  static_cast<uint32_t>(PlacementMode::kPacked),     32u, 0u, 16u, 64u, "Half0_16Blk_16R16W"},
+    };
+    for (const auto& rc : rwcfgs) {
+        BenchArgs a = ctx.make_base_args(BenchCaseId::kStep0b_L2CapSweep);
+        a.placement_mode = rc.pmode;
+        a.dut_cores = rc.nc;
+        a.sub_mode = 3u;
+        a.store_mode = rc.smode;
+        a.sweep_bytes = static_cast<uint64_t>(rc.mib) * 1024ull * 1024ull;
+        a.iters = rc.iters;
+        a.cold_l2 = 1u;
+        const auto ts = ctx.run_trials(a, 1, trials, false);
+        print_csv_row("Step0y_Duplex", rc.name, rc.nc, rc.tag, 1u, ProbeKind::kNone, 0u, ts, 0.0);
+    }
+}
+
+void run_step0z(BenchContext& ctx, int trials) {
+    // Step 0z: Cross-die read Normal vs NotAlloc (Keep / Clean / Drop) on 40 MiB A (DDie0) + 40 MiB B (DDie1)
+    // AuxA = Phase 2 cross-die read B BW (GB/s), AuxB = Phase 2 cross-die read B time (us)
+    // dut_p50_us / dut_bw_gbps = Phase 3 verification read (CheckA on DDie0 / CheckB on DDie1 / ReReadB on DDie0)
+    struct ModeCfg { uint32_t mode; const char* tag; };
+    const ModeCfg modes[] = {
+        {0u, "L2Last"},
+        {1u, "L2First"},
+        {3u, "NotAlloc_Keep"},
+        {4u, "NotAlloc_Clean"},
+        {2u, "NotAlloc_Drop"},
+    };
+    struct VerifyCfg { uint32_t vmode; const char* step_tag; const char* vtag; };
+    const VerifyCfg vcfgs[] = {
+        {0u, "Step0z_CheckA",  "DDie0_ReReadA"},
+        {1u, "Step0z_CheckB",  "DDie1_ReReadB"},
+        {2u, "Step0z_ReReadB", "DDie0_2ndReadB"},
+    };
+    for (uint32_t b_dirty : {0u, 1u}) {
+        const std::string b_tag = (b_dirty == 1u) ? "DirtyB" : "CleanB";
+        for (const auto& vc : vcfgs) {
+            for (const auto& mc : modes) {
+                if (vc.vmode == 2u && mc.mode != 0u && mc.mode != 3u) continue;  // ReReadB only needs L2Last vs Keep
+                BenchArgs a = ctx.make_base_args(BenchCaseId::kStep0b_L2CapSweep);
+                a.placement_mode = static_cast<uint32_t>(PlacementMode::kSpreadSub0);
+                a.dut_cores = 32u;
+                a.sub_mode = 4u;
+                a.store_mode = b_dirty;
+                a.l2_read_mode = mc.mode;
+                a.delay_us = vc.vmode;
+                a.sweep_bytes = 40ull * 1024ull * 1024ull;  // 40 MiB A + 40 MiB B
+                a.cold_l2 = 1u;
+                const auto ts = ctx.run_trials(a, 1, trials, false);
+                print_csv_row(vc.step_tag,
+                              b_tag + "_" + mc.tag + "_" + vc.vtag,
+                              16u, std::string(mc.tag) + "->" + vc.vtag, 1u,
+                              ProbeKind::kNone, 0u, ts, 0.0);
+            }
+        }
+    }
+}
+
+void run_step1(BenchContext& ctx, int trials) {
+    const uint32_t n_list[] = {1u, 2u, 4u, 8u, 12u, 16u, 22u, 32u};
+    const uint32_t same_list[] = {1u, 0u};
+    for (uint32_t cold = 0u; cold <= 1u; ++cold) {
+        for (uint32_t same : same_list) {
+            double base_n1 = 0.0;
+            for (uint32_t n : n_list) {
+                BenchArgs a = ctx.make_base_args(BenchCaseId::kStep1_TopkBcast);
+                a.dut_cores = n;
+                a.same_addr = same;
+                a.cold_l2 = cold;
+                a.l2_read_mode = 1u;
+                a.iters = 1u;
+                const auto ts = ctx.run_trials(a, cold ? 1 : 3, trials, false);
+                if (n == 1u) base_n1 = ts.dut_p50_us;
+                print_csv_row("Step1a",
+                              std::string(same ? "same48K" : "dist48K") + (cold ? "_cold" : "_hot"),
+                              n, same ? "SameAddr_48K" : "Distinct_48K", cold,
+                              ProbeKind::kNone, 0u, ts, base_n1);
+            }
+        }
+    }
+
+    // SpreadSub0 (1 AIV per physical Block across 32 Blocks, no intra-Block BIU sharing)
+    for (uint32_t same : same_list) {
+        double base_n1 = 0.0;
+        for (uint32_t n : n_list) {
+            BenchArgs a = ctx.make_base_args(BenchCaseId::kStep1_TopkBcast);
+            a.placement_mode = static_cast<uint32_t>(PlacementMode::kSpreadSub0);
+            a.dut_cores = n;
+            a.same_addr = same;
+            a.cold_l2 = 0u;
+            a.l2_read_mode = 1u;
+            a.iters = 1u;
+            const auto ts = ctx.run_trials(a, 3, trials, false);
+            if (n == 1u) base_n1 = ts.dut_p50_us;
+            print_csv_row("Step1a",
+                          std::string(same ? "same48K_hot_sub0" : "dist48K_hot_sub0"),
+                          n, same ? "SameAddr_Sub0" : "Distinct_Sub0", 0u,
+                          ProbeKind::kNone, 0u, ts, base_n1);
+        }
+    }
+
+    const ProbeKind probes[] = {
+        ProbeKind::kProbeA_HbmRead, ProbeKind::kProbeC_L2HotRead, ProbeKind::kProbeD_L2WriteEvict
+    };
+    const uint32_t int_list[] = {4u, 8u, 16u, 24u, 32u};
+    for (uint32_t cold = 0u; cold <= 1u; ++cold) {
+        BenchArgs ab = ctx.make_base_args(BenchCaseId::kStep1_TopkBcast);
+        ab.dut_cores = 16u;
+        ab.same_addr = 1u;
+        ab.cold_l2 = cold;
+        ab.l2_read_mode = 1u;
+        ab.iters = 1u;
+        const auto base_ts = ctx.run_trials(ab, cold ? 1 : 3, trials, false);
+        print_csv_row("Step1b", std::string("tx16_base") + (cold ? "_cold" : "_hot"),
+                      16u, "SameAddr_48K", cold, ProbeKind::kNone, 0u, base_ts, base_ts.dut_p50_us);
+
+        for (auto p : probes) {
+            for (uint32_t ni : int_list) {
+                BenchArgs a = ab;
+                a.int_probe = static_cast<uint32_t>(p);
+                a.int_cores = ni;
+                const auto ts = ctx.run_trials(a, cold ? 1 : 2, trials, false);
+                print_csv_row("Step1b", std::string("tx16_") + (cold ? "cold" : "hot"),
+                              16u, "SameAddr_48K", cold, p, ni, ts, base_ts.dut_p50_us);
+            }
+        }
+    }
+}
+
+void run_step2(BenchContext& ctx, int trials) {
+    ctx.seed_step2_channels();
+    const char* mode_names[6] = {
+        "0_FullOverlap", "1_MTE2_VF_Only", "2_BindAll_34",
+        "3_BindCached_28", "4_BindDev_6", "5_BindLdcgWarp_6"
+    };
+
+    for (uint32_t cold = 0u; cold <= 1u; ++cold) {
+        double mte_base = 0.0;
+        for (uint32_t m = 0u; m < 6u; ++m) {
+            BenchArgs a = ctx.make_base_args(BenchCaseId::kStep2a_OverlapDecomp);
+            a.dut_cores = 16u;
+            a.sub_mode = m;
+            a.cold_l2 = cold;
+            const auto ts = ctx.run_trials(a, cold ? 1 : 3, trials, false);
+            if (m == 1u) mte_base = ts.dut_p50_us;
+            print_csv_row("Step2a", std::string("decomp_") + (cold ? "cold" : "hot"),
+                          16u, mode_names[m], cold, ProbeKind::kNone, 0u, ts,
+                          (m == 0u || m == 1u) ? mte_base : 0.0);
+        }
+    }
+
+    const uint32_t test_modes[] = {0u, 2u, 4u, 5u};
+    const ProbeKind probes[] = {
+        ProbeKind::kProbeA_HbmRead, ProbeKind::kProbeC_L2HotRead, ProbeKind::kProbeD_L2WriteEvict
+    };
+    const uint32_t int_list[] = {8u, 16u, 32u};
+    for (uint32_t m : test_modes) {
+        BenchArgs ab = ctx.make_base_args(BenchCaseId::kStep2b_BindUnderProbe);
+        ab.dut_cores = 16u;
+        ab.sub_mode = m;
+        ab.cold_l2 = 0u;
+        const auto base_ts = ctx.run_trials(ab, 2, trials, false);
+        print_csv_row("Step2b", "bind_base", 16u, mode_names[m], 0u,
+                      ProbeKind::kNone, 0u, base_ts, base_ts.dut_p50_us);
+        for (auto p : probes) {
+            for (uint32_t ni : int_list) {
+                BenchArgs a = ab;
+                a.int_probe = static_cast<uint32_t>(p);
+                a.int_cores = ni;
+                const auto ts = ctx.run_trials(a, 2, trials, false);
+                print_csv_row("Step2b", "bind_probe", 16u, mode_names[m], 0u,
+                              p, ni, ts, base_ts.dut_p50_us);
+            }
+        }
+    }
+
+    // Cold-L2 Step 2b: verify whether high HBM load pushes cold bind() past the 4.8 us overlap window!
+    struct ColdProbeCfg { ProbeKind p; uint32_t nc; };
+    const ColdProbeCfg cold_probes[] = {
+        {ProbeKind::kProbeA_HbmRead, 16u},
+        {ProbeKind::kProbeA_HbmRead, 32u},
+        {ProbeKind::kProbeN_NicSim,  8u},
+        {ProbeKind::kProbeN_NicSim,  16u},
+        {ProbeKind::kProbeD_L2WriteEvict, 16u},
+        {ProbeKind::kProbeD_L2WriteEvict, 32u},
+    };
+    for (uint32_t m : {0u, 2u}) {
+        BenchArgs ab = ctx.make_base_args(BenchCaseId::kStep2b_BindUnderProbe);
+        ab.dut_cores = 16u;
+        ab.sub_mode = m;
+        ab.cold_l2 = 1u;
+        const auto base_ts = ctx.run_trials(ab, 1, trials, false);
+        print_csv_row("Step2b", "bind_cold_base", 16u, mode_names[m], 1u,
+                      ProbeKind::kNone, 0u, base_ts, base_ts.dut_p50_us);
+        for (const auto& cp : cold_probes) {
+            BenchArgs a = ab;
+            a.int_probe = static_cast<uint32_t>(cp.p);
+            a.int_cores = cp.nc;
+            const auto ts = ctx.run_trials(a, 1, trials, false);
+            print_csv_row("Step2b", "bind_cold_probe", 16u, mode_names[m], 1u,
+                          cp.p, cp.nc, ts, base_ts.dut_p50_us);
+        }
+    }
+}
+
+void run_step3(BenchContext& ctx, int trials) {
+    // Step 3a: 4-AIV victim X1 copy (4 reps) under RX Helper asc_load_dev polling storms
+    BenchArgs base = ctx.make_base_args(BenchCaseId::kStep3a_HelperPoll);
+    base.dut_cores = 4u;
+    base.dut_aux_cores = 0u;
+    base.store_mode = static_cast<uint32_t>(StoreMode::kWriteThroughShare);
+    base.iters = 4u;
+    const auto base_ts = ctx.run_trials(base, 2, trials, false);
+    print_csv_row("Step3a", "victim4_nopoll", 4u, "M0_WTShare_4rep", 0u,
+                  ProbeKind::kNone, 0u, base_ts, base_ts.dut_p50_us);
+
+    // 1) Sweep N_poll (4, 8, 10, 16, 26) at backoff=0: private vs shared single line
+    const uint32_t np_list[] = {4u, 8u, 10u, 16u, 26u};
+    for (uint32_t same : {0u, 1u}) {
+        for (uint32_t np : np_list) {
+            BenchArgs a = base;
+            a.dut_aux_cores = np;
+            a.same_addr = same;
+            a.int_backoff_cyc = 0u;
+            const auto ts = ctx.run_trials(a, 2, trials, false);
+            print_csv_row("Step3a",
+                          std::string(same ? "shared_bk0_P" : "priv_bk0_P") + std::to_string(np),
+                          4u, same ? "Shared1Line" : "PrivateLines", 0u,
+                          ProbeKind::kNone, np, ts, base_ts.dut_p50_us);
+        }
+    }
+
+    // 2) Fixed 10 RX helpers (real 8c5164f vs 7e80032): sweep backoff & shared_mask
+    struct PollCfg { const char* name; uint32_t bk; uint32_t mask; };
+    const PollCfg pcfgs[] = {
+        {"hybrid10_bk0_m0_7e80",   0u,  0u},
+        {"hybrid10_bk16_m0",      16u,  0u},
+        {"hybrid10_bk64_m0",      64u,  0u},
+        {"hybrid10_bk0_m15",       0u, 15u},
+        {"hybrid10_bk64_m15_8c5", 64u, 15u},
+        {"hybrid10_bk256_m15",   256u, 15u},
+        {"hybrid10_bk64_m63",     64u, 63u},
+    };
+    for (const auto& pc : pcfgs) {
+        BenchArgs a = base;
+        a.dut_aux_cores = 10u;
+        a.same_addr = 2u;
+        a.int_backoff_cyc = pc.bk;
+        a.flush_during_gap = pc.mask;
+        const auto ts = ctx.run_trials(a, 2, trials, false);
+        print_csv_row("Step3a", pc.name, 4u, "Hybrid_10P", 0u,
+                      ProbeKind::kNone, 10u, ts, base_ts.dut_p50_us);
+    }
+
+    // 3) HBM vs L2 queue attribution: 10 pollers (bk=0 m=0 vs bk=64 m=15) + ProbeA / ProbeN / ProbeC
+    const ProbeKind attr_probes[] = {
+        ProbeKind::kProbeA_HbmRead, ProbeKind::kProbeN_NicSim, ProbeKind::kProbeC_L2HotRead
+    };
+    for (auto p : attr_probes) {
+        // Probe-only baseline (0 pollers)
+        BenchArgs ap = base;
+        ap.int_probe = static_cast<uint32_t>(p);
+        ap.int_cores = 16u;
+        const auto p_base = ctx.run_trials(ap, 2, trials, false);
+        print_csv_row("Step3a", std::string("attr_0P_") + probe_name(p), 4u, "NoPoll_Base", 0u,
+                      p, 16u, p_base, p_base.dut_p50_us);
+
+        // + 10 pollers zero-backoff (7e80032)
+        BenchArgs a0 = ap;
+        a0.dut_aux_cores = 10u;
+        a0.same_addr = 2u;
+        a0.int_backoff_cyc = 0u;
+        a0.flush_during_gap = 0u;
+        const auto t0 = ctx.run_trials(a0, 2, trials, false);
+        print_csv_row("Step3a", std::string("attr_10P_7e80_") + probe_name(p), 4u, "Poll10_bk0_m0", 0u,
+                      p, 16u, t0, p_base.dut_p50_us);
+
+        // + 10 pollers throttled (8c5164f)
+        BenchArgs a1 = ap;
+        a1.dut_aux_cores = 10u;
+        a1.same_addr = 2u;
+        a1.int_backoff_cyc = 64u;
+        a1.flush_during_gap = 15u;
+        const auto t1 = ctx.run_trials(a1, 2, trials, false);
+        print_csv_row("Step3a", std::string("attr_10P_8c5_") + probe_name(p), 4u, "Poll10_bk64_m15", 0u,
+                      p, 16u, t1, p_base.dut_p50_us);
+    }
+
+    // 4) Same-Block Paired Pollers (SpreadSub0: Victims on core 0..3 AIV0, Pollers on SAME core 0..3 AIV1!)
+    //    Tests intra-Block BIU sharing + mixed atomic-write & asc_load_dev read on the same 64 B line.
+    {
+        BenchArgs sb_base = base;
+        sb_base.placement_mode = static_cast<uint32_t>(PlacementMode::kSpreadSub0);
+        sb_base.sub_mode = 1u;
+        sb_base.dut_aux_cores = 0u;
+        const auto sb_ts = ctx.run_trials(sb_base, 2, trials, false);
+        print_csv_row("Step3a", "sameblk_nopoll", 4u, "SpreadSub0_4rep", 0u,
+                      ProbeKind::kNone, 0u, sb_ts, sb_ts.dut_p50_us);
+
+        struct SameBlkCfg { const char* name; uint32_t sub_mode; uint32_t same_addr; uint32_t bk; const char* tag; };
+        const SameBlkCfg sb_cfgs[] = {
+            {"sameblk_priv_bk0_P4",    1u, 0u,  0u, "SameBlk_Priv"},
+            {"sameblk_shared_bk0_P4",  1u, 1u,  0u, "SameBlk_Shared"},
+            {"sameblk_shared_bk64_P4", 1u, 1u, 64u, "SameBlk_Shared"},
+            {"sameblk_atomicW_bk0_P4", 2u, 1u,  0u, "SameBlk_AtomW+R"},
+            {"sameblk_atomicW_bk64_P4",2u, 1u, 64u, "SameBlk_AtomW+R"},
+        };
+        for (const auto& sc : sb_cfgs) {
+            BenchArgs a = sb_base;
+            a.sub_mode = sc.sub_mode;
+            a.dut_aux_cores = 4u;
+            a.same_addr = sc.same_addr;
+            a.int_backoff_cyc = sc.bk;
+            const auto ts = ctx.run_trials(a, 2, trials, false);
+            print_csv_row("Step3a", sc.name, 4u, sc.tag, 0u,
+                          ProbeKind::kNone, 4u, ts, sb_ts.dut_p50_us);
+        }
+    }
+
+    // Step 3b: 6 RX Owners 32-thread SIMT asc_ldcg polling 64 ready_gm lines (hit vs writer invalidation)
+    for (uint32_t writer : {0u, 1u}) {
+        for (uint32_t bk : {0u, 16u, 64u, 256u}) {
+            BenchArgs a = ctx.make_base_args(BenchCaseId::kStep3b_OwnerProbe);
+            a.dut_cores = 4u;
+            a.dut_aux_cores = 6u;
+            a.sub_mode = writer;
+            a.int_backoff_cyc = bk;
+            a.store_mode = static_cast<uint32_t>(StoreMode::kWriteThroughShare);
+            a.iters = 4u;
+            const auto ts = ctx.run_trials(a, 2, trials, false);
+            print_csv_row("Step3b",
+                          std::string(writer ? "owner6_inv_bk" : "owner6_hit_bk") + std::to_string(bk),
+                          4u, writer ? "Ldcg64_Writer" : "Ldcg64_Hit", 0u,
+                          ProbeKind::kNone, 6u, ts, base_ts.dut_p50_us);
+        }
+    }
+}
+
+void run_step4d(BenchContext& ctx, int trials) {
+    // Block A: Faithful fused_dc32 (t=36~47 us, NO concurrent Combine16!) composite ladder.
+    // Combine runs strictly AFTER DEnd (~171 us) in fused_dc32; real concurrent HBM load at b=8 is:
+    //   1) Pool W W1[1] L2-overflow dirty writeback (prewarm 72 MiB + 24 MiB Pool G = 96 MiB > 64-80 MiB L2 cap!)
+    //   2) Pool G 32-AIC SharedGMM1 (~4-5 TB/s L2 read)
+    //   3) Dispatch's own URMA NIC full-duplex DMA burst (4 AIV ~600 GB/s mean, 8 AIV ~1.2 TB/s peak burst)
+    //   4) 10 RX helpers polling + Frag1 (run_len=1)
+    struct CompCfg {
+        const char* name;
+        uint32_t mask;
+        uint32_t w_cores;
+        uint32_t w_prewarm_mib;
+        uint32_t nic_cores;
+    };
+    const CompCfg ladder[] = {
+        {"0_Base_Contig",               0u,                                                                         0u,  0u, 0u},
+        {"1_W16_NoOvfl_24M",            kCompBitPoolW,                                                             16u, 24u, 0u},
+        {"2_W16_Ovfl_72M",              kCompBitPoolW,                                                             16u, 72u, 0u},
+        {"3_G32_Only",                  kCompBitPoolG,                                                              0u,  0u, 0u},
+        {"4_W16_24M_plus_G32",          kCompBitPoolW | kCompBitPoolG,                                             16u, 24u, 0u},
+        {"5_W16_72M_plus_G32",          kCompBitPoolW | kCompBitPoolG,                                             16u, 72u, 0u},
+        {"6_NIC4_600G_Only",            kCompBitCombine,                                                            0u,  0u, 4u},
+        {"7_NIC8_1200G_Only",           kCompBitCombine,                                                            0u,  0u, 8u},
+        {"8_Fused_W72M_G32_NIC4",       kCompBitPoolW | kCompBitPoolG | kCompBitCombine,                           16u, 72u, 4u},
+        {"9_Fused_W72M_G32_NIC8",       kCompBitPoolW | kCompBitPoolG | kCompBitCombine,                           16u, 72u, 8u},
+        {"10_Fused_All_Poll10_Frag1",   kCompBitPoolW | kCompBitPoolG | kCompBitCombine | kCompBitPoll10 | kCompBitFrag1, 16u, 72u, 8u},
+    };
+    const StoreMode smodes[] = {
+        StoreMode::kWriteThroughShare, StoreMode::kNormalLastVictim, StoreMode::kNotAllocClean
+    };
+
+    // Run with kRealFull5 placement so Pool W sits on core 0..15 AIV0, NIC sim sits on core 0..15 AIV1,
+    // Pool D DUT + Poll10 sit on core 16..31, and Pool G sits on all 32 AICs.
+    for (auto sm : smodes) {
+        double sm_base = 0.0;
+        for (const auto& cc : ladder) {
+            BenchArgs a = ctx.make_base_args(BenchCaseId::kStep4d_X1Composite);
+            a.placement_mode = static_cast<uint32_t>(PlacementMode::kRealFull5);
+            a.dut_cores = 4u;
+            a.dut_aux_cores = cc.w_cores;
+            a.int_cores = cc.nic_cores;
+            a.sweep_bytes = static_cast<uint64_t>(cc.w_prewarm_mib) * 1024ull * 1024ull;
+            a.sub_mode = cc.mask;
+            a.store_mode = static_cast<uint32_t>(sm);
+            a.cold_l2 = 1u;
+            const uint32_t total_int = cc.w_cores + ((cc.mask & kCompBitPoolG) ? 32u : 0u) +
+                                       cc.nic_cores + ((cc.mask & kCompBitPoll10) ? 10u : 0u);
+            const auto ts = ctx.run_trials(a, 1, trials, false);
+            if (cc.mask == 0u) sm_base = ts.dut_p50_us;
+            print_csv_row("Step4d", cc.name, 4u, std::string(store_name(sm)) + "_FusedDC32", 1u,
+                          (cc.mask & kCompBitPoolW) ? ProbeKind::kProbeW_WeightSim :
+                          ((cc.mask & kCompBitCombine) ? ProbeKind::kProbeN_NicSim : ProbeKind::kNone),
+                          total_int, ts, sm_base);
+        }
+    }
+
+    // Block B: Pool W core-count sweep (4 / 8 / 12 / 16 AIV0) vs 32-AIC Pool G + 4-AIV Pool D (M0_WTShare)
+    // Directly gives optimal Pool W pacing (--gmm-opt) under both W1[0] (24 MiB) and W1[1] overflow (72 MiB)!
+    struct WSweepCfg { const char* tag; uint32_t prewarm_mib; uint32_t nic_cores; };
+    const WSweepCfg wcfgs[] = {
+        {"W_NoOvfl24M_G32",       24u, 0u},
+        {"W_Ovfl72M_G32",         72u, 0u},
+        {"W_Ovfl72M_G32_NIC4",    72u, 4u},
+        {"W_Ovfl72M_G32_NIC8",    72u, 8u},
+    };
+    const uint32_t w_list[] = {4u, 8u, 12u, 16u};
+    for (const auto& wc : wcfgs) {
+        double base_4c = 0.0;
+        for (uint32_t nw : w_list) {
+            BenchArgs a = ctx.make_base_args(BenchCaseId::kStep4d_X1Composite);
+            a.placement_mode = static_cast<uint32_t>(PlacementMode::kRealFull5);
+            a.dut_cores = 4u;
+            a.dut_aux_cores = nw;
+            a.int_cores = wc.nic_cores;
+            a.sweep_bytes = static_cast<uint64_t>(wc.prewarm_mib) * 1024ull * 1024ull;
+            a.sub_mode = kCompBitPoolW | kCompBitPoolG | ((wc.nic_cores > 0u) ? kCompBitCombine : 0u);
+            a.store_mode = static_cast<uint32_t>(StoreMode::kWriteThroughShare);
+            a.cold_l2 = 1u;
+            const auto ts = ctx.run_trials(a, 1, trials, false);
+            if (nw == 4u) base_4c = ts.dut_p50_us;
+            print_csv_row("Step4d_WSweep",
+                          std::string(wc.tag) + "_W" + std::to_string(nw),
+                          4u, "M0_WTShare_FusedDC32", 1u,
+                          ProbeKind::kProbeW_WeightSim, nw + 32u + wc.nic_cores, ts, base_4c);
+        }
+    }
+}
+
+void run_step4(BenchContext& ctx, int trials) {
+    // Step 4a
+    {
+        const uint32_t ks[] = {1u, 2u, 4u, 8u};
+        double base_k4 = 0.0;
+        for (uint32_t k : ks) {
+            BenchArgs a = ctx.make_base_args(BenchCaseId::kStep4a_X1Copy);
+            a.dut_cores = k;
+            a.num_blocks = 1u;
+            a.store_mode = static_cast<uint32_t>(StoreMode::kWriteThroughShare);
+            const auto ts = ctx.run_trials(a, 2, trials, false);
+            if (k == 4u) base_k4 = ts.dut_p50_us;
+            print_csv_row("Step4a", "1blk_K" + std::to_string(k), k, "M0_WTShare",
+                          0u, ProbeKind::kNone, 0u, ts, base_k4);
+        }
+        const uint32_t blks[] = {1u, 2u, 4u, 6u};
+        for (uint32_t nb : blks) {
+            BenchArgs a = ctx.make_base_args(BenchCaseId::kStep4a_X1Copy);
+            a.dut_cores = nb * 4u;
+            a.num_blocks = nb;
+            a.store_mode = static_cast<uint32_t>(StoreMode::kWriteThroughShare);
+            const auto ts = ctx.run_trials(a, 2, trials, false);
+            print_csv_row("Step4a", std::to_string(nb) + "blks_4each", nb * 4u, "M0_WTShare",
+                          0u, ProbeKind::kNone, 0u, ts, base_k4);
+        }
+    }
+
+    // Step 4b
+    {
+        const StoreMode smodes[] = {
+            StoreMode::kWriteThroughShare, StoreMode::kNormalLastVictim,
+            StoreMode::kNotAllocClean, StoreMode::kNormalFirstVictim
+        };
+        struct ProbeCfg { ProbeKind p; uint32_t cores; };
+        const ProbeCfg pcfgs[] = {
+            {ProbeKind::kNone, 0u},
+            {ProbeKind::kProbeN_NicSim, 8u},
+            {ProbeKind::kProbeA_HbmRead, 16u},
+            {ProbeKind::kProbeB_HbmWrite, 16u},
+            {ProbeKind::kProbeC_L2HotRead, 16u},
+            {ProbeKind::kProbeD_L2WriteEvict, 16u},
+            {ProbeKind::kProbeD_L2WriteEvict, 24u},
+        };
+        for (auto sm : smodes) {
+            double sm_base = 0.0;
+            for (const auto& pc : pcfgs) {
+                BenchArgs a = ctx.make_base_args(BenchCaseId::kStep4a_X1Copy);
+                a.dut_cores = 4u;
+                a.num_blocks = 1u;
+                a.store_mode = static_cast<uint32_t>(sm);
+                a.int_probe = static_cast<uint32_t>(pc.p);
+                a.int_cores = pc.cores;
+                a.cold_l2 = (pc.p == ProbeKind::kProbeD_L2WriteEvict) ? 1u : 0u;
+                const auto ts = ctx.run_trials(a, 2, trials, false);
+                if (pc.p == ProbeKind::kNone) sm_base = ts.dut_p50_us;
+                print_csv_row("Step4b", "x1_4core_probe", 4u, store_name(sm),
+                              a.cold_l2, pc.p, pc.cores, ts, sm_base);
+            }
+        }
+    }
+
+    // Step 4c
+    {
+        const uint32_t kaic_list[] = {1u, 2u, 4u, 8u, 9u, 16u, 32u};
+        struct HandoffCfg {
+            const char* name; StoreMode st; uint32_t ld_mode; uint32_t sub_mode;
+            uint32_t delay_us; uint32_t flush_gap; uint32_t int_cores;
+        };
+        const HandoffCfg hcfgs[] = {
+            {"L2Write_AllHit_0us",      StoreMode::kNormalLastVictim, 0u, 0u,  0u, 0u,  0u},
+            {"WTShare_AllHit_0us",      StoreMode::kWriteThroughShare,0u, 0u,  0u, 0u,  0u},
+            {"L2Write_25us_ProbeD16",   StoreMode::kNormalLastVictim, 0u, 0u, 25u, 1u, 16u},
+            {"HBMWrite_ConcL2Fill_0us", StoreMode::kNotAllocClean,    0u, 0u,  0u, 0u,  0u},
+            {"HBMWrite_Prefetch1_0us",  StoreMode::kNotAllocClean,    0u, 1u,  0u, 0u,  0u},
+            {"HBMWrite_DirectHBM_0us",  StoreMode::kNotAllocClean,    2u, 0u,  0u, 0u,  0u},
+        };
+        for (const auto& hc : hcfgs) {
+            double base_k1 = 0.0;
+            for (uint32_t ka : kaic_list) {
+                BenchArgs a = ctx.make_base_args(BenchCaseId::kStep4c_X1HandoffGmm);
+                a.dut_cores = ka;
+                a.dut_aux_cores = 4u;
+                a.store_mode = static_cast<uint32_t>(hc.st);
+                a.l2_read_mode = hc.ld_mode;
+                a.sub_mode = hc.sub_mode;
+                a.delay_us = hc.delay_us;
+                a.flush_during_gap = hc.flush_gap;
+                a.int_probe = hc.flush_gap ? static_cast<uint32_t>(ProbeKind::kProbeD_L2WriteEvict)
+                                           : static_cast<uint32_t>(ProbeKind::kNone);
+                a.int_cores = hc.int_cores;
+                a.cold_l2 = 1u;
+                const auto ts = ctx.run_trials(a, 1, trials, true);
+                if (ka == 1u) base_k1 = ts.dut_p50_us;
+                print_csv_row("Step4c", hc.name, ka, store_name(hc.st), 1u,
+                              static_cast<ProbeKind>(a.int_probe), a.int_cores, ts, base_k1);
+            }
+        }
+    }
+
+    run_step4d(ctx, trials);
+}
+
+void run_step5(BenchContext& ctx, int trials) {
+    // Step 5a: 16 TX AIV reading 24 KiB topk_weights (cached scatter vs 24K MTE2->UB vs uncached)
+    const char* wgt_modes[3] = {"0_CachedScatter_384", "1_MTE2_24K_to_UB", "2_UncachedDev_384"};
+    for (uint32_t cold : {0u, 1u}) {
+        double base_m0 = 0.0;
+        for (uint32_t m = 0u; m < 3u; ++m) {
+            BenchArgs a = ctx.make_base_args(BenchCaseId::kStep5a_TopkWeights);
+            a.dut_cores = 16u;
+            a.sub_mode = m;
+            a.cold_l2 = cold;
+            const auto ts = ctx.run_trials(a, cold ? 1 : 2, trials, false);
+            if (m == 0u) base_m0 = ts.dut_p50_us;
+            print_csv_row("Step5a", std::string("wgt24K_") + (cold ? "cold" : "hot"),
+                          16u, wgt_modes[m], cold, ProbeKind::kNone, 0u, ts, base_m0);
+        }
+    }
+
+    // Step 5b: Multi-core GM atomic_add & atomic_cas duration scaling on a single 64 B line
+    const uint32_t n_list[] = {1u, 2u, 4u, 8u, 16u, 26u};
+    for (uint32_t sm : {0u, 1u}) {
+        const char* label = (sm == 0u) ? "AtomicAdd32" : "AtomicCAS_Loop";
+        double base_n1 = 0.0;
+        for (uint32_t n : n_list) {
+            BenchArgs a = ctx.make_base_args(BenchCaseId::kStep5b_AtomicScale);
+            a.dut_cores = n;
+            a.sub_mode = sm;
+            a.iters = 32u;  // 32 ops/core (so 26 cores = 832 total contended ops)
+            const auto ts = ctx.run_trials(a, 2, trials, false);
+            if (n == 1u) base_n1 = ts.dut_p50_us;
+            print_csv_row("Step5b", std::string(label) + "_N" + std::to_string(n),
+                          n, label, 0u, ProbeKind::kNone, 0u, ts, base_n1);
+        }
+        // Also test N=8 under ProbeA (HBM) and ProbeC (L2)
+        for (auto p : {ProbeKind::kProbeA_HbmRead, ProbeKind::kProbeC_L2HotRead}) {
+            BenchArgs a = ctx.make_base_args(BenchCaseId::kStep5b_AtomicScale);
+            a.dut_cores = 8u;
+            a.sub_mode = sm;
+            a.iters = 32u;
+            a.int_probe = static_cast<uint32_t>(p);
+            a.int_cores = 16u;
+            const auto ts = ctx.run_trials(a, 2, trials, false);
+            print_csv_row("Step5b", std::string(label) + "_N8_" + probe_name(p),
+                          8u, label, 0u, p, 16u, ts, base_n1);
+        }
+    }
+}
+
+void run_step6(BenchContext& ctx, int trials) {
+    // Step 6a (A1): TX Wave-0 e0 WQE build + kWriteThroughShare flush + DSB_DDR + sq_head under W1[0]/W1[1]+G32
+    // AuxA = VF build us, AuxB = WQE WT flush + DSB_DDR + sq_head us
+    {
+        struct TxE0Cfg { const char* name; uint32_t mask; uint32_t prewarm_mib; uint32_t int_cores; };
+        const TxE0Cfg cfgs[] = {
+            {"tx_e0_base",          0u,                             0u,  0u},
+            {"tx_e0_W16_24M",       kCompBitPoolW,                 24u, 16u},
+            {"tx_e0_W16_24M_G32",   kCompBitPoolW | kCompBitPoolG, 24u, 48u},
+            {"tx_e0_W16_72M_G32",   kCompBitPoolW | kCompBitPoolG, 72u, 48u},
+        };
+        for (uint32_t cold : {0u, 1u}) {
+            double base_us = 0.0;
+            for (const auto& cc : cfgs) {
+                BenchArgs a = ctx.make_base_args(BenchCaseId::kStep6a_TxE0Flush);
+                a.placement_mode = static_cast<uint32_t>(PlacementMode::kRealFull5);
+                a.dut_cores = 16u;
+                a.sub_mode = cc.mask;
+                a.sweep_bytes = static_cast<uint64_t>(cc.prewarm_mib) * 1024ull * 1024ull;
+                a.cold_l2 = cold;
+                const auto ts = ctx.run_trials(a, 1, trials, false);
+                if (cc.mask == 0u) base_us = ts.dut_p50_us;
+                print_csv_row("Step6a", std::string(cc.name) + (cold ? "_cold" : "_hot"),
+                              16u, "VF_e0+WT8K+DSB", cold,
+                              (cc.mask & kCompBitPoolW) ? ProbeKind::kProbeW_WeightSim : ProbeKind::kNone,
+                              cc.int_cores, ts, base_us);
+            }
+        }
+    }
+
+    // Step 6b (A2 + A3): Full execute_split32_chunk_copy (ChunkMeta + Copy + rem_chunks + pending + b8/b9 + M3 Poll)
+    // AuxA = exact atomic tail us (dsb_ddr + rem_chunks + XReady + pending), AuxB = exact ChunkMeta load us!
+    {
+        constexpr uint32_t kFullFused = kCompBitPoolW | kCompBitPoolG | kCompBitCombine;
+        constexpr uint32_t kMetaAtom = kRxFlagChunkMeta | kRxFlagRemAtomic;
+        struct RxCfg {
+            const char* name;
+            uint32_t dut_cores;
+            uint32_t num_blocks;
+            uint32_t cmask;
+            uint32_t rx_flags;
+            uint32_t int_cores;
+            const char* tag;
+        };
+        const RxCfg cfgs[] = {
+            // Unloaded standalone 4c vs 8c check (M6 4.04 -> 4.43 us)
+            {"rx_base_1blk_4c_pure",        4u, 1u, 0u,                                             0u,                          0u, "Base_Pure"},
+            {"rx_base_1blk_4c_full",        4u, 1u, kCompBitFrag1,                                  kMetaAtom,                   0u, "Base_Meta+Atom"},
+            {"rx_base_1blk_8c_pure",        8u, 1u, 0u,                                             0u,                          0u, "Base_Pure"},
+            {"rx_base_1blk_8c_full",        8u, 1u, kCompBitFrag1,                                  kMetaAtom,                   0u, "Base_Meta+Atom"},
+            // Full fused_dc32 load (W16 72M ovfl + G32 + NIC8): isolate ChunkMeta, rem_chunks, b8+b9 overlap, & M3 Poll
+            {"rx_fused_1blk_4c_pure",       4u, 1u, kFullFused,                                     0u,                         56u, "Fused_Pure"},
+            {"rx_fused_1blk_4c_meta_atom",  4u, 1u, kFullFused | kCompBitFrag1,                     kMetaAtom,                  56u, "Fused_Meta+Atom"},
+            {"rx_fused_1blk_4c_poll8c5",    4u, 1u, kFullFused | kCompBitFrag1 | kCompBitPoll10,    kMetaAtom,                  66u, "Fused_Poll8c5"},
+            {"rx_fused_1blk_4c_poll7e80",   4u, 1u, kFullFused | kCompBitFrag1 | kCompBitPoll10,    kMetaAtom | kRxFlagPoll7e80,66u, "Fused_Poll7e80"},
+            {"rx_fused_2blk_8c_pure",       8u, 2u, kFullFused,                                     0u,                         56u, "Fused_2Blk_Pure"},
+            {"rx_fused_2blk_8c_meta_atom",  8u, 2u, kFullFused | kCompBitFrag1,                     kMetaAtom,                  56u, "Fused_2Blk_Full"},
+            {"rx_fused_2blk_8c_poll8c5",    8u, 2u, kFullFused | kCompBitFrag1 | kCompBitPoll10,    kMetaAtom,                  66u, "Fused_2Blk_8c5"},
+            {"rx_fused_2blk_8c_poll7e80",   8u, 2u, kFullFused | kCompBitFrag1 | kCompBitPoll10,    kMetaAtom | kRxFlagPoll7e80,66u, "Fused_2Blk_7e80"},
+            {"rx_fused_1blk_8c_meta_atom",  8u, 1u, kFullFused | kCompBitFrag1,                     kMetaAtom,                  56u, "Fused_1Blk8c_Full"},
+        };
+        double base_4c = 0.0;
+        for (const auto& rc : cfgs) {
+            BenchArgs a = ctx.make_base_args(BenchCaseId::kStep6b_RxFullCopy);
+            a.placement_mode = static_cast<uint32_t>(PlacementMode::kRealFull5);
+            a.dut_cores = rc.dut_cores;
+            a.num_blocks = rc.num_blocks;
+            a.sub_mode = rc.cmask;
+            a.delay_us = rc.rx_flags;
+            a.int_cores = 8u;  // NIC8 (1.38 TB/s peak burst) when kCompBitCombine is set
+            a.sweep_bytes = 72ull * 1024ull * 1024ull;  // W1[1] L2 overflow
+            a.store_mode = static_cast<uint32_t>(StoreMode::kWriteThroughShare);
+            a.cold_l2 = 1u;
+            const auto ts = ctx.run_trials(a, 1, trials, false);
+            if (std::strcmp(rc.name, "rx_base_1blk_4c_pure") == 0) base_4c = ts.dut_p50_us;
+            print_csv_row("Step6b", rc.name, rc.dut_cores, rc.tag, 1u,
+                          (rc.cmask & kCompBitPoolW) ? ProbeKind::kProbeW_WeightSim : ProbeKind::kNone,
+                          rc.int_cores, ts, base_4c);
+        }
+    }
+
+    // Step 6c (A4-1): True 96-core (32 AIC + 64 AIV) simultaneous t=0 cold startup vs 16 TX cold 48 KiB topk_idx
+    {
+        struct StartCfg { const char* name; uint32_t mode; const char* tag; };
+        const StartCfg cfgs[] = {
+            {"cold96_tx16_alone",           0u, "TX16_Alone"},
+            {"cold96_all_read_cfg4K",       1u, "96c_Cfg4K"},
+            {"cold96_cfg4K_plus_stk2K",     2u, "96c_Cfg4K+Stk2K"},
+            {"cold96_cfg4K_plus_stk4K",     3u, "96c_Cfg4K+Stk4K"},
+        };
+        double base_us = 0.0;
+        for (const auto& sc : cfgs) {
+            BenchArgs a = ctx.make_base_args(BenchCaseId::kStep6c_Cold96Startup);
+            a.placement_mode = static_cast<uint32_t>(PlacementMode::kPacked);
+            a.dut_cores = 16u;
+            a.sub_mode = sc.mode;
+            a.cold_l2 = 1u;
+            const auto ts = ctx.run_trials(a, 1, trials, false);
+            if (sc.mode == 0u) base_us = ts.dut_p50_us;
+            print_csv_row("Step6c", sc.name, 16u, sc.tag, 1u,
+                          ProbeKind::kNone, (sc.mode == 0u) ? 0u : 80u, ts, base_us);
+        }
+    }
+
+    // Step 6d (A5): Direct measurement of Pool W barrier_count GM atomic barrier under W1[1] + G32 + NIC8
+    // AuxA = avg single barrier us, AuxB = max single barrier us!
+    {
+        struct BarCfg { const char* name; uint32_t cmask; uint32_t int_cores; };
+        const BarCfg bcfgs[] = {
+            {"poolw_bar_alone",     0u,                             0u},
+            {"poolw_bar_G32",       kCompBitPoolG,                 32u},
+            {"poolw_bar_G32_NIC8",  kCompBitPoolG | kCompBitCombine, 40u},
+        };
+        const uint32_t w_list[] = {4u, 8u, 12u, 16u};
+        for (const auto& bc : bcfgs) {
+            double base_4c = 0.0;
+            for (uint32_t nw : w_list) {
+                BenchArgs a = ctx.make_base_args(BenchCaseId::kStep6d_PoolWBarrier);
+                a.placement_mode = static_cast<uint32_t>(PlacementMode::kRealFull5);
+                a.dut_cores = nw;
+                a.sub_mode = bc.cmask;
+                a.int_cores = 8u;
+                a.cold_l2 = 1u;
+                const auto ts = ctx.run_trials(a, 1, trials, false);
+                if (nw == 4u) base_4c = ts.dut_p50_us;
+                print_csv_row("Step6d", std::string(bc.name) + "_W" + std::to_string(nw),
+                              nw, "PoolW_Bar8x", 1u,
+                              (bc.cmask & kCompBitCombine) ? ProbeKind::kProbeN_NicSim : ProbeKind::kNone,
+                              bc.int_cores, ts, base_4c);
+            }
+        }
+    }
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    if (argc < 3) {
+        std::fprintf(stderr,
+                     "Usage: %s <mem_microbench.o> <device_id> [--step all|0|0c|1|2|3|4|4d|5|6] [--trials N]\n",
+                     argv[0]);
+        return 1;
+    }
+    const char* bin_path = argv[1];
+    const int device_id = std::atoi(argv[2]);
+    std::string step = "all";
+    int trials = 15;
+
+    for (int i = 3; i < argc; ++i) {
+        if (std::strcmp(argv[i], "--step") == 0 && i + 1 < argc) {
+            step = argv[++i];
+        } else if (std::strcmp(argv[i], "--trials") == 0 && i + 1 < argc) {
+            trials = std::atoi(argv[++i]);
+        }
+    }
+    if (trials < 3) trials = 3;
+
+    BenchContext ctx;
+    ctx.init(bin_path, device_id);
+    print_csv_header();
+
+    if (step == "all" || step == "0")  run_step0(ctx, trials);
+    if (step == "0c")                  run_step0c(ctx, trials);
+    if (step == "0w")                  run_step0w(ctx, trials);
+    if (step == "0x")                  run_step0x(ctx, trials);
+    if (step == "0p")                  run_step0p(ctx, trials);
+    if (step == "0s")                  run_step0s(ctx, trials);
+    if (step == "0u")                  run_step0u(ctx, trials);
+    if (step == "0g")                  run_step0g(ctx, trials);
+    if (step == "0h")                  run_step0h(ctx, trials);
+    if (step == "0d")                  run_step0d(ctx, trials);
+    if (step == "0q")                  run_step0q(ctx, trials);
+    if (step == "0t")                  run_step0t(ctx, trials);
+    if (step == "0y")                  run_step0y(ctx, trials);
+    if (step == "0z")                  run_step0z(ctx, trials);
+    if (step == "all" || step == "1")  run_step1(ctx, trials);
+    if (step == "all" || step == "2")  run_step2(ctx, trials);
+    if (step == "all" || step == "3")  run_step3(ctx, trials);
+    if (step == "all" || step == "4")  run_step4(ctx, trials);
+    if (step == "4d")                  run_step4d(ctx, trials);
+    if (step == "all" || step == "5")  run_step5(ctx, trials);
+    if (step == "all" || step == "6")  run_step6(ctx, trials);
+
+    ctx.destroy();
+    return 0;
+}
