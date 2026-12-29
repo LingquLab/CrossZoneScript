@@ -592,30 +592,41 @@ def build_sheet1_bandwidth() -> Sheet:
     return sh
 
 
+def make_vol_str(mb_vals: dict[tuple[int, int], tuple[float, float, float, float]]) -> str:
+    toks = []
+    for c in range(32):
+        for sub in (0, 1):
+            v = mb_vals[(c, sub)]
+            if sum(v) > 0:
+                toks.append(f"{c}.{sub}:{round(v[0],2):g},{round(v[1],2):g},{round(v[2],2):g},{round(v[3],2):g}")
+    return "VOLv1|Ti=590|Rp=145.3|Lm=0|Tb=15|Tt=0|AIV=" + ";".join(toks)
+
+
 def build_sheet2_volume_solver() -> Sheet:
-    """Sheet 2: Fill each AIV's total single-epoch data volume (MB) -> 16-step zero-circular-ref bisection solver solves T* directly!"""
+    """Sheet 2: Fill each AIV's total single-epoch data volume (MB) with VOLv1 paste-to-auto-fill + 16-step bisection solver -> T* & CFGv1 export!"""
     sh = Sheet("按数据量解方程(MB)")
     sh.col_widths = {
         1: 11, 2: 11, 3: 9,
         4: 15, 5: 15, 6: 13, 7: 13,
         8: 16, 9: 16, 10: 13, 11: 13, 12: 16,
     }
-    # Hidden cols: N..U (14..21) + 16 bisection cols V..AK (22..37)
-    for hc in range(14, 38):
+    # Hidden cols: N..U (14..21) + 16 bisection cols V..AK (22..37) + AL..AO (38..41)
+    for hc in range(14, 42):
         sh.hidden_cols.add(hc)
-    sh.row_heights = {1: 30, 2: 34, 4: 22, 14: 24, 21: 38, 23: 24, 24: 34}
+    sh.row_heights = {1: 30, 2: 34, 4: 22, 14: 24, 21: 36, 22: 36, 23: 38, 25: 24, 26: 34}
 
-    sh.set_str(1, 1, "第二页：按单轮总数据量 (MB) 联立自洽方程求理论全局最优耗时 T*（无循环引用 16 步二分精确求解）", 1)
+    sh.set_str(1, 1, "第二页：按单轮总数据量 (MB) 联立自洽方程求最优耗时 T*（支持 VOLv1 粘贴导入 / 导出 + 导出最优 CFGv1 限速串）", 1)
     sh.merge("A1:L1")
     sh.set_str(
         2, 1,
-        "原理：将每个 AIV 的突发搬运量 V(MB) 均匀摊平到整轮耗时 T*(us) 中（吃满每核 19.5 GB/s 免费 BIU 读余量），联立求解 "
-        "T* = T_ideal×(32/N_eff(T*))×(1+Wp(T*))+T_bubble（精度 <0.06 us）。下方默认预填 dispatcher-v2 精确数据量；第 21 行自动导出最优限速 CFGv1 串，可直接贴回第一页或发 AI 上卡验证。",
+        "用法：① 往第 23 行「导入数据量串」粘贴 VOLv1|... 即可自动填满顶部参数与下方 64×4 MB 格（清空则归零），也可直接手改任意浅蓝格；"
+        "② 内置 16 步二分法实时解出最优耗时 T*（残差 <0.1 us）；③ 第 21 行自动导出最优限速 CFGv1 串（贴回第一页或发 AI 上卡验证），第 22 行导出 VOLv1 方便存档复用。",
         2,
     )
     sh.merge("A2:L2")
 
     mb_vals = make_dispatcher_v2_mb()
+    default_vol_str = make_vol_str(mb_vals)
     t_bw_floor_c, trace = solve_volume_bisection(mb_vals, steps=16)
     lo_f, hi_f, t_star_c, k_hbm_c, n_eff_c, wp_c, f_val_c, s_list_c = trace[-1]
 
@@ -629,22 +640,31 @@ def build_sheet2_volume_solver() -> Sheet:
     interfered_cnt_c = sum(1 for s in s_list_c if s < 0.999)
     cfg_opt_str, _ = make_solved_cfg_str(mb_vals, t_star_c, wp_c)
 
+    def parse_top_num2(key: str, default_expr: str, scale: str = "") -> str:
+        k = f"|{key}="
+        klen = len(k)
+        inner = f'VALUE(MID($AM$23,FIND("{k}",$AM$23)+{klen},FIND("|",$AM$23,FIND("{k}",$AM$23)+{klen})-FIND("{k}",$AM$23)-{klen})){scale}'
+        return f'=IF($AM$23="",{default_expr},IFERROR({inner},{default_expr}))'
+
     # Left top: Operator & System Params (A4:E13)
-    sh.set_str(4, 1, "一、算子与系统输入参数（浅蓝格可修改）", 3)
+    sh.set_str(4, 1, "一、算子与系统输入参数（随第 23 行导入自动填，也可手改）", 3)
     sh.merge("A4:E4")
     params_a = [
-        (5,  "理想 32 核纯算耗时 T_ideal (us)",        590.0,  6, "无 AIV 干扰满速计算耗时"),
-        (6,  "单 AIC 满载读需求 R_AIC_peak (GB/s)",    145.3,  6, "865 TFLOPS 喂数读带宽"),
-        (7,  "单轮总计算量 Total_FLOPs (GFLOPs)",      507.34, 20, "56 blocks=1064 tiles"),
-        (8,  "单轮总 Tile 数",                         1064,   7, "用于估算每核最优领片数"),
-        (9,  "AIC 自身 L2 读未命中率 L2_miss_rate",    0.0,    8, "Hot-L2=0%；msprof: 2专家6%/3专家15%/7专家21%"),
-        (11, "调度/等待空泡 T_bubble (us)",            15.0,   6, "零原子SPSC最优下界默认15；5池冷启动可填40~50"),
-        (12, "Pool G 后通信/Reduce 尾巴 T_tail (us)",  0.0,    6, "纯 G 填 0，EP32≈70 / 跨Pod EP64≈36"),
+        (5,  "理想 32 核纯算耗时 T_ideal (us)",        parse_top_num2("Ti", "590"),       6, 590.0, "无 AIV 干扰满速计算耗时（支持导入 Ti=）"),
+        (6,  "单 AIC 满载读需求 R_AIC_peak (GB/s)",    parse_top_num2("Rp", "145.3"),     6, 145.3, "865 TFLOPS 喂数读带宽（支持导入 Rp=）"),
+        (7,  "单轮总计算量 Total_FLOPs (GFLOPs)",      None,                              20, 507.34, "56 blocks=1064 tiles"),
+        (8,  "单轮总 Tile 数",                         None,                              7, 1064,  "用于估算每核最优领片数"),
+        (9,  "AIC 自身 L2 读未命中率 L2_miss_rate",    parse_top_num2("Lm", "0", "/100"), 8, 0.0,   "Hot-L2=0%；msprof: 2专家6%/3专家15%/7专家21%"),
+        (11, "调度/等待空泡 T_bubble (us)",            parse_top_num2("Tb", "15"),        6, 15.0,  "零原子SPSC最优下界默认15；5池冷启动可填40~50"),
+        (12, "Pool G 后通信/Reduce 尾巴 T_tail (us)",  parse_top_num2("Tt", "0"),         6, 0.0,   "纯 G 填 0，EP32≈70 / 跨Pod EP64≈36"),
     ]
-    for r, lbl, val, st, note in params_a:
+    for r, lbl, fml, st, val, note in params_a:
         sh.set_str(r, 1, lbl, 16)
         sh.merge(f"A{r}:B{r}")
-        sh.set_num(r, 3, val, st)
+        if fml is None:
+            sh.set_num(r, 3, val, st)
+        else:
+            sh.set_formula(r, 3, fml, st, val)
         sh.set_str(r, 4, note, 16)
         sh.merge(f"D{r}:E{r}")
     sh.set_str(10, 1, "最优解处写背压 Wp(T*) (自动解出)", 16)
@@ -679,27 +699,26 @@ def build_sheet2_volume_solver() -> Sheet:
         sh.set_num(r, 4, w_lim, 6)
         sh.set_str(r, 5, note, 16)
 
-    # Right top: Result Dashboard (G4:L19)
-    # Note: data rows on Sheet 2 are 25..88 (no Row 22 import bar needed; Row 21 = export optimal CFGv1!)
+    # Right top: Result Dashboard (G4:L19) -- data rows on Sheet 2 are 27..90!
     sh.set_str(4, 7, "三、自洽方程精确求解结果仪表盘（公式区，勿手动改写）", 3)
     sh.merge("G4:L4")
     f_bw_floor = (
-        "=MAX(MAX(R25:R88),MAX(S25:S88),"
+        "=MAX(MAX(R27:R90),MAX(S27:S90),"
         "(I5+I6)/I7*1000,"
-        "SUM(P25:P88)/C19*1000,SUM(Q25:Q88)/D19*1000)"
+        "SUM(P27:P90)/C19*1000,SUM(Q27:Q90)/D19*1000)"
     )
     dash = [
-        (5,  "全片 HBM 读总数据量 (MB)",               "=SUM(N25:N88)", 9, round(tot_hr_mb, 2), '="最优均速="&ROUND(I5/I13*1000,1)&" GB/s"'),
-        (6,  "全片 HBM 写总数据量 (MB)",               "=SUM(O25:O88)", 9, round(tot_hw_mb, 2), '="最优均速="&ROUND(I6/I13*1000,1)&" GB/s"'),
+        (5,  "全片 HBM 读总数据量 (MB)",               "=SUM(N27:N90)", 9, round(tot_hr_mb, 2), '="最优均速="&ROUND(I5/I13*1000,1)&" GB/s"'),
+        (6,  "全片 HBM 写总数据量 (MB)",               "=SUM(O27:O90)", 9, round(tot_hw_mb, 2), '="最优均速="&ROUND(I6/I13*1000,1)&" GB/s"'),
         (7,  "当前适用 HBM 带宽天花板 (GB/s)",         "=IF(I6>0,D18,C18)", 9, hbm_ceil_c, "有写流量取混合上限，纯读取纯读上限"),
         (8,  "最优解处 HBM 缩放系数 k_hbm(T*)",        "=AK21", 10, round(k_hbm_c, 2), '=IF(I8<1,"注意：最优均速仍撞 HBM 天花板！","HBM 充裕，未撞顶")'),
         (9,  "纯数据搬运物理时间下限 T_bw_floor (us)", f_bw_floor, 9, round(t_bw_floor_c, 1), "单AIV / 单BIU / 全片HBM&L2 搬完数据最短时间"),
-        (10, "最优解下受扰 Mix Core 数 / 干净核数",    '=COUNTIF(J25:J88,"<0.999")', 11, interfered_cnt_c, '=32-I10&" 个干净 AIC 满速抢片"'),
+        (10, "最优解下受扰 Mix Core 数 / 干净核数",    '=COUNTIF(J27:J90,"<0.999")', 11, interfered_cnt_c, '=32-I10&" 个干净 AIC 满速抢片"'),
         (11, "★ 最优解等效满速 AIC 核数 N_eff(T*)",    "=AK22", 19, round(n_eff_c, 2), "满分 32.00 核"),
-        (12, "最慢单核速度系数 min(s_i*)",             "=MIN(J25:J88)", 10, round(min_s_c, 2), "若静态均分时的最慢核系数"),
+        (12, "最慢单核速度系数 min(s_i*)",             "=MIN(J27:J90)", 10, round(min_s_c, 2), "若静态均分时的最慢核系数"),
         (13, "★ 方程精确解：最优 Pool G 耗时 T_G* (us)","=AK20", 18, round(t_star_c, 1), '=IF(I13<=I9+0.3,"瓶颈在 AIV/HBM 搬运下限","瓶颈在 AIC 算力与 BIU 读争用")'),
-        (14, "最优解处全片 L2 读 / 写均速 (GB/s)",     "=SUM(I25:I88)*(1-C9)+SUM(P25:P88)/I13*1000", 9, round(sum(s * 145.3 for s in s_list_c) + tot_lr_mb / t_star_c * 1000.0, 1), '="L2写="&ROUND(SUM(Q25:Q88)/I13*1000,1)&" GB/s"'),
-        (15, "全片总 AIV 读数据量 / 最优总读均速",     "=SUM(N25:N88)+SUM(P25:P88)", 9, round(tot_hr_mb + tot_lr_mb, 1), '="MB，摊平后总读均速="&ROUND(I15/I13*1000,1)&" GB/s"'),
+        (14, "最优解处全片 L2 读 / 写均速 (GB/s)",     "=SUM(I27:I90)*(1-C9)+SUM(P27:P90)/I13*1000", 9, round(sum(s * 145.3 for s in s_list_c) + tot_lr_mb / t_star_c * 1000.0, 1), '="L2写="&ROUND(SUM(Q27:Q90)/I13*1000,1)&" GB/s"'),
+        (15, "全片总 AIV 读数据量 / 最优总读均速",     "=SUM(N27:N90)+SUM(P27:P90)", 9, round(tot_hr_mb + tot_lr_mb, 1), '="MB，摊平后总读均速="&ROUND(I15/I13*1000,1)&" GB/s"'),
         (16, "最优解 Pool G 等效算力 (TFLOPS)",        "=C7/I13*1000", 18, round(tflops_c, 1), "950DT FP8 峰值 865 TFLOPS"),
         (17, "★★ 全局理论最优端到端耗时 T_system* (us)","=I13+C12", 13, round(t_star_c, 1), "T_G* + Pool G 后通信/Reduce 尾巴"),
         (18, "对比：无 AIV 理想下界 (us)",             "=C5+C11+C12", 9, 605.0, "T_ideal + T_bubble + T_tail"),
@@ -716,24 +735,47 @@ def build_sheet2_volume_solver() -> Sheet:
         sh.merge(f"J{r}:L{r}")
     sh.add_cf_expr("I8", "I8<1", dxf_id=0, priority=1)
 
-    # Row 21: Export solved optimal CFGv1 string (can paste directly into Sheet 1 C22 or send to AI!)
-    sh.set_str(21, 1, "导出最优限速串\n(贴回第一页/发AI)", 22)
+    # Row 21: Export solved optimal CFGv1 string (GB/s -> paste to Sheet 1 C22 or send to AI!)
+    sh.set_str(21, 1, "导出最优限速串\n(CFGv1, GB/s)", 22)
     sh.merge("A21:B21")
-    f_export2 = (
+    f_export_cfg = (
         '="CFGv1|Ti="&ROUND(C5,1)&"|Rp="&ROUND(C6,1)&"|Lm="&ROUND(C9*100,1)'
         '&"|Wp="&ROUND(C10*100,1)&"|Tb="&ROUND(C11,1)&"|Tt="&ROUND(C12,1)'
-        '&"|M=D|AIV="&IF(U88="","NONE",LEFT(U88,LEN(U88)-1))'
+        '&"|M=D|AIV="&IF(U90="","NONE",LEFT(U90,LEN(U90)-1))'
     )
-    sh.set_formula(21, 3, f_export2, 23, cfg_opt_str)
+    sh.set_formula(21, 3, f_export_cfg, 23, cfg_opt_str)
     sh.merge("C21:L21")
 
-    # Bottom table: Row 23 Section Header, Row 24 Column Headers, Rows 25..88 = 64 AIVs, Row 89 Summary
+    # Row 22: Export raw MB volume string (VOLv1 -> save / share / re-import!)
+    sh.set_str(22, 1, "导出数据量串\n(VOLv1, MB)", 22)
+    sh.merge("A22:B22")
+    f_export_vol = (
+        '="VOLv1|Ti="&ROUND(C5,1)&"|Rp="&ROUND(C6,1)&"|Lm="&ROUND(C9*100,1)'
+        '&"|Tb="&ROUND(C11,1)&"|Tt="&ROUND(C12,1)'
+        '&"|AIV="&IF(AO90="","NONE",LEFT(AO90,LEN(AO90)-1))'
+    )
+    sh.set_formula(22, 3, f_export_vol, 23, default_vol_str)
+    sh.merge("C22:L22")
+
+    # Row 23: Paste-to-Auto-Fill Import Volume String Bar (VOLv1 -> auto-fills D27:G90 + top params!)
+    sh.set_str(23, 1, "导入数据量串\n(粘贴VOLv1自动填)", 24)
+    sh.merge("A23:B23")
+    sh.set_str(23, 3, default_vol_str, 25)
+    sh.merge("C23:L23")
+
+    # Hidden normalizers on Row 23: AL23 (col 38) & AM23 (col 39)
+    norm_al23 = default_vol_str.replace("|AIV=", "|AIV=;") + ";"
+    norm_am23 = "|" + default_vol_str + "|"
+    sh.set_formula(23, 38, '=IF(LEN(TRIM(C23))=0,"",SUBSTITUTE(TRIM(C23),"|AIV=","|AIV=;")&";")', 0, norm_al23)
+    sh.set_formula(23, 39, '=IF(LEN(TRIM(C23))=0,"","|"&TRIM(C23)&"|")', 0, norm_am23)
+
+    # Bottom table: Row 25 Section Header, Row 26 Column Headers, Rows 27..90 = 64 AIVs, Row 91 Summary
     sh.set_str(
-        23, 1,
-        "四、32 个 Mix Core × 64 个 AIV 单轮总数据量表 (MB)（浅蓝 D~G 列填每核单轮总搬运 MB，右侧自动解出最优均速与限速目标）",
+        25, 1,
+        "四、32 个 Mix Core × 64 个 AIV 单轮总数据量表 (MB)（默认已通过第 23 行导入 dispatcher-v2 精确数据量；粘贴新串自动刷新，也可手改任意格）",
         3,
     )
-    sh.merge("A23:L23")
+    sh.merge("A25:L25")
 
     headers = [
         "Mix Core\nID",
@@ -750,9 +792,11 @@ def build_sheet2_volume_solver() -> Sheet:
         "单 AIV 读限速目标\n(GB/s)",
     ]
     for idx, h in enumerate(headers, start=1):
-        sh.set_str(24, idx, h, 4)
-    for idx, h in enumerate(["cl_hr", "cl_hw", "cl_lr", "cl_lw", "t_aiv", "t_biu", "tok", "acc"], start=14):
-        sh.set_str(24, idx, h, 4)
+        sh.set_str(26, idx, h, 4)
+    for idx, h in enumerate(["cl_hr", "cl_hw", "cl_lr", "cl_lw", "t_aiv", "t_biu", "tok_c", "acc_c"], start=14):
+        sh.set_str(26, idx, h, 4)
+    for idx, h in enumerate(["imp_tok", "imp_hdr", "tok_v", "acc_v"], start=38):
+        sh.set_str(26, idx, h, 4)
 
     # Build 16 hidden bisection columns V..AK (cols 22..37)
     for step_idx in range(16):
@@ -772,12 +816,12 @@ def build_sheet2_volume_solver() -> Sheet:
             f"=IF(($I$5+$I$6)/{cl}20*1000+32*$C$6*$C$9<=$I$7,1,$I$7/(($I$5+$I$6)/{cl}20*1000+32*$C$6*$C$9))",
             10, round(kh_v, 4),
         )
-        sh.set_formula(22, col, f"=SUM({cl}25:{cl}87)", 10, round(ne_v, 4))
+        sh.set_formula(22, col, f"=SUM({cl}27:{cl}89)", 10, round(ne_v, 4))
         sh.set_formula(23, col, f"=ROUND(0.07*($I$6/{cl}20*1000)/$D$18,4)", 12, wp_v)
         sh.set_formula(24, col, f"=IF({cl}22>0,$C$5*(32/{cl}22)*(1+{cl}23)+$C$11,99999)", 9, round(fv_v, 3))
 
         for core in range(32):
-            r0 = 25 + core * 2
+            r0 = 27 + core * 2
             r1 = r0 + 1
             f_sc = (
                 f"=MAX(0,MIN($C$6,$C$17-MIN($C$17,"
@@ -785,12 +829,13 @@ def build_sheet2_volume_solver() -> Sheet:
             )
             sh.set_formula(r0, col, f_sc, 10, round(s_step[core], 4))
 
-    # Build 64 AIV rows (25..88)
-    acc_str = ""
+    # Build 64 AIV rows (27..90)
+    acc_cfg = ""
+    acc_vol = ""
     core_r_final = []
     core_aic_final = []
     for core in range(32):
-        r0 = 25 + core * 2
+        r0 = 27 + core * 2
         r1 = r0 + 1
         die = "Die 0 (上)" if core < 16 else "Die 1 (下)"
         sh.set_num(r0, 1, core, 17)
@@ -802,13 +847,26 @@ def build_sheet2_volume_solver() -> Sheet:
         for sub, r in ((0, r0), (1, r1)):
             sh.set_str(r, 3, f"AIV{sub}", 21)
             v0, v1, v2, v3 = v_pair[sub]
-            sh.set_num(r, 4, v0, 20)
-            sh.set_num(r, 5, v1, 20)
-            sh.set_num(r, 6, v2, 20)
-            sh.set_num(r, 7, v3, 20)
 
-            # Column L (per-AIV): optimal smoothed read rate target = (N + P) / T* * 1000
-            sh.set_formula(r, 12, f"=(N{r}*I$8+P{r})/$I$13*1000", 9, round((v0 * k_hbm_c + v2) / t_star_c * 1000.0, 1))
+            # Hidden AL (col 38): extract exact MB payload "v0,v1,v2,v3" for ";{core}.{sub}:"
+            key = f";{core}.{sub}:"
+            klen = len(key)
+            f_imp = (
+                f'=IF($AL$23="","",IFERROR('
+                f'MID($AL$23,FIND("{key}",$AL$23)+{klen},'
+                f'FIND(";",$AL$23,FIND("{key}",$AL$23)+{klen})-FIND("{key}",$AL$23)-{klen}),""))'
+            )
+            imp_cached = f"{round(v0,2):g},{round(v1,2):g},{round(v2,2):g},{round(v3,2):g}" if (v0 + v1 + v2 + v3) > 0 else ""
+            sh.set_formula(r, 38, f_imp, 0, imp_cached)
+
+            # D..G: auto-filled from AL{r} using pure Excel 2007+ string formulas
+            for ch_idx, (col_c, val_c) in enumerate(((4, v0), (5, v1), (6, v2), (7, v3))):
+                pos = 1 + ch_idx * 40
+                f_ch = f'=IF(AL{r}="",0,IFERROR(VALUE(TRIM(MID(SUBSTITUTE(AL{r},",",REPT(" ",40)),{pos},40))),0))'
+                sh.set_formula(r, col_c, f_ch, 20, val_c)
+
+            # Column L (per-AIV): optimal smoothed read rate target = (N*k_hbm + P) / T* * 1000
+            sh.set_formula(r, 12, f"=(N{r}*$I$8+P{r})/$I$13*1000", 9, round((v0 * k_hbm_c + v2) / t_star_c * 1000.0, 1))
 
             # Hidden clamped MB (N..Q)
             sh.set_formula(r, 14, f"=MAX(0,D{r})", 9, v0)
@@ -821,17 +879,27 @@ def build_sheet2_volume_solver() -> Sheet:
             taiv_c = max(v0 / 120.5, v1 / 180.0, v2 / 147.1, v3 / 189.0, (v0 + v2) / 147.1, (v1 + v3) / 189.0) * 1000.0
             sh.set_formula(r, 18, f_taiv, 9, round(taiv_c, 2))
 
-            # Hidden T/U: optimal CFGv1 export string at solved T*
-            f_tok = (
+            # Hidden T/U (cols 20, 21): optimal CFGv1 export string at solved T*
+            f_tok_c = (
                 f'=IF(N{r}+O{r}+P{r}+Q{r}=0,"",'
                 f'"{core}.{sub}:"&ROUND(N{r}/$I$13*1000,1)&","&ROUND(O{r}/$I$13*1000,1)&","'
                 f'&ROUND(P{r}/$I$13*1000,1)&","&ROUND(Q{r}/$I$13*1000,1)&";")'
             )
             r_t = tuple(round(x / t_star_c * 1000.0, 1) for x in (v0, v1, v2, v3))
-            tok_c = f"{core}.{sub}:{r_t[0]:g},{r_t[1]:g},{r_t[2]:g},{r_t[3]:g};" if sum(r_t) > 0 else ""
-            acc_str += tok_c
-            sh.set_formula(r, 20, f_tok, 0, tok_c)
-            sh.set_formula(r, 21, "=T25" if r == 25 else f"=U{r-1}&T{r}", 0, acc_str)
+            tok_cc = f"{core}.{sub}:{r_t[0]:g},{r_t[1]:g},{r_t[2]:g},{r_t[3]:g};" if sum(r_t) > 0 else ""
+            acc_cfg += tok_cc
+            sh.set_formula(r, 20, f_tok_c, 0, tok_cc)
+            sh.set_formula(r, 21, "=T27" if r == 27 else f"=U{r-1}&T{r}", 0, acc_cfg)
+
+            # Hidden AN/AO (cols 40, 41): VOLv1 MB export string
+            f_tok_v = (
+                f'=IF(N{r}+O{r}+P{r}+Q{r}=0,"",'
+                f'"{core}.{sub}:"&ROUND(N{r},2)&","&ROUND(O{r},2)&","&ROUND(P{r},2)&","&ROUND(Q{r},2)&";")'
+            )
+            tok_vc = f"{core}.{sub}:{round(v0,2):g},{round(v1,2):g},{round(v2,2):g},{round(v3,2):g};" if (v0 + v1 + v2 + v3) > 0 else ""
+            acc_vol += tok_vc
+            sh.set_formula(r, 40, f_tok_v, 0, tok_vc)
+            sh.set_formula(r, 41, "=AN27" if r == 27 else f"=AO{r-1}&AN{r}", 0, acc_vol)
 
         # Hidden S on r0: per-MixCore BIU physical time floor (us)
         f_tbiu = f"=MAX((N{r0}+N{r1}+P{r0}+P{r1})/$C$17,(O{r0}+O{r1}+Q{r0}+Q{r1})/$D$17)*1000"
@@ -860,21 +928,21 @@ def build_sheet2_volume_solver() -> Sheet:
         sh.set_formula(r0, 11, f"=$C$8*J{r0}/$I$11", 9, round(1064.0 * s_c / n_eff_c, 1))
         sh.merge(f"K{r0}:K{r1}")
 
-    # Row 89: Summary row
-    sh.set_str(89, 1, "合计 (MB / 最优均速)", 15)
-    sh.merge("A89:C89")
-    sh.set_formula(89, 4, "=SUM(N25:N88)", 18, round(tot_hr_mb, 1))
-    sh.set_formula(89, 5, "=SUM(O25:O88)", 18, round(tot_hw_mb, 1))
-    sh.set_formula(89, 6, "=SUM(P25:P88)", 18, round(tot_lr_mb, 1))
-    sh.set_formula(89, 7, "=SUM(Q25:Q88)", 18, round(tot_lw_mb, 1))
-    sh.set_formula(89, 8, "=SUM(H25:H88)", 18, round(sum(core_r_final), 1))
-    sh.set_formula(89, 9, "=SUM(I25:I88)", 18, round(sum(core_aic_final), 1))
-    sh.set_formula(89, 10, "=SUM(J25:J88)", 19, round(n_eff_c, 2))
-    sh.set_formula(89, 11, "=SUM(K25:K88)", 18, 1064.0)
-    sh.set_formula(89, 12, "=MAX(L25:L88)", 18, round(max((v[0] * k_hbm_c + v[2]) / t_star_c * 1000.0 for v in mb_vals.values()), 1))
+    # Row 91: Summary row
+    sh.set_str(91, 1, "合计 (MB / 最优均速)", 15)
+    sh.merge("A91:C91")
+    sh.set_formula(91, 4, "=SUM(N27:N90)", 18, round(tot_hr_mb, 1))
+    sh.set_formula(91, 5, "=SUM(O27:O90)", 18, round(tot_hw_mb, 1))
+    sh.set_formula(91, 6, "=SUM(P27:P90)", 18, round(tot_lr_mb, 1))
+    sh.set_formula(91, 7, "=SUM(Q27:Q90)", 18, round(tot_lw_mb, 1))
+    sh.set_formula(91, 8, "=SUM(H27:H90)", 18, round(sum(core_r_final), 1))
+    sh.set_formula(91, 9, "=SUM(I27:I90)", 18, round(sum(core_aic_final), 1))
+    sh.set_formula(91, 10, "=SUM(J27:J90)", 19, round(n_eff_c, 2))
+    sh.set_formula(91, 11, "=SUM(K27:K90)", 18, 1064.0)
+    sh.set_formula(91, 12, "=MAX(L27:L90)", 18, round(max((v[0] * k_hbm_c + v[2]) / t_star_c * 1000.0 for v in mb_vals.values()), 1))
 
-    sh.add_cf_lt_zero("D25:G88", dxf_id=0, priority=10)
-    sh.add_ge_zero_warning("D25:G88")
+    sh.add_cf_lt_zero("D27:G90", dxf_id=0, priority=10)
+    sh.add_ge_zero_warning("D27:G90")
     return sh
 
 
@@ -936,10 +1004,10 @@ def write_xlsx(path: str, sheets: list[Sheet]):
 
 if __name__ == "__main__":
     if os.name == "nt":
-        out_path = r"D:\ChenBohao\10-MegaMoe\01-Result\Ascend950DT_MegaMoE_BIU_Perf_Model_v6_BW_and_Volume.xlsx"
+        out_path = r"D:\ChenBohao\10-MegaMoe\01-Result\Ascend950DT_MegaMoE_BIU_Perf_Model_v7_FullBidirectional.xlsx"
     elif len(sys.argv) > 1 and sys.argv[1] and not sys.argv[1].startswith("-"):
         out_path = sys.argv[1]
     else:
-        out_path = "/users/cbh/.gemini/antigravity-cli/brain/6283d8d8-7e72-4a90-a590-0251f6d134de/scratch/Ascend950DT_MegaMoE_BIU_Perf_Model_v6_BW_and_Volume.xlsx"
+        out_path = "/users/cbh/.gemini/antigravity-cli/brain/6283d8d8-7e72-4a90-a590-0251f6d134de/scratch/Ascend950DT_MegaMoE_BIU_Perf_Model_v7_FullBidirectional.xlsx"
     write_xlsx(out_path, [build_sheet1_bandwidth(), build_sheet2_volume_solver()])
     print("GENERATED:", out_path, os.path.getsize(out_path), "bytes")
