@@ -101,6 +101,7 @@ def poll_mode(cur_mode):
     if rank == 0:
         try:
             with socket.create_connection((ctl_host, ctl_port), timeout=0.5) as s:
+                s.sendall(b"GET\n")
                 data = s.recv(16).decode("ascii", "ignore").strip()
                 if data in ("IDLE", "RUN", "STOP"):
                     cur_mode = data
@@ -123,7 +124,7 @@ while time.monotonic() < deadline:
         if new_mode == "RUN" and mode != "RUN":
             run_deadline = now + 80.0
             if rank == 0:
-                print("HOGACTIVE=1", flush=True)
+                print(f"HOGACTIVE={time.monotonic():.3f}", flush=True)
         mode = new_mode
         last_poll = now
     if mode == "STOP" or (run_deadline is not None and now >= run_deadline):
@@ -143,7 +144,7 @@ while time.monotonic() < deadline:
 
 if rank == 0:
     g = round((run_iters * buf_mb * 1024 * 1024 / 1e9) / run_s, 2) if run_s > 0 else 0.0
-    print("HOGDONE=" + json.dumps({"run_iters": run_iters, "run_s": round(run_s, 3), "per_card_gbps_oneway": g, "per_host_gbps_oneway": round(8 * g, 2), "used_mib": used_mib, "alloc_mib": alloc_mib}), flush=True)
+    print("HOGDONE=" + json.dumps({"ts_done": round(time.monotonic(), 3), "run_iters": run_iters, "run_s": round(run_s, 3), "per_card_gbps_oneway": g, "per_host_gbps_oneway": round(8 * g, 2), "used_mib": used_mib, "alloc_mib": alloc_mib}), flush=True)
 dist.destroy_process_group()
 """
 
@@ -371,7 +372,7 @@ class CtlServer:
             except OSError:
                 break
             try:
-                conn.settimeout(0.5)
+                conn.settimeout(0.2)
                 msg = b""
                 try:
                     msg = conn.recv(32)
