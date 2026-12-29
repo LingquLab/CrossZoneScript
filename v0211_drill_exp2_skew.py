@@ -204,56 +204,55 @@ def _parse_times(log_dir: Path):
     return {}
 
 
-def _analyze_segs(cap_dir: Path, py_bin: str):
-    from tilexr_straggler.link_analysis import _layer_edges_and_skew, _server_matrix
-    from tilexr_straggler.link_topology import LAYER_32P
-    py_dir = str(Path(py_bin).parent)
-    sroot = cap_dir / "segments"
-    ident = next((p for p in sorted(sroot.iterdir()) if p.is_dir()), None) if sroot.is_dir() else None
-    if ident is None:
-        return []
-    out = []
-    for sd in sorted(p for p in ident.iterdir() if p.is_dir() and (p / "segment.json").is_file()):
-        sj = json.loads((sd / "segment.json").read_text(encoding="utf-8"))
-        lsums = sorted(sd.glob("host_*.link_summary.json"))
-        al, smat_us, layer_med_us, skew_r0_us = None, None, {}, None
-        if lsums:
-            r = subprocess.run(["bash", "-c", f"export PATH={shlex.quote(py_dir)}:$PATH; tilexr-straggler analyze-link {shlex.quote(str(sd))}"], capture_output=True, text=True, timeout=60)
-            so = (r.stdout or "").replace("\r", "")
-            idx = so.find("{")
-            if r.returncode == 0 and idx >= 0:
-                pj = json.loads(so[idx:])
-                d0 = (pj.get("domains") or [{}])[0]
-                an = d0.get("analysis") or {}
-                al = {"status": pj.get("status"), "healthy": pj.get("healthy"), "fault_class": an.get("fault_class"), "suspects": an.get("suspects"), "evidence": an.get("evidence")}
-            reps, srvs = [], None
-            for f in lsums:
-                d = json.loads(f.read_text(encoding="utf-8"))
-                if srvs is None:
-                    srvs = d.get("server_of_domain_rank")
-                reps.extend(d.get("ranks") or [])
-            if srvs:
-                meta, ebl, skbl = _layer_edges_and_skew(reps)
-                for lid, edges in ebl.items():
-                    layer_med_us[meta[lid]["name"]] = round(statistics.median(edges.values()) / 1e3, 1)
-                skew_r0_us = {meta[lid]["name"]: round(sk.get(0, 0.0) / 1e3, 1) for lid, sk in skbl.items()}
-                lid32 = next((l for l, m in meta.items() if m["layer_kind"] == LAYER_32P), None)
-                if lid32 is not None:
-                    sm = _server_matrix(ebl[lid32], srvs)
-                    smat_us = {f"{s[:8]}->{d[:8]}": round(v / 1e3, 1) for (s, d), v in sorted(sm.items())}
-        ra = subprocess.run(["bash", "-c", f"export PATH={shlex.quote(py_dir)}:$PATH; tilexr-straggler analyze-hccl --minimum-ns 1000000 --marker-noise-ns 10000 {shlex.quote(str(sd))}"], capture_output=True, text=True, timeout=180)
-        ao = (ra.stdout or "").replace("\r", "")
-        aidx = ao.find("{")
-        hccl_sum = {}
-        if ra.returncode == 0 and aidx >= 0:
-            hj = json.loads(ao[aidx:])
-            hccl_sum = {"status": hj.get("status")}
-            if isinstance(hj.get("families"), list) and hj["families"]:
-                hccl_sum["top_family"] = hj["families"][0]
-            if isinstance(hj.get("summary"), dict):
-                hccl_sum["summary"] = hj["summary"]
-        out.append({"seg": sd.name, "steps": sj.get("steps"), "n_lsums": len(lsums), "analyze_link": al, "layer_med_us": layer_med_us, "skew_r0_us": skew_r0_us, "smat_32p_us": smat_us, "analyze_hccl": hccl_sum})
-    return out
+def _analyze_segs_on(host_ip: str, my_ip: str, cap_dir: Path, py_bin: str):
+    code = (
+        "import json, shlex, statistics, subprocess, sys\nfrom pathlib import Path\n"
+        "from tilexr_straggler.link_analysis import _layer_edges_and_skew, _server_matrix\n"
+        "from tilexr_straggler.link_topology import LAYER_32P\n"
+        "cap_dir, py_bin = Path(sys.argv[1]), sys.argv[2]\n"
+        "py_dir = str(Path(py_bin).parent)\n"
+        "sroot = cap_dir / 'segments'\n"
+        "ident = next((p for p in sorted(sroot.iterdir()) if p.is_dir()), None) if sroot.is_dir() else None\n"
+        "out = []\n"
+        "if ident is not None:\n"
+        "  for sd in sorted(p for p in ident.iterdir() if p.is_dir() and (p / 'segment.json').is_file()):\n"
+        "    sj = json.loads((sd / 'segment.json').read_text(encoding='utf-8'))\n"
+        "    lsums = sorted(sd.glob('host_*.link_summary.json'))\n"
+        "    al = smat_us = skew_r0_us = None; layer_med_us = {}\n"
+        "    if lsums:\n"
+        "      r = subprocess.run(['bash','-c',f'export PATH={shlex.quote(py_dir)}:$PATH; tilexr-straggler analyze-link {shlex.quote(str(sd))}'],capture_output=True,text=True,timeout=60)\n"
+        "      so = (r.stdout or '').replace('\\r',''); idx = so.find('{')\n"
+        "      if r.returncode == 0 and idx >= 0:\n"
+        "        pj = json.loads(so[idx:]); d0 = (pj.get('domains') or [{}])[0]; an = d0.get('analysis') or {}\n"
+        "        al = {'status':pj.get('status'),'healthy':pj.get('healthy'),'fault_class':an.get('fault_class'),'suspects':an.get('suspects'),'evidence':an.get('evidence')}\n"
+        "      reps, srvs = [], None\n"
+        "      for f in lsums:\n"
+        "        d = json.loads(f.read_text(encoding='utf-8'))\n"
+        "        if srvs is None: srvs = d.get('server_of_domain_rank')\n"
+        "        reps.extend(d.get('ranks') or [])\n"
+        "      if srvs:\n"
+        "        meta, ebl, skbl = _layer_edges_and_skew(reps)\n"
+        "        for lid, edges in ebl.items(): layer_med_us[meta[lid]['name']] = round(statistics.median(edges.values()) / 1e3, 1)\n"
+        "        skew_r0_us = {meta[lid]['name']: round(sk.get(0, 0.0) / 1e3, 1) for lid, sk in skbl.items()}\n"
+        "        lid32 = next((l for l, m in meta.items() if m['layer_kind'] == LAYER_32P), None)\n"
+        "        if lid32 is not None:\n"
+        "          sm = _server_matrix(ebl[lid32], srvs)\n"
+        "          smat_us = {f'{s[:8]}->{d[:8]}': round(v / 1e3, 1) for (s, d), v in sorted(sm.items())}\n"
+        "    ra = subprocess.run(['bash','-c',f'export PATH={shlex.quote(py_dir)}:$PATH; tilexr-straggler analyze-hccl --minimum-ns 1000000 --marker-noise-ns 10000 {shlex.quote(str(sd))}'],capture_output=True,text=True,timeout=180)\n"
+        "    ao = (ra.stdout or '').replace('\\r',''); aidx = ao.find('{'); hs = {}\n"
+        "    if ra.returncode == 0 and aidx >= 0:\n"
+        "      hj = json.loads(ao[aidx:]); hs = {'status': hj.get('status')}\n"
+        "      if isinstance(hj.get('families'), list) and hj['families']: hs['top_family'] = hj['families'][0]\n"
+        "      if isinstance(hj.get('summary'), dict): hs['summary'] = hj['summary']\n"
+        "    out.append({'seg': sd.name, 'steps': sj.get('steps'), 'n_lsums': len(lsums), 'analyze_link': al, 'layer_med_us': layer_med_us, 'skew_r0_us': skew_r0_us, 'smat_32p_us': smat_us, 'analyze_hccl': hs})\n"
+        "print('BA'); print(json.dumps(out)); print('EA')\n"
+    )
+    av = [py_bin, "-B", "-", str(cap_dir), py_bin] if host_ip == my_ip else _ssh(host_ip, f"{shlex.quote(py_bin)} -B - {shlex.quote(str(cap_dir))} {shlex.quote(py_bin)}")
+    r = subprocess.run(av, input=code, capture_output=True, text=True, timeout=300)
+    so = (r.stdout or "").replace("\r", "")
+    if "BA\n" in so and "\nEA" in so:
+        return json.loads(so.split("BA\n", 1)[1].split("\nEA", 1)[0].strip())
+    return [{"err": "analyze_failed", "rc": r.returncode}]
 
 
 def main():
@@ -273,7 +272,7 @@ def main():
     log_dir.mkdir(parents=True, exist_ok=True)
     meta_dir.mkdir(parents=True, exist_ok=True)
 
-    idxs = [0, 1, 2, 3]
+    idxs = list(rcfg.get("worker_indices", [0, 1, 2, 3]))
     vc = [h.strip() for h in os.environ.get("VC_WORKER_HOSTS", "").split(",") if h.strip()]
     my_ip = _local_ip()
     worker_ips = [my_ip if i == 0 else subprocess.run(_ssh(vc[i], "ip -4 -o addr show eth0"), capture_output=True, text=True, timeout=15).stdout.split()[3].split("/")[0] for i in idxs]
@@ -375,7 +374,7 @@ def main():
         node_rcs = dict(ex.map(launch_pg, list(enumerate(worker_ips))))
     wall_s = round(time.monotonic() - t0, 2)
     time.sleep(2.5)
-    segs = _analyze_segs(cap_dir, py_bin) if all(v == 0 for v in node_rcs.values()) else []
+    segs = _analyze_segs_on(worker_ips[0], my_ip, cap_dir, py_bin) if all(v == 0 for v in node_rcs.values()) else []
     it_ms = _parse_times(log_dir)
     mp = meta_dir / "exp2_r0.json"
     rm = json.loads(mp.read_text(encoding="utf-8")) if mp.is_file() else None

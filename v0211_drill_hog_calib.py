@@ -204,6 +204,7 @@ def _run_pair(py_bin, ips, buf_mb, sleep_ms, dur_s, tmp_root: str):
 
     def launch(role):
         ip = w0_ip if role == 0 else w1_ip
+        my_ip = subprocess.run(["ip", "-4", "-o", "addr", "show", "eth0"], capture_output=True, text=True).stdout.split()[3].split("/")[0]
         procs_sh = []
         for lr in range(8):
             lf = f"{tmp_root}/hog_r{role}_d{lr}.log"
@@ -227,7 +228,7 @@ def _run_pair(py_bin, ips, buf_mb, sleep_ms, dur_s, tmp_root: str):
             f"cat {shlex.quote(tmp_root + '/hog_r0_d0.log')} 2>/dev/null | grep HOGSTAT || true" if role == 0 else "true",
             "exit $rc",
         ]
-        av = ["bash", "-s"] if role == 0 else _ssh(ip, "bash -s")
+        av = ["bash", "-s"] if ip == my_ip else _ssh(ip, "bash -s")
         p = subprocess.Popen(av, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True)
         p.stdin.write("\n".join(lines) + "\n")
         p.stdin.close()
@@ -258,10 +259,20 @@ def main():
     rcfg = json.loads(sys.argv[1])
     vc = [h.strip() for h in os.environ.get("VC_WORKER_HOSTS", "").split(",") if h.strip()]
     my_ip = subprocess.run(["ip", "-4", "-o", "addr", "show", "eth0"], capture_output=True, text=True).stdout.split()[3].split("/")[0]
-    ips = [my_ip if i == 0 else subprocess.run(_ssh(vc[i], "ip -4 -o addr show eth0"), capture_output=True, text=True, timeout=15).stdout.split()[3].split("/")[0] for i in (0, 1, 2, 3)]
+    idxs = list(rcfg.get("worker_indices", [0, 1, 2, 3]))
+    rt = json.loads(Path("/user/config/jobstart_hccl.json").read_bytes())
+    topo_info = {}
+    for d in rt.get("rank_list", []):
+        rid = int(str(d["rank_id"]))
+        ni = rid // 8
+        if rid % 8 == 0:
+            l1 = next((str(lv.get("net_instance_id", ""))[:8] for lv in d.get("level_list", []) if lv.get("net_layer") == 1), "")
+            l2 = next((str(lv.get("net_instance_id", ""))[:8] for lv in d.get("level_list", []) if lv.get("net_layer") == 2), "")
+            topo_info[str(ni)] = {"l1": l1, "l2": l2}
+    ips = [my_ip if i == 0 else subprocess.run(_ssh(vc[i], "ip -4 -o addr show eth0"), capture_output=True, text=True, timeout=15).stdout.split()[3].split("/")[0] for i in idxs]
     pre = _idle(ips)
     if not all(v.get("ok") and v.get("idle") == 8 and not v.get("leftover") for v in pre.values()):
-        print("BCAL"); print(json.dumps({"aborted": "not_idle", "pre": pre})); print("ECAL"); return
+        print("BCAL"); print(json.dumps({"aborted": "not_idle", "idxs": idxs, "pre": pre})); print("ECAL"); return
 
     tmp_root = rcfg["local_tmp_root"]
     py_bin = rcfg["python_bin"]
@@ -276,7 +287,7 @@ def main():
         x["pct_of_peak"] = round(100.0 * g / peak, 1) if (g is not None and peak > 0) else None
 
     post = _idle(ips)
-    print("BCAL"); print(json.dumps({"pre": pre, "peak_per_card_gbps": peak, "runs": runs, "post": post})); print("ECAL")
+    print("BCAL"); print(json.dumps({"idxs": idxs, "topo_selected": {str(i): topo_info.get(str(i)) for i in idxs}, "pre": pre, "peak_per_card_gbps": peak, "runs": runs, "post": post})); print("ECAL")
 
 
 if __name__ == "__main__":

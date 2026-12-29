@@ -68,6 +68,7 @@ buf_mb = int(sys.argv[5])
 sleep_ms = float(sys.argv[6])
 dur_s = float(sys.argv[7])
 ctl_port = int(sys.argv[8])
+ctl_host = sys.argv[9]
 
 torch.npu.set_device(local_rank)
 world_size = 16
@@ -96,7 +97,7 @@ if rank == 0:
 def poll_mode(cur_mode):
     if rank == 0:
         try:
-            with socket.create_connection(("localhost", ctl_port), timeout=0.5) as s:
+            with socket.create_connection((ctl_host, ctl_port), timeout=0.5) as s:
                 data = s.recv(16).decode("ascii", "ignore").strip()
                 if data in ("IDLE", "RUN", "STOP"):
                     cur_mode = data
@@ -144,13 +145,14 @@ import tilexr_straggler as _txr_pkg
 import tilexr_straggler.training as _txr_tr
 import tilexr_straggler.segments as _txr_sg
 
+_TXR_CTL_HOST = _txr_os.environ["TXR_HOG_CTL_HOST"]
 _TXR_CTL_PORT = int(_txr_os.environ["TXR_HOG_CTL_PORT"])
 _TXR_META_DIR = _txr_Path(_txr_os.environ["TXR_E1_META_DIR"])
 _TXR_EVTS = []
 
 def _txr_send_ctl(cmd):
     try:
-        with _txr_sock.create_connection(("localhost", _TXR_CTL_PORT), timeout=1.0) as s:
+        with _txr_sock.create_connection((_TXR_CTL_HOST, _TXR_CTL_PORT), timeout=1.0) as s:
             s.sendall((cmd + "\n").encode("ascii"))
     except Exception as exc:
         _TXR_EVTS.append({"err": repr(exc)[:100], "cmd": cmd})
@@ -289,64 +291,63 @@ def _parse_times_losses(log_dir: Path):
     return {}
 
 
-def _analyze_segs(cap_dir: Path, py_bin: str):
-    from tilexr_straggler.link_analysis import _layer_edges_and_skew, _server_matrix
-    from tilexr_straggler.link_topology import LAYER_32P
-    py_dir = str(Path(py_bin).parent)
-    sroot = cap_dir / "segments"
-    if not sroot.is_dir():
-        return []
-    ident = next((p for p in sorted(sroot.iterdir()) if p.is_dir()), None)
-    if ident is None:
-        return []
-    out = []
-    for sd in sorted(p for p in ident.iterdir() if p.is_dir() and (p / "segment.json").is_file()):
-        sj = json.loads((sd / "segment.json").read_text(encoding="utf-8"))
-        lsums = sorted(sd.glob("host_*.link_summary.json"))
-        al = None
-        smat_us = None
-        if lsums:
-            r = subprocess.run(["bash", "-c", f"export PATH={shlex.quote(py_dir)}:$PATH; tilexr-straggler analyze-link {shlex.quote(str(sd))}"], capture_output=True, text=True, timeout=60)
-            so = (r.stdout or "").replace("\r", "")
-            idx = so.find("{")
-            if r.returncode == 0 and idx >= 0:
-                pj = json.loads(so[idx:])
-                d0 = (pj.get("domains") or [{}])[0]
-                an = d0.get("analysis") or {}
-                al = {"status": pj.get("status"), "healthy": pj.get("healthy"), "fault_class": an.get("fault_class"), "suspects": an.get("suspects"), "direction": an.get("direction"), "evidence": an.get("evidence")}
-            reps, srvs = [], None
-            for f in lsums:
-                d = json.loads(f.read_text(encoding="utf-8"))
-                if srvs is None:
-                    srvs = d.get("server_of_domain_rank")
-                reps.extend(d.get("ranks") or [])
-            if srvs:
-                meta, ebl, _ = _layer_edges_and_skew(reps)
-                lid32 = next((l for l, m in meta.items() if m["layer_kind"] == LAYER_32P), None)
-                if lid32 is not None:
-                    sm = _server_matrix(ebl[lid32], srvs)
-                    smat_us = {f"{s[:8]}->{d[:8]}": round(v / 1e3, 1) for (s, d), v in sorted(sm.items())}
-        ra = subprocess.run(["bash", "-c", f"export PATH={shlex.quote(py_dir)}:$PATH; tilexr-straggler analyze-hccl --minimum-ns 1000000 --marker-noise-ns 10000 {shlex.quote(str(sd))}"], capture_output=True, text=True, timeout=180)
-        ao = (ra.stdout or "").replace("\r", "")
-        aidx = ao.find("{")
-        hccl_sum = {}
-        if ra.returncode == 0 and aidx >= 0:
-            hj = json.loads(ao[aidx:])
-            hccl_sum = {"status": hj.get("status"), "top_slow_steps": hj.get("slowest_steps", hj.get("top_slowest", []))[:3] if isinstance(hj.get("slowest_steps", hj.get("top_slowest")), list) else None, "summary_keys": sorted(hj.keys())[:10]}
-            if isinstance(hj.get("families"), list) and hj["families"]:
-                hccl_sum["top_family"] = hj["families"][0]
-        out.append({"seg": sd.name, "steps": sj.get("steps"), "n_lsums": len(lsums), "analyze_link": al, "smat_32p_us": smat_us, "analyze_hccl": hccl_sum})
-    return out
+def _analyze_segs_on(host_ip: str, my_ip: str, cap_dir: Path, py_bin: str):
+    code = (
+        "import json, shlex, subprocess, sys\nfrom pathlib import Path\n"
+        "from tilexr_straggler.link_analysis import _layer_edges_and_skew, _server_matrix\n"
+        "from tilexr_straggler.link_topology import LAYER_32P\n"
+        "cap_dir, py_bin = Path(sys.argv[1]), sys.argv[2]\n"
+        "py_dir = str(Path(py_bin).parent)\n"
+        "sroot = cap_dir / 'segments'\n"
+        "ident = next((p for p in sorted(sroot.iterdir()) if p.is_dir()), None) if sroot.is_dir() else None\n"
+        "out = []\n"
+        "if ident is not None:\n"
+        "  for sd in sorted(p for p in ident.iterdir() if p.is_dir() and (p / 'segment.json').is_file()):\n"
+        "    sj = json.loads((sd / 'segment.json').read_text(encoding='utf-8'))\n"
+        "    lsums = sorted(sd.glob('host_*.link_summary.json'))\n"
+        "    al = smat_us = None\n"
+        "    if lsums:\n"
+        "      r = subprocess.run(['bash','-c',f'export PATH={shlex.quote(py_dir)}:$PATH; tilexr-straggler analyze-link {shlex.quote(str(sd))}'],capture_output=True,text=True,timeout=60)\n"
+        "      so = (r.stdout or '').replace('\\r',''); idx = so.find('{')\n"
+        "      if r.returncode == 0 and idx >= 0:\n"
+        "        pj = json.loads(so[idx:]); d0 = (pj.get('domains') or [{}])[0]; an = d0.get('analysis') or {}\n"
+        "        al = {'status':pj.get('status'),'healthy':pj.get('healthy'),'fault_class':an.get('fault_class'),'suspects':an.get('suspects'),'direction':an.get('direction'),'evidence':an.get('evidence')}\n"
+        "      reps, srvs = [], None\n"
+        "      for f in lsums:\n"
+        "        d = json.loads(f.read_text(encoding='utf-8'))\n"
+        "        if srvs is None: srvs = d.get('server_of_domain_rank')\n"
+        "        reps.extend(d.get('ranks') or [])\n"
+        "      if srvs:\n"
+        "        meta, ebl, _ = _layer_edges_and_skew(reps)\n"
+        "        lid32 = next((l for l, m in meta.items() if m['layer_kind'] == LAYER_32P), None)\n"
+        "        if lid32 is not None:\n"
+        "          sm = _server_matrix(ebl[lid32], srvs)\n"
+        "          smat_us = {f'{s[:8]}->{d[:8]}': round(v / 1e3, 1) for (s, d), v in sorted(sm.items())}\n"
+        "    ra = subprocess.run(['bash','-c',f'export PATH={shlex.quote(py_dir)}:$PATH; tilexr-straggler analyze-hccl --minimum-ns 1000000 --marker-noise-ns 10000 {shlex.quote(str(sd))}'],capture_output=True,text=True,timeout=180)\n"
+        "    ao = (ra.stdout or '').replace('\\r',''); aidx = ao.find('{'); hs = {}\n"
+        "    if ra.returncode == 0 and aidx >= 0:\n"
+        "      hj = json.loads(ao[aidx:]); hs = {'status': hj.get('status')}\n"
+        "      if isinstance(hj.get('families'), list) and hj['families']: hs['top_family'] = hj['families'][0]\n"
+        "      if isinstance(hj.get('summary'), dict): hs['summary'] = hj['summary']\n"
+        "    out.append({'seg': sd.name, 'steps': sj.get('steps'), 'n_lsums': len(lsums), 'analyze_link': al, 'smat_32p_us': smat_us, 'analyze_hccl': hs})\n"
+        "print('BA'); print(json.dumps(out)); print('EA')\n"
+    )
+    av = [py_bin, "-B", "-", str(cap_dir), py_bin] if host_ip == my_ip else _ssh(host_ip, f"{shlex.quote(py_bin)} -B - {shlex.quote(str(cap_dir))} {shlex.quote(py_bin)}")
+    r = subprocess.run(av, input=code, capture_output=True, text=True, timeout=300)
+    so = (r.stdout or "").replace("\r", "")
+    if "BA\n" in so and "\nEA" in so:
+        return json.loads(so.split("BA\n", 1)[1].split("\nEA", 1)[0].strip())
+    return [{"err": "analyze_failed", "rc": r.returncode}]
 
 
 class CtlServer:
-    def __init__(self, port):
+    def __init__(self, port, bind_host="localhost"):
         self.state = "IDLE"
         self.lock = threading.Lock()
         self.stop_evt = threading.Event()
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        self.sock.bind(("localhost", port))
+        self.sock.bind((bind_host, port))
         self.sock.listen(16)
         self.sock.settimeout(0.5)
         self.thr = threading.Thread(target=self._serve, daemon=True)
@@ -407,7 +408,7 @@ def main():
     log_dir.mkdir(parents=True, exist_ok=True)
     meta_dir.mkdir(parents=True, exist_ok=True)
 
-    idxs = [0, 1, 2, 3]
+    idxs = list(rcfg.get("worker_indices", [0, 1, 2, 3]))
     vc = [h.strip() for h in os.environ.get("VC_WORKER_HOSTS", "").split(",") if h.strip()]
     my_ip = _local_ip()
     worker_ips = [my_ip if i == 0 else subprocess.run(_ssh(vc[i], "ip -4 -o addr show eth0"), capture_output=True, text=True, timeout=15).stdout.split()[3].split("/")[0] for i in idxs]
@@ -427,7 +428,8 @@ def main():
     ctl_port = _free_port(31710)
     hog_port = _free_port(31680)
     pangu_port = _free_port(31610)
-    ctl = CtlServer(ctl_port)
+    ctl_host = "localhost" if worker_ips[0] == my_ip else my_ip
+    ctl = CtlServer(ctl_port, bind_host="localhost" if worker_ips[0] == my_ip else "")
     hog_procs = []
     hog_done = {}
     hog_ready = threading.Event()
@@ -439,7 +441,7 @@ def main():
     def _start_hog(role):
         ip = worker_ips[role]
         sc = f"{lt}/txr_hog_exp1.py"
-        cmds = [f"{shlex.quote(py_bin)} -B {shlex.quote(sc)} {role} {lr} {worker_ips[0]} {hog_port} {buf_mb} {sleep_ms} 90 {ctl_port} >{shlex.quote(f'{lt}/hog_e1_r{role}_d{lr}.log')} 2>&1 &" for lr in range(8)]
+        cmds = [f"{shlex.quote(py_bin)} -B {shlex.quote(sc)} {role} {lr} {worker_ips[0]} {hog_port} {buf_mb} {sleep_ms} 90 {ctl_port} {ctl_host} >{shlex.quote(f'{lt}/hog_e1_r{role}_d{lr}.log')} 2>&1 &" for lr in range(8)]
         lines = [
             "set -uo pipefail", f"mkdir -p {shlex.quote(lt)}",
             "source /usr/local/Ascend/cann-9.2.2/set_env.sh >/dev/null 2>&1 || source /usr/local/Ascend/ascend-toolkit/set_env.sh >/dev/null 2>&1 || true",
@@ -450,24 +452,24 @@ def main():
             *cmds,
             "rc=0", "for p in $(jobs -p); do wait $p || rc=$?; done", "exit $rc",
         ]
-        av = ["bash", "-s"] if role == 0 else _ssh(ip, "bash -s")
+        av = ["bash", "-s"] if ip == my_ip else _ssh(ip, "bash -s")
         p = subprocess.Popen(av, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True)
         p.stdin.write("\n".join(lines) + "\n")
         p.stdin.close()
         return p
 
     def _wait_hog_ready(timeout_s=45):
-        lp = Path(f"{lt}/hog_e1_r0_d0.log")
+        code = f"import json; from pathlib import Path; p=Path({(lt + '/hog_e1_r0_d0.log')!r}); print(next((l for l in p.read_text(encoding='utf-8',errors='replace').splitlines() if 'HOGREADY=' in l), '')) if p.is_file() else print('')"
         dl = time.monotonic() + timeout_s
         while time.monotonic() < dl:
-            if lp.is_file():
-                txt = lp.read_text(encoding="utf-8", errors="replace")
-                for ln in txt.splitlines():
-                    if "HOGREADY=" in ln:
-                        hog_ready_info.update(json.loads(ln.split("HOGREADY=", 1)[1].strip()))
-                        hog_ready.set()
-                        return True
-            time.sleep(0.25)
+            av = ["python3", "-B", "-c", code] if worker_ips[0] == my_ip else _ssh(worker_ips[0], f"python3 -B -c {shlex.quote(code)}")
+            r = subprocess.run(av, capture_output=True, text=True, timeout=15)
+            for ln in (r.stdout or "").splitlines():
+                if "HOGREADY=" in ln:
+                    hog_ready_info.update(json.loads(ln.split("HOGREADY=", 1)[1].strip()))
+                    hog_ready.set()
+                    return True
+            time.sleep(0.5)
         return False
 
     try:
@@ -525,6 +527,7 @@ def main():
                 "export HCCL_SOCKET_IFNAME=eth0", "export CUDA_DEVICE_MAX_CONNECTIONS=1",
                 f"cat <<'EOF_TXR_L' > {lpy!r}", lpy_body, "EOF_TXR_L",
                 f"export LD_PRELOAD={plib!r}",
+                f"export TXR_HOG_CTL_HOST={shlex.quote(ctl_host)}",
                 f"export TXR_HOG_CTL_PORT={ctl_port}",
                 f"export TXR_E1_META_DIR={shlex.quote(str(meta_dir))}",
                 "export PYTHONUNBUFFERED=1",
@@ -576,14 +579,16 @@ def main():
                 except OSError:
                     pass
         ctl.close()
-        lp0 = Path(f"{lt}/hog_e1_r0_d0.log")
-        if lp0.is_file():
-            for ln in lp0.read_text(encoding="utf-8", errors="replace").splitlines():
-                if "HOGDONE=" in ln:
-                    hog_done = json.loads(ln.split("HOGDONE=", 1)[1].strip())
+        # Forward remote CtlServer TCP traffic when worker_ips[0] is not local worker-0
+        code_hd = f"import pathlib; p=pathlib.Path({(lt + '/hog_e1_r0_d0.log')!r}); print(next((l for l in p.read_text(encoding='utf-8',errors='replace').splitlines() if 'HOGDONE=' in l), '')) if p.is_file() else print('')"
+        av_hd = ["python3", "-B", "-c", code_hd] if worker_ips[0] == my_ip else _ssh(worker_ips[0], f"python3 -B -c {shlex.quote(code_hd)}")
+        r_hd = subprocess.run(av_hd, capture_output=True, text=True, timeout=15)
+        for ln in (r_hd.stdout or "").splitlines():
+            if "HOGDONE=" in ln:
+                hog_done = json.loads(ln.split("HOGDONE=", 1)[1].strip())
 
     time.sleep(2.5)
-    segs = _analyze_segs(cap_dir, py_bin) if all(v == 0 for v in node_rcs.values()) else []
+    segs = _analyze_segs_on(worker_ips[0], my_ip, cap_dir, py_bin) if all(v == 0 for v in node_rcs.values()) else []
     it_ms = _parse_times_losses(log_dir)
     mp = meta_dir / "exp1_r0.json"
     rm = json.loads(mp.read_text(encoding="utf-8")) if mp.is_file() else None
