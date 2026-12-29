@@ -44,7 +44,7 @@ for attempt in 1 2 3 4; do
   for idx in 7 6 5 4 3 2 1; do
     H="${JOB_NAME}-worker-${idx}.${JOB_NAME}"
     d=$(ssh -p 2222 -o BatchMode=yes -o ConnectTimeout=5 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null "root@${H}" \
-        'for d in 7 6 5 4 3 2 1 0; do [ -e "/dev/davinci$d" ] && npu-smi info -t proc-mem -i "$d" 2>&1 | grep -Eq "No process in device|No running processes" && { echo "$d"; exit 0; }; done; exit 1' 2>/dev/null || true)
+        'for d in 7 6 5 4 3 2 1 0; do [ -e "/dev/davinci$d" ] && npu-smi info -t proc-mem -i "$d" 2>&1 | grep -Eq "No process in device|No running processes" && { echo "__IDLE_DEV__=$d"; exit 0; }; done; exit 1' 2>/dev/null | grep -oE '__IDLE_DEV__=[0-7]' | tail -n 1 | cut -d= -f2 || true)
     if [ -n "$d" ]; then
       echo "FOUND_IDLE=${H}:$d"
       exit 0
