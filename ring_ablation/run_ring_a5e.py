@@ -54,7 +54,7 @@ for d in 0 1 2 3 4 5 6 7; do
   fi
 done
 if [ -z "$DEV" ]; then
-  echo "NO_IDLE_NPU_ON_WORKER0" >&2
+  echo "NO_IDLE_NPU_ON_TARGET" >&2
   exit 4
 fi
 
@@ -230,13 +230,26 @@ def main() -> int:
         f"{entry['user']}@{entry['host']}",
     ]
 
-    # 1. Stream src.tgz over stdin into /tmp/megamoe_ring_ablation on worker-0
+    target_host = args.get("target_host")
+    target_port = int(args.get("target_port", 2222))
+
+    # 1. Stream src.tgz over stdin to worker-0 (or hop to target_host via worker-0's internal SSH key!)
     src_tgz = SCRIPT_DIR / "src.tgz"
     if not src_tgz.is_file():
         sys.stderr.write(f"Missing src.tgz at {src_tgz}\n")
         return 2
 
-    unpack_cmd = "set -e; rm -rf /tmp/megamoe_ring_ablation && mkdir -p /tmp/megamoe_ring_ablation && tar -xzf - -C /tmp/megamoe_ring_ablation && echo __UNPACK_OK__"
+    if target_host:
+        hop = f"ssh -p {target_port} -o BatchMode=yes -o ConnectTimeout=10 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null root@{target_host}"
+        unpack_cmd = (
+            f"{hop} 'set -e; rm -rf /tmp/megamoe_ring_ablation && mkdir -p /tmp/megamoe_ring_ablation "
+            f"&& tar -xzf - -C /tmp/megamoe_ring_ablation && echo __UNPACK_OK__'"
+        )
+        run_cmd = f"{hop} 'bash -s'"
+    else:
+        unpack_cmd = "set -e; rm -rf /tmp/megamoe_ring_ablation && mkdir -p /tmp/megamoe_ring_ablation && tar -xzf - -C /tmp/megamoe_ring_ablation && echo __UNPACK_OK__"
+        run_cmd = "bash -s"
+
     with open(src_tgz, "rb") as f_in:
         up = subprocess.run([*base_ssh, unpack_cmd], stdin=f_in, capture_output=True, timeout=120)
     if up.returncode != 0 or b"__UNPACK_OK__" not in up.stdout:
@@ -247,7 +260,7 @@ def main() -> int:
     # 2. Run remote LF bash script via stdin
     script_bytes = REMOTE_SCRIPT.replace("\r\n", "\n").encode("utf-8")
     run_proc = subprocess.run(
-        [*base_ssh, "bash -s"],
+        [*base_ssh, run_cmd],
         input=script_bytes,
         capture_output=True,
         timeout=int(args.get("timeout", 480)),
