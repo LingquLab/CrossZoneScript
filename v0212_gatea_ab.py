@@ -487,11 +487,15 @@ def main():
     vc = [h.strip() for h in os.environ.get("VC_WORKER_HOSTS", "").split(",") if h.strip()]
     my_ip = _local_ip()
     all_ips = [my_ip if i == 0 else subprocess.run(_ssh(vc[i], "ip -4 -o addr show eth0"), capture_output=True, text=True, timeout=15).stdout.split()[3].split("/")[0] for i in range(len(vc))]
-    pre = _idle_and_tmp(all_ips)
-    if not all(v.get("ok") and v.get("idle") == 8 and not v.get("left") for v in pre.values()):
-        print("BGA"); print(json.dumps({"aborted": "not_idle", "pre": pre})); print("EGA"); return
+    idxs_32 = list(rcfg.get("idxs_32", [0, 1, 2, 3]))
+    pre_all = _idle_and_tmp(all_ips)
+    target_32_ips = [all_ips[i] for i in idxs_32]
+    pre_32 = {str(k): pre_all[str(i)] for k, i in enumerate(idxs_32)}
+    if not all(v.get("ok") and v.get("idle") == 8 and not v.get("left") for v in pre_32.values()):
+        print("BGA"); print(json.dumps({"aborted": "not_idle_32", "idxs_32": idxs_32, "pre_all": pre_all})); print("EGA"); return
 
-    w_inst = _install_verify(all_ips, py_bin, whl_path)
+    # Install only on idle nodes first (install all 8 only when 64P is requested & idle)
+    w_inst = _install_verify(target_32_ips, py_bin, whl_path)
     if not all(v.get("ok") and v.get("ver") == "0.2.12" and v.get("po_sha12") == rcfg["expected_po_sha12"] for v in w_inst.values()):
         print("BGA"); print(json.dumps({"aborted": "install_verify_fail", "w_inst": w_inst})); print("EGA"); return
 
@@ -499,11 +503,41 @@ def main():
     aexp = [f"export {k}={shlex.quote(os.environ[k])}" for k in ascend_keys if os.environ.get(k)]
     warm_n = int(rcfg.get("warm_n", 3))
     steady_n = int(rcfg.get("steady_n", 15))
-    results = {"w_inst_0": w_inst.get("0"), "scales": {}}
+    results = {"idxs_32": idxs_32, "w_inst_0": w_inst.get("0"), "scales": {}}
 
     for n_ranks in rcfg.get("scales", [32, 64]):
         nn = n_ranks // 8
-        ips = all_ips[:nn]
+        if n_ranks == 32:
+            ips = target_32_ips
+        else:
+            dl = time.monotonic() + int(rcfg.get("wait_all8_s", 120))
+            ok8 = False
+            last8 = {}
+            while time.monotonic() <= dl:
+                last8 = _idle_and_tmp(all_ips)
+                if all(v.get("ok") and v.get("idle") == 8 and not v.get("left") for v in last8.values()):
+                    time.sleep(3.0)
+                    last8 = _idle_and_tmp(all_ips)
+                    if all(v.get("ok") and v.get("idle") == 8 and not v.get("left") for v in last8.values()):
+                        ok8 = True
+                        break
+                time.sleep(5.0)
+            if not ok8:
+                busy_info = {}
+                for k, v in last8.items():
+                    if v.get("idle") != 8:
+                        ii = int(k)
+                        av = ["python3", "-B", "-c", "import subprocess; print('\\n'.join(l for l in subprocess.run(['npu-smi','info'],capture_output=True,text=True).stdout.splitlines() if '|' in l)[-600:])"] if ii == 0 else _ssh(all_ips[ii], "npu-smi info | grep -E 'python|PID|No running' | head -n 6")
+                        rr = subprocess.run(av, capture_output=True, text=True, timeout=15)
+                        busy_info[k] = {"idle": v.get("idle"), "smi": (rr.stdout or "")[-280:]}
+                results["scales"]["64"] = {"skipped": "not_all_8_idle", "busy_info": busy_info, "last8": {k: v.get("idle") for k, v in last8.items()}}
+                break
+            rem_ips = [all_ips[i] for i in range(len(all_ips)) if i not in idxs_32]
+            w_rem = _install_verify(rem_ips, py_bin, whl_path)
+            if not all(v.get("ok") and v.get("ver") == "0.2.12" and v.get("po_sha12") == rcfg["expected_po_sha12"] for v in w_rem.values()):
+                results["scales"]["64"] = {"aborted": "install_verify_fail_rem", "w_rem": w_rem}
+                break
+            ips = all_ips[:nn]
         interleave = 4 if n_ranks == 32 else 5
         sdir = base_dir / f"s{n_ranks}"
         odir = sdir / "out"
