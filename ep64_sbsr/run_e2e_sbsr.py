@@ -349,7 +349,7 @@ def main() -> int:
         "-o", "ServerAliveInterval=20",
         "-o", "ServerAliveCountMax=30",
         "-o", "StrictHostKeyChecking=no",
-        "-o", "UserKnownHostsFile=/dev/null" if sys.platform != "win32" else "NUL",
+        "-o", f"UserKnownHostsFile={'NUL' if sys.platform == 'win32' else '/dev/null'}",
         "-o", "LogLevel=ERROR",
         "-i", str(key_file),
         "-p", str(entry["port"]),
