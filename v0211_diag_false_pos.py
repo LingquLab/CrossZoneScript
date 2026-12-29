@@ -54,39 +54,38 @@ def diag_run(meta_dir: str, pick_step: int):
         if meta[lid]["layer_kind"] == LAYER_32P:
             smat = _server_matrix(edges, plan.server_of_domain_rank)
             sslow, sbase, sall = _slow_edges(smat, slow_ratio=1.35, min_excess_ns=200_000.0, ref_owd_ns=healthy_ref)
-            entry["smat_us"] = {f"{s}->{d}": round(v / 1e3, 1) for (s, d), v in sorted(smat.items())}
+            sv = sorted(smat.values())
+            entry["smat_range_us"] = [round(sv[0]/1e3, 1), round(statistics.median(sv)/1e3, 1), round(sv[-1]/1e3, 1)] if sv else []
             entry["smat_slow_n"] = len(sslow)
             entry["smat_base_us"] = round(sbase / 1e3, 1)
             entry["smat_all_slow"] = sall
             if slow:
-                entry["sample_slow_edges"] = [[s, d, round(v / 1e3, 1)] for s, d, v in sorted(slow, key=lambda x: -x[2])[:6]]
-            # Also check low outliers (< 1500 us)
+                entry["top_slow_us"] = [round(v / 1e3, 1) for _, _, v in sorted(slow, key=lambda x: -x[2])[:3]]
             low = [(s, d, v) for (s, d), v in edges.items() if v < 1500_000.0]
-            entry["low_edge_n_lt1500us"] = len(low)
+            entry["low_lt1500_n"] = len(low)
             if low:
-                entry["sample_low_edges"] = [[s, d, round(v / 1e3, 1)] for s, d, v in sorted(low, key=lambda x: x[2])[:5]]
+                entry["low_sample"] = [[s, d, round(v / 1e3, 1)] for s, d, v in sorted(low, key=lambda x: x[2])[:5]]
         layers_dbg[nm] = entry
     skew_max = {meta[lid]["name"]: round(max(abs(x) for x in sk.values()) / 1e3, 1) for lid, sk in skew_by_layer.items() if sk}
     verdict = analyze_domain_batch(plan, reps)
-    verdict_no_ref_bug_check = analyze_domain_batch(plan, reps, slow_ratio=2.0)
+    verdict_r2 = analyze_domain_batch(plan, reps, slow_ratio=2.0)
     return {
         "step": pick_step,
-        "chassis_set": sorted(set(p["chassis_of_dr"])),
         "healthy_ref_us": round(healthy_ref / 1e3, 1) if healthy_ref else None,
-        "skew_max_abs_us": skew_max,
+        "skew_max_us": skew_max,
         "layers": layers_dbg,
-        "verdict_default": verdict,
-        "verdict_ratio2": verdict_no_ref_bug_check,
+        "v_def": [verdict["healthy"], verdict["fault_class"], verdict["evidence"]],
+        "v_r2": [verdict_r2["healthy"], verdict_r2["fault_class"], verdict_r2["evidence"]],
     }
 
 out = {
-    "l1_step6": diag_run(cfg["l1_meta"], 6),
-    "l2_step6": diag_run(cfg["l2_meta"], 6),
-    "l2_step16": diag_run(cfg["l2_meta"], 16),
+    "l1_s6": diag_run(cfg["l1_meta"], 6),
+    "l2_s6": diag_run(cfg["l2_meta"], 6),
+    "l2_s16": diag_run(cfg["l2_meta"], 16),
     "l1_env0": Path(cfg["l1_env0"]).read_text().splitlines() if Path(cfg["l1_env0"]).is_file() else [],
     "l2_env0": Path(cfg["l2_env0"]).read_text().splitlines() if Path(cfg["l2_env0"]).is_file() else [],
 }
-print("BD"); print(json.dumps(out)); print("ED")
+print("BD"); print(json.dumps(out, separators=(",", ":"))); print("ED")
 '''
 
 
