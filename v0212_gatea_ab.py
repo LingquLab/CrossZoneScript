@@ -95,7 +95,7 @@ uid = TileXRUniqueId()
 if rank == 0:
     rc_uid = lib_comm.TileXRGetUniqueIdFromAddress(master_ip.encode("ascii"), uid_port, ct.byref(uid))
     assert rc_uid == 0, f"uid rc={rc_uid}"
-obj = [bytes(uid.internal) if rank == 0 else b""]
+obj = [ct.string_at(uid.internal, 128) if rank == 0 else b""]
 dist.broadcast_object_list(obj, src=0)
 ct.memmove(uid.internal, obj[0], 128)
 
@@ -250,7 +250,7 @@ u_after = used_mib()
 rc_w = 0
 for _ in range(warm_n):
     dist.barrier()
-    _, res = bk.run_batch([layer], local_offset_cycles=0, stream_ptr=stream_ptr)
+    res, _ = bk.run_batch([layer], local_offset_cycles=0, stream_ptr=stream_ptr)
     if res["status_code"] != 0:
         rc_w = res["status_code"]
         break
@@ -266,7 +266,7 @@ if rc_w == 0:
     for _ in range(steady_n):
         dist.barrier()
         t0 = time.perf_counter_ns()
-        recs, res = bk.run_batch([layer], local_offset_cycles=0, stream_ptr=stream_ptr)
+        res, recs = bk.run_batch([layer], local_offset_cycles=0, stream_ptr=stream_ptr)
         t1 = time.perf_counter_ns()
         if res["status_code"] != 0:
             rc_run = res["status_code"]
