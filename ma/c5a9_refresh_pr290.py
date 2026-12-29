@@ -213,7 +213,7 @@ env_extra = NCFG["env_extra"]
 shared_log_dir = NCFG["shared_log_dir"]
 
 env_dump = subprocess.check_output(
-    ["bash", "-lc", "source /usr/local/Ascend/cann-9.2.2/set_env.sh >/dev/null 2>&1 && env -0"],
+    ["bash", "-c", "source /usr/local/Ascend/cann-9.2.2/set_env.sh >/dev/null 2>&1 && env -0"],
     timeout=30,
 ).decode("utf-8", errors="replace")
 base_env = {}
@@ -232,7 +232,7 @@ base_env["TILEXR_UDMA_SHARED_QP_COUNT"] = "39"
 for k, v in env_extra.items():
     base_env[k] = str(v)
 
-subprocess.run(["bash", "-lc", "ls '" + install_dir + "/bin/a5_clock_multi' '" + install_dir + "/lib' >/dev/null"], check=True)
+subprocess.run(["bash", "-c", "ls '" + install_dir + "/bin/a5_clock_multi' '" + install_dir + "/lib' >/dev/null"], check=True)
 case_log_dir = os.path.join(local_tmp, "runtime_logs", "c5a9_" + case_name)
 if os.path.exists(case_log_dir):
     shutil.rmtree(case_log_dir)
@@ -259,7 +259,7 @@ for r_local in range(8):
     ]
     procs.append(subprocess.Popen(cmd, env=base_env, stdout=fh, stderr=subprocess.STDOUT))
 
-deadline = time.monotonic() + 150.0
+deadline = time.monotonic() + 110.0
 timed_out = False
 while True:
     alive = [p for p in procs if p.poll() is None]
@@ -424,7 +424,11 @@ if ka_workers:
         }, ensure_ascii=False))
         raise SystemExit(0)
 
-rank0_ip = subprocess.check_output(["bash", "-lc", "hostname -I | awk '{print $1}'"], text=True, timeout=15).strip()
+ip_tokens = subprocess.check_output(["hostname", "-I"], text=True, timeout=15).strip().split()
+rank0_ip = next((t for t in ip_tokens if re.match(r"^\d+\.\d+\.\d+\.\d+$", t)), "")
+if not rank0_ip:
+    print("__MA_JSON__" + json.dumps({"ok": False, "error": "invalid_rank0_ip", "raw": ip_tokens[:4]}, ensure_ascii=False))
+    raise SystemExit(0)
 
 def run_case(idx, spec):
     name = spec["name"]
@@ -451,17 +455,20 @@ def run_case(idx, spec):
             "shared_log_dir": shared_log_dir,
         }
         py_src = "import json\nNCFG = json.loads(" + json.dumps(json.dumps(ncfg)) + ")\n" + node_launcher_py
-        if widx == 0:
-            p = subprocess.run(["python3", "-"], input=py_src, capture_output=True, text=True, timeout=165)
-        else:
-            host = job_name + "-worker-" + str(widx) + "." + job_name
-            p = subprocess.run(
-                ["ssh", "-p", "2222", "-o", "BatchMode=yes", "-o", "ConnectTimeout=6",
-                 "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null",
-                 "root@" + host, "python3 -"],
-                input=py_src, capture_output=True, text=True, timeout=165,
-            )
-        return widx, p.returncode, (p.stderr or "")[-200:]
+        try:
+            if widx == 0:
+                p = subprocess.run(["python3", "-"], input=py_src, capture_output=True, text=True, timeout=165)
+            else:
+                host = job_name + "-worker-" + str(widx) + "." + job_name
+                p = subprocess.run(
+                    ["ssh", "-p", "2222", "-o", "BatchMode=yes", "-o", "ConnectTimeout=6",
+                     "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null",
+                     "root@" + host, "python3 -"],
+                    input=py_src, capture_output=True, text=True, timeout=165,
+                )
+            return widx, p.returncode, (p.stderr or "")[-200:]
+        except subprocess.TimeoutExpired:
+            return widx, -124, "launch_timeout"
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=len(wlist)) as ex:
         node_res = list(ex.map(launch_node, list(enumerate(wlist))))
