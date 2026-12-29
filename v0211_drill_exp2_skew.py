@@ -81,7 +81,8 @@ _txr_pkg.training_session = _wrap_ts
 _orig_osb = _txr_pg.ProbeStepGate.on_step_begin
 def _wrap_osb(self, step):
     rv = _orig_osb(self, step)
-    if getattr(getattr(self, "_window", None), "rank", None) == 0 and 6 <= int(step) <= 10:
+    w = getattr(self, "window", None) or getattr(self, "_window", None)
+    if getattr(w, "rank", None) == 0 and 6 <= int(step) <= 10:
         _txr_time.sleep(0.020)
         _TXR_INJ.append({"kind": "2a_train_step", "step": int(step), "sleep_ms": 20.0})
     return rv
@@ -401,6 +402,13 @@ def main():
         "wrapper_r0": rm, "segs": segs, "cap_dir": str(cap_dir), "post_idle": post,
     }
     (base_dir / "exp2_summary.json").write_text(json.dumps(out, indent=1), encoding="utf-8")
+    for s in out.get("segs", []):
+        hc = s.get("analyze_hccl") or {}
+        if isinstance(hc.get("summary"), dict):
+            hc["summary"] = {"n_keys": len(hc["summary"])}
+        if isinstance(hc.get("top_family"), dict):
+            tf = hc["top_family"]
+            hc["top_family"] = {k: tf[k] for k in ("family", "count", "max_gap_ns", "median_gap_ns", "rank", "op", "p95_ns", "max_ns", "median_ns", "step") if k in tf}
     print("BE2"); print(json.dumps(out)); print("EE2")
 
 
