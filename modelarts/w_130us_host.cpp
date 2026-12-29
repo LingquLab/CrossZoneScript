@@ -277,7 +277,7 @@ int main(int argc, char** argv) {
     aclrtEvent ev0 = nullptr, ev1 = nullptr;
     ACL_CHECK(aclrtCreateEvent(&ev0));
     ACL_CHECK(aclrtCreateEvent(&ev1));
-    std::vector<double> dev_us, acl_us_v, wmin_v, wmax_v, w0_v, exp_mean_v, exp_max_v, fr_v, lr_v, tail_v;
+    std::vector<double> dev_us, acl_us_v, wmin_v, wmax_v, w0_v, w_peer_max_v, w0_exp_v, w0_bdiff_v, exp_mean_v, exp_max_v, fr_v, lr_v, tail_v;
     std::vector<WorkerTimingSlot> timing(workers);
 
     for (uint32_t i = 0u; i < warmup + iters; ++i) {
@@ -310,7 +310,7 @@ int main(int argc, char** argv) {
         acl_us_v.push_back(static_cast<double>(ms) * 1000.0);
 
         uint64_t bmin = timing[0].begin_cycle, emax = timing[0].end_cycle;
-        double dmin = 1e30, dmax = 0.0, esum = 0.0, emax_u = 0.0;
+        double dmin = 1e30, dmax = 0.0, pmax = 0.0, esum = 0.0, emax_u = 0.0;
         for (uint32_t w = 0u; w < workers; ++w) {
             const auto& t = timing[w];
             REQUIRE(t.begin_cycle > 0u && t.end_cycle >= t.begin_cycle);
@@ -319,6 +319,7 @@ int main(int argc, char** argv) {
             const double dur = static_cast<double>(t.end_cycle - t.begin_cycle) / 1000.0;
             dmin = std::min(dmin, dur);
             dmax = std::max(dmax, dur);
+            if (w > 0u) pmax = std::max(pmax, dur);
             const double ex = static_cast<double>(t.reserved[0]) / 1000.0;
             esum += ex;
             emax_u = std::max(emax_u, ex);
@@ -327,6 +328,9 @@ int main(int argc, char** argv) {
         wmin_v.push_back(dmin);
         wmax_v.push_back(dmax);
         w0_v.push_back(static_cast<double>(timing[0].end_cycle - timing[0].begin_cycle) / 1000.0);
+        w_peer_max_v.push_back(workers > 1u ? pmax : 0.0);
+        w0_exp_v.push_back(static_cast<double>(timing[0].reserved[0]) / 1000.0);
+        w0_bdiff_v.push_back(static_cast<double>(timing[0].begin_cycle - bmin) / 1000.0);
         exp_mean_v.push_back(esum / static_cast<double>(workers));
         exp_max_v.push_back(emax_u);
         fr_v.push_back(timing[0].reserved[1] >= bmin ? static_cast<double>(timing[0].reserved[1] - bmin) / 1000.0 : 0.0);
@@ -341,10 +345,11 @@ int main(int argc, char** argv) {
     };
     std::sort(dev_us.begin(), dev_us.end());
     std::printf(
-        "W130_BENCH label=%s workers=%u mode=%s opt=%u dev_mean=%.2f dev_p50=%.2f dev_min=%.2f dev_max=%.2f dev_p95=%.2f acl_mean=%.2f w_min=%.2f w_max=%.2f w0=%.2f exp_mean=%.2f exp_max=%.2f first_rdy=%.2f last_rdy=%.2f wend_tail=%.2f verify=PASS\n",
+        "W130_BENCH label=%s workers=%u mode=%s opt=%u dev_mean=%.2f dev_p50=%.2f dev_min=%.2f dev_max=%.2f dev_p95=%.2f acl_mean=%.2f w_min=%.2f w_max=%.2f w0=%.2f w_peer_max=%.2f w0_exp=%.2f w0_bdiff=%.2f exp_mean=%.2f exp_max=%.2f first_rdy=%.2f last_rdy=%.2f wend_tail=%.2f verify=PASS\n",
         label.c_str(), workers, mode.c_str(), reserved_opt,
         mean_of(dev_us), percentile(dev_us, 0.5), dev_us.front(), dev_us.back(), percentile(dev_us, 0.95),
         mean_of(acl_us_v), mean_of(wmin_v), mean_of(wmax_v), mean_of(w0_v),
+        mean_of(w_peer_max_v), mean_of(w0_exp_v), mean_of(w0_bdiff_v),
         mean_of(exp_mean_v), mean_of(exp_max_v), mean_of(fr_v), mean_of(lr_v), mean_of(tail_v));
 
     ACL_CHECK(aclrtDestroyEvent(ev1));

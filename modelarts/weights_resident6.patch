@@ -25,7 +25,7 @@ index 90041ee..b74ce08 100644
      uint64_t ws_base, const RegionEntry& w_priv, uint32_t pool_size, uint32_t worker_id
  ) {
 diff --git a/deep_gemm/include/deep_gemm/megamoe_pooled/weights/engine.hpp b/deep_gemm/include/deep_gemm/megamoe_pooled/weights/engine.hpp
-index e13bffa..00a964a 100644
+index e13bffa..2e22501 100644
 --- a/deep_gemm/include/deep_gemm/megamoe_pooled/weights/engine.hpp
 +++ b/deep_gemm/include/deep_gemm/megamoe_pooled/weights/engine.hpp
 @@ -1,11 +1,14 @@
@@ -87,7 +87,16 @@ index e13bffa..00a964a 100644
  template <typename MemOps>
  __aicore__ inline void publish_weights_error(
      const WeightsPlan& plan, ErrorCode code, ObjectKind obj_kind,
-@@ -204,6 +229,13 @@ __aicore__ inline bool validate_plan_on_device(
+@@ -87,6 +112,8 @@ __aicore__ inline void record_worker_error(
+     auto* coord = coordinator_slot_ptr(plan.workspace_base, plan.w_private);
+     MemOps::store32(&coord->reserved[0], plan.epoch);
+     MemOps::barrier_ddr();
++    MemOps::store32(&coord->stop_epoch, plan.epoch);
++    MemOps::barrier_ddr();
+ }
+ 
+ template <typename MemOps>
+@@ -204,6 +231,13 @@ __aicore__ inline bool validate_plan_on_device(
          out_observed = static_cast<uint32_t>(plan.w_private.bytes);
          return false;
      }
@@ -101,7 +110,7 @@ index e13bffa..00a964a 100644
      if (plan.local_experts > 0u) {
          if (plan.w4_l1 == 0u || plan.w4_l2 == 0u ||
              plan.hidden == 0u || plan.hidden % (kBlockN * 2u) != 0u ||
-@@ -277,28 +309,63 @@ __aicore__ inline void run_weights_worker(
+@@ -277,28 +311,61 @@ __aicore__ inline void run_weights_worker(
      }
  
      auto* coord = coordinator_slot_ptr(plan.workspace_base, plan.w_private);
@@ -144,13 +153,11 @@ index e13bffa..00a964a 100644
 +        return MemOps::load32(&coord->stop_epoch) == plan.epoch;
 +    };
 +
-+    auto task_should_stop = [&]() __aicore__ -> bool {
-+        if (MemOps::load32(&coord->stop_epoch) == plan.epoch ||
-+            MemOps::load32(local_stop_sig) == plan.epoch) {
++    auto check_task_stop = [&](uint32_t task) __aicore__ -> bool {
++        if (MemOps::load32(&coord->stop_epoch) == plan.epoch) {
 +            return true;
 +        }
-+        if (local_id < kNumPools &&
-+            MemOps::load32(signal_ptr(plan.workspace_base, plan.abort_slots, local_id)) == plan.epoch) {
++        if ((task & 3u) == 0u && MemOps::load32(local_stop_sig) == plan.epoch) {
 +            MemOps::store32(&coord->stop_epoch, plan.epoch);
 +            MemOps::barrier_ddr();
 +            return true;
@@ -173,7 +180,7 @@ index e13bffa..00a964a 100644
      };
  
      auto effective_k32_range = [&](uint32_t K, uint32_t expert, uint32_t layer) __aicore__ -> K32Range {
-@@ -314,143 +381,217 @@ __aicore__ inline void run_weights_worker(
+@@ -314,143 +381,214 @@ __aicore__ inline void run_weights_worker(
                  eff_workers = pool_size / 2u;
              }
          }
@@ -201,14 +208,15 @@ index e13bffa..00a964a 100644
 -            if (forward_worker_errors_fast<MemOps>(plan, pool_size, coord, abort_scan)) {
 +    auto pump_ready = [&](uint32_t limit) __aicore__ {
 +        if (local_id != 0u || failed || next_ready >= limit) return;
-+        bool published_any = false;
 +        while (next_ready < limit) {
 +            if (pool_size > 1u) {
 +                auto* comp_sig = task_complete_slot_ptr(plan.workspace_base, plan.w_private, pool_size, next_ready);
 +                if (MemOps::load32(comp_sig) != pool_size) break;
 +            }
-+            if (MemOps::load32(local_stop_sig) == plan.epoch ||
-+                MemOps::load32(&coord->stop_epoch) == plan.epoch) {
++            if (MemOps::load32(&coord->stop_epoch) == plan.epoch) {
++                if (MemOps::load32(&coord->reserved[0]) == plan.epoch) {
++                    static_cast<void>(forward_worker_errors<MemOps>(plan, pool_size));
++                }
                  failed = true;
 -                break;
 +                return;
@@ -230,24 +238,23 @@ index e13bffa..00a964a 100644
 -                const uint32_t rem = idx - (group << 2u);
 -                best_layer = (rem < g_size) ? 0u : 1u;
 -                best_expert = g_base + (rem < g_size ? rem : (rem - g_size));
-+            if (MemOps::load32(&coord->reserved[0]) == plan.epoch) {
-+                static_cast<void>(forward_worker_errors<MemOps>(plan, pool_size));
-+                failed = true;
-+                return;
-+            }
 +            uint32_t rl = 0u, re = 0u;
 +            decode_task(next_ready, rl, re);
 +            auto* ready_sig = signal_ptr(plan.workspace_base, plan.layer_ready_region(rl), re);
 +            const uint64_t t_pub0 = (my_wt != nullptr) ? MemOps::now_cycle() : 0u;
 +            MemOps::barrier_ddr();
 +            MemOps::store32(ready_sig, 1u);
-+            if (my_timing != nullptr || my_wt != nullptr) {
++            if (my_wt != nullptr) {
 +                const uint64_t t_rdy = MemOps::now_cycle();
 +                if (first_ready_cycle == 0u) first_ready_cycle = t_rdy;
 +                last_ready_cycle = t_rdy;
 +                record_w_trace(t_pub0, t_rdy > t_pub0 ? t_rdy : (t_pub0 + 100u),
 +                               rl == 0u ? WeightsTraceKind::kW1ReadyPub : WeightsTraceKind::kW2ReadyPub,
 +                               re, re, rl);
++            } else if (my_timing != nullptr && (first_ready_cycle == 0u || next_ready + 1u == total_tasks)) {
++                const uint64_t t_rdy = MemOps::now_cycle();
++                if (first_ready_cycle == 0u) first_ready_cycle = t_rdy;
++                last_ready_cycle = t_rdy;
              }
 -            const uint32_t best_slot = best_expert;
 -            constexpr uint32_t round = 1u;
@@ -263,15 +270,11 @@ index e13bffa..00a964a 100644
 -                while (MemOps::load32(d_end_sig) != plan.epoch) {
 -                    if (MemOps::load32(local_stop_sig) == plan.epoch) {
 +            ++next_ready;
-+            published_any = true;
-+        }
-+        if (published_any) {
-+            MemOps::barrier_ddr();
 +        }
 +    };
 +
 +    for (uint32_t task = 0u; task < total_tasks && !failed; ++task) {
-+        if (task_should_stop()) {
++        if (check_task_stop(task)) {
 +            failed = true;
 +            break;
 +        }
@@ -288,7 +291,8 @@ index e13bffa..00a964a 100644
 +            auto* d_end_sig = signal_ptr(plan.workspace_base, plan.d_end, 0u);
 +            uint32_t spin = 0u;
 +            while (MemOps::load32(d_end_sig) != plan.epoch) {
-+                if (task_should_stop()) {
++                if (MemOps::load32(&coord->stop_epoch) == plan.epoch ||
++                    MemOps::load32(local_stop_sig) == plan.epoch) {
 +                    failed = true;
 +                    break;
 +                }
@@ -434,9 +438,7 @@ index e13bffa..00a964a 100644
                  total_expanded_bytes += strips * static_cast<uint64_t>(kBlockN) * kMxGroupSize;
 +            }
 +        }
- 
--                // Single-word atomic arrival barrier across all pool_size - 1 peer workers.
--                if (pool_size > 1u) {
++
 +        // Execute sharded stop check across all pools/ranks before incrementing the final arrival counter.
 +        if (task + 1u == total_tasks) {
 +            if (plan_any_stop_sharded<MemOps>(plan, local_id, pool_size)) {
@@ -456,7 +458,9 @@ index e13bffa..00a964a 100644
 +            pump_ready(task + 1u);
 +        }
 +    }
-+
+ 
+-                // Single-word atomic arrival barrier across all pool_size - 1 peer workers.
+-                if (pool_size > 1u) {
 +    expander.finish();
 +
 +    if (local_id == 0u) {
@@ -486,7 +490,7 @@ index e13bffa..00a964a 100644
                              failed = true;
                              break;
                          }
-@@ -460,10 +601,14 @@ __aicore__ inline void run_weights_worker(
+@@ -460,10 +598,14 @@ __aicore__ inline void run_weights_worker(
                                  break;
                              }
                              if (timed_out()) {
@@ -503,7 +507,7 @@ index e13bffa..00a964a 100644
                                  );
                                  failed = true;
                                  break;
-@@ -474,184 +619,45 @@ __aicore__ inline void run_weights_worker(
+@@ -474,184 +616,48 @@ __aicore__ inline void run_weights_worker(
                      if (my_wt != nullptr) {
                          const uint64_t t_bar1 = MemOps::now_cycle();
                          if (t_bar1 >= t_bar0 + 200u) {
@@ -550,7 +554,7 @@ index e13bffa..00a964a 100644
 -                MemOps::store32(w_end_sig, plan.epoch);
 -            }
 -            MemOps::barrier_ddr();
-         }
+-        }
 -
 -        if (failed) {
 -            if (pool_size > 1u) {
@@ -567,7 +571,7 @@ index e13bffa..00a964a 100644
 -                MemOps::store64(&my_timing->reserved[2], last_ready_cycle);
 -            }
 -            return;
--        }
+         }
 -
 -        // Normal exit: if WEnd wasn't already fused with the final non-empty slot
 -        // (e.g. pool_size == 1, L == 0, or last slot was a skipped empty expert),
@@ -593,8 +597,8 @@ index e13bffa..00a964a 100644
                  MemOps::barrier_ddr();
 -            } else if (pool_size > 1u) {
 -                broadcast_coordinator_cmd<MemOps>(coord, step_seq, kCmdAbort, 0u, 0u, 0u, 0u, plan.epoch);
--            }
--        }
+             }
+         }
 -
 -        expander.finish();
 -        flush_w_trace();
@@ -639,9 +643,9 @@ index e13bffa..00a964a 100644
 -            const uint64_t wc_t1 = MemOps::now_cycle();
 -            if (wc_t1 >= wait_cmd_t0 + 200u) {
 -                record_w_trace(wait_cmd_t0, wc_t1, WeightsTraceKind::kWaitCmd, 0u, 0u, 0u);
-             }
+-            }
 -            wait_cmd_t0 = 0u;
-         }
+-        }
 -        idle_spin = 0u;
 -        MemOps::barrier_ddr();
 -        const uint32_t cmd = MemOps::load32(&coord->cmd_kind);
@@ -669,15 +673,17 @@ index e13bffa..00a964a 100644
 -                record_w_trace(t_exp0, t_exp1,
 -                               layer_idx == 0u ? WeightsTraceKind::kW1Expand : WeightsTraceKind::kW2Expand,
 -                               expert, slot, layer_idx);
--            }
--        }
--        if (!ok) {
--            failed = true;
--            break;
 +        if (failed) {
++            if (MemOps::load32(&coord->reserved[0]) == plan.epoch) {
++                static_cast<void>(forward_worker_errors<MemOps>(plan, pool_size));
+             }
 +            MemOps::store32(&coord->stop_epoch, plan.epoch);
 +            MemOps::barrier_ddr();
          }
+-        if (!ok) {
+-            failed = true;
+-            break;
+-        }
 -
 -        const uint64_t strips = static_cast<uint64_t>(range.count()) * plan.layer_n_blocks(layer_idx);
 -        total_k32_strips += strips;
