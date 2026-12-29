@@ -14,7 +14,11 @@ for sub in ("logs_a", "logs_b"):
         p = d / fn
         if p.is_file():
             ls = p.read_text(encoding="utf-8", errors="replace").splitlines()
-            logs[sub][fn] = {"n": len(ls), "mid": [x.strip()[:220] for x in ls[4:34]]}
+            if sub == "logs_b":
+                err_l = [x.strip()[:220] for x in ls if any(k in x for k in ("Traceback", "Error", "ERROR", "Exception", "FAIL", "fail", "S3_", "S4_", "status", "rc=", "aborted", "assert", "Assert", "RuntimeError", "ValueError"))][:24]
+                logs[sub][fn] = {"n": len(ls), "err_lines": err_l, "tail35": [x.strip()[:200] for x in ls[-35:]]}
+            else:
+                logs[sub][fn] = {"n": len(ls), "tail10": [x.strip()[:200] for x in ls[-10:]]}
 out_files = sorted(p.name for p in (base / "s32/out").glob("*")) if (base / "s32/out").is_dir() else []
 vc = [h.strip() for h in os.environ.get("VC_WORKER_HOSTS", "").split(",") if h.strip()]
 def ssh(ip, cmd):
