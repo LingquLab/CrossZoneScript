@@ -30,7 +30,7 @@ VALID_PMS = {"paired", "1to1-split", "1to1-8w8s-dombal", "1to1-8w8s-sub01", "1to
 VALID_PROF_MODES = {"both", "cold", "hot"}
 VALID_W_MODES = {"legacy", "resident6"}
 VALID_W_L2_MODES = {"default", "both_bypass", "no_bypass_fv", "no_bypass_lv", "r_bypass_w_lv"}
-VALID_GMM_L2_MODES = {"normal", "all_bypass", "w_bypass", "normal_lv"}
+VALID_GMM_L2_MODES = {"normal", "all_bypass", "w_bypass", "normal_lv", "normal_fv"}
 VALID_GMM_W_REUSES = {"none", "same_expert", "same_tile0", "same_shared", "same_routed0"}
 VALID_GMM_X_REUSES = {"none", "same_x0"}
 VALID_GMM_OUT_REUSES = {"none", "same_out0"}
@@ -39,6 +39,13 @@ VALID_PMU_METRICS = {
     "L2Cache", "Memory", "MemoryUB", "PipeUtilization",
     "ArithmeticUtilization", "MemoryL0", "ResourceConflictRatio",
 }
+COMPACT_PREFIXES = (
+    "HOST=", "REPO=", "=== WGS EP64 TEST", "WGS_POOLMAP", "WGS_VERIFY",
+    "WGS_BENCH", "=== [FULL5 PROFILE", "Pool W (", "Pool G (",
+    "G Bubble Causes", "SharedGMM1:", "SharedGMM2:", "GMM1 ", "GMM2 ",
+    "Mte2Retire:", "FixSync:", "AIC busy:", "Idle causes", "AIC-coloc",
+    "WGS_DONE", "PMU ", "PMU_METRIC", "PMU_WARN", "MSOPPROF_",
+)
 
 IDLE_HBM_PROBE_SRC = r"""import json, re, subprocess
 o = subprocess.run(["npu-smi", "info"], capture_output=True, text=True, errors="replace").stdout
@@ -97,21 +104,17 @@ if forced_raw != "":
     dev = int(forced_raw)
     if dev not in ids or dev in busy:
         sys.exit(f"ERROR: Requested NPU {dev} is not idle: {d}")
+    if health.get(dev, "OK").upper() != "OK":
+        sys.exit(f"ERROR: Requested NPU {dev} is not healthy (OK): {d}")
     print(f"{dev} {hbm_mb.get(dev, 0)} {health.get(dev, 'UNK')}")
     raise SystemExit(0)
 if not idle:
     sys.exit(f"ERROR: No idle NPU found: {d}")
 ok_idle = [i for i in idle if health.get(i, "OK").upper() == "OK"]
+if not ok_idle:
+    sys.exit(f"ERROR: No healthy (OK) idle NPU found: {d}")
 ok_pref = [i for i in ok_idle if prefer_hbm > 0 and hbm_mb.get(i, 0) >= prefer_hbm]
-any_pref = [i for i in idle if prefer_hbm > 0 and hbm_mb.get(i, 0) >= prefer_hbm]
-if ok_pref:
-    dev = sorted(ok_pref)[0]
-elif ok_idle:
-    dev = sorted(ok_idle)[0]
-elif any_pref:
-    dev = sorted(any_pref)[0]
-else:
-    dev = sorted(idle)[0]
+dev = sorted(ok_pref)[0] if ok_pref else sorted(ok_idle)[0]
 print(f"{dev} {hbm_mb.get(dev, 0)} {health.get(dev, 'UNK')}")
 """
 
@@ -126,7 +129,7 @@ out_root.mkdir(parents=True, exist_ok=True)
 dev = str(cfg["dev"])
 c = cfg["case"]
 metrics = cfg["pmu_metrics"]
-probe_op = bool(cfg.get("probe_msopprof", False))
+run_msopprof = bool(cfg.get("run_msopprof", False))
 
 SKIP_COLS = {
     "Model Name", "Model ID", "Stream ID", "Task ID", "Infer ID", "Context ID",
@@ -135,7 +138,32 @@ SKIP_COLS = {
     "Input Data Types", "Input Formats", "Output Shapes", "Output Data Types",
     "Output Formats", "HF32 Eligible", "OP Type", "Device_id", "Iteration ID",
     "Op Name", "Task Type",
+    "aicore_time(us)", "aic_total_cycles", "aiv_total_cycles",
+    "aic_scalar_time(us)", "aic_scalar_ratio", "aic_mte3_time(us)", "aic_mte3_ratio",
+    "aic_icache_miss_rate", "aiv_scalar_time(us)", "aiv_scalar_ratio",
+    "aiv_icache_miss_rate", "cube_utilization(%)",
 }
+
+COL_ALIAS = {
+    "Task Duration(us)": "dur",
+    "aiv_time(us)": "aiv_t",
+    "aic_read_local_l2_hit": "aic_rh", "aic_read_local_l2_miss": "aic_rm", "aic_read_local_l2_victim": "aic_rv",
+    "aic_write_local_l2_hit": "aic_wh", "aic_write_local_l2_miss": "aic_wm", "aic_write_local_l2_victim": "aic_wv",
+    "aiv_read_local_l2_hit": "aiv_rh", "aiv_read_local_l2_miss": "aiv_rm", "aiv_read_local_l2_victim": "aiv_rv",
+    "aiv_write_local_l2_hit": "aiv_wh", "aiv_write_local_l2_miss": "aiv_wm", "aiv_write_local_l2_victim": "aiv_wv",
+    "aic_l1_read_bw(GB/s)": "aic_l1r", "aic_l1_write_bw(GB/s)": "aic_l1w",
+    "aic_main_mem_read_bw(GB/s)": "aic_mmr", "aic_main_mem_write_bw(GB/s)": "aic_mmw",
+    "aiv_ub_read_bw(GB/s)": "aiv_ubr", "aiv_ub_write_bw(GB/s)": "aiv_ubw",
+    "aiv_main_mem_read_bw(GB/s)": "aiv_mmr", "aiv_main_mem_write_bw(GB/s)": "aiv_mmw",
+    "aic_mac_time(us)": "aic_mac_t", "aic_mac_ratio": "aic_mac_r",
+    "aic_mte1_time(us)": "aic_mte1_t", "aic_mte1_ratio": "aic_mte1_r",
+    "aic_mte2_time(us)": "aic_mte2_t", "aic_mte2_ratio": "aic_mte2_r",
+    "aic_fixpipe_time(us)": "aic_fix_t", "aic_fixpipe_ratio": "aic_fix_r",
+    "aiv_vec_time(us)": "aiv_vec_t", "aiv_vec_ratio": "aiv_vec_r",
+    "aiv_mte2_time(us)": "aiv_mte2_t", "aiv_mte2_ratio": "aiv_mte2_r",
+    "aiv_mte3_time(us)": "aiv_mte3_t", "aiv_mte3_ratio": "aiv_mte3_r",
+}
+GRP_SHORT = {"L2Cache": "L2", "Memory": "Mem", "PipeUtilization": "Pipe"}
 
 def make_host_cmd(bench_modes, warmup, iters):
     return [
@@ -155,6 +183,17 @@ def make_host_cmd(bench_modes, warmup, iters):
         "--profile-modes", "hot", "--bench-modes", bench_modes,
         "--warmup", str(warmup), "--iters", str(iters), "--verify", "0", "--run-prof", "0",
     ]
+
+def fnum(v):
+    if v is None:
+        return None
+    s = v.strip().rstrip("%")
+    if not s or s.upper() in ("N/A", "NA", "NONE", "-"):
+        return None
+    try:
+        return float(s)
+    except ValueError:
+        return None
 
 def fmt_val(v):
     if abs(v) >= 1000:
@@ -186,18 +225,15 @@ def summarize_rows(label_mode, rows, group):
             continue
         vals = []
         for r in rows:
-            raw = (r.get(k) or "").strip()
-            if not raw or raw.upper() in ("N/A", "NA", "NONE", "-"):
-                continue
-            try:
-                vals.append(float(raw))
-            except ValueError:
+            fv = fnum(r.get(k))
+            if fv is not None:
+                vals.append(fv)
+            elif (r.get(k) or "").strip() not in ("", "N/A", "NA", "NONE", "-"):
                 vals = []
                 break
         if vals:
-            cols.append(f"{k}={fmt_val(sum(vals) / len(vals))}")
-    tt = (rows[0].get("Task Type") or "?").strip()
-    print(f"PMU_METRIC case={tag} group={group} mode={label_mode} task={tt} n={len(rows)} " + " ".join(cols))
+            cols.append(f"{COL_ALIAS.get(k, k)}={fmt_val(sum(vals) / len(vals))}")
+    print(f"PMU {tag} {GRP_SHORT.get(group, group)} {label_mode} " + " ".join(cols))
 
 def run_msprof_group(group):
     mdir = out_root / f"{tag}_{group}"
@@ -247,10 +283,87 @@ def run_msprof_group(group):
     else:
         summarize_rows("ALL", rows, group)
 
+AIV_MEAN_MAX_COLS = (
+    "aiv_time(us)", "aiv_read_hit_rate(%)", "aiv_write_hit_rate(%)",
+    "aiv_gm_to_ub_bw(GB/s)", "aiv_ub_to_gm_bw(GB/s)",
+    "aiv_main_mem_read_bw(GB/s)", "aiv_main_mem_write_bw(GB/s)",
+    "aiv_mte2_time(us)", "aiv_mte2_ratio", "aiv_mte2_active_bw(GB/s)",
+    "aiv_mte3_time(us)", "aiv_mte3_ratio", "aiv_mte3_active_bw(GB/s)",
+)
+AIV_SUM_COLS = (
+    "aiv_read_close_hit", "aiv_read_close_miss", "aiv_read_close_victim",
+    "aiv_read_far_hit", "aiv_read_far_miss", "aiv_read_far_victim",
+    "aiv_write_close_hit", "aiv_write_close_miss", "aiv_write_close_victim",
+    "aiv_write_far_hit", "aiv_write_far_miss", "aiv_write_far_victim",
+    "read_main_memory_datas(KB)", "write_main_memory_datas(KB)",
+    "GM_to_UB_datas(KB)", "UB_to_GM_datas(KB)",
+)
+AIC_MEAN_COLS = (
+    "aic_time(us)", "aic_read_hit_rate(%)", "aic_write_hit_rate(%)",
+    "aic_main_mem_read_bw(GB/s)", "aic_main_mem_write_bw(GB/s)",
+    "aic_l1_read_bw(GB/s)", "aic_l1_write_bw(GB/s)",
+    "aic_cube_time(us)", "aic_cube_ratio",
+    "aic_mte1_time(us)", "aic_mte1_ratio",
+    "aic_mte2_time(us)", "aic_mte2_ratio", "aic_mte2_active_bw(GB/s)",
+    "aic_fixpipe_time(us)", "aic_fixpipe_ratio", "aic_fixpipe_active_bw(GB/s)",
+)
+AIC_SUM_COLS = (
+    "aic_read_close_hit", "aic_read_close_miss", "aic_read_close_victim",
+    "aic_read_far_hit", "aic_read_far_miss", "aic_read_far_victim",
+    "aic_write_close_hit", "aic_write_close_miss", "aic_write_close_victim",
+    "aic_write_far_hit", "aic_write_far_miss", "aic_write_far_victim",
+    "read_main_memory_datas(KB)", "write_main_memory_datas(KB)",
+    "GM_to_L1_datas(KB)", "L0C_to_GM_datas(KB)",
+)
+W_BLOCKS = set(range(0, 8)) | set(range(16, 24))
+Z_BLOCKS = set(range(8, 16)) | set(range(24, 31))
+
+def summarize_msopprof_csv(fp):
+    with open(fp, "r", encoding="utf-8", errors="replace", newline="") as f:
+        rows = list(csv.DictReader(f))
+    if not rows:
+        return
+    aiv_rows = [r for r in rows if (fnum(r.get("aiv_total_cycles")) or 0.0) > 50000.0]
+    if int(c["nw"]) == 16 and c["pool_map"] == "1to1-8w8s-dombal":
+        aiv_rows = [r for r in aiv_rows if (bid_f := fnum(r.get("block_id"))) is not None and int(bid_f) in W_BLOCKS]
+    if aiv_rows:
+        parts = []
+        for col in AIV_MEAN_MAX_COLS:
+            vals = [x for r in aiv_rows if (x := fnum(r.get(col))) is not None]
+            if vals:
+                parts.append(f"{col}={fmt_val(sum(vals)/len(vals))}(max={fmt_val(max(vals))})")
+        for col in AIV_SUM_COLS:
+            vals = [x for r in aiv_rows if (x := fnum(r.get(col))) is not None]
+            if vals:
+                parts.append(f"{col}_sum={fmt_val(sum(vals))}")
+        if parts:
+            print(f"MSOPPROF_AIV case={tag} file={fp.name} n={len(aiv_rows)} " + " ".join(parts))
+    if int(c["ng"]) == 32:
+        for gname, gset in (("1AIV_W", W_BLOCKS), ("0AIV", Z_BLOCKS)):
+            grows = [
+                r for r in rows
+                if (fnum(r.get("aic_total_cycles")) or 0.0) > 50000.0
+                and (bid_f := fnum(r.get("block_id"))) is not None
+                and int(bid_f) in gset
+            ]
+            if not grows:
+                continue
+            parts = []
+            for col in AIC_MEAN_COLS:
+                vals = [x for r in grows if (x := fnum(r.get(col))) is not None]
+                if vals:
+                    parts.append(f"{col}={fmt_val(sum(vals)/len(vals))}")
+            for col in AIC_SUM_COLS:
+                vals = [x for r in grows if (x := fnum(r.get(col))) is not None]
+                if vals:
+                    parts.append(f"{col}_sum={fmt_val(sum(vals))}")
+            if parts:
+                print(f"MSOPPROF_AIC case={tag} file={fp.name} grp={gname} n={len(grows)} " + " ".join(parts))
+
 for m in metrics:
     run_msprof_group(m)
 
-if probe_op:
+if run_msopprof:
     opdir = out_root / f"{tag}_msopprof"
     if opdir.exists():
         shutil.rmtree(opdir, ignore_errors=True)
@@ -258,7 +371,7 @@ if probe_op:
     oplog = out_root / f"{tag}_msopprof.log"
     op_cmd = [
         "msprof", "op", "--replay-mode=application",
-        "--aic-metrics=L2Cache,Memory,MemoryUB,PipeUtilization",
+        "--aic-metrics=L2Cache,Memory,PipeUtilization",
         "--warm-up=0", "--launch-skip-before-match=0", "--launch-count=1",
         f"--output={opdir}",
         *make_host_cmd("hot", 0, 1),
@@ -270,33 +383,14 @@ if probe_op:
     except subprocess.TimeoutExpired:
         print(f"MSOPPROF_WARN case={tag} rc=TIMEOUT")
         raise SystemExit(0)
-    csvs = sorted(opdir.rglob("*.csv"))
+    targets = {"L2Cache.csv", "Memory.csv", "PipeUtilization.csv"}
+    csvs = sorted(x for x in opdir.rglob("*.csv") if x.name in targets)
     if not csvs:
         tail = oplog.read_text(encoding="utf-8", errors="replace").strip().replace("\n", " | ")[-240:]
         print(f"MSOPPROF_WARN case={tag} rc={rc} no_csv tail={tail}")
     else:
-        print(f"MSOPPROF_INFO case={tag} rc={rc} csvs=" + ",".join(p.name for p in csvs[:12]))
-        budget = 2200
         for cp in csvs:
-            if budget <= 0:
-                break
-            try:
-                with open(cp, "r", encoding="utf-8", errors="replace", newline="") as f:
-                    rdr = csv.DictReader(f)
-                    rlist = list(rdr)
-            except Exception:
-                continue
-            if not rlist:
-                continue
-            if len(rlist) <= 2:
-                items = [f"{k}={v.strip()}" for k, v in rlist[0].items() if k and v and v.strip() not in ("N/A", "NA") and k not in SKIP_COLS]
-                line = f"MSOPPROF_CSV file={cp.name} rows={len(rlist)} " + " ".join(items)
-            else:
-                line = f"MSOPPROF_CSV file={cp.name} rows={len(rlist)} cols=" + ",".join(k for k in rlist[0].keys() if k)[:180]
-            if len(line) > budget:
-                line = line[:budget]
-            print(line)
-            budget -= len(line)
+            summarize_msopprof_csv(cp)
 """
 
 
@@ -515,7 +609,13 @@ def main() -> int:
         pmu_metrics = [str(m) for m in raw_pmu]
         if any(m not in VALID_PMU_METRICS for m in pmu_metrics):
             return _fail(f"Invalid pmu_metrics: {pmu_metrics!r} (allowed: {sorted(VALID_PMU_METRICS)})")
-        probe_msopprof = bool(params.get("probe_msopprof", False))
+        raw_opprof = params.get("msopprof_cases", [])
+        if not isinstance(raw_opprof, list):
+            return _fail("msopprof_cases must be a list")
+        msopprof_cases = {int(x) for x in raw_opprof}
+        if bool(params.get("probe_msopprof", False)) and not msopprof_cases:
+            msopprof_cases.add(0)
+        compact_stdout = bool(params.get("compact_stdout", False))
         cases = _validate_cases(params.get("cases", []))
 
         ssh_bin = _find_ssh_bin()
@@ -578,15 +678,15 @@ def main() -> int:
                 f'  --warmup 10 --iters 30 --verify {c["verify"]} \\\n'
                 f'  --profile-dir "$RESULTS" >> "$REPORT"'
             )
-            if pmu_metrics or (probe_msopprof and idx == 0):
+            if pmu_metrics or (idx in msopprof_cases):
                 pmu_cfg_json = json.dumps({
-                    "tag": f"c{idx}_{tag}",
+                    "tag": f"c{idx}",
                     "build_dir": remote_build,
                     "out_root": f"{remote_results}/pmu",
                     "dev": "__DEV_PLACEHOLDER__",
                     "case": c,
                     "pmu_metrics": pmu_metrics,
-                    "probe_msopprof": (probe_msopprof and idx == 0),
+                    "run_msopprof": (idx in msopprof_cases),
                 })
                 pmu_cfg_b64 = base64.b64encode(pmu_cfg_json.encode("utf-8")).decode("ascii")
                 cmd_block += (
@@ -680,7 +780,7 @@ echo "__WGS_END__"
             [*ssh_base, "bash -s"],
             input=remote_bash.encode("utf-8"),
             capture_output=True,
-            timeout=840 if (pmu_metrics or probe_msopprof) else 780,
+            timeout=1080 if (pmu_metrics or msopprof_cases) else 780,
         )
         stdout_txt = proc.stdout.decode("utf-8", errors="replace")
         stderr_txt = proc.stderr.decode("utf-8", errors="replace")
@@ -691,6 +791,9 @@ echo "__WGS_END__"
             )
         body = stdout_txt.split("__WGS_BEGIN__", 1)[1].split("__WGS_END__", 1)[0].strip()
         body = _sanitize_text(body)
+        if compact_stdout:
+            lines = [ln for ln in body.splitlines() if ln.lstrip().startswith(COMPACT_PREFIXES)]
+            body = "\n".join(lines)
         data = body.encode("utf-8")
         if len(data) > MAX_STDOUT_BYTES:
             body = data[:MAX_STDOUT_BYTES].decode("utf-8", errors="ignore") + "\n...(truncated)"
