@@ -1,0 +1,372 @@
+#!/usr/bin/env python3
+"""Phase 2A: verify PR #289 (8b28176d) on idle worker-1 (8P 21/39-QP, 200-iter, grouped, profiling)."""
+
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import time
+
+SCRIPT_DIR = str(Path(__file__).resolve().parent)
+if SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, SCRIPT_DIR)
+
+import modelarts_workers  # noqa: E402
+
+EXTRA_KEY_DIR = Path(r"D:\work\盘古训练关键问题\pem")
+WIN_USER = "l00826879"
+JOB_NAME = "ma-job-a9d147ce-9c23-4b7c-b9de-6c8f9058cc22"
+WORKER1_HOST = f"{JOB_NAME}-worker-1.{JOB_NAME}"
+RUN_DIR = f"/mnt/sfsturbo/tilexr/workspaces/{WIN_USER}/runs/20261229_155616_{JOB_NAME}"
+VERIFY_ROOT = f"/mnt/sfsturbo/tilexr/workspaces/{WIN_USER}/repos/verify-20261229"
+LOCAL_TMP_ROOT = f"/tmp/tilexr/{WIN_USER}/{JOB_NAME}"
+RESULT_PATH = f"{RUN_DIR}/nodes/worker-1/results/pr289_8p_verify.json"
+
+JOB_TEXT = """作业ID
+a9d147ce-9c23-4b7c-b9de-6c8f9058cc22
+SSH 远程开发
+密钥对public_huabei3_fp8
+ssh://root@csbjupyter.siye.cn-north-12g.console-his.huaweicloud.com:31634
+工作目录
+/home/ma-user/modelarts/user-job-dir
+实例数
+16
+"""
+
+CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+
+WORKER1_PY = r"""import hashlib, json, os, re, shutil, subprocess, time, uuid
+
+install_off = CFG["install_off"]
+install_on = CFG["install_on"]
+local_tmp = CFG["local_tmp"]
+result_path = CFG["result_path"]
+
+def parse_npu_busy(text):
+    in_proc = False
+    cnt = 0
+    for raw in text.splitlines():
+        line = raw.strip()
+        if "Process id" in line:
+            in_proc = True
+            continue
+        if in_proc and line.startswith("|") and not line.startswith("|=") and not line.startswith("+"):
+            toks = line.strip("|").split()
+            if len(toks) >= 3 and any(t.isdigit() for t in toks[:2]):
+                cnt += 1
+    return cnt
+
+smi = subprocess.run(["npu-smi", "info"], capture_output=True, text=True, timeout=30)
+busy = parse_npu_busy(smi.stdout)
+if busy != 0:
+    print("__MA_JSON__" + json.dumps({"ok": False, "error": "worker-1 busy npu_proc_count=" + str(busy)}))
+    raise SystemExit(0)
+
+# Refresh NFS lookup cache for both installs
+for p in (install_off, install_on):
+    subprocess.run(["bash", "-lc", "ls '" + p + "/bin' '" + p + "/lib' >/dev/null"], check=True)
+
+prof_root = os.path.join(local_tmp, "prof_pr289")
+if os.path.exists(prof_root):
+    shutil.rmtree(prof_root)
+os.makedirs(prof_root, exist_ok=True)
+os.makedirs(os.path.join(local_tmp, "runtime_logs"), exist_ok=True)
+os.makedirs(os.path.join(local_tmp, "jit_cache"), exist_ok=True)
+os.makedirs(os.path.join(local_tmp, "pycache"), exist_ok=True)
+os.makedirs(os.path.dirname(result_path), exist_ok=True)
+
+# Canonical mapping fingerprint matching tools/profiling/python/tilexr_profiling/manifest.py
+mapping_path = os.path.join(install_on, "share", "tilexr", "profiling", "tilexr_collectives_coarse.mapping.json")
+with open(mapping_path, "r", encoding="utf-8") as mf:
+    mapping_obj = json.load(mf)
+mapping_sha256 = hashlib.sha256(
+    json.dumps(mapping_obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False).encode("utf-8")
+).hexdigest()
+
+# Read CANN env once
+env_dump = subprocess.check_output(
+    ["bash", "-lc", "source /usr/local/Ascend/cann-9.2.2/set_env.sh >/dev/null 2>&1 && env -0"],
+    timeout=30,
+).decode("utf-8", errors="replace")
+base_env = {}
+for item in env_dump.split("\0"):
+    if "=" in item:
+        k, v = item.split("=", 1)
+        base_env[k] = v
+base_env["ASCEND_HOME_PATH"] = "/usr/local/Ascend/cann-9.2.2"
+base_env["ASCEND_PROCESS_LOG_PATH"] = os.path.join(local_tmp, "runtime_logs")
+base_env["ASCEND_CACHE_PATH"] = os.path.join(local_tmp, "jit_cache")
+base_env["PYTHONPYCACHEPREFIX"] = os.path.join(local_tmp, "pycache")
+
+cases = [
+    ("fullmesh8_21qp_128m", install_off, "urma_fullmesh8", 21, 134217728, 5, 20, None, None),
+    ("fullmesh8_21qp_256m", install_off, "urma_fullmesh8", 21, 268435456, 5, 20, None, None),
+    ("fullmesh8_21qp_1g", install_off, "urma_fullmesh8", 21, 1073741824, 5, 20, None, None),
+    ("clos8_21qp_128m", install_off, "urma_fullmesh_clos8", 21, 134217728, 5, 20, None, None),
+    ("clos8_21qp_256m", install_off, "urma_fullmesh_clos8", 21, 268435456, 5, 20, None, None),
+    ("clos8_21qp_1g", install_off, "urma_fullmesh_clos8", 21, 1073741824, 5, 20, None, None),
+    ("clos8_21qp_256m_200iter", install_off, "urma_fullmesh_clos8", 21, 268435456, 5, 200, None, None),
+    ("fullmesh8_39qp_1g", install_off, "urma_fullmesh8", 39, 1073741824, 5, 10, None, None),
+    ("clos8_39qp_1g", install_off, "urma_fullmesh_clos8", 39, 1073741824, 5, 10, None, None),
+    ("grouped8_39qp_256m", install_off, None, 39, 268435456, 3, 10, None, None),
+    ("prof_fullmesh8_21qp_256m", install_on, "urma_fullmesh8", 21, 268435456, 1, 2, os.path.join(prof_root, "fullmesh8"), 15),
+    ("prof_clos8_21qp_256m", install_on, "urma_fullmesh_clos8", 21, 268435456, 1, 2, os.path.join(prof_root, "clos8"), 29),
+]
+
+def run_case(idx, spec):
+    name, install_dir, variant, qp, nbytes, warmup, iters, prof_dir, expected_lanes = spec
+    t0 = time.monotonic()
+    perf_bin = os.path.join(install_dir, "bin", "tilexr_collective_perf")
+    env = dict(base_env)
+    env["LD_LIBRARY_PATH"] = os.path.join(install_dir, "lib") + (":" + env["LD_LIBRARY_PATH"] if env.get("LD_LIBRARY_PATH") else "")
+    env["TILEXR_COMM_ID"] = "127.0.0.1:" + str(29200 + idx * 10)
+    env["TILEXR_UDMA_SHARED_QP_COUNT"] = str(qp)
+    env.pop("TILEXR_KERNEL_VARIANT", None)
+    if variant is not None:
+        env["TILEXR_KERNEL_VARIANT"] = variant
+    for k in ("TILEXR_ENABLE_PROFILING", "TILEXR_PROFILING_OUTPUT_DIR", "TILEXR_PROFILING_CAPTURE_ID", "TILEXR_PROFILING_COARSE_MAPPING_SHA256"):
+        env.pop(k, None)
+    if prof_dir is not None:
+        os.makedirs(prof_dir, exist_ok=True)
+        env["TILEXR_ENABLE_PROFILING"] = "1"
+        env["TILEXR_PROFILING_OUTPUT_DIR"] = prof_dir
+        env["TILEXR_PROFILING_CAPTURE_ID"] = str(uuid.uuid4())
+        env["TILEXR_PROFILING_COARSE_MAPPING_SHA256"] = mapping_sha256
+
+    case_log_dir = os.path.join(local_tmp, "runtime_logs", "pr289_" + name)
+    if os.path.exists(case_log_dir):
+        shutil.rmtree(case_log_dir)
+    os.makedirs(case_log_dir, exist_ok=True)
+
+    procs = []
+    fhs = []
+    for r in range(8):
+        fh = open(os.path.join(case_log_dir, "rank" + str(r) + ".log"), "w", encoding="utf-8")
+        fhs.append(fh)
+        cmd = [
+            perf_bin,
+            "--op", "alltoall",
+            "--datatype", "int32",
+            "--rank-size", "8",
+            "--rank", str(r),
+            "--first-npu", "0",
+            "--comm-mode", "shared-qp",
+            "--comm-domain", "0",
+            "--min-bytes", str(nbytes),
+            "--max-bytes", str(nbytes),
+            "--step-factor", "2",
+            "--warmup-iters", str(warmup),
+            "--iters", str(iters),
+            "--check", "1",
+        ]
+        procs.append(subprocess.Popen(cmd, env=env, stdout=fh, stderr=subprocess.STDOUT))
+
+    deadline = time.monotonic() + 120.0
+    timed_out = False
+    while True:
+        alive = [p for p in procs if p.poll() is None]
+        if not alive:
+            break
+        if time.monotonic() > deadline:
+            timed_out = True
+            for p in alive:
+                p.kill()
+            break
+        time.sleep(0.2)
+    rcs = []
+    for p in procs:
+        try:
+            rcs.append(p.wait(timeout=5))
+        except subprocess.TimeoutExpired:
+            p.kill()
+            rcs.append(-9)
+    for fh in fhs:
+        fh.close()
+
+    with open(os.path.join(case_log_dir, "rank0.log"), "r", encoding="utf-8", errors="replace") as rf:
+        r0_text = rf.read()
+    row = None
+    for ln in r0_text.splitlines():
+        pts = ln.split()
+        if len(pts) >= 12 and pts[0] == "alltoall" and pts[1] == "int32" and pts[2] == "8":
+            row = {
+                "bytes": int(pts[3]),
+                "count": int(pts[4]),
+                "iters": int(pts[5]),
+                "algbw_gbs": float(pts[6]),
+                "busbw_gbs": float(pts[7]),
+                "avg_us": float(pts[8]),
+                "min_us": pts[9],
+                "max_us": pts[10],
+                "errors": int(pts[11]),
+            }
+    ok = (not timed_out) and all(rc == 0 for rc in rcs) and (row is not None) and (row["errors"] == 0)
+    entry = {
+        "name": name,
+        "ok": ok,
+        "timed_out": timed_out,
+        "rcs": rcs,
+        "elapsed_s": round(time.monotonic() - t0, 2),
+        "row": row,
+    }
+    if not ok:
+        entry["rank0_tail"] = r0_text.splitlines()[-10:]
+    if ok and prof_dir is not None:
+        all_files = []
+        for root, _, files in os.walk(prof_dir):
+            for fn in files:
+                all_files.append(os.path.join(root, fn))
+        shards = sorted(f for f in all_files if ".manifest-" in os.path.basename(f) and f.endswith(".json"))
+        rec_files = sorted(f for f in all_files if f.endswith(".bin") or ".records" in os.path.basename(f))
+        if not rec_files:
+            rec_files = sorted(f for f in all_files if not f.endswith(".json"))
+        prof_check = {
+            "record_files": len(rec_files),
+            "manifest_shards": len(shards),
+            "expected_lanes": expected_lanes,
+            "file_sample": [os.path.basename(f) for f in sorted(all_files)[:6]],
+        }
+        shard_ok = len(shards) >= 8 and len(rec_files) >= 8
+        if shards:
+            rank0_shard = next((s for s in shards if "rank0" in os.path.basename(s) or "_r0_" in os.path.basename(s) or "-r0" in os.path.basename(s)), shards[0])
+            with open(rank0_shard, "r", encoding="utf-8") as sf:
+                sobj = json.load(sf)
+            attrs = sobj.get("attributes") or {}
+            vers = sobj.get("versions") or {}
+            stages = ((sobj.get("execution") or {}).get("stages")) or []
+            lanes_val = attrs.get("expected_logical_lane_count")
+            kver_val = vers.get("kernel_version")
+            backend_val = stages[0].get("backend") if stages else None
+            part_count = len(sobj.get("participants") or [])
+            prof_check.update({
+                "lanes_attr": lanes_val,
+                "participants": part_count,
+                "kernel_version": kver_val,
+                "backend": backend_val,
+            })
+            shard_ok = shard_ok and (lanes_val == str(expected_lanes)) and (kver_val == "aiv_coarse_markers.v1") and (backend_val == "UDMA+SDMA") and (part_count == expected_lanes)
+        prof_check["ok"] = shard_ok
+        entry["profiling"] = prof_check
+        entry["ok"] = entry["ok"] and shard_ok
+    return entry
+
+t_all = time.monotonic()
+results = []
+all_ok = True
+for idx, spec in enumerate(cases):
+    res = run_case(idx, spec)
+    results.append(res)
+    if not res["ok"]:
+        all_ok = False
+
+report = {
+    "ok": all_ok,
+    "commit": "8b28176d2b12b733ac76128990a09d0fd28cb413",
+    "worker": "worker-1",
+    "mapping_sha256": mapping_sha256,
+    "elapsed_s": round(time.monotonic() - t_all, 2),
+    "cases": results,
+}
+with open(result_path, "w", encoding="utf-8") as rf:
+    json.dump(report, rf, ensure_ascii=False, indent=2)
+print("__MA_JSON__" + json.dumps(report, ensure_ascii=False))
+"""
+
+DISPATCH_PY = r"""import json, subprocess
+inner_py = CFG["inner_py"]
+host = CFG["worker1_host"]
+proc = subprocess.run(
+    ["ssh", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null", "-p", "2222", "root@" + host, "python3 -"],
+    input=inner_py,
+    capture_output=True,
+    text=True,
+    timeout=390,
+)
+lines = [ln for ln in proc.stdout.splitlines() if ln.startswith("__MA_JSON__")]
+if not lines:
+    print("__MA_JSON__" + json.dumps({"ok": False, "rc": proc.returncode, "stderr": proc.stderr[-500:]}))
+else:
+    print(lines[-1])
+"""
+
+
+def _clean(value: object, limit: int = 300, key_file: Path | None = None) -> str:
+    text = str(value or "")
+    scrubs: list[str] = [str(EXTRA_KEY_DIR), str(EXTRA_KEY_DIR).replace("\\", "/")]
+    if key_file is not None:
+        scrubs.extend([str(key_file), str(key_file).replace("\\", "/"), key_file.name])
+    for needle in scrubs:
+        if needle:
+            text = text.replace(needle, "<key>")
+    text = CTRL_RE.sub(" ", text).replace("\r\n", "\n").replace("\r", "\n")
+    return text.strip()[:limit]
+
+
+def _find_key(key_name: str) -> Path | None:
+    search_dirs: list[Path] = [EXTRA_KEY_DIR, Path.home() / ".ssh"]
+    up = os.environ.get("USERPROFILE")
+    if up:
+        alt = Path(up) / ".ssh"
+        if alt not in search_dirs:
+            search_dirs.append(alt)
+    found = modelarts_workers.find_private_key(key_name, search_dirs)
+    if found is not None:
+        return found
+    if not EXTRA_KEY_DIR.is_dir():
+        return None
+    files = [p for p in sorted(EXTRA_KEY_DIR.iterdir()) if p.is_file() and not p.name.lower().endswith(".pub")]
+    pems = [p for p in files if p.name.lower().endswith(".pem")]
+    for p in files:
+        ln = p.name.lower()
+        if "huabei3" in ln and "fp8" in ln:
+            return p
+    for p in files:
+        if "huabei3" in p.name.lower():
+            return p
+    if len(pems) == 1:
+        return pems[0]
+    return None
+
+
+def _emit_err(payload: dict) -> int:
+    raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+    if len(raw.encode("utf-8")) > 2400:
+        raw = raw.encode("utf-8")[:2400].decode("utf-8", errors="ignore")
+    sys.stderr.write(raw + "\n")
+    sys.stderr.flush()
+    return 1
+
+
+def main() -> int:
+    parsed = modelarts_workers.parse_job_text(JOB_TEXT)
+    key_file = _find_key(parsed.get("key_pair") or "")
+    if key_file is None:
+        return _emit_err({"ok": False, "stage": "find_key", "error": "private_key_not_found"})
+
+    w1_cfg = {
+        "install_off": f"{VERIFY_ROOT}/pr289-off/install",
+        "install_on": f"{VERIFY_ROOT}/pr289-on/install",
+        "local_tmp": LOCAL_TMP_ROOT,
+        "result_path": RESULT_PATH,
+    }
+    inner_py = f"import json\nCFG = json.loads({json.dumps(json.dumps(w1_cfg))})\n" + WORKER1_PY
+    dispatch_cfg = {"worker1_host": WORKER1_HOST, "inner_py": inner_py}
+    outer_py = f"import json\nCFG = json.loads({json.dumps(json.dumps(dispatch_cfg))})\n" + DISPATCH_PY
+    try:
+        res = modelarts_workers.run_entry_python(parsed["entry"], key_file, outer_py, timeout=410)
+    except Exception as exc:
+        return _emit_err({"ok": False, "stage": "verify_pr289", "error": f"{type(exc).__name__}: {_clean(exc, 400, key_file)}"})
+
+    if not res.get("ok"):
+        return _emit_err(res)
+    sys.stdout.write(json.dumps(res, ensure_ascii=False) + "\n")
+    sys.stdout.flush()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
