@@ -292,24 +292,24 @@ run_ep64_l2pmu() {
 #   k_r2_16_kz= 2113638663 (k_r2_16 | 4 = AutoL2KeepZ Z=FV)
 
 run_ep64_clean "S700_F6_Rot8"       0 234607075  1 "--w-rotate 8"
-run_ep64_clean "S700_F6_16_sb2K"    1 1039896835 1 "--w-rotate 0 --w-sbsr 1 --w-read-grain 2"
-run_ep64_clean "S700_F6_16_sb1K"    2 1039896835 1 "--w-rotate 0 --w-sbsr 1 --w-read-grain 3"
-run_ep64_clean "S700_R3_Rot8_Fix"   3 3187397091 1 "--w-rotate 8"
-run_ep64_clean "S700_R2_Rot8_Fix"   4 2113655267 1 "--w-rotate 8"
-run_ep64_clean "S700_R2_16_sbsr"    5 2113638659 1 "--w-rotate 0 --w-sbsr 1"
-run_ep64_clean "S700_R2_16_sb2K"    6 2113638659 1 "--w-rotate 0 --w-sbsr 1 --w-read-grain 2"
-run_ep64_clean "S700_R2_16_sb2K_KZ" 7 2113638663 1 "--w-rotate 0 --w-sbsr 1 --w-read-grain 2"
+run_ep64_clean "S700_F6_Rot8_HA"    1 1039913443 1 "--w-rotate 8 --w-read-grain 2"
+run_ep64_clean "S700_F6_16_sbsr"    2 1039896835 1 "--w-rotate 0 --w-sbsr 1"
+run_ep64_clean "S700_F6_16_sb2K"    3 1039896835 1 "--w-rotate 0 --w-sbsr 1 --w-read-grain 2"
+run_ep64_clean "S700_F6_16_sb1K"    4 1039896835 1 "--w-rotate 0 --w-sbsr 1 --w-read-grain 3"
+run_ep64_clean "S700_R3_Rot8_Fix"   5 3187397091 1 "--w-rotate 8"
+run_ep64_clean "S700_R2_16_sbsr"    6 2113638659 1 "--w-rotate 0 --w-sbsr 1"
+run_ep64_clean "S700_R2_16_sb2K"    7 2113638659 1 "--w-rotate 0 --w-sbsr 1 --w-read-grain 2"
 
 echo ""
 echo "===PMU_L2_START==="
-run_ep64_l2pmu "S700_F6_16_sb2K" 10 1039896835 "--w-rotate 0 --w-sbsr 1 --w-read-grain 2" "--w-rotate 0 --w-sbsr 1 --w-read-grain 2"
-run_ep64_l2pmu "S700_R2_16_sbsr" 11 2113638659 "--w-rotate 0 --w-sbsr 1" "--w-rotate 0 --w-sbsr 1"
+run_ep64_l2pmu "S700_F6_16_sb1K" 10 1039896835 "--w-rotate 0 --w-sbsr 1 --w-read-grain 3" "--w-rotate 0 --w-sbsr 1 --w-read-grain 3"
+run_ep64_l2pmu "S700_F6_16_sb2K" 11 1039896835 "--w-rotate 0 --w-sbsr 1 --w-read-grain 2" "--w-rotate 0 --w-sbsr 1 --w-read-grain 2"
 run_ep64_l2pmu "S700_R2_16_sb2K" 12 2113638659 "--w-rotate 0 --w-sbsr 1 --w-read-grain 2" "--w-rotate 0 --w-sbsr 1 --w-read-grain 2"
 
 python3 - "$LOG_ROOT" <<'PYEOF'
 import csv, glob, os, sys
 root = sys.argv[1]
-labels = ["S700_F6_16_sb2K", "S700_R2_16_sbsr", "S700_R2_16_sb2K"]
+labels = ["S700_F6_16_sb1K", "S700_F6_16_sb2K", "S700_R2_16_sb2K"]
 print("=== PMU L2Cache Rank 0 (mean of last 3 measured iters) ===")
 for lb in labels:
     fs = sorted(glob.glob(os.path.join(root, f"pmu_{lb}_L2", "**", "op_summary_*.csv"), recursive=True))
