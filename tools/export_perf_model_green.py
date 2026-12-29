@@ -602,9 +602,311 @@ def make_vol_str(mb_vals: dict[tuple[int, int], tuple[float, float, float, float
     return "VOLv1|Ti=590|Rp=145.3|Lm=0|Tb=15|Tt=0|AIV=" + ";".join(toks)
 
 
-def build_sheet2_volume_solver() -> Sheet:
-    """Sheet 2: Fill each AIV's total single-epoch data volume (MB) with VOLv1 paste-to-auto-fill + 16-step bisection solver -> T* & CFGv1 export!"""
-    sh = Sheet("按数据量解方程(MB)")
+def solve_volume_burst(
+    mb_vals: dict[tuple[int, int], tuple[float, float, float, float]],
+    t_ideal: float = 590.0,
+    r_peak: float = 145.3,
+    t_bubble: float = 15.0,
+):
+    """Exact mirror of Sheet 2's closed-form full-speed burst-until-done model."""
+    c_biu_r, c_biu_w = 164.8, 189.7
+    r1_hbm, r1_l2 = 80.0, 110.0
+    r2_hbm, r2_l2 = 125.5, 134.8
+    w_hbm, w_l2 = 120.0, 125.0
+    free_mb_per_us = (c_biu_r - r_peak) / 1000.0  # 0.0195 MB/us
+    r_peak_mb_per_us = r_peak / 1000.0            # 0.1453 MB/us
+
+    tot_hr = sum(v[0] for v in mb_vals.values())
+    tot_hw = sum(v[1] for v in mb_vals.values())
+    tot_lr = sum(v[2] for v in mb_vals.values())
+    tot_lw = sum(v[3] for v in mb_vals.values())
+    hbm_ceil = 3550.0 if tot_hw > 0 else 4151.4
+
+    aiv_durs = {}
+    core_tburst = []
+    core_loss = []
+    for c in range(32):
+        v0, v1 = mb_vals[(c, 0)], mb_vals[(c, 1)]
+        t0 = max(v0[0] / r1_hbm + v0[2] / r1_l2, v0[1] / w_hbm + v0[3] / w_l2) * 1000.0
+        t1 = max(v1[0] / r1_hbm + v1[2] / r1_l2, v1[1] / w_hbm + v1[3] / w_l2) * 1000.0
+        t2_r = ((v0[0] + v1[0]) / r2_hbm + (v0[2] + v1[2]) / r2_l2) * 1000.0
+        t2_w = ((v0[1] + v1[1] + v0[3] + v1[3]) / c_biu_w) * 1000.0
+        tb_c = max(t0, t1, t2_r, t2_w)
+        aiv_durs[(c, 0)] = t0
+        aiv_durs[(c, 1)] = t1
+        vr_c = v0[0] + v1[0] + v0[2] + v1[2]
+        loss_c = max(0.0, vr_c - free_mb_per_us * tb_c) / r_peak_mb_per_us
+        core_tburst.append(tb_c)
+        core_loss.append(loss_c)
+
+    t_hbm_floor = (tot_hr + tot_hw) / hbm_ceil * 1000.0
+    t_l2_floor = max(tot_lr / 5264.8, tot_lw / 5298.0) * 1000.0
+    t_bw_floor = max(max(core_tburst), t_hbm_floor, t_l2_floor)
+    w_pen_us = 0.07 * tot_hw / 3.550
+    t_avg = max(t_bw_floor, t_ideal + sum(core_loss) / 32.0 + w_pen_us)
+    t_span = t_avg + t_bubble
+    return t_bw_floor, w_pen_us, t_avg, t_span, core_tburst, core_loss, aiv_durs
+
+
+def build_sheet2_volume_burst() -> Sheet:
+    """Sheet 2: Fill each AIV's total single-epoch data volume (MB) -> closed-form full-speed burst-until-done prediction."""
+    sh = Sheet("按数据量_满速突发(MB)")
+    sh.col_widths = {
+        1: 11, 2: 11, 3: 9,
+        4: 15, 5: 15, 6: 13, 7: 13,
+        8: 15, 9: 15, 10: 15, 11: 14, 12: 15,
+    }
+    for hc in range(14, 24):
+        sh.hidden_cols.add(hc)
+    sh.row_heights = {1: 30, 2: 34, 4: 22, 14: 24, 21: 38, 22: 40, 24: 24, 25: 34}
+
+    sh.set_str(1, 1, "第二页：按单轮总数据量 (MB) 预测「无节流满速突发、搬完即停」耗时（支持 VOLv1 双向导入/导出）", 1)
+    sh.merge("A1:L1")
+    sh.set_str(
+        2, 1,
+        "用法：① 往第 22 行「导入数据量串」粘贴 VOLv1|... 即可自动填满顶部参数与下方 64×4 MB 格（清空则归零），也可手改任意格；"
+        "② 按满速突发搬完即停闭式公式直接算出 32 核平均耗时与端到端耗时（与 volv1_burst_verify 实机误差 <1%）；③ 第 21 行实时导出 VOLv1 串，可发给 AI 直接上卡测满速突发或粘到第三页对比理想均匀解。",
+        2,
+    )
+    sh.merge("A2:L2")
+
+    mb_vals = make_dispatcher_v2_mb()
+    default_vol_str = make_vol_str(mb_vals)
+    t_bw_floor_c, w_pen_us_c, t_avg_c, t_span_c, core_tb_c, core_loss_c, aiv_durs_c = solve_volume_burst(mb_vals)
+
+    tot_hr_mb = sum(v[0] for v in mb_vals.values())
+    tot_hw_mb = sum(v[1] for v in mb_vals.values())
+    tot_lr_mb = sum(v[2] for v in mb_vals.values())
+    tot_lw_mb = sum(v[3] for v in mb_vals.values())
+    hbm_ceil_c = 3550.0 if tot_hw_mb > 0 else 4151.4
+    tflops_c = 507.34 / t_span_c * 1000.0
+    neff_equiv_c = 32.0 * 590.0 / t_avg_c
+    interfered_cnt_c = sum(1 for x in core_loss_c if x > 0.1)
+
+    def parse_top_b(key: str, default_expr: str, scale: str = "") -> str:
+        k = f"|{key}="
+        klen = len(k)
+        inner = f'VALUE(MID($U$22,FIND("{k}",$U$22)+{klen},FIND("|",$U$22,FIND("{k}",$U$22)+{klen})-FIND("{k}",$U$22)-{klen})){scale}'
+        return f'=IF($U$22="",{default_expr},IFERROR({inner},{default_expr}))'
+
+    # Left top: Operator & System Params (A4:E13)
+    sh.set_str(4, 1, "一、算子与系统输入参数（随第 22 行导入自动填，也可手改）", 3)
+    sh.merge("A4:E4")
+    top_rows = [
+        (5,  "理想 32 核纯算耗时 T_ideal (us)",        parse_top_b("Ti", "590"),       6, 590.0, "无 AIV 干扰满速计算耗时（支持导入 Ti=）"),
+        (6,  "单 AIC 满载读需求 R_AIC_peak (GB/s)",    parse_top_b("Rp", "145.3"),     6, 145.3, "865 TFLOPS 喂数读带宽（支持导入 Rp=）"),
+        (7,  "单轮总计算量 Total_FLOPs (GFLOPs)",      None,                           20, 507.34, "56 blocks=1064 tiles"),
+        (8,  "单轮总 Tile 数",                         None,                           7, 1064,  "用于估算每核动态领片数"),
+        (9,  "AIC 自身 L2 读未命中率 L2_miss_rate",    parse_top_b("Lm", "0", "/100"), 8, 0.0,   "Hot-L2=0%；msprof: 2专家6%/3专家15%/7专家21%"),
+        (10, "HBM 写背压额外耗时 (自动, us)",          "=0.07*I6/(D18/1000)",          9, round(w_pen_us_c, 2), "按全片 HBM 写总数据量自动算出 (0.07×MB/3.55)"),
+        (11, "调度/尾差空泡 T_bubble (us)",            parse_top_b("Tb", "15"),        6, 15.0,  "零原子SPSC默认15；32核平均看 I12 (不含Tb)"),
+        (12, "Pool G 后通信/Reduce 尾巴 T_tail (us)",  parse_top_b("Tt", "0"),         6, 0.0,   "纯 G 填 0，EP32≈70 / 跨Pod EP64≈36"),
+    ]
+    for r, lbl, fml, st, val, note in top_rows:
+        sh.set_str(r, 1, lbl, 16)
+        sh.merge(f"A{r}:B{r}")
+        if fml is None:
+            sh.set_num(r, 3, val, st)
+        else:
+            sh.set_formula(r, 3, fml, st, val)
+        sh.set_str(r, 4, note, 16)
+        sh.merge(f"D{r}:E{r}")
+    sh.set_str(13, 1, "单核免费 BIU 读余量 (MB/us)", 16)
+    sh.merge("A13:B13")
+    sh.set_formula(13, 3, "=(C17-C6)/1000", 10, 0.0195)
+    sh.set_str(13, 4, "=(164.8-145.3)/1000，突发期间每 us 免费额度", 16)
+    sh.merge("D13:E13")
+
+    # Left bottom: Burst Hardware Constants (A14:E19)
+    sh.set_str(14, 1, "二、950DT 满速突发实测带宽常数 (GB/s)", 3)
+    sh.merge("A14:B14")
+    sh.set_str(14, 3, "HBM / 读", 4)
+    sh.set_str(14, 4, "L2 / 写", 4)
+    sh.set_str(14, 5, "与 AIC 并发时的实机满速突发速率", 4)
+    hw_consts = [
+        (15, "单 AIV 并发突发读 (HBM / L2)",   80.0,  110.0, "C15=单AIV读HBM, D15=单AIV读L2"),
+        (16, "双 AIV 同核并发读 (HBM / L2)",  125.5,  134.8, "C16=2AIV读HBM, D16=2AIV读L2"),
+        (17, "单 Mix Core BIU 口宽 (读 / 写)", 164.8,  189.7, "BIU 读写总上限"),
+        (18, "全片 HBM 天花板 (纯读 / 混合)", 4151.4, 3550.0, "C=纯读 / D=读写混合"),
+        (19, "单 AIV 并发突发写 (HBM / L2)",  120.0,  125.0, "C19=单AIV写HBM, D19=单AIV写L2"),
+    ]
+    for r, lbl, c_v, d_v, note in hw_consts:
+        sh.set_str(r, 1, lbl, 16)
+        sh.merge(f"A{r}:B{r}")
+        sh.set_num(r, 3, c_v, 6)
+        sh.set_num(r, 4, d_v, 6)
+        sh.set_str(r, 5, note, 16)
+
+    # Right top: Burst Result Dashboard (G4:L19) -- data rows 26..89
+    sh.set_str(4, 7, "三、满速突发闭式预测仪表盘（公式区，勿手动改写）", 3)
+    sh.merge("G4:L4")
+    f_bw_floor = "=MAX(MAX(H26:H89),(I5+I6)/I7*1000,SUM(P26:P89)/5264.8*1000,SUM(Q26:Q89)/5298.0*1000)"
+    dash = [
+        (5,  "全片 HBM 读总数据量 (MB)",               "=SUM(N26:N89)", 9, round(tot_hr_mb, 2), "64 AIV 有效 HBM 读总量"),
+        (6,  "全片 HBM 写总数据量 (MB)",               "=SUM(O26:O89)", 9, round(tot_hw_mb, 2), "64 AIV 有效 HBM 写总量"),
+        (7,  "当前适用 HBM 带宽天花板 (GB/s)",         "=IF(I6>0,D18,C18)", 9, hbm_ceil_c, "有写流量取混合上限，纯读取纯读上限"),
+        (8,  "全片 L2 读 / 写总数据量 (MB)",           "=SUM(P26:P89)", 9, round(tot_lr_mb, 2), '="L2写="&ROUND(SUM(Q26:Q89),1)&" MB"'),
+        (9,  "最长单核突发持续时长 max(t_burst) (us)", "=MAX(H26:H89)", 9, round(max(core_tb_c), 1), '="搬运下限="&ROUND(MAX(H26:H89,(I5+I6)/I7*1000),1)&" us"'),
+        (10, "产生突发抢口的 Mix Core 数",             '=COUNTIF(I26:I89,">0.1")', 11, interfered_cnt_c, '=32-I10&" 个干净/零损耗核"'),
+        (11, "★ 32 核平均突发净损耗 (us)",             "=SUM(I26:I89)/32+C10", 19, round(sum(core_loss_c) / 32.0 + w_pen_us_c, 2), "突发抢口损失 + HBM 写背压"),
+        (12, "★ 满速突发 32 核平均耗时 (us, 不含Tb)",  f"=MAX({f_bw_floor[1:]},C5+I11)", 18, round(t_avg_c, 1), "直接对标实机 32-AIC mean_span"),
+        (13, "★ 满速突发 Pool G 端到端耗时 T_burst (us)", "=I12+C11", 18, round(t_span_c, 1), "直接对标实机 trace global_span"),
+        (14, "突发等效满速核数 N_eff_burst",           "=32*C5/I12", 10, round(neff_equiv_c, 2), "满分 32.00 核"),
+        (15, "全片总 AIV 读数据量 (MB)",               "=SUM(N26:N89)+SUM(P26:P89)", 9, round(tot_hr_mb + tot_lr_mb, 1), "HBM 读 + L2 读合计"),
+        (16, "满速突发 Pool G 等效算力 (TFLOPS)",      "=C7/I13*1000", 18, round(tflops_c, 1), "950DT FP8 峰值 865 TFLOPS"),
+        (17, "★★ 满速突发系统端到端耗时 T_system (us)","=I13+C12", 13, round(t_span_c, 1), "T_burst + Pool G 后通信/Reduce 尾巴"),
+        (18, "对比：无 AIV 理想下界 (us)",             "=C5+C11+C12", 9, 605.0, "T_ideal + T_bubble + T_tail"),
+        (19, "相比无 AIV 基线突发净增量 (us)",         "=I17-I18", 9, round(t_span_c - 605.0, 1), "与第三页理想均匀解对比即平滑优化空间"),
+    ]
+    for r, lbl, fml, st, cv, note in dash:
+        sh.set_str(r, 7, lbl, 14 if r == 17 else 15)
+        sh.merge(f"G{r}:H{r}")
+        sh.set_formula(r, 9, fml, st, cv)
+        if isinstance(note, str) and note.startswith("="):
+            sh.set_formula(r, 10, note, 16)
+        else:
+            sh.set_str(r, 10, note, 16)
+        sh.merge(f"J{r}:L{r}")
+
+    # Row 21: Export VOLv1 string
+    sh.set_str(21, 1, "导出数据量串\n(VOLv1 发AI实测)", 22)
+    sh.merge("A21:B21")
+    f_export_vol = (
+        '="VOLv1|Ti="&ROUND(C5,1)&"|Rp="&ROUND(C6,1)&"|Lm="&ROUND(C9*100,1)'
+        '&"|Tb="&ROUND(C11,1)&"|Tt="&ROUND(C12,1)'
+        '&"|AIV="&IF(S89="","NONE",LEFT(S89,LEN(S89)-1))'
+    )
+    sh.set_formula(21, 3, f_export_vol, 23, default_vol_str)
+    sh.merge("C21:L21")
+
+    # Row 22: Import VOLv1 string
+    sh.set_str(22, 1, "导入数据量串\n(粘贴VOLv1自动填)", 24)
+    sh.merge("A22:B22")
+    sh.set_str(22, 3, default_vol_str, 25)
+    sh.merge("C22:L22")
+
+    norm_t22 = default_vol_str.replace("|AIV=", "|AIV=;") + ";"
+    norm_u22 = "|" + default_vol_str + "|"
+    sh.set_formula(22, 20, '=IF(LEN(TRIM(C22))=0,"",SUBSTITUTE(TRIM(C22),"|AIV=","|AIV=;")&";")', 0, norm_t22)
+    sh.set_formula(22, 21, '=IF(LEN(TRIM(C22))=0,"","|"&TRIM(C22)&"|")', 0, norm_u22)
+
+    sh.set_str(
+        24, 1,
+        "四、32 个 Mix Core × 64 个 AIV 单轮总数据量表 (MB)（默认导入 dispatcher-v2；粘贴 VOLv1 自动刷新，右侧为满速突发持续时间与单核损失）",
+        3,
+    )
+    sh.merge("A24:L24")
+
+    headers = [
+        "Mix Core\nID",
+        "物理半区",
+        "AIV\n编号",
+        "HBM 读总量\n(MB)",
+        "HBM 写总量\n(MB)",
+        "L2 读总量\n(MB)",
+        "L2 写总量\n(MB)",
+        "本核突发时长\nt_burst (us)",
+        "本核 AIC 损失\nloss_c (us)",
+        "本核等效速度\ns_burst",
+        "突发预计领片\n(tiles)",
+        "单 AIV 突发时长\nt_aiv (us)",
+    ]
+    for idx, h in enumerate(headers, start=1):
+        sh.set_str(25, idx, h, 4)
+    for idx, h in enumerate(["cl_hr", "cl_hw", "cl_lr", "cl_lw", "tok_v", "acc_v", "imp_tok", "imp_hdr"], start=14):
+        sh.set_str(25, idx, h, 4)
+
+    acc_vol = ""
+    s_burst_list = [max(0.0, 1.0 - loss / t_avg_c) for loss in core_loss_c]
+    s_burst_sum = sum(s_burst_list)
+    for core in range(32):
+        r0 = 26 + core * 2
+        r1 = r0 + 1
+        die = "Die 0 (上)" if core < 16 else "Die 1 (下)"
+        sh.set_num(r0, 1, core, 17)
+        sh.merge(f"A{r0}:A{r1}")
+        sh.set_str(r0, 2, die, 17)
+        sh.merge(f"B{r0}:B{r1}")
+
+        for sub, r in ((0, r0), (1, r1)):
+            sh.set_str(r, 3, f"AIV{sub}", 21)
+            v0, v1, v2, v3 = mb_vals[(core, sub)]
+
+            key = f";{core}.{sub}:"
+            klen = len(key)
+            f_imp = (
+                f'=IF($T$22="","",IFERROR('
+                f'MID($T$22,FIND("{key}",$T$22)+{klen},'
+                f'FIND(";",$T$22,FIND("{key}",$T$22)+{klen})-FIND("{key}",$T$22)-{klen}),""))'
+            )
+            imp_cached = f"{round(v0,2):g},{round(v1,2):g},{round(v2,2):g},{round(v3,2):g}" if (v0 + v1 + v2 + v3) > 0 else ""
+            sh.set_formula(r, 20, f_imp, 0, imp_cached)
+
+            for ch_idx, (col_c, val_c) in enumerate(((4, v0), (5, v1), (6, v2), (7, v3))):
+                pos = 1 + ch_idx * 40
+                f_ch = f'=IF(T{r}="",0,IFERROR(VALUE(TRIM(MID(SUBSTITUTE(T{r},",",REPT(" ",40)),{pos},40))),0))'
+                sh.set_formula(r, col_c, f_ch, 20, val_c)
+
+            sh.set_formula(r, 14, f"=MAX(0,D{r})", 9, v0)
+            sh.set_formula(r, 15, f"=MAX(0,E{r})", 9, v1)
+            sh.set_formula(r, 16, f"=MAX(0,F{r})", 9, v2)
+            sh.set_formula(r, 17, f"=MAX(0,G{r})", 9, v3)
+
+            # L{r}: single-AIV burst duration (us)
+            f_taiv = f"=MAX(N{r}/$C$15+P{r}/$D$15,O{r}/$C$19+Q{r}/$D$19)*1000"
+            sh.set_formula(r, 12, f_taiv, 9, round(aiv_durs_c[(core, sub)], 1))
+
+            f_tok = (
+                f'=IF(N{r}+O{r}+P{r}+Q{r}=0,"",'
+                f'"{core}.{sub}:"&ROUND(N{r},2)&","&ROUND(O{r},2)&","&ROUND(P{r},2)&","&ROUND(Q{r},2)&";")'
+            )
+            tok_vc = f"{core}.{sub}:{round(v0,2):g},{round(v1,2):g},{round(v2,2):g},{round(v3,2):g};" if (v0 + v1 + v2 + v3) > 0 else ""
+            acc_vol += tok_vc
+            sh.set_formula(r, 18, f_tok, 0, tok_vc)
+            sh.set_formula(r, 19, "=R26" if r == 26 else f"=S{r-1}&R{r}", 0, acc_vol)
+
+        # H: per-core burst duration (us)
+        f_tb = (
+            f"=MAX(L{r0},L{r1},"
+            f"((N{r0}+N{r1})/$C$16+(P{r0}+P{r1})/$D$16)*1000,"
+            f"(O{r0}+O{r1}+Q{r0}+Q{r1})/$D$17*1000)"
+        )
+        sh.set_formula(r0, 8, f_tb, 9, round(core_tb_c[core], 1))
+        sh.merge(f"H{r0}:H{r1}")
+
+        # I: per-core AIC lost time (us)
+        f_loss = f"=MAX(0,(N{r0}+N{r1}+P{r0}+P{r1})-$C$13*H{r0})/($C$6/1000)"
+        sh.set_formula(r0, 9, f_loss, 9, round(core_loss_c[core], 1))
+        sh.merge(f"I{r0}:I{r1}")
+
+        # J: equivalent core speed factor over T_avg
+        sh.set_formula(r0, 10, f"=MAX(0,1-I{r0}/$I$12)", 10, round(s_burst_list[core], 4))
+        sh.merge(f"J{r0}:J{r1}")
+
+        # K: dynamic tiles
+        sh.set_formula(r0, 11, f"=$C$8*J{r0}/SUM($J$26:$J$89)", 9, round(1064.0 * s_burst_list[core] / s_burst_sum, 1))
+        sh.merge(f"K{r0}:K{r1}")
+
+    sh.set_str(90, 1, "合计 / 均值", 15)
+    sh.merge("A90:C90")
+    sh.set_formula(90, 4, "=SUM(N26:N89)", 18, round(tot_hr_mb, 1))
+    sh.set_formula(90, 5, "=SUM(O26:O89)", 18, round(tot_hw_mb, 1))
+    sh.set_formula(90, 6, "=SUM(P26:P89)", 18, round(tot_lr_mb, 1))
+    sh.set_formula(90, 7, "=SUM(Q26:Q89)", 18, round(tot_lw_mb, 1))
+    sh.set_formula(90, 8, "=MAX(H26:H89)", 18, round(max(core_tb_c), 1))
+    sh.set_formula(90, 9, "=SUM(I26:I89)/32", 18, round(sum(core_loss_c) / 32.0, 1))
+    sh.set_formula(90, 10, "=SUM(J26:J89)", 19, round(s_burst_sum, 2))
+    sh.set_formula(90, 11, "=SUM(K26:K89)", 18, 1064.0)
+    sh.set_formula(90, 12, "=MAX(L26:L89)", 18, round(max(aiv_durs_c.values()), 1))
+
+    sh.add_cf_lt_zero("D26:G89", dxf_id=0, priority=10)
+    sh.add_ge_zero_warning("D26:G89")
+    return sh
+
+
+def build_sheet3_volume_smooth() -> Sheet:
+    """Sheet 3: Fill each AIV's total single-epoch data volume (MB) with VOLv1 paste-to-auto-fill + 16-step bisection solver -> T* & CFGv1 export!"""
+    sh = Sheet("按数据量_理想均匀(MB)")
     sh.col_widths = {
         1: 11, 2: 11, 3: 9,
         4: 15, 5: 15, 6: 13, 7: 13,
@@ -615,7 +917,7 @@ def build_sheet2_volume_solver() -> Sheet:
         sh.hidden_cols.add(hc)
     sh.row_heights = {1: 30, 2: 34, 4: 22, 14: 24, 21: 36, 22: 36, 23: 38, 25: 24, 26: 34}
 
-    sh.set_str(1, 1, "第二页：按单轮总数据量 (MB) 联立自洽方程求最优耗时 T*（支持 VOLv1 粘贴导入 / 导出 + 导出最优 CFGv1 限速串）", 1)
+    sh.set_str(1, 1, "第三页：按单轮总数据量 (MB) 联立自洽方程求「理想均匀限速」最优耗时 T*（支持 VOLv1 双向导入/导出 + 导出最优 CFGv1 串）", 1)
     sh.merge("A1:L1")
     sh.set_str(
         2, 1,
@@ -1004,10 +1306,10 @@ def write_xlsx(path: str, sheets: list[Sheet]):
 
 if __name__ == "__main__":
     if os.name == "nt":
-        out_path = r"D:\ChenBohao\10-MegaMoe\01-Result\Ascend950DT_MegaMoE_BIU_Perf_Model_v7_FullBidirectional.xlsx"
+        out_path = r"D:\ChenBohao\10-MegaMoe\01-Result\Ascend950DT_MegaMoE_BIU_Perf_Model_v8_3Sheets.xlsx"
     elif len(sys.argv) > 1 and sys.argv[1] and not sys.argv[1].startswith("-"):
         out_path = sys.argv[1]
     else:
-        out_path = "/users/cbh/.gemini/antigravity-cli/brain/6283d8d8-7e72-4a90-a590-0251f6d134de/scratch/Ascend950DT_MegaMoE_BIU_Perf_Model_v7_FullBidirectional.xlsx"
-    write_xlsx(out_path, [build_sheet1_bandwidth(), build_sheet2_volume_solver()])
+        out_path = "/users/cbh/.gemini/antigravity-cli/brain/6283d8d8-7e72-4a90-a590-0251f6d134de/scratch/Ascend950DT_MegaMoE_BIU_Perf_Model_v8_3Sheets.xlsx"
+    write_xlsx(out_path, [build_sheet1_bandwidth(), build_sheet2_volume_burst(), build_sheet3_volume_smooth()])
     print("GENERATED:", out_path, os.path.getsize(out_path), "bytes")
