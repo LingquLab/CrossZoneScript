@@ -107,8 +107,8 @@ def main() -> int:
         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
     )
     so = r.stdout.decode("utf-8", "replace").replace("\r", "")
-    if "BD\n" in so and "ED" in so:
-        sys.stdout.write(so.split("BD\n", 1)[1].split("ED", 1)[0].strip() + "\n")
+    if "BD\n" in so and "\nED" in so:
+        sys.stdout.write(so.split("BD\n", 1)[1].split("\nED", 1)[0].strip() + "\n")
     else:
         sys.stdout.write(json.dumps({"aborted": "parse_fail", "rc": r.returncode, "err": r.stderr.decode("utf-8", "replace")[-240:]}) + "\n")
     return 0
