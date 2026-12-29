@@ -162,16 +162,18 @@ __aicore__ inline void run_step3b_owner_probe(
         return;
     }
 
-    // Optional invalidating writer on aiv 10 (simulating NIC writing 64 x 64 B ready_gm lines)
+    // Optional invalidating writer on aiv 10 (simulating NIC writing 64 x 64 B ready_gm lines per owner)
     if (has_writer != 0u && aiv_idx == n_victim + n_owners) {
-        auto* ready_base = reinterpret_cast<__gm__ uint64_t*>(
-            static_cast<uintptr_t>(args.dut_aux_gm + 2097152ull));
         atomic_add32(&ctrl->int_ready_cnt, 1u);
         dsb_ddr();
         uint64_t val = 1ull;
         for (;;) {
-            for (uint32_t s = 0u; s < 64u; ++s) {
-                store64(ready_base + static_cast<uint64_t>(s) * 8ull, val);
+            for (uint32_t oid = 0u; oid < n_owners; ++oid) {
+                auto* owner_ready = reinterpret_cast<__gm__ uint64_t*>(
+                    static_cast<uintptr_t>(args.dut_aux_gm + 2097152ull + static_cast<uint64_t>(oid) * 4096ull));
+                for (uint32_t s = 0u; s < 64u; ++s) {
+                    store64(owner_ready + static_cast<uint64_t>(s) * 8ull, val);
+                }
             }
             dsb_ddr();
             ++val;

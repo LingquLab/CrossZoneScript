@@ -197,10 +197,11 @@ struct BenchContext {
 
         std::vector<double> wall_us;
         std::vector<double> skew_us;
+        std::vector<double> bw_gbps;
+        std::vector<double> bytes_vec;
         std::vector<double> int_gbps;
         std::vector<double> aux_a_vec;
         std::vector<double> aux_b_vec;
-        uint64_t total_dut_bytes = 0ull;
 
         const auto cid = static_cast<BenchCaseId>(base_args.case_id);
         const int total_runs = warmup + trials;
@@ -292,7 +293,10 @@ struct BenchContext {
             skew_us.push_back((max_dur >= min_dur && min_dur != ~0ull)
                                   ? static_cast<double>(max_dur - min_dur) / kCyclesPerUs
                                   : 0.0);
-            total_dut_bytes = sum_bytes;
+            bytes_vec.push_back(static_cast<double>(sum_bytes));
+            bw_gbps.push_back((w_us > 0.0)
+                                  ? (static_cast<double>(sum_bytes) / 1e9) / (w_us / 1e6)
+                                  : 0.0);
 
             // Aggregate interferer BW (both AIV role=2 and AIC role=5) + Poller QPS (role=4)
             double aiv_int_gbps = 0.0;
@@ -367,10 +371,8 @@ struct BenchContext {
         ts.int_bw_gbps = percentile(int_gbps, 0.50);
         ts.aux_a_p50 = percentile(aux_a_vec, 0.50);
         ts.aux_b_p50 = percentile(aux_b_vec, 0.50);
-        ts.dut_bytes_total = total_dut_bytes;
-        if (ts.dut_p50_us > 0.0) {
-            ts.dut_bw_gbps = (static_cast<double>(total_dut_bytes) / 1e9) / (ts.dut_p50_us / 1e6);
-        }
+        ts.dut_bytes_total = static_cast<uint64_t>(std::llround(percentile(bytes_vec, 0.50)));
+        ts.dut_bw_gbps = percentile(bw_gbps, 0.50);
         return ts;
     }
 
@@ -733,22 +735,12 @@ void run_step0p(BenchContext& ctx, int trials) {
         a.cold_l2 = 1u;
         const auto ts = ctx.run_trials(a, 1, 5, false);
 
-        char hstr[128];
-        std::snprintf(hstr, sizeof(hstr), "%s_H:%llu/%llu/%llu/%llu/%llu/%llu/%llu/%llu",
-                      (sm == 3u) ? "dev" : "cad",
-                      static_cast<unsigned long long>(ctx.last_aiv[1].bytes_moved),
-                      static_cast<unsigned long long>(ctx.last_aiv[2].bytes_moved),
-                      static_cast<unsigned long long>(ctx.last_aiv[3].bytes_moved),
-                      static_cast<unsigned long long>(ctx.last_aiv[4].bytes_moved),
-                      static_cast<unsigned long long>(ctx.last_aiv[5].bytes_moved),
-                      static_cast<unsigned long long>(ctx.last_aiv[6].bytes_moved),
-                      static_cast<unsigned long long>(ctx.last_aiv[7].bytes_moved),
-                      static_cast<unsigned long long>(ctx.last_aiv[8].bytes_moved));
         TrialStats out_ts = ts;
         out_ts.dut_bw_gbps = (ts.dut_p50_us * 1000.0) / 4096.0;
         out_ts.aux_a_p50 = static_cast<double>(ctx.last_aiv[0].aux_cycles_a);
         out_ts.aux_b_p50 = static_cast<double>(ctx.last_aiv[0].aux_cycles_b);
-        print_csv_row("Step0p_PChase", name, 1u, hstr, 1u, ProbeKind::kNone, 0u, out_ts, 0.0);
+        print_csv_row("Step0p_PChase", name, 1u, (sm == 3u) ? "PChase_Dev" : "PChase_Cached",
+                      1u, ProbeKind::kNone, 0u, out_ts, 0.0);
     };
 
     const uint32_t chase_mibs[] = {4u, 16u, 64u, 80u, 96u, 104u, 112u, 128u, 136u, 160u, 256u};
@@ -1122,7 +1114,7 @@ void run_step0y(BenchContext& ctx, int trials) {
         a.placement_mode = static_cast<uint32_t>(PlacementMode::kSpreadSub0);
         a.dut_cores = nc;
         a.sub_mode = 2u;
-        a.store_mode = 0u;  // NORMAL_LAST_VICTIM
+        a.store_mode = static_cast<uint32_t>(StoreMode::kNormalLastVictim);
         a.sweep_bytes = 4ull * 1024ull * 1024ull;  // 4 MiB total hot region
         a.iters = 64u;  // 4 MiB per core timed
         a.cold_l2 = 1u;
@@ -1130,19 +1122,20 @@ void run_step0y(BenchContext& ctx, int trials) {
         print_csv_row("Step0y_HotW", "hotw_4MiB_L2Last_c" + std::to_string(nc),
                       nc, "Spread_L2Last_4M", 1u, ProbeKind::kNone, 0u, ts, 0.0);
     }
-    struct HotWCfg { const char* name; uint32_t pmode; uint32_t nc; uint32_t smode; uint32_t mib; const char* tag; };
+    struct HotWCfg { const char* name; uint32_t pmode; uint32_t nc; StoreMode smode; uint32_t mib; const char* tag; };
     const HotWCfg hcfgs[] = {
-        {"hotw_4MiB_L2First_c32",       static_cast<uint32_t>(PlacementMode::kSpreadSub0), 32u, 1u,  4u, "Spread_L2First_4M"},
-        {"hotw_32MiB_L2Last_c32",       static_cast<uint32_t>(PlacementMode::kSpreadSub0), 32u, 0u, 32u, "Spread_L2Last_32M"},
-        {"hotw_32MiB_L2First_c32",      static_cast<uint32_t>(PlacementMode::kSpreadSub0), 32u, 1u, 32u, "Spread_L2First_32M"},
-        {"hotw_32MiB_L2Last_c64_pack",  static_cast<uint32_t>(PlacementMode::kPacked),     64u, 0u, 32u, "Packed64_L2Last_32M"},
+        {"hotw_4MiB_L2First_c32",       static_cast<uint32_t>(PlacementMode::kSpreadSub0), 32u, StoreMode::kNormalFirstVictim, 4u, "Spread_L2First_4M"},
+        {"hotw_32MiB_L2Last_c32",       static_cast<uint32_t>(PlacementMode::kSpreadSub0), 32u, StoreMode::kNormalLastVictim, 32u, "Spread_L2Last_32M"},
+        {"hotw_32MiB_L2First_c32",      static_cast<uint32_t>(PlacementMode::kSpreadSub0), 32u, StoreMode::kNormalFirstVictim,32u, "Spread_L2First_32M"},
+        {"hotw_32MiB_WTShare_c32",      static_cast<uint32_t>(PlacementMode::kSpreadSub0), 32u, StoreMode::kWriteThroughShare,32u, "Spread_WTShare_32M"},
+        {"hotw_32MiB_L2Last_c64_pack",  static_cast<uint32_t>(PlacementMode::kPacked),     64u, StoreMode::kNormalLastVictim, 32u, "Packed64_L2Last_32M"},
     };
     for (const auto& hc : hcfgs) {
         BenchArgs a = ctx.make_base_args(BenchCaseId::kStep0b_L2CapSweep);
         a.placement_mode = hc.pmode;
         a.dut_cores = hc.nc;
         a.sub_mode = 2u;
-        a.store_mode = hc.smode;
+        a.store_mode = static_cast<uint32_t>(hc.smode);
         a.sweep_bytes = static_cast<uint64_t>(hc.mib) * 1024ull * 1024ull;
         a.iters = (hc.nc == 64u) ? 32u : 64u;  // Keep total 128 MiB timed
         a.cold_l2 = 1u;
@@ -1151,20 +1144,21 @@ void run_step0y(BenchContext& ctx, int trials) {
     }
 
     // Group B: 100% prewarmed on-chip L2 concurrent R+W duplex (AuxA = Read GB/s, AuxB = Write GB/s)
-    struct RWCfg { const char* name; uint32_t pmode; uint32_t nc; uint32_t smode; uint32_t mib; uint32_t iters; const char* tag; };
+    struct RWCfg { const char* name; uint32_t pmode; uint32_t nc; StoreMode smode; uint32_t mib; uint32_t iters; const char* tag; };
     const RWCfg rwcfgs[] = {
-        {"rw_32blk_16R16W_L2Last",      static_cast<uint32_t>(PlacementMode::kSpreadSub0), 32u, 0u, 32u, 64u, "Spread32_16R16W_Last"},
-        {"rw_32blk_16R16W_L2First",     static_cast<uint32_t>(PlacementMode::kSpreadSub0), 32u, 1u, 32u, 64u, "Spread32_16R16W_First"},
-        {"rw_32blk_32R32W_L2Last",      static_cast<uint32_t>(PlacementMode::kPacked),     64u, 0u, 32u, 64u, "Packed64_32R32W_Last"},
-        {"rw_32blk_32R32W_L2First",     static_cast<uint32_t>(PlacementMode::kPacked),     64u, 1u, 32u, 64u, "Packed64_32R32W_First"},
-        {"rw_16blk_16R16W_half0_Last",  static_cast<uint32_t>(PlacementMode::kPacked),     32u, 0u, 16u, 64u, "Half0_16Blk_16R16W"},
+        {"rw_32blk_16R16W_L2Last",      static_cast<uint32_t>(PlacementMode::kSpreadSub0), 32u, StoreMode::kNormalLastVictim,  32u, 64u, "Spread32_16R16W_Last"},
+        {"rw_32blk_16R16W_L2First",     static_cast<uint32_t>(PlacementMode::kSpreadSub0), 32u, StoreMode::kNormalFirstVictim, 32u, 64u, "Spread32_16R16W_First"},
+        {"rw_32blk_32R32W_L2Last",      static_cast<uint32_t>(PlacementMode::kPacked),     64u, StoreMode::kNormalLastVictim,  32u, 64u, "Packed64_32R32W_Last"},
+        {"rw_32blk_32R32W_L2First",     static_cast<uint32_t>(PlacementMode::kPacked),     64u, StoreMode::kNormalFirstVictim, 32u, 64u, "Packed64_32R32W_First"},
+        {"rw_32blk_32R32W_WTShare",     static_cast<uint32_t>(PlacementMode::kPacked),     64u, StoreMode::kWriteThroughShare, 32u, 64u, "Packed64_32R32W_WTShare"},
+        {"rw_16blk_16R16W_half0_Last",  static_cast<uint32_t>(PlacementMode::kPacked),     32u, StoreMode::kNormalLastVictim,  16u, 64u, "Half0_16Blk_16R16W"},
     };
     for (const auto& rc : rwcfgs) {
         BenchArgs a = ctx.make_base_args(BenchCaseId::kStep0b_L2CapSweep);
         a.placement_mode = rc.pmode;
         a.dut_cores = rc.nc;
         a.sub_mode = 3u;
-        a.store_mode = rc.smode;
+        a.store_mode = static_cast<uint32_t>(rc.smode);
         a.sweep_bytes = static_cast<uint64_t>(rc.mib) * 1024ull * 1024ull;
         a.iters = rc.iters;
         a.cold_l2 = 1u;
@@ -1410,6 +1404,81 @@ void run_step0m(BenchContext& ctx, int trials) {
         }
         std::printf("\n");
         std::fflush(stdout);
+    }
+}
+
+void run_step0v(BenchContext& ctx, int trials) {
+    // Step 0v: Decouple Clean Read (48 MiB / 6-way) vs Dirty Write (64 MiB / 8-way) across AIV vs AIC & Victim Hint
+    //   flags: b0=prod_aic, b1=prod_write, b2=cons_aic, b3=stride_16m, b4=two_pass_warm
+    struct VCfg {
+        const char* group;
+        const char* name;
+        uint32_t nc;
+        uint32_t flags;
+        StoreMode smode;
+        uint32_t lmode;   // 0=L2Last, 1=L2First
+        uint32_t mib;
+        const char* tag;
+    };
+    const VCfg cfgs[] = {
+        // Group 1: Pure AIV (16 AIV0 on DDie 0): Clean Read vs Dirty Write
+        {"Step0v_AIV_Clean", "aiv16_cleanR_48M",        16u, 0u,      StoreMode::kNormalLastVictim,  0u, 48u, "AIV16_CleanR->AIV16_R"},
+        {"Step0v_AIV_Clean", "aiv16_cleanR_52M",        16u, 0u,      StoreMode::kNormalLastVictim,  0u, 52u, "AIV16_CleanR->AIV16_R"},
+        {"Step0v_AIV_Clean", "aiv16_cleanR_56M",        16u, 0u,      StoreMode::kNormalLastVictim,  0u, 56u, "AIV16_CleanR->AIV16_R"},
+        {"Step0v_AIV_Clean", "aiv16_cleanR_60M",        16u, 0u,      StoreMode::kNormalLastVictim,  0u, 60u, "AIV16_CleanR->AIV16_R"},
+        {"Step0v_AIV_Clean", "aiv16_cleanR_64M",        16u, 0u,      StoreMode::kNormalLastVictim,  0u, 64u, "AIV16_CleanR->AIV16_R"},
+        {"Step0v_AIV_Clean", "aiv16_cleanR_64M_2pass",  16u, 16u,     StoreMode::kNormalLastVictim,  0u, 64u, "AIV16_CleanR2x->AIV16_R"},
+        {"Step0v_AIV_Clean", "aiv16_cleanR_64M_L2First",16u, 0u,      StoreMode::kNormalFirstVictim, 1u, 64u, "AIV16_CleanR_First"},
+        {"Step0v_AIV_Clean", "aiv16_cleanR_72M",        16u, 0u,      StoreMode::kNormalLastVictim,  0u, 72u, "AIV16_CleanR->AIV16_R"},
+
+        {"Step0v_AIV_Dirty", "aiv16_dirtyW_48M",        16u, 2u,      StoreMode::kNormalLastVictim,  0u, 48u, "AIV16_DirtyW->AIV16_R"},
+        {"Step0v_AIV_Dirty", "aiv16_dirtyW_56M",        16u, 2u,      StoreMode::kNormalLastVictim,  0u, 56u, "AIV16_DirtyW->AIV16_R"},
+        {"Step0v_AIV_Dirty", "aiv16_dirtyW_64M",        16u, 2u,      StoreMode::kNormalLastVictim,  0u, 64u, "AIV16_DirtyW->AIV16_R"},
+        {"Step0v_AIV_Dirty", "aiv16_dirtyW_64M_L2First",16u, 2u,      StoreMode::kNormalFirstVictim, 1u, 64u, "AIV16_DirtyW_First"},
+        {"Step0v_AIV_Dirty", "aiv16_dirtyW_72M",        16u, 2u,      StoreMode::kNormalLastVictim,  0u, 72u, "AIV16_DirtyW->AIV16_R"},
+
+        // Group 2: Pure AIC (16 AIC on DDie 0, 64 KiB tiles): Clean Read vs Fixpipe Dirty Write
+        {"Step0v_AIC_Clean", "aic16_cleanR_48M",        16u, 1u|4u,   StoreMode::kNormalLastVictim,  0u, 48u, "AIC16_CleanR->AIC16_R"},
+        {"Step0v_AIC_Clean", "aic16_cleanR_56M",        16u, 1u|4u,   StoreMode::kNormalLastVictim,  0u, 56u, "AIC16_CleanR->AIC16_R"},
+        {"Step0v_AIC_Clean", "aic16_cleanR_64M",        16u, 1u|4u,   StoreMode::kNormalLastVictim,  0u, 64u, "AIC16_CleanR->AIC16_R"},
+        {"Step0v_AIC_Clean", "aic16_cleanR_64M_L2First",16u, 1u|4u,   StoreMode::kNormalFirstVictim, 1u, 64u, "AIC16_CleanR_First"},
+        {"Step0v_AIC_Clean", "aic16_cleanR_72M",        16u, 1u|4u,   StoreMode::kNormalLastVictim,  0u, 72u, "AIC16_CleanR->AIC16_R"},
+
+        {"Step0v_AIC_Dirty", "aic16_dirtyW_48M",        16u, 1u|2u|4u,StoreMode::kNormalLastVictim,  0u, 48u, "AIC16_FixW->AIC16_R"},
+        {"Step0v_AIC_Dirty", "aic16_dirtyW_56M",        16u, 1u|2u|4u,StoreMode::kNormalLastVictim,  0u, 56u, "AIC16_FixW->AIC16_R"},
+        {"Step0v_AIC_Dirty", "aic16_dirtyW_64M",        16u, 1u|2u|4u,StoreMode::kNormalLastVictim,  0u, 64u, "AIC16_FixW->AIC16_R"},
+        {"Step0v_AIC_Dirty", "aic16_dirtyW_72M",        16u, 1u|2u|4u,StoreMode::kNormalLastVictim,  0u, 72u, "AIC16_FixW->AIC16_R"},
+
+        // Group 3: Cross-engine check (AIV16 CleanR -> AIC16 R, AIV16 DirtyW -> AIC16 R at 64M)
+        {"Step0v_Cross",     "aiv16_cleanR_to_aic16_64M",16u, 4u,     StoreMode::kNormalLastVictim,  0u, 64u, "AIV16_CleanR->AIC16_R"},
+        {"Step0v_Cross",     "aiv16_dirtyW_to_aic16_64M",16u, 2u|4u,  StoreMode::kNormalLastVictim,  0u, 64u, "AIV16_DirtyW->AIC16_R"},
+
+        // Group 4: Single-core c0 Stride 16 MiB (G=3=6/8way, G=4=8/8way, G=5=10/8way) — Clean Read vs Dirty Write!
+        {"Step0v_1Core_S16M","c0_aiv_S16M_cleanR_G3",    1u, 8u,      StoreMode::kNormalLastVictim,  0u, 12u, "1AIV_S16M_CleanR_G3"},
+        {"Step0v_1Core_S16M","c0_aiv_S16M_cleanR_G4",    1u, 8u,      StoreMode::kNormalLastVictim,  0u, 16u, "1AIV_S16M_CleanR_G4"},
+        {"Step0v_1Core_S16M","c0_aiv_S16M_cleanR_G4_2x", 1u, 8u|16u,  StoreMode::kNormalLastVictim,  0u, 16u, "1AIV_S16M_CleanR2x_G4"},
+        {"Step0v_1Core_S16M","c0_aiv_S16M_cleanR_G5",    1u, 8u,      StoreMode::kNormalLastVictim,  0u, 20u, "1AIV_S16M_CleanR_G5"},
+        {"Step0v_1Core_S16M","c0_aiv_S16M_dirtyW_G3",    1u, 2u|8u,   StoreMode::kNormalLastVictim,  0u, 12u, "1AIV_S16M_DirtyW_G3"},
+        {"Step0v_1Core_S16M","c0_aiv_S16M_dirtyW_G4",    1u, 2u|8u,   StoreMode::kNormalLastVictim,  0u, 16u, "1AIV_S16M_DirtyW_G4"},
+        {"Step0v_1Core_S16M","c0_aiv_S16M_dirtyW_G5",    1u, 2u|8u,   StoreMode::kNormalLastVictim,  0u, 20u, "1AIV_S16M_DirtyW_G5"},
+        {"Step0v_1Core_S16M","c0_aic_S16M_cleanR_G3",    1u, 1u|4u|8u,StoreMode::kNormalLastVictim,  0u, 12u, "1AIC_S16M_CleanR_G3"},
+        {"Step0v_1Core_S16M","c0_aic_S16M_cleanR_G4",    1u, 1u|4u|8u,StoreMode::kNormalLastVictim,  0u, 16u, "1AIC_S16M_CleanR_G4"},
+        {"Step0v_1Core_S16M","c0_aic_S16M_dirtyW_G3",    1u, 1u|2u|4u|8u,StoreMode::kNormalLastVictim,0u,12u,"1AIC_S16M_DirtyW_G3"},
+        {"Step0v_1Core_S16M","c0_aic_S16M_dirtyW_G4",    1u, 1u|2u|4u|8u,StoreMode::kNormalLastVictim,0u,16u,"1AIC_S16M_DirtyW_G4"},
+    };
+    for (const auto& vc : cfgs) {
+        BenchArgs a = ctx.make_base_args(BenchCaseId::kStep0c_L2CapReadback);
+        a.placement_mode = static_cast<uint32_t>(PlacementMode::kSpreadSub0);
+        a.sub_mode = 19u;
+        a.dut_cores = vc.nc;
+        a.delay_us = vc.flags;
+        a.store_mode = static_cast<uint32_t>(vc.smode);
+        a.l2_read_mode = vc.lmode;
+        a.sweep_bytes = static_cast<uint64_t>(vc.mib) * 1024ull * 1024ull;
+        a.cold_l2 = 1u;
+        const bool cons_is_aic = ((vc.flags & 4u) != 0u);
+        const auto ts = ctx.run_trials(a, 1, trials, cons_is_aic);
+        print_csv_row(vc.group, vc.name, vc.nc, vc.tag, 1u, ProbeKind::kNone, 0u, ts, 0.0);
     }
 }
 
@@ -2108,6 +2177,7 @@ int main(int argc, char** argv) {
     if (step == "0r")                  run_step0r(ctx, trials);
     if (step == "0k")                  run_step0k(ctx, trials);
     if (step == "0m")                  run_step0m(ctx, trials);
+    if (step == "0v")                  run_step0v(ctx, trials);
     if (step == "all" || step == "1")  run_step1(ctx, trials);
     if (step == "all" || step == "2")  run_step2(ctx, trials);
     if (step == "all" || step == "3")  run_step3(ctx, trials);
