@@ -149,7 +149,7 @@ def main() -> int:
         print(f"UPLOAD_FAILED rc={r_up.returncode}\n{up_se[-1200:]}\n{up_so[-800:]}", file=sys.stderr)
         return 3
 
-    build_cmd = f"""set -euo pipefail
+    build_cmd = rf"""set -euo pipefail
 echo "=== BEGIN_BUILD ==="
 if [ -f /usr/local/Ascend/cann-9.2.2/set_env.sh ]; then
     source /usr/local/Ascend/cann-9.2.2/set_env.sh
