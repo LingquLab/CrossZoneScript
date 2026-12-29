@@ -230,10 +230,8 @@ def _run_pair(py_bin, ips, buf_mb, sleep_ms, dur_s, tmp_root: str):
         ]
         av = ["bash", "-s"] if ip == my_ip else _ssh(ip, "bash -s")
         p = subprocess.Popen(av, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True)
-        p.stdin.write("\n".join(lines) + "\n")
-        p.stdin.close()
         try:
-            so, se = p.communicate(timeout=max(75, int(dur_s) + 60))
+            so, se = p.communicate(input="\n".join(lines) + "\n", timeout=max(75, int(dur_s) + 60))
             return role, p.returncode, (so or ""), (se or "")[-220:]
         except subprocess.TimeoutExpired:
             try:
