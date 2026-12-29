@@ -669,10 +669,10 @@ def write_xlsx(path: str, sheets: list[Sheet]):
 
 if __name__ == "__main__":
     import sys
-    if len(sys.argv) > 1 and sys.argv[1]:
-        out_path = sys.argv[1]
-    elif os.name == "nt":
+    if os.name == "nt":
         out_path = r"D:\ChenBohao\10-MegaMoe\01-Result\Ascend950DT_MegaMoE_BIU_Perf_Model_v4_AutoParams.xlsx"
+    elif len(sys.argv) > 1 and sys.argv[1] and not sys.argv[1].startswith("-"):
+        out_path = sys.argv[1]
     else:
         out_path = "/users/cbh/.gemini/antigravity-cli/brain/6283d8d8-7e72-4a90-a590-0251f6d134de/scratch/Ascend950DT_MegaMoE_BIU_Perf_Model_v4_AutoParams.xlsx"
     write_xlsx(out_path, [build_sheet1(), build_sheet2(), build_sheet3()])
