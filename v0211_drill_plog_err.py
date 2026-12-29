@@ -3,37 +3,21 @@
 import argparse, json, shutil, subprocess, sys
 from pathlib import Path
 
-REMOTE = r'''import glob, json, os, re, shutil, subprocess, sys
-plog_dir = sys.argv[1]
-errs = []
-for fn in sorted(glob.glob(plog_dir + "/**/*.log", recursive=True)):
+REMOTE = r'''import glob, json, os, shlex, subprocess, sys
+lt = sys.argv[1]
+vc = [h.strip() for h in os.environ.get("VC_WORKER_HOSTS", "").split(",") if h.strip()]
+def ssh(ip, cmd):
+    return ["ssh","-F","none","-T","-i","/root/.ssh/id_rsa","-p","2222","-o","StrictHostKeyChecking=no","-o","UserKnownHostsFile=/dev/null","-o","BatchMode=yes","-o","ConnectTimeout=8","-o","LogLevel=ERROR",f"root@{ip}",cmd]
+code = f"import glob, json\nout={{}}\nfor f in sorted(glob.glob({(lt + '/hog_e1_*.log')!r}))[:4]:\n  t=open(f,encoding='utf-8',errors='replace').read()\n  out[f.split('/')[-1]]=t[-400:]\nerrs=[]\nfor f in sorted(glob.glob({(lt + '/plog_hog_e1/**/*.log')!r},recursive=True))[:40]:\n  for l in open(f,encoding='utf-8',errors='replace').read().splitlines():\n    if '[ERROR]' in l:\n      s=l.strip()[:200]\n      if s not in errs: errs.append(s)\n    if len(errs)>=6: break\n  if len(errs)>=6: break\nout['_plog_errs']=errs\nprint(json.dumps(out))"
+res = {}
+for idx in (0, 1):
+    av = ["python3", "-B", "-c", code] if idx == 0 else ssh(vc[idx], f"python3 -B -c {shlex.quote(code)}")
+    r = subprocess.run(av, capture_output=True, text=True, timeout=15)
     try:
-        lines = open(fn, encoding="utf-8", errors="replace").read().splitlines()
-    except OSError:
-        continue
-    for l in lines:
-        if "16666" in l or "ServerInit" in l or "HRaSocket" in l or "port[" in l.lower():
-            s = l.strip()[:260]
-            if s not in errs:
-                errs.append(s)
-                if len(errs) >= 12:
-                    break
-    if len(errs) >= 12:
-        break
-env_hits = set()
-so_hits = glob.glob("/usr/local/Ascend/cann-9.2.2/aarch64-linux/lib64/libhccl*.so") + glob.glob("/usr/local/Ascend/cann-9.2.2/lib64/libhccl*.so") + glob.glob("/usr/local/Ascend/cann-9.2.2/**/liborion*.so", recursive=True)
-for sp in so_hits[:6]:
-    try:
-        data = open(sp, "rb").read()
-    except OSError:
-        continue
-    for m in re.findall(rb"HCCL_[A-Z0-9_]*PORT[A-Z0-9_]*", data):
-        env_hits.add(m.decode("ascii", "ignore"))
-    for m in re.findall(rb"HCCL_[A-Z0-9_]*SOCK[A-Z0-9_]*", data):
-        env_hits.add(m.decode("ascii", "ignore"))
-    for m in re.findall(rb"HCCL_[A-Z0-9_]*RA_[A-Z0-9_]*", data):
-        env_hits.add(m.decode("ascii", "ignore"))
-print("BP"); print(json.dumps({"port_errs": errs, "so_hits": so_hits[:6], "hccl_port_envs": sorted(env_hits)})); print("EP")
+        res[str(idx)] = json.loads((r.stdout or "").strip().splitlines()[-1])
+    except Exception:
+        res[str(idx)] = {"rc": r.returncode, "out": (r.stdout or "")[-200:], "err": (r.stderr or "")[-200:]}
+print("BP"); print(json.dumps(res)); print("EP")
 '''
 
 def main():
