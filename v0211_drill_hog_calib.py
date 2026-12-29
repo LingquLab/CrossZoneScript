@@ -60,12 +60,9 @@ dist.init_process_group(
 )
 n_elems = (buf_mb * 1024 * 1024) // 2  # fp16
 tx = torch.ones(n_elems, dtype=torch.float16, device=f"npu:{local_rank}")
-rx = torch.empty_like(tx)
 # Warmup 2 rounds
 for _ in range(2):
-    ops = [dist.P2POp(dist.isend, tx, peer), dist.P2POp(dist.irecv, rx, peer)]
-    for w in dist.batch_isend_irecv(ops):
-        w.wait()
+    dist.all_reduce(tx)
 torch.npu.synchronize()
 free_b, total_b = torch.npu.mem_get_info()
 used_mib = round((total_b - free_b) / (1024 * 1024), 1)
@@ -91,9 +88,7 @@ if ctl_port == 0:
     bytes_sent = 0
     iters = 0
     while time.monotonic() - t0 < dur_s:
-        ops = [dist.P2POp(dist.isend, tx, peer), dist.P2POp(dist.irecv, rx, peer)]
-        for w in dist.batch_isend_irecv(ops):
-            w.wait()
+        dist.all_reduce(tx)
         torch.npu.synchronize()
         bytes_sent += buf_mb * 1024 * 1024
         iters += 1
@@ -101,11 +96,13 @@ if ctl_port == 0:
             time.sleep(sleep_ms / 1000.0)
     el = time.monotonic() - t0
     if rank == 0:
+        # Bus bandwidth factor for ring all_reduce = 2*(world-1)/world
+        bus_gbps = round((2.0 * (world_size - 1) / world_size) * (bytes_sent / 1e9) / el, 2)
         print("HOGSTAT=" + json.dumps({
             "buf_mb": buf_mb, "sleep_ms": sleep_ms, "iters": iters,
             "elapsed_s": round(el, 3),
-            "per_card_gbps_bidir_oneway": round((bytes_sent / 1e9) / el, 2),
-            "per_host_gbps_oneway": round((8 * bytes_sent / 1e9) / el, 2),
+            "per_card_gbps_bidir_oneway": bus_gbps,
+            "per_host_gbps_oneway": round(8 * bus_gbps, 2),
             "used_mib": used_mib, "alloc_mib": alloc_mib,
         }), flush=True)
 else:
@@ -127,20 +124,18 @@ else:
             time.sleep(0.02)
             continue
         ts = time.monotonic()
-        ops = [dist.P2POp(dist.isend, tx, peer), dist.P2POp(dist.irecv, rx, peer)]
-        for w in dist.batch_isend_irecv(ops):
-            w.wait()
+        dist.all_reduce(tx)
         torch.npu.synchronize()
         if sleep_ms > 0:
             time.sleep(sleep_ms / 1000.0)
         run_iters += 1
         run_s += time.monotonic() - ts
     if rank == 0:
-        gbps_card = round((run_iters * buf_mb * 1024 * 1024 / 1e9) / run_s, 2) if run_s > 0 else 0.0
+        bus_gbps = round((2.0 * (world_size - 1) / world_size) * (run_iters * buf_mb * 1024 * 1024 / 1e9) / run_s, 2) if run_s > 0 else 0.0
         print("HOGDONE=" + json.dumps({
             "run_iters": run_iters, "run_s": round(run_s, 3),
-            "per_card_gbps_oneway": gbps_card,
-            "per_host_gbps_oneway": round(8 * gbps_card, 2),
+            "per_card_gbps_oneway": bus_gbps,
+            "per_host_gbps_oneway": round(8 * bus_gbps, 2),
             "used_mib": used_mib, "alloc_mib": alloc_mib,
         }), flush=True)
 
@@ -194,6 +189,34 @@ def _free_port(start):
     raise RuntimeError("no free port")
 
 
+def _kill_own_hogs(ips):
+    my_ip = subprocess.run(["ip", "-4", "-o", "addr", "show", "eth0"], capture_output=True, text=True).stdout.split()[3].split("/")[0]
+    code = (
+        "import os, signal, time\n"
+        "me = os.getpid(); hit = []\n"
+        "for pid in os.listdir('/proc'):\n"
+        "  if not pid.isdigit() or int(pid)==me: continue\n"
+        "  try: c = open(f'/proc/{pid}/cmdline','rb').read().replace(b'\\x00',b' ').decode('utf-8','replace')\n"
+        "  except OSError: continue\n"
+        "  if 'txr_hog_calib.py' in c: hit.append(int(pid))\n"
+        "for p in hit:\n"
+        "  try: os.kill(p, signal.SIGTERM)\n"
+        "  except OSError: pass\n"
+        "if hit:\n"
+        "  time.sleep(1.5)\n"
+        "  for p in hit:\n"
+        "    try: os.kill(p, signal.SIGKILL)\n"
+        "    except OSError: pass\n"
+        "print('HK=' + str(len(hit)))\n"
+    )
+    def one(ip):
+        av = ["python3", "-B", "-"] if ip == my_ip else _ssh(ip, "python3 -B -")
+        r = subprocess.run(av, input=code, capture_output=True, text=True, timeout=20)
+        return ip, (r.stdout or "").strip()[-16:]
+    with concurrent.futures.ThreadPoolExecutor(max_workers=len(ips)) as ex:
+        return dict(ex.map(one, ips))
+
+
 def _run_pair(py_bin, ips, buf_mb, sleep_ms, dur_s, tmp_root: str):
     w0_ip, w1_ip = ips[0], ips[1]
     port = _free_port(31620)
@@ -211,6 +234,7 @@ def _run_pair(py_bin, ips, buf_mb, sleep_ms, dur_s, tmp_root: str):
             procs_sh.append(f"{shlex.quote(py_bin)} -B {shlex.quote(script)} {role} {lr} {w0_ip} {port} {buf_mb} {sleep_ms} {dur_s} 0 >{shlex.quote(lf)} 2>&1 &")
         lines = [
             "set -uo pipefail",
+            "trap 'kill -TERM $(jobs -p) 2>/dev/null || true; sleep 0.5; kill -KILL $(jobs -p) 2>/dev/null || true' EXIT TERM INT",
             f"mkdir -p {shlex.quote(tmp_root)}",
             "source /usr/local/Ascend/cann-9.2.2/set_env.sh >/dev/null 2>&1 || source /usr/local/Ascend/ascend-toolkit/set_env.sh >/dev/null 2>&1 || true",
             *aexp,
@@ -225,28 +249,31 @@ def _run_pair(py_bin, ips, buf_mb, sleep_ms, dur_s, tmp_root: str):
             *procs_sh,
             "rc=0",
             "for p in $(jobs -p); do wait $p || rc=$?; done",
-            f"cat {shlex.quote(tmp_root + '/hog_r0_d0.log')} 2>/dev/null | grep -E 'HOGSTAT|Error|Traceback' | tail -n 5 || true" if role == 0 else "true",
+            f"cat {shlex.quote(tmp_root + '/hog_r0_d0.log')} 2>/dev/null | tail -n 6 || true" if role == 0 else "true",
             "exit $rc",
         ]
         av = ["bash", "-s"] if ip == my_ip else _ssh(ip, "bash -s")
         p = subprocess.Popen(av, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True)
         try:
-            so, se = p.communicate(input="\n".join(lines) + "\n", timeout=max(75, int(dur_s) + 60))
+            so, se = p.communicate(input="\n".join(lines) + "\n", timeout=max(60, int(dur_s) + 45))
             return role, p.returncode, (so or ""), (se or "")[-220:]
         except subprocess.TimeoutExpired:
             try:
                 os.killpg(p.pid, signal.SIGTERM)
             except OSError:
                 pass
-            time.sleep(1.5)
+            time.sleep(1.0)
             try:
                 os.killpg(p.pid, signal.SIGKILL)
             except OSError:
                 pass
             return role, 124, "", "timeout"
 
-    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as ex:
-        res = list(ex.map(launch, [0, 1]))
+    try:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as ex:
+            res = list(ex.map(launch, [0, 1]))
+    finally:
+        _kill_own_hogs([w0_ip, w1_ip])
     stat = None
     for role, rc, so, se in res:
         if role == 0:
@@ -271,15 +298,21 @@ def main():
             l2 = next((str(lv.get("net_instance_id", ""))[:8] for lv in d.get("level_list", []) if lv.get("net_layer") == 2), "")
             topo_info[str(ni)] = {"l1": l1, "l2": l2}
     ips = [my_ip if i == 0 else subprocess.run(_ssh(vc[i], "ip -4 -o addr show eth0"), capture_output=True, text=True, timeout=15).stdout.split()[3].split("/")[0] for i in idxs]
+    # Clean strictly our own lingering txr_hog_calib.py PIDs from prior timed-out calib before checking idle
+    cleaned = _kill_own_hogs([ips[0], ips[1]])
+    time.sleep(1.0)
     pre = _idle(ips)
     if not all(v.get("ok") and v.get("idle") == 8 and not v.get("leftover") for v in pre.values()):
-        print("BCAL"); print(json.dumps({"aborted": "not_idle", "idxs": idxs, "pre": pre})); print("ECAL"); return
+        print("BCAL"); print(json.dumps({"aborted": "not_idle", "cleaned": cleaned, "idxs": idxs, "pre": pre})); print("ECAL"); return
 
     tmp_root = rcfg["local_tmp_root"]
     py_bin = rcfg["python_bin"]
     runs = []
-    for buf_mb, sleep_ms in [(128, 0.0), (128, 6.0), (128, 12.0), (128, 20.0)]:
-        runs.append(_run_pair(py_bin, ips, buf_mb, sleep_ms, 4.0, tmp_root))
+    for buf_mb, sleep_ms in [(128, 0.0), (128, 8.0), (128, 16.0), (128, 25.0)]:
+        r1 = _run_pair(py_bin, ips, buf_mb, sleep_ms, 4.0, tmp_root)
+        runs.append(r1)
+        if not r1.get("stat"):
+            break
 
     # Compute fraction vs peak
     peak = max(((x.get("stat") or {}).get("per_card_gbps_bidir_oneway") or 0.0) for x in runs)
