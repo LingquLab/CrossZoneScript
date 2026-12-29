@@ -352,14 +352,15 @@ def _idle_and_tmp(ips):
         "import json, os, subprocess\nfrom pathlib import Path\n"
         "smi=subprocess.run(['npu-smi','info'],capture_output=True,text=True,timeout=10).stdout\n"
         "idle=sum(1 for l in smi.splitlines() if 'No running processes found in NPU' in l)\n"
-        "me=os.getpid(); left=[]\n"
+        "me=os.getpid(); left=[]; ext=[]\n"
         "for pid in os.listdir('/proc'):\n"
         "  if not pid.isdigit() or int(pid)==me: continue\n"
         "  try: c=open(f'/proc/{pid}/cmdline','rb').read().replace(b'\\x00',b' ').decode('utf-8','replace')\n"
         "  except OSError: continue\n"
         "  if any(k in c for k in ('gatea_','torchrun','pretrain_omni','txr_hog_')): left.append(int(pid))\n"
+        "  if any(k in c for k in ('a5_clock','a5_zerocopy','perf_pr')): ext.append(c.strip()[:40])\n"
         "tl=sum(1 for r in Path('/tmp').glob('tilexr-link-*') for p in r.rglob('*') if p.is_file())\n"
-        "print('BI'); print(json.dumps({'host':os.uname().nodename.split('.')[0],'idle':idle,'left':left,'tl':tl})); print('EI')\n"
+        "print('BI'); print(json.dumps({'host':os.uname().nodename.split('.')[0],'idle':idle,'left':left,'ext':ext[:3],'tl':tl})); print('EI')\n"
     )
     def one(it):
         idx, ip = it
@@ -488,10 +489,29 @@ def main():
     my_ip = _local_ip()
     all_ips = [my_ip if i == 0 else subprocess.run(_ssh(vc[i], "ip -4 -o addr show eth0"), capture_output=True, text=True, timeout=15).stdout.split()[3].split("/")[0] for i in range(len(vc))]
     idxs_32 = list(rcfg.get("idxs_32", [0, 1, 2, 3]))
-    pre_all = _idle_and_tmp(all_ips)
+    wait_pre_s = int(rcfg.get("wait_pre_s", 0))
+    confirm_s = int(rcfg.get("confirm_s", 10))
+    pre_dl = time.monotonic() + wait_pre_s
+    pre_ok = False
+    pre_all = {}
+    while True:
+        pre_all = _idle_and_tmp(all_ips)
+        need_keys = [str(i) for i in (range(len(all_ips)) if 64 in rcfg.get("scales", [32, 64]) and rcfg.get("require_all8_pre", False) else idxs_32)]
+        if all(pre_all.get(k, {}).get("ok") and pre_all[k].get("idle") == 8 and not pre_all[k].get("left") and not pre_all[k].get("ext") for k in need_keys):
+            if confirm_s > 0:
+                time.sleep(confirm_s)
+                pre_all = _idle_and_tmp(all_ips)
+                if all(pre_all.get(k, {}).get("ok") and pre_all[k].get("idle") == 8 and not pre_all[k].get("left") and not pre_all[k].get("ext") for k in need_keys):
+                    pre_ok = True
+                    break
+            else:
+                pre_ok = True
+                break
+        if time.monotonic() >= pre_dl:
+            break
+        time.sleep(15.0)
     target_32_ips = [all_ips[i] for i in idxs_32]
-    pre_32 = {str(k): pre_all[str(i)] for k, i in enumerate(idxs_32)}
-    if not all(v.get("ok") and v.get("idle") == 8 and not v.get("left") for v in pre_32.values()):
+    if not pre_ok:
         print("BGA"); print(json.dumps({"aborted": "not_idle_32", "idxs_32": idxs_32, "pre_all": pre_all})); print("EGA"); return
 
     # Install only on idle nodes first (install all 8 only when 64P is requested & idle)
@@ -515,10 +535,10 @@ def main():
             last8 = {}
             while time.monotonic() <= dl:
                 last8 = _idle_and_tmp(all_ips)
-                if all(v.get("ok") and v.get("idle") == 8 and not v.get("left") for v in last8.values()):
-                    time.sleep(3.0)
+                if all(v.get("ok") and v.get("idle") == 8 and not v.get("left") and not v.get("ext") for v in last8.values()):
+                    time.sleep(confirm_s if confirm_s > 0 else 3.0)
                     last8 = _idle_and_tmp(all_ips)
-                    if all(v.get("ok") and v.get("idle") == 8 and not v.get("left") for v in last8.values()):
+                    if all(v.get("ok") and v.get("idle") == 8 and not v.get("left") and not v.get("ext") for v in last8.values()):
                         ok8 = True
                         break
                 time.sleep(5.0)
