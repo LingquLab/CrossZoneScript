@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Read-only probe: inspect NPU processes and launcher chains on worker-0..15."""
+"""Compact read-only probe: inspect NPU processes and launchers on worker-0..15 (<= 6000 bytes)."""
 
 from __future__ import annotations
 
@@ -44,12 +44,13 @@ KV_SECRET_RE = re.compile(
 )
 URL_CRED_RE = re.compile(r"(://)([^/\s:@]+):([^/\s@]+)(@)")
 KW_RE = re.compile(
-    r"(train|pretrain|finetune|torchrun|msrun|deepspeed|mindspeed|megatron|full5|clock|a5_clock|ray|mpirun|pdsh|ascend)",
+    r"(train|pretrain|finetune|torchrun|msrun|deepspeed|mindspeed|megatron|full5|clock|a5_clock|msopprof|calib|ray|mpirun|pdsh|bisheng|tar)",
     re.IGNORECASE,
 )
-EXCLUDE_RE = re.compile(r"\b(sleep|sshd|jupyter|jupyterlab)\b", re.IGNORECASE)
+EXCLUDE_RE = re.compile(r"\b(sleep|sshd|jupyter|jupyterlab|ma-training-toolkit)\b", re.IGNORECASE)
+NUM_RE = re.compile(r"\b\d+\b")
 
-def clean(text, limit=200):
+def clean(text, limit=120):
     s = str(text or "")
     s = URL_CRED_RE.sub(r"\1***:***\4", s)
     s = FLAG_SECRET_RE.sub(r"\1<redacted>", s)
@@ -58,13 +59,16 @@ def clean(text, limit=200):
     s = re.sub(r"\s+", " ", s).strip()
     return s[:limit]
 
+def norm_key(cmd):
+    return NUM_RE.sub("<N>", cmd or "")[:120]
+
 def get_cwd(pid):
     try:
-        return clean(os.readlink("/proc/" + str(pid) + "/cwd"), 160)
+        return clean(os.readlink("/proc/" + str(pid) + "/cwd"), 60)
     except Exception:
         return ""
 
-def parse_npu_procs(text):
+def parse_npu_rows(text):
     in_proc = False
     rows = []
     for raw in text.splitlines():
@@ -76,164 +80,87 @@ def parse_npu_procs(text):
             body = line.strip("|")
             if "No running processes" in body:
                 continue
-            toks = body.split()
-            if len(toks) >= 3 and any(t.isdigit() for t in toks[:2]):
-                npu_id = toks[0]
-                pid = None
-                pid_idx = -1
-                for i in range(1, min(len(toks), 4)):
-                    if toks[i].isdigit():
-                        pid = int(toks[i])
-                        pid_idx = i
-                        break
-                if pid is None:
-                    for i in range(len(toks)):
-                        if toks[i].isdigit():
-                            pid = int(toks[i])
-                            pid_idx = i
-                            break
-                proc_name = ""
-                mem = ""
-                if pid is not None:
-                    rest = toks[pid_idx + 1:]
-                    if len(rest) >= 2:
-                        mem = rest[-1]
-                        proc_name = " ".join(rest[:-1])
-                    elif rest:
-                        proc_name = rest[0]
-                rows.append({
-                    "npu_id": clean(npu_id, 16),
-                    "pid": pid,
-                    "proc_name": clean(proc_name, 80),
-                    "mem": clean(mem, 32),
-                })
+            toks = body.replace("|", " ").split()
+            if len(toks) >= 3 and toks[0].isdigit() and toks[1].isdigit():
+                rows.append((int(toks[0]), int(toks[1])))
     return rows
 
 def parse_ps():
     p = subprocess.run(
-        ["ps", "-eo", "pid=,ppid=,pgid=,user=,etime=,comm=,args="],
+        ["ps", "-eo", "pid=,ppid=,user=,etime=,comm=,args="],
         capture_output=True,
         text=True,
         timeout=10,
     )
     if p.returncode != 0:
-        return {}, clean(p.stderr, 200)
+        return {}
     procs = {}
     for raw in p.stdout.splitlines():
-        parts = raw.strip().split(None, 6)
-        if len(parts) < 6:
+        parts = raw.strip().split(None, 5)
+        if len(parts) < 5:
             continue
         try:
             pid = int(parts[0])
             ppid = int(parts[1])
-            pgid = int(parts[2])
         except ValueError:
             continue
-        user = clean(parts[3], 40)
-        etime = clean(parts[4], 32)
-        comm = clean(parts[5], 64)
-        args = clean(parts[6] if len(parts) > 6 else parts[5], 200)
+        user = clean(parts[2], 24)
+        etime = clean(parts[3], 16)
+        comm = clean(parts[4], 32)
+        args = clean(parts[5] if len(parts) > 5 else parts[4], 160)
         procs[pid] = {
             "pid": pid,
             "ppid": ppid,
-            "pgid": pgid,
             "user": user,
             "etime": etime,
             "comm": comm,
             "cmdline": args,
         }
-    return procs, ""
-
-def get_ancestors(pid, pmap):
-    out = []
-    seen = set()
-    cur = pmap.get(pid)
-    if not cur:
-        return out
-    ppid = cur["ppid"]
-    for _ in range(4):
-        if ppid <= 1 or ppid in seen:
-            break
-        seen.add(ppid)
-        par = pmap.get(ppid)
-        if not par:
-            break
-        out.append({
-            "pid": par["pid"],
-            "ppid": par["ppid"],
-            "pgid": par["pgid"],
-            "comm": par["comm"],
-            "cmdline": par["cmdline"][:140],
-        })
-        ppid = par["ppid"]
-    return out
+    return procs
 
 def main():
     npu_res = subprocess.run(["npu-smi", "info"], capture_output=True, text=True, timeout=15)
     if npu_res.returncode != 0:
-        print(json.dumps({
-            "ok": False,
-            "error": "npu_smi_failed",
-            "rc": npu_res.returncode,
-            "stderr": clean(npu_res.stderr, 200),
-        }, ensure_ascii=False))
+        print(json.dumps({"ok": False, "error": "npu_smi_rc_" + str(npu_res.returncode)}))
         return
-    rows = parse_npu_procs(npu_res.stdout)
-    pmap, ps_err = parse_ps()
+    rows = parse_npu_rows(npu_res.stdout)
+    pmap = parse_ps()
     my_pid = os.getpid()
-
-    by_pid = {}
-    for row in rows:
-        pid = row["pid"]
-        if pid is None:
-            continue
-        ent = by_pid.setdefault(pid, {"npus": [], "proc_name": row["proc_name"], "mems": []})
-        if row["npu_id"] not in ent["npus"]:
-            ent["npus"].append(row["npu_id"])
-        if row["mem"]:
-            ent["mems"].append(row["mem"])
+    unique_pids = sorted({pid for _, pid in rows})
 
     groups = {}
-    for pid in sorted(by_pid):
-        info = by_pid[pid]
+    for pid in unique_pids:
         p = pmap.get(pid)
         comm = p["comm"] if p else ""
-        cmdline = p["cmdline"] if p else ""
-        ppid = p["ppid"] if p else -1
-        pgid = p["pgid"] if p else -1
-        user = p["user"] if p else ""
-        etime = p["etime"] if p else ""
+        cmd = (p["cmdline"] if p else "")[:100]
+        etime = (p["etime"] if p else "")[:16]
         cwd = get_cwd(pid)
-        key = (info["proc_name"], comm, cmdline[:120], ppid)
-        g = groups.get(key)
-        if g is None:
-            g = {
-                "count": 0,
-                "npus": [],
-                "pids": [],
-                "pgids": [],
-                "user": user,
-                "etime": etime,
-                "cwd": cwd,
-                "proc_name": info["proc_name"],
+        ppid = p["ppid"] if p else -1
+        par = pmap.get(ppid) if ppid > 1 else None
+        par_comm = (par["comm"] if par else "")[:32]
+        par_cmd = (par["cmdline"] if par else "")[:80]
+        gkey = (comm, norm_key(cmd), par_comm, norm_key(par_cmd))
+        ent = groups.get(gkey)
+        if ent is None:
+            groups[gkey] = {
+                "cnt": 1,
                 "comm": comm,
-                "cmdline": cmdline[:200],
-                "ancestors": get_ancestors(pid, pmap),
+                "cmd": cmd,
+                "cwd": cwd,
+                "etime": etime,
+                "par": par_comm,
+                "par_cmd": par_cmd,
             }
-            groups[key] = g
-        g["count"] += 1
-        for n in info["npus"]:
-            if n not in g["npus"] and len(g["npus"]) < 16:
-                g["npus"].append(n)
-        if len(g["pids"]) < 16:
-            g["pids"].append(pid)
-        if pgid >= 0 and pgid not in g["pgids"] and len(g["pgids"]) < 8:
-            g["pgids"].append(pgid)
+        else:
+            ent["cnt"] += 1
 
-    launchers = []
+    npu_groups = sorted(groups.values(), key=lambda x: (-x["cnt"], x["comm"]))[:4]
+
+    lnch = []
     seen_l = set()
+    pid_set = set(unique_pids)
     for pid in sorted(pmap):
-        if pid == my_pid or pid in by_pid:
+        if pid <= 1 or pid == my_pid or pid in pid_set:
             continue
         p = pmap[pid]
         if p["cmdline"].startswith("python3 -"):
@@ -241,44 +168,38 @@ def main():
         if EXCLUDE_RE.search(p["comm"]) or EXCLUDE_RE.search(p["cmdline"]):
             continue
         if KW_RE.search(p["comm"]) or KW_RE.search(p["cmdline"]):
-            lkey = (p["comm"], p["cmdline"][:120], p["ppid"])
-            if lkey in seen_l:
+            lk = (p["comm"], norm_key(p["cmdline"]))
+            if lk in seen_l:
                 continue
-            seen_l.add(lkey)
-            launchers.append({
-                "pid": p["pid"],
-                "ppid": p["ppid"],
-                "pgid": p["pgid"],
-                "user": p["user"],
-                "etime": p["etime"],
-                "comm": p["comm"],
-                "cwd": get_cwd(pid),
-                "cmdline": p["cmdline"][:200],
+            seen_l.add(lk)
+            lnch.append({
+                "comm": p["comm"][:32],
+                "etime": p["etime"][:16],
+                "cmd": p["cmdline"][:100],
             })
-            if len(launchers) >= 6:
+            if len(lnch) >= 3:
                 break
 
-    out = {
+    print(json.dumps({
         "ok": True,
-        "npu_proc_count": len(rows),
-        "unique_pids": len(by_pid),
-        "npu_groups": list(groups.values())[:8],
-        "notable_launchers": launchers,
-    }
-    if ps_err:
-        out["ps_err"] = ps_err
-    print(json.dumps(out, ensure_ascii=False))
+        "occ": len(rows),
+        "npu": npu_groups,
+        "lnch": lnch,
+    }, ensure_ascii=False))
 
 main()
 """
 
-CONTROLLER_PY = r"""import concurrent.futures, json, subprocess
+CONTROLLER_PY = r"""import concurrent.futures, json, re, subprocess
 
 job_name = CFG["job_name"]
 worker_probe_py = CFG["worker_probe_py"]
+NUM_RE = re.compile(r"\b\d+\b")
+
+def nkey(s):
+    return NUM_RE.sub("<N>", str(s or ""))
 
 def probe_one(idx):
-    name = "worker-" + str(idx)
     if idx == 0:
         cmd = ["python3", "-"]
     else:
@@ -297,7 +218,7 @@ def probe_one(idx):
     except Exception as exc:
         return idx, {"ok": False, "error": type(exc).__name__}
     if p.returncode != 0:
-        return idx, {"ok": False, "error": "rc_" + str(p.returncode), "stderr": (p.stderr or "").strip()[:160]}
+        return idx, {"ok": False, "error": "rc_" + str(p.returncode)}
     lines = [ln.strip() for ln in (p.stdout or "").splitlines() if ln.strip()]
     if not lines:
         return idx, {"ok": False, "error": "empty_stdout"}
@@ -310,25 +231,36 @@ with concurrent.futures.ThreadPoolExecutor(max_workers=16) as ex:
     results = dict(ex.map(probe_one, range(16)))
 
 occ = {}
-busy_details = {}
 errors = {}
+sig_map = {}
 for idx in range(16):
     name = "worker-" + str(idx)
     r = results.get(idx) or {"ok": False, "error": "missing"}
     if not r.get("ok"):
         occ[name] = -1
-        errors[name] = r
+        errors[name] = r.get("error", "err")
         continue
-    cnt = int(r.get("npu_proc_count", 0))
+    cnt = int(r.get("occ", 0))
     occ[name] = cnt
-    if cnt > 0 or r.get("notable_launchers"):
-        busy_details[name] = {
-            "npu_proc_count": cnt,
-            "unique_pids": r.get("unique_pids", 0),
-            "npu_groups": r.get("npu_groups", []),
-            "notable_launchers": r.get("notable_launchers", []),
+    npu = r.get("npu") or []
+    lnch = r.get("lnch") or []
+    if cnt == 0 and not lnch:
+        continue
+    nsig = [(g.get("cnt"), g.get("comm"), nkey(g.get("cmd")), g.get("par"), nkey(g.get("par_cmd"))) for g in npu]
+    lsig = [(l.get("comm"), nkey(l.get("cmd"))) for l in lnch]
+    skey = json.dumps([cnt, nsig, lsig], ensure_ascii=False, sort_keys=True)
+    ent = sig_map.get(skey)
+    if ent is None:
+        sig_map[skey] = {
+            "workers": [name],
+            "occ": cnt,
+            "npu": npu,
+            "lnch": lnch,
         }
+    else:
+        ent["workers"].append(name)
 
+groups = list(sig_map.values())
 cabA_idle = [i for i in range(0, 8) if occ.get("worker-" + str(i)) == 0]
 cabB_idle = [i for i in range(8, 16) if occ.get("worker-" + str(i)) == 0]
 
@@ -337,48 +269,47 @@ report = {
     "occupancy": occ,
     "cabA_idle": cabA_idle,
     "cabB_idle": cabB_idle,
-    "busy_details": busy_details,
+    "groups": groups,
 }
 if errors:
     report["errors"] = errors
 
-encoded = json.dumps(report, ensure_ascii=False)
-if len(encoded.encode("utf-8")) > 15500:
-    sig_map = {}
-    for wname, detail in busy_details.items():
-        gsig = [
-            (g.get("proc_name"), g.get("comm"), (g.get("cmdline") or "")[:120],
-             [(a.get("comm"), (a.get("cmdline") or "")[:100]) for a in (g.get("ancestors") or [])])
-            for g in (detail.get("npu_groups") or [])
-        ]
-        lsig = [
-            (l.get("comm"), (l.get("cmdline") or "")[:120])
-            for l in (detail.get("notable_launchers") or [])
-        ]
-        key = json.dumps({"g": gsig, "l": lsig, "c": detail.get("npu_proc_count")}, ensure_ascii=False, sort_keys=True)
-        ent = sig_map.get(key)
-        if ent is None:
-            sig_map[key] = {
-                "workers": [wname],
-                "sample_worker": wname,
-                "npu_proc_count": detail.get("npu_proc_count"),
-                "npu_groups": detail.get("npu_groups", []),
-                "notable_launchers": detail.get("notable_launchers", []),
+raw = json.dumps(report, ensure_ascii=False, separators=(",", ":"))
+if len(raw.encode("utf-8")) > 6000:
+    slim = []
+    for g in groups[:12]:
+        slim_npu = [
+            {
+                "cnt": x.get("cnt"),
+                "comm": str(x.get("comm", ""))[:24],
+                "cmd": str(x.get("cmd", ""))[:60],
+                "cwd": str(x.get("cwd", ""))[:40],
+                "par": str(x.get("par", ""))[:24],
+                "par_cmd": str(x.get("par_cmd", ""))[:40],
             }
-        else:
-            ent["workers"].append(wname)
-    report = {
-        "ok": True,
-        "occupancy": occ,
-        "cabA_idle": cabA_idle,
-        "cabB_idle": cabB_idle,
-        "collapsed": True,
-        "busy_signatures": list(sig_map.values()),
-    }
-    if errors:
-        report["errors"] = errors
+            for x in (g.get("npu") or [])[:4]
+        ]
+        slim_lnch = [
+            {
+                "comm": str(x.get("comm", ""))[:24],
+                "cmd": str(x.get("cmd", ""))[:60],
+            }
+            for x in (g.get("lnch") or [])[:3]
+        ]
+        slim.append({
+            "workers": g.get("workers"),
+            "occ": g.get("occ"),
+            "npu": slim_npu,
+            "lnch": slim_lnch,
+        })
+    report["groups"] = slim
+    report["trimmed"] = True
+    raw = json.dumps(report, ensure_ascii=False, separators=(",", ":"))
+    while len(raw.encode("utf-8")) > 6000 and report["groups"]:
+        report["groups"].pop()
+        raw = json.dumps(report, ensure_ascii=False, separators=(",", ":"))
 
-print("__MA_JSON__" + json.dumps(report, ensure_ascii=False))
+print("__MA_JSON__" + raw)
 """
 
 
