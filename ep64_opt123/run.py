@@ -1,11 +1,40 @@
 #!/usr/bin/env python3
 """Deploy DeepGEMM-Ascend opt123 to a ModelArts 8-node (64P) a5-e cluster and run end-to-end A/B + msprof PMU."""
+from __future__ import annotations
+
 import argparse
+import json
 import os
-import shutil
+from pathlib import Path
+import re
 import subprocess
 import sys
-from pathlib import Path
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+REPO_ROOT = SCRIPT_DIR.parent
+sys.path.insert(0, str(REPO_ROOT / "modelarts"))
+
+import modelarts_workers as mw  # noqa: E402
+
+CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+
+
+def clean_text(s: str) -> str:
+    s = s.replace("\r\n", "\n").replace("\r", "\n")
+    return CTRL_RE.sub("", s)
+
+
+def resolve_key(parsed: dict) -> Path:
+    key_pair = parsed.get("key_pair")
+    if not key_pair:
+        raise RuntimeError("No key_pair found in job_text")
+    home = Path.home()
+    dirs = [home / ".ssh", home / "Downloads", home / "Desktop", home / "Documents"]
+    found = mw.find_private_key(key_pair, [d for d in dirs if d.is_dir()])
+    if found is None:
+        raise RuntimeError(f"Private key matching {key_pair!r} not found")
+    return found
+
 
 REMOTE_SCRIPT_TMPL = r"""#!/usr/bin/env bash
 set -euo pipefail
@@ -14,16 +43,31 @@ WIN_USER="__WIN_USER__"
 SRC_DIR="/mnt/sfsturbo/tilexr/workspaces/${WIN_USER}/repos/deepgemm-opt123-8235b7f"
 BIN_DIR="${SRC_DIR}/bin_full5_ep64_opt123"
 LOG_ROOT="/tmp/tilexr/${WIN_USER}/${JOB}/ep64_opt123"
-SSH_PEER="ssh -i /root/.ssh/id_rsa -o BatchMode=yes -o StrictHostKeyChecking=no -o ConnectTimeout=10 -p 2222"
+SSH_PEER="ssh -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -o ConnectTimeout=10 -p 2222"
 
 rm -rf "$LOG_ROOT"
 mkdir -p "$LOG_ROOT"
 
+ENV_SH=""
+for cand in \
+  /usr/local/Ascend/cann-9.2.2/set_env.sh \
+  /usr/local/Ascend/ascend-toolkit/set_env.sh \
+  /usr/local/Ascend/cann/set_env.sh; do
+  if [ -f "$cand" ]; then
+    ENV_SH="$cand"
+    break
+  fi
+done
+if [ -z "$ENV_SH" ]; then
+  echo "CANN_SET_ENV_NOT_FOUND" >&2
+  exit 2
+fi
 set +u
-source /usr/local/Ascend/ascend-toolkit/set_env.sh
+source "$ENV_SH"
 set -u
 export PYTHONPYCACHEPREFIX="/tmp/tilexr/${WIN_USER}/${JOB}/pycache"
-mkdir -p "$PYTHONPYCACHEPREFIX"
+export ASCEND_CACHE_PATH="/tmp/tilexr/${WIN_USER}/${JOB}/jit_cache"
+mkdir -p "$PYTHONPYCACHEPREFIX" "$ASCEND_CACHE_PATH"
 
 # Locate TileXR SDK on SFS Turbo
 TILEXR_PREFIX=""
@@ -94,7 +138,7 @@ run_ep64_clean() {
   local pids=()
   for idx in 1 2 3 4 5 6 7; do
     fqdn="${JOB}-worker-${idx}.${JOB}"
-    $SSH_PEER "root@${fqdn}" "set -euo pipefail; set +u; source /usr/local/Ascend/ascend-toolkit/set_env.sh; set -u; export PYTHONPYCACHEPREFIX=${PYTHONPYCACHEPREFIX}; mkdir -p ${ldir}; python3 ${SRC_DIR}/tests/megamoe_pooled/run_full5_distributed.py --nnodes 8 --node-rank ${idx} --local-ranks 8 --master-addr ${MASTER_IP} --master-port 29700 --domain ${dom} --build-dir ${BIN_DIR} --log-dir ${ldir} --tokens 1024 --local-experts 6 --topk 6 --shared 1 --verify ${ver} --warmup 5 --iterations 25 --clock-align 1 --cold-l2 1 --profile 1 --gmm-opt ${gopt} ${extra_py} --timeout 240 > ${ldir}/launcher_n${idx}.log 2>&1" </dev/null &
+    $SSH_PEER "root@${fqdn}" "set -euo pipefail; set +u; source ${ENV_SH}; set -u; export PYTHONPYCACHEPREFIX=${PYTHONPYCACHEPREFIX}; export ASCEND_CACHE_PATH=${ASCEND_CACHE_PATH}; mkdir -p ${ldir}; python3 ${SRC_DIR}/tests/megamoe_pooled/run_full5_distributed.py --nnodes 8 --node-rank ${idx} --local-ranks 8 --master-addr ${MASTER_IP} --master-port 29700 --domain ${dom} --build-dir ${BIN_DIR} --log-dir ${ldir} --tokens 1024 --local-experts 6 --topk 6 --shared 1 --verify ${ver} --warmup 5 --iterations 25 --clock-align 1 --cold-l2 1 --profile 1 --gmm-opt ${gopt} ${extra_py} --timeout 240 > ${ldir}/launcher_n${idx}.log 2>&1" </dev/null &
     pids+=("$!")
   done
   python3 "${SRC_DIR}/tests/megamoe_pooled/run_full5_distributed.py" \
@@ -142,7 +186,7 @@ run_ep64_pmu() {
   local pids=()
   for idx in 1 2 3 4 5 6 7; do
     fqdn="${JOB}-worker-${idx}.${JOB}"
-    $SSH_PEER "root@${fqdn}" "set -euo pipefail; set +u; source /usr/local/Ascend/ascend-toolkit/set_env.sh; set -u; export PYTHONPYCACHEPREFIX=${PYTHONPYCACHEPREFIX}; mkdir -p ${ldir}; python3 ${SRC_DIR}/tests/megamoe_pooled/run_full5_distributed.py --nnodes 8 --node-rank ${idx} --local-ranks 8 --master-addr ${MASTER_IP} --master-port 29700 --domain ${dom} --build-dir ${BIN_DIR} --log-dir ${ldir} --tokens 1024 --local-experts 6 --topk 6 --shared 1 --verify 0 --warmup 2 --iterations 5 --clock-align 1 --clock-align-lead-us 500000 --cold-l2 1 --profile 0 --gmm-opt ${gopt} ${extra_py} --timeout 240 > ${ldir}/launcher_n${idx}.log 2>&1" </dev/null &
+    $SSH_PEER "root@${fqdn}" "set -euo pipefail; set +u; source ${ENV_SH}; set -u; export PYTHONPYCACHEPREFIX=${PYTHONPYCACHEPREFIX}; export ASCEND_CACHE_PATH=${ASCEND_CACHE_PATH}; mkdir -p ${ldir}; python3 ${SRC_DIR}/tests/megamoe_pooled/run_full5_distributed.py --nnodes 8 --node-rank ${idx} --local-ranks 8 --master-addr ${MASTER_IP} --master-port 29700 --domain ${dom} --build-dir ${BIN_DIR} --log-dir ${ldir} --tokens 1024 --local-experts 6 --topk 6 --shared 1 --verify 0 --warmup 2 --iterations 5 --clock-align 1 --clock-align-lead-us 500000 --cold-l2 1 --profile 0 --gmm-opt ${gopt} ${extra_py} --timeout 240 > ${ldir}/launcher_n${idx}.log 2>&1" </dev/null &
     pids+=("$!")
   done
 
@@ -280,78 +324,91 @@ echo "===DONE==="
 """
 
 
-def main():
+def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--host", required=True)
-    ap.add_argument("--port", required=True)
-    ap.add_argument("--job-id", required=True)
-    ap.add_argument("--key-name", required=True)
-    ap.add_argument("--user", required=True)
-    args = ap.parse_args()
+    ap.add_argument("--args-file", required=True)
+    cli_args = ap.parse_args()
+    args = json.loads(Path(cli_args.args_file).read_text(encoding="utf-8"))
 
-    key_path = Path.home() / ".ssh" / args.key_name
-    if not key_path.exists():
-        # Try with .pem suffix if omitted
-        alt = Path.home() / ".ssh" / f"{args.key_name}.pem"
-        if alt.exists():
-            key_path = alt
-    if not key_path.exists():
-        raise FileNotFoundError(f"SSH key not found: {key_path}")
+    parsed = mw.parse_job_text(args.get("job_text", ""))
+    entry = parsed.get("entry")
+    if not entry:
+        sys.stderr.write("Missing ssh:// entry in job_text\n")
+        return 2
 
+    job_id = parsed.get("job_id") or args.get("job_id", "")
+    if not job_id:
+        sys.stderr.write("Missing job_id in job_text\n")
+        return 2
+    job_name = job_id if job_id.startswith("ma-job-") else f"ma-job-{job_id}"
+    win_user = args.get("user") or os.environ.get("USERNAME") or os.environ.get("USER") or "user"
+
+    key_file = resolve_key(parsed)
+    ssh_bin = mw.find_openssh_tool("ssh") or "ssh"
     null_dev = "NUL" if os.name == "nt" else "/dev/null"
-    ssh_bin = shutil.which("ssh") or "ssh"
-    ssh_base = [
-        ssh_bin, "-i", str(key_path),
+    base_ssh = [
+        ssh_bin,
         "-o", "BatchMode=yes",
+        "-o", "ConnectTimeout=15",
         "-o", "StrictHostKeyChecking=no",
         "-o", f"UserKnownHostsFile={null_dev}",
-        "-o", "ConnectTimeout=15",
-        "-p", str(args.port),
-        args.host,
+        "-o", "LogLevel=ERROR",
+        "-i", str(key_file),
+        "-p", str(entry["port"]),
+        f"{entry['user']}@{entry['host']}",
     ]
 
-    tar_path = Path(__file__).resolve().parent / "src_opt123.tar.gz"
-    if not tar_path.exists():
-        raise FileNotFoundError(f"Source tarball not found: {tar_path}")
+    tar_path = SCRIPT_DIR / "src_opt123.tar.gz"
+    if not tar_path.is_file():
+        sys.stderr.write(f"Missing src_opt123.tar.gz at {tar_path}\n")
+        return 2
 
-    job_name = args.job_id if args.job_id.startswith("ma-job-") else f"ma-job-{args.job_id}"
-    src_dir = f"/mnt/sfsturbo/tilexr/workspaces/{args.user}/repos/deepgemm-opt123-8235b7f"
-
-    # 1. Stream source tarball over SSH stdin into staging dir and atomically swap
+    src_dir = f"/mnt/sfsturbo/tilexr/workspaces/{win_user}/repos/deepgemm-opt123-8235b7f"
     upload_cmd = (
         f"set -euo pipefail; "
-        f"mkdir -p /mnt/sfsturbo/tilexr/workspaces/{args.user}/repos; "
+        f"mkdir -p /mnt/sfsturbo/tilexr/workspaces/{win_user}/repos; "
         f"stg={src_dir}.stage.$$; rm -rf \"$stg\"; mkdir -p \"$stg\"; "
         f"tar -xzf - -C \"$stg\"; "
         f"if [ -d {src_dir} ]; then mv {src_dir} {src_dir}.old.$$; fi; "
         f"mv \"$stg\" {src_dir}; "
         f"rm -rf {src_dir}.old.$$ || true; "
-        f"echo UPLOAD_OK"
+        f"echo __UPLOAD_OK__"
     )
-    p = subprocess.run(ssh_base + [upload_cmd], input=tar_path.read_bytes(), capture_output=True)
-    if p.returncode != 0:
-        sys.stderr.write(f"Upload failed rc={p.returncode}\n{p.stderr.decode(errors='replace')}\n")
-        sys.exit(p.returncode)
+    with open(tar_path, "rb") as f_in:
+        up = subprocess.run([*base_ssh, upload_cmd], stdin=f_in, capture_output=True, timeout=180)
+    if up.returncode != 0 or b"__UPLOAD_OK__" not in up.stdout:
+        err = clean_text(up.stderr.decode("utf-8", errors="replace"))[-2000:]
+        sys.stderr.write(f"Upload failed rc={up.returncode}: {err}\n")
+        return 1
 
-    # 2. Stream remote benchmark script over SSH stdin and run
     script = (
         REMOTE_SCRIPT_TMPL
         .replace("__JOB_NAME__", job_name)
-        .replace("__WIN_USER__", args.user)
+        .replace("__WIN_USER__", win_user)
+        .replace("\r\n", "\n")
     )
-    p2 = subprocess.run(ssh_base + ["bash -s"], input=script.encode("utf-8"), capture_output=True)
-    out = p2.stdout.decode(errors="replace")
-    # Strip ModelArts banner before ===ENV===
-    marker = "===ENV==="
-    idx = out.find(marker)
-    if idx != -1:
+    run_proc = subprocess.run(
+        [*base_ssh, "bash -s"],
+        input=script.encode("utf-8"),
+        capture_output=True,
+        timeout=int(args.get("timeout", 1100)),
+    )
+    out = clean_text(run_proc.stdout.decode("utf-8", errors="replace"))
+    err = clean_text(run_proc.stderr.decode("utf-8", errors="replace"))
+    idx = out.find("===ENV===")
+    if idx >= 0:
         out = out[idx:]
-    sys.stdout.write(out)
-    if p2.returncode != 0:
-        sys.stderr.write(f"\nRemote run failed rc={p2.returncode}\n")
-        sys.stderr.write(p2.stderr.decode(errors="replace")[-3000:])
-        sys.exit(p2.returncode)
+
+    if run_proc.returncode != 0:
+        msg = f"Remote run failed rc={run_proc.returncode}\n---STDERR---\n{err[-1500:]}\n---STDOUT_TAIL---\n{out[-1200:]}"
+        sys.stderr.write(clean_text(msg)[:2800] + "\n")
+        return run_proc.returncode
+
+    sys.stdout.write(out[:60000])
+    if not out.endswith("\n"):
+        sys.stdout.write("\n")
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())
