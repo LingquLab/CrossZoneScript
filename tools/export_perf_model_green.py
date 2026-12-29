@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
-"""Pure-stdlib OOXML (.xlsx) generator for Ascend 950DT MegaMoE BIU Performance Model (v3: 64-AIV free input + clamp/red + live CFGv1 export)."""
+"""Pure-stdlib OOXML (.xlsx) generator for Ascend 950DT MegaMoE BIU Performance Model
+(v5: 64-AIV bidirectional CFGv1 paste-to-auto-fill + live export + auto write_penalty + clamp/red)."""
 import os
+import sys
 import zipfile
 from xml.sax.saxutils import escape
 
@@ -25,7 +27,7 @@ STYLES_XML = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
     <font><sz val="9"/><color rgb="FF1E3A5F"/><name val="Consolas"/></font>
     <font><b/><sz val="10"/><color rgb="FFFFFFFF"/><name val="Microsoft YaHei"/></font>
   </fonts>
-  <fills count="11">
+  <fills count="13">
     <fill><patternFill patternType="none"/></fill>
     <fill><patternFill patternType="gray125"/></fill>
     <fill><patternFill patternType="solid"><fgColor rgb="FF1E3A5F"/></patternFill></fill>
@@ -37,6 +39,8 @@ STYLES_XML = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
     <fill><patternFill patternType="solid"><fgColor rgb="FFFEF3C7"/></patternFill></fill>
     <fill><patternFill patternType="solid"><fgColor rgb="FF0F766E"/></patternFill></fill>
     <fill><patternFill patternType="solid"><fgColor rgb="FFF0FDFA"/></patternFill></fill>
+    <fill><patternFill patternType="solid"><fgColor rgb="FF4338CA"/></patternFill></fill>
+    <fill><patternFill patternType="solid"><fgColor rgb="FFEEF2FF"/></patternFill></fill>
   </fills>
   <borders count="2">
     <border><left/><right/><top/><bottom/><diagonal/></border>
@@ -51,7 +55,7 @@ STYLES_XML = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
   <cellStyleXfs count="1">
     <xf numFmtId="0" fontId="0" fillId="0" borderId="0"/>
   </cellStyleXfs>
-  <cellXfs count="24">
+  <cellXfs count="26">
     <xf numFmtId="0"   fontId="0" fillId="0"  borderId="1" applyAlignment="1"><alignment vertical="center"/></xf>
     <xf numFmtId="0"   fontId="1" fillId="2"  borderId="0" applyFont="1" applyFill="1" applyAlignment="1"><alignment horizontal="left" vertical="center" indent="1"/></xf>
     <xf numFmtId="0"   fontId="2" fillId="3"  borderId="0" applyFont="1" applyFill="1" applyAlignment="1"><alignment horizontal="left" vertical="center" wrapText="1"/></xf>
@@ -76,6 +80,8 @@ STYLES_XML = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
     <xf numFmtId="0"   fontId="0" fillId="3"  borderId="1" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="center" vertical="center"/></xf>
     <xf numFmtId="0"   fontId="9" fillId="9"  borderId="1" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="center" vertical="center" wrapText="1"/></xf>
     <xf numFmtId="0"   fontId="8" fillId="10" borderId="1" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="left" vertical="center" wrapText="1"/></xf>
+    <xf numFmtId="0"   fontId="9" fillId="11" borderId="1" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="center" vertical="center" wrapText="1"/></xf>
+    <xf numFmtId="0"   fontId="8" fillId="12" borderId="1" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="left" vertical="center" wrapText="1"/></xf>
   </cellXfs>
   <dxfs count="2">
     <dxf>
@@ -107,8 +113,8 @@ class Sheet:
         self.col_widths = {}
         self.hidden_cols = set()
         self.row_heights = {}
-        self.validations = []   # raw XML blocks inside <dataValidations>
-        self.cf_blocks = []     # raw XML blocks of <conditionalFormatting>
+        self.validations = []
+        self.cf_blocks = []
 
     def set_str(self, r: int, c: int, val: str, style: int = 0):
         self.cells[(r, c)] = ("s", str(val), style, None)
@@ -207,6 +213,40 @@ class Sheet:
         return "\n".join(lines)
 
 
+def make_dispatcher_v2_cfg_a() -> tuple[str, dict[tuple[int, int], tuple[float, float, float, float]]]:
+    """dispatcher-v2 balanced_dc32 (64-AIV) averaged over 650 us compute window."""
+    vals: dict[tuple[int, int], tuple[float, float, float, float]] = {}
+    toks = []
+    for c in range(32):
+        if c % 2 == 0:
+            v0 = (0.0, 3.1, 3.1, 0.0)   # AIV0: D-TX / C-Send
+            v1 = (0.0, 0.0, 0.0, 0.0) if c == 0 else (0.0, 0.0, 6.8, 1.8)  # Core 0.1=Dispatcher, else Pool S
+        else:
+            v0 = (10.2, 1.0, 0.0, 3.1)  # AIV0: D-RX / C-Reduce
+            v1 = (10.2, 0.0, 0.0, 20.4) # AIV1: Pool W
+        vals[(c, 0)] = v0
+        vals[(c, 1)] = v1
+        for sub, v in ((0, v0), (1, v1)):
+            if sum(v) > 0:
+                toks.append(f"{c}.{sub}:{v[0]:g},{v[1]:g},{v[2]:g},{v[3]:g}")
+    cfg = "CFGv1|Ti=590|Rp=145.3|Lm=0|Wp=0.1|Tb=15|Tt=0|M=D|AIV=" + ";".join(toks)
+    return cfg, vals
+
+
+def make_dispatcher_v2_cfg_b() -> str:
+    """dispatcher-v2 balanced_dc32 active-window burst rates (W=300us, S=500us, D/C=200us)."""
+    toks = []
+    for c in range(32):
+        if c % 2 == 0:
+            toks.append(f"{c}.0:0,10.1,10.1,0")
+            if c > 0:
+                toks.append(f"{c}.1:0,0,8.8,2.3")
+        else:
+            toks.append(f"{c}.0:15.3,3.3,0,10.1")
+            toks.append(f"{c}.1:22.1,0,0,44.2")
+    return "CFGv1|Ti=590|Rp=145.3|Lm=0|Wp=0.4|Tb=15|Tt=0|M=D|AIV=" + ";".join(toks)
+
+
 def build_sheet1() -> Sheet:
     sh = Sheet("性能估算器")
     sh.col_widths = {
@@ -214,44 +254,83 @@ def build_sheet1() -> Sheet:
         4: 15, 5: 15, 6: 13, 7: 13,
         8: 16, 9: 16, 10: 13, 11: 13, 12: 14,
     }
-    # Hide internal clamp & export helper columns N..S (14..19)
-    for hc in range(14, 20):
+    # Hide internal helper columns N..U (14..21)
+    for hc in range(14, 22):
         sh.hidden_cols.add(hc)
-    sh.row_heights = {1: 30, 2: 30, 4: 22, 14: 24, 21: 38, 23: 24, 24: 34}
+    sh.row_heights = {1: 30, 2: 34, 4: 22, 14: 24, 21: 38, 22: 40, 24: 24, 25: 34}
 
-    sh.set_str(1, 1, "Ascend 950DT 32-MixCore × 64-AIV 自由配置算子耗时估算模型（含一键导出配置串）", 1)
+    sh.set_str(1, 1, "Ascend 950DT 32-MixCore × 64-AIV 自由配置算子耗时估算模型（v5 双向导入/导出 + 自动写背压）", 1)
     sh.merge("A1:L1")
-    sh.set_str(2, 1, "使用说明：下方每个 Mix Core 含 AIV0 / AIV1 两行，浅蓝 D~G 列可自由填写 HBM读 / HBM写 / L2读 / L2写（GB/s）。若输入超出上下限会自动标红并按上下限截断参与计算；修改后直接复制第 21 行「配置导出串」发给 AI 即可在服务器上 1:1 复现测试。", 2)
+    sh.set_str(
+        2, 1,
+        "用法：① 往第 22 行「导入配置串」粘贴 CFGv1|... 即可自动填满顶部参数与下方 64×4 格（清空则全归零）；"
+        "② 也可直接手改任意浅蓝格微调；③ 复制第 21 行「导出配置串」（Ctrl+C 后 Ctrl+Shift+V 粘纯文本）发给 AI 即可在服务器上 1:1 实测。",
+        2,
+    )
     sh.merge("A2:L2")
 
+    default_import_str, init_vals = make_dispatcher_v2_cfg_a()
+
+    # Pre-compute cached values for default dispatcher-v2 口径 A
+    tot_hbm_r_c = sum(v[0] for v in init_vals.values())
+    tot_hbm_w_c = sum(v[1] for v in init_vals.values())
+    tot_l2_r_c  = sum(v[2] for v in init_vals.values())
+    tot_l2_w_c  = sum(v[3] for v in init_vals.values())
+    wp_c = round(0.07 * tot_hbm_w_c / 3550.0, 4)
+
+    core_r_c = []
+    core_aic_c = []
+    core_s_c = []
+    for c in range(32):
+        r_sum = min(164.8, min(147.1, init_vals[(c, 0)][0] + init_vals[(c, 0)][2]) +
+                           min(147.1, init_vals[(c, 1)][0] + init_vals[(c, 1)][2]))
+        aic_r = max(0.0, min(145.3, 164.8 - r_sum))
+        core_r_c.append(r_sum)
+        core_aic_c.append(aic_r)
+        core_s_c.append(aic_r / 145.3)
+    n_eff_c = sum(core_s_c)
+    min_s_c = min(core_s_c)
+    tg_dyn_c = 590.0 * (32.0 / n_eff_c) * (1.0 + wp_c) + 15.0
+    tg_stat_c = (590.0 / min_s_c) * (1.0 + wp_c) + 15.0
+    tflops_c = 507.34 / tg_dyn_c * 1000.0
+    interfered_cnt_c = sum(1 for s in core_s_c if s < 0.999)
+
+    # Helper macro for parsing |KEY=val| from normalized $U$22
+    def parse_top_num(key: str, default_expr: str, scale: str = "") -> str:
+        k = f"|{key}="
+        klen = len(k)
+        inner = f'VALUE(MID($U$22,FIND("{k}",$U$22)+{klen},FIND("|",$U$22,FIND("{k}",$U$22)+{klen})-FIND("{k}",$U$22)-{klen})){scale}'
+        return f"=IF($U$22=\"\",{default_expr},IFERROR({inner},{default_expr}))"
+
     # Left top: Operator & System Params (A4:E13)
-    sh.set_str(4, 1, "一、算子与系统输入参数（浅蓝格可修改）", 3)
+    sh.set_str(4, 1, "一、算子与系统输入参数（随第 22 行导入自动填，也可手改）", 3)
     sh.merge("A4:E4")
-    params_a = [
-        (5,  "理想 32 核纯算耗时 T_ideal (us)",        590.0,  6, "无 AIV 干扰满速计算耗时"),
-        (6,  "单 AIC 满载读需求 R_AIC_peak (GB/s)",    145.3,  6, "865 TFLOPS 喂数读带宽"),
-        (7,  "单轮总计算量 Total_FLOPs (GFLOPs)",      507.34, 20, "56 blocks=1064 tiles"),
-        (8,  "单轮总 Tile 数",                         1064,   7, "用于估算每核领片数"),
-        (9,  "AIC 自身 L2 读未命中率 L2_miss_rate",    0.0,    8, "Hot-L2=0%；msprof: 2专家6%/3专家15%/7专家21%"),
-        (11, "调度/等待空泡 T_bubble (us)",            15.0,   6, "零原子SPSC最优下界默认15；5池冷启动可填40~50"),
-        (12, "Pool G 后通信/Reduce 尾巴 T_tail (us)",  0.0,    6, "纯 G 填 0，EP32≈70 / 跨Pod EP64≈36"),
+
+    top_rows = [
+        (5,  "理想 32 核纯算耗时 T_ideal (us)",        parse_top_num("Ti", "590"),   6, 590.0, "无 AIV 干扰满速计算耗时（支持导入 Ti=）"),
+        (6,  "单 AIC 满载读需求 R_AIC_peak (GB/s)",    parse_top_num("Rp", "145.3"), 6, 145.3, "865 TFLOPS 喂数读带宽（支持导入 Rp=）"),
+        (7,  "单轮总计算量 Total_FLOPs (GFLOPs)",      None,                         20, 507.34, "56 blocks=1064 tiles"),
+        (8,  "单轮总 Tile 数",                         None,                         7, 1064,  "用于估算每核领片数"),
+        (9,  "AIC 自身 L2 读未命中率 L2_miss_rate",    parse_top_num("Lm", "0", "/100"), 8, 0.0, "Hot-L2=0%；msprof: 2专家6%/3专家15%/7专家21%"),
+        (10, "AIV 写背压系数 write_penalty (自动)",    "=ROUND(0.07*I6/D18,4)",      12, wp_c, "自动按全片HBM写占比估算(7%×I6/D18)，0写=0%，1.3T写≈2.5%"),
+        (11, "调度/等待空泡 T_bubble (us)",            parse_top_num("Tb", "15"),    6, 15.0,  "零原子SPSC最优下界默认15；5池冷启动可填40~50"),
+        (12, "Pool G 后通信/Reduce 尾巴 T_tail (us)",  parse_top_num("Tt", "0"),     6, 0.0,   "纯 G 填 0，EP32≈70 / 跨Pod EP64≈36"),
     ]
-    for r, lbl, val, st, note in params_a:
+    for r, lbl, fml, st, val, note in top_rows:
         sh.set_str(r, 1, lbl, 16)
         sh.merge(f"A{r}:B{r}")
-        sh.set_num(r, 3, val, st)
+        if fml is None:
+            sh.set_num(r, 3, val, st)
+        else:
+            sh.set_formula(r, 3, fml, st, val)
         sh.set_str(r, 4, note, 16)
         sh.merge(f"D{r}:E{r}")
-    # Row 10: Auto-calculated write_penalty based on total HBM write bandwidth I6 / D18
-    sh.set_str(10, 1, "AIV 写背压系数 write_penalty (自动)", 16)
-    sh.merge("A10:B10")
-    sh.set_formula(10, 3, "=ROUND(0.07*I6/D18,4)", 12, 0.0)
-    sh.set_str(10, 4, "自动按全片HBM写占比估算(7%×I6/D18)，0写=0%，1.3T写≈2.5%", 16)
-    sh.merge("D10:E10")
+
     sh.set_str(13, 1, "调度模式选择（动态抢片 / 静态均分）", 16)
     sh.merge("A13:B13")
-    sh.set_str(13, 3, "动态抢片", 5)
-    sh.set_str(13, 4, "MegaMoE Pool G 为动态抢片", 16)
+    f_mode = '=IF($U$22="","动态抢片",IFERROR(IF(MID($U$22,FIND("|M=",$U$22)+3,1)="S","静态均分","动态抢片"),"动态抢片"))'
+    sh.set_formula(13, 3, f_mode, 5, "动态抢片")
+    sh.set_str(13, 4, "MegaMoE Pool G 为动态抢片（支持导入 M=D/S）", 16)
     sh.merge("D13:E13")
     sh.add_dropdown("C13", ["动态抢片", "静态均分"])
 
@@ -275,26 +354,20 @@ def build_sheet1() -> Sheet:
         sh.set_num(r, 4, w_lim, 6)
         sh.set_str(r, 5, note, 16)
 
-    # Default scenario: 16xAIV0 HBM read = 80 GB/s on Mix Cores 0..7 and 16..23 (Tb = 15 us, Wp = 0%)
-    n_eff_c = 16.0 + 16.0 * (84.8 / 145.3)
-    min_s_c = 84.8 / 145.3
-    tg_dyn_c = 590.0 * (32.0 / n_eff_c) + 15.0
-    tg_stat_c = 590.0 / min_s_c + 15.0
-    tflops_c = 507.34 / tg_dyn_c * 1000.0
-
-    # Right top: Result Dashboard (G4:L19)
+    # Right top: Result Dashboard (G4:L19) -- data rows are 26..89!
     sh.set_str(4, 7, "三、自动计算结果仪表盘（公式区，勿手动改写）", 3)
     sh.merge("G4:L4")
+    hbm_ceil_c = 3550.0 if tot_hbm_w_c > 0 else 4151.4
     dash = [
-        (5,  "全片 HBM 读需求合计 (GB/s)",             "=SUM(N25:N88)+32*C6*C9", 9, 1280.0, "64 AIV 有效HBM读 + AIC L2 Miss"),
-        (6,  "全片 HBM 写需求合计 (GB/s)",             "=SUM(O25:O88)", 9, 0.0, "64 AIV 有效HBM写总量"),
-        (7,  "当前适用 HBM 带宽天花板 (GB/s)",         "=IF(I6>0,D18,C18)", 9, 4151.4, "有写流量取混合上限，纯读取纯读上限"),
+        (5,  "全片 HBM 读需求合计 (GB/s)",             "=SUM(N26:N89)+32*C6*C9", 9, round(tot_hbm_r_c, 1), "64 AIV 有效HBM读 + AIC L2 Miss"),
+        (6,  "全片 HBM 写需求合计 (GB/s)",             "=SUM(O26:O89)", 9, round(tot_hbm_w_c, 1), "64 AIV 有效HBM写总量"),
+        (7,  "当前适用 HBM 带宽天花板 (GB/s)",         "=IF(I6>0,D18,C18)", 9, hbm_ceil_c, "有写流量取混合上限，纯读取纯读上限"),
         (8,  "HBM 带宽缩放系数 k_hbm（<1=撞顶）",      "=IF(I5+I6<=I7,1,I7/(I5+I6))", 10, 1.0, '=IF(I8<1,"注意：HBM 已撞顶，已等比缩放！","HBM 充裕，未撞顶")'),
-        (9,  "全片 L2 读 / 写总流量 (GB/s)",           "=SUM(I25:I88)*(1-C9)+SUM(P25:P88)", 9, 3681.6, '="L2写="&ROUND(SUM(Q25:Q88),1)&IF(I9>C19," (L2读超顶!)"," (正常)")'),
-        (10, "受扰 Mix Core 数 / 干净 AIC 核数",       '=COUNTIF(J25:J88,"<0.999")', 11, 16, '=32-I10&" 个干净 AIC 满速抢片"'),
-        (11, "★ 全片等效满速 AIC 核数 N_eff（动态）",  "=SUM(J25:J88)", 19, round(n_eff_c, 2), "满分 32.00 核"),
-        (12, "最慢单核速度系数 min(s_i)（静态）",      "=MIN(J25:J88)", 10, round(min_s_c, 2), "静态分配木桶短板"),
-        (13, "动态抢片 Pool G 耗时 (us)",              "=C5*(32/I11)*(1+C10)+C11", 18, round(tg_dyn_c, 1), "MegaMoE 实际采用的模式"),
+        (9,  "全片 L2 读 / 写总流量 (GB/s)",           "=SUM(I26:I89)*(1-C9)+SUM(P26:P89)", 9, round(sum(core_aic_c) + tot_l2_r_c, 1), '="L2写="&ROUND(SUM(Q26:Q89),1)&IF(I9>C19," (L2读超顶!)"," (正常)")'),
+        (10, "受扰 Mix Core 数 / 干净 AIC 核数",       '=COUNTIF(J26:J89,"<0.999")', 11, interfered_cnt_c, '=32-I10&" 个干净 AIC 满速抢片"'),
+        (11, "★ 全片等效满速 AIC 核数 N_eff（动态）",  "=SUM(J26:J89)", 19, round(n_eff_c, 2), "满分 32.00 核"),
+        (12, "最慢单核速度系数 min(s_i)（静态）",      "=MIN(J26:J89)", 10, round(min_s_c, 2), "静态分配木桶短板"),
+        (13, "动态抢片 Pool G 耗时 (us)",              "=C5*(32/I11)*(1+C10)+C11", 18, round(tg_dyn_c, 1), "MegaMoE 理论最优动态模式"),
         (14, "静态均分 Pool G 耗时 (us)",              "=C5/I12*(1+C10)+C11", 9, round(tg_stat_c, 1), "对比参考（木桶效应）"),
         (15, "当前所选模式 Pool G 耗时 T_G (us)",      '=IF(C13="动态抢片",I13,I14)', 18, round(tg_dyn_c, 1), "随左侧 C13 切换"),
         (16, "当前所选模式 Pool G 等效算力 (TFLOPS)",  "=C7/I15*1000", 18, round(tflops_c, 1), "950DT FP8 峰值 865 TFLOPS"),
@@ -314,23 +387,37 @@ def build_sheet1() -> Sheet:
     sh.add_cf_expr("I8", "I8<1", dxf_id=0, priority=1)
     sh.add_cf_expr("I9", "I9>C19", dxf_id=0, priority=2)
 
-    # Row 21: Live Export Config String Bar (click C21 -> Ctrl+C -> paste to AI!)
-    sh.set_str(21, 1, "导出配置串\n(点右侧格 Ctrl+C)", 22)
+    # Row 21: Live Export Config String Bar (C21:L21)
+    sh.set_str(21, 1, "导出配置串\n(Ctrl+C 复制发AI)", 22)
     sh.merge("A21:B21")
-    default_aiv_str = ";".join(f"{c}.0:80,0,0,0" for c in list(range(8)) + list(range(16, 24)))
-    default_cfg_str = f"CFGv1|Ti=590|Rp=145.3|Lm=0|Wp=0|Tb=15|Tt=0|M=D|AIV={default_aiv_str}"
     f_export = (
         '="CFGv1|Ti="&ROUND(C5,1)&"|Rp="&ROUND(C6,1)&"|Lm="&ROUND(C9*100,1)'
         '&"|Wp="&ROUND(C10*100,1)&"|Tb="&ROUND(C11,1)&"|Tt="&ROUND(C12,1)'
         '&"|M="&IF(C13="动态抢片","D","S")'
-        '&"|AIV="&IF(S88="","NONE",LEFT(S88,LEN(S88)-1))'
+        '&"|AIV="&IF(S89="","NONE",LEFT(S89,LEN(S89)-1))'
     )
-    sh.set_formula(21, 3, f_export, 23, default_cfg_str)
+    sh.set_formula(21, 3, f_export, 23, default_import_str)
     sh.merge("C21:L21")
 
-    # Bottom table: Row 23 Section Header, Row 24 Column Headers, Rows 25..88 = 32 Mix Cores x 2 AIVs, Row 89 Summary
-    sh.set_str(23, 1, "四、32 个 Mix Core × 64 个 AIV 逐核配置表（浅蓝 D~G 列填 GB/s，超上限自动标红并按上限截断；默认预填 16×AIV0 HBM读=80）", 3)
-    sh.merge("A23:L23")
+    # Row 22: Paste-to-Auto-Fill Import Config String Bar (C22:L22)
+    sh.set_str(22, 1, "导入配置串\n(粘贴自动填表)", 24)
+    sh.merge("A22:B22")
+    sh.set_str(22, 3, default_import_str, 25)
+    sh.merge("C22:L22")
+
+    # Hidden normalizers on Row 22: T22 (AIV list delimited by ';'), U22 (top params delimited by '|')
+    norm_t22 = default_import_str.replace("|AIV=", "|AIV=;") + ";"
+    norm_u22 = "|" + default_import_str + "|"
+    sh.set_formula(22, 20, '=IF(LEN(TRIM(C22))=0,"",SUBSTITUTE(TRIM(C22),"|AIV=","|AIV=;")&";")', 0, norm_t22)
+    sh.set_formula(22, 21, '=IF(LEN(TRIM(C22))=0,"","|"&TRIM(C22)&"|")', 0, norm_u22)
+
+    # Bottom table: Row 24 Section Header, Row 25 Column Headers, Rows 26..89 = 32 Mix Cores x 2 AIVs, Row 90 Summary
+    sh.set_str(
+        24, 1,
+        "四、32 个 Mix Core × 64 个 AIV 逐核配置表（默认已通过第 22 行导入 dispatcher-v2 口径 A；粘贴新串自动刷新，也可手改任意格）",
+        3,
+    )
+    sh.merge("A24:L24")
 
     headers = [
         "Mix Core\nID",
@@ -347,18 +434,16 @@ def build_sheet1() -> Sheet:
         "静态预计耗时\n(us)",
     ]
     for idx, h in enumerate(headers, start=1):
-        sh.set_str(24, idx, h, 4)
+        sh.set_str(25, idx, h, 4)
 
-    # Hidden helper column headers (N..S = cols 14..19)
-    for idx, h in enumerate(["cl_hbm_r", "cl_hbm_w", "cl_l2_r", "cl_l2_w", "tok", "acc"], start=14):
-        sh.set_str(24, idx, h, 4)
+    for idx, h in enumerate(["cl_hbm_r", "cl_hbm_w", "cl_l2_r", "cl_l2_w", "tok", "acc", "imp_tok", "imp_hdr"], start=14):
+        sh.set_str(25, idx, h, 4)
 
     acc_str = ""
     for core in range(32):
-        r0 = 25 + core * 2
+        r0 = 26 + core * 2
         r1 = r0 + 1
         die = "Die 0 (上)" if core < 16 else "Die 1 (下)"
-        is_paired = (core < 8) or (16 <= core < 24)
 
         sh.set_num(r0, 1, core, 17)
         sh.merge(f"A{r0}:A{r1}")
@@ -367,88 +452,89 @@ def build_sheet1() -> Sheet:
 
         for sub, r in ((0, r0), (1, r1)):
             sh.set_str(r, 3, f"AIV{sub}", 21)
-            hr = 80.0 if (is_paired and sub == 0) else 0.0
-            sh.set_num(r, 4, hr, 6)   # D: HBM read
-            sh.set_num(r, 5, 0.0, 6)  # E: HBM write
-            sh.set_num(r, 6, 0.0, 6)  # F: L2 read
-            sh.set_num(r, 7, 0.0, 6)  # G: L2 write
+            v0, v1, v2, v3 = init_vals[(core, sub)]
+
+            # Hidden column T (col 20): extract exact payload "v0,v1,v2,v3" for ";{core}.{sub}:"
+            key = f";{core}.{sub}:"
+            klen = len(key)
+            f_imp = (
+                f'=IF($T$22="","",IFERROR('
+                f'MID($T$22,FIND("{key}",$T$22)+{klen},'
+                f'FIND(";",$T$22,FIND("{key}",$T$22)+{klen})-FIND("{key}",$T$22)-{klen}),""))'
+            )
+            imp_cached = f"{v0:g},{v1:g},{v2:g},{v3:g}" if (v0 + v1 + v2 + v3) > 0 else ""
+            sh.set_formula(r, 20, f_imp, 0, imp_cached)
+
+            # D..G: auto-filled from T{r} using pure Excel 2007+ string functions (40-char padded slots)
+            for ch_idx, (col_c, val_c) in enumerate(((4, v0), (5, v1), (6, v2), (7, v3))):
+                pos = 1 + ch_idx * 40
+                f_ch = f'=IF(T{r}="",0,IFERROR(VALUE(TRIM(MID(SUBSTITUTE(T{r},",",REPT(" ",40)),{pos},40))),0))'
+                sh.set_formula(r, col_c, f_ch, 6, val_c)
 
             # Hidden clamped values (N..Q)
-            sh.set_formula(r, 14, f"=MIN($C$15,MAX(0,D{r}))", 9, hr)
-            sh.set_formula(r, 15, f"=MIN($D$15,MAX(0,E{r}))", 9, 0.0)
-            sh.set_formula(r, 16, f"=MIN($C$16,MAX(0,F{r}))", 9, 0.0)
-            sh.set_formula(r, 17, f"=MIN($D$16,MAX(0,G{r}))", 9, 0.0)
+            sh.set_formula(r, 14, f"=MIN($C$15,MAX(0,D{r}))", 9, v0)
+            sh.set_formula(r, 15, f"=MIN($D$15,MAX(0,E{r}))", 9, v1)
+            sh.set_formula(r, 16, f"=MIN($C$16,MAX(0,F{r}))", 9, v2)
+            sh.set_formula(r, 17, f"=MIN($D$16,MAX(0,G{r}))", 9, v3)
 
             # Hidden export token (R) & cumulative string (S)
             f_tok = (
                 f'=IF(N{r}+O{r}+P{r}+Q{r}=0,"",'
                 f'"{core}.{sub}:"&ROUND(N{r},1)&","&ROUND(O{r},1)&","&ROUND(P{r},1)&","&ROUND(Q{r},1)&";")'
             )
-            tok_c = f"{core}.{sub}:80,0,0,0;" if hr > 0 else ""
+            tok_c = f"{core}.{sub}:{v0:g},{v1:g},{v2:g},{v3:g};" if (v0 + v1 + v2 + v3) > 0 else ""
             acc_str += tok_c
             sh.set_formula(r, 18, f_tok, 0, tok_c)
-            if r == 25:
-                sh.set_formula(r, 19, "=R25", 0, acc_str)
+            if r == 26:
+                sh.set_formula(r, 19, "=R26", 0, acc_str)
             else:
                 sh.set_formula(r, 19, f"=S{r-1}&R{r}", 0, acc_str)
 
         # Mix Core merged output columns (H..L on r0:r1)
-        # H: Combined AIV read on BIU (each AIV capped at $C$16, combined capped at $C$17)
         f_h = f"=MIN($C$17,MIN($C$16,N{r0}*$I$8+P{r0})+MIN($C$16,N{r1}*$I$8+P{r1}))"
-        h_val = 80.0 if is_paired else 0.0
-        sh.set_formula(r0, 8, f_h, 9, h_val)
+        sh.set_formula(r0, 8, f_h, 9, round(core_r_c[core], 1))
         sh.merge(f"H{r0}:H{r1}")
 
-        # I: Remaining AIC read rate
         f_i = f"=MAX(0,MIN($C$6,$C$17-H{r0}))"
-        i_val = 84.8 if is_paired else 145.3
-        sh.set_formula(r0, 9, f_i, 9, i_val)
+        sh.set_formula(r0, 9, f_i, 9, round(core_aic_c[core], 1))
         sh.merge(f"I{r0}:I{r1}")
 
-        # J: s_i
         f_j = f"=I{r0}/$C$6"
-        j_val = round(i_val / 145.3, 4)
-        sh.set_formula(r0, 10, f_j, 10, j_val)
+        sh.set_formula(r0, 10, f_j, 10, round(core_s_c[core], 4))
         sh.merge(f"J{r0}:J{r1}")
 
-        # K: dynamic tiles
         f_k = f"=$C$8*J{r0}/$I$11"
-        k_val = round(1064.0 * j_val / n_eff_c, 1)
-        sh.set_formula(r0, 11, f_k, 9, k_val)
+        sh.set_formula(r0, 11, f_k, 9, round(1064.0 * core_s_c[core] / n_eff_c, 1))
         sh.merge(f"K{r0}:K{r1}")
 
-        # L: static time
         f_l = f"=IF(J{r0}>0,$C$5/J{r0},99999)"
-        l_val = round(590.0 / j_val, 1)
-        sh.set_formula(r0, 12, f_l, 9, l_val)
+        sh.set_formula(r0, 12, f_l, 9, round(590.0 / core_s_c[core], 1))
         sh.merge(f"L{r0}:L{r1}")
 
-    # Row 89: Summary row (clamped sums!)
-    sh.set_str(89, 1, "合计（已截断有效值）", 15)
-    sh.merge("A89:C89")
-    sh.set_formula(89, 4, "=SUM(N25:N88)", 18, 1280.0)
-    sh.set_formula(89, 5, "=SUM(O25:O88)", 18, 0.0)
-    sh.set_formula(89, 6, "=SUM(P25:P88)", 18, 0.0)
-    sh.set_formula(89, 7, "=SUM(Q25:Q88)", 18, 0.0)
-    sh.set_formula(89, 8, "=SUM(H25:H88)", 18, 1280.0)
-    sh.set_formula(89, 9, "=SUM(I25:I88)", 18, round(16 * 84.8 + 16 * 145.3, 1))
-    sh.set_formula(89, 10, "=SUM(J25:J88)", 19, round(n_eff_c, 2))
-    sh.set_formula(89, 11, "=SUM(K25:K88)", 18, 1064.0)
-    sh.set_formula(89, 12, "=MAX(L25:L88)", 18, round(tg_stat_c, 1))
+    # Row 90: Summary row
+    sh.set_str(90, 1, "合计（已截断有效值）", 15)
+    sh.merge("A90:C90")
+    sh.set_formula(90, 4, "=SUM(N26:N89)", 18, round(tot_hbm_r_c, 1))
+    sh.set_formula(90, 5, "=SUM(O26:O89)", 18, round(tot_hbm_w_c, 1))
+    sh.set_formula(90, 6, "=SUM(P26:P89)", 18, round(tot_l2_r_c, 1))
+    sh.set_formula(90, 7, "=SUM(Q26:Q89)", 18, round(tot_l2_w_c, 1))
+    sh.set_formula(90, 8, "=SUM(H26:H89)", 18, round(sum(core_r_c), 1))
+    sh.set_formula(90, 9, "=SUM(I26:I89)", 18, round(sum(core_aic_c), 1))
+    sh.set_formula(90, 10, "=SUM(J26:J89)", 19, round(n_eff_c, 2))
+    sh.set_formula(90, 11, "=SUM(K26:K89)", 18, 1064.0)
+    sh.set_formula(90, 12, "=MAX(L26:L89)", 18, round(590.0 / min_s_c, 1))
 
     # Conditional formatting: out-of-range inputs turn RED immediately!
-    sh.add_cf_not_between("D25:D88", "0", "$C$15", dxf_id=0, priority=10)
-    sh.add_cf_not_between("E25:E88", "0", "$D$15", dxf_id=0, priority=11)
-    sh.add_cf_not_between("F25:F88", "0", "$C$16", dxf_id=0, priority=12)
-    sh.add_cf_not_between("G25:G88", "0", "$D$16", dxf_id=0, priority=13)
-    # Also warn-highlight H cell if combined raw read of AIV0+AIV1 exceeds BIU read ceiling $C$17
-    sh.add_cf_expr("H25:H88", "AND(MOD(ROW(),2)=1,N25+P25+N26+P26>$C$17)", dxf_id=0, priority=14)
+    sh.add_cf_not_between("D26:D89", "0", "$C$15", dxf_id=0, priority=10)
+    sh.add_cf_not_between("E26:E89", "0", "$D$15", dxf_id=0, priority=11)
+    sh.add_cf_not_between("F26:F89", "0", "$C$16", dxf_id=0, priority=12)
+    sh.add_cf_not_between("G26:G89", "0", "$D$16", dxf_id=0, priority=13)
+    sh.add_cf_expr("H26:H89", "AND(MOD(ROW(),2)=0,N26+P26+N27+P27>$C$17)", dxf_id=0, priority=14)
 
-    # Excel soft warning validations (allows entry so red highlight + clamp shows clearly)
-    sh.add_range_warning("D25:D88", "0", "=$C$15", "超出单 AIV HBM 读上限", "合理范围为 0 ~ 120.5 GB/s；继续保留将标红并自动按上下限截断计算。")
-    sh.add_range_warning("E25:E88", "0", "=$D$15", "超出单 AIV HBM 写上限", "合理范围为 0 ~ 180.0 GB/s；继续保留将标红并自动按上下限截断计算。")
-    sh.add_range_warning("F25:F88", "0", "=$C$16", "超出单 AIV L2 读上限",  "合理范围为 0 ~ 147.1 GB/s；继续保留将标红并自动按上下限截断计算。")
-    sh.add_range_warning("G25:G88", "0", "=$D$16", "超出单 AIV L2 写上限",  "合理范围为 0 ~ 189.0 GB/s；继续保留将标红并自动按上下限截断计算。")
+    sh.add_range_warning("D26:D89", "0", "=$C$15", "超出单 AIV HBM 读上限", "合理范围为 0 ~ 120.5 GB/s；继续保留将标红并自动按上下限截断计算。")
+    sh.add_range_warning("E26:E89", "0", "=$D$15", "超出单 AIV HBM 写上限", "合理范围为 0 ~ 180.0 GB/s；继续保留将标红并自动按上下限截断计算。")
+    sh.add_range_warning("F26:F89", "0", "=$C$16", "超出单 AIV L2 读上限",  "合理范围为 0 ~ 147.1 GB/s；继续保留将标红并自动按上下限截断计算。")
+    sh.add_range_warning("G26:G89", "0", "=$D$16", "超出单 AIV L2 写上限",  "合理范围为 0 ~ 189.0 GB/s；继续保留将标红并自动按上下限截断计算。")
     return sh
 
 
@@ -558,10 +644,10 @@ def build_sheet2() -> Sheet:
 
 def build_sheet3() -> Sheet:
     sh = Sheet("硬件标定常数与验证")
-    sh.col_widths = {1: 30, 2: 14, 3: 16, 4: 16, 5: 16, 6: 36}
-    sh.row_heights = {1: 30, 3: 22, 4: 26, 15: 22, 16: 26}
+    sh.col_widths = {1: 34, 2: 14, 3: 16, 4: 16, 5: 16, 6: 44}
+    sh.row_heights = {1: 30, 3: 22, 4: 26, 15: 22, 16: 26, 25: 22, 26: 26, 27: 44, 28: 44, 29: 44}
 
-    sh.set_str(1, 1, "Ascend 950DT（1650 MHz）实测硬件带宽常数与公式校验记录", 1)
+    sh.set_str(1, 1, "Ascend 950DT（1650 MHz）实测硬件带宽常数、公式校验与常用预设配置串", 1)
     sh.merge("A1:F1")
 
     sh.set_str(3, 1, "一、实测硬件带宽上限（蓝区 a5-31231 NPU 1）", 3)
@@ -589,15 +675,15 @@ def build_sheet3() -> Sheet:
 
     sh.set_str(15, 1, "二、动态抢片模型预测 vs 真实硅片实测校验（1 专家 + 2 槽，T_ideal = 590 us）", 3)
     sh.merge("A15:F15")
-    for c, h in enumerate(["实验场景（均并发 16 AIV 持续读）", "等效核数 N_eff", "模型预测 (us)", "硬件实测 (us)", "相对误差", "关键观察"], 1):
+    for c, h in enumerate(["实验场景", "等效核数 N_eff", "模型预测 (us)", "硬件实测 (us)", "相对误差", "关键观察"], 1):
         sh.set_str(16, c, h, 4)
 
     val_rows = [
-        ("4.3a 16×AIV0 读 HBM（铺开 16 核）",          25.44, 745.1, 755.6, "16 干净核各抢 40.9 片，16 慢核各算 25.6 片"),
-        ("4.3b 8×(AIV0+1) 读 HBM（打包 8 核）",        26.16, 721.6, 723.8, "打包比铺开快 -31.8 us（24 干净核各抢 40 片）"),
-        ("4.4a 16×AIV0 读 L2（铺开 16 核）",           22.40, 842.1, 833.4, "AIV 读 L2 抢口更狠，仅剩 22.4 等效核"),
-        ("4.4b 8×(AIV0+1) 读 L2（打包 8 核）",         25.68, 736.0, 754.4, "打包比铺开快 -79.0 us"),
-        ("CFGv1 17-AIV 混合纯读 (416 GB/s, Tb=15)",    30.35, 637.2, 638.3, "23 干净核各抢 34.8 片，误差 -1.1 us (-0.2%)"),
+        ("4.3a 16×AIV0 读 HBM（铺开 16 核）",                   25.44, 745.1, 755.6, "16 干净核各抢 40.9 片，16 慢核各算 25.6 片"),
+        ("4.3b 8×(AIV0+1) 读 HBM（打包 8 核）",                 26.16, 721.6, 723.8, "打包比铺开快 -31.8 us（24 干净核各抢 40 片）"),
+        ("4.4a 16×AIV0 读 L2（铺开 16 核）",                    22.40, 842.1, 833.4, "AIV 读 L2 抢口更狠，仅剩 22.4 等效核"),
+        ("4.4b 8×(AIV0+1) 读 L2（打包 8 核）",                  25.68, 736.0, 754.4, "打包比铺开快 -79.0 us"),
+        ("CFGv1 17-AIV 混合纯读 (416 GB/s, Tb=15)",             30.35, 637.2, 638.3, "23 干净核各抢 34.8 片，误差 -1.1 us (-0.2%)"),
         ("CFGv1 51-AIV 零原子 SPSC (HBM_W=1.28T, 自动Wp=2.5%)", 29.87, 662.9, 662.4, "去原子加降 -31 us；100GB/s 写对本核零拖慢，误差 +0.5 us"),
     ]
     for idx, (name, neff, pred, real, note) in enumerate(val_rows, start=17):
@@ -608,6 +694,36 @@ def build_sheet3() -> Sheet:
         sh.set_formula(idx, 5, f"=ABS(C{idx}-D{idx})/D{idx}", 12, round(abs(pred - real) / real, 4))
         sh.set_str(idx, 6, note, 16)
 
+    # Section 3: Ready-to-copy preset CFGv1 strings for pasting into Sheet 1 C22!
+    sh.set_str(25, 1, "三、常用预设 CFGv1 配置串（直接复制右侧整格粘贴到 Sheet 1 第 22 行「导入配置串」即可自动填表）", 3)
+    sh.merge("A25:F25")
+    sh.set_str(26, 1, "预设名称", 4)
+    sh.set_str(26, 2, "可直接复制粘贴到 Sheet 1 C22 的 CFGv1 字符串", 4)
+    sh.merge("B26:F26")
+
+    cfg_a, _ = make_dispatcher_v2_cfg_a()
+    cfg_b = make_dispatcher_v2_cfg_b()
+    cfg_51 = (
+        "CFGv1|Ti=590|Rp=145.3|Lm=0|Wp=2.5|Tb=15|Tt=0|M=D|AIV="
+        "0.0:32,0,0,0;0.1:32,0,0,0;1.0:32,0,0,0;1.1:32,0,0,0;2.0:32,0,0,0;2.1:32,0,0,0;"
+        "3.0:32,0,11,0;3.1:32,0,11,0;4.0:32,0,11,0;4.1:0,0,11,0;"
+        "5.0:0,16,0,0;5.1:0,16,0,0;6.0:0,16,0,0;6.1:0,16,0,0;7.0:0,16,0,0;7.1:0,16,0,0;8.0:0,16,0,0;"
+        "11.0:0,50,0,0;11.1:0,50,0,0;12.0:0,50,0,0;12.1:0,50,0,0;13.0:0,50,0,0;13.1:0,50,0,0;"
+        "14.0:0,50,0,0;14.1:0,50,0,0;15.0:0,50,0,0;15.1:0,50,0,0;16.0:0,50,0,0;16.1:0,50,0,0;"
+        "17.0:0,50,0,0;17.1:0,50,0,0;18.0:0,50,0,0;18.1:0,50,0,0;19.0:0,50,0,0;19.1:0,50,0,0;"
+        "22.1:0,32,0,0;23.0:0,32,0,0;23.1:0,32,0,0;24.0:0,32,14,0;24.1:0,32,14,0;"
+        "25.0:0,32,14,0;25.1:0,32,14,0;26.0:0,32,14,0;26.1:0,0,14,0;"
+        "28.0:16,0,0,0;28.1:16,0,0,0;29.0:16,0,0,0;29.1:16,0,0,0;30.0:16,0,0,0;30.1:16,0,0,0;31.0:16,0,0,0;31.1:16,0,0,0"
+    )
+    presets = [
+        (27, "dispatcher-v2 口径 A（全窗口 650us 均匀摊平，预测 607.6 us）", cfg_a),
+        (28, "dispatcher-v2 口径 B（活跃期突发并发，预测 646.0 us）", cfg_b),
+        (29, "你刚才实测的 51-AIV 混合配置（预测 662.9 vs 实测 662.4 us）", cfg_51),
+    ]
+    for rr, pname, pstr in presets:
+        sh.set_str(rr, 1, pname, 16)
+        sh.set_str(rr, 2, pstr, 25)
+        sh.merge(f"B{rr}:F{rr}")
     return sh
 
 
@@ -668,12 +784,11 @@ def write_xlsx(path: str, sheets: list[Sheet]):
 
 
 if __name__ == "__main__":
-    import sys
     if os.name == "nt":
-        out_path = r"D:\ChenBohao\10-MegaMoe\01-Result\Ascend950DT_MegaMoE_BIU_Perf_Model_v4_AutoParams.xlsx"
+        out_path = r"D:\ChenBohao\10-MegaMoe\01-Result\Ascend950DT_MegaMoE_BIU_Perf_Model_v5_ImportExport.xlsx"
     elif len(sys.argv) > 1 and sys.argv[1] and not sys.argv[1].startswith("-"):
         out_path = sys.argv[1]
     else:
-        out_path = "/users/cbh/.gemini/antigravity-cli/brain/6283d8d8-7e72-4a90-a590-0251f6d134de/scratch/Ascend950DT_MegaMoE_BIU_Perf_Model_v4_AutoParams.xlsx"
+        out_path = "/users/cbh/.gemini/antigravity-cli/brain/6283d8d8-7e72-4a90-a590-0251f6d134de/scratch/Ascend950DT_MegaMoE_BIU_Perf_Model_v5_ImportExport.xlsx"
     write_xlsx(out_path, [build_sheet1(), build_sheet2(), build_sheet3()])
     print("GENERATED:", out_path, os.path.getsize(out_path), "bytes")
