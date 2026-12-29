@@ -341,7 +341,7 @@ def main() -> int:
     job_id = parsed["job_id"]
     job_name = f"ma-job-{job_id}"
 
-    ssh_bin = mw.resolve_ssh_binary()
+    ssh_bin = mw.find_openssh_tool("ssh") or "ssh"
     base_ssh = [
         ssh_bin,
         "-o", "BatchMode=yes",
@@ -379,6 +379,7 @@ def main() -> int:
         REMOTE_SCRIPT_TMPL
         .replace("__JOB_NAME__", job_name)
         .replace("__WIN_USER__", win_user)
+        .replace("\r\n", "\n")
     )
     proc = subprocess.run(
         [*base_ssh, "bash -s"],
