@@ -239,24 +239,42 @@ struct BenchContext {
             uint64_t sum_aux_b = 0ull;
             uint64_t r_bytes = 0ull, w_bytes = 0ull;
 
-            const auto& dut_vec = dut_is_aic ? h_aic : h_aiv;
-            const uint32_t want_role =
-                (cid == BenchCaseId::kStep0a_ProbeCalib) ? 2u : (dut_is_aic ? 3u : 1u);
+            const bool is_step0r = (cid == BenchCaseId::kStep0c_L2CapReadback && base_args.sub_mode == 16u);
+            if (is_step0r) {
+                auto accum_slot = [&](const WorkerOutSlot& s, uint32_t expect_role) {
+                    if (s.role != expect_role) return;
+                    if (s.t_start > 0ull && s.t_start < min_start) min_start = s.t_start;
+                    if (s.t_end > max_end) max_end = s.t_end;
+                    if (s.dur_cycles < min_dur) min_dur = s.dur_cycles;
+                    if (s.dur_cycles > max_dur) max_dur = s.dur_cycles;
+                    sum_dur += s.dur_cycles;
+                    ++dut_cnt;
+                    sum_bytes += s.bytes_moved;
+                    if (s.aux_cycles_a == 0ull) r_bytes += s.bytes_moved;
+                    else w_bytes += s.bytes_moved;
+                };
+                for (const auto& s : h_aiv) accum_slot(s, 1u);
+                for (const auto& s : h_aic) accum_slot(s, 3u);
+            } else {
+                const auto& dut_vec = dut_is_aic ? h_aic : h_aiv;
+                const uint32_t want_role =
+                    (cid == BenchCaseId::kStep0a_ProbeCalib) ? 2u : (dut_is_aic ? 3u : 1u);
 
-            for (const auto& s : dut_vec) {
-                if (s.role != want_role) continue;
-                if (s.t_start > 0ull && s.t_start < min_start) min_start = s.t_start;
-                if (s.t_end > max_end) max_end = s.t_end;
-                if (s.dur_cycles < min_dur) min_dur = s.dur_cycles;
-                if (s.dur_cycles > max_dur) max_dur = s.dur_cycles;
-                sum_dur += s.dur_cycles;
-                ++dut_cnt;
-                sum_bytes += s.bytes_moved;
-                if (s.aux_cycles_a == 0ull) r_bytes += s.bytes_moved;
-                else w_bytes += s.bytes_moved;
-                if (s.aux_cycles_a > max_aux_a) max_aux_a = s.aux_cycles_a;
-                if (s.aux_cycles_b > max_aux_b) max_aux_b = s.aux_cycles_b;
-                sum_aux_b += s.aux_cycles_b;
+                for (const auto& s : dut_vec) {
+                    if (s.role != want_role) continue;
+                    if (s.t_start > 0ull && s.t_start < min_start) min_start = s.t_start;
+                    if (s.t_end > max_end) max_end = s.t_end;
+                    if (s.dur_cycles < min_dur) min_dur = s.dur_cycles;
+                    if (s.dur_cycles > max_dur) max_dur = s.dur_cycles;
+                    sum_dur += s.dur_cycles;
+                    ++dut_cnt;
+                    sum_bytes += s.bytes_moved;
+                    if (s.aux_cycles_a == 0ull) r_bytes += s.bytes_moved;
+                    else w_bytes += s.bytes_moved;
+                    if (s.aux_cycles_a > max_aux_a) max_aux_a = s.aux_cycles_a;
+                    if (s.aux_cycles_b > max_aux_b) max_aux_b = s.aux_cycles_b;
+                    sum_aux_b += s.aux_cycles_b;
+                }
             }
 
             if (cid == BenchCaseId::kStep4c_X1HandoffGmm || cid == BenchCaseId::kStep0c_L2CapReadback) {
@@ -316,6 +334,11 @@ struct BenchContext {
                 const double avg_bw = (avg_us > 0.0) ? (static_cast<double>(sum_bytes) / 1e9) / (avg_us / 1e6) : 0.0;
                 aux_a_vec.push_back(avg_us);   // Per-core average duration (us)
                 aux_b_vec.push_back(avg_bw);   // Aggregate BW using average core duration (GB/s)
+            } else if (cid == BenchCaseId::kStep0c_L2CapReadback && base_args.sub_mode == 16u) {
+                const double r_bw = (w_us > 0.0) ? (static_cast<double>(r_bytes) / 1e9) / (w_us / 1e6) : 0.0;
+                const double w_bw = (w_us > 0.0) ? (static_cast<double>(w_bytes) / 1e9) / (w_us / 1e6) : 0.0;
+                aux_a_vec.push_back(r_bw);     // Steady-state Read BW (GB/s)
+                aux_b_vec.push_back(w_bw);     // Steady-state Write BW (GB/s)
             } else if (cid == BenchCaseId::kStep0b_L2CapSweep && base_args.sub_mode == 3u) {
                 const double r_bw = (w_us > 0.0) ? (static_cast<double>(r_bytes) / 1e9) / (w_us / 1e6) : 0.0;
                 const double w_bw = (w_us > 0.0) ? (static_cast<double>(w_bytes) / 1e9) / (w_us / 1e6) : 0.0;
@@ -1192,6 +1215,70 @@ void run_step0z(BenchContext& ctx, int trials) {
     }
 }
 
+void run_step0r(BenchContext& ctx, int trials) {
+    // Step 0r: Steady-state (150 us) pure-HBM R:W ratio, BIU scaling, and AIC+AIV 2+1 mix matrix
+    //   dut_bw_gbps = Total HBM BW (GB/s), aux_a = Read BW (GB/s), aux_b = Write BW (GB/s)
+    struct MixCfg {
+        const char* group;
+        const char* name;
+        uint32_t layout;    // 0=spread, 1=16BIU paired, 2=32BIU 3-way per Block
+        uint32_t smode;     // used for layout==2
+        uint32_t aic_r;
+        uint32_t aic_w;
+        uint32_t aiv_r;
+        uint32_t aiv_w;
+        const char* tag;
+    };
+    const MixCfg cfgs[] = {
+        // Group 1: Pure AIV on 32 independent BIUs — full R:W ratio sweep
+        {"Step0r_AIV32", "aiv32_32R_0W",          0u, 0u,  0u,  0u, 32u,  0u, "32BIU_AIV_32R0W"},
+        {"Step0r_AIV32", "aiv32_24R_8W_3to1",     0u, 0u,  0u,  0u, 24u,  8u, "32BIU_AIV_24R8W"},
+        {"Step0r_AIV32", "aiv32_21R_11W_2to1",    0u, 0u,  0u,  0u, 21u, 11u, "32BIU_AIV_21R11W"},
+        {"Step0r_AIV32", "aiv32_16R_16W_1to1",    0u, 0u,  0u,  0u, 16u, 16u, "32BIU_AIV_16R16W"},
+        {"Step0r_AIV32", "aiv32_11R_21W_1to2",    0u, 0u,  0u,  0u, 11u, 21u, "32BIU_AIV_11R21W"},
+        {"Step0r_AIV32", "aiv32_8R_24W_1to3",     0u, 0u,  0u,  0u,  8u, 24u, "32BIU_AIV_8R24W"},
+        {"Step0r_AIV32", "aiv32_0R_32W",          0u, 0u,  0u,  0u,  0u, 32u, "32BIU_AIV_0R32W"},
+
+        // Group 2: 16 BIU vs 32 BIU vs 48/64 AIV (BIU wall vs HBM bubble isolation)
+        {"Step0r_BIU",   "aiv32_16BIU_16R_16W",   1u, 0u,  0u,  0u, 16u, 16u, "16BIU_Paired_16R16W"},
+        {"Step0r_BIU",   "aiv64_32BIU_32R_32W",   0u, 0u,  0u,  0u, 32u, 32u, "32BIU_AIV64_32R32W"},
+        {"Step0r_BIU",   "aiv48_32BIU_32R_16W",   0u, 0u,  0u,  0u, 32u, 16u, "32BIU_AIV48_32R16W"},
+        {"Step0r_BIU",   "aiv48_32BIU_16R_32W",   0u, 0u,  0u,  0u, 16u, 32u, "32BIU_AIV48_16R32W"},
+
+        // Group 3: Pure AIC on 32 independent BIUs (MTE2 read + Fixpipe L0C->GM write)
+        {"Step0r_AIC32", "aic32_32R_0W",          0u, 0u, 32u,  0u,  0u,  0u, "32BIU_AIC_32R0W"},
+        {"Step0r_AIC32", "aic32_21R_11W_2to1",    0u, 0u, 21u, 11u,  0u,  0u, "32BIU_AIC_21R11W"},
+        {"Step0r_AIC32", "aic32_16R_16W_1to1",    0u, 0u, 16u, 16u,  0u,  0u, "32BIU_AIC_16R16W"},
+        {"Step0r_AIC32", "aic32_11R_21W_1to2",    0u, 0u, 11u, 21u,  0u,  0u, "32BIU_AIC_11R21W"},
+        {"Step0r_AIC32", "aic32_0R_32W",          0u, 0u,  0u, 32u,  0u,  0u, "32BIU_AIC_0R32W"},
+
+        // Group 4: Heterogeneous AIC + AIV & Per-Block 2+1 (1 AIC + 2 AIV = 96 cores across 32 BIUs)
+        {"Step0r_Mix",   "mix_aic32R_aiv32W",          0u, 0u, 32u,  0u,  0u, 32u, "32BIU_AIC32R+AIV32W"},
+        {"Step0r_Mix",   "mix_aiv32R_aic32W",          0u, 0u,  0u, 32u, 32u,  0u, "32BIU_AIV32R+AIC32W"},
+        {"Step0r_Mix",   "mix96_2R1W_aicR_aiv0R_aiv1W",2u, 0u, 32u,  0u, 32u, 32u, "32BIU_Blk_2R1W_AicAivR"},
+        {"Step0r_Mix",   "mix96_1R2W_aicR_aiv0W_aiv1W",2u, 1u, 32u,  0u,  0u, 64u, "32BIU_Blk_1R2W_AicR_2AivW"},
+        {"Step0r_Mix",   "mix96_2R1W_aiv0R_aiv1R_aicW",2u, 2u,  0u, 32u, 64u,  0u, "32BIU_Blk_2R1W_2AivR_AicW"},
+        {"Step0r_Mix",   "mix96_1R2W_aiv0R_aiv1W_aicW",2u, 3u,  0u, 32u, 32u, 32u, "32BIU_Blk_1R2W_AivR_AivAicW"},
+        {"Step0r_Mix",   "mix64_2R0W_aicR_aiv0R",      2u, 4u, 32u,  0u, 32u,  0u, "32BIU_Blk_2R0W_AicAivR"},
+        {"Step0r_Mix",   "mix64_0R2W_aicW_aiv0W",      2u, 5u,  0u, 32u,  0u, 32u, "32BIU_Blk_0R2W_AicAivW"},
+    };
+    for (const auto& c : cfgs) {
+        BenchArgs a = ctx.make_base_args(BenchCaseId::kStep0c_L2CapReadback);
+        a.placement_mode = static_cast<uint32_t>(PlacementMode::kSpreadSub0);
+        a.sub_mode = 16u;
+        a.delay_us = c.layout;
+        a.store_mode = c.smode;
+        a.dut_cores = c.aic_r;
+        a.dut_aux_cores = c.aic_w;
+        a.int_cores = c.aiv_r;
+        a.iters = c.aiv_w;
+        a.cold_l2 = 1u;
+        const uint32_t total_c = c.aic_r + c.aic_w + c.aiv_r + c.aiv_w;
+        const auto ts = ctx.run_trials(a, 1, trials, false);
+        print_csv_row(c.group, c.name, total_c, c.tag, 1u, ProbeKind::kNone, 0u, ts, 0.0);
+    }
+}
+
 void run_step1(BenchContext& ctx, int trials) {
     const uint32_t n_list[] = {1u, 2u, 4u, 8u, 12u, 16u, 22u, 32u};
     const uint32_t same_list[] = {1u, 0u};
@@ -1884,6 +1971,7 @@ int main(int argc, char** argv) {
     if (step == "0t")                  run_step0t(ctx, trials);
     if (step == "0y")                  run_step0y(ctx, trials);
     if (step == "0z")                  run_step0z(ctx, trials);
+    if (step == "0r")                  run_step0r(ctx, trials);
     if (step == "all" || step == "1")  run_step1(ctx, trials);
     if (step == "all" || step == "2")  run_step2(ctx, trials);
     if (step == "all" || step == "3")  run_step3(ctx, trials);
