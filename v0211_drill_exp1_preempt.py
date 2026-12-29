@@ -85,7 +85,12 @@ ctl_pg = dist.new_group(backend="gloo")
 n_elems = (buf_mb * 1024 * 1024) // 2
 tx = torch.ones(n_elems, dtype=torch.float16, device=f"npu:{local_rank}")
 rx = torch.empty_like(tx)
-# Wait briefly so PanGu doesn't collide during startup; warmup only after RUN is signaled!
+# Warmup 2 rounds to complete lazy HCCL comm build BEFORE entering silent gloo-only IDLE state!
+for _ in range(2):
+    ops = [dist.P2POp(dist.isend, tx, peer), dist.P2POp(dist.irecv, rx, peer)]
+    for w in dist.batch_isend_irecv(ops):
+        w.wait()
+torch.npu.synchronize()
 free_b, total_b = torch.npu.mem_get_info()
 used_mib = round((total_b - free_b) / (1024 * 1024), 1)
 alloc_mib = round(torch.npu.memory_allocated() / (1024 * 1024), 1)
@@ -105,7 +110,8 @@ def poll_mode(cur_mode):
     dist.broadcast_object_list(obj, src=0, group=ctl_pg)
     return obj[0]
 
-deadline = time.monotonic() + dur_s
+deadline = time.monotonic() + max(dur_s, 140.0)
+run_deadline = None
 mode = "IDLE"
 last_poll = 0.0
 run_iters = 0
@@ -113,9 +119,14 @@ run_s = 0.0
 while time.monotonic() < deadline:
     now = time.monotonic()
     if mode != "RUN" or now - last_poll >= 0.05:
-        mode = poll_mode(mode)
+        new_mode = poll_mode(mode)
+        if new_mode == "RUN" and mode != "RUN":
+            run_deadline = now + 80.0
+            if rank == 0:
+                print("HOGACTIVE=1", flush=True)
+        mode = new_mode
         last_poll = now
-    if mode == "STOP":
+    if mode == "STOP" or (run_deadline is not None and now >= run_deadline):
         break
     if mode == "IDLE":
         time.sleep(0.02)
@@ -172,11 +183,11 @@ def _wrap_close(self, *args, **kwargs):
         if seg_no == 0:
             _txr_send_ctl("SET:RUN")
             _TXR_EVTS.append({"seg": 0, "action": "RUN", "ts": round(_txr_time.monotonic(), 3)})
-            _txr_time.sleep(0.25)
+            _txr_time.sleep(0.8)
         elif seg_no == 1:
             _txr_send_ctl("SET:STOP")
             _TXR_EVTS.append({"seg": 1, "action": "STOP", "ts": round(_txr_time.monotonic(), 3)})
-            _txr_time.sleep(0.8)
+            _txr_time.sleep(1.5)
     return rv
 _txr_sg.Segments.close = _wrap_close
 
@@ -509,6 +520,7 @@ def main():
             time.sleep(0.5)
         return False
 
+    hog_log_tail = ""
     try:
         hog_procs = [_start_hog(0), _start_hog(1)]
         if not _wait_hog_ready(45):
@@ -618,9 +630,10 @@ def main():
         ctl.close()
         _kill_own_hogs()
         # Forward remote CtlServer TCP traffic when worker_ips[0] is not local worker-0
-        code_hd = f"import pathlib; p=pathlib.Path({(lt + '/hog_e1_r0_d0.log')!r}); print(next((l for l in p.read_text(encoding='utf-8',errors='replace').splitlines() if 'HOGDONE=' in l), '')) if p.is_file() else print('')"
+        code_hd = f"import pathlib; p=pathlib.Path({(lt + '/hog_e1_r0_d0.log')!r}); print(p.read_text(encoding='utf-8',errors='replace')[-600:]) if p.is_file() else print('')"
         av_hd = ["python3", "-B", "-c", code_hd] if worker_ips[0] == my_ip else _ssh(worker_ips[0], f"python3 -B -c {shlex.quote(code_hd)}")
         r_hd = subprocess.run(av_hd, capture_output=True, text=True, timeout=15)
+        hog_log_tail = (r_hd.stdout or "").strip()[-400:]
         for ln in (r_hd.stdout or "").splitlines():
             if "HOGDONE=" in ln:
                 hog_done = json.loads(ln.split("HOGDONE=", 1)[1].strip())
@@ -633,7 +646,7 @@ def main():
     post = _idle_and_tmp(worker_ips)
     out = {
         "worker_indices": idxs, "node_rcs": node_rcs, "wall_s": wall_s, "buf_mb": buf_mb, "sleep_ms": sleep_ms,
-        "hog_ready": hog_ready_info, "hog_done": hog_done,
+        "hog_ready": hog_ready_info, "hog_done": hog_done, "hog_log_tail": hog_log_tail,
         "iter_ms": {str(k): round(v, 1) for k, v in sorted(it_ms.items())},
         "wrapper_r0": rm, "segs": segs, "cap_dir": str(cap_dir), "post_idle": post,
     }
