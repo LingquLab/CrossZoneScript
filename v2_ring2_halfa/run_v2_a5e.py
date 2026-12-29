@@ -39,28 +39,24 @@ def resolve_key(parsed: dict) -> Path:
 
 FIND_IDLE_SCRIPT = r"""#!/usr/bin/env bash
 set -euo pipefail
-check_local() {
-  for d in 0 1 2 3 4 5 6 7; do
-    if [ -e "/dev/davinci$d" ] && npu-smi info -t proc-mem -i "$d" 2>&1 | grep -Eq "No process in device|No running processes"; then
-      echo "$d"
-      return 0
+JOB_NAME=$(hostname | sed 's/-worker-[0-9]*$//')
+for attempt in 1 2 3 4; do
+  for idx in 7 6 5 4 3 2 1; do
+    H="${JOB_NAME}-worker-${idx}.${JOB_NAME}"
+    d=$(ssh -p 2222 -o BatchMode=yes -o ConnectTimeout=5 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null "root@${H}" \
+        'for d in 7 6 5 4 3 2 1 0; do [ -e "/dev/davinci$d" ] && npu-smi info -t proc-mem -i "$d" 2>&1 | grep -Eq "No process in device|No running processes" && { echo "$d"; exit 0; }; done; exit 1' 2>/dev/null || true)
+    if [ -n "$d" ]; then
+      echo "FOUND_IDLE=${H}:$d"
+      exit 0
     fi
   done
-  return 1
-}
-if d=$(check_local); then
-  echo "FOUND_IDLE=LOCAL:$d"
-  exit 0
-fi
-JOB_NAME=$(hostname | sed 's/-worker-[0-9]*$//')
-for idx in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
-  H="${JOB_NAME}-worker-${idx}.${JOB_NAME}"
-  d=$(ssh -p 2222 -o BatchMode=yes -o ConnectTimeout=5 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null "root@${H}" \
-      'for d in 0 1 2 3 4 5 6 7; do [ -e "/dev/davinci$d" ] && npu-smi info -t proc-mem -i "$d" 2>&1 | grep -Eq "No process in device|No running processes" && { echo "$d"; exit 0; }; done; exit 1' 2>/dev/null || true)
-  if [ -n "$d" ]; then
-    echo "FOUND_IDLE=${H}:$d"
-    exit 0
-  fi
+  for d in 7 6 5 4 3 2 1 0; do
+    if [ -e "/dev/davinci$d" ] && npu-smi info -t proc-mem -i "$d" 2>&1 | grep -Eq "No process in device|No running processes"; then
+      echo "FOUND_IDLE=LOCAL:$d"
+      exit 0
+    fi
+  done
+  sleep 10
 done
 echo "NO_IDLE_NPU_ANY_WORKER" >&2
 exit 4
@@ -76,7 +72,7 @@ PROF="$WORK/msprof_out"
 mkdir -p "$BUILD" "$PROF"
 
 DEV=""
-for d in 0 1 2 3 4 5 6 7; do
+for d in 7 6 5 4 3 2 1 0; do
   if [ -e "/dev/davinci$d" ] && npu-smi info -t proc-mem -i "$d" 2>&1 | grep -Eq "No process in device|No running processes"; then
     DEV="$d"
     break
