@@ -438,12 +438,36 @@ def main():
     aexp = [f"export {k}={shlex.quote(os.environ[k])}" for k in ascend_keys if os.environ.get(k)]
     lt = cfg["local_tmp_root"]
 
+    def _kill_own_hogs():
+        code = (
+            "import os, signal, time\n"
+            "me=os.getpid(); hit=[]\n"
+            "for pid in os.listdir('/proc'):\n"
+            "  if not pid.isdigit() or int(pid)==me: continue\n"
+            "  try: c=open(f'/proc/{pid}/cmdline','rb').read().replace(b'\\x00',b' ').decode('utf-8','replace')\n"
+            "  except OSError: continue\n"
+            "  if 'txr_hog_exp1.py' in c: hit.append(int(pid))\n"
+            "for p in hit:\n"
+            "  try: os.kill(p, signal.SIGTERM)\n"
+            "  except OSError: pass\n"
+            "if hit:\n"
+            "  time.sleep(1.0)\n"
+            "  for p in hit:\n"
+            "    try: os.kill(p, signal.SIGKILL)\n"
+            "    except OSError: pass\n"
+        )
+        for ip in (worker_ips[0], worker_ips[1]):
+            av = ["python3", "-B", "-"] if ip == my_ip else _ssh(ip, "python3 -B -")
+            subprocess.run(av, input=code, capture_output=True, text=True, timeout=15)
+
     def _start_hog(role):
         ip = worker_ips[role]
         sc = f"{lt}/txr_hog_exp1.py"
         cmds = [f"{shlex.quote(py_bin)} -B {shlex.quote(sc)} {role} {lr} {worker_ips[0]} {hog_port} {buf_mb} {sleep_ms} 90 {ctl_port} {ctl_host} >{shlex.quote(f'{lt}/hog_e1_r{role}_d{lr}.log')} 2>&1 &" for lr in range(8)]
         lines = [
-            "set -uo pipefail", f"mkdir -p {shlex.quote(lt)}",
+            "set -uo pipefail",
+            "trap 'kill -TERM $(jobs -p) 2>/dev/null || true; sleep 0.5; kill -KILL $(jobs -p) 2>/dev/null || true' EXIT TERM INT",
+            f"mkdir -p {shlex.quote(lt)}",
             "source /usr/local/Ascend/cann-9.2.2/set_env.sh >/dev/null 2>&1 || source /usr/local/Ascend/ascend-toolkit/set_env.sh >/dev/null 2>&1 || true",
             *aexp, "export HCCL_WHITELIST_DISABLE=1", "export HCCL_SOCKET_IFNAME=eth0", "export HCCL_BUFFSIZE=64",
             f"export ASCEND_PROCESS_LOG_PATH={shlex.quote(lt + '/plog_hog_e1')}",
@@ -579,6 +603,7 @@ def main():
                 except OSError:
                     pass
         ctl.close()
+        _kill_own_hogs()
         # Forward remote CtlServer TCP traffic when worker_ips[0] is not local worker-0
         code_hd = f"import pathlib; p=pathlib.Path({(lt + '/hog_e1_r0_d0.log')!r}); print(next((l for l in p.read_text(encoding='utf-8',errors='replace').splitlines() if 'HOGDONE=' in l), '')) if p.is_file() else print('')"
         av_hd = ["python3", "-B", "-c", code_hd] if worker_ips[0] == my_ip else _ssh(worker_ips[0], f"python3 -B -c {shlex.quote(code_hd)}")
