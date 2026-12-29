@@ -3,7 +3,7 @@
 import argparse, json, shutil, subprocess, sys
 from pathlib import Path
 
-REMOTE = r'''import glob, json, os, shutil, subprocess, sys
+REMOTE = r'''import glob, json, os, re, shutil, subprocess, sys
 plog_dir = sys.argv[1]
 errs = []
 for fn in sorted(glob.glob(plog_dir + "/**/*.log", recursive=True)):
@@ -12,17 +12,28 @@ for fn in sorted(glob.glob(plog_dir + "/**/*.log", recursive=True)):
     except OSError:
         continue
     for l in lines:
-        if "[ERROR]" in l and any(k in l for k in ("HCCL", "HCC", "EI0", "EL0", "E19", "E20", "E39", "notify", "port", "comm", "sdma", "rdma", "urma", "jetty", "qp", "mem", "stream", "task", "timeout", "dup", "bind", "listen", "fail", "Fail")):
-            s = l.strip()[:240]
+        if "16666" in l or "ServerInit" in l or "HRaSocket" in l or "port[" in l.lower():
+            s = l.strip()[:260]
             if s not in errs:
                 errs.append(s)
-                if len(errs) >= 24:
+                if len(errs) >= 12:
                     break
-    if len(errs) >= 24:
+    if len(errs) >= 12:
         break
-tools = {t: shutil.which(t) for t in ("ib_write_bw", "ib_send_bw", "ib_read_bw", "rdma_bw", "iperf3", "hccn_tool", "msnpureport")}
-ib = sorted(os.listdir("/sys/class/infiniband")) if os.path.isdir("/sys/class/infiniband") else []
-print("BP"); print(json.dumps({"plog_count": len(glob.glob(plog_dir + "/**/*.log", recursive=True)), "errs": errs, "tools": tools, "ib": ib})); print("EP")
+env_hits = set()
+so_hits = glob.glob("/usr/local/Ascend/cann-9.2.2/aarch64-linux/lib64/libhccl*.so") + glob.glob("/usr/local/Ascend/cann-9.2.2/lib64/libhccl*.so") + glob.glob("/usr/local/Ascend/cann-9.2.2/**/liborion*.so", recursive=True)
+for sp in so_hits[:6]:
+    try:
+        data = open(sp, "rb").read()
+    except OSError:
+        continue
+    for m in re.findall(rb"HCCL_[A-Z0-9_]*PORT[A-Z0-9_]*", data):
+        env_hits.add(m.decode("ascii", "ignore"))
+    for m in re.findall(rb"HCCL_[A-Z0-9_]*SOCK[A-Z0-9_]*", data):
+        env_hits.add(m.decode("ascii", "ignore"))
+    for m in re.findall(rb"HCCL_[A-Z0-9_]*RA_[A-Z0-9_]*", data):
+        env_hits.add(m.decode("ascii", "ignore"))
+print("BP"); print(json.dumps({"port_errs": errs, "so_hits": so_hits[:6], "hccl_port_envs": sorted(env_hits)})); print("EP")
 '''
 
 def main():
