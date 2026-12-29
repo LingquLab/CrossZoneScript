@@ -1,0 +1,663 @@
+#!/usr/bin/env python3
+"""Gate A A/B benchmark: orig PR #297 (1 GiB non-overwrite zero-copy) vs v0.2.12 probe kernel (2 MiB overwrite -> 1 GiB/rank).
+
+Runs 32P (worker-0..3, kDualDomain=4) and 64P (worker-0..7, kBal64=5) sequentially on clean idle nodes.
+Uses pure CPU gloo for coordination; strict pre/post idle verification and try/finally killpg cleanup.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+from pathlib import Path
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import warnings
+
+warnings.simplefilter("ignore")
+CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]")
+NO_WIN = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+WORKER_A_PY = r'''
+import ctypes as ct, json, os, sys, time
+from pathlib import Path
+import torch
+import torch.distributed as dist
+import torch_npu
+
+n_ranks = int(sys.argv[1])
+master_ip = sys.argv[2]
+master_port = int(sys.argv[3])
+uid_port = int(sys.argv[4])
+stage_lib = sys.argv[5]
+warm_n = int(sys.argv[6])
+steady_n = int(sys.argv[7])
+out_dir = Path(sys.argv[8])
+
+lr = int(os.environ["LOCAL_RANK"])
+rank = int(os.environ["RANK"])
+torch.npu.set_device(lr)
+_ctx_anchor = torch.empty(1, dtype=torch.float16, device=f"npu:{lr}")
+torch.npu.synchronize()
+
+dist.init_process_group(backend="gloo", init_method=f"tcp://{master_ip}:{master_port}", rank=rank, world_size=n_ranks)
+
+def used_mib():
+    fb, tb = torch.npu.mem_get_info()
+    return (tb - fb) / (1024.0 * 1024.0)
+
+class TileXRUniqueId(ct.Structure):
+    _fields_ = [("internal", ct.c_char * 128)]
+
+lib_acl = ct.CDLL("libascendcl.so", mode=ct.RTLD_GLOBAL)
+lib_comm = ct.CDLL(f"{stage_lib}/libtile-comm.so", mode=ct.RTLD_GLOBAL)
+lib_coll = ct.CDLL(f"{stage_lib}/libtilexr-collectives.so", mode=ct.RTLD_GLOBAL)
+
+lib_acl.aclrtMalloc.argtypes = [ct.POINTER(ct.c_void_p), ct.c_size_t, ct.c_int]
+lib_acl.aclrtMalloc.restype = ct.c_int
+lib_acl.aclrtFree.argtypes = [ct.c_void_p]
+lib_acl.aclrtFree.restype = ct.c_int
+lib_acl.aclrtMemset.argtypes = [ct.c_void_p, ct.c_size_t, ct.c_int32, ct.c_size_t]
+lib_acl.aclrtMemset.restype = ct.c_int
+lib_acl.aclrtSynchronizeStream.argtypes = [ct.c_void_p]
+lib_acl.aclrtSynchronizeStream.restype = ct.c_int
+
+lib_comm.TileXRGetUniqueIdFromAddress.argtypes = [ct.c_char_p, ct.c_uint16, ct.POINTER(TileXRUniqueId)]
+lib_comm.TileXRGetUniqueIdFromAddress.restype = ct.c_int
+lib_comm.TxrLinkCommInit.argtypes = [TileXRUniqueId, ct.c_int, ct.c_int, ct.POINTER(ct.c_void_p)]
+lib_comm.TxrLinkCommInit.restype = ct.c_int
+lib_comm.TileXRCommDestroy.argtypes = [ct.c_void_p]
+lib_comm.TileXRCommDestroy.restype = ct.c_int
+lib_comm.TileXRUDMAGetQpCount.argtypes = [ct.c_void_p, ct.POINTER(ct.c_uint32)]
+lib_comm.TileXRUDMAGetQpCount.restype = ct.c_int
+
+lib_coll.TileXRAllToAll.argtypes = [ct.c_void_p, ct.c_void_p, ct.c_int64, ct.c_int, ct.c_void_p, ct.c_void_p]
+lib_coll.TileXRAllToAll.restype = ct.c_int
+lib_coll.TileXRCheckA5AllToAll.argtypes = [ct.c_void_p]
+lib_coll.TileXRCheckA5AllToAll.restype = ct.c_int
+
+BYTES_PER_RANK = 1 << 30
+SEND_COUNT_INT32 = BYTES_PER_RANK // n_ranks // 4
+DTYPE_INT32 = 2
+stream_ptr = ct.c_void_p(torch.npu.current_stream().npu_stream)
+
+u0 = used_mib()
+uid = TileXRUniqueId()
+if rank == 0:
+    rc_uid = lib_comm.TileXRGetUniqueIdFromAddress(master_ip.encode("ascii"), uid_port, ct.byref(uid))
+    assert rc_uid == 0, f"uid rc={rc_uid}"
+obj = [bytes(uid.internal) if rank == 0 else b""]
+dist.broadcast_object_list(obj, src=0)
+ct.memmove(uid.internal, obj[0], 128)
+
+comm = ct.c_void_p(0)
+rc_init = lib_comm.TxrLinkCommInit(uid, n_ranks, rank, ct.byref(comm))
+qp = ct.c_uint32(0)
+if rc_init == 0:
+    lib_comm.TileXRUDMAGetQpCount(comm, ct.byref(qp))
+if rc_init != 0:
+    rec = {"rank": rank, "rc_init": rc_init, "qp": int(qp.value)}
+    out_dir.mkdir(parents=True, exist_ok=True)
+    (out_dir / f"a_r{rank}.json").write_text(json.dumps(rec), encoding="utf-8")
+    dist.destroy_process_group()
+    raise SystemExit(2)
+
+u_after_comm = used_mib()
+sbuf = ct.c_void_p(0)
+rbuf = ct.c_void_p(0)
+assert lib_acl.aclrtMalloc(ct.byref(sbuf), BYTES_PER_RANK, 0) == 0
+assert lib_acl.aclrtMalloc(ct.byref(rbuf), BYTES_PER_RANK, 0) == 0
+assert sbuf.value != rbuf.value
+assert lib_acl.aclrtMemset(sbuf, BYTES_PER_RANK, rank & 0x7F, BYTES_PER_RANK) == 0
+assert lib_acl.aclrtMemset(rbuf, BYTES_PER_RANK, 0, BYTES_PER_RANK) == 0
+lib_acl.aclrtSynchronizeStream(stream_ptr)
+u_after_bufs = used_mib()
+
+rc_w = 0
+for _ in range(warm_n):
+    dist.barrier()
+    rc_w = lib_coll.TileXRAllToAll(sbuf, rbuf, SEND_COUNT_INT32, DTYPE_INT32, comm, stream_ptr)
+    if rc_w != 0:
+        break
+    rc_s = lib_acl.aclrtSynchronizeStream(stream_ptr)
+    if rc_s != 0:
+        rc_w = 1000 + rc_s
+        break
+u_after_warm = used_mib()
+rc_chk_w = lib_coll.TileXRCheckA5AllToAll(comm) if rc_w == 0 else -1
+
+lat_ms = []
+rc_run = 0
+if rc_w == 0 and rc_chk_w == 0:
+    for _ in range(steady_n):
+        dist.barrier()
+        t0 = time.perf_counter_ns()
+        rc_r = lib_coll.TileXRAllToAll(sbuf, rbuf, SEND_COUNT_INT32, DTYPE_INT32, comm, stream_ptr)
+        if rc_r != 0:
+            rc_run = rc_r
+            break
+        rc_s = lib_acl.aclrtSynchronizeStream(stream_ptr)
+        t1 = time.perf_counter_ns()
+        if rc_s != 0:
+            rc_run = 1000 + rc_s
+            break
+        lat_ms.append((t1 - t0) / 1e6)
+rc_chk = lib_coll.TileXRCheckA5AllToAll(comm) if (rc_w == 0 and rc_chk_w == 0 and rc_run == 0) else -1
+
+rc_d = lib_comm.TileXRCommDestroy(comm)
+lib_acl.aclrtFree(rbuf)
+lib_acl.aclrtFree(sbuf)
+torch.npu.synchronize()
+u_end = used_mib()
+
+rec = {
+    "rank": rank, "rc_init": rc_init, "qp": int(qp.value),
+    "rc_w": rc_w, "rc_chk_w": rc_chk_w, "rc_run": rc_run, "rc_chk": rc_chk, "rc_destroy": rc_d,
+    "lat_ms": [round(x, 4) for x in lat_ms],
+    "vram_comm_mib": round(u_after_comm - u0, 2),
+    "vram_ws_mib": round(u_after_warm - u_after_bufs, 2),
+    "vram_total_excl_user_mib": round((u_after_comm - u0) + (u_after_warm - u_after_bufs), 2),
+    "vram_total_incl_user_mib": round(u_after_warm - u0, 2),
+    "leak_mib": round(u_end - u0, 2),
+}
+out_dir.mkdir(parents=True, exist_ok=True)
+(out_dir / f"a_r{rank}.json").write_text(json.dumps(rec), encoding="utf-8")
+dist.barrier()
+dist.destroy_process_group()
+if rc_w != 0 or rc_chk_w != 0 or rc_run != 0 or rc_chk != 0 or rc_d != 0:
+    raise SystemExit(3)
+'''
+
+WORKER_B_PY = r'''
+import json, os, sys, time
+from pathlib import Path
+import torch
+import torch.distributed as dist
+import torch_npu
+from tilexr_straggler.link_check import CtypesLinkBackend, INIT_FLAG_COMPACT
+from tilexr_straggler.link_topology import build_link_plan
+
+n_ranks = int(sys.argv[1])
+master_ip = sys.argv[2]
+master_port = int(sys.argv[3])
+ep_port = int(sys.argv[4])
+warm_n = int(sys.argv[5])
+steady_n = int(sys.argv[6])
+out_dir = Path(sys.argv[7])
+
+lr = int(os.environ["LOCAL_RANK"])
+rank = int(os.environ["RANK"])
+torch.npu.set_device(lr)
+_ctx_anchor = torch.empty(1, dtype=torch.float16, device=f"npu:{lr}")
+torch.npu.synchronize()
+stream_ptr = torch.npu.current_stream().npu_stream
+
+dist.init_process_group(backend="gloo", init_method=f"tcp://{master_ip}:{master_port}", rank=rank, world_size=n_ranks)
+
+def used_mib():
+    fb, tb = torch.npu.mem_get_info()
+    return (tb - fb) / (1024.0 * 1024.0)
+
+target_kind = 5 if n_ranks == 32 else 6
+rows = [{"rank": r, "device": r % 8, "host": f"s{r // 8}", "chassis": "c0", "pod": "sp0"} for r in range(n_ranks)]
+plan = build_link_plan(rows, rank, profile="full7", total_bytes_per_rank=(1 << 30))
+layer = next(l for l in plan.all_prime_layers if l.layer_kind == target_kind)
+layer = layer._replace(rounds=1, total_bytes_per_rank=(1 << 30))
+
+BYTES_PER_RANK = 1 << 30
+u0 = used_mib()
+bk = CtypesLinkBackend()
+rc_init = 0
+try:
+    t_i0 = time.perf_counter_ns()
+    bk.init_and_prime(
+        plan, [layer],
+        stream_ptr=stream_ptr,
+        init_flags=INIT_FLAG_COMPACT,
+        total_bytes_per_rank=BYTES_PER_RANK,
+        endpoint=f"{master_ip}:{ep_port}",
+    )
+    init_ms = (time.perf_counter_ns() - t_i0) / 1e6
+except Exception as exc:
+    rc_init = -1
+    out_dir.mkdir(parents=True, exist_ok=True)
+    (out_dir / f"b_r{rank}.json").write_text(json.dumps({"rank": rank, "rc_init": rc_init, "err": repr(exc)[:240]}), encoding="utf-8")
+    dist.destroy_process_group()
+    raise SystemExit(2)
+
+torch.npu.synchronize()
+u_after = used_mib()
+
+rc_w = 0
+for _ in range(warm_n):
+    dist.barrier()
+    _, res = bk.run_batch([layer], local_offset_cycles=0, stream_ptr=stream_ptr)
+    if res["status_code"] != 0:
+        rc_w = res["status_code"]
+        break
+
+batch_ms = []
+wall_ms = []
+rc_run = 0
+raw_owds = []
+peer_sums = {}
+freq_hz = 1_000_000_000.0
+result_flags_seen = set()
+if rc_w == 0:
+    for _ in range(steady_n):
+        dist.barrier()
+        t0 = time.perf_counter_ns()
+        recs, res = bk.run_batch([layer], local_offset_cycles=0, stream_ptr=stream_ptr)
+        t1 = time.perf_counter_ns()
+        if res["status_code"] != 0:
+            rc_run = res["status_code"]
+            break
+        result_flags_seen.add(int(res.get("result_flags", 0)))
+        if res.get("clock_freq_hz"):
+            freq_hz = float(res["clock_freq_hz"])
+        batch_ms.append(res["batch_wall_ns"] / 1e6)
+        wall_ms.append((t1 - t0) / 1e6)
+        for rc in recs:
+            if rc["status"] != 0:
+                rc_run = 2000 + int(rc["status"])
+                continue
+            owd_us = (int(rc["t_rx_cycle"]) - int(rc["t_tx_cycle"])) * 1e6 / freq_hz
+            raw_owds.append(owd_us)
+            p = int(rc["peer_domain_rank"])
+            peer_sums.setdefault(str(p), []).append(owd_us)
+
+bk.destroy()
+torch.npu.synchronize()
+u_end = used_mib()
+
+peer_med = {p: round(sorted(vs)[len(vs) // 2], 2) for p, vs in peer_sums.items()}
+rec = {
+    "rank": rank, "rc_init": rc_init, "init_ms": round(init_ms, 2),
+    "rc_w": rc_w, "rc_run": rc_run, "freq_hz": freq_hz,
+    "result_flags": sorted(result_flags_seen),
+    "batch_ms": [round(x, 4) for x in batch_ms],
+    "wall_ms": [round(x, 4) for x in wall_ms],
+    "vram_delta_mib": round(u_after - u0, 2),
+    "leak_mib": round(u_end - u0, 2),
+    "raw_owd_count": len(raw_owds),
+    "raw_owd_neg": sum(1 for x in raw_owds if x < 0.0),
+    "raw_owd_min_us": round(min(raw_owds), 2) if raw_owds else None,
+    "raw_owd_med_us": round(sorted(raw_owds)[len(raw_owds) // 2], 2) if raw_owds else None,
+    "raw_owd_p95_us": round(sorted(raw_owds)[min(len(raw_owds) - 1, int(0.95 * len(raw_owds)))], 2) if raw_owds else None,
+    "raw_owd_max_us": round(max(raw_owds), 2) if raw_owds else None,
+    "peer_med_us": peer_med,
+}
+out_dir.mkdir(parents=True, exist_ok=True)
+(out_dir / f"b_r{rank}.json").write_text(json.dumps(rec), encoding="utf-8")
+dist.barrier()
+dist.destroy_process_group()
+if rc_w != 0 or rc_run != 0:
+    raise SystemExit(3)
+'''
+
+REMOTE = r'''#!/usr/bin/env python3
+import concurrent.futures
+import hashlib
+import json
+import os
+import shlex
+import shutil
+import signal
+import socket
+import statistics
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+
+ENV_UNSET = [
+    "IBV_DRIVERS", "RDMAV_DRIVERS", "TILEXR_RDMA_MODE", "TILEXR_RDMA_FALLBACK_NDR",
+    "TILEXR_RDMA_DEVICE", "TILEXR_RDMA_PORT", "TILEXR_RDMA_GID_INDEX", "TILEXR_RDMA_DB_MODE",
+    "TILEXR_RDMA_DMA_MODE", "TILEXR_CLOCK_INTER_POD_BACKEND", "TILEXR_CLOCK_TRANSPORT",
+    "TILEXR_COMM_ID", "TILEXR_IPC_PID_MODE", "TILEXR_LINK_ENDPOINT",
+    "TILEXR_A5_ZERO_COPY", "TILEXR_A5_NO_CREDIT", "TILEXR_A5_INTERLEAVE",
+    "TILEXR_A5_OVERLAP_COPY", "TILEXR_A5_SEND_WINDOW", "TILEXR_A5_PRIMARY_1024",
+    "TILEXR_A5_SDMA_OPT", "TILEXR_A5_SDMA_CHUNKS", "TILEXR_A5_BASE_CYCLE",
+    "TILEXR_A5_PERIOD_CYCLES", "TILEXR_A5_GAP_CYCLES", "TILEXR_A5_FIRST_GAP_CYCLES",
+    "TILEXR_A5_TAIL_GAP_CYCLES", "TILEXR_A5_STARTUP_CYCLES",
+    "TILEXR_A5_PERIOD_FRACTION_Q16", "TILEXR_A5_RANK_STEP_CYCLES",
+    "TILEXR_A5_CATCHUP_CYCLES", "TILEXR_A5_GROUP_PRIMARY_1024",
+]
+
+def _ssh(ip, cmd):
+    return [
+        "ssh", "-F", "none", "-T", "-i", "/root/.ssh/id_rsa", "-p", "2222",
+        "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null",
+        "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-o", "LogLevel=ERROR",
+        f"root@{ip}", cmd,
+    ]
+
+def _local_ip():
+    return subprocess.run(["ip", "-4", "-o", "addr", "show", "eth0"], capture_output=True, text=True).stdout.split()[3].split("/")[0]
+
+def _pct(vals, q):
+    if not vals:
+        return None
+    s = sorted(vals)
+    idx = min(len(s) - 1, max(0, int(round(q * (len(s) - 1)))))
+    return s[idx]
+
+def _idle_and_tmp(ips):
+    my_ip = _local_ip()
+    code = (
+        "import json, os, subprocess\nfrom pathlib import Path\n"
+        "smi=subprocess.run(['npu-smi','info'],capture_output=True,text=True,timeout=10).stdout\n"
+        "idle=sum(1 for l in smi.splitlines() if 'No running processes found in NPU' in l)\n"
+        "me=os.getpid(); left=[]\n"
+        "for pid in os.listdir('/proc'):\n"
+        "  if not pid.isdigit() or int(pid)==me: continue\n"
+        "  try: c=open(f'/proc/{pid}/cmdline','rb').read().replace(b'\\x00',b' ').decode('utf-8','replace')\n"
+        "  except OSError: continue\n"
+        "  if any(k in c for k in ('gatea_','torchrun','pretrain_omni','txr_hog_')): left.append(int(pid))\n"
+        "tl=sum(1 for r in Path('/tmp').glob('tilexr-link-*') for p in r.rglob('*') if p.is_file())\n"
+        "print('BI'); print(json.dumps({'host':os.uname().nodename.split('.')[0],'idle':idle,'left':left,'tl':tl})); print('EI')\n"
+    )
+    def one(it):
+        idx, ip = it
+        av = ["python3", "-B", "-"] if ip == my_ip else _ssh(ip, "python3 -B -")
+        r = subprocess.run(av, input=code, capture_output=True, text=True, timeout=25)
+        so = (r.stdout or "").replace("\r", "")
+        if "BI\n" in so and "\nEI" in so:
+            return str(idx), {"ok": True, **json.loads(so.split("BI\n", 1)[1].split("\nEI", 1)[0].strip())}
+        return str(idx), {"ok": False, "rc": r.returncode}
+    with concurrent.futures.ThreadPoolExecutor(max_workers=len(ips)) as ex:
+        return dict(ex.map(one, list(enumerate(ips))))
+
+def _install_verify(ips, py_bin, whl_path: str):
+    my_ip = _local_ip()
+    code = (
+        "import hashlib, json, subprocess, sys\nfrom pathlib import Path\n"
+        f"r=subprocess.run([{py_bin!r},'-m','pip','install','--no-deps','--force-reinstall',{whl_path!r}],capture_output=True,text=True,timeout=120)\n"
+        "if r.returncode!=0: print('BI'); print(json.dumps({'ok':False,'err':(r.stderr or '')[-180:]})); print('EI'); sys.exit(0)\n"
+        f"c=subprocess.run([{py_bin!r},'-B','-c','import hashlib,json,importlib.metadata as md,tilexr_straggler; from pathlib import Path; ld=Path(tilexr_straggler.__file__).parent/\"lib\"; ll=ld/\"libtilexr-link.so\"; po=ld/\"tilexr/kernels/tilexr_alltoall_a5_probe_kernel.o\"; print(json.dumps({{\"ver\":md.version(\"tilexr-straggler\"),\"ll_sha12\":hashlib.sha256(ll.read_bytes()).hexdigest()[:12],\"po_sha12\":hashlib.sha256(po.read_bytes()).hexdigest()[:12],\"po_size\":po.stat().st_size}}))'],capture_output=True,text=True,timeout=20)\n"
+        "d=json.loads(c.stdout.strip().splitlines()[-1]) if c.returncode==0 else {'err':c.stderr[-140:]}\n"
+        "print('BI'); print(json.dumps({'ok':(c.returncode==0),**d})); print('EI')\n"
+    )
+    def one(it):
+        idx, ip = it
+        av = [py_bin, "-B", "-"] if ip == my_ip else _ssh(ip, f"{py_bin} -B -")
+        r = subprocess.run(av, input=code, capture_output=True, text=True, timeout=150)
+        so = (r.stdout or "").replace("\r", "")
+        if "BI\n" in so and "\nEI" in so:
+            return str(idx), json.loads(so.split("BI\n", 1)[1].split("\nEI", 1)[0].strip())
+        return str(idx), {"ok": False, "rc": r.returncode}
+    with concurrent.futures.ThreadPoolExecutor(max_workers=len(ips)) as ex:
+        return dict(ex.map(one, list(enumerate(ips))))
+
+def _free_port(start):
+    for p in range(start, start + 120):
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            try:
+                s.bind(("", p))
+                return p
+            except OSError:
+                continue
+    raise RuntimeError("no free port")
+
+def _run_group(ips, my_ip, py_bin, ascend_exp, lt, log_dir: Path, script_name: str, script_body: str, args_list, extra_exports, timeout_s=260):
+    nn = len(ips)
+    mp = _free_port(32100)
+    abort_evt = threading.Event()
+    log_dir.mkdir(parents=True, exist_ok=True)
+    def launch(it):
+        nr, ip = it
+        lf = log_dir / f"node{nr}.log"
+        sp = f"{lt}/{script_name}_n{nr}.py"
+        plog = f"{lt}/plog/{script_name}_n{nr}"
+        pyc = f"{lt}/pyc/{script_name}_n{nr}"
+        lines = [
+            "set -uo pipefail",
+            f"mkdir -p {shlex.quote(plog)} {shlex.quote(pyc)} {shlex.quote(str(log_dir))}",
+            "source /usr/local/Ascend/cann-9.2.2/set_env.sh >/dev/null 2>&1 || source /usr/local/Ascend/ascend-toolkit/set_env.sh >/dev/null 2>&1 || true",
+            *ascend_exp,
+            *[f"unset {k} || true" for k in ENV_UNSET],
+            "export HCCL_WHITELIST_DISABLE=1",
+            "export GLOO_SOCKET_IFNAME=eth0",
+            "export HCCL_SOCKET_IFNAME=eth0",
+            f"export PYTHONPYCACHEPREFIX={shlex.quote(pyc)}",
+            f"export ASCEND_PROCESS_LOG_PATH={shlex.quote(plog)}",
+            "export PYTHONUNBUFFERED=1",
+            *extra_exports,
+            f"cat <<'EOF_TXR_GA' > {shlex.quote(sp)}",
+            script_body,
+            "EOF_TXR_GA",
+            f"torchrun --nnodes={nn} --nproc_per_node=8 --node_rank={nr} --master_addr={ips[0]} --master_port={mp} {shlex.quote(sp)} " + " ".join(shlex.quote(str(x)) for x in args_list) + f" >{shlex.quote(str(lf))} 2>&1",
+            "exit $?",
+        ]
+        av = ["bash", "-s"] if ip == my_ip else _ssh(ip, "bash -s")
+        p = subprocess.Popen(av, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True)
+        p.stdin.write("\n".join(lines) + "\n")
+        p.stdin.close()
+        dl = time.monotonic() + timeout_s
+        rc = 0
+        while p.poll() is None:
+            if abort_evt.is_set() or time.monotonic() > dl:
+                rc = 124 if time.monotonic() > dl else 125
+                try:
+                    os.killpg(p.pid, signal.SIGTERM)
+                except OSError:
+                    pass
+                time.sleep(1.5)
+                try:
+                    os.killpg(p.pid, signal.SIGKILL)
+                except OSError:
+                    pass
+                break
+            time.sleep(0.5)
+        rc = p.returncode if rc == 0 else rc
+        if rc != 0:
+            abort_evt.set()
+        return str(nr), rc
+    t0 = time.monotonic()
+    with concurrent.futures.ThreadPoolExecutor(max_workers=nn) as ex:
+        rcs = dict(ex.map(launch, list(enumerate(ips))))
+    return rcs, round(time.monotonic() - t0, 2)
+
+def _log_tails(log_dir: Path):
+    for name in ("node0.log", "node1.log", "node4.log"):
+        p = log_dir / name
+        if p.is_file():
+            ls = p.read_text(encoding="utf-8", errors="replace").splitlines()
+            if ls:
+                return {name: [l.strip()[:200] for l in ls[-10:]]}
+    return {}
+
+def main():
+    rcfg = json.loads(sys.argv[1])
+    whl_path = rcfg["whl_path"]
+    assert hashlib.sha256(Path(whl_path).read_bytes()).hexdigest() == rcfg["expected_sha"]
+    stage_lib = rcfg["stage_lib"]
+    assert (Path(stage_lib) / "libtilexr-collectives.so").is_file()
+    py_bin = rcfg["python_bin"]
+    base_dir = Path(rcfg["run_root"])
+    lt = rcfg["local_tmp_root"]
+    if base_dir.exists():
+        shutil.rmtree(base_dir)
+    base_dir.mkdir(parents=True, exist_ok=True)
+
+    vc = [h.strip() for h in os.environ.get("VC_WORKER_HOSTS", "").split(",") if h.strip()]
+    my_ip = _local_ip()
+    all_ips = [my_ip if i == 0 else subprocess.run(_ssh(vc[i], "ip -4 -o addr show eth0"), capture_output=True, text=True, timeout=15).stdout.split()[3].split("/")[0] for i in range(len(vc))]
+    pre = _idle_and_tmp(all_ips)
+    if not all(v.get("ok") and v.get("idle") == 8 and not v.get("left") for v in pre.values()):
+        print("BGA"); print(json.dumps({"aborted": "not_idle", "pre": pre})); print("EGA"); return
+
+    w_inst = _install_verify(all_ips, py_bin, whl_path)
+    if not all(v.get("ok") and v.get("ver") == "0.2.12" and v.get("po_sha12") == rcfg["expected_po_sha12"] for v in w_inst.values()):
+        print("BGA"); print(json.dumps({"aborted": "install_verify_fail", "w_inst": w_inst})); print("EGA"); return
+
+    ascend_keys = ("LD_LIBRARY_PATH", "ASCEND_HOME_PATH", "ASCEND_TOOLKIT_HOME", "ASCEND_OPP_PATH", "ASCEND_CUSTOM_OPP_PATH", "ATB_HOME_PATH", "ASCEND_AICPU_PATH", "TOOLCHAIN_HOME", "PATH")
+    aexp = [f"export {k}={shlex.quote(os.environ[k])}" for k in ascend_keys if os.environ.get(k)]
+    warm_n = int(rcfg.get("warm_n", 3))
+    steady_n = int(rcfg.get("steady_n", 15))
+    results = {"w_inst_0": w_inst.get("0"), "scales": {}}
+
+    for n_ranks in rcfg.get("scales", [32, 64]):
+        nn = n_ranks // 8
+        ips = all_ips[:nn]
+        interleave = 4 if n_ranks == 32 else 5
+        sdir = base_dir / f"s{n_ranks}"
+        odir = sdir / "out"
+        odir.mkdir(parents=True, exist_ok=True)
+        uid_port = _free_port(33100 + n_ranks)
+        ep_port = _free_port(33400 + n_ranks)
+        s_res = {"n_ranks": n_ranks, "interleave": interleave, "warm_n": warm_n, "steady_n": steady_n}
+
+        # Group A: orig #297
+        ga_env = [
+            f"export LD_LIBRARY_PATH={shlex.quote(stage_lib)}:${{LD_LIBRARY_PATH:-}}",
+            "export TILEXR_A5_ZERO_COPY=1",
+            "export TILEXR_A5_NO_CREDIT=1",
+            f"export TILEXR_A5_INTERLEAVE={interleave}",
+        ]
+        a_rcs, a_wall = _run_group(ips, my_ip, py_bin, aexp, lt, sdir / "logs_a", f"gatea_a_{n_ranks}", WORKER_A_PY, [n_ranks, ips[0], _free_port(32300 + n_ranks), uid_port, stage_lib, warm_n, steady_n, odir], ga_env, timeout_s=280)
+        a_recs = [json.loads((odir / f"a_r{r}.json").read_text(encoding="utf-8")) for r in range(n_ranks) if (odir / f"a_r{r}.json").is_file()]
+        a_ok = all(v == 0 for v in a_rcs.values()) and len(a_recs) == n_ranks and all(x.get("rc_init") == 0 and x.get("rc_w") == 0 and x.get("rc_chk_w") == 0 and x.get("rc_run") == 0 and x.get("rc_chk") == 0 and x.get("rc_destroy") == 0 for x in a_recs)
+        a_sum = {"rcs": a_rcs, "wall_s": a_wall, "n_recs": len(a_recs), "ok": a_ok}
+        if a_ok:
+            all_lats = [x for rec in a_recs for x in rec["lat_ms"]]
+            mean_ms = statistics.mean(all_lats)
+            a_sum.update({
+                "bw_gbps_per_card": round((1 << 30) / (mean_ms * 1e6), 3),
+                "eff_bw_gbps_per_card": round(((n_ranks - 1) / n_ranks) * (1 << 30) / (mean_ms * 1e6), 3),
+                "lat_mean_ms": round(mean_ms, 3),
+                "lat_p50_ms": round(_pct(all_lats, 0.50), 3),
+                "lat_p95_ms": round(_pct(all_lats, 0.95), 3),
+                "lat_p99_ms": round(_pct(all_lats, 0.99), 3),
+                "lat_max_ms": round(max(all_lats), 3),
+                "vram_comm_med_mib": round(statistics.median(r["vram_comm_mib"] for r in a_recs), 2),
+                "vram_ws_med_mib": round(statistics.median(r["vram_ws_mib"] for r in a_recs), 2),
+                "vram_excl_user_max_mib": round(max(r["vram_total_excl_user_mib"] for r in a_recs), 2),
+                "vram_incl_user_med_mib": round(statistics.median(r["vram_total_incl_user_mib"] for r in a_recs), 2),
+                "leak_max_mib": round(max(r["leak_mib"] for r in a_recs), 2),
+                "qp_set": sorted(set(r["qp"] for r in a_recs)),
+            })
+        else:
+            a_sum["sample_err"] = [r for r in a_recs if r.get("rc_init") != 0 or r.get("rc_w") != 0 or r.get("rc_chk") != 0][:3]
+            a_sum["log_tail"] = _log_tails(sdir / "logs_a")
+        s_res["group_a_orig297"] = a_sum
+
+        # Group B: v0.2.12 probe kernel (zero TILEXR_A5_* env!)
+        b_rcs, b_wall = _run_group(ips, my_ip, py_bin, aexp, lt, sdir / "logs_b", f"gatea_b_{n_ranks}", WORKER_B_PY, [n_ranks, ips[0], _free_port(32600 + n_ranks), ep_port, warm_n, steady_n, odir], [], timeout_s=280)
+        b_recs = [json.loads((odir / f"b_r{r}.json").read_text(encoding="utf-8")) for r in range(n_ranks) if (odir / f"b_r{r}.json").is_file()]
+        b_ok = all(v == 0 for v in b_rcs.values()) and len(b_recs) == n_ranks and all(x.get("rc_init") == 0 and x.get("rc_w") == 0 and x.get("rc_run") == 0 for x in b_recs)
+        b_sum = {"rcs": b_rcs, "wall_s": b_wall, "n_recs": len(b_recs), "ok": b_ok}
+        if b_ok:
+            blats = [x for rec in b_recs for x in rec["batch_ms"]]
+            wlats = [x for rec in b_recs for x in rec["wall_ms"]]
+            b_mean = statistics.mean(blats)
+            w_mean = statistics.mean(wlats)
+            neg_tot = sum(r["raw_owd_neg"] for r in b_recs)
+            # Symmetric pairwise OWD check across ordered pairs (i, j)
+            by_r = {r["rank"]: r["peer_med_us"] for r in b_recs}
+            sym_vals = []
+            for i in range(n_ranks):
+                for j in range(n_ranks):
+                    if i == j:
+                        continue
+                    v_ij = by_r.get(i, {}).get(str(j))
+                    v_ji = by_r.get(j, {}).get(str(i))
+                    if v_ij is not None and v_ji is not None:
+                        sym_vals.append(0.5 * (v_ij + v_ji))
+            b_sum.update({
+                "bw_gbps_per_card": round((1 << 30) / (b_mean * 1e6), 3),
+                "eff_bw_gbps_per_card": round(((n_ranks - 1) / n_ranks) * (1 << 30) / (b_mean * 1e6), 3),
+                "wall_bw_gbps_per_card": round((1 << 30) / (w_mean * 1e6), 3),
+                "batch_mean_ms": round(b_mean, 3),
+                "batch_p50_ms": round(_pct(blats, 0.50), 3),
+                "batch_p95_ms": round(_pct(blats, 0.95), 3),
+                "batch_p99_ms": round(_pct(blats, 0.99), 3),
+                "batch_max_ms": round(max(blats), 3),
+                "wall_mean_ms": round(w_mean, 3),
+                "wall_p95_ms": round(_pct(wlats, 0.95), 3),
+                "wall_p99_ms": round(_pct(wlats, 0.99), 3),
+                "init_ms_med": round(statistics.median(r["init_ms"] for r in b_recs), 1),
+                "vram_med_mib": round(statistics.median(r["vram_delta_mib"] for r in b_recs), 2),
+                "vram_min_mib": round(min(r["vram_delta_mib"] for r in b_recs), 2),
+                "vram_max_mib": round(max(r["vram_delta_mib"] for r in b_recs), 2),
+                "leak_max_mib": round(max(r["leak_mib"] for r in b_recs), 2),
+                "freq_hz": b_recs[0]["freq_hz"],
+                "result_flags": sorted({f for r in b_recs for f in r.get("result_flags", [])}),
+                "raw_owd_count": sum(r["raw_owd_count"] for r in b_recs),
+                "raw_owd_neg": neg_tot,
+                "raw_owd_min_us": round(min(r["raw_owd_min_us"] for r in b_recs), 2),
+                "raw_owd_med_us": round(statistics.median(r["raw_owd_med_us"] for r in b_recs), 2),
+                "raw_owd_p95_us": round(max(r["raw_owd_p95_us"] for r in b_recs), 2),
+                "raw_owd_max_us": round(max(r["raw_owd_max_us"] for r in b_recs), 2),
+                "sym_owd_neg": sum(1 for x in sym_vals if x < 0.0),
+                "sym_owd_min_us": round(min(sym_vals), 2) if sym_vals else None,
+                "sym_owd_med_us": round(statistics.median(sym_vals), 2) if sym_vals else None,
+                "sym_owd_max_us": round(max(sym_vals), 2) if sym_vals else None,
+            })
+        else:
+            b_sum["sample_err"] = [r for r in b_recs if r.get("rc_init") != 0 or r.get("rc_w") != 0 or r.get("rc_run") != 0][:3]
+            b_sum["log_tail"] = _log_tails(sdir / "logs_b")
+        s_res["group_b_v0212"] = b_sum
+
+        if a_ok and b_ok:
+            s_res["compare"] = {
+                "bw_delta_pct": round((b_sum["bw_gbps_per_card"] - a_sum["bw_gbps_per_card"]) / a_sum["bw_gbps_per_card"] * 100.0, 2),
+                "wall_bw_delta_pct": round((b_sum["wall_bw_gbps_per_card"] - a_sum["bw_gbps_per_card"]) / a_sum["bw_gbps_per_card"] * 100.0, 2),
+                "p50_delta_pct": round((b_sum["batch_p50_ms"] - a_sum["lat_p50_ms"]) / a_sum["lat_p50_ms"] * 100.0, 2),
+                "p95_delta_pct": round((b_sum["batch_p95_ms"] - a_sum["lat_p95_ms"]) / a_sum["lat_p95_ms"] * 100.0, 2),
+                "p99_delta_pct": round((b_sum["batch_p99_ms"] - a_sum["lat_p99_ms"]) / a_sum["lat_p99_ms"] * 100.0, 2),
+                "gate_vram_ok": b_sum["vram_max_mib"] < 50.0,
+                "gate_owd_ok": b_sum["raw_owd_neg"] == 0,
+                "gate_bw_ok": abs((b_sum["bw_gbps_per_card"] - a_sum["bw_gbps_per_card"]) / a_sum["bw_gbps_per_card"] * 100.0) < 2.0,
+            }
+        results["scales"][str(n_ranks)] = s_res
+        if not (a_ok and b_ok):
+            results["stopped_early"] = f"scale_{n_ranks}_failed"
+            break
+
+    results["post_idle"] = _idle_and_tmp(all_ips)
+    (base_dir / "gatea_summary.json").write_text(json.dumps(results, indent=1), encoding="utf-8")
+    print("BGA"); print(json.dumps(results)); print("EGA")
+
+if __name__ == "__main__":
+    main()
+'''
+
+
+def _clean(t: object, lim: int = 300) -> str:
+    s = CTRL_RE.sub("?", str(t).replace("\r\n", "\n").replace("\r", "\n"))
+    return s if len(s) <= lim else s[:lim] + "...[trunc]"
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--args-file", required=True)
+    args = json.loads(Path(ap.parse_args().args_file).read_text(encoding="utf-8"))
+    ssh_bin = args.get("ssh_bin") or shutil.which("ssh") or "ssh"
+    opts = [
+        "-F", "none", "-T", "-i", args["key_path"], "-p", str(int(args["entry_port"])),
+        "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null",
+        "-o", "BatchMode=yes", "-o", "IdentitiesOnly=yes", "-o", "ConnectTimeout=15",
+        "-o", "ServerAliveInterval=30", "-o", "ServerAliveCountMax=30",
+        "-o", "LogLevel=ERROR",
+    ]
+    py_bin = args["python_bin"]
+    py_dir = str(Path(py_bin).parent).replace("\\", "/")
+    r = subprocess.run(
+        [ssh_bin, *opts, f"root@{args['entry_host']}", f"export PATH={py_dir}:$PATH; {py_bin} -B - {shlex.quote(json.dumps(args['remote_cfg']))}"],
+        input=REMOTE.encode("utf-8"), capture_output=True, timeout=960, creationflags=NO_WIN,
+    )
+    so = r.stdout.decode("utf-8", "replace").replace("\r", "")
+    if "BGA\n" in so and "\nEGA" in so:
+        sys.stdout.write(so.split("BGA\n", 1)[1].split("\nEGA", 1)[0].strip() + "\n")
+    else:
+        sys.stdout.write(json.dumps({"aborted": "parse_fail", "rc": r.returncode, "err": _clean(r.stderr.decode("utf-8", "replace"), 300), "tail": _clean(so[-300:], 300)}) + "\n")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
