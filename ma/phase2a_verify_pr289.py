@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Phase 2A: auto-select an idle worker and verify PR #289 (8b28176d) 8P matrix and profiling."""
+"""Phase 2A: auto-select an idle worker (15..12, then 7..4) and verify PR #289 (8b28176d)."""
 
 from __future__ import annotations
 
@@ -96,6 +96,7 @@ base_env["ASCEND_PROCESS_LOG_PATH"] = os.path.join(local_tmp, "runtime_logs")
 base_env["ASCEND_CACHE_PATH"] = os.path.join(local_tmp, "jit_cache")
 base_env["PYTHONPYCACHEPREFIX"] = os.path.join(local_tmp, "pycache")
 base_env["TILEXR_ENABLE_SDMA"] = "1"
+base_env["TILEXR_ENABLE_CREDIT_IPC"] = "1"
 
 cases = [
     ("fullmesh8_21qp_128m", install_off, "urma_fullmesh8", 21, 134217728, 5, 20, None, None),
@@ -281,11 +282,11 @@ install_on = CFG["install_on"]
 local_tmp = CFG["local_tmp"]
 run_dir = CFG["run_dir"]
 worker_py = CFG["worker_py"]
+candidates = [15, 14, 13, 12, 7, 6, 5, 4]
 
 def parse_npu_busy(text):
     in_proc = False
     cnt = 0
-    sample = ""
     for raw in text.splitlines():
         line = raw.strip()
         if "Process id" in line:
@@ -295,46 +296,31 @@ def parse_npu_busy(text):
             toks = line.strip("|").split()
             if len(toks) >= 3 and any(t.isdigit() for t in toks[:2]):
                 cnt += 1
-                if not sample:
-                    sample = " ".join(toks[:5])[:48]
-    return cnt, sample
+    return cnt
 
 def check_worker(idx):
     name = "worker-" + str(idx)
-    if idx == 0:
-        p = subprocess.run(["npu-smi", "info"], capture_output=True, text=True, timeout=15)
-    else:
-        host = job_name + "-worker-" + str(idx) + "." + job_name
-        p = subprocess.run(
-            ["ssh", "-n", "-p", "2222", "-o", "BatchMode=yes", "-o", "ConnectTimeout=6",
-             "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null",
-             "root@" + host, "npu-smi info"],
-            capture_output=True,
-            text=True,
-            timeout=20,
-        )
+    host = job_name + "-worker-" + str(idx) + "." + job_name
+    p = subprocess.run(
+        ["ssh", "-n", "-p", "2222", "-o", "BatchMode=yes", "-o", "ConnectTimeout=6",
+         "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null",
+         "root@" + host, "npu-smi info"],
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )
     if p.returncode != 0:
-        return idx, name, -1, "ssh_rc=" + str(p.returncode)
-    cnt, sample = parse_npu_busy(p.stdout)
-    return idx, name, cnt, sample
+        return idx, name, -1
+    return idx, name, parse_npu_busy(p.stdout)
 
-with concurrent.futures.ThreadPoolExecutor(max_workers=16) as ex:
-    checks = list(ex.map(check_worker, range(16)))
+with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
+    checks = list(ex.map(check_worker, candidates))
 
-occupancy = {}
-samples = {}
-idle_set = set()
-for idx, name, cnt, sample in checks:
-    occupancy[name] = cnt
-    if cnt == 0:
-        idle_set.add(idx)
-    elif sample:
-        samples[name] = sample
-
-order = list(range(15, 0, -1)) + [0]
-chosen_idx = next((i for i in order if i in idle_set), None)
+occupancy = {name: cnt for _, name, cnt in checks}
+idle_set = {idx for idx, _, cnt in checks if cnt == 0}
+chosen_idx = next((i for i in candidates if i in idle_set), None)
 if chosen_idx is None:
-    print("__MA_JSON__" + json.dumps({"ok": False, "error": "all_16_workers_busy", "occupancy": occupancy, "samples": samples}, ensure_ascii=False))
+    print("__MA_JSON__" + json.dumps({"ok": False, "error": "no_idle_worker_in_pool", "occupancy": occupancy}, ensure_ascii=False))
     raise SystemExit(0)
 
 chosen_name = "worker-" + str(chosen_idx)
@@ -347,19 +333,15 @@ wcfg = {
     "worker_name": chosen_name,
 }
 inner_py = "import json\nCFG = json.loads(" + json.dumps(json.dumps(wcfg)) + ")\n" + worker_py
-
-if chosen_idx == 0:
-    proc = subprocess.run(["python3", "-"], input=inner_py, capture_output=True, text=True, timeout=390)
-else:
-    host = job_name + "-" + chosen_name + "." + job_name
-    proc = subprocess.run(
-        ["ssh", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null",
-         "-p", "2222", "root@" + host, "python3 -"],
-        input=inner_py,
-        capture_output=True,
-        text=True,
-        timeout=390,
-    )
+host = job_name + "-" + chosen_name + "." + job_name
+proc = subprocess.run(
+    ["ssh", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null",
+     "-p", "2222", "root@" + host, "python3 -"],
+    input=inner_py,
+    capture_output=True,
+    text=True,
+    timeout=390,
+)
 
 lines = [ln for ln in proc.stdout.splitlines() if ln.startswith("__MA_JSON__")]
 if not lines:
@@ -367,8 +349,6 @@ if not lines:
 else:
     obj = json.loads(lines[-1][len("__MA_JSON__"):])
     obj["occupancy"] = occupancy
-    if samples:
-        obj["busy_samples"] = samples
     print("__MA_JSON__" + json.dumps(obj, ensure_ascii=False))
 """
 
