@@ -155,7 +155,10 @@ done
 echo "===ONLY_KEEPALIVE_OR_IDLE_ON_ALL_8_WORKERS=== waited=${waited}s"
 
 # Snapshot exact train_keepalive.py command lines on worker-0 before pausing
-pgrep -af 'train_keepalive.py' 2>/dev/null | awk '{$1=""; sub(/^ /,""); print}' | grep -v 'pgrep' | sort -u > "${KEEPALIVE_CMDS_FILE}" || true
+for pid in $(npu-smi info 2>/dev/null | awk '/\| [0-7][[:space:]]+\|[[:space:]]+[0-9]+[[:space:]]+\|/{print $4}' | sort -u); do
+  cmd=$(tr '\0' ' ' </proc/$pid/cmdline 2>/dev/null | sed 's/ *$//' || true)
+  case "$cmd" in *train_keepalive.py*) echo "$cmd" ;; esac
+done | sort -u > "${KEEPALIVE_CMDS_FILE}" || true
 
 restore_keepalive() {
   if [ "$KEEPALIVE_PAUSED" != "1" ]; then
@@ -174,10 +177,16 @@ restore_keepalive() {
 }
 trap restore_keepalive EXIT
 
-# Pause train_keepalive.py across all 8 workers and verify 0/64 NPUs busy
+# Pause train_keepalive.py across all 8 workers by exact PID (never pkill -f self-match)
+KILL_KA_CMD='
+for pid in $(npu-smi info 2>/dev/null | awk "/\| [0-7][[:space:]]+\|[[:space:]]+[0-9]+[[:space:]]+\|/{print \$4}" | sort -u); do
+  cmd=$(tr "\0" " " </proc/$pid/cmdline 2>/dev/null || true)
+  case "$cmd" in *train_keepalive.py*) kill -TERM "$pid" 2>/dev/null || true ;; esac
+done
+'
 KEEPALIVE_PAUSED=1
 for idx in 0 1 2 3 4 5 6 7; do
-  run_on_worker "$idx" "pkill -f 'train_keepalive.py' 2>/dev/null || true"
+  run_on_worker "$idx" "$KILL_KA_CMD"
 done
 sleep 3
 
