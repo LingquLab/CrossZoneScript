@@ -142,8 +142,8 @@ result_path = CFG["result_path"]
 prof_out_dir = CFG["prof_out_dir"]
 node_launcher_py = CFG["node_launcher_py"]
 cases = CFG["cases"]
-cabA_pool = [1, 2, 3, 4, 5, 6, 7, 0]
-cabB_pool = [8, 9, 10, 11, 12, 13, 14]
+cabA_pool = [2, 3, 6, 7, 5, 4, 0, 1]
+cabB_pool = [15, 14, 13, 12, 11, 10, 9, 8]
 shared_log_dir = os.path.dirname(result_path) + "/p3a_logs"
 
 def parse_npu_busy(text):
@@ -162,23 +162,27 @@ def parse_npu_busy(text):
 
 def check_worker(idx):
     name = "worker-" + str(idx)
+    probe_cmd = 'npu-smi info; pgrep -f "[m]sopprof|[f]ull5_distribut" >/dev/null 2>&1 && echo __BUSY_OTHER__ || true'
     if idx == 0:
-        p = subprocess.run(["npu-smi", "info"], capture_output=True, text=True, timeout=15)
+        p = subprocess.run(["bash", "-lc", probe_cmd], capture_output=True, text=True, timeout=15)
     else:
         host = job_name + "-worker-" + str(idx) + "." + job_name
         p = subprocess.run(
             ["ssh", "-n", "-p", "2222", "-o", "BatchMode=yes", "-o", "ConnectTimeout=6",
              "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null",
-             "root@" + host, "npu-smi info"],
+             "root@" + host, probe_cmd],
             capture_output=True,
             text=True,
             timeout=20,
         )
     if p.returncode != 0:
         return name, -1
-    return name, parse_npu_busy(p.stdout)
+    cnt = parse_npu_busy(p.stdout)
+    if "__BUSY_OTHER__" in p.stdout:
+        cnt += 100
+    return name, cnt
 
-with concurrent.futures.ThreadPoolExecutor(max_workers=15) as ex:
+with concurrent.futures.ThreadPoolExecutor(max_workers=16) as ex:
     occ = dict(ex.map(check_worker, cabA_pool + cabB_pool))
 
 cabA = [i for i in cabA_pool if occ.get("worker-" + str(i)) == 0][:4]
@@ -240,7 +244,9 @@ def kill_on_workers(wlist):
         list(ex.map(kill_one, wlist))
 
 def inspect_prof(prof_dir):
+    from pathlib import Path
     prof_py = os.path.join(verify_root, "profiling-py")
+    subprocess.run(["bash", "-lc", "ls -la '" + prof_dir + "' >/dev/null 2>&1 || true"], capture_output=True, timeout=10)
     capture_dirs = []
     for root, dirs, files in os.walk(prof_dir):
         if any(".manifest-" in fn and fn.endswith(".json") for fn in files):
@@ -257,13 +263,21 @@ def inspect_prof(prof_dir):
     all_ok = True
     sys.path.insert(0, prof_py)
     for cdir in capture_dirs:
+        subprocess.run(["bash", "-lc", "ls -la '" + cdir + "' >/dev/null 2>&1 || true"], capture_output=True, timeout=10)
         files = sorted(os.listdir(cdir))
-        shards = [os.path.join(cdir, fn) for fn in files if ".manifest-" in fn and fn.endswith(".json")]
-        recs = [os.path.join(cdir, fn) for fn in files if fn.endswith(".bin") or ".records" in fn]
-        if not recs:
-            recs = [os.path.join(cdir, fn) for fn in files if not fn.endswith(".json")]
+        shard_by_base = {}
+        for fn in files:
+            m = re.match(r"^(.+)\.manifest-(\d+)\.json$", fn)
+            if m:
+                base, rev = m.group(1), int(m.group(2))
+                prev = shard_by_base.get(base)
+                if prev is None or rev > prev[0]:
+                    shard_by_base[base] = (rev, os.path.join(cdir, fn))
+        shards = [v[1] for _, v in sorted(shard_by_base.items())]
+        recs = sorted(os.path.join(cdir, fn) for fn in files if fn.endswith(".records.bin"))
         info = {"dir": os.path.basename(cdir), "shards": len(shards), "records": len(recs)}
         c_ok = len(shards) == 64 and len(recs) == 64
+        s0 = None
         if shards:
             with open(shards[0], "r", encoding="utf-8") as sf:
                 s0 = json.load(sf)
@@ -279,8 +293,18 @@ def inspect_prof(prof_dir):
                 for sp in shards:
                     with open(sp, "r", encoding="utf-8") as sf:
                         loaded_shards.append(json.load(sf))
-                merged = tx_manifest.merge_manifest_shards(None, loaded_shards, mapping_path)
-                run = tx_pairing.load_profile_run(recs, mapping_path, manifest=merged)
+                expected = {
+                    "schema": tx_manifest.MANIFEST_SCHEMA,
+                    "attempt_id": s0["attempt_id"],
+                    "capture_id": s0["capture_id"],
+                    "mapping_sha256": s0["mapping_sha256"],
+                    "participants": [
+                        {"stream_id": (r << 16) | l, "rank": r, "logical_lane": l, "sampled": True}
+                        for r in range(64) for l in range(48)
+                    ],
+                }
+                merged = tx_manifest.merge_manifest_shards(expected, loaded_shards, Path(mapping_path))
+                run = tx_pairing.load_profile_run(Path(mapping_path), [Path(r) for r in recs], manifest=merged)
                 info["pairing_status"] = getattr(run, "status", None)
                 info["present_streams"] = len(getattr(run, "present_streams", None) or getattr(run, "streams", None) or [])
                 info["diagnostics"] = len(getattr(run, "diagnostics", None) or [])
@@ -346,6 +370,7 @@ def run_case(idx, spec):
     if not all_rc_ok:
         kill_on_workers(wlist)
 
+    subprocess.run(["ls", shared_log_dir], capture_output=True, timeout=10)
     r0_path = os.path.join(shared_log_dir, name + "_rank0.log")
     r0_text = ""
     if os.path.isfile(r0_path):
