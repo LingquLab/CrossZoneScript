@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""11-case apples-to-apples 64P ablation: Base vs TailOnlyShared vs Opt1 vs Opt2 vs BalMap vs Opt3-HalfDom."""
+"""11-case apples-to-apples 64P ablation on Group B (worker-0,2,4,7,8,10,13,14) with safe keepalive pause/restore."""
 from __future__ import annotations
 
 import argparse
@@ -42,7 +42,9 @@ JOB="__JOB_NAME__"
 WIN_USER="__WIN_USER__"
 SRC_DIR="/mnt/sfsturbo/tilexr/workspaces/${WIN_USER}/repos/deepgemm-opt123-8235b7f"
 BIN_DIR="${SRC_DIR}/bin_full5_ep64_opt123_v3"
-LOG_ROOT="/tmp/tilexr/${WIN_USER}/${JOB}/ep64_ablate_all"
+LOG_ROOT="/tmp/tilexr/${WIN_USER}/${JOB}/ep64_ablate_grpB"
+KEEPALIVE_SCRIPT="/tmp/tilexr/l00826879/train_keepalive.py"
+NODES=(0 2 4 7 8 10 13 14)
 SSH_PEER="ssh -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -o ConnectTimeout=10 -o ServerAliveInterval=20 -o ServerAliveCountMax=15 -p 2222"
 
 rm -rf "$LOG_ROOT"
@@ -62,55 +64,76 @@ export PYTHONPYCACHEPREFIX="/tmp/tilexr/${WIN_USER}/${JOB}/pycache"
 export ASCEND_CACHE_PATH="/tmp/tilexr/${WIN_USER}/${JOB}/jit_cache"
 mkdir -p "$PYTHONPYCACHEPREFIX" "$ASCEND_CACHE_PATH"
 
-TILEXR_PREFIX="/mnt/sfsturbo/tilexr/workspaces/f00813936/exp_pr297_sj64_v1/install_noprof"
-export TILEXR_PREFIX
+test -x "${BIN_DIR}/full5_distributed_host"
+test -f "${BIN_DIR}/full5_distributed.o"
+test -f "${BIN_DIR}/full5_distributed_profiled.o"
 
-echo "===BUILD_START==="
-cd "${SRC_DIR}"
-bash tests/megamoe_pooled/run_full5_distributed.sh build "${BIN_DIR}"
-echo "===BUILD_OK==="
+MASTER_IP=$(hostname -I | awk '{print $1}')
+echo "===ENV=== nodes=(${NODES[*]}) MASTER_IP=${MASTER_IP} BIN=${BIN_DIR}"
 
-check_group_busy() {
-  local base="$1"
-  local tb=0
-  for off in 0 1 2 3 4 5 6 7; do
-    local idx=$((base + off))
-    local b=0
-    if [ "$idx" = "0" ]; then
-      b=$(npu-smi info 2>/dev/null | grep -cE '\| [0-7][[:space:]]+\|[[:space:]]+[0-9]+[[:space:]]+\|' || true)
-    else
-      b=$($SSH_PEER "root@${JOB}-worker-${idx}.${JOB}" "npu-smi info 2>/dev/null | grep -cE '\| [0-7][[:space:]]+\|[[:space:]]+[0-9]+[[:space:]]+\|' || true" </dev/null)
-    fi
-    tb=$((tb + b))
-  done
-  echo "$tb"
-}
-
-GROUP_BASE=""
-waited=0
-while true; do
-  b8=$(check_group_busy 8)
-  if [ "$b8" = "0" ]; then GROUP_BASE=8; break; fi
-  b0=$(check_group_busy 0)
-  if [ "$b0" = "0" ]; then GROUP_BASE=0; break; fi
-  echo "WAIT_IDLE waited=${waited}s grp0=${b0} grp8=${b8}"
-  if [ "$waited" -ge 360 ]; then echo "NPU_BUSY_TIMEOUT grp0=${b0} grp8=${b8}" >&2; exit 4; fi
-  sleep 15
-  waited=$((waited + 15))
-done
-
-if [ "$GROUP_BASE" = "0" ]; then
-  MASTER_IP=$(hostname -I | awk '{print $1}')
-else
-  MASTER_IP=$($SSH_PEER "root@${JOB}-worker-8.${JOB}" "hostname -I | awk '{print \$1}'" </dev/null)
-fi
-for off in 0 1 2 3 4 5 6 7; do
-  idx=$((GROUP_BASE + off))
-  if [ "$idx" != "0" ]; then
-    $SSH_PEER "root@${JOB}-worker-${idx}.${JOB}" "ls -la ${BIN_DIR}/full5_distributed_host ${BIN_DIR}/full5_distributed.o ${BIN_DIR}/full5_distributed_profiled.o >/dev/null" </dev/null
+# 1. Verify ZERO non-keepalive workloads on Group B nodes (never touch any real job)
+for idx in "${NODES[@]}"; do
+  if [ "$idx" = "0" ]; then
+    other=$(npu-smi info 2>/dev/null | grep -E '\| [0-7][[:space:]]+\|[[:space:]]+[0-9]+[[:space:]]+\|' | grep -cvE '\| python3[[:space:]]+\| 352' || true)
+  else
+    fqdn="${JOB}-worker-${idx}.${JOB}"
+    other=$($SSH_PEER "root@${fqdn}" "ls -la ${BIN_DIR}/full5_distributed_host ${BIN_DIR}/full5_distributed.o ${BIN_DIR}/full5_distributed_profiled.o >/dev/null; npu-smi info 2>/dev/null | grep -E '\| [0-7][[:space:]]+\|[[:space:]]+[0-9]+[[:space:]]+\|' | grep -cvE '\| python3[[:space:]]+\| 352' || true" </dev/null)
+  fi
+  if [ "$other" != "0" ]; then
+    echo "OTHER_WORKLOAD_ACTIVE worker=${idx} other=${other}" >&2
+    exit 4
   fi
 done
-echo "===ENV=== group_base=${GROUP_BASE} MASTER_IP=${MASTER_IP} waited=${waited}s"
+echo "===NO_OTHER_WORKLOAD_ON_GRPB==="
+
+STOPPED_NODES=()
+restore_keepalive() {
+  if [ "${#STOPPED_NODES[@]}" -gt 0 ]; then
+    echo ""
+    echo "===RESTORING_KEEPALIVE=== nodes=(${STOPPED_NODES[*]})"
+    for idx in "${STOPPED_NODES[@]}"; do
+      if [ "$idx" = "0" ]; then
+        if [ -f "$KEEPALIVE_SCRIPT" ]; then
+          for d in 0 1 2 3 4 5 6 7; do
+            nohup python3 "$KEEPALIVE_SCRIPT" "$d" >/dev/null 2>&1 </dev/null &
+          done
+        fi
+      else
+        fqdn="${JOB}-worker-${idx}.${JOB}"
+        $SSH_PEER "root@${fqdn}" "if [ -f ${KEEPALIVE_SCRIPT} ]; then for d in 0 1 2 3 4 5 6 7; do nohup python3 ${KEEPALIVE_SCRIPT} \$d >/dev/null 2>&1 </dev/null & done; fi" </dev/null || true
+      fi
+    done
+    sleep 2
+    echo "W0_KEEPALIVE_RESTORED=$(ps -eo args | grep -c "[p]ython3 ${KEEPALIVE_SCRIPT} " || true)"
+  fi
+}
+trap restore_keepalive EXIT
+
+# 2. Pause ONLY train_keepalive.py across Group B nodes
+for idx in "${NODES[@]}"; do
+  STOPPED_NODES+=("$idx")
+  if [ "$idx" = "0" ]; then
+    pkill -f "^python3 ${KEEPALIVE_SCRIPT} " || true
+  else
+    fqdn="${JOB}-worker-${idx}.${JOB}"
+    $SSH_PEER "root@${fqdn}" "pkill -f '^python3 ${KEEPALIVE_SCRIPT} ' || true" </dev/null
+  fi
+done
+sleep 2
+
+for idx in "${NODES[@]}"; do
+  if [ "$idx" = "0" ]; then
+    busy=$(npu-smi info 2>/dev/null | grep -cE '\| [0-7][[:space:]]+\|[[:space:]]+[0-9]+[[:space:]]+\|' || true)
+  else
+    fqdn="${JOB}-worker-${idx}.${JOB}"
+    busy=$($SSH_PEER "root@${fqdn}" "npu-smi info 2>/dev/null | grep -cE '\| [0-7][[:space:]]+\|[[:space:]]+[0-9]+[[:space:]]+\|' || true" </dev/null)
+  fi
+  if [ "$busy" != "0" ]; then
+    echo "NPU_STILL_BUSY worker=${idx} busy=${busy}" >&2
+    exit 5
+  fi
+done
+echo "===ALL_64_NPUS_IDLE_ON_GRPB==="
 
 run_case() {
   local label="$1"
@@ -121,7 +144,7 @@ run_case() {
   mkdir -p "$ldir"
   local pids=()
   for off in 0 1 2 3 4 5 6 7; do
-    local idx=$((GROUP_BASE + off))
+    local idx="${NODES[$off]}"
     local cmd="set -euo pipefail; set +u; source ${ENV_SH}; set -u; export PYTHONPYCACHEPREFIX=${PYTHONPYCACHEPREFIX}; export ASCEND_CACHE_PATH=${ASCEND_CACHE_PATH}; mkdir -p ${ldir}; python3 ${SRC_DIR}/tests/megamoe_pooled/run_full5_distributed.py --nnodes 8 --node-rank ${off} --local-ranks 8 --master-addr ${MASTER_IP} --master-port 29700 --domain ${dom} --build-dir ${BIN_DIR} --log-dir ${ldir} --tokens 1024 --local-experts 6 --topk 6 --shared 1 --verify 0 --warmup 5 --iterations 20 --clock-align 1 --cold-l2 1 --profile 1 --gmm-opt ${gopt} ${extra_py} --timeout 240 > ${ldir}/launcher_n${off}.log 2>&1"
     if [ "$idx" = "0" ]; then
       bash -c "$cmd" &
@@ -132,11 +155,34 @@ run_case() {
   done
   local fail=0
   for p in "${pids[@]}"; do if ! wait "$p"; then fail=1; fi; done
-  if [ "$fail" != "0" ]; then echo "CASE_FAILED ${label}" >&2; exit 6; fi
+  if [ "$fail" != "0" ]; then
+    echo "CASE_FAILED ${label}" >&2
+    tail -n 25 "${ldir}/launcher_n0.log" >&2 || true
+    exit 6
+  fi
 
   echo ">>> ${label} (gmm_opt=${gopt} ${extra_py})"
-  local pcmd="grep 'FULL5_BENCH_SUMMARY' ${ldir}/launcher_n0.log | tail -n 1 || true; r0=\$(ls ${ldir}/full5-node0-*/rank_0.log 2>/dev/null | head -n 1 || true); if [ -n \"\$r0\" ]; then grep -A 4 'Cluster Means across all 64 ranks:' \"\$r0\" | head -n 5 || true; fi"
-  if [ "$GROUP_BASE" = "0" ]; then bash -c "$pcmd"; else $SSH_PEER "root@${JOB}-worker-8.${JOB}" "$pcmd" </dev/null; fi
+  grep 'FULL5_BENCH_SUMMARY' "${ldir}/launcher_n0.log" | tail -n 1 || true
+  local r0=$(ls "${ldir}"/full5-node0-*/rank_0.log 2>/dev/null | head -n 1 || true)
+  if [ -n "$r0" ]; then
+    grep -A 4 'Cluster Means across all 64 ranks:' "$r0" | head -n 5 || true
+  fi
+  local tr0=$(ls "${ldir}"/full5-node0-*/profile/chrome_trace_rank0_rank0.json 2>/dev/null | head -n 1 || true)
+  if [ -n "$tr0" ]; then
+    python3 - "$tr0" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1]))
+evs = d.get("traceEvents", d) if isinstance(d, dict) else d
+by = {}
+for e in evs:
+    if e.get("ph") != "X": continue
+    nm = e.get("name", ""); ts = e.get("ts", 0.0); te = ts + e.get("dur", 0.0)
+    if nm in ("SharedGMM2", "W1_ReadyPub", "W2_ReadyPub", "C_SendData", "C_Reduce"):
+        mn, mx = by.get(nm, (1e9, 0.0))
+        by[nm] = (min(mn, ts), max(mx, te))
+print("  Trace(r0): " + " | ".join(k + "=%.1f->%.1f" % by[k] for k in ("SharedGMM2", "W1_ReadyPub", "W2_ReadyPub", "C_SendData", "C_Reduce") if k in by))
+PY
+  fi
 }
 
 S32="--split32 1 --combine-intra mesh"
@@ -155,8 +201,7 @@ run_case "F5_Base_TailSh"   48 2097889 "$F5"
 run_case "F5_Opt12_DropZ"   49 43521   "$F5"
 run_case "F5_Opt123_NoBal"  50 2009601 "$F5"
 
-echo "AFTER_BUSY_NPUS=$(check_group_busy "$GROUP_BASE")"
-echo "===DONE==="
+echo "===ALL_11_CASES_DONE==="
 """
 
 
@@ -186,31 +231,16 @@ def main() -> int:
         f"{entry['user']}@{entry['host']}",
     ]
 
-    tar_path = SCRIPT_DIR / "src_opt123.tar.gz"
-    src_dir = f"/mnt/sfsturbo/tilexr/workspaces/{win_user}/repos/deepgemm-opt123-8235b7f"
-    upload_cmd = (
-        f"set -euo pipefail; mkdir -p /mnt/sfsturbo/tilexr/workspaces/{win_user}/repos; "
-        f"stg={src_dir}.stage.$$; rm -rf \"$stg\"; mkdir -p \"$stg\"; "
-        f"tar -xzf - -C \"$stg\"; "
-        f"if [ -d {src_dir} ]; then mv {src_dir} {src_dir}.old.$$; fi; "
-        f"mv \"$stg\" {src_dir}; rm -rf {src_dir}.old.$$ || true; echo __UPLOAD_OK__"
-    )
-    with open(tar_path, "rb") as f_in:
-        up = subprocess.run([*base_ssh, upload_cmd], stdin=f_in, capture_output=True, timeout=180)
-    if up.returncode != 0 or b"__UPLOAD_OK__" not in up.stdout:
-        sys.stderr.write(clean_text(f"Upload failed rc={up.returncode}: {up.stderr.decode(errors='replace')[-1000:]}\n"))
-        return 1
-
     script = (
         REMOTE_SCRIPT_TMPL
         .replace("__JOB_NAME__", job_name)
         .replace("__WIN_USER__", win_user)
         .replace("\r\n", "\n")
     )
-    run_proc = subprocess.run([*base_ssh, "bash -s"], input=script.encode("utf-8"), capture_output=True, timeout=900)
+    run_proc = subprocess.run([*base_ssh, "bash -s"], input=script.encode("utf-8"), capture_output=True, timeout=600)
     out = clean_text(run_proc.stdout.decode("utf-8", errors="replace"))
     err = clean_text(run_proc.stderr.decode("utf-8", errors="replace"))
-    idx = out.find("===BUILD_START===")
+    idx = out.find("===ENV===")
     if idx >= 0:
         out = out[idx:]
     if run_proc.returncode != 0:
