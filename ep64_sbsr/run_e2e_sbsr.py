@@ -38,6 +38,7 @@ REMOTE_SCRIPT_TMPL = r"""#!/usr/bin/env bash
 set -euo pipefail
 JOB="__JOB_NAME__"
 WIN_USER="__WIN_USER__"
+SKIP_BUILD="__SKIP_BUILD__"
 SRC_DIR="/mnt/sfsturbo/tilexr/workspaces/${WIN_USER}/repos/deepgemm-v2-sbsr-7e29"
 BIN_DIR="${SRC_DIR}/bin_full5_ep64_sbsr"
 LOG_ROOT="/tmp/tilexr/${WIN_USER}/${JOB}/ep64_v2_sbsr"
@@ -94,10 +95,14 @@ echo "===ENV=== host=$(hostname) MASTER_IP=${MASTER_IP} CANN=${ASCEND_HOME_PATH}
 npu-smi info -t board -i 0 2>/dev/null | grep -E "Product Name|NPU Name|Chip Name|Chip Version|Firmware Version" || true
 
 # 1. Build once on worker-0 (CPU-only, before pausing keepalive)
-echo "===BUILD_START==="
-cd "${SRC_DIR}"
-bash tests/megamoe_pooled/run_full5_distributed.sh build "${BIN_DIR}"
-echo "===BUILD_OK==="
+if [ "$SKIP_BUILD" != "1" ]; then
+  echo "===BUILD_START==="
+  cd "${SRC_DIR}"
+  bash tests/megamoe_pooled/run_full5_distributed.sh build "${BIN_DIR}"
+  echo "===BUILD_OK==="
+else
+  echo "===BUILD_SKIPPED_REUSING_BIN==="
+fi
 test -x "${BIN_DIR}/full5_distributed_host"
 test -f "${BIN_DIR}/full5_distributed.o"
 test -f "${BIN_DIR}/full5_distributed_profiled.o"
@@ -127,18 +132,27 @@ for pid in $pids; do
 done
 '
 
-foreign_found=""
-for idx in 0 1 2 3 4 5 6 7; do
-  out=$(run_on_worker "$idx" "$CHECK_FOREIGN_CMD")
-  if [ -n "$out" ]; then
-    foreign_found="${foreign_found} worker-${idx}: ${out};"
+waited=0
+while true; do
+  foreign_found=""
+  for idx in 0 1 2 3 4 5 6 7; do
+    out=$(run_on_worker "$idx" "$CHECK_FOREIGN_CMD")
+    if [ -n "$out" ]; then
+      foreign_found="${foreign_found} worker-${idx}: ${out};"
+    fi
+  done
+  if [ -z "$foreign_found" ]; then
+    break
   fi
+  echo "WAIT_FOREIGN waited=${waited}s"
+  if [ "$waited" -ge 240 ]; then
+    echo "FOREIGN_WORKLOAD_TIMEOUT:${foreign_found}" >&2
+    exit 4
+  fi
+  sleep 15
+  waited=$((waited + 15))
 done
-if [ -n "$foreign_found" ]; then
-  echo "FOREIGN_WORKLOAD_ACTIVE:${foreign_found}" >&2
-  exit 4
-fi
-echo "===ONLY_KEEPALIVE_OR_IDLE_ON_ALL_8_WORKERS==="
+echo "===ONLY_KEEPALIVE_OR_IDLE_ON_ALL_8_WORKERS=== waited=${waited}s"
 
 # Snapshot exact train_keepalive.py command lines on worker-0 before pausing
 pgrep -af 'train_keepalive.py' 2>/dev/null | awk '{$1=""; sub(/^ /,""); print}' | grep -v 'pgrep' | sort -u > "${KEEPALIVE_CMDS_FILE}" || true
@@ -356,29 +370,32 @@ def main() -> int:
         f"{entry['user']}@{entry['host']}",
     ]
 
-    tar_path = SCRIPT_DIR / "src_v2_sbsr.tar.gz"
-    remote_src = f"/mnt/sfsturbo/tilexr/workspaces/{win_user}/repos/deepgemm-v2-sbsr-7e29"
-    unpack_cmd = (
-        f"mkdir -p {remote_src}.staging && rm -rf {remote_src}.staging/* "
-        f"&& tar xzf - -C {remote_src}.staging "
-        f"&& rm -rf {remote_src}.old "
-        f"&& ([ ! -d {remote_src} ] || mv {remote_src} {remote_src}.old) "
-        f"&& mv {remote_src}.staging {remote_src} && rm -rf {remote_src}.old"
-    )
-    up = subprocess.run(
-        [*base_ssh, unpack_cmd],
-        input=tar_path.read_bytes(),
-        capture_output=True,
-        timeout=180,
-    )
-    if up.returncode != 0:
-        print(clean_text(f"Upload failed rc={up.returncode}: {up.stderr.decode('utf-8','replace')[-1200:]}"), file=sys.stderr)
-        return 2
+    skip_build = bool(args.get("skip_build", False))
+    if not skip_build:
+        tar_path = SCRIPT_DIR / "src_v2_sbsr.tar.gz"
+        remote_src = f"/mnt/sfsturbo/tilexr/workspaces/{win_user}/repos/deepgemm-v2-sbsr-7e29"
+        unpack_cmd = (
+            f"mkdir -p {remote_src}.staging && rm -rf {remote_src}.staging/* "
+            f"&& tar xzf - -C {remote_src}.staging "
+            f"&& rm -rf {remote_src}.old "
+            f"&& ([ ! -d {remote_src} ] || mv {remote_src} {remote_src}.old) "
+            f"&& mv {remote_src}.staging {remote_src} && rm -rf {remote_src}.old"
+        )
+        up = subprocess.run(
+            [*base_ssh, unpack_cmd],
+            input=tar_path.read_bytes(),
+            capture_output=True,
+            timeout=180,
+        )
+        if up.returncode != 0:
+            print(clean_text(f"Upload failed rc={up.returncode}: {up.stderr.decode('utf-8','replace')[-1200:]}"), file=sys.stderr)
+            return 2
 
     script = (
         REMOTE_SCRIPT_TMPL
         .replace("__JOB_NAME__", job_name)
         .replace("__WIN_USER__", win_user)
+        .replace("__SKIP_BUILD__", "1" if skip_build else "0")
         .replace("\r\n", "\n")
     )
     proc = subprocess.run(
