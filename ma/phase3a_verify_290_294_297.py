@@ -133,6 +133,158 @@ if timed_out or any(rc != 0 for rc in rcs):
 print("NODE_OK")
 """
 
+WORKER_CHECK_PY = r"""import json, os, subprocess
+
+TARGET = "/tmp/tilexr/l00826879/train_keepalive.py"
+
+def parse_npu_rows(text):
+    in_proc = False
+    rows = []
+    for raw in text.splitlines():
+        line = raw.strip()
+        if "Process id" in line:
+            in_proc = True
+            continue
+        if in_proc and line.startswith("|") and not line.startswith("|=") and not line.startswith("+"):
+            body = line.strip("|")
+            if "No running processes" in body:
+                continue
+            toks = body.replace("|", " ").split()
+            if len(toks) >= 3 and toks[0].isdigit() and toks[1].isdigit():
+                rows.append((int(toks[0]), int(toks[1])))
+    return rows
+
+def read_cmdline(pid):
+    try:
+        with open("/proc/" + str(pid) + "/cmdline", "rb") as f:
+            return f.read().decode("utf-8", errors="ignore").replace("\x00", " ").strip()
+    except OSError:
+        return ""
+
+def main():
+    npu = subprocess.run(["npu-smi", "info"], capture_output=True, text=True, timeout=15)
+    if npu.returncode != 0:
+        print(json.dumps({"ok": False, "error": "npu_smi_rc_" + str(npu.returncode)}))
+        return
+    rows = parse_npu_rows(npu.stdout)
+    ps = subprocess.run(["ps", "-eo", "pid=,args="], capture_output=True, text=True, timeout=10)
+    pmap = {}
+    if ps.returncode == 0:
+        for ln in ps.stdout.splitlines():
+            parts = ln.strip().split(None, 1)
+            if parts and parts[0].isdigit():
+                pmap[int(parts[0])] = parts[1] if len(parts) > 1 else ""
+    me = os.getpid()
+    busy_other_launcher = any(
+        ("msopprof" in a or "full5_distribut" in a) and "WORKER_CHECK" not in a
+        for pid, a in pmap.items() if pid != me
+    )
+    ka_pids = set()
+    other_pids = set()
+    for _, pid in rows:
+        cmd = pmap.get(pid) or read_cmdline(pid)
+        if TARGET in cmd:
+            ka_pids.add(pid)
+        else:
+            other_pids.add(pid)
+    print(json.dumps({
+        "ok": True,
+        "npu_proc_count": len(rows),
+        "keepalive_pids": sorted(ka_pids),
+        "other_npu_pids": sorted(other_pids),
+        "busy_other_launcher": busy_other_launcher,
+    }))
+
+main()
+"""
+
+WORKER_STOP_KA_PY = r"""import json, os, signal, subprocess, time
+
+TARGET = "/tmp/tilexr/l00826879/train_keepalive.py"
+
+def find_target_pids():
+    me = os.getpid()
+    hits = []
+    try:
+        names = os.listdir("/proc")
+    except OSError:
+        return hits
+    for name in names:
+        if not name.isdigit():
+            continue
+        pid = int(name)
+        if pid == me:
+            continue
+        try:
+            with open("/proc/" + name + "/cmdline", "rb") as f:
+                cmd = f.read().decode("utf-8", errors="ignore").replace("\x00", " ")
+        except (FileNotFoundError, ProcessLookupError, PermissionError, OSError):
+            continue
+        if TARGET in cmd:
+            hits.append(pid)
+    return sorted(hits)
+
+def count_npu_rows():
+    npu = subprocess.run(["npu-smi", "info"], capture_output=True, text=True, timeout=15)
+    if npu.returncode != 0:
+        return -1
+    in_proc = False
+    cnt = 0
+    for raw in npu.stdout.splitlines():
+        line = raw.strip()
+        if "Process id" in line:
+            in_proc = True
+            continue
+        if in_proc and line.startswith("|") and not line.startswith("|=") and not line.startswith("+"):
+            body = line.strip("|")
+            if "No running processes" in body:
+                continue
+            toks = body.replace("|", " ").split()
+            if len(toks) >= 3 and toks[0].isdigit() and toks[1].isdigit():
+                cnt += 1
+    return cnt
+
+def main():
+    stopped = set()
+    initial = find_target_pids()
+    for pid in initial:
+        try:
+            os.kill(pid, signal.SIGTERM)
+            stopped.add(pid)
+        except (FileNotFoundError, ProcessLookupError, PermissionError, OSError):
+            pass
+    if initial:
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline:
+            if not find_target_pids():
+                break
+            time.sleep(0.1)
+        rem = find_target_pids()
+        for pid in rem:
+            try:
+                os.kill(pid, signal.SIGKILL)
+                stopped.add(pid)
+            except (FileNotFoundError, ProcessLookupError, PermissionError, OSError):
+                pass
+        if rem:
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline:
+                if not find_target_pids():
+                    break
+                time.sleep(0.1)
+    remaining_npu = count_npu_rows()
+    if stopped and remaining_npu != 0:
+        time.sleep(1.0)
+        remaining_npu = count_npu_rows()
+    print(json.dumps({
+        "ok": True,
+        "stopped_pids": sorted(stopped),
+        "remaining_npu": remaining_npu,
+    }))
+
+main()
+"""
+
 CONTROLLER_PY = r"""import concurrent.futures, hashlib, json, os, re, shutil, subprocess, sys, time, uuid
 
 job_name = CFG["job_name"]
@@ -141,61 +293,114 @@ local_tmp = CFG["local_tmp"]
 result_path = CFG["result_path"]
 prof_out_dir = CFG["prof_out_dir"]
 node_launcher_py = CFG["node_launcher_py"]
+worker_check_py = CFG["worker_check_py"]
+worker_stop_ka_py = CFG["worker_stop_ka_py"]
 cases = CFG["cases"]
 cabA_pool = [2, 3, 6, 7, 5, 4, 0, 1]
 cabB_pool = [15, 14, 13, 12, 11, 10, 9, 8]
 shared_log_dir = os.path.dirname(result_path) + "/p3a_logs"
 
-def parse_npu_busy(text):
-    in_proc = False
-    cnt = 0
-    for raw in text.splitlines():
-        line = raw.strip()
-        if "Process id" in line:
-            in_proc = True
-            continue
-        if in_proc and line.startswith("|") and not line.startswith("|=") and not line.startswith("+"):
-            toks = line.strip("|").split()
-            if len(toks) >= 3 and any(t.isdigit() for t in toks[:2]):
-                cnt += 1
-    return cnt
-
-def check_worker(idx):
-    name = "worker-" + str(idx)
-    probe_cmd = 'npu-smi info; pgrep -f "[m]sopprof|[f]ull5_distribut" >/dev/null 2>&1 && echo __BUSY_OTHER__ || true'
+def run_worker_py(idx, script_src, timeout=20):
     if idx == 0:
-        p = subprocess.run(["bash", "-lc", probe_cmd], capture_output=True, text=True, timeout=15)
+        cmd = ["python3", "-"]
     else:
         host = job_name + "-worker-" + str(idx) + "." + job_name
-        p = subprocess.run(
-            ["ssh", "-n", "-p", "2222", "-o", "BatchMode=yes", "-o", "ConnectTimeout=6",
-             "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null",
-             "root@" + host, probe_cmd],
-            capture_output=True,
-            text=True,
-            timeout=20,
-        )
+        cmd = [
+            "ssh", "-p", "2222", "-o", "BatchMode=yes", "-o", "ConnectTimeout=6",
+            "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null",
+            "root@" + host, "python3 -",
+        ]
+    try:
+        p = subprocess.run(cmd, input=script_src, capture_output=True, text=True, timeout=timeout)
+    except Exception as exc:
+        return idx, {"ok": False, "error": type(exc).__name__}
     if p.returncode != 0:
-        return name, -1
-    cnt = parse_npu_busy(p.stdout)
-    if "__BUSY_OTHER__" in p.stdout:
-        cnt += 100
-    return name, cnt
+        return idx, {"ok": False, "error": "rc_" + str(p.returncode)}
+    lines = [ln.strip() for ln in (p.stdout or "").splitlines() if ln.strip()]
+    if not lines:
+        return idx, {"ok": False, "error": "empty_stdout"}
+    try:
+        return idx, json.loads(lines[-1])
+    except Exception as exc:
+        return idx, {"ok": False, "error": "json_" + type(exc).__name__}
+
+def check_worker(idx):
+    return run_worker_py(idx, worker_check_py, timeout=20)
+
+def stop_keepalive_on_workers(wlist):
+    if not wlist:
+        return {}
+    with concurrent.futures.ThreadPoolExecutor(max_workers=len(wlist)) as ex:
+        pairs = list(ex.map(lambda i: run_worker_py(i, worker_stop_ka_py, timeout=25), wlist))
+    return {i: r for i, r in pairs}
 
 with concurrent.futures.ThreadPoolExecutor(max_workers=16) as ex:
-    occ = dict(ex.map(check_worker, cabA_pool + cabB_pool))
+    checks = dict(ex.map(check_worker, cabA_pool + cabB_pool))
 
-cabA = [i for i in cabA_pool if occ.get("worker-" + str(i)) == 0][:4]
-cabB = [i for i in cabB_pool if occ.get("worker-" + str(i)) == 0][:4]
+occ = {}
+cabA_idle, cabA_ka = [], []
+cabB_idle, cabB_ka = [], []
+for idx in cabA_pool + cabB_pool:
+    name = "worker-" + str(idx)
+    info = checks.get(idx) or {"ok": False}
+    if not info.get("ok"):
+        occ[name] = -1
+        continue
+    if info.get("busy_other_launcher") or info.get("other_npu_pids"):
+        occ[name] = -2
+        continue
+    cnt = int(info.get("npu_proc_count", 0))
+    occ[name] = cnt
+    ka_pids = info.get("keepalive_pids") or []
+    is_a = idx in cabA_pool
+    if cnt == 0:
+        (cabA_idle if is_a else cabB_idle).append(idx)
+    elif len(ka_pids) > 0:
+        (cabA_ka if is_a else cabB_ka).append(idx)
+
+cabA = (cabA_idle + cabA_ka)[:4]
+cabB = (cabB_idle + cabB_ka)[:4]
 if len(cabA) < 4 or len(cabB) < 4:
     print("__MA_JSON__" + json.dumps({
         "ok": False,
-        "error": "insufficient_idle_4x4",
-        "cabA_idle": cabA,
-        "cabB_idle": cabB,
+        "error": "insufficient_eligible_4x4",
+        "cabA_idle": cabA_idle,
+        "cabA_ka": cabA_ka,
+        "cabB_idle": cabB_idle,
+        "cabB_ka": cabB_ka,
         "occupancy": occ,
     }, ensure_ascii=False))
     raise SystemExit(0)
+
+ka_set = set(cabA_ka + cabB_ka)
+to_stop = [w for w in cabA + cabB if w in ka_set]
+stopped_summary = {}
+if to_stop:
+    stop_res = stop_keepalive_on_workers(to_stop)
+    any_stopped = False
+    bad = {}
+    for w in to_stop:
+        sr = stop_res.get(w) or {"ok": False}
+        spids = sr.get("stopped_pids") or []
+        if spids:
+            any_stopped = True
+        stopped_summary["worker-" + str(w)] = {
+            "stopped": len(spids),
+            "remaining_npu": sr.get("remaining_npu", -1),
+        }
+        if not sr.get("ok") or int(sr.get("remaining_npu", -1)) != 0:
+            bad["worker-" + str(w)] = sr
+    if any_stopped:
+        time.sleep(1.0)
+    if bad:
+        print("__MA_JSON__" + json.dumps({
+            "ok": False,
+            "error": "post_stop_not_idle",
+            "selected_cabA": cabA,
+            "selected_cabB": cabB,
+            "not_idle": bad,
+        }, ensure_ascii=False))
+        raise SystemExit(0)
 
 rank0_widx = cabA[0]
 if rank0_widx == 0:
@@ -320,6 +525,23 @@ def run_case(idx, spec):
     name = spec["name"]
     install_dir = os.path.join(verify_root, spec["tag"], "install")
     wlist = topo_map[spec["topology"]]
+    if idx > 0:
+        sr_mid = stop_keepalive_on_workers(wlist)
+        bad_mid = {
+            "worker-" + str(w): sr_mid.get(w)
+            for w in wlist
+            if not (sr_mid.get(w) or {}).get("ok") or int((sr_mid.get(w) or {}).get("remaining_npu", -1)) != 0
+        }
+        if bad_mid:
+            return {
+                "name": name,
+                "sha": spec["sha"][:8],
+                "ranks": len(wlist) * 8,
+                "workers": wlist,
+                "ok": False,
+                "error": "mid_run_not_idle",
+                "not_idle": bad_mid,
+            }
     rank_size = len(wlist) * 8
     env_extra = dict(spec["env"])
     env_extra["TILEXR_COMM_ID"] = rank0_ip + ":" + str(29600 + idx * 10)
@@ -419,6 +641,7 @@ report = {
     "ok": all_ok,
     "selected_cabA": cabA,
     "selected_cabB": cabB,
+    "stopped_keepalive": stopped_summary,
     "rank0_ip": rank0_ip,
     "occupancy": occ,
     "elapsed_s": round(time.monotonic() - t_all, 2),
@@ -557,6 +780,8 @@ def main() -> int:
         "result_path": RESULT_PATH,
         "prof_out_dir": PROF_OUT_DIR,
         "node_launcher_py": NODE_LAUNCHER_PY,
+        "worker_check_py": WORKER_CHECK_PY,
+        "worker_stop_ka_py": WORKER_STOP_KA_PY,
         "cases": cases,
     }
     script = f"import json\nCFG = json.loads({json.dumps(json.dumps(cfg))})\n" + CONTROLLER_PY
