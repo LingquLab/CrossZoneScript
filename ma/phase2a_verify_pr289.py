@@ -95,6 +95,7 @@ base_env["ASCEND_HOME_PATH"] = "/usr/local/Ascend/cann-9.2.2"
 base_env["ASCEND_PROCESS_LOG_PATH"] = os.path.join(local_tmp, "runtime_logs")
 base_env["ASCEND_CACHE_PATH"] = os.path.join(local_tmp, "jit_cache")
 base_env["PYTHONPYCACHEPREFIX"] = os.path.join(local_tmp, "pycache")
+base_env["TILEXR_ENABLE_SDMA"] = "1"
 
 cases = [
     ("fullmesh8_21qp_128m", install_off, "urma_fullmesh8", 21, 134217728, 5, 20, None, None),
@@ -256,6 +257,8 @@ for idx, spec in enumerate(cases):
     results.append(res)
     if not res["ok"]:
         all_ok = False
+        if idx == 0:
+            break
 
 report = {
     "ok": all_ok,
@@ -328,7 +331,6 @@ for idx, name, cnt, sample in checks:
     elif sample:
         samples[name] = sample
 
-# Prefer worker-15 down to worker-1, then worker-0
 order = list(range(15, 0, -1)) + [0]
 chosen_idx = next((i for i in order if i in idle_set), None)
 if chosen_idx is None:
