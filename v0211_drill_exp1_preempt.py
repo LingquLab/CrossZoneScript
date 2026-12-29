@@ -493,7 +493,7 @@ def main():
             "trap 'kill -TERM $(jobs -p) 2>/dev/null || true; sleep 0.5; kill -KILL $(jobs -p) 2>/dev/null || true' EXIT TERM INT",
             f"mkdir -p {shlex.quote(lt)}",
             "source /usr/local/Ascend/cann-9.2.2/set_env.sh >/dev/null 2>&1 || source /usr/local/Ascend/ascend-toolkit/set_env.sh >/dev/null 2>&1 || true",
-            *aexp, "export HCCL_WHITELIST_DISABLE=1", "export HCCL_SOCKET_IFNAME=eth0", "export GLOO_SOCKET_IFNAME=eth0", "export HCCL_BUFFSIZE=64", "export HCCL_IF_BASE_PORT=48000",
+            *aexp, "export HCCL_WHITELIST_DISABLE=1", "export HCCL_SOCKET_IFNAME=eth0", "export GLOO_SOCKET_IFNAME=eth0", "export HCCL_BUFFSIZE=64", "export HCCL_IF_BASE_PORT=48000", "export HCCL_HOST_SOCKET_PORT_RANGE=50000-51000", "export HCCL_NPU_SOCKET_PORT_RANGE=26666-27666",
             f"export ASCEND_PROCESS_LOG_PATH={shlex.quote(lt + '/plog_hog_e1')}",
             f"export PYTHONPYCACHEPREFIX={shlex.quote(lt + '/pyc_hog_e1')}",
             f"cat <<'EOF_TXR_H' > {shlex.quote(sc)}", HOG_PY, "EOF_TXR_H",
