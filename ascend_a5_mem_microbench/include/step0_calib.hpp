@@ -153,12 +153,12 @@ __aicore__ inline void run_step0b_l2_cap_sweep(const BenchArgs& args, uint32_t a
             p2_dur = stream_read(base_b, decode_load_mode(args.l2_read_mode));
             dsb_ddr();
             if (atomic_add32(&ctrl->int_ready_cnt, 1u) + 1u == 16u) {
-                store64(&ctrl->int_stop_flag, now_cycle() + 4000ull);
+                store64(&ctrl->t_int_end_cycle, now_cycle() + 4000ull);
                 dsb_ddr();
             }
         }
         uint64_t t_p3 = 0ull;
-        while ((t_p3 = load64(&ctrl->int_stop_flag)) == 0ull) spin_cycles(32u);
+        while ((t_p3 = load64(&ctrl->t_int_end_cycle)) == 0ull) spin_cycles(32u);
         while (now_cycle() < t_p3) {}
 
         // Phase 3: Verify impact on A (DDie 0), B (DDie 1), or 2nd read of B (DDie 0)
