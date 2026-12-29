@@ -28,9 +28,13 @@ import unittest
 from pathlib import Path
 
 cfg = json.loads(sys.argv[1])
-src_root = Path(cfg["src_root"])
-ov_root = Path(cfg["ov_root"])
-for p in (str(ov_root), str(src_root)):
+src_root = Path(cfg["src_root"]) if cfg.get("src_root") else None
+ov_root = Path(cfg["ov_root"]) if cfg.get("ov_root") else None
+if cfg.get("whl_path") and ov_root is not None and not (ov_root / "tilexr_straggler").is_dir():
+    import subprocess
+    ov_root.mkdir(parents=True, exist_ok=True)
+    subprocess.run([sys.executable, "-m", "pip", "install", "--no-deps", "--quiet", "--target", str(ov_root), cfg["whl_path"]], check=True)
+for p in ([str(ov_root)] if ov_root else []) + ([str(src_root)] if src_root else []):
     if p not in sys.path:
         sys.path.insert(0, p)
 
@@ -123,26 +127,28 @@ for ms in cfg["meta_sources"]:
             continue
         datasets.append((name, ms["expect"], plan, reps))
 
-# Load test_link_analysis.py module cleanly
-test_path = src_root / "tests/diagnostics/integration/test_link_analysis.py"
-for k in list(sys.modules):
-    if k == "tests" or k.startswith("tests."):
-        del sys.modules[k]
-_t = types.ModuleType("tests"); _t.__path__ = [str(src_root / "tests")]; sys.modules["tests"] = _t
-_d = types.ModuleType("tests.diagnostics"); _d.__path__ = [str(src_root / "tests/diagnostics")]; sys.modules["tests.diagnostics"] = _d
-_i = types.ModuleType("tests.diagnostics.integration"); _i.__path__ = [str(src_root / "tests/diagnostics/integration")]; sys.modules["tests.diagnostics.integration"] = _i
-spec = importlib.util.spec_from_file_location("tests.diagnostics.integration.test_link_analysis", str(test_path))
-tmod = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(tmod)
+# Load test_link_analysis.py module cleanly if src_root is available
+tmod = None
+test_path = (src_root / "tests/diagnostics/integration/test_link_analysis.py") if src_root else None
+if test_path is not None and test_path.is_file():
+    for k in list(sys.modules):
+        if k == "tests" or k.startswith("tests."):
+            del sys.modules[k]
+    _t = types.ModuleType("tests"); _t.__path__ = [str(src_root / "tests")]; sys.modules["tests"] = _t
+    _d = types.ModuleType("tests.diagnostics"); _d.__path__ = [str(src_root / "tests/diagnostics")]; sys.modules["tests.diagnostics"] = _d
+    _i = types.ModuleType("tests.diagnostics.integration"); _i.__path__ = [str(src_root / "tests/diagnostics/integration")]; sys.modules["tests.diagnostics.integration"] = _i
+    spec = importlib.util.spec_from_file_location("tests.diagnostics.integration.test_link_analysis", str(test_path))
+    tmod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(tmod)
 
 def _run_ut_with(q, ratio, excess):
+    if tmod is None:
+        return 0, 0, []
     def _wrap_analyze(dp, rr, *, slow_ratio=ratio, min_excess_ns=excess, launch_skew_ns=500_000.0):
-        # Preserve explicit overrides inside unit tests only for non-default calls? No: test target default!
         sr = ratio if slow_ratio == 1.35 else slow_ratio
         me = excess if min_excess_ns == 200_000.0 else min_excess_ns
         return _ORIG_ANALYZE(dp, rr, slow_ratio=sr, min_excess_ns=me, launch_skew_ns=launch_skew_ns)
 
-    # Also patch module global in test module if imported by name
     orig_tmod_adb = getattr(tmod, "analyze_domain_batch", None)
     la._slow_edges = _make_patched_slow(q)
     la.analyze_domain_batch = _wrap_analyze
