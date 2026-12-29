@@ -155,7 +155,7 @@ int main(int argc, char** argv) {
     base_cfg.shape.num_ranks = R;
     base_cfg.shape.rank = 0u;
     base_cfg.shape.num_experts = E;
-    base_cfg.shape.num_shared_experts = 1u;
+    base_cfg.shape.num_shared_experts = 0u;
     base_cfg.shape.num_tokens = 1024u;
     base_cfg.shape.num_max_tokens_per_rank = 1024u;
     base_cfg.shape.num_topk = 6u;
@@ -204,7 +204,11 @@ int main(int argc, char** argv) {
         ws.host_cfg.w4_l2 = reinterpret_cast<uint64_t>(ws.dev_w4_l2);
         ws.host_cfg.wsf_l1 = 0x310000000ull;
         ws.host_cfg.wsf_l2 = 0x330000000ull;
-        REQUIRE(validate_run_config_status(ws.host_cfg, false, pool_mask(PoolId::kW)) == ValidateStatus::kOk);
+        const auto val_st = validate_run_config_status(ws.host_cfg, false, pool_mask(PoolId::kW));
+        if (val_st != ValidateStatus::kOk) {
+            std::fprintf(stderr, "validate_run_config_status failed: %s\n", validate_status_str(val_st));
+            return 3;
+        }
 
         ACL_CHECK(aclrtMemset(ws.dev_ws, base_cfg.regions.total_bytes, 0, base_cfg.regions.total_bytes));
         for (uint32_t layer = 0u; layer < 2u; ++layer) {
