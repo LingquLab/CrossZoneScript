@@ -233,9 +233,11 @@ struct BenchContext {
 
             uint64_t min_start = ~0ull, max_end = 0ull;
             uint64_t min_dur = ~0ull, max_dur = 0ull;
+            uint64_t sum_dur = 0ull, dut_cnt = 0ull;
             uint64_t sum_bytes = 0ull;
             uint64_t max_aux_a = 0ull, max_aux_b = 0ull;
             uint64_t sum_aux_b = 0ull;
+            uint64_t r_bytes = 0ull, w_bytes = 0ull;
 
             const auto& dut_vec = dut_is_aic ? h_aic : h_aiv;
             const uint32_t want_role =
@@ -247,7 +249,11 @@ struct BenchContext {
                 if (s.t_end > max_end) max_end = s.t_end;
                 if (s.dur_cycles < min_dur) min_dur = s.dur_cycles;
                 if (s.dur_cycles > max_dur) max_dur = s.dur_cycles;
+                sum_dur += s.dur_cycles;
+                ++dut_cnt;
                 sum_bytes += s.bytes_moved;
+                if (s.aux_cycles_a == 0ull) r_bytes += s.bytes_moved;
+                else w_bytes += s.bytes_moved;
                 if (s.aux_cycles_a > max_aux_a) max_aux_a = s.aux_cycles_a;
                 if (s.aux_cycles_b > max_aux_b) max_aux_b = s.aux_cycles_b;
                 sum_aux_b += s.aux_cycles_b;
@@ -305,6 +311,16 @@ struct BenchContext {
                                          static_cast<double>((base_args.iters >= 1u) ? base_args.iters : 64u);
                 aux_a_vec.push_back((total_ops > 0.0) ? (w_us * 1000.0 / total_ops) : 0.0);  // ns / global atomic op
                 aux_b_vec.push_back(static_cast<double>(sum_aux_b) / std::max(1.0, total_ops));  // avg CAS retries/op
+            } else if (cid == BenchCaseId::kStep0b_L2CapSweep && base_args.sub_mode == 2u) {
+                const double avg_us = (dut_cnt > 0ull) ? (static_cast<double>(sum_dur) / static_cast<double>(dut_cnt) / kCyclesPerUs) : 0.0;
+                const double avg_bw = (avg_us > 0.0) ? (static_cast<double>(sum_bytes) / 1e9) / (avg_us / 1e6) : 0.0;
+                aux_a_vec.push_back(avg_us);   // Per-core average duration (us)
+                aux_b_vec.push_back(avg_bw);   // Aggregate BW using average core duration (GB/s)
+            } else if (cid == BenchCaseId::kStep0b_L2CapSweep && base_args.sub_mode == 3u) {
+                const double r_bw = (w_us > 0.0) ? (static_cast<double>(r_bytes) / 1e9) / (w_us / 1e6) : 0.0;
+                const double w_bw = (w_us > 0.0) ? (static_cast<double>(w_bytes) / 1e9) / (w_us / 1e6) : 0.0;
+                aux_a_vec.push_back(r_bw);     // Read-side wall-clock BW (GB/s)
+                aux_b_vec.push_back(w_bw);     // Write-side wall-clock BW (GB/s)
             } else {
                 aux_a_vec.push_back(static_cast<double>(max_aux_a) / kCyclesPerUs);
                 aux_b_vec.push_back(static_cast<double>(max_aux_b) / kCyclesPerUs);
@@ -1066,6 +1082,65 @@ void run_step0t(BenchContext& ctx, int trials) {
     }
 }
 
+void run_step0y(BenchContext& ctx, int trials) {
+    // Group A: 100% prewarmed steady-state L2 hot-write (AuxA = avg core us, AuxB = avg-core aggregate GB/s)
+    const uint32_t c_list[] = {2u, 4u, 8u, 16u, 32u};
+    for (uint32_t nc : c_list) {
+        BenchArgs a = ctx.make_base_args(BenchCaseId::kStep0b_L2CapSweep);
+        a.placement_mode = static_cast<uint32_t>(PlacementMode::kSpreadSub0);
+        a.dut_cores = nc;
+        a.sub_mode = 2u;
+        a.store_mode = 0u;  // NORMAL_LAST_VICTIM
+        a.sweep_bytes = 4ull * 1024ull * 1024ull;  // 4 MiB total hot region
+        a.iters = 64u;  // 4 MiB per core timed
+        a.cold_l2 = 1u;
+        const auto ts = ctx.run_trials(a, 1, trials, false);
+        print_csv_row("Step0y_HotW", "hotw_4MiB_L2Last_c" + std::to_string(nc),
+                      nc, "Spread_L2Last_4M", 1u, ProbeKind::kNone, 0u, ts, 0.0);
+    }
+    struct HotWCfg { const char* name; uint32_t pmode; uint32_t nc; uint32_t smode; uint32_t mib; const char* tag; };
+    const HotWCfg hcfgs[] = {
+        {"hotw_4MiB_L2First_c32",       static_cast<uint32_t>(PlacementMode::kSpreadSub0), 32u, 1u,  4u, "Spread_L2First_4M"},
+        {"hotw_32MiB_L2Last_c32",       static_cast<uint32_t>(PlacementMode::kSpreadSub0), 32u, 0u, 32u, "Spread_L2Last_32M"},
+        {"hotw_32MiB_L2First_c32",      static_cast<uint32_t>(PlacementMode::kSpreadSub0), 32u, 1u, 32u, "Spread_L2First_32M"},
+        {"hotw_32MiB_L2Last_c64_pack",  static_cast<uint32_t>(PlacementMode::kPacked),     64u, 0u, 32u, "Packed64_L2Last_32M"},
+    };
+    for (const auto& hc : hcfgs) {
+        BenchArgs a = ctx.make_base_args(BenchCaseId::kStep0b_L2CapSweep);
+        a.placement_mode = hc.pmode;
+        a.dut_cores = hc.nc;
+        a.sub_mode = 2u;
+        a.store_mode = hc.smode;
+        a.sweep_bytes = static_cast<uint64_t>(hc.mib) * 1024ull * 1024ull;
+        a.iters = (hc.nc == 64u) ? 32u : 64u;  // Keep total 128 MiB timed
+        a.cold_l2 = 1u;
+        const auto ts = ctx.run_trials(a, 1, trials, false);
+        print_csv_row("Step0y_HotW", hc.name, hc.nc, hc.tag, 1u, ProbeKind::kNone, 0u, ts, 0.0);
+    }
+
+    // Group B: 100% prewarmed on-chip L2 concurrent R+W duplex (AuxA = Read GB/s, AuxB = Write GB/s)
+    struct RWCfg { const char* name; uint32_t pmode; uint32_t nc; uint32_t smode; uint32_t mib; uint32_t iters; const char* tag; };
+    const RWCfg rwcfgs[] = {
+        {"rw_32blk_16R16W_L2Last",      static_cast<uint32_t>(PlacementMode::kSpreadSub0), 32u, 0u, 32u, 64u, "Spread32_16R16W_Last"},
+        {"rw_32blk_16R16W_L2First",     static_cast<uint32_t>(PlacementMode::kSpreadSub0), 32u, 1u, 32u, 64u, "Spread32_16R16W_First"},
+        {"rw_32blk_32R32W_L2Last",      static_cast<uint32_t>(PlacementMode::kPacked),     64u, 0u, 32u, 64u, "Packed64_32R32W_Last"},
+        {"rw_32blk_32R32W_L2First",     static_cast<uint32_t>(PlacementMode::kPacked),     64u, 1u, 32u, 64u, "Packed64_32R32W_First"},
+        {"rw_16blk_16R16W_half0_Last",  static_cast<uint32_t>(PlacementMode::kPacked),     32u, 0u, 16u, 64u, "Half0_16Blk_16R16W"},
+    };
+    for (const auto& rc : rwcfgs) {
+        BenchArgs a = ctx.make_base_args(BenchCaseId::kStep0b_L2CapSweep);
+        a.placement_mode = rc.pmode;
+        a.dut_cores = rc.nc;
+        a.sub_mode = 3u;
+        a.store_mode = rc.smode;
+        a.sweep_bytes = static_cast<uint64_t>(rc.mib) * 1024ull * 1024ull;
+        a.iters = rc.iters;
+        a.cold_l2 = 1u;
+        const auto ts = ctx.run_trials(a, 1, trials, false);
+        print_csv_row("Step0y_Duplex", rc.name, rc.nc, rc.tag, 1u, ProbeKind::kNone, 0u, ts, 0.0);
+    }
+}
+
 void run_step1(BenchContext& ctx, int trials) {
     const uint32_t n_list[] = {1u, 2u, 4u, 8u, 12u, 16u, 22u, 32u};
     const uint32_t same_list[] = {1u, 0u};
@@ -1756,6 +1831,7 @@ int main(int argc, char** argv) {
     if (step == "0d")                  run_step0d(ctx, trials);
     if (step == "0q")                  run_step0q(ctx, trials);
     if (step == "0t")                  run_step0t(ctx, trials);
+    if (step == "0y")                  run_step0y(ctx, trials);
     if (step == "all" || step == "1")  run_step1(ctx, trials);
     if (step == "all" || step == "2")  run_step2(ctx, trials);
     if (step == "all" || step == "3")  run_step3(ctx, trials);

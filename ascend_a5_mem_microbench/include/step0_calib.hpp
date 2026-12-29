@@ -46,6 +46,98 @@ __aicore__ inline void run_step0b_l2_cap_sweep(const BenchArgs& args, uint32_t a
                              1u, kChunk, kChunk, asc_load_l2_cache_mode::NOTALLOC_DROP);
     pipe_fence<PIPE_MTE2, PIPE_MTE3>(5u);
 
+    // sub_mode == 2u: 100% steady-state prewarmed L2 hot-write (2 full prewarm rounds -> sync -> timed overwrite)
+    // sub_mode == 3u: 100% steady-state prewarmed L2 concurrent R+W (even aiv_idx = L2 read, odd aiv_idx = L2 write)
+    if (args.sub_mode == 2u || args.sub_mode == 3u) {
+        const bool is_writer = (args.sub_mode == 2u) ? true : ((aiv_idx & 1u) != 0u);
+        const uint64_t total_chunks = args.sweep_bytes / kChunk;
+        const uint64_t slice_chunks = (total_chunks >= n_dut) ? (total_chunks / n_dut) : 1ull;
+        const uint64_t my_base_chunk = static_cast<uint64_t>(aiv_idx) * slice_chunks;
+        const uint64_t timed_iters = (args.iters >= 4u) ? static_cast<uint64_t>(args.iters) : 64ull;
+        const asc_store_l2_cache_mode st_mode = decode_store_mode(args.store_mode);
+        const asc_load_l2_cache_mode ld_mode = asc_load_l2_cache_mode::NORMAL_LAST_VICTIM;
+        const uint64_t base_gm = args.int_buf_b_gm;
+
+        // 2 full prewarm passes over each core's entire hot slice to ensure 100% L2 hit
+        for (uint32_t pass = 0u; pass < 2u; ++pass) {
+            for (uint64_t c = 0ull; c < slice_chunks; ++c) {
+                auto* ptr = reinterpret_cast<__gm__ uint8_t*>(
+                    static_cast<uintptr_t>(base_gm + (my_base_chunk + c) * kChunk));
+                if (is_writer) {
+                    deep_gemm::copy_ub_to_gm(ptr, ub0, 1u, kChunk, kChunk, st_mode);
+                    pipe_fence<PIPE_MTE3, PIPE_MTE3>(5u);
+                } else {
+                    deep_gemm::copy_gm_to_ub(ub0, ptr, 1u, kChunk, kChunk, ld_mode);
+                    pipe_fence<PIPE_MTE2, PIPE_MTE2>(5u);
+                }
+            }
+        }
+        asc_sync_pipe(PIPE_ALL);
+
+        const uint64_t t_start = dut_sync_start(ctrl, n_dut, 0u, 15000ull);
+        if (is_writer) {
+            constexpr PipeEvent<PIPE_MTE3, PIPE_S> ev_done{0u};
+            constexpr PipeEvent<PIPE_S, PIPE_MTE3> ev_free{2u};
+            notify<PIPE_S, PIPE_MTE3>(ev_free, 0u);
+            notify<PIPE_S, PIPE_MTE3>(ev_free, 1u);
+            auto issue_w2 = [&](uint64_t k, uint32_t st) __aicore__ {
+                const uint64_t c = k % slice_chunks;
+                auto* dst = reinterpret_cast<__gm__ uint8_t*>(
+                    static_cast<uintptr_t>(base_gm + (my_base_chunk + c) * kChunk));
+                auto* src = (st == 0u) ? ub0 : ub1;
+                wait<PIPE_S, PIPE_MTE3>(ev_free, st);
+                deep_gemm::copy_ub_to_gm(dst, src, 1u, kChunk, kChunk, st_mode);
+                notify<PIPE_MTE3, PIPE_S>(ev_done, st);
+            };
+            issue_w2(0ull, 0u);
+            issue_w2(1ull, 1u);
+            for (uint64_t k = 2ull; k < timed_iters; ++k) {
+                const uint32_t st = static_cast<uint32_t>(k & 1u);
+                wait<PIPE_MTE3, PIPE_S>(ev_done, st);
+                notify<PIPE_S, PIPE_MTE3>(ev_free, st);
+                issue_w2(k, st);
+            }
+            wait<PIPE_MTE3, PIPE_S>(ev_done, 0u);
+            notify<PIPE_S, PIPE_MTE3>(ev_free, 0u);
+            wait<PIPE_MTE3, PIPE_S>(ev_done, 1u);
+            notify<PIPE_S, PIPE_MTE3>(ev_free, 1u);
+            wait<PIPE_S, PIPE_MTE3>(ev_free, 0u);
+            wait<PIPE_S, PIPE_MTE3>(ev_free, 1u);
+        } else {
+            constexpr PipeEvent<PIPE_MTE2, PIPE_S> ev_done{0u};
+            constexpr PipeEvent<PIPE_S, PIPE_MTE2> ev_free{2u};
+            notify<PIPE_S, PIPE_MTE2>(ev_free, 0u);
+            notify<PIPE_S, PIPE_MTE2>(ev_free, 1u);
+            auto issue_r2 = [&](uint64_t k, uint32_t st) __aicore__ {
+                const uint64_t c = k % slice_chunks;
+                auto* src = reinterpret_cast<__gm__ uint8_t*>(
+                    static_cast<uintptr_t>(base_gm + (my_base_chunk + c) * kChunk));
+                auto* dst = (st == 0u) ? ub0 : ub1;
+                wait<PIPE_S, PIPE_MTE2>(ev_free, st);
+                deep_gemm::copy_gm_to_ub(dst, src, 1u, kChunk, kChunk, ld_mode);
+                notify<PIPE_MTE2, PIPE_S>(ev_done, st);
+            };
+            issue_r2(0ull, 0u);
+            issue_r2(1ull, 1u);
+            for (uint64_t k = 2ull; k < timed_iters; ++k) {
+                const uint32_t st = static_cast<uint32_t>(k & 1u);
+                wait<PIPE_MTE2, PIPE_S>(ev_done, st);
+                notify<PIPE_S, PIPE_MTE2>(ev_free, st);
+                issue_r2(k, st);
+            }
+            wait<PIPE_MTE2, PIPE_S>(ev_done, 0u);
+            notify<PIPE_S, PIPE_MTE2>(ev_free, 0u);
+            wait<PIPE_MTE2, PIPE_S>(ev_done, 1u);
+            notify<PIPE_S, PIPE_MTE2>(ev_free, 1u);
+            wait<PIPE_S, PIPE_MTE2>(ev_free, 0u);
+            wait<PIPE_S, PIPE_MTE2>(ev_free, 1u);
+        }
+        asc_sync_pipe(PIPE_ALL);
+        const uint64_t t_end = now_cycle();
+        write_out_slot(out, t_start, t_end, timed_iters * kChunk, is_writer ? 1ull : 0ull, 0ull, timed_iters, 1u);
+        return;
+    }
+
     const uint64_t total_chunks = args.sweep_bytes / kChunk;
     const uint64_t my_chunks = (total_chunks + n_dut - 1ull - aiv_idx) / n_dut;
     if (my_chunks == 0ull) {
