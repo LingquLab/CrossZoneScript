@@ -11,7 +11,7 @@ for fn in ("node0.log", "node1.log", "node2.log", "node3.log"):
     p = log_dir / fn
     if p.is_file():
         lines = p.read_text(encoding="utf-8", errors="replace").splitlines()
-        hits = [l.strip()[:180] for l in lines if any(k in l for k in ("Traceback", "Error:", "error:", "RuntimeError", "HCCL", "OOM", "out of memory"))][-5:]
+        hits = [l.strip()[:200] for l in lines if any(k in l for k in ("Traceback", "Error:", "error:", "RuntimeError", "HCCL", "OOM", "out of memory", "ERR0", "EI00", "E19", "E39", "failed"))][-8:]
         tails[fn] = hits if hits else [l.strip()[:140] for l in lines[-4:]]
 vc = [h.strip() for h in os.environ.get("VC_WORKER_HOSTS", "").split(",") if h.strip()]
 def ssh(ip, cmd):
@@ -28,9 +28,10 @@ clean_code = (
     "print('K=' + str(hit))\n"
 )
 cleaned = {}
-for idx in (8, 9, 10, 11):
-    r = subprocess.run(ssh(vc[idx], "python3 -B -"), input=clean_code, capture_output=True, text=True, timeout=15)
-    cleaned[str(idx)] = (r.stdout or "").strip()[-40:]
+for idx in range(min(4, len(vc))):
+    av = ["python3", "-B", "-"] if idx == 0 else ssh(vc[idx], "python3 -B -")
+    r = subprocess.run(av, input=clean_code, capture_output=True, text=True, timeout=15)
+    cleaned[str(idx)] = (r.stdout or "").strip()[-60:]
 print("BD"); print(json.dumps({"tails": tails, "cleaned": cleaned})); print("ED")
 '''
 
