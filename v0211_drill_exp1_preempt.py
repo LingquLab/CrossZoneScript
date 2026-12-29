@@ -408,14 +408,29 @@ def main():
     log_dir.mkdir(parents=True, exist_ok=True)
     meta_dir.mkdir(parents=True, exist_ok=True)
 
-    idxs = list(rcfg.get("worker_indices", [0, 1, 2, 3]))
     vc = [h.strip() for h in os.environ.get("VC_WORKER_HOSTS", "").split(",") if h.strip()]
     my_ip = _local_ip()
-    worker_ips = [my_ip if i == 0 else subprocess.run(_ssh(vc[i], "ip -4 -o addr show eth0"), capture_output=True, text=True, timeout=15).stdout.split()[3].split("/")[0] for i in idxs]
-
-    pre = _idle_and_tmp(worker_ips)
-    if not all(v.get("ok") and v.get("idle") == 8 and not v.get("leftover") for v in pre.values()):
-        print("BE1"); print(json.dumps({"aborted": "not_idle", "pre": pre})); print("EE1"); return
+    if rcfg.get("auto_pick"):
+        all_ips = [my_ip if i == 0 else subprocess.run(_ssh(vc[i], "ip -4 -o addr show eth0"), capture_output=True, text=True, timeout=15).stdout.split()[3].split("/")[0] for i in range(len(vc))]
+        dl = time.monotonic() + int(rcfg.get("wait_idle_s", 180))
+        idxs, worker_ips, pre = None, None, {}
+        while time.monotonic() < dl:
+            st = _idle_and_tmp(all_ips)
+            free_i = [i for i in range(len(vc)) if st.get(str(i), {}).get("ok") and st[str(i)].get("idle") == 8 and not st[str(i)].get("leftover")]
+            if len(free_i) >= 4:
+                idxs = free_i[:4]
+                worker_ips = [all_ips[i] for i in idxs]
+                pre = {str(k): st[str(i)] for k, i in enumerate(idxs)}
+                break
+            time.sleep(8)
+        if not idxs:
+            print("BE1"); print(json.dumps({"aborted": "no_4_idle_within_wait", "last_free_count": len(free_i)})); print("EE1"); return
+    else:
+        idxs = list(rcfg.get("worker_indices", [0, 1, 2, 3]))
+        worker_ips = [my_ip if i == 0 else subprocess.run(_ssh(vc[i], "ip -4 -o addr show eth0"), capture_output=True, text=True, timeout=15).stdout.split()[3].split("/")[0] for i in idxs]
+        pre = _idle_and_tmp(worker_ips)
+        if not all(v.get("ok") and v.get("idle") == 8 and not v.get("leftover") for v in pre.values()):
+            print("BE1"); print(json.dumps({"aborted": "not_idle", "idxs": idxs, "pre": pre})); print("EE1"); return
     w_inst = _install_verify(worker_ips, py_bin, whl_path)
     if not all(v.get("ok") and v.get("ver") == "0.2.11" and v.get("ll_size") == 67816 for v in w_inst.values()):
         print("BE1"); print(json.dumps({"aborted": "install_verify_fail", "w_inst": w_inst})); print("EE1"); return
@@ -619,7 +634,7 @@ def main():
     rm = json.loads(mp.read_text(encoding="utf-8")) if mp.is_file() else None
     post = _idle_and_tmp(worker_ips)
     out = {
-        "node_rcs": node_rcs, "wall_s": wall_s, "buf_mb": buf_mb, "sleep_ms": sleep_ms,
+        "worker_indices": idxs, "node_rcs": node_rcs, "wall_s": wall_s, "buf_mb": buf_mb, "sleep_ms": sleep_ms,
         "hog_ready": hog_ready_info, "hog_done": hog_done,
         "iter_ms": {str(k): round(v, 1) for k, v in sorted(it_ms.items())},
         "wrapper_r0": rm, "segs": segs, "cap_dir": str(cap_dir), "post_idle": post,
