@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Phase 3A: verify PR #290/#294/#297 on worker-0..3 (Chassis 15) + worker-8..11 (Chassis 5)."""
+"""Phase 3A: dynamically pick 4+4 idle dual-cabinet nodes (excl. worker-15) and verify PR #290/#294/#297."""
 
 from __future__ import annotations
 
@@ -142,7 +142,8 @@ result_path = CFG["result_path"]
 prof_out_dir = CFG["prof_out_dir"]
 node_launcher_py = CFG["node_launcher_py"]
 cases = CFG["cases"]
-pool_workers = [0, 1, 2, 3, 8, 9, 10, 11]
+cabA_pool = [1, 2, 3, 4, 5, 6, 7, 0]
+cabB_pool = [8, 9, 10, 11, 12, 13, 14]
 shared_log_dir = os.path.dirname(result_path) + "/p3a_logs"
 
 def parse_npu_busy(text):
@@ -177,14 +178,40 @@ def check_worker(idx):
         return name, -1
     return name, parse_npu_busy(p.stdout)
 
-with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
-    occ = dict(ex.map(check_worker, pool_workers))
+with concurrent.futures.ThreadPoolExecutor(max_workers=15) as ex:
+    occ = dict(ex.map(check_worker, cabA_pool + cabB_pool))
 
-if any(v != 0 for v in occ.values()):
-    print("__MA_JSON__" + json.dumps({"ok": False, "error": "target_workers_busy", "occupancy": occ}, ensure_ascii=False))
+cabA = [i for i in cabA_pool if occ.get("worker-" + str(i)) == 0][:4]
+cabB = [i for i in cabB_pool if occ.get("worker-" + str(i)) == 0][:4]
+if len(cabA) < 4 or len(cabB) < 4:
+    print("__MA_JSON__" + json.dumps({
+        "ok": False,
+        "error": "insufficient_idle_4x4",
+        "cabA_idle": cabA,
+        "cabB_idle": cabB,
+        "occupancy": occ,
+    }, ensure_ascii=False))
     raise SystemExit(0)
 
-w0_ip = subprocess.check_output(["bash", "-lc", "hostname -I | awk '{print $1}'"], text=True, timeout=15).strip()
+rank0_widx = cabA[0]
+if rank0_widx == 0:
+    rank0_ip = subprocess.check_output(["bash", "-lc", "hostname -I | awk '{print $1}'"], text=True, timeout=15).strip()
+else:
+    r0_host = job_name + "-worker-" + str(rank0_widx) + "." + job_name
+    rank0_ip = subprocess.check_output(
+        ["ssh", "-n", "-p", "2222", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null",
+         "root@" + r0_host, "hostname -I | awk '{print $1}'"],
+        text=True,
+        timeout=15,
+    ).strip()
+
+topo_map = {
+    "16p_a": cabA[:2],
+    "32p_a": cabA[:4],
+    "32p_ab": cabA[:2] + cabB[:2],
+    "64p_ab": cabA[:4] + cabB[:4],
+}
+
 os.makedirs(shared_log_dir, exist_ok=True)
 if os.path.exists(prof_out_dir):
     shutil.rmtree(prof_out_dir)
@@ -268,10 +295,10 @@ def inspect_prof(prof_dir):
 def run_case(idx, spec):
     name = spec["name"]
     install_dir = os.path.join(verify_root, spec["tag"], "install")
-    wlist = spec["workers"]
+    wlist = topo_map[spec["topology"]]
     rank_size = len(wlist) * 8
     env_extra = dict(spec["env"])
-    env_extra["TILEXR_COMM_ID"] = w0_ip + ":" + str(29600 + idx * 10)
+    env_extra["TILEXR_COMM_ID"] = rank0_ip + ":" + str(29600 + idx * 10)
     is_prof = bool(spec.get("prof_rounds"))
     if is_prof:
         env_extra["TILEXR_ENABLE_PROFILING"] = "1"
@@ -328,7 +355,6 @@ def run_case(idx, spec):
     for ln in r0_text.splitlines():
         if any(k in ln for k in ("algbw", "busbw", "max_us", "fails=", "errs=")):
             metrics.append(ln.strip()[:180])
-    # Require explicit zero fails/errs evidence when present; reject nonzero fails/errs
     fail_hits = re.findall(r"fails=([0-9]+)", r0_text)
     err_hits = re.findall(r"errs=([0-9]+)", r0_text)
     check_ok = (len(fail_hits) > 0 and all(int(x) == 0 for x in fail_hits) and all(int(x) == 0 for x in err_hits))
@@ -336,6 +362,7 @@ def run_case(idx, spec):
         "name": name,
         "sha": spec["sha"][:8],
         "ranks": rank_size,
+        "workers": wlist,
         "ok": all_rc_ok and check_ok,
         "elapsed_s": round(time.monotonic() - t0, 2),
         "node_rcs": node_rcs,
@@ -365,7 +392,9 @@ for idx, spec in enumerate(cases):
 
 report = {
     "ok": all_ok,
-    "worker0_ip": w0_ip,
+    "selected_cabA": cabA,
+    "selected_cabB": cabB,
+    "rank0_ip": rank0_ip,
     "occupancy": occ,
     "elapsed_s": round(time.monotonic() - t_all, 2),
     "cases": results,
@@ -435,7 +464,7 @@ def main() -> int:
             "name": "pr290_16p_il0_1g",
             "tag": "pr290-off",
             "sha": "fd946429e7aac143933b5fb29827b528667ddc5c",
-            "workers": [0, 1],
+            "topology": "16p_a",
             "bytes": gb, "warmup": 2, "iters": 10, "sched": "0:0:0",
             "env": {"TILEXR_A5_NO_CREDIT": "1", "TILEXR_A5_OVERLAP_COPY": "1", "TILEXR_A5_INTERLEAVE": "0", "TILEXR_A5_SDMA_OPT": "2", "TILEXR_A5_SDMA_CHUNKS": "8", "TILEXR_A5_SEND_WINDOW": "1"},
         },
@@ -443,7 +472,7 @@ def main() -> int:
             "name": "pr290_32p_il0_1g",
             "tag": "pr290-off",
             "sha": "fd946429e7aac143933b5fb29827b528667ddc5c",
-            "workers": [0, 1, 2, 3],
+            "topology": "32p_a",
             "bytes": gb, "warmup": 2, "iters": 10, "sched": "0:0:0",
             "env": {"TILEXR_A5_NO_CREDIT": "1", "TILEXR_A5_OVERLAP_COPY": "1", "TILEXR_A5_INTERLEAVE": "0", "TILEXR_A5_SDMA_OPT": "2", "TILEXR_A5_SDMA_CHUNKS": "4", "TILEXR_A5_SEND_WINDOW": "1"},
         },
@@ -451,7 +480,7 @@ def main() -> int:
             "name": "pr290_64p_il3_1g",
             "tag": "pr290-off",
             "sha": "fd946429e7aac143933b5fb29827b528667ddc5c",
-            "workers": [0, 1, 2, 3, 8, 9, 10, 11],
+            "topology": "64p_ab",
             "bytes": gb, "warmup": 2, "iters": 10, "sched": "0:0:0",
             "env": {"TILEXR_A5_NO_CREDIT": "1", "TILEXR_A5_OVERLAP_COPY": "1", "TILEXR_A5_INTERLEAVE": "3", "TILEXR_A5_SDMA_OPT": "2", "TILEXR_A5_SDMA_CHUNKS": "4", "TILEXR_A5_PRIMARY_1024": "765", "TILEXR_A5_SEND_WINDOW": "1"},
         },
@@ -459,7 +488,7 @@ def main() -> int:
             "name": "pr294_32p_dd_1g",
             "tag": "pr294-off",
             "sha": "c0806c15ca35e71b221f212611772fd0590e7e6a",
-            "workers": [0, 1, 8, 9],
+            "topology": "32p_ab",
             "bytes": gb, "warmup": 2, "iters": 10, "sched": "0:0:0,1850:0:1520",
             "env": {"TILEXR_A5_NO_CREDIT": "1", "TILEXR_A5_OVERLAP_COPY": "1", "TILEXR_A5_INTERLEAVE": "4", "TILEXR_A5_SDMA_OPT": "2", "TILEXR_A5_SDMA_CHUNKS": "4", "TILEXR_A5_PRIMARY_1024": "768", "TILEXR_A5_SEND_WINDOW": "1"},
         },
@@ -467,7 +496,7 @@ def main() -> int:
             "name": "pr294_64p_dd_1g",
             "tag": "pr294-off",
             "sha": "c0806c15ca35e71b221f212611772fd0590e7e6a",
-            "workers": [0, 1, 2, 3, 8, 9, 10, 11],
+            "topology": "64p_ab",
             "bytes": gb, "warmup": 2, "iters": 10, "sched": "860:860:780",
             "env": {"TILEXR_A5_NO_CREDIT": "1", "TILEXR_A5_OVERLAP_COPY": "1", "TILEXR_A5_INTERLEAVE": "4", "TILEXR_A5_SDMA_OPT": "2", "TILEXR_A5_SDMA_CHUNKS": "8", "TILEXR_A5_PRIMARY_1024": "768", "TILEXR_A5_SEND_WINDOW": "1"},
         },
@@ -475,7 +504,7 @@ def main() -> int:
             "name": "pr297_64p_zc_bal64_1g",
             "tag": "pr297-off",
             "sha": "f1532754038ca44b167349ee58a44a9fb1bd5d44",
-            "workers": [0, 1, 2, 3, 8, 9, 10, 11],
+            "topology": "64p_ab",
             "bytes": gb, "warmup": 2, "iters": 10, "sched": "0:0:0,790:790:790",
             "env": {"TILEXR_A5_ZERO_COPY": "1", "TILEXR_A5_NO_CREDIT": "1", "TILEXR_A5_OVERLAP_COPY": "0", "TILEXR_A5_SDMA_OPT": "0", "TILEXR_A5_SDMA_CHUNKS": "1", "TILEXR_A5_INTERLEAVE": "5", "TILEXR_A5_PRIMARY_1024": "768", "TILEXR_A5_SEND_WINDOW": "2"},
         },
@@ -483,7 +512,7 @@ def main() -> int:
             "name": "pr297_64p_zc_dd_1g",
             "tag": "pr297-off",
             "sha": "f1532754038ca44b167349ee58a44a9fb1bd5d44",
-            "workers": [0, 1, 2, 3, 8, 9, 10, 11],
+            "topology": "64p_ab",
             "bytes": gb, "warmup": 2, "iters": 10, "sched": "850:850:660",
             "env": {"TILEXR_A5_ZERO_COPY": "1", "TILEXR_A5_NO_CREDIT": "1", "TILEXR_A5_OVERLAP_COPY": "0", "TILEXR_A5_SDMA_OPT": "0", "TILEXR_A5_SDMA_CHUNKS": "1", "TILEXR_A5_INTERLEAVE": "4", "TILEXR_A5_PRIMARY_1024": "768", "TILEXR_A5_SEND_WINDOW": "2"},
         },
@@ -491,7 +520,7 @@ def main() -> int:
             "name": "pr297_64p_zc_bal64_prof",
             "tag": "pr297-on",
             "sha": "f1532754038ca44b167349ee58a44a9fb1bd5d44",
-            "workers": [0, 1, 2, 3, 8, 9, 10, 11],
+            "topology": "64p_ab",
             "bytes": gb, "warmup": 1, "iters": 3, "sched": "795:795:795", "prof_rounds": "1,2,3",
             "env": {"TILEXR_A5_ZERO_COPY": "1", "TILEXR_A5_NO_CREDIT": "1", "TILEXR_A5_OVERLAP_COPY": "0", "TILEXR_A5_SDMA_OPT": "0", "TILEXR_A5_SDMA_CHUNKS": "1", "TILEXR_A5_INTERLEAVE": "5", "TILEXR_A5_PRIMARY_1024": "768", "TILEXR_A5_SEND_WINDOW": "2"},
         },
