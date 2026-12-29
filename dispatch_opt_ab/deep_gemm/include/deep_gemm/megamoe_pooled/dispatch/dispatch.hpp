@@ -5259,6 +5259,16 @@ struct DeviceIO {
                 uint32_t dm_bbs = 0u;
                 uint32_t total_rows_db = 0u;
                 uint32_t ready_count_cur = 0u;
+                const bool is_fm_sq = (local_id >= 8u && sq_slot == 1u);
+#ifdef MEGAMOE_SPLIT32_E0_SO_FM_SO
+                const bool use_interleave_db = (!is_fm_sq) && (cur_e == 0u);
+#elif defined(MEGAMOE_SPLIT32_INTERLEAVE_SO_READY) || defined(MEGAMOE_SPLIT32_INTERLEAVE_SO_NOFENCE)
+                const bool use_interleave_db = true;
+#else
+                const bool use_interleave_db = false;
+#endif
+                (void)is_fm_sq;
+                (void)use_interleave_db;
 
                 // Pack ALL Data+SF+Meta WQEs of this Doorbell contiguously first, then emit ALL
                 // Ready-Tail WQEs at the Doorbell tail with a SINGLE SO(0x02) on Ready[0].
@@ -5312,13 +5322,13 @@ struct DeviceIO {
                             rg->bucket = cur_b;
                             rg->row_begin = 0u;
                             rg->rows = 0u;
-#if defined(MEGAMOE_SPLIT32_INTERLEAVE_SO_READY) || defined(MEGAMOE_SPLIT32_INTERLEAVE_SO_NOFENCE)
-                            rg->bb_begin = dm_bbs + ready_count_cur;
-                            rg->ready_bb = dm_bbs + ready_count_cur;
-#else
-                            rg->bb_begin = dm_bbs;
-                            rg->ready_bb = 0u;  // patched at Doorbell tail
-#endif
+                            if (use_interleave_db) {
+                                rg->bb_begin = dm_bbs + ready_count_cur;
+                                rg->ready_bb = dm_bbs + ready_count_cur;
+                            } else {
+                                rg->bb_begin = dm_bbs;
+                                rg->ready_bb = 0u;  // patched at Doorbell tail
+                            }
                             rg->job_begin = jobs;
                             jobs += 1u;
                             rg->job_end = jobs;
@@ -5404,11 +5414,7 @@ struct DeviceIO {
                             rg->bucket = cur_b;
                             rg->row_begin = cur_row;
                             rg->rows = n;
-#if defined(MEGAMOE_SPLIT32_INTERLEAVE_SO_READY) || defined(MEGAMOE_SPLIT32_INTERLEAVE_SO_NOFENCE)
-                            rg->bb_begin = dm_bbs + ready_count_cur;
-#else
-                            rg->bb_begin = dm_bbs;
-#endif
+                            rg->bb_begin = use_interleave_db ? (dm_bbs + ready_count_cur) : dm_bbs;
                             rg->job_begin = jobs;
                             rg->ready_flags = 0u;
                             rg->cache_idx = cidx;
@@ -5426,11 +5432,7 @@ struct DeviceIO {
                             } else {
                                 rg->ready_src_addr = ready_val_slot_addr(l, local_id, ready_seq++);
                                 rg->ready_val = pack_expert_ready_64(run.epoch, cur_row + n, is_final, base_row);
-#if defined(MEGAMOE_SPLIT32_INTERLEAVE_SO_READY) || defined(MEGAMOE_SPLIT32_INTERLEAVE_SO_NOFENCE)
-                                rg->ready_bb = dm_bbs + ready_count_cur + dm_bb;
-#else
-                                rg->ready_bb = 0u;  // patched at Doorbell tail
-#endif
+                                rg->ready_bb = use_interleave_db ? (dm_bbs + ready_count_cur + dm_bb) : 0u;
                                 jobs += range_data_jobs + 2u;  // Data [+SF] + Meta + Ready
                                 ++ready_count_cur;
                             }
@@ -5513,53 +5515,51 @@ struct DeviceIO {
                         ub_ranges[nr_cur + d].ready_flags = kReadyBaseFlag;
                     }
                 }
-#ifdef MEGAMOE_SPLIT32_INTERLEAVE_SO_NOFENCE
-                for (uint32_t k = 0u; k < nr_cur; ++k) {
-                    if (ub_ranges[k].ready_bb == kNone) continue;
-                    // Pure SO (0x02, NO FENCE) immediately after each peer's Data+SF+Meta!
-                    ub_ranges[k].ready_flags = (ub_ranges[k].rows > 0u)
-                        ? DispatchQueue::kStrongOrderFlags
-                        : DispatchQueue::kRelaxOrderFlags;
-                    if (first_ready_idx == kNone) first_ready_idx = k;
-                    last_ready_idx = k;
-                }
-                const uint32_t total_readys = d_cnt + ready_count_cur;
-#elif defined(MEGAMOE_SPLIT32_INTERLEAVE_SO_READY)
-                for (uint32_t k = 0u; k < nr_cur; ++k) {
-                    if (ub_ranges[k].ready_bb == kNone) continue;
-                    ub_ranges[k].ready_flags = (ub_ranges[k].rows > 0u) ? kReadyLeadFlag : kReadyBaseFlag;
-                    if (first_ready_idx == kNone) first_ready_idx = k;
-                    last_ready_idx = k;
-                }
-                const uint32_t total_readys = d_cnt + ready_count_cur;
+                uint32_t total_readys = 0u;
+                if (use_interleave_db) {
+                    for (uint32_t k = 0u; k < nr_cur; ++k) {
+                        if (ub_ranges[k].ready_bb == kNone) continue;
+#if defined(MEGAMOE_SPLIT32_INTERLEAVE_SO_NOFENCE) || defined(MEGAMOE_SPLIT32_E0_SO_FM_SO)
+                        ub_ranges[k].ready_flags = (ub_ranges[k].rows > 0u)
+                            ? DispatchQueue::kStrongOrderFlags
+                            : DispatchQueue::kRelaxOrderFlags;
 #else
-                for (uint32_t k = 0u; k < nr_cur; ++k) {
-                    if (ub_ranges[k].ready_bb == kNone) continue;
-                    ub_ranges[k].ready_bb = ready_bb_cursor++;
-                    ub_ranges[k].ready_flags = kReadyBaseFlag;
-                    if (first_ready_idx == kNone) first_ready_idx = k;
-                    last_ready_idx = k;
-                }
-                const uint32_t total_readys = ready_bb_cursor - dm_bbs;
+                        ub_ranges[k].ready_flags = (ub_ranges[k].rows > 0u) ? kReadyLeadFlag : kReadyBaseFlag;
 #endif
+                        if (first_ready_idx == kNone) first_ready_idx = k;
+                        last_ready_idx = k;
+                    }
+                    total_readys = d_cnt + ready_count_cur;
+                } else {
+                    for (uint32_t k = 0u; k < nr_cur; ++k) {
+                        if (ub_ranges[k].ready_bb == kNone) continue;
+                        ub_ranges[k].ready_bb = ready_bb_cursor++;
+                        ub_ranges[k].ready_flags = kReadyBaseFlag;
+                        if (first_ready_idx == kNone) first_ready_idx = k;
+                        last_ready_idx = k;
+                    }
+                    total_readys = ready_bb_cursor - dm_bbs;
+                }
                 const uint32_t bb_cur = dm_bbs + total_readys;
                 const uint32_t rem_sq_bbs = (free_bb > bb_cur) ? (free_bb - bb_cur) : 0u;
                 const bool need_so = (total_rows_db > 0u) || ((d_cnt > 0u) && deferred_has_data[sq_slot]);
-                // Mode 2 keeps CQE on every Ready Doorbell (e3b3d85); modes 0/1/3 emit CQE only at drain
-                // boundaries or SQ >50% high-water. Data-only deferred Doorbells emit 0 Ready / 0 SO / 0 CQE.
                 const bool emit_cqe = (total_readys > 0u) &&
                                       ((kSplit32OrderMode == 2u) ||
                                        (emit_final_cqe && (cur_e >= e_end)) ||
                                        (rem_sq_bbs <= (q.sq_depth() >> 1u)));
                 if (total_readys > 0u) {
-#ifndef MEGAMOE_SPLIT32_INTERLEAVE_SO_NOFENCE
-                    if (need_so) {
+                    if (!use_interleave_db && need_so) {
+#if defined(MEGAMOE_SPLIT32_E0_SO_FM_SO) || defined(MEGAMOE_SPLIT32_FM_SO_ONLY)
+                        ub_ranges[first_ready_idx].ready_flags = is_fm_sq
+                            ? DispatchQueue::kStrongOrderFlags
+                            : kReadyLeadFlag;
+#else
                         ub_ranges[first_ready_idx].ready_flags = kReadyLeadFlag;
+#endif
                         if constexpr (kSplit32OrderMode == 2u) {
                             ub_ranges[last_ready_idx].ready_flags = DispatchQueue::kOrderedCompletionFlags;
                         }
                     }
-#endif
                     if (emit_cqe) {
                         ub_ranges[last_ready_idx].ready_flags |= DispatchQueue::kCompletionFlags;
                     }
