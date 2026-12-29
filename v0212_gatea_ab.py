@@ -22,7 +22,7 @@ CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]")
 NO_WIN = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
 WORKER_A_PY = r'''
-import ctypes as ct, json, os, sys, time
+import ctypes as ct, datetime, json, os, sys, time
 from pathlib import Path
 import torch
 import torch.distributed as dist
@@ -39,11 +39,17 @@ out_dir = Path(sys.argv[8])
 
 lr = int(os.environ["LOCAL_RANK"])
 rank = int(os.environ["RANK"])
+def mark(msg):
+    if rank in (0, 8):
+        print(f"[A r{rank}] {time.strftime('%H:%M:%S')} {msg}", flush=True)
+mark("S0_ENTER")
 torch.npu.set_device(lr)
 _ctx_anchor = torch.empty(1, dtype=torch.float16, device=f"npu:{lr}")
 torch.npu.synchronize()
+mark("S1_NPU_OK")
 
-dist.init_process_group(backend="gloo", init_method=f"tcp://{master_ip}:{master_port}", rank=rank, world_size=n_ranks)
+dist.init_process_group(backend="gloo", init_method="env://", rank=rank, world_size=n_ranks, timeout=datetime.timedelta(seconds=45))
+mark("S2_GLOO_OK")
 
 def used_mib():
     fb, tb = torch.npu.mem_get_info()
@@ -94,10 +100,12 @@ dist.broadcast_object_list(obj, src=0)
 ct.memmove(uid.internal, obj[0], 128)
 
 comm = ct.c_void_p(0)
+mark(f"S2b_INIT_COMM port={uid_port}")
 rc_init = lib_comm.TxrLinkCommInit(uid, n_ranks, rank, ct.byref(comm))
 qp = ct.c_uint32(0)
 if rc_init == 0:
     lib_comm.TileXRUDMAGetQpCount(comm, ct.byref(qp))
+mark(f"S3_COMM_RC={rc_init} qp={qp.value}")
 if rc_init != 0:
     rec = {"rank": rank, "rc_init": rc_init, "qp": int(qp.value)}
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -172,7 +180,7 @@ if rc_w != 0 or rc_chk_w != 0 or rc_run != 0 or rc_chk != 0 or rc_d != 0:
 '''
 
 WORKER_B_PY = r'''
-import json, os, sys, time
+import datetime, json, os, sys, time
 from pathlib import Path
 import torch
 import torch.distributed as dist
@@ -190,12 +198,18 @@ out_dir = Path(sys.argv[7])
 
 lr = int(os.environ["LOCAL_RANK"])
 rank = int(os.environ["RANK"])
+def mark(msg):
+    if rank in (0, 8):
+        print(f"[B r{rank}] {time.strftime('%H:%M:%S')} {msg}", flush=True)
+mark("S0_ENTER")
 torch.npu.set_device(lr)
 _ctx_anchor = torch.empty(1, dtype=torch.float16, device=f"npu:{lr}")
 torch.npu.synchronize()
 stream_ptr = torch.npu.current_stream().npu_stream
+mark("S1_NPU_OK")
 
-dist.init_process_group(backend="gloo", init_method=f"tcp://{master_ip}:{master_port}", rank=rank, world_size=n_ranks)
+dist.init_process_group(backend="gloo", init_method="env://", rank=rank, world_size=n_ranks, timeout=datetime.timedelta(seconds=45))
+mark("S2_GLOO_OK")
 
 def used_mib():
     fb, tb = torch.npu.mem_get_info()
@@ -213,6 +227,7 @@ bk = CtypesLinkBackend()
 rc_init = 0
 try:
     t_i0 = time.perf_counter_ns()
+    mark(f"S2b_INIT_PRIME ep={ep_port}")
     bk.init_and_prime(
         plan, [layer],
         stream_ptr=stream_ptr,
@@ -221,6 +236,7 @@ try:
         endpoint=f"{master_ip}:{ep_port}",
     )
     init_ms = (time.perf_counter_ns() - t_i0) / 1e6
+    mark(f"S3_PRIME_OK {init_ms:.1f}ms")
 except Exception as exc:
     rc_init = -1
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -404,7 +420,27 @@ def _free_port(start):
                 continue
     raise RuntimeError("no free port")
 
-def _run_group(ips, my_ip, py_bin, ascend_exp, lt, log_dir: Path, script_name: str, script_body: str, args_list, extra_exports, timeout_s=260):
+def _kill_own_tag(ips, my_ip, tag):
+    code = (
+        "import os, signal, time\nme=os.getpid(); hit=[]\n"
+        "for pid in os.listdir('/proc'):\n"
+        "  if not pid.isdigit() or int(pid)==me: continue\n"
+        "  try: c=open(f'/proc/{pid}/cmdline','rb').read().replace(b'\\x00',b' ').decode('utf-8','replace')\n"
+        "  except OSError: continue\n"
+        f"  if {tag!r} in c: hit.append(int(pid))\n"
+        "for p in hit:\n  try: os.kill(p, signal.SIGTERM)\n  except OSError: pass\n"
+        "if hit:\n  time.sleep(1.5)\n  for p in hit:\n    try: os.kill(p, signal.SIGKILL)\n    except OSError: pass\n"
+    )
+    def one(ip):
+        av = ["python3", "-B", "-"] if ip == my_ip else _ssh(ip, "python3 -B -")
+        try:
+            subprocess.run(av, input=code, capture_output=True, text=True, timeout=20)
+        except Exception:
+            pass
+    with concurrent.futures.ThreadPoolExecutor(max_workers=len(ips)) as ex:
+        list(ex.map(one, ips))
+
+def _run_group(ips, my_ip, py_bin, ascend_exp, lt, log_dir: Path, script_name: str, script_body: str, args_list, extra_exports, timeout_s=150):
     nn = len(ips)
     mp = _free_port(32100)
     abort_evt = threading.Event()
@@ -461,16 +497,19 @@ def _run_group(ips, my_ip, py_bin, ascend_exp, lt, log_dir: Path, script_name: s
     t0 = time.monotonic()
     with concurrent.futures.ThreadPoolExecutor(max_workers=nn) as ex:
         rcs = dict(ex.map(launch, list(enumerate(ips))))
+    if not all(v == 0 for v in rcs.values()):
+        _kill_own_tag(ips, my_ip, script_name)
     return rcs, round(time.monotonic() - t0, 2)
 
 def _log_tails(log_dir: Path):
-    for name in ("node0.log", "node1.log", "node4.log"):
+    res = {}
+    for name in ("node0.log", "node1.log"):
         p = log_dir / name
         if p.is_file():
             ls = p.read_text(encoding="utf-8", errors="replace").splitlines()
             if ls:
-                return {name: [l.strip()[:200] for l in ls[-10:]]}
-    return {}
+                res[name] = [l.strip()[:200] for l in (ls[:6] + ["..."] + ls[-10:] if len(ls) > 16 else ls)]
+    return res
 
 def main():
     rcfg = json.loads(sys.argv[1])
@@ -573,7 +612,7 @@ def main():
             "export TILEXR_A5_NO_CREDIT=1",
             f"export TILEXR_A5_INTERLEAVE={interleave}",
         ]
-        a_rcs, a_wall = _run_group(ips, my_ip, py_bin, aexp, lt, sdir / "logs_a", f"gatea_a_{n_ranks}", WORKER_A_PY, [n_ranks, ips[0], _free_port(32300 + n_ranks), uid_port, stage_lib, warm_n, steady_n, odir], ga_env, timeout_s=280)
+        a_rcs, a_wall = _run_group(ips, my_ip, py_bin, aexp, lt, sdir / "logs_a", f"gatea_a_{n_ranks}", WORKER_A_PY, [n_ranks, ips[0], _free_port(32300 + n_ranks), uid_port, stage_lib, warm_n, steady_n, odir], ga_env, timeout_s=150)
         a_recs = [json.loads((odir / f"a_r{r}.json").read_text(encoding="utf-8")) for r in range(n_ranks) if (odir / f"a_r{r}.json").is_file()]
         a_ok = all(v == 0 for v in a_rcs.values()) and len(a_recs) == n_ranks and all(x.get("rc_init") == 0 and x.get("rc_w") == 0 and x.get("rc_chk_w") == 0 and x.get("rc_run") == 0 and x.get("rc_chk") == 0 and x.get("rc_destroy") == 0 for x in a_recs)
         a_sum = {"rcs": a_rcs, "wall_s": a_wall, "n_recs": len(a_recs), "ok": a_ok}
@@ -601,7 +640,7 @@ def main():
         s_res["group_a_orig297"] = a_sum
 
         # Group B: v0.2.12 probe kernel (zero TILEXR_A5_* env!)
-        b_rcs, b_wall = _run_group(ips, my_ip, py_bin, aexp, lt, sdir / "logs_b", f"gatea_b_{n_ranks}", WORKER_B_PY, [n_ranks, ips[0], _free_port(32600 + n_ranks), ep_port, warm_n, steady_n, odir], [], timeout_s=280)
+        b_rcs, b_wall = _run_group(ips, my_ip, py_bin, aexp, lt, sdir / "logs_b", f"gatea_b_{n_ranks}", WORKER_B_PY, [n_ranks, ips[0], _free_port(32600 + n_ranks), ep_port, warm_n, steady_n, odir], [], timeout_s=150)
         b_recs = [json.loads((odir / f"b_r{r}.json").read_text(encoding="utf-8")) for r in range(n_ranks) if (odir / f"b_r{r}.json").is_file()]
         b_ok = all(v == 0 for v in b_rcs.values()) and len(b_recs) == n_ranks and all(x.get("rc_init") == 0 and x.get("rc_w") == 0 and x.get("rc_run") == 0 for x in b_recs)
         b_sum = {"rcs": b_rcs, "wall_s": b_wall, "n_recs": len(b_recs), "ok": b_ok}
