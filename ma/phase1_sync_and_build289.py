@@ -70,6 +70,7 @@ CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 
 REMOTE_BUILD_SH = r"""set -euo pipefail
 source /usr/local/Ascend/cann-9.2.2/set_env.sh
+export TILEXR_SOC_NAME=ascend950
 export ASCEND_HOME_PATH=/usr/local/Ascend/cann-9.2.2
 export ASCEND_DRIVER_PATH="${ASCEND_DRIVER_PATH:-/usr/local/Ascend/driver}"
 if [ ! -r "${ASCEND_DRIVER_PATH}/kernel/inc" ] && [ -d "${ASCEND_HOME_PATH}/aarch64-linux/include/driver" ]; then
@@ -83,11 +84,13 @@ if [ ! -r "${ASCEND_DRIVER_PATH}/kernel/inc" ] && [ -d "${ASCEND_HOME_PATH}/aarc
 fi
 cmake -S "${SRC_DIR}" -B "${BDIR}" -GNinja -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_INSTALL_PREFIX="${STAGE_INSTALL}" -DCMAKE_INSTALL_LIBDIR=lib \
+  -DTILEXR_DIAGNOSTICS_SOC_TYPE=ascend950 \
+  -DTILEXR_COLLECTIVES_SOC_TYPE=ascend950 \
   -DTILEXR_BUILD_COLLECTIVES=ON -DTILEXR_BUILD_TESTS=ON \
   -DTILEXR_BUILD_UNITEST=OFF -DTILEXR_BUILD_EP=OFF -DBUILD_TESTING=OFF \
   -DTILEXR_COLLECTIVES_ENABLE_PROFILING="${PROF_FLAG}" \
   -DASCEND_HOME_PATH="${ASCEND_HOME_PATH}" -DASCEND_DRIVER_PATH="${ASCEND_DRIVER_PATH}"
-cmake --build "${BDIR}" --target tile-comm tilexr-collectives tilexr_collective_perf test_tilexr_collectives_correctness -j 64
+cmake --build "${BDIR}" -j 64
 cmake --install "${BDIR}"
 mkdir -p "${STAGE_INSTALL}/bin"
 for bin_name in tilexr_collective_perf test_tilexr_collectives_correctness; do
