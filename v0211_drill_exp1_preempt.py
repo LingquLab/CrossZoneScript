@@ -80,14 +80,12 @@ dist.init_process_group(
     rank=rank,
     world_size=world_size,
 )
+# Separate pure-CPU gloo group so IDLE polling makes ZERO NPU/HCCL calls!
+ctl_pg = dist.new_group(backend="gloo")
 n_elems = (buf_mb * 1024 * 1024) // 2
 tx = torch.ones(n_elems, dtype=torch.float16, device=f"npu:{local_rank}")
 rx = torch.empty_like(tx)
-for _ in range(2):
-    ops = [dist.P2POp(dist.isend, tx, peer), dist.P2POp(dist.irecv, rx, peer)]
-    for w in dist.batch_isend_irecv(ops):
-        w.wait()
-torch.npu.synchronize()
+# Wait briefly so PanGu doesn't collide during startup; warmup only after RUN is signaled!
 free_b, total_b = torch.npu.mem_get_info()
 used_mib = round((total_b - free_b) / (1024 * 1024), 1)
 alloc_mib = round(torch.npu.memory_allocated() / (1024 * 1024), 1)
@@ -103,9 +101,9 @@ def poll_mode(cur_mode):
                     cur_mode = data
         except Exception:
             pass
-    t = torch.tensor([{"IDLE": 0, "RUN": 1, "STOP": 2}[cur_mode]], dtype=torch.int32, device=f"npu:{local_rank}")
-    dist.broadcast(t, src=0)
-    return {0: "IDLE", 1: "RUN", 2: "STOP"}[int(t.item())]
+    obj = [cur_mode]
+    dist.broadcast_object_list(obj, src=0, group=ctl_pg)
+    return obj[0]
 
 deadline = time.monotonic() + dur_s
 mode = "IDLE"
@@ -484,7 +482,7 @@ def main():
             "trap 'kill -TERM $(jobs -p) 2>/dev/null || true; sleep 0.5; kill -KILL $(jobs -p) 2>/dev/null || true' EXIT TERM INT",
             f"mkdir -p {shlex.quote(lt)}",
             "source /usr/local/Ascend/cann-9.2.2/set_env.sh >/dev/null 2>&1 || source /usr/local/Ascend/ascend-toolkit/set_env.sh >/dev/null 2>&1 || true",
-            *aexp, "export HCCL_WHITELIST_DISABLE=1", "export HCCL_SOCKET_IFNAME=eth0", "export HCCL_BUFFSIZE=64",
+            *aexp, "export HCCL_WHITELIST_DISABLE=1", "export HCCL_SOCKET_IFNAME=eth0", "export GLOO_SOCKET_IFNAME=eth0", "export HCCL_BUFFSIZE=64", "export HCCL_IF_BASE_PORT=48000",
             f"export ASCEND_PROCESS_LOG_PATH={shlex.quote(lt + '/plog_hog_e1')}",
             f"export PYTHONPYCACHEPREFIX={shlex.quote(lt + '/pyc_hog_e1')}",
             f"cat <<'EOF_TXR_H' > {shlex.quote(sc)}", HOG_PY, "EOF_TXR_H",
