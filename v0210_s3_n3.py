@@ -97,7 +97,7 @@ def _install_verify(worker_ips, py_bin, whl_path: str):
         "import json, subprocess, sys\n"
         f"r=subprocess.run([{py_bin!r},'-m','pip','install','--no-deps','--force-reinstall',{whl_path!r}],capture_output=True,text=True,timeout=120)\n"
         "if r.returncode!=0: print('BI'); print(json.dumps({'ok':False,'err':(r.stderr or '')[-180:]})); print('EI'); sys.exit(0)\n"
-        f"c=subprocess.run([{py_bin!r},'-B','-c','import json,importlib.metadata as md,tilexr_straggler; from pathlib import Path; p=Path(tilexr_straggler.__file__).parent/\"lib/libtile-comm.so\"; print(json.dumps({{\"ver\":md.version(\"tilexr-straggler\"),\"lc_size\":p.stat().st_size}}))'],capture_output=True,text=True,timeout=20)\n"
+        f"c=subprocess.run([{py_bin!r},'-B','-c','import json,importlib.metadata as md,tilexr_straggler; from tilexr_straggler._libs import probe_lib_path; from pathlib import Path; p=Path(tilexr_straggler.__file__).parent/\"lib/libtile-comm.so\"; print(json.dumps({{\"ver\":md.version(\"tilexr-straggler\"),\"lc_size\":p.stat().st_size,\"plib\":str(probe_lib_path())}}))'],capture_output=True,text=True,timeout=20)\n"
         "d=json.loads(c.stdout.strip().splitlines()[-1]) if c.returncode==0 else {'err':c.stderr[-140:]}\n"
         "print('BI'); print(json.dumps({'ok':(c.returncode==0),'host':__import__('os').uname().nodename.split('.')[0],**d})); print('EI')\n"
     )
@@ -356,8 +356,9 @@ def main():
         print("BN3"); print(json.dumps({"aborted": "install_verify_fail", "w_inst": w_inst, "expected_lc_size": exp_lc})); print("EN3"); return
     rt_sub = base_dir / "jobstart_hccl_sub.json"
     _slice_rt(idxs, rt_sub)
-    p = subprocess.run(["tilexr-straggler", "probe-lib"], capture_output=True, text=True, timeout=15)
-    plib = (p.stdout or "").strip()
+    plib = str(w_inst["0"].get("plib") or "").strip()
+    if not plib or not plib.endswith("libtilexr_hccl_probe.so"):
+        print("BN3"); print(json.dumps({"aborted": "probe_lib_missing", "plib": plib, "w_inst": w_inst})); print("EN3"); return
 
     a1 = _run_round(cfg, "A1_base", False, 60, 10, _pick_free_port(31120), base_dir, rt_sub, worker_ips, plib)
     c1 = _run_round(cfg, "C_v0210_default", True, 60, 10, _pick_free_port(31150), base_dir, rt_sub, worker_ips, plib)

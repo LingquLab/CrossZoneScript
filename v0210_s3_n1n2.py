@@ -174,7 +174,7 @@ def _install_verify(worker_ips, py_bin, whl_path: str):
         "import json, subprocess, sys\n"
         f"r=subprocess.run([{py_bin!r},'-m','pip','install','--no-deps','--force-reinstall',{whl_path!r}],capture_output=True,text=True,timeout=120)\n"
         "if r.returncode!=0: print('BI'); print(json.dumps({'ok':False,'err':(r.stderr or '')[-180:]})); print('EI'); sys.exit(0)\n"
-        f"c=subprocess.run([{py_bin!r},'-B','-c','import json,importlib.metadata as md,tilexr_straggler; from pathlib import Path; p=Path(tilexr_straggler.__file__).parent/\"lib/libtile-comm.so\"; print(json.dumps({{\"ver\":md.version(\"tilexr-straggler\"),\"lc_size\":p.stat().st_size}}))'],capture_output=True,text=True,timeout=20)\n"
+        f"c=subprocess.run([{py_bin!r},'-B','-c','import json,importlib.metadata as md,tilexr_straggler; from tilexr_straggler._libs import probe_lib_path; from pathlib import Path; p=Path(tilexr_straggler.__file__).parent/\"lib/libtile-comm.so\"; print(json.dumps({{\"ver\":md.version(\"tilexr-straggler\"),\"lc_size\":p.stat().st_size,\"plib\":str(probe_lib_path())}}))'],capture_output=True,text=True,timeout=20)\n"
         "d=json.loads(c.stdout.strip().splitlines()[-1]) if c.returncode==0 else {'err':c.stderr[-140:]}\n"
         "print('BI'); print(json.dumps({'ok':(c.returncode==0),'host':__import__('os').uname().nodename.split('.')[0],**d})); print('EI')\n"
     )
@@ -188,6 +188,14 @@ def _install_verify(worker_ips, py_bin, whl_path: str):
         return str(idx), {"ok": False, "rc": r.returncode}
     with concurrent.futures.ThreadPoolExecutor(max_workers=len(worker_ips)) as ex:
         return dict(ex.map(one, list(enumerate(worker_ips))))
+
+
+def _run_cli(host_ip, py_bin, cli_args, timeout=180):
+    py_dir = str(Path(py_bin).parent)
+    cmd = f"export PATH={shlex.quote(py_dir)}:$PATH; tilexr-straggler " + " ".join(shlex.quote(str(a)) for a in cli_args)
+    if host_ip == _local_eth0_ip():
+        return _run(["bash", "-c", cmd], timeout=timeout)
+    return _run(_ssh_argv(host_ip, cmd), timeout=timeout)
 
 
 def _pick_free_port(start_port):
@@ -252,7 +260,7 @@ def _root_scatter_check(cap_dir: Path):
     return {"cap_exists": True, "root_batch0_count": len(b0), "root_rank_clock_count": len(rc), "sample_b0": b0[:3], "sample_rc": rc[:3]}
 
 
-def _analyze_seg(seg_dir: Path, run_pf=True):
+def _analyze_seg(seg_dir: Path, cli_ip: str, py_bin: str, run_pf=True):
     sj = json.loads((seg_dir / "segment.json").read_text(encoding="utf-8"))
     tars = sorted(seg_dir.glob("host_*.tar"))
     sums = sorted(seg_dir.glob("host_*.node_summary.json"))
@@ -301,12 +309,12 @@ def _analyze_seg(seg_dir: Path, run_pf=True):
         sum_schemas.add(so.get("schema"))
         sum_lanes.append(len(so.get("lanes") or []))
         sum_top.append(len(so.get("top_slowest") or []))
-    rc_an, out_an, _ = _run(["tilexr-straggler", "analyze-hccl", "--minimum-ns", "1000000", "--marker-noise-ns", "10000", str(seg_dir)], timeout=180)
+    rc_an, out_an, _ = _run_cli(cli_ip, py_bin, ["analyze-hccl", "--minimum-ns", "1000000", "--marker-noise-ns", "10000", str(seg_dir)], timeout=180)
     m = re.search(r'"status"\s*:\s*"([^"]+)"', out_an)
     pf = None
     if run_pf:
         pf_p = seg_dir.parent / f"{seg_dir.name}.perfetto.json"
-        rc_pf, _, _ = _run(["tilexr-straggler", "export-perfetto", str(seg_dir), "--output", str(pf_p)], timeout=180)
+        rc_pf, _, _ = _run_cli(cli_ip, py_bin, ["export-perfetto", str(seg_dir), "--output", str(pf_p)], timeout=180)
         valid, sz, ev = False, 0, 0
         if rc_pf == 0 and pf_p.is_file():
             sz = pf_p.stat().st_size
@@ -449,7 +457,7 @@ def _run_pangu(cfg, tag, iters, extra_env, wrapper_src, trig_fn, port, base_dir:
         time.sleep(2.0)
         sdirs = _find_segments(cap_dir)
         for i, sd in enumerate(sdirs):
-            segs.append(_analyze_seg(sd, run_pf=(pf_mode == "all" or (pf_mode == "first" and i == 0))))
+            segs.append(_analyze_seg(sd, worker_ips[0], cfg["python_bin"], run_pf=(pf_mode == "all" or (pf_mode == "first" and i == 0))))
     scatter = _root_scatter_check(cap_dir)
     wrap_meta = json.loads((meta_dir / "wrapper_r0.json").read_text(encoding="utf-8")) if (meta_dir / "wrapper_r0.json").is_file() else None
     n0_err = [l.strip()[:180] for l in (log_dir / "node0.log").read_text(encoding="utf-8", errors="replace").splitlines() if any(k in l for k in ("Traceback", "ValueError:", "RuntimeError:"))][-4:] if (log_dir / "node0.log").is_file() else []
@@ -491,8 +499,10 @@ def main():
 
     rt_sub = base_dir / "jobstart_hccl_sub.json"
     _slice_rt(idxs, rt_sub)
-    _, plib, _ = _run(["tilexr-straggler", "probe-lib"], timeout=15)
-    plib = plib.strip()
+    cfg["python_bin"] = rcfg["python_bin"]
+    plib = str(w_inst["0"].get("plib") or "").strip()
+    if not plib or not plib.endswith("libtilexr_hccl_probe.so"):
+        print("BN12"); print(json.dumps({"aborted": "probe_lib_missing", "plib": plib, "w_inst": w_inst})); print("EN12"); return
 
     # Case N1: 0 external config + 8 deliberately injected legacy & residual C++ env vars
     n1_env = {
