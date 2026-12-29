@@ -166,6 +166,7 @@ for so_p in sorted(lib_dir.glob("*.so")):
         st_tc = run_sh(f"strings {str(so_p)!r}", t=20).stdout
         info["has_str_RDMA_selected"] = ("RDMA selected" in st_tc)
         info["has_str_Auto_discovered_RDMA"] = ("Auto-discovered RDMA NIC" in st_tc)
+        info["nm_TxrLinkBatchCommInit"] = bool(re.search(r"\bTxrLinkBatchCommInit\b", nm_r))
         info["nm_TxrLinkCommInit"] = bool(re.search(r"\bTxrLinkCommInit\b", nm_r))
     elif so_p.name == "libtilexr-diagnostics.so":
         info["nm_TileXRModelUpdateGlobal"] = ("TileXRModelUpdateGlobal" in nm_r)
@@ -179,6 +180,8 @@ for so_p in sorted(lib_dir.glob("*.so")):
         info["has_str_FORMAT"] = ("TILEXR_HCCL_PROBE_FORMAT" in st_pr)
     elif so_p.name == "libtilexr-link.so":
         info["link_syms"] = {s: bool(re.search(rf"\b{s}\b", nm_r)) for s in req_link_syms}
+        info["txr_link_all_syms"] = sorted(set(re.findall(r"\bTxrLink[A-Za-z0-9_]*\b", nm_r)))
+        info["txr_link_test_syms"] = [s for s in info["txr_link_all_syms"] if s.startswith("TxrLinkTest")]
     so_audit[so_p.name] = info
 
 dl_py = (
@@ -290,7 +293,7 @@ for script_name in ("test_hccl_probe_analysis.py", "test_perfetto_export.py", "t
     }
 out["step2"] = step2
 
-# Step 2b: real aarch64 CtypesLinkBackend ABI smoke (bad_abi=0, bad_sz=80, 128P 16-layer legal struct)
+# Step 2b: real aarch64 CtypesLinkBackend ABI smoke (init_flags=32 on 8P 4-layer & 128P 16-layer -> 2, 32|16 -> 1)
 abi_code = r'''
 import ctypes as ct, json
 from tilexr_straggler.link_check import CtypesLinkBackend, TxrLinkInitOptions, TXR_LINK_ABI_VERSION, _encode_layers
@@ -298,25 +301,35 @@ from tilexr_straggler.link_topology import build_link_plan
 
 bk = CtypesLinkBackend()
 lib = bk._bind()
-rows = [{"rank": r, "device": r % 8, "host": f"s{r//8}", "chassis": f"c{r//64}", "pod": "sp0"} for r in range(128)]
-plan = build_link_plan(rows, 0, profile="full7", include_round_robin_16p=True)
-c_globals = (ct.c_int32 * len(plan.domain_global_ranks))(*plan.domain_global_ranks)
-c_specs, n_specs, c_peers, n_peers = _encode_layers(plan.all_prime_layers)
-handle = ct.c_void_p(0)
 
-opts_ok = TxrLinkInitOptions(ct.sizeof(TxrLinkInitOptions), 0, 1 << 30, ct.c_void_p(0), -1, 0, None, (ct.c_uint64 * 4)(0,0,0,0))
-rc_bad_abi = lib.TxrLinkInitAndPrime(0, 0, 128, c_globals, c_specs, n_specs, c_peers, n_peers, ct.byref(opts_ok), ct.byref(handle))
+rows8 = [{"rank": r, "device": r, "host": "s0", "chassis": "c0", "pod": "sp0"} for r in range(8)]
+plan8 = build_link_plan(rows8, 0, profile="full7")
+g8 = (ct.c_int32 * len(plan8.domain_global_ranks))(*plan8.domain_global_ranks)
+sp8, nsp8, pr8, npr8 = _encode_layers(plan8.all_prime_layers)
+h8 = ct.c_void_p(0)
+opts8 = TxrLinkInitOptions(ct.sizeof(TxrLinkInitOptions), 32, 1 << 30, ct.c_void_p(0), -1, 0, None, (ct.c_uint64 * 4)(0,0,0,0))
+rc_c8 = lib.TxrLinkInitAndPrime(TXR_LINK_ABI_VERSION, 0, 8, g8, sp8, nsp8, pr8, npr8, ct.byref(opts8), ct.byref(h8))
 
-opts_bad = TxrLinkInitOptions(80, 0, 1 << 30, ct.c_void_p(0), -1, 0, None, (ct.c_uint64 * 4)(0,0,0,0))
-rc_bad_sz = lib.TxrLinkInitAndPrime(TXR_LINK_ABI_VERSION, 0, 128, c_globals, c_specs, n_specs, c_peers, n_peers, ct.byref(opts_bad), ct.byref(handle))
-
-rc_legal = lib.TxrLinkInitAndPrime(TXR_LINK_ABI_VERSION, 0, 128, c_globals, c_specs, n_specs, c_peers, n_peers, ct.byref(opts_ok), ct.byref(handle))
+rows128 = [{"rank": r, "device": r % 8, "host": f"s{r//8}", "chassis": f"c{r//64}", "pod": "sp0"} for r in range(128)]
+plan128 = build_link_plan(rows128, 0, profile="full7", include_round_robin_16p=True)
+g128 = (ct.c_int32 * len(plan128.domain_global_ranks))(*plan128.domain_global_ranks)
+sp128, nsp128, pr128, npr128 = _encode_layers(plan128.all_prime_layers)
+h128 = ct.c_void_p(0)
+opts_c = TxrLinkInitOptions(ct.sizeof(TxrLinkInitOptions), 32, 1 << 30, ct.c_void_p(0), -1, 0, None, (ct.c_uint64 * 4)(0,0,0,0))
+opts_cb = TxrLinkInitOptions(ct.sizeof(TxrLinkInitOptions), 32 | 16, 1 << 30, ct.c_void_p(0), -1, 0, None, (ct.c_uint64 * 4)(0,0,0,0))
+opts_sz = TxrLinkInitOptions(80, 32, 1 << 30, ct.c_void_p(0), -1, 0, None, (ct.c_uint64 * 4)(0,0,0,0))
+rc_bad_abi = lib.TxrLinkInitAndPrime(0, 0, 128, g128, sp128, nsp128, pr128, npr128, ct.byref(opts_c), ct.byref(h128))
+rc_bad_sz = lib.TxrLinkInitAndPrime(TXR_LINK_ABI_VERSION, 0, 128, g128, sp128, nsp128, pr128, npr128, ct.byref(opts_sz), ct.byref(h128))
+rc_cb = lib.TxrLinkInitAndPrime(TXR_LINK_ABI_VERSION, 0, 128, g128, sp128, nsp128, pr128, npr128, ct.byref(opts_cb), ct.byref(h128))
+rc_c128 = lib.TxrLinkInitAndPrime(TXR_LINK_ABI_VERSION, 0, 128, g128, sp128, nsp128, pr128, npr128, ct.byref(opts_c), ct.byref(h128))
 print(json.dumps({
     "abi_version": TXR_LINK_ABI_VERSION,
     "opts_size": ct.sizeof(TxrLinkInitOptions),
-    "n_specs": n_specs, "n_peers": n_peers,
-    "rc_bad_abi": rc_bad_abi, "rc_bad_sz": rc_bad_sz, "rc_legal_128p": rc_legal,
-    "handle_after": int(handle.value or 0),
+    "n_specs_8p": nsp8, "n_specs_128p": nsp128, "n_peers_128p": npr128,
+    "rc_bad_abi": rc_bad_abi, "rc_bad_sz": rc_bad_sz,
+    "rc_compact_plus_schemeb": rc_cb,
+    "rc_compact_8p": rc_c8, "rc_compact_128p": rc_c128,
+    "handle_after": int(h128.value or 0) or int(h8.value or 0),
 }))
 '''
 ra = subprocess.run([py_exe, "-B", "-c", abi_code], cwd=str(src), env=env_p, capture_output=True, text=True, timeout=30)
