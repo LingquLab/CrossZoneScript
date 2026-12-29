@@ -309,58 +309,13 @@ run_ep64_l2pmu() {
 #   k_r2_16   = 2113638659 (2-slot + 16-AIV clean + HalfA + AutoL2)
 #   k_r2_16_kz= 2113638663 (k_r2_16 | 4 = AutoL2KeepZ Z=FV)
 
-run_ep64_clean "S700_F6_Rot8"       0 234607075  1 "--w-rotate 8"
-run_ep64_clean "S700_F6_Rot8_HA"    1 1039913443 1 "--w-rotate 8 --w-read-grain 2"
-run_ep64_clean "S700_F6_16_sbsr"    2 1039896835 1 "--w-rotate 0 --w-sbsr 1"
-run_ep64_clean "S700_F6_16_sb2K"    3 1039896835 1 "--w-rotate 0 --w-sbsr 1 --w-read-grain 2"
-run_ep64_clean "S700_F6_16_sb1K"    4 1039896835 1 "--w-rotate 0 --w-sbsr 1 --w-read-grain 3"
-run_ep64_clean "S700_R3_Rot8_Fix"   5 3187397091 1 "--w-rotate 8"
-run_ep64_clean "S700_R2_16_sbsr"    6 2113638659 1 "--w-rotate 0 --w-sbsr 1"
-run_ep64_clean "S700_R2_16_sb2K"    7 2113638659 1 "--w-rotate 0 --w-sbsr 1 --w-read-grain 2"
+run_ep64_clean "F6_sb1K_Base"      0 1039896835 0 "--w-rotate 0 --w-sbsr 1 --w-read-grain 3 --tail-sh2 0"
+run_ep64_clean "F6_sb1K_TSh1"      1 1039896835 1 "--w-rotate 0 --w-sbsr 1 --w-read-grain 3 --tail-sh2 1"
+run_ep64_clean "F6_sb1K_TSh2"      2 1039896835 1 "--w-rotate 0 --w-sbsr 1 --w-read-grain 3 --tail-sh2 2"
+run_ep64_clean "F6_e1sb1K_TSh2"    3 1039896835 1 "--w-rotate 0 --w-sbsr 1 --w-read-grain 3 --w-throttle-e1 1 --tail-sh2 2"
+run_ep64_clean "F6_e1sb1K_TSh2_KZ" 4 1039896839 1 "--w-rotate 0 --w-sbsr 1 --w-read-grain 3 --w-throttle-e1 1 --tail-sh2 2"
+run_ep64_clean "F6_e1sb2K_TSh2"    5 1039896835 1 "--w-rotate 0 --w-sbsr 1 --w-read-grain 2 --w-throttle-e1 1 --tail-sh2 2"
 
-echo ""
-echo "===PMU_L2_START==="
-run_ep64_l2pmu "S700_F6_16_sb1K" 10 1039896835 "--w-rotate 0 --w-sbsr 1 --w-read-grain 3" "--w-rotate 0 --w-sbsr 1 --w-read-grain 3"
-run_ep64_l2pmu "S700_F6_16_sb2K" 11 1039896835 "--w-rotate 0 --w-sbsr 1 --w-read-grain 2" "--w-rotate 0 --w-sbsr 1 --w-read-grain 2"
-run_ep64_l2pmu "S700_R2_16_sb2K" 12 2113638659 "--w-rotate 0 --w-sbsr 1 --w-read-grain 2" "--w-rotate 0 --w-sbsr 1 --w-read-grain 2"
-
-python3 - "$LOG_ROOT" <<'PYEOF'
-import csv, glob, os, sys
-root = sys.argv[1]
-labels = ["S700_F6_16_sb1K", "S700_F6_16_sb2K", "S700_R2_16_sb2K"]
-print("=== PMU L2Cache Rank 0 (mean of last 3 measured iters) ===")
-for lb in labels:
-    fs = sorted(glob.glob(os.path.join(root, f"pmu_{lb}_L2", "**", "op_summary_*.csv"), recursive=True))
-    if not fs:
-        print(f"  {lb:<16s} | NO_CSV"); continue
-    rows = [r for r in csv.DictReader(open(fs[-1])) if "megamoe_pooled_full5" in r.get("Op Name", "")]
-    sl = rows[-3:] if len(rows) >= 3 else rows
-    if not sl:
-        print(f"  {lb:<16s} | NO_ROWS"); continue
-    def avg(*ks):
-        vs = []
-        for r in sl:
-            for k in ks:
-                if k in r and r[k] not in ("", "N/A", "NA", None):
-                    try: vs.append(float(r[k])); break
-                    except ValueError: pass
-        return sum(vs) / len(vs) if vs else 0.0
-    dur = avg("Task Duration(us)")
-    rh = avg("aic_read_local_l2_hit", "aic_l2_cache_read_hit", "l2_cache_read_hit")
-    rm = avg("aic_read_local_l2_miss", "aic_l2_cache_read_miss")
-    rv = avg("aic_read_local_l2_victim", "aic_l2_cache_read_victim", "l2_cache_read_victim")
-    wv = avg("aic_write_local_l2_victim", "aic_l2_cache_write_victim", "l2_cache_write_victim")
-    ah = avg("aic_l2_cache_hit_rate", "l2_cache_hit_rate")
-    if ah == 0.0 and rh + rm + rv > 0: ah = 100.0 * rh / (rh + rm + rv)
-    vrh = avg("aiv_read_local_l2_hit", "aiv_l2_cache_read_hit")
-    vrm = avg("aiv_read_local_l2_miss"); vrv = avg("aiv_read_local_l2_victim")
-    vwh = avg("aiv_write_local_l2_hit", "aiv_l2_cache_write_hit")
-    vwm = avg("aiv_write_local_l2_miss"); vwv = avg("aiv_write_local_l2_victim", "aiv_l2_cache_write_victim")
-    vh = avg("aiv_l2_cache_hit_rate")
-    if vh == 0.0 and vrh + vrm + vrv + vwh + vwm + vwv > 0:
-        vh = 100.0 * (vrh + vwh) / (vrh + vrm + vrv + vwh + vwm + vwv)
-    print(f"  {lb:<16s} | dur={dur:6.2f} | AIC_Hit={ah:6.2f}% RHit={rh/1e6:5.2f}M RVic={rv/1e6:5.2f}M WVic={wv/1e3:5.1f}K | AIV_Hit={vh:6.2f}% RHit={vrh/1e3:5.1f}K WVic={vwv/1e3:5.1f}K")
-PYEOF
 echo "===ALL_DONE==="
 """
 
