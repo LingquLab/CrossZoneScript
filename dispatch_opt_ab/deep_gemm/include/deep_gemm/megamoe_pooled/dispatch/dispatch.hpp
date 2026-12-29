@@ -5312,7 +5312,7 @@ struct DeviceIO {
                             rg->bucket = cur_b;
                             rg->row_begin = 0u;
                             rg->rows = 0u;
-#ifdef MEGAMOE_SPLIT32_INTERLEAVE_SO_READY
+#if defined(MEGAMOE_SPLIT32_INTERLEAVE_SO_READY) || defined(MEGAMOE_SPLIT32_INTERLEAVE_SO_NOFENCE)
                             rg->bb_begin = dm_bbs + ready_count_cur;
                             rg->ready_bb = dm_bbs + ready_count_cur;
 #else
@@ -5404,7 +5404,7 @@ struct DeviceIO {
                             rg->bucket = cur_b;
                             rg->row_begin = cur_row;
                             rg->rows = n;
-#ifdef MEGAMOE_SPLIT32_INTERLEAVE_SO_READY
+#if defined(MEGAMOE_SPLIT32_INTERLEAVE_SO_READY) || defined(MEGAMOE_SPLIT32_INTERLEAVE_SO_NOFENCE)
                             rg->bb_begin = dm_bbs + ready_count_cur;
 #else
                             rg->bb_begin = dm_bbs;
@@ -5426,7 +5426,7 @@ struct DeviceIO {
                             } else {
                                 rg->ready_src_addr = ready_val_slot_addr(l, local_id, ready_seq++);
                                 rg->ready_val = pack_expert_ready_64(run.epoch, cur_row + n, is_final, base_row);
-#ifdef MEGAMOE_SPLIT32_INTERLEAVE_SO_READY
+#if defined(MEGAMOE_SPLIT32_INTERLEAVE_SO_READY) || defined(MEGAMOE_SPLIT32_INTERLEAVE_SO_NOFENCE)
                                 rg->ready_bb = dm_bbs + ready_count_cur + dm_bb;
 #else
                                 rg->ready_bb = 0u;  // patched at Doorbell tail
@@ -5513,7 +5513,18 @@ struct DeviceIO {
                         ub_ranges[nr_cur + d].ready_flags = kReadyBaseFlag;
                     }
                 }
-#ifdef MEGAMOE_SPLIT32_INTERLEAVE_SO_READY
+#ifdef MEGAMOE_SPLIT32_INTERLEAVE_SO_NOFENCE
+                for (uint32_t k = 0u; k < nr_cur; ++k) {
+                    if (ub_ranges[k].ready_bb == kNone) continue;
+                    // Pure SO (0x02, NO FENCE) immediately after each peer's Data+SF+Meta!
+                    ub_ranges[k].ready_flags = (ub_ranges[k].rows > 0u)
+                        ? DispatchQueue::kStrongOrderFlags
+                        : DispatchQueue::kRelaxOrderFlags;
+                    if (first_ready_idx == kNone) first_ready_idx = k;
+                    last_ready_idx = k;
+                }
+                const uint32_t total_readys = d_cnt + ready_count_cur;
+#elif defined(MEGAMOE_SPLIT32_INTERLEAVE_SO_READY)
                 for (uint32_t k = 0u; k < nr_cur; ++k) {
                     if (ub_ranges[k].ready_bb == kNone) continue;
                     ub_ranges[k].ready_flags = (ub_ranges[k].rows > 0u) ? kReadyLeadFlag : kReadyBaseFlag;
@@ -5541,12 +5552,14 @@ struct DeviceIO {
                                        (emit_final_cqe && (cur_e >= e_end)) ||
                                        (rem_sq_bbs <= (q.sq_depth() >> 1u)));
                 if (total_readys > 0u) {
+#ifndef MEGAMOE_SPLIT32_INTERLEAVE_SO_NOFENCE
                     if (need_so) {
                         ub_ranges[first_ready_idx].ready_flags = kReadyLeadFlag;
                         if constexpr (kSplit32OrderMode == 2u) {
                             ub_ranges[last_ready_idx].ready_flags = DispatchQueue::kOrderedCompletionFlags;
                         }
                     }
+#endif
                     if (emit_cqe) {
                         ub_ranges[last_ready_idx].ready_flags |= DispatchQueue::kCompletionFlags;
                     }
