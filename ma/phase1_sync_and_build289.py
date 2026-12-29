@@ -68,6 +68,113 @@ worker-15: 12.16.21.155
 
 CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 
+REMOTE_BUILD_SH = r"""set -euo pipefail
+source /usr/local/Ascend/cann-9.2.2/set_env.sh
+export ASCEND_HOME_PATH=/usr/local/Ascend/cann-9.2.2
+export ASCEND_DRIVER_PATH="${ASCEND_DRIVER_PATH:-/usr/local/Ascend/driver}"
+if [ ! -r "${ASCEND_DRIVER_PATH}/kernel/inc" ] && [ -d "${ASCEND_HOME_PATH}/aarch64-linux/include/driver" ]; then
+  mkdir -p "${SHIM_DIR}/kernel" "${SHIM_DIR}/lib64"
+  ln -sfn "${ASCEND_HOME_PATH}/aarch64-linux/include/driver" "${SHIM_DIR}/kernel/inc"
+  ln -sfn "${ASCEND_DRIVER_PATH}/lib64/driver" "${SHIM_DIR}/lib64/driver"
+  if [ -d "${ASCEND_DRIVER_PATH}/lib64/common" ]; then
+    ln -sfn "${ASCEND_DRIVER_PATH}/lib64/common" "${SHIM_DIR}/lib64/common"
+  fi
+  export ASCEND_DRIVER_PATH="${SHIM_DIR}"
+fi
+cmake -S "${SRC_DIR}" -B "${BDIR}" -GNinja -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_INSTALL_PREFIX="${STAGE_INSTALL}" -DCMAKE_INSTALL_LIBDIR=lib \
+  -DTILEXR_BUILD_COLLECTIVES=ON -DTILEXR_BUILD_TESTS=ON \
+  -DTILEXR_BUILD_UNITEST=OFF -DTILEXR_BUILD_EP=OFF -DBUILD_TESTING=OFF \
+  -DTILEXR_COLLECTIVES_ENABLE_PROFILING="${PROF_FLAG}" \
+  -DASCEND_HOME_PATH="${ASCEND_HOME_PATH}" -DASCEND_DRIVER_PATH="${ASCEND_DRIVER_PATH}"
+cmake --build "${BDIR}" --target tile-comm tilexr-collectives tilexr_collective_perf test_tilexr_collectives_correctness -j 64
+cmake --install "${BDIR}"
+mkdir -p "${STAGE_INSTALL}/bin"
+for bin_name in tilexr_collective_perf test_tilexr_collectives_correctness; do
+  if [ -x "${BDIR}/tests/collectives/${bin_name}" ]; then
+    cp -f "${BDIR}/tests/collectives/${bin_name}" "${STAGE_INSTALL}/bin/${bin_name}"
+  else
+    echo "MISSING_BIN=${bin_name}" >&2
+    exit 2
+  fi
+done
+for req in \
+  "${STAGE_INSTALL}/lib/libtile-comm.so" \
+  "${STAGE_INSTALL}/lib/libtilexr-collectives.so" \
+  "${STAGE_INSTALL}/lib/tilexr/kernels/tilexr_alltoall_fullmesh_a5_kernel.o" \
+  "${STAGE_INSTALL}/lib/tilexr/kernels/tilexr_alltoall_a5_kernel.o" \
+  "${STAGE_INSTALL}/bin/tilexr_collective_perf"; do
+  test -f "${req}" || { echo "MISSING_ARTIFACT=${req}" >&2; exit 3; }
+done
+rm -rf "${FINAL_TMP}" "${FINAL_INSTALL}.old"
+cp -a "${STAGE_INSTALL}" "${FINAL_TMP}"
+if [ -d "${FINAL_INSTALL}" ]; then mv "${FINAL_INSTALL}" "${FINAL_INSTALL}.old"; fi
+mv "${FINAL_TMP}" "${FINAL_INSTALL}"
+rm -rf "${FINAL_INSTALL}.old"
+"""
+
+REMOTE_BUILD_PY = r"""import os, shutil, subprocess, time
+
+bare_repo = CFG["bare_repo"]
+src_dir = CFG["src_dir"]
+build_root = CFG["build_root"]
+log_dir = CFG["log_dir"]
+verify_root = CFG["verify_root"]
+sha = CFG["sha"]
+shim_dir = CFG["shim_dir"]
+build_sh = CFG["build_sh"]
+
+os.makedirs(build_root, exist_ok=True)
+os.makedirs(log_dir, exist_ok=True)
+os.makedirs(verify_root, exist_ok=True)
+
+if os.path.exists(src_dir):
+    shutil.rmtree(src_dir)
+subprocess.run(["git", "clone", "--shared", "--no-checkout", bare_repo, src_dir], check=True)
+subprocess.run(["git", "-C", src_dir, "checkout", "--detach", sha], check=True)
+head = subprocess.check_output(["git", "-C", src_dir, "rev-parse", "HEAD"], text=True).strip()
+if head != sha:
+    raise RuntimeError("HEAD mismatch: " + head + " != " + sha)
+
+results = {}
+for mode, prof_flag in (("off", "OFF"), ("on", "ON")):
+    t0 = time.monotonic()
+    bdir = os.path.join(build_root, "pr289-build-" + mode)
+    stage_install = os.path.join(build_root, "pr289-install-" + mode)
+    final_dir = os.path.join(verify_root, "pr289-" + mode)
+    final_install = os.path.join(final_dir, "install")
+    final_tmp = final_install + ".tmp"
+    log_path = os.path.join(log_dir, "build_pr289_" + mode + ".log")
+    if os.path.exists(bdir):
+        shutil.rmtree(bdir)
+    if os.path.exists(stage_install):
+        shutil.rmtree(stage_install)
+    os.makedirs(final_dir, exist_ok=True)
+
+    env = dict(os.environ)
+    env.update({
+        "SRC_DIR": src_dir,
+        "BDIR": bdir,
+        "STAGE_INSTALL": stage_install,
+        "FINAL_INSTALL": final_install,
+        "FINAL_TMP": final_tmp,
+        "SHIM_DIR": shim_dir,
+        "PROF_FLAG": prof_flag,
+    })
+    with open(log_path, "w", encoding="utf-8") as lf:
+        proc = subprocess.run(["bash", "-lc", build_sh], env=env, stdout=lf, stderr=subprocess.STDOUT, timeout=240)
+    elapsed = round(time.monotonic() - t0, 2)
+    if proc.returncode != 0:
+        with open(log_path, "r", encoding="utf-8", errors="replace") as lf:
+            tail = lf.read().splitlines()[-15:]
+        results[mode] = {"ok": False, "rc": proc.returncode, "elapsed_s": elapsed, "log_tail": tail}
+        print("__MA_JSON__" + json.dumps({"ok": False, "head": head, "builds": results}, ensure_ascii=False))
+        raise SystemExit(0)
+    results[mode] = {"ok": True, "rc": 0, "elapsed_s": elapsed, "install": final_install, "log": log_path}
+
+print("__MA_JSON__" + json.dumps({"ok": True, "head": head, "builds": results}, ensure_ascii=False))
+"""
+
 
 def _clean(value: object, limit: int = 300, key_file: Path | None = None) -> str:
     text = str(value or "")
@@ -137,7 +244,32 @@ def _emit_err(payload: dict) -> int:
     return 1
 
 
-def _sync_bare_repo(entry: dict, key_file: Path) -> tuple[dict, int]:
+def _remote_bare_repo_matches(entry: dict, key_file: Path) -> tuple[bool, dict[str, str]]:
+    expected_map = {alias: expected for alias, (_, expected) in EXPECTED_COMMITS.items()}
+    check_py = (
+        "import json, os, subprocess\n"
+        f"repo = {BARE_REPO_REMOTE!r}\n"
+        f"expected = {expected_map!r}\n"
+        "actual = {}\n"
+        "ok = os.path.isdir(repo)\n"
+        "if ok:\n"
+        "    for alias, exp in expected.items():\n"
+        "        p = subprocess.run(['git', '-C', repo, 'rev-parse', 'refs/heads/' + alias], capture_output=True, text=True)\n"
+        "        val = p.stdout.strip() if p.returncode == 0 else ''\n"
+        "        actual[alias] = val\n"
+        "        if val != exp:\n"
+        "            ok = False\n"
+        "print('__MA_JSON__' + json.dumps({'ok': ok, 'actual': actual}))\n"
+    )
+    res = modelarts_workers.run_entry_python(entry, key_file, check_py, timeout=30)
+    return bool(res.get("ok")), res.get("actual") or {}
+
+
+def _sync_bare_repo(entry: dict, key_file: Path) -> tuple[dict[str, str], int, bool]:
+    already_ok, existing_shas = _remote_bare_repo_matches(entry, key_file)
+    if already_ok:
+        return existing_shas, 0, True
+
     git_bin = shutil.which("git")
     if not git_bin:
         raise RuntimeError("git not found on green")
@@ -197,7 +329,7 @@ def _sync_bare_repo(entry: dict, key_file: Path) -> tuple[dict, int]:
         if proc.returncode != 0 or b"__MA_REPO_OK__" not in proc.stdout:
             err_tail = _clean(proc.stderr.decode("utf-8", errors="replace")[-300:], 300, key_file)
             raise RuntimeError(f"bare repo upload failed rc={proc.returncode}: {err_tail}")
-    return local_shas, archive_bytes
+    return local_shas, archive_bytes, False
 
 
 def main() -> int:
@@ -278,107 +410,24 @@ def main() -> int:
             else:
                 repos_inspect.setdefault(cur, []).append(ln[:160])
 
-    # 3. Sync 4 exact PR commits from green to worker-0
+    # 3. Sync 4 exact PR commits from green to worker-0 (skip if already matching)
     try:
-        local_shas, archive_bytes = _sync_bare_repo(parsed["entry"], key_file)
+        local_shas, archive_bytes, sync_reused = _sync_bare_repo(parsed["entry"], key_file)
     except Exception as exc:
         return _emit_err({"ok": False, "stage": "git_sync", "error": f"{type(exc).__name__}: {_clean(exc, 400, key_file)}"})
 
     # 4. Build PR #289 (8b28176d) OFF and ON on worker-0
-    pr289_sha = EXPECTED_COMMITS["pr289"][1]
-    build_script = f"""import json, os, shutil, subprocess, time
-
-bare_repo = {BARE_REPO_REMOTE!r}
-src_dir = {LOCAL_TMP_ROOT + '/build/pr289-src'!r}
-build_root = {LOCAL_TMP_ROOT + '/build'!r}
-log_dir = {LOG_DIR!r}
-verify_root = {VERIFY_ROOT!r}
-sha = {pr289_sha!r}
-shim_dir = {LOCAL_TMP_ROOT + '/driver-shim'!r}
-
-os.makedirs(build_root, exist_ok=True)
-os.makedirs(log_dir, exist_ok=True)
-os.makedirs(verify_root, exist_ok=True)
-
-if os.path.exists(src_dir):
-    shutil.rmtree(src_dir)
-subprocess.run(["git", "clone", "--shared", "--no-checkout", bare_repo, src_dir], check=True)
-subprocess.run(["git", "-C", src_dir, "checkout", "--detach", sha], check=True)
-head = subprocess.check_output(["git", "-C", src_dir, "rev-parse", "HEAD"], text=True).strip()
-assert head == sha, f"HEAD mismatch: {{head}} != {{sha}}"
-
-results = {{}}
-for mode, prof_flag in (("off", "OFF"), ("on", "ON")):
-    t0 = time.monotonic()
-    bdir = os.path.join(build_root, f"pr289-build-{{mode}}")
-    stage_install = os.path.join(build_root, f"pr289-install-{{mode}}")
-    final_dir = os.path.join(verify_root, f"pr289-{{mode}}")
-    final_install = os.path.join(final_dir, "install")
-    final_tmp = final_install + ".tmp"
-    log_path = os.path.join(log_dir, f"build_pr289_{{mode}}.log")
-    if os.path.exists(bdir):
-        shutil.rmtree(bdir)
-    if os.path.exists(stage_install):
-        shutil.rmtree(stage_install)
-    os.makedirs(final_dir, exist_ok=True)
-
-    shell_cmd = f'''set -euo pipefail
-source /usr/local/Ascend/cann-9.2.2/set_env.sh
-export ASCEND_HOME_PATH=/usr/local/Ascend/cann-9.2.2
-export ASCEND_DRIVER_PATH="${{ASCEND_DRIVER_PATH:-/usr/local/Ascend/driver}}"
-if [ ! -r "${{ASCEND_DRIVER_PATH}}/kernel/inc" ] && [ -d "${{ASCEND_HOME_PATH}}/aarch64-linux/include/driver" ]; then
-  mkdir -p "{shim_dir}/kernel" "{shim_dir}/lib64"
-  ln -sfn "${{ASCEND_HOME_PATH}}/aarch64-linux/include/driver" "{shim_dir}/kernel/inc"
-  ln -sfn "${{ASCEND_DRIVER_PATH}}/lib64/driver" "{shim_dir}/lib64/driver"
-  if [ -d "${{ASCEND_DRIVER_PATH}}/lib64/common" ]; then
-    ln -sfn "${{ASCEND_DRIVER_PATH}}/lib64/common" "{shim_dir}/lib64/common"
-  fi
-  export ASCEND_DRIVER_PATH="{shim_dir}"
-fi
-cmake -S "{src_dir}" -B "{bdir}" -GNinja -DCMAKE_BUILD_TYPE=Release \\
-  -DCMAKE_INSTALL_PREFIX="{stage_install}" -DCMAKE_INSTALL_LIBDIR=lib \\
-  -DTILEXR_BUILD_COLLECTIVES=ON -DTILEXR_BUILD_TESTS=ON \\
-  -DTILEXR_BUILD_UNITEST=OFF -DTILEXR_BUILD_EP=OFF -DBUILD_TESTING=OFF \\
-  -DTILEXR_COLLECTIVES_ENABLE_PROFILING={prof_flag} \\
-  -DASCEND_HOME_PATH="${{ASCEND_HOME_PATH}}" -DASCEND_DRIVER_PATH="${{ASCEND_DRIVER_PATH}}"
-cmake --build "{bdir}" --target tile-comm tilexr-collectives tilexr_collective_perf test_tilexr_collectives_correctness -j 64
-cmake --install "{bdir}"
-mkdir -p "{stage_install}/bin"
-for bin_name in tilexr_collective_perf test_tilexr_collectives_correctness; do
-  if [ -x "{bdir}/tests/collectives/${{bin_name}}" ]; then
-    cp -f "{bdir}/tests/collectives/${{bin_name}}" "{stage_install}/bin/${{bin_name}}"
-  else
-    echo "MISSING_BIN=${{bin_name}}" >&2
-    exit 2
-  fi
-done
-for req in \\
-  "{stage_install}/lib/libtile-comm.so" \\
-  "{stage_install}/lib/libtilexr-collectives.so" \\
-  "{stage_install}/lib/tilexr/kernels/tilexr_alltoall_fullmesh_a5_kernel.o" \\
-  "{stage_install}/lib/tilexr/kernels/tilexr_alltoall_a5_kernel.o" \\
-  "{stage_install}/bin/tilexr_collective_perf"; do
-  test -f "$req" || {{ echo "MISSING_ARTIFACT=$req" >&2; exit 3; }}
-done
-rm -rf "{final_tmp}" "{final_install}.old"
-cp -a "{stage_install}" "{final_tmp}"
-if [ -d "{final_install}" ]; then mv "{final_install}" "{final_install}.old"; fi
-mv "{final_tmp}" "{final_install}"
-rm -rf "{final_install}.old"
-'''
-    with open(log_path, "w", encoding="utf-8") as lf:
-        proc = subprocess.run(["bash", "-lc", shell_cmd], stdout=lf, stderr=subprocess.STDOUT, timeout=240)
-    elapsed = round(time.monotonic() - t0, 2)
-    if proc.returncode != 0:
-        with open(log_path, "r", encoding="utf-8", errors="replace") as lf:
-            tail = lf.read().splitlines()[-15:]
-        results[mode] = {{"ok": False, "rc": proc.returncode, "elapsed_s": elapsed, "log_tail": tail}}
-        print("__MA_JSON__" + json.dumps({{"ok": False, "head": head, "builds": results}}, ensure_ascii=False))
-        raise SystemExit(0)
-    results[mode] = {{"ok": True, "rc": 0, "elapsed_s": elapsed, "install": final_install, "log": log_path}}
-
-print("__MA_JSON__" + json.dumps({{"ok": True, "head": head, "builds": results}}, ensure_ascii=False))
-"""
+    cfg = {
+        "bare_repo": BARE_REPO_REMOTE,
+        "src_dir": LOCAL_TMP_ROOT + "/build/pr289-src",
+        "build_root": LOCAL_TMP_ROOT + "/build",
+        "log_dir": LOG_DIR,
+        "verify_root": VERIFY_ROOT,
+        "sha": EXPECTED_COMMITS["pr289"][1],
+        "shim_dir": LOCAL_TMP_ROOT + "/driver-shim",
+        "build_sh": REMOTE_BUILD_SH,
+    }
+    build_script = f"import json\nCFG = json.loads({json.dumps(json.dumps(cfg))})\n" + REMOTE_BUILD_PY
     try:
         bres = modelarts_workers.run_entry_python(parsed["entry"], key_file, build_script, timeout=360)
     except Exception as exc:
@@ -388,6 +437,7 @@ print("__MA_JSON__" + json.dumps({{"ok": True, "head": head, "builds": results}}
     payload = {
         "ok": bool(bres.get("ok")),
         "elapsed_s": round(time.monotonic() - started, 2),
+        "git_sync_reused": sync_reused,
         "git_sync_shas": local_shas,
         "git_archive_bytes": archive_bytes,
         "pr289_head": bres.get("head"),
@@ -400,6 +450,7 @@ print("__MA_JSON__" + json.dumps({{"ok": True, "head": head, "builds": results}}
         err_payload = {
             "ok": False,
             "stage": "build_pr289",
+            "git_sync_reused": sync_reused,
             "git_sync_shas": local_shas,
             "pr289_build_off": builds.get("off"),
             "pr289_build_on": builds.get("on"),
