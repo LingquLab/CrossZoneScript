@@ -57,9 +57,62 @@ def _clean_text(value: object, limit: int = 160, key_file: Path | None = None) -
     return text[:limit]
 
 
+def _compact_failure(payload: dict) -> str:
+    workers = payload.get("workers")
+    if isinstance(workers, list):
+        ok_workers = [w for w in workers if w.get("ok")]
+        failed = [
+            {
+                "name": w.get("name"),
+                "ip": w.get("ip"),
+                "ssh_target": w.get("ssh_target"),
+                "ssh_port": w.get("ssh_port"),
+                "discovery": w.get("discovery"),
+                "error": w.get("error", ""),
+            }
+            for w in workers
+            if not w.get("ok")
+        ]
+        summary: dict = {
+            "ok": False,
+            "job_id": payload.get("job_id"),
+            "green_user": payload.get("green_user"),
+            "key_found": payload.get("key_found"),
+            "ssh_bin_found": payload.get("ssh_bin_found"),
+            "worker_count": payload.get("worker_count"),
+            "ok_count": len(ok_workers),
+            "shared_nfs_mounts": payload.get("shared_nfs_mounts") or [],
+            "failed_workers": failed[:16],
+            "sample_ok_workers": ok_workers[:2],
+        }
+    else:
+        summary = dict(payload)
+
+    encoded = json.dumps(summary, ensure_ascii=False, separators=(",", ":"))
+    if len(encoded.encode("utf-8")) <= 2400:
+        return encoded
+    if isinstance(summary.get("failed_workers"), list):
+        # Trim error strings and cap failed worker count until safely under 2400 bytes
+        for w in summary["failed_workers"]:
+            if isinstance(w.get("error"), str):
+                w["error"] = w["error"][:80]
+        encoded = json.dumps(summary, ensure_ascii=False, separators=(",", ":"))
+        while len(encoded.encode("utf-8")) > 2400 and len(summary["failed_workers"]) > 1:
+            summary["failed_workers"].pop()
+            summary["failed_truncated"] = True
+            encoded = json.dumps(summary, ensure_ascii=False, separators=(",", ":"))
+    if len(encoded.encode("utf-8")) > 2400:
+        encoded = encoded.encode("utf-8")[:2400].decode("utf-8", errors="ignore")
+    return encoded
+
+
 def _emit(payload: dict, rc: int) -> int:
-    sys.stdout.write(json.dumps(payload, ensure_ascii=False) + "\n")
-    sys.stdout.flush()
+    if rc == 0:
+        sys.stdout.write(json.dumps(payload, ensure_ascii=False) + "\n")
+        sys.stdout.flush()
+    else:
+        sys.stderr.write(_compact_failure(payload) + "\n")
+        sys.stderr.flush()
     return rc
 
 
@@ -70,6 +123,7 @@ def main() -> int:
     except Exception:
         green_user = "unknown"
 
+    ssh_bin_found = bool(modelarts_workers.find_openssh_tool("ssh"))
     search_dirs: list[Path] = [Path.home() / ".ssh"]
     user_profile = os.environ.get("USERPROFILE")
     if user_profile:
@@ -86,6 +140,8 @@ def main() -> int:
                 "error": "private_key_not_found",
                 "key_pair": key_name,
                 "green_user": green_user,
+                "key_found": False,
+                "ssh_bin_found": ssh_bin_found,
             },
             1,
         )
@@ -107,6 +163,7 @@ def main() -> int:
                 "job_id": parsed.get("job_id"),
                 "green_user": green_user,
                 "key_found": True,
+                "ssh_bin_found": ssh_bin_found,
                 "error": f"{type(exc).__name__}: {_clean_text(exc, 300, key_file)}",
             },
             1,
@@ -137,6 +194,7 @@ def main() -> int:
         "ma_job_start_time": res.get("ma_job_start_time"),
         "green_user": green_user,
         "key_found": True,
+        "ssh_bin_found": ssh_bin_found,
         "worker_count": res.get("worker_count"),
         "queried_count": res.get("queried_count"),
         "elapsed_s": res.get("elapsed_s"),
