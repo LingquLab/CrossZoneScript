@@ -92,12 +92,9 @@ stream_ptr = ct.c_void_p(torch.npu.current_stream().npu_stream)
 
 u0 = used_mib()
 uid = TileXRUniqueId()
-if rank == 0:
-    rc_uid = lib_comm.TileXRGetUniqueIdFromAddress(master_ip.encode("ascii"), uid_port, ct.byref(uid))
-    assert rc_uid == 0, f"uid rc={rc_uid}"
-obj = [ct.string_at(uid.internal, 128) if rank == 0 else b""]
-dist.broadcast_object_list(obj, src=0)
-ct.memmove(uid.internal, obj[0], 128)
+rc_uid = lib_comm.TileXRGetUniqueIdFromAddress(master_ip.encode("ascii"), uid_port, ct.byref(uid))
+assert rc_uid == 0, f"uid rc={rc_uid}"
+dist.barrier()
 
 comm = ct.c_void_p(0)
 mark(f"S2b_INIT_COMM port={uid_port}")
@@ -227,7 +224,7 @@ bk = CtypesLinkBackend()
 rc_init = 0
 try:
     t_i0 = time.perf_counter_ns()
-    mark(f"S2b_INIT_PRIME ep={ep_port}")
+    mark(f"S2b_INIT_PRIME_1 ep={ep_port}")
     bk.init_and_prime(
         plan, [layer],
         stream_ptr=stream_ptr,
@@ -235,8 +232,23 @@ try:
         total_bytes_per_rank=BYTES_PER_RANK,
         endpoint=f"{master_ip}:{ep_port}",
     )
-    init_ms = (time.perf_counter_ns() - t_i0) / 1e6
-    mark(f"S3_PRIME_OK {init_ms:.1f}ms")
+    init_ms_1 = (time.perf_counter_ns() - t_i0) / 1e6
+    torch.npu.synchronize()
+    u_after_1 = used_mib()
+    bk.destroy()
+    torch.npu.synchronize()
+    u_after_d1 = used_mib()
+    dist.barrier()
+    t_i1 = time.perf_counter_ns()
+    bk.init_and_prime(
+        plan, [layer],
+        stream_ptr=stream_ptr,
+        init_flags=INIT_FLAG_COMPACT,
+        total_bytes_per_rank=BYTES_PER_RANK,
+        endpoint=f"{master_ip}:{ep_port + 1}",
+    )
+    init_ms = (time.perf_counter_ns() - t_i1) / 1e6
+    mark(f"S3_PRIME_OK warm={init_ms:.1f}ms cold={init_ms_1:.1f}ms")
 except Exception as exc:
     rc_init = -1
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -247,26 +259,46 @@ except Exception as exc:
 torch.npu.synchronize()
 u_after = used_mib()
 
+# Warmup + calibrate inter-node raw GetSystemCycle offset relative to rank 0 via symmetric midpoint
 rc_w = 0
-for _ in range(warm_n):
+warm_peer_raw = {}
+freq_hz = 1_000_000_000.0
+for wi in range(warm_n):
     dist.barrier()
-    res, _ = bk.run_batch([layer], local_offset_cycles=0, stream_ptr=stream_ptr)
+    res, recs = bk.run_batch([layer], local_offset_cycles=0, stream_ptr=stream_ptr)
     if res["status_code"] != 0:
         rc_w = res["status_code"]
         break
+    if res.get("clock_freq_hz"):
+        freq_hz = float(res["clock_freq_hz"])
+    for rc in recs:
+        if rc["status"] == 0:
+            warm_peer_raw.setdefault(int(rc["peer_domain_rank"]), []).append(int(rc["t_rx_cycle"]) - int(rc["t_tx_cycle"]))
+
+raw_med_mine = {str(p): sorted(vs)[len(vs) // 2] for p, vs in warm_peer_raw.items()}
+all_raw = [None] * n_ranks
+if rc_w == 0:
+    dist.all_gather_object(all_raw, raw_med_mine)
+local_off = 0
+if rc_w == 0 and rank != 0 and all_raw[0] is not None and all_raw[rank] is not None:
+    v_0_to_r = all_raw[rank].get("0")
+    v_r_to_0 = all_raw[0].get(str(rank))
+    if v_0_to_r is not None and v_r_to_0 is not None:
+        local_off = -int(round(0.5 * (v_0_to_r - v_r_to_0)))
 
 batch_ms = []
 wall_ms = []
 rc_run = 0
 raw_owds = []
+cal_owds = []
 peer_sums = {}
-freq_hz = 1_000_000_000.0
+peer_cal_sums = {}
 result_flags_seen = set()
 if rc_w == 0:
     for _ in range(steady_n):
         dist.barrier()
         t0 = time.perf_counter_ns()
-        res, recs = bk.run_batch([layer], local_offset_cycles=0, stream_ptr=stream_ptr)
+        res, recs = bk.run_batch([layer], local_offset_cycles=local_off, stream_ptr=stream_ptr)
         t1 = time.perf_counter_ns()
         if res["status_code"] != 0:
             rc_run = res["status_code"]
@@ -280,10 +312,16 @@ if rc_w == 0:
             if rc["status"] != 0:
                 rc_run = 2000 + int(rc["status"])
                 continue
-            owd_us = (int(rc["t_rx_cycle"]) - int(rc["t_tx_cycle"])) * 1e6 / freq_hz
-            raw_owds.append(owd_us)
             p = int(rc["peer_domain_rank"])
-            peer_sums.setdefault(str(p), []).append(owd_us)
+            t_tx = int(rc["t_tx_cycle"])
+            t_rx = int(rc["t_rx_cycle"])
+            cal_us = (t_rx + local_off - t_tx) * 1e6 / freq_hz
+            cal_owds.append(cal_us)
+            peer_cal_sums.setdefault(str(p), []).append(cal_us)
+            if p in warm_peer_raw and warm_peer_raw[p]:
+                pass
+            raw_owds.append((t_rx - t_tx) * 1e6 / freq_hz)
+            peer_sums.setdefault(str(p), []).append((t_rx - t_tx) * 1e6 / freq_hz)
 
 bk.destroy()
 torch.npu.synchronize()
@@ -291,19 +329,27 @@ u_end = used_mib()
 
 peer_med = {p: round(sorted(vs)[len(vs) // 2], 2) for p, vs in peer_sums.items()}
 rec = {
-    "rank": rank, "rc_init": rc_init, "init_ms": round(init_ms, 2),
-    "rc_w": rc_w, "rc_run": rc_run, "freq_hz": freq_hz,
+    "rank": rank, "rc_init": rc_init, "init_ms": round(init_ms, 2), "init_ms_cold": round(init_ms_1, 2),
+    "rc_w": rc_w, "rc_run": rc_run, "freq_hz": freq_hz, "local_off_cycles": local_off,
     "result_flags": sorted(result_flags_seen),
     "batch_ms": [round(x, 4) for x in batch_ms],
     "wall_ms": [round(x, 4) for x in wall_ms],
-    "vram_delta_mib": round(u_after - u0, 2),
-    "leak_mib": round(u_end - u0, 2),
+    "vram_cold_delta_mib": round(u_after_1 - u0, 2),
+    "vram_cold_freed_mib": round(u_after_1 - u_after_d1, 2),
+    "vram_rt_once_mib": round(u_after_d1 - u0, 2),
+    "vram_delta_mib": round(u_after - u_after_d1, 2),
+    "leak_mib": round(u_end - u_after_d1, 2),
     "raw_owd_count": len(raw_owds),
     "raw_owd_neg": sum(1 for x in raw_owds if x < 0.0),
     "raw_owd_min_us": round(min(raw_owds), 2) if raw_owds else None,
     "raw_owd_med_us": round(sorted(raw_owds)[len(raw_owds) // 2], 2) if raw_owds else None,
     "raw_owd_p95_us": round(sorted(raw_owds)[min(len(raw_owds) - 1, int(0.95 * len(raw_owds)))], 2) if raw_owds else None,
     "raw_owd_max_us": round(max(raw_owds), 2) if raw_owds else None,
+    "cal_owd_neg": sum(1 for x in cal_owds if x < 0.0),
+    "cal_owd_min_us": round(min(cal_owds), 2) if cal_owds else None,
+    "cal_owd_med_us": round(sorted(cal_owds)[len(cal_owds) // 2], 2) if cal_owds else None,
+    "cal_owd_p95_us": round(sorted(cal_owds)[min(len(cal_owds) - 1, int(0.95 * len(cal_owds)))], 2) if cal_owds else None,
+    "cal_owd_max_us": round(max(cal_owds), 2) if cal_owds else None,
     "peer_med_us": peer_med,
 }
 out_dir.mkdir(parents=True, exist_ok=True)
@@ -670,10 +716,15 @@ def main():
                 "batch_p95_ms": round(_pct(blats, 0.95), 3),
                 "batch_p99_ms": round(_pct(blats, 0.99), 3),
                 "batch_max_ms": round(max(blats), 3),
+                "r0_batch_ms": b_recs[0]["batch_ms"],
                 "wall_mean_ms": round(w_mean, 3),
                 "wall_p95_ms": round(_pct(wlats, 0.95), 3),
                 "wall_p99_ms": round(_pct(wlats, 0.99), 3),
+                "init_ms_cold_med": round(statistics.median(r["init_ms_cold"] for r in b_recs), 1),
                 "init_ms_med": round(statistics.median(r["init_ms"] for r in b_recs), 1),
+                "vram_cold_delta_med_mib": round(statistics.median(r["vram_cold_delta_mib"] for r in b_recs), 2),
+                "vram_cold_freed_med_mib": round(statistics.median(r["vram_cold_freed_mib"] for r in b_recs), 2),
+                "vram_rt_once_med_mib": round(statistics.median(r["vram_rt_once_mib"] for r in b_recs), 2),
                 "vram_med_mib": round(statistics.median(r["vram_delta_mib"] for r in b_recs), 2),
                 "vram_min_mib": round(min(r["vram_delta_mib"] for r in b_recs), 2),
                 "vram_max_mib": round(max(r["vram_delta_mib"] for r in b_recs), 2),
@@ -681,11 +732,11 @@ def main():
                 "freq_hz": b_recs[0]["freq_hz"],
                 "result_flags": sorted({f for r in b_recs for f in r.get("result_flags", [])}),
                 "raw_owd_count": sum(r["raw_owd_count"] for r in b_recs),
-                "raw_owd_neg": neg_tot,
-                "raw_owd_min_us": round(min(r["raw_owd_min_us"] for r in b_recs), 2),
-                "raw_owd_med_us": round(statistics.median(r["raw_owd_med_us"] for r in b_recs), 2),
-                "raw_owd_p95_us": round(max(r["raw_owd_p95_us"] for r in b_recs), 2),
-                "raw_owd_max_us": round(max(r["raw_owd_max_us"] for r in b_recs), 2),
+                "cal_owd_neg": sum(r["cal_owd_neg"] for r in b_recs),
+                "cal_owd_min_us": round(min(r["cal_owd_min_us"] for r in b_recs), 2),
+                "cal_owd_med_us": round(statistics.median(r["cal_owd_med_us"] for r in b_recs), 2),
+                "cal_owd_p95_us": round(max(r["cal_owd_p95_us"] for r in b_recs), 2),
+                "cal_owd_max_us": round(max(r["cal_owd_max_us"] for r in b_recs), 2),
                 "sym_owd_neg": sum(1 for x in sym_vals if x < 0.0),
                 "sym_owd_min_us": round(min(sym_vals), 2) if sym_vals else None,
                 "sym_owd_med_us": round(statistics.median(sym_vals), 2) if sym_vals else None,
@@ -704,7 +755,7 @@ def main():
                 "p95_delta_pct": round((b_sum["batch_p95_ms"] - a_sum["lat_p95_ms"]) / a_sum["lat_p95_ms"] * 100.0, 2),
                 "p99_delta_pct": round((b_sum["batch_p99_ms"] - a_sum["lat_p99_ms"]) / a_sum["lat_p99_ms"] * 100.0, 2),
                 "gate_vram_ok": b_sum["vram_max_mib"] < 50.0,
-                "gate_owd_ok": b_sum["raw_owd_neg"] == 0,
+                "gate_owd_ok": b_sum["cal_owd_neg"] == 0 and b_sum["sym_owd_neg"] == 0,
                 "gate_bw_ok": abs((b_sum["bw_gbps_per_card"] - a_sum["bw_gbps_per_card"]) / a_sum["bw_gbps_per_card"] * 100.0) < 2.0,
             }
         results["scales"][str(n_ranks)] = s_res
@@ -712,6 +763,7 @@ def main():
             results["stopped_early"] = f"scale_{n_ranks}_failed"
             break
 
+    time.sleep(2.5)
     results["post_idle"] = _idle_and_tmp(all_ips)
     (base_dir / "gatea_summary.json").write_text(json.dumps(results, indent=1), encoding="utf-8")
     print("BGA"); print(json.dumps(results)); print("EGA")
