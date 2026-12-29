@@ -159,11 +159,10 @@ import csv, glob, os, sys
 
 prof_dir = sys.argv[1]
 CASE_IDS = [
-    "G-Roof-NoSPSC", "G-Roof-SPSC", "WGS-Def-1021",
-    "WGS-9177-Sm", "WGS-9177-16",
-    "WGS-9177Sm+HA", "WGS-917716+HA",
-    "WGS-Ring2-LV", "WGS-Ring2-FV",
-    "WGS-Ring2+HA-LV", "WGS-Ring2+HA-FV", "WGS-Ring2+HA-ZN", "WGS-Ring3+HA-LV",
+    "G-Roof-Old", "G-Roof-Bit27", "WGS-OldRing",
+    "WGS-252-NoRot", "WGS-252-Rot8",
+    "WGS-7e29-HalfA", "WGS-7e29-HA+AL2",
+    "WGS-7e29-Ring2", "WGS-7e29-R2-NoR", "WGS-7e29-DefR3",
 ]
 
 def find_csvs(sub, pat):
