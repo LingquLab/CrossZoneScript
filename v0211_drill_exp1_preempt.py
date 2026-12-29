@@ -451,7 +451,8 @@ def main():
         if not all(v.get("ok") and v.get("idle") == 8 and not v.get("leftover") for v in pre.values()):
             print("BE1"); print(json.dumps({"aborted": "not_idle", "idxs": idxs, "pre": pre})); print("EE1"); return
     w_inst = _install_verify(worker_ips, py_bin, whl_path)
-    if not all(v.get("ok") and v.get("ver") == "0.2.11" and v.get("ll_size") == 67816 for v in w_inst.values()):
+    exp_ver = rcfg.get("expected_ver", "0.2.11")
+    if not all(v.get("ok") and v.get("ver") == exp_ver and v.get("ll_size") == 67816 for v in w_inst.values()):
         print("BE1"); print(json.dumps({"aborted": "install_verify_fail", "w_inst": w_inst})); print("EE1"); return
     plib = str(w_inst["0"]["plib"])
     rt_sub = base_dir / "jobstart_hccl_sub.json"
