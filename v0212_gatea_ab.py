@@ -594,7 +594,7 @@ def main():
                 break
         if time.monotonic() >= pre_dl:
             break
-        time.sleep(15.0)
+        time.sleep(10.0)
     target_32_ips = [all_ips[i] for i in idxs_32]
     if not pre_ok:
         print("BGA"); print(json.dumps({"aborted": "not_idle_32", "idxs_32": idxs_32, "pre_all": pre_all})); print("EGA"); return
@@ -795,7 +795,7 @@ def main() -> int:
     remote_src = f"WORKER_A_PY = {WORKER_A_PY!r}\nWORKER_B_PY = {WORKER_B_PY!r}\n" + REMOTE
     r = subprocess.run(
         [ssh_bin, *opts, f"root@{args['entry_host']}", f"export PATH={py_dir}:$PATH; {py_bin} -B - {shlex.quote(json.dumps(args['remote_cfg']))}"],
-        input=remote_src.encode("utf-8"), capture_output=True, timeout=960, creationflags=NO_WIN,
+        input=remote_src.encode("utf-8"), capture_output=True, timeout=1800, creationflags=NO_WIN,
     )
     so = r.stdout.decode("utf-8", "replace").replace("\r", "")
     if "BGA\n" in so and "\nEGA" in so:
