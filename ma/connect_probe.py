@@ -15,6 +15,8 @@ if SCRIPT_DIR not in sys.path:
 
 import modelarts_workers  # noqa: E402
 
+EXTRA_KEY_DIR = Path(r"D:\work\盘古训练关键问题\pem")
+
 JOB_TEXT = """作业ID
 a9d147ce-9c23-4b7c-b9de-6c8f9058cc22
 SSH 远程开发
@@ -48,10 +50,12 @@ CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 
 def _clean_text(value: object, limit: int = 160, key_file: Path | None = None) -> str:
     text = str(value or "")
+    scrub_targets: list[str] = [str(EXTRA_KEY_DIR), str(EXTRA_KEY_DIR).replace("\\", "/")]
     if key_file is not None:
-        for needle in (str(key_file), str(key_file).replace("\\", "/"), key_file.name):
-            if needle:
-                text = text.replace(needle, "<key>")
+        scrub_targets.extend([str(key_file), str(key_file).replace("\\", "/"), key_file.name])
+    for needle in scrub_targets:
+        if needle:
+            text = text.replace(needle, "<key>")
     text = CTRL_RE.sub(" ", text).replace("\r\n", " ").replace("\n", " ").replace("\r", " ")
     text = " ".join(text.split())
     return text[:limit]
@@ -92,7 +96,6 @@ def _compact_failure(payload: dict) -> str:
     if len(encoded.encode("utf-8")) <= 2400:
         return encoded
     if isinstance(summary.get("failed_workers"), list):
-        # Trim error strings and cap failed worker count until safely under 2400 bytes
         for w in summary["failed_workers"]:
             if isinstance(w.get("error"), str):
                 w["error"] = w["error"][:80]
@@ -116,6 +119,26 @@ def _emit(payload: dict, rc: int) -> int:
     return rc
 
 
+def _find_key_in_extra_dir(extra_dir: Path) -> tuple[Path | None, bool, int]:
+    if not extra_dir.is_dir():
+        return None, False, 0
+    files = [
+        item for item in sorted(extra_dir.iterdir())
+        if item.is_file() and not item.name.lower().endswith(".pub")
+    ]
+    pem_files = [item for item in files if item.name.lower().endswith(".pem")]
+    for item in files:
+        lname = item.name.lower()
+        if "huabei3" in lname and "fp8" in lname:
+            return item, True, len(pem_files)
+    for item in files:
+        if "huabei3" in item.name.lower():
+            return item, True, len(pem_files)
+    if len(pem_files) == 1:
+        return pem_files[0], True, 1
+    return None, True, len(pem_files)
+
+
 def main() -> int:
     parsed = modelarts_workers.parse_job_text(JOB_TEXT)
     try:
@@ -124,7 +147,7 @@ def main() -> int:
         green_user = "unknown"
 
     ssh_bin_found = bool(modelarts_workers.find_openssh_tool("ssh"))
-    search_dirs: list[Path] = [Path.home() / ".ssh"]
+    search_dirs: list[Path] = [EXTRA_KEY_DIR, Path.home() / ".ssh"]
     user_profile = os.environ.get("USERPROFILE")
     if user_profile:
         alt = Path(user_profile) / ".ssh"
@@ -133,6 +156,10 @@ def main() -> int:
 
     key_name = parsed.get("key_pair") or ""
     key_file = modelarts_workers.find_private_key(key_name, search_dirs) if key_name else None
+    extra_dir_exists = EXTRA_KEY_DIR.is_dir()
+    pem_count = 0
+    if key_file is None:
+        key_file, extra_dir_exists, pem_count = _find_key_in_extra_dir(EXTRA_KEY_DIR)
     if key_file is None:
         return _emit(
             {
@@ -142,6 +169,8 @@ def main() -> int:
                 "green_user": green_user,
                 "key_found": False,
                 "ssh_bin_found": ssh_bin_found,
+                "extra_dir_exists": extra_dir_exists,
+                "pem_count": pem_count,
             },
             1,
         )
