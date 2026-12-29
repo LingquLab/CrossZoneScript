@@ -96,22 +96,7 @@ MASTER_IP=$(hostname -I | awk '{print $1}')
 echo "===ENV=== host=$(hostname) MASTER_IP=${MASTER_IP} CANN=${ASCEND_HOME_PATH} TILEXR=${TILEXR_PREFIX}"
 npu-smi info -t board -i 0 2>/dev/null | grep -E "Product Name|NPU Name|Chip Name|Chip Version|Firmware Version" || true
 
-# 1. Verify all 64 NPUs across worker-0..7 are 100% idle (never touch/kill any process)
-for idx in 0 1 2 3 4 5 6 7; do
-  if [ "$idx" = "0" ]; then
-    busy=$(npu-smi info 2>/dev/null | grep -cE '\| [0-7][[:space:]]+\|[[:space:]]+[0-9]+[[:space:]]+\|' || true)
-  else
-    fqdn="${JOB}-worker-${idx}.${JOB}"
-    busy=$($SSH_PEER "root@${fqdn}" "npu-smi info 2>/dev/null | grep -cE '\| [0-7][[:space:]]+\|[[:space:]]+[0-9]+[[:space:]]+\|' || true" </dev/null)
-  fi
-  if [ "$busy" != "0" ]; then
-    echo "NPU_BUSY worker=${idx} busy=${busy}" >&2
-    exit 4
-  fi
-done
-echo "===ALL_64_NPUS_IDLE==="
-
-# 2. Build once on worker-0 only, then refresh NFS cache on worker-1..7
+# 1. Build once on worker-0 only (CPU-only, zero NPU usage), then refresh NFS cache on worker-1..7
 echo "===BUILD_START==="
 cd "${SRC_DIR}"
 bash tests/megamoe_pooled/run_full5_distributed.sh build "${BIN_DIR}"
@@ -123,6 +108,35 @@ for idx in 1 2 3 4 5 6 7; do
   $SSH_PEER "root@${fqdn}" "ls -la ${BIN_DIR}/full5_distributed_host ${BIN_DIR}/full5_distributed.o ${BIN_DIR}/full5_distributed_profiled.o >/dev/null" </dev/null
 done
 echo "===BUILD_OK==="
+
+# 2. Wait up to 240s for all 64 NPUs across worker-0..7 to be 100% idle (never touch/kill any process)
+waited=0
+while true; do
+  total_busy=0
+  busy_info=""
+  for idx in 0 1 2 3 4 5 6 7; do
+    if [ "$idx" = "0" ]; then
+      busy=$(npu-smi info 2>/dev/null | grep -cE '\| [0-7][[:space:]]+\|[[:space:]]+[0-9]+[[:space:]]+\|' || true)
+    else
+      fqdn="${JOB}-worker-${idx}.${JOB}"
+      busy=$($SSH_PEER "root@${fqdn}" "npu-smi info 2>/dev/null | grep -cE '\| [0-7][[:space:]]+\|[[:space:]]+[0-9]+[[:space:]]+\|' || true" </dev/null)
+    fi
+    if [ "$busy" != "0" ]; then
+      total_busy=$((total_busy + busy))
+      busy_info="${busy_info} w${idx}:${busy}"
+    fi
+  done
+  if [ "$total_busy" = "0" ]; then
+    echo "===ALL_64_NPUS_IDLE=== waited=${waited}s"
+    break
+  fi
+  if [ "$waited" -ge 240 ]; then
+    echo "NPU_BUSY_TIMEOUT waited=${waited}s${busy_info}" >&2
+    exit 4
+  fi
+  sleep 15
+  waited=$((waited + 15))
+done
 
 # 3. Clean 64P timing + 96-core 5-pool profile
 run_ep64_clean() {
