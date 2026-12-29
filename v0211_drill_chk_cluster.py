@@ -10,7 +10,7 @@ my_ip = subprocess.run(["ip", "-4", "-o", "addr", "show", "eth0"], capture_outpu
 def ssh(ip, cmd):
     return ["ssh","-F","none","-T","-i","/root/.ssh/id_rsa","-p","2222","-o","StrictHostKeyChecking=no","-o","UserKnownHostsFile=/dev/null","-o","BatchMode=yes","-o","ConnectTimeout=8","-o","LogLevel=ERROR",f"root@{ip}",cmd]
 code = (
-    "import json, os, subprocess\n"
+    "import json, os, subprocess, sys\n"
     "s=subprocess.run(['npu-smi','info'],capture_output=True,text=True,timeout=10).stdout\n"
     "idle=sum(1 for l in s.splitlines() if 'No running processes found in NPU' in l)\n"
     "ps=subprocess.run(['ps','-eo','comm'],capture_output=True,text=True,timeout=5).stdout.splitlines()\n"
