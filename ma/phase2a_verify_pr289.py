@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Phase 2A: verify PR #289 (8b28176d) on idle worker-1 (8P 21/39-QP, 200-iter, grouped, profiling)."""
+"""Phase 2A: auto-select an idle worker and verify PR #289 (8b28176d) 8P matrix and profiling."""
 
 from __future__ import annotations
 
@@ -7,9 +7,7 @@ import json
 import os
 from pathlib import Path
 import re
-import subprocess
 import sys
-import time
 
 SCRIPT_DIR = str(Path(__file__).resolve().parent)
 if SCRIPT_DIR not in sys.path:
@@ -20,11 +18,9 @@ import modelarts_workers  # noqa: E402
 EXTRA_KEY_DIR = Path(r"D:\work\盘古训练关键问题\pem")
 WIN_USER = "l00826879"
 JOB_NAME = "ma-job-a9d147ce-9c23-4b7c-b9de-6c8f9058cc22"
-WORKER1_HOST = f"{JOB_NAME}-worker-1.{JOB_NAME}"
 RUN_DIR = f"/mnt/sfsturbo/tilexr/workspaces/{WIN_USER}/runs/20261229_155616_{JOB_NAME}"
 VERIFY_ROOT = f"/mnt/sfsturbo/tilexr/workspaces/{WIN_USER}/repos/verify-20261229"
 LOCAL_TMP_ROOT = f"/tmp/tilexr/{WIN_USER}/{JOB_NAME}"
-RESULT_PATH = f"{RUN_DIR}/nodes/worker-1/results/pr289_8p_verify.json"
 
 JOB_TEXT = """作业ID
 a9d147ce-9c23-4b7c-b9de-6c8f9058cc22
@@ -39,12 +35,13 @@ ssh://root@csbjupyter.siye.cn-north-12g.console-his.huaweicloud.com:31634
 
 CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 
-WORKER1_PY = r"""import hashlib, json, os, re, shutil, subprocess, time, uuid
+WORKER_PY = r"""import hashlib, json, os, shutil, subprocess, time, uuid
 
 install_off = CFG["install_off"]
 install_on = CFG["install_on"]
 local_tmp = CFG["local_tmp"]
 result_path = CFG["result_path"]
+worker_name = CFG["worker_name"]
 
 def parse_npu_busy(text):
     in_proc = False
@@ -63,10 +60,9 @@ def parse_npu_busy(text):
 smi = subprocess.run(["npu-smi", "info"], capture_output=True, text=True, timeout=30)
 busy = parse_npu_busy(smi.stdout)
 if busy != 0:
-    print("__MA_JSON__" + json.dumps({"ok": False, "error": "worker-1 busy npu_proc_count=" + str(busy)}))
+    print("__MA_JSON__" + json.dumps({"ok": False, "error": worker_name + " busy npu_proc_count=" + str(busy)}))
     raise SystemExit(0)
 
-# Refresh NFS lookup cache for both installs
 for p in (install_off, install_on):
     subprocess.run(["bash", "-lc", "ls '" + p + "/bin' '" + p + "/lib' >/dev/null"], check=True)
 
@@ -79,7 +75,6 @@ os.makedirs(os.path.join(local_tmp, "jit_cache"), exist_ok=True)
 os.makedirs(os.path.join(local_tmp, "pycache"), exist_ok=True)
 os.makedirs(os.path.dirname(result_path), exist_ok=True)
 
-# Canonical mapping fingerprint matching tools/profiling/python/tilexr_profiling/manifest.py
 mapping_path = os.path.join(install_on, "share", "tilexr", "profiling", "tilexr_collectives_coarse.mapping.json")
 with open(mapping_path, "r", encoding="utf-8") as mf:
     mapping_obj = json.load(mf)
@@ -87,7 +82,6 @@ mapping_sha256 = hashlib.sha256(
     json.dumps(mapping_obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False).encode("utf-8")
 ).hexdigest()
 
-# Read CANN env once
 env_dump = subprocess.check_output(
     ["bash", "-lc", "source /usr/local/Ascend/cann-9.2.2/set_env.sh >/dev/null 2>&1 && env -0"],
     timeout=30,
@@ -266,7 +260,7 @@ for idx, spec in enumerate(cases):
 report = {
     "ok": all_ok,
     "commit": "8b28176d2b12b733ac76128990a09d0fd28cb413",
-    "worker": "worker-1",
+    "worker": worker_name,
     "mapping_sha256": mapping_sha256,
     "elapsed_s": round(time.monotonic() - t_all, 2),
     "cases": results,
@@ -276,21 +270,104 @@ with open(result_path, "w", encoding="utf-8") as rf:
 print("__MA_JSON__" + json.dumps(report, ensure_ascii=False))
 """
 
-DISPATCH_PY = r"""import json, subprocess
-inner_py = CFG["inner_py"]
-host = CFG["worker1_host"]
-proc = subprocess.run(
-    ["ssh", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null", "-p", "2222", "root@" + host, "python3 -"],
-    input=inner_py,
-    capture_output=True,
-    text=True,
-    timeout=390,
-)
+DISPATCH_PY = r"""import concurrent.futures, json, subprocess
+
+job_name = CFG["job_name"]
+install_off = CFG["install_off"]
+install_on = CFG["install_on"]
+local_tmp = CFG["local_tmp"]
+run_dir = CFG["run_dir"]
+worker_py = CFG["worker_py"]
+
+def parse_npu_busy(text):
+    in_proc = False
+    cnt = 0
+    sample = ""
+    for raw in text.splitlines():
+        line = raw.strip()
+        if "Process id" in line:
+            in_proc = True
+            continue
+        if in_proc and line.startswith("|") and not line.startswith("|=") and not line.startswith("+"):
+            toks = line.strip("|").split()
+            if len(toks) >= 3 and any(t.isdigit() for t in toks[:2]):
+                cnt += 1
+                if not sample:
+                    sample = " ".join(toks[:5])[:48]
+    return cnt, sample
+
+def check_worker(idx):
+    name = "worker-" + str(idx)
+    if idx == 0:
+        p = subprocess.run(["npu-smi", "info"], capture_output=True, text=True, timeout=15)
+    else:
+        host = job_name + "-worker-" + str(idx) + "." + job_name
+        p = subprocess.run(
+            ["ssh", "-n", "-p", "2222", "-o", "BatchMode=yes", "-o", "ConnectTimeout=6",
+             "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null",
+             "root@" + host, "npu-smi info"],
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+    if p.returncode != 0:
+        return idx, name, -1, "ssh_rc=" + str(p.returncode)
+    cnt, sample = parse_npu_busy(p.stdout)
+    return idx, name, cnt, sample
+
+with concurrent.futures.ThreadPoolExecutor(max_workers=16) as ex:
+    checks = list(ex.map(check_worker, range(16)))
+
+occupancy = {}
+samples = {}
+idle_set = set()
+for idx, name, cnt, sample in checks:
+    occupancy[name] = cnt
+    if cnt == 0:
+        idle_set.add(idx)
+    elif sample:
+        samples[name] = sample
+
+# Prefer worker-15 down to worker-1, then worker-0
+order = list(range(15, 0, -1)) + [0]
+chosen_idx = next((i for i in order if i in idle_set), None)
+if chosen_idx is None:
+    print("__MA_JSON__" + json.dumps({"ok": False, "error": "all_16_workers_busy", "occupancy": occupancy, "samples": samples}, ensure_ascii=False))
+    raise SystemExit(0)
+
+chosen_name = "worker-" + str(chosen_idx)
+result_path = run_dir + "/nodes/" + chosen_name + "/results/pr289_8p_verify.json"
+wcfg = {
+    "install_off": install_off,
+    "install_on": install_on,
+    "local_tmp": local_tmp,
+    "result_path": result_path,
+    "worker_name": chosen_name,
+}
+inner_py = "import json\nCFG = json.loads(" + json.dumps(json.dumps(wcfg)) + ")\n" + worker_py
+
+if chosen_idx == 0:
+    proc = subprocess.run(["python3", "-"], input=inner_py, capture_output=True, text=True, timeout=390)
+else:
+    host = job_name + "-" + chosen_name + "." + job_name
+    proc = subprocess.run(
+        ["ssh", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null",
+         "-p", "2222", "root@" + host, "python3 -"],
+        input=inner_py,
+        capture_output=True,
+        text=True,
+        timeout=390,
+    )
+
 lines = [ln for ln in proc.stdout.splitlines() if ln.startswith("__MA_JSON__")]
 if not lines:
-    print("__MA_JSON__" + json.dumps({"ok": False, "rc": proc.returncode, "stderr": proc.stderr[-500:]}))
+    print("__MA_JSON__" + json.dumps({"ok": False, "chosen": chosen_name, "occupancy": occupancy, "rc": proc.returncode, "stderr": proc.stderr[-500:]}, ensure_ascii=False))
 else:
-    print(lines[-1])
+    obj = json.loads(lines[-1][len("__MA_JSON__"):])
+    obj["occupancy"] = occupancy
+    if samples:
+        obj["busy_samples"] = samples
+    print("__MA_JSON__" + json.dumps(obj, ensure_ascii=False))
 """
 
 
@@ -347,15 +424,15 @@ def main() -> int:
     if key_file is None:
         return _emit_err({"ok": False, "stage": "find_key", "error": "private_key_not_found"})
 
-    w1_cfg = {
+    dcfg = {
+        "job_name": JOB_NAME,
         "install_off": f"{VERIFY_ROOT}/pr289-off/install",
         "install_on": f"{VERIFY_ROOT}/pr289-on/install",
         "local_tmp": LOCAL_TMP_ROOT,
-        "result_path": RESULT_PATH,
+        "run_dir": RUN_DIR,
+        "worker_py": WORKER_PY,
     }
-    inner_py = f"import json\nCFG = json.loads({json.dumps(json.dumps(w1_cfg))})\n" + WORKER1_PY
-    dispatch_cfg = {"worker1_host": WORKER1_HOST, "inner_py": inner_py}
-    outer_py = f"import json\nCFG = json.loads({json.dumps(json.dumps(dispatch_cfg))})\n" + DISPATCH_PY
+    outer_py = f"import json\nCFG = json.loads({json.dumps(json.dumps(dcfg))})\n" + DISPATCH_PY
     try:
         res = modelarts_workers.run_entry_python(parsed["entry"], key_file, outer_py, timeout=410)
     except Exception as exc:
