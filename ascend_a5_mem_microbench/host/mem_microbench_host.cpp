@@ -1279,6 +1279,100 @@ void run_step0r(BenchContext& ctx, int trials) {
     }
 }
 
+void run_step0k(BenchContext& ctx, int trials) {
+    // Step 0k: Per-core write skew, launch-order, and TRUE StoreMode (L2First vs L2Last vs WT_Share) verification
+    struct KCfg {
+        const char* name;
+        uint32_t nc;
+        uint32_t csel;      // 0=0..n-1, 1=8..15, 2=split 4+4 (0..3+16..19)
+        uint32_t flags;     // bit0=rev, bit1=no_sync, bit2=read
+        StoreMode smode;
+        uint32_t mib;
+        const char* tag;
+    };
+    const KCfg cfgs[] = {
+        // 1) 8-core attribution: c0..7 fwd/rev, c8..15, 4+4 split Die, across TRUE L2Last / L2First / WT_Share
+        {"c0_7_L2Last_fwd",     8u, 0u, 0u, StoreMode::kNormalLastVictim,  4u, "c0..7_L2Last_Fwd"},
+        {"c0_7_L2Last_rev",     8u, 0u, 1u, StoreMode::kNormalLastVictim,  4u, "c0..7_L2Last_Rev"},
+        {"c0_7_L2First_fwd",    8u, 0u, 0u, StoreMode::kNormalFirstVictim, 4u, "c0..7_L2First_Fwd"},
+        {"c0_7_WTShare_fwd",    8u, 0u, 0u, StoreMode::kWriteThroughShare, 4u, "c0..7_WTShare_Fwd"},
+        {"c8_15_L2Last_fwd",    8u, 1u, 0u, StoreMode::kNormalLastVictim,  4u, "c8..15_L2Last_Fwd"},
+        {"split4x2_L2Last_fwd", 8u, 2u, 0u, StoreMode::kNormalLastVictim,  4u, "c0..3+16..19_L2Last"},
+        {"split4x2_WTShare",    8u, 2u, 0u, StoreMode::kWriteThroughShare, 4u, "c0..3+16..19_WTShare"},
+
+        // 2) 16-core single Die: fwd vs rev vs NO-SYNC free STARS launch
+        {"c0_15_L2Last_fwd",    16u, 0u, 0u, StoreMode::kNormalLastVictim, 16u, "c0..15_L2Last_Fwd"},
+        {"c0_15_L2Last_rev",    16u, 0u, 1u, StoreMode::kNormalLastVictim, 16u, "c0..15_L2Last_Rev"},
+        {"c0_15_L2Last_nosync", 16u, 0u, 2u, StoreMode::kNormalLastVictim, 16u, "c0..15_NoSync_Launch"},
+        {"c0_15_L2First_fwd",   16u, 0u, 0u, StoreMode::kNormalFirstVictim,16u, "c0..15_L2First_Fwd"},
+        {"c0_15_WTShare_fwd",   16u, 0u, 0u, StoreMode::kWriteThroughShare,16u, "c0..15_WTShare_Fwd"},
+
+        // 3) 32-core full chip (32 MiB): TRUE L2Last vs L2First vs WT_Share (fwd & rev) + L2 Read control
+        {"c0_31_L2Last_fwd",    32u, 0u, 0u, StoreMode::kNormalLastVictim, 32u, "32Blk_L2Last_Fwd"},
+        {"c0_31_L2Last_rev",    32u, 0u, 1u, StoreMode::kNormalLastVictim, 32u, "32Blk_L2Last_Rev"},
+        {"c0_31_L2First_fwd",   32u, 0u, 0u, StoreMode::kNormalFirstVictim,32u, "32Blk_L2First_Fwd"},
+        {"c0_31_L2First_rev",   32u, 0u, 1u, StoreMode::kNormalFirstVictim,32u, "32Blk_L2First_Rev"},
+        {"c0_31_WTShare_fwd",   32u, 0u, 0u, StoreMode::kWriteThroughShare,32u, "32Blk_WTShare_Fwd"},
+        {"c0_31_L2Read_fwd",    32u, 0u, 4u, StoreMode::kNormalLastVictim, 32u, "32Blk_L2Read_Ctrl"},
+    };
+    for (const auto& kc : cfgs) {
+        BenchArgs a = ctx.make_base_args(BenchCaseId::kStep0c_L2CapReadback);
+        a.placement_mode = static_cast<uint32_t>(PlacementMode::kSpreadSub0);
+        a.sub_mode = 17u;
+        a.dut_cores = kc.nc;
+        a.delay_us = kc.csel;
+        a.l2_read_mode = kc.flags;
+        a.store_mode = static_cast<uint32_t>(kc.smode);
+        a.sweep_bytes = static_cast<uint64_t>(kc.mib) * 1024ull * 1024ull;
+        a.iters = 64u;  // 4 MiB per core timed
+        a.cold_l2 = 1u;
+        const auto ts = ctx.run_trials(a, 1, trials, false);
+        print_csv_row("Step0k_Core", kc.name, kc.nc, kc.tag, 1u, ProbeKind::kNone, 0u, ts, 0.0);
+
+        // Print per-core dur_us and launch skew from last trial
+        uint64_t min_entry = ~0ull, max_entry = 0ull;
+        for (uint32_t i = 0u; i < 32u; ++i) {
+            const auto& s = ctx.last_aiv[i];
+            if (s.role != 1u) continue;
+            if (s.aux_cycles_a < min_entry) min_entry = s.aux_cycles_a;
+            if (s.aux_cycles_a > max_entry) max_entry = s.aux_cycles_a;
+        }
+        std::printf("#PERCORE,%s,entry_skew=%.2fus", kc.name,
+                    (max_entry >= min_entry && min_entry != ~0ull)
+                        ? static_cast<double>(max_entry - min_entry) / kCyclesPerUs : 0.0);
+        for (uint32_t i = 0u; i < 32u; ++i) {
+            const auto& s = ctx.last_aiv[i];
+            if (s.role != 1u) continue;
+            const double d_us = static_cast<double>(s.dur_cycles) / kCyclesPerUs;
+            const double e_us = static_cast<double>(s.aux_cycles_a - min_entry) / kCyclesPerUs;
+            std::printf(",c%u=%.2f(s%llu|+%.1f)", i, d_us,
+                        static_cast<unsigned long long>(s.aux_cycles_b), e_us);
+        }
+        std::printf("\n");
+        std::fflush(stdout);
+    }
+
+    // 4) True StoreMode 64-AIV Full-Duplex (32R + 32W on 32 Blocks) verification: L2First vs L2Last vs WT_Share
+    struct DupCfg { const char* name; StoreMode smode; const char* tag; };
+    const DupCfg dcfgs[] = {
+        {"duplex64_TRUE_L2First",  StoreMode::kNormalFirstVictim, "Packed64_32R32W_TRUE_L2First"},
+        {"duplex64_TRUE_L2Last",   StoreMode::kNormalLastVictim,  "Packed64_32R32W_TRUE_L2Last"},
+        {"duplex64_TRUE_WTShare",  StoreMode::kWriteThroughShare, "Packed64_32R32W_TRUE_WTShare"},
+    };
+    for (const auto& dc : dcfgs) {
+        BenchArgs a = ctx.make_base_args(BenchCaseId::kStep0b_L2CapSweep);
+        a.placement_mode = static_cast<uint32_t>(PlacementMode::kPacked);
+        a.dut_cores = 64u;
+        a.sub_mode = 3u;
+        a.store_mode = static_cast<uint32_t>(dc.smode);
+        a.sweep_bytes = 32ull * 1024ull * 1024ull;
+        a.iters = 64u;
+        a.cold_l2 = 1u;
+        const auto ts = ctx.run_trials(a, 1, trials, false);
+        print_csv_row("Step0k_Duplex", dc.name, 64u, dc.tag, 1u, ProbeKind::kNone, 0u, ts, 0.0);
+    }
+}
+
 void run_step1(BenchContext& ctx, int trials) {
     const uint32_t n_list[] = {1u, 2u, 4u, 8u, 12u, 16u, 22u, 32u};
     const uint32_t same_list[] = {1u, 0u};
@@ -1972,6 +2066,7 @@ int main(int argc, char** argv) {
     if (step == "0y")                  run_step0y(ctx, trials);
     if (step == "0z")                  run_step0z(ctx, trials);
     if (step == "0r")                  run_step0r(ctx, trials);
+    if (step == "0k")                  run_step0k(ctx, trials);
     if (step == "all" || step == "1")  run_step1(ctx, trials);
     if (step == "all" || step == "2")  run_step2(ctx, trials);
     if (step == "all" || step == "3")  run_step3(ctx, trials);
