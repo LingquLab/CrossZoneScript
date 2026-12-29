@@ -46,6 +46,147 @@ __aicore__ inline void run_step0b_l2_cap_sweep(const BenchArgs& args, uint32_t a
                              1u, kChunk, kChunk, asc_load_l2_cache_mode::NOTALLOC_DROP);
     pipe_fence<PIPE_MTE2, PIPE_MTE3>(5u);
 
+    // sub_mode == 4u: Step 0z cross-die read Normal vs NotAlloc 3-phase verification
+    //   32 AIV0 (kSpreadSub0): c0..15 in DDie 0, c16..31 in DDie 1.
+    //   Region A = [0, S) MiB (40 MiB), Region B = [64, 64+S) MiB (aligned to same mod-16M sets!).
+    //   Phase 1: DDie 0 warms A (clean read); DDie 1 warms B (store_mode==0: clean read, ==1: dirty write).
+    //   Phase 2: DDie 0 cross-die reads B using decode_load_mode(l2_read_mode), timed -> aux_a!
+    //   Phase 3 (verify_mode = delay_us):
+    //     0 = DDie 0 re-reads its own A (checks if A was evicted from L2_0)
+    //     1 = DDie 1 re-reads its own B (checks if B was invalidated/evicted from L2_1)
+    //     2 = DDie 0 re-reads B a 2nd time (checks if B was cached into L2_0)
+    if (args.sub_mode == 4u) {
+        const uint64_t s_chunks = args.sweep_bytes / kChunk;  // e.g., 40 MiB = 640 chunks
+        const uint64_t my_chunks = s_chunks / 16ull;          // 40 chunks = 2.5 MiB / core
+        const uint32_t lane = aiv_idx & 15u;
+        const bool is_die0 = (aiv_idx < 16u);
+        const uint64_t base_a = args.int_buf_b_gm;
+        const uint64_t base_b = args.int_buf_b_gm + (64ull * 1024ull * 1024ull);
+
+        auto stream_read = [&](uint64_t region_base, asc_load_l2_cache_mode mode) __aicore__ -> uint64_t {
+            constexpr PipeEvent<PIPE_MTE2, PIPE_S> ev_done{0u};
+            constexpr PipeEvent<PIPE_S, PIPE_MTE2> ev_free{2u};
+            notify<PIPE_S, PIPE_MTE2>(ev_free, 0u);
+            notify<PIPE_S, PIPE_MTE2>(ev_free, 1u);
+            const uint64_t ts = now_cycle();
+            auto issue = [&](uint64_t k, uint32_t st) __aicore__ {
+                const uint64_t off = (static_cast<uint64_t>(lane) * my_chunks + k) * kChunk;
+                auto* src = reinterpret_cast<__gm__ uint8_t*>(static_cast<uintptr_t>(region_base + off));
+                auto* dst = (st == 0u) ? ub0 : ub1;
+                wait<PIPE_S, PIPE_MTE2>(ev_free, st);
+                deep_gemm::copy_gm_to_ub(dst, src, 1u, kChunk, kChunk, mode);
+                notify<PIPE_MTE2, PIPE_S>(ev_done, st);
+            };
+            issue(0ull, 0u);
+            issue(1ull, 1u);
+            for (uint64_t k = 2ull; k < my_chunks; ++k) {
+                const uint32_t st = static_cast<uint32_t>(k & 1u);
+                wait<PIPE_MTE2, PIPE_S>(ev_done, st);
+                notify<PIPE_S, PIPE_MTE2>(ev_free, st);
+                issue(k, st);
+            }
+            wait<PIPE_MTE2, PIPE_S>(ev_done, 0u);
+            notify<PIPE_S, PIPE_MTE2>(ev_free, 0u);
+            wait<PIPE_MTE2, PIPE_S>(ev_done, 1u);
+            notify<PIPE_S, PIPE_MTE2>(ev_free, 1u);
+            wait<PIPE_S, PIPE_MTE2>(ev_free, 0u);
+            wait<PIPE_S, PIPE_MTE2>(ev_free, 1u);
+            asc_sync_pipe(PIPE_ALL);
+            return now_cycle() - ts;
+        };
+
+        auto stream_write = [&](uint64_t region_base, asc_store_l2_cache_mode mode) __aicore__ -> uint64_t {
+            constexpr PipeEvent<PIPE_MTE3, PIPE_S> ev_done{0u};
+            constexpr PipeEvent<PIPE_S, PIPE_MTE3> ev_free{2u};
+            notify<PIPE_S, PIPE_MTE3>(ev_free, 0u);
+            notify<PIPE_S, PIPE_MTE3>(ev_free, 1u);
+            const uint64_t ts = now_cycle();
+            auto issue = [&](uint64_t k, uint32_t st) __aicore__ {
+                const uint64_t off = (static_cast<uint64_t>(lane) * my_chunks + k) * kChunk;
+                auto* dst = reinterpret_cast<__gm__ uint8_t*>(static_cast<uintptr_t>(region_base + off));
+                auto* src = (st == 0u) ? ub0 : ub1;
+                wait<PIPE_S, PIPE_MTE3>(ev_free, st);
+                deep_gemm::copy_ub_to_gm(dst, src, 1u, kChunk, kChunk, mode);
+                notify<PIPE_MTE3, PIPE_S>(ev_done, st);
+            };
+            issue(0ull, 0u);
+            issue(1ull, 1u);
+            for (uint64_t k = 2ull; k < my_chunks; ++k) {
+                const uint32_t st = static_cast<uint32_t>(k & 1u);
+                wait<PIPE_MTE3, PIPE_S>(ev_done, st);
+                notify<PIPE_S, PIPE_MTE3>(ev_free, st);
+                issue(k, st);
+            }
+            wait<PIPE_MTE3, PIPE_S>(ev_done, 0u);
+            notify<PIPE_S, PIPE_MTE3>(ev_free, 0u);
+            wait<PIPE_MTE3, PIPE_S>(ev_done, 1u);
+            notify<PIPE_S, PIPE_MTE3>(ev_free, 1u);
+            wait<PIPE_S, PIPE_MTE3>(ev_free, 0u);
+            wait<PIPE_S, PIPE_MTE3>(ev_free, 1u);
+            asc_sync_pipe(PIPE_ALL);
+            return now_cycle() - ts;
+        };
+
+        // Phase 1: 32 cores warm A (DDie 0) and B (DDie 1)
+        (void)dut_sync_start(ctrl, 32u, 0u, 15000ull);
+        if (is_die0) {
+            (void)stream_read(base_a, asc_load_l2_cache_mode::NORMAL_LAST_VICTIM);
+        } else {
+            if (args.store_mode == 1u) {
+                (void)stream_write(base_b, asc_store_l2_cache_mode::NORMAL_LAST_VICTIM);
+            } else {
+                (void)stream_read(base_b, asc_load_l2_cache_mode::NORMAL_LAST_VICTIM);
+            }
+        }
+        dsb_ddr();
+        if (atomic_add32(&ctrl->producer_done_cnt, 1u) + 1u == 32u) {
+            store64(&ctrl->t_consumer_go_cycle, now_cycle() + 4000ull);
+            dsb_ddr();
+        }
+        uint64_t t_p2 = 0ull;
+        while ((t_p2 = load64(&ctrl->t_consumer_go_cycle)) == 0ull) spin_cycles(32u);
+        while (now_cycle() < t_p2) {}
+
+        // Phase 2: DDie 0 cross-die reads B with target cache hint
+        uint64_t p2_dur = 0ull;
+        if (is_die0) {
+            p2_dur = stream_read(base_b, decode_load_mode(args.l2_read_mode));
+            dsb_ddr();
+            if (atomic_add32(&ctrl->int_ready_cnt, 1u) + 1u == 16u) {
+                store64(&ctrl->int_stop_flag, now_cycle() + 4000ull);
+                dsb_ddr();
+            }
+        }
+        uint64_t t_p3 = 0ull;
+        while ((t_p3 = load64(&ctrl->int_stop_flag)) == 0ull) spin_cycles(32u);
+        while (now_cycle() < t_p3) {}
+
+        // Phase 3: Verify impact on A (DDie 0), B (DDie 1), or 2nd read of B (DDie 0)
+        const uint32_t vmode = args.delay_us;
+        if (vmode == 0u) {
+            if (!is_die0) return;
+            const uint64_t ts = now_cycle();
+            const uint64_t p3_dur = stream_read(base_a, asc_load_l2_cache_mode::NORMAL_LAST_VICTIM);
+            write_out_slot(out, ts, ts + p3_dur, my_chunks * kChunk, p2_dur, p3_dur, my_chunks, 1u);
+        } else if (vmode == 1u) {
+            if (is_die0) {
+                // Report p2_dur via role=0? Better: write p2_dur to aiv_out_gm[aiv_idx] with role=6u?
+                // Even simpler: store max p2_dur in ctrl->reserved or use role=4? We'll record p2_dur in out with role=6u.
+                write_out_slot(out, 0ull, 0ull, my_chunks * kChunk, p2_dur, 0ull, my_chunks, 6u);
+                return;
+            }
+            const uint64_t ts = now_cycle();
+            const uint64_t p3_dur = stream_read(base_b, asc_load_l2_cache_mode::NORMAL_LAST_VICTIM);
+            write_out_slot(out, ts, ts + p3_dur, my_chunks * kChunk, 0ull, p3_dur, my_chunks, 1u);
+        } else {
+            if (!is_die0) return;
+            const uint64_t ts = now_cycle();
+            const uint64_t p3_dur = stream_read(base_b, asc_load_l2_cache_mode::NORMAL_LAST_VICTIM);
+            write_out_slot(out, ts, ts + p3_dur, my_chunks * kChunk, p2_dur, p3_dur, my_chunks, 1u);
+        }
+        return;
+    }
+
     // sub_mode == 2u: 100% steady-state prewarmed L2 hot-write (2 full prewarm rounds -> sync -> timed overwrite)
     // sub_mode == 3u: 100% steady-state prewarmed L2 concurrent R+W (even aiv_idx = L2 read, odd aiv_idx = L2 write)
     if (args.sub_mode == 2u || args.sub_mode == 3u) {

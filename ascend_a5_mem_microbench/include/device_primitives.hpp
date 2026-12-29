@@ -80,6 +80,7 @@ __aicore__ __forceinline__ asc_load_l2_cache_mode decode_load_mode(uint32_t mode
         case 1u: return asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM;
         case 2u: return asc_load_l2_cache_mode::NOTALLOC_DROP;
         case 3u: return asc_load_l2_cache_mode::NOTALLOC_KEEP;
+        case 4u: return asc_load_l2_cache_mode::NOTALLOC_CLEAN;
         case 0u:
         default: return asc_load_l2_cache_mode::NORMAL_LAST_VICTIM;
     }

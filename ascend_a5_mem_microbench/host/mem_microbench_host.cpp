@@ -321,6 +321,15 @@ struct BenchContext {
                 const double w_bw = (w_us > 0.0) ? (static_cast<double>(w_bytes) / 1e9) / (w_us / 1e6) : 0.0;
                 aux_a_vec.push_back(r_bw);     // Read-side wall-clock BW (GB/s)
                 aux_b_vec.push_back(w_bw);     // Write-side wall-clock BW (GB/s)
+            } else if (cid == BenchCaseId::kStep0b_L2CapSweep && base_args.sub_mode == 4u) {
+                uint64_t p2_max = max_aux_a;
+                for (const auto& s : h_aiv) {
+                    if (s.role == 6u && s.aux_cycles_a > p2_max) p2_max = s.aux_cycles_a;
+                }
+                const double p2_us = static_cast<double>(p2_max) / kCyclesPerUs;
+                const double p2_bw = (p2_us > 0.0) ? (static_cast<double>(base_args.sweep_bytes) / 1e9) / (p2_us / 1e6) : 0.0;
+                aux_a_vec.push_back(p2_bw);    // Phase 2 cross-die read B BW (GB/s)
+                aux_b_vec.push_back(p2_us);    // Phase 2 cross-die read B p50 (us)
             } else {
                 aux_a_vec.push_back(static_cast<double>(max_aux_a) / kCyclesPerUs);
                 aux_b_vec.push_back(static_cast<double>(max_aux_b) / kCyclesPerUs);
@@ -1141,6 +1150,48 @@ void run_step0y(BenchContext& ctx, int trials) {
     }
 }
 
+void run_step0z(BenchContext& ctx, int trials) {
+    // Step 0z: Cross-die read Normal vs NotAlloc (Keep / Clean / Drop) on 40 MiB A (DDie0) + 40 MiB B (DDie1)
+    // AuxA = Phase 2 cross-die read B BW (GB/s), AuxB = Phase 2 cross-die read B time (us)
+    // dut_p50_us / dut_bw_gbps = Phase 3 verification read (CheckA on DDie0 / CheckB on DDie1 / ReReadB on DDie0)
+    struct ModeCfg { uint32_t mode; const char* tag; };
+    const ModeCfg modes[] = {
+        {0u, "L2Last"},
+        {1u, "L2First"},
+        {3u, "NotAlloc_Keep"},
+        {4u, "NotAlloc_Clean"},
+        {2u, "NotAlloc_Drop"},
+    };
+    struct VerifyCfg { uint32_t vmode; const char* step_tag; const char* vtag; };
+    const VerifyCfg vcfgs[] = {
+        {0u, "Step0z_CheckA",  "DDie0_ReReadA"},
+        {1u, "Step0z_CheckB",  "DDie1_ReReadB"},
+        {2u, "Step0z_ReReadB", "DDie0_2ndReadB"},
+    };
+    for (uint32_t b_dirty : {0u, 1u}) {
+        const std::string b_tag = (b_dirty == 1u) ? "DirtyB" : "CleanB";
+        for (const auto& vc : vcfgs) {
+            for (const auto& mc : modes) {
+                if (vc.vmode == 2u && mc.mode != 0u && mc.mode != 3u) continue;  // ReReadB only needs L2Last vs Keep
+                BenchArgs a = ctx.make_base_args(BenchCaseId::kStep0b_L2CapSweep);
+                a.placement_mode = static_cast<uint32_t>(PlacementMode::kSpreadSub0);
+                a.dut_cores = 32u;
+                a.sub_mode = 4u;
+                a.store_mode = b_dirty;
+                a.l2_read_mode = mc.mode;
+                a.delay_us = vc.vmode;
+                a.sweep_bytes = 40ull * 1024ull * 1024ull;  // 40 MiB A + 40 MiB B
+                a.cold_l2 = 1u;
+                const auto ts = ctx.run_trials(a, 1, trials, false);
+                print_csv_row(vc.step_tag,
+                              b_tag + "_" + mc.tag + "_" + vc.vtag,
+                              16u, std::string(mc.tag) + "->" + vc.vtag, 1u,
+                              ProbeKind::kNone, 0u, ts, 0.0);
+            }
+        }
+    }
+}
+
 void run_step1(BenchContext& ctx, int trials) {
     const uint32_t n_list[] = {1u, 2u, 4u, 8u, 12u, 16u, 22u, 32u};
     const uint32_t same_list[] = {1u, 0u};
@@ -1832,6 +1883,7 @@ int main(int argc, char** argv) {
     if (step == "0q")                  run_step0q(ctx, trials);
     if (step == "0t")                  run_step0t(ctx, trials);
     if (step == "0y")                  run_step0y(ctx, trials);
+    if (step == "0z")                  run_step0z(ctx, trials);
     if (step == "all" || step == "1")  run_step1(ctx, trials);
     if (step == "all" || step == "2")  run_step2(ctx, trials);
     if (step == "all" || step == "3")  run_step3(ctx, trials);
