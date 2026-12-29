@@ -97,16 +97,19 @@ alloc_mib = round(torch.npu.memory_allocated() / (1024 * 1024), 1)
 if rank == 0:
     print("HOGREADY=" + json.dumps({"used_mib": used_mib, "alloc_mib": alloc_mib}), flush=True)
 
-def poll_mode(cur_mode):
+def poll_mode(cur_mode, force_stop=False):
     if rank == 0:
-        try:
-            with socket.create_connection((ctl_host, ctl_port), timeout=0.5) as s:
-                s.sendall(b"GET\n")
-                data = s.recv(16).decode("ascii", "ignore").strip()
-                if data in ("IDLE", "RUN", "STOP"):
-                    cur_mode = data
-        except Exception:
-            pass
+        if force_stop:
+            cur_mode = "STOP"
+        else:
+            try:
+                with socket.create_connection((ctl_host, ctl_port), timeout=0.5) as s:
+                    s.sendall(b"GET\n")
+                    data = s.recv(16).decode("ascii", "ignore").strip()
+                    if data in ("IDLE", "RUN", "STOP"):
+                        cur_mode = data
+            except Exception:
+                pass
     obj = [cur_mode]
     dist.broadcast_object_list(obj, src=0, group=ctl_pg)
     return obj[0]
@@ -114,20 +117,22 @@ def poll_mode(cur_mode):
 deadline = time.monotonic() + max(dur_s, 140.0)
 run_deadline = None
 mode = "IDLE"
-last_poll = 0.0
 run_iters = 0
 run_s = 0.0
-while time.monotonic() < deadline:
+last_log = 0.0
+poll_every = max(1, 20 if buf_mb <= 64 else 8)
+while True:
     now = time.monotonic()
-    if mode != "RUN" or now - last_poll >= 0.05:
-        new_mode = poll_mode(mode)
+    if mode != "RUN" or (run_iters % poll_every == 0):
+        force_stop = (now >= deadline) or (run_deadline is not None and now >= run_deadline)
+        new_mode = poll_mode(mode, force_stop=force_stop)
         if new_mode == "RUN" and mode != "RUN":
             run_deadline = now + 80.0
+            last_log = now
             if rank == 0:
                 print(f"HOGACTIVE={time.monotonic():.3f}", flush=True)
         mode = new_mode
-        last_poll = now
-    if mode == "STOP" or (run_deadline is not None and now >= run_deadline):
+    if mode == "STOP":
         break
     if mode == "IDLE":
         time.sleep(0.02)
@@ -141,6 +146,10 @@ while time.monotonic() < deadline:
         time.sleep(sleep_ms / 1000.0)
     run_iters += 1
     run_s += time.monotonic() - ts
+    if rank == 0 and (run_iters == 1 or time.monotonic() - last_log >= 0.5):
+        g_cur = round((run_iters * buf_mb * 1024 * 1024 / 1e9) / run_s, 2) if run_s > 0 else 0.0
+        print(f"HOGRUN={run_iters},{round(run_s,3)},{g_cur}", flush=True)
+        last_log = time.monotonic()
 
 if rank == 0:
     g = round((run_iters * buf_mb * 1024 * 1024 / 1e9) / run_s, 2) if run_s > 0 else 0.0
@@ -631,10 +640,10 @@ def main():
         ctl.close()
         _kill_own_hogs()
         # Forward remote CtlServer TCP traffic when worker_ips[0] is not local worker-0
-        code_hd = f"import pathlib; p=pathlib.Path({(lt + '/hog_e1_r0_d0.log')!r}); print(p.read_text(encoding='utf-8',errors='replace')[-600:]) if p.is_file() else print('')"
+        code_hd = f"import pathlib; p=pathlib.Path({(lt + '/hog_e1_r0_d0.log')!r}); print(p.read_text(encoding='utf-8',errors='replace')[-1500:]) if p.is_file() else print('')"
         av_hd = ["python3", "-B", "-c", code_hd] if worker_ips[0] == my_ip else _ssh(worker_ips[0], f"python3 -B -c {shlex.quote(code_hd)}")
         r_hd = subprocess.run(av_hd, capture_output=True, text=True, timeout=15)
-        hog_log_tail = (r_hd.stdout or "").strip()[-400:]
+        hog_log_tail = (r_hd.stdout or "").strip()[-1200:]
         for ln in (r_hd.stdout or "").splitlines():
             if "HOGDONE=" in ln:
                 hog_done = json.loads(ln.split("HOGDONE=", 1)[1].strip())
