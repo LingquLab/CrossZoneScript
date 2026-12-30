@@ -562,6 +562,7 @@ __aicore__ inline void run_step0c_l2_readback_aiv(const BenchArgs& args, uint32_
         return;
     }
 
+    if (args.sub_mode == 20u) return;  // Step 0n AIC-only arbitrary mask hot L2 write/read
     if (args.sub_mode == 18u) {
         // Step 0m: Arbitrary 32-bit physical-core mask in args.delay_us (kSpreadSub0, aiv_idx 0..31)
         if (aiv_idx >= 32u) return;
@@ -1117,6 +1118,129 @@ __aicore__ inline void run_step0c_l2_readback_aic(const BenchArgs& args, uint32_
     }
 
     if (args.sub_mode == 17u || args.sub_mode == 18u) return;  // Step 0k/0m AIV-only
+    if (args.sub_mode == 20u) {
+        // Step 0n: AIC arbitrary 32-bit physical-core mask in args.delay_us
+        //   l2_read_mode == 0 -> AIC Fixpipe L0C->GM hot L2 write (64 KiB, NORMAL_LAST_VICTIM)
+        //   l2_read_mode == 1 -> AIC MTE2 GM->L1 hot L2 read (64 KiB, NORMAL_LAST_VICTIM)
+        if (aic_idx >= 32u) return;
+        const uint32_t mask = args.delay_us;
+        if (((mask >> aic_idx) & 1u) == 0u) return;
+        uint32_t n_act = 0u, rank = 0u;
+        for (uint32_t b = 0u; b < 32u; ++b) {
+            if ((mask >> b) & 1u) {
+                if (b == aic_idx) rank = n_act;
+                ++n_act;
+            }
+        }
+        if (n_act == 0u) return;
+
+        auto* ctrl = reinterpret_cast<__gm__ BenchSyncCtrl*>(static_cast<uintptr_t>(args.sync_ctrl_gm));
+        auto* out  = reinterpret_cast<__gm__ WorkerOutSlot*>(static_cast<uintptr_t>(args.aic_out_gm)) + aic_idx;
+        constexpr uint32_t kChunk = kProbeChunkBytes;  // 64 KiB
+        constexpr uint64_t kSliceChunks = 8ull;        // 512 KiB per active core (disjoint)
+        const uint64_t my_base_chunk = static_cast<uint64_t>(rank) * kSliceChunks;
+        const uint64_t timed_iters = 64ull;            // 4 MiB per core timed
+        const uint64_t base_gm = args.int_buf_b_gm;
+        const bool is_read = (args.l2_read_mode == 1u);
+
+        if (!is_read) {
+            constexpr l0c_ptr<float> kL0C(128u, 128u, 0u);  // 64 KiB
+            // 2 full prewarm passes
+            for (uint32_t pass = 0u; pass < 2u; ++pass) {
+                for (uint64_t c = 0ull; c < kSliceChunks; ++c) {
+                    copy_l0c_to_gm<float, float>(
+                        reinterpret_cast<__gm__ float*>(static_cast<uintptr_t>(base_gm + (my_base_chunk + c) * kChunk)),
+                        kL0C, 128u, 128u, 128u,
+                        asc_store_l2_cache_mode::NORMAL_LAST_VICTIM,
+                        asc_quant_mode::NoQuant, false, false,
+                        asc_unit_flag_mode::DISABLE);
+                    pipe_fence<PIPE_FIX, PIPE_FIX>(5u);
+                }
+            }
+            asc_sync_pipe(PIPE_ALL);
+
+            const uint64_t t_start = dut_sync_start(ctrl, n_act, 0u, 15000ull);
+            constexpr PipeEvent<PIPE_FIX, PIPE_S> ev_done{0u};
+            constexpr PipeEvent<PIPE_S, PIPE_FIX> ev_free{2u};
+            notify<PIPE_S, PIPE_FIX>(ev_free, 0u);
+            notify<PIPE_S, PIPE_FIX>(ev_free, 1u);
+            auto issue_w = [&](uint64_t k, uint32_t st) __aicore__ {
+                const uint64_t c = k & 7ull;
+                wait<PIPE_S, PIPE_FIX>(ev_free, st);
+                copy_l0c_to_gm<float, float>(
+                    reinterpret_cast<__gm__ float*>(static_cast<uintptr_t>(base_gm + (my_base_chunk + c) * kChunk)),
+                    kL0C, 128u, 128u, 128u,
+                    asc_store_l2_cache_mode::NORMAL_LAST_VICTIM,
+                    asc_quant_mode::NoQuant, false, false,
+                    asc_unit_flag_mode::DISABLE);
+                notify<PIPE_FIX, PIPE_S>(ev_done, st);
+            };
+            issue_w(0ull, 0u);
+            issue_w(1ull, 1u);
+            for (uint64_t k = 2ull; k < timed_iters; ++k) {
+                const uint32_t st = static_cast<uint32_t>(k & 1u);
+                wait<PIPE_FIX, PIPE_S>(ev_done, st);
+                notify<PIPE_S, PIPE_FIX>(ev_free, st);
+                issue_w(k, st);
+            }
+            wait<PIPE_FIX, PIPE_S>(ev_done, 0u);
+            notify<PIPE_S, PIPE_FIX>(ev_free, 0u);
+            wait<PIPE_FIX, PIPE_S>(ev_done, 1u);
+            notify<PIPE_S, PIPE_FIX>(ev_free, 1u);
+            wait<PIPE_S, PIPE_FIX>(ev_free, 0u);
+            wait<PIPE_S, PIPE_FIX>(ev_free, 1u);
+            asc_sync_pipe(PIPE_ALL);
+            const uint64_t t_end = now_cycle();
+            write_out_slot(out, t_start, t_end, timed_iters * kChunk, 0ull, rank, timed_iters, 3u);
+        } else {
+            // AIC MTE2 hot L2 read control (128x512 FP8 = 64 KiB)
+            for (uint32_t pass = 0u; pass < 2u; ++pass) {
+                for (uint64_t c = 0ull; c < kSliceChunks; ++c) {
+                    l1_ptr<float8_e4m3_t, Major::K> l1_dst(128u, 512u, 0u);
+                    copy_gm_to_l1(
+                        l1_dst,
+                        gm_ptr<float8_e4m3_t, Major::K>(512u, static_cast<uintptr_t>(base_gm + (my_base_chunk + c) * kChunk)),
+                        128u, 512u, asc_load_l2_cache_mode::NORMAL_LAST_VICTIM);
+                    pipe_fence<PIPE_MTE2, PIPE_MTE2>(5u);
+                }
+            }
+            asc_sync_pipe(PIPE_ALL);
+
+            const uint64_t t_start = dut_sync_start(ctrl, n_act, 0u, 15000ull);
+            constexpr PipeEvent<PIPE_MTE2, PIPE_S> ev_done{0u};
+            constexpr PipeEvent<PIPE_S, PIPE_MTE2> ev_free{2u};
+            notify<PIPE_S, PIPE_MTE2>(ev_free, 0u);
+            notify<PIPE_S, PIPE_MTE2>(ev_free, 1u);
+            auto issue_r = [&](uint64_t k, uint32_t st) __aicore__ {
+                const uint64_t c = k & 7ull;
+                wait<PIPE_S, PIPE_MTE2>(ev_free, st);
+                l1_ptr<float8_e4m3_t, Major::K> l1_dst(128u, 512u, static_cast<uintptr_t>(st * kChunk));
+                copy_gm_to_l1(
+                    l1_dst,
+                    gm_ptr<float8_e4m3_t, Major::K>(512u, static_cast<uintptr_t>(base_gm + (my_base_chunk + c) * kChunk)),
+                    128u, 512u, asc_load_l2_cache_mode::NORMAL_LAST_VICTIM);
+                notify<PIPE_MTE2, PIPE_S>(ev_done, st);
+            };
+            issue_r(0ull, 0u);
+            issue_r(1ull, 1u);
+            for (uint64_t k = 2ull; k < timed_iters; ++k) {
+                const uint32_t st = static_cast<uint32_t>(k & 1u);
+                wait<PIPE_MTE2, PIPE_S>(ev_done, st);
+                notify<PIPE_S, PIPE_MTE2>(ev_free, st);
+                issue_r(k, st);
+            }
+            wait<PIPE_MTE2, PIPE_S>(ev_done, 0u);
+            notify<PIPE_S, PIPE_MTE2>(ev_free, 0u);
+            wait<PIPE_MTE2, PIPE_S>(ev_done, 1u);
+            notify<PIPE_S, PIPE_MTE2>(ev_free, 1u);
+            wait<PIPE_S, PIPE_MTE2>(ev_free, 0u);
+            wait<PIPE_S, PIPE_MTE2>(ev_free, 1u);
+            asc_sync_pipe(PIPE_ALL);
+            const uint64_t t_end = now_cycle();
+            write_out_slot(out, t_start, t_end, timed_iters * kChunk, 0ull, rank, timed_iters, 3u);
+        }
+        return;
+    }
     if (args.sub_mode == 16u) {
         bool is_active = false, is_writer = false;
         uint32_t slice_id = 0u, total_active = 0u;

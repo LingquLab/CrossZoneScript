@@ -4,6 +4,7 @@
 
 #include <acl/acl.h>
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -1482,6 +1483,245 @@ void run_step0v(BenchContext& ctx, int trials) {
     }
 }
 
+void run_step0n(BenchContext& ctx, int trials) {
+    // Step 0n: Complete VRING verification suite (all 4 remaining gaps on a 2nd physical card):
+    //   1) Full 32-core & per-Die AIV hot write -> auto-fit 3x6 physical VRING grid (P0..P17 minus 2 PG cores)
+    //   2) Isolated 3-core single-VRING hit vs 3-core swap-mid vs 2-core outer vs <=2/ring 8-core vs 8-slow-only (both DDie0 & DDie1!)
+    //   3) AIC Fixpipe 32-core / per-Die / 3-core VRING write + AIC 32-core L2 read control
+    //   4) 64-AIV L2 Full-Duplex per-Block Read & Write durations
+    auto popcnt32 = [](uint32_t m) -> uint32_t {
+        uint32_t c = 0u;
+        for (uint32_t b = 0u; b < 32u; ++b) if ((m >> b) & 1u) ++c;
+        return c;
+    };
+
+    auto run_aiv_mask = [&](const char* step, const std::string& name, uint32_t mask, const std::string& desc) {
+        const uint32_t nc = popcnt32(mask);
+        BenchArgs a = ctx.make_base_args(BenchCaseId::kStep0c_L2CapReadback);
+        a.placement_mode = static_cast<uint32_t>(PlacementMode::kSpreadSub0);
+        a.sub_mode = 18u;
+        a.dut_cores = nc;
+        a.delay_us = mask;
+        a.cold_l2 = 1u;
+        const auto ts = ctx.run_trials(a, 1, trials, false);
+        print_csv_row(step, name, nc, desc, 1u, ProbeKind::kNone, 0u, ts, 0.0);
+        std::array<double, 32> durs{};
+        std::printf("#PERCORE,%s", name.c_str());
+        for (uint32_t i = 0u; i < 32u; ++i) {
+            const auto& s = ctx.last_aiv[i];
+            if (s.role != 1u) continue;
+            durs[i] = static_cast<double>(s.dur_cycles) / kCyclesPerUs;
+            std::printf(",c%u=%.2f", i, durs[i]);
+        }
+        std::printf("\n");
+        std::fflush(stdout);
+        return durs;
+    };
+
+    auto run_aic_mask = [&](const char* step, const std::string& name, uint32_t mask, bool is_read, const std::string& desc) {
+        const uint32_t nc = popcnt32(mask);
+        BenchArgs a = ctx.make_base_args(BenchCaseId::kStep0c_L2CapReadback);
+        a.placement_mode = static_cast<uint32_t>(PlacementMode::kSpreadSub0);
+        a.sub_mode = 20u;
+        a.dut_cores = nc;
+        a.delay_us = mask;
+        a.l2_read_mode = is_read ? 1u : 0u;
+        a.cold_l2 = 1u;
+        const auto ts = ctx.run_trials(a, 1, trials, true);
+        print_csv_row(step, name, nc, desc, 1u, ProbeKind::kNone, 0u, ts, 0.0);
+        std::printf("#PERCORE,%s", name.c_str());
+        for (uint32_t i = 0u; i < 32u; ++i) {
+            const auto& s = ctx.last_aic[i];
+            if (s.role != 3u) continue;
+            std::printf(",c%u=%.2f", i, static_cast<double>(s.dur_cycles) / kCyclesPerUs);
+        }
+        std::printf("\n");
+        std::fflush(stdout);
+    };
+
+    struct DieFit {
+        uint32_t slow_mask = 0u;       // 16-bit local mask
+        int pg_a = -1, pg_b = -1;
+        int best_match = 0;
+        std::vector<std::vector<uint32_t>> vrings;  // 6 VRINGs, global core IDs
+    };
+
+    auto fit_die = [](const std::array<double, 32>& durs, uint32_t die_id) -> DieFit {
+        DieFit f;
+        const uint32_t base = die_id * 16u;
+        double min_d = 1e9;
+        for (uint32_t i = 0u; i < 16u; ++i) {
+            if (durs[base + i] > 0.0 && durs[base + i] < min_d) min_d = durs[base + i];
+        }
+        for (uint32_t i = 0u; i < 16u; ++i) {
+            if (durs[base + i] > min_d + 1.5) f.slow_mask |= (1u << i);
+        }
+
+        // Physical 3x6 VRING grid before PG binning:
+        // VRING0=[0,2,4], VRING1=[1,3,5], VRING2=[6,8,10], VRING3=[7,9,11], VRING4=[12,14,16], VRING5=[13,15,17]
+        static constexpr int kPhys[6][3] = {
+            {0, 2, 4}, {1, 3, 5}, {6, 8, 10}, {7, 9, 11}, {12, 14, 16}, {13, 15, 17}
+        };
+        for (int a = 0; a < 18; ++a) {
+            for (int b = a + 1; b < 18; ++b) {
+                int p2l[18];
+                int cur = 0;
+                for (int p = 0; p < 18; ++p) p2l[p] = (p == a || p == b) ? -1 : cur++;
+                uint32_t pred_slow = 0u;
+                std::vector<std::vector<uint32_t>> cand_vr(6);
+                for (int v = 0; v < 6; ++v) {
+                    for (int r = 0; r < 3; ++r) {
+                        int lid = p2l[kPhys[v][r]];
+                        if (lid >= 0) cand_vr[v].push_back(base + static_cast<uint32_t>(lid));
+                    }
+                    if (cand_vr[v].size() == 3u) {
+                        // Outer 2 cores (row 0 and row 2) are slow
+                        pred_slow |= (1u << (cand_vr[v][0] - base));
+                        pred_slow |= (1u << (cand_vr[v][2] - base));
+                    }
+                }
+                int match = 0;
+                for (uint32_t i = 0u; i < 16u; ++i) {
+                    if (((pred_slow >> i) & 1u) == ((f.slow_mask >> i) & 1u)) ++match;
+                }
+                if (match > f.best_match) {
+                    f.best_match = match;
+                    f.pg_a = a;
+                    f.pg_b = b;
+                    f.vrings = std::move(cand_vr);
+                }
+            }
+        }
+        std::printf("#FIT,DDie%u,best_match=%d/16,pg=(P%d,P%d),slow_mask=0x%04x",
+                    die_id, f.best_match, f.pg_a, f.pg_b, f.slow_mask);
+        for (int v = 0; v < 6; ++v) {
+            std::printf(",V%d=[", v);
+            for (size_t j = 0; j < f.vrings[v].size(); ++j) {
+                std::printf("%s%u", j ? "," : "", f.vrings[v][j]);
+            }
+            std::printf("]");
+        }
+        std::printf("\n");
+        std::fflush(stdout);
+        return f;
+    };
+
+    // 1) Cross-card full 32-core & per-Die AIV hot write
+    (void)run_aiv_mask("Step0n_Full", "n_aiv32_all", 0xFFFFFFFFu, "AIV32_HotW_All");
+    const auto d0_durs = run_aiv_mask("Step0n_Full", "n_aiv16_d0", 0x0000FFFFu, "AIV16_HotW_DDie0");
+    const auto d1_durs = run_aiv_mask("Step0n_Full", "n_aiv16_d1", 0xFFFF0000u, "AIV16_HotW_DDie1");
+
+    const DieFit fit0 = fit_die(d0_durs, 0u);
+    const DieFit fit1 = fit_die(d1_durs, 1u);
+
+    auto run_die_isolated = [&](const DieFit& fit, uint32_t die_id) {
+        const std::string pfx = "n_d" + std::to_string(die_id) + "_";
+        // Find first two 3-core VRINGs and one core from a different VRING
+        std::vector<int> full3;
+        for (int v = 0; v < 6; ++v) if (fit.vrings[v].size() == 3u) full3.push_back(v);
+        if (full3.empty()) return;
+
+        const auto& vr0 = fit.vrings[full3[0]];
+        uint32_t alt_core = 999u;
+        for (int v = 0; v < 6; ++v) {
+            if (v != full3[0] && !fit.vrings[v].empty()) { alt_core = fit.vrings[v][0]; break; }
+        }
+
+        // a) Isolated 3-core single-VRING hit (ONLY 3 cores on the entire chip!)
+        const uint32_t m_3hit0 = (1u << vr0[0]) | (1u << vr0[1]) | (1u << vr0[2]);
+        (void)run_aiv_mask("Step0n_Iso3", pfx + "3core_vringA_hit", m_3hit0,
+                           "3c_SameVRING_" + std::to_string(vr0[0]) + "_" + std::to_string(vr0[1]) + "_" + std::to_string(vr0[2]));
+
+        if (full3.size() >= 2u) {
+            const auto& vr1 = fit.vrings[full3[1]];
+            const uint32_t m_3hit1 = (1u << vr1[0]) | (1u << vr1[1]) | (1u << vr1[2]);
+            (void)run_aiv_mask("Step0n_Iso3", pfx + "3core_vringB_hit", m_3hit1,
+                               "3c_SameVRING_" + std::to_string(vr1[0]) + "_" + std::to_string(vr1[1]) + "_" + std::to_string(vr1[2]));
+        }
+
+        // b) Isolated 3-core swap-mid (replace middle core with alt_core from another VRING -> expect ZERO skew!)
+        if (alt_core < 32u) {
+            const uint32_t m_3miss = (1u << vr0[0]) | (1u << alt_core) | (1u << vr0[2]);
+            (void)run_aiv_mask("Step0n_Iso3", pfx + "3core_swap_mid", m_3miss,
+                               "3c_DiffVRING_" + std::to_string(vr0[0]) + "_" + std::to_string(alt_core) + "_" + std::to_string(vr0[2]));
+        }
+
+        // c) Isolated 2-core outer pair of that 3-core VRING (expect ZERO skew!)
+        const uint32_t m_2out = (1u << vr0[0]) | (1u << vr0[2]);
+        (void)run_aiv_mask("Step0n_Iso3", pfx + "2core_outer", m_2out,
+                           "2c_SameVRING_" + std::to_string(vr0[0]) + "_" + std::to_string(vr0[2]));
+
+        // d) 8 cores on this Die with <= 2 cores per VRING (pick up to 2 from first 4 non-empty VRINGs)
+        uint32_t m_8le2 = 0u;
+        uint32_t picked = 0u;
+        for (int v = 0; v < 6 && picked < 8u; ++v) {
+            for (size_t j = 0; j < fit.vrings[v].size() && j < 2u && picked < 8u; ++j) {
+                m_8le2 |= (1u << fit.vrings[v][j]);
+                ++picked;
+            }
+        }
+        (void)run_aiv_mask("Step0n_Sub8", pfx + "8core_le2perring", m_8le2, "8c_Max2PerVRING");
+
+        // e) All 8 slow cores ONLY (2 per 3-core VRING -> expect fast recovery!)
+        const uint32_t m_8slow = fit.slow_mask << (die_id * 16u);
+        if (m_8slow != 0u) {
+            (void)run_aiv_mask("Step0n_Sub8", pfx + "8slow_only", m_8slow, "8c_SlowOnly_2PerVRING");
+        }
+    };
+
+    run_die_isolated(fit0, 0u);
+    run_die_isolated(fit1, 1u);
+
+    // 4) AIC Fixpipe hot L2 write & AIC L2 read control
+    run_aic_mask("Step0n_AIC", "n_aic32_fixw_all", 0xFFFFFFFFu, false, "AIC32_FixpipeW_All");
+    run_aic_mask("Step0n_AIC", "n_aic16_fixw_d0",  0x0000FFFFu, false, "AIC16_FixpipeW_DDie0");
+    run_aic_mask("Step0n_AIC", "n_aic16_fixw_d1",  0xFFFF0000u, false, "AIC16_FixpipeW_DDie1");
+    for (int v = 0; v < 6; ++v) {
+        if (fit0.vrings[v].size() == 3u) {
+            const auto& vr0 = fit0.vrings[v];
+            uint32_t alt = 999u;
+            for (int u = 0; u < 6; ++u) if (u != v && !fit0.vrings[u].empty()) { alt = fit0.vrings[u][0]; break; }
+            run_aic_mask("Step0n_AIC", "n_aic3_d0_vring_hit",
+                         (1u << vr0[0]) | (1u << vr0[1]) | (1u << vr0[2]), false, "AIC3_FixW_SameVRING");
+            if (alt < 32u) {
+                run_aic_mask("Step0n_AIC", "n_aic3_d0_swap_mid",
+                             (1u << vr0[0]) | (1u << alt) | (1u << vr0[2]), false, "AIC3_FixW_DiffVRING");
+            }
+            break;
+        }
+    }
+    run_aic_mask("Step0n_AIC", "n_aic32_read_ctrl", 0xFFFFFFFFu, true, "AIC32_L2Read_Ctrl");
+
+    // 5) 64-AIV L2 Full-Duplex (32R + 32W on 32 Blocks) per-Block R & W durations!
+    {
+        BenchArgs a = ctx.make_base_args(BenchCaseId::kStep0b_L2CapSweep);
+        a.placement_mode = static_cast<uint32_t>(PlacementMode::kPacked);
+        a.dut_cores = 64u;
+        a.sub_mode = 3u;
+        a.store_mode = static_cast<uint32_t>(StoreMode::kNormalLastVictim);
+        a.sweep_bytes = 32ull * 1024ull * 1024ull;
+        a.iters = 64u;
+        a.cold_l2 = 1u;
+        const auto ts = ctx.run_trials(a, 1, trials, false);
+        print_csv_row("Step0n_Duplex", "n_duplex64_L2Last", 64u, "Packed64_32R32W_L2Last",
+                      1u, ProbeKind::kNone, 0u, ts, 0.0);
+        std::printf("#PERCORE,n_duplex64_R");
+        for (uint32_t i = 0u; i < 64u; ++i) {
+            const auto& s = ctx.last_aiv[i];
+            if (s.role != 1u || s.aux_cycles_a != 0ull) continue;
+            std::printf(",c%uR=%.2f", i >> 1u, static_cast<double>(s.dur_cycles) / kCyclesPerUs);
+        }
+        std::printf("\n#PERCORE,n_duplex64_W");
+        for (uint32_t i = 0u; i < 64u; ++i) {
+            const auto& s = ctx.last_aiv[i];
+            if (s.role != 1u || s.aux_cycles_a != 1ull) continue;
+            std::printf(",c%uW=%.2f", i >> 1u, static_cast<double>(s.dur_cycles) / kCyclesPerUs);
+        }
+        std::printf("\n");
+        std::fflush(stdout);
+    }
+}
+
 void run_step1(BenchContext& ctx, int trials) {
     const uint32_t n_list[] = {1u, 2u, 4u, 8u, 12u, 16u, 22u, 32u};
     const uint32_t same_list[] = {1u, 0u};
@@ -2178,6 +2418,7 @@ int main(int argc, char** argv) {
     if (step == "0k")                  run_step0k(ctx, trials);
     if (step == "0m")                  run_step0m(ctx, trials);
     if (step == "0v")                  run_step0v(ctx, trials);
+    if (step == "0n")                  run_step0n(ctx, trials);
     if (step == "all" || step == "1")  run_step1(ctx, trials);
     if (step == "all" || step == "2")  run_step2(ctx, trials);
     if (step == "all" || step == "3")  run_step3(ctx, trials);
