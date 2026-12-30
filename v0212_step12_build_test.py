@@ -323,7 +323,9 @@ plan8 = build_link_plan(rows8, 0, profile="full7")
 g8 = (ct.c_int32 * len(plan8.domain_global_ranks))(*plan8.domain_global_ranks)
 sp8, nsp8, pr8, npr8 = _encode_layers(plan8.all_prime_layers)
 h8 = ct.c_void_p(0)
+opts0_8 = TxrLinkInitOptions(ct.sizeof(TxrLinkInitOptions), 0, 1 << 30, ct.c_void_p(0), -1, 0, None, (ct.c_uint64 * 4)(0,0,0,0))
 opts8 = TxrLinkInitOptions(ct.sizeof(TxrLinkInitOptions), 32, 1 << 30, ct.c_void_p(0), -1, 0, None, (ct.c_uint64 * 4)(0,0,0,0))
+rc_f0_8 = lib.TxrLinkInitAndPrime(TXR_LINK_ABI_VERSION, 0, 8, g8, sp8, nsp8, pr8, npr8, ct.byref(opts0_8), ct.byref(h8))
 rc_c8 = lib.TxrLinkInitAndPrime(TXR_LINK_ABI_VERSION, 0, 8, g8, sp8, nsp8, pr8, npr8, ct.byref(opts8), ct.byref(h8))
 
 rows128 = [{"rank": r, "device": r % 8, "host": f"s{r//8}", "chassis": f"c{r//64}", "pod": "sp0"} for r in range(128)]
@@ -331,12 +333,14 @@ plan128 = build_link_plan(rows128, 0, profile="full7", include_round_robin_16p=T
 g128 = (ct.c_int32 * len(plan128.domain_global_ranks))(*plan128.domain_global_ranks)
 sp128, nsp128, pr128, npr128 = _encode_layers(plan128.all_prime_layers)
 h128 = ct.c_void_p(0)
+opts_0 = TxrLinkInitOptions(ct.sizeof(TxrLinkInitOptions), 0, 1 << 30, ct.c_void_p(0), -1, 0, None, (ct.c_uint64 * 4)(0,0,0,0))
 opts_c = TxrLinkInitOptions(ct.sizeof(TxrLinkInitOptions), 32, 1 << 30, ct.c_void_p(0), -1, 0, None, (ct.c_uint64 * 4)(0,0,0,0))
 opts_cb = TxrLinkInitOptions(ct.sizeof(TxrLinkInitOptions), 32 | 16, 1 << 30, ct.c_void_p(0), -1, 0, None, (ct.c_uint64 * 4)(0,0,0,0))
 opts_sz = TxrLinkInitOptions(80, 32, 1 << 30, ct.c_void_p(0), -1, 0, None, (ct.c_uint64 * 4)(0,0,0,0))
 rc_bad_abi = lib.TxrLinkInitAndPrime(0, 0, 128, g128, sp128, nsp128, pr128, npr128, ct.byref(opts_c), ct.byref(h128))
 rc_bad_sz = lib.TxrLinkInitAndPrime(TXR_LINK_ABI_VERSION, 0, 128, g128, sp128, nsp128, pr128, npr128, ct.byref(opts_sz), ct.byref(h128))
 rc_cb = lib.TxrLinkInitAndPrime(TXR_LINK_ABI_VERSION, 0, 128, g128, sp128, nsp128, pr128, npr128, ct.byref(opts_cb), ct.byref(h128))
+rc_f0_128 = lib.TxrLinkInitAndPrime(TXR_LINK_ABI_VERSION, 0, 128, g128, sp128, nsp128, pr128, npr128, ct.byref(opts_0), ct.byref(h128))
 rc_c128 = lib.TxrLinkInitAndPrime(TXR_LINK_ABI_VERSION, 0, 128, g128, sp128, nsp128, pr128, npr128, ct.byref(opts_c), ct.byref(h128))
 print(json.dumps({
     "abi_version": TXR_LINK_ABI_VERSION,
@@ -344,6 +348,7 @@ print(json.dumps({
     "n_specs_8p": nsp8, "n_specs_128p": nsp128, "n_peers_128p": npr128,
     "rc_bad_abi": rc_bad_abi, "rc_bad_sz": rc_bad_sz,
     "rc_compact_plus_schemeb": rc_cb,
+    "rc_f0_8p": rc_f0_8, "rc_f0_128p": rc_f0_128,
     "rc_compact_8p": rc_c8, "rc_compact_128p": rc_c128,
     "handle_after": int(h128.value or 0) or int(h8.value or 0),
 }))
@@ -443,6 +448,16 @@ def main() -> int:
     res = json.loads(so.split("B0212\n", 1)[1].split("E0212", 1)[0].strip())
     res["fetch_head"] = fhead
     res["src_archive"] = {"path": str(tgz_local), "size": len(src_raw), "sha256": src_sha}
+    if args.get("check_ports"):
+        import socket
+        cp = {}
+        for p in args["check_ports"]:
+            try:
+                with socket.create_connection((args["entry_host"], int(p)), timeout=2.5):
+                    cp[str(p)] = "tcp_open"
+            except Exception as exc:
+                cp[str(p)] = type(exc).__name__
+        res["other_ports"] = cp
 
     if "wheel" in res and res.get("have_ibverbs_header") and res.get("resident_link_on"):
         whl_dst = out_dir / res["wheel"]["name"]
