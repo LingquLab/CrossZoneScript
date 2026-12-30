@@ -69,7 +69,7 @@ def main() -> int:
     if key is None:
         sys.stderr.write("KEY_NOT_FOUND\n")
         return 2
-    res = mw.run_across_workers(parsed, key, CMD, max_workers=16, timeout=30)
+    res = mw.run_remote(parsed, key, (30000, 30200), 31000, CMD, None, 60)
     compact = {
         "ma_job_name": res.get("ma_job_name"),
         "shared_nfs_mounts": res.get("shared_nfs_mounts"),
