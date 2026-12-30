@@ -406,11 +406,15 @@ def _run_case(tag, seg_steps, seg_keep, train_iters, trig_seq, base_dir, cfg, wo
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
         node_rcs = dict(ex.map(launch, list(enumerate(worker_ips))))
-    stop_w_file.write_text("1", encoding="utf-8")
+    try:
+        av_s = ["bash", "-c", f"touch {shlex.quote(str(stop_w_file))}"] if worker_ips[0] == my_ip else _ssh(worker_ips[0], f"touch {shlex.quote(str(stop_w_file))}")
+        subprocess.run(av_s, capture_output=True, text=True, timeout=10)
+    except Exception:
+        pass
     trig_evts = []
     try:
-        wso, _ = w_proc.communicate(timeout=8)
-        wso = (wso or "").replace("\r", "")
+        w_proc.wait(timeout=8)
+        wso = (w_proc.stdout.read() or "").replace("\r", "")
         if "BW\n" in wso and "\nEW" in wso:
             trig_evts = json.loads(wso.split("BW\n", 1)[1].split("\nEW", 1)[0].strip())
     except subprocess.TimeoutExpired:
@@ -418,6 +422,11 @@ def _run_case(tag, seg_steps, seg_keep, train_iters, trig_seq, base_dir, cfg, wo
             os.killpg(w_proc.pid, signal.SIGKILL)
         except OSError:
             pass
+    try:
+        w_proc.stdout.close()
+        w_proc.stderr.close()
+    except Exception:
+        pass
     wall_s = round(time.monotonic() - t0, 2)
     time.sleep(2.5)
     if not trig_evts and watch_log.is_file():
