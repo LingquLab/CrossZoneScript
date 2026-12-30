@@ -152,7 +152,7 @@ while true; do
   for cg in "${CAND_GROUPS[@]}"; do
     read -r -a arr <<< "$cg"
     if msg=$(check_group_free "${arr[@]}"); then
-      sleep 8
+      sleep 12
       if msg2=$(check_group_free "${arr[@]}"); then
         chosen="$cg"
         break
@@ -168,7 +168,7 @@ while true; do
     break
   fi
   echo "WAIT_FOREIGN waited=${waited}s${diag}"
-  if [ "$waited" -ge 300 ]; then
+  if [ "$waited" -ge 480 ]; then
     echo "FOREIGN_WORKLOAD_TIMEOUT:${diag}" >&2
     exit 4
   fi
