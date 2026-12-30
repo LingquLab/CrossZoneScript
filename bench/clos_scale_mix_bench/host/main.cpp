@@ -11,17 +11,12 @@
  *   - MEM : 32 cores, 1 KiB UB per-peer base table, 16 KiB UB task cache, 128 KiB deep pipeline.
  */
 #include "abi.h"
-
+#include "tools/socket/tilexr_sock_exchange.h"
 #include <acl/acl.h>
-#include <runtime/rt.h>
-#include <tilexr/comm/comm_args.h>
-#include <tilexr/comm/comm_constants.h>
-#include <tilexr/comm/tilexr_comm.h>
-#include <tilexr/comm/tilexr_sock_exchange.h>
-#include <tilexr/comm/udma/tilexr_udma_info.h>
-#include <tilexr/comm/udma/tilexr_udma_registry.h>
-#include <tilexr/comm/udma/tilexr_udma_types.h>
-#include <tilexr/diagnostics/straggler_detector.h>
+#include <runtime/kernel.h>
+#include <tilexr/comm/api.h>
+#include <tilexr/comm/udma/types.h>
+#include <tilexr/diagnostics/timestamp.h>
 
 #include <algorithm>
 #include <array>
@@ -46,9 +41,10 @@ namespace {
 
 using namespace ClosScaleBench;
 
-constexpr int kTimeoutMs = 120000;
-constexpr const char *kCommDomain = "clos_scale_mix_comm";
-constexpr const char *kClockDomain = "clos_scale_mix_clock";
+constexpr uint32_t kTimeoutMs = 120000;
+constexpr int kCommDomain = 21;
+constexpr int kExchangeDomain = 22;
+constexpr int kClockDomain = 23;
 
 void Check(int code, const std::string &what)
 {
@@ -922,8 +918,7 @@ void Run(const Options &opt)
     Check(aclrtCreateEvent(&stopEvt), "aclrtCreateEvent(stop)");
 
     AivKernel kernel(opt.elfPath, "clos_scale_mix_write");
-    TileXR::TileXRSockExchange exchange(int(opt.world), int(opt.rank));
-    Check(exchange.Init(kTimeoutMs), "TileXRSockExchange::Init");
+    TileXR::TileXRSockExchange exchange(int(opt.rank), int(opt.world), kExchangeDomain);
     StartClock clock(opt.rank, opt.world, stream, exchange, opt.clockLeadMs);
 
     const PeerSchedule psPair = BuildPeerSchedule(TrafficMode::Pairwise, opt.rank, opt.world, localRankSize);
@@ -957,9 +952,10 @@ void Run(const Options &opt)
             lastFilledBytes = cs.totalBytes;
             lastFilledSlots = slots;
         }
-        // Clear receive arena for this case's slots
+        // Wipe receive arena for this case's slots before barrier
         Check(aclrtMemset(reinterpret_cast<void *>(localRecvArenaBase),
-            size_t(slots) * cs.totalBytes, 0, size_t(slots) * cs.totalBytes), "zero recv arena");
+            size_t(slots) * cs.totalBytes, 0xA5, size_t(slots) * cs.totalBytes), "wipe recv arena");
+        Barrier(exchange, opt.world);
 
         const auto tables = BuildCasePeerTables(qps, ps, localSendArenaBase,
             peerMemRecvArenas, recvArenaOffset, cs.totalBytes, cs.chunkBytes);
