@@ -810,8 +810,21 @@ def main():
             a_sum["log_tail"] = _log_tails(sdir / "logs_a")
         s_res["group_a_orig297"] = a_sum
 
-        # Group B: v0.2.12 fd348e0a probe kernel (init_flags=0, zero TILEXR_A5_* env!)
+        # Check exact target nodes right before Group B and right after Group B
+        b_pre_st = _idle_and_tmp(ips)
+        if not all(_is_clean(v) for v in b_pre_st.values()):
+            s_res["clean_check"] = {"pre_b_all_idle": False, "pre_b_idles": [b_pre_st.get(str(i), {}).get("idle") for i in range(len(ips))]}
+            s_res["group_b_v0212"] = {"ok": False, "aborted": "not_idle_before_b"}
+            results["scales"][str(n_ranks)] = s_res
+            results["stopped_early"] = f"scale_{n_ranks}_busy_before_b"
+            break
         b_rcs, b_wall = _run_group(ips, my_ip, py_bin, aexp, lt, sdir / "logs_b", f"gatea_b_{n_ranks}", WORKER_B_PY, [n_ranks, ips[0], _free_port(32600 + n_ranks), ep_port, warm_n, steady_n, b1_calls_n, b1_rounds, odir], [], timeout_s=180)
+        b_post_st = _idle_and_tmp(ips)
+        s_res["clean_check"] = {
+            "pre_b_all_idle": True,
+            "post_b_all_idle": all(_is_clean(v) for v in b_post_st.values()),
+            "post_b_idles": [b_post_st.get(str(i), {}).get("idle") for i in range(len(ips))],
+        }
         b_recs = [json.loads((odir / f"b_r{r}.json").read_text(encoding="utf-8")) for r in range(n_ranks) if (odir / f"b_r{r}.json").is_file()]
         b_ok = all(v == 0 for v in b_rcs.values()) and len(b_recs) == n_ranks and all(x.get("rc_init") == 0 and x.get("rc_w") == 0 and x.get("rc_run") == 0 for x in b_recs)
         b_sum = {"rcs": b_rcs, "wall_s": b_wall, "n_recs": len(b_recs), "ok": b_ok}
@@ -856,6 +869,9 @@ def main():
                 "b1_batch_per_rd_p99_ms": round(_pct(b1_blats, 0.99), 3),
                 "b1_batch_per_rd_max_ms": round(max(b1_blats), 3),
                 "b1_r0_call_batch_ms": b_recs[0]["b1_call_batch_ms"],
+                "b1_call0_mean_ms": round(statistics.mean(x for r in b_recs for x in r["b1_kernel_ms"][:b1_rounds]), 3) if len(b_recs[0]["b1_kernel_ms"]) >= b1_rounds else None,
+                "b1_call1_mean_ms": round(statistics.mean(x for r in b_recs for x in r["b1_kernel_ms"][b1_rounds:2 * b1_rounds]), 3) if len(b_recs[0]["b1_kernel_ms"]) >= 2 * b1_rounds else None,
+                "b1_rd_med_ms": [round(statistics.median(r["b1_kernel_ms"][i] for r in b_recs), 3) for i in range(min(len(r["b1_kernel_ms"]) for r in b_recs))],
                 "b1_n_recs_total": sum(r["b1_n_recs"] for r in b_recs),
                 "b2_wire_gbps": round((1 << 30) / (b2_b_mean * 1e6), 3),
                 "b2_kernel_wire_gbps": round((1 << 30) / (b2_k_mean * 1e6), 3),
