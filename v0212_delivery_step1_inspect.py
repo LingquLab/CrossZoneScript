@@ -117,13 +117,35 @@ def _owd_matrix(seg_dir: Path):
 
 def main():
     rcfg = json.loads(sys.argv[1])
+    search_roots = [Path(p) for p in rcfg.get("search_roots", [])]
     f1_root = Path(rcfg["f1_root"])
     exp1_root = Path(rcfg["exp1_root"])
     py_bin = rcfg["py_bin"]
 
+    found = {}
+    for sr in search_roots:
+        try:
+            if sr.is_dir():
+                found[str(sr)] = sorted(p.name for p in sr.iterdir() if "v0212" in p.name or "gateb" in p.name or "exp1" in p.name)
+        except Exception as exc:
+            found[str(sr)] = [f"ERR:{exc}"]
+
+    if not f1_root.is_dir():
+        for sr in search_roots:
+            cand = sorted(sr.glob("*gateb*f012*")) if sr.is_dir() else []
+            if cand:
+                f1_root = cand[-1]
+                break
+    if not exp1_root.is_dir():
+        for sr in search_roots:
+            cand = sorted(sr.glob("*gateb*exp1*")) if sr.is_dir() else []
+            if cand:
+                exp1_root = cand[-1]
+                break
+
     if not f1_root.is_dir() or not exp1_root.is_dir():
         print("BINS")
-        print(json.dumps({"ok": False, "reason": "missing_or_unreadable", "uid": os.getuid(), "f1_exists": f1_root.is_dir(), "exp1_exists": exp1_root.is_dir()}))
+        print(json.dumps({"ok": False, "reason": "missing_or_unreadable", "uid": os.getuid(), "f1_root": str(f1_root), "exp1_root": str(exp1_root), "f1_exists": f1_root.is_dir(), "exp1_exists": exp1_root.is_dir(), "found": found}))
         print("EINS")
         return
 
@@ -137,7 +159,7 @@ def main():
         print("EINS")
         return
 
-    res = {"ok": True, "uid": os.getuid(), "host": os.uname().nodename.split(".")[0]}
+    res = {"ok": True, "uid": os.getuid(), "host": os.uname().nodename.split(".")[0], "f1_root": str(f1_root), "exp1_root": str(exp1_root), "found": found}
 
     # 1. F1 meta rank*.json exact init_prime_ms & destroy_ms
     f1_meta = f1_root / "F1_default_core3" / "meta"
@@ -280,35 +302,27 @@ def main() -> int:
             item = {"name": p.name, "size": p.stat().st_size, "sha256": hashlib.sha256(p.read_bytes()).hexdigest()}
             if p.name in ("CMakeCache.txt", "audit.json", "SHA256SUMS.txt"):
                 item["scan"] = _scan_text_file(p, scan_pats)
+                if p.name == "SHA256SUMS.txt":
+                    item["content"] = p.read_text(encoding="utf-8", errors="replace").splitlines()
+                else:
+                    lines = p.read_text(encoding="utf-8", errors="replace").splitlines()
+                    htoks = list(args.get("hit_tokens", []))
+                    item["hit_lines"] = [ln[:160] for ln in lines if any(re.search(pt, ln, re.IGNORECASE) for pt in htoks)][:20]
             whl_files.append(item)
 
     out = {
-        "old_dir_exists": old_dir.is_dir(),
-        "old_dir_files": _list_tree(old_dir),
-        "whl_dir_exists": whl_dir.is_dir(),
         "whl_dir_files": whl_files,
-        "remote_source": None,
+        "remote_source": "w0",
         "remote": None,
     }
 
     ssh_bin = args.get("ssh_bin") or shutil.which("ssh") or "ssh"
-    # Try Notebook first (pure CPU, ma-user)
-    nb_res = _ssh_exec(
-        ssh_bin, args["key_path"], args["entry_host"], int(args["nb_port"]), args["nb_user"],
-        args["nb_py_bin"], args["nb_remote_cfg"], timeout=150,
+    # Direct pure-CPU read on worker-0 (Notebook user hit PermissionError on uid=0 workspace).
+    w0_res = _ssh_exec(
+        ssh_bin, args["key_path"], args["entry_host"], int(args["w0_port"]), args["w0_user"],
+        args["w0_py_bin"], args["w0_remote_cfg"], timeout=180,
     )
-    if nb_res.get("ok") and all(s.get("analyze_link_rc") == 0 for s in (nb_res.get("exp1") or {}).get("segs", [])) and (nb_res.get("f1") or {}).get("n_meta_ranks", 0) > 0:
-        out["remote_source"] = "nb"
-        out["remote"] = nb_res
-    else:
-        out["nb_attempt"] = {"ok": nb_res.get("ok"), "reason": nb_res.get("reason"), "uid": nb_res.get("uid"), "err": nb_res.get("err"), "f1_n": (nb_res.get("f1") or {}).get("n_meta_ranks")}
-        # Fallback ONLY to worker-0 (never touch worker-8..15)
-        w0_res = _ssh_exec(
-            ssh_bin, args["key_path"], args["entry_host"], int(args["w0_port"]), args["w0_user"],
-            args["w0_py_bin"], args["w0_remote_cfg"], timeout=180,
-        )
-        out["remote_source"] = "w0"
-        out["remote"] = w0_res
+    out["remote"] = w0_res
 
     s = json.dumps(out)
     if len(s) > 27000 and isinstance(out.get("remote"), dict):
