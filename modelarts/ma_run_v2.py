@@ -159,6 +159,17 @@ def action_run_manifest(args: dict, key: str) -> dict:
 
     def node_cmd(idx: int) -> str:
         log_dir = f"{RUN_ROOT}/{run_name}/node{idx}"
+        eid_rootinfo = f"{LOCAL_TMP}/hccl_rootinfo_eid.json"
+        filter_py = (
+            "import json; d=json.load(open('/etc/hccl_rootinfo.json')); "
+            "def f(o):\n"
+            " if isinstance(o,dict):\n"
+            "  if isinstance(o.get('rank_addr_list'),list): o['rank_addr_list']=[x for x in o['rank_addr_list'] if not(isinstance(x,dict) and x.get('addr_type') and x.get('addr_type')!='EID')]\n"
+            "  for v in o.values(): f(v)\n"
+            " elif isinstance(o,list):\n"
+            "  for x in o: f(x)\n"
+            f"f(d); json.dump(d, open('{eid_rootinfo}','w'))"
+        )
         return (
             f"set -e; "
             f"source /usr/local/Ascend/ascend-toolkit/set_env.sh; "
@@ -167,6 +178,8 @@ def action_run_manifest(args: dict, key: str) -> dict:
             f"export ASCEND_SLOG_PRINT_TO_STDOUT=0; "
             f"export ASCEND_PROCESS_LOG_PATH='{LOCAL_TMP}/plog_{run_name}_n{idx}'; "
             f"mkdir -p '{log_dir}' '{LOCAL_TMP}/pycache' '{LOCAL_TMP}/plog_{run_name}_n{idx}'; "
+            f"python3 -c \"{filter_py}\"; "
+            f"export TILEXR_UDMA_ROOTINFO_PATH='{eid_rootinfo}'; "
             f"python3 '{BENCH_REPO}/run_2node.py' "
             f"--binary '{BENCH_REPO}/bin/clos_p2p_mix_bench' "
             f"--elf '{BENCH_REPO}/bin/clos_p2p_mix_kernel.o' "
