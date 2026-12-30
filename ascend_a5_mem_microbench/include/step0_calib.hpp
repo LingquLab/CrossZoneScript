@@ -296,9 +296,13 @@ __aicore__ inline void run_step0b_l2_cap_sweep(const BenchArgs& args, uint32_t a
     notify<PIPE_S, PIPE_MTE3>(ev_free, 1u);
 
     const uint64_t t_start = dut_sync_start(ctrl, n_dut, 0u, 15000ull);
+    const bool contig_w = (args.same_addr != 0u);
+    const uint64_t w_q = total_chunks / n_dut;
+    const uint64_t w_r = total_chunks % n_dut;
+    const uint64_t w_slice_base = static_cast<uint64_t>(aiv_idx) * w_q + ((aiv_idx < w_r) ? static_cast<uint64_t>(aiv_idx) : w_r);
 
     auto issue_w = [&](uint64_t k, uint32_t st) __aicore__ {
-        const uint64_t g_chunk = k * n_dut + aiv_idx;
+        const uint64_t g_chunk = contig_w ? (w_slice_base + k) : (k * n_dut + aiv_idx);
         auto* dst = reinterpret_cast<__gm__ uint8_t*>(static_cast<uintptr_t>(base_dst + g_chunk * kChunk));
         auto* src = (st == 0u) ? ub0 : ub1;
         wait<PIPE_S, PIPE_MTE3>(ev_free, st);

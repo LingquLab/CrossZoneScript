@@ -514,63 +514,71 @@ void run_step0(BenchContext& ctx, int trials) {
 }
 
 void run_step0w(BenchContext& ctx, int trials) {
-    // Pure write capacity sweep (32 AIV0 & 16 AIV0, SpreadSub0, cold_l2=1):
+    // Pure cold write capacity sweep (32 AIV0 & 16 AIV0, SpreadSub0, cold_l2=1) with FIXED StoreMode enum:
+    // Compares ALL 4 store modes: L2Last, L2First, WT_SHARE, NotAllocClean (both interleaved & contiguous!)
     // sub_mode=1 -> p50 / dut_bw_gbps = MTE3->L2/GM without dsb_ddr();
     //               AuxA = total time WITH dsb_ddr(); AuxB = dsb_ddr() drain delta!
-    const uint32_t fine_mibs[] = {16u, 32u, 48u, 64u, 72u, 80u, 88u, 96u, 104u, 112u, 120u, 128u};
-    const uint32_t hbm_mibs[] = {16u, 32u, 64u, 96u, 128u};
-    const uint32_t w16_mibs[] = {32u, 64u, 72u, 80u, 96u, 128u};
+    const uint32_t fine_mibs[]   = {16u, 32u, 48u, 64u, 80u, 96u, 112u, 128u, 192u, 256u};
+    const uint32_t contig_mibs[] = {32u, 64u, 96u, 128u, 192u, 256u};
+    const uint32_t w16_mibs[]    = {32u, 48u, 64u, 80u, 96u, 128u};
 
-    for (uint32_t mib : fine_mibs) {
-        BenchArgs a = ctx.make_base_args(BenchCaseId::kStep0b_L2CapSweep);
-        a.placement_mode = static_cast<uint32_t>(PlacementMode::kSpreadSub0);
-        a.dut_cores = 32u;
-        a.sub_mode = 1u;
-        a.store_mode = static_cast<uint32_t>(StoreMode::kNormalLastVictim);
-        a.sweep_bytes = static_cast<uint64_t>(mib) * 1024ull * 1024ull;
-        a.cold_l2 = 1u;
-        const auto ts = ctx.run_trials(a, 1, trials, false);
-        print_csv_row("Step0w", "pure_w32_l2last_" + std::to_string(mib) + "MiB", 32u,
-                      "32AIV_Sub0_L2Last_NoDSB", 1u, ProbeKind::kNone, 0u, ts, 0.0);
+    struct WModeSpec { StoreMode mode; const char* key; const char* tag; };
+    const WModeSpec all4[] = {
+        {StoreMode::kNormalLastVictim,  "l2last",  "L2Last"},
+        {StoreMode::kNormalFirstVictim, "l2first", "L2First"},
+        {StoreMode::kWriteThroughShare, "wtshare", "WTShare"},
+        {StoreMode::kNotAllocClean,     "notalloc","NotAlloc"},
+    };
+
+    // 1) Original interleaved 32-AIV cold write across 16..256 MiB for all 4 store modes
+    for (const auto& wm : all4) {
+        for (uint32_t mib : fine_mibs) {
+            BenchArgs a = ctx.make_base_args(BenchCaseId::kStep0b_L2CapSweep);
+            a.placement_mode = static_cast<uint32_t>(PlacementMode::kSpreadSub0);
+            a.dut_cores = 32u;
+            a.sub_mode = 1u;
+            a.same_addr = 0u;  // interleaved (exact Step0w replay)
+            a.store_mode = static_cast<uint32_t>(wm.mode);
+            a.sweep_bytes = static_cast<uint64_t>(mib) * 1024ull * 1024ull;
+            a.cold_l2 = 1u;
+            const auto ts = ctx.run_trials(a, 1, trials, false);
+            print_csv_row("Step0w_Intlv", "w32_intlv_" + std::string(wm.key) + "_" + std::to_string(mib) + "MiB",
+                          32u, std::string("32AIV_Intlv_") + wm.tag, 1u, ProbeKind::kNone, 0u, ts, 0.0);
+        }
     }
 
-    for (uint32_t mib : fine_mibs) {
-        BenchArgs a = ctx.make_base_args(BenchCaseId::kStep0b_L2CapSweep);
-        a.placement_mode = static_cast<uint32_t>(PlacementMode::kSpreadSub0);
-        a.dut_cores = 32u;
-        a.sub_mode = 1u;
-        a.store_mode = static_cast<uint32_t>(StoreMode::kNormalFirstVictim);
-        a.sweep_bytes = static_cast<uint64_t>(mib) * 1024ull * 1024ull;
-        a.cold_l2 = 1u;
-        const auto ts = ctx.run_trials(a, 1, trials, false);
-        print_csv_row("Step0w", "pure_w32_l2first_" + std::to_string(mib) + "MiB", 32u,
-                      "32AIV_Sub0_L2First_NoDSB", 1u, ProbeKind::kNone, 0u, ts, 0.0);
+    // 2) Contiguous per-core 32-AIV cold write (zero cross-Die overlap: each Die writes S/2!)
+    for (const auto& wm : all4) {
+        for (uint32_t mib : contig_mibs) {
+            BenchArgs a = ctx.make_base_args(BenchCaseId::kStep0b_L2CapSweep);
+            a.placement_mode = static_cast<uint32_t>(PlacementMode::kSpreadSub0);
+            a.dut_cores = 32u;
+            a.sub_mode = 1u;
+            a.same_addr = 1u;  // contiguous per-core slice
+            a.store_mode = static_cast<uint32_t>(wm.mode);
+            a.sweep_bytes = static_cast<uint64_t>(mib) * 1024ull * 1024ull;
+            a.cold_l2 = 1u;
+            const auto ts = ctx.run_trials(a, 1, trials, false);
+            print_csv_row("Step0w_Contig", "w32_contig_" + std::string(wm.key) + "_" + std::to_string(mib) + "MiB",
+                          32u, std::string("32AIV_Contig_") + wm.tag, 1u, ProbeKind::kNone, 0u, ts, 0.0);
+        }
     }
 
-    for (uint32_t mib : hbm_mibs) {
-        BenchArgs a = ctx.make_base_args(BenchCaseId::kStep0b_L2CapSweep);
-        a.placement_mode = static_cast<uint32_t>(PlacementMode::kSpreadSub0);
-        a.dut_cores = 32u;
-        a.sub_mode = 1u;
-        a.store_mode = static_cast<uint32_t>(StoreMode::kNotAllocClean);
-        a.sweep_bytes = static_cast<uint64_t>(mib) * 1024ull * 1024ull;
-        a.cold_l2 = 1u;
-        const auto ts = ctx.run_trials(a, 1, trials, false);
-        print_csv_row("Step0w", "pure_w32_hbm_" + std::to_string(mib) + "MiB", 32u,
-                      "32AIV_Sub0_NotAlloc_NoDSB", 1u, ProbeKind::kNone, 0u, ts, 0.0);
-    }
-
-    for (uint32_t mib : w16_mibs) {
-        BenchArgs a = ctx.make_base_args(BenchCaseId::kStep0b_L2CapSweep);
-        a.placement_mode = static_cast<uint32_t>(PlacementMode::kSpreadSub0);
-        a.dut_cores = 16u;
-        a.sub_mode = 1u;
-        a.store_mode = static_cast<uint32_t>(StoreMode::kNormalLastVictim);
-        a.sweep_bytes = static_cast<uint64_t>(mib) * 1024ull * 1024ull;
-        a.cold_l2 = 1u;
-        const auto ts = ctx.run_trials(a, 1, trials, false);
-        print_csv_row("Step0w", "pure_w16_l2last_" + std::to_string(mib) + "MiB", 16u,
-                      "16AIV_Sub0_L2Last_NoDSB", 1u, ProbeKind::kNone, 0u, ts, 0.0);
+    // 3) Single-Die 16-AIV contiguous cold write (L2Last vs L2First vs WTShare vs NotAlloc)
+    for (const auto& wm : all4) {
+        for (uint32_t mib : w16_mibs) {
+            BenchArgs a = ctx.make_base_args(BenchCaseId::kStep0b_L2CapSweep);
+            a.placement_mode = static_cast<uint32_t>(PlacementMode::kSpreadSub0);
+            a.dut_cores = 16u;
+            a.sub_mode = 1u;
+            a.same_addr = 1u;
+            a.store_mode = static_cast<uint32_t>(wm.mode);
+            a.sweep_bytes = static_cast<uint64_t>(mib) * 1024ull * 1024ull;
+            a.cold_l2 = 1u;
+            const auto ts = ctx.run_trials(a, 1, trials, false);
+            print_csv_row("Step0w_D0", "w16_d0_" + std::string(wm.key) + "_" + std::to_string(mib) + "MiB",
+                          16u, std::string("16AIV_D0_") + wm.tag, 1u, ProbeKind::kNone, 0u, ts, 0.0);
+        }
     }
 }
 
