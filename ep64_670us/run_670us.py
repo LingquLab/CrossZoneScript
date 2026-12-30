@@ -40,7 +40,6 @@ set -euo pipefail
 JOB="__JOB_NAME__"
 WIN_USER="__WIN_USER__"
 SKIP_BUILD="__SKIP_BUILD__"
-NODES=(__NODES__)
 SRC_DIR="/mnt/sfsturbo/tilexr/workspaces/${WIN_USER}/repos/deepgemm-full5-670us"
 BIN_DIR="${SRC_DIR}/bin_full5_ep64_670us"
 LOG_ROOT="/tmp/tilexr/${WIN_USER}/${JOB}/ep64_670us"
@@ -96,9 +95,11 @@ run_on_worker() {
   fi
 }
 
-MASTER_NODE="${NODES[0]}"
-MASTER_IP=$(run_on_worker "${MASTER_NODE}" "hostname -I | awk '{print \$1}'" | tail -n 1 | tr -d '[:space:]')
-echo "===ENV=== nodes=(${NODES[*]}) MASTER_NODE=${MASTER_NODE} MASTER_IP=${MASTER_IP} CANN=${ASCEND_HOME_PATH} TILEXR=${TILEXR_PREFIX}"
+MASTER_NODE=""
+NODES=()
+# If __NODES__ == "auto", pick whichever Dual-Pod 4+4 group (G0: 0..3+8..11 or G1: 4..7+12..15)
+# stays free of foreign workloads across 2 consecutive checks (8s apart).
+REQ_NODES="__NODES__"
 
 if [ "$SKIP_BUILD" != "1" ]; then
   echo "===BUILD_START==="
@@ -121,31 +122,63 @@ for pid in $pids; do
   cmd=$(tr "\0" " " </proc/$pid/cmdline 2>/dev/null || echo "unknown")
   case "$cmd" in
     *train_keepalive.py*) ;;
-    *) echo "FOREIGN pid=$pid cmd=$cmd" ;;
+    *) echo "FOREIGN pid=$pid cmd=${cmd:0:90}" ;;
   esac
 done
 '
 
-waited=0
-while true; do
-  foreign_found=""
-  for idx in "${NODES[@]}"; do
-    out=$(run_on_worker "$idx" "$CHECK_FOREIGN_CMD" 2>/dev/null | grep '^FOREIGN ' || true)
+check_group_free() {
+  local grp=("$@")
+  for idx in "${grp[@]}"; do
+    local out
+    out=$(run_on_worker "$idx" "$CHECK_FOREIGN_CMD" 2>/dev/null | grep '^FOREIGN ' | head -n 1 || true)
     if [ -n "$out" ]; then
-      foreign_found="${foreign_found} worker-${idx}: ${out};"
+      echo "w${idx}:${out}"
+      return 1
     fi
   done
-  if [ -z "$foreign_found" ]; then
+  return 0
+}
+
+waited=0
+while true; do
+  if [ "$REQ_NODES" = "auto" ]; then
+    CAND_GROUPS=("4 5 6 7 12 13 14 15" "0 1 2 3 8 9 10 11")
+  else
+    CAND_GROUPS=("$REQ_NODES")
+  fi
+  chosen=""
+  diag=""
+  for cg in "${CAND_GROUPS[@]}"; do
+    read -r -a arr <<< "$cg"
+    if msg=$(check_group_free "${arr[@]}"); then
+      sleep 8
+      if msg2=$(check_group_free "${arr[@]}"); then
+        chosen="$cg"
+        break
+      else
+        diag="${diag} [${cg} busy2: ${msg2}]"
+      fi
+    else
+      diag="${diag} [${cg} busy: ${msg}]"
+    fi
+  done
+  if [ -n "$chosen" ]; then
+    read -r -a NODES <<< "$chosen"
     break
   fi
-  echo "WAIT_FOREIGN waited=${waited}s"
-  if [ "$waited" -ge 180 ]; then
-    echo "FOREIGN_WORKLOAD_TIMEOUT:${foreign_found}" >&2
+  echo "WAIT_FOREIGN waited=${waited}s${diag}"
+  if [ "$waited" -ge 300 ]; then
+    echo "FOREIGN_WORKLOAD_TIMEOUT:${diag}" >&2
     exit 4
   fi
   sleep 15
   waited=$((waited + 15))
 done
+
+MASTER_NODE="${NODES[0]}"
+MASTER_IP=$(run_on_worker "${MASTER_NODE}" "hostname -I | awk '{print \$1}'" | tail -n 1 | tr -d '[:space:]')
+echo "===ENV=== nodes=(${NODES[*]}) MASTER_NODE=${MASTER_NODE} MASTER_IP=${MASTER_IP} CANN=${ASCEND_HOME_PATH} TILEXR=${TILEXR_PREFIX}"
 echo "===ONLY_KEEPALIVE_OR_IDLE_ON_NODES=== waited=${waited}s"
 
 run_on_worker "${MASTER_NODE}" '
