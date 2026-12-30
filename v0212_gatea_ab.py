@@ -39,6 +39,8 @@ stage_lib = sys.argv[5]
 warm_n = int(sys.argv[6])
 steady_n = int(sys.argv[7])
 out_dir = Path(sys.argv[8])
+a_b1_calls = int(sys.argv[9]) if len(sys.argv) > 9 else 2
+a_b1_rounds = int(sys.argv[10]) if len(sys.argv) > 10 else 10
 
 lr = int(os.environ["LOCAL_RANK"])
 rank = int(os.environ["RANK"])
@@ -73,6 +75,14 @@ lib_acl.aclrtMemset.argtypes = [ct.c_void_p, ct.c_size_t, ct.c_int32, ct.c_size_
 lib_acl.aclrtMemset.restype = ct.c_int
 lib_acl.aclrtSynchronizeStream.argtypes = [ct.c_void_p]
 lib_acl.aclrtSynchronizeStream.restype = ct.c_int
+lib_acl.aclrtCreateEvent.argtypes = [ct.POINTER(ct.c_void_p)]
+lib_acl.aclrtCreateEvent.restype = ct.c_int
+lib_acl.aclrtDestroyEvent.argtypes = [ct.c_void_p]
+lib_acl.aclrtDestroyEvent.restype = ct.c_int
+lib_acl.aclrtRecordEvent.argtypes = [ct.c_void_p, ct.c_void_p]
+lib_acl.aclrtRecordEvent.restype = ct.c_int
+lib_acl.aclrtEventElapsedTime.argtypes = [ct.POINTER(ct.c_float), ct.c_void_p, ct.c_void_p]
+lib_acl.aclrtEventElapsedTime.restype = ct.c_int
 
 lib_comm.TileXRGetUniqueIdFromAddress.argtypes = [ct.c_char_p, ct.c_uint16, ct.POINTER(TileXRUniqueId)]
 lib_comm.TileXRGetUniqueIdFromAddress.restype = ct.c_int
@@ -155,6 +165,52 @@ if rc_w == 0 and rc_chk_w == 0:
         lat_ms.append((t1 - t0) / 1e6)
 rc_chk = lib_coll.TileXRCheckA5AllToAll(comm) if (rc_w == 0 and rc_chk_w == 0 and rc_run == 0) else -1
 
+# Symmetric back-to-back rounds=10x2 with NO Gloo barrier inside each 10-round batch
+a_b1_rd_ms = []
+a_b1_call_ms = []
+rc_b1 = 0
+rc_chk_b1 = -1
+if rc_w == 0 and rc_chk_w == 0 and rc_run == 0 and rc_chk == 0 and a_b1_calls > 0 and a_b1_rounds > 0:
+    evs = [ct.c_void_p(0) for _ in range(a_b1_rounds + 1)]
+    for i in range(len(evs)):
+        assert lib_acl.aclrtCreateEvent(ct.byref(evs[i])) == 0
+    for _ in range(a_b1_calls):
+        dist.barrier()
+        t0 = time.perf_counter_ns()
+        rc_ev = lib_acl.aclrtRecordEvent(evs[0], stream_ptr)
+        if rc_ev != 0:
+            rc_b1 = 3000 + rc_ev
+            break
+        for j in range(a_b1_rounds):
+            rc_r = lib_coll.TileXRAllToAll(sbuf, rbuf, SEND_COUNT_INT32, DTYPE_INT32, comm, stream_ptr)
+            if rc_r != 0:
+                rc_b1 = rc_r
+                break
+            rc_ev = lib_acl.aclrtRecordEvent(evs[j + 1], stream_ptr)
+            if rc_ev != 0:
+                rc_b1 = 3100 + rc_ev
+                break
+        if rc_b1 != 0:
+            break
+        rc_s = lib_acl.aclrtSynchronizeStream(stream_ptr)
+        t1 = time.perf_counter_ns()
+        if rc_s != 0:
+            rc_b1 = 1000 + rc_s
+            break
+        a_b1_call_ms.append((t1 - t0) / 1e6)
+        for j in range(a_b1_rounds):
+            ms_f = ct.c_float(0.0)
+            rc_el = lib_acl.aclrtEventElapsedTime(ct.byref(ms_f), evs[j], evs[j + 1])
+            if rc_el != 0:
+                rc_b1 = 3200 + rc_el
+                break
+            a_b1_rd_ms.append(float(ms_f.value))
+        if rc_b1 != 0:
+            break
+    for ev in evs:
+        lib_acl.aclrtDestroyEvent(ev)
+    rc_chk_b1 = lib_coll.TileXRCheckA5AllToAll(comm) if rc_b1 == 0 else -1
+
 rc_d = lib_comm.TileXRCommDestroy(comm)
 lib_acl.aclrtFree(rbuf)
 lib_acl.aclrtFree(sbuf)
@@ -163,8 +219,11 @@ u_end = used_mib()
 
 rec = {
     "rank": rank, "rc_init": rc_init, "qp": int(qp.value),
-    "rc_w": rc_w, "rc_chk_w": rc_chk_w, "rc_run": rc_run, "rc_chk": rc_chk, "rc_destroy": rc_d,
+    "rc_w": rc_w, "rc_chk_w": rc_chk_w, "rc_run": rc_run, "rc_chk": rc_chk,
+    "rc_b1": rc_b1, "rc_chk_b1": rc_chk_b1, "rc_destroy": rc_d,
     "lat_ms": [round(x, 4) for x in lat_ms],
+    "a_b1_call_ms": [round(x, 4) for x in a_b1_call_ms],
+    "a_b1_rd_ms": [round(x, 4) for x in a_b1_rd_ms],
     "vram_comm_mib": round(u_after_comm - u0, 2),
     "vram_ws_mib": round(u_after_warm - u_after_bufs, 2),
     "vram_total_excl_user_mib": round((u_after_comm - u0) + (u_after_warm - u_after_bufs), 2),
@@ -175,7 +234,7 @@ out_dir.mkdir(parents=True, exist_ok=True)
 (out_dir / f"a_r{rank}.json").write_text(json.dumps(rec), encoding="utf-8")
 dist.barrier()
 dist.destroy_process_group()
-if rc_w != 0 or rc_chk_w != 0 or rc_run != 0 or rc_chk != 0 or rc_d != 0:
+if rc_w != 0 or rc_chk_w != 0 or rc_run != 0 or rc_chk != 0 or rc_b1 != 0 or rc_chk_b1 != 0 or rc_d != 0:
     raise SystemExit(3)
 '''
 
@@ -197,6 +256,8 @@ steady_n = int(sys.argv[6])
 b1_calls_n = int(sys.argv[7])
 b1_rounds = int(sys.argv[8])
 out_dir = Path(sys.argv[9])
+b3_calls_n = int(sys.argv[10]) if len(sys.argv) > 10 else 5
+b3_rounds = int(sys.argv[11]) if len(sys.argv) > 11 else 3
 
 lr = int(os.environ["LOCAL_RANK"])
 rank = int(os.environ["RANK"])
@@ -223,6 +284,7 @@ BYTES_PER_RANK = 1 << 30
 plan = build_link_plan(rows, rank, profile="full7", total_bytes_per_rank=BYTES_PER_RANK)
 layer_base = next(l for l in plan.all_prime_layers if l.layer_kind == target_kind)
 layer_r1 = layer_base._replace(rounds=1, total_bytes_per_rank=BYTES_PER_RANK)
+layer_b3 = layer_base._replace(rounds=b3_rounds, total_bytes_per_rank=BYTES_PER_RANK)
 layer_b1 = layer_base._replace(rounds=b1_rounds, total_bytes_per_rank=BYTES_PER_RANK)
 INIT_FLAGS = 0
 
@@ -286,14 +348,18 @@ raw_med_mine = {str(p): sorted(vs)[len(vs) // 2] for p, vs in warm_peer_raw.item
 all_raw = [None] * n_ranks
 if rc_w == 0:
     dist.all_gather_object(all_raw, raw_med_mine)
+# Host-shared clock offset matching production hierarchy.py:
+# each 8-rank physical host shares its host_leader (local_rank==0) offset vs rank 0 (intra-host relative offset == 0).
+host_leader = (rank // 8) * 8
 local_off = 0
-if rc_w == 0 and rank != 0 and all_raw[0] is not None and all_raw[rank] is not None:
-    v_0_to_r = all_raw[rank].get("0")
-    v_r_to_0 = all_raw[0].get(str(rank))
-    if v_0_to_r is not None and v_r_to_0 is not None:
-        local_off = -int(round(0.5 * (v_0_to_r - v_r_to_0)))
+if rc_w == 0 and host_leader != 0 and all_raw[0] is not None and all_raw[host_leader] is not None:
+    v_0_to_l = all_raw[host_leader].get("0")
+    v_l_to_0 = all_raw[0].get(str(host_leader))
+    if v_0_to_l is not None and v_l_to_0 is not None:
+        local_off = -int(round(0.5 * (v_0_to_l - v_l_to_0)))
 
-def _accum_records(recs, freq, off, cal_owds_out, peer_cal_out, tx_done_out):
+neg_samples = []
+def _accum_records(phase, recs, freq, off, cal_owds_out, peer_cal_out, tx_done_out):
     bad = 0
     by_rd = {}
     for rc in recs:
@@ -307,6 +373,8 @@ def _accum_records(recs, freq, off, cal_owds_out, peer_cal_out, tx_done_out):
         t_rx = int(rc["t_rx_cycle"])
         tx_done = int(rc["tx_done_cycles"])
         cal_us = (t_rx + off - t_tx) * 1e6 / freq
+        if cal_us < 0.0 and len(neg_samples) < 5:
+            neg_samples.append({"ph": phase, "rd": ridx, "p": p, "us": round(cal_us, 2)})
         cal_owds_out.append(cal_us)
         peer_cal_out.setdefault(str(p), []).append(cal_us)
         tx_done_out.append(tx_done * 1e6 / freq)
@@ -357,11 +425,37 @@ if rc_w == 0:
         b1_batch_per_rd_ms.append(b_ms / b1_rounds)
         b1_wall_per_rd_ms.append((t1 - t0) / 1e6 / b1_rounds)
         b1_n_recs += len(recs)
-        bad, kms = _accum_records(recs, freq_hz, local_off, cal_owds, peer_cal_sums, tx_done_us)
+        bad, kms = _accum_records("b1", recs, freq_hz, local_off, cal_owds, peer_cal_sums, tx_done_us)
         if bad:
             rc_run = bad
             break
         b1_kernel_ms.extend(kms)
+
+# B3: rounds=3 x b3_calls_n (matches real Tier 2 consecutive multi-round cap)
+b3_batch_per_rd_ms = []
+b3_kernel_ms = []
+b3_call_batch_ms = []
+b3_n_recs = 0
+if rc_w == 0 and rc_run == 0 and b3_calls_n > 0 and b3_rounds > 0:
+    mark(f"S4b_B3_START calls={b3_calls_n} rounds={b3_rounds}")
+    for _ in range(b3_calls_n):
+        dist.barrier()
+        res, recs = bk.run_batch([layer_b3], local_offset_cycles=local_off, stream_ptr=stream_ptr)
+        if res["status_code"] != 0:
+            rc_run = res["status_code"]
+            break
+        result_flags_seen.add(int(res.get("result_flags", 0)))
+        if res.get("clock_freq_hz"):
+            freq_hz = float(res["clock_freq_hz"])
+        b_ms = res["batch_wall_ns"] / 1e6
+        b3_call_batch_ms.append(b_ms)
+        b3_batch_per_rd_ms.append(b_ms / b3_rounds)
+        b3_n_recs += len(recs)
+        bad, kms = _accum_records("b3", recs, freq_hz, local_off, cal_owds, peer_cal_sums, tx_done_us)
+        if bad:
+            rc_run = bad
+            break
+        b3_kernel_ms.extend(kms)
 
 # B2: rounds=1 x steady_n (end-to-end single-trigger pause comparison vs 9785e305)
 b2_batch_ms = []
@@ -384,7 +478,7 @@ if rc_w == 0 and rc_run == 0:
         b2_batch_ms.append(res["batch_wall_ns"] / 1e6)
         b2_wall_ms.append((t1 - t0) / 1e6)
         b2_n_recs += len(recs)
-        bad, kms = _accum_records(recs, freq_hz, local_off, cal_owds, peer_cal_sums, tx_done_us)
+        bad, kms = _accum_records("b2", recs, freq_hz, local_off, cal_owds, peer_cal_sums, tx_done_us)
         if bad:
             rc_run = bad
             break
@@ -399,7 +493,7 @@ peer_cal_med = {p: round(sorted(vs)[len(vs) // 2], 2) for p, vs in peer_cal_sums
 s_cal = sorted(cal_owds)
 s_txd = sorted(tx_done_us)
 rec = {
-    "rank": rank, "rc_init": rc_init, "init_flags": INIT_FLAGS,
+    "rank": rank, "host_leader": host_leader, "rc_init": rc_init, "init_flags": INIT_FLAGS,
     "layer_flags": int(layer_r1.flags),
     "init_ms": round(init_ms, 2), "init_ms_cold": round(init_ms_1, 2),
     "rc_w": rc_w, "rc_run": rc_run, "freq_hz": freq_hz, "local_off_cycles": local_off,
@@ -409,10 +503,15 @@ rec = {
     "b1_wall_per_rd_ms": [round(x, 4) for x in b1_wall_per_rd_ms],
     "b1_kernel_ms": [round(x, 4) for x in b1_kernel_ms],
     "b1_n_recs": b1_n_recs,
+    "b3_call_batch_ms": [round(x, 4) for x in b3_call_batch_ms],
+    "b3_batch_per_rd_ms": [round(x, 4) for x in b3_batch_per_rd_ms],
+    "b3_kernel_ms": [round(x, 4) for x in b3_kernel_ms],
+    "b3_n_recs": b3_n_recs,
     "b2_batch_ms": [round(x, 4) for x in b2_batch_ms],
     "b2_wall_ms": [round(x, 4) for x in b2_wall_ms],
     "b2_kernel_ms": [round(x, 4) for x in b2_kernel_ms],
     "b2_n_recs": b2_n_recs,
+    "neg_samples": neg_samples,
     "tx_done_med_us": round(s_txd[len(s_txd) // 2], 2) if s_txd else None,
     "vram_cold_delta_mib": round(u_after_1 - u0, 2),
     "vram_cold_freed_mib": round(u_after_1 - u_after_d1, 2),
@@ -731,6 +830,8 @@ def main():
     steady_n = int(rcfg.get("steady_n", 15))
     b1_calls_n = int(rcfg.get("b1_calls", 2))
     b1_rounds = int(rcfg.get("b1_rounds", 10))
+    b3_calls_n = int(rcfg.get("b3_calls", 5))
+    b3_rounds = int(rcfg.get("b3_rounds", 3))
     results = {"idxs_32": idxs_32, "idxs_64": idxs_64, "sp_of": sp_of, "w_inst_0": w_inst.get("0"), "scales": {}}
 
     for n_ranks in scales_req:
@@ -783,13 +884,29 @@ def main():
             "export TILEXR_A5_NO_CREDIT=1",
             f"export TILEXR_A5_INTERLEAVE={interleave}",
         ]
-        a_rcs, a_wall = _run_group(ips, my_ip, py_bin, aexp, lt, sdir / "logs_a", f"gatea_a_{n_ranks}", WORKER_A_PY, [n_ranks, ips[0], _free_port(32300 + n_ranks), uid_port, stage_lib, warm_n, steady_n, odir], ga_env, timeout_s=150)
+        a_rcs, a_wall = _run_group(ips, my_ip, py_bin, aexp, lt, sdir / "logs_a", f"gatea_a_{n_ranks}", WORKER_A_PY, [n_ranks, ips[0], _free_port(32300 + n_ranks), uid_port, stage_lib, warm_n, steady_n, odir, b1_calls_n, b1_rounds], ga_env, timeout_s=150)
         a_recs = [json.loads((odir / f"a_r{r}.json").read_text(encoding="utf-8")) for r in range(n_ranks) if (odir / f"a_r{r}.json").is_file()]
-        a_ok = all(v == 0 for v in a_rcs.values()) and len(a_recs) == n_ranks and all(x.get("rc_init") == 0 and x.get("rc_w") == 0 and x.get("rc_chk_w") == 0 and x.get("rc_run") == 0 and x.get("rc_chk") == 0 and x.get("rc_destroy") == 0 for x in a_recs)
+        a_ok = all(v == 0 for v in a_rcs.values()) and len(a_recs) == n_ranks and all(x.get("rc_init") == 0 and x.get("rc_w") == 0 and x.get("rc_chk_w") == 0 and x.get("rc_run") == 0 and x.get("rc_chk") == 0 and x.get("rc_b1", 0) == 0 and x.get("rc_chk_b1", 0) == 0 and x.get("rc_destroy") == 0 for x in a_recs)
         a_sum = {"rcs": a_rcs, "wall_s": a_wall, "n_recs": len(a_recs), "ok": a_ok}
         if a_ok:
             all_lats = [x for rec in a_recs for x in rec["lat_ms"]]
             mean_ms = statistics.mean(all_lats)
+            a_b1_lats = [x for rec in a_recs for x in rec.get("a_b1_rd_ms", [])]
+            a_b1_extra = {}
+            if a_b1_lats:
+                a_b1_mean = statistics.mean(a_b1_lats)
+                n_a_b1 = min(len(r.get("a_b1_rd_ms", [])) for r in a_recs)
+                a_b1_extra = {
+                    "a_b1_eff_bw_gbps": round(((n_ranks - 1) / n_ranks) * (1 << 30) / (a_b1_mean * 1e6), 3),
+                    "a_b1_mean_ms": round(a_b1_mean, 3),
+                    "a_b1_p50_ms": round(_pct(a_b1_lats, 0.50), 3),
+                    "a_b1_p95_ms": round(_pct(a_b1_lats, 0.95), 3),
+                    "a_b1_p99_ms": round(_pct(a_b1_lats, 0.99), 3),
+                    "a_b1_max_ms": round(max(a_b1_lats), 3),
+                    "a_b1_call0_mean_ms": round(statistics.mean(x for r in a_recs for x in r["a_b1_rd_ms"][:b1_rounds]), 3) if n_a_b1 >= b1_rounds else None,
+                    "a_b1_call1_mean_ms": round(statistics.mean(x for r in a_recs for x in r["a_b1_rd_ms"][b1_rounds:2 * b1_rounds]), 3) if n_a_b1 >= 2 * b1_rounds else None,
+                    "a_b1_rd_med_ms": [round(statistics.median(r["a_b1_rd_ms"][i] for r in a_recs), 3) for i in range(n_a_b1)],
+                }
             a_sum.update({
                 "bw_gbps_per_card": round((1 << 30) / (mean_ms * 1e6), 3),
                 "eff_bw_gbps_per_card": round(((n_ranks - 1) / n_ranks) * (1 << 30) / (mean_ms * 1e6), 3),
@@ -798,6 +915,7 @@ def main():
                 "lat_p95_ms": round(_pct(all_lats, 0.95), 3),
                 "lat_p99_ms": round(_pct(all_lats, 0.99), 3),
                 "lat_max_ms": round(max(all_lats), 3),
+                **a_b1_extra,
                 "vram_comm_med_mib": round(statistics.median(r["vram_comm_mib"] for r in a_recs), 2),
                 "vram_ws_med_mib": round(statistics.median(r["vram_ws_mib"] for r in a_recs), 2),
                 "vram_excl_user_max_mib": round(max(r["vram_total_excl_user_mib"] for r in a_recs), 2),
@@ -818,7 +936,7 @@ def main():
             results["scales"][str(n_ranks)] = s_res
             results["stopped_early"] = f"scale_{n_ranks}_busy_before_b"
             break
-        b_rcs, b_wall = _run_group(ips, my_ip, py_bin, aexp, lt, sdir / "logs_b", f"gatea_b_{n_ranks}", WORKER_B_PY, [n_ranks, ips[0], _free_port(32600 + n_ranks), ep_port, warm_n, steady_n, b1_calls_n, b1_rounds, odir], [], timeout_s=180)
+        b_rcs, b_wall = _run_group(ips, my_ip, py_bin, aexp, lt, sdir / "logs_b", f"gatea_b_{n_ranks}", WORKER_B_PY, [n_ranks, ips[0], _free_port(32600 + n_ranks), ep_port, warm_n, steady_n, b1_calls_n, b1_rounds, odir, b3_calls_n, b3_rounds], [], timeout_s=180)
         b_post_st = _idle_and_tmp(ips)
         s_res["clean_check"] = {
             "pre_b_all_idle": True,
@@ -832,6 +950,8 @@ def main():
             b1_klats = [x for rec in b_recs for x in rec["b1_kernel_ms"]]
             b1_blats = [x for rec in b_recs for x in rec["b1_batch_per_rd_ms"]]
             b1_wlats = [x for rec in b_recs for x in rec["b1_wall_per_rd_ms"]]
+            b3_klats = [x for rec in b_recs for x in rec.get("b3_kernel_ms", [])]
+            b3_blats = [x for rec in b_recs for x in rec.get("b3_batch_per_rd_ms", [])]
             b2_blats = [x for rec in b_recs for x in rec["b2_batch_ms"]]
             b2_klats = [x for rec in b_recs for x in rec["b2_kernel_ms"]]
             b2_wlats = [x for rec in b_recs for x in rec["b2_wall_ms"]]
@@ -873,6 +993,17 @@ def main():
                 "b1_call1_mean_ms": round(statistics.mean(x for r in b_recs for x in r["b1_kernel_ms"][b1_rounds:2 * b1_rounds]), 3) if len(b_recs[0]["b1_kernel_ms"]) >= 2 * b1_rounds else None,
                 "b1_rd_med_ms": [round(statistics.median(r["b1_kernel_ms"][i] for r in b_recs), 3) for i in range(min(len(r["b1_kernel_ms"]) for r in b_recs))],
                 "b1_n_recs_total": sum(r["b1_n_recs"] for r in b_recs),
+                "b3_wire_gbps": round((1 << 30) / (statistics.mean(b3_klats) * 1e6), 3) if b3_klats else None,
+                "b3_batch_wire_gbps": round((1 << 30) / (statistics.mean(b3_blats) * 1e6), 3) if b3_blats else None,
+                "b3_kernel_mean_ms": round(statistics.mean(b3_klats), 3) if b3_klats else None,
+                "b3_kernel_p50_ms": round(_pct(b3_klats, 0.50), 3) if b3_klats else None,
+                "b3_kernel_p95_ms": round(_pct(b3_klats, 0.95), 3) if b3_klats else None,
+                "b3_kernel_p99_ms": round(_pct(b3_klats, 0.99), 3) if b3_klats else None,
+                "b3_kernel_max_ms": round(max(b3_klats), 3) if b3_klats else None,
+                "b3_batch_per_rd_mean_ms": round(statistics.mean(b3_blats), 3) if b3_blats else None,
+                "b3_batch_per_rd_p99_ms": round(_pct(b3_blats, 0.99), 3) if b3_blats else None,
+                "b3_rd_med_ms": [round(statistics.median(r["b3_kernel_ms"][i] for r in b_recs), 3) for i in range(min(len(r.get("b3_kernel_ms", [])) for r in b_recs))] if b3_klats else [],
+                "b3_n_recs_total": sum(r.get("b3_n_recs", 0) for r in b_recs),
                 "b2_wire_gbps": round((1 << 30) / (b2_b_mean * 1e6), 3),
                 "b2_kernel_wire_gbps": round((1 << 30) / (b2_k_mean * 1e6), 3),
                 "b2_batch_mean_ms": round(b2_b_mean, 3),
@@ -906,6 +1037,7 @@ def main():
                 "sym_owd_min_us": round(min(sym_vals), 2) if sym_vals else None,
                 "sym_owd_med_us": round(statistics.median(sym_vals), 2) if sym_vals else None,
                 "sym_owd_max_us": round(max(sym_vals), 2) if sym_vals else None,
+                "neg_samples_sample": [dict(r=r["rank"], s=r["neg_samples"]) for r in b_recs if r.get("neg_samples")][:4],
             })
         else:
             b_sum["sample_err"] = [r for r in b_recs if r.get("rc_init") != 0 or r.get("rc_w") != 0 or r.get("rc_run") != 0][:3]
@@ -928,6 +1060,9 @@ def main():
                 "b1_kernel_p99_delta_pct": round(b1_k_p99_pct, 2),
                 "b1_batch_p99_delta_pct": round(b1_b_p99_pct, 2),
                 "b2_wire_vs_a_eff_pct": round((b_sum["b2_wire_gbps"] - a_eff) / a_eff * 100.0, 2),
+                "b2_kernel_vs_a_eff_pct": round((b_sum["b2_kernel_wire_gbps"] - a_eff) / a_eff * 100.0, 2),
+                "b3_wire_vs_a_eff_pct": round((b_sum["b3_wire_gbps"] - a_eff) / a_eff * 100.0, 2) if b_sum.get("b3_wire_gbps") else None,
+                "b1_vs_a_b1_eff_pct": round((b_sum["b1_wire_gbps"] - a_sum["a_b1_eff_bw_gbps"]) / a_sum["a_b1_eff_bw_gbps"] * 100.0, 2) if a_sum.get("a_b1_eff_bw_gbps") else None,
                 "b2_p99_delta_pct": round((b_sum["b2_batch_p99_ms"] - a_sum["lat_p99_ms"]) / a_sum["lat_p99_ms"] * 100.0, 2),
                 "gate_bw_ok": abs(b1_w_pct) < 2.0,
                 "gate_batch_bw_ok": abs(b1_b_pct) < 2.0,

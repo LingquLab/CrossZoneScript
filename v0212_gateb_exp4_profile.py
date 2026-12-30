@@ -55,10 +55,27 @@ from pathlib import Path as _txr_Path
 import tilexr_straggler as _txr_pkg
 import tilexr_straggler.training as _txr_tr
 import tilexr_straggler.segments as _txr_sg
+import tilexr_straggler.link_check as _txr_lc
 
 _TXR_META_DIR = _txr_Path(_txr_os.environ["TXR_E4_META_DIR"])
 _TXR_SEG_STEPS = int(_txr_os.environ["TXR_E4_SEG_STEPS"])
 _TXR_SEG_KEEP = int(_txr_os.environ["TXR_E4_SEG_KEEP"])
+_TXR_PRIME_CNT = 0
+_TXR_DESTROY_CNT = 0
+
+_orig_prime = _txr_lc.CtypesLinkBackend.init_and_prime
+def _wrap_prime(self, *args, **kwargs):
+    global _TXR_PRIME_CNT
+    _TXR_PRIME_CNT += 1
+    return _orig_prime(self, *args, **kwargs)
+_txr_lc.CtypesLinkBackend.init_and_prime = _wrap_prime
+
+_orig_destroy = _txr_lc.CtypesLinkBackend.destroy
+def _wrap_destroy(self, *args, **kwargs):
+    global _TXR_DESTROY_CNT
+    _TXR_DESTROY_CNT += 1
+    return _orig_destroy(self, *args, **kwargs)
+_txr_lc.CtypesLinkBackend.destroy = _wrap_destroy
 
 _orig_ts = _txr_tr.training_session
 def _wrap_ts(*args, **kwargs):
@@ -78,6 +95,8 @@ def _wrap_shutdown(self, *args, **kwargs):
             "dyn_events": list(self.window._clock_info.get("dynamic_events") or []),
             "cal_len_end": len(self.window._clock_info.get("calibrations") or []),
             "gen_end": self.window._clock_info.get("generation"),
+            "prime_count": _TXR_PRIME_CNT,
+            "destroy_count": _TXR_DESTROY_CNT,
         }), encoding="utf-8")
     return rv
 _txr_sg.Segments.shutdown = _wrap_shutdown
@@ -367,15 +386,17 @@ def main():
         (1, "dyn-2", {"cmd_id": "dyn-2", "actions": ["link_check", "recalibrate"], "params": {"link_check": {"port": "clos6", "layer": "32P", "rounds": 3}}}),
     ]
     out["case_dyn"] = _run_case("exp4_dyn", 6, 6, 25, dyn_seq, base_dir, cfg, worker_ips, my_ip, py_bin, plib, rt_sub, 31810)
+    # Wait for nodes cleanly between case_dyn and case_profile
+    time.sleep(1.5)
 
-    # Case 2: set_link_check_profile persistent hot-switch core3 -> full7 -> off -> t2-in-off -> reset -> persist
+    # Case 2: set_link_check_profile persistent hot-switch core3 -> p-off (dedup next seg) -> p-full7 (reuse handle) -> p-reset -> p-t2
     prof_seq = [
-        (0, "sw-full7", {"cmd_id": "sw-full7", "actions": ["set_link_check_profile"], "params": {"set_link_check_profile": {"profile": "full7"}}}),
-        (1, "sw-off", {"cmd_id": "sw-off", "actions": ["set_link_check_profile"], "params": {"set_link_check_profile": {"profile": "off"}}}),
-        (2, "t2-in-off", {"cmd_id": "t2-in-off", "actions": ["link_check"], "params": {"link_check": {"port": "clos6", "layer": "32P", "rounds": 2}}}),
-        (3, "sw-reset", {"cmd_id": "sw-reset", "actions": ["set_link_check_profile"], "params": {"set_link_check_profile": {"profile": "reset"}}}),
+        (0, "p-off", {"cmd_id": "p-off", "actions": ["set_link_check_profile"], "params": {"set_link_check_profile": {"profile": "off"}}}),
+        (2, "p-full7", {"cmd_id": "p-full7", "actions": ["set_link_check_profile"], "params": {"set_link_check_profile": {"profile": "full7"}}}),
+        (3, "p-reset", {"cmd_id": "p-reset", "actions": ["set_link_check_profile"], "params": {"set_link_check_profile": {"profile": "reset"}}}),
+        (4, "p-t2", {"cmd_id": "p-t2", "actions": ["link_check"], "params": {"link_check": {"port": "clos6", "layer": "32P", "rounds": 2}}}),
     ]
-    out["case_profile"] = _run_case("exp4_profile", 5, 10, 31, prof_seq, base_dir, cfg, worker_ips, my_ip, py_bin, plib, rt_sub, 31850)
+    out["case_profile"] = _run_case("exp4_profile", 5, 10, 32, prof_seq, base_dir, cfg, worker_ips, my_ip, py_bin, plib, rt_sub, 31850)
     out["post_idle"] = _idle_and_tmp(worker_ips)
     (base_dir / "exp4p_summary.json").write_text(json.dumps(out, indent=1), encoding="utf-8")
     print("BE4P"); print(json.dumps(out)); print("EE4P")

@@ -112,7 +112,7 @@ def _wrap_ts(*args, **kwargs):
         kwargs.pop("link_check_profile", None)
     elif _TXR_MODE == "f2":
         kwargs["segment_steps"] = 5
-        kwargs["segment_keep"] = 2
+        kwargs["segment_keep"] = 4
         kwargs["link_check_profile"] = "full7"
     return _orig_ts(*args, **kwargs)
 _txr_tr.training_session = _wrap_ts
