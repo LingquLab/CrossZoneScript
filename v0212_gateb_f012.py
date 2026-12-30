@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Step 3 final acceptance for v0.2.12 (9785e305) on single-SP 32P workers [0,1,2,3]: Cases F0, F1 (default core3+compact), F2 (full7 + t2-clos6)."""
+"""Step 3 final acceptance for v0.2.12 (fd348e0a) on single-SP 32P workers: Cases F0, F1 (default core3 + init_flags=0), F2 (full7 + t2-clos6)."""
 
 from __future__ import annotations
 
@@ -783,7 +783,8 @@ def main():
         print("BF3"); print(json.dumps({"aborted": "not_idle", "sp_of": sp_of, "pre": pre})); print("EF3"); return
 
     w_inst = _install_verify(worker_ips, rcfg["python_bin"], whl_path)
-    if not all(v.get("ok") and v.get("ver") == "0.2.12" and v.get("ll_size") == 67816 for v in w_inst.values()):
+    exp_ll = rcfg.get("expected_ll_sha12")
+    if not all(v.get("ok") and v.get("ver") == "0.2.12" and v.get("ll_size") == 67816 and (not exp_ll or v.get("ll_sha12") == exp_ll) for v in w_inst.values()):
         print("BF3"); print(json.dumps({"aborted": "install_verify_fail", "w_inst": w_inst})); print("EF3"); return
     plib = str(w_inst["0"]["plib"])
     rt_sub = base_dir / "jobstart_hccl_sub.json"
@@ -802,7 +803,7 @@ def main():
         out["post_idle"] = _worker_idle_and_tmp(worker_ips)
         print("BF3"); print(json.dumps(out)); print("EF3"); return
 
-    # Case F1: default zero-arg PanGu path (core3 [1,2,5] + init_flags=32 compact mode)
+    # Case F1: default zero-arg PanGu path (core3 [0,1,4] + init_flags=0)
     pre1 = _worker_idle_and_tmp(worker_ips)
     if not all(v.get("ok") and v.get("idle") == 8 and not v.get("leftover") for v in pre1.values()):
         out["aborted"] = "not_idle_before_f1"; out["pre1"] = pre1
@@ -819,7 +820,7 @@ def main():
         out["post_idle"] = f1["tmp_check_after"]
         print("BF3"); print(json.dumps(out)); print("EF3"); return
 
-    # Case F2: explicit full7 + default init_flags=32 + .trigger t2-clos6 + eviction
+    # Case F2: explicit full7 + default init_flags=0 + .trigger t2-clos6 + eviction
     pre2 = _worker_idle_and_tmp(worker_ips)
     if not all(v.get("ok") and v.get("idle") == 8 and not v.get("leftover") for v in pre2.values()):
         out["aborted"] = "not_idle_before_f2"; out["pre2"] = pre2

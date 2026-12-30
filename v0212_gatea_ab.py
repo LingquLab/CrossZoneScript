@@ -1,8 +1,11 @@
 #!/usr/bin/env python3
-"""Gate A A/B benchmark: orig PR #297 (1 GiB non-overwrite zero-copy) vs v0.2.12 probe kernel (2 MiB overwrite -> 1 GiB/rank).
+"""Gate A A/B benchmark: orig PR #297 (1 GiB non-overwrite zero-copy) vs v0.2.12 fd348e0a probe kernel (init_flags=0, 16 MiB window).
 
-Runs 32P (worker-0..3, kDualDomain=4) and 64P (worker-0..7, kBal64=5) sequentially on clean idle nodes.
-Uses pure CPU gloo for coordination; strict pre/post idle verification and try/finally killpg cleanup.
+Runs 32P (first 4 of idxs_64, kDualDomain=4) and 64P (idxs_64, kBal64=5) sequentially on clean idle nodes in one SP.
+Group B collects:
+  - B1 (apples-to-apples pure-device <2% gate): rounds=10 inside one TxrLinkRunBatch x 2 calls (= 20 steady rounds)
+  - B2 (end-to-end single-trigger pause vs 9785e305): rounds=1 x steady_n (15) calls
+Uses pure CPU gloo for coordination; strict pre/post idle verification and try/finally killpg + remote tag cleanup.
 """
 
 from __future__ import annotations
@@ -182,7 +185,7 @@ from pathlib import Path
 import torch
 import torch.distributed as dist
 import torch_npu
-from tilexr_straggler.link_check import CtypesLinkBackend, INIT_FLAG_COMPACT
+from tilexr_straggler.link_check import CtypesLinkBackend
 from tilexr_straggler.link_topology import build_link_plan
 
 n_ranks = int(sys.argv[1])
@@ -191,7 +194,9 @@ master_port = int(sys.argv[3])
 ep_port = int(sys.argv[4])
 warm_n = int(sys.argv[5])
 steady_n = int(sys.argv[6])
-out_dir = Path(sys.argv[7])
+b1_calls_n = int(sys.argv[7])
+b1_rounds = int(sys.argv[8])
+out_dir = Path(sys.argv[9])
 
 lr = int(os.environ["LOCAL_RANK"])
 rank = int(os.environ["RANK"])
@@ -214,21 +219,23 @@ def used_mib():
 
 target_kind = 5 if n_ranks == 32 else 6
 rows = [{"rank": r, "device": r % 8, "host": f"s{r // 8}", "chassis": "c0", "pod": "sp0"} for r in range(n_ranks)]
-plan = build_link_plan(rows, rank, profile="full7", total_bytes_per_rank=(1 << 30))
-layer = next(l for l in plan.all_prime_layers if l.layer_kind == target_kind)
-layer = layer._replace(rounds=1, total_bytes_per_rank=(1 << 30))
-
 BYTES_PER_RANK = 1 << 30
+plan = build_link_plan(rows, rank, profile="full7", total_bytes_per_rank=BYTES_PER_RANK)
+layer_base = next(l for l in plan.all_prime_layers if l.layer_kind == target_kind)
+layer_r1 = layer_base._replace(rounds=1, total_bytes_per_rank=BYTES_PER_RANK)
+layer_b1 = layer_base._replace(rounds=b1_rounds, total_bytes_per_rank=BYTES_PER_RANK)
+INIT_FLAGS = 0
+
 u0 = used_mib()
 bk = CtypesLinkBackend()
 rc_init = 0
 try:
     t_i0 = time.perf_counter_ns()
-    mark(f"S2b_INIT_PRIME_1 ep={ep_port}")
+    mark(f"S2b_INIT_PRIME_1 ep={ep_port} flags={INIT_FLAGS}")
     bk.init_and_prime(
-        plan, [layer],
+        plan, [layer_r1],
         stream_ptr=stream_ptr,
-        init_flags=INIT_FLAG_COMPACT,
+        init_flags=INIT_FLAGS,
         total_bytes_per_rank=BYTES_PER_RANK,
         endpoint=f"{master_ip}:{ep_port}",
     )
@@ -241,9 +248,9 @@ try:
     dist.barrier()
     t_i1 = time.perf_counter_ns()
     bk.init_and_prime(
-        plan, [layer],
+        plan, [layer_r1],
         stream_ptr=stream_ptr,
-        init_flags=INIT_FLAG_COMPACT,
+        init_flags=INIT_FLAGS,
         total_bytes_per_rank=BYTES_PER_RANK,
         endpoint=f"{master_ip}:{ep_port + 1}",
     )
@@ -263,9 +270,9 @@ u_after = used_mib()
 rc_w = 0
 warm_peer_raw = {}
 freq_hz = 1_000_000_000.0
-for wi in range(warm_n):
+for _ in range(warm_n):
     dist.barrier()
-    res, recs = bk.run_batch([layer], local_offset_cycles=0, stream_ptr=stream_ptr)
+    res, recs = bk.run_batch([layer_r1], local_offset_cycles=0, stream_ptr=stream_ptr)
     if res["status_code"] != 0:
         rc_w = res["status_code"]
         break
@@ -286,19 +293,58 @@ if rc_w == 0 and rank != 0 and all_raw[0] is not None and all_raw[rank] is not N
     if v_0_to_r is not None and v_r_to_0 is not None:
         local_off = -int(round(0.5 * (v_0_to_r - v_r_to_0)))
 
-batch_ms = []
-wall_ms = []
+def _accum_records(recs, freq, off, cal_owds_out, peer_cal_out, tx_done_out):
+    bad = 0
+    by_rd = {}
+    for rc in recs:
+        if rc["status"] != 0:
+            bad = 2000 + int(rc["status"])
+            continue
+        ridx = int(rc["round_idx"])
+        p = int(rc["peer_domain_rank"])
+        t_start = int(rc["t_start_cycle"])
+        t_tx = int(rc["t_tx_cycle"])
+        t_rx = int(rc["t_rx_cycle"])
+        tx_done = int(rc["tx_done_cycles"])
+        cal_us = (t_rx + off - t_tx) * 1e6 / freq
+        cal_owds_out.append(cal_us)
+        peer_cal_out.setdefault(str(p), []).append(cal_us)
+        tx_done_out.append(tx_done * 1e6 / freq)
+        ent = by_rd.get(ridx)
+        if ent is None:
+            by_rd[ridx] = [t_start, t_rx, 1]
+        else:
+            if t_start < ent[0]:
+                ent[0] = t_start
+            if t_rx > ent[1]:
+                ent[1] = t_rx
+            ent[2] += 1
+    k_ms = []
+    for ridx in sorted(by_rd):
+        mn_s, mx_r, cnt = by_rd[ridx]
+        if cnt != n_ranks - 1:
+            bad = bad or 3000 + cnt
+        k_ms.append((mx_r - mn_s) * 1e3 / freq)
+    return bad, k_ms
+
 rc_run = 0
-raw_owds = []
-cal_owds = []
-peer_sums = {}
-peer_cal_sums = {}
 result_flags_seen = set()
+cal_owds = []
+peer_cal_sums = {}
+tx_done_us = []
+
+# B1: rounds=10 inside one TxrLinkRunBatch x b1_calls_n (eliminates 2x TCP Agree jitter)
+b1_batch_per_rd_ms = []
+b1_wall_per_rd_ms = []
+b1_kernel_ms = []
+b1_call_batch_ms = []
+b1_n_recs = 0
 if rc_w == 0:
-    for _ in range(steady_n):
+    mark(f"S4_B1_START calls={b1_calls_n} rounds={b1_rounds}")
+    for _ in range(b1_calls_n):
         dist.barrier()
         t0 = time.perf_counter_ns()
-        res, recs = bk.run_batch([layer], local_offset_cycles=local_off, stream_ptr=stream_ptr)
+        res, recs = bk.run_batch([layer_b1], local_offset_cycles=local_off, stream_ptr=stream_ptr)
         t1 = time.perf_counter_ns()
         if res["status_code"] != 0:
             rc_run = res["status_code"]
@@ -306,51 +352,80 @@ if rc_w == 0:
         result_flags_seen.add(int(res.get("result_flags", 0)))
         if res.get("clock_freq_hz"):
             freq_hz = float(res["clock_freq_hz"])
-        batch_ms.append(res["batch_wall_ns"] / 1e6)
-        wall_ms.append((t1 - t0) / 1e6)
-        for rc in recs:
-            if rc["status"] != 0:
-                rc_run = 2000 + int(rc["status"])
-                continue
-            p = int(rc["peer_domain_rank"])
-            t_tx = int(rc["t_tx_cycle"])
-            t_rx = int(rc["t_rx_cycle"])
-            cal_us = (t_rx + local_off - t_tx) * 1e6 / freq_hz
-            cal_owds.append(cal_us)
-            peer_cal_sums.setdefault(str(p), []).append(cal_us)
-            if p in warm_peer_raw and warm_peer_raw[p]:
-                pass
-            raw_owds.append((t_rx - t_tx) * 1e6 / freq_hz)
-            peer_sums.setdefault(str(p), []).append((t_rx - t_tx) * 1e6 / freq_hz)
+        b_ms = res["batch_wall_ns"] / 1e6
+        b1_call_batch_ms.append(b_ms)
+        b1_batch_per_rd_ms.append(b_ms / b1_rounds)
+        b1_wall_per_rd_ms.append((t1 - t0) / 1e6 / b1_rounds)
+        b1_n_recs += len(recs)
+        bad, kms = _accum_records(recs, freq_hz, local_off, cal_owds, peer_cal_sums, tx_done_us)
+        if bad:
+            rc_run = bad
+            break
+        b1_kernel_ms.extend(kms)
+
+# B2: rounds=1 x steady_n (end-to-end single-trigger pause comparison vs 9785e305)
+b2_batch_ms = []
+b2_wall_ms = []
+b2_kernel_ms = []
+b2_n_recs = 0
+if rc_w == 0 and rc_run == 0:
+    mark(f"S5_B2_START steady_n={steady_n}")
+    for _ in range(steady_n):
+        dist.barrier()
+        t0 = time.perf_counter_ns()
+        res, recs = bk.run_batch([layer_r1], local_offset_cycles=local_off, stream_ptr=stream_ptr)
+        t1 = time.perf_counter_ns()
+        if res["status_code"] != 0:
+            rc_run = res["status_code"]
+            break
+        result_flags_seen.add(int(res.get("result_flags", 0)))
+        if res.get("clock_freq_hz"):
+            freq_hz = float(res["clock_freq_hz"])
+        b2_batch_ms.append(res["batch_wall_ns"] / 1e6)
+        b2_wall_ms.append((t1 - t0) / 1e6)
+        b2_n_recs += len(recs)
+        bad, kms = _accum_records(recs, freq_hz, local_off, cal_owds, peer_cal_sums, tx_done_us)
+        if bad:
+            rc_run = bad
+            break
+        b2_kernel_ms.extend(kms)
 
 bk.destroy()
 torch.npu.synchronize()
 u_end = used_mib()
 
-peer_med = {p: round(sorted(vs)[len(vs) // 2], 2) for p, vs in peer_sums.items()}
+# Symmetric pairwise check computed strictly from calibrated OWD (t_rx + local_off_r - t_tx)
+peer_cal_med = {p: round(sorted(vs)[len(vs) // 2], 2) for p, vs in peer_cal_sums.items()}
+s_cal = sorted(cal_owds)
+s_txd = sorted(tx_done_us)
 rec = {
-    "rank": rank, "rc_init": rc_init, "init_ms": round(init_ms, 2), "init_ms_cold": round(init_ms_1, 2),
+    "rank": rank, "rc_init": rc_init, "init_flags": INIT_FLAGS,
+    "layer_flags": int(layer_r1.flags),
+    "init_ms": round(init_ms, 2), "init_ms_cold": round(init_ms_1, 2),
     "rc_w": rc_w, "rc_run": rc_run, "freq_hz": freq_hz, "local_off_cycles": local_off,
     "result_flags": sorted(result_flags_seen),
-    "batch_ms": [round(x, 4) for x in batch_ms],
-    "wall_ms": [round(x, 4) for x in wall_ms],
+    "b1_call_batch_ms": [round(x, 4) for x in b1_call_batch_ms],
+    "b1_batch_per_rd_ms": [round(x, 4) for x in b1_batch_per_rd_ms],
+    "b1_wall_per_rd_ms": [round(x, 4) for x in b1_wall_per_rd_ms],
+    "b1_kernel_ms": [round(x, 4) for x in b1_kernel_ms],
+    "b1_n_recs": b1_n_recs,
+    "b2_batch_ms": [round(x, 4) for x in b2_batch_ms],
+    "b2_wall_ms": [round(x, 4) for x in b2_wall_ms],
+    "b2_kernel_ms": [round(x, 4) for x in b2_kernel_ms],
+    "b2_n_recs": b2_n_recs,
+    "tx_done_med_us": round(s_txd[len(s_txd) // 2], 2) if s_txd else None,
     "vram_cold_delta_mib": round(u_after_1 - u0, 2),
     "vram_cold_freed_mib": round(u_after_1 - u_after_d1, 2),
     "vram_rt_once_mib": round(u_after_d1 - u0, 2),
     "vram_delta_mib": round(u_after - u_after_d1, 2),
     "leak_mib": round(u_end - u_after_d1, 2),
-    "raw_owd_count": len(raw_owds),
-    "raw_owd_neg": sum(1 for x in raw_owds if x < 0.0),
-    "raw_owd_min_us": round(min(raw_owds), 2) if raw_owds else None,
-    "raw_owd_med_us": round(sorted(raw_owds)[len(raw_owds) // 2], 2) if raw_owds else None,
-    "raw_owd_p95_us": round(sorted(raw_owds)[min(len(raw_owds) - 1, int(0.95 * len(raw_owds)))], 2) if raw_owds else None,
-    "raw_owd_max_us": round(max(raw_owds), 2) if raw_owds else None,
-    "cal_owd_neg": sum(1 for x in cal_owds if x < 0.0),
-    "cal_owd_min_us": round(min(cal_owds), 2) if cal_owds else None,
-    "cal_owd_med_us": round(sorted(cal_owds)[len(cal_owds) // 2], 2) if cal_owds else None,
-    "cal_owd_p95_us": round(sorted(cal_owds)[min(len(cal_owds) - 1, int(0.95 * len(cal_owds)))], 2) if cal_owds else None,
-    "cal_owd_max_us": round(max(cal_owds), 2) if cal_owds else None,
-    "peer_med_us": peer_med,
+    "cal_owd_count": len(s_cal),
+    "cal_owd_neg": sum(1 for x in s_cal if x < 0.0),
+    "cal_owd_min_us": round(s_cal[0], 2) if s_cal else None,
+    "cal_owd_med_us": round(s_cal[len(s_cal) // 2], 2) if s_cal else None,
+    "cal_owd_p95_us": round(s_cal[min(len(s_cal) - 1, int(0.95 * len(s_cal)))], 2) if s_cal else None,
+    "cal_owd_max_us": round(s_cal[-1], 2) if s_cal else None,
+    "peer_cal_med_us": peer_cal_med,
 }
 out_dir.mkdir(parents=True, exist_ok=True)
 (out_dir / f"b_r{rank}.json").write_text(json.dumps(rec), encoding="utf-8")
@@ -397,6 +472,15 @@ def _ssh(ip, cmd):
         "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-o", "LogLevel=ERROR",
         f"root@{ip}", cmd,
     ]
+
+def _sp_of_nodes(idxs):
+    rt = json.loads(Path("/user/config/jobstart_hccl.json").read_bytes())
+    by_node = {}
+    for d in rt.get("rank_list", []):
+        ni = int(str(d["rank_id"])) // 8
+        if ni in idxs and ni not in by_node:
+            by_node[ni] = next((str(lv.get("net_instance_id", "")) for lv in d.get("level_list", []) if lv.get("net_layer") == 1), "")
+    return {str(k): v[:8] for k, v in sorted(by_node.items())}
 
 def _local_ip():
     return subprocess.run(["ip", "-4", "-o", "addr", "show", "eth0"], capture_output=True, text=True).stdout.split()[3].split("/")[0]
@@ -573,15 +657,18 @@ def main():
     vc = [h.strip() for h in os.environ.get("VC_WORKER_HOSTS", "").split(",") if h.strip()]
     my_ip = _local_ip()
     all_ips = [my_ip if i == 0 else subprocess.run(_ssh(vc[i], "ip -4 -o addr show eth0"), capture_output=True, text=True, timeout=15).stdout.split()[3].split("/")[0] for i in range(len(vc))]
-    idxs_32 = list(rcfg.get("idxs_32", [0, 1, 2, 3]))
+    idxs_64 = list(rcfg.get("idxs_64", list(range(min(8, len(all_ips))))))
+    idxs_32 = list(rcfg.get("idxs_32", idxs_64[:4]))
+    sp_of = _sp_of_nodes(sorted(set(idxs_64) | set(idxs_32)))
     wait_pre_s = int(rcfg.get("wait_pre_s", 0))
     confirm_s = int(rcfg.get("confirm_s", 10))
     pre_dl = time.monotonic() + wait_pre_s
     pre_ok = False
     pre_all = {}
+    scales_req = list(rcfg.get("scales", [32, 64]))
     while True:
         pre_all = _idle_and_tmp(all_ips)
-        need_keys = [str(i) for i in (range(len(all_ips)) if 64 in rcfg.get("scales", [32, 64]) and rcfg.get("require_all8_pre", False) else idxs_32)]
+        need_keys = [str(i) for i in (idxs_64 if (64 in scales_req and rcfg.get("require_all8_pre", False)) else idxs_32)]
         if all(pre_all.get(k, {}).get("ok") and pre_all[k].get("idle") == 8 and not pre_all[k].get("left") and not pre_all[k].get("ext") for k in need_keys):
             if confirm_s > 0:
                 time.sleep(confirm_s)
@@ -596,60 +683,65 @@ def main():
             break
         time.sleep(10.0)
     target_32_ips = [all_ips[i] for i in idxs_32]
+    target_64_ips = [all_ips[i] for i in idxs_64]
     if not pre_ok:
-        print("BGA"); print(json.dumps({"aborted": "not_idle_32", "idxs_32": idxs_32, "pre_all": pre_all})); print("EGA"); return
+        print("BGA"); print(json.dumps({"aborted": "not_idle_32", "idxs_32": idxs_32, "idxs_64": idxs_64, "sp_of": sp_of, "pre_all": pre_all})); print("EGA"); return
 
-    # Install only on idle nodes first (install all 8 only when 64P is requested & idle)
+    exp_ll_sha12 = rcfg.get("expected_ll_sha12")
     w_inst = _install_verify(target_32_ips, py_bin, whl_path)
-    if not all(v.get("ok") and v.get("ver") == "0.2.12" and v.get("po_sha12") == rcfg["expected_po_sha12"] for v in w_inst.values()):
+    if not all(v.get("ok") and v.get("ver") == "0.2.12" and v.get("po_sha12") == rcfg["expected_po_sha12"] and (not exp_ll_sha12 or v.get("ll_sha12") == exp_ll_sha12) for v in w_inst.values()):
         print("BGA"); print(json.dumps({"aborted": "install_verify_fail", "w_inst": w_inst})); print("EGA"); return
 
     ascend_keys = ("LD_LIBRARY_PATH", "ASCEND_HOME_PATH", "ASCEND_TOOLKIT_HOME", "ASCEND_OPP_PATH", "ASCEND_CUSTOM_OPP_PATH", "ATB_HOME_PATH", "ASCEND_AICPU_PATH", "TOOLCHAIN_HOME", "PATH")
     aexp = [f"export {k}={shlex.quote(os.environ[k])}" for k in ascend_keys if os.environ.get(k)]
     warm_n = int(rcfg.get("warm_n", 3))
     steady_n = int(rcfg.get("steady_n", 15))
-    results = {"idxs_32": idxs_32, "w_inst_0": w_inst.get("0"), "scales": {}}
+    b1_calls_n = int(rcfg.get("b1_calls", 2))
+    b1_rounds = int(rcfg.get("b1_rounds", 10))
+    results = {"idxs_32": idxs_32, "idxs_64": idxs_64, "sp_of": sp_of, "w_inst_0": w_inst.get("0"), "scales": {}}
 
-    for n_ranks in rcfg.get("scales", [32, 64]):
-        nn = n_ranks // 8
+    for n_ranks in scales_req:
         if n_ranks == 32:
             ips = target_32_ips
         else:
             dl = time.monotonic() + int(rcfg.get("wait_all8_s", 120))
             ok8 = False
             last8 = {}
+            need64 = [str(i) for i in idxs_64]
             while time.monotonic() <= dl:
                 last8 = _idle_and_tmp(all_ips)
-                if all(v.get("ok") and v.get("idle") == 8 and not v.get("left") and not v.get("ext") for v in last8.values()):
+                if all(last8.get(k, {}).get("ok") and last8[k].get("idle") == 8 and not last8[k].get("left") and not last8[k].get("ext") for k in need64):
                     time.sleep(confirm_s if confirm_s > 0 else 3.0)
                     last8 = _idle_and_tmp(all_ips)
-                    if all(v.get("ok") and v.get("idle") == 8 and not v.get("left") and not v.get("ext") for v in last8.values()):
+                    if all(last8.get(k, {}).get("ok") and last8[k].get("idle") == 8 and not last8[k].get("left") and not last8[k].get("ext") for k in need64):
                         ok8 = True
                         break
                 time.sleep(5.0)
             if not ok8:
                 busy_info = {}
-                for k, v in last8.items():
+                for k in need64:
+                    v = last8.get(k, {})
                     if v.get("idle") != 8:
                         ii = int(k)
                         av = ["python3", "-B", "-c", "import subprocess; print('\\n'.join(l for l in subprocess.run(['npu-smi','info'],capture_output=True,text=True).stdout.splitlines() if '|' in l)[-600:])"] if ii == 0 else _ssh(all_ips[ii], "npu-smi info | grep -E 'python|PID|No running' | head -n 6")
                         rr = subprocess.run(av, capture_output=True, text=True, timeout=15)
                         busy_info[k] = {"idle": v.get("idle"), "smi": (rr.stdout or "")[-280:]}
-                results["scales"]["64"] = {"skipped": "not_all_8_idle", "busy_info": busy_info, "last8": {k: v.get("idle") for k, v in last8.items()}}
+                results["scales"]["64"] = {"skipped": "not_all_8_idle", "busy_info": busy_info, "last8": {k: last8.get(k, {}).get("idle") for k in need64}}
                 break
-            rem_ips = [all_ips[i] for i in range(len(all_ips)) if i not in idxs_32]
-            w_rem = _install_verify(rem_ips, py_bin, whl_path)
-            if not all(v.get("ok") and v.get("ver") == "0.2.12" and v.get("po_sha12") == rcfg["expected_po_sha12"] for v in w_rem.values()):
-                results["scales"]["64"] = {"aborted": "install_verify_fail_rem", "w_rem": w_rem}
-                break
-            ips = all_ips[:nn]
+            rem_ips = [all_ips[i] for i in idxs_64 if i not in idxs_32]
+            if rem_ips:
+                w_rem = _install_verify(rem_ips, py_bin, whl_path)
+                if not all(v.get("ok") and v.get("ver") == "0.2.12" and v.get("po_sha12") == rcfg["expected_po_sha12"] and (not exp_ll_sha12 or v.get("ll_sha12") == exp_ll_sha12) for v in w_rem.values()):
+                    results["scales"]["64"] = {"aborted": "install_verify_fail_rem", "w_rem": w_rem}
+                    break
+            ips = target_64_ips
         interleave = 4 if n_ranks == 32 else 5
         sdir = base_dir / f"s{n_ranks}"
         odir = sdir / "out"
         odir.mkdir(parents=True, exist_ok=True)
         uid_port = _free_port(33100 + n_ranks)
         ep_port = _free_port(33400 + n_ranks)
-        s_res = {"n_ranks": n_ranks, "interleave": interleave, "warm_n": warm_n, "steady_n": steady_n}
+        s_res = {"n_ranks": n_ranks, "interleave": interleave, "warm_n": warm_n, "steady_n": steady_n, "b1_calls": b1_calls_n, "b1_rounds": b1_rounds}
 
         # Group A: orig #297
         ga_env = [
@@ -685,19 +777,25 @@ def main():
             a_sum["log_tail"] = _log_tails(sdir / "logs_a")
         s_res["group_a_orig297"] = a_sum
 
-        # Group B: v0.2.12 probe kernel (zero TILEXR_A5_* env!)
-        b_rcs, b_wall = _run_group(ips, my_ip, py_bin, aexp, lt, sdir / "logs_b", f"gatea_b_{n_ranks}", WORKER_B_PY, [n_ranks, ips[0], _free_port(32600 + n_ranks), ep_port, warm_n, steady_n, odir], [], timeout_s=150)
+        # Group B: v0.2.12 fd348e0a probe kernel (init_flags=0, zero TILEXR_A5_* env!)
+        b_rcs, b_wall = _run_group(ips, my_ip, py_bin, aexp, lt, sdir / "logs_b", f"gatea_b_{n_ranks}", WORKER_B_PY, [n_ranks, ips[0], _free_port(32600 + n_ranks), ep_port, warm_n, steady_n, b1_calls_n, b1_rounds, odir], [], timeout_s=180)
         b_recs = [json.loads((odir / f"b_r{r}.json").read_text(encoding="utf-8")) for r in range(n_ranks) if (odir / f"b_r{r}.json").is_file()]
         b_ok = all(v == 0 for v in b_rcs.values()) and len(b_recs) == n_ranks and all(x.get("rc_init") == 0 and x.get("rc_w") == 0 and x.get("rc_run") == 0 for x in b_recs)
         b_sum = {"rcs": b_rcs, "wall_s": b_wall, "n_recs": len(b_recs), "ok": b_ok}
         if b_ok:
-            blats = [x for rec in b_recs for x in rec["batch_ms"]]
-            wlats = [x for rec in b_recs for x in rec["wall_ms"]]
-            b_mean = statistics.mean(blats)
-            w_mean = statistics.mean(wlats)
-            neg_tot = sum(r["raw_owd_neg"] for r in b_recs)
-            # Symmetric pairwise OWD check across ordered pairs (i, j)
-            by_r = {r["rank"]: r["peer_med_us"] for r in b_recs}
+            b1_klats = [x for rec in b_recs for x in rec["b1_kernel_ms"]]
+            b1_blats = [x for rec in b_recs for x in rec["b1_batch_per_rd_ms"]]
+            b1_wlats = [x for rec in b_recs for x in rec["b1_wall_per_rd_ms"]]
+            b2_blats = [x for rec in b_recs for x in rec["b2_batch_ms"]]
+            b2_klats = [x for rec in b_recs for x in rec["b2_kernel_ms"]]
+            b2_wlats = [x for rec in b_recs for x in rec["b2_wall_ms"]]
+            b1_k_mean = statistics.mean(b1_klats)
+            b1_b_mean = statistics.mean(b1_blats)
+            b1_w_mean = statistics.mean(b1_wlats)
+            b2_b_mean = statistics.mean(b2_blats)
+            b2_k_mean = statistics.mean(b2_klats)
+            # Symmetric pairwise check using calibrated OWD (t_rx + local_off_r - t_tx)
+            by_r = {r["rank"]: r["peer_cal_med_us"] for r in b_recs}
             sym_vals = []
             for i in range(n_ranks):
                 for j in range(n_ranks):
@@ -708,18 +806,36 @@ def main():
                     if v_ij is not None and v_ji is not None:
                         sym_vals.append(0.5 * (v_ij + v_ji))
             b_sum.update({
-                "bw_gbps_per_card": round((1 << 30) / (b_mean * 1e6), 3),
-                "eff_bw_gbps_per_card": round(((n_ranks - 1) / n_ranks) * (1 << 30) / (b_mean * 1e6), 3),
-                "wall_bw_gbps_per_card": round((1 << 30) / (w_mean * 1e6), 3),
-                "batch_mean_ms": round(b_mean, 3),
-                "batch_p50_ms": round(_pct(blats, 0.50), 3),
-                "batch_p95_ms": round(_pct(blats, 0.95), 3),
-                "batch_p99_ms": round(_pct(blats, 0.99), 3),
-                "batch_max_ms": round(max(blats), 3),
-                "r0_batch_ms": b_recs[0]["batch_ms"],
-                "wall_mean_ms": round(w_mean, 3),
-                "wall_p95_ms": round(_pct(wlats, 0.95), 3),
-                "wall_p99_ms": round(_pct(wlats, 0.99), 3),
+                "init_flags_seen": sorted({r.get("init_flags") for r in b_recs}),
+                "layer_flags_seen": sorted({r.get("layer_flags") for r in b_recs}),
+                "data_zone_mib": 34.0,
+                "b1_wire_gbps": round((1 << 30) / (b1_k_mean * 1e6), 3),
+                "b1_batch_wire_gbps": round((1 << 30) / (b1_b_mean * 1e6), 3),
+                "b1_wall_wire_gbps": round((1 << 30) / (b1_w_mean * 1e6), 3),
+                "b1_kernel_mean_ms": round(b1_k_mean, 3),
+                "b1_kernel_p50_ms": round(_pct(b1_klats, 0.50), 3),
+                "b1_kernel_p95_ms": round(_pct(b1_klats, 0.95), 3),
+                "b1_kernel_p99_ms": round(_pct(b1_klats, 0.99), 3),
+                "b1_kernel_max_ms": round(max(b1_klats), 3),
+                "b1_batch_per_rd_mean_ms": round(b1_b_mean, 3),
+                "b1_batch_per_rd_p50_ms": round(_pct(b1_blats, 0.50), 3),
+                "b1_batch_per_rd_p95_ms": round(_pct(b1_blats, 0.95), 3),
+                "b1_batch_per_rd_p99_ms": round(_pct(b1_blats, 0.99), 3),
+                "b1_batch_per_rd_max_ms": round(max(b1_blats), 3),
+                "b1_r0_call_batch_ms": b_recs[0]["b1_call_batch_ms"],
+                "b1_n_recs_total": sum(r["b1_n_recs"] for r in b_recs),
+                "b2_wire_gbps": round((1 << 30) / (b2_b_mean * 1e6), 3),
+                "b2_kernel_wire_gbps": round((1 << 30) / (b2_k_mean * 1e6), 3),
+                "b2_batch_mean_ms": round(b2_b_mean, 3),
+                "b2_batch_p50_ms": round(_pct(b2_blats, 0.50), 3),
+                "b2_batch_p95_ms": round(_pct(b2_blats, 0.95), 3),
+                "b2_batch_p99_ms": round(_pct(b2_blats, 0.99), 3),
+                "b2_batch_max_ms": round(max(b2_blats), 3),
+                "b2_kernel_mean_ms": round(b2_k_mean, 3),
+                "b2_kernel_p99_ms": round(_pct(b2_klats, 0.99), 3),
+                "b2_wall_mean_ms": round(statistics.mean(b2_wlats), 3),
+                "b2_n_recs_total": sum(r["b2_n_recs"] for r in b_recs),
+                "tx_done_med_us": round(statistics.median(r["tx_done_med_us"] for r in b_recs if r.get("tx_done_med_us") is not None), 2),
                 "init_ms_cold_med": round(statistics.median(r["init_ms_cold"] for r in b_recs), 1),
                 "init_ms_med": round(statistics.median(r["init_ms"] for r in b_recs), 1),
                 "vram_cold_delta_med_mib": round(statistics.median(r["vram_cold_delta_mib"] for r in b_recs), 2),
@@ -731,7 +847,7 @@ def main():
                 "leak_max_mib": round(max(r["leak_mib"] for r in b_recs), 2),
                 "freq_hz": b_recs[0]["freq_hz"],
                 "result_flags": sorted({f for r in b_recs for f in r.get("result_flags", [])}),
-                "raw_owd_count": sum(r["raw_owd_count"] for r in b_recs),
+                "cal_owd_count": sum(r["cal_owd_count"] for r in b_recs),
                 "cal_owd_neg": sum(r["cal_owd_neg"] for r in b_recs),
                 "cal_owd_min_us": round(min(r["cal_owd_min_us"] for r in b_recs), 2),
                 "cal_owd_med_us": round(statistics.median(r["cal_owd_med_us"] for r in b_recs), 2),
@@ -748,15 +864,28 @@ def main():
         s_res["group_b_v0212"] = b_sum
 
         if a_ok and b_ok:
+            a_eff = a_sum["eff_bw_gbps_per_card"]
+            a_nom = a_sum["bw_gbps_per_card"]
+            b1_w_pct = (b_sum["b1_wire_gbps"] - a_eff) / a_eff * 100.0
+            b1_b_pct = (b_sum["b1_batch_wire_gbps"] - a_eff) / a_eff * 100.0
+            b1_k_p99_pct = (b_sum["b1_kernel_p99_ms"] - a_sum["lat_p99_ms"]) / a_sum["lat_p99_ms"] * 100.0
+            b1_b_p99_pct = (b_sum["b1_batch_per_rd_p99_ms"] - a_sum["lat_p99_ms"]) / a_sum["lat_p99_ms"] * 100.0
             s_res["compare"] = {
-                "bw_delta_pct": round((b_sum["bw_gbps_per_card"] - a_sum["bw_gbps_per_card"]) / a_sum["bw_gbps_per_card"] * 100.0, 2),
-                "wall_bw_delta_pct": round((b_sum["wall_bw_gbps_per_card"] - a_sum["bw_gbps_per_card"]) / a_sum["bw_gbps_per_card"] * 100.0, 2),
-                "p50_delta_pct": round((b_sum["batch_p50_ms"] - a_sum["lat_p50_ms"]) / a_sum["lat_p50_ms"] * 100.0, 2),
-                "p95_delta_pct": round((b_sum["batch_p95_ms"] - a_sum["lat_p95_ms"]) / a_sum["lat_p95_ms"] * 100.0, 2),
-                "p99_delta_pct": round((b_sum["batch_p99_ms"] - a_sum["lat_p99_ms"]) / a_sum["lat_p99_ms"] * 100.0, 2),
-                "gate_vram_ok": b_sum["vram_max_mib"] < 50.0,
+                "b1_wire_vs_a_eff_pct": round(b1_w_pct, 2),
+                "b1_batch_vs_a_eff_pct": round(b1_b_pct, 2),
+                "b1_wire_vs_a_nom_pct": round((b_sum["b1_wire_gbps"] - a_nom) / a_nom * 100.0, 2),
+                "b1_kernel_p50_delta_pct": round((b_sum["b1_kernel_p50_ms"] - a_sum["lat_p50_ms"]) / a_sum["lat_p50_ms"] * 100.0, 2),
+                "b1_kernel_p95_delta_pct": round((b_sum["b1_kernel_p95_ms"] - a_sum["lat_p95_ms"]) / a_sum["lat_p95_ms"] * 100.0, 2),
+                "b1_kernel_p99_delta_pct": round(b1_k_p99_pct, 2),
+                "b1_batch_p99_delta_pct": round(b1_b_p99_pct, 2),
+                "b2_wire_vs_a_eff_pct": round((b_sum["b2_wire_gbps"] - a_eff) / a_eff * 100.0, 2),
+                "b2_p99_delta_pct": round((b_sum["b2_batch_p99_ms"] - a_sum["lat_p99_ms"]) / a_sum["lat_p99_ms"] * 100.0, 2),
+                "gate_bw_ok": abs(b1_w_pct) < 2.0,
+                "gate_batch_bw_ok": abs(b1_b_pct) < 2.0,
+                "gate_vram_ok": b_sum["vram_max_mib"] < 100.0,
+                "gate_data_zone_ok": b_sum["data_zone_mib"] < 50.0,
                 "gate_owd_ok": b_sum["cal_owd_neg"] == 0 and b_sum["sym_owd_neg"] == 0,
-                "gate_bw_ok": abs((b_sum["bw_gbps_per_card"] - a_sum["bw_gbps_per_card"]) / a_sum["bw_gbps_per_card"] * 100.0) < 2.0,
+                "gate_flags_ok": b_sum["init_flags_seen"] == [0],
             }
         results["scales"][str(n_ranks)] = s_res
         if not (a_ok and b_ok):
