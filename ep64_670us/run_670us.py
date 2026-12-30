@@ -173,20 +173,31 @@ restore_keepalive() {
 trap restore_keepalive EXIT
 
 KILL_KA_CMD='python3 -c "
-import os, signal, subprocess
-out = subprocess.check_output([\"npu-smi\", \"info\"], text=True, stderr=subprocess.DEVNULL)
-pids = set()
-for line in out.splitlines():
-    parts = [p.strip() for p in line.split(\"|\")]
-    if len(parts) >= 4 and parts[1].isdigit() and parts[2].isdigit():
-        pids.add(int(parts[2]))
-for pid in pids:
-    try:
-        cmd = open(f\"/proc/{pid}/cmdline\", \"rb\").read().decode(\"utf-8\", \"ignore\")
-        if \"train_keepalive.py\" in cmd:
-            os.kill(pid, signal.SIGTERM)
-    except Exception:
-        pass
+import os, signal, subprocess, time
+def ka_pids():
+    out = subprocess.check_output([\"npu-smi\", \"info\"], text=True, stderr=subprocess.DEVNULL)
+    pids = set()
+    for line in out.splitlines():
+        parts = [p.strip() for p in line.split(\"|\")]
+        if len(parts) >= 4 and parts[1].isdigit() and parts[2].isdigit():
+            pids.add(int(parts[2]))
+    res = []
+    for pid in pids:
+        try:
+            cmd = open(f\"/proc/{pid}/cmdline\", \"rb\").read().decode(\"utf-8\", \"ignore\")
+            if \"train_keepalive.py\" in cmd:
+                res.append(pid)
+        except Exception:
+            pass
+    return res
+for sig in (signal.SIGTERM, signal.SIGKILL):
+    ps = ka_pids()
+    if not ps:
+        break
+    for pid in ps:
+        try: os.kill(pid, sig)
+        except Exception: pass
+    time.sleep(3)
 "'
 KEEPALIVE_PAUSED=1
 for idx in "${NODES[@]}"; do
