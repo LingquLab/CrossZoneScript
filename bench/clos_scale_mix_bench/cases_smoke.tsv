@@ -1,0 +1,7 @@
+# key	mode	total_bytes	chunk_bytes	mem_pct
+pairwise_v2688K_c4K_m000	pairwise	2752512	4096	0
+pairwise_v2688K_c4K_m050	pairwise	2752512	4096	50
+pairwise_v2688K_c4K_m100	pairwise	2752512	4096	100
+alltoall_v2688K_c4K_m000	alltoall	2752512	4096	0
+alltoall_v2688K_c4K_m050	alltoall	2752512	4096	50
+alltoall_v2688K_c4K_m100	alltoall	2752512	4096	100
