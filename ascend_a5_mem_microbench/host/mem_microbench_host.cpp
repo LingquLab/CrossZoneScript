@@ -1802,6 +1802,205 @@ void run_step0f(BenchContext& ctx, int trials) {
     }
 }
 
+void run_step0e(BenchContext& ctx, int trials) {
+    // Step 0e: Exhaustive ALL-12-VRING isolated verification + 2-core PG-ring negative controls
+    //          + Pigeonhole cliff (12c vs 13c per Die, 24c vs 25c whole chip, AIV & AIC Fixpipe)
+    auto popcnt32 = [](uint32_t m) -> uint32_t {
+        uint32_t c = 0u;
+        for (uint32_t b = 0u; b < 32u; ++b) if ((m >> b) & 1u) ++c;
+        return c;
+    };
+
+    auto run_aiv_mask = [&](const char* step, const std::string& name, uint32_t mask, const std::string& desc) {
+        const uint32_t nc = popcnt32(mask);
+        BenchArgs a = ctx.make_base_args(BenchCaseId::kStep0c_L2CapReadback);
+        a.placement_mode = static_cast<uint32_t>(PlacementMode::kSpreadSub0);
+        a.sub_mode = 18u;
+        a.dut_cores = nc;
+        a.delay_us = mask;
+        a.cold_l2 = 1u;
+        const auto ts = ctx.run_trials(a, 1, trials, false);
+        print_csv_row(step, name, nc, desc, 1u, ProbeKind::kNone, 0u, ts, 0.0);
+        std::array<double, 32> durs{};
+        durs.fill(0.0);
+        std::printf("#PERCORE,%s", name.c_str());
+        for (uint32_t b = 0u; b < 32u; ++b) {
+            if (((mask >> b) & 1u) == 0u) continue;
+            const auto& s = ctx.last_aiv[b];
+            const double us = static_cast<double>(s.dur_cycles) / kCyclesPerUs;
+            durs[b] = us;
+            std::printf(",c%u=%.2f", b, us);
+        }
+        std::printf("\n");
+        std::fflush(stdout);
+        return durs;
+    };
+
+    auto run_aic_mask = [&](const char* step, const std::string& name, uint32_t mask, const std::string& desc) {
+        const uint32_t nc = popcnt32(mask);
+        BenchArgs a = ctx.make_base_args(BenchCaseId::kStep0c_L2CapReadback);
+        a.placement_mode = static_cast<uint32_t>(PlacementMode::kSpreadSub0);
+        a.sub_mode = 20u;
+        a.dut_cores = nc;
+        a.delay_us = mask;
+        a.l2_read_mode = 0u;
+        a.cold_l2 = 1u;
+        const auto ts = ctx.run_trials(a, 1, trials, true);
+        print_csv_row(step, name, nc, desc, 1u, ProbeKind::kNone, 0u, ts, 0.0);
+        std::printf("#PERCORE,%s", name.c_str());
+        for (uint32_t b = 0u; b < 32u; ++b) {
+            if (((mask >> b) & 1u) == 0u) continue;
+            const auto& s = ctx.last_aic[b];
+            std::printf(",c%u=%.2f", b, static_cast<double>(s.dur_cycles) / kCyclesPerUs);
+        }
+        std::printf("\n");
+        std::fflush(stdout);
+    };
+
+    struct DieFit {
+        int pg_a = -1, pg_b = -1, best_match = -1;
+        uint32_t slow_mask = 0u;
+        std::vector<std::vector<uint32_t>> vrings;
+    };
+    auto fit_die = [](const std::array<double, 32>& durs, uint32_t die_id) -> DieFit {
+        const uint32_t base = die_id * 16u;
+        DieFit f;
+        for (uint32_t i = 0u; i < 16u; ++i) {
+            if (durs[base + i] > 21.5) f.slow_mask |= (1u << i);
+        }
+        static constexpr int kPhys[6][3] = {
+            {0, 2, 4}, {1, 3, 5}, {6, 8, 10}, {7, 9, 11}, {12, 14, 16}, {13, 15, 17}
+        };
+        for (int a = 0; a < 18; ++a) {
+            for (int b = a + 1; b < 18; ++b) {
+                int p2l[18], cur = 0;
+                for (int p = 0; p < 18; ++p) p2l[p] = (p == a || p == b) ? -1 : cur++;
+                uint32_t pred_slow = 0u;
+                std::vector<std::vector<uint32_t>> cand_vr(6);
+                for (int v = 0; v < 6; ++v) {
+                    for (int r = 0; r < 3; ++r) {
+                        int lid = p2l[kPhys[v][r]];
+                        if (lid >= 0) cand_vr[v].push_back(base + static_cast<uint32_t>(lid));
+                    }
+                    if (cand_vr[v].size() == 3u) {
+                        pred_slow |= (1u << (cand_vr[v][0] - base));
+                        pred_slow |= (1u << (cand_vr[v][2] - base));
+                    }
+                }
+                int match = 0;
+                for (uint32_t i = 0u; i < 16u; ++i) {
+                    if (((pred_slow >> i) & 1u) == ((f.slow_mask >> i) & 1u)) ++match;
+                }
+                if (match > f.best_match) {
+                    f.best_match = match; f.pg_a = a; f.pg_b = b; f.vrings = std::move(cand_vr);
+                }
+            }
+        }
+        std::printf("#FIT,DDie%u,best_match=%d/16,pg=(P%d,P%d),slow_mask=0x%04x",
+                    die_id, f.best_match, f.pg_a, f.pg_b, f.slow_mask);
+        for (int v = 0; v < 6; ++v) {
+            std::printf(",V%d=[", v);
+            for (size_t j = 0; j < f.vrings[v].size(); ++j) std::printf("%s%u", j ? "," : "", f.vrings[v][j]);
+            std::printf("]");
+        }
+        std::printf("\n");
+        std::fflush(stdout);
+        return f;
+    };
+
+    const auto d0_durs = run_aiv_mask("Step0e_Base", "e_aiv16_d0", 0x0000FFFFu, "AIV16_DDie0");
+    const auto d1_durs = run_aiv_mask("Step0e_Base", "e_aiv16_d1", 0xFFFF0000u, "AIV16_DDie1");
+    const DieFit fit[2] = { fit_die(d0_durs, 0u), fit_die(d1_durs, 1u) };
+
+    uint32_t mask12_r01[2] = {0u, 0u};
+    uint32_t mask12_r02[2] = {0u, 0u};
+    uint32_t mask13_add1[2] = {0u, 0u};
+
+    for (uint32_t d = 0u; d < 2u; ++d) {
+        const std::string dp = "e_d" + std::to_string(d) + "_";
+        std::vector<int> v3_list, v2_list;
+        for (int v = 0; v < 6; ++v) {
+            if (fit[d].vrings[v].size() == 3u) v3_list.push_back(v);
+            else if (fit[d].vrings[v].size() == 2u) v2_list.push_back(v);
+        }
+
+        // 1) Exhaustive isolated 3-core test on EVERY 3-core VRING (all 4 on DDie0 + all 4 on DDie1 = 8/8!)
+        for (int v : v3_list) {
+            const auto& vr = fit[d].vrings[v];
+            const uint32_t m = (1u << vr[0]) | (1u << vr[1]) | (1u << vr[2]);
+            const std::string tag = "V" + std::to_string(v) + "_" + std::to_string(vr[0]) + "_" +
+                                    std::to_string(vr[1]) + "_" + std::to_string(vr[2]);
+            (void)run_aiv_mask("Step0e_AllV3", dp + "v" + std::to_string(v) + "_3c_aiv", m, "AIV_3c_" + tag);
+            if (d == 0u) {
+                run_aic_mask("Step0e_AllV3_AIC", dp + "v" + std::to_string(v) + "_3c_aic", m, "AIC_3c_" + tag);
+            }
+        }
+
+        // 2) Cross-ring swap negative controls across all 3-core VRING pairs (V0<->V1, V2<->V3, V0<->V2)
+        if (v3_list.size() >= 4u) {
+            const auto& a = fit[d].vrings[v3_list[0]];
+            const auto& b = fit[d].vrings[v3_list[1]];
+            const auto& c = fit[d].vrings[v3_list[2]];
+            const auto& e = fit[d].vrings[v3_list[3]];
+            (void)run_aiv_mask("Step0e_CrossNeg", dp + "swap_vA_vB",
+                               (1u << a[0]) | (1u << b[1]) | (1u << a[2]), "Swap_V0_V1");
+            (void)run_aiv_mask("Step0e_CrossNeg", dp + "swap_vC_vD",
+                               (1u << c[0]) | (1u << e[1]) | (1u << c[2]), "Swap_V2_V3");
+            (void)run_aiv_mask("Step0e_CrossNeg", dp + "swap_vA_vC",
+                               (1u << a[0]) | (1u << c[1]) | (1u << a[2]), "Swap_V0_V2");
+            if (d == 0u) {
+                // All 3 two-core pairs of V0: {r0,r1}, {r1,r2}, {r0,r2}
+                (void)run_aiv_mask("Step0e_PairsV0", dp + "v0_pair_r0r1", (1u << a[0]) | (1u << a[1]), "V0_r0_r1");
+                (void)run_aiv_mask("Step0e_PairsV0", dp + "v0_pair_r1r2", (1u << a[1]) | (1u << a[2]), "V0_r1_r2");
+                (void)run_aiv_mask("Step0e_PairsV0", dp + "v0_pair_r0r2", (1u << a[0]) | (1u << a[2]), "V0_r0_r2");
+            }
+        }
+
+        // 3) Exhaustive 2-core PG-ring negative controls (prove V4 & V5 have ONLY 2 cores and never saturate with any 3rd core)
+        if (v2_list.size() >= 2u && v3_list.size() >= 3u) {
+            const auto& u0 = fit[d].vrings[v2_list[0]];
+            const auto& u1 = fit[d].vrings[v2_list[1]];
+            const uint32_t m_u0 = (1u << u0[0]) | (1u << u0[1]);
+            const uint32_t m_u1 = (1u << u1[0]) | (1u << u1[1]);
+            (void)run_aiv_mask("Step0e_V2Neg", dp + "v2A_plus_v2B0", m_u0 | (1u << u1[0]), "2cRingA+RingB0");
+            (void)run_aiv_mask("Step0e_V2Neg", dp + "v2B_plus_v2A0", m_u1 | (1u << u0[0]), "2cRingB+RingA0");
+            (void)run_aiv_mask("Step0e_V2Neg", dp + "v2A_plus_v3A0", m_u0 | (1u << fit[d].vrings[v3_list[0]][0]), "2cRingA+V0_0");
+            (void)run_aiv_mask("Step0e_V2Neg", dp + "v2A_plus_v3C0", m_u0 | (1u << fit[d].vrings[v3_list[2]][0]), "2cRingA+V2_0");
+            (void)run_aiv_mask("Step0e_V2Neg", dp + "v2A_plus_v2B_all4", m_u0 | m_u1, "Both2cRings_4c");
+        }
+
+        // 4) Build 12-core (exact 2 cores on EVERY one of 6 VRINGs) vs 13-core (pigeonhole forces 1 VRING to 3 cores!)
+        for (int v = 0; v < 6; ++v) {
+            const auto& vr = fit[d].vrings[v];
+            if (vr.size() == 3u) {
+                mask12_r01[d] |= (1u << vr[0]) | (1u << vr[1]);
+                mask12_r02[d] |= (1u << vr[0]) | (1u << vr[2]);
+            } else if (vr.size() == 2u) {
+                mask12_r01[d] |= (1u << vr[0]) | (1u << vr[1]);
+                mask12_r02[d] |= (1u << vr[0]) | (1u << vr[1]);
+            }
+        }
+        if (!v3_list.empty()) {
+            mask13_add1[d] = mask12_r01[d] | (1u << fit[d].vrings[v3_list[0]][2]);
+        }
+        (void)run_aiv_mask("Step0e_Pigeon", dp + "12c_2perring_r01", mask12_r01[d], "12c_6x2_r0r1");
+        (void)run_aiv_mask("Step0e_Pigeon", dp + "12c_2perring_r02", mask12_r02[d], "12c_6x2_r0r2_Slows");
+        (void)run_aiv_mask("Step0e_Pigeon", dp + "13c_pigeon_1ring3", mask13_add1[d], "13c_Pigeonhole_1V3");
+    }
+
+    // 5) Whole-chip Pigeonhole Cliff: 24 cores (12 VRINGs x 2) vs 25 cores (1 VRING hits 3) vs 32 cores (AIV & AIC!)
+    const uint32_t m24_r01 = mask12_r01[0] | mask12_r01[1];
+    const uint32_t m24_r02 = mask12_r02[0] | mask12_r02[1];
+    const uint32_t m25_p1  = mask13_add1[0] | mask12_r01[1];
+    (void)run_aiv_mask("Step0e_WholeChip", "e_aiv24_12x2_r01",  m24_r01,      "AIV24_12x2_r0r1");
+    (void)run_aiv_mask("Step0e_WholeChip", "e_aiv24_12x2_r02",  m24_r02,      "AIV24_12x2_r0r2");
+    (void)run_aiv_mask("Step0e_WholeChip", "e_aiv25_pigeon1",   m25_p1,       "AIV25_Pigeonhole");
+    (void)run_aiv_mask("Step0e_WholeChip", "e_aiv32_all",       0xFFFFFFFFu,  "AIV32_All");
+    run_aic_mask("Step0e_WholeChip",       "e_aic24_12x2_r01",  m24_r01,      "AIC24_12x2_r0r1");
+    run_aic_mask("Step0e_WholeChip",       "e_aic25_pigeon1",   m25_p1,       "AIC25_Pigeonhole");
+    run_aic_mask("Step0e_WholeChip",       "e_aic32_all",       0xFFFFFFFFu,  "AIC32_All");
+}
+
 void run_step1(BenchContext& ctx, int trials) {
     const uint32_t n_list[] = {1u, 2u, 4u, 8u, 12u, 16u, 22u, 32u};
     const uint32_t same_list[] = {1u, 0u};
@@ -2500,6 +2699,7 @@ int main(int argc, char** argv) {
     if (step == "0v")                  run_step0v(ctx, trials);
     if (step == "0n")                  run_step0n(ctx, trials);
     if (step == "0f")                  run_step0f(ctx, trials);
+    if (step == "0e")                  run_step0e(ctx, trials);
     if (step == "all" || step == "1")  run_step1(ctx, trials);
     if (step == "all" || step == "2")  run_step2(ctx, trials);
     if (step == "all" || step == "3")  run_step3(ctx, trials);
