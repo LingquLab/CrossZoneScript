@@ -657,35 +657,68 @@ def main():
     vc = [h.strip() for h in os.environ.get("VC_WORKER_HOSTS", "").split(",") if h.strip()]
     my_ip = _local_ip()
     all_ips = [my_ip if i == 0 else subprocess.run(_ssh(vc[i], "ip -4 -o addr show eth0"), capture_output=True, text=True, timeout=15).stdout.split()[3].split("/")[0] for i in range(len(vc))]
+    all_sp = _sp_of_nodes(list(range(len(all_ips))))
     idxs_64 = list(rcfg.get("idxs_64", list(range(min(8, len(all_ips))))))
     idxs_32 = list(rcfg.get("idxs_32", idxs_64[:4]))
-    sp_of = _sp_of_nodes(sorted(set(idxs_64) | set(idxs_32)))
+    sp_of = {str(i): all_sp.get(str(i), "") for i in sorted(set(idxs_64) | set(idxs_32))}
+    auto_pick = bool(rcfg.get("auto_pick_idle", False))
     wait_pre_s = int(rcfg.get("wait_pre_s", 0))
     confirm_s = int(rcfg.get("confirm_s", 10))
     pre_dl = time.monotonic() + wait_pre_s
     pre_ok = False
     pre_all = {}
     scales_req = list(rcfg.get("scales", [32, 64]))
+    need_n = 8 if (64 in scales_req and rcfg.get("require_all8_pre", False)) else 4
+    def _is_clean(st):
+        return bool(st.get("ok") and st.get("idle") == 8 and not st.get("left") and not st.get("ext"))
+    def _pick_sp_group(st_map, count):
+        by_sp = {}
+        for idx in range(len(all_ips)):
+            if _is_clean(st_map.get(str(idx), {})):
+                by_sp.setdefault(all_sp.get(str(idx), ""), []).append(idx)
+        for sp_id, members in sorted(by_sp.items()):
+            if len(members) >= count:
+                return sp_id, sorted(members)[:count]
+        return "", None
     while True:
         pre_all = _idle_and_tmp(all_ips)
-        need_keys = [str(i) for i in (idxs_64 if (64 in scales_req and rcfg.get("require_all8_pre", False)) else idxs_32)]
-        if all(pre_all.get(k, {}).get("ok") and pre_all[k].get("idle") == 8 and not pre_all[k].get("left") and not pre_all[k].get("ext") for k in need_keys):
-            if confirm_s > 0:
-                time.sleep(confirm_s)
-                pre_all = _idle_and_tmp(all_ips)
-                if all(pre_all.get(k, {}).get("ok") and pre_all[k].get("idle") == 8 and not pre_all[k].get("left") and not pre_all[k].get("ext") for k in need_keys):
+        if auto_pick:
+            cand_sp, cand = _pick_sp_group(pre_all, need_n)
+            if cand is not None:
+                if confirm_s > 0:
+                    time.sleep(confirm_s)
+                    pre_all = _idle_and_tmp(all_ips)
+                    if all(_is_clean(pre_all.get(str(i), {})) for i in cand):
+                        idxs_64 = cand if len(cand) >= 8 else idxs_64
+                        idxs_32 = cand[:4]
+                        sp_of = {str(i): all_sp.get(str(i), "") for i in cand}
+                        pre_ok = True
+                        break
+                else:
+                    idxs_64 = cand if len(cand) >= 8 else idxs_64
+                    idxs_32 = cand[:4]
+                    sp_of = {str(i): all_sp.get(str(i), "") for i in cand}
                     pre_ok = True
                     break
-            else:
-                pre_ok = True
-                break
+        else:
+            need_keys = [str(i) for i in (idxs_64 if need_n == 8 else idxs_32)]
+            if all(_is_clean(pre_all.get(k, {})) for k in need_keys):
+                if confirm_s > 0:
+                    time.sleep(confirm_s)
+                    pre_all = _idle_and_tmp(all_ips)
+                    if all(_is_clean(pre_all.get(k, {})) for k in need_keys):
+                        pre_ok = True
+                        break
+                else:
+                    pre_ok = True
+                    break
         if time.monotonic() >= pre_dl:
             break
-        time.sleep(10.0)
+        time.sleep(5.0 if auto_pick else 10.0)
     target_32_ips = [all_ips[i] for i in idxs_32]
     target_64_ips = [all_ips[i] for i in idxs_64]
     if not pre_ok:
-        print("BGA"); print(json.dumps({"aborted": "not_idle_32", "idxs_32": idxs_32, "idxs_64": idxs_64, "sp_of": sp_of, "pre_all": pre_all})); print("EGA"); return
+        print("BGA"); print(json.dumps({"aborted": "not_idle_32", "auto_pick": auto_pick, "need_n": need_n, "idxs_32": idxs_32, "idxs_64": idxs_64, "sp_of": sp_of, "pre_all": pre_all})); print("EGA"); return
 
     exp_ll_sha12 = rcfg.get("expected_ll_sha12")
     w_inst = _install_verify(target_32_ips, py_bin, whl_path)
