@@ -1,0 +1,4 @@
+# key	total_bytes	chunk_bytes	mem_pct	active_cards	direction
+a1_uni_v2MiB_c8KiB_m000	2097152	8192	0	1	uni
+a1_uni_v2MiB_c8KiB_m050	2097152	8192	50	1	uni
+a1_uni_v2MiB_c8KiB_m100	2097152	8192	100	1	uni
