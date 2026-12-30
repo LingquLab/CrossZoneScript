@@ -1,11 +1,10 @@
 /* Copyright (c) 2026 TileXR Project.
- * P2P CLOS-only URMA + MEM split-core mixed-ratio bandwidth benchmark.
+ * P2P CLOS-only URMA + MEM split-core mixed-ratio bandwidth benchmark (v2 maxed-out baselines).
  *
- * - URMA: 1 AIV core per QP (default 16 six-port + 8 two-port = 24 cores, 3:1 traffic split),
- *         single-SGE WRITE, 2-stage double-buffered WQE build + tail fenced CQE.
- * - MEM : N AIV cores (default 32), dynamic multi-slot pipelined MTE2->MTE3 remote HBM write.
- * - FullMesh: 0 bytes (strictly cross-node P2P CLOS only).
- * - Batches all cases in a single process, reusing communicator, Shared QPs, peer memory, and clock.
+ * - URMA: 1 AIV core per QP (default 16+8=24 cores, 3:1 six:two split), 64B WQE template in UB,
+ *         compact uint32_t chunk-index batches (default batch=64), 128-thread SIMT + 2-stage pipeline.
+ * - MEM : N AIV cores (default 32), contiguous per-core slicing, UB-cached chunk indices,
+ *         deep 128 KiB multi-chunk-per-event MTE2->MTE3 pipeline.
  */
 #include "abi.h"
 #include "tools/socket/tilexr_sock_exchange.h"
@@ -136,14 +135,14 @@ public:
     AivKernel &operator=(const AivKernel &) = delete;
 
     void Launch(aclrtStream stream, uint32_t blocks, const DeviceBuffer &cores,
-        const DeviceBuffer &batches, const DeviceBuffer &columns, const DeviceBuffer &timings)
+        const DeviceBuffer &batches, const DeviceBuffer &indices, const DeviceBuffer &timings)
     {
         struct {
             uint64_t ptrs[4];
         } args{{
             reinterpret_cast<uint64_t>(cores.ptr),
             reinterpret_cast<uint64_t>(batches.ptr),
-            reinterpret_cast<uint64_t>(columns.ptr),
+            reinterpret_cast<uint64_t>(indices.ptr),
             reinterpret_cast<uint64_t>(timings.ptr),
         }};
         rtArgsEx_t launch{};
@@ -270,7 +269,7 @@ struct CaseSpec {
     uint64_t totalBytes = 0;
     uint32_t chunkBytes = 0;
     uint32_t memPct = 0;
-    uint32_t activeCards = 0; // 0 => world/2
+    uint32_t activeCards = 0;
     bool bidirectional = false;
 };
 
@@ -281,12 +280,12 @@ struct Options {
     uint32_t six = 16;
     uint32_t two = 8;
     uint32_t memCores = 32;
-    uint32_t batch = 8;
+    uint32_t batch = 64;
     uint32_t sqDepth = 0;
     uint32_t warmup = 5;
     uint32_t samples = 10;
     uint32_t clockLeadMs = 30;
-    bool contiguousSplit = false;
+    bool contiguousSplit = true;
     bool verify = true;
     std::string elfPath;
     std::string casesPath;
@@ -356,10 +355,16 @@ double Mean(const std::vector<double> &vals)
     return sum / double(vals.size());
 }
 
+void AlignVec32B(std::vector<uint32_t> &vec)
+{
+    const size_t aligned = (vec.size() + 7U) & ~size_t(7U);
+    vec.resize(aligned, 0U);
+}
+
 struct RoundPayload {
     std::vector<CoreDesc> cores;
     std::vector<Batch> batches;
-    std::vector<uint32_t> columns;
+    std::vector<uint32_t> indices;
     uint32_t activeUrmaCores = 0;
     uint32_t activeMemCores = 0;
     uint64_t urmaSixBytes = 0;
@@ -369,6 +374,21 @@ struct RoundPayload {
     uint64_t totalDoorbells = 0;
     uint32_t maxWqesPerQp = 0;
 };
+
+void FillWqeTemplate(uint64_t tpl[8], const HardwareQp &hw, uint32_t chunkBytes)
+{
+    const auto &mem = hw.peerMem;
+    const uint32_t ctrl = (uint32_t(mem.tokenValueValid) << 28) | (mem.rmtJettyType << 29);
+    const uint32_t opWord = mem.targetHint | (uint32_t(TileXR::UDMAOpcode::WRITE) << 8);
+    tpl[0] = uint64_t(ctrl) | (uint64_t(opWord) << 32);
+    tpl[1] = uint64_t((mem.tpn & 0xFFFFFFU) | (1U << 24)) | (uint64_t(mem.tid & 0xFFFFFU) << 32);
+    tpl[2] = uint64_t(hw.peerEid[0]) | (uint64_t(hw.peerEid[1]) << 32);
+    tpl[3] = uint64_t(hw.peerEid[2]) | (uint64_t(hw.peerEid[3]) << 32);
+    tpl[4] = uint64_t(mem.rmtTokenValue);
+    tpl[5] = 0ULL;
+    tpl[6] = uint64_t(chunkBytes) | (uint64_t(hw.sq.localTokenId) << 32);
+    tpl[7] = 0ULL;
+}
 
 RoundPayload BuildRound(const Options &opt, const CaseSpec &cs,
     std::vector<HardwareQp> &qps, uint64_t localSlotBase,
@@ -386,63 +406,49 @@ RoundPayload BuildRound(const Options &opt, const CaseSpec &cs,
     }
     const uint64_t urmaChunks = totalChunks - memChunks;
 
-    // Partition chunk indices into MEM and URMA
-    std::vector<uint64_t> memChunkIds;
-    std::vector<uint64_t> urmaChunkIds;
+    std::vector<uint32_t> memChunkIds;
+    std::vector<uint32_t> urmaChunkIds;
     memChunkIds.reserve(memChunks);
     urmaChunkIds.reserve(urmaChunks);
     if (opt.contiguousSplit) {
         for (uint64_t i = 0; i < memChunks; ++i) {
-            memChunkIds.push_back(i);
+            memChunkIds.push_back(uint32_t(i));
         }
         for (uint64_t i = memChunks; i < totalChunks; ++i) {
-            urmaChunkIds.push_back(i);
+            urmaChunkIds.push_back(uint32_t(i));
         }
     } else {
-        // Bresenham proportional interleaving
         for (uint64_t i = 0; i < totalChunks; ++i) {
             const bool isMem = (memChunks > 0) &&
                 (((i + 1ULL) * memChunks) / totalChunks != (i * memChunks) / totalChunks);
             if (isMem) {
-                memChunkIds.push_back(i);
+                memChunkIds.push_back(uint32_t(i));
             } else {
-                urmaChunkIds.push_back(i);
+                urmaChunkIds.push_back(uint32_t(i));
             }
         }
     }
-    Require(memChunkIds.size() == memChunks && urmaChunkIds.size() == urmaChunks, "chunk split count mismatch");
+    Require(memChunkIds.size() == memChunks && urmaChunkIds.size() == urmaChunks, "chunk split mismatch");
 
-    // Assign URMA chunks across six-port and two-port QPs with exact 3:1 ratio (when two > 0)
+    // Assign URMA chunks across six-port and two-port QPs with exact 3:1 ratio (contiguous slices per QP!)
     const uint32_t numQps = opt.six + opt.two;
-    std::vector<std::vector<uint64_t>> qpChunks(numQps);
+    std::vector<std::vector<uint32_t>> qpChunks(numQps);
     const uint64_t sixTarget = (opt.two == 0) ? urmaChunks : ((urmaChunks * 3ULL + 2ULL) / 4ULL);
-    uint32_t nextSix = 0;
-    uint32_t nextTwo = 0;
-    uint64_t sixAssigned = 0;
-    uint64_t twoAssigned = 0;
     const uint64_t twoTarget = urmaChunks - sixTarget;
-    for (uint64_t idx = 0; idx < urmaChunks; ++idx) {
-        const uint64_t chunkId = urmaChunkIds[idx];
-        bool useSix = false;
-        if (opt.two == 0) {
-            useSix = true;
-        } else if (opt.six == 0) {
-            useSix = false;
-        } else if (sixAssigned >= sixTarget) {
-            useSix = false;
-        } else if (twoAssigned >= twoTarget) {
-            useSix = true;
-        } else {
-            // Interleave 3 six-port chunks per 1 two-port chunk
-            useSix = ((idx & 3ULL) != 3ULL);
+    // Slice urmaChunkIds contiguously across six-port QPs, then two-port QPs
+    {
+        uint64_t pos = 0;
+        for (uint32_t q = 0; q < opt.six; ++q) {
+            const uint64_t cnt = sixTarget / opt.six + (q < (sixTarget % opt.six) ? 1ULL : 0ULL);
+            qpChunks[q].assign(urmaChunkIds.begin() + pos, urmaChunkIds.begin() + pos + cnt);
+            pos += cnt;
         }
-        if (useSix) {
-            qpChunks[nextSix++ % opt.six].push_back(chunkId);
-            ++sixAssigned;
-        } else {
-            qpChunks[opt.six + (nextTwo++ % opt.two)].push_back(chunkId);
-            ++twoAssigned;
+        for (uint32_t q = 0; q < opt.two; ++q) {
+            const uint64_t cnt = twoTarget / opt.two + (q < (twoTarget % opt.two) ? 1ULL : 0ULL);
+            qpChunks[opt.six + q].assign(urmaChunkIds.begin() + pos, urmaChunkIds.begin() + pos + cnt);
+            pos += cnt;
         }
+        Require(pos == urmaChunks, "URMA QP slicing mismatch");
     }
 
     // Build CoreDesc for active URMA QPs (1 core = 1 QP)
@@ -467,49 +473,25 @@ RoundPayload BuildRound(const Options &opt, const CaseSpec &cs,
         for (uint32_t pos = 0; pos < countAll;) {
             const uint32_t batchHead = hw.head;
             const uint32_t cnt = std::min(opt.batch, countAll - pos);
-            const uint32_t pitch = (cnt + 7U) & ~7U;
-            const uint32_t colBegin = uint32_t(rp.columns.size());
-            rp.columns.resize(colBegin + pitch * ColumnCount, 0U);
+            const uint32_t isLast = (pos + cnt == countAll) ? 1U : 0U;
 
-            const auto &mem = hw.peerMem;
-            for (uint32_t j = 0; j < cnt; ++j) {
-                const uint64_t byteOff = chunks[pos + j] * uint64_t(cs.chunkBytes);
-                const uint64_t localAddr = localSlotBase + byteOff;
-                const uint64_t remoteAddr = peerUrmaSlotBase + byteOff;
-                const bool isLast = (pos + j + 1U == countAll);
-                const uint32_t flag = isLast ? kSqeFlagFencedCompletion : 0U;
-                const std::array<uint32_t, ColumnCount> vals{
-                    (hw.head - batchHead) * (kBbBytes / uint32_t(sizeof(uint32_t))),
-                    (hw.head & (hw.sqDepth - 1U)) | (flag << 16) | ((hw.head & hw.sqDepth) ? 0U : (1U << 31)),
-                    (uint32_t(mem.tokenValueValid) << 28) | (mem.rmtJettyType << 29),
-                    mem.targetHint,
-                    mem.tpn & 0xFFFFFFU,
-                    mem.tid & 0xFFFFFU,
-                    hw.peerEid[0], hw.peerEid[1], hw.peerEid[2], hw.peerEid[3],
-                    mem.rmtTokenValue,
-                    uint32_t(remoteAddr), uint32_t(remoteAddr >> 32),
-                    hw.sq.localTokenId,
-                    uint32_t(localAddr), uint32_t(localAddr >> 32),
-                    1U,
-                    cs.chunkBytes,
-                };
-                for (uint32_t f = 0; f < ColumnCount; ++f) {
-                    rp.columns[colBegin + f * pitch + j] = vals[f];
-                }
-                hw.head += 1U;
-            }
+            AlignVec32B(rp.indices);
+            const uint32_t idxByteOffset = uint32_t(rp.indices.size() * sizeof(uint32_t));
+            rp.indices.insert(rp.indices.end(), chunks.begin() + pos, chunks.begin() + pos + cnt);
+            AlignVec32B(rp.indices);
+
+            hw.head += cnt;
             const uint32_t sqIdx = batchHead & (hw.sqDepth - 1U);
-            const uint32_t bbCount = hw.head - batchHead;
-            const uint32_t firstBb = std::min(bbCount, hw.sqDepth - sqIdx);
+            const uint32_t firstBb = std::min(cnt, hw.sqDepth - sqIdx);
             rp.batches.push_back({
-                colBegin * uint32_t(sizeof(uint32_t)),
+                idxByteOffset,
                 cnt,
-                pitch,
-                firstBb * kBbBytes,
-                (bbCount - firstBb) * kBbBytes,
-                hw.head,
+                batchHead,
                 sqIdx * kBbBytes,
-                0U
+                firstBb * kBbBytes,
+                (cnt - firstBb) * kBbBytes,
+                hw.head,
+                isLast
             });
             ++rp.totalDoorbells;
             pos += cnt;
@@ -523,50 +505,53 @@ RoundPayload BuildRound(const Options &opt, const CaseSpec &cs,
         desc.cqBase = hw.cq.bufAddr;
         desc.cqDoorbell = hw.cq.dbAddr;
         desc.cqTail = hw.cq.tailAddr;
+        desc.localBase = localSlotBase;
+        desc.remoteBase = peerUrmaSlotBase;
+        FillWqeTemplate(desc.wqeTemplate, hw, cs.chunkBytes);
         desc.cqMask = hw.cq.depth - 1U;
         desc.cqShift = hw.cq.baseBkShift;
         desc.cqBegin = hw.tail;
         desc.cqeCount = 1U;
+        desc.sqDepth = hw.sqDepth;
+        desc.finalHead = hw.head;
         desc.firstBatch = firstBatch;
         desc.batches = uint32_t(rp.batches.size()) - firstBatch;
-        desc.finalHead = hw.head;
+        desc.idxByteOffset = 0U;
+        desc.totalTasks = countAll;
+        desc.chunkBytes = cs.chunkBytes;
         desc.role = hw.role;
         rp.cores.push_back(desc);
         hw.tail += 1U;
         ++rp.activeUrmaCores;
     }
 
-    // Assign MEM chunks round-robin across memCores (default 32)
+    // Assign MEM chunks contiguously across memCores (default 32) to avoid power-of-2 stride bank conflicts
     if (!memChunkIds.empty()) {
-        std::vector<std::vector<uint64_t>> memWorkers(opt.memCores);
-        for (size_t i = 0; i < memChunkIds.size(); ++i) {
-            memWorkers[i % opt.memCores].push_back(memChunkIds[i]);
-        }
-        // Align rp.columns to 8 bytes (2 uint32_t) before appending MemTask (24 bytes, align 8)
-        if ((rp.columns.size() & 1U) != 0U) {
-            rp.columns.push_back(0U);
-        }
+        uint64_t pos = 0;
+        const uint64_t nMem = memChunkIds.size();
         for (uint32_t w = 0; w < opt.memCores; ++w) {
-            const auto &chunks = memWorkers[w];
-            if (chunks.empty()) {
+            const uint64_t cnt = nMem / opt.memCores + (w < (nMem % opt.memCores) ? 1ULL : 0ULL);
+            if (cnt == 0ULL) {
                 continue;
             }
+            AlignVec32B(rp.indices);
+            const uint32_t idxByteOffset = uint32_t(rp.indices.size() * sizeof(uint32_t));
+            rp.indices.insert(rp.indices.end(), memChunkIds.begin() + pos, memChunkIds.begin() + pos + cnt);
+            AlignVec32B(rp.indices);
+            pos += cnt;
+
             CoreDesc desc{};
+            desc.localBase = localSlotBase;
+            desc.remoteBase = peerMemSlotBase;
+            desc.idxByteOffset = idxByteOffset;
+            desc.totalTasks = uint32_t(cnt);
+            desc.chunkBytes = cs.chunkBytes;
             desc.role = kRoleMem;
-            desc.memOffset = uint32_t(rp.columns.size() * sizeof(uint32_t));
-            desc.memCount = uint32_t(chunks.size());
-            const size_t baseWords = rp.columns.size();
-            rp.columns.resize(baseWords + chunks.size() * (sizeof(MemTask) / sizeof(uint32_t)));
-            for (size_t j = 0; j < chunks.size(); ++j) {
-                const uint64_t byteOff = chunks[j] * uint64_t(cs.chunkBytes);
-                const MemTask mt{localSlotBase + byteOff, peerMemSlotBase + byteOff, cs.chunkBytes, 0U};
-                std::memcpy(rp.columns.data() + baseWords + j * (sizeof(MemTask) / sizeof(uint32_t)),
-                    &mt, sizeof(mt));
-            }
             rp.cores.push_back(desc);
-            rp.memBytes += uint64_t(chunks.size()) * cs.chunkBytes;
+            rp.memBytes += cnt * cs.chunkBytes;
             ++rp.activeMemCores;
         }
+        Require(pos == nMem, "MEM slicing mismatch");
     }
 
     Require(rp.cores.size() <= kMaxCores,
@@ -694,7 +679,7 @@ Options ParseArgs(int argc, char **argv)
     Require(opt.world >= 2 && (opt.world % 2U) == 0U && opt.rank < opt.world, "world must be even >= 2");
     Require(opt.six + opt.two > 0 && opt.six + opt.two + opt.memCores <= kMaxCores,
         "six + two + memCores must be <= 64");
-    Require(opt.batch >= 1 && opt.batch <= kMaxBatch, "batch must be in [1, 32]");
+    Require(opt.batch >= 1 && opt.batch <= kMaxBatch, "batch must be in [1, 64]");
 
     std::ifstream ifs(opt.casesPath);
     Require(bool(ifs), "failed to open cases file: " + opt.casesPath);
@@ -737,7 +722,6 @@ void Run(const Options &opt)
     Check(aclInit(nullptr), "aclInit");
     Check(aclrtSetDevice(opt.device), "aclrtSetDevice");
 
-    // Configure TileXR Shared QP + cross-node peer memory
     Check(setenv("TILEXR_ENABLE_UDMA", "1", 1), "setenv TILEXR_ENABLE_UDMA");
     Check(setenv("TILEXR_ENABLE_IPC", "1", 1), "setenv TILEXR_ENABLE_IPC");
     Check(setenv("TILEXR_UDMA_USE_PEER_MEM", "1", 1), "setenv TILEXR_UDMA_USE_PEER_MEM");
@@ -788,7 +772,7 @@ void Run(const Options &opt)
     TileXR::TileXRSockExchange exchange(int(opt.rank), int(opt.world), kExchangeDomain);
     StartClock clock(opt.rank, opt.world, stream, exchange, opt.clockLeadMs);
 
-    DeviceBuffer coresBuf(64), batchesBuf(64), columnsBuf(64);
+    DeviceBuffer coresBuf(64), batchesBuf(64), indicesBuf(64);
     DeviceBuffer timingsBuf(kMaxCores * sizeof(CoreTiming));
 
     uint64_t filledTotalBytes = 0;
@@ -813,7 +797,6 @@ void Run(const Options &opt)
             filledTotalBytes = cs.totalBytes;
             filledSlots = slots;
         }
-        // Always wipe destination slots so stale data from previous cases can never pass verify
         Check(aclrtMemset(reinterpret_cast<void *>(localArenaBase + recvBaseOffset),
             recvBaseOffset, 0xA5, recvBaseOffset), "wipe recv slots");
         Barrier(exchange, opt.world);
@@ -841,8 +824,8 @@ void Run(const Options &opt)
                 if (!rp.batches.empty()) {
                     batchesBuf.Upload(rp.batches.data(), rp.batches.size() * sizeof(Batch));
                 }
-                if (!rp.columns.empty()) {
-                    columnsBuf.Upload(rp.columns.data(), rp.columns.size() * sizeof(uint32_t));
+                if (!rp.indices.empty()) {
+                    indicesBuf.Upload(rp.indices.data(), rp.indices.size() * sizeof(uint32_t));
                 }
             }
 
@@ -855,7 +838,7 @@ void Run(const Options &opt)
                 if (measured) {
                     Check(aclrtRecordEvent(startEvt, stream), "aclrtRecordEvent(start)");
                 }
-                kernel.Launch(stream, launchBlocks, coresBuf, batchesBuf, columnsBuf, timingsBuf);
+                kernel.Launch(stream, launchBlocks, coresBuf, batchesBuf, indicesBuf, timingsBuf);
                 if (measured) {
                     Check(aclrtRecordEvent(stopEvt, stream), "aclrtRecordEvent(stop)");
                 }
@@ -951,6 +934,8 @@ void Run(const Options &opt)
                       << "\"qps_six\":" << opt.six << ","
                       << "\"qps_two\":" << opt.two << ","
                       << "\"mem_cores\":" << opt.memCores << ","
+                      << "\"batch\":" << opt.batch << ","
+                      << "\"split\":\"" << (opt.contiguousSplit ? "contiguous" : "interleaved") << "\","
                       << "\"active_urma_cores\":" << metaSample.activeUrmaCores << ","
                       << "\"active_mem_cores\":" << metaSample.activeMemCores << ","
                       << "\"total_bytes\":" << cs.totalBytes << ","

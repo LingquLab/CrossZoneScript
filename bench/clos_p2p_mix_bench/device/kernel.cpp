@@ -1,8 +1,9 @@
 /* Copyright (c) 2026 TileXR Project.
- * Split-core AIV kernel for P2P CLOS URMA + MEM concurrent send.
- * - URMA cores (1 core = 1 QP): 2-stage double-buffered MTE2 -> SIMT WQE build -> MTE3 -> Doorbell + tail CQE drain.
- * - MEM cores (default 32 cores): dynamic multi-slot pipelined MTE2 -> MTE3 (up to 128 KiB UB, 8/4/2 slots or 64 KiB tiles).
- * - Every core records start/submitDone/end system cycles via uncached st_dev to GM.
+ * Maxed-out split-core AIV kernel (v2) for P2P CLOS URMA + MEM concurrent send.
+ * - URMA cores (1 core = 1 QP): 64B WQE template cached once in UB + 2-stage double-buffered
+ *   compact uint32_t chunk-index MTE2 -> 128-thread SIMT build (up to 64 WQEs/call) -> MTE3 -> DB + tail CQE.
+ * - MEM cores (default 32 cores): UB-cached chunk indices + 128 KiB deep multi-chunk-per-event
+ *   MTE2->MTE3 pipeline (up to 128 KiB in flight per core = 4 MiB across 32 cores, strictly preserving chunkBytes).
  */
 #include "abi.h"
 #include "kernel_operator.h"
@@ -13,27 +14,39 @@ using namespace AscendC;
 
 namespace ClosP2pBench {
 
-__simt_callee__ inline uint64_t Join(uint32_t lo, uint32_t hi)
+__simt_vf__ __aicore__ LAUNCH_BOUND(kFanoutThreads) inline void BuildFastSimt(
+    __ubuf__ uint64_t *out,
+    __ubuf__ const uint64_t *hdr,
+    __ubuf__ const uint32_t *chunkIds,
+    uint32_t count,
+    uint32_t batchHead,
+    uint32_t sqDepth,
+    uint32_t isLastBatch,
+    uint64_t localBase,
+    uint64_t remoteBase,
+    uint32_t chunkBytes)
 {
-    return uint64_t(lo) | (uint64_t(hi) << 32);
-}
-
-template <uint32_t Opcode>
-__simt_vf__ __aicore__ LAUNCH_BOUND(kFanoutThreads) inline void BuildSingleSimt(
-    __ubuf__ uint64_t *out, __ubuf__ const uint32_t *meta, uint32_t count, uint32_t pitch)
-{
-    for (uint32_t task = threadIdx.x; task < count; task += kFanoutThreads) {
-        const auto *col = meta + task;
-        auto *wqe = out + col[OutWord * pitch] / 2;
-        wqe[0] = Join(col[Head * pitch] | col[Control * pitch],
-            col[TargetHint * pitch] | (Opcode << 8));
-        wqe[1] = Join(col[Tp * pitch] | (1U << 24), col[Segment * pitch]);
-        wqe[2] = Join(col[Eid0 * pitch], col[Eid1 * pitch]);
-        wqe[3] = Join(col[Eid2 * pitch], col[Eid3 * pitch]);
-        wqe[4] = uint64_t(col[RemoteToken * pitch]);
-        wqe[5] = Join(col[RemoteLo * pitch], col[RemoteHi * pitch]);
-        wqe[6] = Join(col[Length * pitch], col[LocalToken * pitch]);
-        wqe[7] = Join(col[LocalLo * pitch], col[LocalHi * pitch]);
+    const uint64_t h0 = hdr[0];
+    const uint64_t h1 = hdr[1];
+    const uint64_t h2 = hdr[2];
+    const uint64_t h3 = hdr[3];
+    const uint64_t h4 = hdr[4];
+    const uint64_t h6 = hdr[6];
+    const uint32_t mask = sqDepth - 1U;
+    for (uint32_t i = threadIdx.x; i < count; i += kFanoutThreads) {
+        const uint32_t h = batchHead + i;
+        const uint32_t flag = (isLastBatch != 0U && i + 1U == count) ? kSqeFlagFencedCompletion : 0U;
+        const uint32_t headWord = (h & mask) | (flag << 16) | ((h & sqDepth) ? 0U : (1U << 31));
+        const uint64_t byteOff = uint64_t(chunkIds[i]) * uint64_t(chunkBytes);
+        auto *wqe = out + uint64_t(i) * 8ULL;
+        wqe[0] = h0 | uint64_t(headWord);
+        wqe[1] = h1;
+        wqe[2] = h2;
+        wqe[3] = h3;
+        wqe[4] = h4;
+        wqe[5] = remoteBase + byteOff;
+        wqe[6] = h6;
+        wqe[7] = localBase + byteOff;
     }
 }
 
@@ -108,18 +121,19 @@ __aicore__ inline void IssueBatchMte3(
 }
 
 __aicore__ inline void RunUrmaCore(const __gm__ CoreDesc &q, const __gm__ Batch *bt,
-    GM_ADDR columns, GM_ADDR timings, uint32_t blockIdx)
+    GM_ADDR indices, GM_ADDR timings, uint32_t blockIdx)
 {
-    constexpr uint32_t kOpcode = uint32_t(TileXR::UDMAOpcode::WRITE);
-    constexpr uint32_t kStageMetaWords = ColumnCount * kMaxBatch + 64;
-    constexpr uint32_t kStageWqeBytes = kMaxBatch * kBbBytes;
+    constexpr uint32_t kStageIdxWords = kMaxBatch + 8U; // 72 u32 = 288 B (32B aligned)
+    constexpr uint32_t kStageWqeBytes = kMaxBatch * kBbBytes; // 4096 B
 
     TPipe pipe;
-    TBuf<TPosition::VECCALC> metadata, descriptors;
-    pipe.InitBuffer(metadata, 2 * kStageMetaWords * sizeof(uint32_t));
-    pipe.InitBuffer(descriptors, 2 * kStageWqeBytes);
-    auto data = metadata.Get<uint32_t>();
-    auto output = descriptors.Get<uint8_t>();
+    TBuf<TPosition::VECCALC> hdrBuf, idxBuf, wqeBuf;
+    pipe.InitBuffer(hdrBuf, kBbBytes);
+    pipe.InitBuffer(idxBuf, 2U * kStageIdxWords * sizeof(uint32_t));
+    pipe.InitBuffer(wqeBuf, 2U * kStageWqeBytes);
+    auto hdr = hdrBuf.Get<uint64_t>();
+    auto idxTensor = idxBuf.Get<uint32_t>();
+    auto wqeTensor = wqeBuf.Get<uint8_t>();
 
     const uint32_t totalBatches = q.batches;
     if (totalBatches == 0U) {
@@ -128,26 +142,43 @@ __aicore__ inline void RunUrmaCore(const __gm__ CoreDesc &q, const __gm__ Batch 
     }
 
     const uint64_t startCycle = static_cast<uint64_t>(AscendC::GetSystemCycle());
+
+    // Cache 64B constant WQE template once in UB via MTE2 (offset 0 of CoreDesc, 32B aligned)
+    {
+        auto hdrU32 = hdrBuf.Get<uint32_t>();
+        GlobalTensor<uint32_t> gmHdr;
+        gmHdr.SetGlobalBuffer(reinterpret_cast<__gm__ uint32_t *>(
+            const_cast<__gm__ uint64_t *>(q.wqeTemplate)));
+        DataCopy(hdrU32, gmHdr, kBbBytes / sizeof(uint32_t));
+        SetFlag<HardEvent::MTE2_V>(EVENT_ID2);
+        WaitFlag<HardEvent::MTE2_V>(EVENT_ID2);
+    }
+    auto *hdrPtr = reinterpret_cast<__ubuf__ const uint64_t *>(hdr.GetPhyAddr());
+
     const uint64_t sqBase = q.sqBase;
+    const uint64_t localBase = q.localBase;
+    const uint64_t remoteBase = q.remoteBase;
+    const uint32_t sqDepth = q.sqDepth;
+    const uint32_t chunkBytes = q.chunkBytes;
     auto *doorbell = reinterpret_cast<__gm__ uint32_t *>(q.sqDoorbell);
-    auto *metaBase = reinterpret_cast<__ubuf__ uint32_t *>(data.GetPhyAddr());
-    auto *wqeBase = reinterpret_cast<__ubuf__ uint8_t *>(output.GetPhyAddr());
-    uint32_t totalWqes = 0U;
+    auto *idxBase = reinterpret_cast<__ubuf__ uint32_t *>(idxTensor.GetPhyAddr());
+    auto *wqeBase = reinterpret_cast<__ubuf__ uint8_t *>(wqeTensor.GetPhyAddr());
 
     // Batch 0
     {
         const auto &b0 = bt[0];
-        totalWqes += b0.count;
-        GlobalTensor<uint32_t> source;
-        source.SetGlobalBuffer(reinterpret_cast<__gm__ uint32_t *>(columns + b0.columnsOffset));
-        DataCopy(data[0], source, b0.pitch * ColumnCount);
+        const uint32_t copyWords = (b0.count + 7U) & ~7U;
+        GlobalTensor<uint32_t> srcIdx;
+        srcIdx.SetGlobalBuffer(reinterpret_cast<__gm__ uint32_t *>(indices + b0.idxByteOffset));
+        DataCopy(idxTensor[0], srcIdx, copyWords);
         SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
         WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
-        AscendC::Simt::VF_CALL<BuildSingleSimt<kOpcode>>(AscendC::Simt::Dim3{kFanoutThreads, 1, 1},
-            reinterpret_cast<__ubuf__ uint64_t *>(wqeBase), metaBase, b0.count, b0.pitch);
+        AscendC::Simt::VF_CALL<BuildFastSimt>(AscendC::Simt::Dim3{kFanoutThreads, 1, 1},
+            reinterpret_cast<__ubuf__ uint64_t *>(wqeBase), hdrPtr, idxBase,
+            b0.count, b0.headStart, sqDepth, b0.isLastBatch, localBase, remoteBase, chunkBytes);
         SetFlag<HardEvent::V_MTE3>(EVENT_ID0);
         WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
-        IssueBatchMte3(output, sqBase, b0, 0U, kStageWqeBytes);
+        IssueBatchMte3(wqeTensor, sqBase, b0, 0U, kStageWqeBytes);
         SetFlag<HardEvent::MTE3_S>(EVENT_ID0);
     }
 
@@ -158,23 +189,24 @@ __aicore__ inline void RunUrmaCore(const __gm__ CoreDesc &q, const __gm__ Batch 
         const event_t curEvt = cur ? EVENT_ID1 : EVENT_ID0;
         const event_t prevEvt = prev ? EVENT_ID1 : EVENT_ID0;
         const auto &b = bt[batch];
-        totalWqes += b.count;
+        const uint32_t copyWords = (b.count + 7U) & ~7U;
 
-        GlobalTensor<uint32_t> source;
-        source.SetGlobalBuffer(reinterpret_cast<__gm__ uint32_t *>(columns + b.columnsOffset));
-        DataCopy(data[cur * kStageMetaWords], source, b.pitch * ColumnCount);
+        GlobalTensor<uint32_t> srcIdx;
+        srcIdx.SetGlobalBuffer(reinterpret_cast<__gm__ uint32_t *>(indices + b.idxByteOffset));
+        DataCopy(idxTensor[cur * kStageIdxWords], srcIdx, copyWords);
         SetFlag<HardEvent::MTE2_V>(curEvt);
         WaitFlag<HardEvent::MTE2_V>(curEvt);
-        AscendC::Simt::VF_CALL<BuildSingleSimt<kOpcode>>(AscendC::Simt::Dim3{kFanoutThreads, 1, 1},
-            reinterpret_cast<__ubuf__ uint64_t *>(wqeBase + cur * kStageWqeBytes),
-            metaBase + cur * kStageMetaWords, b.count, b.pitch);
+        AscendC::Simt::VF_CALL<BuildFastSimt>(AscendC::Simt::Dim3{kFanoutThreads, 1, 1},
+            reinterpret_cast<__ubuf__ uint64_t *>(wqeBase + cur * kStageWqeBytes), hdrPtr,
+            idxBase + cur * kStageIdxWords,
+            b.count, b.headStart, sqDepth, b.isLastBatch, localBase, remoteBase, chunkBytes);
         SetFlag<HardEvent::V_MTE3>(curEvt);
 
         WaitFlag<HardEvent::MTE3_S>(prevEvt);
         st_dev(bt[batch - 1U].finalHead, doorbell, 0);
 
         WaitFlag<HardEvent::V_MTE3>(curEvt);
-        IssueBatchMte3(output, sqBase, b, cur, kStageWqeBytes);
+        IssueBatchMte3(wqeTensor, sqBase, b, cur, kStageWqeBytes);
         SetFlag<HardEvent::MTE3_S>(curEvt);
     }
 
@@ -185,90 +217,162 @@ __aicore__ inline void RunUrmaCore(const __gm__ CoreDesc &q, const __gm__ Batch 
 
     DrainCq(q);
     const uint64_t endCycle = static_cast<uint64_t>(AscendC::GetSystemCycle());
-    WriteTiming(timings, blockIdx, startCycle, submitDoneCycle, endCycle, q.role, totalWqes);
+    WriteTiming(timings, blockIdx, startCycle, submitDoneCycle, endCycle, q.role, q.totalTasks);
 }
 
-__aicore__ inline void RunMemCore(const __gm__ CoreDesc &q, GM_ADDR columns,
+__aicore__ inline void RunMemCore(const __gm__ CoreDesc &q, GM_ADDR indices,
     GM_ADDR timings, uint32_t blockIdx)
 {
-    constexpr uint32_t kScratchBytes = 128U * 1024U; // 128 KiB UB scratch
-    constexpr uint32_t kMaxTileBytes = 64U * 1024U;  // 64 KiB max tile so ping-pong (2 slots) always fits
+    constexpr uint32_t kScratchBytes = 128U * 1024U; // 128 KiB UB data scratch
+    constexpr uint32_t kMaxTileBytes = 64U * 1024U;
+    constexpr uint32_t kIdxWinWords = 4096U;         // 16 KiB UB chunk-ID window
 
     TPipe pipe;
-    TBuf<TPosition::VECCALC> scratch;
+    TBuf<TPosition::VECCALC> scratch, idxBuf;
     pipe.InitBuffer(scratch, kScratchBytes);
+    pipe.InitBuffer(idxBuf, kIdxWinWords * sizeof(uint32_t));
     auto temp = scratch.Get<uint32_t>();
+    auto idxLocal = idxBuf.Get<uint32_t>();
 
-    const uint32_t taskCount = q.memCount;
-    if (taskCount == 0U) {
+    const uint32_t totalTasks = q.totalTasks;
+    if (totalTasks == 0U) {
         WriteTiming(timings, blockIdx, 0, 0, 0, q.role, 0);
         return;
     }
 
-    const auto *tasks = reinterpret_cast<const __gm__ MemTask *>(columns + q.memOffset);
-    const uint32_t firstBytes = tasks[0].bytes;
-    uint32_t slotBytes = firstBytes < kMaxTileBytes ? ((firstBytes + 31U) & ~31U) : kMaxTileBytes;
-    if (slotBytes < 32U) {
-        slotBytes = 32U;
-    }
-    uint32_t numSlots = kScratchBytes / slotBytes;
-    if (numSlots > 8U) {
-        numSlots = 8U;
-    }
-    if (numSlots == 0U) {
-        numSlots = 1U;
-    }
-    const uint32_t slotWords = slotBytes / sizeof(uint32_t);
+    const uint64_t localBase = q.localBase;
+    const uint64_t remoteBase = q.remoteBase;
+    const uint32_t chunkBytes = q.chunkBytes;
+    const uint32_t chunkWords = chunkBytes / sizeof(uint32_t);
+    auto *idxPtr = reinterpret_cast<__ubuf__ const uint32_t *>(idxLocal.GetPhyAddr());
 
     const uint64_t startCycle = static_cast<uint64_t>(AscendC::GetSystemCycle());
-    for (uint32_t s = 0U; s < numSlots; ++s) {
-        SetFlag<HardEvent::MTE3_MTE2>(static_cast<TEventID>(s));
-    }
 
-    uint32_t step = 0U;
-    for (uint32_t i = 0U; i < taskCount; ++i) {
-        const uint64_t srcBase = tasks[i].src;
-        const uint64_t dstBase = tasks[i].dst;
-        const uint32_t totalBytes = tasks[i].bytes;
-        for (uint32_t off = 0U; off < totalBytes; off += slotBytes) {
-            const uint32_t piece = (totalBytes - off < slotBytes) ? (totalBytes - off) : slotBytes;
-            const uint32_t idx = step % numSlots;
-            const TEventID ev = static_cast<TEventID>(idx);
-            auto buffer = temp[idx * slotWords];
-            GlobalTensor<uint32_t> src, dst;
-            src.SetGlobalBuffer(reinterpret_cast<__gm__ uint32_t *>(srcBase + off));
-            dst.SetGlobalBuffer(reinterpret_cast<__gm__ uint32_t *>(dstBase + off));
-            WaitFlag<HardEvent::MTE3_MTE2>(ev);
-            DataCopy(buffer, src, piece / sizeof(uint32_t));
-            SetFlag<HardEvent::MTE2_MTE3>(ev);
-            WaitFlag<HardEvent::MTE2_MTE3>(ev);
-            DataCopy(dst, buffer, piece / sizeof(uint32_t));
-            SetFlag<HardEvent::MTE3_MTE2>(ev);
-            ++step;
+    if (chunkBytes <= kMaxTileBytes) {
+        uint32_t numEvents = 8U;
+        uint32_t groupChunks = 1U;
+        if (chunkBytes <= 16U * 1024U) {
+            numEvents = 8U;
+            const uint32_t maxByUb = (16U * 1024U) / chunkBytes;
+            const uint32_t maxByTasks = (totalTasks >= numEvents) ? (totalTasks / numEvents) : 1U;
+            groupChunks = (maxByUb < maxByTasks) ? maxByUb : maxByTasks;
+            if (groupChunks == 0U) {
+                groupChunks = 1U;
+            }
+        } else if (chunkBytes <= 32U * 1024U) {
+            numEvents = 4U;
+            groupChunks = 1U;
+        } else {
+            numEvents = 2U;
+            groupChunks = 1U;
         }
-    }
-    const uint64_t submitDoneCycle = static_cast<uint64_t>(AscendC::GetSystemCycle());
+        const uint32_t groupWords = groupChunks * chunkWords;
 
-    for (uint32_t s = 0U; s < numSlots; ++s) {
-        WaitFlag<HardEvent::MTE3_MTE2>(static_cast<TEventID>(s));
+        for (uint32_t s = 0U; s < numEvents; ++s) {
+            SetFlag<HardEvent::MTE3_MTE2>(static_cast<TEventID>(s));
+        }
+
+        uint32_t groupStep = 0U;
+        for (uint32_t winStart = 0U; winStart < totalTasks; winStart += kIdxWinWords) {
+            const uint32_t winCount = (totalTasks - winStart < kIdxWinWords) ? (totalTasks - winStart) : kIdxWinWords;
+            const uint32_t copyIdxWords = (winCount + 7U) & ~7U;
+            GlobalTensor<uint32_t> gmIdx;
+            gmIdx.SetGlobalBuffer(reinterpret_cast<__gm__ uint32_t *>(
+                indices + q.idxByteOffset + winStart * sizeof(uint32_t)));
+            DataCopy(idxLocal, gmIdx, copyIdxWords);
+            Sync<HardEvent::MTE2_S>();
+
+            for (uint32_t pos = 0U; pos < winCount; pos += groupChunks) {
+                const uint32_t cnt = (winCount - pos < groupChunks) ? (winCount - pos) : groupChunks;
+                const uint32_t evIdx = groupStep % numEvents;
+                const TEventID ev = static_cast<TEventID>(evIdx);
+                const uint32_t baseWord = evIdx * groupWords;
+
+                WaitFlag<HardEvent::MTE3_MTE2>(ev);
+                for (uint32_t k = 0U; k < cnt; ++k) {
+                    const uint64_t byteOff = uint64_t(idxPtr[pos + k]) * uint64_t(chunkBytes);
+                    GlobalTensor<uint32_t> src;
+                    src.SetGlobalBuffer(reinterpret_cast<__gm__ uint32_t *>(localBase + byteOff));
+                    DataCopy(temp[baseWord + k * chunkWords], src, chunkWords);
+                }
+                SetFlag<HardEvent::MTE2_MTE3>(ev);
+                WaitFlag<HardEvent::MTE2_MTE3>(ev);
+                for (uint32_t k = 0U; k < cnt; ++k) {
+                    const uint64_t byteOff = uint64_t(idxPtr[pos + k]) * uint64_t(chunkBytes);
+                    GlobalTensor<uint32_t> dst;
+                    dst.SetGlobalBuffer(reinterpret_cast<__gm__ uint32_t *>(remoteBase + byteOff));
+                    DataCopy(dst, temp[baseWord + k * chunkWords], chunkWords);
+                }
+                SetFlag<HardEvent::MTE3_MTE2>(ev);
+                ++groupStep;
+            }
+        }
+        const uint64_t submitDoneCycle = static_cast<uint64_t>(AscendC::GetSystemCycle());
+        for (uint32_t s = 0U; s < numEvents; ++s) {
+            WaitFlag<HardEvent::MTE3_MTE2>(static_cast<TEventID>(s));
+        }
+        Sync<HardEvent::MTE3_S>();
+        const uint64_t endCycle = static_cast<uint64_t>(AscendC::GetSystemCycle());
+        WriteTiming(timings, blockIdx, startCycle, submitDoneCycle, endCycle, q.role, totalTasks);
+    } else {
+        // Large granularity (> 64 KiB): 2-slot 64 KiB ping-pong tiling
+        constexpr uint32_t kNumSlots = 2U;
+        constexpr uint32_t kSlotWords = kMaxTileBytes / sizeof(uint32_t);
+        for (uint32_t s = 0U; s < kNumSlots; ++s) {
+            SetFlag<HardEvent::MTE3_MTE2>(static_cast<TEventID>(s));
+        }
+        uint32_t step = 0U;
+        for (uint32_t winStart = 0U; winStart < totalTasks; winStart += kIdxWinWords) {
+            const uint32_t winCount = (totalTasks - winStart < kIdxWinWords) ? (totalTasks - winStart) : kIdxWinWords;
+            const uint32_t copyIdxWords = (winCount + 7U) & ~7U;
+            GlobalTensor<uint32_t> gmIdx;
+            gmIdx.SetGlobalBuffer(reinterpret_cast<__gm__ uint32_t *>(
+                indices + q.idxByteOffset + winStart * sizeof(uint32_t)));
+            DataCopy(idxLocal, gmIdx, copyIdxWords);
+            Sync<HardEvent::MTE2_S>();
+
+            for (uint32_t pos = 0U; pos < winCount; ++pos) {
+                const uint64_t byteOff = uint64_t(idxPtr[pos]) * uint64_t(chunkBytes);
+                for (uint32_t off = 0U; off < chunkBytes; off += kMaxTileBytes) {
+                    const uint32_t piece = (chunkBytes - off < kMaxTileBytes) ? (chunkBytes - off) : kMaxTileBytes;
+                    const uint32_t idx = step % kNumSlots;
+                    const TEventID ev = static_cast<TEventID>(idx);
+                    auto buffer = temp[idx * kSlotWords];
+                    GlobalTensor<uint32_t> src, dst;
+                    src.SetGlobalBuffer(reinterpret_cast<__gm__ uint32_t *>(localBase + byteOff + off));
+                    dst.SetGlobalBuffer(reinterpret_cast<__gm__ uint32_t *>(remoteBase + byteOff + off));
+                    WaitFlag<HardEvent::MTE3_MTE2>(ev);
+                    DataCopy(buffer, src, piece / sizeof(uint32_t));
+                    SetFlag<HardEvent::MTE2_MTE3>(ev);
+                    WaitFlag<HardEvent::MTE2_MTE3>(ev);
+                    DataCopy(dst, buffer, piece / sizeof(uint32_t));
+                    SetFlag<HardEvent::MTE3_MTE2>(ev);
+                    ++step;
+                }
+            }
+        }
+        const uint64_t submitDoneCycle = static_cast<uint64_t>(AscendC::GetSystemCycle());
+        for (uint32_t s = 0U; s < kNumSlots; ++s) {
+            WaitFlag<HardEvent::MTE3_MTE2>(static_cast<TEventID>(s));
+        }
+        Sync<HardEvent::MTE3_S>();
+        const uint64_t endCycle = static_cast<uint64_t>(AscendC::GetSystemCycle());
+        WriteTiming(timings, blockIdx, startCycle, submitDoneCycle, endCycle, q.role, totalTasks);
     }
-    Sync<HardEvent::MTE3_S>();
-    const uint64_t endCycle = static_cast<uint64_t>(AscendC::GetSystemCycle());
-    WriteTiming(timings, blockIdx, startCycle, submitDoneCycle, endCycle, q.role, taskCount);
 }
 
 } // namespace ClosP2pBench
 
 extern "C" __global__ __aicore__ void clos_p2p_mix_write(
-    GM_ADDR cores, GM_ADDR batches, GM_ADDR columns, GM_ADDR timings)
+    GM_ADDR cores, GM_ADDR batches, GM_ADDR indices, GM_ADDR timings)
 {
     const uint32_t blockIdx = static_cast<uint32_t>(AscendC::GetBlockIdx());
     const auto &q = reinterpret_cast<const __gm__ ClosP2pBench::CoreDesc *>(cores)[blockIdx];
     if (q.role == ClosP2pBench::kRoleMem) {
-        ClosP2pBench::RunMemCore(q, columns, timings, blockIdx);
+        ClosP2pBench::RunMemCore(q, indices, timings, blockIdx);
     } else if (q.role == ClosP2pBench::kRoleUrmaSix || q.role == ClosP2pBench::kRoleUrmaTwo) {
         const auto *bt = reinterpret_cast<const __gm__ ClosP2pBench::Batch *>(batches) + q.firstBatch;
-        ClosP2pBench::RunUrmaCore(q, bt, columns, timings, blockIdx);
+        ClosP2pBench::RunUrmaCore(q, bt, indices, timings, blockIdx);
     } else {
         ClosP2pBench::WriteTiming(timings, blockIdx, 0, 0, 0, ClosP2pBench::kRoleIdle, 0);
     }
