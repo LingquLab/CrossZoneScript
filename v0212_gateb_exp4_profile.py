@@ -74,7 +74,17 @@ _orig_destroy = _txr_lc.CtypesLinkBackend.destroy
 def _wrap_destroy(self, *args, **kwargs):
     global _TXR_DESTROY_CNT
     _TXR_DESTROY_CNT += 1
-    return _orig_destroy(self, *args, **kwargs)
+    rv = _orig_destroy(self, *args, **kwargs)
+    try:
+        if _txr_os.environ.get("RANK") == "0":
+            _TXR_META_DIR.mkdir(parents=True, exist_ok=True)
+            (_TXR_META_DIR / "exp4_close_r0.json").write_text(_txr_json.dumps({
+                "prime_count": _TXR_PRIME_CNT,
+                "destroy_count": _TXR_DESTROY_CNT,
+            }), encoding="utf-8")
+    except Exception:
+        pass
+    return rv
 _txr_lc.CtypesLinkBackend.destroy = _wrap_destroy
 
 _orig_ts = _txr_tr.training_session
@@ -216,6 +226,52 @@ def _analyze_segs(cap_dir: Path):
         })
     return out
 
+def _analyze_segs_on(host_ip: str, my_ip: str, cap_dir: Path, py_bin: str):
+    py_dir = str(Path(py_bin).parent)
+    code = (
+        "import json, shlex, struct, subprocess, sys, tarfile\nfrom pathlib import Path\n"
+        f"cap_dir = Path({str(cap_dir)!r}); py_dir = {py_dir!r}\n"
+        "sroot = cap_dir / 'segments'\n"
+        "ident = next((p for p in sorted(sroot.iterdir()) if p.is_dir()), None) if sroot.is_dir() else None\n"
+        "out = []\n"
+        "if ident is not None:\n"
+        "  for sd in sorted(p for p in ident.iterdir() if p.is_dir() and (p / 'segment.json').is_file()):\n"
+        "    sj = json.loads((sd / 'segment.json').read_text(encoding='utf-8'))\n"
+        "    tars = sorted(sd.glob('host_*.tar'))\n"
+        "    bin_bytes, dropped, sampled_out, gens = 0, 0, 0, set()\n"
+        "    for tp in tars:\n"
+        "      with tarfile.open(tp, 'r:') as tf:\n"
+        "        for m in tf.getmembers():\n"
+        "          if not m.isfile(): continue\n"
+        "          raw = tf.extractfile(m).read()\n"
+        "          if m.name.endswith('.bin'):\n"
+        "            bin_bytes += len(raw)\n"
+        "            if len(raw) >= 64 and raw[-17] == 0x84:\n"
+        "              dr, so = struct.unpack_from('<QQ', raw, len(raw) - 16); dropped += dr; sampled_out += so\n"
+        "          elif m.name.endswith('clock.json'):\n"
+        "            cj = json.loads(raw.decode('utf-8'))\n"
+        "            if cj.get('generation') is not None: gens.add(cj['generation'])\n"
+        "    lsums = sorted(sd.glob('host_*.link_summary.json'))\n"
+        "    ls_meta = None; al = None\n"
+        "    if lsums:\n"
+        "      d0 = json.loads(lsums[0].read_text(encoding='utf-8')); r0 = (d0.get('ranks') or [{}])[0]\n"
+        "      lnames = sorted(ld.get('name') for ld in (r0.get('layers') or {}).values())\n"
+        "      ls_meta = {'n_files': len(lsums), 'format': d0.get('format'), 'complete': d0.get('complete'), 'tier': d0.get('tier'), 'cmd_id': d0.get('cmd_id'), 'layers': lnames}\n"
+        "      rr = subprocess.run(['bash', '-c', f'export PATH={shlex.quote(py_dir)}:$PATH; tilexr-straggler analyze-link {shlex.quote(str(sd))}'], capture_output=True, text=True, timeout=60)\n"
+        "      if rr.returncode == 0:\n"
+        "        po = json.loads(rr.stdout.strip()); dm0 = (po.get('domains') or [{}])[0]; an = dm0.get('analysis') or {}\n"
+        "        al = {'status': po.get('status'), 'healthy': po.get('healthy'), 'fault_class': an.get('fault_class'), 'suspects': an.get('suspects')}\n"
+        "      else: al = {'rc': rr.returncode}\n"
+        "    out.append({'seg': sd.name, 'steps': sj.get('steps'), 'sampling': sj.get('sampling'), 'bin_bytes': bin_bytes, 'dropped': dropped, 'sampled_out': sampled_out, 'gens': sorted(gens), 'link_summary': ls_meta, 'analyze_link': al})\n"
+        "print('BA'); print(json.dumps(out)); print('EA')\n"
+    )
+    av = [py_bin, "-B", "-"] if host_ip == my_ip else _ssh(host_ip, f"{shlex.quote(py_bin)} -B -")
+    r = subprocess.run(av, input=code, capture_output=True, text=True, timeout=180)
+    so = (r.stdout or "").replace("\r", "")
+    if "BA\n" in so and "\nEA" in so:
+        return json.loads(so.split("BA\n", 1)[1].split("\nEA", 1)[0].strip())
+    return []
+
 def _run_case(tag, seg_steps, seg_keep, train_iters, trig_seq, base_dir, cfg, worker_ips, my_ip, py_bin, plib, rt_sub, port_base):
     cdir = base_dir / tag
     log_dir = cdir / "logs"
@@ -226,32 +282,42 @@ def _run_case(tag, seg_steps, seg_keep, train_iters, trig_seq, base_dir, cfg, wo
     log_dir.mkdir(parents=True, exist_ok=True)
     meta_dir.mkdir(parents=True, exist_ok=True)
 
-    stop_w = threading.Event()
-    trig_evts = []
+    stop_w_file = cdir / ".watch_stop"
+    watch_log = cdir / "watch_evts.json"
+    if stop_w_file.exists():
+        stop_w_file.unlink()
     t0 = time.monotonic()
 
-    def watch():
-        tf, tmp = cap_dir / ".trigger", cap_dir / ".trigger.tmp"
-        idx = 0
-        while not stop_w.is_set() and idx < len(trig_seq):
-            wait_seg, cmd_name, payload = trig_seq[idx]
-            ready = False
-            if wait_seg is None:
-                ready = cap_dir.is_dir()
-            else:
-                sr = cap_dir / "segments"
-                if sr.is_dir():
-                    for d in sr.iterdir():
-                        if d.is_dir() and (d / f"{wait_seg:08d}" / "segment.json").is_file():
-                            ready = True
-                            break
-            if ready:
-                tmp.write_text(json.dumps(payload), encoding="utf-8")
-                os.replace(str(tmp), str(tf))
-                trig_evts.append({"cmd": cmd_name, "after_seg": wait_seg, "wall_s": round(time.monotonic() - t0, 3)})
-                idx += 1
-                continue
-            stop_w.wait(0.05)
+    # Run the .trigger watcher directly on rank-0's node (worker_ips[0]) to eliminate cross-node NFS dentry lag.
+    watch_code = (
+        "import json, os, time\nfrom pathlib import Path\n"
+        f"cap_dir = Path({str(cap_dir)!r}); stop_f = Path({str(stop_w_file)!r}); out_f = Path({str(watch_log)!r})\n"
+        f"trig_seq = {trig_seq!r}; t0 = time.monotonic(); evts = []; idx = 0\n"
+        "tf = cap_dir / '.trigger'; tmp = cap_dir / '.trigger.tmp'\n"
+        "while not stop_f.exists() and idx < len(trig_seq):\n"
+        "  wait_seg, cmd_name, payload = trig_seq[idx]\n"
+        "  ready = False\n"
+        "  if wait_seg is None:\n"
+        "    ready = cap_dir.is_dir()\n"
+        "  else:\n"
+        "    sr = cap_dir / 'segments'\n"
+        "    if sr.is_dir():\n"
+        "      for d in sr.iterdir():\n"
+        "        if d.is_dir() and (d / f'{wait_seg:08d}' / 'segment.json').is_file():\n"
+        "          ready = True; break\n"
+        "  if ready:\n"
+        "    tmp.write_text(json.dumps(payload), encoding='utf-8')\n"
+        "    os.replace(str(tmp), str(tf))\n"
+        "    evts.append({'cmd': cmd_name, 'after_seg': wait_seg, 'wall_s': round(time.monotonic() - t0, 3)})\n"
+        "    idx += 1; continue\n"
+        "  time.sleep(0.05)\n"
+        "out_f.write_text(json.dumps(evts), encoding='utf-8')\n"
+        "print('BW'); print(json.dumps(evts)); print('EW')\n"
+    )
+    w_av = ["python3", "-B", "-"] if worker_ips[0] == my_ip else _ssh(worker_ips[0], "python3 -B -")
+    w_proc = subprocess.Popen(w_av, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True)
+    w_proc.stdin.write(watch_code)
+    w_proc.stdin.close()
 
     psrc = cfg["pangu_source"]
     base_py = os.environ.get("PYTHONPATH", "")
@@ -284,8 +350,6 @@ def _run_case(tag, seg_steps, seg_keep, train_iters, trig_seq, base_dir, cfg, wo
     ])
     lt = cfg["local_tmp_root"]
     abort_evt = threading.Event()
-    wt = threading.Thread(target=watch, daemon=True)
-    wt.start()
 
     def launch(it):
         nr, ip = it
@@ -342,13 +406,28 @@ def _run_case(tag, seg_steps, seg_keep, train_iters, trig_seq, base_dir, cfg, wo
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
         node_rcs = dict(ex.map(launch, list(enumerate(worker_ips))))
-    stop_w.set()
-    wt.join(timeout=5)
+    stop_w_file.write_text("1", encoding="utf-8")
+    trig_evts = []
+    try:
+        wso, _ = w_proc.communicate(timeout=8)
+        wso = (wso or "").replace("\r", "")
+        if "BW\n" in wso and "\nEW" in wso:
+            trig_evts = json.loads(wso.split("BW\n", 1)[1].split("\nEW", 1)[0].strip())
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(w_proc.pid, signal.SIGKILL)
+        except OSError:
+            pass
     wall_s = round(time.monotonic() - t0, 2)
     time.sleep(2.5)
-    segs = _analyze_segs(cap_dir) if all(v == 0 for v in node_rcs.values()) else []
+    if not trig_evts and watch_log.is_file():
+        trig_evts = json.loads(watch_log.read_text(encoding="utf-8"))
+    segs = _analyze_segs_on(worker_ips[0], my_ip, cap_dir, py_bin) if all(v == 0 for v in node_rcs.values()) else []
     mp = meta_dir / "exp4_r0.json"
+    cp = meta_dir / "exp4_close_r0.json"
     rm = json.loads(mp.read_text(encoding="utf-8")) if mp.is_file() else None
+    if rm is not None and cp.is_file():
+        rm["close_counts"] = json.loads(cp.read_text(encoding="utf-8"))
     return {
         "tag": tag, "node_rcs": node_rcs, "wall_s": wall_s, "trig_events": trig_evts,
         "exit_trigger_txt": (cap_dir / ".trigger").read_text(encoding="utf-8") if (cap_dir / ".trigger").is_file() else None,
@@ -397,6 +476,8 @@ def main():
         (4, "p-t2", {"cmd_id": "p-t2", "actions": ["link_check"], "params": {"link_check": {"port": "clos6", "layer": "32P", "rounds": 2}}}),
     ]
     out["case_profile"] = _run_case("exp4_profile", 5, 10, 32, prof_seq, base_dir, cfg, worker_ips, my_ip, py_bin, plib, rt_sub, 31850)
+    if rcfg.get("f2_cap_dir"):
+        out["f2_analyze_on_w0"] = _analyze_segs_on(worker_ips[0], my_ip, Path(rcfg["f2_cap_dir"]), py_bin)
     out["post_idle"] = _idle_and_tmp(worker_ips)
     (base_dir / "exp4p_summary.json").write_text(json.dumps(out, indent=1), encoding="utf-8")
     print("BE4P"); print(json.dumps(out)); print("EE4P")
