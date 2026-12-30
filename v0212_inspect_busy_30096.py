@@ -41,10 +41,15 @@ def parse_smi():
                     devs.append({"d": cur_dev, "aic": int(m2.group(1)), "hbm_used": int(m2.group(4)), "hbm_tot": int(m2.group(5))})
                     cur_dev = None
         else:
-            m3 = re.match(r"^\|\s*(\d+)\s+\S+\s*\|\s*(\d+)\s+\|\s*(\S+)\s+\|\s*(\d+)\s*\|", ls)
+            m3 = re.match(r"^\|\s*(\d+)\s+\|\s*(\d+)\s+\|\s*(\S+)\s+\|\s*(\d+)\s*\|", ls)
             if m3:
                 pid = int(m3.group(2))
                 procs.setdefault(pid, {"name": m3.group(3), "mem": int(m3.group(4)), "devs": []})["devs"].append(int(m3.group(1)))
+            else:
+                m4 = re.match(r"^\|\s*(\d+)\s+\S+\s+\|\s*(\d+)\s+\|\s*(\S+)\s+\|\s*(\d+)\s*\|", ls)
+                if m4:
+                    pid = int(m4.group(2))
+                    procs.setdefault(pid, {"name": m4.group(3), "mem": int(m4.group(4)), "devs": []})["devs"].append(int(m4.group(1)))
     return devs, procs, out
 
 def cpu_ticks(pid):
