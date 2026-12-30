@@ -348,15 +348,43 @@ raw_med_mine = {str(p): sorted(vs)[len(vs) // 2] for p, vs in warm_peer_raw.item
 all_raw = [None] * n_ranks
 if rc_w == 0:
     dist.all_gather_object(all_raw, raw_med_mine)
-# Host-shared clock offset matching production hierarchy.py:
-# each 8-rank physical host shares its host_leader (local_rank==0) offset vs rank 0 (intra-host relative offset == 0).
-host_leader = (rank // 8) * 8
+# Per-rank clock offset calibration (all-pairs consensus median anchored at rank 0),
+# matching production per-card clock sync (each NPU on a host has an independent raw GetSystemCycle counter).
 local_off = 0
-if rc_w == 0 and host_leader != 0 and all_raw[0] is not None and all_raw[host_leader] is not None:
-    v_0_to_l = all_raw[host_leader].get("0")
-    v_l_to_0 = all_raw[0].get(str(host_leader))
-    if v_0_to_l is not None and v_l_to_0 is not None:
-        local_off = -int(round(0.5 * (v_0_to_l - v_l_to_0)))
+host_leader_off = 0
+host_leader = (rank // 8) * 8
+if rc_w == 0 and all_raw[0] is not None:
+    # Step 1: initial estimate relative to rank 0
+    offs = [0] * n_ranks
+    for r in range(1, n_ranks):
+        if all_raw[r] is not None:
+            v0r = all_raw[r].get("0")
+            vr0 = all_raw[0].get(str(r))
+            if v0r is not None and vr0 is not None:
+                offs[r] = -int(round(0.5 * (v0r - vr0)))
+    host_leader_off = offs[host_leader]
+    # Step 2: 2 iterations of all-pairs median refinement to suppress single-edge warmup jitter
+    for _ in range(2):
+        new_offs = [0] * n_ranks
+        for r in range(1, n_ranks):
+            if all_raw[r] is None:
+                new_offs[r] = offs[r]
+                continue
+            ests = []
+            for p in range(n_ranks):
+                if p == r or all_raw[p] is None:
+                    continue
+                vpr = all_raw[r].get(str(p))
+                vrp = all_raw[p].get(str(r))
+                if vpr is not None and vrp is not None:
+                    ests.append(offs[p] - 0.5 * (vpr - vrp))
+            if ests:
+                ests.sort()
+                new_offs[r] = int(round(ests[len(ests) // 2]))
+            else:
+                new_offs[r] = offs[r]
+        offs = new_offs
+    local_off = offs[rank]
 
 neg_samples = []
 def _accum_records(phase, recs, freq, off, cal_owds_out, peer_cal_out, tx_done_out):
