@@ -1722,6 +1722,86 @@ void run_step0n(BenchContext& ctx, int trials) {
     }
 }
 
+void run_step0f(BenchContext& ctx, int trials) {
+    // Step 0f: 2x2 Factorial Decoupling (Engine: AIV vs AIC) x (Pattern: 1D Linear vs 2D 256B vs ColStrip vs ND2NZ/Fixpipe)
+    //   patterns: 0=AIV_1D_R, 1=AIV_2D_256B_R, 2=AIV_ColStrip_R, 3=AIV_ColStrip_W,
+    //             4=AIC_1D_R, 5=AIC_2D_256B_R, 6=AIC_ND2NZ_512_R, 7=AIC_ND2NZ_256_R,
+    //             8=AIC_Fixpipe_W, 9=AIC_ColStrip_R
+    struct FCfg {
+        const char* group;
+        const char* name;
+        uint32_t prod_pat;
+        uint32_t cons_pat;
+        uint32_t two_pass;
+        uint32_t lmode;   // 0=L2Last, 1=L2First
+        StoreMode smode;
+        uint32_t mib;
+        const char* tag;
+    };
+    const FCfg cfgs[] = {
+        // 1) AIV 1D Linear control (48/56/64M)
+        {"Step0f_AIV_1D",      "aiv_1d_48M",                0u, 0u, 0u, 0u, StoreMode::kNormalLastVictim, 48u, "AIV_1D->AIV_1D"},
+        {"Step0f_AIV_1D",      "aiv_1d_56M",                0u, 0u, 0u, 0u, StoreMode::kNormalLastVictim, 56u, "AIV_1D->AIV_1D"},
+        {"Step0f_AIV_1D",      "aiv_1d_64M",                0u, 0u, 0u, 0u, StoreMode::kNormalLastVictim, 64u, "AIV_1D->AIV_1D"},
+
+        // 2) AIC 1D Linear (gm2l1_align 1x64K, ZERO ND2NZ!) — Smoking Gun #1!
+        {"Step0f_AIC_1D",      "aic_1d_48M",                4u, 4u, 0u, 0u, StoreMode::kNormalLastVictim, 48u, "AIC_1D->AIC_1D"},
+        {"Step0f_AIC_1D",      "aic_1d_56M",                4u, 4u, 0u, 0u, StoreMode::kNormalLastVictim, 56u, "AIC_1D->AIC_1D"},
+        {"Step0f_AIC_1D",      "aic_1d_64M",                4u, 4u, 0u, 0u, StoreMode::kNormalLastVictim, 64u, "AIC_1D->AIC_1D"},
+        {"Step0f_AIC_1D",      "aic_1d_64M_2pass",          4u, 4u, 1u, 0u, StoreMode::kNormalLastVictim, 64u, "AIC_1D2x->AIC_1D"},
+        {"Step0f_AIC_1D",      "aic_1d_64M_L2First",        4u, 4u, 0u, 1u, StoreMode::kNormalFirstVictim,64u, "AIC_1D_L2First"},
+
+        // 3) Contiguous 2D 256x256B bursts (NO stride gap, NO ND2NZ): AIV vs AIC
+        {"Step0f_2D_256B",     "aiv_2d_256B_48M",           1u, 1u, 0u, 0u, StoreMode::kNormalLastVictim, 48u, "AIV_256B->AIV_256B"},
+        {"Step0f_2D_256B",     "aiv_2d_256B_56M",           1u, 1u, 0u, 0u, StoreMode::kNormalLastVictim, 56u, "AIV_256B->AIV_256B"},
+        {"Step0f_2D_256B",     "aiv_2d_256B_64M",           1u, 1u, 0u, 0u, StoreMode::kNormalLastVictim, 64u, "AIV_256B->AIV_256B"},
+        {"Step0f_2D_256B",     "aic_2d_256B_48M",           5u, 5u, 0u, 0u, StoreMode::kNormalLastVictim, 48u, "AIC_256B->AIC_256B"},
+        {"Step0f_2D_256B",     "aic_2d_256B_56M",           5u, 5u, 0u, 0u, StoreMode::kNormalLastVictim, 56u, "AIC_256B->AIC_256B"},
+        {"Step0f_2D_256B",     "aic_2d_256B_64M",           5u, 5u, 0u, 0u, StoreMode::kNormalLastVictim, 64u, "AIC_256B->AIC_256B"},
+
+        // 4) Emulated Fractal Column-Strip (8 cols x 128x64B, stride 512B -> hits every 512B line 8 times!) -> AIV 1D Readback
+        {"Step0f_ColStrip",    "aiv_colstripR_to_1d_48M",   2u, 0u, 0u, 0u, StoreMode::kNormalLastVictim, 48u, "AIV_ColR->AIV_1D"},
+        {"Step0f_ColStrip",    "aiv_colstripR_to_1d_56M",   2u, 0u, 0u, 0u, StoreMode::kNormalLastVictim, 56u, "AIV_ColR->AIV_1D"},
+        {"Step0f_ColStrip",    "aiv_colstripR_to_1d_64M",   2u, 0u, 0u, 0u, StoreMode::kNormalLastVictim, 64u, "AIV_ColR->AIV_1D"},
+        {"Step0f_ColStrip",    "aiv_colstripW_to_1d_48M",   3u, 0u, 0u, 0u, StoreMode::kNormalLastVictim, 48u, "AIV_ColW->AIV_1D"},
+        {"Step0f_ColStrip",    "aiv_colstripW_to_1d_56M",   3u, 0u, 0u, 0u, StoreMode::kNormalLastVictim, 56u, "AIV_ColW->AIV_1D"},
+        {"Step0f_ColStrip",    "aiv_colstripW_to_1d_64M",   3u, 0u, 0u, 0u, StoreMode::kNormalLastVictim, 64u, "AIV_ColW->AIV_1D"},
+        {"Step0f_ColStrip",    "aic_colstripR_to_1d_48M",   9u, 0u, 0u, 0u, StoreMode::kNormalLastVictim, 48u, "AIC_ColR->AIV_1D"},
+        {"Step0f_ColStrip",    "aic_colstripR_to_1d_56M",   9u, 0u, 0u, 0u, StoreMode::kNormalLastVictim, 56u, "AIC_ColR->AIV_1D"},
+        {"Step0f_ColStrip",    "aic_colstripR_to_1d_64M",   9u, 0u, 0u, 0u, StoreMode::kNormalLastVictim, 64u, "AIC_ColR->AIV_1D"},
+
+        // 5) Real AIC ND2NZ & Fixpipe -> AIV 1D Readback (pure Phase-1 L2 residency check!) vs AIV 1D -> AIC ND2NZ (Phase-2 check!)
+        {"Step0f_CrossPhase",  "aic_1d_to_aiv1d_64M",       4u, 0u, 0u, 0u, StoreMode::kNormalLastVictim, 64u, "AIC_1D->AIV_1D"},
+        {"Step0f_CrossPhase",  "aic_nd2nz512_to_aiv1d_48M", 6u, 0u, 0u, 0u, StoreMode::kNormalLastVictim, 48u, "AIC_ND512->AIV_1D"},
+        {"Step0f_CrossPhase",  "aic_nd2nz512_to_aiv1d_56M", 6u, 0u, 0u, 0u, StoreMode::kNormalLastVictim, 56u, "AIC_ND512->AIV_1D"},
+        {"Step0f_CrossPhase",  "aic_nd2nz512_to_aiv1d_64M", 6u, 0u, 0u, 0u, StoreMode::kNormalLastVictim, 64u, "AIC_ND512->AIV_1D"},
+        {"Step0f_CrossPhase",  "aic_nd2nz256_to_aiv1d_48M", 7u, 0u, 0u, 0u, StoreMode::kNormalLastVictim, 48u, "AIC_ND256->AIV_1D"},
+        {"Step0f_CrossPhase",  "aic_nd2nz256_to_aiv1d_56M", 7u, 0u, 0u, 0u, StoreMode::kNormalLastVictim, 56u, "AIC_ND256->AIV_1D"},
+        {"Step0f_CrossPhase",  "aic_nd2nz256_to_aiv1d_64M", 7u, 0u, 0u, 0u, StoreMode::kNormalLastVictim, 64u, "AIC_ND256->AIV_1D"},
+        {"Step0f_CrossPhase",  "aic_fixw_to_aiv1d_48M",     8u, 0u, 0u, 0u, StoreMode::kNormalLastVictim, 48u, "AIC_FixW->AIV_1D"},
+        {"Step0f_CrossPhase",  "aic_fixw_to_aiv1d_56M",     8u, 0u, 0u, 0u, StoreMode::kNormalLastVictim, 56u, "AIC_FixW->AIV_1D"},
+        {"Step0f_CrossPhase",  "aic_fixw_to_aiv1d_64M",     8u, 0u, 0u, 0u, StoreMode::kNormalLastVictim, 64u, "AIC_FixW->AIV_1D"},
+        {"Step0f_CrossPhase",  "aiv1d_to_aic1d_64M",        0u, 4u, 0u, 0u, StoreMode::kNormalLastVictim, 64u, "AIV_1D->AIC_1D"},
+        {"Step0f_CrossPhase",  "aiv1d_to_aic_nd512_64M",    0u, 6u, 0u, 0u, StoreMode::kNormalLastVictim, 64u, "AIV_1D->AIC_ND512"},
+        {"Step0f_CrossPhase",  "aiv1d_to_aic_nd256_64M",    0u, 7u, 0u, 0u, StoreMode::kNormalLastVictim, 64u, "AIV_1D->AIC_ND256"},
+        {"Step0f_CrossPhase",  "aic_nd256_to_aic_nd256_64M",7u, 7u, 0u, 0u, StoreMode::kNormalLastVictim, 64u, "AIC_ND256->AIC_ND256"},
+    };
+    for (const auto& fc : cfgs) {
+        BenchArgs a = ctx.make_base_args(BenchCaseId::kStep0c_L2CapReadback);
+        a.placement_mode = static_cast<uint32_t>(PlacementMode::kSpreadSub0);
+        a.sub_mode = 21u;
+        a.dut_cores = 16u;
+        a.delay_us = (fc.prod_pat & 0xFu) | ((fc.cons_pat & 0xFu) << 4u) | ((fc.two_pass & 1u) << 8u);
+        a.store_mode = static_cast<uint32_t>(fc.smode);
+        a.l2_read_mode = fc.lmode;
+        a.sweep_bytes = static_cast<uint64_t>(fc.mib) * 1024ull * 1024ull;
+        a.cold_l2 = 1u;
+        const bool cons_is_aic = (fc.cons_pat >= 4u);
+        const auto ts = ctx.run_trials(a, 1, trials, cons_is_aic);
+        print_csv_row(fc.group, fc.name, 16u, fc.tag, 1u, ProbeKind::kNone, 0u, ts, 0.0);
+    }
+}
+
 void run_step1(BenchContext& ctx, int trials) {
     const uint32_t n_list[] = {1u, 2u, 4u, 8u, 12u, 16u, 22u, 32u};
     const uint32_t same_list[] = {1u, 0u};
@@ -2419,6 +2499,7 @@ int main(int argc, char** argv) {
     if (step == "0m")                  run_step0m(ctx, trials);
     if (step == "0v")                  run_step0v(ctx, trials);
     if (step == "0n")                  run_step0n(ctx, trials);
+    if (step == "0f")                  run_step0f(ctx, trials);
     if (step == "all" || step == "1")  run_step1(ctx, trials);
     if (step == "all" || step == "2")  run_step2(ctx, trials);
     if (step == "all" || step == "3")  run_step3(ctx, trials);

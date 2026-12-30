@@ -441,6 +441,133 @@ __aicore__ inline uint64_t step0v_chunk_off(uint64_t g_chunk, bool stride_16m) {
 // then release all 32 AICs to read back the ENTIRE written region at ~4+ TB/s L2 vs ~2.5 TB/s HBM.
 // When args.sub_mode == 1u (pure clean-read L2 total capacity test, ZERO dirty lines), AIVs exit immediately.
 __aicore__ inline void run_step0c_l2_readback_aiv(const BenchArgs& args, uint32_t aiv_idx) {
+    if (args.sub_mode == 21u) {
+        // Step 0f: 2x2 Factorial Decoupling (Engine: AIV vs AIC) x (Access Pattern: 1D Linear vs 2D Burst vs ColStrip/Fractal)
+        //   delay_us: bits[3:0]=prod_pat, bits[7:4]=cons_pat, bit8=two_pass_warm
+        //   patterns: 0=AIV_1D_64K_R, 1=AIV_2D_256x256B_R, 2=AIV_ColStrip_8x128x64B_R, 3=AIV_ColStrip_8x128x64B_W,
+        //             4=AIC_1D_64K_R, 5=AIC_2D_256x256B_R, 6=AIC_ND2NZ_128x512_R, 7=AIC_ND2NZ_2x128x256_R,
+        //             8=AIC_Fixpipe_128x128_W, 9=AIC_ColStrip_8x128x64B_R
+        const uint32_t n_c = args.dut_cores;
+        if (aiv_idx >= n_c || n_c == 0u) return;
+        const uint32_t prod_pat = args.delay_us & 0xFu;
+        const uint32_t cons_pat = (args.delay_us >> 4u) & 0xFu;
+        const bool two_pass     = ((args.delay_us >> 8u) & 1u) != 0u;
+        const bool prod_is_aic  = (prod_pat >= 4u);
+        const bool cons_is_aic  = (cons_pat >= 4u);
+        if (prod_is_aic && cons_is_aic) return;
+
+        auto* ctrl = reinterpret_cast<__gm__ BenchSyncCtrl*>(static_cast<uintptr_t>(args.sync_ctrl_gm));
+        auto* out  = reinterpret_cast<__gm__ WorkerOutSlot*>(static_cast<uintptr_t>(args.aiv_out_gm)) + aiv_idx;
+        constexpr uint32_t kChunk = kProbeChunkBytes;  // 64 KiB
+        const uint64_t total_chunks = args.sweep_bytes / kChunk;
+        const uint64_t my_chunks = total_chunks / n_c;
+        const uint64_t s_base = static_cast<uint64_t>(aiv_idx) * my_chunks;
+        const uint64_t base_gm = args.int_buf_b_gm;
+        auto* ub0 = reinterpret_cast<__ubuf__ uint8_t*>(0u);
+        auto* ub1 = reinterpret_cast<__ubuf__ uint8_t*>(kChunk);
+
+        if (prod_pat == 3u) {
+            deep_gemm::copy_gm_to_ub(ub0, reinterpret_cast<__gm__ uint8_t*>(static_cast<uintptr_t>(args.int_hot_l2_gm)),
+                                     1u, kChunk, kChunk, asc_load_l2_cache_mode::NOTALLOC_DROP);
+            deep_gemm::copy_gm_to_ub(ub1, reinterpret_cast<__gm__ uint8_t*>(static_cast<uintptr_t>(args.int_hot_l2_gm)),
+                                     1u, kChunk, kChunk, asc_load_l2_cache_mode::NOTALLOC_DROP);
+            pipe_fence<PIPE_MTE2, PIPE_MTE3>(5u);
+        }
+
+        auto run_aiv_pat = [&](uint32_t pat, asc_load_l2_cache_mode ld_mode, asc_store_l2_cache_mode st_mode) __aicore__ -> uint64_t {
+            if (pat == 3u) {
+                constexpr PipeEvent<PIPE_MTE3, PIPE_S> ev_done{0u};
+                constexpr PipeEvent<PIPE_S, PIPE_MTE3> ev_free{2u};
+                notify<PIPE_S, PIPE_MTE3>(ev_free, 0u);
+                notify<PIPE_S, PIPE_MTE3>(ev_free, 1u);
+                const uint64_t ts = now_cycle();
+                auto issue_w = [&](uint64_t k, uint32_t st) __aicore__ {
+                    auto* gm = reinterpret_cast<__gm__ uint8_t*>(static_cast<uintptr_t>(base_gm + (s_base + k) * kChunk));
+                    auto* ub = (st == 0u) ? ub0 : ub1;
+                    wait<PIPE_S, PIPE_MTE3>(ev_free, st);
+                    for (uint32_t col = 0u; col < 8u; ++col) {
+                        asc_copy_ub2gm_align(gm + col * 64u, ub + col * 8192u, 128u, 64u, st_mode, 512u, 64u);
+                    }
+                    notify<PIPE_MTE3, PIPE_S>(ev_done, st);
+                };
+                issue_w(0ull, 0u);
+                issue_w(1ull, 1u);
+                for (uint64_t k = 2ull; k < my_chunks; ++k) {
+                    const uint32_t st = static_cast<uint32_t>(k & 1u);
+                    wait<PIPE_MTE3, PIPE_S>(ev_done, st);
+                    notify<PIPE_S, PIPE_MTE3>(ev_free, st);
+                    issue_w(k, st);
+                }
+                wait<PIPE_MTE3, PIPE_S>(ev_done, 0u);
+                notify<PIPE_S, PIPE_MTE3>(ev_free, 0u);
+                wait<PIPE_MTE3, PIPE_S>(ev_done, 1u);
+                notify<PIPE_S, PIPE_MTE3>(ev_free, 1u);
+                wait<PIPE_S, PIPE_MTE3>(ev_free, 0u);
+                wait<PIPE_S, PIPE_MTE3>(ev_free, 1u);
+                asc_sync_pipe(PIPE_ALL);
+                dsb_ddr();
+                return now_cycle() - ts;
+            }
+            constexpr PipeEvent<PIPE_MTE2, PIPE_S> ev_done{0u};
+            constexpr PipeEvent<PIPE_S, PIPE_MTE2> ev_free{2u};
+            notify<PIPE_S, PIPE_MTE2>(ev_free, 0u);
+            notify<PIPE_S, PIPE_MTE2>(ev_free, 1u);
+            const uint64_t ts = now_cycle();
+            auto issue_r = [&](uint64_t k, uint32_t st) __aicore__ {
+                auto* gm = reinterpret_cast<__gm__ uint8_t*>(static_cast<uintptr_t>(base_gm + (s_base + k) * kChunk));
+                auto* ub = (st == 0u) ? ub0 : ub1;
+                wait<PIPE_S, PIPE_MTE2>(ev_free, st);
+                if (pat == 0u) {
+                    deep_gemm::copy_gm_to_ub(ub, gm, 1u, kChunk, kChunk, ld_mode);
+                } else if (pat == 1u) {
+                    deep_gemm::copy_gm_to_ub(ub, gm, 256u, 256u, 256u, ld_mode);
+                } else {
+                    for (uint32_t col = 0u; col < 8u; ++col) {
+                        asc_copy_gm2ub_align(ub + col * 8192u, gm + col * 64u, 128u, 64u, 0, 0, false, ld_mode, 512u, 64u);
+                    }
+                }
+                notify<PIPE_MTE2, PIPE_S>(ev_done, st);
+            };
+            issue_r(0ull, 0u);
+            issue_r(1ull, 1u);
+            for (uint64_t k = 2ull; k < my_chunks; ++k) {
+                const uint32_t st = static_cast<uint32_t>(k & 1u);
+                wait<PIPE_MTE2, PIPE_S>(ev_done, st);
+                notify<PIPE_S, PIPE_MTE2>(ev_free, st);
+                issue_r(k, st);
+            }
+            wait<PIPE_MTE2, PIPE_S>(ev_done, 0u);
+            notify<PIPE_S, PIPE_MTE2>(ev_free, 0u);
+            wait<PIPE_MTE2, PIPE_S>(ev_done, 1u);
+            notify<PIPE_S, PIPE_MTE2>(ev_free, 1u);
+            wait<PIPE_S, PIPE_MTE2>(ev_free, 0u);
+            wait<PIPE_S, PIPE_MTE2>(ev_free, 1u);
+            asc_sync_pipe(PIPE_ALL);
+            return now_cycle() - ts;
+        };
+
+        uint64_t p1_dur = 0ull;
+        if (!prod_is_aic) {
+            (void)dut_sync_start(ctrl, n_c, 0u, 15000ull);
+            const uint32_t passes = two_pass ? 2u : 1u;
+            for (uint32_t p = 0u; p < passes; ++p) {
+                p1_dur = run_aiv_pat(prod_pat, decode_load_mode(args.l2_read_mode), decode_store_mode(args.store_mode));
+            }
+            if (atomic_add32(&ctrl->producer_done_cnt, 1u) + 1u == n_c) {
+                store64(&ctrl->t_consumer_go_cycle, now_cycle() + 4000ull);
+                dsb_ddr();
+            }
+            if (cons_is_aic) return;
+        }
+        uint64_t t_go = 0ull;
+        while ((t_go = load64(&ctrl->t_consumer_go_cycle)) == 0ull) spin_cycles(32u);
+        while (now_cycle() < t_go) {}
+        const uint64_t t_s = now_cycle();
+        const uint64_t p2_dur = run_aiv_pat(cons_pat, decode_load_mode(args.l2_read_mode), decode_store_mode(args.store_mode));
+        write_out_slot(out, t_s, t_s + p2_dur, my_chunks * kChunk, p1_dur, p2_dur, my_chunks, 1u);
+        return;
+    }
+
     if (args.sub_mode == 19u) {
         // Step 0v: Decouple Clean Read vs Dirty Write x AIC vs AIV x Victim Hint x Stride 16 MiB (DDie 0 only)
         //   delay_us bits: b0=prod_is_aic, b1=prod_is_write, b2=cons_is_aic, b3=stride_16m, b4=two_pass_warm
@@ -1004,6 +1131,137 @@ __aicore__ inline void run_step0c_l2_readback_aiv(const BenchArgs& args, uint32_
 //                     with ZERO dirty lines -> barrier -> Pass 2: 32 AIC timed readback of 0..sweep_bytes!)
 __aicore__ inline void run_step0c_l2_readback_aic(const BenchArgs& args, uint32_t aic_idx) {
     using namespace deep_gemm;
+    if (args.sub_mode == 21u) {
+        // Step 0f (AIC side): 2x2 Factorial Decoupling (Engine x Access Pattern)
+        const uint32_t n_c = args.dut_cores;
+        if (aic_idx >= n_c || n_c == 0u) return;
+        const uint32_t prod_pat = args.delay_us & 0xFu;
+        const uint32_t cons_pat = (args.delay_us >> 4u) & 0xFu;
+        const bool two_pass     = ((args.delay_us >> 8u) & 1u) != 0u;
+        const bool prod_is_aic  = (prod_pat >= 4u);
+        const bool cons_is_aic  = (cons_pat >= 4u);
+        if (!prod_is_aic && !cons_is_aic) return;
+
+        auto* ctrl = reinterpret_cast<__gm__ BenchSyncCtrl*>(static_cast<uintptr_t>(args.sync_ctrl_gm));
+        auto* out  = reinterpret_cast<__gm__ WorkerOutSlot*>(static_cast<uintptr_t>(args.aic_out_gm)) + aic_idx;
+        constexpr uint32_t kChunk = kProbeChunkBytes;  // 64 KiB
+        const uint64_t total_chunks = args.sweep_bytes / kChunk;
+        const uint64_t my_chunks = total_chunks / n_c;
+        const uint64_t s_base = static_cast<uint64_t>(aic_idx) * my_chunks;
+        const uint64_t base_gm = args.int_buf_b_gm;
+
+        auto run_aic_pat = [&](uint32_t pat, asc_load_l2_cache_mode ld_mode, asc_store_l2_cache_mode st_mode) __aicore__ -> uint64_t {
+            if (pat == 8u) {
+                constexpr PipeEvent<PIPE_FIX, PIPE_S> ev_done{0u};
+                constexpr PipeEvent<PIPE_S, PIPE_FIX> ev_free{2u};
+                constexpr l0c_ptr<float> kL0C(128u, 128u, 0u);  // 64 KiB
+                notify<PIPE_S, PIPE_FIX>(ev_free, 0u);
+                notify<PIPE_S, PIPE_FIX>(ev_free, 1u);
+                const uint64_t ts = now_cycle();
+                auto issue_w = [&](uint64_t k, uint32_t st) __aicore__ {
+                    const uint64_t off = (s_base + k) * kChunk;
+                    wait<PIPE_S, PIPE_FIX>(ev_free, st);
+                    copy_l0c_to_gm<float, float>(
+                        reinterpret_cast<__gm__ float*>(static_cast<uintptr_t>(base_gm + off)),
+                        kL0C, 128u, 128u, 128u, st_mode,
+                        asc_quant_mode::NoQuant, false, false,
+                        asc_unit_flag_mode::DISABLE);
+                    notify<PIPE_FIX, PIPE_S>(ev_done, st);
+                };
+                issue_w(0ull, 0u);
+                issue_w(1ull, 1u);
+                for (uint64_t k = 2ull; k < my_chunks; ++k) {
+                    const uint32_t st = static_cast<uint32_t>(k & 1u);
+                    wait<PIPE_FIX, PIPE_S>(ev_done, st);
+                    notify<PIPE_S, PIPE_FIX>(ev_free, st);
+                    issue_w(k, st);
+                }
+                wait<PIPE_FIX, PIPE_S>(ev_done, 0u);
+                notify<PIPE_S, PIPE_FIX>(ev_free, 0u);
+                wait<PIPE_FIX, PIPE_S>(ev_done, 1u);
+                notify<PIPE_S, PIPE_FIX>(ev_free, 1u);
+                wait<PIPE_S, PIPE_FIX>(ev_free, 0u);
+                wait<PIPE_S, PIPE_FIX>(ev_free, 1u);
+                asc_sync_pipe(PIPE_ALL);
+                dsb_ddr();
+                return now_cycle() - ts;
+            }
+            if (pat == 4u || pat == 5u || pat == 9u) {
+                asc_set_gm2l1_loop_size(1, 1);
+                asc_set_gm2l1_loop1_stride(0, 0);
+                asc_set_gm2l1_loop2_stride(0, 0);
+            }
+            constexpr PipeEvent<PIPE_MTE2, PIPE_S> ev_done{0u};
+            constexpr PipeEvent<PIPE_S, PIPE_MTE2> ev_free{2u};
+            notify<PIPE_S, PIPE_MTE2>(ev_free, 0u);
+            notify<PIPE_S, PIPE_MTE2>(ev_free, 1u);
+            const uint64_t ts = now_cycle();
+            auto issue_r = [&](uint64_t k, uint32_t st) __aicore__ {
+                const uint64_t off = (s_base + k) * kChunk;
+                auto* gm_u8 = reinterpret_cast<__gm__ uint8_t*>(static_cast<uintptr_t>(base_gm + off));
+                auto* l1_u8 = l1_ptr<uint8_t, Major::K>(128u, 512u, static_cast<uintptr_t>(st * kChunk)).ptr();
+                wait<PIPE_S, PIPE_MTE2>(ev_free, st);
+                if (pat == 4u) {
+                    asc_copy_gm2l1_align(l1_u8, gm_u8, 1u, kChunk, 0, 0, false, ld_mode, kChunk, kChunk);
+                } else if (pat == 5u) {
+                    asc_copy_gm2l1_align(l1_u8, gm_u8, 256u, 256u, 0, 0, false, ld_mode, 256u, 256u);
+                } else if (pat == 6u) {
+                    l1_ptr<float8_e4m3_t, Major::K> l1_dst(128u, 512u, static_cast<uintptr_t>(st * kChunk));
+                    copy_gm_to_l1(l1_dst, gm_ptr<float8_e4m3_t, Major::K>(512u, static_cast<uintptr_t>(base_gm + off)),
+                                  128u, 512u, ld_mode);
+                } else if (pat == 7u) {
+                    for (uint32_t h = 0u; h < 2u; ++h) {
+                        l1_ptr<float8_e4m3_t, Major::K> l1_dst(128u, 256u, static_cast<uintptr_t>(st * kChunk + h * 32768u));
+                        copy_gm_to_l1(l1_dst, gm_ptr<float8_e4m3_t, Major::K>(256u, static_cast<uintptr_t>(base_gm + off + h * 32768ull)),
+                                      128u, 256u, ld_mode);
+                    }
+                } else {
+                    for (uint32_t col = 0u; col < 8u; ++col) {
+                        asc_copy_gm2l1_align(l1_u8 + col * 8192u, gm_u8 + col * 64u, 128u, 64u, 0, 0, false, ld_mode, 512u, 64u);
+                    }
+                }
+                notify<PIPE_MTE2, PIPE_S>(ev_done, st);
+            };
+            issue_r(0ull, 0u);
+            issue_r(1ull, 1u);
+            for (uint64_t k = 2ull; k < my_chunks; ++k) {
+                const uint32_t st = static_cast<uint32_t>(k & 1u);
+                wait<PIPE_MTE2, PIPE_S>(ev_done, st);
+                notify<PIPE_S, PIPE_MTE2>(ev_free, st);
+                issue_r(k, st);
+            }
+            wait<PIPE_MTE2, PIPE_S>(ev_done, 0u);
+            notify<PIPE_S, PIPE_MTE2>(ev_free, 0u);
+            wait<PIPE_MTE2, PIPE_S>(ev_done, 1u);
+            notify<PIPE_S, PIPE_MTE2>(ev_free, 1u);
+            wait<PIPE_S, PIPE_MTE2>(ev_free, 0u);
+            wait<PIPE_S, PIPE_MTE2>(ev_free, 1u);
+            asc_sync_pipe(PIPE_ALL);
+            return now_cycle() - ts;
+        };
+
+        uint64_t p1_dur = 0ull;
+        if (prod_is_aic) {
+            (void)dut_sync_start(ctrl, n_c, 0u, 15000ull);
+            const uint32_t passes = two_pass ? 2u : 1u;
+            for (uint32_t p = 0u; p < passes; ++p) {
+                p1_dur = run_aic_pat(prod_pat, decode_load_mode(args.l2_read_mode), decode_store_mode(args.store_mode));
+            }
+            if (atomic_add32(&ctrl->producer_done_cnt, 1u) + 1u == n_c) {
+                store64(&ctrl->t_consumer_go_cycle, now_cycle() + 4000ull);
+                dsb_ddr();
+            }
+            if (!cons_is_aic) return;
+        }
+        uint64_t t_go = 0ull;
+        while ((t_go = load64(&ctrl->t_consumer_go_cycle)) == 0ull) spin_cycles(32u);
+        while (now_cycle() < t_go) {}
+        const uint64_t t_s = now_cycle();
+        const uint64_t p2_dur = run_aic_pat(cons_pat, decode_load_mode(args.l2_read_mode), decode_store_mode(args.store_mode));
+        write_out_slot(out, t_s, t_s + p2_dur, my_chunks * kChunk, p1_dur, p2_dur, my_chunks, 3u);
+        return;
+    }
+
     if (args.sub_mode == 19u) {
         const uint32_t n_c = args.dut_cores;
         if (aic_idx >= n_c || n_c == 0u) return;
