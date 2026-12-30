@@ -244,10 +244,17 @@ run_ep64_clean() {
     pids+=("$!")
   done
   local fail=0
-  for p in "${pids[@]}"; do if ! wait "$p"; then fail=1; fi; done
+  for idx_p in "${!pids[@]}"; do
+    rc=0
+    wait "${pids[$idx_p]}" || rc=$?
+    if [ "$rc" != "0" ]; then
+      fail=1
+      local fw="${NODES[$idx_p]}"
+      echo "CLEAN_FAILED ${label} off=${idx_p} worker=${fw} rc=${rc}" >&2
+      run_on_worker "${fw}" "tail -n 15 ${ldir}/launcher_n${idx_p}.log 2>/dev/null || true" >&2 || true
+    fi
+  done
   if [ "$fail" != "0" ]; then
-    echo "CLEAN_FAILED ${label}" >&2
-    run_on_worker "${MASTER_NODE}" "tail -n 30 ${ldir}/launcher_n0.log || true; r0=\$(ls ${ldir}/full5-node0-*/rank_0.log 2>/dev/null | head -n 1 || true); [ -n \"\$r0\" ] && tail -n 30 \"\$r0\" || true" >&2
     exit 6
   fi
   run_on_worker "${MASTER_NODE}" "
@@ -265,17 +272,18 @@ run_ep64_clean() {
   "
 }
 
-# 6-point orthogonal ablation on merged full5-670us:
+# 7-point orthogonal ablation on Dual-Pod 4+4 (merged full5-670us):
 #   3187398627 = 3187397091 | 512 | 1024 (wgs-v2-c1 Ring3+rot8, Scheme B OFF)
 #   3187397091 = wgs-v2-c1 Ring3+rot8 + wgs-v3 Scheme B ON
 #   1039896835 = 6-slot 16-AIV clean + HalfA + AutoL2 + wgs-v3 Scheme B ON
 
-run_ep64_clean "C1_R3_Rot8_NoV3"    10 3187398627 1 "--w-rotate 8 --w-sbsr 0 --w-read-grain 0 --early-w-reduce 0 --send-early-reduce 0"
-run_ep64_clean "C1_R3_Rot8_V3"      11 3187397091 1 "--w-rotate 8 --w-sbsr 0 --w-read-grain 0 --early-w-reduce 0 --send-early-reduce 0"
-run_ep64_clean "C1_F6_sb1K_V3"      12 1039896835 1 "--w-rotate 0 --w-sbsr 1 --w-read-grain 3 --early-w-reduce 0 --send-early-reduce 0"
-run_ep64_clean "C1_F6_e1sb1K_V3"    13 1039896835 0 "--w-rotate 0 --w-sbsr 1 --w-read-grain 3 --w-throttle-e1 1 --early-w-reduce 0 --send-early-reduce 0"
-run_ep64_clean "C1_F6_sb1K_V3_B1B2" 14 1039896835 1 "--w-rotate 0 --w-sbsr 1 --w-read-grain 3 --early-w-reduce 1 --send-early-reduce 1"
-run_ep64_clean "C1_R3_Rot8_V3_B1B2" 15 3187397091 0 "--w-rotate 8 --w-sbsr 0 --w-read-grain 0 --early-w-reduce 1 --send-early-reduce 1"
+run_ep64_clean "C1_R3_Rot8_NoV3"    20 3187398627 1 "--w-rotate 8 --w-sbsr 0 --w-read-grain 0 --early-w-reduce 0 --send-early-reduce 0"
+run_ep64_clean "C1_R3_Rot8_V3"      21 3187397091 1 "--w-rotate 8 --w-sbsr 0 --w-read-grain 0 --early-w-reduce 0 --send-early-reduce 0"
+run_ep64_clean "C1_R3_Rot8_rd1K_V3" 22 3187397091 0 "--w-rotate 8 --w-sbsr 0 --w-read-grain 3 --early-w-reduce 0 --send-early-reduce 0"
+run_ep64_clean "C1_F6_sb1K_V3"      23 1039896835 1 "--w-rotate 0 --w-sbsr 1 --w-read-grain 3 --early-w-reduce 0 --send-early-reduce 0"
+run_ep64_clean "C1_F6_e1sb1K_V3"    24 1039896835 0 "--w-rotate 0 --w-sbsr 1 --w-read-grain 3 --w-throttle-e1 1 --early-w-reduce 0 --send-early-reduce 0"
+run_ep64_clean "C1_F6_sb1K_V3_B1B2" 25 1039896835 1 "--w-rotate 0 --w-sbsr 1 --w-read-grain 3 --early-w-reduce 1 --send-early-reduce 1"
+run_ep64_clean "C1_R3_Rot8_V3_B1B2" 26 3187397091 0 "--w-rotate 8 --w-sbsr 0 --w-read-grain 0 --early-w-reduce 1 --send-early-reduce 1"
 
 echo "===ALL_DONE==="
 """
