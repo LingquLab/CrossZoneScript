@@ -2,10 +2,12 @@
  * Copyright (c) 2026 TileXR Project.
  *
  * 功能：A5 Pod MEM 后端低时延压测纯 AICore kernel。
- *   - 连续中大包走 2-Buffer Ping-Pong MTE2->UB->MTE3 流水，使用独立 EVENT_ID0/1 轮转，热路径零 PipeBarrier；
+ *   - 连续中大包及多 peer 扇出走 4-Buffer（44 KiB × 4 = 176 KiB）跨 peer / 跨轮次常驻流水，
+ *     轮转 EVENT_ID0..3，消除 peer 间与轮次间双缓冲排空空泡，仅在窗口边界发 Tail Flag 前插 1 次 MTE3_S；
  *   - 小包/离散流支持开启 A5 SIMT（TILEXR_UNIONS_ENABLE_SIMT=1）多线程合并直写；
  *   - 核间静态分工，测量窗口内零 Host 同步、零全核 SyncAll；
- *   - 接收专用核通过单次跨步 MTE2 + SIMD ReduceMin<float> 批量检测全部 peer 的 Tail Flag，消除标量循环。
+ *   - 接收专用核通过单次跨步 MTE2 + SIMD ReduceMin<float> 批量检测全部 peer 的 Tail Flag，
+ *     并在 ALIGNED_BURST 下同步记录每轮齐射起始刻度与完成刻度，支持纯收端（K-to-1）精确计时。
  * 调用关系：由 unions_bench_main.cpp 通过 rtKernelLaunchWithFlagV2 启动。
  * 资源与生命周期：只读写 Host 下发的 CommArgs::peerMems[] 与配置/记录缓冲，不分配也不释放 GM 资源。
  */
@@ -21,80 +23,151 @@ namespace {
 using namespace TileXR;
 using namespace TileXR::UnionsBench;
 
-// 双缓冲 Ping-Pong：单块 88 KiB，双块 176 KiB（严格低于 190 KiB UB 红线，比 64 KiB 减少 27% 块切分与同步次数）
-constexpr uint32_t kMemNumBufs = 2U;
-constexpr uint32_t kMemTileBytes = 88U * 1024U;
+// 4-Buffer 常驻流水环：单块 44 KiB，四块 176 KiB（严格低于 190 KiB UB 红线），跨 peer 与跨轮次零排空
+constexpr uint32_t kMemNumBufs = 4U;
+constexpr uint32_t kMemTileBytes = 44U * 1024U;
 constexpr uint32_t kMemCopyUnitBytes = 32U;
 
-// 双缓冲流水搬运：srcGm -> UB[0/1] -> dstGm，无 PipeBarrier<PIPE_ALL>，交替使用 EVENT_ID0/1 隐藏搬运延迟；
-// waitAtEnd=false 时轮间不插 MTE3_S，仅在窗口边界写 Tail Flag 前执行一次收尾同步。
-__attribute__((always_inline)) inline __aicore__ void CopyGm2GmPingPong(
-    __gm__ uint8_t* dstPtr,
-    __gm__ uint8_t* srcPtr,
-    uint64_t bytes,
-    const AscendC::LocalTensor<uint8_t>& buf0,
-    const AscendC::LocalTensor<uint8_t>& buf1,
-    bool waitAtEnd)
+struct PendingMemChunk {
+    __gm__ uint8_t* dstPtr;
+    uint32_t alignedBytes;
+};
+
+__attribute__((always_inline)) inline __aicore__ void WaitMte3Mte2Slot(uint32_t slot)
 {
-    if (bytes == 0U) {
-        return;
-    }
-
-    const uint64_t totalChunks = (bytes + kMemTileBytes - 1U) / kMemTileBytes;
-
-    const uint32_t firstBytes = bytes < kMemTileBytes ? static_cast<uint32_t>(bytes) : kMemTileBytes;
-    const uint32_t firstAligned = (firstBytes + kMemCopyUnitBytes - 1U) / kMemCopyUnitBytes * kMemCopyUnitBytes;
-    {
-        AscendC::GlobalTensor<uint8_t> srcGm;
-        srcGm.SetGlobalBuffer(srcPtr, firstAligned);
-        AscendC::DataCopy(buf0, srcGm, firstAligned);
-        AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE3>(EVENT_ID0);
-    }
-
-    for (uint64_t chunk = 0U; chunk < totalChunks; ++chunk) {
-        const uint32_t curSlot = static_cast<uint32_t>(chunk & 1U);
-        const uint32_t nextSlot = curSlot ^ 1U;
-        const int32_t curEv = curSlot == 0U ? EVENT_ID0 : EVENT_ID1;
-        const int32_t nextEv = nextSlot == 0U ? EVENT_ID0 : EVENT_ID1;
-
-        if (chunk + 1U < totalChunks) {
-            const uint64_t nextOff = (chunk + 1U) * kMemTileBytes;
-            const uint64_t rem = bytes - nextOff;
-            const uint32_t nextBytes = rem < kMemTileBytes ? static_cast<uint32_t>(rem) : kMemTileBytes;
-            const uint32_t nextAligned = (nextBytes + kMemCopyUnitBytes - 1U) / kMemCopyUnitBytes * kMemCopyUnitBytes;
-            if (chunk >= 1U) {
-                AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(nextEv);
-            }
-            AscendC::GlobalTensor<uint8_t> nextSrcGm;
-            nextSrcGm.SetGlobalBuffer(srcPtr + nextOff, nextAligned);
-            AscendC::DataCopy(nextSlot == 0U ? buf0 : buf1, nextSrcGm, nextAligned);
-            AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE3>(nextEv);
-        }
-
-        const uint64_t curOff = chunk * kMemTileBytes;
-        const uint64_t curRem = bytes - curOff;
-        const uint32_t curBytes = curRem < kMemTileBytes ? static_cast<uint32_t>(curRem) : kMemTileBytes;
-        const uint32_t curAligned = (curBytes + kMemCopyUnitBytes - 1U) / kMemCopyUnitBytes * kMemCopyUnitBytes;
-
-        AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE3>(curEv);
-        AscendC::GlobalTensor<uint8_t> curDstGm;
-        curDstGm.SetGlobalBuffer(dstPtr + curOff, curAligned);
-        AscendC::DataCopy(curDstGm, curSlot == 0U ? buf0 : buf1, curAligned);
-        // 标记写完成供下一块或下一轮复用 UB，不阻塞标量流水线
-        AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(curEv);
-    }
-
-    // 排空最后两块 UB 的复用信号，保证下一轮首两块 MTE2 不与上轮末两块 MTE3 冲突
-    AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID0);
-    if (totalChunks >= 2U) {
+    if (slot == 0U) {
+        AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID0);
+    } else if (slot == 1U) {
         AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID1);
-    }
-
-    if (waitAtEnd) {
-        AscendC::SetFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID2);
-        AscendC::WaitFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID2);
+    } else if (slot == 2U) {
+        AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID2);
+    } else {
+        AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID3);
     }
 }
+
+__attribute__((always_inline)) inline __aicore__ void SetMte2Mte3Slot(uint32_t slot)
+{
+    if (slot == 0U) {
+        AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE3>(EVENT_ID0);
+    } else if (slot == 1U) {
+        AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE3>(EVENT_ID1);
+    } else if (slot == 2U) {
+        AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE3>(EVENT_ID2);
+    } else {
+        AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE3>(EVENT_ID3);
+    }
+}
+
+__attribute__((always_inline)) inline __aicore__ void WaitMte2Mte3Slot(uint32_t slot)
+{
+    if (slot == 0U) {
+        AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE3>(EVENT_ID0);
+    } else if (slot == 1U) {
+        AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE3>(EVENT_ID1);
+    } else if (slot == 2U) {
+        AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE3>(EVENT_ID2);
+    } else {
+        AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE3>(EVENT_ID3);
+    }
+}
+
+__attribute__((always_inline)) inline __aicore__ void SetMte3Mte2Slot(uint32_t slot)
+{
+    if (slot == 0U) {
+        AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID0);
+    } else if (slot == 1U) {
+        AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID1);
+    } else if (slot == 2U) {
+        AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID2);
+    } else {
+        AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID3);
+    }
+}
+
+struct PersistentMemRing {
+    PendingMemChunk pending[kMemNumBufs];
+    uint64_t issued;
+    uint64_t drained;
+
+    __attribute__((always_inline)) inline __aicore__ void Init()
+    {
+        issued = 0U;
+        drained = 0U;
+    }
+
+    __attribute__((always_inline)) inline __aicore__ void EmitOneMte3(
+        const AscendC::LocalTensor<uint8_t>& ubBase)
+    {
+        const uint32_t outSlot = static_cast<uint32_t>(drained & (kMemNumBufs - 1U));
+        WaitMte2Mte3Slot(outSlot);
+        AscendC::GlobalTensor<uint8_t> dstGm;
+        dstGm.SetGlobalBuffer(pending[outSlot].dstPtr, pending[outSlot].alignedBytes);
+        AscendC::DataCopy(dstGm, ubBase[outSlot * kMemTileBytes], pending[outSlot].alignedBytes);
+        SetMte3Mte2Slot(outSlot);
+        ++drained;
+    }
+
+    // 将一段 GM->GM 搬运无缝塞入 4-Buffer 常驻流水环，跨 peer、跨轮次不排空
+    __attribute__((always_inline)) inline __aicore__ void EnqueueCopy(
+        __gm__ uint8_t* dstPtr,
+        __gm__ uint8_t* srcPtr,
+        uint64_t bytes,
+        const AscendC::LocalTensor<uint8_t>& ubBase)
+    {
+        uint64_t off = 0U;
+        while (off < bytes) {
+            const uint64_t rem = bytes - off;
+            const uint32_t curBytes = rem < kMemTileBytes ? static_cast<uint32_t>(rem) : kMemTileBytes;
+            const uint32_t curAligned = (curBytes + kMemCopyUnitBytes - 1U) / kMemCopyUnitBytes * kMemCopyUnitBytes;
+
+            const uint32_t inSlot = static_cast<uint32_t>(issued & (kMemNumBufs - 1U));
+            if (issued >= kMemNumBufs) {
+                WaitMte3Mte2Slot(inSlot);
+            }
+            AscendC::GlobalTensor<uint8_t> srcGm;
+            srcGm.SetGlobalBuffer(srcPtr + off, curAligned);
+            AscendC::DataCopy(ubBase[inSlot * kMemTileBytes], srcGm, curAligned);
+            SetMte2Mte3Slot(inSlot);
+
+            pending[inSlot].dstPtr = dstPtr + off;
+            pending[inSlot].alignedBytes = curAligned;
+            ++issued;
+
+            // 保持 MTE2 领先 MTE3 至少 2 块（覆盖多 peer 小包与跨柜高 RTT 流水深度）
+            if (issued - drained >= 2U) {
+                EmitOneMte3(ubBase);
+            }
+            off += curBytes;
+        }
+    }
+
+    // 仅在窗口边界发 Tail Flag 或全轮结束时把尚未发起的末块推入 MTE3（保留已发出的槽位信号供后续轮次复用）
+    __attribute__((always_inline)) inline __aicore__ void FlushPendingToMte3(
+        const AscendC::LocalTensor<uint8_t>& ubBase,
+        bool syncMte3ToScalar)
+    {
+        while (drained < issued) {
+            EmitOneMte3(ubBase);
+        }
+        if (syncMte3ToScalar && drained > 0U) {
+            AscendC::SetFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID4);
+            AscendC::WaitFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID4);
+        }
+    }
+
+    // 全核退出前清理挂起的 MTE3_MTE2 事件信号，保持硬件事件计数平衡
+    __attribute__((always_inline)) inline __aicore__ void FinalizeEvents(
+        const AscendC::LocalTensor<uint8_t>& ubBase)
+    {
+        FlushPendingToMte3(ubBase, true);
+        const uint64_t live = drained < kMemNumBufs ? drained : kMemNumBufs;
+        for (uint64_t i = 0U; i < live; ++i) {
+            const uint32_t slot = static_cast<uint32_t>((drained - live + i) & (kMemNumBufs - 1U));
+            WaitMte3Mte2Slot(slot);
+        }
+    }
+};
 
 // 计算当前 AIV block 负责的 512B 对齐字节分片，零核间通信
 __attribute__((always_inline)) inline __aicore__ void SliceFlowForCore(
@@ -155,7 +228,6 @@ extern "C" __global__ __aicore__ void tilexr_unions_bench_mem_kernel(
         return;
     }
 
-    // 读取配置至本核寄存器/栈，后续热循环零 GM 配置访问
     const BenchRunConfig cfg = LoadBenchRunConfig(cfgGm);
     if (cfg.magic != kBenchMagic || cfg.abiVersion != kBenchAbiVersion ||
         (cfg.backend != kBackendMemMteWrite && cfg.backend != kBackendMemMteRead) ||
@@ -180,7 +252,7 @@ extern "C" __global__ __aicore__ void tilexr_unions_bench_mem_kernel(
     const bool isRecvCore = (cfg.recvFlowCount > 0U && blockIdx == cfg.recvCoreIdx);
     const uint32_t totalRounds = cfg.warmupRounds + cfg.measuredRounds;
 
-    // 接收专用核：用单次跨步 MTE2 + SIMD ReduceMin<float> 批量检测所有 peer 的 Tail Flag
+    // 接收专用核：1 次跨步 MTE2 + SIMD ReduceMin<float> 批量检测全部 peer 的 Tail Flag
     if (isRecvCore) {
         AscendC::TBuf<AscendC::QuePosition::VECCALC> flagBuf;
         AscendC::TBuf<AscendC::QuePosition::VECCALC> reduceOutBuf;
@@ -197,57 +269,110 @@ extern "C" __global__ __aicore__ void tilexr_unions_bench_mem_kernel(
 
         __gm__ uint8_t* localFlagBase = localPeerMem + cfg.flagBaseOffset;
         uint32_t recordCursor = 0U;
+        uint64_t warmupDoneCycle = 0U;
         uint64_t lastRecvCycle = 0U;
         uint32_t completedWindows = 0U;
+        const uint32_t measuredWindows = cfg.measuredRounds / cfg.windowRounds;
 
         for (uint32_t round = cfg.windowRounds; round <= totalRounds; round += cfg.windowRounds) {
+            uint64_t burstStartCycle = 0U;
+            if (cfg.pacingMode == kPacingAlignedBurst && cfg.useClockSync != 0U) {
+                int64_t targetTick = 0;
+                const int clkRet = TileXRClockSleepUntilTick(
+                    cfg.clockModel, cfg.periodNs, cfg.guardNs, targetTick);
+                if (clkRet != TILEXR_SUCCESS) {
+                    StoreStatusBlockMte3(pipe, statusUb, statusOut + 1, kBenchErrClockFailed,
+                        completedWindows, blockIdx, 0U, static_cast<uint64_t>(clkRet),
+                        0U, 0U, warmupDoneCycle, lastRecvCycle, 0, 0);
+                    return;
+                }
+                burstStartCycle = static_cast<uint64_t>(AscendC::GetSystemCycle());
+            }
+
             const bool ok = WaitAllRecvFlagsSimd(
                 pipe, localFlagBase, cfg.recvFlowCount, round,
                 cfg.flagPollBackoffCycles, cfg.maxWaitIterations,
                 flagUb, reduceOutUb, reduceWorkUb);
             if (!ok) {
                 StoreStatusBlockMte3(pipe, statusUb, statusOut + 1, kBenchErrRecvTimeout,
-                    completedWindows, blockIdx, 0U, round, 0U, 0U, 0U, lastRecvCycle, 0, 0);
+                    completedWindows, blockIdx, 0U, round, 0U, 0U, warmupDoneCycle, lastRecvCycle, 0, 0);
                 return;
             }
             const uint64_t doneCycle = static_cast<uint64_t>(AscendC::GetSystemCycle());
             lastRecvCycle = doneCycle;
             ++completedWindows;
 
+            if (round == cfg.warmupRounds) {
+                warmupDoneCycle = doneCycle;
+            }
+
             if (round > cfg.warmupRounds && records != nullptr) {
-                // 接收核只写 recvDoneCycle 对应的记录槽（发送核 0 若非本核则写前 3 字段到独立偏移或同槽）
-                // 为避免跨核写同一 32B 槽竞争，发送记录存放在 [0 .. numWindows)，接收记录存放在 [numWindows .. 2*numWindows)
-                const uint32_t measuredWindows = cfg.measuredRounds / cfg.windowRounds;
                 StoreTimestampRecordMte3(pipe, tsUb, records,
                     measuredWindows + recordCursor,
                     static_cast<uint64_t>(round - cfg.warmupRounds),
-                    0U, 0U, doneCycle);
+                    burstStartCycle, 0U, doneCycle);
                 ++recordCursor;
             }
         }
 
         StoreStatusBlockMte3(pipe, statusUb, statusOut + 1, kBenchOk,
-            cfg.measuredRounds, 0U, 0U, 0U, 0U, 0U, 0U, lastRecvCycle, 0, 0);
+            cfg.measuredRounds, 0U, 0U, 0U, 0U, 0U, warmupDoneCycle, lastRecvCycle, 0, 0);
         return;
     }
 
-    // 发送核：仅初始化 2-Buffer Ping-Pong UB（128 KiB），热循环零动态分配
-    AscendC::TBuf<AscendC::QuePosition::VECCALC> copyBuf0;
-    AscendC::TBuf<AscendC::QuePosition::VECCALC> copyBuf1;
-    pipe.InitBuffer(copyBuf0, kMemTileBytes);
-    pipe.InitBuffer(copyBuf1, kMemTileBytes);
-    auto ub0 = copyBuf0.Get<uint8_t>();
-    auto ub1 = copyBuf1.Get<uint8_t>();
+    // 发送核：4-Buffer 常驻 UB 环（176 KiB），预解码本核负责的流到本地寄存器数组，消除热循环 GM 读流表
+    AscendC::TBuf<AscendC::QuePosition::VECCALC> copyBuf;
+    pipe.InitBuffer(copyBuf, kMemNumBufs * kMemTileBytes);
+    auto ubBase = copyBuf.Get<uint8_t>();
 
-    // 预筛本核负责的流索引，避免每轮遍历无关流
-    uint32_t myFlows[kMaxSendFlowsPerRank];
+    struct LocalMemFlow {
+        __gm__ uint8_t* srcPtr;
+        __gm__ uint8_t* dstPtr;
+        __gm__ uint8_t* flagPtr;
+        uint64_t sliceBytes;
+        uint32_t sendFlagEnable;
+    };
+
+    constexpr uint32_t kMaxLocalMemFlows = 128U;
+    LocalMemFlow myFlows[kMaxLocalMemFlows];
     uint32_t myFlowCount = 0U;
-    for (uint32_t f = 0U; f < cfg.sendFlowCount; ++f) {
-        const uint32_t begin = sendFlows[f].coreBegin;
-        const uint32_t count = sendFlows[f].coreCount;
-        if (blockIdx >= begin && blockIdx < begin + count) {
-            myFlows[myFlowCount++] = f;
+    for (uint32_t f = 0U; f < cfg.sendFlowCount && myFlowCount < kMaxLocalMemFlows; ++f) {
+        const SendFlowEntry flow = LoadSendFlowEntry(sendFlows + f);
+        if (blockIdx < flow.coreBegin || blockIdx >= flow.coreBegin + flow.coreCount) {
+            continue;
         }
+        if (flow.dstRank < 0 || flow.dstRank >= args->rankSize) {
+            if (blockIdx == sendFlows[0].coreBegin) {
+                StoreStatusBlockMte3(pipe, statusUb, statusOut, kBenchErrOutOfRange,
+                    0U, blockIdx, f, static_cast<uint64_t>(flow.dstRank),
+                    0U, 0U, 0U, 0U, 0, 0);
+            }
+            return;
+        }
+        __gm__ uint8_t* peerBase = args->peerMems[flow.dstRank];
+        if (peerBase == nullptr) {
+            if (blockIdx == sendFlows[0].coreBegin) {
+                StoreStatusBlockMte3(pipe, statusUb, statusOut, kBenchErrPeerMemNull,
+                    0U, blockIdx, f, static_cast<uint64_t>(flow.dstRank),
+                    0U, 0U, 0U, 0U, 0, 0);
+            }
+            return;
+        }
+        const uint32_t localCoreIdx = blockIdx - flow.coreBegin;
+        uint64_t sliceOff = 0U;
+        uint64_t sliceBytes = 0U;
+        SliceFlowForCore(flow.msgBytes, localCoreIdx, flow.coreCount, sliceOff, sliceBytes);
+
+        LocalMemFlow& lf = myFlows[myFlowCount++];
+        lf.srcPtr = (cfg.backend == kBackendMemMteWrite)
+            ? (localPeerMem + flow.srcOffset + sliceOff)
+            : (peerBase + flow.srcOffset + sliceOff);
+        lf.dstPtr = (cfg.backend == kBackendMemMteWrite)
+            ? (peerBase + flow.dstOffset + sliceOff)
+            : (localPeerMem + flow.dstOffset + sliceOff);
+        lf.flagPtr = peerBase + flow.flagOffset + static_cast<uint64_t>(localCoreIdx) * kFlagSlotStrideBytes;
+        lf.sliceBytes = sliceBytes;
+        lf.sendFlagEnable = flow.sendFlagEnable;
     }
 
     if (myFlowCount == 0U) {
@@ -258,6 +383,9 @@ extern "C" __global__ __aicore__ void tilexr_unions_bench_mem_kernel(
         return;
     }
 
+    PersistentMemRing ring;
+    ring.Init();
+
     uint64_t totalSentBytes = 0U;
     uint64_t firstSendCycle = 0U;
     int64_t firstTickTarget = 0;
@@ -266,12 +394,12 @@ extern "C" __global__ __aicore__ void tilexr_unions_bench_mem_kernel(
     const bool isPrimarySender = (blockIdx == sendFlows[0].coreBegin);
 
     for (uint32_t round = 1U; round <= totalRounds; ++round) {
-        // 对齐突发模式：在发包前使用 TileXRClockSleepUntilTick 亚微秒对齐
         if (cfg.pacingMode == kPacingAlignedBurst && cfg.useClockSync != 0U) {
             int64_t targetTick = 0;
             const int clkRet = TileXRClockSleepUntilTick(
                 cfg.clockModel, cfg.periodNs, cfg.guardNs, targetTick);
             if (clkRet != TILEXR_SUCCESS) {
+                ring.FinalizeEvents(ubBase);
                 if (isPrimarySender) {
                     StoreStatusBlockMte3(pipe, statusUb, statusOut, kBenchErrClockFailed,
                         round - 1U, blockIdx, 0U, static_cast<uint64_t>(clkRet),
@@ -291,66 +419,50 @@ extern "C" __global__ __aicore__ void tilexr_unions_bench_mem_kernel(
         }
 
         const bool isWindowBoundary = (round % cfg.windowRounds) == 0U;
+        bool anyFlagToSend = false;
 
         for (uint32_t idx = 0U; idx < myFlowCount; ++idx) {
-            const uint32_t flowId = myFlows[idx];
-            const SendFlowEntry flow = LoadSendFlowEntry(sendFlows + flowId);
-            if (flow.dstRank < 0 || flow.dstRank >= args->rankSize) {
-                if (isPrimarySender) {
-                    StoreStatusBlockMte3(pipe, statusUb, statusOut, kBenchErrOutOfRange,
-                        round - 1U, blockIdx, flowId, static_cast<uint64_t>(flow.dstRank),
-                        totalSentBytes, 0U, firstSendCycle, 0U, firstTickTarget, lastTickTarget);
-                }
-                return;
-            }
-            __gm__ uint8_t* peerBase = args->peerMems[flow.dstRank];
-            if (peerBase == nullptr) {
-                if (isPrimarySender) {
-                    StoreStatusBlockMte3(pipe, statusUb, statusOut, kBenchErrPeerMemNull,
-                        round - 1U, blockIdx, flowId, static_cast<uint64_t>(flow.dstRank),
-                        totalSentBytes, 0U, firstSendCycle, 0U, firstTickTarget, lastTickTarget);
-                }
-                return;
-            }
-
-            const uint32_t localCoreIdx = blockIdx - flow.coreBegin;
-            uint64_t sliceOff = 0U;
-            uint64_t sliceBytes = 0U;
-            SliceFlowForCore(flow.msgBytes, localCoreIdx, flow.coreCount, sliceOff, sliceBytes);
-
-            if (sliceBytes > 0U) {
-                __gm__ uint8_t* srcPtr = (cfg.backend == kBackendMemMteWrite)
-                    ? (localPeerMem + flow.srcOffset + sliceOff)
-                    : (peerBase + flow.srcOffset + sliceOff);
-                __gm__ uint8_t* dstPtr = (cfg.backend == kBackendMemMteWrite)
-                    ? (peerBase + flow.dstOffset + sliceOff)
-                    : (localPeerMem + flow.dstOffset + sliceOff);
-
+            const LocalMemFlow& lf = myFlows[idx];
+            if (lf.sliceBytes > 0U) {
 #if defined(TILEXR_UNIONS_ENABLE_SIMT) && TILEXR_UNIONS_ENABLE_SIMT == 1
-                if (cfg.simtThresholdBytes > 0U && sliceBytes <= cfg.simtThresholdBytes &&
-                    (sliceBytes % sizeof(uint64_t)) == 0U) {
+                if (cfg.simtThresholdBytes > 0U && lf.sliceBytes <= cfg.simtThresholdBytes &&
+                    (lf.sliceBytes % sizeof(uint64_t)) == 0U) {
                     AscendC::Simt::VF_CALL<SimtCoalescedCopyU64Vf>(
                         AscendC::Simt::Dim3{256U, 1U, 1U},
-                        reinterpret_cast<__gm__ uint64_t*>(dstPtr),
-                        reinterpret_cast<const __gm__ uint64_t*>(srcPtr),
-                        sliceBytes / sizeof(uint64_t));
+                        reinterpret_cast<__gm__ uint64_t*>(lf.dstPtr),
+                        reinterpret_cast<const __gm__ uint64_t*>(lf.srcPtr),
+                        lf.sliceBytes / sizeof(uint64_t));
                 } else {
-                    CopyGm2GmPingPong(dstPtr, srcPtr, sliceBytes, ub0, ub1, isWindowBoundary);
+                    ring.EnqueueCopy(lf.dstPtr, lf.srcPtr, lf.sliceBytes, ubBase);
                 }
 #else
-                CopyGm2GmPingPong(dstPtr, srcPtr, sliceBytes, ub0, ub1, isWindowBoundary);
+                ring.EnqueueCopy(lf.dstPtr, lf.srcPtr, lf.sliceBytes, ubBase);
 #endif
                 if (round > cfg.warmupRounds) {
-                    totalSentBytes += sliceBytes;
+                    totalSentBytes += lf.sliceBytes;
                 }
             }
-
-            // 每个参与核独立写各自独占的 64B 接收 Flag 槽（零发端核间 SyncAll，收端 1 次 SIMD ReduceMin 聚合全员）
-            if (isWindowBoundary && flow.sendFlagEnable != 0U) {
-                const uint64_t coreFlagOffset =
-                    flow.flagOffset + static_cast<uint64_t>(localCoreIdx) * kFlagSlotStrideBytes;
-                EmitRoundFlagMte3(pipe, tokenUb, peerBase + coreFlagOffset, round);
+            if (lf.sendFlagEnable != 0U) {
+                anyFlagToSend = true;
             }
+        }
+
+        // 仅在窗口边界一次性推进末块 + 单次 MTE3_S + 批量连发本核所有 peer 的 Tail Flag（仅 1 次 Duplicate + V_MTE3）
+        if (isWindowBoundary && anyFlagToSend) {
+            ring.FlushPendingToMte3(ubBase, true);
+
+            const float tokenVal = static_cast<float>(round);
+            AscendC::Duplicate<float>(tokenUb, tokenVal, static_cast<int32_t>(kFlagBlockElementsFp32));
+            SyncEvent<AscendC::HardEvent::V_MTE3>(pipe);
+
+            for (uint32_t idx = 0U; idx < myFlowCount; ++idx) {
+                if (myFlows[idx].sendFlagEnable != 0U) {
+                    AscendC::GlobalTensor<float> flagGm;
+                    flagGm.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(myFlows[idx].flagPtr), kFlagBlockElementsFp32);
+                    AscendC::DataCopy(flagGm, tokenUb, kFlagBlockElementsFp32);
+                }
+            }
+            SyncEvent<AscendC::HardEvent::MTE3_V>(pipe);
         }
 
         const uint64_t roundIssueCycle = static_cast<uint64_t>(AscendC::GetSystemCycle());
@@ -361,6 +473,8 @@ extern "C" __global__ __aicore__ void tilexr_unions_bench_mem_kernel(
             ++recordCursor;
         }
     }
+
+    ring.FinalizeEvents(ubBase);
 
     if (isPrimarySender) {
         StoreStatusBlockMte3(pipe, statusUb, statusOut, kBenchOk,

@@ -261,6 +261,110 @@ __attribute__((always_inline)) inline __aicore__ uint32_t PublishWqeBatchAndRing
     return TILEXR_UDMA_STATUS_SUCCESS;
 }
 
+// 预填单条 WQE 槽位（用于多 peer 共享同一物理 SQ 时启动前一次性建模板）
+__attribute__((always_inline)) inline __aicore__ void FillSingleWqeTemplate(
+    __ubuf__ uint8_t* wqePtr,
+    const SqRingState& ring,
+    const RemoteRouteMeta& meta,
+    UDMAOpcode opcode,
+    uint32_t sqeFlag,
+    uint64_t rmtAddr,
+    uint64_t locAddr,
+    uint32_t lenBytes)
+{
+    __ubuf__ UDMASqeCtx* sqe = reinterpret_cast<__ubuf__ UDMASqeCtx*>(wqePtr);
+    __ubuf__ UDMASgeCtx* sge = reinterpret_cast<__ubuf__ UDMASgeCtx*>(wqePtr + sizeof(UDMASqeCtx));
+    sqe->opcode = static_cast<uint32_t>(opcode);
+    sqe->flag = sqeFlag;
+    sqe->tokenEn = meta.tokenEn;
+    sqe->rmtJettyType = meta.rmtJettyType;
+    sqe->targetHint = meta.targetHint;
+    sqe->tpId = meta.tpId;
+    sqe->sgeNum = 1U;
+    sqe->rmtJettyOrSegId = meta.rmtTid;
+    sqe->rmtTokenValue = meta.rmtTokenValue;
+    sqe->rmtEidL = meta.rmtEidL;
+    sqe->rmtEidH = meta.rmtEidH;
+    sqe->rmtAddrLOrTokenId = static_cast<uint32_t>(rmtAddr & 0xFFFFFFFFULL);
+    sqe->rmtAddrHOrTokenValue = static_cast<uint32_t>((rmtAddr >> 32U) & 0xFFFFFFFFULL);
+    sge->tokenId = ring.localTokenId;
+    sge->len = lenBytes;
+    sge->va = locAddr;
+}
+
+// 多 peer 合批提交：仅刷新每个槽位的 sqeBbIdx/owner（可选更新 token va），1 次 DataCopy + 1 次敲门铃提交全部 peer
+__attribute__((always_inline)) inline __aicore__ uint32_t CommitCoalescedBatchAndRing(
+    AscendC::TPipe& pipe,
+    __gm__ UDMAInfo* udmaInfo,
+    SqRingState& ring,
+    const AscendC::LocalTensor<uint8_t>& ubTensor,
+    uint32_t startSlot,
+    uint32_t batchCount,
+    uint32_t inflightLimit,
+    bool updateSgeVa,
+    uint64_t newSgeVa)
+{
+    if (ring.totalPostedInRun + batchCount > kMaxSafeUdmaWqes) {
+        return kBenchErrCqWrapGuard;
+    }
+
+    const uint32_t effectiveLimit = inflightLimit < batchCount ? batchCount :
+        (inflightLimit > ring.sqDepth - kMaxBatchWqes ? ring.sqDepth - kMaxBatchWqes : inflightLimit);
+    if ((ring.curHead - ring.cachedTail) + batchCount > effectiveLimit) {
+        st_dev(ring.curHead, reinterpret_cast<__gm__ uint32_t*>(ring.wqCtx->headAddr), 0);
+        st_dev(ring.wqeCnt, reinterpret_cast<__gm__ uint32_t*>(ring.wqCtx->wqeCntAddr), 0);
+        const uint32_t reclaimAdvance = effectiveLimit / 2U > batchCount ? (effectiveLimit / 2U) : batchCount;
+        const uint32_t targetTail = ring.cachedTail + reclaimAdvance;
+        const uint32_t targetClamped = (ring.curHead - targetTail <= ring.sqDepth) ? targetTail : ring.curHead;
+        const uint32_t ret = UDMAPollCQUntilSqTail(udmaInfo, ring.pollPe, ring.pollQpIdx, targetClamped);
+        if (ret != TILEXR_UDMA_STATUS_SUCCESS) {
+            return ret;
+        }
+        ring.cachedTail = ld_dev(reinterpret_cast<__gm__ uint32_t*>(ring.wqCtx->tailAddr), 0);
+    }
+
+    __ubuf__ uint8_t* ubBase = reinterpret_cast<__ubuf__ uint8_t*>(ubTensor.GetPhyAddr())
+        + static_cast<uint64_t>(startSlot) * kWqeBytes;
+    for (uint32_t i = 0U; i < batchCount; ++i) {
+        const uint32_t h = ring.curHead + i;
+        __ubuf__ UDMASqeCtx* sqe = reinterpret_cast<__ubuf__ UDMASqeCtx*>(ubBase + i * kWqeBytes);
+        sqe->sqeBbIdx = h % ring.sqDepth;
+        sqe->owner = ((h / ring.sqDepth) & 1U) == 0U ? 1U : 0U;
+        if (updateSgeVa) {
+            __ubuf__ UDMASgeCtx* sge = reinterpret_cast<__ubuf__ UDMASgeCtx*>(
+                ubBase + i * kWqeBytes + sizeof(UDMASqeCtx));
+            sge->va = newSgeVa;
+        }
+    }
+
+    const uint32_t headIdx = ring.curHead % ring.sqDepth;
+    const uint32_t firstBb = batchCount <= (ring.sqDepth - headIdx) ? batchCount : (ring.sqDepth - headIdx);
+    const uint32_t firstBytes = firstBb * kWqeBytes;
+    const uint32_t srcByteOff = startSlot * kWqeBytes;
+    __gm__ uint8_t* firstDst = reinterpret_cast<__gm__ uint8_t*>(
+        ring.wqCtx->bufAddr + static_cast<uint64_t>(headIdx) * kWqeBytes);
+
+    SyncEvent<AscendC::HardEvent::S_MTE3>(pipe);
+    {
+        AscendC::GlobalTensor<uint8_t> sqGm;
+        sqGm.SetGlobalBuffer(firstDst, firstBytes);
+        AscendC::DataCopy(sqGm, ubTensor[srcByteOff], firstBytes);
+    }
+    if (firstBb < batchCount) {
+        const uint32_t wrapBytes = (batchCount - firstBb) * kWqeBytes;
+        AscendC::GlobalTensor<uint8_t> wrapGm;
+        wrapGm.SetGlobalBuffer(reinterpret_cast<__gm__ uint8_t*>(ring.wqCtx->bufAddr), wrapBytes);
+        AscendC::DataCopy(wrapGm, ubTensor[srcByteOff + firstBytes], wrapBytes);
+    }
+    SyncEvent<AscendC::HardEvent::MTE3_S>(pipe);
+
+    ring.curHead += batchCount;
+    ring.wqeCnt += batchCount;
+    ring.totalPostedInRun += batchCount;
+    UDMARingDoorbell(ring.curHead, ring.wqCtx);
+    return TILEXR_UDMA_STATUS_SUCCESS;
+}
+
 // 退出前排空物理 SQ 上所有在途 WQE，并写回最新 head/wqeCnt
 __attribute__((always_inline)) inline __aicore__ uint32_t DrainSqRingState(
     __gm__ UDMAInfo* udmaInfo, SqRingState& ring)
@@ -404,42 +508,65 @@ extern "C" __global__ __aicore__ void tilexr_unions_bench_urma_kernel(
         auto reduceWorkUb = reduceWorkBuf.Get<float>();
 
         uint32_t recordCursor = 0U;
+        uint64_t warmupDoneCycle = 0U;
         uint64_t lastRecvCycle = 0U;
         uint32_t completedWindows = 0U;
         const uint32_t measuredWindows = cfg.measuredRounds / cfg.windowRounds;
 
         for (uint32_t round = cfg.windowRounds; round <= totalRounds; round += cfg.windowRounds) {
+            uint64_t burstStartCycle = 0U;
+            if (cfg.pacingMode == kPacingAlignedBurst && cfg.useClockSync != 0U) {
+                int64_t targetTick = 0;
+                const int clkRet = TileXRClockSleepUntilTick(
+                    cfg.clockModel, cfg.periodNs, cfg.guardNs, targetTick);
+                if (clkRet != TILEXR_SUCCESS) {
+                    StoreStatusBlockMte3(pipe, statusUb, statusOut + 1, kBenchErrClockFailed,
+                        completedWindows, blockIdx, 0U, static_cast<uint64_t>(clkRet),
+                        0U, 0U, warmupDoneCycle, lastRecvCycle, 0, 0);
+                    return;
+                }
+                burstStartCycle = static_cast<uint64_t>(AscendC::GetSystemCycle());
+            }
+
             const bool ok = WaitAllRecvFlagsSimd(
                 pipe, localFlagBase, cfg.recvFlowCount, round,
                 cfg.flagPollBackoffCycles, cfg.maxWaitIterations,
                 flagUb, reduceOutUb, reduceWorkUb);
             if (!ok) {
                 StoreStatusBlockMte3(pipe, statusUb, statusOut + 1, kBenchErrRecvTimeout,
-                    completedWindows, blockIdx, 0U, round, 0U, 0U, 0U, lastRecvCycle, 0, 0);
+                    completedWindows, blockIdx, 0U, round, 0U, 0U, warmupDoneCycle, lastRecvCycle, 0, 0);
                 return;
             }
             const uint64_t doneCycle = static_cast<uint64_t>(AscendC::GetSystemCycle());
             lastRecvCycle = doneCycle;
             ++completedWindows;
 
+            if (round == cfg.warmupRounds) {
+                warmupDoneCycle = doneCycle;
+            }
+
             if (round > cfg.warmupRounds && records != nullptr) {
                 StoreTimestampRecordMte3(pipe, tsUb, records,
                     measuredWindows + recordCursor,
                     static_cast<uint64_t>(round - cfg.warmupRounds),
-                    0U, 0U, doneCycle);
+                    burstStartCycle, 0U, doneCycle);
                 ++recordCursor;
             }
         }
 
         StoreStatusBlockMte3(pipe, statusUb, statusOut + 1, kBenchOk,
-            cfg.measuredRounds, 0U, 0U, 0U, 0U, 0U, 0U, lastRecvCycle, 0, 0);
+            cfg.measuredRounds, 0U, 0U, 0U, 0U, 0U, warmupDoneCycle, lastRecvCycle, 0, 0);
         return;
     }
 
     // 发送核：每个 AIV 按静态映射独占所属物理 SQ，零核间争抢
+    constexpr uint32_t kCoalescedUbBytes = kMaxTasksPerCore * kWqeBytes; // 2048B
     AscendC::TBuf<AscendC::QuePosition::VECCALC> batchBuf;
-    pipe.InitBuffer(batchBuf, kBatchBufBytes);
+    AscendC::TBuf<AscendC::QuePosition::VECCALC> flagBatchBuf;
+    pipe.InitBuffer(batchBuf, kCoalescedUbBytes);
+    pipe.InitBuffer(flagBatchBuf, kCoalescedUbBytes);
     auto batchUb = batchBuf.Get<uint8_t>();
+    auto flagBatchUb = flagBatchBuf.Get<uint8_t>();
 
     struct LocalQpTask {
         uint32_t flowId;
@@ -565,8 +692,50 @@ extern "C" __global__ __aicore__ void tilexr_unions_bench_urma_kernel(
     int64_t lastTickTarget = 0;
     uint32_t recordCursor = 0U;
 
-    const bool singleTaskTemplateCached = (taskCount == 1U);
-    if (singleTaskTemplateCached) {
+    // 判定是否启用「多 peer 共用单物理 SQ 一次性预建模板 + 合批敲门铃」快路径（覆盖全部 All2All）
+    bool useCoalescedMultiPeer = (ringCount == 1U && taskCount > 1U && taskCount <= kMaxTasksPerCore);
+    uint64_t coalescedRoundBytes = 0U;
+    uint32_t coalescedFlagCount = 0U;
+    uint32_t coalescedInflightW = 32U;
+    if (useCoalescedMultiPeer) {
+        for (uint32_t ti = 0U; ti < taskCount; ++ti) {
+            if (tasks[ti].wqeChunkBytes < tasks[ti].sliceBytes || tasks[ti].sliceBytes > 0xFFFFFFFFULL) {
+                useCoalescedMultiPeer = false;
+                break;
+            }
+            coalescedRoundBytes += tasks[ti].sliceBytes;
+            if (tasks[ti].inflightW > coalescedInflightW) {
+                coalescedInflightW = tasks[ti].inflightW;
+            }
+        }
+    }
+
+    const bool singleTaskTemplateCached = (!useCoalescedMultiPeer && taskCount == 1U);
+    if (useCoalescedMultiPeer) {
+        // 仅启动前清零并填充 1 次全部 peer 的数据 WQE 与 Flag WQE 模板，热循环零清零、零重建
+        SimdZeroUbU32(batchUb.ReinterpretCast<uint32_t>(), (taskCount * kWqeBytes) / sizeof(uint32_t));
+        SimdZeroUbU32(flagBatchUb.ReinterpretCast<uint32_t>(), (taskCount * kWqeBytes) / sizeof(uint32_t));
+        AscendC::SetFlag<AscendC::HardEvent::V_S>(EVENT_ID0);
+        AscendC::WaitFlag<AscendC::HardEvent::V_S>(EVENT_ID0);
+
+        __ubuf__ uint8_t* dataBase = reinterpret_cast<__ubuf__ uint8_t*>(batchUb.GetPhyAddr());
+        __ubuf__ uint8_t* flagBase = reinterpret_cast<__ubuf__ uint8_t*>(flagBatchUb.GetPhyAddr());
+        const SqRingState& ring0 = rings[0];
+        for (uint32_t ti = 0U; ti < taskCount; ++ti) {
+            const LocalQpTask& t = tasks[ti];
+            FillSingleWqeTemplate(
+                dataBase + ti * kWqeBytes, ring0, t.route, dataOpcode,
+                TILEXR_UDMA_SQE_FLAG_ORDERED_COMPLETION,
+                t.rmtDataAddr, t.locDataAddr, static_cast<uint32_t>(t.sliceBytes));
+            if (t.sendFlag != 0U) {
+                FillSingleWqeTemplate(
+                    flagBase + coalescedFlagCount * kWqeBytes, ring0, t.route, UDMAOpcode::WRITE,
+                    TILEXR_UDMA_SQE_FLAG_ORDERED_COMPLETION,
+                    t.rmtFlagAddr, 0U, kFlagBlockBytes);
+                ++coalescedFlagCount;
+            }
+        }
+    } else if (singleTaskTemplateCached) {
         PrepareWqeBatchTemplate(batchUb, rings[tasks[0].ringIndex], tasks[0].route,
             dataOpcode, TILEXR_UDMA_SQE_FLAG_ORDERED_COMPLETION, tasks[0].batchK);
     }
@@ -599,65 +768,102 @@ extern "C" __global__ __aicore__ void tilexr_unions_bench_urma_kernel(
         const uint64_t roundTokenLocAddr =
             reinterpret_cast<uint64_t>(localTokenBase + static_cast<uint64_t>(round - 1U) * kFlagBlockBytes);
 
-        for (uint32_t ti = 0U; ti < taskCount; ++ti) {
-            LocalQpTask& t = tasks[ti];
-            SqRingState& ring = rings[t.ringIndex];
-            if (!singleTaskTemplateCached) {
-                PrepareWqeBatchTemplate(batchUb, ring, t.route, dataOpcode,
-                    TILEXR_UDMA_SQE_FLAG_ORDERED_COMPLETION, t.batchK);
-            }
-
-            uint64_t off = 0U;
-            while (off < t.sliceBytes) {
-                const uint64_t rem = t.sliceBytes - off;
-                const uint64_t fullChunks = (rem + t.wqeChunkBytes - 1U) / t.wqeChunkBytes;
-                const uint32_t curBatch = fullChunks < t.batchK
-                    ? static_cast<uint32_t>(fullChunks) : t.batchK;
-                const uint64_t batchSpan = static_cast<uint64_t>(curBatch) * t.wqeChunkBytes;
-                const uint32_t lastLen = (batchSpan <= rem)
-                    ? static_cast<uint32_t>(t.wqeChunkBytes)
-                    : static_cast<uint32_t>(rem - static_cast<uint64_t>(curBatch - 1U) * t.wqeChunkBytes);
-
-                const uint32_t postRet = PublishWqeBatchAndRing(
-                    pipe, activeUdmaInfo, ring, batchUb,
-                    t.rmtDataAddr + off, t.locDataAddr + off,
-                    t.wqeChunkBytes, static_cast<uint32_t>(t.wqeChunkBytes),
-                    lastLen, curBatch, t.inflightW);
+        if (useCoalescedMultiPeer) {
+            SqRingState& ring0 = rings[0];
+            for (uint32_t start = 0U; start < taskCount; start += kMaxBatchWqes) {
+                const uint32_t cnt = (taskCount - start) < kMaxBatchWqes ? (taskCount - start) : kMaxBatchWqes;
+                const uint32_t postRet = CommitCoalescedBatchAndRing(
+                    pipe, activeUdmaInfo, ring0, batchUb, start, cnt, coalescedInflightW, false, 0U);
                 if (postRet != TILEXR_UDMA_STATUS_SUCCESS) {
                     if (isPrimarySender) {
                         StoreStatusBlockMte3(pipe, statusUb, statusOut, kBenchErrPostFailed,
-                            round - 1U, blockIdx, t.flowId, postRet,
+                            round - 1U, blockIdx, start, postRet,
                             totalSentBytes, 0U, firstSendCycle, 0U, firstTickTarget, lastTickTarget);
                     }
                     return;
                 }
-                off += (batchSpan < rem ? batchSpan : rem);
             }
-
             if (round > cfg.warmupRounds) {
-                totalSentBytes += t.sliceBytes;
+                totalSentBytes += coalescedRoundBytes;
             }
-
-            if (isWindowBoundary && t.sendFlag != 0U) {
-                if (dataOpcode != UDMAOpcode::WRITE) {
-                    PrepareWqeBatchTemplate(batchUb, ring, t.route, UDMAOpcode::WRITE,
-                        TILEXR_UDMA_SQE_FLAG_ORDERED_COMPLETION, 1U);
-                }
-                const uint32_t flagRet = PublishWqeBatchAndRing(
-                    pipe, activeUdmaInfo, ring, batchUb,
-                    t.rmtFlagAddr, roundTokenLocAddr,
-                    0U, kFlagBlockBytes, kFlagBlockBytes, 1U, t.inflightW);
-                if (flagRet != TILEXR_UDMA_STATUS_SUCCESS) {
-                    if (isPrimarySender) {
-                        StoreStatusBlockMte3(pipe, statusUb, statusOut, kBenchErrPostFailed,
-                            round - 1U, blockIdx, t.flowId, flagRet,
-                            totalSentBytes, 0U, firstSendCycle, 0U, firstTickTarget, lastTickTarget);
+            if (isWindowBoundary && coalescedFlagCount > 0U) {
+                for (uint32_t start = 0U; start < coalescedFlagCount; start += kMaxBatchWqes) {
+                    const uint32_t cnt = (coalescedFlagCount - start) < kMaxBatchWqes
+                        ? (coalescedFlagCount - start) : kMaxBatchWqes;
+                    const uint32_t flagRet = CommitCoalescedBatchAndRing(
+                        pipe, activeUdmaInfo, ring0, flagBatchUb, start, cnt, coalescedInflightW,
+                        true, roundTokenLocAddr);
+                    if (flagRet != TILEXR_UDMA_STATUS_SUCCESS) {
+                        if (isPrimarySender) {
+                            StoreStatusBlockMte3(pipe, statusUb, statusOut, kBenchErrPostFailed,
+                                round - 1U, blockIdx, start, flagRet,
+                                totalSentBytes, 0U, firstSendCycle, 0U, firstTickTarget, lastTickTarget);
+                        }
+                        return;
                     }
-                    return;
                 }
-                if (dataOpcode != UDMAOpcode::WRITE && singleTaskTemplateCached) {
+            }
+        } else {
+            for (uint32_t ti = 0U; ti < taskCount; ++ti) {
+                LocalQpTask& t = tasks[ti];
+                SqRingState& ring = rings[t.ringIndex];
+                if (!singleTaskTemplateCached) {
                     PrepareWqeBatchTemplate(batchUb, ring, t.route, dataOpcode,
                         TILEXR_UDMA_SQE_FLAG_ORDERED_COMPLETION, t.batchK);
+                }
+
+                uint64_t off = 0U;
+                while (off < t.sliceBytes) {
+                    const uint64_t rem = t.sliceBytes - off;
+                    const uint64_t fullChunks = (rem + t.wqeChunkBytes - 1U) / t.wqeChunkBytes;
+                    const uint32_t curBatch = fullChunks < t.batchK
+                        ? static_cast<uint32_t>(fullChunks) : t.batchK;
+                    const uint64_t batchSpan = static_cast<uint64_t>(curBatch) * t.wqeChunkBytes;
+                    const uint32_t lastLen = (batchSpan <= rem)
+                        ? static_cast<uint32_t>(t.wqeChunkBytes)
+                        : static_cast<uint32_t>(rem - static_cast<uint64_t>(curBatch - 1U) * t.wqeChunkBytes);
+
+                    const uint32_t postRet = PublishWqeBatchAndRing(
+                        pipe, activeUdmaInfo, ring, batchUb,
+                        t.rmtDataAddr + off, t.locDataAddr + off,
+                        t.wqeChunkBytes, static_cast<uint32_t>(t.wqeChunkBytes),
+                        lastLen, curBatch, t.inflightW);
+                    if (postRet != TILEXR_UDMA_STATUS_SUCCESS) {
+                        if (isPrimarySender) {
+                            StoreStatusBlockMte3(pipe, statusUb, statusOut, kBenchErrPostFailed,
+                                round - 1U, blockIdx, t.flowId, postRet,
+                                totalSentBytes, 0U, firstSendCycle, 0U, firstTickTarget, lastTickTarget);
+                        }
+                        return;
+                    }
+                    off += (batchSpan < rem ? batchSpan : rem);
+                }
+
+                if (round > cfg.warmupRounds) {
+                    totalSentBytes += t.sliceBytes;
+                }
+
+                if (isWindowBoundary && t.sendFlag != 0U) {
+                    if (dataOpcode != UDMAOpcode::WRITE) {
+                        PrepareWqeBatchTemplate(batchUb, ring, t.route, UDMAOpcode::WRITE,
+                            TILEXR_UDMA_SQE_FLAG_ORDERED_COMPLETION, 1U);
+                    }
+                    const uint32_t flagRet = PublishWqeBatchAndRing(
+                        pipe, activeUdmaInfo, ring, batchUb,
+                        t.rmtFlagAddr, roundTokenLocAddr,
+                        0U, kFlagBlockBytes, kFlagBlockBytes, 1U, t.inflightW);
+                    if (flagRet != TILEXR_UDMA_STATUS_SUCCESS) {
+                        if (isPrimarySender) {
+                            StoreStatusBlockMte3(pipe, statusUb, statusOut, kBenchErrPostFailed,
+                                round - 1U, blockIdx, t.flowId, flagRet,
+                                totalSentBytes, 0U, firstSendCycle, 0U, firstTickTarget, lastTickTarget);
+                        }
+                        return;
+                    }
+                    if (dataOpcode != UDMAOpcode::WRITE && singleTaskTemplateCached) {
+                        PrepareWqeBatchTemplate(batchUb, ring, t.route, dataOpcode,
+                            TILEXR_UDMA_SQE_FLAG_ORDERED_COMPLETION, t.batchK);
+                    }
                 }
             }
         }

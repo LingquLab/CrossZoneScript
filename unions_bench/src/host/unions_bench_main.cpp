@@ -563,6 +563,9 @@ int main(int argc, char** argv)
         rtError_t launchRet = RT_ERROR_NONE;
 
         wallStartNs = SteadyClockNs();
+        if (rank == 0) {
+            std::cout << "TILEXR_UNIONS_KERNEL_START" << std::endl;
+        }
         if (!isUrma) {
             struct MemKernelArgs {
                 GM_ADDR commArgs;
@@ -683,24 +686,33 @@ int main(int argc, char** argv)
                 }
             }
 
-            // 计算窗口级 Goodput + 整段跨度权威稳态 Goodput（抗单窗口突发 catch-up 尖峰）
+            // 计算窗口级 Goodput + 整段跨度稳态 Goodput + ALIGNED_BURST 滑拍检测
             const double nsPerCycle = (cyclesPerSecond > 0U)
                 ? (1e9 / static_cast<double>(cyclesPerSecond)) : (1.0 / opts.assumedCyclesPerNs);
             std::vector<double> windowLatUs;
             std::vector<double> windowBwGBps;
             double spanGoodputGBps = 0.0;
+            uint32_t missedTicks = 0U;
             const double windowRecvBytes =
                 static_cast<double>(plan.totalRecvBytesPerRound) * static_cast<double>(plan.meta.windowRounds);
             const double windowSendBytes =
                 static_cast<double>(plan.totalSendBytesPerRound) * static_cast<double>(plan.meta.windowRounds);
 
-            if (!plan.recvFlows.empty() && measuredWindows >= 2U &&
-                plan.meta.pacingMode == kPacingContinuous) {
+            if (!plan.recvFlows.empty() && plan.meta.pacingMode == kPacingContinuous) {
+                const uint64_t tWarmupDone = statusHost[1].firstSendCycle;
                 const uint64_t tFirst = recordsHost[measuredWindows].recvDoneCycle;
                 const uint64_t tLast = recordsHost[measuredWindows * 2U - 1U].recvDoneCycle;
-                if (tLast > tFirst) {
+                if (tWarmupDone > 0U && tLast > tWarmupDone) {
+                    const double spanNs = static_cast<double>(tLast - tWarmupDone) * nsPerCycle;
+                    spanGoodputGBps = (windowRecvBytes * static_cast<double>(measuredWindows)) / spanNs;
+                } else if (measuredWindows >= 2U && tLast > tFirst) {
                     const double spanNs = static_cast<double>(tLast - tFirst) * nsPerCycle;
                     spanGoodputGBps = (windowRecvBytes * static_cast<double>(measuredWindows - 1U)) / spanNs;
+                }
+                if (tWarmupDone > 0U && tFirst > tWarmupDone) {
+                    const double dtNs = static_cast<double>(tFirst - tWarmupDone) * nsPerCycle;
+                    windowLatUs.push_back(dtNs / 1e3);
+                    windowBwGBps.push_back(windowRecvBytes / dtNs);
                 }
                 for (uint32_t w = 1U; w < measuredWindows; ++w) {
                     const uint64_t tPrev = recordsHost[measuredWindows + w - 1U].recvDoneCycle;
@@ -708,9 +720,27 @@ int main(int argc, char** argv)
                     if (tCur > tPrev) {
                         const double dtNs = static_cast<double>(tCur - tPrev) * nsPerCycle;
                         windowLatUs.push_back(dtNs / 1e3);
-                        windowBwGBps.push_back(windowRecvBytes / dtNs); // 十进制 GB/s = Bytes / ns
+                        windowBwGBps.push_back(windowRecvBytes / dtNs);
                     }
                 }
+            } else if (!plan.recvFlows.empty() && plan.meta.pacingMode == kPacingAlignedBurst) {
+                // 齐射模式：支持双工 All2All 与纯收端（K-to-1），并显式统计超过 0.9*periodNs 的滑拍轮次
+                const double slipThresholdNs = static_cast<double>(plan.meta.periodNs) * 0.9;
+                for (uint32_t w = 0U; w < measuredWindows; ++w) {
+                    const uint64_t recvStart = recordsHost[measuredWindows + w].sendStartCycle;
+                    const uint64_t sendStart = !plan.sendFlows.empty() ? recordsHost[w].sendStartCycle : 0U;
+                    const uint64_t tStart = (recvStart > 0U) ? recvStart : sendStart;
+                    const uint64_t tEnd = recordsHost[measuredWindows + w].recvDoneCycle;
+                    if (tStart > 0U && tEnd > tStart) {
+                        const double dtNs = static_cast<double>(tEnd - tStart) * nsPerCycle;
+                        if (slipThresholdNs > 0.0 && dtNs >= slipThresholdNs) {
+                            ++missedTicks;
+                        }
+                        windowLatUs.push_back(dtNs / 1e3);
+                        windowBwGBps.push_back(windowRecvBytes / dtNs);
+                    }
+                }
+                spanGoodputGBps = Percentile(windowBwGBps, 50.0);
             } else if (!plan.sendFlows.empty()) {
                 if (measuredWindows >= 2U && plan.meta.pacingMode == kPacingContinuous) {
                     const uint64_t tFirst = recordsHost[0U].sendIssueCycle;
@@ -731,16 +761,11 @@ int main(int argc, char** argv)
                 } else {
                     for (uint32_t w = 0U; w < measuredWindows; ++w) {
                         const uint64_t tStart = recordsHost[w].sendStartCycle;
-                        const uint64_t tEnd = (!plan.recvFlows.empty() &&
-                            recordsHost[measuredWindows + w].recvDoneCycle > tStart)
-                            ? recordsHost[measuredWindows + w].recvDoneCycle
-                            : recordsHost[w].sendIssueCycle;
+                        const uint64_t tEnd = recordsHost[w].sendIssueCycle;
                         if (tEnd > tStart) {
                             const double dtNs = static_cast<double>(tEnd - tStart) * nsPerCycle;
                             windowLatUs.push_back(dtNs / 1e3);
-                            const double bytes = !plan.recvFlows.empty() ? windowRecvBytes :
-                                static_cast<double>(plan.totalSendBytesPerRound);
-                            windowBwGBps.push_back(bytes / dtNs);
+                            windowBwGBps.push_back(static_cast<double>(plan.totalSendBytesPerRound) / dtNs);
                         }
                     }
                     spanGoodputGBps = Percentile(windowBwGBps, 50.0);
@@ -748,6 +773,11 @@ int main(int argc, char** argv)
             }
 
             const double wallElapsedMs = static_cast<double>(wallStopNs - wallStartNs) / 1e6;
+            const double totalBytesWall = (!plan.recvFlows.empty()
+                ? static_cast<double>(plan.totalRecvBytesPerRound)
+                : static_cast<double>(plan.totalSendBytesPerRound)) * static_cast<double>(totalRounds);
+            const double wallGoodputGBps = (wallStopNs > wallStartNs)
+                ? (totalBytesWall / static_cast<double>(wallStopNs - wallStartNs)) : 0.0;
             const double p50Us = Percentile(windowLatUs, 50.0);
             const double p99Us = Percentile(windowLatUs, 99.0);
             const double maxUs = Percentile(windowLatUs, 100.0);
@@ -785,6 +815,8 @@ int main(int argc, char** argv)
                  << "\"wall_start_ns\":" << wallStartNs << ","
                  << "\"wall_stop_ns\":" << wallStopNs << ","
                  << "\"wall_elapsed_ms\":" << wallElapsedMs << ","
+                 << "\"wall_goodput_GBps\":" << wallGoodputGBps << ","
+                 << "\"missed_ticks\":" << missedTicks << ","
                  << "\"clock_err_bound_ns\":" << clockErrorBoundNs << ","
                  << "\"data_verify_pass\":" << (dataVerifyPass ? "true" : "false")
                  << "}";
