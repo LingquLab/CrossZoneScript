@@ -13,7 +13,7 @@ import modelarts_workers as mw  # noqa: E402
 JOB = HERE / "ma_job_438bc214.txt"
 TAR_GZ = HERE / "d2_bundle" / "gsw_ideal.tar.gz"
 TRACE_PY = HERE / "d2_bundle" / "make_trace_m256.py"
-DST_DIR = Path(r"D:\ChenBohao\10-MegaMoe\01-Result\20261231_1650_gsw_ideal_L6_f1_m256n256_1d_w0_d3pg_profile")
+DST_DIR = Path(r"D:\ChenBohao\10-MegaMoe\01-Result\20261231_1700_gsw_ideal_L6_f1_m256n256_pipeswiglu_profile")
 
 
 def analyze_trace(path: Path):
@@ -114,6 +114,11 @@ elif [ -f /usr/local/Ascend/cann-9.2.2/set_env.sh ]; then
 fi
 
 cd "$WORK/gsw_ideal"
+echo "=== 1. CLEAN BUILD + GOLDEN + 30-ITER COLD/HOT BENCH (M256xN256 pipelined SwiGLU) ==="
+bash ./build.sh ./build_clean 256 256 >/dev/null
+./build_clean/gsw_ideal_host ./build_clean/gsw_ideal.o "$IDLE_NPU"
+
+echo "=== 2. TRACE BUILD + CAPTURE ==="
 python3 "$WORK/make_trace_m256.py"
 bash ./build.sh ./build_trace 256 256 >/dev/null
 ./build_trace/gsw_ideal_host ./build_trace/gsw_ideal.o "$IDLE_NPU"
@@ -137,7 +142,7 @@ for ln in out.splitlines():
 
 print("__MA_JSON__" + json.dumps({
     "rc": p.returncode,
-    "log": "\\n".join(clean_lines[-50:]),
+    "log": "\\n".join(clean_lines[-90:]),
     "err": (p.stderr or "")[-600:],
     "tr_gz_b64": tr,
 }))
