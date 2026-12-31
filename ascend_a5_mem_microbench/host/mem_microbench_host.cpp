@@ -5,6 +5,7 @@
 #include <acl/acl.h>
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -2368,6 +2369,103 @@ void run_step0pmu(BenchContext& ctx) {
     }
 }
 
+void run_step0audit(BenchContext& ctx) {
+    // Audit verification:
+    //   1) Cold write L2First vs L2Last vs NotAlloc (for soc_pmu + l2_cache + op_summary raw counters)
+    //   2) WBH (9) vs NORM_LV (1) and IDS (9) vs NORM_LV (1) on 32 MiB DDie0/DDie1 (for exact L2 PMU landing!)
+    //   3) Standalone aclrtCmoAsync prefetch latency & effective BW (32 / 64 / 96 / 128 MiB)
+    int idx = 0;
+    auto run_one = [&](const char* name, BenchArgs a) {
+        std::printf("#PMU_CASE,%d,%s\n", idx++, name);
+        std::fflush(stdout);
+        const auto ts = ctx.run_trials(a, 0, 1, false);
+        print_csv_row("Step0audit", name, a.dut_cores, name, a.cold_l2, ProbeKind::kNone, 0u, ts, 0.0);
+    };
+
+    // 1) Cold write L2First vs L2Last vs NotAlloc
+    struct CW { const char* name; uint32_t nc; uint32_t mib; StoreMode sm; };
+    const CW cws[] = {
+        {"cw32_32M_L2First",  32u,  32u, StoreMode::kNormalFirstVictim},
+        {"cw32_32M_L2Last",   32u,  32u, StoreMode::kNormalLastVictim},
+        {"cw32_32M_NotAlloc", 32u,  32u, StoreMode::kNotAllocClean},
+        {"cw32_192M_L2First", 32u, 192u, StoreMode::kNormalFirstVictim},
+        {"cw32_192M_L2Last",  32u, 192u, StoreMode::kNormalLastVictim},
+        {"cw16_96M_L2First",  16u,  96u, StoreMode::kNormalFirstVictim},
+        {"cw16_96M_L2Last",   16u,  96u, StoreMode::kNormalLastVictim},
+    };
+    for (const auto& c : cws) {
+        BenchArgs a = ctx.make_base_args(BenchCaseId::kStep0b_L2CapSweep);
+        a.placement_mode = static_cast<uint32_t>(PlacementMode::kSpreadSub0);
+        a.dut_cores = c.nc;
+        a.sub_mode = 1u;
+        a.same_addr = 1u;
+        a.store_mode = static_cast<uint32_t>(c.sm);
+        a.sweep_bytes = static_cast<uint64_t>(c.mib) * 1024ull * 1024ull;
+        a.cold_l2 = 1u;
+        run_one(c.name, a);
+    }
+
+    // 2) WBH (9) vs NORM_LV (1) and IDS (9) vs NORM_LV (1) on 32 MiB
+    struct WI { const char* name; uint32_t op; uint32_t m1; uint32_t cd; };
+    const WI wis[] = {
+        {"wbh1_NORM_LV_R_D0", 1u, 1u, 0u},
+        {"wbh1_NORM_LV_R_D1", 1u, 1u, 1u},
+        {"wbh9_WBH_LV_R_D0",  1u, 9u, 0u},
+        {"wbh9_WBH_LV_R_D1",  1u, 9u, 1u},
+        {"ids1_NORM_LV_R_D0", 2u, 1u, 0u},
+        {"ids1_NORM_LV_R_D1", 2u, 1u, 1u},
+        {"ids9_IDS_LV_R_D0",  2u, 9u, 0u},
+        {"ids9_IDS_LV_R_D1",  2u, 9u, 1u},
+    };
+    for (const auto& w : wis) {
+        BenchArgs a = ctx.make_base_args(BenchCaseId::kStep0c_L2CapReadback);
+        a.placement_mode = static_cast<uint32_t>(PlacementMode::kSpreadSub0);
+        a.sub_mode = 22u;
+        a.dut_cores = 16u;
+        a.delay_us = w.op | (w.m1 << 4u) | (w.cd << 8u);
+        a.sweep_bytes = 32ull * 1024ull * 1024ull;
+        a.cold_l2 = 1u;
+        run_one(w.name, a);
+    }
+
+    // 3) Standalone aclrtCmoAsync prefetch latency (host wall time, 5 trials median)
+    using clk = std::chrono::steady_clock;
+    auto measure_sync_us = [&]() -> double {
+        std::vector<double> v;
+        for (int i = 0; i < 7; ++i) {
+            auto t0 = clk::now();
+            CHECK_ACL(aclrtSynchronizeStream(ctx.stream));
+            auto t1 = clk::now();
+            if (i >= 2) v.push_back(std::chrono::duration<double, std::micro>(t1 - t0).count());
+        }
+        return percentile(v, 0.50);
+    };
+    const double sync_base = measure_sync_us();
+    std::printf("#CMO_TIME,empty_sync_us=%.2f\n", sync_base);
+    for (uint32_t mib : {32u, 64u, 96u, 128u}) {
+        const size_t sz = static_cast<size_t>(mib) * 1024ull * 1024ull;
+        std::vector<double> v;
+        for (int i = 0; i < 6; ++i) {
+            ctx.flush_l2();
+            auto t0 = clk::now();
+            const aclError rc = aclrtCmoAsync(ctx.d_int_b, sz, ACL_RT_CMO_TYPE_PREFETCH, ctx.stream);
+            CHECK_ACL(aclrtSynchronizeStream(ctx.stream));
+            auto t1 = clk::now();
+            if (rc != ACL_SUCCESS) {
+                std::printf("#CMO_TIME,%uMiB,ERR=%d\n", mib, static_cast<int>(rc));
+                break;
+            }
+            if (i >= 1) v.push_back(std::chrono::duration<double, std::micro>(t1 - t0).count());
+        }
+        if (!v.empty()) {
+            const double p50 = percentile(v, 0.50);
+            const double bw = (p50 > 0.0) ? (static_cast<double>(sz) / (p50 * 1e3)) : 0.0;
+            std::printf("#CMO_TIME,%uMiB,p50_us=%.2f,bw_gbps=%.1f\n", mib, p50, bw);
+        }
+        std::fflush(stdout);
+    }
+}
+
 void run_step1(BenchContext& ctx, int trials) {
     const uint32_t n_list[] = {1u, 2u, 4u, 8u, 12u, 16u, 22u, 32u};
     const uint32_t same_list[] = {1u, 0u};
@@ -3069,6 +3167,7 @@ int main(int argc, char** argv) {
     if (step == "0e")                  run_step0e(ctx, trials);
     if (step == "0w1")                 run_step0w1(ctx, trials);
     if (step == "0pmu")                run_step0pmu(ctx);
+    if (step == "0audit")              run_step0audit(ctx);
     if (step == "all" || step == "1")  run_step1(ctx, trials);
     if (step == "all" || step == "2")  run_step2(ctx, trials);
     if (step == "all" || step == "3")  run_step3(ctx, trials);
