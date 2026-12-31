@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Stop 359c T3 orchestrator cleanly, release NPUs immediately, and collect current progress."""
+"""Stop 359c T3 orchestrator cleanly (without self-kill), release NPUs, and collect current progress."""
 
 import json
 import shlex
@@ -19,38 +19,52 @@ RUN_DIR = "/mnt/sfsturbo/tilexr/workspaces/admin/runs/20261231_t3_t9_359c"
 def main():
     key_path = mw.find_private_key(KEY_PAIR)
     ssh_bin = mw.find_openssh_tool("ssh") or "ssh"
-    remote_sh = f"""
-set +e
-RUN_DIR={shlex.quote(RUN_DIR)}
-PID=""
-if [ -f "$RUN_DIR/orchestrator.pid" ]; then
-  PID=$(cat "$RUN_DIR/orchestrator.pid" 2>/dev/null || true)
-fi
-if [ -n "$PID" ] && kill -0 "$PID" 2>/dev/null; then
-  kill -TERM "$PID" 2>/dev/null || true
-fi
-pkill -f "resume_t3_t9_orchestrator.py" 2>/dev/null || true
-pkill -f "rank_worker.py" 2>/dev/null || true
-pkill -f "tilexr_combine_ht_test" 2>/dev/null || true
-pkill -f "msprof.*tilexr_combine_ht_test" 2>/dev/null || true
-sleep 2
-if [ -n "$PID" ] && kill -0 "$PID" 2>/dev/null; then
-  kill -9 "$PID" 2>/dev/null || true
-fi
-pkill -9 -f "tilexr_combine_ht_test" 2>/dev/null || true
-sleep 1
-python3 - <<'PY'
-import json, os, re, subprocess
+    remote_py = f"""
+import json, os, re, signal, subprocess, time
 from pathlib import Path
+
 rd = Path({RUN_DIR!r})
-pid = (rd / "orchestrator.pid").read_text().strip() if (rd / "orchestrator.pid").is_file() else ""
+my_pid = os.getpid()
+ppid = os.getppid()
+targets = ("resume_t3_t9_orchestrator.py", "rank_worker.py", "tilexr_combine_ht_test")
+
+def find_pids():
+    ps = subprocess.run(["ps", "-eo", "pid,args"], capture_output=True, text=True).stdout
+    found = []
+    for ln in ps.splitlines()[1:]:
+        sp = ln.strip().split(None, 1)
+        if len(sp) != 2 or not sp[0].isdigit():
+            continue
+        pid = int(sp[0])
+        if pid in (my_pid, ppid):
+            continue
+        cmd = sp[1]
+        if any(t in cmd for t in targets) and "python3 -c" not in cmd:
+            found.append(pid)
+    return found
+
+killed = []
+for sig in (signal.SIGTERM, signal.SIGKILL):
+    pids = find_pids()
+    if not pids:
+        break
+    for p in pids:
+        try:
+            os.kill(p, sig)
+            killed.append((p, int(sig)))
+        except OSError:
+            pass
+    time.sleep(2)
+
+pid_str = (rd / "orchestrator.pid").read_text().strip() if (rd / "orchestrator.pid").is_file() else ""
 alive = False
-if pid.isdigit():
+if pid_str.isdigit():
     try:
-        os.kill(int(pid), 0)
+        os.kill(int(pid_str), 0)
         alive = True
     except OSError:
         alive = False
+
 state = json.loads((rd / "state.json").read_text()) if (rd / "state.json").is_file() else {{}}
 results = []
 if (rd / "results.jsonl").is_file():
@@ -62,26 +76,33 @@ if (rd / "results.jsonl").is_file():
                 o["kernel_us"]["median"], o["kernel_us"]["max"],
                 o["acl_us"]["median"], o["acl_us"]["max"], o["elapsed_sec"],
             ])
+failures = []
+if (rd / "failures.jsonl").is_file():
+    for ln in (rd / "failures.jsonl").read_text().splitlines():
+        if ln.strip():
+            failures.append(json.loads(ln))
 npu_pids = set()
 for d in range(8):
     r = subprocess.run(["npu-smi", "info", "-t", "proc-mem", "-i", str(d)], capture_output=True, text=True)
     for p in re.findall(r"Process id\\s*:\\s*(\\d+)", r.stdout):
         npu_pids.add(p)
+
 print(json.dumps({{
     "stopped": not alive,
-    "pid": pid,
+    "pid": pid_str,
+    "killed": killed,
     "npu_active_pids": len(npu_pids),
     "state": state,
     "results_count": len(results),
     "results": results,
+    "failures": failures,
 }}, ensure_ascii=False, separators=(",", ":")))
-PY
 """
     cmd = [
         ssh_bin, "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=no",
         "-o", "UserKnownHostsFile=/dev/null", "-o", "ConnectTimeout=15", "-o", "LogLevel=ERROR",
         "-i", str(key_path), "-p", str(ENTRY["port"]), f"{ENTRY['user']}@{ENTRY['host']}",
-        f"bash -lc {shlex.quote(remote_sh)}",
+        f"python3 -c {shlex.quote(remote_py)}",
     ]
     r = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
     lines = [ln for ln in r.stdout.splitlines() if ln.strip().startswith("{")]
