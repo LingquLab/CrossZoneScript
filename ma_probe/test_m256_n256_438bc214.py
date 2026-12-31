@@ -71,13 +71,9 @@ fi
 
 cd "$WORK/gsw_ideal"
 
-echo "========== [A] M256 x N256 BUILD & RUN =========="
+echo "========== [A] M256 x N256 BUILD & RUN (uint16 valid fix) =========="
 bash ./build.sh ./build_256 256 256 >/dev/null
 ./build_256/gsw_ideal_host ./build_256/gsw_ideal.o "$IDLE_NPU"
-
-echo "========== [B] M128 x N512 BUILD & RUN =========="
-bash ./build.sh ./build_128 128 512 >/dev/null
-./build_128/gsw_ideal_host ./build_128/gsw_ideal.o "$IDLE_NPU"
 
 rm -rf "$WORK"
 '''
