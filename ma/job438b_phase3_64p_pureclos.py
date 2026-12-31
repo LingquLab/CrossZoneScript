@@ -271,18 +271,69 @@ candidates = [
     {"chassis": 15, "workers": [5, 6, 1, 2, 0, 4, 7, 3], "server_index": [120, 121, 122, 123, 124, 125, 126, 127]},
 ]
 
+def inspect_busy(idx, occ_val):
+    try:
+        p = run_on_worker(idx, "timeout 8 npu-smi info", timeout=20)
+    except subprocess.TimeoutExpired:
+        return {"occ": occ_val, "err": "npu_smi_timeout"}
+    if p.returncode != 0 or occ_val < 0:
+        return {"occ": occ_val, "rc": p.returncode, "stderr": (p.stderr or "")[:120].strip()}
+    pids = []
+    in_proc = False
+    for raw in p.stdout.splitlines():
+        s = raw.strip()
+        if "Process id" in s:
+            in_proc = True
+            continue
+        if in_proc and s.startswith("|") and "No running processes" not in s and not s.startswith("|=") and not s.startswith("+"):
+            toks = [t.strip() for t in s.strip("|").split("|")]
+            if len(toks) >= 3 and re.search(r"\d", toks[0]) and toks[1].isdigit():
+                if toks[1] not in pids:
+                    pids.append(toks[1])
+    if not pids:
+        return {"occ": occ_val, "pids": []}
+    ps_cmd = "ps -p " + ",".join(pids[:16]) + " -o pid=,ppid=,user=,etime=,comm=,args="
+    pp = run_on_worker(idx, ps_cmd, timeout=20)
+    procs = []
+    for ln in (pp.stdout or "").splitlines()[:8]:
+        parts = ln.strip().split(None, 5)
+        if len(parts) >= 6:
+            procs.append({"pid": parts[0], "ppid": parts[1], "user": parts[2], "etime": parts[3], "comm": parts[4], "cmd": parts[5][:140]})
+        elif ln.strip():
+            procs.append({"raw": ln.strip()[:140]})
+    return {"occ": occ_val, "procs": procs}
+
 selected = None
 occ_all = {}
-for cand in candidates:
-    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
-        checks = dict(ex.map(check_occ, cand["workers"]))
-    occ_all["chassis_" + str(cand["chassis"])] = {"worker-" + str(k): v for k, v in checks.items()}
-    if all(v == 0 for v in checks.values()):
-        selected = cand
+last_checks = {}
+for attempt in range(4):
+    if attempt > 0:
+        time.sleep(10.0)
+    occ_all = {}
+    last_checks = {}
+    for cand in candidates:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
+            checks = dict(ex.map(check_occ, cand["workers"]))
+        last_checks.update(checks)
+        occ_all["chassis_" + str(cand["chassis"])] = {"worker-" + str(k): v for k, v in checks.items()}
+        if all(v == 0 for v in checks.values()):
+            selected = cand
+            break
+    if selected is not None:
         break
 
 if selected is None:
-    print("__MA_JSON__" + json.dumps({"ok": False, "stage": "select_cabinet", "error": "no_idle_cabinet", "occupancy": occ_all}, ensure_ascii=False))
+    busy_idxs = [(idx, v) for idx, v in sorted(last_checks.items()) if v != 0]
+    busy_details = {}
+    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
+        futs = {ex.submit(inspect_busy, idx, v): idx for idx, v in busy_idxs}
+        for fut in concurrent.futures.as_completed(futs):
+            idx = futs[fut]
+            try:
+                busy_details["worker-" + str(idx)] = fut.result()
+            except Exception as exc:
+                busy_details["worker-" + str(idx)] = {"err": type(exc).__name__ + ": " + str(exc)[:100]}
+    print("__MA_JSON__" + json.dumps({"ok": False, "stage": "select_cabinet", "error": "no_idle_cabinet", "occupancy": occ_all, "busy_details": busy_details}, ensure_ascii=False))
     raise SystemExit(0)
 
 wlist = selected["workers"]
@@ -659,6 +710,7 @@ def main() -> int:
             "summary_path": res.get("summary_path"),
             "budget_exceeded": res.get("budget_exceeded"),
             "occupancy": res.get("occupancy"),
+            "busy_details": res.get("busy_details"),
             "build": res.get("build"),
             "cases": [
                 {
