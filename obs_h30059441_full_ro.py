@@ -102,32 +102,53 @@ try:
 except Exception as exc:
     out["notes"].append(f"top_l1:{type(exc).__name__}")
 
-entries = []
-api_calls = 0
-if cli is not None:
-    out["method"] = "obs_listObjects"
+def _paginate_list(cli_obj, bucket_name, pfx, notes):
+    rows = []
+    calls = 0
+    trunc = False
     marker = None
     while True:
-        api_calls += 1
-        resp = cli.listObjects(bucketName=bucket, prefix=prefix, marker=marker, max_keys=1000)
-        if getattr(resp, "status", 0) >= 300:
-            out["notes"].append(f"status={getattr(resp, 'status', None)} code={getattr(resp, 'errorCode', None)}")
-            out["method"] = None
-            break
+        calls += 1
+        kw = {"prefix": pfx, "max_keys": 1000}
+        if marker is not None:
+            kw["marker"] = marker
+        try:
+            resp = cli_obj.listObjects(bucket_name, **kw)
+        except TypeError as exc:
+            try:
+                sig = str(inspect.signature(cli_obj.listObjects))[:120]
+            except Exception:
+                sig = "?"
+            notes.append(f"listObjects_kw_err:{exc}|sig={sig}")
+            try:
+                resp = cli_obj.listObjects(bucket_name, pfx, marker, 1000) if marker is not None else cli_obj.listObjects(bucket_name, pfx, None, 1000)
+            except Exception as exc2:
+                notes.append(f"listObjects_err:{type(exc2).__name__}:{str(exc2)[:140]}")
+                return [], calls, False, False
+        except Exception as exc:
+            notes.append(f"listObjects_err:{type(exc).__name__}:{str(exc)[:140]}")
+            return [], calls, False, False
+        st_code = getattr(resp, "status", 0) or 0
+        if st_code >= 300:
+            notes.append(f"status={st_code} code={getattr(resp, 'errorCode', None)}")
+            return [], calls, False, False
         body = getattr(resp, "body", None)
+        if body is None:
+            notes.append(f"body_none:{type(resp).__name__}")
+            return [], calls, False, False
         contents = getattr(body, "contents", None) or []
         for obj in contents:
             k = str(getattr(obj, "key", ""))
             if not k or k.endswith("/"):
                 continue
-            rel = k[len(prefix):] if k.startswith(prefix) else k
+            rel = k[len(pfx):] if k.startswith(pfx) else k
             sz = int(getattr(obj, "size", 0) or 0)
             mt = str(getattr(obj, "lastModified", "") or "")
-            entries.append((rel, sz, mt))
-            if len(entries) >= 500000:
-                out["truncated"] = True
+            rows.append((rel, sz, mt))
+            if len(rows) >= 500000:
+                trunc = True
                 break
-        if out["truncated"] or not getattr(body, "is_truncated", False):
+        if trunc or not getattr(body, "is_truncated", False):
             break
         nxt = getattr(body, "next_marker", None)
         if not nxt and contents:
@@ -135,89 +156,64 @@ if cli is not None:
         if not nxt or nxt == marker:
             break
         marker = nxt
-else:
-    # Check mox.file._obs_file_system or _file_systems or walk with NO per-file stat limit, inspecting fio attr names ONLY (safe!)
-    out["fio_obs_attrs"] = [a for a in dir(_fio) if any(k in a.lower() for k in ("obs", "fs", "client", "handler", "impl", "sys"))][:40]
-    # Also try walking per top_l1 subdir via mox.file.list_directory(..., recursive=False) + get_size fallback via _file_io
-    try:
-        from moxing.framework.file.src.obs.obs_utils import _get_obs_client as _gc  # noqa
-    except Exception:
-        pass
-    # Try moxing internal _file_io.obs_client through sys.modules safely
+    return rows, calls, trunc, True
+
+entries = []
+api_calls = 0
+if cli is not None:
+    entries, api_calls, trunc_flag, ok_flag = _paginate_list(cli, bucket, prefix, out["notes"])
+    if ok_flag:
+        out["method"] = "obs_listObjects"
+        out["truncated"] = trunc_flag
+if out["method"] is None:
+    # Check moxing internal modules for ObsClient
     for mname, mod in list(sys.modules.items()):
         if "moxing" in mname and "file" in mname and mod is not None:
             for attr in ("_obs_client", "obs_client", "_client", "_get_obs_client"):
                 v = getattr(mod, attr, None)
-                if hasattr(v, "listObjects"):
-                    cli = v
-                    out["found_via"] = f"{mname}.{attr}"
-                    break
-                if callable(v) and attr == "_get_obs_client":
+                cand = v if hasattr(v, "listObjects") else None
+                if cand is None and callable(v) and attr == "_get_obs_client":
                     try:
-                        cand = v()
-                        if hasattr(cand, "listObjects"):
-                            cli = cand
-                            out["found_via"] = f"{mname}.{attr}()"
-                            break
+                        c2 = v()
+                        if hasattr(c2, "listObjects"):
+                            cand = c2
                     except Exception:
                         pass
-            if cli is not None:
+                if cand is not None and cand is not cli:
+                    entries, api_calls, trunc_flag, ok_flag = _paginate_list(cand, bucket, prefix, out["notes"])
+                    if ok_flag:
+                        out["found_via"] = f"{mname}.{attr}"
+                        out["method"] = "obs_listObjects_mod"
+                        out["truncated"] = trunc_flag
+                        break
+            if out["method"] is not None:
                 break
-    if cli is None:
-        # Check obs.ObsClient directly using moxing's internal handler (never print values!)
-        obs_mods = sorted(mname for mname in sys.modules if "moxing" in mname and ("obs" in mname or "file_io" in mname))
-        out["mox_obs_mods"] = obs_mods[:25]
-        # Try fast mox.file.list_directory(recursive=True) per L1 entry (no stat! gives exact file counts, then inspect L2!)
-        l1_summary = []
-        for nm in top_l1:
-            sub_uri = BUCKET_URI + nm
-            is_dir = mox.file.is_directory(sub_uri)
-            if is_dir:
-                try:
-                    sub_l2 = sorted(mox.file.list_directory(sub_uri, recursive=False))
-                except Exception as exc:
-                    sub_l2 = [f"ERR:{type(exc).__name__}"]
-                l1_summary.append({"name": nm, "is_dir": True, "l2_count": len(sub_l2), "l2_names": sub_l2[:80]})
-            else:
-                try:
-                    sz = mox.file.get_size(sub_uri)
-                except Exception:
-                    sz = -1
-                l1_summary.append({"name": nm, "is_dir": False, "size": sz})
-        out["method"] = "mox_l1_l2_dirs"
-        out["l1_dirs"] = l1_summary
-    else:
-        out["method"] = "obs_listObjects_mod"
-        marker = None
-        while True:
-            api_calls += 1
-            resp = cli.listObjects(bucketName=bucket, prefix=prefix, marker=marker, max_keys=1000)
-            if getattr(resp, "status", 0) >= 300:
-                out["notes"].append(f"status={getattr(resp, 'status', None)} code={getattr(resp, 'errorCode', None)}")
-                out["method"] = None
+if out["method"] is None:
+    # Guaranteed fallback: mox.file.walk across top_l1 with high cap (no 20K stop) + time budget
+    import time as _t, datetime as _dt
+    out["method"] = "moxing_walk_full"
+    deadline = _t.monotonic() + 200.0
+    for root, dirs, files in mox.file.walk(BUCKET_URI):
+        r_clean = root.rstrip("/") + "/"
+        base_rel = r_clean[len(BUCKET_URI):] if r_clean.startswith(BUCKET_URI) else ""
+        for fn in files:
+            rel = base_rel + fn
+            full = r_clean + fn
+            try:
+                st = mox.file.stat(full)
+                sz = int(getattr(st, "length", 0) or 0)
+                mt_ts = getattr(st, "mtime_nsec", None)
+                mt = _dt.datetime.fromtimestamp(mt_ts / 1e9).strftime("%Y-%m-%d %H:%M:%S") if mt_ts else ""
+            except Exception:
+                sz, mt = 0, ""
+            entries.append((rel, sz, mt))
+            if len(entries) >= 500000 or _t.monotonic() > deadline:
+                out["truncated"] = True
                 break
-            body = getattr(resp, "body", None)
-            contents = getattr(body, "contents", None) or []
-            for obj in contents:
-                k = str(getattr(obj, "key", ""))
-                if not k or k.endswith("/"):
-                    continue
-                rel = k[len(prefix):] if k.startswith(prefix) else k
-                sz = int(getattr(obj, "size", 0) or 0)
-                mt = str(getattr(obj, "lastModified", "") or "")
-                entries.append((rel, sz, mt))
-                if len(entries) >= 500000:
-                    out["truncated"] = True
-                    break
-            if out["truncated"] or not getattr(body, "is_truncated", False):
-                break
-            nxt = getattr(body, "next_marker", None)
-            if not nxt and contents:
-                nxt = getattr(contents[-1], "key", None)
-            if not nxt or nxt == marker:
-                break
-            marker = nxt
+        if out["truncated"]:
+            break
 
+out["notes"] = out["notes"][:15]
 out["api_calls"] = api_calls
 if entries:
     tot_files = len(entries)
@@ -286,7 +282,7 @@ def main() -> int:
     ]
     r = subprocess.run(
         [ssh_bin, *opts, f"{args['peer_user']}@{args['entry_host']}", f"{args['python_bin']} -B - {shlex.quote(args['obs_uri'])}"],
-        input=REMOTE_FULL.encode("utf-8"), capture_output=True, timeout=300, creationflags=NO_WIN,
+        input=REMOTE_FULL.encode("utf-8"), capture_output=True, timeout=270, creationflags=NO_WIN,
     )
     so = r.stdout.decode("utf-8", "replace").replace("\r", "")
     if "BOBS2\n" in so and "\nEOBS2" in so:
