@@ -2009,6 +2009,305 @@ void run_step0e(BenchContext& ctx, int trials) {
     run_aic_mask("Step0e_WholeChip",       "e_aic32_all",       0xFFFFFFFFu,  "AIC32_All");
 }
 
+void run_step0w1(BenchContext& ctx, int trials) {
+    // =========================================================================
+    // Module A (Item 1): NORMAL_PERSISTENT (2) way watermark + Hidden 4-bit L2 modes
+    // =========================================================================
+    // A1: Persistent watermark on DDie 0 (16 AIV, 32 KiB chunks)
+    {
+        const uint32_t pmibs[] = {8u, 16u, 24u, 32u, 48u, 64u};
+        struct PCfg { const char* tag; uint32_t m1; uint32_t m2; uint32_t m3; };
+        const PCfg pcfgs[] = {
+            {"Pers2_FlushFV", 2u, 0u, 1u},
+            {"Pers2_FlushLV", 2u, 1u, 1u},
+            {"CtrlLV_FlushFV",1u, 0u, 1u},
+            {"L2Hit_NoFlush", 1u, 15u,1u},
+            {"HBM_Floor",     1u, 15u,6u},
+        };
+        for (uint32_t mib : pmibs) {
+            for (const auto& pc : pcfgs) {
+                BenchArgs a = ctx.make_base_args(BenchCaseId::kStep0c_L2CapReadback);
+                a.placement_mode = static_cast<uint32_t>(PlacementMode::kSpreadSub0);
+                a.sub_mode = 22u;
+                a.dut_cores = 16u;
+                a.delay_us = 0u | (pc.m1 << 4u) | (pc.m2 << 8u) | (pc.m3 << 12u);
+                a.sweep_bytes = static_cast<uint64_t>(mib) * 1024ull * 1024ull;
+                a.cold_l2 = 1u;
+                const auto ts = ctx.run_trials(a, 1, trials, false);
+                print_csv_row("Step0w1_Pers", std::string(pc.tag) + "_" + std::to_string(mib) + "M",
+                              16u, pc.tag, 1u, ProbeKind::kNone, 0u, ts, 0.0);
+            }
+        }
+    }
+
+    // A2: Hidden Write-Back-Home (WBH 8/9/10) vs NORMAL_LV (1) vs WT_SHARE (12) on 32 MiB
+    {
+        struct WbhCfg { const char* name; uint32_t st_raw; };
+        const WbhCfg cfgs[] = {
+            {"st1_NORM_LV", 1u},
+            {"st8_WBH_FV",  8u},
+            {"st9_WBH_LV",  9u},
+            {"st12_WTS_FV", 12u},
+        };
+        for (const auto& wc : cfgs) {
+            for (uint32_t cd : {0u, 1u}) {
+                BenchArgs a = ctx.make_base_args(BenchCaseId::kStep0c_L2CapReadback);
+                a.placement_mode = static_cast<uint32_t>(PlacementMode::kSpreadSub0);
+                a.sub_mode = 22u;
+                a.dut_cores = 16u;
+                a.delay_us = 1u | (wc.st_raw << 4u) | (cd << 8u);
+                a.sweep_bytes = 32ull * 1024ull * 1024ull;
+                a.cold_l2 = 1u;
+                const auto ts = ctx.run_trials(a, 1, trials, false);
+                print_csv_row("Step0w1_WBH", std::string(wc.name) + (cd ? "_R_DDie1" : "_R_DDie0"),
+                              16u, cd ? "DDie0W->DDie1R" : "DDie0W->DDie0R", 1u, ProbeKind::kNone, 0u, ts, 0.0);
+            }
+        }
+    }
+
+    // A3: Hidden Inter-Domain-Share (IDS 8/9) & EXCLUSIVE (12/13) read vs NORMAL_LV (1) on 32 MiB
+    {
+        struct IdsCfg { const char* name; uint32_t ld_raw; };
+        const IdsCfg cfgs[] = {
+            {"ld1_NORM_LV",  1u},
+            {"ld8_IDS_FV",   8u},
+            {"ld9_IDS_LV",   9u},
+            {"ld12_EXCL_FV", 12u},
+            {"ld13_EXCL_LV", 13u},
+        };
+        for (const auto& ic : cfgs) {
+            for (uint32_t cd : {0u, 1u}) {
+                BenchArgs a = ctx.make_base_args(BenchCaseId::kStep0c_L2CapReadback);
+                a.placement_mode = static_cast<uint32_t>(PlacementMode::kSpreadSub0);
+                a.sub_mode = 22u;
+                a.dut_cores = 16u;
+                a.delay_us = 2u | (ic.ld_raw << 4u) | (cd << 8u);
+                a.sweep_bytes = 32ull * 1024ull * 1024ull;
+                a.cold_l2 = 1u;
+                const auto ts = ctx.run_trials(a, 1, trials, false);
+                print_csv_row("Step0w1_IDS", std::string(ic.name) + (cd ? "_R_DDie1" : "_R_DDie0"),
+                              16u, cd ? "DDie0R->DDie1R" : "DDie0R->DDie0R", 1u, ProbeKind::kNone, 0u, ts, 0.0);
+            }
+        }
+    }
+
+    // A4: Overwriting existing 32 MiB dirty L2: NORMAL_LV (1) vs NOTALLOC_CI (4) vs PW (5) vs PI (6) vs WTS (12)
+    {
+        struct OvCfg { const char* name; uint32_t st_raw; };
+        const OvCfg cfgs[] = {
+            {"ov1_NORM_LV",    1u},
+            {"ov4_NOTALLOC_CI",4u},
+            {"ov5_NOTALLOC_PW",5u},
+            {"ov6_NOTALLOC_PI",6u},
+            {"ov12_WTS_FV",    12u},
+        };
+        for (const auto& oc : cfgs) {
+            BenchArgs a = ctx.make_base_args(BenchCaseId::kStep0c_L2CapReadback);
+            a.placement_mode = static_cast<uint32_t>(PlacementMode::kSpreadSub0);
+            a.sub_mode = 22u;
+            a.dut_cores = 16u;
+            a.delay_us = 3u | (oc.st_raw << 4u);
+            a.sweep_bytes = 32ull * 1024ull * 1024ull;
+            a.cold_l2 = 1u;
+            const auto ts = ctx.run_trials(a, 1, trials, false);
+            print_csv_row("Step0w1_OverW", oc.name, 16u, "Dirty32M_Overwrite", 1u, ProbeKind::kNone, 0u, ts, 0.0);
+        }
+    }
+
+    // =========================================================================
+    // Module B (Item 3): 950DT CMO Preload (aclrtCmoAsync + ACL_RT_CMO_TYPE_PREFETCH)
+    // =========================================================================
+    {
+        auto run_cmo_case = [&](const char* grp, const std::string& name, bool do_cmo,
+                                uint32_t op, uint32_t die_sel, uint32_t raw_ld, uint32_t passes,
+                                uint32_t mib, const char* tag) {
+            const uint64_t sz = static_cast<uint64_t>(mib) * 1024ull * 1024ull;
+            BenchArgs a = ctx.make_base_args(BenchCaseId::kStep0c_L2CapReadback);
+            a.placement_mode = static_cast<uint32_t>(PlacementMode::kSpreadSub0);
+            a.sub_mode = 23u;
+            a.dut_cores = (op == 1u) ? 16u : ((die_sel == 2u) ? 32u : 16u);
+            a.delay_us = (op & 0xFu) | ((die_sel & 0xFu) << 4u) | ((raw_ld & 0xFu) << 8u) | ((passes & 0xFu) << 12u);
+            a.sweep_bytes = sz;
+            a.cold_l2 = 0u;  // manual flush + optional CMO before each trial!
+
+            std::vector<WorkerOutSlot> h_aiv(kMaxAIVCores);
+            BenchSyncCtrl zero_ctrl{};
+            std::vector<double> wall_us, skew_us, bw_gbps, aux_a, aux_b;
+            uint64_t bytes_tot = 0ull;
+            for (int r = 0; r < 1 + trials; ++r) {
+                ctx.flush_l2();
+                if (do_cmo) {
+                    const aclError crc = aclrtCmoAsync(ctx.d_int_b, static_cast<size_t>(sz), ACL_RT_CMO_TYPE_PREFETCH, ctx.stream);
+                    if (crc != ACL_SUCCESS) {
+                        std::printf("#CMO_ERR,%s,rc=%d\n", name.c_str(), static_cast<int>(crc));
+                        std::fflush(stdout);
+                        return;
+                    }
+                    CHECK_ACL(aclrtSynchronizeStream(ctx.stream));
+                }
+                CHECK_ACL(aclrtMemcpy(ctx.d_ctrl, sizeof(BenchSyncCtrl), &zero_ctrl, sizeof(BenchSyncCtrl), ACL_MEMCPY_HOST_TO_DEVICE));
+                CHECK_ACL(aclrtMemset(ctx.d_aiv_out, kMaxAIVCores * sizeof(WorkerOutSlot), 0, kMaxAIVCores * sizeof(WorkerOutSlot)));
+                CHECK_ACL(aclrtMemcpy(ctx.d_args, sizeof(BenchArgs), &a, sizeof(BenchArgs), ACL_MEMCPY_HOST_TO_DEVICE));
+                struct { void* p; } kargs{ctx.d_args};
+                CHECK_ACL(aclrtLaunchKernelWithHostArgs(ctx.fn_bench, kMaxAICores, ctx.stream, nullptr, &kargs, sizeof(kargs), nullptr, 0));
+                CHECK_ACL(aclrtSynchronizeStream(ctx.stream));
+                if (r == 0) continue;
+                CHECK_ACL(aclrtMemcpy(h_aiv.data(), kMaxAIVCores * sizeof(WorkerOutSlot), ctx.d_aiv_out, kMaxAIVCores * sizeof(WorkerOutSlot), ACL_MEMCPY_DEVICE_TO_HOST));
+                uint64_t min_d = ~0ull, max_d = 0ull, s_b = 0ull, max_a = 0ull, max_b = 0ull;
+                for (const auto& s : h_aiv) {
+                    if (s.role != 1u) continue;
+                    if (s.dur_cycles < min_d) min_d = s.dur_cycles;
+                    if (s.dur_cycles > max_d) max_d = s.dur_cycles;
+                    s_b += s.bytes_moved;
+                    if (s.aux_cycles_a > max_a) max_a = s.aux_cycles_a;
+                    if (s.aux_cycles_b > max_b) max_b = s.aux_cycles_b;
+                }
+                const double w = static_cast<double>(max_d) / kCyclesPerUs;
+                wall_us.push_back(w);
+                skew_us.push_back(static_cast<double>(max_d - min_d) / kCyclesPerUs);
+                bw_gbps.push_back(w > 0.0 ? (static_cast<double>(s_b) / (w * 1e3)) : 0.0);
+                aux_a.push_back(static_cast<double>(max_a) / kCyclesPerUs);
+                aux_b.push_back(static_cast<double>(max_b) / kCyclesPerUs);
+                bytes_tot = s_b;
+            }
+            TrialStats ts;
+            ts.dut_p50_us = percentile(wall_us, 0.50);
+            ts.dut_p95_us = percentile(wall_us, 0.95);
+            ts.dut_max_us = percentile(wall_us, 1.00);
+            ts.core_skew_us = percentile(skew_us, 0.50);
+            ts.dut_bw_gbps = percentile(bw_gbps, 0.50);
+            ts.aux_a_p50 = percentile(aux_a, 0.50);
+            ts.aux_b_p50 = percentile(aux_b, 0.50);
+            ts.dut_bytes_total = bytes_tot;
+            print_csv_row(grp, name, a.dut_cores, tag, 1u, ProbeKind::kNone, (op == 1u) ? 16u : 0u, ts, 0.0);
+        };
+
+        // B1: Where does CMO preload land? (32 MiB -> DDie0 16c vs DDie1 16c vs Both 32c)
+        run_cmo_case("Step0w1_CMO", "cmo32M_nocmo_d0_KEEP", false, 0u, 0u, 4u, 1u, 32u, "NoCMO_D0_KEEP");
+        run_cmo_case("Step0w1_CMO", "cmo32M_cmo_d0_KEEP",   true,  0u, 0u, 4u, 1u, 32u, "CMO_D0_KEEP");
+        run_cmo_case("Step0w1_CMO", "cmo32M_cmo_d1_KEEP",   true,  0u, 1u, 4u, 1u, 32u, "CMO_D1_KEEP");
+        run_cmo_case("Step0w1_CMO", "cmo32M_cmo_d0_LV",     true,  0u, 0u, 1u, 1u, 32u, "CMO_D0_LV");
+        run_cmo_case("Step0w1_CMO", "cmo32M_cmo_d0_DROP",   true,  0u, 0u, 6u, 1u, 32u, "CMO_D0_DROP");
+
+        // B2: Whole-chip 32-AIV CMO one-shot vs 2-pass across 64 / 96 / 112 / 128 MiB
+        for (uint32_t mib : {64u, 96u, 112u, 128u}) {
+            const std::string ms = std::to_string(mib) + "M";
+            run_cmo_case("Step0w1_CMO", "cmo" + ms + "_nocmo_32c_LV_1p",  false, 0u, 2u, 1u, 1u, mib, "NoCMO_32c_LV_1p");
+            run_cmo_case("Step0w1_CMO", "cmo" + ms + "_cmo_32c_LV_1p",    true,  0u, 2u, 1u, 1u, mib, "CMO_32c_LV_1p");
+            run_cmo_case("Step0w1_CMO", "cmo" + ms + "_cmo_32c_KEEP_1p",  true,  0u, 2u, 4u, 1u, mib, "CMO_32c_KEEP_1p");
+            run_cmo_case("Step0w1_CMO", "cmo" + ms + "_cmo_32c_DROP_1p",  true,  0u, 2u, 6u, 1u, mib, "CMO_32c_DROP_1p");
+        }
+        // 2-pass multi-reuse on 64M & 96M
+        for (uint32_t mib : {64u, 96u}) {
+            const std::string ms = std::to_string(mib) + "M";
+            run_cmo_case("Step0w1_CMO", "cmo" + ms + "_cmo_32c_LV_2p",    true,  0u, 2u, 1u, 2u, mib, "CMO_32c_LV_2p");
+            run_cmo_case("Step0w1_CMO", "cmo" + ms + "_cmo_32c_KEEP_2p",  true,  0u, 2u, 4u, 2u, mib, "CMO_32c_KEEP_2p");
+            run_cmo_case("Step0w1_CMO", "cmo" + ms + "_cmo_32c_DROP_2p",  true,  0u, 2u, 6u, 2u, mib, "CMO_32c_DROP_2p");
+        }
+        // B3: Concurrent Read-B (96 MiB) + Write-C (48 MiB) GMM+CMO contention (one-shot & 2-pass)
+        for (uint32_t passes : {1u, 2u}) {
+            const std::string ps = std::to_string(passes) + "p";
+            run_cmo_case("Step0w1_CMO_GMM", "gmm96M_nocmo_LV_" + ps,  false, 1u, 2u, 1u, passes, 96u, "GMM_NoCMO_LV");
+            run_cmo_case("Step0w1_CMO_GMM", "gmm96M_cmo_FV_" + ps,    true,  1u, 2u, 0u, passes, 96u, "GMM_CMO_FV");
+            run_cmo_case("Step0w1_CMO_GMM", "gmm96M_cmo_LV_" + ps,    true,  1u, 2u, 1u, passes, 96u, "GMM_CMO_LV");
+            run_cmo_case("Step0w1_CMO_GMM", "gmm96M_cmo_KEEP_" + ps,  true,  1u, 2u, 4u, passes, 96u, "GMM_CMO_KEEP");
+            run_cmo_case("Step0w1_CMO_GMM", "gmm96M_cmo_DROP_" + ps,  true,  1u, 2u, 6u, passes, 96u, "GMM_CMO_DROP");
+        }
+    }
+
+    // =========================================================================
+    // Module C (Item 4): Cross-Die Write Ping-Pong & 128 B Sector vs 512 B Line False Sharing
+    // =========================================================================
+    {
+        const uint64_t offs[] = {0ull, 64ull, 128ull, 256ull, 512ull, 4096ull};
+        for (uint32_t same_die : {0u, 1u}) {
+            for (uint32_t multi16 : {0u, 1u}) {
+                for (uint64_t off : offs) {
+                    BenchArgs a = ctx.make_base_args(BenchCaseId::kStep0c_L2CapReadback);
+                    a.placement_mode = static_cast<uint32_t>(PlacementMode::kSpreadSub0);
+                    a.sub_mode = 24u;
+                    a.dut_cores = multi16 ? 16u : 2u;
+                    a.delay_us = (same_die & 1u) | ((multi16 & 1u) << 1u);
+                    a.sweep_bytes = off;
+                    a.iters = 4096u;
+                    a.cold_l2 = 0u;
+                    const auto ts = ctx.run_trials(a, 1, trials, false);
+                    const std::string tag = std::string(same_die ? "SameDie_" : "CrossDie_") +
+                                            (multi16 ? "16c" : "2c") + "_off" + std::to_string(off) + "B";
+                    print_csv_row("Step0w1_PingPong", tag, a.dut_cores, tag, 0u, ProbeKind::kNone, 0u, ts, 0.0);
+                }
+            }
+        }
+    }
+
+    // =========================================================================
+    // Module D1 (Item 5a): Partial-Line / Unaligned Cold Write RMW (32 AIV, 16,000 lines/core)
+    // =========================================================================
+    {
+        struct RmwCfg { const char* name; uint32_t burst; uint32_t stride; uint32_t misalign; StoreMode sm; };
+        const RmwCfg cfgs[] = {
+            {"rmw_L2LV_512B_al0",    512u, 512u, 0u,  StoreMode::kNormalLastVictim},
+            {"rmw_L2LV_512B_mis32",  512u, 512u, 32u, StoreMode::kNormalLastVictim},
+            {"rmw_L2LV_256B_s512",   256u, 512u, 0u,  StoreMode::kNormalLastVictim},
+            {"rmw_L2LV_128B_s512",   128u, 512u, 0u,  StoreMode::kNormalLastVictim},
+            {"rmw_L2LV_64B_s512",     64u, 512u, 0u,  StoreMode::kNormalLastVictim},
+            {"rmw_L2LV_32B_s512",     32u, 512u, 0u,  StoreMode::kNormalLastVictim},
+            {"rmw_HBM_512B_al0",     512u, 512u, 0u,  StoreMode::kNotAllocClean},
+            {"rmw_HBM_512B_mis32",   512u, 512u, 32u, StoreMode::kNotAllocClean},
+            {"rmw_HBM_256B_s512",    256u, 512u, 0u,  StoreMode::kNotAllocClean},
+            {"rmw_HBM_128B_s512",    128u, 512u, 0u,  StoreMode::kNotAllocClean},
+            {"rmw_HBM_64B_s512",      64u, 512u, 0u,  StoreMode::kNotAllocClean},
+            {"rmw_HBM_32B_s512",      32u, 512u, 0u,  StoreMode::kNotAllocClean},
+        };
+        for (const auto& rc : cfgs) {
+            BenchArgs a = ctx.make_base_args(BenchCaseId::kStep0c_L2CapReadback);
+            a.placement_mode = static_cast<uint32_t>(PlacementMode::kSpreadSub0);
+            a.sub_mode = 25u;
+            a.dut_cores = 32u;
+            a.delay_us = 0u | ((rc.stride & 0xFFFFu) << 4u) | ((rc.misalign & 0xFFu) << 20u);
+            a.iters = rc.burst;
+            a.store_mode = static_cast<uint32_t>(rc.sm);
+            a.cold_l2 = 1u;
+            const auto ts = ctx.run_trials(a, 1, trials, false);
+            print_csv_row("Step0w1_RMW", rc.name, 32u, rc.name, 1u, ProbeKind::kNone, 0u, ts, 0.0);
+        }
+    }
+
+    // =========================================================================
+    // Module D2 (Item 5b): ATOM.G vs RED.G & Same-Address vs Scattered Multi-Address Atomics
+    // =========================================================================
+    {
+        struct AtCfg { const char* name; uint32_t nc; uint32_t kind; uint32_t ops; };
+        const AtCfg cfgs[] = {
+            {"sc_ATOM_same_1c",    1u,  0u, 256u},
+            {"sc_RED_same_1c",     1u,  1u, 256u},
+            {"sc_ATOM_same_16c",  16u,  0u, 128u},
+            {"sc_RED_same_16c",   16u,  1u, 128u},
+            {"sc_ATOM_same_32c",  32u,  0u, 128u},
+            {"sc_RED_same_32c",   32u,  1u, 128u},
+            {"sc_ATOM_scat_1c",    1u,  2u, 256u},
+            {"sc_RED_scat_1c",     1u,  3u, 256u},
+            {"sc_ATOM_scat_32c",  32u,  2u, 256u},
+            {"sc_RED_scat_32c",   32u,  3u, 256u},
+            {"simt_ATOM_scat_32c",32u,  4u, 128u},
+            {"simt_RED_scat_32c", 32u,  5u, 128u},
+            {"simt_ATOM_same_32c",32u,  6u,   4u},
+            {"simt_RED_same_32c", 32u,  7u,   4u},
+        };
+        for (const auto& ac : cfgs) {
+            BenchArgs a = ctx.make_base_args(BenchCaseId::kStep0c_L2CapReadback);
+            a.placement_mode = static_cast<uint32_t>(PlacementMode::kSpreadSub0);
+            a.sub_mode = 25u;
+            a.dut_cores = ac.nc;
+            a.delay_us = 1u | ((ac.kind & 0xFu) << 4u);
+            a.iters = ac.ops;
+            a.cold_l2 = 0u;
+            const auto ts = ctx.run_trials(a, 1, trials, false);
+            print_csv_row("Step0w1_Atom", ac.name, ac.nc, ac.name, 0u, ProbeKind::kNone, 0u, ts, 0.0);
+        }
+    }
+}
+
 void run_step1(BenchContext& ctx, int trials) {
     const uint32_t n_list[] = {1u, 2u, 4u, 8u, 12u, 16u, 22u, 32u};
     const uint32_t same_list[] = {1u, 0u};
@@ -2708,6 +3007,7 @@ int main(int argc, char** argv) {
     if (step == "0n")                  run_step0n(ctx, trials);
     if (step == "0f")                  run_step0f(ctx, trials);
     if (step == "0e")                  run_step0e(ctx, trials);
+    if (step == "0w1")                 run_step0w1(ctx, trials);
     if (step == "all" || step == "1")  run_step1(ctx, trials);
     if (step == "all" || step == "2")  run_step2(ctx, trials);
     if (step == "all" || step == "3")  run_step3(ctx, trials);
