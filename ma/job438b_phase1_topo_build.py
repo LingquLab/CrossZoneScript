@@ -617,6 +617,16 @@ if pr290_ready:
     if not pr290_bench_ok:
         pr290_bench_err = (p.stderr or p.stdout)[-300:]
 
+a5_clock_bin = os.path.join(pr290_install, "bin", "a5_clock_multi")
+a5_clock_cpp = os.path.join(os.path.dirname(os.path.dirname(pr290_install)), "a5_clock_multi.cpp")
+a5_lines = []
+if not os.path.isfile(a5_clock_cpp):
+    a5_clock_cpp = os.path.join(os.path.dirname(verify_root), "a5_clock_multi.cpp")
+if os.path.isfile(a5_clock_cpp):
+    with open(a5_clock_cpp, "r", encoding="utf-8", errors="replace") as f:
+        for no, line in enumerate(f, 1):
+            if any(k in line for k in ("--bytes", "stoull", "aclrtMalloc", "kMax", "4294967296", "UINT32_MAX")):
+                a5_lines.append(f"{no}:{line.strip()[:100]}")
 print("__MA_JSON__" + json.dumps({
     "ok": True,
     "head": head,
@@ -624,22 +634,19 @@ print("__MA_JSON__" + json.dumps({
     "pr290_ready": pr290_ready,
     "pr290_bench_ok": pr290_bench_ok,
     "pr290_bench_err": pr290_bench_err,
+    "pr290_a5_clock_exec": os.path.isfile(a5_clock_bin) and os.access(a5_clock_bin, os.X_OK),
+    "a5_clock_4g_notes": a5_lines[:12],
 }, ensure_ascii=False))
 """
 
-TOPO_OCC_PY = r"""import concurrent.futures, json, os, re, subprocess
-
-job_name = CFG["job_name"]
-pr290_install = CFG["pr290_install"]
-repos_dir = CFG["repos_dir"]
-
-probe_cmd = (
+PROBE_CMD = (
     "echo __IP__; (ip -4 route get 1.1.1.1 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i==\"src\") {print $(i+1); exit}}' || hostname -I | awk '{print $1}'); "
     "echo __SPOD__; npu-smi info -t spod-info -i 0 2>&1 || true; "
     "echo __NPUSMI__; npu-smi info 2>&1 || true"
 )
 
-def parse_npu(text):
+
+def _parse_npu(text: str) -> tuple[int, str]:
     in_proc = False
     cnt = 0
     first_comm = ""
@@ -658,8 +665,9 @@ def parse_npu(text):
                     first_comm = toks[2][:32]
     return cnt, first_comm
 
-def parse_spod(text):
-    out = {}
+
+def _parse_spod(text: str) -> dict[str, str]:
+    out: dict[str, str] = {}
     for raw in text.splitlines():
         if ":" not in raw:
             continue
@@ -669,69 +677,6 @@ def parse_spod(text):
         if k in ("Super Pod Size", "Super Pod ID", "Chassis ID", "Server Index", "Super Pod Type"):
             out[k] = v
     return out
-
-def check_one(idx):
-    name = "worker-" + str(idx)
-    if idx == 0:
-        p = subprocess.run(["bash", "-lc", probe_cmd], capture_output=True, text=True, timeout=25)
-    else:
-        host = job_name + "-worker-" + str(idx) + "." + job_name
-        p = subprocess.run(
-            ["ssh", "-n", "-p", "2222", "-o", "BatchMode=yes", "-o", "ConnectTimeout=6",
-             "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null",
-             "root@" + host, probe_cmd],
-            capture_output=True,
-            text=True,
-            timeout=25,
-        )
-    if p.returncode != 0:
-        return idx, {"name": name, "ok": False, "rc": p.returncode, "err": (p.stderr or "")[-120:]}
-    sec = {}
-    cur = "misc"
-    for ln in p.stdout.splitlines():
-        if ln in ("__IP__", "__SPOD__", "__NPUSMI__"):
-            cur = ln.strip("_")
-            sec[cur] = []
-        else:
-            sec.setdefault(cur, []).append(ln)
-    ip_lines = [x.strip() for x in sec.get("IP", []) if x.strip()]
-    ip = ip_lines[0].split()[0] if ip_lines else ""
-    spod = parse_spod("\n".join(sec.get("SPOD", [])))
-    cnt, comm = parse_npu("\n".join(sec.get("NPUSMI", [])))
-    rec = {
-        "name": name,
-        "ok": True,
-        "ip": ip,
-        "npu_proc_count": cnt,
-        "super_pod_id": spod.get("Super Pod ID", ""),
-        "chassis_id": spod.get("Chassis ID", ""),
-        "server_index": spod.get("Server Index", ""),
-        "super_pod_size": spod.get("Super Pod Size", ""),
-        "super_pod_type": spod.get("Super Pod Type", ""),
-    }
-    if comm:
-        rec["first_proc"] = comm
-    return idx, rec
-
-with concurrent.futures.ThreadPoolExecutor(max_workers=16) as ex:
-    rows = list(ex.map(check_one, range(16)))
-workers = [rec for _, rec in sorted(rows)]
-
-a5_clock_bin = os.path.join(pr290_install, "bin", "a5_clock_multi")
-a5_clock_cpp = os.path.join(repos_dir, "a5_clock_multi.cpp")
-a5_lines = []
-if os.path.isfile(a5_clock_cpp):
-    with open(a5_clock_cpp, "r", encoding="utf-8", errors="replace") as f:
-        for no, line in enumerate(f, 1):
-            if any(k in line for k in ("--bytes", "stoull", "aclrtMalloc", "kMax", "4294967296", "UINT32_MAX")):
-                a5_lines.append(f"{no}:{line.strip()[:100]}")
-print("__MA_JSON__" + json.dumps({
-    "ok": True,
-    "workers": workers,
-    "pr290_a5_clock_exec": os.path.isfile(a5_clock_bin) and os.access(a5_clock_bin, os.X_OK),
-    "a5_clock_4g_notes": a5_lines[:12],
-}, ensure_ascii=False))
-"""
 
 
 def _clean(value: object, limit: int = 300, key_file: Path | None = None) -> str:
@@ -868,12 +813,50 @@ def main() -> int:
     if key_file is None:
         return _emit_err({"ok": False, "stage": "find_key", "error": "private_key_not_found"})
 
-    topo_cfg = {"job_name": JOB_NAME, "pr290_install": PR290_INSTALL, "repos_dir": REPOS_DIR}
     try:
-        topo_script = f"import json\nCFG = json.loads({json.dumps(json.dumps(topo_cfg))})\n" + TOPO_OCC_PY
-        tres = modelarts_workers.run_entry_python(parsed["entry"], key_file, topo_script, timeout=90)
+        sres = modelarts_workers.run_remote(
+            parsed=parsed,
+            key_file=key_file,
+            port_range=(30000, 30200),
+            fallback_end=31000,
+            exec_cmd=PROBE_CMD,
+            selected_workers=None,
+            timeout=90,
+        )
     except Exception as exc:
         return _emit_err({"ok": False, "stage": "topology_occupancy", "error": f"{type(exc).__name__}: {_clean(exc, 300, key_file)}"})
+
+    workers_out: list[dict] = []
+    for w in sres.get("workers") or []:
+        sec: dict[str, list[str]] = {}
+        cur = "misc"
+        for ln in (w.get("stdout") or "").splitlines():
+            if ln in ("__IP__", "__SPOD__", "__NPUSMI__"):
+                cur = ln.strip("_")
+                sec[cur] = []
+            else:
+                sec.setdefault(cur, []).append(ln)
+        ip_lines = [x.strip() for x in sec.get("IP", []) if x.strip()]
+        ip = ip_lines[0].split()[0] if ip_lines else ""
+        spod = _parse_spod("\n".join(sec.get("SPOD", [])))
+        cnt, comm = _parse_npu("\n".join(sec.get("NPUSMI", [])))
+        rec = {
+            "name": w.get("name"),
+            "ok": bool(w.get("ok")),
+            "ssh_target": w.get("ssh_target", ""),
+            "ssh_port": w.get("ssh_port", ""),
+            "discovery": w.get("discovery", ""),
+            "ip": ip,
+            "npu_proc_count": cnt if w.get("ok") else -1,
+            "super_pod_id": spod.get("Super Pod ID", ""),
+            "chassis_id": spod.get("Chassis ID", ""),
+            "server_index": spod.get("Server Index", ""),
+            "super_pod_size": spod.get("Super Pod Size", ""),
+            "super_pod_type": spod.get("Super Pod Type", ""),
+        }
+        if comm:
+            rec["first_proc"] = comm
+        workers_out.append(rec)
 
     try:
         archive_bytes, sync_reused = _sync_bare_repo(parsed["entry"], key_file)
@@ -911,9 +894,10 @@ def main() -> int:
         "pr290_ready": bres.get("pr290_ready"),
         "pr290_bench_ok": bres.get("pr290_bench_ok"),
         "pr290_bench_err": bres.get("pr290_bench_err"),
-        "pr290_a5_clock_exec": tres.get("pr290_a5_clock_exec"),
-        "a5_clock_4g_notes": tres.get("a5_clock_4g_notes"),
-        "workers": tres.get("workers"),
+        "ma_job_name": sres.get("ma_job_name", JOB_NAME),
+        "pr290_a5_clock_exec": bres.get("pr290_a5_clock_exec"),
+        "a5_clock_4g_notes": bres.get("a5_clock_4g_notes"),
+        "workers": workers_out,
     }
     if not payload["ok"]:
         return _emit_err(payload)
