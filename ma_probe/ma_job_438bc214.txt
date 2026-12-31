@@ -1,0 +1,19 @@
+作业名称
+moe-clock-16p-bb3b-clone-46b0
+作业 ID
+438bc214-cfc9-4924-9c12-4203719058b2
+作业状态
+运行中
+3小时52分钟后停止
+创建时间
+2026/12/31 14:39:00 GMT+08:00
+镜像
+swr-aifm-exp-oewn1v.swr-pro.myhuaweicloud.com/aifm.infra.pipeline.verifying/ai-infra-train-910d-2026:1.7.0-cann_9.2.2-pta_2.12.0-py_3.11-aarch64-11241821
+本地代码目录
+/home/ma-user/modelarts/user-job-dir
+实例数
+16
+挂载路径
+/mnt/sfsturbo/
+SSH 远程开发
+public_huabei3_fp8 | ssh://root@csbjupyter.siye.cn-north-12g.console-his.huaweicloud.com:31837
