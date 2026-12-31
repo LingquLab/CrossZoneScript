@@ -463,7 +463,7 @@ def run_node(node_idx, widx, spec, port):
         },
         "shared_log_dir": os.path.join(run_dir, "nodes", "worker-" + str(widx), "logs", "p3_64p_" + name),
     }
-    script = "import json\nNCFG = json.loads(" + json.dumps(json.dumps(ncfg)) + ")\n" + NODE_RUNNER_PY
+    script = "import json\nNCFG = json.loads(" + json.dumps(json.dumps(ncfg)) + ")\n" + node_runner
     try:
         p = run_on_worker(widx, "python3 -", timeout=170, stdin_text=script)
     except subprocess.TimeoutExpired:
