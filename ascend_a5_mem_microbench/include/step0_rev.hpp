@@ -197,7 +197,7 @@ __aicore__ inline void run_step0rev_aiv(const BenchArgs& args, uint32_t aiv_idx)
             return;
         }
 
-        // Fixed-role AIV (layout == 0 or layout == 1)
+        // Fixed-role AIV (layout == 0, 1, 3, or 4)
         bool active = false, is_writer = false;
         uint32_t slice_id = 0u, dir_total = 0u, total_active = 0u;
         if (layout == 0u) {
@@ -207,6 +207,51 @@ __aicore__ inline void run_step0rev_aiv(const BenchArgs& args, uint32_t aiv_idx)
             if (active) {
                 if (!is_writer) { slice_id += args.dut_cores; dir_total += args.dut_cores; }
                 else            { slice_id += args.dut_aux_cores; dir_total += args.dut_aux_cores; }
+            }
+        } else if (layout == 3u) {
+            // Disjoint physical AICores: AIC takes bal_rank [0, aic_tot), AIV takes [aic_tot, aic_tot + aiv_tot)
+            const uint32_t aic_tot = args.dut_cores + args.dut_aux_cores;
+            total_active = aic_tot + args.int_cores + args.iters;
+            const uint32_t sub_grp = aiv_idx >> 5u;
+            const uint32_t in32 = aiv_idx & 31u;
+            const uint32_t bal_rank = (sub_grp << 5u) + ((in32 & 15u) << 1u) + (in32 >> 4u);
+            if (bal_rank >= aic_tot) {
+                const uint32_t er = bal_rank - aic_tot;
+                if (er < args.int_cores) {
+                    active = true; is_writer = false;
+                    slice_id = args.dut_cores + er;
+                    dir_total = args.dut_cores + args.int_cores;
+                } else if (er < args.int_cores + args.iters) {
+                    active = true; is_writer = true;
+                    slice_id = args.dut_aux_cores + (er - args.int_cores);
+                    dir_total = args.dut_aux_cores + args.iters;
+                }
+            }
+        } else if (layout == 4u) {
+            // Scalable N-physical-core 3-engine 2+1 (N = args.dut_cores, even in 2..32)
+            const uint32_t N = args.dut_cores;
+            const uint32_t sm = args.store_mode;
+            const uint32_t sub = aiv_idx >> 5u;
+            const uint32_t in32 = aiv_idx & 31u;
+            const uint32_t bal_in32 = ((in32 & 15u) << 1u) + (in32 >> 4u);
+            if (bal_in32 < N) {
+                total_active = 3u * N;
+                active = true;
+                if (sm == 0u) {        // AIC R + AIV0 R + AIV1 W (2N R + N W)
+                    if (sub == 0u) { is_writer = false; slice_id = N + bal_in32; dir_total = 2u * N; }
+                    else           { is_writer = true;  slice_id = bal_in32;     dir_total = N; }
+                } else if (sm == 1u) { // AIC R + AIV0 W + AIV1 W (N R + 2N W)
+                    is_writer = true;
+                    slice_id = (sub == 0u) ? bal_in32 : (N + bal_in32);
+                    dir_total = 2u * N;
+                } else if (sm == 2u) { // AIV0 R + AIV1 R + AIC W (2N R + N W)
+                    is_writer = false;
+                    slice_id = (sub == 0u) ? bal_in32 : (N + bal_in32);
+                    dir_total = 2u * N;
+                } else if (sm == 3u) { // AIV0 R + AIV1 W + AIC W (N R + 2N W)
+                    if (sub == 0u) { is_writer = false; slice_id = bal_in32;     dir_total = N; }
+                    else           { is_writer = true;  slice_id = N + bal_in32; dir_total = 2u * N; }
+                }
             }
         } else if (layout == 1u) {
             // 96-core / 64-core per-Block 2+1 (sub0 = aiv_idx 0..31, sub1 = aiv_idx 32..63)
@@ -458,12 +503,24 @@ __aicore__ inline void run_step0rev_aic(const BenchArgs& args, uint32_t aic_idx)
 
     bool active = false, is_writer = false;
     uint32_t slice_id = 0u, dir_total = 0u, total_active = 0u;
-    if (layout == 0u) {
+    if (layout == 0u || layout == 3u) {
         total_active = args.dut_cores + args.dut_aux_cores + args.int_cores + args.iters;
         step0rev_balanced_role(aic_idx, 32u, args.dut_cores, args.dut_aux_cores, active, is_writer, slice_id, dir_total);
         if (active) {
             if (!is_writer) dir_total += args.int_cores;
             else            dir_total += args.iters;
+        }
+    } else if (layout == 4u) {
+        const uint32_t N = args.dut_cores;
+        const uint32_t sm = args.store_mode;
+        const uint32_t bal_in32 = ((aic_idx & 15u) << 1u) + (aic_idx >> 4u);
+        if (bal_in32 < N) {
+            total_active = 3u * N;
+            active = true;
+            if (sm == 0u)      { is_writer = false; slice_id = bal_in32; dir_total = 2u * N; }
+            else if (sm == 1u) { is_writer = false; slice_id = bal_in32; dir_total = N; }
+            else if (sm == 2u) { is_writer = true;  slice_id = bal_in32; dir_total = N; }
+            else if (sm == 3u) { is_writer = true;  slice_id = bal_in32; dir_total = 2u * N; }
         }
     } else if (layout == 1u) {
         const uint32_t sm = args.store_mode;

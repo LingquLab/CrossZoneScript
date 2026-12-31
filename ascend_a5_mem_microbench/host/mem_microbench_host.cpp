@@ -3091,6 +3091,224 @@ void run_step0scale(BenchContext& ctx, int trials) {
     }
 }
 
+void run_step0aicmix(BenchContext& ctx, int trials) {
+    // Complete AIC & AIC+AIV Heterogeneous HBM Ratio / Scaling / BIF-Sharing Affinity Matrix:
+    //   1) Pure AIC R+W scaling (1:1, 2:1 vs 1:2) & full 32-AIC ratio spectrum
+    //   2) Disjoint-Core Mix (layout=3, ZERO BIF sharing): AIC_R+AIV_W vs AIV_R+AIC_W
+    //   3) Same-Core BIF Mix (layout=0, shared BIF): AIC_R+AIV_W vs AIV_R+AIC_W
+    //   4) Same-Core BIF Same-Dir (AIC+AIV both R, both W)
+    //   5) Scalable 3N-Engine (layout=4, N=4..32 physical AICores): 2R:1W vs 1R:2W all 4 role combos
+    std::printf("#AICMIX_HDR,group,case_name,aic_r,aic_w,aiv_r,aiv_w,tot_eng,tot_bw,r_bw,w_bw,r_pct,w_us,ok\n");
+    struct MixCfg {
+        const char* group;
+        const char* name;
+        uint32_t layout;  // 0=same-BIF, 3=disjoint-BIF, 4=3N-engine
+        uint32_t n_st;    // 3 (64K) or 4 (64K)
+        uint32_t smode;   // for layout==4: 0..3
+        uint32_t aic_r;   // for layout==4: physical core count N
+        uint32_t aic_w;
+        uint32_t aiv_r;
+        uint32_t aiv_w;
+    };
+    const MixCfg cfgs[] = {
+        // 1) Pure AIC R+W scaling (3x64K to match AIV) & full 32-AIC spectrum
+        {"PureAIC_1to1", "aic_2R_2W",     0u, 3u, 0u,  2u,  2u, 0u, 0u},
+        {"PureAIC_1to1", "aic_4R_4W",     0u, 3u, 0u,  4u,  4u, 0u, 0u},
+        {"PureAIC_1to1", "aic_6R_6W",     0u, 3u, 0u,  6u,  6u, 0u, 0u},
+        {"PureAIC_1to1", "aic_8R_8W",     0u, 3u, 0u,  8u,  8u, 0u, 0u},
+        {"PureAIC_1to1", "aic_12R_12W",   0u, 3u, 0u, 12u, 12u, 0u, 0u},
+        {"PureAIC_1to1", "aic_16R_16W",   0u, 3u, 0u, 16u, 16u, 0u, 0u},
+        {"PureAIC_1to1", "aic_16R_16W_4s",0u, 4u, 0u, 16u, 16u, 0u, 0u},
+
+        {"PureAIC_2to1", "aic_4R_2W",     0u, 3u, 0u,  4u,  2u, 0u, 0u},
+        {"PureAIC_2to1", "aic_8R_4W",     0u, 3u, 0u,  8u,  4u, 0u, 0u},
+        {"PureAIC_2to1", "aic_12R_6W",    0u, 3u, 0u, 12u,  6u, 0u, 0u},
+        {"PureAIC_2to1", "aic_16R_8W",    0u, 3u, 0u, 16u,  8u, 0u, 0u},
+        {"PureAIC_2to1", "aic_20R_10W",   0u, 3u, 0u, 20u, 10u, 0u, 0u},
+
+        {"PureAIC_1to2", "aic_2R_4W",     0u, 3u, 0u,  2u,  4u, 0u, 0u},
+        {"PureAIC_1to2", "aic_4R_8W",     0u, 3u, 0u,  4u,  8u, 0u, 0u},
+        {"PureAIC_1to2", "aic_6R_12W",    0u, 3u, 0u,  6u, 12u, 0u, 0u},
+        {"PureAIC_1to2", "aic_8R_16W",    0u, 3u, 0u,  8u, 16u, 0u, 0u},
+        {"PureAIC_1to2", "aic_10R_20W",   0u, 3u, 0u, 10u, 20u, 0u, 0u},
+
+        {"PureAIC_32Sw", "aic_28R_4W",    0u, 3u, 0u, 28u,  4u, 0u, 0u},
+        {"PureAIC_32Sw", "aic_24R_8W",    0u, 3u, 0u, 24u,  8u, 0u, 0u},
+        {"PureAIC_32Sw", "aic_24R_8W_4s", 0u, 4u, 0u, 24u,  8u, 0u, 0u},
+        {"PureAIC_32Sw", "aic_20R_12W",   0u, 3u, 0u, 20u, 12u, 0u, 0u},
+        {"PureAIC_32Sw", "aic_12R_20W",   0u, 3u, 0u, 12u, 20u, 0u, 0u},
+        {"PureAIC_32Sw", "aic_8R_24W",    0u, 3u, 0u,  8u, 24u, 0u, 0u},
+        {"PureAIC_32Sw", "aic_4R_28W",    0u, 3u, 0u,  4u, 28u, 0u, 0u},
+
+        // 2) Disjoint-Core Mix (layout=3, zero BIF sharing): strict mirror AIC_R+AIV_W vs AIV_R+AIC_W
+        {"Disj_1to1", "d_aic4R_aiv4W",    3u, 3u, 0u,  4u,  0u,  0u,  4u},
+        {"Disj_1to1", "d_aiv4R_aic4W",    3u, 3u, 0u,  0u,  4u,  4u,  0u},
+        {"Disj_1to1", "d_aic8R_aiv8W",    3u, 3u, 0u,  8u,  0u,  0u,  8u},
+        {"Disj_1to1", "d_aiv8R_aic8W",    3u, 3u, 0u,  0u,  8u,  8u,  0u},
+        {"Disj_1to1", "d_aic12R_aiv12W",  3u, 3u, 0u, 12u,  0u,  0u, 12u},
+        {"Disj_1to1", "d_aiv12R_aic12W",  3u, 3u, 0u,  0u, 12u, 12u,  0u},
+        {"Disj_1to1", "d_aic16R_aiv16W",  3u, 3u, 0u, 16u,  0u,  0u, 16u},
+        {"Disj_1to1", "d_aiv16R_aic16W",  3u, 3u, 0u,  0u, 16u, 16u,  0u},
+
+        {"Disj_2v1",  "d_aic8R_aiv4W",    3u, 3u, 0u,  8u,  0u,  0u,  4u},
+        {"Disj_2v1",  "d_aiv8R_aic4W",    3u, 3u, 0u,  0u,  4u,  8u,  0u},
+        {"Disj_2v1",  "d_aic4R_aiv8W",    3u, 3u, 0u,  4u,  0u,  0u,  8u},
+        {"Disj_2v1",  "d_aiv4R_aic8W",    3u, 3u, 0u,  0u,  8u,  4u,  0u},
+        {"Disj_2v1",  "d_aic16R_aiv8W",   3u, 3u, 0u, 16u,  0u,  0u,  8u},
+        {"Disj_2v1",  "d_aiv16R_aic8W",   3u, 3u, 0u,  0u,  8u, 16u,  0u},
+        {"Disj_2v1",  "d_aic8R_aiv16W",   3u, 3u, 0u,  8u,  0u,  0u, 16u},
+        {"Disj_2v1",  "d_aiv8R_aic16W",   3u, 3u, 0u,  0u, 16u,  8u,  0u},
+        {"Disj_2v1",  "d_aic20R_aiv10W",  3u, 3u, 0u, 20u,  0u,  0u, 10u},
+        {"Disj_2v1",  "d_aiv20R_aic10W",  3u, 3u, 0u,  0u, 10u, 20u,  0u},
+        {"Disj_2v1",  "d_aic10R_aiv20W",  3u, 3u, 0u, 10u,  0u,  0u, 20u},
+        {"Disj_2v1",  "d_aiv10R_aic20W",  3u, 3u, 0u,  0u, 20u, 10u,  0u},
+
+        {"Disj_3v1",  "d_aic24R_aiv8W",   3u, 3u, 0u, 24u,  0u,  0u,  8u},
+        {"Disj_3v1",  "d_aiv24R_aic8W",   3u, 3u, 0u,  0u,  8u, 24u,  0u},
+        {"Disj_3v1",  "d_aic8R_aiv24W",   3u, 3u, 0u,  8u,  0u,  0u, 24u},
+        {"Disj_3v1",  "d_aiv8R_aic24W",   3u, 3u, 0u,  0u, 24u,  8u,  0u},
+
+        // 3) Same-Core Shared-BIF Mix (layout=0): strict mirror AIC_R+AIV_W vs AIV_R+AIC_W
+        {"SameBIF_1to1", "s_aic4R_aiv4W",   0u, 3u, 0u,  4u,  0u,  0u,  4u},
+        {"SameBIF_1to1", "s_aiv4R_aic4W",   0u, 3u, 0u,  0u,  4u,  4u,  0u},
+        {"SameBIF_1to1", "s_aic8R_aiv8W",   0u, 3u, 0u,  8u,  0u,  0u,  8u},
+        {"SameBIF_1to1", "s_aiv8R_aic8W",   0u, 3u, 0u,  0u,  8u,  8u,  0u},
+        {"SameBIF_1to1", "s_aic12R_aiv12W", 0u, 3u, 0u, 12u,  0u,  0u, 12u},
+        {"SameBIF_1to1", "s_aiv12R_aic12W", 0u, 3u, 0u,  0u, 12u, 12u,  0u},
+        {"SameBIF_1to1", "s_aic16R_aiv16W", 0u, 3u, 0u, 16u,  0u,  0u, 16u},
+        {"SameBIF_1to1", "s_aiv16R_aic16W", 0u, 3u, 0u,  0u, 16u, 16u,  0u},
+        {"SameBIF_1to1", "s_aic24R_aiv24W", 0u, 3u, 0u, 24u,  0u,  0u, 24u},
+        {"SameBIF_1to1", "s_aiv24R_aic24W", 0u, 3u, 0u,  0u, 24u, 24u,  0u},
+        {"SameBIF_1to1", "s_aic32R_aiv32W", 0u, 3u, 0u, 32u,  0u,  0u, 32u},
+        {"SameBIF_1to1", "s_aiv32R_aic32W", 0u, 3u, 0u,  0u, 32u, 32u,  0u},
+
+        {"SameBIF_2v1",  "s_aic16R_aiv8W",  0u, 3u, 0u, 16u,  0u,  0u,  8u},
+        {"SameBIF_2v1",  "s_aiv16R_aic8W",  0u, 3u, 0u,  0u,  8u, 16u,  0u},
+        {"SameBIF_2v1",  "s_aic8R_aiv16W",  0u, 3u, 0u,  8u,  0u,  0u, 16u},
+        {"SameBIF_2v1",  "s_aiv8R_aic16W",  0u, 3u, 0u,  0u, 16u,  8u,  0u},
+        {"SameBIF_2v1",  "s_aic32R_aiv16W", 0u, 3u, 0u, 32u,  0u,  0u, 16u},
+        {"SameBIF_2v1",  "s_aiv32R_aic16W", 0u, 3u, 0u,  0u, 16u, 32u,  0u},
+        {"SameBIF_2v1",  "s_aic16R_aiv32W", 0u, 3u, 0u, 16u,  0u,  0u, 32u},
+        {"SameBIF_2v1",  "s_aiv16R_aic32W", 0u, 3u, 0u,  0u, 32u, 16u,  0u},
+
+        // 4) Same-Core Shared-BIF Same-Direction (AIC + AIV both R, or both W)
+        {"SameBIF_BothR", "sb_4R_4R",   0u, 3u, 0u,  4u,  0u,  4u,  0u},
+        {"SameBIF_BothR", "sb_8R_8R",   0u, 3u, 0u,  8u,  0u,  8u,  0u},
+        {"SameBIF_BothR", "sb_12R_12R", 0u, 3u, 0u, 12u,  0u, 12u,  0u},
+        {"SameBIF_BothR", "sb_16R_16R", 0u, 3u, 0u, 16u,  0u, 16u,  0u},
+        {"SameBIF_BothR", "sb_24R_24R", 0u, 3u, 0u, 24u,  0u, 24u,  0u},
+        {"SameBIF_BothR", "sb_32R_32R", 0u, 3u, 0u, 32u,  0u, 32u,  0u},
+        {"SameBIF_BothW", "sb_4W_4W",   0u, 3u, 0u,  0u,  4u,  0u,  4u},
+        {"SameBIF_BothW", "sb_8W_8W",   0u, 3u, 0u,  0u,  8u,  0u,  8u},
+        {"SameBIF_BothW", "sb_12W_12W", 0u, 3u, 0u,  0u, 12u,  0u, 12u},
+        {"SameBIF_BothW", "sb_16W_16W", 0u, 3u, 0u,  0u, 16u,  0u, 16u},
+        {"SameBIF_BothW", "sb_24W_24W", 0u, 3u, 0u,  0u, 24u,  0u, 24u},
+        {"SameBIF_BothW", "sb_32W_32W", 0u, 3u, 0u,  0u, 32u,  0u, 32u},
+
+        // 5) Scalable 3N-Engine (N = 4, 8, 12, 16, 24, 32 physical cores -> 12..96 engines)
+        {"Mix3N_2R1W_AAv", "m3N4_2aivR_aicW",  4u, 3u, 2u,  4u, 0u, 0u, 0u},
+        {"Mix3N_2R1W_AAv", "m3N8_2aivR_aicW",  4u, 3u, 2u,  8u, 0u, 0u, 0u},
+        {"Mix3N_2R1W_AAv", "m3N12_2aivR_aicW", 4u, 3u, 2u, 12u, 0u, 0u, 0u},
+        {"Mix3N_2R1W_AAv", "m3N16_2aivR_aicW", 4u, 3u, 2u, 16u, 0u, 0u, 0u},
+        {"Mix3N_2R1W_AAv", "m3N24_2aivR_aicW", 4u, 3u, 2u, 24u, 0u, 0u, 0u},
+        {"Mix3N_2R1W_AAv", "m3N32_2aivR_aicW", 4u, 3u, 2u, 32u, 0u, 0u, 0u},
+
+        {"Mix3N_2R1W_CAv", "m3N4_aicAivR_W",   4u, 3u, 0u,  4u, 0u, 0u, 0u},
+        {"Mix3N_2R1W_CAv", "m3N8_aicAivR_W",   4u, 3u, 0u,  8u, 0u, 0u, 0u},
+        {"Mix3N_2R1W_CAv", "m3N12_aicAivR_W",  4u, 3u, 0u, 12u, 0u, 0u, 0u},
+        {"Mix3N_2R1W_CAv", "m3N16_aicAivR_W",  4u, 3u, 0u, 16u, 0u, 0u, 0u},
+        {"Mix3N_2R1W_CAv", "m3N24_aicAivR_W",  4u, 3u, 0u, 24u, 0u, 0u, 0u},
+        {"Mix3N_2R1W_CAv", "m3N32_aicAivR_W",  4u, 3u, 0u, 32u, 0u, 0u, 0u},
+
+        {"Mix3N_1R2W_C_2A","m3N4_aicR_2aivW",  4u, 3u, 1u,  4u, 0u, 0u, 0u},
+        {"Mix3N_1R2W_C_2A","m3N8_aicR_2aivW",  4u, 3u, 1u,  8u, 0u, 0u, 0u},
+        {"Mix3N_1R2W_C_2A","m3N12_aicR_2aivW", 4u, 3u, 1u, 12u, 0u, 0u, 0u},
+        {"Mix3N_1R2W_C_2A","m3N16_aicR_2aivW", 4u, 3u, 1u, 16u, 0u, 0u, 0u},
+        {"Mix3N_1R2W_C_2A","m3N24_aicR_2aivW", 4u, 3u, 1u, 24u, 0u, 0u, 0u},
+        {"Mix3N_1R2W_C_2A","m3N32_aicR_2aivW", 4u, 3u, 1u, 32u, 0u, 0u, 0u},
+
+        {"Mix3N_1R2W_A_CA","m3N4_aivR_aivAicW", 4u, 3u, 3u,  4u, 0u, 0u, 0u},
+        {"Mix3N_1R2W_A_CA","m3N8_aivR_aivAicW", 4u, 3u, 3u,  8u, 0u, 0u, 0u},
+        {"Mix3N_1R2W_A_CA","m3N12_aivR_aivAicW",4u, 3u, 3u, 12u, 0u, 0u, 0u},
+        {"Mix3N_1R2W_A_CA","m3N16_aivR_aivAicW",4u, 3u, 3u, 16u, 0u, 0u, 0u},
+        {"Mix3N_1R2W_A_CA","m3N24_aivR_aivAicW",4u, 3u, 3u, 24u, 0u, 0u, 0u},
+        {"Mix3N_1R2W_A_CA","m3N32_aivR_aivAicW",4u, 3u, 3u, 32u, 0u, 0u, 0u},
+    };
+
+    std::vector<WorkerOutSlot> h_aiv(kMaxAIVCores), h_aic(kMaxAICores);
+    BenchSyncCtrl zero_ctrl{};
+
+    for (const auto& c : cfgs) {
+        uint32_t d_aic_r = c.aic_r, d_aic_w = c.aic_w, d_aiv_r = c.aiv_r, d_aiv_w = c.aiv_w;
+        uint32_t exp_cores = d_aic_r + d_aic_w + d_aiv_r + d_aiv_w;
+        if (c.layout == 4u) {
+            const uint32_t N = c.aic_r;
+            exp_cores = 3u * N;
+            if (c.smode == 0u)      { d_aic_r = N;  d_aic_w = 0u; d_aiv_r = N;     d_aiv_w = N; }
+            else if (c.smode == 1u) { d_aic_r = N;  d_aic_w = 0u; d_aiv_r = 0u;    d_aiv_w = 2u*N; }
+            else if (c.smode == 2u) { d_aic_r = 0u; d_aic_w = N;  d_aiv_r = 2u*N;  d_aiv_w = 0u; }
+            else                    { d_aic_r = 0u; d_aic_w = N;  d_aiv_r = N;     d_aiv_w = N; }
+        }
+        BenchArgs a = ctx.make_base_args(BenchCaseId::kStep0c_L2CapReadback);
+        a.placement_mode = static_cast<uint32_t>(PlacementMode::kSpreadSub0);
+        a.sub_mode = 26u;
+        a.delay_us = 1u | ((c.layout & 0xFu) << 4u) | (2u << 8u) | ((c.n_st & 0xFu) << 12u);
+        a.store_mode = c.smode;
+        a.dut_cores = c.aic_r;
+        a.dut_aux_cores = c.aic_w;
+        a.int_cores = c.aiv_r;
+        a.iters = c.aiv_w;
+
+        struct Rec { double tot_bw, r_bw, w_bw, w_us; uint64_t rb, wb; bool ok; };
+        std::vector<Rec> recs;
+        for (int r = 0; r < 1 + trials; ++r) {
+            ctx.flush_l2();
+            CHECK_ACL(aclrtMemcpy(ctx.d_ctrl, sizeof(BenchSyncCtrl), &zero_ctrl, sizeof(BenchSyncCtrl), ACL_MEMCPY_HOST_TO_DEVICE));
+            CHECK_ACL(aclrtMemset(ctx.d_aiv_out, kMaxAIVCores * sizeof(WorkerOutSlot), 0, kMaxAIVCores * sizeof(WorkerOutSlot)));
+            CHECK_ACL(aclrtMemset(ctx.d_aic_out, kMaxAICores * sizeof(WorkerOutSlot), 0, kMaxAICores * sizeof(WorkerOutSlot)));
+            CHECK_ACL(aclrtMemcpy(ctx.d_args, sizeof(BenchArgs), &a, sizeof(BenchArgs), ACL_MEMCPY_HOST_TO_DEVICE));
+            struct { void* p; } kargs{ctx.d_args};
+            CHECK_ACL(aclrtLaunchKernelWithHostArgs(ctx.fn_bench, kMaxAICores, ctx.stream, nullptr, &kargs, sizeof(kargs), nullptr, 0));
+            CHECK_ACL(aclrtSynchronizeStream(ctx.stream));
+            if (r == 0) continue;
+
+            CHECK_ACL(aclrtMemcpy(h_aiv.data(), kMaxAIVCores * sizeof(WorkerOutSlot), ctx.d_aiv_out, kMaxAIVCores * sizeof(WorkerOutSlot), ACL_MEMCPY_DEVICE_TO_HOST));
+            CHECK_ACL(aclrtMemcpy(h_aic.data(), kMaxAICores * sizeof(WorkerOutSlot), ctx.d_aic_out, kMaxAICores * sizeof(WorkerOutSlot), ACL_MEMCPY_DEVICE_TO_HOST));
+
+            uint64_t min_s = ~0ull, max_e = 0ull, tot_b = 0ull, rb = 0ull, wb = 0ull;
+            uint32_t act = 0u;
+            auto acc = [&](const WorkerOutSlot& s, bool is_aic) {
+                if (is_aic && s.role != 3u) return;
+                if (!is_aic && s.role != 1u) return;
+                ++act;
+                if (s.t_start > 0ull && s.t_start < min_s) min_s = s.t_start;
+                if (s.t_end > max_e) max_e = s.t_end;
+                tot_b += s.bytes_moved;
+                if (s.aux_cycles_a == 0ull) rb += s.bytes_moved;
+                else wb += s.bytes_moved;
+            };
+            for (const auto& s : h_aiv) acc(s, false);
+            for (const auto& s : h_aic) acc(s, true);
+            const double w_us = (max_e > min_s) ? static_cast<double>(max_e - min_s) / kCyclesPerUs : 0.0;
+            const double tbw = (w_us > 0.0) ? (static_cast<double>(tot_b) / (w_us * 1e3)) : 0.0;
+            const double rbw = (w_us > 0.0) ? (static_cast<double>(rb) / (w_us * 1e3)) : 0.0;
+            const double wbw = (w_us > 0.0) ? (static_cast<double>(wb) / (w_us * 1e3)) : 0.0;
+            const bool ok = (act == exp_cores) && (rb + wb == tot_b) &&
+                            (std::fabs((rbw + wbw) - tbw) < 1e-6);
+            recs.push_back({tbw, rbw, wbw, w_us, rb, wb, ok});
+        }
+        std::sort(recs.begin(), recs.end(), [](const Rec& x, const Rec& y) { return x.tot_bw < y.tot_bw; });
+        const Rec& m = recs[recs.size() / 2];
+        bool all_ok = true;
+        for (const auto& rr : recs) if (!rr.ok) all_ok = false;
+        const double r_pct = (m.rb + m.wb > 0ull) ? (100.0 * static_cast<double>(m.rb) / static_cast<double>(m.rb + m.wb)) : 0.0;
+        std::printf("#AICMIX,%s,%s,%u,%u,%u,%u,%u,%.1f,%.1f,%.1f,%.1f,%.2f,%s\n",
+                    c.group, c.name, d_aic_r, d_aic_w, d_aiv_r, d_aiv_w, exp_cores,
+                    m.tot_bw, m.r_bw, m.w_bw, r_pct, m.w_us, all_ok ? "OK" : "FAIL");
+        std::fflush(stdout);
+    }
+}
+
 void run_step1(BenchContext& ctx, int trials) {
     const uint32_t n_list[] = {1u, 2u, 4u, 8u, 12u, 16u, 22u, 32u};
     const uint32_t same_list[] = {1u, 0u};
@@ -3795,6 +4013,7 @@ int main(int argc, char** argv) {
     if (step == "0audit")              run_step0audit(ctx);
     if (step == "0rev")                run_step0rev(ctx, trials);
     if (step == "0scale")              run_step0scale(ctx, trials);
+    if (step == "0aicmix")             run_step0aicmix(ctx, trials);
     if (step == "all" || step == "1")  run_step1(ctx, trials);
     if (step == "all" || step == "2")  run_step2(ctx, trials);
     if (step == "all" || step == "3")  run_step3(ctx, trials);
