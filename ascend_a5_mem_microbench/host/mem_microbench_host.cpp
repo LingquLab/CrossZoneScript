@@ -2883,6 +2883,214 @@ void run_step0rev(BenchContext& ctx, int trials) {
     }
 }
 
+void run_step0scale(BenchContext& ctx, int trials) {
+    // Full HBM Core-Count Scaling & Complete Dual-Die-Symmetric R:W Ratio Spectrum
+    // Reuses Step 0rev op==1 layout==0 zero-cheat kernel (disjoint 256 MiB R/W, separate d_flush,
+    // Die-balanced core rank, strict per-trial r_bw + w_bw == tot_bw assertion).
+    std::printf("#SCALE_HBM_HDR,group,case_name,n_r,n_w,tot_cores,tot_bw_gbps,r_bw_gbps,w_bw_gbps,r_share_pct,w_us,assert_ok\n");
+    struct ScaleCfg {
+        const char* group;
+        const char* name;
+        uint32_t n_st;
+        uint32_t aic_r;
+        uint32_t aic_w;
+        uint32_t aiv_r;
+        uint32_t aiv_w;
+    };
+    const ScaleCfg cfgs[] = {
+        // 1) Pure Read (1:0) core-count scaling (AIV, 3x64K)
+        {"Scale_PureR", "aiv_2R_0W",   3u, 0u, 0u,  2u,  0u},
+        {"Scale_PureR", "aiv_4R_0W",   3u, 0u, 0u,  4u,  0u},
+        {"Scale_PureR", "aiv_6R_0W",   3u, 0u, 0u,  6u,  0u},
+        {"Scale_PureR", "aiv_8R_0W",   3u, 0u, 0u,  8u,  0u},
+        {"Scale_PureR", "aiv_12R_0W",  3u, 0u, 0u, 12u,  0u},
+        {"Scale_PureR", "aiv_16R_0W",  3u, 0u, 0u, 16u,  0u},
+        {"Scale_PureR", "aiv_20R_0W",  3u, 0u, 0u, 20u,  0u},
+        {"Scale_PureR", "aiv_24R_0W",  3u, 0u, 0u, 24u,  0u},
+        {"Scale_PureR", "aiv_28R_0W",  3u, 0u, 0u, 28u,  0u},
+        {"Scale_PureR", "aiv_32R_0W",  3u, 0u, 0u, 32u,  0u},
+        {"Scale_PureR", "aiv_40R_0W",  3u, 0u, 0u, 40u,  0u},
+        {"Scale_PureR", "aiv_48R_0W",  3u, 0u, 0u, 48u,  0u},
+        {"Scale_PureR", "aiv_64R_0W",  3u, 0u, 0u, 64u,  0u},
+
+        // 2) Pure Write (0:1) core-count scaling (AIV, 3x64K)
+        {"Scale_PureW", "aiv_0R_2W",   3u, 0u, 0u,  0u,  2u},
+        {"Scale_PureW", "aiv_0R_4W",   3u, 0u, 0u,  0u,  4u},
+        {"Scale_PureW", "aiv_0R_6W",   3u, 0u, 0u,  0u,  6u},
+        {"Scale_PureW", "aiv_0R_8W",   3u, 0u, 0u,  0u,  8u},
+        {"Scale_PureW", "aiv_0R_12W",  3u, 0u, 0u,  0u, 12u},
+        {"Scale_PureW", "aiv_0R_16W",  3u, 0u, 0u,  0u, 16u},
+        {"Scale_PureW", "aiv_0R_20W",  3u, 0u, 0u,  0u, 20u},
+        {"Scale_PureW", "aiv_0R_24W",  3u, 0u, 0u,  0u, 24u},
+        {"Scale_PureW", "aiv_0R_28W",  3u, 0u, 0u,  0u, 28u},
+        {"Scale_PureW", "aiv_0R_32W",  3u, 0u, 0u,  0u, 32u},
+        {"Scale_PureW", "aiv_0R_40W",  3u, 0u, 0u,  0u, 40u},
+        {"Scale_PureW", "aiv_0R_48W",  3u, 0u, 0u,  0u, 48u},
+        {"Scale_PureW", "aiv_0R_64W",  3u, 0u, 0u,  0u, 64u},
+
+        // 3) Fixed 1:1 ratio core-count scaling (dual-Die symmetric)
+        {"Scale_1to1",  "r1w1_2R_2W",   3u, 0u, 0u,  2u,  2u},
+        {"Scale_1to1",  "r1w1_4R_4W",   3u, 0u, 0u,  4u,  4u},
+        {"Scale_1to1",  "r1w1_6R_6W",   3u, 0u, 0u,  6u,  6u},
+        {"Scale_1to1",  "r1w1_8R_8W",   3u, 0u, 0u,  8u,  8u},
+        {"Scale_1to1",  "r1w1_12R_12W", 3u, 0u, 0u, 12u, 12u},
+        {"Scale_1to1",  "r1w1_16R_16W", 3u, 0u, 0u, 16u, 16u},
+        {"Scale_1to1",  "r1w1_20R_20W", 3u, 0u, 0u, 20u, 20u},
+        {"Scale_1to1",  "r1w1_24R_24W", 3u, 0u, 0u, 24u, 24u},
+        {"Scale_1to1",  "r1w1_32R_32W", 3u, 0u, 0u, 32u, 32u},
+
+        // 4) Fixed exact 2:1 ratio core-count scaling (dual-Die symmetric)
+        {"Scale_2to1",  "r2w1_4R_2W",   3u, 0u, 0u,  4u,  2u},
+        {"Scale_2to1",  "r2w1_8R_4W",   3u, 0u, 0u,  8u,  4u},
+        {"Scale_2to1",  "r2w1_12R_6W",  3u, 0u, 0u, 12u,  6u},
+        {"Scale_2to1",  "r2w1_16R_8W",  3u, 0u, 0u, 16u,  8u},
+        {"Scale_2to1",  "r2w1_20R_10W", 3u, 0u, 0u, 20u, 10u},
+        {"Scale_2to1",  "r2w1_24R_12W", 3u, 0u, 0u, 24u, 12u},
+        {"Scale_2to1",  "r2w1_32R_16W", 3u, 0u, 0u, 32u, 16u},
+        {"Scale_2to1",  "r2w1_40R_20W", 3u, 0u, 0u, 40u, 20u},
+
+        // 5) Fixed exact 1:2 ratio core-count scaling (dual-Die symmetric)
+        {"Scale_1to2",  "r1w2_2R_4W",   3u, 0u, 0u,  2u,  4u},
+        {"Scale_1to2",  "r1w2_4R_8W",   3u, 0u, 0u,  4u,  8u},
+        {"Scale_1to2",  "r1w2_6R_12W",  3u, 0u, 0u,  6u, 12u},
+        {"Scale_1to2",  "r1w2_8R_16W",  3u, 0u, 0u,  8u, 16u},
+        {"Scale_1to2",  "r1w2_10R_20W", 3u, 0u, 0u, 10u, 20u},
+        {"Scale_1to2",  "r1w2_12R_24W", 3u, 0u, 0u, 12u, 24u},
+        {"Scale_1to2",  "r1w2_16R_32W", 3u, 0u, 0u, 16u, 32u},
+        {"Scale_1to2",  "r1w2_20R_40W", 3u, 0u, 0u, 20u, 40u},
+
+        // 6) Fixed exact 3:1 ratio core-count scaling (dual-Die symmetric)
+        {"Scale_3to1",  "r3w1_6R_2W",   3u, 0u, 0u,  6u,  2u},
+        {"Scale_3to1",  "r3w1_12R_4W",  3u, 0u, 0u, 12u,  4u},
+        {"Scale_3to1",  "r3w1_18R_6W",  3u, 0u, 0u, 18u,  6u},
+        {"Scale_3to1",  "r3w1_24R_8W",  3u, 0u, 0u, 24u,  8u},
+        {"Scale_3to1",  "r3w1_36R_12W", 3u, 0u, 0u, 36u, 12u},
+        {"Scale_3to1",  "r3w1_48R_16W", 3u, 0u, 0u, 48u, 16u},
+
+        // 7) Fixed exact 1:3 ratio core-count scaling (dual-Die symmetric)
+        {"Scale_1to3",  "r1w3_2R_6W",   3u, 0u, 0u,  2u,  6u},
+        {"Scale_1to3",  "r1w3_4R_12W",  3u, 0u, 0u,  4u, 12u},
+        {"Scale_1to3",  "r1w3_6R_18W",  3u, 0u, 0u,  6u, 18u},
+        {"Scale_1to3",  "r1w3_8R_24W",  3u, 0u, 0u,  8u, 24u},
+        {"Scale_1to3",  "r1w3_12R_36W", 3u, 0u, 0u, 12u, 36u},
+        {"Scale_1to3",  "r1w3_16R_48W", 3u, 0u, 0u, 16u, 48u},
+
+        // 8) Fixed exact 4:1 and 1:4 ratio core-count scaling (dual-Die symmetric)
+        {"Scale_4to1",  "r4w1_8R_2W",   3u, 0u, 0u,  8u,  2u},
+        {"Scale_4to1",  "r4w1_16R_4W",  3u, 0u, 0u, 16u,  4u},
+        {"Scale_4to1",  "r4w1_24R_6W",  3u, 0u, 0u, 24u,  6u},
+        {"Scale_4to1",  "r4w1_32R_8W",  3u, 0u, 0u, 32u,  8u},
+        {"Scale_4to1",  "r4w1_48R_12W", 3u, 0u, 0u, 48u, 12u},
+        {"Scale_1to4",  "r1w4_2R_8W",   3u, 0u, 0u,  2u,  8u},
+        {"Scale_1to4",  "r1w4_4R_16W",  3u, 0u, 0u,  4u, 16u},
+        {"Scale_1to4",  "r1w4_6R_24W",  3u, 0u, 0u,  6u, 24u},
+        {"Scale_1to4",  "r1w4_8R_32W",  3u, 0u, 0u,  8u, 32u},
+        {"Scale_1to4",  "r1w4_12R_48W", 3u, 0u, 0u, 12u, 48u},
+
+        // 9) Complete 32-AIV (all dedicated physical AICores, step-2) remaining points
+        {"Sweep_32AIV", "s32_30R_2W",   3u, 0u, 0u, 30u,  2u},
+        {"Sweep_32AIV", "s32_28R_4W",   3u, 0u, 0u, 28u,  4u},
+        {"Sweep_32AIV", "s32_26R_6W",   3u, 0u, 0u, 26u,  6u},
+        {"Sweep_32AIV", "s32_22R_10W",  3u, 0u, 0u, 22u, 10u},
+        {"Sweep_32AIV", "s32_20R_12W",  3u, 0u, 0u, 20u, 12u},
+        {"Sweep_32AIV", "s32_18R_14W",  3u, 0u, 0u, 18u, 14u},
+        {"Sweep_32AIV", "s32_14R_18W",  3u, 0u, 0u, 14u, 18u},
+        {"Sweep_32AIV", "s32_12R_20W",  3u, 0u, 0u, 12u, 20u},
+        {"Sweep_32AIV", "s32_10R_22W",  3u, 0u, 0u, 10u, 22u},
+        {"Sweep_32AIV", "s32_6R_26W",   3u, 0u, 0u,  6u, 26u},
+        {"Sweep_32AIV", "s32_4R_28W",   3u, 0u, 0u,  4u, 28u},
+        {"Sweep_32AIV", "s32_2R_30W",   3u, 0u, 0u,  2u, 30u},
+
+        // 10) Complete 64-AIV remaining symmetric points
+        {"Sweep_64AIV", "s64_60R_4W",   3u, 0u, 0u, 60u,  4u},
+        {"Sweep_64AIV", "s64_56R_8W",   3u, 0u, 0u, 56u,  8u},
+        {"Sweep_64AIV", "s64_40R_24W",  3u, 0u, 0u, 40u, 24u},
+        {"Sweep_64AIV", "s64_24R_40W",  3u, 0u, 0u, 24u, 40u},
+        {"Sweep_64AIV", "s64_8R_56W",   3u, 0u, 0u,  8u, 56u},
+        {"Sweep_64AIV", "s64_4R_60W",   3u, 0u, 0u,  4u, 60u},
+
+        // 11) Pure AIC 1D Read & Fixpipe Write scaling (4x64K)
+        {"Scale_AIC_R", "aic_4R_0W",    4u,  4u,  0u, 0u, 0u},
+        {"Scale_AIC_R", "aic_8R_0W",    4u,  8u,  0u, 0u, 0u},
+        {"Scale_AIC_R", "aic_12R_0W",   4u, 12u,  0u, 0u, 0u},
+        {"Scale_AIC_R", "aic_16R_0W",   4u, 16u,  0u, 0u, 0u},
+        {"Scale_AIC_R", "aic_24R_0W",   4u, 24u,  0u, 0u, 0u},
+        {"Scale_AIC_R", "aic_32R_0W",   4u, 32u,  0u, 0u, 0u},
+        {"Scale_AIC_W", "aic_0R_4W",    4u,  0u,  4u, 0u, 0u},
+        {"Scale_AIC_W", "aic_0R_8W",    4u,  0u,  8u, 0u, 0u},
+        {"Scale_AIC_W", "aic_0R_12W",   4u,  0u, 12u, 0u, 0u},
+        {"Scale_AIC_W", "aic_0R_16W",   4u,  0u, 16u, 0u, 0u},
+        {"Scale_AIC_W", "aic_0R_24W",   4u,  0u, 24u, 0u, 0u},
+        {"Scale_AIC_W", "aic_0R_32W",   4u,  0u, 32u, 0u, 0u},
+    };
+
+    std::vector<WorkerOutSlot> h_aiv(kMaxAIVCores), h_aic(kMaxAICores);
+    BenchSyncCtrl zero_ctrl{};
+
+    for (const auto& c : cfgs) {
+        const uint32_t nr = c.aic_r + c.aiv_r;
+        const uint32_t nw = c.aic_w + c.aiv_w;
+        const uint32_t exp_cores = nr + nw;
+        BenchArgs a = ctx.make_base_args(BenchCaseId::kStep0c_L2CapReadback);
+        a.placement_mode = static_cast<uint32_t>(PlacementMode::kSpreadSub0);
+        a.sub_mode = 26u;
+        // op=1, layout=0, ck_code=2 (64K), n_st=c.n_st, ld_sel=0 (DROP)
+        a.delay_us = 1u | (0u << 4u) | (2u << 8u) | ((c.n_st & 0xFu) << 12u);
+        a.dut_cores = c.aic_r;
+        a.dut_aux_cores = c.aic_w;
+        a.int_cores = c.aiv_r;
+        a.iters = c.aiv_w;
+
+        struct Rec { double tot_bw, r_bw, w_bw, w_us; uint64_t rb, wb; bool ok; };
+        std::vector<Rec> recs;
+        for (int r = 0; r < 1 + trials; ++r) {
+            ctx.flush_l2();
+            CHECK_ACL(aclrtMemcpy(ctx.d_ctrl, sizeof(BenchSyncCtrl), &zero_ctrl, sizeof(BenchSyncCtrl), ACL_MEMCPY_HOST_TO_DEVICE));
+            CHECK_ACL(aclrtMemset(ctx.d_aiv_out, kMaxAIVCores * sizeof(WorkerOutSlot), 0, kMaxAIVCores * sizeof(WorkerOutSlot)));
+            CHECK_ACL(aclrtMemset(ctx.d_aic_out, kMaxAICores * sizeof(WorkerOutSlot), 0, kMaxAICores * sizeof(WorkerOutSlot)));
+            CHECK_ACL(aclrtMemcpy(ctx.d_args, sizeof(BenchArgs), &a, sizeof(BenchArgs), ACL_MEMCPY_HOST_TO_DEVICE));
+            struct { void* p; } kargs{ctx.d_args};
+            CHECK_ACL(aclrtLaunchKernelWithHostArgs(ctx.fn_bench, kMaxAICores, ctx.stream, nullptr, &kargs, sizeof(kargs), nullptr, 0));
+            CHECK_ACL(aclrtSynchronizeStream(ctx.stream));
+            if (r == 0) continue;
+
+            CHECK_ACL(aclrtMemcpy(h_aiv.data(), kMaxAIVCores * sizeof(WorkerOutSlot), ctx.d_aiv_out, kMaxAIVCores * sizeof(WorkerOutSlot), ACL_MEMCPY_DEVICE_TO_HOST));
+            CHECK_ACL(aclrtMemcpy(h_aic.data(), kMaxAICores * sizeof(WorkerOutSlot), ctx.d_aic_out, kMaxAICores * sizeof(WorkerOutSlot), ACL_MEMCPY_DEVICE_TO_HOST));
+
+            uint64_t min_s = ~0ull, max_e = 0ull, tot_b = 0ull, rb = 0ull, wb = 0ull;
+            uint32_t act = 0u;
+            auto acc = [&](const WorkerOutSlot& s, bool is_aic) {
+                if (is_aic && s.role != 3u) return;
+                if (!is_aic && s.role != 1u) return;
+                ++act;
+                if (s.t_start > 0ull && s.t_start < min_s) min_s = s.t_start;
+                if (s.t_end > max_e) max_e = s.t_end;
+                tot_b += s.bytes_moved;
+                if (s.aux_cycles_a == 0ull) rb += s.bytes_moved;
+                else wb += s.bytes_moved;
+            };
+            for (const auto& s : h_aiv) acc(s, false);
+            for (const auto& s : h_aic) acc(s, true);
+            const double w_us = (max_e > min_s) ? static_cast<double>(max_e - min_s) / kCyclesPerUs : 0.0;
+            const double tbw = (w_us > 0.0) ? (static_cast<double>(tot_b) / (w_us * 1e3)) : 0.0;
+            const double rbw = (w_us > 0.0) ? (static_cast<double>(rb) / (w_us * 1e3)) : 0.0;
+            const double wbw = (w_us > 0.0) ? (static_cast<double>(wb) / (w_us * 1e3)) : 0.0;
+            const bool ok = (act == exp_cores) && (rb + wb == tot_b) &&
+                            (std::fabs((rbw + wbw) - tbw) < 1e-6);
+            recs.push_back({tbw, rbw, wbw, w_us, rb, wb, ok});
+        }
+        std::sort(recs.begin(), recs.end(), [](const Rec& x, const Rec& y) { return x.tot_bw < y.tot_bw; });
+        const Rec& m = recs[recs.size() / 2];
+        bool all_ok = true;
+        for (const auto& rr : recs) if (!rr.ok) all_ok = false;
+        const double r_pct = (m.rb + m.wb > 0ull) ? (100.0 * static_cast<double>(m.rb) / static_cast<double>(m.rb + m.wb)) : 0.0;
+        std::printf("#SCALE_HBM,%s,%s,%u,%u,%u,%.1f,%.1f,%.1f,%.1f,%.2f,%s\n",
+                    c.group, c.name, nr, nw, exp_cores, m.tot_bw, m.r_bw, m.w_bw, r_pct, m.w_us,
+                    all_ok ? "OK" : "FAIL");
+        std::fflush(stdout);
+    }
+}
+
 void run_step1(BenchContext& ctx, int trials) {
     const uint32_t n_list[] = {1u, 2u, 4u, 8u, 12u, 16u, 22u, 32u};
     const uint32_t same_list[] = {1u, 0u};
@@ -3586,6 +3794,7 @@ int main(int argc, char** argv) {
     if (step == "0pmu")                run_step0pmu(ctx);
     if (step == "0audit")              run_step0audit(ctx);
     if (step == "0rev")                run_step0rev(ctx, trials);
+    if (step == "0scale")              run_step0scale(ctx, trials);
     if (step == "all" || step == "1")  run_step1(ctx, trials);
     if (step == "all" || step == "2")  run_step2(ctx, trials);
     if (step == "all" || step == "3")  run_step3(ctx, trials);
