@@ -451,7 +451,9 @@ def _analyze_bucketed_seg(seg_dir: Path, cli_ip: str, py_bin: str, world_size: i
                 t0, t1 = shlex.split(recs[0]), shlex.split(recs[1])
                 cmd_ok = (t0[2] == str(seg_dir) and t1[2] == str(seg_dir) and t1[t1.index("--output") + 1] == "suspect_trace.json")
             summ_out = {
-                "rc": 0, "n_node_summaries": so.get("n_node_summaries"),
+                "rc": 0,
+                "n_node_summaries": (so.get("segment") or {}).get("n_node_summaries"),
+                "bucket_count": (so.get("segment") or {}).get("bucket_count"),
                 "link_domains": len(((so.get("link_check") or {}).get("domains") or [])),
                 "link_healthy": (so.get("link_check") or {}).get("healthy"),
                 "elapsed_ms": round((so.get("elapsed_ns") or 0) / 1e6, 2),
@@ -463,9 +465,9 @@ def _analyze_bucketed_seg(seg_dir: Path, cli_ip: str, py_bin: str, world_size: i
     tgt_out = None
     if run_targeted:
         rc_t, out_t, err_t = _run_cli(cli_ip, py_bin, ["analyze-hccl", str(seg_dir), "--ranks", "0", "1", "2", "3", "4", "5", "6", "7", "--minimum-ns", "1000000", "--marker-noise-ns", "10000"], timeout=120)
-        if rc_t == 0:
+        if out_t.strip().startswith("{"):
             to = json.loads(out_t)
-            tgt_out = {"rc": 0, "status": to.get("status"), "selected_ranks": to.get("selected_ranks"), "missing_clock_ranks": to.get("missing_clock_ranks")}
+            tgt_out = {"rc": rc_t, "status": to.get("status"), "selected_ranks": to.get("selected_ranks"), "missing_clock_ranks": to.get("missing_clock_ranks"), "reason": to.get("reason")}
         else:
             tgt_out = {"rc": rc_t, "err": err_t[-160:]}
 
@@ -559,18 +561,23 @@ def _run_compat_replay(my_ip, py_bin, compat_root: str):
     res = {"ok": (rc_s == 0 and rc_l == 0 and rc_h == 0), "summ_rc": rc_s, "link_rc": rc_l, "hccl_rc": rc_h}
     if rc_s == 0:
         sj = json.loads(out_s)
-        res["summ_n_node_summaries"] = sj.get("n_node_summaries")
+        res["summ_n_node_summaries"] = (sj.get("segment") or {}).get("n_node_summaries")
+        res["summ_layout"] = (sj.get("segment") or {}).get("layout")
         res["summ_link_healthy"] = (sj.get("link_check") or {}).get("healthy")
+        res["summ_link_domains"] = len(((sj.get("link_check") or {}).get("domains") or []))
         res["summ_elapsed_ms"] = round((sj.get("elapsed_ns") or 0) / 1e6, 2)
     else:
         res["summ_err"] = err_s[-120:]
     if rc_l == 0:
         lj = json.loads(out_l)
         res["link_healthy"] = lj.get("healthy")
-    if rc_h == 0:
+    if out_h.strip().startswith("{"):
         hj = json.loads(out_h)
         res["hccl_status"] = hj.get("status")
         res["hccl_selected_ranks"] = hj.get("selected_ranks")
+        res["hccl_missing_clock_ranks"] = hj.get("missing_clock_ranks")
+        res["hccl_reason"] = hj.get("reason")
+        res["hccl_keys"] = sorted(hj.keys())[:12]
     return res
 
 
