@@ -184,14 +184,14 @@ if TARGET_WORKER == "worker-0":
 else:
     p = subprocess.run(
         ["ssh", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null",
-         "-p", str(TARGET_PORT), f"root@{TARGET_HOST}", "bash -s"],
+         "-p", str(TARGET_PORT), "root@" + TARGET_HOST, "bash -s"],
         input=inner_sh, capture_output=True, text=True, timeout=300
     )
 
 out = p.stdout or ""
 def extract(tag):
-    b = f"__{tag}_BEGIN__"
-    e = f"__{tag}_END__"
+    b = "__" + tag + "_BEGIN__"
+    e = "__" + tag + "_END__"
     if b in out and e in out:
         return out.split(b, 1)[1].split(e, 1)[0].strip()
     return ""
