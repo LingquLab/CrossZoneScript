@@ -1,6 +1,6 @@
 # 在 ModelArts 作业入口的空闲卡上核验已发布的 TileXR 限流接口。
 import subprocess as sp, pathlib, re, sys, tempfile, os
-sha = '299b0b6961119f952e4f66d6322be08ef4c7a083'
+sha = '39e6b68d81942348cefb0c8de2e7264042b29aac'
 def fail(s):
     print(s, file=sys.stderr)
     raise SystemExit(1)
