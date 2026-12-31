@@ -40,8 +40,8 @@ def ssh_base(key):
 def main():
     key = find_key()
     remote_py = Path(__file__).resolve().parent / "remote_run_ep64_dgsw.py"
-    # M256xN256 + No-Ring (1039913443) + flags=65011 (60915 | SkipCombine) + w_pace_gbps=16 + split32=1
-    remote_cmd = "python3 - pooled_full5_256 1039913443 65011 16 1 gsw1d_m256n256_noring_split32_dgsw_gbps16 29728"
+    # M256xN256 + No-Ring (1039913443) + flags=64887 (60791 BatchGmm2 | SkipCombine) + w_pace_gbps=24 + split32=1
+    remote_cmd = "python3 - pooled_full5_256 1039913443 64887 24 1 gsw1d_m256n256_batchg2_noring_split32_dgsw_gbps24 29732"
     with open(remote_py, "rb") as f:
         p = subprocess.run(
             ssh_base(key) + [remote_cmd],
