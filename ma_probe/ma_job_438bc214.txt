@@ -16,4 +16,5 @@ swr-aifm-exp-oewn1v.swr-pro.myhuaweicloud.com/aifm.infra.pipeline.verifying/ai-i
 挂载路径
 /mnt/sfsturbo/
 SSH 远程开发
-public_huabei3_fp8 | ssh://root@csbjupyter.siye.cn-north-12g.console-his.huaweicloud.com:31837
+密钥对public_huabei3_fp8
+ssh://root@csbjupyter.siye.cn-north-12g.console-his.huaweicloud.com:31837
