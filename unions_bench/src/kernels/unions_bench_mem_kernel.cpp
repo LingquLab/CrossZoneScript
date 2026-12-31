@@ -151,7 +151,7 @@ extern "C" __global__ __aicore__ void tilexr_unions_bench_mem_kernel(
     }
 
     // 读取配置至本核寄存器/栈，后续热循环零 GM 配置访问
-    const BenchRunConfig cfg = *cfgGm;
+    const BenchRunConfig cfg = LoadBenchRunConfig(cfgGm);
     if (cfg.magic != kBenchMagic || cfg.abiVersion != kBenchAbiVersion ||
         (cfg.backend != kBackendMemMteWrite && cfg.backend != kBackendMemMteRead) ||
         cfg.sendFlowCount > kMaxSendFlowsPerRank || cfg.recvFlowCount > kMaxRecvFlowsPerRank ||
@@ -289,7 +289,7 @@ extern "C" __global__ __aicore__ void tilexr_unions_bench_mem_kernel(
 
         for (uint32_t idx = 0U; idx < myFlowCount; ++idx) {
             const uint32_t flowId = myFlows[idx];
-            const SendFlowEntry flow = sendFlows[flowId];
+            const SendFlowEntry flow = LoadSendFlowEntry(sendFlows + flowId);
             if (flow.dstRank < 0 || flow.dstRank >= args->rankSize) {
                 if (isPrimarySender) {
                     StoreStatusBlockMte3(pipe, statusUb, statusOut, kBenchErrOutOfRange,

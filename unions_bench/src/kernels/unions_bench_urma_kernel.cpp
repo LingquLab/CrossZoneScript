@@ -333,7 +333,7 @@ extern "C" __global__ __aicore__ void tilexr_unions_bench_urma_kernel(
         return;
     }
 
-    const BenchRunConfig cfg = *cfgGm;
+    const BenchRunConfig cfg = LoadBenchRunConfig(cfgGm);
     if (cfg.magic != kBenchMagic || cfg.abiVersion != kBenchAbiVersion ||
         (cfg.backend != kBackendUrmaUdmaPut && cfg.backend != kBackendUrmaUdmaGet) ||
         cfg.sendFlowCount > kMaxSendFlowsPerRank || cfg.recvFlowCount > kMaxRecvFlowsPerRank ||
@@ -464,7 +464,7 @@ extern "C" __global__ __aicore__ void tilexr_unions_bench_urma_kernel(
         (cfg.backend == kBackendUrmaUdmaPut) ? UDMAOpcode::WRITE : UDMAOpcode::READ;
 
     for (uint32_t f = 0U; f < cfg.sendFlowCount; ++f) {
-        const SendFlowEntry flow = sendFlows[f];
+        const SendFlowEntry flow = LoadSendFlowEntry(sendFlows + f);
         if (blockIdx < flow.coreBegin || blockIdx >= flow.coreBegin + flow.coreCount ||
             flow.qpCount == 0U || flow.coreCount == 0U) {
             continue;

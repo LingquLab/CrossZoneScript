@@ -22,6 +22,70 @@ namespace UnionsBench {
 constexpr uint32_t kFlagBlockElementsFp32 = 8U; // 32B / sizeof(float) = 8
 constexpr uint32_t kFlagBlockBytes = 32U;
 
+// 从 __gm__ 显式读取 BenchRunConfig 到本地内存，规避 CCE 地址空间隐式拷贝构造限制
+__attribute__((always_inline)) inline __aicore__ BenchRunConfig LoadBenchRunConfig(
+    const __gm__ BenchRunConfig* src)
+{
+    BenchRunConfig c;
+    c.magic = src->magic;
+    c.abiVersion = src->abiVersion;
+    c.backend = src->backend;
+    c.pacingMode = src->pacingMode;
+    c.rank = src->rank;
+    c.rankSize = src->rankSize;
+    c.totalBlocks = src->totalBlocks;
+    c.warmupRounds = src->warmupRounds;
+    c.measuredRounds = src->measuredRounds;
+    c.windowRounds = src->windowRounds;
+    c.sendFlowCount = src->sendFlowCount;
+    c.recvFlowCount = src->recvFlowCount;
+    c.recvCoreIdx = src->recvCoreIdx;
+    c.useProfile = src->useProfile;
+    c.simtThresholdBytes = src->simtThresholdBytes;
+    c.flagPollBackoffCycles = src->flagPollBackoffCycles;
+    c.useClockSync = src->useClockSync;
+    c.periodNs = src->periodNs;
+    c.guardNs = src->guardNs;
+    c.magicBase = src->magicBase;
+    c.flagBaseOffset = src->flagBaseOffset;
+    c.tokenTableOffset = src->tokenTableOffset;
+    c.maxWaitIterations = src->maxWaitIterations;
+    c.clockModel.version = src->clockModel.version;
+    c.clockModel.reserved = src->clockModel.reserved;
+    c.clockModel.localAnchor = src->clockModel.localAnchor;
+    c.clockModel.referenceAnchor = src->clockModel.referenceAnchor;
+    c.clockModel.rateCorrectionQ32 = src->clockModel.rateCorrectionQ32;
+    c.clockModel.cyclesPerSecond = src->clockModel.cyclesPerSecond;
+    return c;
+}
+
+// 从 __gm__ 显式读取 SendFlowEntry 到本地内存
+__attribute__((always_inline)) inline __aicore__ SendFlowEntry LoadSendFlowEntry(
+    const __gm__ SendFlowEntry* src)
+{
+    SendFlowEntry f;
+    f.dstRank = src->dstRank;
+    f.tier = src->tier;
+    f.role = src->role;
+    f.planeTag = src->planeTag;
+    f.coreBegin = src->coreBegin;
+    f.coreCount = src->coreCount;
+    f.qpBegin = src->qpBegin;
+    f.qpCount = src->qpCount;
+    f.inflightDepth = src->inflightDepth;
+    f.batchDoorbell = src->batchDoorbell;
+    f.localRegion = src->localRegion;
+    f.remoteRegion = src->remoteRegion;
+    f.srcOffset = src->srcOffset;
+    f.dstOffset = src->dstOffset;
+    f.msgBytes = src->msgBytes;
+    f.wqeBytes = src->wqeBytes;
+    f.flagOffset = src->flagOffset;
+    f.recvSlotIndex = src->recvSlotIndex;
+    f.sendFlagEnable = src->sendFlagEnable;
+    return f;
+}
+
 template <AscendC::HardEvent event>
 __attribute__((always_inline)) inline __aicore__ void SyncEvent(AscendC::TPipe& pipe)
 {
