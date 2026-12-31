@@ -113,8 +113,33 @@ def setup():
     (base/"topology.path").write_text(topology)
     return "generated" if topology==str(fresh) else "existing"
 def environment():
-    tp=P("topology.path").read_text()
+    tp="/etc/hccl_rootinfo-01.json"
     assert good_root(tp)
+    def visit(o,key):
+        if type(o)==dict:
+            if key in o: yield o
+            for v in o.values(): yield from visit(v,key)
+        if type(o)==list:
+            for v in o: yield from visit(v,key)
+    def ids(path,strict):
+        doc=json.loads(P(path).read_text())
+        devices=list(visit(doc,"device_id"))
+        assert len(devices)==8
+        table=set()
+        for d in devices:
+            sizes=[]
+            for a in visit(d,"addr"):
+                if not re.fullmatch("[a-fA-F0-9]{32}",str(a["addr"])):
+                    assert not strict
+                    continue
+                ports=tuple(a["ports"])
+                assert all(isinstance(p,str) and p for p in ports)
+                sizes.append(len(ports))
+                table.add((int(d["device_id"]),int(d["local_id"]),a["addr"].lower(),ports))
+            assert sorted(sizes)==[1]*7+[2,6]
+        assert len(table)==72
+        return table
+    assert ids(tp,True)==ids(P("topology.path").read_text(),False)
     libs=[tile+"/lib64",cann+"/tools/hcc/aarch64-target-linux-gnu/lib64",cann+"/lib64",cann+"/lib64/plugin/opskernel",cann+"/lib64/plugin/nnengine","/usr/local/Ascend/driver/lib64/driver","/usr/local/Ascend/driver/lib64/common","/usr/local/Ascend/driver/lib64"]
     return dict(HOME=work,TMPDIR=work+"/tmp",LC_ALL="C",PYTHONDONTWRITEBYTECODE="1",PATH=cann+"/bin:/usr/local/bin:/usr/bin:/bin",
         ASCEND_HOME_PATH=cann,ASCEND_OPP_PATH=cann+"/opp",ASCEND_PROCESS_LOG_PATH=work+"/logs",TILEXR_PREFIX=tile,
