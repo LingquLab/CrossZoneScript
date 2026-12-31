@@ -101,6 +101,7 @@ print("__MA_JSON__" + json.dumps({
         "err": res.get("err", ""),
     }, ensure_ascii=False))
     if res.get("rc") != 0:
+        sys.stderr.write(f"LOG_TAIL:\n{res.get('log', '')[-1200:]}\nERR:\n{res.get('err', '')[-1800:]}\n")
         sys.exit(res.get("rc") or 1)
 
 
