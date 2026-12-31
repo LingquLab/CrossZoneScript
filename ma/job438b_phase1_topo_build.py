@@ -822,14 +822,25 @@ def _sync_bare_repo(entry: dict, key_file: Path) -> tuple[int, bool]:
         bare_dir.mkdir(parents=True, exist_ok=True)
         subprocess.run([git_bin, "init", "--bare", str(bare_dir)], check=True, capture_output=True, text=True, timeout=30)
 
-    subprocess.run(
-        [git_bin, "-C", str(bare_dir), "fetch", "--depth=1", "--force", REPO_URL,
-         f"+refs/heads/{TARGET_BRANCH}:refs/heads/cleanup8p"],
-        check=True,
-        capture_output=True,
-        text=True,
-        timeout=180,
-    )
+    last_err = ""
+    fetch_ok = False
+    for attempt in range(3):
+        fproc = subprocess.run(
+            [git_bin, "-c", "http.version=HTTP/1.1", "-C", str(bare_dir),
+             "fetch", "--depth=1", "--force", REPO_URL,
+             f"+refs/heads/{TARGET_BRANCH}:refs/heads/cleanup8p"],
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+        if fproc.returncode == 0:
+            fetch_ok = True
+            break
+        last_err = _clean((fproc.stderr or fproc.stdout or "")[-300:], 300, key_file)
+        if attempt < 2:
+            time.sleep(2.0)
+    if not fetch_ok:
+        raise RuntimeError(f"git fetch failed after 3 attempts: {last_err}")
     actual = subprocess.check_output(
         [git_bin, "-C", str(bare_dir), "rev-parse", "refs/heads/cleanup8p"],
         text=True,
@@ -886,7 +897,16 @@ def main() -> int:
     try:
         archive_bytes, sync_reused = _sync_bare_repo(parsed["entry"], key_file)
     except Exception as exc:
-        return _emit_err({"ok": False, "stage": "git_sync", "error": f"{type(exc).__name__}: {_clean(exc, 400, key_file)}"})
+        short_workers = [
+            {k: w.get(k) for k in ("name", "ok", "npu_proc_count", "chassis_id", "server_index", "ip")}
+            for w in (tres.get("workers") or [])
+        ]
+        return _emit_err({
+            "ok": False,
+            "stage": "git_sync",
+            "error": f"{type(exc).__name__}: {_clean(exc, 400, key_file)}",
+            "workers": short_workers,
+        })
 
     cfg = {
         "bare_repo": BARE_REPO_REMOTE,
