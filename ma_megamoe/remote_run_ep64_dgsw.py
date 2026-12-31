@@ -13,7 +13,6 @@ JOB = "ma-job-438bc214-cfc9-4924-9c12-4203719058b2"
 USER = "cbh"
 SFS_WS = f"/mnt/sfsturbo/tilexr/workspaces/{USER}"
 REPO_DIR = f"{SFS_WS}/repos/DeepGEMM-Ascend"
-BUILD_DIR = f"{REPO_DIR}/.build/pooled_full5"
 RUNNER = f"{REPO_DIR}/tests/megamoe_pooled/run_full5_distributed.py"
 TMP_ROOT = f"/tmp/tilexr/{USER}/{JOB}"
 SDK_LIB = "/mnt/sfsturbo/tilexr/workspaces/hapi-hzy/installs/tilexr-sdk/lib64"
@@ -32,7 +31,7 @@ def run_on_worker(i: int, sh_cmd: str, timeout: int = 240):
             [
                 "ssh", "-p", "2222", "-o", "BatchMode=yes",
                 "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null",
-                "-o", "ConnectTimeout=8", f"root@{worker_host(i)}",
+                "-o", "ConnectTimeout=6", f"root@{worker_host(i)}",
                 "bash -c " + shlex.quote(sh_cmd),
             ],
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=timeout,
@@ -41,14 +40,14 @@ def run_on_worker(i: int, sh_cmd: str, timeout: int = 240):
 
 
 def main():
-    selected = [int(x) for x in sys.argv[1].split(",")]
+    build_subdir = sys.argv[1]
     gmm_opt = int(sys.argv[2])
     w_pace_flags = int(sys.argv[3])
     w_pace_gbps = int(sys.argv[4])
     split32 = int(sys.argv[5])
     tag_suffix = sys.argv[6]
     master_port = int(sys.argv[7])
-    assert len(selected) == 8, f"expected 8 workers, got {selected}"
+    build_dir = f"{REPO_DIR}/.build/{build_subdir}"
 
     stop_hb = threading.Event()
     def hb():
@@ -56,30 +55,40 @@ def main():
             print("HB", flush=True)
     threading.Thread(target=hb, daemon=True).start()
 
-    # Preflight check all 8 selected workers are idle and get w0 IP
+    # Probe all 16 workers and pick 4 idle from SP0 (0..7) + 4 idle from SP1 (8..15)
     def check_one(wi):
-        rc, out = run_on_worker(wi, f"ls {BUILD_DIR} >/dev/null 2>&1 || true; python3 {PROBE_PATH}", timeout=20)
-        data = None
-        for ln in reversed(out.splitlines()):
-            if ln.strip().startswith("{"):
-                try:
-                    data = json.loads(ln.strip())
-                    break
-                except Exception:
-                    pass
-        return {"w": wi, "rc": rc, "data": data, "raw": "" if data else out[-150:]}
+        try:
+            rc, out = run_on_worker(wi, f"ls {build_dir} >/dev/null 2>&1 || true; python3 {PROBE_PATH}", timeout=15)
+            data = None
+            for ln in reversed(out.splitlines()):
+                if ln.strip().startswith("{"):
+                    try:
+                        data = json.loads(ln.strip())
+                        break
+                    except Exception:
+                        pass
+            return {"w": wi, "rc": rc, "data": data}
+        except Exception as e:
+            return {"w": wi, "rc": -1, "data": None, "err": str(e)[-80:]}
 
-    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
-        checks = list(ex.map(check_one, selected))
+    with concurrent.futures.ThreadPoolExecutor(max_workers=16) as ex:
+        checks = list(ex.map(check_one, range(16)))
 
-    busy = [c for c in checks if c["rc"] != 0 or not c["data"] or c["data"].get("procs", 1) != 0]
-    if busy:
+    sp0_idle = [c for c in checks[:8] if c["rc"] == 0 and c["data"] and c["data"].get("procs", 1) == 0]
+    sp1_idle = [c for c in checks[8:] if c["rc"] == 0 and c["data"] and c["data"].get("procs", 1) == 0]
+    if len(sp0_idle) < 4 or len(sp1_idle) < 4:
         stop_hb.set()
-        print(json.dumps({"status": "NOT_IDLE", "selected": selected, "busy": busy}, ensure_ascii=False), flush=True)
+        print(json.dumps({
+            "status": "NOT_ENOUGH_IDLE",
+            "sp0_idle": [c["w"] for c in sp0_idle],
+            "sp1_idle": [c["w"] for c in sp1_idle],
+        }, ensure_ascii=False), flush=True)
         return
 
+    chosen_objs = sp0_idle[:4] + sp1_idle[:4]
+    selected = [c["w"] for c in chosen_objs]
     w0 = selected[0]
-    master_ip = checks[0]["data"]["ip"]
+    master_ip = chosen_objs[0]["data"]["ip"]
     assert master_ip, f"missing master_ip for worker-{w0}"
 
     cst = timezone(timedelta(hours=8))
@@ -92,7 +101,7 @@ def main():
         "python3", RUNNER,
         "--nnodes", "8", "--local-ranks", "8",
         "--master-addr", master_ip, "--master-port", str(master_port),
-        "--build-dir", BUILD_DIR,
+        "--build-dir", build_dir,
         "--tokens", "1024", "--local-experts", "6", "--topk", "6",
         "--shared", "1", "--hidden", "5120", "--intermediate", "2304",
         "--ng", "32", "--nw", "16", "--ns", "16",
@@ -110,7 +119,7 @@ def main():
         wi = selected[nr]
         cmd = base_cmd + ["--node-rank", str(nr), "--log-dir", local_log_base]
         sh_cmd = (
-            f"ls {BUILD_DIR} >/dev/null 2>&1 || true; "
+            f"ls {build_dir} >/dev/null 2>&1 || true; "
             f"mkdir -p {local_log_base} {TMP_ROOT}/pycache {TMP_ROOT}/jit_cache; "
             f"export PYTHONDONTWRITEBYTECODE=1; "
             f"export PYTHONPYCACHEPREFIX={TMP_ROOT}/pycache; "
@@ -160,14 +169,10 @@ def main():
             def mx(k):
                 vals = [r[k] for r in ranks if k in r]
                 return round(max(vals), 2) if vals else None
-            def mn(k):
-                vals = [r[k] for r in ranks if k in r]
-                return round(min(vals), 2) if vals else None
             cluster_stats = {
                 "world": len(ranks),
                 "total_wall_mean": avg("total_wall_us"), "total_wall_max": mx("total_wall_us"),
                 "d_end_mean": avg("d_end_us"), "d_end_max": mx("d_end_us"),
-                "d_first_routed_x_mean": avg("d_first_routed_x_us"),
                 "w_end_mean": avg("w_end_us"), "w_expand_mean": avg("w_expand_mean_us"),
                 "w_wait_wfree_mean": avg("w_wait_wfree_us"),
                 "g_end_mean": avg("g_end_us"), "g_end_max": mx("g_end_us"),
