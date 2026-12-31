@@ -109,7 +109,7 @@ except Exception as e:
 p_hh = subprocess.run(["bash", "-c", "hccn_tool -h 2>&1 | grep -iE 'bandwidth|stat|link|pfc' | head -n 12"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
 ri_detail["hccn_cmds"] = p_hh.stdout.strip().splitlines()
 
-plan_dir = f"{TMP_ROOT}/wave1_plans"
+plan_dir = f"{RUN_DIR}/summary/wave1_plans"
 out_base = f"{RUN_DIR}/summary/wave1"
 os.makedirs(plan_dir, exist_ok=True)
 os.makedirs(out_base, exist_ok=True)
@@ -226,6 +226,14 @@ for bk, shared, q6, q2 in [("MEM_WRITE", 0, 0, 0), ("URMA_PUT", 1, 16, 8)]:
                 for idx, d in enumerate(fm_targets):
                     p.add_flow(src, d, 8 * 1024 * 1024, core_count=1, qp_begin=idx % 16, qp_count=1, plane=g.PLANE_FM)
             add_case(p)
+
+# Refresh NFS directory cache on w1, w8 AFTER plans are written so all workers see .plan files
+for h in (w1, w8):
+    subprocess.run(
+        ["ssh", "-n", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=no", "-p", "2222", h,
+         f"ls {NFS_INSTALL}/bin {plan_dir} >/dev/null 2>&1 || true"],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=15
+    )
 
 # Execute all cases sequentially with unique ports
 results = []
