@@ -21,18 +21,20 @@ namespace {
 using namespace TileXR;
 using namespace TileXR::UnionsBench;
 
-// 双缓冲 Ping-Pong：单块 64 KiB，双块 128 KiB（严格低于 190 KiB UB 红线，留余量给 Flag/Reduce/TS）
+// 双缓冲 Ping-Pong：单块 88 KiB，双块 176 KiB（严格低于 190 KiB UB 红线，比 64 KiB 减少 27% 块切分与同步次数）
 constexpr uint32_t kMemNumBufs = 2U;
-constexpr uint32_t kMemTileBytes = 64U * 1024U;
+constexpr uint32_t kMemTileBytes = 88U * 1024U;
 constexpr uint32_t kMemCopyUnitBytes = 32U;
 
-// 双缓冲流水搬运：srcGm -> UB[0/1] -> dstGm，无 PipeBarrier<PIPE_ALL>，交替使用 EVENT_ID0/1 隐藏搬运延迟
+// 双缓冲流水搬运：srcGm -> UB[0/1] -> dstGm，无 PipeBarrier<PIPE_ALL>，交替使用 EVENT_ID0/1 隐藏搬运延迟；
+// waitAtEnd=false 时轮间不插 MTE3_S，仅在窗口边界写 Tail Flag 前执行一次收尾同步。
 __attribute__((always_inline)) inline __aicore__ void CopyGm2GmPingPong(
     __gm__ uint8_t* dstPtr,
     __gm__ uint8_t* srcPtr,
     uint64_t bytes,
     const AscendC::LocalTensor<uint8_t>& buf0,
-    const AscendC::LocalTensor<uint8_t>& buf1)
+    const AscendC::LocalTensor<uint8_t>& buf1,
+    bool waitAtEnd)
 {
     if (bytes == 0U) {
         return;
@@ -40,7 +42,6 @@ __attribute__((always_inline)) inline __aicore__ void CopyGm2GmPingPong(
 
     const uint64_t totalChunks = (bytes + kMemTileBytes - 1U) / kMemTileBytes;
 
-    // 预填充首块（避免循环内分支判断首次等待）
     const uint32_t firstBytes = bytes < kMemTileBytes ? static_cast<uint32_t>(bytes) : kMemTileBytes;
     const uint32_t firstAligned = (firstBytes + kMemCopyUnitBytes - 1U) / kMemCopyUnitBytes * kMemCopyUnitBytes;
     {
@@ -56,7 +57,6 @@ __attribute__((always_inline)) inline __aicore__ void CopyGm2GmPingPong(
         const int32_t curEv = curSlot == 0U ? EVENT_ID0 : EVENT_ID1;
         const int32_t nextEv = nextSlot == 0U ? EVENT_ID0 : EVENT_ID1;
 
-        // 1. 提前发射下一块的 MTE2 读，与当前块的 MTE3 写重叠
         if (chunk + 1U < totalChunks) {
             const uint64_t nextOff = (chunk + 1U) * kMemTileBytes;
             const uint64_t rem = bytes - nextOff;
@@ -71,7 +71,6 @@ __attribute__((always_inline)) inline __aicore__ void CopyGm2GmPingPong(
             AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE3>(nextEv);
         }
 
-        // 2. 等待当前块 MTE2 完成并立即发射 MTE3 写出
         const uint64_t curOff = chunk * kMemTileBytes;
         const uint64_t curRem = bytes - curOff;
         const uint32_t curBytes = curRem < kMemTileBytes ? static_cast<uint32_t>(curRem) : kMemTileBytes;
@@ -81,14 +80,20 @@ __attribute__((always_inline)) inline __aicore__ void CopyGm2GmPingPong(
         AscendC::GlobalTensor<uint8_t> curDstGm;
         curDstGm.SetGlobalBuffer(dstPtr + curOff, curAligned);
         AscendC::DataCopy(curDstGm, curSlot == 0U ? buf0 : buf1, curAligned);
-        if (chunk + 2U < totalChunks) {
-            AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(curEv);
-        }
+        // 标记写完成供下一块或下一轮复用 UB，不阻塞标量流水线
+        AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(curEv);
     }
 
-    // 仅在整条消息末块收尾时同步一次，保证后续可能发送的 Tail Flag 保序
-    AscendC::SetFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID2);
-    AscendC::WaitFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID2);
+    // 排空最后两块 UB 的复用信号，保证下一轮首两块 MTE2 不与上轮末两块 MTE3 冲突
+    AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID0);
+    if (totalChunks >= 2U) {
+        AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID1);
+    }
+
+    if (waitAtEnd) {
+        AscendC::SetFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID2);
+        AscendC::WaitFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID2);
+    }
 }
 
 // 计算当前 AIV block 负责的 512B 对齐字节分片，零核间通信
@@ -330,10 +335,10 @@ extern "C" __global__ __aicore__ void tilexr_unions_bench_mem_kernel(
                         reinterpret_cast<const __gm__ uint64_t*>(srcPtr),
                         sliceBytes / sizeof(uint64_t));
                 } else {
-                    CopyGm2GmPingPong(dstPtr, srcPtr, sliceBytes, ub0, ub1);
+                    CopyGm2GmPingPong(dstPtr, srcPtr, sliceBytes, ub0, ub1, isWindowBoundary);
                 }
 #else
-                CopyGm2GmPingPong(dstPtr, srcPtr, sliceBytes, ub0, ub1);
+                CopyGm2GmPingPong(dstPtr, srcPtr, sliceBytes, ub0, ub1, isWindowBoundary);
 #endif
                 if (round > cfg.warmupRounds) {
                     totalSentBytes += sliceBytes;

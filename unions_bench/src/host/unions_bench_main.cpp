@@ -649,10 +649,15 @@ int main(int argc, char** argv)
 
             bool dataVerifyPass = true;
             if (exitCode == 0 && doVerify) {
+                constexpr uint64_t kVerifyCapBytes = 4ULL * 1024ULL * 1024ULL;
                 for (const auto& r : plan.recvFlows) {
+                    // 发端仅初始化前 4 MiB 校验前缀，收端只核对与前 4 MiB 重叠的分片区间
+                    if (r.reserved[0] >= kVerifyCapBytes || r.expectedBytes == 0U) {
+                        continue;
+                    }
+                    const uint64_t maxOverlap = kVerifyCapBytes - r.reserved[0];
                     const size_t checkBytes = static_cast<size_t>(
-                        r.expectedBytes < (4ULL * 1024ULL * 1024ULL)
-                            ? r.expectedBytes : (4ULL * 1024ULL * 1024ULL));
+                        r.expectedBytes < maxOverlap ? r.expectedBytes : maxOverlap);
                     std::vector<uint8_t> got(checkBytes);
                     if (!CheckAcl(rank, "verify D2H",
                             aclrtMemcpy(got.data(), checkBytes, localDataBase + r.dstOffset,
@@ -678,11 +683,12 @@ int main(int argc, char** argv)
                 }
             }
 
-            // 计算窗口级 Goodput（持续流采用收端相邻窗口差分；单批采用本端发/收时间戳）
+            // 计算窗口级 Goodput + 整段跨度权威稳态 Goodput（抗单窗口突发 catch-up 尖峰）
             const double nsPerCycle = (cyclesPerSecond > 0U)
                 ? (1e9 / static_cast<double>(cyclesPerSecond)) : (1.0 / opts.assumedCyclesPerNs);
             std::vector<double> windowLatUs;
             std::vector<double> windowBwGBps;
+            double spanGoodputGBps = 0.0;
             const double windowRecvBytes =
                 static_cast<double>(plan.totalRecvBytesPerRound) * static_cast<double>(plan.meta.windowRounds);
             const double windowSendBytes =
@@ -690,6 +696,12 @@ int main(int argc, char** argv)
 
             if (!plan.recvFlows.empty() && measuredWindows >= 2U &&
                 plan.meta.pacingMode == kPacingContinuous) {
+                const uint64_t tFirst = recordsHost[measuredWindows].recvDoneCycle;
+                const uint64_t tLast = recordsHost[measuredWindows * 2U - 1U].recvDoneCycle;
+                if (tLast > tFirst) {
+                    const double spanNs = static_cast<double>(tLast - tFirst) * nsPerCycle;
+                    spanGoodputGBps = (windowRecvBytes * static_cast<double>(measuredWindows - 1U)) / spanNs;
+                }
                 for (uint32_t w = 1U; w < measuredWindows; ++w) {
                     const uint64_t tPrev = recordsHost[measuredWindows + w - 1U].recvDoneCycle;
                     const uint64_t tCur = recordsHost[measuredWindows + w].recvDoneCycle;
@@ -701,6 +713,12 @@ int main(int argc, char** argv)
                 }
             } else if (!plan.sendFlows.empty()) {
                 if (measuredWindows >= 2U && plan.meta.pacingMode == kPacingContinuous) {
+                    const uint64_t tFirst = recordsHost[0U].sendIssueCycle;
+                    const uint64_t tLast = recordsHost[measuredWindows - 1U].sendIssueCycle;
+                    if (tLast > tFirst) {
+                        const double spanNs = static_cast<double>(tLast - tFirst) * nsPerCycle;
+                        spanGoodputGBps = (windowSendBytes * static_cast<double>(measuredWindows - 1U)) / spanNs;
+                    }
                     for (uint32_t w = 1U; w < measuredWindows; ++w) {
                         const uint64_t tPrev = recordsHost[w - 1U].sendIssueCycle;
                         const uint64_t tCur = recordsHost[w].sendIssueCycle;
@@ -725,6 +743,7 @@ int main(int argc, char** argv)
                             windowBwGBps.push_back(bytes / dtNs);
                         }
                     }
+                    spanGoodputGBps = Percentile(windowBwGBps, 50.0);
                 }
             }
 
@@ -757,6 +776,7 @@ int main(int argc, char** argv)
                  << "\"measured_rounds\":" << plan.meta.measuredRounds << ","
                  << "\"window_rounds\":" << plan.meta.windowRounds << ","
                  << "\"e2e_goodput_GBps_median\":" << bwMed << ","
+                 << "\"span_goodput_GBps\":" << spanGoodputGBps << ","
                  << "\"e2e_goodput_GBps_min\":" << bwMin << ","
                  << "\"e2e_goodput_GBps_max\":" << bwMax << ","
                  << "\"p50_us\":" << p50Us << ","
