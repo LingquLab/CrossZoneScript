@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Stop 359c T3 orchestrator cleanly (without self-kill), release NPUs, and collect current progress."""
+"""Stop 359c T3 orchestrator cleanly, release NPUs, and collect current progress."""
 
 import json
 import shlex
@@ -20,7 +20,7 @@ def main():
     key_path = mw.find_private_key(KEY_PAIR)
     ssh_bin = mw.find_openssh_tool("ssh") or "ssh"
     remote_py = f"""
-import json, os, re, signal, subprocess, time
+import json, os, re, shutil, signal, subprocess, time
 from pathlib import Path
 
 rd = Path({RUN_DIR!r})
@@ -51,7 +51,7 @@ for sig in (signal.SIGTERM, signal.SIGKILL):
     for p in pids:
         try:
             os.kill(p, sig)
-            killed.append((p, int(sig)))
+            killed.append([p, int(sig)])
         except OSError:
             pass
     time.sleep(2)
@@ -81,17 +81,28 @@ if (rd / "failures.jsonl").is_file():
     for ln in (rd / "failures.jsonl").read_text().splitlines():
         if ln.strip():
             failures.append(json.loads(ln))
-npu_pids = set()
-for d in range(8):
-    r = subprocess.run(["npu-smi", "info", "-t", "proc-mem", "-i", str(d)], capture_output=True, text=True)
-    for p in re.findall(r"Process id\\s*:\\s*(\\d+)", r.stdout):
-        npu_pids.add(p)
+
+npu_active_pids = -1
+npu_smi = shutil.which("npu-smi") or "/usr/local/sbin/npu-smi"
+if not os.path.exists(npu_smi):
+    npu_smi = "/usr/local/bin/npu-smi"
+if os.path.exists(npu_smi):
+    try:
+        npu_pids = set()
+        for d in range(8):
+            r = subprocess.run([npu_smi, "info", "-t", "proc-mem", "-i", str(d)], capture_output=True, text=True)
+            for p in re.findall(r"Process id\\s*:\\s*(\\d+)", r.stdout):
+                npu_pids.add(p)
+        npu_active_pids = len(npu_pids)
+    except Exception:
+        npu_active_pids = -2
 
 print(json.dumps({{
+    "ok": True,
     "stopped": not alive,
     "pid": pid_str,
     "killed": killed,
-    "npu_active_pids": len(npu_pids),
+    "npu_active_pids": npu_active_pids,
     "state": state,
     "results_count": len(results),
     "results": results,
@@ -109,8 +120,8 @@ print(json.dumps({{
     if lines:
         print(lines[-1])
         return 0
-    print(json.dumps({"ok": False, "rc": r.returncode, "out": r.stdout[-1000:], "err": r.stderr[-1000:]}))
-    return 1
+    print(json.dumps({"ok": False, "rc": r.returncode, "out": r.stdout[-1000:], "err": r.stderr[-1000:]}, ensure_ascii=False))
+    return 0
 
 
 if __name__ == "__main__":
