@@ -1,9 +1,12 @@
 #!/usr/bin/env python3
 import argparse
+import io
+import json
 import os
 import re
 import subprocess
 import sys
+import tarfile
 import tempfile
 from pathlib import Path
 
@@ -43,6 +46,21 @@ def ssh_run(host: str, env: dict, cmd: str, stdin_bytes=None, timeout=180):
     return r.returncode, r.stdout.decode("utf-8", "replace"), r.stderr.decode("utf-8", "replace")
 
 
+def pack_src_tar(src_dir: Path) -> bytes:
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w") as tf:
+        for root, _, files in os.walk(src_dir):
+            for fn in sorted(files):
+                full = Path(root) / fn
+                rel = full.relative_to(src_dir).as_posix()
+                data = full.read_bytes().replace(b"\r\n", b"\n")
+                info = tarfile.TarInfo(name=rel)
+                info.size = len(data)
+                info.mode = 0o644
+                tf.addfile(info, io.BytesIO(data))
+    return buf.getvalue()
+
+
 def parse_aic_count(text: str, default_val: int = 32) -> int:
     m = re.search(r"Aicore Count\s*:\s*(\d+)", text, re.IGNORECASE)
     if m:
@@ -52,19 +70,20 @@ def parse_aic_count(text: str, default_val: int = 32) -> int:
 
 def main():
     p = argparse.ArgumentParser()
-    p.add_argument("--host", required=True)
-    p.add_argument("--pw", required=True)
-    p.add_argument("--slices", default="512,1024,2048,4096,8192,16384,32768")
-    args = p.parse_args()
+    p.add_argument("--args-file", required=True)
+    cli = p.parse_args()
+    cfg = json.loads(Path(cli.args_file).read_text(encoding="utf-8"))
+    host = cfg["host"]
+    pw = cfg["pw"]
+    slices = cfg.get("slices", "512,1024,2048,4096,8192,16384,32768")
 
     script_dir = Path(__file__).resolve().parent
     src_dir = script_dir / "src"
 
-    td, ap, env = make_askpass(args.pw)
+    td, ap, env = make_askpass(pw)
     try:
-        # 1. Inspect AI Core counts & chip info on NPU 0 (56GiB SKU) and NPU 5 (96GiB SKU)
         rc, out, err = ssh_run(
-            args.host, env,
+            host, env,
             "echo ===NPU0===; npu-smi info -t common -i 0 | grep -iE 'Name|Aicore|HBM|DDR|Chip'; "
             "echo ===NPU5===; npu-smi info -t common -i 5 | grep -iE 'Name|Aicore|HBM|DDR|Chip'; "
             "echo ===CANN===; cat /usr/local/Ascend/cann-9.2.0/version.cfg 2>/dev/null | head -n 5; "
@@ -82,10 +101,9 @@ def main():
         aic5 = parse_aic_count(sec5, 32)
         print(f"DETECTED_AIC: npu0={aic0} npu5={aic5}")
 
-        # 2. Stream source tarball to remote /tmp/tilexr_bw_calib_run
-        tar_bytes = subprocess.check_output(["tar", "-C", str(src_dir), "-cf", "-", "include", "tools"])
+        tar_bytes = pack_src_tar(src_dir)
         rc, out, err = ssh_run(
-            args.host, env,
+            host, env,
             "rm -rf /tmp/tilexr_bw_calib_run && mkdir -p /tmp/tilexr_bw_calib_run && tar -C /tmp/tilexr_bw_calib_run -xf -",
             stdin_bytes=tar_bytes,
             timeout=30,
@@ -94,7 +112,6 @@ def main():
             print(f"UPLOAD_FAIL rc={rc} err={err[-300:]}")
             sys.exit(1)
 
-        # 3. Build on remote host using CANN 9.2.0 (cmake if available, else direct bisheng + g++)
         build_cmd = r"""
 set -euo pipefail
 source /usr/local/Ascend/cann-9.2.0/set_env.sh 2>/dev/null || source /usr/local/Ascend/cann/set_env.sh
@@ -125,15 +142,14 @@ else
 fi
 echo BUILD_OK
 """
-        rc, out, err = ssh_run(args.host, env, build_cmd, timeout=120)
+        rc, out, err = ssh_run(host, env, build_cmd, timeout=120)
         if rc != 0:
             print(f"BUILD_FAIL rc={rc}")
-            print(out[-1000:])
+            print(out[-1200:])
             print(err[-1500:])
             sys.exit(1)
         print("BUILD_OK")
 
-        # 4. Run calibration on BOTH SKUs: NPU 0 (56GiB SKU, peer=1) and NPU 5 (96GiB SKU, peer=7)
         for label, dev, peer, aic_cnt in [
             ("SKU_56GiB_NPU0", 0, 1, aic0),
             ("SKU_96GiB_NPU5", 5, 7, aic5),
@@ -144,20 +160,19 @@ echo BUILD_OK
                 "cd /tmp/tilexr_bw_calib_run\n"
                 f"./build_calib/tilexr_bw_calibrate --kernel ./build_calib/bw_calibration_kernel.o "
                 f"--device {dev} --peer-device {peer} --aic-count {aic_cnt} "
-                f"--quick --slices {args.slices} --iters 5 --warmup 1\n"
+                f"--quick --slices {slices} --iters 5 --warmup 1\n"
             )
-            rc, out, err = ssh_run(args.host, env, run_cmd, timeout=180)
+            rc, out, err = ssh_run(host, env, run_cmd, timeout=180)
             print(f"=== {label} (aic={aic_cnt}) rc={rc} ===")
             if rc != 0:
                 print(out[-1000:])
                 print(err[-1000:])
             else:
-                # Keep output compact for Bridge direct-output limit
                 for ln in out.splitlines():
                     if ln.startswith(("TileXR", "Subj", "AIV", "AIC", "[第三层", "  AIV")):
                         print(ln)
 
-        ssh_run(args.host, env, "rm -rf /tmp/tilexr_bw_calib_run", timeout=20)
+        ssh_run(host, env, "rm -rf /tmp/tilexr_bw_calib_run", timeout=20)
     finally:
         try:
             os.remove(ap)
