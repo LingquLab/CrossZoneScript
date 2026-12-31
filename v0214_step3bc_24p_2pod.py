@@ -227,10 +227,16 @@ def _probe_hosts(vc_hosts):
 
 def _run_cli(host_ip, py_bin, cli_args, timeout=180):
     py_dir = str(Path(py_bin).parent)
-    cmd = f"export PATH={shlex.quote(py_dir)}:$PATH ASCEND_VISIBLE_DEVICES='' CUDA_VISIBLE_DEVICES=''; tilexr-straggler " + " ".join(shlex.quote(str(a)) for a in cli_args)
-    if host_ip == _local_eth0_ip():
-        return _run(["bash", "-c", cmd], timeout=timeout)
-    return _run(_ssh_argv(host_ip, cmd), timeout=timeout)
+    cli_bin = f"{py_dir}/tilexr-straggler"
+    env = dict(os.environ)
+    env["PATH"] = f"{py_dir}:" + env.get("PATH", "")
+    env["ASCEND_VISIBLE_DEVICES"] = ""
+    env["CUDA_VISIBLE_DEVICES"] = ""
+    try:
+        p = subprocess.run([cli_bin, *[str(a) for a in cli_args]], env=env, capture_output=True, text=True, timeout=timeout)
+        return p.returncode, (p.stdout or ""), (p.stderr or "")
+    except Exception as exc:
+        return -1, "", str(exc)
 
 
 def _pick_free_port(start_port):
