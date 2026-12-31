@@ -94,6 +94,7 @@ class RecvSpec:
     flag_off: int
     expected_bytes: int
     dst_off: int
+    rel_src_off: int = 0
 
 
 @dataclass
@@ -224,24 +225,57 @@ class PlanBuilder:
         )
 
         # 为每个独立发射核/QP 注册对应收端槽，使收端单次 SIMD ReduceMin 覆盖全部在途分片
-        per_writer_bytes = msg_bytes // flag_writers
-        rem_bytes = msg_bytes % flag_writers
-        for w in range(flag_writers):
-            w_bytes = per_writer_bytes + (1 if w < rem_bytes else 0)
-            w_off = dst_off + w * per_writer_bytes + min(w, rem_bytes)
-            s_idx = slot_base + w
-            self.recvs.append(
-                RecvSpec(
-                    dst=dst,
-                    src=src,
-                    tier=tier,
-                    role=role,
-                    slot_idx=s_idx,
-                    flag_off=FLAG_BASE_OFFSET + s_idx * FLAG_SLOT_STRIDE,
-                    expected_bytes=w_bytes,
-                    dst_off=w_off,
+        if self.is_urma:
+            per_writer_bytes = msg_bytes // flag_writers
+            rem_bytes = msg_bytes % flag_writers
+            for w in range(flag_writers):
+                w_bytes = per_writer_bytes + (1 if w < rem_bytes else 0)
+                rel_off = w * per_writer_bytes + min(w, rem_bytes)
+                s_idx = slot_base + w
+                self.recvs.append(
+                    RecvSpec(
+                        dst=dst,
+                        src=src,
+                        tier=tier,
+                        role=role,
+                        slot_idx=s_idx,
+                        flag_off=FLAG_BASE_OFFSET + s_idx * FLAG_SLOT_STRIDE,
+                        expected_bytes=w_bytes,
+                        dst_off=dst_off + rel_off,
+                        rel_src_off=rel_off,
+                    )
                 )
-            )
+        else:
+            # MEM 按 512B 块切分，与 unions_bench_mem_kernel.cpp::SliceFlowForCore 严格一致
+            align = 512
+            if flag_writers <= 1 or msg_bytes <= align:
+                slices = [(0, msg_bytes)] + [(0, 0)] * (flag_writers - 1)
+            else:
+                total_blocks = (msg_bytes + align - 1) // align
+                base_blocks = total_blocks // flag_writers
+                extra = total_blocks % flag_writers
+                slices = []
+                for w in range(flag_writers):
+                    my_blocks = base_blocks + (1 if w < extra else 0)
+                    start_block = w * base_blocks + min(w, extra)
+                    s_off = start_block * align
+                    s_len = 0 if s_off >= msg_bytes else min(my_blocks * align, msg_bytes - s_off)
+                    slices.append((s_off, s_len))
+            for w, (rel_off, w_bytes) in enumerate(slices):
+                s_idx = slot_base + w
+                self.recvs.append(
+                    RecvSpec(
+                        dst=dst,
+                        src=src,
+                        tier=tier,
+                        role=role,
+                        slot_idx=s_idx,
+                        flag_off=FLAG_BASE_OFFSET + s_idx * FLAG_SLOT_STRIDE,
+                        expected_bytes=w_bytes,
+                        dst_off=dst_off + rel_off,
+                        rel_src_off=rel_off,
+                    )
+                )
 
     def add_clos_split_flow(
         self,
@@ -351,7 +385,7 @@ class PlanBuilder:
         for r in self.recvs:
             lines.append(
                 f"RECV {r.dst} {r.src} {r.tier} {r.role} "
-                f"{r.slot_idx} {r.flag_off} {r.expected_bytes} {r.dst_off}"
+                f"{r.slot_idx} {r.flag_off} {r.expected_bytes} {r.dst_off} {r.rel_src_off}"
             )
 
         with open(plan_path, "w", encoding="utf-8", newline="\n") as fp:

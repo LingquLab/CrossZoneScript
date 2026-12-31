@@ -174,6 +174,10 @@ inline bool LoadTrafficPlanFile(
                 errMsg = "malformed RECV entry at line " + std::to_string(lineNo);
                 return false;
             }
+            uint64_t relSrcOff = 0U;
+            if (iss >> relSrcOff) {
+                r.reserved[0] = relSrcOff;
+            }
             if (dstRank == myRank) {
                 if (plan.recvFlows.size() >= kMaxRecvFlowsPerRank) {
                     errMsg = "recv flow count exceeds kMaxRecvFlowsPerRank";

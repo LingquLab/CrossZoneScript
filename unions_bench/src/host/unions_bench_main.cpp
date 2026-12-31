@@ -395,7 +395,10 @@ int main(int argc, char** argv)
     // 4. 空载时钟校准（对齐突发或显式开启时冻结模型）
     TileXRClockDeviceModel deviceClockModel{};
     uint64_t clockErrorBoundNs = 0U;
-    uint64_t cyclesPerSecond = static_cast<uint64_t>(opts.assumedCyclesPerNs * 1e9);
+    uint64_t cyclesPerSecond = ((commArgsHost != nullptr) &&
+        ((commArgsHost->extraFlag & ExtraFlag::PERF_CYCLE_1GHZ) != 0U))
+        ? UINT64_C(1000000000)
+        : static_cast<uint64_t>(opts.assumedCyclesPerNs * 1e9);
     bool clockModelReady = false;
 #if defined(TILEXR_UNIONS_HAS_DIAGNOSTICS) && TILEXR_UNIONS_HAS_DIAGNOSTICS == 1
     if (exitCode == 0 && (opts.enableClockSync || plan.meta.pacingMode == kPacingAlignedBurst)) {
@@ -658,10 +661,13 @@ int main(int argc, char** argv)
                         break;
                     }
                     for (size_t i = 0; i < checkBytes; ++i) {
-                        const uint8_t exp = DeterministicPattern(r.srcRank, i);
+                        const uint8_t exp = DeterministicPattern(r.srcRank, r.reserved[0] + i);
                         if (got[i] != exp) {
                             std::cerr << "[rank " << rank << "] ERROR: verify mismatch from src="
-                                      << r.srcRank << " offset=" << i << std::endl;
+                                      << r.srcRank << " slot=" << r.slotIndex
+                                      << " offset=" << i
+                                      << " got=" << static_cast<uint32_t>(got[i])
+                                      << " exp=" << static_cast<uint32_t>(exp) << std::endl;
                             dataVerifyPass = false;
                             break;
                         }
