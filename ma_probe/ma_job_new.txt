@@ -1,0 +1,79 @@
+作业ID
+359c3b01-2e43-43d9-ad9a-e6bc022c6bb6
+作业状态
+运行中
+9小时42分钟后停止
+所属实验
+clock
+创建时间
+2026/12/31 09:31:56 GMT+08:00	
+运行时长
+02:17:16	
+描述
+盘古快慢卡检测 请勿Kill	
+作业优先级
+2	
+允许被抢占
+已关闭	
+算子重执行
+--	
+作业模式
+调试模式	
+JupyterLab
+接入环境
+SSH 远程开发
+密钥对public_huabei3_fp8
+
+ssh://root@csbjupyter.siye.cn-north-12g.console-his.huaweicloud.com:32364
+
+自定义镜像
+swr-aifm-exp-oewn1v.swr-pro.myhuaweicloud.com/aifm.infra.pipeline.verifying/ai-infra-train-910d-2026:1.7.0-cann_9.2.2-pta_2.12.0-py_3.11-aarch64-11241821 
+
+代码目录
+obs://s3-asset-g-ma-hlge-infra-training/c00996840/clock/ 	
+算法名称
+--
+运行用户ID
+0
+
+启动命令
+
+1
+sleep 259200s
+本地代码目录
+/home/ma-user/modelarts/user-job-dir
+
+工作目录
+/home/ma-user/modelarts/user-job-dir
+
+实例数
+8	
+专属资源池
+logic-hlge-a5-1-infra-training-200bvl	
+计算节点信息
+worker-0: 12.16.35.142
+worker-1: 12.16.12.170
+worker-2: 12.16.49.73
+worker-3: 12.16.39.232
+worker-4: 12.16.13.232
+worker-5: 12.16.51.50
+worker-6: 12.16.52.67
+worker-7: 12.16.41.113
+实例规格
+目标：8 * a5-e | 170 vCPUs | 1863 GiB | ARM
+
+实际：8 * a5-e | 170 vCPUs | 1863 GiB | ARM
+
+指定亲和节点
+强亲和 | 已配置 8项
+
+超节点亲和组实例数
+4
+
+超节点亲和组调度约束
+超平面网络	
+SFS Turbo
+文件系统名称	剩余容量/总容量	详情
+efs-asset-g-hlge-infra-training-exp-2	13.93/98.40 TB	查看
+作业日志路径
+obs://s3-asset-g-ma-hlge-infra-training/c00996840/logs/
