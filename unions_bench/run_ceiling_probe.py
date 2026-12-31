@@ -74,31 +74,30 @@ import gen_traffic_plans as g
 hosts = [h.strip() for h in os.environ.get("VC_WORKER_HOSTS", "").split(",") if h.strip()]
 w0, w1, w8 = [socket.gethostbyname(hosts[i]) for i in (0, 1, 8)]
 
-# 1. Check whether NPU 0 on w0, w1, w8 is idle (wait up to 45s if another short job is finishing)
-def is_dev0_idle(ip):
-    cmd = ["npu-smi", "info", "-t", "usages", "-i", "0"] if ip == w0 else [
-        "ssh", "-n", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=no", "-p", "2222", ip,
-        "npu-smi info 2>/dev/null | grep -E 'No running processes found in NPU 0' | wc -l"
-    ]
+# 1. Check whether NPU 0 on w0, w1, w8 is idle (use full PATH and print exact status if busy)
+def dev0_status(ip):
+    sh_cmd = "PATH=$PATH:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/local/Ascend/driver/tools; npu-smi info 2>&1 | grep -E 'No running processes found in NPU 0|NPU 0 ' | head -n 3"
     if ip == w0:
-        p = subprocess.run(["bash", "-c", "npu-smi info 2>/dev/null | grep -E 'No running processes found in NPU 0' | wc -l"],
-                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        p = subprocess.run(["bash", "-c", sh_cmd], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     else:
-        p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-    lines = [ln.strip() for ln in p.stdout.splitlines() if ln.strip()]
-    return bool(lines) and lines[-1] == "1"
+        p = subprocess.run(
+            ["ssh", "-n", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=no", "-p", "2222", ip, sh_cmd],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=15
+        )
+    txt = p.stdout.strip()
+    return ("No running processes found in NPU 0" in txt), txt[-200:]
 
 idle_ok = False
-for attempt in range(10):
-    if all(is_dev0_idle(ip) for ip in (w0, w1, w8)):
+last_stat = {}
+for attempt in range(4):
+    last_stat = {ip: dev0_status(ip) for ip in (w0, w1, w8)}
+    if all(v[0] for v in last_stat.values()):
         idle_ok = True
         break
     time.sleep(5)
 
 if not idle_ok:
-    p_ps = subprocess.run(["bash", "-c", "ps -ef | grep -E 'tilexr|mpirun|inter_benchmark' | grep -v grep | head -n 6"],
-                          stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-    print("CEILING_BUSY=" + json.dumps({"busy": True, "procs": p_ps.stdout.strip().splitlines()}, ensure_ascii=False))
+    print("CEILING_BUSY=" + json.dumps({"busy": True, "dev0_stat": last_stat}, ensure_ascii=False))
     sys.exit(0)
 
 # Refresh NFS on w1, w8
