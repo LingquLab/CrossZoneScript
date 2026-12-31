@@ -700,17 +700,30 @@ int main(int argc, char** argv)
                     }
                 }
             } else if (!plan.sendFlows.empty()) {
-                for (uint32_t w = 0U; w < measuredWindows; ++w) {
-                    const uint64_t tStart = recordsHost[w].sendStartCycle;
-                    const uint64_t tEnd = (!plan.recvFlows.empty() &&
-                        recordsHost[measuredWindows + w].recvDoneCycle > tStart)
-                        ? recordsHost[measuredWindows + w].recvDoneCycle
-                        : recordsHost[w].sendIssueCycle;
-                    if (tEnd > tStart) {
-                        const double dtNs = static_cast<double>(tEnd - tStart) * nsPerCycle;
-                        windowLatUs.push_back(dtNs / 1e3);
-                        const double bytes = !plan.recvFlows.empty() ? windowRecvBytes : windowSendBytes;
-                        windowBwGBps.push_back(bytes / dtNs);
+                if (measuredWindows >= 2U && plan.meta.pacingMode == kPacingContinuous) {
+                    for (uint32_t w = 1U; w < measuredWindows; ++w) {
+                        const uint64_t tPrev = recordsHost[w - 1U].sendIssueCycle;
+                        const uint64_t tCur = recordsHost[w].sendIssueCycle;
+                        if (tCur > tPrev) {
+                            const double dtNs = static_cast<double>(tCur - tPrev) * nsPerCycle;
+                            windowLatUs.push_back(dtNs / 1e3);
+                            windowBwGBps.push_back(windowSendBytes / dtNs);
+                        }
+                    }
+                } else {
+                    for (uint32_t w = 0U; w < measuredWindows; ++w) {
+                        const uint64_t tStart = recordsHost[w].sendStartCycle;
+                        const uint64_t tEnd = (!plan.recvFlows.empty() &&
+                            recordsHost[measuredWindows + w].recvDoneCycle > tStart)
+                            ? recordsHost[measuredWindows + w].recvDoneCycle
+                            : recordsHost[w].sendIssueCycle;
+                        if (tEnd > tStart) {
+                            const double dtNs = static_cast<double>(tEnd - tStart) * nsPerCycle;
+                            windowLatUs.push_back(dtNs / 1e3);
+                            const double bytes = !plan.recvFlows.empty() ? windowRecvBytes :
+                                static_cast<double>(plan.totalSendBytesPerRound);
+                            windowBwGBps.push_back(bytes / dtNs);
+                        }
                     }
                 }
             }
