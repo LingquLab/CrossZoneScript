@@ -6,8 +6,8 @@ import subprocess
 import sys
 
 HOST = "csbjupyter.siye.cn-north-12g.console-his.huaweicloud.com"
-PORT = "32364"
-JOB = "ma-job-359c3b01-2e43-43d9-ad9a-e6bc022c6bb6"
+PORT = "31837"
+JOB = "ma-job-438bc214-cfc9-4924-9c12-4203719058b2"
 USER = "cbh"
 SFS_WS = f"/mnt/sfsturbo/tilexr/workspaces/{USER}"
 REPO_DIR = f"{SFS_WS}/repos/DeepGEMM-Ascend"
