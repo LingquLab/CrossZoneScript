@@ -92,7 +92,8 @@ def check_src():
     assert hashlib.sha256("".join(k+" "+v+"\n" for k,v in items).encode()).hexdigest()==manifest, "manifest mismatch"
 def deps():
     assert sha(tile+"/lib64/libtile-comm.so").startswith("b7b1ba0fb841b975")
-    assert sha(cann+"/lib64/libascendcl.so").startswith("585d758c37b6523b")
+    assert sha(cann+"/lib64/libascendcl.so").startswith("cc188917a5af942f")
+    assert sha(cann+"/lib64/libra.so").startswith("a1fe0af1a97c44a1")
 def good_root(p):
     try:
         doc=json.loads(P(p).read_text())
@@ -150,6 +151,8 @@ def prepare():
 def verify_run():
     check_src();deps()
     expected=json.loads(P("builds.json").read_text())
+    check="import ctypes; r=ctypes.CDLL('libra.so'); assert all(hasattr(r,a) or hasattr(r,b) for a,b in [('RaCtxQpBind','ra_ctx_qp_bind'),('RaCtxQpUnbind','ra_ctx_qp_unbind'),('RaCtxQpImport','ra_ctx_qp_import')])"
+    sp.run([sys.executable,"-c",check],capture_output=True,env=environment(),timeout=7,check=True)
     for m,b in zip([256,128],expected):
         for name,kind in [("full5_distributed.o","kernel"),("full5_distributed_host","host")]:
             assert sha(f".build/m{m}/"+name)[:16]==b[kind]
@@ -230,7 +233,7 @@ def run(args):
         row=json.dumps(dict(step=label,utc=time.strftime("%Y-%m-%dT%H:%M:%SZ",time.gmtime()),result=value),separators=(",",":"))
         print(row,flush=True)
         with open(evidence,"a",encoding="utf-8") as f: f.write(row+"\n")
-    if args["phase"]=="prepare":
+    if args["phase"] in ("prepare","both"):
         raw=archive()
         assert all(pair(unpack))
         result=pair(lambda i:remote(i,"prepare",465))
@@ -238,8 +241,8 @@ def run(args):
         if not all(len(x.get("builds",[]))==2 and all(b["rc"]==0 for b in x["builds"]) for x in result):
             raise RuntimeError("build: "+json.dumps(result)[:1570])
         note("post_build_cards",gate())
-        return
-    assert args["phase"]=="run"
+        if args["phase"]=="prepare": return
+    assert args["phase"] in ("run","both")
     cases=args["cases"]
     count=args.get("count",33)
     assert 1<=len(cases)<=8 and all(c in CASES for c in cases) and count in [33,65,99,101]
