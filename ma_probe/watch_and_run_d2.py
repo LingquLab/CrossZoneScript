@@ -129,15 +129,15 @@ def main():
     trace_py_b64 = base64.b64encode(TRACE_PY.read_bytes()).decode("ascii")
 
     # Run build + Golden Verify + 30-iter Cold L2 A/B + Trace capture on chosen worker!
-    remote_runner = f"""
+    remote_runner = ("""
 import base64, gzip, json, os, shutil, subprocess, sys
 
-TARGET_WORKER = {wname!r}
-TARGET_HOST = {wtarget!r}
-TARGET_PORT = {wport!r}
-DEV_ID = {dev_id!r}
-TAR_B64 = {tar_b64!r}
-TRACE_PY_B64 = {trace_py_b64!r}
+TARGET_WORKER = __TARGET_WORKER__
+TARGET_HOST = __TARGET_HOST__
+TARGET_PORT = __TARGET_PORT__
+DEV_ID = __DEV_ID__
+TAR_B64 = __TAR_B64__
+TRACE_PY_B64 = __TRACE_PY_B64__
 
 inner_sh = r'''set -euo pipefail
 WORK=/tmp/tilexr/cbh_d2_probe
@@ -216,6 +216,13 @@ print("__MA_JSON__" + json.dumps({
     "tr2_gz_b64": tr2,
 }))
 """
+        .replace("__TARGET_WORKER__", repr(wname))
+        .replace("__TARGET_HOST__", repr(wtarget))
+        .replace("__TARGET_PORT__", repr(wport))
+        .replace("__DEV_ID__", repr(dev_id))
+        .replace("__TAR_B64__", repr(tar_b64))
+        .replace("__TRACE_PY_B64__", repr(trace_py_b64))
+    )
 
     ssh_bin = mw.find_openssh_tool("ssh") or "ssh"
     res = mw.run_entry_python(parsed["entry"], key_file, remote_runner, timeout=360, ssh_bin=ssh_bin)
